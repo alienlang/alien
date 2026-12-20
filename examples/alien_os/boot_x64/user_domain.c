@@ -10,10 +10,7 @@
 #define ELF_END USER_MOVE
 #define PRESENT UINT64_C(1)
 #define WRITE UINT64_C(2)
-#define USER UINT64_C(4)
-#define MOVED UINT64_C(512) /* Software bit; no frame address retained in a tombstone. */
 #define NX (UINT64_C(1) << 63)
-#define ADDR UINT64_C(0x000ffffffffff000)
 #define USER_FLAGS UINT64_C(0x8d5) /* Arithmetic flags only; no IOPL, TF, DF, AC or IF. */
 #define CR4_UMIP (UINT64_C(1) << 11)
 #define CR4_PCIDE (UINT64_C(1) << 17)
@@ -71,8 +68,7 @@ static uint8_t owners[NFRAME];
 static struct process proc[NPROC], *running;
 static int pcid, sep, amd_syscall;
 static uintptr_t cr4_protection;
-static uint64_t dirty_traps, dirty_flag_bits, flag_leaks;
-static uint64_t umip_vec; /* vector of the last live Ring-3 sgdt witness (13 = #GP), 0 when UMIP is off */
+static uint64_t dirty_traps, dirty_flag_bits, flag_leaks, umip_vec;
 
 void os_note_entry_flag_leak(void) { ++flag_leaks; }
 
@@ -90,14 +86,11 @@ extern int64_t ud_aln_elf_plan(const uint8_t *elf, uint64_t n, uint8_t *out, uin
 extern int64_t ud_aln_kv_reply_ok(const uint8_t *req, uint64_t rn, const uint8_t *rep, uint64_t pn, int64_t op);
 extern int64_t ud_aln_protect_kernel(uint8_t *kpt, uint64_t kn, uint8_t *pd_mmio, uint64_t mn,
                                      const uint8_t *args, uint64_t an);
-extern int64_t ud_aln_kernel_mappings_ok(const uint8_t *kpt, uint64_t kn, const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_verify_kv_bounds(uint8_t *req, uint64_t rn, uint8_t *rep, uint64_t pn);
 extern int64_t ud_aln_new_tables(uint8_t *tbl, uint64_t tn, const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_user_span(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
                                 const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_rx_alias_ok(const uint8_t *pt, uint64_t pn, const uint8_t *kpt, uint64_t kn);
-extern int64_t ud_aln_reject_wx(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
-                                uint8_t *pbuf, uint64_t pn);
 extern int64_t ud_aln_alloc_page(uint8_t *pt, uint64_t pn, uint8_t *owners, uint64_t on,
                                  const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_service_clean(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on);
@@ -113,19 +106,25 @@ extern int64_t ud_aln_retire_trap(uint8_t *procs, uint64_t pn, const uint8_t *ta
                                   uint8_t *args, uint64_t an);
 extern int64_t ud_aln_move_page(uint8_t *tables, uint64_t tn, uint8_t *owners, uint64_t on,
                                 const uint8_t *args, uint64_t an);
-extern int64_t ud_aln_verify_elf_rejections(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
-                                            uint8_t *pbuf, uint64_t pn);
 extern int64_t ud_aln_verify_rx_guards(uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
                                        uint8_t *args, uint64_t an);
 extern int64_t ud_aln_verify_move_bounds(uint8_t *tables, uint64_t tn, uint8_t *owners, uint64_t on,
                                          uint8_t *args, uint64_t an);
-extern int64_t ud_aln_verify_arch_regs(const uint8_t *vals, uint64_t vn);
 extern int64_t ud_aln_pair_ok(const uint8_t *procs, uint64_t pn, int64_t left, int64_t demo);
-extern int64_t ud_aln_fmt_arch(uint8_t *out, uint64_t cap, const uint8_t *vals, uint64_t vn);
 extern int64_t ud_aln_fmt_trap(uint8_t *out, uint64_t cap, const uint8_t *name, uint64_t nlen,
                                const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_classify_cmd(const uint8_t *cmd, uint64_t len, int64_t has_args);
-extern int64_t ud_aln_classify_rogue(const uint8_t *arg, uint64_t len);
+extern int64_t ud_aln_decode_cpuid(const uint8_t *cp, uint64_t cn, uint8_t *out, uint64_t on);
+extern int64_t ud_aln_rogue_plan(const uint8_t *arg, uint64_t alen, uint8_t *out, uint64_t cap, int64_t meta);
+extern int64_t ud_aln_ucmd_msg(uint8_t *out, uint64_t cap, int64_t idc, int64_t ok);
+extern int64_t ud_aln_arch_check_fmt(const uint8_t *kpt, uint64_t kn, const uint8_t *args, uint64_t an,
+                                     uint8_t *out, uint64_t cap);
+extern int64_t ud_aln_load_rx_protect(uint8_t *pt, uint64_t pn, uint8_t *kpt, uint64_t kn,
+                                      uint8_t *pbuf, uint64_t pbn);
+extern int64_t ud_aln_release_scan(uint8_t *owners, uint64_t on, uint8_t *kpt, uint64_t kn,
+                                   uint8_t *pbuf, uint64_t pbn);
+extern int64_t ud_aln_elf_neg_test(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
+                                   uint8_t *pbuf, uint64_t pbn);
 
 _Static_assert(sizeof(struct process) == 480 && sizeof(proc) == 1920 &&
                offsetof(struct process, regs) == 16 && offsetof(struct process, caps) == 144 &&
@@ -150,6 +149,9 @@ _Static_assert(sizeof(struct process) == 480 && sizeof(proc) == 1920 &&
 
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
+static inline void cpuid_leaf(uint32_t leaf, uint32_t sub, uint32_t out[4]) {
+    __asm__ volatile("cpuid" : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3]) : "a"(leaf), "c"(sub));
+}
 static void wrmsr(uint32_t n, uint64_t value) { (void)boot_wrmsr((int64_t)n, (int64_t)value); }
 static uint64_t rdmsr(uint32_t n) { return (uint64_t)boot_rdmsr((int64_t)n); }
 static unsigned id(const struct process *p) { return (unsigned)(p - proc); }
@@ -162,38 +164,23 @@ static size_t cstrlen(const char *s) {
     return n;
 }
 
-/* Demote bootstrap huge pages to supervisor RX, RO/NX, or RW/NX. Leave page zero unmapped. */
-static void protect_kernel(void) {
-    uint64_t args[5] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
-                        (uintptr_t)__kernel_ro_end, (uintptr_t)__alien_leaves_vma & ~(uintptr_t)(PAGE - 1),
-                        (uintptr_t)__alien_leaves_end};
-    if (ud_aln_protect_kernel((uint8_t *)kernel_pt, sizeof kernel_pt, (uint8_t *)pd_mmio, sizeof pd_mmio,
-                              (const uint8_t *)args, sizeof args) != 0) os_panic("protect_kernel");
-    for (unsigned i = 0; i < RAM_PAGES / 512; ++i) pd_low[i] = (uintptr_t)kernel_pt[i] | PRESENT | WRITE;
-    cr3((uintptr_t)pml4);
-}
-
-/* User buffers are accessed only through supervisor aliases, so SMAP needs no bypass. */
-static uintptr_t supported_cr4(uint32_t max_basic, uint32_t leaf1_c) {
-    uintptr_t bits = leaf1_c & (1u << 17) ? CR4_PCIDE : 0;
-    if (max_basic >= 7) {
-        uint32_t a, b, c, d;
-        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
-        if (b & (1u << 7)) bits |= CR4_SMEP;
-        if (b & (1u << 20)) bits |= CR4_SMAP;
-        if (c & (1u << 2)) bits |= CR4_UMIP;
-    }
-    return bits;
-}
-
 /* NX and SYSCALL are mandatory; a guest without PCID falls back to flushing whole CR3. */
 void os_user_init(void) {
-    uint32_t a, b, c, d;
+    uint32_t cp[20] = {0};
+    uint64_t feat[3] = {0};
     uintptr_t cr;
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u));
-    if (a < 0x80000001u) os_panic("CPU lacks extended features");
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001u));
-    if ((d & ((1u << 20) | (1u << 11))) != ((1u << 20) | (1u << 11))) os_panic("CPU lacks NX or SYSCALL");
+    cpuid_leaf(0x80000000u, 0u, &cp[0]);
+    if (cp[0] >= 0x80000001u) cpuid_leaf(0x80000001u, 0u, &cp[4]);
+    cpuid_leaf(0u, 0u, &cp[8]);
+    cpuid_leaf(1u, 0u, &cp[12]);
+    if (cp[8] >= 7u) cpuid_leaf(7u, 0u, &cp[16]);
+    int64_t crc = ud_aln_decode_cpuid((const uint8_t *)cp, sizeof cp, (uint8_t *)feat, sizeof feat);
+    if (crc == -1) os_panic("CPU lacks extended features");
+    if (crc != 0) os_panic("CPU lacks NX or SYSCALL");
+    amd_syscall = (int)feat[0];
+    sep = (int)feat[1];
+    cr4_protection = (uintptr_t)feat[2];
+    pcid = (cr4_protection & CR4_PCIDE) != 0;
     wrmsr(0xc0000080, rdmsr(0xc0000080) | 0x801); /* EFER.NXE and SCE */
     wrmsr(0xc0000081, (UINT64_C(0x20) << 48) | (UINT64_C(0x18) << 32));
     wrmsr(0xc0000082, (uintptr_t)os_syscall_entry);
@@ -201,22 +188,20 @@ void os_user_init(void) {
     wrmsr(0xc0000100, 0); /* FS_BASE */
     wrmsr(0xc0000101, 0); /* GS_BASE; user mode never gets the kernel base. */
     wrmsr(0xc0000102, 0);
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u));
-    uint32_t max_basic = a;
-    /* CSTAR is AMD/Hygon-specific; the GDT has no user compatibility code selector. */
-    amd_syscall = (b == 0x68747541u && d == 0x69746e65u && c == 0x444d4163u) ||
-                  (b == 0x6f677948u && d == 0x6e65476eu && c == 0x656e6975u);
     if (amd_syscall) wrmsr(0xc0000083, 0);
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u));
-    sep = (d & (1u << 11)) != 0;
     if (sep) { /* Never inherit an alternate Ring-0 entry point from the loader. */
         wrmsr(0x174, 0);
         wrmsr(0x175, 0);
         wrmsr(0x176, 0);
     }
-    protect_kernel();
-    cr4_protection = supported_cr4(max_basic, c);
-    pcid = (cr4_protection & CR4_PCIDE) != 0;
+    /* Demote bootstrap huge pages to supervisor RX, RO/NX, or RW/NX. Leave page zero unmapped. */
+    uint64_t pargs[5] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
+                         (uintptr_t)__kernel_ro_end, (uintptr_t)__alien_leaves_vma & ~(uintptr_t)(PAGE - 1),
+                         (uintptr_t)__alien_leaves_end};
+    if (ud_aln_protect_kernel((uint8_t *)kernel_pt, sizeof kernel_pt, (uint8_t *)pd_mmio, sizeof pd_mmio,
+                              (const uint8_t *)pargs, sizeof pargs) != 0) os_panic("protect_kernel");
+    for (unsigned i = 0; i < RAM_PAGES / 512; ++i) pd_low[i] = (uintptr_t)kernel_pt[i] | PRESENT | WRITE;
+    cr3((uintptr_t)pml4);
     if (cr4_protection) {
         __asm__ volatile("mov %%cr4,%0" : "=r"(cr));
         cr |= cr4_protection;
@@ -228,25 +213,6 @@ void os_user_init(void) {
     __asm__ volatile("mov %0,%%cr0" :: "r"(cr) : "memory");
 }
 
-static void new_tables(struct process *p) {
-    uint64_t (*t)[512] = table[id(p)];
-    uint64_t args[3] = {(uintptr_t)t, (uintptr_t)pd_low, (uintptr_t)pd_mmio};
-    if (ud_aln_new_tables((uint8_t *)t, sizeof(table[0]), (const uint8_t *)args, sizeof args) != 0)
-        os_panic("new_tables");
-}
-
-/* Executable user frames have no writable supervisor alias while runnable. These
- * edits occur under kernel PCID 0; each process CR3 entry also flushes its own tag. */
-static void kernel_alias_write(uintptr_t pa, int write) {
-    size_t page = pa / PAGE;
-    uint64_t *entry = &kernel_pt[page / 512][page % 512];
-    uint64_t old = *entry, updated = write ? old | WRITE : old & ~WRITE;
-    if (old != updated) {
-        *entry = updated;
-        invlpg(pa);
-    }
-}
-
 static void *alloc_page(struct process *p, uint64_t va, uint64_t flags) {
     uint64_t args[4] = {va, flags, (uintptr_t)pages, id(p) + 1u};
     int64_t idx = ud_aln_alloc_page((uint8_t *)table[id(p)][3], sizeof(table[0][3]),
@@ -256,17 +222,20 @@ static void *alloc_page(struct process *p, uint64_t va, uint64_t flags) {
     return pages[idx];
 }
 
+/* Executable user frames have no writable supervisor alias while runnable; restore on release. */
 static void release_pages(struct process *p) {
     memset(table[id(p)][3], 0, PAGE);
     if (pcid) {
         cr3((uintptr_t)table[id(p)][0] | (id(p) + 1));
         cr3((uintptr_t)pml4);
     }
-    for (unsigned i = 0; i < NFRAME; ++i) {
-        if (owners[i] != id(p) + 1) continue;
-        kernel_alias_write((uintptr_t)pages[i], 1);
-        memset(pages[i], 0, PAGE);
-        owners[i] = 0;
+    uint64_t rbuf[64] = {(uintptr_t)pages, id(p) + 1u};
+    int64_t cnt = ud_aln_release_scan(owners, sizeof owners, (uint8_t *)kernel_pt, sizeof kernel_pt,
+                                      (uint8_t *)rbuf, sizeof rbuf);
+    for (int64_t i = 0; i < cnt; ++i) {
+        unsigned idx = (unsigned)(rbuf[i] & 255u);
+        if (rbuf[i] >> 8) invlpg((uintptr_t)pages[idx]);
+        memset(pages[idx], 0, PAGE);
     }
 }
 
@@ -275,25 +244,28 @@ static int load(struct process *p, const struct image *image, unsigned roles, ui
     size_t elen = (uintptr_t)image->end - (uintptr_t)image->start;
     if (alive(p) || p->generation == UINT64_MAX || ud_aln_elf_plan(image->start, elen, pbuf, 960) != 0)
         return 0;
-    new_tables(p);
+    uint64_t (*t)[512] = table[id(p)];
+    uint64_t targs[3] = {(uintptr_t)t, (uintptr_t)pd_low, (uintptr_t)pd_mmio};
+    if (ud_aln_new_tables((uint8_t *)t, sizeof(table[0]), (const uint8_t *)targs, sizeof targs) != 0)
+        os_panic("new_tables");
     uint64_t meta[2] = {(uintptr_t)pages, id(p) + 1u};
     memcpy(pbuf + 960, meta, sizeof meta);
-    int64_t nd = ud_aln_load_plan_alloc((uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+    int64_t nd = ud_aln_load_plan_alloc((uint8_t *)t[3], sizeof(table[0][3]),
                                         owners, sizeof owners, pbuf, sizeof pbuf);
     if (nd < 0 || ud_aln_load_copy_pages((uint8_t *)pages, sizeof pages, image->start, elen, pbuf, sizeof pbuf) != 0) {
         release_pages(p);
         return 0;
     }
-    for (int64_t d = 0; d < nd; ++d) {
-        uint64_t desc[3];
-        memcpy(desc, pbuf + 1024 + (size_t)d * 24, sizeof desc);
-        if ((desc[0] >> 40) & 1u) {
-            kernel_alias_write((uintptr_t)pages[desc[0] & 255u], 0);
-            *pte(p, desc[2]) &= ~NX;
-        }
-    }
-    uint64_t entry = 0;
+    uint64_t nd_u = (uint64_t)nd, entry = 0;
+    memcpy(pbuf + 984, &nd_u, sizeof nd_u);
     memcpy(&entry, pbuf + 976, sizeof entry);
+    int64_t icnt = ud_aln_load_rx_protect((uint8_t *)t[3], sizeof(table[0][3]),
+                                          (uint8_t *)kernel_pt, sizeof kernel_pt, pbuf, sizeof pbuf);
+    for (int64_t i = 0; i < icnt; ++i) {
+        uint64_t pa;
+        memcpy(&pa, pbuf + (size_t)i * 8, sizeof pa);
+        invlpg(pa);
+    }
     uint64_t pargs[5] = {(uintptr_t)stacks[id(p)] + sizeof(stacks[0]), roles, entry, arg, (uintptr_t)image->name};
     ud_aln_init_proc((uint8_t *)proc, sizeof proc, (const uint8_t *)pargs, sizeof pargs, id(p));
     return 1;
@@ -335,20 +307,13 @@ static int64_t fs_call(struct process *p, uint64_t op, uint64_t addr) {
     memcpy(&r, u, sizeof(r));
     if (r.key_len > sizeof(r.key) || r.value_len > sizeof(r.value)) return -22;
     if (os_fs_ensure() < 0) return -19;
-    if (op == SYS_FS_LIST) {
-        uint64_t next = 0;
-        int n = alienfs_list_from(r.cursor, r.value, sizeof(r.value), &next);
-        if (n > (int)sizeof(r.value)) return -5;
-        if (n >= 0) {
-            memcpy((uint8_t *)u + offsetof(struct kv_request, cursor), &next, sizeof(next));
-            memcpy((uint8_t *)u + offsetof(struct kv_request, value), r.value, (size_t)n);
-        }
-        return n;
-    }
     if (op == SYS_FS_PUT) return alienfs_put(r.key, r.key_len, r.value, r.value_len);
     if (op == SYS_FS_DEL) return alienfs_del(r.key, r.key_len);
-    int n = alienfs_get(r.key, r.key_len, r.value, sizeof(r.value));
+    uint64_t next = 0;
+    int n = (op == SYS_FS_LIST) ? alienfs_list_from(r.cursor, r.value, sizeof(r.value), &next)
+                                : alienfs_get(r.key, r.key_len, r.value, sizeof(r.value));
     if (n > (int)sizeof(r.value)) return -5;
+    if (n >= 0 && op == SYS_FS_LIST) memcpy((uint8_t *)u + offsetof(struct kv_request, cursor), &next, sizeof(next));
     if (n > 0) memcpy((uint8_t *)u + offsetof(struct kv_request, value), r.value, (size_t)n);
     return n;
 }
@@ -462,8 +427,7 @@ static int run_service(void) {
 }
 
 static int start_service(uint64_t role) {
-    if (proc[0].state == WAITING) return 1;
-    return load(&proc[0], &kv, CAP_CONSOLE | CAP_RECV | CAP_FS, role) && run_service();
+    return proc[0].state == WAITING || (load(&proc[0], &kv, CAP_CONSOLE | CAP_RECV | CAP_FS, role) && run_service());
 }
 
 int os_kv_start(void) { return start_service(0); }
@@ -499,12 +463,6 @@ fail:
     return 0;
 }
 
-static int reject_wx(void) {
-    uint8_t pbuf[960];
-    return ud_aln_reject_wx(elf_rogue, (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue,
-                            elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
-}
-
 /* Exercise alias permissions without ever running the test process. */
 static int verify_rx_alias(void) {
     struct process *p = &proc[3];
@@ -526,97 +484,65 @@ static int verify_rx_alias(void) {
     return valid;
 }
 
-static int verify_elf_rejections(void) {
-    uint8_t pbuf[960];
-    return ud_aln_verify_elf_rejections(elf_kv, (uintptr_t)elf_kv_end - (uintptr_t)elf_kv,
-                                        elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
-}
-
-static int verify_kv_bounds(void) {
-    uint8_t req[32], rep[32];
-    if (alive(&proc[0]) || start_service(KV_TEST_BUDGET) ||
-        proc[0].state != EXITED || proc[0].y != USER_SCHED_ROUNDS) return 0;
-    return ud_aln_service_clean((const uint8_t *)table[0][3], sizeof(table[0][3]), owners, sizeof owners) == 1 &&
-           ud_aln_verify_kv_bounds(req, sizeof req, rep, sizeof rep) == 1;
+static int run_expect(struct process *p, const struct image *img, unsigned rights, uint64_t role,
+                      int quiet, int64_t want_st, int64_t want_status) {
+    if (!load(p, img, rights, role)) return 0;
+    p->quiet_fault = quiet;
+    if (schedule() && p->state == want_st && p->status == want_status) return 1;
+    drop(p);
+    return 0;
 }
 
 /* Run context-switch, live Ring-3 AC/DF, and UMIP witnesses, then read back privileged state. */
-static int verify_arch(void) {
+static void run_verify_arch(void) {
     struct process *a = &proc[1], *b = &proc[2], *rf = &proc[3];
     if (!load(a, &mover, 0, SEGMENT_SET) || !load(b, &mover, 0, SEGMENT_CHECK) || !schedule()) {
         drop(a);
         drop(b);
-        return 0;
+        os_print("error: invalid ELF arch state\n");
+        return;
     }
     uint64_t dirty_before = dirty_traps;
     dirty_flag_bits = 0;
-    if (!load(rf, &rogue, 0, ROGUE_FLAGS) || !schedule() || rf->state != FAULTED || rf->status != 6 ||
+    if (!run_expect(rf, &rogue, 0, ROGUE_FLAGS, 0, FAULTED, 6) ||
         dirty_traps - dirty_before != 3u || dirty_flag_bits != ((UINT64_C(1) << 10) | (UINT64_C(1) << 18)) ||
         flag_leaks != 0u) {
-        drop(rf);
-        os_print("elf-arch: AC/DF flag-leak witness failed\n");
-        return 0;
+        os_print("elf-arch: AC/DF flag-leak witness failed\nerror: invalid ELF arch state\n");
+        return;
     }
     umip_vec = 0;
     if ((cr4_protection & CR4_UMIP) != 0u) {
-        if (!load(rf, &rogue, 0, ROGUE_UMIP)) {
-            os_print("elf-arch: UMIP witness load failed\n");
-            return 0;
-        }
-        rf->quiet_fault = 1;
-        if (!schedule() || rf->state != FAULTED || rf->status != 13) {
-            drop(rf);
-            os_print("elf-arch: UMIP did not trap sgdt\n");
-            return 0;
+        if (!run_expect(rf, &rogue, 0, ROGUE_UMIP, 1, FAULTED, 13)) {
+            os_print("elf-arch: UMIP did not trap sgdt\nerror: invalid ELF arch state\n");
+            return;
         }
         umip_vec = (uint64_t)rf->status;
+    }
+    if (!os_debug_gate_ok()) {
+        os_print("elf-arch: unexpected TSS or IDT\nerror: invalid ELF arch state\n");
+        return;
     }
     uint16_t ds, es, ss, fs, gs;
     uintptr_t cr0, cr4;
     __asm__ volatile("mov %%ds,%0; mov %%es,%1; mov %%ss,%2; mov %%fs,%3; mov %%gs,%4"
                      : "=r"(ds), "=r"(es), "=r"(ss), "=r"(fs), "=r"(gs));
     __asm__ volatile("mov %%cr0,%0; mov %%cr4,%1" : "=r"(cr0), "=r"(cr4));
-    if (!os_debug_gate_ok()) {
-        os_print("elf-arch: unexpected TSS or IDT\n");
-        return 0;
-    }
-    /* Executable user frames have a read-only supervisor alias inside the pool. */
-    uint64_t kargs[8] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
-                         (uintptr_t)__kernel_ro_end, (uintptr_t)pages, (uintptr_t)pages + sizeof(pages),
-                         (uintptr_t)__bss_end, (uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end};
-    if (ud_aln_kernel_mappings_ok((const uint8_t *)kernel_pt, sizeof kernel_pt,
-                                  (const uint8_t *)kargs, sizeof kargs) != 1) {
-        os_print("elf-arch: unexpected kernel mappings\n");
-        return 0;
-    }
-    uint64_t regs[18] = {ds, es, ss, fs, gs, cr0, cr4, cr4_protection, rdmsr(0xc0000080),
-                         rdmsr(0xc0000100), rdmsr(0xc0000101), rdmsr(0xc0000102),
-                         amd_syscall ? rdmsr(0xc0000083) : 0, sep ? rdmsr(0x174) : 0,
-                         sep ? rdmsr(0x175) : 0, sep ? rdmsr(0x176) : 0,
-                         (uint64_t)amd_syscall, (uint64_t)sep};
-    int64_t rrc = ud_aln_verify_arch_regs((const uint8_t *)regs, sizeof regs);
-    if (rrc == 2) {
-        os_print("elf-arch: unexpected CR4 protection\n");
-        return 0;
-    }
-    return rrc == 1 && a->state == EXITED && b->state == EXITED && !a->status && !b->status && a->y == 1;
-}
-
-static void rogue_command(const char *arg) {
-    unsigned test = (unsigned)ud_aln_classify_rogue((const uint8_t *)arg, cstrlen(arg));
-    if (!test || (test == ROGUE_SIBLING && proc[0].state != WAITING)) {
-        os_print("error: elf-rogue <kernel|sibling|wx|nx|divide|flags|umip> (sibling requires kv-svc)\n");
-        return;
-    }
-    if (test == ROGUE_UMIP && !(cr4_protection & CR4_UMIP)) {
-        os_print("umip=off\n");
-        return;
-    }
-    struct process *p = &proc[3];
-    int want = test == ROGUE_DIVIDE ? 0 : test == ROGUE_FLAGS ? 6 : test == ROGUE_UMIP ? 13 : 14;
-    if (load(p, &rogue, 0, test) && schedule() && p->state == FAULTED && p->status == want) return;
-    drop(p);
-    os_print("error: unexpected rogue result\n");
+    uint64_t args[33] = {
+        (uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
+        (uintptr_t)__kernel_ro_end, (uintptr_t)pages, (uintptr_t)pages + sizeof(pages),
+        (uintptr_t)__bss_end, (uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end,
+        ds, es, ss, fs, gs, cr0, cr4, cr4_protection, rdmsr(0xc0000080),
+        rdmsr(0xc0000100), rdmsr(0xc0000101), rdmsr(0xc0000102),
+        amd_syscall ? rdmsr(0xc0000083) : 0, sep ? rdmsr(0x174) : 0,
+        sep ? rdmsr(0x175) : 0, sep ? rdmsr(0x176) : 0, (uint64_t)amd_syscall, (uint64_t)sep,
+        dirty_traps, flag_leaks, (cr4_protection & CR4_SMEP) != 0u,
+        (cr4_protection & CR4_SMAP) != 0u, (cr4_protection & CR4_UMIP) != 0u, umip_vec,
+        (uint64_t)(a->state == EXITED && b->state == EXITED && !a->status && !b->status && a->y == 1)
+    };
+    uint8_t out[160];
+    int64_t n = ud_aln_arch_check_fmt((const uint8_t *)kernel_pt, sizeof kernel_pt,
+                                      (const uint8_t *)args, sizeof args, out, sizeof out);
+    if (n > 0) os_write((const char *)out, (size_t)n);
 }
 
 /* Give the test only the local rights its invalid-buffer calls must pass before validation. */
@@ -643,54 +569,50 @@ static int verify_user_pointers(void) {
 
 int os_user_command(const char *cmd, char *args) {
     int64_t idc = ud_aln_classify_cmd((const uint8_t *)cmd, cstrlen(cmd), *args != 0);
-    switch (idc) {
-    case 1:
-        rogue_command(args);
-        return 1;
-    case 2:
-        os_print(os_kv_start() ? "elf-start ok\n" : "error: elf-start failed\n");
-        return 1;
-    case 3:
-        os_print(proc[0].state == WAITING ? "elf kv-svc waiting\n" : "elf kv-svc inactive\n");
-        return 1;
-    case 4:
-        os_print(pcid ? "pcid=on\n" : "pcid=off\n");
-        return 1;
-    case 5:
-        os_print(reject_wx() && verify_rx_alias() ? "elf rejected PF_W|PF_X\n" : "error: W^X regression\n");
-        return 1;
-    case 6:
-        os_print(verify_elf_rejections() ? "elf-invalid ok\n" : "error: malformed ELF accepted\n");
-        return 1;
-    case 7:
-        os_print(verify_user_pointers() ? "elf-pointer-check ok\n" : "error: syscall pointer guard regression\n");
-        return 1;
-    case 8:
-        if (verify_arch()) {
-            uint8_t out[128];
-            uint64_t vals[6] = {dirty_traps, flag_leaks, (cr4_protection & CR4_SMEP) != 0u,
-                                (cr4_protection & CR4_SMAP) != 0u, (cr4_protection & CR4_UMIP) != 0u, umip_vec};
-            int64_t n = ud_aln_fmt_arch(out, sizeof out, (const uint8_t *)vals, sizeof vals);
-            if (n > 0) os_write((const char *)out, (size_t)n);
-        } else {
-            os_print("error: invalid ELF arch state\n");
+    if (!idc) return 0;
+    uint8_t out[160], pbuf[960];
+    if (idc == 1) {
+        int64_t meta = (proc[0].state & 0xFF) | (((cr4_protection & CR4_UMIP) != 0u) << 8);
+        int64_t r = ud_aln_rogue_plan((const uint8_t *)args, cstrlen(args), out, sizeof out, meta);
+        if (r < 0) {
+            os_write((const char *)out, (size_t)(-r));
+            return 1;
         }
+        if (!run_expect(&proc[3], &rogue, 0, (unsigned)(r & 0xFF), 0, FAULTED, r >> 8))
+            os_print("error: unexpected rogue result\n");
         return 1;
-    case 9:
-        os_print(verify_kv_bounds() ? "elf-kv-bounds ok\n" : "error: invalid KV bounds\n");
-        return 1;
-    case 10:
-    case 11:
-        os_print(pair(idc == 10 ? DEMO_SEND : DEMO_SEND_WRITE, DEMO_RECV, 1) ?
-                 "elf-move ok: receiver verified page\n" : "error: elf-move failed\n");
-        return 1;
-    case 12:
-        os_print(pair(BENCH_SYS, BENCH_SYS, 0) ? "elf-bench-sys ok\n" : "error: elf-bench-sys failed\n");
-        return 1;
-    case 13:
-        os_print(pair(BENCH_SEND, BENCH_RECV, 0) ? "elf-bench-move ok\n" : "error: elf-bench-move failed\n");
-        return 1;
-    default:
-        return 0;
     }
+    if (idc == 8) {
+        run_verify_arch();
+        return 1;
+    }
+    int ok = 0;
+    switch (idc) {
+    case 2: ok = os_kv_start(); break;
+    case 3: ok = (proc[0].state == WAITING); break;
+    case 4: ok = pcid; break;
+    case 5:
+        pbuf[0] = 0;
+        ok = (ud_aln_elf_neg_test(elf_rogue, (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue,
+                                  elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1) && verify_rx_alias();
+        break;
+    case 6:
+        pbuf[0] = 1;
+        ok = ud_aln_elf_neg_test(elf_kv, (uintptr_t)elf_kv_end - (uintptr_t)elf_kv,
+                                 elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
+        break;
+    case 7: ok = verify_user_pointers(); break;
+    case 9:
+        ok = !alive(&proc[0]) && !start_service(KV_TEST_BUDGET) && proc[0].state == EXITED &&
+             proc[0].y == USER_SCHED_ROUNDS &&
+             ud_aln_service_clean((const uint8_t *)table[0][3], sizeof(table[0][3]), owners, sizeof owners) == 1 &&
+             ud_aln_verify_kv_bounds(pbuf, 32, pbuf + 32, 32) == 1;
+        break;
+    case 10: case 11: ok = pair(idc == 10 ? DEMO_SEND : DEMO_SEND_WRITE, DEMO_RECV, 1); break;
+    case 12: ok = pair(BENCH_SYS, BENCH_SYS, 0); break;
+    case 13: ok = pair(BENCH_SEND, BENCH_RECV, 0); break;
+    }
+    int64_t n = ud_aln_ucmd_msg(out, sizeof out, idc, ok);
+    if (n > 0) os_write((const char *)out, (size_t)n);
+    return 1;
 }

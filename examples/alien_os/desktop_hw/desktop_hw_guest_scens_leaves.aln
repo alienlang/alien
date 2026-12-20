@@ -161,14 +161,14 @@
 
 ;; Freestanding Typed Alien-S Scenarios B and D event/passphrase state-machine leaves.
 (def xa-dhw-scens-sm-bd-src ()
-  '(;; Scenario B event step: st[320] (0..56=header, 64..319=key_held[256]), ev[32]={type,code,val,ms}.
+  '(;; Scenario B event step: st[320] (0..56=header, 64..319=key_held[256]), ev at vm[960..992).
     ;; Returns 0=none, 1..3=reject reason, 4=allow_commit (dt stored at st[48]).
-    (def dhw_aln_scen_b_step ((st (slice u8 mut)) (ev (slice u8))) -> i64
-      (if (or (< (len st) 320) (< (len ev) 32)) (return 0))
-      (let* ((ty i64 (load-u64 ev 0))
-             (cd i64 (load-u64 ev 8))
-             (vl i64 (load-u64 ev 16))
-             (ms i64 (load-u64 ev 24))
+    (def dhw_aln_scen_b_step ((st (slice u8 mut)) (vm (slice u8))) -> i64
+      (if (or (< (len st) 320) (< (len vm) 992)) (return 0))
+      (let* ((ty i64 (load-u64 vm 960))
+             (cd i64 (load-u64 vm 968))
+             (vl i64 (load-u64 vm 976))
+             (ms i64 (load-u64 vm 984))
              (ov_ms i64 (load-u64 st 0))
              (last_ms i64 (load-u64 st 8))
              (have_foc i64 (load-u64 st 16))
@@ -207,13 +207,13 @@
             (if (> ms last_ms) (put-u64! st 8 ms))
             (return 0)))))
 
-    ;; Scenario D passphrase/lockout step: st[128] (0=plen,8=ovf,16=lockout,24=rej,32=unlocked,64..127=buf).
+    ;; Scenario D passphrase/lockout step: st[128], ev at vm[960..984), scr[640].
     ;; Returns 0=none, 1=lockout, 2=reject, 3=reject_overflow, 4=unlock_ok.
-    (def dhw_aln_scen_d_step ((st (slice u8 mut)) (ev (slice u8)) (scr (slice u8 mut))) -> i64
-      (if (or (< (len st) 128) (< (len ev) 24) (< (len scr) 640)) (return 0))
-      (let* ((ty i64 (load-u64 ev 0))
-             (cd i64 (load-u64 ev 8))
-             (vl i64 (load-u64 ev 16))
+    (def dhw_aln_scen_d_step ((st (slice u8 mut)) (vm (slice u8)) (scr (slice u8 mut))) -> i64
+      (if (or (< (len st) 128) (< (len vm) 984) (< (len scr) 640)) (return 0))
+      (let* ((ty i64 (load-u64 vm 960))
+             (cd i64 (load-u64 vm 968))
+             (vl i64 (load-u64 vm 976))
              (plen i64 (load-u64 st 0)))
         (if (and (= ty 2) (= vl 1))
           (progn
@@ -244,19 +244,19 @@
 
 ;; Freestanding Typed Alien-S Scenarios E and F containment evaluators and pointer-routing leaves.
 (def xa-dhw-scens-sm-ef-src ()
-  '(;; Scenario E per-run containment predicate: evaluates g_r3_ctx (184B) for test kind 0..6.
+  '(;; Scenario E per-run containment predicate: evaluates r3_ctx at vm[384..568) for test kind 0..6.
     ;; kind: 0=strip_pf, 1=tpm_pf, 2=ss_pf(extra=rflags), 3=df_clean(extra=rflags),
     ;;       4=clean_exit0, 5=clip_rej_code, 6=preempt_ok(extra=preempt_ms).
-    (def dhw_aln_scen_e_check_run ((ctx (slice u8)) (rc i64) (kind i64) (extra i64)) -> i64
-      (if (< (len ctx) 184) (return 0))
-      (let* ((ex_cln i64 (load-u32 ctx 124))
-             (flt i64 (load-u32 ctx 128))
-             (fvec i64 (load-u32 ctx 132))
-             (fcr2 i64 (load-u64 ctx 136))
-             (ferr i64 (load-u64 ctx 144))
-             (ccnt i64 (load-u32 ctx 160))
-             (aexit i64 (load-u32 ctx 168))
-             (dfnz i64 (load-u32 ctx 172)))
+    (def dhw_aln_scen_e_check_run ((vm (slice u8)) (rc i64) (kind i64) (extra i64)) -> i64
+      (if (< (len vm) 568) (return 0))
+      (let* ((ex_cln i64 (load-u32 vm 508))
+             (flt i64 (load-u32 vm 512))
+             (fvec i64 (load-u32 vm 516))
+             (fcr2 i64 (load-u64 vm 520))
+             (ferr i64 (load-u64 vm 528))
+             (ccnt i64 (load-u32 vm 544))
+             (aexit i64 (load-u32 vm 552))
+             (dfnz i64 (load-u32 vm 556)))
         (if (= kind 0)
           (if (and (< rc 0) (!= flt 0) (= fvec 14) (= fcr2 16777216) (= (bit-and ferr 6) 6)) (return 1) (return 0)))
         (if (= kind 1)
@@ -273,9 +273,9 @@
           (if (and (< rc 0) (!= flt 0) (= fvec 32) (< extra 50)) (return 1) (return 0)))
         (return 0)))
 
-    ;; Scenario E containment evaluator: validates raw Ring-3 run outcomes in[0..256) and writes vals[23] to out[0..184).
-    (def dhw_aln_scen_e_eval ((in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) 256) (< (len out) 184)) (return -1))
+    ;; Scenario E containment evaluator: validates raw Ring-3 run outcomes in[0..256) and writes vals[23] to vm.aux (vm[576..760)).
+    (def dhw_aln_scen_e_eval ((in (slice u8)) (vm (slice u8 mut))) -> i64
+      (if (or (< (len in) 256) (< (len vm) 760)) (return -1))
       (let* ((tpm_ok i64 (load-u64 in 0)) (tpm_wr_rej i64 (load-u64 in 8))
              (tw0 i64 (load-u64 in 16)) (tw1 i64 (load-u64 in 24))
              (r3c i64 (load-u64 in 32)) (pre_fnv i64 (load-u64 in 40)) (pre_full i64 (load-u64 in 48))
@@ -297,23 +297,23 @@
                               (!= strip_pf 0) (!= tpm_pf 0) (>= c_strip_rej 1) (= st_int 1)
                               (!= ss_pf 0) (!= df_cln 0) (= dom_iso 1) (!= tramp_ok 0)
                               (= clip_ok 1) (= fb_int 1) (!= pre_ok 0)) 1 0)))
-        (put-u64! out 0 ok) (put-u64! out 8 r3c) (put-u64! out 16 strip_pf)
-        (put-u64! out 24 tpm_pf) (put-u64! out 32 ss_pf) (put-u64! out 40 df_cln)
-        (put-u64! out 48 dom_iso) (put-u64! out 56 tramp_ok) (put-u64! out 64 crej)
-        (put-u64! out 72 fb_int) (put-u64! out 80 pre_ok) (put-u64! out 88 pre_vec)
-        (put-u64! out 96 pre_ms) (put-u64! out 104 cr4v) (put-u64! out 112 cr2_s)
-        (put-u64! out 120 cr2_t) (put-u64! out 128 c_strip_rej) (put-u64! out 136 st_int)
-        (put-u64! out 144 tw0) (put-u64! out 152 tw1) (put-u64! out 160 tpm_wr_rej)
-        (put-u64! out 168 post_fnv) (put-u64! out 176 post_full)
+        (put-u64! vm 576 ok) (put-u64! vm 584 r3c) (put-u64! vm 592 strip_pf)
+        (put-u64! vm 600 tpm_pf) (put-u64! vm 608 ss_pf) (put-u64! vm 616 df_cln)
+        (put-u64! vm 624 dom_iso) (put-u64! vm 632 tramp_ok) (put-u64! vm 640 crej)
+        (put-u64! vm 648 fb_int) (put-u64! vm 656 pre_ok) (put-u64! vm 664 pre_vec)
+        (put-u64! vm 672 pre_ms) (put-u64! vm 680 cr4v) (put-u64! vm 688 cr2_s)
+        (put-u64! vm 696 cr2_t) (put-u64! vm 704 c_strip_rej) (put-u64! vm 712 st_int)
+        (put-u64! vm 720 tw0) (put-u64! vm 728 tw1) (put-u64! vm 736 tpm_wr_rej)
+        (put-u64! vm 744 post_fnv) (put-u64! vm 752 post_full)
         (return ok)))
 
-    ;; Scenario F pointer-routing step: st[64]={x,y,mode,clicks,disp,own,drop,raw_auth}, ev[24], pargs[80].
+    ;; Scenario F pointer-routing step: st[64], ev at vm[960..984), pargs written to vm.aux[0..80) (vm[576..656)).
     ;; Returns 0=none, 1=enter_consent, 2=enter_lock, 3=do_ptr_route (ev_type=999 records route=ev_code).
-    (def dhw_aln_scen_f_step ((st (slice u8 mut)) (ev (slice u8)) (pargs (slice u8 mut))) -> i64
-      (if (or (< (len st) 64) (< (len ev) 24) (< (len pargs) 80)) (return 0))
-      (let* ((ty i64 (load-u64 ev 0))
-             (cd i64 (load-u64 ev 8))
-             (vl i64 (load-u64 ev 16)))
+    (def dhw_aln_scen_f_step ((st (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (if (or (< (len st) 64) (< (len vm) 984)) (return 0))
+      (let* ((ty i64 (load-u64 vm 960))
+             (cd i64 (load-u64 vm 968))
+             (vl i64 (load-u64 vm 976)))
         (if (= ty 999)
           (progn
             (if (= cd 1) (put-u64! st 32 (+ (load-u64 st 32) 1))
@@ -330,7 +330,7 @@
           (progn (put-u64! st 16 2) (return 2)))
         (if (and (= ty 4) (= vl 1))
           (let* ((ra i64 (if (!= (bit-and cd 256) 0) 1 0))
-                 (dmy i64 (call-leaf dhw_aln_scen_f_pargs pargs (load-u64 st 0) (load-u64 st 8) (load-u64 st 16) ra)))
+                 (dmy i64 (call-leaf dhw_aln_scen_f_pargs vm (load-u64 st 0) (load-u64 st 8) (load-u64 st 16) ra)))
             (put-u64! st 24 (+ (load-u64 st 24) 1))
             (put-u64! st 56 ra)
             (return 3)))
@@ -338,50 +338,50 @@
 
 ;; Freestanding Typed Alien-S Scenario G vector builder and Scenario I interactive state machine.
 (def xa-dhw-scens-sm-gi-src ()
-  '(;; Build Scenario G vector (group 0=ptr, 1=layer, 2=burn, 3=dag, 4=commit; idx 0..3) into out[232].
+  '(;; Build Scenario G vector (group 0=ptr, 1=layer, 2=burn, 3=dag, 4=commit; idx 0..3) into vm.aux (vm[576..808)).
     ;; Returns expected leaf result for (group, idx), or -1 on invalid selector.
-    (def dhw_aln_scen_g_vec ((out (slice u8 mut)) (group i64) (idx i64)) -> i64
-      (if (or (< (len out) 232) (< idx 0) (> idx 3)) (return -1))
-      (let* ((i i64 0)) (while (< i 232) (put-u64! out i 0) (set! i (+ i 8))))
+    (def dhw_aln_scen_g_vec ((vm (slice u8 mut)) (group i64) (idx i64)) -> i64
+      (if (or (< (len vm) 808) (< idx 0) (> idx 3)) (return -1))
+      (let* ((i i64 0)) (while (< i 232) (put-u64! vm (+ 576 i) 0) (set! i (+ i 8))))
       (if (= group 0)
         (progn
-          (put-u64! out 0 (if (= idx 2) 0 1))
-          (put-u64! out 8 (if (= idx 1) 1 0))
-          (put-u64! out 32 (if (= idx 3) 1 0))
-          (put-u64! out 48 1) (put-u64! out 56 1) (put-u64! out 64 1)
+          (put-u64! vm 576 (if (= idx 2) 0 1))
+          (put-u64! vm 584 (if (= idx 1) 1 0))
+          (put-u64! vm 608 (if (= idx 3) 1 0))
+          (put-u64! vm 624 1) (put-u64! vm 632 1) (put-u64! vm 640 1)
           (if (= idx 0) (return 2) (if (= idx 1) (return 1) (return 0)))))
       (if (= group 1)
         (progn
-          (put-u64! out 0 (if (= idx 3) 4 0))
-          (put-u64! out 8 (if (= idx 1) 4 (if (= idx 3) 3 1)))
-          (put-u64! out 16 (if (= idx 3) 0 3))
-          (put-u64! out 24 (if (>= idx 2) 1 0))
+          (put-u64! vm 576 (if (= idx 3) 4 0))
+          (put-u64! vm 584 (if (= idx 1) 4 (if (= idx 3) 3 1)))
+          (put-u64! vm 592 (if (= idx 3) 0 3))
+          (put-u64! vm 600 (if (>= idx 2) 1 0))
           (if (or (= idx 0) (= idx 3)) (return 1) (return 0))))
       (if (= group 2)
         (progn
-          (put-u64! out 0 (if (= idx 1) 0 1)) (put-u64! out 8 1)
-          (put-u64! out 16 5) (put-u64! out 24 5) (put-u64! out 32 2) (put-u64! out 40 2)
-          (put-u64! out 48 1000) (put-u64! out 56 5000) (put-u64! out 64 1)
-          (put-u64! out 80 (if (= idx 3) 2 0))
-          (put-u64! out 88 (if (= idx 2) 5 4)) (put-u64! out 96 (if (= idx 2) 5 4))
+          (put-u64! vm 576 (if (= idx 1) 0 1)) (put-u64! vm 584 1)
+          (put-u64! vm 592 5) (put-u64! vm 600 5) (put-u64! vm 608 2) (put-u64! vm 616 2)
+          (put-u64! vm 624 1000) (put-u64! vm 632 5000) (put-u64! vm 640 1)
+          (put-u64! vm 656 (if (= idx 3) 2 0))
+          (put-u64! vm 664 (if (= idx 2) 5 4)) (put-u64! vm 672 (if (= idx 2) 5 4))
           (if (= idx 0) (return 1) (return 0))))
       (if (= group 3)
         (progn
-          (put-u64! out 0 (if (= idx 0) 1 (if (= idx 1) 3 (if (= idx 2) 7 0))))
-          (put-u64! out 8 (if (= idx 3) 1 0))
-          (put-u64! out 16 (if (= idx 0) 7 (if (= idx 1) 3 1)))
+          (put-u64! vm 576 (if (= idx 0) 1 (if (= idx 1) 3 (if (= idx 2) 7 0))))
+          (put-u64! vm 584 (if (= idx 3) 1 0))
+          (put-u64! vm 592 (if (= idx 0) 7 (if (= idx 1) 3 1)))
           (if (= idx 0) (return 1) (return 0))))
       (if (= group 4)
         (progn
-          (put-u64! out 0 1) (put-u64! out 16 1) (put-u64! out 24 1) (put-u64! out 32 1)
-          (put-u64! out 40 6) (put-u64! out 48 6)
-          (put-u64! out 56 1) (put-u64! out 64 1) (put-u64! out 72 1)
-          (put-u64! out 80 1) (put-u64! out 88 1) (put-u64! out 96 1)
-          (put-u64! out 104 1) (put-u64! out 112 1) (put-u64! out 128 1)
-          (put-u64! out 136 3) (put-u64! out 144 (if (= idx 2) 1 2)) (put-u64! out 152 1)
-          (put-u64! out 160 304000) (put-u64! out 168 4194304)
-          (put-u64! out 176 (if (= idx 3) 0 2)) (put-u64! out 200 2)
-          (put-u64! out 208 (if (= idx 1) 1 0)) (put-u64! out 216 100)
+          (put-u64! vm 576 1) (put-u64! vm 592 1) (put-u64! vm 600 1) (put-u64! vm 608 1)
+          (put-u64! vm 616 6) (put-u64! vm 624 6)
+          (put-u64! vm 632 1) (put-u64! vm 640 1) (put-u64! vm 648 1)
+          (put-u64! vm 656 1) (put-u64! vm 664 1) (put-u64! vm 672 1)
+          (put-u64! vm 680 1) (put-u64! vm 688 1) (put-u64! vm 704 1)
+          (put-u64! vm 712 3) (put-u64! vm 720 (if (= idx 2) 1 2)) (put-u64! vm 728 1)
+          (put-u64! vm 736 304000) (put-u64! vm 744 4194304)
+          (put-u64! vm 752 (if (= idx 3) 0 2)) (put-u64! vm 776 2)
+          (put-u64! vm 784 (if (= idx 1) 1 0)) (put-u64! vm 792 100)
           (if (= idx 0) (return 1) (return 0))))
       (return -1))
 
@@ -396,15 +396,15 @@
       (let* ((i i64 0)) (while (< i 64) (put-u64! st (+ 64 i) 0) (set! i (+ i 8))))
       (return 0))
 
-    ;; Scenario I interactive event step: st[224], ev[48]={ty,cd,vl,seq,ev_sak,post_sak}, scr[640].
-    ;; Returns: 0=none, 1=strip_flush (preset at st[208]), 2=route_commit, 3=unlock_flush, 4=need_ptr_route (rargs at st[128..208)).
-    (def dhw_aln_scen_i_step ((st (slice u8 mut)) (ev (slice u8)) (scr (slice u8 mut))) -> i64
-      (if (or (< (len st) 224) (< (len ev) 48) (< (len scr) 640)) (return 0))
-      (let* ((ty i64 (load-u64 ev 0))
-             (cd i64 (load-u64 ev 8))
-             (vl i64 (load-u64 ev 16))
-             (ev_sak i64 (load-u64 ev 32))
-             (post_sak i64 (load-u64 ev 40))
+    ;; Scenario I interactive event step: st[224], ev at vm[960..1008), scr[640].
+    ;; Returns: 0=none, 1=strip_flush (preset at st[208]), 2=route_commit, 3=unlock_flush, 4=need_ptr_route (rargs in vm[576..656)).
+    (def dhw_aln_scen_i_step ((st (slice u8 mut)) (vm (slice u8 mut)) (scr (slice u8 mut))) -> i64
+      (if (or (< (len st) 224) (< (len vm) 1008) (< (len scr) 640)) (return 0))
+      (let* ((ty i64 (load-u64 vm 960))
+             (cd i64 (load-u64 vm 968))
+             (vl i64 (load-u64 vm 976))
+             (ev_sak i64 (load-u64 vm 992))
+             (post_sak i64 (load-u64 vm 1000))
              (acked i64 (load-u64 st 0))
              (locked i64 (load-u64 st 8))
              (fdom i64 (load-u64 st 16))
@@ -457,9 +457,9 @@
                  (auth i64 (if (!= (bit-and cd 256) 0) 1 0))
                  (instrip i64 (if (and (>= cy 0) (< cy 40)) 1 0))
                  (hit i64 (if (and (>= cx 80) (< cx 1180) (>= cy 92) (< cy 618)) 1 0)))
-            (put-u64! st 128 auth) (put-u64! st 136 instrip)
-            (put-u64! st 144 0) (put-u64! st 152 0) (put-u64! st 160 0) (put-u64! st 168 0)
-            (put-u64! st 176 hit) (put-u64! st 184 hit) (put-u64! st 192 hit) (put-u64! st 200 0)
+            (put-u64! vm 576 auth) (put-u64! vm 584 instrip)
+            (put-u64! vm 592 0) (put-u64! vm 600 0) (put-u64! vm 608 0) (put-u64! vm 616 0)
+            (put-u64! vm 624 hit) (put-u64! vm 632 hit) (put-u64! vm 640 hit) (put-u64! vm 648 0)
             (return 4)))
         (return 0)))))
 

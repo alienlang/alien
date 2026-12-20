@@ -295,51 +295,7 @@ int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t ar
     return rc;
 }
 
-int run_ring3_domain(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0) {
-    return run_ring3_domain_ex(dom_id, entry_fn, arg0, 0u, 625000u);
-}
-
 void guest_main(void) {
     init_hw_isolation();
-
-    const DhwBootInfo *bi = (const DhwBootInfo *)(uintptr_t)DHW_BOOTINFO_GPA;
-    if (bi->magic != DHW_BOOTINFO_MAGIC) {
-        serial_puts("DESKTOP_HW_ERR bad_bootinfo_magic\n");
-        return;
-    }
-    uint32_t probe[8] = {
-        mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_MAGIC),
-        mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_DEVICE_ID),
-        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_MAGIC),
-        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_DEVICE_ID),
-        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_MAGIC),
-        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_DEVICE_ID),
-        mmio_r32(DHW_KS_MMIO_BASE + DHW_KS_REG_MAGIC),
-        mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_LOC_STATE_0)
-    };
-    if (dhw_aln_check_dev_probe((const uint8_t *)probe, sizeof probe) != 1) {
-        serial_puts("DESKTOP_HW_ERR device_probe_failed\n");
-        return;
-    }
-
-    mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FB_GPA, (uint32_t)DHW_FB_GPA);
-    uint64_t bv[1] = {bi->scenario};
-    serial_emit_fmt(0, 0, bv, 1u);
-
-    uint32_t qms = bi->quiet_window_ms ? bi->quiet_window_ms : 400u;
-    switch (bi->scenario) {
-    case DHW_SCEN_A: run_guest_scenario_a(); break;
-    case DHW_SCEN_B: run_guest_scenario_b(qms); break;
-    case DHW_SCEN_C: run_guest_scenario_c(); break;
-    case DHW_SCEN_D: run_guest_scenario_d(); break;
-    case DHW_SCEN_E: run_guest_scenario_e(bi->sealed_wctr); break;
-    case DHW_SCEN_F: run_guest_scenario_f(); break;
-    case DHW_SCEN_G: run_guest_scenario_g(bi->sealed_wctr); break;
-    case DHW_SCEN_H: run_guest_scenario_h(bi->blk_op); break;
-    case DHW_SCEN_I: run_guest_scenario_i(bi->interactive_flags); break;
-    default:
-        serial_puts("DESKTOP_HW_ERR unknown_scenario\n");
-        return;
-    }
-    serial_puts("DESKTOP_HW_OK\n");
+    dhw_run_guest_orch();
 }

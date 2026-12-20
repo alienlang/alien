@@ -1,0 +1,590 @@
+;;; Pure-Alien Linux KVM/POSIX syscall orchestration for kvm_boot: KVM device opening,
+;;; VM creation and teardown, ioctl dispatch, stdin polling, TTY/watchdog control,
+;;; warm-RAM mmap/disk hashing, and Linux posix_spawn/clone readiness baselines.
+
+(module kvm_boot_sys
+  (export
+    err-str kvm-open-checked vm-destroy vm-create-mode kvm-ioctl poll-stdin
+    same-inode-p is-exec-reg-p open-reg-file arm-watchdog tty-enter tty-restore
+    warm-pread-disk warm-capture-ram unmap-guest-ram bench-spawn-mode bench-fork-mode
+    close-fd clear-alarm sched-getaffinity sched-setaffinity)
+
+  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
+  (extern-c c-stop-signal "kb_stop_signal" () -> i32)
+  (extern-c c-errno "kb_errno" () -> i32)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-open2 "kb_open2" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-ioctl "kb_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+  (extern-c c-fcntl-setfd "kb_fcntl_setfd" ((fd i32) (val i32)) -> i32)
+  (extern-c c-stat-info "kb_stat_info" ((path c-str) (fd i32) (out4 c-ptr)) -> i32)
+  (extern-c c-set-stop-run "kb_set_stop_run" ((run c-ptr)) -> void)
+  (extern-c c-unmap-stop-run "kb_unmap_stop_run" ((run c-ptr) (sz u64)) -> void)
+  (extern-c c-install-stop-sig "kb_install_stop_sig" ((sig i32) (unblock i32)) -> i32)
+  (extern-c c-vm-prep-elf "kb_vm_prep_elf" ((kern c-str) (slot i32) (hybrid i32) (out-entry c-ptr)) -> i32)
+  (extern-c c-vm-bind-ram "kb_vm_bind_ram_vblk" ((vm c-ptr) (slot i32) (hybrid i32) (ro i32)) -> i32)
+  (extern-c c-vm-free-elf "kb_vm_free_elf" ((slot i32)) -> void)
+  (extern-c c-vblk-open "kb_vblk_open_disk" ((vm c-ptr) (disk c-str) (ro i32)) -> i32)
+  (extern-c c-fork-child "kb_fork_exec_child"
+    ((base c-str) (use-ns i32) (wfd i32) (umap c-str) (ulen u64) (gmap c-str) (glen u64)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (tmo i32)) -> i32)
+  (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> u64)
+  (extern-c c-munmap "munmap" ((addr u64) (len u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((addr u64) (len u64) (prot i32)) -> i32)
+  (extern-c c-madvise "madvise" ((addr u64) (len u64) (adv i32)) -> i32)
+  (extern-c c-alarm "alarm" ((secs u32)) -> u32)
+  (extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+  (extern-c c-isatty "isatty" ((fd i32)) -> i32)
+  (extern-c c-tcgetattr "tcgetattr" ((fd i32) (tio c-ptr)) -> i32)
+  (extern-c c-tcsetattr "tcsetattr" ((fd i32) (act i32) (tio c-ptr)) -> i32)
+  (extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-sched-getaffinity "sched_getaffinity" ((pid i32) (sz u64) (buf c-ptr)) -> i32)
+  (extern-c c-sched-setaffinity "sched_setaffinity" ((pid i32) (sz u64) (buf c-ptr)) -> i32)
+  (extern-c c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-getegid "getegid" () -> u32)
+  (extern-c c-fa-init "posix_spawn_file_actions_init" ((fa c-ptr)) -> i32)
+  (extern-c c-fa-dup2 "posix_spawn_file_actions_adddup2" ((fa c-ptr) (fd i32) (nfd i32)) -> i32)
+  (extern-c c-fa-destroy "posix_spawn_file_actions_destroy" ((fa c-ptr)) -> i32)
+  (extern-c c-pspawn "posix_spawn"
+    ((pid c-ptr) (path c-str) (fa c-ptr) (attr c-ptr) (argv c-ptr) (envp c-ptr)) -> i32)
+
+  ;; Close a POSIX file descriptor.
+  (def close-fd ((fd i64)) -> i64 !ffi (c-close fd))
+
+  ;; Cancel any pending SIGALRM watchdog timer.
+  (def clear-alarm () -> i64 !ffi (c-alarm 0))
+
+  ;; Query current thread CPU affinity mask into 128-byte cpu_set_t buffer.
+  (def sched-getaffinity ((buf int)) -> i64 !ffi (c-sched-getaffinity 0 128 buf))
+
+  ;; Set current thread CPU affinity mask from 128-byte cpu_set_t buffer.
+  (def sched-setaffinity ((buf int)) -> i64 !ffi (c-sched-setaffinity 0 128 buf))
+
+  ;; Measure NUL-terminated C string length bounded to 256 bytes.
+  (def- cstr-len-loop ((p int) (i i64)) -> i64 !ffi
+    (if (or (fx>= i 256) (fx= (ffi-read-u8 p i) 0)) i (cstr-len-loop p (fx+ i 1))))
+
+  ;; Convert a POSIX errno value into its strerror diagnostic string.
+  (def err-str ((e i64)) -> str !ffi
+    (let ((p (c-strerror e)))
+      (if (= p 0) (str e) (ffi-read-str p (cstr-len-loop p 0)))))
+
+  ;; True when mmap returned NULL or MAP_FAILED ((void *)-1).
+  (def- mmap-failed-p ((p int)) -> bool
+    (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+  ;; Read signed 32-bit fd stored at vm+off (-1 when closed).
+  (def- vm-fd-at ((vm int) (off i64)) -> i64 !ffi
+    (let ((v (ffi-read-u32 vm off)))
+      (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+  ;; Open and validate /dev/kvm (char device, KVM API v12); returns fd >= 0, -77 on skip, or -1.
+  (def kvm-open-checked ((kvm-dev str)) -> i64 (!io !ffi)
+    (let ((fd (c-open2 kvm-dev 526594)))
+      (if (fx< fd 0)
+        (let ((e (c-errno)))
+          (if (or (fx= e 2) (fx= e 19) (fx= e 13) (fx= e 1) (fx= e 21) (fx= e 6) (fx= e 20))
+            (progn (print-err (cat "[SKIP] kvm_boot: " kvm-dev " unavailable: " (err-str e))) -77)
+            (progn (print-err (cat "kvm_boot: open " kvm-dev ": " (err-str e))) -1)))
+        (let* ((st (ffi-alloc-buf 32))
+               (sr (if (= st 0) -1 (c-stat-info "" fd st)))
+               (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
+               (_ (if (not (= st 0)) (ffi-free-buf st 32) nil)))
+          (if (or (not (fx= sr 0)) (not (= (fxand (if (fixnump mode) mode 0) 61440) 8192)))
+            (progn
+              (print-err (cat "[SKIP] kvm_boot: " kvm-dev " is not a character device"))
+              (c-close fd)
+              -77)
+            (let ((api (c-ioctl fd 44544 0)))
+              (if (fx= api 12)
+                fd
+                (let ((e (c-errno)))
+                  (c-close fd)
+                  (cond
+                    ((and (fx< api 0) (or (fx= e 25) (fx= e 22)))
+                     (print-err (cat "[SKIP] kvm_boot: " kvm-dev " is not a KVM device: " (err-str e))) -77)
+                    ((fx< api 0)
+                     (print-err (cat "kvm_boot: KVM_GET_API_VERSION: " (err-str e))) -1)
+                    (t
+                     (print-err (cat "kvm_boot: unsupported KVM API version " (str api) " (need 12)")) -1))))))))))
+
+  ;; Configure KVM_SET_SIGNAL_MASK so SIGUSR1 wakes KVM_RUN, falling back to SIG_UNBLOCK.
+  (def- vm-set-signal-mask ((vcpu-fd i64)) -> bool (!io !ffi)
+    (let ((buf (ffi-alloc-buf 288)))
+      (if (= buf 0)
+        nil
+        (let* ((cur buf)
+               (kicks (ffi-ptr-add buf 128))
+               (sm (ffi-ptr-add buf 256))
+               (ok
+                 (if (not (fx= (c-sigprocmask 2 0 cur) 0))
+                   (progn (print-err (cat "kvm_boot: sigprocmask query: " (err-str (c-errno)))) nil)
+                   (let* ((lo (ffi-read-u32 cur 0))
+                          (hi (ffi-read-u32 cur 4)))
+                     (ffi-write-i32 sm 0 8)
+                     (ffi-write-i32 sm 4 (fxand lo (fxxor 4294967295 512)))
+                     (ffi-write-i32 sm 8 hi)
+                     (if (fx= (c-ioctl vcpu-fd 1074048651 sm) 0)
+                       t
+                       (progn
+                         (print-err (cat "kvm_boot: KVM_SET_SIGNAL_MASK failed ("
+                                         (err-str (c-errno)) "); falling back to SIG_UNBLOCK"))
+                         (ffi-write-i32 kicks 0 512)
+                         (if (fx= (c-sigprocmask 1 kicks 0) 0)
+                           t
+                           (progn (print-err (cat "kvm_boot: sigprocmask SIG_UNBLOCK: " (err-str (c-errno)))) nil))))))))
+          (ffi-free-buf buf 288)
+          ok))))
+
+  ;; Release kvm_run, vCPU fd, 8 MiB guest RAM, VM fd, KVM fd, and disk fd cleanly.
+  (def vm-destroy ((vm int)) -> bool !ffi
+    (let ((run (ffi-read-u64 vm 24))
+          (msz (ffi-read-u64 vm 32))
+          (vcpu-fd (vm-fd-at vm 8))
+          (ram (ffi-read-u64 vm 16))
+          (vm-fd (vm-fd-at vm 4))
+          (kvm-fd (vm-fd-at vm 0))
+          (disk-fd (vm-fd-at vm 12)))
+      (if (not (mmap-failed-p run)) (c-unmap-stop-run run msz) nil)
+      (if (fx>= vcpu-fd 0) (c-close vcpu-fd) nil)
+      (if (not (mmap-failed-p ram)) (c-munmap ram 8388608) nil)
+      (if (fx>= vm-fd 0) (c-close vm-fd) nil)
+      (if (fx>= kvm-fd 0) (c-close kvm-fd) nil)
+      (if (fx>= disk-fd 0) (c-close disk-fd) nil)
+      (ffi-write-i32 vm 0 -1)
+      (ffi-write-i32 vm 4 -1)
+      (ffi-write-i32 vm 8 -1)
+      (ffi-write-i32 vm 12 -1)
+      (ffi-write-u64 vm 16 0)
+      (ffi-write-u64 vm 24 0)
+      t))
+
+  ;; Create vCPU, map kvm_run, publish stop pointer, and arm KVM_SET_SIGNAL_MASK.
+  (def- vm-finish-vcpu ((vm int) (kvm-fd i64) (vm-fd i64)) -> i64 (!io !ffi)
+    (let ((vcpu-fd (c-ioctl vm-fd 44609 0)))
+      (if (fx< vcpu-fd 0)
+        (progn (print-err (cat "kvm_boot: KVM_CREATE_VCPU: " (err-str (c-errno)))) 1)
+        (progn
+          (ffi-write-i32 vm 8 vcpu-fd)
+          (let ((msz (c-ioctl kvm-fd 44548 0)))
+            (if (fx< msz 2352)
+              (progn (print-err (cat "kvm_boot: invalid KVM_GET_VCPU_MMAP_SIZE: " (str msz))) 1)
+              (let ((run (c-mmap 0 msz 3 1 vcpu-fd 0)))
+                (ffi-write-u64 vm 32 msz)
+                (ffi-write-u64 vm 24 run)
+                (if (mmap-failed-p run)
+                  (progn (print-err (cat "kvm_boot: mmap kvm_run: " (err-str (c-errno)))) 1)
+                  (progn
+                    (c-set-stop-run run)
+                    (if (vm-set-signal-mask vcpu-fd) 0 1))))))))))
+
+  ;; Allocate 8 MiB guest RAM, copy ELF + register KVM memory slots, and finish vCPU setup.
+  (def- vm-setup-mem-vcpu ((vm int) (kvm-fd i64) (slot i64) (hybrid i64) (ro i64) (warm bool)) -> i64 (!io !ffi)
+    (let ((vm-fd (c-ioctl kvm-fd 44545 0)))
+      (if (fx< vm-fd 0)
+        (progn (print-err (cat "kvm_boot: KVM_CREATE_VM: " (err-str (c-errno)))) 1)
+        (progn
+          (ffi-write-i32 vm 4 vm-fd)
+          (if (and (fx> (c-ioctl kvm-fd 44547 4) 0)
+                   (not (fx= (c-ioctl vm-fd 44615 4294692864) 0)))
+            (progn (print-err (cat "kvm_boot: KVM_SET_TSS_ADDR: " (err-str (c-errno)))) 1)
+            (let ((ram (c-mmap 0 8388608 3 34 -1 0)))
+              (ffi-write-u64 vm 16 ram)
+              (cond
+                ((mmap-failed-p ram)
+                 (print-err (cat "kvm_boot: mmap 8 MiB guest RAM: " (err-str (c-errno)))) 1)
+                ((and warm (not (fx= (c-madvise ram 8388608 10) 0)))
+                 (print-err (cat "kvm_boot: MADV_DONTFORK guest RAM: " (err-str (c-errno)))) 1)
+                ((not (fx= (c-vm-bind-ram vm slot hybrid ro) 0)) 1)
+                (t (vm-finish-vcpu vm kvm-fd vm-fd)))))))))
+
+  ;; Load ELF, open backing disk, open /dev/kvm, create VM/RAM/vCPU; slot=-1 for transient ELF.
+  (def vm-create-mode ((vm int) (kvm-dev str) (kern str) (disk str) (slot i64) (flags i64)) -> i64 (!io !ffi)
+    (let* ((ro (if (not (fx= (fxand flags 1) 0)) 1 0))
+           (hybrid (if (not (fx= (fxand flags 2) 0)) 1 0))
+           (warm (or (fx>= slot 0) (not (fx= (fxand flags 8) 0))))
+           (ebuf (ffi-alloc-buf 8)))
+      (if (= ebuf 0)
+        1
+        (let ((erc (c-vm-prep-elf kern slot hybrid ebuf)))
+          (if (not (fx= erc 0))
+            (progn (ffi-free-buf ebuf 8) 1)
+            (let* ((entry (ffi-read-u64 ebuf 0))
+                   (_ (ffi-free-buf ebuf 8)))
+              (ffi-memset vm 0 496)
+              (ffi-write-i32 vm 0 -1)
+              (ffi-write-i32 vm 4 -1)
+              (ffi-write-i32 vm 8 -1)
+              (ffi-write-i32 vm 12 -1)
+              (ffi-write-u64 vm 64 entry)
+              (let ((rc
+                      (if (not (fx= (c-vblk-open vm disk ro) 0))
+                        1
+                        (let ((kfd (kvm-open-checked kvm-dev)))
+                          (if (fx< kfd 0)
+                            (if (fx= kfd -77) 77 1)
+                            (progn
+                              (ffi-write-i32 vm 0 kfd)
+                              (vm-setup-mem-vcpu vm kfd slot hybrid ro warm)))))))
+                (if (not (fx= rc 0)) (vm-destroy vm) nil)
+                (if (or (fx< slot 0) (not (fx= rc 0))) (c-vm-free-elf slot) nil)
+                rc)))))))
+
+  ;; Dispatch pinned x86-64 KVM vCPU/VM ioctl opcodes (0..9) without a C switch shim.
+  (def kvm-ioctl ((vm int) (op i64) (arg int)) -> i64 !ffi
+    (let ((kvm-fd (vm-fd-at vm 0))
+          (vm-fd (vm-fd-at vm 4))
+          (vcpu-fd (vm-fd-at vm 8)))
+      (cond
+        ((fx= op 0) (if (fx= (c-ioctl vcpu-fd 2156965505 arg) 0) 0 -1))
+        ((fx= op 1) (if (fx= (c-ioctl vcpu-fd 1083223682 arg) 0) 0 -1))
+        ((fx= op 2) (if (fx= (c-ioctl vcpu-fd 2167975555 arg) 0) 0 -1))
+        ((fx= op 3) (if (fx= (c-ioctl vcpu-fd 1094233732 arg) 0) 0 -1))
+        ((fx= op 4)
+         (cond
+           ((fx= (c-ioctl kvm-fd 3221794309 arg) 0) 0)
+           ((fx= (c-errno) 7) -2)
+           (t -1)))
+        ((fx= op 5) (if (fx= (c-ioctl vcpu-fd 1074310800 arg) 0) 0 -1))
+        ((fx= op 6) (if (fx> (c-ioctl kvm-fd 44547 136) 0) 1 0))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((log (ffi-alloc-buf 16)))
+           (if (= log 0)
+             -1
+             (let* ((_ (ffi-write-i32 log 0 (fx- op 6)))
+                    (_ (ffi-write-u64 log 8 arg))
+                    (rc (if (fx= (c-ioctl vm-fd 1074835010 log) 0) 0 -1)))
+               (ffi-free-buf log 16)
+               rc))))
+        ((fx= op 9)
+         (if (fx<= (c-ioctl kvm-fd 44547 190) 0)
+           -1
+           (let ((cap (ffi-alloc-buf 104)))
+             (if (= cap 0)
+               -1
+               (let* ((_ (ffi-write-i32 cap 0 190))
+                      (_ (ffi-write-u64 cap 8 1))
+                      (rc (if (fx= (c-ioctl vcpu-fd 1080602275 cap) 0) 0 -1)))
+                 (ffi-free-buf cap 104)
+                 rc)))))
+        (t -1))))
+
+  ;; Retry poll(2) across EINTR while checking async stop signals.
+  (def- poll-retry ((pfd int) (tmo i64)) -> i64 !ffi
+    (if (not (fx= (c-stop-signal) 0))
+      -2
+      (let ((rc (c-poll pfd 1 tmo)))
+        (if (and (fx< rc 0) (fx= (c-errno) 4)) (poll-retry pfd tmo) rc))))
+
+  ;; Retry read(2) on fd across EINTR while checking async stop signals.
+  (def- read-retry ((fd i64) (buf int) (cap i64)) -> i64 !ffi
+    (if (not (fx= (c-stop-signal) 0))
+      -2
+      (let ((n (c-read fd buf cap)))
+        (if (and (fx< n 0) (fx= (c-errno) 4)) (read-retry fd buf cap) n))))
+
+  ;; Poll stdin for interactive COM1 RX; returns >0 bytes, 0 timeout, -1 EOF, -2 stop, -3 err.
+  (def poll-stdin ((tmo i64) (buf int) (cap i64)) -> i64 !ffi
+    (let ((pfd (ffi-alloc-buf 8)))
+      (if (= pfd 0)
+        -3
+        (let* ((_ (ffi-write-i32 pfd 0 0))
+               (_ (ffi-write-u16 pfd 4 1))
+               (rc (poll-retry pfd tmo))
+               (rev (ffi-read-u16 pfd 6))
+               (_ (ffi-free-buf pfd 8)))
+          (cond
+            ((or (fx= rc -2) (not (fx= (c-stop-signal) 0))) -2)
+            ((fx< rc 0) -3)
+            ((fx= rc 0) 0)
+            ((not (fx= (fxand rev 17) 0))
+             (let ((n (read-retry 0 buf cap)))
+               (cond
+                 ((fx= n -2) -2)
+                 ((fx> n 0) n)
+                 ((fx= n 0) -1)
+                 (t (if (fx= (c-errno) 11) 0 -3)))))
+            ((not (fx= (fxand rev 40) 0)) -1)
+            (t 0))))))
+
+  ;; True when paths a and b are identical strings or resolve to the same (st_dev, st_ino).
+  (def same-inode-p ((a str) (b str)) -> bool !ffi
+    (if (equal a b)
+      t
+      (let ((buf (ffi-alloc-buf 64)))
+        (if (= buf 0)
+          nil
+          (let* ((sa buf)
+                 (sb (ffi-ptr-add buf 32))
+                 (ok (and (fx= (c-stat-info a -1 sa) 0)
+                          (fx= (c-stat-info b -1 sb) 0)
+                          (= (ffi-read-u64 sa 0) (ffi-read-u64 sb 0))
+                          (= (ffi-read-u64 sa 8) (ffi-read-u64 sb 8)))))
+            (ffi-free-buf buf 64)
+            ok)))))
+
+  ;; True when path is an executable regular file.
+  (def is-exec-reg-p ((path str)) -> bool !ffi
+    (let ((st (ffi-alloc-buf 32)))
+      (if (= st 0)
+        nil
+        (let* ((sr (c-stat-info path -1 st))
+               (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
+               (_ (ffi-free-buf st 32)))
+          (and (fx= sr 0)
+               (= (fxand (if (fixnump mode) mode 0) 61440) 32768)
+               (fx= (c-access path 1) 0))))))
+
+  ;; Open regular script file with O_RDONLY|O_CLOEXEC|O_NONBLOCK and store byte length in out-len.
+  (def open-reg-file ((path str) (out-len int)) -> i64 (!io !ffi)
+    (let ((fd (c-open2 path 526336)))
+      (if (fx< fd 0)
+        (progn (print-err (cat "kvm_boot: open script '" path "': " (err-str (c-errno)))) -1)
+        (let* ((st (ffi-alloc-buf 32))
+               (sr (if (= st 0) -1 (c-stat-info "" fd st)))
+               (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
+               (sz (if (fx= sr 0) (ffi-read-u64 st 24) 0))
+               (_ (if (not (= st 0)) (ffi-free-buf st 32) nil)))
+          (if (or (not (fx= sr 0))
+                  (not (= (fxand (if (fixnump mode) mode 0) 61440) 32768)))
+            (progn
+              (print-err (cat "kvm_boot: invalid script file '" path "' (not a regular file)"))
+              (c-close fd)
+              -1)
+            (progn (ffi-write-u64 out-len 0 sz) fd))))))
+
+  ;; Arm the SIGALRM script watchdog for secs seconds.
+  (def arm-watchdog ((secs i64)) -> i64 (!io !ffi)
+    (if (not (fx= (c-install-stop-sig 14 1) 0))
+      (progn (print-err (cat "kvm_boot: cannot arm the script watchdog: " (err-str (c-errno)))) -1)
+      (progn (c-alarm secs) 0)))
+
+  ;; Put interactive stdin into raw non-echo mode and install SIGINT/SIGTERM handlers.
+  (def tty-enter ((orig-tio int)) -> i64 (!io !ffi)
+    (if (fx= (c-isatty 0) 0)
+      0
+      (let ((saved
+              (if (not (fx= (c-tcgetattr 0 orig-tio) 0))
+                0
+                (let ((raw (ffi-alloc-buf 64)))
+                  (if (= raw 0)
+                    0
+                    (let* ((_ (ffi-memcpy raw orig-tio 60))
+                           (lf (ffi-read-u32 raw 12)))
+                      (ffi-write-i32 raw 12 (fxand lf (fxxor 4294967295 10)))
+                      (ffi-write-u8 raw 23 1)
+                      (ffi-write-u8 raw 22 0)
+                      (let ((ok (fx= (c-tcsetattr 0 0 raw) 0)))
+                        (ffi-free-buf raw 64)
+                        (if ok 1 0))))))))
+        (if (or (not (fx= (c-install-stop-sig 2 0) 0))
+                (not (fx= (c-install-stop-sig 15 0) 0)))
+          (progn
+            (print-err (cat "kvm_boot: sigaction SIGINT/SIGTERM: " (err-str (c-errno))))
+            (if (not (fx= saved 0)) (c-tcsetattr 0 0 orig-tio) nil)
+            -1)
+          saved))))
+
+  ;; Restore saved stdin termios attributes after interactive guest exit.
+  (def tty-restore ((saved i64) (orig-tio int)) -> bool !ffi
+    (if (not (fx= saved 0)) (c-tcsetattr 0 0 orig-tio) nil)
+    t)
+
+  ;; Read len bytes at offset off from fd via pread(2), retrying across EINTR and short reads.
+  (def- pread-loop ((fd i64) (buf int) (done i64) (len i64) (off i64)) -> i64 !ffi
+    (if (fx>= done len)
+      0
+      (let ((n (c-pread fd (ffi-ptr-add buf done) (fx- len done) (fx+ off done))))
+        (cond
+          ((fx> n 0) (pread-loop fd buf (fx+ done n) len off))
+          ((and (fx< n 0) (fx= (c-errno) 4)) (pread-loop fd buf done len off))
+          (t -1)))))
+
+  ;; Verify backing disk inode size equals len and read its full contents into buf.
+  (def warm-pread-disk ((vm int) (buf int) (len i64)) -> i64 !ffi
+    (let ((fd (vm-fd-at vm 12))
+          (st (ffi-alloc-buf 32)))
+      (if (or (fx< fd 0) (= st 0))
+        (progn (if (not (= st 0)) (ffi-free-buf st 32) nil) -1)
+        (let* ((sr (c-stat-info "" fd st))
+               (sz (if (fx= sr 0) (ffi-read-u64 st 24) -1))
+               (_ (ffi-free-buf st 32)))
+          (if (or (not (fx= sr 0)) (not (= sz len))) -1 (pread-loop fd buf 0 len 0))))))
+
+  ;; Snapshot 8 MiB guest RAM into an anonymous MADV_DONTFORK read-only mapping.
+  (def warm-capture-ram ((ram int)) -> int !ffi
+    (let ((clean (c-mmap 0 8388608 3 34 -1 0)))
+      (cond
+        ((mmap-failed-p clean) 0)
+        ((not (fx= (c-madvise clean 8388608 10) 0)) (c-munmap clean 8388608) 0)
+        (t
+         (ffi-memcpy clean ram 8388608)
+         (if (fx= (c-mprotect clean 8388608 1) 0) clean (progn (c-munmap clean 8388608) 0))))))
+
+  ;; Unmap an 8 MiB anonymous guest RAM snapshot if non-null.
+  (def unmap-guest-ram ((p int)) -> bool !ffi
+    (if (not (mmap-failed-p p)) (c-munmap p 8388608) nil)
+    t)
+
+  ;; Read exact 6-byte "ready\n" line from pipe fd, capture t1, and confirm clean EOF within 5 s.
+  (def- read-ready-loop ((fd i64) (buf int) (got i64)) -> i64 !ffi
+    (if (fx>= got 6)
+      0
+      (let ((n (c-read fd (ffi-ptr-add buf got) (fx- 6 got))))
+        (cond
+          ((fx> n 0) (read-ready-loop fd buf (fx+ got n)))
+          ((and (fx< n 0) (fx= (c-errno) 4)) (read-ready-loop fd buf got))
+          (t -1)))))
+
+  ;; Verify child emitted exact "ready\n" followed by EOF, recording arrival timestamp into out-t1.
+  (def- bench-read-ready ((fd i64) (out-t1 int)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 16)))
+      (if (= buf 0)
+        -1
+        (let ((rrc (read-ready-loop fd buf 0)))
+          (if (not (fx= rrc 0))
+            (progn (ffi-free-buf buf 16) -1)
+            (let* ((t1 (c-now-ns))
+                   (ok (equal (ffi-read-str buf 6) "ready\n")))
+              (ffi-write-u64 out-t1 0 t1)
+              (if (not ok)
+                (progn (ffi-free-buf buf 16) -1)
+                (let* ((pfd (ffi-ptr-add buf 8))
+                       (_ (ffi-write-i32 pfd 0 fd))
+                       (_ (ffi-write-u16 pfd 4 17))
+                       (prc (poll-retry pfd 5000)))
+                  (if (fx<= prc 0)
+                    (progn (ffi-free-buf buf 16) -1)
+                    (let ((tail (read-retry fd buf 1)))
+                      (ffi-free-buf buf 16)
+                      (if (fx= tail 0) 0 -1)))))))))))
+
+  ;; Retry waitpid(2) across EINTR until pid terminates.
+  (def- waitpid-retry ((pid i64) (st-buf int)) -> i64 !ffi
+    (let ((w (c-waitpid pid st-buf 0)))
+      (if (and (fx< w 0) (fx= (c-errno) 4)) (waitpid-retry pid st-buf) w)))
+
+  ;; Drain readiness pipe, reap child process, compute elapsed ns, and return (ok? . exit-code).
+  (def- bench-finish-child ((pid i64) (rfd i64) (t0 int) (out-ns int)) -> (pair bool i64) !ffi
+    (let ((scr (ffi-alloc-buf 16)))
+      (if (= scr 0)
+        (progn (c-close rfd) (c-kill pid 9) (cons nil -1))
+        (let* ((rok (bench-read-ready rfd scr))
+               (_ (c-close rfd))
+               (_ (if (not (fx= rok 0)) (c-kill pid 9) nil))
+               (st-ptr (ffi-ptr-add scr 8))
+               (w (waitpid-retry pid st-ptr))
+               (st (ffi-read-u32 st-ptr 0))
+               (t1 (ffi-read-u64 scr 0))
+               (_ (ffi-free-buf scr 16)))
+          (if (not (fx= w pid))
+            (cons nil -1)
+            (let ((code (if (fx= (fxand st 127) 0) (fxand (fxshr st 8) 255) -1)))
+              (if (or (not (fx= rok 0)) (not (fx= code 0)))
+                (cons nil code)
+                (progn (ffi-write-u64 out-ns 0 (- t1 t0)) (cons t 0)))))))))
+
+  ;; Write NUL-terminated ASCII string into arena at off and return its pointer.
+  (def- put-cstr ((arena int) (off i64) (s str)) -> int !ffi
+    (let ((p (ffi-ptr-add arena off)))
+      (ffi-write-bytes p (len s) s)
+      (ffi-write-u8 p (len s) 0)
+      p))
+
+  ;; Populate posix_spawn argv array in arena for either direct probe or unshare wrapper.
+  (def- build-spawn-argv ((arena int) (unshare str) (base str) (use-un bool)) -> bool !ffi
+    (let ((argv arena)
+          (str-base 96))
+      (if use-un
+        (let* ((p0 (put-cstr arena str-base unshare))
+               (o1 (fx+ str-base (fx+ (len unshare) 1)))
+               (p1 (put-cstr arena o1 "--user"))
+               (p2 (put-cstr arena (fx+ o1 8) "--map-root-user"))
+               (p3 (put-cstr arena (fx+ o1 24) "--mount"))
+               (p4 (put-cstr arena (fx+ o1 32) "--pid"))
+               (p5 (put-cstr arena (fx+ o1 40) "--fork"))
+               (p6 (put-cstr arena (fx+ o1 48) base)))
+          (ffi-write-u64 argv 0 p0)
+          (ffi-write-u64 argv 8 p1)
+          (ffi-write-u64 argv 16 p2)
+          (ffi-write-u64 argv 24 p3)
+          (ffi-write-u64 argv 32 p4)
+          (ffi-write-u64 argv 40 p5)
+          (ffi-write-u64 argv 48 p6)
+          (ffi-write-u64 argv 56 0)
+          t)
+        (let ((p0 (put-cstr arena str-base base)))
+          (ffi-write-u64 argv 0 p0)
+          (ffi-write-u64 argv 8 0)
+          t))))
+
+  ;; Measure Linux posix_spawn readiness (direct or wrapped in unshare); 0=ok, 1=unshare-skip, -1=err.
+  (def bench-spawn-mode ((unshare str) (base str) (out-ns int)) -> i64 !ffi
+    (let* ((use-un (fx> (len unshare) 0))
+           (arena-sz (fx+ 256 (fx+ (len unshare) (len base))))
+           (arena (ffi-alloc-buf arena-sz))
+           (ctl (if (= arena 0) 0 (ffi-alloc-buf 104))))
+      (if (or (= arena 0) (= ctl 0))
+        (progn
+          (if (not (= arena 0)) (ffi-free-buf arena arena-sz) nil)
+          (if (not (= ctl 0)) (ffi-free-buf ctl 104) nil)
+          -1)
+        (let* ((_ (build-spawn-argv arena unshare base use-un))
+               (envp (ffi-ptr-add arena 64))
+               (pfd ctl)
+               (pid-ptr (ffi-ptr-add ctl 8))
+               (fa (ffi-ptr-add ctl 16))
+               (t0 (c-now-ns)))
+          (ffi-write-u64 envp 0 0)
+          (if (not (fx= (c-pipe2 pfd 524288) 0))
+            (progn (ffi-free-buf ctl 104) (ffi-free-buf arena arena-sz) -1)
+            (let ((rfd (ffi-read-u32 pfd 0))
+                  (wfd (ffi-read-u32 pfd 4)))
+              (if (not (fx= (c-fa-init fa) 0))
+                (progn (c-close rfd) (c-close wfd) (ffi-free-buf ctl 104) (ffi-free-buf arena arena-sz) -1)
+                (let* ((fa-err (if (fx= wfd 1) (not (fx= (c-fcntl-setfd wfd 0) 0))
+                                 (not (fx= (c-fa-dup2 fa wfd 1) 0))))
+                       (sp (if fa-err -1 (c-pspawn pid-ptr (if use-un unshare base) fa 0 arena envp)))
+                       (_ (c-close wfd))
+                       (_ (c-fa-destroy fa))
+                       (pid (ffi-read-u32 pid-ptr 0)))
+                  (ffi-free-buf ctl 104)
+                  (ffi-free-buf arena arena-sz)
+                  (if (not (fx= sp 0))
+                    (progn (c-close rfd) -1)
+                    (let ((fr (bench-finish-child pid rfd t0 out-ns)))
+                      (cond
+                        ((car fr) 0)
+                        ((and use-un (fx= (cdr fr) 1)) 1)
+                        (t -1))))))))))))
+
+  ;; Measure Linux fork-exec or clone(CLONE_NEWUSER|NEWNS|NEWPID) readiness; 0=ok, 1=ns-skip, -1=err.
+  (def bench-fork-mode ((base str) (use-ns i64) (out-ns int)) -> i64 !ffi
+    (let* ((ns (not (fx= use-ns 0)))
+           (umap (if ns (cat "0 " (str (c-geteuid)) " 1\n") ""))
+           (gmap (if ns (cat "0 " (str (c-getegid)) " 1\n") ""))
+           (pfd (ffi-alloc-buf 8)))
+      (if (= pfd 0)
+        -1
+        (let ((t0 (c-now-ns)))
+          (if (not (fx= (c-pipe2 pfd 524288) 0))
+            (progn (ffi-free-buf pfd 8) -1)
+            (let* ((rfd (ffi-read-u32 pfd 0))
+                   (wfd (ffi-read-u32 pfd 4))
+                   (_ (ffi-free-buf pfd 8))
+                   (pid (c-fork-child base use-ns wfd umap (len umap) gmap (len gmap))))
+              (c-close wfd)
+              (if (fx< pid 0)
+                (let ((e (fx- 0 pid)))
+                  (c-close rfd)
+                  (if (and ns (or (fx= e 1) (fx= e 13) (fx= e 22) (fx= e 38) (fx= e 87))) 1 -1))
+                (let ((fr (bench-finish-child pid rfd t0 out-ns)))
+                  (cond
+                    ((car fr) 0)
+                    ((and ns (fx= (cdr fr) 125)) 1)
+                    (t -1)))))))))))

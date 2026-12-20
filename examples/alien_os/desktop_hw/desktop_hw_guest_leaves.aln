@@ -390,9 +390,9 @@
             (set! k (+ k 1)))
           (return 0))))
 
-    ;; Scenario F pointer click hit-test: writes 10-element pargs u64 array into out[0..80).
-    (def dhw_aln_scen_f_pargs ((out (slice u8 mut)) (cur_x i64) (cur_y i64) (mode i64) (raw_auth i64)) -> i64
-      (if (< (len out) 80) (return -1))
+    ;; Scenario F pointer click hit-test: writes 10-element pargs u64 array into vm.aux[0..80) (vm[576..656)).
+    (def dhw_aln_scen_f_pargs ((vm (slice u8 mut)) (cur_x i64) (cur_y i64) (mode i64) (raw_auth i64)) -> i64
+      (if (< (len vm) 656) (return -1))
       (let* ((oob i64 (if (or (< cur_x 0) (>= cur_x 1280) (< cur_y 0) (>= cur_y 800)) 1 0))
              (eff_auth i64 (if (and (!= raw_auth 0) (= oob 0) (!= mode 2)) 1 0))
              (in_strip i64 (if (and (= oob 0) (< cur_y 40)) 1 0))
@@ -404,10 +404,10 @@
              (in_decor i64 (if (or (= pic_dec 1) (= fil_dec 1)) 1 0))
              (hit_found i64 (if (or (= in_decor 1) (= pic_cli 1) (= fil_cli 1)) 1 0))
              (hit_ok i64 (if (or (= pic_cli 1) (= fil_cli 1)) 1 0)))
-        (put-u64! out 0 eff_auth) (put-u64! out 8 in_strip) (put-u64! out 16 sec_mode)
-        (put-u64! out 24 in_decor) (put-u64! out 32 0) (put-u64! out 40 0)
-        (put-u64! out 48 hit_found) (put-u64! out 56 hit_ok) (put-u64! out 64 hit_ok)
-        (put-u64! out 72 0)
+        (put-u64! vm 576 eff_auth) (put-u64! vm 584 in_strip) (put-u64! vm 592 sec_mode)
+        (put-u64! vm 600 in_decor) (put-u64! vm 608 0) (put-u64! vm 616 0)
+        (put-u64! vm 624 hit_found) (put-u64! vm 632 hit_ok) (put-u64! vm 640 hit_ok)
+        (put-u64! vm 648 0)
         (return 0)))))
 
 ;; Freestanding Typed Alien-S Ring-0/Ring-3 x86-64 page-table builders and slice-disjointness guard.
@@ -587,28 +587,27 @@
           (set! i (+ i 1)))
         (if (!= diff2 0) (return 2) (return 0))))
 
-    ;; P8 lock-barrier helper: mode 0 populates 104B burn args; mode 1 checks all 10 lock-barrier invariants.
-    (def dhw_aln_lock_barrier_eval ((args (slice u8)) (bargs (slice u8 mut))) -> i64
-      (if (< (len args) 88) (return 0))
-      (let* ((mode i64 (load-u64 args 0)))
+    ;; P8 lock-barrier helper on vm.aux (vm[576..680)): mode 0 fills 104B burn args; mode 1 checks 10 invariants.
+    (def dhw_aln_lock_barrier_eval ((vm (slice u8 mut))) -> i64
+      (if (< (len vm) 680) (return 0))
+      (let* ((mode i64 (load-u64 vm 576)))
         (if (= mode 0)
           (progn
-            (if (< (len bargs) 104) (return -1))
-            (put-u64! bargs 0 1) (put-u64! bargs 8 1) (put-u64! bargs 16 1) (put-u64! bargs 24 1)
-            (put-u64! bargs 32 1) (put-u64! bargs 40 1) (put-u64! bargs 48 100) (put-u64! bargs 56 5000)
-            (put-u64! bargs 64 1) (put-u64! bargs 72 0) (put-u64! bargs 80 0) (put-u64! bargs 88 2)
-            (put-u64! bargs 96 2)
+            (put-u64! vm 576 1) (put-u64! vm 584 1) (put-u64! vm 592 1) (put-u64! vm 600 1)
+            (put-u64! vm 608 1) (put-u64! vm 616 1) (put-u64! vm 624 100) (put-u64! vm 632 5000)
+            (put-u64! vm 640 1) (put-u64! vm 648 0) (put-u64! vm 656 0) (put-u64! vm 664 2)
+            (put-u64! vm 672 2)
             (return 0)))
-        (let* ((tpm_ok i64 (load-u64 args 8))
-               (wr_rej i64 (load-u64 args 16))
-               (st_eq i64 (load-u64 args 24))
-               (st_lt i64 (load-u64 args 32))
-               (st_ok i64 (load-u64 args 40))
-               (w0 i64 (load-u64 args 48))
-               (w1 i64 (load-u64 args 56))
-               (rb i64 (load-u64 args 64))
-               (blanked i64 (load-u64 args 72))
-               (nonblack i64 (load-u64 args 80)))
+        (let* ((tpm_ok i64 (load-u64 vm 584))
+               (wr_rej i64 (load-u64 vm 592))
+               (st_eq i64 (load-u64 vm 600))
+               (st_lt i64 (load-u64 vm 608))
+               (st_ok i64 (load-u64 vm 616))
+               (w0 i64 (load-u64 vm 624))
+               (w1 i64 (load-u64 vm 632))
+               (rb i64 (load-u64 vm 640))
+               (blanked i64 (load-u64 vm 648))
+               (nonblack i64 (load-u64 vm 656)))
           (if (and (!= tpm_ok 0) (!= wr_rej 0) (= st_eq 1) (= st_lt 1) (= st_ok 0)
                    (= w1 (+ w0 1)) (>= rb 2) (= blanked 972800) (= nonblack 0))
             (return 1)
@@ -682,13 +681,13 @@
         (put-u64! out 304 nseq)
         (return 1)))
 
-    ;; Validate all 8 hardware MMIO device probe registers read at guest boot (32B u32 array).
-    (def dhw_aln_check_dev_probe ((probe (slice u8))) -> i64
-      (if (< (len probe) 32) (return 0))
-      (if (and (= (load-u32 probe 0) 1953655158) (= (load-u32 probe 4) 16)
-               (= (load-u32 probe 8) 1953655158) (= (load-u32 probe 12) 18)
-               (= (load-u32 probe 16) 1953655158) (= (load-u32 probe 20) 2)
-               (= (load-u32 probe 24) 1397444417) (= (bit-and (load-u32 probe 28) 129) 129))
+    ;; Validate all 8 hardware MMIO device probe registers stored at vm.aux (vm[576..608)).
+    (def dhw_aln_check_dev_probe ((vm (slice u8))) -> i64
+      (if (< (len vm) 608) (return 0))
+      (if (and (= (load-u32 vm 576) 1953655158) (= (load-u32 vm 580) 16)
+               (= (load-u32 vm 584) 1953655158) (= (load-u32 vm 588) 18)
+               (= (load-u32 vm 592) 1953655158) (= (load-u32 vm 596) 2)
+               (= (load-u32 vm 600) 1397444417) (= (bit-and (load-u32 vm 604) 129) 129))
         (return 1)
         (return 0)))))
 
@@ -907,7 +906,8 @@
                                                                           (append (xa-dhw-guest-ui-base-src)
                                                                                   (append (xa-dhw-guest-strip-preset-src)
                                                                                           (append (xa-dhw-guest-scene-src)
-                                                                                                  (xa-dhw-guest-scens-leaves-src))))))))))))))
+                                                                                                  (append (xa-dhw-guest-scens-leaves-src)
+                                                                                                          (xa-dhw-guest-orch-leaves-src)))))))))))))))
 
 ;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw guest auxiliary leaves.
 (def xa-dhw-guest-leaves-emit (raw wrapper dump) !fs-rw

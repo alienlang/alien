@@ -2,6 +2,7 @@
 ;;; anchor (AOSTPMA1) binary codecs, CRC-32C verification, and startup validation.
 
 (module desktop_hw_vmm_tpm_nv
+  (import desktop_hw_vmm_posix :as posix)
   (export TpmSt tpm-st-new tpm-st-free
           TpmSt-nv TpmSt-work TpmSt-anc TpmSt-rsp TpmSt-meta
           TpmSt-nv-path TpmSt-anc-path TpmSt-flr-path
@@ -9,12 +10,6 @@
           nv-slot-off nv-find-slot nv-find-free-slot
           init-floor-wctr! save-floor-file! init-tpm-state!
           save-tpm-nv-file! save-tpm-anchor-file!)
-
-  (extern-c c-open-dir "dhw_blk_open_dir" ((dir c-str)) -> i32)
-  (extern-c c-flush-at "dhw_blk_flush_at" ((dirfd i32) (base c-str) (buf c-ptr) (n u64)) -> i32)
-  (extern-c c-close-fd "dhw_close_fd" ((fd i32)) -> void)
-  (extern-c c-read-exact "dhw_read_exact_file_nofollow" ((path c-str) (buf c-ptr) (n u64)) -> i64)
-  (extern-c c-path-exists "dhw_path_exists_lstat" ((path c-str)) -> i32)
 
   ;; Scan backwards from idx for '/' (47); returns index or -1 if absent.
   (def- rfind-slash ((s str) (idx i64)) -> i64
@@ -24,7 +19,7 @@
       (t (rfind-slash s (fx- idx 1)))))
 
   ;; Atomically write buf[0..n) to path via pinned parent dirfd (tmp + fsync + renameat + dir fsync).
-  (def- atomic-write-path! ((path str) (buf int) (n i64)) -> bool !ffi
+  (def- atomic-write-path! ((path str) (buf int) (n i64) (seq i64)) -> bool !ffi
     (let ((plen (len path)))
       (if (fx= plen 0) t
         (let* ((sl (rfind-slash path (fx- plen 1)))
@@ -32,11 +27,11 @@
                (base (if (fx< sl 0) path (sub path (fx+ sl 1) plen))))
           (if (or (fx= (len base) 0) (fx> (len base) 255) (equal base ".") (equal base ".."))
             nil
-            (let ((dfd (c-open-dir dir)))
+            (let ((dfd (posix/open-dir dir)))
               (if (fx< dfd 0) nil
-                (let ((rc (c-flush-at dfd base buf n)))
-                  (c-close-fd dfd)
-                  (fx= rc 0)))))))))
+                (let ((ok (posix/atomic-write-at dfd base buf n seq)))
+                  (posix/close-fd dfd)
+                  ok))))))))
 
   ;; Pure-Alien TPM NV & scratch state holding zero-GC binary image buffers and host file paths.
   ;; meta (256B): [0..8)=started flag, [8..20)=12B AOSF floor buf, [32..192)=160B TPM param scratch.
@@ -147,7 +142,7 @@
   (def- load-tpm-nv-file! ((st TpmSt) (path str)) -> bool !ffi
     (let ((tmp (TpmSt-work st)))
       (cond
-        ((not (= (c-read-exact path tmp 1256) 0)) nil)
+        ((not (posix/read-exact-nofollow path tmp 1256)) nil)
         ((and (equal (ffi-read-str tmp 8) "AOSTPMN1")
               (fx= (ffi-read-u32 tmp 8) 1)
               (fx= (ffi-read-u32 tmp 12) 0)
@@ -162,7 +157,7 @@
     (if (fx= (len path) 0) t
       (progn
         (ffi-write-i32 buf 1248 (ffi-crc32c buf 1248))
-        (atomic-write-path! path buf 1256))))
+        (atomic-write-path! path buf 1256 (let ((g (ffi-read-u64 buf 16))) (if (fixnump g) g 0))))))
 
   ;; Return persisted wctr counter value for handle 0x01A1B00E when WRITTEN, else 0.
   (def- tpm-nv-get-wctr ((buf int)) -> int !ffi
@@ -186,7 +181,7 @@
   ;; Read and CRC-32C verify 72-byte AOSTPMA1 anchor file into TpmSt.anc.
   (def- load-tpm-anchor-file! ((st TpmSt) (path str)) -> bool !ffi
     (let ((anc (TpmSt-anc st)))
-      (if (not (= (c-read-exact path anc 72) 0)) nil
+      (if (not (posix/read-exact-nofollow path anc 72)) nil
         (and (equal (ffi-read-str anc 8) "AOSTPMA1")
              (fx= (ffi-read-u32 anc 8) 1)
              (fx<= (ffi-read-u32 anc 12) 1)
@@ -208,7 +203,7 @@
           (ffi-write-u64 anc 24 (tpm-nv-get-wctr nv))
           (if (car dig) (ffi-write-bytes (ffi-ptr-add anc 32) 32 (cdr dig)) nil)
           (ffi-write-i32 anc 64 (ffi-crc32c anc 64))
-          (atomic-write-path! path anc 72)))))
+          (atomic-write-path! path anc 72 (let ((g (ffi-read-u64 nv 16))) (if (fixnump g) g 0)))))))
 
   ;; Load optional 12-byte AOSF floor file with CRC-32C check; returns (cons ok init-wctr).
   (def init-floor-wctr! ((st TpmSt) (has-flr bool) (req-floor bool)) -> (pair bool i64) (!io !ffi)
@@ -218,11 +213,11 @@
         (let ((buf (ffi-ptr-add (TpmSt-meta st) 8)))
           (cond
             ((and (fx> (len flr) 0)
-                  (= (c-read-exact flr buf 12) 0)
+                  (posix/read-exact-nofollow flr buf 12)
                   (equal (ffi-read-str buf 4) "AOSF")
                   (fx= (ffi-crc32c buf 8) (ffi-read-u32 buf 8)))
              (cons t (ffi-read-u32 buf 4)))
-            ((or req-floor (and (fx> (len flr) 0) (not (fx= (c-path-exists flr) 0))))
+            ((or req-floor (posix/path-exists? flr))
              (progn
                (print-err (cat "desktop_hw_vmm: missing, corrupt, or invalid floor file " flr))
                (cons nil 0)))
@@ -236,14 +231,14 @@
           (ffi-write-bytes buf 4 "AOSF")
           (ffi-write-i32 buf 4 wctr)
           (ffi-write-i32 buf 8 (ffi-crc32c buf 8))
-          (atomic-write-path! flr buf 12)))))
+          (atomic-write-path! flr buf 12 wctr)))))
 
   ;; Verify loaded TpmNvImage against existing 72-byte AOSTPMA1 anchor file (anti-replay check).
   (def- check-anchor-state! ((st TpmSt) (has-anc bool) (req-tpm bool) (tpm-init bool)) -> bool (!io !ffi)
     (let ((anc-path (TpmSt-anc-path st)))
       (cond
         ((not has-anc) t)
-        ((and (fx> (len anc-path) 0) (not (fx= (c-path-exists anc-path) 0)))
+        ((posix/path-exists? anc-path)
          (if (not (load-tpm-anchor-file! st anc-path))
            (progn (print-err (cat "desktop_hw_vmm: TPM_ANCHOR_CORRUPT: " anc-path)) nil)
            (let* ((nv (TpmSt-nv st))
@@ -283,7 +278,7 @@
     (let ((nv-path (TpmSt-nv-path st)))
       (if (and has-nv (or (fx= (len nv-path) 0) (not (load-tpm-nv-file! st nv-path))))
         (cond
-          ((and (fx> (len nv-path) 0) (not (fx= (c-path-exists nv-path) 0)))
+          ((posix/path-exists? nv-path)
            (progn (print-err (cat "desktop_hw_vmm: TPM_NV_CORRUPT: " nv-path)) nil))
           ((and req-tpm (not tpm-init))
            (progn

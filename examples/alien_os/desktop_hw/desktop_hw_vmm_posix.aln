@@ -1,0 +1,264 @@
+;;; Pure-Alien POSIX file, dirfd-pinned atomic write, monotonic clock, and nonblocking
+;;; Unix-socket I/O helpers for desktop_hw_vmm (using 3 thin non-variadic C openat/stat shims).
+
+(module desktop_hw_vmm_posix
+  (export now-ns now-ns-into close-fd path-exists? open-dir validate-safe-dir
+          read-reg-nofollow read-exact-nofollow blk-load-at atomic-write-at
+          write-ppm-p6 err-str unlink-at raise-sigalrm
+          sock-accept! sock-read! sock-send-all! sock-bind-in-dir!)
+
+  (extern-c c-openat-nv "dhw_openat_nv" ((dirfd i32) (path c-str) (kind i32) (err-out c-ptr)) -> i32)
+  (extern-c c-fstat-info "dhw_fstat_info" ((fd i32) (sz-out c-ptr) (err-out c-ptr)) -> i32)
+  (extern-c c-lstat-exists "dhw_lstat_exists" ((path c-str)) -> i32)
+  (extern-c c-bind-unix "dhw_bind_unix_in_dir" ((dfd i32) (base c-str)) -> i32)
+  (extern-c c-accept-peer "dhw_accept_peercred" ((lfd i32)) -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-renameat "renameat" ((oldd i32) (oldp c-str) (newd i32) (newp c-str)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (path c-str) (flags i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-raise "raise" ((sig i32)) -> i32)
+
+  ;; Read thread-local POSIX errno via __errno_location.
+  (def- get-errno () -> i64 !ffi (ffi-read-i32 (c-errno-loc) 0))
+
+  ;; Convert POSIX errno integer into a non-null diagnostic string via strerror.
+  (def err-str ((e i64)) -> str !ffi
+    (let ((s (ffi-read-cstr (c-strerror e) 128)))
+      (if (stringp s) s "unknown error")))
+
+  ;; Return monotonic nanoseconds via CLOCK_MONOTONIC (1) using caller-owned 16B timespec buffer ts.
+  (def now-ns-into ((ts int)) -> int !ffi
+    (c-clock-gettime 1 ts)
+    (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+  ;; Return monotonic nanoseconds via CLOCK_MONOTONIC (1).
+  (def now-ns () -> int !ffi
+    (let* ((ts (ffi-alloc-buf 16))
+           (ns (now-ns-into ts)))
+      (ffi-free-buf ts 16)
+      ns))
+
+  ;; Close file descriptor when non-negative.
+  (def close-fd ((fd i64)) -> bool !ffi
+    (if (fx>= fd 0) (c-close fd) 0)
+    t)
+
+  ;; Return true when path exists via lstat (does not follow symlinks).
+  (def path-exists? ((path str)) -> bool !ffi
+    (and (fx> (len path) 0) (not (fx= (c-lstat-exists path) 0))))
+
+  ;; Unlink entry name relative to dirfd when both are valid.
+  (def unlink-at ((dirfd i64) (name str)) -> bool !ffi
+    (if (and (fx>= dirfd 0) (fx> (len name) 0)) (c-unlinkat dirfd name 0) 0)
+    t)
+
+  ;; Raise SIGALRM (14) on the calling thread for EINTR-before-KVM_RUN self-test.
+  (def raise-sigalrm () -> bool !ffi (c-raise 14) t)
+
+  ;; Open directory path with O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC; returns fd or -errno.
+  (def open-dir ((dir str)) -> i64 !ffi
+    (let* ((eb (ffi-alloc-buf 4))
+           (fd (c-openat-nv -1 dir 2 eb))
+           (e (ffi-read-i32 eb 0)))
+      (ffi-free-buf eb 4)
+      (if (fx< fd 0) (fx- 0 (if (fx> e 0) e 1)) fd)))
+
+  ;; Validate path is a real directory owned by current euid and not group/world-writable; returns fd or -1.
+  (def validate-safe-dir ((path str)) -> i64 !ffi
+    (if (fx= (len path) 0)
+      -1
+      (let* ((eb (ffi-alloc-buf 4))
+             (sb (ffi-alloc-buf 8))
+             (fd (c-openat-nv -1 path 2 eb))
+             (ok (if (fx>= fd 0) (fx= (c-fstat-info fd sb eb) 2) nil)))
+        (ffi-free-buf eb 4)
+        (ffi-free-buf sb 8)
+        (if ok fd (progn (close-fd fd) -1)))))
+
+  ;; Bind and listen on an anchored AF_UNIX socket inside validated directory fd dfd; returns lfd or -1.
+  (def sock-bind-in-dir! ((dfd i64) (base str)) -> i64 !ffi
+    (c-bind-unix dfd base))
+
+  ;; Read exactly n bytes from fd into buf[off..n) retrying on EINTR; returns 0 or errno.
+  (def- read-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n)
+      0
+      (let ((r (c-read fd (ffi-ptr-add buf off) (fx- n off))))
+        (cond
+          ((> r 0) (read-all-loop fd buf (fx+ off (if (fixnump r) r 0)) n))
+          ((= r 0) 5)
+          ((fx= (get-errno) 4) (read-all-loop fd buf off n))
+          (t (let ((e (get-errno))) (if (fx> e 0) e 5)))))))
+
+  ;; Write all n bytes from buf[off..n) to fd retrying on EINTR; returns 0 on success else -1.
+  (def- write-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n)
+      0
+      (let ((w (c-write fd (ffi-ptr-add buf off) (fx- n off))))
+        (cond
+          ((> w 0) (write-all-loop fd buf (fx+ off (if (fixnump w) w 0)) n))
+          ((and (< w 0) (fx= (get-errno) 4)) (write-all-loop fd buf off n))
+          (t -1)))))
+
+  ;; Read regular file with O_NOFOLLOW up to max-sz bytes; returns (cons size-or-neg errno).
+  (def read-reg-nofollow ((path str) (buf int) (max-sz i64)) -> (pair int i64) !ffi
+    (let* ((eb (ffi-alloc-buf 4))
+           (sb (ffi-alloc-buf 8))
+           (fd (c-openat-nv -1 path 0 eb)))
+      (if (fx< fd 0)
+        (let ((e (ffi-read-i32 eb 0)))
+          (ffi-free-buf eb 4)
+          (ffi-free-buf sb 8)
+          (cons -2 e))
+        (let* ((kind (c-fstat-info fd sb eb))
+               (sz (ffi-read-u64 sb 0)))
+          (ffi-free-buf eb 4)
+          (ffi-free-buf sb 8)
+          (if (or (not (fx= kind 1)) (> sz max-sz))
+            (progn (c-close fd) (cons -1 0))
+            (let* ((sz-fx (if (fixnump sz) sz 0))
+                   (rc (if (fx> sz-fx 0) (read-all-loop fd buf 0 sz-fx) 0)))
+              (c-close fd)
+              (if (fx= rc 0) (cons sz 0) (cons -1 rc))))))))
+
+  ;; Read exact-len bytes from a regular file with O_NOFOLLOW; returns t on exact match.
+  (def read-exact-nofollow ((path str) (buf int) (exact-len i64)) -> bool !ffi
+    (let ((r (read-reg-nofollow path buf exact-len)))
+      (= (car r) exact-len)))
+
+  ;; Load existing regular 512B-aligned block image <= max-bytes relative to dirfd; returns 0, -1, or -(100+errno).
+  (def blk-load-at ((dirfd i64) (base str) (buf int) (max-bytes i64)) -> i64 !ffi
+    (if (fx< dirfd 0)
+      -1
+      (let* ((eb (ffi-alloc-buf 4))
+             (sb (ffi-alloc-buf 8))
+             (fd (c-openat-nv dirfd base 1 eb)))
+        (if (fx< fd 0)
+          (let ((e (ffi-read-i32 eb 0)))
+            (ffi-free-buf eb 4)
+            (ffi-free-buf sb 8)
+            (if (fx= e 2) 0 (fx- 0 (fx+ 100 (if (fx> e 0) e 1)))))
+          (let* ((kind (c-fstat-info fd sb eb))
+                 (fe (ffi-read-i32 eb 0))
+                 (sz (ffi-read-u64 sb 0)))
+            (ffi-free-buf eb 4)
+            (ffi-free-buf sb 8)
+            (cond
+              ((fx< kind 0) (c-close fd) (fx- 0 (fx+ 100 (if (fx> fe 0) fe 1))))
+              ((or (not (fx= kind 1)) (> sz max-bytes) (not (= (mod sz 512) 0)))
+               (c-close fd) -1)
+              (t
+               (let* ((sz-fx (if (fixnump sz) sz 0))
+                      (rc (if (fx> sz-fx 0) (read-all-loop fd buf 0 sz-fx) 0)))
+                 (c-close fd)
+                 (if (fx= rc 0) 0 (fx- 0 (fx+ 100 rc)))))))))))
+
+  ;; Atomically write buf[0..nbytes) to dirfd/base via O_EXCL temp file, fsync, renameat, and dir fsync.
+  (def atomic-write-at ((dirfd i64) (base str) (buf int) (nbytes i64) (seq i64)) -> bool !ffi
+    (if (or (fx< dirfd 0) (fx= (len base) 0))
+      nil
+      (let* ((tmp (cat base ".tmp." (str (c-getpid)) "." (str seq)))
+             (eb (ffi-alloc-buf 4))
+             (fd (c-openat-nv dirfd tmp 3 eb)))
+        (ffi-free-buf eb 4)
+        (if (fx< fd 0)
+          nil
+          (let* ((wrc (write-all-loop fd buf 0 nbytes))
+                 (frc (if (fx= wrc 0) (c-fsync fd) -1))
+                 (crc (c-close fd)))
+            (if (or (not (fx= wrc 0)) (not (fx= frc 0)) (not (fx= crc 0))
+                    (not (fx= (c-renameat dirfd tmp dirfd base) 0)))
+              (progn (c-unlinkat dirfd tmp 0) nil)
+              (fx= (c-fsync dirfd) 0)))))))
+
+  ;; Write a binary P6 PPM header + RGB buffer to path with O_NOFOLLOW|O_CREAT|O_TRUNC 0600.
+  (def write-ppm-p6 ((path str) (hdr str) (rgb int) (rlen i64)) -> bool !ffi
+    (let* ((eb (ffi-alloc-buf 4))
+           (fd (c-openat-nv -1 path 4 eb))
+           (hlen (len hdr)))
+      (ffi-free-buf eb 4)
+      (if (fx< fd 0)
+        nil
+        (let* ((hbuf (ffi-alloc-buf hlen))
+               (_ (ffi-write-bytes hbuf hlen hdr))
+               (w1 (write-all-loop fd hbuf 0 hlen))
+               (w2 (if (fx= w1 0) (write-all-loop fd rgb 0 rlen) -1)))
+          (ffi-free-buf hbuf hlen)
+          (c-close fd)
+          (fx= w2 0)))))
+
+  ;; Poll one fd for events mask with timeout ms; returns (cons poll-rc revents).
+  (def- poll-one ((fd i64) (events i64) (timeout-ms i64)) -> (pair i64 i64) !ffi
+    (let ((pfd (ffi-alloc-buf 8)))
+      (ffi-write-i32 pfd 0 fd)
+      (ffi-write-u16 pfd 4 events)
+      (ffi-write-u16 pfd 6 0)
+      (let ((rc (c-poll pfd 1 timeout-ms))
+            (rev (ffi-read-u16 pfd 6)))
+        (ffi-free-buf pfd 8)
+        (cons rc rev))))
+
+  ;; Nonblocking accept with SO_PEERCRED same-euid check; returns accepted client fd or -1.
+  (def sock-accept! ((lfd i64)) -> i64 !ffi
+    (if (fx< lfd 0)
+      -1
+      (let ((pr (poll-one lfd 1 0)))
+        (if (or (fx<= (car pr) 0) (fx= (fxand (cdr pr) 1) 0))
+          -1
+          (c-accept-peer lfd)))))
+
+  ;; Nonblocking socket read into buf[0..cap); returns >0 bytes, 0 wouldblock, or -1 on EOF/error.
+  (def sock-read! ((cfd i64) (buf int) (cap i64)) -> int !ffi
+    (if (fx< cfd 0)
+      0
+      (let* ((pr (poll-one cfd 1 0))
+             (rev (cdr pr)))
+        (cond
+          ((or (fx<= (car pr) 0) (fx= (fxand rev 57) 0)) 0)
+          ((fx= cap 0) (if (not (fx= (fxand rev 56) 0)) -1 0))
+          (t
+           (let ((r (c-read cfd buf cap)))
+             (cond
+               ((> r 0) r)
+               ((= r 0) -1)
+               (t
+                (let ((e (get-errno)))
+                  (if (or (fx= e 11) (fx= e 4)) 0 -1))))))))))
+
+  ;; Send raw buf[off..n) over nonblocking socket with MSG_NOSIGNAL and bounded POLLOUT retries.
+  (def- send-all-loop ((cfd i64) (buf int) (off i64) (n i64) (retries i64)) -> bool !ffi
+    (if (fx>= off n)
+      t
+      (let ((w (c-send cfd (ffi-ptr-add buf off) (fx- n off) 16384)))
+        (cond
+          ((> w 0) (send-all-loop cfd buf (fx+ off (if (fixnump w) w 0)) n 0))
+          ((and (< w 0) (fx= (get-errno) 4)) (send-all-loop cfd buf off n retries))
+          ((and (< w 0) (fx= (get-errno) 11))
+           (if (fx>= retries 20)
+             nil
+             (let ((pr (poll-one cfd 4 10)))
+               (if (or (fx<= (car pr) 0) (not (fx= (fxand (cdr pr) 56) 0)))
+                 nil
+                 (send-all-loop cfd buf off n (fx+ retries 1))))))
+          (t nil)))))
+
+  ;; Send UTF-8 string msg over nonblocking socket cfd; returns t on full send else nil.
+  (def sock-send-all! ((cfd i64) (msg str)) -> bool !ffi
+    (let ((n (len msg)))
+      (cond
+        ((fx< cfd 0) t)
+        ((fx= n 0) t)
+        (t
+         (let ((buf (ffi-alloc-buf n)))
+           (ffi-write-bytes buf n msg)
+           (let ((ok (send-all-loop cfd buf 0 n 0)))
+             (ffi-free-buf buf n)
+             ok)))))))
