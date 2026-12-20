@@ -42,11 +42,9 @@
   (def q8-0-f16-widen ((h i64)) -> f64
     (f16-bits->f32 h))
 
-  ;; Return exact IEEE-754 binary32 u32 bit pattern of x via inline `l.cvt.f32.f64` (zero imports).
+  ;; Return exact IEEE-754 binary32 u32 bit pattern of x via inline `f64->f32-bits` (zero imports).
   (def q8-0-f32-bits ((x f64)) -> i64
-    (let* (((sb !strbuf) (strbuf-new 4))
-           ((sb1 !strbuf) (strbuf-push-f32! sb x)))
-      (bytes-u32-at (strbuf-to-str sb1) 0)))
+    (f64->f32-bits x))
 
   ;; Branchless two's-complement signed byte decode mapping [0, 255] to [-128, 127].
   (def- s8 ((b i64)) -> i64

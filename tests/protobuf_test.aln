@@ -417,13 +417,43 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
       (ck "f32 above half min subnormal rounds up" (fx= (pb/pb-f32-bits 7.1e-46) 1))
       (ck "f32 subnormal rounding" (fx= (pb/pb-f32-bits 1.5e-45) 1))
       (ck "f32 underflow" (fx= (pb/pb-f32-bits 1e-50) 0))
-      (ck "f32 NaN canonical" (fx= (pb/pb-f32-bits (f64- inf inf)) 2143289344))
+      (ck "f32 NaN canonical" (and (fx= (pb/pb-f32-bits (f64- inf inf)) 2143289344)
+                                   (fx= (pb/pb-f32-bits (bits->f64 18444492273895866368)) 2143289344)
+                                   (fx= (pb/pb-f32-bits (bits->f64 9218868437227405313)) 2143289344)))
+      (ck "f32 overflow boundary" (and (fx= (pb/pb-f32-bits 3.4028235677973362e38) 2139095039)
+                                       (fx= (pb/pb-f32-bits 3.4028235677973366e38) 2139095040)))
       (ck "f32 bit round trips"
           (and (f32-rt? 0) (f32-rt? 1) (f32-rt? 8388607) (f32-rt? 8388608) (f32-rt? 2139095039) (f32-rt? 2139095040)
                (f32-rt? 4286578688) (f32-rt? 2147483648) (f32-rt? 1036831949) (f32-rt? 3212836864)))
       (ck "f32 from bits" (and (f64= (pb/pb-f32-from-bits 1036831949) 0.10000000149011612)
                                (f64= (pb/pb-f32-from-bits 1) 1.401298464324817e-45)
-                               (f64= (pb/pb-f32-from-bits 2139095039) 3.4028234663852886e+38)))
+                               (f64= (pb/pb-f32-from-bits 2139095039) 3.4028234663852886e+38)
+                               (f64= (pb/pb-f32-from-bits -1082130432) -1.0)
+                               (= (f64->bits (pb/pb-f32-from-bits -2147483648)) 9223372036854775808)
+                               (f64= (pb/pb-f32-from-bits (+ 4611686018427387904 1065353216)) 1.0)
+                               (= (f64->bits (pb/pb-f32-from-bits nil)) 0)
+                               (= (f64->bits (pb/pb-f32-from-bits "1065353216")) 0)
+                               (= (f64->bits (pb/pb-f32-from-bits 1.5)) 0)))
+      (ck "f32 from bits canonical qNaN"
+          (and (= (f64->bits (pb/pb-f32-from-bits 2143289345)) 9221120237041090560)
+               (= (f64->bits (pb/pb-f32-from-bits 2143289346)) 9221120237041090560)
+               (= (f64->bits (pb/pb-f32-from-bits 2139095041)) 9221120237041090560)
+               (= (f64->bits (pb/pb-f32-from-bits 4294967295)) 9221120237041090560)
+               (= (f64->bits (pb/pb-f32-from-bits -1)) 9221120237041090560)
+               (all-canon-qnan? (pb/pb-unpack-float (unhex "0100c07f 0200c07f 0100807f ffffffff")))))
+      (ck "f32 from bits 65536-bit BigInt O(1) projection"
+          (let* ((p65536 (pb-pow2 65536))
+                 (pos-big (+ p65536 1065353216))
+                 (neg-big (- (- 0 p65536) 3221225472))
+                 (neg-m1 (- (- 0 p65536) 1082130432))
+                 (neg-nan (- (- 0 p65536) 1)))
+            (and (f64= (pb/pb-f32-from-bits pos-big) 1.0)
+                 (f64= (pb/pb-f32-from-bits neg-big) 2.0)
+                 (f64= (pb/pb-f32-from-bits neg-m1) -1.0)
+                 (= (f64->bits (pb/pb-f32-from-bits (- 0 p65536))) 0)
+                 (= (f64->bits (pb/pb-f32-from-bits neg-nan)) 9221120237041090560)
+                 (f64= (pb-big-proj-sum pos-big 0 10000 0.0) 10000.0)
+                 (f64= (pb-big-proj-sum neg-big 0 10000 0.0) 20000.0))))
       (ck "float NaN payload kept bit-exact" (equal (rt s (dec s "650100807f")) "650100807f"))
       (ck "float quiet NaN kept" (equal (rt s (dec s "650000c0ff")) "650000c0ff"))
       (ck "double NaN payload kept bit-exact" (equal (rt s (dec s "69010000000000f07f")) "69010000000000f07f"))
@@ -443,6 +473,28 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
                                        "69f168e388b5f8e43e" "692d431cebe2361a3f" "6977be9f1a2fdd5e40" "69000000000000f0ff"))
                  (list "db: 0.1\n" "db: 9007199254740992.0\n" "db: -1e+17\n" "db: 5e-324\n" "db: 1e-05\n"
                        "db: 0.0001\n" "db: 123.456\n" "db: -inf\n"))))))
+
+;; Power of two 2^k via repeated squaring for BigInt low-32 projection tests.
+(def- pb-pow2 ((k i64)) -> int
+  (cond
+    ((fx= k 0) 1)
+    ((fx= (fxand k 1) 0) (let ((h (pb-pow2 (fxshr k 1)))) (* h h)))
+    (t (let ((h (pb-pow2 (fxshr k 1)))) (* 2 (* h h))))))
+
+;; Sums n calls to pb-f32-from-bits on a wide BigInt to exercise O(1) low-limb extraction.
+(def- pb-big-proj-sum ((x int) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (pb-big-proj-sum x (fx+ i 1) n (f64+ acc (pb/pb-f32-from-bits x)))))
+
+;; True when every element of a Result float list decodes to canonical +qNaN (0x7ff8000000000000).
+(def- all-canon-qnan? ((r (res/Result (list f64) str))) -> bool
+  (match r
+    ((res/Ok xs)
+     (and (fx= (len xs) 4)
+          (= (f64->bits (nth 0 xs)) 9221120237041090560)
+          (= (f64->bits (nth 1 xs)) 9221120237041090560)
+          (= (f64->bits (nth 2 xs)) 9221120237041090560)
+          (= (f64->bits (nth 3 xs)) 9221120237041090560)))
+    (_ nil)))
 
 ;; Text format of each decoded hex input.
 (def- map-list-txt ((s pb/PbSchema) (hs (list str))) -> (list str)

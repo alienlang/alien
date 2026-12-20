@@ -458,6 +458,10 @@
   (check-f32-corners-loop
     (list 0 2147483648 1 8388607 8388608 1065353216 3212836864 2139095039 2139095040 4286578688 2143289344))
   (assert-eq "f32 sNaN -> canonical qNaN" 2143289344 (bc/f32-to-bits (bc/bits-to-f32 2139095041)))
+  (assert-eq "bits-to-f32 0x7fc00001 -> canonical f64 +qNaN" 9221120237041090560 (f64->bits (bc/bits-to-f32 2143289345)))
+  (assert-eq "bits-to-f32 0x7fc00002 -> canonical f64 +qNaN" 9221120237041090560 (f64->bits (bc/bits-to-f32 2143289346)))
+  (assert-eq "bits-to-f32 0x7f800001 -> canonical f64 +qNaN" 9221120237041090560 (f64->bits (bc/bits-to-f32 2139095041)))
+  (assert-eq "bits-to-f32 0xffffffff -> canonical f64 +qNaN" 9221120237041090560 (f64->bits (bc/bits-to-f32 4294967295)))
   ;; f64 corners + sNaN canonicalization
   (check-f64-corners-loop
     (list (cons 0 0)

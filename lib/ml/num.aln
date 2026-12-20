@@ -186,9 +186,9 @@
   (def f64-ceil ((x f64)) -> f64
     (if (f64= x x) (hw/hw-f64-ceil x) x))
 
-  ;; Rounds x to IEEE binary32 precision via a 1-element f32-vec.
+  ;; Rounds x to IEEE binary32 precision via inline hardware bitcast.
   (def f32-round ((x f64)) -> f64
-    (f32-vec-ref (f32-vec-make 1 x) 0))
+    (f32-bits->f64 (f64->f32-bits x)))
 
   ;; ---------------------------------------------------------------------------
   ;; Unsigned 32-bit integer arithmetic (values in [0, 4294967295])
