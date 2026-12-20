@@ -16,18 +16,11 @@ this.gestures=new GestureController(this,{now,timers:o.timers});
 this.rec=new Reconciler({doc,mount:o.mount,measurer:this.measurer,gestures:this.gestures,registry:this.registry,win,assetUrl:o.assetUrl,cb:this});
 if(o.history)this.modal=new ModalHistory(o.history,o.hostId||M.random().toString(36).slice(2),()=>this.rec.committed.stack.length,(d)=>this.navPop(d));
 }
-call(n,...a){
-if(!this.x)throw HALT;
-try{return(this.x[n]||this.x["am_wasm_"+n])(...a);}catch(e){if(e===HALT)throw e;this.x=null;this.fault("trap: "+(e?.name||e),!0);}
-}
+call(n,...a){if(!this.x)throw HALT;try{return(this.x[n]||this.x["am_wasm_"+n])(...a);}catch(e){if(e===HALT)throw e;this.x=null;this.fault("trap: "+(e?.name||e),!0);}}
 out(){const v=new DataView(this.mem.buffer,this.outPtr,32),u=(o)=>v.getUint32(o,1);return{status:v.getInt32(0,1),flags:u(4),token:v.getBigUint64(8,1),ptr:u(16),len:u(20),meta0:u(24)};}
 okOut(o,st=0){return o.status===st&&o.ptr+o.len<=this.mem.buffer.byteLength;}
 span(o,st=0){if(!this.okOut(o,st))this.fault("out");return new Uint8Array(this.mem.buffer).slice(o.ptr,o.ptr+o.len);}
-write(k,b){
-const p=this.call("buf_ptr",k)>>>0,c=this.call("buf_cap",k)>>>0,m=this.mem.buffer;
-if(b.length>c||p+b.length>m.byteLength)return !1;
-new Uint8Array(m).set(b,p);return !0;
-}
+write(k,b){const p=this.call("buf_ptr",k)>>>0,c=this.call("buf_cap",k)>>>0,m=this.mem.buffer;if(b.length>c||p+b.length>m.byteLength)return !1;new Uint8Array(m).set(b,p);return !0;}
 guard(fn){try{return fn();}catch(e){if(e!==HALT)try{this.fault("host: "+e);}catch{}return -1;}}
 start(bc){
 return this.guard(()=>{
@@ -42,13 +35,11 @@ this.modal?.resume();this.viewport();return 0;
 fault(reason,trapped){
 if(this.state<"N")throw HALT;
 this.state="FAULTED";this.clear(trapped);
-const n=this.doc.createElement("div");
-n.setAttribute("role","alert");n.textContent="This app stopped. Reload to retry.";
+const n=this.doc.createElement("div");n.setAttribute("role","alert");n.textContent="This app stopped. Reload to retry.";
 this.rec.main.replaceChildren(n);this.onFault?.(reason);throw HALT;
 }
 clear(t){
-const x=this.x;this.x=null;
-this.preReset=this.ledger=EMPTY_LEDGER;this.cancelQ=[];this.queue=[];this.fifo=[];
+const x=this.x;this.x=null;this.preReset=this.ledger=EMPTY_LEDGER;this.cancelQ=[];this.queue=[];this.fifo=[];
 this.ac?.abort();this.coal.clear();this.gestures.reset(1);this.stopEnv?.();this.rec.teardown();
 try{this.modal?.dispose();}catch{}
 if(x&&!t)try{x.am_wasm_destroy();}catch{}
@@ -60,21 +51,18 @@ bound(id,k){return this.node(id)?.b[k]|0;}
 gesture(id,k,on){this.ledger=(on?ledgerAdd:ledgerRemove)(this.ledger,id,k);}
 transform(id){const p=this.node(id)?.p||{};return[p[24]|0,p[25]|0,p[26]|0,p[23]??256];}
 local(id,cx,cy,T=this.transform(id)){
-const n=this.node(id),pr=this.rec.els.get(id)?.el.parentNode?.getBoundingClientRect?.();
-if(!n?.f||!pr)return[0,0];
+const n=this.node(id),pr=this.rec.els.get(id)?.el.parentNode?.getBoundingClientRect?.();if(!n?.f||!pr)return[0,0];
 return trsInvert(n.f[2]/16,n.f[3]/16,...T,cx-pr.left-n.f[0]/16,cy-pr.top-n.f[1]/16).map((v)=>cl(M.round(v*16),AM.AM_Q4_COORD_MIN,AM.AM_Q4_COORD_MAX));
 }
 parentInv(id){
-let a=0,s=1;
-for(let n=this.node(this.node(id)?.parent);n;n=this.node(n.parent)){a+=(n.p[26]|0)*M.PI/2880;s*=(n.p[23]??256)/256;}
+let a=0,s=1;for(let n=this.node(this.node(id)?.parent);n;n=this.node(n.parent)){a+=(n.p[26]|0)*M.PI/2880;s*=(n.p[23]??256)/256;}
 const c=s?M.cos(a)/s:0,sn=s?M.sin(a)/s:0;
 return(dx,dy)=>[dx*c+dy*sn,dy*c-dx*sn].map((v)=>cl(M.round(v)||0,AM.AM_Q4_COORD_MIN,AM.AM_Q4_COORD_MAX));
 }
 ready(){return this.state==="READY";}
 emitContinuous(r){if(this.ready())this.coal.push(r);}
 emitDirect(r,ev){
-if(!this.ready())return;
-if(this.busy)return this.enqueue(r);
+if(!this.ready())return;if(this.busy)return this.enqueue(r);
 const p=issuePermit(ev,this.nav);
 try{this.coal.flush();this.drain(1);if(!this.busy&&this.live(r))this.guard(()=>this.turn([r],p));}finally{p?.revoke();}
 this.drain();
@@ -102,24 +90,17 @@ const vp=this.rec.vp={wQ4:M.round((m?.clientWidth||v?.width||w.innerWidth||0)*16
 this.enqueue({kind:1,arg0:cl(M.round((w.devicePixelRatio||1)*16),16,128),arg1:vp.wQ4,arg2:vp.hQ4,aux:this.envGen});
 }
 navPop(done){this.enqueue({kind:7,arg1:M.max(0,this.rec.committed.stack.length-1),arg3:this.epoch(),done});}
-lifecycle(k){
-if(!this.ready()||!this.hasTree||(k|0)!==k||k<0||k>4)return !1;
-this.enqueue({kind:19,arg0:k,arg3:this.call("committed_code_epoch")});return !0;
-}
+lifecycle(k){if(!this.ready()||!this.hasTree||(k|0)!==k||k<0||k>4)return !1;this.enqueue({kind:19,arg0:k,arg3:this.call("committed_code_epoch")});return !0;}
 modalChanged(a,b){this.modal?.changed(a,b);}
 native(id,nat,m,code,a1,a2,s,ev){
-const str=String(s??"");
-if(nat.mount!==m||!this.ready()||code!==(code|0)||utf8Len(str)>4096||str.includes("\0"))return !1;
+const str=String(s??"");if(nat.mount!==m||!this.ready()||code!==(code|0)||utf8Len(str)>4096||str.includes("\0"))return !1;
 const r={kind:18,target:id,handler:this.bound(id,18),arg0:code,arg1:a1>>>0,arg2:a2|0,arg3:this.epoch(),str,nat,snap:[nat.mount,nat.bind]};
 ev?this.emitDirect(r,ev):this.enqueue(r);return !0;
 }
 turn(recs,permit){
-recs=recs.filter((r)=>this.live(r));
-if(!recs.length||!this.ready())return 0;
-this.busy=!0;
+recs=recs.filter((r)=>this.live(r));if(!recs.length||!this.ready())return 0;this.busy=!0;
 try{
-const amev=encodeEvBatch(0,...this.applied,recs);
-if(!this.write(1,amev))return -1;
+const amev=encodeEvBatch(0,...this.applied,recs);if(!this.write(1,amev))return -1;
 const rc=this.pump(this.call("step",amev.length));
 if(rc===2)this.transact(permit);else if(rc<0)this.onCoreError?.(rc);
 return rc;
@@ -127,25 +108,20 @@ return rc;
 }
 pump(rc){
 while(rc===1){
-const o=this.out();
-if(o.flags!==2)this.fault("m");
+const o=this.out();if(o.flags!==2)this.fault("m");
 if(o.meta0!==this.envGen){this.call("abort",o.token,1);this.viewport();return 0;}
-const m=this.measurer.measureAmmq(this.span(o,1),this.envGen);
-if(!this.write(2,m))this.fault("ammr");
+const m=this.measurer.measureAmmq(this.span(o,1),this.envGen);if(!this.write(2,m))this.fault("ammr");
 rc=this.call("provide_measures",o.token,m.length);
 if(rc<0&&this.call("turn_state")===3){this.call("abort",o.token,1);return rc;}
 }
 return rc;
 }
 transact(permit,rec){
-const o=this.out(),retry=()=>!rec&&this.recover();
-if(o.flags!==1)this.fault("p");
+const o=this.out(),retry=()=>!rec&&this.recover();if(o.flags!==1)this.fault("p");
 let prep;
 try{prep=prepare(decodeAmbp(this.span(o,2),this.profile),this.rec.committed,this.ledger);}catch(e){
 if(!(e instanceof AmInvalid))throw e;
-this.call("abort",o.token,1);
-if(this.breaker.hit()||!this.hasTree)this.fault("val");
-return retry();
+this.call("abort",o.token,1);if(this.breaker.hit()||!this.hasTree)this.fault("val");return retry();
 }
 if(this.call("commit",o.token)){if(this.call("turn_state")!==4)this.fault("cm");this.call("abort",o.token,2);return retry();}
 const pre=this.ledger,{reset,viewEpoch,frameSeq}=prep.patch;
@@ -154,33 +130,19 @@ if(reset&&!this.preReset.length)this.preReset=pre;
 try{this.rec.publish(prep);}catch(e){
 if(e===HALT)throw e;
 permit?.revoke();if(!this.preReset.length)this.preReset=pre;
-this.gestures.reset();try{this.rec.teardown();}catch{this.fault("td");}
-return retry();
+this.gestures.reset();try{this.rec.teardown();}catch{this.fault("td");}return retry();
 }
 this.ledger=prep.nextLedger;
-if(reset){
-this.gestures.reset();
-try{this.cancelQ=this.cancelQ.concat(buildCancelBatch(this.preReset,(i,k)=>this.bound(i,k),viewEpoch));this.preReset=EMPTY_LEDGER;}catch{}
-}
+if(reset){this.gestures.reset();try{this.cancelQ=this.cancelQ.concat(buildCancelBatch(this.preReset,(i,k)=>this.bound(i,k),viewEpoch));this.preReset=EMPTY_LEDGER;}catch{}}
 this.dispatch(rec?null:permit);return !0;
 }
-recover(){
-for(let i=0;i<2;i++)if(!this.hasTree||this.call("emit_recovery_reset")!==2)this.fault("rec");else if(this.transact(null,1))return !0;
-this.fault("rec2");
-}
+recover(){for(let i=0;i<2;i++)if(!this.hasTree||this.call("emit_recovery_reset")!==2)this.fault("rec");else if(this.transact(null,1))return !0;this.fault("rec2");}
 intake(){
-let rc=this.call("read_effects"),o=this.out();
-const empty=()=>!rc&&this.okOut(o)&&!o.flags&&!o.len;
-if(empty())return;
+let rc=this.call("read_effects"),o=this.out();const empty=()=>!rc&&this.okOut(o)&&!o.flags&&!o.len;if(empty())return;
 if(rc||o.flags!==4||!this.okOut(o))this.fault("ef");
 const key=`${this.instGen}:${o.meta0}:${this.call("committed_frame_seq")}`;
 if(!this.fifo.some((e)=>e.key===key))this.fifo.push({key,bytes:this.span(o)});
-for(let i=0;i<3;i++){
-if(!this.call("ack_effects"))return;
-rc=this.call("read_effects");o=this.out();
-if(empty())return;
-if(rc||!this.okOut(o))break;
-}
+for(let i=0;i<3;i++){if(!this.call("ack_effects"))return;rc=this.call("read_effects");o=this.out();if(empty())return;if(rc||!this.okOut(o))break;}
 this.fifo=[];this.fault("ack");
 }
 dispatch(permit){
@@ -196,8 +158,7 @@ try{Promise.resolve(f.kind===6?dispatchNative(this.registry,f.payload,permit,thi
 }
 complete(id,e,st,d){
 if(!this.ready()||e!==this.call("committed_code_epoch"))return;
-let s=String(d);
-if(utf8Len(s)>4096){s="";st=AM.AM_ERR_PAYLOAD_TOO_LARGE;}
+let s=String(d);if(utf8Len(s)>4096){s="";st=AM.AM_ERR_PAYLOAD_TOO_LARGE;}
 this.enqueue({kind:9,arg1:id,arg2:st,arg3:e,str:s});
 }
 }
@@ -214,11 +175,7 @@ if(id("aw-dev-cfg")){if(/[?&]dev=1(&|$)/.test(location.search))(await import("./
 else if(sw){
 const reg=await sw.register("./sw.js",{scope:"./"});
 sw.ready.then((r)=>r.active.postMessage({type:"ALIEN_PIN_GEN",gen:meta("alien-gen")}));
-const bn=()=>{
-if(!reg.waiting||id("aw-update"))return;
-const b=OA(doc.createElement("button"),{id:"aw-update",textContent:"Update available. Reload",onclick:()=>{sw.oncontrollerchange=()=>location.reload();reg.waiting.postMessage({type:"ALIEN_ACTIVATE_UPDATE"});}});
-OA(b.style,{position:"fixed",bottom:"16px",left:"16px",zIndex:9999});doc.body.appendChild(b);
-};
+const bn=()=>{if(!reg.waiting||id("aw-update"))return;const b=OA(doc.createElement("button"),{id:"aw-update",textContent:"Update available. Reload",onclick:()=>{sw.oncontrollerchange=()=>location.reload();reg.waiting.postMessage({type:"ALIEN_ACTIVATE_UPDATE"});}});OA(b.style,{position:"fixed",bottom:"16px",left:"16px",zIndex:9999});doc.body.appendChild(b);};
 bn();reg.onupdatefound=()=>reg.installing.addEventListener("statechange",bn);
 }
 return host;
