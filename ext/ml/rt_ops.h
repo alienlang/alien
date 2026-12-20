@@ -10241,8 +10241,14 @@ static inline bool rt_quant_compute_scale_f32(const float *data, int64_t len, fl
         *out_scale = 1.0f;
     } else {
         float sc = amax / qmax;
-        /* Distinguish a nonzero row with an underflowed scale from an all-zero row. */
-        *out_scale = sc > 0.0f ? sc : FLT_TRUE_MIN;
+        /* Distinguish a nonzero row with an underflowed scale from an all-zero row;
+         * under MXCSR DAZ (bit 6), any subnormal (< FLT_MIN) acts as 0.0f in vdivps. */
+#if defined(__SSE__) || defined(__AVX512F__)
+        if (__builtin_expect(sc < FLT_MIN, 0) && (_mm_getcsr() & 0x0040u))
+            *out_scale = FLT_MIN;
+        else
+#endif
+            *out_scale = sc > 0.0f ? sc : FLT_TRUE_MIN;
     }
     return true;
 }

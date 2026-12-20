@@ -2176,12 +2176,20 @@ typedef void (*RtWpEpiFn)(const void *ctx, int64_t m, int64_t c0, int64_t c1);
  * walk, which held M = 1 Q8_0 / BF16 decode about 35% below DRAM bandwidth on Genoa hosts whose THP
  * mode is "madvise". Only the page-aligned interior of packs of at least 4 MiB is advised, so small
  * buffers never split mappings; the hint changes placement only, never contents. */
-#define RT_WP_HUGE_MIN_BYTES ((size_t)4 << 20)
+#define RT_WP_HUGE_MIN_BYTES ((size_t)2 << 20)
 static void rt_wp_hugepage_hint(void *p, size_t bytes) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (!p || bytes < RT_WP_HUGE_MIN_BYTES) return;
-    uintptr_t lo = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
-    uintptr_t hi = ((uintptr_t)p + bytes) & ~(uintptr_t)4095u;
+    static _Atomic size_t cached_pg = 0;
+    size_t pg = atomic_load_explicit(&cached_pg, memory_order_relaxed);
+    if (pg == 0) {
+        long r = sysconf(_SC_PAGESIZE);
+        pg = (r > 0 && (((size_t)r & ((size_t)r - 1u)) == 0)) ? (size_t)r : 4096u;
+        atomic_store_explicit(&cached_pg, pg, memory_order_relaxed);
+    }
+    uintptr_t mask = (uintptr_t)(pg - 1u);
+    uintptr_t lo = ((uintptr_t)p + mask) & ~mask;
+    uintptr_t hi = ((uintptr_t)p + bytes) & ~mask;
     if (hi > lo) (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
 #else
     (void)p; (void)bytes;

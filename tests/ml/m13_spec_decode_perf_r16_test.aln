@@ -717,13 +717,22 @@
 (def- make-rt-wrap! ((dir str) (name str) (rt-bin str) (nt i64)) -> str (!fs !exec)
   (make-rt-wrap-ex! dir name rt-bin nt nil))
 
+;; Writes a small wrapper launching rt-bin with ALIEN_TEST_FTZ_DAZ=1 for FTZ+DAZ trap coverage.
+(def- make-rt-wrap-ftz! ((dir str) (name str) (rt-bin str)) -> str (!fs !exec)
+  (let* ((p (sh/path-join dir name))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=4\nexport ALIEN_TEST_FTZ_DAZ=1\nexec " (shell-quote rt-bin) " \"$@\"\n"))
+         (_w (write-file p body))
+         (r (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
+    (if (fx= (at r 0) 0) p (error "chmod failed"))))
+
 ;; Builds a trapping (-ffp-contract=fast + feenableexcept) daemon with cc and opt to cover FP-trap parity.
 (def- build-trap-fast-daemon! ((dir str) (cc str) (opt str) (tag str)) -> str (!fs !fs-ro !exec)
   (let* ((src (sh/path-join dir (cat "trap_fast_" tag ".c")))
          (out (sh/path-join dir (cat "rt_trap_fast_" tag)))
          (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
-                                  "#include <fenv.h>\nint feenableexcept(int);\n"
+                                  "#include <fenv.h>\n#include <immintrin.h>\nint feenableexcept(int);\n"
                                   "int main(int argc, char **argv) {\n"
+                                  "    if (getenv(\"ALIEN_TEST_FTZ_DAZ\")) _mm_setcsr(_mm_getcsr() | 0x8040u);\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
          (rc (sh/exec-cmd (list cc "-std=c11" opt "-march=native" "-ffp-contract=fast" "-fno-fast-math"
@@ -754,15 +763,41 @@
       (let* ((wp (car (assert-ok "nc wp" (rt/rt-batch-run ts nil '(0)
                         (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
              (rp4 (car (assert-ok "nc rp4" (rt/rt-batch-run ts nil '(0) (list op4)))))
-             (vp4 (assert-ok "nc vp4" (rt/rt-download-f32 ts rp4)))
-             (p0 (at vp4 0)) (p3 (at vp4 3))
-             (rel (f64/ (f32-max-diff vu4 vp4 0 0.0) u0)))
-        (assert-true (cat tag " near-cancel packed row0 ~7e34") (and (f64= p0 p0) (f64> p0 6.9e34) (f64< p0 7.1e34)))
-        (assert-true (cat tag " near-cancel packed row3 ~7e34") (and (f64= p3 p3) (f64> p3 6.9e34) (f64< p3 7.1e34)))
-        (assert-true (cat tag " near-cancel packed==unpacked rel=" (str rel)) (f64< rel 1.0e-4))
+             (vp4 (assert-ok "nc vp4" (rt/rt-download-f32 ts rp4))))
+        ;; Exact FP64 recompute value: 0x7957b380 (6.99990323e34f) on all 4 rows.
+        (assert-eq (cat tag " near-cancel packed row0 exact fp64 bits") 2035790720 (bc/f32-to-bits (at vp4 0)))
+        (assert-eq (cat tag " near-cancel packed row3 exact fp64 bits") 2035790720 (bc/f32-to-bits (at vp4 3)))
         (free-all-hs! ts (list rp4 wp)))
       t)
     (free-all-hs! ts (list ru4 hsc hqw ha4))
+    t))
+
+;; Regresses M=5, N=1, K=64 safe-scale exact cancellation (a=0x1.00418ap+50f, qw=0xff, sc=[+s,-s]) -> exact +0.0f.
+(def- check-wpq4-safe-cancel! ((ts rt/RtSession) (tag str) (sval f64) (check-unpk bool)
+                               (do-pack bool)) -> bool (!io !fs !net !try)
+  (let* ((a5 (f32-vec-make 320 1127025859362816.0))
+         (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 sval (f64- 0.0 sval))))
+         (qw (u8-vec-make 32 255))
+         (ha5 (assert-ok "sc ha5" (rt/rt-upload-f32 ts a5)))
+         (hqw (assert-ok "sc hqw" (rt/rt-upload-bytes ts 'u8 32 qw)))
+         (hsc (assert-ok "sc hsc" (rt/rt-upload-f32 ts sc)))
+         (op5 (cat "QGEMM q4_g32 h:" (str ha5) " h:" (str hqw) " h:" (str hsc) " 5 1 64"))
+         (ru5 (car (assert-ok "sc ru5" (rt/rt-batch-run ts nil '(0) (list op5)))))
+         (bu5 (assert-ok "sc bu5" (rt/rt-download-bytes ts ru5)))
+         (vu5 (assert-ok "sc vu5" (rt/rt-download-f32 ts ru5))))
+    (if check-unpk (assert-eq (cat tag " safe-cancel unpacked row0 exact +0.0f") 0 (bc/f32-to-bits (at vu5 0))) t)
+    (if do-pack
+      (let* ((wp (car (assert-ok "sc wp" (rt/rt-batch-run ts nil '(0)
+                        (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
+             (rp5 (car (assert-ok "sc rp5" (rt/rt-batch-run ts nil '(0) (list op5)))))
+             (bp5 (assert-ok "sc bp5" (rt/rt-download-bytes ts rp5)))
+             (vp5 (assert-ok "sc vp5" (rt/rt-download-f32 ts rp5))))
+        (assert-eq (cat tag " safe-cancel packed row0 exact +0.0f") 0 (bc/f32-to-bits (at vp5 0)))
+        (assert-eq (cat tag " safe-cancel packed row4 exact +0.0f") 0 (bc/f32-to-bits (at vp5 4)))
+        (if check-unpk (assert-eq (cat tag " safe-cancel packed==unpacked bytes") bu5 bp5) t)
+        (free-all-hs! ts (list rp5 wp)))
+      t)
+    (free-all-hs! ts (list ru5 hsc hqw ha5))
     t))
 
 ;; Checks one M=4, N=1, K=32 q4_g32 extreme-scale case under live FP traps (both unpacked and packed).
@@ -804,14 +839,35 @@
     t))
 
 ;; Exercises unpacked and packed q4_g32 extreme scales and near-cancellation under live FP traps.
-(def- check-fpe-wpq4-cases! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !net !try)
+(def- check-fpe-wpq4-cases! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
   (let ((do-pack (probe-wpack-supported! ts "q4_g32")))
     ;; M=4, N=1, K=32, a=1e37f, qw=0x88 (weight 0), sc=1e5f -> exact +0.0f, zero SIGFPE.
     (check-fpe-wpq4-k32! ts (cat tag " 0*1e37*1e5") 1.0e37 1.0e5 136 0.0 0.0 t do-pack)
     ;; M=4, N=1, K=32, a=1e-39f, qw=0xff (weight 7), sc=1e37f -> ~2.24f, zero SIGFPE.
     (check-fpe-wpq4-k32! ts (cat tag " 1e-39*1e37") 1.0e-39 1.0e37 255 2.2 2.3 nil do-pack)
-    ;; M=4, N=1, K=64, a=[1.001e37f, 1e37f x 63], qw=0xff, sc=[+1,-1] -> ~6.99946e34f, zero SIGFPE.
+    ;; M=4, N=1, K=64, a=[1.001e37f, 1e37f x 63], qw=0xff, sc=[+1,-1] -> exact FP64 0x7957b380, zero SIGFPE.
     (check-wpq4-near-cancel! ts tag do-pack)
+    ;; M=5, N=1, K=64 safe-scale exact cancellation (power-of-2 & non-power-of-2) -> exact +0.0f.
+    (check-wpq4-safe-cancel! ts (cat tag " p2") 281474976710656.0 t do-pack)
+    (check-wpq4-safe-cancel! ts (cat tag " np2") 281475010265088.0 nil do-pack)
+    ;; Unpacked VNNI draft prefill at K=640 (no resident pack, M=4) on zero projections with extreme A or SW.
+    (let* ((cfg (mdl/make-infermodelconfig 'llama 2 20 20 640 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
+           (p0 (llama/llama-init-params (llama/make-llamaconfig 8 640 32 2 20 20 16 1.0e-5 10000.0 nil) 69))
+           (o640 (ten/tensor-full '(640) 'f32 1.0))
+           (p-base (put (put (put (put p0 "model.embed_tokens.weight" (ten/tensor-full '(8 640) 'f32 1.0))
+                                  "model.layers.0.input_layernorm.weight" o640)
+                             "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(640 640) 'f32 0.0))
+                        "model.layers.1.input_layernorm.weight" o640))
+           (p-ea (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e37)))
+           (p-es (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e5)))
+           (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
+                                        255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
+           (ks (run-compact-extreme-kv! ts cfg p-es p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e37)
+                                        255 (f32-vec-make 640 1.0e-5) 255 (f32-vec-make 640 1.0) nil))
+           (da (f32-max-diff ka ka 0 0.0))
+           (ds (f32-max-diff ks ks 0 0.0)))
+      (assert-true (cat tag " unpacked vnni K=640 extreme A finite") (f64= da 0.0))
+      (assert-true (cat tag " unpacked vnni K=640 extreme SW finite") (f64= ds 0.0)))
     ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
     (let* ((a4 (f32-vec-make 256 1.0e37))
            (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
@@ -884,9 +940,16 @@
     (check-gemv-rows-shape! ts ts 5 37 67 74)
     ;; MEDIUM-2: zero spurious FE_INVALID on padding lanes across M=1..9, odd N in {1..65}, K in {1,7,17,33}.
     (fpe-sweep-m! ts 1 9 '(1 3 5 7 15 17 31 33 63 65) '(1 7 17 33))
-    ;; R5 wpq4 extreme-scale + near-cancellation FP-trap safety (unpacked + packed).
+    ;; R5/R6 wpq4 extreme-scale, safe/near-cancellation, and K=640 unpacked VNNI FP-trap safety.
     (check-fpe-wpq4-cases! ts tag)
     (assert-handles! (cat "trap-fast " tag) ts 0)
+    ;; R6 FTZ+DAZ subnormal activation quantizer trap safety (M=4, N=1, K=32, a=0x1p-126f, qw=0xff, sc=1.0f).
+    (let* ((wftz (make-rt-wrap-ftz! tmp (cat "ftz_" tag ".sh") bin))
+           (tf (assert-ok "start ftz" (rt/rt-start wftz "cpu")))
+           (do-p (probe-wpack-supported! tf "q4_g32"))
+           (_c (check-fpe-wpq4-k32! tf (cat tag " ftz-daz") 1.1754943508222875e-38 1.0 255 1.0e-37 1.0e-35 nil do-p)))
+      (assert-handles! (cat "ftz-daz " tag) tf 0)
+      (assert-ok "stop ftz" (rt/rt-stop tf)))
     ;; Control: sqrt(-1) must kill the trapping daemon, proving FE_INVALID traps were live.
     (let* ((sdir (rt/rtsession-dir ts))
            (hm1 (assert-ok "up -1" (rt/rt-upload-f32 ts (f32-vec-from-list '(-1.0)))))
@@ -1491,8 +1554,10 @@
     (assert-eq "xg qgemm row3 exact +0.0f" 0 (bc/f32-to-bits (at vp4 3)))
     (assert-eq "xg qgemm packed==unpacked bytes" bu4 bp4)
     (free-all-hs! s8 (list rp4 wp ru4 hsc hqw ha4)))
-  ;; Near-cancellation regression: [1.001e37f, 1e37f x 63] must keep original FP32 activations (~6.99946e34f, not +0.0f).
+  ;; Near-cancellation & safe-scale exact cancellation regressions.
   (check-wpq4-near-cancel! s8 "r5" t)
+  (check-wpq4-safe-cancel! s8 "r6-p2" 281474976710656.0 t t)
+  (check-wpq4-safe-cancel! s8 "r6-np2" 281475010265088.0 nil t)
   ;; Same exact and near cross-group cancellation inside CPU_LLAMA_SPEC_RUN M=4 prefill (rt_ls_wpq4_panel_compact).
   (let* ((cfg (mdl/make-infermodelconfig 'llama 2 2 2 64 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
          (p0 (llama/llama-init-params (llama/make-llamaconfig 8 64 32 2 2 2 16 1.0e-5 10000.0 nil) 68))
