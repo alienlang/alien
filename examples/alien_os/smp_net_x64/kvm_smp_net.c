@@ -1,9 +1,11 @@
 /* Minimal /dev/kvm VMM C boundary shim for AlienOS SMP + VirtIO-Net (x86-64).
  *
- * Host CLI parsing, pre-KVM ELF64/PVH PT_NOTE parsing, PVH start_info writer,
- * scripted 405-check wire client, and verdict reporting live in Pure Alien
- * (kvm_smp_net_{main,cli,vmm,frames,wire}.aln). This file retains the multi-vCPU
- * KVM/pthread/VirtIO-Net ioctl shims and formal-anchored ELF/COM1/IO checks.
+ * Host CLI parsing, pre-KVM ELF64/PVH PT_NOTE parsing, regular-file snapshotting,
+ * /dev/kvm VM/vCPU/CPUID/BSP-regs construction, PVH start_info writer, 405-check
+ * wire client, and verdict reporting live in Pure Alien (kvm_smp_net_*.aln);
+ * thread-safe COM1 UART state machine, CPUID patching, BSP register setup, FNV-1a,
+ * and memcmp run in freestanding Typed Alien-S (kvm_vmm_leaves.aln). This file
+ * retains only the multi-vCPU/VirtIO-Net pthread loops and formal-anchored checks.
  * Intended for trusted guests only. */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -30,6 +32,9 @@
 #include "smp_net.h"
 #include "vmm_vnet.h"
 
+extern int64_t vmm_aln_com1_out(void *st, int64_t sn, void *line, int64_t ln, const void *data, int64_t dn);
+extern int64_t vmm_aln_com1_in(void *st, int64_t sn, const void *script, int64_t scn, void *data, int64_t dn);
+
 typedef struct {
     uint32_t magic, version, flags, nr_modules;
     uint64_t modlist_paddr, cmdline_paddr, rsdp_paddr, memmap_paddr;
@@ -41,33 +46,72 @@ typedef struct {
     uint32_t type, reserved;
 } PvhMemmapEntry;
 
-_Static_assert(sizeof(PvhStartInfo) == 56u && offsetof(PvhStartInfo, cmdline_paddr) == 24u &&
-                   offsetof(PvhStartInfo, memmap_paddr) == 40u &&
-                   offsetof(PvhStartInfo, memmap_entries) == 48u,
-               "PVH v1 hvm_start_info layout must match kvm_smp_net_vmm.aln");
-_Static_assert(sizeof(PvhMemmapEntry) == 24u && offsetof(PvhMemmapEntry, size) == 8u &&
-                   offsetof(PvhMemmapEntry, type) == 16u,
-               "PVH E820 memmap entry layout must match kvm_smp_net_vmm.aln");
-
-#define EXIT_NO_KVM 77
 #define ELF_MAX_PHDRS 64
-#define COM1_READY "net: ready"
+
+_Static_assert(sizeof(PvhStartInfo) == 56u && offsetof(PvhStartInfo, cmdline_paddr) == 24u &&
+                   offsetof(PvhStartInfo, memmap_paddr) == 40u && offsetof(PvhStartInfo, memmap_entries) == 48u &&
+                   sizeof(PvhMemmapEntry) == 24u && offsetof(PvhMemmapEntry, size) == 8u &&
+                   offsetof(PvhMemmapEntry, type) == 16u && G_RAM_SIZE == 67108864ull &&
+                   G_PVH_INFO == 24576ull && G_PVH_MEMMAP == 24640ull && G_PVH_CMDLINE == 24832ull &&
+                   G_VNET_MMIO == 3489660928ull && MAX_CPUS == 4 && ELF_MAX_PHDRS == 64 &&
+                   sizeof(Elf64_Ehdr) == 64u && sizeof(Elf64_Phdr) == 56u && PT_DYNAMIC == 2 && PT_INTERP == 3 &&
+                   PT_NOTE == 4 && PT_TLS == 7 && PT_GNU_STACK == 1685382481u && sizeof(struct stat) == 144u &&
+                   offsetof(struct stat, st_mode) == 24u && offsetof(struct stat, st_size) == 48u &&
+                   S_IFMT == 61440u && S_IFREG == 32768u && S_IFCHR == 8192u &&
+                   (O_RDONLY | O_CLOEXEC | O_NONBLOCK) == 526336 &&
+                   (O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY) == 526594 &&
+                   (PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE) == 16418 &&
+                   MAP_SHARED == 1 && sizeof(struct pollfd) == 8u && offsetof(struct pollfd, events) == 4u &&
+                   POLLIN == 1 && CLOCK_MONOTONIC == 1 && sizeof(struct timespec) == 16u &&
+                   offsetof(struct timespec, tv_nsec) == 8u && EINTR == 4 && E2BIG == 7,
+               "Linux x86-64 UAPI/PVH layout must match kvm_smp_net_{kvm,vmm,wire}.aln");
+_Static_assert(sizeof(struct kvm_userspace_memory_region) == 32u && sizeof(struct kvm_run) == 2352u &&
+                   offsetof(struct kvm_userspace_memory_region, slot) == 0u &&
+                   offsetof(struct kvm_userspace_memory_region, flags) == 4u &&
+                   offsetof(struct kvm_userspace_memory_region, guest_phys_addr) == 8u &&
+                   offsetof(struct kvm_userspace_memory_region, memory_size) == 16u &&
+                   offsetof(struct kvm_userspace_memory_region, userspace_addr) == 24u &&
+                   KVM_API_VERSION == 12 && KVM_GET_API_VERSION == 44544u && KVM_CREATE_VM == 44545u &&
+                   KVM_CHECK_EXTENSION == 44547u && KVM_GET_VCPU_MMAP_SIZE == 44548u &&
+                   KVM_CREATE_VCPU == 44609u && KVM_SET_TSS_ADDR == 44615u && KVM_CREATE_IRQCHIP == 44640u &&
+                   KVM_GET_TSC_KHZ == 44707u && KVM_CAP_IRQCHIP == 0 &&
+                   KVM_SET_USER_MEMORY_REGION == 1075883590u && KVM_GET_SUPPORTED_CPUID == 3221794309u &&
+                   KVM_SET_CPUID2 == 1074310800u && KVM_GET_SREGS == 2167975555u &&
+                   KVM_SET_SREGS == 1094233732u && KVM_SET_REGS == 1083223682u &&
+                   offsetof(struct kvm_cpuid2, nent) == 0u && offsetof(struct kvm_cpuid2, entries) == 8u &&
+                   sizeof(struct kvm_cpuid_entry2) == 40u &&
+                   offsetof(struct kvm_cpuid_entry2, function) == 0u &&
+                   offsetof(struct kvm_cpuid_entry2, index) == 4u &&
+                   offsetof(struct kvm_cpuid_entry2, ebx) == 16u &&
+                   offsetof(struct kvm_cpuid_entry2, ecx) == 20u &&
+                   offsetof(struct kvm_cpuid_entry2, edx) == 24u && sizeof(struct kvm_segment) == 24u &&
+                   offsetof(struct kvm_segment, limit) == 8u && offsetof(struct kvm_segment, selector) == 12u &&
+                   offsetof(struct kvm_segment, type) == 14u && offsetof(struct kvm_segment, present) == 15u &&
+                   offsetof(struct kvm_segment, db) == 17u && offsetof(struct kvm_segment, s) == 18u &&
+                   offsetof(struct kvm_segment, g) == 20u && sizeof(struct kvm_sregs) == 312u &&
+                   offsetof(struct kvm_sregs, cs) == 0u && offsetof(struct kvm_sregs, ds) == 24u &&
+                   offsetof(struct kvm_sregs, ss) == 120u && offsetof(struct kvm_sregs, tr) == 144u &&
+                   offsetof(struct kvm_sregs, cr0) == 224u && offsetof(struct kvm_sregs, cr3) == 240u &&
+                   offsetof(struct kvm_sregs, cr4) == 248u && offsetof(struct kvm_sregs, efer) == 264u &&
+                   sizeof(struct kvm_regs) == 144u && offsetof(struct kvm_regs, rbx) == 8u &&
+                   offsetof(struct kvm_regs, rip) == 128u && offsetof(struct kvm_regs, rflags) == 136u &&
+                   EPERM == 1 && ENOENT == 2 && ENXIO == 6 && ENOMEM == 12 && EACCES == 13 && ENODEV == 19 &&
+                   ENOTDIR == 20 && EISDIR == 21 && EINVAL == 22 && ENOTTY == 25,
+               "KVM ioctl/struct ABI must match kvm_smp_net_kvm.aln and kvm_vmm_leaves.aln");
 
 typedef struct {
-    int cpus, pin[MAX_CPUS], dev_cpu, wire_cpu, net_test, bench_iters, poll_mode, timeout, quiet, mask_smap, mask_umip;
-    const char *kvm_dev;
+    int pin[MAX_CPUS], dev_cpu, wire_cpu, poll_mode, timeout;
 } Opts;
 
 typedef struct {
     pthread_mutex_t lock;
     char *script;
-    size_t script_len, script_pos;
-    int interactive, quiet, ready_seen;
-    uint8_t lcr, dll, dlm, ier, scr;
-    uint64_t eof_since_ns;
+    uint64_t st[8]; /* packed regs/flags + llen, spos, slen, eof_ns, reg, off/sz, cnt/now */
     char line[512];
-    size_t line_len, ready_match;
 } Com1;
+
+_Static_assert(sizeof(((Com1 *)0)->st) == 64u && sizeof(((Com1 *)0)->line) == 512u,
+               "Com1 state buffer sizes must match vmm_aln_com1_{out,in}");
 
 typedef struct {
     int kvm, vm, ncpu, vcpu[MAX_CPUS];
@@ -87,17 +131,15 @@ typedef struct {
 } ElfSpan;
 
 typedef struct {
-    uint8_t *img;
     uint64_t size, entry;
     int nspans;
     ElfSpan spans[ELF_MAX_PHDRS];
 } ElfImage;
 
 typedef struct {
-    int fd, ready_signals, quit;
+    int ready_signals, quit;
     pthread_mutex_t lock;
     pthread_cond_t cond;
-    uint64_t digest;
 } ReadySync;
 
 static Vm vm;
@@ -139,34 +181,6 @@ static void pin_self(int cpu) {
     }
 }
 
-/* Shared O_NONBLOCK regular-file snapshot reader; sets *out_sz to error code 1(open)/2(stat)/3(read) on NULL. */
-uint8_t *ksn_read_reg_file(const char *path, uint64_t min_sz, uint64_t max_sz, uint64_t *out_sz) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    struct stat st;
-    if (fd < 0) { *out_sz = 1; return NULL; }
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uint64_t)st.st_size < min_sz || (uint64_t)st.st_size > max_sz) {
-        close(fd);
-        *out_sz = 2;
-        return NULL;
-    }
-    size_t want = (size_t)st.st_size, done = 0;
-    uint8_t *buf = malloc(want + 1u);
-    while (buf && done < want) {
-        ssize_t n = read(fd, buf + done, want - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += (size_t)n;
-    }
-    close(fd);
-    if (!buf || done != want) { free(buf); *out_sz = 3; return NULL; }
-    buf[want] = 0;
-    *out_sz = (uint64_t)want;
-    return buf;
-}
-
-void ksn_free_ptr(void *p) { free(p); }
-
 /* Formal-anchored PT_LOAD permission, alignment, range, and 4 KiB page W^X validator. */
 static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, int nspans, ElfSpan *s) {
     memset(s, 0, sizeof *s);
@@ -204,7 +218,6 @@ static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, in
 
 const char *ksn_elf_validate_loads(const uint8_t *img, uint64_t size, uint64_t entry) {
     ElfImage *k = &kimg;
-    k->img = NULL;
     k->size = size;
     k->entry = entry;
     k->nspans = 0;
@@ -226,108 +239,63 @@ const char *ksn_elf_validate_loads(const uint8_t *img, uint64_t size, uint64_t e
     return "PVH entry not executable";
 }
 
-void ksn_elf_set_image(uint8_t *img, uint64_t size, uint64_t entry) {
-    kimg.img = img;
-    kimg.size = size;
-    kimg.entry = entry;
-}
-
-static void elf_copy(ElfImage *k, uint8_t *ram) {
-    for (int j = 0; j < k->nspans; ++j)
-        if (k->spans[j].file_hi > k->spans[j].lo)
-            memcpy(ram + k->spans[j].lo, k->img + k->spans[j].off, (size_t)(k->spans[j].file_hi - k->spans[j].lo));
-    free(k->img);
-    k->img = NULL;
-}
-
-/* ---- COM1 (shared across vCPU threads under com1.lock) ---- */
+/* ---- COM1 thin I/O wrapper (state machine runs in vmm_aln_com1_{out,in}) ---- */
 static void com1_flush_locked(int with_newline) {
-    if (!com1.quiet && (com1.line_len > 0 || with_newline)) {
+    size_t len = (size_t)com1.st[1];
+    if (!((com1.st[0] >> 57) & 1) && (len > 0 || with_newline)) {
         flockfile(stdout);
-        if (com1.line_len > 0) fwrite(com1.line, 1, com1.line_len, stdout);
+        if (len > 0) fwrite(com1.line, 1, len, stdout);
         if (with_newline) fputc('\n', stdout);
         fflush(stdout);
         funlockfile(stdout);
     }
-    com1.line_len = 0;
+    com1.st[1] = 0;
 }
 
-static void com1_track_ready(uint8_t ch) {
-    if (ch == (uint8_t)COM1_READY[com1.ready_match]) {
-        if (++com1.ready_match == sizeof COM1_READY - 1) { com1.ready_seen = 1; com1.ready_match = 0; }
-    } else com1.ready_match = ch == (uint8_t)COM1_READY[0];
-}
-
-static void com1_out(uint8_t ch) {
-    if (ch == '\n') {
-        if (com1.ready_seen) ready_on_signal();
-        com1.ready_seen = 0; com1.ready_match = 0;
-        com1_flush_locked(1);
-    } else {
-        com1_track_ready(ch);
-        if (com1.line_len + 1 >= sizeof com1.line) com1_flush_locked(0);
-        com1.line[com1.line_len++] = (char)ch;
-        if (com1.interactive && com1.line_len == 4 && !memcmp(com1.line, "os> ", 4)) com1_flush_locked(0);
+static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_t count) {
+    unsigned reg = port - 0x3f8u;
+    pthread_mutex_lock(&com1.lock);
+    if (out) {
+        size_t off = 0;
+        while (off < count) {
+            com1.st[5] = reg;
+            com1.st[6] = off;
+            com1.st[7] = count;
+            int64_t rc = vmm_aln_com1_out(com1.st, sizeof com1.st, com1.line, sizeof com1.line, data, count);
+            if (rc < 0) {
+                pthread_mutex_unlock(&com1.lock);
+                return (int)rc;
+            }
+            if (rc & 4) ready_on_signal();
+            if (rc & 3) com1_flush_locked((rc & 2) != 0);
+            off = (size_t)(rc >> 8);
+        }
+        pthread_mutex_unlock(&com1.lock);
+        return 0;
     }
-}
-
-static int com1_rx_ready(void) {
-    if (com1.interactive) {
-        if (com1.script_pos < com1.script_len) return 1;
-        com1.script_pos = com1.script_len = 0;
+    if (((com1.st[0] >> 56) & 1) && com1.st[2] >= com1.st[3]) {
+        com1.st[2] = com1.st[3] = 0;
         struct pollfd p = {STDIN_FILENO, POLLIN, 0};
         if (poll(&p, 1, 0) > 0) {
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
             if (n > 0) {
-                char *s = realloc(com1.script, com1.script_len + (size_t)n);
-                if (!s) return 0;
-                com1.script = s;
-                memcpy(s + com1.script_len, buf, (size_t)n);
-                com1.script_len += (size_t)n;
-                return 1;
+                char *s = realloc(com1.script, (size_t)n);
+                if (s) {
+                    com1.script = s;
+                    memcpy(s, buf, (size_t)n);
+                    com1.st[3] = (uint64_t)n;
+                }
             }
         }
-        return 0;
     }
-    return com1.script_pos < com1.script_len;
-}
-
-static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_t count) {
-    unsigned reg = port - 0x3f8u;
-    int idle = 0;
-    pthread_mutex_lock(&com1.lock);
-    if (out && count != 1 && (com1.lcr & 0x80)) return pthread_mutex_unlock(&com1.lock), -2;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint8_t *d = data + (size_t)i * size;
-        int dlab = (com1.lcr & 0x80) != 0; /* read under the lock: any vCPU may write LCR */
-        if (out) {
-            if (reg == 0 && !dlab) com1_out(d[0]);
-            else if (reg == 0) com1.dll = d[0];
-            else if (reg == 1) dlab ? (void)(com1.dlm = d[0]) : (void)(com1.ier = d[0]);
-            else if (reg == 3) com1.lcr = d[0];
-            else if (reg == 7) com1.scr = d[0];
-            continue;
-        }
-        uint8_t v = 0;
-        if (reg == 0 && !dlab) v = com1_rx_ready() ? (uint8_t)com1.script[com1.script_pos++] : 0;
-        else if (reg == 5) {
-            int ready = com1_rx_ready();
-            v = (uint8_t)(0x60 | ready);
-            if (ready || com1.interactive) com1.eof_since_ns = 0;
-            else if (!com1.eof_since_ns) com1.eof_since_ns = now_ns();
-            else if (now_ns() - com1.eof_since_ns > 3000000000ull) {
-                pthread_mutex_unlock(&com1.lock);
-                return -1;
-            }
-            if (!ready && com1.interactive) idle = 1;
-        } else if (reg == 3) v = com1.lcr;
-        else if (reg == 7) v = com1.scr;
-        memset(d, 0, size);
-        d[0] = v;
-    }
+    com1.st[5] = reg;
+    com1.st[6] = size;
+    com1.st[7] = now_ns();
+    int64_t rc = vmm_aln_com1_in(com1.st, sizeof com1.st, com1.script ? com1.script : "", (int64_t)com1.st[3], data, size);
     pthread_mutex_unlock(&com1.lock);
-    if (idle) usleep(200);
+    if (rc < 0) return -1;
+    if (rc > 0) usleep(200);
     return 0;
 }
 
@@ -371,17 +339,32 @@ static int handle_io(int i) {
         return 0;
     }
     if (port >= 0x3f8 && port <= 0x3ff) {
-        if (size != 1) { vm_finish(1, "COM1 access wider than one byte"); return -1; }
+        if (size != 1) {
+            vm_finish(1, "COM1 access wider than one byte");
+            return -1;
+        }
         unsigned reg = port - 0x3f8u;
-        if (!out && count != 1) { vm_finish(1, "COM1 string input (count != 1)"); return -1; }
+        if (!out && count != 1) {
+            vm_finish(1, "COM1 string input (count != 1)");
+            return -1;
+        }
         if (out && count != 1 && (reg != 0 || count > 16)) {
             vm_finish(1, "COM1 string output outside THR or beyond 16 bytes");
             return -1;
         }
-        if (out && (reg == 5 || reg == 6)) { vm_finish(1, "write to a read-only COM1 register"); return -1; }
+        if (out && (reg == 5 || reg == 6)) {
+            vm_finish(1, "write to a read-only COM1 register");
+            return -1;
+        }
         int crc = com1_io(port, out, data, size, count);
-        if (crc == -2) { vm_finish(1, "COM1 string output with DLAB set"); return -1; }
-        if (crc != 0) { vm_finish(1, "script ended while the guest waited for input"); return -1; }
+        if (crc == -2) {
+            vm_finish(1, "COM1 string output with DLAB set");
+            return -1;
+        }
+        if (crc != 0) {
+            vm_finish(1, "script ended while the guest waited for input");
+            return -1;
+        }
         return 0;
     }
     fprintf(stderr, "kvm_smp_net: vcpu %d %s of unmodeled I/O port %#x (size %u, count %u)\n", i,
@@ -397,10 +380,16 @@ static void *vcpu_main(void *arg) {
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
     int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
-    if (mask_err) { fprintf(stderr, "kvm_smp_net: cannot query signal mask: %s\n", strerror(mask_err)); exit(1); }
+    if (mask_err) {
+        fprintf(stderr, "kvm_smp_net: cannot query signal mask: %s\n", strerror(mask_err));
+        exit(1);
+    }
     sigdelset(&cur, SIGUSR1);
     _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
-    union { struct kvm_signal_mask sm; uint8_t raw[sizeof(struct kvm_signal_mask) + 8]; } smbuf = {0};
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf = {0};
     smbuf.sm.len = 8;
     memcpy(smbuf.sm.sigset, &cur, 8);
     if (ioctl(vm.vcpu[i], KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
@@ -430,7 +419,9 @@ static void *vcpu_main(void *arg) {
         }
         struct kvm_run *run = vm.run[i];
         switch (run->exit_reason) {
-        case KVM_EXIT_IO: handle_io(i); break;
+        case KVM_EXIT_IO:
+            handle_io(i);
+            break;
         case KVM_EXIT_MMIO: {
             uint64_t a = run->mmio.phys_addr;
             if (run->mmio.is_write <= 1 && a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VNET_MMIO_SIZE &&
@@ -457,110 +448,6 @@ static void *vcpu_main(void *arg) {
     return NULL;
 }
 
-static int set_cpuid(int kvm, int vcpu, int id) {
-    uint32_t nent = 256;
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
-        if (!c) return -1;
-        c->nent = nent;
-        if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
-            for (uint32_t k = 0; k < c->nent; ++k) {
-                struct kvm_cpuid_entry2 *e = &c->entries[k];
-                if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
-                if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
-                if (e->function == 7 && e->index == 0) {
-                    if (opt.mask_smap) e->ebx &= ~(1u << 20);
-                    if (opt.mask_umip) e->ecx &= ~(1u << 2);
-                }
-            }
-            int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
-            free(c);
-            return rc;
-        }
-        int err = errno;
-        free(c);
-        if (err != E2BIG) return -1;
-        nent *= 2;
-    }
-    return -1;
-}
-
-static int bsp_regs(uint64_t entry) {
-    struct kvm_sregs s;
-    if (ioctl(vm.vcpu[0], KVM_GET_SREGS, &s) != 0) return -1;
-    struct kvm_segment cs = {.limit = 0xffffffffu, .selector = 0x08, .type = 0x0b, .present = 1, .db = 1, .s = 1, .g = 1};
-    struct kvm_segment ds = {.limit = 0xffffffffu, .selector = 0x10, .type = 0x03, .present = 1, .db = 1, .s = 1, .g = 1};
-    s.cs = cs;
-    s.ds = s.es = s.fs = s.gs = s.ss = ds;
-    memset(&s.tr, 0, sizeof s.tr);
-    s.tr.limit = 0x67;
-    s.tr.type = 0x0b;
-    s.tr.present = 1;
-    s.cr0 = 0x11;
-    s.cr3 = s.cr4 = s.efer = 0;
-    if (ioctl(vm.vcpu[0], KVM_SET_SREGS, &s) != 0) return -1;
-    struct kvm_regs r = {.rip = entry, .rbx = G_PVH_INFO, .rflags = 2};
-    return ioctl(vm.vcpu[0], KVM_SET_REGS, &r);
-}
-
-static int vm_create(void) {
-    vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (vm.kvm < 0) {
-        int e = errno;
-        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM || e == EISDIR || e == ENXIO || e == ENOTDIR) {
-            fprintf(stderr, "[SKIP] kvm_smp_net: %s unavailable: %s\n", opt.kvm_dev, strerror(e));
-            return EXIT_NO_KVM;
-        }
-        fprintf(stderr, "kvm_smp_net: open %s: %s\n", opt.kvm_dev, strerror(e));
-        return 1;
-    }
-    struct stat kst;
-    if (fstat(vm.kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
-        fprintf(stderr, "[SKIP] kvm_smp_net: %s is not a character device\n", opt.kvm_dev);
-        close(vm.kvm);
-        vm.kvm = -1;
-        return EXIT_NO_KVM;
-    }
-    int api = ioctl(vm.kvm, KVM_GET_API_VERSION, 0);
-    if (api < 0 && (errno == ENOTTY || errno == EINVAL)) {
-        fprintf(stderr, "[SKIP] kvm_smp_net: %s is not a KVM device: %s\n", opt.kvm_dev, strerror(errno));
-        close(vm.kvm);
-        vm.kvm = -1;
-        return EXIT_NO_KVM;
-    }
-    if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0) {
-        fprintf(stderr, "kvm_smp_net: KVM API 12 with KVM_CAP_IRQCHIP required\n");
-        close(vm.kvm);
-        vm.kvm = -1;
-        return 1;
-    }
-    vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
-    if (vm.vm < 0 || ioctl(vm.vm, KVM_SET_TSS_ADDR, 0xfffbd000ul) != 0) return perror("KVM_CREATE_VM"), 1;
-    vm.ram = mmap(NULL, G_RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (vm.ram == MAP_FAILED) return perror("mmap guest RAM"), 1;
-    struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
-    if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
-    if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) return perror("KVM_CREATE_IRQCHIP"), 1;
-    uint64_t entry = kimg.entry;
-    elf_copy(&kimg, vm.ram);
-    int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz < 0) return perror("KVM_GET_VCPU_MMAP_SIZE"), 1;
-    if ((size_t)msz < sizeof(struct kvm_run)) return fprintf(stderr, "kvm_smp_net: short vCPU mapping\n"), 1;
-    vm.run_size = (size_t)msz;
-    vm.ncpu = opt.cpus;
-    for (int i = 0; i < vm.ncpu; ++i) {
-        vm.vcpu[i] = ioctl(vm.vm, KVM_CREATE_VCPU, i);
-        if (vm.vcpu[i] < 0) return perror("KVM_CREATE_VCPU"), 1;
-        vm.run[i] = mmap(NULL, vm.run_size, PROT_READ | PROT_WRITE, MAP_SHARED, vm.vcpu[i], 0);
-        if (vm.run[i] == MAP_FAILED || set_cpuid(vm.kvm, vm.vcpu[i], i) != 0) return perror("vcpu setup"), 1;
-    }
-    long khz = ioctl(vm.vcpu[0], KVM_GET_TSC_KHZ, 0);
-    if (khz <= 0) return fprintf(stderr, "kvm_smp_net: KVM_GET_TSC_KHZ failed\n"), 1;
-    vm.tsc_khz = (uint64_t)khz;
-    if (bsp_regs(entry) != 0) return perror("BSP registers"), 1;
-    return 0;
-}
-
 /* ---- Device and watchdog threads ---- */
 static void *rx_thread(void *arg) {
     (void)arg;
@@ -574,7 +461,10 @@ static void *rx_thread(void *arg) {
             pthread_mutex_lock(&vnet.lock);
             vnet_tx_drain(&vnet);
             pthread_mutex_unlock(&vnet.lock);
-            if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) { vm_finish(1, vnet.err); break; }
+            if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) {
+                vm_finish(1, vnet.err);
+                break;
+            }
         }
         if (!(p.revents & POLLIN)) continue;
         ssize_t n = recv(vnet.fd, f, sizeof f, MSG_DONTWAIT);
@@ -589,7 +479,10 @@ static void *rx_thread(void *arg) {
             int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
             pthread_mutex_unlock(&vnet.lock);
             if (rrc != 0 || atomic_load(&vm.stop)) break;
-            if (now_ns() - t0 > 2000000000ull) { __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED); break; }
+            if (now_ns() - t0 > 2000000000ull) {
+                __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED);
+                break;
+            }
             sched_yield();
         }
     }
@@ -614,7 +507,10 @@ static void *poll_thread(void *arg) {
         int did = 0;
         if (have) {
             int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
-            if (rrc != 0) { have = 0; if (rrc > 0) did = 1; }
+            if (rrc != 0) {
+                have = 0;
+                if (rrc > 0) did = 1;
+            }
         }
         if (vnet_tx_drain(&vnet) > 0) did = 1;
         pthread_mutex_unlock(&vnet.lock);
@@ -634,7 +530,7 @@ static void *watchdog_thread(void *arg) {
     return NULL;
 }
 
-/* ---- C-ABI boundary shims called from Pure-Alien kvm_smp_net_{main,vmm,wire}.aln ---- */
+/* ---- C-ABI boundary shims called from Pure-Alien kvm_smp_net_{main,kvm,vmm,wire}.aln ---- */
 static void ready_on_signal(void) {
     pthread_mutex_lock(&wire_sync.lock);
     ++wire_sync.ready_signals;
@@ -650,9 +546,6 @@ static void ready_on_quit(void) {
 }
 
 void ksn_wire_pin(void) { pin_self(opt.wire_cpu); }
-uint64_t ksn_wire_digest(void) { return wire_sync.digest; }
-uint64_t ksn_now_ns(void) { return now_ns(); }
-int ksn_memcmp(const void *a, const void *b, uint64_t n) { return memcmp(a, b, (size_t)n); }
 
 void ksn_stdout_print_line(const char *s) {
     flockfile(stdout);
@@ -671,84 +564,63 @@ int ksn_wire_wait_ready(int phase_idx) {
     return ok;
 }
 
-int ksn_wire_send(const uint8_t *buf, uint64_t n) {
-    ssize_t r;
-    do { r = send(wire_sync.fd, buf, (size_t)n, 0); } while (r < 0 && errno == EINTR);
-    return r == (ssize_t)n ? 0 : -1;
-}
+/* Non-variadic C wrappers for variadic libc open(2) and ioctl(2) called via Alien extern-c FFI. */
+int ksn_open2(const char *path, int flags) { return open(path, flags); }
+long ksn_ioctl_u64(int fd, unsigned long req, unsigned long arg) { return ioctl(fd, req, arg); }
+long ksn_ioctl_ptr(int fd, unsigned long req, void *arg) { return ioctl(fd, req, arg); }
 
-int64_t ksn_wire_recv(uint8_t *buf, uint64_t cap, int ms) {
-    struct pollfd p = {wire_sync.fd, POLLIN, 0};
-    int rc;
-    do { rc = poll(&p, 1, ms); } while (rc < 0 && errno == EINTR);
-    if (rc <= 0) return -1;
-    ssize_t n;
-    do { n = recv(wire_sync.fd, buf, (size_t)cap, 0); } while (n < 0 && errno == EINTR);
-    if (n <= 0) return -1;
-    uint64_t h = wire_sync.digest;
-    for (ssize_t i = 0; i < n; ++i) h = (h ^ buf[i]) * 1099511628211ULL;
-    wire_sync.digest = h;
-    return (int64_t)n;
-}
-
-int ksn_load_script(const char *script_path, int has_sp, const char *script_text, int has_st, int quiet) {
+int ksn_init_com1(void *script_buf, uint64_t script_len, int interactive, int quiet) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {.sa_handler = on_kick};
     if (sigaction(SIGUSR1, &sa, NULL) != 0) {
-        fprintf(stderr, "kvm_smp_net: sigaction SIGUSR1: %s\n", strerror(errno));
+        perror("sigaction SIGUSR1");
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
     sigset_t kicks;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
-    int mask_err = pthread_sigmask(SIG_BLOCK, &kicks, NULL);
-    if (mask_err) { fprintf(stderr, "kvm_smp_net: pthread_sigmask SIGUSR1: %s\n", strerror(mask_err)); return 1; }
+    if (pthread_sigmask(SIG_BLOCK, &kicks, NULL) != 0) {
+        perror("pthread_sigmask");
+        return 1;
+    }
     pthread_mutex_init(&com1.lock, NULL);
-    com1.quiet = quiet;
-    if (has_sp) {
-        uint64_t slen = 0;
-        com1.script = (char *)ksn_read_reg_file(script_path, 0u, 16u << 20, &slen);
-        com1.script_len = (size_t)slen;
-        if (!com1.script) return fprintf(stderr, "kvm_smp_net: cannot read %s\n", script_path), 1;
-    } else if (has_st) {
-        com1.script_len = strlen(script_text);
-        com1.script = malloc(com1.script_len + 1u);
-        if (!com1.script) return 1;
-        memcpy(com1.script, script_text, com1.script_len);
-    } else com1.interactive = 1;
+    com1.script = (char *)script_buf;
+    com1.st[0] = ((uint64_t)((interactive ? 1u : 0u) | (quiet ? 2u : 0u))) << 56;
+    com1.st[3] = script_len;
     return 0;
 }
 
-int ksn_setup_vm(const int32_t *cfg, const char *kvm_dev, uint64_t *out_ram_tsc) {
-    memset(&opt, 0, sizeof opt);
-    opt.cpus = cfg[0];
-    for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = cfg[1 + i];
-    opt.dev_cpu = cfg[5];
-    opt.wire_cpu = cfg[6];
-    opt.net_test = cfg[7];
-    opt.bench_iters = cfg[8];
-    opt.poll_mode = cfg[9];
-    opt.timeout = cfg[10];
-    opt.quiet = cfg[11];
-    opt.mask_smap = cfg[12];
-    opt.mask_umip = cfg[13];
-    opt.kvm_dev = kvm_dev;
-    int rc = vm_create();
-    opt.kvm_dev = NULL;
-    if (rc != 0) {
-        free(kimg.img);
-        kimg.img = NULL;
-        return rc;
+int ksn_attach_vm(const uint8_t *info, const uint8_t *elf_img) {
+    const uint64_t *u = (const uint64_t *)info;
+    const int32_t *o = (const int32_t *)(info + 112);
+    if (u[2] > (uint64_t)MAX_CPUS) return -1;
+    int ncpu = (int)u[2];
+    if (ncpu <= 0 || ncpu > MAX_CPUS) return -1;
+    vm.kvm = (int)u[0];
+    vm.vm = (int)u[1];
+    vm.ncpu = ncpu;
+    vm.run_size = (size_t)u[3];
+    vm.ram = (uint8_t *)(uintptr_t)u[4];
+    for (int i = 0; i < vm.ncpu; ++i) {
+        vm.vcpu[i] = (int)u[5 + i];
+        vm.run[i] = (struct kvm_run *)(uintptr_t)u[9 + i];
     }
-    out_ram_tsc[0] = (uint64_t)(uintptr_t)vm.ram;
-    out_ram_tsc[1] = vm.tsc_khz;
+    vm.tsc_khz = u[13];
+    opt = (Opts){{o[0], o[1], o[2], o[3]}, o[4], o[5], o[6], o[7]};
+    for (int j = 0; j < kimg.nspans; ++j)
+        if (kimg.spans[j].file_hi > kimg.spans[j].lo)
+            memcpy(vm.ram + kimg.spans[j].lo, elf_img + kimg.spans[j].off,
+                   (size_t)(kimg.spans[j].file_hi - kimg.spans[j].lo));
     return 0;
 }
 
 int ksn_launch_threads(void) {
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) return perror("socketpair"), 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        perror("socketpair");
+        return -1;
+    }
     int buf = 4 << 20;
     for (int k = 0; k < 2; ++k) {
         setsockopt(sv[k], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
@@ -758,18 +630,28 @@ int ksn_launch_threads(void) {
     _Static_assert(NET_DMA_OFF == NET_RXD && NET_DMA_OFF % 4096 == 0, "the DMA aperture starts at the first ring");
     vnet_init_net_region(&vnet, vm.ram + G_NET, G_NET, sv[0], opt.poll_mode);
     memset(&wire_sync, 0, sizeof wire_sync);
-    wire_sync.fd = sv[1];
-    wire_sync.digest = 14695981039346656037ULL;
     pthread_mutex_init(&wire_sync.lock, NULL);
     pthread_cond_init(&wire_sync.cond, NULL);
-    if (pthread_create(&g_dev_thread, NULL, opt.poll_mode ? poll_thread : rx_thread, NULL) != 0)
-        return perror("pthread_create"), 1;
-    if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) return perror("pthread_barrier_init"), 1;
-    for (int i = 0; i < vm.ncpu; ++i)
-        if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) return perror("vcpu thread"), 1;
+    if (pthread_create(&g_dev_thread, NULL, opt.poll_mode ? poll_thread : rx_thread, NULL) != 0) {
+        perror("pthread_create");
+        return -1;
+    }
+    if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) {
+        perror("pthread_barrier_init");
+        return -1;
+    }
+    for (int i = 0; i < vm.ncpu; ++i) {
+        if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) {
+            perror("vcpu thread");
+            return -1;
+        }
+    }
     pthread_barrier_wait(&vm.start);
-    if (pthread_create(&g_wd_thread, NULL, watchdog_thread, NULL) != 0) return perror("watchdog thread"), 1;
-    return 0;
+    if (pthread_create(&g_wd_thread, NULL, watchdog_thread, NULL) != 0) {
+        perror("watchdog thread");
+        return -1;
+    }
+    return sv[1];
 }
 
 int ksn_join_vm(uint64_t *out_stats, char *why_buf, char *vnet_err_buf) {

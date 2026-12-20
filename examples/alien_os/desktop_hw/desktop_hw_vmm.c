@@ -19,7 +19,7 @@ static void dhw_sigalrm_noop(int sig) { (void)sig; }
 
 typedef struct {
     VmmOpts o;
-    char *owned_strs[12];
+    char *owned_strs[4];
     int kvm_fd, vm_fd, vcpu_fd, run_sz;
     struct kvm_run *run;
     uint8_t *ram;
@@ -47,22 +47,20 @@ DhwVmmCtx *dhw_ctx_new(void) {
     ctx->ram = MAP_FAILED;
     ctx->o.kvm_dev = "/dev/kvm";
     ctx->o.timeout_sec = 15;
-    ctx->o.ptr_auth = 1;
     return ctx;
 }
 
 int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
-    if (!ctx || !s || field < 0 || field >= 12) return -1;
+    if (!ctx || !s || field < 0 || field >= 4) return -1;
     char *cp = strdup(s);
     if (!cp) return -1;
     free(ctx->owned_strs[field]);
     ctx->owned_strs[field] = cp;
     switch (field) {
-    case 0:  ctx->o.kernel_path = cp; return 0;
-    case 1:  ctx->o.kvm_dev = cp; return 0;
-    case 9:  ctx->o.interactive_sock = cp; return 0;
-    case 10: ctx->o.snap_dir = cp; return 0;
-    case 11: ctx->o.input_script = cp; return 0;
+    case 0: ctx->o.kvm_dev = cp; return 0;
+    case 1: ctx->o.sock_dir = cp; return 0;
+    case 2: ctx->o.sock_base = cp; return 0;
+    case 3: ctx->o.snap_dir = cp; return 0;
     default: return -1;
     }
 }
@@ -70,9 +68,9 @@ int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
 void dhw_opts_set_u32(DhwVmmCtx *ctx, int field, uint32_t v) {
     if (!ctx) return;
     switch (field) {
-    case 5:  ctx->o.timeout_sec = (int)v; break;
-    case 9:  ctx->o.ptr_auth = (int)v; break;
-    case 10: ctx->o.test_eintr_before_entry = (int)v; break;
+    case 0: ctx->o.timeout_sec = (int)v; break;
+    case 1: ctx->o.interactive = (int)v; break;
+    case 2: ctx->o.test_eintr_before_entry = (int)v; break;
     default: break;
     }
 }
@@ -150,8 +148,7 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
         setup_long_mode(ctx->kvm_fd, ctx->vcpu_fd, entry_rip) != 0) return -1;
 
     if (sigemptyset(&ctx->alrm_set) != 0 || sigaddset(&ctx->alrm_set, SIGALRM) != 0) return -1;
-    int is_interactive = (o->interactive_sock != NULL || o->input_script != NULL);
-    if (is_interactive) {
+    if (o->interactive) {
         if (ioctl(ctx->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
             fprintf(stderr, "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported\n");
             return -1;
@@ -264,7 +261,7 @@ int dhw_vmm_finish_and_free(DhwVmmCtx *ctx, int rc) {
     if (ctx->ram != MAP_FAILED) munmap(ctx->ram, DHW_RAM_SIZE);
     if (ctx->vm_fd >= 0) close(ctx->vm_fd);
     if (ctx->kvm_fd >= 0) close(ctx->kvm_fd);
-    for (int i = 0; i < 12; ++i) free(ctx->owned_strs[i]);
+    for (int i = 0; i < 4; ++i) free(ctx->owned_strs[i]);
     free(ctx);
     return rc;
 }
