@@ -14,24 +14,24 @@
 #include <string.h>
 typedef int CUresult, CUdevice;
 typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;
-enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709,
-       MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 16, MAX_ARCH = 32, MAX_SMEM_C = 16 };
+enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 16, MAX_ARCH = 32, MAX_SMEM_C = 16 };
 #define H100_HIDDEN __attribute__((visibility("hidden")))
 #define H100_EXPORT __attribute__((visibility("default")))
 #ifdef ALIEN_H100_BATCH1
 #define H100_TAG "alien_h100_batch1"
-#define H100_UNSUP_RC (-801)
-static int32_t drv_err(CUresult rc) { return rc > 0 ? -(int32_t)rc : -999; }
-static int32_t drv_chk(CUresult rc) { return rc > 0 ? -(int32_t)rc : H100_UNSUP_RC; }
+#elif defined(ALIEN_H100_DRV_ONLY)
+#define H100_TAG "alien_gpu_drv"
 #else
 #define H100_TAG "alien_h100_batch2"
-#define H100_UNSUP_RC (-2)
-static int32_t drv_err(CUresult rc) { (void)rc; return -10; }
-static int32_t drv_chk(CUresult rc) { (void)rc; return H100_UNSUP_RC; }
 #endif
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static void *g_lib = NULL; static CUcontext g_prim_ctx = NULL; static int g_tried = 0, g_quiet = 0;
+#if defined(ALIEN_H100_BATCH1) || defined(ALIEN_H100_DRV_ONLY)
+#define H100_UNSUP_RC (-801)
+static int32_t drv_err(CUresult rc) { return rc > 0 ? -(int32_t)rc : -999; } static int32_t drv_chk(CUresult rc) { return rc > 0 ? -(int32_t)rc : H100_UNSUP_RC; }
+#else
+#define H100_UNSUP_RC (-2)
+static int32_t drv_err(CUresult rc) { (void)rc; return -10; } static int32_t drv_chk(CUresult rc) { (void)rc; return H100_UNSUP_RC; }
+#endif
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER; static void *g_lib = NULL; static CUcontext g_prim_ctx = NULL; static int g_tried = 0, g_quiet = 0;
 static _Thread_local CUcontext t_alloc_ctx = NULL;
 static CUresult (*f_init)(unsigned), (*f_drv_ver)(int *), (*f_ctx_dev)(int *);
 static CUresult (*f_ctx_get)(CUcontext *), (*f_ctx_pop)(CUcontext *), (*f_ctx_push)(CUcontext);
@@ -247,7 +247,7 @@ H100_EXPORT int alien_h100_flash_decode(const void *Q, const void *K, const void
 H100_EXPORT int alien_h100_qkv_rope_fwd(const void *qkv, const float *cs, const float *sn, const void *wq, const void *wk, void *qo, void *ko, void *vo, float *qr, float *kr, int nt, int hq, int hkv, int D, int hqk, int sr, void *st) { int32_t d[6] = {nt, hq, hkv, D, hqk, sr}; return h100_b1_qkv_rope_fwd_impl(qkv, cs, sn, wq, wk, qo, ko, vo, qr, kr, d, st); }
 H100_EXPORT int alien_h100_qkv_rope_bwd(const void *qkv, const float *cs, const float *sn, const void *wq, const void *wk, const float *qr, const float *kr, const void *dq, const void *dk, const void *dv, void *dqkv, void *dwq, void *dwk, float *dwp, int64_t dwpe, int nt, int hq, int hkv, int D, int hqk, void *st) { uint64_t p[14] = {(uintptr_t)qkv, (uintptr_t)cs, (uintptr_t)sn, (uintptr_t)wq, (uintptr_t)wk, (uintptr_t)qr, (uintptr_t)kr, (uintptr_t)dq, (uintptr_t)dk, (uintptr_t)dv, (uintptr_t)dqkv, (uintptr_t)dwq, (uintptr_t)dwk, (uintptr_t)dwp}; int32_t d[5] = {nt, hq, hkv, D, hqk}; return h100_b1_qkv_rope_bwd_impl(p, dwpe, d, st); }
 H100_EXPORT int alien_h100_kvq_decode(const void *Q, const void *kc, const void *vc, const float *ks, const float *vs, const int32_t *bt, const int32_t *cl, void *O, float *po, float *pl, int B, int Hq, int Hkv, int mb, int np, int S, float sc, int fp8, void *st) { uint64_t p[10] = {(uintptr_t)Q, (uintptr_t)kc, (uintptr_t)vc, (uintptr_t)ks, (uintptr_t)vs, (uintptr_t)bt, (uintptr_t)cl, (uintptr_t)O, (uintptr_t)po, (uintptr_t)pl}; int32_t d[7] = {B, Hq, Hkv, mb, np, S, fp8}; return h100_b1_kvq_decode_impl(p, d, sc, st); }
-#else
+#elif !defined(ALIEN_H100_DRV_ONLY)
 extern H100_HIDDEN int32_t h100_b2_varlen_fa_impl(const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const int64_t *, float, int32_t, void *);
 H100_EXPORT int32_t alien_h100_embed_varlen_fa_bf16(const uint16_t *Q, const uint16_t *K, const uint16_t *V, const int32_t *cu, uint16_t *O, int32_t B, int32_t Hq, int32_t Hkv, int32_t D, int32_t tt, int32_t msl, int64_t qs, int64_t ks, int64_t vs, float sc, int32_t c, void *st) { int64_t st3[3] = {qs, ks, vs}; return h100_b2_varlen_fa_impl(Q, K, V, cu, O, B, Hq, Hkv, D, tt, msl, st3, sc, c, st); }
 #endif

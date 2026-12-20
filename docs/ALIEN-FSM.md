@@ -1,6 +1,6 @@
 # AlienFSM: Zero-Stall Verified Constrained Decoding and Speculative Draft-Tree Verification
 
-AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier ([`ext/ml/fsm/`](../ext/ml/fsm/)), paired with a thin warp-vectorized CUDA logit-mask kernel ([`ext/ml/fsm/cuda/alien_fsm_mask.cu`](../ext/ml/fsm/cuda/alien_fsm_mask.cu)) and 15 machine-checked Lean 4.36.0 proofs ([`bench/verify/fsm/`](../bench/verify/fsm/)).
+AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier ([`ext/ml/fsm/`](../ext/ml/fsm/)), paired with Pure-Alien `.aln -> PTX 7.0 sm_80` warp-vectorized CUDA logit-mask & argmax kernels ([`lib/ml/cuda_fsm_mask.aln`](../lib/ml/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)) and 15 machine-checked Lean 4.36.0 proofs ([`bench/verify/fsm/`](../bench/verify/fsm/)).
 
 ## 1. Architecture Overview
 
@@ -24,7 +24,7 @@ Core components:
   - Exact `low_water_sp` staging UndoJournal with zero observable mutation on failed token accepts, post-success ring eviction (`MAX_UNDO = 4,096`), and dedicated `256 * max_stack_depth` scratch undo for `verify_draft_tree`.
   - Iterative CSR speculative draft-tree verifier supporting up to 256 Medusa/Eagle draft nodes with `O(1)` illegal-subtree pruning, optional per-surviving-node post-token bitmask emission, and atomic dry-run `commit_tree_path`.
   - Mandated load-time grammar validator (`alien_fsm_validate_grammar`) invoked inside `alien_fsm_matcher_init`.
-- **Thin CUDA Warp-Vectorized Logit-Mask Kernel (`ext/ml/fsm/cuda/alien_fsm_mask.cu`):**
+- **Pure-Alien `.aln -> PTX 7.0` Warp-Vectorized Logit-Mask Kernels ([`lib/ml/cuda_fsm_mask.aln`](../lib/ml/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)):**
   - Supports `fp32`, `fp16`, and `bf16` batched logits `(B, V)` using alias-free 128-bit `ld.global.v4.u32` / `st.global.v4.u32` PTX, exact IEEE negative infinity (`-INFINITY`, `0xFC00`, `0xFF80`), per-row 16-byte alignment checks, and scalar bounds-checked tails for arbitrary vocabulary sizes.
 
 ## 2. Formal Verification (Lean 4.36.0)
@@ -55,11 +55,9 @@ CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-pat
   - Speculative draft-tree verification (`emit_masks = 0` legality-only): `0.78 - 1.85 us` (64 nodes) and `1.15 - 2.37 us` (128 nodes), or `7.69 - 11.96 us` (64 nodes with full masks; vs C++20 `0.62 - 1.12` / `0.78 - 1.30` / `6.25 - 7.45 us`, Active WIP).
 - **Llama-3 Scale (`V = 128,256`, 16.0 KiB bitmask):**
   - Native fill p50 across `S1..S5`: `0.171 - 0.181 us` (`0.240 - 0.361 us` Python C-ext) vs C++20 `0.171 - 0.180 us` (`S4` `#1` `1.05x`, `S2`/`S5` tie `1.00x`, `S1` `0.994x`, `S3` `0.180` vs `0.171 us` Active WIP), `xgrammar` `1.252 - 2.604 us`, and `llguidance` `1.663 - 46.460 us` (`V = 32,000` `0.105 - 0.126` vs C++20 `0.070 - 0.084 us` remains Active WIP).
-- **Live NVIDIA A100 80GB (`SM 8.0`, 50% mask density, warm L2):**
-  - `V = 128,256` (`B = 1`, `fp16`): `1.74 us` CUDA Graph (`2.92 us` stream).
-  - `V = 151,936` (`B = 1`, `fp16`/`bf16`): `1.80 us` CUDA Graph (`2.93 us` `bf16` stream).
-  - 100% bit-exact CPU-vs-GPU parity verified across `V = 32,000, 50,257, 128,256, 151,936` (`B = 1` and `B = 8`, `fp32/fp16/bf16`).
-  - End-to-end 8B-scale fp16 decode loop (`V = 151,936`, `H = 4096`): `64/64` tokens 100% grammar-legal with no measurable decode overhead detected within run-to-run variation (`5.975 ms/tok` constrained vs `6.082 ms/tok` unconstrained).
+- **Live NVIDIA A100 (`SM 8.0`, 50% mask density, warm L2):**
+  - Historical full A100 80GB baseline (`B = 1`, `fp16`/`bf16`): `1.74 us` CUDA Graph at `V = 128,256` (`2.92 us` stream), `1.80 us` CUDA Graph at `V = 151,936` (`2.93 us` `bf16` stream), and `5.975 ms/tok` constrained vs `6.082 ms/tok` unconstrained (`64/64` legal tokens) on the 8B-scale FP16 (`CUBLAS_COMPUTE_32F`) decode loop.
+  - Pure-Alien `.aln -> PTX 7.0` certification on live A100 MIG `1g.10gb` (`SM 8.0`, CUDA 13.3.0): 100% bit-exact CPU-vs-GPU parity across `V = 32,000, 50,257, 128,256, 151,936` (`B = 1` and `B = 8`, `fp32/fp16/bf16`, exact CPU-oracle FP16 argmax including lowest-index cross-stripe ties `V = 3, 257, 512, 17`, and fresh-logit CUDA Graph replay), `4`-tool `compute-sanitizer` `0/0/0/0` (`memcheck`, `racecheck`, `initcheck`, `synccheck`), `2.27 us` (`V = 128,256`) / `2.44 us` (`V = 151,936`) `B = 1` CUDA Graph on the `1g.10gb` MIG slice, and `64/64` grammar-legal tokens with zero measurable decode stall (`24.94 ms/tok` constrained vs `25.01 ms/tok` unconstrained on the `cublasHgemm` FP16 8B-scale decode loop).
 
 ## 4. Build, Test, and Verification Quickstart
 
