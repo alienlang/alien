@@ -50,15 +50,15 @@
   (def- match-at? ((hay str) (pos i64) (q str) (qlen i64) (cs? bool) (i i64)) -> bool
     (if (fx>= i qlen)
       t
-      (let ((a (byte hay (fx+ pos i)))
-            (b (byte q i)))
+      (let ((a (lim/lim-b-at hay (fx+ pos i)))
+            (b (lim/lim-b-at q i)))
         (if (fx= (if cs? a (ascii-lower a)) (if cs? b (ascii-lower b)))
           (match-at? hay pos q qlen cs? (fx+ i 1))
           nil))))
 
   (def- whole-word-ok? ((hay str) (hlen i64) (pos i64) (qlen i64)) -> bool
-    (let ((left-ok (or (fx= pos 0) (not (word-byte? (byte hay (fx- pos 1))))))
-          (right-ok (or (fx>= (fx+ pos qlen) hlen) (not (word-byte? (byte hay (fx+ pos qlen)))))))
+    (let ((left-ok (or (fx= pos 0) (not (word-byte? (lim/lim-b-at hay (fx- pos 1))))))
+          (right-ok (or (fx>= (fx+ pos qlen) hlen) (not (word-byte? (lim/lim-b-at hay (fx+ pos qlen)))))))
       (and left-ok right-ok)))
 
   (struct FindScanSt
@@ -72,10 +72,10 @@
   (def- utf8-cont? ((c i64)) -> bool (fx= (fxand c 192) 128))
 
   (def- utf8-align-lo ((s str) (i i64)) -> i64
-    (if (and (fx> i 0) (utf8-cont? (byte s i))) (utf8-align-lo s (fx- i 1)) i))
+    (if (and (fx> i 0) (utf8-cont? (lim/lim-b-at s i))) (utf8-align-lo s (fx- i 1)) i))
 
   (def- utf8-align-hi ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (utf8-cont? (byte s i))) (utf8-align-hi s (fx+ i 1) n) i))
+    (if (and (fx< i n) (utf8-cont? (lim/lim-b-at s i))) (utf8-align-hi s (fx+ i 1) n) i))
 
   ;; Scan one LayoutBox text line for all non-overlapping occurrences of `q` within `max-m` & `rem-ops` work caps.
   (def- scan-line-matches ((txt str) (pos i64) (hlen i64) (q str) (qlen i64) (cs? bool) (ww? bool)
@@ -199,7 +199,7 @@
   (def- aml-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((c (byte s i)))
+      (let ((c (lim/lim-b-at s i)))
         (cond
           ((fx= c 34) (aml-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
           ((fx= c 92) (aml-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
@@ -212,7 +212,7 @@
   (def- count-words-loop ((s str) (i i64) (n i64) (in-w bool) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (let ((ws (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))))
+      (let ((ws (let ((c (lim/lim-b-at s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))))
         (cond
           (ws (count-words-loop s (fx+ i 1) n nil acc))
           (in-w (count-words-loop s (fx+ i 1) n t acc))
@@ -348,19 +348,19 @@
        (let* ((a (skip-ws-l s start n)) (b (skip-ws-r s a n)))
          (reverse (if (fx>= (fx- b a) 16) (cons (sub s a b) acc) acc))))
       (t
-       (let ((c (byte s i)))
+       (let ((c (lim/lim-b-at s i)))
          (if (and (or (fx= c 46) (fx= c 33) (fx= c 63))
-                  (or (fx= (fx+ i 1) n) (fx<= (byte s (fx+ i 1)) 32)))
+                  (or (fx= (fx+ i 1) n) (fx<= (lim/lim-b-at s (fx+ i 1)) 32)))
            (let* ((a (skip-ws-l s start (fx+ i 1))) (b (skip-ws-r s a (fx+ i 1)))
                   (ok (fx>= (fx- b a) 20)))
              (split-sents-go s (fx+ i 1) (fx+ i 1) n (if ok (cons (sub s a b) acc) acc) (if ok (fx+ cnt 1) cnt)))
            (split-sents-go s (fx+ i 1) start n acc cnt))))))
 
   (def- skip-ws-l ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx<= (byte s i) 32)) (skip-ws-l s (fx+ i 1) n) i))
+    (if (and (fx< i n) (fx<= (lim/lim-b-at s i) 32)) (skip-ws-l s (fx+ i 1) n) i))
 
   (def- skip-ws-r ((s str) (lo i64) (e i64)) -> i64
-    (if (and (fx> e lo) (fx<= (byte s (fx- e 1)) 32)) (skip-ws-r s lo (fx- e 1)) e))
+    (if (and (fx> e lo) (fx<= (lim/lim-b-at s (fx- e 1)) 32)) (skip-ws-r s lo (fx- e 1)) e))
 
   ;; Tokenize ASCII lowercase words of length >= 4 into term-frequency map.
   (def- tf-add-sent ((s str) (i i64) (n i64) (wstart i64) (tf (map str i64))) -> (map str i64)
@@ -368,7 +368,7 @@
       (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
         (let ((w (bytes-ascii-downcase (sub s wstart n)))) (put tf w (fx+ (get-or tf w 0) 1)))
         tf)
-      (let* ((c (byte s i))
+      (let* ((c (lim/lim-b-at s i))
              (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
         (cond
           (alnum (tf-add-sent s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf))
@@ -385,7 +385,7 @@
       (if (and (fx>= wstart 0) (fx>= (fx- n wstart) 4))
         (fx+ acc (get-or tf (bytes-ascii-downcase (sub s wstart n)) 0))
         acc)
-      (let* ((c (byte s i))
+      (let* ((c (lim/lim-b-at s i))
              (alnum (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)))))
         (cond
           (alnum (score-sent-go s (fx+ i 1) n (if (fx< wstart 0) i wstart) tf acc))

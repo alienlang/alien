@@ -21,7 +21,6 @@
   ;; Trim leading and trailing CSS whitespace from `s` (zero-alloc when already trimmed).
   (def v17-trim ((s str)) -> str (let* ((n (len s)) (a (v17-skip-ws s 0 n)) (b (v17-trim-r s n a))) (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
 
-
   ;; True when byte `b` occurs in `s[i..n)`.
   (def- has-byte? ((s str) (i i64) (n i64) (ch i64)) -> bool (fx>= (bytes-find-byte s i ch) 0))
 
@@ -97,11 +96,14 @@
 
   ;; Look up CSS unit key `u` in `"|px=a|%=b|..."` table (rejecting `|`/`=` injection), returning 0 when unknown.
   (def- unit-code ((u str)) -> i64
-    (if (fx= (len u) 0) 1
-      (if (or (fx>= (bytes-find-byte u 0 124) 0) (fx>= (bytes-find-byte u 0 61) 0)) 0
-        (let* ((tbl "|px=a|%=b|vw=c|vh=d|em=e|rem=f|pt=g|in=h|pc=i|cm=j|mm=k|q=l|ex=m|ch=n|vmin=o|vmax=p|")
-               (p (string-find tbl (cat (cat "|" u) "=") 0)))
-          (if (fx< p 0) 0 (fx- (lim/lim-b-at tbl (fx+ (fx+ p (len u)) 2)) 96))))))
+    (cond
+      ((fx= (len u) 0) 1)
+      ((or (fx>= (bytes-find-byte u 0 124) 0) (fx>= (bytes-find-byte u 0 61) 0))
+       0)
+      (t
+       (let* ((tbl "|px=a|%=b|vw=c|vh=d|em=e|rem=f|pt=g|in=h|pc=i|cm=j|mm=k|q=l|ex=m|ch=n|vmin=o|vmax=p|")
+              (p (string-find tbl (cat (cat "|" u) "=") 0)))
+         (if (fx< p 0) 0 (fx- (lim/lim-b-at tbl (fx+ (fx+ p (len u)) 2)) 96))))))
 
   ;; Build 5-slot clamped viewport/font context `i64-vec` `[vw vh ref em rem]` for CSS math evaluation.
   (def- mk-mctx ((vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> i64-vec
@@ -212,13 +214,20 @@
 
   ;; Unified additive (`add?=t`) / multiplicative (`add?=nil`) tail loop.
   (def- eval-bin-tail ((s str) (n i64) (depth i64) (acc ParseExpr) (ctx i64-vec) (add? bool)) -> ParseExpr
-    (let* ((p0 (parseexpr-pos acc)) (i (v17-skip-ws s p0 n)))
-      (if (or (not (parseexpr-ok acc)) (fx>= i n)) acc
+    (let* ((p0 (parseexpr-pos acc))
+           (i (v17-skip-ws s p0 n)))
+      (if (or (not (parseexpr-ok acc)) (fx>= i n))
+        acc
         (let* ((b (lim/lim-b-at s i))
                (hit? (if add? (and (or (fx= b 43) (fx= b 45)) (fx> i p0) (fx< (fx+ i 1) n) (_cu/ws?-2 (lim/lim-b-at s (fx+ i 1))))
                        (or (fx= b 42) (fx= b 47)))))
-          (if (not hit?) acc
-            (let* ((opk (if add? (if (fx= b 43) 0 1) (if (fx= b 42) 2 3)))
+          (if (not hit?)
+            acc
+            (let* ((opk
+                     (cond
+                       (add? (if (fx= b 43) 0 1))
+                       ((fx= b 42) 2)
+                       (t 3)))
                    (rhs (if add? (eval-bin s (fx+ i 1) n depth (parseexpr-ops acc) ctx nil)
                           (eval-primary s (fx+ i 1) n depth (parseexpr-ops acc) ctx))))
               (if (not (parseexpr-ok rhs)) rhs
@@ -437,8 +446,11 @@
       ((fx>= seen k) i)
       (t (utf8-byte-go s (fx+ i 1) n k (fx+ seen 1)))))
 
-  (def v17-utf8-byte-at-char ((s str) (char-idx i64)) -> i64
+  ;; Internal UTF-8 char-index to byte-offset worker avoiding exported entry guards.
+  (def- utf8-byte-at-char-go ((s str) (char-idx i64)) -> i64
     (if (fx<= char-idx 0) 0 (utf8-byte-go s 0 (len s) char-idx 0)))
+  ;; Byte offset of `char-idx`-th UTF-8 scalar in `s`.
+  (def v17-utf8-byte-at-char ((s str) (char-idx i64)) -> i64 (utf8-byte-at-char-go s char-idx))
 
   ;; Non-autofill wrapper for Lean-verified `#78 sec-form-input-iso-v17-ok`.
   (def- input-iso-ok? ((nb i64) (cl i64) (c i64) (s0 i64) (s1 i64) (pwd-i i64) (cpy-i i64)) -> bool
@@ -452,14 +464,22 @@
             (and (fx= op 0) (or (fx> (len ins-txt) 8192) (not (utf8-valid-go ins-txt 0 (len ins-txt))))))
       (make-inputeditres nil cur-txt 0 0 0 nil)
       (let* ((clen0 (v17-utf8-char-len cur-txt))
-             (s0 (_cu/clampi sel0 0 clen0)) (s1 (_cu/clampi sel1 s0 clen0)) (c0 (_cu/clampi cursor 0 clen0))
-             (pwd-i (if is-pwd 1 0)) (cpy-i (if is-pwd 0 1)))
+             (s0 (_cu/clampi sel0 0 clen0))
+             (s1 (_cu/clampi sel1 s0 clen0))
+             (c0 (_cu/clampi cursor 0 clen0))
+             (pwd-i (if is-pwd 1 0))
+             (cpy-i (if is-pwd 0 1)))
         (if (fx= op 2)
           (let ((ok (input-iso-ok? (len cur-txt) clen0 c0 s0 s1 pwd-i cpy-i)))
             (make-inputeditres ok cur-txt c0 s0 s1 (and ok (not is-pwd))))
-          (let* ((r0 (if (fx< s0 s1) s0 (if (fx= op 1) (_cu/imax 0 (fx- c0 1)) c0)))
+          (let* ((r0
+                   (cond
+                     ((fx< s0 s1) s0)
+                     ((fx= op 1) (_cu/imax 0 (fx- c0 1)))
+                     (t c0)))
                  (r1 (if (fx< s0 s1) s1 c0))
-                 (b0 (v17-utf8-byte-at-char cur-txt r0)) (b1 (v17-utf8-byte-at-char cur-txt r1))
+                 (b0 (utf8-byte-at-char-go cur-txt r0))
+                 (b1 (utf8-byte-at-char-go cur-txt r1))
                  (mid (if (fx= op 1) "" ins-txt))
                  (ntxt (cat (sub cur-txt 0 b0) (cat mid (sub cur-txt b1 (len cur-txt)))))
                  (ncur (fx+ r0 (if (fx= op 1) 0 (v17-utf8-char-len ins-txt))))
@@ -661,8 +681,8 @@
     (let* ((cm (find-comma-in s a b)) (vn (trim-sub s a (if (fx< cm 0) b cm))) (ok (v17-valid-var-name? vn)))
       (cond
         ((not ok) (cons "" 0))
-        ((has vars vn)
-         (let* ((sv (get vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
+        ((ms-h vars vn)
+         (let* ((sv (ms-g vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
            (if (or (fx<= nb 0) (fx> (len sv) 16384)) (cons "" 0) (cons sv (pack-br nb rem)))))
         ((fx< cm 0) (cons "" -1))
         (t
@@ -733,16 +753,16 @@
   (def- resolve-one-raw ((s str) (a i64) (b i64) (vars (map str str)) (depth i64) (bud i64)
                          (seen (list str)) (cyc (map str str))) -> (pair str i64)
     (let* ((cm (find-comma-in s a b)) (vn (trim-sub s a (if (fx< cm 0) b cm)))
-           (ok (v17-valid-var-name? vn)) (hv (and ok (has vars vn))))
+           (ok (v17-valid-var-name? vn)) (hv (and ok (ms-h vars vn))))
       (cond
         ((not ok) (cons "" 0))
-        ((or (not hv) (has cyc vn))
+        ((or (not hv) (ms-h cyc vn))
          (if (fx< cm 0) (cons "" (fx- 0 (if (fx> bud 1) (fx- bud 1) 1)))
            (let* ((fb (trim-sub s (fx+ cm 1) b)) (nb (fx- bud (fx+ 1 (fxshr (len fb) 6)))))
              (if (fx<= nb 0) (cons "" 0) (resolve-var-raw fb vars (fx+ depth 1) nb seen cyc)))))
         ((not (null (member vn seen))) (cons "" (fx- 0 (if (fx> bud 1) (fx- bud 1) 1))))
         (t
-         (let* ((sv (get vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
+         (let* ((sv (ms-g vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
            (if (fx<= nb 0) (cons "" 0)
              (let* ((r (resolve-var-raw sv vars (fx+ depth 1) nb (cons vn seen) cyc)) (rb (cdr r)))
                (cond
@@ -803,11 +823,20 @@
   (def- tj-visit ((st !i32-vec) (k i64) (u i64) (tm i64)) -> !i32-vec
     (iv-s! (iv-s! (iv-s! st u tm) (fx+ k u) tm) (fx+ (fxshl k 1) u) 1))
 
+  ;; Out-of-line monomorphic `(map str str)` membership check.
+  (def- ms-h ((m (map str str)) (k str)) -> bool (if (fx< (len k) 0) (ms-h m k) (has m k)))
+  ;; Out-of-line monomorphic `(map str str)` read helper.
+  (def- ms-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (ms-g m k) (get m k)))
+  ;; Out-of-line monomorphic `(map str str)` insert helper.
+  (def- ms-p ((m (map str str)) (k str) (v str)) -> (map str str) (if (fx< (len k) 0) (ms-p m k v) (put m k v)))
+  ;; Out-of-line monomorphic `(map str str)` conditional delete helper.
+  (def- ms-d ((m (map str str)) (k str)) -> (map str str) (if (ms-h m k) (del m k) m))
+
   ;; Delete or mark every node in a cyclic SCC comp inside acc (del when resolve?, put "1" when cycle-only).
   (def- apply-cyc-scc ((comp (list i64)) (keys (vec str)) (resolve? bool) (acc (map str str))) -> (map str str)
     (if (null comp) acc
       (let ((k (vs-r keys (car comp))))
-        (apply-cyc-scc (cdr comp) keys resolve? (if resolve? (if (has acc k) (del acc k) acc) (put acc k "1"))))))
+        (apply-cyc-scc (cdr comp) keys resolve? (if resolve? (ms-d acc k) (ms-p acc k "1"))))))
 
   ;; Apply one popped SCC in reverse topological order, threading remaining newly-allocated byte budget rem.
   (def- apply-scc ((g VarGraph) (comp (list i64)) (self? bool) (acc (map str str)) (rem i64)) -> (pair (map str str) i64)
@@ -816,8 +845,7 @@
       ((not (vargraph-resolve? g)) (cons acc rem))
       (t (let* ((u (car comp)) (ku (vs-r (vargraph-keys g) u))
                 (r (resolve-var-c (vs-r (vargraph-vals g) u) acc 0 256 rem)) (rb (cdr r)))
-           (cond ((fx> rb 0) (cons (put acc ku (car r)) (fxshr rb 9)))
-                 ((has acc ku) (cons (del acc ku) rem)) (t (cons acc rem)))))))
+           (if (fx> rb 0) (cons (ms-p acc ku (car r)) (fxshr rb 9)) (cons (ms-d acc ku) rem))))))
 
   ;; Iterative O(k + E_local) Tarjan SCC + reverse-topo resolution over k local nodes (O(1) call stack, affine `!i32-vec` state st).
   (def- tarjan-loop ((g VarGraph) (st !i32-vec) (root i64) (timer i64) (call-stk (list (pair i64 (list i64))))
@@ -850,14 +878,14 @@
                 (ar (if done? (apply-scc g comp1 (fx= (i32-vec-ref s1 (fx+ (fx* 3 k) pop-u)) 1) acc rem) (cons acc rem))))
            (tarjan-loop g s1 root timer call-stk scc1 (if done? 0 pop-u) (if done? nil comp1) (if done? 1 2) (car ar) (cdr ar)))))))
 
-  ;; Populate indexed key/val vectors and name->id map from active custom-property list ks.
+  ;; Fill parallel key/value vecs and name->id map from active custom-property key list `ks`.
   (def- fill-kv ((ks (list str)) (act (map str str)) (i i64) (kv (!vec str)) (vv (!vec str))
                  (id-of (map str i64))) -> (pair (vec str) (pair (vec str) (map str i64)))
     (if (null ks)
       (cons kv (cons vv id-of))
       (let* ((key (car ks))
              ((kv1 (!vec str)) (vec-set kv i key))
-             ((vv1 (!vec str)) (vec-set vv i (get act key))))
+             ((vv1 (!vec str)) (vec-set vv i (ms-g act key))))
         (fill-kv (cdr ks) act (fx+ i 1) kv1 vv1 (put id-of key i)))))
 
   ;; Build local adjacency list vec and self-loop flags into st[3*k..4*k), then run iterative Tarjan.
@@ -884,40 +912,36 @@
                         (act (map str str))) -> (pair (map str str) (map str str))
     (if (null ks)
       (cons base act)
-      (let* ((k (car ks)) (v (get own k)) (kw (v17-css-wide-kw v)))
+      (let* ((k (car ks)) (v (ms-g own k)) (kw (v17-css-wide-kw v)))
         (cond
-          ((fx= kw 1) (split-own-vars (cdr ks) own (if (has base k) (del base k) base) act))
+          ((fx= kw 1) (split-own-vars (cdr ks) own (ms-d base k) act))
           ((fx= kw 2) (split-own-vars (cdr ks) own base act))
           ((and (fx>= (len v) 6) (v17-var-candidate? v 0))
-           (split-own-vars (cdr ks) own base (put act k v)))
+           (split-own-vars (cdr ks) own base (ms-p act k v)))
           ((fx> (len v) 16384)
-           (split-own-vars (cdr ks) own (if (has base k) (del base k) base) act))
-          (t (split-own-vars (cdr ks) own (put base k v) act))))))
+           (split-own-vars (cdr ks) own (ms-d base k) act))
+          (t (split-own-vars (cdr ks) own (ms-p base k v) act))))))
 
   (def- merge-str-map ((ks (list str)) (src (map str str)) (dst (map str str))) -> (map str str)
-    (if (null ks) dst (let ((k (car ks))) (merge-str-map (cdr ks) src (put dst k (get src k))))))
+    (if (null ks) dst (let ((k (car ks))) (merge-str-map (cdr ks) src (ms-p dst k (ms-g src k))))))
 
   ;; Compute W3C CSS Custom Properties Level 1 values for one element with explicit newly-allocated byte budget ebud.
   (def v17-css-compute-vars-b ((base (map str str)) (own (map str str)) (spec? bool) (ebud i64)) -> (map str str)
     (if (not spec?)
-      (merge-str-map (map-keys own) own base)
-      (let* ((pr (split-own-vars (map-keys own) own base (map)))
-             (b1 (car pr)) (act (cdr pr)) (aks (map-keys act)) (k (len aks)))
+      (merge-str-map (lim/lim-mkeys own) own base)
+      (let* ((pr (split-own-vars (lim/lim-mkeys own) own base (map)))
+             (b1 (car pr)) (act (cdr pr)) (aks (lim/lim-mkeys-s act)) (k (len aks)))
         (if (fx= k 0) b1 (tarjan-over-act act aks k t b1 ebud)))))
-
-  ;; Compute W3C CSS Custom Properties Level 1 values for one element in O(k + E_local) with default 64 KiB budget.
-  (def- v17-css-compute-vars ((base (map str str)) (own (map str str)) (spec? bool)) -> (map str str)
-    (v17-css-compute-vars-b base own spec? 65536))
 
   ;; Collect active custom properties containing `var(` from raw `vars` map.
   (def- collect-var-act ((ks (list str)) (vars (map str str)) (acc (map str str))) -> (map str str)
     (if (null ks) acc
-      (let* ((k (car ks)) (v (get vars k)))
-        (collect-var-act (cdr ks) vars (if (and (v17-valid-var-name? k) (fx>= (len v) 6) (v17-var-candidate? v 0)) (put acc k v) acc)))))
+      (let* ((k (car ks)) (v (ms-g vars k)))
+        (collect-var-act (cdr ks) vars (if (and (v17-valid-var-name? k) (fx>= (len v) 6) (v17-var-candidate? v 0)) (ms-p acc k v) acc)))))
 
   ;; Return map of all cyclic custom-property keys in a raw (uncomputed) vars map for standalone css-resolve-var.
   (def v17-css-var-cycles ((vars (map str str))) -> (map str str)
-    (let* ((act (collect-var-act (map-keys vars) vars (map))) (aks (map-keys act)) (k (len aks)))
+    (let* ((act (collect-var-act (lim/lim-mkeys vars) vars (map))) (aks (lim/lim-mkeys-s act)) (k (len aks)))
       (if (fx= k 0) (map) (tarjan-over-act act aks k nil (map) 0))))
 
   ;; --- 7. Pure CSS integer, integer sqrt, UTF-8 decoding, and tab-expansion utilities ---

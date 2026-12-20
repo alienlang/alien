@@ -223,7 +223,7 @@
                  a3
                  (let* ((fs0 (ast/computedstyle-font-size-q4 st))
                         (fs (if (fx> fs0 0) fs0 256))
-                        (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
+                        (lh (if (fx= fs 256) 341 (fx+ fs (lim/lim-fxd fs 3))))
                         (tx (fx+ (lay/rectq4-x rect) (ast/computedstyle-pad-l-q4 st)))
                         (ty (fx+ (fx+ (lay/rectq4-y rect) (ast/computedstyle-pad-t-q4 st)) fs)))
                    (emit-text-lines lines tx ty lh fs (ast/computedstyle-fg-rgba st) a3))))
@@ -282,7 +282,7 @@
                           (y1 (if (null lines)
                                 y1-box
                                 (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
-                                       (lh (fx+ fs (fx/ fs 3)))
+                                       (lh (fx+ fs (lim/lim-fxd fs 3)))
                                        (y1-txt (q4-end ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
                                   (if (fx> y1-txt y1-box) y1-txt y1-box)))))
                      (if (fx> y1 vy0) 2 0))))
@@ -428,7 +428,7 @@
                 ((DDrawText x0 y0 fs0 rgba s)
                   (let* ((x (q4c x0)) (y (q4c y0)) (fs (q4c fs0))
                          (fsp (fxshr (fx+ fs 15) 4))
-                         (sc (let ((s0 (fx/ fsp 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0))))
+                         (sc (let ((s0 (lim/lim-fxd fsp 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0))))
                          (cw-q4 (let ((g (fx* sc 64))) (if (fx> g fs) g fs)))
                          (ch-q4 (let ((g (fx* sc 80))) (if (fx> g fs) g fs)))
                          (desc-q4 (fxshr ch-q4 1))
@@ -455,8 +455,8 @@
         (tile-hash-cmds-pass! (cdr cmds) hs1 nx ny total))))
 
   (def compositor-tile-hashes ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> (vec i64)
-    (let* ((nx (if (fx<= w-px 0) 0 (fx/ (fx+ w-px 255) 256)))
-           (ny (if (fx<= h-px 0) 0 (fx/ (fx+ h-px 255) 256)))
+    (let* ((nx (if (fx<= w-px 0) 0 (lim/lim-fxd (fx+ w-px 255) 256)))
+           (ny (if (fx<= h-px 0) 0 (lim/lim-fxd (fx+ h-px 255) 256)))
            (tot (fx* nx ny)))
       (if (fx<= tot 0)
         (vec)
@@ -541,7 +541,7 @@
                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk (cdr st-pair))))))
           ((DDrawText x y fs rgba txt)
            (let* ((yp (fxshr y 4)) (fsp (fxshr (fx+ (q4c fs) 15) 4)) (xp (fxshr x 4)) (tlen (len txt))
-                  (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+                  (s0 (lim/lim-fxd fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
                   (gh (let ((g5 (fx* s1 5))) (if (fx> fsp g5) fsp g5))))
              (cond
                ((or (fx= tlen 0) (fx< yp (fx- cy0 gh)) (fx> (fx- yp gh) cy1) (fx>= (fx- xp 4) cx1))
@@ -621,7 +621,7 @@
         ((DDrawText x y fs rgba txt)
          (let* ((xp (fxshr (q4c x) 4)) (yp (fxshr (q4c y) 4))
                 (s1 (if (fx= fs 256) 2
-                      (let ((s0 (fx/ (fxshr (fx+ (q4c fs) 15) 4) 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))))
+                      (let ((s0 (lim/lim-fxd (fxshr (fx+ (q4c fs) 15) 4) 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))))
                 (ty0 (fx- yp (fx* s1 5))) (tw (fx* (len txt) (fxshl s1 2))))
            (if (and (fx>= xp x0) (fx<= (fx+ xp tw) x1) (fx>= ty0 y0) (fx<= yp y1))
              (collect-card-texts-go (cdr cmds) x0 y0 x1 y1 in-x0 in-y0 in-x1 in-y1
@@ -682,7 +682,7 @@
       pr
       (let* ((t0 (car ts))
              (fsp (fxshr (fx+ (q4c (bandtext-fs t0)) 15) 4))
-             (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+             (s0 (lim/lim-fxd fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
              (rgba (bandtext-rgba t0)))
         (cond
           ((and (not got-p64) (fx= s1 2) (fx= (fxand rgba 255) 255) (fx= (fxand fill 255) 255))
@@ -731,11 +731,11 @@
     (cond
       ((fx>= i n) v)
       ((fx< (fx+ i 1) n)
-       (let ((k (fxor (fxshl (fxand (fxshr (run-glyph-mask lut (byte txt i)) sh) 7) 3)
-                      (fxand (fxshr (run-glyph-mask lut (byte txt (fx+ i 1))) sh) 7))))
+       (let ((k (fxor (fxshl (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt i)) sh) 7) 3)
+                      (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt (fx+ i 1))) sh) 7))))
          (run-row-cells! (if (fx= k 0) v (u8-vec-copy-str-2d v base rb 2 (at pat64 k))) (fx+ base 64) rb sh lut pat64 txt (fx+ i 2) n)))
       (t
-       (let ((p (fxand (fxshr (run-glyph-mask lut (byte txt i)) sh) 7)))
+       (let ((p (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt i)) sh) 7)))
          (if (fx= p 0) v (u8-vec-copy-str-2d v base rb 2 (at pat64 (fx+ 64 p))))))))
 
   ;; Rasterize all 5 glyph rows of txt directly as 10 sc=2 doubled scanlines into a contiguous `u8-vec`.
@@ -805,7 +805,7 @@
              (xp (fxshr (q4c (bandtext-x bt)) 4)) (yp (fxshr (q4c (bandtext-y bt)) 4))
              (fs0 (bandtext-fs bt))
              (s1 (if (fx= fs0 256) 2
-                   (let ((s0 (fx/ (fxshr (fx+ (q4c fs0) 15) 4) 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))))
+                   (let ((s0 (lim/lim-fxd (fxshr (fx+ (q4c fs0) 15) 4) 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))))
              (y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fxshl s1 2)))
              (bx0 (bandtext-bx0 bt)) (bx1 (bandtext-bx1 bt))
              (cby0 (if (fx= bx0 last-bx0) card-by0 (bandtext-by0 bt))) (cby1 (bandtext-by1 bt))
@@ -942,7 +942,7 @@
              (paint-banded-loop! (skip-offscreen-cmds (cdr cmds) cy0 cy1) buf w h max-px clip cx0 cy0 cx1 cy1 bg bg4 bg1
                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
              (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (tlen (len txt))
-                    (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0))) (y0 (fx- yp (fx* s1 5))))
+                    (s0 (lim/lim-fxd fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0))) (y0 (fx- yp (fx* s1 5))))
                (if (or (fx= tlen 0) (fx>= y0 cy1))
                  (paint-banded-loop! (cdr cmds) buf w h max-px clip cx0 cy0 cx1 cy1 bg bg4 bg1
                    cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
@@ -1169,7 +1169,7 @@
           ((DStrokeRect rc _ _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
           ((DDrawBitmap rc _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
           ((DDrawText x y fs _ txt)
-           (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (s0 (fx/ fsp 6))
+           (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (s0 (lim/lim-fxd fsp 6))
                   (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
                   (gh (let ((g5 (fx* s1 5))) (if (fx> fsp g5) fsp g5)))
                   (xp (fxshr x 4)) (yp (fxshr y 4))
@@ -1216,7 +1216,7 @@
       -> (vec (? pb/BandTemplate))
     (if (fx>= idx tot)
       (apply vec (reverse acc))
-      (let* ((tx (fxmod idx nx)) (ty (fx/ idx nx))
+      (let* ((tx (fxmod idx nx)) (ty (lim/lim-fxd idx nx))
              (cx0 (fxshl tx 8)) (cy0 (fxshl ty 8))
              (cx1 (if (fx< (fx+ cx0 256) w) (fx+ cx0 256) w))
              (cy1 (if (fx< (fx+ cy0 256) h) (fx+ cy0 256) h))
@@ -1232,7 +1232,7 @@
       (cons fg card-bg)
       (match (car cmds)
         ((DDrawText _ _ fs rgba _)
-         (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (s0 (fx/ fsp 6))
+         (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (s0 (lim/lim-fxd fsp 6))
                 (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
                 (nfg (if (and (fx= fg 0) (fx= s1 2) (fx= (fxand rgba 255) 255)) rgba fg)))
            (find-pat8-colors (cdr cmds) nfg card-bg)))
@@ -1266,8 +1266,8 @@
     (let ((lut (ga/make-glyph3x5-lut)))
       (if (or (fx<= w-px 0) (fx<= h-px 0) (fx> w-px 16384) (fx> h-px 16384))
         (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 (vec) -1 -1 (vec) -1 "" "" "" nil)
-        (let* ((nx (fx/ (fx+ w-px 255) 256))
-               (ny (fx/ (fx+ h-px 255) 256))
+        (let* ((nx (lim/lim-fxd (fx+ w-px 255) 256))
+               (ny (lim/lim-fxd (fx+ h-px 255) 256))
                (tot (fx* nx ny))
                (cmds (validatedframe-cmds frame))
                (bks (rev-buckets (tile-bin-cmds cmds (vec-make tot nil) nx ny tot) 0 tot))
@@ -1304,7 +1304,7 @@
     (let ((idx (find-next-dirty prev next idx0 tot)))
       (if (fx>= idx tot)
         buf
-        (let* ((ty (fx/ idx nx))
+        (let* ((ty (lim/lim-fxd idx nx))
                (tx (fx- idx (fx* ty nx)))
                (x0 (fxshl tx 8)) (y0 (fxshl ty 8))
                (x1 (if (fx< (fx+ x0 256) w) (fx+ x0 256) w))
@@ -1368,8 +1368,8 @@
                (cx1 (if empty-vp? 0 rcx1)) (cy1 (if empty-vp? 0 rcy1))
                (root-is-full? (and (fx= cx0 0) (fx= cy0 0) (fx= cx1 w-px) (fx= cy1 h-px)))
                (vp-bg (if root-is-full? (first-cmd-vp-bg cmds w-px h-px) 0))
-               (nx (fx/ (fx+ w-px 255) 256))
-               (ny (fx/ (fx+ h-px 255) 256))
+               (nx (lim/lim-fxd (fx+ w-px 255) 256))
+               (ny (lim/lim-fxd (fx+ h-px 255) 256))
                (use-grid (if (and (fx= (tilegrid-nx tgrid) nx) (fx= (tilegrid-ny tgrid) ny)) tgrid nil))
                (gl (tilegrid-lut tgrid))
                (lut (if (fx= (i64-vec-len gl) 128) gl (i64-vec-make 0 0))))

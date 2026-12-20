@@ -4,11 +4,27 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 (module browser.web_engine_core
   (export WebBox make-webbox webbox-p box-with-rect webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol make-webcontrol-v8 ctl-with-rect webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h webcontrol-box-idx WebSticky make-websticky make-websticky-v8 websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v8 make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-abs-layers webpage-abs-ovf webpage-abs-all webpage-abs-ao webpage-abs-ap webpage-parse-gen web-page-with-strip-offset web-page-with-view web-page-with-scrolls web-page-visible-view webpage-bg-dark-flag hit-viewport hit-hover-viewport web-sticky-box-sy web-clip-sticky-sy web-has-scripts? web-layout-parsed web-render-page-nojs web-click-box-step web-click-box-nojs web-click-page-nojs web-input-page-nojs web-key-step web-key-page-nojs web-hover-url web-plan-fx-budget web-warm-fonts web-paint-page! web-paint-page-clip! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count at-box at-ct at-img)
-  (import result :as res) (import common_util :as _cu) (import ttf :as ttf) (import raster_scan :as r) (import html5 :as h5)
-  (import browser.limits :as lim) (import browser.verify_sec :as vs) (import browser.sec_url :as u) (import browser.glyph_atlas :as ga)
-  (import browser.bitmap_types :as pt) (import browser.legacy_parse :as lh) (import browser.css_core :as css) (import browser.web_style :as ws)
-  (import browser.web_media_cold :as wm) (import browser.web_grid_table :as wgt) (import browser.web_paint_v11 :as wp)
-  (import browser.web_v12 :as w12) (import browser.web_v13 :as w13) (import browser.web_v14 :as w14) (import browser.web_v15 :as w15) (import browser.web_v18_paint :as p18)
+  (import result :as res)
+  (import common_util :as _cu)
+  (import ttf0 :as ttf)
+  (import raster_scan :as r)
+  (import html5 :as h5)
+  (import browser.limits :as lim)
+  (import browser.verify_sec :as vs)
+  (import browser.sec_url :as u)
+  (import browser.glyph_atlas :as ga)
+  (import browser.bitmap_types :as pt)
+  (import browser.legacy_parse :as lh)
+  (import browser.css_core :as css)
+  (import browser.web_style :as ws)
+  (import browser.web_media_cold :as wm)
+  (import browser.web_grid_table :as wgt)
+  (import browser.web_paint_v11 :as wp)
+  (import browser.web_v12 :as w12)
+  (import browser.web_v13 :as w13)
+  (import browser.web_v14 :as w14)
+  (import browser.web_v15f :as w15)
+  (import browser.web_v18_rrect :as p18)
   ;; One flat display box in CSS px page coordinates. kind: 0 rect/card, 1 text line run, 2 link text, 3 button,
   ;; 4 input, 5 horizontal rule, 6 image placeholder; font-slot: 0 sans, 1 bold, 2 mono; opacity 0..255.
   (struct WebBox (id i64) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg-rgba i64) (fg-rgba i64) (bdr-rgba i64) (bdr-px i64) (rad-px i64) (font-slot i64) (font-px i64) (text str) (href str) (dom-id str) (underline bool)
@@ -20,9 +36,25 @@
   ;; Construct an 11-field `WebControl` with default `box-idx = -1`.
   (def make-webcontrol-v8 ((id str) (kind str) (name str) (fa str) (fid i64) (ph str) (val str) (x i64) (y i64) (w i64) (h i64)) -> WebControl (make-webcontrol id kind name fa fid ph val x y w h -1))
   ;; Sticky-positioned header box range [b0, b1) pinned at top-px once scroll-y + top-px > orig-y, with own positioned depth `own-depth`.
-  (struct WebSticky (b0 i64) (b1 i64) (orig-y i64) (top-px i64) (h i64) (own-depth i64))
+  (struct WebStickyData (b0 i64) (b1 i64) (orig-y i64) (top-px i64) (h i64) (own-depth i64) (_b bool))
+  ;; Public alias for `WebStickyData`.
+  (type WebSticky WebStickyData)
+  ;; Construct a 6-field `WebSticky` (`b0`, `b1`, `orig-y`, `top-px`, `h`, `own-depth`).
+  (def make-websticky ((b0 i64) (b1 i64) (oy i64) (tp i64) (h i64) (od i64)) -> WebSticky (make-webstickydata b0 b1 oy tp h od nil))
+  ;; Type predicate for `WebSticky`.
+  (def (websticky-p a) ((x a)) -> bool (webstickydata-p x))
+  ;; Start box index (`b0`) of `WebSticky` `s`.
+  (def websticky-b0 ((s WebSticky)) -> i64 (webstickydata-b0 s))
+  ;; Exclusive end box index (`b1`) of `WebSticky` `s`.
+  (def websticky-b1 ((s WebSticky)) -> i64 (webstickydata-b1 s))
+  ;; Original layout Y coordinate (`orig-y`) of `WebSticky` `s`.
+  (def websticky-orig-y ((s WebSticky)) -> i64 (webstickydata-orig-y s))
+  ;; Sticky top offset (`top-px`) of `WebSticky` `s`.
+  (def websticky-top-px ((s WebSticky)) -> i64 (webstickydata-top-px s))
+  ;; Box height (`h`) of `WebSticky` `s`.
+  (def websticky-h ((s WebSticky)) -> i64 (webstickydata-h s))
   ;; Construct a 5-field `WebSticky` with default `own-depth = 1`.
-  (def make-websticky-v8 ((b0 i64) (b1 i64) (oy i64) (tp i64) (h i64)) -> WebSticky (make-websticky b0 b1 oy tp h 1))
+  (def make-websticky-v8 ((b0 i64) (b1 i64) (oy i64) (tp i64) (h i64)) -> WebSticky (make-webstickydata b0 b1 oy tp h 1 nil))
   ;; Rendered web page display list, metadata, controls, sticky/fixed overlays, clips, and Appendix E stacking-context layers.
   (struct WebPage (url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox)) (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str)) (js-state (map str str)) (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl)) (img-cache (map str pt/BitmapAsset)) (stickies (vec WebSticky)) (fixeds (vec wp/PaintFixed)) (clips (vec w12/PaintClip)) (parse-gen i64) (abs-layers (vec w13/AbsLayer)) (abs-ovf (vec w13/AbsLayer)) (abs-all (vec w13/AbsLayer)) (abs-ao i64-vec) (abs-ap (map i64 i64)))
   ;; Construct `WebPage` (legacy V8 signature) with empty controls, images, fixeds, clips, and layers.
@@ -40,10 +72,10 @@
   ;; Out-of-line monomorphic `pvec` lookup on `(vec WebImgBox)` (shared with `web_wasm_bridge`).
   (def at-img ((v (vec WebImgBox)) (i i64)) -> WebImgBox (at v i))
   (def- ins-stk ((s WebSticky) (xs (list WebSticky))) -> (list WebSticky)
-    (cond ((null xs) (list s)) ((let ((h (car xs))) (or (fx< (websticky-b0 s) (websticky-b0 h)) (and (fx= (websticky-b0 s) (websticky-b0 h)) (fx< (websticky-own-depth s) (websticky-own-depth h))))) (cons s xs)) (t (cons (car xs) (ins-stk s (cdr xs))))))
+    (cond ((null xs) (list s)) ((let ((h (car xs))) (or (fx< (websticky-b0 s) (websticky-b0 h)) (and (fx= (websticky-b0 s) (websticky-b0 h)) (fx< (webstickydata-own-depth s) (webstickydata-own-depth h))))) (cons s xs)) (t (cons (car xs) (ins-stk s (cdr xs))))))
   (def- sort-stks-go ((xs (list WebSticky)) (acc (list WebSticky))) -> (list WebSticky) (if (null xs) acc (sort-stks-go (cdr xs) (ins-stk (car xs) acc))))
   (def- sticky-shift-go ((ss (vec WebSticky)) (k i64) (ns i64) (rb0 i64) (rb1 i64) (cod i64) (scroll i64) (ch i64) (dy i64)) -> i64 (if (fx>= k ns) (fx- scroll dy)
-      (let* ((s (at-stk ss k)) (b0 (websticky-b0 s)) (b1 (websticky-b1 s)) (od (websticky-own-depth s))) (if (and (fx>= rb0 b0) (fx<= rb1 b1) (or (fx< cod 0) (fx>= cod od)))
+      (let* ((s (at-stk ss k)) (b0 (websticky-b0 s)) (b1 (websticky-b1 s)) (od (webstickydata-own-depth s))) (if (and (fx>= rb0 b0) (fx<= rb1 b1) (or (fx< cod 0) (fx>= cod od)))
           (let* ((oy (fx+ (websticky-orig-y s) dy)) (tp (websticky-top-px s)) (ny (if (fx> (fx+ scroll tp) oy) (w14/v14-sticky-clamp-y oy tp (websticky-h s) scroll 0 ch 0) oy)))
             (sticky-shift-go ss (fx+ k 1) ns rb0 rb1 cod scroll ch (fx+ dy (fx- ny oy)))) (sticky-shift-go ss (fx+ k 1) ns rb0 rb1 cod scroll ch dy)))))
   ;; Compute effective scroll-y for box index `i` under active sticky overlays.
@@ -51,26 +83,23 @@
   ;; Compute effective scroll-y for `PaintClip` `c` under active sticky overlays.
   (def web-clip-sticky-sy ((ss (vec WebSticky)) (ns i64) (c w12/PaintClip) (scroll i64) (ch i64)) -> i64 (if (fx= ns 0) scroll (sticky-shift-go ss 0 ns (w12/paintclip-b0 c) (w12/paintclip-b1 c) (w12/paintclip-own-depth c) scroll ch 0)))
   (def- shift-sticky-top ((ss (vec WebSticky)) (i i64) (n i64) (dy i64) (acc (list WebSticky))) -> (vec WebSticky)
-    (if (fx>= i n) (apply vec (reverse acc)) (let ((s (at-stk ss i))) (shift-sticky-top ss (fx+ i 1) n dy (cons (make-websticky (websticky-b0 s) (websticky-b1 s) (websticky-orig-y s) (fx- (websticky-top-px s) dy) (websticky-h s) (websticky-own-depth s)) acc)))))
+    (if (fx>= i n) (lim/lim-rev->vec acc) (let ((s (at-stk ss i))) (shift-sticky-top ss (fx+ i 1) n dy (cons (make-websticky (websticky-b0 s) (websticky-b1 s) (websticky-orig-y s) (fx- (websticky-top-px s) dy) (websticky-h s) (webstickydata-own-depth s)) acc)))))
   (def- pg-with ((pg WebPage) (bs (vec WebBox)) (im (vec WebImgBox)) (ct (vec WebControl)) (ss (vec WebSticky)) (fs (vec wp/PaintFixed)) (cs (vec w12/PaintClip))) -> WebPage (make-webpage (webpage-url pg) (webpage-title pg) (webpage-bg-rgba pg) (webpage-content-h pg) (webpage-vw pg) (webpage-vh pg) bs (webpage-scripts-ran pg) (webpage-scripts-skipped pg) (webpage-ignored-tags pg) (webpage-console-logs pg) (webpage-js-state pg) (webpage-raw-html pg) im ct (webpage-img-cache pg) ss fs cs (webpage-parse-gen pg) (webpage-abs-layers pg) (webpage-abs-ovf pg) (webpage-abs-all pg) (webpage-abs-ao pg) (webpage-abs-ap pg)))
   ;; Shift `WebPage` sticky and fixed layers by vertical strip offset `strip-css-y`.
-  (def web-page-with-strip-offset ((pg WebPage) (strip-css-y i64)) -> WebPage (let ((ss (webpage-stickies pg)) (fs (webpage-fixeds pg)))
-      (if (or (fx= strip-css-y 0) (and (fx= (len ss) 0) (fx= (len fs) 0))) pg (pg-with pg (webpage-boxes pg) (webpage-imgs pg) (webpage-controls pg) (shift-sticky-top ss 0 (len ss) strip-css-y nil) (wp/shift-fixed-top fs 0 (len fs) strip-css-y nil) (webpage-clips pg)))))
+  (def web-page-with-strip-offset ((pg WebPage) (strip-css-y i64)) -> WebPage (let ((ss (webpage-stickies pg)) (fs (webpage-fixeds pg))) (if (or (fx= strip-css-y 0) (and (fx= (len ss) 0) (fx= (len fs) 0))) pg (pg-with pg (webpage-boxes pg) (webpage-imgs pg) (webpage-controls pg) (shift-sticky-top ss 0 (len ss) strip-css-y nil) (wp/shift-fixed-top fs 0 (len fs) strip-css-y nil) (webpage-clips pg)))))
   ;; Return `pg` with inner-scroll translated display boxes, nested clips, images, and controls.
   (def web-page-with-scrolls ((pg WebPage) (boxes (vec WebBox)) (clips (vec w12/PaintClip)) (imgs (vec WebImgBox)) (ctls (vec WebControl))) -> WebPage (pg-with pg boxes imgs ctls (webpage-stickies pg) (webpage-fixeds pg) clips))
   ;; Construct a viewport-culled `WebPage` copy sharing scroll containers with `pg`.
   (def web-page-with-view ((pg WebPage) (boxes (vec WebBox)) (clips (vec w12/PaintClip))) -> WebPage (web-page-with-scrolls pg boxes clips (webpage-imgs pg) (webpage-controls pg)))
   (def- view-box-vis? ((b WebBox) (s0 i64) (s1 i64)) -> bool (not (or (fx<= (fx+ (fx+ (webbox-y b) (webbox-h b)) 8) s0) (fx>= (fx- (webbox-y b) 8) s1) (fx= (webbox-opacity b) 0))))
   (def- view-vis-noclips ((bs (vec WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (acc (list WebBox))) -> (list WebBox) (if (fx>= i n) acc (let ((b (at-box bs i))) (view-vis-noclips bs (fx+ i 1) n s0 s1 (if (view-box-vis? b s0 s1) (cons b acc) acc)))))
-  (def- view-vis-prefix! ((bs (vec WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (cnt i64) (pf !i64-vec) (acc (list WebBox))) -> (pair (list WebBox) i64-vec)
-    (if (fx>= i n) (let (((p1 !i64-vec) (ws/iv-set! pf n cnt))) (cons acc p1)) (let* ((b (at-box bs i)) (vis? (view-box-vis? b s0 s1)) ((p1 !i64-vec) (ws/iv-set! pf i cnt))) (view-vis-prefix! bs (fx+ i 1) n s0 s1 (if vis? (fx+ cnt 1) cnt) p1 (if vis? (cons b acc) acc)))))
+  (def- view-vis-prefix! ((bs (vec WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (cnt i64) (pf !i64-vec) (acc (list WebBox))) -> (pair (list WebBox) i64-vec) (if (fx>= i n) (let (((p1 !i64-vec) (ws/iv-set! pf n cnt))) (cons acc p1)) (let* ((b (at-box bs i)) (vis? (view-box-vis? b s0 s1)) ((p1 !i64-vec) (ws/iv-set! pf i cnt))) (view-vis-prefix! bs (fx+ i 1) n s0 s1 (if vis? (fx+ cnt 1) cnt) p1 (if vis? (cons b acc) acc)))))
   ;; Return `pg` culled to CSS rows `[s0, s1)` with overflow `PaintClip` ranges remapped to the culled box vector.
-  (def web-page-visible-view ((pg WebPage) (s0 i64) (s1 i64)) -> WebPage (if (or (fx> (len (webpage-stickies pg)) 0) (fx> (len (webpage-fixeds pg)) 0) (fx> (len (webpage-abs-layers pg)) 0)) pg
-      (let* ((bs (webpage-boxes pg)) (n (len bs)) (cs (webpage-clips pg)) (vc (if (fx= (len cs) 0) (cons (view-vis-noclips bs 0 n s0 s1 nil) cs)
-                   (let* ((pr (view-vis-prefix! bs 0 n s0 s1 0 (i64-vec-make (fx+ n 1) 0) nil)) (rcs (w12/view-remap-clips-if-safe cs n (cdr pr) s0 s1))) (if (null rcs) nil (cons (car pr) rcs))))))
-        (if (null vc) pg (web-page-with-view pg (apply vec (reverse (car vc))) (cdr vc))))))
-  ;; Return counts of images, controls, and total display boxes in `WebPage` `pg`.
-  (def web-page-img-count ((pg WebPage)) -> i64 (len (webpage-imgs pg))) (def web-page-control-count ((pg WebPage)) -> i64 (len (webpage-controls pg)))
+  (def web-page-visible-view ((pg WebPage) (s0 i64) (s1 i64)) -> WebPage (if (or (fx> (len (webpage-stickies pg)) 0) (fx> (len (webpage-fixeds pg)) 0) (fx> (len (webpage-abs-layers pg)) 0)) pg (let* ((bs (webpage-boxes pg)) (n (len bs)) (cs (webpage-clips pg)) (vc (if (fx= (len cs) 0) (cons (view-vis-noclips bs 0 n s0 s1 nil) cs) (let* ((pr (view-vis-prefix! bs 0 n s0 s1 0 (i64-vec-make (fx+ n 1) 0) nil)) (rcs (w12/view-remap-clips-if-safe cs n (cdr pr) s0 s1))) (if (null rcs) nil (cons (car pr) rcs)))))) (if (null vc) pg (web-page-with-view pg (lim/lim-rev->vec (car vc)) (cdr vc))))))
+  ;; Return count of images in `WebPage` `pg`.
+  (def web-page-img-count ((pg WebPage)) -> i64 (len (webpage-imgs pg)))
+  ;; Return count of interactive controls in `WebPage` `pg`.
+  (def web-page-control-count ((pg WebPage)) -> i64 (len (webpage-controls pg)))
   ;; Immutable layout environment (`fl`: bit 0 `has-rules`, bit 1 `has-keys`, bit 2 `has-over`, bit 3 `has-clk`; `vwh`: packed `vw, vh`).
   (struct DocCtx (fonts wp/PaintFonts) (base (? u/SafeUrl)) (base-orig str) (base-nofrag str) (upol u/UrlPolicy) (hdoc (? h5/HtmlDoc)) (buckets ws/RuleBuckets) (keys (map i64 str)) (over (map str str)) (sov (map str (list css/CssDecl))) (clickable (map str i64)) (fl i64) (lims lim/BrowserLimits) (vwh i64) (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (parse-gen i64) (before-r (list (pair str str))) (after-r (list (pair str str))))
   (def- pct-h? ((s ws/Sty)) -> bool (or (fx> (ws/sg0 s "hp") 0) (fx> (ws/sg0 s "minhp") 0) (fx> (ws/sg0 s "maxhp") 0)))
@@ -81,9 +110,7 @@
   (struct Env (doc DocCtx) (dark bool) (cbh i64) (pcb wgt/Pcb) (fcb wgt/Pcb) (esc (list i64)) (ord (list i64)) (sc (list i64)) (ot i64) (lid i64) (form-action str) (form-id i64))
   (def- env-with-pfo ((e Env) (cbh i64) (pcb wgt/Pcb) (fcb wgt/Pcb) (esc (list i64)) (ord (list i64))) -> Env (make-env (env-doc e) (env-dark e) cbh pcb fcb esc ord (env-sc e) (env-ot e) (env-lid e) (env-form-action e) (env-form-id e)))
   (def- env-fg ((e Env)) -> Env (make-env (env-doc e) (env-dark e) (env-cbh e) (env-pcb e) (env-fcb e) (env-esc e) (env-ord e) (env-sc e) (fxor (env-ot e) 281474976710656) (env-lid e) (env-form-action e) (env-form-id e)))
-  (def- pcb-d ((p wgt/Pcb)) -> i64 (wgt/pcb-d p))
-  (def- t4-k ((r (tuple i64 i64 i64 i64)) (k i64)) -> i64 (ws/vi r k))
-  (def- norm-fixed-tr ((env Env) (st ws/Sty)) -> (pair Env ws/Sty) (if (and (fx= (ws/sg0 st "pos") 2) (fx> (pcb-d (env-fcb env)) 0)) (let* ((dp (pcb-d (env-pcb env))) (df (pcb-d (env-fcb env))) (esc (if (fx> dp df) (cons (fx- -1 (fxor (fxshl df 20) dp)) (env-esc env)) (env-esc env)))) (cons (env-with-pfo env (env-cbh env) (env-fcb env) (env-fcb env) esc (env-ord env)) (ws/sp (ws/sp st "pos" 3) " _dp" (ws/imax dp df)))) (cons env st)))
+  (def- norm-fixed-tr ((env Env) (st ws/Sty)) -> (pair Env ws/Sty) (if (and (fx= (ws/sg0 st "pos") 2) (fx> (wgt/pcb-d (env-fcb env)) 0)) (let* ((dp (wgt/pcb-d (env-pcb env))) (df (wgt/pcb-d (env-fcb env))) (esc (if (fx> dp df) (cons (fx- -1 (fxor (fxshl df 20) dp)) (env-esc env)) (env-esc env)))) (cons (env-with-pfo env (env-cbh env) (env-fcb env) (env-fcb env) esc (env-ord env)) (ws/sp (ws/sp st "pos" 3) " _dp" (ws/imax dp df)))) (cons env st)))
   ;; Deferred `position: absolute` node awaiting its auto-height positioned containing block's final padding-box height (`cbdy`: `cbd,y`; `xa`: `x,avail`).
   (struct DefAbs (cbdy i64) (env Env) (nd lh/LegacyNode) (st ws/Sty) (xa i64) (ord (list i64)))
   ;; Layout accumulator: boxes (reversed), box count, deepest y, unclipped in-flow scrollable bottom `flow-my`, images, controls, stickies, fixeds, clips, abs-layers, deferred abspos nodes, packed `abs-seq`, packed `cnt`, pins, and per-document `StyleMemo` `zc`.
@@ -97,18 +124,13 @@
   ;; One inline layout atom (`meta`: `kind[0..3] | slot[4..7]<<4 | ul[8]<<8 | px[9..24]<<9 | rad[25..40]<<25`; `wh`: packed `w, h`).
   (struct Atom (meta i64) (text str) (wh i64) (fg i64) (bg i64) (href str) (click str) (bdr i64) (bm (? pt/BitmapAsset)) (ctl (? WebControl)))
   (def- pk-atom ((kind i64) (slot i64) (ul bool) (px i64) (rad i64)) -> i64 (fxor kind (fxor (fxshl slot 4) (fxor (if ul 256 0) (fxor (fxshl (fx+ (ws/clampi px -1 65534) 1) 9) (fxshl (ws/clampi rad 0 65535) 25))))))
-  (def- elem-style-vc ((env Env) (nd lh/LegacyNode) (parent ws/Sty) (key str) (has-next bool) (vc (map str (map str str))) (zc ws/StyleMemo)) -> (tuple ws/Sty ws/StyleMemo (map str (map str str)))
-    (let* ((dc (env-doc env)) (fl (docctx-fl dc)) (vwh (docctx-vwh dc)) (tg (lh/legacynode-tag nd)) (rh (if (lim/lim-se? tg "a") (resolve-href env (ws/gs (lh/legacynode-attrs nd) "href")) "")) (is-clk (and (fx> (fxand fl 8) 0) (fx> (len key) 0) (ws/hi (docctx-clickable dc) key)))) (ws/resolve-elem-style-mvc (env-dark env) (u2a vwh) (u2b vwh) (docctx-hdoc dc) (docctx-buckets dc) (fx> (fxand fl 1) 0) (fx> (fxand fl 4) 0) (docctx-over dc) (docctx-sov dc) (docctx-lims dc) nd parent key rh is-clk has-next vc zc)))
+  (def- elem-style-vc ((env Env) (nd lh/LegacyNode) (parent ws/Sty) (key str) (has-next bool) (vc (map str (map str str))) (zc ws/StyleMemo)) -> (tuple ws/Sty ws/StyleMemo (map str (map str str))) (let* ((dc (env-doc env)) (fl (docctx-fl dc)) (vwh (docctx-vwh dc)) (tg (lh/legacynode-tag nd)) (rh (if (lim/lim-se? tg "a") (resolve-href env (ws/gs (lh/legacynode-attrs nd) "href")) "")) (is-clk (and (fx> (fxand fl 8) 0) (fx> (len key) 0) (ws/hi (docctx-clickable dc) key)))) (ws/resolve-elem-style-mvc (env-dark env) (u2a vwh) (u2b vwh) (docctx-hdoc dc) (docctx-buckets dc) (fx> (fxand fl 1) 0) (fx> (fxand fl 4) 0) (docctx-over dc) (docctx-sov dc) (docctx-lims dc) nd parent key rh is-clk has-next vc zc)))
   (def- elem-style ((env Env) (nd lh/LegacyNode) (parent ws/Sty) (key str) (zc ws/StyleMemo)) -> (pair ws/Sty ws/StyleMemo) (let ((t3 (elem-style-vc env nd parent key nil (map) zc))) (cons (at t3 0) (at t3 1))))
   ;; Streaming inline line-builder state: reversed chunk atoms, packed `lw, lh`, pending space, y, and accumulator.
   (struct LineState (runs (list Atom)) (lwh i64) (sp (? Atom)) (y i64) (acc Acc))
-  (def- text-atom ((kind i64) (txt str) (w i64) (h i64) (st ws/Sty) (slot i64) (px i64) (bdr i64)) -> Atom
-    (make-atom (pk-atom kind slot (not (fx= (fxand (ws/sty-flags st) 4) 0)) px 0) txt (pk2 w h) (ws/sty-fg st) (ws/sg0 st "ibg") (ws/sty-href st) (ws/sty-click st) bdr nil nil))
-  (def- make-chunk-atom ((txt str) (la i64) (le i64) (cw i64) (st ws/Sty) (slot i64) (px i64) (lh i64) (up bool)) -> Atom
-    (text-atom 0 (wp/chunk-text txt la le up) cw lh st slot px (ws/sg0 st "tdec")))
-  (def- space-atom ((env Env) (st ws/Sty)) -> Atom
-    (let ((slot (ws/slot-of st)) (px (ws/sty-fs st)))
-      (text-atom 1 " " (ws/imax 1 (wp/measure-slice (docctx-fonts (env-doc env)) slot px " " 0 1)) (ws/line-h st) st slot px (ws/sg0 st "tdec"))))
+  (def- text-atom ((kind i64) (txt str) (w i64) (h i64) (st ws/Sty) (slot i64) (px i64) (bdr i64)) -> Atom (make-atom (pk-atom kind slot (not (fx= (fxand (ws/sty-flags st) 4) 0)) px 0) txt (pk2 w h) (ws/sty-fg st) (ws/sg0 st "ibg") (ws/sty-href st) (ws/sty-click st) bdr nil nil))
+  (def- make-chunk-atom ((txt str) (la i64) (le i64) (cw i64) (st ws/Sty) (slot i64) (px i64) (lh i64) (up bool)) -> Atom (text-atom 0 (wp/chunk-text txt la le up) cw lh st slot px (ws/sg0 st "tdec")))
+  (def- space-atom ((env Env) (st ws/Sty)) -> Atom (let ((slot (ws/slot-of st)) (px (ws/sty-fs st))) (text-atom 1 " " (ws/imax 1 (wp/measure-slice (docctx-fonts (env-doc env)) slot px " " 0 1)) (ws/line-h st) st slot px (ws/sg0 st "tdec"))))
   (def- ls-empty ((y i64) (acc Acc)) -> LineState (make-linestate nil (pk2 0 0) nil y acc))
   ;; Flush the current streaming line to Acc and reset for the next line.
   (def- stream-flush ((ls LineState) (x i64) (w i64) (align i64) (op i64)) -> LineState (let ((runs (linestate-runs ls))) (if (null runs) (ls-empty (linestate-y ls) (linestate-acc ls))
@@ -161,49 +183,49 @@
            (bm (cond ((fx= tk 1) (decode-svg-bitmap env nd))
                      ((fx= tk 2) (let* ((m (docctx-imgs (env-doc env))) (k0 (cat (cat (bytes-byte 0) "cbmp:") (lim/lim-i64->str (lh/legacynode-dom-id nd))))) (if (wp/bm-hs m k0) (wp/bm-gs m k0) nil)))
                      (t (decode-img-bitmap env (wgt/img-cands attrs)))))) (cond ((not (null bm)) (let ((dm (wp/img-fit-dims rw rh (pt/bitmapasset-w bm) (pt/bitmapasset-h bm) avail))) (make-atom (pk-atom 6 0 nil 12 (ws/sg0 st "rad")) "" (pk2 (car dm) (cdr dm)) 0 0 href click 0 bm nil)))
-            ((fx= tk 2) (make-atom (pk-atom 6 0 nil 12 (ws/sg0 st "rad")) "" (pk2 (ws/clampi (if (fx> rw 0) rw 300) 1 avail) (ws/clampi (if (fx> rh 0) rh 150) 1 1024)) 0 (if blk? 0 (bg-or-grad st)) href click (ws/c-bdr (env-dark env)) nil nil))
+            ((fx= tk 2) (make-atom (pk-atom 6 0 nil 12 (ws/sg0 st "rad")) "" (pk2 (ws/clampi (if (fx> rw 0) rw 300) 1 avail) (ws/clampi (if (fx> rh 0) rh 150) 1 1024)) 0 (if blk? 0 (wp/bg-or-grad st)) href click (ws/c-bdr (env-dark env)) nil nil))
             ((fx= tk 1) nil) (t (let ((alt (ws/trim (ws/gs attrs "alt")))) (if (or (fx= (len alt) 0) (and (fx>= rw 0) (fx<= rw 2)) (and (fx>= rh 0) (fx<= rh 2))) nil
                    (let* ((chip (cat (cat "[img: " (w14/v14-truncate-ellipsis alt 36)) "]")) (cpx (ws/imin (ws/sty-fs st) 13)) (tw (wp/measure (docctx-fonts (env-doc env)) 0 cpx chip)))
                      (make-atom (pk-atom 6 0 nil cpx 6) chip (pk2 (ws/clampi (fx+ tw 16) 48 320) (ws/imax 22 (fx+ cpx 8))) (ws/c-muted (env-dark env)) (ws/c-code (env-dark env)) href click (ws/c-bdr (env-dark env)) nil nil))))))))
-  ;; Read string entry `k` from map `m` with `""` default.
-  (def- ga ((m (map str str)) (k str)) -> str (ws/gs m k))
-  ;; Map compact control kind code `0..7` to canonical `WebControl.kind` string.
-  (def- ctl-kind-s ((ck i64)) -> str
-    (cond ((fx= ck 1) "textarea") ((fx= ck 2) "select") ((fx= ck 3) "radio") ((fx= ck 4) "checkbox") ((fx= ck 5) "password") ((fx= ck 6) "submit") ((fx= ck 7) "button") (t "input")))
   ;; Build a `<progress>` or `<meter>` inline-block atom.
   (def- widget-prog ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64) (meter? bool)) -> Atom
     (let* ((attrs (lh/legacynode-attrs nd))
-           (mi (if meter? (w14/v14-meter-info (ws/gs-or attrs "value" "0") (ws/gs-or attrs "min" "0") (ws/gs-or attrs "max" "1") (ga attrs "low") (ga attrs "high") (ga attrs "optimum"))
+           (mi (if meter? (w14/v14-meter-info (ws/gs-or attrs "value" "0") (ws/gs-or attrs "min" "0") (ws/gs-or attrs "max" "1") (ws/gs attrs "low") (ws/gs attrs "high") (ws/gs attrs "optimum"))
                  (cons (if (ws/hs attrs "value") (ws/pos0 (w14/v14-progress-pct (ws/gs attrs "value") (ws/gs-or attrs "max" "1"))) -1) 627297279)))
            (sw (ws/sg1 st "w")) (sh (ws/sg1 st "h"))
            (w (ws/clampi (if (fx> sw 0) sw 160) 32 (ws/imax 32 avail))) (h (ws/clampi (if (fx> sh 0) sh 14) 6 36)))
       (make-atom (pk-atom 8 0 nil (car mi) (lim/lim-fxd h 2)) "" (pk2 w h) (cdr mi) (ws/c-code (env-dark env)) "" "" (ws/c-bdr (env-dark env)) nil nil)))
+  ;; Join key `a` and value `b` with ASCII `0x01` separator.
+  (def- kv1 ((a str) (b str)) -> str (cat (cat a (bytes-byte 1)) b))
   ;; Build form-control inline-block atom (`button`, `input`, `textarea`, `select`) given tag code `tk`.
   (def- widget-ctl-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64) (blk? bool) (tk i64)) -> (? Atom)
-    (let* ((attrs (lh/legacynode-attrs nd)) (in? (fx= tk 4)) (ty (bytes-ascii-downcase (ws/gs-or attrs "type" (if (fx= tk 6) "submit" "text"))))
+    (let* ((attrs (lh/legacynode-attrs nd))
+           (in? (fx= tk 4))
+           (ty (bytes-ascii-downcase (ws/gs-or attrs "type" (if (fx= tk 6) "submit" "text"))))
            (tyk (ws/tab-i "|hidden=1|checkbox=2|radio=3|password=4|submit=5|button=6|reset=6|" ty 0)))
-      (if (and in? (fx= tyk 1)) nil
-        (let* ((doc (env-doc env)) (btn? (or (fx= tk 6) (and in? (fx>= tyk 5))))
+      (if (and in? (fx= tyk 1))
+        nil
+        (let* ((doc (env-doc env))
+               (btn? (or (fx= tk 6) (and in? (fx>= tyk 5))))
                (k (cond ((fx= tk 5) 1) ((fx= tk 7) 2) ((and in? (fx= tyk 3)) 3) ((and in? (fx= tyk 2)) 4) ((and in? (fx= tyk 4)) 5) ((and btn? (fx= tyk 5)) 6) (btn? 7) (t 0)))
-               (gstr (cat (cat (lim/lim-i64->str (docctx-parse-gen doc)) ":") (lim/lim-i64->str (lh/legacynode-dom-id nd)))) (ctl-id (cat "n:" gstr)) (name (ga attrs "name"))
-               (sel? (fx= k 2)) (rad? (fx= k 3)) (chk1? (fx= k 4)) (pwd? (fx= k 5)) (av (ga attrs "value")) (fvs (docctx-form-vals doc)) (ov (docctx-over doc))
-               (sr (if sel? (w12/select-resolve-full nd ctl-id "" fvs ov) (cons "" (cons "" "")))) (chk-k (cat "chk:" ctl-id))
-               (rad-k (cat "rad:" (if (fx> (len name) 0) name ctl-id))) (rad-v (if (fx> (len av) 0) av ctl-id)) (vk (if pwd? (cat "p:" gstr) ctl-id))
-               (oc (and chk1? (ws/hs ov chk-k))) (orad (and rad? (ws/hs ov rad-k))) (fh (ws/hs fvs vk))
-               (lv (if (or sel? fh oc orad) (cond (sel? (car sr)) (oc (ws/gs ov chk-k)) (orad (if (lim/lim-se? (ws/gs ov rad-k) rad-v) "1" "0")) (t (ws/gs fvs vk)))
-                     (cond (sel? "") ((fx= tk 6) (ws/text-of nd)) ((fx= k 1) (let ((tx (ws/text-of nd))) (if (and (fx> (len tx) 0) (not (ws/has-sub? (bytes-ascii-downcase tx) "<script"))) tx av)))
-                           ((fx>= k 6) (if (ws/hs attrs "value") av ty)) ((or rad? chk1?) (if (ws/hs attrs "checked") "1" "0")) (t av))))
-               (on? (ws/tag-in? "|1|true|on|" lv)) (snxt (cdr (cdr sr)))
-               (disp (cond (rad? (if on? "o" "")) (chk1? (if on? "x" "")) (sel? (cat (car (cdr sr)) " v")) ((and pwd? (fx> (len lv) 0)) (wp/mask-pwd (ws/imin (len lv) 24) (strbuf-new 24))) ((fx> (len lv) 0) lv) (t (ga attrs "placeholder"))))
-               (clk (cond ((and sel? (fx> (len snxt) 0)) (cat (cat (w12/select-state-key ctl-id) (bytes-byte 1)) snxt)) (chk1? (cat (cat chk-k (bytes-byte 1)) (if on? "0" "1"))) (rad? (cat (cat rad-k (bytes-byte 1)) rad-v)) (t (ws/sty-click st))))
-               (px (ws/sty-fs st)) (chk? (or rad? chk1?)) (fc (docctx-focus-ctl doc))
-               (bdr (if (and (fx> (len fc) 0) (lim/lim-se? ctl-id fc)) 627297279 (if (and sel? blk?) 0 (ws/sg0 st "bc"))))
+               (cm (wp/ctl-build-meta nd attrs st tk k ty (docctx-parse-gen doc) (docctx-form-vals doc) (docctx-over doc)))
+               (ctl-id (at cm 0))
+               (lv (at cm 1))
+               (disp (at cm 2))
+               (clk (at cm 3))
+               (sel? (fx= k 2))
+               (chk? (or (fx= k 3) (fx= k 4)))
+               (px (ws/sty-fs st))
+               (fc (docctx-focus-ctl doc))
+               (bdr (cond ((and (fx> (len fc) 0) (lim/lim-se? ctl-id fc)) 627297279) ((and sel? blk?) 0) (t (ws/sg0 st "bc"))))
                (fg (if (or btn? sel? (fx> (len lv) 0)) (ws/sty-fg st) (ws/c-muted (env-dark env))))
-               (tw (wp/measure (docctx-fonts doc) (if btn? 0 (ws/slot-of st)) px disp)) (sw (ws/sg1 st "w")) (padh (wgt/box-padh st))
+               (tw (wp/measure (docctx-fonts doc) (if btn? 0 (ws/slot-of st)) px disp))
+               (sw (ws/sg1 st "w"))
+               (padh (wgt/box-padh st))
                (w (if chk? 18 (ws/imin (cond ((fx> sw 0) (fx+ sw padh)) (btn? (fx+ tw padh)) (t (ws/imax (fx+ tw padh) 200))) (ws/imax 48 avail))))
                (h (if chk? 18 (fx+ (fx+ (lim/lim-fxd (fx* px 13) 10) (wgt/box-padv st)) (if (fx= k 1) (fx* px 3) 0)))))
-          (make-atom (pk-atom (if btn? 3 4) 0 nil px (cond (rad? 9) (chk1? 4) (t (ws/sg0 st "rad")))) disp (pk2 w h) fg (if (and sel? blk?) 0 (bg-or-grad st)) (ws/sty-href st) clk bdr nil
-                     (make-webcontrol ctl-id (ctl-kind-s k) name (env-form-action env) (env-form-id env) (ga attrs "placeholder") lv 0 0 w h -1))))))
+          (make-atom (pk-atom (if btn? 3 4) 0 nil px (cond ((fx= k 3) 9) ((fx= k 4) 4) (t (ws/sg0 st "rad")))) disp (pk2 w h) fg (if (and sel? blk?) 0 (wp/bg-or-grad st)) (ws/sty-href st) clk bdr nil
+                     (make-webcontrol ctl-id (wp/ctl-kind-s k) (ws/gs attrs "name") (env-form-action env) (env-form-id env) (ws/gs attrs "placeholder") lv 0 0 w h -1))))))
   ;; Inline-block atom for button, input, textarea, select, progress, meter, img and inline svg elements.
   (def- widget-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64) (blk? bool)) -> (? Atom)
     (let ((tk (ws/tab-i "|img=1|svg=1|canvas=1|progress=2|meter=3|input=4|textarea=5|button=6|select=7|" (lh/legacynode-tag nd) 0)))
@@ -217,13 +239,12 @@
   ;; O(1)-stack tail-recursive inline item streamer (descends into arbitrarily nested inline/unknown elements).
   (def- stream-items-go ((env Env) (items (list (pair lh/LegacyNode ws/Sty))) (stk (list (pair (list (pair lh/LegacyNode ws/Sty)) bool))) (x i64) (w i64) (align i64) (op i64) (ls LineState)) -> LineState (if (null items)
       (if (null stk) ls (let ((top (car stk))) (stream-items-go env (car top) (cdr stk) x w align op (if (cdr top) (stream-flush ls x w align op) ls))))
-      (let* ((nd (car (car items))) (st (cdr (car items))) (tg (lh/legacynode-tag nd)) (rest (cdr items))
-             (tk (ws/tab-i "|#text=1|br=2|img=3|svg=3|canvas=3|button=3|input=3|textarea=3|select=3|progress=3|meter=3|" tg 0)))
-        (if (fx> tk 0)
-          (let ((ls1 (cond ((fx= tk 1) (stream-text env (lh/legacynode-text nd) st x w align op ls))
-                           ((fx= tk 2) (if (null (linestate-runs ls)) (ls-empty (fx+ (linestate-y ls) (ws/line-h st)) (linestate-acc ls)) (stream-flush ls x w align op)))
+      (let* ((nd (car (car items))) (st (cdr (car items))) (tg (lh/legacynode-tag nd)) (rest (cdr items)))
+        (if (or (lim/lim-se? tg "#text") (lim/lim-se? tg "br") (ws/widget-tag? tg))
+          (let ((ls1 (cond ((lim/lim-se? tg "#text") (stream-text env (lh/legacynode-text nd) st x w align op ls))
+                           ((lim/lim-se? tg "br") (if (null (linestate-runs ls)) (ls-empty (fx+ (linestate-y ls) (ws/line-h st)) (linestate-acc ls)) (stream-flush ls x w align op)))
                            (t (let ((wa (widget-atom env nd st w nil))) (if (null wa) ls (stream-push-atom ls wa x w align op))))))) (stream-items-go env rest stk x w align op ls1))
-          (let* ((disp (ws/sty-disp st)) (bg (bg-or-grad st)) (st2 (if (and (fx= disp 1) (not (fx= bg 0))) (ws/sp st "ibg" bg) st))
+          (let* ((disp (ws/sty-disp st)) (bg (wp/bg-or-grad st)) (st2 (if (and (fx= disp 1) (not (fx= bg 0))) (ws/sp st "ibg" bg) st))
                  (blk (not (or (fx= disp 1) (fx= disp 5)))) (cp (child-items-acc env (wrap-pseudo-kids env nd) st2 (linestate-acc ls)))
                  (ls1 (make-linestate (linestate-runs ls) (linestate-lwh ls) (linestate-sp ls) (linestate-y ls) (cdr cp))))
             (stream-items-go env (car cp) (cons (cons rest blk) stk) x w align op (if blk (stream-flush ls1 x w align op) ls1)))))))
@@ -268,19 +289,15 @@
           (t (let* ((nd0 (car cs)) (tg (lh/legacynode-tag nd0)) (key (key-of env nd0)) (nd (override-node env nd0 key)) (li? (lim/lim-se? tg "li")) (li2 (if li? (fx+ li 1) li))
                     (t3 (elem-style-vc env nd st key (not (null (cdr cs))) vc zc)) (cst0 (at t3 0)) (zc1 (at t3 1)) (vc1 (at t3 2)) (cst (if li? (ws/sp cst0 "liidx" li2) cst0)) (d (ws/sty-disp cst)))
                (cond ((fx= d 2) (child-items-go env (cdr cs) st vc1 stk dep acc li2 zc1))
-                     ((and (fx= d 8) (fx< dep 16) (not (ws/tag-in? "|img|svg|canvas|button|input|textarea|select|progress|meter|hr|br|" tg)))
+                     ((and (fx= d 8) (fx< dep 16) (not (ws/tg-in3? tg 7340032 4504699155775682 16777728)))
                       (child-items-go env (wrap-pseudo-kids env nd) cst (map) (cons (vec (cdr cs) st vc1) stk) (fx+ dep 1) acc li2 zc1))
                      (t (child-items-go env (cdr cs) st vc1 stk dep (cons (cons nd cst) acc) li2 zc1)))))))
   ;; Resolve styles for child element nodes `cs` under `st`, returning `(items . updated-acc)` with threaded `zc`.
   (def- child-items-acc ((env Env) (cs (list lh/LegacyNode)) (st ws/Sty) (acc Acc)) -> (pair (list (pair lh/LegacyNode ws/Sty)) Acc) (let ((cp (child-items-go env cs st (map) nil 0 nil 0 (acc-zc acc)))) (cons (car cp) (acc-set-zc acc (cdr cp)))))
   ;; In-flow inline items (`#text`, inline, unboxed inline-block; `fixed`/`absolute` media/links & floats go through `lay-block`).
   (def- inline-item? ((it (pair lh/LegacyNode ws/Sty))) -> bool (let ((tg (lh/legacynode-tag (car it))) (st (cdr it)) (p (ws/sg0 (cdr it) "pos")))
-      (or (lim/lim-se? tg "#text") (and (not (and (or (fx= p 2) (fx= p 3)) (ws/tag-in? "|img|svg|canvas|a|" tg)))
+      (or (lim/lim-se? tg "#text") (and (not (and (or (fx= p 2) (fx= p 3)) (or (ws/img-svg-cvs? tg) (lim/lim-se? tg "a"))))
                                   (not (wgt/hitem? it)) (or (fx= (ws/sty-disp st) 1) (fx= (ws/sty-disp st) 5))))))
-  ;; True when an inline run has visible content (not only collapsible whitespace; zero allocation).
-  (def- run-visible? ((run (list (pair lh/LegacyNode ws/Sty)))) -> bool (cond ((null run) nil) ((not (lim/lim-se? (lh/legacynode-tag (car (car run))) "#text")) t)
-          ((let ((t0 (lh/legacynode-text (car (car run))))) (fx< (ws/trim-l t0 0 (len t0)) (len t0))) t)
-          ((not (fx= (fxand (ws/sty-flags (cdr (car run))) 8) 0)) t) (t (run-visible? (cdr run)))))
   ;; Compact loop-invariant normal-flow block context (`xw`: packed `x, w`).
   (struct FlowCtx (env Env) (st ws/Sty) (xw i64))
   ;; Compact loop-invariant flex-line placement context (`fxy`: `fx,y`; `gapai`: `gap,ai`; `rhcw`: `rowh,cw`).
@@ -314,9 +331,9 @@
     (let* ((xw (flowctx-xw fc)) (fx (u2a xw)) (fw (u2b xw)))
       (cond ((null items)
          (let ((y0 (fx+ y (wgt/flow-pf-pmb pf))))
-           (LRet (if (run-visible? run) (lay-inline (flowctx-env fc) (reverse run) (flowctx-st fc) fx y0 fw acc) (cons acc y0)) stk)))
+           (LRet (if (wp/run-visible? run) (lay-inline (flowctx-env fc) (reverse run) (flowctx-st fc) fx y0 fw acc) (cons acc y0)) stk)))
         ((and (inline-item? (car items)) (not (wgt/hstart? items))) (flow-consume fc (cdr items) y acc (cons (car items) run) pf stk))
-        ((run-visible? run) (let ((ri (lay-inline (flowctx-env fc) (reverse run) (flowctx-st fc) fx (fx+ y (wgt/flow-pf-pmb pf)) fw acc)))
+        ((wp/run-visible? run) (let ((ri (lay-inline (flowctx-env fc) (reverse run) (flowctx-st fc) fx (fx+ y (wgt/flow-pf-pmb pf)) fw acc)))
            (flow-consume fc items (cdr ri) (car ri) nil (wgt/flow-pack-pf (fxshr pf 15) 0) stk))) ((and (not (wgt/flex-col? (flowctx-st fc))) (wgt/hstart? items))
          (let* ((env (flowctx-env fc)) (st (flowctx-st fc))
                 (sp (wgt/hrun-split items st)) (hrun (car sp)) (rest (cdr sp)) (y0 (fx+ y (wgt/flow-pf-pmb pf))) (pp (prefs-of env hrun nil fw t nil (acc-zc acc))) (prefs (car pp)) (acc1 (acc-set-zc acc (cdr pp))) (hst (wgt/hrun-sty st hrun))
@@ -329,30 +346,25 @@
         (t (let ((it (car items))) (LBlock (flowctx-env fc) (car it) (cdr it) xw (wgt/flow-item-y (flowctx-st fc) y pf (cdr it)) acc
                      (cons (KFlow fc (cdr it) (cdr items) y pf (acc-abs-seq acc)) stk)))))))
   ;; Shift index-ordered metadata entries (`b >= n0`) by `+dk` (`n0 >= 0`: `insert-under`; `n0 < 0`: `sw-*` splice push).
-  (def- stk-shift ((s WebSticky) (dy i64) (dk i64)) -> WebSticky (make-websticky (fx+ (websticky-b0 s) dk) (fx+ (websticky-b1 s) dk) (fx+ (websticky-orig-y s) dy) (websticky-top-px s) (websticky-h s) (websticky-own-depth s)))
+  (def- stk-shift ((s WebSticky) (dy i64) (dk i64)) -> WebSticky (make-websticky (fx+ (websticky-b0 s) dk) (fx+ (websticky-b1 s) dk) (fx+ (websticky-orig-y s) dy) (websticky-top-px s) (websticky-h s) (webstickydata-own-depth s)))
   ;; Shift `WebControl` box indices >= `n0` by `+dk` after under-insertion.
   (def- push-ctls ((xs (list WebControl)) (n0 i64) (dk i64) (acc (list WebControl))) -> (list WebControl) (if (or (null xs) (fx< (webcontrol-box-idx (car xs)) n0)) (if (fx>= n0 0) (wp/list-rev-prepend acc xs) acc) (let ((c (car xs))) (push-ctls (cdr xs) n0 dk (cons (ctl-with-rect c (webcontrol-x c) (webcontrol-y c) (webcontrol-w c) (webcontrol-h c) (fx+ (webcontrol-box-idx c) dk)) acc)))))
   ;; Shift `WebSticky` box ranges >= `n0` by `+dk` after under-insertion.
   (def- push-stks ((xs (list WebSticky)) (n0 i64) (dk i64) (acc (list WebSticky))) -> (list WebSticky) (if (or (null xs) (fx<= (websticky-b1 (car xs)) n0)) (if (fx>= n0 0) (wp/list-rev-prepend acc xs) acc) (push-stks (cdr xs) n0 dk (cons (stk-shift (car xs) 0 dk) acc))))
-  ;; Shift `PaintFixed` box ranges >= `n0` by `+dk` after under-insertion.
-  (def- push-fxs ((xs (list wp/PaintFixed)) (n0 i64) (dk i64) (acc (list wp/PaintFixed))) -> (list wp/PaintFixed) (if (or (null xs) (fx<= (wp/paintfixed-b1 (car xs)) n0)) (if (fx>= n0 0) (wp/list-rev-prepend acc xs) acc) (let ((f (car xs))) (push-fxs (cdr xs) n0 dk (cons (wp/fixed-with-yb f (wp/paintfixed-orig-y f) (wp/paintfixed-top-px f) (fx+ (wp/paintfixed-b0 f) dk) (fx+ (wp/paintfixed-b1 f) dk)) acc)))))
-  ;; Shift `PaintClip` box ranges >= `n0` by `+dk` after under-insertion.
-  (def- push-clps ((xs (list w12/PaintClip)) (n0 i64) (dk i64) (acc (list w12/PaintClip))) -> (list w12/PaintClip) (if (or (null xs) (fx<= (w12/paintclip-b1 (car xs)) n0)) (if (fx>= n0 0) (wp/list-rev-prepend acc xs) acc) (let ((c (car xs))) (push-clps (cdr xs) n0 dk (cons (w12/clip-with-ybh c (w12/paintclip-y c) (w12/paintclip-h c) (fx+ (w12/paintclip-b0 c) dk) (fx+ (w12/paintclip-b1 c) dk)) acc)))))
-  ;; Shift `AbsLayer` box ranges >= `n0` by `+dk` after under-insertion.
-  (def- push-abs ((xs (list w13/AbsLayer)) (n0 i64) (dk i64) (acc (list w13/AbsLayer))) -> (list w13/AbsLayer) (if (or (null xs) (fx<= (w13/abslayer-box-end (car xs)) n0)) (if (fx>= n0 0) (wp/list-rev-prepend acc xs) acc) (let ((a (car xs))) (push-abs (cdr xs) n0 dk (cons (w13/v13-abs-with-yb a (w13/abslayer-y a) (fx+ (w13/abslayer-box-start a) dk) (fx+ (w13/abslayer-box-end a) dk)) acc)))))
   ;; Insert decoration boxes (painted before) under the boxes added since count n0; O(1) when deco is empty.
   (def- insert-under ((acc Acc) (n0 i64) (deco Acc)) -> Acc (let ((k (acc-n deco)))
       (if (fx= k 0) acc (let ((sp (wp/list-split-rev (acc-boxes acc) (fx- (acc-n acc) n0) nil)))
-          (make-acc (wp/list-rev-prepend (car sp) (append (acc-boxes deco) (cdr sp))) (fx+ (acc-n acc) k) (ws/imax (acc-maxy acc) (acc-maxy deco)) (acc-flow-my acc) (acc-imgs acc) (push-ctls (acc-ctls acc) n0 k nil) (push-stks (acc-stickies acc) n0 k nil) (push-fxs (acc-fixeds acc) n0 k nil) (push-clps (acc-clips acc) n0 k nil) (push-abs (acc-abs-layers acc) n0 k nil) (acc-def-abs acc) (acc-abs-seq acc) (acc-cnt acc) (w13/v13-push-pins (acc-pins acc) n0 k nil) (acc-zc acc))))))
+          (make-acc (wp/list-rev-prepend (car sp) (lim/lim-app (acc-boxes deco) (cdr sp))) (fx+ (acc-n acc) k) (ws/imax (acc-maxy acc) (acc-maxy deco)) (acc-flow-my acc) (acc-imgs acc) (push-ctls (acc-ctls acc) n0 k nil) (push-stks (acc-stickies acc) n0 k nil) (wp/push-fxs (acc-fixeds acc) n0 k nil) (wp/push-clps (acc-clips acc) n0 k nil) (wp/push-abs (acc-abs-layers acc) n0 k nil) (acc-def-abs acc) (acc-abs-seq acc) (acc-cnt acc) (w13/v13-push-pins (acc-pins acc) n0 k nil) (acc-zc acc))))))
   ;; True when a direct float/inline-block child in `hrun` depends on its parent CB height.
   (def- hrun-ic? ((xs (list (pair lh/LegacyNode ws/Sty)))) -> bool (cond ((null xs) nil) ((let ((s (cdr (car xs)))) (or (pct-h? s) (and (fx= (ws/sg0 s "pos") 4) (wgt/abs-needs-cbh? s)))) t) (t (hrun-ic? (cdr xs)))))
   ;; Lay out a `<details>` block: clickable `<summary>` toggle (`>`/`v`) plus body children when open.
   (def- lay-details-start ((env Env) (nd lh/LegacyNode) (st ws/Sty) (ix i64) (iy i64) (cw i64) (acc Acc) (stk (list LayCont))) -> LayAction
     (let* ((attrs (lh/legacynode-attrs nd)) (fvs (docctx-form-vals (env-doc env))) (ov (docctx-over (env-doc env)))
            (base (cat (cat (cat "n:" (lim/lim-i64->str (docctx-parse-gen (env-doc env)))) ":") (lim/lim-i64->str (lh/legacynode-dom-id nd)))) (det-id (w12/details-state-key base)) (det-k10 (cat "det:" base))
-           (open? (cond ((ws/hs fvs det-id) (ws/tag-in? "|open|1|" (ws/gs fvs det-id))) ((ws/hs ov det-id) (ws/tag-in? "|open|1|" (ws/gs ov det-id)))
+           (open? (cond ((ws/hs fvs det-id) (let ((v (ws/gs fvs det-id))) (or (lim/lim-se? v "open") (lim/lim-se? v "1"))))
+                        ((ws/hs ov det-id) (let ((v (ws/gs ov det-id))) (or (lim/lim-se? v "open") (lim/lim-se? v "1"))))
                         ((ws/hs fvs det-k10) (lim/lim-se? (ws/gs fvs det-k10) "1")) ((ws/hs ov det-k10) (lim/lim-se? (ws/gs ov det-k10) "1")) (t (ws/hs attrs "open"))))
-           (fs (ws/sty-fs st)) (lh (ws/imax 24 (fx+ (ws/line-h st) 4))) (clk (cat (cat det-id (bytes-byte 1)) (w12/details-toggle-val open?))) (stx (w12/details-summary-text nd open?))
+           (fs (ws/sty-fs st)) (lh (ws/imax 24 (fx+ (ws/line-h st) 4))) (clk (kv1 det-id (w12/details-toggle-val open?))) (stx (w12/details-summary-text nd open?))
            (bw (ws/imin cw (fx+ (wp/measure (docctx-fonts (env-doc env)) (ws/slot-of st) fs stx) 24))) (ctl (make-webcontrol det-id "summary" "" "" -1 "" (if open? "open" "closed") ix iy bw lh -1))
            (a1 (push-box (push-ctl acc ctl ix iy) 3 ix iy bw lh (ws/c-code (env-dark env)) (ws/sty-fg st) (ws/c-bdr (env-dark env)) 1 4 1 fs stx "" clk nil nil (ws/sty-op st)))
            (y1 (fx+ (fx+ iy lh) 4)) (body-kids (w12/details-body-children nd open?)))
@@ -379,32 +391,44 @@
               (if v? (kids-sweep sc (cdr bs) (fx- bi 1) cc1 cur1 astk ec1 (ws/imax mx (if (fx>= (car p) (cdr p)) -1000000000 (cdr p))))
                 (let ((lr (sweepctx-lxrx sc)))
                   (if (and (fx< (car p) (cdr p)) (or (fx< (car p) (u2a lr)) (fx> (cdr p) (u2b lr)))) 1 (kids-sweep sc (cdr bs) (fx- bi 1) cc1 cur1 astk ec1 0))))))))))
-  ;; True when style `st` declares a non-identity CSS 2D `transform`.
-  (def- has-tr? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx> (ws/sg0 st "tr_set") 0)))
-  ;; True when element style `st` introduces opacity strictly less than its parent.
-  (def- own-op? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx< (ws/sty-op st) (ws/sg st "pop" (ws/sty-op st)))))
   ;; Invoke `kids-sweep` over `acc`/`a0` range `[b0, b1)` with standard initialized clip and abs-layer stacks.
   (def- run-kids-sweep ((acc Acc) (a0 Acc) (b0 i64) (b1 i64) (lx i64) (rx i64) (fs (list wp/PaintFixed)) (cd i64) (od i64) (mode i64) (mx i64)) -> i64
     (kids-sweep (make-sweepctx (pk2 b0 b1) (pk2 lx rx) (fxor (fx+ cd 1) (fxor (fxshl od 8) (fxshl mode 16))) (acc-clips a0) fs (acc-abs-layers a0)) (acc-boxes acc) (fx- b1 1) (cons (acc-clips acc) (cons 0 nil)) (cons (acc-abs-layers acc) nil) nil (cons 0 nil) mx))
   ;; Helper registering stacking-context `AbsLayer` + vertical pin metadata for `maybe-sticky-or-fixed`.
   (def- reg-abs-pins ((acc Acc) (a0 Acc) (st ws/Sty) (n0 i64) (b0 i64) (b1 i64) (x0 i64) (y i64) (w i64) (h i64) (pos i64) (tp0 i64) (rz i64) (zv i64) (env Env) (env1 Env)
                       (c0 (list w12/PaintClip)) (st1 (list WebSticky)) (fx1 (list wp/PaintFixed))) -> Acc
-    (let* ((doc (env-doc env)) (vwh (docctx-vwh doc)) (vw (u2a vwh)) (vh (u2b vwh)) (pcb (env-pcb env)) (ot (fxand (env-ot env) 281474976710655)) (cnt0 (acc-cnt acc)) (sc1 (env-sc env1)) (scn? (not (eq sc1 (env-sc env))))
-           (al0 (acc-abs-layers acc)) (ypin (cond ((not (fx= tp0 -9999)) 1) ((not (fx= (wgt/inset-px st "bottom" " __v19_in_bottom" vh vw vh) -9999)) (if (fx= (wgt/abs-cbh-mode st) 1) 2 1)) (t 0)))
-           (esc? (and (fx= pos 3) (fx> (fxand ot 65535) (fx+ (fxshl (pcb-d pcb) 1) 1)))) (ab? (and (fx> b1 n0) (or (fx> pos 0) scn?) (or (fx= pos 1) (fx= pos 2) (fx< (fxand (fxshr cnt0 24) 131071) 65536))))
-           (pn? (and (fx= pos 3) (fx> b1 n0) (fx> ypin 0))) (lz (if (fx>= ot 72089534464) zv (fx- (fxshr ot 16) 100000)))
-           (cbd (cond ((fx= pos 2) -2) ((fx= pos 3) (pcb-d pcb)) (t 1000000)))
-           (ord-v (if (not ab?) nil (if scn? (reverse sc1) (w13/v13-sc-ord sc1 (env-ord env1) (if (fx= rz -3000000000) 0 rz)))))
+    (let* ((doc (env-doc env))
+           (vwh (docctx-vwh doc))
+           (vw (u2a vwh))
+           (vh (u2b vwh))
+           (pcb (env-pcb env))
+           (ot (fxand (env-ot env) 281474976710655))
+           (cnt0 (acc-cnt acc))
+           (sc1 (env-sc env1))
+           (scn? (not (eq sc1 (env-sc env))))
+           (al0 (acc-abs-layers acc))
+           (ypin (cond ((not (fx= tp0 -9999)) 1) ((not (fx= (wgt/inset-px st "bottom" " __v19_in_bottom" vh vw vh) -9999)) (if (fx= (wgt/abs-cbh-mode st) 1) 2 1)) (t 0)))
+           (esc? (and (fx= pos 3) (fx> (fxand ot 65535) (fx+ (fxshl (wgt/pcb-d pcb) 1) 1))))
+           (ab? (and (fx> b1 n0) (or (fx> pos 0) scn?) (or (fx= pos 1) (fx= pos 2) (fx< (fxand (fxshr cnt0 24) 131071) 65536))))
+           (pn? (and (fx= pos 3) (fx> b1 n0) (fx> ypin 0)))
+           (lz (if (fx>= ot 72089534464) zv (fx- (fxshr ot 16) 100000)))
+           (cbd (cond ((fx= pos 2) -2) ((fx= pos 3) (wgt/pcb-d pcb)) (t 1000000)))
+           (ord-v
+             (cond
+               ((not ab?) nil)
+               (scn? (reverse sc1))
+               (t
+                (w13/v13-sc-ord sc1 (env-ord env1) (if (fx= rz -3000000000) 0 rz)))))
            (lidx (fxor (fxshl (cond (scn? (fxand (car sc1) 2097151)) ((not (null (env-ord env1))) (car (env-ord env1))) (t 0)) 2) (if esc? 1 0)))
            (sp? (and scn? (fx> b0 n0) (fx> b1 b0) (fx> (fxshr cnt0 41) (fxshr (acc-cnt a0) 41))))
            (abp (if ab? (w13/v13-push-layer al0 (acc-abs-layers a0) sp? lidx lz x0 y w h n0 b0 b1 cbd (env-esc env1) ord-v) (cons al0 0)))
            (dcnt (fx+ (fxshl (cdr abp) 24) (if (and ab? (fx< zv 0)) 2199023255552 0)))
-           (pn1 (if pn? (cons (fxor (ws/clampi n0 0 1048575) (fxor (fxshl (ws/clampi b1 0 1048575) 20) (fxor (fxshl (ws/clampi (pcb-d pcb) 0 63) 40) (fxshl ypin 46)))) (acc-pins acc)) (acc-pins acc))))
+           (pn1 (if pn? (cons (fxor (ws/clampi n0 0 1048575) (fxor (fxshl (ws/clampi b1 0 1048575) 20) (fxor (fxshl (ws/clampi (wgt/pcb-d pcb) 0 63) 40) (fxshl ypin 46)))) (acc-pins acc)) (acc-pins acc))))
       (if (and (eq c0 (acc-clips acc)) (eq st1 (acc-stickies acc)) (eq fx1 (acc-fixeds acc)) (not (or ab? pn?))) acc
         (make-acc (acc-boxes acc) b1 (acc-maxy acc) (acc-flow-my acc) (acc-imgs acc) (acc-ctls acc) st1 fx1 c0 (car abp) (acc-def-abs acc) (acc-abs-seq acc) (fx+ cnt0 dcnt) pn1 (acc-zc acc)))))
   (def- maybe-sticky-or-fixed ((acc Acc) (a0 Acc) (st ws/Sty) (n0 i64) (x0 i64) (y i64) (w i64) (h i64) (h0 i64) (deco-k i64) (env Env) (env1 Env)) -> Acc
     (let* ((ovfx (ws/sg0 st "ovfx")) (ovfy (ws/sg0 st "ovfy")) (pos (ws/sg0 st "pos")) (vwh (docctx-vwh (env-doc env))) (vw (u2a vwh)) (vh (u2b vwh))
-           (pcb (env-pcb env)) (od (pcb-d (env-pcb env1))) (b0 (fx+ n0 deco-k)) (b1 (acc-n acc)) (nk (fx- b1 b0)) (cd (if (fx> od (pcb-d pcb)) -1 (pcb-d pcb)))
+           (pcb (env-pcb env)) (od (wgt/pcb-d (env-pcb env1))) (b0 (fx+ n0 deco-k)) (b1 (acc-n acc)) (nk (fx- b1 b0)) (cd (if (fx> od (wgt/pcb-d pcb)) -1 (wgt/pcb-d pcb)))
            (fs-ch (if (eq (acc-fixeds acc) (acc-fixeds a0)) nil (acc-fixeds acc)))
            (ch (if (and (fx> ovfy 0) (fx> nk 0)) (ws/imax h0 (fx- (run-kids-sweep acc a0 b0 b1 0 0 fs-ch cd od 0 (fx+ y h0)) y)) h0))
            (tp0 (wgt/inset-px st "top" " __v19_in_top" vh vw vh)) (tp (if (fx= tp0 -9999) 0 tp0))
@@ -461,13 +485,11 @@
   (def- ms-cur ((ms (list RowMop))) -> (pair (list i64) (list i64)) (cons (if (null ms) nil (acc-pins (rowmop-a1 (car ms)))) nil))
   ;; Advance laminar active-pin cursor `cur` to upper bound `c1` for `RowMop` `m`.
   (def- mop-step ((m RowMop) (cur (pair (list i64) (list i64))) (c1 i64)) -> (pair (list i64) (list i64)) (w13/v13-pin-step cur (acc-pins (rowmop-a0 m)) (fxand (rowmop-meta m) 63) c1))
-  ;; Select vertical shift (`sdy`, `bdy`, or `0`) from pin classification `pk`.
-  (def- pin-dy ((pk i64) (sdy i64) (bdy i64)) -> i64 (cond ((fx= pk 0) sdy) ((fx= pk 2) bdy) (t 0)))
   ;; Compute vertical shift delta for range starting at `c0` under pin stack `st`.
-  (def- mop-ddy ((m RowMop) (st (list i64)) (c0 i64)) -> i64 (let ((dy (rowmop-dy m))) (pin-dy (w13/v13-pin-cls st (fxand (rowmop-meta m) 63) c0) (u2a dy) (u2b dy))))
+  (def- mop-ddy ((m RowMop) (st (list i64)) (c0 i64)) -> i64 (let ((dy (rowmop-dy m))) (wp/pin-dy (w13/v13-pin-cls st (fxand (rowmop-meta m) 63) c0) (u2a dy) (u2b dy))))
   ;; Shift leading `k` boxes in `bs` by exact `sdy`/`bdy` using strict O(N+K) laminar active-ancestor pin stack `cur`.
   (def- sh-bs ((bs (list WebBox)) (k i64) (bi i64) (sdy i64) (bdy i64) (cur (pair (list i64) (list i64))) (ptl (list i64)) (od i64) (out (list WebBox))) -> (pair (list WebBox) (list WebBox))
-    (if (or (null bs) (fx<= k 0)) (cons out bs) (let* ((b (car bs)) (cur1 (w13/v13-pin-step cur ptl od (fx+ bi 1))) (ddy (pin-dy (w13/v13-pin-cls (cdr cur1) od bi) sdy bdy)))
+    (if (or (null bs) (fx<= k 0)) (cons out bs) (let* ((b (car bs)) (cur1 (w13/v13-pin-step cur ptl od (fx+ bi 1))) (ddy (wp/pin-dy (w13/v13-pin-cls (cdr cur1) od bi) sdy bdy)))
         (sh-bs (cdr bs) (fx- k 1) (fx- bi 1) sdy bdy cur1 ptl od (cons (if (fx= ddy 0) b (box-with-rect b (webbox-x b) (fx+ (webbox-y b) ddy) (webbox-w b) (webbox-h b) (webbox-font-slot b))) out)))))
   ;; Splice image lists across batched `RowMop`s (`sw-imgs`) and sync `WebImgBox` rects + box slots over row suffix (`sync-imgs`).
   (def- sw-imgs ((xs (list WebImgBox)) (ms (list RowMop)) (on? bool) (acc (list WebImgBox))) -> (list WebImgBox)
@@ -498,13 +520,13 @@
   ;; Splice and shift `PaintFixed` entries across batched `RowMop` fixups.
   (def- sw-fixeds ((xs (list wp/PaintFixed)) (ms (list RowMop)) (dk i64) (cur (pair (list i64) (list i64))) (acc (list wp/PaintFixed))) -> (list wp/PaintFixed)
     (if (null ms) (wp/list-rev-prepend acc xs) (let* ((m (car ms)) (n0 (acc-n (rowmop-a0 m))) (n1 (acc-n (rowmop-a1 m))) (nw (rowmop-nw m)) (bdk (fx- dk (mop-dk m))))
-      (if (or (null xs) (fx< (wp/paintfixed-b0 (car xs)) n0)) (sw-fixeds xs (cdr ms) bdk (ms-cur (cdr ms)) (if (null nw) acc (push-fxs (acc-fixeds nw) -1 (fx+ n0 bdk) acc)))
+      (if (or (null xs) (fx< (wp/paintfixed-b0 (car xs)) n0)) (sw-fixeds xs (cdr ms) bdk (ms-cur (cdr ms)) (if (null nw) acc (wp/push-fxs (acc-fixeds nw) -1 (fx+ n0 bdk) acc)))
         (let* ((f (car xs)) (b0 (wp/paintfixed-b0 f)) (b1 (wp/paintfixed-b1 f)) (in? (fx< b0 n1))) (if (and in? (not (null nw))) (sw-fixeds (cdr xs) ms dk cur acc)
           (let ((cur1 (if in? (mop-step m cur b1) cur))) (sw-fixeds (cdr xs) ms dk cur1 (cons (wp/fixed-with-yb f (fx+ (wp/paintfixed-orig-y f) (if in? (mop-ddy m (cdr cur1) b0) 0)) (wp/paintfixed-top-px f) (fx+ b0 dk) (fx+ b1 dk)) acc)))))))))
   ;; Splice and shift `PaintClip` entries across batched `RowMop` fixups.
   (def- sw-clips ((xs (list w12/PaintClip)) (ms (list RowMop)) (dk i64) (hit? bool) (cur (pair (list i64) (list i64))) (acc (list w12/PaintClip))) -> (list w12/PaintClip)
     (if (null ms) (wp/list-rev-prepend acc xs) (let* ((m (car ms)) (n0 (acc-n (rowmop-a0 m))) (n1 (acc-n (rowmop-a1 m))) (nw (rowmop-nw m)) (bdk (fx- dk (mop-dk m))))
-      (if (or (null xs) (fx< (w12/paintclip-b0 (car xs)) n0)) (sw-clips xs (cdr ms) bdk nil (ms-cur (cdr ms)) (if (null nw) acc (push-clps (acc-clips nw) -1 (fx+ n0 bdk) acc)))
+      (if (or (null xs) (fx< (w12/paintclip-b0 (car xs)) n0)) (sw-clips xs (cdr ms) bdk nil (ms-cur (cdr ms)) (if (null nw) acc (wp/push-clps (acc-clips nw) -1 (fx+ n0 bdk) acc)))
         (let* ((c (car xs)) (cb0 (w12/paintclip-b0 c)) (cb1 (w12/paintclip-b1 c))) (cond ((and (fx< cb0 n1) (not (null nw))) (sw-clips (cdr xs) ms dk nil cur acc))
                 ((fx>= cb0 n1) (sw-clips (cdr xs) ms dk hit? cur (cons (w12/clip-with-ybh c (w12/paintclip-y c) (w12/paintclip-h c) (fx+ cb0 dk) (fx+ cb1 dk)) acc)))
                 (t (let* ((mt (rowmop-meta m)) (ch (fx- (fxshr mt 26) 1)) (own? (and (not hit?) (fx>= ch 0) (fx= cb0 (fxand (fxshr mt 6) 1048575)) (fx= cb1 n1)))
@@ -515,7 +537,7 @@
   (def- sw-abs ((xs (list w13/AbsLayer)) (ms (list RowMop)) (dk i64) (on? bool) (cur (pair (list i64) (list i64))) (acc (list w13/AbsLayer))) -> (list w13/AbsLayer)
     (if (null ms) (wp/list-rev-prepend acc xs) (let* ((m (car ms)) (a0 (rowmop-a0 m)) (hi (acc-abs-layers (rowmop-a1 m))) (tl (acc-abs-layers a0)) (nw (rowmop-nw m)) (bdk (fx- dk (mop-dk m))) (nal (if (null nw) nil (acc-abs-layers nw))))
       (cond ((if (null nw) (or (mop-nop? m) (eq hi tl)) (and (eq hi tl) (null nal) (fx= dk bdk))) (sw-abs xs (cdr ms) bdk nil (ms-cur (cdr ms)) acc))
-            ((or (and on? (eq xs tl)) (and (not on?) (eq hi tl) (eq xs hi)) (null xs)) (sw-abs xs (cdr ms) bdk nil (ms-cur (cdr ms)) (if (null nal) acc (push-abs nal -1 (fx+ (acc-n a0) bdk) acc))))
+            ((or (and on? (eq xs tl)) (and (not on?) (eq hi tl) (eq xs hi)) (null xs)) (sw-abs xs (cdr ms) bdk nil (ms-cur (cdr ms)) (if (null nal) acc (wp/push-abs nal -1 (fx+ (acc-n a0) bdk) acc))))
             (t (let ((nw? (or on? (eq xs hi))) (a (car xs))) (if (and nw? (not (null nw))) (sw-abs (cdr xs) ms dk t cur acc)
                  (let* ((ab0 (w13/abslayer-box-start a)) (ab1 (w13/abslayer-box-end a)) (cur1 (if nw? (mop-step m cur ab1) cur)) (tv (if nw? (rowmop-tr m) nil))
                         (a1 (w13/v13-abs-with-yb a (fx+ (w13/abslayer-y a) (if nw? (mop-ddy m (cdr cur1) ab0) 0)) (fx+ ab0 dk) (fx+ ab1 dk))))
@@ -570,25 +592,25 @@
     (if (null rem) (LRet (cons acc 0) stk)
       (let* ((d (car rem)) (e0 (defabs-env d)) (p (env-pcb e0)) (f (env-fcb e0))
              (p1 (wgt/make-pcb (wgt/pcb-x p) (wgt/pcb-y p) (wgt/pcb-w p) ph (wgt/pcb-d p) (wgt/pcb-gpk p) (wgt/pcb-cols p)))
-             (e1 (env-with-pfo e0 (env-cbh e0) p1 (if (fx= (pcb-d f) (pcb-d p)) p1 f) (env-esc e0) (defabs-ord d))))
+             (e1 (env-with-pfo e0 (env-cbh e0) p1 (if (fx= (wgt/pcb-d f) (wgt/pcb-d p)) p1 f) (env-esc e0) (defabs-ord d))))
         (LBlock e1 (defabs-nd d) (defabs-st d) (defabs-xa d) (u2b (defabs-cbdy d)) acc (cons (KDefAbs ph (cdr rem)) stk)))))
   ;; Helper computing block child `Env` and stacking-context state for `lay-block-prep`.
   (def- prep-env1 ((env Env) (tg str) (nd lh/LegacyNode) (st ws/Sty) (hb bool) (disp i64) (pos i64) (cw i64) (boxw i64) (x0 i64) (y0 i64) (bw i64) (pt i64) (pb i64) (cbh-self i64) (aord (list i64))) -> Env
     (let* ((pcb (env-pcb env)) (ccbh (if hb (wgt/child-cbh st disp cw (fx+ pt (fx+ pb (fx* 2 bw))) cbh-self) -1))
-           (tr? (has-tr? st)) (cb? (or (fx> pos 0) tr?))
-           (pcb1 (if cb? (wgt/make-pcb (fx+ x0 bw) (fx+ y0 bw) (fx- boxw (fx* 2 bw)) (if (fx>= ccbh 0) (fx+ ccbh (fx+ pt pb)) -1) (fx+ (ws/imax (pcb-d pcb) (ws/sg0 st " _dp")) 1) -1 (vec)) pcb))
+           (tr? (wp/has-tr? st)) (cb? (or (fx> pos 0) tr?))
+           (pcb1 (if cb? (wgt/make-pcb (fx+ x0 bw) (fx+ y0 bw) (fx- boxw (fx* 2 bw)) (if (fx>= ccbh 0) (fx+ ccbh (fx+ pt pb)) -1) (fx+ (ws/imax (wgt/pcb-d pcb) (ws/sg0 st " _dp")) 1) -1 (vec)) pcb))
            (rz (if (or (fx> pos 0) (fx> (env-ot env) 281474976710655)) (z-raw st) -3000000000)) (zset? (not (fx= rz -3000000000))) (zv (if zset? (w13/v13-clamp-zindex rz) 0))
-           (sc? (or zset? tr? (own-op? st) (fx= pos 1) (fx= pos 2) (fx>= (ws/sg1 st " _dp") 0)))
+           (sc? (or zset? tr? (wp/own-op? st) (fx= pos 1) (fx= pos 2) (fx>= (ws/sg1 st " _dp") 0)))
            (sc1 (if sc? (wp/list-rev-prepend (w13/v13-sc-ord nil aord (if zset? rz 0)) (env-sc env)) (env-sc env)))
            (ot0 (fxand (env-ot env) 281474976710655))
            (ot1 (fxor (if (and sc? (fx>= ot0 72089534464)) (fxshl (fx+ zv 100000) 16) (fxand ot0 -65536))
-                      (if (and hb (or (fx> (ws/sg0 st "ovfx") 0) (fx> (ws/sg0 st "ovfy") 0))) (ws/imax (fxand ot0 65535) (fx+ (fxshl (pcb-d pcb1) 1) (if cb? 1 2))) (fxand ot0 65535))))
+                      (if (and hb (or (fx> (ws/sg0 st "ovfx") 0) (fx> (ws/sg0 st "ovfy") 0))) (ws/imax (fxand ot0 65535) (fx+ (fxshl (wgt/pcb-d pcb1) 1) (if cb? 1 2))) (fxand ot0 65535))))
            (lid1 (cond (sc? (fxand (car sc1) 2097151)) ((and (or (fx= pos 3) (fx= pos 4)) (not (null aord))) (car aord)) (t (env-lid env)))))
-      (env-for-block env tg nd ccbh pcb1 (if tr? pcb1 (env-fcb env)) (cond ((fx= pos 3) (cons (pcb-d pcb) (env-esc env))) ((fx= pos 2) nil) (t (env-esc env))) (cond (sc? nil) ((or (fx= pos 3) (fx= pos 4)) aord) (t (env-ord env))) sc1 ot1 lid1)))
+      (env-for-block env tg nd ccbh pcb1 (if tr? pcb1 (env-fcb env)) (cond ((fx= pos 3) (cons (wgt/pcb-d pcb) (env-esc env))) ((fx= pos 2) nil) (t (env-esc env))) (cond (sc? nil) ((or (fx= pos 3) (fx= pos 4)) aord) (t (env-ord env))) sc1 ot1 lid1)))
   ;; Compute block box-model geometry and form context before recursing into children.
   (def- lay-block-prep ((env Env) (nd lh/LegacyNode) (st ws/Sty) (x i64) (y i64) (avail i64) (aord (list i64))) -> (? BlockGeom)
     (let* ((doc (env-doc env)) (vwh (docctx-vwh doc)) (vw (u2a vwh)) (vh (u2b vwh)) (tg (lh/legacynode-tag nd)) (hb (ws/sty-has-box st)) (disp (ws/sty-disp st)) (pos (ws/sg0 st "pos"))
-           (pcb (env-pcb env)) (has-pcb (and (fx= pos 3) (fx> (pcb-d pcb) 0)))
+           (pcb (env-pcb env)) (has-pcb (and (fx= pos 3) (fx> (wgt/pcb-d pcb) 0)))
            (ar (if has-pcb (wgt/abs-pcb-rect st pcb) (cons (cons -1 0) (cons 0 0)))) (ar0 (car ar)) (ar1 (cdr ar)) (apbx (car ar0)) (apby (cdr ar0)) (apbw (car ar1)) (apbh (cdr ar1))
            (cbw (cond ((fx= pos 2) vw) (has-pcb apbw) ((fx= pos 3) vw) (t avail))) (cbh-self (cond ((fx= pos 3) (if has-pcb apbh vh)) ((fx= pos 2) vh) (t (env-cbh env))))
            (cbh-ref (cond ((fx= pos 4) (ws/pos0 (env-cbh env))) ((and has-pcb (fx>= apbh 0)) apbh) (t vh)))
@@ -596,7 +618,7 @@
            (atop (wgt/inset-px st "top" " __v19_in_top" cbh-ref vw vh)) (abot (wgt/inset-px st "bottom" " __v19_in_bottom" cbh-ref vw vh))
            (au (ws/AUTO)) (hl (not (fx= fl au))) (hr (not (fx= fr au))) (ht (not (fx= atop au))) (hbt (not (fx= abot au)))
            (avail1 (cond ((and (fx= pos 2) hl hr) (ws/pos0 (fx- (fx- vw fl) fr))) ((and has-pcb (not (fx= apbw (wgt/pcb-w pcb)))) apbw) (t avail)))
-           (abs-stf? (and (fx= pos 3) (fx< (ws/sg1 st "w") 0) (fx= (ws/sg0 st "wp") 0) (not (ws/tag-in? "|img|svg|canvas|" tg)) (not (and hl hr))))
+           (abs-stf? (and (fx= pos 3) (fx< (ws/sg1 st "w") 0) (fx= (ws/sg0 st "wp") 0) (not (ws/img-svg-cvs? tg)) (not (and hl hr))))
            (cw (cond (abs-stf? (ws/clampi (fx+ (wp/measure (docctx-fonts doc) (ws/slot-of st) (ws/sty-fs st) (ws/trim (ws/text-of nd))) 8) 24 (ws/imax 24 avail1)))
                      (hb (wgt/content-w st avail1 (ws/imax avail1 (fx- vw (fx+ x 8))))) (t (ws/pos0 avail1))))
            (bw (if hb (ws/sg0 st "bw") 0)) (pl (if hb (ws/sg0 st "pl") 0)) (pt (if hb (ws/sg0 st "pt") 0)) (pb (if hb (ws/sg0 st "pb") 0))
@@ -607,11 +629,11 @@
            (arect (if (fx= pos 3) (w13/v13-anchor-abs-rect (if (or hl hr) (if has-pcb apbx 0) (fx+ x (if (fx= ml au) 0 ml)))
                                     (if (or ht (and hbt (or (not has-pcb) (fx>= apbh 0)))) (if has-pcb apby 0) y)
                                     cbw (if has-pcb (if (fx>= apbh 0) apbh 0) vh) ht (wgt/abs-inset-m st atop "mt") hr (wgt/abs-inset-m st fr "mr") hbt (wgt/abs-inset-m st abot "mb") hl afl boxw ah) (vec x y boxw 0)))
-           (x0b (cond ((fx= pos 3) (t4-k arect 0)) ((and (fx= pos 2) hl) (ws/imin fl vw)) ((and (fx= pos 2) hr) (ws/pos0 (fx- (fx- vw boxw) fr)))
+           (x0b (cond ((fx= pos 3) (ws/vi arect 0)) ((and (fx= pos 2) hl) (ws/imin fl vw)) ((and (fx= pos 2) hr) (ws/pos0 (fx- (fx- vw boxw) fr)))
                       ((fx= pos 2) (fx+ x (if (fx= ml au) 0 ml))) ((not hb) x) ((and (fx= ml au) (fx= mr au)) (fx+ x (ws/pos0 (lim/lim-fxd (fx- avail boxw) 2))))
                       ((fx= ml au) (fx+ x (ws/pos0 (fx- (fx- avail boxw) (if (fx= mr au) 0 mr))))) (t (fx+ x ml))))
            (x0 (if (fx= pos 4) (fx+ x0b (cond (hl fl) (hr (fx- 0 fr)) (t 0))) x0b))
-           (y0 (cond ((fx= pos 3) (t4-k arect 1)) ((fx= pos 4) (fx+ y (cond (ht atop) (hbt (fx- 0 abot)) (t 0)))) (t y))))
+           (y0 (cond ((fx= pos 3) (ws/vi arect 1)) ((fx= pos 4) (fx+ y (cond (ht atop) (hbt (fx- 0 abot)) (t 0)))) (t y))))
       (if (wgt/off-canvas-st? st pos x0 boxw vw) nil
         (make-blockgeom st (prep-env1 env tg nd st hb disp pos cw boxw x0 y0 bw pt pb cbh-self aord) tg (fxor (if hb 1 0) (fxor (fxshl disp 1) (fxor (fxshl pos 8) (fxor (fxshl (ws/clampi pb 0 1048575) 16) (fxshl (ws/clampi bw 0 1048575) 36))))) (pk2 cw boxw) (pk2 x0 y0) (pk2 (fx+ (fx+ x0 bw) pl) (fx+ (fx+ y0 bw) pt))))))
   ;; Finalize a block box's borders, backgrounds, shadows, overflow clips, and sticky/fixed registration.
@@ -619,17 +641,17 @@
     (let* ((st (blockgeom-st g)) (tg (blockgeom-tg g)) (mt (blockgeom-meta g)) (hb (fx> (fxand mt 1) 0)) (disp (fxand (fxshr mt 1) 127))
            (pos (fxand (fxshr mt 8) 255)) (boxw (u2b (blockgeom-cwbw g))) (xy0 (blockgeom-xy0 g)) (x0 (u2a xy0)) (y0 (u2b xy0)) (iy (u2b (blockgeom-ixy g)))
            (n0 (acc-n a0)) (maxy0 (acc-maxy a0)) (env1 (blockgeom-env1 g)) (vwh (docctx-vwh (env-doc env)))
-           (own-d (pcb-d (env-pcb env1))) (ovfy (if hb (ws/sg0 st "ovfy") 0))
+           (own-d (wgt/pcb-d (env-pcb env1))) (ovfy (if hb (ws/sg0 st "ovfy") 0))
            (fdy (wgt/flex-col-yoff st disp h h0)) (bdy (wgt/abs-def-bot-dy st (env-pcb env) (u2a vwh) (u2b vwh) pos y0 h))
            (y0e (fx+ y0 bdy)) (iye (fx+ iy bdy))
            (cr0 (if (fx> fdy 0) (shift-acc-y cr1 a0 cr1 fdy own-d (ws/imax (acc-maxy cr1) (fx+ y0 h)) nil) cr1))
-           (cr2 (if (fx= bdy 0) cr0 (shift-acc-y cr0 a0 cr0 bdy (pcb-d (env-pcb env)) (ws/imax maxy0 (fx+ y0e h)) t)))
+           (cr2 (if (fx= bdy 0) cr0 (shift-acc-y cr0 a0 cr0 bdy (wgt/pcb-d (env-pcb env)) (ws/imax maxy0 (fx+ y0e h)) t)))
            (cfmy (acc-flow-my cr2)) (ch-flow (if (fx> ovfy 0) (ws/imax h0 (fx- cfmy y0e)) h0))
            (out-fmy (cond ((or (fx= pos 2) (fx= pos 3)) (acc-flow-my a0)) ((fx> ovfy 0) (ws/imax (acc-flow-my a0) (fx+ y0e h))) (t (ws/imax (acc-flow-my a0) (ws/imax (fx+ y0e h) cfmy)))))
            (ret-y (if (or (fx= pos 2) (fx= pos 3)) y (fx+ y (if (lim/lim-se? tg "hr") 1 h)))))
       (if (fx> (fxand (ws/sg0 st "cdepth") 16) 0) (cons (acc-set-zc (acc-with-fmy a0 out-fmy) (acc-zc cr2)) ret-y)
         (let* ((deco (blk-deco env g y0e iye h)) (acc0 (insert-under cr2 n0 deco))
-               (ov-my (let ((my0 (ws/imax maxy0 (fx+ y0e h))) (cd (if (fx> own-d (pcb-d (env-pcb env))) -1 own-d)))
+               (ov-my (let ((my0 (ws/imax maxy0 (fx+ y0e h))) (cd (if (fx> own-d (wgt/pcb-d (env-pcb env))) -1 own-d)))
                         (if (and (fx> ovfy 0) (w13/v13-has-escaped-abs? (acc-abs-layers acc0) (acc-abs-layers a0) cd own-d))
                           (run-kids-sweep acc0 a0 n0 (acc-n acc0) 0 0 nil cd own-d 1 my0) my0)))
                (acc1 (if (fx> ovfy 0) (acc-with-bm acc0 (acc-boxes acc0) ov-my) acc0))
@@ -645,26 +667,40 @@
   (def- lay-finish-step ((env Env) (g BlockGeom) (cr (pair Acc i64)) (a0 Acc) (y i64) (h0-in i64) (h-in i64) (rest (list LayCont))) -> LayAction
     (let* ((st (blockgeom-st g)) (mt (blockgeom-meta g)) (pos (fxand (fxshr mt 8) 255)) (bw (fxshr mt 36)) (vh (u2b (docctx-vwh (env-doc env))))
            (h0 (if (fx>= h-in 0) h0-in (fx+ (fx+ (fx- (cdr cr) (u2b (blockgeom-xy0 g))) (fxand (fxshr mt 16) 1048575)) bw)))
-           (h (if (fx>= h-in 0) h-in (ws/pos0 (res-bh st (u2b (blockgeom-cwbw g)) h0 (cond ((fx= pos 3) (let ((p (env-pcb env))) (if (fx> (pcb-d p) 0) (cdr (cdr (wgt/abs-pcb-rect st p))) vh))) ((fx= pos 2) vh) (t (env-cbh env)))))))
+           (h (if (fx>= h-in 0) h-in (ws/pos0 (res-bh st (u2b (blockgeom-cwbw g)) h0 (cond ((fx= pos 3) (let ((p (env-pcb env))) (if (fx> (wgt/pcb-d p) 0) (cdr (cdr (wgt/abs-pcb-rect st p))) vh))) ((fx= pos 2) vh) (t (env-cbh env)))))))
            (pcb1 (env-pcb (blockgeom-env1 g))) (acc (car cr)))
-      (if (and (fx= (fxand (ws/sg0 st "cdepth") 16) 0) (fx> (pcb-d pcb1) (pcb-d (env-pcb env))) (fx< (wgt/pcb-h pcb1) 0) (not (eq (acc-def-abs acc) (acc-def-abs a0))))
-        (let ((sp (split-def-abs (acc-def-abs acc) (acc-def-abs a0) (pcb-d pcb1) nil nil)))
+      (if (and (fx= (fxand (ws/sg0 st "cdepth") 16) 0) (fx> (wgt/pcb-d pcb1) (wgt/pcb-d (env-pcb env))) (fx< (wgt/pcb-h pcb1) 0) (not (eq (acc-def-abs acc) (acc-def-abs a0))))
+        (let ((sp (split-def-abs (acc-def-abs acc) (acc-def-abs a0) (wgt/pcb-d pcb1) nil nil)))
           (if (null (car sp)) (LRet (lay-block-finish env g acc a0 y h0 h) rest)
             (defabs-next (ws/pos0 (fx- h (fx* 2 bw))) (car sp) (acc-with-def acc (cdr sp) (acc-abs-seq acc)) (cons (KFinish env g a0 y h0 h) rest))))
         (LRet (lay-block-finish env g acc a0 y h0 h) rest))))
   ;; Non-recursive block entry step: routes transformed-ancestor `position: fixed` to `fcb`, stamps O(1) monotonic `aseq`/DOM path, and defers auto-CB `%`/`bottom` abspos nodes.
   (def- lay-step-block ((env Env) (nd lh/LegacyNode) (st0 ws/Sty) (x i64) (y i64) (avail i64) (acc Acc) (stk (list LayCont))) -> LayAction
-    (let* ((nf (norm-fixed-tr env st0)) (env0 (car nf)) (st1 (cdr nf)) (pcb (env-pcb env0)) (pos (ws/sg0 st1 "pos")) (is-abs (fx= pos 3))
-           (def? (fx> (ws/sg0 st1 " _def") 0)) (dord (ws/sg1 st1 " _dord")) (ord0 (if (fx>= dord 0) (cons dord (env-ord env0)) (env-ord env0)))
-           (seq0 (acc-abs-seq acc)) (need-seq? (and (not def?) (or (fx> pos 0) (has-tr? st1) (own-op? st1) (and (fx> (env-ot env0) 281474976710655) (not (fx= (z-raw st1) -3000000000))))))
+    (let* ((nf (norm-fixed-tr env st0))
+           (env0 (car nf))
+           (st1 (cdr nf))
+           (pcb (env-pcb env0))
+           (pos (ws/sg0 st1 "pos"))
+           (is-abs (fx= pos 3))
+           (def? (fx> (ws/sg0 st1 " _def") 0))
+           (dord (ws/sg1 st1 " _dord"))
+           (ord0 (if (fx>= dord 0) (cons dord (env-ord env0)) (env-ord env0)))
+           (seq0 (acc-abs-seq acc))
+           (need-seq? (and (not def?) (or (fx> pos 0) (wp/has-tr? st1) (wp/own-op? st1) (and (fx> (env-ot env0) 281474976710655) (not (fx= (z-raw st1) -3000000000))))))
            (aord (cond (def? (env-ord env0)) (need-seq? (cons (ws/imax 1 (fxand seq0 2097151)) ord0)) (t ord0)))
-           (acm (if is-abs (wgt/abs-cbh-mode st1) 0)) (auto-pcb? (and is-abs (fx> (pcb-d pcb) 0) (fx< (wgt/pcb-h pcb) 0)))
-           (dseq (fx+ (if need-seq? 1 0)
-                      (if is-abs (if (and auto-pcb? (or (fx= acm 2) (fx>= (wgt/pcb-gpk pcb) 0))) 4398046511104 0)
-                        (if (and (fx< (env-cbh env0) 0) (if (fx= pos 4) (wgt/abs-needs-cbh? st1) (pct-h? st1))) 2097152 0))))
+           (acm (if is-abs (wgt/abs-cbh-mode st1) 0))
+           (auto-pcb? (and is-abs (fx> (wgt/pcb-d pcb) 0) (fx< (wgt/pcb-h pcb) 0)))
+           (dseq
+             (fx+ (if need-seq? 1 0)
+               (cond
+                 (is-abs
+                  (if (and auto-pcb? (or (fx= acm 2) (fx>= (wgt/pcb-gpk pcb) 0))) 4398046511104 0))
+                 ((and (fx< (env-cbh env0) 0) (if (fx= pos 4) (wgt/abs-needs-cbh? st1) (pct-h? st1)))
+                  2097152)
+                 (t 0))))
            (acc1 (if (fx= dseq 0) acc (acc-with-def acc (acc-def-abs acc) (fx+ seq0 dseq)))))
       (if (and auto-pcb? (not def?) (fx> acm 0))
-        (LRet (cons (acc-with-def acc (cons (make-defabs (pk2 (pcb-d pcb) y) env0 nd (ws/sp (if (fx>= dord 0) (ws/sp st1 " _dord" -1) st1) " _def" 1) (pk2 x avail) aord) (acc-def-abs acc)) (fx+ seq0 dseq)) y) stk)
+        (LRet (cons (acc-with-def acc (cons (make-defabs (pk2 (wgt/pcb-d pcb) y) env0 nd (ws/sp (if (fx>= dord 0) (ws/sp st1 " _dord" -1) st1) " _def" 1) (pk2 x avail) aord) (acc-def-abs acc)) (fx+ seq0 dseq)) y) stk)
         (let ((g (lay-block-prep env0 nd st1 x y avail aord)))
           (if (null g) (LRet (cons acc1 y) stk)
             (let* ((env1 (blockgeom-env1 g)) (st (blockgeom-st g)) (tg (blockgeom-tg g)) (disp (fxand (fxshr (blockgeom-meta g) 1) 127))
@@ -677,7 +713,7 @@
                    (LFlow (make-flowctx (if fc? (env-fg env1) env1) st (pk2 ix cw)) kids iy (cdr cp) 16384 stk1)))
                 ((lim/lim-se? tg "hr") (LRet (cons a-ch iy) stk1))
                 ((lim/lim-se? tg "details") (lay-details-start env1 nd st ix iy cw a-ch stk1))
-                ((ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
+                ((ws/media-tag? tg)
                  (let ((wa (widget-atom env1 nd st cw t)))
                    (LRet (if (null wa) (cons a-ch iy) (cons (emit-widget wa ix iy (ws/sty-op st) a-ch) (fx+ iy (u2b (atom-wh wa))))) stk1)))
                 ((fx= disp 3) (lay-flex-start env1 nd st ix iy cw a-ch stk1))
@@ -691,11 +727,9 @@
   (def- kflex-ret ((fc FlexCtx) (its (list (pair lh/LegacyNode ws/Sty))) (ws0 (list i64)) (ris (list RowItem)) (nxi i64) (botmx i64) (a0 Acc) (r (pair Acc i64)) (rest (list LayCont)) (rfok? bool)) -> LayAction
     (let* ((it (car its)) (st (cdr it)) (cy (cdr r)) (fy (u2b (flexctx-fxy fc))) (ai (u2b (flexctx-gapai fc))) (rh0 (u2a (flexctx-rhcw fc))) (mb (pos-m st "mb")) (ih (fx+ (fx- cy fy) mb)) (trk? (fx> (fxand ai 32) 0))
            (dy (if (fx< rh0 0) (wgt/flex-item-yoff st ai (ws/sg0 st "aself") (fx- -1 rh0) ih) 0))
-           (a1 (if (fx= dy 0) (car r) (shift-acc-y (car r) a0 (car r) dy (pcb-d (env-pcb (flexctx-env fc))) (acc-maxy a0) t)))
+           (a1 (if (fx= dy 0) (car r) (shift-acc-y (car r) a0 (car r) dy (wgt/pcb-d (env-pcb (flexctx-env fc))) (acc-maxy a0) t)))
            (ris1 (if trk? (cons (mk-ri it (u2b nxi) (car ws0) fy ih a0 a1) ris) ris)) (mx (u2b botmx)))
       (flex-place-next fc (cdr its) (cdr ws0) ris1 (u2a nxi) (ws/imax (u2a botmx) (fx+ (fx+ cy dy) mb)) (if trk? (ws/imax mx ih) mx) a1 rest rfok?)))
-  ;; Pack grid row-span metadata `(r1, rsp, ih)` into one integer.
-  (def- pack-sp ((r1 i64) (rsp i64) (ih i64)) -> i64 (fxor r1 (fxor (fxshl rsp 20) (fxshl (ws/clampi ih 0 1073741823) 27))))
   ;; Continuation step after laying out one grid cell inside `KGrid`.
   (def- kgrid-ret ((gc GridCtx) (gs GridState) (lrpk i64) (lyry i64) (a0 Acc) (r (pair Acc i64)) (rest (list LayCont)) (rfok? bool)) -> LayAction
     (let* ((its (gridstate-its gs)) (pls (gridstate-pls gs)) (rh (gridstate-rh gs)) (rys (gridstate-rys gs)) (sps (gridstate-sps gs)) (ris (gridstate-ris gs))
@@ -703,7 +737,7 @@
       (if (fx= ph 5) (grid-next gc its pls rh rys nil nil lr ly (if rfok? 19 3) (car r) rest)
         (let* ((it (car its)) (p (car pls)) (r1 (fxand p 1048575)) (rsp (fxand (fxshr p 34) 127)) (ih (fx+ (fx- (cdr r) ry) (pos-m (cdr it) "mb")))
                (rh1 (if (or (fx= ph 0) (fx= ph 3)) (wgt/grid-upd-rh (gridctx-row-hs gc) (gridctx-rowh gc) rh (u2b gps) r1 rsp ih) rh))
-               (sps1 (if (fx= ph 1) (cons (pack-sp r1 rsp ih) sps) sps))
+               (sps1 (if (fx= ph 1) (cons (wp/pack-sp r1 rsp ih) sps) sps))
                (ris1 (if (fx> (fxand pk 8) 0) (let ((c1 (fxand (fxshr p 20) 127)) (sp (fxand (fxshr p 27) 127)) (gp (u2a gps))) (cons (mk-ri it (fx+ (u2a (gridctx-ixy gc)) (wgt/grid-span-x (gridctx-col-ws gc) c1 gp)) (wgt/grid-span-w (gridctx-col-ws gc) c1 sp gp) ry ih a0 (car r)) ris)) ris)))
           (grid-next gc (cdr its) (cdr pls) rh1 rys sps1 ris1 lr ly (fxor ph (fxor (if rfok? 16 0) (fxand pk 32))) (if (fx< ph 2) (acc-set-zc (gridctx-acc0 gc) (acc-zc (car r))) (car r)) rest)))))
   ;; Continuation step after relayout of a stretched flex/grid row item inside `KRowFix`.
@@ -714,12 +748,12 @@
   (def- kflow-seq ((a Acc) (cst (? ws/Sty)) (y i64) (env Env) (seq0 i64)) -> Acc
     (let* ((s1 (acc-abs-seq a)) (pos (if (null cst) 0 (ws/sg0 cst "pos")))
            (ki? (if (null cst) (fx> (fxand y 2) 0) (or (pct-h? cst) (and (fx= pos 4) (wgt/abs-needs-cbh? cst)))))
-           (ka? (or (null cst) (fx= pos 3) (fx= pos 2) (and (not (has-tr? cst)) (or (fx= pos 0) (and (not (null (acc-def-abs a))) (fx<= (u2a (defabs-cbdy (car (acc-def-abs a)))) (pcb-d (env-pcb env))))))))
+           (ka? (or (null cst) (fx= pos 3) (fx= pos 2) (and (not (wp/has-tr? cst)) (or (fx= pos 0) (and (not (null (acc-def-abs a))) (fx<= (u2a (defabs-cbdy (car (acc-def-abs a)))) (wgt/pcb-d (env-pcb env))))))))
            (s2 (fxor (fxand s1 2097151) (fxor (fxand (if ki? s1 seq0) 4398044413952) (fxand (if ka? s1 seq0) -4398046511104)))))
       (if (fx= s2 s1) a (acc-with-def a (acc-def-abs a) s2))))
   ;; Handle `KFinish` continuation return: align-content shift (`g=nil`) or deferred-abspos drain + block finish.
   (def- kfin-ret ((env Env) (g (? BlockGeom)) (a0 Acc) (y i64) (h0 i64) (h i64) (r (pair Acc i64)) (rest (list LayCont))) -> LayAction
-    (if (null g) (let ((ldy (ac-offset (fxand h0 255) h (fx- (cdr r) y)))) (LRet (if (fx= ldy 0) r (cons (shift-acc-y (car r) a0 (car r) ldy (fxshr h0 8) (acc-maxy a0) t) (fx+ (cdr r) ldy))) rest)) (lay-finish-step env g r a0 y h0 h rest)))
+    (if (null g) (let ((ldy (wp/ac-offset (fxand h0 255) h (fx- (cdr r) y)))) (LRet (if (fx= ldy 0) r (cons (shift-acc-y (car r) a0 (car r) ldy (fxshr h0 8) (acc-maxy a0) t) (fx+ (cdr r) ldy))) rest)) (lay-finish-step env g r a0 y h0 h rest)))
   ;; Typed continuation frame dispatcher (parameter type `LayCont` enables direct slot loads instead of dynamic `rt_b_vec_ref`).
   (def- lay-step-cont ((k LayCont) (r (pair Acc i64)) (rest (list LayCont)) (rfok? bool)) -> LayAction
     (match k
@@ -753,7 +787,7 @@
     (push-card a k x y w h bg bc bw 0 "" nil nil op))
   ;; Block decorations (card/border/accent/rule/list marker) painted under children.
   (def- block-deco ((env Env) (tg str) (st ws/Sty) (x0 i64) (y i64) (w i64) (h i64) (ix i64) (iy i64)) -> Acc
-    (let* ((cb (ws/c-bdr (env-dark env))) (bg (if (ws/tag-in? "|html|body|" tg) 0 (ws/sg0 st "bg")))
+    (let* ((cb (ws/c-bdr (env-dark env))) (bg (if (or (lim/lim-se? tg "html") (lim/lim-se? tg "body")) 0 (ws/sg0 st "bg")))
            (bw (ws/sg0 st "bw")) (op (ws/sty-op st)) (rad (ws/imin (ws/sg0 st "rad") (lim/lim-fxd (ws/imin w h) 2)))
            (sh (ws/sflag st "shadow")) (a0 (empty-acc)) (v15g (ws/svar st " __v15_grad")) (v15s0 (ws/sty-sh-s st))
            (v15s (w15/v15-subst-cc-fg v15s0 (ws/sty-fg st)))
@@ -792,7 +826,7 @@
        (anon-wrap (cdr its) st acc))
       ((inline-item? (car its))
        (let* ((cnd (car (car its))) (cst (cdr (car its))) (tg (lh/legacynode-tag cnd))
-              (sized? (and (wgt/flex-col? st) (not (ws/tag-in? "|#text|a|img|svg|canvas|button|input|textarea|select|" tg)) (or (fx>= (ws/sg1 cst "w") 0) (fx>= (ws/sg1 cst "h") 0) (fx> (ws/sg0 cst "wp") 0) (fx> (ws/sg0 cst "hp") 0)))))
+              (sized? (and (wgt/flex-col? st) (not (or (lim/lim-se? tg "#text") (ws/tg-in3? tg 6291458 4503599627370688 16777728))) (or (fx>= (ws/sg1 cst "w") 0) (fx>= (ws/sg1 cst "h") 0) (fx> (ws/sg0 cst "wp") 0) (fx> (ws/sg0 cst "hp") 0)))))
          (if sized?
            (anon-wrap (cdr its) st (cons (cons cnd (ws/sp cst "disp" 0)) acc))
            (let* ((ord (if (lim/lim-se? tg "#text") 0 (ws/sg0 cst "ord"))) (ast0 (ws/sp (ws/inherit st) "disp" 0))
@@ -812,26 +846,18 @@
                   (if (null bm) w0 (ws/imin cap (pt/bitmapasset-w bm)))) w0))
            (cw0 (cond ((not (fx= w -999999)) (if clamp? (ws/pos0 w) w)) ((wgt/intr-full? nd) cap)
                       (t (let ((tx (ws/text-of-cap nd 120)))
-                           (if (fx= (len tx) 0) 0 (fx+ (cond ((ws/tag-in? "|ul|ol|" (lh/legacynode-tag nd)) (fx* (ws/imin (len kids) 32) 28)) ((wgt/has-complex-child? kids) 24) (t 4)) (wp/measure (docctx-fonts (env-doc env)) (ws/slot-of st) (ws/sty-fs st) tx)))))))
+                           (if (fx= (len tx) 0) 0 (fx+ (cond ((let ((lt (lh/legacynode-tag nd))) (or (lim/lim-se? lt "ul") (lim/lim-se? lt "ol"))) (fx* (ws/imin (len kids) 32) 28)) ((wgt/has-complex-child? kids) 24) (t 4)) (wp/measure (docctx-fonts (env-doc env)) (ws/slot-of st) (ws/sty-fs st) tx)))))))
            (tot (fx+ (fx+ mh padh) (if clamp? (wgt/clamp-content-w st cap padh cw0) cw0))))
       (cons (if (or clamp? (fx= w -999999)) (ws/imin cap tot) tot) sm1)))
-  ;; Compute `align-content` vertical offset for total content height `rh` inside container `cbh`.
-  (def- ac-offset ((acraw i64) (cbh i64) (rh i64)) -> i64
-    (let ((ac (fxand acraw 7)) (sf? (fx> (fxand acraw 8) 0)) (fr (fx- cbh rh)))
-      (cond ((or (fx< ac 2) (fx< cbh 0) (and sf? (fx< fr 0))) 0) ((fx= ac 2) (lim/lim-fxd fr 2)) ((fx= ac 3) fr) ((or (fx= ac 5) (fx= ac 6)) (ws/pos0 (lim/lim-fxd fr 2))) (t 0))))
   ;; Emit stretched outer block decoration for `g` at height `th`, applying its 2D transform when present.
-  (def- rf-deco ((env Env) (g BlockGeom) (th i64)) -> Acc (let* ((gst (blockgeom-st g)) (xy0 (blockgeom-xy0 g)) (d0 (blk-deco env g (u2b xy0) (u2b (blockgeom-ixy g)) th))) (if (has-tr? gst) (apply-block-transform d0 (empty-acc) 0 (u2a xy0) (u2b xy0) (u2b (blockgeom-cwbw g)) th gst env) d0)))
-  ;; True when `st`'s 2D transform depends on border-box height (`scaleY != 100%`, `%` `translateY`, or multi-op); `<hr>` keeps eager handling since flow advance is 1 px.
-  (def- tr-hdep? ((st ws/Sty)) -> bool (let ((ts (if (ws/sty-has-box st) (ws/sg0 st "tr_set") 0))) (and (fx> ts 0) (or (fx= ts 2) (not (fx= (ws/sg0 st "tr_yp") 0)) (not (fx= (ws/sg st "tr_sy" 100) 100))))))
-  ;; True when block element `tg` defers height-dependent 2D `transform` until row fixup.
-  (def- tr-defer? ((tg str) (st ws/Sty)) -> bool (and (not (lim/lim-se? tg "hr")) (tr-hdep? st)))
+  (def- rf-deco ((env Env) (g BlockGeom) (th i64)) -> Acc (let* ((gst (blockgeom-st g)) (xy0 (blockgeom-xy0 g)) (d0 (blk-deco env g (u2b xy0) (u2b (blockgeom-ixy g)) th))) (if (wp/has-tr? gst) (apply-block-transform d0 (empty-acc) 0 (u2a xy0) (u2b xy0) (u2b (blockgeom-cwbw g)) th gst env) d0)))
   ;; True when stretched item `g` requires scoped single-item relayout rather than O(1) outer deco + clip/flex-col/bpin sweep.
   (def- rf-sdep? ((g BlockGeom) (st0 ws/Sty) (a0 Acc) (a1 Acc) (grow? bool) (def? bool) (ic? bool) (ac? bool)) -> bool
     (if (not grow?) (and def? ic? (fx> (ws/sg0 st0 "minh") 0))
       (let* ((gst (blockgeom-st g)) (tg (blockgeom-tg g)) (mt (blockgeom-meta g)) (d (fxand (fxshr mt 1) 127)) (pos (fxand (fxshr mt 8) 255)))
-        (or (and (fx> pos 0) (fx< pos 4)) (not (fx= (z-raw gst) -3000000000)) (tr-hdep? gst) (fx= d 7)
+        (or (and (fx> pos 0) (fx< pos 4)) (not (fx= (z-raw gst) -3000000000)) (wp/tr-hdep? gst) (fx= d 7)
             (and (not (lim/lim-se? tg "hr")) (not (fx= d 4)) (not (fx= d 5)) (wgt/special-block? tg d gst))
-            (ws/tag-in? "|input|button|textarea|" tg) ac? (and def? ic?)))))
+            (ws/tg-in3? tg 2097152 128 512) ac? (and def? ic?)))))
   ;; Splice stretched decoration, shifted box range, and optional deferred 2D transform for one fallback row item.
   (def- rf-bs ((bs (list WebBox)) (cn i64) (out (list WebBox)) (a0 Acc) (a1 Acc) (deco Acc) (sdy i64) (bdy i64) (od i64) (tr (? w14/TrRect))) -> (pair (list WebBox) (list WebBox))
     (let* ((n0 (acc-n a0)) (n1 (acc-n a1)) (dk (acc-n deco)) (p0 (wp/list-split-rev bs (fx- cn n1) out)) (ck (ws/pos0 (fx- (fx- n1 n0) dk)))
@@ -842,13 +868,13 @@
   (def- rf-fast ((env Env) (g (? BlockGeom)) (a0 Acc) (a1 Acc) (dy i64) (cur-h i64) (th i64) (ac? bool) (bs (list WebBox)) (cn i64) (out (list WebBox)) (my i64) (mops (list RowMop))) -> (pair (pair (list WebBox) (list WebBox)) (pair i64 (list RowMop)))
     (if (null g)
       (if (fx= dy 0) (cons (cons out bs) (cons (pk2 cn my) mops))
-        (let* ((od (pcb-d (env-pcb env))) (p (rf-bs bs cn out a0 a1 (empty-acc) dy 0 od nil)))
+        (let* ((od (wgt/pcb-d (env-pcb env))) (p (rf-bs bs cn out a0 a1 (empty-acc) dy 0 od nil)))
           (cons p (cons (pk2 (acc-n a0) (ws/imax my (if (and (fx> dy 0) (fx> (acc-maxy a1) (acc-maxy a0))) (fx+ (acc-maxy a1) dy) my))) (cons (mk-mop a0 a1 dy 0 od (acc-n a0) -1 nil) mops)))))
-      (let* ((gst (blockgeom-st g)) (mt (blockgeom-meta g)) (xy0 (blockgeom-xy0 g)) (y0 (u2b xy0)) (tr-h? (tr-defer? (blockgeom-tg g) gst)) (fdy (if (fx> th cur-h) (wgt/flex-col-yoff gst (fxand (fxshr mt 1) 127) th cur-h) 0))
+      (let* ((gst (blockgeom-st g)) (mt (blockgeom-meta g)) (xy0 (blockgeom-xy0 g)) (y0 (u2b xy0)) (tr-h? (wp/tr-defer? (blockgeom-tg g) gst)) (fdy (if (fx> th cur-h) (wgt/flex-col-yoff gst (fxand (fxshr mt 1) 127) th cur-h) 0))
              (ok? (and (fx> th cur-h) (not (and ac? (or (not (eq (acc-abs-layers a1) (acc-abs-layers a0))) (not (eq (acc-pins a1) (acc-pins a0))))))))
              (deco (if ok? (if tr-h? (blk-deco env g y0 (u2b (blockgeom-ixy g)) th) (rf-deco env g th)) (empty-acc))) (dk (acc-n deco))
-             (sdy (if ok? fdy dy)) (od (pcb-d (if ok? (env-pcb (blockgeom-env1 g)) (env-pcb env))))
-             (bdy (if (and ok? (fx> od (pcb-d (env-pcb env))) (w13/v13-has-bpin? (acc-pins a1) (acc-pins a0) od)) (fx- th cur-h) 0))
+             (sdy (if ok? fdy dy)) (od (wgt/pcb-d (if ok? (env-pcb (blockgeom-env1 g)) (env-pcb env))))
+             (bdy (if (and ok? (fx> od (wgt/pcb-d (env-pcb env))) (w13/v13-has-bpin? (acc-pins a1) (acc-pins a0) od)) (fx- th cur-h) 0))
              (ch (if (and ok? (fx> (fxand mt 1) 0) (fx> (ws/sg0 gst "ovfy") 0) (not (eq (acc-clips a1) (acc-clips a0)))) th -1))
              (tr (if (and tr-h? (or (fx> (acc-n a1) (acc-n a0)) (fx> dk 0))) (blk-tr-rect gst (u2a xy0) (fx+ y0 (if ok? 0 dy)) (u2b (blockgeom-cwbw g)) (if ok? th cur-h) env) nil))
              (sh? (or (not (fx= sdy 0)) (not (fx= bdy 0)) (not (null tr)))) (bm? (or (fx> dk 0) sh?))
@@ -868,7 +894,7 @@
                (st-str (cond (skip? st0) ((fx>= mode 0) (wgt/grid-item-stretch st0 (fx+ (fxshl row-h 3) (fxand mode 3)) (fx> (fxand mode 8) 0))) (t (wgt/flex-item-style st0 ai aself row-h cw (env-cbh env) (flexctx-amw fc)))))
                (str? (and (not skip?) (not (eq st-str st0)) (or (fx>= (ws/sg1 st-str "h") 0) (fx> (ws/sg1 st-str "minh") (ws/sg1 st0 "minh")))))
                (mt (pos-m st0 "mt")) (yy (fx+ (fxshr yh 31) mt))
-               (g (if (or str? (tr-defer? (lh/legacynode-tag (car it)) st0)) (lay-block-prep env (car it) (if str? st-str (if (fx>= mode 0) st0 (wgt/flex-item-style st0 ai aself 0 cw (env-cbh env) (flexctx-amw fc)))) x yy w nil) nil))
+               (g (if (or str? (wp/tr-defer? (lh/legacynode-tag (car it)) st0)) (lay-block-prep env (car it) (if str? st-str (if (fx>= mode 0) st0 (wgt/flex-item-style st0 ai aself 0 cw (env-cbh env) (flexctx-amw fc)))) x yy w nil) nil))
                (cur-h (ws/pos0 (fx- ih (fx+ mt (pos-m st0 "mb"))))) (th (if (or (not str?) (null g)) cur-h (res-bh (blockgeom-st g) (u2b (blockgeom-cwbw g)) cur-h (env-cbh env)))))
           (if (and str? (not (null g)) rfok? (rf-sdep? g st0 a0 a1 (fx> th cur-h) (fx>= (ws/sg1 st-str "h") 0) ic? ac?))
             (LRf (LBlock env (car it) st-str (pk2 x w) yy (make-acc nil 0 0 0 nil nil nil nil nil nil nil (acc-abs-seq a0) (acc-cnt a0) nil (acc-zc acc)) (cons (KRowFix fc ris acc bs out (pk2 cn my) mops) stk)) 1)
@@ -886,7 +912,7 @@
                (ix (if (and (fx> amw 0) (fx= (ws/sg0 st0 "ml") (ws/AUTO))) (fx+ x amw) x))
                (nx (fx+ (fx+ (fx+ ix w) (if (and (fx> amw 0) (fx= (ws/sg0 st0 "mr") (ws/AUTO))) amw 0)) (u2a ga)))
                (st1 (wgt/flex-item-style st0 ai aself rowh cw (env-cbh env) amw))
-               (st (if (and trk? (tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1) st1)))
+               (st (if (and trk? (wp/tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1) st1)))
           (LBlock env (car it) st (pk2 ix w) (fx+ fy (ws/pos0 (ws/sg0 st "mt"))) acc
                   (cons (KFlexPlace fc its ws0 ris (pk2 nx ix) (pk2 bot mx) acc) stk))))))
   ;; Slot widths of a flex row via CSS Flexbox §9.7 threading `StyleMemo` `(widths . sm1)` (reuses clamped `prefs` on auto items without active min/max clamp).
@@ -918,7 +944,7 @@
            (mo? (fx> (fxand (ws/sg0 st "cdepth") 16) 0)) (defh (wgt/flex-def-h st cbh hrun?))
            (trk? (and (not hrun?) (not nw-ex?) (not mo?) (or (not (null (cdr its))) (fx> defh 0)) (wgt/flex-needs-rowh? ai its)))
            (ai-p (fxor (if exact? (fxor ai 16) ai) (if trk? 32 0)))
-           (stk1 (if (fx> ac-1l 0) (cons (KFinish env nil acc1 y (fxor ac-1l (fxshl (pcb-d (env-pcb env)) 8)) cbh) stk) stk))
+           (stk1 (if (fx> ac-1l 0) (cons (KFinish env nil acc1 y (fxor ac-1l (fxshl (wgt/pcb-d (env-pcb env)) 8)) cbh) stk) stk))
            (fc (make-flexctx env (pk2 (fx+ x xs) y) (pk2 g2 ai-p) (pk2 (if nw-ex? (fx- -1 cbh) defh) cw) amw)))
       (flex-place-next fc (if rtl (reverse its) its) (if rtl (reverse ws0) ws0) nil (fx+ x xs) (if nw-ex? y (fx+ y defh)) 0 acc1 stk1 nil)))
   ;; Dispatch next wrapped flex line or out-of-flow flex children.
@@ -928,13 +954,11 @@
              (st1 (if (null rem) st (ws/sp st "mline" 1)))
              (stk1 (if (null rem) stk (cons (KOof (make-flowctx env st1 (pk2 x cw)) rem (ws/drop-i prefs k) 0 0 0) stk))))
         (flex-line-start env (wgt/take-node-sty its k nil) (ws/take-i prefs k nil) st1 x y cw acc stk1))))
-  ;; O(N) / O(N log N) OOF split with lossless CSS `order` + DOM tie-breaking paint-order tagging for Flex & Grid.
-  (def- tag-dord-seq ((its (list (pair lh/LegacyNode ws/Sty))) (j i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty)) (if (null its) (reverse acc) (let ((it (car its))) (tag-dord-seq (cdr its) (fx+ j 1) (cons (cons (car it) (ws/sp (cdr it) " _dord" j)) acc)))))
   ;; Assign DOM order tags and separate out-of-flow children from in-flow flex/grid items.
   (def- prep-oof ((env Env) (acc Acc) (raw (list (pair lh/LegacyNode ws/Sty))) (grid? bool)) -> (pair (pair Env Acc) (pair (list (pair lh/LegacyNode ws/Sty)) (list (pair lh/LegacyNode ws/Sty))))
     (let* ((sp (wgt/split-oof raw nil nil)) (ord (wgt/flex-sort-eff-order raw)))
       (if (and (null (cdr sp)) (not (and grid? (not (eq ord raw))))) (cons (cons env acc) sp)
-        (let* ((fseq (acc-abs-seq acc)) (sp2 (wgt/split-oof (tag-dord-seq ord 0 nil) nil nil)))
+        (let* ((fseq (acc-abs-seq acc)) (sp2 (wgt/split-oof (wp/tag-dord-seq ord 0 nil) nil nil)))
           (cons (cons (env-with-pfo env (env-cbh env) (env-pcb env) (env-fcb env) (env-esc env) (cons (fxand fseq 2097151) (env-ord env)))
                       (acc-with-def acc (acc-def-abs acc) (fx+ fseq 1))) sp2)))))
   (def- oof-next ((fc FlowCtx) (flex? bool) (its (list (pair lh/LegacyNode ws/Sty))) (y i64) (sy i64) (acc Acc) (stk (list LayCont))) -> LayAction
@@ -974,7 +998,7 @@
                (row-hs (if (and single? (fx= (len row-hs1) 1) (fx< (ws/vi row-hs1 0) 0) (fx< gar 0) (fx>= cbh 0)) (vec (fx+ (fxshl cbh 3) mode)) row-hs1))
                (srowh (wgt/grid-srowh st cbh vw vh single?)) (srow0 (if (fx> (len row-hs) 0) (ws/vi row-hs 0) srowh))
                (has-r? (and (fx>= srow0 0) (fx= (fxand srow0 4) 4))) (expl-cols (if (not (null tracks)) col-ws (vec)))
-               (pcb0 (env-pcb fenv)) (tr? (has-tr? st)) (gcb? (and (or (fx> (ws/sg0 st "pos") 0) tr?) (or has-r? (fx> (len expl-cols) 0))))
+               (pcb0 (env-pcb fenv)) (tr? (wp/has-tr? st)) (gcb? (and (or (fx> (ws/sg0 st "pos") 0) tr?) (or has-r? (fx> (len expl-cols) 0))))
                (pcb1 (if gcb? (grid-pcb1 st pcb0 srow0 has-r? gap expl-cols) pcb0))
                (genv (env-with-pfo fenv (if (fx>= srow0 0) (fxshr srow0 3) -1) pcb1 (if (and gcb? tr?) pcb1 (env-fcb fenv)) (env-esc fenv) (env-ord fenv)))
                (stk1 (if (null oofs) stk (cons (KOof (make-flowctx genv st (pk2 ix cw)) oofs nil iy 0 0) stk)))
@@ -1004,7 +1028,7 @@
              (if (or skip? fast?)
                (let* ((ih (if fast? (fx+ (res-bh st0 (wgt/grid-span-w (gridctx-col-ws gc) c1 sp gap) 0 cbh) (fx+ (pos-m st0 "mt") (pos-m st0 "mb"))) 0))
                       (rh1 (if (and fast? (fx= ph 0)) (wgt/grid-upd-rh rhs dflt rh rgap r1 rsp ih) rh))
-                      (sps1 (if (and fast? (fx= ph 1)) (cons (pack-sp r1 rsp ih) sps) sps)))
+                      (sps1 (if (and fast? (fx= ph 1)) (cons (wp/pack-sp r1 rsp ih) sps) sps)))
                  (grid-next gc (cdr its) (cdr pls) rh1 rys sps1 ris lr ly phk acc stk))
                (let* ((spw (wgt/grid-span-w (gridctx-col-ws gc) c1 sp gap))
                       (adv? (and (fx= ph 3) (fx> r1 lr))) (nly (if adv? (wgt/grid-y-step rhs dflt rh rgap lr r1 ly) ly)) (nlr (if adv? r1 lr))
@@ -1014,13 +1038,13 @@
                       (srh (if (fx< ph 2) -1 (wgt/grid-span-srh rhs dflt rys r1 rsp rgap m0 (fx= ph 2))))
                       (st1 (wgt/grid-item-stretch st0 srh jstr?))
                       (st (cond ((fx< ph 2) (ws/sp st1 "cdepth" (fxor (ws/sg0 st1 "cdepth") 16)))
-                                ((and trk-g? (tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1)) (t st1))))
+                                ((and trk-g? (wp/tr-defer? (lh/legacynode-tag (car it)) st1)) (ws/sp st1 " _dtr" 1)) (t st1))))
                  (LBlock (gridctx-env gc) (car it) st (pk2 cx spw) (fx+ ry (pos-m st "mt")) (if (fx< ph 2) (acc-set-zc (empty-acc) (acc-zc acc)) acc)
                          (cons (KGrid gc (make-gridstate its pls rh rys sps ris) (pk2 nlr (fxor ph (if trk-g? 8 (if (fx= ph 3) 32 0)))) (pk2 nly ry) acc) stk)))))))))
   ;; Table container helpers (descends through `thead`/`tbody`/`tfoot`, auto-column sizing with `colspan`/`rowspan` 1..32).
   (def- table-rows-rev ((env Env) (its (list (pair lh/LegacyNode ws/Sty))) (stk (list (list (pair lh/LegacyNode ws/Sty)))) (acc (list (pair lh/LegacyNode ws/Sty))) (zc ws/StyleMemo)) -> (pair (list (pair lh/LegacyNode ws/Sty)) ws/StyleMemo)
     (if (null its) (if (null stk) (cons acc zc) (table-rows-rev env (car stk) (cdr stk) acc zc))
-      (let* ((it (car its)) (tg (lh/legacynode-tag (car it))) (sec? (ws/tag-in? "|thead|tbody|tfoot|" tg)) (cp (if sec? (child-items-go env (lh/legacynode-children (car it)) (cdr it) (map) nil 0 nil 0 zc) (cons (cdr its) zc))))
+      (let* ((it (car its)) (tg (lh/legacynode-tag (car it))) (sec? (ws/tg-in3? tg 0 0 5184)) (cp (if sec? (child-items-go env (lh/legacynode-children (car it)) (cdr it) (map) nil 0 nil 0 zc) (cons (cdr its) zc))))
         (table-rows-rev env (car cp) (if sec? (cons (cdr its) stk) stk) (if (lim/lim-se? tg "tr") (cons it acc) acc) (cdr cp)))))
   ;; Collect styled `<td>`/`<th>` cell lists for each HTML `<tr>` row, threading per-document `StyleMemo`.
   (def- cells-of ((env Env) (rows (list (pair lh/LegacyNode ws/Sty))) (acc (list (list (pair lh/LegacyNode ws/Sty)))) (zc ws/StyleMemo)) -> (pair (list (list (pair lh/LegacyNode ws/Sty))) ws/StyleMemo)
@@ -1048,30 +1072,17 @@
   (def- root-body-styles ((env Env) (root lh/LegacyNode) (dark bool)) -> (? (pair ws/Sty ws/Sty))
     (let ((html (ws/find-child (lh/legacynode-children root) "html")) (z0 (ws/stylememo-off (ws/empty-stylememo (map)))))
       (if (null html) nil (let* ((hp (elem-style env html (ws/root-style dark) (key-of env html) z0)) (hs (car hp)) (body (ws/find-child (lh/legacynode-children html) "body"))) (cons hs (if (null body) hs (car (elem-style env body hs (key-of env body) (cdr hp)))))))))
-  ;; One unpremultiplied Porter-Duff src-over channel of `c` (`wa`) over `b` (`wb`) at bit shift `sh`.
-  (def- pd-ch ((c i64) (b i64) (sh i64) (wa i64) (wb i64) (den i64)) -> i64
-    (fxshl (lim/lim-fxd (fx+ (fx+ (fx* (fxand (fxshr c sh) 255) wa) (fx* (fxand (fxshr b sh) 255) wb)) (fxshr den 1)) den) sh))
-  ;; Effective RGBA for `st`: exact Porter-Duff src-over compositing of gradient stop-0 over `bg` when ` __v15_grad` is present.
-  (def- bg-or-grad ((st ws/Sty)) -> i64
-    (let* ((b (ws/sg0 st "bg")) (gs (ws/svar st " __v15_grad")))
-      (if (fx= (len gs) 0) b
-        (let ((g (w15/v15-parse-gradient gs)))
-          (if (null g) b
-            (let* ((c (w15/cssgradstop-rgba (w15/at-gs (w15/cssgradient-stops g) 0))) (a (fxand c 255)) (ba (fxand b 255)))
-              (cond ((or (fx= a 255) (fx= ba 0)) c) ((fx= a 0) b)
-                    (t (let* ((wa (fx* a 255)) (wb (fx* ba (fx- 255 a))) (den (fx+ wa wb)))
-                         (fxor (pd-ch c b 24 wa wb den) (fxor (pd-ch c b 16 wa wb den) (fxor (pd-ch c b 8 wa wb den) (w15/v15-div255-exact den)))))))))))))
   (def- canvas-bg ((env Env) (root lh/LegacyNode)) -> i64
     (let ((pr (root-body-styles env root (env-dark env))))
-      (if (null pr) (ws/c-bg (env-dark env)) (let ((bb (bg-or-grad (cdr pr))) (hb (bg-or-grad (car pr)))) (cond ((fx> (fxand bb 255) 0) (ws/opaque bb)) ((fx> (fxand hb 255) 0) (ws/opaque hb)) (t (ws/c-bg (env-dark env))))))))
+      (if (null pr) (ws/c-bg (env-dark env)) (let ((bb (wp/bg-or-grad (cdr pr))) (hb (wp/bg-or-grad (car pr)))) (cond ((fx> (fxand bb 255) 0) (ws/opaque bb)) ((fx> (fxand hb 255) 0) (ws/opaque hb)) (t (ws/c-bg (env-dark env))))))))
   (def- author-light? ((env Env) (root lh/LegacyNode)) -> bool
-    (let ((pr (root-body-styles env root t))) (and (not (null pr)) (fx= (fxand (bg-or-grad (cdr pr)) 255) 0) (fx= (fxand (bg-or-grad (car pr)) 255) 0) (not (fx= (ws/sty-fg (cdr pr)) (ws/c-text t))))))
+    (let ((pr (root-body-styles env root t))) (and (not (null pr)) (fx= (fxand (wp/bg-or-grad (cdr pr)) 255) 0) (fx= (fxand (wp/bg-or-grad (car pr)) 255) 0) (not (fx= (ws/sty-fg (cdr pr)) (ws/c-text t))))))
   ;; O(n) check whether raw HTML contains any `<script` tag or inline onclick/oninput/onchange/onkeydown attribute.
   (def web-has-scripts? ((html str)) -> bool (w13/v13-has-scripts? html))
   ;; Construct root layout `Env` for `dctx` and theme flag `dk` with initial containing block `pcb0`.
   (def- mk-root-env ((dctx DocCtx) (dk bool) (pcb0 wgt/Pcb)) -> Env (make-env dctx dk -1 pcb0 pcb0 nil nil nil 72089534464 -1 "" -1))
   ;; Shared cascade + layout entrypoint for both JS-free rendering and full web_engine JS builds.
-  (def web-layout-parsed ((base-url str) (raw str) (ldoc lh/LegacyDoc) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- layout-parsed-go ((base-url str) (raw str) (ldoc lh/LegacyDoc) (ext-css str) (imgs (map str pt/BitmapAsset))
                           (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
                           (fonts wp/PaintFonts) (lims lim/BrowserLimits) (prev (? WebPage))
                           (dom-keys (map i64 str)) (need-js bool) (over (map str str)) (clk (map str i64))
@@ -1081,12 +1092,12 @@
            (css-raw (cond ((fx= (len ext-css) 0) inl-css) ((fx= (len inl-css) 0) ext-css) (t (cat (cat ext-css "\n") inl-css))))
            (css-all (if (fx= (len css-raw) 0) "" (w12/css-eval-media-sheets css-raw vw vh dark)))
            (sh-pr (if (fx= (len css-all) 0) (cons (css/make-csssheet nil nil (map)) (map)) (css/css-parse-stylesheet-forgiving-m css-all vw dark lims (map))))
-           (sheet (car sh-pr)) (zm1 (cdr sh-pr)) (has-rs (not (null (css/csssheet-rules sheet)))) (buckets (if has-rs (ws/bucketize-rules (css/csssheet-rules sheet)) (ws/empty-rulebuckets)))
+           (sheet (car sh-pr)) (zm1 (cdr sh-pr)) (has-rs (not (null (css/csssheet-rules sheet)))) (buckets (if has-rs (ws/bucketize-rules-doc (css/csssheet-rules sheet) hdoc lims) (ws/empty-rulebuckets)))
            (pol (u/make-urlpolicy t nil nil 524288)) (base (match (u/sec-url-parse (ws/trim base-url) pol) ((res/Ok su) su) ((res/Err _) nil)))
            (base-canon (if (null base) "" (u/safeurl-canonical base))) (base-orig (if (null base) "" (wp/extract-base-origin base-canon)))
            (base-nofrag (if (null base) "" (wp/extract-base-nofrag base-canon)))
-           (sov-pr (if has-ov (ws/style-index-m over (map-keys over) (map) zm1) (cons (map) zm1))) (sov (car sov-pr)) (zm2 (cdr sov-pr))
-           (imgs0 (if (null prev) imgs (wp/merge-imgs imgs (webpage-img-cache prev) (map-keys (webpage-img-cache prev)))))
+           (sov-pr (if has-ov (ws/style-index-m over (lim/lim-mkeys-s over) (map) zm1) (cons (map) zm1))) (sov (car sov-pr)) (zm2 (cdr sov-pr))
+           (imgs0 (if (null prev) imgs (wp/merge-imgs imgs (webpage-img-cache prev) (lim/lim-mkeys (webpage-img-cache prev)))))
            (imgs1 (wp/predecode-inline-imgs root hdoc lims imgs0))
            (br (w13/v13-collect-pseudo-rules css-all "before")) (ar (w13/v13-collect-pseudo-rules css-all "after"))
            (dctx (make-docctx fonts base base-orig base-nofrag pol hdoc buckets dom-keys over sov clk
@@ -1096,14 +1107,17 @@
            (env (if (and dark (author-light? env0 root)) (mk-root-env dctx nil pcb0) env0))
            (bg (canvas-bg env root)) (rs (ws/root-style (env-dark env)))
            (cp0 (child-items-acc env (lh/legacynode-children root) rs (acc-set-zc (empty-acc) (ws/empty-stylememo zm2)))) (lf (lay-loop (LFlow (make-flowctx env rs (pk2 0 vw)) (car cp0) 0 (cdr cp0) 16384 nil) 0 0 0))
-           (acc (car lf)) (title0 (ws/trim (lh/legacydoc-title ldoc))) (bsv (apply vec (reverse (acc-boxes acc))))
-           (sp (w13/v13-sort-layers-split (reverse (acc-abs-layers acc)) 4096)) (alv (apply vec (car sp))) (ovfv (apply vec (cdr sp))) (allv (w13/v13-all-layers alv ovfv))
+           (acc (car lf)) (title0 (ws/trim (lh/legacydoc-title ldoc))) (bsv (lim/lim-rev->vec (acc-boxes acc)))
+           (sp (w13/v13-sort-layers-split (reverse (acc-abs-layers acc)) 4096)) (alv (lim/lim-list->vec (car sp))) (ovfv (lim/lim-list->vec (cdr sp))) (allv (w13/v13-all-layers alv ovfv))
            (ax (w13/v13-build-abs-index-for allv (len bsv) (if (null (acc-clips acc)) (map) (w12/v12-clip-lids (acc-clips acc) (map))) t)))
       (make-webpage base-url (if (fx= (len title0) 0) base-url title0) bg (ws/imax vh (fx+ (ws/imax (acc-maxy acc) (cdr lf)) 8)) vw vh
                         bsv ran skipped ignored logs pstate raw
-                        (apply vec (reverse (acc-imgs acc))) (apply vec (reverse (acc-ctls acc))) imgs1
-                        (apply vec (sort-stks-go (reverse (acc-stickies acc)) nil)) (wp/sort-fixed-by-z (reverse (acc-fixeds acc)))
+                        (lim/lim-rev->vec (acc-imgs acc)) (lim/lim-rev->vec (acc-ctls acc)) imgs1
+                        (lim/lim-list->vec (sort-stks-go (reverse (acc-stickies acc)) nil)) (wp/sort-fixed-by-z (reverse (acc-fixeds acc)))
                         (w12/sort-paint-clips (reverse (acc-clips acc))) pgen alv ovfv allv (car ax) (cdr ax))))
+  ;; Shared cascade + layout entrypoint for both JS-free rendering and full web_engine JS builds.
+  (def web-layout-parsed ((base-url str) (raw str) (ldoc lh/LegacyDoc) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool) (fonts wp/PaintFonts) (lims lim/BrowserLimits) (prev (? WebPage)) (dom-keys (map i64 str)) (need-js bool) (over (map str str)) (clk (map str i64)) (ran i64) (skipped i64) (ignored i64) (logs (list str)) (pstate (map str str)) (pgen i64)) -> WebPage
+    (layout-parsed-go base-url raw ldoc ext-css imgs form-vals focus-ctl vw0 vh dark fonts lims prev dom-keys need-js over clk ran skipped ignored logs pstate pgen))
   ;; Render a web page with ZERO js_vm dependency, optionally applying pre-computed js-state, js-logs, scripts-ran, and js-click-keys.
   (def web-render-page-nojs ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
                              (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)
@@ -1111,9 +1125,9 @@
     (let* ((lims (lim/browser-clamp-limits limits)) (ldoc (lh/legacy-parse-html-forgiving raw-html lims)) (root (lh/legacydoc-root ldoc))
            (has-ext-js (or (fx> (len js-state) 0) (not (null js-click-keys)))) (has-oc? (wgt/has-onclick-sink? (lh/legacydoc-blocked-sinks ldoc)))
            (dom-keys (if has-ext-js (car (wgt/walk-dom-keys-nojs (lh/legacydoc-raw-doc ldoc) has-oc? (lh/legacynode-children root) (map) 0)) (map)))
-           (over (if (null prev) js-state (w12/merge-ui-keys-v12 (w12/merge-ui-keys-v12 js-state (webpage-js-state prev) (map-keys (webpage-js-state prev))) js-state (map-keys js-state))))
-           (pstate (ws/ps (wgt/merge-state-map over over (map-keys over) js-click-keys) "t:dark" (if dark "1" "0"))))
-      (web-layout-parsed base-url raw-html ldoc ext-css imgs form-vals focus-ctl vw0 vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims prev dom-keys has-ext-js over
+           (over (if (null prev) js-state (w12/merge-ui-keys-v12 (w12/merge-ui-keys-v12 js-state (webpage-js-state prev) (lim/lim-mkeys (webpage-js-state prev))) js-state (lim/lim-mkeys js-state))))
+           (pstate (ws/ps (wgt/merge-state-map over over (lim/lim-mkeys over) js-click-keys) "t:dark" (if dark "1" "0"))))
+      (layout-parsed-go base-url raw-html ldoc ext-css imgs form-vals focus-ctl vw0 vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims prev dom-keys has-ext-js over
                          (wgt/keys-to-clk js-click-keys (map)) scripts-ran 0 (wgt/count-ignored (lh/legacynode-children root) 0) js-logs pstate pgen)))
   ;; True when (x, y) lies inside box b (honoring exact Q16 circular border-radius SDF on rounded surfaces).
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool
@@ -1125,8 +1139,12 @@
   (def- interactive? ((b WebBox)) -> bool (or (fx> (len (webbox-href b)) 0) (fx> (len (webbox-dom-id b)) 0) (fx= (webbox-kind b) 3) (fx= (webbox-kind b) 4)))
   ;; Classify one `WebBox` at document point `(x, y)` for click or hover hit-testing.
   (def- hit-cand ((b WebBox) (i i64) (x i64) (y i64) (hov? bool)) -> i64
-    (if (or (fx< (webbox-opacity b) 51) (not (inside? b x y))) -1
-      (cond ((interactive? b) i) ((occludes-box? b x y) (if hov? i -2)) ((and hov? (let ((k (webbox-kind b))) (or (fx= k 1) (fx= k 2)))) i) (t -1))))
+    (cond
+      ((or (fx< (webbox-opacity b) 51) (not (inside? b x y))) -1)
+      ((interactive? b) i)
+      ((occludes-box? b x y) (if hov? i -2))
+      ((and hov? (let ((k (webbox-kind b))) (or (fx= k 1) (fx= k 2)))) i)
+      (t -1)))
   (def- hit-range ((pg WebPage) (scroll i64) (md i64) (k i64) (b0 i64) (b1 i64) (es (list i64)) (i i64) (x i64) (y i64) (hov? bool)) -> (pair i64 i64)
     (if (fx< i b0) (cons -1 0)
       (let* ((ao (webpage-abs-ao pg)) (fs (webpage-fixeds pg)) (nf (len fs))
@@ -1158,9 +1176,17 @@
               (t (let ((r (hit-range pg scroll 1 k (w13/abslayer-box-start a) (w13/abslayer-box-end a) (w13/abslayer-esc-depths a) (ws/imin (fx- (w13/abslayer-box-end a) 1) (fx- (len (webpage-boxes pg)) 1)) x y hov?)))
                    (if (fx= (car r) -1) (hit-abs pg scroll (fx- k 1) x y ph hov?) r)))))))
   (def- hit-tiers ((pg WebPage) (scroll i64) (x i64) (y i64) (step i64) (hov? bool)) -> (pair i64 i64)
-    (if (fx< step 0) (cons -1 0)
-      (let* ((nb (len (webpage-boxes pg))) (na (len (webpage-abs-all pg)))
-             (r (if (fx= step 1) (hit-range pg scroll 0 -1 0 nb nil (fx- nb 1) x y hov?) (if (fx> na 0) (hit-abs pg scroll (fx- na 1) x y (if (fx= step 0) 0 (fx- step 1)) hov?) (cons -1 0)))))
+    (if (fx< step 0)
+      (cons -1 0)
+      (let* ((nb (len (webpage-boxes pg)))
+             (na (len (webpage-abs-all pg)))
+             (r
+               (cond
+                 ((fx= step 1)
+                  (hit-range pg scroll 0 -1 0 nb nil (fx- nb 1) x y hov?))
+                 ((fx> na 0)
+                  (hit-abs pg scroll (fx- na 1) x y (if (fx= step 0) 0 (fx- step 1)) hov?))
+                 (t (cons -1 0)))))
         (if (fx= (car r) -1) (hit-tiers pg scroll x y (fx- step 1) hov?) r))))
   (def- hit-vp-pair ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (hov? bool)) -> (pair i64 i64)
     (let ((r (hit-tiers pg scroll-y x-px y-px 3 hov?))) (if (fx>= (car r) 0) r (cons -1 0))))
@@ -1172,7 +1198,7 @@
   (def- collect-form-vals ((cs (vec WebControl)) (i i64) (n i64) (fid i64) (fvals (map str str)) (acc (map str str))) -> (map str str)
     (if (fx>= i n) acc (let ((c (at-ct cs i))) (collect-form-vals cs (fx+ i 1) n fid fvals (if (and (fx= (webcontrol-form-id c) fid) (fx> (len (webcontrol-name c)) 0) (not (lim/lim-se? (webcontrol-kind c) "password"))) (ws/ps acc (webcontrol-name c) (if (lim/lim-se? (webcontrol-kind c) "select") (webcontrol-value c) (ws/gs-or fvals (webcontrol-id c) (webcontrol-value c)))) acc)))))
   ;; Re-render `pg` without JS after form input or click state updates.
-  (def- re-render-nojs ((pg WebPage) (ext-css str) (imgs (map str pt/BitmapAsset)) (fvals (map str str)) (focus-ctl str) (st (map str str)) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage (web-render-page-nojs (webpage-url pg) (webpage-raw-html pg) ext-css imgs fvals focus-ctl (webpage-vw pg) (webpage-vh pg) (fx= (webpage-bg-dark-flag pg) 1) f0 a0 f1 a1 f2 a2 limits pg st (webpage-console-logs pg) (webpage-scripts-ran pg) (wgt/state-click-keys (map-keys st) nil) (webpage-parse-gen pg)))
+  (def- re-render-nojs ((pg WebPage) (ext-css str) (imgs (map str pt/BitmapAsset)) (fvals (map str str)) (focus-ctl str) (st (map str str)) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage (web-render-page-nojs (webpage-url pg) (webpage-raw-html pg) ext-css imgs fvals focus-ctl (webpage-vw pg) (webpage-vh pg) (fx= (webpage-bg-dark-flag pg) 1) f0 a0 f1 a1 f2 a2 limits pg st (webpage-console-logs pg) (webpage-scripts-ran pg) (wgt/state-click-keys (lim/lim-mkeys st) nil) (webpage-parse-gen pg)))
   ;; Compute click transition `(nav-url, hit-id, toggle-val, changed?, needs-js?)` for box `i`.
   (def web-click-box-step ((pg WebPage) (i i64)) -> (tuple str str str bool bool)
     (let ((bs (webpage-boxes pg)))
@@ -1218,7 +1244,7 @@
           (if (null ctl) noop
             (let* ((kd (webcontrol-kind ctl)) (kk (ws/tab-i "|radio=1|checkbox=2|textarea=3|input=4|password=5|" kd 0)) (rad? (fx= kk 1)) (pwd? (fx= kk 5))
                    (vk (w13/v13-pwd-val-key focus-ctl kd)) (cur (ws/gs-or form-vals vk (webcontrol-value ctl))) (tog? (and (or (fx= kk 2) rad?) (w14/v14-toggle-key? key)))
-                   (nv (cond (tog? (cond (rad? "1") ((ws/tag-in? "|1|true|on|" cur) "0") (t "1")))
+                   (nv (cond (tog? (cond (rad? "1") ((wp/on-val? cur) "0") (t "1")))
                              ((or (fx< kk 3) (and (not (fx= kk 3)) (fx= tk 3))) cur)
                              (t (w13/v13-textarea-apply-key cur key 8192))))
                    (chg? (or tog? (not (lim/lim-se? nv cur)))) (fv1 (cond ((and tog? rad?) (upd-radio cs n form-vals ctl focus-ctl)) (chg? (ws/ps form-vals vk nv)) (t form-vals))))
@@ -1245,23 +1271,17 @@
   (def web-click-info-json ((pg WebPage) (x-px i64) (y-px i64)) -> str (web-click-info-json-vp pg x-px y-px 0))
   ;; Case-insensitive substring search across visible WebPage text boxes (delegates to V12 Find-in-Page).
   (def web-find-text-json ((pg WebPage) (query str)) -> str (if (fx> (len (ws/trim query)) 256) "{\"ok\":false,\"count\":0,\"matches\":[]}" (web-find-in-page-v12-json pg query)))
-  ;; Format V12 Find-in-Page JSON response from `(q0, cnt, trunc, sb)`.
-  (def- find-done ((q0 str) (cnt i64) (trunc bool) (sb !strbuf)) -> str
-    (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"query\":\"" (wm/web-json-escape q0)) "\",\"count\":") (lim/lim-i64->str cnt)) ",\"truncated\":") (if trunc "true" "false")) ",\"matches\":[") (strbuf-to-str sb)) "]}"))
   ;; Concrete bounded V12 Find-in-Page scanner over `WebBox` vector (zero closures, clip & fixed-overlay aware).
   (def- find-boxes-go ((pg WebPage) (i i64) (n i64) (q0 str) (qlo str) (cnt i64) (sb !strbuf)) -> str
-    (cond ((fx>= i n) (find-done q0 cnt nil sb))
-          ((or (fx>= i 8192) (not (fx= (vs/sec-find-budget-ok (len qlo) cnt i) 1))) (find-done q0 cnt t sb))
+    (cond ((fx>= i n) (wp/find-done q0 cnt nil sb))
+          ((or (fx>= i 8192) (not (fx= (vs/sec-find-budget-ok (len qlo) cnt i) 1))) (wp/find-done q0 cnt t sb))
           (t (let* ((b (at-box (webpage-boxes pg) i)) (txt (webbox-text b)) (bx (webbox-x b)) (by (webbox-y b)) (bw (webbox-w b)) (bh (webbox-h b)))
                (cond ((or (fx= (len txt) 0) (fx<= (webbox-opacity b) 0) (not (w12/clip-rect-visible? (webpage-clips pg) i bx by bw bh)) (fx< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
                       (find-boxes-go pg (fx+ i 1) n q0 qlo cnt sb))
-                     ((fx>= cnt (w12/FIND-MAX-MATCHES)) (find-done q0 cnt t sb))
+                     ((fx>= cnt (w12/FIND-MAX-MATCHES)) (wp/find-done q0 cnt t sb))
                      (t (let* ((fs (webpage-fixeds pg)) (nf (len fs)) (snip (if (fx> (len txt) 120) (sub txt 0 (_cu/g-clip-at txt 120)) txt))
-                               (py (if (fx= nf 0) by (wp/fixed-box-y fs i by 0 nf))) (fxd? (and (fx> nf 0) (wp/in-fixed? fs 0 nf i)))
-                               ((s0 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
-                               ((s1 !strbuf) (wp/pjki (wp/pjki (wp/pjki (wp/pjki (wp/pjki s0 "{\"idx\":" cnt) ",\"x\":" bx) ",\"y\":" py) ",\"w\":" bw) ",\"h\":" bh))
-                               ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 (if fxd? ",\"fixed\":true,\"snippet\":\"" ",\"fixed\":false,\"snippet\":\"")) (cat (wm/web-json-escape snip) "\"}"))))
-                          (find-boxes-go pg (fx+ i 1) n q0 qlo (fx+ cnt 1) s2))))))))
+                               (py (if (fx= nf 0) by (wp/fixed-box-y fs i by 0 nf))) (fxd? (and (fx> nf 0) (wp/in-fixed? fs 0 nf i))))
+                          (find-boxes-go pg (fx+ i 1) n q0 qlo (fx+ cnt 1) (wp/find-match-push! sb cnt bx py bw bh fxd? snip)))))))))
   ;; Bounded V12 Live Find-in-Page across visible WebPage text boxes (lazy fixed Y projection, `fixed` flag, clip-aware).
   (def web-find-in-page-v12-json ((pg WebPage) (query str)) -> str
     (let* ((q0 (ws/trim query)) (ql (len q0)))
@@ -1270,7 +1290,7 @@
         (find-boxes-go pg 0 (len (webpage-boxes pg)) q0 (bytes-ascii-downcase q0) 0 (strbuf-new 256)))))
   ;; Filter `webpage-controls` to those visible through enclosing `PaintClip` regions with opacity > 0 (O(C) via cached `webcontrol-box-idx`).
   (def- vis-ctls-go ((cs (vec WebControl)) (i i64) (n i64) (bs (vec WebBox)) (clips (vec w12/PaintClip)) (acc (list WebControl))) -> (vec WebControl)
-    (if (fx>= i n) (apply vec (reverse acc))
+    (if (fx>= i n) (lim/lim-rev->vec acc)
       (let* ((ct (at-ct cs i)) (cx (webcontrol-x ct)) (cy (webcontrol-y ct)) (cw (webcontrol-w ct)) (ch (webcontrol-h ct)) (bi (webcontrol-box-idx ct))
              (vis (or (fx< bi 0) (fx>= bi (len bs)) (and (fx> (webbox-opacity (at-box bs bi)) 0) (w12/clip-rect-visible? clips bi cx cy cw ch) (w12/clip-rect-visible? clips bi (fx+ cx (lim/lim-fxd cw 2)) (fx+ cy (lim/lim-fxd ch 2)) 1 1)))))
         (vis-ctls-go cs (fx+ i 1) n bs clips (if vis (cons ct acc) acc)))))
@@ -1283,7 +1303,7 @@
                  (if (and (fx= kk 4) (fx< ci 0)) (wp/focus-empty-json nil "none" n)
                    (let* ((idx (cond ((fx= kk 2) (if (or (fx< ci 0) (fx>= (fx+ ci 1) n)) 0 (fx+ ci 1))) ((fx= kk 3) (if (fx<= ci 0) (fx- n 1) (fx- ci 1))) ((fx= kk 4) ci) (t (if (fx< ci 0) 0 ci))))
                           (c (at-ct cs idx)) (kd (webcontrol-kind c))
-                          (act (cond ((or (fx= kk 2) (fx= kk 3)) "focus") ((fx= kk 4) (cond ((ws/tag-in? "|checkbox|radio|summary|select|" kd) "toggle") ((lim/lim-se? kd "textarea") "newline") (t "submit"))) (t (if (fx< ci 0) "focus" "noop")))))
+                          (act (cond ((or (fx= kk 2) (fx= kk 3)) "focus") ((fx= kk 4) (cond ((lim/tbl-has? ";checkbox;radio;summary;select;" kd) "toggle") ((lim/lim-se? kd "textarea") "newline") (t "submit"))) (t (if (fx< ci 0) "focus" "noop")))))
                      (wp/format-focus-ctl-json act (webcontrol-id c) kd (webcontrol-name c) (webcontrol-value c) (webcontrol-x c) (webcontrol-y c) (webcontrol-w c) (webcontrol-h c) idx n))))))))
   ;; Dark-theme flag remembered in the page state.
   (def webpage-bg-dark-flag ((pg WebPage)) -> i64 (if (lim/lim-se? (ws/gs-or (webpage-js-state pg) "t:dark" "0") "1") 1 0))
@@ -1304,20 +1324,17 @@
             (warm-fonts (wp/warm-slot f slot (fpx (webbox-font-px b) q) txt) pg scroll (fx+ i 1) q s01))))))
   ;; Warm PaintFonts atlases for every visible box of `pg` in CSS rows `[s0, s1)` at Q4 DPR `q` and scroll `scroll` (0 alloc when already covered).
   (def web-warm-fonts ((f wp/PaintFonts) (pg WebPage) (scroll i64) (q i64) (s0 i64) (s1 i64)) -> wp/PaintFonts (warm-fonts f pg scroll 0 q (pk2 s0 s1)))
-  ;; Paint one WebBox via `web_paint_v11`, enforcing V15 FX/raster/shadow budget downgrade `fx-drop?`.
+  ;; Paint one WebBox via `web_paint_v11/paint-box-pk!`, enforcing V15 FX/raster/shadow budget downgrade `fx-drop?`.
   (def- paint-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f wp/PaintFonts) (b WebBox) (clip r/ClipRect) (fx-drop? bool)) -> !u8-vec
-    (let* ((k (webbox-kind b)) (bx (webbox-x b)) (by (webbox-y b)) (bw (webbox-w b)) (bh (webbox-h b))
-           (x0 (sq bx q)) (y0 (sq (fx- by scroll) q)) (x1 (ws/imax (fx+ x0 1) (sq (fx+ bx bw) q))) (y1 (ws/imax (fx+ y0 1) (sq (fx- (fx+ by bh) scroll) q)))
-           (s (ws/imax 1 (lim/lim-fxd q 16))) (px (fpx (webbox-font-px b) q)) (bdr (webbox-bdr-rgba b)) (foc (fx= bdr 627297279)) (op (webbox-opacity b)))
-      (if (and (fx= k 4) (fx>= (fx- y1 y0) (fx* px 3)))
-        (wp/paint-textarea-box! buf w h s f (webbox-font-slot b) px x0 y0 x1 y1 (sq (webbox-rad-px b) q) (webbox-bg-rgba b) bdr (webbox-bdr-px b) (webbox-fg-rgba b) (webbox-text b) foc t op clip)
-        (let* ((txt? (or (fx= k 1) (fx= k 2))) (sh-arg (cond ((or (fx= k 9) (fx= k 10)) fx-drop?) (txt? nil) (t (webbox-shadow b))))
-               ((b1 !u8-vec) (wp/paint-box-fields! buf w h q scroll f k bx by bw bh (webbox-bg-rgba b) (webbox-fg-rgba b) bdr (webbox-bdr-px b) (webbox-rad-px b) (webbox-font-slot b) (webbox-font-px b) (webbox-text b) (if txt? nil (webbox-underline b)) sh-arg op clip))
-               (deco (if txt? (cond ((webbox-shadow b) 2) ((webbox-underline b) 1) (t 0)) 0)))
-          (cond ((fx> deco 0) (wp/paint-text-decoration-clip! b1 w h x0 y0 (fx- x1 x0) (fx- y1 y0) px deco (webbox-fg-rgba b) clip))
-                ((and foc (or (fx= k 3) (fx= k 4))) (wp/paint-focus-ring-clip! b1 w h x0 y0 x1 y1 s 627297279 clip)) (t b1))))))
+    (let ((whq (fxor (ws/clampi w 0 16383) (fxor (fxshl (ws/clampi h 0 16383) 14) (fxshl (ws/clampi q 0 255) 28))))
+          (bm (fxor 562949953421312 (fxor (fxand (webbox-kind b) 15) (fxor (fxshl (fxand (webbox-font-slot b) 7) 4)
+                (fxor (fxshl (ws/clampi (webbox-opacity b) 0 255) 7) (fxor (if (webbox-underline b) 32768 0)
+                  (fxor (if (webbox-shadow b) 65536 0) (fxor (if fx-drop? 131072 0) (fxor (fxshl (ws/clampi (webbox-bdr-px b) 0 1023) 18)
+                    (fxor (fxshl (ws/clampi (webbox-rad-px b) 0 1023) 28) (fxshl (ws/clampi (fx+ (webbox-font-px b) 1) 0 2047) 38))))))))))))
+      (wp/paint-box-pk! buf whq scroll f (webbox-x b) (webbox-y b) (webbox-w b) (webbox-h b) (webbox-bg-rgba b) (webbox-fg-rgba b) (webbox-bdr-rgba b) bm (webbox-text b) clip)))
   (def- paint-img-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ims (vec WebImgBox)) (b WebBox) (clip r/ClipRect)) -> !u8-vec
-    (let ((idx (webbox-font-slot b))) (if (or (fx< idx 0) (fx>= idx (len ims))) buf (let ((im (at-img ims idx))) (wp/paint-img-styled! buf w h q scroll (webimgbox-x im) (webimgbox-y im) (webimgbox-w im) (webimgbox-h im) (webimgbox-bm im) (webbox-opacity b) (webbox-rad-px b) clip)))))
+    (let ((idx (webbox-font-slot b))) (if (or (fx< idx 0) (fx>= idx (len ims))) buf (let* ((im (at-img ims idx)) (ix (webimgbox-x im)) (iy (webimgbox-y im)) (x0 (sq ix q)) (y0 (sq (fx- iy scroll) q)))
+      (wm/web-blit-image-styled! buf w h x0 y0 (ws/imax 1 (fx- (sq (fx+ ix (webimgbox-w im)) q) x0)) (ws/imax 1 (fx- (sq (fx- (fx+ iy (webimgbox-h im)) scroll) q) y0)) (webimgbox-bm im) (webbox-opacity b) (sq (webbox-rad-px b) q) clip)))))
   ;; Unified O(N + L) box painter (`self-k < 0`: normal flow; `self-k >= 0`: AbsLayer `self-k` via pre-bucketed `nxt`), using O(D) `bclip`/`cpar` chains.
   (def- paint-layer-range! ((buf !u8-vec) (pc PaintCtx) (pd PaintDim) (self-k i64) (i i64) (b1 i64)) -> !u8-vec
     (let* ((pg (paintctx-pg pc)) (bs (webpage-boxes pg)) (nxt (paintctx-nxt pc)) (bkt? (fx> (len nxt) 0)))
@@ -1342,12 +1359,6 @@
                                                    (if ai? ab0 -1) (if ai? ab1 0) (if ai? les nil) q se clip)))))
                   (paint-layer-range! (if (fx= (webbox-kind b) 7) (paint-img-box! buf w h q se (webpage-imgs pg) b bc) (paint-box! buf w h q se (paintctx-f pc) b bc (fx= (u8-vec-ref (paintdim-fxd pd) i) 1)))
                                       pc pd self-k ni b1)))))))))
-  ;; O(C) exact scrollbar owner dispatch using cached `webpage-abs-ap` (`lid -> last AbsLayer idx`), zero heuristics.
-  (def- any-sb? ((cs (vec w12/PaintClip)) (k i64) (nc i64)) -> bool (cond ((fx>= k nc) nil) ((w12/clip-needs-scrollbar? (w12/at-c cs k)) t) (t (any-sb? cs (fx+ k 1) nc))))
-  ;; Out-of-line `(get-or (map i64 (list i64)) k nil)` lookup for scrollbar ownership maps.
-  (def- sbm-g ((m (map i64 (list i64))) (k i64)) -> (list i64) (get-or m k nil))
-  ;; Map each owning `AbsLayer` index (or `-1` for normal flow) to its list of scrollbar-bearing clip indices.
-  (def- build-sb-map ((cs (vec w12/PaintClip)) (k i64) (lm (map i64 i64)) (mp (map i64 (list i64)))) -> (map i64 (list i64)) (if (fx< k 0) mp (let ((c (w12/at-c cs k))) (build-sb-map cs (fx- k 1) lm (if (not (w12/clip-needs-scrollbar? c)) mp (let* ((lid (w12/paintclip-owner-lid c)) (ow (if (fx< lid 0) -1 (wgt/gii lm lid -1)))) (put mp ow (cons k (sbm-g mp ow)))))))))
   ;; Paint all scrollbars in `ks` owned by `ab` (or normal flow when `ab` is `nil`).
   (def- paint-sb-list! ((buf !u8-vec) (pc PaintCtx) (pd PaintDim) (ab (? w13/AbsLayer)) (ks (list i64))) -> !u8-vec
     (if (null ks) buf
@@ -1364,7 +1375,7 @@
       (if (fx>= k (len al)) buf
         (let* ((a (w13/at-al al k)) (z (w13/abslayer-z a)))
           (if (or (and (fx= ph 0) (fx>= z 0)) (and (fx= ph 1) (fx> z 0))) buf
-            (let* ((in? (w13/v13-z-in-ph? z ph)) (ks (if (and in? (fx> (len (webpage-clips pg)) 0)) (sbm-g (paintctx-sbm pc) k) nil))
+            (let* ((in? (w13/v13-z-in-ph? z ph)) (ks (if (and in? (fx> (len (webpage-clips pg)) 0)) (wp/sbm-g (paintctx-sbm pc) k) nil))
                    (h0 (if in? (ws/iv-ref (paintctx-heads pc) (fx+ k 1)) -1))
                    ((b1u !u8-vec) (if (fx>= h0 0) (paint-layer-range! buf pc pd k h0 (w13/abslayer-box-end a)) buf))
                    ((b2u !u8-vec) (if (null ks) b1u (paint-sb-list! b1u pc pd a ks))))
@@ -1380,32 +1391,28 @@
             (let* ((fs (webpage-fixeds pg)) (nf (len fs)) (ss (webpage-stickies pg)) (q (u2a qsy)) (sy (u2b qsy)) (w (u2a wh)) (h (u2b wh))
                    (fi (if (fx= nf 0) -1 (wp/box-fixed-idx fs 0 nf i -1)))
                    (sc (if (fx>= fi 0) (wp/fixed-sy (wp/at-f fs fi)) (web-sticky-box-sy ss (len ss) i sy (webpage-content-h pg))))
-                   (bx0 (webbox-x bx)) (by0 (fx- (webbox-y bx) sc)) (bw0 (webbox-w bx)) (bh0 (webbox-h bx)))
-              (if (fx= k 9)
-                (let* ((x0 (ws/clampi (sq bx0 q) 0 w)) (y0 (ws/clampi (sq by0 q) 0 h)) (x1 (ws/clampi (sq (fx+ bx0 bw0) q) x0 w)) (y1 (ws/clampi (sq (fx+ by0 bh0) q) y0 h))
-                       (px (fx* (fx- x1 x0) (fx- y1 y0))) (r1 (w15/v15-budget-charge-raster bd px)) (r2 (w15/v15-budget-charge-fx (cdr r1) px)))
-                  (plan-fx-go! pg wh qsy (fx+ i 1) (cdr r2) sh-cnt (if (or (not (car r1)) (not (car r2))) (uv-set! out i 1) out)))
-                (if (fx>= sh-cnt 64) (plan-fx-go! pg wh qsy (fx+ i 1) bd sh-cnt (uv-set! out i 1))
-                  (let ((sv (w15/v15-parse-box-shadow (webbox-text bx))))
-                    (if (null sv) (plan-fx-go! pg wh qsy (fx+ i 1) bd sh-cnt (uv-set! out i 1))
-                      (let* ((px (w15/v15-shadow-work-px (sq bx0 q) (sq by0 q) (sq bw0 q) (sq bh0 q) sv 0 0 w h)) (ox (w15/cssshadow-ox sv)) (oy (w15/cssshadow-oy sv))
-                             (oa (ws/imax (if (fx< ox 0) (fx- 0 ox) ox) (if (fx< oy 0) (fx- 0 oy) oy))) (sh-ok (fx= (vs/sec-css-shadow-ok 1 (w15/cssshadow-blur sv) (w15/cssshadow-spread sv) oa (fx+ sh-cnt 1)) 1))
-                             (r1 (if sh-ok (w15/v15-budget-charge-raster bd px) (cons nil bd))) (r2 (if (car r1) (w15/v15-budget-charge-fx (cdr r1) px) r1)) (drop? (or (not sh-ok) (not (car r1)) (not (car r2)))))
-                        (plan-fx-go! pg wh qsy (fx+ i 1) (cdr r2) (if drop? sh-cnt (fx+ sh-cnt 1)) (if drop? (uv-set! out i 1) out)))))))))))))
+                   (bx0 (webbox-x bx)) (by0 (fx- (webbox-y bx) sc)) (bw0 (webbox-w bx)) (bh0 (webbox-h bx))
+                   (pr (if (fx= k 9) (wp/plan-fx-grad-step bd bx0 by0 bw0 bh0 q w h)
+                         (wp/plan-fx-sh-step bd (webbox-text bx) bx0 by0 bw0 bh0 q w h sh-cnt)))
+                   (drop? (car pr)))
+              (plan-fx-go! pg wh qsy (fx+ i 1) (cdr pr) (if (or (fx= k 9) drop?) sh-cnt (fx+ sh-cnt 1)) (if drop? (uv-set! out i 1) out))))))))
   ;; Per-strip / per-frame V15 FX/raster/shadow budget downgrade byte vector (`1` = box fell back to solid stop-0 during paint; strictly O(N) single allocation).
   (def web-plan-fx-budget ((pg WebPage) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64)) -> u8-vec
     (let (((v0 !u8-vec) (plan-fx-go! pg (pk2 w h) (pk2 (ws/clampi dpr-q4 8 64) scroll-y) 0 (w15/v15-budget-empty) 0 (u8-vec-make (len (webpage-boxes pg)) 0)))) v0))
   ;; Paint all 4 CSS 2.1 Appendix E tiers (`step` 0=z<0, 1=normal flow + flow scrollbars, 2=z==0, 3=z>0) in strict O(N + L) via pre-bucketed `heads`/`nxt`.
   (def- paint-tiers! ((buf !u8-vec) (pc PaintCtx) (pd PaintDim) (step i64)) -> !u8-vec
-    (if (fx>= step 4) buf
+    (if (fx>= step 4)
+      buf
       (let* ((pg (paintctx-pg pc))
              ((b1 !u8-vec)
-              (if (fx= step 1)
-                (let* ((heads (paintctx-heads pc)) (h0 (if (fx> (len heads) 0) (ws/iv-ref heads 0) 0))
-                       ((bf !u8-vec) (if (fx< h0 0) buf (paint-layer-range! buf pc pd -1 h0 (len (webpage-boxes pg)))))
-                       (ks (if (fx> (len (webpage-clips pg)) 0) (sbm-g (paintctx-sbm pc) -1) nil)))
-                  (if (null ks) bf (paint-sb-list! bf pc pd nil ks)))
-                (if (fx= (len (webpage-abs-all pg)) 0) buf (paint-abs! buf pc pd 0 (if (fx= step 0) 0 (fx- step 1)))))))
+               (cond
+                 ((fx= step 1)
+                  (let* ((heads (paintctx-heads pc)) (h0 (if (fx> (len heads) 0) (ws/iv-ref heads 0) 0))
+                         ((bf !u8-vec) (if (fx< h0 0) buf (paint-layer-range! buf pc pd -1 h0 (len (webpage-boxes pg)))))
+                         (ks (if (fx> (len (webpage-clips pg)) 0) (wp/sbm-g (paintctx-sbm pc) -1) nil)))
+                    (if (null ks) bf (paint-sb-list! bf pc pd nil ks))))
+                 ((fx= (len (webpage-abs-all pg)) 0) buf)
+                 (t (paint-abs! buf pc pd 0 (if (fx= step 0) 0 (fx- step 1)))))))
         (paint-tiers! b1 pc pd (fx+ step 1)))))
   ;; Paint `WebPage` `pg` into RGBA buffer `buf` strictly clipped to physical rect `[cx0..cx1) x [cy0..cy1)`.
   (def web-paint-page-clip! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (clip r/ClipRect)) -> !u8-vec
@@ -1415,8 +1422,8 @@
              (cs (webpage-clips pg)) (nc (len cs))
              (cpar (if (fx> nc 0) (w12/v12-build-clip-parents cs) (i64-vec-make 0 -1)))
              (bclip (if (fx> nc 0) (w12/v12-build-box-clips cs cpar nb) (i64-vec-make 0 -1)))
-             (sbm (if (and (fx> nc 0) (any-sb? cs 0 nc)) (build-sb-map cs (fx- nc 1) (webpage-abs-ap pg) (map)) (map)))
-             (fp0 (wp/make-paintfonts f0 a0 f1 a1 f2 a2 nil nil nil))
+             (sbm (if (and (fx> nc 0) (wp/any-sb? cs 0 nc)) (wp/build-sb-map cs (fx- nc 1) (webpage-abs-ap pg) (map)) (map)))
+             (fp0 (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2))
              (f (if (or (not (null f0)) (not (null f1)) (not (null f2))) (warm-fonts fp0 pg scroll-y 0 q (pk2 scroll-y (fx+ scroll-y vh))) fp0))
              ((b1 !u8-vec) (wp/fill-rect-clip! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg)) clip)))
         (paint-tiers! b1 (make-paintctx pg f (car bk) (cdr bk) cpar bclip sbm) (make-paintdim (pk2 w h) (pk2 q vh) scroll-y (web-plan-fx-budget pg w h q scroll-y) clip) 0))))

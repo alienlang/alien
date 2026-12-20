@@ -16,11 +16,11 @@
   (import browser.web_paint_v11 :as wp)
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
-  (import browser.web_v15 :as w15)
-  (import browser.web_v16_fx :as w16fx)
+  (import browser.web_v15f :as w15)
+  (import browser.web_v16_mat :as w16fx)
   (import browser.web_v17 :as w17)
-  (import browser.web_live_v17 :as wl17)
-  (import browser.web_v18_paint :as p18)
+  (import browser.web_lv17 :as wl17)
+  (import browser.web_v18_rrect :as p18)
 
   ;; True when `v` lies in inclusive `[lo, hi]`.
   (def wb-in-rng? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
@@ -28,8 +28,8 @@
   ;; Out-of-line monomorphic 2D lookup on per-strip FX drop table `(vec u8-vec)`.
   (def- at-drp ((sts (vec u8-vec)) (s i64) (i i64)) -> bool (fx= (u8-vec-ref (at sts s) i) 1))
 
-  ;; Reverse list `xs` into a vector out-of-line (deduplicates `(apply vec (reverse acc))`).
-  (def- (rev->vec a) ((xs (list a))) -> (vec a) (apply vec (reverse xs)))
+  ;; Reverse list `xs` into a vector out-of-line.
+  (def- (rev->vec a) ((xs (list a))) -> (vec a) (lim/lim-rev->vec xs))
 
   ;; Format one-field JSON object `pre + quoted(v) + "}"`.
   (def- jkv1 ((pre str) (v str)) -> str (wb-jdone (wb-jkq (strbuf-new 96) pre v)))
@@ -48,9 +48,11 @@
       (if (or (fx= n 0) (fx> n 10)) err
         (let ((v (parse-dec-go s 0 n 0 2147483647))) (if (fx>= v lo) v err)))))
 
-  ;; Parse bounded unsigned decimal integer in s[i, end), returning -1 on non-digits, overflow, or invalid range.
-  (def wb-parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
+  ;; Internal decimal parser worker avoiding exported entry guards on intra-module calls.
+  (def- parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (or (fx< i 0) (fx< end i) (fx> end (len s))) -1 (parse-dec-go s i end acc 10000009)))
+  ;; Parse bounded unsigned decimal integer in s[i, end), returning -1 on non-digits, overflow, or invalid range.
+  (def wb-parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64 (parse-dec s i end acc))
 
   ;; Unchecked inner loop for wb-parse-pipe-i64 after bounds validation.
   (def- parse-pipe-go ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64
@@ -140,7 +142,7 @@
         ((has-pfx+? k "d:t:") (ws/ps a1 (cat "d:" (sub k 4 kl)) v))
         ((and (fx> kl 5) (string-eq-at k 0 "d:a:"))
          (let* ((c1 (string-find k ":" 4))
-                (idlen (if (fx> c1 4) (wb-parse-dec k 4 c1 0) -1))
+                (idlen (if (fx> c1 4) (parse-dec k 4 c1 0) -1))
                 (id-end (fx+ (fx+ c1 1) idlen)))
            (if (or (fx<= idlen 0) (fx>= (fx+ id-end 1) kl)) a1
              (ws/ps a1 (cat (cat (cat "a:" (sub k (fx+ c1 1) id-end)) (bytes-byte 1)) (sub k (fx+ id-end 1) kl)) v))))
@@ -333,7 +335,7 @@
              (same (and (fx> inc 0) (lim/lim-se? (ws/gs old-fv mk) mval) (wp/bm-hs old-im bk)))
              (im1 (if same (wp/bm-ps new-im bk (wp/bm-gs old-im bk)) new-im))
              (miss1 (if same miss
-                      (cons (wb-jdone (wb-jki (wb-jki (wb-jki (wb-jki (wb-jki (strbuf-new 64) "{\"uid\":" uid) ",\"gen\":" gen) ",\"content_turn_id\":" ct) ",\"w\":" w) ",\"h\":" h)) miss))))
+                      (cons (wb-jdone (wp/pjki (wp/pjki (wp/pjki (wp/pjki (wp/pjki (strbuf-new 64) "{\"uid\":" uid) ",\"gen\":" gen) ",\"content_turn_id\":" ct) ",\"w\":" w) ",\"h\":" h)) miss))))
         (wb-reconcile-canv-go (cdr cs) inc old-fv old-im (ws/ps new-fv mk mval) im1 miss1))))
 
   ;; Join list of strings `xs` into `sb` with optional comma separation.
@@ -386,13 +388,13 @@
              (chk? (lim/lim-se? kind "checkbox"))
              (v (if (lim/lim-se? kind "select") (we/webcontrol-value c) (ws/gs-or fvs (wb-ctl-key c) (we/webcontrol-value c))))
              (take (and (fx> (len nm) 0) (fx= (we/webcontrol-form-id c) fid) (lim/lim-se? (we/webcontrol-form-action c) act)
-                        (or (ws/tag-in? "|input|textarea|select|" kind) (and chk? (ws/tag-in? "|1|on|true|" v))))))
+                        (or (lim/tbl-has? ";input;textarea;select;" kind) (and chk? (lim/tbl-has? ";1;on;true;" v))))))
         (form-collect cs (fx+ i 1) n fid act fvs (if take (ws/ps acc nm (if chk? "on" v)) acc)))))
 
   ;; Build policy-checked GET form submission JSON response for control `c` on `pg`.
   (def wb-submit-json ((pg we/WebPage) (c we/WebControl) (fvs (map str str))) -> str
     (let* ((act (we/webcontrol-form-action c)) (fid (we/webcontrol-form-id c))
-           (cs (we/webpage-controls pg)) (btn? (ws/tag-in? "|submit|button|" (we/webcontrol-kind c)))
+           (cs (we/webpage-controls pg)) (btn? (lim/tbl-has? ";submit;button;" (we/webcontrol-kind c)))
            (url (if (or (fx= (len act) 0) (fx< fid 0)) ""
                   (wm/web-encode-form-get-url (we/webpage-url pg) act (form-collect cs 0 (len cs) fid act fvs (map))
                     (if btn? (we/webcontrol-name c) "") (if btn? (we/webcontrol-value c) "")))))
@@ -449,7 +451,7 @@
           (if (w17/v17-dev-px-in-viewport? vp0 ix iy) (pbox-hit-css pbs0 (we/webpage-boxes pg) (fx- (len pbs0) 1) vp0 ix iy hov?) -1))
         (let* ((vw (we/webpage-vw pg)) (vh (we/webpage-vh pg)) (vp1 (w17/v17-viewport-desc vw vh 16)))
           (if (and (w17/viewportdesc-ok vp1) (w17/v17-dev-px-in-viewport? vp1 x y))
-            (let ((pbs1 (wb-build-pboxes-page pg sy vw vh))) (pbox-hit-css pbs1 (we/webpage-boxes pg) (fx- (len pbs1) 1) vp1 x y hov?)) -1)))))
+            (let ((pbs1 (wb-build-pboxes-page-dpr pg sy (w17/v17-viewport-desc vw vh 16) vh))) (pbox-hit-css pbs1 (we/webpage-boxes pg) (fx- (len pbs1) 1) vp1 x y hov?)) -1)))))
 
   ;; Hover metadata JSON at CSS viewport `(x-px, y-vp)` and scroll `scroll-y` reusing cached `pf` boxes when valid.
   (def wb-page-hover-info-pf ((pg we/WebPage) (pf wl17/PresentedFrame) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
@@ -458,7 +460,7 @@
       (cond
         ((fx>= ci 0)
          (let* ((c (we/at-ct cs ci)) (kd (we/webcontrol-kind c)))
-           (hover-info-fmt (if (ws/tag-in? "|input|textarea|password|" kd) "text" "pointer") "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd)))
+           (hover-info-fmt (if (lim/tbl-has? ";input;textarea;password;" kd) "text" "pointer") "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd)))
         ((fx< bi 0) "{\"cursor\":\"default\",\"href\":\"\",\"title\":\"\",\"ctl\":\"\",\"kind\":\"none\"}")
         (t
          (let* ((b (we/at-box (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b))
@@ -489,7 +491,7 @@
   (def- select-scan ((bs (vec we/WebBox)) (cs (vec we/WebControl)) (i i64) (n i64) (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)
                      (cnt i64) (tbytes i64) (py i64) (ph i64) (tsb !strbuf) (rsb !strbuf)) -> str
     (if (or (fx>= i n) (fx>= cnt 512) (fx>= tbytes 65536))
-      (strbuf-to-str (strbuf-push-str! (wb-jks (wb-jkq (strbuf-new 256) "{\"text\":" (strbuf-to-str tsb)) "" (strbuf-to-str rsb)) "]}"))
+      (strbuf-to-str (strbuf-push-str! (wp/pjks (wb-jkq (strbuf-new 256) "{\"text\":" (strbuf-to-str tsb)) "" (strbuf-to-str rsb) nil) "]}"))
       (let* ((b (we/at-box bs i)) (k (we/webbox-kind b)) (txt (we/webbox-text b))
              (bx (we/webbox-x b)) (by (we/webbox-y b)) (bw (we/webbox-w b)) (bh (we/webbox-h b)))
         (if (or (fx< k 1) (fx> k 4) (fx= (len txt) 0)
@@ -880,13 +882,13 @@
   ;; Clear stale `<details>`/`<select>` keys from `fvs` using an already-computed click `info` JSON (zero re-hit-testing).
   (def wb-click-fvs-prepare-info ((pg we/WebPage) (info str) (fvs (map str str))) -> (map str str)
     (let ((cid (json-str-fld info "\"ctl\":\"")))
-      (if (fx= (len cid) 0) fvs
-        (cond
-          ((fx>= (string-find info "\"details_toggle\"" 0) 0) (ws/ds fvs cid))
-          ((fx>= (string-find info "\"select_cycle\"" 0) 0)
-           (let ((ci (wb-find-ctl pg cid)) (f1 (ws/ds (ws/ds fvs (cat "__select:" cid)) cid)))
-             (if (null ci) f1 (ws/ds f1 (wb-ctl-key ci)))))
-          (t fvs)))))
+      (cond
+        ((fx= (len cid) 0) fvs)
+        ((fx>= (string-find info "\"details_toggle\"" 0) 0) (ws/ds fvs cid))
+        ((fx>= (string-find info "\"select_cycle\"" 0) 0)
+         (let ((ci (wb-find-ctl pg cid)) (f1 (ws/ds (ws/ds fvs (cat "__select:" cid)) cid)))
+           (if (null ci) f1 (ws/ds f1 (wb-ctl-key ci)))))
+        (t fvs))))
 
   ;; Compute smallest integer physical-row step aligning CSS rows at `dq / 16` DPR.
   (def wb-row-unit ((dq i64)) -> i64

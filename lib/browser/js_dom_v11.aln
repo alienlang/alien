@@ -130,7 +130,7 @@
   (def- camel-to-data-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((not (_cu/ds-char-ok? b)) "")
           ((and (fx>= b 65) (fx<= b 90))
@@ -148,7 +148,7 @@
   (def- data-to-camel-go ((s str) (i i64) (n i64) (up? bool) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 45) (data-to-camel-go s (fx+ i 1) n t sb))
           ((and up? (fx>= b 97) (fx<= b 122))
@@ -179,7 +179,7 @@
   (def- tag-chars-ok? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (tag-chars-ok? s (fx+ i 1) n)
           nil))))
@@ -189,7 +189,7 @@
   (def dom-create-tag-allowed? ((raw-tag str)) -> (res/Result str str)
     (let* ((tg (bytes-ascii-downcase raw-tag)) (n (len tg)))
       (cond
-        ((or (fx= n 0) (fx> n 32) (not (and (fx>= (byte tg 0) 97) (fx<= (byte tg 0) 122))) (not (tag-chars-ok? tg 0 n)))
+        ((or (fx= n 0) (fx> n 32) (not (and (fx>= (lim/lim-b-at tg 0) 97) (fx<= (lim/lim-b-at tg 0) 122))) (not (tag-chars-ok? tg 0 n)))
          (res/Err (cat "InvalidCharacterError: invalid tag name " raw-tag)))
         ((lim/tbl-has? ";script;iframe;object;embed;applet;frame;frameset;base;meta;link;style;svg;math;" tg)
          (res/Err (cat (cat "SecurityError: createElement blocked active tag <" tg) ">")))
@@ -427,11 +427,11 @@
       (cond
         ((fx= c 0) (cons 1 (fx+ 8 ol)))
         ((fx= c 1) (cons 1 0))
-        ((fx= c 2) (cons (fx+ 1 (fx/ scan-sc 16)) 8))
-        ((fx= c 3) (cons (fx+ 1 (fx/ ol 16)) (if same? 0 (fx+ 8 ol))))
-        ((fx= c 4) (cons (fx+ 1 (fx/ (fx+ n deep-b) 16)) deep-b))
-        ((fx= c 5) (let ((sc (if (fx> ol n) ol n))) (cons (fx+ 1 (fx/ sc 16)) (if same? 0 (fx+ 8 ol)))))
-        (t (cons (fx+ 1 (fx/ n 16)) (if same? 0 (fx+ 8 ol)))))))
+        ((fx= c 2) (cons (fx+ 1 (lim/lim-fxd scan-sc 16)) 8))
+        ((fx= c 3) (cons (fx+ 1 (lim/lim-fxd ol 16)) (if same? 0 (fx+ 8 ol))))
+        ((fx= c 4) (cons (fx+ 1 (lim/lim-fxd (fx+ n deep-b) 16)) deep-b))
+        ((fx= c 5) (let ((sc (if (fx> ol n) ol n))) (cons (fx+ 1 (lim/lim-fxd sc 16)) (if same? 0 (fx+ 8 ol)))))
+        (t (cons (fx+ 1 (lim/lim-fxd n 16)) (if same? 0 (fx+ 8 ol)))))))
 
   ;; True for uncatchable resource/security limit error messages.
   (def limit-error? ((e str)) -> bool
@@ -461,8 +461,8 @@
     (cond ((and (fx>= i na) (fx>= i nb)) 0)
           ((fx>= i na) -1)
           ((fx>= i nb) 1)
-          ((fx< (byte a i) (byte b i)) -1)
-          ((fx> (byte a i) (byte b i)) 1)
+          ((fx< (lim/lim-b-at a i) (lim/lim-b-at b i)) -1)
+          ((fx> (lim/lim-b-at a i) (lim/lim-b-at b i)) 1)
           (t (str-cmp-go a b (fx+ i 1) na nb))))
 
   ;; Evaluate lexicographic string relational comparison (`<`, `<=`, `>`, `>=`), returning nil if not relational.
@@ -663,7 +663,7 @@
         ((res/Ok c1)
          (let* ((qr (query-dom-metered (realmcore-dom c1) sel all?))
                 (ids (car qr))
-                (byte-fuel (fx+ 1 (fx/ (cdr qr) 32)))
+                (byte-fuel (fx+ 1 (lim/lim-fxd (cdr qr) 32)))
                 (alloc-b (if all? (fx* (len ids) 24) 0)))
            (match (core-charge c1 (fx+ byte-fuel (len ids)) alloc-b lims)
              ((res/Err e) (res/Err e))
@@ -851,7 +851,7 @@
           (let ((k (if (fx> i 0) (len sep) 0)))
             (if (fx> (fx+ (strbuf-len sb) k) cap)
               (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-              (match (core-charge c (fx+ 1 (fx/ k 16)) k lims)
+              (match (core-charge c (fx+ 1 (lim/lim-fxd k 16)) k lims)
                 ((res/Err e) (res/Err e))
                 ((res/Ok c1)
                  (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
@@ -864,7 +864,7 @@
                      (let* ((text (if (is-nullish v) "" (to-s v))) (tn (len text)))
                        (if (fx> (fx+ (strbuf-len s1) tn) cap)
                          (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-                         (match (core-charge c1 (fx/ tn 16) tn lims)
+                         (match (core-charge c1 (lim/lim-fxd tn 16) tn lims)
                            ((res/Err e) (res/Err e))
                            ((res/Ok c2)
                             (join-array-core-iter nxt-stk depth (strbuf-push-str! s1 text) cap c2 lims is-arr is-nullish to-s)))))))))))))))
@@ -923,7 +923,7 @@
   (def (to-num-work-p a) ((v a) (d i64) (as-str (fn (a) (? str))) (as-arr (fn (a) (? (vec a))))) -> i64
     (if (fx> d 65) (fxshl d 1)
       (let ((s (funcall as-str v)))
-        (if (not (null s)) (fx+ (fxshl d 1) (fx/ (len s) 16))
+        (if (not (null s)) (fx+ (fxshl d 1) (lim/lim-fxd (len s) 16))
           (let ((xs (funcall as-arr v)))
             (if (and (not (null xs)) (fx= (len xs) 1)) (to-num-work-p (at xs 0) (fx+ d 1) as-str as-arr) (fxshl d 1)))))))
 
@@ -957,22 +957,22 @@
       nil))
 
   ;; Fuel cost for comparing two equal-length strings for equality or two strings relationally.
-  (def str-eq-cost ((a str) (b str)) -> i64 (if (fx= (len a) (len b)) (fx/ (len a) 64) 0))
-  (def str-rel-cost ((a str) (b str)) -> i64 (fx/ (if (fx< (len a) (len b)) (len a) (len b)) 16))
+  (def str-eq-cost ((a str) (b str)) -> i64 (if (fx= (len a) (len b)) (lim/lim-fxd (len a) 64) 0))
+  (def str-rel-cost ((a str) (b str)) -> i64 (lim/lim-fxd (if (fx< (len a) (len b)) (len a) (len b)) 16))
 
   ;; ECMA-262 EscapeRegExpPattern(P): empty -> "(?:)", escape unescaped `/` outside `[...]` and LineTerminators.
   (def- rx-source-go ((s str) (i i64) (n i64) (in-cls bool) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx= b 92) (fx< (fx+ i 1) n))
-           (let ((nx (byte s (fx+ i 1))))
+           (let ((nx (lim/lim-b-at s (fx+ i 1))))
              (cond
                ((fx= nx 10) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\n")))
                ((fx= nx 13) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\r")))
-               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 128) (fx= (byte s (fx+ i 3)) 168))
+               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 2)) 128) (fx= (lim/lim-b-at s (fx+ i 3)) 168))
                 (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2028")))
-               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 128) (fx= (byte s (fx+ i 3)) 169))
+               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 2)) 128) (fx= (lim/lim-b-at s (fx+ i 3)) 169))
                 (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2029")))
                (t (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-byte! (strbuf-push-byte! sb 92) nx))))))
           ((and (fx= b 47) (not in-cls)) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\/")))
@@ -980,9 +980,9 @@
           ((fx= b 93) (rx-source-go s (fx+ i 1) n nil (strbuf-push-byte! sb 93)))
           ((fx= b 10) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\n")))
           ((fx= b 13) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\r")))
-          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 168))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128) (fx= (lim/lim-b-at s (fx+ i 2)) 168))
            (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2028")))
-          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 169))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128) (fx= (lim/lim-b-at s (fx+ i 2)) 169))
            (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2029")))
           (t (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-byte! sb b)))))))
 
@@ -1125,5 +1125,5 @@
   (def prim-str-cost-full ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (db i64)) -> (pair i64 i64)
     (let ((base (prim-str-cost meth n ol same? scan-sc db)))
       (if (or (se? meth "match") (se? meth "replace"))
-        (cons (fx+ (car base) (fx+ 1 (fx+ scan-sc (fx/ n 16)))) (fx+ (cdr base) db))
+        (cons (fx+ (car base) (fx+ 1 (fx+ scan-sc (lim/lim-fxd n 16)))) (fx+ (cdr base) db))
         base))))

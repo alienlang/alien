@@ -10,6 +10,7 @@
     RX-MAX-GLOBAL-STEPS RxInst make-rxinst RxProg make-rxprog rxprog-insts RxMatch rxmatch-ok rxmatch-start rxmatch-end rxmatch-groups rxmatch-steps rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
 
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
 
@@ -35,20 +36,20 @@
   ;; UTF-8 sequence byte width at s[i] (1..4), or -1 if ill-formed UTF-8.
   (def- rx-utf8-cp-len ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
-      (let ((b0 (byte s i)))
+      (let ((b0 (lim/lim-b-at s i)))
         (cond
           ((fx< b0 128) 1)
           ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
-           (let ((b1 (byte s (fx+ i 1))))
+           (let ((b1 (lim/lim-b-at s (fx+ i 1))))
              (if (and (fx>= b1 128) (fx<= b1 191)) 2 -1)))
           ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
-           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (let ((b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))))
              (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191)
                       (not (and (fx= b0 224) (fx< b1 160)))
                       (not (and (fx= b0 237) (fx>= b1 160))))
                3 -1)))
           ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
-           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+           (let ((b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))) (b3 (lim/lim-b-at s (fx+ i 3))))
              (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)
                       (not (and (fx= b0 240) (fx< b1 144)))
                       (not (and (fx= b0 244) (fx>= b1 144))))
@@ -58,13 +59,13 @@
   ;; Decode UTF-8 code point at s[i] assuming rx-utf8-cp-len >= 1.
   (def- decode-cp ((s str) (i i64) (w i64)) -> i64
     (cond
-      ((fx= w 1) (byte s i))
-      ((fx= w 2) (fxor (fxshl (fxand (byte s i) 31) 6) (fxand (byte s (fx+ i 1)) 63)))
-      ((fx= w 3) (fxor (fxshl (fxand (byte s i) 15) 12)
-                       (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63))))
-      (t (fxor (fxshl (fxand (byte s i) 7) 18)
-               (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
-                     (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63)))))))
+      ((fx= w 1) (lim/lim-b-at s i))
+      ((fx= w 2) (fxor (fxshl (fxand (lim/lim-b-at s i) 31) 6) (fxand (lim/lim-b-at s (fx+ i 1)) 63)))
+      ((fx= w 3) (fxor (fxshl (fxand (lim/lim-b-at s i) 15) 12)
+                       (fxor (fxshl (fxand (lim/lim-b-at s (fx+ i 1)) 63) 6) (fxand (lim/lim-b-at s (fx+ i 2)) 63))))
+      (t (fxor (fxshl (fxand (lim/lim-b-at s i) 7) 18)
+               (fxor (fxshl (fxand (lim/lim-b-at s (fx+ i 1)) 63) 12)
+                     (fxor (fxshl (fxand (lim/lim-b-at s (fx+ i 2)) 63) 6) (fxand (lim/lim-b-at s (fx+ i 3)) 63)))))))
 
   ;; Validate entire string is well-formed UTF-8 (tail-recursive).
   (def- valid-utf8-go ((s str) (i i64) (n i64)) -> bool
@@ -77,7 +78,7 @@
   ;; Parse flags string ("i", "g", "m" only; duplicates or unknown flags fail closed).
   (def- parse-flags-go ((f str) (i i64) (n i64) (ic bool) (gl bool) (ml bool)) -> (res/Result (vec bool) str)
     (if (fx>= i n) (res/Ok (vec ic gl ml))
-      (let ((b (byte f i)))
+      (let ((b (lim/lim-b-at f i)))
         (cond
           ((and (fx= b 105) (not ic)) (parse-flags-go f (fx+ i 1) n t gl ml))
           ((and (fx= b 103) (not gl)) (parse-flags-go f (fx+ i 1) n ic t ml))
@@ -130,7 +131,7 @@
   ;; Parse integer in pat[i, n) for {m,n}; returns (val . next-i).
   (def- parse-qint-go ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> (pair i64 i64)
     (if (fx>= i n) (cons (if (fx> digs 0) acc -1) i)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (if (fx> acc 1000) (cons 1001 (fx+ i 1))
             (parse-qint-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digs 1)))
@@ -142,14 +143,14 @@
       (cond
         ((or (fx< m 0) (fx> m (RX-MAX-QUANT)) (fx>= i1 n))
          (res/Err "SyntaxError: invalid or oversized RegExp quantifier"))
-        ((fx= (byte s i1) 125) (res/Ok (vec m m (fx+ i1 1))))
-        ((fx= (byte s i1) 44)
+        ((fx= (lim/lim-b-at s i1) 125) (res/Ok (vec m m (fx+ i1 1))))
+        ((fx= (lim/lim-b-at s i1) 44)
          (let ((i2 (fx+ i1 1)))
            (cond
-             ((and (fx< i2 n) (fx= (byte s i2) 125)) (res/Ok (vec m -1 (fx+ i2 1))))
+             ((and (fx< i2 n) (fx= (lim/lim-b-at s i2) 125)) (res/Ok (vec m -1 (fx+ i2 1))))
              (t
               (let* ((r2 (parse-qint-go s i2 n 0 0)) (hi (car r2)) (i3 (cdr r2)))
-                (if (or (fx< hi m) (fx> hi (RX-MAX-QUANT)) (fx>= i3 n) (not (fx= (byte s i3) 125)))
+                (if (or (fx< hi m) (fx> hi (RX-MAX-QUANT)) (fx>= i3 n) (not (fx= (lim/lim-b-at s i3) 125)))
                   (res/Err "SyntaxError: invalid or oversized RegExp quantifier")
                   (res/Ok (vec m hi (fx+ i3 1)))))))))
         (t (res/Err "SyntaxError: unterminated RegExp quantifier")))))
@@ -159,15 +160,15 @@
   ;; Rejects unsupported legacy octal escapes `\0[0-7]` and `\[1-7]` while keeping `\0` + non-octal lookahead.
   (def- parse-class-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
     (if (fx>= i n) (res/Err "SyntaxError: unterminated character class")
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 93) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
           ((fx= b 92)
            (if (fx>= (fx+ i 1) n) (res/Err "SyntaxError: dangling escape in class")
-             (let ((b1 (byte s (fx+ i 1))))
+             (let ((b1 (lim/lim-b-at s (fx+ i 1))))
                (if (or (and (fx>= b1 49) (fx<= b1 55))
                        (and (fx= b1 48) (fx< (fx+ i 2) n)
-                            (let ((b2 (byte s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55)))))
+                            (let ((b2 (lim/lim-b-at s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55)))))
                  (res/Err "SyntaxError: octal escapes not supported in character class")
                  (let ((w (rx-utf8-cp-len s (fx+ i 1) n)))
                    (if (fx< w 1) (res/Err "SyntaxError: invalid UTF-8 in class")
@@ -180,7 +181,7 @@
   (def- class-ranges-ok? ((cs str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (bind ((a i64) (i1 i64)) (cs-next-atom cs i n)
-        (if (and (fx< (fx+ i1 1) n) (fx= (byte cs i1) 45))
+        (if (and (fx< (fx+ i1 1) n) (fx= (lim/lim-b-at cs i1) 45))
           (bind ((b i64) (i2 i64)) (cs-next-atom cs (fx+ i1 1) n)
             (if (and (fx>= a 0) (fx>= b 0) (fx> a b)) nil (class-ranges-ok? cs i2 n)))
           (class-ranges-ok? cs i1 n)))))
@@ -200,14 +201,14 @@
   (def- parse-atom ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
     (if (fx>= i n)
       (atom-syn "unexpected end of RegExp")
-      (let ((b (byte s i))
+      (let ((b (lim/lim-b-at s i))
             (a0 (cst-pc st)))
         (cond
           ((fx= b 46) (emit-atom st 2 0 "" nil a0 (fx+ i 1)))
           ((fx= b 94) (emit-atom st 8 0 "" nil a0 (fx+ i 1)))
           ((fx= b 36) (emit-atom st 9 0 "" nil a0 (fx+ i 1)))
           ((fx= b 91)
-           (let* ((neg (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 94)))
+           (let* ((neg (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 94)))
                   (i0 (if neg (fx+ i 2) (fx+ i 1))))
              (match (parse-class-go s i0 n (strbuf-new 32))
                ((res/Err e) (res/Err e))
@@ -218,15 +219,15 @@
           ((fx= b 40)
            (if (fx>= d (RX-MAX-DEPTH))
              (atom-syn "RegExp group nesting limit (8) exceeded")
-             (let ((is-q (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 63))))
+             (let ((is-q (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 63))))
                (cond
-                 ((and is-q (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 58))
+                 ((and is-q (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) 58))
                   ;; Non-capturing (?:...)
                   (match (parse-alt s (fx+ i 3) n (fx+ d 1) st)
                     ((res/Err e) (res/Err e))
                     ((res/Ok pr)
                      (let ((st1 (car pr)) (ni (cdr pr)))
-                       (if (or (fx>= ni n) (not (fx= (byte s ni) 41)))
+                       (if (or (fx>= ni n) (not (fx= (lim/lim-b-at s ni) 41)))
                          (atom-syn "unclosed RegExp group")
                          (res/Ok (cons st1 (cons a0 (fx+ ni 1)))))))))
                  (is-q (atom-syn "lookaround assertions not supported in linear RegExp"))
@@ -243,7 +244,7 @@
                             (let ((st2 (car pr))
                                   (ni (cdr pr)))
                               (cond
-                                ((or (fx>= ni n) (not (fx= (byte s ni) 41)))
+                                ((or (fx>= ni n) (not (fx= (lim/lim-b-at s ni) 41)))
                                  (atom-syn "unclosed RegExp group"))
                                 (cap?
                                  (emit-atom st2 7 (fx+ (fx* gid 2) 1) "" nil a0 (fx+ ni 1)))
@@ -263,7 +264,7 @@
       (cond
         ((fx< hx 0) (values 117 (fx+ i 2)))
         ((and (fx>= hx 55296) (fx<= hx 56319)
-              (fx< (fx+ i 7) n) (fx= (byte s (fx+ i 6)) 92) (fx= (byte s (fx+ i 7)) 117))
+              (fx< (fx+ i 7) n) (fx= (lim/lim-b-at s (fx+ i 6)) 92) (fx= (lim/lim-b-at s (fx+ i 7)) 117))
          (let ((lo (hex-n s (fx+ i 8) n 4 0)))
            (if (and (fx>= lo 56320) (fx<= lo 57343))
              (values (fx+ 65536 (fx+ (fxshl (fx- hx 55296) 10) (fx- lo 56320))) (fx+ i 12))
@@ -274,11 +275,11 @@
   ;; UTF-16 surrogate pairs `\uD800..\uDBFF\uDC00..\uDFFF`, `\cA..\cZ` (with Annex B fallback), and identity UTF-8 escapes.
   (def- parse-atom-escape ((s str) (i i64) (n i64) (a0 i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
     (if (fx>= (fx+ i 1) n) (atom-syn "trailing backslash in RegExp")
-      (let ((b1 (byte s (fx+ i 1))))
+      (let ((b1 (lim/lim-b-at s (fx+ i 1))))
         (cond
           ((and (fx>= b1 49) (fx<= b1 57)) (atom-syn "backreferences not supported in linear RegExp"))
           ((and (fx= b1 48) (fx< (fx+ i 2) n)
-                (let ((b2 (byte s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55))))
+                (let ((b2 (lim/lim-b-at s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55))))
            (atom-syn "octal escapes not supported in linear RegExp"))
           ((or (fx= b1 98) (fx= b1 66)) (atom-syn "word boundary assertions not supported"))
           ((or (fx= b1 100) (fx= b1 68)) (emit-atom st 4 0 "0-9" (fx= b1 68) a0 (fx+ i 2)))
@@ -291,9 +292,9 @@
            (bind ((cp i64) (ni i64)) (decode-u-escape s i n) (emit-atom st 1 cp "" nil a0 ni)))
           ((fx= b1 99)
            (if (and (fx< (fx+ i 2) n)
-                    (let ((b2 (byte s (fx+ i 2))))
+                    (let ((b2 (lim/lim-b-at s (fx+ i 2))))
                       (or (and (fx>= b2 65) (fx<= b2 90)) (and (fx>= b2 97) (fx<= b2 122)))))
-             (emit-atom st 1 (fxand (byte s (fx+ i 2)) 31) "" nil a0 (fx+ i 3))
+             (emit-atom st 1 (fxand (lim/lim-b-at s (fx+ i 2)) 31) "" nil a0 (fx+ i 3))
              (emit-atom st 1 92 "" nil a0 (fx+ i 1))))
           ((fx>= (ctl-esc b1) 0) (emit-atom st 1 (ctl-esc b1) "" nil a0 (fx+ i 2)))
           (t
@@ -428,17 +429,17 @@
 
   ;; Parse sequence of quantified atoms until '|', ')', or end of pattern.
   (def- parse-seq ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt i64) str)
-    (if (or (fx>= i n) (fx= (byte s i) 124) (fx= (byte s i) 41))
+    (if (or (fx>= i n) (fx= (lim/lim-b-at s i) 124) (fx= (lim/lim-b-at s i) 41))
       (res/Ok (cons st i))
       (match (parse-atom s i n d st)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
          (let* ((st1 (car pr)) (a0 (car (cdr pr))) (i1 (cdr (cdr pr))) (a1 (cst-pc st1)))
            (if (fx>= i1 n) (res/Ok (cons st1 i1))
-             (let ((qb (byte s i1)))
+             (let ((qb (lim/lim-b-at s i1)))
                (cond
                  ((or (fx= qb 42) (fx= qb 43) (fx= qb 63))
-                  (let* ((lazy (and (fx< (fx+ i1 1) n) (fx= (byte s (fx+ i1 1)) 63)))
+                  (let* ((lazy (and (fx< (fx+ i1 1) n) (fx= (lim/lim-b-at s (fx+ i1 1)) 63)))
                          (i2 (if lazy (fx+ i1 2) (fx+ i1 1)))
                          (kind (cond ((fx= qb 63) 0) ((fx= qb 42) 1) (t 2))))
                     (match (apply-star-or-opt st1 a0 a1 kind lazy)
@@ -449,7 +450,7 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok qv)
                      (let* ((m (at qv 0)) (hi (at qv 1)) (i2 (at qv 2))
-                            (lazy (and (fx< i2 n) (fx= (byte s i2) 63)))
+                            (lazy (and (fx< i2 n) (fx= (lim/lim-b-at s i2) 63)))
                             (i3 (if lazy (fx+ i2 1) i2)))
                        (match (apply-brace st1 a0 a1 m hi lazy)
                          ((res/Err e) (res/Err e))
@@ -458,7 +459,7 @@
 
   ;; Parse alternation branches `seq ('|' seq)*` preserving leftmost-first priority.
   (def- parse-alt-more ((s str) (i i64) (n i64) (d i64) (lhs-start i64) (st CSt)) -> (res/Result (pair CSt i64) str)
-    (if (or (fx>= i n) (not (fx= (byte s i) 124)))
+    (if (or (fx>= i n) (not (fx= (lim/lim-b-at s i) 124)))
       (res/Ok (cons st i))
       (let* ((lhs-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) lhs-start nil))
              (pre-xs (slice-insts-go (cst-insts st) (fx- (cst-pc st) 1) 0 nil))
@@ -586,16 +587,16 @@
     (cond
       ((fx= k 0) acc)
       ((fx>= i n) -1)
-      (t (let ((d (hex-dig (byte s i))))
+      (t (let ((d (hex-dig (lim/lim-b-at s i))))
            (if (fx< d 0) -1 (hex-n s (fx+ i 1) n (fx- k 1) (fxor (fxshl acc 4) d)))))))
 
   ;; Decode one character-class atom at `cs[i, n)`: returns `(values code-or-neg-shorthand next-i)`.
   ;; Shorthand classes `\d/\D/\w/\W/\s/\S` return `(- b1)` so they never participate as range endpoints.
   ;; Handles `\b` (U+0008), `\xHH`, `\uHHHH`, `\cA..\cZ`, control escapes, and UTF-8/identity escapes.
   (def- cs-next-atom ((cs str) (i i64) (n i64)) -> (values i64 i64)
-    (let ((b (byte cs i)))
+    (let ((b (lim/lim-b-at cs i)))
       (if (and (fx= b 92) (fx< (fx+ i 1) n))
-        (let ((b1 (byte cs (fx+ i 1))))
+        (let ((b1 (lim/lim-b-at cs (fx+ i 1))))
           (cond
             ((or (fx= b1 100) (fx= b1 68) (fx= b1 119) (fx= b1 87) (fx= b1 115) (fx= b1 83))
              (values (fx- 0 b1) (fx+ i 2)))
@@ -607,9 +608,9 @@
              (let ((hx (hex-n cs (fx+ i 2) n 4 0)))
                (if (fx>= hx 0) (values hx (fx+ i 6)) (values 117 (fx+ i 2)))))
             ((and (fx= b1 99) (fx< (fx+ i 2) n)
-                  (let ((b2 (byte cs (fx+ i 2))))
+                  (let ((b2 (lim/lim-b-at cs (fx+ i 2))))
                     (or (and (fx>= b2 65) (fx<= b2 90)) (and (fx>= b2 97) (fx<= b2 122)))))
-             (values (fxand (byte cs (fx+ i 2)) 31) (fx+ i 3)))
+             (values (fxand (lim/lim-b-at cs (fx+ i 2)) 31) (fx+ i 3)))
             ((fx>= (ctl-esc b1) 0) (values (ctl-esc b1) (fx+ i 2)))
             (t
              (let ((w (rx-utf8-cp-len cs (fx+ i 1) n)))
@@ -623,7 +624,7 @@
   (def- match-cs-go ((cs str) (i i64) (n i64) (cp i64) (ic bool)) -> bool
     (if (fx>= i n) nil
       (bind ((a i64) (i1 i64)) (cs-next-atom cs i n)
-        (if (and (fx< (fx+ i1 1) n) (fx= (byte cs i1) 45))
+        (if (and (fx< (fx+ i1 1) n) (fx= (lim/lim-b-at cs i1) 45))
           (bind ((b i64) (i2 i64)) (cs-next-atom cs (fx+ i1 1) n)
             (if (or (fx< a 0) (fx< b 0))
               ;; Annex B CharacterRangeOrUnion when either endpoint is a shorthand class (e.g. `[\d-z]`, `[a-\d]`):
@@ -666,21 +667,21 @@
   (def- at-bol? ((s str) (pos i64) (ml bool)) -> bool
     (or (fx= pos 0)
         (and ml
-             (or (and (fx> pos 0) (let ((b (byte s (fx- pos 1)))) (or (fx= b 10) (fx= b 13))))
+             (or (and (fx> pos 0) (let ((b (lim/lim-b-at s (fx- pos 1)))) (or (fx= b 10) (fx= b 13))))
                  (and (fx>= pos 3)
-                      (fx= (byte s (fx- pos 3)) 226)
-                      (fx= (byte s (fx- pos 2)) 128)
-                      (let ((b (byte s (fx- pos 1)))) (or (fx= b 168) (fx= b 169))))))))
+                      (fx= (lim/lim-b-at s (fx- pos 3)) 226)
+                      (fx= (lim/lim-b-at s (fx- pos 2)) 128)
+                      (let ((b (lim/lim-b-at s (fx- pos 1)))) (or (fx= b 168) (fx= b 169))))))))
 
   ;; True iff byte offset `pos` is at end of string or immediately precedes an ECMA-262 LineTerminator under `/m`.
   (def- at-eol? ((s str) (pos i64) (n i64) (ml bool)) -> bool
     (or (fx= pos n)
         (and ml
-             (or (and (fx< pos n) (let ((b (byte s pos)) ) (or (fx= b 10) (fx= b 13))))
+             (or (and (fx< pos n) (let ((b (lim/lim-b-at s pos)) ) (or (fx= b 10) (fx= b 13))))
                  (and (fx<= (fx+ pos 3) n)
-                      (fx= (byte s pos) 226)
-                      (fx= (byte s (fx+ pos 1)) 128)
-                      (let ((b (byte s (fx+ pos 2)))) (or (fx= b 168) (fx= b 169))))))))
+                      (fx= (lim/lim-b-at s pos) 226)
+                      (fx= (lim/lim-b-at s (fx+ pos 1)) 128)
+                      (let ((b (lim/lim-b-at s (fx+ pos 2)))) (or (fx= b 168) (fx= b 169))))))))
 
   ;; Unified single-pass Pike VM loop (epsilon closure + frontier step + UTF-8 scan) with zero-copy affine `seen !i64-vec`.
   ;; Invariant: while `estk` is non-empty we drain epsilon transitions into `nths` at position `epos` with mark `egen`;
@@ -779,7 +780,7 @@
   (def- rx-exec-from-pre ((p RxProg) (iv (vec RxInst)) (s str) (n i64) (from i64) (rem-budget i64)) -> (res/Result RxMatch str)
     (cond
       ((or (fx< from 0) (fx> from n)) (res/Ok (make-rxmatch nil -1 -1 (vec) 0)))
-      ((and (fx< from n) (fx= (fxand (byte s from) 192) 128))
+      ((and (fx< from n) (fx= (fxand (lim/lim-b-at s from) 192) 128))
        (res/Err "RangeError: RegExp offset is not a UTF-8 code-point boundary"))
       (t
        (let* ((nst (len iv))
@@ -807,7 +808,7 @@
         ((fx> n (RX-MAX-INPUT-BYTES)) (res/Err "RangeError: RegExp input exceeds 65536 bytes"))
         ((not (rx-valid-utf8? s)) (res/Err "RangeError: invalid UTF-8 in RegExp input"))
         ((or (fx< from 0) (fx> from n)) (res/Ok (make-rxmatch nil -1 -1 (vec) 0)))
-        ((and (fx< from n) (fx= (fxand (byte s from) 192) 128))
+        ((and (fx< from n) (fx= (fxand (lim/lim-b-at s from) 192) 128))
          (res/Err "RangeError: RegExp offset is not a UTF-8 code-point boundary"))
         (t (rx-exec-from-pre p (make-search-insts p) s n from rem-budget)))))
 
@@ -877,9 +878,9 @@
       ((fx> out-len (RX-MAX-REPLACE-BYTES)) (cons nil (cons out-len "")))
       ((fx>= i rn) (cons t (cons out-len (strbuf-to-str sb))))
       (t
-       (let ((b (byte repl i)))
+       (let ((b (lim/lim-b-at repl i)))
          (if (and (fx= b 36) (fx< (fx+ i 1) rn))
-           (let ((b1 (byte repl (fx+ i 1))))
+           (let ((b1 (lim/lim-b-at repl (fx+ i 1))))
              (cond
                ((fx= b1 36) (expand-repl-go repl (fx+ i 2) rn s m (fx+ out-len 1) (strbuf-push-byte! sb 36)))
                ((fx= b1 38)

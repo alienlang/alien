@@ -8,6 +8,7 @@
   (export q4c q4-end isqrt cliprect-intersect make-rgba-span bulk-copy-chunks! fill-full-buf-opaque! fill-rect-rows-copy! rrect-inset build-rrect-spans fill-row-px! fill-rect-rows! clear-rect-buf! fill-rect-buf-span! fill-rect-buf! fill-vline-opaque! stroke-rect-buf! fill-rrect-caps-fast! fill-rrect-buf! blit-bitmap-raw! fnv-byte fnv-u32 fnv-str clamp-tile hash-tile-span! hash-rect-tiles! hash-all-tiles! i64vec-to-vec PaintReg make-paintreg paintreg-sk paintreg-ssp paintreg-rrk paintreg-rrv paintreg-tk paintreg-tsp1 paintreg-tsp2 paintreg-tsp3 paintreg-p8fg paintreg-p8bg paintreg-pat8 paintreg-bx0 paintreg-by0 paintreg-bx1 paintreg-by1 paintreg-brgba paintreg-empty paintreg-clear-bg paintreg-set-bg lookup-span-reg prep-rrect-reg prep-stroke-reg prep-pat8-reg prep-text-spans-reg paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
   (import raster_scan :as r)
+  (import browser.limits :as lim)
   (import browser.layout :as lay)
   (import browser.glyph_atlas :as ga)
 
@@ -69,7 +70,7 @@
       (if (or (fx< off 0) (fx<= rem 0) (fx<= clen 0) (fx> clen (len chunk))
               (fx> off blen) (fx> rem (fx- blen off)))
         buf
-        (let* ((q (fx/ rem clen))
+        (let* ((q (lim/lim-fxd rem clen))
                (tail (fx- rem (fx* q clen)))
                ((b1 !u8-vec) (if (fx> q 0) (u8-vec-copy-str-2d buf off clen q chunk) buf)))
           (if (fx> tail 0) (u8-vec-copy-str b1 (fx+ off (fx* q clen)) (sub chunk 0 tail)) b1)))))
@@ -114,7 +115,7 @@
       (if (or (fx>= y y1) (fx<= slen 0) (fx<= w 0) (fx> w 16384)
               (fx< x0 0) (fx< y 0) (fx> x0 w)
               (fx> slen (fxshl (fx- w x0) 2))
-              (fx> y1 (fx/ (fxshr blen 2) w)))
+              (fx> y1 (lim/lim-fxd (fxshr blen 2) w)))
         buf
         (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y w) x0) 2) (fxshl w 2) (fx- y1 y) span))))
 
@@ -221,7 +222,7 @@
     (let ((blen (u8-vec-len buf)))
       (if (or (fx>= y y1) (fx<= rw 0) (fx<= w 0) (fx> w 16384)
               (fx< x0 0) (fx< y 0) (fx> x0 w) (fx> rw (fx- w x0))
-              (fx> y1 (fx/ (fxshr blen 2) w)))
+              (fx> y1 (lim/lim-fxd (fxshr blen 2) w)))
         buf
         (fill-rect-rows-go! buf w y y1 x0 rw rr gg bb aa))))
 
@@ -301,8 +302,8 @@
     (let ((blen (u8-vec-len buf)))
       (cond
         ((or (fx<= rem 0) (fx< off 0) (fx> off (fx- blen 4))) buf)
-        ((and (fx> rem 1) (fx> stride 0) (fx> (fx- rem 1) (fx/ (fx- (fx- blen 4) off) stride))) buf)
-        ((and (fx> rem 1) (fx< stride 0) (fx> (fx- rem 1) (fx/ off (fx- 0 stride)))) buf)
+        ((and (fx> rem 1) (fx> stride 0) (fx> (fx- rem 1) (lim/lim-fxd (fx- (fx- blen 4) off) stride))) buf)
+        ((and (fx> rem 1) (fx< stride 0) (fx> (fx- rem 1) (lim/lim-fxd off (fx- 0 stride)))) buf)
         ((and (fx>= rem 8) (fx>= stride 0)) (u8-vec-copy-str-2d buf off stride rem (make-rgba-span 1 rr gg bb 255)))
         (t (fill-vline-opaque-go! buf off stride rem rr gg bb)))))
 
@@ -385,7 +386,7 @@
   (def fill-rrect-caps-fast! ((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (rrv (vec str))
                               (x0 i64) (y0 i64) (y1 i64) (rad i64) (row i64)) -> !u8-vec
     (let* ((blen (u8-vec-len buf))
-           (max-h (if (and (fx> w 0) (fx<= w 16384)) (fx/ (fxshr blen 2) w) 0))
+           (max-h (if (and (fx> w 0) (fx<= w 16384)) (lim/lim-fxd (fxshr blen 2) w) 0))
            (c0 (clamp-px cy0 0 max-h))
            (c1 (clamp-px cy1 c0 max-h)))
       (cond
@@ -490,7 +491,7 @@
                    (src u8-vec) (sw i64) (src-y i64)) -> !u8-vec
     (if (fx>= x x1)
       buf
-      (let* ((sx (if (fx<= rw 0) 0 (fx/ (fx* (fx- x rx0) sw) rw)))
+      (let* ((sx (if (fx<= rw 0) 0 (lim/lim-fxd (fx* (fx- x rx0) sw) rw)))
              (sxc (cond ((fx< sx 0) 0) ((fx>= sx sw) (fx- sw 1)) (t sx)))
              (soff (fxshl (fx+ (fx* src-y sw) sxc) 2))
              (doff (fxshl (fx+ (fx* dst-y w) x) 2))
@@ -509,7 +510,7 @@
                            (rx0 i64) (ry0 i64) (rw i64) (rh i64) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
     (if (fx>= y y1)
       buf
-      (let* ((sy (if (fx<= rh 0) 0 (fx/ (fx* (fx- y ry0) sh) rh)))
+      (let* ((sy (if (fx<= rh 0) 0 (lim/lim-fxd (fx* (fx- y ry0) sh) rh)))
              (syc (cond ((fx< sy 0) 0) ((fx>= sy sh) (fx- sh 1)) (t sy)))
              ((b1 !u8-vec) (blit-row! buf w y x0 x1 rx0 rw src sw syc)))
         (blit-bitmap-rows! b1 w (fx+ y 1) y1 x0 x1 rx0 ry0 rw rh src sw sh))))
@@ -545,7 +546,7 @@
 
   ;; Unchecked inner loop for fnv-str after bounds validation.
   (def- fnv-str-go ((h i64) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) h (fnv-str-go (fnv-byte h (byte s i)) s (fx+ i 1) n)))
+    (if (fx>= i n) h (fnv-str-go (fnv-byte h (lim/lim-b-at s i)) s (fx+ i 1) n)))
 
   ;; Mix string bytes s[i..n) into an FNV-1a hash accumulator (bounds-checked once at entry).
   (def fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
@@ -572,7 +573,7 @@
     (let ((hlen (i64-vec-len hs)))
       (if (or (fx<= nx 0) (fx> nx 16384) (fx< ty 0) (fx> ty ty1)
               (fx< tx0 0) (fx< tx 0) (fx> tx tx1) (fx>= tx1 nx)
-              (fx>= ty1 (fx/ hlen nx)))
+              (fx>= ty1 (lim/lim-fxd hlen nx)))
         hs
         (hash-tile-span-go! hs nx ty ty1 tx0 tx tx1 mix))))
 
@@ -798,8 +799,8 @@
       ((fx<= den 0) c0)
       ((fx> den 1073741824)
        (let ((ds (fxshr den 20)) (ts (fxshr t0 20)))
-         (if (fx<= ds 0) c0 (clamp-px (fx+ c0 (fx/ (fx* (fx- c1 c0) ts) ds)) 0 255))))
-      (t (clamp-px (fx+ c0 (fx/ (fx* (fx- c1 c0) t0) den)) 0 255))))
+         (if (fx<= ds 0) c0 (clamp-px (fx+ c0 (lim/lim-fxd (fx* (fx- c1 c0) ts) ds)) 0 255))))
+      (t (clamp-px (fx+ c0 (lim/lim-fxd (fx* (fx- c1 c0) t0) den)) 0 255))))
 
   ;; Render vertical 2-stop RGBA linear gradient scanlines [y, y1).
   (def- grad-v-loop! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (ry0 i64) (den i64) (ax0 i64) (rw i64)
@@ -880,14 +881,14 @@
                            (blur i64) (rgb-hi i64) (base-a i64) (pass i64) (npass i64)) -> !u8-vec
     (if (fx>= pass npass)
       buf
-      (let* ((exp (if (fx<= npass 1) blur (fx/ (fx* blur (fx- (fx- npass 1) pass)) (fx- npass 1))))
+      (let* ((exp (if (fx<= npass 1) blur (lim/lim-fxd (fx* blur (fx- (fx- npass 1) pass)) (fx- npass 1))))
              (px0 (fx- sx0 exp)) (py0 (fx- sy0 exp))
              (px1 (fx+ sx1 exp)) (py1 (fx+ sy1 exp))
              (hw (fxshr (fx- px1 px0) 1))
              (hh (fxshr (fx- py1 py0) 1))
              (rmax (let ((m (if (fx< hw hh) hw hh))) (if (fx< m 0) 0 m)))
              (prad (clamp-px (fx+ rad exp) 0 rmax))
-             (pa (clamp-px (fx/ base-a (fx+ npass 1)) 1 255))
+             (pa (clamp-px (lim/lim-fxd base-a (fx+ npass 1)) 1 255))
              (col (fxor rgb-hi pa))
              ((b1 !u8-vec) (fill-rrect-buf! buf w h clip (vec) px0 py0 px1 py1 prad col)))
         (shadow-pass-loop! b1 w h clip sx0 sy0 sx1 sy1 rad blur rgb-hi base-a (fx+ pass 1) npass))))

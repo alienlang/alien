@@ -10,6 +10,7 @@
   (export V13-MAX-CLASSES V13-MAX-QUERY-MATCHES V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES v13-classlist-tokens v13-classlist-contains? v13-classlist-add v13-classlist-remove v13-classlist-toggle v13-camel-to-data-attr v13-data-attr-to-camel v13-dom-node-matches? v13-cap-ids v13-json-depth-ok? v13-json-parse-bounded v13-json-stringify-bounded v13-json-decode JsTimerEntry jstimerentry-code JsFetchReq JsAsyncState v13-async-state-new v13-async-enqueue-timer v13-async-clear-timer v13-async-enqueue-microtask v13-async-pop-ready-timers v13-fetch-url-allowed? v13-async-queue-fetch v13-async-inject-fetch-resp v13-async-lookup-fetch-resp v13-ws-key-index v13-fetch-check v13-vec-set-or-push v13-json-stringify-p)
 
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import json :as json)
   (import browser.sec_url :as u)
@@ -51,13 +52,13 @@
 
   ;; Scan next non-whitespace token end in s[i, n).
   (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (bi/jws? (byte s i))) i (scan-non-ws s (fx+ i 1) n)))
+    (if (or (fx>= i n) (bi/jws? (lim/lim-b-at s i))) i (scan-non-ws s (fx+ i 1) n)))
 
   ;; Split class attribute into at most `rem` non-empty tokens in document order.
   (def- split-cls-go ((s str) (i i64) (n i64) (rem i64) (acc (list str))) -> (list str)
     (cond
       ((or (fx>= i n) (fx<= rem 0)) (reverse acc))
-      ((bi/jws? (byte s i)) (split-cls-go s (fx+ i 1) n rem acc))
+      ((bi/jws? (lim/lim-b-at s i)) (split-cls-go s (fx+ i 1) n rem acc))
       (t
        (let ((e (scan-non-ws s i n)))
          (split-cls-go s e n (fx- rem 1) (cons (sub s i e) acc))))))
@@ -104,7 +105,7 @@
   (def- camel-to-data-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((not (_cu/ds-char-ok? b)) "")
           ((and (fx>= b 65) (fx<= b 90))
@@ -128,7 +129,7 @@
   (def- find-sel-sep ((s str) (i i64) (n i64) (ch i64) (brk i64) (q i64)) -> i64
     (if (fx>= i n)
       -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx> q 0) (find-sel-sep s (fx+ i 1) n ch brk (if (fx= b q) 0 q)))
           ((or (fx= b 34) (fx= b 39)) (find-sel-sep s (fx+ i 1) n ch brk b))
@@ -141,7 +142,7 @@
   (def- scan-sel-ident ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx= b 35) (fx= b 46) (fx= b 91) (fx= b 93) (bi/jws? b))
           i
           (scan-sel-ident s (fx+ i 1) n)))))
@@ -156,8 +157,8 @@
                (av0 (bi/fg-trim (sub inner (fx+ eqp 1) m)))
                (al (len av0))
                (av (if (and (fx>= al 2)
-                            (or (and (fx= (byte av0 0) 34) (fx= (byte av0 (fx- al 1)) 34))
-                                (and (fx= (byte av0 0) 39) (fx= (byte av0 (fx- al 1)) 39))))
+                            (or (and (fx= (lim/lim-b-at av0 0) 34) (fx= (lim/lim-b-at av0 (fx- al 1)) 34))
+                                (and (fx= (lim/lim-b-at av0 0) 39) (fx= (lim/lim-b-at av0 (fx- al 1)) 39))))
                      (sub av0 1 (fx- al 1))
                      av0)))
           (and (fx> (len ak) 0) (has attrs ak) (equal (get attrs ak) av))))))
@@ -166,7 +167,7 @@
   (def- match-compound-go ((s str) (i i64) (n i64) (tag str) (id str) (attrs (map str str))) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 42) (match-compound-go s (fx+ i 1) n tag id attrs))
           ((fx= b 35)
@@ -214,7 +215,7 @@
   (def- sel-has-combinator? ((s str) (i i64) (n i64) (brk i64) (q i64)) -> bool
     (if (fx>= i n)
       nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx> q 0) (sel-has-combinator? s (fx+ i 1) n brk (if (fx= b q) 0 q)))
           ((or (fx= b 34) (fx= b 39)) (sel-has-combinator? s (fx+ i 1) n brk b))
@@ -223,8 +224,8 @@
           ((fx> brk 0) (sel-has-combinator? s (fx+ i 1) n brk 0))
           ((or (fx= b 62) (fx= b 43) (fx= b 126)) t)
           ((and (bi/jws? b)
-                (let ((prev (if (fx> i 0) (byte s (fx- i 1)) 44))
-                      (next (let ((j (bi/skip-jws s (fx+ i 1) n))) (if (fx< j n) (byte s j) 44))))
+                (let ((prev (if (fx> i 0) (lim/lim-b-at s (fx- i 1)) 44))
+                      (next (let ((j (bi/skip-jws s (fx+ i 1) n))) (if (fx< j n) (lim/lim-b-at s j) 44))))
                   (and (not (fx= prev 44)) (not (fx= next 44)))))
            t)
           (t (sel-has-combinator? s (fx+ i 1) n brk 0))))))
@@ -264,13 +265,13 @@
       ((fx> d max-d) nil)
       ((fx>= i n) t)
       (in-str
-       (let ((b (byte s i)))
+       (let ((b (lim/lim-b-at s i)))
          (cond
            ((fx= b 92) (json-depth-go s (fx+ i 2) n d max-d t))
            ((fx= b 34) (json-depth-go s (fx+ i 1) n d max-d nil))
            (t (json-depth-go s (fx+ i 1) n d max-d t)))))
       (t
-       (let ((b (byte s i)))
+       (let ((b (lim/lim-b-at s i)))
          (cond
            ((fx= b 34) (json-depth-go s (fx+ i 1) n d max-d t))
            ((or (fx= b 91) (fx= b 123)) (json-depth-go s (fx+ i 1) n (fx+ d 1) max-d nil))
@@ -489,7 +490,7 @@
   (def- has-scheme? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 58) (fx> i 0))
           ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
@@ -586,7 +587,7 @@
         (has-csp? (v13-fetch-url-allowed? base-url url-s csp-s))
         ((or web? (fx> (len base-url) 0)
              (fx>= (bytes-find-byte url-s 0 58) 0)
-             (and (fx>= (len url-s) 2) (fx= (byte url-s 0) 47) (fx= (byte url-s 1) 47))
+             (and (fx>= (len url-s) 2) (fx= (lim/lim-b-at url-s 0) 47) (fx= (lim/lim-b-at url-s 1) 47))
              (not (se? (bytes-ascii-upcase meth-s) "GET")))
          (let ((plan (d11/dom-plan-fetch-json base-url url-s meth-s)))
            (if (and (fx>= (len plan) 11) (se? (sub plan 0 11) "{\"ok\":true,"))
