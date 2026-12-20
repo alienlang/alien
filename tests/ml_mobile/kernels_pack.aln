@@ -1,0 +1,524 @@
+;;; tests/ml_mobile/kernels_pack.aln -- Pure-Alien kernel bit-exact vector parser & KHV1 binary packer.
+;;; Parses the text records emitted by tests/ml_mobile/test_kernels_bitexact.aln in O(N) linear time,
+;;; validates every token/hex width/range/NUL-free invariant, and writes compact little-endian KHV1
+;;; binary fixtures consumed by tests/ml_mobile/kernels_harness.c across x86-64, AArch64, and Wasm32.
+;;;
+;;; KHV1 wire format:
+;;;   Header (8 B): "KHV1" + count:u32
+;;;   Record header (8 B): tag:u8 (1..24) + aux:u8 + rsv:u16 (=0) + n:u32
+;;;   Payload: exact little-endian u32/f32/raw-byte fields per tag (pinned to kernels_harness.c).
+
+(module kernels_pack
+  (export pack-kernel-lines pack-kernel-text self-test-kernels-pack emit-bad-khv1)
+
+  ;; KHV1 record tags (1..24), pinned in lockstep with tests/ml_mobile/kernels_harness.c.
+  (def- khv-tag ((kind str)) -> i64
+    (cond
+      ((equal kind "H2F") 1) ((equal kind "F2H") 2) ((equal kind "QA8") 3) ((equal kind "QA256") 4)
+      ((equal kind "DQ8") 5) ((equal kind "DQ4") 6) ((equal kind "DQ4K") 7) ((equal kind "DQ6K") 8)
+      ((equal kind "DL18") 9) ((equal kind "DL14") 10) ((equal kind "DL28") 11) ((equal kind "DL24") 12)
+      ((equal kind "DF32") 13) ((equal kind "DF16") 14) ((equal kind "SF32") 15) ((equal kind "SSQ") 16)
+      ((equal kind "SSQD") 17) ((equal kind "ARSC") 18) ((equal kind "ROPE") 19) ((equal kind "SILU") 20)
+      ((equal kind "F2H4") 21) ((equal kind "MAX") 22) ((equal kind "MIN") 23) ((equal kind "RELU") 24)
+      (t -1)))
+
+  ;; True when ASCII byte c is whitespace (space, LF, CR, or TAB).
+  (def- space-b? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)))
+
+  ;; True when binary string buf contains any NUL (0x00) byte.
+  (def- has-nul-loop ((buf str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte buf i) 0) t)
+      (t (has-nul-loop buf (fx+ i 1) n))))
+
+  ;; Advance past whitespace starting at pos in buf of length n.
+  (def- skip-ws ((buf str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (space-b? (byte buf pos))) (skip-ws buf (fx+ pos 1) n) pos))
+
+  ;; Scan end index of current non-whitespace token starting at pos in buf of length n.
+  (def- scan-tok ((buf str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (not (space-b? (byte buf pos)))) (scan-tok buf (fx+ pos 1) n) pos))
+
+  ;; Read next whitespace-delimited token; returns (cons tok next-pos) or (cons "" -1) at EOF.
+  (def- next-tok ((buf str) (pos i64) (n i64)) -> (pair str i64)
+    (if (fx< pos 0)
+      (cons "" -1)
+      (let ((p0 (skip-ws buf pos n)))
+        (if (fx>= p0 n)
+          (cons "" -1)
+          (let ((p1 (scan-tok buf p0 n))) (cons (sub buf p0 p1) p1))))))
+
+  ;; Decode one hex nibble byte to 0..15, or -1 if invalid.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Parse decimal unsigned integer (1..9 digits) into non-negative i64 or -1.
+  (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse decimal token s into non-negative i64 or -1 if malformed.
+  (def- parse-dec ((s str)) -> i64
+    (let ((n (len s))) (if (or (fx= n 0) (fx> n 9)) -1 (parse-dec-loop s 0 n 0))))
+
+  ;; Parse 1..8-char hex u32 token into non-negative i64 or -1.
+  (def- parse-u32-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (hex-val (byte s i))))
+        (if (fx< d 0) -1 (parse-u32-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+  ;; Parse 1..8-char hex u32 token s or return -1.
+  (def- parse-u32 ((s str)) -> i64
+    (let ((n (len s))) (if (or (fx= n 0) (fx> n 8)) -1 (parse-u32-loop s 0 n 0))))
+
+  ;; Encode u16 little-endian as a 2-byte binary string.
+  (def- le16 ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+  ;; Encode u32 little-endian as a 4-byte binary string.
+  (def- le32 ((v i64)) -> str
+    (bytes-concat
+      (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+            (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+
+  ;; Encode 8-byte KHV1 record header: (tag:u8 aux:u8 rsv:u16=0 n:u32).
+  (def- rec-hdr ((tag i64) (aux i64) (n i64)) -> str
+    (bytes-concat (list (bytes-byte tag) (bytes-byte aux) (le16 0) (le32 n))))
+
+  ;; Decode exact 2*n hex bytes from s into a binary string in O(n) via reversed list + bytes-concat.
+  (def- hex->bin-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((hi (hex-val (byte s (fx* i 2))))
+            (lo (hex-val (byte s (fx+ (fx* i 2) 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          ""
+          (hex->bin-loop s (fx+ i 1) n (cons (bytes-byte (fx+ (fxshl hi 4) lo)) acc))))))
+
+  ;; Decode hex string s of exact byte length nbytes (> 0), or "" if invalid.
+  (def- hex->bin ((s str) (nbytes i64)) -> str
+    (if (or (fx<= nbytes 0) (not (fx= (len s) (fx* nbytes 2)))) "" (hex->bin-loop s 0 nbytes nil)))
+
+  ;; Read count hex u32 tokens from buf starting at pos; returns (cons next-pos bin) or (cons -1 "").
+  (def- read-u32s ((buf str) (pos i64) (n i64) (count i64) (acc (list str))) -> (pair i64 str)
+    (if (fx<= count 0)
+      (cons pos (bytes-concat (reverse acc)))
+      (let ((tk (next-tok buf pos n)))
+        (if (fx< (cdr tk) 0)
+          (cons -1 "")
+          (let ((v (parse-u32 (car tk))))
+            (if (fx< v 0)
+              (cons -1 "")
+              (read-u32s buf (cdr tk) n (fx- count 1) (cons (le32 v) acc))))))))
+
+  ;; Read count hex byte blobs each of exact width bsz bytes; returns (cons next-pos bin) or (cons -1 "").
+  (def- read-blobs ((buf str) (pos i64) (n i64) (count i64) (bsz i64) (acc (list str))) -> (pair i64 str)
+    (if (fx<= count 0)
+      (cons pos (bytes-concat (reverse acc)))
+      (let ((tk (next-tok buf pos n)))
+        (if (fx< (cdr tk) 0)
+          (cons -1 "")
+          (let ((b (hex->bin (car tk) bsz)))
+            (if (fx= (len b) 0)
+              (cons -1 "")
+              (read-blobs buf (cdr tk) n (fx- count 1) bsz (cons b acc))))))))
+
+  ;; Helper result constructor for a malformed record.
+  (def- bad-rec () -> (pair i64 str) (cons -1 ""))
+
+  ;; Encode H2F (tag 1) or F2H (tag 2): two hex u32 tokens with 16-bit range guard.
+  (def- enc-h2f-f2h ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((t1 (next-tok buf pos n))
+           (t2 (next-tok buf (cdr t1) n))
+           (a (if (fx>= (cdr t1) 0) (parse-u32 (car t1)) -1))
+           (b (if (fx>= (cdr t2) 0) (parse-u32 (car t2)) -1)))
+      (if (or (fx< a 0) (fx< b 0)
+              (and (fx= tag 1) (fx> a 65535))
+              (and (fx= tag 2) (fx> b 65535)))
+        (bad-rec)
+        (cons (cdr t2) (bytes-concat (list (rec-hdr tag 0 0) (le32 a) (le32 b)))))))
+
+  ;; Encode QA8 (tag 3, blk=32, bsz=36) or QA256 (tag 4, blk=256, bsz=276).
+  (def- enc-qa ((tag i64) (blk i64) (bsz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tk (next-tok buf pos n))
+           (k (if (fx>= (cdr tk) 0) (parse-dec (car tk)) -1)))
+      (if (or (fx<= k 0) (not (fx= (mod k blk) 0)) (fx> k 65536))
+        (bad-rec)
+        (let ((xs (read-u32s buf (cdr tk) n k nil)))
+          (if (fx< (car xs) 0)
+            (bad-rec)
+            (let* ((ts (next-tok buf (car xs) n))
+                   (tp (next-tok buf (cdr ts) n))
+                   (st (if (fx>= (cdr ts) 0) (parse-u32 (car ts)) -1))
+                   (nb (fx* (fx/ k blk) bsz)))
+              (cond
+                ((or (fx< st 0) (fx< (cdr tp) 0)) (bad-rec))
+                ((fx= st 0)
+                 (let ((wb (hex->bin (car tp) nb)))
+                   (if (fx= (len wb) 0)
+                     (bad-rec)
+                     (cons (cdr tp) (bytes-concat (list (rec-hdr tag 0 k) (cdr xs) (le32 0) wb))))))
+                ((equal (car tp) "-")
+                 (cons (cdr tp) (bytes-concat (list (rec-hdr tag 0 k) (cdr xs) (le32 st)))))
+                (t (bad-rec)))))))))
+
+  ;; Encode DQ8/DQ4/DQ4K/DQ6K (tags 5..8): nb w_hex a_hex want_hex.
+  (def- enc-dot-qa ((tag i64) (max-nb i64) (wbsz i64) (absz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((t-nb (next-tok buf pos n))
+           (t-w (next-tok buf (cdr t-nb) n))
+           (t-a (next-tok buf (cdr t-w) n))
+           (t-r (next-tok buf (cdr t-a) n))
+           (nb (if (fx>= (cdr t-nb) 0) (parse-dec (car t-nb)) -1))
+           (want (if (fx>= (cdr t-r) 0) (parse-u32 (car t-r)) -1)))
+      (if (or (fx<= nb 0) (fx> nb max-nb) (fx< want 0))
+        (bad-rec)
+        (let* ((wb (hex->bin (car t-w) (fx* nb wbsz)))
+               (ab (if (fx> (len wb) 0) (hex->bin (car t-a) (fx* nb absz)) "")))
+          (if (or (fx= (len wb) 0) (fx= (len ab) 0))
+            (bad-rec)
+            (cons (cdr t-r) (bytes-concat (list (rec-hdr tag 0 nb) wb ab (le32 want)))))))))
+
+  ;; Encode DL18 (tag 9, qsz=128) or DL14 (tag 10, qsz=64): nb wq ws a want_0..want_3.
+  (def- enc-dl1 ((tag i64) (qsz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((t-nb (next-tok buf pos n))
+           (t-wq (next-tok buf (cdr t-nb) n))
+           (t-ws (next-tok buf (cdr t-wq) n))
+           (t-a (next-tok buf (cdr t-ws) n))
+           (nb (if (fx>= (cdr t-nb) 0) (parse-dec (car t-nb)) -1)))
+      (if (or (fx<= nb 0) (fx> nb 32) (fx< (cdr t-a) 0))
+        (bad-rec)
+        (let* ((wq (hex->bin (car t-wq) (fx* nb qsz)))
+               (ws (if (fx> (len wq) 0) (hex->bin (car t-ws) (fx* nb 8)) ""))
+               (ab (if (fx> (len ws) 0) (hex->bin (car t-a) (fx* nb 36)) ""))
+               (w4 (if (fx> (len ab) 0) (read-u32s buf (cdr t-a) n 4 nil) (bad-rec))))
+          (if (fx< (car w4) 0)
+            (bad-rec)
+            (cons (car w4) (bytes-concat (list (rec-hdr tag 0 nb) wq ws ab (cdr w4)))))))))
+
+  ;; Encode DL28 (tag 11, qsz=256) or DL24 (tag 12, qsz=128): m nb wq ws a_0..a_{m-1} want_0..want_{8*m-1}.
+  (def- enc-dl2 ((tag i64) (qsz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((t-m (next-tok buf pos n))
+           (t-nb (next-tok buf (cdr t-m) n))
+           (t-wq (next-tok buf (cdr t-nb) n))
+           (t-ws (next-tok buf (cdr t-wq) n))
+           (m (if (fx>= (cdr t-m) 0) (parse-dec (car t-m)) -1))
+           (nb (if (fx>= (cdr t-nb) 0) (parse-dec (car t-nb)) -1)))
+      (if (or (fx<= m 0) (fx> m 16) (fx<= nb 0) (fx> nb 32) (fx< (cdr t-ws) 0))
+        (bad-rec)
+        (let* ((wq (hex->bin (car t-wq) (fx* nb qsz)))
+               (ws (if (fx> (len wq) 0) (hex->bin (car t-ws) (fx* nb 16)) ""))
+               (as (if (fx> (len ws) 0) (read-blobs buf (cdr t-ws) n m (fx* nb 36) nil) (bad-rec)))
+               (ws4 (if (fx>= (car as) 0) (read-u32s buf (car as) n (fx* m 8) nil) (bad-rec))))
+          (if (fx< (car ws4) 0)
+            (bad-rec)
+            (cons (car ws4) (bytes-concat (list (rec-hdr tag m nb) wq ws (cdr as) (cdr ws4)))))))))
+
+  ;; Encode DF32 (tag 13): n x_0..x_{n-1} y_0..y_{n-1} want.
+  (def- enc-df32 ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1)))
+      (if (or (fx<= cnt 0) (fx> cnt 65536))
+        (bad-rec)
+        (let ((xyw (read-u32s buf (cdr tn) n (fx+ (fx* cnt 2) 1) nil)))
+          (if (fx< (car xyw) 0)
+            (bad-rec)
+            (cons (car xyw) (bytes-concat (list (rec-hdr 13 0 cnt) (cdr xyw)))))))))
+
+  ;; Encode DF16 (tag 14): n off w_hex x_0..x_{n-1} want (w_hex is "-" when n=0).
+  (def- enc-df16 ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (to (next-tok buf (cdr tn) n))
+           (tw (next-tok buf (cdr to) n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1))
+           (off (if (fx>= (cdr to) 0) (parse-dec (car to)) -1)))
+      (if (or (fx< cnt 0) (fx> cnt 65536) (fx< off 0) (fx> off 3)
+              (fx> (fx+ (fx* cnt 2) off) 69632) (fx< (cdr tw) 0))
+        (bad-rec)
+        (let* ((wb (if (fx= cnt 0) (if (equal (car tw) "-") "OK" "") (hex->bin (car tw) (fx* cnt 2))))
+               (xw (if (fx> (len wb) 0) (read-u32s buf (cdr tw) n (fx+ cnt 1) nil) (bad-rec))))
+          (if (fx< (car xw) 0)
+            (bad-rec)
+            (cons (car xw) (bytes-concat (list (rec-hdr 14 off cnt) (if (fx= cnt 0) "" wb) (cdr xw)))))))))
+
+  ;; Encode SF32 (tag 15), SSQ (tag 16), SSQD (tag 17): n [mean] x_0..x_{n-1} want.
+  (def- enc-sum ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1)))
+      (if (or (fx< cnt 0) (fx> cnt 65536))
+        (bad-rec)
+        (let ((words (read-u32s buf (cdr tn) n (fx+ cnt (if (fx= tag 17) 2 1)) nil)))
+          (if (fx< (car words) 0)
+            (bad-rec)
+            (cons (car words) (bytes-concat (list (rec-hdr tag 0 cnt) (cdr words)))))))))
+
+  ;; Encode ARSC (tag 18): n a b o[n] ot[n] want[n].
+  (def- enc-arsc ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1)))
+      (if (or (fx< cnt 0) (fx> cnt 65536))
+        (bad-rec)
+        (let ((words (read-u32s buf (cdr tn) n (fx+ (fx* cnt 3) 2) nil)))
+          (if (fx< (car words) 0)
+            (bad-rec)
+            (cons (car words) (bytes-concat (list (rec-hdr 18 0 cnt) (cdr words)))))))))
+
+  ;; Encode ROPE (tag 19): mode hd x[hd] cos[hd/2] sin[hd/2] want[hd].
+  (def- enc-rope ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tm (next-tok buf pos n))
+           (th (next-tok buf (cdr tm) n))
+           (mode (if (fx>= (cdr tm) 0) (parse-dec (car tm)) -1))
+           (hd (if (fx>= (cdr th) 0) (parse-dec (car th)) -1)))
+      (if (or (and (not (fx= mode 1)) (not (fx= mode 2)))
+              (fx<= hd 0) (fx> hd 512) (not (fx= (fxand hd 1) 0)))
+        (bad-rec)
+        (let ((words (read-u32s buf (cdr th) n (fx* hd 3) nil)))
+          (if (fx< (car words) 0)
+            (bad-rec)
+            (cons (car words) (bytes-concat (list (rec-hdr 19 mode hd) (cdr words)))))))))
+
+  ;; Encode SILU (tag 20): n has_up gate[n] [up[n]] want_status (want[n] | "-").
+  (def- enc-silu ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (tu (next-tok buf (cdr tn) n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1))
+           (hu (if (fx>= (cdr tu) 0) (parse-dec (car tu)) -1)))
+      (if (or (fx< cnt 0) (fx> cnt 1024) (and (not (fx= hu 0)) (not (fx= hu 1))))
+        (bad-rec)
+        (let ((ins (read-u32s buf (cdr tu) n (if (fx= hu 1) (fx* cnt 2) cnt) nil)))
+          (if (fx< (car ins) 0)
+            (bad-rec)
+            (let* ((ts (next-tok buf (car ins) n))
+                   (st (if (fx>= (cdr ts) 0) (parse-u32 (car ts)) -1)))
+              (cond
+                ((fx< st 0) (bad-rec))
+                ((fx= st 0)
+                 (let ((ws (read-u32s buf (cdr ts) n cnt nil)))
+                   (if (fx< (car ws) 0)
+                     (bad-rec)
+                     (cons (car ws) (bytes-concat (list (rec-hdr 20 hu cnt) (cdr ins) (le32 0) (cdr ws)))))))
+                (t
+                 (let ((td (next-tok buf (cdr ts) n)))
+                   (if (and (fx>= (cdr td) 0) (equal (car td) "-"))
+                     (cons (cdr td) (bytes-concat (list (rec-hdr 20 hu cnt) (cdr ins) (le32 st))))
+                     (bad-rec)))))))))))
+
+  ;; Encode F2H4 (tag 21): n off x[n] want_status payload (payload is "-" on error or n=0).
+  (def- enc-f2h4 ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tn (next-tok buf pos n))
+           (to (next-tok buf (cdr tn) n))
+           (cnt (if (fx>= (cdr tn) 0) (parse-dec (car tn)) -1))
+           (off (if (fx>= (cdr to) 0) (parse-dec (car to)) -1))
+           (nb (fx* cnt 2)))
+      (if (or (fx< cnt 0) (fx> cnt 65536) (fx< off 0) (fx> off 3) (fx> (fx+ (fx+ nb off) 64) 73792))
+        (bad-rec)
+        (let ((xs (read-u32s buf (cdr to) n cnt nil)))
+          (if (fx< (car xs) 0)
+            (bad-rec)
+            (let* ((ts (next-tok buf (car xs) n))
+                   (tp (next-tok buf (cdr ts) n))
+                   (st (if (fx>= (cdr ts) 0) (parse-u32 (car ts)) -1)))
+              (cond
+                ((or (fx< st 0) (fx< (cdr tp) 0)) (bad-rec))
+                ((and (fx= st 0) (fx> cnt 0))
+                 (let ((wb (hex->bin (car tp) nb)))
+                   (if (fx= (len wb) 0)
+                     (bad-rec)
+                     (cons (cdr tp) (bytes-concat (list (rec-hdr 21 off cnt) (cdr xs) (le32 0) wb))))))
+                ((equal (car tp) "-")
+                 (cons (cdr tp) (bytes-concat (list (rec-hdr 21 off cnt) (cdr xs) (le32 st)))))
+                (t (bad-rec)))))))))
+
+  ;; Encode MAX (22), MIN (23), or RELU (24): 3 or 2 hex u32 tokens.
+  (def- enc-cmp ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let ((ws (read-u32s buf pos n (if (fx= tag 24) 2 3) nil)))
+      (if (fx< (car ws) 0) (bad-rec) (cons (car ws) (bytes-concat (list (rec-hdr tag 0 0) (cdr ws)))))))
+
+  ;; Dispatch one text record by KHV1 tag 1..24.
+  (def- enc-one ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (cond
+      ((or (fx= tag 1) (fx= tag 2)) (enc-h2f-f2h tag buf pos n))
+      ((fx= tag 3) (enc-qa 3 32 36 buf pos n))
+      ((fx= tag 4) (enc-qa 4 256 276 buf pos n))
+      ((fx= tag 5) (enc-dot-qa 5 2048 34 36 buf pos n))
+      ((fx= tag 6) (enc-dot-qa 6 2048 18 36 buf pos n))
+      ((fx= tag 7) (enc-dot-qa 7 256 144 276 buf pos n))
+      ((fx= tag 8) (enc-dot-qa 8 256 210 276 buf pos n))
+      ((fx= tag 9) (enc-dl1 9 128 buf pos n))
+      ((fx= tag 10) (enc-dl1 10 64 buf pos n))
+      ((fx= tag 11) (enc-dl2 11 256 buf pos n))
+      ((fx= tag 12) (enc-dl2 12 128 buf pos n))
+      ((fx= tag 13) (enc-df32 buf pos n))
+      ((fx= tag 14) (enc-df16 buf pos n))
+      ((or (fx= tag 15) (fx= tag 16) (fx= tag 17)) (enc-sum tag buf pos n))
+      ((fx= tag 18) (enc-arsc buf pos n))
+      ((fx= tag 19) (enc-rope buf pos n))
+      ((fx= tag 20) (enc-silu buf pos n))
+      ((fx= tag 21) (enc-f2h4 buf pos n))
+      ((or (fx= tag 22) (fx= tag 23) (fx= tag 24)) (enc-cmp tag buf pos n))
+      (t (bad-rec))))
+
+  ;; Parse and encode all records from buf starting at pos; returns (cons count rev-chunks) or (cons -1 err).
+  (def- parse-recs ((buf str) (pos i64) (n i64) (seen i64) (acc (list str))) -> (pair i64 (list str))
+    (let ((tk (next-tok buf pos n)))
+      (if (fx< (cdr tk) 0)
+        (cons seen acc)
+        (let ((tag (khv-tag (car tk))))
+          (if (fx< tag 0)
+            (cons -1 (list (cat "unknown record kind " (car tk))))
+            (let ((r (enc-one tag buf (cdr tk) n)))
+              (if (fx< (car r) 0)
+                (cons -1 (list (cat "malformed record " (str (fx+ seen 1)))))
+                (parse-recs buf (car r) n (fx+ seen 1) (cons (cdr r) acc)))))))))
+
+  ;; Parse full "COUNT n\n..." text into KHV1 binary string; returns (cons 0 bin) or (cons -1 err).
+  (def pack-kernel-text ((txt str)) -> (pair i64 str)
+    (let ((n (len txt)))
+      (if (has-nul-loop txt 0 n)
+        (cons -1 "vector file holds a NUL byte")
+        (let* ((t0 (next-tok txt 0 n))
+               (t1 (next-tok txt (cdr t0) n))
+               (want (if (fx>= (cdr t1) 0) (parse-dec (car t1)) -1)))
+          (if (or (fx< (cdr t1) 0) (not (equal (car t0) "COUNT")) (fx<= want 0))
+            (cons -1 "vector file lacks a valid COUNT header")
+            (let ((res (parse-recs txt (cdr t1) n 0 nil)))
+              (cond
+                ((fx< (car res) 0) (cons -1 (car (cdr res))))
+                ((not (fx= (car res) want)) (cons -1 "record count differs from COUNT header"))
+                (t (cons 0 (bytes-concat (cons (bytes-concat (list "KHV1" (le32 want))) (reverse (cdr res)))))))))))))
+
+  ;; Pure adapter core: encode text lines and write out-path on success, or return (cons 1 exact-err-line)
+  ;; without writing out-path. Separated so self-test-kernels-pack verifies exact exit code and stderr line
+  ;; without emitting spurious [FAIL] lines during a passing suite run.
+  (def- pack-kernel-lines-res ((lines (list str)) (out-path str)) -> (pair i64 str) !fs
+    (let* ((txt (cat "COUNT " (cat (str (len lines)) (cat "\n" (cat (string-join lines "\n") "\n")))))
+           (res (pack-kernel-text txt)))
+      (if (fx< (car res) 0)
+        (cons 1 (cat "[FAIL] kernels_pack: " (cdr res)))
+        (progn (write-file out-path (cdr res)) (cons 0 "")))))
+
+  ;; Encode a list of text record lines directly into KHV1 binary file out-path; returns 0 on success, 1 on error.
+  (def pack-kernel-lines ((lines (list str)) (out-path str)) -> i64 (!io !fs)
+    (let ((r (pack-kernel-lines-res lines out-path)))
+      (if (fx= (car r) 0) 0 (progn (print-err (cdr r)) 1))))
+
+  ;; Repeat string s n times in O(n) via list + bytes-concat.
+  (def- rep-str ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+  ;; Emit 19 single-fault malformed KHV1 binary files (every guard canary carries a complete valid
+  ;; payload so removing its target guard fails cleanly rather than being masked by truncation,
+  ;; including 32-bit size_t wrap payloads for Wasm32).
+  ;; Returns (list (cons label (cons path exact-stderr))).
+  (def emit-bad-khv1 ((dir str)) -> (list (pair str (pair str str))) (!fs)
+    (let* ((z1 (bytes-byte 0))
+           (ok1 (bytes-concat (list (rec-hdr 1 0 0) (le32 15360) (le32 1065353216))))
+           (qa8-pay (bytes-concat (list (rep-str z1 128 nil) (le32 0) (rep-str z1 36 nil))))
+           (qa8-33-pay (bytes-concat (list (rep-str z1 132 nil) (le32 1))))
+           (rope-pay (rep-str z1 48 nil))
+           (dl28-17-pay (rep-str z1 1428 nil))
+           (z1k (rep-str z1 1024 nil))
+           (df16-oob-pay (bytes-concat (list (rep-str z1k 204 nil) (rep-str z1 10 nil))))
+           (f2h4-oob-pay (bytes-concat (list (rep-str z1k 216 nil) (rep-str z1 10 nil))))
+           (hdr1 (bytes-concat (list "KHV1" (le32 1))))
+           (hdr2 (bytes-concat (list "KHV1" (le32 2))))
+           (e-hdr "[FAIL] vector file lacks a valid KHV1 header\n")
+           (e-mal1 "[FAIL] malformed vector record 1\n")
+           (cases
+             (list (cons "an empty file" (cons "" e-hdr))
+                   (cons "bad KHV1 magic" (cons (bytes-concat (list "BAD!" (le32 1) ok1)) e-hdr))
+                   (cons "a COUNT of zero" (cons (bytes-concat (list "KHV1" (le32 0) ok1)) e-hdr))
+                   (cons "fewer records than COUNT"
+                         (cons (bytes-concat (list hdr2 ok1)) "[FAIL] record count 1 differs from the COUNT header\n"))
+                   (cons "more records than COUNT"
+                         (cons (bytes-concat (list hdr1 ok1 ok1)) "[FAIL] record count 2 differs from the COUNT header\n"))
+                   (cons "a truncated record header"
+                         (cons (bytes-concat (list hdr1 (bytes-byte 1) (bytes-byte 0))) e-mal1))
+                   (cons "a truncated H2F payload"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 1 0 0) (le32 15360))) e-mal1))
+                   (cons "a truncated SILU expected span"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 20 0 2) (le32 0) (le32 0) (le32 0) (le32 0))) e-mal1))
+                   (cons "a non-zero reserved field"
+                         (cons (bytes-concat (list hdr1 (bytes-byte 1) (bytes-byte 0) (le16 1) (le32 0)
+                                                   (le32 15360) (le32 1065353216))) e-mal1))
+                   (cons "a non-zero unused aux field (complete QA8 payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 3 1 32) qa8-pay)) e-mal1))
+                   (cons "an unknown record tag" (cons (bytes-concat (list hdr1 (rec-hdr 99 0 0))) e-mal1))
+                   (cons "an OOB H2F half value (>0xFFFF)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 1 0 0) (le32 65536) (le32 0))) e-mal1))
+                   (cons "an invalid QA8 length (k=33, complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 3 0 33) qa8-33-pay)) e-mal1))
+                   (cons "an invalid DL28 m=17 (complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 11 17 1) dl28-17-pay)) e-mal1))
+                   (cons "an OOB DF16 width (n=34817, complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 14 0 34817) df16-oob-pay)) e-mal1))
+                   (cons "an OOB F2H4 width (n=36865, complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 21 0 36865) f2h4-oob-pay)) e-mal1))
+                   (cons "an invalid ROPE mode=3 (complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 19 3 4) rope-pay)) e-mal1))
+                   (cons "a 32-bit wrap DF16 n=0x80000000 (wrap-complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 14 0 2147483648) (le32 0))) e-mal1))
+                   (cons "a 32-bit wrap DF32 n=0x40000001 (wrap-complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 13 0 1073741825) (le32 0) (le32 0) (le32 0))) e-mal1)))))
+      (write-bad-cases dir cases 0 nil)))
+
+  ;; Write bad KHV1 cases into dir/bad-khv1-<i>.bin and collect (label . (path . exact-stderr)).
+  (def- write-bad-cases ((dir str) (xs (list (pair str (pair str str)))) (i i64)
+                         (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str))) !fs
+    (if (null xs)
+      (reverse acc)
+      (let* ((it (car xs))
+             (p (cat dir (cat "/bad-khv1-" (cat (str i) ".bin")))))
+        (write-file p (car (cdr it)))
+        (write-bad-cases dir (cdr xs) (fx+ i 1) (cons (cons (car it) (cons p (cdr (cdr it)))) acc)))))
+
+  ;; Verify one negative text case fails pack-kernel-text with exact status -1 and exact full error string.
+  (def- chk-neg ((txt str) (want-err str)) -> i64
+    (let ((r (pack-kernel-text txt)))
+      (if (and (fx= (car r) -1) (equal (cdr r) want-err)) 0 1)))
+
+  ;; Self-test pure-Alien text vector parser on all 11 malformed text/NUL canaries (exact error equality)
+  ;; plus pack-kernel-lines adapter error exit status (1 on invalid input, no file written).
+  (def self-test-kernels-pack ((dir str)) -> i64 (!io !fs !fs-ro)
+    (let* ((ok1 "H2F 3c00 3f800000\n")
+           (qa8-nan (cat "QA8 32 7fc00000" (cat (rep-str " 00000000" 31 nil) " 5")))
+           (nul-txt (bytes-concat (list "COUNT" (bytes-byte 0) "x 1\nH2F 3c00 3f800000\n")))
+           (e-hdr "vector file lacks a valid COUNT header")
+           (e-cnt "record count differs from COUNT header")
+           (e-mal "malformed record 1")
+           (bad-out (cat dir "/should_not_exist.bin"))
+           (r-empty (pack-kernel-lines-res nil bad-out))
+           (r-bad (pack-kernel-lines-res (list "XYZ 1 2") bad-out))
+           (f-empty-lines (if (and (fx= (car r-empty) 1)
+                                   (equal (cdr r-empty) "[FAIL] kernels_pack: vector file lacks a valid COUNT header")
+                                   (null (sys-stat bad-out)))
+                            0 1))
+           (f-bad-lines (if (and (fx= (car r-bad) 1)
+                                 (equal (cdr r-bad) "[FAIL] kernels_pack: unknown record kind XYZ")
+                                 (null (sys-stat bad-out)))
+                          0 1))
+           (tot (+ (+ (+ (chk-neg "" e-hdr)
+                         (chk-neg ok1 e-hdr))
+                      (+ (chk-neg (cat "COUNT 0\n" ok1) e-hdr)
+                         (chk-neg (cat "COUNT 2\n" ok1) e-cnt)))
+                   (+ (+ (+ (chk-neg (cat "COUNT 1\n" (cat ok1 ok1)) e-cnt)
+                            (chk-neg "COUNT 1\nH2F 3c00\n" e-mal))
+                         (+ (chk-neg (cat "COUNT 1\n" (cat qa8-nan "\n")) e-mal)
+                            (chk-neg (cat "COUNT 1\n" (cat qa8-nan (cat " " (cat (rep-str "00" 36 nil) "\n")))) e-mal)))
+                      (+ (+ (chk-neg "COUNT 1\nH2F 3c00 03f800000\n" e-mal)
+                            (chk-neg "COUNT 1\nXYZ 1 2\n" "unknown record kind XYZ"))
+                         (+ (chk-neg nul-txt "vector file holds a NUL byte")
+                            (+ f-empty-lines f-bad-lines)))))))
+      (if (fx= tot 0)
+        (progn (print "[PASS] kernels_pack self-test: 11 exact text/NUL canaries + 2 adapter rejections verified") 0)
+        (progn (print-err "[FAIL] kernels_pack self-test failed") 1)))))
