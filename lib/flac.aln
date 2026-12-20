@@ -10,8 +10,8 @@
 ;;; raises. Decoding first scans every frame (header CRC-8, frame CRC-16, frame or sample numbering, stream
 ;;; parameters), so the true sample count is known and checked against STREAMINFO and AudioLimits before the
 ;;; output vector is allocated. With threads > 1 the verified frame list is split into byte-balanced runs that
-;;; `pmap-vec` decodes in parallel and joins in order; when the MD5 is verified, the runs form four waves and one
-;;; job of each wave's pmap-vec folds the previous wave into the stream MD5, so verification overlaps decoding.
+;;; `pmap-vec` decodes in parallel and joins in order; when the MD5 is verified, a 2-stage pipeline decodes the first
+;;; ~20% in wave 0 and overlaps its MD5 fold with decoding the remaining ~80% in wave 1.
 ;;; If the sync scan fails (a frame payload can imitate a header plus CRC-16), a bitstream-driven walk decodes each
 ;;; frame with its end unknown and resumes after its CRC-16. Decoded samples must fit the stream bit depth. A
 ;;; trailing 128-byte ID3v1 tag is skipped only when decoding to the input length fails.
@@ -116,9 +116,24 @@
     (if (null run) (ff/DOk (i64-vec-make 0 0))
       (ff/decode-run s run ch (ff/framerec-sample (car run)) (i64-vec-make (fx* (run-samples run) ch) 0))))
 
+  ;; Scalar tail copy of src[i .. n) into out[off + i ..) in unboxed u64.
+  (def- copy-lanes-tail ((out !i64-vec) (src i64-vec) (i i64) (n i64) (off i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (copy-lanes-tail (i64-vec-set out (fx+ off i) (u64->i64 (u64 (i64-vec-ref src i)))) src (fx+ i 1) n off)))
+
+  ;; 4x-unrolled unboxed u64 copy of src[0 .. n) into out at lane off (zero imul $8 / jo tag checks).
+  (def- copy-lanes4 ((out !i64-vec) (src i64-vec) (i i64) (n4 i64) (n i64) (off i64)) -> !i64-vec
+    (if (fx> i n4)
+      (copy-lanes-tail out src i n off)
+      (let* ((d (fx+ off i))
+             ((o0 !i64-vec) (i64-vec-set out d (u64->i64 (u64 (i64-vec-ref src i)))))
+             ((o1 !i64-vec) (i64-vec-set o0 (fx+ d 1) (u64->i64 (u64 (i64-vec-ref src (fx+ i 1))))))
+             ((o2 !i64-vec) (i64-vec-set o1 (fx+ d 2) (u64->i64 (u64 (i64-vec-ref src (fx+ i 2)))))))
+        (copy-lanes4 (i64-vec-set o2 (fx+ d 3) (u64->i64 (u64 (i64-vec-ref src (fx+ i 3))))) src (fx+ i 4) n4 n off))))
+
   ;; Copies src[0 .. n) into out at lane off.
   (def- copy-lanes ((out !i64-vec) (src i64-vec) (i i64) (n i64) (off i64)) -> !i64-vec
-    (if (fx>= i n) out (copy-lanes (i64-vec-set out (fx+ off i) (i64-vec-ref src i)) src (fx+ i 1) n off)))
+    (copy-lanes4 out src i (fx- n 4) n off))
 
   ;; Joins decoded runs in order into one vector, folding each run into the running MD5 when md5 is set (the first
   ;; error wins).
@@ -170,30 +185,18 @@
         ((ff/DOk v) (copy-parts parts (fx+ i 1) (copy-lanes out v 0 (len v) off) (fx+ off (len v))))
         ((ff/DErr _) out))))
 
-  ;; Wave pipeline: each pmap-vec decodes one wave of runs while one job folds the previous wave into the MD5,
-  ;; then the previous wave is copied into place; the last wave's MD5 is folded after the loop.
-  (def- waves ((s str) (ch i64) (nb i64) (groups (list (list (list ff/FrameRec)))) (prev (vec ff/Dres)) (m fc/Md5)
-               (out !i64-vec) (off i64)) -> (pair ff/Dres fc/Md5)
-    (let ((e (first-err prev 0)))
-      (cond
-        ((not (equal e "")) (cons (ff/DErr e) m))
-        ((null groups) (let ((m2 (md5-parts prev 0 m nb))) (cons (ff/DOk (copy-parts prev 0 out off)) m2)))
-        (t (let* ((jobs (apply vec (cons (JMd5 prev m) (decode-jobs (car groups) nil))))
-                  (rs (pmap-vec (lambda ((j Job)) -> JobOut (run-job s ch nb j)) jobs))
-                  (m2 (match (at rs 0) ((OMd5 x) x) ((ODec _) m)))
-                  (noff (fx+ off (parts-lanes prev 0 0))))
-             (waves s ch nb (cdr groups) (dec-results rs 1 nil) m2 (copy-parts prev 0 out off) noff))))))
-
-  ;; Groups runs into waves of k runs.
-  (def- group-runs ((runs (list (list ff/FrameRec))) (k i64) (cur (list (list ff/FrameRec))) (n i64)
-                    (acc (list (list (list ff/FrameRec))))) -> (list (list (list ff/FrameRec)))
-    (cond ((null runs) (reverse (if (null cur) acc (cons (reverse cur) acc))))
-          ((fx>= n k) (group-runs runs k nil 0 (cons (reverse cur) acc)))
-          (t (group-runs (cdr runs) k (cons (car runs) cur) (fx+ n 1) acc))))
+  ;; Splits recs at the first point whose byte span reaches target: returns (head . tail) in O(N).
+  (def- split-at-bytes ((recs (list ff/FrameRec)) (target i64) (bytes i64) (acc (list ff/FrameRec)))
+      -> (pair (list ff/FrameRec) (list ff/FrameRec))
+    (cond
+      ((null recs) (cons (reverse acc) nil))
+      ((and (fx>= bytes target) (pairp acc)) (cons (reverse acc) recs))
+      (t (let ((f (car recs)))
+           (split-at-bytes (cdr recs) target (fx+ bytes (fx- (ff/framerec-end f) (ff/framerec-offset f))) (cons f acc))))))
 
   ;; Decodes recs with threads parallel runs (sequentially when threads is 1 or there are few frames); the MD5 of
-  ;; the decoded stream (when md5 is set) is returned too. Without MD5 one pmap-vec decodes threads runs; with MD5
-  ;; four waves of threads runs each let the sequential MD5 of one wave overlap the decoding of the next.
+  ;; the decoded stream (when md5 is set) is returned too. With threads > 1 and MD5, a 2-stage pipeline decodes the
+  ;; first ~20% in wave 0, overlaps wave 0's MD5 with decoding the remaining ~80% in wave 1, then copies and folds.
   (def- decode-frames ((s str) (recs (list ff/FrameRec)) (ch i64) (total i64) (threads i64) (md5 bool) (bits i64))
       -> (pair ff/Dres str)
     (let* ((nb (fxshr (fx+ bits 7) 3))
@@ -205,10 +208,34 @@
         ((or (fx<= threads 1) (fx< (len recs) (fx* 2 threads)))
          (let ((r (ff/decode-run s recs ch 0 (i64-vec-make lanes 0))))
            (cons r (match r ((ff/DOk v) (if md5 (pcm/md5-samples v lanes bits) "")) ((ff/DErr _) "")))))
-        ((and md5 (fx>= (len recs) (fx* 8 threads)))
-         (let* ((runs (split-runs recs (fx+ (fx/ bytes (fx* 4 threads)) 1) nil 0 nil))
-                (j (waves s ch nb (group-runs runs threads nil 0 nil) (vec) (fc/md5-new) (i64-vec-make lanes 0) 0)))
-           (cons (car j) (fc/md5-final (cdr j)))))
+        ((and md5 (fx>= (len recs) (fx* 4 threads)))
+         (let* ((sp (split-at-bytes recs (fx+ (fx/ bytes 5) 1) 0 nil))
+                (head (car sp)) (tail (cdr sp)))
+           (if (null tail)
+             (let* ((runs (apply vec (split-runs recs (fx+ (fx/ bytes threads) 1) nil 0 nil)))
+                    (parts (pmap-vec (lambda ((r (list ff/FrameRec))) -> ff/Dres (decode-one s ch r)) runs))
+                    (j (join-runs parts 0 (i64-vec-make lanes 0) 0 (fc/md5-new) t nb)))
+               (cons (car j) (fc/md5-final (cdr j))))
+             (let* ((hbytes (fx- (ff/framerec-end (last-rec head)) (ff/framerec-offset (car head))))
+                    (tbytes (fx- bytes hbytes))
+                    (hruns (apply vec (split-runs head (fx+ (fx/ hbytes threads) 1) nil 0 nil)))
+                    (w0 (pmap-vec (lambda ((r (list ff/FrameRec))) -> ff/Dres (decode-one s ch r)) hruns))
+                    (e0 (first-err w0 0)))
+               (if (not (equal e0 ""))
+                 (cons (ff/DErr e0) "")
+                 (let* ((dth (if (fx> threads 1) (fx- threads 1) 1))
+                        (truns (split-runs tail (fx+ (fx/ tbytes dth) 1) nil 0 nil))
+                        (jobs (apply vec (cons (JMd5 w0 (fc/md5-new)) (decode-jobs truns nil))))
+                        (rs (pmap-vec (lambda ((j Job)) -> JobOut (run-job s ch nb j)) jobs))
+                        (m1 (match (at rs 0) ((OMd5 x) x) ((ODec _) (fc/md5-new))))
+                        (w1 (dec-results rs 1 nil))
+                        (e1 (first-err w1 0)))
+                   (if (not (equal e1 ""))
+                     (cons (ff/DErr e1) "")
+                     (let* (((out0 !i64-vec) (copy-parts w0 0 (i64-vec-make lanes 0) 0))
+                            (off1 (parts-lanes w0 0 0))
+                            (j (join-runs w1 0 out0 off1 m1 t nb)))
+                       (cons (car j) (fc/md5-final (cdr j)))))))))))
         (t
          (let* ((runs (split-runs recs (fx+ (fx/ bytes threads) 1) nil 0 nil))
                 (parts (pmap-vec (lambda ((r (list ff/FrameRec))) -> ff/Dres (decode-one s ch r)) (apply vec runs)))
