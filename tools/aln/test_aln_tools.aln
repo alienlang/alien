@@ -1,0 +1,1280 @@
+#!/usr/bin/env alien-run
+;;; tools/aln/test_aln_tools.aln -- End-to-end native smoke and failure-gate suite for tools/aln/*.aln
+;;;
+;;; Exercises aln_ckpt_tool, aln_scorecard_report, aln_recsys_runner, aln_serve_daemon,
+;;; aln_serve_engine, and the pure/FFI RecSys/ML suites against literal wire fixtures and
+;;; exact POSIX exit statuses.
+;;;
+;;; Usage:
+;;;   ./tools/aln/test_aln_tools.aln [bins] [engine] [rtlib] [compiler]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Configuration paths and shared environment threaded across all test phases.
+(struct Cfg
+  (bins str)
+  (engine str)
+  (rtlib str)
+  (compiler str)
+  (ckpt str)
+  (score str)
+  (runner str)
+  (serve str)
+  (serve-engine str)
+  (fixtures str)
+  (tmp str)
+  (ld-env (list (pair str (? str)))))
+
+;; Running daemon handle with its PID, bound port, stdout/stderr logs, and exit-code file.
+(struct Srv
+  (pid str)
+  (port str)
+  (out str)
+  (err str)
+  (rcf str))
+
+;; Background job handle with PID, output/error logs, and atomic exit-code file.
+(struct BgJob
+  (pid str)
+  (out str)
+  (err str)
+  (rcf str))
+
+;; Abort the suite with a uniform [FAIL] diagnostic caught by xa-cli-main for guaranteed cleanup.
+(def- fail! ((msg str)) -> any
+  (error (cat "[FAIL] " msg)))
+
+;; Assert a boolean condition, aborting with msg when false.
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (progn (fail! msg) nil)))
+
+;; Build an environment list prepending rtlib to LD_LIBRARY_PATH.
+(def- make-ld-env ((rtlib str)) -> (list (pair str (? str))) !exec
+  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+    (list (cons "LD_LIBRARY_PATH"
+                (if (or (null cur) (equal cur "")) rtlib (cat rtlib ":" cur))))))
+
+;; Build a binary string from a list of byte values 0..255 in O(n) time.
+(def- bytes-of-list ((bs (list i64)) (acc (list str))) -> str
+  (if (null bs)
+    (string-join (reverse acc) "")
+    (bytes-of-list (cdr bs) (cons (bytes-byte (fxand (car bs) 255)) acc))))
+
+;; Encode a non-negative 64-bit integer as 8 little-endian bytes.
+(def- le64-bytes ((v i64)) -> str
+  (bytes-of-list
+    (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255)
+          (fxand (fxshr v 32) 255) (fxand (fxshr v 40) 255) (fxand (fxshr v 48) 255) (fxand (fxshr v 56) 255))
+    nil))
+
+;; Repeat string chunk n times in O(n) total bytes via binary doubling.
+(def- repeat-fast ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-fast (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+    (t (repeat-fast (cat chunk chunk) (fxshr n 1) acc))))
+
+;; Encode one independent safetensors frame with 8-byte aligned JSON header and single 0x2A byte payload.
+(def- make-safe-frame ((header str)) -> str
+  (let* ((rem (fxand (len header) 7))
+         (pad (if (fx= rem 0) 0 (fx- 8 rem)))
+         (hlen (fx+ (len header) pad)))
+    (cat (le64-bytes hlen) header (repeat-fast " " pad "") (bytes-byte 42))))
+
+;; Append a PID or tab-separated PID+rcfile line to a cleanup tracking file under tmp.
+(def- record-pid ((tmp str) (name str) (line str)) -> bool (!fs !fs-ro !try)
+  (if (equal line "")
+    nil
+    (let* ((path (sh/path-join tmp name))
+           (prev (sh/read-file-or path "")))
+      (write-file path (cat prev line "\n"))
+      t)))
+
+;; Record a daemon PID paired with its atomic exit-code file so cleanup skips already-reaped daemons.
+(def- record-daemon ((tmp str) (pid str) (rcf str)) -> bool (!fs !fs-ro !try)
+  (if (equal pid "") nil (record-pid tmp ".daemon_pids" (cat pid " " rcf))))
+
+;; Parse tracked daemon lines ("pid rcf") keeping only PIDs whose .rc file has not yet appeared.
+(def- live-daemon-pids ((lines (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null lines)
+    (reverse acc)
+    (let* ((raw (s/trim (car lines)))
+           (sp (bytes-find-byte raw 0 32))
+           (dp (if (fx>= sp 0) (sub raw 0 sp) raw))
+           (rcf (if (fx>= sp 0) (s/trim (sub raw (fx+ sp 1) (len raw))) "")))
+      (live-daemon-pids
+        (cdr lines)
+        (if (and (not (equal dp "")) (or (equal rcf "") (not (sh/exists-p rcf)))) (cons dp acc) acc)))))
+
+;; True iff exact string needle appears in list xs.
+(def- str-member-p ((needle str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal needle (car xs)) t)
+    (t (str-member-p needle (cdr xs)))))
+
+;; Kill any tracked engine PID still parented by one of our live daemon PIDs (never a recycled PID).
+(def- kill-tracked-engines ((epids (list str)) (dpids (list str))) -> bool !exec
+  (if (null epids)
+    t
+    (let* ((p (s/trim (car epids)))
+           (pr (if (equal p "") nil (sh/exec-cmd (list "ps" "-o" "ppid=" "-p" p) "")))
+           (ppid (if (and (not (null pr)) (fx= (at pr 0) 0)) (s/trim (at pr 1)) "")))
+      (if (and (not (equal ppid "")) (str-member-p ppid dpids))
+        (sh/exec-cmd (list "kill" "-KILL" p) "")
+        nil)
+      (kill-tracked-engines (cdr epids) dpids))))
+
+;; Terminate all still-live tracked daemon PIDs.
+(def- kill-tracked-daemons ((dpids (list str))) -> bool !exec
+  (if (null dpids)
+    t
+    (let ((p (s/trim (car dpids))))
+      (if (not (equal p "")) (sh/exec-cmd (list "kill" p) "") nil)
+      (kill-tracked-daemons (cdr dpids)))))
+
+;; Read this process PID from /proc/self/stat, returning "" when unavailable.
+(def- self-pid-str () -> str (!fs-ro !try)
+  (let* ((txt (s/trim (sh/read-file-or "/proc/self/stat" "")))
+         (sp (bytes-find-byte txt 0 32)))
+    (if (fx> sp 0) (sub txt 0 sp) "")))
+
+;; Launch a detached parent-death watcher so HUP/INT/TERM/KILL still reaps tracked engines, daemons, and tmp.
+(def- start-signal-watcher ((tmp str)) -> bool (!fs-ro !exec !try)
+  (let ((me (self-pid-str)))
+    (if (equal me "")
+      nil
+      (let ((sh-body (cat "parent=\"$1\"; tmp=\"$2\"; "
+                          "( trap '' HUP; while kill -0 \"$parent\" 2>/dev/null; do [ -f \"$tmp/.clean_done\" ] && exit 0; sleep 0.2; done; "
+                          "[ -f \"$tmp/.clean_done\" ] && exit 0; "
+                          "live=\"\"; "
+                          "if [ -f \"$tmp/.daemon_pids\" ]; then "
+                          "while read -r dp rcf; do [ -n \"$dp\" ] && [ ! -e \"$rcf\" ] && live=\"$live $dp\"; done < \"$tmp/.daemon_pids\"; fi; "
+                          "if [ -f \"$tmp/.engine_pids\" ]; then "
+                          "while IFS= read -r ep; do [ -z \"$ep\" ] && continue; "
+                          "pp=$(ps -o ppid= -p \"$ep\" 2>/dev/null | tr -d ' ') || pp=\"\"; "
+                          "for dp in $live; do if [ -n \"$pp\" ] && [ \"$pp\" = \"$dp\" ]; then kill -KILL \"$ep\" 2>/dev/null || :; fi; done; "
+                          "done < \"$tmp/.engine_pids\"; fi; "
+                          "for dp in $live; do kill \"$dp\" 2>/dev/null || :; done; "
+                          "i=0; while [ \"$i\" -lt 40 ]; do still=0; "
+                          "for dp in $live; do kill -0 \"$dp\" 2>/dev/null && still=1; done; "
+                          "[ \"$still\" -eq 0 ] && break; sleep 0.05; i=$((i + 1)); done; "
+                          "for dp in $live; do kill -KILL \"$dp\" 2>/dev/null || :; done; "
+                          "sleep 0.1; rm -rf -- \"$tmp\" ) </dev/null >/dev/null 2>&1 &")))
+        (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" sh-body "sh" me tmp) "") 0) 0)))))
+
+;; Poll until all given PIDs have exited (up to tries * 0.05s), then SIGKILL any stragglers.
+(def- wait-pids-exit ((pids (list str)) (tries i64)) -> bool !exec
+  (cond
+    ((null pids) t)
+    ((fx<= tries 0)
+     (progn (kill-pids-sig pids "-KILL") (sleep-s "0.05") t))
+    ((any-pid-alive-p pids)
+     (progn (sleep-s "0.05") (wait-pids-exit pids (fx- tries 1))))
+    (t (progn (sleep-s "0.05") t))))
+
+;; True iff any PID in pids is still alive.
+(def- any-pid-alive-p ((pids (list str))) -> bool !exec
+  (cond
+    ((null pids) nil)
+    ((pid-alive-p (car pids)) t)
+    (t (any-pid-alive-p (cdr pids)))))
+
+;; Send signal sig (e.g. "-KILL") to each non-empty PID in pids.
+(def- kill-pids-sig ((pids (list str)) (sig str)) -> bool !exec
+  (if (null pids)
+    t
+    (let ((p (s/trim (car pids))))
+      (if (not (equal p "")) (sh/exec-cmd (list "kill" sig p) "") nil)
+      (kill-pids-sig (cdr pids) sig))))
+
+;; Best-effort cleanup of live tracked engines, live tracked daemons, and scratch directory.
+(def- cleanup-all ((tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((_mark (xa-try (lambda () (write-file (sh/path-join tmp ".clean_done") "1\n"))))
+         (dlines (s/split-lines (sh/read-file-or (sh/path-join tmp ".daemon_pids") "")))
+         (dpids (live-daemon-pids dlines nil))
+         (epids (s/split-lines (sh/read-file-or (sh/path-join tmp ".engine_pids") ""))))
+    (kill-tracked-engines epids dpids)
+    (kill-tracked-daemons dpids)
+    (wait-pids-exit dpids 40)
+    (sh/rm-rf tmp)))
+
+;; Run argv under timeout secs with optional env, asserting exit status equals expected; returns #(rc out err).
+(def- run-expect-rc ((secs i64) (env (list (pair str (? str)))) (expected i64) (argv (list str)) (label str)) -> (vec any) (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout secs env argv ""))
+         (rc (at r 0)))
+    (if (fx= rc expected)
+      r
+      (progn
+        (fail! (cat label ": expected status " (str expected) ", got " (str rc)
+                    (if (equal (at r 2) "") "" (cat " (stderr: " (s/trim (at r 2)) ")"))))
+        r))))
+
+;; Return t iff txt contains JSON `"key"` followed by optional whitespace, `:`, optional whitespace, and val.
+(def- json-kv-scan ((txt str) (kpat str) (val str) (pos i64) (n i64)) -> bool
+  (let ((hit (string-find txt kpat pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((i (skip-ws txt (fx+ hit (len kpat)) n)))
+        (if (and (fx< i n) (fx= (byte txt i) 58))
+          (let ((j (skip-ws txt (fx+ i 1) n)))
+            (if (and (fx<= (fx+ j (len val)) n) (string-eq-at txt j val))
+              t
+              (json-kv-scan txt kpat val (fx+ hit 1) n)))
+          (json-kv-scan txt kpat val (fx+ hit 1) n))))))
+
+;; Advance index past ASCII whitespace (space, tab, LF, CR).
+(def- skip-ws ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((b (byte s0 i)))
+             (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    (skip-ws s0 (fx+ i 1) n)
+    i))
+
+;; Return t iff JSON text contains key mapped to literal value token val.
+(def- json-kv-p ((txt str) (key str) (val str)) -> bool
+  (json-kv-scan txt (cat "\"" key "\"") val 0 (len txt)))
+
+;; Count lines in lines that match want exactly.
+(def- count-exact-lines ((lines (list str)) (want str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-exact-lines (cdr lines) want (if (equal (car lines) want) (fx+ acc 1) acc))))
+
+;; True iff txt contains at least one line matching want exactly.
+(def- has-exact-line-p ((txt str) (want str)) -> bool
+  (fx> (count-exact-lines (s/split-lines txt) want 0) 0))
+
+;; True iff txt contains needle without an immediately preceding backslash escape.
+(def- has-unescaped-scan ((txt str) (needle str) (pos i64)) -> bool
+  (let ((hit (string-find txt needle pos)))
+    (cond
+      ((fx< hit 0) nil)
+      ((or (fx= hit 0) (not (fx= (byte txt (fx- hit 1)) 92))) t)
+      (t (has-unescaped-scan txt needle (fx+ hit 1))))))
+
+;; Extract non-negative integer immediately following `"key":` inside a JSON object slice, or -1 if absent.
+(def- scan-uint-digits ((s0 str) (i i64) (n i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i n)
+    (if any acc -1)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (scan-uint-digits s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (any acc)
+        (t -1)))))
+
+;; Extract non-negative integer value of `"key":<digits>` inside txt, or -1 if not found.
+(def- json-uint-field ((txt str) (key str)) -> i64
+  (let* ((pat (cat "\"" key "\""))
+         (n (len txt))
+         (hit (string-find txt pat 0)))
+    (if (fx< hit 0)
+      -1
+      (let ((i (skip-ws txt (fx+ hit (len pat)) n)))
+        (if (and (fx< i n) (fx= (byte txt i) 58))
+          (scan-uint-digits txt (skip-ws txt (fx+ i 1) n) n 0 nil)
+          -1)))))
+
+;; Extract the `{...}` object substring immediately following `"demo":` in metrics JSON.
+(def- extract-demo-obj ((txt str)) -> str
+  (let ((hit (string-find txt "\"demo\":{" 0)))
+    (if (fx< hit 0)
+      ""
+      (let* ((start (fx+ hit 7))
+             (end (bytes-find-byte txt start 125)))
+        (if (fx< end 0) "" (sub txt start (fx+ end 1)))))))
+
+;; Sleep for a short fixed duration string (e.g. "0.1" or "0.5").
+(def- sleep-s ((dur str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "sleep" dur) "") 0) 0))
+
+;; Poll until file path exists and has non-empty trimmed content, returning it or "".
+(def- poll-file-nonempty ((path str) (tries i64)) -> str (!fs-ro !exec !try)
+  (cond
+    ((fx<= tries 0) "")
+    ((sh/file-p path)
+     (let ((v (s/trim (sh/read-file-or path ""))))
+       (if (not (equal v "")) v (progn (sleep-s "0.02") (poll-file-nonempty path (fx- tries 1))))))
+    (t (progn (sleep-s "0.02") (poll-file-nonempty path (fx- tries 1))))))
+
+;; Launch a command asynchronously with stdout, stderr, atomic PID file, and atomic exit-code file.
+(def- spawn-bg ((env (list (pair str (? str)))) (prefix str) (argv (list str))) -> BgJob (!fs-ro !exec !try)
+  (let* ((out (cat prefix ".out"))
+         (err (cat prefix ".err"))
+         (pidf (cat prefix ".pid"))
+         (rcf (cat prefix ".rc"))
+         (sh-body "out=\"$1\"; err=\"$2\"; pidf=\"$3\"; rcf=\"$4\"; shift 4; ( \"$@\" >\"$out\" 2>\"$err\" </dev/null & p=$!; printf '%s\\n' \"$p\" >\"$pidf.tmp\"; mv -f \"$pidf.tmp\" \"$pidf\"; wait \"$p\"; rc=$?; printf '%s\\n' \"$rc\" >\"$rcf.tmp\"; mv -f \"$rcf.tmp\" \"$rcf\" ) >/dev/null 2>&1 &")
+         (cmd (append (list "/bin/sh" "-c" sh-body "sh" out err pidf rcf) argv))
+         (r (sh/exec-env env cmd "")))
+    (assert! (fx= (at r 0) 0) (cat "spawn-bg failed: " (at r 2)))
+    (let ((pid (poll-file-nonempty pidf 250)))
+      (assert! (not (equal pid "")) (cat "spawn-bg did not record pid for " prefix))
+      (make-bgjob pid out err rcf))))
+
+;; Wait up to tries * 0.05s for a BgJob's atomic exit-code file and return its integer status (-1 on timeout).
+(def- wait-bg ((job BgJob) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (let ((rcf (bgjob-rcf job)))
+    (cond
+      ((sh/file-p rcf)
+       (let ((v (s/parse-int-strict (s/trim (sh/read-file-or rcf "")))))
+         (if (null v) -1 v)))
+      ((fx<= tries 0) -1)
+      (t (progn (sleep-s "0.05") (wait-bg job (fx- tries 1)))))))
+
+;; True iff process pid currently exists (kill -0 succeeds).
+(def- pid-alive-p ((pid str)) -> bool !exec
+  (if (equal pid "") nil (fx= (at (sh/exec-cmd (list "kill" "-0" pid) "") 0) 0)))
+
+;; Return the first direct child PID of ppid via ps, or "".
+(def- first-child-pid ((ppid str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "ps" "-o" "pid=" "--ppid" ppid) ""))
+         (lines (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil)))
+    (first-nonempty-line lines)))
+
+;; Return the first trimmed non-empty line in xs, or "".
+(def- first-nonempty-line ((xs (list str))) -> str
+  (if (null xs)
+    ""
+    (let ((t0 (s/trim (car xs))))
+      (if (equal t0 "") (first-nonempty-line (cdr xs)) t0))))
+
+;; Find a line starting with pfx in txt, returning the full line or "".
+(def- find-line-prefix ((lines (list str)) (pfx str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) pfx) (car lines))
+    (t (find-line-prefix (cdr lines) pfx))))
+
+;; Extract decimal port from a `LISTENING <host>:<port>...` line, or "".
+(def- parse-listening-port ((line str) (pfx str)) -> str
+  (if (not (s/starts-with line pfx))
+    ""
+    (let* ((rest (sub line (len pfx) (len line)))
+           (end (scan-digits-end rest 0 (len rest))))
+      (if (fx> end 0) (sub rest 0 end) ""))))
+
+;; Return index of first non-digit byte in s0 starting at i.
+(def- scan-digits-end ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s0 i) 48) (fx<= (byte s0 i) 57))
+    (scan-digits-end s0 (fx+ i 1) n)
+    i))
+
+;; Poll daemon stdout until a `LISTENING ` line appears or the daemon exits or times out.
+(def- wait-listening ((job BgJob) (tries i64)) -> str (!fs-ro !exec !try)
+  (let* ((txt (sh/read-file-or (bgjob-out job) ""))
+         (line (find-line-prefix (s/split-lines txt) "LISTENING ")))
+    (cond
+      ((not (equal line "")) line)
+      ((or (fx<= tries 0) (sh/file-p (bgjob-rcf job)) (not (pid-alive-p (bgjob-pid job)))) "")
+      (t (progn (sleep-s "0.1") (wait-listening job (fx- tries 1)))))))
+
+;; Start aln_serve_daemon in background, verify loopback LISTENING line, and record PID for cleanup.
+(def- start-server ((cfg Cfg) (log-pfx str) (args (list str))) -> Srv (!io !fs !fs-ro !exec !try)
+  (let* ((job (spawn-bg (cfg-ld-env cfg) log-pfx (cons (cfg-serve cfg) args)))
+         (pid (bgjob-pid job)))
+    (record-daemon (cfg-tmp cfg) pid (bgjob-rcf job))
+    (let ((line (wait-listening job 300)))
+      (if (equal line "")
+        (progn
+          (print-err (sh/read-file-or (bgjob-err job) ""))
+          (fail! (cat "model server did not start: " (string-join args " ")))
+          (make-srv pid "" (bgjob-out job) (bgjob-err job) (bgjob-rcf job)))
+        (let ((port (parse-listening-port line "LISTENING 127.0.0.1:")))
+          (assert! (not (equal port "")) "model server did not bind loopback by default")
+          (make-srv pid port (bgjob-out job) (bgjob-err job) (bgjob-rcf job)))))))
+
+;; Stop a running daemon cleanly and wait for its monitor subshell to reap it.
+(def- stop-server ((srv Srv)) -> bool (!fs-ro !exec !try)
+  (let ((pid (srv-pid srv)))
+    (sh/exec-cmd (list "kill" pid) "")
+    (let ((rc (wait-bg (make-bgjob pid (srv-out srv) (srv-err srv) (srv-rcf srv)) 100)))
+      (if (fx< rc 0) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+      t)))
+
+;; Run one client request against srv and write stdout to out-path.
+(def- call-client ((cfg Cfg) (srv Srv) (out-path str) (args (list str))) -> str (!fs !fs-ro !exec)
+  (let* ((argv (append (list (cfg-serve cfg) "client" "--port" (srv-port srv)) args))
+         (r (run-expect-rc 60 (cfg-ld-env cfg) 0 argv (cat "client " (string-join args " ")))))
+    (write-file out-path (at r 1))
+    (at r 1)))
+
+;; Assert a client request returns exact `STATUS <code>` line and return its full output.
+(def- expect-http ((cfg Cfg) (srv Srv) (code i64) (out-path str) (args (list str))) -> str (!io !fs !fs-ro !exec)
+  (let ((out (call-client cfg srv out-path args)))
+    (if (has-exact-line-p out (cat "STATUS " (str code)))
+      out
+      (progn
+        (print-err out)
+        (fail! (cat "expected HTTP " (str code) ": " (string-join args " ")))
+        out))))
+
+;; Issue a POST /predict/<model> request expecting HTTP code and return its output.
+(def- predict ((cfg Cfg) (srv Srv) (code i64) (model str) (body str)) -> str (!io !fs !fs-ro !exec)
+  (expect-http cfg srv code (sh/path-join (cfg-tmp cfg) "http.out")
+               (list "--method" "POST" "--path" (cat "/predict/" model) "--body" body)))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Checkpoint tool (aln_ckpt_tool)
+;; ---------------------------------------------------------------------------
+
+;; Build 4,096 empty tensor manifest rows in O(n) time to test large manifest handling.
+(def- build-many-manifest ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat "[" (string-join (reverse acc) ",") "]\n")
+    (build-many-manifest
+      (fx+ i 1) n
+      (cons (cat "{\"name\":\"t" (str i) "\",\"dtype\":\"U8\",\"rank\":1,\"shape\":[0],\"bytes\":0,\"offset\":0}") acc))))
+
+;; Fill a 2048-byte padded payload buffer for the 8 aligned tensors (padding byte 170, b[0]=0, b[1]=255).
+(def- fill-padded-bytes ((offs (list i64)) (lens (list i64)) (v i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (null offs)
+    (put (put m 0 0) 1 255)
+    (fill-padded-one (car offs) 0 (car lens) v m (cdr offs) (cdr lens))))
+
+;; Inner loop filling one tensor span in the 2048-byte padded payload map.
+(def- fill-padded-one ((off i64) (j i64) (n i64) (v i64) (m (map i64 i64))
+                       (roffs (list i64)) (rlens (list i64))) -> (map i64 i64)
+  (if (fx>= j n)
+    (fill-padded-bytes roffs rlens v m)
+    (fill-padded-one off (fx+ j 1) n (fx+ v 1) (put m (fx+ off j) (fxand (fx* v 37) 255)) roffs rlens)))
+
+;; Materialize 0..n-1 from byte map with default fill byte defb in O(n).
+(def- materialize-bytes ((i i64) (n i64) (m (map i64 i64)) (defb i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (materialize-bytes (fx+ i 1) n m defb (cons (bytes-byte (get-or m i defb)) acc))))
+
+;; Build the tight 36-byte reference binary matching the 8 aligned tensors.
+(def- build-padded-tight ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let* ((v (fx+ i 1))
+           (b (cond ((fx= i 0) 0) ((fx= i 1) 255) (t (fxand (fx* v 37) 255)))))
+      (build-padded-tight (fx+ i 1) n (cons (bytes-byte b) acc)))))
+
+;; Build the 256-byte repeating pattern block for multi-chunk (> 1 MiB) streaming tests.
+(def- build-stream-block ((i i64) (acc (list str))) -> str
+  (if (fx>= i 256)
+    (string-join (reverse acc) "")
+    (build-stream-block (fx+ i 1) (cons (bytes-byte (fxand (fx+ (fx* i 7) 3) 255)) acc))))
+
+;; Assert a malformed manifest fails to-safetensors with status 2 and creates no destination file.
+(def- reject-to-safe ((cfg Cfg) (case-name str) (json-body str) (bin-path str)) -> bool (!fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (jp (sh/path-join tmp (cat "bad-" case-name ".json")))
+         (sp (sh/path-join tmp (cat "bad-" case-name ".safetensors"))))
+    (write-file jp (cat json-body "\n"))
+    (run-expect-rc 30 nil 2 (list (cfg-ckpt cfg) "to-safetensors" jp bin-path sp) (cat "reject " case-name))
+    (assert! (not (sh/exists-p sp)) (cat "created output for malformed case: " case-name))))
+
+;; Run basic round-trip, independent safetensors frame, mismatch, 4096-row, and 64 MiB header tests.
+(def- test-ckpt-core ((cfg Cfg)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (ckpt (cfg-ckpt cfg))
+         (in-json (sh/path-join tmp "in.json"))
+         (in-bin (sh/path-join tmp "in.bin"))
+         (model-st (sh/path-join tmp "model.safetensors"))
+         (out-json (sh/path-join tmp "out.json"))
+         (out-bin (sh/path-join tmp "out.bin"))
+         (again-st (sh/path-join tmp "again.safetensors"))
+         (manifest "[{\"bytes\":4,\"dtype\":\"BF16\",\"name\":\"z\",\"offset\":0,\"rank\":1,\"shape\":[2]},{\"bytes\":0,\"dtype\":\"U8\",\"name\":\"empty\",\"offset\":4,\"rank\":2,\"shape\":[0,4]},{\"bytes\":1,\"dtype\":\"U8\",\"name\":\"a\",\"offset\":4,\"rank\":0,\"shape\":[]}]\n"))
+    (write-file in-json manifest)
+    (write-file in-bin (bytes-of-list (list 0 255 1 13 128) nil))
+    (let ((r1 (run-expect-rc 30 nil 0 (list ckpt "inspect" in-json) "ckpt inspect in.json")))
+      (assert! (s/contains (at r1 1) "\"payload_bytes\":5") "inspect payload_bytes=5"))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" in-json in-bin model-st) "ckpt to-safetensors")
+    (let ((r2 (run-expect-rc 30 nil 0 (list ckpt "inspect" model-st) "ckpt inspect safetensors")))
+      (assert! (s/contains (at r2 1) "\"format\":\"safetensors\"") "inspect format safetensors")
+      (assert! (s/contains (at r2 1) "\"payload_bytes\":5") "inspect safe payload_bytes=5"))
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" model-st out-json out-bin) "ckpt from-safetensors")
+    (assert! (sh/files-equal-p in-bin out-bin) "round-trip bin equal")
+    (assert! (sh/files-equal-p in-json out-json) "round-trip json equal")
+    (let ((r3 (run-expect-rc 30 nil 0 (list ckpt "verify" in-bin out-bin) "ckpt verify")))
+      (assert! (s/contains (at r3 1) "\"status\":\"PASS\"") "verify PASS")
+      (assert! (s/contains (at r3 1) "\"max_byte_diff\":0") "verify max_byte_diff=0"))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" out-json out-bin again-st) "ckpt repack")
+    (assert! (sh/files-equal-p model-st again-st) "repack safetensors byte-identical")
+    (test-ckpt-literal-and-bounds cfg in-json in-bin model-st out-bin)))
+
+;; Test independent safetensors frames, symlink input, verification failures, 4096 rows, and > 64 MiB header.
+(def- test-ckpt-literal-and-bounds ((cfg Cfg) (in-json str) (in-bin str) (model-st str) (out-bin str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (ckpt (cfg-ckpt cfg))
+         (lit-st (sh/path-join tmp "literal.safetensors"))
+         (sym-st (sh/path-join tmp "symlink.safetensors"))
+         (lit-json (sh/path-join tmp "literal.json"))
+         (lit-bin (sh/path-join tmp "literal.bin"))
+         (null-st (sh/path-join tmp "null-meta.safetensors"))
+         (scalar-bin (sh/path-join tmp "scalar.bin"))
+         (rep-st (sh/path-join tmp "repacked.safetensors"))
+         (bad-bin (sh/path-join tmp "bad.bin"))
+         (bad-st (sh/path-join tmp "bad.safetensors"))
+         (unpub-bin (sh/path-join tmp "unpublished.bin"))
+         (gap-json (sh/path-join tmp "gap.json"))
+         (gap-st (sh/path-join tmp "gap.safetensors"))
+         (many-json (sh/path-join tmp "many.json"))
+         (empty-bin (sh/path-join tmp "empty.bin"))
+         (many-st (sh/path-join tmp "many.safetensors"))
+         (many-oj (sh/path-join tmp "many-out.json"))
+         (many-ob (sh/path-join tmp "many-out.bin"))
+         (huge-st (sh/path-join tmp "huge-header.safetensors")))
+    (write-file lit-st (make-safe-frame "{\"x\":{\"dtype\":\"U8\",\"shape\":[],\"data_offsets\":[0,1]},\"__metadata__\":{\"format\":\"demo\"}}"))
+    (assert! (fx= (at (sh/exec-cmd (list "ln" "-s" "literal.safetensors" sym-st) "") 0) 0) "ln -s literal")
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" sym-st lit-json lit-bin) "from-safetensors symlink")
+    (write-file null-st (make-safe-frame "{\"x\":{\"dtype\":\"U8\",\"shape\":[],\"data_offsets\":[0,1]},\"__metadata__\":null}"))
+    (run-expect-rc 30 nil 0 (list ckpt "inspect" null-st) "inspect null metadata")
+    (write-file scalar-bin (bytes-byte 42))
+    (assert! (sh/files-equal-p scalar-bin lit-bin) "literal scalar bin equal")
+    (assert! (s/contains (read-file lit-json) "\"__metadata__\":{\"format\":\"demo\"}") "literal metadata preserved")
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" lit-json lit-bin rep-st) "repack literal")
+    (let ((rr (run-expect-rc 30 nil 0 (list ckpt "inspect" rep-st) "inspect repacked")))
+      (assert! (s/contains (at rr 1) "\"__metadata__\":{\"format\":\"demo\"}") "repacked metadata preserved"))
+    (let ((rk (run-expect-rc 30 nil 0 (list ckpt "verify" scalar-bin lit-bin) "verify fnv1a32")))
+      (assert! (s/contains (at rk 1) "\"fnv1a32_a\":789356349") "known fnv1a32 checksum"))
+    (write-file bad-bin (bytes-of-list (list 0 255 1 13 127) nil))
+    (let ((rm (run-expect-rc 30 nil 1 (list ckpt "verify" in-bin bad-bin) "verify mismatch")))
+      (assert! (s/contains (at rm 1) "\"max_byte_diff\":1") "mismatch max_byte_diff=1"))
+    (run-expect-rc 30 nil 1 (list ckpt "verify" in-bin scalar-bin) "verify length mismatch")
+    (write-file bad-st (bytes-of-list (list 255 255 255 255 255 255 255 255) nil))
+    (run-expect-rc 30 nil 2 (list ckpt "inspect" bad-st) "inspect truncated safetensors")
+    (run-expect-rc 30 nil 2 (list ckpt "to-safetensors" in-json in-bin in-bin) "refuse overwrite input")
+    (assert! (sh/files-equal-p in-bin out-bin) "in.bin preserved after overwrite refusal")
+    (run-expect-rc 30 nil 2 (list ckpt "from-safetensors" model-st in-json unpub-bin) "refuse overwrite json")
+    (assert! (not (sh/exists-p unpub-bin)) "partial output was not cleaned up")
+    (write-file gap-json "[{\"bytes\":1,\"dtype\":\"U8\",\"name\":\"x\",\"offset\":1,\"rank\":0,\"shape\":[]}]\n")
+    (run-expect-rc 30 nil 2 (list ckpt "to-safetensors" gap-json in-bin gap-st) "reject gap layout")
+    (assert! (not (sh/exists-p gap-st)) "created output for invalid layout")
+    (write-file many-json (build-many-manifest 0 4096 nil))
+    (write-file empty-bin "")
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" many-json empty-bin many-st) "4096-row to-safetensors")
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" many-st many-oj many-ob) "4096-row from-safetensors")
+    (assert! (s/contains (read-file many-oj) "\"name\":\"t4095\"") "4096-row t4095 present")
+    (assert! (sh/files-equal-p empty-bin many-ob) "4096-row empty bin equal")
+    (write-file huge-st (bytes-of-list (list 8 0 0 4 0 0 0 0) nil))
+    (assert! (fx= (at (sh/exec-cmd (list "truncate" "-s" "67108880" huge-st) "") 0) 0) "truncate huge-header")
+    (let ((rh (run-expect-rc 30 nil 2 (list ckpt "inspect" huge-st) "inspect >64 MiB header")))
+      (assert! (s/contains (at rh 2) "64 MiB") "explicit 64 MiB header limit diagnostic"))))
+
+;; Check that all normalized dtype names appear in inspect output.
+(def- check-all-dtypes ((txt str) (dts (list str))) -> bool
+  (if (null dts)
+    t
+    (progn
+      (assert! (s/contains txt (cat "\"dtype\":" (car dts))) (cat "missing normalized dtype " (car dts) " in inspect"))
+      (check-all-dtypes txt (cdr dts)))))
+
+;; Run 256B aligned/padded manifests, lowercase dtype normalization, >1 MiB streaming, and all rejection cases.
+(def- test-ckpt-padded-and-rejects ((cfg Cfg)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (ckpt (cfg-ckpt cfg))
+         (pad-json (sh/path-join tmp "padded.json"))
+         (pad-bin (sh/path-join tmp "padded.bin"))
+         (pad-tight (sh/path-join tmp "padded-tight.bin"))
+         (pad-st (sh/path-join tmp "padded.safetensors"))
+         (pad-oj (sh/path-join tmp "padded-out.json"))
+         (pad-ob (sh/path-join tmp "padded-out.bin"))
+         (pad-ag (sh/path-join tmp "padded-again.safetensors"))
+         (pad-ex (sh/path-join tmp "padded-exact.bin"))
+         (pad-ex-st (sh/path-join tmp "padded-exact.safetensors"))
+         (pm "{\"alignment\":256,\"__metadata__\":{\"suite\":\"aligned\"},\"tensors\":[{\"name\":\"t_fp8e5m2\",\"dtype\":\"fp8_e5m2\",\"shape\":[2],\"byte_offset\":1792,\"nbytes\":2},{\"name\":\"t_bf16\",\"dtype\":\"bfloat16\",\"shape\":[2],\"byte_offset\":0,\"nbytes\":4},{\"name\":\"t_f32\",\"dtype\":\"float32\",\"rank\":2,\"shape\":[1,2],\"byte_offset\":256,\"nbytes\":8},{\"name\":\"t_f16\",\"dtype\":\"float16\",\"shape\":[3],\"byte_offset\":512,\"nbytes\":6},{\"name\":\"t_empty\",\"dtype\":\"uint8\",\"shape\":[0,4],\"byte_offset\":768,\"nbytes\":0},{\"name\":\"t_i32\",\"dtype\":\"int32\",\"shape\":[1],\"byte_offset\":768,\"nbytes\":4},{\"name\":\"t_i64\",\"dtype\":\"int64\",\"shape\":[1],\"byte_offset\":1024,\"nbytes\":8},{\"name\":\"t_u8\",\"dtype\":\"uint8\",\"shape\":[],\"byte_offset\":1280,\"nbytes\":1},{\"name\":\"t_fp8e4m3\",\"dtype\":\"fp8_e4m3\",\"shape\":[3],\"byte_offset\":1536,\"nbytes\":3}]}\n")
+         (bmap (fill-padded-bytes (list 0 256 512 768 1024 1280 1536 1792) (list 4 8 6 4 8 1 3 2) 1 (make-map)))
+         (pbytes (materialize-bytes 0 2048 bmap 170 nil)))
+    (write-file pad-json pm)
+    (write-file pad-bin pbytes)
+    (write-file pad-tight (build-padded-tight 0 36 nil))
+    (let ((ri (run-expect-rc 30 nil 0 (list ckpt "inspect" pad-json) "inspect padded.json")))
+      (assert! (s/contains (at ri 1) "\"format\":\"ALNCKPT\"") "padded ALNCKPT format")
+      (assert! (s/contains (at ri 1) "\"payload_bytes\":36") "padded payload_bytes=36")
+      (assert! (s/contains (at ri 1) "\"__metadata__\":{\"suite\":\"aligned\"}") "padded metadata")
+      (check-all-dtypes (at ri 1) (list "\"BF16\"" "\"F32\"" "\"F16\"" "\"I32\"" "\"I64\"" "\"U8\"" "\"F8_E4M3\"" "\"F8_E5M2\"")))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" pad-json pad-bin pad-st) "padded to-safetensors")
+    (let ((rs (run-expect-rc 30 nil 0 (list ckpt "inspect" pad-st) "inspect padded safetensors")))
+      (assert! (s/contains (at rs 1) "\"format\":\"safetensors\"") "padded safe format")
+      (assert! (s/contains (at rs 1) "\"payload_bytes\":36") "padded safe payload_bytes=36")
+      (assert! (s/contains (at rs 1) "\"__metadata__\":{\"suite\":\"aligned\"}") "padded safe metadata"))
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" pad-st pad-oj pad-ob) "padded from-safetensors")
+    (assert! (sh/files-equal-p pad-tight pad-ob) "padded tight bin equal")
+    (let ((rv (run-expect-rc 30 nil 0 (list ckpt "verify" pad-tight pad-ob) "verify padded")))
+      (assert! (s/contains (at rv 1) "\"status\":\"PASS\"") "padded verify PASS")
+      (assert! (s/contains (at rv 1) "\"max_byte_diff\":0") "padded verify diff=0"))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" pad-oj pad-ob pad-ag) "padded repack")
+    (assert! (sh/files-equal-p pad-st pad-ag) "padded repack equal")
+    (write-file pad-ex (sub pbytes 0 1794))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" pad-json pad-ex pad-ex-st) "padded exact tail")
+    (assert! (sh/files-equal-p pad-st pad-ex-st) "unpadded tail produces identical safetensors")
+    (test-ckpt-stream-and-rejects cfg pad-json pad-bin pbytes)))
+
+;; Run legacy lowercase aliases, >1 MiB multi-chunk streaming, and all malformed manifest rejections.
+(def- test-ckpt-stream-and-rejects ((cfg Cfg) (pad-json str) (pad-bin str) (pbytes str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (ckpt (cfg-ckpt cfg))
+         (in-json (sh/path-join tmp "in.json"))
+         (in-bin (sh/path-join tmp "in.bin"))
+         (ll-j (sh/path-join tmp "legacy-lower.json"))
+         (ll-st (sh/path-join tmp "legacy-lower.safetensors"))
+         (ll-oj (sh/path-join tmp "legacy-lower-out.json"))
+         (ll-ob (sh/path-join tmp "legacy-lower-out.bin"))
+         (st-j (sh/path-join tmp "stream.json"))
+         (st-b (sh/path-join tmp "stream.bin"))
+         (st-e (sh/path-join tmp "stream-expected.bin"))
+         (st-s (sh/path-join tmp "stream.safetensors"))
+         (st-oj (sh/path-join tmp "stream-out.json"))
+         (st-ob (sh/path-join tmp "stream-out.bin"))
+         (head4 (bytes-of-list (list 11 22 33 44) nil))
+         (tail4 (bytes-of-list (list 99 88 77 66) nil))
+         (gap252 (repeat-fast (bytes-byte 170) 252 ""))
+         (body1m (repeat-fast (build-stream-block 0 nil) 4096 "")))
+    (write-file ll-j "[{\"name\":\"w\",\"dtype\":\"bfloat16\",\"rank\":1,\"shape\":[2],\"bytes\":4,\"offset\":0},{\"name\":\"q\",\"dtype\":\"fp8_e4m3\",\"rank\":1,\"shape\":[1],\"bytes\":1,\"offset\":4}]\n")
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" ll-j in-bin ll-st) "legacy-lower to-safe")
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" ll-st ll-oj ll-ob) "legacy-lower from-safe")
+    (assert! (sh/files-equal-p in-bin ll-ob) "legacy-lower bin equal")
+    (let ((oj-txt (read-file ll-oj)))
+      (assert! (s/contains oj-txt "\"dtype\":\"BF16\"") "legacy-lower BF16")
+      (assert! (s/contains oj-txt "\"dtype\":\"F8_E4M3\"") "legacy-lower F8_E4M3"))
+    (write-file st-j "[{\"name\":\"head\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":0,\"nbytes\":4},{\"name\":\"big\",\"dtype\":\"uint8\",\"shape\":[1048580],\"byte_offset\":256,\"nbytes\":1048580}]\n")
+    (write-file st-b (cat head4 gap252 body1m tail4 gap252))
+    (write-file st-e (cat head4 body1m tail4))
+    (run-expect-rc 30 nil 0 (list ckpt "to-safetensors" st-j st-b st-s) "stream to-safe")
+    (run-expect-rc 30 nil 0 (list ckpt "from-safetensors" st-s st-oj st-ob) "stream from-safe")
+    (assert! (sh/files-equal-p st-e st-ob) "multi-chunk >1 MiB stream stripped gap cleanly")
+    (test-ckpt-malformed-cases cfg pad-json pad-bin pbytes in-json in-bin)))
+
+;; Exercise every overlap, bound, alignment, shape, duplicate, schema-mix, and lowercase-safe rejection case.
+(def- test-ckpt-malformed-cases ((cfg Cfg) (pad-json str) (pad-bin str) (pbytes str) (in-json str) (in-bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (ckpt (cfg-ckpt cfg))
+         (short-bin (sh/path-join tmp "padded-short.bin"))
+         (short-st (sh/path-join tmp "bad-short.safetensors"))
+         (long-bin (sh/path-join tmp "padded-long.bin"))
+         (long-st (sh/path-join tmp "bad-long.safetensors"))
+         (extra-bin (sh/path-join tmp "in-extra.bin"))
+         (extra-st (sh/path-join tmp "bad-legacy-extra.safetensors"))
+         (bad-sd (sh/path-join tmp "bad-safe-dtype.safetensors")))
+    (reject-to-safe cfg "overlap-span" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[300],\"byte_offset\":0,\"nbytes\":300},{\"name\":\"b\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":256,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "overlap-same" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":256,\"nbytes\":4},{\"name\":\"b\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":256,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "overlap-empty" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[300],\"byte_offset\":0,\"nbytes\":300},{\"name\":\"e\",\"dtype\":\"uint8\",\"shape\":[0],\"byte_offset\":256,\"nbytes\":0}]" pad-bin)
+    (write-file short-bin (sub pbytes 0 1793))
+    (run-expect-rc 30 nil 2 (list ckpt "to-safetensors" pad-json short-bin short-st) "reject short padded")
+    (assert! (not (sh/exists-p short-st)) "created output for truncated padded payload")
+    (write-file long-bin (cat pbytes (bytes-byte 0)))
+    (run-expect-rc 30 nil 2 (list ckpt "to-safetensors" pad-json long-bin long-st) "reject oversized padded")
+    (assert! (not (sh/exists-p long-st)) "created output for oversized padded payload")
+    (reject-to-safe cfg "oob-empty" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":0,\"nbytes\":4},{\"name\":\"e\",\"dtype\":\"uint8\",\"shape\":[0],\"byte_offset\":256,\"nbytes\":0}]" in-bin)
+    (reject-to-safe cfg "neg-offset" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1],\"byte_offset\":-256,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "neg-nbytes" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1],\"byte_offset\":0,\"nbytes\":-1}]" pad-bin)
+    (reject-to-safe cfg "overflow-sum" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":1125899906842624,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "unaligned-mid" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":0,\"nbytes\":4},{\"name\":\"b\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":16,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "unaligned-start" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1],\"byte_offset\":1,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "bad-size-bf16" "[{\"name\":\"a\",\"dtype\":\"bfloat16\",\"shape\":[2],\"byte_offset\":0,\"nbytes\":8}]" pad-bin)
+    (reject-to-safe cfg "bad-size-fp8" "[{\"name\":\"a\",\"dtype\":\"fp8_e4m3\",\"shape\":[3],\"byte_offset\":0,\"nbytes\":6}]" pad-bin)
+    (reject-to-safe cfg "bad-rank" "[{\"name\":\"a\",\"dtype\":\"float32\",\"rank\":2,\"shape\":[2],\"byte_offset\":0,\"nbytes\":8}]" pad-bin)
+    (reject-to-safe cfg "shape-overflow" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1000000000,1000000000],\"byte_offset\":0,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "dup-name" "[{\"name\":\"dup\",\"dtype\":\"bfloat16\",\"shape\":[2],\"byte_offset\":0,\"nbytes\":4},{\"name\":\"dup\",\"dtype\":\"bfloat16\",\"shape\":[2],\"byte_offset\":256,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "reserved-name" "[{\"name\":\"__metadata__\",\"dtype\":\"uint8\",\"shape\":[1],\"byte_offset\":0,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "mix-row-keys" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1],\"offset\":0,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "dup-offset-keys" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"shape\":[1],\"offset\":0,\"byte_offset\":0,\"nbytes\":1}]" pad-bin)
+    (reject-to-safe cfg "mix-manifest-modes" "[{\"name\":\"a\",\"dtype\":\"uint8\",\"rank\":1,\"shape\":[4],\"offset\":0,\"bytes\":4},{\"name\":\"b\",\"dtype\":\"uint8\",\"shape\":[4],\"byte_offset\":256,\"nbytes\":4}]" pad-bin)
+    (reject-to-safe cfg "bad-dtype" "[{\"name\":\"a\",\"dtype\":\"float128\",\"shape\":[1],\"byte_offset\":0,\"nbytes\":16}]" pad-bin)
+    (write-file extra-bin (bytes-of-list (list 0 255 1 13 128 0) nil))
+    (run-expect-rc 30 nil 2 (list ckpt "to-safetensors" in-json extra-bin extra-st) "reject legacy extra bytes")
+    (assert! (not (sh/exists-p extra-st)) "created output for legacy payload with extra bytes")
+    (write-file bad-sd (make-safe-frame "{\"x\":{\"dtype\":\"uint8\",\"shape\":[],\"data_offsets\":[0,1]}}"))
+    (run-expect-rc 30 nil 2 (list ckpt "inspect" bad-sd) "reject lowercase safetensors dtype")
+    t))
+
+;; Run the full checkpoint tool suite.
+(def- run-ckpt-suite ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (test-ckpt-core cfg)
+  (test-ckpt-padded-and-rejects cfg)
+  (print "[PASS] checkpoint round trip, independent frame, and rejection cases")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Scorecard tool (aln_scorecard_report)
+;; ---------------------------------------------------------------------------
+
+;; Run scorecard multi-file aggregation, gate enforcement, explicit-false, conflict, bigint, underflow, and escaping tests.
+(def- run-scorecard-suite ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (sc (cfg-score cfg))
+         (ca (sh/path-join tmp "card-a.json"))
+         (cb (sh/path-join tmp "card-b.json"))
+         (rmd (sh/path-join tmp "report.md"))
+         (rjs (sh/path-join tmp "report.json"))
+         (pos (sh/path-join tmp "positional.json")))
+    (write-file ca "{\"suite\":\"synthetic\",\"gates\":{\"min_speedup\":1.25,\"max_p95_ms\":3},\"rows\":[{\"id\":\"fast\",\"p50_ms\":2,\"p95_ms\":2.5,\"baseline_ms\":4,\"qps\":500,\"hbm_gbs\":128,\"parity_ok\":true}]}\n")
+    (write-file cb "{\"suite\":\"synthetic\",\"rows\":[{\"id\":\"other\",\"p50_us\":1000,\"baseline_ms\":2,\"qps\":1000,\"hbm_gbs\":64,\"parity_ok\":true}]}\n")
+    (let ((r0 (run-expect-rc 30 nil 0 (list sc (cat "--in=" ca) (cat "--in=" cb) (cat "--out-md=" rmd) (cat "--out-json=" rjs)) "scorecard multi-in")))
+      (if (not (equal (s/trim (at r0 1)) "")) (print (s/trim (at r0 1))) nil))
+    (let ((rj (read-file rjs))
+          (rm (read-file rmd)))
+      (assert! (json-kv-p rj "overall_status" "\"PASS\"") "scorecard PASS")
+      (assert! (json-kv-p rj "total_rows" "2") "scorecard total_rows=2")
+      (assert! (s/contains rm "fast") "scorecard md has fast")
+      (assert! (s/contains rm "other") "scorecard md has other"))
+    (run-expect-rc 30 nil 0 (list sc ca cb (cat "--out-json=" pos)) "scorecard positional")
+    (run-scorecard-gates cfg)
+    (print "[PASS] scorecard multi-file aggregation and failure gating")
+    t))
+
+;; Exercise every scorecard failure gate, conflict detection, range error, underflow, and Markdown escaping check.
+(def- run-scorecard-gates ((cfg Cfg)) -> bool (!fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (sc (cfg-score cfg))
+         (cf (sh/path-join tmp "card-fail.json"))
+         (fj (sh/path-join tmp "failed.json"))
+         (cp (sh/path-join tmp "card-parity.json"))
+         (pj (sh/path-join tmp "parity.json"))
+         (cl (sh/path-join tmp "card-loose.json"))
+         (lj (sh/path-join tmp "loose.json"))
+         (ch (sh/path-join tmp "card-hbm.json"))
+         (hj (sh/path-join tmp "hbm.json"))
+         (ce (sh/path-join tmp "card-explicit-false.json"))
+         (em (sh/path-join tmp "false.md"))
+         (ej (sh/path-join tmp "false.json"))
+         (co (sh/path-join tmp "card-omitted.json"))
+         (cc (sh/path-join tmp "card-conflict.json"))
+         (cj (sh/path-join tmp "conflict.json"))
+         (cb (sh/path-join tmp "card-bigint.json"))
+         (bj (sh/path-join tmp "bigint.json"))
+         (cz (sh/path-join tmp "card-zero.json"))
+         (zj (sh/path-join tmp "zero.json"))
+         (cm (sh/path-join tmp "card-md.json"))
+         (mm (sh/path-join tmp "md.md")))
+    (write-file cf "{\"rows\":[{\"id\":\"regression\",\"p50_ms\":2,\"baseline_ms\":1,\"parity_ok\":false}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cf (cat "--out-json=" fj)) "scorecard regression")
+    (assert! (json-kv-p (read-file fj) "overall_status" "\"FAIL\"") "regression FAIL")
+    (write-file cp "{\"gates\":{\"max_abs_err\":0.001},\"rows\":[{\"id\":\"bad-parity\",\"p50_ms\":1,\"parity_ok\":true,\"max_abs_err\":0.5}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cp (cat "--out-json=" pj)) "scorecard max_abs_err")
+    (assert! (json-kv-p (read-file pj) "overall_status" "\"FAIL\"") "max_abs_err FAIL")
+    (write-file cl "{\"rows\":[{\"id\":\"slow\",\"p50_ms\":20,\"p95_ms\":50,\"baseline_ms\":10,\"parity_ok\":true,\"gates\":{\"min_speedup\":0.1,\"max_p95_ms\":100}}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cl "--min-speedup=1.5" "--max-p95-ms=5.0" (cat "--out-json=" lj)) "scorecard loose row gates")
+    (assert! (json-kv-p (read-file lj) "overall_status" "\"FAIL\"") "loose row gates FAIL")
+    (write-file ch "{\"rows\":[{\"id\":\"invalid-hbm\",\"p50_ms\":2,\"parity_ok\":true,\"hbm_pct\":500}]}\n")
+    (run-expect-rc 30 nil 1 (list sc ch "--min-hbm-pct=90.0" (cat "--out-json=" hj)) "scorecard invalid hbm")
+    (assert! (json-kv-p (read-file hj) "overall_status" "\"FAIL\"") "invalid hbm FAIL")
+    (write-file ce "{\"gates\":{\"require_parity\":false},\"rows\":[{\"id\":\"no-parity\",\"p50_ms\":1,\"parity_ok\":false,\"top1_exact\":false}]}\n")
+    (run-expect-rc 30 nil 1 (list sc ce (cat "--out-md=" em) (cat "--out-json=" ej)) "scorecard explicit false")
+    (let ((et (read-file ej)))
+      (assert! (s/contains et "parity_failed") "explicit false parity_failed")
+      (assert! (json-kv-p et "ok" "false") "explicit false ok:false")
+      (assert! (json-kv-p et "top1_exact" "false") "explicit false top1_exact:false"))
+    (write-file co "{\"gates\":{\"require_parity\":false},\"rows\":[{\"id\":\"parity-omitted\",\"p50_ms\":1}]}\n")
+    (run-expect-rc 30 nil 0 (list sc co "--quiet") "scorecard omitted parity")
+    (write-file cc "{\"rows\":[{\"id\":\"parity-conflict\",\"p50_ms\":1,\"parity\":{\"ok\":true},\"parity_ok\":false},{\"id\":\"latency-conflict\",\"p50_ms\":1,\"p95_ms\":1,\"latency\":{\"p95_ms\":50},\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cc (cat "--out-json=" cj)) "scorecard alias conflict")
+    (assert! (json-kv-p (read-file cj) "failed_rows" "2") "alias conflict failed_rows=2")
+    (write-file cb "{\"gates\":{\"max_errors\":100000000000000000000},\"rows\":[{\"id\":\"a\",\"p50_ms\":1,\"parity_ok\":true}]}\n")
+    (let ((rb (run-expect-rc 30 nil 2 (list sc cb (cat "--out-json=" bj)) "scorecard bigint max_errors")))
+      (assert! (s/contains (at rb 2) "gate_out_of_range:max_errors") "bigint gate_out_of_range")
+      (assert! (not (sh/exists-p bj)) "wrote a report for an invalid gate"))
+    (write-file cz "{\"rows\":[{\"id\":\"zero\",\"p50_us\":5e-324,\"qps\":100,\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cz (cat "--out-json=" zj)) "scorecard underflow p50_us")
+    (assert! (s/contains (read-file zj) "non_positive:p50_us") "underflow non_positive:p50_us")
+    (write-file cm "{\"title\":\"T <script>x</script> [l](javascript:x)\",\"rows\":[{\"id\":\"a` <img src=x> `b\",\"p50_ms\":1,\"qps\":5,\"parity_ok\":true,\"status\":\"<b>bad</b>\"}]}\n")
+    (run-expect-rc 30 nil 1 (list sc cm (cat "--out-md=" mm)) "scorecard md escape")
+    (let ((mt (read-file mm)))
+      (assert! (not (or (has-unescaped-scan mt "<script>" 0) (has-unescaped-scan mt "<b>" 0))) "raw HTML in Markdown report")
+      (assert! (not (has-unescaped-scan mt "](javascript" 0)) "live link in Markdown report")
+      (assert! (not (s/contains mt "a` <img")) "row id escaped its code span"))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Recommender runner (aln_recsys_runner)
+;; ---------------------------------------------------------------------------
+
+;; Run real native engine CPU self-test plus fake-engine sweep, thresholds, child status, and nesting depth guard.
+(def- run-recsys-runner-suite ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (runner (cfg-runner cfg))
+         (r-cpu (run-expect-rc 30 nil 0 (list runner (cat "--engine=" (cfg-engine cfg)) "--self-test-cpu" "--json") "recsys self-test-cpu"))
+         (fake (sh/path-join tmp "fake engine"))
+         (deepj (sh/path-join tmp "deep-telemetry.json"))
+         (deepf (sh/path-join tmp "deep engine")))
+    (assert! (json-kv-p (at r-cpu 1) "passed" "true") "recsys CPU self-test passed")
+    (print "[PASS] recommender engine CPU self-test")
+    (write-file fake
+                (cat "#!/bin/sh\n"
+                     "for arg do\n"
+                     "  case \"$arg\" in\n"
+                     "    --out-json=*) out=${arg#--out-json=} ;;\n"
+                     "    --batch=*) batch=${arg#--batch=} ;;\n"
+                     "    --mode=*) mode=${arg#--mode=} ;;\n"
+                     "  esac\n"
+                     "done\n"
+                     "case \"${mode-}:${batch-}\" in\n"
+                     "  train:8|train:16|serve:8|serve:16) ;;\n"
+                     "  *) exit 7 ;;\n"
+                     "esac\n"
+                     "printf '%s\\n' '{\"compile_startup_ms\":20,\"steady_step_ms\":1.1,\"p50_ms\":1,\"p95_ms\":1.5,\"qps_global\":1500,\"peak_hbm_gb\":0.5,\"cpu_util_cores\":1,\"per_task_loss\":[0.1,0.2,0.3],\"per_task_ne\":[null,0.9,1.0],\"per_task_cal\":[null,0.9,1.0],\"per_task_ctr\":[0.1,0.2,0.3],\"fp8_active\":false,\"world_size\":1}' > \"${out:?missing --out-json}\"\n"))
+    (assert! (sh/chmod "755" fake) "chmod fake engine")
+    (let ((r1 (run-expect-rc 30 nil 0 (list runner (cat "--engine=" fake) "--mode=sweep" "--batches=8,16" "--max-p95-ms=2" "--json") "runner sweep")))
+      (assert! (json-kv-p (at r1 1) "checks_passed" "4") "runner sweep checks_passed=4"))
+    (let ((r2 (run-expect-rc 30 nil 1 (list runner (cat "--engine=" fake) "--mode=serve" "--max-p95-ms=1" "--json") "runner slow")))
+      (assert! (json-kv-p (at r2 1) "checks_failed" "1") "runner slow checks_failed=1"))
+    (let ((r3 (run-expect-rc 30 nil 1 (list runner (cat "--engine=" fake) "--mode=serve" "--dtypes=fp8" "--json") "runner fp8")))
+      (assert! (json-kv-p (at r3 1) "checks_failed" "1") "runner fp8 checks_failed=1"))
+    (let ((r4 (run-expect-rc 30 nil 1 (list runner (cat "--engine=" fake) "--mode=train" "--batches=9" "--json") "runner child exit 7")))
+      (assert! (json-kv-p (at r4 1) "exit_code" "7") "runner child exit_code=7"))
+    (write-file deepj
+                (cat "{\"compile_startup_ms\":20,\"steady_step_ms\":1.1,\"p50_ms\":1,\"p95_ms\":1.5,\"qps_global\":1500,\"peak_hbm_gb\":0.5,\"cpu_util_cores\":1,\"per_task_loss\":[0.1,0.2,0.3],\"per_task_ne\":[null,0.9,1.0],\"per_task_cal\":[null,0.9,1.0],\"per_task_ctr\":[0.1,0.2,0.3],\"fp8_active\":false,\"world_size\":1,\"extra\":"
+                     (repeat-fast "[" 126 "") (repeat-fast "]" 126 "") "}\n"))
+    (write-file deepf
+                (cat "#!/bin/sh\n"
+                     "for arg do\n"
+                     "  case \"$arg\" in --out-json=*) out=${arg#--out-json=} ;; esac\n"
+                     "done\n"
+                     "cat '" deepj "' > \"${out:?missing --out-json}\"\n"))
+    (assert! (sh/chmod "755" deepf) "chmod deep engine")
+    (let ((r5 (run-expect-rc 30 nil 1 (list runner (cat "--engine=" deepf) "--mode=serve" "--json") "runner deep json")))
+      (assert! (s/contains (at r5 1) "telemetry JSON nesting exceeds 64 levels") "deep json nesting diagnostic")
+      (assert! (json-kv-p (at r5 1) "checks_failed" "1") "deep json checks_failed=1"))
+    (print "[PASS] recommender sweep, threshold gate, and child exit status")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Model server (aln_serve_daemon + aln_serve_engine)
+;; ---------------------------------------------------------------------------
+
+;; Assert every invalid predict payload returns HTTP 400 with an error JSON field.
+(def- check-bad-predicts ((cfg Cfg) (srv Srv) (bads (list str))) -> bool (!io !fs !fs-ro !exec)
+  (if (null bads)
+    t
+    (let ((out (predict cfg srv 400 "demo" (car bads))))
+      (assert! (s/contains out "\"error\":") (cat "missing error body for " (car bads)))
+      (check-bad-predicts cfg srv (cdr bads)))))
+
+;; Poll /health until HTTP 503 appears, returning the response text or failing after tries.
+(def- poll-health-503 ((cfg Cfg) (srv Srv) (tries i64) (label str)) -> str (!fs !fs-ro !exec)
+  (let ((out (call-client cfg srv (sh/path-join (cfg-tmp cfg) "health.out") (list "--path" "/health"))))
+    (cond
+      ((has-exact-line-p out "STATUS 503") out)
+      ((fx<= tries 0) (progn (fail! label) out))
+      (t (progn (sleep-s "0.1") (poll-health-503 cfg srv (fx- tries 1) label))))))
+
+;; Poll until daemon has no remaining child engine processes.
+(def- poll-children-gone ((dpid str) (tries i64) (label str)) -> bool !exec
+  (let ((cp (first-child-pid dpid)))
+    (cond
+      ((equal cp "") t)
+      ((fx<= tries 0) (progn (fail! label) nil))
+      (t (progn (sleep-s "0.1") (poll-children-gone dpid (fx- tries 1) label))))))
+
+;; Poll ps output until no process args line contains needle (or matches needle exactly when exact-p).
+(def- poll-proc-gone ((needle str) (exact-p bool) (tries i64) (label str)) -> bool !exec
+  (let* ((r (sh/exec-cmd (list "ps" "-eo" "args") ""))
+         (lines (s/split-lines (at r 1)))
+         (hit (proc-lines-hit-p lines needle exact-p)))
+    (cond
+      ((not hit) t)
+      ((fx<= tries 0) (progn (fail! label) nil))
+      (t (progn (sleep-s "0.1") (poll-proc-gone needle exact-p (fx- tries 1) label))))))
+
+;; Return t iff any ps args line matches needle (exact or substring).
+(def- proc-lines-hit-p ((lines (list str)) (needle str) (exact-p bool)) -> bool
+  (if (null lines)
+    nil
+    (let ((l (s/trim (car lines))))
+      (if (if exact-p (equal l needle) (s/contains l needle))
+        t
+        (proc-lines-hit-p (cdr lines) needle exact-p)))))
+
+;; Test health, predict, invalid request validation, hot reload, reload coalescing, and engine watchdog.
+(def- test-serve-core ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (fix (cfg-fixtures cfg))
+         (demo (sh/path-join tmp "demo.json")))
+    (assert! (sh/cp-file (sh/path-join fix "serve_mlp_v1.json") demo) "copy serve_mlp_v1")
+    (let ((srv (start-server cfg (sh/path-join tmp "srv")
+                             (list "--model" (cat "demo=" demo)
+                                   "--model" (cat "logit=" (sh/path-join fix "serve_mlp_sigmoid.json"))
+                                   "--backend=cpu" "--port" "0" "--max-batch-rows" "4" "--max-batch-delay-ms" "300"
+                                   "--max-queue-rows" "64" "--request-timeout-ms" "1500" "--engine-timeout-ms" "3000"))))
+      (let ((ho (expect-http cfg srv 200 (sh/path-join tmp "health.out") (list "--path" "/health"))))
+        (assert! (s/contains ho "\"status\":\"ok\"") "health ok")
+        (assert! (s/contains ho "\"device\":\"cpu\"") "health cpu")
+        (assert! (s/contains ho "{\"input_dim\":3,\"name\":\"demo\",\"output_dim\":2,\"version\":1}") "health demo meta"))
+      (assert! (has-exact-line-p (predict cfg srv 200 "demo" "{\"inputs\":[[1,2,3],[4,5,6]]}")
+                                 "{\"model\":\"demo\",\"version\":1,\"outputs\":[[9.0,5.5],[21.0,11.5]]}")
+               "predict demo batch")
+      (assert! (has-exact-line-p (predict cfg srv 200 "demo" "{\"inputs\":[3, 0.5, 1.0]}")
+                                 "{\"model\":\"demo\",\"version\":1,\"outputs\":[[9.0,5.5]]}")
+               "predict demo 1d")
+      (assert! (has-exact-line-p (predict cfg srv 200 "logit" "{\"inputs\":[[0,0],[1,-1]]}")
+                                 "{\"model\":\"logit\",\"version\":1,\"outputs\":[[0.5],[0.5]]}")
+               "predict logit")
+      (check-bad-predicts cfg srv
+                          (list "{\"inputs\":[1,2]}" "{\"inputs\":[[1,2,3],[1,2]]}" "{\"inputs\":[1,true,3]}"
+                                "{\"inputs\":[1,\"2\",3]}" "{\"inputs\":[1,null,3]}" "{\"inputs\":[[[1,2,3]]]}"
+                                "{\"inputs\":[1e39,0,0]}" "{\"inputs\":[]}" "[1,2,3]"
+                                "{\"inputs\":[1,2,3],\"model_path\":\"/tmp/x\"}"
+                                "{\"inputs\":[[1,2,3],[1,2,3],[1,2,3],[1,2,3],[1,2,3]]}" "{\"inputs\":" ""))
+      (assert! (s/contains (predict cfg srv 422 "demo" "{\"inputs\":[3e38,3e38,3e38]}") "non-finite") "predict 422 non-finite")
+      (predict cfg srv 404 "missing" "{\"inputs\":[1,2,3]}")
+      (predict cfg srv 404 "demo/../demo" "{\"inputs\":[1,2,3]}")
+      (expect-http cfg srv 405 (sh/path-join tmp "http.out") (list "--path" "/predict/demo"))
+      (expect-http cfg srv 405 (sh/path-join tmp "http.out") (list "--method" "POST" "--path" "/health"))
+      (expect-http cfg srv 404 (sh/path-join tmp "http.out") (list "--path" "/"))
+      (let ((mo (expect-http cfg srv 200 (sh/path-join tmp "http.out") (list "--path" "/metrics?xformat=jsonx"))))
+        (assert! (not (equal (find-line-prefix (s/split-lines mo) "# HELP ") "")) "only exact format=json selects JSON metrics"))
+      (print "[PASS] model server health, predict, and request validation")
+      (test-serve-reload-and-watchdog cfg srv demo))))
+
+;; Test atomic hot reload, rejected reloads, coalesced reloads under SIGSTOP, and hung-engine watchdog.
+(def- test-serve-reload-and-watchdog ((cfg Cfg) (srv Srv) (demo str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (fix (cfg-fixtures cfg))
+         (ho (sh/path-join tmp "http.out")))
+    (assert! (sh/cp-file (sh/path-join fix "serve_mlp_v2.json") demo) "copy serve_mlp_v2")
+    (assert! (has-exact-line-p (expect-http cfg srv 200 ho (list "--method" "POST" "--path" "/reload/demo"))
+                               "{\"model\":\"demo\",\"status\":\"reloaded\",\"version\":2}")
+             "reload demo v2")
+    (assert! (has-exact-line-p (predict cfg srv 200 "demo" "{\"inputs\":[1,2,3]}")
+                               "{\"model\":\"demo\",\"version\":2,\"outputs\":[[109.0,104.5]]}")
+             "predict demo v2")
+    (expect-http cfg srv 400 ho (list "--method" "POST" "--path" "/reload/demo" "--body" "{\"path\":\"/etc/hosts\"}"))
+    (expect-http cfg srv 404 ho (list "--method" "POST" "--path" "/reload/missing"))
+    (expect-http cfg srv 405 ho (list "--path" "/reload/demo"))
+    (write-file demo "{\"format\":\"aln-mlp-v1\",\"input_dim\":3,\"layers\":[")
+    (assert! (s/contains (expect-http cfg srv 422 ho (list "--method" "POST" "--path" "/reload/demo")) "previous version kept")
+             "truncated reload keeps v2")
+    (assert! (sh/cp-file (sh/path-join fix "serve_mlp_wide.json") demo) "copy wide")
+    (expect-http cfg srv 409 ho (list "--method" "POST" "--path" "/reload/demo"))
+    (sh/exec-cmd (list "rm" "-f" "--" demo) "")
+    (assert! (fx= (at (sh/exec-cmd (list "mkfifo" demo) "") 0) 0) "mkfifo demo")
+    (assert! (s/contains (expect-http cfg srv 422 ho (list "--method" "POST" "--path" "/reload/demo")) "not a regular file")
+             "fifo reload rejected")
+    (assert! (has-exact-line-p (predict cfg srv 200 "demo" "{\"inputs\":[1,2,3]}")
+                               "{\"model\":\"demo\",\"version\":2,\"outputs\":[[109.0,104.5]]}")
+             "v2 still serving after bad reloads")
+    (sh/exec-cmd (list "rm" "-f" "--" demo) "")
+    (assert! (sh/cp-file (sh/path-join fix "serve_mlp_v1.json") demo) "restore v1")
+    (predict cfg srv 200 "demo" "{\"inputs\":[1,2,3]}")
+    (test-serve-coalesce-and-watchdog cfg srv)))
+
+;; Test reload coalescing and hung-engine watchdog on the live daemon, then stop it.
+(def- test-serve-coalesce-and-watchdog ((cfg Cfg) (srv Srv)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (epid (first-child-pid (srv-pid srv))))
+    (assert! (not (equal epid "")) "cannot find the engine process")
+    (record-pid tmp ".engine_pids" epid)
+    (sh/exec-cmd (list "kill" "-STOP" epid) "")
+    (let ((ra (spawn-bg (cfg-ld-env cfg) (sh/path-join tmp "reload_a")
+                        (list (cfg-serve cfg) "client" "--port" (srv-port srv) "--method" "POST" "--path" "/reload/demo"))))
+      (sleep-s "0.5")
+      (let ((rb (spawn-bg (cfg-ld-env cfg) (sh/path-join tmp "reload_b")
+                          (list (cfg-serve cfg) "client" "--port" (srv-port srv) "--method" "POST" "--path" "/reload/demo" "--concurrency" "3"))))
+        (sleep-s "0.5")
+        (sh/exec-cmd (list "kill" "-CONT" epid) "")
+        (assert! (fx= (wait-bg ra 600) 0) "first reload failed")
+        (assert! (fx= (wait-bg rb 600) 0) "coalesced reloads failed")
+        (assert! (has-exact-line-p (read-file (bgjob-out ra)) "{\"model\":\"demo\",\"status\":\"reloaded\",\"version\":3}")
+                 "first reload did not produce version 3")
+        (assert! (fx= (count-exact-lines (s/split-lines (read-file (bgjob-out rb)))
+                                         "{\"model\":\"demo\",\"status\":\"reloaded\",\"version\":4}" 0) 3)
+                 "queued reloads were not coalesced into version 4")))
+    (assert! (has-exact-line-p (predict cfg srv 200 "demo" "{\"inputs\":[1,2,3]}")
+                               "{\"model\":\"demo\",\"version\":4,\"outputs\":[[9.0,5.5]]}")
+             "reloaded v1 weights are not serving")
+    (let ((mp (expect-http cfg srv 200 (sh/path-join tmp "metrics.prom") (list "--path" "/metrics"))))
+      (assert! (has-exact-line-p mp "aln_serve_model_reloads_total{model=\"demo\"} 3") "expected 3 engine reloads")
+      (assert! (has-exact-line-p mp "aln_serve_model_reload_failures_total{model=\"demo\"} 3") "expected 3 reload failures")
+      (assert! (has-exact-line-p mp "aln_serve_model_requests_total{model=\"demo\"} 6") "expected 6 model requests")
+      (assert! (has-exact-line-p mp "recsys_serve_active_version 3") "global reload generation monotonic")
+      (assert! (has-exact-line-p mp "aln_serve_engine_up 1") "engine_up 1")
+      (assert! (s/contains mp "recsys_serve_batches_total ") "batches_total present"))
+    (print "[PASS] model server atomic hot reload, exact reload coalescing and rejected reloads")
+    (let ((epid2 (first-child-pid (srv-pid srv))))
+      (assert! (not (equal epid2 "")) "cannot find the engine process for watchdog")
+      (record-pid tmp ".engine_pids" epid2)
+      (sh/exec-cmd (list "kill" "-STOP" epid2) "")
+      (predict cfg srv 504 "demo" "{\"inputs\":[1,2,3]}")
+      (let ((h503 (poll-health-503 cfg srv 100 "health did not report the hung engine")))
+        (assert! (or (s/contains h503 "\"engine\":\"unresponsive\"") (s/contains h503 "\"engine\":\"exited\""))
+                 "health did not name the engine failure"))
+      (predict cfg srv 503 "demo" "{\"inputs\":[1,2,3]}")
+      (expect-http cfg srv 503 (sh/path-join tmp "http.out") (list "--method" "POST" "--path" "/reload/demo"))
+      (let ((mp2 (expect-http cfg srv 200 (sh/path-join tmp "metrics.prom") (list "--path" "/metrics"))))
+        (assert! (has-exact-line-p mp2 "aln_serve_model_timeouts_total{model=\"demo\"} 1") "timeouts_total=1")
+        (assert! (has-exact-line-p mp2 "aln_serve_engine_up 0") "engine_up=0")
+        (poll-children-gone (srv-pid srv) 100 "the stopped engine was not reaped")
+        (assert! (has-exact-line-p mp2 "aln_serve_model_reload_failures_total{model=\"demo\"} 4") "503 reload not counted"))
+      (assert! (pid-alive-p (srv-pid srv)) "model server exited after its engine was stopped")
+      (stop-server srv)
+      (print "[PASS] model server engine watchdog and fail-closed 503s")
+      t)))
+
+;; Test dynamic micro-batching and non-finite row isolation within a coalesced batch.
+(def- test-serve-batch ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (v1 (sh/path-join (cfg-fixtures cfg) "serve_mlp_v1.json"))
+         (srv (start-server cfg (sh/path-join tmp "burst")
+                            (list "--model" (cat "demo=" v1) "--port" "0"
+                                  "--max-batch-rows" "4" "--max-batch-delay-ms" "2000")))
+         (mj (spawn-bg (cfg-ld-env cfg) (sh/path-join tmp "mixed")
+                       (list (cfg-serve cfg) "client" "--port" (srv-port srv) "--method" "POST" "--path" "/predict/demo"
+                             "--body" "{\"inputs\":[[1,2,3]]}" "--concurrency" "3"))))
+    (sleep-s "0.5")
+    (predict cfg srv 422 "demo" "{\"inputs\":[[3e38,3e38,3e38]]}")
+    (assert! (fx= (wait-bg mj 600) 0) "mixed-batch client failed")
+    (assert! (fx= (count-exact-lines (s/split-lines (read-file (bgjob-out mj))) "STATUS 200" 0) 3)
+             "a bad row failed its batch peers")
+    (let ((m1 (expect-http cfg srv 200 (sh/path-join tmp "metrics.json") (list "--path" "/metrics?format=json"))))
+      (assert! (s/contains m1 "\"demo\":{\"batches\":1,\"errors\":1,\"max_batch_rows\":4,")
+               "the bad row was not batched with its peers"))
+    (let ((bo (call-client cfg srv (sh/path-join tmp "burst.out")
+                           (list "--method" "POST" "--path" "/predict/demo" "--body" "{\"inputs\":[[1,2,3]]}" "--concurrency" "16"))))
+      (assert! (fx= (count-exact-lines (s/split-lines bo) "STATUS 200" 0) 16) "concurrent predictions failed")
+      (assert! (fx= (count-exact-lines (s/split-lines bo) "{\"model\":\"demo\",\"version\":1,\"outputs\":[[9.0,5.5]]}" 0) 16)
+               "wrong batched outputs"))
+    (let* ((m2 (expect-http cfg srv 200 (sh/path-join tmp "metrics.json") (list "--path" "/metrics?format=json")))
+           (dobj (extract-demo-obj m2))
+           (batches (json-uint-field dobj "batches"))
+           (requests (json-uint-field dobj "requests"))
+           (max-rows (json-uint-field dobj "max_batch_rows")))
+      (assert! (fx= requests 19) (cat "expected 19 demo requests, got " (str requests)))
+      (assert! (and (fx>= max-rows 2) (fx<= max-rows 4)) (cat "batch rows outside 4-row bound: " dobj))
+      (assert! (and (fx>= batches 1) (fx<= batches 9)) (cat "concurrent requests were not coalesced (" (str batches) " batches)"))
+      (stop-server srv)
+      (print (cat "[PASS] model server dynamic micro-batching (" (str batches) " batches for 20 requests, at most " (str max-rows) " rows)"))
+      t)))
+
+;; Test queue bound (429), idle engine crash detection, and expired queue pruning; returns freed port for --bind any test.
+(def- test-serve-queue-and-prune ((cfg Cfg)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (v1 (sh/path-join (cfg-fixtures cfg) "serve_mlp_v1.json"))
+         (srv (start-server cfg (sh/path-join tmp "q")
+                            (list "--model" (cat "demo=" v1) "--port" "0"
+                                  "--max-batch-rows" "64" "--max-batch-delay-ms" "3000" "--max-queue-rows" "3")))
+         (qo (call-client cfg srv (sh/path-join tmp "q.http")
+                          (list "--method" "POST" "--path" "/predict/demo" "--body" "{\"inputs\":[[1,2,3]]}" "--concurrency" "8")))
+         (qport (srv-port srv)))
+    (assert! (fx= (count-exact-lines (s/split-lines qo) "STATUS 200" 0) 3) "expected 3 queued requests")
+    (assert! (fx= (count-exact-lines (s/split-lines qo) "STATUS 429" 0) 5) "expected 5 rejected requests")
+    (let ((ep (first-child-pid (srv-pid srv))))
+      (assert! (not (equal ep "")) "missing engine pid for idle crash test")
+      (sh/exec-cmd (list "kill" "-9" ep) "")
+      (let ((h503 (poll-health-503 cfg srv 100 "health did not notice the idle engine crash")))
+        (assert! (s/contains h503 "\"engine\":\"exited\"") "idle crash missing engine:exited")))
+    (stop-server srv)
+    (print "[PASS] model server queue bound (429) and idle crash detection")
+    (let* ((psrv (start-server cfg (sh/path-join tmp "prune")
+                               (list "--model" (cat "demo=" v1) "--port" "0" "--max-batch-rows" "64"
+                                     "--max-batch-delay-ms" "100" "--max-queue-rows" "2"
+                                     "--request-timeout-ms" "1000" "--engine-timeout-ms" "20000")))
+           (ep2 (first-child-pid (srv-pid psrv))))
+      (assert! (not (equal ep2 "")) "missing engine pid for prune test")
+      (record-pid tmp ".engine_pids" ep2)
+      (predict cfg psrv 200 "demo" "{\"inputs\":[1,2,3]}")
+      (sh/exec-cmd (list "kill" "-STOP" ep2) "")
+      (predict cfg psrv 504 "demo" "{\"inputs\":[1,2,3]}")
+      (let ((po (call-client cfg psrv (sh/path-join tmp "prune.out")
+                             (list "--method" "POST" "--path" "/predict/demo" "--body" "{\"inputs\":[[1,2,3]]}" "--concurrency" "2"))))
+        (assert! (fx= (count-exact-lines (s/split-lines po) "STATUS 504" 0) 2) "expected 2 queued timeouts"))
+      (predict cfg psrv 504 "demo" "{\"inputs\":[1,2,3]}")
+      (sh/exec-cmd (list "kill" "-CONT" ep2) "")
+      (predict cfg psrv 200 "demo" "{\"inputs\":[1,2,3]}")
+      (let ((mp (expect-http cfg psrv 200 (sh/path-join tmp "metrics.prom") (list "--path" "/metrics"))))
+        (assert! (has-exact-line-p mp "aln_serve_model_rejected_total{model=\"demo\"} 0") "expired requests caused a false 429")
+        (assert! (has-exact-line-p mp "aln_serve_model_requests_total{model=\"demo\"} 2") "timed-out requests counted as successes"))
+      (stop-server psrv)
+      (print "[PASS] model server prunes expired queue entries before 429")
+      qport)))
+
+;; Test --bind any remote reload refusal, bounded startup / engine cleanup, invalid configs, and CUDA parity/fail-closed.
+(def- test-serve-bind-and-startup ((cfg Cfg) (qport str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (v1 (sh/path-join (cfg-fixtures cfg) "serve_mlp_v1.json"))
+         (any-job (spawn-bg (cfg-ld-env cfg) (sh/path-join tmp "any")
+                            (list (cfg-serve cfg) "--model" (cat "demo=" v1) "--bind" "any" "--port" qport))))
+    (record-daemon tmp (bgjob-pid any-job) (bgjob-rcf any-job))
+    (let ((line (wait-listening any-job 300)))
+      (if (s/starts-with line (cat "LISTENING 0.0.0.0:" qport " "))
+        (let ((asrv (make-srv (bgjob-pid any-job) qport (bgjob-out any-job) (bgjob-err any-job) (bgjob-rcf any-job))))
+          (expect-http cfg asrv 403 (sh/path-join tmp "http.out") (list "--method" "POST" "--path" "/reload/demo"))
+          (predict cfg asrv 200 "demo" "{\"inputs\":[1,2,3]}")
+          (stop-server asrv)
+          (print "[PASS] model server remote reload refusal"))
+        (progn
+          (stop-server (make-srv (bgjob-pid any-job) qport (bgjob-out any-job) (bgjob-err any-job) (bgjob-rcf any-job)))
+          (print (cat "[SKIP] model server remote reload refusal: port " qport " was not free again"))))))
+  (test-serve-startup-wrappers cfg)
+  (test-serve-invalid-and-cuda cfg))
+
+;; Verify bounded startup timeout, pid mismatch rejection, noisy stdout tolerance, and failed bind cleanup.
+(def- test-serve-startup-wrappers ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (v1 (sh/path-join (cfg-fixtures cfg) "serve_mlp_v1.json"))
+         (abs-eng (sh/abs-path (cfg-serve-engine cfg)))
+         (stuck (sh/path-join tmp "stuck-engine"))
+         (noisy (sh/path-join tmp "noisy-engine"))
+         (forke (sh/path-join tmp "fork-engine")))
+    (write-file stuck "#!/bin/sh\nexec sleep 7777\n")
+    (write-file noisy (cat "#!/bin/sh\necho banner\necho more banner\nexec \"" abs-eng "\" \"$@\"\n"))
+    (write-file forke (cat "#!/bin/sh\n\"" abs-eng "\" \"$@\"\n"))
+    (assert! (and (sh/chmod "755" stuck) (sh/chmod "755" noisy) (sh/chmod "755" forke)) "chmod engine wrappers")
+    (let ((rs (run-expect-rc 30 (cfg-ld-env cfg) 2
+                             (list (cfg-serve cfg) "--model" (cat "demo=" v1) "--engine" stuck
+                                   "--startup-timeout-ms" "1000" "--port" "0")
+                             "stuck engine startup")))
+      (assert! (s/contains (at rs 2) "did not report READY") "stuck engine READY diagnostic"))
+    (poll-proc-gone "sleep 7777" t 100 "a stuck engine survived the startup timeout")
+    (let ((rf (run-expect-rc 30 (cfg-ld-env cfg) 2
+                             (list (cfg-serve cfg) "--model" (cat "forked=" v1) "--engine" forke "--port" "0")
+                             "forking engine wrapper")))
+      (assert! (s/contains (at rf 2) "engine pid does not match") "fork engine pid diagnostic"))
+    (poll-proc-gone "--model forked=" nil 100 "a forking engine wrapper left its engine running")
+    (let ((nsrv (start-server cfg (sh/path-join tmp "noisy")
+                              (list "--model" (cat "demo=" v1) "--engine" noisy "--port" "0"))))
+      (assert! (s/contains (sh/read-file-or (srv-err nsrv) "") "ignoring engine output: banner") "noisy banner log")
+      (predict cfg nsrv 200 "demo" "{\"inputs\":[1,2,3]}")
+      (let ((rb (run-expect-rc 30 (cfg-ld-env cfg) 2
+                               (list (cfg-serve cfg) "--model" (cat "bindfail=" v1) "--port" (srv-port nsrv))
+                               "bind failure")))
+        (assert! (s/contains (at rb 2) "cannot listen") "bind failure diagnostic"))
+      (poll-proc-gone "--model bindfail=" nil 100 "a failed bind left its engine running")
+      (stop-server nsrv))
+    (print "[PASS] model server bounded startup and engine cleanup")
+    t))
+
+;; Verify startup rejects unsafe configurations and exercises CUDA backend (or fail-closed exit 2 without GPU).
+(def- test-serve-invalid-and-cuda ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cfg-tmp cfg))
+         (v1 (sh/path-join (cfg-fixtures cfg) "serve_mlp_v1.json"))
+         (env (cfg-ld-env cfg))
+         (sv (cfg-serve cfg)))
+    (run-expect-rc 30 env 2 (list sv "--model" (cat "a/b=" v1) "--port" "0") "invalid model name")
+    (run-expect-rc 30 env 2 (list sv "--model" (cat "demo=" v1) "--bind" "any" "--port" "0") "bind any port 0")
+    (run-expect-rc 30 env 2 (list sv "--model" (cat "demo=" (sh/path-join tmp "missing.json")) "--port" "0") "missing model")
+    (run-expect-rc 30 env 2 (list sv "--model" (cat "demo=" v1) "--engine" "/bin/false" "--port" "0") "failing engine")
+    (run-expect-rc 30 env 2 (list sv "--port" "0") "no models")
+    (let ((cjob (spawn-bg env (sh/path-join tmp "cuda")
+                          (list "timeout" "300" sv "--model" (cat "demo=" v1) "--backend=cuda" "--port" "0"))))
+      (record-daemon tmp (bgjob-pid cjob) (bgjob-rcf cjob))
+      (let ((line (wait-listening cjob 3000)))
+        (if (s/starts-with line "LISTENING 127.0.0.1:")
+          (let* ((cport (parse-listening-port line "LISTENING 127.0.0.1:"))
+                 (csrv (make-srv (bgjob-pid cjob) cport (bgjob-out cjob) (bgjob-err cjob) (bgjob-rcf cjob))))
+            (assert! (has-exact-line-p (predict cfg csrv 200 "demo" "{\"inputs\":[[1,2,3],[4,5,6]]}")
+                                       "{\"model\":\"demo\",\"version\":1,\"outputs\":[[9.0,5.5],[21.0,11.5]]}")
+                     "CUDA predict parity")
+            (stop-server csrv)
+            (print "[PASS] model server CUDA predict parity"))
+          (let ((rc (wait-bg cjob 200)))
+            (assert! (fx= rc 2) (cat "cuda startup without a GPU must exit 2, got " (str rc)))
+            (assert! (s/contains (sh/read-file-or (bgjob-err cjob) "") "cuda runtime unavailable")
+                     "missing cuda startup diagnostic")
+            (print "[SKIP] model server CUDA predict: no usable CUDA runtime (startup failed closed)")))))
+    (print "[PASS] model server startup validation")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Pure RecSys/ML and FFI driver suites
+;; ---------------------------------------------------------------------------
+
+;; Run one pure (--caps none) or FFI compiler test file and assert its expected output marker.
+(def- run-ml-test ((secs i64) (env (list (pair str (? str)))) (compiler str) (path str)
+                   (caps-none bool) (entry str) (marker str) (pass-msg str)) -> bool (!io !fs-ro !exec)
+  (assert! (sh/file-p path) (cat "missing " path))
+  (let* ((argv (if caps-none
+                 (list compiler "-O1" "--caps" "none" "--lib-dir" "lib" "--file" path "--run" entry)
+                 (list compiler "-O1" "--lib-dir" "lib" "--file" path "--run" entry)))
+         (r (run-expect-rc secs env 0 argv (cat "ml test " path))))
+    (assert! (s/contains (at r 1) marker) (cat path " failed (missing " marker ")"))
+    (print (cat "[PASS] " pass-msg))
+    t))
+
+;; Run the 3 pure (--caps none) and 3 FFI ML test suites.
+(def- run-ml-suites ((cfg Cfg)) -> bool (!io !fs-ro !exec)
+  (let* ((cc (cfg-compiler cfg))
+         (ffi-env (list (cons "ALIEN_BIN" cc) (cons "ALIEN_ML_RT_LIBDIR" (cfg-rtlib cfg)))))
+    (assert! (sh/exec-p cc) (cat "missing executable compiler for recsys_layers purity test: " cc))
+    (run-ml-test 60 nil cc "tests/ml/m14_recsys_layers_test.aln" t "main"
+                 "M14_RECSYS_LAYERS_OK" "pure recsys_layers (--caps none)")
+    (run-ml-test 60 nil cc "tests/ml/m15_quant_ptq_test.aln" t "main"
+                 "M15_QUANT_PTQ_OK" "pure quant_ptq (--caps none)")
+    (run-ml-test 60 nil cc "tests/ml/m15_dmp_shard_test.aln" t "main"
+                 "M15_DMP_SHARD_OK" "pure dmp_shard (--caps none)")
+    (run-ml-test 300 ffi-env cc "tests/ml/m16_swish_ln_ffi_test.aln" nil "xa-cli-main"
+                 "M16_SWISH_LN_FFI_OK" "swish_ln + fp8 quant FFI (CPU + Mock CUDA/capture + Alien driver)")
+    (run-ml-test 300 ffi-env cc "tests/ml/m17_sm90a_wgmma_ffi_test.aln" nil "xa-cli-main"
+                 "M17_SM90A_WGMMA_FFI_OK" "sm90a wgmma jagged attn + grouped gemm FFI (CPU + Mock CUDA/capture + Alien driver)")
+    (run-ml-test 300 ffi-env cc "tests/ml/m18_fp8_lt_ffi_test.aln" nil "xa-cli-main"
+                 "M18_FP8_LT_FFI_OK" "cublaslt fp8 gemm FFI (CPU + Mock CUDA/cuBLASLt/capture + Alien driver)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Preflight and main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Verify every required executable binary path exists and is executable.
+(def- check-exec-paths ((paths (list str))) -> bool !fs-ro
+  (if (null paths)
+    t
+    (progn
+      (assert! (sh/exec-p (car paths)) (cat "missing executable: " (car paths)))
+      (check-exec-paths (cdr paths)))))
+
+;; Verify every required POSIX helper utility is discoverable on PATH.
+(def- check-host-tools ((tools (list str))) -> bool (!fs-ro !exec)
+  (if (null tools)
+    t
+    (progn
+      (assert! (not (null (sh/which (car tools)))) (cat "native tools require " (car tools)))
+      (check-host-tools (cdr tools)))))
+
+;; Resolve positional CLI argument i or return default when absent or empty.
+(def- arg-or ((args (list str)) (idx i64) (default str)) -> str
+  (if (fx< idx (length args))
+    (let ((v (nth idx args)))
+      (if (equal v "") default v))
+    default))
+
+;; Resolve tools/aln/fixtures directory relative to the script path or repository CWD.
+(def- resolve-fixtures-dir () -> str (!fs-ro !exec)
+  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (cand (if (or (null sp) (equal sp "")) "tools/aln/fixtures" (sh/path-join (sh/dirname sp) "fixtures"))))
+    (if (sh/dir-p cand) cand "tools/aln/fixtures")))
+
+;; Execute all test sections in order inside the owned scratch directory.
+(def- run-all-tests ((cfg Cfg)) -> bool (!io !fs !fs-ro !exec !try)
+  (check-exec-paths (list (cfg-ckpt cfg) (cfg-score cfg) (cfg-runner cfg)
+                          (cfg-engine cfg) (cfg-serve cfg) (cfg-serve-engine cfg) "/usr/bin/env"))
+  (check-host-tools (list "chmod" "cp" "kill" "ln" "mkfifo" "mktemp" "mv" "ps" "rm" "sleep" "timeout" "tr" "truncate"))
+  (run-ckpt-suite cfg)
+  (run-scorecard-suite cfg)
+  (run-recsys-runner-suite cfg)
+  (test-serve-core cfg)
+  (test-serve-batch cfg)
+  (let ((qport (test-serve-queue-and-prune cfg)))
+    (test-serve-bind-and-startup cfg qport))
+  (run-ml-suites cfg)
+  (print "[PASS] all native Alien ML tools")
+  t)
+
+;; CLI entry point: parse arguments, create scratch dir, run full suite with guaranteed cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (bins (arg-or args 0 "build/aln"))
+         (engine (arg-or args 1 "ext/ml/build/alien-recsys-e2e"))
+         (rtlib (arg-or args 2 "ext/ml/build"))
+         (compiler (arg-or args 3 "build/alien"))
+         (tmp (sh/mktemp-dir "test_aln_tools")))
+    (if (or (null tmp) (equal tmp ""))
+      (progn (print-err "[FAIL] could not create temp directory") 1)
+      (let* ((cfg (make-cfg bins engine rtlib compiler
+                            (sh/path-join bins "aln_ckpt_tool")
+                            (sh/path-join bins "aln_scorecard_report")
+                            (sh/path-join bins "aln_recsys_runner")
+                            (sh/path-join bins "aln_serve_daemon")
+                            (sh/path-join bins "aln_serve_engine")
+                            (resolve-fixtures-dir)
+                            tmp
+                            (make-ld-env rtlib)))
+             (_watch (start-signal-watcher tmp))
+             (tr (xa-try (lambda () (run-all-tests cfg)))))
+        (cleanup-all tmp)
+        (if (eq (at tr 0) 'ok)
+          0
+          (progn (print-err (str (at tr 1))) 1))))))
