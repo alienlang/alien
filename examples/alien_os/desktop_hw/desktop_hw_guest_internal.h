@@ -24,6 +24,33 @@ extern int64_t dhw_aln_paint_strip(uint8_t *fb, uint64_t fb_len, const uint8_t *
 extern int64_t dhw_aln_verify_strip(const uint8_t *fb, uint64_t fb_len, uint8_t *state, uint64_t state_len,
                                     const uint8_t *font, uint64_t font_len);
 
+/* ---- Freestanding Alien-compiled Ring-0 SHA-256, FNV-52, TPM/Blk & Scenario leaves ---- */
+extern int64_t dhw_aln_sha256(const uint8_t *msg, uint64_t msg_len, uint8_t *out, uint64_t out_len,
+                              uint8_t *scr, uint64_t scr_len);
+extern int64_t dhw_aln_fnv52(const uint8_t *px, uint64_t px_len);
+extern int64_t dhw_aln_count_app_nonblack(const uint8_t *fb, uint64_t fb_len);
+extern int64_t dhw_aln_ct_memeq(const uint8_t *a, uint64_t a_len, const uint8_t *b, uint64_t b_len);
+extern int64_t dhw_aln_fill_still(uint8_t *buf, uint64_t buf_len);
+extern int64_t dhw_aln_tpm_build_cmd(uint8_t *cmd, uint64_t cmd_len, const uint8_t *data, uint64_t data_len,
+                                     int64_t kind_meta, int64_t handle);
+extern int64_t dhw_aln_tpm_parse_read(const uint8_t *rsp, uint64_t rsp_len, uint8_t *out, uint64_t out_len,
+                                      int64_t rlen, int64_t want_len);
+extern int64_t dhw_aln_blk_build_man(uint8_t *sec, uint64_t sec_len, const uint8_t *still, uint64_t still_len,
+                                     uint8_t *scr, uint64_t scr_len);
+extern int64_t dhw_aln_blk_verify_man(const uint8_t *sec, uint64_t sec_len, const uint8_t *tpm_dig,
+                                      uint64_t tpm_dig_len, uint8_t *scr, uint64_t scr_len);
+extern int64_t dhw_aln_scen_b_enter(const uint8_t *key_held, uint64_t kh_len,
+                                    const uint8_t *args, uint64_t args_len);
+extern int64_t dhw_aln_scen_f_pargs(uint8_t *out, uint64_t out_len, int64_t cur_x, int64_t cur_y,
+                                    int64_t mode, int64_t raw_auth);
+extern int64_t dhw_aln_init_user_pt(uint8_t *slab, uint64_t slab_len, const uint8_t *args, uint64_t args_len);
+extern int64_t dhw_aln_init_kern_pt(uint8_t *slab, uint64_t slab_len, int64_t slab_pa);
+extern int64_t dhw_aln_slices_disjoint(int64_t a_ptr, int64_t a_len, int64_t b_ptr, int64_t b_len);
+extern int64_t dhw_aln_init_gdt_tss(uint8_t *gdt, uint64_t gn, uint8_t *tss, uint64_t tn,
+                                    int64_t tss_pa, int64_t rsp0);
+extern int64_t dhw_aln_init_idt(uint8_t *idt, uint64_t in_len, const uint8_t *args, uint64_t an);
+extern int64_t dhw_aln_check_commit_rect(const uint8_t *args, uint64_t an);
+
 /* ---- Hardware Ring-0 / Ring-3 Isolation Structures ---- */
 typedef struct {
     uint64_t saved_r0_rsp;
@@ -93,6 +120,12 @@ typedef struct {
     uint8_t payload_sha256[32];
     uint8_t manifest_sha256[32];
 } DhwBlkManifest;
+
+_Static_assert(sizeof(DhwBlkManifest) == 120u &&
+               offsetof(DhwBlkManifest, nv_epoch) == 8u &&
+               offsetof(DhwBlkManifest, payload_sha256) == 56u &&
+               offsetof(DhwBlkManifest, manifest_sha256) == 88u,
+               "DhwBlkManifest layout must match dhw_aln_blk_{build,verify}_man");
 
 /* Blk verification result codes. */
 #define DHW_BLK_VFY_OK              0
