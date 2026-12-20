@@ -304,9 +304,18 @@
   (def- list-at-most-p ((xs (list any)) (k i64)) -> bool
     (cond ((null xs) t) ((fx<= k 0) nil) (t (list-at-most-p (cdr xs) (fx- k 1)))))
 
-  ;; True when factor list fs appears in seen (used only on the bounded <=16 fast path).
+  ;; Tail-recursive helper for fs-mem-p with O(1) consecutive pointer-duplicate skipping.
+  (def- fs-mem-p-go ((fs (list str)) (seen (list (list str))) (prev (list str)) (has-prev bool)) -> bool
+    (if (null seen) nil
+      (let ((d (car seen)))
+        (cond
+          ((and has-prev (eq d prev)) (fs-mem-p-go fs (cdr seen) prev t))
+          ((equal d fs) t)
+          (t (fs-mem-p-go fs (cdr seen) d t))))))
+
+  ;; True when factor list fs appears in seen (bounded <=16 fast path and singleton need with arbitrary done).
   (def- fs-mem-p ((fs (list str)) (seen (list (list str)))) -> bool
-    (cond ((null seen) nil) ((equal (car seen) fs) t) (t (fs-mem-p fs (cdr seen)))))
+    (fs-mem-p-go fs seen nil nil))
 
   ;; Tail-recursive <=16 fast path for need-lines: zero strbuf/sort allocation, O(1) stack.
   (def- need-lines-small ((rest (list any)) (all (list any)) (done (list (list str)))
