@@ -570,8 +570,9 @@
 ;; Allocating or unknown `rt_wasm_*` helpers (`retguard*`, `f64_from_num`, `vref1`, `fbip_f64_vec_set_slow`,
 ;; `try_msg`, `leaf_cold`, `gc_scan_fp`, or any future routine) fail closed as GC safepoints.
 (def xa-be-wasm-rt-nogc-p (nm)
-  (or (xa-set-has nm
-        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_mmap_hi rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_grow_top rt_wasm_gc_trim_hi rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_write_all ")
+  (or (and (stringp nm) (fx>= (len nm) 10) (fx= (char-code-at nm 3) 119) (fx= (char-code-at nm 4) 97)
+           (xa-set-has nm
+             " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_addr rt_wasm_ffi_alloc rt_wasm_ffi_bin_put rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_mmap_hi rt_wasm_ffi_take rt_wasm_ffi_unlink rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_grow_top rt_wasm_gc_trim_hi rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_write_all "))
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
@@ -2056,7 +2057,7 @@
                         (null (get caps "uses-ffi-cleanup"))
                         (not (null (get nogc (str afn))))
                         (xa-be-wasm-mcu-marshals-nogc-p nogc mc)))
-                 (xa-be-wasm-exp-nogc-int-p d)))
+                 (xa-be-wasm-exp-nogc-cptr-p d info)))
       (xa-be-wasm-gen-export-mcu csym pvts rvt ps info ret mc)
       (xa-be-wasm-gen-export-body d csym pvts rvt ps np nwp info ret mc))))
 
@@ -2109,42 +2110,35 @@
       ((xa-be-wasm-mcu-pure-p mc) (xa-be-wasm-gen-helpers-mcu-pure mc pfx))
       (t
       (let* ((scr (xa-be-wasm-scratch mc)) (init (xa-be-wasm-fidx "__wasm_rt_init" mc))
+             (emb-ng (and (not mcu) (xa-be-wasm-embedded-p mc) (xa-be-wasm-o mc "no-eh")
+                          (null (get (get mc "caps") "uses-heap"))
+                          (let ((imps (get mc "imports"))) (or (null imps) (fx= (map-len imps) 0)))))
              (base
-               (list
-                 (if mcu (list "alien_wasm_alloc" (list 127) (list 127) nil (xa-obj-wasm-i32-const 0 nil))
-                   (list "alien_wasm_alloc" (list 127) (list 127) (xa-be-wasm-state-locals)
-                     (xa-be-wasm-helper-guard 1 127
-                       (xa-be-wasm-asm nil (call init) (lget 0) (op 173)
-                         (call-fn (if (xa-be-wasm-fn-info "rt_wasm_ffi_alloc_emb" mc) "rt_wasm_ffi_alloc_emb" "rt_wasm_ffi_alloc") mc) (op 167))
-                       (xa-obj-wasm-i32-const 0 nil) mc)))
-                 (if mcu (list "alien_wasm_free" (list 127 127) nil nil nil)
-                   (list "alien_wasm_free" (list 127 127) nil (xa-be-wasm-state-locals)
-                     (xa-be-wasm-helper-guard 2 64
-                       (xa-be-wasm-asm nil (call init) (lget 0) (op 173) (lget 1) (op 173) (call-fn "rt_wasm_ffi_free" mc))
-                       nil mc)))
-                 (list "alien_wasm_reset" nil nil nil
-                   (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-imp-rec)) (call-fn "rt_wasm_reset_state" mc)))
-                 (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
-                 (list (cat pfx "alien_last_error") nil (list 127) nil (xa-be-wasm-last-error-body mc))
-                 (list "alien_wasm_gc_stress" (list 127) nil nil
-                   (xa-obj-wasm-global-set (xa-be-wasm-g-gc-stress) (xa-obj-wasm-local-get 0 nil)))
-                 (list "alien_wasm_gc_stress_count" nil (list 126) nil
-                   (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress-count) nil))
-                 (list "alien_out_ptr" nil (list 127) nil (xa-obj-wasm-i32-const (xa-be-wasm-outbuf mc) nil))
-                 (list "alien_out_len" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const scr nil)))
-                 (list "alien_out_reset" nil nil nil (xa-be-wasm-asm nil (i32 scr) (i32 0) (mem 54 2 0)))
-                 (list "alien_exit_code" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const (+ scr 8) nil)))
-                 (if (and mcu (xa-be-wasm-o mc "no-eh"))
-                   (list (cat pfx "alien_lib_init") nil (list 127) nil
-                     (if (eq (get mc "memlim-used") 'no)
-                       (xa-be-wasm-asm nil (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)
-                         (i32 1) (gset (xa-be-wasm-g-act)) (call init) (xa-be-wasm-leave-mc mc) (i32 0))
-                       (xa-be-wasm-asm nil (xa-be-wasm-enter mc) (call init) (xa-be-wasm-leave-mc mc) (i32 0))))
-                   (list (cat pfx "alien_lib_init") nil (list 127) (xa-be-wasm-state-locals)
-                     (xa-be-wasm-helper-guard 0 127 (xa-be-wasm-asm nil (call init) (i32 0)) (xa-obj-wasm-i32-const -1 nil) mc)))
-                 (list (cat pfx "alien_lib_thread_detach") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil))
-                 (list (cat pfx "alien_lib_thread_trim") nil (list 126) nil (xa-be-wasm-asm nil (i64 0)))
-                 (list (cat pfx "alien_lib_shutdown") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil)))))
+               (xa-append-fast (xa-be-wasm-gen-alloc-helpers mcu emb-ng init mc)
+                 (list
+                   (list "alien_wasm_reset" nil nil nil
+                     (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-imp-rec)) (call-fn "rt_wasm_reset_state" mc)))
+                   (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
+                   (list (cat pfx "alien_last_error") nil (list 127) nil (xa-be-wasm-last-error-body mc))
+                   (list "alien_wasm_gc_stress" (list 127) nil nil
+                     (xa-obj-wasm-global-set (xa-be-wasm-g-gc-stress) (xa-obj-wasm-local-get 0 nil)))
+                   (list "alien_wasm_gc_stress_count" nil (list 126) nil
+                     (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress-count) nil))
+                   (list "alien_out_ptr" nil (list 127) nil (xa-obj-wasm-i32-const (xa-be-wasm-outbuf mc) nil))
+                   (list "alien_out_len" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const scr nil)))
+                   (list "alien_out_reset" nil nil nil (xa-be-wasm-asm nil (i32 scr) (i32 0) (mem 54 2 0)))
+                   (list "alien_exit_code" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const (+ scr 8) nil)))
+                   (if (or (and mcu (xa-be-wasm-o mc "no-eh")) emb-ng)
+                     (list (cat pfx "alien_lib_init") nil (list 127) nil
+                       (if (and mcu (eq (get mc "memlim-used") 'no))
+                         (xa-be-wasm-asm nil (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)
+                           (i32 1) (gset (xa-be-wasm-g-act)) (call init) (xa-be-wasm-leave-mc mc) (i32 0))
+                         (xa-be-wasm-asm nil (xa-be-wasm-enter mc) (call init) (xa-be-wasm-leave-mc mc) (i32 0))))
+                     (list (cat pfx "alien_lib_init") nil (list 127) (xa-be-wasm-state-locals)
+                       (xa-be-wasm-helper-guard 0 127 (xa-be-wasm-asm nil (call init) (i32 0)) (xa-obj-wasm-i32-const -1 nil) mc)))
+                   (list (cat pfx "alien_lib_thread_detach") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil))
+                   (list (cat pfx "alien_lib_thread_trim") nil (list 126) nil (xa-be-wasm-asm nil (i64 0)))
+                   (list (cat pfx "alien_lib_shutdown") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil))))))
         (if (or mcu (null (get (get mc "caps") "uses-heap")) (not (get mc "lib-p")))
           base
           (append base (list (let ((gs (xa-be-wasm-gc-stats-body mc)))
@@ -2507,11 +2501,16 @@
       (if otel-p '(("wasi_snapshot_preview1" "random_get" (127 127) (127))) nil))))
 
 ;; Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
-(def- xa-be-wasm-prep-user-lmod (lmod cmod top-fn fn-lbl-map lib-p exps shake-p)
-  (let ((l0 (if (and shake-p (not lib-p) (null exps))
-              (xa-air-opt-no-sb2-mod (xa-air-ptw-collapse-cw-mod lmod (map) top-fn))
-              lmod)))
-    (if shake-p (xa-be-wasm-shake-user-lmod l0 cmod top-fn fn-lbl-map lib-p exps) l0)))
+(def- xa-be-wasm-prep-user-lmod (lmod cmod top-fn fn-lbl-map lib-p exps shake-p td)
+  (if (and shake-p (not lib-p) (null exps))
+    (xa-be-wasm-shake-user-lmod
+      (xa-air-opt-no-sb2-mod (xa-air-ptw-collapse-cw-mod lmod (map) top-fn))
+      cmod top-fn fn-lbl-map lib-p exps)
+    (let ((l1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod)))
+      (if (and shake-p (null (xa-cmod-sandbox-p cmod)) (pairp td) (xa-obj-wasm-embedded-wo-p (nth 8 td))
+               (xa-be-wasm-fns-have-ffi-p (xa-air-mod-funcs l1)))
+        (xa-air-opt-no-sb2-mod l1)
+        l1))))
 
 ;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact` 2-pass ICF (with exact `-g` rows when `dbg` is set).
 ;; Returns `(list funcs remap dbg-rows dbg-lmaps name-remap)` so `--wasm-strip` only omits the custom `"name"` section.
@@ -2540,7 +2539,7 @@
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (lmod1 (xa-lrt-prep-wasm-f64-mod (xa-be-wasm-prep-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps shake-p) exps data-map))
+         (lmod1 (xa-lrt-prep-wasm-f64-mod (xa-be-wasm-prep-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps shake-p td) exps data-map))
          (wl-pr (xa-be-wasm-prep-leaf-mod lmod1 exps td cmod fn-lbl-map))
          (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod (car wl-pr) data-map) cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))

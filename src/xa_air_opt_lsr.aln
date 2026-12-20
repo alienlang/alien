@@ -306,15 +306,14 @@
       (let ((rw (xa-air-nosb2-rw-blks blks 0 nb cmp-m nil nil)))
         (if (not (cdr rw)) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car rw))))))))
 
+;; Fold `(l.tc.load sandbox) == 2` -> false across `fns`, returning `(cons fns-out chg)` (`eq` when unchanged).
+(def- xa-air-opt-no-sb2-fns-chg (fns orig acc chg)
+  (if (null fns) (if chg (cons (reverse acc) t) (cons orig nil))
+    (let* ((f0 (car fns)) (f1 (xa-air-opt-no-sb2-fn f0))) (xa-air-opt-no-sb2-fns-chg (cdr fns) orig (cons f1 acc) (or chg (not (eq f1 f0)))))))
 ;; Fold `(l.tc.load sandbox) == 2` -> false across a list of AIR-L functions.
-(def xa-air-opt-no-sb2-fns (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-opt-no-sb2-fns (cdr fns) (cons (xa-air-opt-no-sb2-fn (car fns)) acc))))
-
-;; Public entry: fold unreachable `sandbox == 2` checks across a non-JIT, non-sandbox AIR-L module.
-(def xa-air-opt-no-sb2-mod (lmod)
-  (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
-    (xa-air-opt-no-sb2-fns (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
+(def xa-air-opt-no-sb2-fns (fns acc) (let ((r (car (xa-air-opt-no-sb2-fns-chg fns fns nil nil)))) (if (null acc) r (xa-append-fast (reverse acc) r))))
+;; Public entry: fold unreachable `sandbox == 2` checks across a non-JIT, non-sandbox AIR-L module (identity-preserving).
+(def xa-air-opt-no-sb2-mod (lmod) (let* ((fns (xa-air-mod-funcs lmod)) (r (xa-air-opt-no-sb2-fns-chg fns fns nil nil))) (if (not (cdr r)) lmod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (car r) (xa-air-mod-attrs lmod)))))
 
 ;; O(nb) incoming-edge argument collector (`blk-name -> (arg-list ...)`), replacing O(nb^2) all-block scans in `m8` & `r11ss`.
 ;; Record incoming edge arg lists from terminator operands into `!map` `m`.

@@ -2707,12 +2707,12 @@
              (jblk (car brj))
              (fr (xa-air-h2l-unbox-f64-chk x-op nil sblk src (cdr brj)))
              (sr (xa-air-h2l-word-f2f32b-core (car fr) (cdr fr)))
-             (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (xa-air-vop (car sr))) (list (list "tag0" t)) (cdr sr)))
-             (st1 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car fwr) src) (cdr fwr)))
+             (st0 (xa-air-h2l-ed1 dst "val" "l.fix.word" (xa-air-vop (car sr)) (list (list "tag0" t)) (cdr sr)))
+             (st1 (xa-air-h2l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref jblk nil)) src nil) st0))
              (st2 (xa-air-h2l-open-blk sblk nil (list "cold") st1))
              (cr (xa-air-h2l-ef2 "val" "call.rt" (list 'imm-sym "rt_b_f64_to_f32_bits") x-op st2))
-             (st3 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car cr) src) (cdr cr))))
-        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st3)))))
+             (st3 (xa-air-h2l-close-blk (xa-air-mk-term "unreachable" nil src nil) (cdr cr))))
+        (xa-air-h2l-open-blk jblk nil nil st3)))))
 
 ;; Emit inline `l.trunc i32 -> l.bitcast f32 -> l.cvt.f64.f32` on raw `i64` variable `rv` and box (elidable) into `dst`.
 (def- xa-air-h2l-word-f32b2f-finish (rv dst facts attrs st)
