@@ -251,25 +251,12 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
 /* O(1) size classes: 64, 128, then pairs (1.5 * 2^k, 2 * 2^k) for k = 7..23 (36 buckets).
  * Every class is 64-byte aligned and covers requests up to 16 MiB (RT_HOST_POOL_MAX_ALLOC). */
 static inline int rt_host_bucket_for(size_t req, size_t *out_class_sz) {
-    if (req <= 64u) {
-        *out_class_sz = 64u;
-        return 0;
-    }
-    if (req <= 128u) {
-        *out_class_sz = 128u;
-        return 1;
-    }
-    if (req > RT_HOST_POOL_MAX_ALLOC) {
-        *out_class_sz = (req + 63u) & ~(size_t)63u;
-        return -1;
-    }
-    unsigned long long v = (unsigned long long)(req - 1u);
-    int msb = 63 - __builtin_clzll(v);
+    if (req <= 64u) { *out_class_sz = 64u; return 0; }
+    if (req <= 128u) { *out_class_sz = 128u; return 1; }
+    if (req > RT_HOST_POOL_MAX_ALLOC) { *out_class_sz = (req + 63u) & ~(size_t)63u; return -1; }
+    int msb = 63 - __builtin_clzll((unsigned long long)(req - 1u));
     size_t mid = (size_t)3u << (msb - 1);
-    if (req <= mid) {
-        *out_class_sz = mid;
-        return (msb - 7) * 2 + 2;
-    }
+    if (req <= mid) { *out_class_sz = mid; return (msb - 7) * 2 + 2; }
     *out_class_sz = (size_t)1u << (msb + 1);
     return (msb - 7) * 2 + 3;
 }
@@ -289,7 +276,20 @@ static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *o
         return ptr;
     }
     void *ptr = NULL;
-    if (posix_memalign(&ptr, 64, class_sz) != 0) return NULL;
+    size_t align = 64u;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (class_sz >= ((size_t)2u << 20)) align = (size_t)2u << 20;
+#endif
+    if (posix_memalign(&ptr, align, class_sz) != 0) return NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (class_sz >= ((size_t)2u << 20)) {
+        static long cached_ps = 0;
+        long ps = __atomic_load_n(&cached_ps, __ATOMIC_RELAXED);
+        if (ps <= 0 && (ps = sysconf(_SC_PAGESIZE)) > 0) __atomic_store_n(&cached_ps, ps, __ATOMIC_RELAXED);
+        if (ps > 0 && ((uintptr_t)ptr % (size_t)ps) == 0u && (class_sz & ~((size_t)ps - 1u)) > 0u)
+            (void)madvise(ptr, class_sz & ~((size_t)ps - 1u), MADV_HUGEPAGE);
+    }
+#endif
     if (zero_init && nbytes > 0) memset(ptr, 0, nbytes);
     *out_alloc = class_sz;
     return ptr;

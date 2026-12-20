@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -2754,6 +2755,8 @@ struct RtPoolCore {
     _Alignas(64) RtPoolTaskFn fn;
     void *ctx;
     _Atomic uint64_t dispatch;
+    uint32_t fp_mxcsr;
+    int fp_round;
 
     /* Line 1: slow-path worker park/wake state (untouched on warm spin bursts). */
     _Alignas(64) _Atomic uint32_t parked_mask;
@@ -2880,6 +2883,25 @@ static int rt_pool_calibrate_spin_iters(uint64_t spin_us) {
     return (int)iters;
 }
 
+static inline uint32_t rt_mxcsr_get(void) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t m = 0; __asm__ volatile("stmxcsr %0" : "=m"(m)); return m & 0xFFC0u;
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    uint64_t f = 0; __asm__ volatile("mrs %0, fpcr" : "=r"(f)); return (uint32_t)f;
+#else
+    return 0u;
+#endif
+}
+static inline void rt_mxcsr_set(uint32_t ctrl) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t m = 0; __asm__ volatile("stmxcsr %0" : "=m"(m)); m = (m & 0x3Fu) | (ctrl & 0xFFC0u); __asm__ volatile("ldmxcsr %0" :: "m"(m));
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    uint64_t f = (uint64_t)ctrl; __asm__ volatile("msr fpcr, %0" :: "r"(f));
+#else
+    (void)ctrl;
+#endif
+}
+
 static void *rt_pool_worker_main(void *arg) {
     RtPoolWorkerSlot *sl = (RtPoolWorkerSlot *)arg;
     RtPoolCore *c = sl->core;
@@ -2887,6 +2909,8 @@ static void *rt_pool_worker_main(void *arg) {
     const uint32_t my_bit = 1u << (unsigned)tid;
     const int spin_limit = c->worker_spin_iters;
     uint64_t my_dispatch = 0;
+    uint32_t my_mx = rt_mxcsr_get();
+    int my_rm = fegetround();
 
     for (;;) {
         uint64_t w = atomic_load_explicit(&c->dispatch, memory_order_acquire);
@@ -2936,6 +2960,10 @@ static void *rt_pool_worker_main(void *arg) {
 
         RtPoolTaskFn fn = c->fn;
         void *ctx = c->ctx;
+        if (__builtin_expect(c->fp_round != my_rm || c->fp_mxcsr != my_mx, 0)) {
+            if (c->fp_round != my_rm) { my_rm = c->fp_round; (void)fesetround(my_rm); }
+            my_mx = c->fp_mxcsr; rt_mxcsr_set(my_mx);
+        }
         if (fn) fn(ctx, tid, (int)tag);
 
         /* Publish private completion gen with SC Dekker check against main_waiting. */
@@ -3045,6 +3073,8 @@ RT_MAYBE_UNUSED static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn
     RtPoolCore *c = p->core;
     c->fn = fn;
     c->ctx = ctx;
+    c->fp_mxcsr = rt_mxcsr_get();
+    c->fp_round = fegetround();
     c->cur_gen++;
     const uint64_t gen = c->cur_gen;
     const uint64_t next_dispatch = (gen << 8) | (uint64_t)(unsigned)nt;
