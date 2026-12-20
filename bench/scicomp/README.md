@@ -20,52 +20,52 @@ preconditioner, `A @ x`, `solve_ivp(method='Radau')` for the stiff problem, `sol
 
 ## Results
 
-Five interleaved rounds (arm order reversed on odd rounds), pinned with `taskset` to CPU `0` (1c) or CPUs `0-7` (8c) on AMD EPYC Genoa (`b8b8ec4549`).
-Times are medians in milliseconds per repetition. Versions: GCC 11.5.0 `-O3 -march=native`, Rust `-O`, Go 1.27.3, Python 3.9.25 / SciPy 1.13.1 (C sanitizers skipped in this snapshot). Raw medians are in [results.json](results.json).
+Seven interleaved rounds (arm order reversed on odd rounds), pinned with `taskset` to CPU `152` (1c) or CPUs `152-159` (8c) on an AMD EPYC Genoa host (`c7dea52a`).
+Times are medians in milliseconds per repetition. Versions: GCC 15.2.1 `-O3 -march=native`, `rustc 1.99.1 -O -C target-cpu=native`, Go 1.27.3, Python 3.12.15 / SciPy 1.18.1, Clang 21.1.0 C ASan+UBSan+LSan PASS on all 7 workloads (`6/7 #1`, `1.19x` [`1.194x`] equal-suite geomean vs best native / `1.28x` C / `1.66x` Rust / `2.42x` Go). Raw medians are in [results.json](results.json) (schema omits raw per-round sample arrays).
 
 ```text
-start: 08:41:05 up 8 days, 21:34,  0 users,  load average: 3.59, 3.81, 3.60
-end:   08:42:32 up 8 days, 21:35,  0 users,  load average: 4.55, 3.94, 3.66
+start: 06:12:38 up 15 days, 12:16,  4 users,  load average: 10.73, 11.40, 12.05
+end:   06:14:31 up 15 days, 12:18,  4 users,  load average: 10.69, 11.11, 11.86
 ```
 
-- **`pcg_poisson200` (`#1` overall, `2.21x` C):**
-  - **Alien -O2:** 64.26
-  - **C -O3:** 142.31
-  - **Rust -O:** 159.00
-  - **Go:** 259.82
-  - **Python/SciPy:** 119.97
-- **`spline_100k` (`#1` overall, `1.84x` C):**
-  - **Alien -O2:** 2.76
-  - **C -O3:** 5.06
-  - **Rust -O:** 5.83
-  - **Go:** 7.10
-  - **Python/SciPy:** 13.34
-- **`vdp_rodas3` (`#1` overall, `1.03x` C):**
-  - **Alien -O2:** 1.01
+- **`pcg_poisson200` (`#1` overall, `2.49x` C, `2.79x` Rust, `2.02x` SciPy):**
+  - **Alien -O2:** **53.80**
+  - **C -O3:** 134.19
+  - **Rust -O:** 149.99
+  - **Go:** 242.94
+  - **Python/SciPy:** 108.77
+- **`spline_100k` (`#1` overall, `1.59x` C, `1.77x` Rust):**
+  - **Alien -O2:** **3.21**
+  - **C -O3:** 5.10
+  - **Rust -O:** 5.68
+  - **Go:** 6.93
+  - **Python/SciPy:** 14.21
+- **`vdp_rodas3` (`#1` overall, `1.09x` C, `1.15x` Rust):**
+  - **Alien -O2:** **0.95**
   - **C -O3:** 1.04
-  - **Rust -O:** 1.10
-  - **Go:** 1.66
-  - **Python/SciPy:** 208.16
-- **`quad_1000` (beats C/Go/SciPy `1.50x` C; `+2.9%` near-tie vs Rust):**
-  - **Alien -O2:** 2.51
-  - **C -O3:** 3.77
-  - **Rust -O:** 2.44
-  - **Go:** 5.40
-  - **Python/SciPy:** 59.77
-- **`lorenz_rk45` (beats C/Go/SciPy `1.13x` C; Active WIP vs Rust `+4.9%`):**
-  - **Alien -O2:** 7.09
-  - **C -O3:** 8.01
+  - **Rust -O:** 1.09
+  - **Go:** 1.62
+  - **Python/SciPy:** 218.12
+- **`quad_1000` (`#1` overall, `1.18x` Rust, `1.62x` C):**
+  - **Alien -O2:** **2.28**
+  - **C -O3:** 3.69
+  - **Rust -O:** 2.69
+  - **Go:** 5.01
+  - **Python/SciPy:** 45.09
+- **`lorenz_rk45` (`#1` overall, `1.24x` Rust, `1.45x` C):**
+  - **Alien -O2:** **5.46**
+  - **C -O3:** 7.92
   - **Rust -O:** 6.76
-  - **Go:** 17.76
-  - **Python/SciPy:** 2864.35
-- **`spmv_1c` (`#1` overall, beats C `1.01x` & SciPy `1.15x`):**
-  - **Alien -O2:** 13.82
-  - **C -O3:** 13.95
-  - **Rust -O:** 20.71
-  - **Go:** 36.37
-  - **Python/SciPy:** 15.87
-- **`spmv_8c` (beats Go & Rust; Active WIP vs C OpenMP):**
-  - **Alien -O2:** 7.82
-  - **C -O3:** 3.80
-  - **Rust -O:** 19.22
-  - **Go:** 12.83
+  - **Go:** 16.30
+  - **Python/SciPy:** 2,373.79
+- **`spmv_1c` (`#1` overall, `1.00x` C, `1.09x` SciPy, `1.49x` Rust):**
+  - **Alien -O2:** **12.56**
+  - **C -O3:** 12.59
+  - **Rust -O:** 18.73
+  - **Go:** 32.94
+  - **Python/SciPy:** 13.69
+- **`spmv_8c` (beats Go `1.69x` & Rust `2.77x`; Active WIP vs C OpenMP):**
+  - **Alien -O2:** 7.54
+  - **C -O3:** **4.10**
+  - **Rust -O:** 20.88
+  - **Go:** 12.75
