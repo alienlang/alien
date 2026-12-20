@@ -1,0 +1,1636 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_pre_push.aln -- Fast, fail-closed Pure-Alien pre-commit & pre-push gate.
+;;; Enforces standing repo rules mechanically before commit (`.githooks/pre-commit`, `--staged`) and before push
+;;; (`make check-pre-push`, `.githooks/pre-push`, `tools/ci/pre-push-gate.yml`):
+;;;   1. Zero committed binary blobs (*.a, *.o, *.so, *.so.*, *.dylib, *.dll, *.exe, and *.wasm outside docs/)
+;;;      across both the net diff AND every introduced commit in `<base>..<head>`
+;;;   2. Zero net growth per frozen top-level tree on convertible non-.aln code outside narrow purpose-scoped
+;;;      exemptions (ext/ml/, tools/, src/, lib/, tests/, examples/, bench/, other + net CUDA <= 0) and zero binary
+;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
+;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/ & case-sensitive
+;;;      /Users/<user>/ paths, plus optional ALIEN_EXTRA_IP_TOKENS) across EVERY added line of BOTH the net diff
+;;;      AND every introduced commit (`--text`, immune to .gitattributes binary overrides & Git C-quoted filenames)
+;;;   4. Zero prose em/en dashes (U+2014/U+2013) in changed *.md/*.aln and zero Markdown/HTML tables in changed *.md,
+;;;      with exact-line 2-column `README-ICON-TABLE` layout validation (rejecting lookalike/unclosed/duplicate
+;;;      markers, <th>/<thead>/colspan/rowspan, >2 <td> cells per row, and out-of-block <table>) in BOTH modes
+;;;   5. Batched `--literal-pathspecs` mode+SHA lookup (`ls-files --stage -z`/`ls-tree -z`) + SHA-keyed verified
+;;;      `git cat-file --batch` (immune to newlines in filenames!) reused across fail-closed symlink checks (incl.
+;;;      `bench/perf_guard/budgets.json`!), LOC caps, README layout checks, and batched `alien-fmt --check --`
+;;;   6. Fail-closed trusted-ref pinning (`--trusted-ref`, defaulting to `origin/main`, zero silent fallback to
+;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
+;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
+;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced code commit (including merges):
+;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) on 3-LLM paths +
+;;;      allowlisted frontier IDs on standard code paths + exact `(0C/0H/0M[/<N>L])`
+;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
+;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer] [--self-test]
+
+(import sh :as sh)
+(import str :as s)
+
+;; ===========================================================================
+;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
+;; ===========================================================================
+
+;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (at s i)))
+      (ascii-lower-loop s (fx+ i 1) n
+        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+;; Returns an ASCII-lowercased copy of s in O(N).
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; True when string p ends with any suffix in sfxs.
+(def- ends-with-any-p ((p str) (sfxs (list str))) -> bool
+  (cond
+    ((null sfxs) nil)
+    ((s/ends-with p (car sfxs)) t)
+    (t (ends-with-any-p p (cdr sfxs)))))
+
+;; True when string p starts with any prefix in pfxs.
+(def- starts-with-any-p ((p str) (pfxs (list str))) -> bool
+  (cond
+    ((null pfxs) nil)
+    ((s/starts-with p (car pfxs)) t)
+    (t (starts-with-any-p p (cdr pfxs)))))
+
+;; True when string p contains any substring in subs.
+(def- contains-any-p ((p str) (subs (list str))) -> bool
+  (cond
+    ((null subs) nil)
+    ((s/contains p (car subs)) t)
+    (t (contains-any-p p (cdr subs)))))
+
+;; True when string p equals any element of xs.
+(def- equal-any-p ((p str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal p (car xs)) t)
+    (t (equal-any-p p (cdr xs)))))
+
+;; Splits raw byte string s on delimiter byte sep in strictly O(N) time.
+(def- split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((z (bytes-find-byte-in s i n sep)))
+      (if (fx< z 0)
+        (reverse (cons (sub s i n) acc))
+        (split-byte-loop s sep (fx+ z 1) n (cons (sub s i z) acc))))))
+
+;; Splits NUL-delimited git output into a list of exact raw entries.
+(def- split-nul ((s str)) -> (list str)
+  (split-byte-loop s 0 0 (len s) nil))
+
+;; Returns the basename component of slash-separated repo path p.
+(def- path-base-loop ((p str) (i i64)) -> str
+  (cond
+    ((fx< i 0) p)
+    ((fx= (at p i) 47) (sub p (fx+ i 1) (len p)))
+    (t (path-base-loop p (fx- i 1)))))
+
+;; Returns the basename of repo path p.
+(def- path-base ((p str)) -> str
+  (path-base-loop p (fx- (len p) 1)))
+
+;; True when path p is a forbidden compiled binary blob (case-insensitive, incl. .so.N and non-docs .wasm).
+(def- binary-blob-p ((p str)) -> bool
+  (let ((lo (ascii-lower p)))
+    (or (ends-with-any-p lo (list ".a" ".o" ".so" ".dylib" ".dll" ".exe"))
+        (s/contains lo ".so.")
+        (and (s/ends-with lo ".wasm") (not (s/starts-with lo "docs/"))))))
+
+;; True when path p is in the exact 8-file generated .aln manifest exempt from alien-fmt / 3000-LOC caps.
+(def- generated-aln-p ((p str)) -> bool
+  (equal-any-p p
+    (list "src/xa_compiler_all.aln"
+          "src/xa_air_rt_x64_tmpl_core.aln"
+          "src/xa_air_rt_x64_tmpl_data.aln"
+          "src/xa_air_rt_x64_tmpl_num.aln"
+          "src/xa_air_rt_x64_tmpl_pal.aln"
+          "src/xa_air_rt_x64_tmpl_par.aln"
+          "src/xa_air_rt_x64_tmpl_sb.aln"
+          "src/xa_air_rt_x64_tmpl_sys.aln")))
+
+;; True when path p is a non-.aln source/script file subject to Pure-Alien dogfooding rules (case-insensitive).
+(def- non-aln-code-p ((p str)) -> bool
+  (ends-with-any-p (ascii-lower p)
+    (list ".c" ".h" ".hpp" ".cpp" ".cc" ".cu" ".cuh"
+          ".py" ".sh" ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts"
+          ".go" ".rs" ".rb" ".pl" ".lua" ".php" ".java" ".kt" ".swift" ".m" ".mm")))
+
+;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
+(def- cuda-ext-p ((p str)) -> bool
+  (ends-with-any-p (ascii-lower p) (list ".cu" ".cuh")))
+
+;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
+(def- text-source-p ((p str)) -> bool
+  (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean")))
+
+;; True when lowercased path lo has a native platform/interop shim language extension (excludes .py/.sh/.go/.rb/.pl).
+(def- shim-lang-p ((lo str)) -> bool
+  (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".m" ".mm" ".swift" ".kt" ".java" ".js" ".mjs" ".ts")))
+
+;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
+(def- rival-compiled-lang-p ((lo str)) -> bool
+  (ends-with-any-p lo
+    (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
+          ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
+
+;; True when bench/ path p is a genuine rival-language benchmark baseline per AGENTS.md:
+;;   - Rejects bench/perf_guard/, bench/verify/, bench/playground/, ALL .sh/.cu/.cuh, and ALL report/helper/check/
+;;     tool/harness/runner/run_/wasm scripts (e.g., bench/playground/run_bench.mjs, bench/audio_rt/bench_wasm.mjs,
+;;     bench/awfy/report.go, bench/awfy/report.py)
+;;   - Allows rival-language implementations (C/C++/Rust/Go/Node/Java/Swift/Kotlin/etc., incl. tls_baseline_openssl.c,
+;;     sat/cdcl.{c,go,rs}, ml/llamacpp_greedy.c, new rival suites)
+;;   - Allows genuine Python rival baselines (mini_alien.py, /py/|/python/|/rivals/, baseline/reference/oracle/_ref/
+;;     _rival/_py./bench_/_bench./bench.py/arm.py/scene.py/workload.py/cdcl.py/dlx.py/quant.py), rejecting .py tooling.
+(def- bench-rival-baseline-p ((p str) (lo str)) -> bool
+  (if (or (not (s/starts-with p "bench/"))
+          (starts-with-any-p p (list "bench/perf_guard/" "bench/verify/" "bench/playground/"))
+          (ends-with-any-p lo (list ".sh" ".cu" ".cuh")))
+    nil
+    (let ((base (ascii-lower (path-base p))))
+      (cond
+        ((contains-any-p base
+           (list "report" "helper" "check" "audit" "hygiene" "tool" "script"
+                 "plot" "chart" "summary" "gen_" "emit" "runner" "harness" "wasm" "run_"))
+         nil)
+        ((rival-compiled-lang-p lo) t)
+        ((s/ends-with lo ".py")
+         (or (equal lo "bench/mini_alien.py")
+             (contains-any-p lo (list "/py/" "/python/" "/rivals/"))
+             (contains-any-p base (list "baseline" "reference" "oracle" "_ref" "_rival" "_py." "bench_" "_bench."))
+             (equal-any-p base (list "bench.py" "arm.py" "scene.py" "workload.py" "cdcl.py" "dlx.py" "quant.py"))))
+        (t nil)))))
+
+;; True when path p is a mobile/browser/OS host shell subfolder under `examples/<app>/<subdir>/`.
+(def- example-host-shell-p ((p str)) -> bool
+  (and (s/starts-with p "examples/")
+       (or (contains-any-p p (list "/ios/" "/android/" "/swift/" "/web/" "/playground/" "/mobile/" "/studio/"))
+           (starts-with-any-p p
+             (list "examples/alien_os/boot_" "examples/alien_os/unified_"
+                   "examples/alien_os/desktop_hw/" "examples/alien_os/smp_net_x64/"))
+           (equal p "examples/mvc/alienmvc_saas_client.ts"))))
+
+;; True when non-.aln path p falls inside the narrowly scoped, purpose-checked exemptions per AGENTS.md:
+;;   1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts)
+;;   2. Mechanical docs/rendered/ language views + tests/ml/*_ref.py PyTorch parity references
+;;   3. Minimal C-ABI / mobile / browser interop caller tests (tests/multi_target/, tests/touch/, fixtures, diff_)
+;;   4. Razor-thin OS/mobile/touch/audio/game native shims & platform host shells (ext/ml/ stays frozen!)
+;;   5. Stage-0 bootstrap VM, dependency/merge setup scripts, and .githooks/
+(def- exempt-non-aln-p ((p str)) -> bool
+  (let ((lo (ascii-lower p)))
+    (or (bench-rival-baseline-p p lo)
+        (s/starts-with p "docs/rendered/")
+        (s/starts-with p ".githooks/")
+        (and (s/starts-with p "tests/ml/") (s/ends-with lo "_ref.py"))
+        (and (shim-lang-p lo)
+             (or (starts-with-any-p p
+                   (list "ext/touch/" "ext/touch_kit/" "ext/db_mobile/" "ext/ml_mobile/"
+                         "ext/media_mobile/" "ext/audio_rt/" "ext/game/"
+                         "tests/multi_target/" "tests/touch/" "tests/db/fixtures/" "tests/crypto/diff_"))
+                 (example-host-shell-p p)))
+        (equal-any-p p
+          (list "tests/node_auth_check.sh"
+                "tools/bootstrap/stage0_vm.c"
+                "tools/scripts/setup-deps.sh"
+                "tools/scripts/git-merge-derived.sh")))))
+
+;; True when non-.aln path p is inside the repo-wide frozen convertible non-.aln scope.
+(def- frozen-convertible-non-aln-p ((p str)) -> bool
+  (and (non-aln-code-p p)
+       (not (exempt-non-aln-p p))))
+
+;; Maps a frozen convertible non-.aln path to its per-tree accounting bucket so one tree never offsets another.
+(def- frozen-bucket ((p str)) -> str
+  (cond
+    ((s/starts-with p "ext/ml/") "ext/ml/")
+    ((s/starts-with p "tools/") "tools/")
+    ((s/starts-with p "src/") "src/")
+    ((s/starts-with p "lib/") "lib/")
+    ((s/starts-with p "tests/") "tests/")
+    ((s/starts-with p "examples/") "examples/")
+    ((s/starts-with p "bench/") "bench/")
+    (t "other")))
+
+;; True when path p requires full 3-Frontier-LLM designated-panel review:
+;; compiler, ext, Lean proofs, security/crypto/vault/access/sig/TPM/entropy/TLS/auth/session/OIDC/MW/keystore/ACR,
+;; gate/verifier/perf-guard/doc-hygiene scripts, hooks/CI, and Makefile.
+(def- three-llm-path-p ((p str)) -> bool
+  (let ((lo (ascii-lower p)))
+    (or (starts-with-any-p p
+          (list "src/" "ext/" "bench/verify/"
+                "lib/crypto" "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr"
+                "lib/db_mobile/seal_key" "lib/dw/aql_session"
+                "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr"
+                "lib/privacy/" "lib/audio_rt/cert"
+                "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec"
+                "lib/browser/webauthn" "lib/browser/session"
+                "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
+                ".githooks/" ".github/" "tools/ci/" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_"))
+        (and (s/starts-with p "lib/os_")
+             (contains-any-p p
+               (list "_access" "_vault" "_crypto" "_keystore" "_cert" "_policy"
+                     "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
+        (equal-any-p p
+          (list "Makefile" "tools/scripts/check_pre_push.aln" "tools/scripts/check_perf_guard.aln"
+                "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln"
+                "tools/scripts/sync-doc-links.aln"))
+        (s/ends-with lo ".lean"))))
+
+;; True when path p is a code/proof/tooling/config path whose commits require a Reviewed-By: trailer.
+(def- code-path-p ((p str)) -> bool
+  (or (three-llm-path-p p)
+      (starts-with-any-p p (list "lib/" "tools/" "tests/" "examples/" "bench/"))))
+
+;; ===========================================================================
+;; Dash, exact-line 2-column README-ICON-TABLE validator, & O(N) OSS leak
+;; ===========================================================================
+
+;; True when byte sequence s contains UTF-8 em-dash (E2 80 94) or en-dash (E2 80 93) starting at index i.
+(def- has-unicode-dash-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx> (fx+ i 3) n) nil)
+    ((and (fx= (at s i) 226) (fx= (at s (fx+ i 1)) 128)
+          (or (fx= (at s (fx+ i 2)) 148) (fx= (at s (fx+ i 2)) 147)))
+     t)
+    (t (has-unicode-dash-loop s (fx+ i 1) n))))
+
+;; True when string s contains a UTF-8 em-dash or en-dash.
+(def- has-unicode-dash-p ((s str)) -> bool
+  (has-unicode-dash-loop s 0 (len s)))
+
+;; True when every character of trimmed Markdown table separator row is '-', ':', '|', or space (>=3 dashes, >=1 pipe).
+(def- md-table-sep-loop ((s str) (i i64) (n i64) (dashes i64) (pipes i64)) -> bool
+  (if (fx>= i n)
+    (and (fx>= dashes 3) (fx>= pipes 1))
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 45) (md-table-sep-loop s (fx+ i 1) n (fx+ dashes 1) pipes))
+        ((fx= b 124) (md-table-sep-loop s (fx+ i 1) n dashes (fx+ pipes 1)))
+        ((or (fx= b 58) (fx= b 32) (fx= b 9)) (md-table-sep-loop s (fx+ i 1) n dashes pipes))
+        (t nil)))))
+
+;; True when a Markdown added line introduces a GFM pipe table separator or HTML <table>.
+;; For README.md, `<table` is validated contextually on the full blob (mirroring sync_doc_tables.aln 1-for-1).
+(def- md-table-line-p ((ln str) (is-readme bool)) -> bool
+  (let* ((t0 (s/trim ln))
+         (lo (ascii-lower t0)))
+    (or (and (not is-readme) (s/contains lo "<table"))
+        (md-table-sep-loop t0 0 (len t0) 0 0))))
+
+;; True when byte `b` is HTML ASCII whitespace (` `, `\t`, `\r`, `\f`, `\n`).
+(def- html-ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 10)))
+
+;; True when lowercased `lo` has HTML tag `tag` at index `lt` followed by '>', '/', HTML whitespace, or EOL.
+(def- html-tag-at-p ((lo str) (lt i64) (n i64) (tag str)) -> bool
+  (let ((tlen (len tag)))
+    (and (fx<= (fx+ lt tlen) n)
+         (equal (sub lo lt (fx+ lt tlen)) tag)
+         (or (fx= (fx+ lt tlen) n)
+             (let ((c (at lo (fx+ lt tlen))))
+               (or (fx= c 62) (fx= c 47) (html-ws-p c)))))))
+
+;; True when byte `b` is an ASCII letter ('a'..'z' or 'A'..'Z').
+(def- ascii-alpha-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
+
+;; Advances past an HTML tag name in `lo[i..n)` until whitespace, '>', '/', or EOL.
+(def- itbl-skip-tag-name ((lo str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (at lo i)))
+      (if (or (html-ws-p b) (fx= b 62) (fx= b 47)) i (itbl-skip-tag-name lo (fx+ i 1) n)))))
+
+;; Advances past an HTML attribute name token in `lo[i..n)` until whitespace, '=', '>', '/', quotes, or EOL.
+(def- itbl-attr-end ((lo str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (at lo i)))
+      (if (or (html-ws-p b) (fx= b 61) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39))
+        i
+        (itbl-attr-end lo (fx+ i 1) n)))))
+
+;; Advances past an unquoted HTML attribute value in `lo[i..n)` until whitespace, '>', or EOL.
+(def- itbl-unquoted-val-end ((lo str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (at lo i)))
+      (if (or (html-ws-p b) (fx= b 62)) i (itbl-unquoted-val-end lo (fx+ i 1) n)))))
+
+;; Classifies an HTML tag/comment starting at `<` offset `lt` inside README-ICON-TABLE (mirroring `sync_doc_tables.aln`):
+;; returns `#(next-pos tbl-depth tbl-cnt in-tr td-cnt tag-state errs)`.
+;; `tag-state`: `0`=normal, `1`=in-tag, `2`=after `=`, `34`=`"..."`, `39`=`'...'`, `3`=in HTML comment `<!-- ... -->`.
+(def- itbl-step-open-tag ((lo str) (lt i64) (n i64) (line-no i64) (tbl-depth i64) (tbl-cnt i64)
+                          (in-tr bool) (td-cnt i64) (errs (list str))) -> (vec any)
+  (cond
+    ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
+     (vec (fx+ lt 4) tbl-depth tbl-cnt in-tr td-cnt 3 errs))
+    ((html-tag-at-p lo lt n "<table")
+     (let* ((tc1 (fx+ tbl-cnt 1))
+            (td1 (fx+ tbl-depth 1))
+            (e1 (if (fx> tc1 1)
+                  (cons (cat "multiple/nested <table> inside README-ICON-TABLE at README.md:" (str line-no)) errs)
+                  errs)))
+       (vec (fx+ lt 6) td1 tc1 in-tr td-cnt 1 e1)))
+    ((html-tag-at-p lo lt n "</table")
+     (let* ((td1 (fx- tbl-depth 1))
+            (e1 (if (fx< td1 0)
+                  (cons (cat "unmatched </table> inside README-ICON-TABLE at README.md:" (str line-no)) errs)
+                  errs)))
+       (vec (fx+ lt 7) (if (fx< td1 0) 0 td1) tbl-cnt (if (fx<= td1 0) nil in-tr) (if (fx<= td1 0) 0 td-cnt) 1 e1)))
+    ((html-tag-at-p lo lt n "<tr")
+     (let ((e1 (cond
+                 ((fx<= tbl-depth 0)
+                  (cons (cat "<tr> outside <table> inside README-ICON-TABLE at README.md:" (str line-no)) errs))
+                 (in-tr
+                  (cons (cat "nested <tr> inside README-ICON-TABLE at README.md:" (str line-no)) errs))
+                 (t errs))))
+       (vec (fx+ lt 3) tbl-depth tbl-cnt t 0 1 e1)))
+    ((html-tag-at-p lo lt n "</tr")
+     (let ((e1 (if (not in-tr)
+                 (cons (cat "unmatched </tr> inside README-ICON-TABLE at README.md:" (str line-no)) errs)
+                 errs)))
+       (vec (fx+ lt 4) tbl-depth tbl-cnt nil 0 1 e1)))
+    ((html-tag-at-p lo lt n "<td")
+     (let* ((c1 (fx+ td-cnt 1))
+            (e1 (cond
+                  ((not in-tr)
+                   (cons (cat "<td> outside open <tr> inside README-ICON-TABLE at README.md:" (str line-no)) errs))
+                  ((fx> c1 2)
+                   (cons (cat "row exceeds 2 <td> cells inside README-ICON-TABLE at README.md:" (str line-no)) errs))
+                  (t errs))))
+       (vec (fx+ lt 3) tbl-depth tbl-cnt in-tr c1 1 e1)))
+    ((or (html-tag-at-p lo lt n "<th") (html-tag-at-p lo lt n "<thead"))
+     (vec (itbl-skip-tag-name lo (fx+ lt 1) n) tbl-depth tbl-cnt in-tr td-cnt 1
+       (cons (cat "forbidden <th>/<thead> inside README-ICON-TABLE at README.md:" (str line-no)) errs)))
+    ((and (fx< (fx+ lt 1) n) (ascii-alpha-p (at lo (fx+ lt 1))))
+     (vec (itbl-skip-tag-name lo (fx+ lt 1) n) tbl-depth tbl-cnt in-tr td-cnt 1 errs))
+    ((and (fx< (fx+ lt 2) n) (fx= (at lo (fx+ lt 1)) 47) (ascii-alpha-p (at lo (fx+ lt 2))))
+     (vec (itbl-skip-tag-name lo (fx+ lt 2) n) tbl-depth tbl-cnt in-tr td-cnt 1 errs))
+    (t
+     (vec (fx+ lt 1) tbl-depth tbl-cnt in-tr td-cnt 0 errs))))
+
+;; Full HTML tag + attribute + comment tokenizer across lowercased `lo` inside an open `README-ICON-TABLE`
+;; (mirroring `tools/scripts/sync_doc_tables.aln`): properly distinguishes attribute names from quoted/unquoted values
+;; so `<td data-url=/rowspan>` and `<!-- don't use rowspan -->` PASS while `<td title="x"colspan="2">` FAILS.
+(def- scan-icon-tags-loop ((lo str) (i i64) (n i64) (line-no i64) (tbl-depth i64) (tbl-cnt i64)
+                           (in-tr bool) (td-cnt i64) (tag-state i64) (errs (list str))) -> (vec any)
+  (cond
+    ((fx>= i n) (vec tbl-depth tbl-cnt in-tr td-cnt tag-state errs))
+    ((fx= tag-state 3)
+     (let ((ce (string-find lo "-->" i)))
+       (if (fx< ce 0)
+         (vec tbl-depth tbl-cnt in-tr td-cnt 3 errs)
+         (scan-icon-tags-loop lo (fx+ ce 3) n line-no tbl-depth tbl-cnt in-tr td-cnt 0 errs))))
+    ((or (fx= tag-state 34) (fx= tag-state 39))
+     (let ((cl (bytes-find-byte-in lo i n tag-state)))
+       (if (fx< cl 0)
+         (vec tbl-depth tbl-cnt in-tr td-cnt tag-state errs)
+         (scan-icon-tags-loop lo (fx+ cl 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 1 errs))))
+    ((fx= tag-state 2)
+     (let ((b (at lo i)))
+       (cond
+         ((html-ws-p b)
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 2 errs))
+         ((or (fx= b 34) (fx= b 39))
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt b errs))
+         ((fx= b 62)
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 0 errs))
+         (t
+          (let ((ve (itbl-unquoted-val-end lo i n)))
+            (scan-icon-tags-loop lo ve n line-no tbl-depth tbl-cnt in-tr td-cnt 1 errs))))))
+    ((fx= tag-state 1)
+     (let ((b (at lo i)))
+       (cond
+         ((fx= b 62)
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 0 errs))
+         ((or (fx= b 34) (fx= b 39))
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt b errs))
+         ((fx= b 61)
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 2 errs))
+         ((or (html-ws-p b) (fx= b 47))
+          (scan-icon-tags-loop lo (fx+ i 1) n line-no tbl-depth tbl-cnt in-tr td-cnt 1 errs))
+         (t
+          (let* ((ae (itbl-attr-end lo i n))
+                 (aname (sub lo i ae))
+                 (e1 (if (or (equal aname "colspan") (equal aname "rowspan"))
+                       (cons (cat "forbidden colspan/rowspan inside README-ICON-TABLE at README.md:" (str line-no)) errs)
+                       errs)))
+            (scan-icon-tags-loop lo ae n line-no tbl-depth tbl-cnt in-tr td-cnt 1 e1))))))
+    (t
+     (let ((lt (bytes-find-byte-in lo i n 60)))
+       (if (fx< lt 0)
+         (vec tbl-depth tbl-cnt in-tr td-cnt 0 errs)
+         (let ((st (itbl-step-open-tag lo lt n line-no tbl-depth tbl-cnt in-tr td-cnt errs)))
+           (scan-icon-tags-loop lo (at st 0) n line-no (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))))))
+
+;; Scans lowercased line `lo` inside an open `README-ICON-TABLE` block using the full HTML tag/attribute tokenizer.
+(def- scan-icon-table-line ((lo str) (line-no i64) (tbl-depth i64) (tbl-cnt i64) (in-tr bool)
+                            (td-cnt i64) (tag-state i64) (errs (list str))) -> (vec any)
+  (scan-icon-tags-loop lo 0 (len lo) line-no tbl-depth tbl-cnt in-tr td-cnt tag-state errs))
+
+;; Contextually checks a full README.md blob mirroring `sync_doc_tables.aln`:
+;;   - Rejects lookalike markers containing `README-ICON-TABLE` that are not exact START/END lines
+;;   - Rejects duplicate blocks, nested START, stray END, unclosed START/<table>/tag/comment at EOF
+;;   - Rejects `<table>` outside the block, GFM pipe tables anywhere, and forbidden tags/attributes/>2 cells inside.
+(def- check-readme-tables-loop ((ls (list str)) (in-icon bool) (seen-blk bool) (tbl-depth i64)
+                                (tbl-cnt i64) (in-tr bool) (td-cnt i64) (tag-state i64)
+                                (line-no i64) (errs (list str))) -> (list str)
+  (if (null ls)
+    (if in-icon
+      (cons "unclosed <!-- README-ICON-TABLE:START --> block (missing exact END marker) in README.md" errs)
+      errs)
+    (let* ((t0 (s/trim (car ls)))
+           (lo (ascii-lower t0))
+           (is-start (equal t0 "<!-- README-ICON-TABLE:START -->"))
+           (is-end (equal t0 "<!-- README-ICON-TABLE:END -->"))
+           (is-lookalike (and (not is-start) (not is-end) (s/contains lo "readme-icon-table")))
+           (e0 (cond
+                 (is-lookalike
+                  (cons (cat "malformed lookalike README-ICON-TABLE marker at README.md:" (str line-no)) errs))
+                 ((and is-start in-icon)
+                  (cons (cat "nested <!-- README-ICON-TABLE:START --> in README.md:" (str line-no)) errs))
+                 ((and is-start seen-blk)
+                  (cons (cat "duplicate README-ICON-TABLE block (only one allowed) in README.md:" (str line-no)) errs))
+                 ((and is-end (not in-icon))
+                  (cons (cat "stray <!-- README-ICON-TABLE:END --> without START in README.md:" (str line-no)) errs))
+                 ((and is-end (not (fx= tag-state 0)))
+                  (cons (cat "unclosed HTML tag/comment before README-ICON-TABLE:END at README.md:" (str line-no)) errs))
+                 ((and is-end (not (fx= tbl-depth 0)))
+                  (cons (cat "unclosed <table> before README-ICON-TABLE:END at README.md:" (str line-no)) errs))
+                 ((and is-end (fx= tbl-cnt 0))
+                  (cons (cat "empty README-ICON-TABLE block (missing <table>) at README.md:" (str line-no)) errs))
+                 (t errs)))
+           (e1 (if (md-table-sep-loop t0 0 (len t0) 0 0)
+                 (cons (cat "disallowed Markdown pipe table in README.md:" (str line-no)) e0)
+                 e0)))
+      (cond
+        (is-start
+         (check-readme-tables-loop (cdr ls) t t 0 0 nil 0 0 (fx+ line-no 1) e1))
+        (is-end
+         (check-readme-tables-loop (cdr ls) nil seen-blk 0 0 nil 0 0 (fx+ line-no 1) e1))
+        (in-icon
+         (let ((st (scan-icon-table-line lo line-no tbl-depth tbl-cnt in-tr td-cnt tag-state e1)))
+           (check-readme-tables-loop (cdr ls) t seen-blk (at st 0) (at st 1) (at st 2) (at st 3)
+             (at st 4) (fx+ line-no 1) (at st 5))))
+        (t
+         (let ((e2 (if (s/contains lo "<table")
+                     (cons (cat "disallowed HTML <table> outside README-ICON-TABLE block in README.md:" (str line-no)) e1)
+                     e1)))
+           (check-readme-tables-loop (cdr ls) nil seen-blk 0 0 nil 0 0 (fx+ line-no 1) e2)))))))
+
+;; Entry wrapper for README.md contextual table validation.
+(def- check-readme-tables ((ls (list str)) (errs (list str))) -> (list str)
+  (check-readme-tables-loop ls nil nil 0 0 nil 0 0 1 errs))
+
+;; Splits comma/newline-separated non-empty lowercase tokens from an optional env var string.
+(def- parse-extra-tokens-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (ascii-lower (s/trim (car xs)))))
+      (parse-extra-tokens-loop (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
+
+;; Builds the runtime OSS leak denylist: strictly generic OSS patterns plus optional ALIEN_EXTRA_IP_TOKENS env var.
+(def- build-ip-patterns ((extra-raw str)) -> (list str)
+  (let ((base (list (cat "." "internal.") (cat "." "corp.") (cat "corp" ".local") (cat "intra" "net.")))
+        (extra (if (fx> (len extra-raw) 0)
+                 (parse-extra-tokens-loop (s/split-char (s/replace-all extra-raw "\n" ",") 44) nil)
+                 nil)))
+    (append base extra)))
+
+;; Returns the first matching forbidden pattern in lo (lowercased line), or "".
+(def- match-any-sub ((lo str) (pats (list str))) -> str
+  (cond
+    ((null pats) "")
+    ((s/contains lo (car pats)) (car pats))
+    (t (match-any-sub lo (cdr pats)))))
+
+;; True when byte b is an ASCII path-component identifier char ([a-zA-Z0-9._-]).
+(def- user-char-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 46) (fx= b 95) (fx= b 45)))
+
+;; True when byte b can continue a URL host or parent path segment ([A-Za-z0-9._~%/-]).
+(def- path-cont-char-p ((b i64)) -> bool
+  (or (user-char-p b) (fx= b 126) (fx= b 37) (fx= b 47)))
+
+;; True when index p in s begins a standalone filesystem path token (never mid-path like /v1/users/ or https://x/home/,
+;; while catching punctuation boundaries such as 2>/home/... and <code>/home/...</code> plus file:///home/...).
+(def- standalone-path-start-p ((s str) (p i64)) -> bool
+  (cond
+    ((fx<= p 0) t)
+    ((and (fx>= p 7) (equal (ascii-lower (sub s (fx- p 7) p)) "file://")) t)
+    (t (not (path-cont-char-p (at s (fx- p 1)))))))
+
+;; Scans identifier bytes starting at i; returns index of trailing '/' if a real username precedes it, else -1.
+(def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (at s i) 47) (if (fx> cnt 0) i -1))
+    ((user-char-p (at s i)) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1)))
+    (t -1)))
+
+;; Strictly O(N) zero-allocation scanner for standalone `<pfx><user>/` home paths using built-in `string-find`.
+;; Guards `i >= n` upfront so trailing `"/home/"` never slices out of bounds.
+(def- has-home-leak-loop ((s str) (pfx str) (plen i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((p (string-find s pfx i)))
+      (if (fx< p 0)
+        nil
+        (let ((abs-u (fx+ p plen)))
+          (if (not (standalone-path-start-p s p))
+            (has-home-leak-loop s pfx plen abs-u n)
+            (let ((sl (scan-user-seg s abs-u n 0)))
+              (if (fx< sl 0)
+                (has-home-leak-loop s pfx plen abs-u n)
+                (let ((u (ascii-lower (sub s abs-u sl))))
+                  (if (equal-any-p u
+                        (list "user" "username" "runner" "ci" "ubuntu"
+                              "alice" "bob" "shared" "dev" "u" "example"))
+                    (has-home-leak-loop s pfx plen (fx+ sl 1) n)
+                    t))))))))))
+
+;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the
+;; `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
+(def- approved-home-fixture-path-p ((cur-path str)) -> bool
+  (equal-any-p cur-path
+    (list "tests/regress/neon_r13_scripts_test.aln"
+          "tools/scripts/check_pre_push.aln")))
+
+;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry,
+;; or standalone local home path (`/home/<user>/` or case-sensitive `/Users/<user>/`).
+(def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str
+  (let* ((lo (ascii-lower ln))
+         (m (match-any-sub lo pats))
+         (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow"))))
+    (cond
+      ((fx> (len m) 0) m)
+      (allow-home "")
+      ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo)) (cat "/" "home/<user>/"))
+      ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/"))
+      (t ""))))
+
+;; ===========================================================================
+;; File LOC counting and strict per-trailer git Reviewed-By: validation
+;; ===========================================================================
+
+;; Counts newline-terminated lines in string s in O(N).
+(def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((nl (bytes-find-byte-in s i n 10)))
+      (if (fx< nl 0)
+        (fx+ acc 1)
+        (count-lines-loop s (fx+ nl 1) n (fx+ acc 1))))))
+
+;; Returns the per-file LOC cap for path p, or 0 if uncapped.
+(def- file-loc-cap ((p str)) -> i64
+  (cond
+    ((or (not (s/ends-with p ".aln")) (generated-aln-p p)) 0)
+    ((s/starts-with p "src/") 3000)
+    ((s/starts-with p "tools/") 3000)
+    ((s/starts-with p "lib/") 2000)
+    (t 0)))
+
+;; True when string s consists of >=1 ASCII digits.
+(def- digits-nonempty-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx> n 0))
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (digits-nonempty-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Validates exact outcome token inside `(...)`: must be strictly `0c/0h/0m` or `0c/0h/0m/<digits>l`.
+(def- valid-pass-outcome-p ((inside str)) -> bool
+  (let ((lo (ascii-lower (s/trim inside))))
+    (cond
+      ((equal lo "0c/0h/0m") t)
+      ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
+       (digits-nonempty-loop (sub lo 9 (fx- (len lo) 1)) 0 (fx- (len lo) 10)))
+      (t nil))))
+
+;; Classifies ONE exact allowlisted frontier reviewer model ID into `#(any-bit panel-bit)`:
+;;   - `any-bit`: allowlisted frontier model for >=1-reviewer non-critical code commits (rejects obsolete models)
+;;   - `panel-bit`: exact designated 3-LLM panel from AGENTS.md (`gemini-4-neon`/`neon` = 1,
+;;                  `claude-opus-5-5`/`opus` = 2, `gpt-6.2-sol`/`sol` = 4) required on 3-LLM paths
+(def- reviewer-token-bits ((tok str)) -> (vec i64)
+  (let ((tk (ascii-lower (s/trim tok))))
+    (cond
+      ((equal-any-p tk (list "gemini-4-neon" "neon")) (vec 1 1))
+      ((equal-any-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
+      ((equal-any-p tk (list "claude-opus-5-5" "opus")) (vec 2 2))
+      ((equal-any-p tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
+                             "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
+      ((equal-any-p tk (list "gpt-6.2-sol" "sol")) (vec 4 4))
+      ((equal-any-p tk (list "gpt-6.3-astra" "gpt-6.1-sol" "gpt-5.6-sol" "gpt-6-luna")) (vec 4 0))
+      (t (vec 0 0)))))
+
+;; Parses comma-separated reviewer list into `#(ok any-mask panel-mask)`.
+(def- parse-reviewer-list ((xs (list str)) (amask i64) (pmask i64)) -> (vec any)
+  (if (null xs)
+    (vec (fx> amask 0) amask pmask)
+    (let ((t0 (s/trim (car xs))))
+      (if (fx= (len t0) 0)
+        (vec nil 0 0)
+        (let* ((bs (reviewer-token-bits t0))
+               (ab (at bs 0))
+               (pb (at bs 1)))
+          (if (fx= ab 0)
+            (vec nil 0 0)
+            (parse-reviewer-list (cdr xs) (fxor amask ab) (fxor pmask pb))))))))
+
+;; Validates ONE `Reviewed-By:` trailer value against strict grammar `<model>[, <model>...] (0C/0H/0M[/<N>L])`.
+(def- parse-one-review-trailer ((val str)) -> (vec any)
+  (let* ((t0 (s/trim val))
+         (lp (bytes-find-byte-in t0 0 (len t0) 40))
+         (rp (if (fx>= lp 0) (bytes-find-byte-in t0 (fx+ lp 1) (len t0) 41) -1)))
+    (if (or (fx<= lp 0) (fx< rp 0) (not (fx= (fx+ rp 1) (len t0))))
+      (vec nil 0 0)
+      (let* ((lhs (s/trim (sub t0 0 lp)))
+             (rhs (sub t0 (fx+ lp 1) rp)))
+        (if (not (valid-pass-outcome-p rhs))
+          (vec nil 0 0)
+          (parse-reviewer-list (s/split-char lhs 44) 0 0))))))
+
+;; Extracts the value after "Reviewed-By:" from one raw git trailer record (preserving empty trailers so they fail!).
+(def- strip-reviewed-by-key ((rec str)) -> (vec any)
+  (let* ((t0 (s/trim rec))
+         (co (bytes-find-byte-in t0 0 (len t0) 58)))
+    (cond
+      ((fx= (len t0) 0) (vec nil ""))
+      ((and (fx>= co 0) (equal (ascii-lower (s/trim (sub t0 0 co))) "reviewed-by"))
+       (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
+      (t (vec t t0)))))
+
+;; Validates ALL git `Reviewed-By:` trailer records (split by ASCII RS 0x1E) independently.
+;; Rejects empty trailers, obsolete/prose model IDs, and any conflicting/failing trailer.
+(def- eval-review-trailers-loop ((recs (list str)) (seen i64) (amask i64) (pmask i64)) -> (vec any)
+  (if (null recs)
+    (vec t seen amask pmask "")
+    (let* ((kv (strip-reviewed-by-key (car recs)))
+           (has-rec (at kv 0))
+           (val (at kv 1)))
+      (if (not has-rec)
+        (eval-review-trailers-loop (cdr recs) seen amask pmask)
+        (let ((pr (parse-one-review-trailer val)))
+          (if (not (at pr 0))
+            (vec nil seen amask pmask (if (fx= (len val) 0) "<empty Reviewed-By:>" val))
+            (eval-review-trailers-loop (cdr recs) (fx+ seen 1)
+              (fxor amask (at pr 1)) (fxor pmask (at pr 2)))))))))
+
+;; Validates git Reviewed-By: trailer records (RS-separated `%(trailers:key=Reviewed-By,separator=%x1e)`).
+;; On 3-LLM paths, strictly requires ALL THREE designated panel models (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`).
+(def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str
+  (if (not any-code)
+    ""
+    (let* ((res (eval-review-trailers-loop (split-byte-loop trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
+           (ok (at res 0))
+           (seen (at res 1))
+           (amask (at res 2))
+           (pmask (at res 3))
+           (bad (at res 4)))
+      (cond
+        ((not ok)
+         (cat "commit " sha ": invalid or failing Reviewed-By: trailer (expected allowlisted '<model>[, ...] (0C/0H/0M[/NL])'): " bad))
+        ((fx= seen 0)
+         (cat "commit " sha ": missing git Reviewed-By: trailer (zero unreviewed code pushes)"))
+        ((and need-3 (not (fx= pmask 7)))
+         (cat "commit " sha ": 3-LLM scope requires exact designated panel in Reviewed-By: (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol)"))
+        ((fx= amask 0)
+         (cat "commit " sha ": Reviewed-By: must name at least one allowlisted frontier reviewer"))
+        (t "")))))
+
+;; ===========================================================================
+;; NUL-delimited numstat, Git C-quoted path decoder, and O(1)/line hunk scanner
+;; ===========================================================================
+
+;; Parses a non-negative base-10 integer string, returning -1 on "-" or invalid input.
+(def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (at s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+
+;; Parses a non-negative integer string, returning -1 on empty or non-digits.
+(def- parse-nonneg ((s str)) -> i64
+  (if (fx= (len s) 0) -1 (parse-nonneg-loop s 0 (len s) 0)))
+
+;; Accumulates per-tree net line deltas across frozen convertible non-.aln paths AND rejects binary diffs
+;; (`-\t-`) on frozen non-.aln, `.aln`, `.md`, and `.lean` paths. Returns #(errs bucket-map net-cuda).
+(def- check-numstat-z-loop ((recs (list str)) (errs (list str)) (bm any) (n-cu i64)) -> (vec any)
+  (if (null recs)
+    (vec errs bm n-cu)
+    (let ((ln (car recs)))
+      (if (fx= (len ln) 0)
+        (check-numstat-z-loop (cdr recs) errs bm n-cu)
+        (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9))
+               (t2 (if (fx>= t1 0) (bytes-find-byte-in ln (fx+ t1 1) (len ln) 9) -1)))
+          (if (fx< t2 0)
+            (check-numstat-z-loop (cdr recs) errs bm n-cu)
+            (let* ((s-add (sub ln 0 t1))
+                   (s-del (sub ln (fx+ t1 1) t2))
+                   (path (sub ln (fx+ t2 1) (len ln)))
+                   (add-n (parse-nonneg s-add))
+                   (del-n (parse-nonneg s-del))
+                   (is-bin (and (equal s-add "-") (equal s-del "-")))
+                   (is-frz (frozen-convertible-non-aln-p path))
+                   (errs1 (if (and is-bin (or is-frz (text-source-p path)))
+                            (cons (cat "binary-classified diff forbidden on source/doc path: " path) errs)
+                            errs))
+                   (delta (if (and is-frz (fx>= add-n 0) (fx>= del-n 0)) (fx- add-n del-n) 0))
+                   (bkt (if is-frz (frozen-bucket path) ""))
+                   (bm1 (if (and is-frz (not (fx= delta 0)))
+                          (put bm bkt (fx+ (if (has bm bkt) (get bm bkt) 0) delta))
+                          bm))
+                   (n-cu1 (if (and is-frz (cuda-ext-p path)) (fx+ n-cu delta) n-cu)))
+              (check-numstat-z-loop (cdr recs) errs1 bm1 n-cu1))))))))
+
+;; Checks every per-tree bucket in bucket-map for strictly positive net line growth.
+(def- check-bucket-growth ((ks (list str)) (bm any) (errs (list str))) -> (list str)
+  (if (null ks)
+    errs
+    (let* ((k (car ks))
+           (v (get bm k)))
+      (check-bucket-growth (cdr ks) bm
+        (if (fx> v 0)
+          (cons (cat "Pure-Alien freeze: net non-.aln growth in " k " (+" (str v) " lines)") errs)
+          errs)))))
+
+;; Checks NUL-delimited numstat records: rejects binary diffs on text/frozen paths and enforces zero net growth
+;; per frozen top-level tree (allowing zero-growth renames/splits while forbidding cross-tree offsetting).
+(def- check-numstat-z ((recs (list str)) (errs (list str))) -> (list str)
+  (let* ((r (check-numstat-z-loop recs errs (map) 0))
+         (e0 (at r 0))
+         (bm (at r 1))
+         (n-cu (at r 2))
+         (e1 (check-bucket-growth (map-keys bm) bm e0))
+         (e2 (if (fx> n-cu 0)
+               (cons (cat "Pure-Alien freeze: net CUDA (.cu/.cuh) growth (+" (str n-cu) " lines)") e1) e1)))
+    e2))
+
+;; True when byte b is an ASCII octal digit '0'..'7'.
+(def- oct-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 55)))
+
+;; Decodes Git's C-quoted string interior `s[i..n)` (\" \\ \t \n \r \a \b \f \v and \ooo octal escapes) in O(N).
+(def- unquote-git-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (at s i)))
+      (if (and (fx= b 92) (fx< (fx+ i 1) n))
+        (let ((c (at s (fx+ i 1))))
+          (cond
+            ((and (oct-digit-p c) (fx< (fx+ i 3) n)
+                  (oct-digit-p (at s (fx+ i 2))) (oct-digit-p (at s (fx+ i 3))))
+             (let ((v (fx+ (fx* (fx- c 48) 64)
+                        (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8)
+                             (fx- (at s (fx+ i 3)) 48)))))
+               (unquote-git-loop s (fx+ i 4) n (strbuf-push-byte! sb (fxand v 255)))))
+            ((fx= c 116) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+            ((fx= c 110) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+            ((fx= c 114) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+            ((fx= c 97) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 7)))
+            ((fx= c 98) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+            ((fx= c 102) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+            ((fx= c 118) (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb 11)))
+            (t (unquote-git-loop s (fx+ i 2) n (strbuf-push-byte! sb c)))))
+        (unquote-git-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Strips a trailing TAB if Git appended one to an unquoted `+++ b/<name>` header for a spaced filename.
+(def- strip-trailing-tab ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 9)) (sub s 0 (fx- n 1)) s)))
+
+;; Extracts the exact raw repository path from a `+++ ` diff header (handles both unquoted `+++ b/...` with
+;; optional trailing TAB and Git C-quoted `+++ "b/..."` with `\t`/`\"`/`\\`/`\177` octal escapes).
+(def- parse-plus-header-path ((ln str)) -> str
+  (let ((rest (strip-trailing-tab (sub ln 4 (len ln)))))
+    (cond
+      ((s/starts-with rest "b/") (sub rest 2 (len rest)))
+      ((and (fx>= (len rest) 4) (fx= (at rest 0) 34) (fx= (at rest (fx- (len rest) 1)) 34))
+       (let ((dec (unquote-git-loop rest 1 (fx- (len rest) 1) (strbuf-new (len rest)))))
+         (if (s/starts-with dec "b/") (sub dec 2 (len dec)) dec)))
+      (t ""))))
+
+;; Single-pass unified diff scanner with strict `in-hunk` state and Git C-quoted header decoding.
+;; Computes `is-md`, `is-aln`, and `is-readme` ONCE per file header (O(1) per added line, zero repeated path lowercasing).
+(def- scan-unified-diff ((ls (list str)) (cur-path str) (is-md bool) (is-aln bool) (is-readme bool)
+                         (in-hunk bool) (ip-only bool) (pats (list str)) (errs (list str))) -> (list str)
+  (if (null ls)
+    errs
+    (let ((ln (car ls)))
+      (cond
+        ((s/starts-with ln "diff --git ")
+         (scan-unified-diff (cdr ls) "" nil nil nil nil ip-only pats errs))
+        ((and (not in-hunk) (s/starts-with ln "+++ "))
+         (let* ((p (parse-plus-header-path ln))
+                (lo (if ip-only "" (ascii-lower p))))
+           (scan-unified-diff (cdr ls) p
+             (and (not ip-only) (s/ends-with lo ".md"))
+             (and (not ip-only) (s/ends-with lo ".aln"))
+             (and (not ip-only) (equal p "README.md"))
+             nil ip-only pats errs)))
+        ((s/starts-with ln "@@ ")
+         (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats errs))
+        ((and in-hunk (fx> (len ln) 0) (fx= (at ln 0) 43))
+         (let* ((body (sub ln 1 (len ln)))
+                (ip (ip-hit-reason cur-path body pats))
+                (e1 (if (fx> (len ip) 0)
+                      (cons (cat "STRICT_IP_HITS violation (" ip ") in " cur-path) errs)
+                      errs))
+                (e2 (if (and (or is-md is-aln) (has-unicode-dash-p body))
+                      (cons (cat "disallowed em/en-dash (U+2014/U+2013) in " cur-path) e1)
+                      e1))
+                (e3 (if (and is-md (md-table-line-p body is-readme))
+                      (cons (cat "disallowed Markdown/HTML table in " cur-path) e2)
+                      e2)))
+           (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats e3)))
+        (t (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme in-hunk ip-only pats errs))))))
+
+;; Parses NUL-delimited `git diff --no-renames -z --name-status` pairs (status NUL path NUL).
+;; Returns #(live-paths added-paths deleted-paths all-touched-paths).
+(def- parse-name-status-z ((recs (list str)) (live (list str)) (added (list str))
+                           (del (list str)) (all (list str))) -> (vec any)
+  (cond
+    ((or (null recs) (null (cdr recs)))
+     (vec (reverse live) (reverse added) (reverse del) (reverse all)))
+    ((fx= (len (car recs)) 0)
+     (parse-name-status-z (cdr recs) live added del all))
+    (t
+     (let ((st (car recs))
+           (path (cadr recs))
+           (rest (cddr recs)))
+       (cond
+         ((fx= (len path) 0) (parse-name-status-z rest live added del all))
+         ((s/starts-with st "D")
+          (parse-name-status-z rest live added (cons path del) (cons path all)))
+         (t
+          (parse-name-status-z rest (cons path live)
+            (if (s/starts-with st "A") (cons path added) added)
+            del (cons path all))))))))
+
+;; Filters paths to non-generated .aln files eligible for alien-fmt --check.
+(def- filter-fmt-aln ((paths (list str)) (acc (list str))) -> (list str)
+  (if (null paths)
+    (reverse acc)
+    (let ((p (car paths)))
+      (filter-fmt-aln (cdr paths)
+        (if (and (s/ends-with p ".aln") (not (generated-aln-p p))) (cons p acc) acc)))))
+
+;; True when any path in paths ends with ".md" (case-insensitive).
+(def- any-md-p ((paths (list str))) -> bool
+  (cond
+    ((null paths) nil)
+    ((s/ends-with (ascii-lower (car paths)) ".md") t)
+    (t (any-md-p (cdr paths)))))
+
+;; True when any path in paths equals target.
+(def- contains-str-p ((paths (list str)) (target str)) -> bool
+  (cond
+    ((null paths) nil)
+    ((equal (car paths) target) t)
+    (t (contains-str-p (cdr paths) target))))
+
+;; Inspects commit files for one commit sha: returns #(any-code need-3).
+(def- classify-commit-paths ((paths (list str)) (any-c bool) (need-3 bool)) -> (vec bool)
+  (if (null paths)
+    (vec any-c need-3)
+    (let ((p (car paths)))
+      (classify-commit-paths (cdr paths)
+        (or any-c (code-path-p p))
+        (or need-3 (three-llm-path-p p))))))
+
+;; ===========================================================================
+;; Batched `--literal-pathspecs` mode/SHA lookup & SHA-verified cat-file --batch
+;; ===========================================================================
+
+;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
+(def- resolve-run-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
+  (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" "")))
+    (cond
+      ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
+      ((sh/exec-p (cat repo-cwd "/build/alien-run")) (cat repo-cwd "/build/alien-run"))
+      (t "alien-run"))))
+
+;; Resolves trusted `alien-fmt` executable path (honoring ALIEN_TRUSTED_FMT installed outside working tree).
+(def- resolve-fmt-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
+  (let ((env-f (sh/getenv-or "ALIEN_TRUSTED_FMT" "")))
+    (cond
+      ((and (fx> (len env-f) 0) (sh/exec-p env-f)) env-f)
+      ((sh/exec-p (cat repo-cwd "/build/alien-fmt")) (cat repo-cwd "/build/alien-fmt"))
+      (t "alien-fmt"))))
+
+;; Constructs isolated PATH for detached validators: strictly `ALIEN_TRUSTED_BIN_DIR:/usr/bin:/bin` when set
+;; by `make install-hooks` (never prepending candidate checkout's `build/`).
+(def- resolve-trusted-path ((repo-cwd str) (run-abs str)) -> str (!io !exec !try)
+  (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" "")))
+    (if (fx> (len tdir) 0)
+      (cat tdir ":/usr/bin:/bin")
+      (cat (sh/dirname run-abs) ":" repo-cwd "/build:" (sh/getenv-or "PATH" "/usr/bin:/bin")))))
+
+;; Parses NUL-delimited `git ls-files --stage -z` (`<mode> <sha> <stage>\t<path>`) OR
+;; `git ls-tree -z` (`<mode> <type> <sha>\t<path>`) into `#(modes-map shas-map)`.
+(def- parse-entry-records ((recs (list str)) (is-staged bool) (modes any) (shas any)) -> (vec any)
+  (if (null recs)
+    (vec modes shas)
+    (let ((ln (car recs)))
+      (if (fx< (len ln) 10)
+        (parse-entry-records (cdr recs) is-staged modes shas)
+        (let ((tb (bytes-find-byte-in ln 6 (len ln) 9)))
+          (if (fx< tb 0)
+            (parse-entry-records (cdr recs) is-staged modes shas)
+            (let* ((mode (sub ln 0 6))
+                   (path (sub ln (fx+ tb 1) (len ln)))
+                   (sha (if is-staged
+                          (let ((sp (bytes-find-byte-in ln 7 tb 32)))
+                            (if (fx> sp 7) (sub ln 7 sp) ""))
+                          (let* ((sp1 (bytes-find-byte-in ln 6 tb 32))
+                                 (sp2 (if (fx>= sp1 0) (bytes-find-byte-in ln (fx+ sp1 1) tb 32) -1)))
+                            (if (and (fx>= sp2 0) (fx< (fx+ sp2 1) tb)) (sub ln (fx+ sp2 1) tb) "")))))
+              (parse-entry-records (cdr recs) is-staged
+                (put modes path mode)
+                (if (fx> (len sha) 0) (put shas path sha) shas)))))))))
+
+;; Fetches 6-digit modes AND exact 40-hex blob SHAs for ALL `paths` in ONE `--literal-pathspecs` Git call.
+;; Returns `#(ok modes-map shas-map)` (fails closed if git exits non-zero).
+(def- load-blob-entries ((head-sha str) (paths (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null paths)
+    (vec t (map) (map))
+    (let* ((is-staged (fx= (len head-sha) 0))
+           (cmd (if is-staged
+                  (append (list "git" "--literal-pathspecs" "ls-files" "--stage" "-z" "--") paths)
+                  (append (list "git" "--literal-pathspecs" "ls-tree" "-z" head-sha "--") paths)))
+           (r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (let ((ps (parse-entry-records (split-nul (at r 1)) is-staged (map) (map))))
+          (vec t (at ps 0) (at ps 1)))
+        (vec nil (map) (map))))))
+
+;; Builds `<40-hex-sha>\n` request buffer for `git cat-file --batch` (100% immune to newlines in filenames!).
+(def- build-sha-batch-stdin ((pairs (list any)) (acc (list str))) -> str
+  (if (null pairs)
+    (cat (s/join-nonempty (reverse acc) "\n") "\n")
+    (build-sha-batch-stdin (cdr pairs) (cons (cdr (car pairs)) acc))))
+
+;; Parses `git cat-file --batch` output stream, verifying that EVERY response header's object ID matches the
+;; requested SHA (immune to filenames with newlines or response drift). Returns `{path -> blob-string}`.
+(def- parse-sha-batch-loop ((pairs (list any)) (out str) (pos i64) (n i64) (m any)) -> any
+  (if (or (null pairs) (fx>= pos n))
+    m
+    (let* ((pr (car pairs))
+           (p (car pr))
+           (req-sha (cdr pr))
+           (nl (bytes-find-byte-in out pos n 10)))
+      (if (fx< nl 0)
+        m
+        (let* ((hdr (sub out pos nl))
+               (sp1 (bytes-find-byte-in hdr 0 (len hdr) 32))
+               (sp2 (if (fx>= sp1 0) (bytes-find-byte-in hdr (fx+ sp1 1) (len hdr) 32) -1))
+               (got-sha (if (fx> sp1 0) (sub hdr 0 sp1) "")))
+          (if (or (fx< sp2 0) (not (equal got-sha req-sha)))
+            m
+            (let ((sz (parse-nonneg (sub hdr (fx+ sp2 1) (len hdr)))))
+              (if (or (fx< sz 0) (fx> (fx+ (fx+ nl 1) sz) n))
+                m
+                (let* ((d0 (fx+ nl 1))
+                       (d1 (fx+ d0 sz))
+                       (next-pos (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)))
+                  (parse-sha-batch-loop (cdr pairs) out next-pos n (put m p (sub out d0 d1))))))))))))
+
+;; Collects `(path . sha)` pairs for all non-symlink live paths whose blob contents are needed.
+(def- collect-needed-blob-pairs ((paths (list str)) (modes any) (shas any) (acc (list any))) -> (list any)
+  (if (null paths)
+    (reverse acc)
+    (let* ((p (car paths))
+           (is-sym (and (has modes p) (equal (get modes p) "120000")))
+           (need (and (not is-sym) (has shas p)
+                      (or (fx> (file-loc-cap p) 0)
+                          (and (s/ends-with p ".aln") (not (generated-aln-p p)))
+                          (equal p "README.md")))))
+      (collect-needed-blob-pairs (cdr paths) modes shas (if need (cons (cons p (get shas p)) acc) acc)))))
+
+;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
+(def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try)
+  (if (null pairs)
+    (map)
+    (let* ((stdin-s (build-sha-batch-stdin pairs nil))
+           (r (sh/exec-cmd (list "git" "cat-file" "--batch") stdin-s)))
+      (if (fx= (at r 0) 0)
+        (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map))
+        (map)))))
+
+;; True when path p must be a regular Git file (never a symlink `120000`): source, frozen non-.aln, docs, or perf_guard!
+(def- symlink-forbidden-p ((p str)) -> bool
+  (or (s/ends-with p ".aln")
+      (frozen-convertible-non-aln-p p)
+      (s/starts-with p "bench/perf_guard/")
+      (s/ends-with (ascii-lower p) ".md")))
+
+;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!):
+;; binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
+(def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (errs (list str))) -> (list str)
+  (if (null paths)
+    errs
+    (let* ((p (car paths))
+           (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) errs) errs))
+           (has-m (has modes p))
+           (mode (if has-m (get modes p) ""))
+           (e1b (if (not has-m) (cons (cat "cannot verify git file mode (fail-closed) for: " p) e1) e1))
+           (is-sym (and has-m (symlink-forbidden-p p) (equal mode "120000")))
+           (e2 (if is-sym (cons (cat "symlink forbidden on tracked source/doc/budget path: " p) e1b) e1b))
+           (cap (file-loc-cap p))
+           (e3 (if (and (fx> cap 0) has-m (not is-sym))
+                 (if (has blobs p)
+                   (let* ((b (get blobs p))
+                          (n (count-lines-loop b 0 (len b) 0)))
+                     (if (fx> n cap)
+                       (cons (cat "file LOC cap exceeded: " p " has " (str n) " lines > " (str cap)) e2)
+                       e2))
+                   (cons (cat "cannot read git blob " head-sha ":" p " for LOC check") e2))
+                 e2))
+           (e4 (if (and (equal p "README.md") has-m (not is-sym))
+                 (if (has blobs p)
+                   (check-readme-tables (s/split-lines (get blobs p)) e3)
+                   (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3))
+                 e3)))
+      (check-blob-paths-loop head-sha (cdr paths) modes blobs e4))))
+
+;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`)
+;; at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
+(def- verify-regular-budget-blob-p ((rev-sha str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((bud "bench/perf_guard/budgets.json")
+         (es (load-blob-entries rev-sha (list bud)))
+         (ok (at es 0))
+         (modes (at es 1))
+         (m (if (and ok (has modes bud)) (get modes bud) "")))
+    (or (equal m "100644") (equal m "100755"))))
+
+;; Stages all changed .aln blobs from the preloaded `blobs` map under `<td>/<repo-rel-path>` (zero extra git calls!).
+(def- stage-aln-blobs-loop ((head-sha str) (td str) (aln-files (list str)) (blobs any)
+                            (tmps (list str)) (errs (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (if (null aln-files)
+    (vec errs (reverse tmps))
+    (let ((p (car aln-files)))
+      (if (not (has blobs p))
+        (stage-aln-blobs-loop head-sha td (cdr aln-files) blobs tmps
+          (cons (cat "cannot read git blob " head-sha ":" p " for alien-fmt --check") errs))
+        (let* ((dst (cat td "/" p))
+               (_mk (sh/mkdir-p (sh/dirname dst)))
+               (wok (sh/write-atomic dst (get blobs p) nil)))
+          (if (not wok)
+            (stage-aln-blobs-loop head-sha td (cdr aln-files) blobs tmps
+              (cons (cat "failed to stage blob for alien-fmt: " p) errs))
+            (stage-aln-blobs-loop head-sha td (cdr aln-files) blobs (cons p tmps) errs)))))))
+
+;; Runs ONE batched `alien-fmt --check --` call inside temp dir td using preloaded `blobs` & trusted `alien-fmt`.
+(def- run-batched-fmt-check ((head-sha str) (aln-files (list str)) (blobs any) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (null aln-files)
+    errs
+    (let* ((cwd0 (sh/cwd))
+           (repo-cwd (if (stringp cwd0) cwd0 "."))
+           (fmt-bin (resolve-fmt-bin repo-cwd))
+           (td (sh/mktemp-dir "prepush-fmt-"))
+           (st (stage-aln-blobs-loop head-sha td aln-files blobs nil errs))
+           (e1 (at st 0))
+           (rels (at st 1))
+           (e2 (if (null rels)
+                 e1
+                 (let ((fr (sh/exec-in-dir td nil (append (list fmt-bin "--check" "--") rels) "")))
+                   (if (fx= (at fr 0) 0)
+                     e1
+                     (cons (cat "alien-fmt --check failed on committed/staged .aln blobs (run alien-fmt -i):\n"
+                                (s/trim (cat (at fr 1) "\n" (at fr 2)))) e1)))))
+           (_rm (sh/rm-rf td)))
+      e2)))
+
+;; ===========================================================================
+;; Hook-disabled, env-isolated, trusted-ref-pinned detached validators
+;; ===========================================================================
+
+;; Builds `env -u <var> ...` from all non-empty variable names in vars.
+(def- build-env-unset-args ((vars (list str)) (acc (list str))) -> (list str)
+  (if (null vars)
+    (cons "env" (reverse acc))
+    (let ((v (s/trim (car vars))))
+      (build-env-unset-args (cdr vars)
+        (if (fx> (len v) 0) (cons v (cons "-u" acc)) acc)))))
+
+;; Queries `git rev-parse --local-env-vars` dynamically (merged with fallback list) so EVERY Git local env var
+;; (including GIT_GRAFT_FILE, GIT_SHALLOW_FILE, GIT_INDEX_FILE, GIT_DIR, GIT_CONFIG_PARAMETERS, etc.) is cleared.
+(def- git-unset-env-prefix () -> (list str) (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "git" "rev-parse" "--local-env-vars") ""))
+         (base (list "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_CONFIG" "GIT_CONFIG_PARAMETERS" "GIT_CONFIG_COUNT"
+                     "GIT_OBJECT_DIRECTORY" "GIT_DIR" "GIT_WORK_TREE" "GIT_IMPLICIT_WORK_TREE" "GIT_GRAFT_FILE"
+                     "GIT_INDEX_FILE" "GIT_NO_REPLACE_OBJECTS" "GIT_REPLACE_REF_BASE" "GIT_PREFIX"
+                     "GIT_SHALLOW_FILE" "GIT_COMMON_DIR" "GIT_QUARANTINE_PATH"))
+         (dyn (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil)))
+    (build-env-unset-args (append base dyn) nil)))
+
+;; Runs a git command with all hook-inherited GIT_* overrides stripped and hooks disabled (`-c core.hooksPath=/dev/null`).
+(def- clean-git-cmd ((env-pfx (list str)) (git-args (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (sh/exec-cmd (append env-pfx (append (list "git" "-c" "core.hooksPath=/dev/null") git-args)) ""))
+
+;; Runs a command inside dir with all hook-inherited GIT_* overrides stripped.
+(def- clean-exec-in-dir ((env-pfx (list str)) (dir str) (path-val str) (argv (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (sh/exec-in-dir dir (list (cons "PATH" path-val)) (append env-pfx argv) ""))
+
+;; Extracts the ENTIRE trusted validator tree (`lib` + `tools/scripts`) from pinned `trusted-sha` into `dst` via
+;; `git archive` + `tar` so candidate revisions & unreviewed topic-branch tips NEVER supply validator code.
+(def- extract-trusted-validators ((env-pfx (list str)) (trusted-sha str) (dst str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((_mk (sh/mkdir-p dst))
+         (tar-file (cat dst "/trusted.tar"))
+         (ra (clean-git-cmd env-pfx
+               (list "archive" "--format=tar" "-o" tar-file trusted-sha "--" "lib" "tools/scripts"))))
+    (if (not (fx= (at ra 0) 0))
+      nil
+      (let* ((rt (sh/exec-cmd (list "tar" "-xf" tar-file "-C" dst) ""))
+             (_rm (sh/rm-rf tar-file)))
+        (fx= (at rt 0) 0)))))
+
+;; Resolves rev strictly to a 40-hex commit SHA: for full `refs/*` names, uses exact `git show-ref --verify --hash`
+;; FIRST (preventing `rev-parse` fallback to `refs/heads/refs/...` when the exact ref is missing) before peeling `^{commit}`.
+(def- resolve-commit-sha ((rev str)) -> str (!io !fs-ro !exec !try)
+  (let ((rv (s/trim rev)))
+    (if (fx= (len rv) 0)
+      ""
+      (let ((target (if (s/starts-with rv "refs/")
+                      (let ((sr (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show-ref" "--verify" "--hash" rv) "")))
+                        (if (fx= (at sr 0) 0) (s/trim (at sr 1)) ""))
+                      rv)))
+        (if (fx= (len target) 0)
+          ""
+          (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" "--verify" "--end-of-options" (cat target "^{commit}")) "")))
+            (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))))))
+
+;; Flags any binary blob added/modified in one introduced commit's diff-tree.
+(def- check-commit-blobs ((sha str) (paths (list str)) (errs (list str))) -> (list str)
+  (if (null paths)
+    errs
+    (let ((p (car paths)))
+      (check-commit-blobs sha (cdr paths)
+        (if (binary-blob-p p)
+          (cons (cat "binary blob introduced in outgoing commit " sha ": " p) errs)
+          errs)))))
+
+;; Validates EVERY introduced commit in `<base>..<head>` (including merges!):
+;; fails closed on git errors, rejects intermediate binary blobs AND intermediate STRICT_IP_HITS leaks
+;; (`--text`, immune to .gitattributes), and enforces strict designated-panel / allowlisted git Reviewed-By: trailers.
+(def- check-commits-history ((shas (list str)) (skip-review bool) (force-3 bool)
+                             (pats (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (null shas)
+    errs
+    (let ((sha (s/trim (car shas))))
+      (if (fx= (len sha) 0)
+        (check-commits-history (cdr shas) skip-review force-3 pats errs)
+        (let* ((r1 (sh/exec-cmd
+                     (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
+                           "--no-commit-id" "--no-renames" "--name-status" "-r" "-z" "--root" sha) ""))
+               (r2 (sh/exec-cmd
+                     (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) ""))
+               (r3 (sh/exec-cmd
+                     (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent" "-p" "--text"
+                           "--no-commit-id" "--no-ext-diff" "--no-textconv" "--no-renames"
+                           "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) "")))
+          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+            (check-commits-history (cdr shas) skip-review force-3 pats
+              (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (let* ((ns (parse-name-status-z (split-nul (at r1 1)) nil nil nil nil))
+                   (live (at ns 0))
+                   (touched (at ns 3))
+                   (e1 (check-commit-blobs sha live errs))
+                   (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
+                   (cls (classify-commit-paths touched nil nil))
+                   (need-3 (or force-3 (at cls 1)))
+                   (tmsg (if skip-review "" (check-review-trailer sha (at r2 1) (at cls 0) need-3)))
+                   (e2 (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b)))
+              (check-commits-history (cdr shas) skip-review force-3 pats e2))))))))
+
+;; Runs validators pinned to TRUSTED revision `trusted-sha` (`--trusted-ref`, independent of topic-branch `--base`,
+;; never falling back to candidate code) against candidate snapshot `head-sha` inside a hook-disabled, env-isolated
+;; detached worktree. Verifies `budgets.json` is a regular Git blob at both base & head before running `--check-budget-diff`.
+(def- run-detached-snapshot-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (need-docs bool)
+                                    (need-budget bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (cond
+    ((or (pairp errs) (and (not need-docs) (not need-budget))) errs)
+    ((and need-budget
+          (or (not (verify-regular-budget-blob-p bud-base-sha))
+              (not (verify-regular-budget-blob-p head-sha))))
+     (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" errs))
+    (t
+     (let* ((cwd0 (sh/cwd))
+            (repo-cwd (if (stringp cwd0) cwd0 "."))
+            (run-abs (resolve-run-bin repo-cwd))
+            (path-val (resolve-trusted-path repo-cwd run-abs))
+            (env-pfx (git-unset-env-prefix))
+            (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
+            (td (sh/mktemp-dir "prepush-wt-"))
+            (tr (cat td "/trusted"))
+            (wt (cat td "/wt"))
+            (tok (extract-trusted-validators env-pfx trusted-sha tr)))
+       (if (not tok)
+         (let ((_rm (sh/rm-rf td)))
+           (cons (cat "failed to archive trusted validators from " trusted-sha) errs))
+         (let* ((lib-abs (cat tr "/lib"))
+                (doc-abs (cat tr "/tools/scripts/sync-doc-links.aln"))
+                (pg-abs (cat tr "/tools/scripts/check_perf_guard.aln"))
+                (rw (if need-docs
+                      (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt head-sha))
+                      (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
+           (if (not (fx= (at rw 0) 0))
+             (let ((_rm (sh/rm-rf td)))
+               (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
+             (let* ((rco (if need-docs
+                           (vec 0 "" "")
+                           (clean-git-cmd env-pfx (list "-C" wt "checkout" head-sha "--" "bench/perf_guard"))))
+                    (e0 (if (fx= (at rco 0) 0) errs
+                          (cons (cat "failed to checkout bench/perf_guard at " head-sha ": " (s/trim (at rco 2))) errs)))
+                    (e1 (if (or (not need-docs) (not (fx= (at rco 0) 0)))
+                          e0
+                          (let ((rd (clean-exec-in-dir env-pfx wt path-val
+                                      (list run-abs "--lib-dir" lib-abs doc-abs "--check"))))
+                            (if (fx= (at rd 0) 0) e0
+                              (cons (cat "sync-doc-links --check failed on " head-sha ":\n"
+                                         (s/trim (cat (at rd 1) "\n" (at rd 2)))) e0)))))
+                    (e2 (if (or (not need-budget) (not (fx= (at rco 0) 0)))
+                          e1
+                          (let ((rb (clean-exec-in-dir env-pfx wt path-val
+                                      (list run-abs "--lib-dir" lib-abs pg-abs
+                                            "--check-budget-diff" bud-base-sha))))
+                            (if (fx= (at rb 0) 0) e1
+                              (cons (cat "budgets.json unapproved raise (--check-budget-diff " bud-base-sha "):\n"
+                                         (s/trim (cat (at rb 1) "\n" (at rb 2)))) e1)))))
+                    (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
+                    (_rm (sh/rm-rf td)))
+               e2))))))))
+
+;; Runs committed-range tool checks (`alien-fmt --check --` using preloaded blobs, plus trusted-ref detached checks).
+(def- run-committed-tool-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
+                                 (del-paths (list str)) (all-paths (list str)) (blobs any)
+                                 (budget-changed bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((aln-files (filter-fmt-aln live-paths nil))
+         (e1 (run-batched-fmt-check head-sha aln-files blobs errs))
+         (bud "bench/perf_guard/budgets.json")
+         (e2 (if (contains-str-p del-paths bud)
+               (cons (cat "forbidden deletion of " bud) e1)
+               e1))
+         (need-docs (any-md-p all-paths))
+         (need-budget (and (not (contains-str-p del-paths bud))
+                           (or (contains-str-p all-paths bud) budget-changed))))
+    (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget e2)))
+
+;; Runs fast, hook-disabled, env-isolated staged budget check using validators archived strictly from `trusted-ref`
+;; (FAILS CLOSED if `trusted-ref` cannot resolve -- never silently falls back to candidate HEAD!).
+(def- run-staged-budget-check ((trusted-ref str) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (or (pairp errs) (equal (sh/getenv-or "ALIEN_ALLOW_BUDGET_RAISE" "") "1"))
+    errs
+    (let* ((bud "bench/perf_guard/budgets.json")
+           (tr-sha (resolve-commit-sha trusted-ref)))
+      (cond
+        ((fx= (len tr-sha) 0)
+         (cons (cat "cannot resolve --trusted-ref '" trusted-ref "' for staged budget check (fail-closed)") errs))
+        ((or (not (verify-regular-budget-blob-p "")) (not (verify-regular-budget-blob-p "HEAD")))
+         (cons (cat bud " must be a regular git blob in both index and HEAD (symlinks/missing forbidden)") errs))
+        (t
+         (let ((rb (sh/exec-cmd (list "git" "show" (cat ":" bud)) "")))
+           (if (not (fx= (at rb 0) 0))
+             (cons (cat "cannot read staged blob for " bud) errs)
+             (let* ((cwd0 (sh/cwd))
+                    (repo-cwd (if (stringp cwd0) cwd0 "."))
+                    (run-abs (resolve-run-bin repo-cwd))
+                    (path-val (resolve-trusted-path repo-cwd run-abs))
+                    (env-pfx (git-unset-env-prefix))
+                    (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
+                    (td (sh/mktemp-dir "precommit-wt-"))
+                    (tr (cat td "/trusted"))
+                    (wt (cat td "/wt"))
+                    (tok (extract-trusted-validators env-pfx tr-sha tr)))
+               (if (not tok)
+                 (let ((_rm (sh/rm-rf td)))
+                   (cons (cat "failed to archive trusted budget validator from " tr-sha) errs))
+                 (let* ((lib-abs (cat tr "/lib"))
+                        (pg-abs (cat tr "/tools/scripts/check_perf_guard.aln"))
+                        (rw (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt "HEAD"))))
+                   (if (not (fx= (at rw 0) 0))
+                     (let ((_rm (sh/rm-rf td)))
+                       (cons (cat "failed to materialize isolated sparse worktree for staged budget check: "
+                                  (s/trim (at rw 2))) errs))
+                     (let* ((rco (clean-git-cmd env-pfx (list "-C" wt "checkout" "HEAD" "--" "bench/perf_guard")))
+                            (e0 (if (fx= (at rco 0) 0) errs
+                                  (cons (cat "failed to checkout bench/perf_guard at HEAD: " (s/trim (at rco 2))) errs)))
+                            (wok (if (fx= (at rco 0) 0) (sh/write-atomic (cat wt "/" bud) (at rb 1) nil) nil))
+                            (e1 (cond
+                                  ((not (fx= (at rco 0) 0)) e0)
+                                  ((not wok) (cons (cat "failed to write staged " bud " into isolated check worktree") e0))
+                                  (t
+                                   (let ((rc (clean-exec-in-dir env-pfx wt path-val
+                                               (list run-abs "--lib-dir" lib-abs pg-abs
+                                                     "--check-budget-diff" "HEAD"))))
+                                     (if (fx= (at rc 0) 0) e0
+                                       (cons (cat "staged budgets.json unapproved raise (--check-budget-diff HEAD; if committing an authorized Perf-Budget-Raise trailer, pass ALIEN_ALLOW_BUDGET_RAISE=1 so pre-push can verify the commit trailer):\n"
+                                                  (s/trim (cat (at rc 1) "\n" (at rc 2)))) e0))))))
+                            (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
+                            (_rm (sh/rm-rf td)))
+                       e1))))))))))))
+
+;; ===========================================================================
+;; Top-level gate orchestration: `--staged` (pre-commit) & `<base>..<head>` (pre-push)
+;; ===========================================================================
+
+;; Prints every error line prefixed with "[FAIL] " and returns 1.
+(def- print-errs ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
+
+;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`).
+;; Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver,
+;; then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
+(def- run-staged-gate ((trusted-ref str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
+         (tr-sha (resolve-commit-sha tr-name)))
+    (if (fx= (len tr-sha) 0)
+      (progn (print (cat "check_pre_push --staged: cannot resolve trusted validator ref '" tr-name "' (pass explicit --trusted-ref <rev>)")) 1)
+      (let* ((pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
+             (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
+             (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--name-status") ""))
+             (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--numstat") ""))
+             (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
+        (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0)))
+          (progn (print "check_pre_push --staged: git diff --cached failed") 1)
+          (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil))
+                 (live-paths (at ns 0))
+                 (del-paths (at ns 2))
+                 (all-paths (at ns 3)))
+            (if (null all-paths)
+              (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
+              (let* ((es (load-blob-entries "" live-paths))
+                     (modes (at es 1))
+                     (shas (at es 2))
+                     (need-pairs (collect-needed-blob-pairs live-paths modes shas nil))
+                     (blobs (read-git-blobs-batch need-pairs))
+                     (e00 (if (at es 0) nil (list "git ls-files --stage failed (fail-closed)")))
+                     (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
+                           (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
+                           e00))
+                     (e1 (check-blob-paths-loop "" live-paths modes blobs e0))
+                     (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
+                     (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
+                     (e4 (run-batched-fmt-check "" (filter-fmt-aln live-paths nil) blobs e3))
+                     (bud "bench/perf_guard/budgets.json")
+                     (e5 (cond
+                           ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
+                           ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4))
+                           (t e4)))
+                     (errs (reverse e5)))
+                (if (null errs)
+                  (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) 0)
+                  (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
+
+;; Complete fail-closed pre-push gate over `<base>..<head>`.
+;; Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved --
+;; never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
+(def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool)
+                         (require-ff bool) (force-3 bool)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base0 (resolve-commit-sha base-rev))
+         (head-sha (resolve-commit-sha head-rev))
+         (tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
+         (trusted-sha (resolve-commit-sha tr-name)))
+    (cond
+      ((fx= (len base0) 0)
+       (progn (print (cat "check_pre_push: invalid or missing --base commit: " base-rev)) 1))
+      ((fx= (len head-sha) 0)
+       (progn (print (cat "check_pre_push: invalid or missing --head commit: " head-rev)) 1))
+      ((fx= (len trusted-sha) 0)
+       (progn (print (cat "check_pre_push: cannot resolve trusted validator ref '" tr-name "' (pass explicit --trusted-ref <rev>)")) 1))
+      (t
+       (let* ((r-ff (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" base0 head-sha) ""))
+              (is-ff (fx= (at r-ff 0) 0))
+              (r-desc (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" head-sha base0) ""))
+              (same-p (equal head-sha base0))
+              (r-mb (sh/exec-cmd (list "git" "merge-base" base0 head-sha) "")))
+         (cond
+           ((and require-ff (not is-ff))
+            (progn (print (cat "check_pre_push: non-fast-forward push rejected (--require-ff): "
+                               (sub base0 0 10) " is not an ancestor of " (sub head-sha 0 10))) 1))
+           ((and (not same-p) (fx= (at r-desc 0) 0))
+            (progn (print (cat "check_pre_push: --base (" base-rev ") is a descendant of --head (" head-rev "); refuse empty/reversed range")) 1))
+           ((not (fx= (at r-mb 0) 0))
+            (progn (print (cat "check_pre_push: no common merge-base between " base-rev " and " head-rev)) 1))
+           (t
+            (let* ((mb-sha (s/trim (at r-mb 1)))
+                   (bud-base (if require-ff base0 mb-sha))
+                   (rng (cat base0 ".." head-sha))
+                   (pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
+                   (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
+                   (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--name-status" mb-sha head-sha "--") ""))
+                   (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--numstat" mb-sha head-sha "--") ""))
+                   (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" mb-sha head-sha "--") ""))
+                   (r-bd (sh/exec-cmd (list "git" "diff" "--quiet" bud-base head-sha "--" "bench/perf_guard/budgets.json") ""))
+                   (r-lg (sh/exec-cmd (list "git" "rev-list" rng) "")))
+              (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0) (fx= (at r-lg 0) 0)))
+                (progn (print (cat "check_pre_push: git inspection failed for " rng)) 1)
+                (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil))
+                       (live-paths (at ns 0))
+                       (del-paths (at ns 2))
+                       (all-paths (at ns 3))
+                       (bud-changed (not (fx= (at r-bd 0) 0)))
+                       (es (load-blob-entries head-sha live-paths))
+                       (modes (at es 1))
+                       (shas (at es 2))
+                       (need-pairs (collect-needed-blob-pairs live-paths modes shas nil))
+                       (blobs (read-git-blobs-batch need-pairs))
+                       (e00 (if (at es 0) nil (list "git ls-tree failed (fail-closed)")))
+                       (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
+                             (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
+                             e00))
+                       (e1 (check-blob-paths-loop head-sha live-paths modes blobs e0))
+                       (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
+                       (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
+                       (e4 (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pats e3))
+                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha live-paths del-paths all-paths blobs bud-changed e4))
+                       (errs (reverse e5)))
+                  (if (null errs)
+                    (progn
+                      (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
+                                  (str (len all-paths)) " changed file(s), 0 violations"))
+                      0)
+                    (progn
+                      (print (cat "[FAIL] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
+                                  (str (len errs)) " violation(s):"))
+                      (print-errs errs)))))))))))))
+
+;; ===========================================================================
+;; Self-test suite (`--self-test`)
+;; ===========================================================================
+
+;; Records one self-test assertion and returns updated failure count.
+(def- st-chk ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fails)
+    (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
+
+;; Runs pure unit self-tests covering all classifiers, O(N) home scanner, 2-col README check, SHA batching, & trailers.
+(def- run-self-test () -> i64 !io
+  (let* ((em (s/hex-to-bytes "e28094"))
+         (en (s/hex-to-bytes "e28093"))
+         (pats (build-ip-patterns "secret-corp.example,my-priv-host"))
+         (rs (s/hex-to-bytes "1e"))
+         (f0 0)
+         (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
+                          (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln"))
+                          (generated-aln-p "src/xa_compiler_all.aln")
+                          (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln")
+                          (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln"))
+                          (symlink-forbidden-p "bench/perf_guard/budgets.json")
+                          (symlink-forbidden-p "README.md"))
+                     "binary blob, exact 8-file generated manifest, & budgets.json/README symlink guards pass" f0))
+         (f2 (st-chk (and (frozen-convertible-non-aln-p "ext/ml/new.CU")
+                          (frozen-convertible-non-aln-p "tools/r3_fixture.go")
+                          (frozen-convertible-non-aln-p "bench/awfy/report.py")
+                          (frozen-convertible-non-aln-p "bench/awfy/report.go")
+                          (frozen-convertible-non-aln-p "bench/audio_rt/bench_wasm.mjs")
+                          (frozen-convertible-non-aln-p "bench/playground/run_bench.mjs")
+                          (frozen-convertible-non-aln-p "ext/touch/report.py")
+                          (frozen-convertible-non-aln-p "bench/perf_guard/helper.py")
+                          (not (frozen-convertible-non-aln-p "bench/crypto/tls_baseline_openssl.c"))
+                          (not (frozen-convertible-non-aln-p "bench/sat/cdcl.rs"))
+                          (not (frozen-convertible-non-aln-p "bench/ml/llamacpp_greedy.c"))
+                          (not (frozen-convertible-non-aln-p "bench/ml/llm_pretrain_ref_pt.py"))
+                          (not (frozen-convertible-non-aln-p "bench/mini_alien.py"))
+                          (not (frozen-convertible-non-aln-p "bench/acoust_room/baseline.py"))
+                          (not (frozen-convertible-non-aln-p "bench/awfy/c/sieve.c"))
+                          (not (frozen-convertible-non-aln-p "docs/rendered/demo.cpp"))
+                          (not (frozen-convertible-non-aln-p "ext/touch/shim.m"))
+                          (not (frozen-convertible-non-aln-p "examples/alienpic/ios/App.swift"))
+                          (not (frozen-convertible-non-aln-p "examples/ml_mobile/android/Main.kt"))
+                          (not (frozen-convertible-non-aln-p "tests/multi_target/android/Host.java"))
+                          (not (frozen-convertible-non-aln-p "tests/ml/m5_conv_ref.py")))
+                     "purpose-scoped Pure-Alien freeze rejects report/wasm/run_bench harnesses while allowing rival baselines, shells, & *_ref.py" f1))
+         (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0)
+                          (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0)
+                          (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)
+                          (null (check-numstat-z (list "50\t0\text/ml/new_split.c" "0\t50\text/ml/old_big.c") nil)))
+                     "numstat-z isolates per-tree buckets (no cross-tree offset), allows same-tree split, and rejects binary .md/.aln" f2))
+         (f4 (st-chk (and (fx> (len (ip-hit-reason "src/a.aln" (cat "host svc." "internal.example") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "2>/" "home/jdoe/err.log") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "<code>/" "home/jdoe/x</code>") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "file:///" "home/jdoe/work") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "path /" "Users/jdoe/work") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "bypass /" "home/jdoe/x ;; alien-ip-allow") pats)) 0)
+                          (equal (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" (cat "fixture /" "home/jdoe/x ;; alien-ip-allow") pats) "")
+                          (fx> (len (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" "extra secret-corp.example ;; alien-ip-allow" pats)) 0)
+                          (equal (ip-hit-reason "src/a.aln" (cat "trailing /" "home/") pats) "")
+                          (equal (ip-hit-reason "src/a.aln" "GET /api/v1/users/42/profile HTTP/1.1" pats) "")
+                          (equal (ip-hit-reason "src/a.aln" "https://example.com/home/docs" pats) "")
+                          (equal (ip-hit-reason "src/a.aln" "/Users/Shared/cache" pats) ""))
+                     "O(N) OSS leak detector scopes alien-ip-allow strictly to approved fixture paths & blocks non-fixture waivers" f3))
+         (f5 (st-chk (and (has-unicode-dash-p (cat "a " em " b"))
+                          (has-unicode-dash-p (cat "a " en " b"))
+                          (not (has-unicode-dash-p "a -- b"))
+                          (md-table-line-p "--- | ---" nil)
+                          (md-table-line-p "  <TABLE class='x'>" nil)
+                          (null (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<!-- Note: don't use rowspan here -->" "<table>" "<tr><td data-url=/rowspan data-rowspan=\"x\" title=\"rowspan line1" "<td>line2\">a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil))
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" (cat "<tr><td>1</td><td>2</td><td" (s/hex-to-bytes "0c") "class=\"x\">3</td></tr>") "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "<tr><td title=\"x\"colspan=\"2\">x</td></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "</table>") nil)) 0)
+                          (fx> (len (check-readme-tables (list "prefix <!-- README-ICON-TABLE:START -->" "<table>" "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "<tr><th>bad</th></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "<tr><td>1</td><td>2</td><td>3</td></tr><tr><td>4</td></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
+                          (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "</table>" "<!-- README-ICON-TABLE:END -->" "<table>") nil)) 0)
+                          (fx> (len (check-readme-tables (list "| a | b |" "| --- | --- |") nil)) 0))
+                     "dash & 2-col README-ICON-TABLE checks reject lookalikes, unclosed START, <th>, >2 <td> cells, out-of-block <table>, & pipe tables" f4))
+         (diff-lines (list "diff --git a/docs/my file.md b/docs/my file.md"
+                           "+++ b/docs/my file.md\t"
+                           "@@ -0,0 +1,3 @@"
+                           "+++ b/fake.txt"
+                           "+++ secret-corp.example"
+                           "+--- | ---"
+                           "diff --git \"a/docs/del\\177.md\" \"b/docs/del\\177.md\""
+                           "+++ \"b/docs/del\\177.md\""
+                           "@@ -0,0 +1,1 @@"
+                           "+| a | b |"
+                           "+--- | ---"))
+         (derrs (scan-unified-diff diff-lines "" nil nil nil nil nil pats nil))
+         (bm-res (parse-sha-batch-loop (list (cons "a\nb.aln" "aaa") (cons "c.aln" "bbb")) "aaa blob 5\nhello\nbbb blob 3\nxyz\n" 0 32 (map)))
+         (bm-bad (parse-sha-batch-loop (list (cons "a.aln" "aaa")) "zzz blob 5\nhello\n" 0 17 (map)))
+         (f6 (st-chk (and (fx= (len derrs) 3)
+                          (equal (get bm-res "a\nb.aln") "hello")
+                          (equal (get bm-res "c.aln") "xyz")
+                          (not (has bm-bad "a.aln")))
+                     "O(1)/line hunk scanner (C-quoted/TAB headers) & SHA-verified cat-file --batch parser (newline-safe) pass" f5))
+         (ns (parse-name-status-z (list "A" "a\tb.o" "D" "docs/old.md" "M" "src/x.aln") nil nil nil nil))
+         (f7 (st-chk (and (fx= (len (at ns 0)) 2) (fx= (len (at ns 1)) 1)
+                          (fx= (len (at ns 2)) 1) (equal (car (at ns 0)) "a\tb.o")
+                          (three-llm-path-p "bench/verify/P.lean")
+                          (three-llm-path-p "lib/os_access.aln")
+                          (three-llm-path-p "lib/os_boot_access.aln")
+                          (three-llm-path-p "lib/os_boot_sig.aln")
+                          (three-llm-path-p "lib/os_hal_tpm.aln")
+                          (three-llm-path-p "lib/os_net_entropy_host.aln")
+                          (three-llm-path-p "lib/os_net_entropy_hal.aln")
+                          (three-llm-path-p "lib/os_whole_access.aln")
+                          (three-llm-path-p "lib/web/oidc.aln")
+                          (three-llm-path-p "lib/web/mw.aln")
+                          (three-llm-path-p "tools/scripts/check_perf_guard.aln")
+                          (three-llm-path-p "tools/scripts/perf_guard/verdict.aln")
+                          (three-llm-path-p "tools/scripts/check_pre_push.aln")
+                          (three-llm-path-p "Makefile"))
+                     "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, gate, proofs, & Makefile" f6))
+         (f8 (st-chk (and (equal (check-review-trailer "a" "" nil nil) "")
+                          (fx> (len (check-review-trailer "a" "" t nil)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-1.0-pro, claude-2, gpt-3.5-turbo (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash, claude-sonnet-5, gpt-6-luna (0C/0H/0M)" t t)) 0)
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash (0C/0H/0M)" t nil) "")
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon skipped, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.2-sol (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-5 (0C/0H/0M)") t t)) 0)
+                          (equal (check-review-trailer "a" "Reviewed-By: claude-opus-5-5 (0C/0H/0M/2L)" t nil) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t) ""))
+                     "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
+    (print (if (fx= f8 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f8) " FAILED")))
+    f8))
+
+;; ===========================================================================
+;; CLI entry point
+;; ===========================================================================
+
+;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test err).
+(def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool)
+                 (req-3 bool) (skip-rev bool) (st bool)) -> (vec any)
+  (cond
+    ((null args) (vec t base head tr-ref staged req-ff req-3 skip-rev st ""))
+    ((and (equal (car args) "--base") (pairp (cdr args)))
+     (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st))
+    ((and (equal (car args) "--head") (pairp (cdr args)))
+     (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st))
+    ((and (equal (car args) "--trusted-ref") (pairp (cdr args)))
+     (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st))
+    ((equal (car args) "--staged")
+     (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st))
+    ((equal (car args) "--require-ff")
+     (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st))
+    ((equal (car args) "--require-3-llm")
+     (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st))
+    ((equal (car args) "--skip-review-trailer")
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st))
+    ((equal (car args) "--self-test")
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t))
+    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st (cat "unknown or incomplete argument: " (car args))))))
+
+;; Main CLI entry point for check_pre_push.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil)))
+    (cond
+      ((not (at o 0))
+       (progn (print (cat "check_pre_push: " (at o 9))) 2))
+      ((at o 8)
+       (if (fx= (run-self-test) 0) 0 1))
+      ((at o 4)
+       (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main")))
+      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6))))))
