@@ -2449,8 +2449,11 @@
 
 ;; Attempts SIMD auto-vectorization on one canonical unit-stride or 2x-unrolled loop `lp`: `(new-fn . vhdr-name)` or nil.
 (def- xa-air-opt-lv-try-loop (fn (fx vec) (lp vec) (iv vec))
-  (let* ((step (if (vec-ref iv 2) 8 1)) (s1-p (fx= (vec-ref iv 5) step)) (s2-p (fx= (vec-ref iv 5) (fx* 2 step)))
-         (s4-p (fx= (vec-ref iv 5) (fx* 4 step))) (s8-p (fx= (vec-ref iv 5) (fx* 8 step)))
+  (let* ((step (if (vec-ref iv 2) 8 1))
+         (s1-p (fx= (vec-ref iv 5) step))
+         (s2-p (fx= (vec-ref iv 5) (fx* 2 step)))
+         (s4-p (fx= (vec-ref iv 5) (fx* 4 step)))
+         (s8-p (fx= (vec-ref iv 5) (fx* 8 step)))
          (hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
          (closed (xa-air-opt-loop-closed-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1)
                    (vec-ref fx 0) (vec-ref fx 1)))
@@ -2465,9 +2468,18 @@
                           (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
                           (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
                    (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil)))
-         (if (not (null r8)) r8
+         (if (not (null r8))
+           r8
            (let ((f8 (if closed (xa-air-opt-lv-try-f64-red-wide fn fx lp iv 8) nil)))
-             (cond ((not (null f8)) f8) ((and closed (not no-map)) (xa-air-opt-lv-s-try fn fx lp iv)) (t nil))))))
+             (cond
+               ((not (null f8)) f8)
+               (t
+                (let ((rs (if (and closed (not no-map)) (xa-air-opt-lv-s-try fn fx lp iv) nil)))
+                  (cond
+                    ((not (null rs)) rs)
+                    ((not (vec-ref iv 2))
+                     (xa-air-opt-lv-f32-try fn fx lp iv no-map))
+                    (t nil)))))))))
       (s2-p
        (let ((mm2 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
          (if (not (null mm2))
@@ -2505,8 +2517,9 @@
                                        (let ((s7 (if (not no-map) (xa-air-opt-lv-match-map lp iv fx) nil)))
                                          (cond
                                            ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
-                                           (no-map nil)
-                                           (t (xa-air-opt-lv-s-try fn fx lp iv))))))))))))))))))))))))
+                                           (t (let ((rs (if no-map nil (xa-air-opt-lv-s-try fn fx lp iv))))
+                                                (if (not (null rs)) rs
+                                                  (xa-air-opt-lv-f32-try fn fx lp iv no-map))))))))))))))))))))))))))
 
 ;; Tries vectorization on the headers `hdrs` (inner loops first) with optional opt-notes (`on-p`): returns `(fn done real-p ev)` or `(nil ev)`.
 (def- xa-air-opt-lv-try-hdrs-on (hdrs fn (fx vec) done on-p ev)

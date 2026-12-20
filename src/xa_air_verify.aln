@@ -1098,9 +1098,99 @@
          (xa-air-v-check-all-args-type args "val" valtbl fn-name blk-name src opstr e1)))
       (t errs))))
 
+;; True when integer `k` is canonical all-0s or all-1s at SIMD element type `ety`.
+(def- xa-air-v-canon-int-p (k ety) -> bool
+  (and (numberp k) (not (f64p k))
+       (cond
+         ((or (equal k 0) (equal k -1)) t)
+         ((not (xa-air-s3-fixnum-p k)) nil)
+         ((equal ety "i8") (let ((u (fxand k 255))) (or (fx= u 0) (fx= u 255))))
+         ((equal ety "i16") (let ((u (fxand k 65535))) (or (fx= u 0) (fx= u 65535))))
+         ((or (equal ety "i32") (equal ety "f32"))
+          (let ((u (fxand k 4294967295))) (or (fx= u 0) (fx= u 4294967295))))
+         (t nil))))
+
+;; Return the defining AIR instruction of SSA variable `vn` via `valtbl`/`blocks`, or nil for params/missing.
+(def- xa-air-v-def-inst (vn valtbl blocks)
+  (let ((ve (xa-air-v-val-entry vn valtbl)))
+    (if (or (null ve) (not (numberp (nth 3 ve))) (not (numberp (nth 4 ve))) (fx< (nth 3 ve) 0) (fx< (nth 4 ve) 0))
+      nil
+      (let ((blk (xa-air-v-blk-at blocks (nth 3 ve))))
+        (if (or (null blk) (fx>= (nth 4 ve) (xa-air-v-ninsts (xa-air-blk-insts blk))))
+          nil
+          (xa-air-v-inst-at (xa-air-blk-insts blk) (nth 4 ve)))))))
+
+;; True when scalar operand `src` is a constant all-0s or all-1s bit pattern for lane element type `ety`.
+(def- xa-air-v-canon-scalar-p (src ety valtbl blocks) -> bool
+  (let ((tg (xa-air-v-op-tag src)))
+    (cond
+      ((eq tg 'imm-i) (xa-air-v-canon-int-p (xa-air-v-op-arg1 src) ety))
+      ((eq tg 'imm-f) (equal (str (xa-air-v-op-arg1 src)) "0.0"))
+      ((eq tg 'var)
+       (let ((ins (xa-air-v-def-inst (xa-air-v-op-arg1 src) valtbl blocks)))
+         (if (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.bitcast"))
+           (let* ((as (xa-air-inst-args ins))
+                  (a0
+                    (cond
+                      ((and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type) (pairp (cdr as)))
+                       (nth 1 as))
+                      ((pairp as) (car as))
+                      (t nil))))
+             (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-i)
+                  (xa-air-v-canon-int-p (xa-air-v-op-arg1 a0) ety)))
+           nil)))
+      (t nil))))
+
+;; Tail-recursive worklist proving every SSA variable in `wl` produces a canonical all-0s/all-1s SIMD lane mask.
+(def- xa-air-v-canon-mask-wl (wl seen valtbl blocks (steps i64)) -> bool
+  (cond
+    ((null wl) t)
+    ((fx<= steps 0) nil)
+    ((has seen (car wl)) (xa-air-v-canon-mask-wl (cdr wl) seen valtbl blocks steps))
+    (t
+     (let* ((vn (car wl))
+            (rest (cdr wl))
+            (s1 (put seen vn t))
+            (ins (xa-air-v-def-inst vn valtbl blocks)))
+       (if (null ins)
+         nil
+         (let ((op (str (xa-air-inst-op ins)))
+               (as (xa-air-inst-args ins)))
+           (cond
+             ((or (equal op "v.cmpeq") (equal op "v.cmpgt"))
+              (xa-air-v-canon-mask-wl rest s1 valtbl blocks (fx- steps 1)))
+             ((and (or (equal op "v.and") (equal op "v.or") (equal op "v.xor")) (fx= (xa-list-len as) 2)
+                   (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+              (xa-air-v-canon-mask-wl
+                (cons (xa-air-v-op-arg1 (nth 0 as)) (cons (xa-air-v-op-arg1 (nth 1 as)) rest))
+                s1 valtbl blocks (fx- steps 1)))
+             ((and (equal op "v.select") (fx= (xa-list-len as) 3)
+                   (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                   (eq (xa-air-v-op-tag (nth 2 as)) 'var))
+              (xa-air-v-canon-mask-wl
+                (cons (xa-air-v-op-arg1 (nth 0 as))
+                  (cons (xa-air-v-op-arg1 (nth 1 as)) (cons (xa-air-v-op-arg1 (nth 2 as)) rest)))
+                s1 valtbl blocks (fx- steps 1)))
+             ((and (or (equal op "l.copy") (equal op "h.refine")) (fx>= (xa-list-len as) 1)
+                   (eq (xa-air-v-op-tag (car as)) 'var))
+              (xa-air-v-canon-mask-wl (cons (xa-air-v-op-arg1 (car as)) rest) s1 valtbl blocks (fx- steps 1)))
+             ((equal op "v.broadcast")
+              (let* ((d0 (if (pairp (xa-air-inst-dsts ins)) (xa-air-v-param-type (car (xa-air-inst-dsts ins))) nil))
+                     (ety (if (xa-air-v-vec-type-p d0) (str (nth 1 d0)) ""))
+                     (src
+                       (cond
+                         ((and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type) (pairp (cdr as)))
+                          (nth 1 as))
+                         ((pairp as) (car as))
+                         (t nil))))
+                (if (and (not (null src)) (xa-air-v-canon-scalar-p src ety valtbl blocks))
+                  (xa-air-v-canon-mask-wl rest s1 valtbl blocks (fx- steps 1))
+                  nil)))
+             (t nil))))))))
+
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.select|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def- xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1163,6 +1253,28 @@
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
+      ((equal opstr "v.select")
+       ;; Lane-wise mask blend `(v.select mask v_true v_false)`: canonical all-1s/all-0s lane mask from `v.cmpeq`/
+       ;; `v.cmpgt` (or bitwise combinations) with identical lane count and lane byte width to `dst` (allowing cross-domain
+       ;; masks such as `(vec f32 N)` selecting `(vec i32 N)` or `(vec f64 N)` selecting `(vec i64 N)`).
+       (let* ((mty (if (pairp args) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+              (tty (if (and (pairp args) (pairp (cdr args))) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+              (fty (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                     (xa-air-v-op-type (nth 2 args) valtbl) nil))
+              (ok (and (fx= ndsts 1) (fx= (xa-list-len args) 3)
+                       (xa-air-v-vec-type-p d0ty) (xa-air-v-vec-type-p mty)
+                       (equal (nth 2 mty) (nth 2 d0ty))
+                       (fx= (xa-air-type-bytes mty) (xa-air-type-bytes d0ty))
+                       (xa-air-type-eq-p tty d0ty) (xa-air-type-eq-p fty d0ty))))
+         (cond
+           ((not ok)
+            (xa-air-v-push-err errs fn-name blk-name src
+              "v.select expects (mask, v_true, v_false) with matching vec dst and same-width/same-lanes mask"))
+           ((and (eq (xa-air-v-op-tag (nth 0 args)) 'var)
+                 (xa-air-v-canon-mask-wl (list (xa-air-v-op-arg1 (nth 0 args))) (map) valtbl blocks 256))
+            errs)
+           (t (xa-air-v-push-err errs fn-name blk-name src
+                "v.select mask must be a canonical all-0s/all-1s lane mask")))))
       ((or (equal opstr "v.umin") (equal opstr "v.umax"))
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i8"))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec i8 N) dst")))))

@@ -934,6 +934,7 @@
     ((equal op "v.packh")     '("l" "op" 3 3 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.cmpgt")     '("l" "op" 2 2 0 0))
+    ((equal op "v.select")    '("l" "op" 3 3 0 0))
     ((equal op "v.movemask")  '("l" "op" 1 2 0 0))
     ((equal op "v.reduce")    '("l" "op" 1 3 0 0))
     ((equal op "v.widen")     '("l" "op" 1 2 0 0))
