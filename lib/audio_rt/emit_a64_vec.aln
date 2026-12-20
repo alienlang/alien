@@ -19,7 +19,10 @@
     ReadoutChan RCRing RCConst BulkReadoutPlan
     try-bulk-readout bulk-readout-extra-loops emit-a64-bulk-readout emit-a64-bulk-periodic
     a64-safe-in-p a64-finite-bits-p match-clamp-hi-inner
-    fold-mul2-body copy-prop-xvar-stmts fold-slet-store-stmts)
+    finite-const-p collect-fin-vars merge-i64-maps
+    fold-mul2-body copy-prop-xvar-stmts fold-slet-store-stmts
+    try-emit-a64-floor4 emit-pin-gconsts-for emit-v4-const emit-pin-vconsts-for-pk emit-pin-sconsts-for
+    build-loop-avail del-killed-from-facts intersect-ixc)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
@@ -1044,60 +1047,8 @@
         ((ir/SOut _ e) (or (expr-mentions-p e nm) (stmts-mention-p (cdr ss) nm)))
         ((ir/SDelayWrite _ v) (or (expr-mentions-p v nm) (stmts-mention-p (cdr ss) nm))))))
 
-  ;; Count bindings/mutations per variable across `ss` in one O(|ss|) pass (`SLet` +1, `SSet`/`SFor`/`SLoopExit` +2).
-  (def- count-writes-map ((ss (list ir/Stmt)) (acc (map str i64))) -> (map str i64)
-    (if (null ss) acc
-      (count-writes-map (cdr ss)
-        (match (car ss)
-          ((ir/SLet nm _ _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 1)))
-          ((ir/SSet nm _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 2)))
-          ((ir/SIf _ th el) (count-writes-map el (count-writes-map th acc)))
-          ((ir/SFor vn _ b) (count-writes-map b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
-          ((ir/SLoopExit vn _ _ b) (count-writes-map b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
-          (_ acc)))))
-
-  ;; Single-pass O(|ss|) copy propagation applying active rename map `ren` during traversal.
-  (def- copy-prop-walk ((ss (list ir/Stmt)) (wc (map str i64)) (seen (map str bool)) (ren (map str str))
-                        (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null ss) (reverse acc)
-      (match (car ss)
-        ((ir/SLet nm ty (ir/XVar src))
-         (let* ((src1 (or (map-get ren src) src))
-                (sw (or (map-get wc src1) 0))
-                (ok (and (ty-vreg-p ty) (not (equal nm src1))
-                         (fx= (or (map-get wc nm) 0) 1)
-                         (or (fx= sw 0) (and (fx= sw 1) (or (map-get seen src1) nil))))))
-           (if ok
-             (copy-prop-walk (cdr ss) wc seen (map-put ren nm src1) acc)
-             (copy-prop-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm)
-               (cons (ir/SLet nm ty (ir/XVar src1)) acc)))))
-        ((ir/SLet nm ty e)
-         (copy-prop-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm)
-           (cons (ir/SLet nm ty (opt/subst-ren-expr e ren)) acc)))
-        ((ir/SSet nm e)
-         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SSet nm (opt/subst-ren-expr e ren)) acc)))
-        ((ir/SStore ty rn ix v)
-         (copy-prop-walk (cdr ss) wc seen ren
-           (cons (ir/SStore ty rn (opt/subst-ren-ix ix ren) (opt/subst-ren-expr v ren)) acc)))
-        ((ir/SIf c th el)
-         (copy-prop-walk (cdr ss) wc seen ren
-           (cons (ir/SIf (opt/subst-ren-expr c ren) (copy-prop-walk th wc seen ren nil)
-                         (copy-prop-walk el wc seen ren nil)) acc)))
-        ((ir/SFor vn n body)
-         (copy-prop-walk (cdr ss) wc seen ren
-           (cons (ir/SFor vn n (copy-prop-walk body wc seen (map-del ren vn) nil)) acc)))
-        ((ir/SLoopExit vn n test body)
-         (let ((ren1 (map-del ren vn)))
-           (copy-prop-walk (cdr ss) wc seen ren
-             (cons (ir/SLoopExit vn n (opt/subst-ren-expr test ren1) (copy-prop-walk body wc seen ren1 nil)) acc))))
-        ((ir/SOut pt e)
-         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SOut pt (opt/subst-ren-expr e ren)) acc)))
-        ((ir/SDelayWrite ln v)
-         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SDelayWrite ln (opt/subst-ren-expr v ren)) acc))))))
-
-  ;; Copy-propagate promoted/aliased float & vector `SLet nm (XVar src)` bindings across `ss` in O(|ss|).
-  (def copy-prop-xvar-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt)
-    (copy-prop-walk ss (count-writes-map ss (map)) (map) (map) nil))
+  ;; Copy-propagate promoted/aliased float & vector `SLet nm (XVar src)` bindings across `ss` in O(|ss| log |ss|).
+  (def copy-prop-xvar-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt) (ec/copy-prop-xvar-stmts ss))
 
   ;; True when `e` performs no memory/input/delay reads (pure ALU/select on locals and literals).
   (def- expr-memfree-p ((e ir/Expr)) -> bool
@@ -1159,4 +1110,217 @@
 
   ;; Fold single-use memory-free float/vector `SLet` bindings directly into their sole `SStore` consumer.
   (def fold-slet-store-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt)
-    (fold-slet-store-loop ss nil)))
+    (fold-slet-store-loop ss nil))
+
+  ;; ---- AArch64 `frintm` Floor Peephole & Spare-GPR Non-Imm8 Float Constant Pinning ----
+
+  ;; Schedule `sl` for freeing at statement index `lu` in `pf`.
+  (def- vec-sched-free ((pf (map i64 (list ra/LocSlot))) (lu i64) (sl ra/LocSlot)) -> (map i64 (list ra/LocSlot))
+    (map-put pf lu (cons sl (or (map-get pf lu) nil))))
+
+  ;; Free any `LocSlot`s scheduled at indices `idx .. idx + 3` in `pf` from `lp`.
+  (def- free-4-at ((lp ra/LocPool) (pf (map i64 (list ra/LocSlot))) (idx i64)) -> ra/LocPool
+    (let* ((f1 (lambda ((l ra/LocPool) (i i64)) -> ra/LocPool
+                 (if-some (fl (map-get pf i)) (ra/lp-free-list l fl) l))))
+      (funcall f1 (funcall f1 (funcall f1 (funcall f1 lp idx) (fx+ idx 1)) (fx+ idx 2)) (fx+ idx 3))))
+
+  ;; Match exact 4-statement `floor(x)` + `x - floor(x)` sequence (`kt = CvtFI32 x; ktf = CvtS kt; kf = Select(x < ktf, kt-1, kt); rf = x - CvtS kf`)
+  ;; for `|x| < 16384` (`ec/expr-in-s14-p`) and emit 0-ULP bit-exact `frintm + fcvtzs + fadd +0.0 + fsub` (zero `scvtf` stall!).
+  (def try-emit-a64-floor4 ((b buf/A64Buf) (loc-base i64) (zreg i64) (lp ra/LocPool) (env (map str ra/LocSlot))
+                            (nn (map str bool)) (ss (list ir/Stmt)) (idx i64) (recycle bool) (vcap i64)
+                            (lu-map (map i64 i64)) (pf (map i64 (list ra/LocSlot))))
+      -> (? (pair buf/A64Buf (pair ra/LocPool (pair (map str ra/LocSlot)
+                                (pair (map str bool) (pair (map i64 (list ra/LocSlot)) (list ir/Stmt)))))))
+    (if (or (not recycle) (null ss) (null (cdr ss)) (null (cdr (cdr ss))) (null (cdr (cdr (cdr ss))))) nil
+      (let ((s0 (car ss)) (s1 (car (cdr ss))) (s2 (car (cdr (cdr ss)))) (s3 (car (cdr (cdr (cdr ss)))))
+            (tail (cdr (cdr (cdr (cdr ss))))))
+        (match s0
+          ((ir/SLet kt (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar x)))
+           (match s1
+             ((ir/SLet ktf (ir/TF32) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar kt1)))
+              (match s2
+                ((ir/SLet kf (ir/TI32)
+                   (ir/XSelect (ir/TI32)
+                     (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XVar x2) (ir/XVar ktf2))
+                     (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XVar kt2) (ir/XInt (ir/TI32) 1))
+                     (ir/XVar kt3)))
+                 (match s3
+                   ((ir/SLet rf (ir/TF32)
+                      (ir/XFBin (ir/FSub) (ir/TF32) (ir/XVar x3) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar kf3))))
+                    (let* ((sl-x (map-get env x))
+                           (rx (if (and (not (null sl-x)) (ra/LocSlot-is-reg sl-x)) (ra/LocSlot-idx sl-x) -1))
+                           (lu0 (or (map-get lu-map idx) idx))
+                           (lu1 (or (map-get lu-map (fx+ idx 1)) (fx+ idx 1)))
+                           (lu2 (or (map-get lu-map (fx+ idx 2)) (fx+ idx 2)))
+                           (lu3 (or (map-get lu-map (fx+ idx 3)) (fx+ idx 3))))
+                      (if (and (fx>= rx 0) (equal kt1 kt) (equal x2 x) (equal ktf2 ktf) (equal kt2 kt) (equal kt3 kt)
+                               (equal x3 x) (equal kf3 kf)
+                               (fx<= lu0 (fx+ idx 2)) (fx<= lu1 (fx+ idx 2))
+                               (not (equal kt kf)) (not (equal kt rf)) (not (equal ktf kf)) (not (equal ktf rf))
+                               (not (equal kt x)) (not (equal ktf x)) (not (equal kf rf)) (not (equal kf x)) (not (equal rf x))
+                               (ec/expr-in-s14-p nn (ir/XVar x)))
+                        (let* ((ak (ra/lp-alloc-cap lp (ir/TI32) vcap)) (sl-kf (car ak)) (lp1 (cdr ak))
+                               (ar (ra/lp-alloc-cap lp1 (ir/TF32) vcap)) (sl-rf (car ar)) (lp2 (cdr ar))
+                               (b1 (buf/buf-emit b (enc/enc-frintm-s 28 rx)))
+                               (b2 (if (ra/LocSlot-is-reg sl-kf)
+                                     (buf/buf-emit b1 (enc/enc-fcvtzs-s-to-w (ra/LocSlot-idx sl-kf) 28))
+                                     (buf/b-str-sp (buf/buf-emit b1 (enc/enc-fcvtzs-s-to-w 8 28)) 0 8
+                                                   (fx+ loc-base (fx* (ra/LocSlot-idx sl-kf) 16)) 16)))
+                               (b3 (if (fx>= zreg 0)
+                                     (buf/buf-emit b2 (enc/enc-fadd-s 28 28 zreg))
+                                     (buf/buf-emit (buf/buf-emit b2 (enc/enc-fmov-w-to-s 29 (enc/REG-ZR)))
+                                                   (enc/enc-fadd-s 28 28 29))))
+                               (b4 (if (ra/LocSlot-is-reg sl-rf)
+                                     (buf/buf-emit b3 (enc/enc-fsub-s (ra/LocSlot-idx sl-rf) rx 28))
+                                     (buf/b-str-fp-sp (buf/buf-emit b3 (enc/enc-fsub-s 28 rx 28)) 4 28
+                                                      (fx+ loc-base (fx* (ra/LocSlot-idx sl-rf) 16)) 16)))
+                               (pf1 (vec-sched-free (vec-sched-free pf lu2 sl-kf) lu3 sl-rf))
+                               (lp3 (free-4-at lp2 pf1 idx))
+                               (env1 (map-put (map-put env kf sl-kf) rf sl-rf))
+                               (e0 (match s0 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e1 (match s1 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e2 (match s2 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e3 (match s3 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (nn0 (ec/nn-update-var
+                                      (ec/nn-update-var
+                                        (ec/nn-update-var (ec/nn-update-var nn kt e0) ktf e1)
+                                        kf e2)
+                                      rf e3))
+                               (nn1 (if (ec/reserved-ib-name-p rf) nn0 (map-put nn0 (cat "__unit_" rf) t))))
+                          (cons b4 (cons lp3 (cons env1 (cons nn1 (cons pf1 tail))))))
+                        nil)))
+                   (_ nil)))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Allocate free GPRs from `lp` for each non-imm8 f32 bit pattern in `bs` (`mov/movk` once outside loop -> 1-insn `fmov` inside!).
+  (def- pin-gconsts-list ((b buf/A64Buf) (lp ra/LocPool) (bs (list i64)) (gc (map i64 i64)))
+      -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (if (null bs) (cons b (cons lp gc))
+      (let* ((u (car bs))
+             (ap (ra/lp-alloc lp (ir/TI32)))
+             (sl (car ap))
+             (lp1 (cdr ap)))
+        (if (ra/LocSlot-is-reg sl)
+          (let ((r (ra/LocSlot-idx sl)))
+            (pin-gconsts-list (buf/b-mov-u32 b 0 r u) lp1 (cdr bs) (map-put gc u r)))
+          (cons b (cons lp gc))))))
+
+  ;; Pin up to `cap` hottest non-imm8 scalar `TF32` constants (excluding `skip`) into spare GPRs.
+  (def emit-pin-gconsts-for ((b buf/A64Buf) (lp ra/LocPool) (skip (map i64 i64)) (ss (list ir/Stmt))
+                             (cap i64) (min-score i64)) -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (if (fx<= cap 0)
+      (cons b (cons lp (map)))
+      (pin-gconsts-list b lp (ra/collect-s32-nonimm-consts ss skip cap min-score) (map))))
+
+  ;; Build `avail` map for loop-local `IExpr` CSE using only loop body free variables `fv` + counter `vn` (O(|fv|)).
+  (def build-loop-avail ((vn str) (fv (map str bool)) (env (map str ra/LocSlot)) (wm (map str bool))) -> (map str bool)
+    (let ((init (if (or (map-get wm vn) nil) (map) (map-put (map) vn t))))
+      (map-fold
+        (lambda ((acc (map str bool)) (k str) (_ bool)) -> (map str bool)
+          (if (and (map-has env k) (not (or (map-get wm k) nil))) (map-put acc k t) acc))
+        init fv)))
+
+  ;; Delete every key in `ks` from `(fv, bf, ib)` via unordered `map-fold` (`O(|ks|)`).
+  (def del-killed-from-facts ((fv (map str bool)) (bf (map str bool)) (ib (map str (pair i64 i64)))
+                              (ks (map str bool)))
+      -> (pair (map str bool) (pair (map str bool) (map str (pair i64 i64))))
+    (if (fx= (len ks) 0) (cons fv (cons bf ib))
+      (map-fold
+        (lambda ((acc (pair (map str bool) (pair (map str bool) (map str (pair i64 i64))))) (k str) (_ bool))
+            -> (pair (map str bool) (pair (map str bool) (map str (pair i64 i64))))
+          (cons (map-del (car acc) k) (cons (map-del (car (cdr acc)) k) (map-del (cdr (cdr acc)) k))))
+        (cons fv (cons bf ib)) ks)))
+
+  ;; Intersect pre-`SIf` `ixc` (at most 6 hoisted GPR entries) against both branches (`O(|c0-ixc|) = O(1)`).
+  (def intersect-ixc ((c0-ixc (map str i64)) (th-ixc (map str i64)) (el-ixc (map str i64))) -> (map str i64)
+    (if (fx= (len c0-ixc) 0) c0-ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
+                  (if (and (map-has th-ixc k) (map-has el-ixc k)) (map-put acc k r) acc))
+                (map) c0-ixc)))
+
+  ;; True when `bits` is a finite (non-Inf, non-NaN) binary32 bit pattern.
+  (def- f32-finite-bits-p ((bits i64)) -> bool
+    (not (fx= (fxand bits 2139095040) 2139095040)))
+
+  ;; True when `e` is a finite non-NaN literal or a hoisted finite constant local in map `fv` (O(1)).
+  (def finite-const-p ((fv (map str bool)) (ty ir/Ty) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XVar nm) (not (null (map-get fv nm))))
+      ((ir/XF32 b) (and (equal ty (ir/TF32)) (f32-finite-bits-p b)))
+      ((ir/XSplat sty (ir/XF32 b)) (and (equal sty ty) (equal ty (ir/TF32x4)) (f32-finite-bits-p b)))
+      ((ir/XF64 v) (and (equal ty (ir/TF64)) (f64= v v) (f64= (f64- v v) 0.0)))
+      ((ir/XSplat sty (ir/XF64 v)) (and (equal sty ty) (equal ty (ir/TF64x2)) (f64= v v) (f64= (f64- v v) 0.0)))
+      (_ nil)))
+
+  ;; Collect hoisted immutable `SLet` names whose RHS is a finite non-NaN literal into an O(1) map.
+  (def collect-fin-vars ((hs (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null hs) acc
+      (match (car hs)
+        ((ir/SLet nm ty e)
+         (if (finite-const-p acc ty e) (collect-fin-vars (cdr hs) (map-put acc nm t))
+           (collect-fin-vars (cdr hs) (map-del acc nm))))
+        ((ir/SSet nm _) (collect-fin-vars (cdr hs) (map-del acc nm)))
+        (_ (collect-fin-vars (cdr hs) acc)))))
+
+  ;; Union two `i64 -> i64` maps.
+  (def merge-i64-maps ((a (map i64 i64)) (b (map i64 i64))) -> (map i64 i64)
+    (map-fold (lambda ((acc (map i64 i64)) (k i64) (v i64)) -> (map i64 i64) (map-put acc k v)) b a))
+
+  ;; Emit pure-NEON `TF32x4` constant splat of 32-bit IEEE pattern `bits` into `dst`.
+  (def emit-v4-const ((b buf/A64Buf) (dst i64) (bits i64)) -> buf/A64Buf
+    (let ((u (fxand bits 4294967295)))
+      (if (fx= u 0)
+        (buf/buf-emit b (enc/enc-veor-16b dst dst dst))
+        (let ((im (enc/f32-to-imm8 u)))
+          (if (fx>= im 0)
+            (buf/buf-emit b (enc/enc-vfmov-4s-imm dst im))
+            (buf/buf-emit (buf/b-mov-f32 b dst 8 u) (enc/enc-vdup-4s-elem dst dst 0)))))))
+
+  ;; Allocate free NEON registers from `lp` for each bit pattern in `bs` and emit their splats into `b`.
+  (def- pin-vconsts-list ((b buf/A64Buf) (lp ra/LocPool) (bs (list i64)) (vc (map i64 i64)))
+      -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (if (null bs) (cons b (cons lp vc))
+      (let* ((u (car bs))
+             (ap (ra/lp-alloc lp (ir/TF32x4)))
+             (sl (car ap))
+             (lp1 (cdr ap)))
+        (if (ra/LocSlot-is-reg sl)
+          (let ((r (ra/LocSlot-idx sl)))
+            (pin-vconsts-list (emit-v4-const b r u) lp1 (cdr bs) (map-put vc u r)))
+          (cons b (cons lp vc))))))
+
+  ;; Pin up to `spare = free_vregs - pk` hottest `TF32x4` splat constants of `ss` using precomputed `pk`.
+  (def emit-pin-vconsts-for-pk ((b buf/A64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))
+                                (pk i64) (min-score i64)) -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (let* ((spare (fx- (ra/lp-free-vregs lp) pk))
+           (cap (if (fx> spare 8) 8 spare)))
+      (if (fx<= cap 0)
+        (cons b (cons lp vc))
+        (pin-vconsts-list b lp (ra/collect-v4-consts ss vc cap min-score) vc))))
+
+  ;; Allocate free NEON registers from `lp` for each scalar `TF32` constant bit pattern in `bs`.
+  (def- pin-sconsts-list ((b buf/A64Buf) (lp ra/LocPool) (bs (list i64)) (sc (map i64 i64)))
+      -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (if (null bs) (cons b (cons lp sc))
+      (let* ((u (car bs))
+             (ap (ra/lp-alloc lp (ir/TF32)))
+             (sl (car ap))
+             (lp1 (cdr ap)))
+        (if (ra/LocSlot-is-reg sl)
+          (let ((r (ra/LocSlot-idx sl)))
+            (pin-sconsts-list (buf/b-mov-f32 b r 8 u) lp1 (cdr bs) (map-put sc u r)))
+          (cons b (cons lp sc))))))
+
+  ;; Pin up to `spare = free_vregs - peak_v` hottest scalar `TF32` constants of `ss` into free NEON regs.
+  (def emit-pin-sconsts-for ((b buf/A64Buf) (lp ra/LocPool) (vc (map i64 i64)) (sc (map i64 i64))
+                             (ss (list ir/Stmt)) (min-score i64))
+      -> (pair buf/A64Buf (pair ra/LocPool (map i64 i64)))
+    (let* ((pk (car (ra/stmts-peak-regs ss)))
+           (spare (fx- (ra/lp-free-vregs lp) pk))
+           (cap (if (fx> spare 10) 10 spare))
+           (skip (if (fx= (len vc) 0) sc (merge-i64-maps vc sc))))
+      (if (fx<= cap 0)
+        (cons b (cons lp sc))
+        (pin-sconsts-list b lp (ra/collect-s32-consts ss skip cap min-score) sc)))))
