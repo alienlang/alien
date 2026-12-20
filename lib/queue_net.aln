@@ -164,59 +164,85 @@
        (count-servers d kind (fx+ i 1) n m (f64+ dsum (f64-vec-ref d i))))
       (t (count-servers d kind (fx+ i 1) n (fx+ m 1) dsum))))
 
-  ;; Packs only single-server demands into compact ds[0..m-1] so delay stations never enter the MVA inner loop.
-  (def- pack-servers ((d f64-vec) (kind i32-vec) (i i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+  ;; Packs single-server demands into ds[0..m-1] (zero-padded to len(ds)), skipping delay lanes.
+  (def- pack-servers ((d f64-vec) (kind i32-vec) (i i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= i n) out)
       ((fx= (i32-vec-ref kind i) 1) (pack-servers d kind (fx+ i 1) n k out))
-      (t
-       (pack-servers d kind (fx+ i 1) n (fx+ k 1) (f64-vec-set out k (f64-vec-ref d i))))))
+      (t (pack-servers d kind (fx+ i 1) n (fx+ k 1) (f64-vec-set out k (f64-vec-ref d i))))))
 
-  ;; Scatters compact single-server queue lengths q[0..m-1] into full n-lane qfull[0..n-1] (0.0 on delay lanes).
-  (def- unpack-queues ((kind i32-vec) (q &f64-vec) (i i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
+  ;; Scatters scaled single-server queue lengths q[k] = x * u[k] into full n-lane qfull (0.0 on delay lanes).
+  (def- unpack-queues-x ((kind i32-vec) (u &f64-vec) (x f64) (i i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= i n) out)
       ((fx= (i32-vec-ref kind i) 1)
-       (unpack-queues kind q (fx+ i 1) n k (f64-vec-set out i 0.0)))
+       (unpack-queues-x kind u x (fx+ i 1) n k (f64-vec-set out i 0.0)))
       (t
-       (unpack-queues kind q (fx+ i 1) n (fx+ k 1) (f64-vec-set out i (f64-vec-ref q k))))))
+       (unpack-queues-x kind u x (fx+ i 1) n (fx+ k 1) (f64-vec-set out i (f64* x (f64-vec-ref u k)))))))
 
-  ;; Scalar tail of compact single-server MVA inner loop, writing total into q[m].
-  (def- mva-inner-tail ((ds f64-vec) (q !f64-vec) (x f64) (i i64) (m i64) (s f64)) -> !f64-vec
-    (if (fx>= i m) (f64-vec-set q m s)
-      (let* ((di (f64-vec-ref ds i))
-             (qi (f64* x (f64* di (f64+ 1.0 (f64-vec-ref q i))))))
-        (mva-inner-tail ds (f64-vec-set q i qi) x (fx+ i 1) m (f64+ s (f64* di (f64+ 1.0 qi)))))))
+  ;; Writes 4 consecutive lanes into out starting at idx (shared exit helper to keep Wasm32 compact).
+  (def- set4 ((out !f64-vec) (idx i64) (a f64) (b f64) (c f64) (d f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx a) (fx+ idx 1) b) (fx+ idx 2) c) (fx+ idx 3) d))
 
-  ;; 4-lane unrolled compact single-server MVA inner loop with 4 independent accumulators (zero Kahan bottleneck).
-  (def- mva-inner4 ((ds f64-vec) (q !f64-vec) (x f64) (i i64) (m4 i64) (m i64)
-                    (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
-    (if (fx>= i m4)
-      (mva-inner-tail ds q x i m (f64+ (f64+ s0 s1) (f64+ s2 s3)))
-      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-             (d0 (f64-vec-ref ds i)) (d1 (f64-vec-ref ds i1))
-             (d2 (f64-vec-ref ds i2)) (d3 (f64-vec-ref ds i3))
-             (q0 (f64* x (f64* d0 (f64+ 1.0 (f64-vec-ref q i)))))
-             (q1 (f64* x (f64* d1 (f64+ 1.0 (f64-vec-ref q i1)))))
-             (q2 (f64* x (f64* d2 (f64+ 1.0 (f64-vec-ref q i2)))))
-             (q3 (f64* x (f64* d3 (f64+ 1.0 (f64-vec-ref q i3)))))
-             ((qn !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q i q0) i1 q1) i2 q2) i3 q3)))
-        (mva-inner4 ds qn x (fx+ i 4) m4 m
-          (f64+ s0 (f64* d0 (f64+ 1.0 q0))) (f64+ s1 (f64* d1 (f64+ 1.0 q1)))
-          (f64+ s2 (f64* d2 (f64+ 1.0 q2))) (f64+ s3 (f64* d3 (f64+ 1.0 q3)))))))
+  ;; Register-resident closed MVA loop for 1 <= m <= 12 single-server stations (ds[12] holds c0 = tot0).
+  ;; Keeps <= 15 live XMMs (u0..u11, x, ws, dk) for zero stores/branches inside the pop loop.
+  (def- mva-run12 ((ds (f64-vec 13)) (out (!f64-vec 13)) (tot f64) (cur i64) (stop i64)
+                   (u0 f64) (u1 f64) (u2 f64) (u3 f64) (u4 f64) (u5 f64)
+                   (u6 f64) (u7 f64) (u8 f64) (u9 f64) (ua f64) (ub f64)) -> !f64-vec
+    (if (fx>= cur stop)
+      (f64-vec-set (set4 (set4 (set4 out 0 u0 u1 u2 u3) 4 u4 u5 u6 u7) 8 u8 u9 ua ub) 12 tot)
+      (let* ((x (f64/ (f64 cur) tot))
+             (d0 (f64-vec-ref ds 0)) (w0 (f64* u0 d0)) (n0 (f64+ (f64* w0 x) d0))
+             (d1 (f64-vec-ref ds 1)) (w1 (f64* u1 d1)) (s0 (f64+ w0 w1)) (n1 (f64+ (f64* w1 x) d1))
+             (d2 (f64-vec-ref ds 2)) (w2 (f64* u2 d2)) (s0 (f64+ s0 w2)) (n2 (f64+ (f64* w2 x) d2))
+             (d3 (f64-vec-ref ds 3)) (w3 (f64* u3 d3)) (n3 (f64+ (f64* w3 x) d3))
+             (d4 (f64-vec-ref ds 4)) (w4 (f64* u4 d4)) (s1 (f64+ w3 w4)) (n4 (f64+ (f64* w4 x) d4))
+             (d5 (f64-vec-ref ds 5)) (w5 (f64* u5 d5)) (s0 (f64+ s0 (f64+ s1 w5))) (n5 (f64+ (f64* w5 x) d5))
+             (d6 (f64-vec-ref ds 6)) (w6 (f64* u6 d6)) (n6 (f64+ (f64* w6 x) d6))
+             (d7 (f64-vec-ref ds 7)) (w7 (f64* u7 d7)) (s1 (f64+ w6 w7)) (n7 (f64+ (f64* w7 x) d7))
+             (d8 (f64-vec-ref ds 8)) (w8 (f64* u8 d8)) (s0 (f64+ s0 (f64+ s1 w8))) (n8 (f64+ (f64* w8 x) d8))
+             (d9 (f64-vec-ref ds 9)) (w9 (f64* u9 d9)) (n9 (f64+ (f64* w9 x) d9))
+             (da (f64-vec-ref ds 10)) (wa (f64* ua da)) (s1 (f64+ w9 wa)) (na (f64+ (f64* wa x) da))
+             (db (f64-vec-ref ds 11)) (wb (f64* ub db)) (ws (f64+ s0 (f64+ s1 wb))) (nb (f64+ (f64* wb x) db))
+             (ntot (f64+ (f64* ws x) (f64-vec-ref ds 12))))
+        (if (f64< ntot 1.0e300)
+          (mva-run12 ds out ntot (fx+ cur 1) stop n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 na nb)
+          (f64-vec-set out 12 -1.0)))))
 
-  ;; Outer population loop over compact single-server array ds[0..m-1]; q has length m+1 with q[m] carrying sum.
-  (def- mva-run-compact ((d f64-vec) (ds f64-vec) (svec f64-vec) (kind i32-vec) (q !f64-vec)
-                         (dsum f64) (x f64) (cur i64) (pop i64) (n i64) (m i64) (m4 i64) (scale f64))
-    -> (r/Result Closed str)
-    (let* (((q1 !f64-vec) (mva-inner4 ds q x 0 m4 m dsum 0.0 0.0 0.0))
-           (tot (f64-vec-ref q1 m))
-           (nxt (fx+ cur 1))
-           (xn (f64/ (f64 nxt) tot)))
-      (if (and (fx< nxt pop) (num/finite? xn))
-        (mva-run-compact d ds svec kind q1 dsum xn nxt pop n m m4 scale)
-        (let (((qfull !f64-vec) (unpack-queues kind q1 0 n 0 (f64-vec-make n 0.0))))
-          (mva-finish d svec kind qfull nxt pop tot n scale)))))
+  ;; Packs single-server demands into a length-indexed vector (zero-padded to N), skipping delay lanes.
+  (def- (pack-servers-n N) ((d f64-vec) (kind i32-vec) (i i64) (n i64) (k i64) (out (!f64-vec N))) -> (!f64-vec N)
+    (cond
+      ((fx>= i n) out)
+      ((fx= (i32-vec-ref kind i) 1) (pack-servers-n d kind (fx+ i 1) n k out))
+      (t (pack-servers-n d kind (fx+ i 1) n (fx+ k 1) (f64-vec-set out k (f64-vec-ref d i))))))
+
+  ;; Elementwise ping-pong MVA update dst[i] = ds[i] * (1.0 + x * src[i]) (auto-vectorizes to 8-wide ZMM / 4-wide YMM).
+  (def- mva-step-pp ((ds f64-vec) (src &f64-vec) (dst !f64-vec) (x f64) (i i64) (mp i64)) -> !f64-vec
+    (if (fx>= i mp) dst
+      (mva-step-pp ds src
+        (f64-vec-set dst i (f64* (f64-vec-ref ds i) (f64+ 1.0 (f64* x (f64-vec-ref src i)))))
+        x (fx+ i 1) mp)))
+
+  ;; Outer MVA loop alternating u0 <-> u1 with zero per-step allocations; writes final tot into u_cur[mp] (-1.0 on overflow).
+  (def- mva-run-pp ((ds f64-vec) (u0 !f64-vec) (u1 !f64-vec) (dsum f64) (tot f64)
+                    (cur i64) (fcur f64) (stop i64) (mp i64)) -> !f64-vec
+    (if (fx>= cur stop) (f64-vec-set u0 mp tot)
+      (let* ((x (f64/ fcur tot))
+             ((un !f64-vec) (mva-step-pp ds u0 u1 x 0 mp))
+             (ntot (f64+ dsum (f64-vec-sum un))))
+        (if (num/finite? ntot)
+          (mva-run-pp ds un u0 dsum ntot (fx+ cur 1) (f64+ fcur 1.0) stop mp)
+          (f64-vec-set un mp -1.0)))))
+
+  ;; Finalizes a compact u^(pop-2) buffer (with tot_(pop-2) in u[slot]) into Closed or delegates to mva-fallback.
+  (def- mva-done-u ((d f64-vec) (s f64-vec) (kind i32-vec) (u &f64-vec) (slot i64)
+                    (tot0 f64) (p i64) (n i64) (scale f64)) -> (r/Result Closed str)
+    (let* ((tprev (f64-vec-ref u slot))
+           (xprev (if (f64> tprev 0.0) (f64/ (f64 (fx- p 1)) tprev) -1.0)))
+      (if (and (f64> tprev 0.0) (num/finite? xprev))
+        (let (((qfull !f64-vec) (unpack-queues-x kind u xprev 0 n 0 (f64-vec-make n 0.0))))
+          (mva-finish d s kind qfull p p tprev n scale))
+        (mva-fallback d s kind (f64-vec-make n 0.0) tot0 1 p n scale))))
 
   ;; Accumulates residence demand in exact lane order 0..n-1 with Kahan compensation (delay lanes hold q0[i]=0).
   (def- mva-cycle ((d f64-vec) (q0 &f64-vec) (i i64) (n i64) (s f64) (err f64)) -> f64
@@ -277,17 +303,28 @@
                   (tot0 (mva-cycle d q0 0 n 0.0 0.0)))
              (mva-fallback d s kind q0 tot0 1 (narrow pop) n scale)))
           (t (let* ((d (demand v s 0 n scale (f64-vec-make n 0.0)))
-                    (p (narrow pop)))
+                    (p (narrow pop))
+                    (tot0 (demand-sum d 0 n 0.0 0.0))
+                    (x1 (f64/ 1.0 tot0)))
                (bind ((m i64) (dsum f64)) (count-servers d kind 0 n 0 0.0)
-                 (let* (((q0 !f64-vec) (f64-vec-make (fx+ m 1) 0.0))
-                        (tot0 (mva-cycle d (f64-vec-make n 0.0) 0 n 0.0 0.0))
-                        (x1 (f64/ 1.0 tot0)))
-                   (cond
-                     ((fx= p 1) (mva-finish d s kind (f64-vec-make n 0.0) 1 1 tot0 n scale))
-                     ((not (num/finite? x1)) (mva-fallback d s kind (f64-vec-make n 0.0) tot0 1 p n scale))
-                     ((fx= m 0) (mva-finish d s kind (f64-vec-make n 0.0) p p tot0 n scale))
-                     (t (let ((ds (pack-servers d kind 0 n 0 (f64-vec-make m 0.0))))
-                          (mva-run-compact d ds s kind q0 dsum x1 1 p n m (fxand m -4) scale))))))))))
+                 (cond
+                   ((fx= p 1) (mva-finish d s kind (f64-vec-make n 0.0) 1 1 tot0 n scale))
+                   ((not (num/finite? x1)) (mva-fallback d s kind (f64-vec-make n 0.0) tot0 1 p n scale))
+                   ((fx= m 0) (mva-finish d s kind (f64-vec-make n 0.0) p p tot0 n scale))
+                   ((fx<= m 12)
+                    (let* ((ds (f64-vec-set (pack-servers-n d kind 0 n 0 (f64-vec-make 13 0.0)) 12 tot0))
+                           ((uf !f64-vec)
+                            (mva-run12 ds (f64-vec-make 13 0.0) tot0 1 (fx- p 1)
+                              (f64-vec-ref ds 0) (f64-vec-ref ds 1) (f64-vec-ref ds 2) (f64-vec-ref ds 3)
+                              (f64-vec-ref ds 4) (f64-vec-ref ds 5) (f64-vec-ref ds 6) (f64-vec-ref ds 7)
+                              (f64-vec-ref ds 8) (f64-vec-ref ds 9) (f64-vec-ref ds 10) (f64-vec-ref ds 11))))
+                      (mva-done-u d s kind uf 12 tot0 p n scale)))
+                   (t (let* ((mp (if (fx<= m 33554424) (fxand (fx+ m 7) -8) m))
+                             (ds (pack-servers d kind 0 n 0 (f64-vec-make mp 0.0)))
+                             ((u0 !f64-vec) (pack-servers d kind 0 n 0 (f64-vec-make (fx+ mp 1) 0.0)))
+                             ((u1 !f64-vec) (f64-vec-make (fx+ mp 1) 0.0))
+                             ((uf !f64-vec) (mva-run-pp ds u0 u1 dsum tot0 1 1.0 (fx- p 1) mp)))
+                        (mva-done-u d s kind uf mp tot0 p n scale)))))))))
       (r/Err "closed MVA: invalid shape or budget")))
 
   ;; Sum delay demands or find the largest load-independent demand for the fixed point.
