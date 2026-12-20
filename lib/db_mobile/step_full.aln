@@ -426,7 +426,7 @@
       (cond
         ((fx= (core/corestate-phase c) (core/PHASE-POISONED)) (cons nil (res/Err -7)))
         ((ss/r2extstate-ckpt-active (core/corestate-r2 c)) (cons nil (res/Err -8)))
-        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng)) (cons nil (res/Err -11)))
+        ((or (not (ss/phase-readable-p (core/corestate-phase c))) (null eng)) (cons nil (res/Err -11)))
         ((or (fx< sid 1) (fx> sid (ADMH-MAX-U32))) (cons nil (res/Err -1)))
         ((not (has vecs sid)) (cons nil (res/Err -10)))
         (t
@@ -453,6 +453,11 @@
   (def full-vec-export-admh ((st FullState) (sid i64)) -> (res/Result str i64)
     (cdr (full-vec-export-admh-with-state st sid)))
 
+  ;; True iff CoreState phase permits vector maintain action act (read-only act 25 allowed in PHASE-READY-DEFERRED).
+  (def- vec-maintain-phase-ok-p ((c core/CoreState) (act i64)) -> bool
+    (let ((ph (core/corestate-phase c)))
+      (if (fx= act 25) (ss/phase-readable-p ph) (fx= ph (core/PHASE-READY)))))
+
   ;; Handle vector OP-MAINTAIN actions 20..27 (requires READY & writable handle):
   ;; 20=register [20, sid, metric, dim, max-bytes, tid?]; 21=put [21, sid, pk, [f64...], tok-a, tok-b];
   ;; 22=delete [22, sid, pk]; 23=promote [23, sid]; 24=rebuild [24, sid];
@@ -464,7 +469,7 @@
            (vecs (fullstate-vectors st))
            (vtids (fullstate-vec-tids st)))
       (cond
-        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+        ((or (not (vec-maintain-phase-ok-p c act)) (null eng))
          (fail-out st (sc/STATUS-NOT-OPEN) "adms: vector maintenance requires ready handle"))
         ((and (not (fx= act 25)) (core/core-state-quarantined-p c))
          (fail-out st (sc/STATUS-CORRUPT) "adms: handle quarantined after corruption"))
@@ -619,7 +624,7 @@
            (eng (core/corestate-eng c))
            (vecs (fullstate-vectors st)))
       (cond
-        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+        ((or (not (ss/phase-readable-p (core/corestate-phase c))) (null eng))
          (fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready"))
         (t
          (let ((xs (sc/mv-as-list body)))
@@ -698,7 +703,7 @@
            (ss0 (fullstate-search st0))
            (c0 (sstep/searchstate-core ss0)))
       (if (or (fx< n 68) (fx> n (pr/ADMQ-MAX-BYTES)) (fx> n budget)
-              (not (fx= (core/corestate-phase c0) (core/PHASE-READY)))
+              (not (ss/phase-readable-p (core/corestate-phase c0)))
               (null (core/corestate-eng c0))
               (ss/r2extstate-ckpt-active (core/corestate-r2 c0))
               (not (fx= (bytes-u32-at raw 12) (pr/OP-VECTOR-SEARCH)))

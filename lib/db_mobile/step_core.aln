@@ -8,7 +8,7 @@
 (module db_mobile.step_core
   (export
     PHASE-UNINIT PHASE-OPEN-SELECTED PHASE-OPEN-INSPECTING PHASE-OPEN-LOADING
-    PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING
+    PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING PHASE-READY-DEFERRED
     CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng corestate-live
     corestate-sync-rep corestate-sync-mgr corestate-sel-slot corestate-sel-manifest corestate-dur-degraded
     corestate-read-only-req corestate-decode-budget corestate-staged-tids corestate-active-structs
@@ -57,6 +57,8 @@
   (def PHASE-POISONED () -> i64 (ss/PHASE-POISONED))
   ;; Writable open-end awaiting OP-MANIFEST-PUBLISHED.
   (def PHASE-OPEN-FINISHING () -> i64 (ss/PHASE-OPEN-FINISHING))
+  ;; Clean writable open-end deferred until first mutation.
+  (def PHASE-READY-DEFERRED () -> i64 (ss/PHASE-READY-DEFERRED))
 
   ;; Alias CoreState and StepOut types from step_state.
   (type CoreState (ss/CoreState (? sy/SyncReplica) sy/SyncManager))
@@ -775,7 +777,8 @@
                 (res/Ok (cons rse (cons rname rbytes)))))))))))
 
   ;; Execute OP-MAINTAIN action 1 (checkpoint start with ADRG register segment; split out to keep handle-maintain frame tiny).
-  (def- handle-ckpt-start-core ((st CoreState) (eng en/Engine) (cid i64) (fb i64) (fmt-ov i64)) -> StepOut
+  (def- handle-ckpt-start-core ((st CoreState) (eng en/Engine) (cid i64) (fb i64) (fmt-ov i64)
+                                (rseq i64) (rsalt str)) -> StepOut
     (cond
       ((ss/core-state-quarantined-p st) (ss/core-fail-code st (sc/STATUS-CORRUPT)))
       ((and (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
@@ -788,14 +791,15 @@
           (let* ((rnm (car (cdr rpr))) (rbs (cdr (cdr rpr))) (rlen (len rbs))
                  (eff-fmt (if (fx= fmt-ov 0) (en/engine-seg-format eng) fmt-ov))
                  (est0 (en/snap-ckpt-est-for-fmt (en/engine-dur-snap eng) eff-fmt))
-                 (tot-est (if (fx< est0 0) -1 (cd/add-u60 est0 rlen)))
+                 (tot-est (if (fx< est0 0) -1 (cd/add-u60 est0 (if (fx> rseq 0) (fx+ rlen 36) rlen))))
                  (nseg-est (fx+ (len (en/engine-listed-segs eng)) (if (equal rnm "") 1 2))))
             (cond
               ((fx< tot-est 0) (ss/core-fail-code st (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
               ((not (res/ok-p (ad/admit-start-ckpt (en/engine-storage-ledger eng) fb tot-est nseg-est)))
                (ss/core-fail-code st (sc/status-from-eng (en/EngAdmitStorageFull))))
               (t
-               (let* ((cvr (en/eng-ckpt-start-v2-vcache eng cid (if (fx>= fb rlen) (fx- fb rlen) 0) fmt-ov))
+               (let* ((cvr (en/eng-ckpt-start-v2-vcache-rot eng cid (if (fx>= fb rlen) (fx- fb rlen) 0)
+                                                            fmt-ov rseq rsalt))
                       (st-c (ss/core-state-commit-vcache st (vv/vblkresult-vcache cvr)
                                                          (vv/vblkresult-dirty cvr) (vv/vblkresult-corrupt-id cvr))))
                  (match (vv/vblkresult-val cvr)
@@ -807,6 +811,8 @@
                       ((res/Ok mb)
                        (let* ((sn (en/ckptstartresult-seg-name cr)) (sb (en/ckptstartresult-seg-bytes cr))
                               (eng1 (en/ckptstartresult-engine cr))
+                              (nln (en/ckptstartresult-new-log-name cr))
+                              (nlh (en/ckptstartresult-new-log-header cr))
                               (outs0 (put (map) sn sb))
                               (outs1 (if (equal rnm "") outs0 (put outs0 rnm rbs)))
                               (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c) outs1 (en/engine-vcache eng1)))
@@ -815,10 +821,16 @@
                                      r2b))
                               (fits (and (fx<= (len sb) 3145728) (fx<= (len rbs) 3145728)
                                          (fx<= (fx+ (fx+ (len sb) (len rbs)) (fx+ (len mb) 4096)) (pr/ADMR-MAX-BYTES))))
-                              (resp-body (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes (if fits sb ""))
-                                                         (pr/MvInt (en/ckptstartresult-target-slot cr))
-                                                         (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                         (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes (if fits rbs ""))))))
+                              (resp-body (if (equal nln "")
+                                           (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes (if fits sb ""))
+                                                           (pr/MvInt (en/ckptstartresult-target-slot cr))
+                                                           (pr/MvInt (en/ckptstartresult-manifest-gen cr))
+                                                           (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes (if fits rbs ""))))
+                                           (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes (if fits sb ""))
+                                                           (pr/MvInt (en/ckptstartresult-target-slot cr))
+                                                           (pr/MvInt (en/ckptstartresult-manifest-gen cr))
+                                                           (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes (if fits rbs ""))
+                                                           (pr/MvStr nln) (pr/MvBytes nlh))))))
                          (match (pr/admr-encode (sc/STATUS-OK) resp-body)
                            ((res/Err _) (ss/core-fail-code st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
                            ((res/Ok enc)
@@ -827,21 +839,26 @@
   ;; OP-MAINTAIN body: [action, args...] (action 1=ckpt-start with ADRG, actions 2..7 via step_local/handle-maintain-common).
   (def- handle-maintain ((st CoreState) (body pr/Mv)) -> StepOut
     (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+      (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let* ((xs (sc/mv-as-list body))
                (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
           (cond
             ((or (null xs) (null act)) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
-            ((and (fx= act 1) (or (fx= (vec-len xs) 3) (fx= (vec-len xs) 4)))
+            ((and (fx= act 1) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
+             (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
+            ((and (fx= act 1) (or (fx= (vec-len xs) 3) (fx= (vec-len xs) 4) (fx= (vec-len xs) 6)))
              (if (ss/core-state-quarantined-p st)
                (ss/core-fail-code st (sc/STATUS-CORRUPT))
                (let ((cid (sc/mv-as-int (vec-ref xs 1))) (fb (sc/mv-as-int (vec-ref xs 2)))
-                     (fmt-ov (if (fx= (vec-len xs) 4) (sc/mv-as-int (vec-ref xs 3)) 0)))
-                 (if (or (null cid) (null fb) (null fmt-ov)
-                         (and (fx= (vec-len xs) 4) (not (fx= fmt-ov 1)) (not (fx= fmt-ov 2))))
+                     (fmt-ov (if (fx>= (vec-len xs) 4) (sc/mv-as-int (vec-ref xs 3)) 0))
+                     (rseq (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 4)) 0))
+                     (rsalt (if (fx= (vec-len xs) 6) (sc/mv-as-bytes (vec-ref xs 5)) "")))
+                 (if (or (null cid) (null fb) (null fmt-ov) (null rseq) (null rsalt)
+                         (and (fx= (vec-len xs) 4) (not (fx= fmt-ov 1)) (not (fx= fmt-ov 2)))
+                         (and (fx= (vec-len xs) 6) (or (fx< fmt-ov 0) (fx> fmt-ov 2))))
                    (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                   (handle-ckpt-start-core st eng cid fb fmt-ov)))))
+                   (handle-ckpt-start-core st eng cid fb fmt-ov rseq rsalt)))))
             (t (loc/handle-maintain-common st eng act xs)))))))
 
   ;; Drain streamed sync replay frames into CoreState after OP-LOAD / OP-LOAD-CHUNK (keeps RAM bounded).
@@ -869,14 +886,18 @@
              (ss/core-make-out st2 (ss/stepout-resp so) (ss/stepout-poisoned so))))))))
 
   ;; Finalize streamed SyncReplica (RO mode or writable confirm-group) and clamp sync-bytes after OP-OPEN-END.
+  ;; Preserves writable SyncReplica across PHASE-READY-DEFERRED and clears read-only explicitly on writable promotion.
   (def- handle-core-open-end ((st CoreState) (body pr/Mv)) -> StepOut
     (let* ((so (sopen/handle-open-end st body))
-           (st1 (ss/stepout-state so)) (e1 (ss/corestate-eng st1)) (sr0 (ss/corestate-sync-rep st1)))
-      (if (or (null e1) (null sr0))
+           (st1 (ss/stepout-state so)) (ph1 (ss/corestate-phase st1))
+           (e1 (ss/corestate-eng st1)) (sr0 (ss/corestate-sync-rep st1)))
+      (if (or (null e1) (null sr0) (and (not (ss/phase-readable-p ph1)) (not (fx= ph1 (ss/PHASE-OPEN-FINISHING)))))
         so
-        (let* ((sr1 (if (en/engine-read-only e1)
-                      (sy/sync-set-read-only sr0 t)
-                      (match (sy/sync-confirm-group sr0) ((res/Ok r) r) ((res/Err _) sr0))))
+        (let* ((sr1 (cond
+                      ((fx= ph1 (ss/PHASE-READY-DEFERRED)) sr0)
+                      ((en/engine-read-only e1) (sy/sync-set-read-only sr0 t))
+                      (t (let ((sr-w (sy/sync-set-read-only sr0 nil)))
+                           (match (sy/sync-confirm-group sr-w) ((res/Ok r) r) ((res/Err _) sr-w))))))
                (st2 (ss/core-state-with-sync st1 sr1 sr1 (ss/corestate-sync-mgr st1)))
                (sb (sy/sync-replica-est-bytes sr1)) (cap (sync-heap-max-bytes e1))
                (sb-led (cond ((fx< sb 0) cap) ((fx= sb 0) 0) ((fx> sb cap) cap) (t sb)))

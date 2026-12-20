@@ -27,9 +27,11 @@
 
 extern int __real_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags);
 extern struct dirent *__real_readdir(DIR *dirp);
+extern ssize_t __real_pread(int fd, void *buf, size_t count, off_t offset);
 
 int __wrap_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags);
 struct dirent *__wrap_readdir(DIR *dirp);
+ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset);
 
 static int g_checks = 0;
 static int g_fails = 0;
@@ -93,6 +95,19 @@ struct dirent *__wrap_readdir(DIR *dirp) {
         return &g_fake_dirent.de;
     }
     return de;
+}
+
+/* ---- Link-time pread hook (emulates POSIX short pread before true EOF) ---- */
+static size_t g_pread_max_chunk = 0u;
+static int g_pread_short_hits = 0;
+
+ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
+    if (g_pread_max_chunk > 0u && count > g_pread_max_chunk) {
+        ssize_t n = __real_pread(fd, buf, g_pread_max_chunk, offset);
+        if (n > 0) g_pread_short_hits++;
+        return n;
+    }
+    return __real_pread(fd, buf, count, offset);
 }
 
 static void make_create_files(uint8_t *slot0, uint8_t *gen_buf, uint8_t *log_buf, AdmCreateFiles *cf) {
@@ -315,6 +330,88 @@ static void test_wrapped_readdir_long_names(const char *tmpdir, AdmCreateFiles *
     adm_store_destroy(&st);
 }
 
+/* Short-pread regression: 36B short WAL pread and 8B short .destroying pread MUST loop to true EOF! */
+static void test_wrapped_short_pread(const char *tmpdir, AdmCreateFiles *cf) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s/wrap_pread", tmpdir);
+    CHECK(mkdir(root, 0700) == 0, "wrap-pread: mkdir wrap_pread");
+
+    AdmStore st;
+    CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap-pread: init");
+    char eid[ADM_EDITION_ID_BYTES + 1u];
+    CHECK(adm_store_create_edition(&st, "wsp", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
+                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
+          "wrap-pread: create wsp");
+
+    /* 1. Append 100B WAL frame payload after the 36B header (136B total), cap pread to 36B! */
+    char logp[1024];
+    snprintf(logp, sizeof(logp), "%s/wsp/ed-%s/log-1.adml", root, eid);
+    uint8_t expected[136];
+    memset(expected, 0x5A, 36u);
+    for (size_t i = 0u; i < 100u; i++) expected[36u + i] = (uint8_t)(0x10u + (i & 0x7Fu));
+    int lfd = open(logp, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    CHECK(lfd >= 0 && write(lfd, expected, sizeof(expected)) == (ssize_t)sizeof(expected),
+          "wrap-pread: write 136B log-1.adml fixture");
+    if (lfd >= 0) close(lfd);
+
+    AdmStoreOpenOpts oo;
+    memset(&oo, 0, sizeof(oo));
+    AdmStoreHandle h;
+    CHECK(adm_store_open_edition(&st, "wsp", &oo, &h) == ADM_OK, "wrap-pread: open wsp");
+
+    uint8_t rbuf[4096];
+    uint64_t out_sz = 0u;
+    size_t out_rd = 0u;
+    g_pread_max_chunk = 36u;
+    g_pread_short_hits = 0;
+    AdmStatus rst = adm_store_handle_read_small_ro(&h, "log-1.adml", 65536u, rbuf, sizeof(rbuf), &out_sz, &out_rd);
+    g_pread_max_chunk = 0u;
+    CHECK(rst == ADM_OK && out_sz == 136u && out_rd == 136u && memcmp(rbuf, expected, 136u) == 0 &&
+              g_pread_short_hits >= 4,
+          "wrap-pread: 36B short WAL pread reads all 136B to true EOF with 0 frame loss");
+    adm_store_handle_close(&h);
+
+    /* 2. Write valid ADMD .destroying record (~70B), cap pread to 8B! */
+    AdmDestroyRec drec;
+    memset(&drec, 0, sizeof(drec));
+    drec.mode = ADM_DUR_MODE_NONE;
+    drec.cls = ADM_DUR_CLASS_NONE;
+    snprintf(drec.ed_id, sizeof(drec.ed_id), "%s", eid);
+    snprintf(drec.enc_name, sizeof(drec.enc_name), "%s", "wsp");
+    uint8_t dbuf[256];
+    size_t dlen = 0u;
+    CHECK(adm_admd_encode(&drec, dbuf, sizeof(dbuf), &dlen) == ADM_OK && dlen > 32u,
+          "wrap-pread: encode valid ADMD .destroying record");
+    char dp[1024];
+    snprintf(dp, sizeof(dp), "%s/wsp/ed-%s/.destroying", root, eid);
+    int dfd = open(dp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(dfd >= 0 && write(dfd, dbuf, dlen) == (ssize_t)dlen, "wrap-pread: write .destroying");
+    if (dfd >= 0) close(dfd);
+
+    char ndir[1024], ed_dir[64];
+    snprintf(ndir, sizeof(ndir), "%s/wsp", root);
+    snprintf(ed_dir, sizeof(ed_dir), "ed-%s", eid);
+    int nfd = open(ndir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(nfd >= 0, "wrap-pread: open name dir");
+    AdmEdClass cls;
+    g_pread_max_chunk = 8u;
+    g_pread_short_hits = 0;
+    AdmStatus cst = adm_store_classify_edition(&st, nfd, "wsp", ed_dir, &cls);
+    g_pread_max_chunk = 0u;
+    if (nfd >= 0) close(nfd);
+    CHECK(cst == ADM_OK && cls.state == ADM_ED_DESTROYING && cls.has_destroying && g_pread_short_hits >= 4,
+          "wrap-pread: 8B short .destroying pread classifies ADM_ED_DESTROYING cleanly");
+
+    /* Open under 8B short pread MUST honor .destroying (finishes destruction -> NOT_FOUND, never resurrects!). */
+    g_pread_max_chunk = 8u;
+    g_pread_short_hits = 0;
+    AdmStatus ost = adm_store_open_edition(&st, "wsp", &oo, &h);
+    g_pread_max_chunk = 0u;
+    CHECK(ost == ADM_ERR_NOT_FOUND && g_pread_short_hits >= 4,
+          "wrap-pread: 8B short .destroying pread rejects open with ADM_ERR_NOT_FOUND (no resurrection)");
+    adm_store_destroy(&st);
+}
+
 int main(void) {
     int base_fds = count_open_fds();
     char tmpdir[] = "/tmp/adm_wrap_XXXXXX";
@@ -331,6 +428,7 @@ int main(void) {
 
     test_wrapped_fstatat_enoent_and_eio(tmpdir, &cf);
     test_wrapped_readdir_long_names(tmpdir, &cf);
+    test_wrapped_short_pread(tmpdir, &cf);
 
     free(slot0);
     rm_rf_dir(tmpdir);
