@@ -2072,7 +2072,7 @@
       (xa-air-ptw-mod-pass fns mod-data)
       (xa-air-wproof-merge-final (xa-air-ptw-mod-pass (car mr) mod-data) origs nil))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes (`on-p`).
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
 (def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0)) (fns (car wcr)) (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data)) (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
