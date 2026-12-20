@@ -6,10 +6,14 @@
   (import sparse :as sp)
   (export PreTopo pretopo-mates pretopo-hl pretopo-indptr pretopo-n pretopo-closed
           checked-pre-topo closed-sample-cold? assemble-closed-fast finish-closed-csr curvatures-fast-vec!
+          McfPlan mcf-make-plan mcf-prep-blk-plan! mcf-scatter-mass-plan! mcf-scatter-dat-plan!
           mcf-prep-blk! mcf-scatter-mass-blk! mcf-scatter-dat-blk!)
 
   ;; Pre-fan-walk validated mesh incidence shared between topology-only and fused closed-mesh CSR assembly.
   (struct PreTopo (mates i32-vec) (hl i32-vec) (indptr i32-vec) (tris i32-vec) (n i64) (closed bool))
+
+  ;; Opaque validated MCF topology and CSR slot tables (constructor unexported; built once by mcf-make-plan).
+  (struct McfPlan (tris i32-vec) (es i32-vec) (ds i32-vec) (n i64) (nnz i64) (nt i64))
 
   ;; Inline IEEE-754 finiteness check without a public call.
   (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
@@ -727,17 +731,77 @@
               (if (finite-vec? k2) (cons hv (cons n1 (cons k1 k2))) nil))
             nil)))))
 
-  ;; Gathers one B<=256 block of acute/right faces and computes 8-wide %zmm inv_area reusing v-ddg-area! & v-ddg-inv-stiff!.
-  (def mcf-prep-blk! ((pos &f64-vec) (tris &i32-vec) (h0 i64) (cnt i64)) -> (? (pair f64-vec f64-vec))
+  ;; Validates diagonal slots ds[tris[k]] lie in [0, datm1] for k in [k, end).
+  (def- ds-tri-slots-ok? ((tris &i32-vec) (ds &i32-vec) (k i64) (end i64) (datm1 i64)) -> bool
+    (if (fx>= k end) t
+      (let ((sl (i32-vec-ref ds (i32-vec-ref tris k))))
+        (and (fx>= (fxor sl (fx- datm1 sl)) 0) (ds-tri-slots-ok? tris ds (fx+ k 1) end datm1)))))
+
+  ;; Unchecked inner block gather + inv_area; caller must validate h0, cnt in [1,256], pos length, and tris[h0..h0+3*cnt).
+  (def- mcf-prep-blk-in! ((pos &f64-vec) (tris &i32-vec) (h0 i64) (cnt i64)) -> (? (pair f64-vec f64-vec))
     (let ((b1 (gather-faces-stiff-blk! (f64-vec-make 1537 0.0) pos tris h0 0 cnt)))
       (if (f64> (f64-vec-ref b1 1536) 0.0) nil
         (let ((ia (v-ddg-inv-stiff! (f64-vec-make 256 0.0) (v-ddg-area! (f64-vec-make 256 0.0) b1 0 cnt) 0 cnt)))
           (cons b1 ia)))))
 
-  ;; Thin public wrapper preserving closed-world def- optimization on scatter-mass-blk!.
+  ;; Validates MCF triangle, edge-slot, and diagonal-slot tables once so block steps need only O(1) checks.
+  (def mcf-make-plan ((tris i32-vec) (es i32-vec) (ds i32-vec) (n i64) (nnz i64)) -> (? McfPlan)
+    (let ((nt (i32-vec-len tris)))
+      (if (and (fx> n 0) (fx> nt 0) (fx= (fxmod nt 3) 0)
+               (fx>= nnz n) (fx<= nnz 33554432)
+               (fx= (i32-vec-len es) (fx* 2 nt)) (fx= (i32-vec-len ds) n)
+               (cols-in-range? tris 0 nt (fx- n 1))
+               (cols-in-range? es 0 (fx* 2 nt) (fx- nnz 1))
+               (cols-in-range? ds 0 n (fx- nnz 1)))
+        (make-mcfplan tris es ds n nnz nt)
+        nil)))
+
+  ;; Constant-time block slice bounds check shared by validated McfPlan block helpers.
+  (def- plan-range-ok? ((h i64) (cnt i64) (nt i64)) -> bool
+    (and (fx>= h 0) (fx> cnt 0) (fx<= cnt 256) (fx<= (fx* cnt 3) (fx- nt h))))
+
+  ;; Constant-time checked block prep on a pre-validated McfPlan (zero per-block index rescans).
+  (def mcf-prep-blk-plan! ((plan McfPlan) (pos &f64-vec) (h0 i64) (cnt i64)) -> (? (pair f64-vec f64-vec))
+    (if (and (plan-range-ok? h0 cnt (mcfplan-nt plan))
+             (fx>= (f64-vec-len pos) (fx* (mcfplan-n plan) 3)))
+      (mcf-prep-blk-in! pos (mcfplan-tris plan) h0 cnt)
+      nil))
+
+  ;; Constant-time checked mass scatter on a pre-validated McfPlan; no-op on invalid bounds.
+  (def mcf-scatter-mass-plan! ((plan McfPlan) (mass !f64-vec) (blk &f64-vec) (inva &f64-vec)
+                               (h i64) (cnt i64)) -> !f64-vec
+    (if (and (plan-range-ok? h cnt (mcfplan-nt plan))
+             (fx>= (f64-vec-len mass) (mcfplan-n plan))
+             (fx>= (f64-vec-len blk) (fx+ cnt 768)) (fx>= (f64-vec-len inva) cnt))
+      (scatter-mass-blk! mass (mcfplan-tris plan) blk inva h 0 cnt nil)
+      mass))
+
+  ;; Constant-time checked stiffness scatter on a pre-validated McfPlan; no-op on invalid bounds.
+  (def mcf-scatter-dat-plan! ((plan McfPlan) (dat !f64-vec) (blk &f64-vec) (ia &f64-vec)
+                              (h i64) (cnt i64)) -> !f64-vec
+    (if (and (plan-range-ok? h cnt (mcfplan-nt plan))
+             (fx>= (f64-vec-len dat) (mcfplan-nnz plan))
+             (fx>= (f64-vec-len blk) (fx+ cnt 768)) (fx>= (f64-vec-len ia) cnt))
+      (mcf-scatter-dat-inner! dat (mcfplan-tris plan) (mcfplan-es plan) (mcfplan-ds plan) blk ia h 0 cnt)
+      dat))
+
+  ;; Gathers one B<=256 block of acute/right faces and computes 8-wide %zmm inv_area; returns nil on invalid bounds or cold face.
+  (def mcf-prep-blk! ((pos &f64-vec) (tris &i32-vec) (h0 i64) (cnt i64)) -> (? (pair f64-vec f64-vec))
+    (let* ((nt (i32-vec-len tris)) (nv (fx/ (f64-vec-len pos) 3)) (cnt3 (fx* cnt 3)))
+      (if (not (and (fx>= h0 0) (fx> cnt 0) (fx<= cnt 256) (fx<= cnt3 (fx- nt h0))
+                    (cols-in-range? tris h0 (fx+ h0 cnt3) (fx- nv 1))))
+        nil
+        (mcf-prep-blk-in! pos tris h0 cnt))))
+
+  ;; Thin public wrapper preserving closed-world def- optimization on scatter-mass-blk!; no-op on invalid bounds/indices.
   (def mcf-scatter-mass-blk! ((mass !f64-vec) (tris &i32-vec) (blk &f64-vec) (inva &f64-vec)
                               (h i64) (cnt i64)) -> !f64-vec
-    (scatter-mass-blk! mass tris blk inva h 0 cnt nil))
+    (let* ((nt (i32-vec-len tris)) (nm (f64-vec-len mass)) (cnt3 (fx* cnt 3)))
+      (if (and (fx>= h 0) (fx> cnt 0) (fx<= cnt 256) (fx<= cnt3 (fx- nt h))
+               (fx>= (f64-vec-len blk) (fx+ cnt 768)) (fx>= (f64-vec-len inva) cnt)
+               (cols-in-range? tris h (fx+ h cnt3) (fx- nm 1)))
+        (scatter-mass-blk! mass tris blk inva h 0 cnt nil)
+        mass)))
 
   ;; Zero-alloc leaf scatter of cotangent stiffness weights for one acute/right block into cached CSR slots es/ds.
   (def- mcf-scatter-dat-inner! ((dat !f64-vec) (tris &i32-vec) (es &i32-vec) (ds &i32-vec) (blk &f64-vec) (ia &f64-vec)
@@ -762,7 +826,16 @@
                                k0 e0) k1 e1) k2 e2) k3 e3) k4 e4) k5 e5)))
         (mcf-scatter-dat-inner! d6 tris es ds blk ia (fx+ h 3) (fx+ k 1) cnt))))
 
-  ;; Thin public wrapper preserving closed-world def- optimization on mcf-scatter-dat-inner!.
+  ;; Thin public wrapper preserving closed-world def- optimization on mcf-scatter-dat-inner!; no-op on invalid bounds/indices.
   (def mcf-scatter-dat-blk! ((dat !f64-vec) (tris &i32-vec) (es &i32-vec) (ds &i32-vec) (blk &f64-vec) (ia &f64-vec)
                              (h i64) (cnt i64)) -> !f64-vec
-    (mcf-scatter-dat-inner! dat tris es ds blk ia h 0 cnt)))
+    (let* ((nt (i32-vec-len tris)) (nes (i32-vec-len es)) (nds (i32-vec-len ds)) (ndat (f64-vec-len dat))
+           (cnt3 (fx* cnt 3)) (h2 (fx+ h h)) (cnt6 (fx* cnt 6)))
+      (if (and (fx>= h 0) (fx> cnt 0) (fx<= cnt 256) (fx<= cnt3 (fx- nt h))
+               (fx>= (f64-vec-len blk) (fx+ cnt 768)) (fx>= (f64-vec-len ia) cnt)
+               (fx<= cnt6 (fx- nes h2))
+               (cols-in-range? tris h (fx+ h cnt3) (fx- nds 1))
+               (cols-in-range? es h2 (fx+ h2 cnt6) (fx- ndat 1))
+               (ds-tri-slots-ok? tris ds h (fx+ h cnt3) (fx- ndat 1)))
+        (mcf-scatter-dat-inner! dat tris es ds blk ia h 0 cnt)
+        dat))))
