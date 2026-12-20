@@ -1,0 +1,36 @@
+;;; alien_dw_gpu.aln -- Standalone Pure-Alien CLI Control Plane & Linked CUDA FFI Smoke Entrypoint
+(import dw_gpu_planner :as dp)
+(import dw_gpu_query :as dq)
+(import dw_gpu_vec :as dv)
+(import dw_gpu_ffi :as df)
+
+(def dw-ffi-smoke () -> i64 !ffi
+  (let* ((h (df/dw-ffi-create-rel 0 8 256 8)))
+    (if (df/dw-ffi-is-err h)
+      h
+      (let* ((tok (df/dw-ffi-acquire-lease h)))
+        (if (df/dw-ffi-is-err tok)
+          (progn (df/dw-ffi-destroy h) tok)
+          (let* ((w (df/dw-ffi-write-i32 h tok 0 42))
+                 (r (df/dw-ffi-read-i32 h tok 0))
+                 (b (df/dw-ffi-begin-col h tok 0 1 1 0))
+                 (c (df/dw-ffi-commit-chunk h tok 0 0 1 0))
+                 (f (df/dw-ffi-finalize-col h tok 0))
+                 (t2 (df/dw-ffi-acquire-lease h))
+                 (ab (if (df/dw-ffi-is-err t2) t2 (df/dw-ffi-abort-lease h t2)))
+                 (d (df/dw-ffi-destroy h)))
+            (if (or (df/dw-ffi-is-err w) (df/dw-ffi-read-i32-is-err r)
+                    (not (fx= r 42)) (df/dw-ffi-is-err b) (df/dw-ffi-is-err c)
+                    (df/dw-ffi-is-err f) (df/dw-ffi-is-err ab) (df/dw-ffi-is-err d))
+              -1
+              0)))))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((p-rel (dp/dw-plan-arena (dp/preset-rel-only)))
+         (p-hyb (dp/dw-plan-arena (dp/preset-hybrid-vec)))
+         (rc (dw-ffi-smoke)))
+    (print "AlienDW-GPU Pure-Alien Control Plane (Dual-Arch sm_80 / sm_90a)\n")
+    (print (cat "  preset_rel_only  total_slab_bytes = " (str (dp/dwarenaresult-total-slab p-rel)) "\n"))
+    (print (cat "  preset_hybrid    total_slab_bytes = " (str (dp/dwarenaresult-total-slab p-hyb)) "\n"))
+    (print (cat "  ffi_smoke_rc     = " (str rc) "\n"))
+    rc))
