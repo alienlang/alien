@@ -1018,14 +1018,14 @@
         (print-err (cat "[FAIL] Touch primitives parity\nAlien:\n" (at a 1) (at a 2) "\nC11:\n" (at b 1) (at b 2)))
         1))))
 
-;; Mount the actual AlienPic app and run both auditors over the same normalized view tree.
+;; Mount the actual AlienPic app and run the Pure-Alien auditor over the host-captured normalized view tree.
 (def- primitives-pic ((bin str) (dir str)) -> i64 (!io !exec)
   (let* ((app (cat dir "/consumer-alienpic.ambc")) (snapshot (cat dir "/consumer-alienpic.snapshot"))
          (emit (run "Emit consumer AlienPic bytecode"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln"
                        "examples/alienpic/alienpic.aln" app))))
     (if (not (= emit 0)) emit
-      (let ((mount (run "Capture mounted AlienPic and C11 audit" (list bin "--alienpic" app snapshot))))
+      (let ((mount (run "Capture mounted AlienPic host snapshot" (list bin "--alienpic" app snapshot))))
         (if (not (= mount 0)) mount
           (run "Touch primitives and mounted AlienPic accessibility audit"
             (append (primitives-alien) (list "--alienpic" snapshot))))))))
@@ -1041,8 +1041,11 @@
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
              (srcs (append (core-srcs) (list "ext/touch/ios/am_ios_reconciler.c"
                                             "ext/touch/ios/AMUIKitMockRuntime.c" "tests/touch/test_touch_primitives.c")))
-             (compile (run "Compile C11 touch primitives and host audit" (append cpp (append srcs (list "-o" bin))))))
-        (if (= compile 0) (+ (primitives-compare bin) (primitives-pic bin dir))
+             (compile (run "Compile C11 touch primitives and host snapshot capture" (append cpp (append srcs (list "-o" bin))))))
+        (if (= compile 0)
+          (+ (primitives-compare bin)
+             (+ (primitives-pic bin dir)
+                (c11-sanitize dir "Touch primitives C11" "prim" nil srcs)))
           (+ compile (run "Pure touch primitives" (primitives-alien))))))))
 
 ;; Runs a C11 unit's self-checks (randomized windows, int64 extremes, header bit flips) under trapping UBSan +
@@ -1054,9 +1057,11 @@
       (+ (ubsan-valgrind clang-opt label (cat dir "/" name "-ubsan") srcs defs nil)
          (ios-asan label (cat dir "/" name "-asan") (append defs srcs) nil)))))
 
+;; Strict invocation for the Pure-Alien touch.layout_v2 regression and parity suite.
 (def- layout-v2-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_layout_v2.aln"))
 
+;; Run Pure-Alien layout_v2 regressions, C11 AmVarList stress + parity, and C11 sanitizers.
 (def- layout-v2-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
@@ -1074,7 +1079,7 @@
                  (a (sh/exec-cmd (append (layout-v2-alien) (list "--parity")) ""))
                  (b (sh/exec-cmd (list bin "--parity") ""))
                  (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
-                        (progn (print "[PASS] Touch layout_v2: Pure-Alien == C11 60-vector differential parity") 0)
+                        (progn (print "[PASS] Touch layout_v2 (AmVarList): Pure-Alien == C11 differential parity") 0)
                         (progn (print-err "[FAIL] Touch layout_v2 parity mismatch") 1)))
                  (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
@@ -1477,7 +1482,7 @@
                                     (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
 
-;; Run every AlienTouch gate while retaining all diagnostics.
+;; Run Wave 14C checked VarList + Primitives host E2E (including UBSan/Valgrind/ASan) and CLI a11y-lint.
 (def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
@@ -1492,6 +1497,8 @@
              (cmp (run "Compile Wave 14C VarList + Primitives host E2E"
                     (append cpp (append srcs (list "-lpthread" "-o" bin)))))
              (r (if (= cmp 0) (run "Wave 14C VarList + Primitives host E2E" (list bin)) 1))
+             (san (c11-sanitize dir "Wave 14C VarList + Primitives E2E C11" "vlp" nil
+                                (append srcs (list "-lpthread"))))
              (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
@@ -1500,7 +1507,7 @@
                         (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                               "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
                               "examples/alienpic/alienpic.aln"))))
-        (+ cmp (+ r (+ a11y a11y-ap)))))))
+        (+ cmp (+ r (+ san (+ a11y a11y-ap))))))))
 
 ;; Wave 22E live behavioral parity gate for Direct ARM64 STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 under qemu-aarch64.
 (def- arm64-struct-vec-qemu-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
@@ -1719,8 +1726,10 @@
                 (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
-         (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln")))
+         (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln"))
+                 (c11-sanitize s4 "Touch am_anim C11" "anim" nil
+                               (list "ext/touch/core/am_anim.c" "tests/touch/test_anim_engine.c" "-lm"))))
          (f32 (primitives-suite s4))
          (f33 (layout-v2-suite s4))
          (f34 (ambp-stream-suite s4))
