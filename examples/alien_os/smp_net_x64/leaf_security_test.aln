@@ -13,7 +13,7 @@
     (if any acc -1)
     (let ((c (byte s i)))
       (if (and (fx>= c 48) (fx<= c 57))
-        (if (fx> acc 100000000000000000)
+        (if (fx> acc 100000000)
           -1
           (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
         -1))))
@@ -316,7 +316,7 @@
     t))
 
 ;; CLI entry point: map Alien-S blob, run all 9 parity groups + seeded fuzz, and exit 0/1/2.
-(def main () -> i64 (!fs-ro !io !ffi)
+(def main () -> i64 (!fs-ro !io !ffi !try)
   (let* ((args (cdr (sys-argv)))
          (argc (len args)))
     (if (and (not (fx= argc 2)) (not (fx= argc 3)))
