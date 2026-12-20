@@ -17,13 +17,13 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/tsdb/results.json`, CPU 136 / 128-135, 9 Rounds x 5 Reps, `clang 21.1.0` ASan+UBSan+LSan CLEAN)
+## Latest Verified Results (`bench/tsdb/results.json`, CPU 148 / 148-155, 9 Rounds x 5 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, `clang 21.1.0` ASan+UBSan+LSan CLEAN)
 
-All 19 arms have `med/min <= 1.035` (max Alien `1.035`):
+All 18 single-core arms have `med/min <= 1.096` (max Alien 1c `1.010`; 8-core `alien-par` `1.275` disclosed), `1.17x` (`1.168x`) equal-suite geomean vs best native:
 
-- **`query`:** Alien 8-core (`alien-par`) **`2.50 ms` (`#1` overall, `2.31x` faster than C 1-core `5.77 ms`)**; Alien 1-core **`11.17 ms`** (down from 13.06 ms; beats Node `33.81 ms` and Python `871.69 ms`; Active WIP vs C `5.77 ms`, Rust `6.97 ms`, Go `9.72 ms`).
-- **`decompress`:** Alien **`10.81 ms`** (`1,480 MB/s`, down from `11.68 ms`; beats Go `12.00 ms`, Node `45.78 ms`, Python `942.21 ms`; Active WIP vs C `9.57 ms` and Rust `10.04 ms`).
-- **`compress`:** Alien **`7.58 ms`** (`2,112 MB/s`, 42 MiB RSS, down `-18.3%` from `9.28 ms`; beats Go `10.20 ms`, Node `51.02 ms`, Python `468.63 ms`; Active WIP vs C `5.21 ms` and Rust `7.31 ms`).
+- **`decompress` (`#1` overall):** Alien **`8.04 ms`** (`1,990 MB/s`, 56 MiB RSS; **`1.16x`** faster than C `9.34 ms`, **`1.24x`** Rust `10.00 ms`, **`1.50x`** Go `12.06 ms`, **`5.68x`** Node `45.65 ms`, **`117.22x`** Python `942.58 ms`).
+- **`query`:** Alien 8-core (`alien-par`) **`2.89 ms` (`#1` overall, `2.00x` faster than C 1-core `5.78 ms`, `2.40x` Rust `6.95 ms`, `3.33x` Go `9.62 ms`)**; Alien 1-core **`9.97 ms`** (beats Node `33.04 ms` and Python `882.84 ms`; Active WIP vs C `5.78 ms`, Rust `6.95 ms`, Go `9.62 ms`).
+- **`compress`:** Alien **`7.61 ms`** (`2,103 MB/s`, 43 MiB RSS; beats Go `10.21 ms` [`1.34x`], Node `51.08 ms`, Python `469.15 ms`; Active WIP vs C `5.23 ms` and Rust `7.47 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
