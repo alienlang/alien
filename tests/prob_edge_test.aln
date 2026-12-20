@@ -1845,6 +1845,130 @@
          (funcall div4-zero? (mc/mcmc-mh cb-mh-mid x10 mho 1 l))
          (r/ok-p (mc/mcmc-hmc wide-target x10 opt0 1 0 l)))))
 
+;; Strict in-place target aborting if ever invoked with non-finite coordinates, returning huge grad to trigger overflow.
+(def- strict-finite-ip! ((g !f64-vec) (q &f64-vec)) -> !f64-vec
+  (let ((x (f64-vec-ref q 0)))
+    (if (not (f64= (f64- x x) 0.0)) (error "in-place target called with non-finite position")
+      (f64-vec-set (f64-vec-set g 1 (f64* 1e-300 x)) 0 -1.7e308))))
+
+;; In-place target returning wrong length after initial evaluation (when q[0] != 0.0).
+(def- badlen-mid-ip! ((g !f64-vec) (q &f64-vec)) -> !f64-vec
+  (if (f64= (f64-vec-ref q 0) 0.0) (f64-vec-set (f64-vec-set g 1 0.0) 0 0.0) (f64-vec-make 1 0.0)))
+
+;; In-place target returning NaN logp after initial evaluation (when q[0] != 0.0).
+(def- badlp-mid-ip! ((g !f64-vec) (q &f64-vec)) -> !f64-vec
+  (if (f64= (f64-vec-ref q 0) 0.0) (f64-vec-set (f64-vec-set g 1 0.0) 0 0.0) (f64-vec-set g 1 (nan))))
+
+;; In-place target for 64D / 160D / 161D boundary and GC64K zero-arena checks.
+(def- wide-ip-go! ((g !f64-vec) (q &f64-vec) (i i64) (n i64) (lp f64)) -> !f64-vec
+  (if (fx= i n) (f64-vec-set g n lp)
+    (let ((x (f64-vec-ref q i)))
+      (wide-ip-go! (f64-vec-set g i (f64- 0.0 x)) q (fx+ i 1) n (f64+ lp (f64* -0.5 (f64* x x)))))))
+
+;; Wrapper for arbitrary-dimension isotropic in-place kernel tests.
+(def- wide-ip! ((g !f64-vec) (q &f64-vec)) -> !f64-vec (wide-ip-go! g q 0 (f64-vec-len q) 0.0))
+
+;; Generated in-place kernels exercising pre-call finiteness, mid-trajectory corruption, and dim boundaries.
+(mc/def-mcmc-hmc-kernel ip-strict strict-finite-ip!)
+(mc/def-mcmc-hmc-kernel ip-badlen badlen-mid-ip!)
+(mc/def-mcmc-hmc-kernel ip-badlp badlp-mid-ip!)
+(mc/def-mcmc-hmc-kernel ip-wide wide-ip!)
+
+;; Exercises def-mcmc-hmc-kernel & par-map-with edge cases: invalid args/ids/dims, pre-call finiteness, mid-step
+;; wrong-length/NaN recovery, n=160/161 batch/direct boundary, and 64D x 1100 draws under GC64K.
+(def- hmc-inplace-edge-ok? () -> bool
+  (let* ((l (p/prob-limits)) (o0 (mc/mcmc-hmc-options 0 8 0.5 3 nil)) (ow (mc/mcmc-hmc-options 4 6 0.5 3 t))
+         ((x1 f64-vec) (f64-vec-make 1 0.0)) ((x2 f64-vec) (f64-vec-make 2 0.0)) ((xnan f64-vec) (f64-vec-make 1 (nan)))
+         (acc-only (lambda ((c mc/McmcChain)) -> i64 (mc/mcmcchain-accepted c)))
+         (ok-div (lambda ((res (r/Result mc/McmcChain str)) (want i64)) -> bool
+                   (match res ((r/Ok c) (and (fx= (mc/mcmcchain-accepted c) 0) (fx= (mc/mcmcchain-divergent c) want))) (_ nil)))))
+    (and (r/err-p (ip-wide (f64-vec-make 0 0.0) o0 1 0 l)) (r/err-p (ip-wide x1 o0 1 -1 l))
+         (r/err-p (ip-wide x1 o0 1 33554432 l)) (r/err-p (ip-wide xnan o0 1 0 l))
+         (r/err-p (ip-badlen (f64-vec-make 1 1.0) o0 1 0 l)) (r/err-p (ip-badlp (f64-vec-make 1 1.0) o0 1 0 l))
+         (r/err-p (mc/mcmc-hmc-par-map-with ip-wide acc-only (vec x1 x2) o0 1 l))
+         (r/err-p (mc/mcmc-hmc-par-map-with ip-wide acc-only (vec x1 x1 xnan x1) o0 1 l))
+         (r/err-p (mc/mcmc-hmc-par-map wide-target acc-only (vec x1 xnan) o0 1 l))
+         (funcall ok-div (ip-strict x1 o0 11 0 l) 8) (funcall ok-div (ip-strict x1 ow 11 0 l) 6)
+         (funcall ok-div (ip-badlen x1 o0 13 0 l) 8) (funcall ok-div (ip-badlen x1 ow 13 0 l) 6)
+         (funcall ok-div (ip-badlp x1 o0 17 0 l) 8) (funcall ok-div (ip-badlp x1 ow 17 0 l) 6)
+         (match (ip-wide (f64-vec-make 160 0.05) (mc/mcmc-hmc-options 2 3 0.1 2 nil) 21 0 l)
+           ((r/Ok c) (fx= (f64-vec-len (mc/mcmcchain-draws c)) 480)) (_ nil))
+         (match (ip-wide (f64-vec-make 161 0.05) (mc/mcmc-hmc-options 2 3 0.1 2 nil) 23 0 l)
+           ((r/Ok c) (fx= (f64-vec-len (mc/mcmcchain-draws c)) 483)) (_ nil))
+         (match (ip-wide (f64-vec-make 64 0.1) (mc/mcmc-hmc-options 0 1100 0.2 2 nil) 5 0 l)
+           ((r/Ok c) (and (fx= (f64-vec-len (mc/mcmcchain-draws c)) 70400) (fx> (mc/mcmcchain-accepted c) 500))) (_ nil)))))
+
+;; Exercises bn-query-batch / bn-query-batch-sparse edge cases: empty/mismatch, forged graphs, sparse OOB & dup vars,
+;; mid-batch subnormal fallback + workspace reuse, tight-slab compaction in batch, wide nb>=4 / b>=3 hub, and barren nodes.
+(def- bn-batch-and-vfmask-edge-ok? () -> bool
+  (let* ((l (p/prob-limits)) (p2 (f64-vec-from-list '(0.4 0.6))) (p4 (f64-vec-from-list '(0.2 0.8 0.7 0.3)))
+         (p32 (f64-vec-make 32 0.5))
+         (dag12 (mk-compact-dag12! 0 (vec-make 12 (b/bn-node 2 nil p2))))
+         (hub (vec (b/bn-node 2 nil p2) (b/bn-node 2 '(0) p4) (b/bn-node 2 '(0) p4)
+                (b/bn-node 2 '(0) p4) (b/bn-node 2 '(0) p4) (b/bn-node 2 '(0 1 2 3) p32)
+                (b/bn-node 2 '(5) p4) (b/bn-node 2 '(6) p4))))
+    (and (match (b/bn-build hub l)
+           ((r/Err _) nil)
+           ((r/Ok gh)
+            (let* ((ev-bad (vec '((-1 . 0)))) (ev-oob (vec '((8 . 0)))) (ev-val (vec '((0 . 2))))
+                   (ev-dup (vec '((0 . 0) (0 . 0)))) (ev-dup2 (vec '((0 . 0) (0 . 1))))
+                   ((v-empty (vec (list i64))) (vec)) ((d-empty (vec i32-vec)) (vec))
+                   ((s-empty (vec (list (pair i64 i64)))) (vec))
+                   (fg (forge-put gh 6 nil))
+                   (vs (vec '(0) '(5) '(1 2 3) '(0)))
+                   (ss (vec '((6 . 1)) '((1 . 0) (2 . 1)) '((5 . 1)) nil))
+                   (ds (vec (i32-vec-set (i32-vec-make 8 -1) 6 1)
+                            (i32-vec-set (i32-vec-set (i32-vec-make 8 -1) 1 0) 2 1)
+                            (i32-vec-set (i32-vec-make 8 -1) 5 1) (i32-vec-make 8 -1))))
+              (and (match (b/bn-query-batch gh v-empty d-empty) ((r/Ok r) (fx= (len r) 0)) (_ nil))
+                   (match (b/bn-query-batch-sparse gh v-empty s-empty) ((r/Ok r) (fx= (len r) 0)) (_ nil))
+                   (r/err-p (b/bn-query-batch gh (vec '(0)) d-empty)) (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) s-empty))
+                   (r/err-p (b/bn-query-batch fg vs ds)) (r/err-p (b/bn-query-batch-sparse fg vs ss))
+                   (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) ev-bad)) (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) ev-oob))
+                   (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) ev-val)) (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) ev-dup))
+                   (r/err-p (b/bn-query-batch-sparse gh (vec '(0)) ev-dup2))
+                   (match (b/bn-query-batch-sparse gh vs ss)
+                     ((r/Err _) nil)
+                     ((r/Ok rs)
+                      (match (b/bn-query gh '(1 2 3) (at ds 2))
+                        ((r/Err _) nil)
+                        ((r/Ok w2)
+                         (let ((d (f64- (b/bndistribution-log-mass (at rs 2)) (b/bndistribution-log-mass w2))))
+                           (and (f64> d -1e-12) (f64< d 1e-12)))))))))))
+         ;; Subnormal log-space batch + tight-work linear-safe mid-batch fallback & recovery
+         (match (underflow-net 1e-163 1e-225)
+           ((r/Err _) nil)
+           ((r/Ok gu)
+            (match (b/bn-query-batch-sparse gu (vec '(0) '(0) '(0)) (vec nil '((2 . 1) (3 . 1)) '((2 . 0))))
+              ((r/Err _) nil)
+              ((r/Ok ru)
+               (let ((e (f64- (f64-vec-ref (b/bndistribution-probabilities (at ru 1)) 0) 0.5))
+                     (p0 (f64-vec-ref (b/bndistribution-probabilities (at ru 0)) 0)))
+                 (and (f64> e -1e-12) (f64< e 1e-12) (f64> p0 0.499999999999) (f64< p0 0.500000000001)))))))
+         (match (b/bn-build (vec (b/bn-node 2 nil (f64-vec-from-list '(0.639 0.361)))
+                                 (b/bn-node 2 '(0) (f64-vec-from-list '(0.082 0.918 0.582 0.418)))
+                                 (b/bn-node 2 '(0) (f64-vec-from-list '(0.293 0.707 0.23 0.77))))
+                  (p/make-ProbLimits 33554432 1048576 139))
+           ((r/Err _) nil)
+           ((r/Ok gw)
+            (r/ok-p (b/bn-query-batch-sparse gw (vec '(1) '(0) '(2)) (vec nil '((1 . 1)) '((0 . 0)))))))
+         ;; Tight-slab compaction across multiple queries in one batch (max-cells = 164)
+         (match (b/bn-build dag12 (p/make-ProbLimits 164 164 10000000))
+           ((r/Err _) nil)
+           ((r/Ok g164)
+            (match (b/bn-query-batch-sparse g164 (vec '(11) '(0 11) '(11)) (vec '((0 . 1)) '((5 . 0)) '((0 . 1))))
+              ((r/Err _) nil)
+              ((r/Ok r164)
+               (let ((d0 (f64- (f64-vec-ref (b/bndistribution-probabilities (at r164 2)) 0) 0.5480524423270294)))
+                 (and (f64> d0 -1e-12) (f64< d0 1e-12)))))))
+         ;; Non-binary sparse evidence domain & dup checks
+         (match (build-3-nonbin)
+           ((r/Err _) nil)
+           ((r/Ok gn)
+            (and (r/err-p (b/bn-query-batch-sparse gn (vec '(0)) (vec '((0 . 3)))))
+                 (r/err-p (b/bn-query-batch-sparse gn (vec '(0)) (vec '((0 . 0) (0 . 1)))))
+                 (r/ok-p (b/bn-query-batch-sparse gn (vec '(0) '(1)) (vec '((2 . 0)) nil)))))))))
+
 ;; Runs every invalid trial under a pure compilation; any raise fails the enclosing process.
 (def main () -> str
   (let ((review (main-review)))
@@ -1864,6 +1988,8 @@
       ((not (hmc-fused-boundaries-ok?)) "hmc fused leapfrog boundary regression")
       ((not (hmc-ptw-rem-and-256d-ok?)) "hmc PTW remainder and 256-D GC64K regression")
       ((not (hmc-8x-rem-and-par-ok?)) "hmc 8x remainder and serial==par regression")
+      ((not (hmc-inplace-edge-ok?)) "hmc in-place / par-map edge regression")
+      ((not (bn-batch-and-vfmask-edge-ok?)) "bn batch / sparse / var-fmask edge regression")
       ((not (forged-bn-graph-ok?)) "forged BnGraph regression")
       ((not (forged-prob-limits-ok?)) "forged ProbLimits regression")
       ((not (forged-hmm-lattice-ok?)) "forged HmmInput regression")
