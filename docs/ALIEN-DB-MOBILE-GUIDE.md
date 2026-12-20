@@ -141,7 +141,7 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
 - **`full`** (ABI level `3`; `1,018.8 KiB` raw / **`395.4 KiB` `gzip -9`** on `wasm32 -O1`; **`656.4 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `search`, plus the local HNSW vector index sidecar ([`db_mobile.vector`](../lib/db_mobile/vector.aln)), persistent `ADMH v1` HNSW snapshots ([`db_mobile.vector_seg`](../lib/db_mobile/vector_seg.aln)), and Reciprocal Rank Fusion (RRF) hybrid search.
 - **`seal` add-on (`ADME v1`)**:
-  - Opt-in authenticated encryption wired end-to-end across C11 (`adm_db_{create,open,sync_step,sync_pass}_sealed`, `adm_db_sync_{seal,open}`), Swift (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), Kotlin/JNI (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), and Web ESM (`seal: { dbId, dekAtRest, dekSync? }` lazy-loading `profile_seal.wasm` with `0 B` overhead on unsealed profiles). Authenticates and encrypts manifests (with `minGeneration` rollback defense and returned authenticated `manifestGeneration`), log headers/frames, `ADMS` segments, and direction-bound `ADMC` sync envelopes (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm,profile_seal,profile_seal_native}.aln`), verified against Level-A AIR-L and Level-B post-RA MIR constant-time taint checks (`6/6` passing). Build native libraries with seal linked using `--with-seal` on `build_xcframework.sh` / `build_android_so.sh`.
+  - Opt-in authenticated encryption wired end-to-end across C11 (`adm_db_{create,open,sync_step,sync_pass}_sealed`, `adm_db_sync_{seal,open}`), Swift (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), Kotlin/JNI (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), and Web ESM (`seal: { dbId, dekAtRest, dekSync? }` lazy-loading `profile_seal.wasm` with `0 B` overhead on unsealed profiles). Authenticates and encrypts manifests (with `minGeneration` rollback defense and returned authenticated `manifestGeneration`), log headers/frames, `ADMS` segments, and direction-bound `ADMC` sync envelopes (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm,profile_seal,profile_seal_native}.aln`), verified against Level-A AIR-L and Level-B post-RA MIR constant-time taint checks (`6/6` passing). Build native libraries with seal linked using `--with-seal` on `build_xcframework.aln` / `build_android_so.aln`.
 
 Reproduce exact per-module size attribution at any time with:
 
@@ -170,7 +170,7 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 55 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 56 modules, --caps none)      |
 |  - engine, recover, log, segment, verified_view, row_seg_view     |
 |  - query, live, validate, admit, registers, sync{,_tree,_codec,_persist} |
 |  - search, search_{norm,attach,seg,util,view}, vector{,_seg,_seg_view} |
@@ -182,7 +182,7 @@ Reproduce exact per-module size attribution at any time with:
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 55 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+1. **Zero-ambient-I/O pure engine**: All 56 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal below the trusted OS app container on POSIX, exclusive Web Locks + OPFS sync handles on the Web, and full storage-command pumps (`write`, `flush`, `maintainCheckpoint`, `syncStep`) with uniform raw-exec safety guards across C11, Swift, Kotlin, and Web.
 3. **R2 `ext-bytes` POSIX `mmap` zero-copy `RowSegView` (`ADRS v2`) and paired `SearchSegView` (`ADMF`/`ADMD`)**: Reopened row checkpoints and search segments read directly out of POSIX `mmap(PROT_READ | MAP_PRIVATE)` segments (`ext-bytes`, zero retained FDs, versioned `ExtBytesRegistry`, Lean 4 safety proofs, and in-place 3-way `ADMS v1` CRC32C verification + P5 bounds checks), keeping dirty anonymous heap RAM constant at **`928 KiB` (`0.91 MiB`)** across both 10k and 100k row reopens (**23.8x lower** than `22.1 MiB` heap-backed reopen) while reopening 100k rows in **`8.79 ms`** (**9.1x faster** than `80.13 ms` heap-backed reopen).
 4. **Per-thread GC-rooted R1 library handles**: Native profiles expose direct `adm_{open,step,read,close}_r1` handles over the compiler's per-thread 62-slot GC-rooted handle table (`ffi-handle-*`) alongside the serve-loop ABI, with busy-state reentrancy rejection, allocation-free unwind trap poisoning, `alien_lib_thread_detach` busy guards, and global atomic generation isolation.
@@ -238,7 +238,7 @@ Package root: [`ext/db_mobile/Package.swift`](../ext/db_mobile/Package.swift) (t
 Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 POSIX core, Objective-C Apple hooks, and compiled `profile_*_native.o` engine) on macOS:
 
 ```bash
-./ext/db_mobile/ios/build_xcframework.sh --profile search
+./ext/db_mobile/ios/build_xcframework.aln --profile search
 ```
 
 Consume from Swift via the dedicated-pthread actor `AlienDB`:
@@ -259,7 +259,7 @@ Storage lives strictly inside the app's private container at `Library/Applicatio
 Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 35 compliant) `libaliendb_mobile.so` with Android NDK:
 
 ```bash
-./ext/db_mobile/android/build_android_so.sh --profile search --api 26
+./ext/db_mobile/android/build_android_so.aln --profile search --api 26
 ```
 
 Consume from Kotlin coroutines via `com.alien.dbmobile.AlienDB`:

@@ -1264,6 +1264,15 @@
                       1)))
            (cons (+ c1 (+ l1 q1)) (= (+ c1 (+ l1 q1)) 0))))))))
 
+;; Resolve the Alien --target triple for the current host OS and architecture.
+(def- dbm-host-alien-target () -> str !exec
+  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal os-name "Darwin") "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
 ;; Wave 23D Studio v10 gate: runs Native C11 POSIX shell smoke + touch.bridge.db.v1 (UBSan-trap)
 ;; whenever clang is present, and Web OPFS SDK CRC32C/ADMF cross-language wire parity + JS ADMQ/ADMR
 ;; codec tests whenever node is present (independently skippable per optional tool).
@@ -1273,25 +1282,33 @@
          (_ (sh/mkdir-p db-root))
          (bin (cat db-dir "/studio_db_v10_parity"))
          (out-txt (cat db-dir "/native_crc.txt"))
+         (hc-obj (cat db-dir "/host_codec_native.o"))
          (nat-rc
            (if (null clang)
              (progn (print "[SKIP] AlienPic Studio v10 db_mobile native C11 shell smoke: clang not found") 0)
-             (let* ((c1 (run "Compile AlienPic Studio v10 db_mobile Native C11 shell smoke (UBSan-trap)"
-                          (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                                "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
-                                "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
-                                "examples/alienpic/studio/studio_db_v10_parity.c"
-                                "ext/db_mobile/core/adm_core.c"
-                                "ext/db_mobile/core/adm_store_posix.c"
-                                "ext/db_mobile/core/adm_crc32c.c"
-                                "-o" bin)))
+             (let* ((c0 (run "Compile db_mobile pure-Alien host_codec_native.o"
+                          (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
+                                "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" "lib"
+                                "--file" "lib/db_mobile/host_codec_native.aln" "--out-obj" hc-obj)))
+                    (c1 (if (= c0 0)
+                          (run "Compile AlienPic Studio v10 db_mobile Native C11 shell smoke (UBSan-trap)"
+                            (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                  "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
+                                  "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
+                                  "examples/alienpic/studio/studio_db_v10_parity.c"
+                                  "ext/db_mobile/core/adm_crc32c_simd.c"
+                                  "ext/db_mobile/core/adm_core.c"
+                                  "ext/db_mobile/core/adm_store_posix.c"
+                                  hc-obj
+                                  "-o" bin))
+                          1))
                     (r1 (if (= c1 0)
                           (let ((rr (sh/exec-cmd (list bin db-root) "")))
                             (if (= (at rr 0) 0)
                               (progn (sh/write-atomic out-txt (at rr 1) 420) 0)
                               (progn (print-err (cat "[FAIL] studio_db_v10_parity rc=" (str (at rr 0)) ": " (at rr 2))) 1)))
                           1)))
-               (+ c1 r1))))
+               (+ c0 (+ c1 r1)))))
          (node-rc
            (cond
              ((null node)

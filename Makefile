@@ -1070,7 +1070,7 @@ DB_MOBILE_JOBS_GUARD = $(if $(filter-out 1,$(words $(DB_MOBILE_TEST_JOBS)))$(fil
 ifneq ($(filter check test-db-mobile,$(MAKECMDGOALS)),)
 $(DB_MOBILE_JOBS_GUARD)
 endif
-test-db-mobile: build/alien-compiler build/alien build/alien-run
+test-db-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	$(DB_MOBILE_JOBS_GUARD)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
 

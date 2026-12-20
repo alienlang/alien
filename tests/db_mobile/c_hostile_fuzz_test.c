@@ -1,7 +1,7 @@
 /*
  * AlienDB Mobile C11 Core: Hostile-Input & Storage Parser Fuzz Harness.
  *
- * Exercises `adm_crc32c.c` and `adm_store_posix.c` over 4,000+ structured and random
+ * Exercises `lib/db_mobile/host_codec_native.aln`, `adm_crc32c_simd.c`, and `adm_store_posix.c` over 4,000+ structured and random
  * hostile mutations (CRC32C HW-vs-SW parity across alignments/chunks, ADMN 64 KiB
  * manifest slots including oversized 65537 B files, ADMK/ADMT/ADMD/ADMF markers,
  * path-traversal name validators, mountinfo parsers, and live POSIX edition classify

@@ -18,12 +18,13 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Build profile_core_native.o and profile_seal_native.o (--lib-prefix adm_seal_) and run C11 sealed E2E suite.
+;; Build profile_full_native.o, profile_seal_native.o, and host_codec_native.o and run C11 sealed E2E suite.
 (def- run-native-seal-e2e ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (core-obj (sh/path-join wd "profile_core_native.o"))
          (seal-obj (sh/path-join wd "profile_seal_native.o"))
+         (hc-obj (sh/path-join wd "host_codec_native.o"))
          (exe (sh/path-join wd "c_core_seal_e2e"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir
@@ -34,14 +35,20 @@
                                    "--lib" "--lib-prefix" "adm_seal_" "--lib-dir" lib-dir
                                    "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
                                    "--out-obj" seal-obj) "")
-                rc1)))
-    (if (not (fx= (at rc2 0) 0))
-      (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at rc2 2))) 1)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                rc1))
+         (rc3 (if (fx= (at rc2 0) 0)
+                (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2"
+                                   "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
+                                   "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                   "--out-obj" hc-obj) "")
+                rc2)))
+    (if (not (fx= (at rc3 0) 0))
+      (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at rc3 2))) 1)
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                          (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
-                         core-obj seal-obj))
+                         core-obj seal-obj hc-obj))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -55,10 +62,10 @@
               (progn
                 (print (s/rstrip-nl (at rr 1)))
                 (let* ((wb-exe (sh/path-join wd "c_core_seal_whitebox_test"))
-                       (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                       (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                       (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                       (sh/path-join root "tests/db_mobile/c_core_seal_whitebox_test.c")
-                                      core-obj seal-obj))
+                                      core-obj seal-obj hc-obj))
                        (wb-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                              "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                                              (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -170,6 +177,7 @@
              (lib-dir (sh/path-join root "lib"))
              (seal-wasm (sh/path-join wd "profile_seal.wasm"))
              (seal-obj (sh/path-join wd "profile_seal_native.o"))
+             (hc-obj (sh/path-join wd "host_codec_native.o"))
              (c-file (sh/path-join wd "interop.c"))
              (js-file (sh/path-join wd "interop.mjs"))
              (exe (sh/path-join wd "interop_nat"))
@@ -189,8 +197,8 @@
             (write-file js-file (interop-js-src root))
             (let ((crc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
                                           (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                          c-file (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
-                                          seal-obj "-pthread" "-lm" "-o" exe) "")))
+                                          (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
+                                          c-file hc-obj seal-obj "-pthread" "-lm" "-o" exe) "")))
               (if (not (fx= (at crc 0) 0))
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop C link: " (at crc 2))) 1)
                 (let* ((r1 (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) ""))
