@@ -406,7 +406,8 @@
 ;;;         CDATA U+0000, frameset-ok after head, template-contents forms, and the round-74 checks against same-size twins:
 ;;;         Noah's Ark hash collisions and long single attributes, a failed view allocation, CDATA and column-group loops
 ;;;         after an error, NUL runs without new strings, linear NUL-heavy text runs; the round-76 checks: linear
-;;;         DOCTYPE identifier NUL repair and no column-group scan after an error; all modes and AArch64), and the
+;;;         DOCTYPE identifier NUL repair and no column-group scan after an error; open-tag refcount invariants,
+;;;         fast-path bailout isolation, heading scope parity, custom bucket bounds, and non-open end-tag scaling; all modes and AArch64), and the
 ;;;         bench/html5 C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 
 ;;;   jsonschema jsonschema (Draft 2020-12 / Draft-07 validator), jsonpatch (RFC 6901 / 6902 / 7396) and
@@ -7126,7 +7127,7 @@
       (run-modes repo-dir alien "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
         "tests/html5_regress_test.aln" (list "--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "html5_regress" "tests/html5_regress_test.aln" "try")
-      (run-modes repo-dir alien "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops and R76 DOCTYPE scans --strict-types --caps io,try"
+      (run-modes repo-dir alien "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
         "tests/html5_r72_regress_test.aln" (list "--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "html5_r72_regress" "tests/html5_r72_regress_test.aln" "io,try")
       (run-html5-fuzz60k repo-dir alien 'o2)
