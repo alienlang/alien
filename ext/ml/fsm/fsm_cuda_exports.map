@@ -1,0 +1,9 @@
+{
+  global:
+    alien_fsm_cuda_apply_mask_fp32;
+    alien_fsm_cuda_apply_mask_fp16;
+    alien_fsm_cuda_apply_mask_bf16;
+    alien_fsm_cuda_argmax_fp16;
+  local:
+    *;
+};

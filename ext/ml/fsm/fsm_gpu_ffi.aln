@@ -1,0 +1,371 @@
+;;; ext/ml/fsm/fsm_gpu_ffi.aln -- Pure-Alien CUDA Driver, cuBLAS, and FSM-CUDA FFI helpers.
+;;;
+;;; Provides zero-CUDA-header bindings to libcuda.so.1, libcublas.so, libalien_fsm_cuda.so, and
+;;; POSIX CLOCK_MONOTONIC for ext/ml/fsm/bench_gpu_a100.aln.
+
+(module fsm_gpu_ffi
+  (export chk!
+          now-ns
+          cu-init-ctx
+          cu-dev-name
+          cu-dev-attr
+          cu-dev-mem-gib
+          cu-alloc
+          cu-free
+          cu-alloc-host
+          cu-free-host
+          cu-htod
+          cu-dtoh
+          cu-htod-async
+          cu-dtoh-async
+          cu-memset
+          cu-sync
+          cu-stream-new
+          cu-stream-del
+          cu-stream-sync
+          cu-stream-wait
+          cu-event-new
+          cu-event-del
+          cu-event-rec
+          cu-event-sync
+          cu-event-ms
+          cu-graph-begin
+          cu-graph-end
+          cu-graph-inst
+          cu-graph-launch
+          cu-graph-exec-del
+          cu-graph-del
+          fsm-mask-fp32
+          fsm-mask-fp16
+          fsm-mask-bf16
+          fsm-argmax-fp16
+          cublas-new
+          cublas-del
+          cublas-set-stream
+          cublas-gemm-fp16
+          alloc-aligned64
+          free-aligned64
+          fsm-vocab-size
+          fsm-vocab-init
+          fsm-compile-json
+          fsm-matcher-size
+          fsm-matcher-init
+          fsm-matcher-reset
+          fsm-fill-mask64
+          fsm-accept-tok)
+
+  (extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c c-cu-dev-get "cuDeviceGet" ((pdev c-ptr) (ord i32)) -> i32)
+  (extern-c c-cu-dev-name "cuDeviceGetName" ((buf c-ptr) (len i32) (dev i32)) -> i32)
+  (extern-c c-cu-dev-attr "cuDeviceGetAttribute" ((pi c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c c-cu-dev-mem "cuDeviceTotalMem_v2" ((bytes c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-prim-ret "cuDevicePrimaryCtxRetain" ((pctx c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+  (extern-c c-cu-ctx-sync "cuCtxSynchronize" () -> i32)
+  (extern-c c-cu-alloc "cuMemAlloc_v2" ((pptr c-ptr) (bytes u64)) -> i32)
+  (extern-c c-cu-free "cuMemFree_v2" ((dptr u64)) -> i32)
+  (extern-c c-cu-alloc-h "cuMemAllocHost_v2" ((pp c-ptr) (bytes u64)) -> i32)
+  (extern-c c-cu-free-h "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c c-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (bytes u64)) -> i32)
+  (extern-c c-cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (bytes u64)) -> i32)
+  (extern-c c-cu-htod-a "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (bytes u64) (st c-ptr)) -> i32)
+  (extern-c c-cu-dtoh-a "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (bytes u64) (st c-ptr)) -> i32)
+  (extern-c c-cu-memset "cuMemsetD8_v2" ((dst u64) (val u32) (bytes u64)) -> i32)
+  (extern-c c-cu-st-new "cuStreamCreate" ((pst c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c c-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c c-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-ev-new "cuEventCreate" ((pev c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c c-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-ms "cuEventElapsedTime" ((pms c-ptr) (e0 c-ptr) (e1 c-ptr)) -> i32)
+  (extern-c c-cu-g-beg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
+  (extern-c c-cu-g-end "cuStreamEndCapture" ((st c-ptr) (pg c-ptr)) -> i32)
+  (extern-c c-cu-g-inst "cuGraphInstantiateWithFlags" ((pge c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c c-cu-g-run "cuGraphLaunch" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c c-cu-ge-del "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+  (extern-c c-cu-g-del "cuGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c c-clock "clock_gettime" ((cid i32) (ts c-ptr)) -> i32)
+
+  (extern-c c-fsm-fp32 "alien_fsm_cuda_apply_mask_fp32"
+    ((dl c-ptr) (dm c-ptr) (b i32) (v i32) (st c-ptr)) -> i32)
+  (extern-c c-fsm-fp16 "alien_fsm_cuda_apply_mask_fp16"
+    ((dl c-ptr) (dm c-ptr) (b i32) (v i32) (st c-ptr)) -> i32)
+  (extern-c c-fsm-bf16 "alien_fsm_cuda_apply_mask_bf16"
+    ((dl c-ptr) (dm c-ptr) (b i32) (v i32) (st c-ptr)) -> i32)
+  (extern-c c-fsm-am "alien_fsm_cuda_argmax_fp16"
+    ((dl c-ptr) (v i32) (dout c-ptr) (st c-ptr)) -> i32)
+
+  (extern-c c-cb-new "cublasCreate_v2" ((ph c-ptr)) -> i32)
+  (extern-c c-cb-del "cublasDestroy_v2" ((h c-ptr)) -> i32)
+  (extern-c c-cb-st "cublasSetStream_v2" ((h c-ptr) (st c-ptr)) -> i32)
+  (extern-c c-cb-hgemm "cublasHgemm"
+    ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+     (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (beta c-ptr) (c c-ptr) (ldc i32)) -> i32)
+
+  (extern-c c-vocab-sz "alien_fsm_vocab_size_bytes" ((v i32) (tb i32)) -> i64)
+  (extern-c c-vocab-init "alien_fsm_vocab_init"
+    ((vmem c-ptr) (vcap i64) (v i32) (tb c-ptr) (tbl i32) (toff c-ptr) (eos c-ptr) (neos i32) (sp c-ptr)) -> i32)
+  (extern-c c-comp-json "alien_fsm_compile_json_schema"
+    ((vm c-ptr) (sp c-ptr) (sl i32) (fl i32) (gm c-ptr) (gc i64)) -> i64)
+  (extern-c c-matcher-sz "alien_fsm_matcher_size_bytes" ((md i32)) -> i64)
+  (extern-c c-m-init "alien_fsm_matcher_init" ((m c-ptr) (mc i64) (vm c-ptr) (gm c-ptr) (gc i64) (md i32)) -> i32)
+  (extern-c c-m-reset "alien_fsm_matcher_reset" ((m c-ptr)) -> i32)
+  (extern-c c-m-mask64 "alien_fsm_fill_bitmask" ((m c-ptr) (out c-ptr) (w i32)) -> i32)
+  (extern-c c-m-acc "alien_fsm_accept_token" ((m c-ptr) (tid i32)) -> i32)
+
+  ;; Aborts with a clear message when rc != 0.
+  (def chk! ((tag str) (rc i64)) -> i64 !io
+    (if (fx= rc 0) 0 (error (cat "FSM GPU FAIL [" tag "]: rc=" (str rc)))))
+
+  ;; Returns current CLOCK_MONOTONIC timestamp in nanoseconds.
+  (def now-ns () -> i64 (!io !ffi)
+    (let ((ts (ffi-alloc-buf 16)))
+      (chk! "clock_gettime" (c-clock 1 ts))
+      (let ((sec (ffi-read-i64 ts 0))
+            (nsec (ffi-read-i64 ts 8)))
+        (ffi-free-buf ts 16)
+        (fx+ (fx* sec 1000000000) nsec))))
+
+  ;; Initializes CUDA Driver API and binds primary context for device 0, returning device ordinal.
+  (def cu-init-ctx () -> i64 (!io !ffi)
+    (chk! "cuInit" (c-cu-init 0))
+    (let ((p (ffi-alloc-buf 16)))
+      (chk! "cuDeviceGet" (c-cu-dev-get p 0))
+      (let ((dev (ffi-read-i32 p 0)))
+        (chk! "cuDevicePrimaryCtxRetain" (c-cu-prim-ret (+ p 8) dev))
+        (chk! "cuCtxSetCurrent" (c-cu-ctx-set (ffi-read-u64 p 8)))
+        (ffi-free-buf p 16)
+        dev)))
+
+  ;; Queries ASCII device name string for device ordinal dev.
+  (def cu-dev-name ((dev i64)) -> str (!io !ffi)
+    (let ((buf (ffi-alloc-buf 128)))
+      (ffi-zeroize! buf 128)
+      (chk! "cuDeviceGetName" (c-cu-dev-name buf 127 dev))
+      (let ((s (or (ffi-read-cstr buf 128) "unknown")))
+        (ffi-free-buf buf 128)
+        s)))
+
+  ;; Queries integer CUDA device attribute attr for device dev.
+  (def cu-dev-attr ((dev i64) (attr i64)) -> i64 (!io !ffi)
+    (let ((p (ffi-alloc-buf 4)))
+      (chk! "cuDeviceGetAttribute" (c-cu-dev-attr p attr dev))
+      (let ((v (ffi-read-i32 p 0)))
+        (ffi-free-buf p 4)
+        v)))
+
+  ;; Queries total global memory of device dev in GiB.
+  (def cu-dev-mem-gib ((dev i64)) -> f64 (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuDeviceTotalMem" (c-cu-dev-mem p dev))
+      (let ((b (ffi-read-i64 p 0)))
+        (ffi-free-buf p 8)
+        (/ (f64 b) 1073741824.0))))
+
+  ;; Allocates bytes of device memory and returns its 64-bit device address.
+  (def cu-alloc ((bytes i64)) -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuMemAlloc" (c-cu-alloc p bytes))
+      (let ((d (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        d)))
+
+  ;; Frees a device memory pointer.
+  (def cu-free ((dptr int)) -> i64 (!io !ffi)
+    (chk! "cuMemFree" (c-cu-free dptr)))
+
+  ;; Allocates page-locked host memory and returns its raw host pointer.
+  (def cu-alloc-host ((bytes i64)) -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuMemAllocHost" (c-cu-alloc-h p bytes))
+      (let ((h (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        h)))
+
+  ;; Frees page-locked host memory.
+  (def cu-free-host ((p int)) -> i64 (!io !ffi)
+    (chk! "cuMemFreeHost" (c-cu-free-h p)))
+
+  ;; Copies bytes synchronously host -> device.
+  (def cu-htod ((dst int) (src int) (bytes i64)) -> i64 (!io !ffi)
+    (chk! "cuMemcpyHtoD" (c-cu-htod dst src bytes)))
+
+  ;; Copies bytes synchronously device -> host.
+  (def cu-dtoh ((dst int) (src int) (bytes i64)) -> i64 (!io !ffi)
+    (chk! "cuMemcpyDtoH" (c-cu-dtoh dst src bytes)))
+
+  ;; Copies bytes asynchronously host -> device on stream st.
+  (def cu-htod-async ((dst int) (src int) (bytes i64) (st int)) -> i64 (!io !ffi)
+    (chk! "cuMemcpyHtoDAsync" (c-cu-htod-a dst src bytes st)))
+
+  ;; Copies bytes asynchronously device -> host on stream st.
+  (def cu-dtoh-async ((dst int) (src int) (bytes i64) (st int)) -> i64 (!io !ffi)
+    (chk! "cuMemcpyDtoHAsync" (c-cu-dtoh-a dst src bytes st)))
+
+  ;; Sets bytes of device memory to byte value val.
+  (def cu-memset ((dst int) (val i64) (bytes i64)) -> i64 (!io !ffi)
+    (chk! "cuMemsetD8" (c-cu-memset dst val bytes)))
+
+  ;; Synchronizes the current CUDA context.
+  (def cu-sync () -> i64 (!io !ffi)
+    (chk! "cuCtxSynchronize" (c-cu-ctx-sync)))
+
+  ;; Creates a non-blocking CUDA stream.
+  (def cu-stream-new () -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuStreamCreate" (c-cu-st-new p 1))
+      (let ((st (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        st)))
+
+  ;; Destroys a CUDA stream.
+  (def cu-stream-del ((st int)) -> i64 (!io !ffi)
+    (chk! "cuStreamDestroy" (c-cu-st-del st)))
+
+  ;; Synchronizes a CUDA stream.
+  (def cu-stream-sync ((st int)) -> i64 (!io !ffi)
+    (chk! "cuStreamSynchronize" (c-cu-st-sync st)))
+
+  ;; Makes stream st wait on CUDA event ev.
+  (def cu-stream-wait ((st int) (ev int)) -> i64 (!io !ffi)
+    (chk! "cuStreamWaitEvent" (c-cu-st-wait st ev 0)))
+
+  ;; Creates a CUDA event with flags (0=timing, 2=disable timing).
+  (def cu-event-new ((flags i64)) -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuEventCreate" (c-cu-ev-new p flags))
+      (let ((ev (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        ev)))
+
+  ;; Destroys a CUDA event.
+  (def cu-event-del ((ev int)) -> i64 (!io !ffi)
+    (chk! "cuEventDestroy" (c-cu-ev-del ev)))
+
+  ;; Records event ev on stream st.
+  (def cu-event-rec ((ev int) (st int)) -> i64 (!io !ffi)
+    (chk! "cuEventRecord" (c-cu-ev-rec ev st)))
+
+  ;; Synchronizes on event ev.
+  (def cu-event-sync ((ev int)) -> i64 (!io !ffi)
+    (chk! "cuEventSynchronize" (c-cu-ev-sync ev)))
+
+  ;; Returns elapsed time in milliseconds between events e0 and e1.
+  (def cu-event-ms ((e0 int) (e1 int)) -> f64 (!io !ffi)
+    (let ((p (ffi-alloc-buf 4)))
+      (chk! "cuEventElapsedTime" (c-cu-ev-ms p e0 e1))
+      (let ((ms (ffi-read-f32 p 0)))
+        (ffi-free-buf p 4)
+        ms)))
+
+  ;; Begins global CUDA stream capture on st.
+  (def cu-graph-begin ((st int)) -> i64 (!io !ffi)
+    (chk! "cuStreamBeginCapture" (c-cu-g-beg st 0)))
+
+  ;; Ends CUDA stream capture and returns the captured CUgraph handle.
+  (def cu-graph-end ((st int)) -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuStreamEndCapture" (c-cu-g-end st p))
+      (let ((g (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        g)))
+
+  ;; Instantiates a CUgraph into a CUgraphExec handle.
+  (def cu-graph-inst ((g int)) -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cuGraphInstantiate" (c-cu-g-inst p g 0))
+      (let ((ge (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        ge)))
+
+  ;; Launches an instantiated CUgraphExec on stream st.
+  (def cu-graph-launch ((ge int) (st int)) -> i64 (!io !ffi)
+    (chk! "cuGraphLaunch" (c-cu-g-run ge st)))
+
+  ;; Destroys a CUgraphExec handle.
+  (def cu-graph-exec-del ((ge int)) -> i64 (!io !ffi)
+    (chk! "cuGraphExecDestroy" (c-cu-ge-del ge)))
+
+  ;; Destroys a CUgraph handle.
+  (def cu-graph-del ((g int)) -> i64 (!io !ffi)
+    (chk! "cuGraphDestroy" (c-cu-g-del g)))
+
+  ;; Applies AlienFSM FP32 mask on GPU and checks return status.
+  (def fsm-mask-fp32 ((dl int) (dm int) (b i64) (v i64) (st int)) -> i64 (!io !ffi)
+    (chk! "alien_fsm_cuda_apply_mask_fp32" (c-fsm-fp32 dl dm b v st)))
+
+  ;; Applies AlienFSM FP16 mask on GPU and checks return status.
+  (def fsm-mask-fp16 ((dl int) (dm int) (b i64) (v i64) (st int)) -> i64 (!io !ffi)
+    (chk! "alien_fsm_cuda_apply_mask_fp16" (c-fsm-fp16 dl dm b v st)))
+
+  ;; Applies AlienFSM BF16 mask on GPU and checks return status.
+  (def fsm-mask-bf16 ((dl int) (dm int) (b i64) (v i64) (st int)) -> i64 (!io !ffi)
+    (chk! "alien_fsm_cuda_apply_mask_bf16" (c-fsm-bf16 dl dm b v st)))
+
+  ;; Computes FP16 argmax on GPU and checks return status.
+  (def fsm-argmax-fp16 ((dl int) (v i64) (dout int) (st int)) -> i64 (!io !ffi)
+    (chk! "alien_fsm_cuda_argmax_fp16" (c-fsm-am dl v dout st)))
+
+  ;; Creates a cuBLAS handle.
+  (def cublas-new () -> int (!io !ffi)
+    (let ((p (ffi-alloc-buf 8)))
+      (chk! "cublasCreate" (c-cb-new p))
+      (let ((h (ffi-read-u64 p 0)))
+        (ffi-free-buf p 8)
+        h)))
+
+  ;; Destroys a cuBLAS handle.
+  (def cublas-del ((h int)) -> i64 (!io !ffi)
+    (chk! "cublasDestroy" (c-cb-del h)))
+
+  ;; Sets cuBLAS handle stream.
+  (def cublas-set-stream ((h int) (st int)) -> i64 (!io !ffi)
+    (chk! "cublasSetStream" (c-cb-st h st)))
+
+  ;; Executes cuBLAS FP16 GEMM (cublasHgemm, 14 args within Alien's 16-param extern-c cap;
+  ;; alpha and beta point to host FP16 1.0/0.0 scalars; used identically in both decode loops).
+  (def cublas-gemm-fp16 ((h int) (m i64) (n i64) (k i64) (alpha int) (a int) (b int) (beta int) (c int)) -> i64 (!io !ffi)
+    (chk! "cublasHgemm" (c-cb-hgemm h 0 0 m n k alpha a m b k beta c m)))
+
+  ;; Allocates a 64-byte aligned zeroed buffer returning (raw . (aligned . raw-size)).
+  (def alloc-aligned64 ((nbytes i64)) -> (pair int (pair int i64)) !ffi
+    (let* ((rsz (fx+ nbytes 64))
+           (raw (ffi-alloc-buf rsz))
+           (rem (fxand raw 63))
+           (pad (if (fx= rem 0) 0 (fx- 64 rem)))
+           (ap (ffi-ptr-add raw pad)))
+      (ffi-zeroize! ap nbytes)
+      (cons raw (cons ap rsz))))
+
+  ;; Frees a buffer allocated by alloc-aligned64.
+  (def free-aligned64 ((buf (pair int (pair int i64)))) -> i64 !ffi
+    (progn (ffi-free-buf (car buf) (cdr (cdr buf))) 0))
+
+  ;; Returns required VocabMem byte size.
+  (def fsm-vocab-size ((v i64) (tb i64)) -> i64 !ffi (c-vocab-sz v tb))
+
+  ;; Initializes VocabMem in place.
+  (def fsm-vocab-init ((vm int) (vc i64) (v i64) (tb int) (tbl i64) (to int) (eos int) (neos i64) (sp int)) -> i64 !ffi
+    (c-vocab-init vm vc v tb tbl to eos neos sp))
+
+  ;; Compiles JSON schema into GrammarMem (or queries required size when gm == 0).
+  (def fsm-compile-json ((vm int) (sp int) (sl i64) (fl i64) (gm int) (gc i64)) -> i64 !ffi
+    (c-comp-json vm sp sl fl gm gc))
+
+  ;; Returns required MatcherMem byte size.
+  (def fsm-matcher-size ((md i64)) -> i64 !ffi (c-matcher-sz md))
+
+  ;; Initializes MatcherMem in place.
+  (def fsm-matcher-init ((m int) (mc i64) (vm int) (gm int) (gc i64) (md i64)) -> i64 !ffi
+    (c-m-init m mc vm gm gc md))
+
+  ;; Resets MatcherMem to initial grammar state.
+  (def fsm-matcher-reset ((m int)) -> i64 !ffi (c-m-reset m))
+
+  ;; Fills uint64 legal-token bitmask for current matcher state.
+  (def fsm-fill-mask64 ((m int) (out int) (w i64)) -> i64 !ffi (c-m-mask64 m out w))
+
+  ;; Advances matcher state by accepting token id tid.
+  (def fsm-accept-tok ((m int) (tid i64)) -> i64 !ffi (c-m-acc m tid)))
