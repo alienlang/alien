@@ -64,18 +64,6 @@
           (or (fx< (distance (fxxor expected (metadata m n rot 0 17 t 0)) 0) 4)
               (fx< (distance (fxxor expected (metadata m n rot 1 17 t 0)) 0) 4)))))
 
-  ;; Extracts codewords in zigzag order with zero idiv (out param 0 for PWF, 6 GPRs via packed nmr = n|(ma<<9)|(rot<<12)|(inv<<14)).
-  (def- wire-loop ((out !u8-vec) (m u8-vec) (route i32-vec) (i i64) (end i64) (nmr i64) (a i64)) -> str
-    (if (fx>= i end) (bytes-from-tvec out 0 (fxshr end 3))
-      (let* ((p (i32-vec-ref route i))
-             (n (fxand nmr 511)) (ma (fxand (fxshr nmr 9) 7)) (rot (fxand (fxshr nmr 12) 3)) (inv (fxshr nmr 14))
-             (y (fxshr (fx* p inv) 26)) (x (fx- p (fx* y n)))
-             (mv (if (fx= rot 0) (u8-vec-ref m p) (module-at-inv m n inv rot p)))
-             (v (fxxor (fxshl a 1) (fxxor mv (mask/qr-mask-bit ma x y)))) (next (fx+ i 1)))
-        (if (fx= (fxand i 7) 7)
-          (wire-loop (u8-vec-set out (fxshr i 3) v) m route next end nmr 0)
-          (wire-loop out m route next end nmr v)))))
-
   ;; Gathers one complete systematic block using the encoder's shared column map (out param 0 for PWF).
   (def- gather ((out !u8-vec) (lay q/QrLayout) (s str) (b i64) (d i64) (n i64) (i i64)) -> str
     (if (fx= i n) (bytes-from-tvec out 0 n)
@@ -91,13 +79,11 @@
           ((res/Err e) (res/Err e))
           ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
 
-  ;; Separates metadata recovery from the bounded layout and codeword allocations.
+  ;; Separates metadata recovery from the bounded layout and codeword allocations (fused serpentine wire read, lean RS codec).
   (def- read-symbol ((m u8-vec) (n i64) (rot i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
-    (let* ((lay (q/qr-layout v (fxshr fmt 3))) (route (q/qr-route lay (q/qr-template v n))) (len (q/qrlayout-total lay))
-           (inv (fx+ (fx/ 67108864 n) 1))
-           (nmr (fx+ n (fx+ (fxshl (fxand fmt 7) 9) (fx+ (fxshl rot 12) (fxshl inv 14)))))
-           (s (wire-loop (u8-vec-make len 0) m route 0 (fxshl len 3) nmr 0)))
-      (match (rs/rs-default-codec (q/qrlayout-ecc lay))
+    (let* ((lay (q/qr-layout v (fxshr fmt 3)))
+           (s (mask/qr-read-wire (q/qr-template v n) m n (fxand fmt 7) rot (q/qrlayout-total lay))))
+      (match (rs/rs-qr-codec (q/qrlayout-ecc lay) (q/qrlayout-blocks lay))
         ((res/Err e) (res/Err e))
         ((res/Ok codec)
          (match (blocks lay codec s 0 (strbuf-new (q/qrlayout-data lay)) (i64-vec-make 0 0))
@@ -130,9 +116,16 @@
            ((res/Ok value) (res/Ok value))
            ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
 
-  ;; Validates all caller-owned module bytes before applying arithmetic to them.
+  ;; Validates all caller-owned module bytes (4-byte unrolled OR check) before applying arithmetic to them.
   (def- binary? ((m u8-vec) (p i64)) -> bool
-    (or (fx= p (len m)) (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1)))))
+    (let ((n (len m)))
+      (cond
+        ((fx<= (fx+ p 4) n)
+         (let ((u (fxor (fxor (u8-vec-ref m p) (u8-vec-ref m (fx+ p 1)))
+                        (fxor (u8-vec-ref m (fx+ p 2)) (u8-vec-ref m (fx+ p 3))))))
+           (and (fx<= u 1) (binary? m (fx+ p 4)))))
+        ((fx= p n) t)
+        (t (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1)))))))
 
   ;; Decodes exact payload bytes from one of four rotations of a bounded square binary matrix.
   (def qr-decode-matrix-opts ((n int) (m u8-vec) (lim q/QrLimits)) -> (res/Result str str)
