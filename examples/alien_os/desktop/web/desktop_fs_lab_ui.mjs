@@ -1,6 +1,5 @@
 // examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs -- Interactive AlienFS Lab Drawer
-// (Tab 1: CoW Snapshots & Rollback; Tab 2: Live Security Inspector & Revocation;
-// Tab 3: Live 2-Node AOSYNC1 Authenticated Merkle Sync over lazy alien_fs_sync.wasm).
+// (Tab 1: CoW Snapshots & Rollback; Tab 2: Live Security Inspector & Revocation; Tab 3: 2-Node AOSYNC1 Sync).
 
 import { domEl, bytesToHex } from './desktop_core.mjs';
 import { SYNC_ATTACK_KINDS } from './desktop_fs_sync_bridge.mjs';
@@ -15,108 +14,71 @@ export function mountFsLabPanel(panel, shim, fsSync, opts = {}) {
   const nowPerf = () => (typeof performance?.now === 'function' ? performance.now() : Date.now());
   const confirmDelayMs = (Number.isSafeInteger(opts.confirmDelayMs) && opts.confirmDelayMs >= 0) ? opts.confirmDelayMs : CONFIRM_DELAY_MS;
   const confirmTtlMs = (Number.isSafeInteger(opts.confirmTtlMs) && opts.confirmTtlMs >= 50) ? opts.confirmTtlMs : CONFIRM_TTL_MS;
-  let activeTab = 'snapshots', selSpaceId = 2, snapCounter = 1, uiGen = 1;
-  let inFlight = false, armingInFlight = false, activeArm = null, armDelayTimer = null, armExpireTimer = null;
-  let statusMsg = '', statusKind = 'info', syncAttackResults = [], syncBanner = '', syncState = null;
-  let draftLabel = '', draftText = 'CoW snapshot test note', draftSnapName = '';
+  let activeTab = 'snapshots', selSpaceId = 2, snapCounter = 1, uiGen = 1, inFlight = false, armingInFlight = false;
+  let activeArm = null, armDelayTimer = null, armExpireTimer = null, statusMsg = '', statusKind = 'info';
+  let syncAttackResults = [], syncBanner = '', syncState = null, draftLabel = '', draftText = 'CoW snapshot test note', draftSnapName = '';
   const probeVerdicts = new Map();
 
   const isSessionLive = () => Boolean(shim?.kernel && !shim.locked && !shim.framedRo && !shim.halted);
   const getFsStatus = () => { try { return shim.kernel.execHostCtrl({ op: 'host_fs_status' }); } catch (_) { return null; } };
-  const disarmConfirm = () => {
-    if (armDelayTimer !== null) { clearTimeout(armDelayTimer); armDelayTimer = null; }
-    if (armExpireTimer !== null) { clearTimeout(armExpireTimer); armExpireTimer = null; }
-    activeArm = null; armingInFlight = false;
-  };
+  const disarmConfirm = () => { if (armDelayTimer !== null) { clearTimeout(armDelayTimer); armDelayTimer = null; } if (armExpireTimer !== null) { clearTimeout(armExpireTimer); armExpireTimer = null; } activeArm = null; armingInFlight = false; };
   const setStatus = (msg, kind = 'info') => { statusMsg = String(msg || ''); statusKind = kind; };
-  const mkBtn = (cls, text, onClick, disabled = false, extra = null) => h('button', {
-    cls, text, type: 'button', disabled: Boolean(disabled), ...extra,
-    on: { click: (ev) => { if (ev.isTrusted !== true) { if (shim?.input) shim.input.droppedUntrusted++; return; } if (!isSessionLive()) { cleanup(); return; } onClick(ev); } },
-  });
+  const mkBtn = (cls, text, onClick, disabled = false, extra = null) => h('button', { cls, text, type: 'button', disabled: Boolean(disabled), ...extra, on: { click: (ev) => { if (ev.isTrusted !== true) { if (shim?.input) shim.input.droppedUntrusted++; return; } if (!isSessionLive()) { cleanup(); return; } onClick(ev); } } });
   const mkInp = (ph, val, aria, onInput) => h('input', { cls: 'fslab-input', type: 'text', placeholder: ph, value: val, 'aria-label': aria, on: { input: (ev) => onInput(ev.target.value) } });
   const inspectLive = () => (!isSessionLive() || shim.fsMode !== 'live') ? null : shim._afs('shim:inspector', 'afs_inspect_caps', { cap_offset: 0, cap_limit: 64, snap_offset: 0, snap_limit: 16 });
   const queryLive = (spaceId) => (!isSessionLive() || shim.fsMode !== 'live') ? null : shim._afs('shim:files', 'afs_query', { space_id: spaceId, limit: 32, offset: 0 });
-
-  function cleanup() {
-    uiGen++; disarmConfirm(); inFlight = false; syncState = null; syncAttackResults = []; syncBanner = ''; probeVerdicts.clear();
-    statusMsg = ''; draftLabel = ''; draftText = 'CoW snapshot test note'; draftSnapName = '';
-    if (fsSync) fsSync.onLockFence();
-    panel.replaceChildren();
-  }
-  function onFence(reason) { if (SECURITY_FENCE_REASONS.has(reason) || !isSessionLive()) { cleanup(); return; } uiGen++; disarmConfirm(); if (!panel.hidden) render(); }
+  const cleanup = () => { uiGen++; disarmConfirm(); inFlight = false; syncState = null; syncAttackResults = []; syncBanner = statusMsg = draftLabel = draftSnapName = ''; draftText = 'CoW snapshot test note'; probeVerdicts.clear(); fsSync?.onLockFence(); panel.replaceChildren(); };
+  const onFence = (reason) => { if (SECURITY_FENCE_REASONS.has(reason) || !isSessionLive()) return cleanup(); uiGen++; disarmConfirm(); if (!panel.hidden) render(); };
 
   async function runFencedMutation(actionLabel, buildOp, onOk, fenceTag = 'fs_mutation', extraOpts = null) {
     if (inFlight || !isSessionLive() || shim.fsMode !== 'live') return;
-    if (!extraOpts?.skipWritableCheck) {
-      const st0 = getFsStatus();
-      if (!st0 || st0.mount_phase !== 'writable') { setStatus(`Refused: mount_phase=${st0?.mount_phase || 'unknown'}`, 'err'); render(); return; }
-    }
-    const capEpoch = extraOpts?.capEpoch ?? shim.authEpoch, capUiGen = extraOpts?.capUiGen ?? uiGen;
-    inFlight = true; render();
+    if (!extraOpts?.skipWritableCheck) { const st0 = getFsStatus(); if (!st0 || st0.mount_phase !== 'writable') { setStatus(`Refused: mount_phase=${st0?.mount_phase || 'unknown'}`, 'err'); render(); return; } }
+    const capEpoch = extraOpts?.capEpoch ?? shim.authEpoch, capUiGen = extraOpts?.capUiGen ?? uiGen; inFlight = true; render();
     let res = null, failedErr = null;
-    try { res = await shim.mutateFs(() => (!isSessionLive() || shim.authEpoch !== capEpoch || uiGen !== capUiGen) ? { ok: false, code: 'ERR_LOCKED', detail: 'session or UI fenced before commit' } : buildOp()); }
-    catch (err) { failedErr = err; }
-    inFlight = false;
-    if (!isSessionLive() || shim.authEpoch !== capEpoch) { cleanup(); return; }
+    try { res = await shim.mutateFs(() => (!isSessionLive() || shim.authEpoch !== capEpoch || uiGen !== capUiGen) ? { ok: false, code: 'ERR_LOCKED', detail: 'session or UI fenced before commit' } : buildOp()); } catch (err) { failedErr = err; }
+    inFlight = false; if (!isSessionLive() || shim.authEpoch !== capEpoch) return cleanup();
     const st1 = getFsStatus();
-    if (failedErr || !st1 || st1.mount_phase !== 'writable') {
-      disarmConfirm();
-      setStatus(`${actionLabel} failed (${failedErr ? String(failedErr.message || failedErr).slice(0, 64) : `mount_phase=${st1?.mount_phase || 'persist_uncertain'}`}); reload or use recovery controls.`, 'err');
-      render(); return;
-    }
+    if (failedErr || !st1 || st1.mount_phase !== 'writable') { disarmConfirm(); setStatus(`${actionLabel} failed (${failedErr ? String(failedErr.message || failedErr).slice(0, 64) : `mount_phase=${st1?.mount_phase || 'persist_uncertain'}`}); reload or use recovery controls.`, 'err'); render(); return; }
     if (!res?.ok) { setStatus(`${actionLabel} denied: ${res?.code || 'ERR_STATE'} ${res?.detail || ''}`.trim(), 'err'); render(); return; }
     onOk?.(res, st1); shim.bumpUiFence(fenceTag); render();
   }
 
   function renderSnapshotsTab(body, st, insp) {
-    if (shim.fsMode !== 'live') { body.appendChild(banner('fslab-warn', 'Live AlienFS is disabled in ?fs=fixture mode. Reload without ?fs=fixture to use live CoW snapshots and rollback.')); return; }
-    const writable = st?.mount_phase === 'writable', curSp = (Array.isArray(insp?.spaces) ? insp.spaces : []).find((s) => s.space_id === selSpaceId);
-    const revoked = Boolean(curSp?.op_revoked), canMutate = writable && !revoked && !inFlight;
+    if (shim.fsMode !== 'live') return void body.appendChild(banner('fslab-warn', 'Live AlienFS is disabled in ?fs=fixture mode. Reload without ?fs=fixture to use live CoW snapshots and rollback.'));
+    const writable = st?.mount_phase === 'writable', curSp = (Array.isArray(insp?.spaces) ? insp.spaces : []).find((s) => s.space_id === selSpaceId), revoked = Boolean(curSp?.op_revoked), canMutate = writable && !revoked && !inFlight;
     const lblIn = mkInp('filename.md', draftLabel || `note_${curSp ? curSp.space_gen + 1 : 1}.md`, 'File label', (v) => { draftLabel = v; });
-    const txtIn = mkInp('File content (UTF-8)', draftText, 'File content', (v) => { draftText = v; });
-    const snIn = mkInp('snap-name', draftSnapName || `snap-${snapCounter}`, 'Snapshot name', (v) => { draftSnapName = v; });
-    const allSnaps = (Array.isArray(insp?.snapshots) ? insp.snapshots : []).filter((x) => x.space_id === selSpaceId);
-    const q = queryLive(selSpaceId), rows = (q?.ok && Array.isArray(q.rows)) ? q.rows : [];
+    const txtIn = mkInp('File content (UTF-8)', draftText, 'File content', (v) => { draftText = v; }), snIn = mkInp('snap-name', draftSnapName || `snap-${snapCounter}`, 'Snapshot name', (v) => { draftSnapName = v; });
+    const allSnaps = (Array.isArray(insp?.snapshots) ? insp.snapshots : []).filter((x) => x.space_id === selSpaceId), q = queryLive(selSpaceId), rows = (q?.ok && Array.isArray(q.rows)) ? q.rows : [];
     body.append(...[
       !writable && banner('fslab-err', `Store is read-only/uncertain (mount_phase=${st?.mount_phase || 'unknown'}). Use recovery controls in the top bar or reload.`),
-      h('div', 'fslab-row', ...[[2, 'Space 2: user_notes'], [1, 'Space 1: user_photos']].map(([sid, lbl]) =>
-        mkBtn(`ctrl-btn fslab-pill${selSpaceId === sid ? ' ctrl-btn-accent' : ''}`, lbl, () => { selSpaceId = sid; uiGen++; disarmConfirm(); render(); }))),
+      h('div', 'fslab-row', ...[[2, 'Space 2: user_notes'], [1, 'Space 1: user_photos']].map(([sid, lbl]) => mkBtn(`ctrl-btn fslab-pill${selSpaceId === sid ? ' ctrl-btn-accent' : ''}`, lbl, () => { selSpaceId = sid; uiGen++; disarmConfirm(); render(); }))),
       curSp && h('div', { cls: 'fslab-meta', text: `phase=${st?.mount_phase || '?'} | gen=${curSp.space_gen} | epoch=${curSp.obj_epoch} | objs=${curSp.obj_count} | snaps=${curSp.snap_count} | ${curSp.used_bytes}/${curSp.max_bytes} B | dirty=${st?.dirty_seq || 0} | fence=${st?.fence_seq || 0}${revoked ? ' | REVOKED' : ''}` }),
       revoked && banner('fslab-err', `Space ${selSpaceId} is durably revoked (3:FENCE). Put, delete, snapshot, and rollback are disabled and rejected by the kernel.`),
       card('Write Live Text Note (afs_put, TYPE-TEXT)', h('div', 'fslab-form', lblIn, txtIn, mkBtn('ctrl-btn ctrl-btn-accent fslab-btn', '+ Put File', () => {
         const label = lblIn.value.trim(), raw = TE.encode(txtIn.value || label);
-        runFencedMutation(`Put ${label}`, () => shim._afs('shim:files', 'afs_put', { space_id: selSpaceId, type_bit: 32, req_cls: 3, req_sinks: 7, label, tags: ['lab'], payload_hex: bytesToHex(raw) }) || { ok: false, code: 'ERR_STATE' },
-          (r) => { draftLabel = ''; setStatus(`Saved ${label} (obj #${r.obj_id}, gen ${r.space_gen})`, 'ok'); });
+        runFencedMutation(`Put ${label}`, () => shim._afs('shim:files', 'afs_put', { space_id: selSpaceId, type_bit: 32, req_cls: 3, req_sinks: 7, label, tags: ['lab'], payload_hex: bytesToHex(raw) }) || { ok: false, code: 'ERR_STATE' }, (r) => { draftLabel = ''; setStatus(`Saved ${label} (obj #${r.obj_id}, gen ${r.space_gen})`, 'ok'); });
       }, !canMutate))),
       card('O(1) CoW Snapshot & Time-Travel Rollback', h('div', 'fslab-form', snIn, mkBtn('ctrl-btn fslab-btn', 'Take CoW Snapshot', () => {
         const name = snIn.value.trim();
-        runFencedMutation(`Snapshot ${name}`, () => shim._afs('shim:files', 'afs_snapshot', { space_id: selSpaceId, name }) || { ok: false, code: 'ERR_STATE' },
-          (r) => { snapCounter++; draftSnapName = ''; setStatus(`Created CoW snapshot #${r.snap_id} "${name}" (gen ${r.space_gen})`, 'ok'); });
+        runFencedMutation(`Snapshot ${name}`, () => shim._afs('shim:files', 'afs_snapshot', { space_id: selSpaceId, name }) || { ok: false, code: 'ERR_STATE' }, (r) => { snapCounter++; draftSnapName = ''; setStatus(`Created CoW snapshot #${r.snap_id} "${name}" (gen ${r.space_gen})`, 'ok'); });
       }, !canMutate)),
       insp?.snaps_truncated && h('div', { cls: 'fslab-hint', text: `Showing ${insp.snapshots.length} of ${insp.total_snaps} total snapshots.` }),
       !allSnaps.length ? h('div', { cls: 'fslab-hint', text: 'No snapshots in this Space yet. Take one, mutate/delete files, then click Rollback.' })
         : allSnaps.map((sn) => h('div', 'fslab-item', h('span', { cls: 'fslab-item-txt', text: `#${sn.snap_id} ${sn.name} (gen ${sn.space_gen})` }),
-          mkBtn('ctrl-btn ctrl-btn-warn fslab-btn-sm', 'Rollback', () => runFencedMutation(`Rollback #${sn.snap_id}`,
-            () => shim._afs('shim:files', 'afs_rollback', { space_id: selSpaceId, snap_id: sn.snap_id }) || { ok: false, code: 'ERR_STATE' },
-            (r) => setStatus(`Time-traveled Space ${selSpaceId} to #${sn.snap_id} "${sn.name}" (new gen ${r.space_gen})`, 'ok')), !canMutate)))),
+          mkBtn('ctrl-btn ctrl-btn-warn fslab-btn-sm', 'Rollback', () => runFencedMutation(`Rollback #${sn.snap_id}`, () => shim._afs('shim:files', 'afs_rollback', { space_id: selSpaceId, snap_id: sn.snap_id }) || { ok: false, code: 'ERR_STATE' }, (r) => setStatus(`Time-traveled Space ${selSpaceId} to #${sn.snap_id} "${sn.name}" (new gen ${r.space_gen})`, 'ok')), !canMutate)))),
       card(`Objects in Space ${selSpaceId} (Showing ${rows.length} of ${q?.total_matched ?? rows.length})`,
-        q && !q.ok ? h('div', { cls: 'fslab-hint fslab-err-txt', text: `afs_query (dom=3): ${q.code} ${q.detail || ''}` })
-          : !rows.length ? h('div', { cls: 'fslab-hint', text: 'No objects in Space.' })
-            : rows.map((r) => h('div', 'fslab-item', h('span', { cls: 'fslab-item-txt', text: `#${r.obj_id} ${r.label} (rev ${r.rev}, ${String(r.cid || '').slice(0, 8)})` }),
-              mkBtn('ctrl-btn fslab-btn-sm', 'Delete', () => runFencedMutation(`Delete #${r.obj_id}`,
-                () => shim._afs('shim:files', 'afs_delete', { space_id: selSpaceId, obj_id: r.obj_id }) || { ok: false, code: 'ERR_STATE' },
-                () => setStatus(`Deleted #${r.obj_id} "${r.label}" (use Rollback to resurrect)`, 'ok')), !canMutate)))),
+        q && !q.ok ? h('div', { cls: 'fslab-hint fslab-err-txt', text: `afs_query (dom=3): ${q.code} ${q.detail || ''}` }) : !rows.length ? h('div', { cls: 'fslab-hint', text: 'No objects in Space.' })
+          : rows.map((r) => h('div', 'fslab-item', h('span', { cls: 'fslab-item-txt', text: `#${r.obj_id} ${r.label} (rev ${r.rev}, ${String(r.cid || '').slice(0, 8)})` }),
+            mkBtn('ctrl-btn fslab-btn-sm', 'Delete', () => runFencedMutation(`Delete #${r.obj_id}`, () => shim._afs('shim:files', 'afs_delete', { space_id: selSpaceId, obj_id: r.obj_id }) || { ok: false, code: 'ERR_STATE' }, () => setStatus(`Deleted #${r.obj_id} "${r.label}" (use Rollback to resurrect)`, 'ok')), !canMutate)))),
     ].filter(Boolean));
   }
 
   function armRevocation(action, spaceId, targetSlot) {
     if (armingInFlight || inFlight || !isSessionLive() || shim.fsMode !== 'live') return;
-    const st = getFsStatus();
-    if (!st || st.mount_phase !== 'writable') { setStatus(`Cannot arm: mount_phase=${st?.mount_phase || 'unknown'}`, 'err'); render(); return; }
+    const st = getFsStatus(); if (!st || st.mount_phase !== 'writable') { setStatus(`Cannot arm: mount_phase=${st?.mount_phase || 'unknown'}`, 'err'); render(); return; }
     disarmConfirm(); armingInFlight = true; const capEpoch = shim.authEpoch;
     const cb = shim.kernel.execHostCtrl({ op: 'host_fs_confirm_begin', action, space_id: spaceId, target_slot: action === 'revoke_slot' ? targetSlot : 0, now_ms: shim._nextHostNowMs() });
-    armingInFlight = false;
-    if (!isSessionLive() || shim.authEpoch !== capEpoch) { cleanup(); return; }
+    armingInFlight = false; if (!isSessionLive() || shim.authEpoch !== capEpoch) return cleanup();
     if (!cb?.ok || !cb.confirm_token) { setStatus(`Confirm arm failed: ${cb?.code || 'ERR_STATE'}`, 'err'); render(); return; }
     const armedAtMs = nowPerf(), arm = { uiGen, authEpoch: capEpoch, action, spaceId, targetSlot: action === 'revoke_slot' ? targetSlot : 0, token: cb.confirm_token, armedAtMs, expiresAtMs: armedAtMs + confirmTtlMs, ready: confirmDelayMs === 0 };
     activeArm = arm;
@@ -126,26 +88,22 @@ export function mountFsLabPanel(panel, shim, fsSync, opts = {}) {
   }
 
   async function commitArmedRevocation(arm, ev) {
-    if (!arm || activeArm !== arm) return;
-    const tNow = nowPerf();
+    if (!arm || activeArm !== arm) return; const tNow = nowPerf();
     if (ev.isTrusted !== true || !isSessionLive() || shim.authEpoch !== arm.authEpoch || uiGen !== arm.uiGen) { disarmConfirm(); render(); return; }
     if (tNow - arm.armedAtMs < confirmDelayMs) { setStatus('Wait 0.6 s before confirming (ghost-tap guard).', 'info'); return; }
     if (tNow >= arm.expiresAtMs) { disarmConfirm(); setStatus('Confirmation token expired (ERR_STALE).', 'err'); render(); return; }
     disarmConfirm();
     if (arm.action === 'revoke_slot') {
       const r = shim.kernel.execHostCtrl({ op: 'host_fs_revoke_slot', space_id: arm.spaceId, target_slot: arm.targetSlot, confirm_token: arm.token, now_ms: shim._nextHostNowMs() });
-      if (r?.ok) { setStatus(`Slot #${arm.targetSlot} revoked (boot-local; restores on reload).`, 'ok'); shim.bumpUiFence('fs_revoke_slot'); }
-      else setStatus(`Slot revoke failed: ${r?.code || 'ERR_STATE'} ${r?.detail || ''}`.trim(), 'err');
+      if (r?.ok) { setStatus(`Slot #${arm.targetSlot} revoked (boot-local; restores on reload).`, 'ok'); shim.bumpUiFence('fs_revoke_slot'); } else setStatus(`Slot revoke failed: ${r?.code || 'ERR_STATE'} ${r?.detail || ''}`.trim(), 'err');
       render(); return;
     }
-    await runFencedMutation('Space revoke', () => (nowPerf() >= arm.expiresAtMs ? { ok: false, code: 'ERR_STALE', detail: 'confirm deadline expired before commit' }
-      : shim.kernel.execHostCtrl({ op: 'host_fs_revoke_space', space_id: arm.spaceId, target_slot: 0, confirm_token: arm.token, now_ms: shim._nextHostNowMs() })),
-    (res, st1) => setStatus(`Space ${arm.spaceId} durably revoked (epoch=${res.obj_epoch}, fence_seq=${st1.fence_seq}).`, 'ok'),
-    'fs_revoke_space', { skipWritableCheck: true, capEpoch: arm.authEpoch, capUiGen: arm.uiGen });
+    await runFencedMutation('Space revoke', () => (nowPerf() >= arm.expiresAtMs ? { ok: false, code: 'ERR_STALE', detail: 'confirm deadline expired before commit' } : shim.kernel.execHostCtrl({ op: 'host_fs_revoke_space', space_id: arm.spaceId, target_slot: 0, confirm_token: arm.token, now_ms: shim._nextHostNowMs() })),
+      (res, st1) => setStatus(`Space ${arm.spaceId} durably revoked (epoch=${res.obj_epoch}, fence_seq=${st1.fence_seq}).`, 'ok'), 'fs_revoke_space', { skipWritableCheck: true, capEpoch: arm.authEpoch, capUiGen: arm.uiGen });
   }
 
   function renderRevokeTab(body, st, insp) {
-    if (shim.fsMode !== 'live') { body.appendChild(banner('fslab-warn', 'Live AlienFS revocation is disabled in ?fs=fixture mode.')); return; }
+    if (shim.fsMode !== 'live') return void body.appendChild(banner('fslab-warn', 'Live AlienFS revocation is disabled in ?fs=fixture mode.'));
     const writable = st?.mount_phase === 'writable', caps = Array.isArray(insp?.caps) ? insp.caps : [], arm = activeArm;
     body.append(...[
       !writable && banner('fslab-err', `Store is not writable (mount_phase=${st?.mount_phase || 'unknown'}). Revocation controls disabled.`),
@@ -160,12 +118,9 @@ export function mountFsLabPanel(panel, shim, fsSync, opts = {}) {
         h('div', { cls: 'fslab-item-txt', text: `slot #${c.slot_id} | dom=${c.owner_dom} | sp=${c.space_id} | ops=${c.op_mask} | sinks=${c.sink_mask} | ep=${c.obj_epoch} | ${c.active ? 'ACTIVE' : 'REVOKED'}` }),
         c.owner_dom !== 1 && c.active && mkBtn('ctrl-btn fslab-btn-sm', 'Arm Slot Revoke (Boot-Local)', () => armRevocation('revoke_slot', c.space_id, c.slot_id), !writable || inFlight || armingInFlight)))),
       arm && h('div', 'fslab-confirm-bar',
-        h('div', { cls: 'fslab-confirm-warn', text: arm.action === 'revoke_space'
-          ? `DURABLE 3:FENCE: Revoking Space ${arm.spaceId} persists across reload in IndexedDB/OPFS${arm.spaceId === 1 ? ' and empties AlienFiles' : ''}. Clear site storage or open ?fs=fixture to reset.`
-          : `BOOT-LOCAL: Revoking slot #${arm.targetSlot} on Space ${arm.spaceId} denies dom=3 immediately and restores cleanly on page reload.` }),
+        h('div', { cls: 'fslab-confirm-warn', text: arm.action === 'revoke_space' ? `DURABLE 3:FENCE: Revoking Space ${arm.spaceId} persists across reload in IndexedDB/OPFS${arm.spaceId === 1 ? ' and empties AlienFiles' : ''}. Clear site storage or open ?fs=fixture to reset.` : `BOOT-LOCAL: Revoking slot #${arm.targetSlot} on Space ${arm.spaceId} denies dom=3 immediately and restores cleanly on page reload.` }),
         h('div', 'fslab-row',
-          mkBtn('ctrl-btn ctrl-btn-warn fslab-btn', arm.ready ? (arm.action === 'revoke_space' ? 'Confirm Durable Revoke (3:FENCE)' : 'Confirm Slot Revoke') : 'Enabling confirm (0.6 s)...',
-            (ev) => commitArmedRevocation(arm, ev), !arm.ready || inFlight, { dataset: { alienConfirm: arm.action === 'revoke_space' ? 'revoke-space' : 'revoke-slot' } }),
+          mkBtn('ctrl-btn ctrl-btn-warn fslab-btn', arm.ready ? (arm.action === 'revoke_space' ? 'Confirm Durable Revoke (3:FENCE)' : 'Confirm Slot Revoke') : 'Enabling confirm (0.6 s)...', (ev) => commitArmedRevocation(arm, ev), !arm.ready || inFlight, { dataset: { alienConfirm: arm.action === 'revoke_space' ? 'revoke-space' : 'revoke-slot' } }),
           mkBtn('ctrl-btn fslab-btn-sm', 'Cancel', () => { disarmConfirm(); setStatus('Cancelled revocation arm.', 'info'); render(); }))),
     ].filter(Boolean));
   }
@@ -173,20 +128,14 @@ export function mountFsLabPanel(panel, shim, fsSync, opts = {}) {
   async function runSyncTask(fn, onResult) {
     if (inFlight || !isSessionLive() || !fsSync) return;
     const capEpoch = shim.authEpoch; inFlight = true; render();
-    try { const out = await fn(); if (isSessionLive() && shim.authEpoch === capEpoch) onResult(out); }
-    catch (err) { if (isSessionLive() && shim.authEpoch === capEpoch) syncBanner = `Sync error: ${String(err?.message || err).slice(0, 64)}`; }
-    inFlight = false; if (!isSessionLive() || shim.authEpoch !== capEpoch) { cleanup(); return; }
-    render();
+    try { const out = await fn(); if (isSessionLive() && shim.authEpoch === capEpoch) onResult(out); } catch (err) { if (isSessionLive() && shim.authEpoch === capEpoch) syncBanner = `Sync error: ${String(err?.message || err).slice(0, 64)}`; }
+    inFlight = false; if (!isSessionLive() || shim.authEpoch !== capEpoch) return cleanup(); render();
   }
-  const runSyncOp = (label, fn) => runSyncTask(fn, (r) => {
-    if (r?.ok) { if (r.node_a && r.node_b) syncState = r; syncBanner = `${label}: OK`; }
-    else syncBanner = `${label} failed: ${r?.code || 'ERR_STATE'} ${r?.detail || ''}`.trim();
-  });
+  const runSyncOp = (label, fn) => runSyncTask(fn, (r) => { if (r?.ok) { if (r.node_a && r.node_b) syncState = r; syncBanner = `${label}: OK`; } else syncBanner = `${label} failed: ${r?.code || 'ERR_STATE'} ${r?.detail || ''}`.trim(); });
   const renderNodeCard = (title, node, allowDelete) => card(`${title} (gen=${node.space_gen}, objs=${node.obj_count}, ${node.used_bytes}/${node.max_bytes} B)`,
     node.truncated && h('div', { cls: 'fslab-hint', text: `Showing ${node.objects.length} of ${node.obj_count} objects.` }),
     !node.objects?.length ? h('div', { cls: 'fslab-hint', text: 'No synced objects yet.' })
-      : node.objects.map((o) => h('div', 'fslab-item',
-        h('span', { cls: `fslab-item-txt${o.syncable ? '' : ' fslab-secret-txt'}`, text: `#${o.obj_id} ${o.label} [${o.syncable ? 'SYNCABLE' : 'LOCAL-ONLY (CLS-SENSITIVE)'}] (${o.size} B${o.cid_short ? ` | ${o.cid_short}` : ' | cid redacted'})` }),
+      : node.objects.map((o) => h('div', 'fslab-item', h('span', { cls: `fslab-item-txt${o.syncable ? '' : ' fslab-secret-txt'}`, text: `#${o.obj_id} ${o.label} [${o.syncable ? 'SYNCABLE' : 'LOCAL-ONLY (CLS-SENSITIVE)'}] (${o.size} B${o.cid_short ? ` | ${o.cid_short}` : ' | cid redacted'})` }),
         allowDelete && mkBtn('ctrl-btn fslab-btn-sm', 'Delete', () => runSyncOp(`Delete #${o.obj_id}`, () => fsSync.deleteNodeA(o.obj_id)), inFlight))));
 
   function renderSyncTab(body) {
@@ -205,41 +154,26 @@ export function mountFsLabPanel(panel, shim, fsSync, opts = {}) {
       ready && psum && typeof psum === 'object' && card(`Pending AOSYNC1 Delta (${psum.delta_bytes} B)`,
         h('div', { cls: 'fslab-meta fslab-break', text: `entries=${psum.exported_entries} | deletes=${psum.exported_deletes} | filtered_local=${psum.filtered_local_only} | nodes=${psum.nodes_sent} | leaves=${psum.leaves_sent} | reused=${psum.cids_reused}` }),
         h('div', { cls: 'fslab-hex fslab-break', text: `digest=${psum.manifest_digest_hex}` }), h('div', { cls: 'fslab-hex fslab-break', text: `wire=${psum.wire_hex_preview}...` })),
-      ready && renderNodeCard('Node A (Source, Shared Peer 101)', syncState.node_a, true),
-      ready && renderNodeCard('Node B (Target, Shared Peer 101)', syncState.node_b, false),
+      ready && renderNodeCard('Node A (Source, Shared Peer 101)', syncState.node_a, true), ready && renderNodeCard('Node B (Target, Shared Peer 101)', syncState.node_b, false),
       card('Adversarial AOSYNC1 Attack Probes (Isolated Scratch Pair)', h('div', 'fslab-row',
-        mkBtn('ctrl-btn ctrl-btn-warn fslab-btn-sm', 'Run All 4 Probes', () => runSyncTask(async () => {
-          const rs = await fsSync.runAllAttackProbes(); return { results: rs, banner: `Probes complete: ${rs.filter((x) => x.exact_match).length}/4 exact blocks` };
-        }, (o) => { syncAttackResults = o.results; syncBanner = o.banner; }), inFlight),
-        ...SYNC_ATTACK_KINDS.map((k) => mkBtn('ctrl-btn fslab-btn-sm', k.label, () => runSyncTask(async () => {
-          const r = await fsSync.runAttackProbe(k.id, true);
-          return [{ ...r, expected_code: k.expectCode, exact_match: Boolean(r?.ok && r?.control_ok && r?.blocked && r?.code === k.expectCode && r?.probe_target_unchanged) }];
-        }, (rs) => { syncAttackResults = rs; }), inFlight))),
+        mkBtn('ctrl-btn ctrl-btn-warn fslab-btn-sm', 'Run All 4 Probes', () => runSyncTask(async () => { const rs = await fsSync.runAllAttackProbes(); return { results: rs, banner: `Probes complete: ${rs.filter((x) => x.exact_match).length}/4 exact blocks` }; }, (o) => { syncAttackResults = o.results; syncBanner = o.banner; }), inFlight),
+        ...SYNC_ATTACK_KINDS.map((k) => mkBtn('ctrl-btn fslab-btn-sm', k.label, () => runSyncTask(async () => { const r = await fsSync.runAttackProbe(k.id, true); return [{ ...r, expected_code: k.expectCode, exact_match: Boolean(r?.ok && r?.control_ok && r?.blocked && r?.code === k.expectCode && r?.probe_target_unchanged) }]; }, (rs) => { syncAttackResults = rs; }), inFlight))),
       ...syncAttackResults.map((r) => h('div', { cls: `fslab-probe-out${r.exact_match ? ' fslab-ok-txt' : ' fslab-err-txt'}`, text: `${r.kind}: ${r.blocked ? 'BLOCKED' : 'UNBLOCKED'} (${r.code}${r.fetch_code ? ` / fetch:${r.fetch_code}` : ''}) | ctrl=${r.control_ok} | target_unchanged=${r.probe_target_unchanged}` }))),
     ].filter(Boolean));
   }
 
   function render() {
-    if (!isSessionLive()) { cleanup(); return; }
+    if (!isSessionLive()) return cleanup();
     panel.replaceChildren();
     const body = h('div', 'fslab-body'), st = getFsStatus(), insp = activeTab === 'sync' ? null : inspectLive();
-    if (activeTab === 'snapshots') renderSnapshotsTab(body, st, insp);
-    else if (activeTab === 'revoke') renderRevokeTab(body, st, insp);
-    else renderSyncTab(body);
+    if (activeTab === 'snapshots') renderSnapshotsTab(body, st, insp); else if (activeTab === 'revoke') renderRevokeTab(body, st, insp); else renderSyncTab(body);
     panel.append(...[
       h('div', 'fslab-header', h('strong', { cls: 'fslab-title', text: 'AlienFS Lab' }), mkBtn('ctrl-btn fslab-btn-sm', 'Close', () => { uiGen++; disarmConfirm(); panel.hidden = true; opts.onClose?.(); })),
       h('div', 'fslab-tabs', ...[['snapshots', 'CoW Snapshots'], ['revoke', 'Revoke & Caps'], ['sync', '2-Node Sync']].map(([id, lbl]) =>
-        mkBtn(`ctrl-btn fslab-tab${activeTab === id ? ' ctrl-btn-accent' : ''}`, lbl, () => {
-          activeTab = id; uiGen++; disarmConfirm(); render();
-          if (id === 'sync' && !syncState && !inFlight) runSyncOp('Init 2-Node Sandbox', () => fsSync.initDemo());
-        }))),
+        mkBtn(`ctrl-btn fslab-tab${activeTab === id ? ' ctrl-btn-accent' : ''}`, lbl, () => { activeTab = id; uiGen++; disarmConfirm(); render(); if (id === 'sync' && !syncState && !inFlight) runSyncOp('Init 2-Node Sandbox', () => fsSync.initDemo()); }))),
       statusMsg && banner(statusKind === 'err' ? 'fslab-err' : (statusKind === 'ok' ? 'fslab-ok' : ''), statusMsg), body,
     ].filter(Boolean));
   }
-
-  doc?.addEventListener?.('visibilitychange', () => {
-    if (activeArm && nowPerf() >= activeArm.expiresAtMs) { disarmConfirm(); if (!panel.hidden) { setStatus('Confirmation token expired while backgrounded.', 'info'); render(); } }
-  });
-  render();
-  return { cleanup, onFence, refresh: render };
+  doc?.addEventListener?.('visibilitychange', () => { if (activeArm && nowPerf() >= activeArm.expiresAtMs) { disarmConfirm(); if (!panel.hidden) { setStatus('Confirmation token expired while backgrounded.', 'info'); render(); } } });
+  render(); return { cleanup, onFence, refresh: render };
 }
