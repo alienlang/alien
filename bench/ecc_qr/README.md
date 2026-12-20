@@ -32,3 +32,12 @@ Download these pinned public C sources into `$scratch/c`; they are not vendored 
 The output contains raw nanoseconds for RS encode, RS decode, QR encode, and QR decode (in that order), plus the verified digests. The default round count is two. A small block count, such as `50` after the round count, exercises the whole harness quickly while keeping all 200 QR symbols. Each execution writes to a fresh subdirectory under the scratch parent.
 
 Run `python3 bench/ecc_qr/oracle.py` with the same `PYTHONPATH` to regenerate the pure test suite's Reed-Solomon and QR SHA-256 pins and the mixed-mode ECI fixture. It checks each forced-mask reference matrix against a second independent encoder.
+
+## Latest Verified Results (`results.json`, CPU 60, 3 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 20 arms `med/min <= 1.085` (max Alien `1.085`), exact 5-language SHA-256 corpus parity across 47,022 RS blocks and 200 QR symbols, `3.66x` equal-suite geomean vs best native (`4/4 #1` clean sweep):
+
+- **`rs_encode` (`#1` overall):** Alien **73.48 ms** (**8.37x** vs C `615.11 ms`, **176.29x** Go `12,954.42 ms`, **414.21x** Python `30,437.31 ms`, **546.91x** Node `40,188.16 ms`).
+- **`rs_decode` (`#1` overall):** Alien **360.32 ms** (**4.00x** vs C `1,440.15 ms`, **12.65x** Go `4,559.68 ms`, **23.26x** Node `8,382.66 ms`, **410.49x** Python `147,907.70 ms`).
+- **`qr_encode` (`#1` overall):** Alien **20.31 ms** (**2.01x** vs C `40.91 ms`, **6.71x** Node `136.32 ms`, **9.54x** Go `193.70 ms`, **83.39x** Python `1,693.59 ms`).
+- **`qr_decode` (`#1` overall):** Alien **23.12 ms** (**2.66x** vs C `61.60 ms`, **3.91x** Go `90.42 ms`, **7.72x** Node `178.45 ms`, **69.53x** Python `1,607.51 ms`).
