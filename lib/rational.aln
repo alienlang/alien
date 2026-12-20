@@ -61,14 +61,53 @@
          (fxshl (gcd-euclid (fxshr a ta) (fxshr b tb)) tz)))
       (t (gcd-euclid a b))))
 
-  ;; Euclid on exact integers (a, b >= 0), switching to binary Stein GCD once both fit in fixnums.
+  ;; Bounded right-shift by 2^sh (0 <= sh <= 305, strictly <= 10 u32 rt_w1n_div_big_fixnum steps; O(1) iterations).
+  (def- rshift-small ((v int) (sh i64)) -> int
+    (cond ((fx<= sh 0) v)
+          ((fx>= sh 30) (rshift-small (/ v 1073741824) (fx- sh 30)))
+          (t (/ v (fxshl 1 sh)))))
+
+  ;; Fixnum absolute value for Lehmer matrix bounds.
+  (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+
+  ;; Exact Interval-Lehmer 2x2 cosequence matrix in pure fixnums (zero BigInt): guarantees gcd(a', b') == gcd(a, b).
+  (def- lehmer-coseq ((xlo i64) (xhi i64) (ylo i64) (yhi i64) (u00 i64) (u01 i64) (u10 i64) (u11 i64))
+    -> (values i64 i64 i64 i64)
+    (if (fx<= ylo 0) (values u00 u01 u10 u11)
+      (let ((q1 (fx/ xlo yhi)) (q2 (fx/ xhi ylo)))
+        (if (or (not (fx= q1 q2)) (fx<= q1 0) (fx> q1 268435456))
+          (values u00 u01 u10 u11)
+          (let ((nylo (fx- xlo (fx* q1 yhi))) (nyhi (fx- xhi (fx* q1 ylo)))
+                (nu10 (fx- u00 (fx* q1 u10))) (nu11 (fx- u01 (fx* q1 u11))))
+            (if (or (fx< nylo 0) (fx> (fxabs nu10) 268435456) (fx> (fxabs nu11) 268435456))
+              (values u00 u01 u10 u11)
+              (lehmer-coseq ylo yhi nylo nyhi u10 u11 nu10 nu11)))))))
+
+  ;; Shared 2^300 threshold for O(1) limb-count gating of bounded Interval-Lehmer (matches Lehmer/Euclid crossover).
+  (def- lim300 () -> int
+    2037035976334486086268445688409378161051468393665936250636140449354381299763336706183397376)
+
+  ;; Euclid on exact integers (a >= b >= 0): O(1) limb-count guard (< 2^300) gates bounded Interval-Lehmer so
+  ;; >= 300-bit GCDs run pure O(n^2) Euclid with zero shift overhead while 60..300-bit BigInts stay accelerated.
   (def- gcd-big ((a int) (b int)) -> int
-    (cond ((= b 0) a) ((and (fixnump a) (fixnump b)) (gcd-fix a b)) (t (gcd-big b (mod a b)))))
+    (cond
+      ((= b 0) a)
+      ((and (fixnump a) (fixnump b)) (gcd-fix a b))
+      ((fixnump b) (gcd-fix b (ix (mod a b))))
+      (t (let* ((sh (if (< a (lim300)) (fx- (nbits a) 55) 0))
+                (bh (if (fx> sh 0) (ix (rshift-small b sh)) 0)))
+           (if (fx> bh 0)
+             (let ((ah (ix (rshift-small a sh))))
+               (bind ((u00 i64) (u01 i64) (u10 i64) (u11 i64))
+                 (lehmer-coseq ah (fx+ ah 1) bh (fx+ bh 1) 1 0 0 1)
+                 (if (fx= u10 0) (gcd-big b (mod a b))
+                   (gcd-big (+ (* u00 a) (* u01 b)) (+ (* u10 a) (* u11 b))))))
+             (gcd-big b (mod a b)))))))
 
   ;; The greatest common divisor of |a| and |b| (gcd(0, 0) = 0).
   (def igcd ((a int) (b int)) -> int
     (if (and (fixnump a) (fixnump b) (fx> a -1152921504606846975) (fx> b -1152921504606846975))
-      (gcd-fix (if (fx< a 0) (fx- 0 a) a) (if (fx< b 0) (fx- 0 b) b))
+      (gcd-fix (fxabs a) (fxabs b))
       (let ((x (iabs a)) (y (iabs b))) (if (< x y) (gcd-big y x) (gcd-big x y)))))
 
   ;; The least common multiple of |a| and |b| (0 when either is zero).
@@ -76,7 +115,7 @@
     (cond
       ((or (= a 0) (= b 0)) 0)
       ((and (fixnump a) (fixnump b) (fx>= a -1073741823) (fx<= a 1073741823) (fx>= b -1073741823) (fx<= b 1073741823))
-       (let ((ua (if (fx< a 0) (fx- 0 a) a)) (ub (if (fx< b 0) (fx- 0 b) b)))
+       (let ((ua (fxabs a)) (ub (fxabs b)))
          (fx* (fx/ ua (gcd-fix ua ub)) ub)))
       (t (* (/ (iabs a) (igcd a b)) (iabs b)))))
 
@@ -84,13 +123,13 @@
   ;; Construction
   ;; ---------------------------------------------------------------------------
 
-  ;; The canonical num/den for den != 0, with an exact fixnum fast path.
+  ;; The canonical num/den for den != 0, with exact integer (d == 1) and fixnum fast paths.
   (def- canon ((n int) (d int)) -> Rat
     (cond
       ((= n 0) (make-rat 0 1))
+      ((eq d 1) (make-rat n 1))
       ((and (fixnump n) (fixnump d) (fx> n -1152921504606846975) (fx> d -1152921504606846975))
-       (let* ((an (if (fx< n 0) (fx- 0 n) n)) (ad (if (fx< d 0) (fx- 0 d) d))
-              (g (gcd-fix an ad))
+       (let* ((g (gcd-fix (fxabs n) (fxabs d)))
               (qn (fx/ n g)) (qd (fx/ d g)))
          (if (fx< qd 0) (make-rat (fx- 0 qn) (fx- 0 qd)) (make-rat qn qd))))
       (t (let* ((g (igcd n d)) (s (if (< d 0) -1 1)))
@@ -118,25 +157,28 @@
   ;; True when fixnum x satisfies |x| <= 1073741823 (2^30 - 1), so a*b never overflows 61-bit fixnums.
   (defmacro small30? (x) `(and (fx>= ,x -1073741823) (fx<= ,x 1073741823)))
 
-  ;; a + s * b with Knuth's gcd-saving formula (s = 1 or -1), fast-pathing 29-bit fixnum operands.
+  ;; a + s * b with Knuth's gcd-saving formula (s = 1 or -1), fast-pathing integer and 29-bit fixnum operands.
   (def- add-signed ((a Rat) (b Rat) (s i64)) -> Rat
     (let ((da (rat-den a)) (db (rat-den b)) (na (rat-num a)) (nb0 (rat-num b)))
-      (if (and (fixnump da) (fixnump db) (fixnump na) (fixnump nb0)
-               (fx<= da 536870911) (fx<= db 536870911) (small29? na) (small29? nb0))
-        (let* ((nb (if (fx< s 0) (fx- 0 nb0) nb0))
-               (g (gcd-fix da db)))
-          (if (fx= g 1)
-            (let ((num (fx+ (fx* na db) (fx* da nb))))
-              (if (fx= num 0) (make-rat 0 1) (make-rat num (fx* da db))))
-            (let* ((sa (fx/ da g)) (tt (fx+ (fx* na (fx/ db g)) (fx* nb sa))))
-              (if (fx= tt 0) (make-rat 0 1)
-                (let ((g2 (gcd-fix (if (fx< tt 0) (fx- 0 tt) tt) g)))
-                  (if (fx= g2 1) (make-rat tt (fx* sa db))
-                    (make-rat (fx/ tt g2) (fx* sa (fx/ db g2)))))))))
-        (let* ((nb (* s nb0)) (g (igcd da db)))
-          (if (= g 1) (make-rat-or-zero (+ (* na db) (* da nb)) (* da db))
-            (let* ((sa (/ da g)) (tt (+ (* na (/ db g)) (* nb sa))) (g2 (igcd tt g)))
-              (if (= g2 1) (make-rat-or-zero tt (* sa db)) (make-rat-or-zero (/ tt g2) (* sa (/ db g2))))))))))
+      (cond
+        ((and (eq da 1) (eq db 1))
+         (make-rat (if (fx< s 0) (- na nb0) (+ na nb0)) 1))
+        ((and (fixnump da) (fixnump db) (fixnump na) (fixnump nb0)
+              (fx<= da 536870911) (fx<= db 536870911) (small29? na) (small29? nb0))
+         (let* ((nb (if (fx< s 0) (fx- 0 nb0) nb0))
+                (g (gcd-fix da db)))
+           (if (fx= g 1)
+             (let ((num (fx+ (fx* na db) (fx* da nb))))
+               (if (fx= num 0) (make-rat 0 1) (make-rat num (fx* da db))))
+             (let* ((sa (fx/ da g)) (tt (fx+ (fx* na (fx/ db g)) (fx* nb sa))))
+               (if (fx= tt 0) (make-rat 0 1)
+                 (let ((g2 (gcd-fix (fxabs tt) g)))
+                   (if (fx= g2 1) (make-rat tt (fx* sa db))
+                     (make-rat (fx/ tt g2) (fx* sa (fx/ db g2))))))))))
+        (t (let* ((nb (* s nb0)) (g (igcd da db)))
+             (if (= g 1) (make-rat-or-zero (+ (* na db) (* da nb)) (* da db))
+               (let* ((sa (/ da g)) (tt (+ (* na (/ db g)) (* nb sa))) (g2 (igcd tt g)))
+                 (if (= g2 1) (make-rat-or-zero tt (* sa db)) (make-rat-or-zero (/ tt g2) (* sa (/ db g2)))))))))))
 
   ;; num/den already coprime, except that a zero numerator becomes 0/1.
   (def- make-rat-or-zero ((n int) (d int)) -> Rat (if (= n 0) (make-rat 0 1) (make-rat n d)))
@@ -147,15 +189,16 @@
   ;; a - b.
   (def rat-sub ((a Rat) (b Rat)) -> Rat (add-signed a b -1))
 
-  ;; a * b, cancelling cross gcds first (fast-pathing 30-bit fixnum operands).
+  ;; a * b, cancelling cross gcds first (fast-pathing integer and 30-bit fixnum operands).
   (def rat-mul ((a Rat) (b Rat)) -> Rat
     (let ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b)))
       (cond
         ((or (= na 0) (= nb 0)) (make-rat 0 1))
+        ((and (eq da 1) (eq db 1)) (make-rat (* na nb) 1))
         ((and (fixnump na) (fixnump da) (fixnump nb) (fixnump db)
               (small30? na) (fx<= da 1073741823) (small30? nb) (fx<= db 1073741823))
-         (let ((g1 (gcd-fix (if (fx< na 0) (fx- 0 na) na) db))
-               (g2 (gcd-fix (if (fx< nb 0) (fx- 0 nb) nb) da)))
+         (let ((g1 (gcd-fix (fxabs na) db))
+               (g2 (gcd-fix (fxabs nb) da)))
            (make-rat (fx* (fx/ na g1) (fx/ nb g2)) (fx* (fx/ db g1) (fx/ da g2)))))
         (t (let ((g1 (igcd na db)) (g2 (igcd nb da)))
              (make-rat (* (/ na g1) (/ nb g2)) (* (/ db g1) (/ da g2))))))))
@@ -428,7 +471,7 @@
   (def- nbits ((n int)) -> i64
     (nbits-loop n 0))
 
-  ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head in O(1) via i64-clz.
+  ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head via CLZ (matches base speed on huge BigInts).
   (def- nbits-loop ((n int) (acc i64)) -> i64
     (if (fixnump n)
       (let ((x (ix n))) (if (fx= x 0) acc (fx+ acc (fx- 64 (i64-clz x)))))
@@ -517,11 +560,51 @@
   ;; Continued fractions and best rational approximation
   ;; ---------------------------------------------------------------------------
 
-  ;; The continued fraction loop of Fraction.limit_denominator; returns the final candidates.
-  (def- ld-loop ((p0 int) (q0 int) (p1 int) (q1 int) (n int) (d int) (maxd int)) -> (vec int)
+  ;; Exact Interval-Lehmer continued-fraction accelerator for rat-limit-denom: certifies quotients in pure fixnums.
+  ;; Encodes done=true by negating q1 as (-1 - q1) so return count stays within the 8-value limit.
+  (def- ld-lehmer-go ((xlo i64) (xhi i64) (ylo i64) (yhi i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64)
+                     (u00 i64) (u01 i64) (u10 i64) (u11 i64) (maxd i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (if (fx<= ylo 0) (values p0 q0 p1 q1 u00 u01 u10 u11)
+      (let ((a1 (fx/ xlo yhi)) (a2 (fx/ xhi ylo)))
+        (if (or (not (fx= a1 a2)) (fx< a1 0) (fx> a1 268435456))
+          (values p0 q0 p1 q1 u00 u01 u10 u11)
+          (let ((q2 (fx+ q0 (fx* a1 q1))))
+            (if (fx> q2 maxd)
+              (values p0 q0 p1 (fx- -1 q1) u00 u01 u10 u11)
+              (let ((nylo (fx- xlo (fx* a1 yhi))) (nyhi (fx- xhi (fx* a1 ylo)))
+                    (nu10 (fx- u00 (fx* a1 u10))) (nu11 (fx- u01 (fx* a1 u11)))
+                    (p2 (fx+ p0 (fx* a1 p1))))
+                (if (or (fx< nylo 0) (fx> (fxabs nu10) 268435456) (fx> (fxabs nu11) 268435456) (fx> (fxabs p2) 268435456))
+                  (values p0 q0 p1 q1 u00 u01 u10 u11)
+                  (ld-lehmer-go ylo yhi nylo nyhi p1 q1 p2 q2 u10 u11 nu10 nu11 maxd)))))))))
+
+  ;; Single exact Euclid continued-fraction step for ld-loop (avoids duplicating BigInt arithmetic across fallback arms).
+  (def- ld-step ((p0 int) (q0 int) (p1 int) (q1 int) (n int) (d int) (maxd int)) -> (vec int)
     (let* ((a (/ n d)) (q2 (+ q0 (* a q1))))
       (if (> q2 maxd) (vec p0 q0 p1 q1 d)
         (ld-loop p1 q1 (+ p0 (* a p1)) q2 d (- n (* a d)) maxd))))
+
+  ;; The continued fraction loop of Fraction.limit_denominator: O(1) < 2^300 guard gates bounded Interval-Lehmer so
+  ;; >= 300-bit inputs stay pure O(n) Euclid with zero shift overhead while 60..300-bit inputs stay accelerated.
+  (def- ld-loop ((p0 int) (q0 int) (p1 int) (q1 int) (n int) (d int) (maxd int)) -> (vec int)
+    (let* ((mx (if (> n d) n d))
+           (sh (if (and (> n 0) (> d 0) (not (fixnump d)) (fixnump maxd) (fx<= maxd 268435456)
+                        (fixnump p0) (fixnump q0) (fixnump p1) (fixnump q1)
+                        (fx<= (fxabs p0) 268435456) (fx<= (fxabs p1) 268435456)
+                        (< mx (lim300)))
+                 (fx- (nbits mx) 55)
+                 0))
+           (dh (if (fx> sh 0) (ix (rshift-small d sh)) 0)))
+      (if (fx> dh 0)
+        (let ((nh (ix (rshift-small n sh))))
+          (bind ((rp0 i64) (rq0 i64) (rp1 i64) (rq1 i64) (u00 i64) (u01 i64) (u10 i64) (u11 i64))
+            (ld-lehmer-go nh (fx+ nh 1) dh (fx+ dh 1) (ix p0) (ix q0) (ix p1) (ix q1) 1 0 0 1 (ix maxd))
+            (cond
+              ((fx< rq1 0) (vec rp0 rq0 rp1 (fx- -1 rq1) (+ (* u10 n) (* u11 d))))
+              ((and (fx= u10 0) (fx= u11 1)) (ld-step p0 q0 p1 q1 n d maxd))
+              (t (ld-loop rp0 rq0 rp1 rq1 (+ (* u00 n) (* u01 d)) (+ (* u10 n) (* u11 d)) maxd)))))
+        (ld-step p0 q0 p1 q1 n d maxd))))
 
   ;; Python Fraction.limit_denominator: the closest rational with denominator at most maxd (ties favour the
   ;; smaller denominator); Err when maxd < 1.
