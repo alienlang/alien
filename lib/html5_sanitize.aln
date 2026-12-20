@@ -177,8 +177,8 @@
     (let* ((ln (fx- b a)) (idx (if (fx> ln 0) (fxand (byte x a) 31) 0)))
       (bucket-kind x a ln (at buckets idx))))
 
-  ;; Per-call sanitizer state: frozen arena and strings, options, scheme bitmask, tagged 32-bucket allowlist, and tag class table.
-  (struct San (m i64-vec) (s str) (strs (pvec str)) (o SanitizeOpts) (smask i64)
+  ;; Per-call sanitizer state: frozen arena, strings, custom tags, options, scheme bitmask, tagged 32-bucket allowlist, and tag class table.
+  (struct San (m i64-vec) (s str) (strs (pvec str)) (ctags (pvec str)) (o SanitizeOpts) (smask i64)
           (buckets (vec (list (pair str i64)))) (cls i64-vec))
 
   ;; Fills the per-known-tag class table: 0 drop, 1 keep, 2 unwrap, 3 keep-void, 5 keep-pre/listing.
@@ -200,15 +200,15 @@
       (cond ((not (fx= (d/nd-ns m e) 0)) 0)
             ((fx< t0 (len cv)) (at cv t0))
             ((fx>= t0 (tg/tag-unknown-base))
-             (let ((k (fx- t0 (tg/tag-unknown-base))) (st (san-strs z)))
-               (if (and (fx< k (pvec-len st)) (has (sanitizeopts-tags (san-o z)) (pvec-ref st k))) 1 2)))
+             (let ((k (fx- t0 (tg/tag-unknown-base))) (ct (san-ctags z)))
+               (if (and (fx< k (pvec-len ct)) (has (sanitizeopts-tags (san-o z)) (pvec-ref ct k))) 1 2)))
             (t 2))))
 
   ;; Returns the name of tag id t0 for output (non-tail pvec-ref avoids rt_tail_guard).
   (def- tag-name ((z San) (t0 i64)) -> str
     (if (fx< t0 (tg/tag-unknown-base)) (tg/html-tag-name t0)
-      (let ((k (fx- t0 (tg/tag-unknown-base))) (st (san-strs z)))
-        (if (fx< k (pvec-len st)) (let ((r (pvec-ref st k))) (if (stringp r) r "")) ""))))
+      (let ((k (fx- t0 (tg/tag-unknown-base))) (ct (san-ctags z)))
+        (if (fx< k (pvec-len ct)) (let ((r (pvec-ref ct k))) (if (stringp r) r "")) ""))))
 
   ;; True when comment data can be re-serialized without changing where the comment ends.
   (def- comment-safe? ((v str)) -> bool
@@ -397,12 +397,12 @@
   (def html-sanitize-doc ((doc h/HtmlDoc) (o SanitizeOpts)) -> (res/Result str str)
     (let ((bkt (build-attr-buckets (map-keys (sanitizeopts-attrs o)) (vec-make 32 nil)))
           (cls (fill-cls o 0 (tg/tag-count) (i64-vec-make (tg/tag-count) 2))))
-      (match (sanitize-arena-once (h/html-doc-mem doc) (h/html-doc-src doc) (h/html-doc-strs doc) (h/html-document doc) o bkt cls)
+      (match (sanitize-arena-once (h/html-doc-mem doc) (h/html-doc-src doc) (h/html-doc-strs doc) (h/html-doc-ctags doc) (h/html-document doc) o bkt cls)
         ((res/Err e) (res/Err e))
         ((res/Ok out) (if (sanitizeopts-verify o) (converge out o bkt cls 4) (res/Ok out))))))
 
   ;; One sanitizing pass over a parsed arena, reusing precomputed attribute buckets and tag classes.
-  (def- sanitize-arena-once ((m i64-vec) (s str) (strs (pvec str)) (root i64) (o SanitizeOpts)
+  (def- sanitize-arena-once ((m i64-vec) (s str) (strs (pvec str)) (ctags (pvec str)) (root i64) (o SanitizeOpts)
                              (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Result str str)
     (let* ((cap (h/htmllimits-output (sanitizeopts-limits o)))
            (est (fx+ (len s) 1024))
@@ -410,7 +410,7 @@
            (init-cap (if (fx< est cap-hi) est cap-hi))
            (sch (sanitizeopts-schemes o))
            (smask (fxor (if (has sch "http") 1 0) (if (has sch "https") 2 0)))
-           (z (make-san m s strs o smask bkt cls))
+           (z (make-san m s strs ctags o smask bkt cls))
            ((sb !strbuf) (walk (strbuf-new init-cap) z m root (d/nd-get m root first) cap nil)))
       (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
         (res/Ok (strbuf-to-str sb)))))
@@ -949,7 +949,7 @@
                    (init-cap (if (fx< est cap-hi) est cap-hi))
                    (sch (sanitizeopts-schemes o))
                    (smask (fxor (if (has sch "http") 1 0) (if (has sch "https") 2 0)))
-                   (z (make-san (i64-vec-make 0 0) s (pvec-empty) o smask bkt cls))
+                   (z (make-san (i64-vec-make 0 0) s (pvec-empty) (pvec-empty) o smask bkt cls))
                    (dlim (h/htmllimits-depth lim))
                    (stk-cap (if (fx< dlim 512) (fx+ dlim 4) 516))
                    (cfg (make-stcfg n z (tg/html-fast-cat-table) (tg/html-close-len-table)
@@ -964,7 +964,7 @@
     (match (h/html-parse-fragment-raw src "body" (sanitizeopts-limits o))
       ((res/Err e) (res/Err e))
       ((res/Ok rf) (sanitize-arena-once (h/htmlrawfrag-mem rf) (h/htmlrawfrag-src rf) (h/htmlrawfrag-strs rf)
-                     (h/htmlrawfrag-root rf) o bkt cls))))
+                     (h/htmlrawfrag-ctags rf) (h/htmlrawfrag-root rf) o bkt cls))))
 
   ;; Sanitizes markup once via streaming fast path, falling back to full WHATWG DOM sanitize on any bailout.
   (def- sanitize-once ((src str) (o SanitizeOpts) (bkt (vec (list (pair str i64)))) (cls i64-vec)) -> (res/Result str str)
