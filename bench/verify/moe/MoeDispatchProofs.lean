@@ -31,6 +31,13 @@
         `slotMap(t*K+k)` recover `X[t]` and `W[t*K+k]` exactly).
       - `token_mass_conservation` (general-weight exact identity
         `combine(t) = (sum_{k < K} w[t, k]) * X[t]` over `Int`).
+   7. 4-warp parallel `C == 1` prefix scan (`amoe_dispatch_c1_kernel`):
+      - `scanWin_one`, `shflUpStep_win`, `shflUpScan_eq`, and
+        `c1_shfl_up_scan_eq_warp_incl` (5-step `__shfl_up_sync` warp inclusive
+        scan loop for `d in {1, 2, 4, 8, 16}`).
+      - `dispatch_c1_4warp_scan_eq_serial` (exact equivalence of the 4-warp
+        parallel prefix scan and `tid == 127` sentinel with the serial exclusive
+        prefix sum across all `E <= 512`).
 -/
 
 namespace AlienMoE.Dispatch
@@ -594,5 +601,233 @@ theorem token_mass_conservation (B K E : Nat) (hK : 0 < K)
     have hcorr := weight_route_correspondence B K E hK route hvalid X W t k ht hk
     rw [hcorr.2.1]
   rw [sumInt_congr _ _ K hcongr, sumInt_mul_right]
+
+/-! ## 7. 4-warp parallel prefix scan equivalence (`amoe_dispatch_c1_kernel`) -/
+
+/-- Sum `f` over half-open interval `[lo, lo + len)`. -/
+def sumNatRange (f : Nat → Nat) (lo : Nat) : Nat → Nat
+  | 0 => 0
+  | len + 1 => sumNatRange f lo len + f (lo + len)
+
+/-- Zero-extended per-expert value used by the 4-warp scan (`e < E ? val e : 0`). -/
+def paddedVal (E : Nat) (f : Nat → Nat) (e : Nat) : Nat :=
+  if e < E then f e else 0
+
+/-- Per-thread 4-expert reduction (`oc` / `ot` in `amoe_dispatch_c1_kernel`, `tid in 0..127`). -/
+def c1ThreadSum (E : Nat) (f : Nat → Nat) (tid : Nat) : Nat :=
+  sumNatRange (paddedVal E f) (tid * 4) 4
+
+/-- Single Kogge-Stone `__shfl_up_sync(0xffffffffu, v, d)` step across warp lanes
+    (`if lane >= d then v[lane] + v[lane - d] else v[lane]`, `amoe_dispatch.cuh:59-64`). -/
+def shflUpStep (d : Nat) (v : Nat → Nat) (lane : Nat) : Nat :=
+  if lane ≥ d then v lane + v (lane - d) else v lane
+
+/-- Exact 5-step warp inclusive prefix scan (`for (int d = 1; d < 32; d <<= 1)`
+    in `ext/ml/moe/amoe_dispatch.cuh:59-64`). -/
+def shflUpScan (v : Nat → Nat) : Nat → Nat :=
+  shflUpStep 16 (shflUpStep 8 (shflUpStep 4 (shflUpStep 2 (shflUpStep 1 v))))
+
+/-- Windowed lane sum over the last `min (lane + 1) m` lanes ending at `lane`
+    (Kogge-Stone inductive invariant after shuffle steps `< m`). -/
+def scanWin (v : Nat → Nat) (m lane : Nat) : Nat :=
+  let len := min (lane + 1) m
+  sumNatRange v (lane + 1 - len) len
+
+/-- Inclusive warp-level prefix sum over lanes `0..lane` inside `warp in 0..3`,
+    computed by the exact 5-step `__shfl_up_sync` scan (`w_oc` / `w_ot` in
+    `ext/ml/moe/amoe_dispatch.cuh:58-64`). -/
+def c1WarpIncl (E : Nat) (f : Nat → Nat) (warp lane : Nat) : Nat :=
+  shflUpScan (fun l => c1ThreadSum E f (warp * 32 + l)) lane
+
+/-- Warp total published by `lane == 31` into `s_w_off[warp]` / `s_w_toff[warp]`. -/
+def c1WarpTotal (E : Nat) (f : Nat → Nat) (warp : Nat) : Nat :=
+  c1WarpIncl E f warp 31
+
+/-- Cross-warp exclusive block prefix (`blk_oc` / `blk_ot = sum_{w < warp} s_w[w]`). -/
+def c1BlockExcl (E : Nat) (f : Nat → Nat) (warp : Nat) : Nat :=
+  sumNatRange (c1WarpTotal E f) 0 warp
+
+/-- Exclusive prefix emitted by thread `tid = e / 4` at local offset `j = e % 4`
+    (`cur_o = blk_oc + (w_oc - oc) + sum_{k < j} c_loc[k]`). -/
+def c1ScanExcl (E : Nat) (f : Nat → Nat) (e : Nat) : Nat :=
+  let tid := e / 4
+  let warp := tid / 32
+  let lane := tid % 32
+  c1BlockExcl E f warp + (c1WarpIncl E f warp lane - c1ThreadSum E f tid) +
+    sumNatRange (paddedVal E f) (tid * 4) (e % 4)
+
+/-- Total emitted by `tid == 127` (`warp = 3, lane = 31`) into `offsets[E]` / `tile_offsets[E]`. -/
+def c1ScanTotal (E : Nat) (f : Nat → Nat) : Nat :=
+  c1BlockExcl E f 3 + c1WarpIncl E f 3 31
+
+theorem sumNatRange_add (f : Nat → Nat) (lo a : Nat) :
+    ∀ b, sumNatRange f lo (a + b) = sumNatRange f lo a + sumNatRange f (lo + a) b := by
+  intro b
+  induction b with
+  | zero => simp [sumNatRange]
+  | succ b ih =>
+    have h1 : a + (b + 1) = (a + b) + 1 := by omega
+    have h2 : lo + (a + b) = (lo + a) + b := by omega
+    rw [h1, sumNatRange, ih, sumNatRange, h2]
+    omega
+
+theorem sumNatRange_congr (f g : Nat → Nat) (lo n : Nat)
+    (h : ∀ k < n, f (lo + k) = g (lo + k)) :
+    sumNatRange f lo n = sumNatRange g lo n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumNatRange]
+    rw [ih (fun k hk => h k (by omega)), h n (by omega)]
+
+theorem sumNatRange_zero_tail (E : Nat) (f : Nat → Nat) (lo : Nat) (hge : E ≤ lo) :
+    ∀ n, sumNatRange (paddedVal E f) lo n = 0 := by
+  intro n
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumNatRange, ih, Nat.zero_add, paddedVal]
+    have : ¬(lo + n < E) := by omega
+    simp [this]
+
+theorem sumNatRange_mul_block (g : Nat → Nat) (stride : Nat) (base : Nat) :
+    ∀ k, sumNatRange (fun i => sumNatRange g (base + i * stride) stride) 0 k =
+         sumNatRange g base (k * stride) := by
+  intro k
+  induction k with
+  | zero => simp [sumNatRange]
+  | succ k ih =>
+    have hmul : (k + 1) * stride = k * stride + stride := by rw [Nat.add_mul, Nat.one_mul]
+    simp only [sumNatRange, Nat.zero_add]
+    rw [ih, hmul, sumNatRange_add]
+
+theorem scanWin_one (v : Nat → Nat) (lane : Nat) :
+    scanWin v 1 lane = v lane := by
+  unfold scanWin
+  have hmin : min (lane + 1) 1 = 1 := by omega
+  have hsub : lane + 1 - 1 = lane := by omega
+  simp only [hmin, hsub, sumNatRange, Nat.zero_add, Nat.add_zero]
+
+theorem shflUpStep_win (v : Nat → Nat) (m : Nat) (u : Nat → Nat)
+    (hu : ∀ l, u l = scanWin v m l) (lane : Nat) :
+    shflUpStep m u lane = scanWin v (2 * m) lane := by
+  unfold shflUpStep
+  by_cases hge : lane ≥ m
+  · simp only [hge, ite_true, hu]
+    unfold scanWin
+    have hminR : min (lane + 1) m = m := by omega
+    have hlen : min (lane - m + 1) m + m = min (lane + 1) (2 * m) := by omega
+    have hloL : (lane - m + 1 - min (lane - m + 1) m) + min (lane - m + 1) m = lane + 1 - m := by
+      omega
+    have hlo2 : lane + 1 - min (lane + 1) (2 * m) = lane - m + 1 - min (lane - m + 1) m := by
+      omega
+    simp only [hminR]
+    rw [Nat.add_comm, ← hloL]
+    have hadd := (sumNatRange_add v (lane - m + 1 - min (lane - m + 1) m)
+      (min (lane - m + 1) m) m).symm
+    rw [hadd, hlen, hlo2]
+  · simp only [hge, ite_false, hu]
+    unfold scanWin
+    have hmin1 : min (lane + 1) m = lane + 1 := by omega
+    have hmin2 : min (lane + 1) (2 * m) = lane + 1 := by omega
+    simp only [hmin1, hmin2]
+
+theorem shflUpScan_eq (v : Nat → Nat) (lane : Nat) (hlane : lane < 32) :
+    shflUpScan v lane = sumNatRange v 0 (lane + 1) := by
+  have h1 : ∀ l, shflUpStep 1 v l = scanWin v 2 l := fun l =>
+    shflUpStep_win v 1 v (fun k => (scanWin_one v k).symm) l
+  have h2 : ∀ l, shflUpStep 2 (shflUpStep 1 v) l = scanWin v 4 l := fun l =>
+    shflUpStep_win v 2 _ h1 l
+  have h4 : ∀ l, shflUpStep 4 (shflUpStep 2 (shflUpStep 1 v)) l = scanWin v 8 l := fun l =>
+    shflUpStep_win v 4 _ h2 l
+  have h8 : ∀ l, shflUpStep 8 (shflUpStep 4 (shflUpStep 2 (shflUpStep 1 v))) l = scanWin v 16 l :=
+    fun l => shflUpStep_win v 8 _ h4 l
+  have h16 : shflUpScan v lane = scanWin v 32 lane :=
+    shflUpStep_win v 16 _ h8 lane
+  rw [h16]
+  unfold scanWin
+  have hmin : min (lane + 1) 32 = lane + 1 := by omega
+  have hsub : lane + 1 - (lane + 1) = 0 := by omega
+  simp only [hmin, hsub]
+
+/-- The 5-step `__shfl_up_sync` warp scan over per-thread 4-expert sums equals
+    the closed-form inclusive prefix over lanes `0..lane` for every `lane < 32`. -/
+theorem c1_shfl_up_scan_eq_warp_incl (E : Nat) (f : Nat → Nat) (warp lane : Nat)
+    (hlane : lane < 32) :
+    c1WarpIncl E f warp lane =
+      sumNatRange (fun l => c1ThreadSum E f (warp * 32 + l)) 0 (lane + 1) := by
+  unfold c1WarpIncl
+  exact shflUpScan_eq (fun l => c1ThreadSum E f (warp * 32 + l)) lane hlane
+
+theorem c1WarpIncl_eq_range (E : Nat) (f : Nat → Nat) (warp lane : Nat) (hlane : lane < 32) :
+    c1WarpIncl E f warp lane = sumNatRange (paddedVal E f) (warp * 128) ((lane + 1) * 4) := by
+  rw [c1_shfl_up_scan_eq_warp_incl E f warp lane hlane]
+  unfold c1ThreadSum
+  have hcongr : ∀ k < lane + 1,
+      sumNatRange (paddedVal E f) ((warp * 32 + (0 + k)) * 4) 4 =
+      sumNatRange (paddedVal E f) (warp * 128 + (0 + k) * 4) 4 := by
+    intro k _
+    have : (warp * 32 + (0 + k)) * 4 = warp * 128 + (0 + k) * 4 := by omega
+    rw [this]
+  rw [sumNatRange_congr (fun l => sumNatRange (paddedVal E f) ((warp * 32 + l) * 4) 4)
+        (fun i => sumNatRange (paddedVal E f) (warp * 128 + i * 4) 4) 0 (lane + 1) hcongr,
+      sumNatRange_mul_block]
+
+theorem c1BlockExcl_eq_range (E : Nat) (f : Nat → Nat) (warp : Nat) :
+    c1BlockExcl E f warp = sumNatRange (paddedVal E f) 0 (warp * 128) := by
+  unfold c1BlockExcl c1WarpTotal
+  have hcongr : ∀ k < warp,
+      c1WarpIncl E f (0 + k) 31 = sumNatRange (paddedVal E f) (0 + (0 + k) * 128) 128 := by
+    intro k _
+    rw [c1WarpIncl_eq_range E f (0 + k) 31 (by omega)]; simp
+  rw [sumNatRange_congr (fun w => c1WarpIncl E f w 31)
+        (fun i => sumNatRange (paddedVal E f) (0 + i * 128) 128) 0 warp hcongr,
+      sumNatRange_mul_block]
+
+/-- Exact equivalence of the 4-warp parallel prefix scan (`amoe_dispatch_c1_kernel`
+    in `ext/ml/moe/amoe_dispatch.cuh:47-89`, including the 5-step `__shfl_up_sync`
+    warp inclusive scan at lines `59-64`) with the serial exclusive prefix sum
+    for EVERY `1 <= E <= 512`, EVERY expert `e < E`, and the `tid == 127` sentinel `offsets[E]`. -/
+theorem dispatch_c1_4warp_scan_eq_serial (E : Nat) (hE : E ≤ 512) (f : Nat → Nat) :
+    (∀ e < E, c1ScanExcl E f e = sumNatRange f 0 e) ∧
+    c1ScanTotal E f = sumNatRange f 0 E := by
+  have hSame : ∀ m ≤ E, sumNatRange (paddedVal E f) 0 m = sumNatRange f 0 m := by
+    intro m hm
+    apply sumNatRange_congr
+    intro k hk
+    simp only [Nat.zero_add, paddedVal, show k < E by omega, ite_true]
+  constructor
+  · intro e he
+    unfold c1ScanExcl
+    dsimp only
+    rw [c1BlockExcl_eq_range, c1WarpIncl_eq_range _ _ _ _ (by omega)]
+    have hsplit : (e / 4 % 32 + 1) * 4 = (e / 4 % 32) * 4 + 4 := by omega
+    rw [hsplit, sumNatRange_add]
+    have htidEq : e / 4 / 32 * 128 + e / 4 % 32 * 4 = e / 4 * 4 := by omega
+    have hsub :
+        sumNatRange (paddedVal E f) (e / 4 / 32 * 128) (e / 4 % 32 * 4) +
+        sumNatRange (paddedVal E f) (e / 4 / 32 * 128 + e / 4 % 32 * 4) 4 -
+        c1ThreadSum E f (e / 4) =
+        sumNatRange (paddedVal E f) (e / 4 / 32 * 128) (e / 4 % 32 * 4) := by
+      unfold c1ThreadSum
+      rw [htidEq]
+      omega
+    rw [hsub]
+    have h1 := (sumNatRange_add (paddedVal E f) 0 (e / 4 / 32 * 128) (e / 4 % 32 * 4)).symm
+    simp only [Nat.zero_add] at h1
+    rw [h1, htidEq]
+    have h2 := (sumNatRange_add (paddedVal E f) 0 (e / 4 * 4) (e % 4)).symm
+    simp only [Nat.zero_add] at h2
+    rw [h2]
+    have hdiv : e / 4 * 4 + e % 4 = e := by omega
+    rw [hdiv, hSame e (by omega)]
+  · unfold c1ScanTotal
+    rw [c1BlockExcl_eq_range, c1WarpIncl_eq_range _ _ _ _ (by omega)]
+    have h1 := (sumNatRange_add (paddedVal E f) 0 (3 * 128) ((31 + 1) * 4)).symm
+    simp only [Nat.zero_add] at h1
+    rw [h1]
+    have h512 : 3 * 128 + (31 + 1) * 4 = E + (512 - E) := by omega
+    rw [h512, sumNatRange_add, Nat.zero_add, sumNatRange_zero_tail E f E (Nat.le_refl _),
+        Nat.add_zero, hSame E (Nat.le_refl _)]
 
 end AlienMoE.Dispatch
