@@ -909,6 +909,83 @@
     (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_arm" t31-ir t06-jm pfx "unpolled external tail-jump")
     (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_default" t31d-ir t06-jm pfx "unpolled external tail-jump")))
 
+;; Assert that thunk `fn` raises an error whose text contains `want`.
+(def- xa-acr-c-st-expect-err-sub (label want fn) !try
+  (let ((r (xa-try fn)))
+    (if (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) want 0) 0))
+      t
+      (error (cat "acr-pass-selftest: expected reject for " label)))))
+
+;; Positive + fail-closed x86-64 `-g` debug marker CFG tests (intra-function flat/nested/jtbl + cross-function ELF & Obj).
+(def- xa-acr-c-st-dbg-cfg-cases () !try
+  (let* ((dbg-ir (list '(0 "f_dbg") '(9 "rt_acr_poll") '(0 "xdbg_f_dbg_0_1") '(7 "other_fn")))
+         (v-pos (xa-acr-c-verify-user-ir "f_dbg" dbg-ir nil t nil t))
+         (_nog (xa-acr-c-st-expect-err-sub "dbg-lbl-rejected-without-g" "unpolled"
+                 (lambda () (xa-acr-c-verify-user-ir "f_dbg" dbg-ir nil t nil nil))))
+         ;; Undefined external C symbol starting with xdbg_ stays accepted on both ELF and Obj scopes.
+         (ext-ir (list '(0 "f_dbg_ext") '(9 "rt_acr_poll") '(0 "xdbg_f_dbg_ext_0_1") '(9 "xdbg_ext_c") '(21)))
+         (v-ext (xa-acr-c-verify-user-ir "f_dbg_ext" ext-ir nil t nil t))
+         (_ext-elf (xa-acr-c-check-elf-scope-dbg (car v-ext) (cdr v-ext) nil nil nil nil))
+         (_ext-obj (xa-acr-c-check-obj-scope-dbg (car v-ext) (cdr v-ext) ext-ir nil nil nil))
+         ;; Intra-function cycle, address-taken lea-rip, jump-table, and nested operand references fail closed.
+         (_cyc (xa-acr-c-st-expect-err-sub "dbg-cyc" "debug marker label"
+                 (lambda () (xa-acr-c-verify-user-ir "f_dbg_cyc"
+                              (list '(0 "f_dbg_cyc") '(9 "rt_acr_poll") '(0 "xdbg_f_dbg_cyc_0_1") '(7 "xdbg_f_dbg_cyc_0_1"))
+                              nil t nil t))))
+         (_lea (xa-acr-c-st-expect-err-sub "dbg-lea" "debug marker label"
+                 (lambda () (xa-acr-c-verify-user-ir "f_dbg_lea"
+                              (list '(0 "f_dbg_lea") '(15 0 "xdbg_f_dbg_lea_0_1") '(9 "rt_acr_poll") '(21)
+                                    '(0 "xdbg_f_dbg_lea_0_1") '(7 "other_fn"))
+                              nil t nil t))))
+         (_jt (xa-acr-c-st-expect-err-sub "dbg-jt" "debug marker label"
+                (lambda () (xa-acr-c-verify-user-ir "f_dbg_jt"
+                             (list '(0 "f_dbg_jt") '(9 "rt_acr_poll") '(0 "xdbg_f_dbg_jt_0_1") '(7 "other_fn"))
+                             (xa-sb-put "xjtbl_1" (list "xdbg_f_dbg_jt_0_1") (map)) t nil t))))
+         (_nest (xa-acr-c-st-expect-err-sub "dbg-nested-op" "debug marker label"
+                  (lambda () (xa-acr-c-verify-user-ir "f_dbg_nest"
+                               (list '(0 "f_dbg_nest") '(9 "rt_acr_poll") '(0 "xdbg_f_dbg_nest_0_1")
+                                     (list 75 (list 'reloc "xdbg_f_dbg_nest_0_1")) '(21))
+                               nil t nil t))))
+         ;; Cross-function bypass (`f` jumps to `g`'s stripped `xdbg_g_0_1`) fails closed on BOTH ELF and Obj paths.
+         (xf-ir (list '(0 "f_x") '(9 "rt_acr_poll") '(7 "xdbg_g_0_1")))
+         (xg-ir (list '(0 "g_x") '(9 "rt_acr_poll") '(0 "xdbg_g_0_1") '(7 "other_fn")))
+         (vf (xa-acr-c-verify-user-ir "f_x" xf-ir nil t nil t))
+         (vg (xa-acr-c-verify-user-ir "g_x" xg-ir nil t nil t))
+         (xdrops (xa-append-fast (car vf) (car vg)))
+         (xrefs (xa-append-fast (cdr vf) (cdr vg)))
+         (_xelf (xa-acr-c-st-expect-err-sub "dbg-xfunc-elf" "debug marker label"
+                  (lambda () (xa-acr-c-check-elf-scope-dbg xdrops xrefs nil nil nil nil))))
+         (_xcacc (xa-acr-c-st-expect-err-sub "dbg-xcacc-elf" "debug marker label"
+                   (lambda () (xa-acr-c-check-elf-scope-dbg xdrops nil nil (list 0 (map) (list (cons "xdbg_g_0_1" 12))) nil nil))))
+         (_xdat (xa-acr-c-st-expect-err-sub "dbg-xelf-data" "debug marker label"
+                  (lambda () (xa-acr-c-check-elf-scope-dbg xdrops nil nil nil nil (list '(47 "xdbg_g_0_1"))))))
+         (_xobj (xa-acr-c-st-expect-err-sub "dbg-xfunc-obj" "debug marker label"
+                  (lambda () (xa-acr-c-check-obj-scope-dbg xdrops xrefs (xa-append-fast xf-ir xg-ir) nil nil nil))))
+         (_xobj-d (xa-acr-c-st-expect-err-sub "dbg-xobj-data" "debug marker label"
+                    (lambda () (xa-acr-c-check-obj-scope-dbg xdrops nil xg-ir (list '(47 "xdbg_g_0_1")) nil nil))))
+         (_xobj-g (xa-acr-c-st-expect-err-sub "dbg-xobj-gdef" "debug marker label"
+                    (lambda () (xa-acr-c-check-obj-scope-dbg xdrops nil xg-ir nil nil (list (cons "sym" "xdbg_g_0_1"))))))
+         ;; Duplicate stripped markers: intra-function, cross-function, pre-tbl, ncode, BSS, and kept entry clash.
+         (_dup-fn (xa-acr-c-st-expect-err-sub "dbg-dup-fn" "duplicate debug marker label"
+                    (lambda () (xa-acr-c-verify-user-ir "f_dup"
+                                 (list '(0 "f_dup") '(9 "rt_acr_poll") '(0 "xdbg_dup") '(50) '(0 "xdbg_dup") '(7 "other_fn"))
+                                 nil t nil t))))
+         (_dup-pre (xa-acr-c-st-expect-err-sub "dbg-dup-pre" "duplicate debug marker label"
+                     (lambda () (xa-acr-c-check-elf-scope-dbg (list "xdbg_dup") nil (put (map) "xdbg_dup" 4) nil nil nil))))
+         (_dup-obj (xa-acr-c-st-expect-err-sub "dbg-dup-obj" "duplicate debug marker label"
+                     (lambda () (xa-acr-c-check-obj-scope-dbg (list "xdbg_dup") nil
+                                  (list '(0 "f_b") '(9 "rt_acr_poll") '(0 "xdbg_dup") '(21))
+                                  nil (put (map) "xdbg_dup" 0) nil))))
+         (_dup-kept (xa-acr-c-st-expect-err-sub "dbg-dup-kept-entry" "debug marker label"
+                      (lambda () (let ((ve (xa-acr-c-verify-user-ir "xdbg_dup"
+                                             (list '(0 "xdbg_dup") '(9 "rt_acr_poll") '(21)) nil t nil t))
+                                       (vs (xa-acr-c-verify-user-ir "g_dup"
+                                             (list '(0 "g_dup") '(9 "rt_acr_poll") '(0 "xdbg_dup") '(21)) nil t nil t)))
+                                   (xa-acr-c-check-elf-scope-dbg
+                                     (xa-append-fast (car ve) (car vs))
+                                     (xa-append-fast (cdr ve) (cdr vs)) nil nil nil nil))))))
+    (if (and (pairp v-pos) (pairp v-ext)) t (error "acr-pass-selftest: x64 dbg cfg positive failed"))))
+
 ;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 (def xa-acr-selftest-pass () (!jit !io !try)
   (xa-acr-st-audit-cases)
@@ -916,6 +993,7 @@
          (cv (car r))
          (stats (cdr r)))
     (xa-acr-st-cfg-cases)
+    (xa-acr-c-st-dbg-cfg-cases)
     (xa-acr-st-jtbl-move-cases)
     (xa-acr-st-jt-restore-cases)
     (xa-acr-st-jtbl-pfx-cases)

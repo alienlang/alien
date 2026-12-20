@@ -389,12 +389,17 @@
 ;; Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
 (def- xa-ffi-libc-reserved-p (s)
   (xa-set-has s " malloc free calloc realloc reallocarray posix_memalign aligned_alloc memalign valloc pvalloc malloc_usable_size memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strcat strdup strndup strchr strrchr strstr abort exit _exit _Exit atexit at_quick_exit quick_exit errno environ getauxval dlopen dlsym dlclose dlerror dladdr signal sigaction sigprocmask raise fork vfork execve execvp system getpid gettid syscall setjmp longjmp sigsetjmp siglongjmp printf fprintf sprintf snprintf puts fputs fwrite fread fflush fopen fclose stdin stdout stderr _init _fini "))
-;; Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
-;; runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+;; Return internal compiler-marker prefix reserved on exported C symbols and `--lib-prefix`, or nil.
+(def- xa-ffi-export-marker-prefix (s)
+  (xa-ffi-internal-sym-prefix s '("xdbg_" "xjta_" "xjtb_" "xjtd_" "xjtbl_")))
+;; Explain why an export-c C symbol is reserved (internal runtime/compiler namespace, C-reserved identifier, the
+;; pthread or runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
 (def- xa-ffi-export-reserved-why (s pal-imports)
-  (let ((ip (xa-ffi-internal-prefix s)))
+  (let ((ip (xa-ffi-internal-prefix s))
+        (mp (xa-ffi-export-marker-prefix s)))
     (cond
       ((not (null ip)) (cat "the internal runtime namespace " ip))
+      ((not (null mp)) (cat "the internal compiler namespace " mp))
       ((and (fx>= (len s) 2) (equal (sub s 0 2) "__")) "a reserved C identifier (leading __)")
       ((and (fx>= (len s) 2) (fx= (at s 0) 95) (fx>= (at s 1) 65) (fx<= (at s 1) 90))
        "a reserved C identifier (leading _ and an uppercase letter)")

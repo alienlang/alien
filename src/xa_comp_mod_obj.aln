@@ -844,10 +844,11 @@
 (def xa-obj-x64-emit-bundle-with-streams (code-insts data-insts bss-size global-defs ext-syms opts u-pos u-align u-sdefs u-cacc rt-pos rt-sdefs rt-cacc)
   (let* ((lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
          (gc-p (and lib-p (xa-tgt-gc-sec-p (xa-obj-x64-opt-get opts 'target nil))))
+         (gset (if gc-p (xa-be-a64-gdef-lbl-set global-defs (map)) nil))
          (u-roots (xa-obj-x64-opt-get opts 'u-roots nil))
          (rt-roots (xa-obj-x64-opt-get opts 'rt-roots nil))
          (ncode0 (nth 2 (xa-relax-code-chunk (xa-norm-insts code-insts) 0 0 nil)))
-         (ncode (if gc-p (xa-obj-x64-unrelax-cross ncode0 nil) ncode0))
+         (ncode (if gc-p (xa-obj-x64-unrelax-cross-g ncode0 nil gset) ncode0))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
          (text-sz0 (nth 0 cp1))
@@ -858,7 +859,7 @@
          (rt-base (fx+ u-end rt-pad))
          (text-sz (fx+ rt-base rt-pos))
          (gcr (if (and gc-p (fx> text-sz 0))
-                (xa-obj-x64-gc-roots-streams ncode nil (if (fx> u-pos 0) u-base nil) u-roots (if (fx> rt-pos 0) rt-base nil) rt-roots)
+                (xa-obj-x64-gc-roots-streams ncode nil (if (fx> u-pos 0) u-base nil) u-roots (if (fx> rt-pos 0) rt-base nil) rt-roots gset)
                 nil))
          (roots-v (if gcr (car gcr) nil))
          (sh-u (if (null u-sdefs) (cons (nth 1 cp1) nil)
@@ -2167,7 +2168,10 @@
 ;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 ;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 (def- xa-obj-has-arg-p (av tok)
-  (if (not (pairp av)) nil (if (equal (car av) tok) t (xa-obj-has-arg-p (cdr av) tok))))
+  (cond
+    ((not (pairp av)) nil)
+    ((equal (car av) tok) t)
+    (t (xa-obj-has-arg-p (cdr av) tok))))
 
 (def xa-cli-verify-ir-p () (!io !try)
   (xa-obj-has-arg-p (xa-cli-argv-after-dd) "--verify-ir"))
