@@ -90,7 +90,7 @@
 (def- xa-air-rt-pal-ffi-bytes-slow ()
   '(
     (parse-s "rt_ffi_read_bytes_slow" ((pv val) (nv val)) (val) (attrs noguard)
-      "(routine\"rt_ffi_read_bytes_slow\"((pv val)(nv val))val($x8(p(call\"rt_ffi_val_to_u64\"pv)n(call\"rt_ffi_val_to_i64\"nv))(if(== p 0)__NUL__)(if(or(< n 0)(u> n 268435456))__OOB__)(if(> n 0)(call\"rt_ffi_ptr_add_raw\"p n))(let*(($x2 totb(and(+(+ 16 n)7)-8)raw(call\"rt_alloc\"totb))(pp ptr(i64->ptr raw)))($x3 pp 0(or(shl totb 8)248)8 n)($x11(> n 0)(store i64 pp(- totb 8)0)(impl(aarch64(call\"rt_ffi_memcpy_raw\"(+ raw 16)p n))(portable(memcpy(i64->ptr(+ raw 16))(i64->ptr p)n))))(ret(i64->val(or raw 5))))))")
+      "(routine\"rt_ffi_read_bytes_slow\"((pv val)(nv val))val($x8(p(call\"rt_ffi_val_to_u64\"pv)n(call\"rt_ffi_val_to_i64\"nv))(if(== p 0)__NUL__)(if(or(< n 0)(u> n 268435456))__OOB__)(if(> n 0)(call\"rt_ffi_ptr_add_raw\"p n))(let*(($x2 base(and(+(+ 16 n)7)-8)raw(call\"rt_w1d_vec_alloc\"base 248 n))(pp ptr(i64->ptr raw)))($x11(> n 0)(store i64 pp(- base 8)0)(impl(aarch64(call\"rt_ffi_memcpy_raw\"(+ raw 16)p n))(portable(memcpy(i64->ptr(+ raw 16))(i64->ptr p)n))))(ret(i64->val(or raw 5))))))")
     (parse-s "rt_ffi_write_bytes_slow" ((pv val) (capv val) (b val)) (val) (attrs noguard)
       "(routine\"rt_ffi_write_bytes_slow\"((pv val)(capv val)(b val))val($x8(p(call\"rt_ffi_val_to_u64\"pv)cap(call\"rt_ffi_val_to_i64\"capv))(if(== p 0)__NUL__)($x8(w(val->i64 b)tg(and w 7))(if(== tg 5)($x8(obj(- w 5)hdr(load i64(i64->ptr obj)0))($x11(!=(and hdr 248)248)(call-void\"rt_ffi_trap_msg\"(data\"rt_d_ffi_not_u8v_or_str\"))(ret(nil)))(let((n i64(load i64(i64->ptr obj)8)))(if(or(< cap 0)(u> n cap))__OOB__)($x11(> n 0)(call\"rt_ffi_ptr_add_raw\"p n)(memcpy(i64->ptr p)(i64->ptr(+ obj 16))n))(ret(fix-word(shl n 3))))))($x11(!= tg 2)(call-void\"rt_ffi_trap_msg\"(data\"rt_d_ffi_not_u8v_or_str\"))(ret(nil)))($x8(obj(- w 2)n(load i64(i64->ptr obj)8))(if(or(< cap 0)(u> n cap))__OOB__)($x11(> n 0)(call\"rt_ffi_ptr_add_raw\"p n)(memcpy(i64->ptr p)(i64->ptr(+ obj 16))n))(ret(fix-word(shl n 3)))))))")
     (parse-s "rt_ffi_read_str_slow" ((pv val) (nv val)) (val) (attrs noguard)
@@ -349,8 +349,7 @@
         (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv)))
           (if (== p 0) __NUL__) (if (or (< n 0) (u> n 33554432)) __OOB__)
           (if (> n 0) (call "rt_ffi_ptr_add_raw" p (shl n 3)))
-          (let* ((totb i64 (+ 16 (shl n 3))) (raw i64 (call "rt_alloc" totb)) (pp ptr (i64->ptr raw)))
-            (store i64 pp 0 (or (shl totb 8) __SUB__)) (store i64 pp 8 n)
+          (let* ((base i64 (+ 16 (shl n 3))) (raw i64 (call "rt_w1d_vec_alloc" base __SUB__ n)))
             (if (> n 0)
                (impl
                  (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p (shl n 3)))
@@ -569,14 +568,7 @@
               (let* ((nchk i64 (call "rt_ffi_val_to_i64" nv))
                      (dlen0 i64 (load i64 (i64->ptr (- wd 5)) 8)))
                 (if (or (< nchk 0) (!= nchk dlen0)) __OOB__))
-              (let*
-                ((ns i64 (tc-load nursery-start)) (ab i64 (tc-load arena-base))
-                  (ne i64 (tc-load nursery-end)) (lo i64 (select (u< ns ab) ab ns)))
-                (if (and (or (u< ov lo) (u>= ov ne))
-                         (or (!= ab 0) (!= (tc-load arena-depth) 0)
-                             (and (!= (tc-load sandbox) 0) (!= (tc-load sandbox) 3))
-                             (u< ov (tc-load old-start)) (u>= ov (tc-load old-bump))))
-                  (tailcall "rt_ffi_read_f64_vec" pv nv)))
+              (if (== (call "rt_w1d_vec_writable" ov) 0) (tailcall "rt_ffi_read_f64_vec" pv nv))
               (let*
                 ((p i64 (call "rt_ffi_val_to_u64" pv))
                      (n i64 (call "rt_ffi_val_to_i64" nv))

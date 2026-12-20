@@ -649,8 +649,7 @@
     (10 (__NAME__ __PARAMS__ __N__ __A__ __BODY__)
       (routine __NAME__ __PARAMS__ -> (val)
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ __N__ 1)))
-        (let* (($x2 totb (+ 16 (* __N__ 8)) p (call "rt_alloc" totb)) (pp ptr (i64->ptr p)) ($x1 25 __A__))
-          ($x3 pp 0 ($x28 totb 8 56) 8 __N__)
+        (let* ((p i64 (call "rt_w1d_vec_alloc" (+ 16 (* __N__ 8)) 56 __N__)) ($x1 25 __A__))
           ($x1 25 __BODY__))))))
 
 ;; Numeric AIR routine/sub-form templates (part 2).
@@ -787,15 +786,8 @@
       ($x16 (== (tc-load sandbox) 2) "rt_b_f64_vec_axpy_u" sc x y)
       ($x9 (wx (val->i64 x) wy (val->i64 y))
         ($x1 33 ((wx "rt_w1d_err_not_f64v_val") (wy "rt_w1d_err_not_f64v_val")))
-        ($x8 (oy (- wy 5) ns (tc-load nursery-start) ab (tc-load arena-base)
-              ne (tc-load nursery-end) lo (select (u< ns ab) ab ns))
-          ($x16
-            (and (or (u< oy lo) (u>= oy ne))
-              (or (!= ab 0) (!= (tc-load arena-depth) 0)
-                (and (!= (tc-load sandbox) 0) (!= (tc-load sandbox) 3))
-                (u< oy (tc-load old-start)) (u>= oy (tc-load old-bump)))
-              (== (call "rt_w1d_vec_writable" oy) 0))
-            "rt_b_f64_vec_axpy_u" sc x y)
+        (let ((oy i64 (- wy 5)))
+          ($x16 (== (call "rt_w1d_vec_writable" oy) 0) "rt_b_f64_vec_axpy_u" sc x y)
           ($x9 (nx (load i64 (i64->ptr (- wx 5)) 8) has_avx (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0))
             ($x16 (!= nx ($x6 oy 8)) "rt_prim_oob_val")
             (tailcall "rt_w1d_f64_axpy_lanes" (+ wy 11) (+ wx 11) (+ wy 11)

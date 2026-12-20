@@ -590,6 +590,608 @@
           (print "PASS --lib no-TC dead-future slab teardown + dlopen/shutdown drain (gs: + tc-r15) & ir-verify"))))
     t))
 
+;; Verifies rem-set stays O(1) bounded when alternating nursery pairs (with and without nil) across 2..4 slots and
+;; cycling D=128/256 slots of a 40k-slot old-space !vec on x86-64 and Wasm32 --wasm-embedded (--gc-size 65536 --wasm-max-pages 32).
+(def- run-remset-alt-check ((td str)) -> bool (!io !fs !exec)
+  (let ((rm-src (sh/path-join td "remset_alt.aln"))
+        (rm-bin (sh/path-join td "remset_alt"))
+        (w-ar-src (sh/path-join td "remset_alt_wa.aln"))
+        (w-ar-bin (sh/path-join td "remset_alt_wa.wasm"))
+        (w-no-src (sh/path-join td "remset_alt_wn.aln"))
+        (w-no-bin (sh/path-join td "remset_alt_wn.wasm"))
+        (alt-fns
+          (cat "(def- alt2 ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 0 nil))\n"
+               "           ((v3 !vec) (vec-set v2 1 p1)) ((v4 !vec) (vec-set v3 1 nil)))\n"
+               "      (alt2 v4 p0 p1 (fx- k 1)))))\n"
+               "(def- alt4 ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 1 p1))\n"
+               "           ((v3 !vec) (vec-set v2 2 p0)) ((v4 !vec) (vec-set v3 3 p1))\n"
+               "           ((v5 !vec) (vec-set v4 0 nil)) ((v6 !vec) (vec-set v5 1 nil))\n"
+               "           ((v7 !vec) (vec-set v6 2 nil)) ((v8 !vec) (vec-set v7 3 nil)))\n"
+               "      (alt4 v8 p0 p1 (fx- k 1)))))\n"
+               "(def- alt4-live ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 1 p1))\n"
+               "           ((v3 !vec) (vec-set v2 2 p0)) ((v4 !vec) (vec-set v3 3 p1)))\n"
+               "      (alt4-live v4 p1 p0 (fx- k 1)))))\n"
+               "(def- cyc-fill ((v !vec) (x any) (i i64) (d i64)) -> !vec\n"
+               "  (if (fx>= i d) v (cyc-fill (vec-set v i x) x (fx+ i 1) d)))\n"
+               "(def- cyc ((v !vec) (p0 any) (d i64) (rounds i64)) -> !vec\n"
+               "  (if (fx<= rounds 0) v\n"
+               "    (let* (((v1 !vec) (cyc-fill v p0 0 d)) ((v2 !vec) (cyc-fill v1 nil 0 d)))\n"
+               "      (cyc v2 p0 d (fx- rounds 1)))))\n")))
+    (write-file rm-src
+      (cat alt-fns
+           "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+           "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+           "    (let ((b (byte s i)))\n"
+           "      (if (and (fx>= b 48) (fx<= b 57))\n"
+           "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+           "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+           "(def- read-rss-kb () -> i64 !fs-ro\n"
+           "  (let* ((s (read-file \"/proc/self/status\")) (p (string-find s \"VmRSS:\" 0)))\n"
+           "    (if (fx< p 0) -1 (parse-digits s (fx+ p 6) (len s) 0 0))))\n"
+           "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (with-arena\n"
+           "    (let* (((v !vec) (vec-make 40001 nil))\n"
+           "           (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "           (r0 (read-rss-kb))\n"
+           "           ((v1 !vec) (alt2 v p0 p1 131072))\n"
+           "           (r1 (read-rss-kb))\n"
+           "           ((v2 !vec) (alt4 v1 p0 p1 131072))\n"
+           "           (r2 (read-rss-kb))\n"
+           "           ((v3 !vec) (alt4-live v2 p0 p1 131072))\n"
+           "           (r3 (read-rss-kb))\n"
+           "           ((v4 !vec) (cyc v3 p0 128 1024))\n"
+           "           (r4 (read-rss-kb))\n"
+           "           ((v5 !vec) (cyc v4 p0 256 512))\n"
+           "           (r5 (read-rss-kb))\n"
+           "           (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "      (print (cat \"OK dr1=\" (str (fx- r1 r0)) \" dr2=\" (str (fx- r2 r0)) \" dr3=\" (str (fx- r3 r0))\n"
+           "                  \" dr4=\" (str (fx- r4 r0)) \" dr5=\" (str (fx- r5 r0))\n"
+           "                  \" c=\" (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))))\n"
+           "      0)))\n"))
+    (run-ok (list "./build/alien" "--file" rm-src "-O2" "--bin" rm-bin) "compile remset_alt")
+    (let* ((rr (run-raw (list rm-bin "--gc-size" "65536")))
+           (out (first-line (nth 1 rr)))
+           (dr1 (parse-kv out "dr1="))
+           (dr2 (parse-kv out "dr2="))
+           (dr3 (parse-kv out "dr3="))
+           (dr4 (parse-kv out "dr4="))
+           (dr5 (parse-kv out "dr5="))
+           (chk (parse-kv out "c=")))
+      (if (not (and (fx= (nth 0 rr) 0) (fx= chk 4) (fx< dr1 1024) (fx< dr2 1024) (fx< dr3 1024) (fx< dr4 256) (fx< dr5 256)))
+        (error (cat "remset_alt growth regression: rc=" (str (nth 0 rr)) " out=" out " err=" (nth 2 rr))) t)
+      (print (cat "PASS remset O(1) boundedness (alt2 + alt4 + alt4-live + D=128 + D=256): " out)))
+    (write-file w-ar-src
+      (cat alt-fns
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (with-arena\n"
+           "    (let* (((v !vec) (vec-make 40001 nil)) (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "           ((v1 !vec) (alt4 v p0 p1 131072))\n"
+           "           ((v2 !vec) (alt4-live v1 p0 p1 131072))\n"
+           "           ((v3 !vec) (cyc v2 p0 128 1024))\n"
+           "           ((v4 !vec) (cyc v3 p0 256 512))\n"
+           "           ((v5 !vec) (cyc v4 p0 1024 64))\n"
+           "           (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "      (print (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))) 0)))\n"))
+    (write-file w-no-src
+      (cat alt-fns
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* (((v !vec) (vec-make 40001 nil)) (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "         ((v1 !vec) (alt4 v p0 p1 131072))\n"
+           "         ((v2 !vec) (alt4-live v1 p0 p1 131072))\n"
+           "         ((v3 !vec) (cyc v2 p0 128 1024))\n"
+           "         ((v4 !vec) (cyc v3 p0 256 512))\n"
+           "         ((v5 !vec) (cyc v4 p0 1024 64))\n"
+           "         (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "    (print (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))) 0))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" w-ar-src "--out-obj" w-ar-bin)
+            "compile remset_alt wasm32 embedded (with-arena)")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" w-no-src "--out-obj" w-no-bin)
+            "compile remset_alt wasm32 embedded (no-arena)")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_alt wasm32 embedded: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);"
+                        "const buf=instance.exports.memory.buffer;const dv=new DataView(buf);"
+                        "const pg=buf.byteLength/65536;"
+                        "const cap=Number(dv.getBigInt64(4232,true));"
+                        "const maj=Number(dv.getBigInt64(4192,true));"
+                        "if(pg>32||cap>8192||maj!==0){console.error('UNBOUNDED pg='+pg+' cap='+cap+' maj='+maj);process.exit(1);}"
+                        "console.error('OK pg='+pg+' cap='+cap+' maj='+maj);"
+                        "})();"))
+               (ra (run-raw (list node "--no-warnings" "-e" js w-ar-bin)))
+               (rn (run-raw (list node "--no-warnings" "-e" js w-no-bin))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "4")
+                        (fx= (nth 0 rn) 0) (equal (first-line (nth 1 rn)) "4")))
+            (error (cat "remset_alt wasm32 embedded failed: ar=" (str (nth 0 ra)) "/" (first-line (nth 1 ra)) "/" (nth 2 ra)
+                        " no=" (str (nth 0 rn)) "/" (first-line (nth 1 rn)) "/" (nth 2 rn))) t)
+          (print (cat "PASS remset O(1) boundedness wasm32 --wasm-embedded (alt4+alt4-live+D=128+D=256+D=1024): arena["
+                      (first-line (nth 2 ra)) "] no-arena[" (first-line (nth 2 rn)) "]")))))
+    t))
+
+;; Verifies offline --image verification for arena-free and arena-using !f64-vec executables, plus bounded Wasm32
+;; --wasm-embedded fallback on a saturated 65,534-live-slot remset with 200,000 alternating writes.
+(def- run-image-and-patho-checks ((td str)) -> bool (!io !fs !exec)
+  (let ((noar-src (sh/path-join td "img_noar_f64v.aln"))
+        (noar-exe (sh/path-join td "img_noar_f64v"))
+        (noar-dmp (sh/path-join td "img_noar_f64v.mir"))
+        (ar-src (sh/path-join td "img_ar_f64v.aln"))
+        (ar-exe (sh/path-join td "img_ar_f64v"))
+        (ar-dmp (sh/path-join td "img_ar_f64v.mir"))
+        (p-src (sh/path-join td "patho_120001.aln"))
+        (p-wasm (sh/path-join td "patho_120001.wasm")))
+    (write-file noar-src
+      (cat "(def- fill ((v !f64-vec) (i i64)) -> !f64-vec\n"
+           "  (if (fx>= i 64) v (fill (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((v (fill (f64-vec-make 64 0.0) 0)))\n"
+           "    (print (str (f64->int (f64-vec-ref v 63)))) 0))\n"))
+    (write-file ar-src
+      (cat "(def- fill ((v !f64-vec) (i i64)) -> !f64-vec\n"
+           "  (if (fx>= i 64) v (fill (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((r (with-arena (f64->int (f64-vec-ref (fill (f64-vec-make 64 0.0) 0) 63)))))\n"
+           "    (print (str r)) 0))\n"))
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" noar-src
+                  "--arg" noar-exe "--arg" noar-dmp "--args" "(t)")
+            "dump offline --image (arena-free !f64-vec)")
+    (run-ok (list "./build/alien-ir-verify" "--image" noar-exe "--air-file" noar-dmp)
+            "alien-ir-verify --image (arena-free !f64-vec)")
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" ar-src
+                  "--arg" ar-exe "--arg" ar-dmp "--args" "(t)")
+            "dump offline --image (arena !f64-vec)")
+    (run-ok (list "./build/alien-ir-verify" "--image" ar-exe "--air-file" ar-dmp)
+            "alien-ir-verify --image (arena !f64-vec)")
+    (print "PASS offline alien-ir-verify --image (arena-free and arena !f64-vec f64-vec-set loops)")
+    (write-file p-src
+      (cat "(def- fill ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- alt ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+           "  (if (fx<= k 0) v\n"
+           "    (let* (((v1 !vec) (vec-set v 65534 nil))\n"
+           "           ((v2 !vec) (vec-set v1 65535 nil))\n"
+           "           ((v3 !vec) (vec-set v2 65534 p0))\n"
+           "           ((v4 !vec) (vec-set v3 65535 p1)))\n"
+           "      (alt v4 p0 p1 (fx- k 1)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* (((v !vec) (vec-make 120001 nil))\n"
+           "         (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "         ((v1 !vec) (fill v p0 0 65534))\n"
+           "         ((v2 !vec) (alt v1 p0 p1 200000)))\n"
+           "    (print (str (fx+ (int (car (vec-ref v2 65534))) (int (car (vec-ref v2 65535)))))) 0))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" p-src "--out-obj" p-wasm)
+            "compile patho_120001 wasm32 embedded")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] patho_120001 wasm32 embedded: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];const t0=Date.now();"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);const ms=Date.now()-t0;"
+                        "console.error('MS='+ms);if(ms>200){process.exit(1);}"
+                        "})();"))
+               (rp (run-raw (list node "--no-warnings" "-e" js p-wasm))))
+          (if (not (and (fx= (nth 0 rp) 0) (equal (first-line (nth 1 rp)) "4")))
+            (error (cat "patho_120001 wasm32 embedded failed: rc=" (str (nth 0 rp)) " out=" (first-line (nth 1 rp)) " err=" (nth 2 rp))) t)
+          (print (cat "PASS patho_120001 wasm32 --wasm-embedded (65534 live + 200k alt): " (first-line (nth 2 rp)))))))
+    t))
+
+;; Randomized nil/young-cons remset saturation, is-major drop, active with-arena dirty propagation,
+;; and post-GC survival harness verified across x86-64 (tight RLIMIT_AS), AArch64 qemu, and Wasm32.
+(def- run-remset-drop-survival-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_drop_surv.aln"))
+         (b-x64 (sh/path-join td "remset_drop_surv_x64"))
+         (b-a64 (sh/path-join td "remset_drop_surv_a64"))
+         (b-wc (sh/path-join td "remset_drop_surv_c.wasm"))
+         (b-we (sh/path-join td "remset_drop_surv_e.wasm")))
+    (write-file src
+      (cat "(def- rng-next ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))\n"
+           "(def- fill-init ((v !vec) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (let ((tag (fx+ i 100)))\n"
+           "      (fill-init (vec-set v i (cons tag (fx+ tag 7))) (fx+ i 1) n))))\n"
+           "(def- fill-exp ((ex !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+           "  (if (fx>= i n) ex (fill-exp (i64-vec-set ex i (fx+ i 100)) (fx+ i 1) n)))\n"
+           "(def- rand-mut ((v !vec) (n i64) (k i64) (seed i64)) -> !vec\n"
+           "  (if (fx<= k 0) v\n"
+           "    (let* ((s1 (rng-next seed))\n"
+           "           (idx (fxmod s1 n))\n"
+           "           (s2 (rng-next s1))\n"
+           "           (is-nil (fx= (fxand s2 3) 0)))\n"
+           "      (if is-nil\n"
+           "        (rand-mut (vec-set v idx nil) n (fx- k 1) s2)\n"
+           "        (let ((val (fx+ (fxand s2 1048575) 1)))\n"
+           "          (rand-mut (vec-set v idx (cons val (fx+ val 7))) n (fx- k 1) s2))))))\n"
+           "(def- rand-exp ((ex !i64-vec) (n i64) (k i64) (seed i64)) -> !i64-vec\n"
+           "  (if (fx<= k 0) ex\n"
+           "    (let* ((s1 (rng-next seed))\n"
+           "           (idx (fxmod s1 n))\n"
+           "           (s2 (rng-next s1))\n"
+           "           (is-nil (fx= (fxand s2 3) 0)))\n"
+           "      (rand-exp (i64-vec-set ex idx (if is-nil -1 (fx+ (fxand s2 1048575) 1))) n (fx- k 1) s2))))\n"
+           "(def- churn-gc ((n i64) (acc any)) -> i64\n"
+           "  (if (fx<= n 0) (if (pairp acc) (int (car acc)) 0)\n"
+           "    (churn-gc (fx- n 1) (cons n nil))))\n"
+           "(def- verify-all ((v vec) (ex i64-vec) (i i64) (n i64) (ok i64)) -> i64\n"
+           "  (if (fx>= i n) ok\n"
+           "    (let ((want (i64-vec-ref ex i)) (el (vec-ref v i)))\n"
+           "      (verify-all v ex (fx+ i 1) n\n"
+           "        (if (fx= want -1)\n"
+           "          (if (null el) (fx+ ok 1) ok)\n"
+           "          (if (and (pairp el) (fx= (int (car el)) want) (fx= (int (cdr el)) (fx+ want 7))) (fx+ ok 1) ok))))))\n"
+           "(def- run-case ((n i64) (steps i64)) -> i64\n"
+           "  (let* (((v0 !vec) (vec-make n nil))\n"
+           "         ((v1 !vec) (fill-init v0 0 n))\n"
+           "         ((v2 !vec) (rand-mut v1 n steps 424242))\n"
+           "         (_g1 (churn-gc 6000 nil))\n"
+           "         ((v3 !vec) (rand-mut v2 n (fx/ steps 2) 98765))\n"
+           "         (_g2 (churn-gc 6000 nil))\n"
+           "         ((e1 !i64-vec) (fill-exp (i64-vec-make n -1) 0 n))\n"
+           "         ((e2 !i64-vec) (rand-exp e1 n steps 424242))\n"
+           "         (e3 (rand-exp e2 n (fx/ steps 2) 98765))\n"
+           "         (ok1 (verify-all v3 e3 0 n 0))\n"
+           "         ;; Also verify with-arena active during remset saturation/drop + large old-gen alloc + post-exit GC survival.\n"
+           "         (av2 (with-arena (let* (((av !vec) (vec-make n nil))\n"
+           "                                 ((a1 !vec) (fill-init av 0 n))\n"
+           "                                 (_big (vec-make n (cons 3 10))))\n"
+           "                            (rand-mut a1 n (fx/ steps 2) 13579))))\n"
+           "         (_g3 (churn-gc 6000 nil))\n"
+           "         ((ae1 !i64-vec) (fill-exp (i64-vec-make n -1) 0 n))\n"
+           "         (ae2 (rand-exp ae1 n (fx/ steps 2) 13579))\n"
+           "         (ar-ok (verify-all av2 ae2 0 n 0)))\n"
+           "    (if (and (fx= ok1 n) (fx= ar-ok n)) 1 0)))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (run-case 16384 30000)))\n"
+           "  0)\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_drop_surv x64")
+    (let* ((prlim (sh/which "prlimit"))
+           (rx (if (null prlim)
+                 (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-x64 "--gc-size" "65536"))
+                 (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim "--as=8388608" b-x64 "--gc-size" "65536")))))
+      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "1")))
+        (error (cat "remset_drop_surv x64 failed: rc=" (str (nth 0 rx)) " out=" (first-line (nth 1 rx)) " err=" (nth 2 rx))) t)
+      (print "PASS remset randomized drop + arena dirty + post-GC survival x64 (RLIMIT_AS=8 MiB, GC64K)"))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_drop_surv a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_drop_surv aarch64: qemu-aarch64 not found")
+        (let ((ra (run-raw (list qemu b-a64 "--gc-size" "65536"))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "1")))
+            (error (cat "remset_drop_surv a64 failed: rc=" (str (nth 0 ra)) " out=" (first-line (nth 1 ra)) " err=" (nth 2 ra))) t)
+          (print "PASS remset randomized drop + arena dirty + post-GC survival aarch64 (qemu-aarch64, GC64K)"))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--wasm-max-pages" "64"
+                  "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile remset_drop_surv wasm32 compact")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--wasm-max-pages" "48"
+                  "--gc-size" "65536" "--file" src "--out-obj" b-we)
+            "compile remset_drop_surv wasm32 embedded")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_drop_surv wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
+                        "w.start(instance);})();"))
+               (rwc (run-raw (list node "--no-warnings" "-e" js b-wc)))
+               (rwe (run-raw (list node "--no-warnings" "-e" js b-we))))
+          (if (not (and (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "1")
+                        (fx= (nth 0 rwe) 0) (equal (first-line (nth 1 rwe)) "1")))
+            (error (cat "remset_drop_surv wasm32 failed: c=" (str (nth 0 rwc)) "/" (first-line (nth 1 rwc)) "/" (nth 2 rwc)
+                        " e=" (str (nth 0 rwe)) "/" (first-line (nth 1 rwe)) "/" (nth 2 rwe))) t)
+          (print "PASS remset randomized drop + arena dirty + post-GC survival wasm32 (--wasm-compact + --wasm-embedded)"))))
+    t))
+
+;; Verifies `is-major = 1` survives both `xa-try` `(error "boom")` unwind (`rt_sb_unlock_locks*`) and
+;; caught Path-C OOM after remembered-set saturation/drop, leaving 0 corrupted old-space slots after GC churn.
+(def- run-remset-unwind-is-major-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_unwind_ismajor.aln"))
+         (b-x64 (sh/path-join td "remset_unwind_ismajor_x64"))
+         (b-a64 (sh/path-join td "remset_unwind_ismajor_a64")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- fill-young ((v !vec) (n i64)) -> !vec\n"
+           "  (fill-p v (cons 424242 737373) 0 n))\n"
+           "(def- churn ((k i64) (acc any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0)\n"
+           "    (churn (fx- k 1) (cons 999999 888888))))\n"
+           "(def- count-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (count-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242) (fx= (int (cdr el)) 737373)) bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* (((v0 !vec) (vec-make 120001 nil))\n"
+           "         ((v1 !vec) (fill-young v0 70000))\n"
+           "         (e1 (xa-try (lambda () -> i64 (error \"boom\"))))\n"
+           "         (e2 (xa-try (lambda () -> i64 (len (vec-make 20000000 nil)))))\n"
+           "         (_c (churn 4000 nil))\n"
+           "         (bad (count-bad v1 0 70000 0)))\n"
+           "    (print (cat \"E1=\" (str (if (eq (at e1 0) 'err) 1 0))\n"
+           "                \" E2=\" (str (if (eq (at e2 0) 'err) 1 0))\n"
+           "                \" BAD=\" (str bad))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_unwind_ismajor x64")
+    (let* ((prlim (sh/which "prlimit"))
+           (rx (if (null prlim)
+                 (run-raw (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" b-x64 "--gc-size" "65536"))
+                 (run-raw (list prlim "--as=5242880" b-x64 "--gc-size" "65536"))))
+           (ox (first-line (nth 1 rx))))
+      (if (not (and (fx= (nth 0 rx) 0) (equal ox "E1=1 E2=1 BAD=0")))
+        (error (cat "remset_unwind_ismajor x64 failed: rc=" (str (nth 0 rx)) " out=" ox " err=" (nth 2 rx))) t)
+      (print (cat "PASS remset xa-try + Path-C OOM is-major preservation x64: " ox)))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_unwind_ismajor a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_unwind_ismajor aarch64: qemu-aarch64 not found")
+        (let* ((ra (run-raw (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" qemu b-a64 "--gc-size" "65536")))
+               (oa (first-line (nth 1 ra))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal oa "E1=1 E2=1 BAD=0")))
+            (error (cat "remset_unwind_ismajor a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
+          (print (cat "PASS remset xa-try + Path-C OOM is-major preservation aarch64: " oa)))))
+    t))
+
+;; Verifies O(cap) half-buffer linear-HT remset dedup stays fast on queue-style churn (`v[i%K]=nil` then fresh cons).
+(def- run-remset-queue-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_queue.aln"))
+         (b-x64 (sh/path-join td "remset_queue_x64"))
+         (b-a64 (sh/path-join td "remset_queue_a64"))
+         (b-w (sh/path-join td "remset_queue.wasm"))
+         (b-wc (sh/path-join td "remset_queue_c.wasm")))
+    (write-file src
+      (cat "(def- q-loop ((v !vec) (k i64) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (let* ((idx (fxmod i k))\n"
+           "           ((v1 !vec) (vec-set v idx nil))\n"
+           "           ((v2 !vec) (vec-set v1 idx (cons i (fx+ i 1)))))\n"
+           "      (q-loop v2 k (fx+ i 1) n))))\n"
+           "(def- run-k ((k i64) (steps i64)) -> i64\n"
+           "  (let* (((v !vec) (q-loop (vec-make 65536 nil) k 0 steps))\n"
+           "         (last (fxmod (fx- steps 1) k))\n"
+           "         (el (vec-ref v last)))\n"
+           "    (if (and (pairp el) (fx= (int (car el)) (fx- steps 1))) 1 0)))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((args (cli-args))\n"
+           "         (fast-p (and (pairp args) (equal (car args) \"wall\")))\n"
+           "         (ok (if fast-p (run-k 1000 5000000)\n"
+           "               (fx+ (run-k 16 100000) (fx+ (run-k 100 100000) (fx+ (run-k 1000 100000) (run-k 10000 100000)))))))\n"
+           "    (print (str ok)) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_queue x64")
+    (let* ((rx (run-raw (list b-x64 "--gc-size" "65536")))
+           (t0 (sys-time-ns))
+           (rw (run-raw (list b-x64 "--" "wall")))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "4")
+                    (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "1")))
+        (error (cat "remset_queue x64 failed: gc64=" (str (nth 0 rx)) "/" (first-line (nth 1 rx))
+                    " wall=" (str (nth 0 rw)) "/" (first-line (nth 1 rw)))) t)
+      (if (fx>= ms 450)
+        (error (cat "remset_queue x64 wall regression (K=1000, 5M steps): " (str ms) " ms >= 450 ms")) t)
+      (print (cat "PASS remset queue-style churn x64 (GC64K + K=1000 5M wall=" (str ms) " ms < 450 ms)")))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_queue a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_queue aarch64: qemu-aarch64 not found")
+        (let* ((ra (run-raw (list qemu b-a64 "--gc-size" "65536")))
+               (oa (first-line (nth 1 ra))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal oa "4")))
+            (error (cat "remset_queue a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
+          (print "PASS remset queue-style churn aarch64 (qemu-aarch64 GC64K)"))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--file" src "--out-obj" b-w)
+            "compile remset_queue wasm32")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile remset_queue wasm32 compact")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_queue wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
+                        "w.start(instance);})();"))
+               (rw (run-raw (list node "--no-warnings" "-e" js b-w)))
+               (rwc (run-raw (list node "--no-warnings" "-e" js b-wc))))
+          (if (not (and (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "4")
+                        (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "4")))
+            (error (cat "remset_queue wasm32 failed: w=" (str (nth 0 rw)) "/" (first-line (nth 1 rw))
+                        " wc=" (str (nth 0 rwc)) "/" (first-line (nth 1 rwc)))) t)
+          (print "PASS remset queue-style churn wasm32 (-O2 + --wasm-compact)"))))
+    t))
+
+;; Verifies arena-owned old-space / LOS vector in-place writability stays strictly O(n) across x86-64, AArch64, and Wasm32.
+(def- run-arena-los-writable-budget ((td str)) -> bool (!io !fs !exec)
+  (let* ((src "tests/regress/arena_los_vec_writable.aln")
+         (b-o1 (sh/path-join td "alw_o1"))
+         (b-o2 (sh/path-join td "alw_o2"))
+         (b-a64 (sh/path-join td "alw_a64"))
+         (b-w (sh/path-join td "alw.wasm"))
+         (b-wc (sh/path-join td "alw_c.wasm"))
+         (want "11111111"))
+    (run-ok (list "./build/alien" "--file" src "-O1" "--verify-ir" "--bin" b-o1) "compile alw x64 -O1")
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-o2) "compile alw x64 -O2")
+    (let* ((o1 (run-ok (list b-o1) "run alw x64 -O1"))
+           (o2 (run-ok (list b-o2) "run alw x64 -O2"))
+           (g64r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-o2 "--gc-size" "65536")))
+           (ab (parse-kv (cat (nth 1 g64r) (nth 2 g64r)) "ALLOC_BYTES=")))
+      (if (not (and (fx= (nth 0 g64r) 0) (equal (first-line o1) want) (equal (first-line o2) want) (equal (first-line (nth 1 g64r)) want)))
+        (error (cat "alw x64 mismatch: o1=" (first-line o1) " o2=" (first-line o2) " g64=" (first-line (nth 1 g64r)))) t)
+      (if (or (fx<= ab 0) (fx>= ab 30000000))
+        (error (cat "alw x64 GC64K ALLOC_BYTES O(n^2) regression: " (str ab))) t)
+      (print (cat "PASS arena_los_vec_writable x64 (-O1/-O2/GC64K --verify-ir): ALLOC_BYTES=" (str ab))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile alw a64 -O2")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] arena_los_vec_writable aarch64: qemu-aarch64 not found")
+        (let* ((gar (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-a64 "--gc-size" "65536")))
+               (aba (parse-kv (cat (nth 1 gar) (nth 2 gar)) "ALLOC_BYTES=")))
+          (if (not (and (fx= (nth 0 gar) 0) (equal (first-line (nth 1 gar)) want)))
+            (error (cat "alw a64 mismatch: " (first-line (nth 1 gar)))) t)
+          (if (or (fx<= aba 0) (fx>= aba 30000000))
+            (error (cat "alw a64 GC64K ALLOC_BYTES O(n^2) regression: " (str aba))) t)
+          (print (cat "PASS arena_los_vec_writable aarch64 (qemu-aarch64 GC64K): ALLOC_BYTES=" (str aba))))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--file" src "--out-obj" b-w)
+            "compile alw wasm32 -O2")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile alw wasm32 -O2 compact")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] arena_los_vec_writable wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);"
+                        "const buf=instance.exports.memory.buffer;"
+                        "const pg=buf.byteLength/65536;"
+                        "const ab=new DataView(buf).getBigInt64(4256,true);"
+                        "if(pg>256){console.error('OOM pages='+pg);process.exit(1);}"
+                        "if(ab<=0n||ab>=30000000n){console.error('O(n^2) wasm ALLOC_BYTES='+ab);process.exit(1);}"
+                        "})();"))
+               (ow1 (run-ok (list node "-e" js b-w) "run alw wasm32 -O2"))
+               (ow2 (run-ok (list node "-e" js b-wc) "run alw wasm32 -O2 compact")))
+          (if (not (and (equal (first-line ow1) want) (equal (first-line ow2) want)))
+            (error (cat "alw wasm32 mismatch: reg=" (first-line ow1) " compact=" (first-line ow2))) t)
+          (print "PASS arena_los_vec_writable wasm32 (Node -O2 + --wasm-compact GC64K, ALLOC_BYTES < 30MB)"))))
+    (run-remset-alt-check td)
+    (run-image-and-patho-checks td)
+    (run-remset-drop-survival-check td)
+    (run-remset-unwind-is-major-check td)
+    (run-remset-queue-check td)
+    ;; Non-arena, non-JIT --verify-ir grounding regression: affine vec update + xa-try (sets bit 256 sblj + bit 524288 noar).
+    (let ((noar-src (sh/path-join td "noar_try.aln"))
+          (noar-bin (sh/path-join td "noar_try")))
+      (write-file noar-src
+        (cat "(def- upd ((v !f64-vec) (i i64)) -> !f64-vec (if (fx>= i 16) v (upd (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+             "(def xa-cli-main () -> i64 (!io !try)\n"
+             "  (let ((v (upd (f64-vec-make 64 0.0) 0))\n"
+             "        (e (xa-try (lambda () -> i64 (error \"boom\")))))\n"
+             "    (print (str (fx+ (f64->int (f64-vec-ref v 15)) (if (eq (at e 0) 'err) 100 0)))) 0))\n"))
+      (run-ok (list "./build/alien" "--file" noar-src "-O2" "--verify-ir" "--bin" noar-bin) "compile noar_try --verify-ir")
+      (let ((on (run-ok (list noar-bin) "run noar_try")))
+        (if (not (equal (first-line on) "115")) (error (cat "noar_try mismatch: " (first-line on))) t))
+      (print "PASS no-arena + xa-try --verify-ir trampoline grounding"))
+    ;; ACR page-move regression: escaped arena-stamped old-space !i64-vec detaches via page-move (zeroes sender len)
+    ;; and receiver adopts it cleanly (zeros sender epoch so inner with-arena COW remains sound).
+    (let ((acr-mv-src (sh/path-join td "acr_arena_mv.aln"))
+          (acr-mv-bin (sh/path-join td "acr_arena_mv")))
+      (write-file acr-mv-src
+        (cat "(import acr_linear :as lin)\n"
+             "(def- fill-i64 ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i 200) v (fill-i64 (i64-vec-set v i (fx* i 7)) (fx+ i 1))))\n"
+             "(def- mv-peer ((me (pid any))) -> i64 !actors\n"
+             "  (let* (((v !i64-vec) (lin/recv-i64-vec 5000))\n"
+             "         (vlen (len v))\n"
+             "         (e10 (i64-vec-ref v 10))\n"
+             "         (e199 (i64-vec-ref v 199))\n"
+             "         (chk (with-arena (let ((c (i64-vec-set v 10 999))) (i64-vec-ref c 10)))))\n"
+             "    (send me (fx+ vlen (fx+ e10 (fx+ e199 chk)))) 0))\n"
+             "(def xa-cli-main () (!io !actors)\n"
+             "  (let* ((me (self))\n"
+             "         (w (spawn (lambda () (mv-peer me)) nil))\n"
+             "         ((v !i64-vec) (with-arena (fill-i64 (i64-vec-make 100000 1) 0)))\n"
+             "         (moved-rem (len (send w v)))\n"
+             "         (ans (int (cdr (recv-timeout 5000)))))\n"
+             "    (print (cat (str moved-rem) \" \" (str ans))) 0))\n"))
+      (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "--file" acr-mv-src "-O2" "--bin" acr-mv-bin) "compile acr_arena_mv")
+      (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" acr-mv-bin "--gc-size" "65536")))
+             (out (first-line (nth 1 r))))
+        (if (not (and (fx= (nth 0 r) 0) (equal out "0 102462")))
+          (error (cat "acr_arena_mv mismatch: rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))) t))
+      (print "PASS ACR page-move of escaped arena-stamped old-space !i64-vec (sender emptied, moved-rem=0)"))
+    t))
+
+;; Verifies Wasm32 --lib OOM recovery (both --wasm-no-eh + alien_wasm_reset and Wasm EH) preserves is-major=1 after
+;; remset ENOMEM drop + major-GC OOM (verify returns 1000000, zero corrupted pairs), and native (map-keys outer) compacts.
+(def- run-wasm-lib-oom-and-mapkeys-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((wsrc (sh/path-join td "wasm_lib_oom.aln"))
+         (wnoeh (sh/path-join td "wasm_lib_oom_noeh.wasm"))
+         (weh (sh/path-join td "wasm_lib_oom_eh.wasm"))
+         (msrc (sh/path-join td "map_keys_remset.aln"))
+         (mbin (sh/path-join td "map_keys_remset"))
+         (mdmp (sh/path-join td "map_keys_remset.mir"))
+         (node (sh/which "node")))
+    (write-file wsrc
+      (cat "(export-c \"setup\" setup () -> i64)\n"
+           "(export-c \"trigger_oom\" trigger-oom () -> i64)\n"
+           "(export-c \"verify\" verify () -> i64)\n"
+           "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (acc any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0) (churn (fx- k 1) (cons 999999 888888))))\n"
+           "(def- count-ok ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+           "  (if (fx>= i n) ok\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (count-ok v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242) (fx= (int (cdr el)) 737373)) (fx+ ok 1) ok)))))\n"
+           "(def setup () -> i64 !ffi\n"
+           "  (let* (((v0 !vec) (vec-make 70000 nil)) (p (cons 424242 737373)) (v1 (fill-p v0 p 0 70000)))\n"
+           "    (ffi-state-set v1) 70000))\n"
+           "(def trigger-oom () -> i64 (len (vec-make 1000000 nil)))\n"
+           "(def verify () -> i64 !ffi\n"
+           "  (let* ((_c (churn 5000 nil)) (v (ffi-state-get)) (ok (count-ok v 0 70000 0)))\n"
+           "    (if (fx= ok 70000) 1000000 ok)))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "--wasm-no-eh"
+                  "--wasm-max-pages" "40" "--gc-size" "65536" "-O2" "--file" wsrc "--out-obj" wnoeh)
+            "compile wasm_lib_oom (--wasm-no-eh)")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact"
+                  "--wasm-max-pages" "40" "--gc-size" "65536" "-O2" "--file" wsrc "--out-obj" weh)
+            "compile wasm_lib_oom (Wasm EH)")
+    (if (null node)
+      (print "[SKIP] wasm_lib_oom recovery: node not found")
+      (let* ((js (cat "const fs=require('fs');"
+                      "async function run(p,noeh){"
+                      "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),{});"
+                      "const e=instance.exports;if(Number(e.setup())!==70000)throw new Error('setup');"
+                      "let dv=new DataView(e.memory.buffer);"
+                      "if(dv.getBigInt64(4096+120,true)!==0n||dv.getBigInt64(4096+96,true)!==1n)throw new Error('setup-tc');"
+                      "let trapped=false;try{e.trigger_oom();}catch(_){trapped=true;}"
+                      "if(noeh&&!trapped)throw new Error('noeh-notrap');"
+                      "dv=new DataView(e.memory.buffer);"
+                      "if(dv.getBigInt64(4096+120,true)!==0n||dv.getBigInt64(4096+96,true)!==1n)throw new Error('oom-tc');"
+                      "if(noeh)e.alien_wasm_reset();"
+                      "const v=Number(e.verify());if(v!==1000000)throw new Error('verify='+v);}"
+                      "(async()=>{await run(process.argv[1],true);await run(process.argv[2],false);"
+                      "console.log('WASM_LIB_OOM_OK');})().catch(err=>{console.error(err);process.exit(1);});"))
+             (r (run-raw (list node "--no-warnings" "-e" js wnoeh weh))))
+        (if (not (and (fx= (nth 0 r) 0) (equal (first-line (nth 1 r)) "WASM_LIB_OOM_OK")))
+          (error (cat "wasm_lib_oom recovery failed: rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))) t)
+        (print "PASS Wasm32 --lib OOM recovery (--wasm-compact --wasm-no-eh + Wasm EH): is-major=1 preserved, verify=1000000")))
+    (write-file msrc
+      (cat "(def- build-outer ((i i64) (n i64) (m map)) -> map\n"
+           "  (if (fx>= i n) m\n"
+           "    (let ((k (map-put (map-put (make-map) 1 i) 2 (fx+ i 100000))))\n"
+           "      (build-outer (fx+ i 1) n (map-put m k i)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((outer (build-outer 0 20000 (make-map))) (ks (map-keys outer)))\n"
+           "    (print (str (length ks))) 0))\n"))
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" msrc
+                  "--arg" (sh/path-join td "map_keys_remset.img") "--arg" mdmp "--args" "(t)")
+            "dump map_keys_remset image")
+    (let ((mir (read-file mdmp)))
+      (if (fx< (string-find mir "rt_w1s_rem_compact" 0) 0)
+        (error "map_keys_remset failed to retain rt_w1s_rem_compact via rem-mut-p") t))
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" msrc "--bin" mbin) "compile map_keys_remset")
+    (let* ((rm (run-raw (list mbin "--gc-size" "65536")))
+           (om (first-line (nth 1 rm))))
+      (if (not (and (fx= (nth 0 rm) 0) (equal om "20000")))
+        (error (cat "map_keys_remset run failed: rc=" (str (nth 0 rm)) " out=" om " err=" (nth 2 rm))) t)
+      (print "PASS native (map-keys outer) retains rt_w1s_rem_compact and completes cleanly under GC64K"))
+    t))
+
 ;; Entry point running the full non-moving LOS and ACR sizing multi-target torture suite.
 (def xa-cli-main () (!io !fs !exec !try)
   (sh/with-temp-dir "gc-los-nonmoving"
@@ -600,5 +1202,7 @@
           (run-acr-suite td)
           (run-cross-targets td core-aln want)
           (run-lib-slab-teardown td)
+          (run-arena-los-writable-budget td)
+          (run-wasm-lib-oom-and-mapkeys-check td)
           (print "PASS gc_los_nonmoving_test (all targets)")
           0)))))

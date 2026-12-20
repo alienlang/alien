@@ -388,31 +388,8 @@
     (xa-air-m4b-write-cstr-fd2 "m4b_msg_bad_cli")
     (mov-ri 7 2) (mov-ri 0 231) (syscall)))
 
-;; Emit shared x86-64 out-of-line slow half `rt_x64_wr_slow(r10=obj) -> r10=0|1` of `rt_w1d_vec_writable` (0 pushes,
-;; clobbers only r10/r11/RFLAGS; works in both gs: and tc-r15 modes): checks arena/sandbox guards, old-gen range, and
-;; exclusive LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). On a regular-thread (`non-main != 2`) exclusive
-;; LOS hit, self-heals TC+73936 = 2 for the inline loop fast path; pool workers (`non-main == 2`) keep in-place writes
-;; on their own slabs without arming TC+73936.
-(def- xa-air-m4b-tramp-wr-slow-onto (acc)
-  (xa-asm acc
-    (label "rt_x64_wr_slow") (mov-rr 11 10)
-    (mov-rgs 10 65488) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rgs 10 65496) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rgs 10 320) (test-rr 10 10) (jcc "e" ".Lm4b_wrs_sbok") (cmp-ri 10 3) (jcc "ne" ".Lm4b_wrs_no")
-    (label ".Lm4b_wrs_sbok") (mov-rgs 10 40) (cmp-rr 11 10) (jcc "b" ".Lm4b_wrs_slab")
-    (mov-rgs 10 56) (cmp-rr 11 10) (jcc "b" ".Lm4b_wrs_yes")
-    (label ".Lm4b_wrs_slab")
-    (mov-rr 10 11) (and-ri 10 4095) (cmp-ri 10 48) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rm 10 11 0) (and-ri 10 4) (jcc "e" ".Lm4b_wrs_no")
-    (mov-rm 10 11 -40) (cmp-ri 10 1) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rm 10 11 0) (shr-ri 10 8) (add-rr 10 11)
-    (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
-    (mov-gsi64 73936 2)
-    (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
-    (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret)))
-
-;; Emit M4b `rt_gc_entry` (when `gc-p`), `rt_x64_wr_slow` (when `wr-p`), `rt_call_clo`, `rt_tail_guard*`, `rt_call_clo_vec`.
+;; Emit M4b `rt_gc_entry` (when `gc-p`), `rt_x64_wr_slow` (when `wr-p`: `'noar` omits dead arena-epoch path),
+;; `rt_call_clo`, `rt_tail_guard*`, `rt_call_clo_vec`.
 (def xa-air-m4b-tramp-clo-ir-shaken (acc tc-r15-p gc-p tguard-p cvec-p wr-p)
   (let* ((a00
            (cond
@@ -429,7 +406,7 @@
                 (push 5) (mov-rr 5 4) (push-i 3) (push 3) (push 14) (push 15)
                 (call "rt_gc_run")
                 (pop 15) (pop 14) (pop 3) (mov-rr 4 5) (pop 5) (ret)))))
-         (a0 (if wr-p (xa-air-m4b-tramp-wr-slow-onto a00) a00))
+         (a0 (if wr-p (xa-air-m4b-tramp-wr-slow-onto a00 (not (eq wr-p 'noar))) a00))
          (a1 (xa-air-m4b-tramp-clo-ir-core-a a0))
          (a2 (if tguard-p (xa-air-rt-emit-tail-guard-x64-onto a1) a1)))
     (if cvec-p (xa-air-m4b-tramp-clo-ir-opts-b a2) a2)))
@@ -858,7 +835,8 @@
        (if sblj-p (xa-air-m4b-tramp-sblj-raw-ir a1 tc-r15-p) a1)))))
 
 ;; Assemble the x86-64 static ELF startup and trampoline prefix according to bitmask `mask`:
-;; 1=cli-main, 2=gc_entry, 4=try/unwind, 8=clone_thread, 16=full-sb-jit, 32=tail_guard, 64=call_clo_vec, 128=dashdash, 256=sblj+raw-jit, 512=crc32c.
+;; 1=cli-main, 2=gc_entry, 4=try/unwind, 8=clone_thread, 16=full-sb-jit, 32=tail_guard, 64=call_clo_vec, 128=dashdash,
+;; 256=sblj+raw-jit, 512=crc32c, 1024=catch_barrier, 2048=wr_slow, 4096..262144=cpu/time/copy/otel/bmi2, 524288=wr_slow_noar.
 (def xa-air-m4b-trampoline-ir-mask (mask)
   (let* ((cli-main-p (not (fx= (fxand mask 1) 0)))
          (gc-p (not (fx= (fxand mask 2) 0)))
@@ -870,7 +848,12 @@
          (dd-p (not (fx= (fxand mask 128) 0)))
          (sblj-p (not (fx= (fxand mask 256) 0)))
          (crc-p (not (fx= (fxand mask 512) 0)))
-         (catch-p (not (fx= (fxand mask 1024) 0))) (wr-p (not (fx= (fxand mask 2048) 0)))
+         (catch-p (not (fx= (fxand mask 1024) 0)))
+         (wr-p
+           (cond
+             ((fx= (fxand mask 2048) 0) nil)
+             ((not (fx= (fxand mask 524288) 0)) 'noar)
+             (t t)))
          (sse41-p (fxor (if (not (fx= (fxand mask 4096) 0)) 1 0)
                         (fxor (if (not (fx= (fxand mask 8192) 0)) 2 0) (if (not (fx= (fxand mask 131072) 0)) 4 0))))
          (otel-p (not (fx= (fxand mask 65536) 0)))
