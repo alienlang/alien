@@ -52,13 +52,13 @@ Every non-Alien arm uses only stock host compilers/runtimes with zero external p
 
 Every eligible arm is verified via exact full-output **SHA-256** against all other arms before any timed round starts. Each timed sample records `wait4` wall time (`CLOCK_MONOTONIC`), user+sys CPU time, peak RSS, and (for Alien arms) `--gc-stats` `ALLOC_BYTES`, along with host `uptime` before and after the run.
 
-## Latest Verified Results (`results.json`, CPU 68, 7 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (`results.json`, CPU 154, 9 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-6/6 `#1` across all eligible arms (`template` has no C/Rust arm; exact full-output SHA-256 parity across every arm):
+6/6 `#1` across all eligible arms (`template` has no C/Rust arm; exact full-output SHA-256 parity across every arm; `2.23x` equal-suite geomean vs best native):
 
-- **`regex-scan` (`#1` overall):** Alien **`36.79 ms` CPU / `37.34 ms` wall** (**3.19x** faster than Rust `117.54 ms`, **4.25x** Node `156.42 ms`, **6.62x** C `243.55 ms`, **8.60x** Python `316.56 ms`, **25.1x** Go `922.88 ms`).
-- **`regex-cap` (`#1` overall):** Alien **`26.17 ms` CPU / `26.78 ms` wall** (**2.57x** faster than Python `67.14 ms`, **2.91x** Node `76.03 ms`, **4.67x** C `122.27 ms`, **7.35x** Rust `192.44 ms`, **13.8x** Go `361.85 ms`).
-- **`regex-redos` (narrow `#1` vs C):** Alien **`0.45 ms` CPU / `0.56 ms` wall** (**1.07x** faster than C `0.49 ms` CPU / `0.59 ms` wall, `33 us` CPU margin; beats Rust `0.65 ms`, Go `1.13 ms`, Node `1,300 ms`, Python `1,408 ms`).
-- **`csv` (`#1` overall):** Alien **`31.11 ms` CPU / `32.35 ms` wall** (**1.17x** faster than C `36.41 ms` CPU / `36.94 ms` wall at lower RSS `32,260` vs `43,828 KiB`, **1.39x** Rust `43.18 ms`, **3.09x** Go `96.01 ms`, **10.8x** Node `335.25 ms`, **13.1x** Python `406.31 ms`).
-- **`template` (`#1` overall):** Alien **`3.67 ms` CPU / `3.81 ms` wall** (**4.39x** faster than Go `16.07 ms`, **7.79x** Python `28.55 ms`, **14.1x** Node `51.52 ms`).
-- **`datetime` (`#1` overall):** Alien **`19.80 ms` CPU / `20.11 ms` wall** (**1.16x** faster than C `23.01 ms`, **1.61x** Rust `31.98 ms`, **5.06x** Go `100.12 ms`, **28.7x** Node `568.24 ms`, **55.2x** Python `1,092.17 ms`).
+- **`regex-scan` (`#1` overall):** Alien **`31.11 ms` CPU / `31.55 ms` wall** (**3.81x** faster than Rust `118.40 ms`, **5.02x** Node `156.19 ms`, **7.85x** C `244.31 ms`, **10.21x** Python `317.75 ms`, **29.71x** Go `924.29 ms`).
+- **`regex-cap` (`#1` overall):** Alien **`23.02 ms` CPU / `23.52 ms` wall** (**3.02x** faster than Python `69.63 ms`, **3.43x** Node `78.87 ms`, **5.28x** C `121.51 ms`, **8.48x** Rust `195.30 ms`, **15.66x** Go `360.64 ms`).
+- **`regex-redos` (`#1` overall):** Alien **`0.60 ms` CPU / `0.71 ms` wall** (**1.10x** faster than C `0.66 ms` CPU / **1.08x** wall `0.77 ms`; beats Rust `0.88 ms`, Go `1.36 ms`, Node `1,310.16 ms`, Python `1,397.56 ms`).
+- **`csv` (`#1` overall):** Alien **`31.49 ms` CPU / `31.95 ms` wall** (**1.13x** faster than C `35.60 ms` CPU / `36.09 ms` wall at lower RSS `31,872` vs `43,828 KiB`, **1.38x** Rust `43.53 ms`, **3.04x** Go `95.88 ms`, **10.66x** Node `335.85 ms`, **12.73x** Python `400.94 ms`).
+- **`template` (`#1` overall):** Alien **`3.53 ms` CPU / `3.71 ms` wall** (**4.43x** faster than Go `15.64 ms`, **8.57x** Python `30.22 ms`, **14.97x** Node `52.79 ms`).
+- **`datetime` (`#1` overall):** Alien **`20.50 ms` CPU / `20.75 ms` wall** (**1.15x** faster than C `23.49 ms`, **1.58x** Rust `32.41 ms`, **4.99x** Go `102.25 ms`, **27.93x** Node `572.44 ms`, **54.17x** Python `1,110.29 ms`).
