@@ -1,0 +1,133 @@
+;;; test_alien_pure.aln -- Pure-Alien Gate C Test Suite
+;;; Verifies audio_planner, audio_ckpt_plan, audio_wav, audio_bpe, and audio_longform.
+
+(import audio_planner :as pl)
+(import audio_ckpt_plan :as ckpt)
+(import audio_wav :as awav)
+(import audio_bpe :as bpe)
+(import audio_longform :as lf)
+
+(def check ((cond-val bool) (msg str)) -> i64 !io
+  (if cond-val 0 (progn (print (cat "FAIL: " msg)) 1)))
+
+(def hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def raw-to-hex-go ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+      (raw-to-hex-go s2 s (fx+ i 1) n))))
+
+(def raw-to-hex ((s str)) -> str
+  (strbuf-to-str (raw-to-hex-go (strbuf-new 512) s 0 (len s))))
+
+(def test-planner () -> i64 !io
+  (let* ((p1 (pl/compute-audio-plan 1 1 224 445 0 0))
+         (p8 (pl/compute-audio-plan 8 5 224 445 0 4))
+         (p32 (pl/compute-audio-plan 32 1 224 445 1 8))
+         (pbad-k (pl/compute-audio-plan 1 1 224 445 0 3))
+         (pbad-r (pl/compute-audio-plan 32 6 224 445 0 0))
+         (f0 (check (fx= (pl/audioplan-valid p1) 1) "p1 valid"))
+         (f1 (check (fx= (pl/verify-work-liveness p1) 1) "p1 liveness"))
+         (f2 (check (fx= (pl/verify-work-liveness p8) 1) "p8 liveness"))
+         (f3 (check (fx= (pl/verify-work-liveness p32) 1) "p32 fp8 liveness"))
+         (f4 (check (fx= (pl/audioplan-valid pbad-k) 0) "burst_k=3 rejected"))
+         (f5 (check (fx= (pl/audioplan-valid pbad-r) 0) "32*6=192>160 rejected"))
+         (f6 (check (fx= (len (pl/plan-to-le-bytes p8)) 256) "plan 256 bytes"))
+         (f7 (check (fx> (pl/enumerate-cublas-plan-keys 32 5 t) 0) "plan keys > 0")))
+    (print (cat "PLAN_RAW256_B1M1=" (raw-to-hex (pl/plan-to-le-bytes p1))))
+    (print (cat "PLAN_RAW256_B8M5=" (raw-to-hex (pl/plan-to-le-bytes p8))))
+    (print (cat "PLAN_RAW256_B32M1_FP8=" (raw-to-hex (pl/plan-to-le-bytes p32))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+
+(def test-resampler () -> i64 !io
+  ;; Constant DC signal = 0.75 at 8000, 44100, 48000 Hz -> interior DC preserved to < 1e-6
+  (let* ((dc48 (f64-vec-make 480 0.75))
+         (r48 (awav/resample-kaiser-sinc dc48 48000 16000))
+         (mid48 (f64-vec-ref r48 80))
+         (err48 (let ((d (f64- mid48 0.75))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (dc44 (f64-vec-make 441 0.5))
+         (r44 (awav/resample-kaiser-sinc dc44 44100 16000))
+         (mid44 (f64-vec-ref r44 80))
+         (err44 (let ((d (f64- mid44 0.5))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (dc8 (f64-vec-make 160 0.25))
+         (r8 (awav/resample-kaiser-sinc dc8 8000 16000))
+         (mid8 (f64-vec-ref r8 160))
+         (err8 (let ((d (f64- mid8 0.25))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (f0 (check (f64< err48 1.0e-6) "48k DC preservation"))
+         (f1 (check (f64< err44 1.0e-6) "44.1k DC preservation"))
+         (f2 (check (f64< err8 1.0e-6) "8k DC preservation"))
+         (f3 (check (fx= (len (awav/pack-f64-vec-to-f32-le r48)) (fx* (len r48) 4)) "f32 pack len")))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+(def test-bpe-and-utf8 () -> i64 !io
+  ;; Test exact GPT-2 byte bijection, mini BPE encode/decode, and lossy U+FFFD UTF-8 decode.
+  (let* ((vj "{\"a\":0,\"b\":1,\"ab\":2,\"c\":3,\"abc\":4,\"\\u0120\":5}")
+         (mj "#version: 0.2\na b\nab c\n")
+         (aj "{\"<|startoftranscript|>\":50258,\"<|en|>\":50259}")
+         (v (bpe/bpe-load-from-strings vj mj aj))
+         (ids (bpe/bpe-encode v "<|startoftranscript|><|en|>abc"))
+         (raw (bpe/bpe-decode-raw-bytes v ids t))
+         ;; Invalid UTF-8 byte 0xFF -> U+FFFD (3 bytes: EF BF BD)
+         (bad-raw (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 65) 255)))
+         (lossy (bpe/utf8-decode-lossy bad-raw))
+         ;; Unicode Ch. 3 maximal subpart: truncated 3-byte prefix E2 82 -> ONE U+FFFD (3 bytes, not 6!)
+         (trunc3 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 226) 130)))
+         (lossy3 (bpe/utf8-decode-lossy trunc3))
+         ;; Truncated 4-byte prefix F0 9F 98 -> ONE U+FFFD (3 bytes, not 9!)
+         (trunc4 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 240) 159) 152)))
+         (lossy4 (bpe/utf8-decode-lossy trunc4))
+         (f0 (check (bpe/bpevocab-ok v) "bpe load ok"))
+         (f1 (check (and (fx= (len ids) 3)
+                         (fx= (vec-ref ids 0) 50258)
+                         (fx= (vec-ref ids 1) 50259)
+                         (fx= (vec-ref ids 2) 4)) "bpe encode special+merge"))
+         (f2 (check (equal raw "abc") "bpe decode raw"))
+         (f3 (check (and (fx= (len lossy) 4)
+                         (fx= (byte lossy 0) 65)
+                         (fx= (byte lossy 1) 239)
+                         (fx= (byte lossy 2) 191)
+                         (fx= (byte lossy 3) 189)) "utf8 lossy U+FFFD"))
+         (f4 (check (fx= (len lossy3) 3) "utf8 maximal subpart 3-byte prefix -> 1 U+FFFD"))
+         (f5 (check (fx= (len lossy4) 3) "utf8 maximal subpart 4-byte prefix -> 1 U+FFFD")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+(def test-longform () -> i64 !io
+  ;; Multi-pair unfinished-suffix fixture: [ts0(50365), 100, ts5(50370), ts5(50370), 200, ts10(50375), ts10(50375), 300, EOT(50257)]
+  ;; Pairs at indices 3 and 6 -> single_end = false -> slices = [3, 7]
+  ;; seg0 = [50365, 100, 50370] -> start=0.0, end=0.10
+  ;; seg1 = [50370, 200, 50375, 50375] -> end_idx=-2 -> end=0.20 (NOT -1!), advance = 10*2 = 20 frames!
+  (let* ((seq (vec 50365 100 50370 50370 200 50375 50375 300 50257))
+         (rr (lf/retrieve-segment seq 0 3000))
+         (segs (lf/retrieveresult-segments rr))
+         (adv (lf/retrieveresult-advance-frames rr))
+         (c200 (lf/plan-pass1-chunks 200))
+         (c201 (lf/plan-pass1-chunks 201))
+         (c480005 (lf/plan-pass1-chunks 480005))
+         (f0 (check (fx= (len segs) 2) "2 emitted segments"))
+         (f1 (check (fx= adv 20) "advance=20 frames on unfinished suffix"))
+         (f2 (check (fx= (len c200) 0) "total=200 rejected by Pass 1 planner"))
+         (f3 (check (fx= (len c201) 1) "total=201 admitted by Pass 1 planner"))
+         (f4 (check (fx= (len c480005) 2) "total=480005 yields 2 chunks (trailing 5 samples)")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+(def test-ckpt-dup () -> i64 !io
+  ;; Duplicate-key JSON must be rejected by verify-safetensors-header.
+  (let* ((dup "{\"a\":1,\"a\":2}")
+         (r (ckpt/verify-safetensors-header dup 0))
+         (f0 (check (not (ckpt/ckptcheckresult-ok r)) "duplicate-key JSON rejected"))
+         (f1 (check (fx= (len (ckpt/pinned-suppress-tokens)) 88) "88 pinned suppress tokens")))
+    (fx+ f0 f1)))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((r0 (test-planner))
+         (r1 (test-resampler))
+         (r2 (test-bpe-and-utf8))
+         (r3 (test-longform))
+         (r4 (test-ckpt-dup))
+         (tot (fx+ r0 (fx+ r1 (fx+ r2 (fx+ r3 r4))))))
+    (if (fx= tot 0)
+      (progn (print "ALL_PURE_ALIEN_TESTS_PASS") 0)
+      (progn (print (cat "FAILED_COUNT=" (str tot))) 1))))
