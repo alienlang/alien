@@ -1,0 +1,122 @@
+#!/usr/bin/env alien-run
+;;; bench/symbolic_lisp/run.aln -- Compile and parity-check the untyped symbolic Lisp benchmark
+;;; Builds bench/symbolic_lisp/symbolic_lisp.aln with build/alien-compiler at -O1 and -O2 into /tmp,
+;;; executes -O1, -O2, and -O2 --gc-size 65536, checks verify=OK and identical checksums across all
+;;; three arms, cleans up temporary binaries, and prints a concise compile and runtime summary.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Resolve the directory holding this script via ALIEN_SCRIPT_PATH or the current directory.
+(def- script-dir () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH")))
+         (sp (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") "")))
+    (if (fx> (len sp) 0)
+      (let ((rp (sh/realpath sp)))
+        (sh/dirname (if (null rp) sp rp)))
+      (sh/path-join (sh/cwd) "bench/symbolic_lisp"))))
+
+;; Extract the non-whitespace value token immediately after key in text, or "" if missing.
+(def- token-after ((tx str) (key str)) -> str
+  (let ((pos (string-find tx key 0)))
+    (if (fx< pos 0)
+      ""
+      (let ((start (fx+ pos (len key))))
+        (sub tx start (scan-token-end tx start (len tx)))))))
+
+;; Scan forward from i until ASCII whitespace or end of string.
+(def- scan-token-end ((tx str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (let ((b (byte tx i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    i
+    (scan-token-end tx (fx+ i 1) n)))
+
+;; Compile src with comp using compiler entry into out-elf; returns (ok-p compile-ns elf-bytes msg).
+(def- compile-arm ((comp str) (entry str) (src str) (out-elf str)) -> (tuple bool i64 i64 str) (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (res (sh/exec-cmd (list comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
+         (t1 (sys-time-ns))
+         (dt (let ((d (fx- t1 t0))) (if (fx> d 0) d 1))))
+    (if (not (fx= (at res 0) 0))
+      (vec nil dt 0 (cat "compile failed (" entry "): " (at res 2) " " (at res 1)))
+      (let ((sz (sh/file-size out-elf)))
+        (if (or (null sz) (fx<= sz 0))
+          (vec nil dt 0 (cat "missing output binary: " out-elf))
+          (vec t dt sz ""))))))
+
+;; Run one compiled binary arm with extra argv; returns (ok-p median-us checksum verify-token raw).
+(def- run-arm ((argv (list str))) -> (tuple bool str str str str) !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (if (not (fx= (at res 0) 0))
+      (vec nil "" "" "" (cat "exec failed (" (str (at res 0)) "): " (at res 2) " " (at res 1)))
+      (let* ((out (s/trim (at res 1)))
+             (med (token-after out "median_us="))
+             (chk (token-after out "checksum="))
+             (ver (token-after out "verify="))
+             (ok (and (equal ver "OK") (fx> (len med) 0) (fx> (len chk) 0))))
+        (vec ok med chk ver out)))))
+
+;; Parse optional --iters N and --kernel K flags passed to run.aln.
+(def- parse-runner-args ((args (list str)) (iters str) (kernel str)) -> (tuple bool str str str)
+  (if (null args)
+    (vec t iters kernel "")
+    (let ((flag (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal flag "--iters")
+         (if (null rest)
+           (vec nil iters kernel "missing value for --iters")
+           (parse-runner-args (cdr rest) (car rest) kernel)))
+        ((equal flag "--kernel")
+         (if (null rest)
+           (vec nil iters kernel "missing value for --kernel")
+           (parse-runner-args (cdr rest) iters (car rest))))
+        (t (vec nil iters kernel (cat "unknown option: " flag)))))))
+
+;; Execute the compile, 3-arm execution, parity verification, and summary reporting in work dir.
+(def- execute-bench ((comp str) (src str) (work str) (iters str) (kernel str)) -> i64 (!io !fs !exec)
+  (let* ((elf-o1 (sh/path-join work "symbolic_lisp_o1"))
+         (elf-o2 (sh/path-join work "symbolic_lisp_o2"))
+         (c1 (compile-arm comp "xa-compile-air-m4b-elf-packed" src elf-o1))
+         (c2 (compile-arm comp "xa-compile-air-m4b-elf-o2" src elf-o2)))
+    (cond
+      ((not (at c1 0)) (progn (print-err (at c1 3)) 1))
+      ((not (at c2 0)) (progn (print-err (at c2 3)) 1))
+      (t
+       (let* ((extra (list "--iters" iters "--kernel" kernel))
+              (r1 (run-arm (cons elf-o1 extra)))
+              (r2 (run-arm (cons elf-o2 extra)))
+              (r3 (run-arm (append (list elf-o2 "--gc-size" "65536") extra))))
+         (cond
+           ((not (at r1 0)) (progn (print-err (cat "O1 run failed: " (at r1 4))) 1))
+           ((not (at r2 0)) (progn (print-err (cat "O2 run failed: " (at r2 4))) 1))
+           ((not (at r3 0)) (progn (print-err (cat "64K-GC run failed: " (at r3 4))) 1))
+           ((or (not (equal (at r1 2) (at r2 2))) (not (equal (at r2 2) (at r3 2))))
+            (progn
+              (print-err (cat "CHECKSUM MISMATCH: O1=" (at r1 2) " O2=" (at r2 2) " 64K-GC=" (at r3 2)))
+              1))
+           (t
+            (print (cat "symbolic_lisp compile: -O1 " (s/fmt-ms-from-ns (at c1 1)) " ms (" (str (at c1 2)) " B)"
+                        " | -O2 " (s/fmt-ms-from-ns (at c2 1)) " ms (" (str (at c2 2)) " B)"))
+            (print (cat "symbolic_lisp runtime (" kernel ", iters=" iters "):"
+                        " -O1 " (at r1 1) " us"
+                        " | -O2 " (at r2 1) " us"
+                        " | -O2 64K-GC " (at r3 1) " us"))
+            (print (cat "PARITY OK: -O1 == -O2 == 64K-GC checksum=" (at r2 2) " verify=OK"))
+            0)))))))
+
+;; Runner entry point: validates tools, compiles into a temp /tmp directory, verifies parity, and cleans up.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((sdir (script-dir))
+         (root (sh/dirname (sh/dirname sdir)))
+         (src (sh/path-join sdir "symbolic_lisp.aln"))
+         (comp (sh/path-join root "build/alien-compiler"))
+         (parsed (parse-runner-args (cdr (sys-argv)) "3" "all")))
+    (cond
+      ((not (at parsed 0)) (progn (print-err (at parsed 3)) 2))
+      ((not (sh/exec-p comp)) (progn (print-err (cat "compiler not executable: " comp)) 2))
+      ((not (sh/file-p src)) (progn (print-err (cat "benchmark source missing: " src)) 2))
+      (t
+       (let* ((work (sh/mktemp-dir "symbolic_lisp_bench"))
+              (rc (execute-bench comp src work (at parsed 1) (at parsed 2))))
+         (sh/rm-rf work)
+         rc)))))
