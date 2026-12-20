@@ -194,6 +194,7 @@
              (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
               (let ((r (xa-be-wasm-push-vbin ins op fx mc acc))) (list (car r) (cdr r) 123)))
              (("v.shr" "v.sqrt") (let ((r (if (equal op "v.shr") (xa-be-wasm-vpush2 (nth 0 args) (nth 1 args) 14 fx mc acc) (xa-be-wasm-push-vsqrt ins fx mc acc)))) (list (car r) (cdr r) 123)))
+             ("v.select" (let ((r (xa-be-wasm-push-vsel ins fx mc acc))) (list (car r) (cdr r) 123)))
              (else (xa-be-wasm-push-unary ins op fx mc acc)))))
     (cons (xa-be-wasm-conv (nth 2 res) want (nth 0 res)) (nth 1 res))))
 

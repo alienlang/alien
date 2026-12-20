@@ -625,7 +625,7 @@
     (t nil)))
 
 ;; AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add,
-;; store, `f64` min (lowered via `vminpd`), unlowered `f64` xor, a 128-bit load, and 256-bit `i64`/`i8`/`f32` broadcasts.
+;; store, `f64` min (lowered via `vminpd`), unlowered `i64` cmpeq, a 128-bit load, and 256-bit `i64`/`i8`/`f32` broadcasts.
 (def- xa-be-x64-st-avx2-alloc-src ()
   "(air-module avx2_alloc (attrs privileged)
      (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()
@@ -640,7 +640,7 @@
          (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))
          (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))
          (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))
-         (= (x (vec f64 4)) (v.xor a c))
+         (= (x (vec i64 4)) (v.cmpeq m m))
          (ret))))")
 
 ;; Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
@@ -667,8 +667,8 @@
     (xa-be-x64-st-avx2-bad-go insts valtbl vmap lm (fx- k 1) (cons (xa-be-x64-wide-inst-bad-p (vec-ref insts k) valtbl vmap lm) acc))))
 
 ;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-;; registers only the unlowered 256-bit `f64` xor is reported (`f32` literal splat and 256-bit `f64` min now lower
-;; natively); a load whose base and offset both sit in stack slots is reported while one spilled address
+;; registers only the unlowered 256-bit `i64` cmpeq is reported (`f32` literal splat, 256-bit `f64` min, and 256-bit
+;; `f64` xor now lower natively); a load whose base and offset both sit in stack slots is reported while one spilled address
 ;; operand (loaded into r11) is not; an `i64` or `u8` splat lowers from a register or a slot (through r11);
 ;; a spilled 256-bit result or operand and an unallocated stored value are reported; a 128-bit load
 ;; never is. Returns the failure list.

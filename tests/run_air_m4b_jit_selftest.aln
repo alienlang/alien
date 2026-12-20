@@ -777,6 +777,40 @@
           (let ((ap (sh/abs-path tmp)))
             (vec t (if (null ap) tmp ap) t "")))))))
 
+;; Verify raw stored f32 bytes via `bytes-from-tvec` + `bytes-u32-at` on `inv-snan-sel!` and `copy-f32!` at -O1 and -O2
+;; (both AVX2 and ALIEN_NO_AVX2=1), ensuring sNaN 0x7f800001 (2139095041) quiets to 0x7fc00001 (2143289345) in memory.
+(def- sec-2g-lvf-snan-raw-bytes (ctx pass) (!fs !exec)
+  (let* ((src (write-src ctx "lvf_snan_raw.aln"
+"(def- inv-snan-sel! ((i i64) (n i64) (src &f32-vec) (bits i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let ((x (f32-vec-ref src i)) (k (f32-bits->f64 bits)))
+      (inv-snan-sel! (fx+ i 1) n src bits (f32-vec-set dst i (if (f64> x 0.0) k x))))))
+(def- copy-f32! ((i i64) (n i64) (src &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst (copy-f32! (fx+ i 1) n src (f32-vec-set dst i (f32-vec-ref src i)))))
+(def main () -> (list i64)
+  (let* ((n 16)
+         (src (f32-vec-make n 1.0))
+         (sn (inv-snan-sel! 0 n src 2139095041 (f32-vec-make n 0.0)))
+         (raw-in (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2139095041) 0 n) 0 n))
+         (cp (copy-f32! 0 n raw-in (f32-vec-make n 0.0))))
+    (list (bytes-u32-at (bytes-from-tvec sn 0 1) 0)
+          (bytes-u32-at (bytes-from-tvec sn 8 1) 0)
+          (bytes-u32-at (bytes-from-tvec cp 0 1) 0)
+          (bytes-u32-at (bytes-from-tvec cp 8 1) 0))))
+"))
+         (a (ctx-alien ctx))
+         (c (ctx-comp ctx))
+         (want "(2143289345 2143289345 2143289345 2143289345)"))
+    (run-checks
+      (list
+        (list "-O1 JIT inv-snan-sel!/copy-f32! raw stored sNaN quieting"
+              (list a "--compiler" c "--jit-aln" src "--run" "main") 'eq want)
+        (list "-O2 JIT inv-snan-sel!/copy-f32! raw stored sNaN quieting (AVX2)"
+              (list a "--compiler" c "-O2" "--jit-aln" src "--run" "main") 'eq want)
+        (list "-O2 JIT inv-snan-sel!/copy-f32! raw stored sNaN quieting (NO_AVX2)"
+              (list "env" "ALIEN_NO_AVX2=1" a "--compiler" c "-O2" "--jit-aln" src "--run" "main") 'eq want))
+      pass)))
+
 ;; Runs every section in order, short-circuiting on the first failure.
 (def- run-all (ctx) (!io !fs-ro !fs !exec !try)
   (let* ((st (sec-1-unit ctx 0))
@@ -789,6 +823,7 @@
          (st (if (car st) (sec-beam-search-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-sys-fd-read-oom-no-leak ctx (cdr st)) st))
          (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
+         (st (if (car st) (sec-2g-lvf-snan-raw-bytes ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
          (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))
          (st (if (car st) (sec-5-a64 ctx (cdr st)) st))

@@ -759,7 +759,7 @@
   (let ((op (car ins)))
     (case op
       ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78
-        80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 271 272)
+        80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 271 272 396 397)
        (let ((d (nth 1 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
       ((76 140 145) (let ((d (nth 2 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
       ((9 59) 1)
@@ -860,7 +860,7 @@
          (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 2 ins) nil)) (cons ins acc)))
         ((or (and (fx>= op 289) (fx<= op 382) (not (fx= op 292)) (not (fx= op 307))
                   (not (fx= op 327)) (not (fx= op 340)))
-             (fx= op 387)
+             (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404))
              (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
              (and (fx>= op 152) (fx<= op 185) (not (fx= op 163)) (not (fx= op 177))
                   (not (fx= op 178)) (not (fx= op 182)) (not (fx= op 183)))
@@ -1128,7 +1128,7 @@
 ;; Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
 (def- xa-be-x64-fcs-write-cs-mask (ins)
   (let ((op (car ins)))
-    (if (or (and (fx>= op 289) (fx<= op 382)) (fx= op 387) (fx= op 389)
+    (if (or (and (fx>= op 289) (fx<= op 382)) (fx= op 387) (fx= op 389) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404))
             (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
             (and (fx>= op 150) (fx<= op 186) (not (fx= op 163))
                  (not (fx= op 177)) (not (fx= op 182)) (not (fx= op 183))))
@@ -1140,7 +1140,7 @@
           262 264 265 268 269 270 273 274 275 276 277 278)
          0)
         ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
-          77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383)
+          77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383 396 397)
          (let ((r (nth 1 ins)))
            (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
         ((76 140 145)
@@ -2008,11 +2008,12 @@
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (case op
         ((0 5 6 7 8 9 21 59 60) (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (map) read-m bad-m))
-        ((18 19 20 51 52 54 55 75 186 191 243 244 267) (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m))
+        ((18 19 20 51 52 54 55 75 186 191 243 244 267 393 394 395 398 399 400 401 402 403 404)
+         (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m))
         (1 (let ((d (nth 1 ins)) (s (nth 2 ins)))
              (if (or (and (not (fx= d 5)) (not (fx= s 5))) (and (fx= d 5) (fx= s 4)) (and (fx= d 4) (fx= s 5)))
                (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m) nil)))
-        ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 132 137 138 141 183 207 266 271 272)
+        ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 132 137 138 141 183 207 266 271 272 396 397)
          (if (fx= (nth 1 ins) 5) nil (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)))
         ((17 71 79 92) (if (fx= (nth 2 ins) 5) nil (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)))
         ((22 23 24 25 26 27 28 29 30 37 56 77 78 139 163 189 263)
