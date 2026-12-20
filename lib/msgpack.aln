@@ -1482,37 +1482,24 @@
 
   ;; Tests whether an Alien float has a JSON number representation.
   (def- finite? ((x f64)) -> bool (let ((d (f64- x x))) (f64= d d)))
-  ;; Cold path for zeros, infinities, NaNs, subnormals, and floats outside [2^-126, 2^128).
-  (def- native-float-cold ((x f64)) -> MpVal
-    (cond
-      ((not (f64= x x)) (MFloat 4 0 2143289344))
-      ((f64= x 0.0) (MFloat 4 0 (if (f64< (f64/ 1.0 x) 0.0) 2147483648 0)))
-      ((not (finite? x)) (MFloat 4 0 (if (f64< x 0.0) 4286578688 2139095040)))
-      (t (let* ((bits (bytes-u64 (f64->bits x))) (hi (bytes-u32-at bits 4)) (lo (bytes-u32-at bits 0)) (be (fxand (fxshr hi 20) 2047)))
-           (if (or (fx>= be 1151) (fx< be 874)) (MFloat 8 hi lo)
-             (let* ((m (fxor 4503599627370496 (fxor (fxshl (fxand hi 1048575) 32) lo))) (shift (fx- 926 be)))
-               (if (fx= (fxand m (fx- (fxshl 1 shift) 1)) 0) (MFloat 4 0 (fxor (fxand hi 2147483648) (fxshr m shift))) (MFloat 8 hi lo))))))))
-  ;; Extracts exact minimal IEEE bits using a zero-alloc fixnum scaling fast path for [2^-126, 2^128).
+  ;; Chooses the shortest lossless IEEE binary32 or binary64 representation via inline hardware bitcasts.
   (def- native-float ((x f64)) -> MpVal
-    (let* ((neg (f64< x 0.0)) (ax (if neg (f64* x -1.0) x)))
-      (if (and (f64>= ax 1.1754943508222875e-38) (f64< ax 3.402823669209385e+38))
-        (let* ((raw (f64->bits (f64* ax 3.7857669957336794e-270))) (bf (if (fixnump raw) (fx+ raw 0) 0)) (sg (if neg 2147483648 0)))
-          (if (fx= (fxand bf 536870911) 0)
-            (MFloat 4 0 (fxor sg (fx- (fxshr bf 29) 8388608)))
-            (MFloat 8 (fxor sg (fx+ (fxshr bf 32) 938475520)) (fxand bf 4294967295))))
-        (native-float-cold x))))
+    (let ((b32 (f64->f32-bits x)))
+      (cond
+        ((f64= (f32-bits->f64 b32) x) (MFloat 4 0 b32))
+        ((not (f64= x x)) (MFloat 4 0 2143289344))
+        (t (let* ((u (f64->bits x))
+                  (hi0 (u64-shr u 32))
+                  (lo0 (u64-and u 4294967295)))
+             (MFloat 8 (if (fixnump hi0) hi0 0) (if (fixnump lo0) lo0 0)))))))
   ;; Chooses the shortest lossless representation of an Alien f64 (native NaN uses a quiet NaN).
   (def (mp-float a) ((x a)) -> (res/Result MpVal str) (if (f64p x) (res/Ok (native-float (f64 x))) (res/Err "msgpack: expected an f64")))
-  ;; Reconstructs an exact f64 from wire bits using bits->f64 with zero-alloc fixnum scaling; ok=nil for non-finite.
+  ;; Reconstructs an exact f64 from wire bits using inline f32-bits->f64 / bits->f64; ok=nil for non-finite.
   (def- (float-json-val a) ((w i64) (h i64) (l i64)) -> (values a bool)
     (if (fx= w 4)
-      (let ((e (fxand (fxshr l 23) 255)))
-        (if (fx= e 255) (values (narrow nil) nil)
-          (let ((neg (fx>= l 2147483648)) (frac (fxand l 8388607)))
-            (if (fx= e 0)
-              (let ((x (if (fx= frac 0) 0.0 (f64* (f64 frac) 1.401298464324817e-45)))) (values (narrow (if neg (f64* x -1.0) x)) t))
-              (values (narrow (f64* (bits->f64 (fxor (fxshl (fx+ e 1) 52) (fxshl frac 29)))
-                                    (if neg -2.6414726556783262e+269 2.6414726556783262e+269))) t)))))
+      (if (fx= (fxand (fxshr l 23) 255) 255)
+        (values (narrow nil) nil)
+        (values (narrow (f32-bits->f64 l)) t))
       (let ((e (fxand (fxshr h 20) 2047)))
         (if (fx= e 2047) (values (narrow nil) nil)
           (let ((neg (fx>= h 2147483648)))

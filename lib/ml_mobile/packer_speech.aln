@@ -54,14 +54,15 @@
   (def- enc-f32-list ((xs (list f64)) (acc (list str))) -> str
     (if (null xs)
       (bytes-concat (reverse acc))
-      (enc-f32-list (cdr xs) (cons (ad/le32 (rn/f32-bits (rn/r32 (car xs)))) acc))))
+      (enc-f32-list (cdr xs) (cons (ad/le32 (f32-bits-canon (car xs))) acc))))
 
   ;; Encode a list of u32 integers into little-endian bytes.
   (def- enc-u32s ((xs (list i64)) (acc (list str))) -> str
     (if (null xs) (bytes-concat (reverse acc)) (enc-u32s (cdr xs) (cons (ad/le32 (car xs)) acc))))
 
-  ;; Exact binary64 -> binary32 RNE bit pattern.
-  (def- f64->f32-bits ((x f64)) -> i64 (rn/f32-bits (rn/r32 x)))
+  ;; Exact binary64 -> binary32 RNE bit pattern with canonical quiet NaN 0x7fc00000.
+  (def- f32-bits-canon ((x f64)) -> i64
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
 
   ;; Build Whisper encoder sinusoidal positional embeddings [emb, t_src] in F32 (binary64 -> RNE f32).
   (def build-sinusoids ((t-src i64) (emb i64)) -> str
@@ -83,8 +84,8 @@
       (cons (bytes-concat (reverse sa)) (bytes-concat (reverse ca)))
       (let ((ang (f64* pf (mp/exp (f64* (f64- 0.0 log-ts) (f64 j))))))
         (sin-cols-loop pf (fx+ j 1) half log-ts
-                       (cons (ad/le32 (f64->f32-bits (mp/sin ang))) sa)
-                       (cons (ad/le32 (f64->f32-bits (mp/cos ang))) ca)))))
+                       (cons (ad/le32 (f32-bits-canon (mp/sin ang))) sa)
+                       (cons (ad/le32 (f32-bits-canon (mp/cos ang))) ca)))))
 
   ;; Widen raw F32 or F16 bytes to F32 bytes; rejects other dtypes.
   (def- widen-to-f32 ((raw str) (dt i64)) -> (pair bool str)
@@ -124,9 +125,9 @@
   (def- add-f32-bytes ((a str) (b str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
-      (let* ((fa (rn/f32-from-bits (ad/u32 a i)))
-             (fb (rn/f32-from-bits (ad/u32 b i)))
-             (s (rn/f32-bits (rn/r32-add fa fb))))
+      (let* ((fa (f32-bits->f64 (ad/u32 a i)))
+             (fb (f32-bits->f64 (ad/u32 b i)))
+             (s (f32-bits-canon (f64+ fa fb))))
         (add-f32-bytes a b (fx+ i 4) n (cons (ad/le32 s) acc)))))
 
   ;; Interleave rows of two F32 matrices A [d_a, rows] and B [d_b, rows] into [d_a + d_b, rows].
@@ -567,7 +568,7 @@
            (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp)) (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
            (nm (gm/ggmlwhisperhparams-n-mels hp)) (vocab (gm/ggmlwhisperhparams-n-vocab hp))
            (eps-bits 925353388) ;; 1e-5f
-           (sc-bits (f64->f32-bits (mp/rsqrt (f64 hd))))
+           (sc-bits (f32-bits-canon (mp/rsqrt (f64 hd))))
            (n-frames (fx* 2 tsrc))
            (pad-r (whisper-pad-pair aw n-frames)))
       (if (not (car pad-r))
@@ -1348,8 +1349,8 @@
     (if (fx<= n 0)
       (bytes-concat (reverse acc))
       (let* ((s1 (lcg-next seed))
-             (v (rn/r32 (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))))
-        (synth-f32-bytes (fx- n 1) s1 (cons (ad/le32 (rn/f32-bits v)) acc)))))
+             (b (f32-bits-canon (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))))
+        (synth-f32-bytes (fx- n 1) s1 (cons (ad/le32 b) acc)))))
 
   ;; Generate n deterministic small floats encoded as F16 little-endian bytes.
   (def- synth-f16-bytes ((n i64) (seed i64) (acc (list str))) -> str
@@ -1530,7 +1531,7 @@
       (bytes-concat (reverse acc))
       (let ((ang (f64/ (f64* 6.283185307179586 (f64 (fxmod (fx* k n) 256))) 256.0)))
         (dft-taps-loop k re (fx+ n 1)
-                       (cons (ad/le32 (f64->f32-bits (if re (mp/cos ang) (f64- 0.0 (mp/sin ang))))) acc)))))
+                       (cons (ad/le32 (f32-bits-canon (if re (mp/cos ang) (f64- 0.0 (mp/sin ang))))) acc)))))
 
   ;; Encode F32 bytes as dtype 1 (F16, RNE) or keep them F32 (dtype 0).
   (def- f32-bytes-as ((raw str) (dtype i64) (i i64) (acc (list str))) -> str
@@ -1538,7 +1539,7 @@
       ((fx= dtype 0) raw)
       ((fx>= i (len raw)) (bytes-concat (reverse acc)))
       (t (f32-bytes-as raw dtype (fx+ i 4)
-                       (cons (ad/le16 (rn/f32-to-f16-bits (rn/f32-from-bits (ad/u32 raw i)))) acc)))))
+                       (cons (ad/le16 (rn/f32-to-f16-bits (f32-bits->f64 (ad/u32 raw i)))) acc)))))
 
   ;; Deterministic synthetic Silero VAD v5 ggml in the official convert-silero-vad-to-ggml.py layout (header, conv
   ;; weights in dtype, F32 biases and LSTM, squeezed [hid] output weight, 0-dim output bias, split cos/sin STFT basis

@@ -76,32 +76,17 @@
   ;; True when row i is present.
   (def- valid? ((v (? (vec bool))) (i i64)) -> bool (or (null v) (at v i)))
 
-  ;; Rounds a nonnegative integer below 2^53 right by k bits, ties to even (any shift past 53 bits rounds to 0, and
-  ;; staying below 61 keeps 2^k a positive fixnum).
-  (def- round-shift ((m int) (k i64)) -> int
-    (if (fx> k 53) 0
-      (let* ((d (fxshl 1 k)) (q (/ m d)) (r (- m (* q d))) (half (/ d 2)))
-        (if (or (> r half) (and (= r half) (= (mod q 2) 1))) (+ q 1) q))))
-
   ;; IEEE single bits of the double nearest-even to x: NaN becomes the canonical quiet NaN, magnitudes past the
   ;; single range become infinities and tiny values become subnormals or signed zero, as a C float cast does.
-  (def- f32-bits ((x f64) (tab f64-vec)) -> int
-    (if (not (f64= x x)) 2143289344
-      (let* ((b (pq/double-bits x tab)) (u (if (< b 0) (+ b 18446744073709551616) b)) (sign (if (< b 0) 2147483648 0))
-             (e0 (mod (/ u 4503599627370496) 2048)) (e (if (fixnump e0) e0 0))
-             (m (+ (mod u 4503599627370496) 4503599627370496)))
-        (cond
-          ((fx= e 2047) (+ sign 2139095040))
-          ((fx= e 0) sign)
-          (t (let ((bits (if (fx> e 896) (+ (* (fx- e 897) 8388608) (round-shift m 29)) (round-shift m (fx- 926 e)))))
-               (+ sign (if (> bits 2139095040) 2139095040 bits))))))))
+  (def- f32-bits ((x f64)) -> i64
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
 
   ;; PLAIN bytes of row i (only called for present rows of non-boolean columns).
   (def- plain-value ((d ColData) (i i64) (tab f64-vec)) -> str
     (match d
       ((Int32s x) (bytes-u32 (i64-vec-ref x i)))
       ((Int64s x) (bytes-u64 (i64-vec-ref x i)))
-      ((Floats x) (bytes-u32 (f32-bits (f64-vec-ref x i) tab)))
+      ((Floats x) (bytes-u32 (f32-bits (f64-vec-ref x i))))
       ((Doubles x) (bytes-u64 (pq/double-bits (f64-vec-ref x i) tab)))
       ((Strings x _u) (let ((v (at x i))) (cat (bytes-u32 (len v)) v)))
       ((Fixed _w x) (at x i))
@@ -134,13 +119,34 @@
           ((valid? v i) (write-i64s xs v (fx+ i 1) stop (strbuf-push-u64! b (i64-vec-ref xs i))))
           (t (write-i64s xs v (fx+ i 1) stop b))))
 
+  ;; 4x-unrolled dense NaN-free PLAIN FLOAT writer packing pairs into strbuf-push-u64! via inline f64->f32-bits.
+  (def- write-f32s-dense-nf ((xs f64-vec) (i i64) (stop4 i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond
+      ((fx< i stop4)
+       (let* ((p0 (u64-or (u64 (f64->f32-bits (f64-vec-ref xs i)))
+                          (u64-shl (u64 (f64->f32-bits (f64-vec-ref xs (fx+ i 1)))) 32)))
+              (p1 (u64-or (u64 (f64->f32-bits (f64-vec-ref xs (fx+ i 2))))
+                          (u64-shl (u64 (f64->f32-bits (f64-vec-ref xs (fx+ i 3)))) 32)))
+              ((b1 !strbuf) (strbuf-push-u64! b (u64->i64 p0))))
+         (write-f32s-dense-nf xs (fx+ i 4) stop4 stop (strbuf-push-u64! b1 (u64->i64 p1)))))
+      ((fx< i stop) (write-f32s-dense-nf xs (fx+ i 1) stop4 stop (strbuf-push-u32! b (f64->f32-bits (f64-vec-ref xs i)))))
+      (t b)))
+
+  ;; Dense PLAIN FLOAT writer into !strbuf (zero per-row validity check, canonicalizes NaN to 0x7fc00000).
+  (def- write-f32s-dense ((xs f64-vec) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (if (fx>= i stop) b
+      (let ((x (f64-vec-ref xs i)))
+        (write-f32s-dense xs (fx+ i 1) stop (strbuf-push-u32! b (if (f64= x x) (f64->f32-bits x) 2143289344))))))
+
   ;; Appends PLAIN FLOAT values for rows [i, stop) directly into !strbuf (canonical NaN, round-to-nearest-even).
-  (def- write-f32s ((xs f64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
-    (cond ((fx>= i stop) b)
-          ((valid? v i)
+  (def- write-f32s ((xs f64-vec) (v (? (vec bool))) (nf bool) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((and (null v) nf) (write-f32s-dense-nf xs i (fx- stop 3) stop b))
+          ((null v) (write-f32s-dense xs i stop b))
+          ((fx>= i stop) b)
+          ((at v i)
            (let ((x (f64-vec-ref xs i)))
-             (write-f32s xs v (fx+ i 1) stop (if (f64= x x) (strbuf-push-f32! b x) (strbuf-push-u32! b 2143289344)))))
-          (t (write-f32s xs v (fx+ i 1) stop b))))
+             (write-f32s xs v nf (fx+ i 1) stop (strbuf-push-u32! b (if (f64= x x) (f64->f32-bits x) 2143289344)))))
+          (t (write-f32s xs v nf (fx+ i 1) stop b))))
 
   ;; Appends PLAIN DOUBLE values for rows [i, stop) directly into !strbuf (canonical NaN).
   (def- write-f64s ((xs f64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
@@ -180,12 +186,12 @@
                  (pack-bools xs v (fx+ i 1) stop (fx+ k 1) c2 b))))))
 
   ;; Appends PLAIN column values for rows [lo, hi) into pre-sized !strbuf b.
-  (def- write-plain ((d ColData) (v (? (vec bool))) (lo i64) (hi i64) (b !strbuf)) -> !strbuf
+  (def- write-plain ((d ColData) (v (? (vec bool))) (nf bool) (lo i64) (hi i64) (b !strbuf)) -> !strbuf
     (match d
       ((Bools xs) (pack-bools xs v lo hi 0 0 b))
       ((Int32s xs) (write-i32s xs v lo hi b))
       ((Int64s xs) (write-i64s xs v lo hi b))
-      ((Floats xs) (write-f32s xs v lo hi b))
+      ((Floats xs) (write-f32s xs v nf lo hi b))
       ((Doubles xs) (write-f64s xs v lo hi b))
       ((Strings xs _u) (write-strs xs v lo hi b))
       ((Fixed _w xs) (write-fixed xs v lo hi b))))
@@ -321,7 +327,8 @@
            ((Int64s xs) (let ((x0 (i64-vec-ref xs lo))) (min-max-i64-dense xs (fx+ lo 1) hi lo x0 lo x0)))
            ((Doubles xs) (if nf (let ((x0 (f64-vec-ref xs lo))) (min-max-f64-nf xs (fx+ lo 1) hi lo x0 lo x0))
                            (min-max-f64-dense xs lo hi -1 0.0 -1 0.0)))
-           ((Floats xs) (min-max-f64-dense xs lo hi -1 0.0 -1 0.0))
+           ((Floats xs) (if nf (let ((x0 (f64-vec-ref xs lo))) (min-max-f64-nf xs (fx+ lo 1) hi lo x0 lo x0))
+                          (min-max-f64-dense xs lo hi -1 0.0 -1 0.0)))
            ((Strings xs _u) (let ((s0 (at xs lo))) (min-max-str-dense xs (fx+ lo 1) hi lo s0 lo s0)))
            ((Fixed _w xs) (let ((s0 (at xs lo))) (min-max-str-dense xs (fx+ lo 1) hi lo s0 lo s0)))
            ((Bools xs) (min-max-bool-dense xs lo hi -1 -1))))))
@@ -333,8 +340,8 @@
     (match d
       ((Bools x) (bytes-byte (if (at x i) 1 0)))
       ((Strings x _u) (at x i))
-      ((Floats x) (let ((b (f32-bits (f64-vec-ref x i) tab)))
-                    (bytes-u32 (if (or (= b 0) (= b 2147483648)) (if is-min 2147483648 0) b))))
+      ((Floats x) (let ((b (f32-bits (f64-vec-ref x i))))
+                    (bytes-u32 (if (or (fx= b 0) (fx= b 2147483648)) (if is-min 2147483648 0) b))))
       ((Doubles x) (if (f64= (f64-vec-ref x i) 0.0) (bytes-u64 (if is-min -9223372036854775808 0)) (plain-value d i tab)))
       (_ (plain-value d i tab))))
 
@@ -368,12 +375,15 @@
                       (fx+ acc (match d ((Int32s _x) 4) ((Floats _x) 4) ((Int64s _x) 8) ((Doubles _x) 8)
                                  ((Strings x _u) (fx+ 4 (len (at x i)))) ((Fixed wd _x) wd) (_ 0)))))))
 
-  ;; Precomputes per-column NaN-free flag once via AVX2 f64-vec-sum so multi-row-group DOUBLE writes stay O(N).
+  ;; Precomputes per-column NaN-free flag once via AVX2 f64-vec-sum so multi-row-group FLOAT/DOUBLE writes stay O(N).
   (def- col-nan-free ((cs (list WColumn)) (acc (list bool))) -> (list bool)
     (if (null cs) (reverse acc)
       (let* ((c (car cs))
              (nf (and (null (wcolumn-valid c))
-                      (match (wcolumn-data c) ((Doubles xs) (let ((s (f64-vec-sum xs))) (f64= s s))) (_ nil)))))
+                      (match (wcolumn-data c)
+                        ((Doubles xs) (let ((s (f64-vec-sum xs))) (f64= s s)))
+                        ((Floats xs) (let ((s (f64-vec-sum xs))) (f64= s s)))
+                        (_ nil)))))
         (col-nan-free (cdr cs) (cons nf acc)))))
 
   ;; Prepends elements of xs in reverse order onto acc (O(|xs|), paired with final reverse to avoid O(groups^2) append).
@@ -381,7 +391,8 @@
     (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
 
   ;; Encodes the page body of rows [lo, hi): optional definition levels (4-byte length + hybrid), then values. The
-  ;; exact size is checked against the string limit before any value bytes are built; nf marks NaN-free required Doubles.
+  ;; exact size is checked against the string limit before any value bytes are built; nf marks NaN-free required DOUBLE
+  ;; and FLOAT columns.
   (def- page-body ((c WColumn) (nf bool) (lo i64) (hi i64) (tab f64-vec)) -> (r/Result str str)
     (let* ((d (wcolumn-data c)) (v (wcolumn-valid c)) (cnt (fx- hi lo))
            (rle (if (null v) "" (b/hybrid-encode (def-levels v lo hi (i64-vec-make cnt 0)) 1)))
@@ -402,7 +413,7 @@
          (match d ((Doubles xs) (r/Ok (bytes-from-tvec xs lo cnt))) (_ (r/Ok ""))))
         (t (let* (((b0 !strbuf) (strbuf-new tot))
                   ((b1 !strbuf) (if (null v) b0 (strbuf-push-str! (strbuf-push-u32! b0 (len rle)) rle))))
-             (r/Ok (strbuf-to-str (write-plain d v lo hi b1))))))))
+             (r/Ok (strbuf-to-str (write-plain d v nf lo hi b1))))))))
 
   ;; Column chunk statistics for rows [lo, hi).
   (def- chunk-stats ((c WColumn) (nf bool) (lo i64) (hi i64) (tab f64-vec)) -> tc/Compact

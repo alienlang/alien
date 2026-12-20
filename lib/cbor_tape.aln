@@ -206,13 +206,10 @@
   ;; Exact binary64 value of binary16 bits h via the half-precision widen primitive.
   (def half-val ((h i64)) -> f64 (f16-bits->f32 h))
 
-  ;; Exact binary64 value of binary32 bits b without pow2 loops or BigInt allocations.
+  ;; Exact binary64 value of binary32 bits b via inline hardware f32-bits->f64 (NaN payloads collapse to canonical +qNaN).
   (def single-val ((b i64)) -> f64
-    (let* ((e (fxand (fxshr b 23) 255)) (m (fxand b 8388607))
-           (mag (cond ((fx= e 0) (f64* (f64 m) 1.401298464324817e-45))
-                      ((fx= e 255) (if (fx= m 0) (pos-inf) (nan-val)))
-                      (t (f64* (bits->f64 (fxor (fxshl e 52) (fxshl m 29))) 5.282945311356653e269)))))
-      (if (fx>= b 2147483648) (f64* mag -1.0) mag)))
+    (let ((v (f32-bits->f64 b)))
+      (if (f64= v v) v (bits->f64 9221120237041090560))))
 
   ;; Loads an already-bounded binary64 in one operation; keeps NaN payloads separately for key equivalence.
   (def double-val ((s str) (i i64) (hi i64) (lo i64)) -> f64

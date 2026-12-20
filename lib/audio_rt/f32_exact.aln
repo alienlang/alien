@@ -7,8 +7,8 @@
 ;;; is correctly rounded. Integer-to-float conversions round with integer arithmetic, directly to the target
 ;;; (never through f64 on the way to f32). NaN payloads are never observable in ADSP (every float-to-integer bit
 ;;; cast takes `canon`), so this module produces NaNs freely and makes the canonical NaN exactly where `canon`
-;;; asks for it. The rounding to f32 itself is the runtime's one-step conversion (`strbuf-push-f32!`), which the
-;;; suite checks at ties, subnormals, and the overflow boundary.
+;;; asks for it. The rounding to f32 itself is the runtime's one-step hardware conversion (`f64->f32-bits` /
+;;; `f32-bits->f64`), which the suite checks at ties, subnormals, and the overflow boundary.
 (module audio_rt.f32_exact
   (export f32-round f32-bits f32-of-bits f64-bits-u f64-of-bits-u
           f32-add f32-sub f32-mul f32-div f32-sqrt f32-fma-exact
@@ -16,14 +16,14 @@
           int-to-f32 int-to-f64 f-to-i32 bits-f32-to-i32 bits-i32-to-f32 bits-f64-to-i64 bits-i64-to-f64)
 
   ;; The f32 nearest to x (round to nearest even; overflow to infinity), as an f64.
-  (def f32-round ((x f64)) -> f64 (bytes-f32-at (strbuf-to-str (strbuf-push-f32! (strbuf-new 4) x)) 0))
+  (def f32-round ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
 
   ;; The binary32 bit pattern (0 .. 2^32 - 1) of the f32 nearest to x.
-  (def f32-bits ((x f64)) -> i64 (bytes-u32-at (strbuf-to-str (strbuf-push-f32! (strbuf-new 4) x)) 0))
+  (def f32-bits ((x f64)) -> i64 (f64->f32-bits x))
 
   ;; The f32 with bit pattern b (0 .. 2^32 - 1), as an f64. The value is preserved; a signaling NaN may come back
   ;; quieted, which ADSP cannot observe.
-  (def f32-of-bits ((b i64)) -> f64 (bytes-f32-at (bytes-u32 b) 0))
+  (def f32-of-bits ((b i64)) -> f64 (f32-bits->f64 b))
 
   ;; The binary64 bit pattern of x, 0 .. 2^64 - 1.
   (def f64-bits-u ((x f64)) -> int (f64->bits x))
