@@ -2192,7 +2192,13 @@
         (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")
         (xa-air-opt-st-check (xa-air-opt-st-s271-sbpos-bg-fold-p) "s271-sbpos-bg-fold")
         (xa-air-opt-st-check (xa-air-opt-st-sc-lazy-mut-p) "sc-lazy-mut")
-        (xa-air-opt-st-check (xa-air-opt-st-sc-sbpos-grown-mut-p) "sc-sbpos-grown-mut")))
+        (xa-air-opt-st-check (xa-air-opt-st-sc-sbpos-grown-mut-p) "sc-sbpos-grown-mut")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-hcase-join-p) "w1-hcase-join-sound")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-hcase-domprop-p) "w1-hcase-domprop-sound")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-hcase-same-src-p) "w1-hcase-domprop-same-src")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-sym-batch-strip-p) "w1-sym-alloc-batch-strip")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-dp-pc-handler-add-p) "w1-dp-pc-handler-add")
+        (xa-air-opt-st-check (xa-air-opt-st-w1-crf-fp-op86-p) "w1-x64-crf-fp-op86")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
@@ -2923,7 +2929,7 @@
          (lf-ok (and (equal (cadr (car (xa-air-inst-args li))) "b")
                      (equal (cadr (car (xa-air-term-args lt))) "b")
                      (equal (cadr lb) "t1") (equal (xa-air-term-op lg) "ret") (null ls)
-                     (fx= (get lpm 0) 2) (fx= (get lpm 1) 2) (fx= (get lpm 2) 2))))
+                     (fx= (get lpm 0) 2) (fx= (get lpm 1) 2) (fx= (get lpm 2) 3))))
     (and kv-ok gv-ok lf-ok)))
 
 ;; Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,

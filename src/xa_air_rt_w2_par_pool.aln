@@ -82,14 +82,14 @@
     (parse-s "rt_w2p_pool_park" (($x7 trim_gen gen)) (i64) (attrs noguard)
       "(routine\"rt_w2p_pool_park\"(($x7 trim_gen gen))->(i64)(attrs noguard)(let*((wp ptr(i64->ptr(sym-addr
   \"rt_pool_wake_seq\")))($x2 prev(xadd i64 wp 0 4294967296)ws(and prev 4294967295)))($x11(!=(call
-  \"rt_w2p_pool_has_work\"gen)0)(xadd i64 wp 0 -4294967296)(ret trim_gen))($x11(and(>= trim_gen 0)(!=
-  trim_gen gen))(let((to i64(call\"rt_w2p_pool_park_grace\"ws)))(xadd i64 wp 0 -4294967296)($x12 to(ret(call
-  \"rt_w2p_pool_park_trim\"trim_gen gen)))(ret trim_gen)))(sys-void futex(sym-addr\"rt_pool_wake_seq\")128
-  ws 0 0 0)(xadd i64 wp 0 -4294967296)(ret trim_gen)))")
-    (parse-s "rt_w2p_pool_park_grace" ((ws i64)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_pool_park_grace\"((ws i64))i64(impl(static(let((ts ptr(alloca 16)))($x3 ts 0 0 8
-  50000000)(ret($x25(==(sys futex(sym-addr\"rt_pool_wake_seq\")128 ws(ptr->i64 ts)0 0)-110)))))(portable(ret
-  1))))")
+  \"rt_w2p_pool_has_work\"gen)0)(xadd i64 wp 0 -4294967296)(ret trim_gen))($x11(and(>= trim_gen 0)(!= trim_gen
+  gen))(let*((busy0 i64(load-acq i64(i64->ptr(sym-addr\"rt_pool_l0_job\"))0))(gns i64(if(!= busy0 0)50000000
+  250000000))(to i64(call\"rt_w2p_pool_park_grace\"ws gns)))(xadd i64 wp 0 -4294967296)(if(== to 2)(ret -1))(if
+  (and(!= to 0)(== busy0 0)(==(call\"rt_w2p_pool_has_work\"gen)0)(==(load-acq i64(i64->ptr(sym-addr\"rt_pool_l0_job\"))0)0))(ret(call\"rt_w2p_pool_park_trim\"trim_gen gen)))(ret trim_gen)))(sys-void futex(sym-addr\"rt_pool_wake_seq\")128 ws 0 0 0)(xadd i64 wp 0 -4294967296)(ret trim_gen)))")
+    (parse-s "rt_w2p_pool_park_grace" (($x7 ws ns)) (i64) (attrs noguard)
+      "(routine\"rt_w2p_pool_park_grace\"(($x7 ws ns))i64(impl(static(let((ts ptr(alloca 16)))($x3 ts 0 0 8
+  ns)(ret($x25(==(sys futex(sym-addr\"rt_pool_wake_seq\")128 ws(ptr->i64 ts)0 0)-110)))))(portable(ret
+  2))))")
     (parse-s "rt_w2p_pool_init_abort" (($x7 spawned plk)) nil (attrs noguard noreturn)
       "(routine\"rt_w2p_pool_init_abort\"(($x7 spawned plk))-> nil(attrs noguard noreturn)($x48(sym-addr
   \"rt_pool_nworkers\")0 spawned)(if(> spawned 0)($x48(sym-addr\"rt_pool_inited\")0($x20 1 spawned 8)))(

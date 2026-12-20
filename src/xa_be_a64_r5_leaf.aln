@@ -630,19 +630,17 @@
               (t nil))))))))
 
 ;; Pair `(str/stur r0 B o0); mid; (str/stur r2 B o2)` via either gap-1 `x16 -> x17` rename or pure-op hoist, or nil.
+;; Allocates zero temporary `mem-info` lists on rejected windows.
 (def xa-be-a64-pair-gap1-store (xs x17-ok)
   (if (not (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs))))
     nil
-    (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (tail (cdr (cddr xs)))
-           (m0 (xa-be-a64-peep-mem-info i0))
-           (m2 (xa-be-a64-peep-mem-info i2)))
-      (if (not (and (not (null m0)) (not (null m2))
-                    (eq (nth 0 m0) 'x) (eq (nth 0 m2) 'x)
-                    (not (nth 1 m0)) (not (nth 1 m2))
-                    (fx= (nth 3 m0) (nth 3 m2))))
+    (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (tail (cdr (cddr xs))))
+      (if (not (and (fx= (xa-be-a64-peep-mem-code (car i0)) 1)
+                    (fx= (xa-be-a64-peep-mem-code (car i2)) 1)
+                    (fx= (nth 2 i0) (nth 2 i2))))
         nil
-        (let* ((r0 (nth 2 m0)) (r2 (nth 2 m2)) (b (nth 3 m0))
-               (o0 (nth 4 m0)) (o2 (nth 4 m2))
+        (let* ((r0 (nth 1 i0)) (r2 (nth 1 i2)) (b (nth 2 i0))
+               (o0 (nth 3 i0)) (o2 (nth 3 i2))
                (fwd (fx= o2 (fx+ o0 8)))
                (rev (and (not fwd) (fx= o0 (fx+ o2 8))))
                (lo (if fwd o0 o2))
@@ -893,35 +891,37 @@
 (def xa-be-a64-pp-ext-rule (ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)
   (if (null r1)
     nil
-    (let ((op (car ins)) (i1 (car r1)) (tail (cdr r1)))
+    (let* ((op (car ins)) (i1 (car r1)) (tail (cdr r1))
+           (r0
+             (case op
+               ((orr-bm orr-bm0)
+                (if (and (equal (nth 2 ins) 31) (fx< (nth 1 ins) 31))
+                  (xa-be-a64-pp-fold-bm ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p) nil))
+               ((ubfm sbfm) (xa-be-a64-pp-fold-shift ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
+               (mul
+                (if (and (or (eq (car i1) 'add-r) (eq (car i1) 'sub-r))
+                         (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31)
+                         (fx< (nth 1 i1) 31) (fx< (nth 2 i1) 31) (fx< (nth 3 i1) 31)
+                         (or (equal (nth 1 i1) (nth 1 ins))
+                             (xa-be-a64-pp-dead-after-p (nth 1 ins) tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
+                  (let ((d (nth 1 ins)) (ma (nth 2 ins)) (mb (nth 3 ins))
+                        (dst (nth 1 i1)) (x (nth 2 i1)) (y (nth 3 i1)))
+                    (cond
+                      ((and (eq (car i1) 'add-r) (fx= x d) (not (fx= y d))) (xa-cl5 'madd dst ma mb y tail))
+                      ((and (eq (car i1) 'add-r) (fx= y d) (not (fx= x d))) (xa-cl5 'madd dst ma mb x tail))
+                      ((and (eq (car i1) 'sub-r) (fx= y d) (not (fx= x d))) (xa-cl5 'msub dst ma mb x tail))
+                      (t nil)))
+                  nil))
+               (tst-bm
+                (if (and (equal (nth 3 ins) 0) (fx< (nth 1 ins) 31)
+                         (eq (car i1) 'bcond) (or (equal (nth 1 i1) "eq") (equal (nth 1 i1) "e") (equal (nth 1 i1) "ne"))
+                         (not (null flag-m)) (xa-be-a64-peep-flags-dead-both-p tail (nth 2 i1) flag-m))
+                  (let ((bit (fxand (fx- 64 (nth 2 ins)) 63)))
+                    (xa-cl4 (if (equal (nth 1 i1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 i1) tail))
+                  nil))
+               (else nil))))
       (cond
-        ;; (E1) `(orr-bm/orr-bm0 r 31 immr imms)` + `and-r`/`orr-r`/`eor-r`/`tst-r` -> 1-insn bitmask op.
-        ((and (or (eq op 'orr-bm) (eq op 'orr-bm0)) (equal (nth 2 ins) 31) (fx< (nth 1 ins) 31)
-              (not (null (xa-be-a64-pp-fold-bm ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
-         (xa-be-a64-pp-fold-bm ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
-        ;; (E2) CFG-liveness `ubfm`/`sbfm` shift + ALU/cmp/tst/ubfx/sbfx/ror.
-        ((and (or (eq op 'ubfm) (eq op 'sbfm))
-              (not (null (xa-be-a64-pp-fold-shift ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
-         (xa-be-a64-pp-fold-shift ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
-        ;; (E3) CFG-liveness `mul` + `add-r`/`sub-r` -> `madd`/`msub`.
-        ((and (eq op 'mul) (or (eq (car i1) 'add-r) (eq (car i1) 'sub-r))
-              (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31)
-              (fx< (nth 1 i1) 31) (fx< (nth 2 i1) 31) (fx< (nth 3 i1) 31)
-              (or (equal (nth 1 i1) (nth 1 ins))
-                  (xa-be-a64-pp-dead-after-p (nth 1 ins) tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
-         (let ((d (nth 1 ins)) (ma (nth 2 ins)) (mb (nth 3 ins))
-               (dst (nth 1 i1)) (x (nth 2 i1)) (y (nth 3 i1)))
-           (cond
-             ((and (eq (car i1) 'add-r) (fx= x d) (not (fx= y d))) (xa-cl5 'madd dst ma mb y tail))
-             ((and (eq (car i1) 'add-r) (fx= y d) (not (fx= x d))) (xa-cl5 'madd dst ma mb x tail))
-             ((and (eq (car i1) 'sub-r) (fx= y d) (not (fx= x d))) (xa-cl5 'msub dst ma mb x tail))
-             (t nil))))
-        ;; (E4) Single-bit `(tst-bm r immr 0)` + `(bcond "eq"/"e"/"ne" tgt)` -> `(tbz/tbnz r bit tgt)` when flags dead.
-        ((and (eq op 'tst-bm) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 31)
-              (eq (car i1) 'bcond) (or (equal (nth 1 i1) "eq") (equal (nth 1 i1) "e") (equal (nth 1 i1) "ne"))
-              (not (null flag-m)) (xa-be-a64-peep-flags-dead-both-p tail (nth 2 i1) flag-m))
-         (let ((bit (fxand (fx- 64 (nth 2 ins)) 63)))
-           (xa-cl4 (if (equal (nth 1 i1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 i1) tail)))
+        ((not (null r0)) r0)
         ;; (E5) Pure single-GPR-def writing `d` + `(mov-rr d2 d)` -> retarget op to `d2` when `d` dead after `mov-rr`.
         ((and (eq (car i1) 'mov-rr) (xa-be-a64-pp-retgt-ok-op-p op)
               (fx< (nth 1 ins) 29) (fx< (nth 1 i1) 29)
@@ -929,9 +929,10 @@
               (xa-be-a64-pp-dead-after-p (nth 1 ins) tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
          (cons (cons op (cons (nth 1 i1) (cddr ins))) tail))
         ;; (E6) `(mov-rr r s)` + `(ldr/str-r* rt rn rm sbit)` using `r` -> substitute `s` directly when `r` overwritten or dead.
-        ((and (eq op 'mov-rr) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 29) (not (fx= (nth 1 ins) (nth 2 ins)))
-              (not (null (xa-be-a64-pp-fold-mov-ldrx (nth 1 ins) (nth 2 ins) i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
-         (xa-be-a64-pp-fold-mov-ldrx (nth 1 ins) (nth 2 ins) i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
+        ((and (eq op 'mov-rr) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 29) (not (fx= (nth 1 ins) (nth 2 ins))))
+         (let ((m0 (xa-be-a64-pp-fold-mov-ldrx (nth 1 ins) (nth 2 ins) i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)))
+           (if (not (null m0)) m0
+             (xa-be-a64-pp-ext-rule-w2 ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
         ;; (E7) Wave-2 single-insn rules: `and-bm + cbz/cbnz -> tbz/tbnz`, all-width zero-store, `movz 0` cmp/eor fold.
         (t (xa-be-a64-pp-ext-rule-w2 ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))))
 
@@ -941,17 +942,33 @@
     (xa-be-a64-pp-fold-cset-gap (nth 1 ins) (nth 2 ins) r1 nil 3 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)
     nil))
 
-;; Remove every entry `(k -> expr)` in `vm` where `k` or `expr`'s source reg is overwritten by bitmask `dm`.
-(def- xa-be-a64-vcse-kill (ks dm vm)
-  (if (null ks)
-    vm
-    (let* ((k (car ks))
-           (e (get vm k))
+;; Return true when any entry `(k . e)` in alist `vm` is killed by register def-mask `dm`.
+(def- xa-be-a64-vcse-any-hit-p (vm (dm i64))
+  (if (null vm)
+    nil
+    (let* ((ent (car vm)) (k (car ent)) (e (cdr ent))
            (hit (or (not (fx= (fxand dm (fxshl 1 k)) 0))
                     (and (pairp e) (let ((t0 (car e)))
                                      (and (or (eq t0 'add-i) (eq t0 'sub-i) (eq t0 'sbfm) (eq t0 'ubfm))
                                           (not (fx= (fxand dm (fxshl 1 (nth 1 e))) 0))))))))
-      (xa-be-a64-vcse-kill (cdr ks) dm (if hit (del vm k) vm)))))
+      (if hit t (xa-be-a64-vcse-any-hit-p (cdr vm) dm)))))
+
+;; Filter out every entry `(k . expr)` in alist `vm` whose key or source reg is overwritten by bitmask `dm`.
+(def- xa-be-a64-vcse-kill-loop (vm (dm i64) acc)
+  (if (null vm)
+    acc
+    (let* ((ent (car vm)) (k (car ent)) (e (cdr ent))
+           (hit (or (not (fx= (fxand dm (fxshl 1 k)) 0))
+                    (and (pairp e) (let ((t0 (car e)))
+                                     (and (or (eq t0 'add-i) (eq t0 'sub-i) (eq t0 'sbfm) (eq t0 'ubfm))
+                                          (not (fx= (fxand dm (fxshl 1 (nth 1 e))) 0))))))))
+      (xa-be-a64-vcse-kill-loop (cdr vm) dm (if hit acc (cons ent acc))))))
+
+;; Remove every entry `(k . expr)` in alist `vm` killed by `dm`, returning `vm` unchanged (zero alloc) when none hit.
+(def- xa-be-a64-vcse-kill (vm (dm i64))
+  (if (or (null vm) (fx= dm 0) (not (xa-be-a64-vcse-any-hit-p vm dm)))
+    vm
+    (xa-be-a64-vcse-kill-loop vm dm nil)))
 
 ;; Extract trackable pure value-number expression `(tag ...)` for GPR def `ins`, or nil.
 (def- xa-be-a64-vcse-expr (ins)
@@ -968,71 +985,75 @@
          (list op (nth 2 ins) (nth 3 ins) (nth 4 ins)) nil))
       (else nil))))
 
-;; Fold `and-r`/`orr-r`/`eor-r`/`tst-r` when one operand is tracked in `vm` as an `orr-bm`/`orr-bm0` bitmask constant.
+;; Fold `and-r`/`orr-r`/`eor-r`/`tst-r` when one operand is tracked in alist `vm` as an `orr-bm`/`orr-bm0` bitmask constant.
 (def- xa-be-a64-vcse-bm-fold (ins vm)
-  (let ((op (car ins)))
-    (cond
-      ((and (or (eq op 'and-r) (eq op 'orr-r) (eq op 'eor-r))
-            (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31))
-       (let* ((d (nth 1 ins)) (a (nth 2 ins)) (b (nth 3 ins))
-              (eb (if (has vm b) (get vm b) nil))
-              (ea (if (and (or (null eb) (not (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)))) (has vm a)) (get vm a) nil))
-              (use-b (and (pairp eb) (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)) (not (fx= a b))))
-              (use-a (and (not use-b) (pairp ea) (or (eq (car ea) 'orr-bm) (eq (car ea) 'orr-bm0)) (not (fx= a b)))))
-         (cond
-           (use-b (let ((bm0 (eq (car eb) 'orr-bm0)))
-                    (list (case op (and-r (if bm0 'and-bm0 'and-bm)) (orr-r (if bm0 'orr-bm0 'orr-bm)) (else (if bm0 'eor-bm0 'eor-bm)))
-                          d a (nth 1 eb) (nth 2 eb))))
-           (use-a (let ((bm0 (eq (car ea) 'orr-bm0)))
-                    (list (case op (and-r (if bm0 'and-bm0 'and-bm)) (orr-r (if bm0 'orr-bm0 'orr-bm)) (else (if bm0 'eor-bm0 'eor-bm)))
-                          d b (nth 1 ea) (nth 2 ea))))
-           (t nil))))
-      ((and (eq op 'tst-r) (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31))
-       (let* ((a (nth 1 ins)) (b (nth 2 ins))
-              (eb (if (has vm b) (get vm b) nil))
-              (ea (if (and (or (null eb) (not (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)))) (has vm a)) (get vm a) nil)))
-         (cond
-           ((and (pairp eb) (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)) (not (fx= a b)))
-            (list (if (eq (car eb) 'orr-bm0) 'tst-bm0 'tst-bm) a (nth 1 eb) (nth 2 eb)))
-           ((and (pairp ea) (or (eq (car ea) 'orr-bm) (eq (car ea) 'orr-bm0)) (not (fx= a b)))
-            (list (if (eq (car ea) 'orr-bm0) 'tst-bm0 'tst-bm) b (nth 1 ea) (nth 2 ea)))
-           (t nil))))
-      (t nil))))
+  (if (null vm)
+    nil
+    (let ((op (car ins)))
+      (cond
+        ((and (or (eq op 'and-r) (eq op 'orr-r) (eq op 'eor-r))
+              (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31))
+         (let* ((d (nth 1 ins)) (a (nth 2 ins)) (b (nth 3 ins))
+                (eb (xa-air-ra-alist-get-int b vm))
+                (use-b (and (pairp eb) (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)) (not (fx= a b))))
+                (ea (if use-b nil (xa-air-ra-alist-get-int a vm)))
+                (use-a (and (not use-b) (pairp ea) (or (eq (car ea) 'orr-bm) (eq (car ea) 'orr-bm0)) (not (fx= a b)))))
+           (cond
+             (use-b (let ((bm0 (eq (car eb) 'orr-bm0)))
+                      (list (case op (and-r (if bm0 'and-bm0 'and-bm)) (orr-r (if bm0 'orr-bm0 'orr-bm)) (else (if bm0 'eor-bm0 'eor-bm)))
+                            d a (nth 1 eb) (nth 2 eb))))
+             (use-a (let ((bm0 (eq (car ea) 'orr-bm0)))
+                      (list (case op (and-r (if bm0 'and-bm0 'and-bm)) (orr-r (if bm0 'orr-bm0 'orr-bm)) (else (if bm0 'eor-bm0 'eor-bm)))
+                            d b (nth 1 ea) (nth 2 ea))))
+             (t nil))))
+        ((and (eq op 'tst-r) (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31))
+         (let* ((a (nth 1 ins)) (b (nth 2 ins))
+                (eb (xa-air-ra-alist-get-int b vm))
+                (use-b (and (pairp eb) (or (eq (car eb) 'orr-bm) (eq (car eb) 'orr-bm0)) (not (fx= a b))))
+                (ea (if use-b nil (xa-air-ra-alist-get-int a vm))))
+           (cond
+             (use-b (list (if (eq (car eb) 'orr-bm0) 'tst-bm0 'tst-bm) a (nth 1 eb) (nth 2 eb)))
+             ((and (pairp ea) (or (eq (car ea) 'orr-bm) (eq (car ea) 'orr-bm0)) (not (fx= a b)))
+              (list (if (eq (car ea) 'orr-bm0) 'tst-bm0 'tst-bm) b (nth 1 ea) (nth 2 ea)))
+             (t nil))))
+        (t nil)))))
 
-;; Intersect two available-expression maps (`'top` is the lattice identity element).
-(def- xa-be-a64-acse-meet-keys (ks m1 m2 acc)
-  (if (null ks)
+;; Intersect two available-expression alists (`'top` is the lattice identity element).
+(def- xa-be-a64-acse-meet-al (m1 m2 acc)
+  (if (null m1)
     acc
-    (let* ((k (car ks)) (v (get m1 k)))
-      (xa-be-a64-acse-meet-keys (cdr ks) m1 m2
-        (if (and (has m2 k) (equal (get m2 k) v)) (put acc k v) acc)))))
+    (let* ((ent (car m1)) (v2 (xa-air-ra-alist-get-int (car ent) m2)))
+      (xa-be-a64-acse-meet-al (cdr m1) m2
+        (if (and (not (null v2)) (equal v2 (cdr ent))) (cons ent acc) acc)))))
 
 ;; Lattice meet `m1 ^ m2` for forward available-expression dataflow.
 (def- xa-be-a64-acse-meet (m1 m2)
   (cond
     ((eq m1 'top) m2)
     ((eq m2 'top) m1)
-    ((or (fx= (map-len m1) 0) (fx= (map-len m2) 0)) (map))
-    (t (xa-be-a64-acse-meet-keys (map-keys m1) m1 m2 (map)))))
+    ((or (null m1) (null m2)) nil)
+    (t (xa-be-a64-acse-meet-al m1 m2 nil))))
 
-;; True when two available-expression maps have identical key/value bindings.
-(def- xa-be-a64-acse-eq-keys (ks m1 m2)
+;; True when every `(k . v)` in alist `a` matches `b` identically.
+(def- xa-be-a64-acse-eq-al (a b)
   (cond
-    ((null ks) t)
-    ((and (has m2 (car ks)) (equal (get m1 (car ks)) (get m2 (car ks))))
-     (xa-be-a64-acse-eq-keys (cdr ks) m1 m2))
+    ((null a) t)
+    ((let ((vb (xa-air-ra-alist-get-int (car (car a)) b)))
+       (and (not (null vb)) (equal (cdr (car a)) vb)))
+     (xa-be-a64-acse-eq-al (cdr a) b))
     (t nil)))
 
-;; Compare two available-expression states (`'top` or map) for fixpoint convergence.
+;; Compare two available-expression states (`'top` or alist) for fixpoint convergence.
 (def- xa-be-a64-acse-state-eq-p (a b)
   (cond
     ((eq a b) t)
     ((or (eq a 'top) (eq b 'top)) nil)
-    ((not (fx= (map-len a) (map-len b))) nil)
-    (t (xa-be-a64-acse-eq-keys (map-keys a) a b))))
+    ((or (null a) (null b)) nil)
+    ((not (fx= (xa-list-len a) (xa-list-len b))) nil)
+    (t (xa-be-a64-acse-eq-al a b))))
 
-;; Split AArch64 IR list `xs` into basic blocks `(vec-of (list insns-list succ-lbls ft-p))` + `lbl -> bid` map, or nil if `br`.
-(def- xa-be-a64-acse-split (xs (bid i64) cur-rev lbl-m blks-rev)
+;; Split AArch64 IR list `xs` into basic blocks `(vec-of (list insns-list succ-lbls ft-p))` + `!map` `lbl -> bid`, or nil if `br`.
+(def- xa-be-a64-acse-split (xs (bid i64) cur-rev (lbl-m !map) blks-rev)
   (if (null xs)
     (let ((all (if (pairp cur-rev) (xa-cl3 (reverse cur-rev) nil nil blks-rev) blks-rev)))
       (cons (xa-air-list-to-vec (reverse all)) lbl-m))
@@ -1056,121 +1077,148 @@
            (xa-cl3 (reverse (cons ins cur-rev)) (list (xa-be-a64-lh-jmp-tgt ins)) t blks-rev)))
         (t (xa-be-a64-acse-split r1 bid (cons ins cur-rev) lbl-m blks-rev))))))
 
-;; Transfer one basic block's instruction list `insns` through available-expression map `vm`, returning `out-vm`.
+;; Transfer one basic block's instruction list `insns` through available-expression alist `vm`, returning `out-vm`.
 (def- xa-be-a64-acse-xfer (insns vm)
   (if (null insns)
     vm
-    (let* ((ins (car insns)) (op (car ins)) (r1 (cdr insns)))
+    (let* ((ins (car insns))
+           (op (car ins))
+           (r1 (cdr insns)))
       (cond
-        ((or (eq op 'bl) (eq op 'blr) (eq op 'svc)) (xa-be-a64-acse-xfer r1 (map)))
-        ((let ((e (xa-be-a64-vcse-expr ins))) (not (null e)))
-         (let* ((e (xa-be-a64-vcse-expr ins)) (d (nth 1 ins)))
-           (if (and (has vm d) (equal (get vm d) e))
-             (xa-be-a64-acse-xfer r1 vm)
-             (xa-be-a64-acse-xfer r1 (put (xa-be-a64-vcse-kill (map-keys vm) (fxshl 1 d) vm) d e)))))
-        (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
-                  (dm0 (fxshr ud 29))
-                  (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
-                  (vm1 (cond
-                         ((fx= ud 536870911) (map))
-                         ((fx= dm 0) vm)
-                         (t (xa-be-a64-vcse-kill (map-keys vm) dm vm)))))
-             (xa-be-a64-acse-xfer r1 vm1)))))))
+        ((or (eq op 'bl) (eq op 'blr) (eq op 'svc)) (xa-be-a64-acse-xfer r1 nil))
+        (t
+         (let ((e (xa-be-a64-vcse-expr ins)))
+           (cond
+             ((not (null e))
+              (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
+                (if (and (not (null cur)) (equal cur e))
+                  (xa-be-a64-acse-xfer r1 vm)
+                  (xa-be-a64-acse-xfer r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))))
+             ((null vm) (xa-be-a64-acse-xfer r1 nil))
+             (t
+              (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+                     (dm0 (fxshr ud 29))
+                     (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
+                     (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
+                (xa-be-a64-acse-xfer r1 vm1))))))))))
 
-;; Propagate `out-vm` across a basic-block boundary into `tbid`, stripping `x16`/`x17` (AArch64 veneer/A-CSP discipline).
-(def- xa-be-a64-acse-prop-edge ((tbid i64) (nb i64) out-vm in-m chg)
+;; Propagate `out-vm` across a basic-block boundary into `in-v[tbid]` (slot `nb` stores `chg`), stripping `x16`/`x17`.
+(def- xa-be-a64-acse-prop-edge ((tbid i64) (nb i64) out-vm (in-v !vec)) -> !vec
   (if (or (fx< tbid 0) (fx>= tbid nb))
-    (cons chg in-m)
-    (let* ((safe-vm (if (fx= (map-len out-vm) 0) out-vm
-                      (xa-be-a64-vcse-kill (map-keys out-vm) 196608 out-vm)))
-           (old (if (has in-m tbid) (get in-m tbid) 'top))
+    in-v
+    (let* ((safe-vm (xa-be-a64-vcse-kill out-vm 196608))
+           (old (vec-ref in-v tbid))
            (nw (xa-be-a64-acse-meet old safe-vm)))
-      (if (xa-be-a64-acse-state-eq-p old nw) (cons chg in-m) (cons t (put in-m tbid nw))))))
+      (if (xa-be-a64-acse-state-eq-p old nw) in-v (vec-set (vec-set in-v tbid nw) nb t)))))
 
-;; One forward sweep of Kildall available-expression dataflow over `bvec[0..nb)`.
-(def- xa-be-a64-acse-sweep (bvec (i i64) (nb i64) lbl-m in-m chg)
+;; One forward sweep of Kildall available-expression dataflow over `bvec[0..nb)` updating `!vec` `in-v` in place.
+(def- xa-be-a64-acse-sweep (bvec (i i64) (nb i64) lbl-m (in-v !vec)) -> !vec
   (if (fx>= i nb)
-    (cons chg in-m)
-    (let ((st (if (has in-m i) (get in-m i) 'top)))
+    in-v
+    (let ((st (vec-ref in-v i)))
       (if (eq st 'top)
-        (xa-be-a64-acse-sweep bvec (fx+ i 1) nb lbl-m in-m chg)
+        (xa-be-a64-acse-sweep bvec (fx+ i 1) nb lbl-m in-v)
         (let* ((blk (vec-ref bvec i))
                (out-vm (xa-be-a64-acse-xfer (nth 0 blk) st))
                (succs (nth 1 blk))
                (ft-p (nth 2 blk))
-               (r1 (if (and (pairp succs) (has lbl-m (car succs)))
-                     (xa-be-a64-acse-prop-edge (get lbl-m (car succs)) nb out-vm in-m chg)
-                     (cons chg in-m)))
-               (r2 (if ft-p (xa-be-a64-acse-prop-edge (fx+ i 1) nb out-vm (cdr r1) (car r1)) r1)))
-          (xa-be-a64-acse-sweep bvec (fx+ i 1) nb lbl-m (cdr r2) (car r2)))))))
+               (tbid (if (pairp succs) (get lbl-m (car succs)) nil))
+               ((v1 !vec) (if (not (null tbid)) (xa-be-a64-acse-prop-edge tbid nb out-vm in-v) in-v))
+               ((v2 !vec) (if ft-p (xa-be-a64-acse-prop-edge (fx+ i 1) nb out-vm v1) v1)))
+          (xa-be-a64-acse-sweep bvec (fx+ i 1) nb lbl-m v2))))))
 
-;; Iterate available-expression dataflow to exact fixpoint (`<= rem` sweeps), returning `in-m` or nil if unconverged.
-(def- xa-be-a64-acse-solve (bvec (nb i64) lbl-m in-m (rem i64))
+;; Iterate available-expression dataflow to exact fixpoint (`<= rem` sweeps), returning `in-v` or nil if unconverged.
+(def- xa-be-a64-acse-solve (bvec (nb i64) lbl-m (in-v !vec) (rem i64))
   (if (fx<= rem 0)
     nil
-    (let ((r (xa-be-a64-acse-sweep bvec 0 nb lbl-m in-m nil)))
-      (if (not (car r)) (cdr r) (xa-be-a64-acse-solve bvec nb lbl-m (cdr r) (fx- rem 1))))))
+    (let (((v1 !vec) (xa-be-a64-acse-sweep bvec 0 nb lbl-m (vec-set in-v nb nil))))
+      (if (not (vec-ref v1 nb)) v1 (xa-be-a64-acse-solve bvec nb lbl-m v1 (fx- rem 1))))))
 
-;; Rewrite one basic block using converged entry available-expression map `vm`, appending reversed output onto `acc`.
-(def- xa-be-a64-acse-rw-blk (insns vm acc)
+;; Rewrite one basic block using converged entry available-expression alist `vm`, returning `(chg . rev-acc)`.
+(def- xa-be-a64-acse-rw-blk (insns vm acc chg)
   (if (null insns)
-    acc
-    (let* ((ins (car insns)) (op (car ins)) (r1 (cdr insns)))
+    (cons chg acc)
+    (let* ((ins (car insns))
+           (op (car ins))
+           (r1 (cdr insns)))
       (cond
-        ((or (eq op 'bl) (eq op 'blr) (eq op 'svc)) (xa-be-a64-acse-rw-blk r1 (map) (cons ins acc)))
-        ((let ((e (xa-be-a64-vcse-expr ins))) (not (null e)))
-         (let* ((e (xa-be-a64-vcse-expr ins)) (d (nth 1 ins)))
-           (if (and (has vm d) (equal (get vm d) e))
-             (xa-be-a64-acse-rw-blk r1 vm acc)
-             (xa-be-a64-acse-rw-blk r1 (put (xa-be-a64-vcse-kill (map-keys vm) (fxshl 1 d) vm) d e) (cons ins acc)))))
-        ((let ((bf (xa-be-a64-vcse-bm-fold ins vm))) (not (null bf)))
-         (let* ((bf (xa-be-a64-vcse-bm-fold ins vm))
-                (dm (fxshr (xa-be-a64-peep-live-ud bf 0 0 nil) 29))
-                (vm1 (if (fx= dm 0) vm (xa-be-a64-vcse-kill (map-keys vm) dm vm))))
-           (xa-be-a64-acse-rw-blk r1 vm1 (cons bf acc))))
-        (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
-                  (dm0 (fxshr ud 29))
-                  (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
-                  (vm1 (cond
-                         ((fx= ud 536870911) (map))
-                         ((fx= dm 0) vm)
-                         (t (xa-be-a64-vcse-kill (map-keys vm) dm vm)))))
-             (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc))))))))
+        ((or (eq op 'bl) (eq op 'blr) (eq op 'svc)) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+        (t
+         (let ((e (xa-be-a64-vcse-expr ins)))
+           (if (not (null e))
+             (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
+               (if (and (not (null cur)) (equal cur e))
+                 (xa-be-a64-acse-rw-blk r1 vm acc t)
+                 (xa-be-a64-acse-rw-blk r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d))) (cons ins acc) chg)))
+             (let ((bf (if (or (null vm) (not (or (eq op 'and-r) (eq op 'orr-r) (eq op 'eor-r) (eq op 'tst-r))))
+                         nil (xa-be-a64-vcse-bm-fold ins vm))))
+               (cond
+                 ((not (null bf))
+                  (let* ((dm (fxshr (xa-be-a64-peep-live-ud bf 0 0 nil) 29))
+                         (vm1 (xa-be-a64-vcse-kill vm dm)))
+                    (xa-be-a64-acse-rw-blk r1 vm1 (cons bf acc) t)))
+                 ((null vm) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+                 (t
+                  (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+                         (dm0 (fxshr ud 29))
+                         (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
+                         (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
+                    (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg))))))))))))
 
-;; Emit rewritten IR across all blocks `bvec[0..nb)` using converged `in-m`.
-(def- xa-be-a64-acse-rw-all (bvec (i i64) (nb i64) in-m acc)
+;; Emit rewritten IR across all blocks `bvec[0..nb)` using converged `in-v`; returns nil when nothing changed.
+(def- xa-be-a64-acse-rw-all (bvec (i i64) (nb i64) in-v acc chg)
   (if (fx>= i nb)
-    (reverse acc)
+    (if chg (reverse acc) nil)
     (let* ((blk (vec-ref bvec i))
-           (st (if (has in-m i) (get in-m i) 'top))
-           (vm (if (eq st 'top) (map) st)))
-      (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-m (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc)))))
+           (st (vec-ref in-v i))
+           (vm (if (eq st 'top) nil st))
+           (r (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc chg)))
+      (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-v (cdr r) (car r)))))
 
-;; Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
-(def- xa-be-a64-acse-seed-adr (xs lbl-m in-m)
+;; Seed `in-v` with empty `nil` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add`.
+(def- xa-be-a64-acse-seed-adr (xs lbl-m (in-v !vec)) -> !vec
   (if (null xs)
-    in-m
+    in-v
     (let* ((ins (car xs)) (op (car ins))
-           (in1 (if (and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (has lbl-m (nth 2 ins)))
-                  (put in-m (get lbl-m (nth 2 ins)) (map))
-                  in-m)))
-      (xa-be-a64-acse-seed-adr (cdr xs) lbl-m in1))))
+           (bid (if (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (get lbl-m (nth 2 ins)) nil)))
+      (xa-be-a64-acse-seed-adr (cdr xs) lbl-m (if (null bid) in-v (vec-set in-v bid nil))))))
+
+;; Zero-alloc candidate check for `xa-be-a64-pp-val-cse`: returns t when at least 2 tracked exprs or any `orr-bm`/`orr-bm0` exist.
+(def- xa-be-a64-acse-has-cand-p (xs (n i64))
+  (cond
+    ((null xs) nil)
+    (t
+     (let ((op (car (car xs))))
+       (case op
+         ((orr-bm orr-bm0) t)
+         ((add-i sub-i movz movn sbfm ubfm)
+          (if (fx>= n 1) t (xa-be-a64-acse-has-cand-p (cdr xs) (fx+ n 1))))
+         (else (xa-be-a64-acse-has-cand-p (cdr xs) n)))))))
 
 ;; CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
-;; Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
+;; Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, returning `xs` eq-identical when unchanged.
 (def xa-be-a64-pp-val-cse (xs)
-  (let ((sp (xa-be-a64-acse-split xs 0 nil (map) nil)))
-    (if (null sp)
-      xs
-      (let* ((bvec (car sp)) (lbl-m (cdr sp)) (nb (vec-len bvec)))
-        (if (or (fx= nb 0) (fx> nb 800))
-          xs
-          (let* ((in0 (xa-be-a64-acse-seed-adr xs lbl-m (put (map) 0 (map))))
-                 (in-m (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
-            (if (null in-m) xs (xa-be-a64-acse-rw-all bvec 0 nb in-m nil))))))))
+  (if (not (xa-be-a64-acse-has-cand-p xs 0))
+    xs
+    (let ((sp (xa-be-a64-acse-split xs 0 nil (map) nil)))
+      (if (null sp)
+        xs
+        (let* ((bvec (car sp)) (lbl-m (cdr sp)) (nb (vec-len bvec)))
+          (cond
+            ((or (fx= nb 0) (fx> nb 800)) xs)
+            ((fx= nb 1)
+             (let ((r (xa-be-a64-acse-rw-blk (nth 0 (vec-ref bvec 0)) nil nil nil)))
+               (if (car r) (reverse (cdr r)) xs)))
+            (t
+             (let* (((in0 !vec) (xa-be-a64-acse-seed-adr xs lbl-m (vec-set (xa-air-mk-vec-fill (fx+ nb 1) 'top) 0 nil)))
+                    (in-v (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
+               (if (null in-v)
+                 xs
+                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v nil nil)))
+                   (if (null out) xs out)))))))))))
 
-;; Collect referenced branch/address-target labels into a map, or return `nil` if indirect `br` exists.
-(def- xa-be-a64-pp-ref-lbls (xs m)
+;; Collect referenced branch/address-target labels into `!map`, or return `nil` if indirect `br` exists.
+(def- xa-be-a64-pp-ref-lbls (xs (m !map))
   (if (null xs)
     m
     (let* ((ins (car xs)) (op (car ins)))
@@ -1318,9 +1366,20 @@
                   (rm1 (if clr 0 (fxand rm-mask (fxxor -1 hit)))))
              (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st1 rm1 (cons ins acc) chg)))))))
 
+;; Zero-alloc gate checking whether `xs` contains any reloadable `[x29, off]` load with `safe-min <= off < -8`.
+(def- xa-be-a64-pp-has-fp-ld-p (xs safe-min)
+  (cond
+    ((null xs) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (if (and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (nth 2 ins) 29)
+                (fx>= (nth 3 ins) safe-min) (fx< (nth 3 ins) -8) (fx< (nth 1 ins) 29))
+         t
+         (xa-be-a64-pp-has-fp-ld-p (cdr xs) safe-min))))))
+
 ;; Run intra-block `[x29, off]` frame reload forwarding when `safe-min < -8` (returns `xs` eq-identical if unchanged).
 (def xa-be-a64-pp-fwd-fp-reloads (xs safe-min)
-  (if (fx>= safe-min -8)
+  (if (or (fx>= safe-min -8) (not (xa-be-a64-pp-has-fp-ld-p xs safe-min)))
     xs
     (let ((r (xa-be-a64-pp-fwd-fp-loop xs (xa-be-a64-pp-ref-lbls xs (map)) safe-min
                (vec-set (xa-air-mk-vec-fill 30 nil) 29 (map)) 0 nil nil)))

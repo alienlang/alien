@@ -2594,6 +2594,45 @@
                 (t (xa-air-ra-ev-first evs vid)))))
       (xa-air-ra-ev-to-map (xa-air-ra-ev-drop-eq evs vid) kind (if (null v) m (put m vid v))))))
 
+;; Record single-block dense span bounds (`sv[v]` = min pos, `sv[nv+v]` = max pos) for block parameters at `[0, 1]`.
+(def- xa-air-ra-sb-note-params (ps (nv i64) (sv !i64-vec)) -> !i64-vec
+  (if (null ps)
+    sv
+    (let* ((v (car ps))
+           ((sv1 !i64-vec) (if (fx< (i64-vec-ref sv v) 0) (i64-vec-set sv v 0) sv))
+           (ek (fx+ nv v)))
+      (xa-air-ra-sb-note-params (cdr ps) nv (if (fx< (i64-vec-ref sv1 ek) 1) (i64-vec-set sv1 ek 1) sv1)))))
+
+;; Record single-block dense span bounds for instruction uses at `ipos` in place.
+(def- xa-air-ra-sb-note-uses (uses (ipos i64) (nv i64) (sv !i64-vec)) -> !i64-vec
+  (if (null uses)
+    sv
+    (let* ((v (vec-ref (car uses) 1))
+           ((sv1 !i64-vec) (if (fx< (i64-vec-ref sv v) 0) (i64-vec-set sv v ipos) sv))
+           (ek (fx+ nv v)))
+      (xa-air-ra-sb-note-uses (cdr uses) ipos nv (if (fx< (i64-vec-ref sv1 ek) ipos) (i64-vec-set sv1 ek ipos) sv1)))))
+
+;; Record single-block dense span bounds for instruction defs (`ipos` for early-clobber, `ipos+1` otherwise) in place.
+(def- xa-air-ra-sb-note-defs (defs (ipos i64) (nv i64) (sv !i64-vec)) -> !i64-vec
+  (if (null defs)
+    sv
+    (let* ((d (car defs))
+           (v (vec-ref d 1))
+           (dpos (if (eq (vec-ref d 2) 'early) ipos (fx+ ipos 1)))
+           (s0 (i64-vec-ref sv v))
+           ((sv1 !i64-vec) (if (or (fx< s0 0) (fx< dpos s0)) (i64-vec-set sv v dpos) sv))
+           (ek (fx+ nv v)))
+      (xa-air-ra-sb-note-defs (cdr defs) ipos nv (if (fx< (i64-vec-ref sv1 ek) dpos) (i64-vec-set sv1 ek dpos) sv1)))))
+
+;; Single forward pass filling dense `!i64-vec` `[start, end]` spans for all instructions of a single-block function.
+(def- xa-air-ra-sb-note-insts ((minsts vec) (i i64) (n i64) (nv i64) (sv !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    sv
+    (let* ((mi (vec-ref minsts i))
+           (ipos (fx* 2 (fx+ i 1)))
+           ((sv1 !i64-vec) (xa-air-ra-sb-note-uses (vec-ref mi 1) ipos nv sv)))
+      (xa-air-ra-sb-note-insts minsts (fx+ i 1) n nv (xa-air-ra-sb-note-defs (vec-ref mi 2) ipos nv sv1)))))
+
 ;; Materializes the final list of interval records with hole-aware safepoint/call crossing flags and crossed positions
 ;; (compact form with a clobber mask when `xq-mode` is set: `xq` the compact context, or nil without interesting
 ;; positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
@@ -2614,9 +2653,10 @@
                      ((vecp rng) (xa-air-ra-rng-join-dense rng vid))
                      (t (xa-air-ra-rng-join (get rng vid) locs))))
                (rr (if (null rj) nil (car rj)))
-               (sph (if (null rng) (get spans vid) nil))
-               (s (cond ((pairp rr) (car (car rr))) ((null sph) -1) (t (car sph))))
-               (e (cond ((pairp rr) (cdr rj)) ((null sph) -1) (t (cdr sph))))
+               (sb-v (and (null rng) (i64-vecp spans)))
+               (sph (if (and (null rng) (not sb-v)) (get spans vid) nil))
+               (s (cond ((pairp rr) (car (car rr))) (sb-v (i64-vec-ref spans vid)) ((null sph) -1) (t (car sph))))
+               (e (cond ((pairp rr) (cdr rj)) (sb-v (i64-vec-ref spans (fx+ n vid))) ((null sph) -1) (t (cdr sph))))
                (rs (cond ((pairp rr) rr) ((fx< s 0) nil) (t (list (cons s e)))))
                (xr (cond
                      (xq-mode
@@ -2686,8 +2726,10 @@
                          (map)
                          (xa-air-ra-compute-must-spill-loop blks order live-in (map))))
          (x64-p (and (not (null target)) (equal (xa-air-ra-tgt-name target) "x86-64")))
+         (dense-sb (and single-blk-p (not (null target)) (fx> nv 0) (fx<= nv 4000)
+                        (xa-air-ra-liv-vregs-lim-ok-p vregs 0 nv nv)))
          (wres (xa-air-ra-iv-walk-blks
-                 order blks live-in live-out id-map arena-in 0 single-blk-p
+                 order blks live-in live-out id-map arena-in 0 (and single-blk-p (not dense-sb))
                  (map) nil nil (map) (map) nil nil nil nil nil nil (map) nil nil nil nil x64-p nil))
          (arena-m (vec-ref wres 3))
          (fr-list (vec-ref wres 4))
@@ -2699,7 +2741,7 @@
          (blk-spans (vec-ref wres 10))
          ;; Multi-block spans are the hulls of the exact live ranges (dense `!i64-vec`/`!vec` builder for the allocator
          ;; when vreg IDs fit `0..nv-1` and `nv <= 4000`; the post-RA checker `target = nil` keeps the reference map
-         ;; builder as an independent oracle), single-block ones come from the reverse walk.
+         ;; builder as an independent oracle), single-block ones use dense `!i64-vec` bounds (or reverse walk for oracle).
          (rngs (cond
                  (single-blk-p nil)
                  ((and (not (null target)) (fx> nv 0) (fx<= nv 4000) (xa-air-ra-liv-vregs-lim-ok-p vregs 0 nv nv))
@@ -2707,9 +2749,14 @@
                  (t (xa-air-ra-rng-build (reverse order) blks live-in live-out blk-spans))))
          (rng (if single-blk-p nil (car rngs)))
          (segs (if single-blk-p nil (cdr rngs)))
-         (spans1 (if single-blk-p
-                   (xa-air-ra-iv-rev-blks (reverse order) blks live-in live-out blk-spans (vec-ref wres 0) (map))
-                   nil))
+         (spans1 (cond
+                   ((not single-blk-p) nil)
+                   (dense-sb
+                    (let* ((blk0 (vec-ref blks 0))
+                           (minsts0 (vec-ref blk0 4))
+                           ((sv0 !i64-vec) (xa-air-ra-sb-note-params (vec-ref blk0 3) nv (i64-vec-make (fx* 2 nv) -1))))
+                      (xa-air-ra-sb-note-insts minsts0 0 (vec-len minsts0) nv sv0)))
+                   (t (xa-air-ra-iv-rev-blks (reverse order) blks live-in live-out blk-spans (vec-ref wres 0) (map)))))
          (csp-list (vec-ref wres 12))
          (xpc (xa-air-ra-xp-context sp-list call-list clob-list csp-list))
          (clob-map (if (null target) nil (xa-air-ra-build-clob-map target sp-list call-list clob-list)))

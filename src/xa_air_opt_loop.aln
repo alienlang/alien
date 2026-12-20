@@ -193,16 +193,15 @@
 
 ;; Function context #(blocks blkidx valtbl preds-m rpo idom hm rn pidx), or nil when the function has no natural loop.
 (def xa-air-opt-loop-fcx (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (blkidx (xa-air-fn-blkidx fn))
-         (pri (xa-air-opt-blks-pri-iv blocks blkidx))
-         (rpo (nth 1 pri))
-         (idom (nth 2 pri))
-         (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
-    (if (fx= (map-len hm) 0)
-      nil
-      (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) rpo idom hm (xa-air-opt-build-rpo-num rpo 0 (map))
-        (xa-air-opt-loop-lsr-pidx blocks 0 (vec-len blocks) (map))))))
+  (let* ((blocks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-pri-if-cyclic blocks blkidx)))
+    (if (null pri) nil
+      (let* ((pv (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
+             (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
+        (if (fx= (map-len hm) 0) nil
+          (vec blocks blkidx (xa-air-fn-valtbl fn)
+            (if (vecp pv) (xa-air-opt-pv-to-map pv 0 (vec-len blocks) (map)) pv)
+            rpo idom hm (xa-air-opt-build-rpo-num rpo 0 (map))
+            (xa-air-opt-loop-lsr-pidx blocks 0 (vec-len blocks) (map))))))))
 ;; True when a non-header block of `bids` is itself a loop header (the loop is not innermost).
 (def xa-air-opt-loop-nested-p (bids h hm)
   (cond
@@ -2316,13 +2315,15 @@
       (and (xa-air-opt-loop-dom-insts-p insts 0 n (car rpo) fx)
            (xa-air-opt-loop-dom-ops-p (if (null term) nil (xa-air-term-args term)) (car rpo) n fx)
            (xa-air-opt-loop-ssa-ok-p (cdr rpo) fx)))))
-;; True when a rewritten function keeps SSA dominance on its reachable blocks (checked before it is accepted).
+;; True when a rewritten function keeps SSA dominance on its reachable blocks (O(1) Euler dominance checks).
 (def xa-air-opt-loop-fn-ok-p (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (blkidx (xa-air-fn-blkidx fn))
-         (pri (xa-air-opt-blks-pri-iv blocks blkidx))
-         (fx (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) (nth 1 pri) (nth 2 pri) nil nil)))
-    (xa-air-opt-loop-ssa-ok-p (nth 1 pri) fx)))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+    (if (fx= nb 0)
+      t
+      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx))
+             (dom (xa-air-v-dom-euler (nth 2 pri) nb))
+             (fx (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) (nth 1 pri) dom nil nil)))
+        (xa-air-opt-loop-ssa-ok-p (nth 1 pri) fx)))))
 ;; Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
 (def- xa-air-opt-loop-apply (kind fn fx lp iv)
   (cond
@@ -2931,3 +2932,64 @@
                             (hit (xa-air-r2bs-find f1 blocks 1 nb bi vt preds-m idom inst-tgts nil nil)))
                        (if (null hit) f1 (xa-air-r2bs-emit f1 blocks nb bi vt idom hit))))))))
       (xa-air-opt-r2-simd-bytescan-fns (cdr fns) (cons f2 acc)))))
+
+;; Inserts block parameter entries for block `cur-b` into unique `!map` `valtbl`.
+(def xa-air-opt-rb-bp-m (bps (cur-b i64) (vid i64) (valtbl !map)) -> !map
+  (if (null bps) valtbl
+    (let ((p (car bps)))
+      (xa-air-opt-rb-bp-m (cdr bps) cur-b (fx+ vid 1)
+        (put valtbl (car p) (list vid (cadr p) (car (cddr p)) cur-b -1 "param"))))))
+
+;; Appends block parameter names onto `valord-rev` and returns `(valord-rev . next-vid)`.
+(def xa-air-opt-rb-bp-ord (bps valord-rev (vid i64))
+  (if (null bps) (cons valord-rev vid)
+    (xa-air-opt-rb-bp-ord (cdr bps) (cons (car (car bps)) valord-rev) (fx+ vid 1))))
+
+;; Inserts multi-destination instruction entries into unique `!map` `valtbl`.
+(def xa-air-opt-rb-dsts-m (ds iop ifacts (cur-b i64) (i i64) (vid i64) (valtbl !map)) -> !map
+  (if (null ds) valtbl
+    (let ((d (car ds)))
+      (xa-air-opt-rb-dsts-m (cdr ds) iop ifacts cur-b i (fx+ vid 1)
+        (put valtbl (car d) (list vid (cadr d) ifacts cur-b i iop))))))
+
+;; Appends multi-destination names onto `valord-rev` and returns `(valord-rev . next-vid)`.
+(def xa-air-opt-rb-dsts-ord (ds valord-rev (vid i64))
+  (if (null ds) (cons valord-rev vid)
+    (xa-air-opt-rb-dsts-ord (cdr ds) (cons (car (car ds)) valord-rev) (fx+ vid 1))))
+
+;; Builds `blkidx` in place and renumbers blocks only when some block's id differs from its index.
+(def xa-air-opt-rb-renum-blks ((blocks vec) (b i64) (nb i64) acc (blkidx !map) chg)
+  (if (fx>= b nb)
+    (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) blkidx)
+    (let* ((blk0 (vec-ref blocks b)) (bid (vec-ref blk0 1)) (bname (vec-ref blk0 2))
+           (same (and (numberp bid) (fx= bid b)))
+           (nblk (if same blk0 (xa-air-mk-blk b bname (vec-ref blk0 3) (vec-ref blk0 4) (vec-ref blk0 5) (vec-ref blk0 6))))
+           (nacc (cond (chg (cons nblk acc)) ((not same) (cons nblk (xa-air-opt-gvn-prefix blocks 0 b nil))) (t nil))))
+      (xa-air-opt-rb-renum-blks blocks (fx+ b 1) nb nacc (put blkidx bname b) (or chg (not same))))))
+
+;; Fast opcode-dispatched successor extraction for `jump`/`br`/no-succ terminators; returns `'slow` for `switch`/other.
+(def xa-air-opt-term-succs-fast (term blkidx)
+  (if (not (vecp term))
+    'slow
+    (let ((op (vec-ref term 1)) (args (vec-ref term 2)))
+      (if (not (and (stringp op) (fx> (len op) 0)))
+        (xa-air-opt-blk-succs-2 args blkidx nil nil)
+        (case (byte op 0)
+          (106 (if (and (equal op "jump") (pairp args) (null (cdr args)) (pairp (car args)) (eq (car (car args)) 'blk-ref))
+                 (let ((b1 (get blkidx (cadr (car args))))) (if (null b1) nil (list b1)))
+                 (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (98 (if (and (equal op "br") (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
+                (let ((r1 (cadr args)) (r2 (car (cddr args))))
+                  (if (and (pairp r1) (eq (car r1) 'blk-ref) (pairp r2) (eq (car r2) 'blk-ref))
+                    (let ((b1 (get blkidx (cadr r1))) (b2 (get blkidx (cadr r2))))
+                      (cond ((null b1) (if (null b2) nil (list b2)))
+                            ((or (null b2) (fx= b1 b2)) (list b1))
+                            (t (list b1 b2))))
+                    (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+                (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (114 (if (equal op "ret") nil (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (116 (if (or (equal op "trap") (and (fx>= (len op) 8) (string-eq-at op 0 "tailcall")))
+                 nil (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (117 (if (equal op "unreachable") nil (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (115 (if (equal op "switch") 'slow (xa-air-opt-blk-succs-2 args blkidx nil nil)))
+          (else (xa-air-opt-blk-succs-2 args blkidx nil nil)))))))
