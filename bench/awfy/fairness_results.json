@@ -1,75 +1,75 @@
 {
   "schema": "alien-awfy-fairness/1",
-  "commit": "65d157a08b",
+  "commit": "23bf8e7faf",
   "arch": "x86_64",
   "pin_cpu": "51",
   "execution_order": "rotated",
-  "rounds": 15,
+  "rounds": 5,
   "warmup": 3,
   "toolchains": {
     "clang": "clang version 23.1.3 (CentOS 23.1.3-1.el9)",
     "gcc": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)"
   },
   "geomeans": {
-    "awfy11_vs_clang":{"geomean":1.976,"alien_wins":11,"total":11},
-    "awfy11_vs_gcc":{"geomean":1.850,"alien_wins":11,"total":11},
-    "awfy10_no_permute_vs_clang":{"geomean":1.896,"alien_wins":10,"total":10},
-    "awfy10_no_permute_vs_gcc":{"geomean":1.802,"alien_wins":10,"total":10},
-    "scalar7_vs_clang":{"geomean":1.528,"alien_wins":7,"total":7},
-    "scalar7_vs_gcc":{"geomean":1.434,"alien_wins":7,"total":7},
-    "awfy14_vs_clang":{"geomean":1.705,"alien_wins":13,"total":14},
-    "awfy14_vs_gcc":{"geomean":1.612,"alien_wins":12,"total":14},
-    "awfy13_no_permute_vs_clang":{"geomean":1.633,"alien_wins":12,"total":13},
-    "awfy13_no_permute_vs_gcc":{"geomean":1.563,"alien_wins":11,"total":13},
-    "awfy13_arena_storage_vs_clang":{"geomean":1.450,"alien_wins":12,"total":13},
-    "awfy13_arena_storage_vs_gcc":{"geomean":1.382,"alien_wins":11,"total":13}
+    "awfy11_vs_clang":{"geomean":1.899,"alien_wins":11,"total":11},
+    "awfy11_vs_gcc":{"geomean":1.776,"alien_wins":11,"total":11},
+    "awfy10_no_permute_vs_clang":{"geomean":1.891,"alien_wins":10,"total":10},
+    "awfy10_no_permute_vs_gcc":{"geomean":1.797,"alien_wins":10,"total":10},
+    "scalar7_vs_clang":{"geomean":1.539,"alien_wins":7,"total":7},
+    "scalar7_vs_gcc":{"geomean":1.441,"alien_wins":7,"total":7},
+    "awfy14_vs_clang":{"geomean":1.665,"alien_wins":13,"total":14},
+    "awfy14_vs_gcc":{"geomean":1.575,"alien_wins":13,"total":14},
+    "awfy13_no_permute_vs_clang":{"geomean":1.643,"alien_wins":12,"total":13},
+    "awfy13_no_permute_vs_gcc":{"geomean":1.575,"alien_wins":12,"total":13},
+    "awfy13_arena_storage_vs_clang":{"geomean":1.466,"alien_wins":12,"total":13},
+    "awfy13_arena_storage_vs_gcc":{"geomean":1.401,"alien_wins":12,"total":13}
   },
   "storage_allocator_fairness": {
     "inner": 1000,
-    "alien_nursery_ms": 14.220,
-    "alien_with_arena_ms": 11.890,
-    "c_malloc_clang_ms": 86.159,
-    "c_malloc_gcc_ms": 90.617,
-    "c_arena_zero_clang_ms": 18.315,
-    "c_arena_zero_gcc_ms": 43.454,
-    "c_arena_unzero_clang_ms": 14.682,
-    "c_arena_unzero_gcc_ms": 15.178
+    "alien_nursery_ms": 14.930,
+    "alien_with_arena_ms": 11.979,
+    "c_malloc_clang_ms": 83.222,
+    "c_malloc_gcc_ms": 85.986,
+    "c_arena_zero_clang_ms": 18.832,
+    "c_arena_zero_gcc_ms": 46.143,
+    "c_arena_unzero_clang_ms": 14.863,
+    "c_arena_unzero_gcc_ms": 15.288
   },
   "permute_nofold_diagnostic": {
     "inner": 1000,
-    "alien_ms": 5.501,
-    "clang_nofold_ms": 16.293,
-    "gcc_nofold_ms": 7.370
+    "alien_ms": 8.322,
+    "clang_nofold_ms": 16.312,
+    "gcc_nofold_ms": 7.388
   },
   "microbenchmarks": {
     "int_loop_50m": {
-      "alien_checked_ms": 84.982,
-      "alien_fx_ms": 34.585,
-      "clang_ms": 76.298,
-      "gcc_ms": 84.763
+      "alien_checked_ms": 86.551,
+      "alien_fx_ms": 34.627,
+      "clang_ms": 76.448,
+      "gcc_ms": 84.922
     },
     "arr_xform_1m_x100": {
-      "alien_scalar_i32_vec_ms": 3.585,
-      "clang_ms": 17.345,
-      "gcc_ms": 21.939,
-      "clang_native_ms": 5.766,
-      "gcc_native_ms": 5.182
+      "alien_scalar_i32_vec_ms": 5.707,
+      "clang_ms": 17.339,
+      "gcc_ms": 21.923,
+      "clang_native_ms": 5.582,
+      "gcc_native_ms": 5.175
     }
   },
   "benchmarks_14": [
-    {"id":"Richards","inner":10,"alien_ms":2.970,"clang_ms":3.241,"gcc_ms":3.185,"clang_native_ms":3.116,"gcc_native_ms":3.174,"vs_clang":1.091,"vs_gcc":1.072,"vs_clang_native":1.049,"vs_gcc_native":1.069},
-    {"id":"DeltaBlue","inner":12000,"alien_ms":4.843,"clang_ms":5.140,"gcc_ms":4.949,"clang_native_ms":5.221,"gcc_native_ms":7.578,"vs_clang":1.061,"vs_gcc":1.022,"vs_clang_native":1.078,"vs_gcc_native":1.565},
-    {"id":"NBody","inner":250000,"alien_ms":10.424,"clang_ms":16.603,"gcc_ms":14.726,"clang_native_ms":16.919,"gcc_native_ms":14.820,"vs_clang":1.593,"vs_gcc":1.413,"vs_clang_native":1.623,"vs_gcc_native":1.422},
-    {"id":"Mandelbrot","inner":500,"alien_ms":12.803,"clang_ms":41.016,"gcc_ms":41.070,"clang_native_ms":41.034,"gcc_native_ms":41.156,"vs_clang":3.204,"vs_gcc":3.208,"vs_clang_native":3.205,"vs_gcc_native":3.215},
-    {"id":"Sieve","inner":3000,"alien_ms":10.268,"clang_ms":16.729,"gcc_ms":17.294,"clang_native_ms":18.036,"gcc_native_ms":16.807,"vs_clang":1.629,"vs_gcc":1.684,"vs_clang_native":1.757,"vs_gcc_native":1.637},
-    {"id":"Queens","inner":1000,"alien_ms":4.045,"clang_ms":5.143,"gcc_ms":4.691,"clang_native_ms":5.550,"gcc_native_ms":4.840,"vs_clang":1.271,"vs_gcc":1.160,"vs_clang_native":1.372,"vs_gcc_native":1.197},
-    {"id":"Permute","inner":1000,"alien_ms":5.501,"clang_ms":16.444,"gcc_ms":13.272,"clang_native_ms":17.222,"gcc_native_ms":13.146,"vs_clang":2.989,"vs_gcc":2.413,"vs_clang_native":3.131,"vs_gcc_native":2.390},
-    {"id":"Towers","inner":600,"alien_ms":3.735,"clang_ms":11.088,"gcc_ms":7.736,"clang_native_ms":11.047,"gcc_native_ms":7.833,"vs_clang":2.969,"vs_gcc":2.071,"vs_clang_native":2.958,"vs_gcc_native":2.097},
-    {"id":"Bounce","inner":1500,"alien_ms":4.281,"clang_ms":8.431,"gcc_ms":10.970,"clang_native_ms":24.595,"gcc_native_ms":5.090,"vs_clang":1.969,"vs_gcc":2.562,"vs_clang_native":5.745,"vs_gcc_native":1.189},
-    {"id":"List","inner":1500,"alien_ms":11.627,"clang_ms":16.104,"gcc_ms":12.774,"clang_native_ms":15.832,"gcc_native_ms":13.197,"vs_clang":1.385,"vs_gcc":1.099,"vs_clang_native":1.362,"vs_gcc_native":1.135},
-    {"id":"Storage","inner":1000,"alien_ms":14.220,"clang_ms":86.159,"gcc_ms":90.617,"clang_native_ms":81.295,"gcc_native_ms":87.389,"vs_clang":6.059,"vs_gcc":6.373,"vs_clang_native":5.717,"vs_gcc_native":6.145},
-    {"id":"CD","inner":250,"alien_ms":15.307,"clang_ms":17.372,"gcc_ms":15.924,"clang_native_ms":16.983,"gcc_native_ms":16.357,"vs_clang":1.135,"vs_gcc":1.040,"vs_clang_native":1.109,"vs_gcc_native":1.069},
-    {"id":"Havlak","inner":1500,"alien_ms":6.106,"clang_ms":4.792,"gcc_ms":5.463,"clang_native_ms":4.680,"gcc_native_ms":5.609,"vs_clang":0.785,"vs_gcc":0.895,"vs_clang_native":0.766,"vs_gcc_native":0.919},
-    {"id":"Json","inner":100,"alien_ms":5.004,"clang_ms":5.504,"gcc_ms":4.953,"clang_native_ms":5.593,"gcc_native_ms":5.070,"vs_clang":1.100,"vs_gcc":0.990,"vs_clang_native":1.118,"vs_gcc_native":1.013}
+    {"id":"Richards","inner":10,"alien_ms":2.887,"clang_ms":3.215,"gcc_ms":3.160,"clang_native_ms":3.256,"gcc_native_ms":3.168,"vs_clang":1.114,"vs_gcc":1.095,"vs_clang_native":1.128,"vs_gcc_native":1.097},
+    {"id":"DeltaBlue","inner":12000,"alien_ms":4.791,"clang_ms":5.131,"gcc_ms":4.930,"clang_native_ms":5.106,"gcc_native_ms":4.828,"vs_clang":1.071,"vs_gcc":1.029,"vs_clang_native":1.066,"vs_gcc_native":1.008},
+    {"id":"NBody","inner":250000,"alien_ms":10.505,"clang_ms":16.824,"gcc_ms":15.459,"clang_native_ms":15.339,"gcc_native_ms":14.796,"vs_clang":1.602,"vs_gcc":1.472,"vs_clang_native":1.460,"vs_gcc_native":1.408},
+    {"id":"Mandelbrot","inner":500,"alien_ms":12.825,"clang_ms":41.143,"gcc_ms":41.142,"clang_native_ms":41.098,"gcc_native_ms":41.242,"vs_clang":3.208,"vs_gcc":3.208,"vs_clang_native":3.205,"vs_gcc_native":3.216},
+    {"id":"Sieve","inner":3000,"alien_ms":10.228,"clang_ms":16.812,"gcc_ms":17.586,"clang_native_ms":18.005,"gcc_native_ms":16.861,"vs_clang":1.644,"vs_gcc":1.719,"vs_clang_native":1.760,"vs_gcc_native":1.649},
+    {"id":"Queens","inner":1000,"alien_ms":4.039,"clang_ms":5.264,"gcc_ms":4.781,"clang_native_ms":5.473,"gcc_native_ms":4.746,"vs_clang":1.303,"vs_gcc":1.184,"vs_clang_native":1.355,"vs_gcc_native":1.175},
+    {"id":"Permute","inner":1000,"alien_ms":8.322,"clang_ms":16.508,"gcc_ms":13.158,"clang_native_ms":16.249,"gcc_native_ms":12.482,"vs_clang":1.984,"vs_gcc":1.581,"vs_clang_native":1.953,"vs_gcc_native":1.500},
+    {"id":"Towers","inner":600,"alien_ms":3.722,"clang_ms":11.229,"gcc_ms":7.770,"clang_native_ms":11.224,"gcc_native_ms":10.145,"vs_clang":3.017,"vs_gcc":2.088,"vs_clang_native":3.016,"vs_gcc_native":2.726},
+    {"id":"Bounce","inner":1500,"alien_ms":4.473,"clang_ms":8.445,"gcc_ms":11.106,"clang_native_ms":24.568,"gcc_native_ms":5.118,"vs_clang":1.888,"vs_gcc":2.483,"vs_clang_native":5.493,"vs_gcc_native":1.144},
+    {"id":"List","inner":1500,"alien_ms":11.770,"clang_ms":16.522,"gcc_ms":12.788,"clang_native_ms":16.157,"gcc_native_ms":13.253,"vs_clang":1.404,"vs_gcc":1.086,"vs_clang_native":1.373,"vs_gcc_native":1.126},
+    {"id":"Storage","inner":1000,"alien_ms":14.930,"clang_ms":83.222,"gcc_ms":85.986,"clang_native_ms":82.701,"gcc_native_ms":88.493,"vs_clang":5.574,"vs_gcc":5.759,"vs_clang_native":5.539,"vs_gcc_native":5.927},
+    {"id":"CD","inner":250,"alien_ms":15.291,"clang_ms":17.306,"gcc_ms":16.099,"clang_native_ms":16.843,"gcc_native_ms":16.404,"vs_clang":1.132,"vs_gcc":1.053,"vs_clang_native":1.101,"vs_gcc_native":1.073},
+    {"id":"Havlak","inner":1500,"alien_ms":6.041,"clang_ms":4.863,"gcc_ms":5.563,"clang_native_ms":4.914,"gcc_native_ms":5.670,"vs_clang":0.805,"vs_gcc":0.921,"vs_clang_native":0.813,"vs_gcc_native":0.939},
+    {"id":"Json","inner":100,"alien_ms":4.682,"clang_ms":5.583,"gcc_ms":5.036,"clang_native_ms":5.456,"gcc_native_ms":5.021,"vs_clang":1.192,"vs_gcc":1.076,"vs_clang_native":1.165,"vs_gcc_native":1.072}
   ]
 }
