@@ -332,6 +332,25 @@
          (bad-xbig (match (c/cheb-eval-batch-rd pr prn (f64-vec-from-list (list 1.0e300 0.0)) (f64-vec-make 2 0.0) 2) ((r/Err _) t) ((r/Ok _) nil)))
          (bad-xdom (match (c/cheb-eval-batch-rd pr prn (f64-vec-from-list (list 7.0 0.0)) (f64-vec-make 2 0.0) 2) ((r/Err _) t) ((r/Ok _) nil)))
          (bad-pnan (match (c/cheb-eval-batch-rd (f64-vec-from-list (list nan 0.25 1.0)) prn xs (f64-vec-make 4 0.0) 4) ((r/Err _) t) ((r/Ok _) nil)))
+         (bad-r3nan (match (c/cheb-r3-dct-pow2 (f64-vec-make 18 nan) (f64-vec-make 18 0.0) 24) ((r/Err _) t) ((r/Ok _) nil)))
+         (bad-r3inf (match (c/cheb-r3-dct-pow2 (f64-vec-make 18 0.0) (f64-vec-make 18 inf) 24) ((r/Err _) t) ((r/Ok _) nil)))
+         (bad-r3ovf (match (c/cheb-r3-dct-pow2 (f64-vec-make 18 1.0e308) (f64-vec-make 18 1.0e308) 24) ((r/Err _) t) ((r/Ok _) nil)))
+         ;; Lane-boundary pins at n=24 (m=8, 2m=16): only lane 2m overflows (a0r - a0i); unused lane 2m+1 of x0 and 2m+2 of x1 may be NaN.
+         (bad-r3x0-end (match (c/cheb-r3-dct-pow2 (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0) 0 9.2e307) 1 -9.2e307)
+                                (f64-vec-make 18 0.0) 24) ((r/Err _) t) ((r/Ok _) nil)))
+         (bad-r3x1-end (match (c/cheb-r3-dct-pow2 (f64-vec-make 18 0.0)
+                                (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0) 0 9.2e307) 1 -9.2e307) 24) ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-r3x0-unused (match (c/cheb-r3-dct-pow2 (f64-vec-set (f64-vec-make 18 0.0) 17 nan) (f64-vec-make 18 0.0) 24)
+                           ((r/Err _) nil) ((r/Ok pr) (and (f64= (f64-vec-ref (car pr) 0) 0.0) (f64= (f64-vec-ref (cdr pr) 0) 0.0)))))
+         (ok-r3x1-unused (match (c/cheb-r3-dct-pow2 (f64-vec-make 18 0.0) (f64-vec-set (f64-vec-make 19 0.0) 18 nan) 24)
+                           ((r/Err _) nil) ((r/Ok pr) (and (f64= (f64-vec-ref (car pr) 0) 0.0) (f64= (f64-vec-ref (cdr pr) 0) 0.0)))))
+         (ok-r3val (match (c/cheb-r3-dct-pow2 (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0) 0 1.0) 1 0.5)
+                            (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0) 0 0.25) 1 -0.5) 24)
+                     ((r/Err _) nil)
+                     ((r/Ok pr) (and (near "r3 r0[0]" (f64-vec-ref (car pr) 0) 1.5 1.0e-14)
+                                     (near "r3 r0[2m]" (f64-vec-ref (car pr) 16) 0.5 1.0e-14)
+                                     (near "r3 r1[0]" (f64-vec-ref (cdr pr) 0) -0.25 1.0e-14)
+                                     (near "r3 r1[2m]" (f64-vec-ref (cdr pr) 16) 0.75 1.0e-14)))))
          (ok-ev (match (c/cheb-eval-batch-rd pr prn xs (f64-vec-make 4 0.0) 4) ((r/Err _) nil) ((r/Ok v) (fx= (len v) 4))))
          (t206-cv (f64-vec-set (f64-vec-set (f64-vec-make 207 0.0) 0 (f64- 1.0 1.0e-6)) 206 1.0))
          (t206-rs (ok (o/cheb-roots (ok (c/cheb-new t206-cv -1.0 1.0)) (c/make-cheblimits 4096 256))))
@@ -346,7 +365,8 @@
          (bvp160-d (f64- (ok (c/cheb-eval bvp160 0.0)) (f64- 0.5 (f64/ 1.0 12.0))))
          (ok-bvp160 (f64< (if (f64< bvp160-d 0.0) (f64- 0.0 bvp160-d) bvp160-d) 1.0e-12)))
     (and bad-k12 bad-k4 bad-kbig bad-dbig bad-deg bad-d0 bad-d9 bad-d15 bad-d2k bad-cnan ok-nyq ok-k8
-         bad-out bad-xs bad-neg bad-bigc bad-len bad-alt bad-xnan bad-xinf bad-xbig bad-xdom bad-pnan ok-ev ok-t206 ok-bvp160)))
+         bad-out bad-xs bad-neg bad-bigc bad-len bad-alt bad-xnan bad-xinf bad-xbig bad-xdom bad-pnan
+         bad-r3nan bad-r3inf bad-r3ovf bad-r3x0-end bad-r3x1-end ok-r3x0-unused ok-r3x1-unused ok-r3val ok-ev ok-t206 ok-bvp160)))
 
 ;; Builds reversed/alternating coeffs for batch evaluation parity tests.
 (def- mk-pr-prn ((c f64-vec) (pr !f64-vec) (prn !f64-vec) (i i64) (n1 i64)) -> (pair f64-vec f64-vec)
