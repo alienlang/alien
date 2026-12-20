@@ -178,13 +178,9 @@ void print(const char *s) {
     uart_write(s, n);
 }
 void num(u64 v) {
-    char d[20];
-    size_t i = sizeof d;
-    do {
-        d[--i] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    uart_write(d + i, sizeof d - i);
+    u8 d[24];
+    i64 n = kcore_leaf_fmt_u64(d, sizeof d, (i64)v, 10);
+    if (n > 0) uart_write((const char *)d, (size_t)n);
 }
 void snum(i64 v) {
     if (v < 0) {
@@ -193,31 +189,28 @@ void snum(i64 v) {
     } else num((u64)v);
 }
 void hex(u64 v) {
-    char d[18] = "0x";
-    for (int i = 0; i < 16; ++i) d[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
-    uart_write(d, 18);
+    u8 d[24];
+    i64 n = kcore_leaf_fmt_u64(d, sizeof d, (i64)v, 16);
+    if (n > 0) uart_write((const char *)d, (size_t)n);
 }
 void kv(const char *k, u64 v) {
-    char buf[96], d[20];
+    char buf[96];
+    u8 d[24];
     size_t kl = 0;
     while (k[kl]) ++kl;
-    size_t di = sizeof d;
-    do {
-        d[--di] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    size_t dl = sizeof d - di;
+    i64 dl_i = kcore_leaf_fmt_u64(d, sizeof d, (i64)v, 10);
+    size_t dl = dl_i > 0 ? (size_t)dl_i : 0;
     if (kl + dl + 2 <= sizeof buf) {
         buf[0] = ' ';
         memcpy(buf + 1, k, kl);
         buf[1 + kl] = '=';
-        memcpy(buf + 2 + kl, d + di, dl);
+        memcpy(buf + 2 + kl, d, dl);
         uart_write(buf, 2 + kl + dl);
     } else {
         print(" ");
         uart_write(k, kl);
         print("=");
-        uart_write(d + di, dl);
+        uart_write((const char *)d, dl);
     }
 }
 int uart_readline(char *line, size_t cap) {
@@ -322,22 +315,23 @@ static void idt_init(void) {
     set_gate(VEC_SPURIOUS, isr_255, 0);
 }
 /* Expected 4 KiB kernel PTE (address | flags) for physical page `pa` below 6 MiB. */
-static u64 kernel_pte_want(u64 pa) {
-    const u64 g = 0x101ull; /* P | G */
-    u64 text_lo = (u64)(uintptr_t)__kernel_text_start, text_hi = (u64)(uintptr_t)__kernel_text_end;
-    u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end, lv = (u64)(uintptr_t)__alien_leaves_vma;
-    u64 lv_hi = (u64)(uintptr_t)__alien_leaves_end;
-    if (pa == 0) return 0;
-    if (capstone_mode && pa == G_PVH_INFO) return pa | g | NX_BIT;
-    if (pa == G_AP_TRAMP || (pa >= text_lo && pa < text_hi)) return pa | g;
-    if (lv_hi > lv && pa >= (lv & ~4095ull) && pa < lv_hi) return pa | g;
-    if (pa >= text_hi && pa < ro_hi) return pa | g | NX_BIT;
-    return pa | g | 2ull | NX_BIT;
+_Static_assert(G_PVH_INFO == 0x6000ull && G_AP_TRAMP == 0x8000ull && NX_BIT == (1ull << 63),
+               "Kernel W^X constants ABI mismatch with capstone_kcore_leaves.aln");
+static void kernel_pte_bounds(u64 b[6]) {
+    b[0] = (u64)(uintptr_t)__kernel_text_start;
+    b[1] = (u64)(uintptr_t)__kernel_text_end;
+    b[2] = (u64)(uintptr_t)__kernel_ro_end;
+    b[3] = (u64)(uintptr_t)__alien_leaves_vma;
+    b[4] = (u64)(uintptr_t)__alien_leaves_end;
+    b[5] = capstone_mode;
 }
 /* Demote the bootstrap huge pages over the kernel image (0..6 MiB) to 4 KiB W^X pages, leave page 0
  * unmapped and mark every other supervisor RAM and MMIO mapping non-executable. */
 static void protect_kernel(void) {
-    for (u64 i = 0; i < 3 * 512; ++i) kernel_pt[i / 512][i % 512] = kernel_pte_want(i * PG);
+    u64 b[6];
+    kernel_pte_bounds(b);
+    for (u64 i = 0; i < 3 * 512; ++i)
+        kernel_pt[i / 512][i % 512] = (u64)kcore_leaf_kernel_pte_want((i64)(i * PG), (const u8 *)b, sizeof b);
     for (unsigned i = 0; i < 3; ++i) kernel_pd[i] = (u64)(uintptr_t)kernel_pt[i] | 3ull;
     for (unsigned i = 3; i < 512; ++i) kernel_pd[i] |= NX_BIT;
     for (unsigned i = 0; i < 512; ++i) kernel_pd_mmio[i] |= NX_BIT;
@@ -383,15 +377,7 @@ static void gdt_tss_load(unsigned c) {
     for (unsigned k = 0; k < 5; ++k) t->ist[k] = (u64)(uintptr_t)(ist_stacks[c][k] + sizeof ist_stacks[c][k]);
     t->iomap = sizeof *t;
     u64 *g = gdt[c];
-    g[0] = 0;
-    g[1] = 0x00cf9a000000ffffull; /* 0x08 code32 (bootstrap) */
-    g[2] = 0x00cf92000000ffffull; /* 0x10 data (bootstrap) */
-    g[3] = 0x00af9a000000ffffull; /* 0x18 kernel code64 */
-    g[4] = 0x00cf92000000ffffull; /* 0x20 kernel data */
-    g[5] = 0x00cff2000000ffffull; /* 0x28 user data */
-    g[6] = 0x00affa000000ffffull; /* 0x30 user code64 */
-    g[7] = (sizeof *t - 1) | ((base & 0xffffffull) << 16) | 0x890000000000ull | ((base & 0xff000000ull) << 32);
-    g[8] = base >> 32;
+    if (kcore_leaf_gdt_fill((u8 *)g, sizeof gdt[c], (i64)base, (i64)(sizeof *t - 1)) != 0) panic("gdt_fill");
     const struct table_ptr gdtr = {sizeof gdt[c] - 1, (u64)(uintptr_t)g};
     const struct table_ptr idtr = {sizeof idt - 1, (u64)(uintptr_t)idt};
     __asm__ volatile("lgdt %0\n\t"
@@ -463,16 +449,10 @@ static void record_cpu_prot(struct percpu *p) {
 
 /* ---- Boot parameters, LAPIC calibration and AP bring-up ---- */
 static u64 cmdline_value(const char *s, const char *key) {
-    for (const char *p = s; *p; ++p) {
-        const char *a = p, *k = key;
-        while (*k && *a == *k) ++a, ++k;
-        if (*k == 0 && *a == '=' && (p == s || p[-1] == ' ')) {
-            u64 v = 0;
-            for (++a; *a >= '0' && *a <= '9'; ++a) v = v * 10 + (u64)(*a - '0');
-            return v;
-        }
-    }
-    return 0;
+    i64 sl = 0, kl = 0;
+    while (s[sl]) ++sl;
+    while (key[kl]) ++kl;
+    return (u64)kcore_leaf_cmdline_u64((const u8 *)s, sl + 1, (const u8 *)key, kl + 1);
 }
 static void parse_boot(void) {
     const struct hvm_start_info *si = (const void *)(uintptr_t)boot_info;
@@ -801,28 +781,14 @@ int run_domains(u64 ms, u64 quantum_us, u64 *elapsed_us) {
 }
 
 /* SYSRET guard: resume only a canonical user RIP inside the user window and an RSP inside it (CVE-2012-0217). */
-int sysret_ok(const u64 *f) {
-    u64 rip = f[F_RIP], rsp = f[F_RSP];
-    return rip >= U_LO && rip < U_HI && rsp > U_LO && rsp <= U_HI && f[F_CS] == USEL_CODE && f[F_SS] == USEL_DATA;
-}
+_Static_assert(U_LO == 0x40000000ull && U_HI == 0x40200000ull && U_STACK_TOP == 0x40200000ull &&
+                   USEL_CODE == 0x33 && USEL_DATA == 0x2b && KSEL_CODE == 0x18 &&
+                   F_RIP == 17 && F_CS == 18 && F_RSP == 20 && F_SS == 21,
+               "SYSRET guard ABI mismatch with capstone_kcore_leaves.aln");
+int sysret_ok(const u64 *f) { return kcore_leaf_sysret_ok((const u8 *)f, 22 * 8) == 1; }
 static int sysret_guard_selftest(void) {
-    u64 f[22] = {0};
-    f[F_CS] = USEL_CODE;
-    f[F_SS] = USEL_DATA;
-    f[F_RIP] = U_LO + 0x100;
-    f[F_RSP] = U_STACK_TOP;
-    int ok = sysret_ok(f);
-    static const u64 bad_rip[4] = {0x800000000000ull, 0xffff800000100000ull, 0x100000ull, U_HI};
-    for (unsigned i = 0; i < 4; ++i) {
-        f[F_RIP] = bad_rip[i];
-        ok &= !sysret_ok(f);
-    }
-    f[F_RIP] = U_LO;
-    f[F_RSP] = 0x800000000000ull;
-    ok &= !sysret_ok(f);
-    f[F_RSP] = U_STACK_TOP;
-    f[F_CS] = KSEL_CODE;
-    return ok && !sysret_ok(f);
+    u64 f[22];
+    return kcore_leaf_sysret_selftest((u8 *)f, sizeof f) == 1;
 }
 
 /* ---- Shell reports ---- */
@@ -840,18 +806,15 @@ void cmd_smp(void) {
     print("\n");
 }
 static int kernel_maps_ok(void) {
-    const u64 addr = 0x000ffffffffff000ull, perm = NX_BIT | 0x187ull; /* NX | G | PS | U | W | P */
-    int ok = (kernel_pml4[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pdpt | 3) &&
-             (kernel_pdpt[3] & (addr | perm)) == ((u64)(uintptr_t)kernel_pd_mmio | 3);
-    for (u64 i = 0; i < 3 * 512; ++i)
-        if ((kernel_pt[i / 512][i % 512] & (addr | perm)) != kernel_pte_want(i * PG)) ok = 0;
-    for (unsigned i = 0; i < 3; ++i)
-        if ((kernel_pd[i] & (addr | perm)) != ((u64)(uintptr_t)kernel_pt[i] | 3)) ok = 0;
-    for (u64 i = 3; i < 512; ++i)
-        if ((kernel_pd[i] & (addr | perm)) != ((i << 21) | NX_BIT | 0x183ull)) ok = 0;
-    for (u64 i = 0; i < 512; ++i)
-        if ((kernel_pd_mmio[i] & (addr | perm)) != ((0xc0000000ull + (i << 21)) | NX_BIT | 0x83ull)) ok = 0;
-    return ok;
+    u64 b[6];
+    kernel_pte_bounds(b);
+    u64 meta[7] = {
+        kernel_pml4[0], kernel_pdpt[3], (u64)(uintptr_t)kernel_pdpt, (u64)(uintptr_t)kernel_pd_mmio,
+        (u64)(uintptr_t)kernel_pt[0], (u64)(uintptr_t)kernel_pt[1], (u64)(uintptr_t)kernel_pt[2]
+    };
+    return kcore_leaf_check_kmaps_pt((const u8 *)kernel_pt, sizeof kernel_pt, (const u8 *)b, sizeof b) == 1 &&
+           kcore_leaf_check_kmaps_pd((const u8 *)kernel_pd, sizeof kernel_pd, (const u8 *)kernel_pd_mmio,
+                                     sizeof kernel_pd_mmio, (const u8 *)meta, sizeof meta) == 1;
 }
 static int ist_ok(void) {
     static const u8 want[5][2] = {{8, 1}, {2, 2}, {18, 3}, {1, 4}, {14, 5}};

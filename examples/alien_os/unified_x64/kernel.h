@@ -308,6 +308,28 @@ void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 v
 void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 rtok, int t_idx);
 i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg);
 
+/* ---- Freestanding Typed Alien-S Kernel Core leaves (capstone_kcore_leaves.aln) ---- */
+extern i64 kcore_leaf_gpu_build_cmd(u8 *cmd, i64 clen, i64 op, i64 a0, i64 a1, i64 a2);
+extern i64 kcore_leaf_gpu_paint(u8 *fb, i64 flen, u8 *ovl, i64 olen, i64 mode);
+extern i64 kcore_leaf_elf_plan_check(const u8 *img, i64 ilen, i64 ph, u8 *used, i64 ulen);
+extern i64 kcore_leaf_sort_u64(u8 *arr, i64 alen, i64 n);
+extern i64 kcore_leaf_parse_u64_dec(const u8 *s, i64 slen, i64 dflt);
+extern i64 kcore_leaf_str_eq(const u8 *a, i64 alen, const u8 *b, i64 blen);
+extern i64 kcore_leaf_inp_ring_op(u8 *ring, i64 rlen, u8 *meta, i64 mlen, u8 *ev, i64 elen);
+extern i64 kcore_leaf_kernel_pte_want(i64 pa, const u8 *bounds, i64 blen);
+extern i64 kcore_leaf_check_kmaps_pt(const u8 *kpt, i64 klen, const u8 *bounds, i64 blen);
+extern i64 kcore_leaf_check_kmaps_pd(const u8 *kpd, i64 pdlen, const u8 *kmmio, i64 mlen, const u8 *meta, i64 tlen);
+extern i64 kcore_leaf_sysret_ok(const u8 *frame, i64 flen);
+extern i64 kcore_leaf_sysret_selftest(u8 *frame, i64 flen);
+extern i64 kcore_leaf_cmdline_u64(const u8 *s, i64 slen, const u8 *key, i64 klen);
+extern i64 kcore_leaf_fmt_u64(u8 *out, i64 olen, i64 val, i64 base);
+extern i64 kcore_leaf_gdt_fill(u8 *g, i64 glen, i64 tss_base, i64 tss_lim);
+extern i64 kcore_leaf_gpuinput_check(const u8 *v, i64 vlen);
+extern i64 kcore_leaf_ctx_reset(u8 *ctx, i64 clen, const u8 *meta, i64 mlen);
+extern i64 kcore_leaf_blk_check_io(const u8 *p, i64 plen);
+extern i64 kcore_leaf_irq_gate_check(i64 dma_q, i64 live_ok, i64 is_ack, i64 owner, i64 dom);
+extern i64 kcore_leaf_blk_prep_flush(u8 *q, i64 qlen, i64 dma_base);
+
 /* ---- kshell.c ---- */
 _Noreturn void shell_loop(void);
 #endif

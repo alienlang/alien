@@ -1,0 +1,66 @@
+;;; AlienOS Capstone Ring-0 NetBroker TEST-ONLY Typed Alien-S leaves (capstone_nb_test_leaves.aln).
+;;; Emitted into .alien.kern and linked STRICTLY into k_knetbroker_test.o (unified_test.elf / unified_pq_test.elf),
+;;; NEVER into release k_knetbroker.o (unified.elf / unified_pq.elf).
+
+;; Test-only NetBroker Typed Alien-S leaves (2 leaves: slot free count + forged RX frame builder).
+(def xa-nb-test-mod-src ()
+  '(;; Counts NET_SLOT_FREE (state == 0) entries across g_net_slots[64] (40 B/slot).
+    (def knb_test_leaf_count_free ((slots (slice u8))) -> i64
+      (if (< (len slots) 2560) (return -1))
+      (let ((i i64 0) (c i64 0))
+        (while (< i 64)
+          (if (= (at slots (* i 40)) 0) (set! c (+ c 1)))
+          (set! i (+ i 1)))
+        (return c)))
+
+    ;; Builds a synthetic VirtIO-Net + Eth + IPv4 + UDP + 48-B AOSRCPT1 frame for forged-dst tests.
+    ;; meta[0..64): dst_mac(6) src_mac(6) src_ip(4) dst_ip(4) sport(2) dport(2) wid(8) sha(32).
+    (def knb_test_leaf_build_forged_rx ((pg (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (< (len pg) 102) (< (len meta) 64)) (return -1))
+      (let ((z i64 0)) (while (< z 102) (put! pg z 0) (set! z (+ z 1))))
+      (let ((i i64 0))
+        (while (< i 6)
+          (put! pg (+ 12 i) (at meta i)) (put! pg (+ 18 i) (at meta (+ 6 i)))
+          (set! i (+ i 1))))
+      (put! pg 24 8) (put! pg 25 0) (put! pg 26 69) (put! pg 29 76)
+      (put! pg 32 64) (put! pg 34 64) (put! pg 35 17)
+      (let ((i i64 0))
+        (while (< i 4)
+          (put! pg (+ 38 i) (at meta (+ 12 i))) (put! pg (+ 42 i) (at meta (+ 16 i)))
+          (set! i (+ i 1))))
+      ;; IPv4 header checksum over pg[26..46).
+      (let ((s i64 0) (k i64 0))
+        (while (< k 20)
+          (set! s (+ s (bit-or (shl (at pg (+ 26 k)) 8) (at pg (+ 27 k)))))
+          (set! k (+ k 2)))
+        (while (!= (shr s 16) 0) (set! s (+ (bit-and s 65535) (shr s 16))))
+        (let ((ics i64 (bit-and (bit-xor s 65535) 65535)))
+          (put! pg 36 (bit-and (shr ics 8) 255)) (put! pg 37 (bit-and ics 255))))
+      (let ((sp i64 (load-u16 meta 20)) (dp i64 (load-u16 meta 22)))
+        (put! pg 46 (bit-and (shr sp 8) 255)) (put! pg 47 (bit-and sp 255))
+        (put! pg 48 (bit-and (shr dp 8) 255)) (put! pg 49 (bit-and dp 255)))
+      (put! pg 51 56)
+      (put-u64! pg 54 3554554255976386369) (put-u64! pg 62 (load-u64 meta 24))
+      (let ((i i64 0)) (while (< i 32) (put! pg (+ 70 i) (at meta (+ 32 i))) (set! i (+ i 1))))
+      ;; UDP checksum over IPv4 pseudo-header + pg[46..102) (56 bytes).
+      (let ((u i64 (+ 17 56)) (k i64 0))
+        (while (< k 8)
+          (set! u (+ u (bit-or (shl (at pg (+ 38 k)) 8) (at pg (+ 39 k)))))
+          (set! k (+ k 2)))
+        (set! k 0)
+        (while (< k 56)
+          (set! u (+ u (bit-or (shl (at pg (+ 46 k)) 8) (at pg (+ 47 k)))))
+          (set! k (+ k 2)))
+        (while (!= (shr u 16) 0) (set! u (+ (bit-and u 65535) (shr u 16))))
+        (let* ((uc0 i64 (bit-and (bit-xor u 65535) 65535))
+               (ucs i64 (if (= uc0 0) 65535 uc0)))
+          (put! pg 52 (bit-and (shr ucs 8) 255)) (put! pg 53 (bit-and ucs 255))))
+      (return 102))))
+
+;; Emits the test-only NetBroker leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
+(def xa-nb-test-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-nb-test-mod-src)) "capstone_nb_test_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the test-only NetBroker AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-nb-test-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-nb-test-mod-src)) out))

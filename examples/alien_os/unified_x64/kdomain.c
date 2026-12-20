@@ -154,28 +154,20 @@ static i64 map_fresh(unsigned d, u64 va, i64 flags) {
     return 0;
 }
 
-/* ---- Static ELF64 loader: header and per-segment policy in Alien-S leaves, page overlap and entry here ---- */
+/* ---- Static ELF64 loader: header, per-segment policy, page overlap, and entry in Alien-S leaves ---- */
+_Static_assert(U_LO == 0x40000000ull && ELF_PAGES == 256, "ELF window ABI mismatch with capstone_kcore_leaves.aln");
 static i64 elf_plan(const u8 *img, u64 n, u64 *nload) {
     i64 ph = elf_hdr_check(img, (i64)n);
     if (ph < 0) return ph;
-    u64 entry = g64(img, 24), phoff = g64(img, 32), used[ELF_PAGES / 64] = {0};
-    int entry_ok = 0;
-    *nload = 0;
     for (i64 i = 0; i < ph; ++i) {
         i64 r = elf_phdr_check(img, (i64)n, i);
         if (r < 0) return r;
-        if (r == 1) continue;
-        u64 off = phoff + (u64)i * 56, va = g64(img, off + 16), fsz = g64(img, off + 32), msz = g64(img, off + 40);
-        for (u64 pg = va & ~(PG - 1); pg < va + msz; pg += PG) {
-            u64 k = (pg - U_LO) / PG;
-            if (used[k / 64] & (1ull << (k % 64))) return -11;
-            used[k / 64] |= 1ull << (k % 64);
-        }
-        if ((g32(img, off + 4) & 1) && entry >= va && entry - va < fsz) entry_ok = 1;
-        ++*nload;
     }
-    if (!*nload) return -17;
-    return entry_ok ? 0 : -12;
+    u64 used[ELF_PAGES / 64];
+    i64 nl = kcore_leaf_elf_plan_check(img, (i64)n, ph, (u8 *)used, sizeof used);
+    if (nl < 0) return nl;
+    *nload = (u64)nl;
+    return 0;
 }
 static i64 elf_map(unsigned d, const u8 *img, u64 n) {
     u64 phoff = g64(img, 32);
@@ -227,49 +219,35 @@ int dom_as_create(unsigned d) { return as_create(d); }
 i64 dom_map_fresh(unsigned d, u64 va, i64 flags) { return map_fresh(d, va, flags); }
 i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload) { return elf_plan(img, n, nload); }
 i64 dom_elf_map(unsigned d, const u8 *img, u64 n) { return elf_map(d, img, n); }
-int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len) {
-    u8 *out = (u8 *)dst;
+static int dom_copy_user(unsigned d, u64 va, u8 *buf, u64 len, int to_user) {
     if (va < U_LO || va >= U_HI || len > U_HI - va) return 0;
     for (u64 i = 0; i < len;) {
-        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), 0);
+        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), to_user);
         if (pa < 0) return 0;
         u64 o = (va + i) & (PG - 1), take = PG - o < len - i ? PG - o : len - i;
-        memcpy(out + i, pa_ptr((u64)pa + o), take);
+        if (to_user) memcpy(pa_ptr((u64)pa + o), buf + i, take);
+        else memcpy(buf + i, pa_ptr((u64)pa + o), take);
         i += take;
     }
     return 1;
 }
-int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len) {
-    const u8 *in = (const u8 *)src;
-    if (va < U_LO || va >= U_HI || len > U_HI - va) return 0;
-    for (u64 i = 0; i < len;) {
-        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), 1);
-        if (pa < 0) return 0;
-        u64 o = (va + i) & (PG - 1), take = PG - o < len - i ? PG - o : len - i;
-        memcpy(pa_ptr((u64)pa + o), in + i, take);
-        i += take;
-    }
-    return 1;
-}
+int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len) { return dom_copy_user(d, va, (u8 *)dst, len, 0); }
+int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len) { return dom_copy_user(d, va, (u8 *)src, len, 1); }
 
 /* ---- Domains ---- */
 void dom_boot(void) {
     for (unsigned k = 0; k < 8; ++k)
         if (obj_init(objs, OBJS_LEN, k, 255, k) != 0) panic("kernel object table");
 }
+_Static_assert(CTX_BYTES == 176 && F_RDI == 9 && F_RSI == 10 && F_RDX == 11 && F_R9 == 6 && F_RFLAGS == 19,
+               "Trap frame offsets ABI mismatch with capstone_kcore_leaves.aln");
 void dom_ctx_reset(unsigned d) {
-    u8 *c = st + ST_DOM(d) + D_CTX;
-    u64 *f = (u64 *)c;
-    memset(c, 0, CTX_BYTES);
-    f[F_RIP] = doms[d].entry;
-    f[F_CS] = USEL_CODE;
-    f[F_RFLAGS] = 0x202;
-    f[F_RSP] = U_STACK_TOP;
-    f[F_SS] = USEL_DATA;
-    f[F_RDI] = doms[d].arg[0];
-    f[F_RSI] = doms[d].arg[1];
-    f[F_RDX] = doms[d].arg[2];
-    f[F_R9] = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
+    u64 meta[5] = {
+        doms[d].entry, doms[d].arg[0], doms[d].arg[1], doms[d].arg[2],
+        ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0)
+    };
+    if (kcore_leaf_ctx_reset(st + ST_DOM(d) + D_CTX, CTX_BYTES, (const u8 *)meta, sizeof meta) != 0)
+        panic("ctx_reset");
 }
 /* Mints the spawn-time CapTable: root rights for a shell spawn, attenuated copies (never GRANT) for a child. */
 static void dom_caps(unsigned d, int parent, u32 capmask, int peer) {

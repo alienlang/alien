@@ -597,11 +597,134 @@
           (if (or (!= (bit-and mk_a 3758094335) 139266) (!= mk_d 16)) (return 6)))
         (return 0)))))
 
-;; Full Ring-0 TPM 2.0 Typed Alien-S leaf module (32 leaves: 6 private SHA-256 + 15 helpers + 11 public leaves).
+;; TPM2_Create(SEED) parameter builder and response bounds validator.
+(def xa-tpm-seed-src ()
+  '(;; Builds TPM2_Create(SEED) 92-B params at out[0..92) from raw_seed(32) and seed_pub(46). Returns 92.
+    (def ktpm_leaf_build_create_seed ((seed (slice u8)) (pub (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len seed) 32) (< (len pub) 46) (< (len out) 92)) (return -1))
+        (set! _ (call-leaf tpm_zero_range out 0 92))
+        (set! _ (call-leaf tpm_wr16 out 0 36)) (set! _ (call-leaf tpm_wr16 out 4 32))
+        (set! _ (call-leaf tpm_copy_range out seed (shl 6 24) 32))
+        (set! _ (call-leaf tpm_wr16 out 38 46))
+        (set! _ (call-leaf tpm_copy_range out pub (shl 40 24) 46))
+        (return 92)))
+
+    ;; Validates TPM2_Create response rp[0..rplen) and returns load_len = 4 + priv_len + opub_len (<= cap),
+    ;; -2 when rplen < 6 (transport fault), or -1 on tamper/bounds error.
+    (def ktpm_leaf_parse_create_rsp ((rp (slice u8)) (rplen i64) (cap i64)) -> i64
+      (if (< rplen 6) (return -2))
+      (if (> rplen (len rp)) (return -1))
+      (let ((priv_len i64 (call-leaf tpm_be16 rp 0)))
+        (if (or (> priv_len (- rplen 2)) (< (- (- rplen 2) priv_len) 2)) (return -1))
+        (let* ((opub_len i64 (call-leaf tpm_be16 rp (+ 2 priv_len)))
+               (load_len i64 (+ (+ 4 priv_len) opub_len)))
+          (if (or (> opub_len (- (- rplen 4) priv_len)) (> load_len cap)) (return -1))
+          (return load_len))))
+
+    ;; Validates 16-B AOSV21M1 marker buffer mkb against nv_ctr (locked=0: == nv_ctr; locked=1: <= nv_ctr).
+    ;; Returns svn_base (>= 0) on success or -1 on invalid magic/counter.
+    (def ktpm_leaf_check_marker ((mkb (slice u8)) (nv_ctr i64) (locked i64)) -> i64
+      (if (< (len mkb) 16) (return -1))
+      (if (!= (load-u64 mkb 0) 3552549773331615553) (return -1))
+      (let ((sb i64 (load-u64 mkb 8)))
+        (if (= locked 0)
+          (return (if (= sb nv_ctr) sb -1))
+          (return (if (u>= nv_ctr sb) sb -1)))))
+
+    ;; Packs 40-B TPM2_CreatePrimary(SRK) parameter buffer from 26-B srk_pub into params[0..40).
+    (def ktpm_leaf_pack_create_primary ((srk_pub (slice u8)) (params (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len srk_pub) 26) (< (len params) 40)) (return -1))
+        (set! _ (call-leaf tpm_zero_range params 0 40))
+        (set! _ (call-leaf tpm_wr16 params 0 4))
+        (set! _ (call-leaf tpm_wr16 params 6 26))
+        (set! _ (call-leaf tpm_copy_range params srk_pub (shl 8 24) 26))
+        (return 40)))
+
+    ;; Packs 116-B ktpm_cmd_hmac request header into req[0..116) from meta(cc,nh,hnlen,plen,shandle), nonces(64), handles.
+    ;; meta[0..84): cc@0 nh@4 hnlen@8 plen@12 shandle@16 nc[32]@20 nt[32]@52.
+    (def ktpm_leaf_pack_hmac_req ((req (slice u8 mut)) (meta (slice u8)) (hs (slice u8))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len req) 116) (< (len meta) 84)) (return -1))
+        (let ((nh i64 (load-u32 meta 4)))
+          (if (or (u> nh 8) (> (shl nh 2) (len hs))) (return -1))
+          (set! _ (call-leaf tpm_zero_range req 0 116))
+          (set! _ (call-leaf tpm_copy_range req meta 0 84))
+          (if (> nh 0) (set! _ (call-leaf tpm_copy_range req hs (shl 84 24) (shl nh 2))))
+          (return 0))))))
+
+;; TPM NV command packer, NV read response validator, Unseal RC classifier, and Stage-1 lattice classifier.
+(def xa-tpm-stage1-src ()
+  '(;; Packs handle-names hn[0..38) at out[0..38) and command params at out[40..304); returns params length or -1.
+    ;; Input mode at out[0..4) (0=nv_read, 1=nv_write, 2=simple_owner, 3=pcr_extend) and arg at out[4..8).
+    (def ktpm_leaf_pack_nv_cmd ((name (slice u8)) (data (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (< (len out) 304) (return -1))
+        (let ((mode i64 (load-u32 out 0)) (arg i64 (load-u32 out 4)))
+          (if (= mode 3)
+            (progn
+              (if (< (len data) 32) (return -1))
+              (set! _ (call-leaf tpm_wr32 out 0 arg))
+              (set! _ (call-leaf tpm_wr32 out 40 1))
+              (set! _ (call-leaf tpm_wr16 out 44 11))
+              (set! _ (call-leaf tpm_copy_range out data (shl 46 24) 32))
+              (return 38)))
+          (if (< (len name) 34) (return -1))
+          (set! _ (call-leaf tpm_wr32 out 0 1073741825))
+          (set! _ (call-leaf tpm_copy_range out name (shl 4 24) 34))
+          (if (= mode 2) (return 0))
+          (if (= mode 0)
+            (progn
+              (set! _ (call-leaf tpm_wr16 out 40 arg))
+              (set! _ (call-leaf tpm_wr16 out 42 0))
+              (return 4)))
+          (if (= mode 1)
+            (let ((sz i64 (len data)))
+              (if (> sz 256) (return -1))
+              (set! _ (call-leaf tpm_wr16 out 40 sz))
+              (if (> sz 0) (set! _ (call-leaf tpm_copy_range out data (shl 42 24) sz)))
+              (set! _ (call-leaf tpm_wr16 out (+ 42 sz) 0))
+              (return (+ 4 sz))))
+          (return -1))))
+
+    ;; Validates TPM2_NV_Read response rp[0..len(rp)) for exact byte count sz and copies into out[0..sz).
+    (def ktpm_leaf_check_nv_read_rsp ((rp (slice u8)) (sz i64) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< sz 0) (< (len rp) 2) (> sz (- (len rp) 2)) (> sz (len out))) (return -1))
+        (if (!= (call-leaf tpm_be16 rp 0) sz) (return -1))
+        (if (> sz 0) (set! _ (call-leaf tpm_copy_range out rp 2 sz)))
+        (return 0)))
+
+    ;; Classifies TPM2_Unseal pipeline response code: returns 0 ok, 1 AOS_EKEY_SEALED, or 2 AOS_ETPM_FAULT.
+    ;; step: 0=PolicyPCR, 1=PolicyCommandCode, 2=Unseal; has_seed: 1=Stage-1 unseal, 0=post-Stage-1 probe.
+    (def ktpm_leaf_unseal_rc_map ((step i64) (trc i64) (has_seed i64)) -> i64
+      (if (= trc 0) (return 0))
+      (let ((pol i64 (if (or (= trc 132) (= trc 295) (= trc 2461)) 1 0)))
+        (if (= step 1)
+          (return (if (and (= has_seed 0) (= pol 1)) 1 2))
+          (return (if (or (!= has_seed 0) (= pol 1)) 1 2)))))
+
+    ;; Classifies Stage-1 5-handle prefix lattice attributes (mask, ctr_attrs, fresh_attrs, mk_attrs).
+    ;; Returns 1=prov, 2=cleanup+prov, 3=s4_check_fresh, 4=s5_check, 5=s6_check, or -1/-2/-3 tamper reason.
+    (def ktpm_leaf_stage1_classify ((mask i64) (ctr_a i64) (fr_a i64) (mk_a i64)) -> i64
+      (if (= mask 0) (return 1))
+      (if (or (= mask 1) (= mask 3) (= mask 7)) (return 2))
+      (let ((wr i64 536870912) (wl i64 2048))
+        (if (= mask 15)
+          (progn
+            (if (= (bit-and ctr_a wr) 0) (return -1))
+            (return (if (!= (bit-and fr_a wr) 0) 3 2))))
+        (if (or (= (bit-and ctr_a wr) 0) (= (bit-and fr_a wr) 0)) (return -2))
+        (if (= (bit-and mk_a wl) 0) (return 4))
+        (if (= (bit-and mk_a wr) 0) (return -3))
+        (return 5)))))
+
+;; Full Ring-0 TPM 2.0 Typed Alien-S leaf module (41 leaves).
 (def xa-tpm-mod-src ()
   (append (xa-tpm-sha256-src) (xa-tpm-util-src) (xa-tpm-sha-stream-src) (xa-tpm-crypto-src)
           (xa-tpm-policy-src) (xa-tpm-hmac-wire-src) (xa-tpm-cmd-builders-src)
-          (xa-tpm-parsers-src)))
+          (xa-tpm-parsers-src) (xa-tpm-seed-src) (xa-tpm-stage1-src)))
 
 ;; Emits a generic freestanding Typed Alien-S leaf blob into section `sec` with symbol prefix `sym`.
 (def xa-os-emit-leaf-blob (routines sym sec raw wrapper dump) !fs-rw
