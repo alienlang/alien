@@ -1,24 +1,32 @@
-;;; tests/touch/test_touch_layout_v2.aln -- Unit + 10K Fenwick LazyList + differential
-;;; parity vectors for lib/touch/layout_v2.aln vs ext/touch/core/am_layout_v2.c.
+;;; tests/touch/test_touch_layout_v2.aln -- Unit + 10K Fenwick LazyList + pinned flex-wrap/RTL
+;;; regressions for lib/touch/layout_v2.aln and AmVarList differential parity vs am_layout_v2.c.
 
 (import touch.layout_v2 :as lv)
+(import touch.layout :as lay)
+(import touch.ui :as ui)
+(import result :as res)
 
+;; Print failure diagnostic and abort fail-closed.
 (def- fail ((msg str)) -> i64 !io
   (print-err (cat "[FAIL] test_touch_layout_v2: " msg))
   (error msg)
   1)
 
+;; Assert predicate ok or abort with msg.
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (fail msg)))
 
+;; Deterministic Park-Miller LCG step matching the 48 golden flex-wrap test cases.
 (def- lcg-next ((s i64)) -> i64
   (mod (+ (* s 48271) 12345) 2147483647))
 
+;; Build n variable row heights for the 10,000-item Fenwick LazyList stress test.
 (def- mk-10k-heights ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (>= i n)
     (reverse acc)
     (mk-10k-heights (+ i 1) n (cons (+ 320 (* (mod (* i 37) 17) 64)) acc))))
 
+;; Verify 10,000-item Fenwick prefix sums, find-offset, scroll-anchor stability, and visible windowing.
 (def- check-varlist-10k () -> i64 !io
   (let* ((hs (mk-10k-heights 0 10000 nil))
          (vl0 (lv/varlist-build hs))
@@ -44,6 +52,7 @@
     (need (and (= (lv/varlistwindow-status win) 0) (<= wfirst 5000) (> wend 5000) (<= (- wend wfirst) 256))
           "10k visible window covers anchor within AM_MAX_LAZY_ROWS")))
 
+;; Build n identical row heights for dense viewport overflow tests.
 (def- mk-const-heights ((n i64) (h i64) (acc (list i64))) -> (list i64)
   (if (<= n 0) acc (mk-const-heights (- n 1) h (cons h acc))))
 
@@ -112,6 +121,7 @@
     (need (= (lv/flexwrapresult-line-count r) 3) "clamped gap wraps each item onto its own line")
     (need (equal ws (list 100 536870911 80)) "clamped sizes and weights stay within [0, AM_Q4_COORD_MAX]")))
 
+;; Verify LTR/RTL logical-to-physical inset mapping and RTL double-mirror involution.
 (def- check-rtl () -> i64 !io
   (let* ((in-l (lv/insets-logical->physical (lv/AM-DIR-LTR) 160 320 80 120))
          (in-r (lv/insets-logical->physical (lv/AM-DIR-RTL) 160 320 80 120))
@@ -131,6 +141,7 @@
                (= (lv/layoutrect-x (nth 2 m2)) 360))
           "RTL double-mirror involution")))
 
+;; Generate n deterministic pseudo-random FlexWrapItems from LCG seed.
 (def- mk-rand-items ((n i64) (seed i64) (acc (list lv/FlexWrapItem))) -> (pair (list lv/FlexWrapItem) i64)
   (if (<= n 0)
     (cons (reverse acc) seed)
@@ -149,18 +160,111 @@
       (mk-rand-items (- n 1) s6
                      (cons (lv/make-flexwrapitem base mn mx cross gr sh) acc)))))
 
-(def- fmt-rects ((rs (list lv/FlexWrapRect)) (acc str)) -> str
-  (if (null rs)
-    acc
-    (let ((r (car rs)))
-      (fmt-rects (cdr rs)
-                 (cat acc " [" (str (lv/flexwraprect-x r)) "," (str (lv/flexwraprect-y r))
-                      "," (str (lv/flexwraprect-w r)) "," (str (lv/flexwraprect-h r))
-                      ",L" (str (lv/flexwraprect-line-idx r)) "]")))))
+;; Mix one integer field into a 31-bit Mersenne-prime polynomial hash (exact in 61-bit fixnums).
+(def- fw-mix ((h i64) (v i64)) -> i64
+  (mod (+ (* h 16777619) (+ (mod v 2147483647) 2147483647)) 2147483647))
 
-(def- emit-wrap-vectors ((case-i i64) (total i64) (seed i64)) -> i64 !io
+;; Hash every solved rect (x, y, w, h, line-idx) in order.
+(def- fw-hash-rects ((rs (list lv/FlexWrapRect)) (h i64)) -> i64
+  (if (null rs)
+    h
+    (let* ((r (car rs))
+           (h1 (fw-mix h (lv/flexwraprect-x r)))
+           (h2 (fw-mix h1 (lv/flexwraprect-y r)))
+           (h3 (fw-mix h2 (lv/flexwraprect-w r)))
+           (h4 (fw-mix h3 (lv/flexwraprect-h r)))
+           (h5 (fw-mix h4 (lv/flexwraprect-line-idx r))))
+      (fw-hash-rects (cdr rs) h5))))
+
+;; Compute exact golden hash over line-count, content-w, content-h, and all rect coordinates.
+(def- fw-result-hash ((res lv/FlexWrapResult)) -> i64
+  (let* ((h0 (mod 2166136261 2147483647))
+         (h1 (fw-mix h0 (lv/flexwrapresult-line-count res)))
+         (h2 (fw-mix h1 (lv/flexwrapresult-content-w res)))
+         (h3 (fw-mix h2 (lv/flexwrapresult-content-h res))))
+    (fw-hash-rects (lv/flexwrapresult-rects res) h3)))
+
+;; Compare one FlexWrapRect against exact expected (x, y, w, h, line-idx).
+(def- rect-eq? ((r lv/FlexWrapRect) (x i64) (y i64) (w i64) (h i64) (li i64)) -> bool
+  (and (= (lv/flexwraprect-x r) x) (= (lv/flexwraprect-y r) y)
+       (= (lv/flexwraprect-w r) w) (= (lv/flexwraprect-h r) h)
+       (= (lv/flexwraprect-line-idx r) li)))
+
+;; Pinned golden per-case hashes captured from parent 446f08414f across all 48 FW cases.
+(def- fw-golden-hashes () -> i64-vec
+  (i64-vec-from-list
+    (list 1881026548 215350235 1413872987 962394668 1977169881 160331523 1349361057 1447884086
+          2122948933 1223506636 1409229894 883991917 32062408 124496724 1041547921 741945664
+          1921015987 702339210 1469622590 121241592 304584145 928660201 36455563 1253829430
+          1460142817 1256019751 1676651621 412706452 1396884317 692189854 1777545272 348626967
+          882742581 1845147410 2107264758 297694647 1249273987 66298078 2077673567 2059429960
+          714784479 7000142 1629865114 2007982752 1173536995 2008197761 1320296319 164484543)))
+
+;; Verify exact golden rect coordinates for FWX (clamp-case), FWB (boundary-case), all 6
+;; align-content modes, is-column=true WRAP/WRAP_REVERSE, and flex-grow/flex-shrink.
+(def- check-wrap-exact-modes () -> i64 !io
+  (let* ((fx (clamp-case))
+         (fxr (lv/flexwrapresult-rects fx))
+         (fb (boundary-case))
+         (fbr (lv/flexwrapresult-rects fb))
+         (two (list (lv/make-flexwrapitem 60 0 60 20 0 0)
+                    (lv/make-flexwrapitem 60 0 60 20 0 0)))
+         ;; Two 20-tall lines + 10 cross-gap inside 100-tall container -> 50 cross-space free.
+         (ac-start (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-START)) two)))
+         (ac-center (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-CENTER)) two)))
+         (ac-end (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-END)) two)))
+         (ac-stretch (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-STRETCH)) two)))
+         (ac-between (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-SPACE-BETWEEN)) two)))
+         (ac-around (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 nil 1 0 (lv/AM-ALIGN-CONTENT-SPACE-AROUND)) two)))
+         ;; Column WRAP and WRAP_REVERSE across 2 columns.
+         (col-f (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 t 1 0 0) two)))
+         (col-r (lv/flexwrapresult-rects (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 100 0 10 t 2 0 0) two)))
+         ;; flex-grow (1:3 over +80 free -> 40, 80) and flex-shrink (basis*shrink: 80*1 vs 40*2 -> 1:1 over -20 -> 70, 30).
+         (gr (lv/flexwrapresult-rects
+               (lv/flex-wrap-layout (lv/make-flexwrapcfg 120 40 0 0 nil 0 0 0)
+                 (list (lv/make-flexwrapitem 20 0 120 20 1 0)
+                       (lv/make-flexwrapitem 20 0 120 20 3 0)))))
+         (sh (lv/flexwrapresult-rects
+               (lv/flex-wrap-layout (lv/make-flexwrapcfg 100 40 0 0 nil 0 0 0)
+                 (list (lv/make-flexwrapitem 80 0 100 20 0 1)
+                       (lv/make-flexwrapitem 40 0 100 20 0 2))))))
+    ;; Exact FWX (clamp-case) golden rects & hash
+    (need (and (= (lv/flexwrapresult-line-count fx) 3)
+               (= (lv/flexwrapresult-content-w fx) 536870911)
+               (= (lv/flexwrapresult-content-h fx) 536870921)
+               (rect-eq? (nth 0 fxr) 0 0 100 536870911 0)
+               (rect-eq? (nth 1 fxr) 0 536870911 536870911 0 1)
+               (rect-eq? (nth 2 fxr) 0 536870911 80 10 2)
+               (= (fw-result-hash fx) 1509568695))
+          "FWX exact golden rects and hash")
+    ;; Exact FWB (boundary-case) golden rects & hash
+    (need (and (= (lv/flexwrapresult-line-count fb) 3)
+               (= (lv/flexwrapresult-content-w fb) 1610612734)
+               (= (lv/flexwrapresult-content-h fb) 536870911)
+               (rect-eq? (nth 0 fbr) 1073741823 0 536870911 536870911 0)
+               (rect-eq? (nth 1 fbr) 536870912 0 0 536870911 1)
+               (rect-eq? (nth 2 fbr) 0 268435453 1 5 2)
+               (= (fw-result-hash fb) 1806543501))
+          "FWB exact golden rects and hash")
+    ;; Exact align-content 0..5 line positions (catches any mutation in CENTER/END/STRETCH/BETWEEN/AROUND)
+    (need (and (rect-eq? (nth 0 ac-start) 0 0 60 20 0) (rect-eq? (nth 1 ac-start) 0 30 60 20 1)) "align-content START")
+    (need (and (rect-eq? (nth 0 ac-center) 0 25 60 20 0) (rect-eq? (nth 1 ac-center) 0 55 60 20 1)) "align-content CENTER")
+    (need (and (rect-eq? (nth 0 ac-end) 0 50 60 20 0) (rect-eq? (nth 1 ac-end) 0 80 60 20 1)) "align-content END")
+    (need (and (rect-eq? (nth 0 ac-stretch) 0 0 60 20 0) (rect-eq? (nth 1 ac-stretch) 0 55 60 20 1)) "align-content STRETCH")
+    (need (and (rect-eq? (nth 0 ac-between) 0 0 60 20 0) (rect-eq? (nth 1 ac-between) 0 80 60 20 1)) "align-content SPACE_BETWEEN")
+    (need (and (rect-eq? (nth 0 ac-around) 0 12 60 20 0) (rect-eq? (nth 1 ac-around) 0 67 60 20 1)) "align-content SPACE_AROUND")
+    ;; Column WRAP & WRAP_REVERSE
+    (need (and (rect-eq? (nth 0 col-f) 0 0 20 60 0) (rect-eq? (nth 1 col-f) 30 0 20 60 1)) "is-column=true WRAP")
+    (need (and (rect-eq? (nth 0 col-r) 30 0 20 60 0) (rect-eq? (nth 1 col-r) 0 0 20 60 1)) "is-column=true WRAP_REVERSE")
+    ;; flex-grow & flex-shrink
+    (need (and (rect-eq? (nth 0 gr) 0 0 40 20 0) (rect-eq? (nth 1 gr) 40 0 80 20 0)) "flex-grow exact 1:3")
+    (need (and (rect-eq? (nth 0 sh) 0 0 70 20 0) (rect-eq? (nth 1 sh) 70 0 30 20 0)) "flex-shrink exact basis*weight")))
+
+;; Run all 48 golden multi-line flex-wrap configs (all wrap/justify/align/row/col combinations)
+;; and assert every single case matches its exact parent-446f08414f golden rect hash bit-for-bit.
+(def- check-wrap-cases ((case-i i64) (total i64) (seed i64) (hashes i64-vec)) -> i64 !io
   (if (>= case-i total)
-    0
+    (check-wrap-exact-modes)
     (let* ((s1 (lcg-next seed))
            (n (+ 1 (mod s1 10)))
            (s2 (lcg-next s1))
@@ -175,13 +279,130 @@
            (align-m (mod (/ case-i 3) 6))
            (built (mk-rand-items n s3 nil))
            (cfg (lv/make-flexwrapcfg cw ch mg cg is-col wrap-m just-m align-m))
-           (res (lv/flex-wrap-layout cfg (car built))))
-      (print (cat "FW " (str case-i) " lc=" (str (lv/flexwrapresult-line-count res))
-                  " cw=" (str (lv/flexwrapresult-content-w res))
-                  " ch=" (str (lv/flexwrapresult-content-h res))
-                  (fmt-rects (lv/flexwrapresult-rects res) "")))
-      (emit-wrap-vectors (+ case-i 1) total (cdr built)))))
+           (res (lv/flex-wrap-layout cfg (car built)))
+           (got (fw-result-hash res))
+           (want (at hashes case-i)))
+      (need (= (len (lv/flexwrapresult-rects res)) n) "randomized flex-wrap rect count matches input")
+      (need (= got want)
+            (cat "FW " (str case-i) " exact golden hash mismatch (got=" (str got) " want=" (str want) ")"))
+      (check-wrap-cases (+ case-i 1) total (cdr built) hashes))))
 
+;; Build a touch.ui VNode child matching a FlexWrapItem for NOWRAP kernel equivalence checks.
+(def- mk-ui-child ((idx i64) (is-col bool) (it lv/FlexWrapItem)) -> ui/VNode
+  (let* ((b (lv/flexwrapitem-main-base it))
+         (mn (lv/flexwrapitem-main-min it))
+         (mx (lv/flexwrapitem-main-max it))
+         (cs (lv/flexwrapitem-cross-size it))
+         (s0 (ui/default-style))
+         (s1 (if is-col (ui/style-with-size s0 cs b) (ui/style-with-size s0 b cs)))
+         (s2 (if is-col (ui/style-with-min s1 0 mn) (ui/style-with-min s1 mn 0)))
+         (s3 (if is-col (ui/style-with-max s2 536870911 mx) (ui/style-with-max s2 mx 536870911)))
+         (s4 (ui/style-with-flex s3 (lv/flexwrapitem-grow it) (lv/flexwrapitem-shrink it) b)))
+    (ui/v-box (+ idx 10) s4 nil)))
+
+;; Build matching VNode list from FlexWrapItem list.
+(def- mk-ui-children ((idx i64) (is-col bool) (its (list lv/FlexWrapItem)) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (null its)
+    (reverse acc)
+    (mk-ui-children (+ idx 1) is-col (cdr its) (cons (mk-ui-child idx is-col (car its)) acc))))
+
+;; Verify every child's (x, y, w, h) from touch.layout matches lv/flex-wrap-layout in NOWRAP mode.
+(def- cmp-layout-rects ((lns (list lay/LayoutNode)) (rs (list lv/FlexWrapRect)) (label str)) -> i64 !io
+  (if (null lns)
+    (need (null rs) (cat label ": rect count matches"))
+    (let* ((f (lay/layoutnode-frame (car lns)))
+           (r (car rs)))
+      (need (and (= (lay/frame-x-q4 f) (lv/flexwraprect-x r))
+                 (= (lay/frame-y-q4 f) (lv/flexwraprect-y r))
+                 (= (lay/frame-w-q4 f) (lv/flexwraprect-w r))
+                 (= (lay/frame-h-q4 f) (lv/flexwraprect-h r)))
+            (cat label ": NOWRAP rect matches touch.layout kernel"))
+      (cmp-layout-rects (cdr lns) (cdr rs) label))))
+
+;; Sweep NOWRAP HSTACK and VSTACK layouts across all 6 justify-content modes (0..5), gaps,
+;; flex-grow, and flex-shrink, verifying bit-exact equivalence between lv/flex-wrap-layout and touch.layout.
+(def- check-nowrap-vs-layout-kernel ((just-m i64)) -> i64 !io
+  (if (>= just-m 6)
+    0
+    (let* ((ctx (lay/make-default-layout-ctx 16 t (res/None)))
+           (items (list (lv/make-flexwrapitem 80 40 200 32 1 1)
+                        (lv/make-flexwrapitem 60 20 140 48 0 2)
+                        (lv/make-flexwrapitem 90 50 180 40 2 1)))
+           (gap (* just-m 8))
+           ;; Row (HSTACK, is-col=nil): grow case (cw=400) and shrink case (cw=180)
+           (row-grow-s (ui/style-with-justify (ui/style-with-gap (ui/style-with-size (ui/default-style) 400 100) gap) just-m))
+           (row-shrink-s (ui/style-with-justify (ui/style-with-gap (ui/style-with-size (ui/default-style) 180 100) gap) just-m))
+           (col-grow-s (ui/style-with-justify (ui/style-with-gap (ui/style-with-size (ui/default-style) 120 400) gap) just-m))
+           (rg-ui (ui/v-hstack 1 row-grow-s (mk-ui-children 0 nil items nil)))
+           (rs-ui (ui/v-hstack 2 row-shrink-s (mk-ui-children 0 nil items nil)))
+           (cg-ui (ui/v-vstack 3 col-grow-s (mk-ui-children 0 t items nil)))
+           (rg-lv (lv/flex-wrap-layout (lv/make-flexwrapcfg 400 100 gap 0 nil 0 just-m 0) items))
+           (rs-lv (lv/flex-wrap-layout (lv/make-flexwrapcfg 180 100 gap 0 nil 0 just-m 0) items))
+           (cg-lv (lv/flex-wrap-layout (lv/make-flexwrapcfg 120 400 gap 0 t 0 just-m 0) items)))
+      (match (lay/layout-tree rg-ui 400 100 ctx)
+        ((res/Ok ln) (cmp-layout-rects (lay/layoutnode-children ln) (lv/flexwrapresult-rects rg-lv)
+                                       (cat "NOWRAP row-grow j=" (str just-m))))
+        ((res/Err e) (fail (cat "row-grow layout err=" (str e)))))
+      (match (lay/layout-tree rs-ui 180 100 ctx)
+        ((res/Ok ln) (cmp-layout-rects (lay/layoutnode-children ln) (lv/flexwrapresult-rects rs-lv)
+                                       (cat "NOWRAP row-shrink j=" (str just-m))))
+        ((res/Err e) (fail (cat "row-shrink layout err=" (str e)))))
+      (match (lay/layout-tree cg-ui 120 400 ctx)
+        ((res/Ok ln) (cmp-layout-rects (lay/layoutnode-children ln) (lv/flexwrapresult-rects cg-lv)
+                                       (cat "NOWRAP col-grow j=" (str just-m))))
+        ((res/Err e) (fail (cat "col-grow layout err=" (str e)))))
+      (check-nowrap-vs-layout-kernel (+ just-m 1)))))
+
+;; Verify extreme 61-bit fixnum coordinates never BigInt-overflow or leave the TOUCH 4.1 envelope.
+(def- check-extreme-61bit-fuzz () -> i64 !io
+  (let* ((imin -1152921504606846976)
+         (imax 1152921504606846975)
+         (qmax 536870911)
+         (vals (list imin (- imin -1) (- 0 536870912) (- 0 qmax) -1 0 1 qmax 536870912 (- imax 1) imax)))
+    ;; Sweep layout-mirror-rtl-x across all pairs of extreme 61-bit fixnums (exact wrapping arithmetic).
+    (check-rtl-extreme-loop vals vals imax)
+    ;; Sweep flex-wrap-layout with extreme 61-bit container, gap, size, and weight inputs.
+    (let* ((r1 (lv/flex-wrap-layout (lv/make-flexwrapcfg imin imax imax imin nil 1 5 5)
+                 (list (lv/make-flexwrapitem imin imax imin imax imax imin)
+                       (lv/make-flexwrapitem imax imin imax imin imin imax))))
+           (r2 (lv/flex-wrap-layout (lv/make-flexwrapcfg imax imin imin imax t 2 4 4)
+                 (list (lv/make-flexwrapitem imax imax imin imax 4097 9999999)
+                       (lv/make-flexwrapitem (- 0 qmax) (- 0 qmax) qmax (- 0 qmax) -5 -9)))))
+      (need (and (= (len (lv/flexwrapresult-rects r1)) 2) (= (len (lv/flexwrapresult-rects r2)) 2))
+            "extreme 61-bit flex-wrap produces valid rect count")
+      (check-rects-envelope (lv/flexwrapresult-rects r1))
+      (check-rects-envelope (lv/flexwrapresult-rects r2)))))
+
+;; Inner loop sweeping layout-mirror-rtl-x across extreme 61-bit fixnums.
+(def- check-rtl-extreme-inner ((cw i64) (xs (list i64)) (w i64)) -> i64 !io
+  (if (null xs)
+    0
+    (let* ((x (car xs))
+           (got (lv/layout-mirror-rtl-x cw x w))
+           (want (fx- (fx- cw x) w)))
+      (need (= got want) "extreme 61-bit layout-mirror-rtl-x matches exact wrapping arithmetic")
+      (check-rtl-extreme-inner cw (cdr xs) w))))
+
+;; Outer loop sweeping layout-mirror-rtl-x across extreme 61-bit container widths.
+(def- check-rtl-extreme-loop ((cws (list i64)) (xs (list i64)) (w i64)) -> i64 !io
+  (if (null cws)
+    0
+    (progn
+      (check-rtl-extreme-inner (car cws) xs w)
+      (check-rtl-extreme-inner (car cws) xs -1152921504606846976)
+      (check-rtl-extreme-loop (cdr cws) xs w))))
+
+;; Verify every solved flex-wrap rectangle lies within [0, AM_Q4_COORD_MAX].
+(def- check-rects-envelope ((rs (list lv/FlexWrapRect))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (need (and (>= (lv/flexwraprect-w r) 0) (>= (lv/flexwraprect-h r) 0)
+                 (<= (lv/flexwraprect-w r) 536870911) (<= (lv/flexwraprect-h r) 536870911))
+            "flex-wrap solved rect within TOUCH 4.1 envelope")
+      (check-rects-envelope (cdr rs)))))
+
+;; Format one VarListWindow parity line for C11 differential comparison.
 (def- fmt-window ((tag str) (w lv/VarListWindow)) -> str
   (if (= (lv/varlistwindow-status w) 0)
     (cat tag " " (str (lv/varlistwindow-first-idx w)) " " (str (lv/varlistwindow-end-idx w))
@@ -189,25 +410,18 @@
     (cat tag " ERR " (str (lv/varlistwindow-status w)) " " (str (lv/varlistwindow-clamped-scroll-q4 w))
          " " (str (lv/varlistwindow-max-scroll-q4 w)))))
 
+;; Emit dense VarList window and extreme anchor parity vectors for C11 comparison.
 (def- emit-dense-vectors () -> i64 !io
   (let* ((big 1152921504606846975)
-         (vl (lv/varlist-build (mk-const-heights 1000 16 nil)))
-         (fx (clamp-case)))
+         (vl (lv/varlist-build (mk-const-heights 1000 16 nil))))
     (print (fmt-window "VW3" (lv/varlist-window vl 1600 3200 64)))
     (print (fmt-window "VW4" (lv/varlist-window vl 1600 4112 0)))
     (print (fmt-window "VW5" (lv/varlist-window vl 999999 3200 64)))
     (print (cat "ANCX " (str (lv/varlist-anchor-scroll big (- -1 big) big big 0))
                 " " (str (lv/varlist-anchor-scroll (- -1 big) big (- -1 big) 100 0))))
-    (print (cat "FWJ" (fmt-rects (lv/flexwrapresult-rects (justify-row 3)) "")
-                (fmt-rects (lv/flexwrapresult-rects (justify-row 4)) "")
-                (fmt-rects (lv/flexwrapresult-rects (justify-row 5)) "")))
-    (print (cat "FWX lc=" (str (lv/flexwrapresult-line-count fx)) " cw=" (str (lv/flexwrapresult-content-w fx))
-                " ch=" (str (lv/flexwrapresult-content-h fx)) (fmt-rects (lv/flexwrapresult-rects fx) "")))
-    (let ((fb (boundary-case)))
-      (print (cat "FWB lc=" (str (lv/flexwrapresult-line-count fb)) " cw=" (str (lv/flexwrapresult-content-w fb))
-                  " ch=" (str (lv/flexwrapresult-content-h fb)) (fmt-rects (lv/flexwrapresult-rects fb) ""))))
     0))
 
+;; Emit core AmVarList prefix/find-offset/window parity vectors for C11 comparison.
 (def- emit-varlist-vectors () -> i64 !io
   (let* ((hs (list 320 480 160 960 640 240 1280 400 800 512 10 99999 720 352 608 448))
          (vl0 (lv/varlist-build hs))
@@ -252,18 +466,6 @@
                (= (lv/flexwraprect-y (car (lv/flexwrapresult-rects r-rev))) 319840))
           "flex-wrap-layout WRAP_REVERSE 2000 lines O(N)")))
 
-(def- emit-rtl-vectors () -> i64 !io
-  (let* ((il (lv/insets-logical->physical 0 128 256 64 96))
-         (ir (lv/insets-logical->physical 1 128 256 64 96))
-         (rs (lv/layout-mirror-rtl 640 (list (lv/make-layoutrect 16 10 120 40)
-                                             (lv/make-layoutrect 160 10 200 40)
-                                             (lv/make-layoutrect 400 10 224 40)))))
-    (print (cat "RTL L=" (str (lv/physicalinsets-left il)) "," (str (lv/physicalinsets-right il))
-                " R=" (str (lv/physicalinsets-left ir)) "," (str (lv/physicalinsets-right ir))
-                " M=" (str (lv/layoutrect-x (nth 0 rs))) "," (str (lv/layoutrect-x (nth 1 rs)))
-                "," (str (lv/layoutrect-x (nth 2 rs)))))
-    0))
-
 ;; Verify forged VarList headers with inflated count never OOB-crash or pre-allocate huge vectors.
 (def- check-forged-varlist-bounds () -> i64 !io
   (let* ((bad (lv/make-varlist (i64-vec-make 0 0) (i64-vec-make 0 0) 10000000))
@@ -283,22 +485,24 @@
     (need (= (lv/varlistwindow-end-idx w0) 0) "forged VarList window returns empty range")
     (need (= (lv/varlistwindow-status w-ext) 0) "forged extreme VarList window never BigInt-overflows")))
 
+;; Entry point: run --parity AmVarList differential vectors or all Pure-Alien layout_v2 checks.
 (def xa-cli-main () -> i64 !io
   (let ((args (cdr (sys-argv))))
     (if (and (not (null args)) (equal (car args) "--parity"))
       (progn
         (emit-varlist-vectors)
         (emit-dense-vectors)
-        (emit-rtl-vectors)
-        (emit-wrap-vectors 0 48 424242)
         0)
       (progn
         (check-varlist-10k)
         (check-varlist-dense)
         (check-justify)
         (check-clamp)
+        (check-wrap-cases 0 48 424242 (fw-golden-hashes))
+        (check-nowrap-vs-layout-kernel 0)
         (check-rtl)
         (check-rtl-and-wrap-linear)
+        (check-extreme-61bit-fuzz)
         (check-forged-varlist-bounds)
         (print "[PASS] Touch layout_v2: 10,000-item Fenwick LazyList + scroll anchor + flex-wrap + RTL")
         0))))

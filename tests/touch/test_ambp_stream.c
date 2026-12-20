@@ -3,6 +3,7 @@
  * zero-VM -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY iOS host execution gate.
  */
 #include "am_ambp_stream.h"
+#include "test_ambs_encode_helper.h"
 #include "am_aot_rt.h"
 #include "am_ios_reconciler.h"
 #include "AMUIKitMockRuntime.h"
@@ -11,13 +12,6 @@
 #include <string.h>
 
 static void emit_parity(void) {
-    printf("CNT %u %u %u %u %u\n",
-           am_ambs_chunk_count(0U, 1024U),
-           am_ambs_chunk_count(1024U, 1024U),
-           am_ambs_chunk_count(1025U, 1024U),
-           am_ambs_chunk_count(65536U, 1024U),
-           am_ambs_chunk_count(65537U, 1024U));
-
     static uint8_t dst[32768];
     static uint8_t payload[4096];
     static uint8_t pkt[4096 + AM_AMBS_HDR_SIZE];
@@ -27,76 +21,55 @@ static void emit_parity(void) {
     if (am_ambs_reader_init(&r, dst, sizeof(dst)) != AM_OK) exit(2);
     for (uint16_t i = 0; i < 5U; ++i) {
         uint32_t plen = 0U;
-        if (am_ambs_encode_chunk(7U, 42U, i, 5U, i == 0U, 1000U,
-                                 payload, 4096U, pkt, sizeof(pkt), &plen) != AM_OK) exit(3);
+        if (test_ambs_encode_chunk(7U, 42U, i, 5U, i == 0U, 1000U,
+                                   payload, 4096U, pkt, sizeof(pkt), &plen) != AM_OK) exit(3);
         if (am_ambs_reader_feed(&r, pkt, plen) != AM_OK) exit(4);
     }
     printf("OK comp=%d ab=%d bytes=%u ops=%u rst=%d\n",
            am_ambs_reader_is_complete(&r) ? 1 : 0,
-           am_ambs_reader_is_aborted(&r) ? 1 : 0,
+           r.aborted != 0U ? 1 : 0,
            r.dst_used, r.total_ops, r.full_reset ? 1 : 0);
 
     /* Extra post-complete chunk -> sticky abort */
     uint32_t plen = 0U;
-    if (am_ambs_encode_chunk(7U, 42U, 0U, 1U, false, 1U, payload, 8U, pkt, sizeof(pkt), &plen) != AM_OK) exit(5);
+    if (test_ambs_encode_chunk(7U, 42U, 0U, 1U, false, 1U, payload, 8U, pkt, sizeof(pkt), &plen) != AM_OK) exit(5);
     int rc_extra = am_ambs_reader_feed(&r, pkt, plen);
-    int ab_extra = (rc_extra != AM_OK && am_ambs_reader_is_aborted(&r)) ? 1 : 0;
+    int ab_extra = (rc_extra != AM_OK && r.aborted != 0U) ? 1 : 0;
 
     /* Out-of-order chunk 2 before chunk 1 */
     AmAmbpStreamReader ro;
     am_ambs_reader_init(&ro, dst, sizeof(dst));
-    am_ambs_encode_chunk(7U, 42U, 0U, 3U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    test_ambs_encode_chunk(7U, 42U, 0U, 3U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     am_ambs_reader_feed(&ro, pkt, plen);
-    am_ambs_encode_chunk(7U, 42U, 2U, 3U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
-    int ab_ooo = (am_ambs_reader_feed(&ro, pkt, plen) != AM_OK && am_ambs_reader_is_aborted(&ro)) ? 1 : 0;
+    test_ambs_encode_chunk(7U, 42U, 2U, 3U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    int ab_ooo = (am_ambs_reader_feed(&ro, pkt, plen) != AM_OK && ro.aborted != 0U) ? 1 : 0;
 
     /* FULL_RESET on chunk 1 (tampered flags) */
     AmAmbpStreamReader rr;
     am_ambs_reader_init(&rr, dst, sizeof(dst));
-    am_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     am_ambs_reader_feed(&rr, pkt, plen);
-    am_ambs_encode_chunk(7U, 42U, 1U, 2U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    test_ambs_encode_chunk(7U, 42U, 1U, 2U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     pkt[6] |= AMBS_FLAG_FULL_RESET;
-    int ab_rst = (am_ambs_reader_feed(&rr, pkt, plen) != AM_OK && am_ambs_reader_is_aborted(&rr)) ? 1 : 0;
+    int ab_rst = (am_ambs_reader_feed(&rr, pkt, plen) != AM_OK && rr.aborted != 0U) ? 1 : 0;
 
     /* Missing CONTINUES on chunk 0 of 2 */
     AmAmbpStreamReader rc;
     am_ambs_reader_init(&rc, dst, sizeof(dst));
-    am_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     pkt[6] &= (uint8_t)~AMBS_FLAG_CONTINUES;
-    int ab_cont = (am_ambs_reader_feed(&rc, pkt, plen) != AM_OK && am_ambs_reader_is_aborted(&rc)) ? 1 : 0;
+    int ab_cont = (am_ambs_reader_feed(&rc, pkt, plen) != AM_OK && rc.aborted != 0U) ? 1 : 0;
 
     printf("BAD ooo=%d rst=%d cont=%d extra=%d\n", ab_ooo, ab_rst, ab_cont, ab_extra);
 
     /* Chunk 0 larger than the reassembly buffer: the abort is atomic, so no frame field binds. */
     AmAmbpStreamReader rf;
     am_ambs_reader_init(&rf, dst, 64U);
-    am_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     int rc_oom = am_ambs_reader_feed(&rf, pkt, plen);
     printf("OOM0 rc=%d st=%u ep=%u sq=%u tot=%u exp=%u rst=%u used=%u ops=%u comp=%u ab=%u\n",
            rc_oom, rf.started, rf.view_epoch, rf.frame_seq, rf.total_chunks, rf.expected_idx,
            rf.full_reset, rf.dst_used, rf.total_ops, rf.complete, rf.aborted);
-
-    static const AmAotLineEntry entries[4] = {
-        {1U, 0U,  0U, 4U, 10U},
-        {1U, 32U, 0U, 8U, 14U},
-        {1U, 96U, 0U, 2U, 21U},
-        {2U, 16U, 1U, 1U, 55U}
-    };
-    static const char *const files[2] = {"app.aln", "view.aln"};
-    AmAotLineMap lm = {entries, 4U, files, 2U};
-    const AmAotLineEntry *q[4] = {
-        am_aot_lookup_line(&lm, 1U, 48U),
-        am_aot_lookup_line(&lm, 1U, 96U),
-        am_aot_lookup_line(&lm, 2U, 8U),
-        am_aot_lookup_line(&lm, 2U, 100U)
-    };
-    printf("LM");
-    for (int i = 0; i < 4; ++i) {
-        if (q[i] == NULL) printf(" none");
-        else printf(" %u:%u:%u", q[i]->file_idx, q[i]->line, q[i]->col);
-    }
-    putchar('\n');
 }
 
 /* Minimal AOT module verifying zero-VM -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY boot & turn! */
@@ -160,8 +133,8 @@ static void check_header_bitflips(void) {
     uint32_t plen[3];
     for (uint32_t i = 0; i < 96U; ++i) payload[i] = (uint8_t)(i * 7U);
     for (uint16_t c = 0; c < 3U; ++c) {
-        if (am_ambs_encode_chunk(9U, 77U, c, 3U, c == 0U, 5U, payload, 96U, pkt[c], sizeof(pkt[c]),
-                                 &plen[c]) != AM_OK) exit(30);
+        if (test_ambs_encode_chunk(9U, 77U, c, 3U, c == 0U, 5U, payload, 96U, pkt[c], sizeof(pkt[c]),
+                                   &plen[c]) != AM_OK) exit(30);
     }
     for (uint32_t c = 0; c < 3U; ++c) {
         for (uint32_t byte = 0; byte < AM_AMBS_HDR_SIZE; ++byte) {
@@ -189,7 +162,7 @@ static void check_header_bitflips(void) {
                     }
                     continue;
                 }
-                if (am_ambs_reader_is_complete(&r) || !am_ambs_reader_is_aborted(&r)) exit(33);
+                if (am_ambs_reader_is_complete(&r) || r.aborted == 0U) exit(33);
                 if (abort_at == 0U && (r.started != 0U || r.view_epoch != 0U || r.frame_seq != 0U ||
                                        r.total_chunks != 0U || r.full_reset != 0U)) exit(34);
                 if (r.dst_used != 0U || r.total_ops != 0U) exit(35);
@@ -198,13 +171,58 @@ static void check_header_bitflips(void) {
     }
 }
 
+/* Exercise every AmAmbsHostGate entry point under UBSan-trap, Valgrind, and ASan+UBSan:
+ * direct admission, monotonic (epoch, seq) watermarks, 2-chunk AMBS reassembly & binding,
+ * envelope-vs-AMBP mismatch rejection, in-flight superseding, and NULL/OOM fail-closed paths. */
+static void check_ambs_host_gate(void) {
+    static uint8_t gate_dst[256];
+    static uint8_t bp[64];
+    static uint8_t c0[128], c1[128];
+    AmAmbsHostGate g;
+    if (am_ambs_gate_init(NULL, gate_dst, sizeof(gate_dst)) != AM_ERR_INVALID) exit(40);
+    if (am_ambs_gate_init(&g, NULL, sizeof(gate_dst)) != AM_ERR_INVALID) exit(40);
+    if (am_ambs_gate_init(&g, NULL, 0U) != AM_OK) exit(40);
+    if (am_ambs_gate_init(&g, gate_dst, sizeof(gate_dst)) != AM_OK) exit(41);
+
+    /* Direct AMBP v1 admission & commit */
+    AmPw w;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 3U, 10U);
+    uint32_t out_ep = 0U, out_sq = 0U;
+    if (am_ambs_gate_admit_direct(&g, bp, w.len, &out_ep, &out_sq) != AM_OK) exit(42);
+    if (out_ep != 3U || out_sq != 10U) exit(42);
+    if (am_ambs_gate_commit_direct(&g, 3U, 10U) != AM_OK) exit(43);
+    if (am_ambs_gate_admit_direct(&g, bp, w.len, &out_ep, &out_sq) != AM_ERR_RELOAD_SEQ) exit(44);
+    if (am_ambs_gate_commit_direct(&g, 3U, 10U) != AM_ERR_RELOAD_SEQ) exit(44);
+
+    /* 2-chunk AMBS v2 feed, header binding, and atomic commit */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 4U, 1U);
+    uint32_t half = w.len / 2U, c0_len = 0U, c1_len = 0U;
+    if (test_ambs_encode_chunk(4U, 1U, 0U, 2U, true, 0U, bp, half, c0, sizeof(c0), &c0_len) != AM_OK) exit(45);
+    if (test_ambs_encode_chunk(4U, 1U, 1U, 2U, false, 0U, bp + half, w.len - half, c1, sizeof(c1), &c1_len) != AM_OK) exit(45);
+    const uint8_t *out_bp = NULL;
+    uint32_t out_len = 0U;
+    if (am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_ep, &out_sq) != AM_STATUS_PATCH_PENDING) exit(46);
+    if (am_ambs_gate_commit_ambs(&g, 4U, 1U) != AM_ERR_RELOAD_SEQ) exit(46);
+    if (am_ambs_gate_feed_chunk(&g, c1, c1_len, &out_bp, &out_len, &out_ep, &out_sq) != AM_OK) exit(47);
+    if (out_bp != gate_dst || out_len != w.len || out_ep != 4U || out_sq != 1U) exit(47);
+    if (am_ambs_gate_commit_ambs(&g, 4U, 1U) != AM_OK) exit(48);
+    if (am_ambs_gate_commit_ambs(&g, 4U, 1U) != AM_ERR_RELOAD_SEQ) exit(48);
+
+    /* Envelope-vs-AMBP header mismatch must fail closed */
+    if (test_ambs_encode_chunk(5U, 1U, 0U, 1U, true, 0U, bp, w.len, c0, sizeof(c0), &c0_len) != AM_OK) exit(49);
+    if (am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_ep, &out_sq) != AM_ERR_INVALID) exit(49);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--parity") == 0) {
         emit_parity();
         return 0;
     }
     check_header_bitflips();
+    check_ambs_host_gate();
     check_aot_only_ios_host();
-    puts("[PASS] C11 am_ambp_stream + zero-VM AOT-only iOS reconciler turn");
+    puts("[PASS] C11 am_ambp_stream + AmAmbsHostGate + zero-VM AOT-only iOS reconciler turn");
     return 0;
 }

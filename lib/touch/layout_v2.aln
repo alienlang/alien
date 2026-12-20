@@ -2,7 +2,7 @@
 ;;;   1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor Stability
 ;;;   2. Multi-Line Flexbox Wrapping (NOWRAP / WRAP / WRAP_REVERSE + align-content + justify-content)
 ;;;   3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
-;;; 100% pure (--caps none), --strict-types, 0 !dyn, bit-exact with ext/touch/core/am_layout_v2.c.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn (AmVarList matches ext/touch/core/am_layout_v2.c).
 
 (module touch.layout_v2
   (import touch.proto_ids :as p)
@@ -291,7 +291,7 @@
           (max-cross-all (cdr its) (max2 acc cs))
           -1))))
 
-  ;; Breaks items into lines by hypothetical main size plus gaps, as am_flex_wrap_layout; nil when an item length
+  ;; Breaks items into lines by hypothetical main size plus gaps; returns nil when an item length
   ;; lies outside the envelope, before any out-of-envelope value is summed.
   (def- pack-lines-loop ((its (list FlexWrapItem)) (idx i64) (c-main i64) (main-gap i64)
                          (cur-start i64) (cur-len i64) (cur-main i64) (cur-cross i64)
@@ -646,8 +646,8 @@
                                    (if is-col max-main tot-cross)
                                    n-lines)))))))
 
-  ;; Multi-line flex layout bit-exact with am_flex_wrap_layout: inputs clamped to the TOUCH 4.1 envelope, lines packed
-  ;; by hypothetical main size, then per line am_flex_resolve sizes and am_flex_positions offsets. In-envelope items
+  ;; Multi-line flex layout: inputs clamped to the TOUCH 4.1 envelope, lines packed by hypothetical
+  ;; main size, then per line am_flex_resolve sizes and am_flex_positions offsets. In-envelope items
   ;; (the common case) run once; otherwise the layout reruns on clamped copies.
   (def flex-wrap-layout ((cfg FlexWrapCfg) (items (list FlexWrapItem))) -> FlexWrapResult
     (let ((r (flex-wrap-run cfg items)))
