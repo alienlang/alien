@@ -917,9 +917,9 @@
                       (xa-air-r17hl-plain-blk-p (vec-ref blks cold-bid)))
                (xa-air-r17hl-hot-cost hot-bid hbid blks bi lset 3 0) -1)))
     (if (or (fx< hc 0) (fx> hc 10)) cold-m
-      (let* ((sr (xa-air-r17hl-cold-sub (list cold-bid) hbid hot-bid blks bi lset (map) 0 64))
-             (ctot (car sr)) (sub-m (cdr sr)))
-        (if (or (fx< ctot 18) (fx< ctot (fx* (fx+ hc 1) 2))) cold-m
+      (let* ((sr (xa-air-r17hl-cold-sub (list cold-bid) hbid hot-bid blks bi lset (map) 0 64)) (ctot (car sr)) (sub-m (cdr sr))
+             (min-c (if (and (fx<= hc 6) (xa-air-r17hl-sub-call-p (map-keys sub-m) blks)) 10 18)))
+        (if (or (fx< ctot min-c) (fx< ctot (fx* (fx+ hc 1) 2)) (xa-air-r17hl-parity-br-p (vec-ref blks b))) cold-m
           (let ((owned (xa-air-r17hl-owned-fix (map-keys sub-m) preds-m (put (map) cold-bid t) 12)))
             (xa-air-r17hl-mark-m (map-keys owned) blks cold-m)))))))
 (def- xa-air-r17hl-scan-loop (bids (hbid i64) (blks vec) bi preds-m lset hm cold-m)
@@ -2115,16 +2115,15 @@
           (xa-air-r9al-merge acc-m cnm lv))))))
 (def- xa-air-r18al-scan-iv ((iv vec) (i i64) (n i64) (caller str) eqm (p0lv i64) hdr-ok vt acc-m)
   (if (fx>= i n) acc-m
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+    (let ((ins (vec-ref iv i)))
       (xa-air-r18al-scan-iv iv (fx+ i 1) n caller eqm p0lv hdr-ok vt
-        (if (or (equal op "call") (equal op "call.u"))
+        (if (xa-air-r18-call-op-p (xa-air-inst-op ins))
           (xa-air-r18al-scan-call caller eqm p0lv hdr-ok (xa-air-inst-args ins) vt acc-m) acc-m)))))
 (def- xa-air-r18al-scan-blks ((blks vec) (b i64) (nb i64) (caller str) eqm (p0lv i64) hdr-ok vt acc-m)
   (if (fx>= b nb) acc-m
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (top (if (null tm) "" (str (xa-air-term-op tm))))
            (m1 (xa-air-r18al-scan-iv iv 0 (vec-len iv) caller eqm p0lv hdr-ok vt acc-m))
-           (m2 (if (or (equal top "tailcall") (equal top "tailcall.u"))
+           (m2 (if (and (not (null tm)) (xa-air-r18-tcall-op-p (xa-air-term-op tm)))
                  (xa-air-r18al-scan-call caller eqm p0lv hdr-ok (xa-air-term-args tm) vt m1) m1)))
       (xa-air-r18al-scan-blks blks (fx+ b 1) nb caller eqm p0lv hdr-ok vt m2))))
 ;; True when runtime helper `sn` is a fixed-length typed-vector element mutator (`rt_fbip_*_vec_set`):
@@ -2960,8 +2959,9 @@
             (let* ((d0 (xa-air-opt-r8-dead-recheck-fn (if r23-p (xa-air-opt-r23-zext-store-fn st1) st1)))
                    (s0 (xa-air-opt-store-pair-bce-fn d0)))
               (if (eq s0 d0) d0 (xa-air-opt-r7-prop-cold-fn s0)))
-            (let* ((fs1 (xa-air-opt-r24-fsm-split-fn st1)) (hl1 (xa-air-opt-r17-hot-layout-fn fs1))
-                   (sk1 (if (and (eq fs1 st1) (eq hl1 fs1)) hl1 (xa-air-opt-r3-sink-dom-fn hl1)))
+            (let* ((fs0 (xa-air-opt-r24-fsm-split-fn st1))
+                   (fs1 (if (or (eq fs0 st1) (not (xa-air-ou-has-str-p (xa-air-fn-params fs0)))) fs0 (->> fs0 xa-air-opt-r22-fn xa-air-opt-r23-unshift3-fn xa-air-opt-imm-len-cse-fn xa-air-opt-r23-dom-bounds-fn)))
+                   (hl1 (xa-air-opt-r17-hot-layout-fn fs1)) (sk1 (if (and (eq fs1 st1) (eq hl1 fs1)) hl1 (xa-air-opt-r3-sink-dom-fn hl1)))
                    (sb1 (xa-air-opt-r19-sentinel-bce-fn (xa-air-r17-sext-st-fn sk1)))
                    (wo1 (xa-air-opt-r17-prom-wo-loop-fn sb1))
                    (wo1b (if (eq wo1 sb1) sb1

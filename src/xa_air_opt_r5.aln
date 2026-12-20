@@ -2662,7 +2662,7 @@
            (if (fx> sh 0) (fx+ (fxand (cdr vp) (fx- (fxshl 1 sh) 1)) 1) 0)))))
     (t 0)))
 (def- xa-air-r7m-ref-iv ((iv vec) (i i64) (n i64) m)
-  (if (fx>= i n) m (xa-air-r7m-ref-iv iv (fx+ i 1) n (xa-air-r3lp-mark-syms (xa-air-inst-args (vec-ref iv i)) m))))
+  (if (fx>= i n) m (let ((ins (vec-ref iv i))) (xa-air-r7m-ref-iv iv (fx+ i 1) n (if (xa-air-r3lp-nosym-op-p (xa-air-inst-op ins)) m (xa-air-r3lp-mark-syms (xa-air-inst-args ins) m))))))
 (def- xa-air-r7m-ref-blks ((blks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
     (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
