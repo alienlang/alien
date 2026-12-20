@@ -294,15 +294,25 @@
   $x14(or(<= ntab 0)(u> ntab -4096))0)($x3(i64->ptr ntab)0 ncap 8 len)($x11(!= tab 0)(memcpy(i64->ptr(+ ntab
   16))(i64->ptr(+ tab 16))(shl len 3))(call-void\"rt_w1s_sbin_reindex\"ntab len)(sys-void munmap tab(call
   \"rt_w1s_sbin_bytes\"cap)))($x45(+ tc 69648)0 ntab)(ret ntab)))")
-    (parse-s "rt_w2p_sbin_register_tc" (($x7 tc m)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_sbin_register_tc\"(($x7 tc m))i64($x8(tab($x6(+ tc 69648)0)slot 0 len 0)($x11(!= tab
-  0)(set! slot(call\"rt_w1s_sbin_slot\"tab m))($x14(!=($x6 slot 0)0)1)(set! len($x6 tab 8)))($x11(or(== tab
-  0)(>= len($x6 tab 0)))(set! tab(call\"rt_w2p_sbin_grow\"tc tab))($x14(== tab 0)0)(set! slot(call
-  \"rt_w1s_sbin_slot\"tab m)))(storex i64(i64->ptr(+ tab 16))len 8 0 m)($x45 slot 0(+ len 1))($x45 tab 8(+
-  len 1))(if(==($x6 m 16)0)(let((h48 i64($x6 m 48)))(if(!=(and h48 2)0)(store-rel i64(i64->ptr m)48(and h48 -3)))))(xadd i64(i64->ptr m)8 1)(let*((p ptr(i64->ptr(+ tc 69968)))($x2 mbytes($x6 m 0)x(+(load i64 p 24)
-  mbytes)y(+($x6(+ tc 168)0)x)))($x45(+ tc 69704)0(+($x6(+ tc 69704)0)mbytes))(store i64 p 24 x)(if(u> x(
-  load i64 p 8))(store i64 p 8 x))(if(u> y(load i64 p 0))(store i64 p 0 y))($x45(+ tc 69712)0(+($x6(+ tc
-  69712)0)1)))(ret 1)))")
+    (parse-s "rt_w2p_sbin_register_tc" (($x7 tc m0)) (i64) (attrs noguard)
+      "(routine\"rt_w2p_sbin_register_tc\"(($x7 tc m0))i64($x8(adopt(and m0 1)m(and m0 -2)tab($x6(+ tc 69648)
+  0)slot 0 len 0)($x11(!= tab 0)(set! slot(call\"rt_w1s_sbin_slot\"tab m))($x14(!=($x6 slot 0)0)(if(!= adopt
+  0)2 1))(set! len($x6 tab 8)))($x11(or(== tab 0)(>= len($x6 tab 0)))(set! tab(call\"rt_w2p_sbin_grow\"tc tab
+  ))($x14(== tab 0)0)(set! slot(call\"rt_w1s_sbin_slot\"tab m)))(storex i64(i64->ptr(+ tab 16))len 8 0 m)(
+  $x45 slot 0(+ len 1))($x45 tab 8(+ len 1))(if(==($x6 m 16)0)(let((h48 i64($x6 m 48)))(if(!=(and h48 2)0)(
+  store-rel i64(i64->ptr m)48(and h48 -3)))))(if(== adopt 0)(xadd i64(i64->ptr m)8 1))(let*((p ptr(i64->ptr(+
+  tc 69968)))($x2 mbytes($x6 m 0)x(+(load i64 p 24)mbytes)y(+($x6(+ tc 168)0)x)))($x45(+ tc 69704)0(+($x6(+ tc
+  69704)0)mbytes))(store i64 p 24 x)(if(u> x(load i64 p 8))(store i64 p 8 x))(if(u> y(load i64 p 0))(store
+  i64 p 0 y))($x45(+ tc 69712)0(+($x6(+ tc 69712)0)1)))(ret 1)))")
+    ;; Unlink LOS slab m from tc's TC+69648 without touching refcnt (O(1) when last == 0, the common single-slab worker
+    ;; return; O(cap) reindex once at task return when other holds remain in the table).
+    (parse-s "rt_w2p_sbin_take" (($x7 tc m)) (i64) (attrs noguard)
+      "(routine\"rt_w2p_sbin_take\"(($x7 tc m))i64($x9(tab($x6(+ tc 69648)0))($x14(== tab 0)0)($x8(slot(call
+  \"rt_w1s_sbin_slot\"tab m)ent($x6 slot 0))($x14(== ent 0)0)($x8(idx(- ent 1)last(-($x6 tab 8)1)ep(+ tab 16
+  ))($x11(!= idx last)(storex i64(i64->ptr ep)idx 8 0(loadx i64(i64->ptr ep)last 8 0)))($x45 tab 8 last)(if(
+  == last 0)($x45 slot 0 0)(call-void\"rt_w1s_sbin_reindex\"tab last))(let*((p ptr(i64->ptr(+ tc 69704)))($x2
+  mb($x6 m 0)c0(load i64 p 0)c1(load i64 p 8)c2(load i64 p 288)))(store i64 p 0(if(u> c0 mb)(- c0 mb)0))(
+  store i64 p 8(if(> c1 0)(- c1 1)0))(store i64 p 288(if(u> c2 mb)(- c2 mb)0)))(ret 1)))))")
     (routine "rt_w2p_sbin_register" ((m i64)) i64 (tailcall "rt_w2p_sbin_register_tc" (tc-load base) m))
     (parse-s "rt_w2p_sbin_release_all_tc" (($x7 tc unmap_tab)) nil (attrs noguard no-tc)
       "(routine\"rt_w2p_sbin_release_all_tc\"(($x7 tc unmap_tab))-> nil(attrs noguard no-tc)($x45(+ tc 69704

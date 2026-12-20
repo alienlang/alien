@@ -1,7 +1,7 @@
 ;; regress: modes=o1,o2,gc64k,a64
-;; Regression: parallel leaf snapshots (rt_w2p_xf_leaf_snapshot / rt_w2p_xfer_unpack_refs),
-;; actor SHARED_BIN string transfers (rt_w2p_enc_str / rt_w2p_dec_val op=10), and with-arena
-;; soft-nursery restoration across pmap work-stealing (TC+73768 in rt_w2p_pool_enter_steal).
+;; Regression: parallel large-leaf LOS handoff (rt_w2p_xfer_pack_opt / rt_w2p_xf_leaf_snapshot /
+;; rt_w2p_xfer_unpack_refs), actor SHARED_BIN string transfers (rt_w2p_enc_str / rt_w2p_dec_val op=10), and
+;; with-arena soft-nursery restoration across pmap work-stealing (TC+73768 in rt_w2p_pool_enter_steal).
 
 ;; Doubles string s k times to build a >= 4 KiB SHARED_BIN candidate.
 (def- mk-str-lp ((s str) (k i64)) -> str
@@ -11,7 +11,7 @@
 (def- mk-64k ((tag str)) -> str
   (string-append tag (mk-str-lp "0123456789abcdef" 12)))
 
-;; Builds a 1.5 MiB i64-vec (>= 1 MiB leaf snapshot threshold) with tagged endpoints.
+;; Builds a 1.5 MiB i64-vec (>= 1 MiB worker LOS / leaf snapshot threshold) with tagged endpoints.
 (def- mk-big-leaf ((k i64))
   (let* ((n 196608)
          (v (i64-vec-make n k))
