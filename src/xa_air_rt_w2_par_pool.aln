@@ -52,7 +52,7 @@
   (== sc 0)0)(let-mv((ssz0 i64)(mfl0 i64))(call\"rt_w2p_pool_nursery_sz\")($x8(ssz ssz0 mfl mfl0 ns(sys mmap
   0 ssz 3 mfl -1 0))($x11(and(or(<= ns 0)(u> ns -4096))(!= mfl 34))($x10 ssz 16777216 mfl 34 ns(sys mmap 0
   ssz 3 34 -1 0)))($x14(or(<= ns 0)(u> ns -4096))0)(if(== mfl 16418)(call-void\"rt_w1s_thp_hint\"ns ssz
-  0))($x9(os 0 oe 0 sw(if(u> ssz 2097152)2097152 ssz))(let((sp ptr(i64->ptr sc)))($x3 sp 0 ns 8(+ ns
+  0))($x8(os 0 oe 0 sw0(if(==(and($x6(sym-addr\"rt_const_frozen\")0)2)0)2097152 4194304)sw(if(u> ssz sw0)sw0 ssz))(let((sp ptr(i64->ptr sc)))($x3 sp 0 ns 8(+ ns
   sw)16 ssz 24 os 32 oe 40 os 48 0 56 0 64 ssz 72(+ sc 80))($x45(+ sc 2128)0 0)($x45(+ sc 2136)0 0)($x45(+ sc
   2144)0 0)($x45(+ sc 2152)0 0)($x45(+ sc 2672)0 0)($x45(+ sc 2680)0 0)(ret sc)))))))")))
 
@@ -128,8 +128,8 @@
   i64->ptr(+ descs(* k 40))))($x2 kb(load i64 dp 0)kn(load i64 dp 8)kw(load i64 dp 16)ko(load i64 dp 24)ke(
   load i64 dp 32)))(if(and(!= ko 0)(u> ke ko))(sys-void munmap ko(- ke ko)))(call-void\"rt_w2p_poa_drop\"(+
   kb 2167104))(sys-void munmap kn kw)(sys-void munmap kb 2228224))($x23 k 1))(call-void
-  \"rt_w2p_pool_init_abort\"0 plk)))(if(== mfl 16418)(call-void\"rt_w1s_thp_hint\"ns wsz 0))($x9(os 0 oe 0
-  sw(if(u> wsz 2097152)2097152 wsz))(
+  \"rt_w2p_pool_init_abort\"0 plk)))(if(== mfl 16418)(call-void\"rt_w1s_thp_hint\"ns wsz 0))($x8(os 0 oe 0
+  sw0(if(==(and($x6(sym-addr\"rt_const_frozen\")0)2)0)2097152 4194304)sw(if(u> wsz sw0)sw0 wsz))(
   let*(($x2 lid(call\"rt_w2p_alloc_local_id\")tc(+ blk 2097152))(tp ptr(i64->ptr tc))(dp ptr(i64->ptr(+
   descs(* i 40)))))($x3 tp 0 tc 8(or(shl nid 32)(and lid 4294967295))16 ns 24(+ ns sw)32 wsz 40 os 48 oe 56
   os 64 0 72 0 80 wsz 120 0 136 0)(store val tp 232(nil))(store val tp 240(nil))(store val tp 248(nil))(

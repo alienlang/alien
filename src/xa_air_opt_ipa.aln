@@ -1324,12 +1324,12 @@
 ;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
 ;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
 ;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-(def xa-air-opt-l-sbpos-split-cands (rpo blocks (preds vec) (in-m vec) (out-m vec) blkidx info acc)
+(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
   (if (null rpo)
     (reverse acc)
     (let* ((b (car rpo))
-           (st (vec-ref in-m b))
-           (ps (vec-ref preds b))
+           (st (xa-air-opt-gvn-tget in-m b))
+           (ps (xa-air-opt-gvn-tget preds b))
            (blk (vec-ref blocks b))
            (term (xa-air-blk-term blk))
            (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))

@@ -284,15 +284,18 @@
              (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 3 ins))) (fxor k db) call-arity-m lcall-p)))
           (91 (xa-be-x64-lv-body-ud rem (fxand u 65535) (fxor k 65536) call-arity-m lcall-p))
           (else (xa-be-x64-lv-body-ud rem 131071 k call-arity-m lcall-p)))))))
-;; Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
-;; inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
-;; tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
-(def xa-be-x64-lv-split (xs ref-m cold-first (bid i64) cur-lbls cur-rev cur-jcc mv-p blks-acc (lbl-map !map))
+;; Reverse `xs` only when it has 2+ elements (blocks with 0 or 1 label allocate nothing).
+(def- xa-be-x64-lv-rev-lbls (xs) (if (or (null xs) (null (cdr xs))) xs (reverse xs)))
+
+;; Inner loop of `xa-be-x64-lv-split` packing `mv-p` (1), `has59` (2), `hasll` (4), `lcall9` (8), `has140` (16) into `fl`.
+(def- xa-be-x64-lv-split-loop (xs ref-m cold-first (bid i64) cur-lbls cur-rev cur-jcc (fl i64) blks-acc (lbl-map !map))
   (if (null xs)
     (let ((b-final (if (and (null cur-lbls) (null cur-rev))
                      blks-acc
-                     (cons (vec bid (reverse cur-lbls) cur-rev nil cur-jcc) blks-acc))))
-      (list (reverse b-final) lbl-map mv-p))
+                     (cons (vec bid (xa-be-x64-lv-rev-lbls cur-lbls) cur-rev nil cur-jcc) blks-acc))))
+      (list (reverse b-final) lbl-map (not (fx= (fxand fl 1) 0))
+            (or (not (fx= (fxand fl 8) 0)) (fx= (fxand fl 6) 6))
+            (not (fx= (fxand fl 16) 0))))
     (let* ((ins (car xs)) (op (car ins)))
       (case op
         (0
@@ -300,28 +303,45 @@
            (cond
              ((and (not (null ref-m)) (xa-be-x64-peep-local-lbl-p lbl) (not (has ref-m lbl))
                    (not (equal ins cold-first)))
-              (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls cur-rev cur-jcc mv-p blks-acc lbl-map))
+              (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls cur-rev cur-jcc fl blks-acc lbl-map))
              ((null cur-rev)
-              (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid (cons ins cur-lbls) nil nil mv-p blks-acc (put lbl-map lbl bid)))
+              (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid (cons ins cur-lbls) nil nil fl blks-acc (put lbl-map lbl bid)))
              (t
               (let ((nbid (fx+ bid 1)))
-                (xa-be-x64-lv-split (cdr xs) ref-m cold-first nbid (list ins) nil nil mv-p
-                  (cons (vec bid (reverse cur-lbls) cur-rev t cur-jcc) blks-acc)
+                (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first nbid (list ins) nil nil fl
+                  (cons (vec bid (xa-be-x64-lv-rev-lbls cur-lbls) cur-rev t cur-jcc) blks-acc)
                   (put lbl-map lbl nbid)))))))
         ((7 8 21 60)
          (let ((nbid (fx+ bid 1)))
-           (xa-be-x64-lv-split (cdr xs) ref-m cold-first nbid nil nil nil mv-p
-             (cons (vec bid (reverse cur-lbls) (cons ins cur-rev) nil cur-jcc) blks-acc)
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first nbid nil nil nil fl
+             (cons (vec bid (xa-be-x64-lv-rev-lbls cur-lbls) (cons ins cur-rev) nil cur-jcc) blks-acc)
              lbl-map)))
-        ((5 6) (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) t mv-p blks-acc lbl-map))
+        ((5 6) (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) t fl blks-acc lbl-map))
+        (9
+         (let ((fl1 (if (and (fx= (fxand fl 8) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (fxor fl 8) fl)))
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
+        (59 (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc (fxor fl 2) blks-acc lbl-map))
+        ((15 16)
+         (let ((fl1 (if (and (fx= (fxand fl 4) 0) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (fxor fl 4) fl)))
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
+        (47
+         (let ((fl1 (if (and (fx= (fxand fl 4) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (fxor fl 4) fl)))
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
+        (140 (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc (fxor fl 16) blks-acc lbl-map))
         (71
-         (let ((mv1 (or mv-p (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224))))
-           (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv1 blks-acc lbl-map)))
+         (let ((fl1 (if (or (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224)) (fxor fl 1) fl)))
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
         (70
-         (let ((mv1 (or mv-p (fx= (nth 2 ins) 224))))
-           (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv1 blks-acc lbl-map)))
+         (let ((fl1 (if (fx= (nth 2 ins) 224) (fxor fl 1) fl)))
+           (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
         (else
-         (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv-p blks-acc lbl-map))))))
+         (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl blks-acc lbl-map))))))
+
+;; Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
+;; inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
+;; and tracking `mv-p`, `lcall-p`, and `has-140` in a single pass.
+(def xa-be-x64-lv-split (xs ref-m cold-first (bid i64) cur-lbls cur-rev cur-jcc mv-p blks-acc (lbl-map !map))
+  (xa-be-x64-lv-split-loop xs ref-m cold-first bid cur-lbls cur-rev cur-jcc (if mv-p 1 0) blks-acc lbl-map))
 ;; Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 ;; The segments are consumed backwards, in the same order as the original instruction transfers.
 (def- xa-be-x64-lv-jcc-segments (rev-body lbl-to-bid call-arity-m lcall-p acc)
@@ -1114,7 +1134,10 @@
                                (if (eq ins-rw 'drop) w0 (xa-append-fast w0 (list ins-rw)))))
                     (res (xa-be-x64-lv-prepend-rewritten all-rev l-ld tail-o tail-l lbl-to-bid live-in-m call-arity-m ret-mask)))
                (xa-be-x64-lv-rewrite-blk rem (nth 0 res) (nth 1 res) (nth 2 res) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m))
-             (let ((op-hit (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m)))
+             (let ((op-hit (case op
+                             ((1 3 4 10 11 12 14 15 16 23 27 28 34 38 40 42 120 135 140 145 148 163 245 246 247 261)
+                              (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m))
+                             (else nil))))
                (if (not (null op-hit))
                  (xa-be-x64-lv-rewrite-blk (nth 0 op-hit) (nth 1 op-hit) (nth 2 op-hit) (nth 3 op-hit)
                    lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)
@@ -1124,9 +1147,15 @@
                    (if (not (null mv1))
                      (xa-be-x64-lv-rewrite-blk (nth 0 mv1) (nth 1 mv1) (nth 2 mv1) (nth 3 mv1)
                        lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)
-                     (let ((mv2 (if (pairp (cdr out))
-                                  (xa-be-x64-lv-try-mov-next2 ins op rem o0 (nth 1 out) (nth 1 out-lives) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
-                                  nil)))
+                     (let* ((t1 (cdr out))
+                            (mv2 (if (and (pairp t1)
+                                          (or (fx= (car (car t1)) 1)
+                                              (let ((t2 (cdr t1)))
+                                                (and (pairp t2)
+                                                     (or (fx= (car (car t2)) 1)
+                                                         (and (pairp (cdr t2)) (fx= (car (cadr t2)) 1)))))))
+                                   (xa-be-x64-lv-try-mov-next2 ins op rem o0 (car t1) (cadr out-lives) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+                                   nil)))
                        (if (not (null mv2))
                          (xa-be-x64-lv-rewrite-blk rem (nth 0 mv2) (nth 1 mv2) (nth 2 mv2)
                            lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)
@@ -1307,9 +1336,10 @@
                    (let ((v (get nz-m (nth 1 (car lbls))))) (if (null v) -1 v))
                    -1))
            (rw-insts (xa-be-x64-lv-rewrite-blk (vec-ref blk 2) live-out nil nil
-                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)))
-      (xa-be-x64-lv-emit-blks blks (fx- i 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m local-slot-m
-        (xa-append-fast lbls (xa-append-fast rw-insts acc))))))
+                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m))
+           (a1 (xa-append-fast rw-insts acc))
+           (a2 (cond ((null lbls) a1) ((null (cdr lbls)) (cons (car lbls) a1)) (t (xa-append-fast lbls a1)))))
+      (xa-be-x64-lv-emit-blks blks (fx- i 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m local-slot-m a2))))
 
 ;; Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 ;; stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
@@ -1325,7 +1355,7 @@
            (sp (xa-be-x64-lv-split ir0 ref0 cold-first 0 nil nil nil mv-ret-p nil (map)))
            (blks-raw (nth 0 sp))
            (lbl-to-bid (nth 1 sp))
-           (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir0 nil nil) 131071) ((nth 2 sp) 61759) (t 61497))))
+           (ret-mask (cond ((nth 3 sp) 131071) ((nth 2 sp) 61759) (t 61497))))
       (cond
         ((null blks-raw) ir0)
         ;; Single-block function with no internal jcc/self-loop: skip prep + fixpoint solver completely!
@@ -1348,7 +1378,7 @@
              ir0
              (let* ((nz-m (if (fx> nb 1) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil))
                     (out-ir (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m lslots nil))
-                    (s1 (xa-be-x64-lv-sink-setcc-cold out-ir cold-first lbl-to-bid live-in-m)))
+                    (s1 (if (nth 4 sp) (xa-be-x64-lv-sink-setcc-cold out-ir cold-first lbl-to-bid live-in-m) out-ir)))
                (xa-be-x64-lv-sink-rot-loops s1 cold-first safe-slot-min lbl-to-bid live-in-m call-arity-m ret-mask)))))))))
 
 ;; Copy the unchanged run up to `stop` onto the reversed edited prefix, only when an edit needs it.
@@ -2836,7 +2866,7 @@
              (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-fn) 0) 2))
              (sp (xa-be-x64-lv-split ir ref-m nil 0 nil nil nil mv-ret-p nil (map)))
              (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp))
-             (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071) ((nth 2 sp) 61759) (t 61497))))
+             (ret-mask (cond ((nth 3 sp) 131071) ((nth 2 sp) 61759) (t 61497))))
         (if (null blks-raw) pair
           (let* ((blks (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid nil ret-mask nil)) (nb (vec-len blks))
                  (live-in-m (xa-be-x64-lv-solve blks nb))

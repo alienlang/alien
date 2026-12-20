@@ -2424,11 +2424,11 @@
                  (or (equal (nth 1 (car r2)) "e") (equal (nth 1 (car r2)) "ne")))
           (cons reg k) nil)))))
 ;; Collect all non-`xdbg_*` branch-target labels `(0 lbl)` defined in `xs` into hash map `m`.
-(def- xa-stream-def-lbls (xs m)
+(def- xa-stream-def-lbls (xs (m !map)) -> map
   (if (null xs) m
     (let ((ins (car xs)))
       (xa-stream-def-lbls (cdr xs)
-        (if (and (equal (car ins) 0) (not (xa-stream-xdbg-ins-p ins))) (put m (nth 1 ins) t) m)))))
+        (if (and (fx= (car ins) 0) (not (xa-stream-xdbg-ins-p ins))) (put m (nth 1 ins) t) m)))))
 ;; True when external target `tgt` is a SysV/Alien callee whose entry never reads `r11`.
 (def xa-stream-ext-kills-r11-p (tgt lbl-m)
   (and (not (has lbl-m tgt)) (xa-stream-abi-callee-p tgt)))
@@ -2728,13 +2728,13 @@
            (fxor fb rw)))
       (59 (if rk 4295032831 8590000127))
       (else 8590000127))))
-;; Record straight-line per-label `kl-mask` into `km` for every label in `lbls`.
-(def- xa-stream-cmpmi-put-lbls (lbls kl km)
+;; Record straight-line per-label `kl-mask` into `!map` `km` for every label in `lbls`.
+(def- xa-stream-cmpmi-put-lbls (lbls kl (km !map)) -> !map
   (if (or (null lbls) (fx= kl 0))
     km
     (xa-stream-cmpmi-put-lbls (cdr lbls) kl (put km (car lbls) kl))))
 ;; Advance `xa-stream-cmpmi-scan` by one packed `(rd|wr<<16|fe<<32)` non-fused instruction.
-(def- xa-stream-cmpmi-step-pk (rest pk lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
+(def- xa-stream-cmpmi-step-pk (rest pk lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl (km !map) f-kl no-lf)
   (let* ((rd (fxand pk 65535))
          (wr (fxand (fxshr pk 16) 65535))
          (fe (fxshr pk 32))
@@ -2748,14 +2748,14 @@
 
 ;; Single O(I) compositional scan returning `#(dead-all-mask lbl-kill-m no-lbl-flags)`:
 ;; uses `(case op ...)` jump-table dispatch and zero-alloc packed `rd|wr|fe` words.
-(def- xa-stream-cmpmi-scan (xs lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
+(def- xa-stream-cmpmi-scan (xs lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl (km !map) f-kl no-lf)
   (if (null xs)
     (vec (fxand (fxxor live-any 65535) 65535) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km) (and no-lf f-kl))
     (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
       (case op
         (0 (if (xa-stream-xdbg-ins-p ins)
              (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
-             (let ((km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
+             (let (((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
                (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any 0 (list (nth 1 ins)) 0 0 km1 nil no-lf))))
         (70 (let ((gr (xa-stream-gs-cmp-shape ins rest)))
               (if (fx>= gr 0)
@@ -2805,24 +2805,24 @@
               (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
         (21 (let* ((la1 (fxor live-any (fxand ret-rd (fxxor killed 65535))))
                    (bk1 (fxor blk-kl (fxand (fxxor ret-rd 65535) (fxxor blk-rd 65535))))
-                   (km1 (xa-stream-cmpmi-put-lbls cur-lbls bk1 km)))
+                   ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls bk1 km)))
               (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf (or f-kl (not (null rk)))))))
         ((7 8)
          (let* ((loc-p (has lbl-m (nth 1 ins)))
                 (rd (cond (loc-p 0) ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 63487) (t 65535)))
                 (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
-                (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
+                ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
                 (nlf1 (and no-lf (or f-kl loc-p (and rk (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk)))))))
            (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t nlf1)))
         (60
          (let ((la1 (fxor live-any (fxxor killed 65535)))
-               (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
+               ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
            (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf f-kl))))
         ((5 6)
          (let* ((tgt (nth 2 ins)) (loc-p (has lbl-m tgt))
                 (rd (cond ((or loc-p (xa-stream-zero-arg-trap-p tgt)) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
                 (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
-                (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
+                ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
                 (tfok (or loc-p (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))))))
            (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 killed nil 0 0 km1 f-kl (and no-lf f-kl tfok))))
         (else

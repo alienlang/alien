@@ -2876,3 +2876,90 @@
          (blks (cons dblk (append (nth 1 a8) (append (nth 1 a4) (nth 1 a2))))))
     (cons (xa-air-opt-lv-avx2-eff (xa-air-opt-loop-assemble fn fx lp (map) blks (vec-ref dk 0)))
           (list (nth 2 a8) (nth 2 a4) (nth 2 a2)))))
+
+;; Map-backed `n > 256` Stage-0-safe helpers for `xa-air-ra-xc-mark-exit-calls` (O((B+E) log B)).
+(def- xa-air-ra-xc-feed-m (ss (src i64) (pm !map)) -> !map
+  (if (null ss) pm (let ((s (car ss))) (xa-air-ra-xc-feed-m (cdr ss) src (put pm s (cons src (get pm s)))))))
+;; Build map-backed predecessor adjacency `pm` and out-degree map `degs` from `sv`, then peel sinks (`n > 256`).
+(def- xa-air-ra-xc-preds-m ((sv vec) (i i64) (n i64) (pm !map) (degs !map) q)
+  (if (fx>= i n) (xa-air-ra-xc-peel-m q pm degs (map) nil)
+    (let* ((ss (vec-ref sv i)) (d (xa-list-len ss)))
+      (xa-air-ra-xc-preds-m sv (fx+ i 1) n (xa-air-ra-xc-feed-m ss i pm) (put degs i d) (if (fx= d 0) (cons i q) q)))))
+;; Decrement out-degrees in `!map` `degs` for predecessors `ps`, pushing newly zero-degree blocks onto `q`.
+(def- xa-air-ra-xc-dec-m (ps q pm (degs !map) (done !map) pord)
+  (if (null ps) (xa-air-ra-xc-peel-m q pm degs done pord)
+    (let* ((p (car ps)) (k (fx- (get degs p) 1))) (xa-air-ra-xc-dec-m (cdr ps) (if (fx= k 0) (cons p q) q) pm (put degs p k) done pord))))
+;; Map-backed reverse peel returning `(vec pm done pord)` with sink-first `pord` (`n > 256`).
+(def- xa-air-ra-xc-peel-m (q pm (degs !map) (done !map) pord)
+  (cond ((null q) (vec pm done (reverse pord))) ((has done (car q)) (xa-air-ra-xc-peel-m (cdr q) pm degs done pord))
+        (t (let ((b (car q))) (xa-air-ra-xc-dec-m (get pm b) (cdr q) pm degs (put done b t) (cons b pord))))))
+;; Collect non-`done` block indices `[i, n)` into `acc` (`n > 256`).
+(def- xa-air-ra-xc-pick-m (done (i i64) (n i64) acc) (if (fx>= i n) acc (xa-air-ra-xc-pick-m done (fx+ i 1) n (if (has done i) acc (cons i acc)))))
+;; Map-backed BFS reachability along `sv` into `!map` `seen` (`n > 256`).
+(def- xa-air-ra-xc-reach-m (wl (sv vec) (seen !map)) -> !map
+  (cond ((null wl) seen) ((has seen (car wl)) (xa-air-ra-xc-reach-m (cdr wl) sv seen))
+        (t (let ((b (car wl))) (xa-air-ra-xc-reach-m (xa-rev-prepend (vec-ref sv b) (cdr wl)) sv (put seen b t))))))
+;; Compute in-degree `!map` from `pm` and forward-peel blocks ahead of every loop (`n > 256`).
+(def- xa-air-ra-xc-indeg-m (pm (sv vec) (i i64) (n i64) (indeg !map) q)
+  (if (fx>= i n) (xa-air-ra-xc-fpeel-m q sv indeg (map) nil)
+    (let ((d (xa-list-len (get pm i)))) (xa-air-ra-xc-indeg-m pm sv (fx+ i 1) n (put indeg i d) (if (fx= d 0) (cons i q) q)))))
+;; Forward-peel decrement over map-backed `indeg`/`ahead` (`n > 256`).
+(def- xa-air-ra-xc-fdec-m (ss q (sv vec) (indeg !map) (ahead !map) acc)
+  (if (null ss) (xa-air-ra-xc-fpeel-m q sv indeg ahead acc)
+    (let* ((s (car ss)) (k (fx- (get indeg s) 1))) (xa-air-ra-xc-fdec-m (cdr ss) (if (fx= k 0) (cons s q) q) sv (put indeg s k) ahead acc))))
+;; Forward topological peel collecting zero-indegree blocks ahead of every loop (`n > 256`).
+(def- xa-air-ra-xc-fpeel-m (q (sv vec) (indeg !map) (ahead !map) acc)
+  (cond ((null q) acc) ((has ahead (car q)) (xa-air-ra-xc-fpeel-m (cdr q) sv indeg ahead acc))
+        (t (let ((b (car q))) (xa-air-ra-xc-fdec-m (vec-ref sv b) (cdr q) sv indeg (put ahead b t) (cons b acc))))))
+;; Prepend each block in `ks` and its successors in `sv` onto `acc`.
+(def- xa-air-ra-xc-with-succs-m (ks (sv vec) acc) (if (null ks) acc (xa-air-ra-xc-with-succs-m (cdr ks) sv (cons (car ks) (xa-rev-prepend (vec-ref sv (car ks)) acc)))))
+;; Map-backed exit-region reachability restricted to `done` blocks (`n > 256`).
+(def- xa-air-ra-xc-reach-in-m (wl (sv vec) done (seen !map)) -> !map
+  (cond ((null wl) seen) ((or (has seen (car wl)) (not (has done (car wl)))) (xa-air-ra-xc-reach-in-m (cdr wl) sv done seen))
+        (t (let ((b (car wl))) (xa-air-ra-xc-reach-in-m (xa-rev-prepend (vec-ref sv b) (cdr wl)) sv done (put seen b t))))))
+;; Collect candidate exit-call blocks for `n > 256` using map-backed `done`/`seen`/`byp`.
+(def- xa-air-ra-xc-cands-m ((blocks vec) (i i64) (n i64) calls done seen byp acc)
+  (if (fx>= i n) acc
+    (let* ((ba (xa-air-blk-attrs (vec-ref blocks i)))
+           (ok (and (fx> i 0) (fx> (car calls) 0) (has done i) (has seen i) (not (has byp i)) (not (and (pairp ba) (xa-air-v-has-attr-p ba "cold"))))))
+      (xa-air-ra-xc-cands-m blocks (fx+ i 1) n (cdr calls) done seen byp (if ok (cons i acc) acc)))))
+;; Collect all SSA defs defined inside `done` blocks (`n > 256`).
+(def- xa-air-ra-xc-rdefs-m ((blocks vec) (i i64) (n i64) done d)
+  (cond ((fx>= i n) d) ((not (has done i)) (xa-air-ra-xc-rdefs-m blocks (fx+ i 1) n done d))
+        (t (let ((insts (xa-air-blk-insts (vec-ref blocks i))))
+             (xa-air-ra-xc-rdefs-m blocks (fx+ i 1) n done
+               (xa-air-ra-xc-inst-defs insts 0 (xa-air-v-ninsts insts) (xa-be-leaf-nnz-pmap (xa-air-blk-params (vec-ref blocks i)) d)))))))
+;; True when any `done` successor in `ss` is marked in `out-m`.
+(def- xa-air-ra-xc-any-succ-out-m (ss done out-m) -> bool
+  (cond ((null ss) nil) ((and (has done (car ss)) (has out-m (car ss))) t) (t (xa-air-ra-xc-any-succ-out-m (cdr ss) done out-m))))
+;; Scan `ss` for any `done` successor in `!map` `out-m`; mark `b` if found or if `b` reads outside, then continue `pord`.
+(def- xa-air-ra-xc-ro-succs-m (ss (b i64) pord (blocks vec) (sv vec) done dv (out-m !map)) -> !map
+  (cond ((null ss) (xa-air-ra-xc-reach-out-m pord blocks sv done dv (if (xa-air-ra-xc-blk-out-p (vec-ref blocks b) 0 dv) (put out-m b t) out-m)))
+        ((and (has done (car ss)) (has out-m (car ss))) (xa-air-ra-xc-reach-out-m pord blocks sv done dv (put out-m b t)))
+        (t (xa-air-ra-xc-ro-succs-m (cdr ss) b pord blocks sv done dv out-m))))
+;; Single O((B+E) log B) reverse-topological pass over `pord` computing map-backed `out-m` (`n > 256`).
+(def- xa-air-ra-xc-reach-out-m (pord (blocks vec) (sv vec) done dv (out-m !map)) -> !map
+  (if (null pord) out-m (let ((b (car pord))) (xa-air-ra-xc-ro-succs-m (vec-ref sv b) b (cdr pord) blocks sv done dv out-m))))
+;; Collect gaining candidates in `ks` using precomputed `out-m`, stopping immediately once `k > 2` (`n > 256`).
+(def- xa-air-ra-xc-gainers-m (ks (blocks vec) (sv vec) done dv (cv vec) out-m (acc !map) (k i64))
+  (if (or (null ks) (fx> k 2)) (cons acc k)
+    (let* ((b (car ks)) (insts (xa-air-blk-insts (vec-ref blocks b)))
+           (g (or (xa-air-ra-xc-blk-out-p (vec-ref blocks b) (xa-air-ra-xc-after-call insts 0 (xa-air-v-ninsts insts)) dv)
+                  (xa-air-ra-xc-any-succ-out-m (vec-ref sv b) done out-m))))
+      (xa-air-ra-xc-gainers-m (cdr ks) blocks sv done dv cv out-m (if g (put acc b t) acc) (if g (fx+ k (vec-ref cv b)) k)))))
+;; Map-backed `n > 256` fallback for `xa-air-ra-xc-mark-exit-calls` avoiding Stage-0 O(B^2) vector copying.
+(def xa-air-ra-xc-mark-exit-calls-map (air-fn (blocks vec) (n i64) bi)
+  (let* ((sv (vec-ref bi 0)) (pr (xa-air-ra-xc-preds-m sv 0 n (map) (map) nil))
+         (pm (vec-ref pr 0)) (done (vec-ref pr 1)) (ndone (map-len done)) (pord (vec-ref pr 2)))
+    (if (or (fx= ndone 0) (fx= ndone n)) air-fn
+      (let* ((seen (xa-air-ra-xc-reach-m (xa-air-ra-xc-pick-m done 0 n nil) sv (map)))
+             (byp (xa-air-ra-xc-reach-in-m (xa-air-ra-xc-with-succs-m (xa-air-ra-xc-indeg-m pm sv 0 n (map) nil) sv nil) sv done (map)))
+             (cands (xa-air-ra-xc-cands-m blocks 0 n (vec-ref bi 1) done seen byp nil)))
+        (if (null cands) air-fn
+          (let* ((dv (cons (xa-air-ra-xc-rdefs-m blocks 0 n done (map)) (xa-air-fn-valtbl air-fn)))
+                 (mk (xa-air-ra-xc-gainers-m cands blocks sv done dv (xa-air-list-to-vec (vec-ref bi 1))
+                       (xa-air-ra-xc-reach-out-m pord blocks sv done dv (map)) (map) 0)))
+            (if (or (fx= (map-len (car mk)) 0) (fx> (cdr mk) 2)) air-fn
+              (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
+                (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
+                (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))))

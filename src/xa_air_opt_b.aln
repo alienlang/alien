@@ -142,7 +142,7 @@
                (fx- (vec-len next-insts) 1) nil nil (if (null bps) twl (xa-air-opt-dce-pfacts-wl bps twl)) 'start)))))))
 ;; Start the reverse SSA sweep with no open block and private bitset + fallback mark set.
 (def- xa-air-opt-dce-live-blks (rev-rpo blocks)
-  (xa-air-opt-dce-live-sweep blocks rev-rpo (i64-vec-make 256 0) (map) (map) -1 nil -1 nil nil nil 'start))
+  (xa-air-opt-dce-live-sweep blocks rev-rpo (i64-vec-make 512 0) (map) (map) -1 nil -1 nil nil nil 'start))
 ;; DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
 (def xa-air-opt-dce-after-prune (pr exceptional)
   (let* ((blocks (nth 0 pr)) (nb (vec-len blocks)) (rpo (nth 3 pr))) (cond
@@ -1232,6 +1232,11 @@
 (def xa-air-opt-l-dom-prop-core (fn) (car (xa-air-opt-l-dom-prop-core-ex fn nil)))
 ;; (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`, reusing `pri-pc`.)
 (def xa-air-opt-l-dom-prop-fn (fn) (let ((r (xa-air-opt-l-dom-prop-core-ex fn nil))) (xa-air-opt-l-norm-idx-fn-pri (car r) (cdr r))))
+;; Dom-prop + norm-idx returning `(cons fn1 rr-opt)` so `l-fn-core`/`l-fn-core-light` reuse `(rpo . rn)` in `l-sr` when unchanged.
+(def xa-air-opt-l-dom-prop-fn-rr (fn)
+  (let* ((r (xa-air-opt-l-dom-prop-core-ex fn nil)) (f0 (car r)) (pri (cdr r))
+         (f1 (xa-air-opt-l-norm-idx-fn-pri f0 pri)))
+    (cons f1 (if (and (eq f1 fn) (not (null pri))) (cons (nth 1 pri) (nth 3 pri)) nil))))
 ;; Run `xa-air-opt-l-dom-prop-fn` on `nfn` and, when CFG edges fold, coalesce single-pred joins + re-run `l-sr`/`cfg-dce`.
 (def xa-air-opt-l-dp-post-clean (nfn has-hnd has-hcase)
   (let ((dfn (xa-air-opt-l-dom-prop-fn nfn)))
@@ -2966,7 +2971,6 @@
         (list key tn fn)
         nil))
     nil))
-
 ;; True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
 ;; has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
 ;; sibling return slot, closure, or data structure observes the box's `eq` identity.
