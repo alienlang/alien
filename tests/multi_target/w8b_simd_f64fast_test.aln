@@ -151,6 +151,77 @@
       (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
     ok))
 
+;; Canonicalize an x86-64 32-bit or 64-bit AT&T GPR name (`%eax`/`%rax`, `%r11d`/`%r11`) to its 64-bit register name.
+(def- gpr-canon ((r0 str)) -> str
+  (let* ((r (if (and (fx> (len r0) 0) (equal (sub r0 0 1) "%")) (sub r0 1 (len r0)) r0))
+         (n (len r)))
+    (cond
+      ((fx< n 2) "")
+      ((equal (sub r 0 1) "e") (cat "r" (sub r 1 n)))
+      ((and (equal (sub r 0 1) "r") (equal (sub r (fx- n 1) n) "d")) (sub r 0 (fx- n 1)))
+      (t r))))
+
+;; Extract the AT&T operand token following `needle` up to `stop` (`,` or whitespace/end), or "".
+(def- tok-after ((line str) (needle str) (stop str)) -> str
+  (let ((p (string-find line needle 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((s (fx+ p (len needle)))
+             (e (string-find line stop s)))
+        (s/trim (sub line s (if (fx< e 0) (len line) e)))))))
+
+;; Extract the destination register token after the last `,` on an objdump line, or "".
+(def- last-comma-tok ((line str)) -> str
+  (let ((p (string-find line "," 0)))
+    (if (fx< p 0)
+      ""
+      (let ((p2 (string-find line "," (fx+ p 1))))
+        (s/trim (sub line (fx+ (if (fx< p2 0) p p2) 1) (len line)))))))
+
+;; Extract the bare source operand between mnemonic `op` and the single `,` on a 2-operand AT&T line, or "".
+(def- mov-src-bare ((line str) (op str)) -> str
+  (let ((p (string-find line op 0)))
+    (if (or (fx< p 0) (s/contains line "(") (s/contains line ")"))
+      ""
+      (let* ((s (fx+ p (len op)))
+             (c (string-find line "," s)))
+        (if (or (fx< c 0) (fx>= (string-find line "," (fx+ c 1)) 0))
+          ""
+          (let ((tok (s/trim (sub line s c))))
+            (if (and (fx> (len tok) 1) (equal (sub tok 0 1) "%")) tok "")))))))
+
+;; True when consecutive objdump lines `ls` contain `mov[l] $0x<imm>,%g` -> `mov[qd] %g,%x` -> `pshufd $0x0,%x,%y`
+;; with bare register operands (no memory `(`/` )`), matching canonical GPR (32/64 aliases), and matching XMM flow.
+(def- sse2-imm-splat-p ((ls (list str)) (imm str)) -> bool
+  (cond
+    ((or (null ls) (null (cdr ls)) (null (cdr (cdr ls)))) nil)
+    (t
+     (let* ((l0 (car ls)) (l1 (car (cdr ls))) (l2 (car (cdr (cdr ls))))
+            (m0-ok (and (not (s/contains l0 "("))
+                        (or (s/contains l0 "mov ") (s/contains l0 "mov\t") (s/contains l0 "movl ") (s/contains l0 "movl\t"))))
+            (g0 (if m0-ok (gpr-canon (tok-after l0 (cat "$0x" imm ",") " ")) ""))
+            (s1 (cond ((fx= (len g0) 0) "")
+                      ((s/contains l1 "movq ") (mov-src-bare l1 "movq "))
+                      ((s/contains l1 "movq\t") (mov-src-bare l1 "movq\t"))
+                      ((s/contains l1 "movd ") (mov-src-bare l1 "movd "))
+                      ((s/contains l1 "movd\t") (mov-src-bare l1 "movd\t"))
+                      (t "")))
+            (x1 (if (and (fx> (len s1) 0) (equal (gpr-canon s1) g0)) (last-comma-tok l1) ""))
+            (s2-ok (and (fx>= (len x1) 5) (equal (sub x1 0 4) "%xmm")
+                        (not (s/contains l2 "("))
+                        (s/contains l2 "pshufd")
+                        (s/contains l2 (cat "$0x0," x1 ",%xmm")))))
+       (if s2-ok t (sse2-imm-splat-p (cdr ls) imm))))))
+
+;; Positive and negative self-checks for `sse2-imm-splat-p` (alias flow, mismatched GPR/XMM, and memory operands).
+(def- sse2-splat-matcher-ok-p () -> bool
+  (and (sse2-imm-splat-p (list "mov $0x20202020,%r11d" "movq %r11,%xmm1" "pshufd $0x0,%xmm1,%xmm1") "20202020")
+       (sse2-imm-splat-p (list "mov $0x22222222,%eax" "movd %rax,%xmm0" "pshufd $0x0,%xmm0,%xmm2") "22222222")
+       (not (sse2-imm-splat-p (list "mov $0x20202020,%eax" "movd %ecx,%xmm1" "pshufd $0x0,%xmm1,%xmm1") "20202020"))
+       (not (sse2-imm-splat-p (list "mov $0x20202020,%r11d" "movq %r11,%xmm1" "pshufd $0x0,%xmm2,%xmm3") "20202020"))
+       (not (sse2-imm-splat-p (list "mov $0x20202020,%eax" "movq (%rax,%rcx),%xmm1" "pshufd $0x0,%xmm1,%xmm2") "20202020"))
+       (not (sse2-imm-splat-p (list "mov $0x20202020,%eax" "movq (%rax),%xmm1" "pshufd $0x0,%xmm1,%xmm2") "20202020"))))
+
 ;; Verify x86-64 disassembly invariants on rt_ffi_scan_copy_json_str and rt_ffi_parse_f64_to.
 (def- check-disasm ((src str) (obj str)) -> bool (!io !fs-ro !exec)
   (let ((dump (sh/which "objdump")))
@@ -159,18 +230,30 @@
       (and
         (run "x86-64 object compile"
           (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
-        (run "disasm rt_ffi_scan_copy_json_str (frameless, 0 movsbq, 0 lea rip, 0 nopl, pcmpgtb, 3x movdqu rip)"
-          (list "sh" "-c"
-                "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
-                 printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
-                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]](push[qwl]?|call[qwl]?)[[:space:]]|[[:space:]]sub[qwl]?[[:space:]].*%rsp'; then exit 1; fi
-                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]movsb[ql][[:space:]]'; then exit 1; fi
-                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]lea[q]?[[:space:]].*%rip'; then exit 1; fi
-                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]nop[lw]?([[:space:]]|$)'; then exit 1; fi
-                 printf '%s\\n' \"$out\" | grep -E '[[:space:]]pcmpgtb[[:space:]]' >/dev/null || exit 1
-                 cnt=$(printf '%s\\n' \"$out\" | grep -Ec '[[:space:]]movdqu[[:space:]].*\\(%rip\\),%xmm')
-                 test \"$cnt\" -ge 3 || { echo \"expected >=3 RIP movdqu, got $cnt\"; exit 1; }"
-                "sh" dump obj) "")
+        (let* ((dr (sys-exec (list dump "-d" "--disassemble=rt_ffi_scan_copy_json_str" obj) ""))
+               (out (if (= (nth 0 dr) 0) (nth 1 dr) ""))
+               (ls (s/split-lines out))
+               (splat-ok (and (= (nth 0 dr) 0)
+                              (sse2-splat-matcher-ok-p)
+                              (sse2-imm-splat-p ls "20202020")
+                              (sse2-imm-splat-p ls "22222222")
+                              (sse2-imm-splat-p ls "5c5c5c5c"))))
+          (if splat-ok
+            (print "[PASS] disasm rt_ffi_scan_copy_json_str register-flow SSE2 imm splats (0x20/0x22/0x5c + neg checks)")
+            (print-err "[FAIL] disasm rt_ffi_scan_copy_json_str register-flow SSE2 imm splats"))
+          (and splat-ok
+               (run "disasm rt_ffi_scan_copy_json_str (frameless, 0 movsbq, 0 lea rip, 0 nopl, pcmpgtb, 0 rip->xmm)"
+                 (list "sh" "-c"
+                       "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
+                        printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
+                        if printf '%s\\n' \"$out\" | grep -E '[[:space:]](push[qwl]?|call[qwl]?)[[:space:]]|[[:space:]]sub[qwl]?[[:space:]].*%rsp'; then exit 1; fi
+                        if printf '%s\\n' \"$out\" | grep -E '[[:space:]]movsb[ql][[:space:]]'; then exit 1; fi
+                        if printf '%s\\n' \"$out\" | grep -E '[[:space:]]lea[q]?[[:space:]].*%rip'; then exit 1; fi
+                        if printf '%s\\n' \"$out\" | grep -E '[[:space:]]nop[lw]?([[:space:]]|$)'; then exit 1; fi
+                        printf '%s\\n' \"$out\" | grep -E '[[:space:]]pcmpgtb[[:space:]]' >/dev/null || exit 1
+                        rip_cnt=$(printf '%s\\n' \"$out\" | grep -Ec '\\(%rip\\),%xmm' || true)
+                        test \"$rip_cnt\" -eq 0 || { echo \"expected 0 RIP->xmm loads, got $rip_cnt\"; exit 1; }"
+                       "sh" dump obj) "")))
         (run "disasm rt_ffi_parse_f64_to (frameless + RIP table load + divsd + rt_d_pow10_16 template)"
           (list "sh" "-c"
                 "out=$(\"$1\" -dr --disassemble=rt_ffi_parse_f64_to \"$2\") || exit 1

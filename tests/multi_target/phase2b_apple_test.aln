@@ -2302,13 +2302,15 @@
          (dar1 (cat tmp "/fused_dar1.o"))
          (dar2 (cat tmp "/fused_dar2.o"))
          (dar0 (cat tmp "/fused_dar0.o"))
-         (elf-f (cat tmp "/fused_a64_o2.o"))
+         (elf-f (cat tmp "/fused_a64_o1.o"))
          (elf-0 (cat tmp "/fused_a64_o0.o"))
          (_w (write-file src (p2b-fused-src-loop 0 2056 nil)))
-         (r1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" src "--out-obj" dar1)))
-         (r2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" src "--out-obj" dar2)))
+         ;; Since 2dd8fbfa61 moved -O2 AArch64 objects onto whole-module private def- inlining, the 8-way fused
+         ;; parallel object path (`xa-be-a64-obj-try-fused`) engages at default -O1 (`(null o2-real)`).
+         (r1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "--file" src "--out-obj" dar1)))
+         (r2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "--file" src "--out-obj" dar2)))
          (r20 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O0" "--file" src "--out-obj" dar0)))
-         (r3 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" src "--out-obj" elf-f)))
+         (r3 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "--file" src "--out-obj" elf-f)))
          (r4 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O0" "--file" src "--out-obj" elf-0)))
          (b-ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r20) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0)
                     (p2b-file-p dar1) (p2b-file-p dar2) (p2b-file-p dar0) (p2b-file-p elf-f) (p2b-file-p elf-0)))
@@ -2351,26 +2353,26 @@
       (macos
        (let ((dar-cc (if (p2b-file-p "/usr/bin/clang") "/usr/bin/clang" clang)))
          (if (not (p2b-file-p dar-cc))
-           (p2b-skip st1 "fused AArch64 -O2 Mach-O live parity vs legacy -O0 Mach-O" "clang")
+           (p2b-skip st1 "fused AArch64 -O1 Mach-O live parity vs legacy -O0 Mach-O" "clang")
            (let* ((sdk (sh/getenv "SDKROOT"))
                   (sdk-args (if (and (stringp sdk) (fx> (len sdk) 0)) (list "-isysroot" sdk) nil))
-                  (bin-f (cat tmp "/fused_dar_o2"))
+                  (bin-f (cat tmp "/fused_dar_o1"))
                   (bin-0 (cat tmp "/fused_dar_o0"))
                   (rlf (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list dar1 "-o" bin-f "-lpthread" "-lm"))) (list 1 "" "build failed")))
                   (rl0 (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list dar0 "-o" bin-0 "-lpthread" "-lm"))) (list 1 "" "build failed")))
                   (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list bin-f)) rlf))
                   (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list bin-0)) rl0)))
              (if (and (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)) nil (print-err (cat (nth 2 ef) (nth 2 e0))))
-             (p2b-check st1 "fused AArch64 -O2 Mach-O matches legacy -O0 Mach-O live natively on macOS arm64 (FUSED_OK:100)"
+             (p2b-check st1 "fused AArch64 -O1 Mach-O matches legacy -O0 Mach-O live natively on macOS arm64 (FUSED_OK:100)"
                (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
                     (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
                     (equal (nth 1 ef) (nth 1 e0))))))))
       ((not (and (p2b-file-p clang) (p2b-file-p lld) (p2b-file-p qemu)))
-       (p2b-skip st1 "fused AArch64 -O2 .o live qemu-aarch64 parity vs legacy -O0 .o" "clang/ld.lld/qemu-aarch64"))
+       (p2b-skip st1 "fused AArch64 -O1 .o live qemu-aarch64 parity vs legacy -O0 .o" "clang/ld.lld/qemu-aarch64"))
       (t
        (let* ((crt-c (cat tmp "/fused_crt0.c"))
               (crt-o (cat tmp "/fused_crt0.o"))
-              (bin-f (cat tmp "/fused_bin_o2"))
+              (bin-f (cat tmp "/fused_bin_o1"))
               (bin-0 (cat tmp "/fused_bin_o0"))
               (_wc (write-file crt-c
                      (cat "#include <stdint.h>\n#include <stddef.h>\nextern int main(int,char**,char**);\n"
@@ -2390,7 +2392,7 @@
               (rl0 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-0 crt-o elf-0)) (list 1 "" "")))
               (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list qemu bin-f)) (list 1 "" "")))
               (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list qemu bin-0)) (list 1 "" ""))))
-         (p2b-check st1 "fused AArch64 -O2 .o matches legacy -O0 .o live under qemu-aarch64 (FUSED_OK:100)"
+         (p2b-check st1 "fused AArch64 -O1 .o matches legacy -O0 .o live under qemu-aarch64 (FUSED_OK:100)"
            (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
                 (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
                 (equal (nth 1 ef) (nth 1 e0)))))))))
