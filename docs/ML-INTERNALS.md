@@ -765,7 +765,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Alien-ML pairs runtime test suites with **end-to-end machine-checked verification**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### Lean 4 `0 sorry` Proof Corpus (625 Theorems)
+### Lean 4 `0 sorry` Proof Corpus (712 Theorems)
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
@@ -778,13 +778,14 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`416` theorems, `0 sorry` inside Lean)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`503` theorems, `0 sorry` inside Lean)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
   - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`139`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, LIFO KV-pressure victim preemption leak-freedom/retry-termination/token-conservation proofs, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
   - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, two-phase hot-reload FSM with step-by-step multi-worker commit-barrier fencing (including worker exclusion) and retired-victim LRU pool tracking, ideal and parameterized rounded-arithmetic (`O(ulp)` f32 slack) quantization bounds, and Fisher-Yates shuffle plus `floor(N/B)` dropped-tail checkpoint resume conservation.
-- **Grand Total**: **`625` Lean 4 proofs (`0 sorry`, zero skipped proof steps inside Lean)** = **`209` mechanically extracted + `416` hand-modeled**.
+  - [`bench/verify/ml/PureAlnGpuProofs.lean`](../bench/verify/ml/PureAlnGpuProofs.lean) (`87`): Pure-Alien GPU GIR v2 MMA/cp.async/redux ISA legality (rejecting sparse FP8 `m16n8k32` and enforcing `sm_89` 8.1/8.4 and canonical all-11 target PTX ISA floors including `sm_120` 8.7 and `sm_100f` 9.0), `cp.async` sequence-ID drain, separated-phase root-targeting DSU conservation plus concrete interleaved union and 2-pass root-targeting compression trace bounds charging both Pass-1 visits and Pass-2 rewrites (`<= 2*nI + nV + u + q*(D + 1 + (D - 1))`, with concrete `[1, 2, 2]` exact-work witness `4 = 3 + 1`), 4-subpartition occupancy capped by the 32-CTA/SM and 64-warp/SM hardware limits (`ctasPerSm_le_32`) and `setmaxnreg` bounds, 32-bank SMEM conflict (zero-stride broadcast `1`-way vs positive-stride `gcd(stride, 32)`) and XOR swizzle bijection, authoritative route/ptxas/PTX-JIT record-floor (`targetMinPtxIsa <= minIsa <= maxIsa`)/CUBIN/cache-authenticity/complete-P2P-graph admission, and structured square vector-clock matrix coordinate recycling (rejecting ragged matrices and intervening syncs) plus strided byte-span provenance-gated physical aliasing safety.
+- **Grand Total**: **`712` Lean 4 proofs (`0 sorry`, zero skipped proof steps inside Lean)** = **`209` mechanically extracted + `503` hand-modeled**.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -872,7 +873,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 ### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
 
 - **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln), [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln), [`tests/ml/m10_formal_gpu_proofs_test.aln`](../tests/ml/m10_formal_gpu_proofs_test.aln)):
-  - All 10 extracted Lean 4 modules (`209` theorems) + 5 hand-modeled Lean 4 suites (`416` theorems in `bench/verify/ml/*.lean`) = **`625` theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU proofs.
+  - All 10 extracted Lean 4 modules (`209` theorems) + 6 hand-modeled Lean 4 suites (`503` theorems in `bench/verify/ml/*.lean`) = **`712` theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU/Pure-Alien GPU proofs.
   - Exhaustive **`65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h`.
 - **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
 - **Certified Fusion Translation Validation** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.

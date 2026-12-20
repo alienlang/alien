@@ -7,7 +7,16 @@
 (module ml.gpu_verify
   (import ml.num :as num)
   (import ml.gpu_ir :as ir)
-  (export verify-kernel)
+  (import ml.gpu_verify_v2 :as gv2)
+  (export verify-kernel
+          verify-kernel-v2
+          verify-in-place-safe-kernel-p
+          verify-phys-alias-p
+          verify-coord-recycle-p
+          verify-lowered-ptx-structure
+          verify-phys-views-p
+          verify-coord-recycle-matrix-p
+          cache-record-auth-valid-p)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal verification context, analysis state, and result helpers
@@ -1316,4 +1325,46 @@
                         (if (verifystate-cp-async-pending st-end)
                           (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access")
                           (let-ok _r6 (check-alias-rmw-loop aliases (verifystate-alias-idxs st-end))
-                            (ok (ir/gir-with-body k vbody))))))))))))))))
+                            (ok (ir/gir-with-body k vbody)))))))))))))))
+
+  ;; Re-exports full v2 static verification (T1 + T2_sm80 + T3_core) from ml.gpu_verify_v2.
+  (def verify-kernel-v2 ((k ir/GirKernel) (target sym) (max-ptx-isa i64)) -> (pair sym any)
+    (gv2/verify-kernel-v2 k target max-ptx-isa))
+
+  ;; Re-exports static :in-place-safe kernel footprint & read-before-write check from ml.gpu_verify_v2.
+  (def verify-in-place-safe-kernel-p ((k ir/GirKernel) (in-slice str) (out-slice str)) -> bool
+    (gv2/verify-in-place-safe-kernel-p k in-slice out-slice))
+
+  ;; Re-exports PAG-6 provenance-gated canonical physical-alias check from ml.gpu_verify_v2.
+  (def verify-phys-alias-p ((dom1 i64) (id1 i64) (off1 i64) (len1 i64) (stride1 i64) (eb1 i64)
+                            (dom2 i64) (id2 i64) (off2 i64) (len2 i64) (stride2 i64) (eb2 i64)
+                            (in-place-safe bool) (staged bool)) -> bool
+    (gv2/verify-phys-alias-p dom1 id1 off1 len1 stride1 eb1 dom2 id2 off2 len2 stride2 eb2 in-place-safe staged))
+
+  ;; Re-exports T6 per-coordinate recycle invariant verifier from ml.gpu_verify_v2.
+  (def verify-coord-recycle-p ((wait-state i64) (draining i64) (active-syncs i64)
+                               (drain-seq i64) (reset-seq i64)
+                               (col-k-cleared bool) (row-k-all-zero bool) (stream-id-match bool)) -> bool
+    (gv2/verify-coord-recycle-p wait-state draining active-syncs drain-seq reset-seq
+                                col-k-cleared row-k-all-zero stream-id-match))
+
+  ;; Re-exports Oracle 2 lowered-PTX structural & fence-ordering verifier from ml.gpu_verify_v2.
+  (def verify-lowered-ptx-structure ((ptx-text str)) -> (pair sym any)
+    (gv2/verify-lowered-ptx-structure ptx-text))
+
+  ;; Re-exports PAG-6 multi-interval VMM view disjointness / exact-alias check from ml.gpu_verify_v2.
+  (def verify-phys-views-p ((v1-segs any) (v2-segs any) (v1-eb any) (v2-eb any) (in-place-safe-p any) (staged-proof-p any)) -> bool
+    (gv2/verify-phys-views-p v1-segs v2-segs v1-eb v2-eb in-place-safe-p staged-proof-p))
+
+  ;; Re-exports the structured T6 VC-matrix coordinate recycle verifier from ml.gpu_verify_v2.
+  (def verify-coord-recycle-matrix-p ((k any) (n any) (vc-mat any) (stream-ids any) (expected-sid any)
+                                      (wait-state any) (retired-p any) (gen-before any) (gen-after any)
+                                      (live-handles any) (active-syncs any) (drain-seq any)
+                                      (reset-seq any)) -> bool
+    (gv2/verify-coord-recycle-matrix-p k n vc-mat stream-ids expected-sid wait-state retired-p gen-before gen-after
+                                       live-handles active-syncs drain-seq reset-seq))
+
+  ;; Re-exports T5 authenticated cache-record key/route/kind/payload check from ml.gpu_verify_v2.
+  (def cache-record-auth-valid-p ((rec-key any) (req-key any) (rec-route any) (req-route any)
+                                  (rec-kind any) (req-kind any) (payload-nonempty bool)) -> bool
+    (gv2/cache-record-auth-valid-p rec-key req-key rec-route req-route rec-kind req-kind payload-nonempty)))

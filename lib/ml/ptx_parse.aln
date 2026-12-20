@@ -245,17 +245,20 @@
       ((fx= (byte s i) b) i)
       (t (find-byte s b (fx+ i 1) n))))
 
-  ;; Strips a required trailing semicolon from line s, rejecting missing ';' or trailing ','.
+  ;; Strips a required trailing semicolon from line s, rejecting missing ';', embedded ';', or trailing ','.
   (def- strip-req-semi ((s str)) -> (pair sym any)
     (let ((n (len s)))
       (if (or (fx= n 0) (not (fx= (byte s (fx- n 1)) 59)))
         (err (cat "missing trailing ';': " s))
         (let* ((body (trim-str (sub s 0 (fx- n 1))))
                (bn (len body)))
-          (if (and (fx> bn 0)
-                   (or (fx= (byte body (fx- bn 1)) 44) (fx= (byte body (fx- bn 1)) 59)))
-            (err (cat "unexpected trailing punctuation before ';': " s))
-            (ok body))))))
+          (cond
+            ((and (fx> bn 0)
+                  (or (fx= (byte body (fx- bn 1)) 44) (fx= (byte body (fx- bn 1)) 59)))
+             (err (cat "unexpected trailing punctuation before ';': " s)))
+            ((fx>= (find-byte body 59 0 bn) 0)
+             (err (cat "unexpected ';' inside instruction: " s)))
+            (t (ok body)))))))
 
   ;; Strips an optional trailing comma from a .param line, rejecting trailing ';'.
   (def- strip-opt-comma ((s str)) -> (pair sym any)
@@ -334,7 +337,7 @@
 
   ;; Maps a PTX type token string (e.g. ".f32", ".u64", ".pred") to its symbol.
   (def- parse-ptx-ty ((s str)) -> (pair sym any)
-    (ptx-ty-table s (pred s32 u32 s64 u64 f32 f64 b32 b64 b16 u16 b8 u8)))
+    (ptx-ty-table s (pred s32 u32 s64 u64 f32 f64 b32 b64 b16 u16 s16 f16 b8 u8)))
 
   ;; Maps a PTX special register name string to its sreg symbol, or nil if not an sreg.
   (def- parse-sreg ((s str)) -> any
@@ -494,8 +497,40 @@
                              (err (cat "total shared memory exceeds 49152 bytes: " line))
                              (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))
 
-  ;; Parses header lines (.version, .target, .address_size, .entry, params, .maxntid) up to "{".
-  (def- parse-header-loop ((lines (list str)) (ver str) (tgt str) (ename str) (in-params bool) (params-rev (list PtxParam)) (bdims (list i64))) -> (pair sym any)
+  ;; Parses a module-scope ".extern .shared .align N .b8 <name>[];" declaration line.
+  (def- parse-extern-smem-decl ((line str)) -> (pair sym any)
+    (with-ok (sr (strip-req-semi line))
+      (let* ((clean (cdr sr))
+             (toks (split-ws-loop clean 0 (len clean) nil)))
+        (if (or (not (fx= (length toks) 6))
+                (not (equal (nth 0 toks) ".extern"))
+                (not (equal (nth 1 toks) ".shared"))
+                (not (equal (nth 2 toks) ".align"))
+                (not (equal (nth 4 toks) ".b8")))
+          (err (cat "malformed .extern .shared decl: " line))
+          (with-ok (ar (parse-uint (nth 3 toks)))
+            (let* ((al (cdr ar))
+                   (spec (nth 5 toks))
+                   (sn (len spec)))
+              (cond
+                ((not (or (fx= al 16) (fx= al 128) (fx= al 1024)))
+                 (err (cat "invalid .extern .shared .align (must be 16, 128, or 1024): " line)))
+                ((or (fx<= sn 2) (not (ends-with-p spec "[]")))
+                 (err (cat "malformed .extern .shared array spec: " line)))
+                (t (ok (make-ptxsmem (sub spec 0 (fx- sn 2)) 0 0))))))))))
+
+  ;; Seeds smem-map and smem-rev from module-scope .extern .shared declarations, rejecting duplicates.
+  (def- seed-ext-smems ((exts (list PtxSmem)) (smem-rev (list PtxSmem)) (smem-map any)) -> (pair sym any)
+    (if (null exts)
+      (ok (cons smem-rev smem-map))
+      (let* ((sm (car exts))
+             (nm (ptxsmem-name sm)))
+        (if (has smem-map nm)
+          (err (cat "duplicate .extern .shared name: " nm))
+          (seed-ext-smems (cdr exts) (cons sm smem-rev) (put smem-map nm 0))))))
+
+  ;; Parses header lines (.version, .target, .address_size, .extern .shared, .entry, params, .maxntid) up to "{".
+  (def- parse-header-loop ((lines (list str)) (ver str) (tgt str) (ename str) (in-params bool) (params-rev (list PtxParam)) (bdims (list i64)) (exts-rev (list PtxSmem))) -> (pair sym any)
     (if (null lines)
       (err "unexpected EOF before kernel body '{'")
       (let ((line (car lines))
@@ -507,22 +542,27 @@
              ((fx= (len tgt) 0) (err "missing .target directive"))
              ((fx= (len ename) 0) (err "missing .entry directive"))
              (in-params (err "unclosed parameter list ')' before '{'"))
-             (t (ok (list ver tgt ename (reverse params-rev) bdims rest)))))
+             (t (ok (list ver tgt ename (reverse params-rev) bdims (reverse exts-rev) rest)))))
           ((starts-with-p line ".version ")
            (if in-params
              (err "unexpected .version inside parameter list")
-             (parse-header-loop rest (trim-str (sub line 9 (len line))) tgt ename in-params params-rev bdims)))
+             (parse-header-loop rest (trim-str (sub line 9 (len line))) tgt ename in-params params-rev bdims exts-rev)))
           ((starts-with-p line ".target ")
            (if in-params
              (err "unexpected .target inside parameter list")
-             (parse-header-loop rest ver (trim-str (sub line 8 (len line))) ename in-params params-rev bdims)))
+             (parse-header-loop rest ver (trim-str (sub line 8 (len line))) ename in-params params-rev bdims exts-rev)))
           ((starts-with-p line ".address_size ")
            (let ((sz (trim-str (sub line 14 (len line)))))
              (cond
                (in-params (err "unexpected .address_size inside parameter list"))
                ((not (equal sz "64"))
                 (err (cat "unsupported .address_size (expected 64): " sz)))
-               (t (parse-header-loop rest ver tgt ename in-params params-rev bdims)))))
+               (t (parse-header-loop rest ver tgt ename in-params params-rev bdims exts-rev)))))
+          ((starts-with-p line ".extern ")
+           (if in-params
+             (err "unexpected .extern inside parameter list")
+             (with-ok (er (parse-extern-smem-decl line))
+               (parse-header-loop rest ver tgt ename in-params params-rev bdims (cons (cdr er) exts-rev)))))
           ((or (starts-with-p line ".visible .entry ") (starts-with-p line ".entry "))
            (if (or in-params (fx> (len ename) 0))
              (err (cat "unexpected .entry directive: " line))
@@ -537,25 +577,25 @@
                   (if (or (not (fx= rp (fx- an 1)))
                           (fx> (len (trim-str (sub after (fx+ lp 1) rp))) 0))
                     (err (cat "malformed .entry parameter list: " line))
-                    (parse-header-loop rest ver tgt (trim-str (sub after 0 lp)) nil params-rev bdims)))
+                    (parse-header-loop rest ver tgt (trim-str (sub after 0 lp)) nil params-rev bdims exts-rev)))
                  ((not (fx= lp (fx- an 1)))
                   (err (cat "unexpected tokens after '(' in .entry: " line)))
                  (t
-                  (parse-header-loop rest ver tgt (trim-str (sub after 0 lp)) t params-rev bdims))))))
+                  (parse-header-loop rest ver tgt (trim-str (sub after 0 lp)) t params-rev bdims exts-rev))))))
           ((equal line ")")
            (if (not in-params)
              (err "unexpected ')' outside parameter list")
-             (parse-header-loop rest ver tgt ename nil params-rev bdims)))
+             (parse-header-loop rest ver tgt ename nil params-rev bdims exts-rev)))
           ((starts-with-p line ".param ")
            (if (not in-params)
              (err (cat ".param outside parameter list: " line))
              (with-ok (pr (parse-param-line line))
-               (parse-header-loop rest ver tgt ename in-params (cons (cdr pr) params-rev) bdims))))
-          ((starts-with-p line ".maxntid ")
+               (parse-header-loop rest ver tgt ename in-params (cons (cdr pr) params-rev) bdims exts-rev))))
+          ((or (starts-with-p line ".maxntid ") (starts-with-p line ".reqntid "))
            (if in-params
-             (err "unexpected .maxntid inside parameter list")
+             (err "unexpected .maxntid/.reqntid inside parameter list")
              (with-ok (mr (parse-maxntid line))
-               (parse-header-loop rest ver tgt ename in-params params-rev (cdr mr)))))
+               (parse-header-loop rest ver tgt ename in-params params-rev (cdr mr) exts-rev))))
           (t (err (cat "unexpected header line: " line)))))))
 
   ;; Pass 1 over body lines: parses .shared/.reg decls, maps labels to PC, and collects raw inst lines.
@@ -664,6 +704,39 @@
       (with-ok (r (parse-operand (car ops) rmap smem-map lmap pmap allow-label))
         (parse-operands-loop (cdr ops) rmap smem-map lmap pmap allow-label (cons (cdr r) acc)))))
 
+  ;; Returns t iff string s equals any element of xs.
+  (def- str-mem-p ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-mem-p s (cdr xs)))))
+
+  ;; Minimum required operand count for a PTX opcode string (rejects operandless ld/st/mov/add/bra/etc.).
+  (def- ptx-min-operands ((op str)) -> i64
+    (let* ((dot (find-byte op 46 0 (len op)))
+           (root (if (fx< dot 0) op (sub op 0 dot))))
+      (cond
+        ((str-mem-p root '("ret" "exit" "trap" "fence" "membar")) 0)
+        ((and (fx< dot 0) (not (equal root "bra"))) 1)
+        ((equal root "cp")
+         (cond ((or (equal op "cp.async.commit_group") (equal op "cp.async.wait_all")) 0)
+               ((equal op "cp.async.wait_group") 1)
+               (t 3)))
+        ((equal root "wgmma")
+         (cond ((or (starts-with-p op "wgmma.fence.") (starts-with-p op "wgmma.commit_group.")) 0)
+               ((starts-with-p op "wgmma.wait_group.") 1)
+               (t 3)))
+        ((equal root "barrier") (if (starts-with-p op "barrier.cluster.") 0 1))
+        ((str-mem-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
+        ((str-mem-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
+                           "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos"
+                           "tanh" "popc" "clz" "brev" "testp" "mapa"))
+         2)
+        ((str-mem-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
+                           "copysign" "setp" "set" "atom" "vote" "redux"))
+         3)
+        ((str-mem-p root '("mad" "fma" "selp" "prmt" "bfe" "lop3" "mma")) 4)
+        ((equal root "shfl") (if (starts-with-p op "shfl.sync.") 5 4))
+        ((equal root "bfi") 5)
+        (t 1))))
+
   ;; Parses one raw PTX instruction line into a PtxInst.
   (def- parse-one-inst ((line str) (rmap any) (smem-map any) (lmap any) (pmap any)) -> (pair sym any)
     (with-ok (sr (strip-req-semi line))
@@ -694,9 +767,11 @@
               (cond
                 ((fx= (len op) 0) (err (cat "missing opcode in instruction: " line)))
                 ((not (ok-p arg-res)) arg-res)
+                ((fx< (length (cdr arg-res)) (ptx-min-operands op))
+                 (err (cat "too few operands for instruction: " line)))
                 (t
                  (with-ok (ar (parse-operands-loop (cdr arg-res) rmap smem-map lmap pmap
-                                                   (equal op "bra") nil))
+                                                   (or (equal op "bra") (equal op "bra.uni")) nil))
                    (ok (make-ptxinst pslot pneg op (cdr ar))))))))))))
 
   ;; Pass 2 over raw instruction lines: parses every instruction into a list of PtxInst.
@@ -732,14 +807,15 @@
     (let ((lines (split-lines-loop ptx-str 0 0 (len ptx-str) nil)))
       (if (null lines)
         (err "empty PTX source")
-        (with-ok-fields (hr (parse-header-loop lines "" "" "" nil nil (list 0 0 0)))
-                        (ver tgt ename params bdims body-lines)
+        (with-ok-fields (hr (parse-header-loop lines "" "" "" nil nil (list 0 0 0) nil))
+                        (ver tgt ename params bdims exts body-lines)
           (with-ok (pmap-res (build-pmap params (make-map)))
-            (with-ok-fields (p1 (body-pass1-loop body-lines nil (make-map) 0 0 (make-map) nil (make-map) 0 nil))
-                            (smems smem-map smem-tot nregs rmap rtys lmap raw-insts)
-              (with-ok (ir (parse-insts-loop raw-insts rmap smem-map lmap (cdr pmap-res) nil))
-                (ok (make-ptxprog ver tgt ename params
-                                  (nth 0 bdims) (nth 1 bdims) (nth 2 bdims)
-                                  smems smem-tot nregs
-                                  (list-to-vec rtys)
-                                  (list-to-vec (cdr ir))))))))))))
+            (with-ok (sr (seed-ext-smems exts nil (make-map)))
+              (with-ok-fields (p1 (body-pass1-loop body-lines (car (cdr sr)) (cdr (cdr sr)) 0 0 (make-map) nil (make-map) 0 nil))
+                              (smems smem-map smem-tot nregs rmap rtys lmap raw-insts)
+                (with-ok (ir (parse-insts-loop raw-insts rmap smem-map lmap (cdr pmap-res) nil))
+                  (ok (make-ptxprog ver tgt ename params
+                                    (nth 0 bdims) (nth 1 bdims) (nth 2 bdims)
+                                    smems smem-tot nregs
+                                    (list-to-vec rtys)
+                                    (list-to-vec (cdr ir)))))))))))))
