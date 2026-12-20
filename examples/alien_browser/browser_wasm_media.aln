@@ -110,6 +110,43 @@
                          ",\"html\":" (json/quote-str (pdf-page-to-html pg dk)) "}")
                     out-buf out-cap))))))
 
+;; Format non-negative audio duration in milliseconds as "M:SS" (rounded to nearest second).
+(def- fmt-audio-dur ((ms i64)) -> str
+  (let* ((ms1 (clampi ms 0 100000000000))
+         (s (if (fx<= ms1 0) 0 (fx/ (fx+ ms1 500) 1000)))
+         (m (fx/ s 60))
+         (rem (fxmod s 60)))
+    (cat (str m) ":" (if (fx< rem 10) "0" "") (str rem))))
+
+;; Format peak_dbfs JSON value (stripping trailing ".0" to match JS Number display) for audio HUD.
+(def- fmt-peak-dbfs ((obj any)) -> str
+  (let ((v (if (mapp obj) (get-or obj "peak_dbfs" nil) nil)))
+    (cond
+      ((fixnump v) (str v))
+      ((f64p v)
+       (let* ((s (str v))
+              (n (len s)))
+         (if (and (fx>= n 3) (fx= (byte s (fx- n 2)) 46) (fx= (byte s (fx- n 1)) 48))
+           (sub s 0 (fx- n 2))
+           s)))
+      ((stringp v) v)
+      (t "0"))))
+
+;; Return UTF-8 middle dot (U+00B7) keeping .aln source pure ASCII.
+(def- sh-utf8-dot () -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
+
+;; Append additive dur_text and spec_text HUD fields to a validated audio JSON object.
+(def- enrich-audio-json ((j str) (obj any) (sr i64) (ch i64)) -> str
+  (let ((n (len j)))
+    (if (and (fx> n 1) (fx= (byte j (fx- n 1)) 125))
+      (let* ((dur (fmt-audio-dur (json-int-or obj "duration_ms" 0)))
+             (dot (sh-utf8-dot))
+             (spec (cat (str sr) " Hz " dot " " (str ch) "ch " dot " " (fmt-peak-dbfs obj) " dBFS")))
+        (cat (sub j 0 (fx- n 1)) ",\"dur_text\":" (json/quote-str dur)
+             ",\"spec_text\":" (json/quote-str spec) "}"))
+      j)))
+
 ;; Decode untrusted WAV or FLAC bytes under strict V10 + V15 AudioRtLimits (<= 3,840,000 frames / 15,360,000 B stereo i16).
 ;; Reads real `"rate"` field (fail-closed to 0 when missing so invalid rates NEVER pass!).
 (def browser-media-decode-audio-json ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -127,7 +164,7 @@
                   (fr (json-int-or obj "frames" 0)))
              (match (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t)
                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
-               ((res/Ok _) (write-out j out-buf out-cap))))
+               ((res/Ok _) (write-out (enrich-audio-json j obj sr ch) out-buf out-cap))))
            (write-out j out-buf out-cap)))))))
 
 ;; Decode and V15-validate WAV/FLAC bytes into (cons channels s16le-pcm-bytes), failing closed on any header or buffer violation.
@@ -465,10 +502,13 @@
                          "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
                          ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
                          "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
-                         (str wc) " words | " (str (ws/imax 1 mins)) " min read</p>" body "</article></body></html>")))
+                         (str wc) " words | " (str (ws/imax 1 mins)) " min read</p>" body "</article></body></html>"))
+              (dot (sh-utf8-dot))
+              (hud (cat "Reader Mode " dot " " (str wc) " words"
+                        (if (fx> mins 0) (cat " " dot " ~" (str mins) " min read") ""))))
          (write-out (cat "{\"ok\":true,\"title\":\"" (wmc/web-json-escape rt)
                          "\",\"word_count\":" (str wc) ",\"est_read_sec\":" (str sec)
-                         ",\"est_read_min\":" (str mins)
+                         ",\"est_read_min\":" (str mins) ",\"hud_text\":" (json/quote-str hud)
                          ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
                          ",\"para_count\":" (str (rdr/readersummary-para-count rs))
                          ",\"aml\":\"" (wmc/web-json-escape aml)
