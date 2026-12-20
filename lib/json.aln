@@ -1364,14 +1364,14 @@
                    (pn (len pref))
                    ((o1 !strbuf)
                     (case pn
-                      (6 (strbuf-push-u16! (strbuf-push-u32! out (bytes-u32-at pref 0)) (bytes-u16-at pref 4)))
                       (7 (strbuf-push-u56! out (bytes-u56-at pref 0)))
                       (8 (strbuf-push-u64! out (bytes-u64-at pref 0)))
-                      (else (strbuf-push-str! out pref))))
+                      (else (write-pref-long! out pref pn))))
                    ((o2 !strbuf)
                     (cond
                       ((stringp val) (write-quoted val o1))
                       ((fixnump val) (strbuf-push-i64! o1 val))
+                      ((f64p val) (scan/strbuf-push-json-f64! val o1))
                       ((eq val 'json-true) (strbuf-push-u32! o1 1702195828))
                       ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! o1 1936482662) 101))
                       ((eq val 'json-null) (strbuf-push-u32! o1 1819047278))
@@ -1609,7 +1609,7 @@
         ((or (eq val 'json-null) (null val)) (strbuf-push-u32! out 1819047278))
         ((or (eq val 'json-true) (eq val t)) (strbuf-push-u32! out 1702195828))
         ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
-        ((f64p val) (if (f64-finite-p val) (strbuf-push-str! out (f64->str val)) (strbuf-push-u32! out 1819047278)))
+        ((f64p val) (scan/strbuf-push-json-f64! val out))
         (t (write-quoted (if (symbolp val) (str val) (format-sexp val)) out)))))
 
   ;; Zero-allocation saturated (<= 65537) serialized byte estimate for top-level strbuf pre-sizing.
@@ -1960,4 +1960,13 @@
             ((fx= code 1) (error "json/stringify: nesting depth exceeds 128"))
             ((fx= code 2) (error "json/stringify: integer exceeds 4300 digits"))
             (t (error "String length limit exceeded (limit 67108864 bytes)\n"))))
-        o1))))
+        o1)))
+
+  ;; Word-sized prefix emitter for shaped keys of length 6, 9, 10, 12, or general fallback (inlined by -O2).
+  (def- write-pref-long! ((out !strbuf) (pref str) (pn i64)) -> !strbuf
+    (case pn
+      (6 (strbuf-push-u16! (strbuf-push-u32! out (bytes-u32-at pref 0)) (bytes-u16-at pref 4)))
+      (9 (strbuf-push-byte! (strbuf-push-u64! out (bytes-u64-at pref 0)) (byte pref 8)))
+      (10 (strbuf-push-u16! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u16-at pref 8)))
+      (12 (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)))
+      (else (strbuf-push-str! out pref)))))
