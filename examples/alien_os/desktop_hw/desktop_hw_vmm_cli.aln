@@ -1,0 +1,346 @@
+;;; Pure-Alien CLI argument parser and ELF64 kernel validator/loader for desktop_hw_vmm.
+
+(module desktop_hw_vmm_cli
+  (export ParseSt make-ParseSt ParseSt-ok ParseSt-kern ParseSt-flags ParseSt-scr
+          ctx-new vmm-open-kvm vmm-ram-ptr vmm-is-ptr vmm-gpu-ptr
+          vmm-start vmm-step vmm-run-noninteractive vmm-finish-and-free
+          read-reg-file-nofollow parse-vmm-args load-elf64-into-ram print-usage)
+
+  (extern-c c-ctx-new "dhw_ctx_new" () -> c-ptr)
+  (extern-c c-opts-str "dhw_opts_set_str" ((ctx c-ptr) (field i32) (s c-str)) -> i32)
+  (extern-c c-opts-u32 "dhw_opts_set_u32" ((ctx c-ptr) (field i32) (v u32)) -> void)
+  (extern-c c-opts-ev "dhw_opts_add_event"
+    ((ctx c-ptr) (ty u32) (code u32) (val u32) (ms u32)) -> i32)
+  (extern-c c-open-kvm "dhw_vmm_open_kvm" ((ctx c-ptr)) -> i32)
+  (extern-c c-ram-ptr "dhw_vmm_ram_ptr" ((ctx c-ptr)) -> c-ptr)
+  (extern-c c-is-ptr "dhw_vmm_is_ptr" ((ctx c-ptr)) -> c-ptr)
+  (extern-c c-gpu-ptr "dhw_vmm_gpu_ptr" ((ctx c-ptr)) -> c-ptr)
+  (extern-c c-vmm-start "dhw_vmm_start" ((ctx c-ptr) (entry u64)) -> i32)
+  (extern-c c-vmm-step "dhw_vmm_step" ((ctx c-ptr)) -> i32)
+  (extern-c c-vmm-run-ni "dhw_vmm_run_noninteractive" ((ctx c-ptr)) -> i32)
+  (extern-c c-vmm-finish "dhw_vmm_finish_and_free" ((ctx c-ptr) (rc i32)) -> i32)
+  (extern-c c-read-reg "dhw_read_reg_file_nofollow" ((path c-str) (buf c-ptr) (max-sz u64)) -> i64)
+  (extern-c c-last-io-err "dhw_last_io_err" () -> c-ptr)
+
+  ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint 128=kern).
+  (struct ParseSt (ok bool) (kern str) (flags i64) (scr str))
+
+  ;; Allocate a fresh C VMM context with default option values.
+  (def ctx-new () -> int !ffi (c-ctx-new))
+  ;; Open /dev/kvm, create VM + IRQCHIP, and map guest RAM (returns 0, 77, or 1).
+  (def vmm-open-kvm ((ctx int)) -> i64 !ffi (c-open-kvm ctx))
+  ;; Return guest RAM base pointer.
+  (def vmm-ram-ptr ((ctx int)) -> int !ffi (c-ram-ptr ctx))
+  ;; Return InteractiveState pointer.
+  (def vmm-is-ptr ((ctx int)) -> int !ffi (c-is-ptr ctx))
+  ;; Return GpuState pointer.
+  (def vmm-gpu-ptr ((ctx int)) -> int !ffi (c-gpu-ptr ctx))
+  ;; Finalize BootInfo, vCPU long mode, devices, and interactive signal/timer setup.
+  (def vmm-start ((ctx int) (entry int)) -> i64 !ffi (c-vmm-start ctx entry))
+  ;; Run one KVM_RUN iteration (0=continue, 1=shutdown_ok, -1=error).
+  (def vmm-step ((ctx int)) -> i64 !ffi (c-vmm-step ctx))
+  ;; Run non-interactive KVM loop to completion (returns 0 or 1).
+  (def vmm-run-noninteractive ((ctx int)) -> i64 !ffi (c-vmm-run-ni ctx))
+  ;; Clean up devices, save requested PPMs on rc==0, free ctx, and return final exit code.
+  (def vmm-finish-and-free ((ctx int) (rc i64)) -> i64 !ffi (c-vmm-finish ctx rc))
+  ;; Read a regular file with O_NOFOLLOW up to max-sz bytes, returning length or -1.
+  (def read-reg-file-nofollow ((path str) (buf int) (max-sz i64)) -> int !ffi
+    (c-read-reg path buf max-sz))
+
+  ;; Print CLI usage line to stderr matching desktop_hw_vmm.c.
+  (def print-usage () -> bool !io
+    (print-err
+      (cat "Usage: desktop_hw_vmm --kernel ELF [--scenario a|b|c|d|e|f|g|h] "
+           "[--blk-image FILE] [--blk-op write|verify|rollback-bump] [--floor-file FILE] "
+           "[--tpm-nv FILE] [--tpm-anchor FILE] [--require-tpm-nv] [--tpm-nv-init] "
+           "[--sealed-wctr N] [--scanout-ppm|--scanout-out FILE] [--lock-ppm FILE] "
+           "[--unlock-ppm FILE] [--input-event T:C:V:MS] [--ptr-move X:Y:MS] "
+           "[--ptr-btn B:D:A:MS] [--passphrase-attempt STR:MS] [--quiet-ms MS]"))
+    t)
+
+  ;; Parse exact unsigned decimal 32-bit integer in s[lo..hi); returns -1 on error.
+  (def- parse-u32-span ((s str) (i i64) (hi i64) (acc i64) (any bool)) -> i64
+    (if (fx>= i hi)
+      (if any acc -1)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nv 4294967295) -1 (parse-u32-span s (fx+ i 1) hi nv t)))
+          -1))))
+
+  ;; Parse exact signed decimal 32-bit integer in s[lo..hi); returns (cons ok val).
+  (def- parse-i32-span ((s str) (lo i64) (hi i64)) -> (pair bool i64)
+    (if (fx>= lo hi)
+      (cons nil 0)
+      (let* ((neg (fx= (byte s lo) 45))
+             (start (if neg (fx+ lo 1) lo))
+             (mag (parse-u32-span s start hi 0 nil)))
+        (cond
+          ((fx< mag 0) (cons nil 0))
+          (neg (if (fx> mag 2147483648) (cons nil 0) (cons t (fx- 0 mag))))
+          ((fx> mag 2147483647) (cons nil 0))
+          (t (cons t mag))))))
+
+  ;; Convert signed 32-bit i64 into its unsigned 32-bit bit pattern.
+  (def- i32->u32 ((v i64)) -> i64 (fxand v 4294967295))
+
+  ;; Find index of byte ch in s starting at idx, or -1 if absent.
+  (def- find-byte ((s str) (ch i64) (idx i64)) -> i64
+    (cond
+      ((fx>= idx (len s)) -1)
+      ((fx= (byte s idx) ch) idx)
+      (t (find-byte s ch (fx+ idx 1)))))
+
+  ;; Find last index of byte ch in s scanning backwards from idx, or -1 if absent.
+  (def- rfind-byte ((s str) (ch i64) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (byte s idx) ch) idx)
+      (t (rfind-byte s ch (fx- idx 1)))))
+
+  ;; Parse --input-event T:C:V:MS and append to ctx events.
+  (def- parse-input-event ((ctx int) (arg str)) -> bool !ffi
+    (let* ((c1 (find-byte arg 58 0))
+           (c2 (if (fx< c1 0) -1 (find-byte arg 58 (fx+ c1 1))))
+           (c3 (if (fx< c2 0) -1 (find-byte arg 58 (fx+ c2 1)))))
+      (if (or (fx< c1 0) (fx< c2 0) (fx< c3 0)) nil
+        (let ((t0 (parse-u32-span arg 0 c1 0 nil))
+              (c0 (parse-u32-span arg (fx+ c1 1) c2 0 nil))
+              (v0 (parse-u32-span arg (fx+ c2 1) c3 0 nil))
+              (ms (parse-u32-span arg (fx+ c3 1) (len arg) 0 nil)))
+          (if (or (fx< t0 0) (fx< c0 0) (fx< v0 0) (fx< ms 0)) nil
+            (fx= (c-opts-ev ctx t0 c0 v0 ms) 0))))))
+
+  ;; Parse --ptr-move X:Y:MS and append DHW_INP_PTR_MOVE event.
+  (def- parse-ptr-move ((ctx int) (arg str)) -> bool !ffi
+    (let* ((c1 (find-byte arg 58 0))
+           (c2 (if (fx< c1 0) -1 (find-byte arg 58 (fx+ c1 1)))))
+      (if (or (fx< c1 0) (fx< c2 0)) nil
+        (let ((px (parse-i32-span arg 0 c1))
+              (py (parse-i32-span arg (fx+ c1 1) c2))
+              (ms (parse-u32-span arg (fx+ c2 1) (len arg) 0 nil)))
+          (if (or (not (car px)) (not (car py)) (fx< ms 0)) nil
+            (fx= (c-opts-ev ctx 3 (i32->u32 (cdr px)) (i32->u32 (cdr py)) ms) 0))))))
+
+  ;; Parse --ptr-btn B:D:A:MS and append DHW_INP_PTR_BTN event.
+  (def- parse-ptr-btn ((ctx int) (arg str)) -> bool !ffi
+    (let* ((c1 (find-byte arg 58 0))
+           (c2 (if (fx< c1 0) -1 (find-byte arg 58 (fx+ c1 1))))
+           (c3 (if (fx< c2 0) -1 (find-byte arg 58 (fx+ c2 1)))))
+      (if (or (fx< c1 0) (fx< c2 0) (fx< c3 0)) nil
+        (let ((btn (parse-u32-span arg 0 c1 0 nil))
+              (dn (parse-u32-span arg (fx+ c1 1) c2 0 nil))
+              (au (parse-u32-span arg (fx+ c2 1) c3 0 nil))
+              (ms (parse-u32-span arg (fx+ c3 1) (len arg) 0 nil)))
+          (if (or (fx< btn 0) (fx> btn 255) (fx< dn 0) (fx> dn 1) (fx< au 0) (fx> au 1) (fx< ms 0)) nil
+            (fx= (c-opts-ev ctx 4 (fxor btn (if (fx= au 1) 256 0)) dn ms) 0))))))
+
+  ;; Enqueue each character of arg[0..sep) as DHW_EV_CHAR followed by Enter at ms+10.
+  (def- add-pass-chars ((ctx int) (arg str) (i i64) (sep i64) (ms i64)) -> bool !ffi
+    (cond
+      ((fx>= i sep) (fx= (c-opts-ev ctx 1 28 1 (fx+ ms 10)) 0))
+      ((not (fx= (c-opts-ev ctx 2 (byte arg i) 1 ms) 0)) nil)
+      (t (add-pass-chars ctx arg (fx+ i 1) sep ms))))
+
+  ;; Parse --passphrase-attempt STR:MS and append char + enter events.
+  (def- parse-passphrase ((ctx int) (arg str)) -> bool !ffi
+    (let ((sep (rfind-byte arg 58 (fx- (len arg) 1))))
+      (if (fx<= sep 0) nil
+        (let ((ms (parse-u32-span arg (fx+ sep 1) (len arg) 0 nil)))
+          (if (or (fx< ms 0) (fx> ms 4294967285)) nil
+            (add-pass-chars ctx arg 0 sep ms))))))
+
+  ;; Map scenario name a..i to DHW_SCEN_A..I (1..9), or 0 if invalid.
+  (def- scenario-code ((s str)) -> i64
+    (cond
+      ((equal s "a") 1) ((equal s "b") 2) ((equal s "c") 3)
+      ((equal s "d") 4) ((equal s "e") 5) ((equal s "f") 6)
+      ((equal s "g") 7) ((equal s "h") 8) ((equal s "i") 9)
+      (t 0)))
+
+  ;; Map --blk-op string to DHW_BLK_OP_* (1..3), or 0 if invalid.
+  (def- blk-op-code ((s str)) -> i64
+    (cond
+      ((equal s "write") 1) ((equal s "verify") 2) ((equal s "rollback-bump") 3) (t 0)))
+
+  ;; Apply one CLI flag+value pair to ctx and ParseSt.
+  (def- parse-flag-val ((ctx int) (fl str) (v str) (st ParseSt)) -> ParseSt !ffi
+    (let ((kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st)))
+      (cond
+        ((equal fl "--kernel") (make-ParseSt (fx= (c-opts-str ctx 0 v) 0) v (fxor fm 128) scr))
+        ((equal fl "--kvm-dev") (make-ParseSt (fx= (c-opts-str ctx 1 v) 0) kern fm scr))
+        ((equal fl "--floor-file") (make-ParseSt (fx= (c-opts-str ctx 2 v) 0) kern (fxor fm 1) scr))
+        ((equal fl "--tpm-nv") (make-ParseSt (fx= (c-opts-str ctx 3 v) 0) kern (fxor fm 2) scr))
+        ((equal fl "--tpm-anchor") (make-ParseSt (fx= (c-opts-str ctx 4 v) 0) kern (fxor fm 4) scr))
+        ((equal fl "--blk-image") (make-ParseSt (fx= (c-opts-str ctx 5 v) 0) kern fm scr))
+        ((or (equal fl "--scanout-ppm") (equal fl "--scanout-out"))
+         (make-ParseSt (fx= (c-opts-str ctx 6 v) 0) kern fm scr))
+        ((equal fl "--lock-ppm") (make-ParseSt (fx= (c-opts-str ctx 7 v) 0) kern fm scr))
+        ((equal fl "--unlock-ppm") (make-ParseSt (fx= (c-opts-str ctx 8 v) 0) kern fm scr))
+        ((equal fl "--interactive-sock") (make-ParseSt (fx= (c-opts-str ctx 9 v) 0) kern (fxor fm 64) scr))
+        ((equal fl "--snap-dir") (make-ParseSt (fx= (c-opts-str ctx 10 v) 0) kern fm scr))
+        ((equal fl "--input-script") (make-ParseSt (fx= (c-opts-str ctx 11 v) 0) kern (fxor fm 64) v))
+        ((equal fl "--ptr-auth")
+         (let ((pa (parse-u32-span v 0 (len v) 0 nil)))
+           (if (or (fx< pa 0) (fx> pa 1)) (make-ParseSt nil kern fm scr)
+             (progn (c-opts-u32 ctx 9 pa) st))))
+        ((equal fl "--blk-op")
+         (let ((op (blk-op-code v)))
+           (if (fx= op 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 3 op) st))))
+        ((equal fl "--sealed-wctr")
+         (let ((w (parse-u32-span v 0 (len v) 0 nil)))
+           (if (fx< w 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 2 w) st))))
+        ((equal fl "--scenario")
+         (let ((sc (scenario-code v)))
+           (if (fx= sc 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 0 sc) st))))
+        ((equal fl "--quiet-ms")
+         (let ((q (parse-u32-span v 0 (len v) 0 nil)))
+           (if (fx< q 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 1 q) st))))
+        ((equal fl "--timeout")
+         (let ((ts (parse-u32-span v 0 (len v) 0 nil)))
+           (if (or (fx<= ts 0) (fx> ts 120)) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 5 ts) st))))
+        ((equal fl "--input-event") (make-ParseSt (parse-input-event ctx v) kern fm scr))
+        ((equal fl "--ptr-move") (make-ParseSt (parse-ptr-move ctx v) kern fm scr))
+        ((equal fl "--ptr-btn") (make-ParseSt (parse-ptr-btn ctx v) kern fm scr))
+        ((equal fl "--passphrase-attempt") (make-ParseSt (parse-passphrase ctx v) kern fm scr))
+        (t (make-ParseSt nil kern fm scr)))))
+
+  ;; Walk argv populating ctx and tracking cross-flag presence bitmask.
+  (def- parse-argv-loop ((ctx int) (args (list str)) (st ParseSt)) -> ParseSt !ffi
+    (if (null args) st
+      (let ((fl (car args)) (rest (cdr args))
+            (kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st)))
+        (cond
+          ((equal fl "--require-floor")
+           (c-opts-u32 ctx 6 1)
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 8) scr)))
+          ((equal fl "--require-tpm-nv")
+           (c-opts-u32 ctx 7 1)
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 16) scr)))
+          ((equal fl "--tpm-nv-init")
+           (c-opts-u32 ctx 8 1)
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 32) scr)))
+          ((equal fl "--spin-on-sak")
+           (c-opts-u32 ctx 4 1)
+           (parse-argv-loop ctx rest st))
+          ((equal fl "--test-eintr-before-entry")
+           (c-opts-u32 ctx 10 1)
+           (parse-argv-loop ctx rest st))
+          ((null rest) (make-ParseSt nil kern fm scr))
+          (t
+           (let ((res (parse-flag-val ctx fl (car rest) st)))
+             (if (not (ParseSt-ok res)) res
+               (parse-argv-loop ctx (cdr rest) res))))))))
+
+  ;; Parse CLI args into ctx and validate required cross-flag invariants.
+  (def parse-vmm-args ((ctx int) (args (list str))) -> ParseSt !ffi
+    (let* ((res (parse-argv-loop ctx args (make-ParseSt t "" 0 "")))
+           (fm (ParseSt-flags res))
+           (flr (not (fx= (fxand fm 1) 0)))
+           (tnv (not (fx= (fxand fm 2) 0)))
+           (tanc (not (fx= (fxand fm 4) 0)))
+           (rflr (not (fx= (fxand fm 8) 0)))
+           (rtpm (not (fx= (fxand fm 16) 0)))
+           (tini (not (fx= (fxand fm 32) 0)))
+           (has-kern (not (fx= (fxand fm 128) 0)))
+           (valid (and (ParseSt-ok res)
+                       has-kern
+                       (or (not rflr) flr)
+                       (or (not rtpm) tnv)
+                       (or (not tini) tnv)
+                       (or (not tanc) tnv))))
+      (make-ParseSt valid (ParseSt-kern res) fm (ParseSt-scr res))))
+
+  ;; Read little-endian u32 at foreign buffer ptr + off.
+  (def- rd32 ((p int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u16 p off) (fxshl (ffi-read-u16 p (fx+ off 2)) 16)))
+
+  ;; Check whether [gpa, end-gpa) overlaps any previously loaded segment in segs.
+  (def- seg-overlaps? ((gpa int) (end-gpa int) (segs (list (pair int int)))) -> bool
+    (if (null segs) nil
+      (let ((s (car segs)))
+        (if (and (< gpa (cdr s)) (> end-gpa (car s))) t
+          (seg-overlaps? gpa end-gpa (cdr segs))))))
+
+  ;; Validate and load all PT_LOAD segments from ELF64 buffer img[0..fsz) into ram.
+  (def- load-phdrs ((img int) (fsz i64) (ram int) (phoff i64) (i i64) (phnum i64)
+                    (entry int) (segs (list (pair int int))) (seg-cnt i64)
+                    (entry-exec bool)) -> (pair bool bool) (!io !ffi)
+    (if (fx>= i phnum)
+      (cons t entry-exec)
+      (let* ((po (fx+ phoff (fx* i 56)))
+             (ptype (rd32 img po))
+             (pflags (rd32 img (fx+ po 4)))
+             (poff (ffi-read-u64 img (fx+ po 8)))
+             (pvaddr (ffi-read-u64 img (fx+ po 16)))
+             (ppaddr (ffi-read-u64 img (fx+ po 24)))
+             (pfilesz (ffi-read-u64 img (fx+ po 32)))
+             (pmemsz (ffi-read-u64 img (fx+ po 40))))
+        (cond
+          ((or (not (fx= ptype 1)) (= pmemsz 0))
+           (load-phdrs img fsz ram phoff (fx+ i 1) phnum entry segs seg-cnt entry-exec))
+          ((fx>= seg-cnt 32) (cons nil nil))
+          ((or (> pfilesz pmemsz) (> poff fsz) (> pfilesz (- fsz poff)))
+           (progn (print-err (cat "desktop_hw_vmm: corrupt PT_LOAD segment " (str i))) (cons nil nil)))
+          (t
+           (let ((gpa (if (not (= ppaddr 0)) ppaddr pvaddr)))
+             (cond
+               ((or (< gpa 1048576) (>= gpa 5242880) (> pmemsz (- 5242880 gpa)))
+                (progn (print-err "desktop_hw_vmm: PT_LOAD outside kernel aperture") (cons nil nil)))
+               ((seg-overlaps? gpa (+ gpa pmemsz) segs) (cons nil nil))
+               (t
+                (let* ((end-gpa (+ gpa pmemsz))
+                       (in-ex (or entry-exec
+                                  (and (not (fx= (fxand pflags 1) 0))
+                                       (>= entry gpa) (< entry end-gpa)))))
+                  (ffi-memset (ffi-ptr-add ram gpa) 0 pmemsz)
+                  (if (> pfilesz 0)
+                    (ffi-memcpy (ffi-ptr-add ram gpa) (ffi-ptr-add img poff) pfilesz)
+                    nil)
+                  (load-phdrs img fsz ram phoff (fx+ i 1) phnum entry
+                    (cons (cons gpa end-gpa) segs) (fx+ seg-cnt 1) in-ex))))))))))
+
+  ;; Read kernel ELF64 via O_NOFOLLOW, validate all bounds/overlaps/PF_X, load into ram; returns entry or -1.
+  (def load-elf64-into-ram ((path str) (ram int)) -> int (!io !ffi)
+    (let* ((max-sz 8388608)
+           (img (ffi-alloc-buf max-sz))
+           (fsz (c-read-reg path img max-sz)))
+      (if (or (< fsz 64) (> fsz max-sz))
+        (let ((err-msg (if (= fsz -2)
+                         (let* ((ep (c-last-io-err))
+                                (es (if (= ep 0) nil (ffi-read-cstr ep 256))))
+                           (cat "desktop_hw_vmm: cannot open kernel " path ": "
+                                (if (stringp es) es "error")))
+                         (cat "desktop_hw_vmm: invalid kernel file " path))))
+          (ffi-free-buf img max-sz)
+          (print-err err-msg)
+          -1)
+        (let* ((m0 (ffi-read-u8 img 0)) (m1 (ffi-read-u8 img 1))
+               (m2 (ffi-read-u8 img 2)) (m3 (ffi-read-u8 img 3))
+               (eclass (ffi-read-u8 img 4)) (edata (ffi-read-u8 img 5))
+               (eiver (ffi-read-u8 img 6)) (emach (ffi-read-u16 img 18))
+               (ever (rd32 img 20)) (entry (ffi-read-u64 img 24))
+               (phoff (ffi-read-u64 img 32)) (phentsz (ffi-read-u16 img 54))
+               (phnum (ffi-read-u16 img 56))
+               (hdr-ok (and (fx= m0 127) (fx= m1 69) (fx= m2 76) (fx= m3 70)
+                            (fx= eclass 2) (fx= edata 1) (fx= eiver 1)
+                            (fx= ever 1) (fx= emach 62) (fx> phnum 0) (fx= phentsz 56))))
+          (cond
+            ((not hdr-ok)
+             (progn (ffi-free-buf img max-sz)
+                    (print-err "desktop_hw_vmm: unsupported ELF64 header")
+                    -1))
+            ((or (> phoff fsz) (> (* phnum 56) (- fsz phoff)))
+             (progn (ffi-free-buf img max-sz)
+                    (print-err "desktop_hw_vmm: program headers out of bounds")
+                    -1))
+            (t
+             (let* ((fsz-fx (if (fixnump fsz) fsz 0))
+                    (phoff-fx (if (fixnump phoff) phoff 0))
+                    (res (load-phdrs img fsz-fx ram phoff-fx 0 phnum entry nil 0 nil)))
+               (ffi-free-buf img max-sz)
+               (if (or (not (car res)) (not (cdr res)) (< entry 1048576) (>= entry 5242880))
+                 (progn
+                   (if (car res) (print-err "desktop_hw_vmm: entry point outside loaded PF_X segment") nil)
+                   -1)
+                 entry)))))))))

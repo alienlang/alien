@@ -9,7 +9,7 @@
 ;;; wire suite (ARP, UDP echo with checksum faults, HTTP/1.0 and HTTP/1.1, framed RPC, capability revocation
 ;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0 (also on a
 ;;; misaligned net region), broadcast-MAC Ethernet demux, strict CRLF HTTP/1.0/1.1 and malformed RPC op==1 parity,
-;;; negative security parity of both twins (leaf_security_test.c: retired-object resurrection, INT64_MAX epoch
+;;; negative security parity of both twins (leaf_security_test.aln: retired-object resurrection, INT64_MAX epoch
 ;;; wraparound, forged -1/0/negative epochs, missing rights, short and negative slices, corrupted rings and cursors,
 ;;; trap parity and a seeded differential fuzz), scripted COM1 >511-char line flushing (and a "net: ready" split by
 ;;; the flush), an Alien-S bounds trap in Ring 0, RFLAGS.AC/DF never leaking from Ring-3 domains into Ring-0 C code
@@ -578,20 +578,32 @@
 (def- leaf-security-name () -> str
   "leaf security parity: S1 epochs/caps, short slices, corrupt rings, traps, fuzz (Alien-S + hardened C)")
 
-;; Compiles leaf_security_test.c against the C twin and runs it on both twins (no KVM needed): every hostile
-;; input must give the expected result and byte-identical memory in both, or trap in both.
+;; Compiles leaf_security_test.aln + leaf_security_shim.c against the C twin and runs it on both twins (no KVM needed):
+;; every hostile input must give the expected result and byte-identical memory in both, or trap in both.
 (def- check-leaf-security ((work str)) -> sym (!fs-ro !exec !io)
   (let ((cc (sh/which "cc"))
-        (src "examples/alien_os/smp_net_x64/leaf_security_test.c"))
+        (src "examples/alien_os/smp_net_x64/leaf_security_test.aln")
+        (shim "examples/alien_os/smp_net_x64/leaf_security_shim.c"))
     (cond
       ((null cc) (skip (leaf-security-name) "cc not found"))
       ((not (sh/exists-p src)) (report nil (leaf-security-name) (cat src " not found")))
+      ((not (sh/exists-p shim)) (report nil (leaf-security-name) (cat shim " not found")))
       (t
-       (let* ((bin (cat work "/leaf_security_test"))
-              (b (sh/exec-timeout 60 nil
-                   (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie" "-I" "examples/alien_os/smp_net_x64"
-                         src (cat work "/net_c.o") "-o" bin)
-                   nil)))
+       (let* ((aln-o (cat work "/leaf_security_test.o"))
+              (shim-o (cat work "/leaf_security_shim.o"))
+              (bin (cat work "/leaf_security_test"))
+              (b-a (sh/exec-timeout 60 nil
+                     (list "./build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
+                           "--out-obj" aln-o "--file" src) nil))
+              (b-c (if (fx= (at b-a 0) 0)
+                     (sh/exec-timeout 60 nil
+                       (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
+                             "-c" shim "-o" shim-o) nil)
+                     b-a))
+              (b (if (fx= (at b-c 0) 0)
+                   (sh/exec-timeout 60 nil
+                     (list cc "-no-pie" aln-o shim-o (cat work "/net_c.o") "-lm" "-pthread" "-o" bin) nil)
+                   b-c)))
          (if (not (fx= (at b 0) 0))
            (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
            (let* ((r (sh/exec-timeout 120 nil
