@@ -75,17 +75,53 @@
     ((fx= (at s i) 47) i)
     (t (xav-last-slash s (fx- i 1)))))
 
-;; Resolve the directory containing the running verifier binary via /proc/$PPID/exe.
-(def xav-self-dir () !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
+;; Resolve the directory containing the running verifier binary: Linux procfs (`/proc/$PPID/exe`) when `use-proc` is
+;; true, else (macOS/BSD without `/proc`, or unit tests) via `argv0` / POSIX `$PATH` walk (treating empty components as
+;; `.` without matching shell builtins) and bounded 40-hop POSIX `readlink` + `cd -P`. Uses a trailing `.` sentinel so
+;; literal trailing newlines are preserved. Optional `path-override`/`cwd-override` are strictly nil in production.
+(def- xav-self-dir-resolve ((argv0 str) (use-proc bool) (path-override (? str)) (cwd-override (? str))) -> (? str) !exec
+  (let* ((sh-cmd
+           (cat "if [ \"$3\" = 1 ]; then xav_path=$4; else xav_path=$PATH; fi; "
+                "if [ -n \"$5\" ]; then CDPATH= cd -- \"$5\" || exit 1; fi; "
+                "PATH=/usr/bin:/bin; nl='\n'; p=; xav_proc=; "
+                "if [ \"$2\" = 1 ]; then "
+                "p=$(readlink -f -- \"/proc/$PPID/exe\" 2>/dev/null && printf . || { readlink -- \"/proc/$PPID/exe\" 2>/dev/null && printf .; }); "
+                "if [ -n \"$p\" ]; then p=${p%\"$nl.\"}; xav_proc=$p; fi; fi; "
+                "if [ -z \"$p\" ]; then p=$1; [ -n \"$p\" ] || exit 1; "
+                "case $p in */*) ;; *) "
+                "rest=$xav_path; found=; while :; do "
+                "case $rest in *:*) d=${rest%%:*}; rest=${rest#*:}; more=1 ;; *) d=$rest; more=0 ;; esac; "
+                "[ -n \"$d\" ] || d=.; if [ \"$d\" = / ]; then cand=/$p; else cand=$d/$p; fi; "
+                "if [ -f \"$cand\" ] && [ -x \"$cand\" ]; then found=$cand; break; fi; "
+                "[ \"$more\" = 1 ] || break; done; [ -n \"$found\" ] || exit 1; p=$found ;; esac; fi; "
+                "case $p in /*) ;; *) p=$PWD/$p ;; esac; "
+                "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink -- \"$p\" && printf .) || exit 1; q=${q%\"$nl.\"}; [ -n \"$q\" ] || exit 1; "
+                "case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; "
+                "[ -n \"$xav_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; "
+                "CDPATH= cd -P -- \"${p%/*}/.\" && pwd -P && printf ."))
+         (has-po (stringp path-override))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" argv0 (if use-proc "1" "0")
+                             (if has-po "1" "0") (if has-po path-override "")
+                             (if (stringp cwd-override) cwd-override "")) ""))
          (raw (nth 1 ex))
          (n0 (len raw))
-         (out (if (and (fx> n0 0) (fx= (at raw (fx- n0 1)) 10)) (sub raw 0 (fx- n0 1)) raw))
+         (ok-end (and (fx>= n0 3) (fx= (at raw (fx- n0 2)) 10) (fx= (at raw (fx- n0 1)) 46)))
+         (out (if ok-end (sub raw 0 (fx- n0 2)) ""))
          (n (len out)))
-    (if (and (fx= (nth 0 ex) 0) (fx> n 1) (fx= (at out 0) 47))
-      (let ((i (xav-last-slash out (fx- n 1))))
-        (if (fx> i 0) (sub out 0 i) "/"))
+    (if (and (fx= (nth 0 ex) 0) ok-end (fx> n 0) (fx= (at out 0) 47))
+      out
       nil)))
+
+;; Resolve the executable directory from process argument list `args` (Linux procfs when `use-proc` is true, else
+;; POSIX `argv0`/`$PATH` fallback). Factored so self-tests verify the real `(sys-argv)` extraction on `use-proc = nil`
+;; without adding any runtime env-var bypass of Linux `/proc/$PPID/exe`.
+(def- xav-self-dir-for-argv ((args list) (use-proc bool)) -> (? str) !exec
+  (let ((a0 (if (pairp args) (car args) "")))
+    (xav-self-dir-resolve a0 use-proc nil nil)))
+
+;; Resolve the directory containing the running verifier binary (Linux procfs first, then POSIX argv0/PATH fallback).
+(def xav-self-dir () -> (? str) (!io !exec)
+  (xav-self-dir-for-argv (sys-argv) t))
 
 ;; Build a sibling binary path under the verifier's own install directory.
 (def xav-default-path (dir (name str)) -> str
@@ -95,7 +131,7 @@
     (t (cat dir "/" name))))
 
 ;; Populate the default sibling alien-compiler path when --compiler was not supplied.
-(def xav-fill-defaults ((cfg xai-cfg-map)) -> xai-cfg-map !exec
+(def xav-fill-defaults ((cfg xai-cfg-map)) -> xai-cfg-map (!io !exec)
   (if (null (get cfg "compiler"))
     (put cfg "compiler" (xav-default-path (xav-self-dir) "alien-compiler"))
     cfg))
@@ -317,7 +353,7 @@
 
 ;; Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 ;; binary, like every other default helper of this tool).
-(def xav-sibling-cli ((comp str)) -> (? str) (!fs-ro !exec !try)
+(def xav-sibling-cli ((comp str)) -> (? str) (!io !fs-ro !exec !try)
   (let* ((i (xav-last-slash comp (fx- (len comp) 1)))
          (p1 (cond ((fx> i 0) (cat (sub comp 0 i) "/alien")) ((fx= i 0) "/alien") (t "")))
          (p2 (xav-default-path (xav-self-dir) "alien")))
@@ -328,12 +364,12 @@
 
 ;; Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 ;; repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!fs-ro !exec !try)
+(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!io !fs-ro !exec !try)
   (if (not (null (get cfg "lib-dir")))
     (get cfg "lib-dir")
     (let* ((sd (xav-self-dir))
-           (i (if (null sd) -1 (xav-last-slash sd (fx- (len sd) 1))))
-           (p (if (fx> i 0) (cat (sub sd 0 i) "/lib") ""))
+           (i (if (stringp sd) (xav-last-slash sd (fx- (len sd) 1)) -1))
+           (p (if (and (stringp sd) (fx> i 0)) (cat (sub sd 0 i) "/lib") ""))
            (sr (if (fx> (len p) 0) (xa-try (lambda () (sys-stat p))) nil))
            (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
       (if (and (not (null st)) (nth 3 st)) p nil))))
@@ -342,7 +378,7 @@
 ;; module it does not define is first flattened to one file by the `alien` CLI (`--expand-macros`, modules beside the
 ;; source, then the library directory) under `td`; "file" then names that copy and "file-label" the original. Returns
 ;; (ok . cfg-or-msg).
-(def xav-resolve-file-cfg ((cfg xai-cfg-map) (td str)) -> (pair bool any) (!fs-ro !exec !try)
+(def xav-resolve-file-cfg ((cfg xai-cfg-map) (td str)) -> (pair bool any) (!io !fs-ro !exec !try)
   (let ((lp (get cfg "file")))
     (if (or (null lp) (not (xav-file-exists-p lp)) (not (xav-file-imports-p lp)))
       (cons t cfg)
@@ -700,14 +736,73 @@
     inner
     (xav-nest-mod-form (fx- n 1) (list 'module (sym (cat "m" (str n))) inner))))
 
-;; Verify explicit-stack O(N) `xav-mod-names` on 2000-deep nested modules and missing-import detection.
-(def- xav-cli-hardening-ok-p () -> bool
+;; Verify explicit-stack O(N) `xav-mod-names` on 2000-deep nested modules and portable non-procfs `xav-self-dir-resolve`,
+;; including bare-name `$PATH` lookup, symlink + literal-newline target preservation, loop rejection, and CLI startup.
+(def- xav-cli-hardening-ok-p ((comp str) (td str)) -> bool (!io !fs-ro !exec !try)
   (let* ((f-ok (list (xav-nest-mod-form 2000 '(import m1))))
          (r-ok (xav-mod-names f-ok (map) nil))
          (f-miss (list (xav-nest-mod-form 2000 '(import ext_mod))))
-         (r-miss (xav-mod-names f-miss (map) nil)))
+         (r-miss (xav-mod-names f-miss (map) nil))
+         (d-comp (xav-self-dir-resolve comp nil nil nil))
+         (sym-ok (xav-path-join td "irv_sym_ok"))
+         (sym-a (xav-path-join td "irv_loop_a"))
+         (sym-b (xav-path-join td "irv_loop_b"))
+         (pbin (xav-path-join td "pbin"))
+         (nl-real (xav-path-join td "nl_real"))
+         (nl-other (xav-path-join td "nl_other"))
+         (nl-link (xav-path-join td "nl_link"))
+         (setup-sh
+           (cat "PATH=/usr/bin:/bin; nl='\n'; case $1 in /*) ac=$1 ;; *) ac=$PWD/$1 ;; esac; "
+                "mkdir -p -- \"$5\" \"$6\" \"$7\" && "
+                "ln -s -- \"$ac\" \"$2\" && ln -s -- \"$4\" \"$3\" && ln -s -- \"$3\" \"$4\" && "
+                "ln -s -- \"$ac\" \"$5/irv_path_bin\" && "
+                "printf '#!/bin/sh\n' > \"$6/v$nl\" && chmod 0700 -- \"$6/v$nl\" && "
+                "printf '#!/bin/sh\n' > \"$7/v\" && chmod 0700 -- \"$7/v\" && "
+                "ln -s -- \"$7/v\" \"$6/v\" && "
+                "ln -s -- \"$6/v$nl\" \"$8\""))
+         (ln-rc (nth 0 (sys-exec (list "/bin/sh" "-c" setup-sh "_" comp sym-ok sym-a sym-b pbin nl-real nl-other nl-link) "")))
+         (d-sym (if (fx= ln-rc 0) (xav-self-dir-resolve sym-ok nil nil nil) nil))
+         (d-path (if (fx= ln-rc 0) (xav-self-dir-resolve "irv_path_bin" nil "pbin" td) nil))
+         (d-empty-path (if (fx= ln-rc 0) (xav-self-dir-resolve "irv_path_bin" nil ":/usr/bin" pbin) nil))
+         (d-nl (if (fx= ln-rc 0) (xav-self-dir-resolve nl-link nil nil nil) nil))
+         (d-nl-want (if (fx= ln-rc 0) (xav-self-dir-resolve (cat nl-real "/v\n") nil nil nil) nil))
+         (d-loop (if (fx= ln-rc 0) (xav-self-dir-resolve sym-a nil nil nil) "bad"))
+         (self-d (xav-self-dir))
+         (self-d-noproc (xav-self-dir-for-argv (sys-argv) nil))
+         (self-bin (if (stringp self-d) (xav-default-path self-d "alien-ir-verify") ""))
+         (cli-sh
+           (cat "CDPATH= cd -- \"$2\" || exit 1; "
+                "PATH=/usr/bin:/bin ln -s -- \"$1\" ./alien-ir-verify && "
+                "printf '(def main () -> i64 42)\n' > bare_ok.aln && "
+                "PATH=':/usr/bin:/bin' alien-ir-verify --file bare_ok.aln"))
+         (cli-ok
+           (and (stringp self-d)
+                (equal self-d-noproc self-d)
+                (if (and (xav-executable-p self-bin)
+                         (xav-executable-p (xav-default-path self-d "alien-compiler")))
+                  (let ((ex (sys-exec (list "/bin/sh" "-c" cli-sh "_" self-bin td) "")))
+                    (and (fx= (nth 0 ex) 0) (fx>= (string-find (nth 1 ex) "IR-VERIFY PASS" 0) 0)))
+                  (progn
+                    (print (cat "[SKIP] alien-ir-verify bare-name default-compiler launch: sibling alien-ir-verify/alien-compiler not both executable in " self-d))
+                    t)))))
     (and (not (xav-names-missing-p (cdr r-ok) (car r-ok)))
-         (xav-names-missing-p (cdr r-miss) (car r-miss)))))
+         (xav-names-missing-p (cdr r-miss) (car r-miss))
+         (stringp d-comp)
+         (fx= ln-rc 0)
+         (equal d-sym d-comp)
+         (equal d-path d-comp)
+         (equal d-empty-path d-comp)
+         (stringp d-nl)
+         (equal d-nl d-nl-want)
+         (not (equal d-nl (xav-self-dir-resolve (cat nl-other "/v") nil nil nil)))
+         (null d-loop)
+         cli-ok
+         (null (xav-self-dir-resolve "" nil nil nil))
+         (null (xav-self-dir-resolve "cd" nil ":" pbin))
+         (null (xav-self-dir-resolve "return" nil ":/usr/bin" pbin))
+         (null (xav-self-dir-resolve "-v" nil nil nil))
+         (null (xav-self-dir-resolve "/" nil nil nil))
+         (null (xav-self-dir-resolve "/nonexistent/alien-ir-verify" nil nil nil)))))
 
 ;; Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
@@ -755,8 +850,8 @@
                    (let ((td (cdr td-res)))
                      (cond
                        ((get cfg "self-test")
-                        (if (not (xav-cli-hardening-ok-p))
-                          (xav-finish td t0 nil "xav-mod-names deep module regression check failed")
+                        (if (not (xav-cli-hardening-ok-p comp td))
+                          (xav-finish td t0 nil "xav-cli-hardening-ok-p regression check failed")
                           (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
                             (xav-finish td t0 ok msg))))
                        ((get cfg "check-encoder")
