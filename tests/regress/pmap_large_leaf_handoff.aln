@@ -96,9 +96,53 @@
                     (f64= (f64-vec-ref v7m 131072) -9.0) (f64= (f64-vec-ref v7 131072) exp7))))
       (and ok (slab-pool-churn n (fx+ round 1))))))
 
+;; Allocates n transient 64 KiB byte vectors inside a worker to exercise worker soft-nursery minor GCs.
+(def- worker-soft-churn ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((tmp (u8-vec-make 65536 (fxand i 255))))
+      (worker-soft-churn (fx+ i 1) n (fx+ acc (u8-vec-ref tmp 0))))))
+
+;; Exercises bare-leaf LOS ownership transfer (rt_w2p_sbin_take + adopt), shared pass-through on the worker pool
+;; (n >= 4) when main already holds the LOS slab, and worker soft-nursery minor GCs with a 400 KiB surviving f64-vec.
+(def- bare-and-soft-handoff () -> bool !actors
+  (let* ((bare-f64 (pmap-vec (lambda ((w i64)) -> f64-vec
+                               (fill-affine (f64-vec-make 163840 0.0) 0 163840 (f64+ 10.0 (f64 w))))
+                             (vec 0 1 2 3)))
+         (bare-i64 (pmap-vec (lambda ((w i64)) -> i64-vec (i64-vec-make 163840 (fx+ 50 w))) (vec 0 1 2 3)))
+         (main-los (f64-vec-make 1600000 3.25))
+         (pass-thru (pmap-vec (lambda ((w i64)) -> (pair f64-vec f64-vec)
+                                (if (fx= (fxand w 1) 0) (cons main-los main-los) (cons (at bare-f64 0) main-los)))
+                              (vec 0 1 2 3)))
+         (pass-bare (pmap-vec (lambda ((_w i64)) -> f64-vec main-los) (vec 0 1 2 3)))
+         (soft-gc (pmap-vec (lambda ((w i64)) -> (pair f64-vec i64)
+                              (let* ((draws (fill-affine (f64-vec-make 51200 0.0) 0 51200 (f64+ 20.0 (f64 w))))
+                                     (c (worker-soft-churn 0 96 0)))
+                                (cons draws c)))
+                            (vec 0 1 2 3)))
+         (b0 (at bare-f64 0))
+         (b3 (at bare-f64 3))
+         (b3m (f64-vec-set b3 163839 -5.0))
+         (s2 (car (at soft-gc 2)))
+         (s2c (cdr (at soft-gc 2)))
+         (ok-pre (and (f64= (f64-vec-ref b0 0) 10.0) (f64= (f64-vec-ref b0 163839) 10.0)
+                      (f64= (f64-vec-ref b3 163839) 13.0) (f64= (f64-vec-ref b3m 163839) -5.0)
+                      (= (i64-vec-ref (at bare-i64 3) 163839) 53)
+                      (eq (car (at pass-thru 0)) (cdr (at pass-thru 0)))
+                      (f64= (f64-vec-ref (car (at pass-thru 0)) 1599999) 3.25)
+                      (f64= (f64-vec-ref (car (at pass-thru 1)) 163839) 10.0)
+                      (f64= (f64-vec-ref (at pass-bare 0) 0) 3.25)
+                      (f64= (f64-vec-ref (at pass-bare 3) 1599999) 3.25)
+                      (f64= (f64-vec-ref main-los 1599999) 3.25)
+                      (f64= (f64-vec-ref s2 0) 22.0) (f64= (f64-vec-ref s2 51199) 22.0) (= s2c 4560))))
+    (and ok-pre (churn 16)
+         (f64= (f64-vec-ref b0 163839) 10.0) (f64= (f64-vec-ref b3 0) 13.0)
+         (f64= (f64-vec-ref main-los 0) 3.25) (f64= (f64-vec-ref main-los 1599999) 3.25)
+         (f64= (f64-vec-ref s2 51199) 22.0))))
+
 ;; Both young and old roots must preserve off-heap leaves across repeated joins and worker errors.
 (def main () -> bool (!actors !try)
   (let ((v (pmap-vec build-parcel (vec 1 2 3 4))))
     (and (parcel-ok (at v 0) 1) (worker-error) (churn 36) (slab-pool-churn 12 0)
+         (bare-and-soft-handoff)
          (parcel-ok (at v 0) 1) (parcel-ok (at v 3) 4)
          (double-result) (boundary-results) (parcel-ok (at v 1) 2))))

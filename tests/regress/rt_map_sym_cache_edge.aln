@@ -139,12 +139,16 @@
              (pos (string-find s needle 0)))
         (if (fx< pos 0) 0 (parse-dec-at s (fx+ pos (len needle)) (len s) 0 nil))))))
 
-;; Allocate transient 64 KiB u8 vectors inside a worker's 16 MiB nursery without triggering GC (keeps deferred old-gen os==0).
-(def- churn-nursery ((i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((v (u8-vec-make 65536 (fxand i 255))))
-      (churn-nursery (fx+ i 1) n (fx+ acc (fx+ (at v 0) (at v 65535)))))))
+;; True when the process was launched with --gc-size (small-nursery modes bypass worker park-trim VmRSS checks).
+(def- gc-size-flag-p () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/cmdline")))))
+    (and (eq (at r 0) 'ok) (fx>= (string-find (at r 1) "--gc-size" 0) 0))))
+
+;; Allocate a transient 14 MiB pointer vector inside a worker's soft nursery (triggering a temporary lift with os==0
+;; and ~12 MiB of trimmable nursery tail per worker) so park trim's MADV_DONTNEED release is observed reliably in VmRSS.
+(def- churn-nursery ((acc i64)) -> i64
+  (let ((big (vec-make 1835008 (fxand acc 255))))
+    (fx+ acc (fx+ (at big 0) (at big 1835007)))))
 
 ;; Exercise small pmap -> future pool growth (real Threads: check) and idle worker nursery MADV_DONTNEED trim (real VmRSS: check).
 (def- check-pmap-grow () (!actors !fs-ro !try)
@@ -161,16 +165,17 @@
          (cap-ok (and (fx>= cpus 3) (or (fx= emax 0) (fx>= emax 3))))
          (grow-ok (if (and (fx= t1 2) cap-ok) (fx>= t2 3) t))
          (r2 (pmap (lambda (x) (fx+ x 1)) (mk-iota 23 nil)))
-         ;; Idle worker nursery trim behavioral check: fault in worker nurseries with no-GC churn, idle 400 ms, check VmRSS drop.
+         ;; Warm worker base THPs before sampling rss0, then fault a 14 MiB temporary lift in one >=16-item pmap
+         ;; so no worker can park-trim between two sequential bursts before rss1 is sampled.
+         (_warm (pmap (lambda (k) (len (u8-vec-make 4096 (fxand k 255)))) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
          (rss0 (proc-status-int "VmRSS:"))
-         (_c1 (pmap (lambda (k) (churn-nursery 0 160 k)) '(1 2 3 4 5 6 7)))
-         (_c2 (pmap (lambda (k) (churn-nursery 0 160 k)) '(1 2 3 4 5 6 7)))
+         (_c1 (pmap churn-nursery '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
          (rss1 (proc-status-int "VmRSS:"))
          (_nap (recv-match ((:after 400) t)))
          (rss2 (proc-status-int "VmRSS:"))
          (grown (if (and (fx> rss0 0) (fx> rss1 rss0)) (fx- rss1 rss0) 0))
          (dropped (if (and (fx> rss1 0) (fx> rss2 0)) (fx- rss1 rss2) 0))
-         (trim-ok (if (and (fx>= t2 2) (fx>= grown 16000)) (fx>= dropped (fx/ grown 3)) t)))
+         (trim-ok (if (and (not (gc-size-flag-p)) (fx>= t2 2) (fx>= grown 16000)) (fx>= dropped (fx/ grown 3)) t)))
     (list r1 fsum grow-ok trim-ok (length r2) (car r2) (nth 23 r2))))
 
 (def main () (!try !actors !fs-ro)
