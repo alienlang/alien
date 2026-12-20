@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **Zero-GC `c-ptr` Leaf `--lib` & Closed-World Dead-Runtime Shaking (`9f559bb076`):** Shrank Wasm32 `leaf_cptr.wasm` to `8,748 B` and hit `1.39-1.69 ns/call` on x86-64 across Wasm32, x86-64, and AArch64.
+- **728th Verified Perf Merge (`#1074`, `5f8011d9ec`) & Web E2E Pure-`.aln` Conversion (`1d461e4860`):** Swept `21/21 #1` across `sysid` (`sindy 37.3x` Clang), `survival` (`km 15.6x` GCC), `queue_rely` (`design 7.87x` Clang), `mvg` (`lo_ransac 19.8x` GCC), `fmm_levelset` (`fmm 1.39x #1` vs GCC), and `regcsv` (`6/6 #1`), and converted `tests/web/*.mjs` E2E suites to pure `.aln`.
 - **Pure-`.aln` Burn-Down Waves & OTel Precision (`bd96d51a6a`, `7352e89750`, `6fe92b64bb`):** Retired `-1,362` C/H LOC in OS Wave 2C (`leaf_security_test.c` & `desktop_hw_vmm_interactive.c` -> pure `.aln`) and `-662` net non-`.aln` LOC in DB-Mobile Core Wave 2A, plus `OtelU64` masking & `ExpHistogram` `log2` precision hardening.
 - **Stdlib Geomean Climbs to `2.04x` Best Native (`1ca2435cc0`):** Pushed [`bench/stdlib_summary.json`](../bench/stdlib_summary.json) to **`2.04x`** vs `min(C, Rust, Go)` (**`2.18x`** C `-O3`, **`2.28x`** Rust `-O`, **`3.60x`** Go, **`7.42x`** Node V8, **`34.5x`** Python).
 - **Pure-Alien Pre-Commit/Pre-Push Gate & 100% Pre-Push Review Policy (`c04cb5e92e`):** Installed automated Pure-Alien pre-commit/pre-push verification gates and codified the 100% pre-push independent review policy.
