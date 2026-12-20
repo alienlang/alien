@@ -1,0 +1,84 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/gen_icons.aln -- Deterministic square AlienPic app icons
+;;; (192x192 & 512x512 for Web PWA manifest; 1024x1024 for iOS AppIcon).
+
+(import result :as res)
+(import image :as img)
+(import png :as png)
+(import f32_math :as fm)
+(import sh :as sh)
+
+;; Absolute value of an f64 without branching allocation.
+(def- absf ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Clamp a channel intensity to an unsigned 8-bit integer sample.
+(def- to-u8 ((v f64)) -> i64
+  (cond
+    ((f64> v 255.0) 255)
+    ((f64< v 0.0) 0)
+    (t (f64->int v))))
+
+;; Render one row of the square AlienPic icon into a packed RGB !u8-vec buffer.
+(def- render-row ((buf !u8-vec) (sz i64) (y i64) (x i64) (inv f64) (ny f64)
+                  (bg-r f64) (bg-g f64) (bg-b f64) (ey f64)) -> !u8-vec
+  (if (fx>= x sz)
+    buf
+    (let* ((nx (f64- (f64* (f64 x) inv) 1.0))
+           (r (f64sqrt (f64+ (f64* nx nx) (f64* ny ny))))
+           (ring (absf (f64- r 0.62)))
+           (glow (fm/expf (f64* (f64- 0.0 (f64* ring ring)) 65.0)))
+           (cr0 (f64+ bg-r (f64* 18.0 glow)))
+           (cg0 (f64+ bg-g (f64* 196.0 glow)))
+           (cb0 (f64+ bg-b (f64* 186.0 glow)))
+           (ex (f64- (absf nx) 0.22))
+           (rx (f64- (f64* ex 0.90) (f64* ey 0.43)))
+           (ry (f64+ (f64* ex 0.43) (f64* ey 0.90)))
+           (eye (f64+ (f64/ (f64* rx rx) 0.022) (f64/ (f64* ry ry) 0.009)))
+           (e (if (f64< eye 1.0) (f64- 1.0 eye) 0.0))
+           (cr (f64+ cr0 (f64* 80.0 e)))
+           (cg (f64+ cg0 (f64* 245.0 e)))
+           (cb (f64+ cb0 (f64* 220.0 e)))
+           (off (fx* (fx+ (fx* y sz) x) 3)))
+      (render-row
+        (u8-vec-set (u8-vec-set (u8-vec-set buf off (to-u8 cr)) (fx+ off 1) (to-u8 cg)) (fx+ off 2) (to-u8 cb))
+        sz y (fx+ x 1) inv ny bg-r bg-g bg-b ey))))
+
+;; Render all rows of a square AlienPic icon into a packed RGB !u8-vec buffer.
+(def- render-icon-rows ((buf !u8-vec) (sz i64) (y i64) (inv f64)) -> u8-vec
+  (if (fx>= y sz)
+    buf
+    (let* ((ny (f64- (f64* (f64 y) inv) 1.0))
+           (bg-t (f64* 0.5 (f64- 1.0 ny)))
+           (bg-r (f64+ 11.0 (f64* 16.0 bg-t)))
+           (bg-g (f64+ 17.0 (f64* 28.0 bg-t)))
+           (bg-b (f64+ 32.0 (f64* 46.0 bg-t)))
+           (ey (f64+ ny 0.04))
+           ((next !u8-vec) (render-row buf sz y 0 inv ny bg-r bg-g bg-b ey)))
+      (render-icon-rows next sz (fx+ y 1) inv))))
+
+;; Render one square RGB icon and write it atomically as PNG to path.
+(def- write-icon ((path str) (sz i64)) -> i64 (!fs !fs-ro !io !try)
+  (let* ((raw (render-icon-rows (u8-vec-make (fx* (fx* sz sz) 3) 0) sz 0 (f64/ 2.0 (f64 sz)))))
+    (match (img/image-make sz sz 3 8 raw)
+      ((res/Err msg) (progn (print-err (cat "gen_icons: " msg)) 1))
+      ((res/Ok im)
+       (match (png/png-encode-opts im 6 'sub)
+         ((res/Err msg) (progn (print-err (cat "gen_icons: " msg)) 1))
+         ((res/Ok bytes)
+          (if (sh/write-atomic path bytes 420)
+            0
+            (progn (print-err (cat "gen_icons: failed to write " path)) 1))))))))
+
+;; Generate PWA (192, 512) or iOS (--ios -> 1024) icons into the target directory.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) 2)
+      ((and (not (null (cdr args))) (equal (car (cdr args)) "--ios"))
+       (write-icon (cat (car args) "/icon-1024.png") 1024))
+      (t
+       (let ((rc1 (write-icon (cat (car args) "/icon-192.png") 192)))
+         (if (not (fx= rc1 0))
+           rc1
+           (write-icon (cat (car args) "/icon-512.png") 512)))))))

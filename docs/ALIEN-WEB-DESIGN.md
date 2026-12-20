@@ -612,7 +612,7 @@ Grounded in `src/xa_be_wasm.aln:3107-3214` (which provides `memory`, `alien_wasm
   - Uses `BigInt` for Wasm `i64` parameters/returns; handles `alien_wasm_alloc(...) === 0` cleanly as an `OutOfMemory` error; always pairs every allocation with `alien_wasm_free(ptr, exact_size)` in `finally` blocks.
   - Always re-creates `new Uint8Array(memory.buffer)` after any Wasm call (handles `memory.grow` detachment).
   - Copies encoded bytes synchronously via `.slice()` before any `await fetch(...)` or `ws.send(...)`, and enforces bounded browser limits: `max_frame_bytes <= 1 MiB`, `max_recv_accum <= 2 MiB`, and `max_inflight_calls <= 16` (safe concurrency across async calls).
-- **Landed Gate**: Live Node v24 Wasm32 E2E test ([`tests/web/wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs)) and browser E2E suite ([`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs)) against a running ACR `web` server, wired into `tests/web/run_web_tests.aln` (`make test-web` / `build/alien-runner web`; reports `[SKIP]` when Node is absent).
+- **Landed Gate**: Live Node v24 Wasm32 E2E test ([`tests/web/wasm_rpc_e2e.aln`](../tests/web/wasm_rpc_e2e.aln) + thin [`wasm_rpc_shim.mjs`](../tests/web/wasm_rpc_shim.mjs)) and browser E2E suite ([`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs)) against a running ACR `web` server, wired into `tests/web/run_web_tests.aln` (`make test-web` / `build/alien-runner web`; reports `[SKIP]` when Node is absent).
 
 ---
 

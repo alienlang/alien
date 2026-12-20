@@ -1,0 +1,206 @@
+;;; tests/web/wasm_rpc_e2e.aln -- Pure-Alien live E2E orchestrator & assertions for wasm32-web ALNR v1 RPC.
+;;; Runs all 9 E2E checks (concurrent 61-bit boundary fetch + keep-alive pool, schema mismatch 412/17,
+;;; missing hash 412, encodeI61 RangeError, triple overflow 400, malformed ABV1 decode, https: reject,
+;;; and bad Content-Length / dead-slot fail-fast against in-process ACR loopback TCP servers) driving
+;;; the thin Node Wasm32 bridge shim (tests/web/wasm_rpc_shim.mjs).
+;;; Usage:
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --run xa-cli-main
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --run xa-cli-main -- <wasm> <url> <hash>
+
+(import result :as res)
+(import acr_net :as net)
+(import web.types :as wt)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; 1. In-process ACR servers (real ALNR v1 RPC server + hostile raw-TCP server)
+;; ---------------------------------------------------------------------------
+
+;; Multiply a signed 61-bit i64 ABV1 payload by 3, rejecting overflow or wrong length.
+(def- triple-handler ((pl str) (_env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+  (if (not (fx= (len pl) 8))
+    (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "abv1: expected exact 8-byte i61 payload" ""))
+    (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+      ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+      ((res/Ok p1)
+       (let ((v (car p1)))
+         (if (or (fx< v -384307168202282325) (fx> v 384307168202282325))
+           (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "abv1: triple overflows signed 61-bit range" ""))
+           (res/Ok (bytes-u64 (fx* v 3)))))))))
+
+;; Serve one raw HTTP response to one accepted client, then close listener cleanly.
+(def- serve-one-raw ((lfd i64) (raw-resp str)) -> i64 !io
+  (let ((cfd (net/acr-tcp-accept-opt lfd 10000)))
+    (if (not (null cfd))
+      (progn
+        (net/acr-tcp-read-opt cfd 4096 5000)
+        (net/acr-tcp-write-opt cfd raw-resp 5000)
+        (net/acr-tcp-read-opt cfd 64 200)
+        (net/acr-tcp-close cfd)
+        0)
+      0)
+    (net/acr-tcp-close lfd)
+    0))
+
+;; Start a one-shot hostile TCP listener returning raw-resp and return its bound port.
+(def- start-bad-server ((raw-resp str)) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      -1
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (spawn (lambda () -> i64 (serve-one-raw lfd raw-resp)) nil)
+        port))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Command payload construction & assertion checks
+;; ---------------------------------------------------------------------------
+
+;; Build JSON command batch driving all 9 E2E checks through tests/web/wasm_rpc_shim.mjs.
+(def- build-cmds-json ((base-url str) (schema-hash str) (hex-port i64) (dup-port i64)) -> str
+  (let* ((rpc-url (cat base-url "/aln-rpc/alien.demo.v1.Math/triple"))
+         (vals "[\"0\",\"1\",\"-1\",\"42\",\"-123456\",\"384307168202282320\",\"-384307168202282320\"]")
+         (bad-steps "[{\"slot\":1,\"v\":\"1\"},{\"slot\":0,\"v\":\"1\"},{\"slot\":0,\"v\":\"1\"}]"))
+    (cat "["
+         "{\"op\":\"http_batch\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"vals\":" vals "},"
+         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":\"999999\",\"v\":\"1\"},"
+         "{\"op\":\"encode_i61\",\"v\":\"1152921504606846976\"},"
+         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":null,\"v\":\"1\"},"
+         "{\"op\":\"ka_batch\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"vals\":" vals "},"
+         "{\"op\":\"http_one\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\",\"v\":\"384307168202282326\"},"
+         "{\"op\":\"decode_i61\",\"bytes\":[1,2,3,4]},"
+         "{\"op\":\"decode_i61\",\"bytes\":[0,0,0,0,0,0,0,80]},"
+         "{\"op\":\"ka_batch\",\"url\":\"https://127.0.0.1:443/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"vals\":[\"1\"]},"
+         "{\"op\":\"ka_seq\",\"url\":\"http://127.0.0.1:" (str hex-port) "/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"slots\":1,\"timeout\":5000,\"steps\":" bad-steps "},"
+         "{\"op\":\"ka_seq\",\"url\":\"http://127.0.0.1:" (str dup-port) "/aln-rpc/alien.demo.v1.Math/triple\",\"hash\":\"" schema-hash "\",\"slots\":1,\"timeout\":5000,\"steps\":" bad-steps "}"
+         "]")))
+
+;; Assert cond-ok or print failure message and return nil.
+(def- need ((cond-ok bool) (msg str)) -> bool !io
+  (if cond-ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; Verify 7 returned strings equal inputs[i] * 3.
+(def- check-triples ((label str) (got (vec any)) (exps (vec str)) (i i64)) -> bool !io
+  (if (fx>= i (len exps))
+    t
+    (let ((g (str (at got i)))
+          (e (at exps i)))
+      (if (equal g e)
+        (check-triples label got exps (fx+ i 1))
+        (need nil (cat label " idx=" (str i) " expected=" e " got=" g))))))
+
+;; Verify one hostile-CL ka_seq step vector: RangeError on slot 1, bad CL on slot 0, fast closed-slot on retry.
+(def- check-bad-cl ((label str) (obj any)) -> bool !io
+  (let* ((steps (j/jget-vec obj "steps" (vec)))
+         (ok-len (need (fx= (len steps) 3) (cat label ": expected 3 steps"))))
+    (if (not ok-len)
+      nil
+      (let* ((s0 (at steps 0))
+             (s1 (at steps 1))
+             (s2 (at steps 2))
+             (c0 (need (and (not (j/jget-bool s0 "ok" t)) (equal (j/jget-str s0 "name" "") "RangeError"))
+                       (cat label ": out-of-range slotIdx did not reject with RangeError")))
+             (c1 (need (and (not (j/jget-bool s1 "ok" t)) (s/contains (j/jget-str s1 "err" "") "invalid content-length"))
+                       (cat label ": bad Content-Length was not rejected")))
+             (c2 (need (and (not (j/jget-bool s2 "ok" t))
+                            (s/contains (j/jget-str s2 "err" "") "slot is closed")
+                            (f64< (j/jget-f64 s2 "ms" 9999.0) 500.0))
+                       (cat label ": dead slot did not fail fast (< 500 ms)"))))
+        (and c0 c1 c2)))))
+
+;; Verify all 11 command responses returned by tests/web/wasm_rpc_shim.mjs.
+(def- verify-responses ((arr (vec any))) -> bool !io
+  (if (not (need (fx= (len arr) 11) (cat "expected 11 shim results, got " (str (len arr)))))
+    nil
+    (let* ((exps (vec "0" "3" "-3" "126" "-370368" "1152921504606846960" "-1152921504606846960"))
+           (r0 (at arr 0)) (r1 (at arr 1)) (r2 (at arr 2)) (r3 (at arr 3)) (r4 (at arr 4))
+           (r5 (at arr 5)) (r6 (at arr 6)) (r7 (at arr 7)) (r8 (at arr 8)) (r9 (at arr 9)) (r10 (at arr 10))
+           (ok0 (and (need (j/jget-bool r0 "ok" nil) (cat "http_batch failed: " (j/jget-str r0 "err" "")))
+                     (check-triples "http_batch" (j/jget-vec r0 "vals" (vec)) exps 0)))
+           (ok1 (need (and (not (j/jget-bool r1 "ok" t))
+                           (s/contains (j/jget-str r1 "err" "") "HTTP 412")
+                           (s/contains (j/jget-str r1 "err" "") "rpc-status=17"))
+                      "schema mismatch did not return HTTP 412 + rpc-status=17"))
+           (ok2 (need (and (not (j/jget-bool r2 "ok" t)) (equal (j/jget-str r2 "name" "") "RangeError"))
+                      "encodeI61 did not reject 2^60 out-of-range BigInt"))
+           (ok3 (need (and (not (j/jget-bool r3 "ok" t)) (s/contains (j/jget-str r3 "err" "") "HTTP 412"))
+                      "missing schema hash was not rejected with HTTP 412"))
+           (ok4 (and (need (j/jget-bool r4 "ok" nil) (cat "ka_batch failed: " (j/jget-str r4 "err" "")))
+                     (check-triples "keep-alive" (j/jget-vec r4 "vals" (vec)) exps 0)))
+           (ok5 (need (and (not (j/jget-bool r5 "ok" t)) (s/contains (j/jget-str r5 "err" "") "HTTP 400"))
+                      "61-bit triple overflow was not rejected with HTTP 400"))
+           (ok6 (need (not (j/jget-bool r6 "ok" t)) "decodeI61Text did not reject short ABV1 payload"))
+           (ok7 (need (not (j/jget-bool r7 "ok" t)) "decodeI61Text did not reject bad sign-extension ABV1 payload"))
+           (ok8 (need (and (not (j/jget-bool r8 "ok" t)) (s/contains (j/jget-str r8 "err" "") "http: only"))
+                      "createHttpKeepAlivePool did not reject https: URL"))
+           (ok9 (check-bad-cl "hex-content-length" r9))
+           (ok10 (check-bad-cl "dup-content-length" r10)))
+      (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10))))
+
+;; Run shim against live wasm, base-url, and schema-hash plus two in-process bad-CL servers.
+(def- run-e2e ((node-bin str) (wasm-path str) (base-url str) (schema-hash str)) -> i64 (!io !exec !actors)
+  (let* ((hex-port (start-bad-server "HTTP/1.1 200 OK\r\nContent-Type: application/x-alien-rpc\r\nContent-Length: 0x08\r\n\r\n12345678"))
+         (dup-port (start-bad-server "HTTP/1.1 200 OK\r\nContent-Type: application/x-alien-rpc\r\nContent-Length: 8\r\nContent-Length: 8\r\n\r\n12345678")))
+    (if (or (fx<= hex-port 0) (fx<= dup-port 0))
+      (progn (print-err "[FAIL] could not bind bad-CL test listeners") 1)
+      (let* ((cmds (build-cmds-json base-url schema-hash hex-port dup-port))
+             (rr (sh/exec-cmd (list node-bin "tests/web/wasm_rpc_shim.mjs" wasm-path) cmds)))
+        (if (not (fx= (at rr 0) 0))
+          (progn (print-err (cat "[FAIL] wasm_rpc_shim exited " (str (at rr 0)) ": " (at rr 2))) 1)
+          (let ((dec (j/decode (at rr 1))))
+            (cond
+              ((not (eq (car dec) 'ok))
+               (progn (print-err (cat "[FAIL] bad shim JSON: " (str (cdr dec)))) 1))
+              ((verify-responses (cdr dec))
+               (progn
+                 (print "[PASS] wasm32-web live E2E (7 fetch + 7 keep-alive 61-bit RPCs + schema-mismatch 412/17 + missing-hash 412 + i61 OOB/overflow/malformed + https/bad-CL/dead-slot reject)")
+                 0))
+              (t 1))))))))
+
+;; Self-contained mode: compile lib/web/wasm_rpc.aln -> client.wasm and start ACR RPC server in-process.
+(def- run-self-contained ((node-bin str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "alien-web-rpc"
+    (lambda ((tmp str)) -> i64
+      (let* ((wasm-path (cat tmp "/client.wasm"))
+             (rb (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib-dir" "lib"
+                                    "--file" "lib/web/wasm_rpc.aln" "--out-obj" wasm-path) "")))
+        (if (not (fx= (at rb 0) 0))
+          (progn (print-err (cat "[FAIL] wasm32-web compile failed: " (at rb 2))) 1)
+          (match (rpc/rpc-service-build "alien.demo.v1" "Math"
+                   (list (rpc/make-rpcmethod 1 "triple" (rpc/RpcUnary) (rpc/AuthRead) 2000 t triple-handler)))
+            ((res/Err e) (progn (print-err (cat "[FAIL] rpc-service-build: " e)) 1))
+            ((res/Ok svc)
+             (match (srv/web-server-start 0
+                      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                        (if (and (equal (wt/webreq-method req) "POST")
+                                 (equal (wt/webreq-path req) "/aln-rpc/alien.demo.v1.Math/triple"))
+                          (rpc/rpc-dispatch-alnr-http svc "triple" req env)
+                          (wt/resp-text 404 "Not Found"))))
+               ((res/Err e) (progn (print-err (cat "[FAIL] web-server-start: " e)) 1))
+               ((res/Ok ws)
+                (let* ((base-url (cat "http://127.0.0.1:" (str (srv/web-server-port ws))))
+                       (schema (str (rpc/rpcservice-schema-hash svc)))
+                       (res-run (xa-try (lambda () (run-e2e node-bin wasm-path base-url schema)))))
+                  (srv/web-server-stop ws)
+                  (if (at res-run 0) (at res-run 1)
+                    (progn (print-err (cat "[FAIL] wasm_rpc_e2e exception: " (str (at res-run 1)))) 1))))))))))))
+
+;; CLI entry point: supports either self-contained mode (0 args) or external server (<wasm> <url> <hash>).
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (cond
+      ((null node-bin) (progn (print "[SKIP] wasm_rpc_e2e: node not found") 0))
+      ((and (fx= (len args) 3) (not (s/starts-with (car args) "-")))
+       (run-e2e node-bin (car args) (car (cdr args)) (car (cdr (cdr args)))))
+      ((null args) (run-self-contained node-bin))
+      ((s/starts-with (car args) "-") (run-self-contained node-bin))
+      (t
+       (print-err "Usage: wasm_rpc_e2e.aln [<client.wasm> <base-url> <schema-hash>]")
+       2))))
