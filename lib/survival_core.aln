@@ -7,9 +7,10 @@
   (import ml.math_pure :as m)
   (import ml.num :as ieee)
   (export SurvivalLimits surv-limits surv-default-limits limits-cap limits-iterations fit-budget?
-    valid-data? valid-design? time-order block-end block-start dot-row
+    valid-data? valid-design? time-order order-i32 int-time-range vec-min-f vec-max-f fast-finite?
+    dot8-off newton-step block-end block-start dot-row
     log1p softplus inverse-info maximize standard-design initial-vector fixed-newton symmetric-info anchor-design
-    anchor-design-ordered center-design)
+    anchor-design-ordered anchor-design-ordered32 center-design)
 
   ;; Stores caller-selectable per-vector and optimization work ceilings.
   (struct SurvivalLimits (lanes int) (iterations int))
@@ -45,126 +46,260 @@
     (and (fixnump p) (fx>= p 1) (fx<= p 512)
          (fx<= (fx+ 1 (fx+ p (fx* p p))) (limits-cap limits))))
 
-  ;; Checks every observed time and status; zero status means right censoring.
-  (def- scan-data ((times f64-vec) (status i64-vec) (hi i64) (i i64) (n i64) (event bool)) -> bool
-    (if (fx= i n) event
-      (let ((x (f64-vec-ref times i)) (d (i64-vec-ref status i)))
-        (and (f64> x 0.0) (num/finite? x) (<= 0 d) (<= d hi)
-             (scan-data times status hi (fx+ i 1) n (or event (not (= d 0))))))))
+  ;; SIMD-vectorized minimum over v[i..n) for finite f64 vectors.
+  (def vec-min-f ((v &f64-vec) (i i64) (n i64) (mn f64)) -> f64
+    (if (fx>= i n) mn
+      (let ((x (f64-vec-ref v i)))
+        (vec-min-f v (fx+ i 1) n (if (f64< x mn) x mn)))))
+
+  ;; SIMD-vectorized maximum over v[i..n) for finite f64 vectors.
+  (def vec-max-f ((v &f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let ((x (f64-vec-ref v i)))
+        (vec-max-f v (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+  ;; Scalar finiteness scan for vectors whose finite lanes overflow f64-vec-sum.
+  (def- fast-finite-scan? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((x (f64-vec-ref v i)))
+          (and (f64= (f64- x x) 0.0) (fast-finite-scan? v (fx+ i 1) n)))))
+
+  ;; Fast SIMD-sum finiteness check with exact scalar fallback on sum overflow.
+  (def fast-finite? ((v &f64-vec) (n i64)) -> bool
+    (if (fx= n 0) t
+      (let ((s (if (fx= n (f64-vec-len v)) (f64-vec-sum v) (f64/ 0.0 0.0))))
+        (if (f64= (f64- s s) 0.0) t (fast-finite-scan? v 0 n)))))
+
+  ;; Checks whether an already validated positive finite time vector has integer endpoints within max-span.
+  (def int-time-range ((times f64-vec) (max-span i64)) -> (values bool i64 i64)
+    (let ((n (f64-vec-len times)))
+      (if (or (fx< n 64) (fx< max-span 2)) (values nil 0 0)
+        (let* ((t0 (f64-vec-ref times 0)) (mn (vec-min-f times 0 n t0)) (mx (vec-max-f times 0 n t0)))
+          (if (not (and (not (f64< mn 1.0)) (not (f64> mx 4503599627370495.0))))
+            (values nil 0 0)
+            (let ((lo (f64->int mn)) (hi (f64->int mx)))
+              (if (and (fixnump lo) (fixnump hi) (f64= mn (f64 lo)) (f64= mx (f64 hi)) (fx>= hi lo))
+                (let ((span (fx+ (fx- hi lo) 1)))
+                  (if (fx<= span max-span) (values t lo span) (values nil 0 0)))
+                (values nil 0 0))))))))
+
+  ;; 8-wide SIMD offset-slice dot product body over validated [i, lim) with step 8.
+  (def- dot8-loop ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (lim i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i lim)
+      (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+      (let ((ia (fx+ ao i)) (ib (fx+ bo i)))
+        (dot8-loop a ao b bo (fx+ i 8) lim
+          (f64+ s0 (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))
+          (f64+ s1 (f64* (f64-vec-ref a (fx+ ia 1)) (f64-vec-ref b (fx+ ib 1))))
+          (f64+ s2 (f64* (f64-vec-ref a (fx+ ia 2)) (f64-vec-ref b (fx+ ib 2))))
+          (f64+ s3 (f64* (f64-vec-ref a (fx+ ia 3)) (f64-vec-ref b (fx+ ib 3))))
+          (f64+ s4 (f64* (f64-vec-ref a (fx+ ia 4)) (f64-vec-ref b (fx+ ib 4))))
+          (f64+ s5 (f64* (f64-vec-ref a (fx+ ia 5)) (f64-vec-ref b (fx+ ib 5))))
+          (f64+ s6 (f64* (f64-vec-ref a (fx+ ia 6)) (f64-vec-ref b (fx+ ib 6))))
+          (f64+ s7 (f64* (f64-vec-ref a (fx+ ia 7)) (f64-vec-ref b (fx+ ib 7))))))))
+
+  ;; Scalar remainder for dot8-off over [i, n).
+  (def- dot8-tail ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (dot8-tail a ao b bo (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))))))
+
+  ;; Computes dot product of a[ao..ao+n) and b[bo..bo+n) via 8-wide SIMD reduction.
+  (def dot8-off ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (n i64)) -> f64
+    (if (or (fx<= n 0) (fx< ao 0) (fx< bo 0) (fx> (fx+ ao n) (f64-vec-len a)) (fx> (fx+ bo n) (f64-vec-len b)))
+      0.0
+      (let ((k (fxand n -8)))
+        (dot8-tail a ao b bo k n (dot8-loop a ao b bo 0 k 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
+
+  ;; Checks every status lane against [0, hi] safely across wide non-fixnum i64 entries.
+  (def- scan-status ((status i64-vec) (hi i64) (i i64) (n i64) (event bool)) -> bool
+    (if (fx>= i n) event
+      (let ((d (i64-vec-ref status i)))
+        (and (fixnump d) (fx>= d 0) (fx<= d hi)
+             (scan-status status hi (fx+ i 1) n (or event (not (fx= d 0))))))))
+
+  ;; Scalar positive-finite time scan when SIMD sum overflows or n is small.
+  (def- scan-times ((times f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((x (f64-vec-ref times i)))
+          (and (f64> x 0.0) (f64= (f64- x x) 0.0) (scan-times times (fx+ i 1) n)))))
 
   ;; Rejects misaligned or over-budget vectors and optionally requires a failure.
   (def (valid-data? a) ((times f64-vec) (status i64-vec) (hi int) (need-event bool) (limits a)) -> bool
     (let ((n (f64-vec-len times)) (cap (limits-cap limits)))
       (and (fixnump hi) (fx>= hi 1) (fx> n 0) (fx<= n cap) (fx= n (i64-vec-len status))
-           (scan-data times status hi 0 n (not need-event)))))
+           (let ((t-ok (if (fx>= n 64)
+                         (let ((s (f64-vec-sum times)))
+                           (if (f64= (f64- s s) 0.0)
+                             (f64> (vec-min-f times 0 n (f64-vec-ref times 0)) 0.0)
+                             (scan-times times 0 n)))
+                         (scan-times times 0 n))))
+             (and t-ok (scan-status status hi 0 n (not need-event)))))))
 
   ;; Checks the flat, row-major design without overflow or division by zero.
   (def (valid-design? a) ((x f64-vec) (n int) (p int) (limits a)) -> bool
     (let ((cap (limits-cap limits)) (nx (f64-vec-len x)))
       (and (fixnump n) (fixnump p) (fx> n 0) (fx<= n cap) (fx>= p 0) (fx<= p 512)
-           (fx<= nx cap) (fx= nx (fx* n p)) (num/finite-vector? x))))
+           (fx<= nx cap) (fx= nx (fx* n p)) (fast-finite? x nx))))
 
-  ;; Initializes an identity permutation in a single pass.
-  (def- indices ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx= i n) v (indices (i64-vec-set v i i) (fx+ i 1) n)))
+  ;; Initializes an i32 identity permutation in a single pass.
+  (def- indices32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) v (indices32 (i32-vec-set v i i) (fx+ i 1) n)))
 
-  ;; Merges two adjacent runs stably, preferring the earlier index on equal keys.
-  (def- merge-run ((keys f64-vec) (src i64-vec) (dst !i64-vec) (a i64) (mid i64) (b i64) (end i64) (k i64)) -> !i64-vec
+  ;; Merges two adjacent i32 index runs stably, preferring the earlier index on equal keys.
+  (def- merge-run32 ((keys f64-vec) (src &i32-vec) (dst !i32-vec) (a i64) (mid i64) (b i64) (end i64) (k i64)) -> !i32-vec
     (if (and (fx= a mid) (fx= b end)) dst
       (let ((left? (and (fx< a mid) (or (fx= b end)
-                    (not (f64< (f64-vec-ref keys (i64-vec-ref src b)) (f64-vec-ref keys (i64-vec-ref src a))))))))
+                    (not (f64< (f64-vec-ref keys (i32-vec-ref src b)) (f64-vec-ref keys (i32-vec-ref src a))))))))
         (if left?
-          (merge-run keys src (i64-vec-set dst k (i64-vec-ref src a)) (fx+ a 1) mid b end (fx+ k 1))
-          (merge-run keys src (i64-vec-set dst k (i64-vec-ref src b)) a mid (fx+ b 1) end (fx+ k 1))))))
+          (merge-run32 keys src (i32-vec-set dst k (i32-vec-ref src a)) (fx+ a 1) mid b end (fx+ k 1))
+          (merge-run32 keys src (i32-vec-set dst k (i32-vec-ref src b)) a mid (fx+ b 1) end (fx+ k 1))))))
 
-  ;; Traverses one bottom-up mergesort pass without retaining any sub-runs.
-  (def- merge-pass ((keys f64-vec) (src i64-vec) (dst !i64-vec) (i i64) (n i64) (w i64)) -> !i64-vec
-    (if (fx= i n) dst
-      (let* ((mid (if (fx< (fx+ i w) n) (fx+ i w) n))
-             (end (if (fx< (fx+ mid w) n) (fx+ mid w) n)))
-        (merge-pass keys src (merge-run keys src dst i mid mid end i) end n w))))
+  ;; Traverses one bottom-up mergesort pass over slice [lo, hi) writing into dst[lo..hi).
+  (def- merge-pass32 ((keys f64-vec) (src &i32-vec) (dst !i32-vec) (i i64) (hi i64) (w i64)) -> !i32-vec
+    (if (fx>= i hi) dst
+      (let* ((mid (if (fx< (fx+ i w) hi) (fx+ i w) hi))
+             (end (if (fx< (fx+ mid w) hi) (fx+ mid w) hi)))
+        (merge-pass32 keys src (merge-run32 keys src dst i mid mid end i) end hi w))))
 
-  ;; Doubles the run width until the permutation is fully sorted.
-  (def- merge-width ((keys f64-vec) (src i64-vec) (n i64) (w i64)) -> i64-vec
+  ;; Copies src[lo..hi) into dst[0..hi-lo) in place.
+  (def- copy-from-slice32 ((src &i32-vec) (dst !i32-vec) (lo i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst (copy-from-slice32 src (i32-vec-set dst i (i32-vec-ref src (fx+ lo i))) lo (fx+ i 1) cnt)))
+
+  ;; Copies src[0..cnt) into dst[lo..lo+cnt) in place.
+  (def- copy-to-slice32 ((src i32-vec) (dst !i32-vec) (lo i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst (copy-to-slice32 src (i32-vec-set dst (fx+ lo i) (i32-vec-ref src i)) lo (fx+ i 1) cnt)))
+
+  ;; Sorts src[0..n) stably by keys via bottom-up merge sort using ping-pong buffer tmp.
+  (def- merge-loop32 ((keys f64-vec) (src !i32-vec) (tmp !i32-vec) (n i64) (w i64)) -> i32-vec
     (if (fx>= w n) src
-      (merge-width keys (merge-pass keys src (i64-vec-make n 0) 0 n w) n (fx* 2 w))))
+      (merge-loop32 keys (merge-pass32 keys src tmp 0 n w) src n (fxshl w 1))))
 
-  ;; Increments histogram lane k of the radix workspace w (a variable) in place.
-  (defmacro radix-bump (w k)
-    `(let ((rb-k ,k)) (i64-vec-set ,w rb-k (fx+ (i64-vec-ref ,w rb-k) 1))))
+  ;; Bottom-up stable i32 merge sort over [0, n).
+  (def- merge-order32 ((keys f64-vec) (n i64)) -> i32-vec
+    (merge-loop32 keys (indices32 (i32-vec-make n 0) 0 n) (i32-vec-make n 0) n 1))
 
-  ;; Single-latch radix-load directly from bytes-from-tvec (zero strbuf copy, single back-edge keeps #505/#pwf intact):
-  ;; folds -0.0 to +0.0, flags NaN in w[c + 12288] = 1 for merge-sort fallback, and counts all 6 radix histograms.
-  (def- radix-load ((s str) (i i64) (n i64) (hb i64) (p i64) (c i64) (w !i64-vec)) -> !i64-vec
-    (if (fx>= i n) w
-      (let* ((off (fxshl i 3)) (lo (bytes-u32-at s off)) (hi0 (bytes-u32-at s (fx+ off 4)))
-             (pos-fin (fx< hi0 2146435072)))
-        (if (and (not pos-fin) (fx= (fxand hi0 2146435072) 2146435072)
-                 (or (not (fx= (fxand hi0 1048575) 0)) (not (fx= lo 0))))
-          (i64-vec-set w (fx+ c 12288) 1)
-          (let* ((hi (if (and (not pos-fin) (fx= hi0 2147483648) (fx= lo 0)) 0 hi0))
-                 (neg (and (not pos-fin) (fx>= hi 2147483648)))
-                 (h (if neg (fxxor hi 4294967295) (fx+ hi 2147483648)))
-                 (l (if neg (fxxor lo 4294967295) lo))
-                 ((a !i64-vec) (i64-vec-set (i64-vec-set w (fx+ hb i) h) (fx+ p i) (fxor (fxshl l 23) i)))
-                 ((w1 !i64-vec) (radix-bump a (fx+ c (fxand l 2047))))
-                 ((w2 !i64-vec) (radix-bump w1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))))
-                 ((w3 !i64-vec) (radix-bump w2 (fx+ c (fx+ 4096 (fxshr l 22)))))
-                 ((w4 !i64-vec) (radix-bump w3 (fx+ c (fx+ 6144 (fxand h 2047)))))
-                 ((w5 !i64-vec) (radix-bump w4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047))))))
-            (radix-load s (fx+ i 1) n hb p c (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22))))))))))
+  ;; Counts exact integer occurrences of keys[0..n) in [lo, lo+span), flagging hist[span] = 1 on any fractional key.
+  (def- int-hist32 ((keys f64-vec) (i i64) (n i64) (lo i64) (span i64) (hist !i32-vec)) -> !i32-vec
+    (if (fx>= i n) hist
+      (let* ((x (f64-vec-ref keys i)) (k (f64->int x)) (b (fx- k lo)))
+        (if (and (fixnump k) (f64= x (f64 k)) (fx>= b 0) (fx< b span))
+          (int-hist32 keys (fx+ i 1) n lo span (i32-vec-set hist b (fx+ (i32-vec-ref hist b) 1)))
+          (i32-vec-set hist span 1)))))
 
-  ;; Turns one histogram into exclusive bucket offsets in place.
-  (def- radix-scan ((w !i64-vec) (k i64) (end i64) (acc i64)) -> !i64-vec
-    (if (fx>= k end) w
-      (let ((v (i64-vec-ref w k)))
-        (radix-scan (i64-vec-set w k acc) (fx+ k 1) end (fx+ acc v)))))
+  ;; Turns an i32 histogram into exclusive prefix offsets in place.
+  (def- prefix-scan32 ((h !i32-vec) (k i64) (nb i64) (acc i64)) -> !i32-vec
+    (if (fx>= k nb) h
+      (let ((v (i32-vec-ref h k)))
+        (prefix-scan32 (i32-vec-set h k acc) (fx+ k 1) nb (fx+ acc v)))))
 
-  ;; Stable scatter of the n packed words at lane so into lane dst, bucketed by the digit (word >> shift) & mask
-  ;; through the offsets at lane cb: one word per row, with its key half above the row bits.
-  (def- radix-move ((w !i64-vec) (so i64) (dst i64) (cb i64) (shift i64) (mask i64) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) w
-      (let* ((x (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (fxand (fxshr x shift) mask))) (pos (i64-vec-ref w slot)))
-        (radix-move (i64-vec-set (i64-vec-set w slot (fx+ pos 1)) (fx+ dst pos) x) so dst cb shift mask (fx+ i 1) n))))
-
-  ;; Rekeys the n packed words at lane so in place from their low key halves to the high halves at lane hb + row.
-  (def- radix-rekey ((w !i64-vec) (so i64) (hb i64) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) w
-      (let* ((j (fx+ so i)) (r (fxand (i64-vec-ref w j) 8388607)))
-        (radix-rekey (i64-vec-set w j (fxor (fxshl (i64-vec-ref w (fx+ hb r)) 23) r)) so hb (fx+ i 1) n))))
-
-  ;; Runs the LSD passes for digits k..5 (lo32 first), skipping any digit that every key shares; the words switch
-  ;; to their high key halves before digit 3. Returns the lane of the sorted words and the workspace.
-  (def- radix-passes ((w !i64-vec) (so i64) (dst i64) (hb i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
-    (if (fx>= k 6) (cons so w)
-      (let* (((v !i64-vec) (if (fx= k 3) (radix-rekey w so hb 0 n) w))
-             (shift (fx+ 23 (fx* 11 (fxmod k 3)))) (mask (if (fx= (fxmod k 3) 2) 1023 2047)) (cb (fx+ c (fx* 2048 k)))
-             (first (fxand (fxshr (i64-vec-ref v so) shift) mask)))
-        (if (fx= (i64-vec-ref v (fx+ cb first)) n)
-          (radix-passes v so dst hb c (fx+ k 1) n)
-          (radix-passes (radix-move (radix-scan v cb (fx+ cb 2048) 0) so dst cb shift mask 0 n) dst so hb c (fx+ k 1) n)))))
-
-  ;; Copies the sorted row indices out of the final word region.
-  (def- radix-indices ((w i64-vec) (so i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  ;; Scatters indices 0..n-1 stably into out using integer key offsets hist[k - lo].
+  (def- int-scatter32 ((keys f64-vec) (i i64) (n i64) (lo i64) (hist !i32-vec) (out !i32-vec)) -> i32-vec
     (if (fx>= i n) out
-      (radix-indices w so (fx+ i 1) n (i64-vec-set out i (fxand (i64-vec-ref w (fx+ so i)) 8388607)))))
+      (let* ((b (fx- (f64->int (f64-vec-ref keys i)) lo)) (pos (i32-vec-ref hist b)))
+        (int-scatter32 keys (fx+ i 1) n lo (i32-vec-set hist b (fx+ pos 1)) (i32-vec-set out pos i)))))
 
-  ;; Stable LSD radix argsort of 2 <= n < 2^23 keys given as IEEE-754 bytes; falls back to merge sort if NaN seen.
-  (def- radix-order ((keys f64-vec) (s str) (n i64)) -> i64-vec
-    (let* ((hb (fx* 2 n)) (c (fx* 3 n))
-           ((w0 !i64-vec) (radix-load s 0 n hb 0 c (i64-vec-make (fx+ c 12289) 0))))
-      (if (not (fx= (i64-vec-ref w0 (fx+ c 12288)) 0))
-        (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1)
-        (let ((r (radix-passes w0 0 n hb c 0 n)))
-          (radix-indices (cdr r) (car r) 0 n (i64-vec-make n 0))))))
+  ;; Monotone linear bucket index in [0, nb) for finite x >= mn and finite positive scale.
+  (def- bucket-idx ((x f64) (mn f64) (scale f64) (nb i64)) -> i64
+    (let ((raw (f64* (f64- x mn) scale)))
+      (if (not (f64> raw 0.0)) 0
+        (let ((k (f64->int raw)))
+          (if (and (fixnump k) (fx< k nb)) k (fx- nb 1))))))
 
-  ;; Sorts indices of already validated keys in O(n log n) time and O(n) live space: a radix sort on bytes-from-tvec
-  ;; bits for 64 or more NaN-free keys when 6 n + 12288 lanes fit the per-vector cap, otherwise stable merge sort.
-  (def time-order ((keys f64-vec) (cap i64)) -> i64-vec
+  ;; Counts occurrences in each linear bucket [0, nb).
+  (def- lin-hist32 ((keys f64-vec) (i i64) (n i64) (mn f64) (scale f64) (nb i64) (hist !i32-vec)) -> !i32-vec
+    (if (fx>= i n) hist
+      (let ((b (bucket-idx (f64-vec-ref keys i) mn scale nb)))
+        (lin-hist32 keys (fx+ i 1) n mn scale nb (i32-vec-set hist b (fx+ (i32-vec-ref hist b) 1))))))
+
+  ;; Writes exclusive prefix sums into sc[0..nb) (starts) and sc[nb..2*nb) (cursors) in place.
+  (def- prefix-scan32-dup ((sc !i32-vec) (k i64) (nb i64) (acc i64)) -> !i32-vec
+    (if (fx>= k nb) sc
+      (let ((v (i32-vec-ref sc k)))
+        (prefix-scan32-dup (i32-vec-set (i32-vec-set sc k acc) (fx+ nb k) acc) (fx+ k 1) nb (fx+ acc v)))))
+
+  ;; Refines each linear bucket [sc[b], sc[nb + b]) stably with insertion sort or merge sort.
+  (def- refine-buckets32 ((keys f64-vec) (sc &i32-vec) (b i64) (nb i64) (ord !i32-vec)) -> i32-vec
+    (if (fx>= b nb) ord
+      (let* ((lo (i32-vec-ref sc b)) (hi (i32-vec-ref sc (fx+ nb b))) (cnt (fx- hi lo)))
+        (cond
+          ((fx<= cnt 1) (refine-buckets32 keys sc (fx+ b 1) nb ord))
+          ((fx<= cnt 64)
+           (refine-buckets32 keys sc (fx+ b 1) nb (ins-sort32 keys ord lo (fx+ lo 1) hi)))
+          ((same-key32? keys ord (fx+ lo 1) hi (f64-vec-ref keys (i32-vec-ref ord lo)))
+           (refine-buckets32 keys sc (fx+ b 1) nb ord))
+          (t
+           (let* (((sub !i32-vec) (copy-from-slice32 ord (i32-vec-make cnt 0) lo 0 cnt))
+                  (sorted (merge-loop32 keys sub (i32-vec-make cnt 0) cnt 1)))
+             (refine-buckets32 keys sc (fx+ b 1) nb (copy-to-slice32 sorted ord lo 0 cnt))))))))
+
+  ;; Scatters indices 0..n-1 stably into ord by linear bucket, then refines every bucket in place.
+  (def- lin-scatter32 ((keys f64-vec) (i i64) (n i64) (mn f64) (scale f64) (nb i64)
+                      (sc !i32-vec) (ord !i32-vec)) -> i32-vec
+    (if (fx>= i n) (refine-buckets32 keys sc 0 nb ord)
+      (let* ((b (fx+ nb (bucket-idx (f64-vec-ref keys i) mn scale nb))) (pos (i32-vec-ref sc b)))
+        (lin-scatter32 keys (fx+ i 1) n mn scale nb (i32-vec-set sc b (fx+ pos 1)) (i32-vec-set ord pos i)))))
+
+  ;; Shifts elements strictly greater than key-i right by one inside ord[lo..j+1].
+  (def- ins-shift32 ((keys f64-vec) (ord !i32-vec) (lo i64) (j i64) (id-i i64) (key-i f64)) -> !i32-vec
+    (if (fx< j lo) (i32-vec-set ord lo id-i)
+      (let ((id-j (i32-vec-ref ord j)))
+        (if (f64> (f64-vec-ref keys id-j) key-i)
+          (ins-shift32 keys (i32-vec-set ord (fx+ j 1) id-j) lo (fx- j 1) id-i key-i)
+          (i32-vec-set ord (fx+ j 1) id-i)))))
+
+  ;; Stable insertion sort on ord[lo..hi) using strict greater-than comparisons.
+  (def- ins-sort32 ((keys f64-vec) (ord !i32-vec) (lo i64) (i i64) (hi i64)) -> !i32-vec
+    (if (fx>= i hi) ord
+      (let* ((id-i (i32-vec-ref ord i)) (key-i (f64-vec-ref keys id-i)))
+        (ins-sort32 keys (ins-shift32 keys ord lo (fx- i 1) id-i key-i) lo (fx+ i 1) hi))))
+
+  ;; True when every index in ord[i..hi) maps to the exact same key value as ref.
+  (def- same-key32? ((keys f64-vec) (ord &i32-vec) (i i64) (hi i64) (ref f64)) -> bool
+    (or (fx>= i hi) (and (f64= (f64-vec-ref keys (i32-vec-ref ord i)) ref) (same-key32? keys ord (fx+ i 1) hi ref))))
+
+  ;; Linear-bucket stable argsort over finite keys with mn < mx; falls back to merge sort on scale overflow.
+  (def- linear-order32 ((keys f64-vec) (n i64) (mn f64) (mx f64) (cap i64)) -> i32-vec
+    (let* ((diff (f64- mx mn))
+           (nb0 (let ((t0 (fxshr n 2))) (cond ((fx< t0 256) 256) ((fx> t0 8192) 8192) (t t0))))
+           (nb (if (fx< (fxshr cap 1) nb0) (fxshr cap 1) nb0))
+           (scale (if (and (fx>= nb 2) (f64> diff 0.0) (f64= (f64- diff diff) 0.0))
+                    (f64/ (f64 (fx- nb 1)) diff) 0.0)))
+      (if (not (and (f64> scale 0.0) (f64= (f64- scale scale) 0.0)))
+        (merge-order32 keys n)
+        (let* (((h !i32-vec) (lin-hist32 keys 0 n mn scale nb (i32-vec-make (fxshl nb 1) 0)))
+               ((sc !i32-vec) (prefix-scan32-dup h 0 nb 0)))
+          (lin-scatter32 keys 0 n mn scale nb sc (i32-vec-make n 0))))))
+
+  ;; Stable ascending argsort returning compact i32-vec: integer counting sort, linear bucket sort, or merge sort.
+  (def order-i32 ((keys f64-vec) (cap i64)) -> i32-vec
     (let ((n (f64-vec-len keys)))
-      (if (or (fx< n 64) (fx> n 5590357) (fx> (fx+ (fx* 6 n) 12288) cap))
-        (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1)
-        (radix-order keys (bytes-from-tvec keys 0 n) n))))
+      (cond
+        ((fx<= n 1) (indices32 (i32-vec-make n 0) 0 n))
+        ((or (fx< n 64) (fx> n cap) (not (fast-finite? keys n))) (merge-order32 keys n))
+        (t
+         (let* ((k0 (f64-vec-ref keys 0)) (mn (vec-min-f keys 0 n k0)) (mx (vec-max-f keys 0 n k0)))
+           (if (f64= mn mx)
+             (indices32 (i32-vec-make n 0) 0 n)
+             (let* ((int-ok (and (not (f64< mn -4503599627370495.0)) (not (f64> mx 4503599627370495.0))))
+                    (lo (if int-ok (f64->int mn) 0)) (hi (if int-ok (f64->int mx) -1))
+                    (span (if (and int-ok (fixnump lo) (fixnump hi) (f64= mn (f64 lo)) (f64= mx (f64 hi)) (fx>= hi lo))
+                            (fx+ (fx- hi lo) 1) 0)))
+               (if (and (fx>= span 2) (fx<= span 65536) (fx<= (fx+ span 1) cap))
+                 (let (((h !i32-vec) (int-hist32 keys 0 n lo span (i32-vec-make (fx+ span 1) 0))))
+                   (if (not (fx= (i32-vec-ref h span) 0))
+                     (linear-order32 keys n mn mx cap)
+                     (int-scatter32 keys 0 n lo (prefix-scan32 h 0 span 0) (i32-vec-make n 0))))
+                 (linear-order32 keys n mn mx cap)))))))))
+
+  ;; Widens a compact i32 permutation into i64-vec for public time-order callers.
+  (def- widen-order ((src i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (widen-order src (fx+ i 1) n (i64-vec-set out i (i32-vec-ref src i)))))
+
+  ;; Sorts indices of already validated keys stably in ascending order.
+  (def time-order ((keys f64-vec) (cap i64)) -> i64-vec
+    (let* ((o32 (order-i32 keys cap)) (n (i32-vec-len o32)))
+      (widen-order o32 0 n (i64-vec-make n 0))))
 
   ;; Reads one permutation entry only after checking its packed word and time bounds.
   (def- key-at? ((times f64-vec) (order i64-vec) (i i64) (key f64)) -> bool
@@ -465,6 +600,20 @@
                     (fx= (fxmod nx p) 0) (fx= (fx/ nx p) n))) x
         (anchor-from-row ts x p (first-failure ts e 0 n -1)))))
 
+  ;; Finds the first failure row in an ascending compact i32 time permutation (-1 if none).
+  (def- first-ordered-failure32 ((e i64-vec) (o i32-vec) (i i64) (n i64)) -> i64
+    (if (fx= i n) -1
+      (let ((id (i32-vec-ref o i)))
+        (if (and (fx>= id 0) (fx< id n) (fx= (i64-vec-ref e id) 1)) id
+          (first-ordered-failure32 e o (fx+ i 1) n)))))
+
+  ;; Same anchor translation as anchor-design, locating the earliest failure from an ascending i32 time order o.
+  (def anchor-design-ordered32 ((ts f64-vec) (e i64-vec) (x f64-vec) (o i32-vec) (p int)) -> f64-vec
+    (let ((n (f64-vec-len ts)) (nx (f64-vec-len x)))
+      (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n) (fx= (i32-vec-len o) n)
+                    (fx= (fxmod nx p) 0) (fx= (fx/ nx p) n))) x
+        (anchor-from-row ts x p (first-ordered-failure32 e o 0 n)))))
+
   ;; Same anchor translation as anchor-design, locating the earliest failure from an ascending time order o.
   (def anchor-design-ordered ((ts f64-vec) (e i64-vec) (x f64-vec) (o i64-vec) (p int)) -> f64-vec
     (let ((n (f64-vec-len ts)) (nx (f64-vec-len x)))
@@ -488,18 +637,24 @@
         (if (num/finite-vector? v) v x))
       x))
 
+  ;; Applies one undamped Cholesky Newton update from a packed derivative slab st to parameters v.
+  (def newton-step ((st f64-vec) (v f64-vec) (p i64)) -> (r/Result f64-vec str)
+    (if (not (valid-derivatives? st p))
+      (r/Err "survival: invalid Newton derivatives")
+      (let* ((pp (fx* p p))
+             (score (copy-span st (f64-vec-make p 0.0) 1 0 p))
+             (info (copy-span st (f64-vec-make pp 0.0) (fx+ p 1) 0 pp)))
+        (match (direction info score p 0.0 0)
+          ((r/Err err) (r/Err err))
+          ((r/Ok d) (r/Ok (axpy v d 1.0 (f64-vec-make p 0.0) 0 p)))))))
+
   ;; Executes full Newton sweeps from a well-scaled start, without convergence-based early exit.
   (def- fixed-loop ((eval (fn (f64-vec) f64-vec)) (v f64-vec) (p i64) (left i64)) -> (r/Result f64-vec str)
     (if (fx= left 0)
       (if (num/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite Newton iterate"))
-      (let* ((st (funcall eval v)) (pp (fx* p p)))
-        (if (not (valid-derivatives? st p))
-          (r/Err "survival: invalid Newton derivatives")
-          (let ((score (copy-span st (f64-vec-make p 0.0) 1 0 p))
-                (info (copy-span st (f64-vec-make pp 0.0) (fx+ p 1) 0 pp)))
-            (match (direction info score p 0.0 0)
-              ((r/Err err) (r/Err err))
-              ((r/Ok d) (fixed-loop eval (axpy v d 1.0 (f64-vec-make p 0.0) 0 p) p (fx- left 1)))))))))
+      (match (newton-step (funcall eval v) v p)
+        ((r/Err err) (r/Err err))
+        ((r/Ok next) (fixed-loop eval next p (fx- left 1))))))
 
   ;; Supports fixed-work, reproducible comparisons of the same likelihood kernels.
   (def (fixed-newton a) ((eval (fn (f64-vec) f64-vec)) (start f64-vec) (sweeps int) (limits a)) -> (r/Result f64-vec str)

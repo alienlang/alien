@@ -137,12 +137,47 @@
            (let (((xn1 !f64-vec) (sim-next-x! a b xcur u uoff n m0 0 xnext)))
              (simulate-loop a b c0 d0 n m0 p0 u (fx+ k 1) steps xn1 xcur o1)))))))
 
+  ;; Register-resident 4-state, 2-input, 2-output LTI simulation loop (bit-exact with sim-dot, zero per-step state memory).
+  (def- sim-loop-422 ((a &f64-vec) (b &f64-vec) (c0 &f64-vec) (d0 &f64-vec) (u &f64-vec)
+                      (k i64) (steps i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= k steps) (r/Ok out)
+      (let* ((uo (fxshl k 1)) (u0 (f64-vec-ref u uo)) (u1 (f64-vec-ref u (fx+ uo 1)))
+             (y0 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref c0 0) x0) (f64* (f64-vec-ref c0 1) x1))
+                                   (f64* (f64-vec-ref c0 2) x2)) (f64* (f64-vec-ref c0 3) x3))
+                       (f64+ (f64* (f64-vec-ref d0 0) u0) (f64* (f64-vec-ref d0 1) u1))))
+             (y1 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref c0 4) x0) (f64* (f64-vec-ref c0 5) x1))
+                                   (f64* (f64-vec-ref c0 6) x2)) (f64* (f64-vec-ref c0 7) x3))
+                       (f64+ (f64* (f64-vec-ref d0 2) u0) (f64* (f64-vec-ref d0 3) u1))))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set out uo y0) (fx+ uo 1) y1)))
+        (cond
+          ((not (and (f64= (f64- x0 x0) 0.0) (f64= (f64- x1 x1) 0.0) (f64= (f64- x2 x2) 0.0) (f64= (f64- x3 x3) 0.0)
+                     (f64= (f64- y0 y0) 0.0) (f64= (f64- y1 y1) 0.0)))
+           (r/Err "sysid: LTI simulation overflow"))
+          ((fx= (fx+ k 1) steps) (r/Ok o1))
+          (t
+           (let ((nx0 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref a 0) x0) (f64* (f64-vec-ref a 1) x1))
+                                        (f64* (f64-vec-ref a 2) x2)) (f64* (f64-vec-ref a 3) x3))
+                            (f64+ (f64* (f64-vec-ref b 0) u0) (f64* (f64-vec-ref b 1) u1))))
+                 (nx1 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref a 4) x0) (f64* (f64-vec-ref a 5) x1))
+                                        (f64* (f64-vec-ref a 6) x2)) (f64* (f64-vec-ref a 7) x3))
+                            (f64+ (f64* (f64-vec-ref b 2) u0) (f64* (f64-vec-ref b 3) u1))))
+                 (nx2 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref a 8) x0) (f64* (f64-vec-ref a 9) x1))
+                                        (f64* (f64-vec-ref a 10) x2)) (f64* (f64-vec-ref a 11) x3))
+                            (f64+ (f64* (f64-vec-ref b 4) u0) (f64* (f64-vec-ref b 5) u1))))
+                 (nx3 (f64+ (f64+ (f64+ (f64+ (f64* (f64-vec-ref a 12) x0) (f64* (f64-vec-ref a 13) x1))
+                                        (f64* (f64-vec-ref a 14) x2)) (f64* (f64-vec-ref a 15) x3))
+                            (f64+ (f64* (f64-vec-ref b 6) u0) (f64* (f64-vec-ref b 7) u1)))))
+             (sim-loop-422 a b c0 d0 u (fx+ k 1) steps nx0 nx1 nx2 nx3 o1)))))))
+
   ;; Evolves the discrete-time recurrence from the explicitly supplied initial state with zero per-step allocation.
   (def- simulate ((z SysidLtiData) (x f64-vec) (u f64-vec) (k i64) (steps i64) (cap i64) (out !f64-vec))
     -> (r/Result f64-vec str)
     (let ((n (at z 0)) (m0 (at z 1)) (p0 (at z 2)))
-      (simulate-loop (at z 3) (at z 4) (at z 5) (at z 6) n m0 p0 u k steps
-                     (blit (f64-vec-make n 0.0) x 0 0 n) (f64-vec-make n 0.0) out)))
+      (if (and (fx= n 4) (fx= m0 2) (fx= p0 2))
+        (sim-loop-422 (at z 3) (at z 4) (at z 5) (at z 6) u k steps
+                      (f64-vec-ref x 0) (f64-vec-ref x 1) (f64-vec-ref x 2) (f64-vec-ref x 3) out)
+        (simulate-loop (at z 3) (at z 4) (at z 5) (at z 6) n m0 p0 u k steps
+                       (blit (f64-vec-make n 0.0) x 0 0 n) (f64-vec-make n 0.0) out))))
 
   ;; Simulates sample-major control rows; each output is emitted before advancing the state.
   (def (sysid-lti-sim a b) ((model a) (initial f64-vec) (u f64-vec) (steps int) (limits b)) -> (r/Result f64-vec str)
@@ -214,7 +249,7 @@
         (r/Err "sysid: ERA order exceeds numerical Hankel rank")
         (let* ((stride (len s))
                (ut (c/mat-trans u rows stride)) (ui (inverse-half ut s n rows cap)) (vi (inverse-half v s n cols cap))
-               (a (c/mat-mul-t (c/mat-mul ui h1 n rows cols) vi n cols n))
+               (a (c/mat-mul-t (d/sysid-mat-mul ui h1 n rows cols) vi n cols n))
                (b (d/sysid-tabulate (fx* n m0) cap (lambda ((i i64)) -> f64
                     (let ((j (fx/ i m0))) (f64* (f64sqrt (f64-vec-ref s j)) (f64-vec-ref v (fx+ (fx* j cols) (fxmod i m0))))))))
                (c0 (d/sysid-tabulate (fx* p0 n) cap (lambda ((i i64)) -> f64
@@ -436,7 +471,7 @@
         ((r/Err e) (r/Err e))
         ((r/Ok w)
          (let* ((past (block a fu cols rows wp cap)) (coeff (block w (fx* fu fy) fy wp fy cap))
-                (o (c/mat-mul past coeff rows wp fy)))
+                (o (d/sysid-mat-mul past coeff rows wp fy)))
            (state-sequence o u y rows h n m0 p0 p))))))
 
   ;; Bounds every distinct N4SID workspace before building windows or an operator.
