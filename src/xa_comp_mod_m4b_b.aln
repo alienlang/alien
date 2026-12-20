@@ -1212,7 +1212,7 @@
   (if (null bks) (xa-air-list-to-vec (reverse acc))
     (xa-air-m4b-mk-res-tasks (cdr bks) cands thin cres (cons (list (car bks) cands thin cres) acc))))
 ;; Sequential `xa-air-m4b-inline-air-fns` loop emitting exact callsite `#('I-from ...)` events when `on-p`.
-(def- xa-air-m4b-inline-air-seq-on (fns cands thin cres cand-prov snap acc ev)
+(def xa-air-m4b-inline-air-seq-on (fns cands thin cres cand-prov snap acc ev)
   (if (null fns)
     (cons (reverse acc) ev)
     (let* ((fn (car fns)) (ro (xa-air-m4b-inline-air-one-res-on fn cands thin (xa-air-m4b-caller-res cres fn) t))
