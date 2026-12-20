@@ -11,7 +11,7 @@
           ptx-hdr-ver ptx-mod-for
           decl-params load-params nonnull-params head-full
           ovf-lines factor-lines product-lines cmp-lines need-lines extra-lines
-          align-chk align-chks guard-core guard-cta-std guard-bx-zy
+          align-chk align-chks guard-core guard-core-small guard-cta-std guard-bx-zy
           guard-ntid-1d guard-grid-1d guard-nonnull guard-f32-pos
           split-range-u64 addr ld-elem st-elem unpack2 pack2
           shfl-op shfl-sum8 shfl-sum32 shfl-max32
@@ -203,29 +203,41 @@
                     (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
               (decl-params (cdr ps) allow-f32)))))
 
-  ;; Loads slice ptrs (%rd<rd>.., lens %rd<rd+len-off>..), u32 (%r<ru>..), and optional f32 (%f<rf>..).
-  (def load-params ((ps (list any)) (rd i64) (ru i64) (rf i64) (len-off i64) (allow-f32 bool)) -> (list str)
-    (if (null ps) nil
+  ;; Tail-recursive helper for load-params.
+  (def- load-params-go ((ps (list any)) (rd i64) (ru i64) (rf i64) (len-off i64) (allow-f32 bool) (acc (list str)))
+      -> (list str)
+    (if (null ps) (reverse acc)
       (let ((k (car (car ps))) (n (cdr (car ps))))
         (cond
           ((eq k 'u32)
-           (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]"))
-                 (load-params (cdr ps) rd (fx+ ru 1) rf len-off allow-f32)))
+           (load-params-go (cdr ps) rd (fx+ ru 1) rf len-off allow-f32
+                           (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]")) acc)))
           ((and allow-f32 (eq k 'f32))
-           (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]"))
-                 (load-params (cdr ps) rd ru (fx+ rf 1) len-off allow-f32)))
-          (t (let ((reg (rg "rd" rd)))
-               (append (il (cat "ld.param.u64 " reg ", [p_" n "]|cvta.to.global.u64 " reg ", " reg
-                                "|ld.param.u64 " (rg "rd" (fx+ rd len-off)) ", [p_" n "_len]"))
-                       (load-params (cdr ps) (fx+ rd 1) ru rf len-off allow-f32))))))))
+           (load-params-go (cdr ps) rd ru (fx+ rf 1) len-off allow-f32
+                           (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]")) acc)))
+          (t (let* ((reg (rg "rd" rd))
+                    (a1 (cons (ins (cat "ld.param.u64 " reg ", [p_" n "]")) acc))
+                    (a2 (cons (ins (cat "cvta.to.global.u64 " reg ", " reg)) a1))
+                    (a3 (cons (ins (cat "ld.param.u64 " (rg "rd" (fx+ rd len-off)) ", [p_" n "_len]")) a2)))
+               (load-params-go (cdr ps) (fx+ rd 1) ru rf len-off allow-f32 a3)))))))
+
+  ;; Loads slice ptrs (%rd<rd>.., lens %rd<rd+len-off>..), u32 (%r<ru>..), and optional f32 (%f<rf>..).
+  (def load-params ((ps (list any)) (rd i64) (ru i64) (rf i64) (len-off i64) (allow-f32 bool)) -> (list str)
+    (load-params-go ps rd ru rf len-off allow-f32 nil))
+
+  ;; Tail-recursive helper for nonnull-params.
+  (def- nonnull-params-go ((ps (list any)) (tmp-rd str) (pred str) (allow-f32 bool) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (if (or (eq k 'u32) (and allow-f32 (eq k 'f32))) (nonnull-params-go (cdr ps) tmp-rd pred allow-f32 acc)
+          (let* ((a1 (cons (ins (cat "ld.param.u64 " tmp-rd ", [p_" n "]")) acc))
+                 (a2 (cons (ins (cat "setp.eq.u64 " pred ", " tmp-rd ", 0")) a1))
+                 (a3 (cons (ins (cat "@" pred " trap")) a2)))
+            (nonnull-params-go (cdr ps) tmp-rd pred allow-f32 a3))))))
 
   ;; Emits NULL-pointer traps for every slice parameter in ps using scratch tmp-rd and pred.
   (def nonnull-params ((ps (list any)) (tmp-rd str) (pred str) (allow-f32 bool)) -> (list str)
-    (if (null ps) nil
-      (let ((k (car (car ps))) (n (cdr (car ps))))
-        (if (or (eq k 'u32) (and allow-f32 (eq k 'f32))) (nonnull-params (cdr ps) tmp-rd pred allow-f32)
-          (append (il (cat "ld.param.u64 " tmp-rd ", [p_" n "]|setp.eq.u64 " pred ", " tmp-rd ", 0|@" pred " trap"))
-                  (nonnull-params (cdr ps) tmp-rd pred allow-f32))))))
+    (nonnull-params-go ps tmp-rd pred allow-f32 nil))
 
   ;; Emits .visible .entry header, .maxntid, register banks, optional aligned .shared, and init moves.
   (def head-full ((name str) (params (list str)) (threads i64)
@@ -233,26 +245,35 @@
                   (smem-name str) (smem-bytes i64) (smem-reg str) (hzero-reg str)) -> (list str)
     (cat-lines
       (list (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
-                  (cat ".maxntid " (str threads) ", 1, 1") "{")
-            (il (cat ".reg .pred %p<" (str np) ">|.reg .b16 %h<" (str nh) ">|.reg .b32 %r<" (str nr)
-                     ">|.reg .b64 %rd<" (str nrd) ">|.reg .f32 %f<" (str nf) ">"))
+                  (cat ".maxntid " (str threads) ", 1, 1") "{"
+                  (cat "  .reg .pred %p<" (str np) ">;") (cat "  .reg .b16 %h<" (str nh) ">;")
+                  (cat "  .reg .b32 %r<" (str nr) ">;") (cat "  .reg .b64 %rd<" (str nrd) ">;")
+                  (cat "  .reg .f32 %f<" (str nf) ">;"))
             (if (fx> smem-bytes 0) (list (cat "  .shared .align 16 .b8 " smem-name "[" (str smem-bytes) "];")) nil)
             (if (and (fx> smem-bytes 0) (fx> (len smem-reg) 0)) (list (ins (cat "mov.u32 " smem-reg ", " smem-name))) nil)
             (if (fx> (len hzero-reg) 0) (list (ins (cat "mov.b16 " hzero-reg ", 0"))) nil))))
 
   ;; Or-s p-acc when rd-acc exceeds u32 max (2^32 - 1).
   (def ovf-lines ((p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
-    (il (cat "setp.gt.u64 " p-tmp ", " rd-acc ", 4294967295|or.pred " p-acc ", " p-acc ", " p-tmp)))
+    (list (ins (cat "setp.gt.u64 " p-tmp ", " rd-acc ", 4294967295"))
+          (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp))))
+
+  ;; Tail-recursive helper for factor-lines.
+  (def- factor-lines-go ((fs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (acc (list str)))
+      -> (list str)
+    (if (null fs) (reverse acc)
+      (let* ((f (car fs))
+             (a1 (if (equal (sub f 0 1) "%")
+                   (cons (ins (cat "mul.lo.u64 " rd-acc ", " rd-acc ", " rd-tmp))
+                         (cons (ins (cat "cvt.u64.u32 " rd-tmp ", " f)) acc))
+                   (cons (ins (cat "mul.lo.u64 " rd-acc ", " rd-acc ", " f)) acc)))
+             (a2 (cons (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp))
+                       (cons (ins (cat "setp.gt.u64 " p-tmp ", " rd-acc ", 4294967295")) a1))))
+        (factor-lines-go (cdr fs) p-acc p-tmp rd-acc rd-tmp a2))))
 
   ;; Multiplies rd-acc by each remaining u32 factor register or integer immediate with overflow checks.
   (def factor-lines ((fs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str)) -> (list str)
-    (if (null fs) nil
-      (let ((f (car fs)))
-        (append (if (equal (sub f 0 1) "%")
-                  (il (cat "cvt.u64.u32 " rd-tmp ", " f "|mul.lo.u64 " rd-acc ", " rd-acc ", " rd-tmp))
-                  (list (ins (cat "mul.lo.u64 " rd-acc ", " rd-acc ", " f))))
-                (ovf-lines p-acc p-tmp rd-acc)
-                (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))))
+    (factor-lines-go fs p-acc p-tmp rd-acc rd-tmp nil))
 
   ;; Emits rd-acc = product of fs (u32 registers or integer immediates) checking 32-bit overflow.
   (def product-lines ((fs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
@@ -265,70 +286,154 @@
        (cons (ins (cat "cvt.u64.u32 " rd-acc ", " (car fs))) (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))
       (t (cons (ins (cat "mov.u64 " rd-acc ", " (car fs))) (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))))
 
+  ;; Tail-recursive helper for cmp-lines.
+  (def- cmp-lines-go ((fs (list str)) (needs (list any)) (p-acc str) (p-tmp str) (rd-acc str) (acc (list str)))
+      -> (list str)
+    (cond ((null needs) (reverse acc))
+          ((equal (cdr (car needs)) fs)
+           (let* ((a1 (cons (ins (cat "setp.lt.u64 " p-tmp ", " (car (car needs)) ", " rd-acc)) acc))
+                  (a2 (cons (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp)) a1)))
+             (cmp-lines-go fs (cdr needs) p-acc p-tmp rd-acc a2)))
+          (t (cmp-lines-go fs (cdr needs) p-acc p-tmp rd-acc acc))))
+
   ;; Or-s p-acc for every (len-reg . factors) need matching fs whose slice is shorter than rd-acc.
   (def cmp-lines ((fs (list str)) (needs (list any)) (p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
-    (cond ((null needs) nil)
-          ((equal (cdr (car needs)) fs)
-           (append (il (cat "setp.lt.u64 " p-tmp ", " (car (car needs)) ", " rd-acc "|or.pred " p-acc ", " p-acc ", " p-tmp))
-                   (cmp-lines fs (cdr needs) p-acc p-tmp rd-acc)))
-          (t (cmp-lines fs (cdr needs) p-acc p-tmp rd-acc))))
+    (cmp-lines-go fs needs p-acc p-tmp rd-acc nil))
 
-  ;; Appends length-prefixed factor strings into !strbuf for collision-free map keys.
-  (def- fs-key-go! ((xs (list str)) (b !strbuf)) -> str
-    (if (null xs) (strbuf-to-str b)
-      (let* ((s (car xs))
-             ((b1 !strbuf) (strbuf-push-str! b (str (len s))))
-             ((b2 !strbuf) (strbuf-push-byte! b1 58))
-             ((b3 !strbuf) (strbuf-push-str! b2 s))
-             ((b4 !strbuf) (strbuf-push-byte! b3 1)))
-        (fs-key-go! (cdr xs) b4))))
+  ;; True when list xs has at most k elements (walks at most k+1 cells in O(k)).
+  (def- list-at-most-p ((xs (list any)) (k i64)) -> bool
+    (cond ((null xs) t) ((fx<= k 0) nil) (t (list-at-most-p (cdr xs) (fx- k 1)))))
 
-  ;; Encodes a factor list uniquely as a map key via length-prefixed items.
-  (def- fs-key ((fs (list str))) -> str (fs-key-go! fs (strbuf-new 32)))
+  ;; True when factor list fs appears in seen (used only on the bounded <=16 fast path).
+  (def- fs-mem-p ((fs (list str)) (seen (list (list str)))) -> bool
+    (cond ((null seen) nil) ((equal (car seen) fs) t) (t (fs-mem-p fs (cdr seen)))))
 
-  ;; Builds a HAMT map of already-emitted factor-list keys in O(M).
-  (def- done-set ((done (list (list str))) (m (map str bool))) -> (map str bool)
-    (if (null done) m (done-set (cdr done) (put m (fs-key (car done)) t))))
+  ;; Tail-recursive <=16 fast path for need-lines: zero strbuf/sort allocation, O(1) stack.
+  (def- need-lines-small ((rest (list any)) (all (list any)) (done (list (list str)))
+                          (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool) (acc (list str))) -> (list str)
+    (if (null rest) (reverse acc)
+      (let ((fs (cdr (car rest))))
+        (if (fs-mem-p fs done)
+          (need-lines-small (cdr rest) all done p-acc p-tmp rd-acc rd-tmp wide2 acc)
+          (let* ((acc1 (rev-prepend (product-lines fs p-acc p-tmp rd-acc rd-tmp wide2) acc))
+                 (acc2 (rev-prepend (cmp-lines fs all p-acc p-tmp rd-acc) acc1)))
+            (need-lines-small (cdr rest) all (cons fs done) p-acc p-tmp rd-acc rd-tmp wide2 acc2))))))
 
-  ;; Groups (len-reg . factors) needs by factors in O(N) while preserving first-seen factor order.
-  (def- group-needs ((needs (list any)) (skip (map str bool)) (groups (map str (list str)))
-                     (order (list (pair str (list str)))))
-      -> (pair (list (pair str (list str))) (map str (list str)))
-    (if (null needs) (cons (reverse order) groups)
-      (let* ((nd (car needs)) (lr (car nd)) (fs (cdr nd)) (k (fs-key fs)))
+  ;; Returns an empty live-need trie node: (list subtree-live-count terminal-len-regs children-map).
+  (def- trie-empty () -> (list any) (list 0 nil (map)))
+
+  ;; Looks up factor list fs in a live-need trie in O(LCP + 1) expected time, O(1) stack, zero allocations.
+  (def- trie-get ((node (list any)) (fs (list str))) -> (list str)
+    (if (null fs) (car (cdr node))
+      (let ((kids (car (cdr (cdr node)))) (f (car fs)))
+        (if (has kids f) (trie-get (get kids f) (cdr fs)) nil))))
+
+  ;; Zips an updated child trie node back to root along trail, incrementing subtree counts when is-new is true.
+  (def- trie-zip-add ((trail (list any)) (child (list any)) (is-new bool)) -> (list any)
+    (if (null trail) child
+      (let* ((frame (car trail)) (p (car frame)) (f (cdr frame))
+             (pc (car p)) (pl (car (cdr p))) (pk (car (cdr (cdr p)))))
+        (trie-zip-add (cdr trail) (list (if is-new (fx+ pc 1) pc) pl (put pk f child)) is-new))))
+
+  ;; Inserts (lr . fs) into the trie via an explicit zipper (O(|fs|) expected time, O(1) stack).
+  (def- trie-add-go ((node (list any)) (fs (list str)) (lr str) (trail (list any))) -> (pair (list any) bool)
+    (if (null fs)
+      (let* ((c (car node)) (lrs (car (cdr node))) (kids (car (cdr (cdr node))))
+             (is-new (null lrs))
+             (leaf (list (if is-new (fx+ c 1) c) (cons lr lrs) kids)))
+        (cons (trie-zip-add trail leaf is-new) is-new))
+      (let* ((kids (car (cdr (cdr node)))) (f (car fs))
+             (nxt (if (has kids f) (get kids f) (trie-empty))))
+        (trie-add-go nxt (cdr fs) lr (cons (cons node f) trail)))))
+
+  ;; Zips a deleted child node back to root, decrementing counts and pruning any depleted subtree at every depth.
+  (def- trie-zip-del ((trail (list any)) (child (list any))) -> (list any)
+    (if (null trail) child
+      (let* ((frame (car trail)) (p (car frame)) (f (cdr frame))
+             (pc (car p)) (pl (car (cdr p))) (pk (car (cdr (cdr p))))
+             (pk2 (if (fx<= (car child) 0) (del pk f) (put pk f child))))
+        (trie-zip-del (cdr trail) (list (fx- pc 1) pl pk2)))))
+
+  ;; Removes an existing terminal factor list fs and prunes depleted prefix subtrees (O(|fs|) expected time, O(1) stack).
+  (def- trie-del-go ((node (list any)) (fs (list str)) (trail (list any))) -> (list any)
+    (if (null fs)
+      (let ((c (car node)) (kids (car (cdr (cdr node)))))
+        (trie-zip-del trail (list (fx- c 1) nil kids)))
+      (let* ((kids (car (cdr (cdr node)))) (f (car fs)))
+        (trie-del-go (get kids f) (cdr fs) (cons (cons node f) trail)))))
+
+  ;; Groups (len-reg . factors) needs into a live factor-list trie in O(N * K) expected time and O(1) stack.
+  (def- group-needs ((needs (list any)) (root (list any)) (order (list (list str))) (cnt i64)) -> (list any)
+    (if (null needs) (list (reverse order) root cnt)
+      (let* ((nd (car needs)) (lr (car nd)) (fs (cdr nd))
+             (res (trie-add-go root fs lr nil))
+             (root2 (car res))
+             (is-new (cdr res)))
+        (group-needs (cdr needs) root2 (if is-new (cons fs order) order) (if is-new (fx+ cnt 1) cnt)))))
+
+  ;; Single pass over done removing matched groups from the live trie: O(1) pointer-dup skip,
+  ;; O(LCP + 1) early prefix rejection with zero allocation on misses, full prefix pruning on hits, and alive == 0 exit.
+  (def- drop-done ((done (list (list str))) (root (list any)) (alive i64)
+                   (prev (list str)) (has-prev bool)) -> (list any)
+    (if (or (null done) (fx<= alive 0))
+      root
+      (let ((d (car done)))
         (cond
-          ((has skip k) (group-needs (cdr needs) skip groups order))
-          ((has groups k) (group-needs (cdr needs) skip (put groups k (cons lr (get groups k))) order))
-          (t (group-needs (cdr needs) skip (put groups k (list lr)) (cons (cons k fs) order)))))))
+          ((and has-prev (eq d prev))
+           (drop-done (cdr done) root alive prev t))
+          ((not (null (trie-get root d)))
+           (drop-done (cdr done) (trie-del-go root d nil) (fx- alive 1) d t))
+          (t (drop-done (cdr done) root alive d t))))))
 
-  ;; Emits length-comparison instructions for a list of len-regs in O(K).
-  (def- cmp-len-regs ((lrs (list str)) (p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
-    (if (null lrs) nil
-      (append (il (cat "setp.lt.u64 " p-tmp ", " (car lrs) ", " rd-acc "|or.pred " p-acc ", " p-acc ", " p-tmp))
-              (cmp-len-regs (cdr lrs) p-acc p-tmp rd-acc))))
+  ;; Prepends elements of xs in reverse onto acc in O(|xs|) time and O(1) stack.
+  (def- rev-prepend ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
 
-  ;; Emits grouped factor products and their slice-length comparisons in O(N).
-  (def- emit-need-groups ((order (list (pair str (list str)))) (groups (map str (list str)))
-                          (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
-    (if (null order) nil
-      (let* ((item (car order)) (k (car item)) (fs (cdr item)))
-        (append (product-lines fs p-acc p-tmp rd-acc rd-tmp wide2)
-                (cmp-len-regs (reverse (get groups k)) p-acc p-tmp rd-acc)
-                (emit-need-groups (cdr order) groups p-acc p-tmp rd-acc rd-tmp wide2)))))
+  ;; Tail-recursive length-comparison emitter accumulating reversed lines into acc.
+  (def- cmp-len-regs-go ((lrs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (acc (list str))) -> (list str)
+    (if (null lrs) acc
+      (let ((l0 (ins (cat "setp.lt.u64 " p-tmp ", " (car lrs) ", " rd-acc)))
+            (l1 (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp))))
+        (cmp-len-regs-go (cdr lrs) p-acc p-tmp rd-acc (cons l1 (cons l0 acc))))))
 
-  ;; Emits each distinct factor product once and compares every slice length needing it in O(N).
+  ;; Tail-recursive emitter over surviving factor lists in exact first-seen order (O(N * K) expected time, O(1) stack).
+  (def- emit-need-groups ((order (list (list str))) (root (list any))
+                          (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool) (acc (list str)))
+      -> (list str)
+    (if (null order) (reverse acc)
+      (let* ((fs (car order)) (lrs (trie-get root fs)))
+        (if (null lrs)
+          (emit-need-groups (cdr order) root p-acc p-tmp rd-acc rd-tmp wide2 acc)
+          (let* ((acc1 (rev-prepend (product-lines fs p-acc p-tmp rd-acc rd-tmp wide2) acc))
+                 (acc2 (cmp-len-regs-go (reverse lrs) p-acc p-tmp rd-acc acc1)))
+            (emit-need-groups (cdr order) root p-acc p-tmp rd-acc rd-tmp wide2 acc2))))))
+
+  ;; Emits each distinct factor product once and compares every slice length needing it.
+  ;; Indexes only the D <= N distinct needed factor lists in a live trie and scans the visited prefix of done
+  ;; once with O(LCP + 1) zero-alloc miss rejection, prefix pruning, and alive == 0 early exit (O(1) stack).
   (def need-lines ((needs (list any)) (done (list (list str)))
                    (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
-    (if (null needs) nil
-      (let* ((skip (done-set done (map)))
-             (g (group-needs needs skip (map) nil)))
-        (emit-need-groups (car g) (cdr g) p-acc p-tmp rd-acc rd-tmp wide2))))
+    (cond
+      ((null needs) nil)
+      ((or (null (cdr needs)) (and (null done) (list-at-most-p needs 16)))
+       (need-lines-small needs needs done p-acc p-tmp rd-acc rd-tmp wide2 nil))
+      (t (let* ((g (group-needs needs (trie-empty) nil 0))
+                (order (car g))
+                (root0 (car (cdr g)))
+                (cnt (car (cdr (cdr g))))
+                (root (if (null done) root0 (drop-done done root0 cnt nil nil))))
+           (emit-need-groups order root p-acc p-tmp rd-acc rd-tmp wide2 nil)))))
+
+  ;; Tail-recursive helper for extra-lines.
+  (def- extra-lines-go ((xs (list (list str))) (p-acc str) (p-tmp str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let* ((acc1 (rev-prepend (map-ins (car xs)) acc))
+             (acc2 (cons (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp)) acc1)))
+        (extra-lines-go (cdr xs) p-acc p-tmp acc2))))
 
   ;; Emits each extra bound check (whose last instruction sets p-tmp) or-ed into p-acc.
   (def extra-lines ((xs (list (list str))) (p-acc str) (p-tmp str)) -> (list str)
-    (if (null xs) nil
-      (append (map-ins (car xs)) (list (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp)))
-              (extra-lines (cdr xs) p-acc p-tmp))))
+    (extra-lines-go xs p-acc p-tmp nil))
 
   ;; Element-alignment check for slice pointer reg against alignment mask (esz - 1).
   (def align-chk ((reg str) (mask i64) (rd-tmp str) (p-tmp str)) -> (list str)
@@ -343,6 +448,15 @@
                    (needs (list any)) (extra (list (list str)))) -> (list str)
     (append (need-lines needs nil p-acc p-tmp rd-acc rd-tmp wide2)
             (extra-lines extra p-acc p-tmp) (list (ins (cat "@" p-acc " trap")))))
+
+  ;; Bounded-size variant of guard-core for fixed small kernel need lists (|needs| <= 16, done = nil);
+  ;; fails closed above 16 entries and avoids linking the general HAMT path into standalone emitters.
+  (def guard-core-small ((p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)
+                         (needs (list any)) (extra (list (list str)))) -> (list str)
+    (if (not (list-at-most-p needs 16))
+      (error "cuda_ptx_util: guard-core-small: needs length > 16; use guard-core")
+      (append (need-lines-small needs needs nil p-acc p-tmp rd-acc rd-tmp wide2 nil)
+              (extra-lines extra p-acc p-tmp) (list (ins (cat "@" p-acc " trap"))))))
 
   ;; Emits one optional %ntid/%nctaid != 1 check folded into p-acc.
   (def- dim1-chk ((on bool) (r str) (sreg str) (p-acc str) (p-tmp str)) -> (list str)
@@ -400,38 +514,49 @@
 
   ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
   (def addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
-    (il (cat "mul.wide.u32 " out ", " idx ", " (str esz) "|add.u64 " out ", " out ", " base)))
+    (list (ins (cat "mul.wide.u32 " out ", " idx ", " (str esz)))
+          (ins (cat "add.u64 " out ", " out ", " base))))
 
   ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst.
   (def ld-elem ((dt sym) (dst str) (base str) (idx str) (rd-tmp str) (hzero str)) -> (list str)
     (append (addr rd-tmp base idx (dt-esz dt))
             (cond ((eq dt 'f32) (list (ins (cat "ld.global.nc.f32 " dst ", [" rd-tmp "]"))))
-                  ((eq dt 'bf16) (il (cat "ld.global.nc.b16 %h0, [" rd-tmp "]|mov.b32 " dst ", {" hzero ", %h0}")))
-                  (t (il (cat "ld.global.nc.b16 %h0, [" rd-tmp "]|cvt.f32.f16 " dst ", %h0"))))))
+                  ((eq dt 'bf16) (list (ins (cat "ld.global.nc.b16 %h0, [" rd-tmp "]"))
+                                       (ins (cat "mov.b32 " dst ", {" hzero ", %h0}"))))
+                  (t (list (ins (cat "ld.global.nc.b16 %h0, [" rd-tmp "]"))
+                           (ins (cat "cvt.f32.f16 " dst ", %h0")))))))
 
   ;; Stores f32 register src into element idx of global slice base (dtype dt).
   (def st-elem ((dt sym) (base str) (idx str) (src str) (rd-tmp str)) -> (list str)
     (append (addr rd-tmp base idx (dt-esz dt))
             (if (eq dt 'f32) (list (ins (cat "st.global.f32 [" rd-tmp "], " src)))
-              (il (cat "cvt.rn." (str dt) ".f32 %h1, " src "|st.global.b16 [" rd-tmp "], %h1")))))
+              (list (ins (cat "cvt.rn." (str dt) ".f32 %h1, " src))
+                    (ins (cat "st.global.b16 [" rd-tmp "], %h1"))))))
 
   ;; Unpacks one 16-bit pair register b32 into two f32 registers (clobbers %h0, %h1).
   (def unpack2 ((dt sym) (f0 str) (f1 str) (b32 str) (hzero str)) -> (list str)
     (if (eq dt 'bf16)
-      (il (cat "mov.b32 {%h0, %h1}, " b32 "|mov.b32 " f0 ", {" hzero ", %h0}|mov.b32 " f1 ", {" hzero ", %h1}"))
-      (il (cat "mov.b32 {%h0, %h1}, " b32 "|cvt.f32.f16 " f0 ", %h0|cvt.f32.f16 " f1 ", %h1"))))
+      (list (ins (cat "mov.b32 {%h0, %h1}, " b32)) (ins (cat "mov.b32 " f0 ", {" hzero ", %h0}"))
+            (ins (cat "mov.b32 " f1 ", {" hzero ", %h1}")))
+      (list (ins (cat "mov.b32 {%h0, %h1}, " b32)) (ins (cat "cvt.f32.f16 " f0 ", %h0"))
+            (ins (cat "cvt.f32.f16 " f1 ", %h1")))))
 
   ;; Packs two f32 registers into one 16-bit pair b32 register using half temps h0, h1.
   (def pack2 ((dt sym) (dst str) (f0 str) (f1 str) (h0 str) (h1 str)) -> (list str)
     (let ((ds (if (eq dt 'bf16) "bf16" "f16")))
-      (il (cat "cvt.rn." ds ".f32 " h0 ", " f0 "|cvt.rn." ds ".f32 " h1 ", " f1
-               "|mov.b32 " dst ", {" h0 ", " h1 "}"))))
+      (list (ins (cat "cvt.rn." ds ".f32 " h0 ", " f0)) (ins (cat "cvt.rn." ds ".f32 " h1 ", " f1))
+            (ins (cat "mov.b32 " dst ", {" h0 ", " h1 "}")))))
+
+  ;; Tail-recursive helper for shfl-op.
+  (def- shfl-op-go ((op str) (reg str) (tmp str) (ds (list i64)) (acc (list str))) -> (list str)
+    (if (null ds) (reverse acc)
+      (let ((l0 (ins (cat "shfl.sync.bfly.b32 " tmp ", " reg ", " (str (car ds)) ", 31, 0xffffffff")))
+            (l1 (ins (cat op " " reg ", " reg ", " tmp))))
+        (shfl-op-go op reg tmp (cdr ds) (cons l1 (cons l0 acc))))))
 
   ;; Warp butterfly reduction of f32 reg with op using tmp across delta list ds.
   (def shfl-op ((op str) (reg str) (tmp str) (ds (list i64))) -> (list str)
-    (if (null ds) nil
-      (append (il (cat "shfl.sync.bfly.b32 " tmp ", " reg ", " (str (car ds)) ", 31, 0xffffffff|" op " " reg ", " reg ", " tmp))
-              (shfl-op op reg tmp (cdr ds)))))
+    (shfl-op-go op reg tmp ds nil))
 
   ;; Full-warp butterfly sum across 8 lanes (deltas 4, 2, 1).
   (def shfl-sum8 ((reg str) (tmp str)) -> (list str) (shfl-op "add.rn.f32" reg tmp '(4 2 1)))
@@ -529,5 +654,4 @@
              (r (funcall load-fn nm (funcall get-ptx k) (funcall get-thr k))))
         (cond ((not (eq (car r) 'ok)) r)
               ((and check-pos (not (fx> (cdr r) 0))) (cons 'err (cat err-pfx nm)))
-              (t (load-kspecs! load-fn (cdr ks) get-name get-ptx get-thr err-pfx check-pos (put acc nm (cdr r))))))))
-)
+              (t (load-kspecs! load-fn (cdr ks) get-name get-ptx get-thr err-pfx check-pos (put acc nm (cdr r)))))))))
