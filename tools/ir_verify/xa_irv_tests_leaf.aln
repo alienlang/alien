@@ -2899,21 +2899,35 @@
           '(movz 16 0 0) '(stp-off 19 16 29 -2) '(movz 19 8 0) (list 'bl rt-nm)
           '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
 
-;; Positive x86-64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers preserve `aux.fx`, and `rt_ffi_write_bytes` is NHR-safe.
+;; Positive x86-64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers preserve `aux.fx`, `rt_ffi_write_bytes` is NHR-safe,
+;; and a `meta-ngc=1` zero-CS 0-root mini-frame teardown (`pop rbp`) clears `rc-frame` (1024) before merging with frameless entry.
 (def xav-pol-pos-ffi-fx-nhr-cases () -> list
-  (cons (list "ffi-pos-nhr-write-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffp_wb" "rt_ffi_write_bytes"))
-    (xav-a64-csp-lmap
-      (lambda (nm) (list (cat "ffi-pos-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffp_" nm) nm)))
-      (xav-ffi-fx-ret-27-names))))
+  (let ((zcw-ok
+          (xav-pol-dump "xfn_zcw_ok" 1
+            '((0 "xfn_zcw_ok") (13 7 7) (5 "e" 10)
+              (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_w1d_val_to_low_u64") (1 4 5) (19 5)
+              (0 10) (4 0 7) (21)))))
+    (cons (list "zcw-pos-rc-teardown-merge" nil zcw-ok)
+      (cons (list "ffi-pos-nhr-write-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffp_wb" "rt_ffi_write_bytes"))
+        (xav-a64-csp-lmap
+          (lambda (nm) (list (cat "ffi-pos-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffp_" nm) nm)))
+          (xav-ffi-fx-ret-27-names))))))
 
-;; Negative x86-64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `imul` into `rbx`, and allocating `rt_ffi_read_bytes` rejects NHR.
+;; Negative x86-64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `imul` into `rbx`, allocating `rt_ffi_read_bytes` rejects NHR,
+;; and a running-count slot store `(142 5 -8 0)` after `pop rbp` mini-frame teardown is rejected fail-closed.
 (def xav-pol-neg-ffi-fx-nhr-cases () -> list
   (let ((fx-msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
-        (nhr-msg "R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"))
-    (cons (list "ffi-neg-nhr-read-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffn_rb" "rt_ffi_read_bytes") nhr-msg)
-      (xav-a64-csp-lmap
-        (lambda (nm) (list (cat "ffi-neg-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffn_" nm) nm) fx-msg))
-        (xav-ffi-non-fx-14-names)))))
+        (nhr-msg "R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+        (zcw-bad
+          (xav-pol-dump "xfn_zcw_bad" 1
+            '((0 "xfn_zcw_bad")
+              (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_w1d_val_to_low_u64") (1 4 5) (19 5)
+              (142 5 -8 0) (4 0 7) (21)))))
+    (cons (list "zcw-neg-rc-post-pop-store" nil zcw-bad "GC slot count store outside a running-count frame body")
+      (cons (list "ffi-neg-nhr-read-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffn_rb" "rt_ffi_read_bytes") nhr-msg)
+        (xav-a64-csp-lmap
+          (lambda (nm) (list (cat "ffi-neg-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffn_" nm) nm) fx-msg))
+          (xav-ffi-non-fx-14-names))))))
 
 ;; Positive AArch64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers return fixnums, and `rt_ffi_write_bytes` is strict-noalloc.
 (def xav-a64-csp-pos-ffi-fx-cases () -> list
