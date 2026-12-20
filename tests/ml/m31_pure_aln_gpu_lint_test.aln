@@ -76,6 +76,29 @@
         76)
       70)))
 
+;; Computes x^(2^k) via k repeated squarings for exact BigInt boundary fixture generation.
+(def- test-pow2-sq ((x any) (k i64)) -> any
+  (if (fx<= k 0) x (test-pow2-sq (* x x) (fx- k 1))))
+
+;; Writes one file into a fresh clean fixture under base/name and returns (cons dir mf).
+(def- make-case-fixture ((base str) (name str) (rel str) (content str)) -> (pair str str) (!fs !fs-ro !try)
+  (let* ((d (sh/path-join base name))
+         (mf (make-clean-fixture d)))
+    (sh/write-atomic (sh/path-join d rel) content 420)
+    (cons d mf)))
+
+;; Verifies a single-file synthetic case fails with expected tag.
+(def- assert-case-fails! ((base str) (name str) (rel str) (content str) (lbl str) (tag str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let ((dm (make-case-fixture base name rel content)))
+    (assert-fails-with! lbl (car dm) (cdr dm) tag)))
+
+;; Verifies a single-file synthetic case passes cleanly.
+(def- assert-case-passes! ((base str) (name str) (rel str) (content str) (lbl str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let ((dm (make-case-fixture base name rel content)))
+    (assert-passes! lbl (car dm) (cdr dm))))
+
 ;; Tests core clean fixture and original 8 negative regression cases.
 (def- test-core-fixtures! ((base str)) -> bool (!fs !fs-ro !exec !try)
   (let* ((d1 (sh/path-join base "f1_clean"))
@@ -481,6 +504,570 @@
               (fx= (at r-ok 0) 0))))
   t)
 
+;; Tests >64-bit positive/negative BigInt smuggling, byte-packer forms, and single-element APTXZ1 detection.
+(def- test-bigint-and-byte-packer-smuggling! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((d43 (sh/path-join base "f43_wide_bigint_elf"))
+         (mf43 (make-clean-fixture d43)))
+    (sh/write-atomic (sh/path-join d43 "ext/ml/kernels/wide_elf.aln")
+                     "(def- bad () 21756157235808681994645143552)\n"
+                     420)
+    (assert-fails-with! "bare >64-bit positive BigInt ELF magic rejected" d43 mf43 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d43b (sh/path-join base "f43b_wide_bigint_vec"))
+         (mf43b (make-clean-fixture d43b)))
+    (sh/write-atomic (sh/path-join d43b "ext/ml/kernels/wide_vec.aln")
+                     "(def- bad () -> any #(21756157235808681994645143552))\n"
+                     420)
+    (assert-fails-with! "vector >64-bit positive BigInt ELF magic rejected" d43b mf43b "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d43c (sh/path-join base "f43c_wide_bigint_neg"))
+         (mf43c (make-clean-fixture d43c)))
+    (sh/write-atomic (sh/path-join d43c "ext/ml/kernels/wide_neg.aln")
+                     "(def- bad () -> any (list -21560071316230945328204873727))\n"
+                     420)
+    (assert-fails-with! "negative >64-bit BigInt fatbin magic rejected" d43c mf43c "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d43d (sh/path-join base "f43d_wide_bigint_cap"))
+         (mf43d (make-clean-fixture d43d)))
+    (sh/write-atomic (sh/path-join d43d "ext/ml/kernels/wide_cap.aln")
+                     (cat "(def- huge () " (repeat-str "9" 10000) ")\n")
+                     420)
+    (assert-fails-with! "bare >4096 B BigInt rejected by encoded cap" d43d mf43d "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d43e (sh/path-join base "f43e_wide_bigint_pair"))
+         (mf43e (make-clean-fixture d43e)))
+    (sh/write-atomic (sh/path-join d43e "ext/ml/kernels/wide_pair.aln")
+                     (cat "(def- pair2 () -> any #(" (repeat-str "9" 6100) " " (repeat-str "9" 6100) "))\n")
+                     420)
+    (assert-fails-with! "pair of 2.5 KB BigInts in vector rejected by 4096 B cap" d43e mf43e "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d43f (sh/path-join base "f43f_wide_bigint_clean"))
+         (mf43f (make-clean-fixture d43f)))
+    (sh/write-atomic (sh/path-join d43f "ext/ml/kernels/clean_128.aln")
+                     "(def- ok128 () 1267650600228229401496826662165)\n"
+                     420)
+    (assert-passes! "benign 128-bit BigInt without magic passes" d43f mf43f))
+  (assert-case-fails! base "f44_aptxz_i64v" "ext/ml/kernels/aptxz_le.aln"
+                      "(def- bad () -> any (i64-vec 734467549656269183))\n"
+                      "Alien i64-vec LE APTXZ1 magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44b_aptxz_be" "ext/ml/kernels/aptxz_be.aln"
+                      "(def- bad () 9169698639492821258)\n"
+                      "Alien bare BE APTXZ1 magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44c_bu32_elf" "ext/ml/kernels/bu32_elf.aln"
+                      "(def- bad () -> any (bytes-u32 1179403647))\n"
+                      "Alien bytes-u32 ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44d_c_aptxz" "ext/ml/rt_single_aptxz.h"
+                      "static const unsigned long long M[] = { 0x0a315a585450417fULL };\n"
+                      "single-element C u64 APTXZ1 magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44e_i32v_elf" "ext/ml/kernels/i32v_elf.aln"
+                      "(def- bad () -> any (i32-vec 1179403647))\n"
+                      "Alien i32-vec ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44f_bsu32_elf" "ext/ml/kernels/bsu32_elf.aln"
+                      "(def- bad (b i) -> any (bytes-set-u32 b i 1179403647))\n"
+                      "Alien bytes-set-u32 ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44g_bsi64_elf" "ext/ml/kernels/bsi64_elf.aln"
+                      "(def- bad (b i) -> any (bytes-set-i64 b i 5065500092648128512))\n"
+                      "Alien bytes-set-i64 ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f44h_u8su32_elf" "ext/ml/kernels/u8su32_elf.aln"
+                      "(def- bad (v i) -> any (u8-vec-set-u32 v i 1179403647))\n"
+                      "Alien u8-vec-set-u32 ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f44i_noncoll_u32" "ext/ml/kernels/noncoll_u32.aln"
+                       "(def- ok () -> i64 (my-helper 1179403647))\n"
+                       "single u32 in non-collection call passes")
+  t)
+
+;; Tests wide BigInt exact 4096 B / 128 B / 64-bit boundaries, LE+BE magic, negative termination, and dotted tails.
+(def- test-bigint-boundaries-and-order! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((p32768 (test-pow2-sq 2 15))
+         (n32767 (- 0 (/ p32768 2)))
+         (p1024 (test-pow2-sq 2 10))
+         (b127 (- (/ p1024 256) 1))
+         (b128 (/ p1024 2))
+         (b3000 (test-pow2-sq 2 14))
+         (s4096 (str (- p32768 1)))
+         (s4097 (str p32768))
+         (sn4096 (str n32767))
+         (sn4097 (str (- n32767 1)))
+         (s127 (str b127))
+         (s128 (str b128))
+         (sn128 (str (- 0 b128)))
+         (s3000 (str b3000)))
+    (assert-case-passes! base "f51a_neg_bi_ok" "ext/ml/kernels/neg_ok.aln"
+                         "(def- ok () -340282366920938463463374607431768211456)\n"
+                         "negative wide BigInt -(2^128) terminates cleanly and passes")
+    (assert-case-passes! base "f51b_pos_4096_ok" "ext/ml/kernels/pos4096.aln"
+                         (cat "(def- ok () " s4096 ")\n")
+                         "exact 4096 B positive BigInt (2^32768 - 1) passes")
+    (assert-case-fails! base "f51c_pos_4097_fail" "ext/ml/kernels/pos4097.aln"
+                        (cat "(def- bad () " s4097 ")\n")
+                        "4097 B positive BigInt (2^32768) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-passes! base "f51d_neg_4096_ok" "ext/ml/kernels/neg4096.aln"
+                         (cat "(def- ok () " sn4096 ")\n")
+                         "exact 4096 B negative BigInt (-2^32767) passes")
+    (assert-case-fails! base "f51e_neg_4097_fail" "ext/ml/kernels/neg4097.aln"
+                        (cat "(def- bad () " sn4097 ")\n")
+                        "4097 B negative BigInt (-2^32767 - 1) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-passes! base "f51e2_neg_128_32_ok" "ext/ml/kernels/neg128x32.aln"
+                         (cat "(def- ok () -> any #(" (repeat-str (cat sn128 " ") 32) "))\n")
+                         "32 x (-2^1023) exact 4096 B negative BigInt vector passes")
+    (assert-case-fails! base "f51e3_leaf_lo_elf" "ext/ml/kernels/leaflo.aln"
+                        "(def- bad () 18446744074888955263)\n"
+                        "wide BigInt with ELF magic in low 4 bytes rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-passes! base "f51f_zero_chunk_reset" "ext/ml/kernels/zreset.aln"
+                         "(def- ok () 6123721475109208588486894443063411392643072)\n"
+                         "BigInt with ELF halves separated by 8-byte zero chunk passes")
+    (assert-case-fails! base "f51g_misalign_le_elf" "ext/ml/kernels/mle.aln"
+                        "(def- bad () 5569576252367022590629156749312)\n"
+                        "misaligned LE ELF magic inside wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51h_align_be_elf" "ext/ml/kernels/abe.aln"
+                        "(def- bad () 39388372319989016393806774272)\n"
+                        "aligned BE ELF limb inside wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51i_misalign_be_elf" "ext/ml/kernels/mbe.aln"
+                        "(def- bad () 660827230303299438118893515928764416)\n"
+                        "misaligned 15-byte BE ELF inside wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51j_misalign_be_aptxz" "ext/ml/kernels/mba.aln"
+                        "(def- bad () 660746422014713823261787736085169671)\n"
+                        "misaligned 15-byte BE APTXZ1 inside wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51k_misalign_le_aptxz" "ext/ml/kernels/mla.aln"
+                        "(def- bad () 52923964527163122561049188523902471)\n"
+                        "misaligned 15-byte LE APTXZ1 inside wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51l_list_win_cont" "ext/ml/kernels/lwc.aln"
+                        "(def- bad () -> any (list 127 69 76 18446744073709551686))\n"
+                        "list window continuity from fixnums into wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f51m_vec_win_cont" "ext/ml/kernels/vwc.aln"
+                        "(def- bad () -> any #(127 69 76 18446744073709551686))\n"
+                        "vector window continuity from fixnums into wide BigInt rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-passes! base "f52a_u64_max_512_ok" "ext/ml/kernels/u64m.aln"
+                         (cat "(def- ok () -> any #(" (repeat-str "18446744073709551615 " 512) "))\n")
+                         "512 x (2^64 - 1) exact 4096 B vector passes")
+    (assert-case-fails! base "f52a2_u64_max_widen" "ext/ml/kernels/u64mw.aln"
+                        (cat "(def- bad () -> any #(18446744073709551615" (repeat-str " 1" 512) "))\n")
+                        "u64 max widens fixnum run to 8 B (>4096 B)" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f52b_u64_ov_512_fail" "ext/ml/kernels/u64o.aln"
+                        (cat "(def- bad () -> any #(" (repeat-str "18446744073709551616 " 512) "))\n")
+                        "512 x 2^64 (4608 B wide BigInt vector) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-passes! base "f52c_i64_min_512_ok" "ext/ml/kernels/i64m.aln"
+                         (cat "(def- ok () -> any #(" (repeat-str "-9223372036854775808 " 512) "))\n")
+                         "512 x (-2^63) exact 4096 B vector passes")
+    (assert-case-fails! base "f52c2_i64_min_widen" "ext/ml/kernels/i64mw.aln"
+                        (cat "(def- bad () -> any #(-9223372036854775808" (repeat-str " 1" 512) "))\n")
+                        "i64 min widens fixnum run to 8 B (>4096 B)" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f52d_i64_un_512_fail" "ext/ml/kernels/i64u.aln"
+                        (cat "(def- bad () -> any #(" (repeat-str "-9223372036854775809 " 512) "))\n")
+                        "512 x (-2^63 - 1) (4608 B wide BigInt vector) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-passes! base "f52e_550_128b_ok" "ext/ml/kernels/b128ok.aln"
+                         (repeat-str "(def- c () 1267650600228229401496826662165)\n" 550)
+                         "550 benign 128-bit constants (<128 B each) pass without FP")
+    (assert-case-passes! base "f52f_65_127b_ok" "ext/ml/kernels/b127ok.aln"
+                         (repeat-str (cat "(def- c () " s127 ")\n") 65)
+                         "65 x 127 B benign BigInts (<128 B threshold) pass")
+    (assert-case-fails! base "f52g_65_128b_fail" "ext/ml/kernels/b128fail.aln"
+                        (repeat-str (cat "(def- c () " s128 ")\n") 65)
+                        "65 x 128 B BigInts (>8192 B aggregate cap) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f53a_dotted_elf" "ext/ml/kernels/delf.aln"
+                        "(def- bad () -> any '(1 . 21756157235808681994645143552))\n"
+                        "dotted-tail wide BigInt ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f53b_dotted_cap" "ext/ml/kernels/dcap.aln"
+                        (cat "(def- bad () -> any '(1 . " s4097 "))\n")
+                        "dotted-tail >4096 B BigInt rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f53c_dotted_agg" "ext/ml/kernels/dagg.aln"
+                        (repeat-str (cat "(def- bad () -> any '(1 . " s3000 "))\n") 5)
+                        "dotted-tail BigInt aggregate >8192 B rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f53d_dotted_aptxz" "ext/ml/kernels/daptxz.aln"
+                        "(def- bad () -> any '(1 . 734467549656269183))\n"
+                        "dotted-tail 64-bit APTXZ1 magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-passes! base "f53e_dotted_127b_ok" "ext/ml/kernels/d127ok.aln"
+                         (repeat-str (cat "(def- ok () -> any '(1 . " s127 "))\n") 65)
+                         "dotted-tail 65 x 127 B BigInts pass")
+    (assert-case-fails! base "f53f_dotted_128b_fail" "ext/ml/kernels/d128fail.aln"
+                        (repeat-str (cat "(def- bad () -> any '(1 . " s128 "))\n") 65)
+                        "dotted-tail 65 x 128 B BigInts (>8192 B cap) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+    (assert-case-fails! base "f53g_toplevel_bi" "ext/ml/kernels/tbi.aln"
+                        "21756157235808681994645143552\n"
+                        "top-level bare wide BigInt ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+    (assert-case-fails! base "f53h_toplevel_aptxz" "ext/ml/kernels/tap.aln"
+                        "9169698639492821258\n"
+                        "top-level bare 64-bit BE APTXZ1 magic rejected" "[PURE-GPU-SMUGGLE-BIN]"))
+  t)
+
+;; Tests C unary +/- with comments, wide/UTF char arrays, parenthesized elements, and C cast arrays.
+(def- test-c-unary-cast-and-wide-char-smuggling! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((d45 (sh/path-join base "f45_c_unary_plus_elf"))
+         (mf45 (make-clean-fixture d45)))
+    (sh/write-atomic (sh/path-join d45 "ext/ml/rt_plus_elf.h")
+                     "static const unsigned char E[] = { +0x7f, +0x45, +0x4c, +0x46 };\n"
+                     420)
+    (assert-fails-with! "C unary '+' ELF array rejected" d45 mf45 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d45b (sh/path-join base "f45b_c_unary_plus_5k"))
+         (mf45b (make-clean-fixture d45b)))
+    (sh/write-atomic (sh/path-join d45b "ext/ml/rt_plus_5k.h")
+                     (cat "static const unsigned char B[] = { +1" (repeat-str ", +2" 4500) " };\n")
+                     420)
+    (assert-fails-with! "C unary '+' 4501 B array rejected by 4096 B cap" d45b mf45b "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d46 (sh/path-join base "f46_c_neg_space"))
+         (mf46 (make-clean-fixture d46)))
+    (sh/write-atomic (sh/path-join d46 "ext/ml/rt_neg_sp.h")
+                     "static const int F[] = { - /* c */ 1168773808, 0 };\n"
+                     420)
+    (assert-fails-with! "C space/comment after unary '-' fatbin magic rejected" d46 mf46 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d46b (sh/path-join base "f46b_c_stacked_sign"))
+         (mf46b (make-clean-fixture d46b)))
+    (sh/write-atomic (sh/path-join d46b "ext/ml/rt_stack_sign.h")
+                     "static const int F[] = { + - (1168773808), 0 };\n"
+                     420)
+    (assert-fails-with! "C stacked unary signs on parenthesized fatbin magic rejected" d46b mf46b "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d46c (sh/path-join base "f46c_c_neg_paren_widen"))
+         (mf46c (make-clean-fixture d46c)))
+    (sh/write-atomic (sh/path-join d46c "ext/ml/rt_neg_pw.h")
+                     (cat "static const short W[] = { -(255)" (repeat-str ", -(255)" 2500) " };\n")
+                     420)
+    (assert-fails-with! "C negated parenthesized 16-bit elements (>4096 B) rejected" d46c mf46c "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d47 (sh/path-join base "f47_c_wide_chars"))
+         (mf47 (make-clean-fixture d47)))
+    (sh/write-atomic (sh/path-join d47 "ext/ml/rt_wide_c.h")
+                     "static const int E[] = { L'\\x7f', u'E', U'L', u8'F' };\n"
+                     420)
+    (assert-fails-with! "C wide/UTF char-literal ELF array rejected" d47 mf47 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d47b (sh/path-join base "f47b_c_neg_char"))
+         (mf47b (make-clean-fixture d47b)))
+    (sh/write-atomic (sh/path-join d47b "ext/ml/rt_neg_c.h")
+                     "static const unsigned char E[] = { -'\\x81', 'E', 'L', 'F' };\n"
+                     420)
+    (assert-fails-with! "C negated char-literal ELF array rejected" d47b mf47b "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d48 (sh/path-join base "f48_c_cast_paren"))
+         (mf48 (make-clean-fixture d48)))
+    (sh/write-atomic (sh/path-join d48 "ext/ml/rt_cast_elf.h")
+                     "static const unsigned char E[] = { (unsigned char)0x7f, (const unsigned char)0x45, (0x4c), (unsigned char)(+0x46) };\n"
+                     420)
+    (assert-fails-with! "C cast and parenthesized ELF byte array rejected" d48 mf48 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d48b (sh/path-join base "f48b_c_cast_ptx_str"))
+         (mf48b (make-clean-fixture d48b)))
+    (sh/write-atomic (sh/path-join d48b "ext/ml/rt_cast_str.h")
+                     "static const char *P = (const char *)\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                     420)
+    (assert-fails-with! "C cast before PTX string literal still detected" d48b mf48b "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d48c (sh/path-join base "f48c_c_paren_lstr"))
+         (mf48c (make-clean-fixture d48c)))
+    (sh/write-atomic (sh/path-join d48c "ext/ml/rt_paren_lstr.h")
+                     "static const char *P = (R\"d(\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\")d\");\n"
+                     420)
+    (assert-fails-with! "C parenthesized raw PTX string literal still detected" d48c mf48c "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d48e (sh/path-join base "f48e_c_ptr_cast_arr"))
+         (mf48e (make-clean-fixture d48e)))
+    (sh/write-atomic (sh/path-join d48e "ext/ml/rt_ptr_cast.h")
+                     "static const void *A[] = { (const void *)0x464c457f, (void *)0 };\n"
+                     420)
+    (assert-fails-with! "C pointer-cast ELF array rejected" d48e mf48e "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d48f (sh/path-join base "f48f_c_paren_wide_char"))
+         (mf48f (make-clean-fixture d48f)))
+    (sh/write-atomic (sh/path-join d48f "ext/ml/rt_pwide_c.h")
+                     "static const int E[] = { (L'\\x7f'), (u'E'), (U'L'), (u8'F') };\n"
+                     420)
+    (assert-fails-with! "C parenthesized wide/UTF char ELF array rejected" d48f mf48f "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d48d (sh/path-join base "f48d_c_benign_casts"))
+         (mf48d (make-clean-fixture d48d)))
+    (sh/write-atomic (sh/path-join d48d "ext/ml/rt_benign_cast.h")
+                     "static const unsigned char L[4] = { (unsigned char)+1, (unsigned char)-2, (3), L'a' };\nstatic const char *S = (const char *)\"hello\";\n"
+                     420)
+    (assert-passes! "benign C casts, parens, unary signs, and wide chars pass" d48d mf48d))
+  t)
+
+;; Tests HIGH-1 raw-string-after-identifier regressions, C cast ident lexing, unary/negation widths, and FP guards.
+(def- test-high1-raw-string-and-c-guards! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((ptx "\n.version 8.0\n.target sm_80\n.entry k() { ret; }\n"))
+    (assert-case-fails! base "f54a_h1_throw_h" "ext/ml/w.h"
+                        (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 ternary throw R raw PTX (.h) rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54b_h1_throw_cc" "ext/ml/w.cc"
+                        (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 ternary throw R raw PTX (.cc) rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54c_h1_throw_cpp" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 ternary throw R raw PTX (.cpp) rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54d_h1_throw_cu" "ext/ml/w.cu"
+                        (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 ternary throw R raw PTX (.cu) rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54e_h1_u8R" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : (throw u8R\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 throw u8R raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54f_h1_LR" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : (throw LR\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 throw LR raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54g_h1_uR" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : (throw uR\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 throw uR raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54h_h1_UR" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : (throw UR\"x(" ptx ")x\"); }\n")
+                        "HIGH-1 throw UR raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54i_h1_macro" "ext/ml/w.cpp"
+                        (cat "#define EMPTY_MACRO\nconst char *p = (EMPTY_MACRO R\"x(" ptx ")x\");\n")
+                        "HIGH-1 empty macro before R raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54j_h1_or" "ext/ml/w.cpp"
+                        (cat "const char *g(bool q) { return (q or R\"x(" ptx ")x\") ? \"a\" : \"b\"; }\n")
+                        "HIGH-1 q or R raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+    (assert-case-fails! base "f54k_h1_dbl_paren" "ext/ml/w.cpp"
+                        (cat "int g(int c) { return c ? c : ((throw u8R\"d(" ptx ")d\")); }\n")
+                        "HIGH-1 double-paren throw u8R raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]"))
+  (assert-case-fails! base "f55a_cast_uint8" "ext/ml/c1.h"
+                      "static const uint8_t E[] = { (uint8_t)0x7f, (uint8_t)0x45, (uint8_t)0x4c, (uint8_t)0x46 };\n"
+                      "C cast with digits (uint8_t) ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55b_cast_id_bounds" "ext/ml/c2.h"
+                      "static const unsigned char E[] = { 0x7f, (_u8)0x45, (A_t)0x4c, (Z_t)0x46 };\n"
+                      "C casts with _/A/Z leading type names rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55b2_cast_id_lower" "ext/ml/c2b.h"
+                      "static const unsigned char E[] = { 0x7f, (a_t)0x45, (z_t)0x4c, 0x46 };\n"
+                      "C casts with a/z leading type names rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55c_plus_char" "ext/ml/c3.h"
+                      "static const unsigned char E[] = { +'\\x7f', +'E', +'L', +'F' };\n"
+                      "C unary '+' on char literals ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55d_plus_paren" "ext/ml/c4.h"
+                      "static const unsigned char E[] = { +(0x7f), +(0x45), +(0x4c), +(0x46) };\n"
+                      "C unary '+' on parenthesized ints ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55d2_char_hi_bit" "ext/ml/c5.h"
+                      "static const unsigned char F[] = { '\\xba', '\\x55', '\\xed', '\\x50' };\n"
+                      "C 1-byte char literals preserve bit 7 (fatbin BE)" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f55e_neg128_ok" "ext/ml/n1.h"
+                       (cat "static const signed char A[] = { -(128)" (repeat-str ", -(128)" 2999) " };\n")
+                       "C -(128) width 1 B (3000 B) passes")
+  (assert-case-fails! base "f55f_neg129_fail" "ext/ml/n2.h"
+                      (cat "static const short A[] = { -(129)" (repeat-str ", -(129)" 2999) " };\n")
+                      "C -(129) width 2 B (6000 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-passes! base "f55g_neg32768_ok" "ext/ml/n3.h"
+                       (cat "static const short A[] = { -(32768)" (repeat-str ", -(32768)" 1499) " };\n")
+                       "C -(32768) width 2 B (3000 B) passes")
+  (assert-case-fails! base "f55h_neg32769_fail" "ext/ml/n4.h"
+                      (cat "static const int A[] = { -(32769)" (repeat-str ", -(32769)" 1499) " };\n")
+                      "C -(32769) width 4 B (6000 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-passes! base "f55i_neg2g_ok" "ext/ml/n5.h"
+                       (cat "static const int A[] = { -(2147483648)" (repeat-str ", -(2147483648)" 799) " };\n")
+                       "C -(2147483648) width 4 B (3200 B) passes")
+  (assert-case-fails! base "f55j_neg2g1_fail" "ext/ml/n6.h"
+                      (cat "static const long long A[] = { -(2147483649)" (repeat-str ", -(2147483649)" 799) " };\n")
+                      "C -(2147483649) width 8 B (6400 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-fails! base "f55k_neg_hi_borrow" "ext/ml/n7.h"
+                      "static const unsigned long long A[] = { -(0xB9B3BA8100000000ULL), 0 };\n"
+                      "C negated u64 borrow into hi32 ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f55l_neg_zero_w" "ext/ml/n8.h"
+                      (cat "static const short A[] = { -(0x0000)" (repeat-str ", -(0x0000)" 2499) " };\n")
+                      "C -(0x0000) preserves min-w 2 B (5000 B > 4096 B)" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-fails! base "f55m_neg_minw" "ext/ml/n9.h"
+                      (cat "static const short A[] = { -(0x0001)" (repeat-str ", -(0x0001)" 2499) " };\n")
+                      "C -(0x0001) preserves min-w 2 B (5000 B > 4096 B)" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-passes! base "f56a_comma_expr_ok" "ext/ml/g1.h"
+                       "static const unsigned char C[] = { (0x7f, 0x45, 0x4c, 0x46) };\n"
+                       "C comma expression inside parens passes without FP")
+  (assert-case-passes! base "f56a2_char_comma_ok" "ext/ml/g1b.h"
+                       "static const unsigned char C[] = { ('\\x7f', 'E', 'L', 'F') };\n"
+                       "C char comma expression inside parens passes without FP")
+  (assert-case-fails! base "f56a3_unclosed_rp_ptx" "ext/ml/g1c.h"
+                      "static const char *p = ((0 + \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\"));\n"
+                      "C unclosed parens before PTX string do not swallow quote" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-passes! base "f56b_ident_digit_ok" "ext/ml/g2.h"
+                       "static const int a[] = { abc0x7f, 0x45, 0x4c, 0x46 };\n"
+                       "C digits embedded inside identifier do not start a run")
+  (assert-case-fails! base "f56c_aptxz_then_id" "ext/ml/g3.h"
+                      "static const unsigned long long M[] = { 0x0a315a585450417fULL, foo };\n"
+                      "C single APTXZ1 followed by non-literal rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f56d_aptxz_2nd_id" "ext/ml/g4.h"
+                      "static const unsigned long long M[] = { 1, 0x0a315a585450417fULL, foo };\n"
+                      "C 2nd-elem APTXZ1 followed by non-literal rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f56e_aptxz_eof_comma" "ext/ml/g5.h"
+                      "static const unsigned long long M[] = { 0x0a315a585450417fULL, "
+                      "C single APTXZ1 with trailing comma at EOF rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f56f_codec_allow_u64" "ext/ml/rt_ptx_codec.h"
+                       "static const unsigned long long RT_PTXZ_U64 = 0x0a315a585450417fULL;\n"
+                       "rt_ptx_codec.h single APTXZ1 u64 constant allowed")
+  (assert-case-fails! base "f56f2_codec_arr_be" "ext/ml/rt_ptx_codec.h"
+                      "static const unsigned long long M[] = { 0x7f415054585a310aULL, 0 };\n"
+                      "rt_ptx_codec.h 2-element BE APTXZ1 array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f56g_be_elf_first" "ext/ml/g6.h"
+                      "static const unsigned int E[] = { 0x7f454c46, 0 };\n"
+                      "C first-element BE-valued ELF magic rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f56h_be_elf_single_ok" "ext/ml/g7.h"
+                       "static const unsigned int ELF_MAGIC = 0x7f454c46;\n"
+                       "C single-element ELF magic constant passes")
+  t)
+
+;; Tests MED-2 wide/UTF char widths & >8 nesting and MED-3 C++14/C23 digit separators.
+(def- test-wide-char-nesting-and-digit-seps! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (assert-case-fails! base "f57a_char32_elf" "ext/ml/w1.cpp"
+                      "static const char32_t E[] = { U'\\x464c457f', U'\\x00010102' };\n"
+                      "C++ char32_t U'\\x464c457f' ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57a2_char32_straddle" "ext/ml/w1b.cpp"
+                      "static const char32_t E[] = { U'\\x457f0000', U'\\x0000464c' };\n"
+                      "C++ char32_t straddling ELF across 4-byte code unit rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57b_wchar_elf" "ext/ml/w2.cpp"
+                      "static const wchar_t E[] = { L'\\x464c457f', L'\\x00010102' };\n"
+                      "C++ wchar_t L'\\x464c457f' ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57c_char16_elf" "ext/ml/w3.cpp"
+                      "static const char16_t E[] = { u'\\x457f', u'\\x464c' };\n"
+                      "C++ char16_t u'\\x457f', u'\\x464c' ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57d_char16_ucn" "ext/ml/w4.cpp"
+                      "static const char16_t E[] = { u'\\u457f', u'\\u464c' };\n"
+                      "C++ char16_t UCN \\uXXXX ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57e_char32_ucn" "ext/ml/w5.cpp"
+                      "static const char32_t E[] = { U'\\U0000457f', U'\\U0000464c' };\n"
+                      "C++ char32_t UCN \\UXXXXXXXX ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57f_neg_char16" "ext/ml/w6.cpp"
+                      "static const char16_t E[] = { -u'\\xba81', -u'\\xb9b4' };\n"
+                      "C++ negated char16_t ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f57g_neg_char32" "ext/ml/w7.cpp"
+                      "static const char32_t E[] = { -U'\\xb9b3ba81', U'\\x00010102' };\n"
+                      "C++ negated char32_t ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f57h_char16_4000_ok" "ext/ml/w8.cpp"
+                       (cat "static const char16_t B[] = { u'a'" (repeat-str ", u'b'" 1999) " };\n")
+                       "C++ char16_t 2000 elems (4000 B <= 4096 B) passes")
+  (assert-case-fails! base "f57i_char16_4200_fail" "ext/ml/w9.cpp"
+                      (cat "static const char16_t B[] = { u'a'" (repeat-str ", u'b'" 2099) " };\n")
+                      "C++ char16_t 2100 elems (4200 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-passes! base "f57j_char32_4000_ok" "ext/ml/w10.cpp"
+                       (cat "static const char32_t B[] = { U'a'" (repeat-str ", U'b'" 999) " };\n")
+                       "C++ char32_t 1000 elems (4000 B <= 4096 B) passes")
+  (assert-case-fails! base "f57k_char32_4400_fail" "ext/ml/w11.cpp"
+                      (cat "static const char32_t B[] = { U'a'" (repeat-str ", U'b'" 1099) " };\n")
+                      "C++ char32_t 1100 elems (4400 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-fails! base "f57l_wchar_4400_fail" "ext/ml/w12.cpp"
+                      (cat "static const wchar_t B[] = { L'a'" (repeat-str ", L'b'" 1099) " };\n")
+                      "C++ wchar_t 1100 elems (4400 B > 4096 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+  (assert-case-passes! base "f57m_u8_2500_ok" "ext/ml/w13.cpp"
+                       (cat "static const char B[] = { u8'a'" (repeat-str ", u8'b'" 2499) " };\n")
+                       "C++ u8 char 2500 elems (2500 B at 1 B width) passes")
+  (assert-case-passes! base "f57n_oct_wide_ok" "ext/ml/w14.cpp"
+                       "static const char16_t B[] = { u'\\577', u'E', u'L', u'F' };\n"
+                       "C++ wide octal \\577 (0x017f) not truncated to 0x7f")
+  (assert-case-fails! base "f57o_bad_ucn_then_ptx" "ext/ml/w15.cpp"
+                      "static const char16_t x = u'\\u12'; const char *p = \".version 8.0\\n.entry k() { ret; }\";\n"
+                      "malformed UCN does not blind subsequent PTX literal" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-passes! base "f57p_bad_ucn_no_run" "ext/ml/w16.cpp"
+                       (cat "static const char16_t B[] = { u'\\u12'" (repeat-str ", u'\\u12'" 2099) " };\n")
+                       "malformed UCNs do not falsely accumulate run bytes")
+  (assert-case-fails! base "f58a_paren10_elf" "ext/ml/p1.h"
+                      "static const unsigned char E[] = { ((((((((((0x7f)))))))))), ((((((((((0x45)))))))))), ((((((((((0x4c)))))))))), ((((((((((0x46)))))))))) };\n"
+                      "10-deep parenthesized ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f58b_cast10_elf" "ext/ml/p2.h"
+                      (cat "static const unsigned char E[] = { 0x7f, "
+                           (repeat-str "(unsigned char)" 10) "0x45, 0x4c, 0x46 };\n")
+                      "10-deep stacked casts on 2nd element ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f58c_deep_comma_ok" "ext/ml/p3.h"
+                       "static const unsigned char C[] = { (((0x7f, 0x45, 0x4c, 0x46))) };\n"
+                       "nested comma expression inside 3 parens passes")
+  (assert-case-fails! base "f59a_hex_dsep" "ext/ml/d1.cpp"
+                      "static const unsigned int E[] = { 0x464c'457f, 0x0001'0102 };\n"
+                      "C++14 hex digit-separator ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f59a2_hex_dsep_cnt" "ext/ml/d1b.cpp"
+                       (cat "static const unsigned char A[] = { 0x1'2" (repeat-str ", 0x1'2" 2999) " };\n")
+                       "C++14 hex digit separator does not inflate digit-count width")
+  (assert-case-fails! base "f59b_bin_dsep" "ext/ml/d2.cpp"
+                      "static const unsigned int E[] = { 0b01000110'01001100'01000101'01111111, 0b1'0 };\n"
+                      "C++14 bin digit-separator ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-passes! base "f59b2_bin_dsep_cnt" "ext/ml/d2b.cpp"
+                       (cat "static const unsigned char A[] = { 0b1'0'1'0'1'0'1'0"
+                            (repeat-str ", 0b1'0'1'0'1'0'1'0" 2999) " };\n")
+                       "C++14 bin digit separator does not inflate digit-count width")
+  (assert-case-fails! base "f59c_oct_dsep" "ext/ml/d3.cpp"
+                      "static const unsigned char E[] = { 01'77, 01'05, 011'4, 0'106 };\n"
+                      "C++14 oct digit-separator ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f59d_dec_dsep_arr" "ext/ml/d4.cpp"
+                      "static const unsigned int E[] = { 1'179'403'647, 1'0 };\n"
+                      "C++14 dec digit-separator ELF array rejected" "[PURE-GPU-SMUGGLE-BIN]")
+  (assert-case-fails! base "f59e_dec_dsep_ptx" "ext/ml/d5.cpp"
+                      "static const int k = 1'0; const char *p = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "C++14 dec digit separator before PTX string rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f59f_dec_dsep_raw" "ext/ml/d6.cpp"
+                      "static const int k = 1'0; const char *p = R\"x(\n.version 8.0\n.target sm_80\n.entry k() { ret; }\n)x\";\n"
+                      "C++14 dec digit separator before raw PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f59g_flt_dsep_ptx" "ext/ml/d7.cpp"
+                      "static const double x = 1.0'5; const char *p = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "C++14 float digit separator before PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f59h_dotflt_dsep_ptx" "ext/ml/d8.cpp"
+                      "static const double x = .5'0; const char *p = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "C++14 leading-dot float digit separator before PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f59i_octflt_dsep_ptx" "ext/ml/d9.cpp"
+                      "static const double x = 0'9.5; const char *p = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "C++14 0'9.5 float digit separator before PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f59j_hexflt_dsep_ptx" "ext/ml/d10.cpp"
+                      "static const double x = 0x1.0'fp+1'0; const char *p = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "C++14 hex-float digit separator before PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  t)
+
+;; Tests C++ extension coverage (.hpp/.hh/.hxx/.cxx/.inl) and case-insensitive extension checks.
+(def- test-ext-and-case-hardening! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((d49 (sh/path-join base "f49_hpp_ptx"))
+         (mf49 (make-clean-fixture d49)))
+    (sh/write-atomic (sh/path-join d49 "ext/ml/sneaky.hpp")
+                     "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                     420)
+    (assert-fails-with! "unlisted PTX in .hpp header rejected" d49 mf49 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d49b (sh/path-join base "f49b_cxx_ptx"))
+         (mf49b (make-clean-fixture d49b)))
+    (sh/write-atomic (sh/path-join d49b "ext/ml/sneaky.cxx")
+                     "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                     420)
+    (assert-fails-with! "unlisted PTX in .cxx source rejected" d49b mf49b "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d49c (sh/path-join base "f49c_inl_ptx"))
+         (mf49c (make-clean-fixture d49c)))
+    (sh/write-atomic (sh/path-join d49c "ext/ml/sneaky.inl")
+                     "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                     420)
+    (assert-fails-with! "unlisted PTX in .inl header rejected" d49c mf49c "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d50 (sh/path-join base "f50_upper_ptx"))
+         (mf50 (make-clean-fixture d50)))
+    (sh/write-atomic (sh/path-join d50 "ext/ml/blob.PTX")
+                     ".version 8.0\n.target sm_80\n.entry k() { ret; }\n"
+                     420)
+    (assert-fails-with! "uppercase .PTX blob rejected" d50 mf50 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d50b (sh/path-join base "f50b_upper_cu"))
+         (mf50b (make-clean-fixture d50b)))
+    (sh/write-atomic (sh/path-join d50b "ext/ml/kernel.CU")
+                     "__global__ void k() {}\n"
+                     420)
+    (assert-fails-with! "uppercase .CU source rejected by cu-budget" d50b mf50b "[PURE-GPU-NO-NEW-CU]"))
+  (let* ((d50c (sh/path-join base "f50c_upper_py_ml"))
+         (mf50c (make-clean-fixture d50c)))
+    (sh/write-atomic (sh/path-join d50c "ext/ml/gen.PY")
+                     "print('hi')\n"
+                     420)
+    (assert-fails-with! "uppercase .PY under ext/ml/ rejected by py-budget" d50c mf50c "[PURE-GPU-NO-PY-GEN]"))
+  (let* ((d50d (sh/path-join base "f50d_upper_py_tools"))
+         (mf50d (make-clean-fixture d50d)))
+    (sh/write-atomic (sh/path-join d50d "tools/gen.PY")
+                     "print('hi')\n"
+                     420)
+    (assert-fails-with! "uppercase .PY under tools/ rejected by py-budget" d50d mf50d "[PURE-GPU-NO-PY-GEN]"))
+  (let* ((d50e (sh/path-join base "f50e_upper_aln"))
+         (mf50e (make-clean-fixture d50e)))
+    (sh/write-atomic (sh/path-join d50e "ext/ml/kernels/BAD.ALN")
+                     "(def- bad () 21756157235808681994645143552)\n"
+                     420)
+    (assert-fails-with! "uppercase .ALN with BigInt ELF magic rejected" d50e mf50e "[PURE-GPU-SMUGGLE-BIN]"))
+  (assert-case-fails! base "f50f_upper_hpp" "ext/ml/SNEAKY.HPP"
+                      "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "uppercase .HPP PTX rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f50g_hh_ptx" "ext/ml/sneaky.hh"
+                      "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "unlisted PTX in .hh header rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (assert-case-fails! base "f50h_hxx_ptx" "ext/ml/sneaky.hxx"
+                      "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"
+                      "unlisted PTX in .hxx header rejected" "[PURE-GPU-NO-PTX-DUMP]")
+  (let* ((d50i (sh/path-join base "f50i_upper_aln_manifest"))
+         (mf50i (make-clean-fixture d50i)))
+    (sh/write-atomic (sh/path-join d50i "ext/ml/kernels/BIG.ALN")
+                     (cat "(def ptx-lines () -> (list str)\n  (list\n"
+                          (repeat-str "    \"  add.u32 %r1, %r2, %r3; ld.global.u32 %r4, [%rd0];\"\n" 340)
+                          "  ))\n")
+                     420)
+    (sh/write-atomic mf50i
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n"
+           "(aln-ptx-entry \"ext/ml/kernels/BIG.ALN\" 20000)\n")
+      420)
+    (assert-passes! "manifest aln-ptx-entry with uppercase .ALN passes" d50i mf50i)
+    (sh/write-atomic (sh/path-join d50i "ext/ml/GEN.PY") "print('hi')\n" 420)
+    (let ((em (run-lint (list "--root" d50i "--emit-manifest"))))
+      (check! (cat "--emit-manifest counts uppercase .PY and .ALN (exit="
+                   (str (at em 0)) ", out=" (at em 1) ")")
+              (and (fx= (at em 0) 0)
+                   (s/contains (at em 1) "(py-budget 1 0)")
+                   (s/contains (at em 1) "(aln-ptx-entry \"ext/ml/kernels/BIG.ALN\"")))))
+  t)
+
 ;; Runs all positive and negative fixture suites in an isolated temp directory.
 (def- test-synthetic-fixtures! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((base (sh/mktemp-dir "m31_pure_gpu_lint"))
@@ -493,6 +1080,12 @@
               (test-base-manifest-freeze! base)
               (test-c-binary-and-byte-array-smuggling! base)
               (test-round3-smuggling-and-hardening! base)
+              (test-bigint-and-byte-packer-smuggling! base)
+              (test-bigint-boundaries-and-order! base)
+              (test-c-unary-cast-and-wide-char-smuggling! base)
+              (test-high1-raw-string-and-c-guards! base)
+              (test-wide-char-nesting-and-digit-seps! base)
+              (test-ext-and-case-hardening! base)
               t))))
     (sh/rm-rf base)
     (if (eq (at ok 0) 'ok) (at ok 1) (error (str (at ok 1))))))
@@ -521,7 +1114,7 @@
           (not (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_sm90a_wgmma.py"))))
   t)
 
-;; Entrypoint: tests real repo manifest and all 42 positive/negative fixtures.
+;; Entrypoint: tests real repo manifest and all 179 positive/negative synthetic fixtures (201 checks).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((r (run-lint (list "--base-manifest" "tools/scripts/ptx_retirement_manifest.sexp" "--check"))))
     (check! (cat "live repo passes check-pure-aln-gpu vs base-manifest: " (at r 2))
@@ -536,6 +1129,6 @@
   (test-synthetic-fixtures!)
   (test-runtime-build-empty-out-dir!)
   (test-wave1c-py-emitters-retired!)
-  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 42 positive/negative fixtures)")
+  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 179 positive/negative fixtures, 201 checks)")
   (print "M31_PURE_ALN_GPU_LINT_OK")
   0)
