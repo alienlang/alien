@@ -1,0 +1,369 @@
+;;; audio_planner.aln -- Canonical Pure-Alien Static VRAM Arena Planner & Liveness Verifier
+;;; Computes the exact 32-word (256-byte) AudioArenaPlan matching ag_arena_manifest.h
+;;; byte-for-byte (including SHA-256 over little-endian words 0..27 into words 28..31)
+;;; and mechanically verifies phase live-range disjointness inside A_work.
+
+(module audio_planner
+  (export align-up-256
+          burst-k-valid-p
+          effective-burst-k
+          validate-ag-config
+          AudioPlan make-audioplan
+          audioplan-valid audioplan-words audioplan-sha-hex audioplan-raw-bytes
+          compute-audio-plan
+          plan-to-le-bytes
+          verify-work-liveness
+          enumerate-cublas-plan-keys)
+
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  (def align-up-256 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (fx* (fx/ (fx+ n 255) 256) 256)))
+
+  (def burst-k-valid-p ((k i64)) -> bool
+    (or (fx= k 0) (fx= k 1) (fx= k 2) (fx= k 4) (fx= k 8)))
+
+  (def effective-burst-k ((k i64)) -> i64
+    (if (fx= k 0) 4 k))
+
+  ;; Mirrors ag_validate_config in ag_arena_manifest.h exactly.
+  (def validate-ag-config ((abi-ver i64) (max-batch i64) (max-beams i64)
+                           (max-prompt i64) (max-new i64)
+                           (max-mel i64) (max-src i64) (max-tgt i64)
+                           (vocab i64) (opt-flags i64) (burst-k i64)
+                           (reserved0 i64)) -> i64
+    (cond
+      ((not (fx= abi-ver 1)) -2)
+      ((not (fx= reserved0 0)) -1)
+      ((not (fx= (fxand opt-flags -4) 0)) -1)
+      ((and (not (fx= (fxand opt-flags 1) 0))
+            (not (fx= (fxand opt-flags 2) 0))) -1)
+      ((or (fx< max-batch 1) (fx> max-batch 32)) -1)
+      ((or (fx< max-beams 1) (fx> max-beams 8)) -1)
+      ((fx> (fx* max-batch max-beams) 160) -1)
+      ((or (fx< max-prompt 1) (fx> max-prompt 224)) -1)
+      ((or (fx< max-new 1) (fx> max-new 447)) -1)
+      ((not (fx= max-mel 3000)) -1)
+      ((not (fx= max-src 1500)) -1)
+      ((not (fx= max-tgt 448)) -1)
+      ((not (fx= vocab 51866)) -1)
+      ((not (burst-k-valid-p burst-k)) -1)
+      (t 0)))
+
+  (struct AudioPlan
+    (valid i64)
+    (words (vec i64))
+    (sha-hex str)
+    (raw-bytes str))
+
+  (def- push-u64-le! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s0 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr v 8) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 24) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr v 32) 255)))
+           ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (fxshr v 40) 255)))
+           ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr v 48) 255))))
+      (strbuf-push-byte! s6 (fxand (fxshr v 56) 255))))
+
+  (def- push-words-le! ((sb !strbuf) (ws (vec i64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let (((s1 !strbuf) (push-u64-le! sb (vec-ref ws i))))
+        (push-words-le! s1 ws (fx+ i 1) n))))
+
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  (def- bytes-to-hex-go ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (bytes-to-hex-go s2 s (fx+ i 1) n))))
+
+  (def- bytes-to-hex ((s str)) -> str
+    (strbuf-to-str (bytes-to-hex-go (strbuf-new 64) s 0 (len s))))
+
+  ;; Read 8 bytes at offset off as a signed i64 (two's-complement bit pattern matches C uint64_t).
+  (def- read-u64-le ((s str) (off i64)) -> i64
+    (fxor (byte s off)
+      (fxor (fxshl (byte s (fx+ off 1)) 8)
+        (fxor (fxshl (byte s (fx+ off 2)) 16)
+          (fxor (fxshl (byte s (fx+ off 3)) 24)
+            (fxor (fxshl (byte s (fx+ off 4)) 32)
+              (fxor (fxshl (byte s (fx+ off 5)) 40)
+                (fxor (fxshl (byte s (fx+ off 6)) 48)
+                      (fxshl (byte s (fx+ off 7)) 56)))))))))
+
+  ;; Compute exact 32-word AudioArenaPlan matching ag_plan_compute_raw.
+  (def compute-audio-plan ((max-batch i64) (max-beams i64)
+                           (max-prompt i64) (max-new i64)
+                           (opt-flags i64) (burst-k i64)) -> AudioPlan
+    (let ((rc (validate-ag-config 1 max-batch max-beams max-prompt max-new
+                                  3000 1500 448 51866 opt-flags burst-k 0)))
+      (if (not (fx= rc 0))
+        (make-audioplan 0 (vec) "" "")
+        (let* ((B max-batch)
+               (M max-beams)
+               (R (fx* B M))
+               (b-mb (min-i64 B 8))
+               (fp8 (not (fx= (fxand opt-flags 1) 0)))
+               (mel-out (align-up-256 (fx* B (fx* 128 (fx* 3000 2)))))
+               (enc-h (align-up-256 (fx* B (fx* 1500 (fx* 1280 2)))))
+               (h0-bytes (max-i64 mel-out enc-h))
+               (h1-bytes (align-up-256 (fx* B (fx* 3000 (fx* 1280 2)))))
+               (mel-s (fx+ (align-up-256 (fx* B (fx* 480000 4)))
+                      (fx+ (align-up-256 (fx* B (fx* 400 4)))
+                      (fx+ (align-up-256 (fx* b-mb (fx* 3000 (fx* 201 4))))
+                           (align-up-256 (fx* b-mb (fx* 128 (fx* 3000 4))))))))
+               (conv1-s (align-up-256 (fx* b-mb (fx* 3000 (fx* 384 2)))))
+               (conv2-s (align-up-256 (fx* b-mb (fx* 1500 (fx* 3840 2)))))
+               (enc-fp8 (if fp8
+                          (fx+ (align-up-256 (fx* B (fx* 1500 5120)))
+                          (fx+ (align-up-256 (fx* B (fx* 1500 4)))
+                               (align-up-256 (fx* B (fx* 1500 (fx* 5120 4))))))
+                          0))
+               (enc-s (fx+ (align-up-256 (fx* B (fx* 1500 (fx* 1280 2))))
+                      (fx+ (align-up-256 (fx* B (fx* 1500 (fx* 5120 2))))
+                      (fx+ (align-up-256 (fx* 4 (fx* B (fx* 20 (fx* 1500 (fx* 64 2))))))
+                           enc-fp8))))
+               (pfx-fp8 (if fp8
+                          (fx+ (align-up-256 (fx* B (fx* 224 5120)))
+                          (fx+ (align-up-256 (fx* B (fx* 224 4)))
+                               (align-up-256 (fx* B (fx* 224 (fx* 5120 4))))))
+                          0))
+               (pfx-s (fx+ (align-up-256 (fx* 2 (fx* B (fx* 224 (fx* 1280 2)))))
+                      (fx+ (align-up-256 (fx* B (fx* 224 (fx* 5120 2))))
+                      (fx+ (align-up-256 (fx* 4 (fx* B (fx* 20 (fx* 224 (fx* 64 2))))))
+                      (fx+ (align-up-256 (fx* B (fx* 51968 4)))
+                           pfx-fp8)))))
+               (dec-fp8 (if fp8
+                          (fx+ (align-up-256 (fx* R 5120))
+                          (fx+ (align-up-256 (fx* R 4))
+                               (align-up-256 (fx* R (fx* 5120 4)))))
+                          0))
+               (dec-s (fx+ (align-up-256 (fx* 2 (fx* R (fx* 1280 2))))
+                      (fx+ (align-up-256 (fx* R (fx* 5120 2)))
+                      (fx+ (align-up-256 (fx* R (fx* 51968 4)))
+                      (fx+ (align-up-256 (fx* R (fx* 20 (fx* 32 (fx* 64 4)))))
+                      (fx+ (align-up-256 (fx* R (fx* 20 (fx* 32 (fx* 2 4)))))
+                      (fx+ (align-up-256 (fx* R (fx* 128 32)))
+                      (fx+ (align-up-256 (fx* B (fx+ (fx* 2 (fx* M 16)) 65536)))
+                           dec-fp8))))))))
+               (front-total (fx+ h0-bytes (fx+ h1-bytes (max-i64 mel-s (max-i64 conv1-s conv2-s)))))
+               (work-bytes (max-i64 (max-i64 front-total (fx+ h0-bytes enc-s))
+                                    (max-i64 pfx-s dec-s)))
+               (w-off 0)
+               (w-bytes 3087488000)
+               (wfp8-off w-bytes)
+               (wfp8-bytes (if fp8 1471610880 0))
+               (pers-off (fx+ wfp8-off wfp8-bytes))
+               (pers-bytes 16777216)
+               (kvc-off (fx+ pers-off pers-bytes))
+               (kvc-bytes (fx* B 245760000))
+               (kvs-off (fx+ kvc-off kvc-bytes))
+               (kvs-bytes (fx* R 73400320))
+               (wk-off (fx+ kvs-off kvs-bytes))
+               (h0-off wk-off)
+               (h1-off (fx+ wk-off h0-bytes))
+               (cws-off (fx+ wk-off work-bytes))
+               (cws-bytes 33554432)
+               (slab-total (fx+ cws-off cws-bytes))
+               (host-stage 67108864)
+               (w28 (vec 1 opt-flags B M max-prompt max-new
+                         w-off w-bytes wfp8-off wfp8-bytes
+                         pers-off pers-bytes kvc-off kvc-bytes
+                         kvs-off kvs-bytes wk-off work-bytes
+                         h0-off h0-bytes h1-off h1-bytes
+                         cws-off cws-bytes slab-total host-stage 0 0))
+               (le224 (strbuf-to-str (push-words-le! (strbuf-new 256) w28 0 28)))
+               (dig (sha256 le224))
+               (raw256 (cat le224 dig)))
+          (make-audioplan 1 w28 (bytes-to-hex dig) raw256)))))
+
+  ;; Serialize all 32 words (256 bytes) little-endian for FFI handoff to C (exact raw 32-byte SHA).
+  (def plan-to-le-bytes ((plan AudioPlan)) -> str
+    (if (not (fx= (audioplan-valid plan) 1)) ""
+      (audioplan-raw-bytes plan)))
+
+  ;; Mechanical live-range disjointness verifier over all 6 execution phases.
+  ;; Returns 1 if every concurrent live buffer pair is strictly disjoint and within A_work.
+  (def- intervals-disjoint-p ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
+    (or (fx<= a1 b0) (fx<= b1 a0)))
+
+  (def verify-work-liveness ((plan AudioPlan)) -> i64
+    (if (not (fx= (audioplan-valid plan) 1)) 0
+      (let* ((ws (audioplan-words plan))
+             (B (vec-ref ws 2))
+             (M (vec-ref ws 3))
+             (R (fx* B M))
+             (b-mb (min-i64 B 8))
+             (fp8 (not (fx= (fxand (vec-ref ws 1) 1) 0)))
+             (wk-off (vec-ref ws 16))
+             (wk-bytes (vec-ref ws 17))
+             (wk-end (fx+ wk-off wk-bytes))
+             (h0-off (vec-ref ws 18))
+             (h0-end (fx+ h0-off (vec-ref ws 19)))
+             (h1-off (vec-ref ws 20))
+             (h1-end (fx+ h1-off (vec-ref ws 21)))
+             (mel-s (fx+ (align-up-256 (fx* B (fx* 480000 4)))
+                    (fx+ (align-up-256 (fx* B (fx* 400 4)))
+                    (fx+ (align-up-256 (fx* b-mb (fx* 3000 (fx* 201 4))))
+                         (align-up-256 (fx* b-mb (fx* 128 (fx* 3000 4))))))))
+             (conv1-s (align-up-256 (fx* b-mb (fx* 3000 (fx* 384 2)))))
+             (conv2-s (align-up-256 (fx* b-mb (fx* 1500 (fx* 3840 2)))))
+             (enc-fp8 (if fp8 (fx+ (align-up-256 (fx* B (fx* 1500 5120)))
+                              (fx+ (align-up-256 (fx* B (fx* 1500 4)))
+                                   (align-up-256 (fx* B (fx* 1500 (fx* 5120 4)))))) 0))
+             (enc-s (fx+ (align-up-256 (fx* B (fx* 1500 (fx* 1280 2))))
+                    (fx+ (align-up-256 (fx* B (fx* 1500 (fx* 5120 2))))
+                    (fx+ (align-up-256 (fx* 4 (fx* B (fx* 20 (fx* 1500 (fx* 64 2)))))) enc-fp8))))
+             (pfx-fp8 (if fp8 (fx+ (align-up-256 (fx* B (fx* 224 5120)))
+                              (fx+ (align-up-256 (fx* B (fx* 224 4)))
+                                   (align-up-256 (fx* B (fx* 224 (fx* 5120 4)))))) 0))
+             (pfx-s (fx+ (align-up-256 (fx* 2 (fx* B (fx* 224 (fx* 1280 2)))))
+                    (fx+ (align-up-256 (fx* B (fx* 224 (fx* 5120 2))))
+                    (fx+ (align-up-256 (fx* 4 (fx* B (fx* 20 (fx* 224 (fx* 64 2))))))
+                    (fx+ (align-up-256 (fx* B (fx* 51968 4))) pfx-fp8)))))
+             (dec-fp8 (if fp8 (fx+ (align-up-256 (fx* R 5120))
+                              (fx+ (align-up-256 (fx* R 4))
+                                   (align-up-256 (fx* R (fx* 5120 4))))) 0))
+             (dec-s (fx+ (align-up-256 (fx* 2 (fx* R (fx* 1280 2))))
+                    (fx+ (align-up-256 (fx* R (fx* 5120 2)))
+                    (fx+ (align-up-256 (fx* R (fx* 51968 4)))
+                    (fx+ (align-up-256 (fx* R (fx* 20 (fx* 32 (fx* 64 4)))))
+                    (fx+ (align-up-256 (fx* R (fx* 20 (fx* 32 (fx* 2 4)))))
+                    (fx+ (align-up-256 (fx* R (fx* 128 32)))
+                    (fx+ (align-up-256 (fx* B (fx+ (fx* 2 (fx* M 16)) 65536))) dec-fp8))))))))
+             ;; Phase 1 (Mel): writes H0, scratch at [h1-end, h1-end + mel-s)
+             (ok-mel (and (intervals-disjoint-p h0-off h0-end h1-end (fx+ h1-end mel-s))
+                          (fx<= (fx+ h1-end mel-s) wk-end)))
+             ;; Phase 2 (Conv1): reads H0, writes H1, scratch at [h1-end, h1-end + conv1-s)
+             (ok-c1 (and (intervals-disjoint-p h0-off h0-end h1-off h1-end)
+                         (intervals-disjoint-p h0-off h0-end h1-end (fx+ h1-end conv1-s))
+                         (intervals-disjoint-p h1-off h1-end h1-end (fx+ h1-end conv1-s))
+                         (fx<= (fx+ h1-end conv1-s) wk-end)))
+             ;; Phase 3 (Conv2): reads H1, writes H0 (enc_h), scratch at [h1-end, h1-end + conv2-s)
+             (ok-c2 (and (intervals-disjoint-p h0-off h0-end h1-off h1-end)
+                         (intervals-disjoint-p h0-off h0-end h1-end (fx+ h1-end conv2-s))
+                         (intervals-disjoint-p h1-off h1-end h1-end (fx+ h1-end conv2-s))
+                         (fx<= (fx+ h1-end conv2-s) wk-end)))
+             ;; Phase 4 (Encoder + Cross-KV): reads/updates H0, scratch at [h0-end, h0-end + enc-s)
+             (ok-enc (and (intervals-disjoint-p h0-off h0-end h0-end (fx+ h0-end enc-s))
+                          (fx<= (fx+ h0-end enc-s) wk-end)))
+             (ok-bounds (and (fx>= wk-off 0) (fx>= wk-bytes 0)
+                             (fx>= h0-off wk-off) (fx>= (vec-ref ws 19) 0) (fx<= h0-end wk-end)
+                             (fx>= h1-off h0-end) (fx>= (vec-ref ws 21) 0) (fx<= h1-end wk-end)))
+             ;; Phase 5 (Prefill) & Phase 6 (Decode): H0 dead (Cross-KV lives in A_kv_cross)
+             (ok-pfx (fx<= (fx+ wk-off pfx-s) wk-end))
+             (ok-dec (fx<= (fx+ wk-off dec-s) wk-end)))
+        (if (and ok-bounds ok-mel ok-c1 ok-c2 ok-enc ok-pfx ok-dec) 1 0))))
+
+  ;; Count exact deduplicated cuBLASLt plan keys for (max-batch, max-beams, fp8)
+  ;; matching ag_cublaslt_cache.cuh AgLtKey(M, N, K, is_fp8, with_bias) identically.
+  (def- add-key ((ks (map str bool)) (k str)) -> (map str bool)
+    (map-put ks k t))
+
+  (def- batch-buckets-go ((b-list (list i64)) (max-b i64) (acc (list i64))) -> (list i64)
+    (if (null b-list) acc
+      (let ((x (car b-list)))
+        (batch-buckets-go (cdr b-list) max-b
+                          (if (fx<= x max-b) (cons x acc) acc)))))
+
+  (def- batch-buckets ((max-b i64)) -> (list i64)
+    (let ((base (batch-buckets-go (list 1 2 4 8 16 32) max-b nil)))
+      (if (or (fx= max-b 1) (fx= max-b 2) (fx= max-b 4)
+              (fx= max-b 8) (fx= max-b 16) (fx= max-b 32))
+        base
+        (cons max-b base))))
+
+  (def- conv-microbatches ((max-b i64)) -> (list i64)
+    (let* ((max-mb (min-i64 max-b 8))
+           (base (batch-buckets-go (list 1 2 4 8) max-mb nil)))
+      (if (or (fx= max-mb 1) (fx= max-mb 2) (fx= max-mb 4) (fx= max-mb 8))
+        base
+        (cons max-mb base))))
+
+  (def- key-str ((m i64) (n i64) (k i64) (fp8 i64) (bias i64)) -> str
+    (cat (str m) ":" (str n) ":" (str k) ":" (str fp8) ":" (str bias)))
+
+  (def- add-conv-keys ((ks (map str bool)) (mb-list (list i64))) -> (map str bool)
+    (if (null mb-list) ks
+      (let* ((mb (car mb-list))
+             (k1 (add-key ks (key-str (fx* mb 3000) 1280 384 0 1)))
+             (k2 (add-key k1 (key-str (fx* mb 1500) 1280 3840 0 1))))
+        (add-conv-keys k2 (cdr mb-list)))))
+
+  (def- add-enc-keys ((ks (map str bool)) (bs (list i64)) (fp8 bool)) -> (map str bool)
+    (if (null bs) ks
+      (let* ((m (fx* (car bs) 1500))
+             (k1 (add-key ks (key-str m 3840 1280 0 1)))
+             (k2 (add-key k1 (key-str m 2560 1280 0 1)))
+             (k3 (add-key k2 (key-str m 1280 1280 0 1)))
+             (k4 (add-key k3 (key-str m 5120 1280 0 1)))
+             (k5 (add-key k4 (key-str m 1280 5120 0 1)))
+             (k6 (if fp8
+                   (add-key (add-key (add-key (add-key (add-key k5
+                     (key-str m 3840 1280 1 1))
+                     (key-str m 2560 1280 1 1))
+                     (key-str m 1280 1280 1 1))
+                     (key-str m 5120 1280 1 1))
+                     (key-str m 1280 5120 1 1))
+                   k5)))
+        (add-enc-keys k6 (cdr bs) fp8))))
+
+  (def- add-pfx-for-b ((ks (map str bool)) (b i64) (s-list (list i64)) (fp8 bool)) -> (map str bool)
+    (if (null s-list) ks
+      (let* ((m (fx* b (car s-list)))
+             (k1 (add-key ks (key-str m 3840 1280 0 1)))
+             (k2 (add-key k1 (key-str m 1280 1280 0 1)))
+             (k3 (add-key k2 (key-str m 5120 1280 0 1)))
+             (k4 (add-key k3 (key-str m 1280 5120 0 1)))
+             (k5 (if (and fp8 (fx>= m 16))
+                   (add-key (add-key (add-key (add-key k4
+                     (key-str m 3840 1280 1 1))
+                     (key-str m 1280 1280 1 1))
+                     (key-str m 5120 1280 1 1))
+                     (key-str m 1280 5120 1 1))
+                   k4)))
+        (add-pfx-for-b k5 b (cdr s-list) fp8))))
+
+  (def- add-pfx-keys ((ks (map str bool)) (bs (list i64)) (fp8 bool)) -> (map str bool)
+    (if (null bs) ks
+      (let* ((b (car bs))
+             (k0 (add-key ks (key-str b 51968 1280 0 0)))
+             (k1 (add-pfx-for-b k0 b (list 4 8 16 32 64 128 224) fp8)))
+        (add-pfx-keys k1 (cdr bs) fp8))))
+
+  (def- add-dec-for-b ((ks (map str bool)) (b i64) (beam i64) (max-beams i64) (fp8 bool)) -> (map str bool)
+    (if (fx> beam max-beams) ks
+      (let* ((r (fx* b beam))
+             (k1 (if (fx<= r 160)
+                   (let* ((a0 (add-key ks (key-str r 3840 1280 0 1)))
+                          (a1 (add-key a0 (key-str r 1280 1280 0 1)))
+                          (a2 (add-key a1 (key-str r 5120 1280 0 1)))
+                          (a3 (add-key a2 (key-str r 1280 5120 0 1)))
+                          (a4 (add-key a3 (key-str r 51968 1280 0 0))))
+                     (if (and fp8 (fx>= r 16))
+                       (add-key (add-key (add-key (add-key a4
+                         (key-str r 3840 1280 1 1))
+                         (key-str r 1280 1280 1 1))
+                         (key-str r 5120 1280 1 1))
+                         (key-str r 1280 5120 1 1))
+                       a4))
+                   ks)))
+        (add-dec-for-b k1 b (fx+ beam 1) max-beams fp8))))
+
+  (def- add-dec-keys ((ks (map str bool)) (bs (list i64)) (max-beams i64) (fp8 bool)) -> (map str bool)
+    (if (null bs) ks
+      (add-dec-keys (add-dec-for-b ks (car bs) 1 max-beams fp8) (cdr bs) max-beams fp8)))
+
+  (def enumerate-cublas-plan-keys ((max-batch i64) (max-beams i64) (fp8 bool)) -> i64
+    (let* ((bs (batch-buckets max-batch))
+           (k0 (add-conv-keys (map) (conv-microbatches max-batch)))
+           (k1 (add-enc-keys k0 bs fp8))
+           (k2 (add-pfx-keys k1 bs fp8))
+           (k3 (add-dec-keys k2 bs max-beams fp8)))
+      (len k3))))

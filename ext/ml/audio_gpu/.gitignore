@@ -1,0 +1,3 @@
+*.so
+.nvccflags.stamp
+.nvccflags.stamp.tmp
