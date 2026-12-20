@@ -21,6 +21,7 @@
   (import ml.cuda_xform_ops :as xf)
   (import ml.cuda_pr1_ptx_elem :as pe)
   (import ml.cuda_pr1_ptx_tc :as ptc)
+  (import ml.cuda_pr1_ptx_sm90a :as p90)
   (export Pr1Ctx make-pr1ctx pr1-ctx-init! pr1-ctx-free! pr1-check-no-alias
           pr1-validate-rope pr1-validate-pad-1d pr1-validate-pad-2d
           pr1-validate-conv1d-dw-f32 pr1-validate-conv1d-gemm pr1-validate-conv1d-k3-wino4-f32
@@ -37,9 +38,11 @@
           pr1-conv2d-3x3-wino4-f32!
           pr1-convt2d-3x3-bf16! pr1-convt2d-gemm-f32-prepare! pr1-convt2d-gemm-f32!
           pr1-sdpa-prepare! pr1-sdpa-fwd! pr1-sdpa-bias-bf16! pr1-sdpa-full-bf16-d128!
-          pr1-sdpa-causal-f32-d64! pr1-sdpa-causal-bf16-d64!)
+          pr1-sdpa-causal-f32-d64! pr1-sdpa-causal-bf16-d64!
+          pr1-sdpa-full-bf16-d128-sm90a-avail?
+          pr1-gemm-acc-k128-bf16-sm90a-avail? pr1-gemm-acc-k128-bf16-sm90a!)
 
-  ;; Loaded PTX kernel handles for all 31 PR #1 GPU operations (zero device slots owned by ctx).
+  ;; Loaded PTX kernel handles for PR #1 GPU operations (31 base + 2 Hopper sm_90a WGMMA; zero device slots owned).
   (struct Pr1Ctx
     (k-rope-bf16 i64) (k-rope-f32 i64)
     (k-pad1d-bf16 i64) (k-pad1d-f32 i64)
@@ -52,7 +55,8 @@
     (k-wino-filt i64) (k-wino-in i64) (k-wino-bgemm i64) (k-wino-out i64)
     (k-wino1d-filt i64) (k-wino1d-in i64) (k-wino1d-out i64)
     (k-sdpa-bias-bf16 i64) (k-sdpa-full-bf16-d128 i64)
-    (k-sdpa-causal-f32-d64 i64) (k-sdpa-causal-bf16-d64 i64))
+    (k-sdpa-causal-f32-d64 i64) (k-sdpa-causal-bf16-d64 i64)
+    (k-sdpa-full-bf16-d128-sm90a i64) (k-gemm-acc-k128-bf16-sm90a i64))
 
   (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
   (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
@@ -340,13 +344,14 @@
       (err "pr1-sdpa-bias-bf16: requires B>0, H>0, Sq/Sk>=64 (%64==0), H*Sq in u32, scale in [1e-30,1e30]")))
 
   ;; Validates pr1-sdpa-full-bf16-d128! arguments (D=128, Sq/Sk multiples of 64, FP32-safe scale, gridDim bounds).
+  ;; Validates pr1-sdpa-full-bf16-d128! arguments (D=128, Sq/Sk >= 64, %64==0, <=2^31-1, FP32-safe scale).
   (def pr1-validate-sdpa-full-bf16-d128 ((b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any)
-    (if (and (fx> b 0) (fx> h 0) (fx>= sq 64) (u32-ok? sq) (fx= (fxand sq 63) 0)
-             (fx>= sk 64) (u32-ok? sk) (fx= (fxand sk 63) 0) (scale-ok? scale)
+    (if (and (fx> b 0) (fx> h 0) (fx>= sq 64) (i32-ok? sq) (fx= (fxand sq 63) 0)
+             (fx>= sk 64) (i32-ok? sk) (fx= (fxand sk 63) 0) (scale-ok? scale)
              (i32-ok? (fx/ sq 64)) (gy-mul? b h)
              (fx> (cmul4 b h sq 128) 0) (fx> (cmul4 b h sk 128) 0))
       (ok0)
-      (err "pr1-sdpa-full-bf16-d128: requires B>0, H>0, Sq/Sk>=64 (%64==0), scale in [1e-30,1e30], B*H<=65535")))
+      (err "pr1-sdpa-full-bf16-d128: requires B>0, H>0, 64<=Sq,Sk<=2^31-1 (%64==0), scale in [1e-30,1e30], B*H<=65535")))
 
   ;; Validates pr1-sdpa-causal-f32-d64! arguments (D=64, S >= 64 and S % 64 == 0, FP32-safe scale, gridDim bounds).
   (def pr1-validate-sdpa-causal-f32-d64 ((b i64) (h i64) (s i64) (scale f64)) -> (pair sym any)
@@ -371,7 +376,7 @@
              (rk (rt/rt-kernel-load-ptx-smem sess (nth 0 sp) (nth 1 sp) (nth 2 sp) smem)))
         (if (eq (car rk) 'err) rk (load-specs sess (cdr specs) (cons (cdr rk) acc))))))
 
-  ;; Loads all 31 Pure-Alien PR #1 PTX kernels into sess (once per session, prior to CUDA Graph capture).
+  ;; Loads 31 base + 2 Hopper sm_90a Pure-Alien PR #1 PTX kernels into sess (once per session, prior to CUDA Graph capture).
   (def pr1-ctx-init! ((sess rt/RtSession)) -> (pair sym any) (!io !fs !net !try)
     (let* ((specs (list
                     (list "pr1_rope_il_bf16" (pe/pr1-rope-il-bf16-ptx) 256)
@@ -418,9 +423,22 @@
                (s21 (cdr s20)) (k21 (car s21)) (s22 (cdr s21)) (k22 (car s22)) (s23 (cdr s22)) (k23 (car s23))
                (s24 (cdr s23)) (k24 (car s24)) (s25 (cdr s24)) (k25 (car s25)) (s26 (cdr s25)) (k26 (car s26))
                (s27 (cdr s26)) (k27 (car s27)) (s28 (cdr s27)) (k28 (car s28)) (s29 (cdr s28)) (k29 (car s29))
-               (s30 (cdr s29)) (k30 (car s30)))
-          (cons 'ok (make-pr1ctx k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
-                            k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30))))))
+               (s30 (cdr s29)) (k30 (car s30))
+               (ir (rt/rt-info sess))
+               (sm (if (eq (car ir) 'ok) (map-get-or (cdr ir) "sm_arch" "") ""))
+               (is-hopper (or (equal sm "sm_90") (equal sm "sm_90a"))))
+          (if is-hopper
+            (let ((rh (rt/rt-kernel-load-ptx-smem sess "pr1_sdpa_full_bf16_d128_sm90a"
+                        (p90/pr1-sdpa-full-bf16-d128-sm90a-ptx) 128 81920)))
+              (if (eq (car rh) 'err) rh
+                (let ((rg (rt/rt-kernel-load-ptx-smem sess "pr1_gemm_acc_k128_bf16_sm90a"
+                            (p90/pr1-gemm-acc-k128-bf16-sm90a-ptx) 256 102400)))
+                  (if (eq (car rg) 'err) rg
+                    (cons 'ok (make-pr1ctx k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+                                k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30
+                                (cdr rh) (cdr rg)))))))
+            (cons 'ok (make-pr1ctx k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+                        k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30 0 0)))))))
 
   ;; No-op destructor (Pr1Ctx owns zero device slots; kernel modules live with sess).
   (def pr1-ctx-free! ((ctx Pr1Ctx)) -> (pair sym any)
@@ -802,10 +820,15 @@
                    (sc (check-slots! sess "pr1-sdpa-full128"
                          (list (list q "bf16" nq) (list k "bf16" nk) (list v "bf16" nk) (list o "bf16" nq)))))
               (if (eq (car sc) 'err) sc
-                (let ((scale-log2 (f64* scale 1.4426950408889634)))
-                  (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-full-bf16-d128 ctx) (list (fx/ sq 64) (fx* b h) 1) '(128 1 1) nil
-                    (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
-                          (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2)))))))))))
+                (let ((scale-log2 (f64* scale 1.4426950408889634))
+                      (k-h (pr1ctx-k-sdpa-full-bf16-d128-sm90a ctx)))
+                  (if (fx> k-h 0)
+                    (rt/rt-kernel-launch-smem sess k-h (list (fx/ sq 64) (fx* b h) 1) '(128 1 1) 81920 nil
+                      (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
+                            (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2)))
+                    (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-full-bf16-d128 ctx) (list (fx/ sq 64) (fx* b h) 1) '(128 1 1) nil
+                      (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
+                            (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2))))))))))))
 
   ;; Strict-IEEE FP32 zero-LSE causal FlashAttention-2 D=64 (0 .approx, 0 .ftz, 0 .tf32, full subnormals & NaN).
   (def pr1-sdpa-causal-f32-d64! ((sess rt/RtSession) (ctx Pr1Ctx)
@@ -839,4 +862,35 @@
                 (let ((scale-log2 (f64* scale 1.4426950408889634)))
                   (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-causal-bf16-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) nil
                     (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
-                          (list 's 'u32 s) (list 's 'f32 scale-log2))))))))))))
+                          (list 's 'u32 s) (list 's 'f32 scale-log2)))))))))))
+
+  ;; True when ctx has the Hopper sm_90a WGMMA non-causal BF16 D=128 SDPA loaded.
+  (def pr1-sdpa-full-bf16-d128-sm90a-avail? ((ctx Pr1Ctx)) -> bool
+    (fx> (pr1ctx-k-sdpa-full-bf16-d128-sm90a ctx) 0))
+
+  ;; True when ctx has the Hopper sm_90a WGMMA K=128 BF16 accumulating GEMM loaded.
+  (def pr1-gemm-acc-k128-bf16-sm90a-avail? ((ctx Pr1Ctx)) -> bool
+    (fx> (pr1ctx-k-gemm-acc-k128-bf16-sm90a ctx) 0))
+
+  ;; Hopper sm_90a WGMMA K=128 BF16 accumulating GEMM: D[M,N] = A[M,128] @ B[N,128]^T + C[M,N].
+  (def pr1-gemm-acc-k128-bf16-sm90a! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                      (a i64) (b i64) (c i64) (d i64)
+                                      (m i64) (n i64)) -> (pair sym any) (!io !net !try)
+    (let ((kh (pr1ctx-k-gemm-acc-k128-bf16-sm90a ctx)))
+      (cond
+        ((fx<= kh 0) (err "pr1-gemm-acc-k128-sm90a: requires Hopper sm_90a GPU"))
+        ((or (fx<= m 0) (fx<= n 0) (not (i32-ok? m)) (not (i32-ok? n))
+             (not (fx= (fxand m 127) 0)) (not (fx= (fxand n 127) 0))
+             (not (i32-ok? (fx/ n 128))) (not (gy-ok? (fx/ m 128)))
+             (fx<= (cmul m 128) 0) (fx<= (cmul n 128) 0) (fx<= (cmul m n) 0))
+         (err "pr1-gemm-acc-k128-sm90a: requires 0<M,N<=2^31-1, M%128==0, N%128==0, M/128<=65535, no overflow"))
+        (t
+         (let ((al (pr1-check-no-alias "pr1-gemm-acc-k128" (list a b c) (list d))))
+           (if (eq (car al) 'err) al
+             (let ((sc (check-slots! sess "pr1-gemm-acc-k128"
+                         (list (list a "bf16" (cmul m 128)) (list b "bf16" (cmul n 128))
+                               (list c "bf16" (cmul m n)) (list d "bf16" (cmul m n))))))
+               (if (eq (car sc) 'err) sc
+                 (rt/rt-kernel-launch-smem sess kh (list (fx/ n 128) (fx/ m 128) 1) '(256 1 1) 102400 nil
+                   (list (list 'r 'bf16 a) (list 'r 'bf16 b) (list 'r 'bf16 c) (list 'w 'bf16 d)
+                         (list 's 'u32 m) (list 's 'u32 n))))))))))))
