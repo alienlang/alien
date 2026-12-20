@@ -1,5 +1,5 @@
-/* Freestanding AArch64 Linux entry and I/O for the ml_mobile C test programs, so the tiers run under
- * qemu-aarch64 without a sysroot (built with -ffreestanding -nostdlib -static); see harness_io.h. */
+/* Freestanding AArch64 Linux entry and I/O for ml_mobile C (`hx_main`) and compiled Alien (`main`) tests,
+ * so the tiers run under qemu-aarch64 without a sysroot (built with -ffreestanding -nostdlib -static); see harness_io.h. */
 #include "harness_io.h"
 
 #define HX_FILE_MAX (64u << 20)
@@ -179,16 +179,41 @@ int getpagesize(void) {
     return pg != 0 ? (int)pg : 4096;
 }
 
+#if defined(AMPK_NOLIBC_ALIEN_MAIN)
+/* Freestanding AArch64 compiled Alien binaries call main(argc, argv, envp) and link 4 pthread stack-query
+ * symbols from rt_pal_stack_limit_raw. On Linux main threads rt_pal_stack_limit_raw queries prlimit64 + auxv
+ * directly; returning ENOSYS (38) avoids fabricating an unverified stack base and lets it use its safe fallback. */
+extern int main(int argc, char **argv, char **envp);
+unsigned long pthread_self(void);
+int pthread_getattr_np(unsigned long t, void *a);
+int pthread_attr_getstack(void *a, void **addr, size_t *sz);
+int pthread_attr_destroy(void *a);
+
+unsigned long pthread_self(void) { return 1ul; }
+int pthread_getattr_np(unsigned long t, void *a) { (void)t; (void)a; return 38; }
+int pthread_attr_getstack(void *a, void **addr, size_t *sz) {
+    (void)a;
+    if (!addr || !sz) return 22;
+    return 38;
+}
+int pthread_attr_destroy(void *a) { (void)a; return 0; }
+#endif
+
 /* Called from _start with the initial stack pointer: argc, argv[], NULL, envp[], NULL, auxv[]. */
 void hx_cstart(long *sp);
 
 __attribute__((used)) void hx_cstart(long *sp) {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
-    char **envp = argv + argc + 1;
+    char **envp0 = argv + argc + 1;
+    char **envp = envp0;
     while (*envp) envp++;
     g_auxv = (const unsigned long *)(envp + 1);
+#if defined(AMPK_NOLIBC_ALIEN_MAIN)
+    int rc = main(argc, argv, envp0);
+#else
     int rc = hx_main(argc, argv);
+#endif
     sys3(93, rc, 0, 0);
     for (;;) {
     }

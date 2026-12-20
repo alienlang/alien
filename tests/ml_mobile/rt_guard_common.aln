@@ -1,0 +1,179 @@
+;;; tests/ml_mobile/rt_guard_common.aln -- Shared FFI bridge bindings, layout constants, and buffer
+;;; helpers for Pure-Alien guard-page kernel verification (rt_guard_test.aln, rt_guard_rg.aln).
+
+(module rt_guard_common
+  (export
+    c-guarded c-guarded-lead c-find-tier c-scalar-tier c-tier-name c-tier-valid c-has-op c-f32-to-f16 c-canary
+    c-quant-a8-32 c-quant-a8-256 c-dot1 c-dot-l3 c-dot-l1 c-dot-mt c-dot-q8-4r c-dot-q8-l2-rg
+    c-dot-qk-mt c-dot-qk-4r
+    k-a8-32 k-a8-256 k-q8-0 k-q4-0 k-q4k k-q4k-h k-q4k-q k-q6k k-q6k-h k-q6k-q k-f32-one k-u64-max
+    fail-at val-f32 fill-val-f32 fill-bytes-pat fill-bytes-lin fill-u32
+    chk-u32-zero-refill eq-u32-span copy-ptrs f64-to-f16-bits)
+
+  ;; Guard-page allocators from harness_hosted.c (native) or nolibc_start.c (freestanding AArch64).
+  (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
+  (extern-c x-guarded-lead "hx_guarded_lead" ((n u64)) -> c-ptr)
+
+  ;; Minimal tier-table function-pointer bridge in tests/ml_mobile/guard_test.c.
+  (extern-c x-find-tier "gt_find_tier" ((name c-str)) -> c-ptr)
+  (extern-c x-scalar-tier "gt_scalar_tier" () -> c-ptr)
+  (extern-c x-tier-name "gt_tier_name" ((tr c-ptr)) -> c-ptr)
+  (extern-c x-tier-valid "gt_tier_valid" ((tr c-ptr)) -> i32)
+  (extern-c x-has-op "gt_has_op" ((tr c-ptr) (op i32)) -> i32)
+  (extern-c x-f32-to-f16 "gt_f32_to_f16" ((bits u32)) -> u32)
+  (extern-c x-canary "gt_canary" () -> i32)
+  (extern-c x-quant-a8-32 "gt_quant_a8_32" ((tr c-ptr) (x c-ptr) (k u64) (out c-ptr)) -> i32)
+  (extern-c x-quant-a8-256 "gt_quant_a8_256" ((tr c-ptr) (x c-ptr) (k u64) (out c-ptr)) -> i32)
+  (extern-c x-dot1 "gt_dot1" ((tr c-ptr) (op i32) (a c-ptr) (b c-ptr) (n u64)) -> u32)
+  (extern-c x-dot-l3 "gt_dot_l3" ((tr c-ptr) (is-q6 i32) (q c-ptr) (h c-ptr) (a c-ptr) (nb u64)) -> u32)
+  (extern-c x-dot-l1 "gt_dot_l1" ((tr c-ptr) (is-q4 i32) (q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+  (extern-c x-dot-mt "gt_dot_mt" ((tr c-ptr) (op i32) (q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+  (extern-c x-dot-q8-4r "gt_dot_q8_4r" ((tr c-ptr) (w c-ptr) (rs u64) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+  (extern-c x-dot-q8-l2-rg "gt_dot_q8_l2_rg" ((tr c-ptr) (q c-ptr) (s c-ptr) (qrg u64) (srg u64) (nrg u64)
+                                              (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+  (extern-c x-dot-qk-mt "gt_dot_qk_mt" ((tr c-ptr) (is-q6 i32) (h c-ptr) (hs u64) (q c-ptr) (qs u64)
+                                        (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+  (extern-c x-dot-qk-4r "gt_dot_qk_4r" ((tr c-ptr) (is-q6 i32) (h c-ptr) (hs u64) (hrs u64) (q c-ptr) (qs u64)
+                                        (qrs u64) (nrg u64) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+
+  ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
+  (def c-guarded ((n int)) -> int !ffi (x-guarded n))
+  ;; Allocate bytes starting flush after a leading PROT_NONE guard page.
+  (def c-guarded-lead ((n int)) -> int !ffi (x-guarded-lead n))
+  ;; Resolve a tier by name via ampk_find_tier.
+  (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
+  ;; Return the address of ampk_tier_scalar.
+  (def c-scalar-tier () -> int !ffi (x-scalar-tier))
+  ;; Return the C name pointer of tier tr.
+  (def c-tier-name ((tr int)) -> int !ffi (x-tier-name tr))
+  ;; Return 1 iff every mandatory kernel slot on tier tr is non-NULL.
+  (def c-tier-valid ((tr int)) -> i64 !ffi (x-tier-valid tr))
+  ;; Return 1 iff optional tier op (0=q4k_4r, 1=q6k_4r, 2=q8_l2_rg, 3=q8_4r) is populated.
+  (def c-has-op ((tr int) (op i64)) -> i64 !ffi (x-has-op tr op))
+  ;; Convert IEEE binary32 bit pattern to IEEE binary16 bits via ampk_f32_to_f16.
+  (def c-f32-to-f16 ((bits i64)) -> i64 !ffi (x-f32-to-f16 bits))
+  ;; Trigger the deliberate trailing guard-page over-read SIGSEGV canary.
+  (def c-canary () -> i64 !ffi (x-canary))
+  ;; Invoke tr->quant_a8_32(x, k, out).
+  (def c-quant-a8-32 ((tr int) (x int) (k i64) (out int)) -> i64 !ffi (x-quant-a8-32 tr x k out))
+  ;; Invoke tr->quant_a8_256(x, k, out).
+  (def c-quant-a8-256 ((tr int) (x int) (k i64) (out int)) -> i64 !ffi (x-quant-a8-256 tr x k out))
+  ;; Invoke single-output dot op (0=f32, 1=q8_0, 2=q4_0, 3=q4_k, 4=q6_k) and return binary32 bits.
+  (def c-dot1 ((tr int) (op i64) (a int) (b int) (n i64)) -> i64 !ffi (x-dot1 tr op a b n))
+  ;; Invoke split Layout-3 dot (is-q6=0: q4_k_l3, 1: q6_k_l3) and return binary32 bits.
+  (def c-dot-l3 ((tr int) (is-q6 i64) (q int) (h int) (a int) (nb i64)) -> i64 !ffi (x-dot-l3 tr is-q6 q h a nb))
+  ;; Invoke 4-row Layout-1 dot (is-q4=0: q8_0_l1, 1: q4_0_l1).
+  (def c-dot-l1 ((tr int) (is-q4 i64) (q int) (s int) (a int) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-l1 tr is-q4 q s a nb out) 0)
+  ;; Invoke multi-token L1/L2 dot (0=q8_l1_mt, 1=q4_l1_mt, 2=q8_l2, 3=q4_l2).
+  (def c-dot-mt ((tr int) (op i64) (q int) (s int) (ap int) (m i64) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-mt tr op q s ap m nb out) 0)
+  ;; Invoke Layout-0 4-row Q8_0 dot (tr->dot_q8_0_4r).
+  (def c-dot-q8-4r ((tr int) (w int) (rs i64) (a int) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-q8-4r tr w rs a nb out) 0)
+  ;; Invoke batched Layout-2 row-group Q8_0 dot (tr->dot_q8_0_l2_rg).
+  (def c-dot-q8-l2-rg ((tr int) (q int) (s int) (qrg i64) (srg i64) (nrg i64) (ap int) (m i64) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-q8-l2-rg tr q s qrg srg nrg ap m nb out) 0)
+  ;; Invoke multi-token Q4_K/Q6_K dot (is-q6=0: q4_k_mt, 1: q6_k_mt).
+  (def c-dot-qk-mt ((tr int) (is-q6 i64) (h int) (hs i64) (q int) (qs i64) (ap int) (m i64) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-qk-mt tr is-q6 h hs q qs ap m nb out) 0)
+  ;; Invoke batched 4-row Q4_K/Q6_K dot (is-q6=0: q4_k_4r, 1: q6_k_4r).
+  (def c-dot-qk-4r ((tr int) (is-q6 i64) (h int) (hs i64) (hrs i64) (q int) (qs i64) (qrs i64)
+                    (nrg i64) (ap int) (m i64) (nb i64) (out int)) -> i64 !ffi
+    (x-dot-qk-4r tr is-q6 h hs hrs q qs qrs nrg ap m nb out) 0)
+
+  ;; Layout byte constants pinned by _Static_assert in tests/ml_mobile/guard_test.c.
+  (def k-a8-32 () -> i64 36)
+  ;; A8_256 block byte width.
+  (def k-a8-256 () -> i64 276)
+  ;; Q8_0 block byte width.
+  (def k-q8-0 () -> i64 34)
+  ;; Q4_0 block byte width.
+  (def k-q4-0 () -> i64 18)
+  ;; Q4_K block byte width.
+  (def k-q4k () -> i64 144)
+  ;; Q4_K header byte width.
+  (def k-q4k-h () -> i64 16)
+  ;; Q4_K quant payload byte width.
+  (def k-q4k-q () -> i64 128)
+  ;; Q6_K block byte width.
+  (def k-q6k () -> i64 210)
+  ;; Q6_K header byte width.
+  (def k-q6k-h () -> i64 18)
+  ;; Q6_K quant payload byte width.
+  (def k-q6k-q () -> i64 192)
+  ;; Binary32 bit pattern of +1.0f.
+  (def k-f32-one () -> i64 1065353216)
+  ;; Maximum uint64_t (2^64 - 1) for wraparound guard checks.
+  (def k-u64-max () -> int 18446744073709551615)
+
+  ;; Report one guard-test failure to stderr and return 1.
+  (def fail-at ((what str) (n i64)) -> i64 !io
+    (print-err (cat "[FAIL] guard " (cat what (cat " n=" (str n)))))
+    1)
+
+  ;; Deterministic dyadic float in [-3.5, +3.5] matching C guard_test val(i, salt).
+  (def val-f32 ((i i64) (salt i64)) -> f64
+    (f64* (f64 (fx- (mod (fx+ (fx* i 37) (fx* salt 11)) 29) 14)) 0.25))
+
+  ;; Fill buf[0..n) floats with val-f32(i, salt).
+  (def fill-val-f32 ((buf int) (i i64) (n i64) (salt i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-f32 buf (fx* i 4) (val-f32 i salt))
+        (fill-val-f32 buf (fx+ i 1) n salt))))
+
+  ;; Fill buf[0..n) bytes with deterministic pattern ((i * 73 + seed * 19 + (i >> 3) * 11) & 0xFF).
+  (def fill-bytes-pat ((buf int) (i i64) (n i64) (seed i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((v (fxand (fx+ (fx+ (fx* i 73) (fx* seed 19)) (fx* (fxshr i 3) 11)) 255)))
+        (ffi-write-u8 buf i v)
+        (fill-bytes-pat buf (fx+ i 1) n seed))))
+
+  ;; Fill buf[0..n) bytes with linear pattern ((i * mul + add) & 0xFF).
+  (def fill-bytes-lin ((buf int) (i i64) (n i64) (mul i64) (add i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u8 buf i (fxand (fx+ (fx* i mul) add) 255))
+        (fill-bytes-lin buf (fx+ i 1) n mul add))))
+
+  ;; Fill n uint32_t words at buf with val.
+  (def fill-u32 ((buf int) (i i64) (n i64) (val i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-i32 buf (fx* i 4) val)
+        (fill-u32 buf (fx+ i 1) n val))))
+
+  ;; Verify n uint32_t words at buf+off are all 0, reporting fail-at(what, i) per mismatch and refilling with refill.
+  (def chk-u32-zero-refill ((buf int) (off i64) (i i64) (n i64) (what str) (refill i64) (bad i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      bad
+      (let* ((bo (fx+ off (fx* i 4)))
+             (nb (if (fx= (ffi-read-u32 buf bo) 0) bad (fx+ bad (fail-at what i)))))
+        (if (not (fx= refill 0)) (ffi-write-i32 buf bo refill) 0)
+        (chk-u32-zero-refill buf off (fx+ i 1) n what refill nb))))
+
+  ;; Return true iff n uint32_t words at a+oa and b+ob are bit-for-bit identical.
+  (def eq-u32-span ((a int) (oa i64) (b int) (ob i64) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ffi-read-u32 a (fx+ oa (fx* i 4))) (ffi-read-u32 b (fx+ ob (fx* i 4))))
+       (eq-u32-span a oa b ob (fx+ i 1) n))
+      (t nil)))
+
+  ;; Copy m pointers from src-ap[0..m) into dst-ap[0..m).
+  (def copy-ptrs ((dst int) (src int) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn
+        (ffi-write-ptr dst (fx* i 8) (ffi-read-ptr src (fx* i 8)))
+        (copy-ptrs dst src (fx+ i 1) m))))
+
+  ;; Write f64 v into 4-byte scratch tmp4 as binary32 and convert to IEEE f16 bits via ampk_f32_to_f16.
+  (def f64-to-f16-bits ((v f64) (tmp4 int)) -> i64 !ffi
+    (ffi-write-f32 tmp4 0 v)
+    (x-f32-to-f16 (ffi-read-u32 tmp4 0))))

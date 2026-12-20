@@ -92,7 +92,7 @@
     (let ((h (host-os-arch)))
       (cond
         ((and (equal (car h) "Linux") (equal (cdr h) "x86_64")) "x86-64-linux")
-        ((and (equal (car h) "Linux") (equal (cdr h) "aarch64")) "aarch64-linux")
+        ((and (equal (car h) "Linux") (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) "aarch64-linux")
         ((and (equal (car h) "Darwin") (equal (cdr h) "arm64")) "aarch64-apple-darwin")
         (t ""))))
 
@@ -107,8 +107,9 @@
                         ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
                         (t "-march=armv8-a"))))
       (cond
-        ((equal (cdr h) "aarch64") (list march))
-        ((equal (cdr h) "arm64") (list "-mcpu=generic" march))
+        ((and (equal (car h) "Darwin") (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64")))
+         (list "-mcpu=generic" march))
+        ((or (equal (cdr h) "aarch64") (equal (cdr h) "arm64")) (list march))
         (t nil))))
 
   ;; Compatibility wrapper for host-isa-feat (nil -> baseline, t -> dotprod).
@@ -118,28 +119,28 @@
   ;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
   ;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd; Linux: asimddp in /proc/cpuinfo).
   (def host-dotprod () -> i64 (!io !fs-ro !exec)
-    (let ((h (host-os-arch)))
+    (let* ((h (host-os-arch))
+           (arm (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))))
       (cond
-        ((equal (cdr h) "aarch64")
-         (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
-        ((equal (cdr h) "arm64")
+        ((and arm (equal (car h) "Darwin"))
          (if (not (sh/exec-p "/usr/sbin/sysctl"))
            -1
            (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "")))
              (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+        (arm (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
         (t 0))))
 
   ;; I8MM on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when unavailable.
   (def host-i8mm () -> i64 (!io !fs-ro !exec)
-    (let ((h (host-os-arch)))
+    (let* ((h (host-os-arch))
+           (arm (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))))
       (cond
-        ((equal (cdr h) "aarch64")
-         (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " i8mm") 1 0) -1))
-        ((equal (cdr h) "arm64")
+        ((and arm (equal (car h) "Darwin"))
          (if (not (sh/exec-p "/usr/sbin/sysctl"))
            -1
            (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_I8MM") "")))
              (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+        (arm (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " i8mm") 1 0) -1))
         (t 0))))
 
   ;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, dotprod and i8mm.
