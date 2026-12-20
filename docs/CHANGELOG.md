@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **[Translation Validation](TRANSLATION-VALIDATION.md) x86-64 Stage-3 ELF Bridge & CT-Taint Hardening (`ffa9b13ef8`, `7c2b1df3c8`):** Added x86-64 Stage-3 ELF bridge and Rideau-Leroy/CFG validators (`tv-x86` Waves 2A + 3A) and restored Level-B CT-taint `3,926/3,926` via symmetric `cmp` refinement & lazy alloca op materialization.
+- **Quality Pure-`.aln` Wave 2C-2 (`52a91e959a`) & `size.tests_non_aln.loc` Rail (`8aca59e0b6`):** Converted 3 Wasm E2E/SDK `.mjs` suites (`9,174 -> 2,647` shim LOC = **`-6,527` net non-`.aln` LOC**, `-2,977` total `tests/` LOC) and installed the strict `+0` downward-only `size.tests_non_aln.loc` Perf-Guard rail.
 - **Community PR [#9](https://github.com/alienlang/alien/pull/9): Reject Ambiguous CSV Headers in Flat Analytics (`f61364a0af`):** Rejected ambiguous CSV headers in name-based flat analytics across x86-64, AArch64, and macOS arm64 (thanks to [@diopisemou](https://github.com/diopisemou) for [#9](https://github.com/alienlang/alien/pull/9)!).
 - **Historic `143/143` Stdlib Roster Completion Wave (`#1078`, `f6dc932885`):** Completed all 143 stdlib suites with the final six (`linalg_fft` `fft_1m 1.54x` faster = `4.52x` Clang, `sig_stats` `ica 8.32x` C, `cryst_xrd` `powder 30.74x` GCC, `cas_poly` `gcd 10.87x` Clang, `datalog` `andersen 10.56x` GCC, `pgm` `hmm 19.81x` Clang; `dom_scicomp -38.22% median_us`).
 - **Mobile Pure-`.aln` Wave #12 (`1b609e2282`):** Consolidated `tests/touch/` C11 & Android Java harnesses into pure `.aln`, retiring **`-8,739` non-`.aln` LOC** in one commit (Mobile cumulative `-28,704` non-`.aln` LOC).
