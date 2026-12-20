@@ -1,7 +1,7 @@
 ;;; tools/scripts/perf_guard/report.aln -- Human reports, JSON v2 provenance, error reports and report diffing.
 
 (module perf_guard.report
-  (export fmt-ratio-2 fmt-bp row-line print-rows print-msgs
+  (export fmt-ratio-2 fmt-bp row-line format-o2-pareto-lines print-rows print-msgs
           count-verdict count-ratchetable unit-of jstr emit-str-vec
           collect-provenance report-json-v2 write-error-report compare-reports-diff compare-reports)
 
@@ -125,13 +125,83 @@
   (def- print-row-list ((rows (list any)) (goals any)) -> i64 !io
     (if (null rows) 0 (progn (print (row-line (car rows) goals)) (print-row-list (cdr rows) goals))))
 
-  ;; Prints all rows with real-world applications and libraries first, then microbenchmarks and invariants.
+  ;; Formats a positive non-negative ratio v/d with two decimals, e.g. "2.68x".
+  (def- fmt-factor-2 ((v i64) (d i64)) -> str
+    (if (fx<= d 0)
+      "n/a"
+      (let* ((h (mul-div-round v 100 d))
+             (w (fx/ h 100))
+             (fr (fxmod h 100)))
+        (cat (str w) "." (if (fx< fr 10) "0" "") (str fr) "x"))))
+
+  ;; Indexes report rows by metric id in O(R) for Pareto lookups.
+  (def- index-rows-by-id ((rows (list any)) (acc any)) -> any
+    (if (null rows) acc (index-rows-by-id (cdr rows) (put acc (at (car rows) 0) (car rows)))))
+
+  ;; Classifies the speed-vs-size Pareto ROI when a paired runtime speed row is present (negative bp = faster).
+  (def- pareto-roi-note ((o2-bp i64) (spd-row any)) -> str
+    (if (null spd-row)
+      ""
+      (let ((sbp (at spd-row 6)))
+        (cond
+          ((and (fx< sbp 0) (fx<= o2-bp 0))
+           (cat " | speed " (fmt-bp sbp) " insns -> Pareto-dominant (faster + smaller)"))
+          ((and (fx< sbp 0) (fx> o2-bp 0))
+           (cat " | speed " (fmt-bp sbp) " insns for " (fmt-bp o2-bp)
+                " -O2 size -> ROI " (fmt-factor-2 (fx- 0 sbp) o2-bp)
+                (if (fx>= (fx- 0 sbp) o2-bp) " (high-ROI)" " (tradeoff)")))
+          ((fx> o2-bp 0)
+           (cat " | speed " (fmt-bp sbp) " insns for " (fmt-bp o2-bp) " -O2 size -> low-ROI growth"))
+          (t (cat " | speed " (fmt-bp sbp) " insns"))))))
+
+  ;; Formats one `-O2` vs `-Os` Pareto ROI line, returning "" when the `-O2` row is absent from the run.
+  (def- pareto-pair-line ((label str) (o2-id str) (os-id str) (spd-id str) (rm any)) -> str
+    (if (not (has rm o2-id))
+      ""
+      (let* ((r2 (get rm o2-id))
+             (v2 (at r2 2))
+             (bp2 (at r2 6))
+             (ros (if (and (fx> (len os-id) 0) (has rm os-id)) (get rm os-id) nil))
+             (rspd (if (and (fx> (len spd-id) 0) (has rm spd-id)) (get rm spd-id) nil))
+             (os-txt (if (null ros)
+                       ""
+                       (cat " | -Os " (s/fmt-commas (at ros 2)) " B (" (fmt-bp (at ros 6))
+                            ", -O2/-Os " (fmt-factor-2 v2 (at ros 2)) ")"))))
+        (cat "[PARETO]   " (s/pad-right label 15 " ") " -O2 " (s/fmt-commas v2) " B ("
+             (fmt-bp bp2) ")" os-txt (pareto-roi-note bp2 rspd)))))
+
+  ;; Collects non-empty `-O2` vs `-Os` Pareto ROI summary lines across the canonical speed/size pairs.
+  (def- collect-pareto-lines ((specs (list any)) (rm any) (acc (list str))) -> (list str)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (ln (pareto-pair-line (at sp 0) (at sp 1) (at sp 2) (at sp 3) rm)))
+        (collect-pareto-lines (cdr specs) rm (if (fx> (len ln) 0) (cons ln acc) acc)))))
+
+  ;; Builds `-O2` speed-vs-size Pareto ROI summary lines contrasted against `-Os` minimal-size guards.
+  (def format-o2-pareto-lines ((rows (list any))) -> (list str)
+    (let ((rm (index-rows-by-id rows (make-map)))
+          (specs (list (vec "deltablue (x64)" "size.deltablue_o2_x64.bytes" "size.deltablue_os_a64.bytes" "runtime.awfy_deltablue.insns")
+                       (vec "deltablue (a64)" "size.deltablue_o2_a64.bytes" "size.deltablue_os_a64.bytes" "")
+                       (vec "richards  (x64)" "size.richards_o2_x64.bytes" "" "runtime.awfy_richards.insns")
+                       (vec "mini      (a64)" "size.mini_o2_a64.bytes" "size.mini_os_a64.bytes" "")
+                       (vec "pc_lib    (x64)" "size.pc_lib_o2.bytes" "size.pc_lib_os.bytes" "")
+                       (vec "pc_lib    (a64)" "size.pc_lib_o2_a64.bytes" "size.pc_lib_os_a64.bytes" ""))))
+      (collect-pareto-lines specs rm nil)))
+
+  ;; Prints all rows with real-world applications and libraries first, then microbenchmarks, then -O2/-Os Pareto ROI.
   (def print-rows ((rows (list any)) (goals any) (app-row-fn any)) -> i64 !io
-    (progn
-      (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, AlienWeb, AlienNet, crypto, ML, media, codecs) ==")
-      (print-row-list (filter-rows rows t app-row-fn nil) goals)
-      (print "== Microbenchmarks, AWFY, kernels, memory and invariants ==")
-      (print-row-list (filter-rows rows nil app-row-fn nil) goals)))
+    (let ((plines (format-o2-pareto-lines rows)))
+      (progn
+        (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, AlienWeb, AlienNet, crypto, ML, media, codecs) ==")
+        (print-row-list (filter-rows rows t app-row-fn nil) goals)
+        (print "== Microbenchmarks, AWFY, kernels, memory and invariants ==")
+        (print-row-list (filter-rows rows nil app-row-fn nil) goals)
+        (if (null plines)
+          0
+          (progn
+            (print "== -O2 Speed-vs-Size Pareto ROI (contrasted against -Os minimal-size guard) ==")
+            (print-msgs "" plines))))))
 
   ;; Prints each message string prefixed by pfx.
   (def print-msgs ((pfx str) (ms (list str))) -> i64 !io
