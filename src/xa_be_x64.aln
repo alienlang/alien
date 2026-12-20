@@ -1270,18 +1270,12 @@
 (def xa-be-x64-new-data-lbl (pfx st)
   (let* ((lp (xa-cmod-next-id (nth 2 st))) (cm1 (cdr lp)))
     (cons (xa-obj-sym pfx (car lp) cm1) (list (nth 0 st) (nth 1 st) cm1))))
-;; Emit an 8B-aligned immutable static f64 heap box (header 4312 + raw bits) in .data
+;; Emit (or reuse) an 8B-aligned immutable static f64 heap box (header 4312 + raw bits) in .data
 ;; and load its tag-5 pointer into reg.
 (def- xa-be-x64-emit-static-f64-box (bits reg st)
-  (let* ((lp (xa-be-x64-new-data-lbl "xbx_df64_" st)) (lbl (car lp)) (st1 (cdr lp)))
-    (->>
-      (->> (nth 2 st1)
-        (xa-cmod-emit-data (list 50))
-        (xa-cmod-emit-data (list 0 lbl))
-        (xa-cmod-emit-data (list 46 4312))
-        (xa-cmod-emit-data (list 46 bits)))
-      (list (nth 0 st1) (nth 1 st1))
-      (xa-be-x64-emit (list 15 reg lbl))
+  (let* ((pr (xa-cmod-add-static-f64 bits (nth 2 st))) (dlbl (car pr)))
+    (->> (list (nth 0 st) (nth 1 st) (cdr pr))
+      (xa-be-x64-emit (list 15 reg dlbl))
       (xa-be-x64-emit (list 11 reg 5)))))
 ;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
 ;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
@@ -1423,13 +1417,8 @@
             (let ((hbits (xa-be-x64-u64-to-i64 (xa-be-x64-parse-hex-loop a1 2 (len a1) 0))))
               (if box-int-p (xa-be-x64-emit-static-f64-box hbits reg st) (xa-be-x64-emit (list 4 reg hbits) st))))
            (t
-            (let* ((fv (f64 a1))
-                   (pair (xa-cmod-add-quote fv (nth 2 st)))
-                   (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
-                   (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
-              (if box-int-p
-                (xa-be-x64-emit (list 16 reg lbl) st1)
-                (->> st1 (xa-be-x64-emit (list 16 reg lbl)) (xa-be-x64-emit (list 2 reg reg 3)))))))))
+            (let ((bits (xa-be-a64-f64-to-bits (f64 a1))))
+              (if box-int-p (xa-be-x64-emit-static-f64-box bits reg st) (xa-be-x64-emit (list 4 reg bits) st)))))))
       ((eq tag 'imm-data)
        (let ((entry (if (null data-map) nil (get data-map a1))))
          (if (null entry)
@@ -1489,15 +1478,10 @@
                        (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
                   (xa-be-x64-emit (list 16 reg lbl) st1)))
                ((equal kind "f64")
-                (let ((s (if (f64p payload) (f64->str payload) (str payload))))
-                  (if (and (f64p payload) (null (xa-be-x64-float-special-bits s)))
-                    (let* ((pair (xa-be-x64-data-quote kind a1 payload (nth 2 st)))
-                           (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
-                           (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
-                      (if box-int-p
-                        (xa-be-x64-emit (list 16 reg lbl) st1)
-                        (->> st1 (xa-be-x64-emit (list 16 reg lbl)) (xa-be-x64-emit (list 2 reg reg 3)))))
-                    (xa-be-x64-load-const-reg (list 'imm-f s) reg box-int-p data-map st))))
+                (if (f64p payload)
+                  (let ((bits (xa-be-a64-f64-to-bits payload)))
+                    (if box-int-p (xa-be-x64-emit-static-f64-box bits reg st) (xa-be-x64-emit (list 4 reg bits) st)))
+                  (xa-be-x64-load-const-reg (list 'imm-f (str payload)) reg box-int-p data-map st)))
                ((or (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec"))
                 (xa-be-x64-load-const-tvec kind payload reg st))
                ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))

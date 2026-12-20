@@ -2928,19 +2928,23 @@
 (def xa-be-wasm-gen-export-body (d csym pvts rvt ps np nwp info ret mc)
   (let* ((o2-p (xa-be-wasm-o mc "o2")) (cmp-p (xa-be-wasm-o mc "compact")) (nogc (get mc "nogc")) (afn-s (str (xa-ffi-exp-alien-fn d)))
          (ufnl (get mc "exp-uf-nl")) (nogc-m (xa-be-wasm-mcu-marshals-nogc-p nogc mc)) (use-le (xa-be-wasm-uses-leaf-err-p mc))
-         (ps-ok (or (fx= np 0) nogc-m (xa-be-wasm-exp-noalloc-ps-p ps nil)))
+         (avts (nth 1 info)) (rf64 (and (equal (xa-be-wasm-info-rvt info) 124) (or (equal (str ret) "f64") (equal (str ret) "f32"))))
+         (ps-ok (or (fx= np 0) nogc-m (xa-be-wasm-exp-noalloc-ps-p ps avts nil)))
          (ret-sc (or (equal (str ret) "void") (xa-be-wasm-mcu-scalar-ty-p ret)))
-         (no-frame-p (and (or o2-p cmp-p) ret-sc (or (fx= np 0) (xa-be-wasm-exp-noalloc-ps-p ps nogc-m))))
+         (no-frame-p (and (or o2-p cmp-p) ret-sc (or (fx= np 0) (xa-be-wasm-exp-noalloc-ps-p ps avts nogc-m))))
          (fast-p (and o2-p no-frame-p (not (null (get nogc afn-s))) (not (null ufnl)) (not (null (get ufnl afn-s))) (xa-be-wasm-exp-nogc-int-p d) ps-ok))
          (fx (put (put (xa-be-wasm-gen-fx nwp (if (fx> np 0) np 1)) "has-hnd" t) "res" (if (null rvt) nil (list rvt))))
          (ta (get fx "ta")) (tb (get fx "tb")) (sv (fx+ nwp 13)) (bt (if (null rvt) 64 rvt))
          (dflt (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil))
          (call-res (lambda (a)
-                     (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a)
-                       (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info a)))))
+                     (cond
+                       (rf64 (if (equal (str ret) "f32") (cons 182 (xa-be-wasm-call-legacy info a)) (xa-be-wasm-call-legacy info a)))
+                       ((null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a))
+                       (t (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info a))))))
+         (out-res (lambda (a) (if rf64 a (xa-be-wasm-exp-ffi-out-opt o2-p ret ta tb mc a))))
          (direct-call (if (not no-frame-p) nil
-                        (xa-be-wasm-exp-ffi-out-opt o2-p ret ta tb mc
-                          (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-exp-push-direct ps 0 ta mc nil))))))
+                        (funcall out-res
+                          (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-exp-push-direct ps avts 0 ta mc nil))))))
          (init-cl (let ((c0 (xa-be-wasm-asm nil
                               (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
                               (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0) (i32 2) (gset (xa-be-wasm-g-inited)))))
@@ -2956,10 +2960,10 @@
                     (t (xa-be-wasm-asm nil (call-fn "__wasm_rt_init" mc) (xa-be-wasm-acc-append init-cl)))))
          (body (if no-frame-p
                  (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-acc-append direct-call))
-                 (let ((call (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-slots 0 np fx nil)))))
-                   (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-pro fx mc)
-                     (xa-be-wasm-exp-params ps 0 fx mc) (xa-be-wasm-acc-append call)
-                     (xa-be-wasm-exp-ffi-out-opt o2-p ret ta tb mc)))))
+                 (let ((call (funcall call-res (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-exp-args ps avts 0 0 fx nil)))))
+                   (funcall out-res
+                     (xa-be-wasm-asm nil (xa-be-wasm-acc-append init-fr) (xa-be-wasm-pro fx mc)
+                       (xa-be-wasm-exp-params ps avts 0 fx mc) (xa-be-wasm-acc-append call))))))
          (guard0 (xa-be-wasm-helper-guard sv bt body dflt mc))
          (a0 (if (not fast-p) guard0
                (let ((fbody (if (xa-be-wasm-o mc "no-eh")
