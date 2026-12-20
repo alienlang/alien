@@ -1927,19 +1927,34 @@
                    ((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst ha) (fx+ dst 1) hb)))
               (bin-filt-bulk-core m1 (fx+ src 2) src-end n0-bm n1-bm dom flags (fx+ dst 2) dst-lim (fx- rem 1)))))))))
 
-  ;; Outer growth driver for PWF bin-filt-bulk-core: grows tups slab on demand and re-enters the call-free core.
-  (def- bin-filt-bulk-driver ((m !i32-vec) (tups0 i64) (row i64) (end0 i64) (n0-bm i64) (n1-bm i64)
-                              (dom i64) (flags i64) (hd i64) (tups-h i64) (cnt i64) (lim i64)
-                              (base-other i64) (mcnt i64) (rem i64)) -> !i32-vec
-    (let* (((m0 !i32-vec) (i32-vec-set m (h-ret) 0))
-           ((m1 !i32-vec) (bin-filt-bulk-core m0 (fx+ tups0 (fxshl row 1)) (fx+ tups0 (fxshl end0 1))
-                            n0-bm n1-bm dom flags (fx+ tups-h (fxshl cnt 1)) (fx+ tups-h (fxshl lim 1)) rem))
+  ;; Zero-spill 6-param PWF bulk filter for flags == 20 (x != y, shared negation bitmap n0-bm == n1-bm, direct copy x,y).
+  (def- bin-filt-ne-same ((m !i32-vec) (src i64) (src-end i64) (nbm i64) (dom i64) (dst i64)) -> !i32-vec
+    (if (fx>= src src-end) (i32-vec-set (i32-vec-set m (h-ret2) dst) (h-ret) src)
+      (let* ((x (i32-vec-ref m src)) (y (i32-vec-ref m (fx+ src 1)))
+             (h0 (or (fx= x y) (and (fx>= x 0) (fx< x dom) (bm-has? (i32-vec-ref m (fx+ nbm (fxshr x 5))) x))))
+             (h1 (and (not h0) (fx>= y 0) (fx< y dom) (bm-has? (i32-vec-ref m (fx+ nbm (fxshr y 5))) y))))
+        (if (or h0 h1) (bin-filt-ne-same m (fx+ src 2) src-end nbm dom dst)
+          (bin-filt-ne-same (i32-vec-set (i32-vec-set m dst x) (fx+ dst 1) y) (fx+ src 2) src-end nbm dom (fx+ dst 2))))))
+
+  ;; Outer growth driver for bin-filt-bulk-core: uses 6-param zero-spill fast path for flags==20 & n0-bm==n1-bm>=0, falling back on tail.
+  (def- bin-filt-bulk-driver ((m !i32-vec) (tups0 i64) (row i64) (end0 i64) (n0-bm i64) (n1-bm i64) (dom i64) (flags i64)
+                              (hd i64) (tups-h i64) (cnt i64) (lim i64) (base-other i64) (mcnt i64) (rem i64)) -> !i32-vec
+    (let* ((s0 (fx+ tups0 (fxshl row 1))) (d0 (fx+ tups-h (fxshl cnt 1)))
+           (avail (let* ((r1 (fx- end0 row)) (r2 (fx- lim cnt)) (r12 (if (fx< r1 r2) r1 r2))) (if (fx< r12 rem) r12 rem)))
+           (used-fast (and (fx= flags 20) (fx>= n0-bm 0) (fx= n0-bm n1-bm) (fx> avail 0)))
+           ((m0 !i32-vec) (i32-vec-set m (h-ret) 0))
+           ((m1 !i32-vec)
+            (if used-fast
+              (i32-vec-set (bin-filt-ne-same m0 s0 (fx+ s0 (fxshl avail 1)) n0-bm dom d0) (h-steps) (fx- rem avail))
+              (bin-filt-bulk-core m0 s0 (fx+ tups0 (fxshl end0 1)) n0-bm n1-bm dom flags d0 (fx+ tups-h (fxshl lim 1)) rem)))
            (nrow (fxshr (fx- (i32-vec-ref m1 (h-ret)) tups0) 1))
            (ncnt (fxshr (fx- (i32-vec-ref m1 (h-ret2)) tups-h) 1))
            (nrem (i32-vec-ref m1 (h-steps))))
       (cond
         ((fx>= nrow end0) (bm-flush-cnt! m1 hd base-other ncnt))
         ((fx<= nrem 0) (i32-vec-set (bm-flush-cnt! m1 hd base-other ncnt) (h-err) (err-max-steps)))
+        (used-fast
+         (bin-filt-bulk-driver m1 tups0 nrow end0 n0-bm n1-bm dom flags hd tups-h ncnt lim base-other mcnt nrem))
         ((fx>= ncnt mcnt) (i32-vec-set (bm-flush-cnt! m1 hd base-other ncnt) (h-err) (err-max-tuples)))
         (t
          (let (((m2 !i32-vec) (ensure-tups-slab m1 hd (fxshl ncnt 1) (fxshl (fx+ ncnt 1) 1))))
