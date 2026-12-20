@@ -16,6 +16,7 @@
 (import ml_mobile.kernels_q8 :as kq8)
 (import mlm_test_common :as tc)
 (import w7_compiler_gaps :as w7g)
+(import w7_wasm_audit :as wwa)
 
 ;; The test and library files this suite executes, by group (audited by check-test-hygiene.aln).
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -416,16 +417,16 @@
                (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: link failed: " (at l 2))) (cons "-" 1))
                (cons out 0)))))))))
 
-;; Run w7_wasm_test.mjs under one JS engine (node or bun).
-(def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str) (al-named str)
-                       (c11-wasm str) (gap-wasm str) (vec-file str)) -> i64 (!io !exec)
+;; Run w7_wasm_test.mjs under one JS engine (node or bun) against pure-Alien generated vectors.
+(def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str)
+                       (c11-wasm str) (vec-file str) (extra-file str) (bench-bin str)) -> i64 (!io !exec)
   (if (null eng)
     (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
-    (let* ((r (sh/exec-cmd (list eng (input-of "wasm-driver") al-wasm al-named c11-wasm gap-wasm vec-file) ""))
+    (let* ((r (sh/exec-cmd (list eng (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin) ""))
            (c11-ok (or (equal c11-wasm "-") (s/contains (at r 1) "[PASS] w7 wasm32 c11 parity"))))
       (print-child-lines (at r 1))
       (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] w7_wasm_test") c11-ok)
-        (progn (print (cat "[PASS] w7 wasm32 under " (cat name ": per-fn SIMD128 audited + canonical vectors bit-exact ULP=0 + bench"))) 0)
+        (progn (print (cat "[PASS] w7 wasm32 under " (cat name ": canonical + ref_numerics vectors bit-exact ULP=0 + bench"))) 0)
         (progn (print-err (cat "[FAIL] w7 wasm32 under " (cat name (cat ": " (at r 2))))) 1)))))
 
 ;; Emit canonical DQ8 vector file using test_kernels_bitexact.aln --emit-dq8; returns 0 on success.
@@ -487,14 +488,19 @@
              (c11-res (build-c11-wasm dir))
              (c11-w (car c11-res))
              (f-c11 (cdr c11-res))
+             (f-wself (wwa/self-test-wasm-audit))
+             (f-waud (wwa/run-wasm-binary-audits al-w al-wn c11-w gap-w))
+             (extra-file (cat dir "/w7_wasm_extra.txt"))
+             (bench-bin (cat dir "/w7_wasm_bench.bin"))
+             (f-wext (wwa/emit-wasm-extras extra-file bench-bin))
              (nd (sh/which "node"))
              (bn (sh/which "bun"))
              (f-c11-eng (if (and (not (equal c11-w "-")) (null nd) (null bn))
                           (tc/skip "w7 wasm32 c11 parity: neither node nor bun found")
                           0))
-             (f-wn (run-wasm-engine "node" nd al-w al-wn c11-w gap-w vec-file))
-             (f-wb (run-wasm-engine "bun" bn al-w al-wn c11-w gap-w vec-file))
-             (tot (+ (+ (+ f-ref f-air) (+ f-dx f-da)) (+ (+ f-nx f-na) (+ (+ f-c11 f-c11-eng) (+ f-wn f-wb)))))
+             (f-wn (run-wasm-engine "node" nd al-w c11-w vec-file extra-file bench-bin))
+             (f-wb (run-wasm-engine "bun" bn al-w c11-w vec-file extra-file bench-bin))
+             (tot (+ (+ (+ f-ref f-air) (+ f-dx f-da)) (+ (+ f-nx f-na) (+ (+ f-c11 f-c11-eng) (+ (+ (+ f-wself f-waud) f-wext) (+ f-wn f-wb))))))
              (nf (tc/fails-of tot))
              (ns (tc/skips-of tot)))
         (cond
