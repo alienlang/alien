@@ -113,7 +113,7 @@
   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The ml_mobile text, speech and vision runtime units shared by runtime_harness, speech_harness and vision_harness
+;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
 ;; (Section 10.2).
 (def- mlm-rt-common-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
@@ -235,13 +235,12 @@
                         (fx+ (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5 2)))) 1))
                              (if ok6 0 (progn (print (cat "[FAIL] ml_mobile vision fixtures: " (cat (at r6 1) (at r6 2)))) 1)))))))))
 
-;; The run checks of one tier's speech harnesses (white-box diff-ops + pure-Alien Whisper/VAD E2E & state).
+;; The run checks of one tier's pure-Alien speech harness (diff-ops + Whisper/VAD E2E & state).
 (def- mlm-speech-checks ((wd str) (t0 Tier)) -> (list Check)
-  (let ((sp (art wd t0 "ampk_speech_harness"))
-        (se (art wd t0 "ampk_rt_speech_e2e"))
+  (let ((se (art wd t0 "ampk_rt_speech_e2e"))
         (sdir (cat wd "/mlm-speech")))
-    (list (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (diff-ops)")
-                           (list sp "diff-ops" (cat sdir "/diff_vectors.txt")) (san-env) nil 120)
+    (list (make-check (vec (cat (tier-name t0) " ml_mobile rt_speech_e2e (diff-ops)")
+                           (list se "diff-ops" (cat sdir "/diff_vectors.txt")) (san-env) nil 120)
                       "[PASS] speech diff-ops")
           (make-check (vec (cat (tier-name t0) " ml_mobile rt_speech_e2e (whisper en 2t)")
                            (list se "whisper-e2e" (cat sdir "/whisper_en_f16kv.ampk") "2") (san-env) nil 120)
@@ -262,13 +261,12 @@
                                  (cat sdir "/vad_ovf.ampk") "200" "0") (san-env) nil 120)
                       "[PASS] vad-e2e"))))
 
-;; The run checks of one tier's vision harnesses (white-box diff-ops + pure-Alien SigLIP/CLIP E2E & NaN fault).
+;; The run checks of one tier's pure-Alien vision harness (diff-ops + SigLIP/CLIP E2E & NaN fault).
 (def- mlm-vision-checks ((wd str) (t0 Tier)) -> (list Check)
-  (let ((vh (art wd t0 "ampk_vision_harness"))
-        (ve (art wd t0 "ampk_rt_vision_e2e"))
+  (let ((ve (art wd t0 "ampk_rt_vision_e2e"))
         (vdir (cat wd "/mlm-vision")))
-    (list (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (diff-ops)")
-                           (list vh "diff-ops" (cat vdir "/vision_diff.txt")) (san-env) nil 120)
+    (list (make-check (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e (diff-ops)")
+                           (list ve "diff-ops" (cat vdir "/vision_diff.txt")) (san-env) nil 120)
                       "[PASS] vision diff-ops")
           (make-check (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e (siglip f16 2t)")
                            (list ve "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk")) (san-env) nil 120)
@@ -470,6 +468,11 @@
                                  "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
                            nil nil 300)
                       (smoke-want "tests/stage0_t15_smoke.aln" ""))
+          (make-check (vec "Valgrind ml_mobile rt_speech_e2e (diff-ops)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_speech_e2e") "diff-ops" (cat wd "/mlm-speech/diff_vectors.txt"))
+                           nil nil 300)
+                      "[PASS] speech diff-ops")
           (make-check (vec "Valgrind ml_mobile rt_speech_e2e (whisper en 2t)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_speech_e2e") "whisper-e2e" (cat wd "/mlm-speech/whisper_en_f16kv.ampk") "2")
@@ -497,6 +500,11 @@
                                  (cat wd "/mlm-speech/vad_unbiased.ampk") (cat wd "/mlm-speech/vad_ovf.ampk") "200" "0")
                            nil nil 300)
                       "[PASS] vad-e2e")
+          (make-check (vec "Valgrind ml_mobile rt_vision_e2e (diff-ops)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_vision_e2e") "diff-ops" (cat wd "/mlm-vision/vision_diff.txt"))
+                           nil nil 300)
+                      "[PASS] vision diff-ops")
           (make-check (vec "Valgrind ml_mobile rt_vision_e2e (siglip q8_0 l1 1t)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1")
@@ -643,17 +651,9 @@
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
                                       (list (art wd t0 "ampk_fenv.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
                               nil nil 300)
-                   (cons (vec (cat (tier-name t0) " ml_mobile speech_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-speech-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_speech_harness")))))))
-                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_speech_e2e build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_SPEECH_WB_BRIDGE" (append (mlm-isa "") (append (mlm-speech-srcs)
                                       (list (sh/path-join wd "mlm_rt_speech_e2e.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_speech_e2e"))))))))
-                              nil nil 300)
-                   (cons (vec (cat (tier-name t0) " ml_mobile vision_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-vision-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_vision_harness"))))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (cons "-DAMPK_VISION_WB_BRIDGE" (append (mlm-isa "") (append (mlm-vision-srcs)
@@ -665,7 +665,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
