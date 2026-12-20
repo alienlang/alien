@@ -49,8 +49,10 @@ static volatile u32 gpu_busy_flag;
 static volatile int display_quarantined;
 static volatile u32 inp_lock;
 static struct cap_inp_event inp_ring[32];
-static u32 inp_head, inp_tail;
-static u64 g_inp_seq, g_inp_overflow;
+static struct {
+    u32 op, head, tail, res;
+    u64 seq, overflow;
+} inp_meta;
 static volatile int inp_waiter_slot = -1;
 static int inp_cap_armed;
 
@@ -73,19 +75,25 @@ static int net_bringup(void) {
     return vdev_init(VNET, VDEV_LEN, 1, (i64)G_DMA_NETRX, 2) == 0;
 }
 void dev_boot(void) {
-    vq_reset(BLKQ, VQ_LEN);
-    blk_up = vdev_init(VBLK, VDEV_LEN, 2, (i64)G_DMA_BLKQ, 1) == 0;
-    net_up = net_bringup();
-    vq_reset(GPUQ, VQ_LEN);
-    gpu_up = vdev_init(VGPU, VDEV_LEN, 16, (i64)G_DMA_GPUQ, 1) == 0;
-    vq_reset(INPQ, VQ_LEN);
-    inp_up = vdev_init(VINP, VDEV_LEN, 18, (i64)G_DMA_INPQ, 1) == 0;
+    const struct {
+        void *mmio;
+        u8 *q;
+        u64 qpa;
+        i64 dev_id, nq;
+        u32 gsi, vec;
+        int *up;
+    } cfg[4] = {
+        {VBLK, BLKQ, G_DMA_BLKQ, 2, 1, GSI_BLK, VEC_BLK, &blk_up},
+        {VNET, RXQ, G_DMA_NETRX, 1, 2, GSI_NET, VEC_NET, &net_up},
+        {VGPU, GPUQ, G_DMA_GPUQ, 16, 1, GSI_GPU, VEC_GPU, &gpu_up},
+        {VINP, INPQ, G_DMA_INPQ, 18, 1, GSI_INP, VEC_INP, &inp_up},
+    };
     /* Edge-triggered, active-high, fixed delivery to the BSP (physical APIC id 0). */
-    if (ioapic_route(IOAPIC, 4096, GSI_BLK, VEC_BLK | (blk_up ? 0 : 0x10000), 0) != 0 ||
-        ioapic_route(IOAPIC, 4096, GSI_NET, VEC_NET | 0x10000, 0) != 0 ||
-        ioapic_route(IOAPIC, 4096, GSI_GPU, VEC_GPU | (gpu_up ? 0 : 0x10000), 0) != 0 ||
-        ioapic_route(IOAPIC, 4096, GSI_INP, VEC_INP | (inp_up ? 0 : 0x10000), 0) != 0)
-        panic("ioapic_route");
+    for (unsigned i = 0; i < 4; ++i) {
+        *cfg[i].up = (i == 1) ? net_bringup() : (vq_reset(cfg[i].q, VQ_LEN), vdev_init(cfg[i].mmio, VDEV_LEN, cfg[i].dev_id, (i64)cfg[i].qpa, cfg[i].nq) == 0);
+        u32 mask = (i == 1 || !*cfg[i].up) ? 0x10000u : 0u;
+        if (ioapic_route(IOAPIC, 4096, cfg[i].gsi, cfg[i].vec | mask, 0) != 0) panic("ioapic_route");
+    }
 }
 int dev_blk_ok(void) { return blk_up; }
 int dev_net_ok(void) { return net_up; }
@@ -95,20 +103,10 @@ int dev_inp_ok(void) { return inp_up; }
 /* Device interrupt: acknowledge the device, complete a kernel read (kicking the waiting CPU), or record the
  * interrupt for the registered domain, mask the pin until SYS_IRQ_ACK and wake the domain. */
 static int inp_ring_run_locked(u32 op, u8 ev[32]) {
-    _Static_assert(sizeof(struct cap_inp_event) == 32, "cap_inp_event ABI mismatch with capstone_kcore_leaves.aln");
-    u8 meta[32];
-    memset(meta, 0, sizeof meta);
-    p32(meta, 0, op);
-    p32(meta, 4, inp_head);
-    p32(meta, 8, inp_tail);
-    p64(meta, 16, g_inp_seq);
-    p64(meta, 24, g_inp_overflow);
-    i64 rc = kcore_leaf_inp_ring_op((u8 *)inp_ring, sizeof inp_ring, meta, sizeof meta, ev, 32);
-    inp_head = g32(meta, 4);
-    inp_tail = g32(meta, 8);
-    g_inp_seq = g64(meta, 16);
-    g_inp_overflow = g64(meta, 24);
-    return rc == 1;
+    _Static_assert(sizeof(struct cap_inp_event) == 32 && sizeof(inp_meta) == 32,
+                   "cap_inp_event/inp_meta ABI mismatch with capstone_kcore_leaves.aln");
+    inp_meta.op = op;
+    return kcore_leaf_inp_ring_op((u8 *)inp_ring, sizeof inp_ring, (u8 *)&inp_meta, sizeof inp_meta, ev, 32) == 1;
 }
 
 void dev_irq(unsigned which) {
@@ -116,23 +114,14 @@ void dev_irq(unsigned which) {
     i64 isr = vdev_isr(mmio, VDEV_LEN);
     if (which < 4) __atomic_add_fetch(&irq_count[which], 1, __ATOMIC_RELAXED);
     if (isr == 0) __atomic_add_fetch(&irq_spurious, 1, __ATOMIC_RELAXED);
-    if (which == 2) {
-        if (isr != 0) __atomic_store_n(&gpu_kdone, 1, __ATOMIC_RELEASE);
-        lapic_eoi(LAPIC, LAPIC_LEN);
-        return;
-    }
-    if (which == 3) {
-        if (isr != 0) __atomic_store_n(&inp_kdone, 1, __ATOMIC_RELEASE);
-        if (capstone_mode && inp_cap_armed) {
+    if (which >= 2) {
+        if (isr != 0) __atomic_store_n(which == 2 ? &gpu_kdone : &inp_kdone, 1, __ATOMIC_RELEASE);
+        if (which == 3 && capstone_mode && inp_cap_armed) {
             int wake_slot = -1;
             for (unsigned iter = 0; iter < 64 && vinp_poll_event(INPQ, VQ_LEN) == 1; ++iter) {
-                const u8 *evt = (const u8 *)(uintptr_t)G_DMA_INP_EVT;
-                u8 evb[32];
-                memset(evb, 0, sizeof evb);
-                memcpy(evb, evt, 8);
-                p64(evb, 8, clock_ns() / 1000ull);
+                u64 evb[4] = {g64((const u8 *)(uintptr_t)G_DMA_INP_EVT, 0), clock_ns() / 1000ull, 0, 0};
                 u64 rf = spin_lock_irqsave(&inp_lock);
-                (void)inp_ring_run_locked(0u, evb);
+                (void)inp_ring_run_locked(0u, (u8 *)evb);
                 if (inp_waiter_slot >= 0) wake_slot = inp_waiter_slot;
                 spin_unlock_irqrestore(&inp_lock, rf);
                 if (vinp_post_event(INPQ, VQ_LEN, (i64)G_DMA_INP_EVT) == 0) vdev_notify(VINP, VDEV_LEN, 0);
@@ -142,83 +131,103 @@ void dev_irq(unsigned which) {
         lapic_eoi(LAPIC, LAPIC_LEN);
         return;
     }
-    if (which == 1 && capstone_mode) {
-        u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VNET_MMIO + VM_STATUS);
-        if ((isr & 2) || (st_reg & VD_S_NEEDS_RESET)) {
-            u64 rf = spin_lock_irqsave(&frame_lock);
-            dma_quarantined = 1;
-            net_up = 0;
-            spin_unlock_irqrestore(&frame_lock, rf);
-            pin_mask(1, 1);
-        }
-        netbroker_on_irq();
-        int owner = lines[1].owner;
-        if (owner >= 0) {
-            __atomic_add_fetch(&lines[1].pending, 1, __ATOMIC_SEQ_CST);
-            dom_irq_wake(owner, 1);
-        }
-        lapic_eoi(LAPIC, LAPIC_LEN);
-        return;
+    u32 st_reg = (which <= 1 && capstone_mode)
+                     ? *(volatile u32 *)(uintptr_t)((which == 0 ? G_VBLK_MMIO : G_VNET_MMIO) + VM_STATUS)
+                     : 0u;
+    int owner = lines[which].owner;
+    i64 act = kcore_leaf_dev_irq_classify(which, isr, st_reg, (i64)capstone_mode, blk_busy, owner);
+    if (act & 2) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
+    if (act & 4) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
+    if (act & 1) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        dma_quarantined = 1;
+        if (which == 0) blk_up = 0;
+        else net_up = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
     }
-    if (which == 0 && capstone_mode) {
-        u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + VM_STATUS);
-        if (isr & 2) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
-        if (st_reg & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
-        if ((isr & 2) || (st_reg & VD_S_NEEDS_RESET)) {
-            u64 rf = spin_lock_irqsave(&frame_lock);
-            dma_quarantined = 1;
-            blk_up = 0;
-            spin_unlock_irqrestore(&frame_lock, rf);
-        }
-    }
-    int kernel = which == 0 && blk_busy == BUSY_KERNEL;
-    if (kernel) {
+    if (which == 1 && capstone_mode) netbroker_on_irq();
+    if (act & 8) {
         __atomic_store_n(&blk_kdone, 1, __ATOMIC_RELEASE);
         kick_cpu(blk_kcpu);
     }
-    int owner = lines[which].owner;
-    if (!kernel && owner >= 0) {
+    if (act & 32) pin_mask(which, 1);
+    if (act & 16) {
         __atomic_add_fetch(&lines[which].pending, 1, __ATOMIC_SEQ_CST);
-        pin_mask(which, 1);
         dom_irq_wake(owner, which);
     }
     lapic_eoi(LAPIC, LAPIC_LEN);
 }
 
 /* Kernel read of `bytes` into the DMA staging buffer; sleeps in HLT until the completion interrupt. */
-i64 blk_kernel_read(u64 sector, u64 bytes) {
-    if (!blk_up || bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return -1;
-    spin_lock(&dev_lock);
+static i64 blk_kernel_xfer(u64 sector, u64 bytes, u8 *buf4k, int is_write, int auto_init, u64 timeout_ms, int cap) {
+    u64 rf = 0;
+    if (cap) rf = spin_lock_irqsave(&frame_lock);
+    else spin_lock(&dev_lock);
+    if (cap && blk_owner_gen != 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (!blk_up) {
+        if (auto_init) {
+            vq_reset(BLKQ, VQ_LEN);
+            blk_up = vdev_init(VBLK, VDEV_LEN, 2, (i64)G_DMA_BLKQ, 1) == 0;
+        }
+        if (!blk_up) {
+            if (cap) spin_unlock_irqrestore(&frame_lock, rf);
+            else spin_unlock(&dev_lock);
+            return auto_init ? AOS_EIO : (cap ? AOS_EINVAL : -1);
+        }
+    }
     if (blk_busy) {
-        spin_unlock(&dev_lock);
+        if (cap) spin_unlock_irqrestore(&frame_lock, rf);
+        else spin_unlock(&dev_lock);
         return AOS_EBUSY;
     }
+    if (buf4k && is_write) memcpy((void *)(uintptr_t)G_DMA_STAGE, buf4k, 4096);
     blk_busy = BUSY_KERNEL;
     blk_kdone = 0;
     blk_kcpu = cpu_id();
     pin_kernel(0, 1);
-    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)G_DMA_STAGE, (i64)bytes);
+    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector,
+                        (i64)(G_DMA_STAGE | (is_write ? 1ULL : 0ULL)), (i64)bytes);
     if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
-    spin_unlock(&dev_lock);
-    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) __asm__ volatile("sti; hlt; cli" ::: "memory");
-    spin_lock(&dev_lock);
-    i64 done = rc == 0 ? blk_done(BLKQ, VQ_LEN) : -2;
+    if (cap) spin_unlock_irqrestore(&frame_lock, rf);
+    else spin_unlock(&dev_lock);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    int timed_out = 0;
+    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
+        if (timeout_ms && rdtsc() - t0 > lim) {
+            timed_out = 1;
+            break;
+        }
+        if (cap) __asm__ volatile("sti; pause; cli" ::: "memory");
+        else __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+    if (cap) (void)spin_lock_irqsave(&frame_lock);
+    else spin_lock(&dev_lock);
+    i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
+    if (done == 1 && buf4k && !is_write) memcpy(buf4k, (const void *)(uintptr_t)G_DMA_STAGE, 4096);
     blk_busy = 0;
     pin_kernel(0, 0);
-    spin_unlock(&dev_lock);
+    if (cap) spin_unlock_irqrestore(&frame_lock, rf);
+    else spin_unlock(&dev_lock);
     return done == 1 ? 0 : AOS_EIO;
 }
 
+i64 blk_kernel_read(u64 sector, u64 bytes) {
+    if (!blk_up || bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return -1;
+    return blk_kernel_xfer(sector, bytes, 0, 0, 0, 0, 0);
+}
+
 static i64 blk_io(unsigned d, u64 op, u64 sector, u64 phys) {
-    if (!blk_up) return AOS_EIO;
-    if (op == BLK_OP_STATUS) {
-        if (blk_busy != (int)d + 1) return AOS_EINVAL;
+    i64 chk = kcore_leaf_sys_check(0, blk_up, (i64)op, blk_busy, (i64)d + 1);
+    if (chk < 0) return chk;
+    if (chk == 1) {
         i64 r = blk_done(BLKQ, VQ_LEN);
         if (r == 0) return AOS_EAGAIN;
         blk_busy = 0;
         return r == 1 ? 1 : AOS_EIO;
     }
-    if (blk_busy) return AOS_EBUSY;
     if (blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)(phys | op), 4096) != 0) return AOS_EINVAL;
     blk_busy = (int)d + 1;
     vdev_notify(VBLK, VDEV_LEN, 0);
@@ -228,10 +237,10 @@ static void tx_reap(unsigned d) {
     if (tx_busy == (int)d + 1 && net_done(TXQ, VQ_LEN) > 0) tx_busy = 0;
 }
 static i64 net_io(unsigned d, u64 op, u64 len, u64 phys) {
-    if (!net_up) return AOS_EIO;
     tx_reap(d);
-    if (op == NET_OP_RX_POLL) {
-        if (rx_busy != (int)d + 1) return AOS_EINVAL;
+    i64 act = kcore_leaf_net_io_check(net_up, (i64)op, (i64)len, rx_busy, tx_busy, (i64)d + 1);
+    if (act < 0) return act;
+    if (act == 0) {
         i64 r = net_done(RXQ, VQ_LEN);
         if (r == 0) return AOS_EAGAIN;
         if (r > 0 && rx_user_pa) {
@@ -243,25 +252,21 @@ static i64 net_io(unsigned d, u64 op, u64 len, u64 phys) {
         rx_user_pa = rx_user_len = 0;
         return r < 0 ? AOS_EIO : (r & 0xffffffff);
     }
-    /* A posted receive buffer always fits a full frame and a transmit never exceeds one, so a domain can never
-     * make the device reject a descriptor (which would stop the device for every domain). Stage through
-     * G_DMA_NET_POOL so VirtIO-Net only ever accesses its disjoint [G_DMA_NET_LO, G_DMA_NET_HI) aperture. */
-    if (op == NET_OP_TX ? (len < 26 || len > VIRTIO_NET_HDR_SIZE + 1514) : (len < VIRTIO_NET_HDR_SIZE + 1514 || len > 4096))
-        return AOS_EINVAL;
-    volatile int *busy = op == NET_OP_TX ? &tx_busy : &rx_busy;
-    if (*busy) return AOS_EBUSY;
-    u64 pool_pa = op == NET_OP_TX ? G_DMA_NET_POOL : G_DMA_NET_POOL + PG;
-    if (op == NET_OP_TX) memcpy((void *)(uintptr_t)pool_pa, (const void *)(uintptr_t)phys, len);
+    /* Stage through G_DMA_NET_POOL so VirtIO-Net only ever accesses its disjoint [G_DMA_NET_LO, G_DMA_NET_HI) aperture. */
+    int is_tx = (act == 1);
+    u64 pool_pa = is_tx ? G_DMA_NET_POOL : G_DMA_NET_POOL + PG;
+    if (is_tx) memcpy((void *)(uintptr_t)pool_pa, (const void *)(uintptr_t)phys, len);
     else {
         rx_user_pa = phys;
         rx_user_len = len;
     }
-    if (net_post(op == NET_OP_TX ? TXQ : RXQ, VQ_LEN, (i64)pool_pa, (i64)len, op == NET_OP_RX_POST) != 0) {
-        if (op == NET_OP_RX_POST) rx_user_pa = rx_user_len = 0;
+    if (net_post(is_tx ? TXQ : RXQ, VQ_LEN, (i64)pool_pa, (i64)len, !is_tx) != 0) {
+        if (!is_tx) rx_user_pa = rx_user_len = 0;
         return AOS_EINVAL;
     }
-    *busy = (int)d + 1;
-    vdev_notify(VNET, VDEV_LEN, op == NET_OP_TX);
+    if (is_tx) tx_busy = (int)d + 1;
+    else rx_busy = (int)d + 1;
+    vdev_notify(VNET, VDEV_LEN, is_tx);
     return 0;
 }
 /* SYS_BLK_IO after capability and pinned-page checks; `phys` lies in a DMA frame owned by `d`. */
@@ -276,15 +281,14 @@ i64 dev_io(unsigned d, u64 obj, u64 op, u64 arg, u64 phys) {
 
 i64 irq_register(unsigned which, unsigned d) {
     spin_lock(&dev_lock);
-    i64 r = 0;
-    if (lines[which].owner >= 0 && lines[which].owner != (int)d) r = AOS_EBUSY;
-    else {
+    i64 chk = kcore_leaf_irq_gate_check(0, 1, 0, lines[which].owner, (i64)d);
+    if (chk == 1) {
         lines[which].owner = (int)d;
         lines[which].pending = 0;
         pin_mask(which, 0);
     }
     spin_unlock(&dev_lock);
-    return r;
+    return chk == 1 ? 0 : AOS_EBUSY;
 }
 i64 irq_ack(unsigned which, unsigned d) {
     if (lines[which].owner != (int)d) return AOS_EPERM;
@@ -296,15 +300,17 @@ i64 irq_take(unsigned which, unsigned d) {
     if (lines[which].owner != (int)d) return AOS_EPERM;
     return (i64)__atomic_exchange_n(&lines[which].pending, 0, __ATOMIC_SEQ_CST);
 }
+static void dev_clear_owner_unlocked(unsigned which, unsigned d) {
+    if (lines[which].owner == (int)d) {
+        lines[which].owner = -1;
+        lines[which].pending = 0;
+        pin_mask(which, 1);
+    }
+}
 /* Drops a reaped domain's IRQ bindings and in-flight requests: a block request is allowed to finish (it
  * always completes), a posted network buffer is cancelled by resetting the device. */
 void dev_release(unsigned d) {
-    for (unsigned w = 0; w < 2; ++w)
-        if (lines[w].owner == (int)d) {
-            lines[w].owner = -1;
-            lines[w].pending = 0;
-            pin_mask(w, 1);
-        }
+    for (unsigned w = 0; w < 2; ++w) dev_clear_owner_unlocked(w, d);
     u64 t0 = rdtsc(); /* teardown only: the domain was reaped with its request still queued */
     while (blk_busy == (int)d + 1) {
         spin_lock(&dev_lock);
@@ -322,11 +328,9 @@ void dev_release(unsigned d) {
     }
 }
 void cmd_irqs(void) {
+    static const char *const nm[4] = {"blk", "net", "gpu", "inp"};
     print("irqs");
-    kv("blk", irq_count[0]);
-    kv("net", irq_count[1]);
-    kv("gpu", irq_count[2]);
-    kv("inp", irq_count[3]);
+    for (unsigned i = 0; i < 4; ++i) kv(nm[i], irq_count[i]);
     kv("isr_empty", irq_spurious); /* coalesced edges: the status was already acknowledged */
     print("\n");
 }
@@ -340,39 +344,43 @@ static inline void irq_restore(u64 flags) {
     if (flags & 0x200ull) __asm__ volatile("sti" ::: "memory");
 }
 
-static i64 gpu_cmd_sync(u32 cmd_len, u32 resp_len) {
+static i64 gpu_cmd_sync_impl(u32 cmd_len, u32 resp_len, u64 timeout_ms, int cap_mode) {
+    if (cap_mode && __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
     u64 rflags = irq_save_disable();
     __atomic_store_n(&gpu_kdone, 0, __ATOMIC_RELEASE);
     if (vgpu_submit_cmd(GPUQ, VQ_LEN, (i64)G_DMA_GPU_CMD, (i64)cmd_len, (i64)G_DMA_GPU_RESP, (i64)resp_len) != 0) {
         irq_restore(rflags);
-        return -1;
+        return cap_mode ? AOS_EIO : -1;
     }
     vdev_notify(VGPU, VDEV_LEN, 0);
-    u64 t0 = rdtsc();
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
     while (!__atomic_load_n(&gpu_kdone, __ATOMIC_ACQUIRE)) {
-        if (rdtsc() - t0 > 500ull * tsc_khz) {
+        if (rdtsc() - t0 > lim) {
+            if (cap_mode) __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
             irq_restore(rflags);
-            return -3;
+            return cap_mode ? AOS_EIO : -3;
         }
-        __asm__ volatile("sti; hlt; cli" ::: "memory");
+        if (cap_mode) __asm__ volatile("sti; pause; cli" ::: "memory");
+        else __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
     i64 r = vgpu_poll_resp(GPUQ, VQ_LEN);
     irq_restore(rflags);
-    if (r <= 0) return -2;
+    if (r <= 0) return cap_mode ? AOS_EIO : -2;
     return (i64)g32((const u8 *)(uintptr_t)G_DMA_GPU_RESP, 0);
 }
 
 /* Exercises live VirtIO-GPU 2D (client scanout + kernel-only trusted overlay band), VirtIO-Input event
  * reception, and 32-slot capability handle CAP_FLAG_ONESHOT single-use + replay rejection. */
 _Static_assert(VGPU_W == 320u && VGPU_H == 200u && VGPU_CLIENT_H == 168u && VGPU_OVL_H == 32u &&
+                   G_DMA_GPU_FB == 0x2387000ull && G_DMA_GPU_OVL == 0x23c7000ull &&
                    VGPU_RESP_OK_NODATA == 0x1100u && VGPU_RESP_OK_DISPLAY_INFO == 0x1101u &&
                    VGPU_RESP_ERR_INVALID_PARAMETER == 0x1203u,
                "VGPU dimensions/responses ABI mismatch with capstone_kcore_leaves.aln");
-static i64 gpu_cmd_run(i64 op, i64 a0, i64 a1, i64 a2, u32 resp_len) {
+static i64 gpu_run_seq_step(i64 seq, i64 idx, u64 timeout_ms, int cap_mode) {
     u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
-    i64 clen = kcore_leaf_gpu_build_cmd(cmd, 64, op, a0, a1, a2);
-    if (clen < 0) return -1;
-    return gpu_cmd_sync((u32)clen, resp_len);
+    i64 packed = kcore_leaf_gpu_seq_cmd(cmd, 64, seq, idx);
+    if (packed <= 0) return packed;
+    return gpu_cmd_sync_impl((u32)(packed & 0xffffu), (u32)((u64)packed >> 16), timeout_ms, cap_mode);
 }
 
 void cmd_gpuinput(void) {
@@ -384,32 +392,16 @@ void cmd_gpuinput(void) {
     (void)kcore_leaf_gpu_paint((u8 *)(uintptr_t)G_DMA_GPU_FB, (i64)VGPU_W * VGPU_H * 4,
                                (u8 *)(uintptr_t)G_DMA_GPU_OVL, (i64)VGPU_W * VGPU_OVL_H * 4, 0);
 
-    /* 1. GET_DISPLAY_INFO: reject undersized 48-byte resp, accept standard 408-byte virtio_gpu_resp_display_info */
+    /* 1..4. GET_DISPLAY_INFO + Client FB + kernel overlay band sequence + rect policy check */
     i64 v[30];
     memset(resp, 0, 408);
-    v[0] = gpu_cmd_run(0, 0, 0, 0, 48);
+    v[0] = gpu_run_seq_step(0, 0, 500, 0);
     memset(resp, 0, 408);
-    v[1] = gpu_cmd_run(0, 0, 0, 0, 408);
+    v[1] = gpu_run_seq_step(0, 1, 500, 0);
     u32 disp_w = g32(resp, 32), disp_h = g32(resp, 36);
     v[2] = disp_w;
     v[3] = disp_h;
-
-    /* 2..4. Client FB + kernel overlay band CREATE_2D/ATTACH/SCANOUT/TRANSFER/FLUSH + rect policy check */
-    i64 wh_full = ((i64)VGPU_W << 16) | VGPU_H, wh_cli = ((i64)VGPU_W << 16) | VGPU_CLIENT_H;
-    i64 wh_ovl = ((i64)VGPU_W << 16) | VGPU_OVL_H;
-    const i64 gops[9][4] = {
-        {1, VGPU_RES_CLIENT, wh_full, 0},
-        {2, VGPU_RES_CLIENT, (i64)G_DMA_GPU_FB, VGPU_W * VGPU_H * 4},
-        {3, VGPU_RES_CLIENT, wh_full, 0},
-        {4, VGPU_RES_CLIENT, 0, wh_cli},
-        {1, VGPU_RES_OVERLAY, wh_ovl, 0},
-        {2, VGPU_RES_OVERLAY, (i64)G_DMA_GPU_OVL, VGPU_W * VGPU_OVL_H * 4},
-        {4, VGPU_RES_OVERLAY, 0, wh_ovl},
-        /* Hostile full-screen client transfer covering overlay rows 168..199: VMM clamps below VGPU_CLIENT_H. */
-        {4, VGPU_RES_CLIENT, 0, wh_full},
-        {5, VGPU_RES_CLIENT, 0, wh_full},
-    };
-    for (unsigned k = 0; k < 9; ++k) v[4 + k] = gpu_cmd_run(gops[k][0], gops[k][1], gops[k][2], gops[k][3], 24);
+    for (unsigned k = 0; k < 9; ++k) v[4 + k] = gpu_run_seq_step(0, (i64)(k + 2), 500, 0);
     /* Verify vgpu_rect_safe rejects spoof rect touching overlay rows 168..199 and accepts [0, VGPU_CLIENT_H). */
     i64 lim = (i64)VGPU_W | ((i64)VGPU_CLIENT_H << 16);
     v[13] = vgpu_rect_safe((i64)0 | ((i64)160 << 16), (i64)VGPU_W | ((i64)32 << 16), lim);
@@ -454,140 +446,81 @@ void cmd_gpuinput(void) {
     v[29] = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, v[25], AOS_R_USE);
 
     int ok = kcore_leaf_gpuinput_check((const u8 *)v, sizeof v) == 1;
+    static const char *const kn[14] = {"w",      "h",        "rect_spoof",     "rect_ok",     "ev_type",
+                                       "ev_code", "ev_val",  "oneshot_1",      "oneshot_replay", "aba_consume",
+                                       "aba_revoke", "revoked", "gpu_irqs",    "inp_irqs"};
+    u64 kvv[14] = {disp_w, disp_h, (u64)v[13], (u64)v[14], (u16)(evt[0] | ((u16)evt[1] << 8)),
+                   (u16)(evt[2] | ((u16)evt[3] << 8)), g32(evt, 4), (u64)v[20], (u64)v[21],
+                   (u64)v[22], (u64)v[28], (u64)v[27], irq_count[2], irq_count[3]};
     print("gpuinput result=");
     print(ok ? "ok" : "fail");
-    kv("w", disp_w);
-    kv("h", disp_h);
-    kv("rect_spoof", (u64)v[13]);
-    kv("rect_ok", (u64)v[14]);
-    kv("ev_type", (u16)(evt[0] | ((u16)evt[1] << 8)));
-    kv("ev_code", (u16)(evt[2] | ((u16)evt[3] << 8)));
-    kv("ev_val", g32(evt, 4));
-    kv("oneshot_1", (u64)v[20]);
-    kv("oneshot_replay", (u64)v[21]);
-    kv("aba_consume", (u64)v[22]);
-    kv("aba_revoke", (u64)v[28]);
-    kv("revoked", (u64)v[27]);
-    kv("gpu_irqs", irq_count[2]);
-    kv("inp_irqs", irq_count[3]);
+    for (unsigned k = 0; k < 14; ++k) kv(kn[k], kvv[k]);
     print("\n");
 }
 
 /* ---- Capstone VirtIO-Blk extensions (all generation-qualified under FrameLock IRQ-save) ---- */
 static inline u32 vblk_rd32(u32 off) { return *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + off); }
-static inline void vblk_wr32(u32 off, u32 v) { *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + off) = v; }
 
 i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
     if (bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return AOS_EINVAL;
-    u64 rf = spin_lock_irqsave(&frame_lock);
-    if (!blk_up || blk_owner_gen != 0) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        return blk_owner_gen != 0 ? AOS_EPERM : AOS_EINVAL;
-    }
-    if (blk_busy) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_EBUSY;
-    }
-    blk_busy = BUSY_KERNEL;
-    blk_kdone = 0;
-    blk_kcpu = cpu_id();
-    pin_kernel(0, 1);
-    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)G_DMA_STAGE, (i64)bytes);
-    if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
-    spin_unlock_irqrestore(&frame_lock, rf);
-    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
-    int timed_out = 0;
-    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
-        if (rdtsc() - t0 > lim) {
-            timed_out = 1;
-            break;
-        }
-        __asm__ volatile("sti; pause; cli" ::: "memory");
-    }
-    rf = spin_lock_irqsave(&frame_lock);
-    i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
-    blk_busy = 0;
-    pin_kernel(0, 0);
-    spin_unlock_irqrestore(&frame_lock, rf);
-    return done == 1 ? 0 : AOS_EIO;
+    return blk_kernel_xfer(sector, bytes, 0, 0, 0, timeout_ms, 1);
 }
 
 /* Kernel-internal 4 KiB VirtIO-Blk read/write for persistent authenticated AOSK manifest sectors (Region 3). */
 i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms) {
     if (!buf4k) return AOS_EINVAL;
-    u64 rf = spin_lock_irqsave(&frame_lock);
-    if (blk_owner_gen != 0) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_EPERM;
-    }
-    if (!blk_up) {
-        vq_reset(BLKQ, VQ_LEN);
-        blk_up = vdev_init(VBLK, VDEV_LEN, 2, (i64)G_DMA_BLKQ, 1) == 0;
-        if (!blk_up) {
-            spin_unlock_irqrestore(&frame_lock, rf);
-            return AOS_EIO;
-        }
-    }
-    if (blk_busy) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_EBUSY;
-    }
-    if (is_write) memcpy((void *)(uintptr_t)G_DMA_STAGE, buf4k, 4096);
-    blk_busy = BUSY_KERNEL;
-    blk_kdone = 0;
-    blk_kcpu = cpu_id();
-    pin_kernel(0, 1);
-    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector,
-                        (i64)(G_DMA_STAGE | (is_write ? 1ULL : 0ULL)), 4096);
-    if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
-    u64 orig_rf = rf;
-    spin_unlock_irqrestore(&frame_lock, rf);
-    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
-    int timed_out = 0;
-    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
-        if (rdtsc() - t0 > lim) {
-            timed_out = 1;
-            break;
-        }
-        __asm__ volatile("sti; pause; cli" ::: "memory");
-    }
-    u64 rf2 = spin_lock_irqsave(&frame_lock);
-    (void)rf2;
-    i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
-    if (done == 1 && !is_write) memcpy(buf4k, (const void *)(uintptr_t)G_DMA_STAGE, 4096);
-    blk_busy = 0;
-    pin_kernel(0, 0);
-    spin_unlock_irqrestore(&frame_lock, orig_rf);
-    return done == 1 ? 0 : AOS_EIO;
+    return blk_kernel_xfer(sector, 4096, buf4k, is_write, 1, timeout_ms, 1);
 }
 
-i64 capstone_blk_reset_sync(u64 timeout_ms) {
-    /* Caller must NOT hold frame_lock (vdev_reset may wait up to 500 ms for VMM worker drain). */
-    vdev_reset(VBLK, VDEV_LEN);
+static int capstone_vdev_reset_poll(void *mmio, u64 mmio_base, u64 timeout_ms, u32 *st_out) {
+    vdev_reset(mmio, VDEV_LEN);
     u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
     for (;;) {
-        u32 st = vblk_rd32(VM_STATUS);
+        u32 st = *(volatile u32 *)(uintptr_t)(mmio_base + VM_STATUS);
         if (st == 0) {
-            u64 rf = spin_lock_irqsave(&frame_lock);
+            *st_out = 0;
+            return 1;
+        }
+        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
+            *st_out = st;
+            return 0;
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+static i64 capstone_vdev_reset_sync(int is_net, u64 timeout_ms) {
+    /* Caller must NOT hold frame_lock (vdev_reset may wait up to timeout_ms for VMM worker drain). */
+    u32 st = 0;
+    int ok = capstone_vdev_reset_poll(is_net ? VNET : VBLK, is_net ? G_VNET_MMIO : G_VBLK_MMIO, timeout_ms, &st);
+    if (!ok && !is_net) {
+        if (st & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
+        if (vblk_rd32(VM_INT_STATUS) & 2u) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
+    }
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (ok) {
+        if (is_net) {
+            net_up = 0;
+            rx_busy = tx_busy = 0;
+        } else {
             blk_up = 0;
             blk_busy = 0;
             /* A submission the reset retired never completed: no success evidence for its request. */
             capstone_afs_dev_complete_locked(blk_cur_tok, blk_cur_resv, blk_cur_op, blk_owner_gen, 0, 1);
             blk_cur_tok = blk_cur_resv = blk_cur_op = 0;
-            spin_unlock_irqrestore(&frame_lock, rf);
-            return 0;
         }
-        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
-            if (st & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
-            if (vblk_rd32(VM_INT_STATUS) & 2u) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
-            u64 rf = spin_lock_irqsave(&frame_lock);
-            capstone_blk_quarantine_latch_locked();
-            spin_unlock_irqrestore(&frame_lock, rf);
-            return AOS_EIO;
+    } else {
+        capstone_blk_quarantine_latch_locked();
+        if (is_net) {
+            net_up = 0;
+            pin_mask(1, 1);
         }
-        __asm__ volatile("pause" ::: "memory");
     }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return ok ? 0 : AOS_EIO;
 }
+
+i64 capstone_blk_reset_sync(u64 timeout_ms) { return capstone_vdev_reset_sync(0, timeout_ms); }
 
 _Static_assert(VQ_DESC == 0 && VQ_AVAIL == 128 && VQ_BLK_HDR == 768 && VQ_BLK_STATUS == 784 &&
                    VIRTIO_BLK_T_FLUSH == 4u && VQ_N == 8,
@@ -605,56 +538,15 @@ static i64 blk_submit_flush(void) {
 
 i64 capstone_blk_init(u64 caller_dom_gen) {
     u64 rf = spin_lock_irqsave(&frame_lock);
-    if (dma_quarantined) {
+    if (dma_quarantined || caller_dom_gen <= blk_closed_gen) {
         spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_EPERM;
+        return dma_quarantined ? AOS_EPERM : AOS_ESTALE;
     }
-    if (caller_dom_gen <= blk_closed_gen) {
+    i64 rc = kcore_leaf_capstone_blk_init((u8 *)VBLK, VDEV_LEN, BLKQ, VQ_LEN, (i64)G_DMA_BLKQ);
+    if (rc != 0) {
+        if (rc == -3) capstone_blk_quarantine_latch_locked();
         spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_ESTALE;
-    }
-    if (vblk_rd32(VM_MAGIC) != 0x74726976u || vblk_rd32(VM_VERSION) != 2u || vblk_rd32(VM_DEVICE_ID) != 2u ||
-        vblk_rd32(VM_STATUS) != 0u) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        return AOS_EIO;
-    }
-    vq_reset(BLKQ, VQ_LEN);
-    vblk_wr32(VM_STATUS, 1u);
-    vblk_wr32(VM_STATUS, 3u);
-    vblk_wr32(VM_DEV_FEAT_SEL, 0u);
-    u32 flo = vblk_rd32(VM_DEV_FEAT);
-    vblk_wr32(VM_DEV_FEAT_SEL, 1u);
-    u32 fhi = vblk_rd32(VM_DEV_FEAT);
-    if (!(flo & (1u << 9)) || !(fhi & 1u)) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        vdev_reset(VBLK, VDEV_LEN);
-        return AOS_EIO;
-    }
-    vblk_wr32(VM_DRV_FEAT_SEL, 0u);
-    vblk_wr32(VM_DRV_FEAT, 1u << 9);
-    vblk_wr32(VM_DRV_FEAT_SEL, 1u);
-    vblk_wr32(VM_DRV_FEAT, 1u);
-    vblk_wr32(VM_STATUS, 11u);
-    if (!(vblk_rd32(VM_STATUS) & 8u)) {
-        spin_unlock_irqrestore(&frame_lock, rf);
-        vdev_reset(VBLK, VDEV_LEN);
-        return AOS_EIO;
-    }
-    vblk_wr32(VM_QUEUE_SEL, 0u);
-    vblk_wr32(VM_QUEUE_NUM, VQ_N);
-    u64 qd = G_DMA_BLKQ + VQ_DESC, qa = G_DMA_BLKQ + VQ_AVAIL, qu = G_DMA_BLKQ + VQ_USED;
-    vblk_wr32(VM_QUEUE_DESC, (u32)qd);
-    vblk_wr32(VM_QUEUE_DESC + 4, (u32)(qd >> 32));
-    vblk_wr32(VM_QUEUE_DRIVER, (u32)qa);
-    vblk_wr32(VM_QUEUE_DRIVER + 4, (u32)(qa >> 32));
-    vblk_wr32(VM_QUEUE_DEVICE, (u32)qu);
-    vblk_wr32(VM_QUEUE_DEVICE + 4, (u32)(qu >> 32));
-    vblk_wr32(VM_QUEUE_READY, 1u);
-    vblk_wr32(VM_STATUS, 15u);
-    u32 st = vblk_rd32(VM_STATUS);
-    if (st != 15u || (st & VD_S_NEEDS_RESET)) {
-        capstone_blk_quarantine_latch_locked();
-        spin_unlock_irqrestore(&frame_lock, rf);
+        if (rc == -2) vdev_reset(VBLK, VDEV_LEN);
         return AOS_EIO;
     }
     blk_up = 1;
@@ -672,9 +564,8 @@ i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys
                  blk_closed_gen, (u64)blk_busy, (u64)(d + 1), op, sector};
     i64 chk = kcore_leaf_blk_check_io((const u8 *)bp, sizeof bp);
     if (chk < 0) {
-        static const i64 berr[4] = {AOS_EPERM, AOS_ESTALE, AOS_EINVAL, AOS_EBUSY};
         spin_unlock_irqrestore(&frame_lock, rf);
-        return berr[(-chk - 1) < 4 ? (-chk - 1) : 2];
+        return chk;
     }
     if (chk == 1) {
         i64 r = blk_done(BLKQ, VQ_LEN);
@@ -720,26 +611,18 @@ int capstone_blk_idle_locked(u64 drv_gen) { return blk_up && !blk_busy && blk_ow
 
 static i64 capstone_dev_irq_gate(unsigned which, unsigned d, int live_ok, int is_ack) {
     i64 chk = kcore_leaf_irq_gate_check(dma_quarantined, live_ok, is_ack, lines[which].owner, (i64)d);
+    if (chk < 0) return chk;
     if (chk == 1) {
         lines[which].owner = (int)d;
         lines[which].pending = 0;
-        pin_mask(which, 0);
-        return 0;
     }
-    if (chk == 2) {
-        pin_mask(which, 0);
-        return 0;
-    }
-    return chk == -2 ? AOS_ESTALE : (chk == -4 ? AOS_EBUSY : AOS_EPERM);
+    pin_mask(which, 0);
+    return 0;
 }
 
 static void capstone_dev_clear_owner(unsigned which, unsigned d) {
     u64 rf = spin_lock_irqsave(&frame_lock);
-    if (lines[which].owner == (int)d) {
-        lines[which].owner = -1;
-        lines[which].pending = 0;
-        pin_mask(which, 1);
-    }
+    dev_clear_owner_unlocked(which, d);
     spin_unlock_irqrestore(&frame_lock, rf);
 }
 
@@ -765,23 +648,12 @@ void capstone_blk_quarantine_latch_locked(void) {
     pin_mask(0, 1);
 }
 
-int capstone_dma_quarantined(void) {
-    return __atomic_load_n(&dma_quarantined, __ATOMIC_ACQUIRE);
-}
-
-int capstone_blk_saw_needs_reset(void) {
-    return __atomic_load_n(&blk_saw_needs_reset, __ATOMIC_ACQUIRE);
-}
-
-int capstone_blk_saw_cfg_irq(void) {
-    return __atomic_load_n(&blk_saw_cfg_irq, __ATOMIC_ACQUIRE);
-}
-
+int capstone_dma_quarantined(void) { return __atomic_load_n(&dma_quarantined, __ATOMIC_ACQUIRE); }
+int capstone_blk_saw_needs_reset(void) { return __atomic_load_n(&blk_saw_needs_reset, __ATOMIC_ACQUIRE); }
+int capstone_blk_saw_cfg_irq(void) { return __atomic_load_n(&blk_saw_cfg_irq, __ATOMIC_ACQUIRE); }
 void capstone_blk_clear_owner(unsigned d) { capstone_dev_clear_owner(0, d); }
 
 /* ---- Capstone Wave-3 VirtIO-Net IRQ gate, reset & queue bringup ---- */
-static inline u32 vnet_rd32(u32 off) { return *(volatile u32 *)(uintptr_t)(G_VNET_MMIO + off); }
-
 i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     i64 r = capstone_dev_irq_gate(1, d, netbroker_nic_is_live_locked(caller_dom_gen), is_ack);
@@ -791,34 +663,9 @@ i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack) {
 
 void capstone_net_clear_owner(unsigned d) { capstone_dev_clear_owner(1, d); }
 
-void capstone_net_mask_pin(int masked) {
-    pin_mask(1, masked);
-}
+void capstone_net_mask_pin(int masked) { pin_mask(1, masked); }
 
-i64 capstone_net_reset_sync(u64 timeout_ms) {
-    /* Caller must NOT hold frame_lock (vdev_reset may wait up to timeout_ms for VMM worker drain). */
-    vdev_reset(VNET, VDEV_LEN);
-    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
-    for (;;) {
-        u32 st = vnet_rd32(VM_STATUS);
-        if (st == 0) {
-            u64 rf = spin_lock_irqsave(&frame_lock);
-            net_up = 0;
-            rx_busy = tx_busy = 0;
-            spin_unlock_irqrestore(&frame_lock, rf);
-            return 0;
-        }
-        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
-            u64 rf = spin_lock_irqsave(&frame_lock);
-            capstone_blk_quarantine_latch_locked();
-            net_up = 0;
-            pin_mask(1, 1);
-            spin_unlock_irqrestore(&frame_lock, rf);
-            return AOS_EIO;
-        }
-        __asm__ volatile("pause" ::: "memory");
-    }
-}
+i64 capstone_net_reset_sync(u64 timeout_ms) { return capstone_vdev_reset_sync(1, timeout_ms); }
 
 int capstone_net_reinit_queues(void) {
     int ok = net_bringup();
@@ -830,8 +677,10 @@ int capstone_net_reinit_queues(void) {
 }
 
 /* ---- Capstone Wave-2 VirtIO-GPU 2D & VirtIO-Input kernel subsystems ---- */
-int capstone_display_quarantined(void) {
-    return __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE);
+int capstone_display_quarantined(void) { return __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE); }
+static void gpu_lock_release(void) { __atomic_store_n(&gpu_busy_flag, 0u, __ATOMIC_RELEASE); }
+static void gpu_unlock_if_live(void) {
+    if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
 }
 
 static int gpu_lock_acquire(u64 timeout_ms) {
@@ -840,7 +689,7 @@ static int gpu_lock_acquire(u64 timeout_ms) {
         if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return 0;
         if (__atomic_exchange_n(&gpu_busy_flag, 1u, __ATOMIC_ACQUIRE) == 0u) {
             if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&gpu_busy_flag, 0u, __ATOMIC_RELEASE);
+                gpu_lock_release();
                 return 0;
             }
             return 1;
@@ -852,34 +701,6 @@ static int gpu_lock_acquire(u64 timeout_ms) {
     }
 }
 
-static void gpu_lock_release(void) {
-    __atomic_store_n(&gpu_busy_flag, 0u, __ATOMIC_RELEASE);
-}
-
-static i64 gpu_cmd_sync_cap(u32 cmd_len, u32 resp_len, u64 timeout_ms) {
-    if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
-    u64 rf = irq_save_disable();
-    __atomic_store_n(&gpu_kdone, 0, __ATOMIC_RELEASE);
-    if (vgpu_submit_cmd(GPUQ, VQ_LEN, (i64)G_DMA_GPU_CMD, (i64)cmd_len, (i64)G_DMA_GPU_RESP, (i64)resp_len) != 0) {
-        irq_restore(rf);
-        return AOS_EIO;
-    }
-    vdev_notify(VGPU, VDEV_LEN, 0);
-    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
-    while (!__atomic_load_n(&gpu_kdone, __ATOMIC_ACQUIRE)) {
-        if (rdtsc() - t0 > lim) {
-            __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
-            irq_restore(rf);
-            return AOS_EIO;
-        }
-        __asm__ volatile("sti; pause; cli" ::: "memory");
-    }
-    i64 r = vgpu_poll_resp(GPUQ, VQ_LEN);
-    irq_restore(rf);
-    if (r <= 0) return AOS_EIO;
-    return (i64)g32((const u8 *)(uintptr_t)G_DMA_GPU_RESP, 0);
-}
-
 _Static_assert(VGPU_CMD_GET_DISPLAY_INFO == 256u && VGPU_CMD_RESOURCE_CREATE_2D == 257u &&
                    VGPU_CMD_SET_SCANOUT == 259u && VGPU_CMD_RESOURCE_FLUSH == 260u &&
                    VGPU_CMD_TRANSFER_TO_HOST_2D == 261u && VGPU_CMD_RESOURCE_ATTACH_BACKING == 262u &&
@@ -889,7 +710,13 @@ static i64 gpu_cmd_run_cap(i64 op, i64 a0, i64 a1, i64 a2, u32 resp_len, u64 tim
     u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
     i64 clen = kcore_leaf_gpu_build_cmd(cmd, 64, op, a0, a1, a2);
     if (clen < 0) return AOS_EINVAL;
-    return gpu_cmd_sync_cap((u32)clen, resp_len, timeout_ms);
+    return gpu_cmd_sync_impl((u32)clen, resp_len, timeout_ms, 1);
+}
+
+static int gpu_run_seq_ok(i64 seq, i64 lo, i64 hi, u64 timeout_ms) {
+    for (i64 idx = lo; idx < hi; ++idx)
+        if (gpu_run_seq_step(seq, idx, timeout_ms, 1) != (i64)VGPU_RESP_OK_NODATA) return 0;
+    return 1;
 }
 
 int capstone_gpu_boot_init(void) {
@@ -897,15 +724,8 @@ int capstone_gpu_boot_init(void) {
     memset((void *)(uintptr_t)G_DMA_GPU_FB, 0, (size_t)VGPU_W * VGPU_H * 4);
     memset((void *)(uintptr_t)G_DMA_GPU_OVL, 0, (size_t)VGPU_W * VGPU_OVL_H * 4);
     memset((void *)(uintptr_t)G_DMA_GPU_RESP, 0, 408);
-    i64 wh_full = ((i64)VGPU_W << 16) | VGPU_H, wh_ovl = ((i64)VGPU_W << 16) | VGPU_OVL_H;
-    if (gpu_cmd_run_cap(0, 0, 0, 0, 408, 500) != (i64)VGPU_RESP_OK_DISPLAY_INFO) return 0;
-    if (gpu_cmd_run_cap(1, VGPU_RES_CLIENT, wh_full, 0, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
-    if (gpu_cmd_run_cap(2, VGPU_RES_CLIENT, (i64)G_DMA_GPU_FB, VGPU_W * VGPU_H * 4, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
-    if (gpu_cmd_run_cap(3, VGPU_RES_CLIENT, wh_full, 0, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
-    /* Trusted overlay resource (VGPU_RES_OVERLAY = 2) backed by G_DMA_GPU_OVL (NO flush at boot!). */
-    if (gpu_cmd_run_cap(1, VGPU_RES_OVERLAY, wh_ovl, 0, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
-    if (gpu_cmd_run_cap(2, VGPU_RES_OVERLAY, (i64)G_DMA_GPU_OVL, VGPU_W * VGPU_OVL_H * 4, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
-    return 1;
+    if (gpu_run_seq_step(1, 0, 500, 1) != (i64)VGPU_RESP_OK_DISPLAY_INFO) return 0;
+    return gpu_run_seq_ok(1, 1, 6, 500);
 }
 
 i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms) {
@@ -926,7 +746,7 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
     i64 xy = ((i64)rx << 16) | ry, wh = ((i64)rw << 16) | rh;
     if (gpu_cmd_run_cap(4, rid, xy, wh, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA ||
         gpu_cmd_run_cap(5, rid, xy, wh, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
-        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        gpu_unlock_if_live();
         return AOS_EIO;
     }
     gpu_lock_release();
@@ -949,11 +769,8 @@ i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
         return AOS_EIO;
     }
     gpu_paint_emergency_buffers();
-    i64 wh_cli = ((i64)VGPU_W << 16) | VGPU_CLIENT_H, wh_ovl = ((i64)VGPU_W << 16) | VGPU_OVL_H;
-    if (gpu_cmd_run_cap(4, VGPU_RES_CLIENT, 0, wh_cli, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA ||
-        gpu_cmd_run_cap(4, VGPU_RES_OVERLAY, 0, wh_ovl, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA ||
-        gpu_cmd_run_cap(5, VGPU_RES_OVERLAY, 0, wh_ovl, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
-        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+    if (!gpu_run_seq_ok(2, 0, 3, timeout_ms)) {
+        gpu_unlock_if_live();
         return AOS_EIO;
     }
     gpu_lock_release();
@@ -963,9 +780,7 @@ i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
 void capstone_inp_boot_init(void) {
     if (!inp_up) return;
     u64 rf = spin_lock_irqsave(&inp_lock);
-    inp_head = inp_tail = 0;
-    g_inp_seq = 0;
-    g_inp_overflow = 0;
+    memset(&inp_meta, 0, sizeof inp_meta);
     inp_waiter_slot = -1;
     inp_cap_armed = 1;
     spin_unlock_irqrestore(&inp_lock, rf);
@@ -994,12 +809,8 @@ int capstone_inp_arm_wait(unsigned d, void *out32, u64 *srf_out) {
     inp_waiter_slot = (int)d;
     /* IRQs are already masked by spin_lock_irqsave(&inp_lock); take sched_lock directly and hand off rf via *srf_out. */
     spin_lock(&sched_lock);
-    u32 stv = g32(st, ST_DOM(d) + D_STATE);
-    if (stv == DS_RUNNING || stv == DS_RUNNABLE) {
-        __atomic_store_n(&doms[d].inp_wait, 1, __ATOMIC_RELEASE);
-        doms[d].inp_restarted = 1;
+    if (kcore_leaf_dom_table_op((u8 *)doms, sizeof doms, st, ST_LEN, 8, (i64)d) == 1)
         sched_set(st, ST_LEN, d, DS_BLOCKED);
-    }
     /* Release inp_lock while KEEPING sched_lock held (and IRQs masked) so sys_inp_recv
      * can atomically rewind RIP and call resched_locked with zero sleep/wake race! */
     spin_unlock(&inp_lock);
@@ -1011,11 +822,7 @@ void capstone_inp_clear_waiter(unsigned d) {
     u64 rf = spin_lock_irqsave(&inp_lock);
     if (inp_waiter_slot == (int)d) inp_waiter_slot = -1;
     u64 srf = spin_lock_irqsave(&sched_lock);
-    if (d < ST_ND) {
-        __atomic_store_n(&doms[d].inp_wait, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&doms[d].inp_deadline_ns, 0ull, __ATOMIC_RELEASE);
-        doms[d].inp_restarted = 0;
-    }
+    (void)kcore_leaf_dom_table_op((u8 *)doms, sizeof doms, st, ST_LEN, 7, (i64)d);
     spin_unlock_irqrestore(&sched_lock, srf);
     spin_unlock_irqrestore(&inp_lock, rf);
 }

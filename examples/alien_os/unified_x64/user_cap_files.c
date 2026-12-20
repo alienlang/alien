@@ -40,9 +40,7 @@ static u8 g_req[4096];
 static u8 g_rep[4096];
 
 /* ---- Replay driver ---- */
-static int replay_segment(u64 cur, u64 end, u64 *prev_seq, u64 *ckpt_pi, u64 *ckpt_pt, u64 *ckpt_id, size_t *ckpt_len,
-                          int *ckpt_done) {
-    u64 rst[8] = {*prev_seq, *ckpt_pi, *ckpt_pt, *ckpt_id, (u64)*ckpt_len, (u64)*ckpt_done, g_ckpt_seq, 0};
+static int replay_segment(u64 cur, u64 end, u64 rst[8]) {
     while (cur < end) {
         if (cur + 32ull > end || !log_read_bytes(cur, G_FRAME, 28)) return 0;
         u32 plen = u_g32(G_FRAME, 24);
@@ -50,7 +48,7 @@ static int replay_segment(u64 cur, u64 end, u64 *prev_seq, u64 *ckpt_pi, u64 *ck
         if (!log_read_bytes(cur, G_FRAME, 32u + plen)) return 0;
         if (afs_frame_check(G_FRAME, 32 + plen, g_max_rec_payload) != (i64)(32 + plen)) return 0;
         rst[7] = plen;
-        i64 kind = uapp_leaf_files_replay_check(G_FRAME, (i64)(32u + plen), (u8 *)rst, sizeof rst, G_CKPT, AFS_CKPT_MAX);
+        i64 kind = uapp_leaf_files_replay_check(G_FRAME, (i64)(32u + plen), (u8 *)rst, 64, G_CKPT, AFS_CKPT_MAX);
         if (kind < 0) return 0;
         const u8 *pl = G_FRAME + 28;
         u64 seq = u_g64(G_FRAME, 8);
@@ -74,12 +72,6 @@ static int replay_segment(u64 cur, u64 end, u64 *prev_seq, u64 *ckpt_pi, u64 *ck
         if (kind != 0) rst[0] = seq;
         cur += 32ull + plen;
     }
-    *prev_seq = rst[0];
-    *ckpt_pi = rst[1];
-    *ckpt_pt = rst[2];
-    *ckpt_id = rst[3];
-    *ckpt_len = (size_t)rst[4];
-    *ckpt_done = (int)rst[5];
     return 1;
 }
 
@@ -132,18 +124,11 @@ static u64 ckpt_total_bytes(void) {
 /* T1 Space-3 budgets including the 32,768 B total checkpoint quota (exact serialized size). */
 static int sp3_quota_ok(void) {
     const struct afs_space *sp = &S->sp[3];
-    u64 q[12] = {space_obj_count(3),
-                 sp->max_objs,
-                 space_used_bytes(3),
-                 sp->max_bytes,
-                 space_snap_bytes(3),
-                 sp->max_snap_bytes,
-                 space_ordinary_bytes(3),
-                 sp->max_ckpt,
-                 snap_count(),
-                 sp->max_snaps,
-                 ckpt_total_bytes(),
-                 AFS_CKPT_MAX};
+    u64 q[12] = {
+        space_obj_count(3), sp->max_objs, space_used_bytes(3), sp->max_bytes,
+        space_snap_bytes(3), sp->max_snap_bytes, space_ordinary_bytes(3), sp->max_ckpt,
+        snap_count(), sp->max_snaps, ckpt_total_bytes(), AFS_CKPT_MAX
+    };
     return afs_quota_check((const u8 *)q, sizeof q) == 0;
 }
 
@@ -154,12 +139,9 @@ static int verify_sealed_manifest(void) {
     for (u32 r = 0; r < CAP_FS_SEALED_LEN; ++r) {
         const struct cap_fs_sealed_row *b = &CAP_FS_SEALED[r];
         struct afs_obj *o = obj_by_label(b->space_id, (const u8 *)b->label, (u16)b->label_len);
-        u8 row[48];
-        u_p32(row, 0, b->type_bit);
-        u_p32(row, 4, b->conf_cls);
-        u_p64(row, 8, b->size);
-        u_memcpy(row + 16, b->cid, 32);
-        if (!o || uapp_leaf_files_check_sealed(o->meta, 70, row, sizeof row) != 1) return 0;
+        u64 row[6] = { (u64)b->type_bit | ((u64)b->conf_cls << 32), b->size, 0, 0, 0, 0 };
+        u_memcpy((u8 *)row + 16, b->cid, 32);
+        if (!o || uapp_leaf_files_check_sealed(o->meta, 70, (const u8 *)row, sizeof row) != 1) return 0;
         s1 += b->space_id == 1 ? 1u : 0u;
     }
     return space_obj_count(1) == s1;
@@ -171,9 +153,29 @@ static int verify_sealed_manifest(void) {
  * sealed manifest holds; object counts and extents are deliverable by their whole-object path; Space-3 metadata fits
  * the snapshot entry bound; every Space's ordinary checkpoint bytes fit its certified quota; Space-3 budgets and the
  * total checkpoint quota hold. */
+_Static_assert(sizeof(struct afs_core) == 156936 && offsetof(struct afs_core, sp) == 0 &&
+                   offsetof(struct afs_core, objs) == 864 && offsetof(struct afs_core, snaps) == 76064 &&
+                   sizeof(struct afs_space) == 216 && offsetof(struct afs_space, present) == 0 &&
+                   offsetof(struct afs_space, min_cls) == 2 && offsetof(struct afs_space, max_snaps) == 14 &&
+                   offsetof(struct afs_space, max_objs) == 20 && offsetof(struct afs_space, max_ckpt) == 24 &&
+                   offsetof(struct afs_space, owner) == 32 && offsetof(struct afs_space, gen) == 40 &&
+                   offsetof(struct afs_space, soq) == 48 && offsetof(struct afs_space, next_oid) == 56 &&
+                   offsetof(struct afs_space, obj_epoch) == 64 && offsetof(struct afs_space, max_bytes) == 72 &&
+                   offsetof(struct afs_space, max_snap_bytes) == 80 && offsetof(struct afs_space, prev_root) == 152 &&
+                   offsetof(struct afs_space, root) == 184 && sizeof(struct afs_obj) == 376 &&
+                   offsetof(struct afs_obj, used) == 0 && offsetof(struct afs_obj, sid) == 1 &&
+                   offsetof(struct afs_obj, meta_len) == 2 && offsetof(struct afs_obj, meta) == 16 &&
+                   sizeof(struct afs_snap) == 11000 && offsetof(struct afs_snap, mlen) == 120 &&
+                   offsetof(struct afs_snap, metas) == 248 && sizeof(struct cap_fs_space_row) == 40 &&
+                   offsetof(struct cap_fs_space_row, space_id) == 0 &&
+                   offsetof(struct cap_fs_space_row, owner_dom) == 4 &&
+                   offsetof(struct cap_fs_space_row, min_cls) == 8 &&
+                   offsetof(struct cap_fs_space_row, max_bytes) == 16 &&
+                   offsetof(struct cap_fs_space_row, max_snap_bytes) == 24 &&
+                   offsetof(struct cap_fs_space_row, max_objs) == 32 &&
+                   offsetof(struct cap_fs_space_row, max_ckpt_bytes) == 36,
+               "AlienFS core/space/obj/snap/row ABI mismatch with capstone_uapp_leaves.aln");
 static int verify_policy_view(void) {
-    static const u32 max_live[4] = {0, 16, 120, 64};
-    static const u64 max_ext[4] = {0, AFS_READ_MAX, AFS_SP2_READ_MAX, AFS_SP3_WRITE_MAX};
     struct afs_policy_info *pi = (struct afs_policy_info *)(uintptr_t)(U_HEAP + 1536);
     u8 digs[68], hashes[64];
     u_p32(digs, 0, CAP_FS_GRANTS_LEN);
@@ -183,32 +185,13 @@ static int verify_policy_view(void) {
     fs_sha256(CAP_AOSBS1_BYTES, sizeof CAP_AOSBS1_BYTES, hashes + 32);
     if (sys3(SYS_CAP32_OP, CAP32_OP_POLICY_INFO, U_HEAP + 1536, 0) != 0 ||
         uapp_leaf_files_check_policy_hdr((const u8 *)pi, sizeof *pi, digs, sizeof digs, hashes, sizeof hashes) != 1 ||
-        !cap_fs_aosp1_view_ok() || !cap_fs_aosbs1_view_ok())
+        !cap_fs_aosp1_view_ok() || !cap_fs_aosbs1_view_ok() ||
+        uapp_leaf_files_verify_core((const u8 *)S, sizeof *S, (const u8 *)CAP_FS_SPACES,
+                                    sizeof CAP_FS_SPACES, CAP_FS_SPACES_LEN) != 1 ||
+        !verify_sealed_manifest())
         return 0;
-    for (u32 r = 0; r < CAP_FS_SPACES_LEN; ++r) {
-        const struct cap_fs_space_row *row = &CAP_FS_SPACES[r];
-        if (row->space_id < 1 || row->space_id > 3) return 0;
-        const struct afs_space *sp = &S->sp[row->space_id];
-        u64 sp_v[8] = {sp->present, sp->owner, sp->min_cls, sp->max_bytes,
-                       sp->max_snap_bytes, sp->max_objs, sp->max_ckpt, sp->max_snaps};
-        u64 rw_v[8] = {1, row->owner_dom, row->min_cls, row->max_bytes,
-                       row->max_snap_bytes, row->max_objs, row->max_ckpt_bytes, AFS_MAX_SNAPS};
-        if (uapp_leaf_files_check_space((const u8 *)sp_v, sizeof sp_v, (const u8 *)rw_v, sizeof rw_v) != 1) return 0;
-    }
-    if (!verify_sealed_manifest()) return 0;
-    for (u64 sid = 1; sid <= 3; ++sid) {
-        if (space_obj_count(sid) > max_live[sid]) return 0;
+    for (u64 sid = 1; sid <= 3; ++sid)
         if (space_ordinary_bytes(sid) > S->sp[sid].max_ckpt) return 0; /* certified per-Space checkpoint quota */
-        for (u32 i = 0; i < AFS_MAX_OBJS; ++i) {
-            const struct afs_obj *o = &S->objs[i];
-            if (!o->used || o->sid != sid) continue;
-            if (u_g64(o->meta, OM_SIZE) > max_ext[sid] || (sid == 3 && o->meta_len > AFS_SP3_META)) return 0;
-        }
-    }
-    for (u32 s = 0; s < AFS_MAX_SNAPS; ++s)
-        for (u32 k = 0; S->snaps[s].used && k < S->snaps[s].n; ++k)
-            if (u_g64(S->snaps[s].metas[k], OM_SIZE) > AFS_SP3_WRITE_MAX || S->snaps[s].mlen[k] > AFS_SP3_META)
-                return 0;
     return sp3_quota_ok();
 }
 
@@ -238,18 +221,16 @@ static int mount_region3(u8 sb[100], int *repair_blk, int *same_gen) {
     }
     u_memset(S, 0, sizeof *S);
     g_cache_blk = 0xffffffffu;
-    u64 prev = 0, pi = 0, pt = 0, id = 0;
-    size_t clen = 0;
-    int done = 0;
+    u64 rst[8] = {0, 0, 0, 0, 0, 0, g_ckpt_seq, 0};
     if (!(g_durable_seq == 0 && g_ring_head == g_ring_tail)) {
         if (g_ring_head < g_ring_tail) {
-            if (!replay_segment(g_ring_head, g_ring_tail, &prev, &pi, &pt, &id, &clen, &done)) return 0;
+            if (!replay_segment(g_ring_head, g_ring_tail, rst)) return 0;
         } else {
-            if (!replay_segment(g_ring_head, ring_end(), &prev, &pi, &pt, &id, &clen, &done)) return 0;
-            if (!replay_segment(g_log_start, g_ring_tail, &prev, &pi, &pt, &id, &clen, &done)) return 0;
+            if (!replay_segment(g_ring_head, ring_end(), rst)) return 0;
+            if (!replay_segment(g_log_start, g_ring_tail, rst)) return 0;
         }
     }
-    if (prev != g_durable_seq || pi != 0 || (g_ckpt_seq > 0 && !done)) return 0;
+    if (rst[0] != g_durable_seq || rst[1] != 0 || (g_ckpt_seq > 0 && !rst[5])) return 0;
     return verify_policy_view() && rebuild_sp3_index();
 }
 
@@ -353,14 +334,11 @@ static u64 fold_desc(const struct fold *f, u16 op) { return afs_desc(op, (u32)f-
 static int mutate_ok(const struct req *r, const struct cap_fs_grant_row *g, u64 owner, u64 cls, u64 sealed, u64 new_cls,
                      u64 old_sinks, u64 new_sinks, u64 old_fgn, u64 new_fgn, u64 req, u64 oty, u64 oid) {
     if (!g) return 0;
-    u64 a[22] = {r->src,       owner,     cls,
-                 sealed,       g->op_mask, g->sink_mask,
-                 g->flags,     g->max_cls, new_cls,
-                 0,            old_sinks, new_sinks,
-                 old_fgn,      new_fgn,   S->sp[3].min_cls,
-                 r->prov.dom_hwm, r->prov.dom_fhwm, r->prov.dom_sinks_ceil,
-                 req,          g->type_mask, oty,
-                 oid};
+    u64 a[22] = {
+        r->src, owner, cls, sealed, g->op_mask, g->sink_mask, g->flags, g->max_cls, new_cls, 0,
+        old_sinks, new_sinks, old_fgn, new_fgn, S->sp[3].min_cls,
+        r->prov.dom_hwm, r->prov.dom_fhwm, r->prov.dom_sinks_ceil, req, g->type_mask, oty, oid
+    };
     return afs_mutate_ok((const u8 *)a, sizeof a) == 1;
 }
 
@@ -389,19 +367,11 @@ static u8 *g_commit_pl;
 
 /* Encodes the 2:COMMIT payload for Space 3 after the candidate is applied to S (op: PUT meta or DEL oid). */
 static u32 enc_commit(const u8 *put_meta, u16 put_len, u64 del_oid) {
-    struct afs_space *sp = &S->sp[3];
-    u8 sbuf[112];
-    u_memset(sbuf, 0, sizeof sbuf);
-    u_p64(sbuf, 0, sp->gen);
-    u_memcpy(sbuf + 8, sp->prev_root, 32);
-    u_memcpy(sbuf + 40, sp->root, 32);
-    u_p64(sbuf, 72, sp->next_oid);
-    u_p64(sbuf, 80, sp->obj_epoch);
-    sbuf[88] = sp->min_cls;
-    u_p64(sbuf, 96, sp->soq);
-    u_p64(sbuf, 104, del_oid);
-    i64 r = uapp_leaf_files_enc_commit(g_commit_pl, 4096, sbuf, sizeof sbuf,
-                                       put_meta ? put_meta : sbuf, put_meta ? (i64)put_len : 0);
+    u8 del_b[8];
+    u_p64(del_b, 0, del_oid);
+    g_commit_pl[0] = put_meta ? 1u : 0u;
+    i64 r = uapp_leaf_files_enc_commit_sp(g_commit_pl, 4096, (const u8 *)&S->sp[3], sizeof S->sp[3],
+                                          put_meta ? put_meta : del_b, put_meta ? (i64)put_len : 8);
     return r < 0 ? 0u : (u32)r;
 }
 
@@ -427,22 +397,16 @@ static void refuse_clean(const struct req *r, u16 err) {
  * the ticket. */
 static i64 reserve_plan(const struct req *r, const u8 *pmeta, u16 rlen, const u8 *rep) {
     struct afs_mut_plan *p = (struct afs_mut_plan *)(uintptr_t)(U_HEAP + 3072);
-    u8 m[128];
-    u_memset(m, 0, sizeof m);
-    u_p64(m, 0, r->rtok);
-    u_p64(m, 8, g_sb_seq);
-    u_p32(m, 16, (u32)r->prov.grant_ver);
-    u_p16(m, 20, r->op);
-    if (pmeta) {
-        m[22] = pmeta[OM_CLS];
-        m[23] = pmeta[OM_FOREIGN];
-        m[24] = pmeta[OM_SINKS];
-    }
-    u_p16(m, 26, rlen);
-    u_memcpy(m + 32, B->sp[3].root, 32);
-    u_memcpy(m + 64, S->sp[3].root, 32);
-    fs_sha256(r->pl, r->plen, m + 96);
-    if (uapp_leaf_files_pack_mut_plan((u8 *)p, sizeof *p, m, sizeof m, rep ? rep : m, (i64)rlen) != 0)
+    u64 m[16] = {
+        r->rtok, g_sb_seq,
+        (u64)(u32)r->prov.grant_ver | ((u64)r->op << 32) |
+            (pmeta ? (((u64)pmeta[OM_CLS] << 48) | ((u64)pmeta[OM_FOREIGN] << 56)) : 0ull),
+        (pmeta ? (u64)pmeta[OM_SINKS] : 0ull) | ((u64)rlen << 16)
+    };
+    u_memcpy((u8 *)m + 32, B->sp[3].root, 32);
+    u_memcpy((u8 *)m + 64, S->sp[3].root, 32);
+    fs_sha256(r->pl, r->plen, (u8 *)m + 96);
+    if (uapp_leaf_files_pack_mut_plan((u8 *)p, sizeof *p, (const u8 *)m, sizeof m, rep ? rep : (const u8 *)m, (i64)rlen) != 0)
         return AOS_EINVAL;
     return sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_PLAN, 3ull, U_HEAP + 3072);
 }
@@ -460,60 +424,45 @@ static void run_publication(const struct req *r, struct pubop *op, const u8 *blo
         return refuse_clean(r, (b == AOS_ESTALE || b == AOS_EREVOKED) ? CAP_ERR_STALE
                                : b == AOS_EPERM                        ? CAP_ERR_RIGHTS
                                                                        : CAP_ERR_STATE);
+    u16 e;
     if (g_v21_mode) {
-        const u8 *new_cids[2] = {0, 0};
-        const u8 *new_data[2] = {0, 0};
-        u32 new_lens[2] = {0, 0};
-        u32 n_new = 0;
+        const u8 *new_cids[2] = {0, 0}, *new_data[2] = {0, 0};
+        u32 new_lens[2] = {0, 0}, n_new = 0;
         if (blob_cid && blob_len > 0 && !blob_find(blob_cid)) {
             new_cids[0] = blob_cid;
             new_data[0] = op->blob;
             new_lens[0] = blob_len;
             n_new = 1u;
         }
-        u16 e = v21_publish_state(n_new, new_cids, new_data, new_lens);
-        if (e == CAP_ERR_QUOTA || e == CAP_ERR_STATE) {
-            if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull) < 0) {
-                store_halt();
-                u_memcpy(S, B, sizeof *S);
-                reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
-                (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
-                return;
-            }
-            return refuse_clean(r, e);
-        }
-        if (e != CAP_ERR_OK) {
-            store_halt();
-            reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
-            (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
-            return;
-        }
-        if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, g_sb_seq) < 0) {
-            store_halt();
-            reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
-            (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
-            return;
-        }
-        (void)rebuild_sp3_index();
-        return reply_ok(r, OUTCOME_COMMITTED, rlen, rep, 0, 0);
+        e = v21_publish_state(n_new, new_cids, new_data, new_lens);
+    } else {
+        e = publish_op(op, &boff);
     }
-    u16 e = publish_op(op, &boff);
     if (e == CAP_ERR_QUOTA || e == CAP_ERR_STATE) {
         if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull) < 0) {
             store_halt();
             u_memcpy(S, B, sizeof *S);
-            return reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
+            reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
+            if (g_v21_mode) (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+            return;
         }
         return refuse_clean(r, e);
     }
-    if (e != CAP_ERR_OK) return reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
-    if (blob_cid && blob_len > 0 && !blob_index(blob_cid, boff, blob_len)) {
+    if (e != CAP_ERR_OK) {
+        if (g_v21_mode) store_halt();
+        reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
+        if (g_v21_mode) (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+        return;
+    }
+    if (!g_v21_mode && blob_cid && blob_len > 0 && !blob_index(blob_cid, boff, blob_len)) {
         store_halt(); /* durable but not indexable: uncertain authority */
         return reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
     }
     if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, g_sb_seq) < 0) {
         store_halt(); /* durably committed, but no success without a verified kernel END (lost acknowledgment) */
-        return reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
+        reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
+        if (g_v21_mode) (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+        return;
     }
     (void)rebuild_sp3_index();
     reply_ok(r, OUTCOME_COMMITTED, rlen, rep, 0, 0);
@@ -615,13 +564,10 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         if (repair_blk >= 0 && !mount_repair(rr == 0, repair_blk, same_gen, sb)) return 7;
     }
 
-    struct svc_ready_obs *obs = (struct svc_ready_obs *)(uintptr_t)(U_HEAP + 512);
-    u_memset(obs, 0, sizeof *obs);
-    obs->dep_count = id->dep_count;
-    for (u32 i = 0; i < id->dep_count && i < 4; ++i) obs->deps[i] = id->deps[i];
     /* The mounted Space-3 root follows the observation block: the kernel retains it as the committed root every
      * client publication plan must be built on. */
-    u_memcpy((u8 *)(uintptr_t)(U_HEAP + 512 + sizeof *obs), S->sp[3].root, 32);
+    (void)uapp_leaf_fill_svc_obs((u8 *)(uintptr_t)(U_HEAP + 512), sizeof(struct svc_ready_obs) + 32u,
+                                 (const u8 *)id, sizeof *id, S->sp[3].root, 32);
     if (sys2(SYS_SVC_READY, U_HEAP + 512, g_sb_seq) <= 0)
         return 4; /* stays fenced: nothing reopened */
 
