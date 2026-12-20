@@ -2975,3 +2975,26 @@
 (def xa-air-r8hl-any-ge2 (ks cnt) -> bool (cond ((null ks) nil) ((fx>= (get cnt (car ks)) 2) t) (t (xa-air-r8hl-any-ge2 (cdr ks) cnt))))
 ;; True iff parameter list `ps` includes any `(kind u8-vec)` parameter.
 (def xa-air-r8ml-ps-u8v (ps) -> bool (and (pairp ps) (or (xa-air-opt-loop-kind-p (xa-air-v-param-facts (car ps)) "u8-vec") (xa-air-r8ml-ps-u8v (cdr ps)))))
+;; Applies queued `(bref . st)` edge pushes into dense `!vec` `in-m` in place.
+(def xa-air-opt-l-dp-push-specs (from-b specs cfg (in-m !vec)) -> !vec
+  (if (null specs) in-m
+    (let ((e (xa-air-opt-l-dp-push-edge from-b (car (car specs)) cfg (cdr (car specs)))))
+      (xa-air-opt-l-dp-push-specs from-b (cdr specs) cfg (if (null e) in-m (vec-set in-m (car e) (cdr e)))))))
+;; Applies queued `(bref . st)` edge pushes into sparse `!map` `fb-m` (key `-1 - 2*tid`) for `nb > 256`.
+(def xa-air-opt-l-dp-push-specs-m (from-b specs cfg (fb-m !map)) -> !map
+  (if (null specs) fb-m
+    (let ((e (xa-air-opt-l-dp-push-edge from-b (car (car specs)) cfg (cdr (car specs)))))
+      (xa-air-opt-l-dp-push-specs-m from-b (cdr specs) cfg (if (null e) fb-m (put fb-m (fx- -1 (fxshl (car e) 1)) (cdr e)))))))
+;; Records predecessor state `st` for target block id `tbi` into sparse `!map` `fb-m` (key `-1 - tbi`, for `nb > 256`).
+(def xa-air-ipa-ps-put-m ((fb-m !map) tbi st b0-multi-p) -> !map
+  (cond ((null tbi) fb-m) ((and b0-multi-p (fx= tbi 0)) (put fb-m -1 'multi))
+        (t (let* ((k (fx- -1 tbi)) (old (get fb-m k))) (cond ((null old) (put fb-m k st)) ((eq old 'multi) fb-m) (t (put fb-m k 'multi)))))))
+;; Records predecessor state `st` for each target block id in `tbis` into sparse `!map` `fb-m`.
+(def xa-air-ipa-ps-puts-m ((fb-m !map) tbis st b0-multi-p) -> !map
+  (if (null tbis) fb-m (xa-air-ipa-ps-puts-m (xa-air-ipa-ps-put-m fb-m (car tbis) st b0-multi-p) (cdr tbis) st b0-multi-p)))
+;; O(1) pre-check: true when `xa-air-opt-l-dp-push-edge` will consume refined edge state for `from-b -> bref`.
+(def xa-air-opt-l-dp-edge-wants-p (from-b bref cfg) -> bool
+  (let* ((blocks (at cfg 0)) (tid (get (at cfg 1) (xa-air-v-op-arg1 bref)))
+         (pc (if (null tid) nil (xa-air-opt-dp-pc-at (at cfg 2) tid))))
+    (and (not (null tid)) (not (xa-air-opt-tags-has-p (vec-ref (vec-ref blocks tid) 6) "handler"))
+         (or (and (not (null pc)) (fx= pc 1)) (and (not (at cfg 7)) (fx> tid 0) (equal (xa-air-opt-dp-idom-at (at cfg 4) tid) from-b))))))

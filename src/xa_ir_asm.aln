@@ -155,8 +155,9 @@
   (if (null (symbolp s)) nil
     (let ((st (string-downcase (str s))))
       (or (equal st "xa-asm") (equal st "xa-emit") (equal st "xa-cmod-upd") (equal st "xa-fnctx-upd")))))
-;; Verify an S-expression operand list is nil-terminated before macro-expanding IR steps.
-(def xa-asm-proper-list-p (xs) (cond ((null xs) t) ((pairp xs) (xa-asm-proper-list-p (cdr xs))) (t nil)))
+;; Verify an S-expression operand list is nil-terminated before macro-expanding IR steps (pairp-first, 2x unrolled).
+(def xa-asm-proper-list-p (xs)
+  (if (pairp xs) (let ((x1 (cdr xs))) (if (pairp x1) (xa-asm-proper-list-p (cdr x1)) (null x1))) (null xs)))
 ;; Lower one xa-asm step into a threaded xa-op0..3 call or pass through a valid xa-* helper.
 (def- xa-asm-step (op)
   (cond
