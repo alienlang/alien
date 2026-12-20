@@ -665,7 +665,7 @@
            (r-acrc (on-exec (list "./build/alien" "--file" s-acr "-O1" "--acr" "--acr-coop" "--bin" (cat td "/acrc") "--opt-notes" "--json"))))
       (on-assert (fx= (nth 0 r-u) 0) (cat "direct CLI unit tests (dSYM/wire/Apple/Graph D) failed: " (nth 2 r-u)))
       (on-assert (and (fx= (nth 0 r-sapi) 0) (on-contains (nth 1 r-sapi) "\"closure_rewrite_rolled_back\"")
-                      (on-contains (nth 1 r-sapi) "\"inline_size_guard_1pct\"") (on-contains (nth 1 r-sapi) "\"no_preheader\""))
+                      (on-contains (nth 1 r-sapi) "\"ret_sroa_ineligible\"") (on-contains (nth 1 r-sapi) "\"no_preheader\""))
         "starter_api exercises real sroa/ipa/licm notes")
       (on-assert (fx= (nth 0 r-acrp) 0) "--acr -O2 succeeded")
       (on-assert (and (fx= (nth 0 r-acrc) 0) (not (on-contains (nth 1 r-acrc) "acr_preempt_disabled")))
@@ -1468,7 +1468,390 @@
       (print "[PASS] 16. Target-aware LICM cross-target matrix (Wasm32 node + AArch64 qemu + x86-64 -O1/-O2/GC64K/--verify-ir + Json/CD fallback elimination)")
       t)))
 
-;; Run all 16 H3 --opt-notes test suites in an isolated temp workspace.
+;; Generate `n` medium 2-caller pure private helpers (`big-p0..`), each called twice from its own wrapper `bc-0..`
+;; (2 sites/caller < 3-splice cap) so their combined net AIR-H delta genuinely triggers `inline_size_guard_1pct`.
+(def- on-gen-big-privs ((i i64) (n i64) (defs (list str)) (calls str)) -> (pair str str)
+  (if (fx>= i n)
+    (cons (bytes-concat (reverse defs)) calls)
+    (let* ((nm (cat "big-p" (str i))) (cnm (cat "bc-" (str i)))
+           (d (cat "(def- " nm " ((x i64) (y i64)) -> i64\n"
+                   "  (let* ((a (fx+ (fx* x 3) (len (str (fx+ y " (str (fx+ i 1)) ")))))\n"
+                   "         (b (fx+ (len (str a)) (len (str (fx+ x y))))))\n"
+                   "    (if (fx> b 4) (fx+ a (len (str b))) (fx- a (len (str x))))))\n"
+                   "(def " cnm " ((a i64) (b i64)) -> i64 (fx+ (" nm " a b) (" nm " (fx+ a 1) (fx+ b 2))))\n"))
+           (nc (cat "(fx+ (" cnm " a b) " calls ")")))
+      (on-gen-big-privs (fx+ i 1) n (cons d defs) nc))))
+
+;; Build the Lane P budgeted private-inlining fixture (Tier 1 single-caller, Tier 2 loop small, oversized Tier 3 bigs).
+(def- on-budget-priv-src () -> str
+  (let ((bp (on-gen-big-privs 0 12 nil "0")))
+    (cat
+      "(def- single-priv ((x i64) (y i64)) -> i64\n"
+      "  (let* ((a (fx+ (fx* x 5) (len (str y))))\n"
+      "         (b (if (fx> a 10) (fx+ a (len (str x))) (fx- a (fxand x 7))))\n"
+      "         (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a))))))\n"
+      "    (fx+ c (fx* b 3))))\n"
+      "(def- small-priv ((x i64) (y i64)) -> i64\n"
+      "  (let* ((a (fx+ (fx* x 3) (len (str y))))\n"
+      "         (b (if (fx> a 7) (fx+ a (len (str x))) (fx- a (fxand y 3))))\n"
+      "         (c (fx+ (fx* b 2) (fxand x 7))))\n"
+      "    (fx+ c (fx* a 2))))\n"
+      (car bp)
+      "(def hot-loop ((n i64) (acc i64)) -> i64\n"
+      "  (if (fx<= n 0) acc (hot-loop (fx- n 1) (fx+ acc (fx+ (small-priv n acc) (small-priv (fx+ n 1) 3))))))\n"
+      "(def sole-caller ((x i64) (y i64)) -> i64\n"
+      "  (let* ((a (fx+ (fx* x 2) (len (str x))))\n"
+      "         (b (if (fx> a 5) (fx+ a (len (str y))) (fx- a 1))))\n"
+      "    (fx+ (single-priv a y) (fx+ b (len (str b))))))\n"
+      "(def big-caller ((a i64) (b i64)) -> i64 " (cdr bp) ")\n"
+      "(def xa-cli-main () -> i64 !io\n"
+      "  (progn (print (str (fx+ (sole-caller 7 9) (fx+ (hot-loop 12 1) (big-caller 3 4))))) 0))\n")))
+
+;; Minimal WASI runner for Suite 16 Wasm32 parity verification under node.
+(def- on-wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+    "let inst;\n"
+    "const dv = () => new DataView(inst.exports.memory.buffer);\n"
+    "const u8 = () => new Uint8Array(inst.exports.memory.buffer);\n"
+    "inst = new WebAssembly.Instance(mod, {wasi_snapshot_preview1:{\n"
+    "  fd_write(fd,iov,n,nw){let t=0;for(let i=0;i<n;i++,iov+=8){const s=dv().getUint32(iov,true),l=dv().getUint32(iov+4,true);fs.writeSync(fd===2?2:1,u8().subarray(s,s+l));t+=l;}dv().setUint32(nw,t,true);return 0;},\n"
+    "  fd_read(fd,iov,n,nr){dv().setUint32(nr,0,true);return 0;},\n"
+    "  clock_time_get(id,p,o){dv().setBigUint64(o,process.hrtime.bigint(),true);return 0;},\n"
+    "  proc_exit(c){throw Object.assign(new Error('pe'),{wasiCode:c});}}});\n"
+    "try{inst.exports._start();}catch(e){if(e.wasiCode===undefined)throw e;process.exit(e.wasiCode);}\n"))
+
+;; Generate an `n`-helper single-caller private chain (`hop-0 -> hop-1 -> ... -> hop-(n-1)`) verifying 1% budget bound.
+(def- on-gen-hop-chain ((i i64) (n i64) (defs (list str))) -> str
+  (if (fx< i 0)
+    (cat (bytes-concat defs)
+         "(def work ((x i64) (y i64)) -> i64 (hop-0 x y))\n"
+         "(def xa-cli-main () -> i64 !io (progn (print (str (work 5 9))) 0))\n")
+    (let* ((nxt (if (fx< (fx+ i 1) n) (cat "(hop-" (str (fx+ i 1)) " b y)") "(fx+ b y)"))
+           (d (cat "(def- hop-" (str i) " ((x i64) (y i64)) -> i64\n"
+                   "  (let* ((a (fx+ (fx* x 3) (len (str (fx+ y " (str (fx+ i 1)) ")))))\n"
+                   "         (b (if (fx> a 7) (fx+ a (len (str x))) (fx- a (fxand y 7)))))\n"
+                   "    (fx+ b " nxt ")))\n")))
+      (on-gen-hop-chain (fx- i 1) n (cons d defs)))))
+
+;; Generate `n` padding defs (`pad-0..`) so AArch64 ELF exercises >= 64-def parity with `--verify-ir`.
+(def- on-gen-pad-defs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (on-gen-pad-defs (fx+ i 1) n (cons (cat "(def pad-" (str i) " ((x i64)) -> i64 (fx+ x " (str (fx+ i 1)) "))\n") acc))))
+
+;; True when JSON `out` contains a `target_status` record for `fn-nm` with exact `status` and `into-sub` prefix.
+(def- on-has-ts ((out str) (fn-nm str) (status str) (into-sub str)) -> bool
+  (let* ((key (cat "\"function\":\"" fn-nm "\""))
+         (i (string-find out key 0)))
+    (if (fx< i 0) nil
+      (let* ((j (string-find out "}" i))
+             (seg (if (fx> j i) (sub out i (fx+ j 1)) (sub out i (len out)))))
+        (and (on-contains seg (cat "\"status\":\"" status "\""))
+             (on-contains seg (cat "\"into\":[" into-sub)))))))
+
+;; Suite 16 extended checks: 100-helper chain 1% budget bound, AArch64 -O2 keep-frames backtraces,
+;; >=64-def AArch64 ELF normal vs --verify-ir byte parity, and Wasm --verify-ir / --wasm-no-tail-call parity.
+(def- test-budgeted-priv-inline-ext ((d16 str) (src-s16 str) (js str) (want str) (qemu str) (node str)) -> bool (!io !fs !exec !try)
+  (let* ((p-ch (cat d16 "/chain100.aln")) (ch1 (cat d16 "/ch1")) (ch2 (cat d16 "/ch2"))
+         (p-bt1 (cat d16 "/bt_div.aln")) (bt1 (cat d16 "/a64_bt_div"))
+         (p-bt2 (cat d16 "/bt_err.aln")) (bt2 (cat d16 "/a64_bt_err"))
+         (p-pad (cat d16 "/s16_pad80.aln")) (pa0 (cat d16 "/pa0")) (pav (cat d16 "/pav"))
+         (bwv (cat d16 "/wv.wasm")) (bwnt (cat d16 "/wnt.wasm")))
+    (write-file p-ch (on-gen-hop-chain 99 100 nil))
+    (write-file p-bt1 (cat "(def- div-leaf ((a i64) (b i64)) -> i64 (fx/ a b))\n"
+                           "(def- frame-helper ((x i64) (y i64)) -> i64 (let ((z (fx+ (len (str x)) 1))) (fx+ z (div-leaf x y))))\n"
+                           "(def xa-cli-main () -> i64 !io (progn (print (str (frame-helper 10 0))) 0))\n"))
+    (write-file p-bt2 (cat "(def- bt-inner ((n i64)) -> i64 (if (fx= n 0) (error \"boom-p10\") (fx+ n 1)))\n"
+                           "(def- bt-mid ((n i64)) -> i64 (fx+ (len (str n)) (bt-inner n)))\n"
+                           "(def bt-outer ((n i64)) -> i64 (fx+ 2 (bt-mid n)))\n"
+                           "(def xa-cli-main () -> i64 !io (progn (print (str (bt-outer 0))) 0))\n"))
+    (write-file p-pad (cat (read-file src-s16) "\n" (on-gen-pad-defs 0 80 nil)))
+    (let* ((cc1  (on-exec (list "./build/alien" "-O1" "--file" p-ch "--bin" ch1)))
+           (cc2  (on-exec (list "./build/alien" "-O2" "--verify-ir" "--opt-notes" "--json" "--file" p-ch "--bin" ch2)))
+           (cbt1 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--file" p-bt1 "--bin" bt1)))
+           (cbt2 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--file" p-bt2 "--bin" bt2)))
+           (cpa0 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv" "--json" "--file" p-pad "--bin" pa0)))
+           (cpav (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv" "--json" "--file" p-pad "--bin" pav)))
+           (cwv  (on-exec (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" src-s16 "--out-obj" bwv)))
+           (cwnt (on-exec (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-no-tail-call" "--file" src-s16 "--out-obj" bwnt)))
+           (rc1  (on-exec (list ch1))) (rc2 (on-exec (list ch2))))
+      (on-assert (and (fx= (nth 0 cc1) 0) (fx= (nth 0 cc2) 0) (fx= (nth 0 cbt1) 0) (fx= (nth 0 cbt2) 0)
+                      (fx= (nth 0 cpa0) 0) (fx= (nth 0 cpav) 0) (fx= (nth 0 cwv) 0) (fx= (nth 0 cwnt) 0))
+        "Suite 16 extended builds failed")
+      (on-assert (and (fx= (nth 0 rc1) 0) (fx= (nth 0 rc2) 0) (equal (nth 1 rc1) (nth 1 rc2)))
+        "100-helper chain -O1/-O2 runtime mismatch")
+      (on-assert (and (fx<= (len (read-file ch2)) (fx+ (len (read-file ch1)) 4096))
+                      (on-contains (nth 1 cc2) "\"inline_size_guard_1pct\"")
+                      (on-contains (nth 1 cc2) "Private AIR-H inline candidate(s) exceeded the 1% size guard and were skipped."))
+        (cat "100-helper chain exceeded budget or missed guard note: " (nth 1 cc2)))
+      ;; Large (>=64 defs) AArch64 ELF normal == --verify-ir exact binary & opt-notes parity!
+      (on-assert (and (on-cmp pa0 pav)
+                      (on-has-ts (nth 1 cpa0) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cpav) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cpa0) "small-priv" "inlined" "\"hot-loop")
+                      (on-has-ts (nth 1 cpav) "small-priv" "inlined" "\"hot-loop"))
+        "Large >=64-def AArch64 ELF normal vs --verify-ir parity failed")
+      (if (fx> (len qemu) 0)
+        (let ((rbt1 (on-exec (list qemu bt1))) (rbt2 (on-exec (list qemu bt2)))
+              (rpa0 (on-exec (list qemu pa0))) (rpav (on-exec (list qemu pav))))
+          (on-assert (and (not (fx= (nth 0 rbt1) 0)) (on-contains (nth 2 rbt1) "at frame-helper"))
+            (cat "AArch64 -O2 dropped frame-helper from div-by-zero backtrace: " (nth 2 rbt1)))
+          (on-assert (and (not (fx= (nth 0 rbt2) 0)) (on-contains (nth 2 rbt2) "at bt-mid"))
+            (cat "AArch64 -O2 dropped bt-mid from error backtrace: " (nth 2 rbt2)))
+          (on-assert (and (fx= (nth 0 rpa0) 0) (fx= (nth 0 rpav) 0) (equal (nth 1 rpa0) want) (equal (nth 1 rpav) want))
+            "Large >=64-def AArch64 ELF runtime parity mismatch"))
+        nil)
+      (if (fx> (len node) 0)
+        (let ((rwv (on-exec (list node js bwv))) (rwnt (on-exec (list node js bwnt))))
+          (on-assert (and (fx= (nth 0 rwv) 0) (fx= (nth 0 rwnt) 0) (equal (nth 1 rwv) want) (equal (nth 1 rwnt) want))
+            "Wasm32 --verify-ir / --wasm-no-tail-call runtime parity mismatch"))
+        nil)
+      t)))
+
+;; Generate `n` private helpers (`priv-keep-0..`) to verify forced ACR `--no-shake` retains every private def.
+(def- on-gen-acr-noshk-defs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (on-gen-acr-noshk-defs (fx+ i 1) n
+      (cons (cat "(def- priv-keep-" (str i) " ((x i64)) -> i64 (let ((a (fx+ (fx* x 3) " (str (fx+ i 1)) "))) (if (fx> a 10) (fx+ a " (str (fx+ i 2)) ") (fx- a 1))))\n") acc))))
+
+;; Verify all `n` `priv-keep-<i>` C-strings appear inside ELF payload `blob`.
+(def- on-has-all-priv-keeps ((blob str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (on-contains blob (cat "priv-keep-" (str i)))) nil)
+        (t (on-has-all-priv-keeps blob (fx+ i 1) n))))
+
+;; Suite 16 Round-2 regressions: xen_N closure-inside-def- (--out-obj & A64 -Os), --xao-cache & alien-link -O2 (x64+A64),
+;; xa-dump-air-m4b-image-to -O2, 2048-def AArch64 --verify-ir parity, forced ACR --no-shake, and 3-splice-cap attribution.
+(def- test-budgeted-priv-inline-r2 ((d16 str)) -> bool (!io !fs !exec !try)
+  (let* ((d2 (cat d16 "/r2")) (p-xen (cat d2 "/xen.aln")) (p-xao (cat d2 "/xao.aln"))
+         (p-m1 (cat d2 "/m1.aln")) (p-mm (cat d2 "/mm.aln")) (p-man (cat d2 "/man.txt"))
+         (p-2k (cat d2 "/p2k.aln")) (p-acr (cat d2 "/acr.aln")) (p-cap (cat d2 "/cap3.aln")))
+    (on-sh (cat "mkdir -p '" d2 "'"))
+    (write-file p-xen (cat "(def- shad-let-bi ((x f64) (y f64)) -> bool (let ((f64+ (lambda (a b) (eq a b)))) (f64+ x y)))\n"
+                           "(def main () (let ((v (f64+ 1.25 2.5))) (list (shad-let-bi v v))))\n"))
+    (write-file p-xao "(def main () !io (print (+ 1 2)))\n")
+    (write-file p-m1 (cat "(module m1 (export helper) "
+                          "(def- priv-h ((x i64)) -> i64 (let ((a (fx+ (fx* x 3) (len (str x))))) (if (fx> a 5) (fx+ a 1) (fx- a 1)))) "
+                          "(def helper ((x i64)) -> i64 (fx+ (priv-h x) 10)))\n"))
+    (write-file p-mm "(import m1)\n(def xa-cli-main () -> i64 !io (progn (print (str (m1/helper 7))) 0))\n")
+    (write-file p-man (cat p-m1 "\n" p-mm "\n"))
+    (write-file p-2k (cat "(def- single-priv ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 5) (len (str y)))) (b (if (fx> a 10) (fx+ a (len (str x))) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 3))))\n"
+                          "(def xa-cli-main () -> i64 !io (progn (print (str (single-priv 7 9))) 0))\n"
+                          (on-gen-pad-defs 0 2050 nil)))
+    (write-file p-acr (cat (on-gen-acr-noshk-defs 0 20 nil) "(def main () -> i64 !io (progn (print (str (priv-keep-0 7))) 0))\n"))
+    (write-file p-cap (cat "(def- q0 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (len (str y)))) (b (if (fx> a 5) (fx+ a (len (str x))) (fx- a 1))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 2))))\n"
+                           "(def- q1 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 5) (len (str y)))) (b (if (fx> a 6) (fx+ a (len (str x))) (fx- a 2))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 3))))\n"
+                           "(def- q2 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 7) (len (str y)))) (b (if (fx> a 7) (fx+ a (len (str x))) (fx- a 3))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 4))))\n"
+                           "(def- q3 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 9) (len (str y)))) (b (if (fx> a 8) (fx+ a (len (str x))) (fx- a 4))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 5))))\n"
+                           "(def cap-caller ((x i64) (y i64)) -> i64 (fx+ (fx+ (q0 x y) (q1 x y)) (fx+ (q2 x y) (q3 x y))))\n"
+                           "(def xa-cli-main () -> i64 !io (progn (print (str (cap-caller 3 4))) 0))\n"))
+    (let* ((cx1 (on-exec (list "./build/alien" "-O2" "--file" p-xen "--out-obj" (cat d2 "/x64.o"))))
+           (cx2 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--file" p-xen "--out-obj" (cat d2 "/a64.o"))))
+           (cx3 (on-exec (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" p-xen "--out-obj" (cat d2 "/darw.o"))))
+           (cx4 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-Os" "--file" p-xen "--bin" (cat d2 "/a64os"))))
+           (cxc1 (on-exec (list "./build/alien" "-O2" "--xao-cache" (cat d2 "/xc1") "--file" p-xao "--bin" (cat d2 "/xo2"))))
+           (cxc2 (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--xao-cache" (cat d2 "/xc2") "--file" p-xao "--bin" (cat d2 "/ao2"))))
+           (cl1 (on-exec (list "./build/alien-link" "--manifest" p-man "--compiler" "./build/alien-compiler" "--cache-dir" (cat d2 "/lc1") "-O2" "--out" (cat d2 "/lx64"))))
+           (cl2 (on-exec (list "./build/alien-link" "--manifest" p-man "--compiler" "./build/alien-compiler" "--cache-dir" (cat d2 "/lc2") "-O2" "--target" "aarch64-linux" "--out" (cat d2 "/la64"))))
+           (cm4 (on-exec (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" p-xao "--args" (cat "(\"" d2 "/m4e\" \"" d2 "/m4d\" t)"))))
+           (c2n (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--file" p-2k "--bin" (cat d2 "/p2kn"))))
+           (c2v (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" p-2k "--bin" (cat d2 "/p2kv"))))
+           (cac (on-exec (list "./build/alien" "-O2" "-g" "--acr" "--no-actor-fastpath" "--no-shake" "--file" p-acr "--bin" (cat d2 "/acrb"))))
+           (ccap (on-exec (list "./build/alien" "-O2" "--opt-notes" "--opt-notes-fn" "q0,q1,q2,q3,cap-caller" "--json" "--file" p-cap "--bin" (cat d2 "/capb")))))
+      (on-assert (and (fx= (nth 0 cx1) 0) (fx= (nth 0 cx2) 0) (fx= (nth 0 cx3) 0) (fx= (nth 0 cx4) 0)) "Round-2 xen_N builds failed")
+      (on-assert (and (fx= (nth 0 cxc1) 0) (fx= (nth 0 cxc2) 0) (fx= (nth 0 cl1) 0) (fx= (nth 0 cl2) 0) (fx= (nth 0 cm4) 0)) "Round-2 XAO/alien-link/m4b-image builds failed")
+      (on-assert (and (fx= (nth 0 c2n) 0) (fx= (nth 0 c2v) 0) (on-cmp (cat d2 "/p2kn") (cat d2 "/p2kv"))) "2050-def AArch64 normal vs --verify-ir parity failed")
+      (on-assert (and (fx= (nth 0 cac) 0) (on-has-all-priv-keeps (read-file (cat d2 "/acrb")) 0 20)) "Forced ACR --no-shake dropped private defs")
+      (on-assert (and (fx= (nth 0 ccap) 0) (on-has-ts (nth 1 ccap) "q0" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 ccap) "q1" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 ccap) "q2" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 ccap) "q3" "active" "]")
+                      (not (on-contains (nth 1 ccap) "\"inline_size_guard_1pct\"")))
+        (cat "3-splice-cap attribution failed: " (nth 1 ccap)))
+      t)))
+
+;; Suite 16 Round-3/4 regressions: --emit-air-l --no-shake retention, Sol 2-capped+1-eligible budget charge & tail-only non-attribution,
+;; Sol M1 reordered cap-caller per-caller splice reservation, --lib -O2 --out-obj zero-spurious-xen_, and live shaken-owner lambda backtrace.
+(def- test-budgeted-priv-inline-r3 ((d16 str)) -> bool (!io !fs !exec !try)
+  (let* ((d3 (cat d16 "/r3")) (p-airl (cat d3 "/airl.aln")) (p-sol (cat d3 "/sol.aln"))
+         (p-sol-ro (cat d3 "/sol_ro.aln")) (p-sol-rt (cat d3 "/sol_rt.aln"))
+         (p-lib (cat d3 "/libxen.aln")) (p-bt (cat d3 "/btlam.aln"))
+         (q-hdr (cat "(def- q0 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (len (str y)))) (b (if (fx> a 5) (fx+ a (len (str x))) (fx- a 1))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 2))))\n"
+                     "(def- q1 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 5) (len (str y)))) (b (if (fx> a 6) (fx+ a (len (str x))) (fx- a 2))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 3))))\n"
+                     "(def- q2 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 7) (len (str y)))) (b (if (fx> a 7) (fx+ a (len (str x))) (fx- a 3))) (c (if (fx> b 0) (fx+ b (len (str b))) (fx- b (len (str a)))))) (fx+ c (fx* b 4))))\n"))
+         (h40-d "(def- h40 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (fx* y 5))) (b (if (fx> a 10) (fx+ a (fx* x 7)) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b (fx* a 2)) (fx- b (fx* y 3)))) (d (if (fx> c 5) (fx+ c (fx* x 2)) (fx- c (fx* y 2)))) (e (if (fx> d 3) (fx+ d (fx* a 5)) (fx- d (fx* b 3))))) (fx+ e (fx* d 3))))\n")
+         (sol-tail (cat "(def free-caller ((x i64) (y i64)) -> i64 (fx+ (fx+ (h23 x y) (h40 x y)) 1))\n"
+                        "(def tail-h23 ((x i64) (y i64)) -> i64 (h23 x y))\n"
+                        "(def tail-h40 ((x i64) (y i64)) -> i64 (h40 x y))\n"
+                        "(def xa-cli-main () -> i64 !io (progn (print (str (fx+ (fx+ (cap-caller 3 4) (free-caller 5 6)) (fx+ (tail-h23 7 8) (tail-h40 9 10))))) 0))\n")))
+    (on-sh (cat "mkdir -p '" d3 "'"))
+    (write-file p-airl
+      (cat "(def- priv-b ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (fx* y 5))) (b (if (fx> a 10) (fx+ a (fx* x 7)) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b (fx* a 2)) (fx- b (fx* y 3))))) (fx+ c (fx* b 3))))\n"
+           "(def caller ((x i64) (y i64)) -> i64 (fx+ (priv-b x y) 1))\n"))
+    (write-file p-sol
+      (cat q-hdr
+           "(def- h23 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (fx* y 5))) (b (if (fx> a 10) (fx+ a (fx* x 7)) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b a) (fx- b y))) (d (fx+ c (fx* x 2)))) (fx+ d (fx* b 3))))\n"
+           h40-d
+           "(def cap-caller ((x i64) (y i64)) -> i64 (fx+ (fx+ (fx+ (q0 x y) (q1 x y)) (q2 x y)) (fx+ (h23 x y) (h23 y x))))\n"
+           sol-tail))
+    (write-file p-sol-ro
+      (cat q-hdr
+           "(def- h23 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (fx* y 5))) (b (if (fx> a 10) (fx+ a (fx* x 7)) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b a) (fx- b y))) (d (fx+ c (fx* x 2)))) (fx+ d (fx* b 3))))\n"
+           h40-d
+           "(def cap-caller ((x i64) (y i64)) -> i64 (fx+ (fx+ (h23 x y) (h23 y x)) (fx+ (fx+ (q0 x y) (q1 x y)) (q2 x y))))\n"
+           sol-tail))
+    (write-file p-sol-rt
+      (cat q-hdr
+           "(def- h23 ((x i64) (y i64)) -> i64 (let* ((a (fx+ (fx* x 3) (len (str y)))) (b (if (fx> a 10) (fx+ a (len (str x))) (fx- a (fxand x 7)))) (c (if (fx> b 0) (fx+ b a) (fx- b y))) (d (fx+ c (fx* x 2)))) (fx+ d (fx* b 3))))\n"
+           h40-d
+           "(def cap-caller ((x i64) (y i64)) -> i64 (fx+ (fx+ (h23 x y) (h23 y x)) (fx+ (fx+ (q0 x y) (q1 x y)) (q2 x y))))\n"
+           sol-tail))
+    (write-file p-lib
+      (cat "(def rec-sum ((n i64) (acc i64) (s str)) -> i64 (if (fx<= n 0) acc (rec-sum (fx- n 1) (fx+ acc (len (cat s (str n)))) s)))\n"
+           "(def entry-fn ((n i64)) -> i64 (fx+ (rec-sum n 0 \"a\") (rec-sum n 7 \"b\")))\n"
+           "(export-c \"c_entry\" entry-fn ((n i32)) -> i32)\n"))
+    (write-file p-bt
+      (cat "(def- shaken-lam-owner ((x i64)) -> i64 (let ((boom (lambda (v) (if (fx> v 0) (error \"lam-boom\") v)))) (boom x)))\n"
+           "(def xa-cli-main () -> i64 (shaken-lam-owner 42))\n"))
+    (let* ((al-ns (on-exec (list "./build/alien" "-O2" "--no-shake" "--emit-air-l" "--file" p-airl)))
+           (al-sk (on-exec (list "./build/alien" "-O2" "--shake" "--emit-air-l" "--file" p-airl)))
+           (cs-f  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "free-caller" "--json" "--file" p-sol "--bin" (cat d3 "/solf"))))
+           (cs-t  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "tail-h40" "--json" "--file" p-sol "--bin" (cat d3 "/solt"))))
+           (cs-c  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "cap-caller" "--json" "--file" p-sol "--bin" (cat d3 "/solc"))))
+           (cs-ro (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "q0,q1,q2,h23,free-caller" "--json" "--file" p-sol-ro "--bin" (cat d3 "/solro"))))
+           (cs-rt (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "q0,q1,q2,h23,free-caller" "--json" "--file" p-sol-rt "--bin" (cat d3 "/solrt"))))
+           (al-rt (on-exec (list "./build/alien" "-O2" "--shake" "--emit-air-l" "--file" p-sol-rt)))
+           (clb   (on-exec (list "./build/alien" "--strict-types" "--strict-c-abi" "--lib" "-O2" "--out-obj" (cat d3 "/libxen.o") "--file" p-lib)))
+           (nmr   (on-exec (list "nm" (cat d3 "/libxen.o"))))
+           (cbt   (on-exec (list "./build/alien" "-O2" "--file" p-bt "--bin" (cat d3 "/btbin"))))
+           (rbt   (on-exec (list (cat d3 "/btbin")))))
+      (on-assert (and (fx= (nth 0 al-ns) 0) (fx= (nth 0 al-sk) 0)
+                      (on-contains (nth 1 al-ns) "(func priv-b ")
+                      (not (on-contains (nth 1 al-sk) "(func priv-b ")))
+        "Round-3 --emit-air-l --no-shake retention check failed")
+      (on-assert (and (fx= (nth 0 cs-f) 0) (fx= (nth 0 cs-t) 0) (fx= (nth 0 cs-c) 0)
+                      (on-contains (nth 1 cs-f) "\"inline_size_guard_1pct\"")
+                      (on-contains (nth 1 cs-f) "\"delta=63/limit=61\"")
+                      (not (on-contains (nth 1 cs-t) "\"inline_size_guard_1pct\""))
+                      (not (on-contains (nth 1 cs-c) "\"inline_size_guard_1pct\"")))
+        (cat "Round-3 Sol budget/attribution check failed: f=" (nth 1 cs-f) " t=" (nth 1 cs-t) " c=" (nth 1 cs-c)))
+      (on-assert (and (fx= (nth 0 cs-ro) 0) (fx= (nth 0 cs-rt) 0) (fx= (nth 0 al-rt) 0)
+                      (on-has-ts (nth 1 cs-ro) "q0" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 cs-ro) "q1" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 cs-ro) "q2" "inlined" "\"cap-caller\"")
+                      (on-contains (nth 1 cs-ro) "\"delta=63/limit=61\"")
+                      (on-has-ts (nth 1 cs-rt) "q0" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 cs-rt) "q1" "inlined" "\"cap-caller\"")
+                      (on-has-ts (nth 1 cs-rt) "q2" "inlined" "\"cap-caller\"")
+                      (on-contains (nth 1 cs-rt) "\"function\":\"h23\"")
+                      (on-contains (nth 1 cs-rt) "\"into\":[\"free-caller\",\"free-caller__fx\"]")
+                      (on-contains (nth 1 cs-rt) "\"delta=63/limit=61\"")
+                      (on-contains (nth 1 al-rt) "(call (sym h23) x y)")
+                      (on-contains (nth 1 al-rt) "(call (sym h23) y x)")
+                      (not (on-contains (nth 1 al-rt) "(func q0 "))
+                      (not (on-contains (nth 1 al-rt) "(func q1 "))
+                      (not (on-contains (nth 1 al-rt) "(func q2 ")))
+        (cat "Round-4 Sol M1 reordered cap-caller reservation failed: ro=" (nth 1 cs-ro) " rt=" (nth 1 cs-rt)))
+      (on-assert (and (fx= (nth 0 clb) 0) (fx= (nth 0 nmr) 0)
+                      (on-contains (nth 1 nmr) "xclo_lam_f1_0")
+                      (not (on-contains (nth 1 nmr) " xen_1\n")))
+        (cat "Round-3 --lib zero-spurious-xen_ check failed: " (nth 1 nmr)))
+      (on-assert (and (fx= (nth 0 cbt) 0) (not (fx= (nth 0 rbt) 0))
+                      (on-contains (cat (nth 1 rbt) (nth 2 rbt)) "at shaken-lam-owner"))
+        (cat "Round-3 live shaken-owner lambda backtrace failed: " (nth 1 rbt) (nth 2 rbt)))
+      t)))
+
+;; 16. Lane P budgeted per-candidate private def- AIR-H inlining: Tier 1 single-caller survival under budget pressure,
+;; greedy Tier 2 admission + skipped-candidate inline_size_guard_1pct across x64/A64/Wasm32, -Os size discipline, and parity.
+(def- test-budgeted-priv-inline ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d16 (cat td "/r16_priv"))
+         (src (cat d16 "/priv_budget.aln"))
+         (js  (cat d16 "/wasi.mjs"))
+         (bx1 (cat d16 "/x1")) (bx2 (cat d16 "/x2")) (bx2n (cat d16 "/x2n"))
+         (bxv (cat d16 "/xv")) (bxs (cat d16 "/xs")) (bxsn (cat d16 "/xsn"))
+         (ba1 (cat d16 "/a1")) (ba2 (cat d16 "/a2")) (bav (cat d16 "/av")) (bas (cat d16 "/as"))
+         (bw1 (cat d16 "/w1.wasm")) (bw2 (cat d16 "/w2.wasm")) (bwc (cat d16 "/wc.wasm")))
+    (on-sh (cat "mkdir -p '" d16 "'"))
+    (write-file src (on-budget-priv-src))
+    (write-file js (on-wasi-js))
+    (let* ((cx1  (on-exec (list "./build/alien" "-O1" "--file" src "--bin" bx1)))
+           (cx2  (on-exec (list "./build/alien" "-O2" "--file" src "--bin" bx2)))
+           (cx2n (on-exec (list "./build/alien" "-O2" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv,bc-11" "--json" "--file" src "--bin" bx2n)))
+           (cxv  (on-exec (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" bxv)))
+           (cxs  (on-exec (list "./build/alien" "-Os" "--file" src "--bin" bxs)))
+           (cxsn (on-exec (list "./build/alien" "-Os" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv" "--json" "--file" src "--bin" bxsn)))
+           (ca1  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O1" "--file" src "--bin" ba1)))
+           (ca2  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv,bc-11" "--json" "--file" src "--bin" ba2)))
+           (cav  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" bav)))
+           (cas  (on-exec (list "./build/alien" "--target" "aarch64-linux" "-Os" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv" "--json" "--file" src "--bin" bas)))
+           (cw1  (on-exec (list "./build/alien" "--target" "wasm32-wasi" "-O1" "--file" src "--out-obj" bw1)))
+           (cw2  (on-exec (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv,bc-11" "--json" "--file" src "--out-obj" bw2)))
+           (cwc  (on-exec (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--opt-notes" "--opt-notes-fn" "single-priv,small-priv" "--json" "--file" src "--out-obj" bwc)))
+           (rx1  (on-exec (list bx1))) (rx2 (on-exec (list bx2)))
+           (rxg  (on-exec (list bx2 "--gc-size" "65536"))) (rxv (on-exec (list bxv))) (rxs (on-exec (list bxs)))
+           (q0 (nth 1 (on-sh "command -v qemu-aarch64 || true")))
+           (n0 (nth 1 (on-sh "command -v node || true")))
+           (qemu (if (fx> (len q0) 1) (sub q0 0 (fx- (len q0) 1)) ""))
+           (node (if (fx> (len n0) 1) (sub n0 0 (fx- (len n0) 1)) "")))
+      (on-assert (and (fx= (nth 0 cx1) 0) (fx= (nth 0 cx2) 0) (fx= (nth 0 cx2n) 0) (fx= (nth 0 cxv) 0)
+                      (fx= (nth 0 cxs) 0) (fx= (nth 0 cxsn) 0) (fx= (nth 0 ca1) 0) (fx= (nth 0 ca2) 0)
+                      (fx= (nth 0 cav) 0) (fx= (nth 0 cas) 0) (fx= (nth 0 cw1) 0) (fx= (nth 0 cw2) 0) (fx= (nth 0 cwc) 0))
+        "Suite 16 cross-target builds failed")
+      (on-assert (and (on-cmp bx2 bx2n) (on-cmp bxs bxsn)) "Suite 16 -O2/-Os 0-byte --opt-notes parity failed")
+      ;; Exact target_status[].into + inline_size_guard_1pct across ALL 3 targets at -O2!
+      (on-assert (and (on-has-ts (nth 1 cx2n) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cx2n) "small-priv" "inlined" "\"hot-loop")
+                      (on-contains (nth 1 cx2n) "\"inline_size_guard_1pct\""))
+        (cat "x64 -O2 exact Tier-1/Tier-2/guard assertions failed: " (nth 1 cx2n)))
+      (on-assert (and (on-has-ts (nth 1 ca2) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 ca2) "small-priv" "inlined" "\"hot-loop")
+                      (on-contains (nth 1 ca2) "\"inline_size_guard_1pct\""))
+        (cat "AArch64 -O2 exact Tier-1/Tier-2/guard assertions failed: " (nth 1 ca2)))
+      (on-assert (and (on-has-ts (nth 1 cw2) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cw2) "small-priv" "inlined" "\"hot-loop")
+                      (on-contains (nth 1 cw2) "\"inline_size_guard_1pct\""))
+        (cat "Wasm32 -O2 exact Tier-1/Tier-2/guard assertions failed: " (nth 1 cw2)))
+      ;; -Os keeps size-reducing Tier-1 single-priv (shaken) while strictly blocking k=2 small-priv and shrinking binary!
+      (on-assert (and (on-has-ts (nth 1 cxsn) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cxsn) "small-priv" "active" "]")
+                      (fx< (len (read-file bxs)) (len (read-file bx2))))
+        (cat "x64 -Os Tier-1/k=2-gate/size check failed: " (nth 1 cxsn)))
+      (on-assert (and (on-has-ts (nth 1 cas) "single-priv" "inlined" "\"sole-caller\"")
+                      (on-has-ts (nth 1 cas) "small-priv" "active" "]"))
+        (cat "AArch64 -Os Tier-1/k=2-gate check failed: " (nth 1 cas)))
+      ;; --wasm-compact strictly gates OFF all budgeted private inlining!
+      (on-assert (and (on-has-ts (nth 1 cwc) "single-priv" "active" "]")
+                      (on-has-ts (nth 1 cwc) "small-priv" "active" "]"))
+        (cat "Wasm32 --wasm-compact leaked private inlining: " (nth 1 cwc)))
+      ;; Runtime -O1 == -O2 == GC64K == --verify-ir == -Os parity (with explicit rc == 0 checks) on x86-64, AArch64, Wasm32!
+      (let ((want (nth 1 rx1)))
+        (on-assert (and (fx= (nth 0 rx1) 0) (fx= (nth 0 rx2) 0) (fx= (nth 0 rxg) 0) (fx= (nth 0 rxv) 0) (fx= (nth 0 rxs) 0)
+                        (fx> (len want) 0) (equal (nth 1 rx2) want) (equal (nth 1 rxg) want)
+                        (equal (nth 1 rxv) want) (equal (nth 1 rxs) want))
+          (cat "x64 runtime parity mismatch: want=" want))
+        (if (fx> (len qemu) 0)
+          (let ((ra1 (on-exec (list qemu ba1))) (ra2 (on-exec (list qemu ba2)))
+                (rag (on-exec (list qemu ba2 "--gc-size" "65536")))
+                (rav (on-exec (list qemu bav))) (ras (on-exec (list qemu bas))))
+            (on-assert (and (fx= (nth 0 ra1) 0) (fx= (nth 0 ra2) 0) (fx= (nth 0 rag) 0) (fx= (nth 0 rav) 0) (fx= (nth 0 ras) 0)
+                            (equal (nth 1 ra1) want) (equal (nth 1 ra2) want) (equal (nth 1 rag) want)
+                            (equal (nth 1 rav) want) (equal (nth 1 ras) want))
+              (cat "AArch64 qemu runtime parity mismatch: want=" want)))
+          nil)
+        (if (fx> (len node) 0)
+          (let ((rw1 (on-exec (list node js bw1))) (rw2 (on-exec (list node js bw2))) (rwc (on-exec (list node js bwc))))
+            (on-assert (and (fx= (nth 0 rw1) 0) (fx= (nth 0 rw2) 0) (fx= (nth 0 rwc) 0)
+                            (equal (nth 1 rw1) want) (equal (nth 1 rw2) want) (equal (nth 1 rwc) want))
+              (cat "Wasm32 node runtime parity mismatch: want=" want)))
+          nil)
+        (test-budgeted-priv-inline-ext d16 src js want qemu node)
+        (test-budgeted-priv-inline-r2 d16)
+        (test-budgeted-priv-inline-r3 d16))
+      (print "[PASS] 17. Lane P budgeted private def- inlining (Tier 1/2/guard x64/A64/Wasm32, -Os size, chain100, A64 keep-frames, >=64/2048-def parity, xen_N, XAO, ACR --no-shake, 3-splice cap, R3 polish)")
+      t)))
+
+;; Run all 17 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -1489,8 +1872,9 @@
                          (test-layer1-pass-matrix td)
                          (test-m4b-obj-o1-loopvec-regressions td)
                          (test-licm-target-aware-matrix td)
+                         (test-budgeted-priv-inline td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 16 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 17 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))

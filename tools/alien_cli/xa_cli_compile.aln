@@ -911,6 +911,8 @@
            (tv-dir (if verify-ir (get opts "verify-ir-tv-dir") nil))
            (fpc (get opts "fp-contract"))
            (otel-f (if (get opts "otel") (list "--otel") nil))
+           (acr-noshk-f (if (and (get opts "acr") (null (get opts "acr-fastpath")) (get opts "no-shake"))
+                          (list "--no-shake") nil))
            (on-raw (get opts "_on-raw"))
            (on-orig (get opts "_on-origins"))
            (on-dbg (get opts "_on-dbg-map"))
@@ -922,7 +924,7 @@
                                   (append (if lse-f (list lse-f) nil)
                                           (append (if dp-f (list dp-f) nil)
                                                   (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
-                                                          (append otel-f on-f)))))))
+                                                          (append otel-f (append acr-noshk-f on-f))))))))
            (tail (if extra (append tail1 (cons "--" extra)) tail1))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
