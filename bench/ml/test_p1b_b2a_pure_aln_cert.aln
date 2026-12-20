@@ -1,0 +1,436 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/test_p1b_b2a_pure_aln_cert.aln -- Dual-Arch (sm_80 A100 + sm_90/sm_90a H100)
+;;; 4-Tool compute-sanitizer Certification, Fail-Closed Validation & Finite-Checked Sampled
+;;; CPU FP64 Oracle Suite for Pure-Alien Tier P1-B Batch 2A (all 4 RecSys core suites):
+;;;   1. recsys_cross:  DCN-v2 Low-Rank (plain + SiLU gate) & Bilinear-FM (BF16 TC + F32)
+;;;   2. recsys_mmoe:   Multi-Task MMoE/PLE Gate + Combine (BF16 + F32, fwd + train)
+;;;   3. recsys_loss:   Multi-Task Masked/Weighted BCE & Focal Loss + Calibration Reduce
+;;;   4. listwise_attn: Short-List Self-Attention & PMA Cross-Attention (BF16 TC + F32, varlen mask)
+;;;
+;;; Coverage:
+;;;   * Finite-checked sampled CPU FP64 numerical oracles on non-constant patterned inputs for
+;;;     Bilinear-FM BF16 TC forward, MMoE BF16 forward, BCE F32 loss+grad, and Listwise Attention
+;;;     BF16 TC forward (whole-tensor float64 parity across all 29 cells is verified live by
+;;;     bench/ml/bench_p1b_b2a_pure_aln_pt.py).
+;;;   * 4-tool compute-sanitizer coverage (memcheck/racecheck/initcheck/synccheck) on all 4 Pure-Alien
+;;;     PTX suites (excluding cuBLASLt-backed DCN-v2/F32-BFM GEMM stages from sanitizer smoke to avoid
+;;;     external CUTLASS racecheck noise; those paths are parity-verified in bench_p1b_b2a_pure_aln_pt.py).
+;;;   * Strict GPU handle leak assertion: active_handles=0 before exit.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_recsys_cross :as rc)
+(import ml.cuda_recsys_mmoe :as mm)
+(import ml.cuda_recsys_loss :as rl)
+(import ml.cuda_listwise_attn :as la)
+
+(def- must ((r (pair sym any)) (who str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CERT FAIL [" who "]: " (str (cdr r))))))
+
+(def- expect-err ((r (pair sym any)) (who str)) -> i64 !io
+  (if (eq (car r) 'err) 0 (error (cat "CERT FAIL [" who "]: expected err, got ok"))))
+
+(def- finite-f64? ((x f64)) -> bool
+  (and (f64= x x) (f64< x 1.0e38) (f64> x -1.0e38)))
+
+(def- oracle-ok? ((rel f64) (tol f64)) -> bool
+  (and (finite-f64? rel) (or (f64< rel tol) (f64= rel tol))))
+
+;; Direct O(1) amortized PTX load via alien-ml-rt's content-hashed kernel table (no quadratic KERNEL_LIST scan).
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (rt/rt-kernel-load-ptx sess nm ptx bx))
+
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> i64 (!io !net !try)
+  (if (null hs) 0 (progn (must (rt/rt-free sess (car hs)) "free") (free-all! sess (cdr hs)))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Deterministic non-constant BF16-exact patterned value in [-0.375, +0.375] (steps of 1/32).
+(def- pat-val ((seed i64) (idx i64)) -> f64
+  (let ((k (fxmod (fx+ (fx* idx 37) (fx* seed 101)) 25)))
+    (f64* (f64 (fx- k 12)) 0.03125)))
+
+(def- fill-pat-rec ((v !f32-vec) (seed i64) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v (fill-pat-rec (f32-vec-set v i (pat-val seed i)) seed (fx+ i 1) n)))
+
+(def- upload-pat! ((sess rt/RtSession) (dt sym) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (let* ((fv (let (((v !f32-vec) (f32-vec-make n 0.0))) (fill-pat-rec v seed 0 n)))
+         (hf (must (rt/rt-upload-f32 sess fv) "up-pat")))
+    (if (eq dt 'f32) hf
+      (let ((hc (must (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast") "cast")))
+        (must (rt/rt-free sess hf) "f-pat")
+        hc))))
+
+(def- download-as-f32! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32)
+    (must (rt/rt-download-f32 sess h) "dl-f32")
+    (let* ((hf (must (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-f32") "cast-f32"))
+           (fv (must (rt/rt-download-f32 sess hf) "dl-f32")))
+      (must (rt/rt-free sess hf) "f-dl")
+      fv)))
+
+;; ---- 1. Bilinear-FM BF16 TC CPU FP64 oracle ----
+(def- bfm-dot ((b i64) (r i64) (dd i64) (rr i64) (k i64) (s1 f64) (s2 f64)) -> f64
+  (if (fx>= k dd) (f64* 0.5 (f64- (f64* s1 s1) s2))
+    (let* ((xv (pat-val 1 (fx+ (fx* b dd) k)))
+           (vv (pat-val 2 (fx+ (fx* k rr) r))))
+      (bfm-dot b r dd rr (fx+ k 1) (f64+ s1 (f64* xv vv)) (f64+ s2 (f64* (f64* xv xv) (f64* vv vv)))))))
+
+(def- bfm-oracle-rec ((got f32-vec) (bb i64) (dd i64) (rr i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((b (fxmod (fx* i 17) bb)) (r (fxmod (fx* i 13) rr))
+           (ref (bfm-dot b r dd rr 0 0.0 0.0))
+           (g (f32-vec-ref got (fx+ (fx* b rr) r)))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (bfm-oracle-rec got bb dd rr (fx+ i 1) (f64+ e2 (f64* d d)) (f64+ r2 (f64* ref ref)))))))
+
+;; CPU FP64 oracles for DCN-v2 cross fwd (silu) and colsum_s2 db reduction.
+(def- silu-f64 ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+(def- dcn-fwd-oracle-rec ((got f32-vec) (bb i64) (dd i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((b (fxmod (fx* i 11) bb)) (c (fxmod (fx* i 19) dd)) (idx (fx+ (fx* b dd) c))
+           (x0 (pat-val 21 idx)) (zv (pat-val 22 idx)) (bv (pat-val 23 c))
+           (xv (pat-val 24 idx)) (gv (pat-val 25 idx))
+           (ref (f64+ xv (f64* (silu-f64 gv) (f64* x0 (f64+ zv bv)))))
+           (g (f32-vec-ref got idx)) (diff (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (dcn-fwd-oracle-rec got bb dd (fx+ i 1) (f64+ e2 (f64* diff diff)) (f64+ r2 (f64* ref ref)))))))
+
+(def- dcn-db-col-sum ((b i64) (bb i64) (c i64) (dd i64) (acc f64)) -> f64
+  (if (fx>= b bb) acc
+    (let* ((idx (fx+ (fx* b dd) c))
+           (dy (pat-val 26 idx)) (x0 (pat-val 21 idx)) (gv (pat-val 25 idx))
+           (dz (f64* (f64* dy (silu-f64 gv)) x0)))
+      (dcn-db-col-sum (fx+ b 1) bb c dd (f64+ acc dz)))))
+
+(def- dcn-db-oracle-rec ((got f32-vec) (bb i64) (dd i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((c (fxmod (fx* i 3) dd))
+           (ref (dcn-db-col-sum 0 bb c dd 0.0))
+           (g (f32-vec-ref got c)) (diff (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (dcn-db-oracle-rec got bb dd (fx+ i 1) (f64+ e2 (f64* diff diff)) (f64+ r2 (f64* ref ref)))))))
+
+(def- cert-cross! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((bb 128) (dd 128) (rr 64)
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (hx (upload-pat! sess 'bf16 (fx* bb dd) 1))
+         (hv (upload-pat! sess 'bf16 (fx* dd rr) 2))
+         (hdy (upload-pat! sess 'bf16 (fx* bb rr) 3))
+         (ks (rc/rc-bfm-train-input-keys))
+         (hp (must (rc/rc-bfm-train-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg (param-refs ks 0 (map)) 3) "bfm-tr"))
+         (outs (must (rt/rt-plan-run sess (rc/rchandle-pid hp) (list hx hv hdy) nil) "bfm-run")))
+    (must (rt/rt-sync sess) "bfm-sy")
+    (let* ((got (download-as-f32! sess 'bf16 (car outs)))
+           (rel (bfm-oracle-rec got bb dd rr 0 0.0 0.0)))
+      (if (not (oracle-ok? rel 0.02))
+        (error (cat "CERT FAIL: bfm_tc oracle rel_l2=" (str rel)))
+        (print (cat "  [oracle] recsys_cross bfm_bf16_tc rel_l2=" (str rel) " (arch=" arch ")"))))
+    ;; Directly launch Pure-Alien DCN-v2 cross fwd, cross bwd, and colsum_s2 PTX kernels under 4-tool compute-sanitizer
+    (let* ((db-b 64) (db-d 128) (n-dcn (fx* db-b db-d)) (sp 2)
+           (kf (must (load-ptx! sess (rc/rc-cross-fwd-name 'bf16 'silu) (rc/rc-cross-fwd-ptx-for arch 'bf16 'silu) 256) "rc-cf"))
+           (kb (must (load-ptx! sess (rc/rc-cross-bwd-name 'bf16 'silu) (rc/rc-cross-bwd-ptx-for arch 'bf16 'silu) 256) "rc-cb"))
+           (ks2 (must (load-ptx! sess (rc/rc-colsum-s2-name 'bf16) (rc/rc-colsum-s2-ptx-for arch 'bf16) 256) "rc-cs2"))
+           (dx0-in (upload-pat! sess 'bf16 n-dcn 21))
+           (dz-in (upload-pat! sess 'bf16 n-dcn 22))
+           (db-in (upload-pat! sess 'bf16 db-d 23))
+           (dx-in (upload-pat! sess 'bf16 n-dcn 24))
+           (dg-in (upload-pat! sess 'bf16 n-dcn 25))
+           (ddy-in (upload-pat! sess 'bf16 n-dcn 26))
+           (dout (must (rt/rt-fill sess 'bf16 n-dcn 0.0) "dcn-out"))
+           (ddz (must (rt/rt-fill sess 'bf16 n-dcn 0.0) "dcn-dz"))
+           (ddx0 (must (rt/rt-fill sess 'bf16 n-dcn 0.0) "dcn-dx0"))
+           (ddg (must (rt/rt-fill sess 'bf16 n-dcn 0.0) "dcn-dg"))
+           (ddbp (must (rt/rt-fill sess 'f32 (fx* sp db-d) 0.0) "dcn-dbp"))
+           (ddb (must (rt/rt-fill sess 'bf16 db-d 0.0) "dcn-db")))
+      (must (rt/rt-kernel-launch sess kf (rc/rc-cross-fwd-grid db-b db-d) (list 256 1 1) nil
+              (list (list 'ro 'bf16 dx0-in) (list 'ro 'bf16 dz-in) (list 'ro 'bf16 db-in)
+                    (list 'ro 'bf16 dx-in) (list 'ro 'bf16 dg-in) (list 'mut 'bf16 dout)
+                    (list 'scalar 'u32 db-b) (list 'scalar 'u32 db-d))) "dcn-fwd-launch")
+      (must (rt/rt-kernel-launch sess kb (list 1 sp 1) (list 256 1 1) nil
+              (list (list 'ro 'bf16 ddy-in) (list 'ro 'bf16 dx0-in) (list 'ro 'bf16 dz-in)
+                    (list 'ro 'bf16 db-in) (list 'ro 'bf16 dg-in) (list 'mut 'bf16 ddz)
+                    (list 'mut 'bf16 ddx0) (list 'mut 'bf16 ddg) (list 'mut 'f32 ddbp)
+                    (list 'scalar 'u32 db-b) (list 'scalar 'u32 db-d)
+                    (list 'scalar 'u32 sp) (list 'scalar 'u32 0))) "dcn-bwd-launch")
+      (must (rt/rt-kernel-launch sess ks2 (rc/rc-colsum-s2-grid db-d) (list 256 1 1) nil
+              (list (list 'ro 'f32 ddbp) (list 'mut 'bf16 ddb)
+                    (list 'scalar 'u32 sp) (list 'scalar 'u32 db-d))) "dcn-cs2-launch")
+      (must (rt/rt-sync sess) "dcn-sy")
+      (let* ((got-f (download-as-f32! sess 'bf16 dout))
+             (rel-f (dcn-fwd-oracle-rec got-f db-b db-d 0 0.0 0.0))
+             (got-db (download-as-f32! sess 'bf16 ddb))
+             (rel-db (dcn-db-oracle-rec got-db db-b db-d 0 0.0 0.0)))
+        (if (or (not (oracle-ok? rel-f 0.015)) (not (oracle-ok? rel-db 0.02)))
+          (error (cat "CERT FAIL: dcn oracle rel_f=" (str rel-f) " rel_db=" (str rel-db)))
+          (print (cat "  [oracle] recsys_cross dcn_bf16_silu fwd rel_l2=" (str rel-f) " db rel_l2=" (str rel-db) " (arch=" arch ")"))))
+      (free-all! sess (list dx0-in dz-in db-in dx-in dg-in ddy-in dout ddz ddx0 ddg ddbp ddb)))
+    (free-all! sess (append (list hx hv hdy) outs))
+    (must (rc/rc-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "bfm-fp"))
+  (print "PASS [1/4]: recsys_cross (BFM BF16 TC + DCN-v2 fwd/bwd/colsum_s2 launched + CPU FP64 oracles)")
+  0)
+
+;; ---- 2. MMoE BF16 CPU FP64 oracle ----
+(def- mmoe-exp-sum ((b i64) (t-i i64) (tt i64) (ee i64) (e i64) (mx f64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let ((g (pat-val 5 (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e))))
+      (mmoe-exp-sum b t-i tt ee (fx+ e 1) mx (f64+ acc (mp/exp (f64- g mx)))))))
+
+(def- mmoe-max-g ((b i64) (t-i i64) (tt i64) (ee i64) (e i64) (mx f64)) -> f64
+  (if (fx>= e ee) mx
+    (let ((g (pat-val 5 (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e))))
+      (mmoe-max-g b t-i tt ee (fx+ e 1) (if (f64> g mx) g mx)))))
+
+(def- mmoe-dot ((b i64) (t-i i64) (h-i i64) (tt i64) (ee i64) (hh i64) (e i64) (mx f64) (den f64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let* ((g (pat-val 5 (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e)))
+           (w (f64/ (mp/exp (f64- g mx)) den))
+           (ex (pat-val 4 (fx+ (fx* (fx+ (fx* b ee) e) hh) h-i))))
+      (mmoe-dot b t-i h-i tt ee hh (fx+ e 1) mx den (f64+ acc (f64* w ex))))))
+
+(def- mmoe-oracle-rec ((got f32-vec) (bb i64) (tt i64) (ee i64) (hh i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((b (fxmod (fx* i 11) bb)) (t-i (fxmod i tt)) (h-i (fxmod (fx* i 23) hh))
+           (mx (mmoe-max-g b t-i tt ee 0 -1.0e30))
+           (den (mmoe-exp-sum b t-i tt ee 0 mx 0.0))
+           (ref (mmoe-dot b t-i h-i tt ee hh 0 mx den 0.0))
+           (g (f32-vec-ref got (fx+ (fx* (fx+ (fx* b tt) t-i) hh) h-i)))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (mmoe-oracle-rec got bb tt ee hh (fx+ i 1) (f64+ e2 (f64* d d)) (f64+ r2 (f64* ref ref)))))))
+
+(def- cert-mmoe! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (expect-err (mm/rmmoe-fwd-plan-compile-for! "sm_70"
+                (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                (mm/make-rmmoecfg 'bf16 64 4 6 64) (map) 2) "mmoe-bad-arch")
+  (let* ((bb 64) (tt 7) (ee 6) (hh 128)
+         (cfg (mm/make-rmmoecfg 'bf16 bb tt ee hh))
+         (hex (upload-pat! sess 'bf16 (fx* (fx* bb ee) hh) 4))
+         (hg (upload-pat! sess 'bf16 (fx* (fx* bb tt) ee) 5))
+         (hdo (upload-pat! sess 'bf16 (fx* (fx* bb tt) hh) 6))
+         (ks (mm/rmmoe-train-input-keys))
+         (hp (must (mm/rmmoe-train-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg (param-refs ks 0 (map)) 3) "mmoe-tr"))
+         (outs (must (rt/rt-plan-run sess (mm/rmmoehandle-pid hp) (list hex hg hdo) nil) "mmoe-run")))
+    (must (rt/rt-sync sess) "mmoe-sy")
+    (let* ((got (download-as-f32! sess 'bf16 (car outs)))
+           (rel (mmoe-oracle-rec got bb tt ee hh 0 0.0 0.0)))
+      (if (not (oracle-ok? rel 0.015))
+        (error (cat "CERT FAIL: mmoe oracle rel_l2=" (str rel)))
+        (print (cat "  [oracle] recsys_mmoe bf16 rel_l2=" (str rel) " (arch=" arch ")"))))
+    (free-all! sess (append (list hex hg hdo) outs))
+    (must (mm/rmmoe-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "mmoe-fp"))
+  (print "PASS [2/4]: recsys_mmoe (BF16 fwd+bwd + CPU FP64 oracle)")
+  0)
+
+;; ---- 3. Multi-Task BCE & Focal Loss CPU FP64 oracle ----
+(def- bce-grad-oracle-rec ((got f32-vec) (bb i64) (tt i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((idx (fxmod (fx* i 131) (fx* bb tt)))
+           (z (pat-val 7 idx))
+           (y (if (f64> (pat-val 8 idx) 0.0) 1.0 0.0))
+           (p (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 z)))))
+           (ref (f64- p y))
+           (g (f32-vec-ref got idx))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (bce-grad-oracle-rec got bb tt (fx+ i 1) (f64+ e2 (f64* d d)) (f64+ r2 (f64* ref ref)))))))
+
+(def- fill-lbl-rec ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-lbl-rec (f32-vec-set v i (if (f64> (pat-val 8 i) 0.0) 1.0 0.0)) (fx+ i 1) n)))
+
+(def- focal-grad-oracle-rec ((got f32-vec) (bb i64) (tt i64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((idx (fxmod (fx* i 131) (fx* bb tt)))
+           (z (pat-val 7 idx))
+           (y (if (f64> (pat-val 8 idx) 0.0) 1.0 0.0))
+           (p (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 z)))))
+           (pt (if (f64> y 0.5) p (f64- 1.0 p)))
+           (omt (f64- 1.0 pt))
+           (sgn (if (f64> y 0.5) 1.0 -1.0))
+           (bce (if (f64> z 0.0)
+                  (f64+ (f64- z (f64* z y)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 z)))))
+                  (f64+ (f64- 0.0 (f64* z y)) (mp/log (f64+ 1.0 (mp/exp z))))))
+           (ref (f64* sgn (f64- (f64* (f64* -2.0 omt) (f64* (f64* p (f64- 1.0 p)) bce))
+                                (f64* (f64* omt omt) (f64- 1.0 pt)))))
+           (g (f32-vec-ref got idx))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (focal-grad-oracle-rec got bb tt (fx+ i 1) (f64+ e2 (f64* d d)) (f64+ r2 (f64* ref ref)))))))
+
+(def- cert-loss! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((bb 256) (tt 8) (n (fx* bb tt))
+         (cfg-b (rl/make-rllosscfg 'f32 bb tt 0 (rl/rl-f32-bits-one)))
+         (cfg-f (rl/make-rllosscfg 'bf16 bb tt (rl/rl-f32-bits-two) (rl/rl-f32-bits-one)))
+         (hz (upload-pat! sess 'f32 n 7))
+         (hy (must (rt/rt-upload-f32 sess (let (((v !f32-vec) (f32-vec-make n 0.0))) (fill-lbl-rec v 0 n))) "hy"))
+         (hrw (must (rt/rt-fill sess 'f32 bb 1.0) "rw"))
+         (htw (must (rt/rt-fill sess 'f32 tt 1.0) "tw"))
+         (hb (must (rl/rl-bce-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg-b (param-refs (rl/rl-input-keys) 0 (map)) 4) "rl-b"))
+         (ob (must (rt/rt-plan-run sess (rl/rlhandle-pid hb) (list hz hy hrw htw) nil) "rl-brun"))
+         (hzb (upload-pat! sess 'bf16 n 7))
+         (hyb (must (rt/rt-rpc-i64 sess (cat "CAST bf16 " (str hy)) "hyb-cast") "hyb-cast"))
+         (hf (must (rl/rl-focal-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg-f (param-refs (rl/rl-input-keys) 0 (map)) 4) "rl-f"))
+         (of (must (rt/rt-plan-run sess (rl/rlhandle-pid hf) (list hzb hyb hrw htw) nil) "rl-frun")))
+    (must (rt/rt-sync sess) "rl-sy")
+    (let* ((got-b (must (rt/rt-download-f32 sess (car ob)) "dl-bce"))
+           (rel-b (bce-grad-oracle-rec got-b bb tt 0 0.0 0.0))
+           (got-f (download-as-f32! sess 'bf16 (car of)))
+           (rel-f (focal-grad-oracle-rec got-f bb tt 0 0.0 0.0)))
+      (if (or (not (oracle-ok? rel-b 1.0e-4)) (not (oracle-ok? rel-f 0.015)))
+        (error (cat "CERT FAIL: recsys_loss oracle bce=" (str rel-b) " focal=" (str rel-f)))
+        (print (cat "  [oracle] recsys_loss bce_f32 rel_l2=" (str rel-b) " focal_bf16 rel_l2=" (str rel-f) " (arch=" arch ")"))))
+    (free-all! sess (append (list hz hy hrw htw hzb hyb) (append ob of)))
+    (must (rl/rl-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hb) "rl-fb")
+    (must (rl/rl-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hf) "rl-ff"))
+  (print "PASS [3/4]: recsys_loss (BCE F32 + Focal BF16 + CPU FP64 oracles)")
+  0)
+
+;; ---- 4. Listwise Attention BF16 TC CPU FP64 oracle ----
+(def- la-dot ((s1 i64) (o1 i64) (s2 i64) (o2 i64) (k i64) (d i64) (acc f64)) -> f64
+  (if (fx>= k d) acc
+    (la-dot s1 o1 s2 o2 (fx+ k 1) d (f64+ acc (f64* (pat-val s1 (fx+ o1 k)) (pat-val s2 (fx+ o2 k)))))))
+
+(def- la-max-k ((bh i64) (q i64) (lq i64) (lk i64) (d i64) (sc f64) (k i64) (mx f64)) -> f64
+  (if (fx>= k lk) mx
+    (let ((s (f64* (la-dot 9 (fx* (fx+ (fx* bh lq) q) d) 10 (fx* (fx+ (fx* bh lk) k) d) 0 d 0.0) sc)))
+      (la-max-k bh q lq lk d sc (fx+ k 1) (if (f64> s mx) s mx)))))
+
+(def- la-acc-k ((bh i64) (q i64) (col i64) (lq i64) (lk i64) (d i64) (sc f64) (mx f64)
+                (k i64) (num f64) (den f64)) -> f64
+  (if (fx>= k lk) (f64/ num den)
+    (let* ((s (f64* (la-dot 9 (fx* (fx+ (fx* bh lq) q) d) 10 (fx* (fx+ (fx* bh lk) k) d) 0 d 0.0) sc))
+           (w (mp/exp (f64- s mx)))
+           (vv (pat-val 11 (fx+ (fx* (fx+ (fx* bh lk) k) d) col))))
+      (la-acc-k bh q col lq lk d sc mx (fx+ k 1) (f64+ num (f64* w vv)) (f64+ den w)))))
+
+(def- la-oracle-rec ((got f32-vec) (bhn i64) (lq i64) (lk i64) (d i64) (sc f64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((bh (fxmod i bhn)) (q (fxmod (fx* i 7) lq)) (col (fxmod (fx* i 19) d))
+           (mx (la-max-k bh q lq lk d sc 0 -1.0e30))
+           (ref (la-acc-k bh q col lq lk d sc mx 0 0.0 0.0))
+           (g (f32-vec-ref got (fx+ (fx* (fx+ (fx* bh lq) q) d) col)))
+           (diff (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (la-oracle-rec got bhn lq lk d sc (fx+ i 1) (f64+ e2 (f64* diff diff)) (f64+ r2 (f64* ref ref)))))))
+
+;; Variable-length masked PMA CPU FP64 oracle (valid keys per batch item bi = 16 + (bi*11 % 49)).
+(def- pma-valid-k ((bi i64) (lk i64)) -> i64
+  (fx+ (fx/ lk 4) (fxmod (fx* bi 11) (fx+ (fx/ (fx* lk 3) 4) 1))))
+
+(def- fill-pma-mask-rec ((v !f32-vec) (b i64) (lk i64) (bi i64) (ki i64)) -> f32-vec
+  (cond
+    ((fx>= bi b) v)
+    ((fx>= ki lk) (fill-pma-mask-rec v b lk (fx+ bi 1) 0))
+    (t (fill-pma-mask-rec (f32-vec-set v (fx+ (fx* bi lk) ki)
+                            (if (fx< ki (pma-valid-k bi lk)) 1.0 0.0)) b lk bi (fx+ ki 1)))))
+
+(def- la-max-k-m ((bh i64) (q i64) (lq i64) (lk i64) (vk i64) (d i64) (sc f64) (k i64) (mx f64)) -> f64
+  (if (fx>= k vk) mx
+    (let ((s (f64* (la-dot 9 (fx* (fx+ (fx* bh lq) q) d) 10 (fx* (fx+ (fx* bh lk) k) d) 0 d 0.0) sc)))
+      (la-max-k-m bh q lq lk vk d sc (fx+ k 1) (if (f64> s mx) s mx)))))
+
+(def- la-acc-k-m ((bh i64) (q i64) (col i64) (lq i64) (lk i64) (vk i64) (d i64) (sc f64) (mx f64)
+                  (k i64) (num f64) (den f64)) -> f64
+  (if (fx>= k vk) (f64/ num den)
+    (let* ((s (f64* (la-dot 9 (fx* (fx+ (fx* bh lq) q) d) 10 (fx* (fx+ (fx* bh lk) k) d) 0 d 0.0) sc))
+           (w (mp/exp (f64- s mx)))
+           (vv (pat-val 11 (fx+ (fx* (fx+ (fx* bh lk) k) d) col))))
+      (la-acc-k-m bh q col lq lk vk d sc mx (fx+ k 1) (f64+ num (f64* w vv)) (f64+ den w)))))
+
+(def- la-masked-oracle-rec ((got f32-vec) (h i64) (bhn i64) (lq i64) (lk i64) (d i64) (sc f64) (i i64) (e2 f64) (r2 f64)) -> f64
+  (if (fx>= i 32) (f64sqrt (f64/ e2 (if (f64> r2 1.0e-12) r2 1.0e-12)))
+    (let* ((bh (fxmod i bhn)) (bi (fx/ bh h)) (vk (pma-valid-k bi lk))
+           (q (fxmod (fx* i 7) lq)) (col (fxmod (fx* i 19) d))
+           (mx (la-max-k-m bh q lq lk vk d sc 0 -1.0e30))
+           (ref (la-acc-k-m bh q col lq lk vk d sc mx 0 0.0 0.0))
+           (g (f32-vec-ref got (fx+ (fx* (fx+ (fx* bh lq) q) d) col)))
+           (diff (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (la-masked-oracle-rec got h bhn lq lk d sc (fx+ i 1) (f64+ e2 (f64* diff diff)) (f64+ r2 (f64* ref ref)))))))
+
+(def- cert-la! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((b 8) (h 2) (lq 20) (lk 20) (d 64) (nq (fx* (fx* b h) (fx* lq d)))
+         (cfg (la/lw-attn-cfg 'bf16 'f32 'bhld b h lq lk d))
+         (hq (upload-pat! sess 'bf16 nq 9)) (hk (upload-pat! sess 'bf16 nq 10))
+         (hv (upload-pat! sess 'bf16 nq 11)) (hm (must (rt/rt-fill sess 'f32 (fx* b lk) 1.0) "la-m"))
+         (hdo (upload-pat! sess 'bf16 nq 12))
+         (ks (la/lw-attn-train-input-keys cfg))
+         (hp (must (la/lw-attn-train-plan-compile-for!
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     arch cfg (param-refs ks 0 (map)) 5) "la-tr"))
+         (outs (must (rt/rt-plan-run sess (la/listwiseattnhandle-pid hp) (list hq hk hv hm hdo) nil) "la-run")))
+    (must (rt/rt-sync sess) "la-sy")
+    (let* ((got (download-as-f32! sess 'bf16 (car outs)))
+           (rel (la-oracle-rec got (fx* b h) lq lk d 0.125 0 0.0 0.0)))
+      (if (not (oracle-ok? rel 0.015))
+        (error (cat "CERT FAIL: listwise_attn self oracle rel_l2=" (str rel)))
+        (print (cat "  [oracle] listwise_attn self_bf16_d64 rel_l2=" (str rel) " (arch=" arch ")"))))
+    (free-all! sess (append (list hq hk hv hm hdo) outs))
+    (must (la/lw-attn-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "la-fp"))
+  ;; Also sanitizer-exercise variable-length masked PMA Cross-Attention BF16 TC D=128 train (our zero-spill dKV path!)
+  (let* ((b 4) (h 2) (lq 16) (lk 64) (d 128)
+         (nq (fx* (fx* b h) (fx* lq d))) (nkv (fx* (fx* b h) (fx* lk d)))
+         (cfg (la/lw-attn-cfg 'bf16 'f32 'bhld b h lq lk d))
+         (hq (upload-pat! sess 'bf16 nq 9)) (hk (upload-pat! sess 'bf16 nkv 10))
+         (hv (upload-pat! sess 'bf16 nkv 11))
+         (hm (must (rt/rt-upload-f32 sess (let (((v !f32-vec) (f32-vec-make (fx* b lk) 0.0))) (fill-pma-mask-rec v b lk 0 0))) "pma-m"))
+         (hdo (upload-pat! sess 'bf16 nq 12))
+         (ks (la/lw-attn-train-input-keys cfg))
+         (hp (must (la/lw-attn-train-plan-compile-for!
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     arch cfg (param-refs ks 0 (map)) 5) "pma-tr"))
+         (outs (must (rt/rt-plan-run sess (la/listwiseattnhandle-pid hp) (list hq hk hv hm hdo) nil) "pma-run")))
+    (must (rt/rt-sync sess) "pma-sy")
+    (let* ((got (download-as-f32! sess 'bf16 (car outs)))
+           (rel (la-masked-oracle-rec got h (fx* b h) lq lk d (f64/ 1.0 (f64sqrt 128.0)) 0 0.0 0.0)))
+      (if (not (oracle-ok? rel 0.015))
+        (error (cat "CERT FAIL: listwise_attn pma_d128 oracle rel_l2=" (str rel)))
+        (print (cat "  [oracle] listwise_attn pma_bf16_d128_masked rel_l2=" (str rel) " (arch=" arch ")"))))
+    (free-all! sess (append (list hq hk hv hm hdo) outs))
+    (must (la/lw-attn-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "pma-fp"))
+  (print "PASS [4/4]: listwise_attn (Self D=64 + Masked PMA D=128 BF16 TC train + CPU FP64 oracles)")
+  0)
+
+;; Entrypoint: runs 4-suite Batch 2A certification, finite-checked CPU FP64 oracles, and handle-leak check.
+(def xa-cli-main () -> i64 (!io !fs !net !exec !try)
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (must (rt/rt-start-device bin "cuda" 0) "start"))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (info (must (rt/rt-info sess) "info"))
+         (sm (map-get-or info "sm_arch" ""))
+         (_chk (if (equal sm "") (error "CERT FAIL: missing sm_arch") 0))
+         (arch (if (or (equal sm "sm_90") (equal sm "sm_90a") (equal sm "sm_100") (equal sm "sm_120")) "sm_90" "sm_80")))
+    (print (cat "=== Pure-Alien P1-B Batch 2A Certification (" sm ", arch=" arch ") ==="))
+    (cert-cross! sess arch)
+    (cert-mmoe! sess arch)
+    (cert-loss! sess arch)
+    (cert-la! sess arch)
+    (let ((ah (must (rt/rt-raw-rpc sess "V1 99999 INFO") "info-end")))
+      (if (null (s/contains ah "active_handles=0"))
+        (error (cat "CERT FAIL: leaked GPU handles: " ah))
+        0))
+    (rt/rt-stop sess)
+    (print (cat "ALL PURE-ALIEN P1-B BATCH 2A CERTIFICATION TESTS PASSED (" sm ")!"))
+    0))

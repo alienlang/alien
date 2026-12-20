@@ -735,11 +735,7 @@
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (lw-tc-bwd-dkv-name dt mm d) "(" (string-join (decl-params ps) ", ") ")")
-                (cond
-                  ((and (equal arch "sm_90") (fx= d 32)) ".maxnreg 104\n.maxntid 64, 1, 1")
-                  ((and (equal arch "sm_90") (fx= d 96)) ".maxnreg 192\n.maxntid 64, 1, 1")
-                  ((fx= d 128) ".maxnreg 240\n.maxntid 64, 1, 1")
-                  (t ".maxntid 64, 1, 1"))
+                ".maxntid 64, 1, 1"
                 "{"
                 "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
                 "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
@@ -755,16 +751,14 @@
             (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
                        "add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd33|add.u64 %rd25, %rd5, %rd33"))
             (if hm (list "add.u64 %rd28, %rd6, %rd34") nil)
-            (u/ls (cat "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|"
-                       "setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|"
-                       "and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0|add.u32 %r31, %r7, %r26|"
-                       "add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|setp.lt.u32 %p10, %r31, %r13|"
-                       "setp.lt.u32 %p11, %r32, %r13"))))
+            (u/ls "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0")
+            (if (or (fx= d 64) (fx= d 128)) nil
+              (u/ls "add.u32 %r31, %r7, %r26|add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|setp.lt.u32 %p10, %r31, %r13|setp.lt.u32 %p11, %r32, %r13"))))
           ;; Stage sK (0), sV (tsz), sValid (val-off) ONCE.
           (tc-stage-tile "kk" d "%rd21" "%r7" "%r13" mm 0 val-off "%p21")
           (tc-stage-tile "kv" d "%rd22" "%r7" "%r13" mm tsz -1 "%p22")
           (list (ins "bar.sync 0"))
-          ;; Load key validity predicates %p12/%p13 from sValid.
+          ;; Load key validity predicates %p12/%p13 from sValid (consumed inside L_kvq and epilogue).
           (list (cat "  add.u32 %r50, %r26, %r4;\n  shl.b32 %r50, %r50, 2;\n  add.u32 %r50, %r8, %r50;\n  add.u32 %r50, %r50, " (str val-off) ";\n  ld.shared.u32 %r51, [%r50];\n  setp.ne.u32 %p12, %r51, 0;\n  ld.shared.u32 %r52, [%r50+32];\n  setp.ne.u32 %p13, %r52, 0;"))
           (zero-f32-regs "dk" no)
           (zero-f32-regs "dv" no)
@@ -785,7 +779,11 @@
           (tc-pack-c->a dt "s")
           (tc-pv-accum dt d (fx* 2 tsz) "dk")
           (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_kvq") "L_kvq_done:")
-          ;; Reload dk/dv base pointers in epilogue so they don't occupy registers inside the loop.
+          ;; Reload dk/dv base pointers (and for d=64/128 epilogue row indices, plus %r7 for d=64) after loop for 0 spills across sm_80..sm_120 under both ptxas 12.8 and 13.0.
+          (if (fx= d 64) (list "  mov.u32 %r7, %ctaid.z;\n  shl.b32 %r7, %r7, 5;") nil)
+          (if (or (fx= d 64) (fx= d 128))
+            (list "  add.u32 %r31, %r7, %r26;\n  add.u32 %r31, %r31, %r4;\n  add.u32 %r32, %r31, 8;\n  setp.lt.u32 %p10, %r31, %r13;\n  setp.lt.u32 %p11, %r32, %r13;")
+            nil)
           (list "  ld.param.u64 %rd26, [p_dk];\n  cvta.to.global.u64 %rd26, %rd26;\n  add.u64 %rd26, %rd26, %rd32;\n  and.b64 %rd42, %rd26, 3;\n  setp.eq.u64 %p25, %rd42, 0;\n  ld.param.u64 %rd27, [p_dv];\n  cvta.to.global.u64 %rd27, %rd27;\n  add.u64 %rd27, %rd27, %rd32;\n  and.b64 %rd42, %rd27, 3;\n  setp.eq.u64 %p26, %rd42, 0;")
           (tc-mask-frag "dk" no "%p12" "%p13" t)
           (tc-mask-frag "dv" no "%p12" "%p13" t)
