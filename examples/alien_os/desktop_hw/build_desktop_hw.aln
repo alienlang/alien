@@ -325,7 +325,7 @@
       (res/Ok obj-path)
       (res/Err (cat "compile failed for " src-path ": " (s/trim (cat (at r 1) (at r 2))))))))
 
-;; Compile desktop_hw_vmm (4 modules) and freestanding desktop_hw_guest.elf (4 C modules + entry.S + Alien leaves).
+;; Compile desktop_hw_vmm (Pure Alien .aln + thin KVM/device C shims) and freestanding desktop_hw_guest.elf.
 (def- build-bare-metal-targets ((out-dir str)) -> i64 (!fs-ro !fs !io !exec)
   (cond
     ((not (sh/which "cc"))
@@ -334,6 +334,7 @@
      (progn (print "[SKIP] build_desktop_hw: ld not found") 77))
     (t
      (let* ((src-dir "examples/alien_os/desktop_hw")
+            (vmm-aln-o (cat out-dir "/desktop_hw_vmm_aln.o"))
             (vmm-out (cat out-dir "/desktop_hw_vmm"))
             (ent-o (cat out-dir "/desktop_hw_entry.o"))
             (g1-o (cat out-dir "/desktop_hw_guest.o"))
@@ -341,15 +342,24 @@
             (g3-o (cat out-dir "/desktop_hw_guest_virtio.o"))
             (g4-o (cat out-dir "/desktop_hw_guest_scens.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
-            (r-vmm (sh/exec-timeout 60 nil
-                     (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
-                           (cat src-dir "/desktop_hw_vmm.c")
-                           (cat src-dir "/desktop_hw_vmm_tpm.c")
-                           (cat src-dir "/desktop_hw_vmm_virtio.c")
-                           (cat src-dir "/desktop_hw_vmm_blk.c")
-                           (cat src-dir "/desktop_hw_vmm_interactive.c")
-                           "-o" vmm-out)
-                     "")))
+            (r-vmm-aln (sh/exec-timeout 60 nil
+                         (list "./build/alien" "-O2" "--strict-types" "--lib-dir" src-dir
+                               "--out-obj" vmm-aln-o
+                               "--file" (cat src-dir "/desktop_hw_vmm_main.aln"))
+                         ""))
+            (r-vmm (if (fx= (at r-vmm-aln 0) 0)
+                     (sh/exec-timeout 60 nil
+                       (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
+                             vmm-aln-o
+                             (cat src-dir "/desktop_hw_vmm.c")
+                             (cat src-dir "/desktop_hw_vmm_tpm.c")
+                             (cat src-dir "/desktop_hw_vmm_virtio.c")
+                             (cat src-dir "/desktop_hw_vmm_blk.c")
+                             (cat src-dir "/desktop_hw_vmm_interactive_shim.c")
+                             "-lm" "-o" vmm-out)
+                       "")
+                     r-vmm-aln)))
+       (sh/exec-timeout 10 nil (list "rm" "-f" "--" vmm-aln-o) "")
        (if (not (fx= (at r-vmm 0) 0))
          (progn
            (print-err (cat "FAIL [build_desktop_hw]: VMM compile failed rc=" (str (at r-vmm 0))

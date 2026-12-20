@@ -1,0 +1,592 @@
+;;; Shared C-ABI bindings, layout constants, raw FFI memory accessors, wire frame
+;;; builders, and per-implementation buffer lifecycle for leaf_security_test.aln.
+
+(module leaf_security_abi
+  (export call-leaf trap-probe mem-diff? map-aos-wrapper
+          state-new state-free state-fail state-checks state-traps
+          state-inc-checks state-inc-traps state-fail!
+          rnd-get rnd-set rnd
+          bufs-new bufs-free bufs-diff bufs-rec
+          b-net b-mmio b-lapic b-mbox b-st b-pt b-objs b-caps b-frame
+          p8 p16 p32 p64 g8 g16 g32 g64 g64-s obj-ep obj-state
+          net-setup put-used w-be16 w-rd16 w-sum w-fold w-udp-csum
+          w-udp-frame w-arp-frame w-rpc
+          i64-min i64-max u64-max
+          net-len net-q net-buf net-frame-max net-rx-max vnet-hdr-sz g-net
+          net-rxd net-rxa net-rxu net-txd net-txa net-txu net-rxb net-txb
+          h-base h-rxlast h-rxav h-txav h-mac h-ip
+          c-tx c-echo c-txfull c-kick c-nokick
+          net-pt net-caps net-objs
+          vm-magic vm-version vm-device-id vm-dev-feat vm-qnum-max vm-qnotify vm-status vm-qdesc
+          st-len max-cpus st-dom st-cpu st-stop
+          d-state d-aff d-cpu d-runs d-migr d-fvec
+          p-cur p-last p-ticks p-idle ds-runnable ds-running ds-faulted
+          ctx-bytes mbox-len mb-seq mb-apic mb-others
+          wf-ip-opt rpc-stop
+          lid-pte-encode lid-obj-init lid-obj-revoke-all lid-cap-mint lid-cap-check
+          lid-cap-revoke-slot lid-net-poll lid-csum-add lid-csum-fold lid-vnet-init
+          lid-vnet-reset lid-sched-tick lid-sched-fault lid-lapic-eoi lid-lapic-timer
+          lid-ipi-send lid-tlb-map lid-tlb-unmap lid-tlb-shoot lid-tlb-wait lid-tlb-ack)
+
+  (extern-c c-map-aos "lsec_map_aos"
+    ((elf c-str) (base-off u64) (offs c-ptr) (n i32)) -> i32)
+  (extern-c c-call "lsec_call"
+    ((impl i32) (lid i32) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-trap "lsec_trap_probe"
+    ((impl i32) (lid i32) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i32)
+  (extern-c c-memcmp "lsec_memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Signed/unsigned 64-bit boundary constants.
+  (def i64-min () -> int -9223372036854775808)
+  ;; Maximum signed 64-bit integer.
+  (def i64-max () -> int 9223372036854775807)
+  ;; Maximum unsigned 64-bit integer.
+  (def u64-max () -> int 18446744073709551615)
+
+  ;; Leaf dispatch IDs matching leaf_security_shim.c.
+  (def lid-pte-encode () -> i64 0)
+  ;; Leaf ID for obj_init.
+  (def lid-obj-init () -> i64 1)
+  ;; Leaf ID for obj_revoke_all.
+  (def lid-obj-revoke-all () -> i64 2)
+  ;; Leaf ID for cap_mint.
+  (def lid-cap-mint () -> i64 3)
+  ;; Leaf ID for cap_check.
+  (def lid-cap-check () -> i64 4)
+  ;; Leaf ID for cap_revoke_slot.
+  (def lid-cap-revoke-slot () -> i64 5)
+  ;; Leaf ID for net_poll.
+  (def lid-net-poll () -> i64 6)
+  ;; Leaf ID for csum_add.
+  (def lid-csum-add () -> i64 7)
+  ;; Leaf ID for csum_fold.
+  (def lid-csum-fold () -> i64 8)
+  ;; Leaf ID for vnet_init.
+  (def lid-vnet-init () -> i64 9)
+  ;; Leaf ID for vnet_reset.
+  (def lid-vnet-reset () -> i64 10)
+  ;; Leaf ID for sched_tick.
+  (def lid-sched-tick () -> i64 11)
+  ;; Leaf ID for sched_fault.
+  (def lid-sched-fault () -> i64 12)
+  ;; Leaf ID for lapic_eoi.
+  (def lid-lapic-eoi () -> i64 13)
+  ;; Leaf ID for lapic_timer.
+  (def lid-lapic-timer () -> i64 14)
+  ;; Leaf ID for ipi_send.
+  (def lid-ipi-send () -> i64 15)
+  ;; Leaf ID for tlb_map.
+  (def lid-tlb-map () -> i64 16)
+  ;; Leaf ID for tlb_unmap.
+  (def lid-tlb-unmap () -> i64 17)
+  ;; Leaf ID for tlb_shoot.
+  (def lid-tlb-shoot () -> i64 18)
+  ;; Leaf ID for tlb_wait.
+  (def lid-tlb-wait () -> i64 19)
+  ;; Leaf ID for tlb_ack.
+  (def lid-tlb-ack () -> i64 20)
+
+  ;; SMP + VirtIO-Net layout constants mirroring smp_net.h.
+  (def g-net () -> i64 25165824)
+  ;; Net region byte length (0x43000).
+  (def net-len () -> i64 274432)
+  ;; Virtqueue ring descriptor count.
+  (def net-q () -> i64 64)
+  ;; Per-packet buffer stride.
+  (def net-buf () -> i64 2048)
+  ;; Maximum Ethernet frame length.
+  (def net-frame-max () -> i64 1514)
+  ;; VirtIO net header length.
+  (def vnet-hdr-sz () -> i64 12)
+  ;; Maximum RX length including virtio-net header.
+  (def net-rx-max () -> i64 1526)
+  ;; RX descriptor ring offset (0x1000).
+  (def net-rxd () -> i64 4096)
+  ;; RX available ring offset (0x1400).
+  (def net-rxa () -> i64 5120)
+  ;; RX used ring offset (0x1800).
+  (def net-rxu () -> i64 6144)
+  ;; TX descriptor ring offset (0x2000).
+  (def net-txd () -> i64 8192)
+  ;; TX available ring offset (0x2400).
+  (def net-txa () -> i64 9216)
+  ;; TX used ring offset (0x2800).
+  (def net-txu () -> i64 10240)
+  ;; RX buffer base offset (0x3000).
+  (def net-rxb () -> i64 12288)
+  ;; TX buffer base offset (0x23000).
+  (def net-txb () -> i64 143360)
+  ;; Net header field offsets.
+  (def h-base () -> i64 0)
+  ;; RX used cursor offset.
+  (def h-rxlast () -> i64 8)
+  ;; RX available cursor offset.
+  (def h-rxav () -> i64 16)
+  ;; TX available cursor offset.
+  (def h-txav () -> i64 24)
+  ;; Guest MAC address offset.
+  (def h-mac () -> i64 40)
+  ;; Guest IPv4 address offset.
+  (def h-ip () -> i64 48)
+  ;; Counter offsets in net control page.
+  (def c-tx () -> i64 136)
+  ;; UDP echo counter offset.
+  (def c-echo () -> i64 152)
+  ;; TX-ring-full drop counter offset.
+  (def c-txfull () -> i64 208)
+  ;; Doorbell kick counter offset.
+  (def c-kick () -> i64 216)
+  ;; Suppressed doorbell counter offset.
+  (def c-nokick () -> i64 224)
+  ;; Port table offset.
+  (def net-pt () -> i64 256)
+  ;; Capability table offset.
+  (def net-caps () -> i64 512)
+  ;; Object table offset.
+  (def net-objs () -> i64 768)
+
+  ;; VirtIO-MMIO register offsets.
+  (def vm-magic () -> i64 0)
+  ;; Version register offset.
+  (def vm-version () -> i64 4)
+  ;; DeviceID register offset.
+  (def vm-device-id () -> i64 8)
+  ;; DeviceFeatures register offset.
+  (def vm-dev-feat () -> i64 16)
+  ;; QueueNumMax register offset.
+  (def vm-qnum-max () -> i64 52)
+  ;; QueueNotify register offset.
+  (def vm-qnotify () -> i64 80)
+  ;; Status register offset.
+  (def vm-status () -> i64 112)
+  ;; QueueDescLow register offset.
+  (def vm-qdesc () -> i64 128)
+
+  ;; Scheduler table and trap-frame constants.
+  (def st-len () -> i64 8192)
+  ;; Maximum vCPU count.
+  (def max-cpus () -> i64 4)
+  ;; Domain entry offset in scheduler table.
+  (def st-dom ((d i64)) -> i64 (fx* d 256))
+  ;; Per-CPU entry offset in scheduler table.
+  (def st-cpu ((c i64)) -> i64 (fx+ 4096 (fx* c 256)))
+  ;; Stop flag offset in scheduler table.
+  (def st-stop () -> i64 6144)
+  ;; Domain state offset.
+  (def d-state () -> i64 0)
+  ;; Domain affinity mask offset.
+  (def d-aff () -> i64 4)
+  ;; Domain last-CPU offset.
+  (def d-cpu () -> i64 8)
+  ;; Domain runs counter offset.
+  (def d-runs () -> i64 16)
+  ;; Domain migration counter offset.
+  (def d-migr () -> i64 32)
+  ;; Domain fault vector offset.
+  (def d-fvec () -> i64 48)
+  ;; Per-CPU current domain offset.
+  (def p-cur () -> i64 0)
+  ;; Per-CPU last domain cursor offset.
+  (def p-last () -> i64 8)
+  ;; Per-CPU ticks counter offset.
+  (def p-ticks () -> i64 16)
+  ;; Per-CPU idle ticks counter offset.
+  (def p-idle () -> i64 32)
+  ;; Runnable domain state enum.
+  (def ds-runnable () -> i64 1)
+  ;; Running domain state enum.
+  (def ds-running () -> i64 2)
+  ;; Faulted domain state enum.
+  (def ds-faulted () -> i64 3)
+  ;; Trap frame byte size.
+  (def ctx-bytes () -> i64 176)
+  ;; Shootdown mailbox length.
+  (def mbox-len () -> i64 512)
+  ;; Shootdown sequence offset.
+  (def mb-seq () -> i64 0)
+  ;; Shootdown APIC ID table offset.
+  (def mb-apic () -> i64 16)
+  ;; Shootdown all-others mask offset.
+  (def mb-others () -> i64 24)
+  ;; Wire-frame IP option flag.
+  (def wf-ip-opt () -> i64 8)
+  ;; RPC stop opcode.
+  (def rpc-stop () -> i64 32767)
+
+  ;; Dispatch one leaf call across impl 0 (Alien-S) or 1 (C twin).
+  (def call-leaf ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
+    (c-call impl lid (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5)))
+
+  ;; Fork and verify that one leaf call traps on ud2 (SIGILL) inside impl's own code range.
+  (def trap-probe ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> i64 !ffi
+    (c-trap impl lid (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5)))
+
+  ;; Return true when n bytes at a and b differ.
+  (def mem-diff? ((a int) (b int) (n i64)) -> bool !ffi
+    (not (fx= (c-memcmp a b n) 0)))
+
+  ;; Narrow a fixnum-safe int to i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+
+  ;; Little-endian foreign memory stores and loads.
+  (def p8 ((m int) (o i64) (v i64)) -> bool !ffi (ffi-write-u8 m o (fxand v 255)) t)
+  ;; Store little-endian u16 at m + o.
+  (def p16 ((m int) (o i64) (v i64)) -> bool !ffi (ffi-write-u16 m o (fxand v 65535)) t)
+  ;; Store little-endian u32 at m + o.
+  (def p32 ((m int) (o i64) (v int)) -> bool !ffi
+    (let ((u (u64 v)))
+      (ffi-write-u16 m o (as-fx (u64-and u 65535)))
+      (ffi-write-u16 m (fx+ o 2) (as-fx (u64-and (u64-shr u 16) 65535)))
+      t))
+  ;; Store little-endian 64-bit bit pattern at m + o.
+  (def p64 ((m int) (o i64) (v int)) -> bool !ffi (ffi-write-u64 m o (u64 v)) t)
+  ;; Load unsigned byte at m + o.
+  (def g8 ((m int) (o i64)) -> i64 !ffi (ffi-read-u8 m o))
+  ;; Load little-endian u16 at m + o.
+  (def g16 ((m int) (o i64)) -> i64 !ffi (ffi-read-u16 m o))
+  ;; Load little-endian u32 at m + o.
+  (def g32 ((m int) (o i64)) -> i64 !ffi
+    (fxor (ffi-read-u16 m o) (fxshl (ffi-read-u16 m (fx+ o 2)) 16)))
+  ;; Load unsigned 64-bit integer at m + o.
+  (def g64 ((m int) (o i64)) -> int !ffi (ffi-read-u64 m o))
+  ;; Load signed 64-bit integer at m + o.
+  (def g64-s ((m int) (o i64)) -> int !ffi (ffi-read-i64 m o))
+  ;; Read S1 object epoch for object id.
+  (def obj-ep ((b (vec int)) (id i64)) -> int !ffi (g64-s (b-objs b) (fx* id 16)))
+  ;; Read S1 object state for object id.
+  (def obj-state ((b (vec int)) (id i64)) -> i64 !ffi (g16 (b-objs b) (fx+ (fx* id 16) 14)))
+
+  ;; Allocate mutable 48-byte test state buffer: [0]=fail [8]=checks [16]=traps [24]=ip_id [32]=rng.
+  (def state-new () -> int !ffi (ffi-alloc-buf 48))
+  ;; Free mutable test state buffer.
+  (def state-free ((st int)) -> bool !ffi (ffi-free-buf st 48) t)
+  ;; Read failure counter.
+  (def state-fail ((st int)) -> i64 !ffi (as-fx (ffi-read-i64 st 0)))
+  ;; Read check counter.
+  (def state-checks ((st int)) -> i64 !ffi (as-fx (ffi-read-i64 st 8)))
+  ;; Read trap counter.
+  (def state-traps ((st int)) -> i64 !ffi (as-fx (ffi-read-i64 st 16)))
+  ;; Increment check counter by 1.
+  (def state-inc-checks ((st int)) -> bool !ffi
+    (ffi-write-i64 st 8 (fx+ (as-fx (ffi-read-i64 st 8)) 1)) t)
+  ;; Increment trap counter by 1.
+  (def state-inc-traps ((st int)) -> bool !ffi
+    (ffi-write-i64 st 16 (fx+ (as-fx (ffi-read-i64 st 16)) 1)) t)
+  ;; Record a formatted security failure to stderr and bump the failure counter.
+  (def state-fail! ((st int) (grp str) (impl i64) (what str)) -> bool (!io !ffi)
+    (let ((iname (if (fx= impl 0) "aos" "c")))
+      (print-err (cat "LEAF-SECURITY FAIL: group=" grp " impl=" iname ": " what))
+      (ffi-write-i64 st 0 (fx+ (as-fx (ffi-read-i64 st 0)) 1))
+      t))
+  ;; Read current xorshift64 RNG seed.
+  (def rnd-get ((st int)) -> int !ffi (ffi-read-u64 st 32))
+  ;; Set xorshift64 RNG seed.
+  (def rnd-set ((st int) (v int)) -> bool !ffi (ffi-write-u64 st 32 (u64 v)) t)
+  ;; Advance xorshift64 RNG identically to leaf_security_test.c rnd().
+  (def rnd ((st int)) -> int !ffi
+    (let* ((x (ffi-read-u64 st 32))
+           (x (u64-xor x (u64-shl x 13)))
+           (x (u64-xor x (u64-shr x 7)))
+           (x (u64-xor x (u64-shl x 17))))
+      (ffi-write-u64 st 32 x)
+      x))
+
+  ;; Per-implementation buffer set accessors.
+  (def b-net ((b (vec int))) -> int (at b 0))
+  ;; VirtIO-MMIO register page pointer.
+  (def b-mmio ((b (vec int))) -> int (at b 1))
+  ;; LAPIC register page pointer.
+  (def b-lapic ((b (vec int))) -> int (at b 2))
+  ;; Shootdown mailbox page pointer.
+  (def b-mbox ((b (vec int))) -> int (at b 3))
+  ;; Scheduler table pointer.
+  (def b-st ((b (vec int))) -> int (at b 4))
+  ;; Page table page pointer.
+  (def b-pt ((b (vec int))) -> int (at b 5))
+  ;; S1 ObjectTable pointer (128 B).
+  (def b-objs ((b (vec int))) -> int (at b 6))
+  ;; S1 CapSlot table pointer (256 B).
+  (def b-caps ((b (vec int))) -> int (at b 7))
+  ;; Trap frame pointer (176 B).
+  (def b-frame ((b (vec int))) -> int (at b 8))
+  ;; Leaf result trace buffer pointer (512 * 8 B).
+  (def- b-trace ((b (vec int))) -> int (at b 9))
+  ;; Leaf result trace count cell pointer (8 B).
+  (def- b-nt ((b (vec int))) -> int (at b 10))
+
+  ;; Allocate one fresh zeroed Bufs tuple with page-aligned regions and 4 KiB net slack.
+  (def bufs-new () -> (vec int) !ffi
+    (vec (ffi-alloc-buf (fx+ (net-len) 4096))
+         (ffi-alloc-buf 4096)
+         (ffi-alloc-buf 4096)
+         (ffi-alloc-buf 4096)
+         (ffi-alloc-buf (st-len))
+         (ffi-alloc-buf 4096)
+         (ffi-alloc-buf 128)
+         (ffi-alloc-buf 256)
+         (ffi-alloc-buf (ctx-bytes))
+         (ffi-alloc-buf 4096)
+         (ffi-alloc-buf 16)))
+
+  ;; Release all raw buffers in a Bufs tuple.
+  (def bufs-free ((b (vec int))) -> bool !ffi
+    (ffi-free-buf (b-net b) (fx+ (net-len) 4096))
+    (ffi-free-buf (b-mmio b) 4096)
+    (ffi-free-buf (b-lapic b) 4096)
+    (ffi-free-buf (b-mbox b) 4096)
+    (ffi-free-buf (b-st b) (st-len))
+    (ffi-free-buf (b-pt b) 4096)
+    (ffi-free-buf (b-objs b) 128)
+    (ffi-free-buf (b-caps b) 256)
+    (ffi-free-buf (b-frame b) (ctx-bytes))
+    (ffi-free-buf (b-trace b) 4096)
+    (ffi-free-buf (b-nt b) 16)
+    t)
+
+  ;; Record one leaf return value in the per-implementation trace and return it.
+  (def bufs-rec ((b (vec int)) (v int)) -> int !ffi
+    (let ((nt (as-fx (ffi-read-i64 (b-nt b) 0))))
+      (if (fx< nt 512)
+        (progn
+          (ffi-write-u64 (b-trace b) (fx* nt 8) (u64 v))
+          (ffi-write-i64 (b-nt b) 0 (fx+ nt 1)))
+        nil)
+      v))
+
+  ;; Return the first differing region name between two Bufs, or "" when byte-identical.
+  (def bufs-diff ((a (vec int)) (c (vec int))) -> str !ffi
+    (cond
+      ((mem-diff? (b-net a) (b-net c) (net-len)) "net region")
+      ((mem-diff? (b-mmio a) (b-mmio c) 4096) "virtio-mmio registers")
+      ((mem-diff? (b-lapic a) (b-lapic c) 4096) "LAPIC registers")
+      ((mem-diff? (b-mbox a) (b-mbox c) 4096) "shootdown mailbox")
+      ((mem-diff? (b-st a) (b-st c) (st-len)) "scheduler table")
+      ((mem-diff? (b-pt a) (b-pt c) 4096) "page table")
+      ((mem-diff? (b-objs a) (b-objs c) 128) "ObjectTable")
+      ((mem-diff? (b-caps a) (b-caps c) 256) "CapSlot table")
+      ((mem-diff? (b-frame a) (b-frame c) (ctx-bytes)) "trap frame")
+      ((or (not (fx= (as-fx (ffi-read-i64 (b-nt a) 0)) (as-fx (ffi-read-i64 (b-nt c) 0))))
+           (mem-diff? (b-trace a) (b-trace c) 4096)) "leaf results")
+      (t "")))
+
+  ;; Parse unsigned decimal integer starting at idx in s, or -1 if no digits.
+  (def- scan-u64 ((s str) (idx i64) (acc int) (any bool)) -> int
+    (if (fx>= idx (len s))
+      (if any acc -1)
+      (let ((c (byte s idx)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (scan-u64 s (fx+ idx 1) (+ (* acc 10) (fx- c 48)) t))
+          (any acc)
+          (t -1)))))
+
+  ;; Return the ordered list of 21 leaf symbol names matching wrapper layout and C shim IDs.
+  (def- leaf-names () -> (list str)
+    (list "pte_encode" "obj_init" "obj_revoke_all" "cap_mint" "cap_check" "cap_revoke_slot"
+          "net_poll" "csum_add" "csum_fold" "vnet_init" "vnet_reset" "sched_tick"
+          "sched_fault" "lapic_eoi" "lapic_timer" "ipi_send" "tlb_map" "tlb_unmap"
+          "tlb_shoot" "tlb_wait" "tlb_ack"))
+
+  ;; Fill 21 wrapper symbol offsets into offs-buf; returns t iff all 21 symbols resolved.
+  (def- parse-sym-offs ((wrap str) (names (list str)) (i i64) (offs int)) -> bool (!io !ffi)
+    (if (null names) t
+      (let* ((nm (car names))
+             (pat (cat ".set " nm ", smp_net_leaves+"))
+             (pos (string-find wrap pat 0)))
+        (if (fx< pos 0)
+          (progn (print-err (cat "LEAF-SECURITY FAIL: " nm " missing from the wrapper")) nil)
+          (let ((off (scan-u64 wrap (fx+ pos (len pat)) 0 nil)))
+            (if (< off 0)
+              (progn (print-err (cat "LEAF-SECURITY FAIL: bad offset for " nm)) nil)
+              (progn (ffi-write-u64 offs (fx* i 8) off)
+                     (parse-sym-offs wrap (cdr names) (fx+ i 1) offs))))))))
+
+  ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable through the C boundary shim.
+  (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi)
+    (let* ((wrap (read-file wrap-path))
+           (inc (string-find wrap ".incbin \"" 0))
+           (comma (if (fx< inc 0) -1 (string-find wrap "\"," inc)))
+           (base-off (if (fx< comma 0) -1 (scan-u64 wrap (fx+ comma 2) 0 nil))))
+      (if (< base-off 0) nil
+        (let* ((offs (ffi-alloc-buf 168))
+               (ok (and (parse-sym-offs wrap (leaf-names) 0 offs)
+                        (fx= (c-map-aos elf base-off offs 21) 0))))
+          (ffi-free-buf offs 168)
+          ok))))
+
+  ;; Initialize guest-private net region rings and service capabilities identically to net_setup().
+  (def- net-setup-rings ((n int) (base i64) (i i64)) -> bool !ffi
+    (if (fx>= i (net-q)) t
+      (progn
+        (p64 n (fx+ (net-rxd) (fx* 16 i)) (fx+ base (fx+ (net-rxb) (fx* i (net-buf)))))
+        (p32 n (fx+ (net-rxd) (fx+ (fx* 16 i) 8)) (net-buf))
+        (p16 n (fx+ (net-rxd) (fx+ (fx* 16 i) 12)) 2)
+        (p64 n (fx+ (net-txd) (fx* 16 i)) (fx+ base (fx+ (net-txb) (fx* i (net-buf)))))
+        (p16 n (fx+ (net-rxa) (fx+ 4 (fx* 2 i))) i)
+        (net-setup-rings n base (fx+ i 1)))))
+
+  ;; Mint the 3 default service capabilities (ports 7, 80, 9000) in the net control page.
+  (def- net-setup-svcs ((st int) (grp str) (impl i64) (n int) (i i64)) -> bool (!io !ffi)
+    (if (fx>= i 3) t
+      (let* ((port (cond ((fx= i 0) 7) ((fx= i 1) 80) (t 9000)))
+             (objs (ffi-ptr-add n (net-objs)))
+             (caps (ffi-ptr-add n (net-caps)))
+             (slot-arg (u64-or (u64 i) (u64-shl (u64 i) 32))))
+        (p16 n (fx+ (net-pt) (fx* 16 i)) port)
+        (p16 n (fx+ (net-pt) (fx+ (fx* 16 i) 2)) i)
+        (p32 n (fx+ (net-pt) (fx+ (fx* 16 i) 4)) (fx+ i 1))
+        (if (or (not (= (call-leaf impl (lid-obj-init) objs 128 i (fx+ i 1) 3 0) 0))
+                (not (= (call-leaf impl (lid-cap-mint) caps 256 objs 128 slot-arg 3) 0)))
+          (state-fail! st grp impl "service capability setup")
+          nil)
+        (net-setup-svcs st grp impl n (fx+ i 1)))))
+
+  ;; Reset net and mmio buffers and initialize post-vnet_init driver state.
+  (def net-setup ((st int) (grp str) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((n (b-net b)))
+      (ffi-memset n 0 (net-len))
+      (ffi-memset (b-mmio b) 0 4096)
+      (p64 n (h-base) (g-net))
+      (p8 n (h-ip) 10) (p8 n (fx+ (h-ip) 1) 0) (p8 n (fx+ (h-ip) 2) 2) (p8 n (fx+ (h-ip) 3) 15)
+      (p8 n (h-mac) 82) (p8 n (fx+ (h-mac) 1) 84) (p8 n (fx+ (h-mac) 2) 0)
+      (p8 n (fx+ (h-mac) 3) 18) (p8 n (fx+ (h-mac) 4) 52) (p8 n (fx+ (h-mac) 5) 86)
+      (net-setup-rings n (g-net) 0)
+      (p64 n (h-rxav) (net-q))
+      (p32 n (net-rxa) (fxor 1 (fxshl (net-q) 16)))
+      (p32 n (net-txa) 1)
+      (p16 n (net-rxu) 1)
+      (p16 n (net-txu) 1)
+      (net-setup-svcs st grp impl n 0)))
+
+  ;; Copy one frame into RX buffer id and publish its descriptor at used-ring position pos.
+  (def put-used ((n int) (pos i64) (id int) (f int) (fl i64) (ulen int)) -> bool !ffi
+    (if (and (>= id 0) (< id (net-q)))
+      (let ((buf (ffi-ptr-add n (fx+ (net-rxb) (fx* (as-fx id) (net-buf))))))
+        (ffi-memset buf 0 (vnet-hdr-sz))
+        (p8 buf 10 1)
+        (if (fx> fl 0) (ffi-memcpy (ffi-ptr-add buf (vnet-hdr-sz)) f fl) nil))
+      nil)
+    (let ((slot (fxand pos (fx- (net-q) 1))))
+      (p32 n (fx+ (net-rxu) (fx+ 4 (fx* 8 slot))) id)
+      (p32 n (fx+ (net-rxu) (fx+ 8 (fx* 8 slot))) ulen)))
+
+  ;; Store big-endian u16 at p + off.
+  (def w-be16 ((p int) (off i64) (v i64)) -> bool !ffi
+    (p8 p off (fxand (fxshr v 8) 255))
+    (p8 p (fx+ off 1) (fxand v 255)))
+
+  ;; Load big-endian u16 at p + off.
+  (def w-rd16 ((p int) (off i64)) -> i64 !ffi
+    (fxor (fxshl (g8 p off) 8) (g8 p (fx+ off 1))))
+
+  ;; Independent big-endian RFC 1071 ones-complement byte sum over p[0..n).
+  (def- w-sum-loop ((p int) (i i64) (n i64) (s i64)) -> i64 !ffi
+    (cond
+      ((fx< (fx+ i 1) n)
+       (w-sum-loop p (fx+ i 2) n (fx+ s (fxor (fxshl (g8 p i) 8) (g8 p (fx+ i 1))))))
+      ((fx= (fxand n 1) 1) (fx+ s (fxshl (g8 p (fx- n 1)) 8)))
+      (t s)))
+
+  ;; Compute RFC 1071 partial sum starting from initial accumulator s.
+  (def w-sum ((p int) (n i64) (s i64)) -> i64 !ffi (w-sum-loop p 0 n s))
+
+  ;; Fold 32-bit RFC 1071 accumulator down to 16 bits.
+  (def w-fold ((s i64)) -> i64
+    (if (fx= (fxshr s 16) 0) s (w-fold (fx+ (fxand s 65535) (fxshr s 16)))))
+
+  ;; Compute UDP/IPv4 ones-complement checksum with 0 -> 0xffff mapping.
+  (def w-udp-csum ((ip int) (udp int) (ulen i64)) -> i64 !ffi
+    (let* ((s (fx+ (fx+ (w-sum (ffi-ptr-add ip 12) 8 0) 17) ulen))
+           (c (fxand (fxxor (w-fold (w-sum udp ulen s)) 65535) 65535)))
+      (if (fx= c 0) 65535 c)))
+
+  ;; Write the 6-byte host MAC at dst + off.
+  (def- put-host-mac ((dst int) (off i64)) -> bool !ffi
+    (p8 dst off 2) (p8 dst (fx+ off 1) 0) (p8 dst (fx+ off 2) 0)
+    (p8 dst (fx+ off 3) 0) (p8 dst (fx+ off 4) 0) (p8 dst (fx+ off 5) 2))
+
+  ;; Write the 6-byte guest MAC at dst + off.
+  (def- put-guest-mac ((dst int) (off i64)) -> bool !ffi
+    (p8 dst off 82) (p8 dst (fx+ off 1) 84) (p8 dst (fx+ off 2) 0)
+    (p8 dst (fx+ off 3) 18) (p8 dst (fx+ off 4) 52) (p8 dst (fx+ off 5) 86))
+
+  ;; Write host IP (10.0.2.2) or guest IP (10.0.2.15) at dst + off.
+  (def- put-ip4 ((dst int) (off i64) (is-guest bool)) -> bool !ffi
+    (p8 dst off 10) (p8 dst (fx+ off 1) 0) (p8 dst (fx+ off 2) 2)
+    (p8 dst (fx+ off 3) (if is-guest 15 2)))
+
+  ;; Build a UDP/IPv4 Ethernet frame from host to guest matching wire_frames.h w_udp_frame().
+  (def w-udp-frame ((st int) (f int) (sport i64) (dport i64) (pl int) (n i64) (flags i64)) -> i64 !ffi
+    (let* ((ihl (if (not (fx= (fxand flags 8) 0)) 24 20))
+           (ip (ffi-ptr-add f 14))
+           (udp (ffi-ptr-add ip ihl))
+           (ipid (fxand (fx+ (as-fx (ffi-read-i64 st 24)) 1) 65535))
+           (tot (fx+ ihl (fx+ 8 (fx+ n (if (not (fx= (fxand flags 128) 0)) 64 0))))))
+      (ffi-write-i64 st 24 ipid)
+      (if (not (fx= (fxand flags 32) 0)) (ffi-memset f 255 6) (put-guest-mac f 0))
+      (if (not (fx= (fxand flags 64) 0)) (p8 f 5 (fxxor (g8 f 5) 1)) nil)
+      (put-host-mac f 6)
+      (w-be16 f 12 2048)
+      (ffi-memset ip 0 ihl)
+      (p8 ip 0 (fxor 64 (fxshr ihl 2)))
+      (w-be16 ip 2 tot)
+      (w-be16 ip 4 ipid)
+      (w-be16 ip 6 (if (not (fx= (fxand flags 16) 0)) 8192 16384))
+      (p8 ip 8 64)
+      (p8 ip 9 17)
+      (put-ip4 ip 12 nil)
+      (put-ip4 ip 16 t)
+      (if (not (fx= (fxand flags 8) 0)) (ffi-memset (ffi-ptr-add ip 20) 1 4) nil)
+      (w-be16 ip 10 (fxand (fxxor (w-fold (w-sum ip ihl 0)) 65535) 65535))
+      (if (not (fx= (fxand flags 1) 0)) (p8 ip 10 (fxxor (g8 ip 10) 64)) nil)
+      (w-be16 udp 0 sport)
+      (w-be16 udp 2 dport)
+      (w-be16 udp 4 (fx+ 8 n))
+      (w-be16 udp 6 0)
+      (if (fx> n 0) (ffi-memcpy (ffi-ptr-add udp 8) pl n) nil)
+      (if (fx= (fxand flags 4) 0) (w-be16 udp 6 (w-udp-csum ip udp (fx+ 8 n))) nil)
+      (if (not (fx= (fxand flags 2) 0)) (p8 udp 6 (fxxor (g8 udp 6) 16)) nil)
+      (fx+ 14 (fx+ ihl (fx+ 8 n)))))
+
+  ;; Build a 42-byte Ethernet ARP request targeting guest (target-guest=t) or host (nil).
+  (def w-arp-frame ((f int) (target-guest bool)) -> i64 !ffi
+    (ffi-memset f 255 6)
+    (put-host-mac f 6)
+    (w-be16 f 12 2054)
+    (w-be16 f 14 1)
+    (w-be16 f 16 2048)
+    (p8 f 18 6)
+    (p8 f 19 4)
+    (w-be16 f 20 1)
+    (put-host-mac f 22)
+    (put-ip4 f 28 nil)
+    (ffi-memset (ffi-ptr-add f 32) 0 6)
+    (put-ip4 f 38 target-guest)
+    42)
+
+  ;; Write big-endian 64-bit value at b + off.
+  (def- w-be64 ((b int) (off i64) (v int)) -> bool !ffi
+    (let ((u (u64 v)))
+      (p8 b off (as-fx (u64-and (u64-shr u 56) 255)))
+      (p8 b (fx+ off 1) (as-fx (u64-and (u64-shr u 48) 255)))
+      (p8 b (fx+ off 2) (as-fx (u64-and (u64-shr u 40) 255)))
+      (p8 b (fx+ off 3) (as-fx (u64-and (u64-shr u 32) 255)))
+      (p8 b (fx+ off 4) (as-fx (u64-and (u64-shr u 24) 255)))
+      (p8 b (fx+ off 5) (as-fx (u64-and (u64-shr u 16) 255)))
+      (p8 b (fx+ off 6) (as-fx (u64-and (u64-shr u 8) 255)))
+      (p8 b (fx+ off 7) (as-fx (u64-and u 255)))))
+
+  ;; Build an ARPC request packet matching wire_frames.h w_rpc().
+  (def w-rpc ((b int) (op i64) (id int) (a int) (bb int) (extra int) (en i64)) -> i64 !ffi
+    (let ((uid (u64 id)))
+      (ffi-write-bytes b 4 "ARPC")
+      (w-be16 b 4 op)
+      (w-be16 b 6 0)
+      (p8 b 8 (as-fx (u64-and (u64-shr uid 24) 255)))
+      (p8 b 9 (as-fx (u64-and (u64-shr uid 16) 255)))
+      (p8 b 10 (as-fx (u64-and (u64-shr uid 8) 255)))
+      (p8 b 11 (as-fx (u64-and uid 255)))
+      (w-be64 b 12 a)
+      (w-be64 b 20 bb)
+      (if (fx> en 0) (ffi-memcpy (ffi-ptr-add b 28) extra en) nil)
+      (fx+ 28 en))))
