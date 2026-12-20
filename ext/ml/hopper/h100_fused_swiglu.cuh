@@ -28,6 +28,7 @@ __device__ __forceinline__ float h100_sigmoid_safe(float x) {
 
 __device__ __forceinline__ float h100_act_fwd_prod(int act, float g, float u) {
     if (act == H100_ACT_SWIGLU) {
+        if (g > 90.0f) return g * u;
         if (g <= -20.0f || fabsf(u) > 1.0e18f || (u != 0.0f && fabsf(u) < 1.0e-18f)) {
             if (g < -700.0f) return isfinite(u) ? 0.0f : (u * 0.0f);
             double gd = (double)g, ex = exp(gd < 0.0 ? gd : -gd);
@@ -50,6 +51,7 @@ __device__ __forceinline__ float h100_act_fwd_prod(int act, float g, float u) {
 __device__ __forceinline__ void h100_act_fwd_bwd(int act, float g, float u, float dy,
                                                  float &dg, float &du) {
     if (act == H100_ACT_SWIGLU) {
+        if (g > 90.0f) { du = dy * g; dg = dy * u; return; }
         if (g <= -20.0f || fabsf(dy) > 1.0e18f || fabsf(u) > 1.0e18f ||
             (dy != 0.0f && fabsf(dy) < 1.0e-18f) || (u != 0.0f && fabsf(u) < 1.0e-18f)) {
             /* FP64 cold path: exact across entire finite BF16/FP32 domain (tails, large & tiny gradients)! */
@@ -285,6 +287,7 @@ static inline int h100_swiglu_bwd_stripes(int M, int H) {
     return num_stripes;
 }
 
+#ifndef ALIEN_H100_CPU_EMUL_TU
 static inline cudaError_t h100_launch_swiglu_fwd(const __nv_bfloat16 *gu, const __nv_bfloat16 *bias,
                                                  __nv_bfloat16 *y, int M, int H, int act, bool has_bias,
                                                  cudaStream_t stream) {
@@ -340,5 +343,6 @@ static inline cudaError_t h100_launch_swiglu_bwd(const __nv_bfloat16 *gu, const 
         return cudaGetLastError();
     }
 }
+#endif
 
 #endif /* ALIEN_ML_H100_FUSED_SWIGLU_CUH */

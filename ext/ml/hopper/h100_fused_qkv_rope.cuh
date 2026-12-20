@@ -132,6 +132,7 @@ k_h100_fused_qkv_rope_fwd_bf16(const __nv_bfloat16 *__restrict__ qkv,
     h100_st_cs_v4(dst + out_base + c1, o1);
 }
 
+#ifndef ALIEN_H100_CPU_EMUL_TU
 static inline cudaError_t h100_launch_qkv_rope_fwd(
     const __nv_bfloat16 *qkv, const float *cos_tab, const float *sin_tab,
     const __nv_bfloat16 *wq, const __nv_bfloat16 *wk,
@@ -157,6 +158,7 @@ static inline cudaError_t h100_launch_qkv_rope_fwd(
     }
     return cudaGetLastError();
 }
+#endif
 
 #include "h100_fused_qkv_rope_bwd.cuh"
 

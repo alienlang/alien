@@ -14,9 +14,13 @@
 
 __device__ __forceinline__ void h100_ldmatrix_x4_trans(
     uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *smem_ptr) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
     asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr) : "memory");
+#else
+    h100_host_emu_ldmatrix_x4_trans(r0, r1, r2, r3, smem_ptr);
+#endif
 }
 
 template <bool IS_FP16, bool IS_PAGED>
@@ -75,8 +79,8 @@ k_h100_flash_decode_tc2w_splitk(
         qb = h100_ld_nc_v4(q_head + d_load + 8);
     }
 
-    const uint16_t *K_seq = K + ((int64_t)b_id * Hkv + hkv) * (int64_t)Tkv * D;
-    const uint16_t *V_seq = V + ((int64_t)b_id * Hkv + hkv) * (int64_t)Tkv * D;
+    const uint16_t *K_seq = IS_PAGED ? nullptr : (K + ((int64_t)b_id * Hkv + hkv) * (int64_t)Tkv * D);
+    const uint16_t *V_seq = IS_PAGED ? nullptr : (V + ((int64_t)b_id * Hkv + hkv) * (int64_t)Tkv * D);
     const int32_t *bt_row = block_table ? (block_table + (int64_t)b_id * max_pages) : nullptr;
 
     int sw_c0 = (tig * 2) ^ grp;
@@ -275,6 +279,7 @@ k_h100_flash_decode_tc2w_splitk(
     }
 }
 
+#ifndef ALIEN_H100_CPU_EMUL_TU
 static inline cudaError_t h100_launch_flash_decode(
     const void *Q, const void *K, const void *V, const int32_t *block_table,
     void *O, float *part_o, float *part_lse,
@@ -296,5 +301,6 @@ static inline cudaError_t h100_launch_flash_decode(
     }
     return cudaGetLastError();
 }
+#endif
 
 #endif /* ALIEN_ML_H100_FLASH_DECODE_CUH */

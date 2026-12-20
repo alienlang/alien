@@ -32,7 +32,7 @@ k_h100_fp8_amax_bf16(const __nv_bfloat16 *__restrict__ x, uint32_t *__restrict__
             loc = h100_fmax_nan(loc, h100_fmax_nan(m0, m1));
         }
     }
-    if (blockIdx.x == 0 && threadIdx.x < (int)(n & 15)) {
+    if (blockIdx.x == 0 && threadIdx.x < (unsigned)(n & 15)) {
         float fv = __bfloat162float(x[(n16 << 4) + threadIdx.x]);
         loc = h100_fmax_nan(loc, fabsf(fv));
     }
@@ -92,7 +92,7 @@ k_h100_fp8_quant_tensor_bf16(const __nv_bfloat16 *__restrict__ x,
                               (uint32_t)e1[2] | ((uint32_t)e1[3] << 16));
         h100_st_cs_v4(&q4[idx], ov);
     }
-    if (blockIdx.x == 0 && threadIdx.x < (int)(n & 15)) {
+    if (blockIdx.x == 0 && threadIdx.x < (unsigned)(n & 15)) {
         int64_t pos = (n16 << 4) + threadIdx.x;
         float fv = __bfloat162float(x[pos]) * scale;
         uint16_t e = h100_cvt_f32x2_to_e4m3x2(fv, 0.0f);
