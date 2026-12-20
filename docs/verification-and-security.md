@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **271** Lean 4 proof files prove **11,378 public / 14,929 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **271** Lean 4 proof files prove **11,383 public / 14,963 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire Codecs & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-tv-x86`
@@ -754,9 +754,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Translation Validation (`--verify-compile`, `bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvCompose`, `TvMutantsNeg`)
   - **Files:** 7
-  - **Public Theorems:** 134
-  - **Total Theorems:** 321
-  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR and AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, and 12 universal whole-checker mutant impossibility proofs; `0 sorry`, `0 native_decide`, 134/134 `#print axioms` audited; see [Translation Validation](TRANSLATION-VALIDATION.md) and [Translation Validation Design](ALIEN-TV-DESIGN.md))
+  - **Public Theorems:** 139
+  - **Total Theorems:** 355
+  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR and AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, and 12 universal whole-checker mutant impossibility proofs; `0 sorry`, `0 native_decide`, 139/139 `#print axioms` audited; see [Translation Validation](TRANSLATION-VALIDATION.md) and [Translation Validation Design](ALIEN-TV-DESIGN.md))
 - **Alien TV Stage-3 x86-64 Subset Semantics & Packed ELF64 Model (`bench/verify/tv/x86/`):**
   - **Directory / Files:** [`bench/verify/tv/x86/`](../bench/verify/tv/x86/) (`X64Syntax`, `X64Decode`, `X64Encode`, `X64Sem`, `X64Elf`, `X64Mir`)
   - **Files:** 6
@@ -814,8 +814,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **271**
-  - **Public Theorems:** **11,378**
-  - **Total Theorems:** **14,929**
+  - **Public Theorems:** **11,383**
+  - **Total Theorems:** **14,963**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
