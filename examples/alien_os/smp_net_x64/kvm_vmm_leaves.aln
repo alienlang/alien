@@ -2,13 +2,36 @@
 ;;; leaves for kvm_smp_net host VMM: COM1 UART state machine, CPUID patching, BSP PVH register
 ;;; setup, FNV-1a wire digest, and byte-slice comparison (verified --strict-unpriv).
 
+;; Expand vemit-s! string literal into <=7-byte vmm_aln_put7 calls so zero .rodata constant pool is needed.
+(def- xa-vmm-emit-str (buf pos s i acc)
+  (let ((n (len s)))
+    (if (>= i n)
+      (cons 'progn (reverse acc))
+      (let* ((rem (- n i))
+             (k (if (> rem 7) 7 rem))
+             (w (xa-sn-str-word (sub s i (+ i k)) (- k 1) k 0)))
+        (xa-vmm-emit-str buf pos s (+ i k)
+          (cons (list 'set! pos (list 'call-leaf 'vmm_aln_put7 buf pos w k)) acc))))))
+
+;; Expand compile-time convenience forms (vemit-s!) in kvm_vmm_leaves.aln.
+(def- xa-vmm-expand (x)
+  (cond
+    ((not (pairp x)) x)
+    ((eq (car x) 'vemit-s!) (xa-vmm-emit-str (nth 1 x) (nth 2 x) (nth 3 x) 0 nil))
+    (t (xa-vmm-expand-list x nil))))
+
+;; Map xa-vmm-expand over a list form in source order.
+(def- xa-vmm-expand-list (xs acc)
+  (if (null xs) (reverse acc) (xa-vmm-expand-list (cdr xs) (cons (xa-vmm-expand (car xs)) acc))))
+
 ;; Freestanding Typed Alien-S COM1 UART TX/RX state-machine leaves (thread-safe, zero-GC).
 (def xa-vmm-com1-src ()
   '(;; Advance COM1 output state machine over data[off..count) under com1.lock.
-    ;; st[0..64): {u8 lcr,dll,dlm,ier,scr,rseen,rmatch,flags; u64 llen,spos,slen,eof_ns,reg,off,cnt}.
-    ;; Returns -2 on DLAB string write error, else (next_off << 8) | action (1=flush 2=flush_nl 4=ready).
+    ;; st[0..128): {u8 lcr..flags; u64 llen,spos,slen,eof_ns,reg,off,cnt,ready,quit,stop,stop_ready,exit_code}.
+    ;; On "net: ready\n", atomically increments st[64] (ready_signals); appends '\n' into line[0..513) on newline.
+    ;; Returns negative error code (-2/-3/-4) or (next_off << 8) | flush_flag (1 if com1.line should flush).
     (def vmm_aln_com1_out ((st (slice u8 mut)) (line (slice u8 mut)) (data (slice u8))) -> i64
-      (if (or (< (len st) 64) (< (len line) 512)) (return -2))
+      (if (or (< (len st) 128) (< (len line) 513)) (return -2))
       (let* ((lcr i64 (at st 0))
              (rseen i64 (at st 5))
              (rmatch i64 (at st 6))
@@ -27,11 +50,14 @@
                  (dlab i64 (if (!= (bit-and lcr 128) 0) 1 0)))
             (if (and (= reg 0) (= dlab 0))
               (if (= ch 10)
-                (let* ((act i64 (if (!= rseen 0) 6 2)))
+                (progn
+                  (if (!= rseen 0)
+                    (let* ((_old i64 (atomic-xadd-u64! st 64 1))) (set! _old 0)))
                   (put! st 5 0)
                   (put! st 6 0)
-                  (put-u64! st 8 llen)
-                  (return (bit-or (shl (+ i 1) 8) act)))
+                  (put! line llen 10)
+                  (put-u64! st 8 (+ llen 1))
+                  (return (bit-or (shl (+ i 1) 8) 1)))
                 (progn
                   (if (>= (+ llen 1) 512)
                     (progn
@@ -73,8 +99,8 @@
         (put-u64! st 8 llen)
         (return (shl cnt 8))))
 
-    ;; Advance COM1 input read under com1.lock; st[40]=reg st[48]=(count<<32)|size st[56]=now_ns.
-    ;; Returns 0=ok, 1=interactive idle (sleep 200us), -5=string input (count!=1), -1=script EOF timeout (>3s).
+    ;; Advance COM1 input read under com1.lock; st[40]=reg st[48]=(refilled<<63)|(count<<32)|size st[56]=now_ns.
+    ;; Returns 0=ok, 1=interactive idle (sleep 200us), 2=interactive refill needed, -5=count!=1, -1=EOF timeout.
     (def vmm_aln_com1_in ((st (slice u8 mut)) (script (slice u8)) (data (slice u8 mut))) -> i64
       (if (< (len st) 64) (return -1))
       (let* ((lcr i64 (at st 0))
@@ -86,7 +112,8 @@
              (reg i64 (load-u64 st 40))
              (sz_cnt i64 (load-u64 st 48))
              (sz i64 (bit-and sz_cnt 4294967295))
-             (cnt i64 (shr sz_cnt 32))
+             (cnt i64 (bit-and (shr sz_cnt 32) 2147483647))
+             (refilled i64 (bit-and (shr sz_cnt 63) 1))
              (now_ns i64 (load-u64 st 56))
              (dlab i64 (if (!= (bit-and lcr 128) 0) 1 0))
              (ready i64 (if (and (u< spos slen) (u< spos (len script))) 1 0))
@@ -95,6 +122,11 @@
              (k i64 0))
         (if (!= cnt 1) (return -5))
         (if (or (<= sz 0) (u> sz (len data))) (return -1))
+        (if (and (= inter 1) (= refilled 0) (u>= spos slen))
+          (progn
+            (put-u64! st 16 0)
+            (put-u64! st 24 0)
+            (return 2)))
         (if (and (= reg 0) (= dlab 0))
           (if (= ready 1)
             (progn (set! v (at script spos)) (put-u64! st 16 (+ spos 1))))
@@ -189,14 +221,153 @@
           (set! i (+ i 1)))
         (return 0)))))
 
-;; Combined freestanding host VMM leaf source list (6 leaves).
+;; Freestanding Typed Alien-S atomic VMM control and vCPU/IO diagnostic formatting leaves.
+(def xa-vmm-ctrl-src ()
+  '(;; Atomic VMM stop/ready/quit/exit_code control over com1.st[64..104).
+    ;; op: 0=load_stop 1=load_stop_ready 2=try_stop(arg=code) 3=finish_stop 4=wire_ready(arg=phase) 5=load_exit.
+    (def vmm_aln_vm_ctrl ((st (slice u8 mut)) (op i64) (arg i64)) -> i64
+      (if (< (len st) 128) (return -1))
+      (if (= op 0) (return (atomic-load-acq-u64 st 80)))
+      (if (= op 1) (return (atomic-load-acq-u64 st 88)))
+      (if (= op 2)
+        (if (= (atomic-cas-u64! st 80 0 1) 0)
+          (progn (atomic-store-rel-u64! st 96 arg) (return 1))
+          (return 0)))
+      (if (= op 3)
+        (progn
+          (atomic-store-rel-u64! st 72 1)
+          (atomic-store-rel-u64! st 88 1)
+          (return 0)))
+      (if (= op 4)
+        (progn
+          (if (!= (atomic-load-acq-u64 st 72) 0) (return -1))
+          (return (if (> (atomic-load-acq-u64 st 64) arg) 1 0))))
+      (if (= op 5) (return (atomic-load-acq-u64 st 96)))
+      (return -1))
+
+    ;; Append n (1..7) little-endian bytes from w into buf[pos..cap), returning updated pos.
+    (def vmm_aln_put7 ((buf (slice u8 mut)) (pos i64) (w i64) (n i64)) -> i64
+      (let* ((cap i64 (len buf))
+             (i i64 0)
+             (v i64 w))
+        (if (< pos 0) (return pos))
+        (while (and (< i n) (< pos cap))
+          (put! buf pos (bit-and v 255))
+          (set! pos (+ pos 1))
+          (set! v (shr v 8))
+          (set! i (+ i 1)))
+        (return pos)))
+
+    ;; Append unsigned 64-bit decimal v into buf[pos..cap).
+    (def vmm_aln_put_dec ((buf (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (let* ((cap i64 (len buf)))
+        (if (or (< pos 0) (>= pos cap)) (return pos))
+        (if (= v 0) (progn (put! buf pos 48) (return (+ pos 1))))
+        (let* ((start i64 pos)
+               (u i64 v))
+          (while (and (!= u 0) (< pos cap))
+            (let* ((q i64 (shr (umulh u -3689348814741910323) 3))
+                   (d i64 (- u (* q 10))))
+              (put! buf pos (+ d 48))
+              (set! pos (+ pos 1))
+              (set! u q)))
+          (let* ((lo i64 start)
+                 (hi i64 (- pos 1)))
+            (while (< lo hi)
+              (let* ((a i64 (at buf lo))
+                     (b i64 (at buf hi)))
+                (put! buf lo b)
+                (put! buf hi a)
+                (set! lo (+ lo 1))
+                (set! hi (- hi 1)))))
+          (return pos))))
+
+    ;; Append 0x + minimal lowercase hex digits of v (or 0 for 0) into buf[pos..cap).
+    (def vmm_aln_put_hex ((buf (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (let* ((cap i64 (len buf)))
+        (if (or (< pos 0) (>= pos cap)) (return pos))
+        (if (= v 0) (progn (put! buf pos 48) (return (+ pos 1))))
+        (vemit-s! buf pos "0x")
+        (let* ((sh i64 (- 60 (bit-and (clz v) -4))))
+          (while (and (>= sh 0) (< pos cap))
+            (let* ((nib i64 (bit-and (shr v sh) 15)))
+              (put! buf pos (if (< nib 10) (+ nib 48) (+ nib 87)))
+              (set! pos (+ pos 1))
+              (set! sh (- sh 4))))
+          (return pos))))
+
+    ;; Format vCPU register dump line from packed {kvm_regs (144B), kvm_sregs (312B)} into buf.
+    ;; cpu_kind = cpu | (kind << 8), where kind: 0="bad MMIO access" 1="triple fault" 2="unexpected exit".
+    (def vmm_aln_fmt_vcpu ((buf (slice u8 mut)) (rs (slice u8)) (cpu_kind i64)) -> i64
+      (if (or (< (len buf) 160) (< (len rs) 456)) (return 0))
+      (let* ((cpu i64 (bit-and cpu_kind 255))
+             (kind i64 (bit-and (shr cpu_kind 8) 255))
+             (pos i64 0))
+        (vemit-s! buf pos "kvm_smp_net: vcpu ")
+        (set! pos (call-leaf vmm_aln_put_dec buf pos cpu))
+        (if (= kind 0) (vemit-s! buf pos " bad MMIO access")
+          (if (= kind 1) (vemit-s! buf pos " triple fault")
+            (vemit-s! buf pos " unexpected exit")))
+        (vemit-s! buf pos " rip=")
+        (set! pos (call-leaf vmm_aln_put_hex buf pos (load-u64 rs 128)))
+        (vemit-s! buf pos " rsp=")
+        (set! pos (call-leaf vmm_aln_put_hex buf pos (load-u64 rs 48)))
+        (vemit-s! buf pos " cr0=")
+        (set! pos (call-leaf vmm_aln_put_hex buf pos (load-u64 rs 368)))
+        (vemit-s! buf pos " cr3=")
+        (set! pos (call-leaf vmm_aln_put_hex buf pos (load-u64 rs 384)))
+        (vemit-s! buf pos " efer=")
+        (set! pos (call-leaf vmm_aln_put_hex buf pos (load-u64 rs 408)))
+        (vemit-s! buf pos "\n")
+        (return pos)))
+
+    ;; Format NUL-terminated VMM exit reason into buf[0..256) for COM1 error (-1..-5),
+    ;; vCPU exit error (-11=bad MMIO, -12=triple fault, -13=unexpected exit), or shutdown code (>=0).
+    ;; Returns exit status (0 for clean 0x2000 guest poweroff, 1 otherwise).
+    (def vmm_aln_fmt_why ((buf (slice u8 mut)) (code i64)) -> i64
+      (if (< (len buf) 256) (return 1))
+      (let* ((pos i64 0)
+             (rc i64 1))
+        (if (= code 8192)
+          (progn (vemit-s! buf pos "guest poweroff") (set! rc 0))
+          (if (= code 8194) (vemit-s! buf pos "guest halted on NMI")
+            (if (>= code 0) (vemit-s! buf pos "guest reported failure")
+              (if (= code -11) (vemit-s! buf pos "unhandled or invalid MMIO access")
+                (if (= code -12) (vemit-s! buf pos "guest triple fault")
+                  (if (= code -13) (vemit-s! buf pos "unexpected KVM exit")
+                    (if (= code -2) (vemit-s! buf pos "COM1 string output with DLAB set")
+                      (if (= code -3) (vemit-s! buf pos "COM1 string output outside THR or beyond 16 bytes")
+                        (if (= code -4) (vemit-s! buf pos "write to a read-only COM1 register")
+                          (if (= code -5) (vemit-s! buf pos "COM1 string input (count != 1)")
+                            (vemit-s! buf pos "script ended while the guest waited for input")))))))))))
+        (put! buf pos 0)
+        (return rc)))
+
+    ;; Classify kvm_run exit_reason (off 8) and validate VirtIO-MMIO aperture (phys_addr off 32, is_write off 52).
+    ;; Returns: 0=INTR 1=IO 2=valid_vnet_MMIO -1=bad_MMIO -2=SHUTDOWN -3=unexpected.
+    (def vmm_aln_vcpu_exit ((run (slice u8))) -> i64
+      (if (< (len run) 56) (return -3))
+      (let* ((er i64 (load-u32 run 8)))
+        (if (= er 2) (return 1))
+        (if (= er 10) (return 0))
+        (if (= er 8) (return -2))
+        (if (= er 6)
+          (let* ((a i64 (load-u64 run 32))
+                 (w i64 (at run 52)))
+            (if (and (u<= w 1) (u>= a 3489660928) (u< a 3489661440))
+              (return 2)
+              (return -1))))
+        (return -3)))))
+
+;; Combined freestanding host VMM leaf source list (13 leaves).
 (def xa-vmm-leaves-src ()
-  (append (xa-vmm-com1-src) (xa-vmm-hw-src)))
+  (xa-vmm-expand (append (xa-vmm-com1-src) (append (xa-vmm-hw-src) (xa-vmm-ctrl-src)))))
 
 ;; Public exported ABI symbols of kvm-vmm-leaves.o linked into kvm_smp_net.
 (def xa-vmm-exports ()
   '("vmm_aln_com1_out" "vmm_aln_com1_in" "vmm_aln_patch_cpuid"
-    "vmm_aln_bsp_regs" "vmm_aln_fnv1a" "vmm_aln_memcmp"))
+    "vmm_aln_bsp_regs" "vmm_aln_fnv1a" "vmm_aln_memcmp"
+    "vmm_aln_vm_ctrl" "vmm_aln_fmt_vcpu" "vmm_aln_fmt_why" "vmm_aln_vcpu_exit"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits kvm-vmm-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-vmm (raw wrapper dump) !fs-rw

@@ -9,15 +9,15 @@
   (import kvm_boot_vmm :as vmm)
 
   (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
-  (extern-c c-get-warm-fault "kb_get_warm_fault" () -> i32)
+  (extern-c c-stop-signal "kb_stop_signal" () -> i32)
+  (extern-c c-warm-fault "kb_warm_fault" ((op i32) (val i32)) -> i32)
   (extern-c c-warm-msr-discover "kb_warm_msr_discover" ((vm c-ptr)) -> i64)
   (extern-c c-warm-vm "kb_warm_slot_vm" ((idx i32)) -> c-ptr)
   (extern-c c-warm-op "kb_warm_slot_op" ((idx i32) (op i32)) -> i32)
+  (extern-c c-hybrid-span-valid "kb_hybrid_span_valid" ((start u64) (end u64)) -> i32)
+  (extern-c c-snapshot-ram-valid "kb_snapshot_ram_valid" ((guest c-ptr) (clean c-ptr) (clean-bytes u64)) -> i32)
   (extern-c c-dirty-bitmap-valid "kb_dirty_bitmap_valid"
     ((base-page u64) (pages u64) (bits c-ptr) (words u64)) -> i32)
-  (extern-c c-hybrid-span-valid "kb_hybrid_span_valid" ((start u64) (end u64)) -> i32)
-  (extern-c c-snapshot-ram-valid "kb_snapshot_ram_valid"
-    ((guest c-ptr) (clean c-ptr) (clean-bytes u64)) -> i32)
 
   ;; Pure-Alien metadata and snapshot buffers for one warm checkpoint slot (0=PVH, 1=PRE_BANNER, 2=READY).
   (struct WarmSlot
@@ -39,6 +39,34 @@
 
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Delegate hybrid-span, snapshot-RAM, and dirty-bitmap validation to anchored kvm_boot_policy.h.
+  (def- hybrid-span-valid-p ((start i64) (end i64)) -> bool !ffi
+    (not (fx= (c-hybrid-span-valid start end) 0)))
+
+  ;; Validate distinct 8 MiB guest/clean RAM mappings via anchored boot_snapshot_ram_valid.
+  (def- snapshot-ram-valid-p ((guest int) (clean int) (clean-bytes i64)) -> bool !ffi
+    (not (fx= (c-snapshot-ram-valid guest clean clean-bytes) 0)))
+
+  ;; Validate a KVM slot-relative dirty bitmap via anchored boot_dirty_bitmap_valid.
+  (def- dirty-bitmap-valid-p ((base-page i64) (pages i64) (bits int) (words i64)) -> bool !ffi
+    (not (fx= (c-dirty-bitmap-valid base-page pages bits words) 0)))
+
+  ;; Drain any pending emulated KVM I/O via immediate_exit before capturing or restoring CPU state.
+  (def- warm-drain-io ((vm int)) -> i64 (!io !ffi)
+    (if (fx= (ffi-read-u32 vm 72) 0)
+      0
+      (let* ((run (ffi-read-u64 vm 24))
+             (_ (ffi-write-u8 run 1 1))
+             (rc (ksys/kvm-ioctl vm 10 0))
+             (err (ksys/errno-val)))
+        (if (fx= (c-stop-signal) 0) (ffi-write-u8 run 1 0) nil)
+        (ffi-write-u8 run 0 0)
+        (if (and (fx< rc 0) (fx= err 4))
+          (progn (ffi-write-i32 vm 72 0) 0)
+          (progn
+            (print-err (cat "kvm_boot: cannot drain pending warm I/O (rc=" (str rc) ", errno=" (str err) ")"))
+            -1)))))
 
   ;; Secret string planted by the untimed dirty tenant workload.
   (def- warm-secret () -> str "SECRET_CANARY_LEAK_TEST")
@@ -127,7 +155,7 @@
            (hd (ffi-ptr-add vm 88))
            (low scr)
            (high (ffi-ptr-add scr 256)))
-      (if (fx= (c-hybrid-span-valid rw-s rw-e) 0)
+      (if (not (hybrid-span-valid-p rw-s rw-e))
         -1
         (let* ((low-p (fxshr rw-s 12))
                (high-b (fxshr rw-e 12))
@@ -136,13 +164,13 @@
           (cond
             ((or (not (fx= (ksys/kvm-ioctl vm 7 low) 0)) (not (fx= (ksys/kvm-ioctl vm 8 high) 0)))
              (print-err "kvm_boot: KVM_GET_DIRTY_LOG failed") -1)
-            ((or (fx= (c-dirty-bitmap-valid 0 low-p low 32) 0)
-                 (fx= (c-dirty-bitmap-valid high-b high-p high 32) 0))
+            ((or (not (dirty-bitmap-valid-p 0 low-p low 32))
+                 (not (dirty-bitmap-valid-p high-b high-p high 32)))
              (print-err "kvm_boot: invalid warm dirty bitmap") -1)
             (t
              (let* ((rw-len (fx- rw-e rw-s))
                     (_ (ffi-copy-at ram rw-s clean rw-s rw-len))
-                    (flt (c-get-warm-fault))
+                    (flt (c-warm-fault 1 0))
                     (p0 (fxshr rw-len 12))
                     (p1 (if (fx= flt 1) p0
                           (fx+ p0 (copy-bitmap-loop ram clean low hd rw-s rw-e 0 low-p 0
@@ -162,10 +190,10 @@
            (ram (vmm/vm-ram vm))
            (clean (WarmSlot-clean-ram slot)))
       (cond
-        ((or (fx= (c-snapshot-ram-valid ram clean (len (WarmSlot-clean-bytes slot))) 0)
+        ((or (not (snapshot-ram-valid-p ram clean (len (WarmSlot-clean-bytes slot))))
              (not (fx= (c-warm-op idx 2) 0)))
          (print-err "kvm_boot: invalid warm checkpoint") (cons -1 slot))
-        ((not (fx= (c-warm-op idx 0) 0)) (cons -1 slot))
+        ((not (fx= (warm-drain-io vm) 0)) (cons -1 slot))
         ((fx= idx 0)
          (ffi-memset ram 0 8388608)
          (c-warm-op 0 1)
@@ -217,7 +245,7 @@
   (def- dirty-tenant ((slot WarmSlot) (u com1/Com1)) -> (pair bool com1/Com1) (!io !ffi)
     (let ((idx (WarmSlot-idx slot))
           (vm (WarmSlot-vm slot)))
-      (if (not (fx= (c-warm-op idx 4) 0))
+      (if (or (not (fx= (warm-drain-io vm) 0)) (not (fx= (c-warm-op idx 4) 0)))
         (progn (print-err "kvm_boot: cannot seed warm vCPU witness") (cons nil u))
         (let ((qr (com1/com1-with-exchanges u (warm-work-steps) t)))
           (if (not (car qr))
@@ -279,7 +307,8 @@
 
   ;; Capture CPU/RAM/VirtIO snapshot for one initialized slot and discard initial dirty logs.
   (def- capture-slot-state ((idx i64) (vm int) (u-at com1/Com1) (allow-tsc-dir i64)) -> (pair i64 WarmSlot) (!io !ffi)
-    (let* ((cap-ok (fx= (c-warm-op idx (if (fx= allow-tsc-dir 0) 7 8)) 0))
+    (let* ((cap-ok (and (fx= (warm-drain-io vm) 0)
+                        (fx= (c-warm-op idx (if (fx= allow-tsc-dir 0) 7 8)) 0)))
            (clean-ram (if cap-ok (ksys/warm-capture-ram (vmm/vm-ram vm)) 0))
            (vblk-buf (if (= clean-ram 0) 0 (ffi-alloc-buf 152)))
            (scr (if (= vblk-buf 0) 0 (ffi-alloc-buf 312))))

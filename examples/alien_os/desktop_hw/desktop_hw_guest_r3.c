@@ -1,4 +1,4 @@
-/* examples/alien_os/desktop_hw/desktop_hw_guest_r3.c -- Ring-3 apps, SHA-256 & 1280x800 rendering */
+/* examples/alien_os/desktop_hw/desktop_hw_guest_r3.c -- Ring-3 apps & 1280x800 Alien compositor dispatch */
 #include "desktop_hw_guest_internal.h"
 
 /* ---- Dedicated Ring-3 App Code (.user_text at 0x00400000; ZERO kernel data refs) ---- */
@@ -129,30 +129,19 @@ static void ensure_font_init(void) {
     }
 }
 
-static int check_strip_slices(const void *st_ptr, size_t st_len) {
-    uint64_t st_pa = (uint64_t)(uintptr_t)st_ptr;
-    uint64_t fn_pa = (uint64_t)(uintptr_t)g_dhw_font_bits;
-    return dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) &&
-           dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, st_pa, st_len) &&
-           dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, fn_pa, sizeof(g_dhw_font_bits)) &&
-           dhw_ring0_slices_disjoint(st_pa, st_len, fn_pa, sizeof(g_dhw_font_bits));
-}
-
 static void exec_draw_ops(const uint8_t *ops, int64_t nbytes) {
     ensure_font_init();
-    if (nbytes <= 0 || !check_strip_slices(ops, (size_t)nbytes)) return;
+    if (nbytes <= 0 || !dhw_hal_check_strip_slices((int64_t)(uintptr_t)ops, nbytes, (int64_t)(uintptr_t)g_dhw_font_bits)) return;
     int64_t pos = 0;
     while (pos + 8 <= nbytes) {
         uint64_t kind = 0;
         memcpy(&kind, ops + pos, 8u);
         if (kind == 0ull) break;
         if (kind == 1ull && pos + 80 <= nbytes) {
-            (void)dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
-                                        ops + pos + 8, 72u);
+            (void)dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, ops + pos + 8, 72u);
             pos += 80;
         } else if (kind == 2ull && pos + 136 <= nbytes) {
-            (void)dhw_aln_draw_text_app((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
-                                        ops + pos + 8, 128u,
+            (void)dhw_aln_draw_text_app((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, ops + pos + 8, 128u,
                                         (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits));
             pos += 136;
         } else {
@@ -161,10 +150,11 @@ static void exec_draw_ops(const uint8_t *ops, int64_t nbytes) {
     }
 }
 
-void draw_tcb_strip_preset(int preset) {
+static void draw_tcb_strip_preset(int preset) {
     ensure_font_init();
     if (dhw_aln_pack_strip_preset(g_tcb_strip_state, sizeof(g_tcb_strip_state), preset) != 0 ||
-        !check_strip_slices(g_tcb_strip_state, sizeof(g_tcb_strip_state))) {
+        !dhw_hal_check_strip_slices((int64_t)(uintptr_t)g_tcb_strip_state, sizeof(g_tcb_strip_state),
+                                    (int64_t)(uintptr_t)g_dhw_font_bits)) {
         g_tcb_strip_ready = 0;
         return;
     }
@@ -177,60 +167,50 @@ void draw_tcb_strip_preset(int preset) {
     g_tcb_strip_ready = (fnv >= 0 && vfy == 1) ? 1 : 0;
 }
 
-int dhw_ring0_verify_live_strip(void) {
+static int verify_live_strip(void) {
     ensure_font_init();
-    if (!g_tcb_strip_ready || !check_strip_slices(g_tcb_strip_state, sizeof(g_tcb_strip_state))) return 0;
+    if (!g_tcb_strip_ready ||
+        !dhw_hal_check_strip_slices((int64_t)(uintptr_t)g_tcb_strip_state, sizeof(g_tcb_strip_state),
+                                    (int64_t)(uintptr_t)g_dhw_font_bits)) return 0;
     return dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
                                 g_tcb_strip_state, sizeof(g_tcb_strip_state),
                                 (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits)) == 1 ? 1 : 0;
 }
 
-int dhw_ring0_test_slice_custody(int emit_canon_flush) {
+static int test_slice_custody(int emit_canon_flush) {
     ensure_font_init();
-    /* 1. Overlapping scratch & out-of-range slices MUST be rejected by Ring-0 custody checks. */
-    if (dhw_aln_test_custody_disjoint((int64_t)(uintptr_t)g_tcb_strip_state) != 1 ||
-        dhw_ring0_check_fb_slice(DHW_FB_GPA + 4u, DHW_FB_BYTES) != 0 ||
-        dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES - 4u) != 0) return 0;
-
-    /* 2. Phase-1 short slices MUST be rejected by the Alien leaves themselves. */
     uint8_t tiny[32];
     memset(tiny, 0, sizeof tiny);
-    if (dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES - 4u, tiny, 32u) != -1 ||
+    if (dhw_aln_test_custody_disjoint((int64_t)(uintptr_t)g_tcb_strip_state) != 1 ||
+        dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES - 4u, tiny, 32u) != -1 ||
         dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, tiny, 32u) != -1 ||
         dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 2) != -1 ||
         dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
                              g_tcb_strip_state, 512u,
                              (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits)) != 0) return 0;
 
-    /* 3. CANONICAL-STRIP-V2 parity (exact FNV-1a == 1105983313066077) & 1-bit tamper detection. */
     static uint8_t canon_state[5632] __attribute__((aligned(8)));
-    if (dhw_aln_pack_strip_preset(canon_state, sizeof canon_state, DHW_STRIP_CANON_V2) != 0 ||
+    if (dhw_aln_pack_strip_preset(canon_state, sizeof canon_state, 9) != 0 ||
         dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, canon_state, 512u,
                             (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits)) != 1105983313066077ll ||
         dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, canon_state, sizeof canon_state,
                              (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits)) != 1) return 0;
 
-    /* Flip 1 bit in row 10 and confirm dhw_aln_verify_strip detects tamper, then restore. */
-    volatile uint8_t *fb_b = (volatile uint8_t *)(uintptr_t)DHW_FB_GPA;
-    fb_b[51200u] ^= 1u;
+    (void)dhw_hal_fb_tamper_flip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 51200);
     int64_t tamper_vfy = dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
                                               canon_state, sizeof canon_state,
                                               (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits));
-    fb_b[51200u] ^= 1u;
+    (void)dhw_hal_fb_tamper_flip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 51200);
     if (tamper_vfy != 0) return 0;
-    /* Publish CANONICAL-STRIP-V2 frame via DHW_TAG_UNLOCKED_D when requested for 204,800B host parity. */
     if (emit_canon_flush) {
-        draw_tcb_strip_preset(DHW_STRIP_CANON_V2);
-        if (!dhw_ring0_verify_live_strip()) {
-            serial_puts("DESKTOP_HW_ERR strip_verify_failed_pre_flush\n");
-            outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
-            for (;;) __asm__ volatile("hlt");
+        draw_tcb_strip_preset(9);
+        if (!verify_live_strip()) {
+            serial_emit_fmt(3, 3, NULL, 0u);
+            (void)dhw_isa_shutdown();
         }
-        mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_TAG, DHW_TAG_UNLOCKED_D);
+        (void)dhw_hal_mmio_w32((uint8_t *)(uintptr_t)DHW_GPU_MMIO_BASE, 4096, DHW_GPU_REG_FLUSH_TAG, DHW_TAG_UNLOCKED_D);
     }
-
-    /* 4. 3-active-slot (active_mask = 7) strip parity against lib/os_display_paint.aln Native (2196700597418025). */
-    if (dhw_aln_pack_strip_preset(canon_state, sizeof canon_state, DHW_STRIP_THREE_SLOT) != 0 ||
+    if (dhw_aln_pack_strip_preset(canon_state, sizeof canon_state, 10) != 0 ||
         dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, canon_state, 512u,
                             (const uint8_t *)g_dhw_font_bits, sizeof(g_dhw_font_bits)) != 2196700597418025ll ||
         dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, canon_state, sizeof canon_state,
@@ -238,27 +218,31 @@ int dhw_ring0_test_slice_custody(int emit_canon_flush) {
     return 1;
 }
 
-uint32_t draw_unlocked_desktop_apps_kind(int ev_kind) {
+uint64_t dhw_dispatch_draw_eff(uint64_t kind, uint64_t arg) {
     static uint8_t ops[2048] __attribute__((aligned(8)));
-    exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, 0));
-    int r3_rc = run_ring3_domain_ex(6u, ring3_app_alienpic, DHW_APP_SURF_VA, 0u, 625000u);
-    uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
-    exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, ev_kind ? 2 : 1));
-    return commits;
-}
-
-void dim_app_area(void) {
-    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES)) return;
-    (void)dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 1);
-}
-
-void draw_consent_overlay(int granted) {
-    static uint8_t ops[2048] __attribute__((aligned(8)));
-    exec_draw_ops(ops, dhw_aln_emit_consent_ops(ops, sizeof ops, granted ? 1 : 0));
-}
-
-uint64_t blank_app_region_100pct(void) {
-    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES)) return 0ull;
-    int64_t n = dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 0);
-    return (n > 0) ? (uint64_t)n : 0ull;
+    switch (kind) {
+    case 0: draw_tcb_strip_preset((int)arg); return 0;
+    case 1: {
+        exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, 0));
+        int r3_rc = run_ring3_domain_ex(6u, ring3_app_alienpic, DHW_APP_SURF_VA, 0u, 625000u);
+        uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
+        exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, arg ? 2 : 1));
+        return commits;
+    }
+    case 2: exec_draw_ops(ops, dhw_aln_emit_consent_ops(ops, sizeof ops, arg ? 1 : 0)); return 0;
+    case 3: (void)dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 1); return 0;
+    case 4: {
+        int64_t n = dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 0);
+        return (n > 0) ? (uint64_t)n : 0ull;
+    }
+    case 5: return (uint64_t)verify_live_strip();
+    case 6: return (uint64_t)test_slice_custody((int)arg);
+    case 7: return (uint64_t)dhw_aln_fnv52((const uint8_t *)(uintptr_t)DHW_FB_GPA, (uint64_t)DHW_SCREEN_W * DHW_STRIP_H * 4ull);
+    case 8: return (uint64_t)dhw_aln_fnv52((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES);
+    case 9: {
+        int64_t n = dhw_aln_count_app_nonblack((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES);
+        return (n < 0) ? UINT64_MAX : (uint64_t)n;
+    }
+    default: return 0;
+    }
 }

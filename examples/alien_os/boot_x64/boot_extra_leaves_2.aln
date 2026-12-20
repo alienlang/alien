@@ -48,35 +48,6 @@
     (list 'put-u64! ctx 8 'pos)
     '(return 0)))
 
-;; AlienFS v1 combined get-copy and state-checked list leaves.
-(def xa-boot-afs2-src ()
-  '(;; Look up key across active entry slots (len(entries) / 292 <= 127) and copy value into out.
-    (def afs_aln_get_copy ((entries (slice u8)) (key (slice u8)) (out (slice u8 mut))) -> i64
-      (let* ((elen i64 (len entries))
-             (cap_e i64 (if (> elen 37084) 37084 elen))
-             (hi0 i64 (shr (* cap_e 3592) 20))
-             (hi i64 (if (> (* hi0 292) cap_e) (- hi0 1) hi0))
-             (idx i64 (call-leaf afs_aln_get_lookup entries key hi)))
-        (if (< idx 0) (return idx))
-        (let* ((base i64 (* idx 292))
-               (vlen i64 (load-u16 entries (+ base 288))))
-          (if (< (len out) vlen) (return -28))
-          (let* ((i i64 0))
-            (while (< i vlen)
-              (put! out i (at entries (+ (+ base 32) i)))
-              (set! i (+ i 1))))
-          (return vlen))))
-
-    ;; Check FS online state and cursor bounds (cursor=st.op_meta, paged=st.op_kind), then list.
-    (def afs_aln_list_checked ((entries (slice u8)) (st (slice u8)) (out (slice u8 mut))) -> i64
-      (if (< (len st) 2096) (return -22))
-      (let* ((cursor i64 (load-u64 st 32))
-             (paged i64 (load-u64 st 40)))
-        (if (and (!= paged 0) (u>= cursor 127)) (return -22))
-        (if (= (bit-and (shr (load-u64 st 16) 8) 255) 0) (return -19))
-        (let* ((hi i64 (load-u64 st 0)))
-          (return (call-leaf afs_aln_list_from entries out (bit-or cursor (shl hi 16)) paged)))))))
-
 ;; Unified PVH/MB2 boot-info verification leaf operating over ram_hi[0x1000..0x800000).
 ;; Shared struct guest_state layout (336 B):
 ;;   0:blk_sectors 8:boot_ram 16:flags(b0=blk b1=packed b2=pvh b3=defer b4=attempted)
@@ -103,7 +74,9 @@
        (if (or (< (len ram) 8388607) (< (len gst) 336) (< (len args) 24)) (return -1))
        (let* ((magic i64 (load-u64 args 0))
               (binfo i64 (load-u64 args 8))
-              (img_end i64 (load-u64 args 16)))
+              (img_end i64 (load-u64 args 16))
+              (bi i64 1))
+         (while (< bi 8) (put! gst (+ 328 bi) 255) (set! bi (+ bi 1)))
          (if (= magic 920085129)
            (progn
              (put-u64! gst 16 (bit-and (load-u64 gst 16) (bit-xor -1 4)))
@@ -625,38 +598,9 @@
          (if (= op 4) (return (call-leaf guest_aln_storage_fmt_result line ctx (load-u64 ctx 0))))
          (return -1)))))
 
-;; User-domain CPUID decoder, rogue/command reply formatters, and arch-check leaves.
+;; User-domain rogue/command reply formatters and arch-check leaves.
 (def xa-boot-ud2-src ()
   (list
-    ;; Decode 5 CPUID leaves (80 B: 0x80000000, 0x80000001, 0, 1, 7) into out[24]: {amd, sep, cr4_prot}.
-    ;; Returns 0 on ok, -1 if extended features missing, -2 if NX/SYSCALL missing.
-    '(def ud_aln_decode_cpuid ((cp (slice u8)) (out (slice u8 mut))) -> i64
-       (if (or (< (len cp) 80) (< (len out) 24)) (return -1))
-       (if (u< (load-u32 cp 0) 2147483649) (return -1))
-       (let* ((ed i64 (load-u32 cp 28)))
-         (if (!= (bit-and ed 1050624) 1050624) (return -2))
-         (let* ((mb i64 (load-u32 cp 32))
-                (vb i64 (load-u32 cp 36))
-                (vc i64 (load-u32 cp 40))
-                (vd i64 (load-u32 cp 44))
-                (l1c i64 (load-u32 cp 56))
-                (l1d i64 (load-u32 cp 60))
-                (l7b i64 (load-u32 cp 68))
-                (l7c i64 (load-u32 cp 72))
-                (amd i64 (if (or (and (= vb 1752462657) (= vd 1769238117) (= vc 1145913699))
-                                 (and (= vb 1869052232) (= vd 1852131182) (= vc 1701734773))) 1 0))
-                (sep i64 (if (!= (bit-and l1d 2048) 0) 1 0))
-                (cr4 i64 (if (!= (bit-and l1c 131072) 0) 131072 0)))
-           (if (u>= mb 7)
-             (progn
-               (if (!= (bit-and l7b 128) 0) (set! cr4 (bit-or cr4 1048576)))
-               (if (!= (bit-and l7b 1048576) 0) (set! cr4 (bit-or cr4 2097152)))
-               (if (!= (bit-and l7c 4) 0) (set! cr4 (bit-or cr4 2048)))))
-           (put-u64! out 0 amd)
-           (put-u64! out 8 sep)
-           (put-u64! out 16 cr4)
-           (return 0))))
-
     ;; Plan `elf-rogue <arg>`: meta = (proc0_state & 0xFF) | ((has_umip & 1) << 8).
     ;; Returns positive (test | (want_vec << 8)) to execute, or negative (-out_len) with formatted text in out.
     (list 'def 'ud_aln_rogue_plan '((arg (slice u8)) (out (slice u8 mut)) (meta i64)) '-> 'i64
@@ -825,21 +769,11 @@
 
 ;; Combined companion extra leaf source list.
 (def xa-boot-extra2-src ()
-  (append (xa-boot-afs2-src)
-          (append (xa-boot-guest2-boot-src)
-                  (append (xa-boot-guest2-tok-src)
-                          (append (xa-boot-guest2-plan-src)
-                                  (append (xa-boot-guest2-plan-b-src)
-                                          (append (xa-boot-guest2-finish-src)
-                                                  (append (xa-boot-guest2-finish-b-src)
-                                                          (append (xa-boot-ud2-src)
-                                                                  (xa-boot-ud2-b-src))))))))))
-
-;; Public exported ABI symbols contributed by boot_extra_leaves_2.aln.
-(def xa-boot-extra2-exports ()
-  '("afs_aln_get_copy" "afs_aln_list_checked"
-    "guest_aln_check_boot_info" "guest_aln_fault_classify"
-    "guest_aln_cmd" "guest_aln_blk_finish"
-    "ud_aln_decode_cpuid" "ud_aln_rogue_plan"
-    "ud_aln_ucmd_msg" "ud_aln_arch_check_fmt"
-    "ud_aln_load_rx_protect" "ud_aln_release_scan" "ud_aln_elf_neg_test"))
+  (append (xa-boot-guest2-boot-src)
+          (append (xa-boot-guest2-tok-src)
+                  (append (xa-boot-guest2-plan-src)
+                          (append (xa-boot-guest2-plan-b-src)
+                                  (append (xa-boot-guest2-finish-src)
+                                          (append (xa-boot-guest2-finish-b-src)
+                                                  (append (xa-boot-ud2-src)
+                                                          (xa-boot-ud2-b-src)))))))))

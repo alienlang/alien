@@ -1,214 +1,63 @@
-/* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin /dev/kvm ioctl/mmap/signal boundary
- * for desktop_hw_vmm_main.aln (CLI, ELF64, MMIO devices, POSIX I/O & interactive FSM live in Pure Alien). */
+/* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin non-variadic ioctl & SIGALRM handler
+ * shim plus compile-time Linux KVM UAPI ABI locks for desktop_hw_vmm_kvm.aln. */
 #include "desktop_hw_vmm_internal.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <linux/kvm.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/time.h>
-#include <unistd.h>
-
-static void dhw_sigalrm_noop(int sig) { (void)sig; }
-
-typedef struct {
-    int kvm_fd, vm_fd, vcpu_fd, run_sz, interactive;
-    struct kvm_run *run;
-    uint8_t *ram;
-    SnapState ss;
-    sigset_t alrm_set;
-} DhwVmmCtx;
 
 _Static_assert(DHW_BOOTINFO_GPA == 0x8000u && DHW_BOOTINFO_MAGIC == 0x414F4857u &&
                sizeof(DhwBootInfo) == 24u && DHW_PML4_GPA == 0x10000u &&
-               DHW_PDPT_GPA == 0x11000u && DHW_PD_GPA == 0x12000u,
-               "DhwBootInfo and bootstrap page-table GPAs must match desktop_hw_vmm_cli.aln");
+               DHW_PDPT_GPA == 0x11000u && DHW_PD_GPA == 0x12000u &&
+               DHW_STACK_TOP_GPA == 0x80000u && DHW_RAM_SIZE == 33554432u &&
+               DHW_COM1_PORT == 1016u && DHW_SHUTDOWN_PORT == 1540u && DHW_SHUTDOWN_VAL == 8192u &&
+               KVM_API_VERSION == 12 && KVM_GET_API_VERSION == 44544ul && KVM_CREATE_VM == 44545ul &&
+               KVM_CHECK_EXTENSION == 44547ul && KVM_CAP_IMMEDIATE_EXIT == 136 &&
+               KVM_GET_VCPU_MMAP_SIZE == 44548ul && KVM_GET_SUPPORTED_CPUID == 3221794309ul &&
+               KVM_CREATE_VCPU == 44609ul && KVM_SET_USER_MEMORY_REGION == 1075883590ul &&
+               KVM_CREATE_IRQCHIP == 44640ul && KVM_RUN == 44672ul &&
+               KVM_SET_REGS == 1083223682ul && KVM_GET_SREGS == 2167975555ul &&
+               KVM_SET_SREGS == 1094233732ul && KVM_SET_SIGNAL_MASK == 1074048651ul &&
+               KVM_SET_CPUID2 == 1074310800ul &&
+               sizeof(struct kvm_userspace_memory_region) == 32u &&
+               sizeof(struct kvm_cpuid2) == 8u && sizeof(struct kvm_cpuid_entry2) == 40u &&
+               offsetof(struct kvm_cpuid_entry2, index) == 4u &&
+               offsetof(struct kvm_cpuid_entry2, ebx) == 16u && offsetof(struct kvm_cpuid_entry2, ecx) == 20u &&
+               sizeof(struct kvm_segment) == 24u && sizeof(struct kvm_sregs) == 312u &&
+               offsetof(struct kvm_sregs, cs) == 0u && offsetof(struct kvm_sregs, ds) == 24u &&
+               offsetof(struct kvm_sregs, ss) == 120u && offsetof(struct kvm_sregs, cr0) == 224u &&
+               offsetof(struct kvm_sregs, cr3) == 240u && offsetof(struct kvm_sregs, cr4) == 248u &&
+               offsetof(struct kvm_sregs, efer) == 264u &&
+               sizeof(struct kvm_regs) == 144u && offsetof(struct kvm_regs, rsp) == 48u &&
+               offsetof(struct kvm_regs, rip) == 128u && offsetof(struct kvm_regs, rflags) == 136u &&
+               sizeof(struct kvm_run) == 2352u && offsetof(struct kvm_run, immediate_exit) == 1u &&
+               offsetof(struct kvm_run, exit_reason) == 8u && offsetof(struct kvm_run, io.direction) == 32u &&
+               offsetof(struct kvm_run, io.port) == 34u && offsetof(struct kvm_run, io.count) == 36u &&
+               offsetof(struct kvm_run, io.data_offset) == 40u && offsetof(struct kvm_run, mmio.phys_addr) == 32u &&
+               offsetof(struct kvm_run, mmio.data) == 40u && offsetof(struct kvm_run, mmio.len) == 48u &&
+               offsetof(struct kvm_run, mmio.is_write) == 52u &&
+               offsetof(struct kvm_signal_mask, sigset) == 4u &&
+               KVM_EXIT_IO == 2 && KVM_EXIT_MMIO == 6 && KVM_EXIT_INTR == 10 &&
+               KVM_EXIT_IO_IN == 0 && KVM_EXIT_IO_OUT == 1 &&
+               sizeof(struct itimerval) == 32u && ITIMER_REAL == 0 && sizeof(sigset_t) == 128u &&
+               SIG_BLOCK == 0 && SIG_SETMASK == 2 && SIGPIPE == 13 &&
+               (PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANONYMOUS) == 34 && MAP_SHARED == 1,
+               "Linux KVM UAPI layout and ioctl constants must match desktop_hw_vmm_kvm.aln");
 
-DhwVmmCtx *dhw_ctx_new(void) {
-    (void)signal(SIGPIPE, SIG_IGN);
-    DhwVmmCtx *ctx = (DhwVmmCtx *)calloc(1, sizeof *ctx);
-    if (!ctx) return NULL;
-    ctx->kvm_fd = ctx->vm_fd = ctx->vcpu_fd = -1;
-    ctx->run = MAP_FAILED;
-    ctx->ram = MAP_FAILED;
-    ctx->ss.snap_dir_fd = -1;
-    return ctx;
+static void dhw_sigalrm_noop(int sig) { (void)sig; }
+
+int dhw_ioctl_u64(int fd, uint64_t req, uint64_t arg) {
+    return ioctl(fd, (unsigned long)req, arg);
 }
 
-int dhw_vmm_open_kvm(DhwVmmCtx *ctx, const char *kvm_dev) {
-    const char *dev = (kvm_dev && kvm_dev[0]) ? kvm_dev : "/dev/kvm";
-    ctx->kvm_fd = open(dev, O_RDWR | O_CLOEXEC);
-    if (ctx->kvm_fd < 0) {
-        fprintf(stderr, "desktop_hw_vmm: cannot open %s: %s\n", dev, strerror(errno));
-        return EXIT_NO_KVM;
-    }
-    if (ioctl(ctx->kvm_fd, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return EXIT_NO_KVM;
-    ctx->vm_fd = ioctl(ctx->kvm_fd, KVM_CREATE_VM, 0);
-    if (ctx->vm_fd < 0 || ioctl(ctx->vm_fd, KVM_CREATE_IRQCHIP, 0) != 0) return 1;
-    ctx->ram = (uint8_t *)mmap(NULL, DHW_RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return (ctx->ram == MAP_FAILED) ? 1 : 0;
-}
-
-uint8_t *dhw_vmm_ram_ptr(DhwVmmCtx *ctx) { return ctx ? ctx->ram : NULL; }
-SnapState *dhw_vmm_ss_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->ss : NULL; }
-void dhw_mmio_reply(DhwVmmCtx *ctx, uint32_t val) {
-    if (ctx && ctx->run != MAP_FAILED) memcpy(ctx->run->mmio.data, &val, 4u);
-}
-
-static int setup_long_mode(int kvm_fd, int vcpu_fd, uint64_t entry_rip) {
-    uint64_t cr4_hardening = 0ull;
-    union {
-        struct kvm_cpuid2 hdr;
-        uint8_t raw[sizeof(struct kvm_cpuid2) + 256u * sizeof(struct kvm_cpuid_entry2)];
-    } cpuid;
-    memset(&cpuid, 0, sizeof cpuid);
-    cpuid.hdr.nent = 256u;
-    if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, &cpuid.hdr) == 0) {
-        if (ioctl(vcpu_fd, KVM_SET_CPUID2, &cpuid.hdr) != 0) return -1;
-        uint32_t nent = (cpuid.hdr.nent < 256u) ? cpuid.hdr.nent : 256u;
-        for (uint32_t i = 0; i < nent; ++i) {
-            if (cpuid.hdr.entries[i].function == 7u && cpuid.hdr.entries[i].index == 0u) {
-                if (cpuid.hdr.entries[i].ebx & (1u << 7))  cr4_hardening |= (1ull << 20);
-                if (cpuid.hdr.entries[i].ebx & (1u << 20)) cr4_hardening |= (1ull << 21);
-                if (cpuid.hdr.entries[i].ecx & (1u << 2))  cr4_hardening |= (1ull << 11);
-            }
-        }
-    }
-    struct kvm_sregs sregs;
-    if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) != 0) return -1;
-    sregs.cr3 = DHW_PML4_GPA;
-    sregs.cr4 = (1ull << 5) | cr4_hardening;
-    sregs.cr0 = (1ull << 0) | (1ull << 1) | (1ull << 5) | (1ull << 31);
-    sregs.efer = (1ull << 8) | (1ull << 10) | (1ull << 11);
-    struct kvm_segment cs = {.limit = 0xFFFFFFFFu, .selector = 0x08, .type = 11, .present = 1, .s = 1, .l = 1, .g = 1};
-    struct kvm_segment ds = {.limit = 0xFFFFFFFFu, .selector = 0x10, .type = 3, .present = 1, .db = 1, .s = 1, .g = 1};
-    sregs.cs = cs; sregs.ds = ds; sregs.es = ds; sregs.fs = ds; sregs.gs = ds; sregs.ss = ds;
-    if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) != 0) return -1;
-    struct kvm_regs regs;
-    memset(&regs, 0, sizeof regs);
-    regs.rip = entry_rip;
-    regs.rsp = DHW_STACK_TOP_GPA;
-    regs.rflags = 0x2ull;
-    return ioctl(vcpu_fd, KVM_SET_REGS, &regs);
-}
-
-int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip, int interactive, const char *snap_dir) {
-    struct kvm_userspace_memory_region mem = {
-        .slot = 0, .flags = 0, .guest_phys_addr = 0,
-        .memory_size = DHW_RAM_SIZE, .userspace_addr = (uint64_t)(uintptr_t)ctx->ram
-    };
-    if (ioctl(ctx->vm_fd, KVM_SET_USER_MEMORY_REGION, &mem) != 0 ||
-        (ctx->vcpu_fd = ioctl(ctx->vm_fd, KVM_CREATE_VCPU, 0)) < 0 ||
-        (ctx->run_sz = ioctl(ctx->kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0)) < (int)sizeof(struct kvm_run) ||
-        (ctx->run = (struct kvm_run *)mmap(NULL, (size_t)ctx->run_sz, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->vcpu_fd, 0)) == MAP_FAILED ||
-        setup_long_mode(ctx->kvm_fd, ctx->vcpu_fd, entry_rip) != 0) return -1;
-
-    if (sigemptyset(&ctx->alrm_set) != 0 || sigaddset(&ctx->alrm_set, SIGALRM) != 0) return -1;
-    ctx->interactive = interactive ? 1 : 0;
-    if (ctx->interactive) {
-        if (ioctl(ctx->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
-            fprintf(stderr, "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported\n");
-            return -1;
-        }
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_handler = dhw_sigalrm_noop;
-        if (sigemptyset(&sa.sa_mask) != 0 || sigaction(SIGALRM, &sa, NULL) != 0 ||
-            pthread_sigmask(SIG_BLOCK, &ctx->alrm_set, NULL) != 0) return -1;
-        _Static_assert(offsetof(struct kvm_signal_mask, sigset) == sizeof(uint32_t),
-                       "kvm_signal_mask.sigset must start at offset 4");
-        uint8_t kmask_buf[sizeof(uint32_t) + 8u];
-        memset(kmask_buf, 0, sizeof kmask_buf);
-        uint32_t kmask_len = 8u;
-        memcpy(kmask_buf, &kmask_len, sizeof kmask_len);
-        sigset_t cur_mask;
-        if (sigemptyset(&cur_mask) != 0 || pthread_sigmask(SIG_SETMASK, NULL, &cur_mask) != 0 ||
-            sigdelset(&cur_mask, SIGALRM) != 0) return -1;
-        memcpy(kmask_buf + offsetof(struct kvm_signal_mask, sigset), &cur_mask, 8u);
-        if (ioctl(ctx->vcpu_fd, KVM_SET_SIGNAL_MASK, kmask_buf) != 0) {
-            fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
-            return -1;
-        }
-        if (dhw_snap_init(&ctx->ss, snap_dir) != 0) return -1;
-        struct itimerval it = {.it_interval = {0, 10000}, .it_value = {0, 10000}};
-        if (setitimer(ITIMER_REAL, &it, NULL) != 0) return -1;
-    }
+int dhw_install_sigalrm_noop(const void *alrm_set) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = dhw_sigalrm_noop;
+    if (sigemptyset(&sa.sa_mask) != 0 || sigaction(SIGALRM, &sa, NULL) != 0 ||
+        pthread_sigmask(SIG_BLOCK, (const sigset_t *)alrm_set, NULL) != 0) return -1;
     return 0;
-}
-
-int dhw_vmm_step(DhwVmmCtx *ctx, uint64_t *mmio_out) {
-    int rrc = ioctl(ctx->vcpu_fd, KVM_RUN, 0);
-    if (rrc != 0) {
-        if (errno == EINTR) {
-            if (ctx->interactive) {
-                struct timespec zts = {0, 0};
-                while (sigtimedwait(&ctx->alrm_set, NULL, &zts) > 0) {}
-                ctx->run->immediate_exit = 0;
-            }
-            return 2;
-        }
-        fprintf(stderr, "desktop_hw_vmm: KVM_RUN failed: %s\n", strerror(errno));
-        return -1;
-    }
-    struct kvm_run *run = ctx->run;
-    if (run->exit_reason == KVM_EXIT_INTR) {
-        if (ctx->interactive) {
-            struct timespec zts = {0, 0};
-            while (sigtimedwait(&ctx->alrm_set, NULL, &zts) > 0) {}
-            run->immediate_exit = 0;
-        }
-        return 0;
-    }
-    if (run->exit_reason == KVM_EXIT_IO) {
-        size_t io_bytes = (size_t)run->io.size * (size_t)run->io.count;
-        if (run->io.data_offset >= (uint64_t)ctx->run_sz ||
-            io_bytes > (size_t)ctx->run_sz - (size_t)run->io.data_offset) return -1;
-        uint8_t *p = (uint8_t *)run + run->io.data_offset;
-        if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_COM1_PORT && run->io.size == 1) {
-            if (!ctx->interactive) {
-                for (uint32_t i = 0; i < run->io.count; ++i) putchar((int)p[i]);
-                fflush(stdout);
-            }
-        } else if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_SHUTDOWN_PORT &&
-                   run->io.size == 2 && run->io.count >= 1u) {
-            uint16_t v = 0; memcpy(&v, p, 2);
-            if (v == DHW_SHUTDOWN_VAL) return 1;
-        } else if (run->io.direction == KVM_EXIT_IO_IN) {
-            memset(p, 0, io_bytes);
-        }
-        return 0;
-    }
-    if (run->exit_reason == KVM_EXIT_MMIO) {
-        if (run->mmio.len != 4u) return -1;
-        uint32_t val = 0u;
-        if (run->mmio.is_write) memcpy(&val, run->mmio.data, 4u);
-        mmio_out[0] = (uint64_t)run->mmio.phys_addr;
-        mmio_out[1] = (uint64_t)run->mmio.is_write;
-        mmio_out[2] = (uint64_t)val;
-        return 4;
-    }
-    fprintf(stderr, "desktop_hw_vmm: unexpected KVM exit_reason=%u\n", run->exit_reason);
-    return -1;
-}
-
-int dhw_vmm_finish_and_free(DhwVmmCtx *ctx, int rc) {
-    if (!ctx) return rc;
-    if (ctx->interactive) {
-        struct itimerval off_it;
-        memset(&off_it, 0, sizeof off_it);
-        (void)setitimer(ITIMER_REAL, &off_it, NULL);
-        dhw_snap_cleanup(&ctx->ss);
-    }
-    if (ctx->run != MAP_FAILED && ctx->run_sz > 0) munmap(ctx->run, (size_t)ctx->run_sz);
-    if (ctx->vcpu_fd >= 0) close(ctx->vcpu_fd);
-    if (ctx->ram != MAP_FAILED) munmap(ctx->ram, DHW_RAM_SIZE);
-    if (ctx->vm_fd >= 0) close(ctx->vm_fd);
-    if (ctx->kvm_fd >= 0) close(ctx->kvm_fd);
-    free(ctx);
-    return rc;
 }

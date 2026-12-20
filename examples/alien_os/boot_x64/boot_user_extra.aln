@@ -168,7 +168,49 @@
         (put-u64! out 0 0)
         (put-u64! out 8 op)
         (put-u64! out 24 0)
-        (return 0)))))
+        (return 0)))
+
+    ;; Validate/update the moved page word for mover-worker BENCH_SEND(4) / BENCH_RECV(5).
+    ;; i < 0 initializes BENCH_SEND token; i >= 0 verifies token+step and writes token+step+1.
+    ;; Returns 0 on ok or nonzero exit status (4 or 5) on mismatch.
+    (def uex_mover_bench_prep ((page (slice u8 mut)) (role i64) (i i64) (token i64)) -> i64
+      (if (< (len page) 8) (return 5))
+      (if (< i 0)
+        (progn
+          (put-u64! page 0 token)
+          (return (if (= (load-u64 page 0) token) 0 4))))
+      (let* ((step i64 (+ (* 2 i) (if (= role 5) 1 0)))
+             (want i64 (+ token step))
+             (next i64 (+ want 1)))
+        (if (!= (load-u64 page 0) want) (return 5))
+        (put-u64! page 0 next)
+        (return (if (= (load-u64 page 0) next) 0 5))))
+
+    ;; Unified rogue-fault syscall step driver for ROGUE_POINTERS(15) and denial pre-checks.
+    ;; out[40]: {act(0=syscall 1=exit 2=fault), op_or_code, a0, a1, a2}.
+    (def uex_rogue_step ((out (slice u8 mut)) (step i64) (prev_rc i64) (role i64)) -> i64
+      (if (< (len out) 40) (return -1))
+      (if (= role 15)
+        (let* ((_ i64 (call-leaf uex_ptr_check_step out step prev_rc))
+               (a1 i64 (load-u64 out 16))
+               (a2 i64 (load-u64 out 24)))
+          (put-u64! out 16 0)
+          (put-u64! out 24 a1)
+          (put-u64! out 32 a2)
+          (return 0)))
+      (if (and (> step 0) (!= prev_rc -13))
+        (progn (put-u64! out 0 1) (put-u64! out 8 7) (return 0)))
+      (if (= step 0)
+        (progn (put-u64! out 0 0) (put-u64! out 8 9) (put-u64! out 16 0)
+               (put-u64! out 24 0) (put-u64! out 32 0) (return 0)))
+      (if (= step 1)
+        (progn (put-u64! out 0 0) (put-u64! out 8 6) (put-u64! out 16 1)
+               (put-u64! out 24 1073807360) (put-u64! out 32 1073807360) (return 0)))
+      (if (= step 2)
+        (progn (put-u64! out 0 0) (put-u64! out 8 1) (put-u64! out 16 0)
+               (put-u64! out 24 0) (put-u64! out 32 0) (return 0)))
+      (put-u64! out 0 2)
+      (return 0))))
 
 ;; Combined freestanding Ring-3 user-extra leaf source list.
 (def xa-boot-user-extra-src ()
@@ -176,7 +218,7 @@
 
 ;; Public exported ABI symbols of user-extra-leaves.o.
 (def xa-boot-user-extra-exports ()
-  '("uex_kv_req_zero" "uex_demo_step" "uex_ptr_check_step"))
+  '("uex_kv_req_zero" "uex_demo_step" "uex_mover_bench_prep" "uex_rogue_step"))
 
 ;; Emit freestanding Ring-3 user-extra-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-boot-emit-user-extra (raw wrapper mir-x64) !fs-rw
