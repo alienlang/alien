@@ -9,7 +9,7 @@
 ;;; `attrs` is empty except for cat/softmax (axis), slice (axis,start,end,step), permute
 ;;; (axes), layer_norm (normalized_shape,eps), embedding_bag (mode,last), and reductions
 ;;; (axes,keepdim). Axes and slice bounds are normalized; empty reduction axes mean all.
-;;; split and transpose are normalized to slice and permute by the exporter. The recipe
+;;; Bundle producers normalize split and transpose to slice and permute. The recipe
 ;;; artifact carries checked PLAN_CREATE lines, register/descriptor order, and the weights' SHA-256.
 ;;; CPU-only daemon operations are recorded in the recipe and rejected on CUDA before open.
 
