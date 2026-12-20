@@ -812,17 +812,20 @@
                (not (equal fn-res (list 126))))))
         (t nil)))))
 ;; Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
-;; (S R alloca-map fp-p calls-p).
-(def xa-be-wasm-scan-fn (blks i n fn-res mc s r am fpp cp)
+;; Scan blocks of a function once to compute `(S R alloca-map fp-p calls-p trunc-p)`.
+(def- xa-be-wasm-scan-fn-ex (blks i n fn-res mc s r am fpp cp trp)
   (if (fx>= i n)
-    (list s r am fpp cp)
+    (list s r am fpp cp trp)
     (let* ((b (xa-air-v-blk-at blks i))
            (insts (xa-air-blk-insts b))
            (tm (xa-air-blk-term b))
-           (res (xa-be-wasm-scan-insts insts 0 (xa-air-v-ninsts insts) mc s r am fpp cp))
+           (res (xa-be-wasm-scan-insts insts 0 (xa-air-v-ninsts insts) mc s r am fpp cp trp))
            (s2 (let ((ts (xa-be-wasm-term-stage tm mc))) (if (fx> ts (nth 0 res)) ts (nth 0 res))))
            (cp2 (or (nth 4 res) (xa-be-wasm-term-calls-p tm fn-res mc))))
-      (xa-be-wasm-scan-fn blks (fx+ i 1) n fn-res mc s2 (nth 1 res) (nth 2 res) (nth 3 res) cp2))))
+      (xa-be-wasm-scan-fn-ex blks (fx+ i 1) n fn-res mc s2 (nth 1 res) (nth 2 res) (nth 3 res) cp2 (nth 5 res)))))
+;; (S R alloca-map fp-p calls-p trunc-p).
+(def xa-be-wasm-scan-fn (blks i n fn-res mc s r am fpp cp)
+  (xa-be-wasm-scan-fn-ex blks i n fn-res mc s r am fpp cp nil))
 ;; Shadow-stack bytes a function that makes calls reserves for its own engine frame: 10 bytes per wasm param or local
 ;; plus 128, 16-aligned. V8's baseline frames measure about 8.3 bytes per local, so the 960 KiB above the red zone
 ;; holds less recursion than V8's default 984 KiB stack, and deep Alien recursion raises the recoverable Stack overflow
@@ -894,9 +897,9 @@
       (xa-be-wasm-nl-layer fns known nogc)
       (xa-be-wasm-nl-layer fns known nogc))))
 ;; Scan instructions of one block (see xa-be-wasm-scan-fn).
-(def- xa-be-wasm-scan-insts (insts i n mc s r am fpp cp)
+(def- xa-be-wasm-scan-insts (insts i n mc s r am fpp cp trp)
   (if (fx>= i n)
-    (list s r am fpp cp)
+    (list s r am fpp cp trp)
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (str (xa-air-inst-op ins)))
            (st (xa-be-wasm-inst-stage ins mc))
@@ -908,7 +911,7 @@
                   0))
            (am1 (if alloca-p (put am (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) r) am)))
       (xa-be-wasm-scan-insts insts (fx+ i 1) n mc s1 (fx+ r asz) am1 (or fpp (equal op "l.fp.get"))
-        (or cp (xa-be-a64-ev-call-op-p op))))))
+        (or cp (xa-be-a64-ev-call-op-p op)) (or trp (equal op "l.trunc"))))))
 ;; Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 (def- xa-be-wasm-bparams (blks i n m)
   (if (fx>= i n)
@@ -1069,6 +1072,7 @@
       (xa-be-wasm-mput "valtbl" valtbl)
       (xa-be-wasm-mput "b01" (xa-be-wasm-b01-blks blks 0 nb (map)))
       (xa-be-wasm-mput "zext-ld" (if (and (xa-be-wasm-o mc "o2") (not fn-cmp) (not rt-p)) (xa-be-wasm-zext-only-loads fn) nil))
+      (xa-be-wasm-mput "sttr-m" (if (and (nth 5 scan) (xa-be-wasm-o mc "o2") (not fn-cmp) (not rt-p)) (xa-be-x64-store-only-truncs-set fn) nil))
       (xa-be-wasm-mput "kconst" kc)
       (xa-be-wasm-mput "tree" trees)
       (xa-be-wasm-mput "vpair-pos" (car vpair)) (xa-be-wasm-mput "dead-add16" (cdr vpair))

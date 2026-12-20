@@ -1091,7 +1091,7 @@
 
 ;; Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
 (def- xa-be-a64-emit-fn-body-ex
-  (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p cmod1 ev-p)
+  (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p has-tr-p cmod1 ev-p)
   (let* ((fname (xa-air-fn-name air-l-fn))
          (fn-lbl (xa-be-a64-fn-lbl fname fn-lbl-map))
          (fattrs (xa-air-fn-attrs air-l-fn))
@@ -1117,8 +1117,10 @@
                        (not (and (stringp fname)
                                  (or (and (fx>= (len fname) 3) (string-eq-at fname 0 "rt_"))
                                      (and (fx>= (len fname) 6) (string-eq-at fname 0 "xa_rt_")))))))
+         (sttr-m (if (and has-tr-p (xa-air-v-has-attr-p fattrs "loop-opt"))
+                   (xa-be-x64-store-only-truncs air-l-fn ra-res loc-map vmap t 16 17) nil))
          (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p
-                   ev-p zext-m mem16-p))
+                   ev-p zext-m mem16-p sttr-m))
          (st0 (list nil nil (xa-dws-x64-reset (cdr epi-r))))
          (st1 (xa-be-a64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-a64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map use-cnt-m st1))
@@ -2261,6 +2263,7 @@
              (use-cnt-m (cons vmap (xa-be-a64-count-fn-uses-v blks nblks vmap n-vregs)))
              (has-sw (nth 2 fscan))
              (has-fp (nth 3 fscan))
+             (has-tr (if (fx> (xa-list-len fscan) 4) (nth 4 fscan) t))
              (bjoin-m0 (xa-be-a64-build-bool-joins blks 0 nblks use-cnt-m (map)))
              (bjoin-m (if (fx= (map-len bjoin-m0) 0) nil bjoin-m0))
              (emit-ord0 (xa-be-a64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))
@@ -2269,7 +2272,7 @@
              (leaf-cabi-p (not (null leaf-plan)))
              (fr0 (xa-be-a64-build-frame-with-scan air-l-fn mfn ra-res (nth 2 mir-res) fscan leaf-cabi-p))
              (em0r (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr0 target clo-self-vids
-                     fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1 ev-p))
+                     fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw has-tr cmod1 ev-p))
              (em0 (xa-be-a64-ev-strip-em ev-p em0r))
              (need-retry (and (xa-be-a64-fr-frameless-p fr0) (xa-be-a64-ir-uses-neg-fp-p (car em0))))
              (fr (if need-retry
@@ -2277,7 +2280,7 @@
                    fr0))
              (emr (if need-retry
                     (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids
-                      fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1 ev-p)
+                      fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw has-tr cmod1 ev-p)
                     em0r))
              (em (if need-retry (xa-be-a64-ev-strip-em ev-p emr) em0))
              (safe-slot-min (cond
