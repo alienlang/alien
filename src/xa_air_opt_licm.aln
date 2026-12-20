@@ -82,7 +82,7 @@
 (def xa-air-opt-licm-free-op-p (op)
   (or (equal op "h.const") (equal op "l.val.bits") (equal op "l.fix.word")))
 ;; True when an operand is an SSA variable reference.
-(def xa-air-opt-licm-var-p (opnd) (and (pairp opnd) (eq (car opnd) 'var)))
+(def xa-air-opt-licm-var-p (opnd) (eq (xa-air-v-op-tag opnd) 'var))
 ;; True when an operand list holds no SSA variable reference (an all-immediate constant computation).
 (def xa-air-opt-licm-no-vars-p (args)
   (cond ((null args) t) ((xa-air-opt-licm-var-p (car args)) nil) (t (xa-air-opt-licm-no-vars-p (cdr args)))))
@@ -244,8 +244,8 @@
     acc
     (let* ((a (car args))
            (r (cond
-                ((and (pairp a) (eq (car a) 'blk-ref)) a)
-                ((and (pairp a) (eq (car a) 'sw-arm)) (nth 2 a))
+                ((eq (xa-air-v-op-tag a) 'blk-ref) a)
+                ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a))
                 (t nil))))
       (if (and (pairp r) (eq (car r) 'blk-ref) (equal (nth 1 r) hname))
         (xa-air-opt-licm-refs-to (cdr args) hname (cons (nth 2 r) acc))
@@ -880,7 +880,7 @@
     (let ((a (car args)))
       (cond
         ((xa-air-opt-licm-var-p a) (xa-air-opt-licm-term-vars (cdr args) (cons (nth 1 a) acc)))
-        ((and (pairp a) (eq (car a) 'blk-ref)) (xa-air-opt-licm-term-vars (xa-append-fast (nth 2 a) (cdr args)) acc))
+        ((eq (xa-air-v-op-tag a) 'blk-ref) (xa-air-opt-licm-term-vars (xa-append-fast (nth 2 a) (cdr args)) acc))
         ((and (pairp a) (eq (car a) 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref))
          (xa-air-opt-licm-term-vars (xa-append-fast (nth 2 (nth 2 a)) (cdr args)) acc))
         (t (xa-air-opt-licm-term-vars (cdr args) acc))))))
@@ -2389,8 +2389,8 @@
              (let ((as (xa-air-inst-args ins)))
                (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (nth 1 as) '(imm-i 3)))))
       (let ((inner (xa-air-r8us-len-root0 (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ins))) dset h cx)))
-        (cond ((and (pairp inner) (eq (car inner) 'pvec-len)) (cons 'pvec-len8 (cdr inner)))
-              ((and (pairp inner) (eq (car inner) 'inv-var)) (cons 'inv-len8 (cdr inner)))
+        (cond ((eq (xa-air-v-op-tag inner) 'pvec-len) (cons 'pvec-len8 (cdr inner)))
+              ((eq (xa-air-v-op-tag inner) 'inv-var) (cons 'inv-len8 (cdr inner)))
               (t nil)))
       (xa-air-r8us-len-root0 vn dset h cx))))
 ;; Compute proven signed upper bound for SSA var `vn` from `(range lo hi)` on `val (fix)` params + small `l.add` offset.
@@ -2956,3 +2956,4 @@
             (if (null pinfo) nil
               (let ((sp (fx/ (if is-ge (fx- cv 1) cv) coeff)))
                 (if (fx>= sp 1) (list sp pinfo (nth 2 mtas) ckd pbid) nil)))))))))
+

@@ -1,0 +1,168 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression suite for Round-5 Havlak general-purpose compiler optimizations:
+;;   1) `'vlen` inductive GFP i32-range elision (positive + overflow trap)
+;;   2) `r5-sat-sub-fn` dominating `sat_sub(len, S)` & 2-pred `ldom` join (positive + negative OOB/neg-idx)
+;;   3) `r3if` multi-pred non-negative `lo` + neg-idx merge `pk` (positive + negative `lo < 0` trap)
+;;   4) `r2hb` worklist `up-mon` BCE with 3-insn bitwise guard `((lim - bd) | a0) >= 0` (positive + OOB/neg-idx)
+;;   5) `r2h-emit-or-shl` unscaling `l.sar (l.or (l.shl lo 3) (l.shl (l.select c a b) 16)) 3` (positive + i32 overflow trap)
+
+;; Stride-8 loop exercising `'vlen` inductive GFP (`nid = last-id + 8`, guarded by `nid + 5 < len(f)`).
+(def- vlen-stride-loop ((f !i32-vec) (rem i64) (last-id i64)) -> !i32-vec
+  (if (fx<= rem 0)
+    f
+    (let* ((nid (fx+ last-id 8))
+           ((f1 !i32-vec) (i32-vec-set f 0 nid))
+           ((f2 !i32-vec) (i32-vec-set f1 (fx+ nid 5) rem))
+           ((f3 !i32-vec) (i32-vec-set f2 (fx+ nid 4) nid)))
+      (vlen-stride-loop f3 (fx- rem 1) nid))))
+
+;; Negative test for `'vlen` GFP: `last-id` is NOT vec-len-guarded and overflows `i32` (`2^31-1`).
+(def- vlen-ovf-loop ((f !i32-vec) (rem i64) (last-id i64)) -> !i32-vec
+  (if (fx<= rem 0)
+    f
+    (let* ((nid (fx+ last-id 8))
+           ((f1 !i32-vec) (i32-vec-set f 0 nid)))
+      (vlen-ovf-loop f1 (fx- rem 1) nid))))
+
+;; Downward scan exercising `r5-sat-sub-fn` (`w >= 16` rewrites `(w+2) < sat_sub(len,4)` -> `(w+6) < len`).
+(def- sat-down-scan ((f &i32-vec) (w i64) (acc i64)) -> i64
+  (if (fx< w 16)
+    acc
+    (let ((a (i32-vec-ref f (fx+ w 2)))
+          (b (i32-vec-ref f (fx+ w 6))))
+      (sat-down-scan f (fx- w 8) (fx+ acc (fx+ a b))))))
+
+;; Negative test for `r5-sat-sub-fn`: signed `x` can be negative so `(x + 2) < sat_sub(len, 4)` must NOT fold to `(x + 6) < len`.
+(def- sat-neg-idx ((f &i32-vec) (x i64)) -> i64
+  (fx+ (i32-vec-ref f (fx+ x 2)) (i32-vec-ref f (fx+ x 6))))
+
+;; Exercises 2-pred `ldom` join (`len >= 22`) eliminating `sat_sub(len, 2)` in stack-pop loop.
+(def- sat-ldom-pop ((f !i32-vec) (flag i64) (sp i64) (acc i64)) -> i64
+  (let* (((f1 !i32-vec) (if (fx= flag 0)
+                          (i32-vec-set f 21 7)
+                          (i32-vec-set f 21 9))))
+    (sat-ldom-pop-lp f1 sp acc)))
+
+;; Helper pop loop reading 3 contiguous slots `[sp-3, sp-1]` after `len >= 22`.
+(def- sat-ldom-pop-lp ((f &i32-vec) (sp i64) (acc i64)) -> i64
+  (if (fx<= sp 3)
+    acc
+    (let* ((nsp (fx- sp 3))
+           (a (i32-vec-ref f nsp))
+           (b (i32-vec-ref f (fx+ nsp 1)))
+           (c (i32-vec-ref f (fx+ nsp 2))))
+      (sat-ldom-pop-lp f nsp (fx+ acc (fx+ a (fx+ b c)))))))
+
+;; Union-find root helper for `r3if` multi-pred non-neg `lo` + neg-idx merge `pk` test.
+(def- uf-chase ((f &i32-vec) (x i64)) -> i64
+  (let ((p (i32-vec-ref f (fx+ x 4))))
+    (if (fx= p x) x (uf-chase f p))))
+
+;; Exercises `r3if` with multi-pred header `lo = w >= 16` and `ydash` from fast `(iter+4) < len` or slow `uf-chase`.
+(def- r3if-interval-work ((f !i32-vec) (w i64) (last-w i64) (eo i64) (acc i64)) -> i64
+  (cond
+    ((fx< w 16) acc)
+    ((fx= eo 0) (r3if-interval-work f (fx- w 8) last-w 0 acc))
+    (t
+     (let* ((iter (i32-vec-ref f eo))
+            (nxt (i32-vec-ref f (fx+ eo 1)))
+            (pi (i32-vec-ref f (fx+ iter 4)))
+            (ydash (if (fx= pi iter) iter (uf-chase f pi))))
+       (if (and (fx<= w ydash) (fx<= ydash last-w))
+         (if (fx= ydash w)
+           (r3if-interval-work f w last-w nxt acc)
+           (let ((v (i32-vec-ref f ydash)))
+             (r3if-interval-work f w last-w nxt (fx+ acc v))))
+         (r3if-interval-work f w last-w nxt acc))))))
+
+;; Negative test for `r3if`: `lo` can be negative so `lo < x <= hi` does NOT imply `x >= 0`.
+(def- r3if-neg-lo ((f &i32-vec) (lo i64) (hi i64) (x i64)) -> i64
+  (let ((p (i32-vec-ref f (fx+ x 4))))
+    (if (and (fx<= lo x) (fx<= x hi))
+      (if (fx= x lo) p (fx+ p (i32-vec-ref f x)))
+      p)))
+
+;; Nested worklist loop exercising `r2hb` `up-mon` BCE (`wlh < pl-end`, inner loop grows `pl-end += 1`).
+(def- wl-drain ((f !i32-vec) (wlh i64) (eo i64) (pl-end i64)) -> !i32-vec
+  (if (fx= eo 0)
+    (if (fx>= wlh pl-end)
+      (i32-vec-set f 2 pl-end)
+      (let* ((x (i32-vec-ref f wlh))
+             (e0 (i32-vec-ref f (fx+ x 1))))
+        (wl-drain f (fx+ wlh 1) e0 pl-end)))
+    (let* ((y (i32-vec-ref f eo))
+           (nxt (i32-vec-ref f (fx+ eo 1))))
+      (if (fx= (i32-vec-ref f y) 99)
+        (wl-drain f wlh nxt pl-end)
+        (let* (((f1 !i32-vec) (i32-vec-set f y 99))
+               ((f2 !i32-vec) (i32-vec-set f1 pl-end y)))
+          (wl-drain f2 wlh nxt (fx+ pl-end 1)))))))
+
+;; Packed u16 stream writer exercising `r2h-emit-or-shl` (`l.sar (l.or (l.shl lo 3) (l.shl (l.select ...) 16)) 3`).
+(def- pack-u16-loop ((dst !i32-vec) (src &i32-vec) (i i64) (n i64) (bi i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((bb (fx- (i32-vec-ref src i) 1))
+           (wi (fx+ 4 (fxshr bi 1)))
+           ((d1 !i32-vec)
+            (if (fx= (fxand bi 1) 0)
+              (i32-vec-set dst wi bb)
+              (let ((lo (i32-vec-ref dst wi))
+                    (hi (if (fx>= bb 32768) (fx- bb 65536) bb)))
+                (i32-vec-set dst wi (fxor lo (fxshl hi 16)))))))
+      (pack-u16-loop d1 src (fx+ i 1) n (fx+ bi 1)))))
+
+;; Helper returning 1 if `thunk` traps via `xa-try`, else 0.
+(def- traps? ((thunk (fn () i64))) -> i64 !try
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'err)) 1 0)))
+
+;; Execute all positive and negative regression checks and return deterministic summary string.
+(def main () -> str !try
+  (let* (;; 1. 'vlen positive + negative overflow trap
+         ((vf0 !i32-vec) (vlen-stride-loop (i32-vec-make 128 0) 10 16))
+         (vlen-ok (fx+ (i32-vec-ref vf0 0) (fx+ (i32-vec-ref vf0 100) (i32-vec-ref vf0 101))))
+         (vlen-trap (traps? (lambda () -> i64
+                              (let (((vf1 !i32-vec) (vlen-ovf-loop (i32-vec-make 8 0) 2 2147483640)))
+                                (i32-vec-ref vf1 0)))))
+         ;; 2. r5-sat-sub positive + negative OOB / neg-idx traps + 2-pred ldom
+         ((sf0 !i32-vec) (i32-vec-make 40 3))
+         (sat-ok (sat-down-scan sf0 32 0))
+         (sat-neg-oob (traps? (lambda () -> i64 (sat-neg-idx (i32-vec-make 4 1) -2))))
+         (sat-tiny-oob (traps? (lambda () -> i64 (sat-down-scan (i32-vec-make 20 1) 16 0))))
+         ((pf0 !i32-vec) (i32-vec-make 32 2))
+         (ldom-ok (fx+ (sat-ldom-pop pf0 0 12 0) (sat-ldom-pop (i32-vec-make 32 2) 1 12 0)))
+         ;; 3. r3if positive + negative lo < 0 check
+         ((rf0 !i32-vec) (i32-vec-make 64 0))
+         ((rf1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set rf0 40 24) 41 42) 42 32))
+         ((rf2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set rf1 28 24) 36 24) 24 111))
+         (r3if-ok (r3if-interval-work rf2 16 40 40 0))
+         (r3if-neg-ok (r3if-neg-lo (i32-vec-make 8 5) -10 0 -5))
+         (r3if-neg-oob (traps? (lambda () -> i64 (r3if-neg-lo (i32-vec-make 4 5) -10 0 -5))))
+         ;; 4. worklist up-mon positive + negative wlh<0 & pl-end>len traps
+         ((wf0 !i32-vec) (i32-vec-make 32 0))
+         ((wf1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set wf0 10 12) 11 16) 16 14))
+         ((wf2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set wf1 17 0) 20 10) 15 0))
+         ((wf3 !i32-vec) (wl-drain wf2 20 0 21))
+         (wl-ok (fx+ (i32-vec-ref wf3 2) (fx+ (i32-vec-ref wf3 14) (i32-vec-ref wf3 21))))
+         (wl-oob (traps? (lambda () -> i64
+                           (let (((wbad !i32-vec) (wl-drain (i32-vec-make 8 0) 0 0 12)))
+                             (i32-vec-ref wbad 2)))))
+         (wl-neg (traps? (lambda () -> i64
+                           (let (((wbad !i32-vec) (wl-drain (i32-vec-make 8 0) -20 0 2)))
+                             (i32-vec-ref wbad 2)))))
+         ;; 5. r2h-emit-or-shl positive + negative i32 overflow trap
+         ((ps0 !i32-vec) (i32-vec-make 6 1))
+         ((ps1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ps0 0 1) 1 32768) 2 32769))
+         ((ps2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ps1 3 65536) 4 43) 5 100))
+         ((pd0 !i32-vec) (pack-u16-loop (i32-vec-make 16 0) ps2 0 6 0))
+         (pack-ok (fx+ (i32-vec-ref pd0 4) (fx+ (i32-vec-ref pd0 5) (i32-vec-ref pd0 6))))
+         (pack-ovf (traps? (lambda () -> i64
+                             (let* (((bs !i32-vec) (i32-vec-set (i32-vec-make 2 1) 1 200001))
+                                    ((bd !i32-vec) (pack-u16-loop (i32-vec-make 16 0) bs 0 2 0)))
+                               (i32-vec-ref bd 4))))))
+    (cat "vlen=" (str vlen-ok) "," (str vlen-trap)
+         " sat=" (str sat-ok) "," (str sat-neg-oob) "," (str sat-tiny-oob) "," (str ldom-ok)
+         " r3if=" (str r3if-ok) "," (str r3if-neg-ok) "," (str r3if-neg-oob)
+         " wl=" (str wl-ok) "," (str wl-oob) "," (str wl-neg)
+         " pack=" (str pack-ok) "," (str pack-ovf))))
