@@ -3,6 +3,7 @@
 
 (import touch.ambp_stream :as s)
 
+;; Fail closed with diagnostic message when predicate ok is false.
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok
     0
@@ -11,9 +12,11 @@
       (error msg)
       1)))
 
+;; Feed a list of AMBS chunks sequentially into reader r.
 (def- feed-all ((r s/AmbsReader) (cs (list s/AmbsChunk))) -> s/AmbsReader
   (if (null cs) r (feed-all (s/ambs-reader-feed r (car cs)) (cdr cs))))
 
+;; Build a valid tot-chunk AMBS metadata sequence for (ep, sq).
 (def- make-chunks ((ep i64) (sq i64) (idx i64) (tot i64) (rst bool)
                    (ops i64) (pb i64) (acc (list s/AmbsChunk))) -> (list s/AmbsChunk)
   (if (>= idx tot)
@@ -23,6 +26,7 @@
       (make-chunks ep sq (+ idx 1) tot rst ops pb
                    (cons (s/make-ambschunk fl ep sq idx tot ops pb) acc)))))
 
+;; Format an AotLineHit lookup result as "file:line:col" or "none".
 (def- fmt-hit ((o s/AotLineHit)) -> str
   (match o
     ((s/LineNone) "none")
@@ -30,13 +34,9 @@
                         (str (s/aotlineentry-line e)) ":"
                         (str (s/aotlineentry-col e))))))
 
+;; Emit AMBS v2 reader differential parity lines matching C11 test_ambp_stream --parity.
 (def- emit-parity () -> i64 !io
-  (let* ((c1 (s/ambs-chunk-count 0 1024))
-         (c2 (s/ambs-chunk-count 1024 1024))
-         (c3 (s/ambs-chunk-count 1025 1024))
-         (c4 (s/ambs-chunk-count 65536 1024))
-         (c5 (s/ambs-chunk-count 65537 1024))
-         (r0 (s/ambs-reader-init 32768))
+  (let* ((r0 (s/ambs-reader-init 32768))
          (ok-r (feed-all r0 (make-chunks 7 42 0 5 t 1000 4096 nil)))
          ;; Out-of-order chunk 2 before chunk 1 -> sticky abort
          (bad-ooo (feed-all r0 (list (s/make-ambschunk 3 7 42 0 3 10 100)
@@ -49,17 +49,7 @@
          ;; Post-completion extra chunk -> sticky abort
          (bad-extra (s/ambs-reader-feed ok-r (s/make-ambschunk 0 7 42 0 1 1 8)))
          ;; Chunk 0 larger than the 64-byte buffer -> atomic abort with no frame field bound
-         (oom0 (s/ambs-reader-feed (s/ambs-reader-init 64) (s/make-ambschunk 3 7 42 0 2 10 100)))
-         ;; AOT line map lookup
-         (lm (list (s/make-aotlineentry 1 0 0 10 4)
-                   (s/make-aotlineentry 1 32 0 14 8)
-                   (s/make-aotlineentry 1 96 0 21 2)
-                   (s/make-aotlineentry 2 16 1 55 1)))
-         (l1 (s/aot-lookup-line lm 1 48))
-         (l2 (s/aot-lookup-line lm 1 96))
-         (l3 (s/aot-lookup-line lm 2 8))
-         (l4 (s/aot-lookup-line lm 2 100)))
-    (print (cat "CNT " (str c1) " " (str c2) " " (str c3) " " (str c4) " " (str c5)))
+         (oom0 (s/ambs-reader-feed (s/ambs-reader-init 64) (s/make-ambschunk 3 7 42 0 2 10 100))))
     (print (cat "OK comp=" (if (s/ambs-reader-complete? ok-r) "1" "0")
                 " ab=" (if (s/ambs-reader-aborted? ok-r) "1" "0")
                 " bytes=" (str (s/ambsreader-dst-used ok-r))
@@ -75,14 +65,18 @@
                 " rst=" (if (s/ambsreader-full-reset oom0) "1" "0") " used=" (str (s/ambsreader-dst-used oom0))
                 " ops=" (str (s/ambsreader-total-ops oom0)) " comp=" (if (s/ambsreader-complete oom0) "1" "0")
                 " ab=" (if (s/ambsreader-aborted oom0) "1" "0")))
-    (print (cat "LM " (fmt-hit l1) " " (fmt-hit l2) " " (fmt-hit l3) " " (fmt-hit l4)))
     0))
 
+;; Entry point: emit --parity vectors or verify AMBS v2 multi-chunk, fail-closed guards, and AOT line map.
 (def xa-cli-main () -> i64 !io
   (let ((args (cdr (sys-argv))))
     (if (and (not (null args)) (equal (car args) "--parity"))
       (emit-parity)
       (let* ((r (feed-all (s/ambs-reader-init 65536) (make-chunks 3 99 0 8 t 625 4096 nil)))
+             (lm-sorted (list (s/make-aotlineentry 1 0 0 10 4)
+                              (s/make-aotlineentry 1 32 0 14 8)
+                              (s/make-aotlineentry 1 96 0 21 2)
+                              (s/make-aotlineentry 2 16 1 55 1)))
              (lm-unsorted (list (s/make-aotlineentry 2 0 1 50 1)
                                 (s/make-aotlineentry 1 64 0 20 3)
                                 (s/make-aotlineentry 1 16 0 10 1)
@@ -90,6 +84,15 @@
              (u1 (s/aot-lookup-line lm-unsorted 1 100))
              (u2 (s/aot-lookup-line lm-unsorted 1 32))
              (u3 (s/aot-lookup-line lm-unsorted 1 8)))
+        (need (= (s/ambs-chunk-count 0 1024) 1) "chunk-count(0, 1024) == 1")
+        (need (= (s/ambs-chunk-count 1024 1024) 1) "chunk-count(1024, 1024) == 1")
+        (need (= (s/ambs-chunk-count 1025 1024) 2) "chunk-count(1025, 1024) == 2")
+        (need (= (s/ambs-chunk-count 65536 1024) 64) "chunk-count(65536, 1024) == 64")
+        (need (= (s/ambs-chunk-count 65537 1024) 0) "chunk-count(65537, 1024) == 0 (> max chunks)")
+        (need (equal (fmt-hit (s/aot-lookup-line lm-sorted 1 48)) "0:14:8") "sorted linemap fn=1 pc=48")
+        (need (equal (fmt-hit (s/aot-lookup-line lm-sorted 1 96)) "0:21:2") "sorted linemap fn=1 pc=96")
+        (need (equal (fmt-hit (s/aot-lookup-line lm-sorted 2 8)) "none") "sorted linemap fn=2 pc=8")
+        (need (equal (fmt-hit (s/aot-lookup-line lm-sorted 2 100)) "1:55:1") "sorted linemap fn=2 pc=100")
         (need (s/ambs-reader-complete? r) "8-chunk 5000-op frame completes")
         (need (= (s/ambsreader-total-ops r) 5000) "5000 ops conserved")
         (need (= (s/ambsreader-dst-used r) 32768) "32768 bytes conserved")

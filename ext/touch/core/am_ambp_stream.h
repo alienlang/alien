@@ -1,7 +1,9 @@
 /*
- * ext/touch/core/am_ambp_stream.h -- Wave 12C:
- *   1. Fail-Closed Multi-Chunk AMBP Streaming Envelope (AMBS v2, CONTINUES)
- *   2. Compact Read-Only AOT Source-Location Line Map (O(log N) binary search)
+ * ext/touch/core/am_ambp_stream.h -- Wave 12C (C11 host bridge):
+ *   Fail-Closed Multi-Chunk AMBP Streaming Envelope (AMBS v2, CONTINUES)
+ *   and Host Monotonic Admission Gate.
+ *   (Chunk count, chunk metadata/flags, and AOT source-location line map live
+ *    in Pure Alien lib/touch/ambp_stream.aln.)
  *
  * Strictly freestanding C11: 0 malloc, 0 libc, 0 static mutable globals.
  * Preserves frozen AMBP v1 single-chunk compatibility and 0 impact on AM_SLAB_WIDGET.
@@ -53,18 +55,6 @@ typedef struct {
     uint8_t  full_reset;
 } AmAmbpStreamReader;
 
-/* Computes exact chunk count for total_payload_bytes split into chunks <= max_chunk_payload.
- * Returns 0 on invalid arguments (max_chunk_payload == 0 or exceeds AM_AMBS_MAX_CHUNKS). */
-uint16_t am_ambs_chunk_count(uint32_t total_payload_bytes, uint32_t max_chunk_payload);
-
-/* Encodes one AMBS v2 chunk into out[0..out_cap). Enforces FULL_RESET only on chunk 0
- * and CONTINUES iff chunk_idx + 1 < total_chunks. */
-int am_ambs_encode_chunk(uint32_t view_epoch, uint32_t frame_seq,
-                         uint16_t chunk_idx, uint16_t total_chunks,
-                         bool full_reset, uint32_t op_count,
-                         const uint8_t *payload, uint32_t payload_len,
-                         uint8_t *out, uint32_t out_cap, uint32_t *out_len);
-
 /* Parses and validates a single AMBS v2 chunk header against buf[0..len). */
 int am_ambs_parse_header(const uint8_t *buf, uint32_t len, AmAmbsHeader *out_hdr);
 
@@ -76,7 +66,6 @@ int am_ambs_reader_init(AmAmbpStreamReader *r, uint8_t *dst, uint32_t dst_cap);
 int am_ambs_reader_feed(AmAmbpStreamReader *r, const uint8_t *chunk, uint32_t chunk_len);
 
 bool am_ambs_reader_is_complete(const AmAmbpStreamReader *r);
-bool am_ambs_reader_is_aborted(const AmAmbpStreamReader *r);
 
 typedef struct {
     AmAmbpStreamReader reader;
@@ -119,32 +108,6 @@ int am_ambs_gate_commit_ambs(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq);
 
 /* Aborts an unapplied completed AMBS stream if native pre-validation/reconciliation failed. */
 void am_ambs_gate_abort_inflight(AmAmbsHostGate *g);
-
-/* ========================================================================= */
-/* 2. Compact Read-Only AOT Source-Location Frame Line Map                   */
-/* ========================================================================= */
-
-typedef struct {
-    uint32_t fn_id;
-    uint32_t pc_offset;
-    uint16_t file_idx;
-    uint16_t col;
-    uint32_t line;
-} AmAotLineEntry;
-
-_Static_assert(sizeof(AmAotLineEntry) == 16, "AmAotLineEntry must be 16 bytes");
-
-typedef struct {
-    const AmAotLineEntry *entries; /* sorted ascending by (fn_id, pc_offset) */
-    uint32_t              entry_count;
-    const char *const    *file_names;
-    uint32_t              file_count;
-} AmAotLineMap;
-
-/* O(log N) binary-search lookup returning the greatest entry for fn_id with
- * entry.pc_offset <= pc_offset, or NULL if none matches. */
-const AmAotLineEntry *am_aot_lookup_line(const AmAotLineMap *map,
-                                         uint32_t fn_id, uint32_t pc_offset);
 
 #ifdef __cplusplus
 }

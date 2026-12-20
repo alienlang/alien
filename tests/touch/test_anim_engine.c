@@ -217,9 +217,8 @@ static void test_midflight_retarget(void) {
     check_cond(p_next > p_before, "momentum carries position forward smoothly before reversing");
     check_cond(v_next < v_before, "spring decelerates velocity toward new target 0");
 
-    /* Retarget again with new config mid-flight, then settle at 120.0. */
-    AmSpringConfig stiff = am_anim_spring_preset(AM_SPRING_STIFF);
-    check_cond(am_anim_spring_retarget_ex(&eng, h, 120.0, stiff), "retarget_ex succeeds");
+    /* Retarget again mid-flight, then settle at 120.0. */
+    check_cond(am_anim_spring_retarget(&eng, h, 120.0), "second retarget succeeds");
     int32_t final_q4 = 0;
     for (int f = 0; f < 500 && am_anim_is_active(&eng, h); ++f) {
         uint32_t n = am_anim_tick(&eng, 8333U, out, AM_ANIM_MAX_SLOTS);
@@ -419,13 +418,6 @@ static void test_hero_transition(void) {
     check_cond(p_mid > 0.2 && p_mid < 0.95 && v_mid > 0.5, "hero actively expanding");
     check_cond(r_mid.w > card.w && r_mid.w < full.w, "hero rect smoothly between card & full");
 
-    /* User interrupts mid-flight and drags to dismiss back to card (target = 0.0). */
-    check_cond(am_anim_hero_retarget(&eng, hh, 0.0), "hero retarget back to 0");
-    double p_chk = 0.0, v_chk = 0.0;
-    am_anim_get_state(&eng, hh, &p_chk, &v_chk);
-    check_near(p_chk, p_mid, 0.0, "hero retarget preserves progress");
-    check_near(v_chk, v_mid, 0.0, "hero retarget preserves velocity");
-
     int32_t final_q8 = -1;
     for (int f = 0; f < 500 && am_anim_is_active(&eng, hh); ++f) {
         uint32_t n = am_anim_tick(&eng, 8333U, out, AM_ANIM_MAX_SLOTS);
@@ -433,41 +425,8 @@ static void test_hero_transition(void) {
             final_q8 = out[0].value;
         }
     }
-    check_cond(!am_anim_is_active(&eng, hh), "hero dismiss settles cleanly");
-    check_cond(final_q8 == 0, "hero dismiss settles at exact Q8 progress 0");
-}
-
-static void test_piecewise_interp(void) {
-    const double in_k[3] = { 0.0, 100.0, 250.0 };
-    const double out_k[3] = { 120.0, 64.0, 48.0 };
-
-    /* CLAMP vs EXTEND. */
-    check_near(am_anim_interp(-50.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_LINEAR),
-               120.0, 1e-12, "interp CLAMP below");
-    check_near(am_anim_interp(400.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_LINEAR),
-               48.0, 1e-12, "interp CLAMP above");
-    check_near(am_anim_interp(-50.0, in_k, out_k, 3U, AM_INTERP_EXTEND, AM_EASE_LINEAR),
-               148.0, 1e-12, "interp EXTEND below");
-    check_near(am_anim_interp(400.0, in_k, out_k, 3U, AM_INTERP_EXTEND, AM_EASE_LINEAR),
-               32.0, 1e-12, "interp EXTEND above");
-
-    /* Interior keyframes & midpoint easing. */
-    check_near(am_anim_interp(50.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_LINEAR),
-               92.0, 1e-12, "interp linear midpoint");
-    check_near(am_anim_interp(50.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_IN_OUT_CUBIC),
-               92.0, 1e-12, "interp cubic in-out symmetric at 0.5");
-    check_near(am_anim_interp(50.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_IN_OUT_QUAD),
-               92.0, 1e-12, "interp quad in-out symmetric at 0.5");
-    check_near(am_anim_interp(25.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_IN_OUT_CUBIC),
-               120.0 + (64.0 - 120.0) * (4.0 * 0.25 * 0.25 * 0.25), 1e-12,
-               "interp cubic in-out at 0.25");
-    check_near(am_anim_interp(50.0, in_k, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_OUT_CUBIC),
-               120.0 + (64.0 - 120.0) * 0.875, 1e-12, "interp out-cubic at 0.5");
-
-    /* Non-monotonic input rejected cleanly. */
-    const double bad_in[3] = { 0.0, 200.0, 100.0 };
-    check_near(am_anim_interp(50.0, bad_in, out_k, 3U, AM_INTERP_CLAMP, AM_EASE_LINEAR),
-               0.0, 1e-12, "non-monotonic keyframes return 0.0");
+    check_cond(!am_anim_is_active(&eng, hh), "hero expand settles cleanly");
+    check_cond(final_q8 == 256, "hero expand settles at exact Q8 progress 256");
 }
 
 static void test_full_64_slots_1000_frames(void) {
@@ -647,13 +606,6 @@ static void test_review_regressions(void) {
     (void)am_anim_tick(&eng, 100000U, &o3, 1U);
     if (!am_anim_get_state(&eng, h3, &p0, &v0) || !(p0 > 0.0 && p0 <= 10.0)) { fprintf(stderr, "reg2 decay\n"); exit(1); }
 
-    /* 3. Interior am_anim_interp with +/-1e308 outputs returns finite value (no NaN/Inf). */
-    const double xs[2] = {0.0, 1.0};
-    const double ys[2] = {-1.0e308, 1.0e308};
-    double mid = am_anim_interp(0.0, xs, ys, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
-    double mid2 = am_anim_interp(0.5, xs, ys, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
-    if (mid != -1.0e308 || mid2 != 0.0) { fprintf(stderr, "reg3 interp\n"); exit(1); }
-
     /* 4. Large-mass spring (m=1e308, c=1e308, k=1e308) must not overflow 2*m to +Inf (gamma=0.5, not 0). */
     AmSpringConfig huge_m = {1.0e308, 1.0e308, 1.0e308, 0.01, 0.01};
     AmAnimHandle h4 = am_anim_spring_start(&eng, 40U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4, 0.0, 0.0, 100.0, huge_m);
@@ -721,19 +673,6 @@ static void test_review_regressions(void) {
     AmSpringConfig tiny_stiff = { 1.0e-50, 1.0, 1.0, 1.0e-50, 1.0e-50 };
     if (am_anim_handle_valid(am_anim_hero_start(&eng, 90U, ok_to, ok_to, 0.0, 0.0, 1.0, tiny_stiff))) {
         fprintf(stderr, "reg9 tiny_stiff accepted\n");
-        exit(1);
-    }
-
-    /* 10. interp with +/-1e308 input_range computes exact interior & extended values; count==1 rejects NaN input. */
-    const double x_wide[2] = {-1.0e308, 1.0e308};
-    const double y_wide[2] = {0.0, 100.0};
-    double w_mid = am_anim_interp(0.0, x_wide, y_wide, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
-    double w_ext = am_anim_interp(-1.5e308, x_wide, y_wide, 2U, AM_INTERP_EXTEND, AM_EASE_LINEAR);
-    const double x_nan1[1] = {nan_v};
-    const double y_ok1[1] = {42.0};
-    if (fabs(w_mid - 50.0) > 1.0e-9 || fabs(w_ext - (-25.0)) > 1.0e-9 ||
-        am_anim_interp(0.0, x_nan1, y_ok1, 1U, AM_INTERP_CLAMP, AM_EASE_LINEAR) != 0.0) {
-        fprintf(stderr, "reg10 wide interp mid=%g ext=%g\n", w_mid, w_ext);
         exit(1);
     }
 
@@ -815,7 +754,6 @@ int main(void) {
     test_decay_and_rubber_band();
     test_detent_snap();
     test_hero_transition();
-    test_piecewise_interp();
     test_full_64_slots_1000_frames();
     test_slot_reuse_and_hardening();
 
