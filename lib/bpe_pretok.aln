@@ -1,6 +1,6 @@
 ;;; Regex-free, lossless byte spans for the GPT-2, cl100k and o200k split patterns.
 (module bpe_pretok
-  (export Pattern Gpt2 Cl100k O200k Raw next-piece pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
+  (export Pattern Gpt2 Cl100k O200k Raw next-piece cl100k-next pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
   (import result :as res)
   (import unicode_utf8 :as u)
   (import unicode_data_prop :as prop)
@@ -47,15 +47,32 @@
             (if (fx= g k)
               (run s n (fx+ i (fxand d 7)) k (fx- left 1)) i))))))
 
-  ;; Scans a GPT-2 or cl100k letter run. The ASCII path reads one byte, then compares a folded range.
+  ;; Single-check ASCII letter test valid for all bytes b in 0..255 ((b|32) in 97..122 iff b in A..Z or a..z).
+  (defmacro ascii-letter? (b)
+    `(let ((al-c# (fx- (fxor ,b 32) 97))) (and (fx>= al-c# 0) (fx< al-c# 26))))
+
+  ;; Inline UTF-8 continuation macro inside letters so letters stays strictly self-tail-recursive (O(1) Wasm32 stack).
+  (defmacro letters-utf8-m (s n i)
+    `(let* ((d# (classify ,s ,i ,n)) (k# (fxshr d# 3)))
+       (if (and (fx>= k# 3) (fx<= k# 5)) (letters ,s ,n (fx+ ,i (fxand d# 7))) ,i)))
+
+  ;; Scans a GPT-2 or cl100k letter run with 2x-unrolled single-check ASCII fast path and O(1)-stack self-tail UTF-8 path.
   (def- letters ((s str) (n i64) (i i64)) -> i64
-    (if (fx>= i n) i
+    (if (fx>= i n)
+      i
       (let ((b (byte s i)))
-        (if (fx< b 128)
-          (let ((c (fxor b 32)))
-            (if (and (fx>= c 97) (fx<= c 122)) (letters s n (fx+ i 1)) i))
-          (let* ((d (classify s i n)) (k (fxshr d 3)))
-            (if (and (fx>= k 3) (fx<= k 5)) (letters s n (fx+ i (fxand d 7))) i))))))
+        (cond
+          ((ascii-letter? b)
+           (let ((i1 (fx+ i 1)))
+             (if (fx>= i1 n)
+               i1
+               (let ((b1 (byte s i1)))
+                 (cond
+                   ((ascii-letter? b1) (letters s n (fx+ i 2)))
+                   ((fx< b1 128) i1)
+                   (t (letters-utf8-m s n i1)))))))
+          ((fx< b 128) i)
+          (t (letters-utf8-m s n i))))))
 
   ;; Advances over the punctuation alternative's trailing CR/LF (and slash for o200k).
   (def- punct-tail ((s str) (n i64) (i i64) (o bool)) -> i64
@@ -162,11 +179,8 @@
   (def- cl-next ((s str) (n i64) (i i64)) -> i64
     (let ((b (byte s i)))
       (cond
-        ((and (fx< b 128) (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
-         (letters s n (fx+ i 1)))
-        ((and (fx= b 32) (fx< (fx+ i 1) n)
-              (let ((b2 (byte s (fx+ i 1))))
-                (and (fx< b2 128) (let ((c2 (fxor b2 32))) (and (fx>= c2 97) (fx<= c2 122))))))
+        ((ascii-letter? b) (letters s n (fx+ i 1)))
+        ((and (fx= b 32) (fx< (fx+ i 1) n) (ascii-letter? (byte s (fx+ i 1))))
          (letters s n (fx+ i 2)))
         (t
          (let ((apos (if (fx= b 39) (suffix s n i t) i)))
@@ -182,6 +196,10 @@
                                  (if (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))
                                    (punct-tail s n (run s n j 0 -1) nil) (spaces s n j i i i 1)))
                                 (t (punct-tail s n (run s n j 0 -1) nil)))))))))))))
+
+  ;; Direct cl100k pre-token step for callers that already enforce 0 <= i < n <= (len s).
+  (def cl100k-next ((s str) (n i64) (i i64)) -> i64
+    (cl-next s n i))
 
   ;; Implements o200k's optional prefix and distinguishes a letter run from punctuation.
   (def- o-next ((s str) (n i64) (i i64)) -> i64
