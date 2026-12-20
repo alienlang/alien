@@ -493,13 +493,14 @@
     (and (pairp dsts) (equal (nth 1 (car dsts)) "f64")
          (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.bitcast")
          (xa-air-opt-licm-no-vars-p (xa-air-inst-args ins)))))
-;; Walks the loop body in RPO; only the header starts with an open load prefix.
+;; Walks the loop body in RPO; only the header starts with an open load prefix (`cold` or `no-licm` skips non-consts).
 (def- xa-air-opt-licm-sel-blks (bids hdr bm blocks cx st)
   (if (null bids)
     st
     (let* ((b (car bids))
            (insts (get bm b))
-           (cold (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")))
+           (at (xa-air-blk-attrs (vec-ref blocks b)))
+           (cold (or (xa-air-opt-licm-tag-p at "cold") (xa-air-opt-licm-tag-p at "no-licm"))))
       (xa-air-opt-licm-sel-blks (cdr bids) hdr bm blocks cx
         (xa-air-opt-licm-sel-insts insts 0 (vec-len insts) cx st (fx= b hdr) cold)))))
 ;; Adds the variable operands of an instruction to a name set.
@@ -2313,11 +2314,18 @@
         (put acc (str (xa-air-fn-name fn)) (xa-air-r18-callees-blks blks 0 (vec-len blks) (map) nil))))))
 (def xa-air-r18-calls-any-p (cs m)
   (cond ((null cs) nil) ((has m (car cs)) t) (t (xa-air-r18-calls-any-p (cdr cs) m))))
+;; Zero-alloc `O(nb)` pre-gate for `xa-air-opt-l-norm-idx-fn`: true iff some block has a single `"i64"` block param.
+(def- xa-air-ni-has-1i64-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (or (let ((ps (xa-air-blk-params (vec-ref blocks b))))
+             (and (pairp ps) (null (cdr ps)) (equal (str (xa-air-v-param-type (car ps))) "i64")))
+           (xa-air-ni-has-1i64-p blocks (fx+ b 1) nb))))
 (def xa-air-opt-l-norm-idx-fn (fn)
   (let* ((attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 4)
             (not (or (xa-air-v-has-attr-p attrs "loop-opt") (xa-air-v-has-attr-p attrs "no-tc")
                      (xa-air-v-has-attr-p attrs "noguard")))
+            (not (xa-air-ni-has-1i64-p blocks 0 nb))
             (not (xa-air-ni-has-cand-br-p blocks 0 nb (xa-air-fn-blkidx fn))))
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (valtbl (xa-air-fn-valtbl fn))
@@ -2960,3 +2968,26 @@
               (let ((sp (fx/ (if is-ge (fx- cv 1) cv) coeff)))
                 (if (fx>= sp 1) (list sp pinfo (nth 2 mtas) ckd pbid) nil)))))))))
 
+;; Extract positive dominating `(lv . lo)` bound from `(cop, cas, on-t)` on a `len-m` variable, or `nil`.
+(def- xa-air-r3mb-da-pair (cop cas on-t len-m)
+  (if (not (and (fx= (xa-list-len cas) 2) (eq (xa-air-v-op-tag (nth 0 cas)) 'var)
+                (has len-m (xa-air-v-op-arg1 (nth 0 cas))) (eq (xa-air-v-op-tag (nth 1 cas)) 'imm-i)
+                (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 cas))))) nil
+    (let* ((lv (xa-air-v-op-arg1 (nth 0 cas))) (k (xa-air-v-op-arg1 (nth 1 cas)))
+           (lo (cond ((and on-t (or (equal cop "l.gt") (equal cop "l.ugt")) (fx>= k 0)) (fx+ k 1))
+                     ((and on-t (or (equal cop "l.ge") (equal cop "l.uge")) (fx>= k 1)) k)
+                     ((and (not on-t) (or (equal cop "l.lt") (equal cop "l.ult")) (fx>= k 1)) k)
+                     ((and (not on-t) (or (equal cop "l.le") (equal cop "l.ule")) (fx>= k 0)) (fx+ k 1)) (t 0))))
+      (if (fx> lo 0) (cons lv lo) nil))))
+;; Single-pass `O(nb)` scan collecting single-predecessor guard bounds `blk-id -> ((lv . lo) ...)` for Mode 3A BCE.
+(def xa-air-r3mb-da-edges ((blocks vec) (b i64) (nb i64) bi pc def-m len-m em)
+  (if (fx>= b nb) em
+    (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (tas (if (null tm) nil (xa-air-term-args tm)))
+           (okb (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx>= (xa-list-len tas) 3)
+                     (eq (xa-air-v-op-tag (nth 0 tas)) 'var) (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)))
+           (ci (if okb (get def-m (xa-air-v-op-arg1 (nth 0 tas))) nil)) (cop (if (null ci) "" (str (xa-air-inst-op ci)))) (cas (if (null ci) nil (xa-air-inst-args ci)))
+           (tid (if okb (get bi (str (xa-air-v-op-arg1 (nth 1 tas)))) nil)) (fid (if okb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))) nil))
+           (p1 (if (and (not (null tid)) (equal (get pc tid) 1)) (xa-air-r3mb-da-pair cop cas t len-m) nil))
+           (em1 (if (null p1) em (put em tid (cons p1 (get em tid)))))
+           (p2 (if (and (not (null fid)) (equal (get pc fid) 1)) (xa-air-r3mb-da-pair cop cas nil len-m) nil)))
+      (xa-air-r3mb-da-edges blocks (fx+ b 1) nb bi pc def-m len-m (if (null p2) em1 (put em1 fid (cons p2 (get em1 fid))))))))

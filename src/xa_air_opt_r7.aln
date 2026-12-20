@@ -2873,20 +2873,36 @@
           (xa-air-r7jk-rw blks (fx+ b 1) nb cm km
             (cons (if (cdr pr) (xa-air-mk-blk b (xa-air-blk-name blk) (car pr) (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk) acc)
             (or chg (cdr pr))))))))
-;; True when any entry param in `ps` carries a packed-vec or string kind fact.
+;; True when any block parameter in `ps` carries a recognized `r7jk` packed-vec/string kind fact.
 (def- xa-air-r7jk-has-pk-ps (ps) -> bool
   (and (pairp ps) (or (not (null (xa-air-r7jk-kind (xa-air-v-param-facts (car ps))))) (xa-air-r7jk-has-pk-ps (cdr ps)))))
+;; True when any instruction in `iv[i..n)` carries a recognized `r7jk` packed-vec/string kind fact.
+(def- xa-air-r7jk-iv-pk ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n) (or (not (null (xa-air-r7jk-kind (xa-air-inst-facts (vec-ref iv i))))) (xa-air-r7jk-iv-pk iv (fx+ i 1) n))))
+;; Zero-alloc scan checking whether any block in `blks[b..nb)` defines a value with a recognized `r7jk` kind.
+(def- xa-air-r7jk-has-pk-blks ((blks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb) (let ((blk (vec-ref blks b)))
+    (or (xa-air-r7jk-has-pk-ps (xa-air-blk-params blk))
+        (xa-air-r7jk-iv-pk (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)))
+        (xa-air-r7jk-has-pk-blks blks (fx+ b 1) nb)))))
+;; Zero-alloc scan checking whether any non-entry, non-handler block in `blks[b..nb)` has an untyped `val` param.
+(def- xa-air-r7jk-has-cand-p ((blks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb) (let ((blk (vec-ref blks b)))
+    (or (and (pairp (xa-air-blk-params blk)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+             (xa-air-r7jk-has-val-p (xa-air-blk-params blk)))
+        (xa-air-r7jk-has-cand-p blks (fx+ b 1) nb)))))
 ;; Stamp uniform incoming packed-vec/string `(kind K)` facts onto untyped `val` join block parameters.
 (def- xa-air-opt-r7-join-kind-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn))
-            (not (or (xa-air-r7jk-has-pk-ps (xa-air-blk-params (vec-ref blks 0))) (xa-air-r7-has-u8v-ret blks 0 nb)))) fn
-      (let ((cm0 (xa-air-r7jk-cands blks 1 nb (map))))
-        (if (fx= (map-len cm0) 0) fn
-          (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map))) (cm (if (fx= (map-len it) 0) cm0 (xa-air-r7jk-drop-it (map-keys cm0) it cm0))))
-            (if (fx= (map-len cm) 0) fn
-              (let* ((km (xa-air-r7jk-scan blks 0 nb cm (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn) (map)))
-                     (rw (if (fx= (map-len km) 0) (cons blks nil) (xa-air-r7jk-rw blks 0 nb cm km nil nil)))) (if (cdr rw) (xa-air-opt-rebuild-fn fn (car rw)) fn)))))))))
+            (not (xa-air-r7jk-has-cand-p blks 1 nb))
+            (not (xa-air-r7jk-has-pk-blks blks 0 nb))) fn
+      (let* ((cm0 (xa-air-r7jk-cands blks 1 nb (map)))
+             (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
+             (cm (if (fx= (map-len it) 0) cm0 (xa-air-r7jk-drop-it (map-keys cm0) it cm0))))
+        (if (fx= (map-len cm) 0) fn
+          (let* ((km (xa-air-r7jk-scan blks 0 nb cm (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn) (map)))
+                 (rw (if (fx= (map-len km) 0) (cons blks nil) (xa-air-r7jk-rw blks 0 nb cm km nil nil)))) (if (cdr rw) (xa-air-opt-rebuild-fn fn (car rw)) fn)))))))
 ;; True when any parameter in `ps` or `ret` value in `blks` carries a `(kind u8-vec)` fact.
 (def- xa-air-r7-has-u8v-ps (ps) -> bool
   (and (pairp ps) (or (xa-air-opt-loop-kind-p (xa-air-v-param-facts (car ps)) "u8-vec") (xa-air-r7-has-u8v-ps (cdr ps)))))

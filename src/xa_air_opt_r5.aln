@@ -677,7 +677,7 @@
 (def- xa-air-r5ua-round (fn (rem i64))
   (if (fx<= rem 0) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-      (if (or (fx< nb 1) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
+      (if (or (fx< nb 1) (not (xa-air-r5ua-has-sar3-p blks 0 nb)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (pri (xa-air-opt-blks-pri blks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
@@ -691,8 +691,8 @@
                    (iv-set (xa-air-r5ua-i32vec-params (xa-air-fn-params fn) (map)))
                    (pos-lim (xa-air-r5ua-collect-pos-lim fn rpo blks iv-set (map)))
                    (sar3-m (xa-air-r5ua-collect-sar3 blks 0 nb (nth 0 sc1) (map)))
-                   (ult-d (xa-air-r5ua-collect-ult-d blks 0 nb sar3-m pos-lim (map)))
-                   (gr (xa-air-r5ua-fold-ge0-blks blks 0 nb idom pc it ult-d nil nil))
+                   (ult-d (if (fx= (map-len sar3-m) 0) (map) (xa-air-r5ua-collect-ult-d blks 0 nb sar3-m pos-lim (map))))
+                   (gr (if (fx= (map-len ult-d) 0) (cons blks nil) (xa-air-r5ua-fold-ge0-blks blks 0 nb idom pc it ult-d nil nil)))
                    (f-mid (if (cdr gr) (xa-air-opt-l-fn-fast-cfg (xa-air-opt-rebuild-fn fn (car gr))) fn))
                    (blks1 (if (cdr gr) (xa-air-fn-blocks f-mid) blks)) (nb1 (vec-len blks1))
                    (bi1 (if (cdr gr) (xa-air-fn-blkidx f-mid) bi)) (vt1 (if (cdr gr) (xa-air-fn-valtbl f-mid) vt))
@@ -732,7 +732,7 @@
 ;; ============================================================================
 ;; R5-3: Two-branch `i32` range-check fusion (`ge -2^31 && le 2^31-1` -> `sext(trunc(x)) == x`)
 ;; ============================================================================
-(def- xa-air-r5rf-match ((blks vec) (b i64) (nb i64) bi pc it fn vt)
+(def- xa-air-r5rf-match ((blks vec) (b i64) bi pc it ub-m frefs vt)
   (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv)) (tm (xa-air-blk-term blk)))
     (if (or (fx< n 1) (null tm) (not (equal (str (xa-air-term-op tm)) "br")) (not (null (xa-air-term-attrs tm))))
       nil
@@ -769,15 +769,15 @@
                              (not (has (xa-air-r4-collect-vars-ops (xa-air-v-op-arg2 (nth 1 tas2)) (map)) cd2))
                              (not (has (xa-air-r4-collect-vars-ops (xa-air-v-op-arg2 (nth 2 tas2)) (map)) cd2))
                              (not (has (xa-air-r4-collect-vars-ops (xa-air-v-op-arg2 fail-ref) (map)) cd))
-                             (xa-air-r4jt-no-esc blks 0 nb b (put (map) cd t))
-                             (xa-air-r4jt-no-esc blks 0 nb b2id (put (map) cd2 t))
-                             (xa-air-r2u-facts-clean-p fn blks (put (put (map) cd t) cd2 t)))
+                             (let ((u (get ub-m cd))) (or (null u) (fx= u b))) (let ((u2 (get ub-m cd2))) (or (null u2) (fx= u2 b2id)))
+                             (not (has frefs cd)) (not (has frefs cd2)))
                       (list x (nth 1 tas2) fail-ref) nil)))))))))))
-(def- xa-air-r5rf-scan (fn (blks vec) (b i64) (nb i64) bi pc it vt taken acc chg)
+;; Scan `blks[b..nb)` folding 2-branch `i32` range checks (`x >= -2^31 && x <= 2^31-1`) into `sext(trunc.i32(x)) == x`.
+(def- xa-air-r5rf-scan ((blks vec) (b i64) (nb i64) bi pc it ub-m frefs vt taken acc chg)
   (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
-    (let ((hit (xa-air-r5rf-match blks b nb bi pc it fn vt)))
+    (let ((hit (xa-air-r5rf-match blks b bi pc it ub-m frefs vt)))
       (if (null hit)
-        (xa-air-r5rf-scan fn blks (fx+ b 1) nb bi pc it vt taken (cons (vec-ref blks b) acc) chg)
+        (xa-air-r5rf-scan blks (fx+ b 1) nb bi pc it ub-m frefs vt taken (cons (vec-ref blks b) acc) chg)
         (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv))
                (x (nth 0 hit)) (ok-ref (nth 1 hit)) (fail-ref (nth 2 hit))
                (tn (xa-air-opt-loop-fresh-blk "_r5rt_" "" b vt taken)) (tk1 (put taken tn t))
@@ -790,15 +790,15 @@
                (iv1 (xa-air-list-to-vec (xa-append-fast pre (list i-tr i-sx i-eq))))
                (tm1 (xa-air-mk-term "br" (list (xa-air-vop cn) ok-ref fail-ref) (xa-air-term-src (xa-air-blk-term blk)) nil))
                (nbk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 tm1 (xa-air-blk-attrs blk))))
-          (xa-air-r5rf-scan fn blks (fx+ b 1) nb bi pc it vt tk3 (cons nbk acc) t))))))
+          (xa-air-r5rf-scan blks (fx+ b 1) nb bi pc it ub-m frefs vt tk3 (cons nbk acc) t))))))
 (def- xa-air-opt-r5-i32-range-fuse-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((fn0 (xa-air-opt-r2h-i32-elide-fn fn)) (blks (xa-air-fn-blocks fn0)) (nb (vec-len blks)))
-      (if (or (fx< nb 3) (not (xa-air-r4-no-reg-p blks 0 nb))) fn0
-        (let* ((bi (xa-air-fn-blkidx fn0)) (vt (xa-air-fn-valtbl fn0))
-               (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
-               (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
-               (r (xa-air-r5rf-scan fn0 blks 0 nb bi pc it vt (map) nil nil)))
+      (if (or (fx< nb 3) (not (xa-air-r5rf-any-ge-p blks 0 nb)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn0
+        (let* ((bi (xa-air-fn-blkidx fn0)) (vt (xa-air-fn-valtbl fn0)) (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
+               (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map))) (ub-m (xa-air-r5rf-use-blks blks 0 nb (map)))
+               (frefs (xa-air-uiv-fact-refs fn0 blks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn0) (map))))
+               (r (xa-air-r5rf-scan blks 0 nb bi pc it ub-m frefs vt (map) nil nil)))
           (if (cdr r) (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn0 (car r))) fn0))))))
 ;; ============================================================================
 ;; R5-5 & R5-6: Modulo-`2^k` stride BCE domination + stride-aligned offset BCE fold
@@ -2127,22 +2127,22 @@
            (fl (xa-air-r5-scan-flags blks 0 nb 0))
            (f0 (if (not (fx= (fxand fl 2) 0)) (xa-air-opt-r6-vec-len-opt-fn fn0) fn0))
            (f1 (if (or (not (eq f0 fn0)) (not (fx= (fxand fl 4) 0))) (xa-air-opt-r5-untag-affine-fn f0) f0))
-           (f1b (if (eq f1 f0) f1
-                  (xa-air-opt-l-cfg-dce
-                    (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop f1 16))))))
-           (f1c (if (or (not (eq f1b fn0)) (not (fx= (fxand fl 8) 0))) (xa-air-opt-r6-untag-shl-fn f1b) f1b))
+           (f1b (if (eq f1 f0) f1 (xa-air-opt-l-cfg-dce (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop f1 16))))))
+           (fl1b (if (eq f1b fn0) fl (xa-air-r5-scan-flags (xa-air-fn-blocks f1b) 0 (vec-len (xa-air-fn-blocks f1b)) 0)))
+           (f1c (if (not (fx= (fxand fl1b 8) 0)) (xa-air-opt-r6-untag-shl-fn f1b) f1b))
+           (fl1c (if (eq f1c f1b) fl1b (xa-air-r5-scan-flags (xa-air-fn-blocks f1c) 0 (vec-len (xa-air-fn-blocks f1c)) 0)))
            ;; Run `stride-bce` (R5-5 + R5-6 + R6-4C) BEFORE `unbox-bits-lh` (R5-8A) so `l.val.bits fix` alignment is still visible!
-           (f2 (if (or (not (eq f1c fn0)) (not (fx= (fxand fl 16) 0))) (xa-air-opt-l-cfg-dce (xa-air-opt-r5-stride-bce-fn f1c)) f1c))
-           (f3 (if (or (not (eq f2 fn0)) (not (fx= (fxand fl 1) 0))) (xa-air-opt-r5-unbox-bits-lh-fn f2) f2))
+           (f2 (if (not (fx= (fxand fl1c 16) 0)) (let ((sb (xa-air-opt-r5-stride-bce-fn f1c))) (if (eq sb f1c) f1c (xa-air-opt-l-cfg-dce sb))) f1c))
+           (fl2 (if (eq f2 f1c) fl1c (xa-air-r5-scan-flags (xa-air-fn-blocks f2) 0 (vec-len (xa-air-fn-blocks f2)) 0)))
+           (f3 (if (not (fx= (fxand fl2 1) 0)) (xa-air-opt-r5-unbox-bits-lh-fn f2) f2))
            (f4 (xa-air-opt-r5-unbox-affine-iv-fn f3))
            (f4b (if (and (eq f4 f3) (eq f3 f2)) f4
                   (let ((u (xa-air-opt-r5-untag-affine-fn f4)))
-                    (if (eq u f4) f4
-                      (xa-air-opt-l-cfg-dce
-                        (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop u 16))))))))
-           (f5 (if (or (not (eq f4b fn0)) (not (fx= (fxand fl 32) 0))) (xa-air-opt-r5-i32-range-fuse-fn f4b) f4b))
-           (f6 (if (or (not (eq f5 fn0)) (not (fx= (fxand fl 64) 0))) (xa-air-opt-r5-cast-addr-fn f5) f5))
-           (f7 (if (or (not (eq f6 fn0)) (not (fx= (fxand fl 128) 0))) (xa-air-opt-r5-sink-cold-use-fn f6) f6))
+                    (if (eq u f4) f4 (xa-air-opt-l-cfg-dce (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop u 16))))))))
+           (fl4 (if (eq f4b f2) fl2 (xa-air-r5-scan-flags (xa-air-fn-blocks f4b) 0 (vec-len (xa-air-fn-blocks f4b)) 0)))
+           (f5 (if (not (fx= (fxand fl4 96) 0)) (xa-air-opt-r5-i32-range-fuse-fn f4b) f4b))
+           (f6 (if (or (not (eq f5 f4b)) (not (fx= (fxand fl4 64) 0))) (xa-air-opt-r5-cast-addr-fn f5) f5))
+           (f7 (if (or (not (eq f6 f4b)) (not (fx= (fxand fl4 128) 0))) (xa-air-opt-r5-sink-cold-use-fn f6) f6))
            (f8 (xa-air-opt-r7-fuse-bitmask-or-fn f7))
            (f9 (xa-air-opt-r6-post-fn f8)))
       f9)))

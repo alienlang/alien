@@ -108,8 +108,10 @@
 (def xa-air-h2l-st-set-o2 (st o2-p)
   (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
 ;; True when H->L lowering targets x86-64 (neither `tgt-a64` nor `tgt-wasm`).
-(def xa-air-h2l-st-x64-p (st) (vec-ref (vec-ref st 5) 15))
-;; Update the cached x86-64 target flag in cold slot 15.
+(def xa-air-h2l-st-x64-p (st) (let ((v (vec-ref (vec-ref st 5) 15))) (or (eq v t) (and (pairp v) (eq (car v) 'x64-cp)))))
+;; Return the memoized `u8-vec` source-var map when H->L defers `rt_fbip_u8_vec_copy` sites, else `nil`.
+(def xa-air-h2l-st-u8cp-m (st) (let ((v (vec-ref (vec-ref st 5) 15))) (if (pairp v) (cdr v) nil)))
+;; Update the cached x86-64 / `u8copy`-defer mode in cold slot 15.
 (def xa-air-h2l-st-set-x64 (st x64-p)
   (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 15 x64-p))))
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
@@ -2234,10 +2236,14 @@
                 (nsites (if is-fs (cons (cons (fx- b 1) ins) sites) sites))
                 (f1 (if (and (fx= (fxand f0 1) 0) (or is-fs is-unb (equal ik "f64"))) (fxor f0 1) f0))
                 (f2 (if (and (fx= (fxand f1 4) 0) (fx>= (len dnm) 2) (fx= (char-code-at dnm 0) 108) (fx= (char-code-at dnm 1) 95))
-                      (fxor f1 4) f1)))
-           (xa-air-h2l-seed-blks-u blocks b nb nil insts (fx+ i 1) ni ns nkm nsites nl f2 data-map)))))
+                      (fxor f1 4) f1))
+                (f3 (if (and (fx= (fxand f2 8) 0) (equal op "call.rt")
+                             (equal (xa-air-v-callee-name args) "rt_fbip_u8_vec_copy"))
+                      (fxor f2 8) f2)))
+           (xa-air-h2l-seed-blks-u blocks b nb nil insts (fx+ i 1) ni ns nkm nsites nl f3 data-map)))))
     ((fx>= b nb)
-     (list subst kind-map sites localf (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0)) (not (fx= (fxand flags 4) 0))))
+     (list subst kind-map sites localf (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+           (not (fx= (fxand flags 4) 0)) (not (fx= (fxand flags 8) 0))))
     (t
      (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)))
        (xa-air-h2l-seed-blks-u blocks (fx+ b 1) nb (xa-air-blk-params blk) iv 0 (vec-len iv)
