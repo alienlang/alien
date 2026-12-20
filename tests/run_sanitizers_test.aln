@@ -158,6 +158,14 @@
              "--out-obj" (sh/path-join wd "host_codec_native.o"))
        nil nil 300))
 
+;; Compile job for the pure-Alien ml_mobile rt_ffi_e2e.o (shared across sanitizer tiers).
+(def- mlm-rt-ffi-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_ffi_e2e.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_ffi_e2e.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_ffi_e2e.o"))
+       nil nil 300))
+
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
@@ -258,9 +266,11 @@
             (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (state)")
                              (list rt "state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
                         "[PASS] state machine")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (negatives)")
-                             (list rt "negatives" (cat rdir "/bad_tok.ampk") (cat rdir "/bad_tail.ampk")
-                                   (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")) (san-env) nil 120)
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_ffi_e2e (negatives)")
+                             (list (art wd t0 "ampk_rt_ffi_e2e") "--runtime-negatives" (cat rdir "/bad_tok.ampk")
+                                   (cat rdir "/bad_tail.ampk") (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")
+                                   (cat rdir "/bad_tail_wkey.ampk"))
+                             (san-env) nil 120)
                         "[PASS] runtime negatives")
             (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
                              (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
@@ -480,6 +490,10 @@
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile rt_ffi_e2e build")
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
+                                      (list (sh/path-join wd "mlm_rt_ffi_e2e.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_ffi_e2e"))))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-runtime-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness")))))))
@@ -498,7 +512,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -511,7 +525,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (tier-jobs wd tiers 'compile nil)))))
+  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (tier-jobs wd tiers 'compile nil))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
