@@ -895,6 +895,19 @@ typedef struct {
     CUmodule xform_mod;
     CUfunction xform_fn[RT_XFORM_MAX_FNS];
     int xform_sm_count;
+    /* Modular Hopper sm_90a residual RMSNorm module (rt_cuda_hopper_soc.h), lazy-loaded on sm_90 only. */
+    CUmodule hsoc_rms_mod;
+    CUfunction hsoc_rms_d8192;
+    CUfunction hsoc_rms_gen;
+    int8_t hsoc_rms_state; /* 0 = unchecked, 1 = ready, -1 = ineligible or disabled */
+    uint64_t hsoc_rms_launches;
+    uint64_t hsoc_gg_launches;
+    uint64_t hsoc_fa3_bf16_launches;
+    uint64_t hsoc_fa3_fp8_launches;
+    uint64_t legacy_gg_tma_launches;
+    uint64_t legacy_gg_fb_launches;
+    uint64_t legacy_fa3_bf16_launches;
+    uint64_t legacy_fa3_fp8_launches;
     /* SET_DETERMINISTIC embedding backward module (RT_CUDA_XFORM_DET_PTX), loaded on first deterministic use. */
     CUmodule xform_det_mod;
     CUfunction xform_det_fn;

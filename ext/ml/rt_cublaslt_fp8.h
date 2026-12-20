@@ -3168,6 +3168,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
              *          completely so Blackwell stays cool. */
             int lim_cnt = cnt > 8 ? 8 : cnt;
             float first_scr_ms = 1e30f;
+            best_i = -1;
             for (int i = first_i; i < lim_cnt; ++i) {
                 if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > RT_FP8_LT_WORKSPACE_BYTES) continue;
                 if (hs[i].workspace_size && !eager_ws) continue;
@@ -3189,7 +3190,8 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                     st->cu.cuEventElapsedTime(&ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
                     !(ms > 0.0f && isfinite(ms)))
                     continue;
-                if (i == first_i) first_scr_ms = ms;
+                if (i > first_i && rt_fp8_now_ns() > deadline) break;
+                if (i == first_i) { first_scr_ms = ms; best_i = first_i; }
                 if (n_top < 3 || ms < top_ms[n_top - 1]) {
                     int pos = n_top < 3 ? n_top++ : 2;
                     while (pos > 0 && ms < top_ms[pos - 1]) {
@@ -3204,44 +3206,56 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
             bool need_h2h = (n_top > 0 && top_i[0] != first_i &&
                              (first_scr_ms >= 1e29f || top_ms[0] < first_scr_ms * 0.997f));
             if (need_h2h) {
-                bool has_first = false;
-                for (int k = 0; k < n_top; ++k) if (top_i[k] == first_i) has_first = true;
-                if (!has_first) {
-                    if (n_top < 3) top_i[n_top++] = first_i;
-                    else top_i[2] = first_i;
-                }
+                /* If first_i failed Pass 1, promote top_i[0] as the validated baseline instead of
+                 * pitting challengers against a failing baseline or caching an unvalidated plan. */
+                int base_idx = (first_scr_ms >= 1e29f) ? top_i[0] : first_i;
+                void *ws0 = hs[base_idx].workspace_size ? eager_ws : NULL;
+                int n_rep_h2h = (flops > 1.5e12) ? 3 : 6;
+                float best_gain = 1.020f;
+                best_i = base_idx;
                 for (int k = 0; k < n_top; ++k) {
                     int ci = top_i[k];
-                    if (ci < 0) continue;
-                    void *ws = hs[ci].workspace_size ? eager_ws : NULL;
-                    if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                   (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                   (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                   stream) != CUBLAS_STATUS_SUCCESS)
-                        continue;
-                    float ms_s[3];
+                    if (ci < 0 || ci == base_idx) continue;
+                    if (rt_fp8_now_ns() > deadline) break;
+                    void *wsc = hs[ci].workspace_size ? eager_ws : NULL;
+                    float ra[4], rb[4];
                     bool ok_c = true;
-                    for (int s = 0; ok_c && s < 3; ++s) {
-                        if (st->cu.cuEventRecord(eng->ev_start, stream) != CUDA_SUCCESS ||
-                            lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                       (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                       stream) != CUBLAS_STATUS_SUCCESS ||
-                            st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                            st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                            st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
-                            !(ms_s[s] > 0.0f && isfinite(ms_s[s])))
-                            ok_c = false;
+                    for (int r = 0; ok_c && r < 2; ++r) {
+                        const int seq[4] = {base_idx, ci, ci, base_idx};
+                        for (int q = 0; ok_c && q < 4; ++q) {
+                            if (rt_fp8_now_ns() > deadline) { ok_c = false; break; }
+                            int idx = seq[q];
+                            void *ws = (idx == base_idx) ? ws0 : wsc;
+                            float ms_q = 0.0f;
+                            if (st->cu.cuEventRecord(eng->ev_start, stream) != CUDA_SUCCESS) { ok_c = false; break; }
+                            for (int rr = 0; rr < n_rep_h2h; ++rr) {
+                                if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
+                                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
+                                               (void *)(uintptr_t)tune_d, hit->ld, &hs[idx].algo, ws, hs[idx].workspace_size,
+                                               stream) != CUBLAS_STATUS_SUCCESS) {
+                                    ok_c = false; break;
+                                }
+                            }
+                            if (!ok_c || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
+                                st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
+                                rt_fp8_now_ns() > deadline ||
+                                st->cu.cuEventElapsedTime(&ms_q, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
+                                !(ms_q > 0.0f && isfinite(ms_q))) {
+                                ok_c = false; break;
+                            }
+                            if (q == 0) ra[r * 2] = ms_q;
+                            else if (q == 1) rb[r * 2] = ms_q;
+                            else if (q == 2) rb[r * 2 + 1] = ms_q;
+                            else ra[r * 2 + 1] = ms_q;
+                        }
                     }
                     if (!ok_c) continue;
-                    if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                    if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
-                    if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                    if (ci == first_i && ms_s[1] > 0.0f) first_ms = ms_s[1];
-                    if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
-                }
-                if (best_i != first_i && first_ms < 1e29f && !(best_ms < first_ms * 0.997f)) {
-                    best_i = first_i;
+                    for (int a = 0; a < 4; ++a) for (int b = a + 1; b < 4; ++b) {
+                        if (ra[a] > ra[b]) { float t = ra[a]; ra[a] = ra[b]; ra[b] = t; }
+                        if (rb[a] > rb[b]) { float t = rb[a]; rb[a] = rb[b]; rb[b] = t; }
+                    }
+                    float gain = (ra[1] + ra[2]) / (rb[1] + rb[2]);
+                    if (gain > best_gain) { best_gain = gain; best_i = ci; }
                 }
             }
         }
@@ -3363,6 +3377,10 @@ static inline bool rt_fp8_bind_and_run_lt(RtState *st, RtFp8LtEngine *eng, CUstr
 /* Full validation + dispatch for FP8 GEMM:
  *   D[M, N] = act(alpha * scale(op(A) @ op(B)) + beta * C + bias[N]) * d_scale_inv
  * plus optional amax_d[1] and per-row row_amax_d[M]. */
+static inline CUresult rt_cuda_sm90a_dense_fp8_gemm(
+    RtState *st, CUdeviceptr a_ptr, CUdeviceptr b_ptr, CUdeviceptr d_ptr,
+    CUdeviceptr sc_a_ptr, CUdeviceptr sc_b_ptr, int64_t M, int64_t N, int64_t K, float alpha);
+
 static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const RtFp8GemmDesc *desc,
                                          bool force_capturing, char *ec, char *eb, size_t ez) {
     if (!st || !eng || !desc) {
@@ -3563,6 +3581,29 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
                 b_nt = scr + tr_a_bytes;
                 if (!rt_fp8_launch_transpose(st, eng, stream, desc->b_ptr, b_nt, desc->k, desc->n, ec, eb, ez))
                     return false;
+            }
+            /* Fast-accum persistent Hopper sm_90a WGMMA + TMA Store path: gated strictly on
+             * desc->fast_accum != 0 so fast_accum == 0 preserves full FP32 accumulation precision. */
+            if (!st->deterministic && desc->fast_accum != 0 && st->cu.sm90a_wgmma &&
+                desc->a_dtype == RT_FP8_DT_E4M3 && desc->b_dtype == RT_FP8_DT_E4M3 &&
+                desc->d_dtype == RT_FP8_DT_BF16 && desc->epilogue == RT_FP8_EPI_NONE &&
+                desc->beta == 0.0f && desc->scale_mode == RT_FP8_SCALE_TENSOR &&
+                !desc->scale_c_ptr && !desc->scale_d_ptr && !desc->amax_d_ptr && !desc->row_amax_d_ptr &&
+                desc->m >= 2048 && desc->n >= 2048 && desc->k >= 2048 &&
+                (desc->k & 127LL) == 0LL && (desc->n & 63LL) == 0LL) {
+                CUresult gr = rt_cuda_sm90a_dense_fp8_gemm(st, a_nt, b_nt, desc->d_ptr,
+                                                           desc->scale_a_ptr, desc->scale_b_ptr,
+                                                           desc->m, desc->n, desc->k, desc->alpha);
+                if (gr == CUDA_SUCCESS) {
+                    st->cuda_launches++;
+                    return true;
+                }
+                if (capturing && gr != (CUresult)1) {
+                    if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+                    if (ec) strcpy(ec, "ERR_CUDA");
+                    if (eb && ez > 0) snprintf(eb, ez, "sm90a dense FP8 GEMM launch failed during capture (%d)", (int)gr);
+                    return false;
+                }
             }
             if (!rt_fp8_bind_and_run_lt(st, eng, stream, slot, capturing, ext_capture_id, hit,
                                         b_nt, a_nt, desc->c_ptr, desc->d_ptr,

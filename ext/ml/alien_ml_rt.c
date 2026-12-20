@@ -4654,6 +4654,10 @@ RT_NOINLINE static void rt_handle_info_verb(RtState *st, int fd, uint64_t req_id
              "fa4_fwd_fp8_launches=%" PRIu64 " fa4_bwd_bf16_launches=%" PRIu64 " "
              "fa4_fwd_b256_launches=%" PRIu64 " fa4_fwd_cg2_launches=%" PRIu64 " "
              "fa4_fwd_fp8_cg2_launches=%" PRIu64 " "
+             "hsoc_fa3_bf16_launches=%" PRIu64 " hsoc_fa3_fp8_launches=%" PRIu64 " "
+             "hsoc_gg_launches=%" PRIu64 " hsoc_rms_launches=%" PRIu64 " "
+             "legacy_fa3_bf16_launches=%" PRIu64 " legacy_fa3_fp8_launches=%" PRIu64 " "
+             "legacy_gg_tma_launches=%" PRIu64 " legacy_gg_fb_launches=%" PRIu64 " "
              "gqa16_tc_launches=%" PRIu64 " flash_bwd_v2_ready=%d flash_bwd_v2_launches=%" PRIu64 " "
              "flash_det_bwd_launches=%" PRIu64 " xform_det_embed_launches=%" PRIu64 " sk_swiglu_avail=%d "
              "sk_swiglu_m32_avail=%d sk_swiglu_128x80_avail=%d sk_swiglu_m32_hits=%" PRIu64 " "
@@ -4696,6 +4700,14 @@ RT_NOINLINE static void rt_handle_info_verb(RtState *st, int fd, uint64_t req_id
              fa4_ready, fa4_total, fa4_fwd_bf16, fa4_fwd_fp8, fa4_bwd_bf16, fa4_fwd_b256,
              rt_fa4_sm100_cg2_launches(st),
              rt_fa4_sm100_fp8_cg2_launches(st),
+             st->cu.hsoc_fa3_bf16_launches,
+             st->cu.hsoc_fa3_fp8_launches,
+             st->cu.hsoc_gg_launches,
+             st->cu.hsoc_rms_launches,
+             st->cu.legacy_fa3_bf16_launches,
+             st->cu.legacy_fa3_fp8_launches,
+             st->cu.legacy_gg_tma_launches,
+             st->cu.legacy_gg_fb_launches,
              st->cu.splitk.gqa16_launches,
              (st->cu.flash.bwd_v2_fn[0] != NULL && st->cu.flash.bwd_v2_fn[1] != NULL) ? 1 : 0,
              st->cu.flash.bwd_v2_launches,

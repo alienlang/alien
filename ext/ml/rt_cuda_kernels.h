@@ -1511,6 +1511,7 @@ static inline void rt_cuda_destroy_stream_safe(RtState *st, CUstream *pstream) {
 }
 
 static void rt_cuda_shutdown(RtState *st) {
+    if (!st) return;
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
@@ -1548,6 +1549,10 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_tbe_fast_unbind(st); /* CR5-W3: drop the session's fast TBE functions before their module */
         rt_hstu_fast_unbind(st); /* CR6-W2: same for the fast HSTU functions */
         rt_topk_fast_unbind(st); /* CR7-W2: same for the fast 2-pass TOPK functions */
+        rt_cuda_unload_mod_safe(st, &st->cu.hsoc_rms_mod);
+        st->cu.hsoc_rms_d8192 = NULL;
+        st->cu.hsoc_rms_gen = NULL;
+        st->cu.hsoc_rms_state = 0;
         rt_cuda_unload_mod_safe(st, &st->cu.plan_recsys_mod);
         st->cu.fn_pr_topk = NULL;
         st->cu.fn_pr_bcopy = NULL;
