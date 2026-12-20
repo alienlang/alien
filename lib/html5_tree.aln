@@ -322,14 +322,18 @@
         (breakout (d/pop-open m)))))
 
   ;; Any other end tag in foreign content: pops through the nearest element with the same (lowercase) name, or hands
-  ;; the token to the insertion mode once an HTML element is reached.
+  ;; the token to the insertion mode once an HTML element is reached (O(1) for unseen t0 < 0 when stack[0] is HTML).
   (def- foreign-end ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
-    (if (fx<= i 0) m
-      (let ((node (d/stack-at m i)))
-        (cond
-          ((fx= (d/nd-tag m node) t0) (d/pop-until-node m node))
-          ((d/html-elem? m (d/stack-at m (fx- i 1))) (let ((mode (d/reg m mode))) (d/set-use m mode)))
-          (t (foreign-end m t0 (fx- i 1)))))))
+    (cond
+      ((fx<= i 0) m)
+      ((and (fx< t0 0) (d/html-elem? m (d/stack-at m 0)))
+       (let ((mode (d/reg m mode))) (d/set-use m mode)))
+      (t
+       (let ((node (d/stack-at m i)))
+         (cond
+           ((fx= (d/nd-tag m node) t0) (d/pop-until-node m node))
+           ((d/html-elem? m (d/stack-at m (fx- i 1))) (let ((mode (d/reg m mode))) (d/set-use m mode)))
+           (t (foreign-end m t0 (fx- i 1))))))))
 
   ;; Start tags in foreign content: breakout tags (and font with color, face or size) leave foreign content; others
   ;; become foreign elements in the adjusted current node's namespace.
