@@ -2283,13 +2283,17 @@
 (def- xa-air-u8fill-slice ((iv vec) (lo i64) (hi i64) acc)
   (if (fx<= hi lo) acc (xa-air-u8fill-slice iv lo (fx- hi 1) (cons (vec-ref iv (fx- hi 1)) acc))))
 
-;; Build the 64B SIMD (`v.store`) + 16B/8B/1B tail (or scalar 16B/8B/1B under `no-loop-vec`) fill loop blocks.
+;; Build the `cnt > 256` hardware bulk-fill (`rt_w1f_u8_fill_avx`) + `cnt <= 256` inline 64B SIMD (`v.store`) / 16B/8B/1B
+;; tail (or scalar 16B/8B/1B under `no-loop-vec`) fill loop blocks.
 (def- xa-air-u8fill-loop-blks (dv vof vcn vwv pfx bj simd-p)
   (let* ((vty (list 'vec "i64" 2)) (vtop (xa-air-top vty))
-         (bpg (cat pfx "pg")) (bl64 (cat pfx "l64")) (bb64 (cat pfx "b64"))
+         (bpg (cat pfx "pg")) (bbk (cat pfx "bk")) (bsm (cat pfx "sm"))
+         (bl64 (cat pfx "l64")) (bb64 (cat pfx "b64"))
          (bl16 (cat pfx "l16")) (bb16 (cat pfx "b16")) (bc8 (cat pfx "c8"))
          (bb8 (cat pfx "b8")) (bl1 (cat pfx "l1")) (bb1 (cat pfx "b1"))
-         (vbs (cat pfx "bs")) (vb0 (cat pfx "b0")) (vb8 (cat pfx "b8")) (vw64 (cat pfx "w64"))
+         (vbs (cat pfx "bs")) (vb0 (cat pfx "b0")) (vbig (cat pfx "bg"))
+         (vdb (cat pfx "db")) (vdp0 (cat pfx "dp0")) (vdp (cat pfx "dp"))
+         (vb8 (cat pfx "b8")) (vw64 (cat pfx "w64"))
          (vv16 (cat pfx "v16")) (vp0 (cat pfx "p0")) (vp64 (cat pfx "p64")) (vr64 (cat pfx "r64"))
          (vc64 (cat pfx "c64")) (vp64a (cat pfx "p64a")) (vp64b (cat pfx "p64b")) (vp64c (cat pfx "p64c"))
          (vp64n (cat pfx "p64n")) (vr64n (cat pfx "r64n"))
@@ -2297,9 +2301,20 @@
          (vi8 (cat pfx "i8")) (vr8 (cat pfx "r8")) (vc8 (cat pfx "c8")) (vi8n (cat pfx "i8n")) (vr8n (cat pfx "r8n"))
          (vi1 (cat pfx "i1")) (vr1 (cat pfx "r1")) (vc1 (cat pfx "c1")) (vi1n (cat pfx "i1n")) (vr1n (cat pfx "r1n"))
          (disp (if simd-p 0 11))
-         (pg-base (list (xa-air-mk-i2 vbs "i64" "l.sar" (xa-air-vop vwv) (xa-air-iop 3))
-                        (xa-air-mk-i2 vb0 "i64" "l.and" (xa-air-vop vbs) (xa-air-iop 255))
-                        (xa-air-mk-i2 vb8 "i8" "l.trunc" (xa-air-top "i8") (xa-air-vop vb0))
+         (hd-blks
+           (list
+             (xa-air-mk-blkl bpg nil
+               (list (xa-air-mk-i2 vbs "i64" "l.sar" (xa-air-vop vwv) (xa-air-iop 3))
+                     (xa-air-mk-i2 vb0 "i64" "l.and" (xa-air-vop vbs) (xa-air-iop 255))
+                     (xa-air-mk-i2 vbig "b1" "l.ugt" (xa-air-vop vcn) (xa-air-iop 256)))
+               (xa-air-mk-br vbig (xa-air-bref0 bbk) (xa-air-bref0 bsm)) nil)
+             (xa-air-mk-blkl bbk nil
+               (list (xa-air-mk-u1 vdb "i64" "l.val.bits" dv)
+                     (xa-air-mk-i2 vdp0 "i64" "l.add" (xa-air-vop vdb) (xa-air-iop 11))
+                     (xa-air-mk-i2 vdp "i64" "l.add" (xa-air-vop vdp0) (xa-air-vop vof))
+                     (xa-air-mk-i0 "call.rt" (list '(imm-sym "rt_w1f_u8_fill_avx") (xa-air-vop vdp) (xa-air-vop vb0) (xa-air-vop vcn))))
+               (xa-air-mk-jmp (xa-air-bref bj (list dv))) nil)))
+         (sm-base (list (xa-air-mk-i2 vb8 "i8" "l.trunc" (xa-air-top "i8") (xa-air-vop vb0))
                         (xa-air-mk-i2 vw64 "i64" "l.mul" (xa-air-vop vb0) (xa-air-iop 72340172838076673))))
          (tail-blks
            (list
@@ -2319,53 +2334,54 @@
                      (xa-air-mk-i2 vi1n "i64" "l.add" (xa-air-vop vi1) (xa-air-iop 1))
                      (xa-air-mk-i2 vr1n "i64" "l.sub" (xa-air-vop vr1) (xa-air-iop 1)))
                (xa-air-mk-jmp (xa-air-bref bl1 (list (xa-air-vop vi1n) (xa-air-vop vr1n)))) nil))))
-    (if simd-p
-      (xa-append-fast
-        (list
-          (xa-air-mk-blkl bpg nil
-            (xa-append-fast pg-base
-              (list (xa-air-mk-i2 vv16 vty "v.broadcast" vtop (xa-air-vop vw64))
-                    (xa-air-mk-i2 vp0 "i64" "l.add" (xa-air-vop vof) (xa-air-iop 11))))
-            (xa-air-mk-jmp (xa-air-bref bl64 (list (xa-air-vop vp0) (xa-air-vop vcn)))) nil)
-          (xa-air-mk-blkl bl64 (list (list vp64 "i64" nil) (list vr64 "i64" nil))
-            (list (xa-air-mk-i2 vc64 "b1" "l.uge" (xa-air-vop vr64) (xa-air-iop 64)))
-            (xa-air-mk-br vc64 (xa-air-bref0 bb64) (xa-air-bref bl16 (list (xa-air-vop vp64) (xa-air-vop vr64))))
-            (list "loop-header"))
-          (xa-air-mk-blkl bb64 nil
-            (list (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64) (xa-air-vop vv16)))
-                  (xa-air-mk-i2 vp64a "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 16))
-                  (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64a) (xa-air-vop vv16)))
-                  (xa-air-mk-i2 vp64b "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 32))
-                  (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64b) (xa-air-vop vv16)))
-                  (xa-air-mk-i2 vp64c "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 48))
-                  (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64c) (xa-air-vop vv16)))
-                  (xa-air-mk-i2 vp64n "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 64))
-                  (xa-air-mk-i2 vr64n "i64" "l.sub" (xa-air-vop vr64) (xa-air-iop 64)))
-            (xa-air-mk-jmp (xa-air-bref bl64 (list (xa-air-vop vp64n) (xa-air-vop vr64n)))) nil)
-          (xa-air-mk-blkl bl16 (list (list vi16 "i64" nil) (list vr16 "i64" nil))
-            (list (xa-air-mk-i2 vc16 "b1" "l.uge" (xa-air-vop vr16) (xa-air-iop 16)))
-            (xa-air-mk-br vc16 (xa-air-bref0 bb16) (xa-air-bref bc8 (list (xa-air-vop vi16) (xa-air-vop vr16))))
-            (list "loop-header"))
-          (xa-air-mk-blkl bb16 nil
-            (list (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vi16) (xa-air-vop vv16)))
-                  (xa-air-mk-i2 vi16n "i64" "l.add" (xa-air-vop vi16) (xa-air-iop 16))
-                  (xa-air-mk-i2 vr16n "i64" "l.sub" (xa-air-vop vr16) (xa-air-iop 16)))
-            (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vi16n) (xa-air-vop vr16n)))) nil))
-        tail-blks)
-      (xa-append-fast
-        (list
-          (xa-air-mk-blkl bpg nil pg-base (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vof) (xa-air-vop vcn)))) nil)
-          (xa-air-mk-blkl bl16 (list (list vi16 "i64" nil) (list vr16 "i64" nil))
-            (list (xa-air-mk-i2 vc16 "b1" "l.uge" (xa-air-vop vr16) (xa-air-iop 16)))
-            (xa-air-mk-br vc16 (xa-air-bref0 bb16) (xa-air-bref bc8 (list (xa-air-vop vi16) (xa-air-vop vr16))))
-            (list "loop-header"))
-          (xa-air-mk-blkl bb16 nil
-            (list (xa-air-mk-i0 "l.storex" (list (xa-air-top "i64") dv (xa-air-vop vi16) (xa-air-iop 1) (xa-air-iop 11) (xa-air-vop vw64)))
-                  (xa-air-mk-i0 "l.storex" (list (xa-air-top "i64") dv (xa-air-vop vi16) (xa-air-iop 1) (xa-air-iop 19) (xa-air-vop vw64)))
-                  (xa-air-mk-i2 vi16n "i64" "l.add" (xa-air-vop vi16) (xa-air-iop 16))
-                  (xa-air-mk-i2 vr16n "i64" "l.sub" (xa-air-vop vr16) (xa-air-iop 16)))
-            (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vi16n) (xa-air-vop vr16n)))) nil))
-        tail-blks))))
+    (xa-append-fast hd-blks
+      (if simd-p
+        (xa-append-fast
+          (list
+            (xa-air-mk-blkl bsm nil
+              (xa-append-fast sm-base
+                (list (xa-air-mk-i2 vv16 vty "v.broadcast" vtop (xa-air-vop vw64))
+                      (xa-air-mk-i2 vp0 "i64" "l.add" (xa-air-vop vof) (xa-air-iop 11))))
+              (xa-air-mk-jmp (xa-air-bref bl64 (list (xa-air-vop vp0) (xa-air-vop vcn)))) nil)
+            (xa-air-mk-blkl bl64 (list (list vp64 "i64" nil) (list vr64 "i64" nil))
+              (list (xa-air-mk-i2 vc64 "b1" "l.uge" (xa-air-vop vr64) (xa-air-iop 64)))
+              (xa-air-mk-br vc64 (xa-air-bref0 bb64) (xa-air-bref bl16 (list (xa-air-vop vp64) (xa-air-vop vr64))))
+              (list "loop-header"))
+            (xa-air-mk-blkl bb64 nil
+              (list (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64) (xa-air-vop vv16)))
+                    (xa-air-mk-i2 vp64a "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 16))
+                    (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64a) (xa-air-vop vv16)))
+                    (xa-air-mk-i2 vp64b "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 32))
+                    (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64b) (xa-air-vop vv16)))
+                    (xa-air-mk-i2 vp64c "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 48))
+                    (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vp64c) (xa-air-vop vv16)))
+                    (xa-air-mk-i2 vp64n "i64" "l.add" (xa-air-vop vp64) (xa-air-iop 64))
+                    (xa-air-mk-i2 vr64n "i64" "l.sub" (xa-air-vop vr64) (xa-air-iop 64)))
+              (xa-air-mk-jmp (xa-air-bref bl64 (list (xa-air-vop vp64n) (xa-air-vop vr64n)))) nil)
+            (xa-air-mk-blkl bl16 (list (list vi16 "i64" nil) (list vr16 "i64" nil))
+              (list (xa-air-mk-i2 vc16 "b1" "l.uge" (xa-air-vop vr16) (xa-air-iop 16)))
+              (xa-air-mk-br vc16 (xa-air-bref0 bb16) (xa-air-bref bc8 (list (xa-air-vop vi16) (xa-air-vop vr16))))
+              (list "loop-header"))
+            (xa-air-mk-blkl bb16 nil
+              (list (xa-air-mk-i0 "v.store" (list vtop dv (xa-air-vop vi16) (xa-air-vop vv16)))
+                    (xa-air-mk-i2 vi16n "i64" "l.add" (xa-air-vop vi16) (xa-air-iop 16))
+                    (xa-air-mk-i2 vr16n "i64" "l.sub" (xa-air-vop vr16) (xa-air-iop 16)))
+              (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vi16n) (xa-air-vop vr16n)))) nil))
+          tail-blks)
+        (xa-append-fast
+          (list
+            (xa-air-mk-blkl bsm nil sm-base (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vof) (xa-air-vop vcn)))) nil)
+            (xa-air-mk-blkl bl16 (list (list vi16 "i64" nil) (list vr16 "i64" nil))
+              (list (xa-air-mk-i2 vc16 "b1" "l.uge" (xa-air-vop vr16) (xa-air-iop 16)))
+              (xa-air-mk-br vc16 (xa-air-bref0 bb16) (xa-air-bref bc8 (list (xa-air-vop vi16) (xa-air-vop vr16))))
+              (list "loop-header"))
+            (xa-air-mk-blkl bb16 nil
+              (list (xa-air-mk-i0 "l.storex" (list (xa-air-top "i64") dv (xa-air-vop vi16) (xa-air-iop 1) (xa-air-iop 11) (xa-air-vop vw64)))
+                    (xa-air-mk-i0 "l.storex" (list (xa-air-top "i64") dv (xa-air-vop vi16) (xa-air-iop 1) (xa-air-iop 19) (xa-air-vop vw64)))
+                    (xa-air-mk-i2 vi16n "i64" "l.add" (xa-air-vop vi16) (xa-air-iop 16))
+                    (xa-air-mk-i2 vr16n "i64" "l.sub" (xa-air-vop vr16) (xa-air-iop 16)))
+              (xa-air-mk-jmp (xa-air-bref bl16 (list (xa-air-vop vi16n) (xa-air-vop vr16n)))) nil))
+          tail-blks)))))
 
 ;; Emit the zero-call, PWF-safe guard + 64B SIMD in-place fill blocks for `rt_fbip_u8_vec_fill` (up to join `bj`).
 (def- xa-air-u8fill-build-site (cur-nm cur-ps pre-is ins cur-at valtbl pfx simd-p)
