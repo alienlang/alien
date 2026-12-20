@@ -59,6 +59,7 @@ tests/ml_mobile/test_w7_kernels.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_lib_entry.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_compiler_gaps.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_harness.c w7_kernels,size
+tests/ml_mobile/w7_wasm_audit.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_test.mjs w7_kernels
 lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,vision,w7_kernels,fmt
 lib/ml_mobile/kernels_q8.aln pure,w7_kernels,fmt

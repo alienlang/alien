@@ -1040,45 +1040,6 @@ static int cmd_ffi(const char *path) {
     return 0;
 }
 
-static int cmd_ffi_long(const char *path) {
-    int32_t h = ampk_ffi_open(path, 0u, 0u, 2u, 256ull * 1024ull * 1024ull, 1u);
-    if (h <= 0) { fprintf(stderr, "[FAIL] ffi-long open failed (%d)\n", h); return 1; }
-    /* Build 1025-token hex string (crosses former 1024-chunk boundary!) with bad final token -> atomic 0 commit! */
-    char *hex = (char *)malloc(1025u * 8u + 1u);
-    if (!hex) { ampk_ffi_close(h); return 1; }
-    for (int i = 0; i < 1025; i++) snprintf(hex + i * 8, 9u, "%08x", (unsigned)((i * 13 + 1) % 256));
-    memcpy(hex + 1024 * 8, "7fffffff", 8u);
-    hex[1025 * 8] = '\0';
-    if (ampk_ffi_prefill_hex(h, hex, 1025) >= 0 || ampk_ffi_vocab(h) != 0) {
-        fprintf(stderr, "[FAIL] ffi-long bad 1025th token committed partial state\n");
-        free(hex); ampk_ffi_close(h); return 1;
-    }
-    /* Fix 1025th token and prefill all 1025 tokens in ONE single-transaction ampk_prefill_iter! */
-    memcpy(hex + 1024 * 8, "00000005", 8u);
-    if (ampk_ffi_prefill_hex(h, hex, 1025) != 0 || ampk_ffi_vocab(h) <= 0) {
-        fprintf(stderr, "[FAIL] ffi-long 1025-token prefill failed (%d)\n", ampk_ffi_last_err());
-        free(hex); ampk_ffi_close(h); return 1;
-    }
-    int64_t l0 = ampk_ffi_logit_bits(h, 0);
-    /* Verify reset(0) + two-part prefill(1024) + append(1) produces identical logit[0]! */
-    if (ampk_ffi_reset(h, 0) != 0) { free(hex); ampk_ffi_close(h); return 1; }
-    hex[1024 * 8] = '\0';
-    if (ampk_ffi_prefill_hex(h, hex, 1024) != 0 || ampk_ffi_append(h, 5) != 0) {
-        fprintf(stderr, "[FAIL] ffi-long 1024+1 comparison failed\n");
-        free(hex); ampk_ffi_close(h); return 1;
-    }
-    int64_t l1 = ampk_ffi_logit_bits(h, 0);
-    free(hex);
-    ampk_ffi_close(h);
-    if (l0 < 0 || l0 != l1) {
-        fprintf(stderr, "[FAIL] ffi-long 1025-token logit mismatch (%lld vs %lld)\n", (long long)l0, (long long)l1);
-        return 1;
-    }
-    printf("[PASS] ffi-long: single-transaction 1025-token prefill atomic + bit-exact with 1024+1 (logit0=%08llx)\n",
-           (unsigned long long)l0);
-    return 0;
-}
-
 static int cmd_w2_checks(const char *q4k_emb_path, const char *q6k_emb_path,
                          const char *pad_l0_path, const char *pad_l2_path) {
     /* 1. Layout-2 non-multiple-of-8 padding-row parity (rows = 1..17, poisoned pad lanes, m=1,3). */
@@ -1228,30 +1189,6 @@ static int cmd_kv_pair(const char *f16_path, const char *q8_path) {
     printf("[PASS] kv-pair F16 vs Q8_0 smoke: kv_bytes %llu -> %llu (saved %llu B), cos^2=%.6f max_diff=%.6f argmax=%d/%d\n",
            (unsigned long long)r3_16, (unsigned long long)r3_8,
            (unsigned long long)(r3_16 - r3_8), cos2, maxd, arg16, arg8);
-    return 0;
-}
-
-/* Open a packed AMPK model and run ampk_tokenize on text with flags; prints distinct open_ok/tok_rc
- * so decode-only negatives can assert open succeeded and ampk_tokenize returned AMPK_ERR_UNSUPPORTED. */
-static int cmd_tok_open(const char *path, const char *text, int flags) {
-    ampk_open_opts opts; memset(&opts, 0, sizeof(opts));
-    opts.threads = 1u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull * 1024ull * 1024ull;
-    ampk_err err = {0, NULL};
-    ampk_model *m = NULL;
-    if (ampk_open_path(path, &opts, &m, &err) != AMPK_OK) {
-        fprintf(stderr, "[FAIL] tok-open open_ok=0 msg=%s\n", err.message ? err.message : "");
-        return 2;
-    }
-    int32_t out[256], n = 0;
-    int rc = ampk_tokenize(m, (const uint8_t *)text, strlen(text), (uint32_t)flags, out, 256, &n, &err);
-    ampk_close(m);
-    if (rc != AMPK_OK) {
-        printf("open_ok=1 tok_rc=%d\n", rc);
-        return 1;
-    }
-    printf("[PASS] tok-open open_ok=1 tok_rc=0 ids=");
-    for (int32_t i = 0; i < n; i++) printf("%s%d", i ? "," : "", out[i]);
-    printf("\n");
     return 0;
 }
 
@@ -1411,9 +1348,7 @@ int main(int argc, char **argv) {
         return cmd_negatives(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
     }
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
-    if (strcmp(argv[1], "ffi-long") == 0 && argc == 3) return cmd_ffi_long(argv[2]);
     if (strcmp(argv[1], "w2-checks") == 0 && argc == 6) return cmd_w2_checks(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "kv-pair") == 0 && argc == 4) return cmd_kv_pair(argv[2], argv[3]);
-    if (strcmp(argv[1], "tok-open") == 0 && argc == 5) return cmd_tok_open(argv[2], argv[3], atoi(argv[4]));
     return 2;
 }

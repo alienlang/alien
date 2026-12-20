@@ -306,16 +306,80 @@
       ((or (not (fx= c 0)) (not (fx= co 0))) (progn (print-err "[FAIL] rt-ffi-e2e vision: close failed") 1))
       (t (progn (print (cat "[PASS] rt-ffi-e2e vision vision_xa=" (cat (u32s-xxh64-hex (cdr e1)) (cat " dim=" (str (car e1)))))) 0)))))
 
-;; Entry point: argv[1] = path to .ampk file, or --speech WHISPER.ampk VAD.ampk AUDIO_WINDOW SOT, or
-;; --vision VISION.ampk OTHER.ampk.
+;; Build n deterministic prompt tokens `(i * 13 + 1) % 256` followed by tail token `last-tok`.
+(def- long-toks ((i i64) (n i64) (last-tok i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse (if (fx>= last-tok 0) (cons last-tok acc) acc))
+    (long-toks (fx+ i 1) n last-tok (cons (fxand (fx+ (fx* i 13) 1) 255) acc))))
+
+;; Format a list of integer token ids as a comma-separated string in O(N) time.
+(def- join-ids ((xs (list i64)) (first bool) (acc (list str))) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (join-ids (cdr xs) nil (cons (if first (str (car xs)) (cat "," (str (car xs)))) acc))))
+
+;; Format a 32-bit unsigned integer as 8 lowercase hex digits.
+(def- hex8-u32 ((v i64) (rem i64) (acc (list str))) -> str
+  (if (fx<= rem 0)
+    (bytes-concat acc)
+    (let ((d (fxand v 15)))
+      (hex8-u32 (fxshr v 4) (fx- rem 1) (cons (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) acc)))))
+
+;; --ffi-long mode: verify atomic 1,025-token single-transaction prefill and bit-exact parity with 1024 + 1.
+(def- run-ffi-long ((path str)) -> i64 (!io !ffi)
+  (let ((h (rt/rt-open path 0 0 2 268435456 t)))
+    (if (fx<= h 0)
+      (progn (print-err (cat "[FAIL] ffi-long open failed (" (str h) ")")) 1)
+      (let* ((bad-toks (long-toks 0 1024 2147483647 nil))
+             (r-bad (rt/rt-prefill h bad-toks))
+             (v-bad (rt/rt-vocab h)))
+        (if (or (fx>= r-bad 0) (not (fx= v-bad 0)))
+          (progn (rt/rt-close h) (print-err "[FAIL] ffi-long bad 1025th token committed partial state") 1)
+          (let* ((good-toks (long-toks 0 1024 5 nil))
+                 (r-ok (rt/rt-prefill h good-toks))
+                 (v-ok (rt/rt-vocab h))
+                 (l0 (if (and (fx= r-ok 0) (fx> v-ok 0)) (rt/rt-logit-bits h 0) -1))
+                 (r-rst (if (fx>= l0 0) (rt/rt-reset h 0) -1))
+                 (p1024 (if (fx= r-rst 0) (rt/rt-prefill h (long-toks 0 1024 -1 nil)) -1))
+                 (pa1 (if (fx= p1024 0) (rt/rt-append h 5) -1))
+                 (l1 (if (fx= pa1 0) (rt/rt-logit-bits h 0) -1))
+                 (_c (rt/rt-close h)))
+            (if (or (fx< l0 0) (not (fx= l0 l1)))
+              (progn (print-err (cat "[FAIL] ffi-long 1025-token parity failed (" (str l0) " vs " (str l1) ")")) 1)
+              (progn
+                (print (cat "[PASS] ffi-long: single-transaction 1025-token prefill atomic + bit-exact with 1024+1 (logit0="
+                            (hex8-u32 l0 8 nil) ")"))
+                0))))))))
+
+;; --tok-open mode: open AMPK model and run rt-tokenize; print open_ok/tok_rc/ids for positive and decode-only checks.
+(def- run-tok-open ((path str) (text str) (flags-s str)) -> i64 (!io !ffi)
+  (let ((h (rt/rt-open path 0 0 1 268435456 t)))
+    (cond
+      ((fx<= h 0)
+       (let ((e (rt/rt-last-error)))
+         (print-err (cat "[FAIL] tok-open open_ok=0 msg=" (cdr e))) 2))
+      ((not (or (equal flags-s "0") (equal flags-s "1")))
+       (progn (rt/rt-close h) (print "open_ok=1 tok_rc=1") 1))
+      (t
+       (let* ((res (rt/rt-tokenize h text (equal flags-s "1")))
+              (ec (if (car res) 0 (car (rt/rt-last-error))))
+              (_c (rt/rt-close h)))
+         (if (not (car res))
+           (progn (print (cat "open_ok=1 tok_rc=" (str ec))) 1)
+           (progn (print (cat "[PASS] tok-open open_ok=1 tok_rc=0 ids=" (join-ids (cdr res) t nil))) 0)))))))
+
+;; Entry point: argv[1] = path to .ampk file, or --speech / --vision / --ffi-long / --tok-open modes.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((args (sys-argv)))
     (cond
       ((and (fx= (len args) 6) (equal (cadr args) "--speech"))
        (run-speech (at args 2) (at args 3) (int (at args 4)) (int (at args 5))))
       ((and (fx= (len args) 4) (equal (cadr args) "--vision")) (run-vision (at args 2) (at args 3)))
+      ((and (fx= (len args) 3) (equal (cadr args) "--ffi-long")) (run-ffi-long (at args 2)))
+      ((and (fx= (len args) 5) (equal (cadr args) "--tok-open"))
+       (run-tok-open (at args 2) (at args 3) (at args 4)))
       ((fx< (len args) 2)
-       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech <whisper.ampk> <vad.ampk> <audio_window> <sot> | --vision <vision.ampk> <other.ampk>") 2))
+       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech ... | --vision ... | --ffi-long <m> | --tok-open <m> <txt> <flags>") 2))
       (t (let* ((path (cadr args))
                 (fn (run-negatives path)))
            (if (not (fx= fn 0))
