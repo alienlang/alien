@@ -1384,9 +1384,11 @@
                  (xa-be-leaf-ut-al-map (xa-air-ra-res-save-plan ra-res) (map))
                  jtbl-blk-m td (if has-ctz (xa-be-x64-nz-ctz-map air-l-fn) nil) nil nil
                  (if has-sw (xa-be-x64-sw-live-map air-l-fn ra-res loc-map vmap fr) nil)
-                 (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt") (xa-be-x64-zext-only-loads air-l-fn) nil)))
+                 (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt") (xa-be-x64-zext-only-loads air-l-fn) nil)
+                 nil))
          (ctx1 (if has-store (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)) ctx0))
-         (ctx (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
+         (ctx2 (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
+         (ctx (vec-set ctx2 19 (xa-be-x64-call-dead-scrub-map air-l-fn ctx2 has-lh)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-x64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map use-cnt-m st1))

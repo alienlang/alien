@@ -2397,3 +2397,157 @@
            (lt-m (if ind-p nil (xa-be-x64-pp-dm120-lbl-map ir (map))))
            (rw (xa-be-x64-u32-rw ir 0 lt-m no-mv-ret-p ind-p nil nil)))
       (if (null rw) ir rw))))
+
+;;; ============================================================================
+;;; Coalesced Straight-Line Scalar FMA3 Feature-Dispatch Diamond
+;;; ============================================================================
+
+;; True when `op` is a pure, non-call, non-store scalar op safe to duplicate inside a single coalesced FMA3 diamond.
+(def- xa-be-x64-fpxc-pure-p (op) -> bool
+  (and (stringp op)
+       (xa-set-has op
+         " l.fma l.fmsub l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.f64.bits l.bits.f64 l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.select l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.trunc l.zext l.sext l.copy l.val.bits l.fix.word l.load l.loadx ")))
+
+;; Scan up to 48 pure single-dst scalar ops from `xs`, returning `(cons fma-cnt last-fma-idx)`.
+(def- xa-be-x64-fpxc-scan (xs (idx i64) (fcnt i64) (last-idx i64))
+  (if (or (null xs) (fx>= idx 48))
+    (cons fcnt last-idx)
+    (let* ((ins (car xs)) (op (xa-air-inst-op ins)) (ds (xa-air-inst-dsts ins)))
+      (if (not (and (pairp ds) (null (cdr ds)) (xa-be-x64-fpxc-pure-p op)))
+        (cons fcnt last-idx)
+        (let ((is-fma (or (equal op "l.fma") (equal op "l.fmsub"))))
+          (xa-be-x64-fpxc-scan (cdr xs) (fx+ idx 1) (if is-fma (fx+ fcnt 1) fcnt) (if is-fma idx last-idx)))))))
+
+;; Split `xs` after `k` elements into `(cons taken rest)`.
+(def- xa-be-x64-fpxc-split-k (xs (k i64) acc)
+  (if (or (fx<= k 0) (null xs))
+    (cons (reverse acc) xs)
+    (xa-be-x64-fpxc-split-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Fast zero-alloc check: true iff block `iv[i..n)` contains at least 2 scalar `l.fma`/`l.fmsub` ops.
+(def- xa-be-x64-fpxc-blk-2fma-p ((iv vec) (i i64) (n i64) (cnt i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins))
+           (c1 (if (or (equal op "l.fma") (equal op "l.fmsub")) (fx+ cnt 1) cnt)))
+      (if (fx>= c1 2) t (xa-be-x64-fpxc-blk-2fma-p iv (fx+ i 1) n c1)))))
+
+;; Fast zero-alloc screen: true iff any block in `bs[b..nb)` has `>= 2` scalar `l.fma`/`l.fmsub` ops.
+(def xa-be-x64-fpxc-has-2fma-p (bs (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at bs b))))
+      (if (xa-be-x64-fpxc-blk-2fma-p iv 0 (xa-air-v-ninsts iv) 0) t
+        (xa-be-x64-fpxc-has-2fma-p bs (fx+ b 1) nb)))))
+
+;; Record every variable use in `vs` at `(bid, idx)` into `um`: `v -> (cons bid max-idx)` or `t` on cross-block use.
+(def- xa-be-x64-fpxc-use-vs (vs (bid i64) (idx i64) um)
+  (if (null vs) um
+    (let* ((v (car vs)) (old (get um v)))
+      (cond
+        ((eq old t) (xa-be-x64-fpxc-use-vs (cdr vs) bid idx um))
+        ((null old) (xa-be-x64-fpxc-use-vs (cdr vs) bid idx (put um v (cons bid idx))))
+        ((fx= (car old) bid)
+         (xa-be-x64-fpxc-use-vs (cdr vs) bid idx (if (fx> idx (cdr old)) (put um v (cons bid idx)) um)))
+        (t (xa-be-x64-fpxc-use-vs (cdr vs) bid idx (put um v t)))))))
+
+;; Record all uses in instruction vector `iv[i..n)` of block `bid` into `um` in O(n).
+(def- xa-be-x64-fpxc-use-iv ((iv vec) (i i64) (n i64) (bid i64) um)
+  (if (fx>= i n) um
+    (xa-be-x64-fpxc-use-iv iv (fx+ i 1) n bid
+      (xa-be-x64-fpxc-use-vs (xa-air-v-inst-vars (vec-ref iv i)) bid i um))))
+
+;; Single O(I) prepass across `bs[b..nb)`: maps each used SSA var to `(cons bid max-idx)` or `t` (cross-block).
+(def xa-be-x64-fpxc-use-blks (bs (b i64) (nb i64) um)
+  (if (fx>= b nb)
+    um
+    (let* ((bk (xa-air-v-blk-at bs b))
+           (iv (xa-air-blk-insts bk)))
+      (->> um
+        (xa-be-x64-fpxc-use-iv iv 0 (xa-air-v-ninsts iv) b)
+        (xa-be-x64-fpxc-use-vs (xa-air-v-term-vars (xa-air-blk-term bk))
+          b
+          1073741824)
+        (xa-be-x64-fpxc-use-blks bs (fx+ b 1) nb)))))
+
+;; Collect live-out dst parameter descriptors from `span` in definition order in O(|span|) using `use-m`.
+(def- xa-be-x64-fpxc-live-params (span (orig-id i64) (end-idx i64) use-m acc)
+  (if (null span) (reverse acc)
+    (let* ((d (car (xa-air-inst-dsts (car span)))) (nm (xa-air-v-dst-name d))
+           (u (get use-m nm))
+           (live (or (eq u t) (and (pairp u) (or (not (fx= (car u) orig-id)) (fx> (cdr u) end-idx))))))
+      (xa-be-x64-fpxc-live-params (cdr span) orig-id end-idx use-m (if live (cons d acc) acc)))))
+
+;; Substitute variable operands in `args` via rename map `rm`.
+(def- xa-be-x64-fpxc-subst (args rm acc)
+  (if (null args) (reverse acc)
+    (let* ((a (car args))
+           (na (if (eq (xa-air-v-op-tag a) 'var)
+                 (let ((hit (get rm (xa-air-v-op-arg1 a)))) (if (null hit) a hit))
+                 a)))
+      (xa-be-x64-fpxc-subst (cdr args) rm (cons na acc)))))
+
+;; Build `(vec n1 hmap cmap hot-insts cold-insts)` for a coalesced pure scalar FMA3 span.
+(def- xa-be-x64-fpxc-build (span fn (n i64) hmap cmap hrev crev)
+  (if (null span)
+    (vec n hmap cmap (reverse hrev) (reverse crev))
+    (let* ((ins (car span)) (op (xa-air-inst-op ins)) (ds (xa-air-inst-dsts ins))
+           (d0 (car ds)) (onm (xa-air-v-dst-name d0)) (ty (xa-air-v-param-type d0))
+           (hr (xa-be-x64-fpx-fresh "w13hv_" n fn))
+           (cr (xa-be-x64-fpx-fresh "w13cv_" (cdr hr) fn))
+           (ha (list (list (car hr) ty))) (ca (list (list (car cr) ty)))
+           (hargs (xa-be-x64-fpxc-subst (xa-air-inst-args ins) hmap nil))
+           (cargs (xa-be-x64-fpxc-subst (xa-air-inst-args ins) cmap nil))
+           (src (xa-air-inst-src ins))
+           (is-fma (or (equal op "l.fma") (equal op "l.fmsub")))
+           (hins (if is-fma
+                   (xa-air-mk-inst ha op hargs nil src '(("fma3")))
+                   (xa-air-mk-inst ha op hargs (xa-air-inst-facts ins) src (xa-air-inst-attrs ins))))
+           (cins (if is-fma
+                   (let ((nm (xa-air-fpx-soft-helper op (str ty) 1)))
+                     (if (null nm) (error (cat "no x64 FP software helper for " op))
+                       (xa-air-mk-inst ca "call.rt" (cons (list 'imm-sym nm) cargs) nil src '(("nogc" t)))))
+                   (xa-air-mk-inst ca op cargs (xa-air-inst-facts ins) src (xa-air-inst-attrs ins)))))
+      (xa-be-x64-fpxc-build (cdr span) fn (cdr cr)
+        (put hmap onm (list 'var (car hr))) (put cmap onm (list 'var (car cr)))
+        (cons hins hrev) (cons cins crev)))))
+
+;; Map live-out dst params through rename map `rm` to build jump arguments.
+(def- xa-be-x64-fpxc-jargs (lps rm acc)
+  (if (null lps) (reverse acc)
+    (xa-be-x64-fpxc-jargs (cdr lps) rm (cons (get rm (xa-air-v-dst-name (car lps))) acc))))
+
+;; Coalesce a straight-line run of `>= 2` scalar `l.fma`/`l.fmsub` ops (with pure scalar ops between them) inside one
+;; block into a single `rt_has_avx2_fma` dispatch diamond in O(|span|) using precomputed `use-m`.
+;; Returns `(vec join n1 out1 after span-len)` or nil to fall back.
+(def xa-be-x64-fpx-try-coalesce (is fn blk (orig-id i64) (pos i64) use-m rev out feature (n i64))
+  (if (null use-m)
+    nil
+    (let* ((sc (xa-be-x64-fpxc-scan is 0 0 -1))
+           (fcnt (car sc)) (lidx (cdr sc)))
+      (if (fx< fcnt 2)
+        nil
+        (let* ((slen (fx+ lidx 1))
+               (sp (xa-be-x64-fpxc-split-k is slen nil))
+               (span (car sp)) (after (cdr sp))
+               (lps (xa-be-x64-fpxc-live-params span orig-id (fx+ pos lidx) use-m nil)))
+          (if (or (null lps) (fx> (xa-list-len lps) 6))
+            nil
+            (let* ((r (xa-be-x64-fpx-fresh "w13f_" n fn))
+                   (h (xa-be-x64-fpx-fresh "w13h_" (cdr r) fn))
+                   (c (xa-be-x64-fpx-fresh "w13c_" (cdr h) fn))
+                   (j (xa-be-x64-fpx-fresh "w13j_" (cdr c) fn))
+                   (g (xa-be-x64-fpx-fresh "w13g_" (cdr j) fn))
+                   (built (xa-be-x64-fpxc-build span fn (cdr g) (map) (map) nil nil))
+                   (n1 (at built 0)) (hmap (at built 1)) (cmap (at built 2))
+                   (src (xa-air-inst-src (car span))) (attrs (xa-air-blk-attrs blk))
+                   (rd (xa-air-mk-inst (list (list (car g) "i64")) "l.cpu.has" (list (list 'imm-sym feature)) nil nil nil))
+                   (tst (xa-air-mk-inst (list (list (car r) "b1")) "l.ne" (list (list 'var (car g)) '(imm-i 0)) nil nil nil))
+                   (tm (xa-air-mk-term "br" (list (list 'var (car r)) (list 'blk-ref (car h) nil) (list 'blk-ref (car c) nil)) src nil))
+                   (entry (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
+                            (xa-air-list-to-vec (reverse (cons tst (cons rd rev)))) tm attrs))
+                   (hj (xa-air-mk-term "jump" (list (list 'blk-ref (car j) (xa-be-x64-fpxc-jargs lps hmap nil))) nil nil))
+                   (cj (xa-air-mk-term "jump" (list (list 'blk-ref (car j) (xa-be-x64-fpxc-jargs lps cmap nil))) nil nil))
+                   (hot (xa-air-mk-blk -1 (car h) nil (xa-air-list-to-vec (at built 3)) hj nil))
+                   (cold (xa-air-mk-blk -1 (car c) nil (xa-air-list-to-vec (at built 4)) cj '("cold")))
+                   (join (xa-air-mk-blk -1 (car j) lps nil (xa-air-blk-term blk)
+                           (if (xa-air-v-has-attr-p attrs "cold") '("cold") nil))))
+              (vec join n1 (cons cold (cons hot (cons entry out))) after slen))))))))

@@ -484,8 +484,8 @@
       "(routine\"rt_w1d_vec_writable\"((obj i64))i64($x8(ns(tc-load nursery-start)ab(tc-load arena-base)lo(
   if(u< ns ab)ab ns)ne(tc-load nursery-end))($x14(and(u>= obj lo)(u< obj ne))1)($x14(or(!= ab 0)(!=(tc-load
   arena-depth)0))0)(let((sb i64(tc-load sandbox)))($x14(and(!= sb 0)(!= sb 3))0)($x14(and(u>= obj(tc-load
-  old-start))(u< obj(tc-load old-bump)))1)($x14(!=(and obj 4095)16)0)(let((hdr i64($x6 obj 0)))(ret(if(and(
-  !=(and hdr 4)0)(==(load-acq i64(i64->ptr obj)-8)1)(==($x6(+ obj(shr hdr 8))0)0))1 0))))))")
+  old-start))(u< obj(tc-load old-bump)))1)($x14(!=(and obj 4095)48)0)(let((hdr i64($x6 obj 0)))(ret(if(and(
+  !=(and hdr 4)0)(==(load-acq i64(i64->ptr obj)-40)1)(==($x6(+ obj(shr hdr 8))0)0))1 0))))))")
     (parse-s "rt_w1d_alloc_big2" (($x7 sign lo)) (val) nil
       "(routine\"rt_w1d_alloc_big2\"(($x7 sign lo))->(val)(let*((p i64(call\"rt_alloc\"32))(pp ptr(i64->ptr
   p)))($x3 pp 0 8240 8 sign 16 2)(store i32 pp 24(trunc i32 lo))(store i32 pp 28(trunc i32(shr lo 32)))(ret(
