@@ -146,7 +146,14 @@
                (fmt-val w3-al 1 " ns/sp") (fmt-val w3-cpp 1 " ns/sp") (fmt-val w3-go 1 " ns/sp") pal))
          (p4 (render-panel-3 386 "W6: 100% Traced HTTP" b4
                w6-al w6-cpp w6-go
-               (fmt-val w6-al 1 "k req/s") (fmt-val w6-cpp 1 "k req/s") (fmt-val w6-go 1 "k req/s") pal)))
+               (fmt-val w6-al 1 "k req/s") (fmt-val w6-cpp 1 "k req/s") (fmt-val w6-go 1 "k req/s") pal))
+         (w5-m (jmap doc "w5"))
+         (w5-al (jnum (jmap w5-m "alien") "us_per_batch" 0.0))
+         (w5-cpp (jnum (jmap w5-m "cpp") "us_per_batch" 0.0))
+         (w5-go (jnum (jmap w5-m "go") "us_per_batch" 0.0))
+         (fnote (if (and (f64> w5-al 0.0) (f64> w5-cpp 0.0) (low-win-p w5-al w5-cpp w5-go))
+                  "for W1-W3b; higher=better for W6; W5 #1; W4/W7 WIP)"
+                  "for W1-W3b; higher=better for W6; W4/W5/W7 WIP)")))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 516\" width=\"390\" height=\"521\" role=\"img\" aria-label=\"Alien OpenTelemetry Benchmarks vs C++ and Go\">\n"
       "  <style>\n"
@@ -165,7 +172,7 @@
       "  <line x1=\"14\" y1=\"70\" x2=\"372\" y2=\"70\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       p1 p2 p3 p4
       "  <text x=\"14\" y=\"484\" class=\"n\" fill=\"" mut "\">Source: bench/otel/results.json (lower=better</text>\n"
-      "  <text x=\"14\" y=\"502\" class=\"n\" fill=\"" mut "\">for W1-W3b; higher=better for W6; W5 #1 vs C++)</text>\n"
+      "  <text x=\"14\" y=\"502\" class=\"n\" fill=\"" mut "\">" fnote "</text>\n"
       "</svg>\n")))
 
 ;; Write or drift-check one generated SVG file.
