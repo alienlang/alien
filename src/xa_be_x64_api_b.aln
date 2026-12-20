@@ -1537,7 +1537,9 @@
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
-         (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+         (r0a (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))
+         (sc-fn (xa-be-x64-sink-spilled-cpuhas-fn (nth 0 r0a) (nth 1 (nth 1 r0a)) (xa-air-ra-res-loc-map (nth 2 r0a))))
+         (r0 (if (null sc-fn) r0a (xa-be-x64-ra-remat-once sc-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 ;; Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 ;; `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).

@@ -404,6 +404,211 @@
                       (cat (at cacr 2) (at cln 2)))))
     (fx+ (fx+ f1h f2d) (fx+ fh1 (fx+ f3j fh2)))))
 
+;; Wave-3 probe: u8-vec-fill PWF nogc vs allocating __pwf, overlapping self u8-vec-copy + COW, and BMI2+SSE4.1 swizzle16 loops.
+(def- w3-probe-src () -> str
+  (join-lines
+    (list
+      ";; Pure in-place __pwf loop with u8-vec-fill across sizes 0,1,7,8,15,16,17,31,32,63,64,129,257 (drops alloc/move/hp)."
+      "(def- w3-fill-nogc ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (fx>= i n) buf"
+      "    (let* ((sz (cond ((fx= (fxand i 7) 0) 0) ((fx= (fxand i 7) 1) 1) ((fx= (fxand i 7) 2) 7)"
+      "                     ((fx= (fxand i 7) 3) 8) ((fx= (fxand i 7) 4) 15) ((fx= (fxand i 7) 5) 16)"
+      "                     ((fx= (fxand i 7) 6) 33) (t 129)))"
+      "           (off (fxand (fx* i 17) 511))"
+      "           (bv (fxand (fx+ (fx* i 37) 11) 255))"
+      "           ((b1 !u8-vec) (u8-vec-fill buf off sz bv)))"
+      "      (w3-fill-nogc b1 (fx+ i 1) n))))"
+      ";; Allocating helper called from a __pwf function to verify alloc/move/hp + GC frame are kept soundly under --gc-size 65536."
+      "(def- w3-alloc-churn ((k i64) (acc list)) -> list"
+      "  (if (fx<= k 0) acc (w3-alloc-churn (fx- k 1) (cons k acc))))"
+      ";; Function mutating !u8-vec with u8-vec-fill AND calling allocating w3-alloc-churn (must keep alloc/move/hp & GC frame)."
+      "(def- w3-fill-with-gc ((buf !u8-vec) (i i64) (n i64) (keep list)) -> !u8-vec"
+      "  (if (fx>= i n) buf"
+      "    (let* ((xs (w3-alloc-churn 40 keep))"
+      "           (b0 (fxand (car xs) 255))"
+      "           ((b1 !u8-vec) (u8-vec-fill buf (fxand (fx* i 19) 255) 31 b0))"
+      "           (r0 (u8-vec-ref b1 0)))"
+      "      (w3-fill-with-gc b1 (fx+ i 1) n (cons r0 (if (pairp xs) (cdr xs) nil))))))"
+      ";; Overlapping & disjoint self-copy u8-vec-copy inside a __pwf loop (exercises rt_w1d_u8_move & rt_w1f_u8_copy_fast)."
+      "(def- w3-self-copy-loop ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (fx>= i n) buf"
+      "    (let* (((b1 !u8-vec) (u8-vec-copy buf 16 buf 8 40))"
+      "           ((b2 !u8-vec) (u8-vec-copy b1 4 b1 12 40))"
+      "           ((b3 !u8-vec) (u8-vec-copy b2 64 b2 64 24))"
+      "           ((b4 !u8-vec) (u8-vec-copy b3 128 b3 0 48)))"
+      "      (w3-self-copy-loop b4 (fx+ i 1) n))))"
+      ";; BMI2 + SSE4.1 unified loop: variable shifts + low-bit masks + u8-vec-swizzle16."
+      "(def- w3-bmi2-swz-loop ((out !u8-vec) (src &u8-vec) (i i64) (n i64) (acc i64)) -> !u8-vec"
+      "  (if (or (fx>= i n) (fx> (fx+ i 16) (u8-vec-len out)) (fx> (fx+ i 16) (u8-vec-len src))) out"
+      "    (let* ((w0 (u64-xor (u64 acc) (u64 (fx+ (fx* i 1315423911) 7))))"
+      "           (k0 (u64-and w0 7)) (k1 (u64-and (u64-shr w0 3) 15)) (k2 (u64-and (u64-shr w0 7) 15))"
+      "           (m0 (u64-and w0 (u64- (u64-shl (u64 1) k0) 1))) (w1 (u64-shr w0 k0))"
+      "           (m1 (u64-and w1 (u64- (u64-shl (u64 1) k1) 1))) (w2 (u64-shr w1 k1))"
+      "           (m2 (u64-and w2 (u64- (u64-shl (u64 1) k2) 1)))"
+      "           (nx (u64-and (u64+ (u64 acc) (u64+ (u64+ m0 m1) m2)) 1073741823))"
+      "           ((o1 !u8-vec) (u8-vec-swizzle16 out i src i \"\\x0f\\x0e\\x0d\\x0c\\x0b\\x0a\\x09\\x08\\x07\\x06\\x05\\x04\\x03\\x02\\x01\\x00\" 0)))"
+      "      (w3-bmi2-swz-loop o1 src (fx+ i 16) n (if (fixnump nx) nx 0)))))"
+      ";; Pure SSE4.1 v.shufb loop (0 variable shifts) verifying SSE4.1-only versioning & ALIEN_NO_SSE41=1 fallback."
+      "(def- w3-pure-swz-loop ((out !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (or (fx>= i n) (fx> (fx+ i 16) (u8-vec-len out)) (fx> (fx+ i 16) (u8-vec-len src))) out"
+      "    (w3-pure-swz-loop (u8-vec-swizzle16 out i src i \"\\x00\\x01\\x02\\x00\\x01\\x02\\x00\\x01\\x02\\x00\\x01\\x02\\x00\\x01\\x02\\x80\" 0) src (fx+ i 16) n)))"
+      ";; Byte checksum over u8-vec."
+      "(def- w3-cksum ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (w3-cksum v (fx+ i 1) n (fxand (fx+ (fx* acc 131) (u8-vec-ref v i)) 1073741823))))"
+      "(def- w3-init-ramp ((v !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (fx>= i n) v (w3-init-ramp (u8-vec-set v i (fxand (fx+ (fx* i 7) 3) 255)) (fx+ i 1) n)))"
+      "(def main () -> i64 !io"
+      "  (let* (((b0 !u8-vec) (w3-fill-nogc (u8-vec-make 1024 5) 0 64))"
+      "         (c-fill (w3-cksum b0 0 1024 0))"
+      "         ;; Shared COW preservation for u8-vec-fill and overlapping u8-vec-copy:"
+      "         (shared (w3-init-ramp (u8-vec-make 256 0) 0 256))"
+      "         (c-snap0 (w3-cksum shared 0 256 0))"
+      "         (cow-f (u8-vec-fill shared 17 99 222))"
+      "         (cow-c (u8-vec-copy shared 16 shared 8 40))"
+      "         (c-snap1 (w3-cksum shared 0 256 0))"
+      "         (c-cow (fx+ (w3-cksum cow-f 0 256 0) (w3-cksum cow-c 0 256 0)))"
+      "         ;; Allocating __pwf under GC stress:"
+      "         ((bg !u8-vec) (w3-fill-with-gc (u8-vec-make 512 9) 0 80 nil))"
+      "         (c-gc (w3-cksum bg 0 512 0))"
+      "         ;; Overlapping self-copy __pwf loop:"
+      "         ((bs !u8-vec) (w3-self-copy-loop (w3-init-ramp (u8-vec-make 256 0) 0 256) 0 12))"
+      "         (c-self (w3-cksum bs 0 256 0))"
+      "         ;; BMI2+SSE4.1 swizzle16 & pure SSE4.1 swizzle16 loops:"
+      "         (src (w3-init-ramp (u8-vec-make 512 0) 0 512))"
+      "         ((o1 !u8-vec) (w3-bmi2-swz-loop (u8-vec-make 512 0) src 0 512 42))"
+      "         ((o2 !u8-vec) (w3-pure-swz-loop (u8-vec-make 512 0) src 0 512))"
+      "         (c-swz (fx+ (w3-cksum o1 0 512 0) (w3-cksum o2 0 512 0))))"
+      "    (print (cat \"W3=\" (str c-fill) \",\" (str (if (fx= c-snap0 c-snap1) 1 0)) \",\" (str c-cow) \",\" (str c-gc) \",\" (str c-self) \",\" (str c-swz)))"
+      "    0))")))
+
+;; R2 audit CRITICAL-1 reproducer (`inc-wrap-c3` with `hp = -2^60` and `hp <= len(buf)` `ipa-ub` without `hp >= 0`).
+(def- w3-c3-p4-src () -> str
+  (join-lines
+    (list
+      "(def- inc-wrap-c3 ((buf u8-vec) (hp i64) (pn i64) (m i64) (k i64) (iters i64) (acc i64)) -> i64"
+      "  (if (fx<= iters 0) acc"
+      "    (let* ((inv (fx+ hp k)) (a (fxand m 524287)) (s1 (fxshl a 3)) (s2 (fx+ s1 s1)) (step (fxshl s2 3))"
+      "           (nxt (fx+ (fx+ pn step) step)) (diff (fx- hp nxt))"
+      "           (u1 (fx* pn k)) (u2 (fx* (fx+ pn 1) k)) (u3 (fx* (fx+ pn 2) k))"
+      "           (u4 (fx* (fx+ pn 3) k)) (u5 (fx* (fx+ pn 4) k)) (u6 (fx* (fx+ pn 5) k))"
+      "           (p2 (fx+ pn pn)) (u7 (fx* p2 k)) (p4 (fx+ p2 p2))"
+      "           (hit (if (fx> p4 0) 1 0))"
+      "           (ux (fxxor (fxxor (fxxor u1 u2) (fxxor u3 u4)) (fxxor (fxxor u5 u6) u7)))"
+      "           (na (fx+ acc (fx+ hit (fxand (fxxor ux inv) 1)))))"
+      "      (if (fx>= (fxor diff (fxand m 1)) 0)"
+      "        (inc-wrap-c3 buf hp nxt m k (fx- iters 1) na) na))))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 128 64)) (buf (u8-vec-make sz 0))"
+      "         (hp (if (fx> (len (sys-argv)) 100) 10 (fx- 0 (fxshl 1 60))))"
+      "         (p0 (if (fx> (len (sys-argv)) 100) 0 144115188075855871))"
+      "         (m (if (fx> (len (sys-argv)) 100) 100000000 524287))"
+      "         (k (if (fx> (len (sys-argv)) 100) 7 3)))"
+      "    (if (fx<= hp (u8-vec-len buf))"
+      "      (print (cat \"RES=\" (str (inc-wrap-c3 buf hp p0 m k 1073800000 0))))"
+      "      (print \"SKIP\")) 0))")))
+
+;; Negative control for inline u8-vec-fill OOB trap.
+(def- w3-neg-fill-oob-src () -> str
+  (join-lines
+    (list
+      "(def- bad-fill ((b !u8-vec) (off i64) (cnt i64)) -> !u8-vec (u8-vec-fill b off cnt 7))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 200 64))"
+      "         (off (if (fx> (len (sys-argv)) 100) 0 40))"
+      "         (cnt (if (fx> (len (sys-argv)) 100) 1 25))"
+      "         ((b !u8-vec) (bad-fill (u8-vec-make sz 0) off cnt)))"
+      "    (print (str (u8-vec-ref b 0))) 0))")))
+
+;; Extract one function's `(func <name> ...)` slice from dumped AIR-L text for effect/call assertions.
+(def- w3-airl-fn-slice ((txt str) (fn-name str)) -> str
+  (let ((s (string-find txt (cat "(func " fn-name " ") 0)))
+    (if (fx< s 0) ""
+      (let ((e (string-find txt "\n  (func " (fx+ s 10))))
+        (if (fx< e 0) (sub txt s (len txt)) (sub txt s e))))))
+
+;; Run Wave-3 compiler regression gates (u8-vec-fill PWF + COW + GC64K + effects, overlapping u8-vec-copy, BMI2+SSE4.1 swizzle16).
+(def- run-w3-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !exec)
+  (let* ((wsrc (cat work "/w3_probe.aln"))
+         (we1 (cat work "/w3_o1.elf"))
+         (we2 (cat work "/w3_o2.elf"))
+         (wairl (cat work "/w3_o2.airl"))
+         (wa64 (cat work "/w3_a64.elf"))
+         (wwasm (cat work "/w3_wasi.wasm"))
+         (_w (write-file wsrc (w3-probe-src)))
+         (c1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" wsrc "--out-elf" we1) ""))
+         (c2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "-g" "--verify-ir" "--file" wsrc "--out-elf" we2) ""))
+         (ca (sh/exec-cmd (list "timeout" "180" alien "-O2" "--emit-air-l" "--file" wsrc "--out" wairl) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list we1 "--call" "main") "") (vec 1 "" "build o1 fail")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list we2 "--call" "main") "") (vec 1 "" "build o2 fail")))
+         (rnb (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" we2 "--call" "main") "") (vec 1 "" "build fail")))
+         (rns (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_SSE41=1" we2 "--call" "main") "") (vec 1 "" "build fail")))
+         (rnbs (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" "ALIEN_NO_SSE41=1" we2 "--call" "main") "") (vec 1 "" "build fail")))
+         (rgc (if (fx= (at c2 0) 0) (sh/exec-cmd (list we2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "build fail")))
+         (f-par (report (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                             (fx= (at rnb 0) 0) (fx= (at rns 0) 0) (fx= (at rnbs 0) 0) (fx= (at rgc 0) 0)
+                             (equal (at r1 1) (at r2 1)) (equal (at r2 1) (at rnb 1))
+                             (equal (at r2 1) (at rns 1)) (equal (at r2 1) (at rnbs 1))
+                             (equal (at r2 1) (at rgc 1))
+                             (fx>= (string-find (at r2 1) "W3=" 0) 0)
+                             (fx>= (string-find (at r2 1) ",1," 0) 0))
+                        "W3: u8-vec-fill + self-copy + BMI2/SSE4.1 swizzle16 exact parity (-O1/-O2/NO_BMI2/NO_SSE41/GC64K/COW)"
+                        (cat (at r1 1) " | " (at r2 1) " | " (at rns 1) " | " (at rgc 1))))
+         (atxt (if (fx= (at ca 0) 0) (read-file wairl) ""))
+         (s-ng (w3-airl-fn-slice atxt "w3-fill-nogc__pwf"))
+         (s-gc (w3-airl-fn-slice atxt "w3-fill-with-gc"))
+         (f-eff (report (and (fx> (len s-ng) 0)
+                             (fx= (count-sub s-ng "rt_fbip_u8_vec_fill" 0 0) 0)
+                             (fx= (count-sub s-ng "alloc" 0 0) 0)
+                             (fx= (count-sub s-ng "move" 0 0) 0)
+                             (fx> (len s-gc) 0)
+                             (fx> (count-sub s-gc "alloc" 0 0) 0))
+                        "W3: w3-fill-nogc__pwf drops rt_fbip_u8_vec_fill & alloc/move/hp; allocating w3-fill-with-gc keeps alloc/move/hp"
+                        (cat "ng_len=" (str (len s-ng)) " gc_len=" (str (len s-gc)))))
+         (f-oob (check-oob-both work alien "w3_fill_oob" (w3-neg-fill-oob-src)
+                  "W3 negative control: inline u8-vec-fill off+cnt > len traps OOB cleanly at -O1 & -O2"))
+         (p4src (cat work "/w3_c3_p4.aln")) (p4e1 (cat work "/w3_c3_p4_o1.elf")) (p4e2 (cat work "/w3_c3_p4_o2.elf"))
+         (_wp4 (write-file p4src (w3-c3-p4-src)))
+         (p4c1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" p4src "--out-elf" p4e1) ""))
+         (p4c2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--file" p4src "--out-elf" p4e2) ""))
+         (p4r1 (if (fx= (at p4c1 0) 0) (sh/exec-cmd (list p4e1 "--call" "main") "") (vec 1 "" "build o1 fail")))
+         (p4r2 (if (fx= (at p4c2 0) 0) (sh/exec-cmd (list p4e2 "--call" "main") "") (vec 1 "" "build o2 fail")))
+         (f-p4 (report (and (fx= (at p4c1 0) 0) (fx= (at p4c2 0) 0) (fx= (at p4r1 0) 0) (fx= (at p4r2 0) 0)
+                            (equal (at p4r1 1) (at p4r2 1))
+                            (fx>= (string-find (at p4r2 1) "RES=1073743873" 0) 0))
+                       "R2 C1 seal (inc-wrap-c3): ipa-ub requires hp >= 0 for uiv2 (-O1 == -O2, RES=1073743873)"
+                       (cat (at p4r1 1) " vs " (at p4r2 1))))
+         (od-bin (sh/which "objdump"))
+         (f-od (if (not (null od-bin))
+                 (let* ((od (sh/exec-cmd (list od-bin "-d" we2) ""))
+                        (txt (if (fx= (at od 0) 0) (at od 1) ""))
+                        (ps (count-sub txt "\tpshufb" 0 0))
+                        (bz (count-sub txt "\tbzhi" 0 0)))
+                   (report (and (fx>= ps 2) (fx>= bz 2))
+                           (cat "W3 objdump: unified BMI2+SSE4.1 clones emit pshufb (" (str ps) ") & bzhi (" (str bz) ")")
+                           (cat "pshufb=" (str ps) " bzhi=" (str bz))))
+                 0))
+         (ca64 (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" wsrc "--out-elf" wa64) ""))
+         (cwasm (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--target" "wasm32-wasi" "--file" wsrc "--out-obj" wwasm) ""))
+         (f-xt (fx+ (report (fx= (at ca64 0) 0) "W3 cross-target aarch64-linux -O2 --verify-ir" (at ca64 2))
+                    (report (fx= (at cwasm 0) 0) "W3 cross-target wasm32-wasi -O2 --verify-ir" (at cwasm 2))))
+         (f-irv (if (sh/exec-p irv)
+                  (let* ((comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+                         (eimg (cat work "/w3_img.elf"))
+                         (dimg (cat work "/w3_img.dump"))
+                         (vx (sh/exec-cmd (list "timeout" "300" irv "--file" wsrc "--arch" "x86-64") ""))
+                         (va (sh/exec-cmd (list "timeout" "300" irv "--file" wsrc "--arch" "aarch64") ""))
+                         (dm (if (sh/exec-p comp)
+                               (sh/exec-cmd (list "timeout" "300" comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" wsrc "--arg" eimg "--arg" dimg "--args" "(t)") "")
+                               (vec 1 "" "missing compiler")))
+                         (vi (if (fx= (at dm 0) 0)
+                               (sh/exec-cmd (list "timeout" "300" irv "--air-file" dimg "--image" eimg) "")
+                               (vec 1 "" (at dm 2)))))
+                    (fx+ (fx+ (report (fx= (at vx 0) 0) "W3 alien-ir-verify w3_probe x86-64 (BMI2+SSE4.1 guard dominance)" (s/trunc (cat (at vx 1) (at vx 2)) 400 "..."))
+                              (report (fx= (at va 0) 0) "W3 alien-ir-verify w3_probe aarch64" (s/trunc (cat (at va 1) (at va 2)) 400 "...")))
+                         (report (fx= (at vi 0) 0) "W3 alien-ir-verify --image w3_probe (-O2 linked ELF fpre/pshufb/bmi2)" (s/trunc (cat (at vi 1) (at vi 2)) 400 "..."))))
+                  (report nil "alien-ir-verify executable present" (cat "missing: " irv)))))
+    (fx+ (fx+ f-par f-eff) (fx+ (fx+ f-oob f-p4) (fx+ (fx+ f-od f-xt) f-irv)))))
+
 ;; Run negative OOB trap checks and cross-target + PWF opt-notes gates; returns failure count.
 (def- run-extra-gates ((work str) (alien str) (src str)) -> i64 (!io !fs !exec)
   (let* ((csrc (cat work "/w14_neg_c56.aln"))
@@ -506,7 +711,8 @@
                       (report (fx= (at vi 0) 0) "alien-ir-verify --image w14_probe (-O2 linked ELF)" (s/trunc (cat (at vi 1) (at vi 2)) 400 "..."))))
                (report nil "alien-ir-verify executable present" (cat "missing: " irv))))
          (f7 (run-extra-gates work alien src))
-         (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 (fx+ f6 f7)))))
+         (f8 (run-w3-gates work alien irv))
+         (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
     (if (fx= fails 0)
       (progn (print "w14_bmi2_bzhi_dsb_sub_test: PASS") 0)
       (progn (print (cat "w14_bmi2_bzhi_dsb_sub_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

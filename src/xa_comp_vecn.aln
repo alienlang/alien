@@ -2308,9 +2308,11 @@
          (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var)
          (let ((hp (xa-air-v-op-arg1 (car as))))
            (or (xa-air-uiv2-var-f57-p hp valtbl)
-               (let* ((ub-r (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-ub")) (ub-s (if (pairp ub-r) (cdr ub-r) nil))
+               (let* ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts hp valtbl)))
+                      (ub-r (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-ub")) (ub-s (if (pairp ub-r) (cdr ub-r) nil))
                       (b0-ps (xa-air-blk-params (vec-ref blocks 0))))
-                 (and (stringp ub-s) (fx> (len ub-s) 0) (xa-air-uiv2-in-ipa-ub-p ub-s 0 (len ub-s) b0-ps hp))))))))
+                 (and (pairp rg) (>= (car rg) 0) (stringp ub-s) (fx> (len ub-s) 0)
+                      (xa-air-uiv2-in-ipa-ub-p ub-s 0 (len ub-s) b0-ps hp))))))))
 
 ;; True when param name `hp` appears as a bounded `pi` in serialized `ipa-ub` attr `s`.
 (def- xa-air-uiv2-in-ipa-ub-p ((s str) (i i64) (n i64) b0-ps hp) -> bool
