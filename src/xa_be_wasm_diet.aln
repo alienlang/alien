@@ -1657,7 +1657,7 @@
 ;; True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
 ;; zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
 (def- xa-be-wasm-fast-builtin-p (s)
-  (xa-set-has s " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_leaf_chk_ovf rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_wasm_try_syms rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "))
+  (xa-set-has s " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_leaf_chk_ovf rt_wasm_leaf_chk_i64 rt_wasm_leaf_chk_u64 rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_wasm_try_syms rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "))
 
 ;; True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 (def- xa-be-wasm-all-fast-ok-p (ks own-alias)
@@ -2855,13 +2855,24 @@
 
 ;; True when individual export-c `d` qualifies for zero-frame pure-leaf lowering (heap-free, init-free `--wasm-no-eh`).
 (def xa-be-wasm-pure-leaf-exp-p (d mc)
-  (let* ((wlm (get mc "wleaf-map")) (csym (xa-ffi-exp-c-sym d)) (wle (if (null wlm) nil (get wlm csym)))
-         (imps (get mc "imports")) (caps (get mc "caps")))
-    (and (not (null wle)) (nth 4 wle) (xa-be-wasm-o mc "no-eh")
-         (or (not (eq (car wle) 'direct)) (not (null (get (get mc "fixret") csym))))
-         (or (null imps) (fx= (map-len imps) 0)) (not (get mc "has-init"))
-         (not (null caps)) (null (get caps "uses-heap")) (null (get caps "has-big"))
-         (xa-be-wasm-exp-nogc-int-p d))))
+  (let* ((wlm (get mc "wleaf-map"))
+         (csym (xa-ffi-exp-c-sym d))
+         (wle (if (null wlm) nil (get wlm csym)))
+         (ufnl (get mc "exp-uf-nl"))
+         (imps (get mc "imports"))
+         (caps (get mc "caps")))
+    (and (not (null wle))
+      (nth 4 wle)
+      (xa-be-wasm-o mc "no-eh")
+      (or (eq (car wle) 'untagged) (not (null (get (get mc "fixret") csym))))
+      (not (null ufnl))
+      (not (null (get ufnl (nth 1 wle))))
+      (or (null imps) (fx= (map-len imps) 0))
+      (not (get mc "has-init"))
+      (not (null caps))
+      (null (get caps "uses-heap"))
+      (null (get caps "has-big"))
+      (xa-be-wasm-exp-nogc-int-p d))))
 
 ;; Outlined cold init + lasterr clear helper for multi-export `--wasm-compact` `export-c` wrappers.
 (def xa-be-wasm-exp-init-cold-body (mc)
@@ -2981,3 +2992,7 @@
   (if (null gens) (list refs calls ml-p mem-p)
     (let ((st (xa-be-wasm-fwd-mem-scan (reverse (nth 4 (car gens))) refs calls ml-p mem-p)))
       (xa-be-wasm-recs-gen-seed (cdr gens) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)))))
+
+;; Count total `i64`/`int` parameters across all `export-c` descriptors in `exps`.
+(def xa-be-wasm-exps-cnt-i64 (exps n)
+  (if (null exps) n (xa-be-wasm-exps-cnt-i64 (cdr exps) (fx+ n (xa-be-wasm-leaf-cnt-i64 (xa-ffi-exp-params (car exps)) 0)))))

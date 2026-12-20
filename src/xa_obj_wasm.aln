@@ -2624,3 +2624,84 @@
     ((xa-be-wasm-fn-rt-free-p (xa-air-fn-blocks fn4) 0 (vec-len (xa-air-fn-blocks fn4)))
      (car (xa-air-verify-mod-opts (xa-air-mk-mod "wsw_chk" nil (list fn4) (list "privileged")) t)))
     (t (xa-be-wasm-sw-verify-ssa-fn fn4))))
+;; Register `new-fns` in shared verifier context `vctx` in O(|new-fns|) preserving existing data/eff-caps.
+(def xa-be-wasm-vctx-add (vctx new-fns cap-m)
+  (if (or (null vctx) (null new-fns)) vctx
+    (let* ((fm0 (nth 1 vctx)) (priv-p (nth 3 vctx))
+           (ec0 (if priv-p nil (get fm0 'xa-verify-eff-caps)))
+           (r (xa-be-wasm-vctx-put-loop new-fns cap-m fm0 ec0))
+           (fm1 (if (or priv-p (null (cdr r))) (car r) (put (car r) 'xa-verify-eff-caps (cdr r)))))
+      (list (nth 0 vctx) fm1 (nth 2 vctx) priv-p))))
+;; Insert each function in `fns` into verifier map `fm` and optional eff-cap map `ec`.
+(def- xa-be-wasm-vctx-put-loop (fns cap-m fm ec)
+  (if (null fns)
+    (cons fm ec)
+    (let* ((fn (car fns))
+           (nm (xa-air-fn-name fn))
+           (fm1 (xa-sb-put nm fn fm))
+           (ec1
+             (if (null ec)
+               nil
+               (put ec
+                 nm
+                 (cond
+                   ((mapp cap-m)
+                    (let ((x (get cap-m nm)))
+                      (cond
+                        ((numberp x) x)
+                        ((and (stringp x) (has ec x)) (get ec x))
+                        ((has ec nm) (get ec nm))
+                        (t 0))))
+                   ((numberp cap-m) cap-m)
+                   ((and (stringp cap-m) (has ec cap-m)) (get ec cap-m))
+                   (t (if (has ec nm) (get ec nm) 0)))))))
+      (xa-be-wasm-vctx-put-loop (cdr fns) cap-m fm1 ec1))))
+;; Build a `clone-name -> orig-name` capability-inheritance map from `(orig-name . clone-fn)` pairs.
+(def xa-be-wasm-rc-cap-map (ps acc)
+  (if (null ps) acc
+    (xa-be-wasm-rc-cap-map (cdr ps) (put acc (xa-air-fn-name (cdr (car ps))) (car (car ps))))))
+;; Emit `l.val.bits` alias instructions for peeled fixnum entry guards.
+(def xa-be-wasm-peel-bits-insts (aliases acc)
+  (if (null aliases) (reverse acc)
+    (let ((a (car aliases)))
+      (xa-be-wasm-peel-bits-insts (cdr aliases)
+        (cons (xa-air-mk-inst (list (list (car a) "i64")) "l.val.bits" (list (list 'var (cdr a))) nil nil nil) acc)))))
+;; Rewrite proven-fixnum internal calls across `fns` (or `(orig . fn)` pairs), returning `(cons all-fns changed-fns)`.
+(def xa-be-wasm-rc-rw-fns (fns dead wlp paired-p acc chg)
+  (if (null fns) (cons (reverse acc) chg)
+    (let* ((it (car fns)) (fn (if paired-p (cdr it) it)) (knm (if paired-p (car it) (str (xa-air-fn-name fn))))
+           (blks (xa-air-fn-blocks fn))
+           (rb (xa-be-wasm-rc-rw-b knm blks 0 (vec-len blks) (xa-air-fn-valtbl fn) dead wlp nil nil))
+           (nfn (if (cdr rb) (xa-air-opt-rebuild-fn fn (car rb)) fn)))
+      (xa-be-wasm-rc-rw-fns (cdr fns) dead wlp paired-p (cons nfn acc) (if (cdr rb) (cons nfn chg) chg)))))
+;; Verify each function in `fns` against shared module verifier context `vctx` in O(I_fns).
+(def xa-be-wasm-vctx-verify-fns (fns vctx)
+  (cond ((null fns) t) ((not (xa-be-wasm-sw-verify-fn (car fns) vctx)) nil) (t (xa-be-wasm-vctx-verify-fns (cdr fns) vctx))))
+;; Materialize renamed AIR-L instructions `insts[j..en)` for a `-Os` outlined helper body.
+(def xa-be-wasm-os-mk-is (insts j st en rm acc)
+  (if (fx>= j en) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts j)) (d0 (car (xa-air-inst-dsts ins))) (tn (cat "$t" (str (fx- j st))))
+           (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (nas (if (equal op "call") (cons (car as) (xa-be-wasm-os-ren-args (cdr as) rm nil)) (xa-be-wasm-os-ren-args as rm nil))))
+      (xa-be-wasm-os-mk-is insts (fx+ j 1) st en (put rm (xa-air-v-dst-name d0) tn)
+        (cons (xa-air-mk-inst (list (list tn (xa-air-v-param-type d0))) op nas nil nil nil) acc)))))
+;; True when every operand in `args` is a proven-fixnum `val` SSA var (not in `dead`).
+(def xa-be-wasm-args-fixnum-p (fn-nm args vt dead)
+  (if (null args) t
+    (let ((a (car args)))
+      (if (and (eq (xa-air-v-op-tag a) 'var)
+               (not (has dead (xa-be-wasm-fxr-vk fn-nm (str (xa-air-v-op-arg1 a)))))
+               (xa-air-v-type-is-p (xa-air-v-op-type a vt) "val"))
+        (xa-be-wasm-args-fixnum-p fn-nm (cdr args) vt dead) nil))))
+;; Fail closed when `--wasm-minimal-abi` lacks `--wasm-no-eh`, has `extern-c` imports, or writes non-WASI `outbuf`.
+(def xa-be-wasm-chk-minimal-abi (mc exts wasi caps)
+  (cond
+    ((null (xa-be-wasm-o mc "minimal-abi")) t)
+    ((null (xa-be-wasm-o mc "no-eh")) (error "Target error: --wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
+    ((pairp exts) (error "Target error: --wasm-minimal-abi does not support extern-c imports (omit --wasm-minimal-abi to retain alien_wasm_reset)"))
+    ((and (not wasi) (not (null (get caps "uses-outbuf")))) (error "Target error: --wasm-minimal-abi does not support stdout/stderr output on wasm32-unknown-unknown (omit --wasm-minimal-abi to retain alien_out_ptr/alien_out_len/alien_out_reset)"))
+    (t t)))
+;; Seed input variable rename map `orig -> $pK` for `-Os` outlined helper materialization.
+(def xa-be-wasm-os-seed-rm (ivs k m) (if (null ivs) m (xa-be-wasm-os-seed-rm (cdr ivs) (fx+ k 1) (put m (car ivs) (cat "$p" (str k))))))
+;; Build parameter list `(($p0 ty0) ...)` for `-Os` outlined helper materialization.
+(def xa-be-wasm-os-mk-ps (its k acc) (if (null its) (reverse acc) (xa-be-wasm-os-mk-ps (cdr its) (fx+ k 1) (cons (list (cat "$p" (str k)) (car its)) acc))))

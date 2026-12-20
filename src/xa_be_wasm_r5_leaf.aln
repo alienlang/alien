@@ -2966,3 +2966,32 @@
                  ((and (equal nm "rt_b_cons") (fx= nargs 3))
                   (xa-be-wasm-emit-cons-inline (nth 1 args) (nth 2 args) dn fidx bi ii fx mc acc))
                  (t nil))))))))))
+;; Poison every `export-c` target's `val` params conservatively (sound even with BigInts) for fixnum-call redirect.
+(def xa-be-wasm-fxr-esc-exps (exps fmap rev g)
+  (if (null exps) g
+    (xa-be-wasm-fxr-esc-exps (cdr exps) fmap rev (xa-be-wasm-fxr-esc (xa-ffi-exp-alien-fn (car exps)) fmap rev g))))
+;; Build synthetic `(name . i64)` param specs matching `fps` for `xa-be-wasm-peel-tagged-leaf`.
+(def xa-be-wasm-fake-i64-ps (fps acc)
+  (if (null fps) (reverse acc) (xa-be-wasm-fake-i64-ps (cdr fps) (cons (cons (xa-air-v-param-name (car fps)) "i64") acc))))
+;; True when every block in `fn` is pure scalar with only acyclic calls to `rtf` and (when `tc-ok-p`) self-tailcalls.
+(def xa-be-wasm-fn-rtf-step-p (blks b nb nm rtf tc-ok-p)
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm))))
+      (if (and (xa-be-wasm-blk-rt-free-d1-p is 0 (vec-len is) rtf) (not (null tm)) (null (xa-be-wasm-retguard (xa-air-term-attrs tm)))
+               (or (and (or (equal top "ret") (equal top "jump") (equal top "br") (equal top "switch")) (xa-be-wasm-pure-args-p ta))
+                   (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp ta)
+                        (let ((cn (xa-air-v-callee-name ta))) (or (has rtf cn) (and tc-ok-p (equal cn nm))))
+                        (xa-be-wasm-pure-args-p (cdr ta)))))
+        (xa-be-wasm-fn-rtf-step-p blks (fx+ b 1) nb nm rtf tc-ok-p) nil))))
+;; Compute transitive acyclic (+ optional self-tailcall when `tc-ok-p`) `rt-free` closure over `ufns` in at most `rem` passes.
+(def xa-be-wasm-rtf-close (ufns rtf tc-ok-p rem)
+  (if (fx<= rem 0) rtf
+    (let ((rtf1 (xa-be-wasm-rtf-step-fns ufns rtf tc-ok-p rtf)))
+      (if (fx> (map-len rtf1) (map-len rtf)) (xa-be-wasm-rtf-close ufns rtf1 tc-ok-p (fx- rem 1)) rtf1))))
+;; Single BFS/fixpoint step adding functions whose calls stay inside `base` (plus self-tailcalls when `tc-ok-p`).
+(def- xa-be-wasm-rtf-step-fns (fns base tc-ok-p acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn)))
+      (xa-be-wasm-rtf-step-fns (cdr fns) base tc-ok-p
+        (if (and (not (has base nm)) (xa-be-wasm-fn-rtf-step-p blks 0 (vec-len blks) nm base tc-ok-p)) (put acc nm t) acc)))))

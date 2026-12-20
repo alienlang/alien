@@ -2331,7 +2331,7 @@
                                                         "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t)
                                "embedded" t))))
       ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip")
-           (equal k "import-memory"))
+           (equal k "import-memory") (equal k "minimal-abi"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 ;; Validate the decimal size and apply the native startup minimum and page rounding.
@@ -2411,6 +2411,11 @@
                   (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
          (_ichk (if (and (not (null wo)) (get wo "import-memory") (xa-tgt-wasi-p td0))
                   (error "Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi") t))
+         (_machk (cond
+                   ((or (null wo) (null (get wo "minimal-abi"))) t)
+                   ((not lib-p) (error "Target error: --wasm-minimal-abi requires --lib on a wasm32 target"))
+                   ((null (get wo "no-eh")) (error "Target error: --wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
+                   (t t)))
          (_mchk (if (and (not (null wo)) (numberp (get wo "min-pages")))
                   (let ((mn (get wo "min-pages"))
                         (mx (let ((m (get wo "max-pages"))) (if (numberp m) m (xa-be-wasm-max-pages)))))

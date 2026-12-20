@@ -149,8 +149,8 @@
            (cs (if use-hot (nth 4 s) (nth 2 s))))
       (xa-be-wasm-nf-step-raw (cdr sums) prev use-hot
         (if (and (not bad) (xa-be-wasm-nf-all-in-p cs prev)) (put acc nm t) acc)))))
-;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
-;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
+;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d3)` for Wasm32 shadow-frame
+;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d3` needs zero
 ;; `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
 (def xa-be-wasm-noframe-nat-set (fns nogc mc)
   (let* ((known (xa-be-wasm-fn-name-set fns (map)))
@@ -160,9 +160,10 @@
          (d0 (xa-be-wasm-nf-step sums (map) nil trev))
          (d1 (xa-be-wasm-nf-step sums d0 nil trev))
          (d2 (xa-be-wasm-nf-step sums d1 nil trev))
+         (d3 (xa-be-wasm-nf-step sums d2 nil trev))
          (hd0 (xa-be-wasm-nf-step sums (map) t trev))
          (hd2 (xa-be-wasm-nf-step sums d1 t trev)))
-    (list hd0 hd2 d2)))
+    (list hd0 hd2 d3)))
 ;; Count safepoints in `insts[i..n)` under `nogc`, short-circuiting above `lim`.
 (def- xa-be-wasm-insts-sp-cnt (insts i n nogc acc lim)
   (cond
@@ -2413,6 +2414,14 @@
                         (list (cdr r3) nil (cons 125 (xa-obj-wasm-i64-const (- 0 sum) (cdr sk3)))))
                        (t (list (cdr r3) nil (cons 124 (xa-obj-wasm-i64-const sum (cdr sk3)))))))
                    nil)))))
+          ((and (fx= op1 131) (= k1 -8))
+           (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r1) (cdr sk1))) (r2 (car sk2)))
+             (if (not (and (pairp r2) (not (pairp (car r2))) (fx= (car r2) 66))) nil
+               (let* ((sl2 (xa-be-wasm-peep-sleb (cdr r2) 0 1)) (k2 (car sl2))
+                      (sk3 (xa-obj-wasm-pp-skip-dbg (cdr sl2) (cdr sk2))) (r3 (car sk3)))
+                 (if (and (pairp r3) (not (pairp (car r3))) (or (fx= (car r3) 135) (fx= (car r3) 136))
+                          (>= k2 3) (< k2 64))
+                   (list (cdr r3) nil (cons (car r3) (xa-obj-wasm-i64-const k2 (cdr sk3)))) nil)))))
           ((and (fx= op1 131) (>= k1 0) (<= k1 1125899906842623))
            (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r1) (cdr sk1))) (r2 (car sk2)))
              (if (not (and (pairp r2) (not (pairp (car r2))) (fx= (car r2) 66)))
@@ -2820,7 +2829,7 @@
     (i64 0) (gset (xa-be-wasm-g-leaf-err))))
 ;; Emit fast 60-bit non-negative + `$g_leaf_err` filter with `>u (2^60 - 1)` (x86-64 macro-fused `cmpq + jc/jnc`):
 ;; places `$g_leaf_err` first on `nnz-p` (avoiding cold-path CSE of `a0|a1|...`), else last (fusing `orq reg, [rcx]`).
-(def- xa-be-wasm-leaf-nn-g64-opt (ps i seen nnz-p acc)
+(def xa-be-wasm-leaf-nn-g64-opt (ps i seen nnz-p acc)
   (if (null ps)
     (let ((a1 (if nnz-p acc (xa-be-wasm-asm acc (gget (xa-be-wasm-g-leaf-err)) (op 132)))))
       (xa-be-wasm-asm a1 (i64 1152921504606846975) (op 86)))
@@ -2833,7 +2842,7 @@
           (xa-be-wasm-leaf-nn-g64-opt (cdr ps) (fx+ i 1) t nnz-p a1))
         (xa-be-wasm-leaf-nn-g64-opt (cdr ps) (fx+ i 1) seen nnz-p acc)))))
 ;; Emit compact cold range-check + clear sequence calling `rt_wasm_leaf_chk_ovf(ovf)` once per export.
-(def- xa-be-wasm-leaf-zero-cold-cmp (ps has-64 kloc nnz-p chk-fi acc)
+(def xa-be-wasm-leaf-zero-cold-cmp (ps has-64 kloc nnz-p chk-fi acc)
   (let* ((c1 (if has-64
                (let ((ov (xa-be-wasm-leaf-ovf-i32-k ps kloc acc))) (xa-obj-wasm-call chk-fi (cdr ov)))
                (xa-be-wasm-asm acc (i64 0) (gset (xa-be-wasm-g-leaf-err))))))
@@ -2841,25 +2850,26 @@
       (let ((nn2 (xa-be-wasm-leaf-nn-or ps 0 nil c1)))
         (xa-be-wasm-asm (cdr nn2) (if 64) (i64 0) (ret) (end)))
       c1)))
-;; Zero-call-guard / compact-cold pure-scalar Wasm32 export-c wrapper (`has-init=nil`, `uses-heap=nil`).
-;; Keeps macro-fused `cmpq + jcc` (`>u 2^60-1`) and single-call `rt_wasm_leaf_chk_ovf` under `--wasm-compact`.
-(def xa-be-wasm-gen-export-leaf-zero-opt (csym pvts rvt ps c-locs body-rev nnz-p inl-p untag-p cinfo mc)
-  (let* ((ni64 (xa-be-wasm-leaf-cnt-i64 ps 0))
-         (cmp-p (and (xa-be-wasm-o mc "compact") (not (xa-be-wasm-o mc "o2"))))
-         (chk-fi (if cmp-p (xa-be-wasm-fidx "rt_wasm_leaf_chk_ovf" mc) -1))
-         (use-kloc (fx>= ni64 2))
-         (kloc (if use-kloc (fx+ (xa-list-len pvts) (xa-list-len c-locs)) -1))
-         (has-64 (or (fx> ni64 0) (car (xa-be-wasm-leaf-u64-or ps 0 nil nil))))
-         (a0 (if has-64 (xa-be-wasm-leaf-nn-g64-opt ps 0 nil nnz-p nil)
-               (xa-be-wasm-asm nil (gget (xa-be-wasm-g-leaf-err)) (op 80) (op 69))))
-         (c-if (xa-obj-wasm-if 64 a0))
-         (cold-end (xa-obj-wasm-end
-                     (if cmp-p
-                       (xa-be-wasm-leaf-zero-cold-cmp ps has-64 kloc nnz-p chk-fi c-if)
-                       (xa-be-wasm-leaf-zero-cold ps has-64 kloc nnz-p c-if))))
-         (code-rev (xa-be-wasm-leaf-emit-body ps pvts body-rev inl-p untag-p cinfo cold-end))
-         (locs-out (if use-kloc (xa-append-fast c-locs (list 126)) c-locs)))
-    (list csym pvts (if (null rvt) nil (list rvt)) locs-out code-rev)))
+;; Collect callees in `insts[i..n)` called with all proven-fixnum `val` args into `cands`.
+(def- xa-be-wasm-rc-scan-i (fn-nm insts i n vt dead fmap cands)
+  (if (fx>= i n) cands
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (cn (if (or (equal op "call") (equal op "call.u")) (xa-air-v-callee-name as) nil))
+           (cfn (if (and (stringp cn) (not (has cands cn))) (get fmap cn) nil))
+           (hit (and (not (null cfn)) (pairp (cdr as)) (fx= (xa-list-len (cdr as)) (xa-list-len (xa-air-fn-params cfn)))
+                     (xa-be-wasm-args-fixnum-p fn-nm (cdr as) vt dead))))
+      (xa-be-wasm-rc-scan-i fn-nm insts (fx+ i 1) n vt dead fmap (if hit (put cands cn t) cands)))))
+;; Collect proven-fixnum call targets across blocks `b..nb-1` of `fn-nm` (instructions + tailcalls).
+(def xa-be-wasm-rc-scan-b (fn-nm blks b nb vt dead fmap cands)
+  (if (fx>= b nb) cands
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (c1 (xa-be-wasm-rc-scan-i fn-nm is 0 (vec-len is) vt dead fmap cands))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm)))
+           (cn (if (or (equal top "tailcall") (equal top "tailcall.u")) (xa-air-v-callee-name ta) nil))
+           (cfn (if (and (stringp cn) (not (has c1 cn))) (get fmap cn) nil))
+           (hit (and (not (null cfn)) (pairp (cdr ta)) (fx= (xa-list-len (cdr ta)) (xa-list-len (xa-air-fn-params cfn)))
+                     (xa-be-wasm-args-fixnum-p fn-nm (cdr ta) vt dead))))
+      (xa-be-wasm-rc-scan-b fn-nm blks (fx+ b 1) nb vt dead fmap (if hit (put c1 cn t) c1)))))
 ;; Count total operand uses of every SSA var across operand list `ops`.
 (def- xa-be-wasm-ucnt-ops (ops m)
   (if (null ops) m

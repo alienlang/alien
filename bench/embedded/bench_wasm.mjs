@@ -13,6 +13,8 @@ function inspectWasm(path) {
   const imports = WebAssembly.Module.imports(mod).length;
   const pages = inst.exports.memory ? inst.exports.memory.buffer.byteLength / 65536 : 0;
   let hasTag = 0;
+  let hasGlobal = 0;
+  let hasData = 0;
   let memCount = 0;
   let memMin = -1;
   let memMax = -1;
@@ -29,6 +31,10 @@ function inspectWasm(path) {
         memMin = uleb();
         if (flags & 1) memMax = uleb();
       }
+    } else if (id === 6) {
+      hasGlobal = 1;
+    } else if (id === 11) {
+      hasData = 1;
     } else if (id === 13) {
       hasTag = 1;
     }
@@ -44,21 +50,15 @@ function inspectWasm(path) {
     max_pages: memMax,
     imports,
     eh_tag: hasTag,
+    has_global: hasGlobal,
+    has_data: hasData,
   };
 }
 
-const emb = {
-  dsp_signal: inspectWasm(`${W}/alien_emb_dsp_signal.wasm`),
-  interlock_fsm: inspectWasm(`${W}/alien_emb_interlock_fsm.wasm`),
-  crc8_frame: inspectWasm(`${W}/alien_emb_crc8_frame.wasm`),
-  power_budget: inspectWasm(`${W}/alien_emb_power_budget.wasm`),
-};
-const fast = {
-  dsp_signal: inspectWasm(`${W}/alien_fast_dsp_signal.wasm`),
-  interlock_fsm: inspectWasm(`${W}/alien_fast_interlock_fsm.wasm`),
-  crc8_frame: inspectWasm(`${W}/alien_fast_crc8_frame.wasm`),
-  power_budget: inspectWasm(`${W}/alien_fast_power_budget.wasm`),
-};
+const MODS = ["dsp_signal", "interlock_fsm", "crc8_frame", "power_budget"];
+const loadKit = (pfx, sfx = "") => Object.fromEntries(MODS.map((m) => [m, inspectWasm(`${W}/${pfx}_${m}${sfx}.wasm`)]));
+const emb = loadKit("alien_emb");
+const fast = loadKit("alien_fast");
 const cO3 = inspectWasm(`${W}/c_kernels_O3.wasm`);
 const cOz = inspectWasm(`${W}/c_kernels_Oz.wasm`);
 
@@ -191,36 +191,14 @@ const benchmarks = [
   ),
 ];
 
-const aPerKern = {
-  dsp_signal: inspectWasm(`${W}/alien_kern_dsp_signal.wasm`),
-  interlock_fsm: inspectWasm(`${W}/alien_kern_interlock_fsm.wasm`),
-  crc8_frame: inspectWasm(`${W}/alien_kern_crc8_frame.wasm`),
-  power_budget: inspectWasm(`${W}/alien_kern_power_budget.wasm`),
-};
-const cPerModO3 = {
-  dsp_signal: inspectWasm(`${W}/c_dsp_signal_O3.wasm`),
-  interlock_fsm: inspectWasm(`${W}/c_interlock_fsm_O3.wasm`),
-  crc8_frame: inspectWasm(`${W}/c_crc8_frame_O3.wasm`),
-  power_budget: inspectWasm(`${W}/c_power_budget_O3.wasm`),
-};
-const cPerModOz = {
-  dsp_signal: inspectWasm(`${W}/c_dsp_signal_Oz.wasm`),
-  interlock_fsm: inspectWasm(`${W}/c_interlock_fsm_Oz.wasm`),
-  crc8_frame: inspectWasm(`${W}/c_crc8_frame_Oz.wasm`),
-  power_budget: inspectWasm(`${W}/c_power_budget_Oz.wasm`),
-};
-const cFullKitO3 = {
-  dsp_signal: inspectWasm(`${W}/cfk_dsp_signal_O3.wasm`),
-  interlock_fsm: inspectWasm(`${W}/cfk_interlock_fsm_O3.wasm`),
-  crc8_frame: inspectWasm(`${W}/cfk_crc8_frame_O3.wasm`),
-  power_budget: inspectWasm(`${W}/cfk_power_budget_O3.wasm`),
-};
-const cFullKitOz = {
-  dsp_signal: inspectWasm(`${W}/cfk_dsp_signal_Oz.wasm`),
-  interlock_fsm: inspectWasm(`${W}/cfk_interlock_fsm_Oz.wasm`),
-  crc8_frame: inspectWasm(`${W}/cfk_crc8_frame_Oz.wasm`),
-  power_budget: inspectWasm(`${W}/cfk_power_budget_Oz.wasm`),
-};
+const aPerKern = loadKit("alien_kern");
+const aOsAbi1 = loadKit("alien_os1");
+const aMinFull = loadKit("alien_min");
+const aPerKernMin = loadKit("alien_kern_min");
+const cPerModO3 = loadKit("c", "_O3");
+const cPerModOz = loadKit("c", "_Oz");
+const cFullKitO3 = loadKit("cfk", "_O3");
+const cFullKitOz = loadKit("cfk", "_Oz");
 
 // Verify bit-exact parity across ALL 14 full-kit functions (both Clang -O3 and -Oz) and all 4 per-kernel Alien modules.
 function assertEq(tag, got, want) {
@@ -267,26 +245,45 @@ for (const [optName, cKit] of [["O3", cFullKitO3], ["Oz", cFullKitOz]]) {
     assertEq(`power_budget_admit/${optName}`, emb.power_budget.exports.power_budget_admit(u, r, c), cKit.power_budget.exports.c_power_budget_admit(u, r, c));
   }
 }
-// Execute and verify each per-kernel Alien export independently against full-kit (including rejection cases).
-for (const [s, n] of [[1n, 64n], [0n, 1n], [123n, 50n]]) {
-  assertEq("kern/dsp", aPerKern.dsp_signal.exports.dsp_ring_fold(s, n), emb.dsp_signal.exports.dsp_ring_fold(s, n));
+// Verify bit-exact parity across ALL 14 full-kit functions (both -Os ABI-v1 and -Os minimal-abi) + 61-bit overflow traps.
+for (const [mTag, kit] of [["os-abi1", aOsAbi1], ["os-min", aMinFull]]) {
+  assertEq(`${mTag}/dsp_ema`, kit.dsp_signal.exports.dsp_ema_step(100n, 200n), emb.dsp_signal.exports.dsp_ema_step(100n, 200n));
+  assertEq(`${mTag}/dsp_ring`, kit.dsp_signal.exports.dsp_ring_fold(1n, 64n), emb.dsp_signal.exports.dsp_ring_fold(1n, 64n));
+  assertEq(`${mTag}/dsp_clamp`, kit.dsp_signal.exports.dsp_clamp(-5n, 0n, 1023n), 0n);
+  assertEq(`${mTag}/il_pack`, kit.interlock_fsm.exports.interlock_pack(1n, 0n, 1n, 0n, 1n), 21n); assertEq(`${mTag}/il_safe`, kit.interlock_fsm.exports.interlock_is_safe(3n), emb.interlock_fsm.exports.interlock_is_safe(3n));
+  assertEq(`${mTag}/il_sweep`, kit.interlock_fsm.exports.interlock_sweep_two(), 0n); assertEq(`${mTag}/il_step`, kit.interlock_fsm.exports.interlock_step(5n, 3n), emb.interlock_fsm.exports.interlock_step(5n, 3n));
+  assertEq(`${mTag}/crc_byte`, kit.crc8_frame.exports.crc8_byte(0x31n, 0xa7n), emb.crc8_frame.exports.crc8_byte(0x31n, 0xa7n));
+  const kh = kit.crc8_frame.exports.frame_pack_hdr(3n, 7n, 19n); assertEq(`${mTag}/crc_pack`, kh, emb.crc8_frame.exports.frame_pack_hdr(3n, 7n, 19n));
+  assertEq(`${mTag}/crc_ver`, kit.crc8_frame.exports.frame_verify_hdr(kh), 1n); assertEq(`${mTag}/crc_bad`, kit.crc8_frame.exports.frame_verify_hdr(kh ^ 1n), 0n);
+  assertEq(`${mTag}/crc_rep`, kit.crc8_frame.exports.replay_window_accept(100n, 5n, 101n), 1n);
+  assertEq(`${mTag}/pwr_ewma`, kit.power_budget.exports.power_ewma_step(500n, 900n), 550n);
+  assertEq(`${mTag}/pwr_duty`, kit.power_budget.exports.power_duty_limit(70n, 2000n), emb.power_budget.exports.power_duty_limit(70n, 2000n));
+  assertEq(`${mTag}/pwr_admit`, kit.power_budget.exports.power_budget_admit(100n, 200n, 1000n), 1n);
+  let trapped = false;
+  try { kit.dsp_signal.exports.dsp_ema_step(1n << 60n, 0n); } catch (_) { trapped = true; }
+  if (!trapped) throw new Error(`${mTag}/dsp_ema missed 61-bit overflow trap`);
 }
-for (const [st, act] of [[0n, 1n], [5n, 3n], [2n, 4n], [7n, 6n]]) {
-  assertEq("kern/fsm", aPerKern.interlock_fsm.exports.interlock_step(st, act), emb.interlock_fsm.exports.interlock_step(st, act));
-}
-for (const [ty, seq, pay] of [[3n, 7n, 19n], [0n, 0n, 0n], [7n, 255n, 255n]]) {
-  const kh = aPerKern.crc8_frame.exports.frame_pack_hdr(ty, seq, pay);
-  const fh = emb.crc8_frame.exports.frame_pack_hdr(ty, seq, pay);
-  assertEq("kern/crc/pack", kh, fh);
-  assertEq("kern/crc/verify-ok", aPerKern.crc8_frame.exports.frame_verify_hdr(kh), 1n);
-  assertEq("kern/crc/verify-flip", aPerKern.crc8_frame.exports.frame_verify_hdr(kh ^ 1n), 0n);
-}
-assertEq("kern/crc/verify-bogus", aPerKern.crc8_frame.exports.frame_verify_hdr(1n), 0n);
-for (const [tc, pm] of [[40n, 800n], [70n, 2000n], [85n, 500n], [50n, 3000n]]) {
-  assertEq("kern/pwr/duty", aPerKern.power_budget.exports.power_duty_limit(tc, pm), emb.power_budget.exports.power_duty_limit(tc, pm));
-}
-for (const [u, r, c] of [[100n, 200n, 1000n], [900n, 200n, 1000n], [-1n, 0n, 1000n], [1000n, 0n, 1000n]]) {
-  assertEq("kern/pwr/admit", aPerKern.power_budget.exports.power_budget_admit(u, r, c), emb.power_budget.exports.power_budget_admit(u, r, c));
+for (const [kTag, pk] of [["kern-o2", aPerKern], ["kern-min", aPerKernMin]]) {
+  for (const [s, n] of [[1n, 64n], [0n, 1n], [123n, 50n]]) {
+    assertEq(`${kTag}/dsp`, pk.dsp_signal.exports.dsp_ring_fold(s, n), emb.dsp_signal.exports.dsp_ring_fold(s, n));
+  }
+  for (const [st, act] of [[0n, 1n], [5n, 3n], [2n, 4n], [7n, 6n]]) {
+    assertEq(`${kTag}/fsm`, pk.interlock_fsm.exports.interlock_step(st, act), emb.interlock_fsm.exports.interlock_step(st, act));
+  }
+  for (const [ty, seq, pay] of [[3n, 7n, 19n], [0n, 0n, 0n], [7n, 255n, 255n]]) {
+    const kh = pk.crc8_frame.exports.frame_pack_hdr(ty, seq, pay);
+    const fh = emb.crc8_frame.exports.frame_pack_hdr(ty, seq, pay);
+    assertEq(`${kTag}/crc/pack`, kh, fh);
+    assertEq(`${kTag}/crc/verify-ok`, pk.crc8_frame.exports.frame_verify_hdr(kh), 1n);
+    assertEq(`${kTag}/crc/verify-flip`, pk.crc8_frame.exports.frame_verify_hdr(kh ^ 1n), 0n);
+  }
+  assertEq(`${kTag}/crc/verify-bogus`, pk.crc8_frame.exports.frame_verify_hdr(1n), 0n);
+  for (const [tc, pm] of [[40n, 800n], [70n, 2000n], [85n, 500n], [50n, 3000n]]) {
+    assertEq(`${kTag}/pwr/duty`, pk.power_budget.exports.power_duty_limit(tc, pm), emb.power_budget.exports.power_duty_limit(tc, pm));
+  }
+  for (const [u, r, c] of [[100n, 200n, 1000n], [900n, 200n, 1000n], [-1n, 0n, 1000n], [1000n, 0n, 1000n]]) {
+    assertEq(`${kTag}/pwr/admit`, pk.power_budget.exports.power_budget_admit(u, r, c), emb.power_budget.exports.power_budget_admit(u, r, c));
+  }
 }
 
 function assertFixed1Page(label, mod) {
@@ -299,26 +296,25 @@ function assertFixed1Page(label, mod) {
 }
 
 const modules = Object.entries(emb).map(([name, m]) => {
-  assertFixed1Page(`alien-fullkit/${name}`, m);
-  const ak = aPerKern[name];
-  if (ak.imports !== 0 || ak.eh_tag !== 0) {
-    throw new Error(`${name}: per-kernel Alien MCU constraint failed`);
+  const [ak, ao, am, akm, cf3, cfz, ck3, ckz] = [aPerKern, aOsAbi1, aMinFull, aPerKernMin, cFullKitO3, cFullKitOz, cPerModO3, cPerModOz].map((x) => x[name]);
+  if (ak.imports !== 0 || ak.eh_tag !== 0) throw new Error(`${name}: per-kernel Alien MCU constraint failed`);
+  if (am.imports !== 0 || am.eh_tag !== 0 || am.has_global !== 0 || am.has_data !== 0) throw new Error(`${name}: full-kit minimal-abi constraint failed`);
+  if (akm.imports !== 0 || akm.eh_tag !== 0 || akm.has_global !== 0 || akm.has_data !== 0) throw new Error(`${name}: per-kernel minimal-abi constraint failed`);
+  for (const [k, modObj] of [["alien-fullkit", m], ["alien-kernel", ak], ["alien-os-abi1", ao], ["alien-min", am], ["alien-kernel-min", akm], ["clang-fullkit-O3", cf3], ["clang-fullkit-Oz", cfz], ["clang-kernel-O3", ck3], ["clang-kernel-Oz", ckz]]) {
+    assertFixed1Page(`${k}/${name}`, modObj);
   }
-  assertFixed1Page(`alien-kernel/${name}`, ak);
-  const cf3 = cFullKitO3[name];
-  const cfz = cFullKitOz[name];
-  const ck3 = cPerModO3[name];
-  const ckz = cPerModOz[name];
-  assertFixed1Page(`clang-fullkit-O3/${name}`, cf3);
-  assertFixed1Page(`clang-fullkit-Oz/${name}`, cfz);
-  assertFixed1Page(`clang-kernel-O3/${name}`, ck3);
-  assertFixed1Page(`clang-kernel-Oz/${name}`, ckz);
   return {
     name,
     raw_bytes: m.raw_bytes,
     gz9_bytes: m.gz9_bytes,
+    alien_os_abi1_raw_bytes: ao.raw_bytes,
+    alien_os_abi1_gz9_bytes: ao.gz9_bytes,
+    alien_min_raw_bytes: am.raw_bytes,
+    alien_min_gz9_bytes: am.gz9_bytes,
     alien_kernel_raw_bytes: ak.raw_bytes,
     alien_kernel_gz9_bytes: ak.gz9_bytes,
+    alien_kernel_min_raw_bytes: akm.raw_bytes,
+    alien_kernel_min_gz9_bytes: akm.gz9_bytes,
     clang_fullkit_o3_raw_bytes: cf3.raw_bytes,
     clang_fullkit_o3_gz9_bytes: cf3.gz9_bytes,
     clang_fullkit_oz_raw_bytes: cfz.raw_bytes,
