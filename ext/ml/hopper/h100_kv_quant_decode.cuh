@@ -167,7 +167,7 @@ k_h100_kvq_decode_tc2w_splitk(
             float vs_v = (page_valid && tk < t_end) ? __ldg(V_scales + pb_cur + tid) : 0.0f;
             sm_ks[buf][tid] = ks_v;
             sm_vs[buf][tid] = vs_v;
-            float vm = vs_v;
+            float vm = fabsf(vs_v);
             #pragma unroll
             for (int o = 8; o > 0; o >>= 1) vm = h100_fmax_nan(vm, __shfl_xor_sync(0x0000FFFFu, vm, o, 16));
             if (tid == 0) sm_vs_max[buf] = vm;
@@ -222,13 +222,11 @@ k_h100_kvq_decode_tc2w_splitk(
         /* Online softmax: (a) hot FP32 path; (b) widened FP64 combine when MMA partials a,b are finite & |ks|,|scale|<=1e20;
          * (c) exact cancellation-safe banded FP64 recomputation from Q,K when a or b is nonfinite or |ks|>1e20 or |scale|>1e20. */
         auto scale_kd = [&](float a, float b, float ks, int idx) -> float {
-            float ab = a + b;
-            float ab_ks = ab * ks;
-            float r = ab_ks * scale;
-            if (isfinite(ab) && isfinite(ab_ks) && isfinite(r) && fabsf(ks) <= 1.0e20f && fabsf(scale) <= 1.0e20f) return r;
-            if (isfinite(a) && isfinite(b) && fabsf(ks) <= 1.0e20f && fabsf(scale) <= 1.0e20f) {
-                return (float)((((double)a + (double)b) * (double)ks) * (double)scale);
-            }
+            float ab = a + b, ab_ks = ab * ks, r = ab_ks * scale;
+            double ks_sc = (double)ks * (double)scale;
+            bool sc_ok = isfinite(ks_sc) && fabs(ks_sc) <= 1.0e20 && fabsf(ks) <= 1.0e20f && fabsf(scale) <= 1.0e20f;
+            if (isfinite(ab) && isfinite(ab_ks) && isfinite(r) && sc_ok) return r;
+            if (isfinite(a) && isfinite(b) && sc_ok) return (float)((((double)a + (double)b) * (double)ks) * (double)scale);
             return (q_head != nullptr) ? h100_exact_qk_dot_q8_f64<IS_FP8>(q_head, K_cache + (pb_tile + idx) * D, ks, scale) : 0.0f;
         };
         int i0 = tig * 2, i1 = i0 + 1, i2 = 8 + i0, i3 = 8 + i1;
@@ -262,16 +260,22 @@ k_h100_kvq_decode_tc2w_splitk(
         l_st = l_new;
 
         float vs_max = sm_vs_max[buf];
-        float inv_vm = (vs_max > 0.0f && !isinf(vs_max)) ? ((0.5f * inv_l) / vs_max) : 0.0f;
-        if (isnan(vs_max)) { m_st = NAN; l_st = NAN; }
-        uint32_t pa0 = h100_pack2_from_f32<false>(p0 * (sm_vs[buf][i0] * inv_vm), p1 * (sm_vs[buf][i1] * inv_vm));
-        uint32_t pa2 = h100_pack2_from_f32<false>(p2 * (sm_vs[buf][i2] * inv_vm), p3 * (sm_vs[buf][i3] * inv_vm));
+        if (!isfinite(vs_max)) { m_st = NAN; l_st = NAN; }
+        bool norm_vm = (vs_max >= 1.0e-30f && isfinite(vs_max));
+        float inv_vm = norm_vm ? ((0.5f * inv_l) / vs_max) : 0.0f;
+        auto sv = [&](float v) -> float {
+            return norm_vm ? (v * inv_vm) : ((vs_max > 0.0f && isfinite(vs_max)) ? ((v / vs_max) * (0.5f * inv_l)) : 0.0f);
+        };
+        uint32_t pa0 = h100_pack2_from_f32<false>(p0 * sv(sm_vs[buf][i0]), p1 * sv(sm_vs[buf][i1]));
+        uint32_t pa2 = h100_pack2_from_f32<false>(p2 * sv(sm_vs[buf][i2]), p3 * sv(sm_vs[buf][i3]));
         float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pa0));
         float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pa2));
-        float wt = (b0.x + b0.y) + (b2.x + b2.y);
+        float wt = (fabsf(b0.x) + fabsf(b0.y)) + (fabsf(b2.x) + fabsf(b2.y));
         wt += __shfl_xor_sync(0xFFFFFFFFu, wt, 1, 4);
         wt += __shfl_xor_sync(0xFFFFFFFFu, wt, 2, 4);
-        float tw = keep + 2.0f * wt, fix = (tw > 1.0f) ? (1.0f / tw) : 1.0f, v_post = 2.0f * vs_max * fix;
+        float tw = keep + 2.0f * wt, fix = (tw > 1.0f) ? (1.0f / tw) : 1.0f, fix2 = 2.0f * fix;
+        bool huge_vm = (vs_max > 1.0e38f);
+        float v_post = huge_vm ? vs_max : (fix2 * vs_max);
         #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             int cc = ((pair << 1) | lm_hi) ^ lm_r7;
@@ -280,8 +284,9 @@ k_h100_kvq_decode_tc2w_splitk(
             float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, z2 = 0.0f, z3 = 0.0f;
             h100_mma_m16n8k16_f32<false>(t0, t1, z2, z3, pa0, 0u, pa2, 0u, vb0, vb1);
             h100_mma_m16n8k16_f32<false>(t2, t3, z2, z3, pa0, 0u, pa2, 0u, vb2, vb3);
-            o_acc[2 * pair][0] = o_acc[2 * pair][0] * fix + t0 * v_post; o_acc[2 * pair][1] = o_acc[2 * pair][1] * fix + t1 * v_post;
-            o_acc[2 * pair + 1][0] = o_acc[2 * pair + 1][0] * fix + t2 * v_post; o_acc[2 * pair + 1][1] = o_acc[2 * pair + 1][1] * fix + t3 * v_post;
+            auto av = [&](float &a, float t) { a = a * fix + (huge_vm ? ((t * fix2) * vs_max) : (t * v_post)); };
+            av(o_acc[2 * pair][0], t0); av(o_acc[2 * pair][1], t1);
+            av(o_acc[2 * pair + 1][0], t2); av(o_acc[2 * pair + 1][1], t3);
         }
         __syncwarp();
         buf ^= 1;
@@ -312,6 +317,7 @@ static inline int h100_pick_kvq_splits(int B, int Hkv, int Tkv) {
     return s;
 }
 
+#ifndef ALIEN_H100_CPU_EMUL_TU
 static inline cudaError_t h100_launch_kvq_decode(
     const __nv_bfloat16 *Q, const uint8_t *K_cache, const uint8_t *V_cache,
     const float *K_scales, const float *V_scales,
@@ -333,5 +339,6 @@ static inline cudaError_t h100_launch_kvq_decode(
     k_h100_flash_decode_reduce<false><<<dim3(Hq, B), 128, 0, stream>>>(part_o, part_lse, (uint16_t *)O, B, Hq, S);
     return cudaGetLastError();
 }
+#endif
 
 #endif /* ALIEN_ML_H100_KV_QUANT_DECODE_CUH */
