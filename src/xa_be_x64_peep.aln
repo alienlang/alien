@@ -774,7 +774,8 @@
                           kr -1))
                       -1)))
        (cond
-         ((and (not (null cur-k)) (equal cur-k imm))
+         ((and (not (null cur-k)) (equal cur-k imm)
+               (not (and (pairp r1) (fx= (car (car r1)) 71) (fx= (nth 2 (car r1)) r) (fx>= (cadr (car r1)) 232))))
           (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
          ((fx>= cmov-k 0)
           (let ((cins (car r1)))

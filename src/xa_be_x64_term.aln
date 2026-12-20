@@ -1961,9 +1961,13 @@
                        (if (not (null sam))
                          (xa-be-x64-lower-blk-insts insts (fx+ i (car sam)) n bstart air-fn ctx (cdr sam))
                          (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
-                                (st1 (if (and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
-                                       (xa-be-x64-lower-fma-op ins opstr ctx st)
-                                       (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
+                                (st1 (cond
+                                       ((and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
+                                        (xa-be-x64-lower-fma-op ins opstr ctx st))
+                                       ((and (fx= c0 118) (equal opstr "v.shufb") (pairp (xa-air-inst-dsts ins))
+                                             (fx= (xa-be-x64-v-bytes (xa-air-v-param-type (car (xa-air-inst-dsts ins)))) 16))
+                                        (xa-be-x64-emit-vshufb16 ins air-fn ctx st))
+                                       (t (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2)))))
                            (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))))
 
 ;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as

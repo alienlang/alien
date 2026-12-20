@@ -717,7 +717,7 @@
 (def- xa-air-sink-barrier-op-p ((op str)) -> bool
   (or (string-eq-at op 0 "call") (string-eq-at op 0 "l.alloc") (string-eq-at op 0 "l.arena.")
       (string-eq-at op 0 "l.atomic.") (string-eq-at op 0 "h.catch.") (string-eq-at op 0 "h.arena.")
-      (equal op "h.clo.new") (equal op "l.f64.box") (equal op "l.store.wb") (equal op "l.select")
+      (equal op "h.clo.new") (equal op "h.mv.call") (equal op "l.f64.box") (equal op "l.store.wb") (equal op "l.select")
       (equal op "l.gc.poll") (equal op "l.sys") (equal op "l.fence") (equal op "v.zeroupper")))
 
 ;; True when instruction `ins` is an unattributed single-result pure scalar candidate for intra-block sinking.
@@ -800,7 +800,7 @@
               (xa-air-sink-ext-cnt (cdr args) tgt-u u-all bcnt-m lu-m (put seen vn t) (if ext-p (fx+ cnt 1) cnt)))))
         (xa-air-sink-ext-cnt (cdr args) tgt-u u-all bcnt-m lu-m seen cnt)))))
 
-;; Backward O(N) sinking planner: marks pressure-non-increasing single-use candidates into `(list sunk-m att-m chg)`.
+;; Backward O(N) sinking planner: marks Sethi-Ullman pressure-non-increasing single-use candidates into `(list sunk-m att-m chg)`.
 (def- xa-air-sink-blk-plan ((insts vec) (i i64) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m (chg bool))
   (if (fx< i 0) (list sunk-m att-m chg)
     (let* ((ins (vec-ref insts i))
@@ -810,8 +810,10 @@
       (if (or (null u) (not (or (fx> u (fx+ i 1)) (has sunk-m u)))
               (not (fx= (get ep-m i) (get ep-m u))))
         (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m chg)
-        (let ((tu (if (has tgt-m u) (get tgt-m u) u)))
-          (if (fx> (xa-air-sink-ext-cnt (xa-air-inst-args ins) tu u-all bcnt-m lu-m (map) 0) 1)
+        (let* ((tu (if (has tgt-m u) (get tgt-m u) u))
+               (as (xa-air-inst-args ins))
+               (ext (xa-air-sink-ext-cnt as tu u-all bcnt-m lu-m (map) 0)))
+          (if (not (xa-air-sink-su-ok-p insts i tu dn as ext sunk-m))
             (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m chg)
             (let ((prev (get att-m u)))
               (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u
@@ -851,8 +853,8 @@
         (let* ((sc (xa-air-sink-blk-scan insts 0 n 0 u-all (map) (map) (map) (map) (map)))
                (pl (if (fx= (map-len (vec-ref sc 0)) 0)
                      (list (map) (map) nil)
-                     (xa-air-sink-blk-plan insts (fx- n 1) (vec-ref sc 0) (vec-ref sc 1) u-all
-                       (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map) (map) (map) nil))))
+                     (xa-air-sink-blk-plan insts (fx- n 1) (vec-ref sc 0)
+                       (vec-ref sc 1) u-all (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map) (map) (map) nil))))
           (if (not (nth 2 pl))
             (xa-air-sink-rw-blks blks (fx+ b 1) nb u-all (cons blk acc) chg)
             (let ((nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
