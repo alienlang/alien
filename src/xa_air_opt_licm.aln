@@ -297,9 +297,21 @@
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with immutable-string context `cstr-cx`, raw-header-safe flag `vl-ok` (slot 13), and disjoint-subtag write mask `wmask` (slot 14).
-(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask))
+;; Loop context with immutable-string `cstr-cx`, raw-header-safe `vl-ok` (13), write mask `wmask` (14), and target tag `tcfg` (15).
+(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg)
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg))
+;; Target register-model tag from function attributes and effects: `'wasm`, `'a64`, `'x64-sp` (counted frame), or `'x64`.
+(def- xa-air-opt-licm-fn-tgt (fn)
+  (let ((at (xa-air-fn-attrs fn))
+        (ef (xa-air-fn-effects fn)))
+    (cond
+      ((xa-air-v-has-attr-p at "tgt-wasm") 'wasm)
+      ((xa-air-v-has-attr-p at "tgt-a64") 'a64)
+      ((and (numberp ef) (not (fx= (fxand ef 28) 0))) 'x64-sp)
+      (t 'x64))))
+;; Target tag stored in loop context `cx` (slot 15), defaulting to `'x64`.
+(def- xa-air-opt-licm-cx-tgt ((cx vec))
+  (if (fx> (vec-len cx) 15) (vec-ref cx 15) 'x64))
 ;; Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
 (def xa-air-opt-licm-resolve (vn merged (k i64))
   (if (or (fx>= k 64) (not (has merged vn)))
@@ -325,6 +337,17 @@
           (t
            (let ((ins (vec-ref (xa-air-blk-insts blk) i)))
              (if (xa-air-opt-licm-param-has-p (xa-air-inst-dsts ins) vn) (list (nth 3 e) ins) nil))))))))
+;; Validated defining instruction of `vn` in `blocks` in O(1), returning nil for block parameters or missing sites.
+(def xa-air-opt-licm-def-inst (vn valtbl blocks)
+  (let ((e (if (null valtbl) nil (get valtbl vn))))
+    (if (not (and (pairp e) (numberp (nth 3 e)) (numberp (nth 4 e))
+                  (fx>= (nth 3 e) 0) (fx< (nth 3 e) (vec-len blocks)) (fx>= (nth 4 e) 0)))
+      nil
+      (let* ((iv (xa-air-blk-insts (vec-ref blocks (nth 3 e)))) (i (nth 4 e)))
+        (if (fx>= i (vec-len iv))
+          nil
+          (let ((ins (vec-ref iv i)))
+            (if (xa-air-opt-licm-param-has-p (xa-air-inst-dsts ins) vn) ins nil)))))))
 ;; Defining block of `vn`: the preheader it was hoisted into, else its validated site, else nil (loop variant).
 (def- xa-air-opt-licm-dblk (vn (cx vec))
   (if (has (vec-ref cx 1) vn)
@@ -588,7 +611,7 @@
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast kept (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 ;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged sv-nomv raw-call-p); returns updated state.
-(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs)
+(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
          (li (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo idom bm blocks blkidx valtbl))
@@ -601,7 +624,7 @@
              (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
              (wmask (if (or (nth 4 li) (nth 6 li) (not (nth 5 li))) -1 (xa-air-licm-wmask-blks (nth 1 li) bm blocks valtbl 0)))
              (cx (xa-air-opt-licm-mk-cx-ex (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
-                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask))
+                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask tcfg))
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
@@ -648,7 +671,9 @@
 (def- xa-air-opt-licm-commit (pre bids dd opt bm cx gs stem)
   (let* ((groups (nth 2 dd))
          (on-p (fx> (vec-len gs) 7))
-         (opt1 (xa-air-opt-licm-trim-opt (nth 0 dd) groups (nth 1 dd) opt bids bm cx))
+         (opt1 (if (eq (xa-air-opt-licm-cx-tgt cx) 'wasm)
+                 opt
+                 (xa-air-opt-licm-trim-opt (nth 0 dd) groups (nth 1 dd) opt bids bm cx)))
          (br (xa-air-opt-licm-budget-on (nth 0 dd) groups (nth 1 dd) opt1 bids bm cx (if on-p (vec-ref gs 7) nil) stem (if on-p (vec-ref gs 8) nil)))
          (us (if on-p (car br) br))
          (ev1 (if on-p (xa-on-licm-commit-ev (vec-ref gs 7) stem us (cdr br)) nil))
@@ -674,11 +699,11 @@
                    (xa-air-sroa-clo-alias-ps names pre (vec-ref gs1 1))
                    (vec-ref gs1 2) cnt merged sv rc))))))))
 ;; Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs)
+(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg)
   (if (null hdrs)
     gs
     (xa-air-opt-licm-loops (cdr hdrs) hm preds-m rn rpo idom blocks blkidx valtbl
-      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs))))
+      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg) tcfg)))
 ;; Initial block -> instructions map.
 (def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) (bm !map)) -> !map
   (if (fx>= b nb)
@@ -730,12 +755,15 @@
     (if (fx= (map-len hm) 0)
       (xa-on-ret fn nil on-p)
       (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
-             (sv (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))
+             (at (xa-air-fn-attrs fn))
+             (sv (or (xa-air-v-has-attr-p at "sv-nomv")
+                     (and (xa-air-v-has-attr-p at "tgt-a64") (xa-air-v-has-attr-p at "sv-nomv-a64"))))
              (rc (xa-air-opt-fn-raw-call-p fn))
+             (tcfg (xa-air-opt-licm-fn-tgt fn))
              (gs0 (if on-p
                     (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc (xa-air-fn-name fn) nil)
                     (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc)))
-             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0))
+             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0 tcfg))
              (ev (if on-p (vec-ref gs 8) nil)))
         (if (fx= (vec-ref gs 3) 0)
           (xa-on-ret fn ev on-p)
@@ -816,12 +844,21 @@
 ;; Maps each duplicate name to `(var dn)`.
 (def xa-air-opt-licm-merge-dups (dups dn merged)
   (if (null dups) merged (xa-air-opt-licm-merge-dups (cdr dups) dn (put merged (car dups) (xa-air-vop dn)))))
-;; Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
-;; 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
-;; themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
-(def- xa-air-opt-licm-gp-cap () -> i64 9)
-;; FP register cap: 15 SysV x86-64 XMMs and 24+ AArch64 FPRs allow hoisting loop FP constants without spilling.
-(def- xa-air-opt-licm-fp-cap () -> i64 14)
+;; Target-aware peak GP live-value cap: AArch64 uses 20 clean / 14 sp-only / 10 hot-call; x86-64 uses 11 clean / 9 sp or hot-call.
+(def- xa-air-opt-licm-gp-cap ((cx vec)) -> i64
+  (let ((tgt (xa-air-opt-licm-cx-tgt cx)) (sp (vec-ref cx 5)) (hc (vec-ref cx 11)))
+    (cond
+      ((eq tgt 'a64) (cond (hc 10) (sp 14) (t 20)))
+      ((or hc sp) 9)
+      (t 11))))
+;; Target-aware peak FP live-value cap: AArch64 uses 26/8 (30 FPRs, d8..d15 callee-saved); x86-64 uses 14/2 (15 SysV XMMs).
+(def- xa-air-opt-licm-fp-cap ((cx vec)) -> i64
+  (let ((tgt (xa-air-opt-licm-cx-tgt cx))
+        (hc (vec-ref cx 11)))
+    (cond
+      ((eq tgt 'a64) (if hc 8 26))
+      (hc 2)
+      (t 14))))
 ;; Register class of a value type: 'fp for floats and SIMD vectors, nil for `b1` (flags) and unknown types, 'gp else.
 (def xa-air-opt-licm-rclass (ty)
   (cond
@@ -830,6 +867,11 @@
     ((or (equal ty "f64") (equal ty "f32")) 'fp)
     ((equal ty "b1") nil)
     (t 'gp)))
+;; Pressure register class of SSA var `v`: `'fp`, `'gp` (`val`), `'rgp` (raw non-`val` GP), or nil for `b1`/unknown.
+(def xa-air-opt-licm-var-rclass (v valtbl)
+  (let* ((ty (xa-air-opt-licm-type-of v valtbl))
+         (c (xa-air-opt-licm-rclass ty)))
+    (if (and (eq c 'gp) (not (equal ty "val"))) 'rgp c)))
 ;; Variable names read by terminator operands: the condition and every edge argument (a worklist, so edge argument
 ;; lists are scanned without recursion).
 (def xa-air-opt-licm-term-vars (args acc)
@@ -889,11 +931,13 @@
     (let ((s (xa-air-opt-licm-lv-blk (car bids) bm blocks blkidx body hs msub)))
       (xa-air-opt-licm-lv-sums (cdr bids) bm blocks blkidx body hs msub
         (xa-air-opt-licm-lv-exits (vec-ref s 3) bm blocks blkidx body msub (put sums (car bids) s))))))
-;; Records the read-before-definition set of every exit block not yet summarized (negative key -1 - id).
+;; Records the read-before-definition set of every non-cold exit block not yet summarized (negative key -1 - id).
 (def- xa-air-opt-licm-lv-exits (es bm blocks blkidx body msub sums)
   (cond
     ((null es) sums)
-    ((has sums (fx- -1 (car es))) (xa-air-opt-licm-lv-exits (cdr es) bm blocks blkidx body msub sums))
+    ((or (has sums (fx- -1 (car es)))
+         (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (car es))) "cold"))
+     (xa-air-opt-licm-lv-exits (cdr es) bm blocks blkidx body msub sums))
     (t (xa-air-opt-licm-lv-exits (cdr es) bm blocks blkidx body msub
          (put sums (fx- -1 (car es)) (vec-ref (xa-air-opt-licm-lv-blk (car es) bm blocks blkidx body (map) msub) 0))))))
 ;; Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
@@ -927,32 +971,36 @@
 (def- xa-air-opt-licm-lv-fix (rbids sums lin (k i64))
   (let ((r (xa-air-opt-licm-lv-pass rbids sums lin nil)))
     (if (or (not (nth 1 r)) (fx>= k 24)) (nth 0 r) (xa-air-opt-licm-lv-fix rbids sums (nth 0 r) (fx+ k 1)))))
-;; Pressure counters `(vec live gp fp gpk fpk)` after making the names `vs` (resolved through `msub`) live.
+;; Adjusts pressure counters `(vec live gp fp gpk fpk [rgp rgpk])` by `d` (+1 add, -1 kill) for variable `v`.
+(def- xa-air-opt-licm-pk-step (v valtbl (pk vec) (d i64))
+  (let* ((c (xa-air-opt-licm-var-rclass v valtbl))
+         (gp (if (or (eq c 'gp) (eq c 'rgp)) (fx+ (vec-ref pk 1) d) (vec-ref pk 1)))
+         (fp (if (eq c 'fp) (fx+ (vec-ref pk 2) d) (vec-ref pk 2)))
+         (lv (if (fx> d 0) (put (vec-ref pk 0) v t) (del (vec-ref pk 0) v))))
+    (if (fx> (vec-len pk) 5)
+      (vec lv gp fp (vec-ref pk 3) (vec-ref pk 4)
+        (if (eq c 'rgp) (fx+ (vec-ref pk 5) d) (vec-ref pk 5)) (vec-ref pk 6))
+      (vec lv gp fp (vec-ref pk 3) (vec-ref pk 4)))))
+;; Pressure counters after making the names `vs` (resolved through `msub`) live.
 (def- xa-air-opt-licm-pk-add (vs msub valtbl (pk vec))
   (if (null vs)
     pk
     (let ((v (xa-air-opt-licm-resolve (car vs) msub 0)))
       (xa-air-opt-licm-pk-add (cdr vs) msub valtbl
-        (if (has (vec-ref pk 0) v)
-          pk
-          (let ((c (xa-air-opt-licm-rclass (xa-air-opt-licm-type-of v valtbl))))
-            (vec (put (vec-ref pk 0) v t) (if (eq c 'gp) (fx+ (vec-ref pk 1) 1) (vec-ref pk 1))
-              (if (eq c 'fp) (fx+ (vec-ref pk 2) 1) (vec-ref pk 2)) (vec-ref pk 3) (vec-ref pk 4))))))))
+        (if (has (vec-ref pk 0) v) pk (xa-air-opt-licm-pk-step v valtbl pk 1))))))
 ;; Pressure counters after killing the destinations `ds` (not live above their definition).
 (def- xa-air-opt-licm-pk-kill (ds valtbl (pk vec))
   (if (null ds)
     pk
     (xa-air-opt-licm-pk-kill (cdr ds) valtbl
-      (if (not (has (vec-ref pk 0) (car ds)))
-        pk
-        (let ((c (xa-air-opt-licm-rclass (xa-air-opt-licm-type-of (car ds) valtbl))))
-          (vec (del (vec-ref pk 0) (car ds)) (if (eq c 'gp) (fx- (vec-ref pk 1) 1) (vec-ref pk 1))
-            (if (eq c 'fp) (fx- (vec-ref pk 2) 1) (vec-ref pk 2)) (vec-ref pk 3) (vec-ref pk 4)))))))
-;; Records the current counts in the peaks.
+      (if (has (vec-ref pk 0) (car ds)) (xa-air-opt-licm-pk-step (car ds) valtbl pk -1) pk))))
+;; Records the current GP, FP, and raw-GP counts in the peaks.
 (def- xa-air-opt-licm-pk-mark ((pk vec))
   (vec (vec-ref pk 0) (vec-ref pk 1) (vec-ref pk 2)
     (if (fx> (vec-ref pk 1) (vec-ref pk 3)) (vec-ref pk 1) (vec-ref pk 3))
-    (if (fx> (vec-ref pk 2) (vec-ref pk 4)) (vec-ref pk 2) (vec-ref pk 4))))
+    (if (fx> (vec-ref pk 2) (vec-ref pk 4)) (vec-ref pk 2) (vec-ref pk 4))
+    (vec-ref pk 5)
+    (if (fx> (vec-ref pk 5) (vec-ref pk 6)) (vec-ref pk 5) (vec-ref pk 6))))
 ;; Backward walk over a block's staying instructions from index `i`, measuring the live counts above each one.
 (def- xa-air-opt-licm-pk-back (insts (i i64) hs msub valtbl pk)
   (if (fx< i 0)
@@ -968,47 +1016,41 @@
 (def xa-air-opt-licm-pk-add-map (out valtbl pk)
   (if (or (null out) (fx= (map-len out) 0))
     pk
-    (map-fold
-      (lambda (cur v _val)
-        (if (has (vec-ref cur 0) v)
-          cur
-          (let ((c (xa-air-opt-licm-rclass (xa-air-opt-licm-type-of v valtbl))))
-            (vec (put (vec-ref cur 0) v t) (if (eq c 'gp) (fx+ (vec-ref cur 1) 1) (vec-ref cur 1))
-              (if (eq c 'fp) (fx+ (vec-ref cur 2) 1) (vec-ref cur 2)) (vec-ref cur 3) (vec-ref cur 4)))))
-      pk out)))
-;; Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
-(def- xa-air-opt-licm-pk-blks (bids bm blocks sums lin hs msub valtbl (gpk i64) (fpk i64))
+    (map-fold (lambda (cur v _val) (if (has (vec-ref cur 0) v) cur (xa-air-opt-licm-pk-step v valtbl cur 1))) pk out)))
+;; Peak GP/FP/raw-GP live counts `(vec gpk fpk rgpk)` over non-cold body blocks, from live-out backwards.
+(def- xa-air-opt-licm-pk-blks (bids bm blocks sums lin hs msub valtbl (gpk i64) (fpk i64) (rgpk i64))
   (if (null bids)
-    (cons gpk fpk)
+    (vec gpk fpk rgpk)
     (let* ((b (car bids)) (blk (vec-ref blocks b)))
       (if (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
-        (xa-air-opt-licm-pk-blks (cdr bids) bm blocks sums lin hs msub valtbl gpk fpk)
+        (xa-air-opt-licm-pk-blks (cdr bids) bm blocks sums lin hs msub valtbl gpk fpk rgpk)
         (let* ((s (get sums b))
                (out (xa-air-opt-licm-lv-out (vec-ref s 2) (vec-ref s 3) sums lin (map)))
                (term (xa-air-blk-term blk))
                (pk0 (xa-air-opt-licm-pk-mark
                       (xa-air-opt-licm-pk-add-map out valtbl
                         (xa-air-opt-licm-pk-add (if (null term) nil (xa-air-opt-licm-term-vars (xa-air-term-args term) nil))
-                          msub valtbl (vec (map) 0 0 0 0)))))
+                          msub valtbl (vec (map) 0 0 0 0 0 0)))))
                (insts (get bm b))
                (pk (xa-air-opt-licm-pk-back insts (fx- (vec-len insts) 1) hs msub valtbl pk0)))
           (xa-air-opt-licm-pk-blks (cdr bids) bm blocks sums lin hs msub valtbl
-            (if (fx> (vec-ref pk 3) gpk) (vec-ref pk 3) gpk) (if (fx> (vec-ref pk 4) fpk) (vec-ref pk 4) fpk)))))))
-;; Peak register pressure `(gp . fp)` of a loop whose instructions named in `hs` move out: a backward liveness
-;; fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
-;; number of simultaneously live GP and FP values at any point of a non-cold block.
-(def- xa-air-opt-licm-pressure (bids bm blocks blkidx body hs msub valtbl)
-  (let* ((amap (xa-air-opt-licm-alias-map bids bm blocks hs msub))
-         (sums (xa-air-opt-licm-lv-sums bids bm blocks blkidx body hs amap (map)))
+            (if (fx> (vec-ref pk 3) gpk) (vec-ref pk 3) gpk)
+            (if (fx> (vec-ref pk 4) fpk) (vec-ref pk 4) fpk)
+            (if (fx> (vec-ref pk 6) rgpk) (vec-ref pk 6) rgpk)))))))
+;; Peak register pressure `(#(gpk fpk rgpk) . sums)` of a loop whose instructions named in `hs` move out, using alias map `amap`.
+(def- xa-air-opt-licm-pressure (bids bm blocks blkidx body hs amap valtbl)
+  (let* ((sums (xa-air-opt-licm-lv-sums bids bm blocks blkidx body hs amap (map)))
          (lin (xa-air-opt-licm-lv-fix (reverse bids) sums (map) 0)))
-    (xa-air-opt-licm-pk-blks bids bm blocks sums lin hs amap valtbl 0 0)))
+    (cons (xa-air-opt-licm-pk-blks bids bm blocks sums lin hs amap valtbl 0 0 0) sums)))
 ;; Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
-;; of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
+;; of its head) whose register class matches `cls` (`'rgp`, `'gp`, or `'fp`) and whose value `need` reads, latest first.
 (def- xa-air-opt-licm-victims (rev (i i64) cls (want i64) opt need valtbl acc)
   (if (or (null rev) (fx<= want 0))
     acc
     (let* ((dn (nth 0 (car (xa-air-inst-dsts (car rev)))))
-           (hit (and (has opt dn) (has need dn) (eq (xa-air-opt-licm-rclass (xa-air-opt-licm-type-of dn valtbl)) cls))))
+           (c (xa-air-opt-licm-var-rclass dn valtbl))
+           (hit (and (not (has acc i)) (has opt dn) (has need dn)
+                     (or (eq c cls) (and (eq cls 'gp) (eq c 'rgp))))))
       (xa-air-opt-licm-victims (cdr rev) (fx- i 1) cls (if hit (fx- want 1) want) opt need valtbl
         (if hit (put acc i t) acc)))))
 ;; True when an instruction reads a name of the set `dropped`.
@@ -1039,9 +1081,10 @@
       (xa-air-opt-licm-drop-idx (cdr us) (fx+ i 1) idx
         (if drop (put dropped (nth 0 (car (xa-air-inst-dsts ins))) t) dropped) (if drop acc (cons ins acc))))))
 ;; Register-pressure budget over merged hoist list `us` with optional opt-notes (`fname` non-nil).
+;; Wasm32 uses virtual SSA locals (zero hardware register spill cost), so budget victim-dropping is skipped on `'wasm`.
 (def- xa-air-opt-licm-budget-on (us groups subst opt bids bm cx fname stem ev)
   (cond
-    ((or (null us) (fx= (map-len opt) 0)) (if fname (cons us ev) us))
+    ((or (null us) (fx= (map-len opt) 0) (eq (xa-air-opt-licm-cx-tgt cx) 'wasm)) (if fname (cons us ev) us))
     ((not (xa-air-opt-licm-small-hot-p bids bm (vec-ref cx 4) 0 0))
      (let ((out (xa-air-opt-licm-drop-opt us opt (map) nil)))
        (if fname (cons out (xa-on-licm-oversize-notes fname stem us opt ev)) out)))
@@ -1060,24 +1103,37 @@
       (xa-air-opt-licm-drop-opt (cdr us) opt (if drop (put dropped dn t) dropped) (if drop acc (cons ins acc))))))
 ;; Measuring half of `xa-air-opt-licm-budget-on` for a small loop, distinguishing non-const `reg_pressure_cap` from `hot_call_const_dropped`.
 (def- xa-air-opt-licm-budget-measure-on (us groups subst opt bids bm (cx vec) fname stem ev)
-  (let* ((drop-dc (and (vec-ref cx 5) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt (map)) 2)))
+  (let* ((tgt (xa-air-opt-licm-cx-tgt cx))
+         (hc (vec-ref cx 11))
+         (dc-cap (if (eq tgt 'a64) (if hc 3 6) 2))
+         (drop-dc (and (or (vec-ref cx 5) hc) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt (map)) dc-cap)))
          (us0 (if drop-dc (xa-air-opt-licm-drop-opt-dconst us opt (map) nil) us))
          (ev0 (if (and fname drop-dc)
-                (cons (xa-on-ev-n fname "licm" "info" "hot_call_const_dropped" stem "dconst_gt2" nil) ev)
+                (cons (xa-on-ev-n fname "licm" "info" "hot_call_const_dropped" stem
+                        (if (eq tgt 'a64) (if hc "dconst_gt3" "dconst_gt6") "dconst_gt2") nil) ev)
                 ev))
          (valtbl (vec-ref cx 3))
+         (blocks (vec-ref cx 4))
          (msub (xa-air-opt-licm-merge-subst subst (vec-ref cx 8)))
          (hs (xa-obj-x64-str-set (xa-air-opt-licm-dst-names us0 groups nil) (map)))
-         (pk (xa-air-opt-licm-pressure bids bm (vec-ref cx 4) (vec-ref cx 9) (vec-ref cx 0) hs msub valtbl))
-         (gpx (fx- (car pk) (xa-air-opt-licm-gp-cap)))
-         (fpx (fx- (cdr pk) (xa-air-opt-licm-fp-cap))))
+         (amap (xa-air-opt-licm-alias-map bids bm blocks hs msub (not (eq tgt 'x64-sp))))
+         (pr (xa-air-opt-licm-pressure bids bm blocks (vec-ref cx 9) (vec-ref cx 0) hs amap valtbl))
+         (pk (car pr))
+         (gpx0 (fx- (vec-ref pk 0) (xa-air-opt-licm-gp-cap cx)))
+         (rgpx (if (eq tgt 'x64-sp) (fx- (vec-ref pk 2) 8) 0))
+         (gpx (if (fx> rgpx gpx0) rgpx gpx0))
+         (fpx (fx- (vec-ref pk 1) (xa-air-opt-licm-fp-cap cx))))
     (if (and (fx<= gpx 0) (fx<= fpx 0))
       (if fname (cons us0 ev0) us0)
-      (let* ((need (xa-air-opt-licm-loop-reads bids bm hs msub (vec-ref cx 4) (map)))
+      (let* ((opt2 (if (fx> gpx 0)
+                     (xa-air-opt-licm-exempt-dead-base us0 opt bids (cdr pr) bm cx amap (and (eq tgt 'x64-sp) (fx> rgpx 0)))
+                     opt))
+             (need (xa-air-opt-licm-loop-reads bids bm hs amap blocks (map)))
              (rev (reverse us0))
              (top (fx- (xa-list-len us0) 1))
-             (vi (xa-air-opt-licm-victims rev top 'fp fpx opt need valtbl
-                   (xa-air-opt-licm-victims rev top 'gp gpx opt need valtbl (map))))
+             (vi0 (xa-air-opt-licm-victims rev top 'rgp rgpx opt2 need valtbl (map)))
+             (vi1 (xa-air-opt-licm-victims rev top 'gp (fx- gpx0 (map-len vi0)) opt2 need valtbl vi0))
+             (vi (xa-air-opt-licm-victims rev top 'fp fpx opt2 need valtbl vi1))
              (out (if (fx= (map-len vi) 0) us0 (xa-air-opt-licm-drop-idx us0 0 vi (map) nil)))
              (ev1 (if (and fname (fx> (map-len vi) 0)) (xa-on-licm-drop-notes fname stem us0 0 vi gpx fpx ev0) ev0)))
         (if fname (cons out ev1) out)))))
@@ -1103,6 +1159,49 @@
 ;; The merge map of this loop's duplicates (`subst`) layered over the function-wide one.
 (def xa-air-opt-licm-merge-subst (subst merged)
   (if (fx= (map-len subst) 0) merged (xa-air-r2m-merge-map (map-keys subst) subst merged)))
+;; Chases `amap` and outer zero-cost alias definitions up to 64 hops in O(1) per hop; returns root name or nil on overflow.
+(def xa-air-opt-licm-root-base (vn amap valtbl blocks (d i64))
+  (if (fx>= d 64)
+    nil
+    (let ((av (get amap vn)))
+      (if (xa-air-opt-licm-var-p av)
+        (let ((sn (nth 1 av)))
+          (if (equal sn vn) vn (xa-air-opt-licm-root-base sn amap valtbl blocks (fx+ d 1))))
+        (let* ((ins (xa-air-opt-licm-def-inst vn valtbl blocks))
+               (sn (if (null ins) nil (xa-air-opt-licm-alias-src ins t))))
+          (if (or (null sn) (equal sn vn)) vn (xa-air-opt-licm-root-base sn amap valtbl blocks (fx+ d 1))))))))
+;; Records `dn` as the reader of normalized root of `v` in `own`, `'multi` if >1 reader, or `'overflow` on 64-hop overflow.
+(def- xa-air-opt-licm-own-one (v dn amap valtbl blocks own)
+  (let ((rt (xa-air-opt-licm-root-base v amap valtbl blocks 0)))
+    (if (null rt)
+      (put own 'overflow t)
+      (let ((cur (get own rt)))
+        (cond ((null cur) (put own rt dn)) ((equal cur dn) own) (t (put own rt 'multi)))))))
+;; Walks operand args of a hoisted instruction directly, recording `dn` in `own` (O(k), zero HAMT/sort).
+(def- xa-air-opt-licm-own-args (args dn amap valtbl blocks own)
+  (cond
+    ((or (null args) (has own 'overflow)) own)
+    ((xa-air-opt-licm-var-p (car args))
+     (xa-air-opt-licm-own-args (cdr args) dn amap valtbl blocks
+       (xa-air-opt-licm-own-one (nth 1 (car args)) dn amap valtbl blocks own)))
+    (t (xa-air-opt-licm-own-args (cdr args) dn amap valtbl blocks own))))
+;; Walks facts of a hoisted instruction for `(len-of vn)`, recording `dn` in `own` (O(k), zero HAMT/sort).
+(def- xa-air-opt-licm-own-facts (facts dn amap valtbl blocks own)
+  (cond
+    ((or (null facts) (has own 'overflow)) own)
+    ((and (pairp (car facts)) (equal (car (car facts)) "len-of") (pairp (cdr (car facts))))
+     (xa-air-opt-licm-own-facts (cdr facts) dn amap valtbl blocks
+       (xa-air-opt-licm-own-one (nth 1 (car facts)) dn amap valtbl blocks own)))
+    (t (xa-air-opt-licm-own-facts (cdr facts) dn amap valtbl blocks own))))
+;; Maps each normalized root read (as operand or `len-of` fact) by hoisted insts `us` to its unique reader `dn` or `'multi`.
+(def xa-air-opt-licm-hoist-owners (us amap valtbl blocks own)
+  (if (or (null us) (has own 'overflow))
+    own
+    (let* ((ins (car us))
+           (dn (nth 0 (car (xa-air-inst-dsts ins))))
+           (own1 (xa-air-opt-licm-own-args (xa-air-inst-args ins) dn amap valtbl blocks own)))
+      (xa-air-opt-licm-hoist-owners (cdr us) amap valtbl blocks
+        (xa-air-opt-licm-own-facts (xa-air-inst-facts ins) dn amap valtbl blocks own1)))))
 ;;; ============================================================================
 ;;; 6c. Cold-Path f64 Box Sinking (xa-air-opt-licm-sink-fn)
 ;;; ============================================================================
