@@ -566,6 +566,232 @@
                   (str ds) "B/500), uniqueness-neg=2/2, row microbench (ok byte_ns word_ns): " ob))
       t)))
 
+;; Helper definitions for the large-fill bulk dispatch and dead-store fill-trimming regression fixture.
+(def- src-ftrim-helpers () -> str
+  (cat "(def- fill-big ((b !u8-vec) (off i64) (cnt i64) (v i64)) -> !u8-vec (u8-vec-fill b off cnt v))\n"
+       "(def- trim-left ((b !u8-vec) (s u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 17)) ((b2 !u8-vec) (u8-vec-copy b1 0 s 0 512))) b2))\n"
+       "(def- trim-right ((b !u8-vec) (s u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 19)) ((b2 !u8-vec) (u8-vec-copy b1 512 s 0 512))) b2))\n"
+       "(def- trim-zero ((b !u8-vec) (s1 u8-vec) (s2 u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 23))\n"
+       "         ((b2 !u8-vec) (u8-vec-copy b1 0 s1 0 512))\n"
+       "         ((b3 !u8-vec) (u8-vec-copy b2 512 s2 0 512))) b3))\n"
+       "(def- trim-merge ((b !u8-vec) (s1 u8-vec) (s2 u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 29))\n"
+       "         ((b2 !u8-vec) (u8-vec-copy b1 128 s1 0 800))\n"
+       "         ((b3 !u8-vec) (u8-vec-copy b2 0 s2 0 128))) b3))\n"
+       "(def- trim-ovl ((b !u8-vec) (s1 u8-vec) (s2 u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 31))\n"
+       "         ((b2 !u8-vec) (u8-vec-copy b1 0 s1 0 600))\n"
+       "         ((b3 !u8-vec) (u8-vec-copy b2 400 s2 0 500))) b3))\n"
+       "(def- trim-mid ((b !u8-vec) (s u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 37)) ((b2 !u8-vec) (u8-vec-copy b1 200 s 0 600))) b2))\n"
+       "(def- trim-alias-static ((b !u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 512 170)) ((b2 !u8-vec) (u8-vec-copy b1 0 b1 256 256))) b2))\n"
+       "(def- trim-alias-rt ((b !u8-vec) (s u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 512 170)) ((b2 !u8-vec) (u8-vec-copy b1 0 s 0 256))) b2))\n"
+       "(def- trim-bad-byte ((b !u8-vec) (s1 u8-vec) (s2 u8-vec) bv) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 bv))\n"
+       "         ((b2 !u8-vec) (u8-vec-copy b1 0 s1 0 512))\n"
+       "         ((b3 !u8-vec) (u8-vec-copy b2 512 s2 0 512))) b3))\n"
+       "(def- chk-const ((v u8-vec) (lo i64) (hi i64) (want i64)) -> i64\n"
+       "  (if (fx>= lo hi) 1 (if (fx= (u8-vec-ref v lo) want) (chk-const v (fx+ lo 1) hi want) 0)))\n"
+       "(def- must-err (th needle) !try\n"
+       "  (let ((r (xa-try th))) (if (and (eq (at r 0) 'err) (fx>= (string-find (at r 1) needle 0) 0)) 1 0)))\n"))
+
+;; Build fixture exercising large (>256B) inline u8-vec-fill bulk dispatch (256/257/4097B) and dead-store-trimmed
+;; fill+copy chains: left/right/zero/merge/overlap/mid trims, arena-enforced COW (both zero and nonzero residual),
+;; static and runtime self-aliasing (dst == src), and OOB/non-fixnum error traps.
+(def- src-ftrim-regress () -> str
+  (cat (src-ftrim-helpers)
+       "(def main () (!io !try)\n"
+       "  (let* ((s1 (u8-vec-make 1024 71)) (s2 (u8-vec-make 1024 83))\n"
+       "         (b0 (fill-big (u8-vec-make 4200 5) 13 4097 149))\n"
+       "         (b256 (fill-big (u8-vec-make 300 5) 7 256 111))\n"
+       "         (b257 (fill-big (u8-vec-make 300 5) 7 257 122))\n"
+       "         (ok-big (if (and (fx= (u8-vec-ref b0 12) 5) (fx= (chk-const b0 13 4110 149) 1) (fx= (u8-vec-ref b0 4110) 5)\n"
+       "                          (fx= (u8-vec-ref b256 6) 5) (fx= (chk-const b256 7 263 111) 1) (fx= (u8-vec-ref b256 263) 5)\n"
+       "                          (fx= (u8-vec-ref b257 6) 5) (fx= (chk-const b257 7 264 122) 1) (fx= (u8-vec-ref b257 264) 5)) 1 0))\n"
+       "         (rl (trim-left (u8-vec-make 1040 9) s1))\n"
+       "         (ok-l (if (and (fx= (chk-const rl 0 512 71) 1) (fx= (chk-const rl 512 1024 17) 1) (fx= (chk-const rl 1024 1040 9) 1)) 1 0))\n"
+       "         (rr (trim-right (u8-vec-make 1040 9) s1))\n"
+       "         (ok-r (if (and (fx= (chk-const rr 0 512 19) 1) (fx= (chk-const rr 512 1024 71) 1) (fx= (chk-const rr 1024 1040 9) 1)) 1 0))\n"
+       "         (rz (trim-zero (u8-vec-make 1040 9) s1 s2))\n"
+       "         (ok-z (if (and (fx= (chk-const rz 0 512 71) 1) (fx= (chk-const rz 512 1024 83) 1) (fx= (chk-const rz 1024 1040 9) 1)) 1 0))\n"
+       "         ((outer-z !u8-vec) (u8-vec-make 1040 13)) ((outer-l !u8-vec) (u8-vec-make 1040 14))\n"
+       "         (rz-cow (with-arena (trim-zero outer-z s1 s2)))\n"
+       "         (rl-cow (with-arena (trim-left outer-l s1)))\n"
+       "         (ok-cow-z (if (and (fx= (chk-const rz-cow 0 512 71) 1)\n"
+       "                            (fx= (chk-const rz-cow 512 1024 83) 1) (fx= (chk-const rz-cow 1024 1040 13) 1)) 1 0))\n"
+       "         (ok-cow-l (if (and (fx= (chk-const rl-cow 0 512 71) 1)\n"
+       "                            (fx= (chk-const rl-cow 512 1024 17) 1) (fx= (chk-const rl-cow 1024 1040 14) 1)) 1 0))\n"
+       "         (rm (trim-merge (u8-vec-make 1040 9) s1 s2))\n"
+       "         (ok-m (if (and (fx= (chk-const rm 0 128 83) 1) (fx= (chk-const rm 128 928 71) 1)\n"
+       "                        (fx= (chk-const rm 928 1024 29) 1) (fx= (chk-const rm 1024 1040 9) 1)) 1 0))\n"
+       "         (ro (trim-ovl (u8-vec-make 1040 9) s1 s2))\n"
+       "         (ok-o (if (and (fx= (chk-const ro 0 400 71) 1) (fx= (chk-const ro 400 900 83) 1)\n"
+       "                        (fx= (chk-const ro 900 1024 31) 1) (fx= (chk-const ro 1024 1040 9) 1)) 1 0))\n"
+       "         (rd (trim-mid (u8-vec-make 1040 9) s1))\n"
+       "         (ok-d (if (and (fx= (chk-const rd 0 200 37) 1) (fx= (chk-const rd 200 800 71) 1)\n"
+       "                        (fx= (chk-const rd 800 1024 37) 1) (fx= (chk-const rd 1024 1040 9) 1)) 1 0))\n"
+       "         ((bmix !u8-vec) (u8-vec-fill (u8-vec-make 512 55) 256 256 66))\n"
+       "         (ras (trim-alias-static bmix))\n"
+       "         (ok-as (if (fx= (chk-const ras 0 512 170) 1) 1 0))\n"
+       "         (rar (trim-alias-rt (u8-vec-make 512 55) s1))\n"
+       "         (ok-ar (if (and (fx= (chk-const rar 0 256 71) 1) (fx= (chk-const rar 256 512 170) 1)) 1 0))\n"
+       "         (e-short-d (must-err (lambda () (trim-zero (u8-vec-make 1000 0) s1 s2)) \"Index out of bounds\"))\n"
+       "         (e-short-s (must-err (lambda () (trim-zero (u8-vec-make 1040 0) s1 (u8-vec-make 100 0))) \"Index out of bounds\"))\n"
+       "         (e-bad-b (must-err (lambda () (trim-bad-byte (u8-vec-make 1040 0) s1 s2 \"bad\")) \"Expected integer\")))\n"
+       "    (print (list ok-big ok-l ok-r ok-z ok-cow-z ok-cow-l ok-m ok-o ok-d ok-as ok-ar e-short-d e-short-s e-bad-b))\n"
+       "    0))\n"))
+
+;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64` or `$HOME/bin/qemu-aarch64`.
+(def- find-qemu-a64 () -> str (!fs-ro !exec)
+  (let ((q (or (sh/find-qemu-aarch64)
+               (let ((h (sh/getenv "HOME")))
+                 (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                   (cat h "/bin/qemu-aarch64") nil)))))
+    (if (stringp q) q "")))
+
+;; Source fixture verifying via `--gc-stats` that trimmed fills mutate writable nursery buffers in place (0 B/iter)
+;; while non-writable outer-heap buffers inside `(with-arena ...)` allocate a fresh COW clone for both zero and
+;; nonzero residual fills (`>= 1040 B/iter`), proving the outer backing buffer is not mutated in place.
+(def- src-ftrim-cow-alloc () -> str
+  (cat "(def- trim-zero ((b !u8-vec) (s1 u8-vec) (s2 u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 23))\n"
+       "         ((b2 !u8-vec) (u8-vec-copy b1 0 s1 0 512))\n"
+       "         ((b3 !u8-vec) (u8-vec-copy b2 512 s2 0 512))) b3))\n"
+       "(def- trim-left ((b !u8-vec) (s u8-vec)) -> !u8-vec\n"
+       "  (let* (((b1 !u8-vec) (u8-vec-fill b 0 1024 17)) ((b2 !u8-vec) (u8-vec-copy b1 0 s 0 512))) b2))\n"
+       "(def- lp-in-z ((b !u8-vec) (s1 u8-vec) (s2 u8-vec) (i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) (u8-vec-ref b 0) (lp-in-z (trim-zero b s1 s2) s1 s2 (fx+ i 1) n)))\n"
+       "(def- lp-in-l ((b !u8-vec) (s1 u8-vec) (i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) (u8-vec-ref b 512) (lp-in-l (trim-left b s1) s1 (fx+ i 1) n)))\n"
+       "(def- lp-cw-z ((b !u8-vec) (s1 u8-vec) (s2 u8-vec) (i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) (u8-vec-ref b 0)\n"
+       "    (let (((b1 !u8-vec) (with-arena (trim-zero b s1 s2)))) (lp-cw-z b1 s1 s2 (fx+ i 1) n))))\n"
+       "(def- lp-cw-l ((b !u8-vec) (s1 u8-vec) (i i64) (n i64)) -> i64\n"
+       "  (if (fx>= i n) (u8-vec-ref b 512)\n"
+       "    (let (((b1 !u8-vec) (with-arena (trim-left b s1)))) (lp-cw-l b1 s1 (fx+ i 1) n))))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((args (reverse (sys-argv))) (n (int (nth 0 args))) (w (nth 1 args))\n"
+       "         ((b !u8-vec) (u8-vec-make 1040 13)) (s1 (u8-vec-make 1024 71)) (s2 (u8-vec-make 1024 83)))\n"
+       "    (print (cond ((equal w \"in-z\") (lp-in-z b s1 s2 0 n)) ((equal w \"in-l\") (lp-in-l b s1 0 n))\n"
+       "                 ((equal w \"cw-z\") (lp-cw-z b s1 s2 0 n)) (t (lp-cw-l b s1 0 n)))) 0))\n"))
+
+;; Extract the AIR-L text of a single `(func <name> ...)` definition from `ir`, or `""` if absent.
+(def- ir-func-body ((ir str) (name str)) -> str
+  (let* ((needle (cat "(func " name " "))
+         (p0 (string-find ir needle 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find ir "\n  (func " (fx+ p0 (len needle)))))
+        (sub ir p0 (if (fx< p1 0) (len ir) p1))))))
+
+;; Extract the AIR-L text of a single `(block <name> ...)` block inside `fn-ir`, or `""` if absent.
+(def- ir-block-body ((fn-ir str) (name str)) -> str
+  (let* ((needle (cat "(block " name " "))
+         (p0 (string-find fn-ir needle 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find fn-ir "\n    (block " (fx+ p0 (len needle)))))
+        (sub fn-ir p0 (if (fx< p1 0) (len fn-ir) p1))))))
+
+;; Assert `-O2` AIR-L emits `rt_w1f_u8_fill_avx` bulk dispatch, trimmed fill constants, and the defense-in-depth
+;; runtime alias guard (`l.val.bits b`, `l.val.bits s`, `l.ne` branching to cold block `lb_0` calling untrimmed
+;; `rt_fbip_u8_vec_fill` with original offset `0` and count `512`) inside `trim-alias-rt__pwf` (distinct-SSA
+;; `sv == dv` is statically forbidden by Alien's `!u8-vec` uniqueness checker), and verify `--out-obj`, `--acr`,
+;; `--wasm-no-simd`, `--wasm-compact`, `--wasm-embedded`, and `--gc-stats` COW vs in-place allocation isolation
+;; (rejecting negative/missing samples before differencing).
+(def- check-ftrim-ir-and-modes ((f-aln str) (td str)) -> bool (!io !fs !exec)
+  (let* ((ir (run-ok (list "./build/alien-compiler" "--call" "xa-emit-air-l-text"
+                           "--args" (cat "((" (src-ftrim-helpers) ") \"all\" nil t)") "--raw")
+                     "ftrim emit-air-l"))
+         (al-ir (ir-func-body ir "trim-alias-rt__pwf"))
+         (lb0-ir (ir-block-body al-ir "lb_0"))
+         (cow-aln (sh/path-join td "ftrim_cow.aln"))
+         (cow-bin (sh/path-join td "ftrim_cow"))
+         (o-x64 (sh/path-join td "ftrim_x64.o"))
+         (e-acr (sh/path-join td "ftrim_acr"))
+         (w-ns (sh/path-join td "ftrim_ns.wasm"))
+         (w-cp (sh/path-join td "ftrim_cp.wasm"))
+         (w-em (sh/path-join td "ftrim_em.wasm")))
+    (if (fx< (string-find ir "(call.rt (sym rt_w1f_u8_fill_avx)" 0) 0)
+      (error "ftrim IR assertion failed: expected rt_w1f_u8_fill_avx bulk dispatch in AIR-L") t)
+    (if (fx< (string-find ir "(i 17) (i 512))" 0) 0)
+      (error "ftrim IR assertion failed: expected trimmed fill (i 17) (i 512) in AIR-L") t)
+    (if (or (fx= (len al-ir) 0) (fx= (len lb0-ir) 0)
+            (fx< (string-find al-ir "(l.val.bits b))" 0) 0)
+            (fx< (string-find al-ir "(l.val.bits s))" 0) 0)
+            (fx< (string-find al-ir "(l.ne l_4 l_5))" 0) 0)
+            (fx< (string-find al-ir "(br l_6 lb_4 lb_0))" 0) 0)
+            (fx< (string-find al-ir "(i 267) (i 256))" 0) 0)
+            (fx< (string-find lb0-ir "(= (v0 val) (h.const (i 0))" 0) 0)
+            (fx< (string-find lb0-ir "(= (v1 val) (h.const (i 512))" 0) 0)
+            (fx< (string-find lb0-ir "(call.rt (sym rt_fbip_u8_vec_fill) b v0 v1 v2)" 0) 0))
+      (error (cat "ftrim IR assertion failed in trim-alias-rt__pwf:\n" al-ir)) t)
+    (write-file cow-aln (src-ftrim-cow-alloc))
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--file" cow-aln "--out-elf" cow-bin) "ftrim cow-alloc")
+    (let ((iz1 (alloc-bytes cow-bin "in-z" 210)) (iz0 (alloc-bytes cow-bin "in-z" 10))
+          (il1 (alloc-bytes cow-bin "in-l" 210)) (il0 (alloc-bytes cow-bin "in-l" 10))
+          (cz1 (alloc-bytes cow-bin "cw-z" 210)) (cz0 (alloc-bytes cow-bin "cw-z" 10))
+          (cl1 (alloc-bytes cow-bin "cw-l" 210)) (cl0 (alloc-bytes cow-bin "cw-l" 10)))
+      (if (or (fx< iz1 0) (fx< iz0 0) (fx< il1 0) (fx< il0 0)
+              (fx< cz1 0) (fx< cz0 0) (fx< cl1 0) (fx< cl0 0))
+        (error "ftrim COW allocation check failed: negative/missing --gc-stats sample") t)
+      (let ((diz (fx- iz1 iz0)) (dil (fx- il1 il0)) (dcz (fx- cz1 cz0)) (dcl (fx- cl1 cl0)))
+        (if (or (not (fx= diz 0)) (not (fx= dil 0)) (fx< dcz 200000) (fx< dcl 200000))
+          (error (cat "ftrim COW allocation check failed: in-z=" (str diz) " in-l=" (str dil)
+                      " cw-z=" (str dcz) " cw-l=" (str dcl))) t)))
+    (run-ok (list "./build/alien" "-O2" "--no-typecheck" "--file" f-aln "--out-obj" o-x64) "ftrim --out-obj")
+    (run-ok (list "./build/alien" "--acr" "-O2" "--no-typecheck" "--file" f-aln "--out-elf" e-acr) "ftrim --acr")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-no-simd" "--no-typecheck" "--verify-ir"
+                  "--file" f-aln "--out-obj" w-ns) "ftrim wasm32 --wasm-no-simd")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--no-typecheck" "--verify-ir"
+                  "--file" f-aln "--out-obj" w-cp) "ftrim wasm32 --wasm-compact")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-embedded" "--no-typecheck" "--verify-ir"
+                  "--file" f-aln "--out-obj" w-em) "ftrim wasm32 --wasm-embedded")
+    t))
+
+;; Verify large u8-vec-fill (>256B) bulk dispatch & dead-store-trimmed fill+copy across x64 (-O1/-O2/GC64K/AVX overrides),
+;; AArch64 (qemu-aarch64), Wasm32 (Node WASI), and IR/build-mode matrices.
+(def- run-ftrim-regress-suite ((td str)) -> bool (!io !fs !exec)
+  (let* ((f-aln (sh/path-join td "ftrim_regress.aln"))
+         (b1 (sh/path-join td "ftrim_o1"))
+         (b2 (sh/path-join td "ftrim_o2"))
+         (ba (sh/path-join td "ftrim_a64"))
+         (bw (sh/path-join td "ftrim.wasm"))
+         (js (sh/path-join td "runner.js"))
+         (want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+    (write-file f-aln (src-ftrim-regress))
+    (check-ftrim-ir-and-modes f-aln td)
+    (run-ok (list "./build/alien" "-O1" "--no-typecheck" "--file" f-aln "--out-elf" b1) "ftrim -O1")
+    (run-ok (list "./build/alien" "-O2" "--no-typecheck" "--verify-ir" "--file" f-aln "--out-elf" b2) "ftrim -O2")
+    (let ((o1 (first-line (run-ok (list b1 "--call" "main") "run ftrim -O1")))
+          (o2 (first-line (run-ok (list b2 "--call" "main") "run ftrim -O2")))
+          (og (first-line (run-ok (list b2 "--gc-size" "65536" "--call" "main") "run ftrim GC64K")))
+          (on5 (first-line (run-ok (list "env" "ALIEN_NO_AVX512=1" b2 "--call" "main") "run ftrim NO_AVX512")))
+          (on2 (first-line (run-ok (list "env" "ALIEN_NO_AVX2=1" b2 "--call" "main") "run ftrim NO_AVX2"))))
+      (if (not (and (equal o1 want) (equal o2 want) (equal og want) (equal on5 want) (equal on2 want)))
+        (error (cat "ftrim x64 mismatch: o1=" o1 " o2=" o2 " gc64k=" og " no512=" on5 " no2=" on2)) t))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--no-typecheck" "--verify-ir" "--file" f-aln "--out-elf" ba) "ftrim a64")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--no-typecheck" "--verify-ir" "--file" f-aln "--out-obj" bw) "ftrim wasm32")
+    (let* ((qemu (find-qemu-a64))
+           (ran-a64 (if (fx= (len qemu) 0)
+                      (progn (print "[SKIP] ftrim aarch64 run: qemu-aarch64 not found") nil)
+                      (let ((oa (first-line (run-ok (list qemu ba "--call" "main") "run ftrim a64"))))
+                        (if (not (equal oa want)) (error (cat "ftrim a64 mismatch: " oa)) t))))
+           (node-bin (sh/which "node"))
+           (ran-w32 (if (null node-bin)
+                      (progn (print "[SKIP] ftrim wasm32 run: node not found") nil)
+                      (let ((ow (s/trim (run-ok (list node-bin js "wasi" bw) "run ftrim wasm32"))))
+                        (if (not (equal ow want)) (error (cat "ftrim wasm32 mismatch: " ow)) t)))))
+      (print (cat "PASS ftrim & large-fill bulk dispatch (14/14 checks, IR+obj+acr+wasm-modes): "
+                  "compiled=[x64,a64,wasm32] executed=[x64(O1/O2/GC64K/noAVX512/noAVX2)"
+                  (if ran-a64 ",a64" "") (if ran-w32 ",wasm32" "") "]"))
+      t)))
+
 ;; Entry point running the full Mobile Media R1 multi-target test and microbenchmark suite.
 (def xa-cli-main () (!io !fs !exec !try)
   (sh/with-temp-dir "r1-u8-vec-word-copy-fill"
@@ -580,6 +806,7 @@
           (run-xao-sandbox-suite td par-aln want)
           (run-a64-suite td par-aln err-aln want)
           (run-wasm-suite td par-aln want)
+          (run-ftrim-regress-suite td)
           (run-eval-opt-bench-suite td par-aln err-aln want)
           (print "PASS r1_u8_vec_word_copy_fill_test (all targets)")
           0)))))
