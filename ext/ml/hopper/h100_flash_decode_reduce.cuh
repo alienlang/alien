@@ -192,6 +192,7 @@ __device__ __forceinline__ void h100_mma_m16n8k16_f32(
     float &d0, float &d1, float &d2, float &d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     if constexpr (IS_FP16) {
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -205,6 +206,9 @@ __device__ __forceinline__ void h100_mma_m16n8k16_f32(
             : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
+#else
+    h100_host_emu_mma_m16n8k16_f32<IS_FP16>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#endif
 }
 
 template <bool IS_FP16>

@@ -56,6 +56,12 @@ __device__ __forceinline__ void h100_wgmma_m64n128k32_fp8_t(float d[64], uint64_
 }
 #endif
 
+__device__ __forceinline__ bool h100_wgmma_producer_needs_wait(int &issued, int stages) {
+    if (issued >= stages) return true;
+    ++issued;
+    return false;
+}
+
 __device__ __forceinline__ void h100_swizzle_tile(int64_t linear, int num_m, int num_n, int &bm, int &bn) {
     constexpr int64_t GRP_M = 8;
     int64_t cta_per_grp = GRP_M * (int64_t)num_n;
@@ -116,7 +122,7 @@ k_h100_fp8_wgmma_gemm(const __grid_constant__ CUtensorMap tmap_A,
                 int bm, bn;
                 h100_swizzle_tile(tile_id, num_m, num_n, bm, bn);
                 for (int kt = 0; kt < num_k; ++kt) {
-                    if (total_issued >= STAGES) {
+                    if (h100_wgmma_producer_needs_wait(total_issued, STAGES)) {
                         h100_mbar_wait(&empty_bar[stage], (empty_parity >> stage) & 1u);
                         empty_parity ^= (1u << stage);
                     }
@@ -125,7 +131,6 @@ k_h100_fp8_wgmma_gemm(const __grid_constant__ CUtensorMap tmap_A,
                     h100_tma_load_2d(&tmap_B, smB + stage * B_TILE, &full_bar[stage], kt * BK, bn * BN);
                     h100_tma_load_2d(&tmap_B, smB + stage * B_TILE + B_HALF, &full_bar[stage], kt * BK, bn * BN + 128);
                     stage = (stage + 1) & (STAGES - 1);
-                    ++total_issued;
                 }
             }
         }
@@ -208,6 +213,7 @@ k_h100_fp8_wgmma_gemm(const __grid_constant__ CUtensorMap tmap_A,
         }
     }
 #else
+    (void)tmap_A; (void)tmap_B; (void)C; (void)scale_a; (void)scale_b; (void)M; (void)N; (void)K;
     __trap();
 #endif
 }
