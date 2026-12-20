@@ -631,6 +631,7 @@
               (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil))))
         (_ nil)))))
 
+;; Verifies smt-verify-model rejects unreduced rational values while accepting canonical reduced rationals.
 (def- smt-verify-unreduced-rat-ok? () -> bool
   (let ((lim (s/smt-default-limits)))
     (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= (* 2 x) 1))")
@@ -951,6 +952,42 @@
            (_ nil)))
         (_ nil)))))
 
+;; Verifies fused parse-fast 1-char/numeral leaf paths, out-of-order uunk repass, direct Bool roots, nonlinear mul fallback, and no-logic scripts.
+(def- smt-fastpath-fused-cs-ok? () -> bool
+  (let* ((lim (s/smt-default-limits))
+         (tight (s/make-smtlimits 30 128 1 1 60))
+         (s-ooo-unsat "(set-logic QF_LRA)(declare-const x Real)(declare-const y Real)(assert (<= (+ x 2) y))(assert (= x 3))(assert (= y 4))")
+         (s-ooo-sat "(set-logic QF_LRA)(declare-const x Real)(declare-const y Real)(assert (<= (+ x 2) y))(assert (= x 3))(assert (= y 6))")
+         (s-uf-ooo "(set-logic QF_UFLRA)(declare-const x Real)(declare-const y Real)(declare-fun f (Real) Real)(assert (distinct (f x) (f y)))(assert (= x 5))(assert (= y 5))")
+         (s-dist-ooo "(set-logic QF_LRA)(declare-const x Real)(declare-const y Real)(assert (distinct x y))(assert (= x 3))(assert (= y 3))")
+         (s-nl "(declare-const x Real)(assert (and false (= (* x x) 1)))")
+         (s-nl-slow (cat (repeat-text 2050 " " nil) s-nl))
+         (s-broot-u "(set-logic QF_UF)(declare-const p Bool)(assert p)(assert (not p))")
+         (s-broot-s "(set-logic QF_LRA)(declare-const p Bool)(declare-const x Real)(assert p)(assert (= x (ite p 7 9)))(assert (= x 7))")
+         (s-uf-eq "(set-logic QF_UFLRA)(declare-const x Real)(declare-fun f (Real) Real)(assert (= x 3))(assert (= (f x) 5))")
+         (s-num-31 "(set-logic QF_LRA)(declare-const x Real)(declare-const y Real)(assert (= x 0))(assert (= y 31))(assert (<= (+ x 9) (+ 10 y)))")
+         (s-num-32 "(set-logic QF_LRA)(declare-const x Real)(assert (= x 32))(assert (<= 31 x))")
+         (s-nologic "(declare-const p Bool)(declare-const x Real)(assert (= x (ite p 2 4)))(assert (<= x 3))")
+         (s-multi "(set-logic QF_UFLRA)(declare-const alpha Real)(declare-const beta Real)(declare-fun gamma (Real) Real)(assert (= alpha 4))(assert (= beta 4))(assert (= (gamma alpha) (gamma beta)))"))
+    (and
+      (match (s/smt-parse tight s-ooo-unsat) ((r/Ok p) (and (equal (prog-fast-src p) s-ooo-unsat) (match (s/smt-solve p) ((r/Ok (s/SmtUnsat)) t) (_ nil)))) (_ nil))
+      (match (s/smt-parse tight s-ooo-sat) ((r/Ok p) (and (equal (prog-fast-src p) s-ooo-sat) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (match (s/smt-parse tight s-uf-ooo) ((r/Ok p) (and (equal (prog-fast-src p) s-uf-ooo) (match (s/smt-solve p) ((r/Ok (s/SmtUnsat)) t) (_ nil)))) (_ nil))
+      (match (s/smt-parse tight s-dist-ooo) ((r/Ok p) (and (equal (prog-fast-src p) s-dist-ooo) (match (s/smt-solve p) ((r/Ok (s/SmtUnsat)) t) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-nl) ((r/Ok p) (and (equal (prog-fast-src p) s-nl) (match (s/smt-solve p) ((r/Err msg) (equal msg "SMT: nonlinear product")) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-nl-slow) ((r/Ok p) (and (equal (prog-fast-src p) "") (match (s/smt-solve p) ((r/Err msg) (equal msg "SMT: nonlinear product")) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-broot-u) ((r/Ok p) (and (equal (prog-fast-src p) s-broot-u) (match (s/smt-solve p) ((r/Ok (s/SmtUnsat)) t) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-broot-s) ((r/Ok p) (and (equal (prog-fast-src p) s-broot-s) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-uf-eq) ((r/Ok p) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil))) (_ nil))
+      (match (s/smt-parse lim s-num-31) ((r/Ok p) (and (equal (prog-fast-src p) s-num-31) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-num-32) ((r/Ok p) (and (equal (prog-fast-src p) "") (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-nologic) ((r/Ok p) (and (equal (prog-fast-src p) s-nologic) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (match (s/smt-parse lim s-multi) ((r/Ok p) (and (equal (prog-fast-src p) s-multi) (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil)))) (_ nil))
+      (r/err-p (s/smt-parse lim "(set-logic QF_UFLRA)(declare-fun f (Real) Real)(assert (= f 1))"))
+      (r/err-p (s/smt-parse lim "(set-logic QF_LRA)(declare-const x Real)(declare-const x Bool)(assert x)"))
+      (r/err-p (s/smt-parse lim "(set-logic QF_LRA)(declare-const x Real)(assert (= x 01))"))
+      (r/err-p (s/smt-parse lim "(set-logic QF_UF)(declare-const p Bool)(assert (= 1 1))")))))
+
 ;; Runs only the 50,000-input malformed corpus and cutoff checks so PEAK_LIVE measures corpus heap without pre-corpus fixtures.
 (def fuzz-main () -> str
   (let ((res (fuzz 50000 719)))
@@ -963,6 +1000,7 @@
         (lra-bigint-ok?) (lra-strict-ok?) (push-pop-ok?) (euf-cyclic-ok?) (smt-dpllt-ok?) (smt-swing115-ok?) (smt-adv-regress-ok?)
         (lra-mask-guards-ok?) (smt-verify-unreduced-rat-ok?) (smt-parse-depth-cap-ok?)
         (lra-diff-fastpath-fallback-ok?) (euf-fastpath-and-fallback-ok?)
-        (euf-deep-binary-proof-chain-ok?) (euf-oldest-first-minimal-core-ok?))
+        (euf-deep-binary-proof-chain-ok?) (euf-oldest-first-minimal-core-ok?)
+        (smt-fastpath-fused-cs-ok?))
     (fuzz-main)
     "SMT_EDGE_FAIL limits"))
