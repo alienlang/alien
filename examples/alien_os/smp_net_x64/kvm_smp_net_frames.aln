@@ -1,0 +1,251 @@
+;;; Pure-Alien Ethernet/ARP/IPv4/UDP/ARPC frame builder, RFC 1071 checksums, and hex digest
+;;; formatting helpers for kvm_smp_net's scripted wire client.
+
+(module kvm_smp_net_frames
+  (export w-be16 w-rd16 w-rd32-be w-rd64-be w-sum w-fold w-udp-csum
+          w-udp-frame w-arp-frame w-rpc w-check-udp w-check-arp-reply
+          fmt-hex16
+          wf-bad-ip wf-bad-udp wf-no-udp-csum wf-ip-opt wf-frag wf-bcast wf-bad-mac wf-long-tot
+          rpc-stop)
+
+  ;; Fault-injection flag constants matching wire_frames.h.
+  (def wf-bad-ip () -> i64 1)
+  ;; Fault flag: corrupt UDP checksum.
+  (def wf-bad-udp () -> i64 2)
+  ;; Fault flag: omit UDP checksum (write 0).
+  (def wf-no-udp-csum () -> i64 4)
+  ;; Fault flag: add 4 NOP IPv4 option bytes (IHL=24).
+  (def wf-ip-opt () -> i64 8)
+  ;; Fault flag: set IPv4 MF fragment bit.
+  (def wf-frag () -> i64 16)
+  ;; Fault flag: broadcast Ethernet destination MAC.
+  (def wf-bcast () -> i64 32)
+  ;; Fault flag: flip low bit of guest destination MAC.
+  (def wf-bad-mac () -> i64 64)
+  ;; Fault flag: add 64 bytes to IPv4 total length past frame end.
+  (def wf-long-tot () -> i64 128)
+  ;; RPC_STOP opcode from smp_net.h.
+  (def rpc-stop () -> i64 32767)
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Write big-endian 16-bit value at foreign buffer p + off.
+  (def w-be16 ((p int) (off i64) (v i64)) -> bool !ffi
+    (ffi-write-u8 p off (fxand (fxshr v 8) 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand v 255))
+    t)
+
+  ;; Read big-endian 16-bit value at foreign buffer p + off.
+  (def w-rd16 ((p int) (off i64)) -> i64 !ffi
+    (fxor (fxshl (ffi-read-u8 p off) 8) (ffi-read-u8 p (fx+ off 1))))
+
+  ;; Read big-endian 32-bit unsigned value at foreign buffer p + off.
+  (def w-rd32-be ((p int) (off i64)) -> i64 !ffi
+    (fxor (fxshl (w-rd16 p off) 16) (w-rd16 p (fx+ off 2))))
+
+  ;; Read big-endian 64-bit unsigned value at foreign buffer p + off as u64-range int.
+  (def w-rd64-be ((p int) (off i64)) -> int !ffi
+    (u64-or (u64-shl (u64 (w-rd32-be p off)) 32) (u64 (w-rd32-be p (fx+ off 4)))))
+
+  ;; Write big-endian 64-bit value at foreign buffer p + off.
+  (def- w-be64 ((p int) (off i64) (v int)) -> bool !ffi
+    (let ((u (u64 v)))
+      (ffi-write-u8 p off (as-fx (u64-and (u64-shr u 56) 255)))
+      (ffi-write-u8 p (fx+ off 1) (as-fx (u64-and (u64-shr u 48) 255)))
+      (ffi-write-u8 p (fx+ off 2) (as-fx (u64-and (u64-shr u 40) 255)))
+      (ffi-write-u8 p (fx+ off 3) (as-fx (u64-and (u64-shr u 32) 255)))
+      (ffi-write-u8 p (fx+ off 4) (as-fx (u64-and (u64-shr u 24) 255)))
+      (ffi-write-u8 p (fx+ off 5) (as-fx (u64-and (u64-shr u 16) 255)))
+      (ffi-write-u8 p (fx+ off 6) (as-fx (u64-and (u64-shr u 8) 255)))
+      (ffi-write-u8 p (fx+ off 7) (as-fx (u64-and u 255)))
+      t))
+
+  ;; Little-endian RFC 1071 ones-complement accumulation stepping 4 bytes per iteration.
+  (def- w-sum-le-loop ((p int) (i i64) (n i64) (s i64)) -> i64 !ffi
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (as-fx (ffi-read-u32 p i))))
+         (w-sum-le-loop p (fx+ i 4) n (fx+ s (fx+ (fxand w 65535) (fxshr w 16))))))
+      ((fx<= (fx+ i 2) n)
+       (w-sum-le-loop p (fx+ i 2) n (fx+ s (ffi-read-u16 p i))))
+      ((fx< i n)
+       (fx+ s (ffi-read-u8 p i)))
+      (t s)))
+
+  ;; Compute ones-complement 16-bit big-endian sum over p[0..n) starting from s.
+  (def w-sum ((p int) (n i64) (s i64)) -> i64 !ffi
+    (let* ((f (w-fold (w-sum-le-loop p 0 n 0)))
+           (be (fxor (fxshl (fxand f 255) 8) (fxshr f 8))))
+      (fx+ s be)))
+
+  ;; Fold carries of ones-complement sum s into a 16-bit value.
+  (def w-fold ((s i64)) -> i64
+    (if (fx= (fxshr s 16) 0) s (w-fold (fx+ (fxand s 65535) (fxshr s 16)))))
+
+  ;; Compute RFC 768 UDP checksum over IPv4 pseudo-header at ip+12 and UDP datagram udp[0..ulen).
+  (def w-udp-csum ((ip int) (udp int) (ulen i64)) -> i64 !ffi
+    (let* ((s (fx+ (w-sum (ffi-ptr-add ip 12) 8 0) (fx+ 17 ulen)))
+           (c (fxand (fxxor (w-fold (w-sum udp ulen s)) 65535) 65535)))
+      (if (fx= c 0) 65535 c)))
+
+  ;; Write guest MAC (52:54:00:12:34:56) at dst + off.
+  (def- put-guest-mac ((dst int) (off i64)) -> bool !ffi
+    (ffi-write-u8 dst off 82) (ffi-write-u8 dst (fx+ off 1) 84)
+    (ffi-write-u8 dst (fx+ off 2) 0) (ffi-write-u8 dst (fx+ off 3) 18)
+    (ffi-write-u8 dst (fx+ off 4) 52) (ffi-write-u8 dst (fx+ off 5) 86)
+    t)
+
+  ;; Write host MAC (02:00:00:00:00:02) at dst + off.
+  (def- put-host-mac ((dst int) (off i64)) -> bool !ffi
+    (ffi-write-u8 dst off 2) (ffi-write-u8 dst (fx+ off 1) 0)
+    (ffi-write-u8 dst (fx+ off 2) 0) (ffi-write-u8 dst (fx+ off 3) 0)
+    (ffi-write-u8 dst (fx+ off 4) 0) (ffi-write-u8 dst (fx+ off 5) 2)
+    t)
+
+  ;; Write 10.0.2.<last-octet> IPv4 address at dst + off.
+  (def- put-ip4 ((dst int) (off i64) (last i64)) -> bool !ffi
+    (ffi-write-u8 dst off 10) (ffi-write-u8 dst (fx+ off 1) 0)
+    (ffi-write-u8 dst (fx+ off 2) 2) (ffi-write-u8 dst (fx+ off 3) last)
+    t)
+
+  ;; True when p[off..off+6) matches host MAC (02:00:00:00:00:02).
+  (def- match-host-mac-p ((p int) (off i64)) -> bool !ffi
+    (and (fx= (ffi-read-u8 p off) 2) (fx= (ffi-read-u8 p (fx+ off 1)) 0)
+         (fx= (ffi-read-u8 p (fx+ off 2)) 0) (fx= (ffi-read-u8 p (fx+ off 3)) 0)
+         (fx= (ffi-read-u8 p (fx+ off 4)) 0) (fx= (ffi-read-u8 p (fx+ off 5)) 2)))
+
+  ;; True when p[off..off+6) matches guest MAC (52:54:00:12:34:56).
+  (def- match-guest-mac-p ((p int) (off i64)) -> bool !ffi
+    (and (fx= (ffi-read-u8 p off) 82) (fx= (ffi-read-u8 p (fx+ off 1)) 84)
+         (fx= (ffi-read-u8 p (fx+ off 2)) 0) (fx= (ffi-read-u8 p (fx+ off 3)) 18)
+         (fx= (ffi-read-u8 p (fx+ off 4)) 52) (fx= (ffi-read-u8 p (fx+ off 5)) 86)))
+
+  ;; True when p[off..off+4) matches IPv4 address 10.0.2.<last>.
+  (def- match-ip4-p ((p int) (off i64) (last i64)) -> bool !ffi
+    (and (fx= (ffi-read-u8 p off) 10) (fx= (ffi-read-u8 p (fx+ off 1)) 0)
+         (fx= (ffi-read-u8 p (fx+ off 2)) 2) (fx= (ffi-read-u8 p (fx+ off 3)) last)))
+
+  ;; Build UDP/IPv4 Ethernet frame from host to guest matching wire_frames.h w_udp_frame().
+  ;; st[0] holds the monotonic 16-bit IP identification counter.
+  (def w-udp-frame ((st int) (f int) (sport i64) (dport i64) (pl int) (n i64) (flags i64)) -> i64 !ffi
+    (let* ((ihl (if (not (fx= (fxand flags 8) 0)) 24 20))
+           (ip (ffi-ptr-add f 14))
+           (udp (ffi-ptr-add ip ihl))
+           (ipid (fxand (fx+ (as-fx (ffi-read-i64 st 0)) 1) 65535))
+           (tot (fx+ ihl (fx+ 8 (fx+ n (if (not (fx= (fxand flags 128) 0)) 64 0))))))
+      (ffi-write-i64 st 0 ipid)
+      (if (not (fx= (fxand flags 32) 0)) (ffi-memset f 255 6) (put-guest-mac f 0))
+      (if (not (fx= (fxand flags 64) 0))
+        (ffi-write-u8 f 5 (fxxor (ffi-read-u8 f 5) 1))
+        nil)
+      (put-host-mac f 6)
+      (w-be16 f 12 2048)
+      (ffi-memset ip 0 ihl)
+      (ffi-write-u8 ip 0 (fxor 64 (fxshr ihl 2)))
+      (w-be16 ip 2 tot)
+      (w-be16 ip 4 ipid)
+      (w-be16 ip 6 (if (not (fx= (fxand flags 16) 0)) 8192 16384))
+      (ffi-write-u8 ip 8 64)
+      (ffi-write-u8 ip 9 17)
+      (put-ip4 ip 12 2)
+      (put-ip4 ip 16 15)
+      (if (not (fx= (fxand flags 8) 0)) (ffi-memset (ffi-ptr-add ip 20) 1 4) nil)
+      (w-be16 ip 10 (fxand (fxxor (w-fold (w-sum ip ihl 0)) 65535) 65535))
+      (if (not (fx= (fxand flags 1) 0))
+        (ffi-write-u8 ip 10 (fxxor (ffi-read-u8 ip 10) 64))
+        nil)
+      (w-be16 udp 0 sport)
+      (w-be16 udp 2 dport)
+      (w-be16 udp 4 (fx+ 8 n))
+      (w-be16 udp 6 0)
+      (if (fx> n 0) (ffi-memcpy (ffi-ptr-add udp 8) pl n) nil)
+      (if (fx= (fxand flags 4) 0) (w-be16 udp 6 (w-udp-csum ip udp (fx+ 8 n))) nil)
+      (if (not (fx= (fxand flags 2) 0))
+        (ffi-write-u8 udp 6 (fxxor (ffi-read-u8 udp 6) 16))
+        nil)
+      (fx+ 14 (fx+ ihl (fx+ 8 n)))))
+
+  ;; Build a 42-byte Ethernet ARP request targeting 10.0.2.<target-last>.
+  (def w-arp-frame ((f int) (target-last i64)) -> i64 !ffi
+    (ffi-memset f 255 6)
+    (put-host-mac f 6)
+    (w-be16 f 12 2054)
+    (w-be16 f 14 1)
+    (w-be16 f 16 2048)
+    (ffi-write-u8 f 18 6)
+    (ffi-write-u8 f 19 4)
+    (w-be16 f 20 1)
+    (put-host-mac f 22)
+    (put-ip4 f 28 2)
+    (ffi-memset (ffi-ptr-add f 32) 0 6)
+    (put-ip4 f 38 target-last)
+    42)
+
+  ;; Build an ARPC request packet at b matching wire_frames.h w_rpc().
+  (def w-rpc ((b int) (op i64) (id i64) (a int) (bb int) (extra int) (en i64)) -> i64 !ffi
+    (ffi-write-bytes b 4 "ARPC")
+    (w-be16 b 4 op)
+    (w-be16 b 6 0)
+    (ffi-write-u8 b 8 (fxand (fxshr id 24) 255))
+    (ffi-write-u8 b 9 (fxand (fxshr id 16) 255))
+    (ffi-write-u8 b 10 (fxand (fxshr id 8) 255))
+    (ffi-write-u8 b 11 (fxand id 255))
+    (w-be64 b 12 a)
+    (w-be64 b 20 bb)
+    (if (fx> en 0) (ffi-memcpy (ffi-ptr-add b 28) extra en) nil)
+    (fx+ 28 en))
+
+  ;; Validate a guest ARP reply frame of length n for the L2/ARP phase.
+  (def w-check-arp-reply ((rx int) (n i64)) -> bool !ffi
+    (and (fx= n 42)
+         (match-host-mac-p rx 0)
+         (match-guest-mac-p rx 6)
+         (fx= (w-rd16 rx 12) 2054)
+         (fx= (w-rd16 rx 20) 2)
+         (match-guest-mac-p rx 22)
+         (match-ip4-p rx 28 15)
+         (match-host-mac-p rx 32)
+         (match-ip4-p rx 38 2)))
+
+  ;; Validate a guest UDP reply frame f[0..n); returns payload length >= 0 (at f+42) or -1 on error.
+  (def w-check-udp ((f int) (n i64) (sport i64) (dport i64)) -> i64 !ffi
+    (if (or (fx< n 42) (not (match-host-mac-p f 0)) (not (match-guest-mac-p f 6))
+            (not (fx= (w-rd16 f 12) 2048)))
+      -1
+      (let* ((ip (ffi-ptr-add f 14))
+             (udp (ffi-ptr-add ip 20))
+             (tot (w-rd16 ip 2))
+             (ulen (w-rd16 udp 4)))
+        (if (or (not (fx= (ffi-read-u8 ip 0) 69))
+                (not (fx= (fx+ tot 14) n))
+                (not (fx= (w-rd16 ip 6) 16384))
+                (not (fx= (ffi-read-u8 ip 8) 64))
+                (not (fx= (ffi-read-u8 ip 9) 17))
+                (not (fx= (w-fold (w-sum ip 20 0)) 65535))
+                (not (match-ip4-p ip 12 15))
+                (not (match-ip4-p ip 16 2))
+                (not (fx= (w-rd16 udp 0) sport))
+                (not (fx= (w-rd16 udp 2) dport))
+                (not (fx= ulen (fx- tot 20)))
+                (fx< ulen 8))
+          -1
+          (let* ((c (w-rd16 udp 6))
+                 (s (fx+ (w-sum (ffi-ptr-add ip 12) 8 0) (fx+ 17 ulen))))
+            (if (or (fx= c 0) (not (fx= (w-fold (w-sum udp ulen s)) 65535)))
+              -1
+              (fx- ulen 8)))))))
+
+  ;; Format one hex nibble (0..15) as lowercase ASCII byte.
+  (def- hex-ch ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Format unsigned 64-bit int as "0x" + 16 lowercase zero-padded hex digits (matching %#018llx).
+  (def- fmt-hex16-loop ((u int) (shift i64) (sb !strbuf)) -> str
+    (if (fx< shift 0)
+      (strbuf-to-str sb)
+      (let ((nib (as-fx (u64-and (u64-shr u shift) 15))))
+        (fmt-hex16-loop u (fx- shift 4) (strbuf-push-byte! sb (hex-ch nib))))))
+
+  ;; Format unsigned 64-bit int as "0x" + 16 lowercase zero-padded hex digits.
+  (def fmt-hex16 ((v int)) -> str
+    (fmt-hex16-loop (u64 v) 60 (strbuf-push-str! (strbuf-new 18) "0x"))))

@@ -47,7 +47,9 @@
 #include <inttypes.h>
 #include <linux/kvm.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,6 +58,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -1140,11 +1143,414 @@ static int vm_boot_bench_one(const char *kernel_path, const char *disk_path, int
     return rc;
 }
 
-#include "kvm_boot_bench.h"
-#include "kvm_boot_user_bench.h"
+/* ---- Razor-thin C-ABI boundary shims called from Pure-Alien kvm_boot_{main,bench}.aln ---- */
+#define BENCH_RUNS 31u
+#define BENCH_WARMUP 1u
+#define BENCH_CPU_A 12
+#define BENCH_CPU_B 13
+#define BENCH_READY_STR "ready\n"
+#define BENCH_READY_LEN 6u
+#define USER_BENCH_ARMS 2u
+#define HOST_USER_BENCH_EXCHANGES (3u + USER_BENCH_ARMS * (BENCH_WARMUP + BENCH_RUNS))
+#define HOST_USER_BENCH_CPUS 4u
+#define USER_BENCH_SYS_REPLY "elf-bench-sys ok\nos> "
+#define USER_BENCH_MOVE_REPLY "elf-bench-move ok\nos> "
+#define USER_BENCH_HALT_REPLY "halt\n"
 
-/* ---- Script file loader & interactive TTY guard ---- */
-/* O_NONBLOCK lets a FIFO reach the regular-file check instead of blocking open() until a writer appears. */
+static char *g_kvm_dev_owned = NULL;
+static WarmVm g_warm_pool[WARM_NMODES];
+
+int kb_init_signals(void) {
+    struct sigaction sa_usr;
+    memset(&sa_usr, 0, sizeof sa_usr);
+    sa_usr.sa_handler = on_stop_signal;
+    if (sigaction(SIGUSR1, &sa_usr, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigaction SIGUSR1: %s\n", strerror(errno));
+        return -1;
+    }
+    sigset_t usr_mask;
+    sigemptyset(&usr_mask);
+    sigaddset(&usr_mask, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &usr_mask, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigprocmask SIGUSR1: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+int kb_test_warm_faults_enabled(void) {
+#ifdef ALIENOS_TEST_WARM_FAULTS
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void kb_set_kvm_dev(const char *path) {
+    char *dup = strdup(path);
+    if (!dup) {
+        fprintf(stderr, "kvm_boot: out of memory\n");
+        exit(1);
+    }
+    free(g_kvm_dev_owned);
+    g_kvm_dev_owned = dup;
+    g_kvm_dev = g_kvm_dev_owned;
+}
+
+uint64_t kb_guest_ram_size(void) { return GUEST_RAM_SIZE; }
+
+void kb_set_warm_fault(int fault_id) {
+#ifdef ALIENOS_TEST_WARM_FAULTS
+    warm_fault = (WarmFault)fault_id;
+#else
+    (void)fault_id;
+#endif
+}
+
+int kb_same_inode(const char *a, const char *b) {
+    struct stat sa, sb;
+    return strcmp(a, b) == 0 ||
+           (stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+}
+
+int kb_is_exec_reg_file(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+const char *kb_find_unshare_bin(void) {
+    static const char *const cands[] = {"/usr/bin/unshare", "/bin/unshare", "/usr/local/bin/unshare"};
+    for (size_t i = 0; i < sizeof cands / sizeof cands[0]; ++i)
+        if (access(cands[i], X_OK) == 0) return cands[i];
+    return NULL;
+}
+
+int kb_bench_pin_cpus(int *out_cpus, int *out_fb, char *err_buf, uint64_t err_sz) {
+    if (err_sz > 0) err_buf[0] = '\0';
+    cpu_set_t cur, want;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof cur, &cur) != 0) {
+        snprintf(err_buf, (size_t)err_sz, "sched_getaffinity failed");
+        return -1;
+    }
+    int fb = !CPU_ISSET(BENCH_CPU_A, &cur) || !CPU_ISSET(BENCH_CPU_B, &cur);
+    out_cpus[0] = out_cpus[1] = -1;
+    if (!fb) {
+        out_cpus[0] = BENCH_CPU_A;
+        out_cpus[1] = BENCH_CPU_B;
+    } else {
+        for (int c = 0, n = 0; c < CPU_SETSIZE && n < 2; ++c)
+            if (CPU_ISSET(c, &cur)) out_cpus[n++] = c;
+        if (out_cpus[1] < 0) {
+            snprintf(err_buf, (size_t)err_sz, "fewer than 2 CPUs in the allowed affinity mask");
+            return -1;
+        }
+    }
+    *out_fb = fb;
+    CPU_ZERO(&want);
+    CPU_SET(out_cpus[0], &want);
+    CPU_SET(out_cpus[1], &want);
+    if (sched_setaffinity(0, sizeof want, &want) != 0) {
+        snprintf(err_buf, (size_t)err_sz, "sched_setaffinity(%d,%d) denied", out_cpus[0], out_cpus[1]);
+        return -1;
+    }
+    return 0;
+}
+
+int kb_user_bench_pin_cpus(int allow_fb, int *out_cpus, int *out_used_fb) {
+    cpu_set_t avail, req;
+    CPU_ZERO(&avail);
+    CPU_ZERO(&req);
+    *out_used_fb = 0;
+    if (sched_getaffinity(0, sizeof avail, &avail) != 0) {
+        fprintf(stderr, "[SKIP] bench-user: sched_getaffinity: %s\n", strerror(errno));
+        return EXIT_NO_KVM;
+    }
+    int all_pref = 1;
+    for (size_t i = 0; i < HOST_USER_BENCH_CPUS; ++i) {
+        out_cpus[i] = (int)i + 12;
+        CPU_SET(out_cpus[i], &req);
+        all_pref &= !!CPU_ISSET(out_cpus[i], &avail);
+    }
+    if (CPU_EQUAL(&avail, &req)) return 0;
+    if (!allow_fb) {
+        fputs("[SKIP] bench-user: exact inherited CPU affinity 12-15 required; use taskset -c 12-15\n", stderr);
+        return EXIT_NO_KVM;
+    }
+    if (!all_pref) {
+        CPU_ZERO(&req);
+        size_t n = 0;
+        for (int c = 0; c < CPU_SETSIZE && n < HOST_USER_BENCH_CPUS; ++c) {
+            if (!CPU_ISSET(c, &avail)) continue;
+            out_cpus[n++] = c;
+            CPU_SET(c, &req);
+        }
+        if (n != HOST_USER_BENCH_CPUS) {
+            fputs("[SKIP] bench-user-fallback: fewer than four allowed CPUs\n", stderr);
+            return EXIT_NO_KVM;
+        }
+        *out_used_fb = 1;
+    }
+    if (sched_setaffinity(0, sizeof req, &req) != 0 ||
+        sched_getaffinity(0, sizeof avail, &avail) != 0 || !CPU_EQUAL(&avail, &req)) {
+        fputs("[SKIP] bench-user-fallback: could not pin the selected CPU set\n", stderr);
+        return EXIT_NO_KVM;
+    }
+    return 0;
+}
+
+static int bench_write_proc(const char *path, const char *buf, size_t len, int allow_enoent) {
+    if (len == 0u) return errno = EINVAL, -1;
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return (allow_enoent && errno == ENOENT) ? 0 : -1;
+    ssize_t n;
+    do { n = write(fd, buf, len); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+static int bench_read_ready(int fd, uint64_t *out_t1) {
+    char buf[BENCH_READY_LEN];
+    size_t got = 0;
+    while (got < BENCH_READY_LEN) {
+        ssize_t n = read(fd, buf + got, BENCH_READY_LEN - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    *out_t1 = monotonic_ns();
+    if (memcmp(buf, BENCH_READY_STR, BENCH_READY_LEN) != 0) return -1;
+    struct pollfd pfd = {.fd = fd, .events = POLLIN | POLLHUP};
+    int prc;
+    do { prc = poll(&pfd, 1u, 5000); } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) return -1;
+    char extra;
+    ssize_t tail;
+    do { tail = read(fd, &extra, 1u); } while (tail < 0 && errno == EINTR);
+    return tail == 0 ? 0 : -1;
+}
+
+static int bench_wait_pid(pid_t pid, int *out_st) {
+    pid_t w;
+    do { w = waitpid(pid, out_st, 0); } while (w < 0 && errno == EINTR);
+    return w == pid ? 0 : -1;
+}
+
+static int bench_spawn_argv(const char *exe, char *const argv[], uint64_t *out_ns, int *out_code) {
+    char *const envp[] = {NULL};
+    *out_code = -1;
+    uint64_t t0 = monotonic_ns();
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    int fa_err = pfd[1] == STDOUT_FILENO ? (fcntl(pfd[1], F_SETFD, 0) != 0)
+                                         : (posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO) != 0);
+    pid_t pid = -1;
+    int sp = fa_err ? -1 : posix_spawn(&pid, exe, &fa, NULL, argv, envp);
+    close(pfd[1]);
+    if (sp != 0) { close(pfd[0]); posix_spawn_file_actions_destroy(&fa); return -1; }
+    uint64_t t1 = 0;
+    int rok = bench_read_ready(pfd[0], &t1);
+    close(pfd[0]);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rok != 0) (void)kill(pid, SIGKILL);
+    int st = 0;
+    if (bench_wait_pid(pid, &st) != 0) return -1;
+    if (WIFEXITED(st)) *out_code = WEXITSTATUS(st);
+    if (rok != 0 || *out_code != 0) return -1;
+    *out_ns = t1 - t0;
+    return 0;
+}
+
+int kb_bench_cold_one(const char *kern, const char *disk, int ro, uint64_t *out4) {
+    return vm_boot_bench_one(kern, disk, ro, &out4[0], &out4[1], &out4[2], &out4[3]);
+}
+
+int kb_bench_spawn(const char *base, uint64_t *out_ns) {
+    char *const argv[] = {(char *)(uintptr_t)base, NULL};
+    int code = -1;
+    return bench_spawn_argv(base, argv, out_ns, &code);
+}
+
+int kb_bench_unshare(const char *unshare_bin, const char *base, uint64_t *out_ns) {
+    char *const argv[] = {(char *)(uintptr_t)unshare_bin, "--user", "--map-root-user",
+                          "--mount", "--pid", "--fork", (char *)(uintptr_t)base, NULL};
+    int code = -1;
+    if (bench_spawn_argv(unshare_bin, argv, out_ns, &code) == 0) return 0;
+    return code == 1 ? 1 : -1;
+}
+
+int kb_bench_fork(const char *base, uint64_t *out_ns) {
+    char *const argv[] = {(char *)(uintptr_t)base, NULL}, *const envp[] = {NULL};
+    uint64_t t0 = monotonic_ns();
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        if ((pfd[1] == STDOUT_FILENO ? fcntl(STDOUT_FILENO, F_SETFD, 0) : dup2(pfd[1], STDOUT_FILENO)) < 0) _exit(126);
+        execve(base, argv, envp);
+        _exit(127);
+    }
+    close(pfd[1]);
+    uint64_t t1 = 0;
+    int rok = bench_read_ready(pfd[0], &t1);
+    close(pfd[0]);
+    if (rok != 0) (void)kill(pid, SIGKILL);
+    int st = 0;
+    if (bench_wait_pid(pid, &st) != 0 || rok != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    *out_ns = t1 - t0;
+    return 0;
+}
+
+int kb_bench_clone_ns(const char *base, uint64_t *out_ns) {
+    char umap[64], gmap[64];
+    int un = snprintf(umap, sizeof umap, "0 %u 1\n", (unsigned)geteuid());
+    int gn = snprintf(gmap, sizeof gmap, "0 %u 1\n", (unsigned)getegid());
+    size_t ulen = (un > 0 && (size_t)un < sizeof umap) ? (size_t)un : 0u;
+    size_t glen = (gn > 0 && (size_t)gn < sizeof gmap) ? (size_t)gn : 0u;
+    char *const argv[] = {(char *)(uintptr_t)base, NULL}, *const envp[] = {NULL};
+    unsigned long flags = (unsigned long)(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | SIGCHLD);
+    uint64_t t0 = monotonic_ns();
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+    long raw = syscall(SYS_clone, flags, (void *)0, (void *)0, (void *)0, 0UL);
+    if (raw < 0) {
+        int e = errno;
+        close(pfd[0]); close(pfd[1]);
+        return (e == EPERM || e == EACCES || e == EINVAL || e == ENOSYS || e == EUSERS) ? 1 : -1;
+    }
+    if (raw == 0) {
+        if (bench_write_proc("/proc/self/setgroups", "deny", 4u, 1) != 0 ||
+            bench_write_proc("/proc/self/uid_map", umap, ulen, 0) != 0 ||
+            bench_write_proc("/proc/self/gid_map", gmap, glen, 0) != 0) _exit(125);
+        if ((pfd[1] == STDOUT_FILENO ? fcntl(STDOUT_FILENO, F_SETFD, 0) : dup2(pfd[1], STDOUT_FILENO)) < 0) _exit(126);
+        execve(base, argv, envp);
+        _exit(127);
+    }
+    close(pfd[1]);
+    uint64_t t1 = 0;
+    int rok = bench_read_ready(pfd[0], &t1);
+    close(pfd[0]);
+    if (rok != 0) (void)kill((pid_t)raw, SIGKILL);
+    int st = 0;
+    if (bench_wait_pid((pid_t)raw, &st) != 0) return -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 125) return 1;
+    if (rok != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    *out_ns = t1 - t0;
+    return 0;
+}
+
+int kb_warm_init_all(const char *kern, const char *disk, int allow_tsc_direct, uint64_t *out_meta) {
+    static const VmQuirks none;
+    Vm probe;
+    ElfImage elf = {0};
+    WarmMsrs plan;
+    int rc = vm_create(&probe, kern, disk, COM1_MODE_BENCH, NULL, 0u, &none, &elf, 1);
+    if (rc == 0) {
+        rc = warm_msr_discover(&probe, &plan) == 0 ? 0 : 1;
+        vm_destroy(&probe);
+    }
+    elf64_image_destroy(&elf);
+    if (rc != 0) return rc;
+    for (int i = 0; i < WARM_NMODES; ++i) {
+        rc = vm_warm_init(&g_warm_pool[i], kern, disk, (WarmMode)i, &plan, allow_tsc_direct);
+        if (rc != 0) {
+            while (i > 0) vm_warm_destroy(&g_warm_pool[--i]);
+            return rc;
+        }
+    }
+    for (int i = 0; i < WARM_NMODES; ++i) {
+        WarmSample ignored;
+        if (vm_warm_round(&g_warm_pool[i], &ignored) != 0) {
+            fprintf(stderr, "kvm_boot: warmup failed at checkpoint %d\n", i);
+            for (int k = 0; k < WARM_NMODES; ++k) vm_warm_destroy(&g_warm_pool[k]);
+            return 1;
+        }
+    }
+    out_meta[0] = g_warm_pool[WARM_PVH].vm.disk_size;
+    out_meta[1] = plan.nmsrs;
+    return 0;
+}
+
+int kb_warm_round(int idx, uint64_t *out3) {
+    WarmSample s;
+    if (idx < 0 || idx >= WARM_NMODES || vm_warm_round(&g_warm_pool[idx], &s) != 0) return -1;
+    out3[0] = s.banner_ns;
+    out3[1] = s.ps_ns;
+    out3[2] = s.reset_ns;
+    return 0;
+}
+
+void kb_warm_finish_all(uint64_t *out2) {
+    uint64_t rounds = 0, pages = 0;
+    for (int i = 0; i < WARM_NMODES; ++i) {
+        rounds += g_warm_pool[i].verified_rounds;
+        if (g_warm_pool[i].restored_pages_max > pages) pages = g_warm_pool[i].restored_pages_max;
+        vm_warm_destroy(&g_warm_pool[i]);
+    }
+    out2[0] = rounds;
+    out2[1] = pages;
+}
+
+int kb_user_bench_run(const char *kern, const char *disk, uint64_t *sys_out, uint64_t *mov_out, uint64_t *dsk_out) {
+    static const BenchExchange work[USER_BENCH_ARMS] = {
+        {"elf-bench-sys", "elf-bench-sys\n", USER_BENCH_SYS_REPLY, sizeof USER_BENCH_SYS_REPLY - 1u, NULL},
+        {"elf-bench-move", "elf-bench-move\n", USER_BENCH_MOVE_REPLY, sizeof USER_BENCH_MOVE_REPLY - 1u, NULL},
+    };
+    BenchExchange steps[HOST_USER_BENCH_EXCHANGES];
+    size_t n = 0;
+    steps[n++] = (BenchExchange){"banner", NULL, BOOT_BANNER_STR, BOOT_BANNER_LEN, NULL};
+    for (size_t w = 0; w < BENCH_WARMUP; ++w)
+        for (size_t a = 0; a < USER_BENCH_ARMS; ++a) steps[n++] = work[a];
+    for (size_t r = 0; r < BENCH_RUNS; ++r) {
+        for (size_t j = 0; j < USER_BENCH_ARMS; ++j) {
+            size_t arm = (r + j) % USER_BENCH_ARMS;
+            steps[n] = work[arm];
+            steps[n++].sample_ns = arm == 0 ? &sys_out[r] : &mov_out[r];
+        }
+    }
+    steps[n++] = (BenchExchange){"halt", BOOT_HALT_CMD_STR, USER_BENCH_HALT_REPLY, sizeof USER_BENCH_HALT_REPLY - 1u, NULL};
+    steps[n] = (BenchExchange){"shutdown", NULL, "", 0u, NULL};
+    static const VmQuirks none;
+    Vm vm;
+    int rc = vm_create(&vm, kern, disk, COM1_MODE_BENCH, NULL, 0u, &none, NULL, 1);
+    if (rc != 0) return rc;
+    vm.com1.bench_exchange = steps;
+    rc = vm_run_loop(&vm);
+    *dsk_out = vm.disk_size;
+    vm_destroy(&vm);
+    return rc;
+}
+
+int kb_atomic_write_file(const char *path, const char *data, uint64_t dlen, const char *g1, const char *g2) {
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + sizeof ".tmp.XXXXXX");
+    if (!tmp) return -1;
+    snprintf(tmp, plen + sizeof ".tmp.XXXXXX", "%s.tmp.XXXXXX", path);
+    int fd = mkostemp(tmp, O_CLOEXEC), rc = -1;
+    if (fd < 0) {
+        fprintf(stderr, "kvm_boot: open temp json output '%s': %s\n", tmp, strerror(errno));
+    } else {
+        int werr = write_all_fd(fd, (const uint8_t *)data, (size_t)dlen);
+        if (close(fd) != 0 || werr != 0) {
+            fprintf(stderr, "kvm_boot: write json output '%s' failed\n", path);
+        } else if ((g1 && g1[0] && kb_same_inode(g1, path)) || (g2 && g2[0] && kb_same_inode(g2, path))) {
+            fprintf(stderr, "kvm_boot: benchmark input and JSON destination must be distinct\n");
+        } else {
+            rc = rename(tmp, path);
+            if (rc != 0) fprintf(stderr, "kvm_boot: rename json output '%s': %s\n", path, strerror(errno));
+        }
+        if (rc != 0) (void)unlink(tmp);
+    }
+    free(tmp);
+    return rc;
+}
+
+/* ---- Script file loader, watchdog & guest execution ---- */
 static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
@@ -1163,15 +1569,11 @@ static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len
         close(fd);
         return -1;
     }
-    uint8_t *buf = (sz > 0u) ? (uint8_t *)malloc(sz) : NULL;
-    if (sz > 0u && buf == NULL) {
-        close(fd);
-        return -1;
-    }
+    uint8_t *buf = sz > 0u ? (uint8_t *)malloc(sz) : NULL;
+    if (sz > 0u && !buf) { close(fd); return -1; }
     if (sz > 0u && pread_exact(fd, buf, sz, 0u) != 0) {
         fprintf(stderr, "kvm_boot: failed to read script '%s'\n", path);
-        free(buf);
-        close(fd);
+        free(buf); close(fd);
         return -1;
     }
     close(fd);
@@ -1180,41 +1582,6 @@ static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len
     return 0;
 }
 
-static void usage(const char *prog) {
-    fprintf(stderr,
-            "Usage:\n"
-            "  %s --kernel ELF --disk FILE\n"
-            "  %s --kernel ELF --disk FILE --script FILE\n"
-            "  %s --kernel ELF --disk FILE --bench-boot [--bench-warm] --baseline PATH --json PATH\n"
-            "  %s --kernel ELF --disk ALIENFS_IMG {--bench|--bench-warm} [--baseline PATH] --json PATH\n"
-            "  taskset -c 12-15 %s --kernel ELF --disk EXISTING_FILE --bench-user --json PATH\n"
-            "  %s --kernel ELF --disk EXISTING_FILE --bench-user-fallback --json PATH\n"
-            "Test-only quirks (interactive or --script only):\n"
-            "  --blk-slot N       place the block device in 512-byte slot N (0..7) at 0xfeb00000\n"
-            "  --blk-legacy-used  omit the status byte from used.len\n"
-            "  --blk-stall        never complete requests; require a guest reset before shutdown\n"
-            "  --no-start-info    enter the PVH entry point with EBX=0\n"
-            "  --nosmap           mask CPUID.7.0:EBX.SMAP from the vCPU\n"
-            "  --noumip           mask CPUID.7.0:ECX.UMIP from the vCPU\n"
-            "Options:\n"
-            "  --timeout SEC      stop a --script guest that has not shut down after SEC (1..3600, default 120)\n"
-            "  --kvm-dev PATH     KVM device to open (default /dev/kvm)\n",
-            prog, prog, prog, prog, prog, prog);
-}
-
-/* Strict decimal in [lo, hi]: digits only, no sign, whitespace or leading zero; -1 when invalid. */
-static long parse_bounded_decimal(const char *s, long lo, long hi) {
-    long v = 0;
-    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1] != '\0')) return -1;
-    for (const char *p = s; *p; ++p) {
-        if (*p < '0' || *p > '9' || v > (hi - (*p - '0')) / 10) return -1;
-        v = v * 10 + (*p - '0');
-    }
-    return v < lo ? -1 : v;
-}
-
-/* SIGALRM watchdog for --script runs: leave SIGALRM unblocked (non-SA_RESTART) so blocking host
- * syscalls break with EINTR too; on_stop_signal also sets immediate_exit = 1 to close the pre-KVM_RUN race. */
 static int arm_script_watchdog(unsigned seconds) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1228,173 +1595,15 @@ static int arm_script_watchdog(unsigned seconds) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    struct sigaction sa_usr;
-    memset(&sa_usr, 0, sizeof sa_usr);
-    sa_usr.sa_handler = on_stop_signal;
-    if (sigaction(SIGUSR1, &sa_usr, NULL) != 0) {
-        fprintf(stderr, "kvm_boot: sigaction SIGUSR1: %s\n", strerror(errno));
-        return 1;
-    }
-    sigset_t usr_mask;
-    sigemptyset(&usr_mask);
-    sigaddset(&usr_mask, SIGUSR1);
-    if (sigprocmask(SIG_BLOCK, &usr_mask, NULL) != 0) {
-        fprintf(stderr, "kvm_boot: sigprocmask SIGUSR1: %s\n", strerror(errno));
-        return 1;
-    }
-    const char *kernel_path = NULL;
-    const char *disk_path = NULL;
-    const char *script_path = NULL;
-    const char *baseline_path = NULL;
-    const char *json_path = NULL;
-    int bench_boot = 0;
-    int bench_warm = 0;
-    int bench_user = 0;
-    int quirky = 0, blk_slot_seen = 0, kvm_dev_seen = 0;
-    long script_timeout = -1;
-    VmQuirks quirks;
-    memset(&quirks, 0, sizeof quirks);
-
-    for (int i = 1; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (strcmp(arg, "--kernel") == 0) {
-            if (kernel_path != NULL || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            kernel_path = argv[++i];
-        } else if (strcmp(arg, "--disk") == 0) {
-            if (disk_path != NULL || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            disk_path = argv[++i];
-        } else if (strcmp(arg, "--script") == 0) {
-            if (script_path != NULL || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            script_path = argv[++i];
-        } else if (strcmp(arg, "--bench") == 0) {
-            if (bench_boot || bench_warm) {
-                usage(argv[0]);
-                return 2;
-            }
-            bench_boot = bench_warm = 1;
-        } else if (strcmp(arg, "--bench-boot") == 0) {
-            if (bench_boot) {
-                usage(argv[0]);
-                return 2;
-            }
-            bench_boot = 1;
-        } else if (strcmp(arg, "--bench-warm") == 0) {
-            if (bench_warm) {
-                usage(argv[0]);
-                return 2;
-            }
-            bench_warm = 1;
-#ifdef ALIENOS_TEST_WARM_FAULTS
-        } else if (strncmp(arg, "--warm-inject-fault=", sizeof "--warm-inject-fault=" - 1u) == 0) {
-            const char *kind = arg + sizeof "--warm-inject-fault=" - 1u;
-            static const char *const names[] = {NULL, "slot1", "slot2", "host-bitmap", "dr0", "tsc", "xsave"};
-            WarmFault selected = FAULT_NONE;
-            for (size_t j = 1; j < sizeof names / sizeof names[0]; ++j)
-                if (strcmp(kind, names[j]) == 0) selected = (WarmFault)j;
-            if (warm_fault != FAULT_NONE || selected == FAULT_NONE) {
-                fprintf(stderr, "kvm_boot: unknown or repeated warm test fault\n");
-                return 2;
-            }
-            warm_fault = selected;
-        } else if (strcmp(arg, "--test-stall-after-fs-replay") == 0) {
-            quirks.blk_stall = 8 + 1; /* Permit 8 batched 8 KiB replay reads, then stall the first append. */
-            quirky = 1;
-#endif
-        } else if (strcmp(arg, "--bench-user") == 0 || strcmp(arg, "--bench-user-fallback") == 0) {
-            if (bench_user) {
-                usage(argv[0]);
-                return 2;
-            }
-            bench_user = strcmp(arg, "--bench-user-fallback") == 0 ? 2 : 1;
-        } else if (strcmp(arg, "--baseline") == 0) {
-            if (baseline_path != NULL || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            baseline_path = argv[++i];
-        } else if (strcmp(arg, "--json") == 0) {
-            if (json_path != NULL || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            json_path = argv[++i];
-        } else if (strcmp(arg, "--blk-slot") == 0) {
-            if (blk_slot_seen || i + 1 >= argc || argv[i + 1][0] < '0' ||
-                argv[i + 1][0] > '7' || argv[i + 1][1] != '\0') {
-                usage(argv[0]);
-                return 2;
-            }
-            blk_slot_seen = 1;
-            quirks.blk_slot = (unsigned)(argv[++i][0] - '0');
-            quirky = 1;
-        } else if (strcmp(arg, "--blk-legacy-used") == 0) {
-            if (quirks.legacy_used_len) { usage(argv[0]); return 2; }
-            quirks.legacy_used_len = quirky = 1;
-        } else if (strcmp(arg, "--blk-stall") == 0) {
-            if (quirks.blk_stall) { usage(argv[0]); return 2; }
-            quirks.blk_stall = quirky = 1;
-        } else if (strcmp(arg, "--no-start-info") == 0) {
-            if (quirks.no_start_info) { usage(argv[0]); return 2; }
-            quirks.no_start_info = quirky = 1;
-        } else if (strcmp(arg, "--nosmap") == 0) {
-            if (quirks.mask_smap) { usage(argv[0]); return 2; }
-            quirks.mask_smap = quirky = 1;
-        } else if (strcmp(arg, "--noumip") == 0) {
-            if (quirks.mask_umip) { usage(argv[0]); return 2; }
-            quirks.mask_umip = quirky = 1;
-        } else if (strcmp(arg, "--timeout") == 0) {
-            if (script_timeout >= 0 || i + 1 >= argc ||
-                (script_timeout = parse_bounded_decimal(argv[i + 1], 1, SCRIPT_TIMEOUT_MAX)) < 0) {
-                usage(argv[0]);
-                return 2;
-            }
-            ++i;
-        } else if (strcmp(arg, "--kvm-dev") == 0) {
-            if (kvm_dev_seen || i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
-                usage(argv[0]);
-                return 2;
-            }
-            kvm_dev_seen = 1;
-            g_kvm_dev = argv[++i];
-        } else {
-            usage(argv[0]);
-            return 2;
-        }
-    }
-
-    int any_bench = bench_boot || bench_warm || bench_user;
-    if (kernel_path == NULL || disk_path == NULL ||
-#ifdef ALIENOS_TEST_WARM_FAULTS
-        (warm_fault != FAULT_NONE && !bench_warm) ||
-#endif
-        (any_bench && (json_path == NULL || script_path != NULL || quirky)) ||
-        (!any_bench && (baseline_path != NULL || json_path != NULL)) ||
-        (bench_boot && !bench_warm && baseline_path == NULL) ||
-        (bench_user && (bench_boot || bench_warm || baseline_path != NULL)) ||
-        (script_timeout >= 0 && script_path == NULL)) {
-        usage(argv[0]);
-        return 2;
-    }
-    if (bench_user) return run_user_bench(kernel_path, disk_path, json_path, bench_user == 2);
-
-    if (any_bench) {
-        return run_bench_suite(kernel_path, disk_path, baseline_path, json_path, bench_boot, bench_warm);
-    }
-
+int kb_run_guest(const char *kernel_path, const char *disk_path, const char *script_path, int has_script,
+                 int blk_slot, int legacy_used, int blk_stall, int no_start_info,
+                 int mask_smap, int mask_umip, int timeout_sec) {
+    VmQuirks quirks = {(unsigned)blk_slot, legacy_used, blk_stall, no_start_info, mask_smap, mask_umip};
     uint8_t *script_buf = NULL;
     size_t script_len = 0;
     Com1Mode mode = COM1_MODE_INTERACTIVE;
-    if (script_path != NULL) {
+    long script_timeout = timeout_sec;
+    if (has_script) {
         if (read_entire_file(script_path, &script_buf, &script_len) != 0) return 1;
         mode = COM1_MODE_SCRIPT;
         if (script_timeout < 0) script_timeout = SCRIPT_TIMEOUT_DEFAULT;
@@ -1404,7 +1613,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-
     int tty_saved = 0;
     struct termios orig_tio;
     if (mode == COM1_MODE_INTERACTIVE && isatty(STDIN_FILENO)) {
@@ -1425,7 +1633,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-
     Vm vm;
     int rc = vm_create(&vm, kernel_path, disk_path, mode, script_buf, script_len, &quirks, NULL, 0);
     if (rc == 0) {
@@ -1437,7 +1644,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kvm_boot: watchdog: guest did not shut down within %ld s\n", script_timeout);
         rc = 1;
     }
-
     if (tty_saved) (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
     free(script_buf);
     return rc;

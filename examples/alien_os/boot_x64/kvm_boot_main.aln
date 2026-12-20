@@ -1,0 +1,54 @@
+;;; Pure-Alien entry point for kvm_boot: initializes signal mask, parses strict CLI options,
+;;; and dispatches to the Pure-Alien benchmark suite or thin KVM guest runner shim.
+
+(import kvm_boot_cli :as cli)
+(import kvm_boot_bench :as bench)
+
+(extern-c c-init-signals "kb_init_signals" () -> i32)
+(extern-c c-faults-enabled "kb_test_warm_faults_enabled" () -> i32)
+(extern-c c-set-kvm-dev "kb_set_kvm_dev" ((p c-str)) -> void)
+(extern-c c-set-warm-fault "kb_set_warm_fault" ((fid i32)) -> void)
+(extern-c c-run-guest "kb_run_guest"
+  ((kern c-str) (disk c-str) (script c-str) (has-script i32)
+   (blk-slot i32) (legacy-used i32) (blk-stall i32)
+   (no-start-info i32) (mask-smap i32) (mask-umip i32)
+   (timeout-sec i32)) -> i32)
+
+;; Main entry point for kvm_boot.
+(def main () -> i64 (!io !fs-ro !try !ffi)
+  (if (not (fx= (c-init-signals) 0))
+    1
+    (let* ((argv (sys-argv))
+           (prog (if (pairp argv) (car argv) "kvm_boot"))
+           (args (if (pairp argv) (cdr argv) nil))
+           (faults-on (not (fx= (c-faults-enabled) 0)))
+           (cfg (cli/parse-boot-args args faults-on)))
+      (if (not (cli/BootCfg-ok cfg))
+        (progn
+          (if (fx> (len (cli/BootCfg-err-msg cfg)) 0)
+            (print-err (cli/BootCfg-err-msg cfg))
+            (cli/print-usage prog))
+          (cli/BootCfg-err-code cfg))
+        (progn
+          (c-set-kvm-dev (cli/BootCfg-kvm-dev cfg))
+          (if faults-on (c-set-warm-fault (cli/BootCfg-warm-fault cfg)) nil)
+          (cond
+            ((not (fx= (cli/BootCfg-bench-user cfg) 0))
+             (bench/run-user-bench (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
+               (cli/BootCfg-json cfg) (fx= (cli/BootCfg-bench-user cfg) 2)))
+            ((or (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg))
+             (bench/run-bench-suite (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
+               (cli/BootCfg-baseline cfg) (cli/BootCfg-json cfg)
+               (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg)))
+            (t
+             (let ((has-scr (if (fx> (len (cli/BootCfg-script cfg)) 0) 1 0)))
+               (c-run-guest
+                 (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
+                 (cli/BootCfg-script cfg) has-scr
+                 (cli/BootCfg-blk-slot cfg)
+                 (if (cli/BootCfg-legacy-used cfg) 1 0)
+                 (cli/BootCfg-blk-stall cfg)
+                 (if (cli/BootCfg-no-start-info cfg) 1 0)
+                 (if (cli/BootCfg-mask-smap cfg) 1 0)
+                 (if (cli/BootCfg-mask-umip cfg) 1 0)
+                 (cli/BootCfg-timeout cfg))))))))))
