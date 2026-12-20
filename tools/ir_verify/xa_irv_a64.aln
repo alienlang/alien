@@ -1698,25 +1698,16 @@
       ((fx= w30 0) sa-raw)
       ((or (eq op 'bl) (eq op 'blr))
        (let* ((keep (fxxor w30 1073741823))
-              (is-ind (or (eq op 'blr) (equal (xav-i1 ins) "rt_call_clo")
-                          (equal (xav-i1 ins) "rt_b_funcall") (equal (xav-i1 ins) "rt_b_apply")))
-              (ind-hi (and is-ind (fx= (fxand csa 2199023255552) 0)))
+              (is-ind (or (eq op 'blr) (equal (xav-i1 ins) "rt_call_clo") (equal (xav-i1 ins) "rt_b_funcall")
+                          (equal (xav-i1 ins) "rt_b_apply") (equal (xav-i1 ins) "rt_tail_guard")
+                          (xav-a64-sa-hof-rt-p (xav-i1 ins))))
               (g8 (fxand csa 255))
-              (x0-hi (not (fx= (fxand csa 8796093022208) 0)))
-              (x1-hi (not (fx= (fxand csa 4398046511104) 0)))
-              (hi-m (fxor (if x0-hi 1 0) (if x1-hi 2 0)))
-              (lo
-                (fxor (fxand sa-raw keep)
-                  (cond
-                    (ind-hi 0)
-                    (is-ind g8)
-                    (t (fxand g8 (fxxor hi-m 255))))))
-              (hi
-                (fxor (fxand (fxshr sa-raw 30) keep)
-                  (cond
-                    (ind-hi g8)
-                    (is-ind 0)
-                    (t hi-m)))))
+              (hi-m (if is-ind
+                      (if (and (not (fx= (fxand g8 1) 0)) (fx= (fxand csa 2199023255552) 0)) 1 0)
+                      (fxor (if (not (fx= (fxand csa 8796093022208) 0)) 1 0)
+                            (if (not (fx= (fxand csa 4398046511104) 0)) 2 0))))
+              (lo (fxor (fxand sa-raw keep) (fxand g8 (fxxor hi-m 255))))
+              (hi (fxor (fxand (fxshr sa-raw 30) keep) hi-m)))
          (fxor lo (fxshl hi 30))))
       ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add))
        (let* ((keep (fxxor w30 1073741823))
@@ -2062,51 +2053,9 @@
                                         (if (and (fx>= (at st 21) 0) (fx= (fxand wmask 512) 0) (not (eq op 'stp-pre)))
                                           (values f1 (at st 21))
                                           (xav-a64-step-x9-save ins st wmask nsp f1))
-                                        (let* ((f2b (if is-call
-                                                      (fxor (fxand f2 (fxxor 33554432 67108863))
-                                                        (if (not (fx= (fxand csa 2199023255552) 0)) 33554432 0))
-                                                      f2))
-                                               (nconsts
-                                                 (let* ((nc1 (if (and (not nonst-gpr) (or (has nconsts1 4000) (has nconsts1 7000)))
-                                                               (xav-a64-consts-slot-inval nconsts1 ins st) nconsts1))
-                                                        (nc2 (case op
-                                                               ((bl csel cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
-                                                                (xav-a64-step-consts-extra op ins st ctx csa nc1 idx))
-                                                               (else nc1))))
-                                                   (xav-a64-step-otel-consts ins st nc2 wmask is-call)))
-                                               (sa-zero (and (fx= (at st 25) 0) (fx= csa 0) (fx= (at st 28) 0)))
-                                               (lw (if (and sa-zero (not pure-alu) (not (eq op 'mov-rr)) (not (eq op 'add-i)))
-                                                     (xav-a64-load-width op) 0))
-                                               (nsa (cond
-                                                      ((fx= w30 0) (at st 25))
-                                                      ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add))) 0)
-                                                      (t (xav-a64-step-sa ins st wmask csa
-                                                           (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
-                                                                (xav-a64-ro-load-ok-p ins (get-or (at st 13) (xav-i2 ins) 0) (at st 6) (at st 7)))))))
-                                               (nfsa (if (and sa-zero (or (not (fx= w30 0)) (fx= lw 0)))
-                                                       0 (xav-a64-step-fsa ins st csa)))
-                                               (nst0 (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
-                                                       hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2b nx9s
-                                                       (if (fx= ncd 0) nelig (fxand nelig (fxxor ncd 2147483647))) neslots ntcf
-                                                       nsa (at st 26)
-                                                       (if (and (fx= (at st 27) 0) (not (eq op 'ldr-x)) (not (eq op 'ldur-x)))
-                                                         0 (xav-a64-step-ftop ins st wmask))
-                                                       nfsa
-                                                       (if (and (fx= (at st 29) 0) (not (eq op 'ldr-x)) (not (eq op 'ldur-x)))
-                                                         0 (xav-a64-step-fuel ins st wmask))
-                                                       (if (and (fx= (at st 30) 0) (not (eq op 'mov-rr)) (not (eq op 'ldur-x)))
-                                                         0 (xav-a64-step-env ins st wmask clofn-m))
-                                                       (at st 31) nus ncd)))
-                                          (values t
-                                            (if (and (fx= (at st 31) 0)
-                                                     (or (and nonst-gpr (or (fx= (map-len (at st 23)) 0)
-                                                                            (not (or (eq op 'ldr-x) (eq op 'ldur-x)))))
-                                                         (not (or is-call (eq op 'str-x) (eq op 'stur-x)
-                                                                  (eq op 'stp-off) (eq op 'stp-pre)
-                                                                  (and (or (eq op 'ldr-x) (eq op 'ldur-x)) (fx> (map-len (at st 23)) 0))))))
-                                              nst0
-                                              (xav-a64-step-post ins st nst0 (at ctx 7)))
-                                            ""))))))))))))))))))))
+                                        (xav-a64-step-inst-fin op ins st wmask w30 is-call nonst-gpr pure-alu csa idx ctx
+                                          nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre hp-cand nhp-rem clo-m clofn-m
+                                          nconsts1 ntc nstk nunk nctop nccand ncrec f2 nx9s nelig neslots ntcf nus ncd)))))))))))))))))))
 
 ;;; ---- A5: CFG Construction, Edge Refinements, Jump-Table Validation & Worklist Solver ----
 
@@ -2806,7 +2755,8 @@
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
                         (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
-                             (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))))
+                             (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
+                             (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)))
                       (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
                         (values ok1 msg1 n)))))))))))))
 
