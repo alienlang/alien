@@ -1,0 +1,23 @@
+;;; lib/ml/ae_ptx_all.aln -- Combined Pure-Alien PTX 7.0 sm_80 emitter for all 32 AlienEmbed kernels (--caps none).
+
+(module ml.ae_ptx_all
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.ae_ptx_common :as ac)
+  (import ml.ae_ptx_flash :as af)
+  (import ml.ae_ptx_norms :as an)
+  (import ml.ae_ptx_ops :as ao)
+  (import ml.ae_ptx_pool :as ap)
+  (import ml.ae_ptx_vit :as av)
+  (export embed-all-ptx)
+
+  ;; Emits complete PTX 7.0 sm_80 text for all 32 AlienEmbed GPU kernels.
+  (def embed-all-ptx () -> str
+    (string-join
+      (pu/cat-lines
+        (list (ac/ptx70-hdr)
+              (af/flash-kernels-lines)
+              (an/norms-kernels-lines)
+              (ao/ops-kernels-lines)
+              (ap/pool-kernels-lines)
+              (av/vit-kernels-lines)))
+      "\n")))

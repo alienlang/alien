@@ -1,0 +1,624 @@
+;;; ext/ml/embed/ae_engine.aln -- Pure-Alien C-ABI engine exports for libalien_embed_cuda.so.
+;;;
+;;; Retires ext/ml/embed/ae_engine.cu (1,542 LOC) + all 9 remaining .cu/.cuh files (5,520 CUDA LOC total).
+;;; Exports every symbol declared in alien_embed_cuda.h (paired with 14-line ae_lease_abi.c for the 5
+;;; 24-byte by-value AeSlotLease trampolines and shared ../hopper/h100_cu_driver.c -DALIEN_H100_DRV_ONLY).
+
+(import ae_cuda_ffi :as cu)
+(import ae_gemm :as gm)
+(import ae_safetensors :as st)
+(import ae_state :as as)
+(import ae_loader :as ld)
+(import ae_forward :as fw)
+(import ae_validate :as va)
+
+;; Runs body-fn while holding engine's retained CUDA primary context pushed, unconditionally popping on exit.
+;; Any cuCtxPopCurrent failure poisons the engine and surfaces AE_ERR_CUDA regardless of body-fn's status.
+(def- with-eng-ctx ((eng int) (err int) (body-fn (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+  (let ((ctx (ffi-read-u64 eng (as/ENG_CTX))))
+    (if (not (fx= (cu/cu-ctx-push ctx) 0))
+      (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "cuCtxPushCurrent failed") (cu/AE_ERR_CUDA))
+      (let* ((res (xa-try body-fn))
+             (pop-rc (cu/cu-ctx-pop)))
+        (cond
+          ((not (fx= pop-rc 0))
+           (progn
+             (cu/c-mu-lock (+ eng (as/ENG_MU)))
+             (ffi-write-i32 eng (as/ENG_POISON) 1)
+             (cu/c-mu-unlock (+ eng (as/ENG_MU)))
+             (cu/ae-set-err err (cu/AE_ERR_CUDA) "cuCtxPopCurrent failed; engine poisoned")
+             (cu/AE_ERR_CUDA)))
+          ((not (eq (at res 0) 'ok))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "internal runtime error") (cu/AE_ERR_INVALID_ARG)))
+          (t (at res 1)))))))
+
+;; Runs body-fn while holding eng->mu locked, unconditionally unlocking on any return or trapped error.
+(def- with-eng-lock ((eng int) (err int) (body-fn (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+  (cu/c-mu-lock (+ eng (as/ENG_MU)))
+  (let ((res (xa-try body-fn)))
+    (cu/c-mu-unlock (+ eng (as/ENG_MU)))
+    (if (eq (at res 0) 'ok) (at res 1)
+      (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "internal runtime error") (cu/AE_ERR_INVALID_ARG)))))
+
+;; --- Preset Config & Bucket Exports ---
+(export-c "ae_config_init_qwen3_embed_0_6b" exp-cfg-q06 ((c c-ptr)) -> void)
+(def exp-cfg-q06 ((c int)) -> i64 !ffi (as/ae-init-qwen3-06b c))
+
+(export-c "ae_config_init_qwen3_embed_4b" exp-cfg-q4b ((c c-ptr)) -> void)
+(def exp-cfg-q4b ((c int)) -> i64 !ffi (as/ae-init-qwen3-4b c))
+
+(export-c "ae_config_init_roberta_large" exp-cfg-rob ((c c-ptr)) -> void)
+(def exp-cfg-rob ((c int)) -> i64 !ffi (as/ae-init-roberta c))
+
+(export-c "ae_config_init_siglip2_so400m_384" exp-cfg-sig ((c c-ptr)) -> void)
+(def exp-cfg-sig ((c int)) -> i64 !ffi (as/ae-init-siglip2 c))
+
+(export-c "ae_config_init_qwen3_vl_8b" exp-cfg-vl ((c c-ptr)) -> void)
+(def exp-cfg-vl ((c int)) -> i64 !ffi (as/ae-init-qwen3-vl c))
+
+(export-c "ae_runtime_opts_default" exp-opts-def ((o c-ptr)) -> void)
+(def exp-opts-def ((o int)) -> i64 !ffi (as/ae-init-opts-default o))
+
+(export-c "ae_pick_lm_bucket" exp-pick-bucket ((n u32)) -> u32 :on-error 0)
+(def exp-pick-bucket ((n i64)) -> i64 (as/ae-pick-lm-bucket-impl n))
+
+;; --- Engine Lifecycle Exports ---
+(export-c "ae_engine_create" exp-eng-create ((cfg c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-eng-create ((cfg int) (opts int) (out int) (err int)) -> i64 (!ffi !try)
+  (if (or (= cfg 0) (= opts 0) (= out 0))
+    (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "null argument") (cu/AE_ERR_INVALID_ARG))
+    (let ((vc (va/ae-validate-config cfg opts err)))
+      (if (not (fx= vc (cu/AE_OK)))
+        vc
+        (let* ((dev-id (ffi-read-i32 opts 8))
+               (rr (cu/cu-prim-retain dev-id))
+               (rc0 (at rr 0))
+               (cu-dev (at rr 1))
+               (ctx (at rr 2)))
+          (if (or (not (fx= rc0 0)) (= ctx 0))
+            (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "cuDeviceGet/PrimaryCtxRetain failed") (cu/AE_ERR_CUDA))
+            (let ((eng (cu/c-calloc 1 (as/AE_ENG_BYTES))))
+              (if (= eng 0)
+                (progn (cu/cu-prim-release cu-dev) (cu/ae-set-err err (cu/AE_ERR_OOM) "OOM allocating AeEngine") (cu/AE_ERR_OOM))
+                (progn
+                  (ffi-write-i32 eng (as/ENG_CU_DEV) cu-dev)
+                  (ffi-write-u64 eng (as/ENG_CTX) ctx)
+                  (cu/c-memcpy (+ eng (as/ENG_CFG)) cfg (as/CFG_BYTES))
+                  (cu/c-memcpy (+ eng (as/ENG_OPTS)) opts (as/OPTS_BYTES))
+                  (cu/c-mu-init (+ eng (as/ENG_MU)) 0)
+                  (let ((irc (with-eng-ctx eng err
+                               (lambda ()
+                                 (let ((brc (gm/ae-blas-init (+ eng (as/ENG_BLAS)))))
+                                   (if (not (fx= brc (cu/AE_OK)))
+                                     (progn (cu/ae-set-err err brc "cuBLASLt init failed") brc)
+                                     (let ((s0 (cu/cu-stream-new)) (s1 (cu/cu-stream-new)) (s2 (cu/cu-stream-new)))
+                                       (ffi-write-u64 eng (as/ENG_SH2D) s0)
+                                       (ffi-write-u64 eng (as/ENG_SCMP) s1)
+                                       (ffi-write-u64 eng (as/ENG_SD2H) s2)
+                                       (if (or (= s0 0) (= s1 0) (= s2 0))
+                                         (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "cuStreamCreate failed") (cu/AE_ERR_CUDA))
+                                         (let* ((prof (ffi-read-i32 cfg 8))
+                                                (rrc (if (or (fx= prof (cu/AE_PROFILE_QWEN3_EMBED)) (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)))
+                                                       (as/ae-build-rope-tables eng) (cu/AE_OK))))
+                                           (if (not (fx= rrc (cu/AE_OK)))
+                                             (progn (cu/ae-set-err err rrc "RoPE table alloc failed") rrc)
+                                             (as/ae-alloc-arenas-and-slots eng err)))))))))))
+                    (if (not (fx= irc (cu/AE_OK)))
+                      (progn (va/ae-destroy-engine eng) irc)
+                      (progn (ffi-write-u64 out 0 eng) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK)))))))))))))
+
+(export-c "ae_engine_load_safetensors" exp-load-st ((eng c-ptr) (dir c-str) (err c-ptr)) -> i32 :on-error -1)
+(def exp-load-st ((eng int) (dir str) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (fx= (len dir) 0))
+    (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "null argument") (cu/AE_ERR_INVALID_ARG))
+    (with-eng-ctx eng
+      err
+      (lambda ()
+        (with-eng-lock eng
+          err
+          (lambda ()
+            (let ((prof (ffi-read-i32 (+ eng (as/ENG_CFG)) 8)))
+              (cond
+                ((not (fx= (ffi-read-i32 eng (as/ENG_LOADED)) 0))
+                 (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "weights already loaded") (cu/AE_ERR_INVALID_ARG)))
+                ((and (not (fx= prof (cu/AE_PROFILE_QWEN3_EMBED)))
+                      (not (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)))
+                      (not (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))))
+                 (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "unsupported profile for safetensors load") (cu/AE_ERR_INVALID_ARG)))
+                (t
+                 (let ((or-r (st/ae-st-open-dir (st/ae-st-archive-new) dir)))
+                   (if (not (fx= (at or-r 0) (cu/AE_OK)))
+                     (progn (st/ae-st-archive-close (at or-r 2)) (cu/ae-set-err err (at or-r 0) (at or-r 1)) (at or-r 0))
+                     (let* ((ar (at or-r 2))
+                            (res (xa-try
+                                   (lambda ()
+                                     (cond
+                                       ((fx= prof (cu/AE_PROFILE_QWEN3_EMBED))
+                                        (ld/ae-load-qwen3-lm-weights eng ar (st/ae-st-find-prefix ar "embed_tokens.weight" (list "model." ""))))
+                                       ((fx= prof (cu/AE_PROFILE_SIGLIP2_VIT))
+                                        (ld/ae-load-siglip2-weights eng ar))
+                                       (t (ld/ae-load-qwen3-vl-weights eng ar)))))))
+                       (st/ae-st-archive-close ar)
+                       (if (not (eq (at res 0) 'ok))
+                         (progn (as/ae-free-weights eng) (cu/ae-set-err err (cu/AE_ERR_CHECKPOINT_IO) "checkpoint upload error") (cu/AE_ERR_CHECKPOINT_IO))
+                         (let ((lr (at res 1)))
+                           (cond
+                             ((not (fx= (car lr) (cu/AE_OK)))
+                              (progn (as/ae-free-weights eng) (cu/ae-set-err err (car lr) (cdr lr)) (car lr)))
+                             ((not (fx= (cu/cu-default-stream-sync) 0))
+                              (progn (as/ae-free-weights eng) (cu/ae-set-err err (cu/AE_ERR_CUDA) "weight upload sync failed") (cu/AE_ERR_CUDA)))
+                             (t
+                              (progn
+                                (ffi-write-i32 eng (as/ENG_LOADED) 1) (ffi-write-i32 eng (as/ENG_SYNTH) 0)
+                                (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))))))))
+
+(export-c "ae_engine_load_synthetic_test_only" exp-load-synth ((eng c-ptr) (seed u64) (err c-ptr)) -> i32 :on-error -1)
+(def exp-load-synth ((eng int) (seed int) (err int)) -> i64 (!ffi !try)
+  (if (= eng 0)
+    (cu/AE_ERR_INVALID_ARG)
+    (with-eng-ctx eng
+      err
+      (lambda ()
+        (with-eng-lock eng
+          err
+          (lambda ()
+            (let ((c (+ eng (as/ENG_CFG))))
+              (cond
+                ((not (fx= (ffi-read-i32 eng (as/ENG_LOADED)) 0)) (cu/AE_ERR_INVALID_ARG))
+                ((or (not (fx= (ffi-read-i32 c 8) (cu/AE_PROFILE_QWEN3_EMBED)))
+                     (not (fx= (ffi-read-i32 c 16) (cu/AE_PREC_BF16))))
+                 (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "synthetic test loader supports qwen3_embed BF16 only") (cu/AE_ERR_INVALID_ARG)))
+                (t
+                 (let ((r (ld/ae-load-synth-qwen3 eng seed)))
+                   (cond
+                     ((not (fx= r (cu/AE_OK)))
+                      (progn (as/ae-free-weights eng) (cu/ae-set-err err r "OOM") r))
+                     ((not (fx= (cu/cu-default-stream-sync) 0))
+                      (progn (as/ae-free-weights eng) (cu/ae-set-err err (cu/AE_ERR_CUDA) "synthetic upload sync failed") (cu/AE_ERR_CUDA)))
+                     (t
+                      (progn (ffi-write-i32 eng (as/ENG_LOADED) 1) (ffi-write-i32 eng (as/ENG_SYNTH) 1)
+                             (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))))
+
+(export-c "ae_engine_warmup_graphs" exp-warmup ((eng c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-warmup ((eng int) (err int)) -> i64 (!ffi !try)
+  (if (= eng 0) (cu/AE_ERR_INVALID_ARG)
+    (with-eng-ctx eng err
+      (lambda ()
+        (with-eng-lock eng err
+          (lambda ()
+            (cond
+              ((fx= (ffi-read-i32 eng (as/ENG_LOADED)) 0)
+               (progn (cu/ae-set-err err (cu/AE_ERR_NOT_READY) "load weights before warmup") (cu/AE_ERR_NOT_READY)))
+              ((not (fx= (ffi-read-i32 eng (as/ENG_READY)) 0))
+               (progn (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK)))
+              (t
+               (let ((r (va/ae-warmup-all eng err)))
+                 (if (fx= r (cu/AE_OK))
+                   (progn (ffi-write-i32 eng (as/ENG_READY) 1) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))
+                   r))))))))))
+
+;; Finds first FREE slot and initializes lease + view.
+(def- find-free-slot ((eng int) (s i64) (out-l int) (out-v int) (err int)) -> i64 !ffi
+  (if (fx>= s (cu/AE_NUM_SLOTS))
+    (progn (cu/ae-set-err err (cu/AE_ERR_NO_FREE_SLOT) "all 3 slots busy") (cu/AE_ERR_NO_FREE_SLOT))
+    (let ((sl (as/ae-slot-ptr eng s)))
+      (if (not (fx= (ffi-read-i32 sl (as/SL_STATE)) (cu/AE_SLOT_FREE)))
+        (find-free-slot eng (fx+ s 1) out-l out-v err)
+        (let ((ng (+ (ffi-read-u64 sl (as/SL_GEN)) 1))
+              (o (+ eng (as/ENG_OPTS))) (c (+ eng (as/ENG_CFG))))
+          (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FILLING))
+          (ffi-write-u64 sl (as/SL_GEN) ng)
+          (ffi-write-i32 sl (as/SL_TOUCHED) 0) (ffi-write-i32 sl (as/SL_FENCES) 0)
+          (ffi-write-i32 out-l 0 24) (ffi-write-i32 out-l 4 (cu/AE_ABI_VERSION))
+          (ffi-write-i32 out-l 8 s) (ffi-write-i32 out-l 12 0) (ffi-write-u64 out-l 16 ng)
+          (ffi-write-i32 out-v 0 104) (ffi-write-i32 out-v 4 (cu/AE_ABI_VERSION))
+          (ffi-write-i32 out-v 8 (ffi-read-i32 o 16)) (ffi-write-i32 out-v 12 (ffi-read-i32 o 20))
+          (ffi-write-i32 out-v 16 (ffi-read-i32 o 24)) (ffi-write-i32 out-v 20 (ffi-read-i32 c 176))
+          (let* ((prof (ffi-read-i32 c 8))
+                 (has-vit (or (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)) (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)))))
+            (ffi-write-u64 out-v 24 (if has-vit (ffi-read-u64 o 40) 0))
+            (ffi-write-u64 out-v 32 (ffi-read-u64 sl (as/SL_HTOK))) (ffi-write-u64 out-v 40 (ffi-read-u64 sl (as/SL_HCU)))
+            (ffi-write-u64 out-v 48 (ffi-read-u64 sl (as/SL_HPOS))) (ffi-write-u64 out-v 56 (ffi-read-u64 sl (as/SL_HP3D)))
+            (ffi-write-u64 out-v 64 (ffi-read-u64 sl (as/SL_HOD))) (ffi-write-u64 out-v 72 (if has-vit (ffi-read-u64 sl (as/SL_HRGB)) 0))
+            (ffi-write-u64 out-v 80 (ffi-read-u64 sl (as/SL_HIMD))) (ffi-write-u64 out-v 88 (ffi-read-u64 sl (as/SL_HOUT)))
+            (ffi-write-u64 out-v 96 (ffi-read-u64 sl (as/SL_HST))))
+          (cu/ae-set-err err (cu/AE_OK) "")
+          (cu/AE_OK))))))
+
+(export-c "ae_engine_acquire_slot" exp-acquire ((eng c-ptr) (out-l c-ptr) (out-v c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-acquire ((eng int) (out-l int) (out-v int) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (= out-l 0) (= out-v 0))
+    (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "null arg") (cu/AE_ERR_INVALID_ARG))
+    (with-eng-lock eng err
+      (lambda ()
+        (cond
+          ((not (fx= (ffi-read-i32 eng (as/ENG_POISON)) 0))
+           (progn (cu/ae-set-err err (cu/AE_ERR_ENGINE_POISONED) "engine poisoned by fatal CUDA error") (cu/AE_ERR_ENGINE_POISONED)))
+          ((fx= (ffi-read-i32 eng (as/ENG_READY)) 0)
+           (progn (cu/ae-set-err err (cu/AE_ERR_NOT_READY) "engine not warmed up") (cu/AE_ERR_NOT_READY)))
+          (t (find-free-slot eng 0 out-l out-v err)))))))
+
+;; --- Flat internal slot operations (called both by ae_lease_abi.c trampolines and ae_ffi_*) ---
+(export-c "ae_engine_abort_slot_p" exp-abort-p ((eng c-ptr) (sid u32) (gen u64) (err c-ptr)) -> i32 :on-error -1)
+(def exp-abort-p ((eng int) (sid i64) (gen int) (err int)) -> i64 (!ffi !try)
+  (cond
+    ((= eng 0) (cu/AE_ERR_INVALID_ARG))
+    ((or (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE))
+    (t
+     (with-eng-lock eng
+       err
+       (lambda ()
+         (let* ((sl (as/ae-slot-ptr eng sid))
+                (st (ffi-read-i32 sl (as/SL_STATE)))
+                (poison (not (fx= (ffi-read-i32 eng (as/ENG_POISON)) 0)))
+                (can-abort (or (fx= st (cu/AE_SLOT_FILLING)) (and poison (fx= st (cu/AE_SLOT_SUBMITTED))))))
+           (cond
+             ((or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen)) (not can-abort))
+              (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "abort requires active FILLING lease") (cu/AE_ERR_INVALID_LEASE)))
+             ((fx= st (cu/AE_SLOT_SUBMITTED))
+              (let* ((ctx (ffi-read-u64 eng (as/ENG_CTX)))
+                     (push-rc (if (= ctx 0) -1 (cu/cu-ctx-push ctx))))
+                (if (not (fx= push-rc 0))
+                  (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "abort failed: cuCtxPushCurrent failed") (cu/AE_ERR_CUDA))
+                  (let* ((sync-rc (cu/cu-ev-sync (ffi-read-u64 sl (as/SL_EV_DD))))
+                         (pop-rc (cu/cu-ctx-pop)))
+                    (if (or (not (fx= sync-rc 0)) (not (fx= pop-rc 0)))
+                      (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "abort failed: slot completion unconfirmed") (cu/AE_ERR_CUDA))
+                      (progn
+                        (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FREE))
+                        (cu/ae-set-err err (cu/AE_OK) "")
+                        (cu/AE_OK)))))))
+             (t
+              (progn
+                (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FREE))
+                (cu/ae-set-err err (cu/AE_OK) "")
+                (cu/AE_OK))))))))))
+
+;; Executes Stage 1 (H2D) + Stage 2 (Compute) + Stage 3 (D2H) for a validated SigLIP2 batch (caller holds ENG_CTX).
+(def- submit-siglip2-stages ((eng int) (sid i64) (sl int) (B i64) (flg i64) (rgb-u int) (err int)) -> i64 !ffi
+  (let* ((c (+ eng (as/ENG_CFG))) (o (+ eng (as/ENG_OPTS)))
+         (ibi (as/ae-img-bucket-idx B))
+         (can-b (and (fx>= ibi 0) (fx<= (as/ae-img-bucket-at ibi) (ffi-read-i32 o 24))
+                     (fx<= (as/ae-img-bucket-at ibi) (ffi-read-i32 o 20))
+                     (fx<= (fx* (as/ae-img-bucket-at ibi) 729) (ffi-read-i32 o 28))))
+         (bb (if can-b (as/ae-img-bucket-at ibi) B))
+         (sh (ffi-read-u64 eng (as/ENG_SH2D))) (sc (ffi-read-u64 eng (as/ENG_SCMP))) (sd (ffi-read-u64 eng (as/ENG_SD2H)))
+         (e0 (ffi-read-u64 sl (as/SL_EV_HS))) (e1 (ffi-read-u64 sl (as/SL_EV_HD)))
+         (e2 (ffi-read-u64 sl (as/SL_EV_CD))) (e3 (ffi-read-u64 sl (as/SL_EV_DD)))
+         (om (ffi-read-i32 c 176)) (ms (ffi-read-i32 o 20)))
+    (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_SUBMITTED))
+    (ffi-write-i32 sl (as/SL_NSEQS) B) (ffi-write-i32 sl (as/SL_NTOKS) (fx* B 729))
+    (ffi-write-i32 sl (as/SL_BTOKS) (fx* bb 729))
+    (ffi-write-i32 sl (as/SL_TOUCHED) (cu/AE_STAGE_H2D)) (ffi-write-i32 sl (as/SL_FENCES) 0)
+    (let ((ce (let ((r0 (cu/cu-ev-rec e0 sh)))
+                (if (not (fx= r0 0)) r0
+                  (let ((r1 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DRGB)) (ffi-read-u64 sl (as/SL_HRGB)) rgb-u sh)))
+                    (if (not (fx= r1 0)) r1
+                      (let ((r2 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DCU)) (ffi-read-u64 sl (as/SL_HCU)) (fx* (fx+ ms 1) 4) sh)))
+                        (if (not (fx= r2 0)) r2
+                          (let ((r3 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DNS)) (ffi-read-u64 sl (as/SL_HNS)) 4 sh)))
+                            (if (not (fx= r3 0)) r3 (cu/cu-ev-rec e1 sh)))))))))))
+      (if (not (fx= ce 0))
+        (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "H2D failed") (cu/AE_ERR_CUDA))
+        (progn
+          (ffi-write-i32 sl (as/SL_FENCES) (cu/AE_STAGE_H2D))
+          (ffi-write-i32 sl (as/SL_TOUCHED) (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)))
+          (let* ((ge (if can-b (ffi-read-u64 sl (fx+ (as/SL_VITG) (fx* ibi 8))) 0))
+                 (ug (and can-b (fx= (fxand flg (cu/AE_BATCH_FORCE_EAGER)) 0) (not (= ge 0))))
+                 (_ (ffi-write-i32 sl (as/SL_UGRAPH) (if ug 1 0)))
+                 (ce2 (let ((r0 (cu/cu-stream-wait sc e1)))
+                        (if (not (fx= r0 0)) r0
+                          (let ((r1 (if ug (cu/cu-graph-launch ge sc) (fw/ae-launch-siglip2-forward eng sid bb sc))))
+                            (if (not (fx= r1 0)) r1 (cu/cu-ev-rec e2 sc)))))))
+            (if (not (fx= ce2 0))
+              (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "SigLIP2 compute failed") (cu/AE_ERR_CUDA))
+              (progn
+                (ffi-write-i32 sl (as/SL_FENCES) (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)))
+                (ffi-write-i32 sl (as/SL_TOUCHED) (fxor (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)) (cu/AE_STAGE_D2H)))
+                (let ((ce3 (let ((r0 (cu/cu-stream-wait sd e2)))
+                             (if (not (fx= r0 0)) r0
+                               (let ((r1 (cu/cu-dtoh-async (ffi-read-u64 sl (as/SL_HOUT)) (ffi-read-u64 sl (as/SL_DOUT)) (fx* (fx* B om) 4) sd)))
+                                 (if (not (fx= r1 0)) r1
+                                   (let ((r2 (cu/cu-dtoh-async (ffi-read-u64 sl (as/SL_HST)) (ffi-read-u64 sl (as/SL_DST)) B sd)))
+                                     (if (not (fx= r2 0)) r2 (cu/cu-ev-rec e3 sd)))))))))
+                  (if (not (fx= ce3 0))
+                    (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "D2H failed") (cu/AE_ERR_CUDA))
+                    (progn
+                      (ffi-write-i32 sl (as/SL_FENCES) (fxor (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)) (cu/AE_STAGE_D2H)))
+                      (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))
+
+;; Executes Stage 1 (H2D) + Stage 2 (Compute) + Stage 3 (D2H) for a validated LM/VL batch (caller holds ENG_CTX).
+(def- submit-lm-stages ((eng int) (sid i64) (sl int) (B i64) (tr i64) (tb i64) (bi i64) (fit-b bool)
+                        (nimgs i64) (nvis i64) (flg i64) (rgb-u int) (err int)) -> i64 !ffi
+  (let* ((c (+ eng (as/ENG_CFG))) (o (+ eng (as/ENG_OPTS)))
+         (prof (ffi-read-i32 c 8)) (om (ffi-read-i32 c 176)) (ms (ffi-read-i32 o 20))
+         (use-p3 (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)))
+         (sh (ffi-read-u64 eng (as/ENG_SH2D))) (sc (ffi-read-u64 eng (as/ENG_SCMP))) (sd (ffi-read-u64 eng (as/ENG_SD2H)))
+         (e0 (ffi-read-u64 sl (as/SL_EV_HS))) (e1 (ffi-read-u64 sl (as/SL_EV_HD)))
+         (e2 (ffi-read-u64 sl (as/SL_EV_CD))) (e3 (ffi-read-u64 sl (as/SL_EV_DD))))
+    (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_SUBMITTED))
+    (ffi-write-i32 sl (as/SL_NSEQS) B) (ffi-write-i32 sl (as/SL_NTOKS) tr) (ffi-write-i32 sl (as/SL_BTOKS) tb)
+    (ffi-write-i32 sl (as/SL_TOUCHED) (cu/AE_STAGE_H2D)) (ffi-write-i32 sl (as/SL_FENCES) 0)
+    (let ((ce (let ((r0 (cu/cu-ev-rec e0 sh)))
+                (if (not (fx= r0 0)) r0
+                  (let ((r1 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DTOK)) (ffi-read-u64 sl (as/SL_HTOK)) (fx* tb 4) sh)))
+                    (if (not (fx= r1 0)) r1
+                      (let ((r2 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DCU)) (ffi-read-u64 sl (as/SL_HCU)) (fx* (fx+ ms 1) 4) sh)))
+                        (if (not (fx= r2 0)) r2
+                          (let ((r3 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DOD)) (ffi-read-u64 sl (as/SL_HOD)) (fx* ms 4) sh)))
+                            (if (not (fx= r3 0)) r3
+                              (let ((r4 (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DNS)) (ffi-read-u64 sl (as/SL_HNS)) 4 sh)))
+                                (if (not (fx= r4 0)) r4
+                                  (let ((r5 (if use-p3
+                                              (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DP3D)) (ffi-read-u64 sl (as/SL_HP3D)) (fx* tb 12) sh)
+                                              (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DPOS)) (ffi-read-u64 sl (as/SL_HPOS)) (fx* tb 4) sh))))
+                                    (if (not (fx= r5 0)) r5
+                                      (let ((r6 (if (not use-p3) 0
+                                                  (let ((rv (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DVIS)) (ffi-read-u64 sl (as/SL_HVIS)) (fx* tb 4) sh)))
+                                                    (if (or (not (fx= rv 0)) (fx<= nimgs 0)) rv
+                                                      (cu/cu-htod-async (ffi-read-u64 sl (as/SL_DRGB)) (ffi-read-u64 sl (as/SL_HRGB)) rgb-u sh))))))
+                                        (if (not (fx= r6 0)) r6 (cu/cu-ev-rec e1 sh)))))))))))))))))
+      (if (not (fx= ce 0))
+        (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "H2D failed") (cu/AE_ERR_CUDA))
+        (progn
+          (ffi-write-i32 sl (as/SL_FENCES) (cu/AE_STAGE_H2D))
+          (ffi-write-i32 sl (as/SL_TOUCHED) (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)))
+          (let* ((ge (if fit-b (ffi-read-u64 sl (fx+ (as/SL_LMG) (fx* bi 8))) 0))
+                 (ug (and fit-b (fx= (fxand flg (cu/AE_BATCH_FORCE_EAGER)) 0) (not (= ge 0))))
+                 (_ (ffi-write-i32 sl (as/SL_UGRAPH) (if ug 1 0)))
+                 (ce2 (let ((r0 (cu/cu-stream-wait sc e1)))
+                        (if (not (fx= r0 0)) r0
+                          (let ((r1 (if (and use-p3 (fx> nimgs 0))
+                                      (fw/ae-launch-qwen3-vl-vision eng sid nimgs (ffi-read-u64 sl (as/SL_HIMD)) sc) 0)))
+                            (if (not (fx= r1 0)) r1
+                              (let ((r2 (if ug (cu/cu-graph-launch ge sc) (fw/ae-launch-lm-forward eng sid tb nvis sc))))
+                                (if (not (fx= r2 0)) r2 (cu/cu-ev-rec e2 sc)))))))))
+            (if (not (fx= ce2 0))
+              (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "compute failed") (cu/AE_ERR_CUDA))
+              (progn
+                (ffi-write-i32 sl (as/SL_FENCES) (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)))
+                (ffi-write-i32 sl (as/SL_TOUCHED) (fxor (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)) (cu/AE_STAGE_D2H)))
+                (let ((ce3 (let ((r0 (cu/cu-stream-wait sd e2)))
+                             (if (not (fx= r0 0)) r0
+                               (let ((r1 (cu/cu-dtoh-async (ffi-read-u64 sl (as/SL_HOUT)) (ffi-read-u64 sl (as/SL_DOUT)) (fx* (fx* B om) 4) sd)))
+                                 (if (not (fx= r1 0)) r1
+                                   (let ((r2 (cu/cu-dtoh-async (ffi-read-u64 sl (as/SL_HST)) (ffi-read-u64 sl (as/SL_DST)) B sd)))
+                                     (if (not (fx= r2 0)) r2 (cu/cu-ev-rec e3 sd)))))))))
+                  (if (not (fx= ce3 0))
+                    (progn (va/ae-recover-partial-submit eng sl) (cu/ae-set-err err (cu/AE_ERR_CUDA) "D2H failed") (cu/AE_ERR_CUDA))
+                    (progn
+                      (ffi-write-i32 sl (as/SL_FENCES) (fxor (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)) (cu/AE_STAGE_D2H)))
+                      (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))
+
+(export-c "ae_engine_submit_slot_p" exp-submit-p ((eng c-ptr) (sid u32) (gen u64) (desc c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-submit-p ((eng int) (sid i64) (gen int) (desc int) (err int)) -> i64 (!ffi !try)
+  (cond
+    ((or (= eng 0) (= desc 0)) (cu/AE_ERR_INVALID_ARG))
+    ((or (not (fx= (ffi-read-i32 desc 0) 32)) (not (fx= (ffi-read-i32 desc 4) (cu/AE_ABI_VERSION))))
+     (progn (cu/ae-set-err err (cu/AE_ERR_ABI_MISMATCH) "AeBatchDesc ABI mismatch") (cu/AE_ERR_ABI_MISMATCH)))
+    ((or (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE))
+    (t
+     (with-eng-ctx eng err
+       (lambda ()
+         (with-eng-lock eng err
+           (lambda ()
+             (if (not (fx= (ffi-read-i32 eng (as/ENG_POISON)) 0))
+               (progn (cu/ae-set-err err (cu/AE_ERR_ENGINE_POISONED) "engine poisoned") (cu/AE_ERR_ENGINE_POISONED))
+               (let ((sl (as/ae-slot-ptr eng sid))
+                     (c (+ eng (as/ENG_CFG))) (o (+ eng (as/ENG_OPTS)))
+                     (B (ffi-read-i32 desc 8)) (tr (ffi-read-i32 desc 12))
+                     (nimgs (ffi-read-i32 desc 16)) (flg (ffi-read-i32 desc 20)) (rgb-u (ffi-read-u64 desc 24)))
+                 (cond
+                   ((or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen))
+                        (not (fx= (ffi-read-i32 sl (as/SL_STATE)) (cu/AE_SLOT_FILLING))))
+                    (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "submit requires matching FILLING lease") (cu/AE_ERR_INVALID_LEASE)))
+                   ((or (fx<= B 0) (fx> B (ffi-read-i32 o 20)))
+                    (progn (cu/ae-set-err err (cu/AE_ERR_EMPTY_SEQ) "invalid num_seqs") (cu/AE_ERR_EMPTY_SEQ)))
+                   ((or (fx< nimgs 0) (fx> nimgs (ffi-read-i32 o 24))
+                        (let* ((prof (ffi-read-i32 c 8))
+                               (has-vit (or (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)) (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))))
+                               (rcap (if has-vit (ffi-read-u64 o 40) 0)))
+                          (> rgb-u rcap)))
+                    (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "image count or rgb span exceeds slot cap") (cu/AE_ERR_INVALID_VIS_INDEX)))
+                   ((fx= (ffi-read-i32 c 8) (cu/AE_PROFILE_SIGLIP2_VIT))
+                    (let ((vr (va/ae-validate-siglip2-batch eng sl B nimgs rgb-u err)))
+                      (if (not (fx= vr (cu/AE_OK))) vr (submit-siglip2-stages eng sid sl B flg rgb-u err))))
+                   (t
+                    (let* ((bi (as/ae-lm-bucket-idx tr))
+                           (fit-b (and (fx>= bi 0) (fx<= (as/ae-lm-bucket-at bi) (ffi-read-i32 o 16))))
+                           (tb (if fit-b (as/ae-lm-bucket-at bi) tr))
+                           (vr (va/ae-validate-lm-batch eng sl B tr tb nimgs rgb-u err)))
+                      (if (not (fx= (car vr) (cu/AE_OK)))
+                        (car vr)
+                        (progn
+                          (va/ae-sanitize-lm-tail eng sl B tr tb)
+                          (submit-lm-stages eng sid sl B tr tb bi fit-b nimgs (cdr vr) flg rgb-u err)))))))))))))))
+
+(export-c "ae_engine_query_slot_p" exp-query-p ((eng c-ptr) (sid u32) (gen u64) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-query-p ((eng int) (sid i64) (gen int) (stats int) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
+    (with-eng-ctx eng err
+      (lambda ()
+        (with-eng-lock eng err
+          (lambda ()
+            (let* ((sl (as/ae-slot-ptr eng sid))
+                   (st (ffi-read-i32 sl (as/SL_STATE))))
+              (cond
+                ((or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen))
+                     (and (not (fx= st (cu/AE_SLOT_SUBMITTED))) (not (fx= st (cu/AE_SLOT_DONE)))))
+                 (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "query requires SUBMITTED or DONE lease") (cu/AE_ERR_INVALID_LEASE)))
+                ((fx= st (cu/AE_SLOT_DONE))
+                 (progn (va/ae-populate-stats sl stats) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK)))
+                (t
+                 (let ((ce (cu/cu-ev-query (ffi-read-u64 sl (as/SL_EV_DD)))))
+                   (cond
+                     ((fx= ce 600) (progn (cu/ae-set-err err (cu/AE_ERR_NOT_READY) "in flight") (cu/AE_ERR_NOT_READY)))
+                     ((not (fx= ce 0))
+                      (progn (ffi-write-i32 eng (as/ENG_POISON) 1) (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FAILED))
+                             (cu/ae-set-err err (cu/AE_ERR_ENGINE_POISONED) "CUDA event query error") (cu/AE_ERR_ENGINE_POISONED)))
+                     (t (progn (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_DONE)) (va/ae-populate-stats sl stats)
+                               (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))))
+
+(export-c "ae_engine_wait_slot_p" exp-wait-p ((eng c-ptr) (sid u32) (gen u64) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-wait-p ((eng int) (sid i64) (gen int) (stats int) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
+    (with-eng-ctx eng err
+      (lambda ()
+        (let* ((sl (as/ae-slot-ptr eng sid))
+               (ev-box (ffi-alloc-buf 8))
+               (pre-rc
+                 (with-eng-lock eng err
+                   (lambda ()
+                     (let ((st (ffi-read-i32 sl (as/SL_STATE))))
+                       (cond
+                         ((or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen))
+                              (and (not (fx= st (cu/AE_SLOT_SUBMITTED))) (not (fx= st (cu/AE_SLOT_DONE)))))
+                          (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "wait requires SUBMITTED or DONE lease") (cu/AE_ERR_INVALID_LEASE)))
+                         ((fx= st (cu/AE_SLOT_DONE))
+                          (progn (va/ae-populate-stats sl stats) (cu/ae-set-err err (cu/AE_OK) "") 1))
+                         (t
+                          (progn (ffi-write-u64 ev-box 0 (ffi-read-u64 sl (as/SL_EV_DD))) 2)))))))
+               (ev (ffi-read-u64 ev-box 0)))
+          (ffi-free-buf ev-box 8)
+          (cond
+            ((fx= pre-rc 1) (cu/AE_OK))
+            ((not (fx= pre-rc 2)) pre-rc)
+            (t
+             (let ((ce (cu/cu-ev-sync ev)))
+               (with-eng-lock eng err
+                 (lambda ()
+                   (let ((st2 (ffi-read-i32 sl (as/SL_STATE))))
+                     (cond
+                       ((or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen))
+                            (and (not (fx= st2 (cu/AE_SLOT_SUBMITTED))) (not (fx= st2 (cu/AE_SLOT_DONE)))))
+                        (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "slot lease superseded or released during wait") (cu/AE_ERR_INVALID_LEASE)))
+                       ((not (fx= ce 0))
+                        (progn (ffi-write-i32 eng (as/ENG_POISON) 1) (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FAILED))
+                               (cu/ae-set-err err (cu/AE_ERR_ENGINE_POISONED) "CUDA event sync error") (cu/AE_ERR_ENGINE_POISONED)))
+                       (t (progn (if (fx= st2 (cu/AE_SLOT_SUBMITTED)) (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_DONE)))
+                                 (va/ae-populate-stats sl stats) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK)))))))))))))))
+
+(export-c "ae_engine_release_slot_p" exp-release-p ((eng c-ptr) (sid u32) (gen u64) (err c-ptr)) -> i32 :on-error -1)
+(def exp-release-p ((eng int) (sid i64) (gen int) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
+    (with-eng-lock eng err
+      (lambda ()
+        (let ((sl (as/ae-slot-ptr eng sid)))
+          (if (or (not (= (ffi-read-u64 sl (as/SL_GEN)) gen))
+                  (not (fx= (ffi-read-i32 sl (as/SL_STATE)) (cu/AE_SLOT_DONE))))
+            (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "release requires DONE lease") (cu/AE_ERR_INVALID_LEASE))
+            (progn (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FREE)) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))
+
+(export-c "ae_engine_get_hbm_stats" exp-hbm-stats ((eng c-ptr) (out c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-hbm-stats ((eng int) (out int) (err int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (= out 0)) (cu/AE_ERR_INVALID_ARG)
+    (with-eng-ctx eng err
+      (lambda ()
+        (let* ((wb (ffi-read-i64 eng (as/ENG_WBYTES))) (av (ffi-read-i64 eng (as/ENG_AVIS_B)))
+               (aw (ffi-read-i64 eng (as/ENG_AWORK_B))) (sd (ffi-read-i64 eng (as/ENG_STG_DEV)))
+               (sh (ffi-read-i64 eng (as/ENG_STG_HOST)))
+               (ws (ffi-read-i64 (+ eng (as/ENG_BLAS)) (gm/BLAS_OFF_WS_BYTES)))
+               (mi (cu/cu-mem-info)))
+          (ffi-write-i32 out 0 88) (ffi-write-i32 out 4 (cu/AE_ABI_VERSION))
+          (ffi-write-u64 out 8 wb) (ffi-write-u64 out 16 av) (ffi-write-u64 out 24 aw)
+          (ffi-write-u64 out 32 sd) (ffi-write-u64 out 40 sh) (ffi-write-u64 out 48 ws)
+          (ffi-write-u64 out 56 0)
+          (ffi-write-u64 out 64 (fx+ wb (fx+ av (fx+ aw (fx+ sd ws)))))
+          (ffi-write-u64 out 72 (car mi)) (ffi-write-u64 out 80 (cdr mi))
+          (cu/ae-set-err err (cu/AE_OK) "")
+          (cu/AE_OK))))))
+
+(export-c "ae_engine_destroy" exp-eng-destroy ((eng c-ptr)) -> void)
+(def exp-eng-destroy ((eng int)) -> i64 !ffi (va/ae-destroy-engine eng))
+
+;; --- Flat-Argument FFI Helpers (12 exports) ---
+(export-c "ae_ffi_create_preset" exp-ffi-create
+  ((prof u32) (prec u32) (mt u32) (ms u32) (mi u32) (flg u32) (out-eng c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-create ((prof i64) (prec i64) (mt i64) (ms i64) (mi i64) (flg i64) (out-eng int)) -> i64 (!ffi !try)
+  (if (= out-eng 0) (cu/AE_ERR_INVALID_ARG)
+    (let ((cfg (ffi-alloc-buf (as/CFG_BYTES)))
+          (opts (ffi-alloc-buf (as/OPTS_BYTES))))
+      (let ((ok (cond
+                  ((fx= prof (cu/AE_PROFILE_QWEN3_EMBED)) (progn (as/ae-init-qwen3-06b cfg) t))
+                  ((fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)) (progn (as/ae-init-siglip2 cfg) t))
+                  ((fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (progn (as/ae-init-qwen3-vl cfg) t))
+                  (t nil))))
+        (if (not ok)
+          (progn (ffi-free-buf cfg (as/CFG_BYTES)) (ffi-free-buf opts (as/OPTS_BYTES)) (cu/AE_ERR_INVALID_ARG))
+          (progn
+            (ffi-write-i32 cfg 16 prec)
+            (as/ae-init-opts-default opts)
+            (ffi-write-i32 opts 12 flg)
+            (if (fx> mt 0) (ffi-write-i32 opts 16 mt))
+            (if (fx> ms 0) (ffi-write-i32 opts 20 ms))
+            (if (fx> mi 0) (ffi-write-i32 opts 24 mi))
+            (let ((rc (exp-eng-create cfg opts out-eng 0)))
+              (ffi-free-buf cfg (as/CFG_BYTES)) (ffi-free-buf opts (as/OPTS_BYTES))
+              rc)))))))
+
+(export-c "ae_ffi_load_safetensors" exp-ffi-load-st ((eng c-ptr) (dir c-str)) -> i32 :on-error -1)
+(def exp-ffi-load-st ((eng int) (dir str)) -> i64 (!ffi !try) (exp-load-st eng dir 0))
+
+(export-c "ae_ffi_load_synthetic" exp-ffi-load-sy ((eng c-ptr) (seed u64)) -> i32 :on-error -1)
+(def exp-ffi-load-sy ((eng int) (seed int)) -> i64 (!ffi !try) (exp-load-synth eng seed 0))
+
+(export-c "ae_ffi_warmup" exp-ffi-warm ((eng c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-warm ((eng int)) -> i64 (!ffi !try) (exp-warmup eng 0))
+
+(export-c "ae_ffi_acquire_slot" exp-ffi-acq ((eng c-ptr) (out-sg c-ptr) (out-p9 c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-acq ((eng int) (out-sg int) (out-p9 int)) -> i64 (!ffi !try)
+  (if (or (= eng 0) (= out-sg 0) (= out-p9 0)) (cu/AE_ERR_INVALID_ARG)
+    (let* ((lb (ffi-alloc-buf 24)) (vb (ffi-alloc-buf 104))
+           (rc (exp-acquire eng lb vb 0)))
+      (if (fx= rc (cu/AE_OK))
+        (progn
+          (ffi-write-u64 out-sg 0 (ffi-read-i32 lb 8))
+          (ffi-write-u64 out-sg 8 (ffi-read-u64 lb 16))
+          (cu/c-memcpy out-p9 (+ vb 32) 72)))
+      (ffi-free-buf lb 24) (ffi-free-buf vb 104)
+      rc)))
+
+(export-c "ae_ffi_abort_slot" exp-ffi-abort ((eng c-ptr) (sid u32) (gen u64)) -> i32 :on-error -1)
+(def exp-ffi-abort ((eng int) (sid i64) (gen int)) -> i64 (!ffi !try) (exp-abort-p eng sid gen 0))
+
+(export-c "ae_ffi_submit_slot" exp-ffi-sub
+  ((eng c-ptr) (sid u32) (gen u64) (ns u32) (nt u32) (ni u32) (flg u32) (rgb u64)) -> i32 :on-error -1)
+(def exp-ffi-sub ((eng int) (sid i64) (gen int) (ns i64) (nt i64) (ni i64) (flg i64) (rgb int)) -> i64 (!ffi !try)
+  (let ((db (ffi-alloc-buf 32)))
+    (ffi-write-i32 db 0 32) (ffi-write-i32 db 4 (cu/AE_ABI_VERSION))
+    (ffi-write-i32 db 8 ns) (ffi-write-i32 db 12 nt) (ffi-write-i32 db 16 ni)
+    (ffi-write-i32 db 20 flg) (ffi-write-u64 db 24 rgb)
+    (let ((rc (exp-submit-p eng sid gen db 0)))
+      (ffi-free-buf db 32)
+      rc)))
+
+(export-c "ae_ffi_query_slot" exp-ffi-qry ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-qry ((eng int) (sid i64) (gen int) (out-s4 int)) -> i64 (!ffi !try)
+  (let* ((sb (ffi-alloc-buf 40)) (rc (exp-query-p eng sid gen sb 0)))
+    (if (and (fx= rc (cu/AE_OK)) (not (= out-s4 0))) (cu/c-memcpy out-s4 (+ sb 24) 16))
+    (ffi-free-buf sb 40)
+    rc))
+
+(export-c "ae_ffi_wait_slot" exp-ffi-wait ((eng c-ptr) (sid u32) (gen u64) (out-s4 c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-wait ((eng int) (sid i64) (gen int) (out-s4 int)) -> i64 (!ffi !try)
+  (let* ((sb (ffi-alloc-buf 40)) (rc (exp-wait-p eng sid gen sb 0)))
+    (if (and (fx= rc (cu/AE_OK)) (not (= out-s4 0))) (cu/c-memcpy out-s4 (+ sb 24) 16))
+    (ffi-free-buf sb 40)
+    rc))
+
+(export-c "ae_ffi_wait_slot_stats" exp-ffi-wait-stats ((eng c-ptr) (sid u32) (gen u64) (out-stats c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-wait-stats ((eng int) (sid i64) (gen int) (out-stats int)) -> i64 (!ffi !try)
+  (exp-wait-p eng sid gen out-stats 0))
+
+(export-c "ae_ffi_release_slot" exp-ffi-rel ((eng c-ptr) (sid u32) (gen u64)) -> i32 :on-error -1)
+(def exp-ffi-rel ((eng int) (sid i64) (gen int)) -> i64 (!ffi !try) (exp-release-p eng sid gen 0))
+
+(export-c "ae_ffi_get_hbm_stats" exp-ffi-hbm ((eng c-ptr) (out-10 c-ptr)) -> i32 :on-error -1)
+(def exp-ffi-hbm ((eng int) (out-10 int)) -> i64 (!ffi !try)
+  (let* ((hb (ffi-alloc-buf 88)) (rc (exp-hbm-stats eng hb 0)))
+    (if (and (fx= rc (cu/AE_OK)) (not (= out-10 0))) (cu/c-memcpy out-10 (+ hb 8) 80))
+    (ffi-free-buf hb 88)
+    rc))
+
+(export-c "ae_ffi_destroy" exp-ffi-del ((eng c-ptr)) -> void)
+(def exp-ffi-del ((eng int)) -> i64 !ffi (va/ae-destroy-engine eng))

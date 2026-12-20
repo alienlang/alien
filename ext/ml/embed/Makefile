@@ -1,15 +1,24 @@
-# AlienEmbed: Zero-KV Ragged-Packed Embedding and Multimodal CUDA Engine + Pure-Alien Front-End
+# AlienEmbed: Zero-KV Ragged-Packed Embedding & Multimodal Engine (100% Pure-Alien .aln -> PTX 7.0 sm_80, zero nvcc)
 CUDA_ROOT ?= /usr/local/cuda
-NVCC := $(CUDA_ROOT)/bin/nvcc
-PTXAS := $(CUDA_ROOT)/bin/ptxas
-CUDA_INC ?= $(CUDA_ROOT)/include
+PTXAS ?= $(CUDA_ROOT)/bin/ptxas
 CUDA_LIB ?= $(CUDA_ROOT)/lib64
-CUDA_ARCH ?= sm_80
 
 ALIEN ?= ../../../build/alien
+ALIEN_RUN ?= ../../../build/alien-run
 ALIEN_LIB_DIR ?= ../../../lib
+CC ?= cc
+HOST_CC ?= cc
+HOST_BUILD := build
+EXTRA_LDFLAGS ?=
+CUDA_LIB_FLAGS ?= -lcuda -lcublasLt
 
-NVCC_FLAGS := -std=c++17 -O3 -arch=$(CUDA_ARCH) -I$(CUDA_INC) -I. -Xcompiler -fPIC,-Wall,-Wextra
+AE_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/cuda_ptx_util.aln \
+	$(ALIEN_LIB_DIR)/ml/ae_ptx_common.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_flash.aln \
+	$(ALIEN_LIB_DIR)/ml/ae_ptx_norms.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_ops.aln \
+	$(ALIEN_LIB_DIR)/ml/ae_ptx_pool.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_vit.aln \
+	$(ALIEN_LIB_DIR)/ml/ae_ptx_all.aln
+AE_ENGINE_SRCS := ae_cuda_ffi.aln ae_safetensors.aln ae_gemm.aln ae_state.aln \
+	ae_loader.aln ae_forward.aln ae_validate.aln ae_engine.aln
 
 .PHONY: all cuda ptx-check memcheck aln test-host clean
 
@@ -17,19 +26,34 @@ all: cuda ptx-check
 
 cuda: libalien_embed_cuda.so
 
-ae_engine.o: ae_engine.cu ae_engine_loader.cuh ae_engine_state.cuh ae_engine_gemm.cuh ae_safetensors.cuh ae_flash_varlen.cuh ae_kernels.cuh ae_vit_kernels.cuh alien_embed_cuda.h
-	$(NVCC) $(NVCC_FLAGS) -c ae_engine.cu -o $@
+ae_engine.o: $(AE_ENGINE_SRCS) $(AE_PTX_SRCS)
+	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix ae_ --lib-dir . --lib-dir $(ALIEN_LIB_DIR) \
+	  --out-obj $@ --file ae_engine.aln
 
-libalien_embed_cuda.so: ae_engine.o
-	$(NVCC) -arch=$(CUDA_ARCH) -shared -o $@ ae_engine.o -L$(CUDA_LIB) -Xlinker -rpath=$(CUDA_LIB) -lcublasLt -lcudart -lpthread
+ae_cu_drv.o: ../hopper/h100_cu_driver.c
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o $@
 
-ptx-check: ae_flash_wrappers.cu ae_flash_varlen.cuh ae_kernels.cuh ae_vit_kernels.cuh alien_embed_cuda.h
-	$(NVCC) -std=c++17 -O3 -arch=sm_80 -ptx -I$(CUDA_INC) -I. ae_flash_wrappers.cu -o ae_all_kernels.ptx
-	$(PTXAS) -O3 -arch=sm_80 -v ae_all_kernels.ptx -o ae_all_sm80.cubin 2>&1 | grep "stack frame" | sort | uniq -c
-	$(PTXAS) -O3 -arch=sm_90a -v ae_all_kernels.ptx -o ae_all_sm90a.cubin 2>&1 | grep "stack frame" | sort | uniq -c
+ae_lease_abi.o: ae_lease_abi.c alien_embed_cuda.h
+	$(CC) -std=c11 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I. -c ae_lease_abi.c -o $@
 
-test_memcheck: test_memcheck.cu libalien_embed_cuda.so
-	$(CXX) -std=c++17 -O2 -x c++ -I. test_memcheck.cu -L. -lalien_embed_cuda -Wl,-rpath,. -Wl,-rpath,$(CUDA_LIB) -o $@
+libalien_embed_cuda.so: ae_engine.o ae_cu_drv.o ae_lease_abi.o ae_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_embed_cuda.so \
+	  -Wl,--version-script=ae_exports.map \
+	  ae_engine.o ae_cu_drv.o ae_lease_abi.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) $(CUDA_LIB_FLAGS) -lpthread -ldl -lm -o $@
+
+ptx-check: emit_embed_ptx.aln $(AE_PTX_SRCS)
+	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB_DIR) emit_embed_ptx.aln --emit-ptx ae_all_kernels.ptx
+	$(PTXAS) -O3 -arch=sm_80 -v ae_all_kernels.ptx -o ae_all_sm80.cubin > ae_sm80.ptxas.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' ae_sm80.ptxas.log)" -eq 32
+	$(PTXAS) -O3 -arch=sm_90a -v ae_all_kernels.ptx -o ae_all_sm90a.cubin > ae_sm90a.ptxas.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' ae_sm90a.ptxas.log)" -eq 32
+	rm -f ae_sm80.ptxas.log ae_sm90a.ptxas.log
+
+test_memcheck: test_memcheck.aln libalien_embed_cuda.so
+	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --out-obj test_memcheck.o --file test_memcheck.aln
+	$(CC) -O2 test_memcheck.o -L. -lalien_embed_cuda $(EXTRA_LDFLAGS) -Wl,--allow-shlib-undefined -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB) -lpthread -ldl -lm -o $@
 
 memcheck: test_memcheck
 	$(CUDA_ROOT)/compute-sanitizer/compute-sanitizer --tool memcheck ./test_memcheck
@@ -39,17 +63,11 @@ aln: libalien_embed_cuda.so
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe alien-embed-vision --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file bench_text_stock.aln --link-exe alien-embed-text --link-lib alien_embed_cuda --link-dir .
 
-HOST_CXX ?= $(if $(wildcard /usr/local/bin/clang++.par),/usr/local/bin/clang++.par,c++)
-HOST_CC ?= cc
-HOST_BUILD := build
-HOST_ASAN_FLAGS := -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/cuda_stubs -I.
-
 test-host:
 	mkdir -p $(HOST_BUILD)
-	$(HOST_CXX) $(HOST_ASAN_FLAGS) -g -O1 tests/test_safetensors.cpp -o $(HOST_BUILD)/test_safetensors_dbg
-	./$(HOST_BUILD)/test_safetensors_dbg
-	$(HOST_CXX) $(HOST_ASAN_FLAGS) -O2 -DNDEBUG tests/test_safetensors.cpp -o $(HOST_BUILD)/test_safetensors_rel
-	./$(HOST_BUILD)/test_safetensors_rel
+	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/test_safetensors.o --file test_safetensors.aln
+	$(HOST_CC) -O2 $(HOST_BUILD)/test_safetensors.o -lpthread -ldl -lm -o $(HOST_BUILD)/test_safetensors
+	./$(HOST_BUILD)/test_safetensors
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -fPIC -shared tests/cuda_stubs/ae_cuda_host_stub.c -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
 	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln
@@ -61,6 +79,6 @@ test-host:
 
 clean:
 	rm -rf $(HOST_BUILD)
-	rm -f *.o *.so *.ptx *.cubin test_memcheck test_safetensors_dbg test_safetensors_rel test_embed_aln \
+	rm -f *.o *.so *.ptx *.cubin test_memcheck test_embed_aln \
 		alien-embed-serve alien-embed-vision alien-embed-text \
 		alien-embed-serve-host alien-embed-vision-host alien-embed-text-host

@@ -14,7 +14,7 @@
 #include <string.h>
 typedef int CUresult, CUdevice;
 typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;
-enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 16, MAX_ARCH = 32, MAX_SMEM_C = 16 };
+enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 48, MAX_ARCH = 32, MAX_SMEM_C = 16 };
 #define H100_HIDDEN __attribute__((visibility("hidden")))
 #define H100_EXPORT __attribute__((visibility("default")))
 #ifdef ALIEN_H100_BATCH1
