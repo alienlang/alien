@@ -7,11 +7,10 @@
 
 (extern-c c-init-signals "kb_init_signals" () -> i32)
 (extern-c c-faults-enabled "kb_test_warm_faults_enabled" () -> i32)
-(extern-c c-set-kvm-dev "kb_set_kvm_dev" ((p c-str)) -> void)
 (extern-c c-set-warm-fault "kb_set_warm_fault" ((fid i32)) -> void)
 
 ;; Main entry point for kvm_boot.
-(def main () -> i64 (!io !fs-ro !try !ffi)
+(def main () -> i64 (!io !fs-ro !fs !try !ffi)
   (if (not (fx= (c-init-signals) 0))
     1
     (let* ((argv (sys-argv))
@@ -26,18 +25,18 @@
             (cli/print-usage prog))
           (cli/BootCfg-err-code cfg))
         (progn
-          (c-set-kvm-dev (cli/BootCfg-kvm-dev cfg))
           (if faults-on (c-set-warm-fault (cli/BootCfg-warm-fault cfg)) nil)
           (cond
             ((not (fx= (cli/BootCfg-bench-user cfg) 0))
-             (bench/run-user-bench (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
-               (cli/BootCfg-json cfg) (fx= (cli/BootCfg-bench-user cfg) 2)))
+             (bench/run-user-bench (cli/BootCfg-kvm-dev cfg) (cli/BootCfg-kernel cfg)
+               (cli/BootCfg-disk cfg) (cli/BootCfg-json cfg) (fx= (cli/BootCfg-bench-user cfg) 2)))
             ((or (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg))
-             (bench/run-bench-suite (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
-               (cli/BootCfg-baseline cfg) (cli/BootCfg-json cfg)
+             (bench/run-bench-suite (cli/BootCfg-kvm-dev cfg) (cli/BootCfg-kernel cfg)
+               (cli/BootCfg-disk cfg) (cli/BootCfg-baseline cfg) (cli/BootCfg-json cfg)
                (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg)))
             (t
              (vmm/run-guest
+               (cli/BootCfg-kvm-dev cfg)
                (cli/BootCfg-kernel cfg) (cli/BootCfg-disk cfg)
                (cli/BootCfg-script cfg) (fx> (len (cli/BootCfg-script cfg)) 0)
                (cli/BootCfg-blk-slot cfg)

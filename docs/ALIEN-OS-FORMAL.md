@@ -202,7 +202,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Every admitted RX/TX descriptor byte lies in `[net_base + 0x1000, net_base + 0x43000)`, and the offset-first aperture check uses the same captured address and length as packet access.
   - A malformed descriptor or ring fault latches `DEVICE_NEEDS_RESET` and the host's `broken` flag; nonreset status writes preserve the latch, subsequent processing touches no guest RAM while set, and a status-zero reset clears device status without clearing the host flag.
 - **T29 ([`kvm_io_policy_hybrid_partition_sound`](../bench/verify/os/KernelInvariants.lean#L5328)):**
-  - Boot's [`boot_io_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.h#L7) and SMP+Net's [`handle_io`](../examples/alien_os/smp_net_x64/kvm_smp_net.c#L345) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
+  - Boot's [`boot_io_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.h#L7) and SMP+Net's [`handle_io`](../examples/alien_os/smp_net_x64/kvm_smp_net.c#L313) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
   - Widened `uint64_t` multiplication (`count` in boot, `size` in SMP+Net) prevents overflow and keeps payloads past the `kvm_run` header within its mmap.
   - The hybrid slot check guarantees a page-aligned, nonempty, pairwise-disjoint partition of `[0, 8 MiB)`, with two dirty-logged ranges flanking the hot RW slot.
 - **T30 ([`snapshot_delegation_forest_epochs_sound`](../bench/verify/os/KernelInvariants.lean#L5490)):**

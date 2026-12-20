@@ -1,0 +1,218 @@
+;;; examples/alien_os/smp_net_x64/kvm_vmm_leaves.aln -- Freestanding thread-safe Typed Alien-S
+;;; leaves for kvm_smp_net host VMM: COM1 UART state machine, CPUID patching, BSP PVH register
+;;; setup, FNV-1a wire digest, and byte-slice comparison (verified --strict-unpriv).
+
+;; Freestanding Typed Alien-S COM1 UART TX/RX state-machine leaves (thread-safe, zero-GC).
+(def xa-vmm-com1-src ()
+  '(;; Advance COM1 output state machine over data[off..count) under com1.lock.
+    ;; st[0..64): {u8 lcr,dll,dlm,ier,scr,rseen,rmatch,flags; u64 llen,spos,slen,eof_ns,reg,off,cnt}.
+    ;; Returns -2 on DLAB string write error, else (next_off << 8) | action (1=flush 2=flush_nl 4=ready).
+    (def vmm_aln_com1_out ((st (slice u8 mut)) (line (slice u8 mut)) (data (slice u8))) -> i64
+      (if (or (< (len st) 64) (< (len line) 512)) (return -2))
+      (let* ((lcr i64 (at st 0))
+             (rseen i64 (at st 5))
+             (rmatch i64 (at st 6))
+             (flags i64 (at st 7))
+             (llen i64 (load-u64 st 8))
+             (reg i64 (load-u64 st 40))
+             (i i64 (load-u64 st 48))
+             (cnt i64 (load-u64 st 56))
+             (dlen i64 (len data)))
+        (if (or (u> cnt dlen) (u> llen 512)) (return -2))
+        (if (and (!= cnt 1) (!= (bit-and lcr 128) 0)) (return -2))
+        (while (< i cnt)
+          (let* ((ch i64 (at data i))
+                 (dlab i64 (if (!= (bit-and lcr 128) 0) 1 0)))
+            (if (and (= reg 0) (= dlab 0))
+              (if (= ch 10)
+                (let* ((act i64 (if (!= rseen 0) 6 2)))
+                  (put! st 5 0)
+                  (put! st 6 0)
+                  (put-u64! st 8 llen)
+                  (return (bit-or (shl (+ i 1) 8) act)))
+                (progn
+                  (if (>= (+ llen 1) 512)
+                    (progn
+                      (put! st 5 rseen)
+                      (put! st 6 rmatch)
+                      (put-u64! st 8 llen)
+                      (return (bit-or (shl i 8) 1))))
+                  (let* ((want i64 (if (= rmatch 0) 110
+                                     (if (= rmatch 1) 101
+                                       (if (= rmatch 2) 116
+                                         (if (= rmatch 3) 58
+                                           (if (= rmatch 4) 32
+                                             (if (= rmatch 5) 114
+                                               (if (= rmatch 6) 101
+                                                 (if (= rmatch 7) 97
+                                                   (if (= rmatch 8) 100 121)))))))))))
+                    (if (= ch want)
+                      (progn
+                        (set! rmatch (+ rmatch 1))
+                        (if (= rmatch 10) (progn (set! rseen 1) (set! rmatch 0))))
+                      (set! rmatch (if (= ch 110) 1 0))))
+                  (put! line llen ch)
+                  (set! llen (+ llen 1))
+                  (if (and (!= (bit-and flags 1) 0) (= llen 4)
+                           (= (at line 0) 111) (= (at line 1) 115)
+                           (= (at line 2) 62) (= (at line 3) 32))
+                    (progn
+                      (put! st 5 rseen)
+                      (put! st 6 rmatch)
+                      (put-u64! st 8 llen)
+                      (return (bit-or (shl (+ i 1) 8) 1))))))
+              (if (= reg 0) (put! st 1 ch)
+                (if (= reg 1) (if (!= dlab 0) (put! st 2 ch) (put! st 3 ch))
+                  (if (= reg 3) (progn (set! lcr ch) (put! st 0 ch))
+                    (if (= reg 7) (put! st 4 ch)))))))
+          (set! i (+ i 1)))
+        (put! st 5 rseen)
+        (put! st 6 rmatch)
+        (put-u64! st 8 llen)
+        (return (shl cnt 8))))
+
+    ;; Advance COM1 input read (count == 1) under com1.lock; st[40]=reg st[48]=size st[56]=now_ns.
+    ;; Returns 0=ok, 1=interactive idle (sleep 200us), -1=script EOF timeout (>3s).
+    (def vmm_aln_com1_in ((st (slice u8 mut)) (script (slice u8)) (data (slice u8 mut))) -> i64
+      (if (< (len st) 64) (return -1))
+      (let* ((lcr i64 (at st 0))
+             (scr i64 (at st 4))
+             (inter i64 (bit-and (at st 7) 1))
+             (spos i64 (load-u64 st 16))
+             (slen i64 (load-u64 st 24))
+             (eof_ns i64 (load-u64 st 32))
+             (reg i64 (load-u64 st 40))
+             (sz i64 (load-u64 st 48))
+             (now_ns i64 (load-u64 st 56))
+             (dlab i64 (if (!= (bit-and lcr 128) 0) 1 0))
+             (ready i64 (if (and (u< spos slen) (u< spos (len script))) 1 0))
+             (v i64 0)
+             (idle i64 0)
+             (k i64 0))
+        (if (or (<= sz 0) (u> sz (len data))) (return -1))
+        (if (and (= reg 0) (= dlab 0))
+          (if (= ready 1)
+            (progn (set! v (at script spos)) (put-u64! st 16 (+ spos 1))))
+          (if (= reg 5)
+            (progn
+              (set! v (bit-or 96 ready))
+              (if (or (= ready 1) (= inter 1))
+                (put-u64! st 32 0)
+                (if (= eof_ns 0)
+                  (put-u64! st 32 now_ns)
+                  (if (u> (- now_ns eof_ns) 3000000000) (return -1))))
+              (if (and (= ready 0) (= inter 1)) (set! idle 1)))
+            (if (= reg 3) (set! v lcr)
+              (if (= reg 7) (set! v scr)))))
+        (while (< k sz) (put! data k 0) (set! k (+ k 1)))
+        (put! data 0 v)
+        (return idle)))))
+
+;; Freestanding Typed Alien-S CPUID patching, BSP PVH regs setup, FNV-1a digest, and memcmp leaves.
+(def xa-vmm-hw-src ()
+  '(;; Patch kvm_cpuid_entry2[0..nent) (stride 40B) for APIC id and optional SMAP/UMIP masking.
+    ;; mask_flags: bit 0 = mask SMAP (leaf 7 ebx bit 20), bit 1 = mask UMIP (leaf 7 ecx bit 2).
+    (def vmm_aln_patch_cpuid ((ents (slice u8 mut)) (nent i64) (id i64) (mflags i64)) -> i64
+      (if (or (< nent 0) (< (len ents) (* nent 40))) (return -1))
+      (let* ((k i64 0)
+             (id24 i64 (shl (bit-and id 255) 24)))
+        (while (< k nent)
+          (let* ((off i64 (* k 40))
+                 (fn i64 (load-u32 ents off))
+                 (idx i64 (load-u32 ents (+ off 4))))
+            (if (= fn 1)
+              (put-u32! ents (+ off 16) (bit-or (bit-and (load-u32 ents (+ off 16)) 16777215) id24)))
+            (if (or (= fn 11) (= fn 31)) (put-u32! ents (+ off 24) id))
+            (if (and (= fn 7) (= idx 0))
+              (progn
+                (if (!= (bit-and mflags 1) 0)
+                  (put-u32! ents (+ off 16) (bit-and (load-u32 ents (+ off 16)) (bit-not 1048576))))
+                (if (!= (bit-and mflags 2) 0)
+                  (put-u32! ents (+ off 20) (bit-and (load-u32 ents (+ off 20)) (bit-not 4)))))))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Populate flat 32-bit PVH kvm_sregs (312B) and kvm_regs (144B) for BSP entry point.
+    (def vmm_aln_bsp_regs ((sregs (slice u8 mut)) (regs (slice u8 mut)) (entry i64)) -> i64
+      (if (or (< (len sregs) 312) (< (len regs) 144)) (return -1))
+      (let* ((i i64 0)
+             (seg i64 0))
+        (while (< i 168) (put-u64! sregs i 0) (set! i (+ i 8)))
+        (put-u32! sregs 8 4294967295)
+        (put-u16! sregs 12 8)
+        (put! sregs 14 11) (put! sregs 15 1) (put! sregs 17 1) (put! sregs 18 1) (put! sregs 20 1)
+        (set! seg 1)
+        (while (< seg 6)
+          (let* ((off i64 (* seg 24)))
+            (put-u32! sregs (+ off 8) 4294967295)
+            (put-u16! sregs (+ off 12) 16)
+            (put! sregs (+ off 14) 3) (put! sregs (+ off 15) 1)
+            (put! sregs (+ off 17) 1) (put! sregs (+ off 18) 1) (put! sregs (+ off 20) 1))
+          (set! seg (+ seg 1)))
+        (put-u32! sregs 152 103)
+        (put! sregs 158 11) (put! sregs 159 1)
+        (put-u64! sregs 224 17)
+        (put-u64! sregs 240 0)
+        (put-u64! sregs 248 0)
+        (put-u64! sregs 264 0)
+        (set! i 0)
+        (while (< i 144) (put-u64! regs i 0) (set! i (+ i 8)))
+        (put-u64! regs 8 24576)
+        (put-u64! regs 128 entry)
+        (put-u64! regs 136 2)
+        (return 0)))
+
+    ;; Update 64-bit FNV-1a wire digest over buf[0..n).
+    (def vmm_aln_fnv1a ((buf (slice u8)) (n i64) (h i64)) -> i64
+      (if (or (< n 0) (> n (len buf))) (return h))
+      (let* ((i i64 0)
+             (acc i64 h))
+        (while (< i n)
+          (set! acc (* (bit-xor acc (at buf i)) 1099511628211))
+          (set! i (+ i 1)))
+        (return acc)))
+
+    ;; Compare a[0..n) and b[0..n) byte-for-byte; returns 0 if equal, 1 otherwise.
+    (def vmm_aln_memcmp ((a (slice u8)) (b (slice u8)) (n i64)) -> i64
+      (if (or (< n 0) (> n (len a)) (> n (len b))) (return 1))
+      (let* ((i i64 0))
+        (while (<= (+ i 8) n)
+          (if (!= (load-u64 a i) (load-u64 b i)) (return 1))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (if (!= (at a i) (at b i)) (return 1))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Combined freestanding host VMM leaf source list (6 leaves).
+(def xa-vmm-leaves-src ()
+  (append (xa-vmm-com1-src) (xa-vmm-hw-src)))
+
+;; Public exported ABI symbols of kvm-vmm-leaves.o linked into kvm_smp_net.
+(def xa-vmm-exports ()
+  '("vmm_aln_com1_out" "vmm_aln_com1_in" "vmm_aln_patch_cpuid"
+    "vmm_aln_bsp_regs" "vmm_aln_fnv1a" "vmm_aln_memcmp"))
+
+;; Compiles, AIR-verifies, optimizes, and emits kvm-vmm-leaves.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-sn-emit-vmm (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-vmm-leaves-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 vmm text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "kvm_vmm leaves need no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-sn-asm-symbols-at (xa-vmm-exports) "kvm_vmm_leaves" tbl base size
+        (cat ".section .text.alien_vmm,\"ax\",@progbits\n.balign 16\nkvm_vmm_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))

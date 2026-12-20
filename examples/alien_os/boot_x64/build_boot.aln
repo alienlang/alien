@@ -334,7 +334,7 @@
          (isa (cat work "/boot-isa.o"))
          (extra (cat work "/boot-extra-leaves.o"))
          (out (cat work "/alienos-x64.elf")))
-    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 38 "extra x86-64")
+    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 86 "extra x86-64")
          (boot-cc cc "guest.c" guest nil)
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
          (boot-cc cc "alienfs.c" (cat work "/alienfs.o") nil)

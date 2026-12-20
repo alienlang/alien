@@ -1,5 +1,6 @@
 /* examples/alien_os/desktop_hw/desktop_hw_vmm_interactive_shim.c -- Razor-thin POSIX/pthread/socket/atomic
- * kernel-boundary shim for desktop_hw_vmm_interactive.aln (zero command/script parsing or reply policy). */
+ * kernel-boundary shim for desktop_hw_vmm_interactive.aln & desktop_hw_vmm_mmio.aln
+ * (FIFO, claimed_ev, watchdog, SAK teardown, path parsing & reply policy live in Pure Alien). */
 #include "desktop_hw_vmm_internal.h"
 
 #include <errno.h>
@@ -96,15 +97,11 @@ static int send_all_sock(int fd, const uint8_t *buf, size_t n) {
     return 0;
 }
 
-int dhw_send_reply(InteractiveState *is, const char *msg) {
-    if (is->client_fd >= 0) {
-        if (send_all_sock(is->client_fd, (const uint8_t *)msg, strlen(msg)) != 0) {
-            dhw_sock_close_client(is);
-            return -1;
-        }
-    } else if (is->script_mode) {
-        fputs(msg, stdout);
-        fflush(stdout);
+int dhw_sock_send(InteractiveState *is, const char *msg) {
+    if (is->client_fd < 0) return 0;
+    if (send_all_sock(is->client_fd, (const uint8_t *)msg, strlen(msg)) != 0) {
+        dhw_sock_close_client(is);
+        return -1;
     }
     return 0;
 }
@@ -232,23 +229,9 @@ static void *snap_writer_main(void *arg) {
     return NULL;
 }
 
-static int bind_anchored_unix_sock(InteractiveState *is, const char *sock_path) {
-    const char *slash = strrchr(sock_path, '/');
-    char dir_buf[512];
-    const char *base = NULL;
-    if (!slash) {
-        snprintf(dir_buf, sizeof dir_buf, ".");
-        base = sock_path;
-    } else {
-        size_t dlen = (size_t)(slash - sock_path);
-        if (dlen == 0 || dlen >= sizeof dir_buf) return -1;
-        memcpy(dir_buf, sock_path, dlen);
-        dir_buf[dlen] = '\0';
-        base = slash + 1;
-    }
-    if (!base || base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0 ||
-        strchr(base, '/') != NULL || strlen(base) >= sizeof(is->sock_base)) return -1;
-    int dfd = validate_safe_dir(dir_buf);
+static int bind_anchored_unix_sock(InteractiveState *is, const char *dir, const char *base) {
+    if (!dir || !base || dir[0] == '\0' || base[0] == '\0' || strlen(base) >= sizeof(is->sock_base)) return -1;
+    int dfd = validate_safe_dir(dir);
     if (dfd < 0) return -1;
     int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (lfd < 0) { close(dfd); return -1; }
@@ -281,12 +264,10 @@ int interactive_init(InteractiveState *is, const VmmOpts *o) {
     is->snap_dir_fd = -1;
     is->listen_fd = -1;
     is->client_fd = -1;
-    is->ptr_auth = o->ptr_auth ? 1 : 0;
-    is->script_mode = o->input_script ? 1 : 0;
     atomic_init(&is->active_sak_gen, 0u);
     atomic_init(&is->snap_post_load_hits, 0u);
     atomic_init(&is->snap_stop, 0);
-    if (!o->interactive_sock && !o->input_script) return 0;
+    if (!o->interactive) return 0;
     is->enabled = 1;
     if (o->snap_dir) {
         is->snap_dir_fd = validate_safe_dir(o->snap_dir);
@@ -314,8 +295,8 @@ int interactive_init(InteractiveState *is, const VmmOpts *o) {
         }
         is->snap_thread_started = 1;
     }
-    if (o->interactive_sock && bind_anchored_unix_sock(is, o->interactive_sock) != 0) {
-        fprintf(stderr, "desktop_hw_vmm: cannot bind safe --interactive-sock %s\n", o->interactive_sock);
+    if (o->sock_dir && bind_anchored_unix_sock(is, o->sock_dir, o->sock_base) != 0) {
+        fprintf(stderr, "desktop_hw_vmm: cannot bind safe --interactive-sock\n");
         interactive_cleanup(is);
         return -1;
     }
@@ -356,105 +337,25 @@ void interactive_cleanup(InteractiveState *is) {
     is->enabled = 0;
 }
 
-void interactive_trigger_sak(InteractiveState *is) {
-    (void)atomic_fetch_add_explicit(&is->active_sak_gen, 1u, memory_order_acq_rel);
-    is->fifo_head = 0u;
-    is->fifo_len = 0u;
-    is->claimed_valid = 0;
-    is->timer_redraw_pending = 0;
-    memset(&is->claimed_ev, 0, sizeof is->claimed_ev);
-    if (!is->lock_pending) {
-        is->lock_pending = 1;
-        is->lock_deadline_ns = now_ns() + 500000000ull;
-    }
+uint32_t dhw_sak_inc(InteractiveState *is) {
+    return atomic_fetch_add_explicit(&is->active_sak_gen, 1u, memory_order_acq_rel) + 1u;
 }
 
-int interactive_check_watchdog(InteractiveState *is) {
-    if (!is->enabled || !is->lock_pending) return 0;
-    if (now_ns() >= is->lock_deadline_ns) {
-        is->lock_pending = 0;
-        is->watchdog_tripped = 1;
-        is->quit_requested = 1;
-        (void)dhw_send_reply(is, "(err watchdog_lock_timeout)\n");
-        return -1;
-    }
-    return 0;
-}
-
-int dhw_fifo_enqueue(InteractiveState *is, uint32_t type, uint32_t code, uint32_t val,
-                     uint32_t time_ms, uint32_t *seq_out) {
-    if (is->fifo_len >= DHW_INP_FIFO_CAP || is->next_ev_seq >= 0x7FFFFFFEu) return -1;
-    uint32_t seq = ++is->next_ev_seq;
-    uint32_t idx = (is->fifo_head + is->fifo_len) % DHW_INP_FIFO_CAP;
-    is->fifo[idx] = (InpEvent){type, code, val, time_ms, seq,
-                               atomic_load_explicit(&is->active_sak_gen, memory_order_acquire)};
-    ++is->fifo_len;
-    if (seq_out) *seq_out = seq;
-    return 0;
-}
-
-int64_t dhw_is_claim_ev(InteractiveState *is) {
-    if (is->fifo_len > 0u) {
-        is->claimed_ev = is->fifo[is->fifo_head];
-        is->fifo_head = (is->fifo_head + 1u) % DHW_INP_FIFO_CAP;
-        --is->fifo_len;
-        is->claimed_valid = 1;
-        return (int64_t)is->claimed_ev.time_ms;
-    }
-    is->claimed_valid = 0;
-    memset(&is->claimed_ev, 0, sizeof is->claimed_ev);
-    return -1;
-}
-
-uint64_t dhw_is_get(const InteractiveState *is, int field) {
+uint64_t dhw_is_stat(const InteractiveState *is, int field) {
     switch (field) {
-    case 0: return (uint64_t)is->fifo_len;
-    case 1: return (uint64_t)is->next_ev_seq;
-    case 2: return (uint64_t)is->ptr_auth;
-    case 3: return (uint64_t)atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
-    case 4: return (uint64_t)is->lock_completed_gen;
-    case 5: return (uint64_t)is->route_commit_ok;
-    case 6: return (uint64_t)is->route_commit_drop;
-    case 7: return (uint64_t)is->eintr_count;
-    case 8: return (uint64_t)atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire);
-    case 9: return (uint64_t)(is->client_fd >= 0 ? 1 : 0);
-    case 10: return (uint64_t)is->quit_requested;
-    case 11: return (uint64_t)is->snap_thread_started;
-    case 12: return (uint64_t)is->enabled;
-    case 13: return (uint64_t)is->lock_pending;
-    case 14: return is->lock_deadline_ns;
-    case 15: return (uint64_t)is->sak_hook;
-    case 16: return (uint64_t)is->timer_redraw_pending;
-    case 17: return (uint64_t)is->watchdog_tripped;
-    case 18: return (uint64_t)is->claimed_valid;
-    case 19: return (uint64_t)is->claimed_ev.type;
-    case 20: return (uint64_t)is->claimed_ev.code;
-    case 21: return (uint64_t)is->claimed_ev.val;
-    case 22: return (uint64_t)is->claimed_ev.time_ms;
-    case 23: return (uint64_t)is->claimed_ev.ev_seq;
-    case 24: return (uint64_t)is->claimed_ev.ev_sak_gen;
+    case 0: return (uint64_t)atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
+    case 1: return (uint64_t)is->eintr_count;
+    case 2: return (uint64_t)atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire);
+    case 3: return (uint64_t)(is->client_fd >= 0 ? 1 : 0);
+    case 4: return (uint64_t)is->snap_thread_started;
     default: return 0;
     }
 }
 
-void dhw_is_set(InteractiveState *is, int field, uint64_t val) {
-    switch (field) {
-    case 4: is->lock_completed_gen = (uint32_t)val; break;
-    case 5: ++is->route_commit_ok; break;
-    case 6: ++is->route_commit_drop; break;
-    case 10: is->quit_requested = (int)val; break;
-    case 13: is->lock_pending = (int)val; break;
-    case 15: is->sak_hook = (int)val; break;
-    case 16: is->timer_redraw_pending = (int)val; break;
-    default: break;
-    }
-}
-
-int dhw_snap_submit(InteractiveState *is, int have_scanout, uint32_t scanout_sak_gen,
+int dhw_snap_submit(InteractiveState *is, uint32_t scanout_sak_gen,
                     const uint8_t *scanout_rgb, const char *name) {
     if (is->snap_dir_fd < 0 || !is->snap_thread_started) return -1;
-    uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
-    if (is->lock_pending || !have_scanout || !scanout_rgb || scanout_sak_gen != cur_gen) return -2;
+    if (!scanout_rgb || scanout_sak_gen != atomic_load_explicit(&is->active_sak_gen, memory_order_acquire)) return -2;
     pthread_mutex_lock(&is->snap_mu);
     if (is->snap_busy || is->snap_done) { pthread_mutex_unlock(&is->snap_mu); return -3; }
     memcpy(is->snap_rgb, scanout_rgb, (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u);
