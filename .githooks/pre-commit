@@ -1,14 +1,14 @@
 #!/bin/sh
 # Alien pre-commit hook: catches deterministic violations on staged index changes immediately at `git commit` time.
-# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 4-binary toolchain
-# alien-compiler/alien/alien-run/alien-fmt, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
+# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 5-binary toolchain
+# alien-compiler/alien/alien-run/alien-fmt/alien-lean, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
 # Restricts PATH before the first external command and pins refs/remotes/origin/main once to a single 40-hex SHA.
 set -eu
 export PATH="/usr/bin:/bin"
 HOOK_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
-for bin in alien-compiler alien alien-run alien-fmt; do
+for bin in alien-compiler alien alien-run alien-fmt alien-lean; do
   if [ ! -x "$HOOK_DIR/$bin" ]; then
     echo "pre-commit: trusted $HOOK_DIR/$bin missing; re-run 'make install-hooks' from a trusted checkout" >&2
     exit 1

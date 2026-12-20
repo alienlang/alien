@@ -23,8 +23,12 @@
 ;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol` or OpenAI frontier
 ;;;      sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`) on 3-LLM paths +
 ;;;      allowlisted frontier IDs on standard code paths + exact `(0C/0H/0M[/<N>L])`
+;;;   8. Targeted zero-Lean extraction-drift enforcement (`tools/scripts/check-lean-extraction.aln`) whenever any
+;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
+;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
-;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer] [--self-test]
+;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer]
+;;;                                         [--verify-affected-lean] [--self-test]
 
 (import sh :as sh)
 (import str :as s)
@@ -239,6 +243,7 @@
                      "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
         (equal-any-p p
           (list "Makefile" "tools/scripts/check_pre_push.aln" "tools/scripts/check_perf_guard.aln"
+                "tools/scripts/check-lean-extraction.aln"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln"
                 "tools/scripts/sync-doc-links.aln"))
         (s/ends-with lo ".lean"))))
@@ -983,6 +988,44 @@
      t)
     (t (any-doc-sync-trigger-p (cdr paths)))))
 
+;; True when path p can affect any Lean extraction-drift check or manifest audit (concise directory/extension
+;; pre-filter avoiding duplicate dependency lists while keeping docs/unrelated-tests/non-leaf-src pushes at 0 ms).
+(def- lean-extract-trigger-p ((p str)) -> bool
+  (let ((lo (ascii-lower p)))
+    (or (s/ends-with lo ".lean")
+        (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
+        (starts-with-any-p p
+          (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/"
+                "tools/lean/" "tools/t9c/"
+                "examples/alien_browser/" "examples/wasm_embedded/"
+                "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
+        (equal-any-p p
+          (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln"
+                "tools/scripts/check-lean-extraction.aln"
+                "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln"
+                "tools/os_lean_extract.aln" "tools/os_unified_extract.aln" "tools/os_whole_audit.aln"
+                "tests/browser/check_browser_extraction.aln" "tests/alien_s_os_selftest.aln"
+                "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln"
+                "src/xa_air_rt_w1_num.aln")))))
+
+;; True when any path in paths edits the Lean extractor source (exact parity with extractor-source-path-p).
+(def- any-lean-extractor-src-p ((paths (list str))) -> bool
+  (cond
+    ((null paths) nil)
+    ((or (equal (car paths) "tools/xa_lean.aln")
+         (s/starts-with (car paths) "tools/lean/")
+         (s/starts-with (car paths) "tools/t9c/")
+         (equal (car paths) "tools/verify/xa_verify_t21.aln"))
+     t)
+    (t (any-lean-extractor-src-p (cdr paths)))))
+
+;; True when any path in paths can affect Lean extraction freshness.
+(def- any-lean-extract-trigger-p ((paths (list str))) -> bool
+  (cond
+    ((null paths) nil)
+    ((lean-extract-trigger-p (car paths)) t)
+    (t (any-lean-extract-trigger-p (cdr paths)))))
+
 ;; True when any path in paths touches ext/ml/, tools/, or Makefile (triggering Pure-Alien GPU lint gate).
 (def- any-pure-gpu-trigger-p ((paths (list str))) -> bool
   (cond
@@ -1157,13 +1200,17 @@
         (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map))
         (map)))))
 
-;; True when path p must be a regular Git file (never a symlink `120000`): source, frozen non-.aln, docs, perf_guard, or bench data!
+;; True when path p must be a regular Git file (never a symlink `120000`): source, Lean proofs, lib/, bench/verify/, frozen non-.aln, docs, perf_guard, or bench data!
 (def- symlink-forbidden-p ((p str)) -> bool
-  (or (s/ends-with p ".aln")
-      (frozen-convertible-non-aln-p p)
-      (s/starts-with (ascii-lower p) "bench/perf_guard/")
-      (bench-data-doc-p p)
-      (s/ends-with (ascii-lower p) ".md")))
+  (let ((lo (ascii-lower p)))
+    (or (s/ends-with p ".aln")
+        (s/ends-with lo ".lean")
+        (s/starts-with lo "lib/")
+        (s/starts-with lo "bench/verify/")
+        (frozen-convertible-non-aln-p p)
+        (s/starts-with lo "bench/perf_guard/")
+        (bench-data-doc-p p)
+        (s/ends-with lo ".md"))))
 
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!):
 ;; binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
@@ -1280,13 +1327,19 @@
 (def- clean-exec-in-dir ((env-pfx (list str)) (dir str) (path-val str) (argv (list str))) -> (vec any) (!io !fs-ro !exec !try)
   (sh/exec-in-dir dir (list (cons "PATH" path-val)) (append env-pfx argv) ""))
 
-;; Extracts the ENTIRE trusted validator tree (`lib` + `tools/scripts`) from pinned `trusted-sha` into `dst` via
-;; `git archive` + `tar` so candidate revisions & unreviewed topic-branch tips NEVER supply validator code.
-(def- extract-trusted-validators ((env-pfx (list str)) (trusted-sha str) (dst str)) -> bool (!io !fs-ro !fs !exec !try)
+;; Extracts the trusted validator tree from pinned `trusted-sha` into `dst` via `git archive` + `tar`
+;; so candidate revisions & unreviewed topic-branch tips NEVER supply validator or lib/ code.
+;; When `incl-lean` is true, also archives all trusted Lean extraction validator scripts (`bench/verify`,
+;; `tools/os_*_extract.aln`, `tools/os_whole_audit.aln`, `tests/browser/check_browser_extraction.aln`).
+(def- extract-trusted-validators ((env-pfx (list str)) (trusted-sha str) (dst str) (incl-lean bool)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((_mk (sh/mkdir-p dst))
          (tar-file (cat dst "/trusted.tar"))
+         (paths (if incl-lean
+                  (list "lib" "tools/scripts" "tools/os_lean_extract.aln" "tools/os_unified_extract.aln"
+                        "tools/os_whole_audit.aln" "bench/verify" "tests/browser/check_browser_extraction.aln")
+                  (list "lib" "tools/scripts")))
          (ra (clean-git-cmd env-pfx
-               (list "archive" "--format=tar" "-o" tar-file trusted-sha "--" "lib" "tools/scripts"))))
+               (append (list "archive" "--format=tar" "-o" tar-file trusted-sha "--") paths))))
     (if (not (fx= (at ra 0) 0))
       nil
       (let* ((rt (sh/exec-cmd (list "tar" "-xf" tar-file "-C" dst) ""))
@@ -1396,6 +1449,83 @@
   (let ((p0 (if need-budget (list "bench/perf_guard") nil)))
     (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
 
+;; Resolves directory holding the trusted Alien binaries (ALIEN_TRUSTED_BIN_DIR or <repo-cwd>/build).
+(def- resolve-trusted-bin-dir ((repo-cwd str)) -> str (!io !exec !try)
+  (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" "")))
+    (if (fx> (len tdir) 0) tdir (cat repo-cwd "/build"))))
+
+;; Links the trusted 5-binary toolchain into `<wt>/build/` so extraction scripts inside detached worktrees
+;; execute strictly the trusted binaries and never untrusted candidate build outputs.
+(def- link-wt-trusted-build ((wt str) (bin-dir str) (bins (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null bins)
+    t
+    (let* ((b (car bins))
+           (src (cat bin-dir "/" b))
+           (dst (cat wt "/build/" b)))
+      (if (not (sh/exec-p src))
+        nil
+        (let ((r (sh/exec-cmd (list "ln" "-sf" src dst) "")))
+          (if (fx= (at r 0) 0) (link-wt-trusted-build wt bin-dir (cdr bins)) nil))))))
+
+;; Prints any `[TRUST-DEFER]` or `[SKIP]` notices emitted by a passing check-lean-extraction invocation.
+(def- print-defer-notices ((lines (list str))) -> bool !io
+  (if (null lines)
+    t
+    (let ((ln (s/trim (car lines))))
+      (if (or (s/starts-with ln "[TRUST-DEFER]") (s/starts-with ln "[SKIP]"))
+        (print ln)
+        nil)
+      (print-defer-notices (cdr lines)))))
+
+;; Queries trusted check-lean-extraction --has-triggers against the small trusted archive BEFORE materializing a full
+;; detached worktree so unrelated lib/ edits (e.g. lib/toml.aln) skip worktree creation in <0.2s (fails closed -> t).
+(def- trusted-lean-has-triggers-p ((env-pfx (list str)) (td str) (tr str) (lib-abs str) (run-abs str)
+                                   (path-val str) (all-paths (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln")))
+    (if (not (sh/file-p tr-ext))
+      t
+      (let* ((ff-path (cat td "/trigger_files.txt"))
+             (ff-ok (sh/write-atomic ff-path (cat (s/join-nonempty all-paths "\n") "\n") nil)))
+        (if (not ff-ok)
+          t
+          (let ((r (clean-exec-in-dir env-pfx tr path-val
+                     (list run-abs "--lib-dir" lib-abs tr-ext
+                           "--trusted-mode" "--trusted-scripts-dir" tr
+                           "--root" tr "--has-triggers" "--files-file" ff-path))))
+            (not (fx= (at r 0) 3))))))))
+
+;; Runs targeted zero-Lean extraction-drift check inside detached worktree wt strictly from the trusted snapshot
+;; (--trusted-mode --trusted-scripts-dir <tr> --files-file <tmp>): zero candidate validator/lib code executes,
+;; surfaces [TRUST-DEFER]/[SKIP] notices on pass, and avoids ARG_MAX limits on large pushes.
+(def- run-wt-lean-extract-check ((env-pfx (list str)) (td str) (wt str) (tr str) (lib-abs str) (run-abs str)
+                                 (bin-dir str) (path-val str) (all-paths (list str)) (verify-lean bool)
+                                 (label str) (trusted-sha str) (errs (list str))) -> (list str) (!io !fs !fs-ro !exec !try)
+  (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln")))
+    (if (not (sh/file-p tr-ext))
+      (progn
+        (print (cat "[INFO] check_pre_push: trusted ref " trusted-sha
+                    " predates tools/scripts/check-lean-extraction.aln; skipping trusted extraction gate until landed on main"))
+        errs)
+      (let* ((_mk (sh/mkdir-p (cat wt "/build")))
+             (lok (link-wt-trusted-build wt bin-dir (list "alien-compiler" "alien" "alien-run" "alien-fmt" "alien-lean")))
+             (ff-path (cat td "/changed_files.txt"))
+             (ff-ok (sh/write-atomic ff-path (cat (s/join-nonempty all-paths "\n") "\n") nil)))
+        (cond
+          ((not lok)
+           (cons (cat "failed to link trusted toolchain into isolated worktree for Lean extraction check (ensure build/alien-lean exists or re-run make install-hooks)") errs))
+          ((not ff-ok)
+           (cons "failed to write changed-files list for Lean extraction check" errs))
+          (t
+           (let* ((base-argv (list run-abs "--lib-dir" lib-abs tr-ext
+                                   "--trusted-mode" "--trusted-scripts-dir" tr
+                                   "--root" wt "--files-file" ff-path))
+                  (argv (if verify-lean (append base-argv (list "--verify-affected-lean")) base-argv))
+                  (re (clean-exec-in-dir env-pfx wt path-val argv)))
+             (if (fx= (at re 0) 0)
+               (progn (print-defer-notices (s/split-lines (at re 1))) errs)
+               (cons (cat "Lean extraction-drift check failed on " label ":\n"
+                          (s/trim (cat (at re 1) "\n" (at re 2)))) errs)))))))))
+
 ;; Runs Pure-Alien GPU lint gate inside detached worktree wt strictly from the trusted snapshot
 ;; (never executes candidate validator or candidate lib/ code in the trusted pre-push path).
 (def- run-wt-gpu-check ((env-pfx (list str)) (wt str) (tr str) (lib-abs str) (run-abs str)
@@ -1415,9 +1545,10 @@
 ;; never falling back to candidate code) against candidate snapshot `head-sha` inside a hook-disabled, env-isolated
 ;; detached worktree. Verifies `budgets.json` is a regular Git blob at both base & head before running `--check-budget-diff`.
 (def- run-detached-snapshot-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (need-docs bool)
-                                    (need-budget bool) (need-gpu bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+                                    (need-budget bool) (need-gpu bool) (need-lean-ext bool)
+                                    (all-paths (list str)) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (cond
-    ((or (pairp errs) (and (not need-docs) (not need-budget) (not need-gpu))) errs)
+    ((or (pairp errs) (and (not need-docs) (not need-budget) (not need-gpu) (not need-lean-ext))) errs)
     ((and need-budget
           (or (not (verify-regular-budget-blob-p bud-base-sha))
               (not (verify-regular-budget-blob-p head-sha))))
@@ -1426,57 +1557,69 @@
      (let* ((cwd0 (sh/cwd))
             (repo-cwd (if (stringp cwd0) cwd0 "."))
             (run-abs (resolve-run-bin repo-cwd))
+            (bin-dir (resolve-trusted-bin-dir repo-cwd))
             (path-val (resolve-trusted-path repo-cwd run-abs))
             (env-pfx (git-unset-env-prefix))
             (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
             (td (sh/mktemp-dir "prepush-wt-"))
             (tr (cat td "/trusted"))
             (wt (cat td "/wt"))
-            (tok (extract-trusted-validators env-pfx trusted-sha tr)))
+            (tok (extract-trusted-validators env-pfx trusted-sha tr need-lean-ext)))
        (if (not tok)
          (let ((_rm (sh/rm-rf td)))
            (cons (cat "failed to archive trusted validators from " trusted-sha) errs))
          (let* ((lib-abs (cat tr "/lib"))
                 (doc-abs (cat tr "/tools/scripts/sync-doc-links.aln"))
                 (pg-abs (cat tr "/tools/scripts/check_perf_guard.aln"))
-                (rw (if need-docs
-                      (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt head-sha))
-                      (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
-           (if (not (fx= (at rw 0) 0))
-             (let ((_rm (sh/rm-rf td)))
-               (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
-             (let* ((co-paths (sparse-wt-checkout-paths need-budget need-gpu))
-                    (rco (if (or need-docs (null co-paths))
-                           (vec 0 "" "")
-                           (clean-git-cmd env-pfx (append (list "-C" wt "checkout" head-sha "--") co-paths))))
-                    (e0 (if (fx= (at rco 0) 0) errs
-                          (cons (cat "failed to checkout sparse snapshot paths at " head-sha ": " (s/trim (at rco 2))) errs)))
-                    (e1 (if (or (not need-docs) (not (fx= (at rco 0) 0)))
-                          e0
-                          (let ((rd (clean-exec-in-dir env-pfx wt path-val
-                                      (list run-abs "--lib-dir" lib-abs doc-abs "--check"))))
-                            (if (fx= (at rd 0) 0) e0
-                              (cons (cat "sync-doc-links --check failed on " head-sha ":\n"
-                                         (s/trim (cat (at rd 1) "\n" (at rd 2)))) e0)))))
-                    (e2 (if (or (not need-budget) (not (fx= (at rco 0) 0)))
-                          e1
-                          (let ((rb (clean-exec-in-dir env-pfx wt path-val
-                                      (list run-abs "--lib-dir" lib-abs pg-abs
-                                            "--check-budget-diff" bud-base-sha))))
-                            (if (fx= (at rb 0) 0) e1
-                              (cons (cat "budgets.json unapproved raise (--check-budget-diff " bud-base-sha "):\n"
-                                         (s/trim (cat (at rb 1) "\n" (at rb 2)))) e1)))))
-                    (e3 (if (or (not need-gpu) (not (fx= (at rco 0) 0)))
-                          e2
-                          (run-wt-gpu-check env-pfx wt tr lib-abs run-abs path-val bud-base-sha head-sha e2)))
-                    (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
-                    (_rm (sh/rm-rf td)))
-               e3))))))))
+                (eff-lean-ext (and need-lean-ext
+                                   (trusted-lean-has-triggers-p env-pfx td tr lib-abs run-abs path-val all-paths)))
+                (_ext-defer (if (and need-lean-ext (not eff-lean-ext) (any-lean-extractor-src-p all-paths))
+                              (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)")
+                              nil)))
+           (if (and (not need-docs) (not need-budget) (not need-gpu) (not eff-lean-ext))
+             (let ((_rm (sh/rm-rf td))) errs)
+             (let* ((full-co (or need-docs eff-lean-ext))
+                    (rw (if full-co
+                          (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt head-sha))
+                          (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
+               (if (not (fx= (at rw 0) 0))
+                 (let ((_rm (sh/rm-rf td)))
+                   (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
+                 (let* ((co-paths (sparse-wt-checkout-paths need-budget need-gpu))
+                        (rco (if (or full-co (null co-paths))
+                               (vec 0 "" "")
+                               (clean-git-cmd env-pfx (append (list "-C" wt "checkout" head-sha "--") co-paths))))
+                        (e0 (if (fx= (at rco 0) 0) errs
+                              (cons (cat "failed to checkout sparse snapshot paths at " head-sha ": " (s/trim (at rco 2))) errs)))
+                        (e1 (if (or (not need-docs) (not (fx= (at rco 0) 0)))
+                              e0
+                              (let ((rd (clean-exec-in-dir env-pfx wt path-val
+                                          (list run-abs "--lib-dir" lib-abs doc-abs "--check"))))
+                                (if (fx= (at rd 0) 0) e0
+                                  (cons (cat "sync-doc-links --check failed on " head-sha ":\n"
+                                             (s/trim (cat (at rd 1) "\n" (at rd 2)))) e0)))))
+                        (e2 (if (or (not need-budget) (not (fx= (at rco 0) 0)))
+                              e1
+                              (let ((rb (clean-exec-in-dir env-pfx wt path-val
+                                          (list run-abs "--lib-dir" lib-abs pg-abs
+                                                "--check-budget-diff" bud-base-sha))))
+                                (if (fx= (at rb 0) 0) e1
+                                  (cons (cat "budgets.json unapproved raise (--check-budget-diff " bud-base-sha "):\n"
+                                             (s/trim (cat (at rb 1) "\n" (at rb 2)))) e1)))))
+                        (e3 (if (or (not need-gpu) (not (fx= (at rco 0) 0)))
+                              e2
+                              (run-wt-gpu-check env-pfx wt tr lib-abs run-abs path-val bud-base-sha head-sha e2)))
+                        (e4 (if (or (not eff-lean-ext) (not (fx= (at rco 0) 0)))
+                              e3
+                              (run-wt-lean-extract-check env-pfx td wt tr lib-abs run-abs bin-dir path-val all-paths verify-lean head-sha trusted-sha e3)))
+                        (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
+                        (_rm (sh/rm-rf td)))
+                   e4))))))))))
 
 ;; Runs committed-range tool checks (`alien-fmt --check --` using preloaded blobs, plus trusted-ref detached checks).
 (def- run-committed-tool-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
                                  (del-paths (list str)) (all-paths (list str)) (blobs any)
-                                 (budget-changed bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+                                 (budget-changed bool) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((aln-files (filter-fmt-aln live-paths nil))
          (e1 (run-batched-fmt-check head-sha aln-files blobs errs))
          (bud "bench/perf_guard/budgets.json")
@@ -1485,9 +1628,141 @@
                e1))
          (need-docs (any-doc-sync-trigger-p all-paths))
          (need-gpu (any-pure-gpu-trigger-p all-paths))
+         (need-lean-ext (any-lean-extract-trigger-p all-paths))
          (need-budget (and (not (contains-str-p del-paths bud))
                            (or (contains-str-p all-paths bud) budget-changed))))
-    (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget need-gpu e2)))
+    (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget need-gpu
+      need-lean-ext all-paths verify-lean e2)))
+
+;; Collect (path . sha) pairs for ALL staged live paths, failing closed if any mode/SHA is missing or symlink-forbidden.
+;; Returns (ok . pairs-or-err).
+(def- collect-all-staged-pairs ((paths (list str)) (modes any) (shas any) (acc (list any))) -> (pair bool any)
+  (if (null paths)
+    (cons t (reverse acc))
+    (let* ((p (car paths))
+           (has-m (has modes p))
+           (mode (if has-m (get modes p) "")))
+      (cond
+        ((or (not has-m) (not (has shas p)))
+         (cons nil (cat "missing staged git mode/SHA for: " p)))
+        ((equal mode "120000")
+         (if (symlink-forbidden-p p)
+           (cons nil (cat "symlink forbidden in staged extraction overlay: " p))
+           (collect-all-staged-pairs (cdr paths) modes shas acc)))
+        (t (collect-all-staged-pairs (cdr paths) modes shas (cons (cons p (get shas p)) acc)))))))
+
+;; Overlay staged live blobs onto detached worktree wt; returns t on success (fails closed on missing blob/write err).
+(def- overlay-staged-blobs ((wt str) (pairs (list any)) (blobs any)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null pairs)
+    t
+    (let ((p (car (car pairs))))
+      (if (not (has blobs p))
+        nil
+        (let* ((dst (cat wt "/" p))
+               (_mk (sh/mkdir-p (sh/dirname dst)))
+               (wok (sh/write-atomic dst (get blobs p) nil)))
+          (if wok (overlay-staged-blobs wt (cdr pairs) blobs) nil))))))
+
+;; Prune empty parent directories under wt after staged deletions so directory->file transitions succeed cleanly.
+(def- prune-empty-parents ((wt str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (or (equal dir wt) (not (s/starts-with dir (cat wt "/"))))
+    t
+    (let ((r (sh/exec-cmd (list "rmdir" dir) "")))
+      (if (fx= (at r 0) 0) (prune-empty-parents wt (sh/dirname dir)) t))))
+
+;; Remove staged deleted paths inside detached worktree wt (including dangling symlinks), pruning empty parents
+;; and failing closed if any removal fails.
+(def- remove-staged-deletes ((wt str) (dels (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null dels)
+    t
+    (let ((dst (cat wt "/" (car dels))))
+      (if (and (or (sh/exists-p dst) (sh/symlink-p dst)) (not (sh/rm-rf dst)))
+        nil
+        (progn
+          (prune-empty-parents wt (sh/dirname dst))
+          (remove-staged-deletes wt (cdr dels)))))))
+
+;; Write NUL-delimited pathspec file for git --pathspec-from-file --pathspec-file-nul (zero ARG_MAX).
+(def- write-nul-pathspec ((fp str) (ps (list str))) -> bool (!fs !try)
+  (let ((nul (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))))
+    (sh/write-atomic fp (if (null ps) "" (cat (s/join-nonempty ps nul) nul)) nil)))
+
+;; Sync staged deletions and additions into detached worktree wt's git index (--literal-pathspecs + --force).
+(def- sync-wt-staged-index ((env-pfx (list str)) (wt str) (td str) (dels (list str)) (lives (list str)))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((del-ok (if (null dels)
+                   t
+                   (let ((df (cat td "/staged_dels.nul")))
+                     (and (write-nul-pathspec df dels)
+                          (fx= (at (clean-git-cmd env-pfx
+                                     (list "--literal-pathspecs" "-C" wt "rm" "--cached" "--quiet"
+                                           "--ignore-unmatch" "--pathspec-from-file" df "--pathspec-file-nul")) 0) 0)))))
+         (add-ok (if (or (not del-ok) (null lives))
+                   del-ok
+                   (let ((af (cat td "/staged_adds.nul")))
+                     (and (write-nul-pathspec af lives)
+                          (fx= (at (clean-git-cmd env-pfx
+                                     (list "--literal-pathspecs" "-C" wt "add" "--force"
+                                           "--pathspec-from-file" af "--pathspec-file-nul")) 0) 0))))))
+    add-ok))
+
+;; Runs targeted zero-Lean extraction-drift check over staged index changes in an isolated detached worktree
+;; (fast --has-triggers pre-check avoids worktree creation on unrelated lib/ edits; deletions applied before overlays;
+;; staged paths synced into wt's index so git ls-files audits newly staged .build_cache/ files too).
+(def- run-staged-lean-extract-check ((tr-sha str) (live-paths (list str)) (del-paths (list str))
+                                     (all-paths (list str)) (modes any) (shas any) (verify-lean bool)
+                                     (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (or (pairp errs) (not (any-lean-extract-trigger-p all-paths)))
+    errs
+    (let* ((cwd0 (sh/cwd))
+           (repo-cwd (if (stringp cwd0) cwd0 "."))
+           (run-abs (resolve-run-bin repo-cwd))
+           (bin-dir (resolve-trusted-bin-dir repo-cwd))
+           (path-val (resolve-trusted-path repo-cwd run-abs))
+           (env-pfx (git-unset-env-prefix))
+           (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
+           (td (sh/mktemp-dir "precommit-lean-"))
+           (tr (cat td "/trusted"))
+           (wt (cat td "/wt"))
+           (tok (extract-trusted-validators env-pfx tr-sha tr t)))
+      (if (not tok)
+        (let ((_rm (sh/rm-rf td)))
+          (cons (cat "failed to archive trusted validators from " tr-sha " for staged Lean extraction check") errs))
+        (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln")))
+          (cond
+            ((not (sh/file-p tr-ext))
+             (let ((_rm (sh/rm-rf td)))
+               (print (cat "[INFO] check_pre_push: trusted ref " tr-sha
+                           " predates tools/scripts/check-lean-extraction.aln; skipping staged extraction gate until landed on main"))
+               errs))
+            ((not (trusted-lean-has-triggers-p env-pfx td tr (cat tr "/lib") run-abs path-val all-paths))
+             (let ((_rm (sh/rm-rf td)))
+               (if (any-lean-extractor-src-p all-paths)
+                 (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)")
+                 nil)
+               errs))
+            (t
+             (let ((rw (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt "HEAD"))))
+               (if (not (fx= (at rw 0) 0))
+                 (let ((_rm (sh/rm-rf td)))
+                   (cons (cat "failed to materialize isolated worktree for staged Lean extraction check: "
+                              (s/trim (at rw 2))) errs))
+                 (let* ((pr (collect-all-staged-pairs live-paths modes shas nil))
+                        (e1 (if (not (car pr))
+                              (cons (cdr pr) errs)
+                              (let* ((pairs (cdr pr))
+                                     (sblobs (read-git-blobs-batch pairs))
+                                     (del-ok (remove-staged-deletes wt del-paths))
+                                     (ov-ok (and del-ok
+                                                 (overlay-staged-blobs wt pairs sblobs)
+                                                 (sync-wt-staged-index env-pfx wt td del-paths live-paths))))
+                                (if (not ov-ok)
+                                  (cons "failed to materialize staged deletes/blobs/index for Lean extraction check" errs)
+                                  (run-wt-lean-extract-check env-pfx td wt tr (cat tr "/lib") run-abs bin-dir
+                                    path-val all-paths verify-lean "staged index" tr-sha errs)))))
+                        (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
+                        (_rm (sh/rm-rf td)))
+                   e1))))))))))
 
 ;; Runs fast, hook-disabled, env-isolated staged budget check using validators archived strictly from `trusted-ref`
 ;; (FAILS CLOSED if `trusted-ref` cannot resolve -- never silently falls back to candidate HEAD!).
@@ -1514,7 +1789,7 @@
                     (td (sh/mktemp-dir "precommit-wt-"))
                     (tr (cat td "/trusted"))
                     (wt (cat td "/wt"))
-                    (tok (extract-trusted-validators env-pfx tr-sha tr)))
+                    (tok (extract-trusted-validators env-pfx tr-sha tr nil)))
                (if (not tok)
                  (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to archive trusted budget validator from " tr-sha) errs))
@@ -1554,9 +1829,10 @@
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`).
 ;; Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver,
 ;; then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
-(def- run-staged-gate ((trusted-ref str)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
-         (tr-sha (resolve-commit-sha tr-name)))
+         (tr-sha (resolve-commit-sha tr-name))
+         (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1"))))
     (if (fx= (len tr-sha) 0)
       (progn (print (cat "check_pre_push --staged: cannot resolve trusted validator ref '" tr-name "' (pass explicit --trusted-ref <rev>)")) 1)
       (let* ((pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
@@ -1590,7 +1866,8 @@
                            ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4))
                            (t e4)))
-                     (errs (reverse e5)))
+                     (e6 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e5))
+                     (errs (reverse e6)))
                 (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) 0)
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
@@ -1599,11 +1876,12 @@
 ;; Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved --
 ;; never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
 (def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool)
-                         (require-ff bool) (force-3 bool)) -> i64 (!io !fs-ro !fs !exec !try)
+                         (require-ff bool) (force-3 bool) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((base0 (resolve-commit-sha base-rev))
          (head-sha (resolve-commit-sha head-rev))
          (tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
-         (trusted-sha (resolve-commit-sha tr-name)))
+         (trusted-sha (resolve-commit-sha tr-name))
+         (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1"))))
     (cond
       ((fx= (len base0) 0)
        (progn (print (cat "check_pre_push: invalid or missing --base commit: " base-rev)) 1))
@@ -1656,7 +1934,7 @@
                        (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
                        (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                        (e4 (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pats e3))
-                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha live-paths del-paths all-paths blobs bud-changed e4))
+                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha live-paths del-paths all-paths blobs bud-changed verify-lean e4))
                        (errs (reverse e5)))
                   (if (null errs)
                     (progn
@@ -1678,33 +1956,35 @@
     (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
 
-;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test err).
+;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test verify-lean err).
 ;; Rejects conflicting `--require-3-llm` + `--skip-review-trailer` flags fail-closed.
 (def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool)
-                 (req-3 bool) (skip-rev bool) (st bool)) -> (vec any)
+                 (req-3 bool) (skip-rev bool) (st bool) (ver-lean bool)) -> (vec any)
   (cond
     ((null args)
      (if (and req-3 skip-rev)
-       (vec nil base head tr-ref staged req-ff req-3 skip-rev st
+       (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean
             "conflicting flags: --require-3-llm cannot be combined with --skip-review-trailer")
-       (vec t base head tr-ref staged req-ff req-3 skip-rev st "")))
+       (vec t base head tr-ref staged req-ff req-3 skip-rev st ver-lean "")))
     ((and (equal (car args) "--base") (pairp (cdr args)))
-     (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st))
+     (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st ver-lean))
     ((and (equal (car args) "--head") (pairp (cdr args)))
-     (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st))
+     (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st ver-lean))
     ((and (equal (car args) "--trusted-ref") (pairp (cdr args)))
-     (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st))
+     (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st ver-lean))
     ((equal (car args) "--staged")
-     (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st))
+     (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st ver-lean))
     ((equal (car args) "--require-ff")
-     (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st))
+     (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st ver-lean))
     ((equal (car args) "--require-3-llm")
-     (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st))
+     (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st ver-lean))
     ((equal (car args) "--skip-review-trailer")
-     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st))
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st ver-lean))
+    ((equal (car args) "--verify-affected-lean")
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev st t))
     ((equal (car args) "--self-test")
-     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t))
-    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st (cat "unknown or incomplete argument: " (car args))))))
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t ver-lean))
+    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st ver-lean (cat "unknown or incomplete argument: " (car args))))))
 
 ;; Verifies positive-allowlist bench data/doc exemption, mode-change gating, UTF-8 text checks, & --require-3-llm.
 (def- st-chk-bench-exempt ((fails i64)) -> i64 !io
@@ -1765,10 +2045,20 @@
                  (any-pure-gpu-trigger-p (list "tools/scripts/check-pure-aln-gpu.aln"))
                  (any-pure-gpu-trigger-p (list "Makefile"))
                  (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
+                 (any-lean-extract-trigger-p (list "lib/wasm_checked.aln"))
+                 (any-lean-extract-trigger-p (list "lib/result.aln"))
+                 (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln"))
+                 (any-lean-extract-trigger-p (list "tools/lean/xa_lean_prelude.aln"))
+                 (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
+                 (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
+                 (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean")
+                 (symlink-forbidden-p "bench/verify/Foo.lean")
+                 (three-llm-path-p "tools/scripts/check-lean-extraction.aln")
                  (not (at raw-ok 1))
                  (at raw-sym 1)
                  (at raw-exe 1)
-                 (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil) 0))
+                 (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil) 0))
+                 (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil) 9)
                  (fx> (len (check-review-trailer "a" "" nil t)) 0))
             "bench data/doc exemption allowlists generated text outputs (100644, zero NULs), gates oracles/fixtures/modes, & honors --require-3-llm"
             fails)))
@@ -1905,12 +2195,12 @@
 
 ;; Main CLI entry point for check_pre_push.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil)))
+  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil nil)))
     (cond
       ((not (at o 0))
-       (progn (print (cat "check_pre_push: " (at o 9))) 2))
+       (progn (print (cat "check_pre_push: " (at o 10))) 2))
       ((at o 8)
        (if (fx= (run-self-test) 0) 0 1))
       ((at o 4)
-       (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main")))
-      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6))))))
+       (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main") (at o 9)))
+      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9))))))

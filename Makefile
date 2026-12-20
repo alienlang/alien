@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm verify-moe verify-dw-gpu test-moe bench-moe
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm verify-moe verify-dw-gpu test-moe bench-moe
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -2767,19 +2767,27 @@ test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-test-hygiene.aln
 
+# Fast zero-Lean parallel extraction-drift gate covering 100% of mechanically extracted Lean files and scripts.
+# Respects JOBS / VERIFY_JOBS and LEAN_EXTRACT_ARGS (e.g., --files, --changed-from, --verify-affected-lean).
+LEAN_EXTRACT_ARGS ?=
+check-lean-extraction: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); \
+	_ej="$${JOBS:-$(VERIFY_JOBS)}"; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-lean-extraction.aln --jobs "$$_ej" $(LEAN_EXTRACT_ARGS)
+
 # Pure-Alien fail-closed pre-commit & pre-push gate (`origin/main..HEAD`; also invoked by `.githooks/pre-commit` & `.githooks/pre-push`).
 PRE_PUSH_BASE ?= origin/main
 export PRE_PUSH_BASE
-check-pre-push: build/alien-compiler build/alien build/alien-run build/alien-fmt
+check-pre-push: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --base "$$PRE_PUSH_BASE" --head HEAD
 
 # Enable repo-managed pre-commit (staged hygiene) & pre-push (push + Reviewed-By: checks) installed outside the
 # working tree under `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*` along with the complete
-# trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`) and an immutable bootstrap `lib/`+`tools/scripts/`.
+# trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `alien-lean`) and an immutable bootstrap `lib/`+`tools/scripts/`.
 # Snapshots are immutable once published and never pruned during install so concurrent installs, included configs, and
 # in-flight hooks can never lose a live generation.
-install-hooks: build/alien-compiler build/alien build/alien-run build/alien-fmt
+install-hooks: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-lean
 	@set -eu; \
 	CDIR=$$(cd "$$(git rev-parse --git-common-dir)" && pwd); \
 	VROOT="$$CDIR/alien-trusted-hooks.d"; \
@@ -2798,9 +2806,10 @@ install-hooks: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	cp -f build/alien "$$STAGE/alien"; \
 	cp -f build/alien-run "$$STAGE/alien-run"; \
 	cp -f build/alien-fmt "$$STAGE/alien-fmt"; \
+	cp -f build/alien-lean "$$STAGE/alien-lean"; \
 	cp -R lib "$$STAGE/lib"; \
 	cp -R tools/scripts "$$STAGE/tools/scripts"; \
-	chmod +x "$$STAGE/pre-commit" "$$STAGE/pre-push" "$$STAGE/alien-compiler" "$$STAGE/alien" "$$STAGE/alien-run" "$$STAGE/alien-fmt"; \
+	chmod +x "$$STAGE/pre-commit" "$$STAGE/pre-push" "$$STAGE/alien-compiler" "$$STAGE/alien" "$$STAGE/alien-run" "$$STAGE/alien-fmt" "$$STAGE/alien-lean"; \
 	PATH="/usr/bin:/bin" "$$STAGE/alien-run" --lib-dir "$$STAGE/lib" "$$STAGE/tools/scripts/check_pre_push.aln" --self-test >/dev/null; \
 	VDIR=$$(mktemp -d "$$VROOT/v-XXXXXXXX"); \
 	rmdir "$$VDIR"; \
