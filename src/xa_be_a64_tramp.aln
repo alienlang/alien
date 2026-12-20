@@ -1409,7 +1409,7 @@
          (o2-real (if fs-p (cdr o2) o2))
          (td8 (if (fx> (xa-list-len td) 8) (nth 8 td) nil)))
     (if (not (and (xa-tgt-a64-p td) (not lib-p) (not has-hdr-p) (not check-p) (not fs-p)
-                  (not (eq o2-real 'o0)) (not (eq o2-real 'size))
+                  (null o2-real)
                   (not (xa-tgt-shared-rt-p td)) (null td8)
                   (fx>= (xa-list-len forms) 2048)))
       nil
