@@ -691,24 +691,25 @@
        (values (xct-viol c (cat (xcb-where c idx) ": invalid source register in ALU (fail closed)")) st 3 nil))
       (t
        (let* ((same (and (not ri) (fx= d s2)))
-              (a (xcb-reg st d))
-              (b (if ri (xct-const s2) (xcb-reg st s2))))
+              (a0 (xcb-reg st d))
+              (b0 (if ri (xct-const s2) (xcb-reg st s2))))
          (if (and same (or (fx= op 27) (fx= op 24) (fx= op 280)))
            (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
-           (bind (r0 src) (xcb-alu op a b (and (fx= op 31) (fx= s2 -8)))
-             (let* ((k (cond ((fx= op 11) s2) ((fx= op 12) (xcb-fx-sub 0 s2)) (t nil)))
-                    (r (if (null k) r0 (xcb-so-imm (xcb-imm-add a k) a k)))
-                    (rsp-ovf (and (fx= d 4) (null (xct-so r))
-                                  (or (and (or (fx= op 23) (fx= op 24)) (not (null (xct-so a))) (xct-known-p b))
-                                      (and (fx= op 23) (not (null (xct-so b))) (xct-known-p a)))))
-                    (fs
-                      (if (or (fx= op 37) (fx= op 283))
-                        (or (at (xcb-flags st) 0) (xct-s a) (xct-s b))
-                        (or (xct-s a) (xct-s b))))
-                    (st2 (xcb-set-flags (xcb-off-vn (xcb-set-vn st d r (xcb-fresh idx)) (xcb-vn st d) k idx) fs src)))
-               (if rsp-ovf
-                 (values (xct-viol c (cat (xcb-where c idx) ": rsp arithmetic offset overflow (fail closed)")) st 3 nil)
-                 (values c st2 0 nil))))))))))
+           (bind (c1 a b) (xcb-alu-alloca-ops c st op d a0 b0 same)
+             (bind (r0 src) (xcb-alu op a b (and (fx= op 31) (fx= s2 -8)))
+               (let* ((k (cond ((fx= op 11) s2) ((fx= op 12) (xcb-fx-sub 0 s2)) (t nil)))
+                      (r (if (null k) r0 (xcb-so-imm (xcb-imm-add a k) a k)))
+                      (rsp-ovf (and (fx= d 4) (null (xct-so r))
+                                    (or (and (or (fx= op 23) (fx= op 24)) (not (null (xct-so a))) (xct-known-p b))
+                                        (and (fx= op 23) (not (null (xct-so b))) (xct-known-p a)))))
+                      (fs
+                        (if (or (fx= op 37) (fx= op 283))
+                          (or (at (xcb-flags st) 0) (xct-s a) (xct-s b))
+                          (or (xct-s a) (xct-s b))))
+                      (st2 (xcb-set-flags (xcb-off-vn (xcb-set-vn st d r (xcb-fresh idx)) (xcb-vn st d) k idx) fs src)))
+                 (if rsp-ovf
+                   (values (xct-viol c1 (cat (xcb-where c1 idx) ": rsp arithmetic offset overflow (fail closed)")) st 3 nil)
+                   (values c1 st2 0 nil)))))))))))
 
 ;; a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies); guards non-fixnum and FX_MIN.
 (def xcb-imm-add (a k)
@@ -736,24 +737,27 @@
       st1)))
 
 ;; Apply f to every scalar register and active block-local aligned pure-public-scalar stack slot holding value number vn.
+;; Uses unordered `map-fold` over `loc` (`O(V)`) rather than sorting keys (`O(V log V)`): each register/slot key is distinct.
 (def xcb-vn-map (st sp vn f)
   (if (null vn)
     st
-    (xav-list-fold (lambda (acc k) -> any
-                     (cond
-                       ((and (numberp k) (equal (get (at acc 3) k) vn))
-                        (let ((v (xcb-reg acc k)))
-                          (if (or (not (null (xct-rs v))) (not (null (xct-so v)))) acc (xcb-set-vn acc k (funcall f v) vn))))
-                       ((and (stringp k) (xav-str-starts-with-p k "sv"))
-                        (let ((e (get (at acc 3) k)))
-                          (if (and (pairp e) (equal (cdr e) vn) (numberp (car e)) (xcb-active-slot-p sp (car e)))
-                            (let ((v (xcb-slot acc sp (car e))))
-                              (if (or (xct-s v) (not (null (xct-rs v))) (not (null (xct-so v))))
-                                acc
-                                (vec (at acc 0) (at acc 1) (put (at acc 2) (car e) (funcall f v)) (at acc 3))))
-                            acc)))
-                       (t acc)))
-                   st (map-keys (at st 3)))))
+    (map-fold
+      (lambda (acc k kv) -> any
+        (cond
+          ((and (numberp k) (equal kv vn))
+           (let ((v (xcb-reg acc k)))
+             (if (or (not (null (xct-rs v))) (not (null (xct-so v))))
+               acc
+               (vec (put (at acc 0) k (funcall f v)) (at acc 1) (at acc 2) (at acc 3)))))
+          ((and (stringp k) (xav-str-starts-with-p k "sv"))
+           (if (and (pairp kv) (equal (cdr kv) vn) (numberp (car kv)) (xcb-active-slot-p sp (car kv)))
+             (let ((v (xcb-slot acc sp (car kv))))
+               (if (or (xct-s v) (not (null (xct-rs v))) (not (null (xct-so v))))
+                 acc
+                 (vec (at acc 0) (at acc 1) (put (at acc 2) (car kv) (funcall f v)) (at acc 3))))
+             acc))
+          (t acc)))
+      st (at st 3))))
 
 ;; Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
 (def xcb-step-shift-k ((c xai-cfg-map) st ins (idx i64))
@@ -808,11 +812,9 @@
               (va0 (xcb-vn st r1))
               (vb (if ri nil (xcb-vn st s2)))
               (same (or (and (not ri) (fx= r1 s2)) (and (not (null va0)) (equal va0 vb))))
-              (s (or (xct-s a) (xct-s b)))
-              (va (if (and cmp-p (null va0)) (xcb-fresh idx) va0))
-              (st1 (if (and cmp-p (null va0)) (xcb-set-vn st r1 a va) st)))
+              (s (or (xct-s a) (xct-s b))))
          (cond
-           (cmp-p (values c (xcb-set-flags-xk st1 s (xcb-cmp-src a b same) (cons va (xcb-bnd b)) (xcb-small-k b)) 0 nil))
+           (cmp-p (values c (xcb-cmp-flags st s r1 s2 ri a b va0 same idx) 0 nil))
            ((and (fx= op 28) (fx= r1 s2) (not (null va0)))
             (values c (xcb-set-flags-x st s (xcb-logic-src a) (cons va0 "sgn")) 0 nil))
            (t (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil))))))))
@@ -927,19 +929,21 @@
            ((not (xav-i32-ok-p disp))
             (values (xct-viol c (cat (xcb-where c idx) ": indexed lea displacement out of x86-64 i32 range (fail closed)")) st 3 nil))
            (t
-            (let* ((bv (xcb-reg st b))
+            (let* ((bv0 (xcb-reg st b))
                    (ixr0 (xcb-reg st ix))
-                   (ixr (if (and (xcb-idx-nn-p st ix) (xct-scalar-p ixr0)) (xct-with-nn ixr0) ixr0))
-                   (ixv (xct-shl-k ixr sc))
-                   (dv (xct-const disp))
-                   (s1 (xct-addsub bv ixv nil))
-                   (sum (xct-addsub s1 dv nil))
-                   (rsp-ovf (and (fx= d 4) (null (xct-so sum)) (xct-known-p dv)
-                                 (or (and (not (null (xct-so bv))) (xct-known-p ixv))
-                                     (and (not (null (xct-so ixv))) (xct-known-p bv))))))
-              (if rsp-ovf
-                (values (xct-viol c (cat (xcb-where c idx) ": rsp lea offset overflow (fail closed)")) st 3 nil)
-                (values c (xcb-set st d (if (fx= op 287) (xct-zext sum 32) (xct-with-rs sum (xct-rs-union (xct-rs bv) (xct-rs sum)) (xct-so sum)))) 0 nil)))))))
+                   (ixr1 (if (and (xcb-idx-nn-p st ix) (xct-scalar-p ixr0)) (xct-with-nn ixr0) ixr0)))
+              (bind (c2 bv ixr) (xcb-lea-alloca-ops c st op d sc bv0 ixr1)
+                (let* ((ixv (xct-shl-k ixr sc))
+                       (s1 (if (and (not (null (xct-so bv))) (xct-known-p ixr))
+                             (xcb-so-imm (xct-addsub bv ixv nil) bv (fxshl (xct-ko ixr) sc))
+                             (xct-addsub bv ixv nil)))
+                       (sum (xcb-so-imm (xcb-imm-add s1 disp) s1 disp))
+                       (rsp-ovf (and (fx= d 4) (null (xct-so sum))
+                                     (or (and (not (null (xct-so bv))) (xct-known-p ixr))
+                                         (and (not (null (xct-so ixv))) (xct-known-p bv))))))
+                  (if rsp-ovf
+                    (values (xct-viol c2 (cat (xcb-where c2 idx) ": rsp lea offset overflow (fail closed)")) st 3 nil)
+                    (values c2 (xcb-set st d (if (fx= op 287) (xct-zext sum 32) (xct-with-rs sum (xct-rs-union (xct-rs bv) (xct-rs sum)) (xct-so sum)))) 0 nil)))))))))
       ((fx= op 141)
        (if (not (and (fx= al 2) (xav-reg-ok-p (nth 1 ins))))
          (values (xct-viol c (cat (xcb-where c idx) ": invalid register in movzx8 (fail closed)")) st 3 nil)
@@ -1128,13 +1132,7 @@
        (if (or (not (fx= al 4)) (not (xav-i32-ok-p (nth 3 ins))))
          (values (xct-viol c (cat (xcb-where c idx) ": mov-mi64 immediate out of x86-64 i32 range (fail closed)")) st 3 nil)
          (xcb-st c st idx (nth 1 ins) -1 (nth 2 ins) 8 (xct-const (nth 3 ins)))))
-      ((fx= op 388)
-       (if (or (not (fx= al 4)) (not (xav-reg-ok-p (nth 1 ins))))
-         (values (xct-viol c (cat (xcb-where c idx) ": malformed cmp-rm operand (fail closed)")) st 3 nil)
-         (bind (c2 b) (xcb-load-sc c st (nth 2 ins) -1 1 (nth 3 ins) 8 nil idx)
-           (let* ((r1 (nth 1 ins)) (a (xcb-reg st r1)) (va0 (xcb-vn st r1)) (va (if (null va0) (xcb-fresh idx) va0)))
-             (values c2 (xcb-set-flags-xk (if (null va0) (xcb-set-vn st r1 a va) st)
-                                          (or (xct-s a) (xct-s b)) (xcb-cmp-src a b nil) (cons va (xcb-bnd b)) (xcb-small-k b)) 0 nil)))))
+      ((fx= op 388) (xcb-step-cmp-rm c st ins idx))
       ((or (fx= op 41) (fx= op 43) (fx= op 248) (fx= op 45) (fx= op 188) (fx= op 389))
        (if (not (or (fx= al 4) (fx= al 5)))
          (values (xct-viol c (cat (xcb-where c idx) ": malformed indexed GPR store arity (fail closed)")) (xcb-drop-sv st) 3 nil)
@@ -1976,54 +1974,26 @@
                  c)))
       (xcb-jcc-out c c1 (xcb-edge-states st (xcb-sp st) cc fl) ins idx dec tgt local))))
 
-;; Tighten exclusive unsigned upper bound (slot 12) on registers/slots holding the compared VN when an unsigned
-;; compare edge proves `0 <=u x < u`, or a signed compare edge proves `x <s u` on an already non-negative `x`.
-(def xcb-uub-refine (st sp fl (cc str) (taken-p bool))
-  (let* ((x (at fl 2))
-         (k (xcb-flags-k fl))
-         (uns-u (cond
-                  ((or (at fl 0) (not (pairp x)) (null k)) nil)
-                  ((and (not taken-p) (equal cc "ae")) k)
-                  ((and (not taken-p) (equal cc "a")) (fx+ k 1))
-                  ((and taken-p (equal cc "b")) k)
-                  ((and taken-p (equal cc "be")) (fx+ k 1))
-                  (t nil)))
-         (sgn-u (cond
-                  ((or (not (null uns-u)) (at fl 0) (not (pairp x)) (null k)) nil)
-                  ((and (not taken-p) (equal cc "ge")) k)
-                  ((and (not taken-p) (equal cc "g")) (fx+ k 1))
-                  ((and taken-p (equal cc "l")) k)
-                  ((and taken-p (equal cc "le")) (fx+ k 1))
-                  (t nil)))
-         (u (if (not (null uns-u)) uns-u sgn-u))
-         (need-nn (null uns-u)))
-    (if (or (null u) (fx<= u 0))
-      st
-      (xcb-record-au-di st
-        (xcb-vn-map st sp (car x)
-                    (lambda (v)
-                      (if (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v)))
-                        (let ((old (xct-uub v)))
-                          (put (xct-with-nn v) 12 (if (and (numberp old) (fx< old u)) old u)))
-                        v)))
-        (car x) u need-nn))))
-
 ;; (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity, upper-bound
 ;; facts, signed upper bounds, and callee return-0 definite-init (`diz`) facts on `== 0` / `!= 0` edges.
 (def xcb-edge-states (st sp (cc str) fl)
   (let* ((x (at fl 2))
          (sg (and (not (at fl 0)) (pairp x) (equal (cdr x) "sgn")))
          (ztest (and (not (at fl 0)) (pairp x) (or sg (equal (xcb-flags-k fl) 0))))
-         (f0 (xcb-uub-refine
-               (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "s")) (xcb-sgn-refine st sp (car x)) st)
-                                              sp (or (equal cc "ae") (equal cc "a")) fl)
-                              sp fl (or (equal cc "ge") (equal cc "g")))
-               sp fl cc nil))
-         (t0 (xcb-uub-refine
-               (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "ns")) (xcb-sgn-refine st sp (car x)) st)
-                                              sp (or (equal cc "b") (equal cc "be")) fl)
-                              sp fl (or (equal cc "l") (equal cc "le")))
-               sp fl cc t)))
+         (f0 (xcb-rev-edge-refine
+               (xcb-uub-refine
+                 (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "s")) (xcb-sgn-refine st sp (car x)) st)
+                                                sp (or (equal cc "ae") (equal cc "a")) fl)
+                                sp fl (or (equal cc "ge") (equal cc "g")))
+                 sp fl cc nil)
+               sp cc fl nil))
+         (t0 (xcb-rev-edge-refine
+               (xcb-uub-refine
+                 (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "ns")) (xcb-sgn-refine st sp (car x)) st)
+                                                sp (or (equal cc "b") (equal cc "be")) fl)
+                                sp fl (or (equal cc "l") (equal cc "le")))
+                 sp fl cc t)
+               sp cc fl t)))
     (cons (if (and ztest (equal cc "ne")) (xcb-apply-diz f0 sp (car x)) f0)
           (if (and ztest (equal cc "e")) (xcb-apply-diz t0 sp (car x)) t0))))
 
@@ -2333,7 +2303,10 @@
 ;; Widen a register map for call contexts once a function has many contexts (preserving `"di"` and `"diz"` sets).
 (def xcb-widen-map ((m xct-amap)) -> xct-amap
   (map-fold (lambda ((acc xct-amap) k v) -> xct-amap
-              (if (equal k "alfld") acc (put acc k (if (or (equal k "di") (equal k "diz") (equal k "alwm") (equal k "ukill")) v (xct-widen v)))))
+              (if (equal k "alfld") acc
+                (put acc k (if (or (equal k "di") (equal k "diz") (equal k "alwm") (equal k "ukill")
+                                   (equal k "lr-reg") (equal k "lr-slot") (equal k "tcself"))
+                             v (xct-widen v)))))
             (map) m))
 
 ;; Per-round memo/replay key for MIR function lbl, entry alignment spmod, and entry register map regs.
@@ -2525,8 +2498,12 @@
 
 ;; Step-level 61-bit coordinate fail-closed unit checks for store, load, push/pop, rsp ALU/lea/align, and call/user-call.
 (def- xcb-coord-step-selftest-ok-p ((c0 xai-cfg-map) st-min st-max7 (fmin i64)) -> bool
-  (let ((st-min-r6 (xcb-set st-min 6 (xct-const 16)))
-        (st-max7-r6 (xcb-set st-max7 6 (xct-const 0))))
+  (let* ((st-min-r6 (xcb-set st-min 6 (xct-const 16)))
+         (st-max7-r6 (xcb-set st-max7 6 (xct-const 0)))
+         (fmax7 (xct-so (xcb-reg st-max7 4)))
+         (st-max64k (xcb-set-sp st-max7 (fx- fmax7 65533)))
+         (st-max64k-r8193 (xcb-set st-max64k 6 (xct-const 8193)))
+         (st-max64k-r8192 (xcb-set st-max64k 6 (xct-const 8192))))
     (bind (cs _s) (xcb-store-vn c0 st-max7 4 -1 0 8 (xct-sec) nil 0)
       (bind (cl vl) (xcb-load c0 st-max7 4 -1 8 8 nil 0)
         (bind (cp _s1 _c1 _t1) (xcb-step-stack c0 st-min (list 18 0) 0)
@@ -2535,13 +2512,17 @@
               (bind (ca _s4 _c4 _t4) (xcb-step-rsp c0 st-min (list 31 4 -16) 0)
                 (bind (cm _s5 _c5 _t5) (xcb-step-mov c0 st-min (list 14 4 4 -16) 0)
                   (bind (cx _s6 _c6 _t6) (xcb-step-mov c0 st-max7-r6 (list 148 4 4 6 0 16) 0)
-                    (bind (cd _s7 _c7 _t7) (xcb-step-alu c0 st-min-r6 (list 24 4 6) 0)
-                      (bind (cc _s8 _c8 _t8) (xcb-step-call c0 st-min (list 9 "xfn_u") 0)
-                        (bind (cu _s9) (xcb-user-call c0 st-min "xfn_u" fmin nil 0)
-                          (and (pairp (get cs "viol")) (pairp (get cl "viol")) (xct-s vl)
-                               (pairp (get cp "viol")) (pairp (get co "viol")) (pairp (get cr "viol"))
-                               (pairp (get ca "viol")) (pairp (get cm "viol")) (pairp (get cx "viol"))
-                               (pairp (get cd "viol")) (pairp (get cc "viol")) (pairp (get cu "viol"))))))))))))))))
+                    (bind (cx2 _s6b _c6b _t6b) (xcb-step-mov c0 st-max64k-r8193 (list 148 4 4 6 3 0) 0)
+                      (bind (cx3 s6c _c6c _t6c) (xcb-step-mov c0 st-max64k-r8192 (list 148 4 4 6 3 0) 0)
+                        (bind (cd _s7 _c7 _t7) (xcb-step-alu c0 st-min-r6 (list 24 4 6) 0)
+                          (bind (cc _s8 _c8 _t8) (xcb-step-call c0 st-min (list 9 "xfn_u") 0)
+                            (bind (cu _s9) (xcb-user-call c0 st-min "xfn_u" fmin nil 0)
+                              (and (pairp (get cs "viol")) (pairp (get cl "viol")) (xct-s vl)
+                                   (pairp (get cp "viol")) (pairp (get co "viol")) (pairp (get cr "viol"))
+                                   (pairp (get ca "viol")) (pairp (get cm "viol")) (pairp (get cx "viol"))
+                                   (pairp (get cx2 "viol")) (xav-str-contains-p (car (get cx2 "viol")) "rsp lea offset overflow")
+                                   (null (get cx3 "viol")) (equal (xct-so (xcb-reg s6c 4)) (fx+ fmax7 3))
+                                   (pairp (get cd "viol")) (pairp (get cc "viol")) (pairp (get cu "viol"))))))))))))))))))
 
 ;; Run Level B rounds until the region store, TCB map and call summaries are stable (bounded).
 (def xcb-rounds ((c xai-cfg-map) (lbl str) st (n i64)) -> xai-cfg-map

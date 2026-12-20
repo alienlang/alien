@@ -1352,14 +1352,19 @@
          (r2 (if (has r1 "diz") (put r1 "diz" (xcb-di-drop-pfx (xcb-di-drop-pfx (get r1 "diz") pfx) "au:")) r1)))
     r2))
 
+;; Tail-recursive O(1) scan over physical registers `r..30` for `xcb-vn-refinable-p` (avoids O(V log V) `map-keys`).
+(def- xcb-vn-refinable-scan (st loc (vn str) (need-nn bool) (r i64)) -> bool
+  (cond
+    ((fx> r 30) nil)
+    ((and (equal (get loc r) vn)
+          (let ((v (xcb-reg st r)))
+            (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v)))))
+     t)
+    (t (xcb-vn-refinable-scan st loc vn need-nn (fx+ r 1)))))
+
 ;; True when any register in `st` holding VN `vn` is a public scalar satisfying `(or (not need-nn) (xct-nn v))`.
 (def- xcb-vn-refinable-p (st (vn str) (need-nn bool)) -> bool
-  (xav-list-any-p
-    (lambda (k) -> bool
-      (and (numberp k) (equal (get (at st 3) k) vn)
-           (let ((v (xcb-reg st k)))
-             (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v))))))
-    (map-keys (at st 3))))
+  (xcb-vn-refinable-scan st (at st 3) vn need-nn 0))
 
 ;; Record `"au:<r>:<u>"` in `st1`'s `"di"` map when `xcb-uub-refine` refined an entry-register VN `"e0r<r>"`.
 (def xcb-record-au-di (st st1 vn (u i64) (need-nn bool))
