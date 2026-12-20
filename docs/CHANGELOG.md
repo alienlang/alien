@@ -4,6 +4,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 **Coverage:** `2026-12-02` through `2026-12-19` (`18` complete days, `5,560` first-parent commits on `main`).
 
+## Notable Landings (2026-12-20, In Progress)
+
+- **Pure-`.aln` Burn-Down & Test-Helper Dedup (`8c3be34895`, `0c71b8493f`, `58535b74d7`, `88b099a7bc`):** Retired `-1,237` C/H LOC in OS Wave 3C (`boot_x64`/`smp_net_x64` CLI/bench -> pure `.aln`), `-2,009` non-`.aln` LOC (`-4,677 B` `-Os .text`) in DB-Mobile JNI/Core Wave 3A, `-4,473` non-`.aln` LOC in Touch Android Wave 3A (bringing Mobile cumulative retirement to `-16,769` non-`.aln` LOC across 9 waves), and deduplicated `-1,960` LOC under `tests/` (Quality Wave 2B).
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-19](changelog/2026-12-19.md)** (317 commits): Alien shipped per-compile Lean 4.36.0 [Translation Validation](TRANSLATION-VALIDATION.md) (`--verify-compile`), structured [`--opt-notes`](ALIEN-OPT-NOTES-DESIGN.md) diagnostics, 100% pure `.aln -> PTX` Hopper `sm_90a` kernels (`-56.8k` C LOC, [Tier P1-B](ALIEN-P1B-PURE-ALN-DESIGN.md)), five dual-arch GPU engines ([AlienVLM](ALIEN-VLM.md), [AlienDiffusion](ALIEN-DIFFUSION.md), [AlienMoE](ALIEN-MOE-DESIGN.md), [AlienServe-Scale](ALIEN-SERVE-SCALE-DESIGN.md) TP=2, [AlienDW-GPU](ALIEN-DW-GPU-DESIGN.md)), and cross-target x86-64/AArch64/Wasm32 SIMD parity (clean-room inspiration credited to [anthropics/rattle](https://github.com/anthropics/rattle)). Stdlib geomean reached `2.10x` best native (`2.24x` C, `2.35x` Rust), AWFY hit `13/14 #1` vs Clang, [OpenTelemetry](ALIEN-OTEL-GUIDE.md) Waves 5-6 swept W3a/W5 `#1` (thanks to [@richardhp](https://github.com/richardhp) for [#5](https://github.com/alienlang/alien/issues/5)), head-to-head [`bench/rattle`](../bench/rattle/README.md) climbed to `33 #1 / 2 Tie / 28 Active WIP`, and Linux AlienFS R8 streaming mount memory checks were stabilized (thanks to [@diopisemou](https://github.com/diopisemou) for [#6](https://github.com/alienlang/alien/pull/6)).
