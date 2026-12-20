@@ -1695,14 +1695,20 @@
                        (b1 (if (fx= (map-len sm) 0) b0 (xa-air-opt-apply-subst-blks b0 0 nb sm nil))))
                   (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn b1 blkidx)))))))))))
 
-;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil (O(1) with Euler `dom`).
 (def xa-air-uiv2-fixword-src (av (b i64) valtbl blocks idom)
-  (let ((st (xa-air-opt-licm-site av valtbl blocks)))
-    (if (or (null st) (null (nth 1 st)) (not (xa-air-v-dom-p (nth 0 st) b idom))) nil
-      (let* ((ins (nth 1 st)) (as (xa-air-inst-args ins)))
-        (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
-                 (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
-          (xa-air-v-op-arg1 (car as)) nil)))))
+  (let ((e (if (null valtbl) nil (get valtbl av))))
+    (if (not (and (pairp e) (numberp (nth 3 e)) (numberp (nth 4 e))
+                  (fx>= (nth 3 e) 0) (fx< (nth 3 e) (vec-len blocks)) (fx>= (nth 4 e) 0)))
+      nil
+      (let* ((db (nth 3 e)) (i (nth 4 e)) (iv (xa-air-blk-insts (vec-ref blocks db))))
+        (if (fx>= i (vec-len iv)) nil
+          (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+            (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
+                     (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var)
+                     (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) av)
+                     (xa-air-v-dom-p db b idom))
+              (xa-air-v-op-arg1 (car as)) nil)))))))
 
 ;; Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
 (def xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)

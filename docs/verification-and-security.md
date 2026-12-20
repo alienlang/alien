@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **285** Lean 4 proof files prove **12,203 public / 16,397 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **285** Lean 4 proof files prove **12,209 public / 16,403 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tv-x86`, `make verify-tv-validators`
@@ -718,9 +718,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
   - **Files:** 4
-  - **Public Theorems:** 62
-  - **Total Theorems:** 106
-  - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean 4.36.0 and runs Init-only proofs over all 37 live byte-identical `alien-lean`-extracted production functions from [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), [`lib/zstd_huff.aln`](../lib/zstd_huff.aln), [`lib/zstd.aln`](../lib/zstd.aln), and [`lib/zstd_seq.aln`](../lib/zstd_seq.aln) -- `fse-symbol/width/base`, `valid-fse-kind?`, `max-log-for-kind`, `fse-spread-step`, `literal-code`, `match-code`, `pack-len-entry`, `pack-off-entry`, `decorate-entry`, `pack-len-1280`, `pack-off-1280`, `decorate-entry-1280`, `len-code-1280-vec`, `default-lut-1280-vec`, `default-raw-vec`, `step-to`, `bits-at`, `pack-tab2-entry`, `huff-gap-valid?`, `window-size`, `skip-frame-in`, `after-block`, `block-max-for-frame`, `validate-block-header`, `validate-frame-params`, `clamp-hint`, `seq-err`, `block-limit`, `resolve-offset-rep/dist`, `next-repeat-c/d`, `charge-work-ok?`, `next-u8-cap`, `can-enter-leaf?`, every one directly proved and backed by single-source production calls across RLE/predefined/compressed FSE and streaming/budgeted APIs -- plus explicitly scoped operational Lean models for FSE state-transition bounds, canonical Huffman rank disjointness & `quad4` u32 pairing, bytewise/chunk-doubling/RLE-broadcast match-copy equivalence, and `seq-u8-leaf` 40-byte trailer disjointness; frozen statement contracts in `ZstdFseHuffContract.txt` & `ZstdSeqFrameContract.txt`, 100% `#print axioms`-audited, and 12/12 target-pinned real-production `.aln` mutant rejections via [`test-zstd-mutants.aln`](../bench/verify/zstd/test-zstd-mutants.aln))
+  - **Public Theorems:** 68
+  - **Total Theorems:** 112
+  - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean 4.36.0 and runs Init-only proofs over all 37 live byte-identical `alien-lean`-extracted production functions from [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), [`lib/zstd_huff.aln`](../lib/zstd_huff.aln), [`lib/zstd.aln`](../lib/zstd.aln), and [`lib/zstd_seq.aln`](../lib/zstd_seq.aln) -- `fse-symbol/width/base`, `valid-fse-kind?`, `max-log-for-kind`, `fse-spread-step`, `literal-code`, `match-code`, `pack-len-entry`, `pack-off-entry`, `decorate-entry`, `pack-len-1280`, `pack-off-1280`, `decorate-entry-1280`, `len-code-1280-vec`, `default-lut-1280-vec`, `default-raw-vec`, `step-to`, `bits-at`, `pack-tab2-meta`, `huff-gap-valid?`, `window-size`, `skip-frame-in`, `after-block`, `block-max-for-frame`, `validate-block-header`, `validate-frame-params`, `clamp-hint`, `seq-err`, `block-limit`, `resolve-offset-rep/dist`, `next-repeat-c/d`, `charge-work-ok?`, `next-u8-cap`, `can-enter-leaf?`, every one directly proved and backed by single-source production calls across RLE/predefined/compressed FSE and streaming/budgeted APIs -- plus explicitly scoped operational Lean models for FSE state-transition bounds, canonical Huffman rank disjointness, pre-biased `ap57` cursor / live pre-shift `((w ||| 1) <<< sh)` sentinel + `(ap57 ||| 7) - (sh + c) = ap57 - c` recovery / five-`u16` store sequence & split `tab2`/`meta2` packing (including the width-11 single-symbol arm), bytewise/chunk-doubling/RLE-broadcast/`dist==3` 20B-tiling match-copy equivalence, pre-biased `bit57` sequence refill bounds, packed `err = 5` continuation roundtrip, and `seq-u8-leaf` 256-byte slack / 128-byte literal / 64-byte dict-match / 40-byte trailer disjointness; frozen statement contracts in `ZstdFseHuffContract.txt` & `ZstdSeqFrameContract.txt`, 100% `#print axioms`-audited, and 12/12 target-pinned real-production `.aln` mutant rejections via [`test-zstd-mutants.aln`](../bench/verify/zstd/test-zstd-mutants.aln))
 - **AlienFSM Constrained Decoding & Speculative Tree Verifier:**
   - **Directory / Files:** [`bench/verify/fsm/`](../bench/verify/fsm/) (`AlienFSM/Spec`, `AlienFSM/Bitmask`, `AlienFSM/RollbackSpeculative`, `AlienFSM/Audit`)
   - **Files:** 4
@@ -838,8 +838,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **285**
-  - **Public Theorems:** **12,203**
-  - **Total Theorems:** **16,397**
+  - **Public Theorems:** **12,209**
+  - **Total Theorems:** **16,403**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

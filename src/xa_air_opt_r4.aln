@@ -2258,7 +2258,7 @@
                  (xa-air-r2-apply-edits b1 0 nb (put (map) 0 ne0) nil))
                b1)))
     (if (and (null dp) (not (cdr r))) fn
-      (let* ((na (if (null dp) (xa-air-fn-attrs fn) (xa-air-ipa-ub-strip-attr (xa-air-fn-attrs fn) nil)))
+      (let* ((na (if (null dp) (xa-air-fn-attrs fn) (xa-air-ipa-ub-remap-drop (xa-air-fn-attrs fn) (car dp) nil)))
              (f1 (xa-air-mk-fn (xa-air-fn-name fn) ps1 (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                    b2 (map) nil (map) na)))
         (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn f1 b2))))))
