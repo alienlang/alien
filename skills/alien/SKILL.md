@@ -166,7 +166,7 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - Run `make check-perf-guard-quick` (or full `make check-perf-guard` for compiler/runtime/stdlib hot-path changes) before pushing; tighten `budgets.json` via `make check-perf-guard RATCHET=1` when code gets faster or smaller.
   - Keep optional features strictly opt-in; use `build/alien` flags `--wasm-strip`, `--wasm-compact`, `--wasm-no-eh`, and `--lib-shared-rt` for lean native/Wasm32 builds (and `examples/touch/touch_cli.aln build --release --aot-only` for zero-VM AlienTouch release bundles).
 - **Repository Conventions (When Contributing to `alienlang/alien`):**
-  - Reuse existing `lib/` modules before adding new ones; write new developer scripts in executable `.aln` (`#!/usr/bin/env alien-run`).
+  - Reuse existing [`lib/`](../../lib/) modules before adding new ones; write new developer scripts in executable `.aln` (`#!/usr/bin/env alien-run`).
   - Respect size caps: `lib/**/*.aln <= 2,000` LOC, `src/*.aln` and `tools/**/*.aln <= 3,000` LOC, every function `<= 150` LOC (target `<= 80-100` LOC).
   - Put a concise 1-2 line why/what `;;` docblock directly above every top-level definition (no blank line between docblock and definition; no signature repetition).
   - If editing compiler modules under `src/xa_*.aln`: stay Stage-0 compliant (`def`, `let`/`let*`, `->>`, `cond`, no non-tail self-recursion), run `make assemble` (and `make templates` if runtime routines changed), and verify byte-identical Stage-2 == Stage-3 fixed point.

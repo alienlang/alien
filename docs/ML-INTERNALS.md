@@ -765,7 +765,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Alien-ML pairs runtime test suites with **end-to-end machine-checked verification**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### Lean 4 `0 sorry` Proof Corpus (600 Theorems)
+### Lean 4 `0 sorry` Proof Corpus (625 Theorems)
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
@@ -872,7 +872,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 ### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
 
 - **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln), [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln), [`tests/ml/m10_formal_gpu_proofs_test.aln`](../tests/ml/m10_formal_gpu_proofs_test.aln)):
-  - All 10 extracted Lean 4 modules (`209` theorems) + 5 hand-modeled Lean 4 suites (`391` theorems in `bench/verify/ml/*.lean`) = **`600` theorems, `0 sorry`**, plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU proofs.
+  - All 10 extracted Lean 4 modules (`209` theorems) + 5 hand-modeled Lean 4 suites (`416` theorems in `bench/verify/ml/*.lean`) = **`625` theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU proofs.
   - Exhaustive **`65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h`.
 - **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
 - **Certified Fusion Translation Validation** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.
