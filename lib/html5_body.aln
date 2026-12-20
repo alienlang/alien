@@ -36,16 +36,18 @@
       (if (and (fx= (d/reg m1 res) 0) (fx= (d/reg m1 frag) 1) (fx>= ctx 0) (d/is-tag? m1 ctx (tg/tag template)))
         (d/set-reg m1 res 1) m1)))
 
-  ;; Closes a p element when one is in button scope (O(1) no-op when np <= 0).
+  ;; Closes a p element when one is in button scope (O(1) no-op when no p is open).
   (def- close-p-if ((m !i64-vec)) -> !i64-vec
-    (if (fx<= (d/reg m np) 0) m
+    (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m
       (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
         (if (fx= (d/reg m1 res) 1) (d/close-p m1) m1))))
 
-  ;; Pops known top-of-stack non-p element cur (sp > 0) directly in two writes without pop-open/np-adjust overhead.
-  (def- pop-top-nonp ((m !i64-vec) (cur i64) (sp i64)) -> !i64-vec
-    (let ((oc (d/nd-get m cur z)))
-      (d/set-reg (d/nd-set m cur z (if (fx> oc 0) (fx- oc 1) 0)) sp (fx- sp 1))))
+  ;; Pops known top-of-stack element cur (sp > 0) directly without pop-open overhead.
+  (def- pop-top ((m !i64-vec) (cur i64) (sp i64)) -> !i64-vec
+    (let* ((oc (d/nd-get m cur z)) (tg (d/nd-tag m cur))
+           (s (fx+ 1088 (fx+ (fxand tg 511) (fxand (fxshr (fx- 255 tg) 60) 256))))
+           (v (at m s)))
+      (d/set-reg (put (d/nd-set m cur z (if (fx> oc 0) (fx- oc 1) 0)) s (fx- v (fx+ (fxshr v 60) 1))) sp (fx- sp 1))))
 
   ;; Character tokens: reconstruct the active formatting elements, insert, and clear frameset-ok on non-whitespace
   ;; (the scan is skipped once frameset-ok is already cleared).
@@ -249,7 +251,7 @@
       ((frameset) (start-frameset m s strs))
       ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
         hgroup main menu nav ol p search section summary ul)
-       (ins (if (fx<= (d/reg m np) 0) m (close-p-if m)) s strs t0))
+       (ins (if (fx< (at m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) s strs t0))
       ((h1 h2 h3 h4 h5 h6) (start-heading m s strs t0))
       ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) s strs t0) skiplf 1) fsok 0))
       ((form) (start-form m s strs))
@@ -296,7 +298,7 @@
       (if (fx> sp 0)
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
-            (pop-top-nonp m cur sp)
+            (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
               (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0)))))
         m)))
@@ -316,11 +318,12 @@
   ;; End tag p: O(1) top-of-stack fast path when current element is p, else full button-scope check.
   (def- end-p ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (and (fx> sp 0) (d/is-tag? m (at m (fx+ (d/reg m stack) (fx- sp 1))) (tg/tag p)))
-        (let* ((cur (at m (fx+ (d/reg m stack) (fx- sp 1))))
-               (oc (d/nd-get m cur z))
-               (np1 (fx- (d/reg m np) 1)))
-          (d/set-reg (d/set-reg (d/nd-set m cur z (if (fx> oc 0) (fx- oc 1) 0)) np np1) sp (fx- sp 1)))
+      (if (fx> sp 0)
+        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
+          (if (d/is-tag? m cur (tg/tag p))
+            (pop-top m cur sp)
+            (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
+              (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 s strs (tg/tag p)))))))
         (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
           (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 s strs (tg/tag p))))))))
 
@@ -330,7 +333,7 @@
       (if (fx> sp 0)
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
-            (pop-top-nonp m cur sp)
+            (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/in-scope m t0 (if (fx= t0 (tg/tag li)) 1 0))))
               (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0)))))
         m)))
@@ -341,7 +344,7 @@
       (if (fx> sp 0)
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
-            (pop-top-nonp m cur sp)
+            (pop-top m cur sp)
             (let* (((m1 !i64-vec) (d/heading-in-scope m)))
               (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0))))))
         m)))
@@ -378,13 +381,13 @@
       ((br) (start-void m s strs (tg/tag br) nil t t))
       (else (body-any-end m t0))))
 
-  ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack and unseen-tag (t0 < 0) fast paths, else walks down until matching tag or special element.
+  ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack and non-open-tag fast paths, else walks down until matching tag or special element.
   (def- body-any-end ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (or (fx<= sp 0) (fx< t0 0)) m
+      (if (or (fx<= sp 0) (not (d/tag-open? m t0))) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
-            (if (fx= t0 (tg/tag p)) (d/pop-open m) (pop-top-nonp m cur sp))
+            (pop-top m cur sp)
             (any-end-from m t0 (fx- sp 1)))))))
 
   ;; Walks the stack down from index i for body-any-end.
@@ -490,12 +493,12 @@
            (afn (d/reg m afn)))
       (if (and (fx> sp 0) (d/is-tag? m cur subject))
         (cond
-          ((fx= afn 0) (d/set-reg (pop-top-nonp m cur sp) res 1))
+          ((fx= afn 0) (d/set-reg (pop-top m cur sp) res 1))
           ((fx= (d/afl-at m (fx- afn 1)) cur)
-           (d/set-reg (d/set-reg (pop-top-nonp m cur sp) afn (fx- afn 1)) res 1))
+           (d/set-reg (d/set-reg (pop-top m cur sp) afn (fx- afn 1)) res 1))
           (t
            (let* (((m1 !i64-vec) (d/afl-index m cur)))
              (if (fx< (d/reg m1 res) 0)
-               (d/set-reg (pop-top-nonp m1 cur sp) res 1)
+               (d/set-reg (pop-top m1 cur sp) res 1)
                (aaa-outer m1 s strs subject 0)))))
         (aaa-outer m s strs subject 0)))))
