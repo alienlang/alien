@@ -1,0 +1,386 @@
+;;; test_alien_pure.aln -- Pure-Alien Gate C Test Suite
+;;; Verifies audio_planner, audio_ckpt_plan, audio_wav, audio_bpe, and audio_longform.
+
+(import audio_planner :as pl)
+(import audio_ckpt_plan :as ckpt)
+(import sh :as sh)
+(import audio_wav :as awav)
+(import audio_bpe :as bpe)
+(import audio_longform :as lf)
+(import audio_drv :as drv)
+(import audio_safetensors :as st)
+(import audio_engine :as eng)
+
+(def check ((cond-val bool) (msg str)) -> i64 !io
+  (if cond-val 0 (progn (print (cat "FAIL: " msg)) 1)))
+
+(def hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def raw-to-hex-go ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+      (raw-to-hex-go s2 s (fx+ i 1) n))))
+
+(def raw-to-hex ((s str)) -> str
+  (strbuf-to-str (raw-to-hex-go (strbuf-new 512) s 0 (len s))))
+
+(def test-planner () -> i64 !io
+  (let* ((p1 (pl/compute-audio-plan 1 1 224 445 0 0))
+         (p8 (pl/compute-audio-plan 8 5 224 445 0 4))
+         (p32 (pl/compute-audio-plan 32 1 224 445 1 8))
+         (pbad-k (pl/compute-audio-plan 1 1 224 445 0 3))
+         (pbad-r (pl/compute-audio-plan 32 6 224 445 0 0))
+         (f0 (check (fx= (pl/audioplan-valid p1) 1) "p1 valid"))
+         (f1 (check (fx= (pl/verify-work-liveness p1) 1) "p1 liveness"))
+         (f2 (check (fx= (pl/verify-work-liveness p8) 1) "p8 liveness"))
+         (f3 (check (fx= (pl/verify-work-liveness p32) 1) "p32 fp8 liveness"))
+         (f4 (check (fx= (pl/audioplan-valid pbad-k) 0) "burst_k=3 rejected"))
+         (f5 (check (fx= (pl/audioplan-valid pbad-r) 0) "32*6=192>160 rejected"))
+         (f6 (check (fx= (len (pl/plan-to-le-bytes p8)) 256) "plan 256 bytes"))
+         (f7 (check (fx> (pl/enumerate-cublas-plan-keys 32 5 t) 0) "plan keys > 0")))
+    (print (cat "PLAN_RAW256_B1M1=" (raw-to-hex (pl/plan-to-le-bytes p1))))
+    (print (cat "PLAN_RAW256_B8M5=" (raw-to-hex (pl/plan-to-le-bytes p8))))
+    (print (cat "PLAN_RAW256_B32M1_FP8=" (raw-to-hex (pl/plan-to-le-bytes p32))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+
+(def- byte-str ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+(def- repeat-byte-pow2 ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (repeat-byte-pow2 (cat s s) (fx- k 1))))
+
+(def- mk-wav-hdr-bytes ((sr i64) (nch i64) (bits i64) (data-sz i64)) -> str
+  (let* ((ba (fx* nch (fx/ bits 8)))
+         (br (fx* sr ba))
+         ((sb0 !strbuf) (strbuf-new 44))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "RIFF"))
+         ((sb2 !strbuf) (strbuf-push-u32! sb1 (fx+ 36 data-sz)))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 "WAVEfmt "))
+         ((sb4 !strbuf) (strbuf-push-u32! sb3 16))
+         ((sb5 !strbuf) (strbuf-push-u16! sb4 1))
+         ((sb6 !strbuf) (strbuf-push-u16! sb5 nch))
+         ((sb7 !strbuf) (strbuf-push-u32! sb6 sr))
+         ((sb8 !strbuf) (strbuf-push-u32! sb7 br))
+         ((sb9 !strbuf) (strbuf-push-u16! sb8 ba))
+         ((sb10 !strbuf) (strbuf-push-u16! sb9 bits))
+         ((sb11 !strbuf) (strbuf-push-str! sb10 "data"))
+         ((sb12 !strbuf) (strbuf-push-u32! sb11 data-sz)))
+    (strbuf-to-str sb12)))
+
+(def test-resampler () -> i64 (!io !fs-rw !exec !ffi)
+  ;; Constant DC signal = 0.75 at 8000, 44100, 48000 Hz -> interior DC preserved to < 1e-6
+  (let* ((dc48 (f64-vec-make 480 0.75))
+         (r48 (awav/resample-kaiser-sinc dc48 48000 16000))
+         (mid48 (f64-vec-ref r48 80))
+         (err48 (let ((d (f64- mid48 0.75))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (dc44 (f64-vec-make 441 0.5))
+         (r44 (awav/resample-kaiser-sinc dc44 44100 16000))
+         (mid44 (f64-vec-ref r44 80))
+         (err44 (let ((d (f64- mid44 0.5))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (dc8 (f64-vec-make 160 0.25))
+         (r8 (awav/resample-kaiser-sinc dc8 8000 16000))
+         (mid8 (f64-vec-ref r8 160))
+         (err8 (let ((d (f64- mid8 0.25))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (f0 (check (f64< err48 1.0e-6) "48k DC preservation"))
+         (f1 (check (f64< err44 1.0e-6) "44.1k DC preservation"))
+         (f2 (check (f64< err8 1.0e-6) "8k DC preservation"))
+         (f3 (check (fx= (len (awav/pack-f64-vec-to-f32-le r48)) (fx* (len r48) 4)) "f32 pack len"))
+         ;; Verify resampler rejects upsampled output > 33,554,432 pvec lanes cleanly (no runtime abort!)
+         (r-ovf (awav/resample-kaiser-sinc (f64-vec-make 1000 0.0) 1 40000))
+         (f4 (check (fx= (len r-ovf) 0) "resampler rejects >33554432 output lanes cleanly"))
+         ;; Verify decode-wav-mono-16k directly on valid 16 kHz PCM16 WAV AND oversized 8 kHz (2^24+1 frames) WAV!
+         (ok-wav (cat (mk-wav-hdr-bytes 16000 1 16 8)
+                      (byte-str 0) (byte-str 0) (byte-str 0) (byte-str 64)
+                      (byte-str 0) (byte-str 0) (byte-str 0) (byte-str 192)))
+         (wm-ok (awav/decode-wav-mono-16k ok-wav))
+         (f5 (check (and (awav/wavmono-ok wm-ok) (fx= (len (awav/wavmono-samples wm-ok)) 4))
+                    "decode-wav-mono-16k decodes valid 16kHz mono PCM16 WAV"))
+         ;; 8 kHz mono 8-bit WAV with 16,777,217 frames (full valid 16 MiB WAV) -> upsamples to 33,554,434 > 33,554,432 (rejected BEFORE wav-decode!)
+         (big-hdr (mk-wav-hdr-bytes 8000 1 8 16777217))
+         (big-wav (cat big-hdr (repeat-byte-pow2 (byte-str 128) 24) (byte-str 128)))
+         (wm-big (awav/decode-wav-mono-16k big-wav))
+         (f6 (check (and (not (awav/wavmono-ok wm-big))
+                         (equal (awav/wavmono-err wm-big) "WAV exceeds maximum 33554432 samples at 16 kHz"))
+                    "decode-wav-mono-16k rejects 8kHz 2^24+1 frame WAV before wav-decode"))
+         ;; Verify bounded regular-file reader: nonexistent path, real embedded-NUL prefix of existing file, happy-path byte match, over-bound rejection!
+         (rd-miss (drv/sys-read-file-bounded "/nonexistent_alien_audio_gpu_wav_path_test.wav" 268435456))
+         (f7 (check (not (car rd-miss)) "sys-read-file-bounded fails cleanly on nonexistent path"))
+         (tmp-d (sh/mktemp-dir "ag_read_test_"))
+         (tmp-p (cat tmp-d "/sample.bin"))
+         (_ (write-file tmp-p "0123456789ABCDEF!"))
+         ;; Real NUL byte (0x00) appended to an EXISTING file path: without path-has-nul-go, C would truncate at NUL and open tmp-p!
+         (rd-nul (drv/sys-read-file-bounded (cat tmp-p (byte-str 0) "ignored") 268435456))
+         (f8 (check (not (car rd-nul)) "sys-read-file-bounded rejects real embedded-NUL path on existing file"))
+         (rd-ok (drv/sys-read-file-bounded tmp-p 64))
+         (rd-big (drv/sys-read-file-bounded tmp-p 8))
+         (_ (sh/rm-rf tmp-d))
+         (m-miss (ckpt/verify-model-dir-manifest "/nonexistent_alien_audio_gpu_ckpt_dir"))
+         (f9 (check (and (car rd-ok) (equal (cdr rd-ok) "0123456789ABCDEF!"))
+                    "sys-read-file-bounded happy-path byte-exact read (u32 + tail)"))
+         (f10 (check (and (not (car rd-big)) (not (ckpt/ckptcheckresult-ok m-miss)))
+                     "sys-read-file-bounded rejects file over max-bytes + missing sidecar manifest")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 f10))))))))))))
+
+(def test-bpe-and-utf8 () -> i64 !io
+  ;; Test exact GPT-2 byte bijection, mini BPE encode/decode, and lossy U+FFFD UTF-8 decode.
+  (let* ((vj "{\"a\":0,\"b\":1,\"ab\":2,\"c\":3,\"abc\":4,\"\\u0120\":5}")
+         (mj "#version: 0.2\na b\nab c\n")
+         (aj "{\"<|startoftranscript|>\":50258,\"<|en|>\":50259}")
+         (v (bpe/bpe-load-from-strings vj mj aj))
+         (ids (bpe/bpe-encode v "<|startoftranscript|><|en|>abc"))
+         (raw (bpe/bpe-decode-raw-bytes v ids t))
+         ;; Invalid UTF-8 byte 0xFF -> U+FFFD (3 bytes: EF BF BD)
+         (bad-raw (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 65) 255)))
+         (lossy (bpe/utf8-decode-lossy bad-raw))
+         ;; Unicode Ch. 3 maximal subpart: truncated 3-byte prefix E2 82 -> ONE U+FFFD (3 bytes, not 6!)
+         (trunc3 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 226) 130)))
+         (lossy3 (bpe/utf8-decode-lossy trunc3))
+         ;; Truncated 4-byte prefix F0 9F 98 -> ONE U+FFFD (3 bytes, not 9!)
+         (trunc4 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) 240) 159) 152)))
+         (lossy4 (bpe/utf8-decode-lossy trunc4))
+         (f0 (check (bpe/bpevocab-ok v) "bpe load ok"))
+         (f1 (check (and (fx= (len ids) 3)
+                         (fx= (vec-ref ids 0) 50258)
+                         (fx= (vec-ref ids 1) 50259)
+                         (fx= (vec-ref ids 2) 4)) "bpe encode special+merge"))
+         (f2 (check (equal raw "abc") "bpe decode raw"))
+         (f3 (check (and (fx= (len lossy) 4)
+                         (fx= (byte lossy 0) 65)
+                         (fx= (byte lossy 1) 239)
+                         (fx= (byte lossy 2) 191)
+                         (fx= (byte lossy 3) 189)) "utf8 lossy U+FFFD"))
+         (f4 (check (fx= (len lossy3) 3) "utf8 maximal subpart 3-byte prefix -> 1 U+FFFD"))
+         (f5 (check (fx= (len lossy4) 3) "utf8 maximal subpart 4-byte prefix -> 1 U+FFFD"))
+         ;; Unicode pretokenization: 'a' + U+FF01 (EF BC 81, fullwidth '!') + 'b' MUST split into 3 chunks
+         ;; (never merging 'a' with byte 0xEF as if 0xEF were a letter!).
+         ;; In GPT-2 byte-to-unicode bijection, raw bytes 0xEF, 0xBC, 0x81 map to U+00EF (239), U+00BC (188), U+0123 (291).
+         (u-in (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 239) 188) 129) 98)))
+         (uvj2 "{\"a\":0,\"b\":1,\"\\u00ef\":2,\"\\u00bc\":3,\"\\u0123\":4,\"a\\u00ef\":5,\"\\u00ef\\u00bc\":6,\"\\u00ef\\u00bc\\u0123\":7}")
+         (umj2 (cat "#version: 0.2\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 32) 97) 32) 195) 175))
+                    "\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 32) 195) 175) 32) 194) 188))
+                    "\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 32) 195) 175) 194) 188) 32) 196) 163))
+                    "\n"))
+         (uv (bpe/bpe-load-from-strings uvj2 umj2 "{}"))
+         (uids (bpe/bpe-encode uv u-in))
+         ;; Because U+FF01 is punctuation (NOT \p{L}), 'a' CANNOT merge with 0xEF (token 5); instead U+FF01 merges to token 7 -> [0, 7, 1]!
+         (f6 (check (and (fx= (len uids) 3)
+                         (fx= (vec-ref uids 0) 0)
+                         (fx= (vec-ref uids 1) 7)
+                         (fx= (vec-ref uids 2) 1))
+                    "unicode pretok splits U+FF01 punct from ASCII letters"))
+         ;; Verify pinned Unicode 16.0.0 UCD categories in audio_bpe:
+         ;;   U+10D0 (Georgian letter Lo, UTF-8 E1 83 90) stays attached to 'a' (can merge 'a' + 0xE1!)
+         ;;   U+037E (Greek question mark Po, UTF-8 CD BE) splits from 'a' (cannot merge 'a' + 0xCD!)
+         ;;   U+0BE6 (Tamil digit Nd, UTF-8 E0 AF A6) splits from 'a' (cannot merge 'a' + 0xE0!)
+         (u-geo (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 225) 131) 144)))
+         (u-gqm (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 205) 190)))
+         (u-tam (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 224) 175) 166)))
+         ;; GPT-2 byte->unicode: 0xE1->U+00E1, 0x83->U+0125, 0x90->U+0132, 0xCD->U+00CD, 0xBE->U+00BE, 0xE0->U+00E0, 0xAF->U+00AF, 0xA6->U+00A6
+         (uvj3 "{\"a\":0,\"\\u00e1\":1,\"\\u0125\":2,\"\\u0132\":3,\"\\u00cd\":4,\"\\u00be\":5,\"\\u00e0\":6,\"\\u00af\":7,\"\\u00a6\":8,\"a\\u00e1\":9,\"a\\u00cd\":10,\"a\\u00e0\":11}")
+         (umj3 (cat "#version: 0.2\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 32) 195) 161)) "\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 32) 195) 141)) "\n"
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 97) 32) 195) 160)) "\n"))
+         (uv3 (bpe/bpe-load-from-strings uvj3 umj3 "{}"))
+         (g-ids (bpe/bpe-encode uv3 u-geo))
+         (q-ids (bpe/bpe-encode uv3 u-gqm))
+         (t-ids (bpe/bpe-encode uv3 u-tam))
+         (f7 (check (and (fx= (len g-ids) 3) (fx= (vec-ref g-ids 0) 9)
+                         (fx= (len q-ids) 3) (fx= (vec-ref q-ids 0) 0)
+                         (fx= (len t-ids) 4) (fx= (vec-ref t-ids 0) 0))
+                    "unicode 16.0.0 UCD classifies Georgian Lo, Greek Po, and Tamil Nd accurately")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+
+(def test-longform () -> i64 !io
+  ;; Multi-pair unfinished-suffix fixture: [ts0(50365), 100, ts5(50370), ts5(50370), 200, ts10(50375), ts10(50375), 300, EOT(50257)]
+  ;; Pairs at indices 3 and 6 -> single_end = false -> slices = [3, 7]
+  ;; seg0 = [50365, 100, 50370] -> start=0.0, end=0.10
+  ;; seg1 = [50370, 200, 50375, 50375] -> end_idx=-2 -> end=0.20 (NOT -1!), advance = 10*2 = 20 frames!
+  (let* ((seq (vec 50365 100 50370 50370 200 50375 50375 300 50257))
+         (rr (lf/retrieve-segment seq 0 3000))
+         (segs (lf/retrieveresult-segments rr))
+         (adv (lf/retrieveresult-advance-frames rr))
+         (c200 (lf/plan-pass1-chunks 200))
+         (c201 (lf/plan-pass1-chunks 201))
+         (c480005 (lf/plan-pass1-chunks 480005))
+         (f0 (check (fx= (len segs) 2) "2 emitted segments"))
+         (f1 (check (fx= adv 20) "advance=20 frames on unfinished suffix"))
+         (f2 (check (fx= (len c200) 0) "total=200 rejected by Pass 1 planner"))
+         (f3 (check (fx= (len c201) 1) "total=201 admitted by Pass 1 planner"))
+         (f4 (check (fx= (len c480005) 2) "total=480005 yields 2 chunks (trailing 5 samples)")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+(def test-ckpt-dup () -> i64 !io
+  ;; Duplicate-key JSON must be rejected by verify-safetensors-header.
+  (let* ((dup "{\"a\":1,\"a\":2}")
+         (r (ckpt/verify-safetensors-header dup 0))
+         (f0 (check (not (ckpt/ckptcheckresult-ok r)) "duplicate-key JSON rejected"))
+         (f1 (check (fx= (len (ckpt/pinned-suppress-tokens)) 88) "88 pinned suppress tokens")))
+    (fx+ f0 f1)))
+
+(def repeat-char-go ((sb !strbuf) (ch i64) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let (((s1 !strbuf) (strbuf-push-byte! sb ch)))
+      (repeat-char-go s1 ch (fx+ i 1) n))))
+
+(def build-chain-merges-go ((sb !strbuf) (cur str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((nxt (cat cur "b"))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat cur " b\n"))))
+      (build-chain-merges-go s1 nxt (fx+ i 1) n))))
+
+(def test-bpe-tie-and-scale () -> i64 !io
+  ;; Test exact left-to-right tie-breaking on "aaa" -> ("aa", "a") AND true integer-interned O(N log N)
+  ;; scaling on BOTH 2000x'a' AND an adversarial single-byte-extending merge chain ("a" + "b"*64 -> 1 token)!
+  (let* ((vj "{\"a\":0,\"aa\":1,\"b\":2,\"ab\":3,\"aab\":4}")
+         (mj "#version: 0.2\na a\naa b\n")
+         (aj "{}")
+         (v (bpe/bpe-load-from-strings vj mj aj))
+         (ids-tie (bpe/bpe-encode v "aaa"))
+         (big-in (strbuf-to-str (repeat-char-go (strbuf-new 2048) 97 0 2000)))
+         (ids-big (bpe/bpe-encode v big-in))
+         (chain-m (strbuf-to-str (build-chain-merges-go (strbuf-new 4096) "a" 0 64)))
+         (chain-s (cat "a" (strbuf-to-str (repeat-char-go (strbuf-new 128) 98 0 64))))
+         (chain-vj (cat "{\"a\":0,\"b\":1,\"" chain-s "\":2}"))
+         (vc (bpe/bpe-load-from-strings chain-vj chain-m "{}"))
+         (ids-c (bpe/bpe-encode vc chain-s))
+         ;; Valid merge rule beginning with '#' must NOT be dropped as a comment!
+         (vh (bpe/bpe-load-from-strings "{\"#\":0,\"##\":1}" "#version: 0.2\n# #\n" "{}"))
+         (ids-h (bpe/bpe-encode vh "##"))
+         (f0 (check (and (fx= (len ids-tie) 2)
+                         (fx= (vec-ref ids-tie 0) 1)
+                         (fx= (vec-ref ids-tie 1) 0)) "bpe left-to-right tie breaking aaa -> aa + a"))
+         (f1 (check (fx= (len ids-big) 1000) "bpe O(N log N) 2000x'a' -> 1000x'aa'"))
+         (f2 (check (and (fx= (len ids-c) 1) (fx= (vec-ref ids-c 0) 2)) "bpe integer-interned chain a+b*64 -> 1 token"))
+         (f3 (check (and (fx= (len ids-h) 1) (fx= (vec-ref ids-h 0) 1)) "bpe preserves valid merge rule starting with '#'"))
+         ;; Explicit oversize chunk rejection (> 3,355,441 B -> empty vec, no silent mid-word split / no abort!)
+         (ovf-bpe-in (cat (repeat-byte-pow2 "a" 21) (repeat-byte-pow2 "a" 20) (repeat-byte-pow2 "a" 18)))
+         (ids-ovf (bpe/bpe-encode v ovf-bpe-in))
+         ;; Large single-word zero-copy merge (b + 4096 a's -> b + 2048 aa tokens)
+         (cross-in (cat "b" (repeat-byte-pow2 "a" 12)))
+         (ids-cross (bpe/bpe-encode v cross-in))
+         (f4 (check (and (fx= (len ids-ovf) 0)
+                         (fx= (len ids-cross) 2049)
+                         (fx= (vec-ref ids-cross 0) 2)
+                         (fx= (vec-ref ids-cross 1) 1)
+                         (fx= (vec-ref ids-cross 2048) 1))
+                    "bpe explicit oversize rejection (>3355441 B) + zero-copy exact merge")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+(def test-prod-safetensors-and-abi () -> i64 (!io !ffi)
+  ;; Exercise the PRODUCTION audio_safetensors RFC-8259 parser, gapless validator, checked u64 reader, WAV decoder, and aliased ABI checks.
+  (let* (;; Pin duplicate-key guard IN ISOLATION (data_offsets [0,2] and [2,4] would pass gapless on data_bytes=4!)
+         (dup-top "{\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]},\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[2,4]}}")
+         (dup-meta "{\"__metadata__\":{\"k\":\"1\",\"k\":\"2\"},\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (esc-key "{\"t\":{\"\\u0064type\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (bad-surr "{\"__metadata__\":{\"k\":\"\\uD800\"},\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (bad-utf8 (cat "{\"__metadata__\":{\"k\":\""
+                        (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 255))
+                        "\"},\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}"))
+         ;; Pin 2^60 wrap guard IN ISOLATION: 2^60 = 1152921504606846976 would wrap to 0 in 61-bit fixnum if unchecked!
+         (big-u64 "{\"t\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[1152921504606846976,2]}}")
+         (gapless-ok "{\"b\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[2,4]},\"a\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (gap-bad "{\"b\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[4,6]},\"a\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (ovl-bad "{\"b\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[1,3]},\"a\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (f0 (check (not (st/validate-safetensors-json-for-test dup-top 4)) "prod parser rejects duplicate top key (isolated from gapless)"))
+         (f1 (check (not (st/validate-safetensors-json-for-test dup-meta 2)) "prod parser rejects duplicate metadata key"))
+         (f2 (check (st/validate-safetensors-json-for-test esc-key 2) "prod parser decodes \\u0064type to dtype"))
+         (f3 (check (not (st/validate-safetensors-json-for-test bad-surr 2)) "prod parser rejects lone UTF-16 surrogate"))
+         (f4 (check (not (st/validate-safetensors-json-for-test bad-utf8 2)) "prod parser rejects invalid UTF-8 byte"))
+         (f5 (check (not (st/validate-safetensors-json-for-test big-u64 2)) "prod parser rejects 2^60 wraparound (isolated from data_bytes)"))
+         (f5b (check (st/validate-safetensors-json-for-test gapless-ok 4) "prod gapless validator accepts contiguous out-of-order tensors"))
+         (f5c (check (not (st/validate-safetensors-json-for-test gap-bad 6)) "prod gapless validator rejects gap"))
+         (f5d (check (not (st/validate-safetensors-json-for-test ovl-bad 3)) "prod gapless validator rejects overlap"))
+         ;; Verify mem-u64-checked rejects top bits 60..63 and ag-span-valid-p rejects {NULL, nonzero}.
+         (buf (drv/mem-alloc-zero 2048))
+         (_w0 (progn (drv/mem-w32 buf 0 256) (drv/mem-w32 buf 4 536870912))) ;; 0x2000000000000100ULL
+         (f6 (check (fx< (drv/mem-u64-checked buf 0) 0) "mem-u64-checked rejects 0x2000000000000100"))
+         (_w1 (progn (drv/mem-w64 buf 16 0) (drv/mem-w64 buf 24 8))) ;; {NULL, 8}
+         (f7 (check (not (drv/ag-span-valid-p buf 16)) "ag-span-valid-p rejects {NULL, nonzero}"))
+         ;; Verify aliased out_err in ag_plan_compute, ag_engine_mel_global_max, and ag_engine_transcribe is NOT overwritten!
+         (_w2 (drv/mem-w32 buf 64 305419896)) ;; sentinel 0x12345678
+         (rc-al (eng/ag-plan-compute (fx+ buf 64) (fx+ buf 256) (fx+ buf 64)))
+         (f8 (check (and (fx= rc-al (drv/AG-ERR-INVALID-ARG))
+                         (fx= (drv/mem-u32 buf 64) 305419896))
+                    "aliased out_err rejected without overwriting aliased struct"))
+         ;; Early payload-span alias in ag_engine_mel_global_max (even with eng=0!) leaves sentinel untouched:
+         (_w3 (progn (drv/mem-w32 buf 512 1) (drv/mem-w64 buf 520 (fx+ buf 64)) (drv/mem-w64 buf 528 32)))
+         (rc-m (eng/ag-engine-mel-global-max 0 (fx+ buf 512) (fx+ buf 700) (fx+ buf 64)))
+         (f9 (check (and (fx= rc-m (drv/AG-ERR-INVALID-ARG))
+                         (fx= (drv/mem-u32 buf 64) 305419896))
+                    "mel_global_max rejects out_err aliased to pcm span before any write"))
+         ;; Early payload-span alias in ag_engine_transcribe (even with eng=0!) leaves sentinel untouched:
+         (_w4 (progn (drv/mem-w32 buf 768 1) (drv/mem-w64 buf 776 (fx+ buf 64)) (drv/mem-w64 buf 784 32)))
+         (rc-t (eng/ag-engine-transcribe 0 (fx+ buf 512) (fx+ buf 768) (fx+ buf 64)))
+         (f10 (check (and (fx= rc-t (drv/AG-ERR-INVALID-ARG))
+                          (fx= (drv/mem-u32 buf 64) 305419896))
+                     "transcribe rejects out_err aliased to output span before any write"))
+         ;; Early payload-span alias & unrepresentable length fail-closed check in features-bench (eng=0):
+         (_w5 (progn (drv/mem-w32 buf 512 1) (drv/mem-w64 buf 520 (fx+ buf 64))
+                     (drv/mem-w32 buf 528 256) (drv/mem-w32 buf 532 536870912))) ;; {out_err, 0x2000000000000100}
+         (rc-fb (eng/ag-engine-transcribe-features-bench 0 (fx+ buf 512) (fx+ buf 768) (fx+ buf 64)))
+         (f11 (check (and (fx= rc-fb (drv/AG-ERR-INVALID-ARG))
+                          (fx= (drv/mem-u32 buf 64) 305419896))
+                     "features_bench fails closed on unrepresentable non-NULL span length without writing out_err"))
+         ;; Verify closed-memfd VMA drv-globals-ptr returns a stable non-zero singleton (zero open FDs, zero AT_RANDOM leak!)
+         (g1 (drv/drv-globals-ptr))
+         (g2 (drv/drv-globals-ptr))
+         (f12 (check (and (not (fx= g1 0)) (fx= g1 g2))
+                     "closed-memfd VMA drv-globals-ptr returns stable non-zero singleton"))
+         ;; Verify bitwise OR (fxor = h.fx.or) idempotence on duplicate suppression IDs (42 twice stays set!)
+         (sm0 (fxor 0 (fxshl 1 (fxand 42 31))))
+         (sm1 (fxor sm0 (fxshl 1 (fxand 42 31))))
+         (f13 (check (and (fx= sm0 sm1) (not (fx= (fxand sm1 (fxshl 1 (fxand 42 31))) 0)))
+                     "fxor (h.fx.or) bitwise OR keeps duplicate suppression IDs set"))
+         ;; Verify worst-case O(N log N) heapsort key indexing on 64 reverse-sorted metadata & tensor keys (zero hash DoS!)
+         (mk64-ok (cat "{\"__metadata__\":{" (mk-meta64-go 64 "") "},\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}"))
+         (mk64-dup "{\"__metadata__\":{\"k1\":\"a\",\"k2\":\"b\",\"k1\":\"c\"},\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}")
+         (tk64-ok (cat "{" (mk-tens64-go 0 "") "}"))
+         (f14 (check (and (st/validate-safetensors-json-for-test mk64-ok 2)
+                          (not (st/validate-safetensors-json-for-test mk64-dup 2))
+                          (st/validate-safetensors-json-for-test tk64-ok 128))
+                     "worst-case O(N log N) heapsort key index handles 64-key headers and rejects duplicates"))
+         ;; Verify unimplemented option_flags=2 (AG_OPT_FAST_F32_LOGITS) is explicitly rejected with AG_ERR_UNSUPPORTED!
+         ;; Disjoint layout inside 2048-byte buf: cfg=[0,64), out_err=[64,224), plan=[256,512), out_eng=[512,520).
+         (_c2 (progn
+                (drv/mem-zero buf 64)
+                (drv/mem-w32 buf 0 1) (drv/mem-w32 buf 8 1) (drv/mem-w32 buf 12 1)
+                (drv/mem-w32 buf 16 224) (drv/mem-w32 buf 20 64) (drv/mem-w32 buf 24 3000)
+                (drv/mem-w32 buf 28 1500) (drv/mem-w32 buf 32 448) (drv/mem-w32 buf 36 51866)
+                (drv/mem-w32 buf 40 2) (drv/mem-w32 buf 44 4)))
+         (rc-p2 (eng/ag-plan-compute buf (fx+ buf 256) (fx+ buf 64)))
+         (rc-c2 (eng/ag-engine-create buf (fx+ buf 256) (fx+ buf 512) (fx+ buf 64)))
+         (f15 (check (and (fx= rc-p2 0) (fx= rc-c2 (drv/AG-ERR-UNSUPPORTED)))
+                     "ag_engine_create explicitly rejects unimplemented AG_OPT_FAST_F32_LOGITS (option_flags=2)"))
+         (_fr (drv/mem-free buf)))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f5c (fx+ f5d (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 f15))))))))))))))))))))
+
+(def- mk-meta64-go ((i i64) (acc str)) -> str
+  (if (fx<= i 0) acc
+    (mk-meta64-go (fx- i 1) (cat acc (if (fx< i 64) "," "") "\"k" (str i) "\":\"v\""))))
+
+(def- mk-tens64-go ((i i64) (acc str)) -> str
+  (if (fx>= i 64) acc
+    (mk-tens64-go (fx+ i 1)
+                  (cat acc (if (fx> i 0) "," "") "\"t" (str (fx- 63 i))
+                       "\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":["
+                       (str (fx* i 2)) "," (str (fx* (fx+ i 1) 2)) "]}"))))
+
+(def xa-cli-main () -> i64 (!io !fs-rw !exec !ffi)
+  (let* ((r0 (test-planner))
+         (r1 (test-resampler))
+         (r2 (test-bpe-and-utf8))
+         (r3 (test-longform))
+         (r4 (test-ckpt-dup))
+         (r5 (test-bpe-tie-and-scale))
+         (r6 (test-prod-safetensors-and-abi))
+         (tot (fx+ r0 (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 (fx+ r5 r6))))))))
+    (if (fx= tot 0)
+      (progn (print "ALL_PURE_ALIEN_TESTS_PASS") 0)
+      (progn (print (cat "FAILED_COUNT=" (str tot))) 1))))

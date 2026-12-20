@@ -1,0 +1,1062 @@
+;;; audio_drv.aln -- Direct Pure-Alien CUDA Driver API & cuBLASLt FFI Layer.
+;;;
+;;; Zero C/C++/CUDA source files: calls libcuda.so.1 and libcublasLt.so directly via
+;;; Alien native (extern-c ...) bindings, with kernel-serialized thread-safe process
+;;; singleton initialization, mutex-protected two-scope Class 3 fatal error latches,
+;;; per-device quarantine budget tracking, per-engine pthread_mutex_t mutual exclusion,
+;;; 64-byte aligned host allocations, EINTR-safe POSIX pread, and a zero-allocation
+;;; off-heap kernel-param staging arena (0 host or GPU allocations post-READY).
+
+(module audio_drv
+  (export
+    ;; Error & ABI constants (exact parity with AlienAudio-GPU design spec)
+    AG-ABI-VERSION AG-OK AG-ERR-INVALID-ARG AG-ERR-ABI-MISMATCH AG-ERR-BOUNDS
+    AG-ERR-UNSUPPORTED AG-ERR-BUSY AG-ERR-NOT-LOADED AG-ERR-IO AG-ERR-SAFETENSORS
+    AG-ERR-DIGEST-MISMATCH AG-ERR-QUARANTINE-EXHAUSTED AG-ERR-ARCH-UNSUPPORTED
+    AG-ERR-PLAN-MISMATCH AG-ERR-NONFINITE AG-ERR-CUDA AG-ERR-POISONED AG-ERR-CONTEXT-LOST
+    AG-ERRCLASS-NONE AG-ERRCLASS-1A-CALLER AG-ERRCLASS-1B-NONFINITE
+    AG-ERRCLASS-2-ENGINE-POISONED AG-ERRCLASS-3-CONTEXT-LOST
+    AG-DMA-NONE AG-DMA-IN-FLIGHT AG-DMA-DRAINED AG-DMA-UNPROVEN-QUARANTINE
+    AG-ROW-OK AG-ROW-FAULT-NONFINITE AG-ROW-ERR-INTERNAL
+    AG-DEC-TIMESTAMPS AG-DEC-SUPPRESS-BLANK AG-DEC-NO-EOS-BEFORE-MAX AG-DEC-LONGFORM-WINDOW
+    AG-LOAD-VERIFY-PINNED AG-LOAD-BENCH-UNVERIFIED
+    AG-OPT-FP8-LINEAR AG-OPT-FAST-F32-LOGITS AG-OUT-C-WEIGHTS-VERIFIED
+    AG-MAX-DEVICES AG-CUBLAS-WS-BYTES AG-ST-IO-OFF AG-ST-IO-CHUNK
+    ;; Raw off-heap memory & pthread mutex helpers
+    mem-alloc-zero mem-alloc-aligned64 mem-free mem-copy mem-zero mem-cmp
+    mem-u8 mem-w8 mem-u32 mem-i32 mem-w32 mem-u64 mem-u64-checked mem-u64-zero-p mem-w64
+    mem-write-str mem-write-cstr mem-read-cstr
+    mu-init! mu-lock! mu-trylock! mu-unlock! mu-destroy!
+    ;; POSIX file I/O (zero-TOCTOU, EINTR-retrying, x86-64/aarch64 aware)
+    sys-open-ro-nofollow sys-fstat-size-reg sys-pread sys-close sys-read-file-bounded
+    ;; Direct CUDA Driver API wrappers
+    cu-init cu-device-get-count cu-device-get cu-device-get-attr cu-device-total-mem
+    cu-primary-ctx-retain cu-primary-ctx-release cu-ctx-push cu-ctx-pop
+    cu-mem-alloc cu-mem-free cu-mem-host-alloc cu-mem-free-host
+    cu-stream-create cu-stream-destroy cu-stream-sync cu-stream-query
+    cu-stream-begin-capture cu-stream-end-capture
+    cu-graph-instantiate cu-graph-launch cu-graph-exec-destroy cu-graph-destroy
+    cu-graph-get-nodes cu-graph-node-get-type cu-graph-child-get-graph
+    cu-module-load-ptx cu-module-get-fn cu-module-unload
+    cu-func-set-attr cu-func-get-attr cu-launch-kernel cu-tmap-encode-tiled
+    cu-memcpy-h2d-async cu-memcpy-d2h-async cu-memcpy-d2d-async cu-memset-d8-async
+    ;; Direct cuBLASLt wrappers
+    lt-create lt-destroy lt-matmul-desc-create lt-matmul-desc-set-attr lt-matmul-desc-destroy
+    lt-layout-create lt-layout-destroy lt-pref-create lt-pref-set-attr lt-pref-destroy
+    lt-algo-get-heuristic lt-algo-check lt-matmul
+    ;; Global fatal latches, per-device quarantine budget, and error writing
+    cu-is-process-fatal cu-is-device-fatal cu-err-severity cu-merge-err cu-merge-scoped-err
+    drv-globals-ptr drv-proc-fatal-p drv-set-proc-fatal!
+    drv-dev-ctx-lost-p drv-set-dev-ctx-lost! drv-fatal-latched-p
+    drv-classify-cu-err drv-create-lock! drv-create-unlock!
+    drv-dev-cap drv-dev-set-cap! drv-dev-admitted drv-dev-add-admitted! drv-dev-sub-admitted!
+    drv-dev-quarantined drv-dev-add-quarantined! drv-try-admit-device!
+    ag-err-write ag-range-valid-p ag-span-valid-p ag-ranges-overlap-p
+    ;; Zero-allocation off-heap kernel parameter arena
+    kparam-init kparam-reset kparam-u64! kparam-u32! kparam-i32! kparam-f32-bits! kparam-tmap128!
+    kparam-launch!)
+
+  ;; ---- ABI & Error Constants (exact parity with AlienAudio-GPU design spec) ----
+  (def AG-ABI-VERSION () -> i64 1)
+  (def AG-OK () -> i64 0)
+  (def AG-ERR-INVALID-ARG () -> i64 -1)
+  (def AG-ERR-ABI-MISMATCH () -> i64 -2)
+  (def AG-ERR-BOUNDS () -> i64 -3)
+  (def AG-ERR-UNSUPPORTED () -> i64 -4)
+  (def AG-ERR-BUSY () -> i64 -5)
+  (def AG-ERR-NOT-LOADED () -> i64 -6)
+  (def AG-ERR-IO () -> i64 -7)
+  (def AG-ERR-SAFETENSORS () -> i64 -8)
+  (def AG-ERR-DIGEST-MISMATCH () -> i64 -9)
+  (def AG-ERR-QUARANTINE-EXHAUSTED () -> i64 -10)
+  (def AG-ERR-ARCH-UNSUPPORTED () -> i64 -11)
+  (def AG-ERR-PLAN-MISMATCH () -> i64 -12)
+  (def AG-ERR-NONFINITE () -> i64 -50)
+  (def AG-ERR-CUDA () -> i64 -90)
+  (def AG-ERR-POISONED () -> i64 -100)
+  (def AG-ERR-CONTEXT-LOST () -> i64 -200)
+
+  (def AG-ERRCLASS-NONE () -> i64 0)
+  (def AG-ERRCLASS-1A-CALLER () -> i64 1)
+  (def AG-ERRCLASS-1B-NONFINITE () -> i64 2)
+  (def AG-ERRCLASS-2-ENGINE-POISONED () -> i64 3)
+  (def AG-ERRCLASS-3-CONTEXT-LOST () -> i64 4)
+
+  (def AG-DMA-NONE () -> i64 0)
+  (def AG-DMA-IN-FLIGHT () -> i64 1)
+  (def AG-DMA-DRAINED () -> i64 2)
+  (def AG-DMA-UNPROVEN-QUARANTINE () -> i64 3)
+
+  (def AG-ROW-OK () -> i64 0)
+  (def AG-ROW-FAULT-NONFINITE () -> i64 1)
+  (def AG-ROW-ERR-INTERNAL () -> i64 2)
+
+  (def AG-DEC-TIMESTAMPS () -> i64 1)
+  (def AG-DEC-SUPPRESS-BLANK () -> i64 2)
+  (def AG-DEC-NO-EOS-BEFORE-MAX () -> i64 4)
+  (def AG-DEC-LONGFORM-WINDOW () -> i64 8)
+  (def AG-LOAD-VERIFY-PINNED () -> i64 1)
+  (def AG-LOAD-BENCH-UNVERIFIED () -> i64 2)
+  (def AG-OPT-FP8-LINEAR () -> i64 1)
+  (def AG-OPT-FAST-F32-LOGITS () -> i64 2)
+  (def AG-OUT-C-WEIGHTS-VERIFIED () -> i64 1)
+
+  (def AG-MAX-DEVICES () -> i64 16)
+  (def AG-CUBLAS-WS-BYTES () -> i64 33554432)
+  (def AG-ST-IO-OFF () -> i64 33554432)
+  (def AG-ST-IO-CHUNK () -> i64 33554432)
+
+  ;; ---- libc / POSIX / pthread externs ----
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (cnt u64) (off i64)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+  (extern-c c-memfd-create "memfd_create" ((name c-ptr) (flags u32)) -> i32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+
+  ;; ---- Direct libcuda.so.1 externs ----
+  (extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c c-cu-dev-count "cuDeviceGetCount" ((out c-ptr)) -> i32)
+  (extern-c c-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c c-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c c-cu-dev-mem "cuDeviceTotalMem_v2" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-pctx-retain "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-pctx-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c c-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+  (extern-c c-cu-ctx-pop "cuCtxPopCurrent_v2" ((out c-ptr)) -> i32)
+  (extern-c c-cu-mem-alloc "cuMemAlloc_v2" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c c-cu-mem-free "cuMemFree_v2" ((dptr u64)) -> i32)
+  (extern-c c-cu-host-alloc "cuMemHostAlloc" ((out c-ptr) (bytes u64) (flags u32)) -> i32)
+  (extern-c c-cu-host-free "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c c-cu-stream-create "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-stream-destroy "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+  (extern-c c-cu-stream-sync "cuStreamSynchronize" ((s c-ptr)) -> i32)
+  (extern-c c-cu-stream-query "cuStreamQuery" ((s c-ptr)) -> i32)
+  (extern-c c-cu-cap-begin "cuStreamBeginCapture_v2" ((s c-ptr) (mode i32)) -> i32)
+  (extern-c c-cu-cap-end "cuStreamEndCapture" ((s c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-cu-graph-inst "cuGraphInstantiateWithFlags" ((out c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c c-cu-graph-launch "cuGraphLaunch" ((exec c-ptr) (s c-ptr)) -> i32)
+  (extern-c c-cu-graph-exec-free "cuGraphExecDestroy" ((exec c-ptr)) -> i32)
+  (extern-c c-cu-graph-free "cuGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c c-cu-graph-nodes "cuGraphGetNodes" ((g c-ptr) (nodes c-ptr) (n c-ptr)) -> i32)
+  (extern-c c-cu-node-type "cuGraphNodeGetType" ((node c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-cu-child-graph "cuGraphChildGraphNodeGetGraph" ((node c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-cu-mod-load-ex "cuModuleLoadDataEx"
+            ((out c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+  (extern-c c-cu-mod-fn "cuModuleGetFunction" ((out c-ptr) (mod c-ptr) (name c-ptr)) -> i32)
+  (extern-c c-cu-mod-unload "cuModuleUnload" ((mod c-ptr)) -> i32)
+  (extern-c c-cu-fn-set-attr "cuFuncSetAttribute" ((fn c-ptr) (attr i32) (val i32)) -> i32)
+  (extern-c c-cu-fn-get-attr "cuFuncGetAttribute" ((out c-ptr) (attr i32) (fn c-ptr)) -> i32)
+  (extern-c c-cu-launch "cuLaunchKernel"
+            ((fn c-ptr) (gx u32) (gy u32) (gz u32)
+             (bx u32) (by u32) (bz u32) (smem u32)
+             (stream c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+  (extern-c c-cu-tmap-tiled "cuTensorMapEncodeTiled"
+            ((tmap c-ptr) (dt i32) (rank u32) (gaddr u64)
+             (gdim c-ptr) (gstride c-ptr) (bdim c-ptr) (estride c-ptr)
+             (interleave i32) (swizzle i32) (l2 i32) (oob i32)) -> i32)
+  (extern-c c-cu-h2d "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (n u64) (s c-ptr)) -> i32)
+  (extern-c c-cu-d2h "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (n u64) (s c-ptr)) -> i32)
+  (extern-c c-cu-d2d "cuMemcpyDtoDAsync_v2" ((dst u64) (src u64) (n u64) (s c-ptr)) -> i32)
+  (extern-c c-cu-memset "cuMemsetD8Async" ((dst u64) (val u32) (n u64) (s c-ptr)) -> i32)
+
+  ;; ---- Direct libcublasLt.so externs ----
+  (extern-c c-lt-create "cublasLtCreate" ((out c-ptr)) -> i32)
+  (extern-c c-lt-destroy "cublasLtDestroy" ((lt c-ptr)) -> i32)
+  (extern-c c-lt-desc-create "cublasLtMatmulDescCreate" ((out c-ptr) (comp i32) (scale-dt i32)) -> i32)
+  (extern-c c-lt-desc-set "cublasLtMatmulDescSetAttribute" ((d c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c c-lt-desc-destroy "cublasLtMatmulDescDestroy" ((d c-ptr)) -> i32)
+  (extern-c c-lt-lay-create "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (rows u64) (cols u64) (ld i64)) -> i32)
+  (extern-c c-lt-lay-destroy "cublasLtMatrixLayoutDestroy" ((l c-ptr)) -> i32)
+  (extern-c c-lt-pref-create "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+  (extern-c c-lt-pref-set "cublasLtMatmulPreferenceSetAttribute" ((p c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c c-lt-pref-destroy "cublasLtMatmulPreferenceDestroy" ((p c-ptr)) -> i32)
+  (extern-c c-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+            ((lt c-ptr) (op c-ptr) (ad c-ptr) (bd c-ptr) (cd c-ptr) (dd c-ptr)
+             (pref c-ptr) (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+  (extern-c c-lt-chk "cublasLtMatmulAlgoCheck"
+            ((lt c-ptr) (op c-ptr) (ad c-ptr) (bd c-ptr) (cd c-ptr) (dd c-ptr)
+             (algo c-ptr) (res c-ptr)) -> i32)
+  (extern-c c-lt-matmul "cublasLtMatmul"
+            ((lt c-ptr) (op c-ptr) (alpha c-ptr)
+             (a u64) (ad c-ptr) (b u64) (bd c-ptr)
+             (beta c-ptr) (c u64) (cd c-ptr) (d u64) (dd c-ptr)
+             (algo c-ptr) (ws u64) (ws-sz u64) (stream c-ptr)) -> i32)
+
+  ;; ---- Off-heap memory & pthread mutex helpers ----
+  (def mem-alloc-zero ((n i64)) -> i64 (!ffi)
+    (if (fx<= n 0) 0 (c-calloc 1 n)))
+
+  (def mem-alloc-aligned64 ((n i64)) -> i64 (!ffi)
+    (if (fx<= n 0)
+      0
+      (let ((slot (c-calloc 1 16)))
+        (if (fx= slot 0)
+          0
+          (let* ((rc (c-posix-memalign slot 64 n))
+                 (p (if (fx= rc 0) (mem-u64 slot 0) 0)))
+            (c-free slot)
+            (if (fx= p 0) 0
+              (progn (c-memset p 0 n) p)))))))
+
+  (def mem-free ((p i64)) -> i64 (!ffi)
+    (progn (if (fx= p 0) nil (c-free p)) 0))
+
+  (def mem-copy ((dst i64) (src i64) (n i64)) -> i64 (!ffi)
+    (progn (if (fx> n 0) (c-memcpy dst src n) 0) 0))
+
+  (def mem-zero ((dst i64) (n i64)) -> i64 (!ffi)
+    (progn (if (fx> n 0) (c-memset dst 0 n) 0) 0))
+
+  (def mem-cmp ((a i64) (b i64) (n i64)) -> i64 (!ffi)
+    (if (fx<= n 0) 0 (c-memcmp a b n)))
+
+  (def mem-u8 ((p i64) (off i64)) -> i64 (!ffi)
+    (ffi-read-u8 p off))
+
+  (def mem-w8 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn (ffi-write-u8 p off (fxand v 255)) 0))
+
+  (def mem-u32 ((p i64) (off i64)) -> i64 (!ffi)
+    (fxor (ffi-read-u8 p off)
+      (fxor (fxshl (ffi-read-u8 p (fx+ off 1)) 8)
+        (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 16)
+              (fxshl (ffi-read-u8 p (fx+ off 3)) 24)))))
+
+  (def mem-i32 ((p i64) (off i64)) -> i64 (!ffi)
+    (let ((u (mem-u32 p off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def mem-w32 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+      (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+      (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+      0))
+
+  (def mem-u64 ((p i64) (off i64)) -> i64 (!ffi)
+    (fxor (mem-u32 p off) (fxshl (mem-u32 p (fx+ off 4)) 32)))
+
+  ;; Checked 64-bit unsigned read for untrusted C-ABI fields and file headers:
+  ;; Alien fixnums represent [0, 2^60 - 1] exactly; reject any u64 with bits 60..63 set (-1).
+  (def mem-u64-checked ((p i64) (off i64)) -> i64 (!ffi)
+    (let* ((lo (mem-u32 p off))
+           (hi (mem-u32 p (fx+ off 4))))
+      (if (not (fx= (fxand hi -268435456) 0)) -1
+        (fxor lo (fxshl hi 32)))))
+
+  ;; Full 64-bit zero check (never truncates bits 60..63).
+  (def mem-u64-zero-p ((p i64) (off i64)) -> bool (!ffi)
+    (and (fx= (mem-u32 p off) 0) (fx= (mem-u32 p (fx+ off 4)) 0)))
+
+  (def mem-w64 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn
+      (mem-w32 p off v)
+      (mem-w32 p (fx+ off 4) (fxshr v 32))
+      0))
+
+  (def- write-str-go ((p i64) (off i64) (s str) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u8 p (fx+ off i) (byte s i))
+        (write-str-go p off s (fx+ i 1) n))))
+
+  (def mem-write-str ((p i64) (off i64) (s str)) -> i64 (!ffi)
+    (write-str-go p off s 0 (len s)))
+
+  (def mem-write-cstr ((p i64) (off i64) (s str)) -> i64 (!ffi)
+    (progn
+      (write-str-go p off s 0 (len s))
+      (ffi-write-u8 p (fx+ off (len s)) 0)
+      0))
+
+  (def- read-cstr-go ((sb !strbuf) (p i64) (off i64) (i i64) (lim i64)) -> !strbuf (!ffi)
+    (if (fx>= i lim) sb
+      (let ((b (ffi-read-u8 p (fx+ off i))))
+        (if (fx= b 0) sb
+          (let (((s1 !strbuf) (strbuf-push-byte! sb b)))
+            (read-cstr-go s1 p off (fx+ i 1) lim))))))
+
+  (def mem-read-cstr ((p i64) (off i64) (lim i64)) -> str (!ffi)
+    (strbuf-to-str (read-cstr-go (strbuf-new 64) p off 0 lim)))
+
+  (def mu-init! ((mu i64)) -> i64 (!ffi) (c-mutex-init mu 0))
+  (def mu-lock! ((mu i64)) -> i64 (!ffi) (c-mutex-lock mu))
+  (def mu-trylock! ((mu i64)) -> i64 (!ffi) (c-mutex-trylock mu))
+  (def mu-unlock! ((mu i64)) -> i64 (!ffi) (c-mutex-unlock mu))
+  (def mu-destroy! ((mu i64)) -> i64 (!ffi) (c-mutex-destroy mu))
+
+  ;; ---- Linux architecture detection using caller scratch (ZERO post-READY malloc/calloc!) ----
+  ;; Linux x86-64:  O_NOFOLLOW = 0x20000 (131072), O_CLOEXEC = 0x80000 (524288), st_mode=+24, st_uid=+28, st_size=+48.
+  ;; Linux aarch64: O_NOFOLLOW = 0x8000  (32768),  O_CLOEXEC = 0x80000 (524288), st_mode=+16, st_uid=+24, st_size=+48.
+  (def- host-is-aarch64-in ((ub i64)) -> bool (!ffi)
+    (let ((rc (c-uname ub)))
+      (and (fx= rc 0)
+           (fx= (mem-u8 ub 260) 97)   ;; 'a'
+           (fx= (mem-u8 ub 261) 97)   ;; 'a'
+           (fx= (mem-u8 ub 262) 114)  ;; 'r'
+           (fx= (mem-u8 ub 263) 99)   ;; 'c'
+           (fx= (mem-u8 ub 264) 104)))) ;; 'h'
+
+  (def- read-errno () -> i64 (!ffi)
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (mem-i32 ep 0))))
+
+  ;; ---- POSIX file I/O (EINTR-retrying, x86-64 and aarch64 aware, O_NONBLOCK anti-FIFO hang, ZERO post-READY allocs!) ----
+  ;; O_RDONLY(0) | O_CLOEXEC(0x80000) | O_NONBLOCK(0x800) | O_NOFOLLOW(0x20000 x64 / 0x8000 a64)
+  (def sys-open-ro-nofollow ((path-cptr i64) (scratch i64)) -> i64 (!ffi)
+    (let ((oflags (if (host-is-aarch64-in (fx+ scratch 1024)) 559104 657408)))
+      (c-open path-cptr oflags 0)))
+
+  (def sys-fstat-size-reg ((fd i64) (scratch i64)) -> i64 (!ffi)
+    (let ((rc (c-fstat fd scratch)))
+      (if (not (fx= rc 0)) -1
+        (let* ((a64 (host-is-aarch64-in (fx+ scratch 1024)))
+               (mode (mem-u32 scratch (if a64 16 24)))
+               (sz (mem-u64-checked scratch 48)))
+          (if (or (fx< sz 0) (not (fx= (fxand mode 61440) 32768))) -1 sz)))))
+
+  (def- sys-pread-go ((fd i64) (buf i64) (cnt i64) (off i64) (tries i64)) -> i64 (!ffi)
+    (let ((r (c-pread fd buf cnt off)))
+      (if (and (fx= r -1) (fx= (read-errno) 4) (fx< tries 1024))
+        (sys-pread-go fd buf cnt off (fx+ tries 1))
+        r)))
+
+  (def sys-pread ((fd i64) (buf i64) (cnt i64) (off i64)) -> i64 (!ffi)
+    (sys-pread-go fd buf cnt off 0))
+
+  (def sys-close ((fd i64)) -> i64 (!ffi)
+    (c-close fd))
+
+  ;; Bounded, non-fatal, zero-TOCTOU regular-file reader (rejects non-regular files, symlinks,
+  ;; embedded NUL paths, unreadable paths, and files > max-bytes cleanly without hitting read-file's fatal abort).
+  (def- path-has-nul-go ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (path-has-nul-go s (fx+ i 1) n))))
+
+  (def- push-buf-u32-go ((sb !strbuf) (buf i64) (i i64) (n i64)) -> !strbuf (!ffi)
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let (((s1 !strbuf) (strbuf-push-u32! sb (mem-u32 buf i))))
+         (push-buf-u32-go s1 buf (fx+ i 4) n)))
+      ((fx< i n)
+       (let (((s1 !strbuf) (strbuf-push-byte! sb (mem-u8 buf i))))
+         (push-buf-u32-go s1 buf (fx+ i 1) n)))
+      (t sb)))
+
+  (def- read-fd-chunks-go ((fd i64) (buf i64) (off i64) (rem i64) (sb !strbuf)) -> (pair bool str) (!ffi)
+    (if (fx<= rem 0)
+      (cons t (strbuf-to-str sb))
+      (let* ((want (if (fx< rem 65536) rem 65536))
+             (got (sys-pread fd buf want off)))
+        (if (or (fx<= got 0) (fx> got want))
+          (cons nil "short or failed read on file")
+          (let (((s1 !strbuf) (push-buf-u32-go sb buf 0 got)))
+            (read-fd-chunks-go fd buf (fx+ off got) (fx- rem got) s1))))))
+
+  (def sys-read-file-bounded ((path str) (max-bytes i64)) -> (pair bool str) (!ffi)
+    (let* ((plen (len path))
+           (cap (if (fx> max-bytes 268435456) 268435456 max-bytes)))
+      (if (or (fx<= plen 0) (fx> plen 4095) (fx<= cap 0) (path-has-nul-go path 0 plen))
+        (cons nil "invalid file path or size bound")
+        (let ((pbuf (mem-alloc-zero (fx+ plen 1)))
+              (stbuf (mem-alloc-zero 2048))
+              (io-buf (mem-alloc-zero 65536)))
+          (if (or (fx= pbuf 0) (fx= stbuf 0) (fx= io-buf 0))
+            (progn (mem-free pbuf) (mem-free stbuf) (mem-free io-buf)
+                   (cons nil "host allocation failed reading file"))
+            (progn
+              (mem-write-cstr pbuf 0 path)
+              (let ((fd (sys-open-ro-nofollow pbuf stbuf)))
+                (if (fx< fd 0)
+                  (progn (mem-free pbuf) (mem-free stbuf) (mem-free io-buf)
+                         (cons nil "cannot open regular file"))
+                  (let* ((sz (sys-fstat-size-reg fd stbuf))
+                         (res
+                           (cond
+                             ((fx< sz 0) (cons nil "path is not a readable regular file"))
+                             ((fx> sz cap) (cons nil (cat "file exceeds maximum " (str cap) " byte limit")))
+                             ((fx= sz 0) (cons t ""))
+                             (t (read-fd-chunks-go fd io-buf 0 sz (strbuf-new sz))))))
+                    (sys-close fd)
+                    (mem-free pbuf)
+                    (mem-free stbuf)
+                    (mem-free io-buf)
+                    res)))))))))
+
+  ;; ---- Direct CUDA Driver wrappers ----
+  (def cu-init ((flags i64)) -> i64 (!ffi) (c-cu-init flags))
+  (def cu-device-get-count ((out i64)) -> i64 (!ffi) (c-cu-dev-count out))
+  (def cu-device-get ((out i64) (ord i64)) -> i64 (!ffi) (c-cu-dev-get out ord))
+  (def cu-device-get-attr ((out i64) (attr i64) (dev i64)) -> i64 (!ffi) (c-cu-dev-attr out attr dev))
+  (def cu-device-total-mem ((out i64) (dev i64)) -> i64 (!ffi) (c-cu-dev-mem out dev))
+  (def cu-primary-ctx-retain ((out i64) (dev i64)) -> i64 (!ffi) (c-cu-pctx-retain out dev))
+  (def cu-primary-ctx-release ((dev i64)) -> i64 (!ffi) (c-cu-pctx-release dev))
+  (def cu-ctx-push ((ctx i64)) -> i64 (!ffi) (c-cu-ctx-push ctx))
+  (def cu-ctx-pop ((out i64)) -> i64 (!ffi) (c-cu-ctx-pop out))
+  (def cu-mem-alloc ((out i64) (bytes i64)) -> i64 (!ffi) (c-cu-mem-alloc out bytes))
+  (def cu-mem-free ((dptr i64)) -> i64 (!ffi) (c-cu-mem-free dptr))
+  (def cu-mem-host-alloc ((out i64) (bytes i64) (flags i64)) -> i64 (!ffi) (c-cu-host-alloc out bytes flags))
+  (def cu-mem-free-host ((p i64)) -> i64 (!ffi) (c-cu-host-free p))
+  (def cu-stream-create ((out i64) (flags i64)) -> i64 (!ffi) (c-cu-stream-create out flags))
+  (def cu-stream-destroy ((s i64)) -> i64 (!ffi) (c-cu-stream-destroy s))
+  (def cu-stream-sync ((s i64)) -> i64 (!ffi) (c-cu-stream-sync s))
+  (def cu-stream-query ((s i64)) -> i64 (!ffi) (c-cu-stream-query s))
+  (def cu-stream-begin-capture ((s i64) (mode i64)) -> i64 (!ffi) (c-cu-cap-begin s mode))
+  (def cu-stream-end-capture ((s i64) (out i64)) -> i64 (!ffi) (c-cu-cap-end s out))
+  (def cu-graph-instantiate ((out i64) (g i64) (flags i64)) -> i64 (!ffi) (c-cu-graph-inst out g flags))
+  (def cu-graph-launch ((exec i64) (s i64)) -> i64 (!ffi) (c-cu-graph-launch exec s))
+  (def cu-graph-exec-destroy ((exec i64)) -> i64 (!ffi) (c-cu-graph-exec-free exec))
+  (def cu-graph-destroy ((g i64)) -> i64 (!ffi) (c-cu-graph-free g))
+  (def cu-graph-get-nodes ((g i64) (nodes i64) (n i64)) -> i64 (!ffi) (c-cu-graph-nodes g nodes n))
+  (def cu-graph-node-get-type ((node i64) (out i64)) -> i64 (!ffi) (c-cu-node-type node out))
+  (def cu-graph-child-get-graph ((node i64) (out i64)) -> i64 (!ffi) (c-cu-child-graph node out))
+  (def cu-module-load-ptx ((out i64) (ptx-cptr i64)) -> i64 (!ffi) (c-cu-mod-load-ex out ptx-cptr 0 0 0))
+  (def cu-module-get-fn ((out i64) (mod i64) (name-cptr i64)) -> i64 (!ffi) (c-cu-mod-fn out mod name-cptr))
+  (def cu-module-unload ((mod i64)) -> i64 (!ffi) (c-cu-mod-unload mod))
+  (def cu-func-set-attr ((fn i64) (attr i64) (val i64)) -> i64 (!ffi) (c-cu-fn-set-attr fn attr val))
+  (def cu-func-get-attr ((out i64) (attr i64) (fn i64)) -> i64 (!ffi) (c-cu-fn-get-attr out attr fn))
+  (def cu-launch-kernel ((fn i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                         (smem i64) (stream i64) (params i64)) -> i64 (!ffi)
+    (c-cu-launch fn gx gy gz bx by bz smem stream params 0))
+  (def cu-tmap-encode-tiled ((tmap i64) (dt i64) (rank i64) (gaddr i64) (gdim i64)
+                             (gstride i64) (bdim i64) (estride i64)
+                             (interleave i64) (swizzle i64) (l2 i64) (oob i64)) -> i64 (!ffi)
+    (c-cu-tmap-tiled tmap dt rank gaddr gdim gstride bdim estride interleave swizzle l2 oob))
+  (def cu-memcpy-h2d-async ((dst i64) (src i64) (n i64) (s i64)) -> i64 (!ffi) (c-cu-h2d dst src n s))
+  (def cu-memcpy-d2h-async ((dst i64) (src i64) (n i64) (s i64)) -> i64 (!ffi) (c-cu-d2h dst src n s))
+  (def cu-memcpy-d2d-async ((dst i64) (src i64) (n i64) (s i64)) -> i64 (!ffi) (c-cu-d2d dst src n s))
+  (def cu-memset-d8-async ((dst i64) (val i64) (n i64) (s i64)) -> i64 (!ffi) (c-cu-memset dst val n s))
+
+  ;; ---- Direct cuBLASLt wrappers ----
+  (def lt-create ((out i64)) -> i64 (!ffi) (c-lt-create out))
+  (def lt-destroy ((lt i64)) -> i64 (!ffi) (c-lt-destroy lt))
+  (def lt-matmul-desc-create ((out i64) (comp i64) (scale-dt i64)) -> i64 (!ffi) (c-lt-desc-create out comp scale-dt))
+  (def lt-matmul-desc-set-attr ((d i64) (attr i64) (buf i64) (sz i64)) -> i64 (!ffi) (c-lt-desc-set d attr buf sz))
+  (def lt-matmul-desc-destroy ((d i64)) -> i64 (!ffi) (c-lt-desc-destroy d))
+  (def lt-layout-create ((out i64) (dt i64) (rows i64) (cols i64) (ld i64)) -> i64 (!ffi) (c-lt-lay-create out dt rows cols ld))
+  (def lt-layout-destroy ((l i64)) -> i64 (!ffi) (c-lt-lay-destroy l))
+  (def lt-pref-create ((out i64)) -> i64 (!ffi) (c-lt-pref-create out))
+  (def lt-pref-set-attr ((p i64) (attr i64) (buf i64) (sz i64)) -> i64 (!ffi) (c-lt-pref-set p attr buf sz))
+  (def lt-pref-destroy ((p i64)) -> i64 (!ffi) (c-lt-pref-destroy p))
+  (def lt-algo-get-heuristic ((lt i64) (op i64) (ad i64) (bd i64) (cd i64) (dd i64)
+                              (pref i64) (req i64) (res i64) (ret i64)) -> i64 (!ffi)
+    (c-lt-heur lt op ad bd cd dd pref req res ret))
+  (def lt-algo-check ((lt i64) (op i64) (ad i64) (bd i64) (cd i64) (dd i64) (algo i64) (res i64)) -> i64 (!ffi)
+    (c-lt-chk lt op ad bd cd dd algo res))
+  (def lt-matmul ((lt i64) (op i64) (alpha i64) (a i64) (ad i64) (b i64) (bd i64)
+                  (beta i64) (c i64) (cd i64) (d i64) (dd i64) (algo i64) (ws i64) (ws-sz i64) (s i64)) -> i64 (!ffi)
+    (c-lt-matmul lt op alpha a ad b bd beta c cd d dd algo ws ws-sz s))
+
+  ;; ---- Two-Scope Class 3 Fatal Driver Error Classifier (Design Spec Section 262-263) ----
+  ;; Process-fatal CUresult codes:
+  ;;   ILLEGAL_ADDRESS=700, LAUNCH_TIMEOUT=702, ASSERT=710, HARDWARE_STACK_ERROR=714,
+  ;;   ILLEGAL_INSTRUCTION=715, MISALIGNED_ADDRESS=716, INVALID_ADDRESS_SPACE=717,
+  ;;   INVALID_PC=718, LAUNCH_FAILED=719, NOT_INITIALIZED=3, DEINITIALIZED=4,
+  ;;   SYSTEM_DRIVER_MISMATCH=803.
+  (def cu-is-process-fatal ((r i64)) -> bool
+    (or (fx= r 700) (fx= r 702) (fx= r 710) (fx= r 714) (fx= r 715) (fx= r 716)
+        (fx= r 717) (fx= r 718) (fx= r 719) (fx= r 3) (fx= r 4) (fx= r 803)))
+
+  ;; Device-fatal CUresult codes:
+  ;;   CONTEXT_IS_DESTROYED=709, ECC_UNCORRECTABLE=214, DEVICE_UNAVAILABLE=46.
+  (def cu-is-device-fatal ((r i64)) -> bool
+    (or (fx= r 709) (fx= r 214) (fx= r 46)))
+
+  ;; ---- Process-wide kernel-serialized off-heap custody & latch state ----
+  ;; Layout of g_state (1 page = AT_PAGESZ bytes, backed by a closed MAP_SHARED memfd VMA):
+  ;;   +0:   u64 proc_fatal (0/1)
+  ;;   +8:   u64 pop_scratch (pre-allocated cuCtxPopCurrent slot used under create_mu, zero malloc!)
+  ;;   +16:  u64 vma_magic (domain-separated tag)
+  ;;   +24:  u64 vma_pid (creator getpid(), prevents fork aliasing)
+  ;;   +32:  u64 vma_h1 (60-bit SHA-256 second-half tag, never raw AT_RANDOM)
+  ;;   +64:  pthread_mutex_t create_mu (64 B) -- serializes pre-READY CUDA init/teardown
+  ;;   +128: pthread_mutex_t state_mu  (64 B) -- serializes all latch/admitted/quarantined RMWs
+  ;;   +192: dev[0..15] each 32 B: +0 admitted, +8 quarantined, +16 cap, +24 ctx_lost
+  ;;
+  ;; Rendezvous design (100% kernel-managed in current->mm, x86-64 & aarch64 ABI-identical):
+  ;;   - Derives VMA name, lock name, lock slot base, and tag from domain-separated SHA-256 of
+  ;;     AT_RANDOM; ZERO raw AT_RANDOM / stack-canary / pointer-guard bits are ever published.
+  ;;   - Derives host page size ps = getauxval(AT_PAGESZ) (supports both 4 KiB and 64 KiB AArch64 kernels),
+  ;;     allocates a 2-page (2*ps) MAP_SHARED MFD_CLOEXEC memfd, closes mfd immediately (ZERO open FDs
+  ;;     retained, so closing host FDs cannot split or reset state!), initializes mutexes + header on
+  ;;     page 0, and publishes atomically via munmap(gs + ps, ps) (full kernel mmap_lock + TLB shootdown
+  ;;     barrier) shrinking the VMA to exactly ps bytes ("rw-s").
+  ;;   - Fast path scans /proc/thread-self/maps (fallback /proc/self/maps only on ENOENT) lock-free for
+  ;;     the exact ps-byte rw-s VMA; distinguishes clean EOF miss (0) from open/read I/O error (-1) and
+  ;;     fails closed on I/O error so state can NEVER split.
+  ;;   - One-time first-init slow path serializes strictly inside current->mm via a temporary PROT_NONE
+  ;;     MAP_SHARED|MAP_FIXED_NOREPLACE memfd lock VMA with Dekker confirmation over /proc/thread-self/maps
+  ;;     (lowest-VA winner enters when lock_count == 1; higher-VA competitors munmap and yield):
+  ;;     ZERO flock, ZERO external filesystem/procfs-inode lock, 100% immune to procfs mount-namespace
+  ;;     splits, network-namespace splits, NFSv4 EBADF, and cross-process / same-UID lock contention!
+  (def- hex-nibble-char ((v i64)) -> str
+    (sub "0123456789abcdef" v (fx+ v 1)))
+
+  (def- read-hex16-go ((p i64) (i i64) (acc str)) -> str (!ffi)
+    (if (fx>= i 16)
+      acc
+      (let ((b (mem-u8 p i)))
+        (read-hex16-go p (fx+ i 1)
+                       (cat acc (hex-nibble-char (fxshr b 4)) (hex-nibble-char (fxand b 15)))))))
+
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
+      (t -1)))
+
+  (def- str-hex-go ((s str) (i i64) (end i64) (acc str)) -> str
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (str-hex-go s (fx+ i 1) end
+                    (cat acc (hex-nibble-char (fxshr b 4)) (hex-nibble-char (fxand b 15)))))))
+
+  (def- str-u60-go ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (fxand acc 1152921504606846975)
+      (str-u60-go s (fx+ i 1) end (fxor (fxshl (fxand acc 4503599627370495) 8) (byte s i)))))
+
+  (def- parse-hex-cbuf-go ((buf i64) (i i64) (n i64) (stop i64) (acc i64)) -> (vec i64) (!ffi)
+    (if (fx>= i n)
+      (vec -1 i)
+      (let ((b (mem-u8 buf i)))
+        (if (fx= b stop)
+          (vec acc (fx+ i 1))
+          (let ((d (hex-val b)))
+            (if (or (fx< d 0) (fx> acc 72057594037927935))
+              (vec -1 i)
+              (parse-hex-cbuf-go buf (fx+ i 1) n stop (fxor (fxshl acc 4) d))))))))
+
+  (def- cbuf-eq-str-at-go ((buf i64) (off i64) (s str) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (mem-u8 buf (fx+ off i)) (byte s i))) nil)
+      (t (cbuf-eq-str-at-go buf off s (fx+ i 1) n))))
+
+  ;; Check one /proc/thread-self/maps line [lbuf .. lbuf+llen) for:
+  ;;   - published singleton VMA ("rw-s ... /memfd:alien_ag_gs_<pid>_<24hex> (deleted)"), returning (vec vstart 0 0)
+  ;;   - active init-lock VMA   ("---s ... /memfd:alien_ag_lk_<pid>_<24hex> (deleted)"), returning (vec 0 vstart 0)
+  ;;   - overlap with probe-va  (vstart <= probe-va < vend), returning (vec 0 0 1)
+  (def- check-maps-line ((lbuf i64) (llen i64) (want-path str) (wlen i64) (lk-want str) (lklen i64)
+                         (probe-va i64) (ps i64) (magic i64) (pid i64) (h1 i64)) -> (vec i64) (!ffi)
+    (let ((is-gs (and (fx> llen (fx+ wlen 10))
+                      (fx= (mem-u8 lbuf (fx- llen (fx+ wlen 1))) 32)
+                      (cbuf-eq-str-at-go lbuf (fx- llen wlen) want-path 0 wlen)))
+          (is-lk (and (fx> lklen 0)
+                      (fx> llen (fx+ lklen 10))
+                      (fx= (mem-u8 lbuf (fx- llen (fx+ lklen 1))) 32)
+                      (cbuf-eq-str-at-go lbuf (fx- llen lklen) lk-want 0 lklen))))
+      (if (and (not is-gs) (not is-lk) (fx<= probe-va 0))
+        (vec 0 0 0)
+        (let* ((p0 (parse-hex-cbuf-go lbuf 0 llen 45 0))
+               (vstart (at p0 0))
+               (i1 (at p0 1)))
+          (if (fx<= vstart 0)
+            (vec 0 0 0)
+            (let* ((p1 (parse-hex-cbuf-go lbuf i1 llen 32 0))
+                   (vend (at p1 0))
+                   (i2 (at p1 1))
+                   (occ (if (and (fx> probe-va 0) (fx<= vstart probe-va) (fx< probe-va vend)) 1 0)))
+              (cond
+                ((and is-gs (fx> vend vstart) (fx= (fx- vend vstart) ps)
+                      (fx<= (fx+ i2 5) llen) (cbuf-eq-str-at-go lbuf i2 "rw-s " 0 5)
+                      (fx= (mem-u64 vstart 16) magic)
+                      (fx= (mem-u64 vstart 24) pid)
+                      (fx= (mem-u64 vstart 32) h1))
+                 (vec vstart 0 occ))
+                ((and is-lk (fx> vend vstart) (fx= (fx- vend vstart) ps)
+                      (fx<= (fx+ i2 5) llen) (cbuf-eq-str-at-go lbuf i2 "---s " 0 5))
+                 (vec 0 vstart occ))
+                (t (vec 0 0 occ)))))))))
+
+  ;; Returns (vec gs-hit llen ovf-int lk-cnt lk-min-va probe-occ).
+  (def- scan-maps-bytes-go ((rbuf i64) (ri i64) (rn i64) (lbuf i64) (llen i64) (ovf bool)
+                            (want-path str) (wlen i64) (lk-want str) (lklen i64) (probe-va i64)
+                            (ps i64) (magic i64) (pid i64) (h1 i64)
+                            (lk-cnt i64) (lk-min i64) (p-occ i64)) -> (vec i64) (!ffi)
+    (if (fx>= ri rn)
+      (vec 0 llen (if ovf 1 0) lk-cnt lk-min p-occ)
+      (let ((b (mem-u8 rbuf ri)))
+        (cond
+          ((fx= b 10)
+           (let* ((m (if ovf (vec 0 0 0) (check-maps-line lbuf llen want-path wlen lk-want lklen probe-va ps magic pid h1)))
+                  (gh (at m 0))
+                  (lh (at m 1))
+                  (po (if (fx= (at m 2) 1) 1 p-occ)))
+             (if (not (fx= gh 0))
+               (vec gh 0 0 lk-cnt lk-min po)
+               (let ((nc (if (fx> lh 0) (fx+ lk-cnt 1) lk-cnt))
+                     (nm (if (and (fx> lh 0) (or (fx= lk-min 0) (fx< lh lk-min))) lh lk-min)))
+                 (scan-maps-bytes-go rbuf (fx+ ri 1) rn lbuf 0 nil want-path wlen lk-want lklen probe-va ps magic pid h1 nc nm po)))))
+          ((or ovf (fx>= llen 1020))
+           (scan-maps-bytes-go rbuf (fx+ ri 1) rn lbuf llen t want-path wlen lk-want lklen probe-va ps magic pid h1 lk-cnt lk-min p-occ))
+          (t
+           (progn
+             (ffi-write-u8 lbuf llen b)
+             (scan-maps-bytes-go rbuf (fx+ ri 1) rn lbuf (fx+ llen 1) nil want-path wlen lk-want lklen probe-va ps magic pid h1 lk-cnt lk-min p-occ)))))))
+
+  ;; Returns (vec gs-hit lk-cnt lk-min-va probe-occ): gs-hit >0 found, 0 clean EOF miss, -1 read I/O error (fail closed!).
+  (def- read-maps-loop ((fd i64) (rbuf i64) (lbuf i64) (llen i64) (ovf bool)
+                        (want-path str) (wlen i64) (lk-want str) (lklen i64) (probe-va i64)
+                        (ps i64) (magic i64) (pid i64) (h1 i64)
+                        (lk-cnt i64) (lk-min i64) (p-occ i64)) -> (vec i64) (!ffi)
+    (let ((rn (c-read fd rbuf 4096)))
+      (cond
+        ((fx> rn 0)
+         (let* ((st (scan-maps-bytes-go rbuf 0 rn lbuf llen ovf want-path wlen lk-want lklen probe-va ps magic pid h1 lk-cnt lk-min p-occ))
+                (hit (at st 0)))
+           (if (not (fx= hit 0))
+             (vec hit (at st 3) (at st 4) (at st 5))
+             (read-maps-loop fd rbuf lbuf (at st 1) (not (fx= (at st 2) 0))
+                             want-path wlen lk-want lklen probe-va ps magic pid h1 (at st 3) (at st 4) (at st 5)))))
+        ((and (fx< rn 0) (fx= (read-errno) 4))
+         (read-maps-loop fd rbuf lbuf llen ovf want-path wlen lk-want lklen probe-va ps magic pid h1 lk-cnt lk-min p-occ))
+        ((fx< rn 0) (vec -1 0 0 0))
+        ((and (fx= rn 0) (not ovf) (fx> llen 0))
+         (let* ((m (check-maps-line lbuf llen want-path wlen lk-want lklen probe-va ps magic pid h1))
+                (gh (at m 0))
+                (lh (at m 1))
+                (po (if (fx= (at m 2) 1) 1 p-occ))
+                (nc (if (fx> lh 0) (fx+ lk-cnt 1) lk-cnt))
+                (nm (if (and (fx> lh 0) (or (fx= lk-min 0) (fx< lh lk-min))) lh lk-min)))
+           (vec gh nc nm po)))
+        (t (vec 0 lk-cnt lk-min p-occ)))))
+
+  ;; Returns (vec gs-hit lk-cnt lk-min-va probe-occ): gs-hit >0 found, 0 clean EOF miss, -1 open/read I/O error (fail closed!).
+  ;; Opens /proc/thread-self/maps (Linux 3.17+, remains valid even after thread-group leader pthread_exit!),
+  ;; falling back to /proc/self/maps ONLY when /proc/thread-self/maps returns ENOENT (2).
+  (def- scan-maps-state ((tmp i64) (want-path str) (lk-want str) (probe-va i64)
+                         (ps i64) (magic i64) (pid i64) (h1 i64)) -> (vec i64) (!ffi)
+    (progn
+      (mem-write-cstr tmp 0 "/proc/thread-self/maps")
+      ;; O_RDONLY(0) | O_CLOEXEC(0x80000 = 524288)
+      (let* ((fd0 (c-open tmp 524288 0))
+             (fd (if (and (fx< fd0 0) (fx= (read-errno) 2))
+                   (progn (mem-write-cstr tmp 0 "/proc/self/maps") (c-open tmp 524288 0))
+                   fd0)))
+        (if (fx< fd 0)
+          (vec -1 0 0 0)
+          (let ((st (read-maps-loop fd (fx+ tmp 1536) (fx+ tmp 512) 0 nil
+                                    want-path (len want-path) lk-want (len lk-want) probe-va ps magic pid h1 0 0 0)))
+            (c-close fd)
+            st)))))
+
+  (def- sleep-us! ((tmp i64) (us i64)) -> i64 (!ffi)
+    (progn
+      (mem-w64 tmp 0 0)
+      (mem-w64 tmp 8 (fx* us 1000))
+      (c-nanosleep tmp 0)))
+
+  ;; Dekker confirmation while holding slot-va mapped in current->mm:
+  ;; Returns (vec status held-va): status >0 = published gs found (lock released), 0 = exclusive lock held at held-va,
+  ;; -1 = fatal error (lock released), -2 = lost lowest-VA tie (lock released, caller retries).
+  (def- confirm-mm-lock! ((tmp i64) (want-path str) (lk-want str) (slot-va i64) (ps i64)
+                          (magic i64) (pid i64) (h1 i64) (spins i64)) -> (vec i64) (!ffi)
+    (let* ((st (scan-maps-state tmp want-path lk-want 0 ps magic pid h1))
+           (gh (at st 0))
+           (lc (at st 1))
+           (lm (at st 2)))
+      (cond
+        ((fx> gh 0) (progn (c-munmap slot-va ps) (vec gh 0)))
+        ((or (fx< gh 0) (fx<= lc 0)) (progn (c-munmap slot-va ps) (vec -1 0)))
+        ((and (fx= lc 1) (fx= lm slot-va)) (vec 0 slot-va))
+        ((fx< lm slot-va) (progn (c-munmap slot-va ps) (vec -2 0)))
+        ((fx>= spins 2000) (progn (c-munmap slot-va ps) (vec -1 0)))
+        (t (progn (sleep-us! tmp 50) (confirm-mm-lock! tmp want-path lk-want slot-va ps magic pid h1 (fx+ spins 1)))))))
+
+  ;; Deterministic 32-slot lock VA schedule:
+  ;;   slots 0..23: 24 slots spaced 4 TiB apart across [8 TiB, 104 TiB) (collisions with ASAN/CUDA UVA reservations are skipped by deterministic slot advance)
+  ;;   slots 24..31: 8 slots spaced 8 GiB apart across [64 GiB, 128 GiB) (39-bit ARM64 fallback if high VA returns ENOMEM/EINVAL)
+  (def- lock-slot-va ((lk-u i64) (ps i64) (slot-k i64)) -> i64
+    (if (fx< slot-k 24)
+      (fx+ 8796093022208 (fx+ (fx* slot-k 4398046511104) (fx* (fxand lk-u 67108863) ps)))
+      (fx+ 68719476736 (fx+ (fx* (fx- slot-k 24) 8589934592) (fx* (fxand lk-u 524287) ps)))))
+
+  ;; Process-wide current->mm mutual exclusion lock via PROT_NONE MAP_SHARED|MAP_FIXED_NOREPLACE memfd + Dekker check.
+  ;; Returns (vec status held-va): status >0 = published gs found, 0 = exclusive lock held at held-va, -1 = fail closed.
+  (def- acquire-mm-lock! ((tmp i64) (want-path str) (lk-name str) (lk-want str) (lk-u i64)
+                          (ps i64) (magic i64) (pid i64) (h1 i64) (slot-k i64) (retries i64)) -> (vec i64) (!ffi)
+    (let* ((st0 (scan-maps-state tmp want-path lk-want 0 ps magic pid h1))
+           (gh0 (at st0 0)))
+      (cond
+        ((fx> gh0 0) (vec gh0 0))
+        ((or (fx< gh0 0) (fx>= retries 5000) (fx>= slot-k 32)) (vec -1 0))
+        (t
+         (let ((slot-va (lock-slot-va lk-u ps slot-k)))
+           (mem-write-cstr tmp 0 lk-name)
+           ;; MFD_CLOEXEC = 1; close lk-mfd immediately after mmap (ZERO retained FDs!)
+           (let ((lk-mfd (c-memfd-create tmp 1)))
+             (cond
+               ((fx< lk-mfd 0) (vec -1 0))
+               ((not (fx= (c-ftruncate lk-mfd ps) 0)) (progn (c-close lk-mfd) (vec -1 0)))
+               (t
+                ;; PROT_NONE = 0, MAP_SHARED(0x1) | MAP_FIXED_NOREPLACE(0x100000) = 1048577
+                (let* ((va (c-mmap slot-va ps 0 1048577 lk-mfd 0))
+                       ;; NOTE: mmap returns MAP_FAILED = (void*)-1 (boxed u64 0xFFFFFFFFFFFFFFFF); guard with fixnump!
+                       ;; Also guard against pre-4.17 kernels ignoring MAP_FIXED_NOREPLACE and mapping at an unexpected VA!
+                       (ok-va (and (fixnump va) (fx= va slot-va)))
+                       (wrong-va (and (fixnump va) (fx> va 0) (not (fx= va slot-va))))
+                       (err (if (or ok-va wrong-va) 0 (read-errno))))
+                  (c-close lk-mfd)
+                  (cond
+                    (ok-va
+                     (let ((cf (confirm-mm-lock! tmp want-path lk-want slot-va ps magic pid h1 0)))
+                       (if (fx= (at cf 0) -2)
+                         (progn (sleep-us! tmp 100)
+                                (acquire-mm-lock! tmp want-path lk-name lk-want lk-u ps magic pid h1 0 (fx+ retries 1)))
+                         cf)))
+                    (wrong-va
+                     ;; Unexpected kernel ignored MAP_FIXED_NOREPLACE; immediately unmap returned VA and fail closed!
+                     (progn (c-munmap va ps) (vec -1 0)))
+                    ((fx= err 17) ;; EEXIST
+                     (let* ((st1 (scan-maps-state tmp want-path lk-want slot-va ps magic pid h1))
+                            (gh1 (at st1 0))
+                            (lc1 (at st1 1))
+                            (occ1 (at st1 3)))
+                       (cond
+                         ((fx> gh1 0) (vec gh1 0))
+                         ((fx< gh1 0) (vec -1 0))
+                         ((or (fx> lc1 0) (fx= occ1 0))
+                          ;; Either another thread holds a lock OR the previous lock holder just unmapped slot-va -> retry slot 0!
+                          (progn (sleep-us! tmp 100)
+                                 (acquire-mm-lock! tmp want-path lk-name lk-want lk-u ps magic pid h1 0 (fx+ retries 1))))
+                         (t
+                          ;; Unrelated app/CUDA UVA VMA occupies slot-va; advance deterministically to next 4-TiB slot!
+                          (acquire-mm-lock! tmp want-path lk-name lk-want lk-u ps magic pid h1 (fx+ slot-k 1) (fx+ retries 1))))))
+                    ((and (fx< slot-k 24) (or (fx= err 12) (fx= err 22))) ;; ENOMEM / EINVAL on 39-bit ARM64 VA
+                     (acquire-mm-lock! tmp want-path lk-name lk-want lk-u ps magic pid h1 24 (fx+ retries 1)))
+                    (t (vec -1 0))))))))))))
+
+  (def drv-globals-ptr () -> i64 (!ffi)
+    (let* ((pid (c-getpid))
+           ;; AT_RANDOM = 25 (16 random bytes per execve), AT_PAGESZ = 6 (4096 on x86-64/4K-arm64, 65536 on 64K-arm64)
+           (rp (c-getauxval 25))
+           (ps0 (c-getauxval 6))
+           (ps (if (and (fx>= ps0 4096) (fx<= ps0 1048576)) ps0 4096)))
+      (if (or (fx<= pid 0) (fx= rp 0))
+        0
+        (let ((tmp (mem-alloc-zero 6144)))
+          (if (fx= tmp 0)
+            0
+            (let* (
+                   ;; Domain-separated SHA-256 of AT_RANDOM (sha256 returns 32 raw bytes -> encode as pure ASCII hex!):
+                   ;; ZERO raw AT_RANDOM / stack-canary / pointer-guard bits ever exposed!
+                   (dig (sha256 (cat "alien_ag_v3_mfd:" (read-hex16-go rp 0 ""))))
+                   (h0-hex (str-hex-go dig 0 12 ""))
+                   (h1 (str-u60-go dig 12 20 0))
+                   (lk-u (str-u60-go dig 20 28 0))
+                   (magic (fxxor 293985121549111809 (fxshl pid 17)))
+                   (mname (cat "alien_ag_gs_" (str pid) "_" h0-hex))
+                   (want-path (cat "/memfd:" mname " (deleted)"))
+                   (lk-name (cat "alien_ag_lk_" (str pid) "_" h0-hex))
+                   (lk-want (cat "/memfd:" lk-name " (deleted)"))
+                   ;; Lock-free fast path: >0 found, 0 clean miss, -1 I/O error (fail closed!)
+                   (fast (at (scan-maps-state tmp want-path "" 0 ps magic pid h1) 0)))
+              (cond
+                ((fx> fast 0) (progn (mem-free tmp) fast))
+                ((fx< fast 0) (progn (mem-free tmp) 0))
+                (t
+                 (let* ((acq (acquire-mm-lock! tmp want-path lk-name lk-want lk-u ps magic pid h1 0 0))
+                        (st (at acq 0))
+                        (held-va (at acq 1)))
+                   (cond
+                     ((fx> st 0) (progn (mem-free tmp) st))
+                     ((not (fx= st 0)) (progn (mem-free tmp) 0))
+                     (t
+                      (let* ((rechk (at (scan-maps-state tmp want-path "" 0 ps magic pid h1) 0))
+                             (res
+                               (cond
+                                 ((fx> rechk 0) rechk)
+                                 ((fx< rechk 0) 0)
+                                 (t
+                                  (progn
+                                    (mem-write-cstr tmp 0 mname)
+                                    ;; MFD_CLOEXEC = 1; map 2 pages (2*ps), close mfd immediately (ZERO open FDs!)
+                                    (let ((mfd (c-memfd-create tmp 1)))
+                                      (cond
+                                        ((fx< mfd 0) 0)
+                                        ((not (fx= (c-ftruncate mfd (fx* ps 2)) 0))
+                                         (progn (c-close mfd) 0))
+                                        ;; PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
+                                        (t
+                                         (let ((gs (c-mmap 0 (fx* ps 2) 3 1 mfd 0)))
+                                           (c-close mfd)
+                                           (cond
+                                             ((or (not (fixnump gs)) (fx<= gs 0)) 0)
+                                             ((or (not (fx= (c-mutex-init (fx+ gs 64) 0) 0))
+                                                  (not (fx= (c-mutex-init (fx+ gs 128) 0) 0)))
+                                              (progn (c-munmap gs (fx* ps 2)) 0))
+                                             (t
+                                              (progn
+                                                (mem-w64 gs 16 magic)
+                                                (mem-w64 gs 24 pid)
+                                                (mem-w64 gs 32 h1)
+                                                ;; Publish atomically via kernel mmap_lock + TLB shootdown: VMA shrinks 2*ps -> ps!
+                                                (if (fx= (c-munmap (fx+ gs ps) ps) 0)
+                                                  gs
+                                                  (progn (c-mutex-destroy (fx+ gs 64))
+                                                         (c-mutex-destroy (fx+ gs 128))
+                                                         (c-munmap gs (fx* ps 2)) 0))))))))))))))
+                        (c-munmap held-va ps)
+                        (mem-free tmp)
+                        res))))))))))))
+
+  (def drv-create-lock! ((gs i64)) -> i64 (!ffi)
+    (c-mutex-lock (fx+ gs 64)))
+
+  (def drv-create-unlock! ((gs i64)) -> i64 (!ffi)
+    (c-mutex-unlock (fx+ gs 64)))
+
+  (def- state-lock! ((gs i64)) -> i64 (!ffi) (c-mutex-lock (fx+ gs 128)))
+  (def- state-unlock! ((gs i64)) -> i64 (!ffi) (c-mutex-unlock (fx+ gs 128)))
+
+  (def drv-proc-fatal-p ((gs i64)) -> bool (!ffi)
+    (progn
+      (state-lock! gs)
+      (let ((v (not (fx= (mem-u64 gs 0) 0))))
+        (state-unlock! gs)
+        v)))
+
+  (def drv-set-proc-fatal! ((gs i64)) -> i64 (!ffi)
+    (progn
+      (state-lock! gs)
+      (mem-w64 gs 0 1)
+      (state-unlock! gs)
+      0))
+
+  (def- dev-off ((d i64)) -> i64
+    (fx+ 192 (fx* (if (and (fx>= d 0) (fx< d (AG-MAX-DEVICES))) d 0) 32)))
+
+  (def drv-dev-ctx-lost-p ((gs i64) (d i64)) -> bool (!ffi)
+    (if (not (and (fx>= d 0) (fx< d (AG-MAX-DEVICES)))) nil
+      (progn
+        (state-lock! gs)
+        (let ((v (not (fx= (mem-u64 gs (fx+ (dev-off d) 24)) 0))))
+          (state-unlock! gs)
+          v))))
+
+  (def drv-set-dev-ctx-lost! ((gs i64) (d i64)) -> i64 (!ffi)
+    (if (and (fx>= d 0) (fx< d (AG-MAX-DEVICES)))
+      (progn
+        (state-lock! gs)
+        (mem-w64 gs (fx+ (dev-off d) 24) 1)
+        (state-unlock! gs)
+        0)
+      0))
+
+  (def drv-fatal-latched-p ((gs i64) (d i64)) -> bool (!ffi)
+    (progn
+      (state-lock! gs)
+      (let ((pf (not (fx= (mem-u64 gs 0) 0)))
+            (dl (and (fx>= d 0) (fx< d (AG-MAX-DEVICES))
+                     (not (fx= (mem-u64 gs (fx+ (dev-off d) 24)) 0)))))
+        (state-unlock! gs)
+        (or pf dl))))
+
+  (def drv-classify-cu-err ((gs i64) (d i64) (r i64)) -> (vec i64) (!ffi)
+    (cond
+      ((cu-is-process-fatal r)
+       (drv-set-proc-fatal! gs)
+       (vec (AG-ERR-CONTEXT-LOST) (AG-ERRCLASS-3-CONTEXT-LOST)))
+      ((cu-is-device-fatal r)
+       (drv-set-dev-ctx-lost! gs d)
+       (vec (AG-ERR-CONTEXT-LOST) (AG-ERRCLASS-3-CONTEXT-LOST)))
+      ((drv-fatal-latched-p gs d)
+       (vec (AG-ERR-CONTEXT-LOST) (AG-ERRCLASS-3-CONTEXT-LOST)))
+      (t (vec (AG-ERR-CUDA) (AG-ERRCLASS-2-ENGINE-POISONED)))))
+
+  (def drv-dev-cap ((gs i64) (d i64)) -> i64 (!ffi)
+    (progn (state-lock! gs) (let ((v (mem-u64 gs (fx+ (dev-off d) 16)))) (state-unlock! gs) v)))
+
+  (def drv-dev-set-cap! ((gs i64) (d i64) (v i64)) -> i64 (!ffi)
+    (progn (state-lock! gs) (mem-w64 gs (fx+ (dev-off d) 16) v) (state-unlock! gs) 0))
+
+  (def drv-dev-admitted ((gs i64) (d i64)) -> i64 (!ffi)
+    (progn (state-lock! gs) (let ((v (mem-u64 gs (dev-off d)))) (state-unlock! gs) v)))
+
+  (def drv-dev-add-admitted! ((gs i64) (d i64) (n i64)) -> i64 (!ffi)
+    (progn
+      (state-lock! gs)
+      (let ((cur (mem-u64 gs (dev-off d))))
+        (mem-w64 gs (dev-off d) (fx+ cur n)))
+      (state-unlock! gs)
+      0))
+
+  (def drv-dev-sub-admitted! ((gs i64) (d i64) (n i64)) -> i64 (!ffi)
+    (progn
+      (state-lock! gs)
+      (let ((cur (mem-u64 gs (dev-off d))))
+        (mem-w64 gs (dev-off d) (if (fx>= cur n) (fx- cur n) 0)))
+      (state-unlock! gs)
+      0))
+
+  (def drv-dev-quarantined ((gs i64) (d i64)) -> i64 (!ffi)
+    (progn (state-lock! gs) (let ((v (mem-u64 gs (fx+ (dev-off d) 8)))) (state-unlock! gs) v)))
+
+  (def drv-dev-add-quarantined! ((gs i64) (d i64) (n i64)) -> i64 (!ffi)
+    (progn
+      (state-lock! gs)
+      (let ((cur (mem-u64 gs (fx+ (dev-off d) 8))))
+        (mem-w64 gs (fx+ (dev-off d) 8) (fx+ cur n)))
+      (state-unlock! gs)
+      0))
+
+  ;; Atomic check-and-admit under state_mu: verifies cap & fatal latch; persists cap ONLY on success!
+  (def drv-try-admit-device! ((gs i64) (d i64) (need-bytes i64) (cap-req i64)) -> i64 (!ffi)
+    (progn
+      (state-lock! gs)
+      (let* ((pf (not (fx= (mem-u64 gs 0) 0)))
+             (doff (dev-off d))
+             (dl (not (fx= (mem-u64 gs (fx+ doff 24)) 0)))
+             (cur-cap (mem-u64 gs (fx+ doff 16)))
+             (eff-cap (if (fx= cur-cap 0) cap-req cur-cap))
+             (cur-adm (mem-u64 gs doff))
+             (rc (cond
+                   ((or pf dl) (AG-ERR-CONTEXT-LOST))
+                   ((or (fx< need-bytes 0) (fx> need-bytes (fx- eff-cap cur-adm)))
+                    (AG-ERR-QUARANTINE-EXHAUSTED))
+                   (t (progn
+                        (if (fx= cur-cap 0) (mem-w64 gs (fx+ doff 16) eff-cap) 0)
+                        (mem-w64 gs doff (fx+ cur-adm need-bytes))
+                        0)))))
+        (state-unlock! gs)
+        rc)))
+
+  ;; ---- AgError writer (exact 160-byte C11 ABI layout: 32 B header + 128 B message) ----
+  (def ag-err-write ((out-err i64) (code i64) (cls i64) (disp i64) (restored i64)
+                     (raw-err i64) (detail i64) (msg str)) -> i64 (!ffi)
+    (if (fx= out-err 0) 0
+      (let ((n (let ((l (len msg))) (if (fx> l 127) 127 l))))
+        (mem-zero out-err 160)
+        (mem-w32 out-err 0 (AG-ABI-VERSION))
+        (mem-w32 out-err 4 code)
+        (mem-w32 out-err 8 cls)
+        (mem-w32 out-err 12 disp)
+        (mem-w32 out-err 16 restored)
+        (mem-w32 out-err 20 raw-err)
+        (mem-w64 out-err 24 detail)
+        (write-str-go out-err 32 msg 0 n)
+        (ffi-write-u8 out-err (fx+ 32 n) 0)
+        0)))
+
+  ;; Overflow-proof host pointer span validation using exact Alien fixnum max (2^60 - 1 = 1,152,921,504 GiB,
+  ;; strictly above Linux 48-bit/57-bit canonical user-space addresses so ptr + nbytes can never wrap).
+  (def ag-range-valid-p ((ptr i64) (nbytes i64)) -> bool
+    (cond
+      ((fx< ptr 0) nil)
+      ((fx= nbytes 0) t)
+      ((or (fx<= ptr 0) (fx< nbytes 0)) nil)
+      ((fx> ptr 1152921504606846975) nil)
+      (t (fx<= nbytes (fx- 1152921504606846975 ptr)))))
+
+  ;; Checked AgBufSpan (16 B: ptr@+0, bytes@+8) validation that rejects any truncated bits 60..63.
+  (def ag-span-valid-p ((span-base i64) (off i64)) -> bool (!ffi)
+    (let* ((ptr (mem-u64-checked span-base off))
+           (nb (mem-u64-checked span-base (fx+ off 8))))
+      (and (fx>= ptr 0) (fx>= nb 0)
+           (if (fx= ptr 0) (fx= nb 0) (ag-range-valid-p ptr nb)))))
+
+  ;; Preserve strongest CUDA fault scope across operation, stream-probe, and ctx-pop:
+  ;; process-fatal (3) > device-fatal (2) > non-fatal nonzero (1) > 0.
+  (def cu-err-severity ((e i64)) -> i64
+    (cond
+      ((fx= e 0) 0)
+      ((cu-is-process-fatal e) 3)
+      ((cu-is-device-fatal e) 2)
+      (t 1)))
+
+  (def cu-merge-err ((a i64) (b i64)) -> i64
+    (if (fx>= (cu-err-severity a) (cu-err-severity b)) a b))
+
+  ;; Merge (a, sa) and (b, sb) where sa/sb are minimum effective fault severities (3=proc-fatal, 2=dev-fatal, 1=nonfatal):
+  ;; prevents an earlier Class 2 code from masking a promoted Class 3 drain/teardown/pop error!
+  (def cu-merge-scoped-err ((a i64) (sa i64) (b i64) (sb i64)) -> i64
+    (let* ((ea (if (fx= a 0) 0 (let ((ra (cu-err-severity a))) (if (fx> sa ra) sa ra))))
+           (eb (if (fx= b 0) 0 (let ((rb (cu-err-severity b))) (if (fx> sb rb) sb rb)))))
+      (if (fx>= ea eb) a b)))
+
+  (def ag-ranges-overlap-p ((p1 i64) (n1 i64) (p2 i64) (n2 i64)) -> bool
+    (cond
+      ((or (fx<= n1 0) (fx<= n2 0)) nil)
+      ((or (not (ag-range-valid-p p1 n1)) (not (ag-range-valid-p p2 n2))) t)
+      (t
+       (and (fx< p1 (fx+ p2 n2))
+            (fx< p2 (fx+ p1 n1))))))
+
+  ;; ---- Zero-Allocation Off-Heap Kernel Parameter Staging Arena (4096 bytes, 64B-aligned) ----
+  (def kparam-init () -> i64 (!ffi)
+    (let ((p (mem-alloc-aligned64 4096)))
+      (if (not (fx= p 0)) (kparam-reset p) 0)
+      p))
+
+  (def kparam-reset ((kp i64)) -> i64 (!ffi)
+    (progn
+      (mem-w64 kp 0 0)
+      (mem-w64 kp 8 512)
+      0))
+
+  (def kparam-u64! ((kp i64) (v i64)) -> i64 (!ffi)
+    (let* ((idx (mem-u64 kp 0))
+           (off (mem-u64 kp 8))
+           (vptr (fx+ kp off)))
+      (mem-w64 kp off v)
+      (mem-w64 kp (fx+ 64 (fx* idx 8)) vptr)
+      (mem-w64 kp 0 (fx+ idx 1))
+      (mem-w64 kp 8 (fx+ off 8))
+      0))
+
+  (def kparam-u32! ((kp i64) (v i64)) -> i64 (!ffi)
+    (let* ((idx (mem-u64 kp 0))
+           (off (mem-u64 kp 8))
+           (vptr (fx+ kp off)))
+      (mem-w32 kp off v)
+      (mem-w64 kp (fx+ 64 (fx* idx 8)) vptr)
+      (mem-w64 kp 0 (fx+ idx 1))
+      (mem-w64 kp 8 (fx+ off 8))
+      0))
+
+  (def kparam-i32! ((kp i64) (v i64)) -> i64 (!ffi)
+    (kparam-u32! kp v))
+
+  (def kparam-f32-bits! ((kp i64) (bits i64)) -> i64 (!ffi)
+    (kparam-u32! kp bits))
+
+  (def kparam-tmap128! ((kp i64) (src-tmap i64)) -> i64 (!ffi)
+    (let* ((idx (mem-u64 kp 0))
+           (off0 (mem-u64 kp 8))
+           (off (fxand (fx+ off0 63) -64))
+           (vptr (fx+ kp off)))
+      (mem-copy vptr src-tmap 128)
+      (mem-w64 kp (fx+ 64 (fx* idx 8)) vptr)
+      (mem-w64 kp 0 (fx+ idx 1))
+      (mem-w64 kp 8 (fx+ off 128))
+      0))
+
+  (def kparam-launch! ((kp i64) (fn i64) (gx i64) (gy i64) (gz i64)
+                       (bx i64) (by i64) (bz i64) (smem i64) (stream i64)) -> i64 (!ffi)
+    (cu-launch-kernel fn gx gy gz bx by bz smem stream (fx+ kp 64))))
