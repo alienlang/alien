@@ -168,6 +168,38 @@
               (if (not (fx= rc-a 0)) rc-a
                 (build-el0-services clang out-dir (cdr svcs) start-o)))))))))
 
+;; Audits the Pure-Alien a64_elf_linker.aln-linked EM_AARCH64 unit ELF (strict W^X, [0x400000,0x500000),
+;; <= 64 pages, PF_X entry) and verifies 0 FP/SIMD instructions in user_a64_unit_shim.c.o.
+(def- audit-unit-elf ((path str) (shim-o str) (name str)) -> i64 (!fs-ro !io)
+  (let* ((b (read-file path))
+         (n (len b))
+         (shim-fp (elf-count-fp (read-file shim-o))))
+    (cond
+      ((fx< n 64) (progn (print-err (cat "FAIL " name ": truncated ELF")) 1))
+      ((or (not (fx= (byte b 0) 127)) (not (equal (sub b 1 4) "ELF"))
+           (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1))
+           (not (fx= (rd-u16 b 16) 2)) (not (fx= (rd-u16 b 18) 183)))
+       (progn (print-err (cat "FAIL " name ": not EM_AARCH64 ET_EXEC ELF64")) 1))
+      ((fx> shim-fp 0)
+       (progn (print-err (cat "FAIL " name ": shim contains " (str shim-fp) " FP/SIMD insn(s)")) 1))
+      (t
+       (let* ((entry (rd-i64 b 24))
+              (phoff (rd-i64 b 32))
+              (phnum (rd-u16 b 56))
+              (pr (audit-phdrs b phoff phnum entry 0 0 nil)))
+         (cond
+           ((not (equal (car pr) ""))
+            (progn (print-err (cat "FAIL " name ": " (car pr))) 1))
+           ((not (cdr (cdr pr)))
+            (progn (print-err (cat "FAIL " name ": e_entry not inside PF_X PT_LOAD")) 1))
+           ((fx> (car (cdr pr)) 64)
+            (progn (print-err (cat "FAIL " name ": mapped pages > 64 (" (str (car (cdr pr))) ")")) 1))
+           (t
+            (print (cat "PASS UNIT " name ": bytes=" (str n) " pages=" (str (car (cdr pr)))
+                        " phnum=" (str phnum) " e_machine=183 entry=" (str entry)
+                        " wx_pages=0 shim_fp_insns=0"))
+            0)))))))
+
 ;; Finds qemu-aarch64 via PATH or $HOME/.local/bin/qemu-aarch64.
 (def- find-qemu-user () -> (list str) (!fs-ro !exec)
   (let ((q (sh/which "qemu-aarch64")))
@@ -265,7 +297,36 @@
                                 (cons "-DA64_USER_UNIT_TEST" extra))))
       (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs) extra)))))
 
-;; Compiles, links (with mldsa65-leaf.a64.S), audits, and runs the live qemu-aarch64 EL0 + C-PQ1 unit binary.
+;; Links via Pure-Alien a64_elf_linker.aln (--mode el0), audits, and runs under qemu-aarch64.
+(def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
+         (shim-o (cat u-dir "/user_a64_unit_shim.c.o"))
+         (r-ld (sh/exec-timeout 60 nil
+                 (list "./build/alien-run" "--lib-dir" "lib"
+                       "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                       "--mode" "el0" "-o" u-elf
+                       shim-o aln-o
+                       (cat u-dir "/user_a64_init.c.o")
+                       (cat u-dir "/user_a64_blk.c.o")
+                       (cat u-dir "/user_a64_files.c.o")
+                       (cat u-dir "/user_a64_nic.c.o")
+                       pq-o) "")))
+    (if (not (fx= (at r-ld 0) 0))
+      (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
+      (let ((rc-a (audit-unit-elf u-elf shim-o "user_a64_unit_test.elf")))
+        (if (not (fx= rc-a 0))
+          rc-a
+          (let ((q (find-qemu-user)))
+            (if (null q)
+              (progn (print "[SKIP] qemu-aarch64 EL0 + C-PQ1 unit test: qemu-aarch64 not found") 0)
+              (let* ((_ (sh/exec-timeout 15 nil (list "chmod" "+x" u-elf) ""))
+                     (rr (sh/exec-timeout 60 nil (list (car q) u-elf) "")))
+                (if (fx= (at rr 0) 0)
+                  (progn (print (s/trim (at rr 1))) 0)
+                  (progn (print-err (cat "FAIL qemu-aarch64 user_a64_unit_test rc="
+                                         (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))
+
+;; Compiles, links (via a64_elf_linker.aln with mldsa65-leaf.a64.S), audits, and runs under qemu-aarch64.
 (def- run-el0-unit-test ((clang str) (out-dir str) (pq-dir-arg str) (disk-arg str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((u-dir (cat out-dir "/el0_unit"))
          (_ (sh/mkdir-p u-dir))
@@ -281,36 +342,20 @@
                  (vec 1 "" "pq fixture emit failed"))))
     (if (not (fx= (at r-pq 0) 0))
       (progn (print-err (cat "FAIL assemble mldsa65-leaf.a64.S:\n" (at r-pq 2))) 1)
-      (let* ((srcs (list "user_a64_unit_test.c" "user_a64_init.c" "user_a64_blk.c"
-                         "user_a64_files.c" "user_a64_nic.c"))
-             (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
-        (if (not (fx= rc-cc 0))
-          rc-cc
-          (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
-                 (r-ld (sh/exec-timeout 60 nil
-                         (list "./build/alien-run" "--lib-dir" "lib"
-                               "examples/alien_os/unified_a64/a64_elf_linker.aln"
-                               "--mode" "el0" "-o" u-elf
-                               (cat u-dir "/user_a64_unit_test.c.o")
-                               (cat u-dir "/user_a64_init.c.o")
-                               (cat u-dir "/user_a64_blk.c.o")
-                               (cat u-dir "/user_a64_files.c.o")
-                               (cat u-dir "/user_a64_nic.c.o")
-                               pq-o) "")))
-            (if (not (fx= (at r-ld 0) 0))
-              (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
-              (let ((rc-a (audit-el0-elf u-elf "user_a64_unit_test.elf")))
-                (if (not (fx= rc-a 0))
-                  rc-a
-                  (let ((q (find-qemu-user)))
-                    (if (null q)
-                      (progn (print "[SKIP] qemu-aarch64 EL0 + C-PQ1 unit test: qemu-aarch64 not found") 0)
-                      (let* ((_ (sh/exec-timeout 15 nil (list "chmod" "+x" u-elf) ""))
-                             (rr (sh/exec-timeout 60 nil (list (car q) u-elf) "")))
-                        (if (fx= (at rr 0) 0)
-                          (progn (print (s/trim (at rr 1))) 0)
-                          (progn (print-err (cat "FAIL qemu-aarch64 user_a64_unit_test rc="
-                                                 (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))))))
+      (let* ((aln-o (cat u-dir "/user_a64_unit_aln.o"))
+             (r-aln (sh/exec-timeout 120 nil
+                      (list "./build/alien" "-O1" "--strict-types" "--target" "aarch64-linux"
+                            "--lib-dir" "examples/alien_os/unified_a64"
+                            "--out-obj" aln-o
+                            "--file" "examples/alien_os/unified_a64/user_a64_unit_test.aln") "")))
+        (if (not (fx= (at r-aln 0) 0))
+          (progn (print-err (cat "FAIL compile user_a64_unit_test.aln:\n" (at r-aln 1) (at r-aln 2))) 1)
+          (let* ((srcs (list "user_a64_unit_shim.c" "user_a64_init.c" "user_a64_blk.c"
+                             "user_a64_files.c" "user_a64_nic.c"))
+                 (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
+            (if (not (fx= rc-cc 0))
+              rc-cc
+              (link-and-run-unit u-dir aln-o pq-o))))))))
 
 ;; Parses CLI flags into (out-dir do-unit unit-only pq-dir disk-path err).
 (def- parse-cli ((args (list str)) (out-dir str) (do-unit bool) (unit-only bool)

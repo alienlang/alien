@@ -1,0 +1,270 @@
+;;; Pure-Alien floor file (AOSF), TPM 2.0 NV image (AOSTPMN1), and monotonic
+;;; anchor (AOSTPMA1) binary codecs, CRC-32C verification, and startup validation.
+
+(module desktop_hw_vmm_tpm_nv
+  (export TpmSt tpm-st-new tpm-st-free
+          TpmSt-nv TpmSt-work TpmSt-anc TpmSt-rsp TpmSt-meta
+          TpmSt-nv-path TpmSt-anc-path TpmSt-flr-path
+          be16 wr-be16 tpm-started? tpm-set-started!
+          nv-slot-off nv-find-slot nv-find-free-slot
+          init-floor-wctr! save-floor-file! init-tpm-state!
+          save-tpm-nv-file! save-tpm-anchor-file!)
+
+  (extern-c c-atomic-write "atomic_write_file" ((path c-str) (buf c-ptr) (n u64)) -> i32)
+  (extern-c c-read-exact "dhw_read_exact_file_nofollow" ((path c-str) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-path-exists "dhw_path_exists_lstat" ((path c-str)) -> i32)
+
+  ;; Pure-Alien TPM NV & scratch state holding zero-GC binary image buffers and host file paths.
+  ;; meta (256B): [0..8)=started flag, [8..20)=12B AOSF floor buf, [32..192)=160B TPM param scratch.
+  (struct TpmSt (nv int) (work int) (anc int) (rsp int) (meta int)
+          (nv-path str) (anc-path str) (flr-path str))
+
+  ;; Allocate raw buffers for TpmNvImage (1256B), work copy (1256B), anchor (72B), CRB rsp (3968B), meta (256B).
+  (def tpm-st-new ((nv-path str) (anc-path str) (flr-path str)) -> TpmSt !ffi
+    (make-TpmSt (ffi-alloc-buf 1256) (ffi-alloc-buf 1256) (ffi-alloc-buf 72)
+                (ffi-alloc-buf 3968) (ffi-alloc-buf 256) nv-path anc-path flr-path))
+
+  ;; Free all raw buffers owned by TpmSt.
+  (def tpm-st-free ((st TpmSt)) -> bool !ffi
+    (ffi-free-buf (TpmSt-nv st) 1256)
+    (ffi-free-buf (TpmSt-work st) 1256)
+    (ffi-free-buf (TpmSt-anc st) 72)
+    (ffi-free-buf (TpmSt-rsp st) 3968)
+    (ffi-free-buf (TpmSt-meta st) 256)
+    t)
+
+  ;; Read big-endian u16 at foreign buffer ptr + off.
+  (def be16 ((p int) (off i64)) -> i64 !ffi
+    (fxor (fxshl (ffi-read-u8 p off) 8) (ffi-read-u8 p (fx+ off 1))))
+
+  ;; Write big-endian u16 v at foreign buffer ptr + off.
+  (def wr-be16 ((p int) (off i64) (v i64)) -> bool !ffi
+    (ffi-write-u8 p off (fxand (fxshr v 8) 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand v 255))
+    t)
+
+  ;; Return true when TPM2_Startup has succeeded in this boot.
+  (def tpm-started? ((st TpmSt)) -> bool !ffi
+    (not (fx= (ffi-read-u8 (TpmSt-meta st) 0) 0)))
+
+  ;; Mark TPM2_Startup completed in this boot.
+  (def tpm-set-started! ((st TpmSt)) -> bool !ffi
+    (ffi-write-u8 (TpmSt-meta st) 0 1)
+    t)
+
+  ;; Return byte offset of slot index i (0..7) inside 1256-byte TpmNvImage.
+  (def nv-slot-off ((i i64)) -> i64 (fx+ 32 (fx* i 152)))
+
+  ;; Scan slots [i..8) for an active slot matching handle; returns slot index or -1.
+  (def- find-slot-loop ((buf int) (handle i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 8) -1
+      (let ((soff (nv-slot-off i)))
+        (if (and (not (fx= (ffi-read-u32 buf soff) 0))
+                 (fx= (ffi-read-u32 buf (fx+ soff 4)) handle))
+          i
+          (find-slot-loop buf handle (fx+ i 1))))))
+
+  ;; Find active NV slot index matching handle in TpmNvImage buf, or -1 if absent.
+  (def nv-find-slot ((buf int) (handle i64)) -> i64 !ffi
+    (find-slot-loop buf handle 0))
+
+  ;; Scan slots [i..8) for first unused slot; returns slot index or -1.
+  (def- find-free-loop ((buf int) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i 8) -1)
+      ((fx= (ffi-read-u32 buf (nv-slot-off i)) 0) i)
+      (t (find-free-loop buf (fx+ i 1)))))
+
+  ;; Find first unused NV slot index in TpmNvImage buf, or -1 if full.
+  (def nv-find-free-slot ((buf int)) -> i64 !ffi
+    (find-free-loop buf 0))
+
+  ;; Return true when any active slot j < i already uses handle.
+  (def- dup-handle-loop ((buf int) (i i64) (j i64) (handle i64)) -> bool !ffi
+    (if (fx>= j i) nil
+      (let ((soff (nv-slot-off j)))
+        (if (and (not (fx= (ffi-read-u32 buf soff) 0))
+                 (fx= (ffi-read-u32 buf (fx+ soff 4)) handle))
+          t
+          (dup-handle-loop buf i (fx+ j 1) handle)))))
+
+  ;; Validate all 8 TpmNvSlot entries in raw TpmNvImage buffer buf.
+  (def- validate-nv-slots ((buf int) (i i64)) -> bool !ffi
+    (if (fx>= i 8) t
+      (let* ((soff (nv-slot-off i))
+             (used (ffi-read-u32 buf soff)))
+        (cond
+          ((fx> used 1) nil)
+          ((fx= used 0) (validate-nv-slots buf (fx+ i 1)))
+          (t
+           (let ((handle (ffi-read-u32 buf (fx+ soff 4)))
+                 (dsz (ffi-read-u16 buf (fx+ soff 10)))
+                 (attrs (ffi-read-u32 buf (fx+ soff 12))))
+             (cond
+               ((or (fx= dsz 0) (fx> dsz 128)) nil)
+               ((and (fx= (fxand attrs 240) 16)
+                     (or (not (fx= dsz 8))
+                         (and (not (fx= (fxand attrs 536870912) 0))
+                              (not (= (ffi-read-u64 buf (fx+ soff 16))
+                                      (ffi-read-u64-be buf (fx+ soff 24)))))))
+                nil)
+               ((dup-handle-loop buf i 0 handle) nil)
+               (t (validate-nv-slots buf (fx+ i 1))))))))))
+
+  ;; Initialize TpmNvImage buffer with empty AOSTPMN1 v1 image and valid Castagnoli CRC-32C.
+  (def- init-empty-tpm-nv! ((buf int)) -> bool !ffi
+    (ffi-memset buf 0 1256)
+    (ffi-write-bytes buf 8 "AOSTPMN1")
+    (ffi-write-i32 buf 8 1)
+    (ffi-write-i32 buf 1248 (ffi-crc32c buf 1248))
+    t)
+
+  ;; Read, CRC-32C verify, and validate 1256-byte AOSTPMN1 file into TpmSt.nv via work scratch.
+  (def- load-tpm-nv-file! ((st TpmSt) (path str)) -> bool !ffi
+    (let ((tmp (TpmSt-work st)))
+      (cond
+        ((not (= (c-read-exact path tmp 1256) 0)) nil)
+        ((and (equal (ffi-read-str tmp 8) "AOSTPMN1")
+              (fx= (ffi-read-u32 tmp 8) 1)
+              (fx= (ffi-read-u32 tmp 12) 0)
+              (fx= (ffi-read-u32 tmp 1252) 0)
+              (fx= (ffi-crc32c tmp 1248) (ffi-read-u32 tmp 1248))
+              (validate-nv-slots tmp 0))
+         (progn (ffi-memcpy (TpmSt-nv st) tmp 1256) t))
+        (t nil))))
+
+  ;; Stamp CRC-32C on 1256-byte TpmNvImage buf and atomically write to path (no-op if empty).
+  (def save-tpm-nv-file! ((path str) (buf int)) -> bool !ffi
+    (if (fx= (len path) 0) t
+      (progn
+        (ffi-write-i32 buf 1248 (ffi-crc32c buf 1248))
+        (fx= (c-atomic-write path buf 1256) 0))))
+
+  ;; Return persisted wctr counter value for handle 0x01A1B00E when WRITTEN, else 0.
+  (def- tpm-nv-get-wctr ((buf int)) -> int !ffi
+    (let ((idx (nv-find-slot buf 27373582)))
+      (if (fx< idx 0) 0
+        (let ((soff (nv-slot-off idx)))
+          (if (not (fx= (fxand (ffi-read-u32 buf (fx+ soff 12)) 536870912) 0))
+            (ffi-read-u64 buf (fx+ soff 16))
+            0)))))
+
+  ;; Return (cons written? digest32) for handle 0x01400002 when WRITTEN with 32-byte size.
+  (def- tpm-nv-get-digest ((buf int)) -> (pair bool str) !ffi
+    (let ((idx (nv-find-slot buf 20971522)))
+      (if (fx< idx 0) (cons nil "")
+        (let ((soff (nv-slot-off idx)))
+          (if (and (not (fx= (fxand (ffi-read-u32 buf (fx+ soff 12)) 536870912) 0))
+                   (fx= (ffi-read-u16 buf (fx+ soff 10)) 32))
+            (cons t (ffi-read-str (ffi-ptr-add buf (fx+ soff 24)) 32))
+            (cons nil ""))))))
+
+  ;; Read and CRC-32C verify 72-byte AOSTPMA1 anchor file into TpmSt.anc.
+  (def- load-tpm-anchor-file! ((st TpmSt) (path str)) -> bool !ffi
+    (let ((anc (TpmSt-anc st)))
+      (if (not (= (c-read-exact path anc 72) 0)) nil
+        (and (equal (ffi-read-str anc 8) "AOSTPMA1")
+             (fx= (ffi-read-u32 anc 8) 1)
+             (fx<= (ffi-read-u32 anc 12) 1)
+             (fx= (ffi-read-u32 anc 68) 0)
+             (fx= (ffi-crc32c anc 64) (ffi-read-u32 anc 64))))))
+
+  ;; Encode and atomically persist 72-byte AOSTPMA1 anchor image derived from TpmSt.nv.
+  (def save-tpm-anchor-file! ((st TpmSt)) -> bool !ffi
+    (let ((path (TpmSt-anc-path st)))
+      (if (fx= (len path) 0) t
+        (let* ((nv (TpmSt-nv st))
+               (anc (TpmSt-anc st))
+               (dig (tpm-nv-get-digest nv)))
+          (ffi-memset anc 0 72)
+          (ffi-write-bytes anc 8 "AOSTPMA1")
+          (ffi-write-i32 anc 8 1)
+          (ffi-write-i32 anc 12 (if (car dig) 1 0))
+          (ffi-write-u64 anc 16 (ffi-read-u64 nv 16))
+          (ffi-write-u64 anc 24 (tpm-nv-get-wctr nv))
+          (if (car dig) (ffi-write-bytes (ffi-ptr-add anc 32) 32 (cdr dig)) nil)
+          (ffi-write-i32 anc 64 (ffi-crc32c anc 64))
+          (fx= (c-atomic-write path anc 72) 0)))))
+
+  ;; Load optional 12-byte AOSF floor file with CRC-32C check; returns (cons ok init-wctr).
+  (def init-floor-wctr! ((st TpmSt) (has-flr bool) (req-floor bool)) -> (pair bool i64) (!io !ffi)
+    (let ((flr (TpmSt-flr-path st)))
+      (if (not has-flr)
+        (cons t 1)
+        (let ((buf (ffi-ptr-add (TpmSt-meta st) 8)))
+          (cond
+            ((and (fx> (len flr) 0)
+                  (= (c-read-exact flr buf 12) 0)
+                  (equal (ffi-read-str buf 4) "AOSF")
+                  (fx= (ffi-crc32c buf 8) (ffi-read-u32 buf 8)))
+             (cons t (ffi-read-u32 buf 4)))
+            ((or req-floor (and (fx> (len flr) 0) (not (fx= (c-path-exists flr) 0))))
+             (progn
+               (print-err (cat "desktop_hw_vmm: missing, corrupt, or invalid floor file " flr))
+               (cons nil 0)))
+            (t (cons t 1)))))))
+
+  ;; Atomically save 12-byte AOSF floor file with Castagnoli CRC-32C (no-op if no floor path).
+  (def save-floor-file! ((st TpmSt) (wctr i64)) -> bool !ffi
+    (let ((flr (TpmSt-flr-path st)))
+      (if (fx= (len flr) 0) t
+        (let ((buf (ffi-ptr-add (TpmSt-meta st) 8)))
+          (ffi-write-bytes buf 4 "AOSF")
+          (ffi-write-i32 buf 4 wctr)
+          (ffi-write-i32 buf 8 (ffi-crc32c buf 8))
+          (fx= (c-atomic-write flr buf 12) 0)))))
+
+  ;; Verify loaded TpmNvImage against existing 72-byte AOSTPMA1 anchor file (anti-replay check).
+  (def- check-anchor-state! ((st TpmSt) (has-anc bool) (req-tpm bool) (tpm-init bool)) -> bool (!io !ffi)
+    (let ((anc-path (TpmSt-anc-path st)))
+      (cond
+        ((not has-anc) t)
+        ((and (fx> (len anc-path) 0) (not (fx= (c-path-exists anc-path) 0)))
+         (if (not (load-tpm-anchor-file! st anc-path))
+           (progn (print-err (cat "desktop_hw_vmm: TPM_ANCHOR_CORRUPT: " anc-path)) nil)
+           (let* ((nv (TpmSt-nv st))
+                  (anc (TpmSt-anc st))
+                  (nv-gen (ffi-read-u64 nv 16))
+                  (anc-gen (ffi-read-u64 anc 16))
+                  (cur-wctr (tpm-nv-get-wctr nv))
+                  (anc-wctr (ffi-read-u64 anc 24))
+                  (anc-dw (ffi-read-u32 anc 12))
+                  (cur-dig (tpm-nv-get-digest nv))
+                  (anc-dig (ffi-read-str (ffi-ptr-add anc 32) 32))
+                  (replay (or (< nv-gen anc-gen)
+                              (< cur-wctr anc-wctr)
+                              (and (not (fx= anc-dw 0))
+                                   (or (not (car cur-dig))
+                                       (and (= nv-gen anc-gen)
+                                            (not (equal (cdr cur-dig) anc-dig))))))))
+             (if replay
+               (progn
+                 (print-err (cat "desktop_hw_vmm: TPM_NV_REPLAY: nv_gen=" (str nv-gen)
+                                 " anchor_nv_gen=" (str anc-gen)
+                                 " wctr=" (str cur-wctr)
+                                 " anchor_wctr=" (str anc-wctr)))
+                 nil)
+               t))))
+        ((and req-tpm (not tpm-init))
+         (progn
+           (print-err (cat "desktop_hw_vmm: TPM_ANCHOR_MISSING: " anc-path
+                           " (pass --tpm-nv-init to initialize)"))
+           nil))
+        (t t))))
+
+  ;; Initialize host vTPM NV + anchor state with fail-closed missing, corrupt, and replay checks.
+  (def init-tpm-state! ((st TpmSt) (has-nv bool) (has-anc bool)
+                        (req-tpm bool) (tpm-init bool)) -> bool (!io !ffi)
+    (init-empty-tpm-nv! (TpmSt-nv st))
+    (let ((nv-path (TpmSt-nv-path st)))
+      (if (and has-nv (or (fx= (len nv-path) 0) (not (load-tpm-nv-file! st nv-path))))
+        (cond
+          ((and (fx> (len nv-path) 0) (not (fx= (c-path-exists nv-path) 0)))
+           (progn (print-err (cat "desktop_hw_vmm: TPM_NV_CORRUPT: " nv-path)) nil))
+          ((and req-tpm (not tpm-init))
+           (progn
+             (print-err (cat "desktop_hw_vmm: TPM_NV_MISSING: " nv-path
+                             " (pass --tpm-nv-init to initialize)"))
+             nil))
+          (t (check-anchor-state! st has-anc req-tpm tpm-init)))
+        (check-anchor-state! st has-anc req-tpm tpm-init)))))
