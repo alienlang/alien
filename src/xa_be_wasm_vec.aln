@@ -1,5 +1,4 @@
 ;;; wasm32 SIMD128 lowering for mixed-lane numeric operations.
-
 ;; Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 (def xa-be-wasm-fma-helper (f32p sub-p)
   (cond
@@ -225,7 +224,6 @@
 ;;; ============================================================================
 ;;; Wasm32 Joint Function + Data Reachability Shaking (Phase 2)
 ;;; ============================================================================
-
 ;; Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`),
 ;; data-label placeholders (`a32`/`a64`), and lazy thunk-slot placeholders (`tslot`).
 (def- xa-be-wasm-scan-rec-body (xs oob-fidx tgs refs tns)
@@ -546,7 +544,6 @@
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
 ;;; ============================================================================
-
 ;; Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name in O(F).
 (def- xa-be-wasm-ufn-lbl-rev (flm)
   (map-fold (lambda (m nm h)
@@ -700,6 +697,10 @@
     (let* ((r (car rules)) (ex (nth 2 r))
            (hit (or (xa-be-wasm-str-has-any-p nm (nth 1 r)) (and (stringp ex) (xa-set-has nm ex)))))
       (xa-be-wasm-caps-rt-rules nm (cdr rules) (if hit (put m (nth 0 r) t) m)))))
+;; True when runtime helper or builtin-closure target `nm` writes the non-WASI stdout/stderr output buffer.
+(def xa-be-wasm-rt-uses-outbuf-p (nm)
+  (and (stringp nm)
+       (xa-set-has nm " rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_print_nl_fd rt_b_sys_fd_write_bytes rt_b_sys_fd_write_ptr rt_b_fd_write_append rt_clo_print rt_clo_print_err rt_clo_write_stdout rt_clo_sys_fd_write_bytes rt_clo_sys_fd_write_ptr rt_clo_fd_write_append ")))
 ;; Update capability flags from a runtime callee or builtin-closure target name `nm`.
 (def- xa-be-wasm-caps-rt-name (nm m)
   (if (or (not (stringp nm)) (not (string-eq-at nm 0 "rt_")))
@@ -708,6 +709,7 @@
                        (xa-set-has nm " rt_fatal_str rt_div_zero rt_prim_oob rt_sb_stack_err rt_ffi_alloc_buf "))
                  m (put m "uses-heap" t)))
            (m1 (if (string-eq-at nm 0 "rt_arena_") (put m0 "uses-arena" t) m0))
+           (m1b (if (xa-be-wasm-rt-uses-outbuf-p nm) (put m1 "uses-outbuf" t) m1))
            (m2 (xa-be-wasm-caps-rt-rules nm
                  '(("uses-syms" ("parse_lisp" "wire_dec") " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_b_sym rt_str_range_to_sym rt_b_slice_to_symbol rt_b_xa_try rt_b_format_program ")
                    ("uses-arena" nil " rt_b_pmap_vec rt_b_pfold rt_b_par_run rt_b_future rt_b_force ")
@@ -725,7 +727,7 @@
                    ("has-pid" nil " rt_b_spawn rt_b_self rt_b_make_pid ")
                    ("has-big" ("big" "rt_b_u64" "parse_lisp" "wire_dec" "i64_vec")
                     " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "))
-                 m1)))
+                 m1b)))
       (if (xa-be-wasm-str-has-p nm "wire_dec") (xa-be-wasm-caps-all-subtypes m2) m2))))
 ;; Push vector elements `0..i` of `v` onto worklist `wl`.
 (def xa-be-wasm-caps-push-vec (v i wl)
@@ -1084,7 +1086,6 @@
 ;;; ============================================================================
 ;;; Wave 2: Zero-Sandbox AIR Pruning, Expression Treeing, Peepholes & Diet Stubs
 ;;; ============================================================================
-
 ;; Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
 (def xa-be-wasm-pconst-wrap (v ty)
   (cond
@@ -1554,7 +1555,6 @@
 ;;; ============================================================================
 ;;; Wasm32 1-Page MCU Zero-GC / Zero-Pointer-FFI Layout & Proof Helpers
 ;;; ============================================================================
-
 ;; True when scalar-only FFI type `ty` is an unboxed integer/bool (never calls `rt_ffi_box_f64` heap allocator).
 (def- xa-be-wasm-mcu-int-ty-p (ty) (xa-set-has (str ty) " i64 int u64 i32 u32 bool "))
 ;; True when every runtime FFI marshaler possibly called by `xa-be-wasm-gen-export-mcu` is itself proven `nogc` (zero heap allocation).
@@ -1670,9 +1670,11 @@
 ;; Emit a compact zero-frame export-c wrapper for `mcu-nogc` + `--wasm-no-eh` when `afn` is `nogc`.
 ;; Uses a single cold-path branch to `rt_wasm_leaf_cold(0)` and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
 (def xa-be-wasm-gen-export-mcu (csym pvts rvt ps info ret mc)
-  (let* ((wlm (get mc "wleaf-map"))
+  (let* ((wlm (get mc "wleaf-map")) (ufnl (get mc "exp-uf-nl"))
          (wle0 (if (and (not (null wlm)) (null (get (get mc "caps") "has-big"))) (get wlm csym) nil))
-         (wle (if (and (not (null wle0)) (eq (car wle0) 'direct) (null (get (get mc "fixret") csym))) nil wle0)))
+         (wle (if (and (not (null wle0)) (not (null ufnl)) (not (null (get ufnl (nth 1 wle0))))
+                       (or (eq (car wle0) 'untagged) (not (null (get (get mc "fixret") csym)))))
+                wle0 nil)))
     (if (not (null wle))
       (xa-be-wasm-gen-export-leaf csym pvts rvt ps wle ret mc)
       (let* ((rloc (xa-list-len pvts)) (tb (fx+ rloc 1)) (o2-p (xa-be-wasm-o mc "o2"))
@@ -1884,9 +1886,24 @@
               (and (not (null tm)) (not (xa-be-leaf-ut-ops-no-tgt-p (xa-air-term-args tm) body-nm))))
         nil
         (xa-be-wasm-peel-cfg-ok-p (cdr ord) body-bid blks)))))
-;; Peel linear entry fixnum guards off pure-scalar leaf `fn` into a guard-free tagged clone named `cnm`, or nil.
-(def- xa-be-wasm-peel-tagged-leaf (fn cnm params ret-ty)
-  (if (not (and (or (equal ret-ty "i64") (equal ret-ty "int")) (xa-be-x64-leaf-air-ok-p fn params ret-ty)))
+;; True when `fn` has `val` params matching `params` and a single `val` return without handlers/var-results.
+(def- xa-be-wasm-peel-sig-ok-p (fn params ret-ty)
+  (and (or (equal ret-ty "i64") (equal ret-ty "int"))
+       (equal (xa-air-fn-rets fn) '("val"))
+       (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "var-results"))
+       (fx= (xa-list-len (xa-air-fn-params fn)) (xa-list-len params))
+       (xa-be-wasm-all-val-ps-p (xa-air-fn-params fn))
+       (let ((bs (xa-air-fn-blocks fn))) (not (xa-air-opt-has-handler-p bs 0 (vec-len bs))))))
+;; True when every function parameter in `ps` has AIR type `"val"`.
+(def- xa-be-wasm-all-val-ps-p (ps)
+  (cond
+    ((null ps) t)
+    ((xa-air-v-type-is-p (xa-air-v-param-type (car ps)) "val")
+     (xa-be-wasm-all-val-ps-p (cdr ps)))
+    (t nil)))
+;; Peel linear entry fixnum guards off pure-scalar leaf `fn` into a guard-free tagged clone named `cnm`, verified in O(I_fn) against `vctx`.
+(def xa-be-wasm-peel-tagged-leaf (fn cnm params ret-ty vctx)
+  (if (not (xa-be-wasm-peel-sig-ok-p fn params ret-ty))
     nil
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn))
            (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map)))
@@ -1898,18 +1915,13 @@
         nil
         (let* ((al-i (xa-be-wasm-peel-bits-insts aliases nil))
                (nblks (xa-be-wasm-peel-rebuild ord 0 blks body-bid (xa-air-fn-params fn) al-i nil))
-               (fn0 (xa-air-mk-fn cnm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) 0 nblks nil nil nil (list "loop-opt")))
+               (fn0 (xa-air-mk-fn cnm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks nil nil nil (list "loop-opt")))
                (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn0 nblks))))
-               (chk (xa-air-verify-mod-opts (xa-air-mk-mod "wlt_chk" nil (list fn1) nil) nil)))
-          (if (car chk) fn1 nil))))))
-
-(def- xa-be-wasm-peel-bits-insts (aliases acc)
-  (if (null aliases)
-    (reverse acc)
-    (let ((a (car aliases)))
-      (xa-be-wasm-peel-bits-insts (cdr aliases)
-        (cons (xa-air-mk-inst (list (list (car a) "i64")) "l.val.bits" (list (list 'var (cdr a))) nil nil nil) acc)))))
-
+               (ec (if (or (null vctx) (nth 3 vctx)) nil (get (nth 1 vctx) 'xa-verify-eff-caps)))
+               (ocap (if (and (mapp ec) (has ec (xa-air-fn-name fn))) (get ec (xa-air-fn-name fn)) 0))
+               (vctx1 (xa-be-wasm-vctx-add vctx (list fn1) ocap)))
+          (if (xa-be-wasm-sw-verify-fn fn1 vctx1) fn1 nil))))))
+;; Rebuild reachable blocks in `ord` starting from `body-bid`, prepending `al-i` to the new entry block.
 (def- xa-be-wasm-peel-rebuild (ord idx blks body-bid fps al-i acc)
   (if (null ord)
     (xa-air-list-to-vec (reverse acc))
@@ -2043,17 +2055,19 @@
           (xa-air-opt-rebuild-fn fn)
           xa-air-opt-dce-fn)))))
 ;; True when every operand in `as` is a pure scalar (`var`, `imm-i`, `type`, or `blk-ref` with pure scalar args).
-(def- xa-be-wasm-pure-args-p (as)
+(def xa-be-wasm-pure-args-p (as)
   (if (null as)
     t
     (let* ((op (car as)) (tg (xa-air-v-op-tag op)))
       (cond
-        ((or (eq tg 'var) (eq tg 'imm-i) (eq tg 'type)) (xa-be-wasm-pure-args-p (cdr as)))
+        ((or (eq tg 'var) (eq tg 'imm-i) (eq tg 'imm-nil) (eq tg 'imm-type) (eq tg 'type)) (xa-be-wasm-pure-args-p (cdr as)))
         ((eq tg 'blk-ref) (xa-be-wasm-pure-args-p (xa-append-fast (xa-air-v-op-arg2 op) (cdr as))))
+        ((and (eq tg 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
+         (xa-be-wasm-pure-args-p (xa-append-fast (nth 2 (nth 2 op)) (cdr as))))
         (t nil)))))
 ;; True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
-(def- xa-be-wasm-pure-op-p (op)
-  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
+(def xa-be-wasm-pure-op-p (op)
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.val.from.i64 l.fix.word l.bitcast l.clz l.ctz l.popcnt l.bswap l.rotr32 h.refine "))
 ;; True when every instruction in `insts[i..n-1]` is a pure scalar op or 61-bit fixnum/nil `h.const` (zero memory/init).
 (def- xa-be-wasm-blk-rt-free-p (insts i n)
   (if (fx>= i n)
@@ -2080,14 +2094,14 @@
         (xa-be-wasm-fn-rt-free-p blks (fx+ b 1) nb)
         nil))))
 ;; Collect names of all call-free pure scalar `rt-free` user functions into set `m`.
-(def- xa-be-wasm-rtf-leaf-set (ufns m)
+(def xa-be-wasm-rtf-leaf-set (ufns m)
   (if (null ufns)
     m
     (let* ((fn (car ufns)) (blks (xa-air-fn-blocks fn)))
       (xa-be-wasm-rtf-leaf-set (cdr ufns)
         (if (xa-be-wasm-fn-rt-free-p blks 0 (vec-len blks)) (put m (str (xa-air-fn-name fn)) t) m)))))
 ;; True when instruction stream `insts[i..n-1]` only uses pure scalar ops or direct calls to `rt-free` leaf callees.
-(def- xa-be-wasm-blk-rt-free-d1-p (insts i n rtf)
+(def xa-be-wasm-blk-rt-free-d1-p (insts i n rtf)
   (if (fx>= i n)
     t
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -2116,61 +2130,65 @@
                         (has rtf (xa-air-v-callee-name ta)) (xa-be-wasm-pure-args-p (cdr ta)))))
         (xa-be-wasm-fn-rt-free-d1-p blks (fx+ b 1) nb rtf)
         nil))))
-;; Build pure-scalar leaf clones for qualifying `export-c` entries; returns `(cons extra-fns wleaf-map)`.
-(def- xa-be-wasm-collect-leaf-clones (exps fmap rtf used extra wlm)
-  (if (null exps)
-    (cons (reverse extra) wlm)
+;; Build pure-scalar leaf clones for qualifying `export-c` entries; returns `(list extra-fns wleaf-map vctx)`.
+(def- xa-be-wasm-collect-leaf-clones (exps fmap rtf used wlp os-p tc-ok-p vctx extra wlm)
+  (if (null exps) (list (reverse extra) wlm vctx)
     (let* ((d (car exps)) (csym (xa-ffi-exp-c-sym d)) (afn-nm (str (xa-ffi-exp-alien-fn d)))
            (ps (xa-ffi-exp-params d)) (ret-ty (str (xa-ffi-exp-ret d)))
-           (fn (if (and (or (equal ret-ty "i64") (equal ret-ty "int")) (xa-be-wasm-leaf-ps-ok-p ps))
-                 (get fmap afn-nm) nil)))
-      (if (null fn)
-        (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used extra wlm)
-        (let ((ut (xa-be-leaf-untag-air fn ps ret-ty)))
-          (if (not (null ut))
-            (let* ((nnz (xa-be-leaf-untag-nnz-air ut))
-                   (ut0 (if (null nnz) ut nnz))
-                   (ut1 (xa-be-wasm-fold-mul2k1-fn ut0))
-                   (cnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlu_" csym) used -1))
-                   (cfn (xa-be-wasm-dtree-to-switch-fn
-                          (xa-air-mk-fn cnm (xa-air-fn-params ut1) (xa-air-fn-rets ut1) (xa-air-fn-effects ut1) (xa-air-fn-caps ut1)
-                            (xa-air-fn-blocks ut1) (xa-air-fn-valtbl ut1) (xa-air-fn-valord ut1) (xa-air-fn-blkidx ut1) (list "loop-opt")) t nil))
-                   (cblks (xa-air-fn-blocks cfn))
-                   (one-blk-p (fx= (vec-len cblks) 1)))
-              (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used cnm t) (cons cfn extra)
-                (put wlm csym (list 'untagged cnm (not (null nnz)) one-blk-p t))))
-            (let* ((tcnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlt_" csym) used -1))
-                   (tl (xa-be-wasm-peel-tagged-leaf fn tcnm ps ret-ty)))
-              (if (not (null tl))
-                (let* ((cfn (xa-be-wasm-dtree-to-switch-fn tl t nil))
-                       (cblks (xa-air-fn-blocks cfn))
-                       (rtf-p (xa-be-wasm-fn-rt-free-p cblks 0 (vec-len cblks))))
-                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used tcnm t) (cons cfn extra)
-                    (put wlm csym (list 'tagged tcnm nil nil rtf-p))))
-                (let* ((fblks (xa-air-fn-blocks fn))
-                       (d1-p (and (null ps) (xa-be-wasm-fn-rt-free-d1-p fblks 0 (vec-len fblks) rtf))))
-                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used extra
-                    (if d1-p (put wlm csym (list 'direct afn-nm nil nil t)) wlm)))))))))))
-;; Prepare Wasm32 user module before `spec-f64-mod`: attach pure-leaf export clones + convert decision trees to `switch`.
+           (fn (if (and (or (equal ret-ty "i64") (equal ret-ty "int")) (xa-be-wasm-leaf-ps-ok-p ps)) (get fmap afn-nm) nil)))
+      (if (null fn) (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used wlp os-p tc-ok-p vctx extra wlm)
+        (let ((sh-pnm (if (and os-p (has wlp afn-nm)) (get wlp afn-nm) nil)))
+          (if (and (stringp sh-pnm) (has rtf sh-pnm))
+            (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used wlp os-p tc-ok-p vctx extra
+              (put wlm csym (list 'tagged sh-pnm nil nil t 'no-inl)))
+            (let ((ut (xa-be-leaf-untag-air fn ps ret-ty)))
+              (if (not (null ut))
+                (let* ((nnz (xa-be-leaf-untag-nnz-air ut)) (ut0 (if (null nnz) ut nnz)) (ut1 (xa-be-wasm-fold-mul2k1-fn ut0))
+                       (cnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlu_" csym) used -1))
+                       (cfn0 (xa-air-mk-fn cnm (xa-air-fn-params ut1) (xa-air-fn-rets ut1) (xa-air-fn-effects ut1) (xa-air-fn-caps ut1)
+                               (xa-air-fn-blocks ut1) (xa-air-fn-valtbl ut1) (xa-air-fn-valord ut1) (xa-air-fn-blkidx ut1) (list "loop-opt")))
+                       (cfn (xa-be-wasm-dtree-to-switch-fn cfn0 t (xa-be-wasm-vctx-add vctx (list cfn0) afn-nm)))
+                       (vctx1 (xa-be-wasm-vctx-add vctx (list cfn) afn-nm))
+                       (one-blk-p (fx= (vec-len (xa-air-fn-blocks cfn)) 1)))
+                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used cnm t) wlp os-p tc-ok-p vctx1 (cons cfn extra)
+                    (put wlm csym (list 'untagged cnm (not (null nnz)) one-blk-p t))))
+                (let* ((tcnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlt_" csym) used -1))
+                       (tl (xa-be-wasm-peel-tagged-leaf fn tcnm ps ret-ty vctx))
+                       (cfn (if (null tl) nil (xa-be-wasm-dtree-to-switch-fn tl t (xa-be-wasm-vctx-add vctx (list tl) afn-nm))))
+                       (cblks (if (null cfn) nil (xa-air-fn-blocks cfn)))
+                       (rtf-p (if (null cfn) nil (xa-be-wasm-fn-rtf-step-p cblks 0 (vec-len cblks) tcnm rtf tc-ok-p))))
+                  (if (and (not (null cfn)) (or rtf-p (xa-be-x64-leaf-air-ok-p fn ps ret-ty)))
+                    (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used tcnm t) wlp os-p tc-ok-p
+                      (xa-be-wasm-vctx-add vctx (list cfn) afn-nm) (cons cfn extra) (put wlm csym (list 'tagged tcnm nil nil rtf-p)))
+                    (let ((d1-p (and (null ps) (has rtf afn-nm))))
+                      (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used wlp os-p tc-ok-p vctx extra
+                        (if d1-p (put wlm csym (list 'direct afn-nm nil nil t)) wlm)))))))))))))
+;; Prepare Wasm32 user module before `spec-f64-mod`: attach pure-leaf export clones, redirect proven-fixnum calls, and convert decision trees to `switch`.
 ;; Returns `(cons lmod-out wleaf-map)`.
-(def xa-be-wasm-prep-leaf-mod (lmod exps td)
-  (let* ((ufns (xa-air-mod-funcs lmod))
-         (wo (if (null td) nil (nth 8 td)))
+(def xa-be-wasm-prep-leaf-mod (lmod exps td cmod flm)
+  (let* ((ufns0 (xa-air-mod-funcs lmod)) (wo (if (null td) nil (nth 8 td)))
          (o2-p (and (not (null wo)) (not (null (get wo "o2")))))
-         (vctx (xa-be-wasm-sw-vctx lmod))
-         (cl (if (and (pairp exps) (not (null wo)) (not (null (get wo "no-eh"))))
-               (xa-be-wasm-collect-leaf-clones exps (xa-be-wasm-fn-map ufns (map))
-                 (xa-be-wasm-rtf-leaf-set ufns (map)) (xa-be-wasm-ufn-used-names ufns (map)) nil (map))
-               (cons nil (map))))
-         (ufns2 (xa-append-fast (xa-be-wasm-dtree-fns ufns o2-p vctx nil) (car cl))))
-    (cons (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) ufns2 (xa-air-mod-attrs lmod)) (cdr cl))))
+         (os-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-size"))
+         (noeh-p (and (pairp exps) (not (null wo)) (not (null (get wo "no-eh")))))
+         (tc-ok-p (or (null wo) (null (get wo "no-tail-call"))))
+         (vctx (xa-be-wasm-sw-vctx lmod)) (used0 (xa-be-wasm-ufn-used-names ufns0 (map)))
+         (rc (if noeh-p (xa-be-wasm-redirect-fixnum-calls ufns0 exps flm cmod used0 vctx) (list ufns0 nil (map) used0 vctx)))
+         (ufns1 (xa-append-fast (nth 0 rc) (nth 1 rc))) (vctx1 (nth 4 rc))
+         (rtf (if noeh-p (xa-be-wasm-rtf-close ufns1 (xa-be-wasm-rtf-leaf-set ufns1 (map)) tc-ok-p 3) (map)))
+         (cl (if noeh-p (xa-be-wasm-collect-leaf-clones exps (xa-be-wasm-fn-map ufns1 (map)) rtf (nth 3 rc) (nth 2 rc) os-p tc-ok-p vctx1 nil (map))
+               (list nil (map) vctx1)))
+         (ufns2 (xa-append-fast (xa-be-wasm-dtree-fns ufns1 (or o2-p os-p) vctx1 nil) (nth 0 cl)))
+         (vctx2 (nth 2 cl)) (wlm (nth 1 cl))
+         (skip-m (if os-p (xa-be-wasm-os-shadow-set exps wlm (map)) (map)))
+         (ufns3 (if os-p (xa-be-wasm-os-outline-mod ufns2 skip-m (xa-be-wasm-ufn-used-names ufns2 (map)) vctx2 0) ufns2)))
+    (cons (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) ufns3 (xa-air-mod-attrs lmod)) wlm)))
 ;; Count `i64`/`int` params in `ps` (used to decide whether to share `1<<60` in one cold local).
 (def xa-be-wasm-leaf-cnt-i64 (ps n)
   (if (null ps) n
     (let ((s (str (cdr (car ps)))))
       (xa-be-wasm-leaf-cnt-i64 (cdr ps) (if (or (equal s "i64") (equal s "int")) (fx+ n 1) n)))))
 ;; Bitwise-OR all `i64`/`int`/`u64` params onto the operand stack, returning `(cons seen acc)`.
-(def- xa-be-wasm-leaf-or-64 (ps i seen acc)
+(def xa-be-wasm-leaf-or-64 (ps i seen acc)
   (if (null ps)
     (cons seen acc)
     (let ((s (str (cdr (car ps)))))
@@ -2280,7 +2298,8 @@
          (rtf-p (nth 4 wle))
          (cinfo (xa-be-wasm-fn-info cnm mc))
          (wlr (get mc "wleaf-recs"))
-         (crec (if (and (not (eq (car wle) 'direct)) (not (null wlr))) (get wlr cnm) nil))
+         (no-inl-p (and (pairp (cdr (cdr (cdr (cdr (cdr wle)))))) (eq (nth 5 wle) 'no-inl)))
+         (crec (if (and (not no-inl-p) (not (eq (car wle) 'direct)) (not (null wlr))) (get wlr cnm) nil))
          (sig-ok (and (not (null crec)) (equal (nth 1 crec) pvts) (equal (nth 2 crec) (if (null rvt) nil (list rvt)))))
          (inl-body (cond
                      ((not sig-ok) nil)
@@ -2609,7 +2628,7 @@
         (if try-p " (call-void \"rt_try_stash_argv\" argc av)" "")
         " (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret))) (routine \"rt_wasm_chk_tag2\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 2) (call-void \"rt_err_type\")) (ret)) (routine \"rt_wasm_chk_pair\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 1) (call-void \"rt_err_pair\")) (ret)) (routine \"rt_wasm_chk_sub\" ((v val) (sub i64)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) sub)) (call-void \"rt_err_type\"))) (ret)) (routine \"rt_wasm_vref0\" ((v val)) -> (val) (attrs noguard) (let ((p ptr (i64->ptr (- (val->i64 v) 5)))) (if (== (and (load i64 p 0) 248) 104) (ret (load val p 16)) (ret (load val p 8))))) (routine \"rt_wasm_vref1\" ((v val)) -> (val) (attrs noguard) (tailcall \"rt_b_vec_ref\" v (i64->val 8))) (routine \"rt_wasm_match_adt2\" ((v val) (vlen val) (t0 i64) (t1 i64) (ma val) (mf val)) -> (i64) (attrs noguard) (let ((lf i64 (val->i64 vlen))) (if (< lf 8) (call-void \"rt_wasm_error_str\" mf)) (let ((tg i64 (val->i64 (call \"rt_wasm_vref0\" v)))) (if (== tg t0) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 1))) (if (== tg t1) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 0))) (call-void \"rt_wasm_error_str\" mf) (ret 0)))) (routine \"rt_wasm_chk_i64\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_i64_val\" v)) (ret)) (routine \"rt_wasm_chk_int\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_not_num\")) (ret)) (routine \"rt_wasm_chk_tag_msg\" ((v val) (tg i64) (msg val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) tg) (call-void \"rt_wasm_error_str\" msg)) (ret)) (routine \"rt_wasm_chk_struct\" ((v val) (len_fx i64) (sym val)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104) (== (shl (load i64 (i64->ptr (- w 5)) 8) 3) len_fx) (== (val->i64 (load val (i64->ptr (- w 5)) 16)) (val->i64 sym))) (ret)) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret))) (routine \"rt_wasm_chk_adt\" ((v val) (lo_w i64) (hi_w i64)) -> (i64) (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104)) (let ((lfx i64 (shl (load i64 (i64->ptr (- w 5)) 8) 3))) (if (>= lfx 8) (let ((t0 i64 (val->i64 (load val (i64->ptr (- w 5)) 16)))) (if (and (== (and t0 7) 0) (>= t0 lo_w) (< t0 hi_w)) (ret lfx)))))) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret 0))) (routine \"rt_wasm_f64_from_num\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (tailcall \"rt_f64_box\" (i64->f64 (sar w 3)))) (if (== tg 5) (progn (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret x))) (if (== tg 6) (let ((f f64 (call \"rt_f64_unbox\" x))) (tailcall \"rt_f64_box\" f))) (call-void \"rt_err_not_num\") (ret (nil)))) (routine \"rt_b_error_str\" ((msg val)) -> () (attrs noguard noreturn) (if (== (and (val->i64 msg) 7) 2) (tailcall \"rt_wasm_error_str\" msg)) (tailcall \"rt_wasm_error_str\" (data \"rt_d_msg_error\"))) (routine \"rt_err_vsz\" ((mx i64)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall \"rt_prim_oob\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz1\")) (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx)) (while (!= u 0) (set! idx (- idx 1)) (store i8 buf idx (trunc i8 (+ (urem u 10) 48))) (set! u (udiv u 10))) (call-void \"rt_write_all\" 2 (+ (ptr->i64 buf) idx) (- 16 idx))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz2\")) (sys-void exit_group 1) (ret))"))))
 ;; Unified O(F + I + E) fixnum-return dependency graph (`"V:fn:var"`, `"R:fn"`, `g = (list adj bad esc)`).
-(def- xa-be-wasm-fxr-vk (fn vn) (cat "V:" (cat (str fn) (cat ":" (str vn)))))
+(def xa-be-wasm-fxr-vk (fn vn) (cat "V:" (cat (str fn) (cat ":" (str vn)))))
 (def- xa-be-wasm-fxr-rk (fn) (cat "R:" (str fn)))
 (def- xa-be-wasm-fxr-edge (src dst g) (list (put (nth 0 g) src (cons dst (get (nth 0 g) src))) (nth 1 g) (nth 2 g)))
 (def- xa-be-wasm-fxr-bad (k g) (list (nth 0 g) (cons k (nth 1 g)) (nth 2 g)))
@@ -2623,7 +2642,7 @@
            (nm (if (eq val-p 'ds) (xa-air-v-dst-name p) (xa-air-v-param-name p))))
       (xa-be-wasm-fxr-bad-ps fn (cdr ps) val-p (if hit (xa-be-wasm-fxr-bad (xa-be-wasm-fxr-vk fn nm) g) g)))))
 ;; Poison `val` params of escaped target `raw` (mapped label OR direct fn name) at most once in `g`.
-(def- xa-be-wasm-fxr-esc (raw fmap rev g)
+(def xa-be-wasm-fxr-esc (raw fmap rev g)
   (let* ((s (str raw)) (en (or (get rev s) s)) (efn (get fmap en)) (esc (nth 2 g)))
     (if (or (null efn) (has esc en)) g
       (xa-be-wasm-fxr-bad-ps en (xa-air-fn-params efn) t (list (nth 0 g) (nth 1 g) (put esc en t))))))
@@ -2672,7 +2691,7 @@
                         ((or (equal op "l.fix.word")
                              (and (equal op "h.const") (fx= (xa-list-len args) 1) (eq (xa-air-v-op-tag (car args)) 'imm-i)
                                   (xa-air-opt-l-af-s60-p (xa-air-v-op-arg1 (car args))))) g2)
-                        ((and (equal op "call") (not (null cfn))) (xa-be-wasm-fxr-edge (xa-be-wasm-fxr-rk cn) dk g2))
+                        ((and (or (equal op "call") (equal op "call.u")) (not (null cfn))) (xa-be-wasm-fxr-edge (xa-be-wasm-fxr-rk cn) dk g2))
                         ((and (or (equal op "l.copy") (equal op "h.refine")) (pairp args)) (xa-be-wasm-fxr-op fn (car args) dk g2))
                         ((and (equal op "l.select") (fx= (xa-list-len args) 3))
                          (xa-be-wasm-fxr-op fn (nth 2 args) dk (xa-be-wasm-fxr-op fn (nth 1 args) dk g2)))
@@ -2688,13 +2707,13 @@
            (tcfn (if (and tc-p (stringp tcn)) (get fmap tcn) nil))
            (g2 (if (null tcfn) g1 (let ((tcps (xa-air-fn-params tcfn))) (xa-be-wasm-fxr-call-args fn tcn tcps tcps (cdr ta) g1))))
            (g3 (cond ((and (equal top "ret") (fx= (xa-list-len ta) 1)) (xa-be-wasm-fxr-op fn (car ta) rk g2))
-                     ((and (equal top "tailcall") (not (null tcfn))) (xa-be-wasm-fxr-edge (xa-be-wasm-fxr-rk tcn) rk g2))
+                     ((and (or (equal top "tailcall") (equal top "tailcall.u")) (not (null tcfn))) (xa-be-wasm-fxr-edge (xa-be-wasm-fxr-rk tcn) rk g2))
                      ((xa-set-has top " jump br switch ") (xa-be-wasm-fxr-tedges fn ta bpm rk g2))
                      ((xa-set-has top " trap unreachable ") g2)
                      (t (xa-be-wasm-fxr-bad rk g2)))))
       (xa-be-wasm-fxr-blks fn blks (fx+ b 1) nb bpm fmap rev rk g3))))
-
-(def- xa-be-wasm-fxr-build (fns fmap rev g)
+;; Build non-fixnum dataflow graph across all user functions in `fns` for fixnum-return and call-redirect analysis.
+(def xa-be-wasm-fxr-build (fns fmap rev g)
   (if (null fns) g
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (rk (xa-be-wasm-fxr-rk nm)) (rets (xa-air-fn-rets fn))
            (blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
@@ -2703,14 +2722,14 @@
            (g1 (if (or (equal nm "main") (equal nm "xa-cli-main")) (xa-be-wasm-fxr-esc nm fmap rev g0) g0))
            (ib (xa-be-wasm-fxr-idx-blks nm blks 0 nb (map) g1)))
       (xa-be-wasm-fxr-build (cdr fns) fmap rev (xa-be-wasm-fxr-blks nm blks 0 nb (car ib) fmap rev rk (cdr ib))))))
-
-(def- xa-be-wasm-fxr-prop (wl adj dead)
+;; Propagate non-fixnum taint forward from worklist `wl` over adjacency map `adj` into set `dead`.
+(def xa-be-wasm-fxr-prop (wl adj dead)
   (if (null wl) dead
     (let ((u (car wl)))
       (if (has dead u) (xa-be-wasm-fxr-prop (cdr wl) adj dead)
         (xa-be-wasm-fxr-prop (xa-rev-prepend (get adj u) (cdr wl)) adj (put dead u t))))))
-
-(def- xa-be-wasm-fxr-init (mode xs fmap rev acc)
+;; Seed escaping/non-fixnum roots (modes 1/2/4) or collect proven-fixnum `export-c` symbols (mode 3) for `fxr`.
+(def xa-be-wasm-fxr-init (mode xs fmap rev acc)
   (if (null xs) acc
     (let ((x (car xs)))
       (cond
