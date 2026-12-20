@@ -274,6 +274,23 @@
              (e (if (fx< e0 0) (len dis) e0)))
         (if hdr (fmt-xfn-bodies dis e (cat acc (sub dis p e))) (fmt-xfn-bodies dis nl acc))))))
 
+;; True when some single `<xfn_*>` body in objdump output `dis` (i.e. `grid`) contains all 5 fused shapes
+;; (exact 3 `minsd` and 2 `maxsd`), so surviving standalone copies can never mask missing fusion inside `grid`.
+(def- fmt-has-grid-mm-p ((dis str) (i i64)) -> bool
+  (let ((p (string-find dis "<xfn_" i)))
+    (if (fx< p 0)
+      nil
+      (let* ((nl0 (string-find dis "\n" p))
+             (nl (if (fx< nl0 0) (len dis) nl0))
+             (hdr (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")))
+             (e0 (string-find dis "\n\n" p))
+             (e (if (fx< e0 0) (len dis) e0)))
+        (if (and hdr
+                 (let ((body (sub dis p e)))
+                   (and (fx= (fmt-count body "minsd" 0 0) 3) (fx= (fmt-count body "maxsd" 0 0) 2))))
+          t
+          (fmt-has-grid-mm-p dis (if hdr e nl)))))))
+
 ;; Lane 4: Windows x64 COFF objects: minsd / maxsd, and no user function touches xmm6 / xmm7.
 (def- fmt-lane-win64 ((tmp str) (od (? str))) -> bool (!io !exec)
   (let* ((mo (cat tmp "/mm_w64.obj"))
@@ -287,9 +304,12 @@
       (and built (fmt-skip "f64 min/max/cc: Windows x64 disassembly" "objdump"))
       (let* ((d1 (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" mo) "") 1))
              (d2 (fmt-xfn-bodies (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" co) "") 1) 0 ""))
-             (k (fx+ (fmt-count d1 "minsd" 0 0) (fmt-count d1 "maxsd" 0 0))))
+             (kmin (fmt-count d1 "minsd" 0 0))
+             (kmax (fmt-count d1 "maxsd" 0 0))
+             (k (fx+ kmin kmax)))
         (and built
-             (fmt-check (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ")") (or (fx= k 5) (fx= k 10)))
+             (fmt-check (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ", grid=3+2)")
+               (and (fmt-has-grid-mm-p d1 0) (fx>= k 5) (fx<= k 10)))
              (fmt-check "f64 cc: Windows x64 8..12-parameter helpers and callers never touch xmm6/xmm7"
                (and (fx> (len d2) 0) (not (s/contains d2 "%xmm6")) (not (s/contains d2 "%xmm7")))))))))
 
