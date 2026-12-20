@@ -2334,12 +2334,13 @@
   (if (null names) acc (xa-air-l-cb-fn-set (cdr names) (put acc (string-downcase (str (car names))) t))))
 
 ;; Attach `"mod-local"` to strictly private `def-` AIR functions (not entry, not hook, not `(export ...)`,
-;; not `(export-c ...)`, not an `ffi-callback` target) so AIR-L may propagate closed-world call-site ranges.
-(def- xa-air-l-tag-mod-locals-loop (fns locals exports expc-m cb-set tfn acc)
+;; not `(export-c ...)`, not an `ffi-callback` target, not a Wave-T14 cross-unit linkable `xa-tgx-marked` symbol)
+;; so AIR-L may propagate closed-world call-site ranges and private inlining may safely shake dead helpers.
+(def- xa-air-l-tag-mod-locals-loop (fns locals exports expc-m cb-set tgx-m tfn acc)
   (if (null fns) (reverse acc)
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (dnm (string-downcase nm)) (attrs (xa-air-fn-attrs fn))
            (ok (and (xa-sb-get-val nm locals) (not (equal nm tfn)) (not (xa-air-l-cw-hook-name-p nm))
-                    (not (xa-sb-has-p nm exports)) (not (has expc-m dnm)) (not (has cb-set dnm))
+                    (not (xa-sb-has-p nm exports)) (not (has expc-m dnm)) (not (has cb-set dnm)) (not (has tgx-m nm))
                     (not (xa-air-v-has-attr-p attrs "entry")) (not (xa-air-v-has-attr-p attrs "ffi-export"))
                     (not (xa-air-v-has-attr-p attrs "mod-local"))))
            (nfn (if ok
@@ -2347,14 +2348,15 @@
                     (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
                     (xa-air-fn-blkidx fn) (cons "mod-local" attrs))
                   fn)))
-      (xa-air-l-tag-mod-locals-loop (cdr fns) locals exports expc-m cb-set tfn (cons nfn acc)))))
+      (xa-air-l-tag-mod-locals-loop (cdr fns) locals exports expc-m cb-set tgx-m tfn (cons nfn acc)))))
 
 ;; Tag strictly private `def-` AIR functions in `fns` with `"mod-local"` for closed-world seeding.
 (def xa-air-l-tag-mod-locals (fns cmod tfn cb-map)
   (let* ((locals (xa-cmod-xcmlocals cmod)) (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
          (expc-m (xa-air-l-expc-fn-set (cdr (xa-ffi-collect-decls (xa-cmod-xcmtops cmod))) (map)))
-         (cb-set (xa-air-l-cb-fn-set (xa-obj-cb-fn-names (xa-ffi-collect-callbacks cmod) nil) (map))))
-    (xa-air-l-tag-mod-locals-loop fns locals exports expc-m cb-set tfn nil)))
+         (cb-set (xa-air-l-cb-fn-set (xa-obj-cb-fn-names (xa-ffi-collect-callbacks cmod) nil) (map)))
+         (tgx-m (xa-air-l-cw-export-set (xa-tgx-marked cmod) (map))))
+    (xa-air-l-tag-mod-locals-loop fns locals exports expc-m cb-set tgx-m tfn nil)))
 
 ;; Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 (def xa-air-opt-kd-mark-esc-ops (stk esc-m)

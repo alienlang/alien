@@ -2569,6 +2569,10 @@
 (def- xa-air-opt-h-any-compact-p (fns)
   (cond ((null fns) nil) ((xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "wasm-compact") t) (t (xa-air-opt-h-any-compact-p (cdr fns)))))
 
+;; True when any function in `fns` carries the `opt-size` attribute.
+(def- xa-air-opt-h-any-opt-size-p (fns)
+  (cond ((null fns) nil) ((xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "opt-size") t) (t (xa-air-opt-h-any-opt-size-p (cdr fns)))))
+
 ;; Public AIR-H module inline entry (relocated single implementation `xa-air-opt-h-inline-mod-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-h-inline-mod (hmod) (xa-air-opt-h-inline-mod-on hmod nil))
 
@@ -2668,8 +2672,9 @@
            (lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod1)))
            (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) lit1 dk))
            (hmod2 (if no-inline-p hmod1
-                    (xa-air-opt-h-inline-mod
-                      (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1)))))
+                    (xa-air-opt-h-inline-mod-opts-on
+                      (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1))
+                      nil nil)))
            (lit2 (if no-inline-p lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod2))))
            (fns2 (if no-inline-p fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod2) lit2 dk)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))

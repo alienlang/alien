@@ -1191,20 +1191,23 @@
              (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cand) vt)) cand nil)))
 
 ;; Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
-;; `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold)`: at most 3 private and 16 thin sites per caller,
-;; and no thin site in a cold block (`cold` marks the original block being scanned), where inlining buys nothing.
+;; `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold res [spliced])`: at most 3 private (bounded per
+;; callee by `res` when non-nil) and 16 thin sites per caller, and no thin site in a cold block (`cold`).
 (def- xa-air-m4b-inline-block (ins i n cur-name params attrs term caller candidates acc ctx)
   (if (fx>= i n)
     (let ((base (list (cons (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse acc)) term attrs) (nth 4 ctx))
-                      (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) (nth 3 ctx) (nth 5 ctx) (nth 7 ctx))))
-      (if (fx> (xa-list-len ctx) 9) (xa-append-fast base (list (nth 9 ctx))) base))
+                      (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) (nth 3 ctx) (nth 5 ctx) (nth 7 ctx) (nth 9 ctx))))
+      (if (fx> (xa-list-len ctx) 10) (xa-append-fast base (list (nth 10 ctx))) base))
     (let* ((site (at ins i))
            (cand0 (xa-air-m4b-inline-call-candidate site caller candidates))
-           (thin-p (and cand0 (has (nth 6 ctx) (xa-air-fn-name cand0))))
+           (cname (if cand0 (xa-air-fn-name cand0) nil))
+           (thin-p (and cand0 (has (nth 6 ctx) cname)))
+           (res (nth 9 ctx))
+           (rrem (if (and cand0 (not thin-p) (mapp res)) (let ((rv (get res cname))) (if (numberp rv) rv 0)) 1))
            (cand (cond
                    ((null cand0) nil)
                    (thin-p (if (and (fx< (nth 7 ctx) 16) (not (nth 8 ctx))) cand0 nil))
-                   ((fx< (nth 5 ctx) 3) cand0)
+                   ((and (fx< (nth 5 ctx) 3) (fx> rrem 0)) cand0)
                    (t nil))))
       (if (null cand)
         (xa-air-m4b-inline-block ins (fx+ i 1) n cur-name params attrs term caller candidates (cons site acc) ctx)
@@ -1221,17 +1224,18 @@
                (pre (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse (nth 4 bp))) jmp attrs))
                (crpo (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx cand))))
                (cl (xa-air-opt-h-inline-clone-blks-rpo crpo blocks bmap (car post)
-                     (xa-dws-inl-ctx src (xa-air-fn-name cand) (car post))
+                     (xa-dws-inl-ctx src cname (car post))
                      (nth 0 bp) (nth 1 bp) (nth 2 bp) (nth 3 bp) 0 (map)))
                (out (xa-air-m4b-inline-clones (nth 5 cl) 0 (nth 4 cl) (cons pre (nth 4 ctx))))
                (post-params (xa-air-m4b-inline-post-params (xa-air-inst-dsts site) (xa-air-inst-facts site) nil))
                (npriv (if thin-p (nth 5 ctx) (fx+ (nth 5 ctx) 1)))
                (nthin (if thin-p (fx+ (nth 7 ctx) 1) (nth 7 ctx)))
-               (next (if (fx> (xa-list-len ctx) 9)
+               (nres (if (and (not thin-p) (mapp res)) (put res cname (fx- rrem 1)) res))
+               (next (if (fx> (xa-list-len ctx) 10)
                        (list (nth 0 cl) (nth 2 cl) (put (nth 0 abn) (car post) t) (cdr post) out
-                             npriv (nth 6 ctx) nthin (nth 8 ctx) (put (nth 9 ctx) (xa-air-fn-name cand) t))
+                             npriv (nth 6 ctx) nthin (nth 8 ctx) nres (put (nth 10 ctx) cname t))
                        (list (nth 0 cl) (nth 2 cl) (put (nth 0 abn) (car post) t) (cdr post) out
-                             npriv (nth 6 ctx) nthin (nth 8 ctx)))))
+                             npriv (nth 6 ctx) nthin (nth 8 ctx) nres))))
           (xa-air-m4b-inline-block ins (fx+ i 1) n (car post) post-params nil term caller candidates nil next))))))
 
 ;; Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs.
@@ -1247,44 +1251,61 @@
 
 ;; Walk only original blocks and preserve the original function when no call was changed.
 (def- xa-air-m4b-inline-blocks (blocks i n caller candidates ctx)
-  (let ((on-p (fx> (xa-list-len ctx) 9)))
+  (let ((on-p (fx> (xa-list-len ctx) 10)))
     (if (fx>= i n)
       (let ((nf (if (and (fx= (nth 5 ctx) 0) (fx= (nth 7 ctx) 0)) caller
                   (xa-air-opt-rebuild-fn caller (xa-air-list-to-vec (reverse (nth 4 ctx)))))))
-        (if on-p (cons nf (nth 9 ctx)) nf))
+        (if on-p (cons nf (nth 10 ctx)) nf))
       (let* ((blk (at blocks i))
              (ins (xa-air-blk-insts blk))
              (r (xa-air-m4b-inline-block ins 0 (len ins) (xa-air-blk-name blk) (xa-air-blk-params blk)
                   (xa-air-blk-attrs blk) (xa-air-blk-term blk) caller candidates nil ctx))
              (ncold (and (fx< (fx+ i 1) n) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks (fx+ i 1))) "cold")))
              (nctx (if on-p
-                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold (nth 7 r))
-                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold))))
+                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold (nth 7 r) (nth 8 r))
+                     (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r) ncold (nth 7 r)))))
         (xa-air-m4b-inline-blocks blocks (fx+ i 1) n caller candidates nctx)))))
+
+;; Look up per-caller splice reservation map for `fn` (`nil` when unreserved; empty map when budgeted caller has 0 slots).
+(def xa-air-m4b-caller-res (cres fn)
+  (if (mapp cres)
+    (let ((r (get cres (xa-air-fn-name fn)))) (if (mapp r) r (map)))
+    nil))
+
+;; Rewrite one caller under optional per-caller reservation map `res`, returning `(cons nf spliced-map)` when `on-p`, else `nf`.
+(def xa-air-m4b-inline-air-one-res-on (fn candidates thin res on-p)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (len blocks)))
+    (if (or (fx<= nb 0) (xa-air-opt-h-inline-pinned-p fn)
+            (and (mapp res) (fx= (map-len res) 0) (fx= (map-len thin) 0))
+            (not (xa-air-opt-h-inline-has-site-p blocks 0 nb candidates (xa-air-fn-name fn))))
+      (if on-p (cons fn (map)) fn)
+      (let* ((c0 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
+                   (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold") res))
+             (res-r (xa-air-m4b-inline-blocks blocks 0 nb fn candidates (if on-p (xa-append-fast c0 (list (map))) c0)))
+             (nf (if on-p (car res-r) res-r))
+             (nf2 (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf))))
+        (if on-p (cons nf2 (cdr res-r)) nf2)))))
 
 ;; Rewrite one caller returning `(cons nf spliced-map)` when `on-p` is truthy, else bare `nf`.
 (def xa-air-m4b-inline-air-one-on (fn candidates thin on-p)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (len blocks)))
-    (if (or (fx<= nb 0) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb candidates (xa-air-fn-name fn))))
-      (if on-p (cons fn (map)) fn)
-      (let* ((c0 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
-                   (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold")))
-             (res (xa-air-m4b-inline-blocks blocks 0 nb fn candidates (if on-p (xa-append-fast c0 (list (map))) c0)))
-             (nf (if on-p (car res) res))
-             (nf2 (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf))))
-        (if on-p (cons nf2 (cdr res)) nf2)))))
+  (xa-air-m4b-inline-air-one-res-on fn candidates thin nil on-p))
 
 ;; Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
 ;; skipping callers with zero matching `call` sites before allocating block-name maps.
-(def xa-air-m4b-inline-air-one (fn candidates thin) (xa-air-m4b-inline-air-one-on fn candidates thin nil))
+(def xa-air-m4b-inline-air-one (fn candidates thin) (xa-air-m4b-inline-air-one-res-on fn candidates thin nil nil))
+
+;; Rewrite callers under optional per-caller private reservation map `cres` (`nil` = unbounded up to 3/caller).
+(def xa-air-m4b-inline-air-fns-res (fns candidates thin cres acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((fn (car fns)))
+      (xa-air-m4b-inline-air-fns-res (cdr fns) candidates thin cres
+        (cons (xa-air-m4b-inline-air-one-res-on fn candidates thin (xa-air-m4b-caller-res cres fn) nil) acc)))))
 
 ;; Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
 ;; exported definitions.
 (def xa-air-m4b-inline-air-fns (fns candidates thin acc)
-  (if (null fns)
-    (reverse acc)
-    (xa-air-m4b-inline-air-fns (cdr fns) candidates thin
-      (cons (xa-air-m4b-inline-air-one (car fns) candidates thin) acc))))
+  (xa-air-m4b-inline-air-fns-res fns candidates thin nil acc))
 
 ;; Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
 (def- xa-air-m4b-mj-count (ops cnt)
@@ -1591,9 +1612,9 @@
     (xa-air-mk-lower-tasks (cdr chunks) (fx+ idx 1) sigs top-fn pure-clo
       (cons (list (* (fx+ idx 1) 1000000) (car chunks) sigs top-fn pure-clo) acc))))
 
-;; Prove a private definition has no remaining direct call, tail call, or closure reference.
+;; Prove a private definition has no remaining direct call, tail call, closure, or symbol-address reference.
 (def- xa-air-m4b-inline-live-name (op args candidates live)
-  (if (or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
+  (if (or (xa-air-v-call-op-p op) (equal op "h.clo.new") (equal op "l.sym.addr"))
     (let ((name (xa-air-v-callee-name args))) (if (has candidates name) (put live name t) live))
     live))
 
