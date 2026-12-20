@@ -129,10 +129,9 @@
   (defmacro swar8-u64 (c)
     `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to exact first byte offset 0..7 with zero BigInt boxing.
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
-    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
-       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+    `(fxshr (i64-ctz ,m) 3))
 
   ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
   (defmacro yaml-bad-raw (w)

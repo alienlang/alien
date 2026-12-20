@@ -618,12 +618,28 @@
   (defmacro swar8-u64 (c)
     `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to exact first byte offset 0..7.
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
-    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
-       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+    `(fxshr (i64-ctz ,m) 3))
 
-  ;; Borrow-free 9-op 8-byte u64 check: high bit set iff byte < 32 OR >= 128 OR '"' (34) OR '\\' (92).
+  ;; 8-byte u64 '\n' (10) SWAR mask: zero iff no byte is 10; cross-lane borrows can flag higher lanes after an earlier
+  ;; match, so only the lowest flagged bit (first matching byte, consumed via i64-ctz) is guaranteed exact.
+  (defmacro nl-mask-u64 (w)
+    `(let ((nl--x (u64-xor ,w (swar8-u64 10))))
+       (u64-and (u64-and (u64- nl--x (swar8-u64 1)) (u64-not nl--x)) (swar8-u64 128))))
+
+  ;; 8-byte u64 '\'' (39), '\n' (10), or non-ASCII (>= 128) SWAR mask: cross-lane carries from >= 128 bytes can perturb
+  ;; higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
+  (defmacro sq-nl-u64 (w)
+    `(let ((sq--w ,w))
+       (u64-and
+         (u64-or sq--w
+           (u64-not (u64-and (u64+ (u64-xor sq--w (swar8-u64 39)) (swar8-u64 127))
+                             (u64+ (u64-xor sq--w (swar8-u64 10)) (swar8-u64 127)))))
+         (swar8-u64 128))))
+
+  ;; 9-op 8-byte u64 SWAR mask for byte < 32, >= 128, '"' (34), or '\\' (92): cross-lane carries from >= 128 bytes can
+  ;; flag higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
   (defmacro dq-spec-u64 (w)
     `(let ((bs--w ,w))
        (u64-and
@@ -634,26 +650,20 @@
                         (u64+ (u64-xor bs--w (swar8-u64 92)) (swar8-u64 127))))))
          (swar8-u64 128))))
 
-  ;; Compact 8-byte u64 SWAR '\n' (10) finder (returns offset or -1 if absent, zero AVX vzeroupper, compact Wasm32).
+  ;; Compact 8-byte u64 SWAR '\n' (10) finder using direct unboxed l.ctz (returns offset or -1 if absent, zero loads >= n).
   (def- find-nl-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
-       (let* ((x (u64-xor (bytes-u64-at s i) (swar8-u64 10)))
-              (m (u64-and (u64-and (u64- x (swar8-u64 1)) (u64-not x)) (swar8-u64 128))))
+       (let ((m (nl-mask-u64 (bytes-u64-at s i))))
          (if (u64= m (u64 0)) (find-nl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
       ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n)))
       (t -1)))
 
-  ;; Compact 8-byte u64 SWAR finder for '\'' (39) or '\n' (10) in clean ASCII (returns n if absent, zero vzeroupper).
+  ;; Compact 8-byte u64 SWAR finder for '\'' (39) or '\n' (10) using direct unboxed l.ctz (returns n if absent, zero loads >= n).
   (def- find-sq-nl-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
-       (let* ((w (bytes-u64-at s i))
-              (m (u64-and
-                   (u64-or w
-                     (u64-not (u64-and (u64+ (u64-xor w (swar8-u64 39)) (swar8-u64 127))
-                                       (u64+ (u64-xor w (swar8-u64 10)) (swar8-u64 127)))))
-                   (swar8-u64 128))))
+       (let ((m (sq-nl-u64 (bytes-u64-at s i))))
          (if (u64= m (u64 0))
            (find-sq-nl-swar s (fx+ i 8) n)
            (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
@@ -661,7 +671,7 @@
       ((fx< i n) (let ((b (byte s i))) (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n))))
       (t n)))
 
-  ;; Compact 8-byte u64 SWAR finder for '"' (34), '\\' (92), < 32, or >= 128 (returns n if absent, zero vzeroupper).
+  ;; Compact 8-byte u64 SWAR finder for '"' (34), '\\' (92), < 32, or >= 128 using direct unboxed l.ctz (zero loads >= n).
   (def- scan-dq-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
@@ -673,7 +683,6 @@
       (t n)))
 
   ;; Fast O(1) check whether non-blank/non-comment line at ls has indent strictly < mi without calling skip-spaces-swar.
-  ;; Returns 1 if definitely end-of-map (indent < mi), 0 if line starts blank/comment/tab or indent >= mi (caller checks fast-skip-lines).
   (def- indent-lt-mi? ((s str) (ls i64) (n i64) (mi i64) (k i64)) -> bool
     (if (fx>= k mi) nil
       (let ((p (fx+ ls k)))
@@ -803,7 +812,8 @@
   ;; Static compile-time 256-byte LUT for 4-byte unrolled plain-scalar-to-LF scanning.
   (def- pnl-lut () -> str (make-pnl-lut-lit))
 
-  ;; Borrow-free 9-op 8-byte u64 check: high bit set iff byte <= 32 OR >= 128 OR '#' (35) OR ':' (58).
+  ;; 9-op 8-byte u64 SWAR mask for byte <= 32, >= 128, '#' (35), or ':' (58): cross-lane carries from >= 128 bytes can
+  ;; flag higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
   (defmacro pnl-spec-u64 (w)
     `(let ((ps--w ,w))
        (u64-and
