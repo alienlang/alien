@@ -2672,11 +2672,11 @@
 ;; Returns the `-g` debug-info request (nil, or t when the ELF finisher must hand back its layout for DWARF).
 (def xa-cmod-xcmdbg (item) (at (cdr (cdr (cdr item))) 23))
 
-;; Quote id already registered for `vec` data label `lbl` with this payload, or nil; matching the payload object too
-;; keeps two data namespaces that reuse one label name inside a module apart.
+;; Quote id already registered for `vec` data label `lbl` with this payload, or nil; `"V:"` prefix keeps vec
+;; quote labels strictly disjoint from `"F:<bits>"` static f64 boxes in slot 22.
 (def xa-cmod-quote-lbl-get (lbl payload mod)
   (let ((tbl (xa-cmod-xcmqlbls mod)))
-    (if (null tbl) nil (xa-obj-wasm-spec-get (xa-sb-get-val (str lbl) tbl) payload))))
+    (if (null tbl) nil (xa-obj-wasm-spec-get (xa-sb-get-val (cat "V:" (str lbl)) tbl) payload))))
 
 ;; Registers normalized datum `qval` of `vec` data label `lbl` once per module, returning `(quote-id . mod)`: inlined
 ;; copies, the out-of-line copy and other functions' references to the label share one `xq_` object, so `eq` holds.
@@ -2684,7 +2684,7 @@
   (let ((hit (xa-cmod-quote-lbl-get lbl payload mod)))
     (if (not (null hit))
       (cons hit mod)
-      (let* ((key (str lbl))
+      (let* ((key (cat "V:" (str lbl)))
              (pr (xa-cmod-add-quote qval mod))
              (mod2 (cdr pr))
              (v (cdr (cdr (cdr mod2))))
@@ -2692,13 +2692,61 @@
         (cons (car pr)
           (xa-cmod-with-v mod2 (put v 22 (xa-sb-put key (cons (cons payload (car pr)) (xa-sb-get-val key tbl)) tbl))))))))
 
-;; Pre-registers the quote of one `vec` or finite `f64` data entry so inlined and parallel references share one object.
+;; True when `lbl` is a compiler-emitted static `.data` f64 box symbol (`*xbx_df64_*` or `*xba_df64_*`).
+(def xa-df64-lbl-p (lbl)
+  (and (stringp lbl)
+       (or (fx>= (string-find lbl "xbx_df64_" 0) 0) (fx>= (string-find lbl "xba_df64_" 0) 0))))
+
+;; True when slot-22 `xcmqlbls` map `tbl` contains any static `.data` f64 box key (`"F:..."`) in O(|tbl|).
+(def- xa-qlbls-has-f64-p (tbl)
+  (map-fold (lambda (hit k _v)
+              (or hit (and (stringp k) (fx>= (len k) 2) (string-eq-at k 0 "F:"))))
+    nil tbl))
+
+;; True when reversed `.data` directive list `xs` defines any static `.data` f64 box (`(0 *xbx_df64_*)` / `*xba_df64_*`).
+(def xa-xcmdata-has-static-f64-p (xs)
+  (cond
+    ((null xs) nil)
+    ((let ((it (car xs)))
+       (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (xa-df64-lbl-p (nth 1 it))))
+     t)
+    (t (xa-xcmdata-has-static-f64-p (cdr xs)))))
+
+;; True when `mod` contains any emitted static `.data` f64 box in slot 22 (`xcmqlbls`) or `xcmdata`.
+(def xa-cmod-has-static-f64-p (mod)
+  (if (null mod)
+    nil
+    (let ((tbl (xa-cmod-xcmqlbls mod)))
+      (or (and (mapp tbl) (xa-qlbls-has-f64-p tbl))
+          (xa-xcmdata-has-static-f64-p (xa-cmod-xcmdata mod))))))
+
+;; Emit one immutable static 16B `.data` f64 box (header 4312 + IEEE-754 `bits`) keyed by `"F:<bits>"` in slot 22.
+(def xa-cmod-add-static-f64 (bits mod)
+  (let* ((key (cat "F:" (str bits)))
+         (tbl (xa-cmod-xcmqlbls mod))
+         (hit (if (null tbl) nil (xa-sb-get-val key tbl))))
+    (if (stringp hit)
+      (cons hit mod)
+      (let* ((lp (xa-cmod-next-id mod))
+             (dlbl (xa-obj-sym "xbx_df64_" (car lp) (cdr lp)))
+             (m1 (->> (cdr lp)
+                   (xa-cmod-emit-data '(50))
+                   (xa-cmod-emit-data (list 0 dlbl))
+                   (xa-cmod-emit-data '(46 4312))
+                   (xa-cmod-emit-data (list 46 bits))))
+             (v (cdr (cdr (cdr m1))))
+             (tbl1 (at v 22)))
+        (cons dlbl (xa-cmod-with-v m1 (put v 22 (xa-sb-put key dlbl tbl1))))))))
+
+;; Pre-registers the quote of one `vec` data entry or static `.data` box of one `f64` data entry so inlined and
+;; parallel references share one `eq`-identical object without needing `xq_*` runtime quotes for floats.
 (def- xa-cmod-prereg-quote (lbl kind payload mod)
-  (if (and (or (equal kind "vec")
-               (and (equal kind "f64") (f64p payload) (null (xa-be-x64-float-special-bits (f64->str payload)))))
-           (null (xa-cmod-quote-lbl-get lbl payload mod)))
-    (cdr (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) mod))
-    mod))
+  (cond
+    ((and (equal kind "vec") (null (xa-cmod-quote-lbl-get lbl payload mod)))
+     (cdr (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) mod)))
+    ((and (equal kind "f64") (f64p payload))
+     (cdr (xa-cmod-add-static-f64 (xa-be-a64-f64-to-bits payload) mod)))
+    (t mod)))
 
 ;; `xa-cmod-prereg-quote` for one AIR module data item `(label kind payload)`, run on the parent module before
 ;; parallel codegen workers fork so every worker resolves the label to the parent's single quote.

@@ -1393,6 +1393,487 @@
         (print "  [SKIP] aarch64-linux live qemu-aarch64 pure-leaf raw-carrier check: clang, ld.lld, or qemu-aarch64 not found")
         f2))))
 
+;; Source for zero-GC `c-ptr` + `f32`/`f64`/`i64` leaf C-ABI `--lib` module (Q8_0 FP16 dot + write + ptr roundtrip).
+(def- cptr-leaf-src () -> str
+  (cat
+    "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+    "(def- ptr-u16-at ((p int) (off i64)) -> i64 !ffi (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))\n"
+    "(def- ptr-block-isum ((w int) (wo i64) (a int) (ao i64) (j i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx>= j 32) acc\n"
+    "    (ptr-block-isum w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (ffi-read-u8 w (fx+ wo j))) (s8 (ffi-read-u8 a (fx+ ao j))))))))\n"
+    "(def- ptr-dot-loop ((w int) (a int) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64 !ffi\n"
+    "  (if (fx>= b nb) (f64+ acc0 acc1)\n"
+    "    (let* ((wb (fx* b 34)) (ab (fx* b 36)) (isum (ptr-block-isum w (fx+ wb 2) a (fx+ ab 4) 0 0))\n"
+    "           (term (f64* (f64 isum) (f64* (f16-bits->f32 (ptr-u16-at w wb)) (f16-bits->f32 (ptr-u16-at a ab))))))\n"
+    "      (if (fx= (fxand b 1) 0) (ptr-dot-loop w a (fx+ b 1) nb (f64+ acc0 term) acc1)\n"
+    "        (ptr-dot-loop w a (fx+ b 1) nb acc0 (f64+ acc1 term))))))\n"
+    "(def leaf-q8-dot ((w int) (a int) (nb i64)) -> f64 !ffi\n"
+    "  (if (or (fx<= nb 0) (ffi-ptr-null? w) (ffi-ptr-null? a)) 0.0 (ptr-dot-loop w a 0 nb 0.0 0.0)))\n"
+    "(def leaf-write-f32 ((out int) (off i64) (v f64)) -> i64 !ffi\n"
+    "  (if (ffi-ptr-null? out) -1 (progn (ffi-write-f32 out off v) 0)))\n"
+    "(def leaf-ptr-id ((p int)) -> int p)\n"
+    "(def leaf-f64-ax ((p int) (off i64) (s f64)) -> f64 !ffi\n"
+    "  (if (ffi-ptr-null? p) 0.0 (f64* (ffi-read-f32 p off) s)))\n"
+    "(def r2 ((p int) (x f64)) -> i64 !ffi\n"
+    "  (if (ffi-ptr-null? p) -1 (progn (ffi-write-f64 p 0 x) 0)))\n"
+    "(export-c \"leaf_q8_dot\" leaf-q8-dot ((w c-ptr) (a c-ptr) (nb i64)) -> f32)\n"
+    "(export-c \"leaf_write_f32\" leaf-write-f32 ((out c-ptr) (off i64) (v f32)) -> i64)\n"
+    "(export-c \"leaf_ptr_id\" leaf-ptr-id ((p c-ptr)) -> c-ptr)\n"
+    "(export-c \"leaf_f64_ax\" leaf-f64-ax ((p c-ptr) (off i64) (s f64)) -> f64)\n"
+    "(export-c \"r2\" r2 ((p c-ptr) (x f64)) -> i64)\n"))
+
+;; Source for mixed leaf + allocating `--lib` negative control (must retain GC/alloc and preserve both exports).
+(def- cptr-mixed-src () -> str
+  (cat
+    "(def leaf-read ((p int) (off i64)) -> i64 !ffi (if (ffi-ptr-null? p) -1 (ffi-read-u8 p off)))\n"
+    "(def alloc-sum ((n i64)) -> i64 (let ((v (i32-vec-make n 3))) (fx+ (i32-vec-ref v 0) (i32-vec-ref v (fx- n 1)))))\n"
+    "(export-c \"leaf_read\" leaf-read ((p c-ptr) (off i64)) -> i64)\n"
+    "(export-c \"alloc_sum\" alloc-sum ((n i64)) -> i64)\n"))
+
+;; Source for nested `with-arena` negative control (must retain real `rt_w1s_arena_exit_nest` and `rt_w1s_arena_exit_evac`).
+(def- arena-nest-neg-src () -> str
+  (cat
+    "(def nest-sum ((n i64)) -> i64\n"
+    "  (with-arena\n"
+    "    (let ((v (with-arena (f32-vec-make n 2.5))))\n"
+    "      (int (f64+ (f32-vec-ref v 0) (f32-vec-ref v (fx- n 1)))))))\n"
+    "(export-c \"nest_sum\" nest-sum ((n i64)) -> i64)\n"))
+
+;; C host harness verifying live `c-ptr` leaf execution (Q8_0 dot, NULL, high-bit >= 2^60 BigInt ptr round-trip, f64, 61-bit ovf, ext-bytes stubs).
+(def- cptr-leaf-host-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int32_t alien_lib_init(void);\nextern void alien_lib_shutdown(void);\nextern const char *alien_last_error(void);\n"
+    "extern int32_t alien_ext_bytes_registry_init(void *, uint64_t, uint32_t);\nextern int32_t alien_ext_bytes_bind_registry(void *);\n"
+    "extern int32_t alien_ext_bytes_disable_host_reg(void);\nextern int32_t alien_ext_bytes_set_va_cap(uint64_t);\n"
+    "extern int32_t alien_ext_bytes_pin(int64_t);\n"
+    "extern float leaf_q8_dot(const void *, const void *, int64_t);\nextern int64_t leaf_write_f32(void *, int64_t, float);\n"
+    "extern void *leaf_ptr_id(void *);\nextern double leaf_f64_ax(const void *, int64_t, double);\n"
+    "extern int64_t r2(void *, double);\n"
+    "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL: %s\\n\", m); return 1; } } while (0)\n"
+    "int main(void) {\n"
+    "  CHK(alien_lib_init() == 0, \"init\");\n"
+    "  uint8_t w[3 * 34], a[3 * 36]; memset(w, 0, sizeof(w)); memset(a, 0, sizeof(a));\n"
+    "  for (int b = 0; b < 3; b++) {\n"
+    "    w[b*34] = 0x00; w[b*34+1] = 0x3c; a[b*36] = 0x00; a[b*36+1] = 0x38;\n"
+    "    for (int j = 0; j < 32; j++) { w[b*34+2+j] = (uint8_t)(int8_t)(b==1?-2:2); a[b*36+4+j] = 3; }\n"
+    "  }\n"
+    "  CHK(leaf_q8_dot(w, a, 3) == 96.0f, \"dot3\");\n"
+    "  CHK(leaf_q8_dot(NULL, a, 3) == 0.0f && leaf_q8_dot(w, NULL, 3) == 0.0f, \"null ptrs\");\n"
+    "  CHK(leaf_q8_dot(w, a, 0) == 0.0f && leaf_q8_dot(w, a, -7) == 0.0f, \"nb<=0\");\n"
+    "  void *hi = (void *)(uintptr_t)0x123456789abcdef0ULL;\n"
+    "  CHK(leaf_q8_dot(hi, a, 0) == 0.0f && leaf_ptr_id(hi) == hi && leaf_ptr_id(NULL) == NULL, \"hi-bit c-ptr roundtrip\");\n"
+    "  float ob[4] = {0}; CHK(leaf_write_f32(ob, 8, 42.5f) == 0 && ob[2] == 42.5f, \"wf32\");\n"
+    "  CHK(leaf_write_f32(NULL, 0, 1.0f) == -1 && leaf_f64_ax(ob, 8, 2.0) == 85.0 && leaf_f64_ax(NULL, 0, 2.0) == 0.0, \"f64_ax\");\n"
+    "  double db[2] = {0.0, 0.0}; CHK(r2(db, 3.141592653589793) == 0 && db[0] == 3.141592653589793 && r2(NULL, 1.0) == -1, \"r2\");\n"
+    "  (void)leaf_write_f32(ob, (int64_t)1 << 61, 1.0f);\n"
+    "  const char *err = alien_last_error(); CHK(err && strncmp(err, \"i64 overflow: value is outside the 61-bit i64 range\", 51) == 0, \"i64 ovf err\");\n"
+    "  CHK(leaf_q8_dot(w, a, 3) == 96.0f, \"post-err recovery\");\n"
+    "  uint64_t reg[16]; memset(reg, 0, sizeof(reg));\n"
+    "  CHK(alien_ext_bytes_registry_init(NULL, sizeof(reg), 1) == -1 && alien_ext_bytes_registry_init(reg, sizeof(reg), 1) == 0, \"eb init\");\n"
+    "  CHK(alien_ext_bytes_registry_init(reg, sizeof(reg), 1) == -2 && alien_ext_bytes_bind_registry(reg) == 0, \"eb bind\");\n"
+    "  CHK(alien_ext_bytes_disable_host_reg() == 0 && alien_ext_bytes_set_va_cap(0) == 0 && alien_ext_bytes_pin(0) == -1, \"eb stubs\");\n"
+    "  alien_lib_shutdown(); puts(\"CPTR_LEAF_LIVE_OK\"); return 0;\n}\n"))
+
+;; Freestanding AArch64 C harness for live `qemu-aarch64` verification of `c-ptr` leaf `.o` (uses clang + ld.lld).
+(def- cptr-leaf-a64-c () -> str
+  (cat
+    "typedef signed char i8; typedef unsigned char u8; typedef int i32; typedef unsigned int u32;\n"
+    "typedef long i64; typedef unsigned long u64; typedef unsigned long size_t;\n"
+    "static void *ts[8];\n"
+    "int pthread_key_create(u32 *k, void(*d)(void*)){(void)d;*k=0;ts[0]=0;return 0;}\n"
+    "int pthread_key_delete(u32 k){ts[k&7]=0;return 0;}\n"
+    "int pthread_setspecific(u32 k, const void *v){ts[k&7]=(void*)v;return 0;}\n"
+    "void *pthread_getspecific(u32 k){return ts[k&7];}\n"
+    "u64 pthread_self(void){return 1;}\n"
+    "int pthread_getattr_np(u64 t, void *a){(void)t;(void)a;return 0;}\n"
+    "int pthread_attr_getstack(const void *a, void **b, size_t *s){(void)a;u64 sp;__asm__ volatile(\"mov %0,sp\":\"=r\"(sp));*b=(void*)((sp-(1UL<<20))&~4095UL);*s=1UL<<20;return 0;}\n"
+    "int pthread_attr_destroy(void *a){(void)a;return 0;}\n"
+    "void *memset(void *d, int c, size_t n){u8 *p=d;for(size_t i=0;i<n;i++)p[i]=(u8)c;return d;}\n"
+    "extern i32 alien_lib_init(void); extern void alien_lib_shutdown(void); extern const char *alien_last_error(void);\n"
+    "extern float leaf_q8_dot(const void *, const void *, i64); extern i64 leaf_write_f32(void *, i64, float);\n"
+    "extern void *leaf_ptr_id(void *); extern double leaf_f64_ax(const void *, i64, double); extern i64 r2(void *, double);\n"
+    "static void sx(int c){register long x0 __asm__(\"x0\")=c,x8 __asm__(\"x8\")=94;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+    "void _start(void){\n"
+    "  if(alien_lib_init()!=0)sx(10);\n"
+    "  u8 w[3*34],a[3*36]; memset(w,0,sizeof(w)); memset(a,0,sizeof(a));\n"
+    "  for(int b=0;b<3;b++){w[b*34]=0;w[b*34+1]=0x3c;a[b*36]=0;a[b*36+1]=0x38;for(int j=0;j<32;j++){w[b*34+2+j]=(u8)(i8)(b==1?-2:2);a[b*36+4+j]=3;}}\n"
+    "  if(leaf_q8_dot(w,a,3)!=96.0f)sx(11); if(leaf_q8_dot(0,a,3)!=0.0f||leaf_q8_dot(w,0,3)!=0.0f)sx(12);\n"
+    "  void *hi=(void*)0x123456789abcdef0ULL; if(leaf_q8_dot(hi,a,0)!=0.0f||leaf_ptr_id(hi)!=hi)sx(13);\n"
+    "  float ob[4]={0}; if(leaf_write_f32(ob,8,42.5f)!=0||ob[2]!=42.5f||leaf_write_f32(0,0,1.0f)!=-1)sx(14);\n"
+    "  if(leaf_f64_ax(ob,8,2.0)!=85.0||leaf_f64_ax(0,0,2.0)!=0.0)sx(15);\n"
+    "  double db[2]={0.0,0.0}; if(r2(db,3.141592653589793)!=0||db[0]!=3.141592653589793||r2(0,1.0)!=-1)sx(18);\n"
+    "  (void)leaf_write_f32(ob,(i64)1<<61,1.0f); const char *e=alien_last_error(),*m=\"i64 overflow: value is outside the 61-bit i64 range\"; if(!e)sx(16); for(int k=0;m[k];k++)if(e[k]!=m[k])sx(16);\n"
+    "  if(leaf_q8_dot(w,a,3)!=96.0f)sx(17); alien_lib_shutdown(); sx(0);\n}\n"))
+
+;; Parse a non-empty hexadecimal string `h` into a non-negative integer (clamped above 65536), or `-1` on invalid syntax.
+(def- nm-parse-hex ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx<= n 0) -1)
+    ((fx>= i n) acc)
+    (t (let* ((c (byte h i))
+              (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                       ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                       ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                       (t -1)))
+              (acc1 (if (fx> acc 65536) 65537 (fx+ (fxshl acc 4) d))))
+         (if (fx< d 0) -1 (nm-parse-hex h (fx+ i 1) n acc1))))))
+
+;; Split line `s` on ASCII spaces/tabs into non-empty whitespace-delimited tokens.
+(def- nm-line-toks ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((or (fx= (byte s i) 32) (fx= (byte s i) 9)) (nm-line-toks s (fx+ i 1) n acc))
+    (t (let ((j (nm-tok-end s i n))) (nm-line-toks s j n (cons (sub s i j) acc))))))
+
+;; Advance index `i` past non-whitespace bytes in `s[i..n)`.
+(def- nm-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 32) (fx= (byte s i) 9)) i (nm-tok-end s (fx+ i 1) n)))
+
+;; Merge `nm -S` classifications across duplicate symbol lines (`"full"` always wins; `"undef"`/`"other"` beat `"tiny"`).
+(def- nm-merge-state ((best str) (cur str)) -> str
+  (cond
+    ((or (equal best "full") (equal cur "full")) "full")
+    ((equal best "absent") cur)
+    ((and (equal best "tiny") (or (equal cur "undef") (equal cur "other"))) cur)
+    (t best)))
+
+;; Scan all lines of `nm -S` text `out[pos..n)`, stripping trailing CR and merging every match for `sym`.
+(def- nm-parse-sym-loop ((out str) (sym str) (pos i64) (n i64) (best str)) -> str
+  (if (fx>= pos n)
+    best
+    (let* ((nl0 (string-find out "\n" pos))
+           (eol0 (if (fx< nl0 0) n nl0))
+           (eol (if (and (fx> eol0 pos) (fx= (byte out (fx- eol0 1)) 13)) (fx- eol0 1) eol0))
+           (toks (nm-line-toks (sub out pos eol) 0 (fx- eol pos) nil))
+           (nt (len toks))
+           (cur
+             (if (and (fx>= nt 2) (equal (nth (fx- nt 1) toks) sym))
+               (cond
+                 ((and (fx= nt 4) (or (equal (nth 2 toks) "T") (equal (nth 2 toks) "t")))
+                  (let ((sz (nm-parse-hex (nth 1 toks) 0 (len (nth 1 toks)) 0)))
+                    (cond ((fx< sz 0) "other") ((fx<= sz 5) "tiny") (t "full"))))
+                 ((equal (nth (fx- nt 2) toks) "U") "undef")
+                 (t "other"))
+               "absent"))
+           (best1 (if (equal cur "absent") best (nm-merge-state best cur))))
+      (if (equal best1 "full") "full" (nm-parse-sym-loop out sym (fx+ eol0 1) n best1)))))
+
+;; Classify ELF symbol `sym` from `nm -S` text `out`: `"absent"`, `"undef"`, `"tiny"` (`<= 5 B` text), `"full"` (`> 5 B` text), or `"other"`.
+(def- nm-parse-sym-out ((out str) (sym str) (pos i64) (n i64)) -> str
+  (nm-parse-sym-loop out sym pos n "absent"))
+
+;; Return `"absent"`, `"undef"`, `"tiny"` (`<= 5 B` defined text stub), `"full"` (defined text with parsed size > 5), `"other"`, or `"err"`.
+(def- nm-sym-state ((obj str) (sym str)) -> str (!fs-ro !exec)
+  (let* ((nm (or (sh/which "nm") "/usr/bin/nm"))
+         (r (sh/exec-cmd (list nm "-S" obj) "")))
+    (if (not (fx= (at r 0) 0)) "err" (nm-parse-sym-out (at r 1) sym 0 (len (at r 1))))))
+
+;; Return t iff `nm -S` succeeded and `sym` is absent or a `<= 5 B` defined text stub (fails closed on `U` or `nm` error).
+(def- nm-sym-shaken-p ((obj str) (sym str)) -> bool (!fs-ro !exec)
+  (let ((st (nm-sym-state obj sym))) (or (equal st "absent") (equal st "tiny"))))
+
+;; Return t iff `nm -S` succeeded and `sym` is a defined text symbol (`T`/`t`) with parsed numeric size `> 5` (never matches `U`).
+(def- nm-sym-full-p ((obj str) (sym str)) -> bool (!fs-ro !exec)
+  (equal (nm-sym-state obj sym) "full"))
+
+;; Verify closed-world arena/float AIR unit checks and `nm-parse-sym-out` edge cases (U, huge hex, duplicates, CRLF).
+(def- test-f64-box-air-guards ((fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((nm-sample (cat "                 U rt_alloc\n"
+                         "0000000000000010 0000000000000005 t rt_stub\n"
+                         "0000000000000020 0000000000000048 T rt_real\n"
+                         "0000000000000030 2000000000000005 T rt_huge\n"
+                         "0000000000000038 200000000000000z T rt_badhex\n"
+                         "0000000000000040 0000000000000005 t rt_dup\n"
+                         "0000000000000050 0000000000000020 T rt_dup\n"
+                         "0000000000000060 0000000000000005 t rt_dup_u\n"
+                         "                 U rt_dup_u\n"
+                         "0000000000000070 0000000000000005 t rt_crlf_t\r\n"
+                         "0000000000000080 0000000000000020 T rt_crlf_f\r\n"))
+         (f0 (chk (and (equal (nm-parse-sym-out nm-sample "rt_alloc" 0 (len nm-sample)) "undef")
+                       (equal (nm-parse-sym-out nm-sample "rt_stub" 0 (len nm-sample)) "tiny")
+                       (equal (nm-parse-sym-out nm-sample "rt_real" 0 (len nm-sample)) "full")
+                       (equal (nm-parse-sym-out nm-sample "rt_huge" 0 (len nm-sample)) "full")
+                       (equal (nm-parse-sym-out nm-sample "rt_badhex" 0 (len nm-sample)) "other")
+                       (equal (nm-parse-sym-out nm-sample "rt_dup" 0 (len nm-sample)) "full")
+                       (equal (nm-parse-sym-out nm-sample "rt_dup_u" 0 (len nm-sample)) "undef")
+                       (equal (nm-parse-sym-out nm-sample "rt_crlf_t" 0 (len nm-sample)) "tiny")
+                       (equal (nm-parse-sym-out nm-sample "rt_crlf_f" 0 (len nm-sample)) "full")
+                       (equal (nm-parse-sym-out nm-sample "rt_none" 0 (len nm-sample)) "absent"))
+               "nm-parse-sym-out handles U refs, 64-bit hex clamp (2000000000000005), duplicate tiny+full/undef, and CRLF" nm-sample fail))
+         (st (if (sh/file-p "build/alien-compiler-selftest") "build/alien-compiler-selftest" nil)))
+    (if (null st)
+      (progn (print "  [SKIP] in-process AIR dead-f64-box & arena unit checks: build/alien-compiler-selftest not found") f0)
+      (let ((r (sh/exec-cmd (list st "--call" "xa-air-lrt-verify-st" "--args" "(nil)") "")))
+        (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "nil"))
+          "in-process AIR unit suite (arena/h.case/b2-SSA/batched-ubp/dead-f64-box guards & positive controls)"
+          (cat "out=" (at r 1) " err=" (at r 2)) f0)))))
+
+;; Soundness suite: quoted lists/symbols in `c-ptr` `--lib` (retains init/freeze), runtime HOF nested `with-arena`
+;; (retains `rt_w1s_arena_exit_nest`), outer-heap `f64` `eq` identity, entry block-0 f64 back-edge, and AIR box guards.
+(def- test-leaf-arena-soundness ((alien str) cc (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-q (cat wd "/quote_cptr.aln")) (s-hof (cat wd "/hof_arena.aln")) (s-eq (cat wd "/eq_arena.aln")) (s-el (cat wd "/ent_loop_b0.aln"))
+         (_w1 (write-file s-q
+                (cat "(def leaf-q ((p int) (k i64)) -> i64 !ffi (let ((q '(10 20 30))) (if (ffi-ptr-null? p) -1 (fx+ k (car (cdr q))))))\n"
+                     "(def leaf-qs ((p int) (k i64)) -> i64 !ffi (let ((q '(alpha beta gamma))) (if (ffi-ptr-null? p) -1 (if (eq (car (cdr q)) 'beta) (fx+ k 100) -2))))\n"
+                     "(export-c \"leaf_q\" leaf-q ((p c-ptr) (k i64)) -> i64)\n"
+                     "(export-c \"leaf_qs\" leaf-qs ((p c-ptr) (k i64)) -> i64)\n")))
+         (_w2 (write-file s-hof
+                (cat "(def cb ((acc i64) (k i64) (v i64)) -> i64 (fx+ acc (with-arena (i32-vec-ref (i32-vec-make (fx+ v 1) 3) 0))))\n"
+                     "(def inner-a ((n i64)) -> i64 (with-arena (i32-vec-ref (i32-vec-make (fx+ n 1) 5) 0)))\n"
+                     "(def outer-mf ((n i64)) -> i64 (with-arena (map-fold cb n (map-put (map-put (map) 1 2) 3 4))))\n"
+                     "(def outer-ap ((n i64)) -> i64 (with-arena (apply inner-a (list n))))\n"
+                     "(def outer-try ((n i64)) -> i64 !try (with-arena (at (xa-try (lambda () (inner-a n))) 1)))\n"
+                     "(def loop-mf ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-mf (fx+ i 1) lim (fx+ acc (outer-mf 4)))))\n"
+                     "(def loop-ap ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-ap (fx+ i 1) lim (fx+ acc (outer-ap 2)))))\n"
+                     "(def loop-try ((i i64) (lim i64) (acc i64)) -> i64 !try (if (fx>= i lim) acc (loop-try (fx+ i 1) lim (fx+ acc (outer-try 2)))))\n"
+                     "(export-c \"loop_mf\" loop-mf ((i i64) (lim i64) (acc i64)) -> i64)\n"
+                     "(export-c \"loop_ap\" loop-ap ((i i64) (lim i64) (acc i64)) -> i64)\n"
+                     "(export-c \"loop_try\" loop-try ((i i64) (lim i64) (acc i64)) -> i64)\n")))
+         (_w3 (write-file s-eq
+                (cat "(def same ((x f64)) -> i64\n"
+                     "  (let* ((b (f64+ x 1.0))\n"
+                     "         (c (with-arena (let ((v (f64-vec-make 2 b))) (if (f64< (f64-vec-ref v 0) -100.0) 0.0 b)))))\n"
+                     "    (if (eq b c) 1 0)))\n"
+                     "(export-c \"same\" same ((x f64)) -> i64)\n")))
+         (_w4 (write-file s-el
+                (cat "(def ent-loop ((x any) (n i64))\n"
+                     "  (let ((r (with-arena (let ((v (i32-vec-make 2 7))) (if (fx= (i32-vec-ref v 0) 99) 0.0 x)))))\n"
+                     "    (if (fx> n 0) (ent-loop 1.5 (fx- n 1)) r)))\n"
+                     "(export-c \"ent_loop\" ent-loop ((x i64) (n i64)) -> f64)\n")))
+         (oq (cat wd "/quote_cptr.o")) (oh (cat wd "/hof_arena.o"))
+         (oe1 (cat wd "/eq_arena_o1.o")) (oe2 (cat wd "/eq_arena_o2.o")) (oel (cat wd "/ent_loop_b0.o"))
+         (cq (sh/exec-cmd (list alien "--caps" "ffi" "-O2" "--target" "x86-64-linux" "--lib" "--file" s-q "--out-obj" oq) ""))
+         (ch (sh/exec-cmd (list alien "-O2" "--target" "x86-64-linux" "--lib" "--file" s-hof "--out-obj" oh) ""))
+         (ce1 (sh/exec-cmd (list alien "-O1" "--target" "x86-64-linux" "--lib" "--file" s-eq "--out-obj" oe1) ""))
+         (ce2 (sh/exec-cmd (list alien "-O2" "--target" "x86-64-linux" "--lib" "--file" s-eq "--out-obj" oe2) ""))
+         (cel (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" s-el "--out-obj" oel) ""))
+         (f1 (->> fail
+               (chk (fx= (at cq 0) 0) "c-ptr --lib with quoted data compiles cleanly" (at cq 2))
+               (chk (and (fx= (at ch 0) 0) (nm-sym-full-p oh "rt_w1s_arena_exit_nest"))
+                 "HOF (map-fold/apply/xa-try) nested with-arena retains full rt_w1s_arena_exit_nest" (at ch 2))
+               (chk (and (fx= (at ce1 0) 0) (fx= (at ce2 0) 0)) "outer-heap f64 eq identity arena compiles at -O1/-O2" (cat (at ce1 2) (at ce2 2)))
+               (chk (fx= (at cel 0) 0) "entry block-0 param with f64 self-tailcall back-edge compiles cleanly" (at cel 2))
+               (test-f64-box-air-guards))))
+    (if (not (stringp cc)) f1
+      (let* ((hq (cat wd "/quote_cptr.c")) (eqx (cat wd "/quote_cptr_exe"))
+             (hh (cat wd "/hof_arena.c")) (ehx (cat wd "/hof_arena_exe"))
+             (he (cat wd "/eq_arena.c")) (ee1 (cat wd "/eq_arena_o1_exe")) (ee2 (cat wd "/eq_arena_o2_exe"))
+             (hel (cat wd "/ent_loop_b0.c")) (exel (cat wd "/ent_loop_b0_exe"))
+             (_wh1 (write-file hq "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern int64_t leaf_q(void*,int64_t); extern int64_t leaf_qs(void*,int64_t);\nint main(void){int b[2]={1,2}; return (alien_lib_init()==0 && leaf_q(b,7)==27 && leaf_qs(b,7)==107)?0:1;}\n"))
+             (_wh2 (write-file hh "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern int64_t loop_mf(int64_t,int64_t,int64_t); extern int64_t loop_ap(int64_t,int64_t,int64_t); extern int64_t loop_try(int64_t,int64_t,int64_t);\nint main(void){return (alien_lib_init()==0 && loop_mf(0,200,0)==2000 && loop_ap(0,200,0)==1000 && loop_try(0,200,0)==1000)?0:1;}\n"))
+             (_wh3 (write-file he "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern int64_t same(double);\nint main(void){return (alien_lib_init()==0 && same(2.5)==1)?0:1;}\n"))
+             (_wh4 (write-file hel "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern double ent_loop(int64_t,int64_t);\nint main(void){return (alien_lib_init()==0 && ent_loop(1,2)==1.5)?0:1;}\n"))
+             (lq (sh/exec-cmd (list cc "-O2" "-pthread" hq oq "-o" eqx) ""))
+             (rq (if (fx= (at lq 0) 0) (sh/exec-cmd (list eqx) "") (vec 1 "" (at lq 2))))
+             (lh (sh/exec-cmd (list cc "-O2" "-pthread" hh oh "-o" ehx) ""))
+             (rh (if (fx= (at lh 0) 0) (sh/exec-cmd (list ehx) "") (vec 1 "" (at lh 2))))
+             (le1 (sh/exec-cmd (list cc "-O2" "-pthread" he oe1 "-o" ee1) ""))
+             (re1 (if (fx= (at le1 0) 0) (sh/exec-cmd (list ee1) "") (vec 1 "" (at le1 2))))
+             (le2 (sh/exec-cmd (list cc "-O2" "-pthread" he oe2 "-o" ee2) ""))
+             (re2 (if (fx= (at le2 0) 0) (sh/exec-cmd (list ee2) "") (vec 1 "" (at le2 2))))
+             (lel (sh/exec-cmd (list cc "-O2" "-pthread" hel oel "-o" exel) ""))
+             (rel (if (fx= (at lel 0) 0) (sh/exec-cmd (list exel) "") (vec 1 "" (at lel 2)))))
+        (->> f1
+          (chk (and (fx= (at lq 0) 0) (fx= (at rq 0) 0)) "x86-64 live: quoted list & symbols in c-ptr --lib return 27/107 without SIGSEGV" (cat (at lq 2) (at rq 2)))
+          (chk (and (fx= (at lh 0) 0) (fx= (at rh 0) 0)) "x86-64 live: HOF-nested with-arena (map-fold/apply/xa-try x200) passes" (cat (at lh 2) (at rh 2)))
+          (chk (and (fx= (at le1 0) 0) (fx= (at re1 0) 0) (fx= (at le2 0) 0) (fx= (at re2 0) 0))
+            "x86-64 live: outer-heap f64 (eq b c) identity preserved through with-arena at -O1/-O2" (cat (at le1 2) (at re1 2) (at le2 2) (at re2 2)))
+          (chk (and (fx= (at lel 0) 0) (fx= (at rel 0) 0))
+            "x86-64 live: entry block-0 param with f64 back-edge returns 1.5 cleanly on fixnum entry arg" (cat (at lel 2) (at rel 2))))))))
+
+;; Verify float-literal-only programs (static `.data` f64 boxes) preserve `flt-p` across x86-64/AArch64 `--lib`, `--out-obj`, and ELF.
+(def- test-static-f64-lit-flt-p ((alien str) cc (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-lib (cat wd "/flt_lit_lib.aln")) (s-sa (cat wd "/flt_lit_sa.aln"))
+         (_w1 (write-file s-lib
+                (cat "(def pick ((x i64)) (if (= x 0) 42.9 (if (= x 5) 1.5 \"s\")))\n"
+                     "(def test-str ((x i64)) -> i64 (len (str 1.5)))\n"
+                     "(def test-int ((x i64)) -> i64 (int (pick x)))\n"
+                     "(def test-add ((x i64)) -> i64 (if (equal (+ (pick x) 2.25) 3.75) 1 0))\n"
+                     "(export-c \"test_str\" test-str ((x i64)) -> i64)\n"
+                     "(export-c \"test_int\" test-int ((x i64)) -> i64)\n"
+                     "(export-c \"test_add\" test-add ((x i64)) -> i64)\n")))
+         (_w2 (write-file s-sa
+                (cat "(def pick ((x i64)) (if (= x 0) 42.9 (if (= x 5) 1.5 \"s\")))\n"
+                     "(def xa-cli-main () -> i64 !io\n"
+                     "  (progn (print 1.5) (print (str (pick 0))) (print (int (pick 0))) (print (equal (+ (pick 5) 2.25) 3.75)) 0))\n")))
+         (oxl (cat wd "/flt_lit_lib_x64.o")) (oxs (cat wd "/flt_lit_sa_x64.o"))
+         (oal (cat wd "/flt_lit_lib_a64.o")) (eas (cat wd "/flt_lit_sa_a64"))
+         (cxl (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" s-lib "--out-obj" oxl) ""))
+         (cxs (sh/exec-cmd (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" s-sa "--out-obj" oxs) ""))
+         (cal (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--verify-ir" "--file" s-lib "--out-obj" oal) ""))
+         (cas (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" s-sa "--out-elf" eas) ""))
+         (f1 (->> fail
+               (chk (fx= (at cxl 0) 0) "static f64 box: x86-64 --lib compiles cleanly" (at cxl 2))
+               (chk (fx= (at cxs 0) 0) "static f64 box: x86-64 standalone --out-obj compiles cleanly" (at cxs 2))
+               (chk (fx= (at cal 0) 0) "static f64 box: aarch64 --lib compiles cleanly" (at cal 2))
+               (chk (fx= (at cas 0) 0) "static f64 box: aarch64 standalone ELF compiles cleanly" (at cas 2))))
+         (f2 (if (stringp cc)
+               (let* ((hl (cat wd "/flt_lit_lib.c")) (exl (cat wd "/flt_lit_lib_x64")) (exs (cat wd "/flt_lit_sa_x64"))
+                      (_wh (write-file hl
+                             (cat "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern void alien_lib_shutdown(void);\n"
+                                  "extern int64_t test_str(int64_t), test_int(int64_t), test_add(int64_t);\n"
+                                  "int main(void){ if(alien_lib_init()!=0) return 1;\n"
+                                  "  int ok = (test_str(0)==3 && test_int(0)==42 && test_add(5)==1);\n"
+                                  "  alien_lib_shutdown(); return ok?0:2; }\n")))
+                      (ll (sh/exec-cmd (list cc "-O2" "-pthread" hl oxl "-o" exl) ""))
+                      (rl (if (fx= (at ll 0) 0) (sh/exec-cmd (list exl) "") (vec 1 "" (at ll 2))))
+                      (ls (sh/exec-cmd (list cc "-O2" "-pthread" oxs "-o" exs) ""))
+                      (rs (if (fx= (at ls 0) 0) (sh/exec-cmd (list exs) "") (vec 1 "" (at ls 2)))))
+                 (->> f1
+                   (chk (and (fx= (at ll 0) 0) (fx= (at rl 0) 0))
+                     "x86-64 --lib static f64 literals: (len (str 1.5))=3, (int (pick 0))=42, (+ (pick 5) 2.25)=3.75"
+                     (cat (at ll 2) (at rl 2)))
+                   (chk (and (fx= (at ls 0) 0) (fx= (at rs 0) 0) (equal (at rs 1) "1.5\n42.9\n42\nt\n"))
+                     "x86-64 standalone --out-obj static f64 literals print 1.5 / 42.9 / 42 / t"
+                     (cat (at ls 2) "out=" (at rs 1) (at rs 2)))))
+               (progn (print "  [SKIP] x86-64 static f64 live exec: cc not found") f1)))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64))
+         (f3 (if (stringp qa)
+               (let ((ra (sh/exec-cmd (list "timeout" "60" qa eas) "")))
+                 (chk (and (fx= (at ra 0) 0) (equal (at ra 1) "1.5\n42.9\n42\nt\n"))
+                   "aarch64 standalone ELF static f64 literals print 1.5 / 42.9 / 42 / t under qemu-aarch64"
+                   (cat "rc=" (str (at ra 0)) " out=" (at ra 1) (at ra 2)) f2))
+               (progn (print "  [SKIP] aarch64 standalone ELF static f64 live exec: qemu-aarch64 not found") f2))))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((ha (cat wd "/flt_lit_a64.c")) (hoa (cat wd "/flt_lit_a64_h.o")) (exa (cat wd "/flt_lit_a64_exe"))
+             (_wa (write-file ha
+                    (cat "typedef unsigned int u32; typedef long i64; typedef unsigned long u64; typedef unsigned long size_t;\n"
+                         "static void *ts[8];\n"
+                         "int pthread_key_create(u32 *k, void(*d)(void*)){(void)d;*k=0;ts[0]=0;return 0;}\n"
+                         "int pthread_key_delete(u32 k){ts[k&7]=0;return 0;}\n"
+                         "int pthread_setspecific(u32 k, const void *v){ts[k&7]=(void*)v;return 0;}\n"
+                         "void *pthread_getspecific(u32 k){return ts[k&7];}\n"
+                         "u64 pthread_self(void){return 1;}\n"
+                         "int pthread_getattr_np(u64 t, void *a){(void)t;(void)a;return 0;}\n"
+                         "int pthread_attr_getstack(const void *a, void **b, size_t *s){(void)a;u64 sp;__asm__ volatile(\"mov %0,sp\":\"=r\"(sp));*b=(void*)((sp-(1UL<<20))&~4095UL);*s=1UL<<20;return 0;}\n"
+                         "int pthread_attr_destroy(void *a){(void)a;return 0;}\n"
+                         "extern int alien_lib_init(void); extern void alien_lib_shutdown(void);\n"
+                         "extern i64 test_str(i64), test_int(i64), test_add(i64);\n"
+                         "static void sx(int c){register long x0 __asm__(\"x0\")=c,x8 __asm__(\"x8\")=94;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+                         "void _start(void){ if(alien_lib_init()!=0) sx(10); if(test_str(0)!=3) sx(11); if(test_int(0)!=42) sx(12); if(test_add(5)!=1) sx(13); alien_lib_shutdown(); sx(0); }\n")))
+             (ca1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-c" ha "-o" hoa) ""))
+             (la1 (if (fx= (at ca1 0) 0) (sh/exec-cmd (list lld "-static" "-e" "_start" hoa oal "-o" exa) "") (vec 1 "" (at ca1 2))))
+             (ra1 (if (fx= (at la1 0) 0) (sh/exec-cmd (list "timeout" "60" qa exa) "") (vec 1 "" (at la1 2)))))
+        (chk (and (fx= (at la1 0) 0) (fx= (at ra1 0) 0))
+          "aarch64 --lib static f64 literals: (len (str 1.5))=3, (int (pick 0))=42, (+ (pick 5) 2.25)=3.75 under qemu-aarch64"
+          (cat (at ca1 2) (at la1 2) "rc=" (str (at ra1 0)) " " (at ra1 2)) f3))
+      (progn (print "  [SKIP] aarch64 --lib static f64 live exec: clang, ld.lld, or qemu-aarch64 not found") f3))))
+
+;; Return t iff ELF symbol `sym` in `b` exists and is 16-byte aligned (`(fxand addr 15) == 0`).
+(def- elf-sym-aligned16-p ((b str) (sym str)) -> bool
+  (let ((v (elf-sym-val b sym))) (and (fx>= v 0) (fx= (fxand v 15) 0))))
+
+;; Verify Android x86-64/AArch64 zero-GC `c-ptr` + `f64` fast-leaf (`xa_lf_fast_*`) symbol presence & 16B alignment with 0 GC.
+(def- check-cptr-fast-f64-android ((alien str) (src str) (wd str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((oxa (cat wd "/cptr_leaf_x64_and.o")) (oaa (cat wd "/cptr_leaf_a64_and.o"))
+         (cxa (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "x86-64-linux-android" "--lib" "--file" src "--out-obj" oxa) ""))
+         (caa (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "aarch64-linux-android" "--lib" "--file" src "--out-obj" oaa) ""))
+         (bxa (if (fx= (at cxa 0) 0) (read-file oxa) "")) (baa (if (fx= (at caa 0) 0) (read-file oaa) "")))
+    (->> fail
+      (chk (and (fx= (at cxa 0) 0) (not (s/contains bxa "rt_gc_run")) (not (s/contains bxa "rt_alloc"))
+                (nm-sym-full-p oxa "xa_lf_fast_leaf_f64_ax") (nm-sym-full-p oxa "xa_lf_fast_r2"))
+        "x86-64-linux-android zero-GC c-ptr+f64 leaf preserves xa_lf_fast_leaf_f64_ax & xa_lf_fast_r2 (0 GC)" (at cxa 2))
+      (chk (and (fx= (at caa 0) 0) (not (s/contains baa "rt_gc_run")) (not (s/contains baa "rt_alloc"))
+                (nm-sym-full-p oaa "xa_lf_fast_leaf_f64_ax") (nm-sym-full-p oaa "xa_lf_fast_r2")
+                (elf-sym-aligned16-p baa "leaf_f64_ax") (elf-sym-aligned16-p baa "r2"))
+        "aarch64-linux-android zero-GC c-ptr+f64 leaf preserves xa_lf_fast_{leaf_f64_ax,r2} & 16B export alignment (0 GC)" (at caa 2)))))
+
+;; Pin `rt_has_bmi2` zero-GC shaking on x86-64 `--lib -O2` (`c-ptr` + variable shift emits `rt_has_bmi2`, 0 GC/alloc, runs live).
+(def- test-cptr-bmi2-vshl-shake ((alien str) cc (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sv (cat wd "/cptr_bmi2_vshl.aln")) (ov (cat wd "/cptr_bmi2_vshl.o"))
+         (_w (write-file sv
+               (cat "(def leaf-vshl ((p int) (k i64)) -> i64 !ffi (if (ffi-ptr-null? p) -1 (fxshl (ffi-read-u8 p 0) (fxand k 7))))\n"
+                    "(export-c \"leaf_vshl\" leaf-vshl ((p c-ptr) (k i64)) -> i64)\n")))
+         (cv (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "x86-64-linux" "--lib" "--file" sv "--out-obj" ov) ""))
+         (bv (if (fx= (at cv 0) 0) (read-file ov) ""))
+         (f1 (chk (and (fx= (at cv 0) 0) (s/contains bv "rt_has_bmi2")
+                       (not (s/contains bv "rt_gc_run")) (not (s/contains bv "rt_alloc")))
+               "x86-64 c-ptr variable-shift leaf retains rt_has_bmi2 with 0 rt_gc_run/rt_alloc" (at cv 2) fail)))
+    (if (not (stringp cc))
+      (progn (print "  [SKIP] x86-64 c-ptr bmi2 variable-shift live exec: cc not found") f1)
+      (let* ((hc (cat wd "/cptr_bmi2_vshl.c")) (ex (cat wd "/cptr_bmi2_vshl_exe"))
+             (_wh (write-file hc
+                    (cat "#include <stdint.h>\nextern int32_t alien_lib_init(void); extern void alien_lib_shutdown(void);\n"
+                         "extern int64_t leaf_vshl(const void *, int64_t);\n"
+                         "int main(void){ if(alien_lib_init()!=0) return 1; uint8_t b[4]={13,0,0,0};\n"
+                         "  if(leaf_vshl(0,3)!=-1) return 2;\n"
+                         "  for(int64_t k=0;k<16;k++) if(leaf_vshl(b,k)!=((int64_t)13<<(k&7))) return 3;\n"
+                         "  alien_lib_shutdown(); return 0; }\n")))
+             (lv (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" hc ov "-o" ex) ""))
+             (rv (if (fx= (at lv 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lv 2)))))
+        (chk (and (fx= (at lv 0) 0) (fx= (at rv 0) 0))
+          "x86-64 live C host verifies zero-GC c-ptr variable-shift (rt_has_bmi2) leaf execution"
+          (cat (at lv 2) (at rv 2)) f1)))))
+
+;; Verify zero-GC `c-ptr` leaf shaking (x86-64 + AArch64), mixed negative control, and closed-world arena shaking.
+(def- test-cptr-leaf-and-arena-shake ((alien str) cc (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s-cp (cat wd "/cptr_leaf.aln")) (s-mx (cat wd "/cptr_mix.aln")) (s-an (cat wd "/arena_nest.aln"))
+         (_w1 (write-file s-cp (cptr-leaf-src))) (_w2 (write-file s-mx (cptr-mixed-src))) (_w3 (write-file s-an (arena-nest-neg-src)))
+         (ox (cat wd "/cptr_leaf_x64.o")) (oa (cat wd "/cptr_leaf_a64.o"))
+         (om (cat wd "/cptr_mix_x64.o")) (on (cat wd "/arena_nest_x64.o"))
+         (owx (cat wd "/w7_lib_x64.o")) (owa (cat wd "/w7_lib_a64.o"))
+         (cx (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "x86-64-linux" "--lib" "--file" s-cp "--out-obj" ox) ""))
+         (ca (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "aarch64-linux" "--lib" "--file" s-cp "--out-obj" oa) ""))
+         (cm (sh/exec-cmd (list alien "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "x86-64-linux" "--lib" "--file" s-mx "--out-obj" om) ""))
+         (cn (sh/exec-cmd (list alien "--strict-types" "-O2" "--verify-ir" "--target" "x86-64-linux" "--lib" "--file" s-an "--out-obj" on) ""))
+         (cwx (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "x86-64-linux" "--lib" "--file" "tests/ml_mobile/w7_lib_entry.aln" "--out-obj" owx) ""))
+         (cwa (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir" "--target" "aarch64-linux" "--lib" "--file" "tests/ml_mobile/w7_lib_entry.aln" "--out-obj" owa) ""))
+         (bx (if (fx= (at cx 0) 0) (read-file ox) "")) (ba (if (fx= (at ca 0) 0) (read-file oa) ""))
+         (bm (if (fx= (at cm 0) 0) (read-file om) "")) (bwx (if (fx= (at cwx 0) 0) (read-file owx) ""))
+         (bwa (if (fx= (at cwa 0) 0) (read-file owa) ""))
+         (f1 (->> fail
+               (chk (and (fx= (at cx 0) 0) (fx<= (len bx) 47104) (not (s/contains bx "rt_gc_run")) (not (s/contains bx "rt_alloc")) (not (s/contains bx "rt_lib_ext_bytes_register")) (not (s/contains bx "xbx_df64_"))
+                         (nm-sym-full-p ox "xa_lf_fast_leaf_f64_ax") (nm-sym-full-p ox "xa_lf_fast_r2"))
+                 (cat "x86-64 c-ptr+f32/f64 leaf --lib shakes GC/alloc/ext_bytes/df64 and preserves xa_lf_fast_{leaf_f64_ax,r2} (" (str (len bx)) " B <= 47104 B)") (at cx 2))
+               (chk (and (fx= (at ca 0) 0) (fx<= (len ba) 43008) (not (s/contains ba "rt_gc_run")) (not (s/contains ba "rt_alloc")) (not (s/contains ba "rt_lib_ext_bytes_register")) (not (s/contains ba "xbx_df64_"))
+                         (nm-sym-full-p oa "xa_lf_fast_leaf_f64_ax") (nm-sym-full-p oa "xa_lf_fast_r2")
+                         (elf-sym-aligned16-p ba "leaf_f64_ax") (elf-sym-aligned16-p ba "r2"))
+                 (cat "aarch64 c-ptr+f32/f64 leaf --lib shakes GC/alloc/ext_bytes/df64, preserves xa_lf_fast_{leaf_f64_ax,r2} & 16B alignment (" (str (len ba)) " B <= 43008 B)") (at ca 2))
+               (check-cptr-fast-f64-android alien s-cp wd)
+               (test-cptr-bmi2-vshl-shake alien cc wd)
+               (chk (and (fx= (at cm 0) 0) (s/contains bm "rt_gc_run") (s/contains bm "rt_alloc"))
+                 "mixed c-ptr leaf + allocating --lib negative control retains rt_gc_run & rt_alloc" (at cm 2))
+               (chk (and (fx= (at cwx 0) 0) (fx<= (len bwx) 158720) (nm-sym-shaken-p owx "rt_w1s_arena_exit_evac") (nm-sym-shaken-p owx "rt_w1s_arena_exit_nest"))
+                 (cat "x86-64 w7_lib_entry.aln shakes arena_exit_{evac,nest} (" (str (len bwx)) " B <= 158720 B)") (at cwx 2))
+               (chk (and (fx= (at cwa 0) 0) (fx<= (len bwa) 134144) (nm-sym-shaken-p owa "rt_w1s_arena_exit_evac") (nm-sym-shaken-p owa "rt_w1s_arena_exit_nest"))
+                 (cat "aarch64 w7_lib_entry.aln shakes arena_exit_{evac,nest} (" (str (len bwa)) " B <= 134144 B)") (at cwa 2))
+               (chk (and (fx= (at cn 0) 0) (nm-sym-full-p on "rt_w1s_arena_exit_evac") (nm-sym-full-p on "rt_w1s_arena_exit_nest"))
+                 "nested with-arena negative control retains full rt_w1s_arena_exit_{evac,nest}" (at cn 2))))
+         (f2 (if (stringp cc)
+               (let* ((hc (cat wd "/cptr_host.c")) (ex (cat wd "/cptr_host_x64"))
+                      (_wh (write-file hc (cptr-leaf-host-c)))
+                      (lc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" hc ox "-o" ex) ""))
+                      (rc (if (fx= (at lc 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lc 2))))
+                      (hm (cat wd "/mix_host.c")) (exm (cat wd "/mix_host_x64"))
+                      (_wm (write-file hm "#include <stdint.h>\nextern int64_t leaf_read(const void*,int64_t), alloc_sum(int64_t);\nint main(void){uint8_t b[4]={9,8,7,6}; return (leaf_read(b,2)==7 && leaf_read(0,0)==-1 && alloc_sum(4)==6)?0:1;}\n"))
+                      (lm (sh/exec-cmd (list cc "-O2" "-pthread" hm om "-o" exm) ""))
+                      (rm (if (fx= (at lm 0) 0) (sh/exec-cmd (list exm) "") (vec 1 "" (at lm 2))))
+                      (hn (cat wd "/nest_host.c")) (exn (cat wd "/nest_host_x64"))
+                      (_wn (write-file hn "#include <stdint.h>\nextern int64_t nest_sum(int64_t);\nint main(void){return nest_sum(4)==5?0:1;}\n"))
+                      (ln (sh/exec-cmd (list cc "-O2" "-pthread" hn on "-o" exn) ""))
+                      (rn (if (fx= (at ln 0) 0) (sh/exec-cmd (list exn) "") (vec 1 "" (at ln 2)))))
+                 (->> f1
+                   (chk (and (fx= (at lc 0) 0) (fx= (at rc 0) 0) (s/contains (at rc 1) "CPTR_LEAF_LIVE_OK"))
+                     "x86-64 live C host verifies zero-GC c-ptr leaf (Q8_0 dot, NULL, hi-bit >= 2^60 BigInt ptr, f32/f64, i64 ovf, ext-bytes stubs)"
+                     (cat (at lc 2) (at rc 1) (at rc 2)))
+                   (chk (and (fx= (at lm 0) 0) (fx= (at rm 0) 0))
+                     "x86-64 live C host verifies mixed c-ptr leaf + allocating module" (cat (at lm 2) (at rm 2)))
+                   (chk (and (fx= (at ln 0) 0) (fx= (at rn 0) 0))
+                     "x86-64 live C host verifies nested with-arena negative control" (cat (at ln 2) (at rn 2)))))
+               (progn (print "  [SKIP] x86-64 c-ptr leaf live exec: cc not found") f1)))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((ha (cat wd "/cptr_a64.c")) (hoa (cat wd "/cptr_a64_h.o")) (exa (cat wd "/cptr_a64_exe"))
+             (_wa (write-file ha (cptr-leaf-a64-c)))
+             (ca1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-c" ha "-o" hoa) ""))
+             (la1 (if (fx= (at ca1 0) 0) (sh/exec-cmd (list lld "-static" "-e" "_start" hoa oa "-o" exa) "") (vec 1 "" (at ca1 2))))
+             (ra1 (if (fx= (at la1 0) 0) (sh/exec-cmd (list "timeout" "60" qa exa) "") (vec 1 "" (at la1 2)))))
+        (chk (and (fx= (at la1 0) 0) (fx= (at ra1 0) 0))
+          "aarch64-linux live qemu-aarch64 verifies zero-GC c-ptr leaf (Q8_0 dot, NULL, hi-bit >= 2^60 BigInt ptr, f32/f64, i64 ovf)"
+          (cat (at ca1 2) (at la1 2) (at ra1 2)) f2))
+      (progn (print "  [SKIP] aarch64-linux c-ptr leaf live exec: clang, ld.lld, or qemu-aarch64 not found") f2))))
+
 ;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1517,7 +1998,10 @@
                (test-mixed-raw-u64-leaf alien cc wd)
                (test-r11i-pure-leaf alien cc wd src)
                (test-leaf-range-soundness alien cc wd)
-               (test-fused-nonint-traps alien cc wd)))
+               (test-fused-nonint-traps alien cc wd)
+               (test-cptr-leaf-and-arena-shake alien cc wd)
+               (test-leaf-arena-soundness alien cc wd)
+               (test-static-f64-lit-flt-p alien cc wd)))
          (_rm (sh/rm-rf wd)))
     (if (fx= f3 0)
       (progn (print "=== lib_leaf_gc_shake_test: ALL PASSED ===") 0)

@@ -2536,7 +2536,7 @@
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (lmod1 (xa-be-wasm-prep-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps shake-p))
+         (lmod1 (xa-lrt-prep-wasm-f64-mod (xa-be-wasm-prep-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps shake-p) exps data-map))
          (wl-pr (xa-be-wasm-prep-leaf-mod lmod1 exps td))
          (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod (car wl-pr) data-map) cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))

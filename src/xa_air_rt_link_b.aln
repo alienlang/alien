@@ -305,7 +305,8 @@
                  a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
          (a3c2 (if arena-p a3c1 (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1)))
          (a3d (if try-p a3c2 (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c2)))
-         (ubits (xa-air-rt-diet-scan-bits u-both 0))
+         (ubits0 (xa-air-rt-diet-scan-bits u-both 0))
+         (ubits (if (and (fx= (fxand ubits0 1) 0) (xa-cmod-has-static-f64-p cmod)) (fxor ubits0 1) ubits0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                          (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
          (no-qs (and (not (null cmod))
@@ -446,7 +447,8 @@
                 (cons '("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
                   (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a2c0))))
          (bits0 (xa-air-rt-diet-scan-bits extra-roots (xa-air-rt-diet-scan-bits u-refs 0)))
-         (bits (if ffi-flt-p (fxor bits0 1) bits0))
+         (flt-p (or ffi-flt-p (not (fx= (fxand bits0 1) 0)) (xa-cmod-has-static-f64-p cmod)))
+         (bits (if flt-p (fxor bits0 1) bits0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                          (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
          (no-sym-p (and (not par-p) (not try-p) (not all-val-p) (not (null cmod))
@@ -473,7 +475,7 @@
                        (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c)))))
                 (t a2c)))
          (no-alloc-p (and no-consts (not par-p) (not try-p) (not clo-p) (not arena-p)
-                          (not all-val-p) (not ffi-flt-p) (fx= (fxand bits0 16383) 0)
+                          (not all-val-p) (not flt-p) (fx= (fxand bits0 16383) 0)
                           (xa-air-rt-cli-min-u-refs-ok-p u-refs)))
          (no-frz-p (and (not par-p) no-consts (or (not lib-p) (and no-sym-p (null (xa-cmod-xcmtops cmod))))))
          (a2e (cond
@@ -516,7 +518,7 @@
   (xa-air-rt-compact-obj-alts-ext-btbl u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod t))
 
 ;; True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
-(def- xa-air-rt-ref-uses-clo-p (nm)
+(def xa-air-rt-ref-uses-clo-p (nm)
   (and (stringp nm)
        (or (equal nm "rt_call_clo") (equal nm "rt_call_clo_vec")
            (equal nm "rt_b_apply") (equal nm "rt_b_funcall") (equal nm "rt_b_xa_try")

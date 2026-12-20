@@ -830,24 +830,27 @@
     m
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-be-wasm-caps-fns (cdr fns) dm (xa-be-wasm-caps-blks blks 0 (xa-air-v-nblks blks) dm m)))))
-;; Update capability flags from export-c parameter types (which allocate strings/f64/BigInts on entry).
-(def- xa-be-wasm-caps-exp-params (ps m)
+;; Update capability flags from export-c parameter types (unboxed `f64` AIR params skip heap boxing).
+(def- xa-be-wasm-caps-exp-params (ps fps m)
   (if (null ps)
     m
     (let* ((ty (str (cdr (car ps))))
+           (uf (and (pairp fps) (equal (str (xa-air-v-param-type (car fps))) "f64")))
            (m1 (cond
-                 ((or (equal ty "f64") (equal ty "f32")) (put (put m "has-f64" t) "uses-heap" t))
+                 ((or (equal ty "f64") (equal ty "f32")) (if uf m (put (put m "has-f64" t) "uses-heap" t)))
                  ((or (equal ty "i64") (equal ty "u64") (equal ty "int")) (put (put m "has-big" t) "uses-heap" t))
                  ((or (equal ty "c-str") (equal ty "c-bytes")) (put m "uses-heap" t))
                  ((or (equal ty "c-mut-bytes") (equal ty "c-bytes-view"))
                   (put (put (put m "uses-heap" t) "uses-ffi-cleanup" t) "has-mut-bytes" t))
                  (t m))))
-      (xa-be-wasm-caps-exp-params (cdr ps) m1))))
+      (xa-be-wasm-caps-exp-params (cdr ps) (if (pairp fps) (cdr fps) nil) m1))))
 ;; Update capability flags across all export-c descriptors `exps`.
-(def- xa-be-wasm-caps-exps (exps m)
+(def- xa-be-wasm-caps-exps (exps fmap m)
   (if (null exps)
     m
-    (xa-be-wasm-caps-exps (cdr exps) (xa-be-wasm-caps-exp-params (xa-ffi-exp-params (car exps)) m))))
+    (let* ((d (car exps)) (fn (get fmap (string-downcase (str (xa-ffi-exp-alien-fn d))))))
+      (xa-be-wasm-caps-exps (cdr exps) fmap
+        (xa-be-wasm-caps-exp-params (xa-ffi-exp-params d) (if (null fn) nil (xa-air-fn-params fn)) m)))))
 ;; Update capability flags from all referenced builtin-closure target names `flbls`.
 (def- xa-be-wasm-caps-flbls (flbls m)
   (if (null flbls) m (xa-be-wasm-caps-flbls (cdr flbls) (xa-be-wasm-caps-rt-name (car flbls) m))))
@@ -863,11 +866,15 @@
       (xa-be-wasm-caps-exts (cdr exts) m1))))
 ;; Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
 (def xa-be-wasm-analyze-caps (lmod dm exps exts bclo-flbls)
-  (let* ((m0 (if (pairp exts) (xa-be-wasm-caps-exts exts (map)) (map)))
-         (m1 (xa-be-wasm-caps-exps exps m0))
+  (let* ((fns (xa-air-mod-funcs lmod))
+         (m0 (if (pairp exts) (xa-be-wasm-caps-exts exts (map)) (map)))
+         (m1 (if (pairp exps) (xa-be-wasm-caps-exps exps (xa-be-wasm-fn-map fns (map)) m0) m0))
          (m2 (xa-be-wasm-caps-flbls bclo-flbls m1))
-         (m3 (xa-be-wasm-caps-fns (xa-air-mod-funcs lmod) dm m2)))
-    (if (get m3 "uses-syms") (put m3 "uses-heap" t) m3)))
+         (m3 (xa-be-wasm-caps-fns fns dm m2))
+         (af (if (get m3 "uses-arena") (xa-lrt-arena-flags-mod lmod (null exts)) (cons nil nil)))
+         (m4 (if (car af) (put m3 "arena-no-evac" t) m3))
+         (m5 (if (cdr af) (put m4 "arena-no-nest" t) m4)))
+    (if (get m5 "uses-syms") (put m5 "uses-heap" t) m5)))
 ;; Scan compiled record bodies for referenced `xsym_*`, `xbig_*`, and `xq_*` data labels into set `m`.
 (def- xa-be-wasm-rec-data-lbls (rev m)
   (if (null rev)
@@ -1667,12 +1674,16 @@
       (xa-be-wasm-gen-export-leaf csym pvts rvt ps wle ret mc)
       (let* ((rloc (xa-list-len pvts)) (tb (fx+ rloc 1)) (o2-p (xa-be-wasm-o mc "o2"))
              (fxm (get mc "fixret")) (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
-             (rs (str ret)) (need2 (and o2-p (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr"))))
+             (rs (str ret)) (irvt (xa-be-wasm-info-rvt info))
+             (rf64 (and (equal irvt 124) (or (equal rs "f64") (equal rs "f32"))))
+             (need2 (and o2-p (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr"))))
              (need1 (and (not fixret-p) (or (equal rs "i64") (equal rs "int"))))
              (locs (cond (need2 (list 126 126)) (need1 (list 126)) (t nil)))
              (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps 0 mc nil)))
-             (call (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 call0)
-                     (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info call0))))
+             (call (cond
+                     ((null irvt) (xa-obj-wasm-i64-const 7 call0))
+                     (rf64 (if (equal rs "f32") (cons 182 (xa-be-wasm-call-legacy info call0)) (xa-be-wasm-call-legacy info call0)))
+                     (t (xa-be-wasm-conv irvt 126 (xa-be-wasm-call-legacy info call0)))))
              (wo (get mc "wo")) (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
              (a1 (if (and (not fixed1-p) (xa-be-wasm-has-pages-p mc))
                    (xa-be-wasm-asm nil
@@ -1686,8 +1697,8 @@
                                (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114)
                                (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end) (i32 1) (gset (xa-be-wasm-g-act)))))
                      (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))))
-             (a2 (xa-be-wasm-asm a1 (xa-be-wasm-acc-append call)
-                   (xa-be-wasm-mcu-ffi-out-fast ret rloc tb fixret-p o2-p mc) (xa-be-wasm-leave))))
+             (a1b (xa-be-wasm-acc-append call a1))
+             (a2 (xa-be-wasm-leave (if rf64 a1b (xa-be-wasm-mcu-ffi-out-fast ret rloc tb fixret-p o2-p mc a1b)))))
         (list csym pvts (if (null rvt) nil (list rvt)) locs a2)))))
 
 ;;; ============================================================================

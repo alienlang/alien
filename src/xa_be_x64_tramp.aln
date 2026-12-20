@@ -64,7 +64,7 @@
 
 ;; Emit host gs: restoration sequence (restoring previous TC[70032] via tc in r11 and host old_gs) using
 ;; r10 = outer_c_rsp; skips TC[70032] store and wrgsbase / arch_prctl when old_gs == tc (already installed).
-(def- xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
+(def xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
   (->> acc
     (cons '(2 6 10 112))
     ;; rsi = old_gs; skip restore when old_gs == tc
@@ -93,14 +93,14 @@
     (cons '(21))))
 
 ;; Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
-(def- xa-be-x64-tramp-save-gprs (i n acc)
+(def xa-be-x64-tramp-save-gprs (i n acc)
   (if (fx>= i n)
     acc
     (let ((reg (nth i '(7 6 2 1 8 9))))
       (xa-be-x64-tramp-save-gprs (fx+ i 1) n (xa-cl4 3 4 (fx* i 8) reg acc)))))
 
 ;; Save only the incoming C XMM argument registers (0..nfpr-1) into [rsp + 48..104].
-(def- xa-be-x64-tramp-save-fprs (i n acc)
+(def xa-be-x64-tramp-save-fprs (i n acc)
   (if (fx>= i n) acc (xa-be-x64-tramp-save-fprs (fx+ i 1) n (xa-cl4 96 4 (fx+ 48 (fx* i 8)) i acc))))
 
 ;; Load marshaled Alien val arguments from GC slots [rbp - 16 - idx*8] into Alien SysV GPR arg registers (and gs:[512..] if >6 args).
@@ -118,7 +118,7 @@
 
 ;; Emit return-value unmarshaling directly from `rax` into `[outer_c_rsp + 0]`, inlining register-only fixnum fast
 ;; paths for scalar returns (non-allocating `rt_ffi_val_to_*` slow fallbacks).
-(def- xa-be-x64-tramp-unmarshal-ret (ret-ty outer-off c-sym acc)
+(def xa-be-x64-tramp-unmarshal-ret (ret-ty outer-off c-sym acc)
   (cond
     ((equal ret-ty "void") acc)
     ((or (equal ret-ty "i64") (equal ret-ty "int"))
@@ -754,7 +754,7 @@
   (if (fx> k 15) acc (xa-be-x64-win64-restore-xmms (fx+ k 1) (xa-cl4 81 k 4 (fx+ 32 (fx* (fx- k 6) 16)) acc))))
 
 ;; Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
-(def- xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
+(def xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
   (let* ((fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (r0 (if (or (null on-err) (equal on-err 0)) (cons '(163 0 0) acc) (xa-cl3 4 0 on-err acc))))
     (if fp-ret-p (cons '(168 0 0) r0) r0)))
@@ -1045,7 +1045,7 @@
 ;; Emit SysV FFI v2 TC entry setup with optional outlined shared helper (`out-p`). Both `gs:` and `tc-r15`
 ;; admit the 4-slot fast path strictly when `TC[70040]==TC[70072]==TC[70064]==0` and clear ffi-last-err through
 ;; `xa-be-x64-tramp-clear-err-onto`, keeping `rt_lib_err_active` balanced on every export and callback.
-(def- xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p otel-p acc)
+(def xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p otel-p acc)
   (let ((l-catch-f (cat ".Ltramp_catf_" c-sym))
         (l-catch-r (cat ".Ltramp_catr_" c-sym)))
     (if out-p
@@ -1085,7 +1085,7 @@
           (cons '(71 73904 11)))))))
 
 ;; Emit SysV FFI v2 normal-return TC restoration with optional outlined shared helper (`out-p`).
-(def- xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
+(def xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
   (if out-p
     (->> acc (xa-cl4 14 7 5 base-off) (cons '(9 "__xa_x64_tramp_sysv_exit")))
     (let* ((l-cln-r (cat ".Ltramp_clnr_" c-sym))
@@ -1120,7 +1120,7 @@
         (xa-be-x64-tramp-emit-const "2 11 10 144;71 73904 11")))))
 
 ;; Emit SysV FFI v2 nogc fast and reentrant catch handlers with optional outlined shared helpers (`out-p`).
-(def- xa-be-x64-tramp-sysv-catch-onto-opt (c-sym tc-offs base-off outer-off tc-r15-p out-p otel-p acc)
+(def xa-be-x64-tramp-sysv-catch-onto-opt (c-sym tc-offs base-off outer-off tc-r15-p out-p otel-p acc)
   (let* ((l-catch-f (cat ".Ltramp_catf_" c-sym))
          (l-catch-r (cat ".Ltramp_catr_" c-sym))
          (l-epi-er (cat ".Ltramp_eper_" c-sym)))
@@ -1318,7 +1318,7 @@
   (xa-be-x64-emit-export-c-tramp-sysv-v2-opt c-sym alien-fn params ret-ty tc-r15-p on-err nil))
 
 ;; Count GPR and FP parameters in an export-c parameter list (`c-bytes` consumes 2 GPR slots), returning (cons ng nf).
-(def- xa-be-x64-count-param-tys (params ng nf)
+(def xa-be-x64-count-param-tys (params ng nf)
   (if (null params)
     (cons ng nf)
     (let ((fty (xa-be-x64-param-fty (car params))))

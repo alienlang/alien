@@ -125,22 +125,25 @@
 (def- xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep compact-p)
   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p
     (if compact-p (xa-air-rt-standalone-jit-alts) nil) t))
-;; Prepend worker chunks' `symord`, `bigord`, and `quos` onto accumulators for read-only RT alias selection.
-(def- xa-air-m4b-overlay-chunk-lits (chunks idx n symord bigord quos)
+;; Prepend worker chunks' `symord`, `bigord`, and `quos` onto accumulators and detect static `.data` f64 boxes for RT selection.
+(def- xa-air-m4b-overlay-chunk-lits (chunks idx n symord bigord quos df64)
   (if (fx>= idx n)
-    (list symord bigord quos)
+    (list symord bigord quos df64)
     (let ((pch (at chunks idx)))
       (xa-air-m4b-overlay-chunk-lits chunks (fx+ idx 1) n
         (xa-rev-prepend (nth 6 pch) symord)
         (xa-rev-prepend (nth 8 pch) bigord)
-        (xa-rev-prepend (nth 9 pch) quos)))))
+        (xa-rev-prepend (nth 9 pch) quos)
+        (or df64 (xa-xcmdata-has-static-f64-p (nth 10 pch)))))))
 ;; Overlay worker chunks' literals (`user-res-vec` + `top-cres`) onto `cmod` for read-only RT selection before chunk merge.
 (def- xa-air-m4b-cmod-for-rt-select (cmod chunks top-cres)
   (let* ((s0 (if (null top-cres) (xa-cmod-xcmsymord cmod) (xa-rev-prepend (nth 6 top-cres) (xa-cmod-xcmsymord cmod))))
          (b0 (if (null top-cres) (xa-cmod-xcmbigord cmod) (xa-rev-prepend (nth 8 top-cres) (xa-cmod-xcmbigord cmod))))
          (q0 (if (null top-cres) (xa-cmod-xcmquos cmod) (xa-rev-prepend (nth 9 top-cres) (xa-cmod-xcmquos cmod))))
-         (ov (xa-air-m4b-overlay-chunk-lits chunks 0 (vec-len chunks) s0 b0 q0)))
-    (xa-cmod-upd cmod :symord (nth 0 ov) :bigord (nth 1 ov) :quos (nth 2 ov))))
+         (f0 (or (xa-cmod-has-static-f64-p cmod) (and (not (null top-cres)) (xa-xcmdata-has-static-f64-p (nth 10 top-cres)))))
+         (ov (xa-air-m4b-overlay-chunk-lits chunks 0 (vec-len chunks) s0 b0 q0 f0))
+         (d1 (if (nth 3 ov) (cons '(0 "xbx_df64_0") (xa-cmod-xcmdata cmod)) (xa-cmod-xcmdata cmod))))
+    (xa-cmod-upd cmod :symord (nth 0 ov) :bigord (nth 1 ov) :quos (nth 2 ov) :data d1)))
 ;; `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
 ;; `cmod-sel` supplies the complete literal/quote view for RT selection while `cmod0b` receives emitted RT literals.
 (def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b cmod-sel uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
@@ -301,14 +304,36 @@
                 (xa-air-m4b-collect-udata-lbls udata
                   (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))))
     (xa-air-m4b-rt-data-shaken-tbl bclo-refs jit-syms live bclo-tbl)))
+;; True when any instruction in `fns` produces a boxed `"val"` from `(h.const/l.const (imm-f ...))`.
+(def- xa-air-m4b-fns-boxed-immf-p (fns (b i64) (i i64))
+  (if (null fns)
+    nil
+    (let* ((blks (xa-air-fn-blocks (car fns))) (nb (vec-len blks)))
+      (if (fx>= b nb)
+        (xa-air-m4b-fns-boxed-immf-p (cdr fns) 0 0)
+        (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
+          (if (fx>= i ni)
+            (xa-air-m4b-fns-boxed-immf-p fns (fx+ b 1) 0)
+            (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+              (if (and (or (equal op "h.const") (equal op "l.const"))
+                       (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-f)
+                       (or (equal op "h.const") (and (pairp ds) (equal (str (nth 1 (car ds))) "val"))))
+                t
+                (xa-air-m4b-fns-boxed-immf-p fns b (fx+ i 1))))))))))
+;; Augment read-only `cmod-sel` with a static-f64 sentinel when `lfuncs` has boxed `imm-f` constants before Stage 3.
+(def- xa-air-m4b-cmod-sel-f64 (lfuncs cmod)
+  (if (or (null lfuncs) (xa-cmod-has-static-f64-p cmod) (not (xa-air-m4b-fns-boxed-immf-p lfuncs 0 0)))
+    cmod
+    (xa-cmod-upd cmod :data (cons '(0 "xbx_df64_0") (xa-cmod-xcmdata cmod)))))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`.
 (def- xa-air-m4b-stage2-rt-opts-tbl (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl)
   (let* ((lfuncs (if (or uses-jit-p (null lmod)) nil (xa-air-mod-funcs lmod)))
          (u-refs (if (null lfuncs) nil (xa-air-rt-shake-scan-mod-fns lfuncs nil)))
          (q-roots (if (or uses-jit-p (null lmod))
                     nil
-                    (xa-air-m4b-mod-init-roots lfuncs (xa-air-mod-data lmod)))))
-    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b cmod0b uses-jit-p bclo-refs0 q-roots jit-note-p nil t bclo-tbl)))
+                    (xa-air-m4b-mod-init-roots lfuncs (xa-air-mod-data lmod))))
+         (cmod-sel (if uses-jit-p cmod0b (xa-air-m4b-cmod-sel-f64 lfuncs cmod0b))))
+    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b cmod-sel uses-jit-p bclo-refs0 q-roots jit-note-p nil t bclo-tbl)))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 ;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 (def xa-air-m4b-stage2-rt-opts (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p)
@@ -1759,7 +1784,7 @@
          (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
          (u-refs (xa-air-rt-shake-scan-mod-fns lfuncs nil))
          (q-roots (xa-air-m4b-mod-init-roots lfuncs mod-data))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 q-roots bclo-tbl index nil t))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs (xa-air-m4b-cmod-sel-f64 lfuncs cmod0b) nil bclo-refs0 q-roots bclo-tbl index nil t))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
          (tramp-ir (xa-air-m4b-trampoline-ir-mask
                      (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)
