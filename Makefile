@@ -1909,11 +1909,11 @@ test-alienfs-desktop-sync: build/alien-compiler build/alien build/alien-run
 # (strict IDB CAS/intent/reload, cross-tab Web Lock, Dedicated Worker OPFS) run with --require-browser; fails without node or Chromium.
 test-os-desktop-browser: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	command -v node >/dev/null 2>&1 || { echo "[FAIL] test-os-desktop-browser: node not found"; exit 1; }; \
+	NODE_BIN=$$(command -v node 2>/dev/null || true); [ -n "$$NODE_BIN" ] || { echo "[FAIL] test-os-desktop-browser: node not found"; exit 1; }; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	ALIEN_DESKTOP_DIST="$$d" ALIEN_REQUIRE_BROWSER=1 node tests/web/desktop_e2e_test.mjs --require-browser; \
-	ALIEN_REQUIRE_BROWSER=1 build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln --browser-only --require-browser
+	NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" ALIEN_REQUIRE_BROWSER=1 build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln --require-browser; \
+	NODE_BIN="$$NODE_BIN" ALIEN_REQUIRE_BROWSER=1 build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln --browser-only --require-browser
 
 .PHONY: test-alienfs-footprint
 test-alienfs-footprint: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
@@ -2112,7 +2112,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln && node tests/web/desktop_media_v2_e2e.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; echo "[SKIP] tests/web/desktop_vault_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.mjs: node not found"; fi
+	NODE_BIN=$$(command -v node 2>/dev/null || true); if [ -n "$$NODE_BIN" ]; then NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln && NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln && NODE_BIN="$$NODE_BIN" build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln; else echo "[SKIP] tests/web/desktop_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_vault_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.aln: node not found"; fi
 	build/alien-run --lib-dir lib tests/run_os_pkg_verify_wasm_test.aln
 	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
 
