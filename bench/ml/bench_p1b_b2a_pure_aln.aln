@@ -1,0 +1,500 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_p1b_b2a_pure_aln.aln -- Unified Dual-Arch (sm_80 A100 + sm_90/sm_90a H100)
+;;; Pure-Alien Tier P1-B Batch 2A Benchmark & Live Binary Parity Driver (29 cells across 4 suites:
+;;; recsys_cross [7], recsys_mmoe [8], recsys_loss [6], listwise_attn [8]).
+;;;
+;;; Validates CLI flags strictly before CUDA init, reads deterministic non-constant binary inputs
+;;; from --data <dir>/<cell_id>/, enables PLAN_CG_PATCH + queued async CUDA-Graph replay
+;;; (rt-plan-run-async) timed via on-device CUDA events (ml.cuda_streams), asserts PLAN_INFO
+;;; replay counters on every plan, computes O(n) BFPRT order statistics, dumps every output tensor
+;;; to <dir>/<cell_id>/alien_<out>.bin for whole-tensor float64 parity verification, asserts
+;;; active_handles=0, and writes structured JSON to --out.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
+(import ml.cuda_recsys_cross :as rc)
+(import ml.cuda_recsys_mmoe :as mm)
+(import ml.cuda_recsys_loss :as rl)
+(import ml.cuda_listwise_attn :as la)
+
+(def- must ((r (pair sym any)) (who str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" who "]: " (str (cdr r))))))
+
+(def- known-flag? ((k str)) -> bool
+  (or (equal k "--data") (equal k "--out") (equal k "--warmup") (equal k "--trials") (equal k "--reps")))
+
+;; Strict single-pass CLI parser: rejects unknown, duplicate (including empty values), or missing/flag-like values before CUDA init.
+(def- parse-cli-args ((args (list str)) (acc (map str str)) (seen (map str bool))) -> (map str str)
+  (cond
+    ((null args) acc)
+    ((not (known-flag? (car args))) (error (cat "FATAL: unknown CLI flag: " (car args))))
+    ((map-get-or seen (car args) nil) (error (cat "FATAL: duplicate CLI flag: " (car args))))
+    ((or (null (cdr args)) (s/starts-with (cadr args) "--"))
+     (error (cat "FATAL: missing value for CLI flag: " (car args))))
+    (t (parse-cli-args (cdr (cdr args)) (put acc (car args) (cadr args)) (put seen (car args) t)))))
+
+(def- digits-only? ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((b (byte s0 i)))
+      (if (and (fx>= b 48) (fx<= b 57)) (digits-only? s0 (fx+ i 1) n) nil))))
+
+(def- parse-uint ((flag str) (val str)) -> i64
+  (let ((n (len val)))
+    (if (or (fx= n 0) (fx> n 9) (not (digits-only? val 0 n)))
+      (error (cat "FATAL: " flag " expects a non-negative integer, got: " val))
+      (int val))))
+
+;; Direct O(1) amortized PTX load via alien-ml-rt's content-hashed kernel table (no quadratic KERNEL_LIST scan).
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (rt/rt-kernel-load-ptx sess nm ptx bx))
+
+(def- upload-bin! ((sess rt/RtSession) (path str) (dt str) (eb i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((raw (read-file path)))
+    (must (rt/rt-upload-bytes sess dt (fx/ (len raw) eb) raw) (cat "up:" path))))
+
+(def- dump-bin! ((sess rt/RtSession) (path str) (h i64)) -> i64 (!io !fs !net !try)
+  (let ((_ (write-file path (must (rt/rt-download-bytes sess h) (cat "dl:" path))))) 0))
+
+(def- dump-named! ((sess rt/RtSession) (dir str) (names (list str)) (hs (list i64))) -> i64 (!io !fs !net !try)
+  (if (or (null names) (null hs)) 0
+    (progn
+      (dump-bin! sess (cat dir "/alien_" (car names) ".bin") (car hs))
+      (dump-named! sess dir (cdr names) (cdr hs)))))
+
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> i64 (!io !net !try)
+  (if (null hs) 0 (progn (must (rt/rt-free sess (car hs)) "free") (free-all! sess (cdr hs)))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Worst-case O(n) BFPRT selection for median and p95.
+(def- ins-small-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (if (or (null xs) (f64< x (car xs)) (f64= x (car xs)))
+    (cons x xs) (cons (car xs) (ins-small-f64 x (cdr xs)))))
+
+(def- sort-small-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-small-f64 (cdr xs) (ins-small-f64 (car xs) acc))))
+
+(def- take-k-f64 ((xs (list f64)) (k i64) (acc (list f64))) -> (pair (list f64) (list f64))
+  (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs)
+    (take-k-f64 (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+(def- chunk-meds-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc
+    (let* ((tk (take-k-f64 xs 5 nil)) (ch (sort-small-f64 (car tk) nil)))
+      (chunk-meds-f64 (cdr tk) (cons (nth (fx/ (len ch) 2) ch) acc)))))
+
+(def- part-f64 ((xs (list f64)) (piv f64) (lt (list f64)) (eq (list f64)) (gt (list f64))) -> (list (list f64))
+  (if (null xs) (list lt eq gt)
+    (let ((x (car xs)))
+      (cond
+        ((f64< x piv) (part-f64 (cdr xs) piv (cons x lt) eq gt))
+        ((f64> x piv) (part-f64 (cdr xs) piv lt eq (cons x gt)))
+        (t (part-f64 (cdr xs) piv lt (cons x eq) gt))))))
+
+(def- bfprt-f64 ((xs (list f64)) (k i64)) -> f64
+  (let ((n (len xs)))
+    (if (fx<= n 5)
+      (nth k (sort-small-f64 xs nil))
+      (let* ((meds (chunk-meds-f64 xs nil))
+             (piv (bfprt-f64 meds (fx/ (len meds) 2)))
+             (ps (part-f64 xs piv nil nil nil))
+             (lt (nth 0 ps)) (eq (nth 1 ps)) (gt (nth 2 ps))
+             (nlt (len lt)) (neq (len eq)))
+        (cond
+          ((fx< k nlt) (bfprt-f64 lt k))
+          ((fx< k (fx+ nlt neq)) piv)
+          (t (bfprt-f64 gt (fx- k (fx+ nlt neq)))))))))
+
+(def- median-f64 ((xs (list f64))) -> f64
+  (let ((n (len xs)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= (fxmod n 2) 1) (bfprt-f64 xs (fx/ n 2)))
+      (t
+       (f64* 0.5 (f64+ (bfprt-f64 xs (fx- (fx/ n 2) 1)) (bfprt-f64 xs (fx/ n 2))))))))
+
+;; Linear-interpolated p95 matching numpy.percentile(xs, 95) in worst-case O(n) via BFPRT.
+(def- p95-f64 ((xs (list f64))) -> f64
+  (let ((n (len xs)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= n 1) (car xs))
+      (t
+       (let* ((num (fx* 95 (fx- n 1)))
+              (lo (fx/ num 100))
+              (rem (fxmod num 100))
+              (vlo (bfprt-f64 xs lo)))
+         (if (fx= rem 0) vlo
+           (let ((vhi (bfprt-f64 xs (fx+ lo 1))))
+             (f64+ vlo (f64* (f64/ (f64 rem) 100.0) (f64- vhi vlo))))))))))
+
+(def- join-f64-rec ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (join-f64-rec (cdr xs) (cons (str (car xs)) acc))))
+
+(def- json-f64-arr ((xs (list f64))) -> str
+  (cat "[" (string-join (join-f64-rec xs nil) ",") "]"))
+
+(def- scan-uint-end ((s0 str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s0 i)))
+      (if (and (fx>= b 48) (fx<= b 57)) (scan-uint-end s0 (fx+ i 1) n) i))))
+
+(def- parse-info-int ((info str) (key str)) -> i64
+  (let* ((pat (cat key "="))
+         (idx (s/index-of info pat)))
+    (if (fx< idx 0) -1
+      (let* ((st (fx+ idx (len pat)))
+             (en (scan-uint-end info st (len info))))
+        (if (fx<= en st) -1 (int (sub info st en)))))))
+
+(def- enable-cg-patch! ((sess rt/RtSession) (pid i64)) -> i64 (!io !net !try)
+  (let ((_ (must (rt/rt-rpc sess (cat "PLAN_CG_PATCH " (str pid) " 1")) "cg-patch"))) 0))
+
+(def- snap-cgraph! ((sess rt/RtSession) (pid i64) (lbl str)) -> (pair i64 i64) (!io !net !try)
+  (let* ((info (str (must (rt/rt-rpc sess (cat "PLAN_INFO " (str pid))) (cat "pinfo:" lbl))))
+         (cg (parse-info-int info "cgraph"))
+         (cap (parse-info-int info "captures"))
+         (rep (parse-info-int info "replays")))
+    (if (or (not (fx= cg 1)) (fx< cap 1) (fx< rep 0))
+      (error (cat "FATAL [" lbl "]: plan not captured as CUDA-Graph: " info))
+      (cons cap rep))))
+
+(def- assert-cgraph-delta! ((sess rt/RtSession) (pid i64) (before (pair i64 i64)) (want-replays i64) (lbl str)) -> i64 (!io !net !try)
+  (let* ((after (snap-cgraph! sess pid lbl))
+         (dcap (fx- (car after) (car before)))
+         (drep (fx- (cdr after) (cdr before))))
+    (if (or (not (fx= dcap 0)) (not (fx= drep want-replays)))
+      (error (cat "FATAL [" lbl "]: expected dcap=0 drep=" (str want-replays) ", got dcap=" (str dcap) " drep=" (str drep)))
+      0)))
+
+;; Queued async plan replay loop (matches PyTorch `for _ in range(reps): g.replay()`).
+(def- replay-loop! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
+  (if (fx>= i n) prev
+    (replay-loop! sess pid in-hs (must (rt/rt-plan-run-async sess pid in-hs prev) "plan-run") (fx+ i 1) n)))
+
+;; On-device CUDA-event trial loop matching PyTorch torch.cuda.Event timing boundary.
+(def- time-trials! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (pid i64) (in-hs (list i64)) (prev (list i64))
+                    (reps i64) (t-idx i64) (n-trials i64) (acc (list f64))) -> (pair (list f64) (list i64)) (!io !net !try)
+  (if (fx>= t-idx n-trials) (cons (reverse acc) prev)
+    (let* ((_ (must (cs/event-record! sess ev0 -2) "ev0"))
+           (nxt (replay-loop! sess pid in-hs prev 0 reps))
+           (_ (must (cs/event-record! sess ev1 -2) "ev1"))
+           (_ (must (cs/event-sync! sess ev1) "ev-sync"))
+           (ms (must (cs/event-elapsed-ms! sess ev0 ev1) "ev-el"))
+           (us (f64/ (f64* ms 1000.0) (f64 reps))))
+      (if (not (and (f64= us us) (f64> us 0.0) (f64< us 1e12)))
+        (error (cat "FATAL: invalid CUDA event timing sample us=" (str us)))
+        (time-trials! sess ev0 ev1 pid in-hs nxt reps (fx+ t-idx 1) n-trials (cons us acc))))))
+
+(def- row-json ((suite str) (cell str) (arch str) (backend str) (trials i64) (reps i64) (samples (list f64))) -> str
+  (cat "{\"suite\":\"" suite "\",\"cell\":\"" cell "\",\"arch\":\"" arch
+       "\",\"kernel_backend\":\"" backend "\",\"trials\":" (str trials) ",\"reps\":" (str reps)
+       ",\"median_us\":" (str (median-f64 samples)) ",\"p95_us\":" (str (p95-f64 samples))
+       ",\"samples_us\":" (json-f64-arr samples) "}"))
+
+(def- detect-arch! ((sess rt/RtSession)) -> str (!io !net !try)
+  (let* ((info (must (rt/rt-info sess) "info"))
+         (sm (map-get-or info "sm_arch" "")))
+    (cond
+      ((equal sm "") (error "FATAL: runtime INFO missing sm_arch"))
+      ((or (equal sm "sm_90") (equal sm "sm_90a") (s/starts-with sm "sm_100") (s/starts-with sm "sm_120")) "sm_90")
+      (t "sm_80"))))
+
+;; ============================================================================
+;; Suite 1: recsys_cross (7 cells: 4 DCN-v2 Low-Rank + 3 Dense Bilinear-FM)
+;; ============================================================================
+
+(def- upload-dcn-layers! ((sess rt/RtSession) (cdir str) (dts str) (eb i64) (gated bool)
+                          (l i64) (nl i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (fx>= l nl) (reverse acc)
+    (let* ((ls (str l))
+           (hu (upload-bin! sess (cat cdir "/u_" ls ".bin") dts eb))
+           (hv (upload-bin! sess (cat cdir "/v_" ls ".bin") dts eb))
+           (hb (upload-bin! sess (cat cdir "/b_" ls ".bin") dts eb))
+           (a1 (cons hb (cons hv (cons hu acc))))
+           (a2 (if gated (cons (upload-bin! sess (cat cdir "/g_" ls ".bin") dts eb) a1) a1)))
+      (upload-dcn-layers! sess cdir dts eb gated (fx+ l 1) nl a2))))
+
+(def- run-dcn-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
+                     (cell str) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64) (ll i64)
+                     (train bool) (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((cdir (cat data-dir "/" cell))
+         (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (gated (not (eq gate 'none)))
+         (cfg (rc/make-rcdcnlrcfg dt gate bb dd rr ll))
+         (ks (if train (rc/rc-dcn-lr-train-input-keys cfg) (rc/rc-dcn-lr-fwd-input-keys cfg)))
+         (hx0 (upload-bin! sess (cat cdir "/x0.bin") dts eb))
+         (l-hs (upload-dcn-layers! sess cdir dts eb gated 0 ll nil))
+         (in-hs (append (cons hx0 l-hs)
+                        (if train (list (upload-bin! sess (cat cdir "/d_out.bin") dts eb)) nil)))
+         (hp (must
+               (if train
+                 (rc/rc-dcn-lr-train-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks))
+                 (rc/rc-dcn-lr-fwd-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks)))
+               (cat "dcn-comp:" cell)))
+         (pid (rc/rchandle-pid hp))
+         (_cp (enable-cg-patch! sess pid))
+         (onames (rc/rcplan-out-names (rc/rchandle-plan hp)))
+         (w-o (replay-loop! sess pid in-hs nil 0 warm))
+         (_ (must (rt/rt-sync sess) "dcn-sy0"))
+         (b0 (snap-cgraph! sess pid cell))
+         (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
+         (samples (car tr)) (fin-o (cdr tr))
+         (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
+         (_ (dump-named! sess cdir onames fin-o))
+         (backend (cat arch "_ptx+cublaslt")))
+    (free-all! sess (append in-hs fin-o))
+    (must (rc/rc-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "dcn-fp")
+    (print (cat "  [recsys_cross] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
+    (row-json "recsys_cross" cell arch backend trials reps samples)))
+
+(def- run-bfm-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
+                     (cell str) (dt sym) (bb i64) (dd i64) (rr i64)
+                     (train bool) (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((cdir (cat data-dir "/" cell))
+         (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (ks (if train (rc/rc-bfm-train-input-keys) (rc/rc-bfm-fwd-input-keys)))
+         (hx (upload-bin! sess (cat cdir "/x.bin") dts eb))
+         (hv (upload-bin! sess (cat cdir "/v.bin") dts eb))
+         (in-hs (if train (list hx hv (upload-bin! sess (cat cdir "/d_out.bin") dts eb)) (list hx hv)))
+         (hp (must
+               (if train
+                 (rc/rc-bfm-train-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks))
+                 (rc/rc-bfm-fwd-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks)))
+               (cat "bfm-comp:" cell)))
+         (pid (rc/rchandle-pid hp))
+         (_cp (enable-cg-patch! sess pid))
+         (onames (rc/rcplan-out-names (rc/rchandle-plan hp)))
+         (w-o (replay-loop! sess pid in-hs nil 0 warm))
+         (_ (must (rt/rt-sync sess) "bfm-sy0"))
+         (b0 (snap-cgraph! sess pid cell))
+         (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
+         (samples (car tr)) (fin-o (cdr tr))
+         (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
+         (_ (dump-named! sess cdir onames fin-o))
+         (backend (if (eq dt 'bf16) (cat arch "_ptx_tc") (cat arch "_ptx+cublaslt"))))
+    (free-all! sess (append in-hs fin-o))
+    (must (rc/rc-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "bfm-fp")
+    (print (cat "  [recsys_cross] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
+    (row-json "recsys_cross" cell arch backend trials reps samples)))
+
+;; ============================================================================
+;; Suite 2: recsys_mmoe (8 cells)
+;; ============================================================================
+
+(def- run-mmoe-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
+                      (cell str) (dt sym) (train bool) (bb i64) (tt i64) (ee i64) (hh i64)
+                      (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((cdir (cat data-dir "/" cell))
+         (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (cfg (mm/make-rmmoecfg dt bb tt ee hh))
+         (hex (upload-bin! sess (cat cdir "/experts.bin") dts eb))
+         (hg  (upload-bin! sess (cat cdir "/gate_logits.bin") dts eb))
+         (in-hs (if train (list hex hg (upload-bin! sess (cat cdir "/d_out.bin") dts eb)) (list hex hg)))
+         (ks (if train (mm/rmmoe-train-input-keys) (mm/rmmoe-fwd-input-keys)))
+         (hp (must
+               (if train
+                 (mm/rmmoe-train-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks))
+                 (mm/rmmoe-fwd-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks)))
+               (cat "mmoe-comp:" cell)))
+         (pid (mm/rmmoehandle-pid hp))
+         (_cp (enable-cg-patch! sess pid))
+         (onames (mm/rmmoeplan-out-names (mm/rmmoehandle-plan hp)))
+         (w-o (replay-loop! sess pid in-hs nil 0 warm))
+         (_ (must (rt/rt-sync sess) "mmoe-sy0"))
+         (b0 (snap-cgraph! sess pid cell))
+         (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
+         (samples (car tr)) (fin-o (cdr tr))
+         (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
+         (_ (dump-named! sess cdir onames fin-o))
+         (backend (if (mm/rmmoe-use-tc-p cfg) (cat arch "_ptx_tc") (cat arch "_ptx"))))
+    (free-all! sess (append in-hs fin-o))
+    (must (mm/rmmoe-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "mmoe-fp")
+    (print (cat "  [recsys_mmoe] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
+    (row-json "recsys_mmoe" cell arch backend trials reps samples)))
+
+;; ============================================================================
+;; Suite 3: recsys_loss (6 cells: 3 BCE + 3 Focal)
+;; ============================================================================
+
+(def- run-loss-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
+                      (cell str) (dt sym) (focal bool) (bb i64) (tt i64)
+                      (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((cdir (cat data-dir "/" cell))
+         (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (gbits (if focal (rl/rl-f32-bits-two) 0))
+         (cfg (rl/make-rllosscfg dt bb tt gbits (rl/rl-f32-bits-one)))
+         (hz (upload-bin! sess (cat cdir "/logits.bin") dts eb))
+         (hy (upload-bin! sess (cat cdir "/labels.bin") dts eb))
+         (hrw (upload-bin! sess (cat cdir "/row_w.bin") "f32" 4))
+         (htw (upload-bin! sess (cat cdir "/task_w.bin") "f32" 4))
+         (in-hs (list hz hy hrw htw))
+         (hp (must
+               (if focal
+                 (rl/rl-focal-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rl/rl-input-keys) 0 (map)) 4)
+                 (rl/rl-bce-plan-compile-for! arch
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rl/rl-input-keys) 0 (map)) 4))
+               (cat "loss-comp:" cell)))
+         (pid (rl/rlhandle-pid hp))
+         (_cp (enable-cg-patch! sess pid))
+         (onames (rl/rlplan-out-names (rl/rlhandle-plan hp)))
+         (w-o (replay-loop! sess pid in-hs nil 0 warm))
+         (_ (must (rt/rt-sync sess) "loss-sy0"))
+         (b0 (snap-cgraph! sess pid cell))
+         (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
+         (samples (car tr)) (fin-o (cdr tr))
+         (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
+         (_ (dump-named! sess cdir onames fin-o))
+         (backend (cat arch "_ptx")))
+    (free-all! sess (append in-hs fin-o))
+    (must (rl/rl-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "loss-fp")
+    (print (cat "  [recsys_loss] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
+    (row-json "recsys_loss" cell arch backend trials reps samples)))
+
+;; ============================================================================
+;; Suite 4: listwise_attn (8 cells: 5 Short-List Self-Attn + 3 PMA Cross-Attn)
+;; ============================================================================
+
+(def- run-la-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
+                    (cell str) (dt sym) (train bool) (b i64) (h i64) (lq i64) (lk i64) (d i64)
+                    (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((cdir (cat data-dir "/" cell))
+         (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (cfg (la/lw-attn-cfg dt 'f32 'bhld b h lq lk d))
+         (hq (upload-bin! sess (cat cdir "/q.bin") dts eb))
+         (hk (upload-bin! sess (cat cdir "/k.bin") dts eb))
+         (hv (upload-bin! sess (cat cdir "/v.bin") dts eb))
+         (hm (upload-bin! sess (cat cdir "/mask.bin") "f32" 4))
+         (in-hs (if train (list hq hk hv hm (upload-bin! sess (cat cdir "/do.bin") dts eb))
+                          (list hq hk hv hm)))
+         (ks (if train (la/lw-attn-train-input-keys cfg) (la/lw-attn-fwd-input-keys cfg)))
+         (hp (must
+               (if train
+                 (la/lw-attn-train-plan-compile-for!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   arch cfg (param-refs ks 0 (map)) (length ks))
+                 (la/lw-attn-plan-compile-for!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   arch cfg (param-refs ks 0 (map)) (length ks)))
+               (cat "la-comp:" cell)))
+         (pid (la/listwiseattnhandle-pid hp))
+         (_cp (enable-cg-patch! sess pid))
+         (onames (la/listwiseattnplan-out-names (la/listwiseattnhandle-plan hp)))
+         (w-o (replay-loop! sess pid in-hs nil 0 warm))
+         (_ (must (rt/rt-sync sess) "la-sy0"))
+         (b0 (snap-cgraph! sess pid cell))
+         (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
+         (samples (car tr)) (fin-o (cdr tr))
+         (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
+         (_ (dump-named! sess cdir onames fin-o))
+         (backend (if (eq dt 'f32) (cat arch "_ptx") (cat arch "_ptx_tc"))))
+    (free-all! sess (append in-hs fin-o))
+    (must (la/lw-attn-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hp) "la-fp")
+    (print (cat "  [listwise_attn] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
+    (row-json "listwise_attn" cell arch backend trials reps samples)))
+
+;; ============================================================================
+;; Main CLI entrypoint
+;; ============================================================================
+
+;; Entrypoint: validates CLI flags before CUDA init, runs all 29 Batch 2A cells with queued async CUDA-Graph replay, asserts active_handles=0.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((opts (parse-cli-args (cdr (sys-argv)) (map) (map)))
+         (data-dir (map-get-or opts "--data" ""))
+         (out-path (map-get-or opts "--out" ""))
+         (warm (parse-uint "--warmup" (map-get-or opts "--warmup" "25")))
+         (trials (parse-uint "--trials" (map-get-or opts "--trials" "15")))
+         (reps (parse-uint "--reps" (map-get-or opts "--reps" "25")))
+         (_ (cond
+              ((or (equal data-dir "") (equal out-path "")) (error "FATAL: --data and --out are required"))
+              ((or (fx< warm 2) (fx< trials 1) (fx> trials 255) (fx< reps 1))
+               (error "FATAL: requires --warmup >= 2, --trials in 1..255, --reps >= 1"))
+              (t 0)))
+         (rt-bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (must (rt/rt-start-device rt-bin "cuda" 0) "rt-start"))
+         (_ (rt/rt-enable-fast-ipc! sess))
+         (_ (must (rt/rt-set-plan-cgraph sess t) "cgraph"))
+         (arch (detect-arch! sess))
+         (ev0 (must (cs/event-create! sess) "ev0"))
+         (ev1 (must (cs/event-create! sess) "ev1"))
+         (_ (print (cat "=== Pure-Alien P1-B Batch 2A Bench (arch=" arch " trials=" (str trials) " reps=" (str reps) ") ===")))
+         ;; Suite 1: recsys_cross (TF32 enabled matching canonical bench_a100_recsys_cross)
+         (_ (must (rt/rt-set-tf32 sess t) "tf32-on"))
+         (rc0 (run-dcn-cell! sess ev0 ev1 arch data-dir "dcn_lr2_bf16_b4096_d1024_r128_fwd" 'bf16 'none 4096 1024 128 2 nil warm trials reps))
+         (rc1 (run-dcn-cell! sess ev0 ev1 arch data-dir "dcn_lr2_bf16_b4096_d1024_r128_train" 'bf16 'none 4096 1024 128 2 t warm trials reps))
+         (rc2 (run-dcn-cell! sess ev0 ev1 arch data-dir "dcn_lr2_silu_bf16_b4096_d1024_r128_train" 'bf16 'silu 4096 1024 128 2 t warm trials reps))
+         (rc3 (run-dcn-cell! sess ev0 ev1 arch data-dir "dcn_lr2_bf16_b4096_d2048_r256_train" 'bf16 'none 4096 2048 256 2 t warm trials reps))
+         (rc4 (run-bfm-cell! sess ev0 ev1 arch data-dir "bfm_bf16_b4096_d1024_r128_fwd" 'bf16 4096 1024 128 nil warm trials reps))
+         (rc5 (run-bfm-cell! sess ev0 ev1 arch data-dir "bfm_bf16_b4096_d1024_r128_train" 'bf16 4096 1024 128 t warm trials reps))
+         (rc6 (run-bfm-cell! sess ev0 ev1 arch data-dir "bfm_f32_b4096_d1024_r128_train" 'f32 4096 1024 128 t warm trials reps))
+         ;; Strict FP32 for MMoE, Loss, Listwise Attn (matching canonical comparators)
+         (_ (must (rt/rt-set-tf32 sess nil) "tf32-off"))
+         ;; Suite 2: recsys_mmoe (8 cells)
+         (mm0 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b4096_t4_e6_h512_bf16_fwd" 'bf16 nil 4096 4 6 512 warm trials reps))
+         (mm1 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b4096_t4_e6_h512_bf16_train" 'bf16 t 4096 4 6 512 warm trials reps))
+         (mm2 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b4096_t7_e6_h512_bf16_fwd" 'bf16 nil 4096 7 6 512 warm trials reps))
+         (mm3 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b4096_t7_e6_h512_bf16_train" 'bf16 t 4096 7 6 512 warm trials reps))
+         (mm4 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b2048_t15_e8_h512_bf16_fwd" 'bf16 nil 2048 15 8 512 warm trials reps))
+         (mm5 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b2048_t15_e8_h512_bf16_train" 'bf16 t 2048 15 8 512 warm trials reps))
+         (mm6 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b2048_t7_e6_h512_f32_fwd" 'f32 nil 2048 7 6 512 warm trials reps))
+         (mm7 (run-mmoe-cell! sess ev0 ev1 arch data-dir "mmoe_b2048_t7_e6_h512_f32_train" 'f32 t 2048 7 6 512 warm trials reps))
+         ;; Suite 3: recsys_loss (6 cells)
+         (rl0 (run-loss-cell! sess ev0 ev1 arch data-dir "bce_f32_b4096_t7" 'f32 nil 4096 7 warm trials (fx* reps 2)))
+         (rl1 (run-loss-cell! sess ev0 ev1 arch data-dir "bce_bf16_b4096_t8" 'bf16 nil 4096 8 warm trials (fx* reps 2)))
+         (rl2 (run-loss-cell! sess ev0 ev1 arch data-dir "bce_f32_b10240_t3" 'f32 nil 10240 3 warm trials (fx* reps 2)))
+         (rl3 (run-loss-cell! sess ev0 ev1 arch data-dir "focal_f32_b4096_t7" 'f32 t 4096 7 warm trials (fx* reps 2)))
+         (rl4 (run-loss-cell! sess ev0 ev1 arch data-dir "focal_bf16_b4096_t8" 'bf16 t 4096 8 warm trials (fx* reps 2)))
+         (rl5 (run-loss-cell! sess ev0 ev1 arch data-dir "focal_f32_b10240_t3" 'f32 t 10240 3 warm trials (fx* reps 2)))
+         ;; Suite 4: listwise_attn (8 cells)
+         (la0 (run-la-cell! sess ev0 ev1 arch data-dir "self_20x20_d64_bf16_fwd" 'bf16 nil 2048 4 20 20 64 warm trials reps))
+         (la1 (run-la-cell! sess ev0 ev1 arch data-dir "self_20x20_d64_bf16_train" 'bf16 t 2048 4 20 20 64 warm trials reps))
+         (la2 (run-la-cell! sess ev0 ev1 arch data-dir "self_15x15_d64_bf16_fwd" 'bf16 nil 2048 4 15 15 64 warm trials reps))
+         (la3 (run-la-cell! sess ev0 ev1 arch data-dir "self_15x15_d64_bf16_train" 'bf16 t 2048 4 15 15 64 warm trials reps))
+         (la4 (run-la-cell! sess ev0 ev1 arch data-dir "self_20x20_d64_f32_train" 'f32 t 2048 4 20 20 64 warm trials reps))
+         (la5 (run-la-cell! sess ev0 ev1 arch data-dir "pma_16x128_d64_bf16_fwd" 'bf16 nil 2048 4 16 128 64 warm trials reps))
+         (la6 (run-la-cell! sess ev0 ev1 arch data-dir "pma_32x256_d128_bf16_fwd" 'bf16 nil 1024 4 32 256 128 warm trials reps))
+         (la7 (run-la-cell! sess ev0 ev1 arch data-dir "pma_32x256_d128_bf16_train" 'bf16 t 1024 4 32 256 128 warm trials reps))
+         (_ (must (cs/event-free! sess ev0) "ev0-d"))
+         (_ (must (cs/event-free! sess ev1) "ev1-d"))
+         (ah (must (rt/rt-raw-rpc sess "V1 99999 INFO") "info-end"))
+         (_ (if (null (s/contains ah "active_handles=0")) (error (cat "FATAL: leaked GPU handles: " ah)) 0))
+         (rows (list rc0 rc1 rc2 rc3 rc4 rc5 rc6
+                     mm0 mm1 mm2 mm3 mm4 mm5 mm6 mm7
+                     rl0 rl1 rl2 rl3 rl4 rl5
+                     la0 la1 la2 la3 la4 la5 la6 la7))
+         (json (cat "{\"arch\":\"" arch "\",\"timing_clock\":\"cuda_event\",\"active_handles\":0,\"rows\":["
+                    (string-join rows ",") "]}\n")))
+    (write-file out-path json)
+    (rt/rt-stop sess)
+    (print (cat "=== Pure-Alien P1-B Batch 2A Complete: 29/29 cells, active_handles=0 -> " out-path " ==="))
+    0))
