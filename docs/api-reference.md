@@ -481,7 +481,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L772)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L774)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*

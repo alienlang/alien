@@ -2680,20 +2680,31 @@
     ((null exps) nil)
     ((xa-be-wasm-params-has-ty-p (xa-ffi-exp-params (car exps)) want) t)
     (t (xa-be-wasm-exps-has-ty-p (cdr exps) want))))
-;; Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
-(def- xa-be-wasm-exp-params-at (ps si li fx mc acc)
+;; Convert each export parameter into a val stored in frame slot si (skipping unboxed `f64` AIR params).
+(def- xa-be-wasm-exp-params-at (ps avts si li fx mc acc)
   (if (null ps)
     acc
-    (let ((ty (str (cdr (car ps)))))
-      (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
-        (let* ((rfn (cond ((equal ty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal ty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val")))
-               (push (xa-be-wasm-asm nil (lget li) (op 173) (lget (fx+ li 1)) (op 173) (call-fn rfn mc))))
-          (xa-be-wasm-exp-params-at (cdr ps) (fx+ si 1) (fx+ li 2) fx mc
-            (xa-be-wasm-slot-put si push fx acc)))
-        (xa-be-wasm-exp-params-at (cdr ps) (fx+ si 1) (fx+ li 1) fx mc
-          (xa-be-wasm-slot-put si (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get li nil)) fx acc))))))
-;; Convert each export parameter into a val stored in frame slot i.
-(def xa-be-wasm-exp-params (ps i fx mc acc) (xa-be-wasm-exp-params-at ps i i fx mc acc))
+    (let ((ty (str (cdr (car ps)))) (uf (and (pairp avts) (equal (car avts) "f64"))) (na (if (pairp avts) (cdr avts) nil)))
+      (cond
+        (uf (xa-be-wasm-exp-params-at (cdr ps) na (fx+ si 1) (fx+ li 1) fx mc acc))
+        ((or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
+         (let* ((rfn (cond ((equal ty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal ty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val")))
+                (push (xa-be-wasm-asm nil (lget li) (op 173) (lget (fx+ li 1)) (op 173) (call-fn rfn mc))))
+           (xa-be-wasm-exp-params-at (cdr ps) na (fx+ si 1) (fx+ li 2) fx mc
+             (xa-be-wasm-slot-put si push fx acc))))
+        (t (xa-be-wasm-exp-params-at (cdr ps) na (fx+ si 1) (fx+ li 1) fx mc
+             (xa-be-wasm-slot-put si (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get li nil)) fx acc)))))))
+;; Convert each export parameter into a val stored in frame slot i (with target AIR param valtypes `avts`).
+(def xa-be-wasm-exp-params (ps avts i fx mc acc) (xa-be-wasm-exp-params-at ps avts i i fx mc acc))
+;; Push framed export arguments onto the Wasm operand stack (raw `f64` from locals, boxed `val` from shadow slots).
+(def xa-be-wasm-push-exp-args (ps avts si li fx acc)
+  (if (null ps) acc
+    (let* ((ty (str (cdr (car ps)))) (uf (and (pairp avts) (equal (car avts) "f64"))) (na (if (pairp avts) (cdr avts) nil))
+           (two (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes")))
+           (a1 (cond ((and uf (equal ty "f64")) (xa-obj-wasm-local-get li acc))
+                     ((and uf (equal ty "f32")) (cons 187 (xa-obj-wasm-local-get li acc)))
+                     (t (xa-be-wasm-slot-get si fx acc)))))
+      (xa-be-wasm-push-exp-args (cdr ps) na (fx+ si 1) (fx+ li (if two 2 1)) fx a1))))
 ;; Wasm valtypes of FFI parameters (`c-bytes` expands to two `i32` params: ptr, len).
 (def xa-be-wasm-ffi-pvts (ps acc)
   (if (null ps)

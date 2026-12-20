@@ -321,13 +321,16 @@
       (xa-be-leaf-rw-us-blk r1 bn (xa-be-leaf-rb-insts b) (xa-be-leaf-rb-term b) nil nil dm0 dm1))))
 
 ;; Initial representation tag of every parameter from its C type (Section 3.4); `raw-u64-mod`, `raw-bool`, and
-;; `raw-f64` are only reached through an R11 transaction, so `u64`/`i64`/`int` start tagged and bool/f64 untagged.
+;; `raw-f64` are reached via R11 (or directly as `raw-f64` when already pre-unboxed to AIR `f64`), so `u64`/`i64`/`int`
+;; start tagged and boxed bool/f64 start pending.
 (def- xa-be-leaf-rw-init-tags (fps cps m)
   (if (or (null fps) (null cps)) m (let ((fty (xa-be-x64-param-fty (car cps))))
       (xa-be-leaf-rw-init-tags (cdr fps) (cdr cps) (put m (xa-air-v-param-name (car fps)) (cond
             ((or (equal fty "i64") (equal fty "int")) "tagged-61-signed") ((equal fty "u64") "tagged-60-unsigned")
             ((equal fty "c-ptr") "tagged-56-ptr") ((equal fty "i32") "raw-i32") ((equal fty "u32") "raw-u32")
-            ((equal fty "bool") "val-bool-pending") ((equal fty "f64") "f64-pending") (t "unsupported")))))))
+            ((equal fty "bool") "val-bool-pending")
+            ((equal fty "f64") (if (equal (str (xa-air-v-param-type (car fps))) "f64") "raw-f64" "f64-pending"))
+            (t "unsupported")))))))
 
 ;; Rebuild an AIR-L function from replay state ref (blocks numbered by position).
 (def xa-be-leaf-rw-to-fn (ref)
