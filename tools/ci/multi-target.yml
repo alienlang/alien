@@ -476,7 +476,7 @@ jobs:
           for req in build/alien-compiler build/alien-compiler-selftest build/alien \
                      build/alien-run build/alien-test build/alien-air-eval \
                      build/alien-ir-verify build/alien-eval build/alien-link \
-                     build/alien-runner build/alien-fmt; do
+                     build/alien-runner build/alien-fmt build/alien-lean; do
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
@@ -498,6 +498,7 @@ jobs:
           make air-m2-selftest
           make examples
           make check-test-hygiene
+          make check-lean-extraction
           PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
 
       - name: Pure-Alien pre-push policy audit (push to main)
@@ -984,6 +985,76 @@ jobs:
           export SDKROOT="$(xcrun --show-sdk-path)"
           make test-mt
 
+  lean-verify:
+    name: Linux x86-64 Lean 4.36.0 full verification (parallel make verify)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Lean 4.36.0 toolchain & build caches
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            ~/.cache/alien-xao
+            .build_cache
+          key: lean-4.36.0-x64-${{ hashFiles('tools/scripts/setup-deps.sh', 'bench/verify/AlienPrelude.lean', 'bench/verify/alien_s/AlienSModel.lean') }}
+          restore-keys: |
+            lean-4.36.0-x64-
+
+      - name: Install host tools and pinned Lean 4.36.0
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential zstd
+          if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
+            ./tools/scripts/setup-deps.sh --core
+            "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+          grep -Fq 'version 4.36.0' lean-ver.txt
+          grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack toolchain with strict prerequisite mtime ordering
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify build/alien-ir-verify build/alien-opt; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Extraction-drift gate & full parallel Lean 4.36.0 verification
+        run: |
+          make check-lean-extraction VERIFY_JOBS=4
+          UPDATE_BENCH_DOCS=0 make verify VERIFY_JOBS=4
+
   ci-summary:
     name: Multi-Target CI Summary & Warm == Cold Provenance Gate
     runs-on: ubuntu-24.04
@@ -993,6 +1064,7 @@ jobs:
       - bootstrap-and-crossbuild
       - cold-bootstrap-x64
       - core-and-mt
+      - lean-verify
       - linux-acr
       - linux-acr-a64
       - linux-aarch64
@@ -1040,6 +1112,7 @@ jobs:
             "bootstrap-and-crossbuild:${{ needs.bootstrap-and-crossbuild.result }}" \
             "cold-bootstrap-x64:${{ needs.cold-bootstrap-x64.result }}" \
             "core-and-mt:${{ needs.core-and-mt.result }}" \
+            "lean-verify:${{ needs.lean-verify.result }}" \
             "linux-acr:${{ needs.linux-acr.result }}" \
             "linux-acr-a64:${{ needs.linux-acr-a64.result }}" \
             "linux-aarch64:${{ needs.linux-aarch64.result }}" \

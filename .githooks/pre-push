@@ -1,7 +1,7 @@
 #!/bin/sh
 # Alien pre-push hook: validates every pushed ref update from Git stdin via tools/scripts/check_pre_push.aln.
-# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 4-binary toolchain
-# alien-compiler/alien/alien-run/alien-fmt, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
+# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 5-binary toolchain
+# alien-compiler/alien/alien-run/alien-fmt/alien-lean, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
 # Restricts PATH before the first external command and resolves refs/remotes/origin/main ONCE to a single 40-hex SHA
 # shared by both the gate archive and sub-validators (--trusted-ref).
 set -eu
@@ -9,7 +9,7 @@ export PATH="/usr/bin:/bin"
 HOOK_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
-for bin in alien-compiler alien alien-run alien-fmt; do
+for bin in alien-compiler alien alien-run alien-fmt alien-lean; do
   if [ ! -x "$HOOK_DIR/$bin" ]; then
     echo "pre-push: trusted $HOOK_DIR/$bin missing; re-run 'make install-hooks' from a trusted checkout" >&2
     exit 1
