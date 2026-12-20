@@ -1,7 +1,10 @@
 ;;; Pure, checked RFC 7541 HPACK prefix-integer & dynamic-table transition codec and
 ;;; RFC 9113 HTTP/2 9-byte frame header & payload-span validator/emitter (`--caps none --strict-types`).
 ;;; Opt-in zero-GC `!u8-vec` Lean-extracted leaf primitives (distinct from the `str`-based full
-;;; decoders `lib/hpack.aln` and `lib/http2_frame.aln`, while matching their wire validity semantics 100%).
+;;; decoders `lib/hpack.aln` and `lib/http2_frame.aln`, matching their frame-header, padding,
+;;; SETTINGS, PRIORITY (including RFC 7540 Section 5.3.1 self-dependency), and HEADERS span
+;;; semantics, and additionally enforcing RFC 9113 Section 5.1.1 odd promised stream-ID
+;;; rejection on PUSH_PROMISE frames).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0):
 ;;; mechanically Lean-4.36.0-extracted validators paired with true-O(N) affine `!u8-vec` writers.
@@ -14,7 +17,7 @@
           hpack-prefix-mask hpack-int-size hpack-write-int hpack-read-int
           hpack-step-dyn-update hpack-step-dyn-state hpack-dyn-can-emit-header?
           h2-valid-max-frame-size? h2-write-frame-hdr h2-read-frame-hdr
-          h2-unpad-span h2-validate-frame-payload h2-emit-frame-hdr-checked)
+          h2-unpad-span h2-setting-val-err h2-validate-frame-payload h2-emit-frame-hdr-checked)
   (import result :as res)
 
   ;; Decoded RFC 7541 prefix integer and next byte offset (`next < 0`: -1 eof/bad-arg, -2 overflow/overlong).
@@ -25,7 +28,7 @@
   (data H2FrameHdr
     (H2FrameHdr (length i64) (ftype i64) (flags i64) (stream-id i64) (next i64)))
 
-  ;; Validated unpadded HTTP/2 frame payload span (`err = 0` valid; `1` PROTOCOL_ERROR; `6` FRAME_SIZE_ERROR).
+  ;; Validated unpadded HTTP/2 frame payload span (`err = 0` valid; `1` PROTOCOL_ERROR; `3` FLOW_CONTROL_ERROR; `6` FRAME_SIZE_ERROR).
   (data H2SpanRes
     (H2SpanRes (start i64) (span-len i64) (err i64)))
 
@@ -223,7 +226,23 @@
                  (H2SpanRes -1 0 1)
                  (H2SpanRes (+ pos hdr) (- (- plen hdr) pad-len) 0)))))))))
 
-  ;; Read big-endian 31-bit integer (R-bit cleared) at `buf[pos..pos+4)` for WINDOW_UPDATE non-zero validation.
+  ;; Read big-endian 16-bit unsigned integer at `buf[pos..pos+2)`.
+  (def- read-be16 ((buf u8-vec) (pos i64)) -> i64
+    (if (and (>= pos 0) (<= 2 (- (u8-vec-len buf) pos)))
+      (+ (* (get-u8 buf pos) 256) (get-u8 buf (+ pos 1)))
+      0))
+
+  ;; Read big-endian 32-bit unsigned integer at `buf[pos..pos+4)`.
+  (def- read-be32 ((buf u8-vec) (pos i64)) -> i64
+    (if (and (>= pos 0) (<= 4 (- (u8-vec-len buf) pos)))
+      (let ((b0 (get-u8 buf pos))
+            (b1 (get-u8 buf (+ pos 1)))
+            (b2 (get-u8 buf (+ pos 2)))
+            (b3 (get-u8 buf (+ pos 3))))
+        (+ (+ (+ (* b0 16777216) (* b1 65536)) (* b2 256)) b3))
+      0))
+
+  ;; Read big-endian 31-bit integer (R-bit cleared) at `buf[pos..pos+4)` for WINDOW_UPDATE, PRIORITY, and PUSH_PROMISE.
   (def- read-be31 ((buf u8-vec) (pos i64)) -> i64
     (if (and (>= pos 0) (<= 4 (- (u8-vec-len buf) pos)))
       (let ((b0 (get-u8 buf pos))
@@ -233,7 +252,28 @@
         (+ (+ (+ (* (mod b0 128) 16777216) (* b1 65536)) (* b2 256)) b3))
       0))
 
-  ;; Validate RFC 9113 stream-ID, padding, and exact frame-size rules across all 10 frame types (`0..9` + extensions).
+  ;; Validate one RFC 9113 Section 6.5.2 (+ RFC 8441/9218) SETTINGS `(id, v)` entry (`0` ok, `1` PROTOCOL_ERROR, `3` FLOW_CONTROL_ERROR).
+  (def h2-setting-val-err ((id i64) (v i64)) -> i64
+    (cond
+      ((and (= id 2) (or (< v 0) (> v 1))) 1)
+      ((and (= id 4) (or (< v 0) (> v 2147483647))) 3)
+      ((and (= id 5) (or (< v 16384) (> v 16777215))) 1)
+      ((and (= id 8) (or (< v 0) (> v 1))) 1)
+      ((and (= id 9) (or (< v 0) (> v 1))) 1)
+      (t 0)))
+
+  ;; Validate all 6-octet SETTINGS entries in `buf[p..end)` in O(N) time; returns 0 or first RFC 9113 error code.
+  (def- h2-validate-settings-loop ((buf u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (>= p 0) (<= p end)))
+    (decreases (- end p))
+    (cond
+      ((>= p end) 0)
+      ((> 6 (- end p)) 6)
+      (t
+       (let ((err (h2-setting-val-err (read-be16 buf p) (read-be32 buf (+ p 2)))))
+         (if (> err 0) err (h2-validate-settings-loop buf (+ p 6) end))))))
+
+  ;; Validate RFC 9113 stream-ID, padding, SETTINGS values, zero/odd PUSH_PROMISE promised-ID, frame-size, and RFC 7540 Section 5.3.1 PRIORITY self-dependency rules.
   (def h2-validate-frame-payload ((buf u8-vec) (pos i64) (plen i64) (ftype i64) (flags i64) (stream-id i64)) -> H2SpanRes
     (let ((n (u8-vec-len buf)))
       (cond
@@ -249,8 +289,9 @@
         ((= ftype 2)
          (cond
            ((= stream-id 0) (H2SpanRes -1 0 1))
-           ((= plen 5) (H2SpanRes pos 5 0))
-           (t (H2SpanRes -1 0 6))))
+           ((not (= plen 5)) (H2SpanRes -1 0 6))
+           ((= (read-be31 buf pos) stream-id) (H2SpanRes -1 0 1))
+           (t (H2SpanRes pos 5 0))))
         ((= ftype 3)
          (cond
            ((= stream-id 0) (H2SpanRes -1 0 1))
@@ -261,8 +302,10 @@
            ((not (= stream-id 0)) (H2SpanRes -1 0 1))
            ((= (mod flags 2) 1)
             (if (= plen 0) (H2SpanRes pos 0 0) (H2SpanRes -1 0 6)))
-           ((= (mod plen 6) 0) (H2SpanRes pos plen 0))
-           (t (H2SpanRes -1 0 6))))
+           ((not (= (mod plen 6) 0)) (H2SpanRes -1 0 6))
+           (t
+            (let ((serr (h2-validate-settings-loop buf pos (+ pos plen))))
+              (if (> serr 0) (H2SpanRes -1 0 serr) (H2SpanRes pos plen 0))))))
         ((= ftype 5)
          (if (= stream-id 0)
            (H2SpanRes -1 0 1)
@@ -273,9 +316,11 @@
                      (e (+ e0 0)))
                  (cond
                    ((not (= e 0)) (H2SpanRes s l e))
-                   ((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) 0)
-                    (H2SpanRes -1 0 1))
-                   (t (H2SpanRes s l 0))))))))
+                   (t
+                    (let ((prom (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos))))
+                      (if (or (= prom 0) (= (mod prom 2) 1))
+                        (H2SpanRes -1 0 1)
+                        (H2SpanRes s l 0))))))))))
         ((= ftype 6)
          (cond
            ((not (= stream-id 0)) (H2SpanRes -1 0 1))
