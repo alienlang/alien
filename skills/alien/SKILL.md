@@ -162,6 +162,7 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - Measure on a quiet host (`uptime` well below core count), pin single-core runs with `taskset -c <core>`, interleave arms (`A,B / B,A`) after warmup, and verify exact bit-for-bit or quantized checksum parity across every arm.
   - Check `-O1 == -O2 == -O2 --gc-size 65536` parity (byte count, not `64K`) on tricky numeric, GC, or FBIP code.
   - Never overfit a compiler pass to one benchmark or weaken rival baselines; optimize general-purpose passes until Alien ranks `#1` or hits a disassembly- or counter-proven language/hardware ceiling.
+  - Triage slow or trailing `-O2` hot paths first with `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>` before manually dumping AIR/disassembly, then lock in verified hot kernels with `;; @opt-hot` or `--fail-on-opt-fallback` in [`tests/opt_notes_hot_kernels_test.aln`](../../tests/opt_notes_hot_kernels_test.aln) or the owning package suite.
 - **Binary Size & Performance Ratchets:**
   - Run `make check-perf-guard-quick` (or full `make check-perf-guard` for compiler/runtime/stdlib hot-path changes) before pushing; tighten `budgets.json` via `make check-perf-guard RATCHET=1` when code gets faster or smaller.
   - Keep optional features strictly opt-in; use `build/alien` flags `--wasm-strip`, `--wasm-compact`, `--wasm-no-eh`, and `--lib-shared-rt` for lean native/Wasm32 builds (and `examples/touch/touch_cli.aln build --release --aot-only` for zero-VM AlienTouch release bundles).
