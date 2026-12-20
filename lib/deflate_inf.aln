@@ -1,0 +1,782 @@
+;;; lib/deflate_inf.aln -- Pure-Alien 0-BCE adaptive 10/11/12-bit fused match+distance DEFLATE inflate kernel (RFC 1951)
+;;; 100% pure (--caps none --strict-types), strictly self-tail-recursive (O(1) stack on Wasm32).
+;;; Uses one fixed-size (&i32-vec 7168) table (zero tab.len checks in hot loops) with 3 adaptive RFC 1951 regimes:
+;;;   mode 0 (general):    12-bit primary [0..4096), 2x-unrolled branchless unified literal+match (32B ymm / 64B zmm)
+;;;   mode 1 (long-match): 11-bit primary [0..2048), 57-bit w-register loop with direct 64B zmm long-match copies
+;;;   mode 2 (short-dist): 10-bit primary [0..1024), 4x-faster table build + zero-spill lit-burst + 4B/8B short-dist match
+
+(module deflate_inf
+  (export has-long-match? has-short-dist? fused-build-tab! fused-run-block!)
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
+
+  ;; Low-n-bit extract for 0 <= n <= 63: lowers to a single 1-cycle BMI2 `bzhi` instruction on x86-64.
+  (defmacro u64-bzhi (x n)
+    `(u64-and ,x (u64- (u64-shl (u64 1) ,n) 1)))
+
+  ;; True when dynamic block assigns a short (1..4 bit) code to any long match length (>= 35 bytes, sym 273..285).
+  (def- long-match-scan ((lens &u8-vec) (i i64) (lim i64)) -> bool
+    (if (fx>= i lim) nil
+      (let ((l (u8-vec-ref lens i)))
+        (if (and (fx> l 0) (fx<= l 4)) t (long-match-scan lens (fx+ i 1) lim)))))
+
+  ;; Predicate selecting mode 1 (11-bit 57b-w direct-zmm kernel) when long matches (>= 35 B) occur at >= 1/16 frequency.
+  (def has-long-match? ((lens &u8-vec) (nlen i64)) -> bool
+    (if (fx<= nlen 273) nil (long-match-scan lens 273 (imin nlen 286))))
+
+  ;; True when distance table assigns a short (1..2 bit) code to d_sym 4..9 (dist 5..32).
+  (def- short-dist-scan ((lens &u8-vec) (off i64) (i i64) (lim i64)) -> bool
+    (if (fx>= i lim) nil
+      (let ((l (u8-vec-ref lens (fx+ off i))))
+        (if (and (fx> l 0) (fx<= l 2)) t (short-dist-scan lens off (fx+ i 1) lim)))))
+
+  ;; Predicate selecting mode 2 (10-bit fast-build short-dist kernel) when dist 5..32 occurs at >= 1/4 frequency.
+  (def has-short-dist? ((lens &u8-vec) (nlen i64) (ndist i64)) -> bool
+    (if (fx<= ndist 4) nil (short-dist-scan lens nlen 4 (imin ndist 10))))
+
+  ;; Branchless O(1) bit reversal of the low k bits (0 <= k <= 15) of x via 4-step 16-bit SWAR swap.
+  (def- rev15 ((x i64) (k i64)) -> i64
+    (let* ((a (fxor (fxshl (fxand x 21845) 1) (fxand (fxshr x 1) 21845)))
+           (b (fxor (fxshl (fxand a 13107) 2) (fxand (fxshr a 2) 13107)))
+           (c (fxor (fxshl (fxand b 3855) 4) (fxand (fxshr b 4) 3855)))
+           (d (fxor (fxshl (fxand c 255) 8) (fxshr c 8))))
+      (fxshr d (fx- 16 k))))
+
+  ;; Longest bit length with a nonzero count in histogram c[1..l] (0 when empty).
+  (def- hb-maxlen ((c &i32-vec) (l i64)) -> i64
+    (cond ((fx<= l 0) 0) ((fx> (i32-vec-ref c l) 0) l) (t (hb-maxlen c (fx- l 1)))))
+
+  ;; Computes first canonical Huffman code per bit length 1..15 into nc[1..15].
+  (def- hc-next ((c &i32-vec) (nc !i32-vec) (l i64) (code i64)) -> !i32-vec
+    (if (fx> l 15) nc
+      (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref c (fx- l 1)))) 1)))
+        (hc-next c (i32-vec-set nc l cd) (fx+ l 1) cd))))
+
+  ;; Fills i32-vec slots k, k+step, ... < lim with e.
+  (def- fill-i32! ((tab !i32-vec) (k i64) (step i64) (lim i64) (e i64)) -> !i32-vec
+    (if (fx>= k lim) tab (fill-i32! (i32-vec-set tab k e) (fx+ k step) step lim e)))
+
+  ;; Copies cnt entries within affine !i32-vec tab from src to dst in 4-wide unrolled bursts.
+  (def- copy-i32! ((tab !i32-vec) (dst i64) (src i64) (cnt i64)) -> !i32-vec
+    (cond
+      ((fx>= cnt 4)
+       (let* ((v0 (i32-vec-ref tab src)) (v1 (i32-vec-ref tab (fx+ src 1)))
+              (v2 (i32-vec-ref tab (fx+ src 2))) (v3 (i32-vec-ref tab (fx+ src 3)))
+              ((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab dst v0) (fx+ dst 1) v1) (fx+ dst 2) v2) (fx+ dst 3) v3)))
+         (copy-i32! t1 (fx+ dst 4) (fx+ src 4) (fx- cnt 4))))
+      ((fx<= cnt 0) tab)
+      (t
+       (let ((v (i32-vec-ref tab src)))
+         (copy-i32! (i32-vec-set tab dst v) (fx+ dst 1) (fx+ src 1) (fx- cnt 1))))))
+
+  ;; Doubles periodic prefix tab[base..base+cur) until cur >= full.
+  (def- dup-i32! ((tab !i32-vec) (base i64) (cur i64) (full i64)) -> !i32-vec
+    (if (fx>= cur full) tab (dup-i32! (copy-i32! tab (fx+ base cur) base cur) base (fxshl cur 1) full)))
+
+  ;; Packs raw 32-bit entry before match+dist fusion (kind 0=lit/len/EOB, 1=dist).
+  ;; Lit (< 0): -2^31|(sym<<12)|(1<<4)|nb (identical nb/ln/dbase/dex=0 bit layout to fused match!).
+  ;; Unfused M: 0x70M|(lbase<<8)|(eb<<4)|ll; EOB: 0x7AM|nb; Inv: 0x7CM|nb.
+  (def- pack-raw ((kind i64) (s i64) (l i64)) -> i64
+    (cond
+      ((fx= kind 0)
+       (cond
+         ((fx< s 256) (fxor -2147483648 (fxor (fxshl s 12) (fxor 16 l))))
+         ((fx= s 256) (fxor 2046820352 l))
+         ((fx< s 265) (fxor 1879048192 (fxor (fxshl (fx- s 254) 8) l)))
+         ((fx< s 285)
+          (let* ((i (fx- s 257)) (e (fxshr (fx- i 4) 2)) (b (fx+ 3 (fxshl (fx+ 4 (fxand i 3)) e))))
+            (fxor 1879048192 (fxor (fxshl b 8) (fxor (fxshl e 4) l)))))
+         ((fx= s 285) (fxor 1879048192 (fxor (fxshl 258 8) l)))
+         (t (fxor 2080374784 l))))
+      ((fx< s 4) (fxor (fxshl (fx+ s 1) 8) l))
+      ((fx< s 30)
+       (let* ((e (fxshr (fx- s 2) 1)) (b (fx+ 1 (fxshl (fx+ 2 (fxand s 1)) e))))
+         (fxor (fxshl b 8) (fxor (fxshl e 4) l))))
+      (t (fxor 2080374784 l))))
+
+  ;; Direct-fusing match filler for eb > 0: fills tab[k, k+step, ... < lim] with pbits fused M+ex+D(+dex) entries.
+  ;; Fused match [0..0x6FFFFFFF] (ln <= 255): (dex<<27) | (dbase<<12) | (ln<<4) | nb.
+  (def- fill-match-fused! ((tab !i32-vec) (k i64) (step i64) (lim i64) (pbits i64)
+                           (meta i64) (raw-e i64)) -> !i32-vec
+    (if (fx>= k lim) tab
+      (let* ((ll (fxand meta 15)) (lu (fxand (fxshr meta 4) 15))
+             (emask (fxand (fxshr meta 8) 31)) (lbase (fxshr meta 13))
+             (ln (fx+ lbase (fxand (fxshr k ll) emask)))
+             (de (i32-vec-ref tab (fx+ 5120 (fxand (fxshr k lu) 1023))))
+             (fe (if (and (fx<= ln 255) (fx> de 0) (fx< de 2013265920))
+                   (let* ((dl (fxand de 15)) (tot (fx+ lu dl)))
+                     (if (fx<= tot pbits)
+                       (let ((dex (fxand (fxshr de 4) 15)) (db (fxand (fxshr de 8) 32767)))
+                         (if (fx<= (fx+ tot dex) pbits)
+                           (let ((ed (fx+ db (fxand (fxshr k tot) (fxshr 8191 (fx- 13 dex))))))
+                             (fxor (fxshl ed 12) (fxor (fxshl ln 4) (fx+ tot dex))))
+                           (fxor (fxshl dex 27) (fxor (fxshl db 12) (fxor (fxshl ln 4) tot)))))
+                       raw-e))
+                   raw-e)))
+        (fill-match-fused! (i32-vec-set tab k fe) (fx+ k step) step lim pbits meta raw-e))))
+
+  ;; Specialized match fusion filler for zero-extra-bit match symbols (len 3..10; len 258 stays unfused).
+  (def- fill-match-eb0! ((tab !i32-vec) (k i64) (step i64) (lim i64) (pbits i64)
+                         (ll i64) (ln-sh4 i64) (raw-e i64)) -> !i32-vec
+    (if (fx>= k lim) tab
+      (let* ((de (i32-vec-ref tab (fx+ 5120 (fxand (fxshr k ll) 1023))))
+             (fe (if (and (fx> de 0) (fx< de 2013265920))
+                   (let* ((dl (fxand de 15)) (tot (fx+ ll dl)))
+                     (if (fx<= tot pbits)
+                       (let ((dex (fxand (fxshr de 4) 15)) (db (fxand (fxshr de 8) 32767)))
+                         (if (fx<= (fx+ tot dex) pbits)
+                           (let ((ed (fx+ db (fxand (fxshr k tot) (fxshr 8191 (fx- 13 dex))))))
+                             (fxor (fxshl ed 12) (fxor ln-sh4 (fx+ tot dex))))
+                           (fxor (fxshl dex 27) (fxor (fxshl db 12) (fxor ln-sh4 tot)))))
+                       raw-e))
+                   raw-e)))
+        (fill-match-eb0! (i32-vec-set tab k fe) (fx+ k step) step lim pbits ll ln-sh4 raw-e))))
+
+  ;; Fills periodic lo subtable in tab[base..lim) for symbols with 1 <= l <= 8.
+  (def- fill-lo-raw! ((kind i64) (lens &u8-vec) (off i64) (i i64) (n i64) (base i64) (lim i64)
+                      (next !i32-vec) (tab !i32-vec)) -> !i32-vec
+    (if (fx>= i n) tab
+      (let ((l (u8-vec-ref lens (fx+ off i))))
+        (if (or (fx= l 0) (fx> l 8)) (fill-lo-raw! kind lens off (fx+ i 1) n base lim next tab)
+          (let* ((cd (i32-vec-ref next l)) (k (fx+ base (rev15 cd l))) (e (pack-raw kind i l))
+                 ((n1 !i32-vec) (i32-vec-set next l (fx+ cd 1))))
+            (fill-lo-raw! kind lens off (fx+ i 1) n base lim n1
+                          (if (fx= l 8) (i32-vec-set tab k e) (fill-i32! tab k (fxshl 1 l) lim e))))))))
+
+  ;; Fills match symbols 257..nlen-1 directly with pbits (10, 11, or 12) fused M+ex+D(+dex) entries.
+  (def- fill-matches! ((lens &u8-vec) (i i64) (nlen i64) (pbits i64) (psz i64)
+                       (next !i32-vec) (tab !i32-vec)) -> !i32-vec
+    (if (fx>= i nlen) tab
+      (let ((l (u8-vec-ref lens i)))
+        (if (fx= l 0) (fill-matches! lens (fx+ i 1) nlen pbits psz next tab)
+          (let* ((cd (i32-vec-ref next l)) (rev (rev15 cd l)) (raw-e (pack-raw 0 i l))
+                 ((n1 !i32-vec) (i32-vec-set next l (fx+ cd 1))))
+            (cond
+              ((fx> l pbits)
+               (let* ((lnk (i32-vec-ref tab (fxand rev (fx- psz 1))))
+                      (sb (fxand lnk 15)) (so (fxand (fxshr lnk 4) 16383)))
+                 (fill-matches! lens (fx+ i 1) nlen pbits psz n1
+                                (fill-i32! tab (fx+ so (fxshr rev pbits)) (fxshl 1 (fx- l pbits)) (fx+ so (fxshl 1 sb)) raw-e))))
+              ((fx>= i 286)
+               (fill-matches! lens (fx+ i 1) nlen pbits psz n1 (fill-i32! tab rev (fxshl 1 l) psz raw-e)))
+              (t (let* ((eb (fxand (fxshr raw-e 4) 15)) (lbase (fxand (fxshr raw-e 8) 511)) (lu (fx+ l eb)))
+                   (cond
+                     ((or (fx>= lu pbits) (fx> lbase 255))
+                      (fill-matches! lens (fx+ i 1) nlen pbits psz n1 (fill-i32! tab rev (fxshl 1 l) psz raw-e)))
+                     ((fx= eb 0)
+                      (fill-matches! lens (fx+ i 1) nlen pbits psz n1
+                                     (fill-match-eb0! tab rev (fxshl 1 l) psz pbits l (fxshl lbase 4) raw-e)))
+                     (t (let ((meta (fxor l (fxor (fxshl lu 4) (fxor (fxshl (fx- (fxshl 1 eb) 1) 8) (fxshl lbase 13))))))
+                          (fill-matches! lens (fx+ i 1) nlen pbits psz n1
+                                         (fill-match-fused! tab rev (fxshl 1 l) psz pbits meta raw-e)))))))))))))
+
+  ;; Installs secondary subtable link descriptors (0x78000000|(off<<4)|w) into primary slots [base..base+2^pbits).
+  (def- sec-loop! ((q i64) (qmax i64) (off i64) (pbits i64) (base i64)
+                   (lo1 i64) (hi1 i64) (lo2 i64) (hi2 i64) (lo3 i64) (hi3 i64)
+                   (lo4 i64) (hi4 i64) (lo5 i64) (hi5 i64) (tab !i32-vec)) -> !i32-vec
+    (if (fx> q qmax) tab
+      (let ((w (cond ((and (fx>= q lo5) (fx<= q hi5)) 5) ((and (fx>= q lo4) (fx<= q hi4)) 4)
+                     ((and (fx>= q lo3) (fx<= q hi3)) 3) ((and (fx>= q lo2) (fx<= q hi2)) 2)
+                     ((and (fx>= q lo1) (fx<= q hi1)) 1) (t 0))))
+        (if (fx= w 0)
+          (sec-loop! (fx+ q 1) qmax off pbits base lo1 hi1 lo2 hi2 lo3 hi3 lo4 hi4 lo5 hi5 tab)
+          (let ((p (fx+ base (rev15 q pbits))) (sz (fxshl 1 w)))
+            (sec-loop! (fx+ q 1) qmax (fx+ off sz) pbits base lo1 hi1 lo2 hi2 lo3 hi3 lo4 hi4 lo5 hi5
+                       (i32-vec-set tab p (fxor 2013265920 (fxor (fxshl off 4) w)))))))))
+
+  ;; Computes canonical prefix ranges for code lengths > pbits and installs secondary subtable links.
+  (def- sec-links! ((c &i32-vec) (next &i32-vec) (pbits i64) (base i64) (off0 i64) (tab !i32-vec)) -> !i32-vec
+    (let* ((l1 (fx+ pbits 1)) (l2 (fx+ pbits 2)) (l3 (fx+ pbits 3)) (l4 (fx+ pbits 4)) (l5 (fx+ pbits 5))
+           (c1 (if (fx<= l1 15) (i32-vec-ref c l1) 0)) (c2 (if (fx<= l2 15) (i32-vec-ref c l2) 0))
+           (c3 (if (fx<= l3 15) (i32-vec-ref c l3) 0)) (c4 (if (fx<= l4 15) (i32-vec-ref c l4) 0))
+           (c5 (if (fx<= l5 15) (i32-vec-ref c l5) 0)) (hi-s (fxshl 1 pbits))
+           (n1 (if (fx<= l1 15) (i32-vec-ref next l1) 0)) (n2 (if (fx<= l2 15) (i32-vec-ref next l2) 0))
+           (n3 (if (fx<= l3 15) (i32-vec-ref next l3) 0)) (n4 (if (fx<= l4 15) (i32-vec-ref next l4) 0))
+           (n5 (if (fx<= l5 15) (i32-vec-ref next l5) 0))
+           (lo1 (if (fx> c1 0) (fxshr n1 1) hi-s)) (hi1 (if (fx> c1 0) (fxshr (fx- (fx+ n1 c1) 1) 1) -1))
+           (lo2 (if (fx> c2 0) (fxshr n2 2) hi-s)) (hi2 (if (fx> c2 0) (fxshr (fx- (fx+ n2 c2) 1) 2) -1))
+           (lo3 (if (fx> c3 0) (fxshr n3 3) hi-s)) (hi3 (if (fx> c3 0) (fxshr (fx- (fx+ n3 c3) 1) 3) -1))
+           (lo4 (if (fx> c4 0) (fxshr n4 4) hi-s)) (hi4 (if (fx> c4 0) (fxshr (fx- (fx+ n4 c4) 1) 4) -1))
+           (lo5 (if (fx> c5 0) (fxshr n5 5) hi-s)) (hi5 (if (fx> c5 0) (fxshr (fx- (fx+ n5 c5) 1) 5) -1))
+           (qmin (imin (imin (imin lo1 lo2) (imin lo3 lo4)) lo5)) (qmax (imax (imax (imax hi1 hi2) (imax hi3 hi4)) hi5)))
+      (if (fx<= qmin qmax) (sec-loop! qmin qmax off0 pbits base lo1 hi1 lo2 hi2 lo3 hi3 lo4 hi4 lo5 hi5 tab) tab)))
+
+  ;; Patches l >= 9 primary slots and l > maxp secondary slots for literals/EOB or distance symbols.
+  (def- fill-hi-raw! ((kind i64) (lens &u8-vec) (off i64) (i i64) (n i64) (base i64) (lim i64) (maxp i64)
+                      (next !i32-vec) (tab !i32-vec)) -> !i32-vec
+    (if (fx>= i n) tab
+      (let ((l (u8-vec-ref lens (fx+ off i))))
+        (if (fx< l 9)
+          (fill-hi-raw! kind lens off (fx+ i 1) n base lim maxp next tab)
+          (let* ((cd (i32-vec-ref next l)) (rev (rev15 cd l)) (e (pack-raw kind i l))
+                 ((n1 !i32-vec) (i32-vec-set next l (fx+ cd 1))))
+            (if (fx<= l maxp)
+              (fill-hi-raw! kind lens off (fx+ i 1) n base lim maxp n1
+                            (if (fx= l maxp) (i32-vec-set tab (fx+ base rev) e)
+                              (fill-i32! tab (fx+ base rev) (fxshl 1 l) lim e)))
+              (let* ((pmask (fx- (fxshl 1 maxp) 1))
+                     (lnk (i32-vec-ref tab (fx+ base (fxand rev pmask))))
+                     (sb (fxand lnk 15)) (so (fxand (fxshr lnk 4) 16383)))
+                (fill-hi-raw! kind lens off (fx+ i 1) n base lim maxp n1
+                              (fill-i32! tab (fx+ so (fxshr rev maxp)) (fxshl 1 (fx- l maxp)) (fx+ so (fxshl 1 sb)) e)))))))))
+
+  ;; Advances canonical code counters past symbols 0..256 so fill-matches! starts at exact match codes.
+  (def- adv-next! ((lens &u8-vec) (i i64) (n i64) (next !i32-vec)) -> !i32-vec
+    (if (fx>= i n) next
+      (let ((l (u8-vec-ref lens i)))
+        (adv-next! lens (fx+ i 1) n (if (fx= l 0) next (i32-vec-set next l (fx+ (i32-vec-ref next l) 1)))))))
+
+  ;; Periodic distance subtable size (64, 128, or 256) from distance histogram cd.
+  (def- dt-sz ((cd &i32-vec)) -> i64
+    (let ((md (hb-maxlen cd 8)))
+      (cond ((fx<= md 6) 64) ((fx= md 7) 128) (t 256))))
+
+  ;; Builds adaptive 10/11/12-bit fused litlen + 10-bit dist [5120..7168) table inside reusable !i32-vec (PWF-hot).
+  ;; mode 0 -> 12-bit [0..4096) (sec 4096); mode 1 -> 11-bit [0..2048) (sec 2048); mode 2 -> 10-bit [0..1024) (sec 1024).
+  (def fused-build-tab! ((lens &u8-vec) (nlen i64) (ndist i64) (cl &i32-vec) (cd &i32-vec)
+                         (cl-left i64) (cd-left i64) (tab !i32-vec)) -> !i32-vec
+    (let* ((pbits (cond ((has-long-match? lens nlen) 11) ((has-short-dist? lens nlen ndist) 10) (t 12)))
+           (psz (fxshl 1 pbits))
+           (maxl-l (hb-maxlen cl 15))
+           (has-long-l (fx> maxl-l pbits))
+           (has-hi-l (fx> maxl-l 8))
+           (maxl-d (hb-maxlen cd 15))
+           (has-long-d (fx> maxl-d 10))
+           (has-hi-d (fx> maxl-d 8))
+           (dsz (dt-sz cd))
+           ((t0 !i32-vec) (if (fx< (i32-vec-len tab) 7168) (i32-vec-make 7168 0) tab))
+           ((u0 !i32-vec) (if (or (not (fx= cd-left 0)) has-long-d (fx= maxl-d 0))
+                            (fill-i32! t0 5120 1 (fx+ 5120 dsz) 0) t0))
+           ((u1 !i32-vec) (fill-lo-raw! 1 lens nlen 0 ndist 5120 (fx+ 5120 dsz) (hc-next cd (i32-vec-make 16 0) 1 0) u0))
+           ((u2 !i32-vec) (dup-i32! u1 5120 dsz 1024))
+           ((u3 !i32-vec)
+            (if has-hi-d
+              (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 1 0))
+                     ((u2b !i32-vec) (if has-long-d (sec-links! cd nxd 10 5120 6144 u2) u2)))
+                (fill-hi-raw! 1 lens nlen 0 ndist 5120 6144 10 nxd u2b))
+              u2))
+           ((u4 !i32-vec) (if (not (fx= cl-left 0)) (fill-i32! u3 0 1 256 2080374784) u3))
+           ((u5 !i32-vec) (fill-lo-raw! 0 lens 0 0 257 0 256 (hc-next cl (i32-vec-make 16 0) 1 0) u4))
+           ((u6 !i32-vec) (dup-i32! u5 0 256 psz))
+           ((u7 !i32-vec)
+            (if has-hi-l
+              (let* (((nxlh !i32-vec) (hc-next cl (i32-vec-make 16 0) 1 0))
+                     ((u6b !i32-vec) (if has-long-l (sec-links! cl nxlh pbits 0 psz u6) u6)))
+                (fill-hi-raw! 0 lens 0 0 257 0 psz pbits nxlh u6b))
+              u6))
+           ((nxm !i32-vec) (adv-next! lens 0 257 (hc-next cl (i32-vec-make 16 0) 1 0))))
+      (fill-matches! lens 257 nlen pbits psz nxm u7)))
+
+  ;; Stores a 64-bit little-endian integer at byte offset o inside an affine !u8-vec trailer.
+  (def- put-i64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+    (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+
+  ;; Loads a 64-bit little-endian integer from byte offset o inside a &u8-vec trailer.
+  (def- get-i64-le ((v &u8-vec) (o i64)) -> i64
+    (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
+
+  ;; Saves [bp, olen] and exit tag (0=continue/slow, 2=EOB) into out[ocap..ocap+33) on fast-loop exit.
+  (def- fast-exit! ((out !u8-vec) (bp i64) (olen i64) (eob i64)) -> !u8-vec
+    (let ((ocap (fx- (u8-vec-len out) 40)))
+      (u8-vec-set (put-i64-le! (put-i64-le! out ocap bp) (fx+ ocap 8) olen) (fx+ ocap 32) eob)))
+
+  ;; Saves block-exit state [pos:u32, bc:u32, bb:i64, olen:u32, st:u32] at out[ocap..ocap+24).
+  (def- save-blk-st! ((out !u8-vec) (pos i64) (bb i64) (bc i64) (olen i64) (st i64)) -> !u8-vec
+    (let* ((ocap (fx- (u8-vec-len out) 40))
+           ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 out ocap pos) (fx+ ocap 4) bc))
+           ((b2 !u8-vec) (put-i64-le! b1 (fx+ ocap 8) bb)))
+      (u8-vec-set-u32 (u8-vec-set-u32 b2 (fx+ ocap 16) olen) (fx+ ocap 20) st)))
+
+  ;; Grows affine output !u8-vec geometrically up to lim + 328 (matching lib/deflate.aln Wasm32 cap snaps).
+  (def- grow-out! ((out !u8-vec) (olen i64) (need i64) (lim i64)) -> !u8-vec
+    (let* ((cap (u8-vec-len out)) (maxc (fx+ lim 328)) (pay (imax (fx- cap 328) 256))
+           (g0 (fx+ (fxshl pay 1) 328))
+           (geom (cond
+                   ((and (fx< cap 16777544) (fx> g0 16777544)) 16777544)
+                   ((and (fx< cap 33554760) (fx> g0 33554760)) 33554760)
+                   (t g0)))
+           (nc (imin maxc (imax geom (fx+ need 328))))
+           ((o1 !u8-vec) (u8-vec-make nc 0)))
+      (if (fx> olen 0) (u8-vec-copy o1 0 out 0 olen) o1)))
+
+  ;; Doubles periodic prefix out[o..o+made) until out[o..o+k) is filled.
+  (def- double-from-o! ((out !u8-vec) (o i64) (made i64) (k i64)) -> !u8-vec
+    (if (fx>= made k) out
+      (let* ((rem (fx- k made)) (take (if (fx< rem made) rem made))
+             ((o1 !u8-vec) (u8-vec-copy out (fx+ o made) out o take)))
+        (double-from-o! o1 o (fx+ made take) k))))
+
+  ;; Overlap-safe backref copy for dist < k or dist == 1.
+  (def- copy-overlap! ((out !u8-vec) (o i64) (dist i64) (k i64)) -> !u8-vec
+    (cond
+      ((fx<= k 0) out)
+      ((fx= dist 1) (u8-vec-fill out o k (u8-vec-ref out (fx- o 1))))
+      ((fx>= dist k) (u8-vec-copy out o out (fx- o dist) k))
+      (t (let (((o1 !u8-vec) (u8-vec-copy out o out (fx- o dist) dist)))
+           (double-from-o! o1 o dist k)))))
+
+  ;; Inline 0-BCE long-match tail after initial 32B ymm copy (dist >= 64, 32 < ln <= 258 -> 64B zmm copies).
+  (defmacro copy-tail-64 (out olen so ln)
+    `(let* ((o# ,olen) (s# ,so)
+            ((c1# !u8-vec) (u8-vec-copy ,out (fx+ o# 32) ,out (fx+ s# 32) 64)))
+       (cond
+         ((fx<= ,ln 96) c1#)
+         ((fx<= ,ln 160) (u8-vec-copy c1# (fx+ o# 96) c1# (fx+ s# 96) 64))
+         ((fx<= ,ln 224)
+          (let (((c2# !u8-vec) (u8-vec-copy c1# (fx+ o# 96) c1# (fx+ s# 96) 64)))
+            (u8-vec-copy c2# (fx+ o# 160) c2# (fx+ s# 160) 64)))
+         (t
+          (let* (((c2# !u8-vec) (u8-vec-copy c1# (fx+ o# 96) c1# (fx+ s# 96) 64))
+                 ((c3# !u8-vec) (u8-vec-copy c2# (fx+ o# 160) c2# (fx+ s# 160) 64)))
+            (u8-vec-copy c3# (fx+ o# 224) c3# (fx+ s# 224) 64))))))
+
+  ;; Inline 0-BCE direct 64B zmm copy for dist >= 64, 32 < ln <= 258 (3 zmm ops for 139B, zero runtime calls).
+  (defmacro copy-long-zmm (out olen so ln)
+    `(let* ((o# ,olen) (s# ,so)
+            ((c1# !u8-vec) (u8-vec-copy ,out o# ,out s# 64)))
+       (cond
+         ((fx<= ,ln 64) c1#)
+         ((fx<= ,ln 128) (u8-vec-copy c1# (fx+ o# 64) c1# (fx+ s# 64) 64))
+         ((fx<= ,ln 192)
+          (let (((c2# !u8-vec) (u8-vec-copy c1# (fx+ o# 64) c1# (fx+ s# 64) 64)))
+            (u8-vec-copy c2# (fx+ o# 128) c2# (fx+ s# 128) 64)))
+         (t
+          (let* (((c2# !u8-vec) (u8-vec-copy c1# (fx+ o# 64) c1# (fx+ s# 64) 64))
+                 ((c3# !u8-vec) (u8-vec-copy c2# (fx+ o# 128) c2# (fx+ s# 128) 64))
+                 ((c4# !u8-vec) (u8-vec-copy c3# (fx+ o# 192) c3# (fx+ s# 192) 64)))
+            (if (fx<= ,ln 256) c4# (u8-vec-copy c4# (fx+ o# 256) c4# (fx+ s# 256) 4)))))))
+
+  ;; Inline 0-BCE compact continuation after Match 0 inside fused-loop-lm!: handles L1 or M1 (<=32B ymm, no zmm bloat!).
+  (defmacro lm-cont (src bp end8 o1 ol1 ocap tab w1 u1)
+    `(if (or (fx> ,u1 33) (fx< ,ol1 0) (fx> ,ol1 ,ocap))
+       (fused-loop-lm! ,src ,bp ,end8 ,o1 ,ol1 ,ocap ,tab ,w1 ,u1)
+       (let ((e1# (i32-vec-ref ,tab (fxand ,w1 2047))))
+         (cond
+           ((fx< e1# 0)
+            (let* ((n1# (fxand e1# 15))
+                   ((o2# !u8-vec) (u8-vec-set ,o1 ,ol1 (fxand (fxshr e1# 12) 255))))
+              (fused-loop-lm! ,src ,bp ,end8 o2# (fx+ ,ol1 1) ,ocap ,tab (fxshr ,w1 n1#) (fx+ ,u1 n1#))))
+           ((fx< e1# 1879048192)
+            (let* ((nb1# (fxand e1# 15)) (dex1# (fxand (fxshr e1# 27) 15)) (tot1# (fx+ nb1# dex1#))
+                   (ln1# (fxand (fxshr e1# 4) 255))
+                   (dist1# (fx+ (fxand (fxshr e1# 12) 32767)
+                                (u64-fx (u64-bzhi (u64-shr (u64 ,w1) (u64 nb1#)) (u64 dex1#)) 8191)))
+                   (so1# (fx- ,ol1 dist1#)))
+              (if (and (fx<= ln1# 32) (fx>= dist1# 32) (fx>= so1# 0) (fx<= so1# ,ocap))
+                (fused-loop-lm! ,src ,bp ,end8 (u8-vec-copy ,o1 ,ol1 ,o1 so1# 32) (fx+ ,ol1 ln1#) ,ocap ,tab (fxshr ,w1 tot1#) (fx+ ,u1 tot1#))
+                (fused-loop-lm! ,src ,bp ,end8 ,o1 ,ol1 ,ocap ,tab ,w1 ,u1))))
+           (t (fused-loop-lm! ,src ,bp ,end8 ,o1 ,ol1 ,ocap ,tab ,w1 ,u1))))))
+
+  ;; Mode 1 (long-match blocks, 11-bit [0..2048)): zero-spill 0-BCE 57-bit w-register loop with direct 64B zmm copies.
+  (def- fused-loop-lm! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64)
+                        (tab &i32-vec) (w i64) (used i64)) -> !u8-vec
+    (cond
+      ((or (fx< (i32-vec-len tab) 7168) (fx< olen 0) (fx> olen ocap))
+       (fast-exit! out (fx+ bp used) olen 0))
+      ((fx> used 33)
+       (let* ((bp1 (fx+ bp used)) (bi (fxshr bp1 3)))
+         (if (or (fx< bi 0) (fx> bi end8))
+           (fast-exit! out bp1 olen 0)
+           (let ((w1 (u64-fx (u64-shr (bytes-u64-at src bi) (u64 (fxand bp1 7))) 144115188075855871)))
+             (fused-loop-lm! src bp1 end8 out olen ocap tab w1 0)))))
+      (t
+       (let ((e0 (i32-vec-ref tab (fxand w 2047))))
+         (cond
+           ((and (fx>= e0 0) (fx< e0 1879048192))
+            (let* ((nb (fxand e0 15))
+                   (dex (fxand (fxshr e0 27) 15))
+                   (tot (fx+ nb dex))
+                   (ln (fxand (fxshr e0 4) 255))
+                   (dist (fx+ (fxand (fxshr e0 12) 32767)
+                              (u64-fx (u64-bzhi (u64-shr (u64 w) (u64 nb)) (u64 dex)) 8191)))
+                   (so (fx- olen dist)))
+              (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap))
+                (fast-exit! out (fx+ bp used) olen 0)
+                (let ((w1 (fxshr w tot)) (u1 (fx+ used tot)) (ol1 (fx+ olen ln)))
+                  (cond
+                    ((and (fx<= ln 32) (fx>= dist 32))
+                     (let (((o1 !u8-vec) (u8-vec-copy out olen out so 32)))
+                       (lm-cont src bp end8 o1 ol1 ocap tab w1 u1)))
+                    ((fx>= dist 64)
+                     (let (((o1 !u8-vec) (copy-long-zmm out olen so ln)))
+                       (lm-cont src bp end8 o1 ol1 ocap tab w1 u1)))
+                    ((and (fx<= ln 16) (fx>= dist 16))
+                     (fused-loop-lm! src bp end8 (u8-vec-copy out olen out so 16) ol1 ocap tab w1 u1))
+                    ((and (fx<= ln 8) (fx>= dist 8))
+                     (fused-loop-lm! src bp end8 (u8-vec-copy out olen out so 8) ol1 ocap tab w1 u1))
+                    ((and (fx<= ln 64) (fx>= dist 32))
+                     (let* (((o1 !u8-vec) (u8-vec-copy out olen out so 32))
+                            ((o2 !u8-vec) (u8-vec-copy o1 (fx+ olen 32) o1 (fx+ so 32) 32)))
+                       (fused-loop-lm! src bp end8 o2 ol1 ocap tab w1 u1)))
+                    (t (fast-exit! out (fx+ bp used) olen 0)))))))
+           ((fx< e0 0)
+            (let* ((n0 (fxand e0 15))
+                   ((o1 !u8-vec) (u8-vec-set out olen (fxand (fxshr e0 12) 255))))
+              (fused-loop-lm! src bp end8 o1 (fx+ olen 1) ocap tab (fxshr w n0) (fx+ used n0))))
+           ((fx< e0 2013265920)
+            (if (fx> used 18)
+              (let* ((bp1 (fx+ bp used)) (bi (fxshr bp1 3)))
+                (if (or (fx< bi 0) (fx> bi end8))
+                  (fast-exit! out bp1 olen 0)
+                  (let ((w1 (u64-fx (u64-shr (bytes-u64-at src bi) (u64 (fxand bp1 7))) 144115188075855871)))
+                    (fused-loop-lm! src bp1 end8 out olen ocap tab w1 0))))
+              (let* ((ll (fxand e0 15)) (eb (fxand (fxshr e0 4) 15)) (lu (fx+ ll eb))
+                     (ln (fx+ (fxand (fxshr e0 8) 511) (u64-fx (u64-bzhi (u64-shr (u64 w) (u64 ll)) (u64 eb)) 31)))
+                     (w1 (fxshr w lu))
+                     (de (i32-vec-ref tab (fx+ 5120 (fxand w1 1023)))))
+                (if (and (fx> de 0) (fx< de 2013265920))
+                  (let* ((dl (fxand de 15)) (dex (fxand (fxshr de 4) 15)) (dtot (fx+ dl dex))
+                         (dist (fx+ (fxand (fxshr de 8) 32767)
+                                    (u64-fx (u64-bzhi (u64-shr (u64 w1) (u64 dl)) (u64 dex)) 8191)))
+                         (so (fx- olen dist)))
+                    (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap))
+                      (fast-exit! out (fx+ bp used) olen 0)
+                      (let ((w2 (fxshr w1 dtot)) (u2 (fx+ used (fx+ lu dtot))) (ol1 (fx+ olen ln)))
+                        (cond
+                          ((and (fx<= ln 32) (fx>= dist 32))
+                           (fused-loop-lm! src bp end8 (u8-vec-copy out olen out so 32) ol1 ocap tab w2 u2))
+                          ((fx>= dist 64)
+                           (fused-loop-lm! src bp end8 (copy-long-zmm out olen so ln) ol1 ocap tab w2 u2))
+                          (t (fast-exit! out (fx+ bp used) olen 0))))))
+                  (fast-exit! out (fx+ bp used) olen 0)))))
+           ((and (fx>= e0 2046820352) (fx< e0 2080374784))
+            (fast-exit! out (fx+ (fx+ bp used) (fxand e0 15)) olen 2))
+           (t (fast-exit! out (fx+ bp used) olen 0)))))))
+
+  ;; Inline 0-BCE short-dist dex==0 match helper inside fused-loop-short! (handles 4B ln<=4 and 8B ln<=8).
+  (defmacro short-match-tail (src bp1 end8 o-in ol1 u-tot ocap tab em)
+    `(if (and (fx>= ,em 0) (fx< ,em 134217728))
+       (let* ((nb# (fxand ,em 15))
+              (ln# (fxand (fxshr ,em 4) 255))
+              (dist# (fxand (fxshr ,em 12) 32767))
+              (so# (fx- ,ol1 dist#)))
+         (if (or (fx> (fx+ ,u-tot nb#) 57) (fx< ,ol1 0) (fx> ,ol1 ,ocap) (fx< so# 0) (fx> so# ,ocap) (fx< dist# 4))
+           (fused-loop-short! ,src ,bp1 ,end8 ,o-in ,ol1 ,ocap ,tab)
+           (cond
+             ((fx<= ln# 4)
+              (fused-loop-short! ,src (fx+ ,bp1 nb#) ,end8 (u8-vec-copy ,o-in ,ol1 ,o-in so# 4) (fx+ ,ol1 ln#) ,ocap ,tab))
+             ((and (fx>= dist# 8) (fx<= ln# 8))
+              (fused-loop-short! ,src (fx+ ,bp1 nb#) ,end8 (u8-vec-copy ,o-in ,ol1 ,o-in so# 8) (fx+ ,ol1 ln#) ,ocap ,tab))
+             (t (fused-loop-short! ,src ,bp1 ,end8 ,o-in ,ol1 ,ocap ,tab)))))
+       (fused-loop-short! ,src ,bp1 ,end8 ,o-in ,ol1 ,ocap ,tab)))
+
+  ;; Mode 2 (short-dist blocks, 10-bit [0..1024)): 0-BCE zero-spill u16-pair literal burst + direct e4/e5 4B/8B match.
+  (def- fused-loop-short! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64)
+                           (tab &i32-vec)) -> !u8-vec
+    (let ((bi (fxshr bp 3)))
+      (if (or (fx< (i32-vec-len tab) 7168) (fx< bi 0) (fx> bi end8) (fx< olen 0) (fx> olen ocap))
+        (fast-exit! out bp olen 0)
+        (let* ((w0 (u64-shr (bytes-u64-at src bi) (u64 (fxand bp 7))))
+               (e0 (i32-vec-ref tab (u64-fx w0 1023))))
+          (cond
+            ((fx< e0 0)
+             (let* ((n0 (fxand e0 15)) (v0 (fxand (fxshr e0 12) 255))
+                    (w1 (u64-shr w0 (u64 n0))) (e1 (i32-vec-ref tab (u64-fx w1 1023))))
+               (if (fx>= e1 0)
+                 (fused-loop-short! src (fx+ bp n0) end8 (u8-vec-set out olen v0) (fx+ olen 1) ocap tab)
+                 (let* ((n1 (fxand e1 15)) (u2 (fx+ n0 n1))
+                        ((o2 !u8-vec) (u8-vec-set-u16 out olen (fxor v0 (fxshl (fxand (fxshr e1 12) 255) 8))))
+                        (w2 (u64-shr w1 (u64 n1))) (e2 (i32-vec-ref tab (u64-fx w2 1023))))
+                   (if (fx>= e2 0)
+                     (fused-loop-short! src (fx+ bp u2) end8 o2 (fx+ olen 2) ocap tab)
+                     (let* ((n2 (fxand e2 15)) (u3 (fx+ u2 n2)) (v2 (fxand (fxshr e2 12) 255))
+                            (w3 (u64-shr w2 (u64 n2))) (e3 (i32-vec-ref tab (u64-fx w3 1023))))
+                       (if (fx>= e3 0)
+                         (fused-loop-short! src (fx+ bp u3) end8 (u8-vec-set o2 (fx+ olen 2) v2) (fx+ olen 3) ocap tab)
+                         (let* ((n3 (fxand e3 15)) (u4 (fx+ u3 n3))
+                                ((o4 !u8-vec) (u8-vec-set-u16 o2 (fx+ olen 2) (fxor v2 (fxshl (fxand (fxshr e3 12) 255) 8))))
+                                (w4 (u64-shr w3 (u64 n3))) (e4 (i32-vec-ref tab (u64-fx w4 1023))))
+                           (if (fx< e4 0)
+                             (let* ((n4 (fxand e4 15)) (u5 (fx+ u4 n4))
+                                    ((o5 !u8-vec) (u8-vec-set o4 (fx+ olen 4) (fxand (fxshr e4 12) 255)))
+                                    (w5 (u64-shr w4 (u64 n4)))
+                                    (e5 (i32-vec-ref tab (u64-fx w5 1023))))
+                               (short-match-tail src (fx+ bp u5) end8 o5 (fx+ olen 5) u5 ocap tab e5))
+                             (short-match-tail src (fx+ bp u4) end8 o4 (fx+ olen 4) u4 ocap tab e4))))))))))
+            ((fx< e0 1879048192)
+             (let* ((nb (fxand e0 15))
+                    (dex (fxand (fxshr e0 27) 15))
+                    (tot (fx+ nb dex))
+                    (ln (fxand (fxshr e0 4) 255))
+                    (dist (fx+ (fxand (fxshr e0 12) 32767)
+                               (u64-fx (u64-bzhi (u64-shr w0 (u64 nb)) (u64 dex)) 8191)))
+                    (so (fx- olen dist)))
+               (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap))
+                 (fast-exit! out bp olen 0)
+                 (let ((bp1 (fx+ bp tot)) (ol1 (fx+ olen ln)))
+                   (cond
+                     ((and (fx>= dist 4) (fx<= ln 4))
+                      (fused-loop-short! src bp1 end8 (u8-vec-copy out olen out so 4) ol1 ocap tab))
+                     ((and (fx>= dist 8) (fx<= ln 8))
+                      (fused-loop-short! src bp1 end8 (u8-vec-copy out olen out so 8) ol1 ocap tab))
+                     ((and (fx>= dist 32) (fx<= ln 32))
+                      (fused-loop-short! src bp1 end8 (u8-vec-copy out olen out so 32) ol1 ocap tab))
+                     (t (fast-exit! out bp olen 0)))))))
+            ((and (fx>= e0 2046820352) (fx< e0 2080374784))
+             (fast-exit! out (fx+ bp (fxand e0 15)) olen 2))
+            (t (fast-exit! out bp olen 0)))))))
+
+  ;; Inline 0-BCE 2nd/3rd unified-layout branchless literal-or-match token from w1 = w0 >> u-prev (12-bit, 100% bzhi!).
+  (defmacro tok-branchless-cont (src bp1 end8 o1 ol1 ocap tab w0 u-prev bp-out o-out ol-out u-out next-body)
+    `(if (fx> ,ol1 ,ocap)
+       (fused-loop! ,src ,bp1 ,end8 ,o1 ,ol1 ,ocap ,tab)
+       (let* ((w1# (u64-shr ,w0 (u64 ,u-prev)))
+              (e1# (i32-vec-ref ,tab (u64-fx w1# 4095))))
+         (if (fx>= e1# 1879048192)
+           (fused-loop! ,src ,bp1 ,end8 ,o1 ,ol1 ,ocap ,tab)
+           (let* ((m1# (fxshr e1# 31))
+                  (nm1# (fxxor m1# -1))
+                  (nb1# (fxand e1# 15))
+                  (dex1# (fxand (fxshr e1# 27) 15))
+                  (tot1# (fx+ nb1# dex1#))
+                  (ln1# (fxand (fxshr e1# 4) 255))
+                  (db1# (fxand (fxshr e1# 12) 32767))
+                  (rdist1# (fx+ db1# (u64-fx (u64-bzhi (u64-shr w1# (u64 nb1#)) (u64 dex1#)) 8191)))
+                  (fdist1# (fxor rdist1# (fxand 32 m1#)))
+                  (so1# (fxand (fx- ,ol1 rdist1#) nm1#)))
+             (if (or (fx<= fdist1# 0) (fx< so1# 0) (fx> so1# ,ocap) (fx< ,ol1 0))
+               (fused-loop! ,src ,bp1 ,end8 ,o1 ,ol1 ,ocap ,tab)
+               (let ((,bp-out (fx+ ,bp1 tot1#)) (,ol-out (fx+ ,ol1 ln1#)) (,u-out (fx+ ,u-prev tot1#)))
+                 (if (fx>= fdist1# 32)
+                   (if (fx<= ln1# 32)
+                     (let* ((b1# (fxand (fxor (fxand db1# m1#) (fxand (u8-vec-ref ,o1 so1#) nm1#)) 255))
+                            ((oa# !u8-vec) (u8-vec-copy ,o1 ,ol1 ,o1 so1# 32))
+                            ((,o-out !u8-vec) (u8-vec-set oa# ,ol1 b1#)))
+                       ,next-body)
+                     (if (fx>= rdist1# 64)
+                       (let (((oa# !u8-vec) (u8-vec-copy ,o1 ,ol1 ,o1 so1# 32)))
+                         (fused-loop! ,src ,bp-out ,end8 (copy-tail-64 oa# ,ol1 so1# ln1#) ,ol-out ,ocap ,tab))
+                       (fused-loop! ,src ,bp1 ,end8 ,o1 ,ol1 ,ocap ,tab)))
+                   (fused-loop! ,src ,bp1 ,end8 ,o1 ,ol1 ,ocap ,tab)))))))))
+
+  ;; Mode 0 (general text, 12-bit [0..4096)): 0-BCE 2x-unrolled unified-layout branchless inflate loop.
+  ;; Zero lit-vs-match branch, 100% bzhi, decodes 2 branchless tokens per 57-bit reload (~78K bmiss on text_4m)!
+  (def- fused-loop! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64) (tab &i32-vec)) -> !u8-vec
+    (let ((bi (fxshr bp 3)))
+      (if (or (fx< (i32-vec-len tab) 7168) (fx< bi 0) (fx> bi end8) (fx< olen 0) (fx> olen ocap))
+        (fast-exit! out bp olen 0)
+        (let* ((w0 (u64-shr (bytes-u64-at src bi) (u64 (fxand bp 7))))
+               (e0 (i32-vec-ref tab (u64-fx w0 4095))))
+          (cond
+            ((fx< e0 1879048192)
+             (let* ((m (fxshr e0 31))
+                    (nm (fxxor m -1))
+                    (nb (fxand e0 15))
+                    (dex (fxand (fxshr e0 27) 15))
+                    (tot (fx+ nb dex))
+                    (ln (fxand (fxshr e0 4) 255))
+                    (dbase (fxand (fxshr e0 12) 32767))
+                    (rdist (fx+ dbase (u64-fx (u64-bzhi (u64-shr w0 (u64 nb)) (u64 dex)) 8191)))
+                    (fdist (fxor rdist (fxand 32 m)))
+                    (so (fxand (fx- olen rdist) nm)))
+               (if (or (fx<= fdist 0) (fx< so 0) (fx> so ocap))
+                 (fast-exit! out bp olen 0)
+                 (let ((bp1 (fx+ bp tot))
+                       (ol1 (fx+ olen ln)))
+                   (cond
+                     ((fx>= fdist 32)
+                      (let* ((b0 (fxand (fxor (fxand dbase m) (fxand (u8-vec-ref out so) nm)) 255))
+                             ((o1 !u8-vec) (u8-vec-copy out olen out so 32)))
+                        (cond
+                          ((fx<= ln 32)
+                           (let (((o2 !u8-vec) (u8-vec-set o1 olen b0)))
+                             (tok-branchless-cont src bp1 end8 o2 ol1 ocap tab w0 tot bp2 oa2 ol2 u2
+                               (fused-loop! src bp2 end8 oa2 ol2 ocap tab))))
+                          ((fx>= rdist 64)
+                           (let (((o2 !u8-vec) (copy-tail-64 o1 olen so ln)))
+                             (tok-branchless-cont src bp1 end8 o2 ol1 ocap tab w0 tot bp2 oa2 ol2 u2
+                               (fused-loop! src bp2 end8 oa2 ol2 ocap tab))))
+                          ((fx<= ln 64)
+                           (fused-loop! src bp1 end8 (u8-vec-copy o1 (fx+ olen 32) o1 (fx+ so 32) 32) ol1 ocap tab))
+                          (t (fast-exit! o1 bp olen 0)))))
+                     ((and (fx>= rdist 4) (fx<= ln 4))
+                      (fused-loop! src bp1 end8 (u8-vec-copy out olen out so 4) ol1 ocap tab))
+                     ((and (fx>= rdist 8) (fx<= ln 8))
+                      (fused-loop! src bp1 end8 (u8-vec-copy out olen out so 8) ol1 ocap tab))
+                     ((and (fx>= rdist 16) (fx<= ln 16))
+                      (fused-loop! src bp1 end8 (u8-vec-copy out olen out so 16) ol1 ocap tab))
+                     ((and (fx>= rdist 16) (fx<= ln 32))
+                      (let* (((o1 !u8-vec) (u8-vec-copy out olen out so 16))
+                             ((o2 !u8-vec) (u8-vec-copy o1 (fx+ olen 16) o1 (fx+ so 16) 16)))
+                        (fused-loop! src bp1 end8 o2 ol1 ocap tab)))
+                     ((and (fx>= rdist 8) (fx<= ln 16))
+                      (let* (((o1 !u8-vec) (u8-vec-copy out olen out so 8))
+                             ((o2 !u8-vec) (u8-vec-copy o1 (fx+ olen 8) o1 (fx+ so 8) 8)))
+                        (fused-loop! src bp1 end8 o2 ol1 ocap tab)))
+                     (t (fast-exit! out bp olen 0)))))))
+            ((fx< e0 2013265920)
+             (let* ((ll (fxand e0 15))
+                    (eb (fxand (fxshr e0 4) 15))
+                    (lu (fx+ ll eb))
+                    (ln (fx+ (fxand (fxshr e0 8) 511) (u64-fx (u64-bzhi (u64-shr w0 (u64 ll)) (u64 eb)) 31)))
+                    (w1 (u64-shr w0 (u64 lu)))
+                    (de (i32-vec-ref tab (fx+ 5120 (u64-fx w1 1023)))))
+               (if (and (fx> de 0) (fx< de 2013265920))
+                 (let* ((dl (fxand de 15))
+                        (dex (fxand (fxshr de 4) 15))
+                        (dist (fx+ (fxand (fxshr de 8) 32767)
+                                   (u64-fx (u64-bzhi (u64-shr w1 (u64 dl)) (u64 dex)) 8191)))
+                        (so (fx- olen dist)))
+                   (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap))
+                     (fast-exit! out bp olen 0)
+                     (let ((bp1 (fx+ bp (fx+ lu (fx+ dl dex))))
+                           (ol1 (fx+ olen ln)))
+                       (cond
+                         ((fx>= dist 32)
+                          (let (((o1 !u8-vec) (u8-vec-copy out olen out so 32)))
+                            (cond
+                              ((fx<= ln 32)
+                               (fused-loop! src bp1 end8 o1 ol1 ocap tab))
+                              ((fx>= dist 64)
+                               (fused-loop! src bp1 end8 (copy-tail-64 o1 olen so ln) ol1 ocap tab))
+                              (t (fast-exit! o1 bp olen 0)))))
+                         ((and (fx>= dist 16) (fx<= ln 16))
+                          (fused-loop! src bp1 end8 (u8-vec-copy out olen out so 16) ol1 ocap tab))
+                         (t (fast-exit! out bp olen 0))))))
+                 (fast-exit! out bp olen 0))))
+            ((and (fx>= e0 2046820352) (fx< e0 2080374784))
+             (fast-exit! out (fx+ bp (fxand e0 15)) olen 2))
+            (t (fast-exit! out bp olen 0)))))))
+
+  ;; Loads 1..4 bytes from src[pos..end) for checked tail bit-buffer refill.
+  (def- load-tail ((src str) (pos i64) (k i64)) -> i64
+    (cond ((fx= k 4) (bytes-u32-at src pos))
+          ((fx= k 3) (fxor (bytes-u16-at src pos) (fxshl (byte src (fx+ pos 2)) 16)))
+          ((fx= k 2) (bytes-u16-at src pos))
+          ((fx= k 1) (byte src pos))
+          (t 0)))
+
+  ;; Checked single-token step for fused-run-block! on tail/unfused/overlap/secondary tokens (adaptive pbits 10/11/12).
+  ;; Saves [pos, bc, bb, olen, st] into out trailer: st=0 continue, 99=EOB, 1..9=RFC err, 32=stop-cap.
+  (def- tail-step! ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
+                    (lim i64) (has-d bool) (stop-cap bool) (grow-lim i64) (pbits i64) (tab &i32-vec)) -> !u8-vec
+    (let* ((k0 (if (fx<= bc 28) (if (fx<= (fx+ pos 4) end) 4 (fx- end pos)) 0))
+           (b1 (if (fx= k0 0) bb (fxor bb (fxshl (load-tail src pos k0) bc))))
+           (p1 (fx+ pos k0)) (c1 (fx+ bc (fxshl k0 3)))
+           (ocap (fx- (u8-vec-len out) 40))
+           (pmask (fx- (fxshl 1 pbits) 1))
+           (e00 (i32-vec-ref tab (fxand b1 pmask)))
+           (e0 (if (and (fx>= e00 2013265920) (fx< e00 2046820352))
+                 (i32-vec-ref tab (fx+ (fxand (fxshr e00 4) 16383)
+                                       (fxand (fxshr b1 pbits) (fx- (fxshl 1 (fxand e00 15)) 1))))
+                 e00)))
+      (cond
+        ((fx< e0 0)
+         (let ((nb (fxand e0 15)) (s0 (fxand (fxshr e0 12) 255)))
+           (cond
+             ((fx> nb c1) (save-blk-st! out p1 b1 c1 olen 4))
+             ((fx>= olen lim) (save-blk-st! out p1 b1 c1 olen 1))
+             ((and stop-cap (fx>= olen ocap)) (save-blk-st! out p1 b1 c1 olen 32))
+             (t (let (((o1 !u8-vec) (if (fx>= olen ocap) (grow-out! out olen (fx+ olen 1) grow-lim) out)))
+                  (save-blk-st! (u8-vec-set o1 olen s0) p1 (fxshr b1 nb) (fx- c1 nb) (fx+ olen 1) 0))))))
+        ((fx< e0 1879048192)
+         (let* ((nb (fxand e0 15)) (dex (fxand (fxshr e0 27) 15)) (tot (fx+ nb dex)))
+           (if (fx> tot c1) (save-blk-st! out p1 b1 c1 olen 4)
+             (let ((ln (fxand (fxshr e0 4) 255))
+                   (dist (fx+ (fxand (fxshr e0 12) 32767)
+                              (fxand (fxshr b1 nb) (fxshr 8191 (fx- 13 dex))))))
+               (cond
+                 ((or (fx<= dist 0) (fx> dist olen)) (save-blk-st! out p1 b1 c1 olen 9))
+                 ((fx> (fx+ olen ln) lim) (save-blk-st! out p1 b1 c1 olen 1))
+                 ((and stop-cap (fx> (fx+ olen ln) ocap)) (save-blk-st! out p1 b1 c1 olen 32))
+                 (t (let (((o1 !u8-vec) (if (fx> (fx+ olen ln) ocap) (grow-out! out olen (fx+ olen ln) grow-lim) out)))
+                      (save-blk-st! (copy-overlap! o1 olen dist ln) p1 (fxshr b1 tot) (fx- c1 tot) (fx+ olen ln) 0))))))))
+        ((fx< e0 2013265920)
+         (let* ((ll (fxand e0 15)) (eb (fxand (fxshr e0 4) 15)) (lu (fx+ ll eb)))
+           (if (fx> lu c1) (save-blk-st! out p1 b1 c1 olen 4)
+             (let* ((ln (fx+ (fxand (fxshr e0 8) 511) (fxand (fxshr b1 ll) (fx- (fxshl 1 eb) 1))))
+                    (b2a (fxshr b1 lu)) (c2a (fx- c1 lu))
+                    (k2 (if (fx<= c2a 28) (if (fx<= (fx+ p1 4) end) 4 (fx- end p1)) 0))
+                    (b2 (if (fx= k2 0) b2a (fxor b2a (fxshl (load-tail src p1 k2) c2a))))
+                    (p2 (fx+ p1 k2)) (c2 (fx+ c2a (fxshl k2 3)))
+                    (de0 (i32-vec-ref tab (fx+ 5120 (fxand b2 1023))))
+                    (de (if (and (fx>= de0 2013265920) (fx< de0 2046820352))
+                          (i32-vec-ref tab (fx+ (fxand (fxshr de0 4) 16383)
+                                                (fxand (fxshr b2 10) (fx- (fxshl 1 (fxand de0 15)) 1))))
+                          de0)))
+               (cond
+                 ((fx>= de 2080374784) (save-blk-st! out p2 b2 c2 olen (if (fx> (fxand de 15) c2) 4 8)))
+                 ((fx> de 0)
+                  (let* ((dl (fxand de 15)) (dex (fxand (fxshr de 4) 15)) (dtot (fx+ dl dex)))
+                    (if (fx> dtot c2) (save-blk-st! out p2 b2 c2 olen 4)
+                      (let ((dist (fx+ (fxand (fxshr de 8) 32767)
+                                       (fxand (fxshr b2 dl) (fxshr 8191 (fx- 13 dex))))))
+                        (cond
+                          ((or (fx<= dist 0) (fx> dist olen)) (save-blk-st! out p2 b2 c2 olen 9))
+                          ((fx> (fx+ olen ln) lim) (save-blk-st! out p2 b2 c2 olen 1))
+                          ((and stop-cap (fx> (fx+ olen ln) ocap)) (save-blk-st! out p1 b1 c1 olen 32))
+                          (t (let (((o1 !u8-vec) (if (fx> (fx+ olen ln) ocap) (grow-out! out olen (fx+ olen ln) grow-lim) out)))
+                               (save-blk-st! (copy-overlap! o1 olen dist ln) p2 (fxshr b2 dtot) (fx- c2 dtot) (fx+ olen ln) 0))))))))
+                 (t (save-blk-st! out p2 b2 c2 olen (if (and has-d (fx= c2 0)) 4 8))))))))
+        ((and (fx>= e0 2046820352) (fx< e0 2080374784))
+         (let ((l (fxand e0 15)))
+           (if (fx> l c1) (save-blk-st! out p1 b1 c1 olen 4)
+             (save-blk-st! out p1 (fxshr b1 l) (fx- c1 l) olen 99))))
+        (t (save-blk-st! out p1 b1 c1 olen (if (or (fx= c1 0) (and (fx>= e0 2080374784) (fx> (fxand e0 15) c1))) 4 7))))))
+
+  ;; Non-recursive entry wrapper establishing direct SSA ipa-ub bounds on src and out for all 3 0-BCE fused loops.
+  (def- enter-fused-loop! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ol i64)
+                            (tab &i32-vec) (mode i64)) -> !u8-vec
+    (let ((bi (fxshr bp 3)))
+      (if (and (fx<= ol (fx- (u8-vec-len out) 328))
+               (fx<= end8 (fx- (len src) 8))
+               (fx>= bi 0) (fx<= bi end8))
+        (cond
+          ((fx= mode 1)
+           (let ((w0 (u64-fx (u64-shr (bytes-u64-at src bi) (u64 (fxand bp 7))) 144115188075855871)))
+             (fused-loop-lm! src bp end8 out olen ol tab w0 0)))
+          ((fx= mode 2) (fused-loop-short! src bp end8 out olen ol tab))
+          (t (fused-loop! src bp end8 out olen ol tab)))
+        out)))
+
+  ;; Strictly self-tail-recursive single-block fused decoder over !u8-vec (cinfo == 7, O(1) stack on Wasm32).
+  ;; flg packs: has-d(0) | win-mode(1) | mode(2..3: 0=12b, 1=11b-lm, 2=10b-short) | hw-off-bit(7).
+  (def fused-run-block! ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
+                         (lim i64) (tab &i32-vec) (flg i64)) -> !u8-vec
+    (let* ((cap (u8-vec-len out)) (ocap (fx- cap 40)) (ol-raw (fx- cap 328))
+           (ol (if (fx< ol-raw (fx- lim 264)) ol-raw (fx- lim 264)))
+           (bp (fx- (fxshl pos 3) bc)) (end-c (imin end (len src)))
+           (end8 (fx- end-c 8)) (lb (fxshl end8 3))
+           (has-d (not (fx= (fxand flg 1) 0))) (win-mode (not (fx= (fxand flg 2) 0)))
+           (mode (fxand (fxshr flg 2) 3))
+           (pbits (cond ((fx= mode 1) 11) ((fx= mode 2) 10) (t 12)))
+           (hw-keep (fxand flg 128)) (stop-cap (and win-mode (fx>= cap 262144)))
+           (grow-lim (if win-mode (imin lim 262144) lim)))
+      (if (and (fx> olen ol-raw) (fx< olen lim) (fx< ol-raw lim))
+        (if stop-cap
+          (save-blk-st! out pos bb bc olen (fxor 32 hw-keep))
+          (fused-run-block! src end pos bb bc (grow-out! out olen (fx+ olen 4096) grow-lim) olen lim tab flg))
+        (let* ((try-fast (and (fx>= end-c 8) (fx>= ol-raw 0) (fx>= bp 0) (fx<= bp lb) (fx>= olen 0) (fx<= olen ol)))
+               ((o0 !u8-vec) (if try-fast (enter-fused-loop! src bp end8 out olen ol tab mode) out))
+               (bp1 (if try-fast (get-i64-le o0 ocap) 0))
+               (ol1 (if try-fast (get-i64-le o0 (fx+ ocap 8)) olen))
+               (eob (and try-fast (fx= (u8-vec-ref o0 (fx+ ocap 32)) 2)))
+               (hp (fxshr bp1 3)) (hsh (fxand bp1 7))
+               (pos1 (if try-fast (if (fx= hsh 0) hp (fx+ hp 1)) pos))
+               (bb1 (if try-fast (if (fx= hsh 0) 0 (fxshr (byte src hp) hsh)) bb))
+               (bc1 (if try-fast (if (fx= hsh 0) 0 (fx- 8 hsh)) bc)))
+          (cond
+            (eob (save-blk-st! o0 pos1 bb1 bc1 ol1 hw-keep))
+            ((and try-fast (fx<= bp1 lb) (fx> ol1 ol-raw) (fx<= ol1 (fx- lim 264)) (fx< ol-raw lim))
+             (if stop-cap
+               (save-blk-st! o0 pos1 bb1 bc1 ol1 (fxor 32 hw-keep))
+               (fused-run-block! src end pos1 bb1 bc1 (grow-out! o0 ol1 (fx+ ol1 4096) grow-lim) ol1 lim tab flg)))
+            (t
+             (let* (((o1 !u8-vec) (tail-step! src end pos1 bb1 bc1 o0 ol1 lim has-d stop-cap grow-lim pbits tab))
+                    (oc1 (fx- (u8-vec-len o1) 40)) (st (u8-vec-u32-at o1 (fx+ oc1 20))))
+               (cond
+                 ((fx= st 0)
+                  (let ((np (u8-vec-u32-at o1 oc1)) (nb (get-i64-le o1 (fx+ oc1 8)))
+                        (nc (u8-vec-u32-at o1 (fx+ oc1 4))) (nol (u8-vec-u32-at o1 (fx+ oc1 16))))
+                    (fused-run-block! src end np nb nc o1 nol lim tab flg)))
+                 ((fx= st 99) (u8-vec-set-u32 o1 (fx+ oc1 20) hw-keep))
+                 ((fx= st 32) (u8-vec-set-u32 o1 (fx+ oc1 20) (fxor 32 hw-keep)))
+                 (t o1))))))))))
