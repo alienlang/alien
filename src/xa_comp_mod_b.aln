@@ -765,7 +765,10 @@
   (let* ((pr (xa-jit-aln-prep-fast uforms embed pm))
          (rchk (cdr pr))
          (mod1c (xa-jit-aln-fe-mod (car pr)))
-         (tr (xa-infer-types-mod-core (xa-infer-fixparams (xa-shake-mod mod1c nil)) t t t))
+         ;; Validate lexical OTel tokens before shaking, even when the default JIT erases tracing.
+         (mod1o (xa-otel-frontend-stage mod1c nil nil))
+         (mod1s (xa-otel-check-post-shake-caps (xa-shake-mod mod1o nil)))
+         (tr (xa-infer-types-mod-core (xa-infer-fixparams mod1s) t t t))
          (full (car tr))
          (gchk (cdr tr))
          (kept (xa-jit-aln-demand-shake full uforms entry))
