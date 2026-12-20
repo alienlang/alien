@@ -759,7 +759,7 @@ static void jpeg_one(const char *path) {
             JSAMPROW row = st->pix + (size_t)st->cinfo.output_scanline * rb;
             jpeg_read_scanlines(&st->cinfo, &row, 1);
           }
-          if (st->cinfo.out_color_space == JCS_CMYK) {
+          if (st->cinfo.out_color_space == JCS_CMYK && st->cinfo.saw_Adobe_marker) {
             for (size_t i = 0; i < tot; i++) st->pix[i] = (unsigned char)(255 - st->pix[i]);
           }
           jpeg_finish_decompress(&st->cinfo);
