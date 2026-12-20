@@ -1119,6 +1119,42 @@
       (res/ok-p (y/yaml-parse-opts doc-bytes (y/yaml-opts 25680 64 100000 100000 100 t)))
       (err-has? (y/yaml-parse-opts doc-bytes (y/yaml-opts 25679 64 100000 100000 100 t)) "max-bytes"))))
 
+;; Verifies 0..33B SWAR boundaries for YAML quoted/plain/block scalars, indents, control/DEL/UTF-8, and JSON emit
+;; with exact parsed value assertions.
+(def- swar16-yaml-len-ok? ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((pad (repeat-str "a" k))
+           (sp (repeat-str " " (if (fx> k 12) 12 k)))
+           (e2 (cat (bytes-byte 195) (bytes-byte 169)))
+           (doc (cat "dq: \"" pad "\\n" pad "\"\nsq: '" pad "''" pad "'\npl: " pad "x\n"
+                     "blk: |\n  " pad "\n  " pad "b\nm:\n" sp "k: 1\n"))
+           (base-kvs (list (cons "dq" (y/YStr (cat pad "\n" pad)))
+                           (cons "sq" (y/YStr (cat pad "'" pad)))
+                           (cons "pl" (y/YStr (cat pad "x")))
+                           (cons "blk" (y/YStr (cat pad "\n" pad "b\n")))))
+           (want-doc (y/YMap (if (fx= k 0)
+                               (append base-kvs (list (cons "m" (y/YNull)) (cons "k" (y/YInt 1))))
+                               (append base-kvs (list (cons "m" (y/YMap (list (cons "k" (y/YInt 1))))))))))
+           (u8-ok (cat e2 (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (doc-u8 (cat "dq: \"" pad u8-ok "\"\nsq: '" pad e2 "'\n"))
+           (want-u8 (y/YMap (list (cons "dq" (y/YStr (cat pad u8-ok))) (cons "sq" (y/YStr (cat pad e2))))))
+           (doc-ctrl (cat "dq: \"" pad (bytes-byte 1) "\"\n"))
+           (doc-del (cat "dq: \"" pad (bytes-byte 127) "\"\n"))
+           (doc-badu8 (cat "dq: \"" pad (bytes-byte 255) "\"\n")))
+      (and (match (y/yaml-parse doc)
+             ((res/Ok v)
+              (and (y/yaml-equal? v want-doc)
+                   (match (y/yaml-to-json-str v)
+                     ((res/Ok js) (and (car (j/json-parse js)) (ok-yval? (y/yaml-parse js) want-doc)))
+                     ((res/Err _) nil))))
+             ((res/Err _) nil))
+           (ok-yval? (y/yaml-parse doc-u8) want-u8)
+           (err-has? (y/yaml-parse doc-ctrl) "control")
+           (err-has? (y/yaml-parse doc-del) "control")
+           (err-has? (y/yaml-parse doc-badu8) "UTF-8")
+           (swar16-yaml-len-ok? (fx+ k 1))))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -1142,5 +1178,6 @@
       ((not (metric-boundary-pins)) "FAIL: metric-boundary-pins")
       ((not (empty-merge-and-null-key-pins)) "FAIL: empty-merge-and-null-key-pins")
       ((not (multiline-num-and-shape-budget-tests)) "FAIL: multiline-num-and-shape-budget")
+      ((not (swar16-yaml-len-ok? 0)) "FAIL: swar16-yaml-boundaries")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))

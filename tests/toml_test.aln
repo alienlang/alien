@@ -783,6 +783,45 @@
                (_ nil)))
             ((res/Err _) nil))))))
 
+;; Verifies 0..33B SWAR boundaries for basic, literal, multiline strings, control/DEL/UTF-8, and fmt-run with exact values.
+(def- swar16-toml-len-ok? ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((pad (rep "a" k))
+           (e2 (cat (bytes-byte 195) (bytes-byte 169)))
+           (doc (cat "b = \"" pad "\"\nl = '" pad "'\nmb = \"\"\"\n" pad "\\n\"\"x\"\"\"\n"
+                     "ml = '''\n" pad "'x''y'''\narr = [\"" pad "\", '" pad "'] # " pad "\n"))
+           (want-doc (toml/toml-table
+                       (list (cons "b" (toml/TStr pad))
+                             (cons "l" (toml/TStr pad))
+                             (cons "mb" (toml/TStr (cat pad "\n\"\"x")))
+                             (cons "ml" (toml/TStr (cat pad "'x''y")))
+                             (cons "arr" (toml/TArray (list (toml/TStr pad) (toml/TStr pad)))))))
+           (u8-ok (cat e2 (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (doc-u8 (cat "b = \"" pad u8-ok "\"\nml = '''" pad e2 "'''\n"))
+           (want-u8 (toml/toml-table
+                      (list (cons "b" (toml/TStr (cat pad u8-ok)))
+                            (cons "ml" (toml/TStr (cat pad e2))))))
+           (doc-ctrl (cat "ml = '''" pad (bytes-byte 1) "'''\n"))
+           (doc-del (cat "b = \"" pad (bytes-byte 127) "\"\n"))
+           (doc-mldel (cat "ml = '''" pad (bytes-byte 127) "'''\n"))
+           (doc-badu8 (cat "b = \"" pad (bytes-byte 255) "\"\n")))
+      (and (match (toml/toml-parse doc)
+             ((res/Ok v)
+              (and (toml/toml-equal? v want-doc)
+                   (match (toml/toml-format v)
+                     ((res/Ok s) (match (toml/toml-parse s) ((res/Ok v2) (toml/toml-equal? v2 want-doc)) ((res/Err _) nil)))
+                     ((res/Err _) nil))))
+             ((res/Err _) nil))
+           (match (toml/toml-parse doc-u8)
+             ((res/Ok vu) (toml/toml-equal? vu want-u8))
+             ((res/Err _) nil))
+           (res/err-p (toml/toml-parse doc-ctrl))
+           (res/err-p (toml/toml-parse doc-del))
+           (res/err-p (toml/toml-parse doc-mldel))
+           (res/err-p (toml/toml-parse doc-badu8))
+           (swar16-toml-len-ok? (fx+ k 1))))))
+
 ;; Builds a depth-d shared binary TArray DAG (2^d virtual leaves from d allocations) for O(1) identity equality checks.
 (def- mk-toml-dag ((d i64) (v toml/TomlVal)) -> toml/TomlVal
   (if (fx<= d 0) v (mk-toml-dag (fx- d 1) (toml/TArray (list v v)))))
@@ -800,6 +839,7 @@
                (t-string-chunk-blocks)
                (t-wasm-stack)
                (t-fast-path-regressions)
+               (ck "SWAR16 0..33B string/multiline/control/DEL/UTF-8 & fmt-run roundtrip" (swar16-toml-len-ok? 0))
                (ck "toml-equal? depth-40 shared TArray DAG runs in O(1)"
                    (and (toml/toml-equal? dag40 dag40)
                         (not (toml/toml-equal? dag40 (mk-toml-dag 40 (toml/toml-int 2)))))))))

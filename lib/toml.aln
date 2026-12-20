@@ -1429,8 +1429,9 @@
                 ((null xs)
                  (if (fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb) (fmt-run tail max-out (strbuf-push-str! sb "[]"))))
                 ((fx>= (strbuf-len sb) max-out) (strbuf-clear! sb))
-                (t (fmt-run (cons (FVal (car xs) (fx+ depth 1)) (cons (FArr (cdr xs) (fx+ depth 1)) tail))
-                            max-out (strbuf-push-byte! sb 91)))))
+                (t (let (((s1 !strbuf) (strbuf-push-byte! sb 91)))
+                     (fmt-run (cons (FVal (car xs) (fx+ depth 1)) (cons (FArr (cdr xs) (fx+ depth 1)) tail))
+                              max-out s1)))))
              ((TTable kvs)
               (cond
                 ((or (fx> (fx+ depth 1) (max-parse-depth)) (not (check-unique-small kvs kvs 0))) (strbuf-clear! sb))
@@ -1452,7 +1453,8 @@
            (cond
              ((null rest) (if (fx>= (strbuf-len sb) max-out) (strbuf-clear! sb) (fmt-run tail max-out (strbuf-push-byte! sb 93))))
              ((fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb))
-             (t (fmt-run (cons (FVal (car rest) depth) (cons (FArr (cdr rest) depth) tail)) max-out (strbuf-push-u16! sb 8236)))))
+             (t (let (((s1 !strbuf) (strbuf-push-u16! sb 8236)))
+                  (fmt-run (cons (FVal (car rest) depth) (cons (FArr (cdr rest) depth) tail)) max-out s1)))))
           ((FIt rest depth)
            (cond
              ((null rest) (if (fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb) (fmt-run tail max-out (strbuf-push-u16! sb 32032))))
