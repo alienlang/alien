@@ -13,12 +13,13 @@
 (import ml_mobile.gguf_pack_io :as pio)
 (import mlm_fixture_lib :as fl)
 (import mlm_test_common :as tc)
+(import wasm_protocol_test :as wpt)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "timing" (list "examples/ml_mobile/web/timing.html"))
-        (cons "driver" (list "tests/ml_mobile/wasm_protocol_test.mjs"))))
+        (cons "driver" (list "tests/ml_mobile/wasm_protocol_shim.mjs"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -302,24 +303,25 @@
              (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin llama-p) "") c)))
         (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))))
 
-;; Run wasm_protocol_test.mjs under one JS engine (node or bun).
+;; Run Pure-Alien wasm_protocol_test.aln via thin wasm_protocol_shim.mjs under one JS engine (node or bun).
 (def- run-js-engine ((name str) (eng (? str)) (ws str) (wr str) (ww str) (lp str) (wh str) (vp str) (ep str))
-  -> i64 (!io !exec)
+  -> i64 (!io !exec !try)
   (if (null eng)
     (tc/skip (cat "wasm protocol + E2E under " (cat name (cat ": " (cat name " not found")))))
-    (let ((r (sh/exec-cmd (list eng (input-of "driver") (input-of "loader") ws wr ww lp wh vp ep) "")))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] wasm_protocol") (not (s/contains (at r 1) "[FAIL]")))
-        (let* ((sk (if (s/contains (at r 1) "[SKIP]")
-                     (tc/skip (cat "wasm protocol relaxed under " (cat name ": engine lacks WebAssembly relaxed SIMD")))
-                     0))
-               (pass-ln (last-pass-line (s/split-lines (at r 1)) "")))
-          (print (cat "[PASS] wasm protocol + E2E under " (cat name (cat ": " pass-ln))))
-          sk)
-        (progn (print-err (cat "[FAIL] wasm protocol + E2E under " (cat name (cat ": " (cat (at r 1) (at r 2)))))) 1)))))
-
-;; Extract the [PASS] summary line from stdout.
-(def- last-pass-line ((ls (list str)) (cur str)) -> str
-  (if (null ls) cur (last-pass-line (cdr ls) (if (s/starts-with (car ls) "[PASS]") (car ls) cur))))
+    (let* ((res (wpt/run-wasm-protocol eng (input-of "driver") (input-of "loader") ws wr ww lp wh vp ep))
+           (tag (car res))
+           (msg (cdr res)))
+      (cond
+        ((fx= tag 0)
+         (print (cat "[PASS] wasm protocol + E2E under " (cat name (cat ": " msg))))
+         0)
+        ((fx= tag 2)
+         (let ((sk (tc/skip (cat "wasm protocol relaxed under " (cat name ": engine lacks WebAssembly relaxed SIMD")))))
+           (print (cat "[PASS] wasm protocol + E2E under " (cat name (cat ": " msg))))
+           sk))
+        (t
+         (print-err (cat "[FAIL] wasm protocol + E2E under " (cat name (cat ": " msg))))
+         1)))))
 
 ;; Verify browser loader and timing page exist and contain required Wave 3 symbols.
 (def- check-artifacts () -> i64 (!io !fs-ro)
@@ -334,7 +336,7 @@
       (progn (print-err "[FAIL] wasm artifacts missing required Wave 3 loader/timing markers") 1))))
 
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-wasm" (car rest)))

@@ -17,6 +17,7 @@
 (import mlm_test_common :as tc)
 (import w7_compiler_gaps :as w7g)
 (import w7_wasm_audit :as wwa)
+(import w7_wasm_test :as wwt)
 
 ;; The test and library files this suite executes, by group (audited by check-test-hygiene.aln).
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -27,7 +28,7 @@
         (cons "hosted-srcs" (list "tests/ml_mobile/w7_harness.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "a64-main" (list "tests/ml_mobile/w7_harness.c"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
-        (cons "wasm-driver" (list "tests/ml_mobile/w7_wasm_test.mjs"))))
+        (cons "wasm-driver" (list "tests/ml_mobile/w7_wasm_shim.mjs"))))
 
 ;; Return the file list for input group g.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
@@ -440,17 +441,15 @@
                (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: link failed: " (at l 2))) (cons "-" 1))
                (cons out 0)))))))))
 
-;; Run w7_wasm_test.mjs under one JS engine (node or bun) against pure-Alien generated vectors.
+;; Run Pure-Alien w7_wasm_test.aln via thin w7_wasm_shim.mjs under one JS engine (node or bun).
 (def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str)
-                       (c11-wasm str) (vec-file str) (extra-file str) (bench-bin str)) -> i64 (!io !exec)
+                       (c11-wasm str) (vec-file str) (extra-file str) (bench-bin str)) -> i64 (!io !fs-ro !exec !try)
   (if (null eng)
     (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
-    (let* ((r (sh/exec-cmd (list eng (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin) ""))
-           (c11-ok (or (equal c11-wasm "-") (s/contains (at r 1) "[PASS] w7 wasm32 c11 parity"))))
-      (print-child-lines (at r 1))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] w7_wasm_test") c11-ok)
+    (let ((rc (wwt/run-w7-wasm eng (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin)))
+      (if (fx= rc 0)
         (progn (print (cat "[PASS] w7 wasm32 under " (cat name ": canonical + ref_numerics vectors bit-exact ULP=0 + bench"))) 0)
-        (progn (print-err (cat "[FAIL] w7 wasm32 under " (cat name (cat ": " (at r 2))))) 1)))))
+        (progn (print-err (cat "[FAIL] w7 wasm32 under " name)) 1)))))
 
 ;; Emit canonical DQ8 vector file using test_kernels_bitexact.aln --emit-dq8; returns 0 on success.
 (def- emit-canonical-dq8 ((vec-file str)) -> i64 (!io !exec)
@@ -461,7 +460,7 @@
       (progn (print-err (cat "[FAIL] w7 canonical DQ8 vector emit: " (at r 2))) 1))))
 
 ;; Entry point: runs all Wave 7 builds, instruction audits, differential suites, and benchmarks.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-w7" (car rest)))
