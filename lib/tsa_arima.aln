@@ -223,13 +223,76 @@
          (if (f64= f p00) (filter2-steady x (f64-vec-set (f64-vec-set kv 5 p00) 6 l) (fx+ i 1) next0 next1 su sc1 du lc1)
            (filter2-loop x kv (fx+ i 1) next0 next1 f su sc1 du lc1))))))
 
-  ;; Unit-variance steady two-state loop once l == 0 and lc == 0: 8 f64 args stay in XMM0..XMM7 (zero boxing, #505 BCE).
-  (def- filter2-unit0 ((x f64-vec) (kv f64-vec) (i i64) (n i64) (mu f64) (a0 f64) (a1 f64) (ma f64)
-                       (m0 f64) (m1 f64) (ss f64) (sc f64)) -> (r/Result Filter str)
+  ;; 8-wide %zmm AR(2) filter chunk: rbuf[j] = (x[k0+j] - mu) - a0*(x[k0+j-1] - mu) - a1*(x[k0+j-2] - mu).
+  (def- ar2-zmm! ((x f64-vec) (rbuf !f64-vec) (k0 i64) (j i64) (m i64) (mu f64) (a0 f64) (a1 f64)) -> !f64-vec
+    (if (fx>= j m) rbuf
+      (let* ((k (fx+ k0 j))
+             (y0 (f64- (f64-vec-ref x k) mu))
+             (y1 (f64- (f64-vec-ref x (fx- k 1)) mu))
+             (y2 (f64- (f64-vec-ref x (fx- k 2)) mu)))
+        (ar2-zmm! x (f64-vec-set rbuf j (f64- (f64- y0 (f64* a0 y1)) (f64* a1 y2))) k0 (fx+ j 1) m mu a0 a1))))
+
+  ;; 4x recursive-doubling MA(1) IIR filter e_k = r_k + b*e_{k-1} with 4-lane deterministic block sum of squares
+  ;; (Kahan-merged across 512-sample chunks, ~1e-14 rel accuracy); stores (ep, sum_sq) at rbuf[512..513].
+  (def- ma1-blk4! ((rbuf !f64-vec) (bv f64-vec) (j i64) (m i64) (ep f64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (let ((b (f64-vec-ref bv 0)) (b2 (f64-vec-ref bv 1)) (b3 (f64-vec-ref bv 2)) (b4 (f64-vec-ref bv 3)))
+      (cond
+        ((fx<= (fx+ j 4) m)
+         (let* ((r0 (f64-vec-ref rbuf j)) (r1 (f64-vec-ref rbuf (fx+ j 1)))
+                (r2 (f64-vec-ref rbuf (fx+ j 2))) (r3 (f64-vec-ref rbuf (fx+ j 3)))
+                (d1 (f64+ (f64* r0 b) r1)) (d2 (f64+ (f64* d1 b) r2)) (d3 (f64+ (f64* d2 b) r3))
+                (e0 (f64+ (f64* ep b) r0)) (e1 (f64+ (f64* ep b2) d1))
+                (e2 (f64+ (f64* ep b3) d2)) (e3 (f64+ (f64* ep b4) d3)))
+           (ma1-blk4! rbuf bv (fx+ j 4) m e3
+             (f64+ (f64* e0 e0) s0) (f64+ (f64* e1 e1) s1) (f64+ (f64* e2 e2) s2) (f64+ (f64* e3 e3) s3))))
+        ((fx< j m)
+         (let ((e0 (f64+ (f64* ep b) (f64-vec-ref rbuf j))))
+           (ma1-blk4! rbuf bv (fx+ j 1) m e0 (f64+ (f64* e0 e0) s0) s1 s2 s3)))
+        (t (f64-vec-set (f64-vec-set rbuf 512 ep) 513 (f64+ (f64+ s0 s1) (f64+ s2 s3)))))))
+
+  ;; Chunked 512-lane L1d-resident unit-variance ARMA(2,1) driver (8-wide %zmm AR(2) + 4x recursive-doubling MA(1)).
+  (def- filter2-unit0-fast ((x f64-vec) (kv f64-vec) (rbuf !f64-vec) (bv f64-vec) (k0 i64) (n i64)
+                            (mu f64) (a0 f64) (a1 f64) (ma f64) (ep f64) (ss f64) (sc f64)) -> (r/Result Filter str)
+    (if (fx>= k0 n)
+      (let* ((yn1 (f64- (f64-vec-ref x (fx- n 1)) mu))
+             (yn2 (f64- (f64-vec-ref x (fx- n 2)) mu))
+             (m0 (f64+ (f64* a0 yn1) (f64+ (f64* a1 yn2) (f64* ma ep))))
+             (m1 (f64* a1 yn1)))
+        (filter2-done kv m0 m1 1.0 ss (lane2 kv lp)))
+      (let* ((left (fx- n k0)) (m (if (fx> left 512) 512 left))
+             ((r1 !f64-vec) (ar2-zmm! x rbuf k0 0 m mu a0 a1))
+             ((r2 !f64-vec) (ma1-blk4! r1 bv 0 m ep 0.0 0.0 0.0 0.0))
+             (ep1 (f64-vec-ref r2 512)) (csum (f64-vec-ref r2 513))
+             (v (f64- csum sc)) (su (f64+ ss v)))
+        (if (and (f64= (f64- ep1 ep1) 0.0) (f64= (f64- su su) 0.0))
+          (filter2-unit0-fast x kv r2 bv (fx+ k0 m) n mu a0 a1 ma ep1 su (f64- (f64- su ss) v))
+          (let* ((yp1 (f64- (f64-vec-ref x (fx- k0 1)) mu))
+                 (yp2 (f64- (f64-vec-ref x (fx- k0 2)) mu))
+                 (m0 (f64+ (f64* a0 yp1) (f64+ (f64* a1 yp2) (f64* ma ep))))
+                 (m1 (f64* a1 yp1)))
+            (filter2-unit0-scalar x kv k0 n mu a0 a1 ma m0 m1 ss sc))))))
+
+  ;; Scalar unit-variance steady two-state loop (used for short series, |ma| >= 1, or extreme-scale overflow fallback).
+  (def- filter2-unit0-scalar ((x f64-vec) (kv f64-vec) (i i64) (n i64) (mu f64) (a0 f64) (a1 f64) (ma f64)
+                              (m0 f64) (m1 f64) (ss f64) (sc f64)) -> (r/Result Filter str)
     (if (fx>= i n) (filter2-done kv m0 m1 1.0 ss (lane2 kv lp))
       (let* ((y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ee (f64* e e)) (v (f64- ee sc)) (su (f64+ ss v))
-             (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma e)))) (next1 (f64+ (f64* a1 y) 0.0)))
-        (filter2-unit0 x kv (fx+ i 1) n mu a0 a1 ma next0 next1 su (f64- (f64- su ss) v)))))
+             (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma e)))) (next1 (f64* a1 y)))
+        (filter2-unit0-scalar x kv (fx+ i 1) n mu a0 a1 ma next0 next1 su (f64- (f64- su ss) v)))))
+
+  ;; Unit-variance steady two-state entry: advances 2 steps to align lag-2 AR(2) window, then runs 8-wide %zmm + 4x IIR.
+  (def- filter2-unit0 ((x f64-vec) (kv f64-vec) (i i64) (n i64) (mu f64) (a0 f64) (a1 f64) (ma f64)
+                       (m0 f64) (m1 f64) (ss f64) (sc f64)) -> (r/Result Filter str)
+    (if (and (fx>= (fx- n i) 32) (f64< (f64* ma ma) 0.999999))
+      (let* ((y0 (f64- (f64-vec-ref x i) mu)) (e0 (f64- y0 m0)) (v0 (f64- (f64* e0 e0) sc))
+             (s1 (f64+ ss v0)) (c1 (f64- (f64- s1 ss) v0))
+             (n0 (f64+ (f64* a0 y0) (f64+ m1 (f64* ma e0))))
+             (y1 (f64- (f64-vec-ref x (fx+ i 1)) mu)) (e1 (f64- y1 n0)) (v1 (f64- (f64* e1 e1) c1))
+             (s2 (f64+ s1 v1)) (c2 (f64- (f64- s2 s1) v1))
+             (b (f64- 0.0 ma)) (b2 (f64* b b)) (b3 (f64* b2 b)) (b4 (f64* b2 b2))
+             (bv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 b) 1 b2) 2 b3) 3 b4)))
+        (filter2-unit0-fast x kv (f64-vec-make 514 0.0) bv (fx+ i 2) n mu a0 a1 ma e1 s2 c2))
+      (filter2-unit0-scalar x kv i n mu a0 a1 ma m0 m1 ss sc)))
 
   ;; Steady two-state loop for p != 1 with 6 f64 args (unboxed XMM CC, #505 BCE on x, zero p == 1 branch).
   (def- filter2-gen ((x f64-vec) (kv f64-vec) (i i64) (n i64) (m0 f64) (m1 f64) (ss f64) (sc f64) (ld f64) (lc f64))
