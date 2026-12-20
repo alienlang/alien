@@ -1,7 +1,7 @@
 ;;; Internal byte scanner shared by the JSON, JSON-RPC, and SSE codecs.
 
 (module json_scan
-  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p)
+  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64!)
 
   ;; High-bit broadcast constant 0x8080808080808080 for 8-byte/16-byte u64 ASCII SWAR scans.
   (defmacro swar8-msb () (* 128 72340172838076673))
@@ -207,4 +207,37 @@
   ;; Returns t iff the entire byte string s is valid RFC 3629 UTF-8.
   (def valid-utf8-p ((s str)) -> bool
     (let ((n (len s)))
-      (if (fx< n 16) (valid-utf8-range-impl s 0 n) (fx= (scan-utf8-full s 0 n) n)))))
+      (if (fx< n 16) (valid-utf8-range-impl s 0 n) (fx= (scan-utf8-full s 0 n) n))))
+
+  ;; Emits fractional digits of r using descending power-of-10 divisor dv, stopping once remainder hits 0.
+  (def- push-frac6! ((out !strbuf) (r i64) (dv i64)) -> !strbuf
+    (let* ((d (fx/ r dv)) (rem (fx- r (fx* d dv)))
+           ((o1 !strbuf) (strbuf-push-byte! out (fx+ 48 d))))
+      (if (or (fx= rem 0) (fx= dv 1)) o1 (push-frac6! o1 rem (fx/ dv 10)))))
+
+  ;; Zero-allocation exact fixed-point f64 JSON emitter for 1..2-decimal values in [0.01,1e6) and 1..6-decimal values
+  ;; in [0.01,1000); verifies exact binary64 roundtrip before emitting, falling back to Ryu f64->str otherwise.
+  (def strbuf-push-json-f64! ((x f64) (out !strbuf)) -> !strbuf
+    (if (not (and (f64= x x) (f64= (f64- x x) 0.0)))
+      (strbuf-push-u32! out 1819047278)
+      (let* ((neg (f64< x 0.0))
+              (ax (if neg (f64- 0.0 x) x)))
+         (if (and (not (f64< ax 0.01)) (f64< ax 1000000.0))
+           (let ((c2 (f64->int (f64+ (f64* ax 100.0) 0.5))))
+             (cond
+               ((and (fx> c2 0) (f64= (f64/ (f64 c2) 100.0) ax))
+                (let* ((q (fx/ c2 100)) (r (fx- c2 (fx* q 100)))
+                       ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q)))
+                  (if (fx= r 0) (strbuf-push-u16! o1 12334)
+                    (let* ((d0 (fx/ r 10)) (d1 (fx- r (fx* d0 10))))
+                      (if (fx= d1 0) (strbuf-push-u16! o1 (fxor 46 (fxshl (fx+ 48 d0) 8)))
+                        (strbuf-push-byte! (strbuf-push-u16! o1 (fxor 46 (fxshl (fx+ 48 d0) 8))) (fx+ 48 d1)))))))
+               ((f64< ax 1000.0)
+                (let ((c6 (f64->int (f64+ (f64* ax 1000000.0) 0.5))))
+                  (if (and (fx>= c6 10000) (f64= (f64/ (f64 c6) 1000000.0) ax))
+                    (let* ((q (fx/ c6 1000000)) (r (fx- c6 (fx* q 1000000)))
+                           ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q)))
+                      (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! (strbuf-push-byte! o1 46) r 100000)))
+                    (strbuf-push-str! out (f64->str x)))))
+               (t (strbuf-push-str! out (f64->str x)))))
+           (strbuf-push-str! out (f64->str x)))))))

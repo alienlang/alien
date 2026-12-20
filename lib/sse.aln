@@ -1017,9 +1017,32 @@
   ;; Zero-allocation fused streaming OpenAI SSE scanner for parse-openai-stream
   ;; ---------------------------------------------------------------------------
 
+  ;; Unboxed 8-byte u64 SWAR JSON-special test: non-zero iff any lane is < 0x20, '"', '\\', or >= 0x80; ctz/8 is exact first hit.
+  (defmacro oa-swar-bad-u64 (w)
+    (let ((c20 (* 32 72340172838076673))
+          (c22 (* 34 72340172838076673))
+          (c5c (* 92 72340172838076673))
+          (c01 72340172838076673)
+          (c80 (* 128 72340172838076673)))
+      `(let* ((su--w ,w)
+              (su--a (u64-or su--w (u64- su--w ,c20)))
+              (su--b (u64-or su--a (u64- (u64-xor su--w ,c22) ,c01)))
+              (su--c (u64-or su--b (u64- (u64-xor su--w ,c5c) ,c01))))
+         (u64-and su--c ,c80))))
+
+  ;; Inline 8-byte u64 SWAR JSON-special fast path: zero function call for <= 7B keys/tokens, SIMD fallback past 8B.
+  (defmacro oa-find-special-m (s p end)
+    `(let ((fs--p ,p) (fs--e ,end))
+       (if (fx<= (fx+ fs--p 8) fs--e)
+         (let ((fs--m (oa-swar-bad-u64 (bytes-u64-at ,s fs--p))))
+           (if (not (u64= fs--m 0))
+             (fx+ fs--p (fxshr (i64-ctz fs--m) 3))
+             (bytes-find-json-special ,s (fx+ fs--p 8) fs--e)))
+         (bytes-find-json-special ,s fs--p fs--e))))
+
   ;; Scans a JSON string body after opening '"', returning (values next-pos has-escape) or (-1 nil) on error or \u.
   (def- oa-scan-str ((s str) (p i64) (end i64) (esc bool)) -> (values i64 bool)
-    (let ((j (bytes-find-json-special s p end)))
+    (let ((j (oa-find-special-m s p end)))
       (if (fx>= j end)
         (values -1 nil)
         (let ((b (byte s j)))
@@ -1159,12 +1182,18 @@
 
   ;; Advances past ',' (returns next-pos >= 0) or '}' (returns -2 - next-pos <= -2) after one object member, or -1 on error.
   (def- oa-after-member ((s str) (pos i64) (end i64)) -> i64
-    (let ((q (skip-ws s pos end)))
-      (cond
-        ((fx>= q end) -1)
-        ((fx= (byte s q) 44) (fx+ q 1))
-        ((fx= (byte s q) 125) (fx- -2 (fx+ q 1)))
-        (t -1))))
+    (if (fx>= pos end) -1
+      (let ((b0 (byte s pos)))
+        (cond
+          ((fx= b0 44) (fx+ pos 1))
+          ((fx= b0 125) (fx- -2 (fx+ pos 1)))
+          ((fx> b0 32) -1)
+          (t (let ((q (skip-ws s pos end)))
+               (cond
+                 ((fx>= q end) -1)
+                 ((fx= (byte s q) 44) (fx+ q 1))
+                 ((fx= (byte s q) 125) (fx- -2 (fx+ q 1)))
+                 (t -1))))))))
 
   ;; Self-tail-recursive step after one delta member in oa-scan-delta (keeps O(1) Wasm32 stack without mutual recursion).
   (defmacro oa-delta-step (pos1 fl1 cs1 ce1 cesc1)
@@ -1180,7 +1209,7 @@
       (if (or (fx>= p end) (not (fx= (byte s p) 34)))
         (values -1 -1 -1 nil)
         (let* ((ks (fx+ p 1))
-               (ke (bytes-find-json-special s ks end)))
+               (ke (oa-find-special-m s ks end)))
           (if (or (fx>= ke end) (not (fx= (byte s ke) 34)))
             (values -1 -1 -1 nil)
             (let ((cp (skip-ws s (fx+ ke 1) end)))
@@ -1228,7 +1257,7 @@
       (if (or (fx>= p end) (not (fx= (byte s p) 34)))
         (values -1 0 -1 -1 nil)
         (let* ((ks (fx+ p 1))
-               (ke (bytes-find-json-special s ks end)))
+               (ke (oa-find-special-m s ks end)))
           (if (or (fx>= ke end) (not (fx= (byte s ke) 34)))
             (values -1 0 -1 -1 nil)
             (let ((cp (skip-ws s (fx+ ke 1) end)))
@@ -1305,18 +1334,20 @@
   ;; Scans top-level members of an OpenAI chunk object, returning (values status cstart cend has-esc).
   ;; status: 0 = fallback to json/parse-range, 1 = valid with no choice-0 content, 2 = valid with choice-0 content slice.
   (def- oa-scan-top ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64) (cesc bool)) -> (values i64 i64 i64 bool)
-    (let ((p (skip-ws s i end)))
+    (let ((p (if (and (fx< i end) (fx= (byte s i) 34)) i (skip-ws s i end))))
       (if (or (fx>= p end) (not (fx= (byte s p) 34)))
         (values 0 -1 -1 nil)
         (let* ((ks (fx+ p 1))
-               (ke (bytes-find-json-special s ks end)))
+               (ke (oa-find-special-m s ks end)))
           (if (or (fx>= ke end) (not (fx= (byte s ke) 34)))
             (values 0 -1 -1 nil)
-            (let ((cp (skip-ws s (fx+ ke 1) end)))
+            (let* ((c0 (fx+ ke 1))
+                   (cp (if (and (fx< c0 end) (fx= (byte s c0) 58)) c0 (skip-ws s c0 end))))
               (if (or (fx>= cp end) (not (fx= (byte s cp) 58)))
                 (values 0 -1 -1 nil)
-                (let ((vp (skip-ws s (fx+ cp 1) end))
-                      (klen (fx- ke ks)))
+                (let* ((v0 (fx+ cp 1))
+                       (vp (if (and (fx< v0 end) (fx> (byte s v0) 32)) v0 (skip-ws s v0 end)))
+                       (klen (fx- ke ks)))
                   (cond
                     ((and (fx= klen 7)
                           (fx= (bytes-u32-at s ks) 1768908899)
@@ -1360,88 +1391,8 @@
                         (oa-top-step (fx+ vp 5) (fxor flags 2) cs ce cesc))
                        (t (values 0 -1 -1 nil))))
                     (t
-                     (let ((nx (oa-skip-val s vp end 1)))
+                     (let ((nx (oa-skip-top-val s vp end)))
                        (if (fx< nx 0) (values 0 -1 -1 nil) (oa-top-step nx flags cs ce cesc)))))))))))))
-
-  ;; Entry point for zero-allocation OpenAI chunk scanning over s[pos..end).
-  (def- oa-fast-chunk ((s str) (pos i64) (end i64)) -> (values i64 i64 i64 bool)
-    (let ((p (skip-ws s pos end)))
-      (if (or (fx>= p end) (not (fx= (byte s p) 123)))
-        (values 0 -1 -1 nil)
-        (let ((p1 (skip-ws s (fx+ p 1) end)))
-          (if (and (fx< p1 end) (fx= (byte s p1) 125))
-            (if (fx= (skip-ws s (fx+ p1 1) end) end) (values 1 -1 -1 nil) (values 0 -1 -1 nil))
-            (oa-scan-top s p1 end 0 -1 -1 nil))))))
-
-  ;; Slow-path choice validation and choice-0 accumulation on a decoded choices vector for parse-openai-stream.
-  (def- (stream-apply-choices v) ((choices (vec v)) (i i64) (n i64) (c0-rev (list str)) (tc-map (map i64 (SseMap v))))
-    -> (values bool str (map i64 (SseMap v)) str)
-    (if (fx>= i n)
-      (let ((added (cond ((null c0-rev) "") ((null (cdr c0-rev)) (car c0-rev)) (t (string-join (reverse c0-rev) "")))))
-        (values t added tc-map ""))
-      (let ((choice (at choices i)))
-        (if (not (mapp choice))
-          (values nil "" tc-map "SSE choices entry must be an object")
-          (let* (((cm (SseMap v)) (sse-node choice))
-                 (idx-val (get cm "index"))
-                 (has-idx (and (not (null idx-val)) (not (json/json-null-p idx-val)))))
-            (if (and has-idx (not (nonneg-fixnum-p idx-val)))
-              (values nil "" tc-map "SSE choice index must be a non-negative integer")
-              (bind ((fr-ok bool) (fr str)) (opt-str-field cm "finish_reason" "SSE choice.finish_reason must be a string or null")
-                (if (not fr-ok)
-                  (values nil "" tc-map fr)
-                  (let (((cidx i64) (if has-idx (sse-node idx-val) 0))
-                        (delta-val (get cm "delta")))
-                    (cond
-                      ((or (null delta-val) (json/json-null-p delta-val))
-                       (stream-apply-choices choices (fx+ i 1) n c0-rev tc-map))
-                      ((not (mapp delta-val))
-                       (values nil "" tc-map "SSE choice delta must be an object"))
-                      (t
-                       (let* (((dm (SseMap v)) (sse-node delta-val))
-                              (cv (get dm "content"))
-                              (has-c (and (not (null cv)) (not (json/json-null-p cv)))))
-                         (if (and has-c (not (stringp cv)))
-                           (values nil "" tc-map "SSE delta.content must be a string or null")
-                           (let ((c0-next (if (and has-c (fx= cidx 0) (fx> (len (str cv)) 0))
-                                            (cons (str cv) c0-rev)
-                                            c0-rev))
-                                 (tcs-val (get dm "tool_calls")))
-                             (cond
-                               ((or (null tcs-val) (json/json-null-p tcs-val))
-                                (stream-apply-choices choices (fx+ i 1) n c0-next tc-map))
-                               ((not (vecp tcs-val))
-                                (values nil "" tc-map "SSE delta.tool_calls must be an array"))
-                               (t
-                                (let (((tcs (vec v)) (sse-node tcs-val)))
-                                  (bind ((tok bool) (tc1 (map i64 (SseMap v))) (terr str))
-                                        (merge-tool-calls-loop tcs 0 (len tcs) (if (fx= cidx 0) tc-map (make-map)))
-                                    (if (not tok)
-                                      (values nil "" tc-map terr)
-                                      (stream-apply-choices choices (fx+ i 1) n c0-next (if (fx= cidx 0) tc1 tc-map)))))))))))))))))))))
-
-  ;; Slow-path JSON decode and validation for one OpenAI SSE data slice s[pos..end).
-  ;; Returns (values ok added-content next-tc-map err-msg).
-  (def- (stream-handle-slow v) ((s str) (pos i64) (end i64) (tc-map (map i64 (SseMap v))))
-    -> (values bool str (map i64 (SseMap v)) str)
-    (let (((pr (pair bool v)) (json/parse-range s pos end)))
-      (cond
-        ((null (car pr)) (values nil "" tc-map (cat "malformed SSE JSON: " (str (cdr pr)))))
-        ((not (mapp (cdr pr))) (values nil "" tc-map "SSE JSON payload must be an object"))
-        (t
-         (let* (((obj (SseMap v)) (sse-node (cdr pr)))
-                (err (get obj "error")))
-           (if (and (not (null err)) (not (json/json-null-p err)) (not (json/json-false-p err)))
-             (values nil "" tc-map (format-stream-error err))
-             (let ((choices (get obj "choices")))
-               (cond
-                 ((or (null choices) (json/json-null-p choices)) (values t "" tc-map ""))
-                 ((not (vecp choices)) (values nil "" tc-map "SSE choices field must be an array"))
-                 (t
-                  (let (((cv (vec v)) (sse-node choices)))
-                    (if (fx= (len cv) 0)
-                      (values t "" tc-map "")
-                      (stream-apply-choices cv 0 (len cv) nil tc-map))))))))))))
 
   ;; Evaluates one OpenAI SSE data slice ds[d0..d1) without calling back into parse-openai-scan.
   ;; Returns (values tag cs ce cesc added next-tc emsg): tag 0=[DONE], 1=empty, 2=fast-slice, 3=slow-added, -1=err.
@@ -1526,6 +1477,55 @@
               (t
                (parse-openai-scan s next-pos n lf cr lines d0 d1 data-sb content-sb tc-map))))))))
 
+  ;; Slow-path choice validation and choice-0 accumulation on a decoded choices vector for parse-openai-stream.
+  ;; Preserves exact OpenAI SSE delta content ordering and tool-call merging across non-fast chunks.
+  ;; Validates choice index, finish_reason, delta shape, and nested tool_calls fields on every entry.
+  (def- (stream-apply-choices v) ((choices (vec v)) (i i64) (n i64) (c0-rev (list str)) (tc-map (map i64 (SseMap v))))
+    -> (values bool str (map i64 (SseMap v)) str)
+    (if (fx>= i n)
+      (let ((added (cond ((null c0-rev) "") ((null (cdr c0-rev)) (car c0-rev)) (t (string-join (reverse c0-rev) "")))))
+        (values t added tc-map ""))
+      (let ((choice (at choices i)))
+        (if (not (mapp choice))
+          (values nil "" tc-map "SSE choices entry must be an object")
+          (let* (((cm (SseMap v)) (sse-node choice))
+                 (idx-val (get cm "index"))
+                 (has-idx (and (not (null idx-val)) (not (json/json-null-p idx-val)))))
+            (if (and has-idx (not (nonneg-fixnum-p idx-val)))
+              (values nil "" tc-map "SSE choice index must be a non-negative integer")
+              (bind ((fr-ok bool) (fr str)) (opt-str-field cm "finish_reason" "SSE choice.finish_reason must be a string or null")
+                (if (not fr-ok)
+                  (values nil "" tc-map fr)
+                  (let (((cidx i64) (if has-idx (sse-node idx-val) 0))
+                        (delta-val (get cm "delta")))
+                    (cond
+                      ((or (null delta-val) (json/json-null-p delta-val))
+                       (stream-apply-choices choices (fx+ i 1) n c0-rev tc-map))
+                      ((not (mapp delta-val))
+                       (values nil "" tc-map "SSE choice delta must be an object"))
+                      (t
+                       (let* (((dm (SseMap v)) (sse-node delta-val))
+                              (cv (get dm "content"))
+                              (has-c (and (not (null cv)) (not (json/json-null-p cv)))))
+                         (if (and has-c (not (stringp cv)))
+                           (values nil "" tc-map "SSE delta.content must be a string or null")
+                           (let ((c0-next (if (and has-c (fx= cidx 0) (fx> (len (str cv)) 0))
+                                            (cons (str cv) c0-rev)
+                                            c0-rev))
+                                 (tcs-val (get dm "tool_calls")))
+                             (cond
+                               ((or (null tcs-val) (json/json-null-p tcs-val))
+                                (stream-apply-choices choices (fx+ i 1) n c0-next tc-map))
+                               ((not (vecp tcs-val))
+                                (values nil "" tc-map "SSE delta.tool_calls must be an array"))
+                               (t
+                                (let (((tcs (vec v)) (sse-node tcs-val)))
+                                  (bind ((tok bool) (tc1 (map i64 (SseMap v))) (terr str))
+                                        (merge-tool-calls-loop tcs 0 (len tcs) (if (fx= cidx 0) tc-map (make-map)))
+                                    (if (not tok)
+                                      (values nil "" tc-map terr)
+                                      (stream-apply-choices choices (fx+ i 1) n c0-next (if (fx= cidx 0) tc1 tc-map)))))))))))))))))))))
+
   ;; Parses a complete OpenAI SSE stream into (cons t (list content tool-calls)) or (cons nil err-msg).
   ;; Rejects malformed JSON, in-stream errors, and premature streams missing the [DONE] sentinel.
   (def (parse-openai-stream r) ((raw-sse str)) -> (pair bool r)
@@ -1539,4 +1539,58 @@
           (parse-openai-scan clean 0 n
                              (bytes-find-byte clean 0 10)
                              (bytes-find-byte clean 0 13)
-                             0 0 0 (strbuf-new 64) (strbuf-new 256) (make-map)))))))
+                             0 0 0 (strbuf-new 64) (strbuf-new 256) (make-map))))))
+
+  ;; Skips one simple top-level member value (plain string or integer) inline before falling back to oa-skip-val.
+  (def- oa-skip-top-val ((s str) (vp i64) (end i64)) -> i64
+    (if (fx>= vp end) -1
+      (let ((b (byte s vp)))
+        (cond
+          ((fx= b 34) (bind ((nx i64) (_e bool)) (oa-scan-str s (fx+ vp 1) end nil) nx))
+          ((and (fx>= b 49) (fx<= b 57)) (oa-scan-num s vp end))
+          (t (oa-skip-val s vp end 1))))))
+
+  ;; Entry point for zero-allocation OpenAI chunk scanning over s[pos..end), with compact canonical choice-0 fast path.
+  (def- oa-fast-chunk ((s str) (pos i64) (end i64)) -> (values i64 i64 i64 bool)
+    (if (and (fx<= (fx+ pos 69) end) (string-eq-at s pos "{\"choices\":[{\"delta\":{\"content\":\""))
+      (let ((cs (fx+ pos 33)))
+        (bind ((nx i64) (esc bool)) (oa-scan-str s cs end nil)
+          (if (and (fx> nx 0) (fx<= (fx+ nx 35) end)
+                   (string-eq-at s nx "},\"finish_reason\":null,\"index\":0}]"))
+            (let ((q (fx+ nx 34)))
+              (cond
+                ((and (fx= (fx+ q 1) end) (fx= (byte s q) 125)) (values 2 cs (fx- nx 1) esc))
+                ((and (fx< (fx+ q 1) end) (fx= (byte s q) 44))
+                 (oa-scan-top s (fx+ q 1) end 1 cs (fx- nx 1) esc))
+                (t (oa-scan-top s (skip-ws s (fx+ pos 1) end) end 0 -1 -1 nil))))
+            (oa-scan-top s (skip-ws s (fx+ pos 1) end) end 0 -1 -1 nil))))
+      (let ((p (skip-ws s pos end)))
+        (if (or (fx>= p end) (not (fx= (byte s p) 123)))
+          (values 0 -1 -1 nil)
+          (let ((p1 (skip-ws s (fx+ p 1) end)))
+            (if (and (fx< p1 end) (fx= (byte s p1) 125))
+              (if (fx= (skip-ws s (fx+ p1 1) end) end) (values 1 -1 -1 nil) (values 0 -1 -1 nil))
+              (oa-scan-top s p1 end 0 -1 -1 nil)))))))
+
+  ;; Slow-path JSON decode and validation for one OpenAI SSE data slice s[pos..end).
+  ;; Returns (values ok added-content next-tc-map err-msg).
+  (def- (stream-handle-slow v) ((s str) (pos i64) (end i64) (tc-map (map i64 (SseMap v))))
+    -> (values bool str (map i64 (SseMap v)) str)
+    (let (((pr (pair bool v)) (json/parse-range s pos end)))
+      (cond
+        ((null (car pr)) (values nil "" tc-map (cat "malformed SSE JSON: " (str (cdr pr)))))
+        ((not (mapp (cdr pr))) (values nil "" tc-map "SSE JSON payload must be an object"))
+        (t
+         (let* (((obj (SseMap v)) (sse-node (cdr pr)))
+                (err (get obj "error")))
+           (if (and (not (null err)) (not (json/json-null-p err)) (not (json/json-false-p err)))
+             (values nil "" tc-map (format-stream-error err))
+             (let ((choices (get obj "choices")))
+               (cond
+                 ((or (null choices) (json/json-null-p choices)) (values t "" tc-map ""))
+                 ((not (vecp choices)) (values nil "" tc-map "SSE choices field must be an array"))
+                 (t
+                  (let (((cv (vec v)) (sse-node choices)))
+                    (if (fx= (len cv) 0)
+                      (values t "" tc-map "")
+                      (stream-apply-choices cv 0 (len cv) nil tc-map)))))))))))))
