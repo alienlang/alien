@@ -1,0 +1,968 @@
+#!/usr/bin/env alien-run
+;;; tests/media/web_sdk_suite.aln -- Pure-Alien Mobile Media Web/Wasm32 SDK conformance suite.
+;;; Validates zero-import Wasm32 binaries via lib/wasm_bin, generates canonical PNG/WebP/JPEG/EXIF/XMP
+;;; fixtures in Pure Alien, runs a thin Node/Bun ESM observation adapter against ext/media_mobile/web/index.mjs,
+;;; and performs all strict-typed ABI, security, Wave 12/13, and synthetic-manifest assertions in Pure Alien.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/media/web_sdk_suite.aln [--engine BIN] <WASM_DIST_DIR> [SYNTH_WASM_DIR]
+
+(import image :as img)
+(import image_codec :as ic)
+(import jpeg_enc :as jenc)
+(import png_enc :as penc)
+(import result :as res)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import wasm_bin :as wb)
+(import webp_encode :as wenc)
+(import webp_vp8_enc :as vp8e)
+
+;; ---------------------------------------------------------------------------
+;; 1. Strict-Typed Pure-Alien Assertion Helpers
+;; ---------------------------------------------------------------------------
+
+;; Raise a descriptive error naming the exact failing check when ok is false.
+(def- chk ((ok bool) (name str)) -> bool
+  (if ok t (error (cat "[FAIL] " name))))
+
+;; True when JSON value v is an exact JSON integer (rejects strings, floats, booleans, null).
+(def- is-jint ((v any)) -> bool
+  (and (numberp v) (not (f64p v))))
+
+;; Assert JSON object m has key with exact integer value want.
+(def- chk-int ((m (map str any)) (key str) (want i64) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (let ((v (get m key)))
+    (chk (and (is-jint v) (fx= (int v) want)) (cat name ": expected int " (str want)))))
+
+;; Assert JSON object m has key with exact integer value strictly greater than lo.
+(def- chk-gt ((m (map str any)) (key str) (lo i64) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (let ((v (get m key)))
+    (chk (and (is-jint v) (fx> (int v) lo)) (cat name ": expected int > " (str lo)))))
+
+;; Assert JSON object m has key with exact integer value in [lo, hi].
+(def- chk-range ((m (map str any)) (key str) (lo i64) (hi i64) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (let ((v (get m key)))
+    (chk (and (is-jint v) (fx>= (int v) lo) (fx<= (int v) hi))
+         (cat name ": expected int in [" (str lo) "," (str hi) "]"))))
+
+;; Assert JSON object m has key with strict JSON boolean equal to want (rejects 0/1/null/strings).
+(def- chk-bool ((m (map str any)) (key str) (want bool) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (let ((v (get m key)))
+    (chk (if want (j/json-true-p v) (j/json-false-p v))
+         (cat name ": expected strict bool " (if want "true" "false")))))
+
+;; Assert JSON object m has key with strict JSON null sentinel.
+(def- chk-null ((m (map str any)) (key str) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (chk (j/json-null-p (get m key)) (cat name ": expected strict null")))
+
+;; Assert JSON object m has key with strict JSON string equal to want.
+(def- chk-str ((m (map str any)) (key str) (want str) (name str)) -> bool
+  (chk (has m key) (cat name ": missing key " key))
+  (let ((v (get m key)))
+    (chk (and (stringp v) (equal (str v) want)) (cat name ": expected str " want))))
+
+;; Assert JSON array xs matches exact integer list ns element-by-element (rejects stringified numbers).
+(def- chk-ints ((xs (vec any)) (ns (list i64)) (i i64) (name str)) -> bool
+  (cond
+    ((null ns) (chk (fx= i (len xs)) (cat name ": unexpected extra elements")))
+    ((fx>= i (len xs)) (chk nil (cat name ": missing element at index " (str i))))
+    (t (let ((v (at xs i)))
+         (chk (and (is-jint v) (fx= (int v) (car ns)))
+              (cat name "[" (str i) "]: expected int " (str (car ns))))
+         (chk-ints xs (cdr ns) (fx+ i 1) name)))))
+
+;; Assert JSON array xs matches exact string list ss element-by-element.
+(def- chk-strs ((xs (vec any)) (ss (list str)) (i i64) (name str)) -> bool
+  (cond
+    ((null ss) (chk (fx= i (len xs)) (cat name ": unexpected extra strings")))
+    ((fx>= i (len xs)) (chk nil (cat name ": missing string at index " (str i))))
+    (t (let ((v (at xs i)))
+         (chk (and (stringp v) (equal (str v) (car ss)))
+              (cat name "[" (str i) "]: expected str " (car ss)))
+         (chk-strs xs (cdr ss) (fx+ i 1) name)))))
+
+;; Assert error-capture object m threw AlienMediaError with exact integer code and optional message substring.
+(def- chk-err ((m (map str any)) (want-code i64) (sub-msg str) (name str)) -> bool
+  (chk-bool m "ok" nil (cat name ".ok"))
+  (chk-bool m "isAmm" t (cat name ".isAmm"))
+  (chk-int m "code" want-code (cat name ".code"))
+  (if (fx> (len sub-msg) 0)
+    (let ((msg (get m "msg")))
+      (chk (and (stringp msg) (s/contains (str msg) sub-msg))
+           (cat name ".msg: missing substring " sub-msg)))
+    t))
+
+;; Assert every entry in error-capture vector xs threw AlienMediaError with exact integer code want-code.
+(def- chk-errs-loop ((xs (vec any)) (want-code i64) (i i64) (name str)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk-err (at xs i) want-code "" (cat name "[" (str i) "]"))
+      (chk-errs-loop xs want-code (fx+ i 1) name))))
+
+;; Assert trap-poisoning record m failed with AMM_ERR_TRAPPED, latched trapped+disposed, and stays trapped.
+(def- chk-trap ((m (map str any)) (name str)) -> bool
+  (chk-err (j/jget-map m "r1" (map)) 8 "" (cat name ".r1"))
+  (chk-bool m "trapped" t (cat name ".trapped"))
+  (chk-bool m "disposed" t (cat name ".disposed"))
+  (chk-err (j/jget-map m "r2" (map)) 8 "" (cat name ".r2")))
+
+;; Assert every trap-poisoning record in vector xs passed chk-trap.
+(def- chk-traps-loop ((xs (vec any)) (i i64) (name str)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk-trap (at xs i) (cat name "[" (str i) "]"))
+      (chk-traps-loop xs (fx+ i 1) name))))
+
+;; Locate Alien checkout root containing ext/media_mobile/web/index.mjs.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/media_mobile/web/index.mjs")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Checked Pure-Alien Wasm32 Binary Section Walker (reusing lib/wasm_bin)
+;; ---------------------------------------------------------------------------
+
+;; Walk Wasm32 sections with checked u32 LEB128 bounds, strict forward progress, and 0 host imports.
+(def- walk-wasm-sections ((b str) (p i64) (n i64) (lbl str)) -> (res/Result bool str)
+  (cond
+    ((fx= p n) (res/Ok t))
+    ((fx> p n) (res/Err (cat lbl " section cursor past EOF")))
+    (t
+     (let ((id (byte b p)))
+       (bind ((sz i64) (body i64)) (wb/rd-u32 b (fx+ p 1) n)
+         (if (or (fx<= body p) (fx> body n) (fx< sz 0) (fx> sz (fx- n body)))
+           (res/Err (cat lbl " malformed u32 section length"))
+           (let ((next (fx+ body sz)))
+             (cond
+               ((or (fx<= next p) (fx> next n))
+                (res/Err (cat lbl " section failed forward progress")))
+               ((fx= id 2)
+                (bind ((cnt i64) (cnext i64)) (wb/rd-u32 b body next)
+                  (if (or (fx<= cnext body) (fx> cnext next) (not (fx= cnt 0)))
+                    (res/Err (cat lbl " non-zero or malformed import section"))
+                    (walk-wasm-sections b next n lbl))))
+               (t (walk-wasm-sections b next n lbl))))))))))
+
+;; Verify raw Wasm binary bytes have valid v1 header and pass checked section walking with 0 imports.
+(def- check-wasm-bytes ((b str) (lbl str)) -> (res/Result bool str)
+  (if (and (fx>= (len b) 8)
+           (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+           (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+    (walk-wasm-sections b 8 (len b) lbl)
+    (res/Err (cat lbl " invalid Wasm v1 header"))))
+
+;; Verify Wasm binary file at path has valid v1 header and 0 host imports.
+(def- check-wasm-zero-imports ((path str) (lbl str)) -> bool !fs-ro
+  (match (check-wasm-bytes (read-file path) lbl)
+    ((res/Ok _) t)
+    ((res/Err msg) (chk nil msg))))
+
+;; Encode raw byte list as a binary string.
+(def- bytes-of ((bs (list i64))) -> str
+  (bytes-of-loop bs (strbuf-new (length bs))))
+
+;; Tail-recursive helper appending raw bytes into sb.
+(def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Self-test the Wasm binary section walker against malformed headers, >u32 LEB128, OOB sizes, and imports.
+(def- self-test-wasm-walker () -> bool
+  (let ((hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
+    (chk (res/err-p (check-wasm-bytes (bytes-of (list 0 97 115 109 1 0 0)) "short")) "walker.short_hdr")
+    (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 0 128 128 128 128 128 1))) "overlong")) "walker.overlong_u32")
+    (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 1 16 0))) "oob")) "walker.oob_section")
+    (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 2 1 1))) "imp1")) "walker.nonzero_import")
+    (chk (res/ok-p (check-wasm-bytes (cat hdr (bytes-of (list 2 1 0))) "imp0")) "walker.zero_import_ok")))
+
+;; ---------------------------------------------------------------------------
+;; 3. Pure-Alien Media Fixture Generation (PNG, WebP-LL, WebP-VP8, JPEG, EXIF, XMP, 258-APP15)
+;; ---------------------------------------------------------------------------
+
+;; Fill deterministic 8x4 RGB8 and RGBA8 gradient pixel buffers.
+(def- fill-grad-rgb ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 32)
+    v
+    (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fx* i 3))
+           ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255))))
+      (fill-grad-rgb v (fx+ i 1)))))
+
+;; Fill deterministic 8x4 RGBA8 gradient pixel buffer matching fill-grad-rgb with alpha=255.
+(def- fill-grad-rgba ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 32)
+    v
+    (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fxshl i 2))
+           ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 3) 255)))
+      (fill-grad-rgba v (fx+ i 1)))))
+
+;; Extract exact 5x3 RGBA8 ROI crop at (2, 1) from 8x4 RGBA8 buffer into binary string.
+(def- extract-roi-5x3 ((rgba u8-vec) (y i64) (x i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= y 3) (strbuf-to-str sb))
+    ((fx>= x 5) (extract-roi-5x3 rgba (fx+ y 1) 0 sb))
+    (t (let* ((off (fxshl (fx+ (fx* (fx+ y 1) 8) (fx+ x 2)) 2))
+              ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba off)))
+              ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 1))))
+              ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 2))))
+              ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 3)))))
+         (extract-roi-5x3 rgba y (fx+ x 1) sb)))))
+
+;; Convert u8-vec into raw binary string in O(n).
+(def- u8v-to-str ((v u8-vec) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len v))
+    (strbuf-to-str sb)
+    (u8v-to-str v (fx+ i 1) (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Unwrap a Result or abort with label on Err.
+(def- (unwrap-ok a) ((r (res/Result a str)) (lbl str)) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "[FAIL] fixture " lbl ": " e)))))
+
+;; Inject an APP1 segment (hdr + pay) immediately after JPEG SOI marker.
+(def- inject-app1 ((jpg str) (hdr str) (pay str)) -> str
+  (let* ((slen (fx+ 2 (fx+ (len hdr) (len pay))))
+         (seg (bytes-of (list 255 216 255 225 (fxand (fxshr slen 8) 255) (fxand slen 255)))))
+    (cat seg hdr pay (sub jpg 2 (len jpg)))))
+
+;; Inject minimal valid 26-byte little-endian TIFF IFD0 EXIF orientation segment after JPEG SOI.
+(def- inject-exif ((jpg str) (ori i64)) -> str
+  (let ((hdr (cat "Exif" (bytes-of (list 0 0))))
+        (tiff (bytes-of (list 73 73 42 0 8 0 0 0 1 0 18 1 3 0 1 0 0 0 ori 0 0 0 0 0 0 0))))
+    (inject-app1 jpg hdr tiff)))
+
+;; Prepend n empty APP15 (0xFF 0xEF 0x00 0x02) segments after JPEG SOI in O(n).
+(def- prepend-app15-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (prepend-app15-loop (fx+ i 1) n (strbuf-push-str! sb (bytes-of (list 255 239 0 2))))))
+
+;; Canonical XMP XML payload used in Wave 12/13 metadata extraction tests.
+(def- xmp-xml-fixture () -> str
+  "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">AlienMediaW14</x:xmpmeta>")
+
+;; Build all canonical 8x4 test fixtures in Pure Alien and write them to fx-dir.
+(def- write-pure-fixtures ((fx-dir str)) -> bool (!fs !fs-ro)
+  (let* ((rgb (fill-grad-rgb (u8-vec-make 96 0) 0))
+         (rgba (fill-grad-rgba (u8-vec-make 128 0) 0))
+         (im-rgb (unwrap-ok (img/image-make-cs 8 4 3 8 'rgb rgb) "im-rgb"))
+         (im-rgba (unwrap-ok (img/image-make-cs 8 4 4 8 'rgba rgba) "im-rgba"))
+         (png-fx (unwrap-ok (penc/png-encode-raw 8 4 4 8 'rgba rgba (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive) "png"))
+         (wll-fx (unwrap-ok (wenc/encode im-rgba nil (ic/codec-default-limits)) "webp-ll"))
+         (vp8-fx (unwrap-ok (vp8e/webp-encode-vp8 im-rgb 75) "webp-vp8"))
+         (jpg-fx (unwrap-ok (jenc/jpeg-encode im-rgb 85) "jpeg"))
+         (jpg-ori6 (inject-exif jpg-fx 6))
+         (jpg-xmp (inject-app1 jpg-ori6 (cat "http://ns.adobe.com/xap/1.0/" (bytes-of (list 0))) (xmp-xml-fixture)))
+         ((sb258 !strbuf) (strbuf-new (fx+ (len jpg-ori6) 1040)))
+         ((sb258 !strbuf) (strbuf-push-str! sb258 (sub jpg-ori6 0 2)))
+         ((sb258 !strbuf) (prepend-app15-loop 0 258 sb258))
+         ((sb258 !strbuf) (strbuf-push-str! sb258 (sub jpg-ori6 2 (len jpg-ori6))))
+         (j258 (strbuf-to-str sb258)))
+    (write-file (sh/path-join fx-dir "rgb8x4.bin") (u8v-to-str rgb 0 (strbuf-new 96)))
+    (write-file (sh/path-join fx-dir "rgba8x4.bin") (u8v-to-str rgba 0 (strbuf-new 128)))
+    (write-file (sh/path-join fx-dir "roi5x3.bin") (extract-roi-5x3 rgba 0 0 (strbuf-new 60)))
+    (write-file (sh/path-join fx-dir "png.bin") png-fx)
+    (write-file (sh/path-join fx-dir "webp_ll.bin") wll-fx)
+    (write-file (sh/path-join fx-dir "webp_vp8.bin") vp8-fx)
+    (write-file (sh/path-join fx-dir "jpeg.bin") jpg-fx)
+    (write-file (sh/path-join fx-dir "jpeg_ori6.bin") jpg-ori6)
+    (write-file (sh/path-join fx-dir "jpeg_xmp.bin") jpg-xmp)
+    (write-file (sh/path-join fx-dir "jpeg_258.bin") j258)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Expected Export Allowlists & Thin Node/Bun Observation Adapter
+;; ---------------------------------------------------------------------------
+
+;; Sorted 22-export allowlist for decode-only Wasm32 bundle.
+(def- expected-decode-exports () -> (list str)
+  (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
+        "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
+        "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
+        "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
+        "amm_profile_level" "amm_wasm_decode" "amm_wasm_exif_orient"
+        "amm_wasm_last_error_copy" "amm_wasm_last_error_len" "memory"))
+
+;; Sorted 28-export allowlist for full Wasm32 bundle.
+(def- expected-full-exports () -> (list str)
+  (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
+        "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
+        "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
+        "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
+        "amm_profile_level" "amm_wasm_camera_grade" "amm_wasm_decode"
+        "amm_wasm_decode_region" "amm_wasm_decode_thumbnail" "amm_wasm_encode"
+        "amm_wasm_exif_orient" "amm_wasm_extract_meta" "amm_wasm_last_error_copy"
+        "amm_wasm_last_error_len" "amm_wasm_probe" "memory"))
+
+;; Thin JS prelude: imports index.mjs via pathToFileURL, loads Pure-Alien fixtures, defines call observers.
+(def- js-obs-prelude () -> str
+  (cat "(async () => {\n"
+       "const fs = await import('node:fs'), path = await import('node:path'), { pathToFileURL } = await import('node:url');\n"
+       "const cfg = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+       "const M = await import(pathToFileURL(cfg.sdkPath).href);\n"
+       "const { AlienMediaError, AlienMediaWasm, encodeWireLimits } = M;\n"
+       "const rd = (d, f) => new Uint8Array(fs.readFileSync(path.join(d, f)));\n"
+       "const decB = rd(cfg.distDir, 'alien_media_decode.wasm'), fullB = rd(cfg.distDir, 'alien_media_full.wasm');\n"
+       "const rgbPx = rd(cfg.fxDir, 'rgb8x4.bin'), rgbaPx = rd(cfg.fxDir, 'rgba8x4.bin'), roiExp = rd(cfg.fxDir, 'roi5x3.bin');\n"
+       "const pngFx = rd(cfg.fxDir, 'png.bin'), webpLlFx = rd(cfg.fxDir, 'webp_ll.bin'), webpVp8Fx = rd(cfg.fxDir, 'webp_vp8.bin');\n"
+       "const jpegFx = rd(cfg.fxDir, 'jpeg.bin'), jpegOri6 = rd(cfg.fxDir, 'jpeg_ori6.bin'), jpegXmp = rd(cfg.fxDir, 'jpeg_xmp.bin'), j258 = rd(cfg.fxDir, 'jpeg_258.bin');\n"
+       "const allB = (buf, p, n, v) => new Uint8Array(buf, p, n).every((b) => b === v);\n"
+       "const u8Eq = (a, b) => a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((v, i) => v === b[i]);\n"
+       "const capErr = (fn) => { try { fn(); return { ok: true, isAmm: false, code: 0, msg: '' }; } catch (e) {\n"
+       "  return { ok: false, isAmm: e instanceof AlienMediaError, code: e instanceof AlienMediaError ? e.code : -999, msg: String(e?.message || e) }; } };\n"
+       "const capTrap = (prof, pf, cf, ex = {}) => {\n"
+       "  const s = new AlienMediaWasm(prof ? fullB : decB, { expectedProfile: prof, ...ex });\n"
+       "  s._exports = pf(s._exports);\n"
+       "  return { r1: capErr(() => cf(s)), trapped: s.trapped, disposed: s.disposed, r2: capErr(() => s.decode(pngFx)) };\n"
+       "};\n"
+       "const surf = (bytes) => {\n"
+       "  const mod = new WebAssembly.Module(bytes), exps = WebAssembly.Module.exports(mod), inst = new WebAssembly.Instance(mod, {}), e = inst.exports;\n"
+       "  const initRc = Number(e.alien_lib_init()), prof = Number(e.amm_profile_level()), sp = Number(e.alien_wasm_alloc(128)) >>> 0;\n"
+       "  return { inst, obs: { imports: WebAssembly.Module.imports(mod).length,\n"
+       "    kindsOk: exps.every((x) => x.kind === (x.name === 'memory' ? 'memory' : 'function')),\n"
+       "    names: exps.map((x) => x.name).sort(), initRc, prof,\n"
+       "    gcArity: typeof e.alien_gc_stats === 'function' ? e.alien_gc_stats.length : -1,\n"
+       "    gcRc: Number(e.alien_gc_stats(sp)), gcNullRc: Number(e.alien_gc_stats(0)) } };\n"
+       "};\n"
+       "const sDec = surf(decB), sFull = surf(fullB), fullSdk = new AlienMediaWasm(fullB, { expectedProfile: 1 });\n"
+       "const ePng = fullSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_PNG, 75);\n"
+       "const eWll = fullSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75);\n"
+       "const eVp8 = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_WEBP_VP8, 75);\n"
+       "const eJpg = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 85);\n"
+       "const encFx = { pngLen: ePng.length, pngM0: ePng[0], pngM1: ePng[1], wllLen: eWll.length, vp8Len: eVp8.length, jpgLen: eJpg.length, jpgM0: eJpg[0], jpgM1: eJpg[1] };\n"))
+
+;; Thin JS raw-Wasm ABI observer returning exact return codes, metadata words, and sentinel flags.
+(def- js-obs-raw () -> str
+  (cat "const raw = (() => {\n"
+       "  const e = sFull.inst.exports, IM = 9223372036854775807n, N = (v) => Number(v);\n"
+       "  const inP = N(e.alien_wasm_alloc(65536))>>>0, outP = N(e.alien_wasm_alloc(65536))>>>0;\n"
+       "  const limP = N(e.alien_wasm_alloc(56))>>>0, mP = N(e.alien_wasm_alloc(32))>>>0, eP = N(e.alien_wasm_alloc(512))>>>0;\n"
+       "  const st = (p, b) => new Uint8Array(e.memory.buffer, p, b.length).set(b);\n"
+       "  const fl = (p, n, v) => new Uint8Array(e.memory.buffer, p, n).fill(v);\n"
+       "  const u32s = (p, k) => { const d = new DataView(e.memory.buffer, p, k*4); return Array.from({length: k}, (_, i) => d.getUint32(i*4, true)); };\n"
+       "  st(inP, pngFx); st(limP, encodeWireLimits({})); fl(mP, 24, 0xaa);\n"
+       "  const cMax = { rc: N(e.amm_wasm_decode(inP, IM, limP, outP, 65536n, mP)), kept: allB(e.memory.buffer, mP, 24, 0xaa) };\n"
+       "  fl(inP, 32, 0xa5);\n"
+       "  const cOv = { rc: N(e.amm_wasm_decode(inP, 32n, limP, outP, 65536n, inP)), kept: allB(e.memory.buffer, inP, 32, 0xa5) };\n"
+       "  st(inP, pngFx);\n"
+       "  const lb0 = encodeWireLimits({}), dv0 = new DataView(lb0.buffer);\n"
+       "  dv0.setBigUint64(16, (1n<<60n)-1n, true); dv0.setBigUint64(24, (1n<<60n)-1n, true); st(limP, lb0);\n"
+       "  const u60Rc = N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP));\n"
+       "  const limBad = [(d)=>d.setBigUint64(16,1n<<60n,true),(d)=>d.setBigUint64(0,4294967296n,true),\n"
+       "    (d)=>d.setBigUint64(24,(1n<<63n)|1024n,true),(d)=>d.setUint32(48,3,true),(d)=>d.setBigUint64(32,0n,true)].map((fn) => {\n"
+       "    const lb = encodeWireLimits({}); fn(new DataView(lb.buffer)); st(limP, lb); fl(mP, 24, 0xff);\n"
+       "    return { rc: N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  });\n"
+       "  st(limP, encodeWireLimits({ maxInputBytes: 8 })); fl(mP, 24, 0xff);\n"
+       "  const maxIn = { rc: N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  st(limP, encodeWireLimits({ autoOrient: true })); st(inP, jpegOri6);\n"
+       "  const decRc = N(e.amm_wasm_decode(inP, BigInt(jpegOri6.length), limP, outP, 65536n, mP)), decMeta = u32s(mP, 6);\n"
+       "  fl(mP, 24, 0xee);\n"
+       "  const outCap = { rc: N(e.amm_wasm_decode(inP, BigInt(jpegOri6.length), limP, outP, 16n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  fl(mP, 24, 0xff); st(inP, new Uint8Array([1,2,3,4,5,6,7,8]));\n"
+       "  const unsup = { rc: N(e.amm_wasm_decode(inP, 8n, limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  const elen = N(e.amm_wasm_last_error_len()), ecp = N(e.amm_wasm_last_error_copy(eP, 512n)), enull = N(e.amm_wasm_last_error_copy(0, 16n));\n"
+       "  st(inP, new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0]));\n"
+       "  const corruptRc = N(e.amm_wasm_decode(inP, 12n, limP, outP, 65536n, mP));\n"
+       "  st(limP, encodeWireLimits({})); st(inP, rgbaPx);\n"
+       "  const encBad = [[BigInt(rgbPx.length),65536n,65536n,3n,1n],[BigInt(rgbaPx.length),8n,4n,3n,4n],\n"
+       "    [BigInt(rgbaPx.length),8n,4n,3n,3n],[BigInt(rgbaPx.length),8n,4n,3n,99n],[BigInt(rgbPx.length),4294967296n,4n,2n,1n]].map(([l,w,h,pf,df]) => {\n"
+       "    fl(mP, 24, 0xcc); return { rc: N(e.amm_wasm_encode(inP,l,w,h,pf,df,75n,limP,outP,65536n,mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  });\n"
+       "  fl(mP, 24, 0xbb);\n"
+       "  const encMax = { rc: N(e.amm_wasm_encode(inP, IM, 8n,4n,2n,1n,75n,limP,outP,65536n,mP)), kept: allB(e.memory.buffer, mP, 24, 0xbb) };\n"
+       "  fl(outP, 24, 0x5a);\n"
+       "  const encOv = { rc: N(e.amm_wasm_encode(inP, BigInt(rgbPx.length), 8n,4n,2n,1n,75n,limP,outP,65536n,outP)), kept: allB(e.memory.buffer, outP, 24, 0x5a) };\n"
+       "  st(inP, rgbPx);\n"
+       "  const encRc = N(e.amm_wasm_encode(inP, BigInt(rgbPx.length), 8n,4n,2n,3n,75n,limP,outP,65536n,mP)), encMeta = u32s(mP, 6);\n"
+       "  st(inP, jpegOri6);\n"
+       "  const exifRc = N(e.amm_wasm_exif_orient(inP, BigInt(jpegOri6.length))), exifNull = N(e.amm_wasm_exif_orient(0, 16n));\n"
+       "  fl(inP, 7, 128);\n"
+       "  const nv21Ok = N(e.amm_wasm_camera_grade(inP, 6n, 2n,2n,2n,2n,2n,2n, 0n,1n, outP, 65536n));\n"
+       "  const nv21Bad = N(e.amm_wasm_camera_grade(inP, 7n, 2n,2n,2n,2n,2n,2n, 0n,1n, outP, 65536n));\n"
+       "  const oob = e.memory.buffer.byteLength - 1; fl(mP, 24, 0x99);\n"
+       "  const oobRcs = [N(e.amm_wasm_exif_orient(oob,2n)), N(e.amm_wasm_decode(oob,2n,limP,outP,65536n,mP)),\n"
+       "    N(e.amm_wasm_encode(oob,2n,8n,4n,2n,1n,75n,limP,outP,65536n,mP)), N(e.amm_wasm_camera_grade(oob,6n,2n,2n,2n,2n,2n,2n,0n,1n,outP,65536n)),\n"
+       "    N(e.amm_wasm_probe(oob,2n,mP)), N(e.amm_wasm_decode_region(oob,2n,0n,0n,1n,1n,outP,64n,mP)),\n"
+       "    N(e.amm_wasm_extract_meta(oob,2n,outP,64n,mP)), N(e.amm_wasm_decode_thumbnail(oob,2n,8n,8n,1n,outP,64n,mP)),\n"
+       "    N(e.amm_wasm_last_error_copy(outP,0n)), N(e.amm_wasm_last_error_copy(oob,2n))];\n"
+       "  const oobMetaKept = allB(e.memory.buffer, mP, 24, 0x99);\n"
+       "  const over64 = [decB, fullB].map((bytes) => {\n"
+       "    const we = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;\n"
+       "    const iRc = N(we.alien_lib_init()), pL = N(we.alien_wasm_alloc(56))>>>0, pM = N(we.alien_wasm_alloc(24))>>>0;\n"
+       "    const pO = N(we.alien_wasm_alloc(2048))>>>0, pI = N(we.alien_wasm_alloc(4096))>>>0;\n"
+       "    new Uint8Array(we.memory.buffer, pL, 56).set(encodeWireLimits({ maxInputBytes: 134217728 }));\n"
+       "    let dOob = [0,0,0,0,-8], dKept = true;\n"
+       "    if (bytes === decB) {\n"
+       "      const dO = we.memory.buffer.byteLength - 1; new Uint8Array(we.memory.buffer, pM, 24).fill(0x77);\n"
+       "      dOob = [N(we.amm_wasm_last_error_copy(pO,64n)), N(we.amm_wasm_last_error_copy(pO,0n)),\n"
+       "        N(we.amm_wasm_exif_orient(dO,2n)), N(we.amm_wasm_decode(dO,2n,pL,pO,1024n,pM)), N(we.amm_wasm_last_error_copy(dO,2n))];\n"
+       "      dKept = allB(we.memory.buffer, pM, 24, 0x77);\n"
+       "    }\n"
+       "    const ov = 67108865, np = Math.ceil((pI + ov + 4096 - we.memory.buffer.byteLength) / 65536);\n"
+       "    if (np > 0) we.memory.grow(np);\n"
+       "    new Uint8Array(we.memory.buffer, pI, jpegOri6.length).set(jpegOri6);\n"
+       "    const exOv = N(we.amm_wasm_exif_orient(pI, BigInt(ov))), exOk = N(we.amm_wasm_exif_orient(pI, BigInt(jpegOri6.length)));\n"
+       "    const dOv = N(we.amm_wasm_decode(pI, BigInt(ov), pL, pO, 2048n, pM));\n"
+       "    new Uint8Array(we.memory.buffer, pI, pngFx.length).set(pngFx);\n"
+       "    const dOk = N(we.amm_wasm_decode(pI, BigInt(pngFx.length), pL, pO, 2048n, pM));\n"
+       "    return { iRc, dOob, dKept, exOv, exOk, dOv, dOk };\n"
+       "  });\n"
+       "  return { cMax, cOv, u60Rc, limBad, maxIn, decRc, decMeta, outCap, unsup, elen, ecp, enull, corruptRc,\n"
+       "    encBad, encMax, encOv, encRc, encMeta, exifRc, exifNull, nv21Ok, nv21Bad, oobRcs, oobMetaKept, over64 };\n"
+       "})();\n"))
+
+;; Thin JS bridge observer: decode/full calls, re-entrancy, security byteLength-spoof check, traps.
+(def- js-obs-bridge () -> str
+  (cat "const bridge = (() => {\n"
+       "  const decSdk = new AlienMediaWasm(decB, { expectedProfile: 0 });\n"
+       "  const p0Dis = [\n"
+       "    () => decSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_PNG),\n"
+       "    () => decSdk.cameraGrade(new Uint8Array(64), 4,4,4,4,4,4,0,1),\n"
+       "    () => decSdk.probe(pngFx), () => decSdk.decodeRegion(pngFx, 0,0,2,2),\n"
+       "    () => decSdk.extractMeta(jpegOri6), () => decSdk.decodeThumbnail(jpegOri6, 8,8),\n"
+       "  ].map(capErr);\n"
+       "  const exif6 = decSdk.exifOrientation(jpegOri6);\n"
+       "  const dAuto = decSdk.decode(jpegOri6, { autoOrient: true }), dRaw = decSdk.decode(jpegOri6, { autoOrient: false });\n"
+       "  const pngEq = u8Eq(decSdk.decode(pngFx).pixels, rgbaPx), wllEq = u8Eq(decSdk.decode(webpLlFx).pixels, rgbaPx);\n"
+       "  const decVp8 = decSdk.decode(webpVp8Fx);\n"
+       "  let reInnerW = 0;\n"
+       "  const reOut = decSdk.decode(pngFx, { get maxWidth() { reInnerW = decSdk.decode(jpegOri6, { autoOrient: true }).width; return 2048; } });\n"
+       "  const mem0 = decSdk.memoryByteLength; decSdk._exports.memory.grow(4); const mem1 = decSdk.memoryByteLength;\n"
+       "  const memGrowEq = u8Eq(decSdk.decode(pngFx).pixels, rgbaPx);\n"
+       "  let loop20Ok = true;\n"
+       "  for (let i = 0; i < 20; i++) if (decSdk.decode(i % 2 === 0 ? pngFx : webpLlFx).pixels[0] !== rgbaPx[0]) loop20Ok = false;\n"
+       "  decSdk.dispose();\n"
+       "  const postDisp = capErr(() => decSdk.decode(pngFx));\n"
+       "  const dispSdk = new AlienMediaWasm(decB, { expectedProfile: 0 });\n"
+       "  const reDisp = capErr(() => dispSdk.decode(pngFx, { get maxWidth() { dispSdk.dispose(); return 2048; } }));\n"
+       "  const smSdk = new AlienMediaWasm(fullB, { expectedProfile: 1, inCap: 16, outCap: 32 }), ovB = new Uint8Array(32);\n"
+       "  const pReg = capErr(() => smSdk.decodeRegion(ovB, -1, 0, 1, 1));\n"
+       "  const pTh = capErr(() => smSdk.decodeThumbnail(ovB, 8, 8, null));\n"
+       "  const pCam = capErr(() => smSdk.cameraGrade(new Uint8Array(0), 16,16,16,16, 4096,4096, 0,1));\n"
+       "  class SpoofU8 extends Uint8Array { get byteLength() { return 4; } get length() { return 4; } }\n"
+       "  const sp = new SpoofU8(64); sp.fill(0xee);\n"
+       "  new Uint8Array(smSdk._exports.memory.buffer, smSdk._outPtr, 32).fill(0x5a);\n"
+       "  const spoofErrs = [\n"
+       "    () => smSdk.exifOrientation(sp), () => smSdk.decode(sp), () => smSdk.probe(sp),\n"
+       "    () => smSdk.decodeRegion(sp, 0,0,1,1), () => smSdk.extractMeta(sp), () => smSdk.decodeThumbnail(sp, 8,8),\n"
+       "    () => smSdk.encode(sp, 2,2, M.AMM_PIX_RGBA8, M.AMM_FMT_PNG), () => smSdk.cameraGrade(sp, 2,2,2,2,2,2,0,1),\n"
+       "  ].map(capErr);\n"
+       "  const spoofCanary = allB(smSdk._exports.memory.buffer, smSdk._outPtr, 32, 0x5a);\n"
+       "  const forged = Object.setPrototypeOf({ byteLength: 4 }, Uint8Array.prototype);\n"
+       "  const forgedErr = capErr(() => smSdk.decode(forged));\n"
+       "  const detArr = new Uint8Array(8); detArr.buffer.transfer();\n"
+       "  const detErr = capErr(() => smSdk.decode(detArr));\n"
+       "  const mutArr = new Uint8Array(8).fill(7);\n"
+       "  const mutErr = capErr(() => smSdk.decode(mutArr, { get maxWidth() { mutArr.buffer.transfer(); return 2048; } }));\n"
+       "  smSdk.dispose();\n"
+       "  const camLen = fullSdk.cameraGrade(new Uint8Array(16*16*1.5).fill(128), 16,16,16,16, 8,8, 1,42).length;\n"
+       "  const valBad = [\n"
+       "    () => new AlienMediaWasm(decB, null), () => new AlienMediaWasm(decB, { expectedProfile: 0, inCap: 4_294_967_297 }),\n"
+       "    () => new AlienMediaWasm(decB, { expectedProfile: 0, outCap: 0 }), () => encodeWireLimits({ maxOutputBytes: 4_294_967_297 }),\n"
+       "    () => encodeWireLimits({ maxWidth: -1 }), () => fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 2**64),\n"
+       "    () => fullSdk.encode(rgbPx, -1, 4, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 75),\n"
+       "    () => fullSdk.decodeThumbnail(jpegOri6, 8, 8, null), () => fullSdk.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: 'false' }),\n"
+       "  ].map(capErr);\n"
+       "  const bigRgb = new Uint8Array(1024*1024*3); for (let i = 0; i < bigRgb.length; i++) bigRgb[i] = (i*13+7)&0xff;\n"
+       "  const bigPng = fullSdk.encode(bigRgb, 1024, 1024, M.AMM_PIX_RGB8, M.AMM_FMT_PNG, 75);\n"
+       "  const gSdk = new AlienMediaWasm(decB, { expectedProfile: 0, inCap: Math.max(bigPng.length+1024, 262144), outCap: 1024*1024*4 });\n"
+       "  const s1 = gSdk.decode(pngFx), s1c = new Uint8Array(s1.pixels), mBefore = gSdk.memoryByteLength, s2 = gSdk.decode(bigPng), mAfter = gSdk.memoryByteLength;\n"
+       "  const growObs = { grew: mAfter > mBefore, w: s2.width, h: s2.height, eq2: u8Eq(s2.pixels, bigRgb), eq1: u8Eq(s1.pixels, s1c) };\n"
+       "  gSdk.dispose();\n"
+       "  const bigJpg = fullSdk.encode(bigRgb, 1024, 1024, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 75);\n"
+       "  let jpgSoak = true;\n"
+       "  for (let i = 0; i < 20; i++) { const d = fullSdk.decode(bigJpg); if (d.width !== 1024 || d.height !== 1024 || d.pixels.length !== 1024*1024*3) jpgSoak = false; }\n"
+       "  const px1 = new Uint8Array([10,20,30,255]);\n"
+       "  const wll80Len = fullSdk.encode(px1, 1, 1, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 80 }).length;\n"
+       "  const wll20Err = capErr(() => fullSdk.encode(px1, 1, 1, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 20 }));\n"
+       "  const badB = new Uint8Array([1,2,3,4,5,6,7,8]);\n"
+       "  const traps = [\n"
+       "    [0, (x)=>({...x, amm_wasm_exif_orient:()=>0n}), (s)=>s.exifOrientation(jpegOri6)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>{throw new WebAssembly.RuntimeError('u');}}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>{throw new RangeError('s');}}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_last_error_copy:()=>0n}), (s)=>s.decode(badB)],\n"
+       "    [0, (x)=>({...x, amm_wasm_last_error_copy:()=>{throw new WebAssembly.RuntimeError('o');}}), (s)=>s.decode(badB)],\n"
+       "    [0, (x)=>({...x, amm_wasm_exif_orient:()=>9n}), (s)=>s.exifOrientation(jpegOri6)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>2n}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>-99n}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>-8n}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_decode:()=>-9n}), (s)=>s.decode(pngFx)],\n"
+       "    [0, (x)=>({...x, amm_wasm_exif_orient:()=>-8n}), (s)=>s.exifOrientation(jpegOri6)],\n"
+       "    [1, (x)=>({...x, amm_wasm_encode:()=>2n}), (s)=>s.encode(px1,1,1,M.AMM_PIX_RGBA8,M.AMM_FMT_PNG,75)],\n"
+       "    [1, (x)=>({...x, amm_wasm_camera_grade:()=>2n}), (s)=>s.cameraGrade(new Uint8Array(6),2,2,2,2,2,2,0,1)],\n"
+       "  ].map(([p, pf, cf]) => capTrap(p, pf, cf));\n"
+       "  const nonP = new AlienMediaWasm(decB, { expectedProfile: 0 });\n"
+       "  nonP._exports = { ...nonP._exports, amm_wasm_decode: () => -3n };\n"
+       "  const nonPErr = capErr(() => nonP.decode(pngFx)), nonPTrapped = nonP.trapped; nonP.dispose();\n"
+       "  return { prof: decSdk.profileLevel, disposed: decSdk.disposed, p0Dis, exif6,\n"
+       "    dAuto: { w: dAuto.width, h: dAuto.height, ori: dAuto.orientation, app: dAuto.orientationApplied },\n"
+       "    dRaw: { w: dRaw.width, h: dRaw.height, ori: dRaw.orientation, app: dRaw.orientationApplied },\n"
+       "    pngEq, wllEq, decVp8: { isU8: decVp8.pixels instanceof Uint8Array, w: decVp8.width, h: decVp8.height, len: decVp8.pixels.length },\n"
+       "    reInnerW, reOut: { w: reOut.width, h: reOut.height, eq: u8Eq(reOut.pixels, rgbaPx) },\n"
+       "    memGrew: mem1 > mem0, memGrowEq, loop20Ok, postDisp, reDisp, pReg, pTh, pCam,\n"
+       "    sec: { spoofErrs, spoofCanary, forgedErr, detErr, mutErr }, camLen, valBad,\n"
+       "    growObs, jpgSoak, wll80Len, wll20Err, traps, nonPErr, nonPTrapped };\n"
+       "})();\n"))
+
+;; Thin JS Wave 12/13 + synthetic manifest observer returning structured JSON records.
+(def- js-obs-w12 () -> str
+  (cat "const w12 = (() => {\n"
+       "  const pPng = fullSdk.probe(pngFx), pJpg = fullSdk.probe(jpegOri6);\n"
+       "  const pWllFmt = fullSdk.probe(webpLlFx).format, pVp8Fmt = fullSdk.probe(webpVp8Fx).format;\n"
+       "  const roi = fullSdk.decodeRegion(pngFx, 2, 1, 5, 3);\n"
+       "  const mJpg = fullSdk.extractMeta(jpegOri6), mXmp = fullSdk.extractMeta(jpegXmp), mPng = fullSdk.extractMeta(pngFx);\n"
+       "  const th258 = fullSdk.decodeThumbnail(j258, 8, 8, { autoOrient: true });\n"
+       "  const tiny = new AlienMediaWasm(fullB, { expectedProfile: 1, inCap: 65536, outCap: 16 });\n"
+       "  const retryRegEq = u8Eq(tiny.decodeRegion(pngFx, 2,1,5,3).pixels, roi.pixels);\n"
+       "  const retryMetaEq = u8Eq(tiny.extractMeta(jpegOri6).exif, mJpg.exif);\n"
+       "  const thA = tiny.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: true }), thR = tiny.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: false });\n"
+       "  const allocs = [], origEx = tiny._exports;\n"
+       "  tiny._exports = { ...origEx, alien_wasm_alloc: (n) => { const p = origEx.alien_wasm_alloc(n); allocs.push(Number(p)>>>0); return p; } };\n"
+       "  const reuseLens = [0,1,2].map(() => tiny.decodeRegion(jpegOri6, 0,0,8,4).pixels.byteLength);\n"
+       "  tiny._exports = origEx; tiny.dispose(); fullSdk.dispose();\n"
+       "  const allocTraps = ['decodeRegion', 'extractMeta'].map((op) => capTrap(\n"
+       "    1, (x)=>({...x, alien_wasm_alloc:()=>{throw new WebAssembly.RuntimeError('a');}}),\n"
+       "    (s)=>(op === 'decodeRegion' ? s.decodeRegion(jpegOri6,0,0,8,4) : s.extractMeta(jpegOri6)), { inCap: 65536, outCap: 16 }));\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(fullB), {}).exports, N = (v) => Number(v);\n"
+       "  const i0 = N(e.alien_lib_init()), inP = N(e.alien_wasm_alloc(65536))>>>0, outP = N(e.alien_wasm_alloc(65536))>>>0, m8P = N(e.alien_wasm_alloc(32))>>>0;\n"
+       "  new Uint8Array(e.memory.buffer, inP, pngFx.length).set(pngFx);\n"
+       "  const rOv = [N(e.amm_wasm_probe(inP, BigInt(pngFx.length), inP)),\n"
+       "    N(e.amm_wasm_decode_region(inP, BigInt(pngFx.length), 0n,0n,2n,2n, outP, 64n, outP)),\n"
+       "    N(e.amm_wasm_extract_meta(inP, BigInt(pngFx.length), outP, 64n, outP))];\n"
+       "  new Uint8Array(e.memory.buffer, outP, 32).fill(0xaa);\n"
+       "  const rRegSd = N(e.amm_wasm_decode_region(inP, BigInt(pngFx.length), 0n,0n,2n,2n, outP, 15n, m8P));\n"
+       "  const dvR = new DataView(e.memory.buffer, m8P, 32);\n"
+       "  const rRegMeta = [dvR.getUint32(0,true), dvR.getUint32(4,true), dvR.getUint32(24,true)];\n"
+       "  const rRegOutKept = allB(e.memory.buffer, outP, 32, 0xaa);\n"
+       "  const rRegFit = N(e.amm_wasm_decode_region(inP, BigInt(pngFx.length), 0n,0n,2n,2n, outP, 16n, m8P));\n"
+       "  new Uint8Array(e.memory.buffer, inP, jpegOri6.length).set(jpegOri6); new Uint8Array(e.memory.buffer, outP, 64).fill(0xbb);\n"
+       "  const exN = mJpg.exif.length;\n"
+       "  const rMetaSd = N(e.amm_wasm_extract_meta(inP, BigInt(jpegOri6.length), outP, BigInt(exN - 1), m8P));\n"
+       "  const dvM = new DataView(e.memory.buffer, m8P, 16);\n"
+       "  const rMetaLens = [dvM.getUint32(0,true), dvM.getUint32(4,true), dvM.getUint32(8,true), dvM.getUint32(12,true)];\n"
+       "  const rMetaOutKept = allB(e.memory.buffer, outP, 64, 0xbb);\n"
+       "  const rMetaFit = N(e.amm_wasm_extract_meta(inP, BigInt(jpegOri6.length), outP, BigInt(exN), m8P));\n"
+       "  new Uint8Array(e.memory.buffer, m8P, 32).fill(0xaa);\n"
+       "  const rThOv = N(e.amm_wasm_decode_thumbnail(inP, BigInt(jpegOri6.length), 8n,8n,1n, m8P, 32n, m8P));\n"
+       "  const rThOvKept = allB(e.memory.buffer, m8P, 32, 0xaa);\n"
+       "  const rThSpan = N(e.amm_wasm_decode_thumbnail(inP, 268435457n, 8n,8n,1n, outP, 65536n, m8P));\n"
+       "  const rThSpanKept = allB(e.memory.buffer, m8P, 32, 0xaa);\n"
+       "  const rThBad = [[8n,2n],[0n,1n]].map(([mw,fl]) => {\n"
+       "    new Uint8Array(e.memory.buffer, m8P, 32).fill(0xcc);\n"
+       "    return { rc: N(e.amm_wasm_decode_thumbnail(inP, BigInt(jpegOri6.length), mw,8n,fl, outP, 65536n, m8P)), zeroed: allB(e.memory.buffer, m8P, 32, 0) };\n"
+       "  });\n"
+       "  const rThSd = N(e.amm_wasm_decode_thumbnail(inP, BigInt(jpegOri6.length), 8n,8n,1n, outP, 4n, m8P));\n"
+       "  const reqB = new DataView(e.memory.buffer, m8P, 32).getUint32(24, true);\n"
+       "  const rThFit = N(e.amm_wasm_decode_thumbnail(inP, BigInt(jpegOri6.length), 8n,8n,1n, outP, BigInt(reqB), m8P));\n"
+       "  const bigP = N(e.alien_wasm_alloc(67108865))>>>0; new Uint8Array(e.memory.buffer, m8P, 32).fill(0xee);\n"
+       "  const rTh64 = N(e.amm_wasm_decode_thumbnail(bigP, 67108865n, 8n,8n,1n, outP, 65536n, m8P));\n"
+       "  const rTh64Zeroed = allB(e.memory.buffer, m8P, 32, 0);\n"
+       "  const mW12 = new AlienMediaWasm(rd(cfg.synthDir, 'w12_legacy.wasm'), { expectedProfile: 1, inCap: 16, outCap: 16 });\n"
+       "  const w12Th = capErr(() => mW12.decodeThumbnail(jpegOri6, 8, 8)), w12Prof = mW12.profileLevel; mW12.dispose();\n"
+       "  const synRej = [\n"
+       "    () => new AlienMediaWasm(rd(cfg.synthDir, 'pre_gc_26.wasm'), { expectedProfile: 1 }),\n"
+       "    () => new AlienMediaWasm(rd(cfg.synthDir, 'bad_kind.wasm'), { expectedProfile: 1 }),\n"
+       "    () => new AlienMediaWasm(rd(cfg.synthDir, 'many_2000.wasm')),\n"
+       "  ].map(capErr);\n"
+       "  return { pPng, pJpg, pWllFmt, pVp8Fmt, fullDisposed: fullSdk.disposed,\n"
+       "    roi: { w: roi.width, h: roi.height, ch: roi.channels, ori: roi.orientation, app: roi.orientationApplied, eq: u8Eq(roi.pixels, roiExp) },\n"
+       "    mJpg: { icc: mJpg.icc, xmp: mJpg.xmp, xmpText: mJpg.xmpText, hasIcc: mJpg.hasIcc, hasExif: mJpg.hasExif, hasXmp: mJpg.hasXmp,\n"
+       "      totalBytes: mJpg.totalBytes, exifIsU8: mJpg.exif instanceof Uint8Array, exifLen: mJpg.exif.length, exifHead: [mJpg.exif[0], mJpg.exif[1], mJpg.exif[2]] },\n"
+       "    mXmp: { xmpText: mXmp.xmpText, totalBytes: mXmp.totalBytes, sumLen: mXmp.exif.length + mXmp.xmp.length, hasIcc: mXmp.hasIcc, hasExif: mXmp.hasExif, hasXmp: mXmp.hasXmp },\n"
+       "    mPng: { icc: mPng.icc, exif: mPng.exif, xmp: mPng.xmp, xmpText: mPng.xmpText, hasIcc: mPng.hasIcc, hasExif: mPng.hasExif, hasXmp: mPng.hasXmp, totalBytes: mPng.totalBytes },\n"
+       "    th258: { ori: th258.orientation, app: th258.orientationApplied }, retryRegEq, retryMetaEq,\n"
+       "    thA: { w: thA.width, h: thA.height, ch: thA.channels, len: thA.pixels.byteLength, ori: thA.orientation, app: thA.orientationApplied },\n"
+       "    thR: { w: thR.width, h: thR.height, app: thR.orientationApplied }, allocs, reuseLens, allocTraps,\n"
+       "    rawW12: { i0, rOv, rRegSd, rRegMeta, rRegOutKept, rRegFit, exN, rMetaSd, rMetaLens, rMetaOutKept, rMetaFit,\n"
+       "      rThOv, rThOvKept, rThSpan, rThSpanKept, rThBad, rThSd, reqB, rThFit, rTh64, rTh64Zeroed },\n"
+       "    w12Prof, w12Th, synRej };\n"
+       "})();\n"
+       "console.log(JSON.stringify({\n"
+       "  platform: process.platform, sDec: sDec.obs, sFull: sFull.obs, encFx, raw, bridge, w12,\n"
+       "  pix: [M.AMM_PIX_GRAY8, M.AMM_PIX_RGB8, M.AMM_PIX_RGBA8],\n"
+       "  fmts: [M.AMM_FMT_PNG, M.AMM_FMT_WEBP_LL, M.AMM_FMT_WEBP_VP8, M.AMM_FMT_JPEG, M.AMM_FMT_GIF, M.AMM_FMT_BMP, M.AMM_FMT_WEBP_ANIM],\n"
+       "  errs: [M.AMM_OK, M.AMM_ERR_INVALID_ARG, M.AMM_ERR_UNSUPPORTED_FORMAT, M.AMM_ERR_LIMIT_EXCEEDED, M.AMM_ERR_CORRUPT_INPUT,\n"
+       "         M.AMM_ERR_OOM, M.AMM_ERR_ENCODE_FAILED, M.AMM_ERR_PROFILE_DISABLED, M.AMM_ERR_TRAPPED, M.AMM_ERR_SHUTDOWN]\n"
+       "}));\n"
+       "})().catch((err) => { console.error(err); process.exit(1); });\n"))
+
+;; Combine thin JS observation adapter sections into one ESM runner script.
+(def- build-js-observer () -> str
+  (cat (js-obs-prelude) (js-obs-raw) (js-obs-bridge) (js-obs-w12)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Pure-Alien Verification of Structured JSON Observations
+;; ---------------------------------------------------------------------------
+
+;; Verify one Wasm module surface (0 imports, exact export names & kinds, alien_gc_stats).
+(def- verify-surface ((m (map str any)) (want-names (list str)) (want-prof i64) (lbl str)) -> bool
+  (chk-int m "imports" 0 (cat lbl ".imports"))
+  (chk-bool m "kindsOk" t (cat lbl ".kindsOk"))
+  (chk-strs (j/jget-vec m "names" (vec)) want-names 0 (cat lbl ".names"))
+  (chk-int m "initRc" 0 (cat lbl ".initRc"))
+  (chk-int m "prof" want-prof (cat lbl ".prof"))
+  (chk-int m "gcArity" 1 (cat lbl ".gcArity"))
+  (chk-int m "gcRc" 0 (cat lbl ".gcRc"))
+  (chk (not (fx= (j/jget-int m "gcNullRc" 0) 0)) (cat lbl ".gcNullRc must be non-zero")))
+
+;; Verify encode fixture smoke observations from fullSdk.encode.
+(def- verify-enc-fx ((m (map str any))) -> bool
+  (chk-gt m "pngLen" 20 "encFx.pngLen")
+  (chk-int m "pngM0" 137 "encFx.pngM0")
+  (chk-int m "pngM1" 80 "encFx.pngM1")
+  (chk-gt m "wllLen" 20 "encFx.wllLen")
+  (chk-gt m "vp8Len" 20 "encFx.vp8Len")
+  (chk-gt m "jpgLen" 20 "encFx.jpgLen")
+  (chk-int m "jpgM0" 255 "encFx.jpgM0")
+  (chk-int m "jpgM1" 216 "encFx.jpgM1"))
+
+;; Verify each entry in rc+zeroed vector xs against expected return code list wants.
+(def- verify-rc-zeroed ((xs (vec any)) (wants (list i64)) (i i64) (name str)) -> bool
+  (cond
+    ((null wants) (chk (fx= i (len xs)) (cat name ": unexpected extra entries")))
+    ((fx>= i (len xs)) (chk nil (cat name ": missing entry " (str i))))
+    (t (let ((m (at xs i)))
+         (chk-int m "rc" (car wants) (cat name "[" (str i) "].rc"))
+         (chk-bool m "zeroed" t (cat name "[" (str i) "].zeroed"))
+         (verify-rc-zeroed xs (cdr wants) (fx+ i 1) name)))))
+
+;; Verify Section 2 raw-Wasm ABI boundary, limits, decode/encode, and EXIF/NV21 observations.
+(def- verify-raw ((r (map str any))) -> bool
+  (let ((cmax (j/jget-map r "cMax" (map)))
+        (cov (j/jget-map r "cOv" (map)))
+        (maxin (j/jget-map r "maxIn" (map)))
+        (outcap (j/jget-map r "outCap" (map)))
+        (unsup (j/jget-map r "unsup" (map)))
+        (encmax (j/jget-map r "encMax" (map)))
+        (encov (j/jget-map r "encOv" (map)))
+        (encmeta (j/jget-vec r "encMeta" (vec))))
+    (chk-int cmax "rc" -1 "raw.cMax.rc")
+    (chk-bool cmax "kept" t "raw.cMax.kept")
+    (chk-int cov "rc" -1 "raw.cOv.rc")
+    (chk-bool cov "kept" t "raw.cOv.kept")
+    (chk-int r "u60Rc" 1 "raw.u60Rc")
+    (verify-rc-zeroed (j/jget-vec r "limBad" (vec)) (list -1 -1 -1 -1 -1) 0 "raw.limBad")
+    (chk-int maxin "rc" -3 "raw.maxIn.rc")
+    (chk-bool maxin "zeroed" t "raw.maxIn.zeroed")
+    (chk-int r "decRc" 1 "raw.decRc")
+    (chk-ints (j/jget-vec r "decMeta" (vec)) (list 4 8 3 2 262 96) 0 "raw.decMeta")
+    (chk-int outcap "rc" -3 "raw.outCap.rc")
+    (chk-bool outcap "zeroed" t "raw.outCap.zeroed")
+    (chk-int unsup "rc" -2 "raw.unsup.rc")
+    (chk-bool unsup "zeroed" t "raw.unsup.zeroed")
+    (chk-gt r "elen" 0 "raw.elen")
+    (chk-int r "ecp" (j/jget-int r "elen" -1) "raw.ecp")
+    (chk-int r "enull" -1 "raw.enull")
+    (chk-int r "corruptRc" -4 "raw.corruptRc")
+    (verify-rc-zeroed (j/jget-vec r "encBad" (vec)) (list -1 -1 -1 -2 -1) 0 "raw.encBad")
+    (chk-int encmax "rc" -1 "raw.encMax.rc")
+    (chk-bool encmax "kept" t "raw.encMax.kept")
+    (chk-int encov "rc" -1 "raw.encOv.rc")
+    (chk-bool encov "kept" t "raw.encOv.kept")
+    (chk-int r "encRc" 1 "raw.encRc")
+    (chk-ints (vec (at encmeta 0) (at encmeta 1) (at encmeta 2) (at encmeta 3) (at encmeta 4))
+              (list 8 4 3 2 3) 0 "raw.encMeta")
+    (chk (and (is-jint (at encmeta 5)) (fx> (int (at encmeta 5)) 20)) "raw.encMeta[5] > 20")
+    (chk-int r "exifRc" 6 "raw.exifRc")
+    (chk-int r "exifNull" -1 "raw.exifNull")
+    (chk-int r "nv21Ok" 1 "raw.nv21Ok")
+    (chk-int r "nv21Bad" -1 "raw.nv21Bad")))
+
+;; Verify Section 2 raw-Wasm live OOB trap sentinels and >64 MiB checks across both profiles.
+(def- verify-raw-oob ((r (map str any))) -> bool
+  (chk-ints (j/jget-vec r "oobRcs" (vec)) (list 0 0 0 0 0 0 0 0 0 -8) 0 "raw.oobRcs")
+  (chk-bool r "oobMetaKept" t "raw.oobMetaKept")
+  (let ((ov (j/jget-vec r "over64" (vec))))
+    (chk (fx= (len ov) 2) "raw.over64 len")
+    (verify-over64-one (at ov 0) "raw.over64.decode")
+    (verify-over64-one (at ov 1) "raw.over64.full")))
+
+;; Verify one profile entry from the raw >64 MiB + decode-OOB check.
+(def- verify-over64-one ((m (map str any)) (name str)) -> bool
+  (chk-int m "iRc" 0 (cat name ".iRc"))
+  (chk-ints (j/jget-vec m "dOob" (vec)) (list 0 0 0 0 -8) 0 (cat name ".dOob"))
+  (chk-bool m "dKept" t (cat name ".dKept"))
+  (chk-int m "exOv" -3 (cat name ".exOv"))
+  (chk-int m "exOk" 6 (cat name ".exOk"))
+  (chk-int m "dOv" -3 (cat name ".dOv"))
+  (chk-int m "dOk" 1 (cat name ".dOk")))
+
+;; Verify Section 3 JS bridge core functionality, re-entrancy, precedence, grow, and soak checks.
+(def- verify-bridge-core ((b (map str any))) -> bool
+  (let ((da (j/jget-map b "dAuto" (map)))
+        (dr (j/jget-map b "dRaw" (map)))
+        (vp8 (j/jget-map b "decVp8" (map)))
+        (reo (j/jget-map b "reOut" (map)))
+        (gro (j/jget-map b "growObs" (map))))
+    (chk-int b "prof" 0 "bridge.prof")
+    (chk-bool b "disposed" t "bridge.disposed")
+    (chk (fx= (len (j/jget-vec b "p0Dis" (vec))) 6) "bridge.p0Dis len")
+    (chk-errs-loop (j/jget-vec b "p0Dis" (vec)) 7 0 "bridge.p0Dis")
+    (chk-int b "exif6" 6 "bridge.exif6")
+    (chk-int da "w" 4 "bridge.dAuto.w")
+    (chk-int da "h" 8 "bridge.dAuto.h")
+    (chk-int da "ori" 6 "bridge.dAuto.ori")
+    (chk-bool da "app" t "bridge.dAuto.app")
+    (chk-int dr "w" 8 "bridge.dRaw.w")
+    (chk-int dr "h" 4 "bridge.dRaw.h")
+    (chk-int dr "ori" 6 "bridge.dRaw.ori")
+    (chk-bool dr "app" nil "bridge.dRaw.app")
+    (chk-bool b "pngEq" t "bridge.pngEq")
+    (chk-bool b "wllEq" t "bridge.wllEq")
+    (chk-bool vp8 "isU8" t "bridge.decVp8.isU8")
+    (chk-int vp8 "w" 8 "bridge.decVp8.w")
+    (chk-int vp8 "h" 4 "bridge.decVp8.h")
+    (chk-int vp8 "len" 128 "bridge.decVp8.len")
+    (chk-int b "reInnerW" 4 "bridge.reInnerW")
+    (chk-int reo "w" 8 "bridge.reOut.w")
+    (chk-int reo "h" 4 "bridge.reOut.h")
+    (chk-bool reo "eq" t "bridge.reOut.eq")
+    (chk-bool b "memGrew" t "bridge.memGrew")
+    (chk-bool b "memGrowEq" t "bridge.memGrowEq")
+    (chk-bool b "loop20Ok" t "bridge.loop20Ok")
+    (chk-err (j/jget-map b "postDisp" (map)) 9 "" "bridge.postDisp")
+    (chk-err (j/jget-map b "reDisp" (map)) 9 "" "bridge.reDisp")
+    (chk-err (j/jget-map b "pReg" (map)) 3 "input exceeds exchange buffer" "bridge.pReg")
+    (chk-err (j/jget-map b "pTh" (map)) 3 "input exceeds exchange buffer" "bridge.pTh")
+    (chk-err (j/jget-map b "pCam" (map)) 1 "" "bridge.pCam")
+    (chk-int b "camLen" 256 "bridge.camLen")
+    (chk (fx= (len (j/jget-vec b "valBad" (vec))) 9) "bridge.valBad len")
+    (chk-errs-loop (j/jget-vec b "valBad" (vec)) 1 0 "bridge.valBad")
+    (chk-bool gro "grew" t "bridge.grow.grew")
+    (chk-int gro "w" 1024 "bridge.grow.w")
+    (chk-int gro "h" 1024 "bridge.grow.h")
+    (chk-bool gro "eq2" t "bridge.grow.eq2")
+    (chk-bool gro "eq1" t "bridge.grow.eq1")
+    (chk-bool b "jpgSoak" t "bridge.jpgSoak")
+    (chk-range b "wll80Len" 1 80 "bridge.wll80Len")
+    (chk-err (j/jget-map b "wll20Err" (map)) 3 "" "bridge.wll20Err")))
+
+;; Verify Section 3 security (Uint8Array subclass byteLength spoofing, forged prototype, detached) & trap checks.
+(def- verify-bridge-sec-and-traps ((b (map str any))) -> bool
+  (let ((sec (j/jget-map b "sec" (map))))
+    (chk (fx= (len (j/jget-vec sec "spoofErrs" (vec))) 8) "bridge.sec.spoofErrs len")
+    (chk-errs-loop (j/jget-vec sec "spoofErrs" (vec)) 3 0 "bridge.sec.spoofErrs")
+    (chk-bool sec "spoofCanary" t "bridge.sec.spoofCanary")
+    (chk-err (j/jget-map sec "forgedErr" (map)) 1 "" "bridge.sec.forgedErr")
+    (chk-err (j/jget-map sec "detErr" (map)) 1 "" "bridge.sec.detErr")
+    (chk-err (j/jget-map sec "mutErr" (map)) 1 "" "bridge.sec.mutErr")
+    (chk (fx= (len (j/jget-vec b "traps" (vec))) 13) "bridge.traps len")
+    (chk-traps-loop (j/jget-vec b "traps" (vec)) 0 "bridge.traps")
+    (chk-err (j/jget-map b "nonPErr" (map)) 3 "" "bridge.nonPErr")
+    (chk-bool b "nonPTrapped" nil "bridge.nonPTrapped")))
+
+;; Verify Section 4 Wave 12/13 JS bridge observations (probe, ROI, strict meta types, thumbnail, reuse).
+(def- verify-w12-bridge ((w (map str any))) -> bool
+  (let* ((pp (j/jget-map w "pPng" (map)))
+         (pj (j/jget-map w "pJpg" (map)))
+         (roi (j/jget-map w "roi" (map)))
+         (mj (j/jget-map w "mJpg" (map)))
+         (mx (j/jget-map w "mXmp" (map)))
+         (mp (j/jget-map w "mPng" (map)))
+         (t258 (j/jget-map w "th258" (map)))
+         (tha (j/jget-map w "thA" (map)))
+         (thr (j/jget-map w "thR" (map)))
+         (allocs (j/jget-vec w "allocs" (vec))))
+    (chk-int pp "format" 1 "w12.pPng.format")
+    (chk-int pp "width" 8 "w12.pPng.width")
+    (chk-int pp "height" 4 "w12.pPng.height")
+    (chk-int pp "channels" 4 "w12.pPng.channels")
+    (chk-int pp "bitDepth" 8 "w12.pPng.bitDepth")
+    (chk-bool pp "interlaced" nil "w12.pPng.interlaced")
+    (chk-bool pp "progressive" nil "w12.pPng.progressive")
+    (chk-int pp "orientation" 1 "w12.pPng.orientation")
+    (chk-int pj "format" 4 "w12.pJpg.format")
+    (chk-int pj "width" 8 "w12.pJpg.width")
+    (chk-int pj "height" 4 "w12.pJpg.height")
+    (chk-int pj "channels" 3 "w12.pJpg.channels")
+    (chk-int pj "bitDepth" 8 "w12.pJpg.bitDepth")
+    (chk-bool pj "progressive" nil "w12.pJpg.progressive")
+    (chk-int pj "orientation" 6 "w12.pJpg.orientation")
+    (chk-int w "pWllFmt" 2 "w12.pWllFmt")
+    (chk-int w "pVp8Fmt" 3 "w12.pVp8Fmt")
+    (chk-bool w "fullDisposed" t "w12.fullDisposed")
+    (chk-int roi "w" 5 "w12.roi.w")
+    (chk-int roi "h" 3 "w12.roi.h")
+    (chk-int roi "ch" 4 "w12.roi.ch")
+    (chk-int roi "ori" 1 "w12.roi.ori")
+    (chk-bool roi "app" nil "w12.roi.app")
+    (chk-bool roi "eq" t "w12.roi.eq")
+    (chk-null mj "icc" "w12.mJpg.icc")
+    (chk-null mj "xmp" "w12.mJpg.xmp")
+    (chk-null mj "xmpText" "w12.mJpg.xmpText")
+    (chk-bool mj "hasIcc" nil "w12.mJpg.hasIcc")
+    (chk-bool mj "hasExif" t "w12.mJpg.hasExif")
+    (chk-bool mj "hasXmp" nil "w12.mJpg.hasXmp")
+    (chk-bool mj "exifIsU8" t "w12.mJpg.exifIsU8")
+    (chk-range mj "exifLen" 26 4096 "w12.mJpg.exifLen")
+    (chk-int mj "totalBytes" (j/jget-int mj "exifLen" -1) "w12.mJpg.totalBytes")
+    (chk-ints (j/jget-vec mj "exifHead" (vec)) (list 73 73 42) 0 "w12.mJpg.exifHead")
+    (chk-str mx "xmpText" (xmp-xml-fixture) "w12.mXmp.xmpText")
+    (chk-int mx "totalBytes" (j/jget-int mx "sumLen" -1) "w12.mXmp.totalBytes")
+    (chk-bool mx "hasIcc" nil "w12.mXmp.hasIcc")
+    (chk-bool mx "hasExif" t "w12.mXmp.hasExif")
+    (chk-bool mx "hasXmp" t "w12.mXmp.hasXmp")
+    (chk-null mp "icc" "w12.mPng.icc")
+    (chk-null mp "exif" "w12.mPng.exif")
+    (chk-null mp "xmp" "w12.mPng.xmp")
+    (chk-null mp "xmpText" "w12.mPng.xmpText")
+    (chk-bool mp "hasIcc" nil "w12.mPng.hasIcc")
+    (chk-bool mp "hasExif" nil "w12.mPng.hasExif")
+    (chk-bool mp "hasXmp" nil "w12.mPng.hasXmp")
+    (chk-int mp "totalBytes" 0 "w12.mPng.totalBytes")
+    (chk-int t258 "ori" 1 "w12.th258.ori")
+    (chk-bool t258 "app" nil "w12.th258.app")
+    (chk-bool w "retryRegEq" t "w12.retryRegEq")
+    (chk-bool w "retryMetaEq" t "w12.retryMetaEq")
+    (chk-range tha "w" 1 8 "w12.thA.w")
+    (chk-range tha "h" 1 8 "w12.thA.h")
+    (chk-int tha "len" (fx* (fx* (j/jget-int tha "w" 0) (j/jget-int tha "h" 0)) (j/jget-int tha "ch" 0)) "w12.thA.len")
+    (chk-int tha "w" (j/jget-int thr "h" -1) "w12.thA.w==thR.h")
+    (chk-int tha "h" (j/jget-int thr "w" -1) "w12.thA.h==thR.w")
+    (chk-int tha "ori" 6 "w12.thA.ori")
+    (chk-bool tha "app" t "w12.thA.app")
+    (chk-bool thr "app" nil "w12.thR.app")
+    (chk-ints (j/jget-vec w "reuseLens" (vec)) (list 96 96 96) 0 "w12.reuseLens")
+    (chk (and (fx= (len allocs) 3) (is-jint (at allocs 0)) (is-jint (at allocs 1)) (is-jint (at allocs 2))
+              (fx= (int (at allocs 0)) (int (at allocs 1))) (fx= (int (at allocs 1)) (int (at allocs 2))))
+         "w12.allocs block reuse")
+    (chk (fx= (len (j/jget-vec w "allocTraps" (vec))) 2) "w12.allocTraps len")
+    (chk-traps-loop (j/jget-vec w "allocTraps" (vec)) 0 "w12.allocTraps")))
+
+;; Verify Section 4 Wave 12/13 raw-Wasm size-discovery and 4 synthetic Wasm32 manifest observations.
+(def- verify-w12-raw-and-synth ((w (map str any))) -> bool
+  (let* ((rw (j/jget-map w "rawW12" (map)))
+         (exn (j/jget-int rw "exN" -1)))
+    (chk-int rw "i0" 0 "w12.raw.i0")
+    (chk-ints (j/jget-vec rw "rOv" (vec)) (list -1 -1 -1) 0 "w12.raw.rOv")
+    (chk-int rw "rRegSd" -3 "w12.raw.rRegSd")
+    (chk-ints (j/jget-vec rw "rRegMeta" (vec)) (list 2 2 16) 0 "w12.raw.rRegMeta")
+    (chk-bool rw "rRegOutKept" t "w12.raw.rRegOutKept")
+    (chk-int rw "rRegFit" 1 "w12.raw.rRegFit")
+    (chk-gt rw "exN" 25 "w12.raw.exN")
+    (chk-int rw "rMetaSd" -3 "w12.raw.rMetaSd")
+    (chk-ints (j/jget-vec rw "rMetaLens" (vec)) (list 0 exn 0 exn) 0 "w12.raw.rMetaLens")
+    (chk-bool rw "rMetaOutKept" t "w12.raw.rMetaOutKept")
+    (chk-int rw "rMetaFit" 1 "w12.raw.rMetaFit")
+    (chk-int rw "rThOv" -1 "w12.raw.rThOv")
+    (chk-bool rw "rThOvKept" t "w12.raw.rThOvKept")
+    (chk-int rw "rThSpan" -1 "w12.raw.rThSpan")
+    (chk-bool rw "rThSpanKept" t "w12.raw.rThSpanKept")
+    (verify-rc-zeroed (j/jget-vec rw "rThBad" (vec)) (list -1 -1) 0 "w12.raw.rThBad")
+    (chk-int rw "rThSd" -3 "w12.raw.rThSd")
+    (chk-gt rw "reqB" 4 "w12.raw.reqB")
+    (chk-int rw "rThFit" 1 "w12.raw.rThFit")
+    (chk-int rw "rTh64" -3 "w12.raw.rTh64")
+    (chk-bool rw "rTh64Zeroed" t "w12.raw.rTh64Zeroed")
+    (chk-int w "w12Prof" 1 "w12.synth.w12Prof")
+    (chk-err (j/jget-map w "w12Th" (map)) 7 "" "w12.synth.w12Th")
+    (chk (fx= (len (j/jget-vec w "synRej" (vec))) 3) "w12.synth.synRej len")
+    (chk-errs-loop (j/jget-vec w "synRej" (vec)) 1 0 "w12.synth.synRej")))
+
+;; Verify all observations returned by the thin JS adapter with strict Pure-Alien type checks.
+(def- verify-all ((out (map str any))) -> bool !io
+  (verify-surface (j/jget-map out "sDec" (map)) (expected-decode-exports) 0 "surface.decode")
+  (verify-surface (j/jget-map out "sFull" (map)) (expected-full-exports) 1 "surface.full")
+  (verify-enc-fx (j/jget-map out "encFx" (map)))
+  (let ((raw (j/jget-map out "raw" (map)))
+        (br (j/jget-map out "bridge" (map)))
+        (w12 (j/jget-map out "w12" (map))))
+    (verify-raw raw)
+    (verify-raw-oob raw)
+    (verify-bridge-core br)
+    (verify-bridge-sec-and-traps br)
+    (verify-w12-bridge w12)
+    (verify-w12-raw-and-synth w12))
+  (chk-ints (j/jget-vec out "pix" (vec)) (list 1 2 3) 0 "consts.AMM_PIX")
+  (chk-ints (j/jget-vec out "fmts" (vec)) (list 1 2 3 4 5 6 7) 0 "consts.AMM_FMT")
+  (chk-ints (j/jget-vec out "errs" (vec)) (list 0 1 2 3 4 5 6 7 8 9) 0 "consts.AMM_ERR")
+  (if (not (equal (j/jget-str out "platform" "") "darwin"))
+    (print "[SKIP] Mobile Safari iOS Simulator: macOS/Xcode simulator tools unavailable")
+    nil)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 6. CLI Entrypoint & Runner
+;; ---------------------------------------------------------------------------
+
+;; Parse CLI arguments into (engine-opt dist-dir synth-dir-opt).
+(def- parse-cli-args ((args (list str)) (eng str) (pos (list str))) -> (list str)
+  (cond
+    ((null args) (cons eng (reverse pos)))
+    ((and (equal (car args) "--engine") (not (null (cdr args))))
+     (parse-cli-args (cddr args) (cadr args) pos))
+    (t (parse-cli-args (cdr args) eng (cons (car args) pos)))))
+
+;; Resolve JS runtime binary from --engine, NODE_BIN, or PATH.
+(def- resolve-js-bin ((explicit str)) -> str (!fs-ro !exec)
+  (let* ((ev (sh/getenv "NODE_BIN"))
+         (cand (cond
+                 ((fx> (len explicit) 0) explicit)
+                 ((and (not (null ev)) (fx> (len ev) 0)) ev)
+                 (t (let ((p (sh/which "node"))) (if (null p) "" p))))))
+    (if (fx= (len cand) 0)
+      (error "web_sdk_suite: node/bun engine not found (pass --engine or set NODE_BIN)")
+      cand)))
+
+;; Emit the 4 synthetic Wasm32 manifests into dir via tests/media/sdk_contract_test.aln.
+(def- emit-synth-into ((root str) (dir str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "tests/media/sdk_contract_test.aln") "--emit-synth" dir) "")))
+    (chk (fx= (at r 0) 0) (cat "failed to emit synthetic Wasm manifests: " (at r 2) (at r 1)))))
+
+;; Generate Pure-Alien fixtures, invoke thin Node/Bun observer, and run all Pure-Alien assertions.
+(def- run-suite ((js-bin str) (root str) (dist-dir str) (synth-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "amm-fx"
+    (lambda ((fx-dir str))
+      (write-pure-fixtures fx-dir)
+      (let* ((sdk-path (sh/path-join root "ext/media_mobile/web/index.mjs"))
+             (cfg (j/encode (put (put (put (put (map) "sdkPath" sdk-path)
+                                           "distDir" dist-dir)
+                                      "synthDir" synth-dir)
+                                 "fxDir" fx-dir)))
+             (res (sh/exec-cmd (list js-bin "-e" (build-js-observer)) cfg))
+             (_ (chk (fx= (at res 0) 0) (cat "ESM observer failed (rc=" (str (at res 0)) "): " (at res 2) (at res 1))))
+             (dec (j/decode (s/trim (at res 1))))
+             (_ (chk (eq (car dec) 'ok) (cat "invalid JSON from ESM observer: " (at res 1))))
+             (_ (verify-all (cdr dec))))
+        (print "AMM_WEB_SDK_ALL_OK")
+        0))))
+
+;; CLI entrypoint: self-test walker, verify Wasm binaries, generate fixtures, observe & assert all contracts.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((parsed (parse-cli-args (cdr (sys-argv)) "" nil))
+         (eng-arg (car parsed))
+         (pos (cdr parsed))
+         (dist-dir (if (null pos) "ext/media_mobile/web/dist" (car pos)))
+         (synth-arg (if (and (not (null pos)) (not (null (cdr pos)))) (cadr pos) ""))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root-opt (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt))
+         (js-bin (resolve-js-bin eng-arg))
+         (_ (self-test-wasm-walker))
+         (_ (check-wasm-zero-imports (sh/path-join dist-dir "alien_media_decode.wasm") "alien_media_decode.wasm"))
+         (_ (check-wasm-zero-imports (sh/path-join dist-dir "alien_media_full.wasm") "alien_media_full.wasm")))
+    (if (fx> (len synth-arg) 0)
+      (run-suite js-bin root dist-dir synth-arg)
+      (sh/with-temp-dir "amm-synth"
+        (lambda ((tmp str))
+          (emit-synth-into root tmp)
+          (run-suite js-bin root dist-dir tmp))))))
