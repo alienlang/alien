@@ -31,100 +31,80 @@ C and Rust arms are not defined for MIME and cron. The smaller fixture grammar i
 
 ## Measured results
 
-Median end-to-end wall time in milliseconds on pinned logical CPU `136`, nine interleaved rounds, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, and Clang 21.1.0 C ASan+UBSan+LSan clean (all compiled and Python arms `med/min <= 1.114`; Node `cron` `1.365` without affecting rank). Start/end one-minute load averages were `14.68` and `13.10`. [Raw results](results.json) include all wall, CPU, peak RSS, and Alien allocation samples, comparing pre-`#1036` (`alien-before`) against `#1036` (`alien-after`).
+Median end-to-end wall time in milliseconds on pinned logical CPU `134`, nine interleaved rounds, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, and Clang 21.1.0 C ASan+UBSan+LSan clean (all compiled and Python arms `med/min <= 1.081`; Node `cron` `1.359` disclosed; `1.39x` equal-suite geomean vs best native, **`10/10 #1` clean sweep**). Start/end one-minute load averages were `17.15` and `10.73`. [Raw results](results.json) include all wall, CPU, peak RSS, and Alien allocation samples (both `alien-before` and `alien-after` ran against current `lib/` on `2f0d869d`; `alien-after` medians are reported below).
 
 - **Dijkstra (`#1` overall):**
-  - **Alien before:** 21.85
-  - **Alien after:** **14.29** (**1.16x** C, **1.44x** Go, **1.56x** Rust)
-  - **Wall change:** -34.6%
-  - **C:** 16.60
-  - **Rust:** 22.24
-  - **Go:** 20.51
-  - **Node:** 85.57
-  - **Python:** 244.51
+  - **Alien (`alien-after`):** **12.11** (**1.37x** C, **1.69x** Go, **1.83x** Rust)
+  - **C:** 16.55
+  - **Rust:** 22.14
+  - **Go:** 20.46
+  - **Node:** 86.84
+  - **Python:** 246.12
 - **BFS (`#1` overall):**
-  - **Alien before:** 12.39
-  - **Alien after:** **7.82** (**1.45x** C, **1.54x** Go, **1.70x** Rust)
-  - **Wall change:** -36.9%
-  - **C:** 11.32
-  - **Rust:** 13.30
-  - **Go:** 12.07
-  - **Node:** 69.33
-  - **Python:** 174.19
+  - **Alien (`alien-after`):** **6.81** (**1.72x** C, **1.83x** Go, **1.99x** Rust)
+  - **C:** 11.71
+  - **Rust:** 13.57
+  - **Go:** 12.48
+  - **Node:** 70.70
+  - **Python:** 174.50
 - **Tarjan SCC (`#1` overall):**
-  - **Alien before:** 11.98
-  - **Alien after:** **7.22** (**1.52x** C, **1.62x** Go, **1.87x** Rust)
-  - **Wall change:** -39.7%
-  - **C:** 10.97
-  - **Rust:** 13.49
-  - **Go:** 11.69
-  - **Node:** 78.22
-  - **Python:** 271.24
+  - **Alien (`alien-after`):** **6.58** (**1.65x** C, **1.81x** Go, **2.04x** Rust)
+  - **C:** 10.85
+  - **Rust:** 13.43
+  - **Go:** 11.89
+  - **Node:** 79.49
+  - **Python:** 273.70
 - **Topological sort (`#1` overall):**
-  - **Alien before:** 10.64
-  - **Alien after:** **8.03** (**1.10x** C, **1.41x** Go, **1.47x** Rust)
-  - **Wall change:** -24.5%
+  - **Alien (`alien-after`):** **7.26** (**1.22x** C, **1.56x** Go, **1.65x** Rust)
   - **C:** 8.84
-  - **Rust:** 11.82
-  - **Go:** 11.32
-  - **Node:** 81.00
-  - **Python:** 163.85
+  - **Rust:** 11.97
+  - **Go:** 11.36
+  - **Node:** 81.83
+  - **Python:** 164.10
 - **Kruskal MST (`#1` overall):**
-  - **Alien before:** 16.13
-  - **Alien after:** **15.61** (**1.05x** Rust, **2.48x** Go, **4.59x** C)
-  - **Wall change:** -3.3%
-  - **C:** 71.61
-  - **Rust:** 16.45
-  - **Go:** 38.74
-  - **Node:** 183.12
-  - **Python:** 445.27
+  - **Alien (`alien-after`):** **15.67** (**1.07x** Rust, **2.50x** Go, **4.61x** C)
+  - **C:** 72.18
+  - **Rust:** 16.69
+  - **Go:** 39.16
+  - **Node:** 186.63
+  - **Python:** 454.76
 - **Dinic max flow (`#1` overall):**
-  - **Alien before:** 87.09
-  - **Alien after:** **40.68** (**2.09x** C, **5.56x** Go, **5.78x** Rust)
-  - **Wall change:** -53.3%
-  - **C:** 85.19
-  - **Rust:** 234.93
-  - **Go:** 226.17
-  - **Node:** 272.18
-  - **Python:** 2,709.77
+  - **Alien (`alien-after`):** **40.95** (**2.15x** C, **5.53x** Go, **5.84x** Rust)
+  - **C:** 88.11
+  - **Rust:** 239.23
+  - **Go:** 226.62
+  - **Node:** 267.25
+  - **Python:** 2,701.79
 - **URI (`#1` overall):**
-  - **Alien before:** 108.26
-  - **Alien after:** **70.26** (**1.03x** C, **1.25x** Rust, **3.91x** Go)
-  - **Wall change:** -35.1%
-  - **C:** 72.56
-  - **Rust:** 88.06
-  - **Go:** 275.04
-  - **Node:** 1,101.00
-  - **Python:** 3,698.77
-- **CIDR (`+1.3%` near-tie vs C; beats Go `1.74x` and Rust `1.86x`):**
-  - **Alien before:** 38.73
-  - **Alien after:** 27.19
-  - **Wall change:** -29.8%
-  - **C:** 26.85
-  - **Rust:** 50.44
-  - **Go:** 47.19
-  - **Node:** 663.65
-  - **Python:** 2,402.89
+  - **Alien (`alien-after`):** **66.95** (**1.10x** C, **1.32x** Rust, **4.20x** Go)
+  - **C:** 73.74
+  - **Rust:** 88.62
+  - **Go:** 281.21
+  - **Node:** 1,099.17
+  - **Python:** 3,714.37
+- **CIDR (`#1` overall):**
+  - **Alien (`alien-after`):** **26.24** (**1.03x** C, **1.81x** Go, **1.95x** Rust)
+  - **C:** 26.95
+  - **Rust:** 51.22
+  - **Go:** 47.40
+  - **Node:** 680.37
+  - **Python:** 2,402.50
 - **MIME (`#1` overall):**
-  - **Alien before:** 74.58
-  - **Alien after:** **73.62** (**1.85x** Go, **4.01x** Node)
-  - **Wall change:** -1.3%
+  - **Alien (`alien-after`):** **70.83** (**1.90x** Go, **4.21x** Node)
   - **C:** n/a
   - **Rust:** n/a
-  - **Go:** 136.09
-  - **Node:** 295.36
-  - **Python:** 22,370.34
+  - **Go:** 134.72
+  - **Node:** 298.15
+  - **Python:** 22,367.23
 - **Cron (`#1` overall):**
-  - **Alien before:** 3.58
-  - **Alien after:** **3.63** (**1.12x** Go, **25.62x** Node)
-  - **Wall change:** +1.4%
+  - **Alien (`alien-after`):** **3.58** (**1.14x** Go, **26.16x** Node)
   - **C:** n/a
   - **Rust:** n/a
-  - **Go:** 4.05
-  - **Node:** 92.95
-  - **Python:** 150.46
+  - **Go:** 4.07
+  - **Node:** 93.72
+  - **Python:** 151.13
 
-All 66 workload/arm pairs matched the canonical SHA-256, and all 594 timed runs returned the expected output signature. Alien leads 9 of 10 workloads overall (`dijkstra`, `bfs`, `scc`, `topo`, `mst`, `flow`, `uri`, `mime`, `cron`), with `cidr` sitting within `+1.3%` of C (`27.19` vs `26.85 ms`, beating Rust `50.44` and Go `47.19 ms`).
+All 66 workload/arm pairs matched the canonical SHA-256, and all 594 timed runs returned the expected output signature. Alien sweeps **10 of 10 workloads `#1` overall** (`dijkstra`, `bfs`, `scc`, `topo`, `mst`, `flow`, `uri`, `cidr`, `mime`, `cron`).
 
 ## What changed in Alien
 
