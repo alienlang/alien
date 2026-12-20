@@ -199,6 +199,47 @@
                  (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5)))
             r6))))))
 
+;; Compile and execute a Pure-Alien C-ABI regression driver verifying adm_hc_verify_adrs_step mode 2/3 bounds.
+(def- run-hc-adrs-step-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (drv-aln (sh/path-join wd "hc_adrs_step_drv.aln"))
+         (drv-obj (sh/path-join wd "hc_adrs_step_drv.o"))
+         (drv-exe (sh/path-join wd "hc_adrs_step_drv"))
+         (_w (write-file drv-aln
+               (cat "(extern-c c-step \"adm_hc_verify_adrs_step\"\n"
+                    "  ((mode i32) (p0 c-ptr) (in-len u64) (p1 c-ptr) (a0 u64) (a1 u32) (a2 u32) (first u32) (io c-ptr)) -> i32)\n"
+                    "(def- chk3 ((nm str) (p0 int) (io int) (v0 i64) (v1 i64) (pv i64) (cnt i64) (f i64) (wr i64) (wo i64)) -> i64 (!io !ffi)\n"
+                    "  (ffi-write-i32 p0 0 v0) (ffi-write-i32 p0 4 v1) (ffi-write-i32 io 0 pv)\n"
+                    "  (let* ((r (c-step 3 p0 (fx* cnt 4) 0 100 cnt 200 f io)) (o (ffi-read-u32 io 0)))\n"
+                    "    (if (and (fx= r wr) (or (fx= wr 0) (fx= o wo))) 0\n"
+                    "      (progn (print-err (cat \"[FAIL] hc_adrs_step_drv \" nm \"=\" (str r) \":\" (str o))) 1))))\n"
+                    "(def- chk2 ((nm str) (p0 int) (io int) (v0 i64) (v1 i64) (pv int) (cnt i64) (hp i64) (wr i64) (wo int)) -> i64 (!io !ffi)\n"
+                    "  (ffi-write-i64 p0 0 v0) (ffi-write-i64 p0 8 v1) (ffi-write-i64 io 0 pv)\n"
+                    "  (let* ((r (c-step 2 p0 (fx* cnt 8) 0 0 cnt hp 0 io)) (o (ffi-read-i64 io 0)))\n"
+                    "    (if (and (fx= r wr) (or (fx= wr 0) (= o wo))) 0\n"
+                    "      (progn (print-err (cat \"[FAIL] hc_adrs_step_drv \" nm \"=\" (str r) \":\" (str o))) 1))))\n"
+                    "(def main () -> i64 (!io !ffi)\n"
+                    "  (let* ((p0 (ffi-alloc-buf 64)) (io (ffi-alloc-buf 64)) (mx 9223372036854775807)\n"
+                    "         (fails (fx+ (fx+ (fx+ (chk3 \"lo\" p0 io 99 100 99 2 0 0 0) (chk3 \"hi\" p0 io 0 0 201 0 0 0 0))\n"
+                    "                          (fx+ (chk3 \"f0\" p0 io 0 0 100 0 1 0 0) (chk3 \"m3\" p0 io 100 150 100 2 0 1 150)))\n"
+                    "                     (fx+ (fx+ (chk3 \"e3\" p0 io 200 0 200 1 0 1 200) (chk3 \"z3\" p0 io 0 0 150 0 0 1 150))\n"
+                    "                          (fx+ (chk3 \"f1\" p0 io 100 0 50 1 2 1 100) (chk2 \"m2\" p0 io 42 0 mx 1 0 1 42)))))\n"
+                    "         (fails (fx+ fails (fx+ (fx+ (chk2 \"m2n\" p0 io -5 3 0 2 0 1 3) (chk2 \"m2b\" p0 io 10 20 mx 2 1 0 0))\n"
+                    "                                (fx+ (chk2 \"m2p\" p0 io 10 20 15 2 2 0 0) (chk2 \"m2z\" p0 io 0 0 mx 0 0 1 mx))))))\n"
+                    "    (ffi-free-buf p0 64) (ffi-free-buf io 64)\n"
+                    "    (if (fx= fails 0) (progn (print \"[PASS] hc_adrs_step_drv\") 0) 1)))\n")))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2"
+                                 "--out-obj" drv-obj "--file" drv-aln) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] hc_adrs_step_drv compile: " (at rc1 2))) 1)
+      (let ((rc2 (sh/exec-cmd (list cc drv-obj hc-obj "-lm" "-pthread" "-o" drv-exe) "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] hc_adrs_step_drv link: " (at rc2 2))) 1)
+          (let ((rr (sh/exec-cmd (list drv-exe) "")))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] hc_adrs_step_drv"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] hc_adrs_step_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -213,8 +254,11 @@
                  (hc-obj (build-host-codec-obj root wd))
                  (r3 (if (null hc-obj)
                        1
-                       (let* ((r1 (run-c-unit root wd cc hc-obj "c_store_conformance_test"
-                                              "tests/db_mobile/c_store_conformance_test.c" nil nil))
+                       (let* ((r0 (run-hc-adrs-step-check root wd cc hc-obj))
+                              (r1 (if (fx= r0 0)
+                                    (run-c-unit root wd cc hc-obj "c_store_conformance_test"
+                                                "tests/db_mobile/c_store_conformance_test.c" nil nil)
+                                    r0))
                               (r1w (cond
                                      ((not (fx= r1 0)) r1)
                                      ((equal os-name "Linux")
