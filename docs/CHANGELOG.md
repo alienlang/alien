@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **Historic `143/143` Stdlib Roster Completion Wave (`#1078`, `f6dc932885`):** Completed all 143 stdlib suites with the final six (`linalg_fft` `fft_1m 1.54x` faster = `4.52x` Clang, `sig_stats` `ica 8.32x` C, `cryst_xrd` `powder 30.74x` GCC, `cas_poly` `gcd 10.87x` Clang, `datalog` `andersen 10.56x` GCC, `pgm` `hmm 19.81x` Clang; `dom_scicomp -38.22% median_us`).
+- **Mobile Pure-`.aln` Wave #12 (`1b609e2282`):** Consolidated `tests/touch/` C11 & Android Java harnesses into pure `.aln`, retiring **`-8,739` non-`.aln` LOC** in one commit (Mobile cumulative `-28,704` non-`.aln` LOC).
 - **General `-O2` Boxed-Vec `vlin` FBIP & `read-file >16 MiB` LOS Recovery (`#1077`, `0716dca018`):** Cut `size.rt_templates.bytes` by `-629 B` while flipping `11/11 #1` across `netarch` (`6/6`), `rope_crdt` (`2/2`, `rga -41.6%` alloc = `1.09x` GCC), and `jsonschema` (`3/3`, `patch 1.30x` GCC).
 - **Pure-`.aln` Burn-Down Waves (`fe1c8a71d4`, `643fe4cbee`):** Retired `-2,789` MJS LOC consolidating AlienOS browser boundary shims (OS/XR cumulative `-18,998` non-`.aln` LOC) and `-180` C/H LOC in `ml_mobile` Wave D5 porting runtime negatives to pure `.aln`.
 - **Community PR [#8](https://github.com/alienlang/alien/pull/8): [OpenTelemetry](ALIEN-OTEL-GUIDE.md) JIT Sync-Token Validation (`31d0b79545`):** Validated OpenTelemetry synchronization tokens across JIT backends (thanks to [@diopisemou](https://github.com/diopisemou) for [#8](https://github.com/alienlang/alien/pull/8)!).
