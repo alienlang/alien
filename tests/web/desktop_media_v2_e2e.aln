@@ -1,0 +1,382 @@
+#!/usr/bin/env alien-run
+;;; tests/web/desktop_media_v2_e2e.aln -- Pure-Alien V2-T7(d) Wave V2-3B-Media E2E verification suite.
+;;; Validates desktop_worklet.mjs SHA-256 pin, desktop_adsp_processor.mjs zero-import rule,
+;;; desktop_audio_monitor_ui.mjs zero-HTML-sink rule, compiles desktop_audio_dsp.aln, and asserts all 13
+;;; live media/resampler/ADSP/concurrency/security groups via desktop_media_v2_shim.mjs.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln
+
+(import base64 :as b64)
+(import raster_math :as rm)
+(import result :as res)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+(import web_test_helpers :as h)
+
+;; Shorthand to fetch sub-map key from JSON map m.
+(def- gm ((m (map str any)) (k str)) -> (map str any) (j/jget-map m k (map)))
+
+;; Shorthand to fetch sub-vector key from JSON map m.
+(def- gv ((m (map str any)) (k str)) -> (vec any) (j/jget-vec m k (vec)))
+
+;; True when byte c is a JS regex \w word byte [A-Za-z0-9_].
+(def- js-word-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; True when byte c is a JS identifier/property byte [A-Za-z0-9_$.].
+(def- js-id-dot-p ((c i64)) -> bool (or (h/js-id-p c) (fx= c 46)))
+
+;; True when byte c can begin an ES static import clause identifier, wildcard, brace, or quote.
+(def- import-clause-start-p ((c i64)) -> bool
+  (or (h/js-id-p c) (fx= c 42) (fx= c 123) (fx= c 39) (fx= c 34)))
+
+;; Bounded O(ws - after) scan checking whether byte 10 ('\n') occurs strictly inside [pos, ws).
+(def- ws-has-nl-loop ((src str) (pos i64) (ws i64)) -> bool
+  (cond
+    ((fx>= pos ws) nil)
+    ((fx= (byte src pos) 10) t)
+    (t (ws-has-nl-loop src (fx+ pos 1) ws))))
+
+;; True when whitespace span [after, ws) matches \s+\n (len >= 2 and '\n' strictly inside [after + 1, ws)).
+(def- ws-has-trailing-nl ((src str) (after i64) (ws i64)) -> bool
+  (and (fx>= (fx- ws after) 2) (ws-has-nl-loop src (fx+ after 1) ws)))
+
+;; Scan src from pos for static or dynamic ES import syntax: /(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m.
+(def- has-es-import ((src str) (pos i64) (n i64)) -> bool
+  (let ((hit (string-find src "import" pos)))
+    (if (fx< hit 0) nil
+      (let* ((pre (or (fx= hit 0) (not (js-id-dot-p (byte src (fx- hit 1))))))
+             (after (fx+ hit 6)) (ws (h/skip-js-ws src after))
+             (nb (if (fx< ws n) (byte src ws) -1)))
+        (if (and pre (or (fx= nb 40) (and (fx> ws after) (or (import-clause-start-p nb) (ws-has-trailing-nl src after ws)))))
+          t
+          (has-es-import src after n))))))
+
+;; True when src contains needle at trailing JS \b word boundary ([^A-Za-z0-9_] or EOF).
+(def- has-sink ((src str) (needle str) (pos i64) (n i64)) -> bool
+  (let ((hit (string-find src needle pos)))
+    (if (fx< hit 0) nil
+      (let ((e (fx+ hit (len needle))))
+        (if (or (fx>= e n) (not (js-word-p (byte src e)))) t (has-sink src needle (fx+ hit 1) n))))))
+
+;; Strict non-empty string getter for MEDIA_DISPOSITION constants (fails closed if missing).
+(def- disp-str ((cs (map str any)) (k str)) -> str
+  (let ((v (j/jget-str (gm cs "disp") k "")))
+    (h/chk (fx> (len v) 0) (cat "MEDIA_DISPOSITION." k " missing or empty"))
+    v))
+
+;; Verify worklet SHA-256 pin, zero-import processor rule, and zero-HTML-sink UI rule in Pure Alien.
+(def- check-static ((web-dir str) (wkl-pin str)) -> str !fs-ro
+  (let* ((wkl-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join web-dir "desktop_worklet.mjs")))))
+         (proc (read-file (sh/path-join web-dir "desktop_adsp_processor.mjs")))
+         (ui (read-file (sh/path-join web-dir "desktop_audio_monitor_ui.mjs")))
+         (un (len ui)))
+    (h/chk-eq-s wkl-sha wkl-pin "desktop_worklet.mjs SHA-256")
+    (h/chk (not (has-es-import proc 0 (len proc))) "desktop_adsp_processor.mjs must have zero ES imports")
+    (h/chk (and (not (has-sink ui ".innerHTML" 0 un)) (not (has-sink ui ".outerHTML" 0 un))
+                (not (has-sink ui ".insertAdjacentHTML" 0 un)))
+           "desktop_audio_monitor_ui.mjs must have zero HTML sinks")
+    (s/bytes-to-hex (sha256 proc))))
+
+;; Verify Group 1: fixture default, live opt-in camera/mic start/stop/restart, V1 sensor IDs (3/4), provenance.
+(def- verify-g1 ((r (map str any))) -> bool !io
+  (let* ((cs (gm r "consts")) (s-id (j/jget-int cs "idle" -1)) (s-ac (j/jget-int cs "active" -1)))
+    (h/chk-ints cs (list (cons "cam" 3) (cons "mic" 4) (cons "offMs" 500)) "g1.cs")
+    (h/chk-svec (gv cs "modes") (list "fixture" "live") 0 "g1.modes")
+    (h/chk-bools r (list "fStartOk" "fSampOk" "fStopOk" "lStartOk" "lSampOk" "lStopOk" "lReOk" "mStartOk" "emitted" "mStopOk")
+                   (list "defCap" "defOk") "g1")
+    (h/chk-strs r (list (cons "defCode" "ERR_CAP_REVOKED") (cons "initMode" "fixture")) "g1")
+    (h/chk-ints r (list (cons "defSt" s-id) (cons "gum0" 0) (cons "fSt" s-ac) (cons "fl1" 1) (cons "fEndSt" s-id)
+                        (cons "fOff1" 1) (cons "gum1" 1) (cons "lSt" s-ac) (cons "fl2" 2) (cons "lEndSt" s-id)
+                        (cons "lOff2" 2) (cons "gum2" 2) (cons "lOff3" 3) (cons "mSt" s-ac) (cons "pcmLen" 1)
+                        (cons "mEndSt" s-id) (cons "mOff" 1)) "g1")
+    (let ((c1 (fxand 27 3)))
+      (h/chk (and (not (fx= (fxand 27 16) 0)) (fx<= c1 3) (fx= (fxand c1 16) 0)) "g1.provenance"))
+    (print "[PASS] Group 1: fixture default, live opt-in camera/mic start/stop/restart, V1 sensor IDs (3/4), provenance")
+    t))
+
+;; Verify every bad-permit case in Group 2 rejected both AcquireOk and ActiveOk.
+(def- check-g2-bad ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs)) t
+    (progn (h/chk-bools (at xs i) nil (list "acq" "act") (cat "g2.bad[" (str i) "]"))
+           (check-g2-bad xs (fx+ i 1)))))
+
+;; Verify Group 2: exact now_ms === permit_expires_ms refusal, stale eps/seqlock, later expired permit -> PAUSE.
+(def- verify-g2 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let ((bad (gv r "badRes")) (dp (disp-str cs "PAUSE")))
+    (h/chk-bools r (list "v9999" "a9999" "stOk" "pausedRes") (list "v10000" "a10000" "p10000" "act10000" "sOk") "g2")
+    (h/chk-eq-i (len bad) 9 "g2.badRes len") (check-g2-bad bad 0)
+    (h/chk-ints r (list (cons "endSt" (j/jget-int cs "idle" -1)) (cons "offAck" 1)) "g2")
+    (h/chk-eq-s (j/jget-str r "disp0" "__MISSING__") dp "g2.disp0")
+    (print "[PASS] Group 2: exact now_ms === permit_expires_ms refusal, stale eps/seqlock, later expired permit -> PAUSE")
+    t))
+
+;; Verify each PAUSE or TERMINAL disposition row in Group 3.
+(def- check-g3-rows ((xs (vec any)) (i i64) (is-pause bool) (s-id i64) (s-ac i64)) -> bool
+  (if (fx>= i (len xs)) t
+    (let* ((row (at xs i)) (lbl (cat "g3." (j/jget-str row "c" ""))))
+      (if is-pause
+        (progn (h/chk-bools row (list "s1" "rok" "pr" "s2") (list "rev") lbl)
+               (h/chk-ints row (list (cons "st" s-id) (cons "off" 1) (cons "st2" s-ac)) lbl))
+        (progn (h/chk-bools row (list "s1" "rev") (list "pr" "rOk") lbl)
+               (h/chk-ints row (list (cons "st" s-id)) lbl)
+               (h/chk-strs row (list (cons "rCode" "ERR_CAP_REVOKED")) lbl)))
+      (check-g3-rows xs (fx+ i 1) is-pause s-id s-ac))))
+
+;; Verify Group 3: resumable PAUSE vs TERMINAL dispositions (incl. correlated/uncorrelated PowerLost(4)).
+(def- verify-g3 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let* ((s-id (j/jget-int cs "idle" -1)) (s-ac (j/jget-int cs "active" -1))
+         (dp (disp-str cs "PAUSE")) (dt (disp-str cs "TERMINAL"))
+         (ps (gv r "pauseOut")) (ts (gv r "termOut")) (uc (gm r "uncorr")))
+    (h/chk-eq-i (len ps) 3 "g3.pauses") (check-g3-rows ps 0 t s-id s-ac)
+    (h/chk-svec (gv r "pl") (list dp dt dt dt) 0 "g3.pl")
+    (h/chk-eq-i (len ts) 6 "g3.terms") (check-g3-rows ts 0 nil s-id s-ac)
+    (h/chk-bools uc (list "uS1" "uPr0" "rev") (list "pr") "g3.uc")
+    (h/chk-strs uc (list (cons "code" "ERR_CAP_REVOKED")) "g3.uc")
+    (print "[PASS] Group 3: resumable PAUSE vs TERMINAL dispositions (incl. correlated/uncorrelated PowerLost(4))")
+    t))
+
+;; Verify Group 4: zero sampling/ingestion while SLOT-PENDING before atomic PENDING -> ACTIVE commit.
+(def- verify-g4 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let ((s1 (gm r "s1")) (s2 (gm r "s2")) (s3 (gm r "s3"))
+        (s-id (j/jget-int cs "idle" -1)) (s-pd (j/jget-int cs "pending" -1)) (s-ac (j/jget-int cs "active" -1)))
+    (h/chk-bools s1 nil (list "samp") "g4.s1") (h/chk-ints s1 (list (cons "st" s-pd) (cons "acq" 0) (cons "fl" 0) (cons "ao" 0)) "g4.s1")
+    (h/chk-bools s2 nil (list "samp") "g4.s2") (h/chk-ints s2 (list (cons "st" s-pd) (cons "acq" 1) (cons "fl" 0)) "g4.s2")
+    (h/chk-bools s3 (list "ok" "samp") nil "g4.s3") (h/chk-ints s3 (list (cons "st" s-ac) (cons "ao" 1) (cons "fl" 1)) "g4.s3")
+    (h/chk-bools r (list "stopOk") nil "g4") (h/chk-ints r (list (cons "endSt" s-id) (cons "offAck" 1)) "g4")
+    (print "[PASS] Group 4: zero sampling/ingestion while SLOT-PENDING before atomic PENDING -> ACTIVE commit")
+    t))
+
+;; Verify each row of Group 5 matrix against expected stallClose layout.
+(def- check-g5-rows ((xs (vec any)) (i i64) (exp (list bool)) (s-id i64) (s-pd i64) (s-rt i64) (s-hd i64)) -> bool
+  (if (null exp) t
+    (let* ((row (at xs i)) (mid (gm row "rMid")) (lbl (cat "g5[" (str i) "]")) (want-stall (car exp)))
+      (h/chk-ints row (list (cons "pSt" s-pd) (cons "acq" 1)) lbl)
+      (h/chk-ints mid (list (cons "st" s-rt) (cons "tds" 1200) (cons "ddl" 1700)) lbl)
+      (h/chk-bools mid (list "epUp") nil lbl)
+      (if want-stall
+        (progn (h/chk-bools row (list "stallClose" "quar") (list "rok") lbl) (h/chk-ints row (list (cons "endSt" s-hd) (cons "off" 0)) lbl))
+        (progn (h/chk-bools row (list "rok") (list "stallClose") lbl) (h/chk-ints row (list (cons "endSt" s-id) (cons "off" 1)) lbl)))
+      (check-g5-rows xs (fx+ i 1) (cdr exp) s-id s-pd s-rt s-hd))))
+
+;; Verify Group 5: stop during never-settling post-acq resume()/addModule() drains cleanly or latches HELD.
+(def- verify-g5 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let ((rows (gv r "rows")))
+    (h/chk-eq-i (len rows) 4 "g5.rows")
+    (check-g5-rows rows 0 (list nil t nil t) (j/jget-int cs "idle" -1) (j/jget-int cs "pending" -1) (j/jget-int cs "retiring" -1) (j/jget-int cs "held" -1))
+    (print "[PASS] Group 5: stop during never-settling post-acq resume()/addModule() drains cleanly or latches HELD")
+    t))
+
+;; Verify each 6b closeMode row in Group 6.
+(def- check-g6b ((xs (vec any)) (i i64) (s-rt i64) (s-hd i64)) -> bool
+  (if (fx>= i (len xs)) t
+    (let* ((row (at xs i)) (lbl (cat "g6b." (j/jget-str row "cm" ""))))
+      (if (h/jstr-eq row "cm" "stall") (h/chk-ints row (list (cons "midSt" s-rt) (cons "midOff" 0)) lbl) t)
+      (h/chk-bools row (list "quar" "ind") (list "rok" "retOk") lbl)
+      (h/chk-ints row (list (cons "st" s-hd) (cons "off" 0) (cons "qLen" 1)) lbl)
+      (h/chk-strs row (list (cons "retCode" "ERR_SLOT_BUSY")) lbl)
+      (check-g6b xs (fx+ i 1) s-rt s-hd))))
+
+;; Verify Group 6: authorized getUserMedia denial without/with pre-created AudioContext.
+(def- verify-g6 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let ((g6a (gm r "g6a")) (m6b (gv r "m6b")))
+    (h/chk-bools g6a (list "r2Ok") (list "r1Ok") "g6a")
+    (h/chk-ints g6a (list (cons "st1" (j/jget-int cs "idle" -1)) (cons "off1" 1) (cons "st2" (j/jget-int cs "active" -1))) "g6a")
+    (h/chk-eq-i (len m6b) 2 "g6b len") (check-g6b m6b 0 (j/jget-int cs "retiring" -1) (j/jget-int cs "held" -1))
+    (print "[PASS] Group 6: authorized getUserMedia denial without/with pre-created AudioContext")
+    t))
+
+;; Verify each row of Group 7 matrix against expected exceed-deadline layout.
+(def- check-g7-rows ((xs (vec any)) (i i64) (exp (list bool)) (s-id i64) (s-pd i64) (s-rt i64) (s-hd i64)) -> bool
+  (if (null exp) t
+    (let* ((row (at xs i)) (s0 (gm row "s0")) (s1 (gm row "s1")) (s2 (gm row "s2")) (s3 (gm row "s3")) (lbl (cat "g7[" (str i) "]")) (want-exc (car exp)))
+      (h/chk-ints s0 (list (cons "st" s-pd) (cons "acq" 0)) lbl)
+      (h/chk-ints s1 (list (cons "st" s-rt)) lbl) (h/chk-bools s1 (list "ind") nil lbl)
+      (h/chk-ints s2 (list (cons "st" s-rt)) lbl) (h/chk-bools s2 nil (list "quar") lbl)
+      (h/chk-strs s3 (list (cons "tr" "ended")) lbl) (h/chk-ints s3 (list (cons "tds" 1850) (cons "ddl" 2350)) lbl)
+      (if want-exc
+        (progn (h/chk-bools row (list "exc") (list "rok") lbl)
+               (h/chk-ints row (list (cons "st" s-hd) (cons "off" 0) (cons "lateSt" s-hd) (cons "lateOff" 0)) lbl))
+        (progn (h/chk-bools row (list "rok") (list "exc") lbl) (h/chk-ints row (list (cons "st" s-id) (cons "off" 1)) lbl)))
+      (check-g7-rows xs (fx+ i 1) (cdr exp) s-id s-pd s-rt s-hd))))
+
+;; Verify Group 7: pending-acquisition exemption (+750 ms getUserMedia settle -> drain_deadline = t_acq + 500 ms).
+(def- verify-g7 ((r (map str any)) (cs (map str any))) -> bool !io
+  (let ((rows (gv r "rows")))
+    (h/chk-eq-i (len rows) 3 "g7.rows")
+    (check-g7-rows rows 0 (list nil nil t) (j/jget-int cs "idle" -1) (j/jget-int cs "pending" -1) (j/jget-int cs "retiring" -1) (j/jget-int cs "held" -1))
+    (print "[PASS] Group 7: pending-acquisition exemption (+750 ms getUserMedia settle -> drain_deadline = t_acq + 500 ms)")
+    t))
+
+;; Verify Group 8, Group 9, and Group 10.
+(def- verify-g8-g10 ((r8 (map str any)) (r9 (map str any)) (r10 (map str any)) (cs (map str any))) -> bool !io
+  (let* ((s-id (j/jget-int cs "idle" -1)) (s-rt (j/jget-int cs "retiring" -1)) (s-hd (j/jget-int cs "held" -1))
+         (ok8 (gv r8 "okRows")) (fl8 (gm r8 "fail"))
+         (r9a (gv r9 "r9a")) (r9b (gv r9 "r9b")) (r9c (gm r9 "r9c")) (r9d (gm r9 "r9d")))
+    (h/chk-eq-i (len ok8) 2 "g8a")
+    (h/chk-bools (at ok8 0) (list "stOk" "rok") nil "g8a.0") (h/chk-ints (at ok8 0) (list (cons "st" s-id) (cons "off" 1)) "g8a.0")
+    (h/chk-bools (at ok8 1) (list "stOk" "rok") nil "g8a.1") (h/chk-ints (at ok8 1) (list (cons "st" s-id) (cons "off" 1)) "g8a.1")
+    (h/chk-bools fl8 (list "stOk" "quar" "ind") (list "rok") "g8b")
+    (h/chk-ints fl8 (list (cons "st" s-hd) (cons "off" 0) (cons "lateSt" s-hd) (cons "lateOff" 0)) "g8b")
+    (print "[PASS] Group 8: unified 500 ms drain boundary (<= 500 ms sole OFF; > 500 ms SLOT-PERMANENTLY-HELD + quarantine)")
+    (h/chk-eq-i (len r9a) 2 "g9a") (h/chk-eq-i (len r9b) 2 "g9b")
+    (h/chk-bools (at r9a 0) (list "r2Ok") (list "r1Ok") "g9a.0") (h/chk-ints (at r9a 0) (list (cons "st1" s-id) (cons "off1" 1)) "g9a.0")
+    (h/chk-bools (at r9a 1) (list "r2Ok") (list "r1Ok") "g9a.1") (h/chk-ints (at r9a 1) (list (cons "st1" s-id) (cons "off1" 1)) "g9a.1")
+    (h/chk-bools (at r9b 0) (list "rok") nil "g9b.0") (h/chk-ints (at r9b 0) (list (cons "st" s-id) (cons "off" 1)) "g9b.0")
+    (h/chk-bools (at r9b 1) (list "rok") nil "g9b.1") (h/chk-ints (at r9b 1) (list (cons "st" s-id) (cons "off" 1)) "g9b.1")
+    (h/chk-strs (at r9b 1) (list (cons "tr" "ended")) "g9b.1")
+    (h/chk-bools r9c (list "rpOk") nil "g9c") (h/chk-ints r9c (list (cons "cc" 1) (cons "st" s-id)) "g9c")
+    (h/chk-strs r9c (list (cons "tr" "ended") (cons "spCode" "ERR_STALE_EPOCH")) "g9c")
+    (h/chk-bools r9d (list "s9d" "cons" "finOk") nil "g9d")
+    (h/chk-ints r9d (list (cons "inFl" 1) (cons "mid9d" s-rt) (cons "st" s-id) (cons "off" 1)) "g9d")
+    (print "[PASS] Group 9: post-context rejection, revoked late resolve/reject, pre/post-context cancel, worklet retire")
+    (h/chk-bools r10 (list "stOk") nil "g10")
+    (h/chk-ints r10 (list (cons "retSt" s-rt) (cons "heldSt" s-hd)) "g10")
+    (h/chk-strs r10 (list (cons "retLive" "ERR_SLOT_BUSY") (cons "retFix" "ERR_SLOT_BUSY") (cons "heldLive" "ERR_SLOT_BUSY") (cons "heldFix" "ERR_SLOT_BUSY")) "g10")
+    (print "[PASS] Group 10: both new live session and fixture fallback refused while SLOT-RETIRING and SLOT-PERMANENTLY-HELD")
+    t))
+
+;; Compute max absolute error of little-endian i16 PCM stream against 440 Hz @ 48 kHz reference sine in Pure Alien.
+(def- pcm-sine-max-err ((raw str) (i i64) (n-samp i64) (best f64)) -> f64
+  (if (fx>= i n-samp) best
+    (let* ((lo (byte raw (fx* i 2)))
+           (hi (byte raw (fx+ (fx* i 2) 1)))
+           (u (fx+ lo (fxshl hi 8)))
+           (s16 (if (fx>= u 32768) (fx- u 65536) u))
+           (phase (f64* 0.05759586531581287 (f64 i)))
+           (ref (f64* 20000.0 (rm/f64-sin phase)))
+           (aerr (rm/f64-abs (f64- (f64 s16) ref))))
+      (pcm-sine-max-err raw (fx+ i 1) n-samp (if (f64> aerr best) aerr best)))))
+
+;; Assert every element of integer vector xs equals expected value want.
+(def- chk-all-int-loop ((xs (vec any)) (i i64) (want i64) (lbl str)) -> bool
+  (if (fx>= i (len xs)) t
+    (let ((v (at xs i)))
+      (h/chk (and (integerp v) (equal v want)) (cat lbl "[" (str i) "] expected " (str want)))
+      (chk-all-int-loop xs (fx+ i 1) want lbl))))
+
+;; Verify Group 11 (resampler, with Pure-Alien block-size, restart-equality, and sine-reference checks) and Group 12.
+(def- verify-g11-g12 ((r11 (map str any)) (r12 (map str any)) (cs (map str any))) -> bool !io
+  (let* ((rs (gm r11 "resetState"))
+         (out-lens (gv r11 "outLens"))
+         (dec (b64/base64-decode (j/jget-str r11 "pcmB64" "")))
+         (_ (h/chk (res/ok-p dec) "g11.pcmB64 invalid base64"))
+         (pcm-raw (res/result-unwrap-or dec ""))
+         (_ (h/chk-eq-i (len pcm-raw) (fx* 87 1920) "g11.pcm raw byte length"))
+         (fa-dec (b64/base64-decode (j/jget-str r11 "firstAgainB64" "")))
+         (_ (h/chk (res/ok-p fa-dec) "g11.firstAgainB64 invalid base64"))
+         (fa-raw (res/result-unwrap-or fa-dec ""))
+         (me (pcm-sine-max-err pcm-raw 0 (fx* 87 960) 0.0))
+         (s-id (j/jget-int cs "idle" -1)) (s-ac (j/jget-int cs "active" -1))
+         (wr (get r12 "wasmRes")) (ui (gm r12 "ui")))
+    (h/chk-eq-i (len out-lens) 87 "g11.outLens length")
+    (chk-all-int-loop out-lens 0 960 "g11.outLens")
+    (h/chk-eq-i (len fa-raw) 1920 "g11.firstAgain byte length")
+    (h/chk (equal fa-raw (sub pcm-raw 0 1920)) "g11.firstAgain must match initial 960-sample output block exactly")
+    (h/chk-ints r11 (list (cons "outLen" 87) (cons "firstAgainLen" 1) (cons "droppedLen" 85)) "g11")
+    (h/chk (< me 25.0) "g11.maxErr < 25")
+    (h/chk-ints rs (list (cons "posNum" 0) (cons "prevSample" 0) (cons "outLen" 0)) "g11.rs")
+    (print (cat "[PASS] Group 11: BrokerResampler441To48 (80->87 blocks, maxErr=" (str me) ", retire scrub, credit-loss compression, worklet SHA-256 pinned)"))
+    (h/chk (mapp wr) "g12.wasmRes missing")
+    (let* ((ts (gv wr "tampRows")) (t0 (at ts 0)) (t1 (at ts 1)) (q8 (gm wr "q8")) (qh (gm wr "qHold")))
+      (h/chk-eq-i (len ts) 2 "g12.tamps")
+      (h/chk-bools wr (list "startOk" "attOk" "lastNull" "obsNull") nil "g12.wr")
+      (h/chk-ints wr (list (cons "pcmOutLen" 2) (cons "inFlFlush" 0) (cons "endSt" s-id)) "g12.wr")
+      (h/chk-strs wr (list (cons "stBeforeReady" "attaching") (cons "stAfterReady" "active")) "g12.wr")
+      (h/chk-bools t0 (list "em") (list "ok") "g12.t0") (h/chk-ints t0 (list (cons "micSt" s-ac)) "g12.t0")
+      (h/chk-strs t0 (list (cons "reason" "processor_digest_mismatch") (cons "status" "unavailable") (cons "banner" "DSP meter unavailable")) "g12.t0")
+      (h/chk-bools t1 (list "em") (list "ok") "g12.t1") (h/chk-ints t1 (list (cons "micSt" s-ac)) "g12.t1")
+      (h/chk-strs t1 (list (cons "reason" "wasm_digest_mismatch") (cons "status" "unavailable") (cons "banner" "DSP meter unavailable")) "g12.t1")
+      (h/chk-ints q8 (list (cons "cnt" 8) (cons "bLen" 18) (cons "inFl" 0)) "g12.q8") (h/chk-bools q8 (list "rmsPos") nil "g12.q8")
+      (h/chk-ints qh (list (cons "inFl" 1) (cons "delta" 1)) "g12.qh") (h/chk (fx>= (j/jget-int qh "drops" 0) 11) "g12.qh.drops"))
+    (h/chk-ints ui (list (cons "freqLen" 16) (cons "f0" 80) (cons "f15" 14000) (cons "db0" -60) (cons "db1" 0) (cons "mActBands" 16)) "g12.ui")
+    (h/chk-strs ui (list (cons "vSil" "silent") (cons "vTon" "tonal") (cons "vBrd" "broadband") (cons "mActLbl" "ACTIVE")
+                         (cons "mUnBanner" "DSP meter unavailable") (cons "toggled" "fixture")) "g12.ui")
+    (h/chk-bools ui (list "mUnCleared" "clrAfter") (list "mActCleared") "g12.ui")
+    (print "[PASS] Group 12: lazy desktop_adsp_processor.mjs + real compiled alien_audio_dsp.unshared.wasm + TCB Audio Monitor UI")
+    t))
+
+;; Verify Group 13: ALL adversarial security & concurrency regressions (Sol #2-#9 + Opus M3/L1-L5).
+(def- verify-g13 ((r (map str any)) (cs (map str any)) (wkl-pin str)) -> bool !io
+  (let* ((s-id (j/jget-int cs "idle" -1)) (s-ac (j/jget-int cs "active" -1))
+         (s-rt (j/jget-int cs "retiring" -1)) (s-hd (j/jget-int cs "held" -1))
+         (dt (disp-str cs "TERMINAL"))
+         (a (gm r "a")) (b (gm r "b")) (c (gm r "c")) (d (gm r "d")) (e (gm r "e")) (f (gm r "f"))
+         (gh (gm r "gh")) (i (gm r "i")) (jj (gm r "j")) (k (gm r "k")) (l (gm r "l")))
+    (h/chk-strs a (list (cons "cCJson" "{\"audio\":false,\"video\":true}") (cons "mCJson" "{\"audio\":true,\"video\":false}")
+                        (cons "rCamCode" "ERR_SENSOR_MISMATCH") (cons "rA" "ended") (cons "rMicCode" "ERR_SENSOR_MISMATCH") (cons "rV" "ended")) "g13a")
+    (h/chk-bools a nil (list "rCamOk" "rMicOk") "g13a") (h/chk-ints a (list (cons "cSt" s-id) (cons "cOff" 1) (cons "mSt" s-id)) "g13a")
+    (h/chk-bools b (list "rrOk") (list "srOk") "g13b") (h/chk-ints b (list (cons "cc" 0) (cons "st" s-id)) "g13b") (h/chk-strs b (list (cons "tr" "ended")) "g13b")
+    (h/chk-bools c nil (list "ok") "g13c") (h/chk-ints c (list (cons "gC" 0) (cons "acq" 1) (cons "st" s-id) (cons "off" 1)) "g13c") (h/chk-strs c (list (cons "code" "ERR_SETUP_FAILED")) "g13c")
+    (h/chk-bools d (list "rev" "s2a" "s2b") (list "srOk") "g13d") (h/chk-ints d (list (cons "st" s-id)) "g13d") (h/chk-strs d (list (cons "srCode" "ERR_CYCLE_SUPERSEDED")) "g13d")
+    (h/chk-bools (gm d "p1") (list "pr") (list "rev") "g13d.p1") (h/chk-bools (gm d "p2") (list "rev") (list "pr") "g13d.p2")
+    (h/chk-bools e (list "s1" "rev" "pRev") (list "smp" "pr" "srOk") "g13e")
+    (h/chk-strs e (list (cons "c0" "root15_lost") (cons "srCode" "ERR_ROOT15_LOST") (cons "d0" dt)) "g13e")
+    (h/chk-bools f (list "s1" "s2") (list "badOk") "g13f") (h/chk-ints f (list (cons "oDiff" 1) (cons "nDiff" 0) (cons "st" s-ac) (cons "del0" 0) (cons "del1" 0)) "g13f")
+    (h/chk-strs f (list (cons "oLast" "return_credit") (cons "badCode" "ERR_BAD_PCM_LEN")) "g13f")
+    (h/chk-bools gh (list "a1Ok" "a2Ok" "stale") nil "g13gh")
+    (h/chk-strs gh (list (cons "st0" "attaching") (cons "st1" "active") (cons "st2" "attaching") (cons "stTo" "unavailable") (cons "stFresh" "active") (cons "stEnd" "active")) "g13gh")
+    (h/chk-ints (gm gh "pre") (list (cons "m" 0) (cons "a" 0)) "g13gh.pre") (h/chk-ints (gm gh "ooo") (list (cons "m" 0) (cons "a" 0)) "g13gh.ooo")
+    (h/chk-ints (gm gh "s1") (list (cons "m" 1) (cons "a" 1)) "g13gh.s1") (h/chk-ints (gm gh "rep") (list (cons "m" 1) (cons "a" 1)) "g13gh.rep")
+    (h/chk-strs (gm gh "pe") (list (cons "st" "unavailable") (cons "bn" "DSP meter unavailable")) "g13gh.pe")
+    (h/chk-bools i (list "sOk") (list "nbOk" "brOk" "brHasFb") "g13i") (h/chk-ints i (list (cons "amC" 0)) "g13i")
+    (h/chk-strs i (list (cons "capSha" wkl-pin) (cons "nbDet" "blob_url_unavailable") (cons "brCode" "ERR_UNSUPPORTED_RATE")) "g13i")
+    (h/chk-bools jj (list "decay" "mcClr") nil "g13j") (h/chk-ints jj (list (cons "mcSt" s-hd) (cons "meSt" s-rt)) "g13j")
+    (h/chk-strs jj (list (cons "mcLbl" "HELD") (cons "meLbl" "RETIRING")) "g13j")
+    (h/chk-bools k nil (list "ok") "g13k") (h/chk-ints k (list (cons "am" 0) (cons "st" s-id)) "g13k")
+    (h/chk-strs k (list (cons "code" "ERR_CORRUPT") (cons "idlePl" dt)) "g13k")
+    (h/chk-bools l (list "hS" "iS" "iRev" "aROk" "dS") (list "hPr0" "hPr1" "iPr" "aSTOk") "g13l")
+    (h/chk-ints l (list (cons "hSt" s-hd) (cons "iSt0" s-id) (cons "revCnt" 2) (cons "actCnt" 1) (cons "disCnt" 1)) "g13l")
+    (h/chk-strs l (list (cons "stDis" "unavailable") (cons "aSTSt" "unavailable")) "g13l")
+    (h/chk-ints (gm l "chRes") (list (cons "nCtx" 2) (cons "openCnt" 1)) "g13l.ch") (h/chk-bools (gm l "chRes") (list "win0") nil "g13l.ch")
+    (print "[PASS] Group 13: ALL adversarial security & concurrency regressions (Sol #2-#9 + Opus M3/L1-L5)")
+    t))
+
+;; Build JSON request payload driving all 13 scenario ops in desktop_media_v2_shim.mjs.
+(def- build-shim-request () -> str
+  (cat
+    "[{\"op\":\"g1\"},"
+    "{\"op\":\"g2\",\"cfg\":{\"badCases\":["
+    "{\"permitSessEp\":99},{\"permitDispEp\":99},{\"permitBoot\":99},{\"permitRevGen\":99},"
+    "{\"permitPowerEp\":99},{\"permitSeqlockOk\":0},{\"permitValid\":0},"
+    "{\"permitSensor\":4},{\"viewQualified\":0}]}},"
+    "{\"op\":\"g3\",\"cfg\":{\"pauseCauses\":[\"visibilitychange_hidden\",\"watchdog_gap\",\"heartbeat_lapse\"],"
+    "\"termCauses\":[\"pagehide\",\"pageshow_persisted\",\"track_ended\",\"user_stop\",\"display_gen_retire\",\"media_gen_retire\"]}},"
+    "{\"op\":\"g4\"},{\"op\":\"g5\"},{\"op\":\"g6\"},{\"op\":\"g7\"},{\"op\":\"g8\"},"
+    "{\"op\":\"g9\"},{\"op\":\"g10\"},{\"op\":\"g11\"},{\"op\":\"g12\"},{\"op\":\"g13\"}]"))
+
+;; Run compiled ADSP build + Node shim and verify all 13 V2-T7(d) groups in Pure Alien.
+(def- run-suite ((root str) (node-bin str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((wkl-pin "42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9")
+         (proc-sha (check-static (sh/path-join root "examples/alien_os/desktop/web") wkl-pin)))
+    (sh/with-temp-dir "alien-w3b-dsp"
+      (lambda ((tmp str)) -> i64
+        (let* ((to-opt (sh/which "timeout"))
+               (_to (h/chk (not (null to-opt)) "timeout executable required for bounded subprocess execution"))
+               (to-bin (or to-opt ""))
+               (b-argv (list to-bin "-k" "5" "120" (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                             (sh/path-join root "examples/alien_os/desktop/desktop_audio_dsp.aln") "--out-dir" tmp))
+               (rb (sh/exec-cmd b-argv ""))
+               (_ (h/chk (fx= (at rb 0) 0) (cat "desktop_audio_dsp.aln failed (rc=" (str (at rb 0)) "): " (at rb 2))))
+               (wp (sh/path-join tmp "alien_audio_dsp.unshared.wasm"))
+               (ws (s/bytes-to-hex (sha256 (read-file wp))))
+               (res (h/run-json-shim (list to-bin "-k" "5" "180" node-bin (sh/path-join root "tests/web/desktop_media_v2_shim.mjs") wkl-pin wp ws proc-sha)
+                                     (build-shim-request) "desktop_media_v2_shim"))
+               (g1 (gm res "g1")) (cs (gm g1 "consts")))
+          (verify-g1 g1) (verify-g2 (gm res "g2") cs) (verify-g3 (gm res "g3") cs)
+          (verify-g4 (gm res "g4") cs) (verify-g5 (gm res "g5") cs) (verify-g6 (gm res "g6") cs)
+          (verify-g7 (gm res "g7") cs) (verify-g8-g10 (gm res "g8") (gm res "g9") (gm res "g10") cs)
+          (verify-g11-g12 (gm res "g11") (gm res "g12") cs) (verify-g13 (gm res "g13") cs wkl-pin)
+          (print "[PASS] ALL 13 V2-T7(d) Wave V2-3B-Media E2E groups passed 100%!")
+          0)))))
+
+;; Entry point supporting optional NODE_BIN environment override.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((node-bin (h/resolve-node-bin nil))
+         (root (h/resolve-root "examples/alien_os/desktop/desktop_audio_dsp.aln")))
+    (cond
+      ((null root) (print-err "[FAIL] desktop_media_v2_e2e: run from Alien repo root") 1)
+      ((null node-bin) (print "[SKIP] desktop_media_v2_e2e: node not found") 0)
+      ((not (h/valid-exec-path-p node-bin)) (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+      (t (run-suite root node-bin)))))

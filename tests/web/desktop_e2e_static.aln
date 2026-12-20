@@ -1,0 +1,813 @@
+;;; tests/web/desktop_e2e_static.aln -- Pure-Alien static, manifest, Wasm-ABI, CSS,
+;;; render_showcase_gif.aln, and publish_pages.aln verification helpers for desktop_e2e_test.aln.
+
+(module desktop_e2e_static
+  (export EXPECTED_AOSD1 EXPECTED_LOCK_512X300_SHA EXPECTED_UNLOCK_512X300_SHA WORKLET_SHA256_PIN
+          check-g1-static check-g10d-gif check-g11a-static check-g11f-publish-pages
+          check-g11-css check-g12-static check-g13-static check-g14-static)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Canonical pinned AOSD1 golden digest.
+  (def EXPECTED_AOSD1 () -> str "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977")
+  ;; Pinned locked 512x300 framebuffer SHA-256 golden.
+  (def EXPECTED_LOCK_512X300_SHA () -> str "0653c866ce3caeebd4b4ece4c28b25c28472f333e30b3eb190bae37d0c4ec34b")
+  ;; Pinned unlocked 512x300 framebuffer SHA-256 golden.
+  (def EXPECTED_UNLOCK_512X300_SHA () -> str "0b2fc857109964cdc72d63fd8d81a18c9905bc4cdb68e196b99c145b121f1e55")
+  ;; Pinned immutable desktop_worklet.mjs SHA-256 digest.
+  (def WORKLET_SHA256_PIN () -> str "42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9")
+
+  ;; Module-local shorthand for web_test_helpers/chk.
+  (def- chk ((ok bool) (msg str)) -> bool (h/chk ok msg))
+
+  ;; Module-local shorthand for web_test_helpers/jstr-eq.
+  (def- jstr-eq ((m (map str any)) (k str) (w str)) -> bool (h/jstr-eq m k w))
+
+  ;; Decode a JSON file and fail closed on parse error.
+  (def- read-json-map ((fpath str)) -> (map str any) !fs-ro
+    (let ((dec (j/decode (read-file fpath))))
+      (h/chk (and (eq (car dec) 'ok) (mapp (cdr dec))) (cat "invalid JSON object in " fpath))
+      (cdr dec)))
+
+  ;; Count newline-delimited lines in s (ignoring a single trailing newline, matching split('\n') semantics).
+  (def- count-lines-loop ((s str) (pos i64) (acc i64)) -> i64
+    (let ((nl (string-find s "\n" pos)))
+      (if (fx< nl 0) (fx+ acc 1) (count-lines-loop s (fx+ nl 1) (fx+ acc 1)))))
+
+  ;; Count LOC matching JS: src.length === 0 ? 0 : (src.endsWith('\n') ? src.slice(0, -1) : src).split('\n').length.
+  (def- count-loc ((src str)) -> i64
+    (let ((n (len src)))
+      (cond
+        ((fx= n 0) 0)
+        ((fx= (byte src (fx- n 1)) 10) (if (fx= n 1) 1 (count-lines-loop (sub src 0 (fx- n 1)) 0 0)))
+        (t (count-lines-loop src 0 0)))))
+
+  ;; Count split('\n').length (including trailing empty element after final newline).
+  (def- count-split-nl ((src str)) -> i64 (count-lines-loop src 0 0))
+
+  ;; True when byte c is a JS regex \w word byte [A-Za-z0-9_].
+  (def- js-word-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; True when src contains needle at a trailing JS \b word boundary ([^A-Za-z0-9_] or EOF).
+  (def- has-sink-one ((src str) (needle str) (pos i64) (n i64)) -> bool
+    (let ((hit (string-find src needle pos)))
+      (if (fx< hit 0) nil
+        (let ((end (fx+ hit (len needle))))
+          (if (or (fx>= end n) (not (js-word-p (byte src end)))) t (has-sink-one src needle (fx+ hit 1) n))))))
+
+  ;; True when src contains any forbidden DOM HTML sink.
+  (def- has-html-sink ((src str)) -> bool
+    (let ((n (len src)))
+      (or (has-sink-one src ".innerHTML" 0 n) (has-sink-one src ".outerHTML" 0 n) (has-sink-one src ".insertAdjacentHTML" 0 n))))
+
+  ;; Lowercase ASCII letters in src in O(N).
+  (def- ascii-lower-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (ascii-lower-loop src (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+
+  ;; True when src contains http:// or https:// (case-insensitive).
+  (def- has-http-url ((src str)) -> bool
+    (let ((lo (ascii-lower-loop src 0 (len src) (strbuf-new (len src)))))
+      (or (s/contains lo "http://") (s/contains lo "https://"))))
+
+  ;; Build a raw byte string from a list of byte values 0..255.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Convert a list of byte integers into a raw byte string.
+  (def- bytes-of ((bs (list i64))) -> str (bytes-of-loop bs (strbuf-new (length bs))))
+
+  ;; Read strict Wasm 1.0 ULEB128 u32 (at most 5 bytes, 5th byte <= 15, within [p, lim)); returns (val . next-p).
+  (def- read-wasm-u32-loop ((b str) (p i64) (lim i64) (cnt i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (h/chk (and (fx< p lim) (fx< cnt 5)) "truncated or overlong Wasm u32 ULEB128")
+    (let* ((x (byte b p))
+           (_c5 (h/chk (or (fx< cnt 4) (fx<= x 15)) "Wasm u32 ULEB128 overflow in 5th byte"))
+           (v (fx+ acc (fxshl (fxand x 127) sh))))
+      (if (fx= (fxand x 128) 0)
+        (cons v (fx+ p 1))
+        (read-wasm-u32-loop b (fx+ p 1) lim (fx+ cnt 1) (fx+ sh 7) v))))
+
+  ;; Map non-custom Wasm 1.0 section id (1..12) to its canonical order rank (DataCount 12 precedes Code 10).
+  (def- wasm-sec-rank ((sec-id i64)) -> i64
+    (cond
+      ((fx= sec-id 12) 10)
+      ((fx= sec-id 10) 11)
+      ((fx= sec-id 11) 12)
+      (t sec-id)))
+
+  ;; Walk Wasm binary sections failing closed on truncation, overlong u32, unknown/duplicate/out-of-order id, or trailing bytes.
+  (def- wasm-imports-loop ((b str) (p i64) (n i64) (prev-rank i64) (imp-cnt i64)) -> i64
+    (if (fx= p n) imp-cnt
+      (let* ((sec-id (byte b p))
+             (_c0 (h/chk (and (fx>= sec-id 0) (fx<= sec-id 12)) (cat "unknown Wasm section id " (str sec-id))))
+             (rank (if (fx= sec-id 0) 0 (wasm-sec-rank sec-id)))
+             (_c1 (h/chk (or (fx= sec-id 0) (fx> rank prev-rank)) (cat "duplicate/out-of-order Wasm section id " (str sec-id))))
+             (szp (read-wasm-u32-loop b (fx+ p 1) n 0 0 0))
+             (body (cdr szp))
+             (end (fx+ body (car szp)))
+             (_c2 (h/chk (and (fx>= end body) (fx<= end n)) "truncated Wasm section exceeds buffer length"))
+             (next-prev (if (fx= sec-id 0) prev-rank rank))
+             (next-imp (if (fx= sec-id 2)
+                         (let* ((_c3 (h/chk (fx< body end) "empty Wasm import section"))
+                                (icp (read-wasm-u32-loop b body end 0 0 0))
+                                (ic (car icp))
+                                (_c4 (h/chk (or (not (fx= ic 0)) (fx= (cdr icp) end))
+                                            "trailing bytes in zero-import Wasm section 2")))
+                           ic)
+                         imp-cnt)))
+        (wasm-imports-loop b end n next-prev next-imp))))
+
+  ;; Validate Wasm binary header and section framing and return total import count.
+  (def- wasm-import-count ((b str)) -> i64
+    (h/chk (h/wasm-magic-ok-p b) "invalid Wasm magic/version header")
+    (wasm-imports-loop b 8 (len b) 0 0))
+
+  ;; Run command argv strictly bounded by a required timeout -k 5 deadline in seconds.
+  (def- exec-bounded ((argv (list str)) (secs str)) -> (vec any) (!fs-ro !exec)
+    (let* ((to-opt (sh/which "timeout"))
+           (_c (h/chk (not (null to-opt)) "timeout executable required for bounded subprocess deadlines"))
+           (to-bin (or to-opt "")))
+      (sh/exec-cmd (append (list to-bin "-k" "5" secs) argv) "")))
+
+  ;; True when exit code rc is a clean script rejection (1..123; rejects 0, timeout 124/125/126/127, and >=128 signals).
+  (def- rc-rejected-p ((rc i64)) -> bool (and (fx>= rc 1) (fx<= rc 123)))
+
+  ;; Verify every key->sha256 pair in web_digests matches the file on disk in dist-dir.
+  (def- check-digests-loop ((dist-dir str) (ks (list str)) (dg-map (map str any))) -> bool !fs-ro
+    (if (null ks)
+      t
+      (let* ((fname (car ks))
+             (want (j/jget-str dg-map fname ""))
+             (actual (s/bytes-to-hex (sha256 (read-file (sh/path-join dist-dir fname))))))
+        (chk (equal actual want) (cat "web digest drift for " fname))
+        (check-digests-loop dist-dir (cdr ks) dg-map))))
+
+  ;; Group 1 static checks: manifest AOSD1, desktop_host.mjs sinks & <=1500 LOC, web_digests SHA-256.
+  (def check-g1-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "manifest.json")))
+           (host-src (read-file (sh/path-join dist-dir "desktop_host.mjs")))
+           (wd (j/jget-map man "web_digests" (map))))
+      (chk (jstr-eq man "aosd1_digest" (EXPECTED_AOSD1)) "manifest AOSD1 golden digest mismatch")
+      (chk (not (has-html-sink host-src)) "forbidden DOM HTML sink in desktop_host.mjs")
+      (chk (fx<= (count-split-nl host-src) 1500) "desktop_host.mjs exceeded 1500 LOC budget")
+      (check-digests-loop dist-dir (map-keys wd) wd)))
+
+  ;; Build a 257-frame manifest string for render_showcase_gif.aln frame-limit negative test.
+  (def- build-over256-loop ((i i64) (sb !strbuf)) -> str
+    (if (fx> i 257)
+      (strbuf-to-str sb)
+      (let* ((pad (cond ((fx< i 10) "00") ((fx< i 100) "0") (t "")))
+             (ln (cat "frame_" pad (str i) ".png 10\n")))
+        (build-over256-loop (fx+ i 1) (strbuf-push-str! sb ln)))))
+
+  ;; Run one render_showcase_gif.aln negative manifest test and assert non-zero exit + expected message + no output file.
+  (def- run-gif-neg ((root str) (content str) (label str) (want-sub str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (sh/with-temp-dir "gif-neg"
+      (lambda ((td str)) -> bool
+        (let* ((runner (sh/path-join root "build/alien-run"))
+               (script (sh/path-join root "examples/alien_os/desktop/render_showcase_gif.aln"))
+               (out-gif (sh/path-join td "out.gif"))
+               (_w (write-file (sh/path-join td "manifest.txt") content))
+               (rr (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib")
+                                       script "--frames-dir" td "--out" out-gif) "30"))
+               (txt (cat (at rr 1) "\n" (at rr 2))))
+          (chk (rc-rejected-p (at rr 0)) (cat "render_showcase_gif.aln must cleanly reject " label " (rc=" (str (at rr 0)) ")"))
+          (chk (s/contains txt want-sub) (cat "render_showcase_gif.aln rejection for " label " missing '" want-sub "': " txt))
+          (chk (not (sh/file-p out-gif)) (cat "render_showcase_gif.aln must not write output for " label))
+          t))))
+
+  ;; Group 10d: render_showcase_gif.aln rejects path traversal, absolute path, non-numeric delay, and > 256 frames.
+  (def check-g10d-gif ((root str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (run-gif-neg root "../secret.png 10\n" "path traversal ../secret.png" "invalid manifest filename")
+    (run-gif-neg root "/etc/passwd 10\n" "absolute path /etc/passwd" "invalid manifest filename")
+    (run-gif-neg root "frame_001.png abc\n" "non-numeric delay abc" "invalid frame delay")
+    (run-gif-neg root (build-over256-loop 1 (strbuf-new 4096)) "> 256 frames" "exceeds 256 frame limit"))
+
+  ;; Check modular ES file caps, zero HTML sinks, and assets_sha256 pins for Group 11a.
+  (def- check-g11a-caps ((dist-dir str) (caps (list (pair str i64))) (assets (map str any))) -> bool !fs-ro
+    (if (null caps)
+      t
+      (let* ((fname (car (car caps)))
+             (max-loc (cdr (car caps)))
+             (fpath (sh/path-join dist-dir fname)))
+        (chk (sh/file-p fpath) (cat "missing " fname " in " dist-dir))
+        (let* ((src (read-file fpath))
+               (loc (count-loc src))
+               (dg (s/bytes-to-hex (sha256 src))))
+          (chk (fx<= loc max-loc) (cat fname " exceeded " (str max-loc) " LOC cap (" (str loc) ")"))
+          (chk (not (has-html-sink src)) (cat "forbidden HTML sink in " fname))
+          (chk (equal dg (j/jget-str assets fname "")) (cat "assets_sha256 mismatch for " fname))
+          (check-g11a-caps dist-dir (cdr caps) assets)))))
+
+  ;; Group 11a: modular ES split + LOC caps + desktop_manifest.json SHA-256 pins + index.html CSP/URLs.
+  (def check-g11a-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (assets (j/jget-map man "assets_sha256" (map)))
+           (idx (read-file (sh/path-join dist-dir "index.html"))))
+      (chk (jstr-eq man "aosd1_sha256" (EXPECTED_AOSD1)) "desktop_manifest aosd1_sha256 mismatch")
+      (chk (and (has man "kernel") (has man "workers") (has man "worker_sha256") (has man "worklet_sha256"))
+           "desktop_manifest missing required top-level keys")
+      (check-g11a-caps dist-dir
+        (list (cons "desktop_host.mjs" 1050) (cons "desktop_wm_input.mjs" 520)
+              (cons "desktop_media_bridge.mjs" 520) (cons "desktop_attack_lab.mjs" 350)
+              (cons "desktop_browser_v16_bridge.mjs" 350) (cons "desktop_worker.mjs" 1500)
+              (cons "desktop_worklet.mjs" 1500))
+        assets)
+      (chk (s/contains idx "Content-Security-Policy") "index.html missing Content-Security-Policy")
+      (chk (s/contains idx "img-src 'self' blob: data:") "index.html missing img-src 'self' blob: data:")
+      (chk (not (has-http-url idx)) "index.html must contain zero external http/https URLs")
+      t))
+
+  ;; Advance past an ECMAScript LineTerminator (LF, CR, UTF-8 U+2028 LS, or U+2029 PS) starting at i; returns next index.
+  (def- skip-to-after-eol ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte src i)))
+        (cond
+          ((or (fx= c 10) (fx= c 13)) (fx+ i 1))
+          ((and (fx= c 226) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 1)) 128)
+                (or (fx= (byte src (fx+ i 2)) 168) (fx= (byte src (fx+ i 2)) 169)))
+           (fx+ i 3))
+          (t (skip-to-after-eol src (fx+ i 1) n))))))
+
+  ;; Skip a single/double-quoted JS string literal starting after quote byte q; returns index of closing quote or n.
+  (def- skip-js-str ((src str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte src i) 92) (skip-js-str src (fx+ i 2) n q))
+      ((fx= (byte src i) q) i)
+      ((or (fx= (byte src i) 10) (fx= (byte src i) 13)) i)
+      (t (skip-js-str src (fx+ i 1) n q))))
+
+  ;; Skip JS whitespace and line (// terminated by LF/CR/U+2028/U+2029) / block (/*...*/) comments starting at pos.
+  (def- skip-js-ws-cmt ((src str) (pos i64) (n i64)) -> i64
+    (let ((p (h/skip-js-ws src pos)))
+      (cond
+        ((and (fx< (fx+ p 1) n) (fx= (byte src p) 47) (fx= (byte src (fx+ p 1)) 47))
+         (skip-js-ws-cmt src (skip-to-after-eol src (fx+ p 2) n) n))
+        ((and (fx< (fx+ p 1) n) (fx= (byte src p) 47) (fx= (byte src (fx+ p 1)) 42))
+         (let ((e (string-find src "*/" (fx+ p 2))))
+           (if (fx< e 0) n (skip-js-ws-cmt src (fx+ e 2) n))))
+        (t p))))
+
+  ;; Advance past a JS identifier starting at i.
+  (def- scan-js-id ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (h/js-id-p (byte src i))) (scan-js-id src (fx+ i 1) n) i))
+
+  ;; Skip a JS regex literal starting immediately after opening '/'; handles escapes and [...] char classes.
+  (def- skip-js-regex ((src str) (i i64) (n i64) (in-cls bool)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 92) (skip-js-regex src (fx+ i 2) n in-cls))
+          ((or (fx= c 10) (fx= c 13)) i)
+          (in-cls (skip-js-regex src (fx+ i 1) n (not (fx= c 93))))
+          ((fx= c 91) (skip-js-regex src (fx+ i 1) n t))
+          ((fx= c 47) (fx+ i 1))
+          (t (skip-js-regex src (fx+ i 1) n nil))))))
+
+  ;; True when JS keyword word w allows a following '/' to begin a RegExp literal instead of division.
+  (def- js-regex-kw-p ((w str)) -> bool
+    (or (equal w "return") (equal w "throw") (equal w "case") (equal w "yield") (equal w "await")
+        (equal w "typeof") (equal w "void") (equal w "delete") (equal w "in") (equal w "of")
+        (equal w "new") (equal w "else") (equal w "do")))
+
+  ;; True when punctuation byte c allows a following '/' to begin a RegExp literal.
+  (def- js-regex-punct-p ((c i64)) -> bool
+    (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44) (fx= c 59) (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 63)
+        (fx= c 38) (fx= c 124) (fx= c 94) (fx= c 43) (fx= c 45) (fx= c 42) (fx= c 37) (fx= c 126) (fx= c 60) (fx= c 62)))
+
+  ;; Scan raw JS template literal text starting at i; resumes token scan on ${ (pushing brace depth 0) or closing `.
+  (def- scan-tpl-lit ((src str) (i i64) (n i64) (tpl-st (list i64)) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte src i) 92) (scan-tpl-lit src (fx+ i 2) n tpl-st acc))
+      ((fx= (byte src i) 96) (scan-rel-mjs-loop src (fx+ i 1) n 0 nil nil tpl-st acc))
+      ((and (fx= (byte src i) 36) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 123))
+       (scan-rel-mjs-loop src (fx+ i 2) n 0 nil t (cons 0 tpl-st) acc))
+      (t (scan-tpl-lit src (fx+ i 1) n tpl-st acc))))
+
+  ;; Token/comment/string/regex/template-aware O(N) scanner for relative './*.mjs' ES import/export specifiers.
+  ;; State st: 0=other, 1=after `from`, 2=after `import`, 3=after `import(`. tpl-st tracks nested ${...} brace depth.
+  (def- scan-rel-mjs-loop ((src str) (i i64) (n i64) (st i64) (prev-dot bool) (can-re bool) (tpl-st (list i64)) (acc (list str))) -> (list str)
+    (let ((p (skip-js-ws-cmt src i n)))
+      (if (fx>= p n) (reverse acc)
+        (let ((c (byte src p)))
+          (cond
+            ((and (fx= c 47) can-re)
+             (scan-rel-mjs-loop src (skip-js-regex src (fx+ p 1) n nil) n 0 nil nil tpl-st acc))
+            ((or (fx= c 34) (fx= c 39))
+             (let* ((qend (skip-js-str src (fx+ p 1) n c))
+                    (nxt (if (fx< qend n) (fx+ qend 1) n))
+                    (raw (if (fx< qend n) (sub src (fx+ p 1) qend) ""))
+                    (dyn-ok (if (not (fx= st 3)) t
+                              (let ((af (skip-js-ws-cmt src nxt n)))
+                                (and (fx< af n) (or (fx= (byte src af) 41) (fx= (byte src af) 44))))))
+                    (keep (and (fx>= st 1) dyn-ok (s/starts-with raw "./") (s/ends-with raw ".mjs")
+                               (not (s/contains raw "\n")) (not (s/contains raw "\r")))))
+               (scan-rel-mjs-loop src nxt n 0 nil nil tpl-st (if keep (cons (sub raw 2 (len raw)) acc) acc))))
+            ((fx= c 96)
+             (scan-tpl-lit src (fx+ p 1) n tpl-st acc))
+            ((and (fx= c 123) (not (null tpl-st)))
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 nil t (cons (fx+ (car tpl-st) 1) (cdr tpl-st)) acc))
+            ((and (fx= c 125) (not (null tpl-st)))
+             (if (fx= (car tpl-st) 0)
+               (scan-tpl-lit src (fx+ p 1) n (cdr tpl-st) acc)
+               (scan-rel-mjs-loop src (fx+ p 1) n 0 nil t (cons (fx- (car tpl-st) 1) (cdr tpl-st)) acc)))
+            ((h/js-id-p c)
+             (let* ((e (scan-js-id src (fx+ p 1) n))
+                    (w (sub src p e))
+                    (nst (cond
+                           (prev-dot 0)
+                           ((equal w "from") 1)
+                           ((equal w "import") 2)
+                           (t 0))))
+               (scan-rel-mjs-loop src e n nst nil (and (not prev-dot) (js-regex-kw-p w)) tpl-st acc)))
+            ((and (fx= c 40) (fx= st 2))
+             (scan-rel-mjs-loop src (fx+ p 1) n 3 nil t tpl-st acc))
+            ((fx= c 46)
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 t nil tpl-st acc))
+            (t
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 nil (js-regex-punct-p c) tpl-st acc)))))))
+
+  ;; Scan JS source for relative './*.mjs' import/export specifiers (ignores comments/strings/regex; scans ${...}).
+  (def- find-rel-mjs-loop ((src str) (pos i64) (acc (list str))) -> (list str)
+    (scan-rel-mjs-loop src pos (len src) 0 nil t nil acc))
+
+  ;; Verify all relative './*.mjs' imports in published files exist in pages_sha256.json and count wireless hits.
+  (def- check-rel-imports-loop ((tmp-dir str) (fnames (list str)) (files-map (map str any)) (dyn-hits i64)) -> i64 !fs-ro
+    (if (null fnames)
+      dyn-hits
+      (let ((fname (car fnames)))
+        (if (not (s/ends-with fname ".mjs"))
+          (check-rel-imports-loop tmp-dir (cdr fnames) files-map dyn-hits)
+          (let* ((src (read-file (sh/path-join tmp-dir fname)))
+                 (imps (find-rel-mjs-loop src 0 nil))
+                 (dh (check-one-file-imps fname imps files-map dyn-hits)))
+            (check-rel-imports-loop tmp-dir (cdr fnames) files-map dh))))))
+
+  ;; Verify every imported target for one published .mjs file is pinned in files-map.
+  (def- check-one-file-imps ((fname str) (imps (list str)) (files-map (map str any)) (dyn-hits i64)) -> i64
+    (if (null imps)
+      dyn-hits
+      (let ((tgt (car imps)))
+        (chk (has files-map tgt)
+             (cat "published " fname " imports ./" tgt " which is missing from pages_sha256.json"))
+        (check-one-file-imps fname (cdr imps) files-map
+          (if (equal tgt "desktop_wireless_bridge.mjs") (fx+ dyn-hits 1) dyn-hits)))))
+
+  ;; Re-pin a mutated file fname with bytes buf in pages_sha256.json, desktop_manifest.json, and manifest.json.
+  (def- repin-file ((tmp-dir str) (fname str) (buf str)) -> bool (!fs-ro !fs-rw)
+    (let* ((dg (s/bytes-to-hex (sha256 buf)))
+           (pj (read-json-map (sh/path-join tmp-dir "pages_sha256.json")))
+           (dm (read-json-map (sh/path-join tmp-dir "desktop_manifest.json")))
+           (assets (j/jget-map dm "assets_sha256" (map)))
+           (wd (j/jget-map dm "web_digests" (map)))
+           (dm2 (if (has assets fname)
+                  (let* ((d0 (put (put dm "assets_sha256" (put assets fname dg))
+                                  "web_digests" (put wd fname dg)))
+                         (d1 (if (equal fname "desktop_worker.mjs") (put d0 "worker_sha256" dg) d0)))
+                    (if (equal fname "desktop_worklet.mjs") (put d1 "worklet_sha256" dg) d1))
+                  dm))
+           (dm-str (j/encode dm2))
+           (dm-dg (s/bytes-to-hex (sha256 dm-str)))
+           (dm-ent (put (put (map) "sha256" dm-dg) "bytes" (len dm-str)))
+           (f-ent (put (put (map) "sha256" dg) "bytes" (len buf)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (fs1 (put (put (put fs0 fname f-ent) "desktop_manifest.json" dm-ent) "manifest.json" dm-ent))
+           (pj2 (put pj "files" fs1)))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode pj2))
+      t))
+
+  ;; Re-pin alien_pic.wasm with raw bytes buf across desktop_manifest.json, manifest.json, and pages_sha256.json.
+  (def- repin-pic-wasm ((tmp-dir str) (orig-dman str) (pages-raw str) (buf str)) -> bool (!fs-ro !fs-rw)
+    (let* ((dg (s/bytes-to-hex (sha256 buf)))
+           (pic-path (sh/path-join tmp-dir "alien_pic.wasm"))
+           (_w (write-file pic-path buf))
+           (dm (cdr (j/decode orig-dman)))
+           (ws (j/jget-map dm "workers" (map)))
+           (ap (put (put (j/jget-map ws "alien_pic" (map)) "cid" dg) "bytes" (len buf)))
+           (dm-str (j/encode (put dm "workers" (put ws "alien_pic" ap))))
+           (dm-dg (s/bytes-to-hex (sha256 dm-str)))
+           (dm-ent (put (put (map) "sha256" dm-dg) "bytes" (len dm-str)))
+           (p-ent (put (put (map) "sha256" dg) "bytes" (len buf)))
+           (pj (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (fs1 (put (put (put fs0 "alien_pic.wasm" p-ent) "desktop_manifest.json" dm-ent) "manifest.json" dm-ent)))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode (put pj "files" fs1)))
+      t))
+
+  ;; Run publish_pages.aln --check-dir tmp-dir with extra-args under a 30s deadline; returns (rc . combined-output).
+  (def- run-pub-check-res ((root str) (tmp-dir str) (extra (list str))) -> (pair i64 str) (!fs-ro !exec)
+    (let* ((runner (sh/path-join root "build/alien-run"))
+           (script (sh/path-join root "examples/alien_os/desktop/publish_pages.aln"))
+           (argv (append (list runner "--lib-dir" (sh/path-join root "lib") script "--check-dir" tmp-dir) extra))
+           (rr (exec-bounded argv "30")))
+      (cons (at rr 0) (cat (at rr 1) "\n" (at rr 2)))))
+
+  ;; Run publish_pages.aln --check-dir tmp-dir with extra-args and return process exit code.
+  (def- run-pub-check ((root str) (tmp-dir str) (extra (list str))) -> i64 (!fs-ro !exec)
+    (car (run-pub-check-res root tmp-dir extra)))
+
+  ;; Assert publish_pages.aln --check-dir cleanly rejected (1 <= rc <= 123 AND validator 'publish_pages: ' diagnostic).
+  (def- chk-pub-rej ((root str) (tmp-dir str) (extra (list str)) (msg str)) -> bool (!fs-ro !exec)
+    (let* ((r (run-pub-check-res root tmp-dir extra))
+           (rc (car r))
+           (out (cdr r)))
+      (chk (and (rc-rejected-p rc) (s/contains out "publish_pages: "))
+           (cat msg " (rc=" (str rc) ", out=" out ")"))))
+
+  ;; Restore original pages_sha256.json, desktop_manifest.json, and manifest.json in tmp-dir.
+  (def- restore-manifests ((tmp-dir str) (pages-raw str) (orig-dman str)) -> bool !fs-rw
+    (write-file (sh/path-join tmp-dir "pages_sha256.json") pages-raw)
+    (write-file (sh/path-join tmp-dir "desktop_manifest.json") orig-dman)
+    (write-file (sh/path-join tmp-dir "manifest.json") orig-dman)
+    t)
+
+  ;; Run one re-pinned negative test on target fname inside tmp-dir, restoring fname and manifests afterwards.
+  (def- check-repinned-neg ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)
+                            (fname str) (orig-buf str) (bad-buf str) (msg str)) -> bool (!fs-ro !fs-rw !exec)
+    (let ((fpath (sh/path-join tmp-dir fname)))
+      (write-file fpath bad-buf)
+      (repin-file tmp-dir fname bad-buf)
+      (chk-pub-rej root tmp-dir nil msg)
+      (write-file fpath orig-buf)
+      (restore-manifests tmp-dir pages-raw orig-dman)))
+
+  ;; Extract the full `<meta http-equiv="Content-Security-Policy" content="..." />` tag and content attribute value.
+  (def- extract-csp-tag ((idx-str str)) -> (pair str str)
+    (let* ((p0 (string-find idx-str "<meta http-equiv=\"Content-Security-Policy\" content=\"" 0))
+           (_c0 (chk (fx>= p0 0) "index.html CSP meta tag not found"))
+           (v0 (fx+ p0 52))
+           (v1 (string-find idx-str "\" />" v0))
+           (_c1 (chk (fx>= v1 0) "index.html CSP meta tag closing not found")))
+      (cons (sub idx-str p0 (fx+ v1 4)) (sub idx-str v0 v1))))
+
+  ;; Replace first occurrence of needle in hay with repl.
+  (def- replace-first ((hay str) (needle str) (repl str)) -> str
+    (let ((p (string-find hay needle 0)))
+      (chk (fx>= p 0) (cat "replace-first needle not found: " needle))
+      (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay)))))
+
+  ;; Replace span from start-marker through end-marker (inclusive) in hay with repl.
+  (def- replace-span ((hay str) (s-mark str) (e-mark str) (repl str)) -> str
+    (let* ((p0 (string-find hay s-mark 0))
+           (_c0 (chk (fx>= p0 0) (cat "replace-span start not found: " s-mark)))
+           (p1 (string-find hay e-mark p0))
+           (_c1 (chk (fx>= p1 0) (cat "replace-span end not found: " e-mark))))
+      (cat (sub hay 0 p0) repl (sub hay (fx+ p1 (len e-mark)) (len hay)))))
+
+  ;; Run CSP, SVG, and decoy negatives (Negatives 5-11 and 14-18) for publish_pages.aln.
+  (def- check-pub-csp-svg-negatives ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)) -> bool (!fs-ro !fs-rw !exec)
+    (let* ((idx-orig (read-file (sh/path-join tmp-dir "index.html")))
+           (host-orig (read-file (sh/path-join tmp-dir "desktop_host.mjs")))
+           (svg-orig (read-file (sh/path-join tmp-dir "alien-os-icon-dark.svg")))
+           (csp-pair (extract-csp-tag idx-orig))
+           (csp-tag (car csp-pair))
+           (csp-val (cdr csp-pair))
+           (weak-csp (replace-first csp-val "script-src 'self'" "script-src 'self' 'unsafe-inline' evil.example")))
+      ;; Neg 5: weakened connect-src *
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "connect-src 'self'" "connect-src *")
+        "Sol M3: publish_pages --check-dir MUST reject weakened connect-src * CSP")
+      ;; Neg 6: string-split URL smuggling
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "desktop_host.mjs" host-orig
+        (cat host-orig "\nconst _s = \"https:\" + \"//evil.example/x.js\";\n")
+        "Opus M6: publish_pages --check-dir MUST reject string-split URL smuggling")
+      ;; Neg 8: external https:// URL in index.html
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (cat idx-orig "\n<!-- https://evil.example/cdn.js -->\n")
+        "publish_pages --check-dir MUST reject external URLs even when hash-pinned")
+      ;; Neg 9: comment-smuggled CSP
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<!-- " csp-tag " -->"))
+        "publish_pages --check-dir MUST reject comment-smuggled CSP in index.html")
+      ;; Neg 10: CSP meta tag after <script>
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "<head>" "<head>\n  <script type=\"module\" src=\"./desktop_host.mjs\"></script>")
+        "publish_pages --check-dir MUST reject CSP appearing after <script>")
+      ;; Neg 11 (Audit M1): 1-byte tamper in SVG
+      (let ((svg-path (sh/path-join tmp-dir "alien-os-icon-dark.svg")))
+        (write-file svg-path (cat svg-orig "\n"))
+        (chk-pub-rej root tmp-dir nil "Audit M1: must reject tampered alien-os-icon-dark.svg")
+        (write-file svg-path svg-orig))
+      ;; Neg 12 & 13 (Audit M1): malicious <script> & inline onload in SVG
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "alien-os-icon-dark.svg" svg-orig
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>fetch(\"https://evil.example/x\")</script></svg>"
+        "Audit M1: must reject re-pinned <script>/https:// in SVG")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "alien-os-icon-dark.svg" svg-orig
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"><circle cx=\"8\" cy=\"8\" r=\"4\"/></svg>"
+        "Audit M1: must reject inline onload handler in SVG")
+      ;; Neg 9b, 10b, 11b: smuggled script-src/worker-src hosts & duplicate connect-src
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "script-src 'self' 'wasm-unsafe-eval' blob:" "script-src 'self' 'wasm-unsafe-eval' blob: evil.example")
+        "publish_pages --check-dir MUST reject smuggled host in script-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "worker-src 'self' blob:" "worker-src 'self' blob: evil.example")
+        "publish_pages --check-dir MUST reject smuggled host in worker-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "connect-src 'self'" "connect-src evil.example; connect-src 'self'")
+        "publish_pages --check-dir MUST reject duplicate CSP directives")
+      ;; Negatives 14-18: CSP decoys
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<meta http-equiv=\"Content-Security-Policy\" data-content=\"" csp-val "\" content=\"" weak-csp "\" />"))
+        "must reject data-content attribute decoy")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<body>" csp-tag))
+        "must reject CSP meta tag after an implicit </head>")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html data-a='><head>" csp-tag "'><head>"))
+        "must reject CSP meta tag inside single-quoted <html> attribute")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html lang=\"en\" x\"=\"><head>" csp-tag))
+        "must reject CSP meta tag swallowed after stray quote in <html> attribute name")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html lang=en\" x=\"><head>" csp-tag))
+        "must reject CSP meta tag swallowed after stray quote in unquoted <html> value")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "script-src 'self' 'wasm-unsafe-eval' blob:" "script-src 'self' 'wasm-unsafe-eval'")
+        "must reject CSP dropping blob: from script-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "worker-src 'self' blob:" "worker-src 'self'")
+        "must reject CSP dropping blob: from worker-src")
+      ;; Positive control: canonical name="value" <html> attributes MUST pass!
+      (let ((idx-attrs (replace-first idx-orig "<html lang=\"en\">" "<html lang=\"en\" data-theme=\"dark\">")))
+        (write-file (sh/path-join tmp-dir "index.html") idx-attrs)
+        (repin-file tmp-dir "index.html" idx-attrs)
+        (chk (fx= (run-pub-check root tmp-dir nil) 0) "publish_pages --check-dir MUST accept canonical name=\"value\" <html> attributes")
+        (write-file (sh/path-join tmp-dir "index.html") idx-orig)
+        (restore-manifests tmp-dir pages-raw orig-dman))))
+
+  ;; Run structural, symlink, stray, smuggle, AOSD1-zero, and Wasm section negatives for publish_pages.aln.
+  (def- check-pub-struct-wasm-negatives ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)) -> bool (!fs-ro !fs-rw !exec !try)
+    ;; Neg 0: wrong --expected-manifest-sha256
+    (chk-pub-rej root tmp-dir (list "--expected-manifest-sha256" (s/repeat "0" 64))
+                 "publish_pages --check-dir MUST reject wrong --expected-manifest-sha256")
+    ;; Neg 1: 1-byte tamper in desktop_host.mjs
+    (let* ((hp (sh/path-join tmp-dir "desktop_host.mjs"))
+           (ho (read-file hp)))
+      (write-file hp (cat ho "\n"))
+      (chk-pub-rej root tmp-dir nil "publish_pages --check-dir MUST reject tampered file")
+      (write-file hp ho))
+    ;; Neg 2: symlink replacement on desktop.css (target inside isolated temp dir so cleanup always succeeds)
+    (sh/with-temp-dir "alien-css-sym"
+      (lambda ((sym-dir str)) -> bool
+        (let* ((cp (sh/path-join tmp-dir "desktop.css"))
+               (co (read-file cp))
+               (ext (sh/path-join sym-dir "desktop.css")))
+          (write-file ext co)
+          (sys-unlink cp)
+          (chk (fx= (at (sh/exec-cmd (list "ln" "-s" ext cp) "") 0) 0) "ln -s failed")
+          (chk-pub-rej root tmp-dir nil "publish_pages --check-dir MUST reject symlinks")
+          (sys-unlink cp)
+          (write-file cp co)
+          t)))
+    ;; Neg 3: whitespace-prefixed stray file " index.html"
+    (let ((ws (sh/path-join tmp-dir " index.html")))
+      (write-file ws "<html>stray</html>")
+      (chk-pub-rej root tmp-dir nil "Neon M2: must reject whitespace-prefixed ' index.html'")
+      (sys-unlink ws))
+    ;; Neg 4: smuggled evil.js in pages_sha256.json
+    (let* ((ep (sh/path-join tmp-dir "evil.js"))
+           (eb "console.log(1);\n")
+           (pj (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (ent (put (put (map) "sha256" (s/bytes-to-hex (sha256 eb))) "bytes" (len eb))))
+      (write-file ep eb)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode (put pj "files" (put fs0 "evil.js" ent))))
+      (chk-pub-rej root tmp-dir nil "Sol L1: must reject smuggled evil.js in pages_sha256.json")
+      (sys-unlink ep)
+      (restore-manifests tmp-dir pages-raw orig-dman))
+    ;; Neg 7: zeroed aosd1_sha256 across all manifests
+    (let* ((z64 (s/repeat "0" 64))
+           (dm0 (put (put (cdr (j/decode orig-dman)) "aosd1_sha256" z64) "aosd1_digest" z64))
+           (dm-str (j/encode dm0))
+           (dm-ent (put (put (map) "sha256" (s/bytes-to-hex (sha256 dm-str))) "bytes" (len dm-str)))
+           (pj0 (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj0 "files" (map)))
+           (pj1 (put (put pj0 "aosd1_sha256" z64) "files" (put (put fs0 "desktop_manifest.json" dm-ent) "manifest.json" dm-ent))))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode pj1))
+      (chk-pub-rej root tmp-dir nil "Opus L4: must reject zeroed/mismatched aosd1_sha256")
+      (restore-manifests tmp-dir pages-raw orig-dman))
+    ;; Neg 12 + 12b: Wasm LEB128 overflow, unknown section id 14, duplicate type section, valid 5-byte LEB128 custom section
+    (let* ((pp (sh/path-join tmp-dir "alien_pic.wasm"))
+           (po (read-file pp)))
+      (repin-pic-wasm tmp-dir orig-dman pages-raw
+        (bytes-of (list 0 97 115 109 1 0 0 0 2 128 128 128 128 112)))
+      (chk-pub-rej root tmp-dir nil "must reject Wasm LEB128 u32 overflow")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw (cat po (bytes-of (list 14 0))))
+      (chk-pub-rej root tmp-dir nil "must reject unknown Wasm section id 14")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw (cat po (bytes-of (list 1 1 0))))
+      (chk-pub-rej root tmp-dir nil "must reject duplicate Wasm type section")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw
+        (cat po (bytes-of (list 0 133 128 128 128 0 4 97 98 99 100))))
+      (chk (fx= (run-pub-check root tmp-dir nil) 0) "must accept valid 5-byte LEB128 custom section size")
+      (write-file pp po)
+      (restore-manifests tmp-dir pages-raw orig-dman)))
+
+  ;; Group 11f: publish_pages.aln --out-dir / --check-dir + import pinning + all negative tamper/CSP/SVG/Wasm checks.
+  (def check-g11f-publish-pages ((root str) (dist-dir str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (sh/with-temp-dir "alien-pages-e2e"
+      (lambda ((tmp-dir str)) -> bool
+        (let* ((runner (sh/path-join root "build/alien-run"))
+               (script (sh/path-join root "examples/alien_os/desktop/publish_pages.aln"))
+               (r-out (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib") script "--out-dir" tmp-dir) "120"))
+               (_c0 (chk (fx= (at r-out 0) 0) (cat "publish_pages --out-dir failed: " (at r-out 1) "\n" (at r-out 2))))
+               (pages-raw (read-file (sh/path-join tmp-dir "pages_sha256.json")))
+               (pages-sha (s/bytes-to-hex (sha256 pages-raw)))
+               (orig-dman (read-file (sh/path-join tmp-dir "desktop_manifest.json")))
+               (_c1 (chk (fx= (run-pub-check root tmp-dir (list "--expected-manifest-sha256" pages-sha)) 0)
+                         "publish_pages --check-dir --expected-manifest-sha256 failed"))
+               (pj (cdr (j/decode pages-raw)))
+               (fmap (j/jget-map pj "files" (map)))
+               (fkeys (map-keys fmap))
+               (pub-w-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join tmp-dir "alien_os_desktop.wasm")))))
+               (dist-w-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join dist-dir "alien_os_desktop.wasm"))))))
+          (chk (equal pub-w-sha dist-w-sha) "published alien_os_desktop.wasm must match DIST_DIR bytes")
+          (chk (jstr-eq pj "aosd1_sha256" (EXPECTED_AOSD1)) "pages_sha256.json aosd1_sha256 mismatch")
+          (chk (fx= (length fkeys) 49) (cat "pages_sha256.json expected 49 files, got " (str (length fkeys))))
+          ;; Relative './*.mjs' import coverage + positive/negative controls (comments/strings ignored; CR/LS/PS & ${...} scanned)
+          (let* ((dh (check-rel-imports-loop tmp-dir fkeys fmap 0))
+                 (ls (bytes-of (list 226 128 168)))
+                 (ps (bytes-of (list 226 128 169)))
+                 (neg-src (cat "// import './in_line_comment.mjs'\r"
+                               "import './after_cr.mjs';\n"
+                               "// cmt-ls" ls "import './after_ls.mjs';\n"
+                               "// cmt-ps" ps "import './after_ps.mjs';\n"
+                               "/* import('./in_block_comment.mjs') */\n"
+                               "const s1 = './not_an_import.mjs';\n"
+                               "const s2 = \"import './in_string.mjs'\";\n"
+                               "const s3 = `import './in_tpl_text.mjs' ${await import('./in_tpl_expr.mjs')}`;\n"
+                               "const q = /[']/; import './after_regex.mjs';\n"
+                               "const x = await import('./missing_lazy.mjs');\n"
+                               "const y = await import('./with_opts.mjs', { with: {} });\n"
+                               "import './missing_side.mjs';\n"))
+                 (neg (find-rel-mjs-loop neg-src 0 nil)))
+            (chk (fx> dh 0) "import checker must cover dynamic import('./desktop_wireless_bridge.mjs')")
+            (chk (equal neg (list "after_cr.mjs" "after_ls.mjs" "after_ps.mjs" "in_tpl_expr.mjs"
+                                  "after_regex.mjs" "missing_lazy.mjs" "with_opts.mjs" "missing_side.mjs"))
+                 "controls: CR/LS/PS/tpl-expr/regex/dynamic/options/side-effect imports must match; comments/strings ignored"))
+          (check-pub-struct-wasm-negatives root tmp-dir pages-raw orig-dman)
+          (check-pub-csp-svg-negatives root tmp-dir pages-raw orig-dman)))))
+
+  ;; True when byte c is CSS punctuation around which optional whitespace is stripped during normalization.
+  (def- css-punct-p ((c i64)) -> bool
+    (or (fx= c 44) (fx= c 58) (fx= c 59) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 125)))
+
+  ;; Skip a CSS quoted string literal starting after quote byte q (handles backslash escapes); returns next index.
+  (def- skip-css-str ((css str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte css i) 92) (skip-css-str css (fx+ i 2) n q))
+      ((fx= (byte css i) q) (fx+ i 1))
+      (t (skip-css-str css (fx+ i 1) n q))))
+
+  ;; Single-pass O(N) CSS comment-stripping, string-redacting, and whitespace normalizer.
+  (def- norm-css-loop ((css str) (i i64) (n i64) (prev-p bool) (pend-sp bool) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte css i)))
+        (cond
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42))
+           (let ((e (string-find css "*/" (fx+ i 2))))
+             (norm-css-loop css (if (fx< e 0) n (fx+ e 2)) n prev-p (not prev-p) sb)))
+          ((or (fx= c 34) (fx= c 39))
+           (let ((nxt (skip-css-str css (fx+ i 1) n c)))
+             (norm-css-loop css nxt n nil nil (strbuf-push-byte! (strbuf-push-byte! sb c) c))))
+          ((or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
+           (norm-css-loop css (fx+ i 1) n prev-p (not prev-p) sb))
+          ((css-punct-p c)
+           (norm-css-loop css (fx+ i 1) n t nil (strbuf-push-byte! sb c)))
+          (t
+           (if pend-sp
+             (norm-css-loop css (fx+ i 1) n nil nil (strbuf-push-byte! (strbuf-push-byte! sb 32) c))
+             (norm-css-loop css (fx+ i 1) n nil nil (strbuf-push-byte! sb c))))))))
+
+  ;; Normalize raw CSS source into comment-free, string-redacted, canonical whitespace form.
+  (def- norm-css ((raw str)) -> str
+    (norm-css-loop raw 0 (len raw) t nil (strbuf-new (len raw))))
+
+  ;; Scan directly inside a CSS rule block (starting right after '{') matching exact declaration decl ONLY at rel-depth 0 & paren-d 0.
+  (def- css-block-direct-has ((ncss str) (i i64) (n i64) (rel-d i64) (par-d i64) (seg-start i64) (decl str)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte ncss i)))
+        (cond
+          ((fx= c 40)
+           (css-block-direct-has ncss (fx+ i 1) n rel-d (fx+ par-d 1) seg-start decl))
+          ((fx= c 41)
+           (css-block-direct-has ncss (fx+ i 1) n rel-d (if (fx> par-d 0) (fx- par-d 1) 0) seg-start decl))
+          ((fx= c 123)
+           (css-block-direct-has ncss (fx+ i 1) n (fx+ rel-d 1) par-d (fx+ i 1) decl))
+          ((fx= c 125)
+           (if (fx= rel-d 0)
+             (and (fx= par-d 0) (equal (sub ncss seg-start i) decl))
+             (css-block-direct-has ncss (fx+ i 1) n (fx- rel-d 1) par-d (fx+ i 1) decl)))
+          ((and (fx= c 59) (fx= rel-d 0) (fx= par-d 0))
+           (if (equal (sub ncss seg-start i) decl)
+             t
+             (css-block-direct-has ncss (fx+ i 1) n 0 0 (fx+ i 1) decl)))
+          (t
+           (css-block-direct-has ncss (fx+ i 1) n rel-d par-d seg-start decl))))))
+
+  ;; Walk normalized CSS tracking brace depth; match ONLY depth-0 top-level rules `sel{...}` with direct declaration decl.
+  (def- css-top-rule-loop ((ncss str) (i i64) (n i64) (depth i64) (hdr-start i64) (sel str) (decl str)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte ncss i)))
+        (cond
+          ((fx= c 123)
+           (if (and (fx= depth 0)
+                    (equal (sub ncss hdr-start i) sel)
+                    (css-block-direct-has ncss (fx+ i 1) n 0 0 (fx+ i 1) decl))
+             t
+             (css-top-rule-loop ncss (fx+ i 1) n (fx+ depth 1) (fx+ i 1) sel decl)))
+          ((fx= c 125)
+           (let ((nd (if (fx> depth 0) (fx- depth 1) 0)))
+             (css-top-rule-loop ncss (fx+ i 1) n nd (fx+ i 1) sel decl)))
+          ((and (fx= c 59) (fx= depth 0))
+           (css-top-rule-loop ncss (fx+ i 1) n 0 (fx+ i 1) sel decl))
+          (t
+           (css-top-rule-loop ncss (fx+ i 1) n depth hdr-start sel decl))))))
+
+  ;; Verify an unconditional top-level CSS rule `sel { ... }` contains direct exact declaration decl.
+  (def- css-rule-has ((ncss str) (sel str) (decl str)) -> bool
+    (css-top-rule-loop ncss 0 (len ncss) 0 0 sel decl))
+
+  ;; Group 11 Mobile Safari EV-R CSS checks on examples/alien_os/desktop/web/desktop.css + negative controls.
+  (def check-g11-css ((root str)) -> bool !fs-ro
+    (let* ((raw (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop.css")))
+           (ncss (norm-css raw)))
+      (chk (css-rule-has ncss "input,textarea,select" "font-size:max(16px,1em)")
+           "desktop.css must guard form controls at >=16px against iOS Safari auto-zoom")
+      (chk (css-rule-has ncss ".pass-input" "font-size:16px") ".pass-input must specify font-size: 16px")
+      (chk (css-rule-has ncss ".ime-proxy" "font-size:16px") ".ime-proxy must specify font-size: 16px")
+      (chk (not (css-rule-has (norm-css "@media print { .pass-input { font-size: 16px; } }") ".pass-input" "font-size:16px"))
+           "CSS guard must reject @media-nested rules")
+      (chk (not (css-rule-has (norm-css ".pass-input { .child { color: red; font-size: 16px; } }") ".pass-input" "font-size:16px"))
+           "CSS guard must reject declarations nested inside child rules")
+      (chk (not (css-rule-has (norm-css ".pass-input { --probe: var(--missing, ;font-size:16px;); }") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore semicolons inside function parens")
+      (chk (not (css-rule-has (norm-css ".pass-input { content: \";font-size:16px;\"; }") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore declaration text inside quoted strings")
+      (chk (not (css-rule-has (norm-css "/* .pass-input { font-size: 16px; } */") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore commented-out rules")
+      t))
+
+  ;; Group 12 static checks: manifest gzip caps, browser_v16 pin, zero HTML/eval sinks & assets_sha256.
+  (def check-g12-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (kern (j/jget-map man "kernel" (map)))
+           (bv16 (j/jget-map man "browser_v16" (map)))
+           (assets (j/jget-map man "assets_sha256" (map))))
+      (chk (fx<= (j/jget-int kern "gzip_bytes" 9999999) 600000) "alien_os_desktop.wasm gzip must stay <= 600000 B")
+      (chk (jstr-eq bv16 "file" "alien_browser_v16.wasm") "desktop_manifest.json must pin browser_v16")
+      (chk (fx<= (j/jget-int bv16 "gzip_bytes" 9999999) (fx* 550 1024)) "alien_browser_v16.wasm gzip must stay <= 550 KiB")
+      (let* ((f1 "desktop_attack_lab.mjs")
+             (s1 (read-file (sh/path-join dist-dir f1)))
+             (f2 "desktop_browser_v16_bridge.mjs")
+             (s2 (read-file (sh/path-join dist-dir f2))))
+        (chk (and (not (has-html-sink s1)) (not (h/has-eval-call s1 0)) (not (h/has-new-function s1 0 nil))
+                  (equal (s/bytes-to-hex (sha256 s1)) (j/jget-str assets f1 "")))
+             "desktop_attack_lab.mjs static sink/digest check failed")
+        (chk (and (not (has-html-sink s2)) (not (h/has-eval-call s2 0)) (not (h/has-new-function s2 0 nil))
+                  (equal (s/bytes-to-hex (sha256 s2)) (j/jget-str assets f2 "")))
+             "desktop_browser_v16_bridge.mjs static sink/digest check failed")
+        t)))
+
+  ;; Group 13 static check: examples/alien_os/desktop/web/desktop_host.mjs LOC < 1050.
+  (def check-g13-static ((root str)) -> bool !fs-ro
+    (let* ((src (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_host.mjs")))
+           (n (count-split-nl src)))
+      (chk (fx< n 1050) (cat "desktop_host.mjs LOC (" (str n) ") must stay < 1050"))
+      t))
+
+  ;; Group 14 static checks: host < 1050 LOC, worklet SHA-256, manifest budgets/exports, ADSP 0 imports.
+  (def check-g14-static ((root str) (dist-dir str)) -> bool !fs-ro
+    (let* ((host-src (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_host.mjs")))
+           (host-loc (fx- (count-split-nl host-src) 1))
+           (wkl-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_worklet.mjs")))))
+           (man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (kern (j/jget-map man "kernel" (map)))
+           (ws (j/jget-map man "workers" (map)))
+           (term (j/jget-map ws "alien_term" (map)))
+           (adsp (j/jget-map man "audio_dsp" (map)))
+           (adsp-bytes (read-file (sh/path-join dist-dir "alien_audio_dsp.unshared.wasm"))))
+      (chk (fx< host-loc 1050) (cat "desktop_host.mjs must be < 1050 LOC, got " (str host-loc)))
+      (chk (equal wkl-sha (WORKLET_SHA256_PIN)) "desktop_worklet.mjs SHA-256 mismatch")
+      (chk (jstr-eq man "aosd1_digest" (EXPECTED_AOSD1)) "desktop_manifest aosd1_digest mismatch")
+      (chk (fx= (len (j/jget-vec kern "exports" (vec))) 20) "kernel must have 20 exports")
+      (chk (fx<= (j/jget-int kern "gzip_bytes" 9999999) 385000) "kernel gzip_bytes > 385000")
+      (chk (fx<= (j/jget-int term "gzip_bytes" 9999999) 46080) "alien_term.wasm gzip_bytes > 46080")
+      (h/chk-eq-i (j/jget-int term "max_pages" -1) 64 "alien_term max_pages must be 64")
+      (chk (fx<= (j/jget-int adsp "gzip_bytes" 9999999) 40960) "alien_audio_dsp.unshared.wasm gzip_bytes > 40960")
+      (chk (fx= (wasm-import-count adsp-bytes) 0) "alien_audio_dsp.unshared.wasm must have 0 imports")
+      t))
+)
