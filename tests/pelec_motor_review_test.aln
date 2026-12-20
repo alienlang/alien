@@ -133,9 +133,51 @@
          (reject (p/pelec-clarke-batch (f64-vec-make 4 0.0) 'amplitude lim) "non-multiple-of-3 clarke accepted")
          (reject (p/pelec-park-rotor-batch ab0 (f64-vec-make 4 0.0) lim) "mismatched rotor length accepted"))))
 
+;; Builds a linear angle ramp theta0 + i * dt of length n.
+(def- fill-ramp ((i i64) (n i64) (t0 f64) (dt f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (fill-ramp (fx+ i 1) n t0 dt (f64-vec-set out i (f64+ t0 (f64* (f64 i) dt))))))
+
+;; Verifies unit-DC SVPWM batch (n >= 32) matches scalar pelec-svpwm sectors on tiny and all 3 duty-tie boundaries.
+(def svpwm-unit-sector-boundary () -> bool
+  (let* ((lim (p/pelec-default-limits))
+         (al (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 32 0.1)
+                0 -1.0e-20) 1 0.0) 2 0.01) 3 -0.005) 4 -0.005))
+         (be (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 32 0.1)
+                0 0.0) 1 -1.0e-20) 2 -1.0e-17) 3 -0.008660254037844376) 4 0.008660254037844376))
+         (dut (ok (p/pelec-svpwm-batch al be 1.0 lim)))
+         (al300 (f64-vec-set (f64-vec-set (f64-vec-make 300 0.1) 260 -1.0e-20) 290 0.0))
+         (be300 (f64-vec-set (f64-vec-set (f64-vec-make 300 0.1) 260 0.0) 290 -1.0e-20))
+         (dut300 (ok (p/pelec-svpwm-batch al300 be300 1.0 lim)))
+         (s0 (f64 (p/pelecduties-sector (ok (p/pelec-svpwm (f64-vec-ref al 0) (f64-vec-ref be 0) 1.0)))))
+         (s1 (f64 (p/pelecduties-sector (ok (p/pelec-svpwm (f64-vec-ref al 1) (f64-vec-ref be 1) 1.0)))))
+         (s2 (f64 (p/pelecduties-sector (ok (p/pelec-svpwm (f64-vec-ref al 2) (f64-vec-ref be 2) 1.0)))))
+         (s3 (f64 (p/pelecduties-sector (ok (p/pelec-svpwm (f64-vec-ref al 3) (f64-vec-ref be 3) 1.0)))))
+         (s4 (f64 (p/pelecduties-sector (ok (p/pelec-svpwm (f64-vec-ref al 4) (f64-vec-ref be 4) 1.0))))))
+    (and (f64= (f64-vec-ref dut 3) s0) (f64= s0 3.0)
+         (f64= (f64-vec-ref dut 7) s1) (f64= s1 5.0)
+         (f64= (f64-vec-ref dut 11) s2) (f64= s2 6.0)
+         (f64= (f64-vec-ref dut 15) s3) (f64= s3 4.0)
+         (f64= (f64-vec-ref dut 19) s4) (f64= s4 3.0)
+         (f64= (f64-vec-ref dut300 (fx+ (fx* 260 4) 3)) s0)
+         (f64= (f64-vec-ref dut300 (fx+ (fx* 290 4) 3)) s1))))
+
+;; Verifies smooth rotor batches crossing 0 and pi/2 preserve exact zeros and full relative accuracy near axes.
+(def rotor-batch-axis-precision () -> bool
+  (let* ((lim (p/pelec-default-limits))
+         (r0 (ok (p/pelec-rotor-batch (fill-ramp 0 32 0.0 0.001 (f64-vec-make 32 0.0)) lim)))
+         (r1 (ok (p/pelec-rotor-batch (fill-ramp 0 32 1.0e-12 0.001 (f64-vec-make 32 0.0)) lim)))
+         (r2 (ok (p/pelec-rotor-batch (fill-ramp 0 32 1.5707963267948966 0.001 (f64-vec-make 32 0.0)) lim)))
+         (e1 (f64- (f64-vec-ref r1 1) 1.0e-12))
+         (e2 (f64- (f64-vec-ref r2 0) 6.123233995736766e-17)))
+    (and (f64= (f64-vec-ref r0 0) 1.0)
+         (f64= (f64-vec-ref r0 1) 0.0)
+         (f64< (f64* e1 e1) 1.0e-50)
+         (f64< (f64* e2 e2) 1.0e-60))))
+
 ;; Records numerical outputs in the parity transcript, not just successful assertions.
 (def main () -> (pair str (list int))
-  (if (and (pmsm-forgery) (im-forgery) (diode-conduction) (pwm-batch-parity))
+  (if (and (pmsm-forgery) (im-forgery) (diode-conduction) (pwm-batch-parity)
+           (svpwm-unit-sector-boundary) (rotor-batch-axis-precision))
     (cons "PELEC_REVIEW_OK ALL_TESTS_PASSED"
       (append (switched-boundary) (list (stiff-quadrature) (stiff-buck) (efficiency-bound))))
     (error "pelec review regression")))
