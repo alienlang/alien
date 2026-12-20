@@ -668,7 +668,260 @@ theorem wasm_header_valid_iff (buf : List Int) :
       hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7]
   simp only [hlen, ↓reduceDIte, decide_true]
 
-/-- Non-circular Wasm32 section stream validity unfolding LEB128 length and custom-section name framing directly. -/
+/-- Non-circular RFC 3629 UTF-8 span validity over `buf[i..endv)`. -/
+inductive ValidUtf8Span (buf : List Int) (endv : Int) : Int → Prop where
+  | done (i : Int) : i = endv → ValidUtf8Span buf endv i
+  | b1 (i : Int) :
+      0 ≤ i → i < endv → endv ≤ aU8VecLenTyped buf →
+      aU8VecRefTyped buf i < 128 →
+      ValidUtf8Span buf endv (i + 1) →
+      ValidUtf8Span buf endv i
+  | b2 (i : Int) :
+      0 ≤ i → i + 2 ≤ endv → endv ≤ aU8VecLenTyped buf →
+      194 ≤ aU8VecRefTyped buf i → aU8VecRefTyped buf i < 224 →
+      128 ≤ aU8VecRefTyped buf (i + 1) → aU8VecRefTyped buf (i + 1) ≤ 191 →
+      ValidUtf8Span buf endv (i + 2) →
+      ValidUtf8Span buf endv i
+  | b3 (i : Int) :
+      0 ≤ i → i + 3 ≤ endv → endv ≤ aU8VecLenTyped buf →
+      224 ≤ aU8VecRefTyped buf i → aU8VecRefTyped buf i < 240 →
+      (if aU8VecRefTyped buf i = 224 then 160 else 128) ≤ aU8VecRefTyped buf (i + 1) →
+      aU8VecRefTyped buf (i + 1) ≤ (if aU8VecRefTyped buf i = 237 then 159 else 191) →
+      128 ≤ aU8VecRefTyped buf (i + 2) → aU8VecRefTyped buf (i + 2) ≤ 191 →
+      ValidUtf8Span buf endv (i + 3) →
+      ValidUtf8Span buf endv i
+  | b4 (i : Int) :
+      0 ≤ i → i + 4 ≤ endv → endv ≤ aU8VecLenTyped buf →
+      240 ≤ aU8VecRefTyped buf i → aU8VecRefTyped buf i < 245 →
+      (if aU8VecRefTyped buf i = 240 then 144 else 128) ≤ aU8VecRefTyped buf (i + 1) →
+      aU8VecRefTyped buf (i + 1) ≤ (if aU8VecRefTyped buf i = 244 then 143 else 191) →
+      128 ≤ aU8VecRefTyped buf (i + 2) → aU8VecRefTyped buf (i + 2) ≤ 191 →
+      128 ≤ aU8VecRefTyped buf (i + 3) → aU8VecRefTyped buf (i + 3) ≤ 191 →
+      ValidUtf8Span buf endv (i + 4) →
+      ValidUtf8Span buf endv i
+
+theorem wasm_utf8_valid_sound (buf : List Int) (p endv : Int) :
+    (wasm_checked_wasm_utf8_valid_p_typed buf p endv = true ↔
+      0 ≤ p ∧ p ≤ endv ∧ endv ≤ aU8VecLenTyped buf ∧ ValidUtf8Span buf endv p) ∧
+    (0 ≤ p ∧ p < endv ∧ endv ≤ aU8VecLenTyped buf →
+      let b0 := aU8VecRefTyped buf p
+      ((128 ≤ b0 ∧ b0 < 194) ∨ 245 ≤ b0 → wasm_checked_wasm_utf8_valid_p_typed buf p endv = false) ∧
+      (b0 = 224 ∧ p + 3 ≤ endv ∧ aU8VecRefTyped buf (p + 1) < 160 → wasm_checked_wasm_utf8_valid_p_typed buf p endv = false) ∧
+      (b0 = 237 ∧ p + 3 ≤ endv ∧ 160 ≤ aU8VecRefTyped buf (p + 1) → wasm_checked_wasm_utf8_valid_p_typed buf p endv = false) ∧
+      (b0 = 240 ∧ p + 4 ≤ endv ∧ aU8VecRefTyped buf (p + 1) < 144 → wasm_checked_wasm_utf8_valid_p_typed buf p endv = false) ∧
+      (b0 = 244 ∧ p + 4 ≤ endv ∧ 144 ≤ aU8VecRefTyped buf (p + 1) → wasm_checked_wasm_utf8_valid_p_typed buf p endv = false)) ∧
+    (wasm_checked_wasm_custom_name_valid_p_typed buf p endv = true ↔
+      0 ≤ p ∧ 0 ≤ endv ∧ p ≤ endv ∧ endv ≤ aU8VecLenTyped buf ∧
+      ∃ nlen qn,
+        wasm_checked_read_u32_leb_typed buf p endv = WasmCheckedWasmlebres.wasm_checked_wasmlebres nlen qn ∧
+        p < qn ∧ qn ≤ endv ∧ 0 ≤ nlen ∧ qn + nlen ≤ endv ∧ ValidUtf8Span buf (qn + nlen) qn) := by
+  have utf8_cont_iff : ∀ (buf : List Int) (i endv lo hi : Int),
+      wasm_checked_utf8_cont_p_typed buf i endv lo hi = true ↔
+        0 ≤ i ∧ i < endv ∧ i < aU8VecLenTyped buf ∧ lo ≤ aU8VecRefTyped buf i ∧ aU8VecRefTyped buf i ≤ hi := by
+    intro buf i endv lo hi; unfold wasm_checked_utf8_cont_p_typed
+    by_cases hc : (((decide (i ≥ 0)) && (decide (i < endv))) && (decide (i < aU8VecLenTyped buf))) = true
+    · have h3 : 0 ≤ i ∧ i < endv ∧ i < aU8VecLenTyped buf := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+      simp only [hc, ↓reduceDIte, Bool.and_eq_true, decide_eq_true_eq]; omega
+    · have hcf := Bool.eq_false_iff.mpr hc
+      simp only [hcf, Bool.false_eq_true, ↓reduceDIte, false_iff]
+      intro h; simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hcf; omega
+  have utf8_step_spec : ∀ (buf : List Int) (i endv : Int),
+      0 ≤ i → i < endv → endv ≤ aU8VecLenTyped buf →
+      let st := wasm_checked_utf8_step_typed buf i endv
+      let b := aU8VecRefTyped buf i
+      (st = 0 ∨ st = 1 ∨ st = 2 ∨ st = 3 ∨ st = 4) ∧
+      (st = 1 ↔ b < 128) ∧
+      (st = 2 ↔ 194 ≤ b ∧ b < 224 ∧ i + 2 ≤ endv ∧ 128 ≤ aU8VecRefTyped buf (i + 1) ∧ aU8VecRefTyped buf (i + 1) ≤ 191) ∧
+      (st = 3 ↔ 224 ≤ b ∧ b < 240 ∧ i + 3 ≤ endv ∧
+        (if b = 224 then 160 else 128) ≤ aU8VecRefTyped buf (i + 1) ∧
+        aU8VecRefTyped buf (i + 1) ≤ (if b = 237 then 159 else 191) ∧
+        128 ≤ aU8VecRefTyped buf (i + 2) ∧ aU8VecRefTyped buf (i + 2) ≤ 191) ∧
+      (st = 4 ↔ 240 ≤ b ∧ b < 245 ∧ i + 4 ≤ endv ∧
+        (if b = 240 then 144 else 128) ≤ aU8VecRefTyped buf (i + 1) ∧
+        aU8VecRefTyped buf (i + 1) ≤ (if b = 244 then 143 else 191) ∧
+        128 ≤ aU8VecRefTyped buf (i + 2) ∧ aU8VecRefTyped buf (i + 2) ≤ 191 ∧
+        128 ≤ aU8VecRefTyped buf (i + 3) ∧ aU8VecRefTyped buf (i + 3) ≤ 191) := by
+    intro buf i endv hi0 hlt hend
+    have hb := u8Ref_bounds buf i
+    have hnb : (((decide (i < 0)) || (decide (i ≥ endv))) || (decide (i ≥ aU8VecLenTyped buf))) = false := by
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+    have utf8_cont_eq : ∀ (k lo hi : Int),
+        wasm_checked_utf8_cont_p_typed buf k endv lo hi =
+          decide (0 ≤ k ∧ k < endv ∧ k < aU8VecLenTyped buf ∧ lo ≤ aU8VecRefTyped buf k ∧ aU8VecRefTyped buf k ≤ hi) := by
+      intro k lo hi; apply Bool.eq_iff_iff.2; rw [utf8_cont_iff, decide_eq_true_eq]
+    have ite_false_true : ∀ (P : Prop) [Decidable P] (b : Bool),
+        ((if P then b else false) = true) ↔ (P ∧ b = true) := by
+      intro P _ b; by_cases h : P <;> simp [h]
+    dsimp only
+    have hunf : wasm_checked_utf8_step_typed buf i endv =
+        let b := aU8VecRefTyped buf i
+        if b < 128 then 1
+        else if b < 194 then 0
+        else if b < 224 then
+          if i + 2 ≤ endv ∧ 128 ≤ aU8VecRefTyped buf (i + 1) ∧ aU8VecRefTyped buf (i + 1) ≤ 191 then 2 else 0
+        else if b < 240 then
+          if i + 3 ≤ endv ∧
+              (if b = 224 then 160 else 128) ≤ aU8VecRefTyped buf (i + 1) ∧
+              aU8VecRefTyped buf (i + 1) ≤ (if b = 237 then 159 else 191) ∧
+              128 ≤ aU8VecRefTyped buf (i + 2) ∧ aU8VecRefTyped buf (i + 2) ≤ 191 then 3 else 0
+        else if b < 245 then
+          if i + 4 ≤ endv ∧
+              (if b = 240 then 144 else 128) ≤ aU8VecRefTyped buf (i + 1) ∧
+              aU8VecRefTyped buf (i + 1) ≤ (if b = 244 then 143 else 191) ∧
+              128 ≤ aU8VecRefTyped buf (i + 2) ∧ aU8VecRefTyped buf (i + 2) ≤ 191 ∧
+              128 ≤ aU8VecRefTyped buf (i + 3) ∧ aU8VecRefTyped buf (i + 3) ≤ 191 then 4 else 0
+        else 0 := by
+      unfold wasm_checked_utf8_step_typed; dsimp only
+      simp only [hnb, Bool.false_eq_true, ↓reduceDIte, utf8_cont_eq]
+      by_cases h1 : aU8VecRefTyped buf i < 128; · simp only [h1, ↓reduceDIte, ↓reduceIte]
+      · simp only [h1, ↓reduceDIte, ↓reduceIte]
+        by_cases h194 : aU8VecRefTyped buf i < 194; · simp only [h194, ↓reduceDIte, ↓reduceIte]
+        · simp only [h194, ↓reduceDIte, ↓reduceIte]
+          by_cases h224 : aU8VecRefTyped buf i < 224
+          · simp only [h224, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+            apply ite_congr _ (fun _ => rfl) (fun _ => rfl)
+            simp only [ite_false_true, decide_eq_true_eq]; apply propext; constructor <;> intro h <;> omega
+          · simp only [h224, ↓reduceDIte, ↓reduceIte]
+            by_cases h240 : aU8VecRefTyped buf i < 240
+            · simp only [h240, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+              apply ite_congr _ (fun _ => rfl) (fun _ => rfl)
+              simp only [ite_false_true, decide_eq_true_eq]; apply propext; constructor <;> intro h <;> omega
+            · simp only [h240, ↓reduceDIte, ↓reduceIte]
+              by_cases h245 : aU8VecRefTyped buf i < 245
+              · simp only [h245, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+                apply ite_congr _ (fun _ => rfl) (fun _ => rfl)
+                simp only [ite_false_true, decide_eq_true_eq]; apply propext; constructor <;> intro h <;> omega
+              · simp only [h245, ↓reduceDIte, ↓reduceIte]
+    rw [hunf]; dsimp only
+    repeat (first | split | omega | (refine ⟨by omega, by omega, by omega, by omega, by omega⟩) |
+      (refine ⟨by omega, ?_, ?_, ?_, ?_⟩ <;> (constructor <;> intro h <;> (try omega) <;> (try simp_all))))
+  have wasm_utf8_loop_iff : ∀ (k : Nat) (buf : List Int) (i endv rem : Int) (_hr : rem ≥ 0),
+      rem = (k : Int) → 0 ≤ i → i ≤ endv → endv - i ≤ rem → endv ≤ aU8VecLenTyped buf →
+      (wasm_checked_wasm_utf8_loop_typed buf i endv rem _hr = true ↔ ValidUtf8Span buf endv i) := by
+    intro k; induction k with
+    | zero =>
+      intro buf i endv rem _ hrem _ _ hle _
+      have hie : i = endv := by omega
+      subst hie
+      rw [wasm_checked_wasm_utf8_loop_typed]
+      simp only [Int.le_refl, ↓reduceDIte, decide_true, true_iff]
+      exact ValidUtf8Span.done i rfl
+    | succ k ih =>
+      intro buf i endv rem _ hrem hi0 hle hrem_ge hend
+      by_cases hge : i ≥ endv
+      · have hie : i = endv := by omega
+        subst hie
+        rw [wasm_checked_wasm_utf8_loop_typed]
+        simp only [Int.le_refl, ↓reduceDIte, decide_true, true_iff]
+        exact ValidUtf8Span.done i rfl
+      · have hlt : i < endv := by omega
+        rw [wasm_checked_wasm_utf8_loop_typed]
+        simp only [hge, show ¬ (rem ≤ 0) by omega, ↓reduceDIte]
+        have hsp := utf8_step_spec buf i endv hi0 hlt hend
+        dsimp only at hsp
+        rcases hsp.1 with h0 | h1 | h2 | h3 | h4
+        · rw [h0]; split
+          · rename_i hc; (try simp only [Bool.and_eq_true, decide_eq_true_eq] at hc); omega
+          · simp only [Bool.false_eq_true, false_iff]
+            intro hv; cases hv with
+            | done _ he => omega
+            | b1 _ _ _ _ hlt128 _ => have := hsp.2.1.2 hlt128; omega
+            | b2 _ _ hle2 _ h194 h224 hc1a hc1b _ => have := hsp.2.2.1.2 ⟨h194, h224, hle2, hc1a, hc1b⟩; omega
+            | b3 _ _ hle3 _ h224 h240 hc1a hc1b hc2a hc2b _ => have := hsp.2.2.2.1.2 ⟨h224, h240, hle3, hc1a, hc1b, hc2a, hc2b⟩; omega
+            | b4 _ _ hle4 _ h240 h245 hc1a hc1b hc2a hc2b hc3a hc3b _ => have := hsp.2.2.2.2.2 ⟨h240, h245, hle4, hc1a, hc1b, hc2a, hc2b, hc3a, hc3b⟩; omega
+        · have hb1 := hsp.2.1.1 h1
+          rw [h1]; split
+          · rw [ih buf (i + 1) endv (rem - 1) (by omega) (by omega) (by omega) (by omega) (by omega) hend]
+            exact ⟨fun hv => ValidUtf8Span.b1 i hi0 hlt hend hb1 hv,
+                   fun hv => by cases hv with | b1 _ _ _ _ _ hn => exact hn | _ => omega⟩
+          · rename_i hc; (try simp only [Bool.and_eq_true, decide_eq_true_eq] at hc); omega
+        · have hb2 := hsp.2.2.1.1 h2
+          rw [h2]; split
+          · rw [ih buf (i + 2) endv (rem - 1) (by omega) (by omega) (by omega) (by omega) (by omega) hend]
+            exact ⟨fun hv => ValidUtf8Span.b2 i hi0 hb2.2.2.1 hend hb2.1 hb2.2.1 hb2.2.2.2.1 hb2.2.2.2.2 hv,
+                   fun hv => by cases hv with | b2 _ _ _ _ _ _ _ _ hn => exact hn | _ => omega⟩
+          · rename_i hc; (try simp only [Bool.and_eq_true, decide_eq_true_eq] at hc); omega
+        · have hb3 := hsp.2.2.2.1.1 h3
+          rw [h3]; split
+          · rw [ih buf (i + 3) endv (rem - 1) (by omega) (by omega) (by omega) (by omega) (by omega) hend]
+            exact ⟨fun hv => ValidUtf8Span.b3 i hi0 hb3.2.2.1 hend hb3.1 hb3.2.1 hb3.2.2.2.1 hb3.2.2.2.2.1 hb3.2.2.2.2.2.1 hb3.2.2.2.2.2.2 hv,
+                   fun hv => by cases hv with | b3 _ _ _ _ _ _ _ _ _ _ hn => exact hn | _ => omega⟩
+          · rename_i hc; (try simp only [Bool.and_eq_true, decide_eq_true_eq] at hc); omega
+        · have hb4 := hsp.2.2.2.2.1 h4
+          rw [h4]; split
+          · rw [ih buf (i + 4) endv (rem - 1) (by omega) (by omega) (by omega) (by omega) (by omega) hend]
+            exact ⟨fun hv => ValidUtf8Span.b4 i hi0 hb4.2.2.1 hend hb4.1 hb4.2.1 hb4.2.2.2.1 hb4.2.2.2.2.1 hb4.2.2.2.2.2.1 hb4.2.2.2.2.2.2.1 hb4.2.2.2.2.2.2.2.1 hb4.2.2.2.2.2.2.2.2 hv,
+                   fun hv => by cases hv with | b4 _ _ _ _ _ _ _ _ _ _ _ _ hn => exact hn | _ => omega⟩
+          · rename_i hc; (try simp only [Bool.and_eq_true, decide_eq_true_eq] at hc); omega
+  have hiff_all : ∀ (b : List Int) (p0 e0 : Int),
+      wasm_checked_wasm_utf8_valid_p_typed b p0 e0 = true ↔
+        0 ≤ p0 ∧ p0 ≤ e0 ∧ e0 ≤ aU8VecLenTyped b ∧ ValidUtf8Span b e0 p0 := by
+    intro b p0 e0; unfold wasm_checked_wasm_utf8_valid_p_typed
+    by_cases hoob : ((((decide (p0 < 0)) || (decide (e0 < 0))) || (decide (p0 > e0))) || (decide (e0 > aU8VecLenTyped b))) = true
+    · simp only [hoob, ↓reduceDIte, Bool.false_eq_true, false_iff]
+      intro h; simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
+    · have hok : 0 ≤ p0 ∧ p0 ≤ e0 ∧ e0 ≤ aU8VecLenTyped b := by
+        simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
+      simp only [hoob, Bool.false_eq_true, ↓reduceDIte]
+      rw [wasm_utf8_loop_iff (e0 - p0).toNat b p0 e0 (e0 - p0) (by omega) (by omega) hok.1 hok.2.1 (by omega) hok.2.2]
+      exact ⟨fun hv => ⟨hok.1, hok.2.1, hok.2.2, hv⟩, fun h => h.2.2.2⟩
+  have hiff := hiff_all buf p endv
+  refine ⟨hiff, fun ⟨hp0, hlt, hend⟩ => ?_, ?_⟩
+  · dsimp only
+    refine ⟨fun hbad => ?_, fun ⟨he0, _, hlo⟩ => ?_, fun ⟨hed, _, hhi⟩ => ?_, fun ⟨hf0, _, hlo⟩ => ?_, fun ⟨hf4, _, hhi⟩ => ?_⟩
+    · cases h : wasm_checked_wasm_utf8_valid_p_typed buf p endv
+      · rfl
+      · have hv := (hiff.1 h).2.2.2; cases hv <;> omega
+    · cases h : wasm_checked_wasm_utf8_valid_p_typed buf p endv
+      · rfl
+      · have hv := (hiff.1 h).2.2.2
+        cases hv with
+        | b3 _ _ _ _ _ _ hc1a _ _ _ _ => simp only [he0, ↓reduceIte] at hc1a; omega
+        | _ => omega
+    · cases h : wasm_checked_wasm_utf8_valid_p_typed buf p endv
+      · rfl
+      · have hv := (hiff.1 h).2.2.2
+        cases hv with
+        | b3 _ _ _ _ _ _ _ hc1b _ _ _ => simp only [hed, ↓reduceIte] at hc1b; omega
+        | _ => omega
+    · cases h : wasm_checked_wasm_utf8_valid_p_typed buf p endv
+      · rfl
+      · have hv := (hiff.1 h).2.2.2
+        cases hv with
+        | b4 _ _ _ _ _ _ hc1a _ _ _ _ _ _ => simp only [hf0, ↓reduceIte] at hc1a; omega
+        | _ => omega
+    · cases h : wasm_checked_wasm_utf8_valid_p_typed buf p endv
+      · rfl
+      · have hv := (hiff.1 h).2.2.2
+        cases hv with
+        | b4 _ _ _ _ _ _ _ hc1b _ _ _ _ _ => simp only [hf4, ↓reduceIte] at hc1b; omega
+        | _ => omega
+  · unfold wasm_checked_wasm_custom_name_valid_p_typed
+    by_cases hoob : ((((decide (p < 0)) || (decide (endv < 0))) || (decide (p > endv))) || (decide (endv > aU8VecLenTyped buf))) = true
+    · simp only [hoob, ↓reduceDIte, Bool.false_eq_true, false_iff]
+      intro h; simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
+    · have harg : 0 ≤ p ∧ 0 ≤ endv ∧ p ≤ endv ∧ endv ≤ aU8VecLenTyped buf := by
+        simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
+      simp only [hoob, Bool.false_eq_true, ↓reduceDIte]
+      cases hleb : wasm_checked_read_u32_leb_typed buf p endv with
+      | wasm_checked_wasmlebres nlen0 q0 =>
+        simp only [Int.add_zero]
+        constructor
+        · intro ht
+          have h4 : q0 > p ∧ q0 ≤ endv ∧ nlen0 ≥ 0 ∧ nlen0 ≤ endv - q0 ∧
+              wasm_checked_wasm_utf8_valid_p_typed buf q0 (q0 + nlen0) = true := by
+            repeat (split at ht; all_goals try cases ht)
+            exact ⟨by assumption, by assumption, by assumption, by assumption, ht⟩
+          have hu := (hiff_all buf q0 (q0 + nlen0)).1 h4.2.2.2.2
+          exact ⟨harg.1, harg.2.1, harg.2.2.1, harg.2.2.2, nlen0, q0, rfl, by omega, by omega, by omega, by omega, hu.2.2.2⟩
+        · intro ⟨_, _, _, _, nlen, qn, heq, h1, h2, h3, h4, hu⟩
+          cases heq
+          simp only [show q0 > p by omega, show q0 ≤ endv by omega, show nlen0 ≥ 0 by omega,
+                     show nlen0 ≤ endv - q0 by omega, ↓reduceDIte]
+          exact (hiff_all buf q0 (q0 + nlen0)).2 ⟨by omega, by omega, by omega, hu⟩
+
+/-- Non-circular Wasm32 section stream validity unfolding LEB128 length and custom-section UTF-8 name framing directly. -/
 inductive ValidWasmSecs (buf : List Int) (endv : Int) (mvp : Bool) : Int → Int → Prop where
   | done (pos prev : Int) : pos = endv → ValidWasmSecs buf endv mvp pos prev
   | step (pos prev id rk sz q nxt : Int) :
@@ -679,7 +932,7 @@ inductive ValidWasmSecs (buf : List Int) (endv : Int) (mvp : Bool) : Int → Int
       pos + 1 < q → q ≤ endv → 0 ≤ sz → q + sz = nxt → nxt ≤ endv →
       (id = 0 → ∃ nlen qn,
         wasm_checked_read_u32_leb_typed buf q nxt = WasmCheckedWasmlebres.wasm_checked_wasmlebres nlen qn ∧
-        q < qn ∧ qn ≤ nxt ∧ 0 ≤ nlen ∧ qn + nlen ≤ nxt) →
+        q < qn ∧ qn ≤ nxt ∧ 0 ≤ nlen ∧ qn + nlen ≤ nxt ∧ ValidUtf8Span buf (qn + nlen) qn) →
       ValidWasmSecs buf endv mvp nxt (if rk > 0 then rk else prev) →
       ValidWasmSecs buf endv mvp pos prev
 
@@ -688,22 +941,62 @@ private theorem custom_name_valid_iff (buf : List Int) (p endv : Int) :
       0 ≤ p ∧ 0 ≤ endv ∧ p ≤ endv ∧ endv ≤ aU8VecLenTyped buf ∧
       ∃ nlen qn,
         wasm_checked_read_u32_leb_typed buf p endv = WasmCheckedWasmlebres.wasm_checked_wasmlebres nlen qn ∧
-        p < qn ∧ qn ≤ endv ∧ 0 ≤ nlen ∧ qn + nlen ≤ endv := by
-  unfold wasm_checked_wasm_custom_name_valid_p_typed
-  by_cases hoob : ((((decide (p < 0)) || (decide (endv < 0))) || (decide (p > endv))) || (decide (endv > aU8VecLenTyped buf))) = true
-  · simp only [hoob, ↓reduceDIte, Bool.false_eq_true, false_iff]
-    intro h; simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
-  · have harg : 0 ≤ p ∧ 0 ≤ endv ∧ p ≤ endv ∧ endv ≤ aU8VecLenTyped buf := by
-      simp only [Bool.or_eq_true, decide_eq_true_eq] at hoob; omega
-    simp only [hoob, Bool.false_eq_true, ↓reduceDIte]
-    cases hleb : wasm_checked_read_u32_leb_typed buf p endv with
-    | wasm_checked_wasmlebres nlen0 q0 =>
-      simp only [Int.add_zero, Bool.and_eq_true, decide_eq_true_eq]
-      constructor
-      · intro ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
-        exact ⟨harg.1, harg.2.1, harg.2.2.1, harg.2.2.2, nlen0, q0, rfl, by omega, by omega, by omega, by omega⟩
-      · intro ⟨_, _, _, _, nlen, qn, heq, h1, h2, h3, h4⟩
-        cases heq; omega
+        p < qn ∧ qn ≤ endv ∧ 0 ≤ nlen ∧ qn + nlen ≤ endv ∧ ValidUtf8Span buf (qn + nlen) qn :=
+  (wasm_utf8_valid_sound buf p endv).2.2
+
+private theorem valid_utf8_span_shift_congr (b1 b2 : List Int) (p1 p2 len : Int)
+    (hp1 : 0 ≤ p1) (he1 : p1 + len ≤ aU8VecLenTyped b1)
+    (hp2 : 0 ≤ p2) (he2 : p2 + len ≤ aU8VecLenTyped b2) (hlen : 0 ≤ len)
+    (hagg : ∀ d, 0 ≤ d → d < len → aU8VecRefTyped b1 (p1 + d) = aU8VecRefTyped b2 (p2 + d)) :
+    ∀ k : Nat, ∀ i1 : Int, p1 ≤ i1 → i1 ≤ p1 + len → ((p1 + len) - i1).toNat ≤ k →
+      ValidUtf8Span b1 (p1 + len) i1 → ValidUtf8Span b2 (p2 + len) (p2 + (i1 - p1)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i1 _ _ hk _
+    exact ValidUtf8Span.done _ (by omega)
+  | succ k ih =>
+    intro i1 hlo hhi hk hv
+    have hb : ∀ j : Int, i1 ≤ j → j < p1 + len → aU8VecRefTyped b1 j = aU8VecRefTyped b2 (p2 + (j - p1)) := by
+      intro j hj1 hj2
+      have h := hagg (j - p1) (by omega) (by omega)
+      simp only [show p1 + (j - p1) = j by omega] at h; exact h
+    cases hv with
+    | done _ he => exact ValidUtf8Span.done _ (by omega)
+    | b1 _ _ hlt _ h128 hnext =>
+      have h0 := hb i1 (by omega) hlt
+      exact ValidUtf8Span.b1 (p2 + (i1 - p1)) (by omega) (by omega) he2 (by rw [← h0]; exact h128)
+        (by rw [show p2 + (i1 - p1) + 1 = p2 + (i1 + 1 - p1) by omega]; exact ih (i1 + 1) (by omega) (by omega) (by omega) hnext)
+    | b2 _ _ hle _ h194 h224 hc1a hc1b hnext =>
+      have h0 := hb i1 (by omega) (by omega)
+      have h1 := hb (i1 + 1) (by omega) (by omega)
+      rw [show p2 + (i1 + 1 - p1) = p2 + (i1 - p1) + 1 by omega] at h1
+      exact ValidUtf8Span.b2 (p2 + (i1 - p1)) (by omega) (by omega) he2 (by rw [← h0]; exact h194) (by rw [← h0]; exact h224)
+        (by rw [← h1]; exact hc1a) (by rw [← h1]; exact hc1b)
+        (by rw [show p2 + (i1 - p1) + 2 = p2 + (i1 + 2 - p1) by omega]; exact ih (i1 + 2) (by omega) (by omega) (by omega) hnext)
+    | b3 _ _ hle _ h224 h240 hc1a hc1b hc2a hc2b hnext =>
+      have h0 := hb i1 (by omega) (by omega)
+      have h1 := hb (i1 + 1) (by omega) (by omega)
+      have h2 := hb (i1 + 2) (by omega) (by omega)
+      rw [show p2 + (i1 + 1 - p1) = p2 + (i1 - p1) + 1 by omega] at h1
+      rw [show p2 + (i1 + 2 - p1) = p2 + (i1 - p1) + 2 by omega] at h2
+      exact ValidUtf8Span.b3 (p2 + (i1 - p1)) (by omega) (by omega) he2 (by rw [← h0]; exact h224) (by rw [← h0]; exact h240)
+        (by rw [← h0, ← h1]; exact hc1a) (by rw [← h0, ← h1]; exact hc1b)
+        (by rw [← h2]; exact hc2a) (by rw [← h2]; exact hc2b)
+        (by rw [show p2 + (i1 - p1) + 3 = p2 + (i1 + 3 - p1) by omega]; exact ih (i1 + 3) (by omega) (by omega) (by omega) hnext)
+    | b4 _ _ hle _ h240 h245 hc1a hc1b hc2a hc2b hc3a hc3b hnext =>
+      have h0 := hb i1 (by omega) (by omega)
+      have h1 := hb (i1 + 1) (by omega) (by omega)
+      have h2 := hb (i1 + 2) (by omega) (by omega)
+      have h3 := hb (i1 + 3) (by omega) (by omega)
+      rw [show p2 + (i1 + 1 - p1) = p2 + (i1 - p1) + 1 by omega] at h1
+      rw [show p2 + (i1 + 2 - p1) = p2 + (i1 - p1) + 2 by omega] at h2
+      rw [show p2 + (i1 + 3 - p1) = p2 + (i1 - p1) + 3 by omega] at h3
+      exact ValidUtf8Span.b4 (p2 + (i1 - p1)) (by omega) (by omega) he2 (by rw [← h0]; exact h240) (by rw [← h0]; exact h245)
+        (by rw [← h0, ← h1]; exact hc1a) (by rw [← h0, ← h1]; exact hc1b)
+        (by rw [← h2]; exact hc2a) (by rw [← h2]; exact hc2b)
+        (by rw [← h3]; exact hc3a) (by rw [← h3]; exact hc3b)
+        (by rw [show p2 + (i1 - p1) + 4 = p2 + (i1 + 4 - p1) by omega]; exact ih (i1 + 4) (by omega) (by omega) (by omega) hnext)
 
 private theorem sec_next_pos_unfold (buf : List Int) (id pos endv nxt : Int)
     (hp0 : 0 ≤ pos) (hnxt0 : pos < nxt) (hnxte : nxt ≤ endv)
@@ -713,7 +1006,7 @@ private theorem sec_next_pos_unfold (buf : List Int) (id pos endv nxt : Int)
       pos + 1 < q ∧ q ≤ endv ∧ 0 ≤ sz ∧ q + sz = nxt ∧
       (id = 0 → ∃ nlen qn,
         wasm_checked_read_u32_leb_typed buf q nxt = WasmCheckedWasmlebres.wasm_checked_wasmlebres nlen qn ∧
-        q < qn ∧ qn ≤ nxt ∧ 0 ≤ nlen ∧ qn + nlen ≤ nxt) := by
+        q < qn ∧ qn ≤ nxt ∧ 0 ≤ nlen ∧ qn + nlen ≤ nxt ∧ ValidUtf8Span buf (qn + nlen) qn) := by
   unfold wasm_checked_wasm_sec_next_pos_typed at heq
   cases hleb : wasm_checked_read_u32_leb_typed buf (pos + 1) endv with
   | wasm_checked_wasmlebres sz0 q0 =>
@@ -993,10 +1286,28 @@ private theorem custom_name_valid_shift_congr (b1 b2 : List Int) (p1 p2 plen : I
       dsimp only at hr; rw [hleb] at hr; dsimp only at hr
       simp only [show ¬ (q2 < 0) by omega, ↓reduceIte] at hr; exact hr
     constructor
-    · intro ⟨_, _, _, _, nlen, q1, hleb, h1, h2, h3, h4⟩
-      exact ⟨hp2, by omega, by omega, he2, nlen, p2 + (q1 - p1), hshift nlen q1 hleb h1 h2, by omega, by omega, h3, by omega⟩
-    · intro ⟨_, _, _, _, nlen, q2, hleb, h1, h2, h3, h4⟩
-      exact ⟨hp1, by omega, by omega, he1, nlen, p1 + (q2 - p2), hshift_rev nlen q2 hleb h1 h2, by omega, by omega, h3, by omega⟩
+    · intro ⟨_, _, _, _, nlen, q1, hleb, h1, h2, h3, h4, hu⟩
+      have hu2 : ValidUtf8Span b2 (p2 + (q1 - p1) + nlen) (p2 + (q1 - p1)) := by
+        have hsh := valid_utf8_span_shift_congr b1 b2 q1 (p2 + (q1 - p1)) nlen
+          (by omega) (by omega) (by omega) (by omega) h3
+          (fun d hd0 hd1 => by
+            have := hagg ((q1 - p1) + d) (by omega) (by omega)
+            simp only [show p1 + (q1 - p1 + d) = q1 + d by omega,
+                       show p2 + (q1 - p1 + d) = p2 + (q1 - p1) + d by omega] at this; exact this)
+          nlen.toNat q1 (by omega) (by omega) (by omega) hu
+        simpa [Int.sub_self, Int.add_zero] using hsh
+      exact ⟨hp2, by omega, by omega, he2, nlen, p2 + (q1 - p1), hshift nlen q1 hleb h1 h2, by omega, by omega, h3, by omega, hu2⟩
+    · intro ⟨_, _, _, _, nlen, q2, hleb, h1, h2, h3, h4, hu⟩
+      have hu1 : ValidUtf8Span b1 (p1 + (q2 - p2) + nlen) (p1 + (q2 - p2)) := by
+        have hsh := valid_utf8_span_shift_congr b2 b1 q2 (p1 + (q2 - p2)) nlen
+          (by omega) (by omega) (by omega) (by omega) h3
+          (fun d hd0 hd1 => by
+            have := (hagg ((q2 - p2) + d) (by omega) (by omega)).symm
+            simp only [show p1 + (q2 - p2 + d) = p1 + (q2 - p2) + d by omega,
+                       show p2 + (q2 - p2 + d) = q2 + d by omega] at this; exact this)
+          nlen.toNat q2 (by omega) (by omega) (by omega) hu
+        simpa [Int.sub_self, Int.add_zero] using hsh
+      exact ⟨hp1, by omega, by omega, he1, nlen, p1 + (q2 - p2), hshift_rev nlen q2 hleb h1 h2, by omega, by omega, h3, by omega, hu1⟩
   cases h1 : wasm_checked_wasm_custom_name_valid_p_typed b1 p1 (p1 + plen) <;>
     cases h2 : wasm_checked_wasm_custom_name_valid_p_typed b2 p2 (p2 + plen) <;> simp_all
 
@@ -1796,6 +2107,26 @@ private theorem h2_oob_false (buf : List Int) (p e : Int) (h0 : 0 ≤ p) (h1 : p
     ((((decide (p < 0)) || (decide (e < 0))) || (decide (e > aU8VecLenTyped buf))) || (decide (e - p < 9))) = false := by
   simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
 
+private theorem read_be16_eq (buf : List Int) (pos : Int)
+    (hp0 : 0 ≤ pos) (h2 : pos + 2 ≤ aU8VecLenTyped buf) :
+    hpack_checked_read_be16_typed buf pos =
+      aU8VecRefTyped buf pos * 256 + aU8VecRefTyped buf (pos + 1) := by
+  unfold hpack_checked_read_be16_typed
+  simp only [show ((decide (pos ≥ 0)) && (decide (2 ≤ aU8VecLenTyped buf - pos))) = true by
+               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+  rw [hpack_get_eq buf pos (by omega) (by omega), hpack_get_eq buf (pos + 1) (by omega) (by omega)]
+
+private theorem read_be32_eq (buf : List Int) (pos : Int)
+    (hp0 : 0 ≤ pos) (h4 : pos + 4 ≤ aU8VecLenTyped buf) :
+    hpack_checked_read_be32_typed buf pos =
+      aU8VecRefTyped buf pos * 16777216 + aU8VecRefTyped buf (pos + 1) * 65536 +
+        aU8VecRefTyped buf (pos + 2) * 256 + aU8VecRefTyped buf (pos + 3) := by
+  unfold hpack_checked_read_be32_typed; dsimp only
+  simp only [show ((decide (pos ≥ 0)) && (decide (4 ≤ aU8VecLenTyped buf - pos))) = true by
+               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+  rw [hpack_get_eq buf pos (by omega) (by omega), hpack_get_eq buf (pos + 1) (by omega) (by omega),
+      hpack_get_eq buf (pos + 2) (by omega) (by omega), hpack_get_eq buf (pos + 3) (by omega) (by omega)]
+
 private theorem read_be31_eq (buf : List Int) (pos : Int)
     (hp0 : 0 ≤ pos) (h4 : pos + 4 ≤ aU8VecLenTyped buf) :
     hpack_checked_read_be31_typed buf pos =
@@ -2003,6 +2334,194 @@ theorem h2_pad_bounds_safe (buf : List Int) (pos plen flags hdr_extra : Int) :
     · simp only [hpad, ↓reduceIte] at hshort
       simp only [show decide ((flags / 8) % 2 = 1) = false by simp [hpad], Bool.false_eq_true, hshort, ↓reduceDIte]
 
+theorem h2_settings_valid_sound (buf : List Int) (pos plen : Int) :
+    (∀ id v,
+      (id = 2 → hpack_checked_h2_setting_val_err_typed 2 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id = 4 → hpack_checked_h2_setting_val_err_typed 4 v = if 0 ≤ v ∧ v ≤ 2147483647 then 0 else 3) ∧
+      (id = 5 → hpack_checked_h2_setting_val_err_typed 5 v = if 16384 ≤ v ∧ v ≤ 16777215 then 0 else 1) ∧
+      (id = 8 → hpack_checked_h2_setting_val_err_typed 8 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id = 9 → hpack_checked_h2_setting_val_err_typed 9 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id ≠ 2 ∧ id ≠ 4 ∧ id ≠ 5 ∧ id ≠ 8 ∧ id ≠ 9 → hpack_checked_h2_setting_val_err_typed id v = 0)) ∧
+    (∀ (h : 0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧ plen % 6 = 0),
+      let serr := hpack_checked_h2_validate_settings_loop_typed buf pos (pos + plen) ⟨h.1, by omega⟩
+      let entryErr := fun (j : Int) =>
+        hpack_checked_h2_setting_val_err_typed
+          (aU8VecRefTyped buf (pos + 6 * j) * 256 + aU8VecRefTyped buf (pos + 6 * j + 1))
+          (aU8VecRefTyped buf (pos + 6 * j + 2) * 16777216 + aU8VecRefTyped buf (pos + 6 * j + 3) * 65536 +
+            aU8VecRefTyped buf (pos + 6 * j + 4) * 256 + aU8VecRefTyped buf (pos + 6 * j + 5))
+      (serr = 0 ∨ serr = 1 ∨ serr = 3) ∧
+      (serr = 0 ↔ ∀ j : Int, 0 ≤ j → 6 * j + 6 ≤ plen → entryErr j = 0) ∧
+      (∀ j : Int, 0 ≤ j → 6 * j + 6 ≤ plen →
+        (∀ i : Int, 0 ≤ i → i < j → entryErr i = 0) →
+        entryErr j ≠ 0 →
+        serr = entryErr j)) := by
+  have h2_setting_val_err_spec : ∀ id v,
+      (hpack_checked_h2_setting_val_err_typed id v = 0 ∨
+       hpack_checked_h2_setting_val_err_typed id v = 1 ∨
+       hpack_checked_h2_setting_val_err_typed id v = 3) ∧
+      (id = 2 → hpack_checked_h2_setting_val_err_typed 2 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id = 4 → hpack_checked_h2_setting_val_err_typed 4 v = if 0 ≤ v ∧ v ≤ 2147483647 then 0 else 3) ∧
+      (id = 5 → hpack_checked_h2_setting_val_err_typed 5 v = if 16384 ≤ v ∧ v ≤ 16777215 then 0 else 1) ∧
+      (id = 8 → hpack_checked_h2_setting_val_err_typed 8 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id = 9 → hpack_checked_h2_setting_val_err_typed 9 v = if 0 ≤ v ∧ v ≤ 1 then 0 else 1) ∧
+      (id ≠ 2 ∧ id ≠ 4 ∧ id ≠ 5 ∧ id ≠ 8 ∧ id ≠ 9 → hpack_checked_h2_setting_val_err_typed id v = 0) := by
+    intro id v; refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · unfold hpack_checked_h2_setting_val_err_typed; repeat (first | split | omega)
+    · intro _; unfold hpack_checked_h2_setting_val_err_typed
+      by_cases h : 0 ≤ v ∧ v ≤ 1
+      · simp only [h, and_self, ↓reduceIte, decide_true, Bool.true_and,
+                   show ((decide (v < 0)) || (decide (v > 1))) = false by
+                     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+                   show decide ((2 : Int) = 4) = false by decide,
+                   show decide ((2 : Int) = 5) = false by decide,
+                   show decide ((2 : Int) = 8) = false by decide,
+                   show decide ((2 : Int) = 9) = false by decide,
+                   Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [h, ↓reduceIte, decide_true, Bool.true_and,
+                   show ((decide (v < 0)) || (decide (v > 1))) = true by
+                     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    · intro _; unfold hpack_checked_h2_setting_val_err_typed
+      by_cases h : 0 ≤ v ∧ v ≤ 2147483647
+      · simp only [h, and_self, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((4 : Int) = 2) = false by decide,
+                   show ((decide (v < 0)) || (decide (v > 2147483647))) = false by
+                     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+                   show decide ((4 : Int) = 5) = false by decide,
+                   show decide ((4 : Int) = 8) = false by decide,
+                   show decide ((4 : Int) = 9) = false by decide,
+                   Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [h, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((4 : Int) = 2) = false by decide, Bool.false_and, Bool.false_eq_true,
+                   show ((decide (v < 0)) || (decide (v > 2147483647))) = true by
+                     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    · intro _; unfold hpack_checked_h2_setting_val_err_typed
+      by_cases h : 16384 ≤ v ∧ v ≤ 16777215
+      · simp only [h, and_self, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((5 : Int) = 2) = false by decide,
+                   show decide ((5 : Int) = 4) = false by decide,
+                   show ((decide (v < 16384)) || (decide (v > 16777215))) = false by
+                     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+                   show decide ((5 : Int) = 8) = false by decide,
+                   show decide ((5 : Int) = 9) = false by decide,
+                   Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [h, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((5 : Int) = 2) = false by decide,
+                   show decide ((5 : Int) = 4) = false by decide, Bool.false_and, Bool.false_eq_true,
+                   show ((decide (v < 16384)) || (decide (v > 16777215))) = true by
+                     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    · intro _; unfold hpack_checked_h2_setting_val_err_typed
+      by_cases h : 0 ≤ v ∧ v ≤ 1
+      · simp only [h, and_self, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((8 : Int) = 2) = false by decide,
+                   show decide ((8 : Int) = 4) = false by decide,
+                   show decide ((8 : Int) = 5) = false by decide,
+                   show ((decide (v < 0)) || (decide (v > 1))) = false by
+                     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+                   show decide ((8 : Int) = 9) = false by decide,
+                   Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [h, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((8 : Int) = 2) = false by decide,
+                   show decide ((8 : Int) = 4) = false by decide,
+                   show decide ((8 : Int) = 5) = false by decide, Bool.false_and, Bool.false_eq_true,
+                   show ((decide (v < 0)) || (decide (v > 1))) = true by
+                     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    · intro _; unfold hpack_checked_h2_setting_val_err_typed
+      by_cases h : 0 ≤ v ∧ v ≤ 1
+      · simp only [h, and_self, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((9 : Int) = 2) = false by decide,
+                   show decide ((9 : Int) = 4) = false by decide,
+                   show decide ((9 : Int) = 5) = false by decide,
+                   show decide ((9 : Int) = 8) = false by decide,
+                   show ((decide (v < 0)) || (decide (v > 1))) = false by
+                     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
+                   Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [h, ↓reduceIte, decide_true, Bool.true_and,
+                   show decide ((9 : Int) = 2) = false by decide,
+                   show decide ((9 : Int) = 4) = false by decide,
+                   show decide ((9 : Int) = 5) = false by decide,
+                   show decide ((9 : Int) = 8) = false by decide, Bool.false_and, Bool.false_eq_true,
+                   show ((decide (v < 0)) || (decide (v > 1))) = true by
+                     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega, ↓reduceDIte]
+    · intro ⟨h2, h4, h5, h8, h9⟩; unfold hpack_checked_h2_setting_val_err_typed
+      simp only [show decide (id = 2) = false by simp [h2], show decide (id = 4) = false by simp [h4],
+                 show decide (id = 5) = false by simp [h5], show decide (id = 8) = false by simp [h8],
+                 show decide (id = 9) = false by simp [h9], Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+  have h2_validate_settings_loop_spec_aux : ∀ (k : Nat) (buf : List Int) (p endv : Int) (_hr : p ≥ 0 ∧ p ≤ endv),
+      endv - p = 6 * (k : Int) → endv ≤ aU8VecLenTyped buf →
+      let serr := hpack_checked_h2_validate_settings_loop_typed buf p endv _hr
+      let entryErr := fun (j : Int) =>
+        hpack_checked_h2_setting_val_err_typed
+          (aU8VecRefTyped buf (p + 6 * j) * 256 + aU8VecRefTyped buf (p + 6 * j + 1))
+          (aU8VecRefTyped buf (p + 6 * j + 2) * 16777216 + aU8VecRefTyped buf (p + 6 * j + 3) * 65536 +
+            aU8VecRefTyped buf (p + 6 * j + 4) * 256 + aU8VecRefTyped buf (p + 6 * j + 5))
+      (serr = 0 ∨ serr = 1 ∨ serr = 3) ∧
+      (serr = 0 ↔ ∀ j : Int, 0 ≤ j → j < (k : Int) → entryErr j = 0) ∧
+      (∀ j : Int, 0 ≤ j → j < (k : Int) →
+        (∀ i : Int, 0 ≤ i → i < j → entryErr i = 0) →
+        entryErr j ≠ 0 →
+        serr = entryErr j) := by
+    intro k; induction k with
+    | zero =>
+      intro buf p endv hr hspan _
+      dsimp only; rw [hpack_checked_h2_validate_settings_loop_typed]
+      simp only [show p ≥ endv by omega, ↓reduceDIte]
+      exact ⟨Or.inl trivial, ⟨fun _ j hj0 hj1 => by omega, fun _ => trivial⟩, fun j hj0 hj1 => by omega⟩
+    | succ k ih =>
+      intro buf p endv hr hspan hend
+      dsimp only; rw [hpack_checked_h2_validate_settings_loop_typed]
+      simp only [show ¬ (p ≥ endv) by omega, show ¬ (6 > endv - p) by omega, ↓reduceDIte]
+      rw [read_be16_eq buf p hr.1 (by omega), read_be32_eq buf (p + 2) (by omega) (by omega)]
+      simp only [show p + 2 + 1 = p + 3 by omega, show p + 2 + 2 = p + 4 by omega, show p + 2 + 3 = p + 5 by omega]
+      let e0 := hpack_checked_h2_setting_val_err_typed
+        (aU8VecRefTyped buf p * 256 + aU8VecRefTyped buf (p + 1))
+        (aU8VecRefTyped buf (p + 2) * 16777216 + aU8VecRefTyped buf (p + 3) * 65536 +
+          aU8VecRefTyped buf (p + 4) * 256 + aU8VecRefTyped buf (p + 5))
+      have he0_rng := (h2_setting_val_err_spec
+        (aU8VecRefTyped buf p * 256 + aU8VecRefTyped buf (p + 1))
+        (aU8VecRefTyped buf (p + 2) * 16777216 + aU8VecRefTyped buf (p + 3) * 65536 +
+          aU8VecRefTyped buf (p + 4) * 256 + aU8VecRefTyped buf (p + 5))).1
+      by_cases hgt : e0 > 0
+      · simp only [e0, hgt, ↓reduceDIte]
+        refine ⟨he0_rng, ⟨fun h0 => by omega, fun hall => ?_⟩, fun j hj0 hj1 hprev hne => ?_⟩
+        · have h0 := hall 0 (by omega) (by omega)
+          simp only [Int.mul_zero, Int.add_zero] at h0
+          dsimp only [e0] at hgt; omega
+        · by_cases hj : j = 0
+          · subst hj; simp only [Int.mul_zero, Int.add_zero]
+          · have h0 := hprev 0 (by omega) (by omega)
+            simp only [Int.mul_zero, Int.add_zero] at h0
+            dsimp only [e0] at hgt; omega
+      · simp only [e0, hgt, ↓reduceDIte]
+        have he0_zero : e0 = 0 := by rcases he0_rng with h | h | h <;> omega
+        have hrec := ih buf (p + 6) endv (by omega) (by omega) hend
+        dsimp only at hrec
+        refine ⟨hrec.1, ⟨fun hok j hj0 hj1 => ?_, fun hall => ?_⟩, fun j hj0 hj1 hprev hne => ?_⟩
+        · by_cases hj : j = 0
+          · subst hj; simp only [Int.mul_zero, Int.add_zero]; exact he0_zero
+          · have hrj := hrec.2.1.1 hok (j - 1) (by omega) (by omega)
+            simp only [show p + 6 + 6 * (j - 1) = p + 6 * j by omega] at hrj
+            exact hrj
+        · apply hrec.2.1.2; intro j hj0 hj1
+          have h := hall (j + 1) (by omega) (by omega)
+          simp only [show p + 6 * (j + 1) = p + 6 + 6 * j by omega] at h
+          exact h
+        · by_cases hj : j = 0
+          · subst hj; simp only [Int.mul_zero, Int.add_zero] at hne; exact absurd he0_zero hne
+          · have hrj := hrec.2.2 (j - 1) (by omega) (by omega)
+              (fun i hi0 hi1 => by
+                have hi := hprev (i + 1) (by omega) (by omega)
+                simp only [show p + 6 * (i + 1) = p + 6 + 6 * i by omega] at hi
+                exact hi)
+              (by simp only [show p + 6 + 6 * (j - 1) = p + 6 * j by omega]; exact hne)
+            simp only [show p + 6 + 6 * (j - 1) = p + 6 * j by omega] at hrj
+            exact hrj
+  refine ⟨fun id v => (h2_setting_val_err_spec id v).2, fun h => ?_⟩
+  have haux := h2_validate_settings_loop_spec_aux (plen / 6).toNat buf pos (pos + plen) ⟨h.1, by omega⟩ (by omega) h.2.2.1
+  dsimp only at haux ⊢
+  refine ⟨haux.1,
+          ⟨fun h0 j hj0 hj1 => haux.2.1.1 h0 j hj0 (by omega), fun hall => haux.2.1.2 (fun j hj0 hj1 => hall j hj0 (by omega))⟩,
+          fun j hj0 hj1 hprev hne => haux.2.2 j hj0 (by omega) hprev hne⟩
+
 theorem h2_validate_frame_payload_sound (buf : List Int) (pos plen ftype flags stream_id : Int) :
     (∀ start slen,
       hpack_checked_h2_validate_frame_payload_typed buf pos plen ftype flags stream_id =
@@ -2010,8 +2529,8 @@ theorem h2_validate_frame_payload_sound (buf : List Int) (pos plen ftype flags s
       0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧ 0 ≤ ftype ∧ ftype ≤ 255 ∧
       0 ≤ flags ∧ flags ≤ 255 ∧ 0 ≤ stream_id ∧ stream_id ≤ 2147483647 ∧
       pos ≤ start ∧ 0 ≤ slen ∧ start + slen ≤ pos + plen) ∧
-    (0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧
-     0 ≤ flags ∧ flags ≤ 255 ∧ 0 ≤ stream_id ∧ stream_id ≤ 2147483647 →
+    (∀ (hvalid : 0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧
+        0 ≤ flags ∧ flags ≤ 255 ∧ 0 ≤ stream_id ∧ stream_id ≤ 2147483647),
       (((ftype = 0 ∨ ftype = 1 ∨ ftype = 2 ∨ ftype = 3 ∨ ftype = 5 ∨ ftype = 9) ∧ stream_id = 0) →
         hpack_checked_h2_validate_frame_payload_typed buf pos plen ftype flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1) ∧
       (((ftype = 4 ∨ ftype = 6 ∨ ftype = 7) ∧ stream_id ≠ 0) →
@@ -2021,14 +2540,33 @@ theorem h2_validate_frame_payload_sound (buf : List Int) (pos plen ftype flags s
       (ftype = 1 ∧ stream_id ≠ 0 →
         hpack_checked_h2_validate_frame_payload_typed buf pos plen 1 flags stream_id =
           hpack_checked_h2_unpad_span_typed buf pos plen flags (if (flags / 32) % 2 = 1 then 5 else 0)) ∧
+      (ftype = 2 ∧ stream_id ≠ 0 →
+        (plen ≠ 5 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 2 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6) ∧
+        (plen = 5 →
+          let dep := (aU8VecRefTyped buf pos % 128) * 16777216 + aU8VecRefTyped buf (pos + 1) * 65536 +
+            aU8VecRefTyped buf (pos + 2) * 256 + aU8VecRefTyped buf (pos + 3)
+          (dep = stream_id → hpack_checked_h2_validate_frame_payload_typed buf pos plen 2 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1) ∧
+          (dep ≠ stream_id → hpack_checked_h2_validate_frame_payload_typed buf pos plen 2 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres pos 5 0))) ∧
+      (ftype = 4 ∧ stream_id = 0 →
+        (flags % 2 = 1 →
+          (plen = 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 4 flags 0 = HpackCheckedH2spanres.hpack_checked_h2spanres pos 0 0) ∧
+          (plen ≠ 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 4 flags 0 = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6)) ∧
+        (flags % 2 ≠ 1 →
+          (plen % 6 ≠ 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 4 flags 0 = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6) ∧
+          (plen % 6 = 0 →
+            let serr := hpack_checked_h2_validate_settings_loop_typed buf pos (pos + plen) ⟨hvalid.1, by omega⟩
+            (serr = 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 4 flags 0 = HpackCheckedH2spanres.hpack_checked_h2spanres pos plen 0) ∧
+            (serr > 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 4 flags 0 = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 serr)))) ∧
       (ftype = 5 ∧ stream_id ≠ 0 →
         let p_off := if (flags / 8) % 2 = 1 then pos + 1 else pos
         let prom := (aU8VecRefTyped buf p_off % 128) * 16777216 + aU8VecRefTyped buf (p_off + 1) * 65536 +
           aU8VecRefTyped buf (p_off + 2) * 256 + aU8VecRefTyped buf (p_off + 3)
-        (∀ s l, hpack_checked_h2_validate_frame_payload_typed buf pos plen 5 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres s l 0 →
-          hpack_checked_h2_unpad_span_typed buf pos plen flags 4 = HpackCheckedH2spanres.hpack_checked_h2spanres s l 0 ∧ prom ≠ 0) ∧
-        (∀ s l, hpack_checked_h2_unpad_span_typed buf pos plen flags 4 = HpackCheckedH2spanres.hpack_checked_h2spanres s l 0 →
-          prom = 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 5 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1)) ∧
+        hpack_checked_h2_validate_frame_payload_typed buf pos plen 5 flags stream_id =
+          match hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
+          | .hpack_checked_h2spanres s l e =>
+            if e ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres s l e
+            else if prom = 0 ∨ prom % 2 = 1 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+            else HpackCheckedH2spanres.hpack_checked_h2spanres s l 0) ∧
       (ftype = 8 →
         (plen ≠ 4 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 8 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6) ∧
         (plen = 4 →
@@ -2036,158 +2574,296 @@ theorem h2_validate_frame_payload_sound (buf : List Int) (pos plen ftype flags s
             aU8VecRefTyped buf (pos + 2) * 256 + aU8VecRefTyped buf (pos + 3)
           (inc = 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 8 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1) ∧
           (inc ≠ 0 → hpack_checked_h2_validate_frame_payload_typed buf pos plen 8 flags stream_id = HpackCheckedH2spanres.hpack_checked_h2spanres pos 4 0)))) := by
-  have houter_false : ∀ (ft : Int), 0 ≤ pos → 0 ≤ plen → pos + plen ≤ aU8VecLenTyped buf → 0 ≤ ft → ft ≤ 255 →
-      0 ≤ flags → flags ≤ 255 → 0 ≤ stream_id → stream_id ≤ 2147483647 →
-      ((((((((((decide (pos < 0)) || (decide (plen < 0))) || (decide (pos > aU8VecLenTyped buf))) ||
-              (decide (plen > aU8VecLenTyped buf - pos))) || (decide (ft < 0))) || (decide (ft > 255))) ||
-            (decide (flags < 0))) || (decide (flags > 255))) || (decide (stream_id < 0))) ||
-          (decide (stream_id > 2147483647))) = false := by
-    intro ft _ _ _ _ _ _ _ _ _; simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
-  refine ⟨fun start slen hok => ?_, fun ⟨hp0, hpl0, hfit, hfl0, hfl1, hsid0, hsid1⟩ => ?_⟩
-  · unfold hpack_checked_h2_validate_frame_payload_typed at hok; dsimp only at hok
-    by_cases hbad : ((((((((((decide (pos < 0)) || (decide (plen < 0))) || (decide (pos > aU8VecLenTyped buf))) ||
-                            (decide (plen > aU8VecLenTyped buf - pos))) || (decide (ftype < 0))) || (decide (ftype > 255))) ||
-                          (decide (flags < 0))) || (decide (flags > 255))) || (decide (stream_id < 0))) ||
-                        (decide (stream_id > 2147483647))) = true
-    · simp only [hbad, ↓reduceDIte] at hok; cases hok
-    · have hbadf := Bool.eq_false_iff.mpr hbad
-      simp only [hbadf, Bool.false_eq_true, ↓reduceDIte] at hok
-      have harg : 0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧ 0 ≤ ftype ∧ ftype ≤ 255 ∧
-          0 ≤ flags ∧ flags ≤ 255 ∧ 0 ≤ stream_id ∧ stream_id ≤ 2147483647 := by
-        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hbadf; omega
-      by_cases h0 : ftype = 0
-      · simp only [h0, ↓reduceDIte] at hok; split at hok; · cases hok
-        · have hu := (h2_pad_bounds_safe buf pos plen flags 0).1 start slen hok; omega
-      · simp only [h0, ↓reduceDIte] at hok
-        by_cases h1 : ftype = 1
-        · simp only [h1, ↓reduceDIte] at hok; split at hok; · cases hok
-          · have hu := (h2_pad_bounds_safe buf pos plen flags _).1 start slen hok; omega
-        · simp only [h1, ↓reduceDIte] at hok
-          by_cases h2 : ftype = 2
-          · simp only [h2, ↓reduceDIte] at hok; split at hok; · cases hok
-            · split at hok <;> (cases hok <;> omega)
-          · simp only [h2, ↓reduceDIte] at hok
-            by_cases h3 : ftype = 3
-            · simp only [h3, ↓reduceDIte] at hok; split at hok; · cases hok
-              · split at hok <;> (cases hok <;> omega)
-            · simp only [h3, ↓reduceDIte] at hok
-              by_cases h4 : ftype = 4
-              · simp only [h4, ↓reduceDIte] at hok; split at hok; · cases hok
-                · split at hok <;> (split at hok <;> (cases hok <;> omega))
-              · simp only [h4, ↓reduceDIte] at hok
-                by_cases h5 : ftype = 5
-                · simp only [h5, ↓reduceDIte] at hok; split at hok; · cases hok
-                  · cases hup : hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
-                    | hpack_checked_h2spanres s0 l0 e0 =>
-                      rw [hup] at hok; dsimp only at hok; simp only [Int.add_zero] at hok
-                      by_cases he0 : e0 = 0
-                      · subst he0
-                        simp only [decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte] at hok
-                        by_cases hpr : hpack_checked_read_be31_typed buf (if _h : (flags.fdiv 8).fmod 2 = 1 then pos + 1 else pos) = 0
-                        · simp only [hpr, ↓reduceDIte] at hok; cases hok
-                        · simp only [hpr, ↓reduceDIte] at hok; cases hok
-                          have hu := (h2_pad_bounds_safe buf pos plen flags 4).1 start slen hup; omega
-                      · simp only [show decide (e0 = 0) = false by simp [he0], Bool.not_false, ↓reduceDIte] at hok
-                        cases hok; exact absurd rfl he0
-                · simp only [h5, ↓reduceDIte] at hok
-                  by_cases h6 : ftype = 6
-                  · simp only [h6, ↓reduceDIte] at hok; split at hok; · cases hok
-                    · split at hok <;> (cases hok <;> omega)
-                  · simp only [h6, ↓reduceDIte] at hok
-                    by_cases h7 : ftype = 7
-                    · simp only [h7, ↓reduceDIte] at hok; split at hok; · cases hok
-                      · split at hok <;> (cases hok <;> omega)
-                    · simp only [h7, ↓reduceDIte] at hok
-                      by_cases h8 : ftype = 8
-                      · simp only [h8, ↓reduceDIte] at hok
-                        by_cases hp4 : plen = 4
-                        · simp only [hp4, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte] at hok
-                          split at hok; · cases hok
-                          · cases hok; omega
-                        · simp only [show decide (plen = 4) = false by simp [hp4], Bool.not_false, ↓reduceDIte] at hok; cases hok
-                      · simp only [h8, ↓reduceDIte] at hok
-                        by_cases h9 : ftype = 9
-                        · simp only [h9, ↓reduceDIte] at hok; split at hok; · cases hok
-                          · cases hok; omega
-                        · simp only [h9, ↓reduceDIte] at hok; cases hok; omega
-  · refine ⟨fun ⟨hft, hs0⟩ => ?_, fun ⟨hft, hsne⟩ => ?_, fun ⟨_, hsne⟩ => ?_, fun ⟨_, hsne⟩ => ?_, fun ⟨_, hsne⟩ => ?_, fun _ => ?_⟩
+  have h2_validate_frame_payload_unfold : ∀ (buf : List Int) (pos plen ftype flags stream_id : Int)
+      (hp0 : 0 ≤ pos) (hpl0 : 0 ≤ plen) (hfit : pos + plen ≤ aU8VecLenTyped buf)
+      (hft0 : 0 ≤ ftype) (hft1 : ftype ≤ 255) (hfl0 : 0 ≤ flags) (hfl1 : flags ≤ 255)
+      (hsid0 : 0 ≤ stream_id) (hsid1 : stream_id ≤ 2147483647),
+      hpack_checked_h2_validate_frame_payload_typed buf pos plen ftype flags stream_id =
+        if ftype = 0 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else hpack_checked_h2_unpad_span_typed buf pos plen flags 0
+        else if ftype = 1 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else hpack_checked_h2_unpad_span_typed buf pos plen flags (if (flags / 32) % 2 = 1 then 5 else 0)
+        else if ftype = 2 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else if plen ≠ 5 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+          else if hpack_checked_read_be31_typed buf pos = stream_id then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else HpackCheckedH2spanres.hpack_checked_h2spanres pos 5 0
+        else if ftype = 3 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else if plen = 4 then HpackCheckedH2spanres.hpack_checked_h2spanres pos 4 0
+          else HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+        else if ftype = 4 then
+          if stream_id ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else if flags % 2 = 1 then
+            if plen = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres pos 0 0
+            else HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+          else if plen % 6 ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+          else
+            let serr := hpack_checked_h2_validate_settings_loop_typed buf pos (pos + plen) ⟨hp0, by omega⟩
+            if serr > 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 serr
+            else HpackCheckedH2spanres.hpack_checked_h2spanres pos plen 0
+        else if ftype = 5 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else match hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
+            | .hpack_checked_h2spanres s0 l0 e0 =>
+              if e0 ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres s0 l0 e0
+              else
+                let prom := hpack_checked_read_be31_typed buf (if (flags / 8) % 2 = 1 then pos + 1 else pos)
+                if prom = 0 ∨ prom % 2 = 1 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+                else HpackCheckedH2spanres.hpack_checked_h2spanres s0 l0 0
+        else if ftype = 6 then
+          if stream_id ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else if plen = 8 then HpackCheckedH2spanres.hpack_checked_h2spanres pos 8 0
+          else HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+        else if ftype = 7 then
+          if stream_id ≠ 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else if plen < 8 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+          else HpackCheckedH2spanres.hpack_checked_h2spanres (pos + 8) (plen - 8) 0
+        else if ftype = 8 then
+          if plen ≠ 4 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 6
+          else if hpack_checked_read_be31_typed buf pos = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else HpackCheckedH2spanres.hpack_checked_h2spanres pos 4 0
+        else if ftype = 9 then
+          if stream_id = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
+          else HpackCheckedH2spanres.hpack_checked_h2spanres pos plen 0
+        else HpackCheckedH2spanres.hpack_checked_h2spanres pos plen 0 := by
+    intro buf pos plen ftype flags stream_id hp0 hpl0 hfit hft0 hft1 hfl0 hfl1 hsid0 hsid1
+    have hnb : ¬ ((((((((((decide (pos < 0)) || (decide (plen < 0))) || (decide (pos > aU8VecLenTyped buf))) ||
+                          (decide (plen > aU8VecLenTyped buf - pos))) || (decide (ftype < 0))) || (decide (ftype > 255))) ||
+                        (decide (flags < 0))) || (decide (flags > 255))) || (decide (stream_id < 0))) ||
+                      (decide (stream_id > 2147483647))) = true := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+    unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
+    rw [dite_eq_right (fun h => absurd h hnb)]
+    by_cases h0 : ftype = 0
+    · simp only [h0, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+    · simp only [h0, ↓reduceDIte, ↓reduceIte]
+      by_cases h1 : ftype = 1
+      · simp only [h1, ↓reduceDIte, ↓reduceIte, fdiv_pos_eq flags 32 (by omega), fmod_pos_eq (flags / 32) 2 (by omega), dite_eq_ite]
+      · simp only [h1, ↓reduceDIte, ↓reduceIte]
+        by_cases h2 : ftype = 2
+        · simp only [h2, ↓reduceDIte, ↓reduceIte]
+          by_cases hs : stream_id = 0; · simp [hs]
+          · simp only [hs, ↓reduceDIte, ↓reduceIte]
+            by_cases hp5 : plen = 5 <;> simp [hp5]
+        · simp only [h2, ↓reduceDIte, ↓reduceIte]
+          by_cases h3 : ftype = 3
+          · simp only [h3, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+          · simp only [h3, ↓reduceDIte, ↓reduceIte]
+            by_cases h4 : ftype = 4
+            · simp only [h4, ↓reduceDIte, ↓reduceIte]
+              by_cases hs : stream_id = 0
+              · simp only [hs, decide_true, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ↓reduceDIte, ↓reduceIte,
+                           fmod_pos_eq flags 2 (by omega), fmod_pos_eq plen 6 (by omega)]
+                by_cases hf : flags % 2 = 1
+                · simp only [hf, ↓reduceDIte, ↓reduceIte, dite_eq_ite]
+                · simp only [hf, ↓reduceDIte, ↓reduceIte]
+                  by_cases hm : plen % 6 = 0
+                  · simp only [hm, decide_true, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ↓reduceDIte, ↓reduceIte]
+                    by_cases hgt : hpack_checked_h2_validate_settings_loop_typed buf pos (pos + plen) ⟨hp0, by omega⟩ > 0
+                    · simp only [hgt, ↓reduceDIte, ↓reduceIte]
+                    · simp only [hgt, ↓reduceDIte, ↓reduceIte]
+                  · simp only [hm, decide_false, Bool.not_false, ne_eq, not_false_eq_true, ↓reduceDIte, ↓reduceIte]
+              · simp only [hs, decide_false, Bool.not_false, ne_eq, not_false_eq_true, ↓reduceDIte, ↓reduceIte]
+            · simp only [h4, ↓reduceDIte, ↓reduceIte]
+              by_cases h5 : ftype = 5
+              · simp only [h5, ↓reduceDIte, ↓reduceIte]
+                by_cases hs : stream_id = 0
+                · simp only [hs, ↓reduceDIte, ↓reduceIte]
+                · simp only [hs, ↓reduceDIte, ↓reduceIte, fdiv_pos_eq flags 8 (by omega), fmod_pos_eq (flags / 8) 2 (by omega), Int.add_zero]
+                  cases hup : hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
+                  | hpack_checked_h2spanres s0 l0 e0 =>
+                    dsimp only
+                    by_cases he : e0 = 0
+                    · simp only [he, decide_true, Bool.not_true, Bool.false_eq_true, ne_eq, not_true_eq_false, ↓reduceDIte, ↓reduceIte,
+                                 fmod_pos_eq _ 2 (by omega), Bool.or_eq_true, decide_eq_true_eq, dite_eq_ite]
+                    · simp only [he, decide_false, Bool.not_false, ne_eq, not_false_eq_true, ↓reduceDIte, ↓reduceIte]
+              · simp only [h5, ↓reduceDIte, ↓reduceIte]
+                by_cases h6 : ftype = 6
+                · simp only [h6, ↓reduceDIte, ↓reduceIte]
+                  by_cases hs : stream_id = 0 <;> simp [hs]
+                · simp only [h6, ↓reduceDIte, ↓reduceIte]
+                  by_cases h7 : ftype = 7
+                  · simp only [h7, ↓reduceDIte, ↓reduceIte]
+                    by_cases hs : stream_id = 0 <;> simp [hs]
+                  · simp only [h7, ↓reduceDIte, ↓reduceIte]
+                    by_cases h8 : ftype = 8
+                    · simp only [h8, ↓reduceDIte, ↓reduceIte]
+                      by_cases hp4 : plen = 4 <;> simp [hp4]
+                    · simp only [h8, ↓reduceDIte, ↓reduceIte]
+                      by_cases h9 : ftype = 9 <;> simp [h9]
+  refine ⟨fun start slen hok => ?_, fun hvalid => ?_⟩
+  · have harg : 0 ≤ pos ∧ 0 ≤ plen ∧ pos + plen ≤ aU8VecLenTyped buf ∧ 0 ≤ ftype ∧ ftype ≤ 255 ∧
+        0 ≤ flags ∧ flags ≤ 255 ∧ 0 ≤ stream_id ∧ stream_id ≤ 2147483647 := by
+      unfold hpack_checked_h2_validate_frame_payload_typed at hok; dsimp only at hok
+      by_cases hbad : ((((((((((decide (pos < 0)) || (decide (plen < 0))) || (decide (pos > aU8VecLenTyped buf))) ||
+                              (decide (plen > aU8VecLenTyped buf - pos))) || (decide (ftype < 0))) || (decide (ftype > 255))) ||
+                            (decide (flags < 0))) || (decide (flags > 255))) || (decide (stream_id < 0))) ||
+                          (decide (stream_id > 2147483647))) = true
+      · rw [dite_eq_left hbad] at hok; cases hok
+      · simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad; omega
+    rw [h2_validate_frame_payload_unfold buf pos plen ftype flags stream_id
+          harg.1 harg.2.1 harg.2.2.1 harg.2.2.2.1 harg.2.2.2.2.1 harg.2.2.2.2.2.1
+          harg.2.2.2.2.2.2.1 harg.2.2.2.2.2.2.2.1 harg.2.2.2.2.2.2.2.2] at hok
+    by_cases h0 : ftype = 0
+    · simp only [h0, ↓reduceIte] at hok
+      by_cases hs : stream_id = 0; · simp only [hs, ↓reduceIte] at hok; cases hok
+      · simp only [hs, ↓reduceIte] at hok
+        have hu := (h2_pad_bounds_safe buf pos plen flags 0).1 start slen hok; omega
+    · simp only [h0, ↓reduceIte] at hok
+      by_cases h1 : ftype = 1
+      · simp only [h1, ↓reduceIte] at hok
+        by_cases hs : stream_id = 0; · simp only [hs, ↓reduceIte] at hok; cases hok
+        · simp only [hs, ↓reduceIte] at hok
+          have hu := (h2_pad_bounds_safe buf pos plen flags _).1 start slen hok; omega
+      · simp only [h1, ↓reduceIte] at hok
+        by_cases h2 : ftype = 2
+        · simp only [h2, ↓reduceIte] at hok
+          by_cases hs : stream_id = 0; · simp only [hs, ↓reduceIte] at hok; cases hok
+          · simp only [hs, ↓reduceIte] at hok
+            by_cases hp5 : plen = 5
+            · simp only [hp5, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+              by_cases hd : hpack_checked_read_be31_typed buf pos = stream_id
+              · simp only [hd, ↓reduceIte] at hok; cases hok
+              · simp only [hd, ↓reduceIte] at hok; cases hok; omega
+            · simp only [hp5, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+        · simp only [h2, ↓reduceIte] at hok
+          by_cases h3 : ftype = 3
+          · simp only [h3, ↓reduceIte] at hok
+            by_cases hs : stream_id = 0; · simp only [hs, ↓reduceIte] at hok; cases hok
+            · simp only [hs, ↓reduceIte] at hok
+              by_cases hp4 : plen = 4 <;> (simp only [hp4, ↓reduceIte] at hok; cases hok <;> omega)
+          · simp only [h3, ↓reduceIte] at hok
+            by_cases h4 : ftype = 4
+            · simp only [h4, ↓reduceIte] at hok
+              by_cases hs : stream_id = 0
+              · simp only [hs, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                by_cases hf : flags % 2 = 1
+                · simp only [hf, ↓reduceIte] at hok
+                  by_cases hpz : plen = 0 <;> (simp only [hpz, ↓reduceIte] at hok; cases hok <;> omega)
+                · simp only [hf, ↓reduceIte] at hok
+                  by_cases hm : plen % 6 = 0
+                  · simp only [hm, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                    by_cases hgt : hpack_checked_h2_validate_settings_loop_typed buf pos (pos + plen) ⟨harg.1, by omega⟩ > 0
+                    · simp only [hgt, ↓reduceIte] at hok; injection hok with _ _ h0; omega
+                    · simp only [hgt, ↓reduceIte] at hok; cases hok; omega
+                  · simp only [hm, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+              · simp only [hs, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+            · simp only [h4, ↓reduceIte] at hok
+              by_cases h5 : ftype = 5
+              · simp only [h5, ↓reduceIte] at hok
+                by_cases hs : stream_id = 0; · simp only [hs, ↓reduceIte] at hok; cases hok
+                · simp only [hs, ↓reduceIte] at hok
+                  cases hup : hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
+                  | hpack_checked_h2spanres s0 l0 e0 =>
+                    rw [hup] at hok; dsimp only at hok
+                    by_cases he : e0 = 0
+                    · subst he; simp only [ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                      let prom := hpack_checked_read_be31_typed buf (if (flags / 8) % 2 = 1 then pos + 1 else pos)
+                      by_cases hpr : prom = 0 ∨ prom % 2 = 1
+                      · simp only [prom] at hpr; simp only [hpr, ↓reduceIte] at hok; cases hok
+                      · simp only [prom] at hpr; simp only [hpr, ↓reduceIte] at hok; cases hok
+                        have hu := (h2_pad_bounds_safe buf pos plen flags 4).1 start slen hup; omega
+                    · simp only [he, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok; exact absurd rfl he
+              · simp only [h5, ↓reduceIte] at hok
+                by_cases h6 : ftype = 6
+                · simp only [h6, ↓reduceIte] at hok
+                  by_cases hs : stream_id = 0
+                  · simp only [hs, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                    by_cases hp8 : plen = 8 <;> (simp only [hp8, ↓reduceIte] at hok; cases hok <;> omega)
+                  · simp only [hs, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+                · simp only [h6, ↓reduceIte] at hok
+                  by_cases h7 : ftype = 7
+                  · simp only [h7, ↓reduceIte] at hok
+                    by_cases hs : stream_id = 0
+                    · simp only [hs, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                      by_cases hp8 : plen < 8 <;> (simp only [hp8, ↓reduceIte] at hok; cases hok <;> omega)
+                    · simp only [hs, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+                  · simp only [h7, ↓reduceIte] at hok
+                    by_cases h8 : ftype = 8
+                    · simp only [h8, ↓reduceIte] at hok
+                      by_cases hp4 : plen = 4
+                      · simp only [hp4, ne_eq, not_true_eq_false, ↓reduceIte] at hok
+                        by_cases h0' : hpack_checked_read_be31_typed buf pos = 0
+                        · simp only [h0', ↓reduceIte] at hok; cases hok
+                        · simp only [h0', ↓reduceIte] at hok; cases hok; omega
+                      · simp only [hp4, ne_eq, not_false_eq_true, ↓reduceIte] at hok; cases hok
+                    · simp only [h8, ↓reduceIte] at hok
+                      by_cases h9 : ftype = 9
+                      · simp only [h9, ↓reduceIte] at hok
+                        by_cases hs : stream_id = 0 <;> (simp only [hs, ↓reduceIte] at hok; cases hok <;> omega)
+                      · simp only [h9, ↓reduceIte] at hok; cases hok; omega
+  · rcases hvalid with ⟨hp0, hpl0, hfit, hfl0, hfl1, hsid0, hsid1⟩
+    refine ⟨fun ⟨hft, hs0⟩ => ?_, fun ⟨hft, hsne⟩ => ?_, fun ⟨_, hsne⟩ => ?_, fun ⟨_, hsne⟩ => ?_,
+            fun ⟨_, hsne⟩ => ?_, fun ⟨_, hs0⟩ => ?_, fun ⟨_, hsne⟩ => ?_, fun _ => ?_⟩
     · rcases hft with rfl | rfl | rfl | rfl | rfl | rfl <;>
-        (unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only;
-         rw [houter_false _ hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1];
-         simp only [Bool.false_eq_true, hs0, ↓reduceDIte]; repeat (first | rfl | omega | split))
+        (rw [h2_validate_frame_payload_unfold buf pos plen _ flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1];
+         simp [hs0])
     · rcases hft with rfl | rfl | rfl <;>
-        (unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only;
-         rw [houter_false _ hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1];
-         simp only [Bool.false_eq_true, show decide (stream_id = 0) = false by simp [hsne], Bool.not_false, ↓reduceDIte];
-         repeat (first | rfl | omega | split))
-    · unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
-      rw [houter_false 0 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
-      simp only [Bool.false_eq_true, hsne, ↓reduceDIte]
-    · unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
-      rw [houter_false 1 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
-      simp only [Bool.false_eq_true, hsne, show ¬ ((1 : Int) = 0) by decide,
-                 fdiv_pos_eq flags 32 (by omega), fmod_pos_eq (flags / 32) 2 (by omega), ↓reduceDIte, dite_eq_ite]
-    · dsimp only
-      have hunf : hpack_checked_h2_validate_frame_payload_typed buf pos plen 5 flags stream_id =
-          match hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
-          | .hpack_checked_h2spanres s0 l0 e0 =>
-            if (!decide (e0 = 0)) = true then HpackCheckedH2spanres.hpack_checked_h2spanres s0 l0 e0
-            else if hpack_checked_read_be31_typed buf (if (flags / 8) % 2 = 1 then pos + 1 else pos) = 0 then
-              HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
-            else HpackCheckedH2spanres.hpack_checked_h2spanres s0 l0 0 := by
-        unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
-        rw [houter_false 5 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
-        simp only [Bool.false_eq_true, hsne, show ¬ ((5 : Int) = 0) by decide, show ¬ ((5 : Int) = 1) by decide,
-                   show ¬ ((5 : Int) = 2) by decide, show ¬ ((5 : Int) = 3) by decide, show ¬ ((5 : Int) = 4) by decide,
-                   fdiv_pos_eq flags 8 (by omega), fmod_pos_eq (flags / 8) 2 (by omega), Int.add_zero, ↓reduceDIte, dite_eq_ite]
-      refine ⟨fun s l hok => ?_, fun s l hup hprom0 => ?_⟩
-      · rw [hunf] at hok
-        cases hup : hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
-        | hpack_checked_h2spanres s0 l0 e0 =>
-          rw [hup] at hok; dsimp only at hok
-          by_cases he0 : e0 = 0
-          · subst he0; simp only [decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-            have hu := (h2_pad_bounds_safe buf pos plen flags 4).1 s0 l0 hup
-            have h4fit : (if (flags / 8) % 2 = 1 then pos + 1 else pos) + 4 ≤ aU8VecLenTyped buf := by
-              by_cases hpd : (flags / 8) % 2 = 1
-              · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.1 hpd; have := u8Ref_nonneg buf pos; omega
-              · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.2 hpd; omega
-            have hpos_off : 0 ≤ (if (flags / 8) % 2 = 1 then pos + 1 else pos) := by split <;> omega
-            rw [read_be31_eq buf _ hpos_off h4fit] at hok
-            let p_off := if (flags / 8) % 2 = 1 then pos + 1 else pos
-            by_cases hpr : (aU8VecRefTyped buf p_off % 128) * 16777216 + aU8VecRefTyped buf (p_off + 1) * 65536 +
-                aU8VecRefTyped buf (p_off + 2) * 256 + aU8VecRefTyped buf (p_off + 3) = 0
-            · dsimp only [p_off] at hpr; simp only [hpr, ↓reduceIte] at hok; cases hok
-            · dsimp only [p_off] at hpr; simp only [hpr, ↓reduceIte] at hok; cases hok; exact ⟨rfl, hpr⟩
-          · simp only [show decide (e0 = 0) = false by simp [he0], Bool.not_false, ↓reduceIte] at hok
-            cases hok; exact absurd rfl he0
-      · rw [hunf, hup]; dsimp only
-        simp only [decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        have hu := (h2_pad_bounds_safe buf pos plen flags 4).1 s l hup
-        have h4fit : (if (flags / 8) % 2 = 1 then pos + 1 else pos) + 4 ≤ aU8VecLenTyped buf := by
-          by_cases hpd : (flags / 8) % 2 = 1
-          · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.1 hpd; have := u8Ref_nonneg buf pos; omega
-          · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.2 hpd; omega
-        have hpos_off : 0 ≤ (if (flags / 8) % 2 = 1 then pos + 1 else pos) := by split <;> omega
-        rw [read_be31_eq buf _ hpos_off h4fit, hprom0]; simp only [↓reduceIte]
-    · refine ⟨fun hne => ?_, fun hp4 => ?_⟩
-      · unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
-        rw [houter_false 8 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
-        simp only [Bool.false_eq_true, show ¬ ((8 : Int) = 0) by decide, show ¬ ((8 : Int) = 1) by decide,
-                   show ¬ ((8 : Int) = 2) by decide, show ¬ ((8 : Int) = 3) by decide, show ¬ ((8 : Int) = 4) by decide,
-                   show ¬ ((8 : Int) = 5) by decide, show ¬ ((8 : Int) = 6) by decide, show ¬ ((8 : Int) = 7) by decide,
-                   show decide (plen = 4) = false by simp [hne], Bool.not_false, ↓reduceDIte]
+        (rw [h2_validate_frame_payload_unfold buf pos plen _ flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1];
+         simp [hsne])
+    · rw [h2_validate_frame_payload_unfold buf pos plen 0 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+      simp [hsne]
+    · rw [h2_validate_frame_payload_unfold buf pos plen 1 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+      simp [hsne]
+    · refine ⟨fun hne => ?_, fun hp5 => ?_⟩
+      · rw [h2_validate_frame_payload_unfold buf pos plen 2 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+        simp [hsne, hne]
       · dsimp only
-        have hunf : hpack_checked_h2_validate_frame_payload_typed buf pos plen 8 flags stream_id =
-            if hpack_checked_read_be31_typed buf pos = 0 then HpackCheckedH2spanres.hpack_checked_h2spanres (-1) 0 1
-            else HpackCheckedH2spanres.hpack_checked_h2spanres pos 4 0 := by
-          unfold hpack_checked_h2_validate_frame_payload_typed; dsimp only
-          rw [houter_false 8 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
-          simp only [Bool.false_eq_true, show ¬ ((8 : Int) = 0) by decide, show ¬ ((8 : Int) = 1) by decide,
-                     show ¬ ((8 : Int) = 2) by decide, show ¬ ((8 : Int) = 3) by decide, show ¬ ((8 : Int) = 4) by decide,
-                     show ¬ ((8 : Int) = 5) by decide, show ¬ ((8 : Int) = 6) by decide, show ¬ ((8 : Int) = 7) by decide,
-                     hp4, decide_true, Bool.not_true, ↓reduceDIte, dite_eq_ite]
-        rw [hunf, read_be31_eq buf pos hp0 (by omega)]
+        rw [h2_validate_frame_payload_unfold buf pos plen 2 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+        simp only [show ¬ ((2 : Int) = 0) by decide, show ¬ ((2 : Int) = 1) by decide, hsne, hp5,
+                   ne_eq, not_true_eq_false, ↓reduceIte]
+        rw [read_be31_eq buf pos hp0 (by omega)]
+        exact ⟨fun hd => by simp only [hd, ↓reduceIte], fun hd => by simp only [hd, ↓reduceIte]⟩
+    · subst hs0
+      refine ⟨fun hack => ?_, fun hnack => ?_⟩
+      · refine ⟨fun hpz => ?_, fun hpne => ?_⟩
+        · rw [h2_validate_frame_payload_unfold buf pos plen 4 flags 0 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 (by omega) (by omega)]
+          simp [hack, hpz]
+        · rw [h2_validate_frame_payload_unfold buf pos plen 4 flags 0 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 (by omega) (by omega)]
+          simp [hack, hpne]
+      · refine ⟨fun hmne => ?_, fun hm0 => ?_⟩
+        · rw [h2_validate_frame_payload_unfold buf pos plen 4 flags 0 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 (by omega) (by omega)]
+          simp [hnack, hmne]
+        · dsimp only
+          rw [h2_validate_frame_payload_unfold buf pos plen 4 flags 0 hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 (by omega) (by omega)]
+          simp only [show ¬ ((4 : Int) = 0) by decide, show ¬ ((4 : Int) = 1) by decide,
+                     show ¬ ((4 : Int) = 2) by decide, show ¬ ((4 : Int) = 3) by decide,
+                     ne_eq, not_true_eq_false, hnack, hm0, ↓reduceIte]
+          exact ⟨fun h0 => by simp only [h0, show ¬ ((0 : Int) > 0) by omega, ↓reduceIte],
+                 fun hgt => by simp only [hgt, ↓reduceIte]⟩
+    · dsimp only
+      rw [h2_validate_frame_payload_unfold buf pos plen 5 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+      simp only [show ¬ ((5 : Int) = 0) by decide, show ¬ ((5 : Int) = 1) by decide,
+                 show ¬ ((5 : Int) = 2) by decide, show ¬ ((5 : Int) = 3) by decide,
+                 show ¬ ((5 : Int) = 4) by decide, hsne, ↓reduceIte]
+      cases hup : hpack_checked_h2_unpad_span_typed buf pos plen flags 4 with
+      | hpack_checked_h2spanres s0 l0 e0 =>
+        dsimp only
+        by_cases he : e0 = 0
+        · subst he
+          simp only [ne_eq, not_true_eq_false, ↓reduceIte]
+          have hu := (h2_pad_bounds_safe buf pos plen flags 4).1 s0 l0 hup
+          have h4fit : (if (flags / 8) % 2 = 1 then pos + 1 else pos) + 4 ≤ aU8VecLenTyped buf := by
+            by_cases hpd : (flags / 8) % 2 = 1
+            · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.1 hpd; have := u8Ref_nonneg buf pos; omega
+            · simp only [hpd, ↓reduceIte]; have := hu.2.2.2.2.2.2.2 hpd; omega
+          have hpos_off : 0 ≤ (if (flags / 8) % 2 = 1 then pos + 1 else pos) := by split <;> omega
+          rw [read_be31_eq buf _ hpos_off h4fit]
+        · simp only [he, ne_eq, not_false_eq_true, ↓reduceIte]
+    · refine ⟨fun hne => ?_, fun hp4 => ?_⟩
+      · rw [h2_validate_frame_payload_unfold buf pos plen 8 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+        simp [hne]
+      · dsimp only
+        rw [h2_validate_frame_payload_unfold buf pos plen 8 flags stream_id hp0 hpl0 hfit (by omega) (by omega) hfl0 hfl1 hsid0 hsid1]
+        simp only [show ¬ ((8 : Int) = 0) by decide, show ¬ ((8 : Int) = 1) by decide,
+                   show ¬ ((8 : Int) = 2) by decide, show ¬ ((8 : Int) = 3) by decide,
+                   show ¬ ((8 : Int) = 4) by decide, show ¬ ((8 : Int) = 5) by decide,
+                   show ¬ ((8 : Int) = 6) by decide, show ¬ ((8 : Int) = 7) by decide,
+                   hp4, ne_eq, not_true_eq_false, ↓reduceIte]
+        rw [read_be31_eq buf pos hp0 (by omega)]
         exact ⟨fun h0 => by simp only [h0, ↓reduceIte], fun hne => by simp only [hne, ↓reduceIte]⟩
 
 theorem hpack_dyn_update_invariant (seen_hdr : Bool) (n_updates cur_size max_allowed new_size : Int) :
@@ -2282,6 +2958,7 @@ end WireCheckedProof
 #print axioms WireCheckedProof.wasm_leb_s32_roundtrip
 #print axioms WireCheckedProof.wasm_leb_s32_rejects_bad_5th
 #print axioms WireCheckedProof.wasm_header_valid_iff
+#print axioms WireCheckedProof.wasm_utf8_valid_sound
 #print axioms WireCheckedProof.wasm_section_order_monotone
 #print axioms WireCheckedProof.wasm_emit_module_valid
 #print axioms WireCheckedProof.hpack_int_size_bounds
@@ -2291,5 +2968,6 @@ end WireCheckedProof
 #print axioms WireCheckedProof.h2_frame_hdr_roundtrip
 #print axioms WireCheckedProof.h2_frame_hdr_rejects_invalid
 #print axioms WireCheckedProof.h2_pad_bounds_safe
+#print axioms WireCheckedProof.h2_settings_valid_sound
 #print axioms WireCheckedProof.h2_validate_frame_payload_sound
 #print axioms WireCheckedProof.hpack_dyn_update_invariant

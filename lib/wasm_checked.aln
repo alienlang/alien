@@ -1,7 +1,9 @@
 ;;; Pure, checked Wasm32 binary header, 5-byte-bounded LEB128 u32/s32 (canonical minimal on
 ;;; write, spec-compliant nonminimal on read), and section-envelope codec (`--caps none --strict-types`).
 ;;; Opt-in zero-GC `!u8-vec` Lean-extracted leaf primitives (distinct from the `str`-based full
-;;; decoders `lib/wasm_bin.aln` and `lib/wasm.aln`, while matching their wire validity semantics 100%).
+;;; decoders `lib/wasm_bin.aln` and `lib/wasm.aln`, matching their header, LEB128, custom-section
+;;; UTF-8 name, and section-envelope framing validity semantics; inner non-custom section bodies
+;;; such as import/export names are validated by the full module decoders).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0):
 ;;; mechanically Lean-4.36.0-extracted validators paired with true-O(N) affine `!u8-vec`
@@ -11,8 +13,8 @@
   (export WasmLebRes wasmlebres-p wasmlebres-val wasmlebres-next
           leb-u32-size leb-s32-size write-u32-leb write-s32-leb read-u32-leb read-s32-leb
           wasm-header-valid? write-wasm-header wasm-sec-rank wasm-section-wire-size
-          wasm-custom-name-valid? write-wasm-section wasm-sec-plan-valid? wasm-validate-sections
-          wasm-module-envelope-valid? wasm-emit-module wasm-emit-module-checked)
+          wasm-utf8-valid? wasm-custom-name-valid? write-wasm-section wasm-sec-plan-valid?
+          wasm-validate-sections wasm-module-envelope-valid? wasm-emit-module wasm-emit-module-checked)
   (import result :as res)
 
   ;; Decoded LEB128 value and next byte offset (`next < 0`: -1 eof, -2 overlong, -3 unused high bits).
@@ -150,14 +152,66 @@
   (def wasm-section-wire-size ((id i64) (plen i64) (mvp bool)) -> i64
     (if (and (>= (wasm-sec-rank id mvp) 0) (>= plen 0) (<= plen 67108864)) (sec-frame-bytes plen) -1))
 
-  ;; True when custom section payload `buf[p..end)` starts with a valid non-truncated LEB128 name length (`q + nlen <= end`).
+  ;; True when `buf[i]` is in-bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 span validator over `buf[i..end)` (no overlongs, surrogates, or >U+10FFFF).
+  (def- wasm-utf8-loop ((buf u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (wasm-utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[p..end)` is well-formed RFC 3629 UTF-8.
+  (def wasm-utf8-valid? ((buf u8-vec) (p i64) (end i64)) -> bool
+    (if (or (< p 0) (< end 0) (> p end) (> end (u8-vec-len buf)))
+      nil
+      (wasm-utf8-loop buf p end (- end p))))
+
+  ;; True when custom section payload `buf[p..end)` starts with a valid non-truncated UTF-8 name (`q + nlen <= end`).
   (def wasm-custom-name-valid? ((buf u8-vec) (p i64) (end i64)) -> bool
     (if (or (< p 0) (< end 0) (> p end) (> end (u8-vec-len buf)))
       nil
       (match (read-u32-leb buf p end)
         ((WasmLebRes nlen0 q0)
          (let ((nlen (+ nlen0 0)) (q (+ q0 0)))
-           (and (> q p) (<= q end) (>= nlen 0) (<= nlen (- end q))))))))
+           (and (> q p) (<= q end) (>= nlen 0) (<= nlen (- end q))
+                (wasm-utf8-valid? buf q (+ q nlen))))))))
 
   ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)` in O(rem) time.
   (def- copy-u8-span ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (rem i64)) -> !u8-vec

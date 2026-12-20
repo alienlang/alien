@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing for the Checked Wire Codecs Lean 4 proof suite.
 ;;; Reads the shared root manifest bench/verify/wire_checked/wire_roots.txt, positive-control
-;;; checks unmutated WireCheckedProof.lean first, then injects 35 strictly non-equivalent
+;;; checks unmutated WireCheckedProof.lean first, then injects 47 strictly non-equivalent
 ;;; planted faults directly into temp copies of lib/wasm_checked.aln and lib/hpack_checked.aln,
 ;;; re-extracts WireCheckedExtracted via build/alien + build/alien-lean, verifies every mutated
 ;;; extraction compiles cleanly, and asserts Lean rejects the SPECIFIC pinned target theorem in
@@ -110,7 +110,7 @@
       (progn (print "[PASS] positive control: unmutated WireCheckedProof.lean compiles cleanly") t)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
 
-;; Mutant catalog: 35 strictly non-equivalent planted faults across lib/wasm_checked.aln & lib/hpack_checked.aln.
+;; Mutant catalog: 47 strictly non-equivalent planted faults across lib/wasm_checked.aln & lib/hpack_checked.aln.
 (def- wire-mutants () -> (list (list str))
   (list
     (list "M01_wasm_leb_sz_128" "wasm_checked.aln" "wasm_leb_u32_size_bounds"
@@ -179,8 +179,8 @@
           "((= (read-be31 buf pos) 0) (H2SpanRes -1 0 1))"
           "((= (read-be31 buf pos) -1) (H2SpanRes -1 0 1))")
     (list "M29_h2_push_promise_zero" "hpack_checked.aln" "h2_validate_frame_payload_sound"
-          "((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) 0)\n                    (H2SpanRes -1 0 1))"
-          "((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) -1)\n                    (H2SpanRes -1 0 1))")
+          "(if (or (= prom 0) (= (mod prom 2) 1))"
+          "(if (or (= prom -1) (= (mod prom 2) 1))")
     (list "M30_h2_data_skip_unpad" "hpack_checked.aln" "h2_validate_frame_payload_sound"
           "(if (= stream-id 0) (H2SpanRes -1 0 1) (h2-unpad-span buf pos plen flags 0))"
           "(if (= stream-id 0) (H2SpanRes -1 0 1) (H2SpanRes pos plen 0))")
@@ -194,7 +194,38 @@
           "(or (= n-updates 0) (>= new-size cur-size))" "(or (= n-updates 0) t)")
     (list "M35_hpack_dyn_pending_shrink" "hpack_checked.aln" "hpack_dyn_update_invariant"
           "(and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) (<= cur-size max-allowed))"
-          "(and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) t)")))
+          "(and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) t)")
+    (list "M36_wasm_custom_utf8_skip" "wasm_checked.aln" "wasm_utf8_valid_sound"
+          "(wasm-utf8-valid? buf q (+ q nlen))" "t")
+    (list "M37_wasm_utf8_overlong_c0" "wasm_checked.aln" "wasm_utf8_valid_sound"
+          "((< b 194) 0)" "((< b 192) 0)")
+    (list "M38_wasm_utf8_e0_overlong" "wasm_checked.aln" "wasm_utf8_valid_sound"
+          "(if (= b 224) 160 128)" "(if (= b 224) 128 128)")
+    (list "M39_wasm_utf8_surrogate" "wasm_checked.aln" "wasm_utf8_valid_sound"
+          "(if (= b 237) 159 191)" "(if (= b 237) 191 191)")
+    (list "M40_wasm_utf8_f4_ovf" "wasm_checked.aln" "wasm_utf8_valid_sound"
+          "(if (= b 244) 143 191)" "(if (= b 244) 191 191)")
+    (list "M41_h2_prio_self_dep" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "((= (read-be31 buf pos) stream-id) (H2SpanRes -1 0 1))"
+          "((= (read-be31 buf pos) -1) (H2SpanRes -1 0 1))")
+    (list "M42_h2_hdrs_prio_hdr_skip" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "(h2-unpad-span buf pos plen flags (if (= (mod (/ flags 32) 2) 1) 5 0))"
+          "(h2-unpad-span buf pos plen flags 0)")
+    (list "M43_h2_push_promise_odd" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "(if (or (= prom 0) (= (mod prom 2) 1))"
+          "(if (or (= prom 0) nil)")
+    (list "M44_h2_settings_win_ovf" "hpack_checked.aln" "h2_settings_valid_sound"
+          "((and (= id 4) (or (< v 0) (> v 2147483647))) 3)"
+          "((and (= id 4) (or (< v 0) (> v 2147483647))) 0)")
+    (list "M45_h2_settings_loop_skip" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "(let ((serr (h2-validate-settings-loop buf pos (+ pos plen))))"
+          "(let ((serr 0))")
+    (list "M46_h2_settings_err_collapse" "hpack_checked.aln" "h2_settings_valid_sound"
+          "(if (> err 0) err (h2-validate-settings-loop buf (+ p 6) end))"
+          "(if (> err 0) 1 (h2-validate-settings-loop buf (+ p 6) end))")
+    (list "M47_h2_settings_last_err_wins" "hpack_checked.aln" "h2_settings_valid_sound"
+          "(if (> err 0) err (h2-validate-settings-loop buf (+ p 6) end))"
+          "(let ((rest (h2-validate-settings-loop buf (+ p 6) end))) (if (> rest 0) rest err))")))
 
 ;; Prepare one mutant scratch workspace (copy libs, inject unique fault, write extraction entry).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
