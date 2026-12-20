@@ -1,0 +1,180 @@
+{
+  "schema": "alien_ml_a100_recsys_fullstack_v2_pure_aln_v4",
+  "suite": "recsys_fullstack_v2",
+  "date_utc": "2026-12-20T13:06:46Z",
+  "benchmark_status": "provisional_offline_host_pytorch",
+  "hardware": {
+    "gpu": "NVIDIA PG509-210",
+    "compute_capability": "sm_80",
+    "sm_count": 108,
+    "total_memory_gib": 79.25,
+    "gpu_uuid": "07c134b4-1181-a675-4a91-0f481ec0b35e"
+  },
+  "software": {
+    "pytorch_version": "2.17.0a0",
+    "pytorch_build_note": "Offline host PyTorch build (provisional until rerun on a pinned public PyPI PyTorch wheel).",
+    "cuda_version": "13.3.0"
+  },
+  "provenance": {
+    "source_manifest_sha256": "d3b34a32a9f1894c0bcaf58589ab77fd6ed8f4631a8c38e7f4af2021cd82010d",
+    "closure_manifest_sha256": "732ccc009bac65d1dc17fe4d4697aa2bcefad376ab30ecb36d974346f45f5dc8",
+    "binary_manifest_sha256": "22c41f9edc860567e500cc3bd5e28c6b71422aa52e498fd555cd70537ead8a89",
+    "runner_sha256": "4ac4030c426cd6af58d5cf380d80ad8bb4164ad11042ee39061843c5846962cb",
+    "manifest_verified_mode": "checkout"
+  },
+  "certification": {
+    "zero_non_aln_growth": "PASS (0 non-.aln LOC added under ext/ml/, src/, tools/, or root README.md; 0 lib/ml/ LOC added for Batch 2B)",
+    "ptxas_dual_0spill": "PASS (0 bytes stack frame, 0 bytes spill stores/loads, 0 warnings under BOTH ptxas 12.8 -O3 and ptxas 13.0 -O3: m23 ple 48/48 across sm_80/86/90/100 and m36 swiglu 48/48 across sm_80/86/90/100, joining Batch 1/2A zero-spill modules)",
+    "compute_sanitizer_4tool": "PASS (4-tool compute-sanitizer memcheck/racecheck/initcheck/synccheck 0/0/0/0 on both A100 and H100 exercising all 10 composed Pure-Alien PTX modules including ungated 'none DCN-v2 cross fwd/bwd with both acc_mode=0 and acc_mode=3, rc_add2, masked l=20 listwise attention, and variable seq_lens HSTU with active_handles=0)",
+    "live_parity_rel_l2": "PASS (15/15 cells; dedicated post-capture single CUDA-Graph replay with dcap=0, drep=1 into fresh output buffers; fullstack_v2 train resets weights/moments/state in-place to t=0 via COPY_INTO, asserts state.t==1.0, and checks whole-tensor float64 rel-L2 on loss, grads, w_gu_updated, p_m_updated, m_m_updated, and non-zero step-1 delta_p_m)"
+  },
+  "protocol": "15 trials x 20 reps queued async CUDA-event CUDA-Graph replay timing (PLAN_CG_PATCH + rt-plan-run-async) vs eager PyTorch CUDA Graphs (no torch.compile; stride-8-aligned fused aten._scaled_dot_product_efficient_attention with zero math fallback on recsys_e2e and recsys_fullstack, torch.optim.AdamW(fused=True, capturable=True) on recsys_fullstack_v2 train); 1000-sample bootstrap 95% CI; whole-tensor float64 rel-L2 parity verified directly from post-replay zeroed-buffer CUDA-Graph outputs. 9-module composed fullstack v2 graph (26-table EmbeddingBag + PLE + 2L DCN-v2 + Causal HSTU+RAB + Fused RMSNorm+SiLU + Packed SwiGLU + 8x6 MMoE + Masked BCE + Fused AdamW).",
+  "summary": {
+    "total_cells": 5,
+    "wins": 5,
+    "ties": 0,
+    "active_wip": 0,
+    "win_rate": "5/5 (100.0%)"
+  },
+  "rows": [
+    {
+      "suite": "recsys_fullstack_v2",
+      "cell": "fullstack_v2_serve_b16_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 16,
+      "seq_len": 64,
+      "cands": 1024,
+      "arch": "sm_80",
+      "kernel_backend": "sm_80_ptx+cublaslt",
+      "pt_backend": "eager_cudagraph",
+      "trials": 15,
+      "reps": 20,
+      "alien_us": 189.554,
+      "alien_p95_us": 194.791,
+      "pt_us": 297.754,
+      "pt_p95_us": 298.054,
+      "speedup_vs_pt": 1.571,
+      "ci95_lo": 1.542,
+      "ci95_hi": 1.591,
+      "status": "WIN",
+      "parity": "PASS",
+      "parity_rel_l2": {
+        "logits": 0.009339
+      }
+    },
+    {
+      "suite": "recsys_fullstack_v2",
+      "cell": "fullstack_v2_serve_b64_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 64,
+      "seq_len": 64,
+      "cands": 4096,
+      "arch": "sm_80",
+      "kernel_backend": "sm_80_ptx+cublaslt",
+      "pt_backend": "eager_cudagraph",
+      "trials": 15,
+      "reps": 20,
+      "alien_us": 334.574,
+      "alien_p95_us": 335.599,
+      "pt_us": 698.731,
+      "pt_p95_us": 699.325,
+      "speedup_vs_pt": 2.088,
+      "ci95_lo": 2.084,
+      "ci95_hi": 2.09,
+      "status": "WIN",
+      "parity": "PASS",
+      "parity_rel_l2": {
+        "logits": 0.009212
+      }
+    },
+    {
+      "suite": "recsys_fullstack_v2",
+      "cell": "fullstack_v2_serve_b128_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 128,
+      "seq_len": 64,
+      "cands": 8192,
+      "arch": "sm_80",
+      "kernel_backend": "sm_80_ptx+cublaslt",
+      "pt_backend": "eager_cudagraph",
+      "trials": 15,
+      "reps": 20,
+      "alien_us": 527.275,
+      "alien_p95_us": 528.485,
+      "pt_us": 1230.262,
+      "pt_p95_us": 1231.001,
+      "speedup_vs_pt": 2.333,
+      "ci95_lo": 2.331,
+      "ci95_hi": 2.339,
+      "status": "WIN",
+      "parity": "PASS",
+      "parity_rel_l2": {
+        "logits": 0.009401
+      }
+    },
+    {
+      "suite": "recsys_fullstack_v2",
+      "cell": "fullstack_v2_train_b32_l64_hstu_adamw",
+      "mode": "train",
+      "b_req": 32,
+      "seq_len": 64,
+      "cands": 2048,
+      "arch": "sm_80",
+      "kernel_backend": "sm_80_ptx+cublaslt",
+      "pt_backend": "eager_cudagraph+fused_adamw",
+      "trials": 15,
+      "reps": 20,
+      "alien_us": 921.856,
+      "alien_p95_us": 924.698,
+      "pt_us": 1426.515,
+      "pt_p95_us": 1719.003,
+      "speedup_vs_pt": 1.547,
+      "ci95_lo": 1.546,
+      "ci95_hi": 1.652,
+      "status": "WIN",
+      "parity": "PASS",
+      "parity_rel_l2": {
+        "loss": 1.2e-05,
+        "d_wh": 0.004493,
+        "d_w_emb": 0.011086,
+        "d_wgu": 0.005018,
+        "w_gu_updated": 1e-06,
+        "p_m_updated": 0.0,
+        "m_m_updated": 0.005018,
+        "delta_p_m": 0.004872
+      }
+    },
+    {
+      "suite": "recsys_fullstack_v2",
+      "cell": "fullstack_v2_train_b64_l64_hstu_adamw",
+      "mode": "train",
+      "b_req": 64,
+      "seq_len": 64,
+      "cands": 4096,
+      "arch": "sm_80",
+      "kernel_backend": "sm_80_ptx+cublaslt",
+      "pt_backend": "eager_cudagraph+fused_adamw",
+      "trials": 15,
+      "reps": 20,
+      "alien_us": 1420.909,
+      "alien_p95_us": 1423.698,
+      "pt_us": 2343.264,
+      "pt_p95_us": 2343.797,
+      "speedup_vs_pt": 1.649,
+      "ci95_lo": 1.648,
+      "ci95_hi": 1.651,
+      "status": "WIN",
+      "parity": "PASS",
+      "parity_rel_l2": {
+        "loss": 6e-06,
+        "d_wh": 0.00384,
+        "d_w_emb": 0.011136,
+        "d_wgu": 0.004221,
+        "w_gu_updated": 0.0,
+        "p_m_updated": 0.0,
+        "m_m_updated": 0.00422,
+        "delta_p_m": 0.004119
+      }
+    }
+  ]
+}
