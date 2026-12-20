@@ -244,7 +244,7 @@
              nil root 180)
         counts))))
 
-;; Missing Node skips three (fast) or six (full) entire suites; other skips are reported by child tests.
+;; Missing Node skips three (fast) or seven (full) entire suites; other skips are reported by child tests.
 (def- run-node ((root str) (timeout str) (full bool) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
   (let* ((override (sh/getenv "NODE_BIN"))
          (node (if (null override) (sh/which "node") override))
@@ -257,11 +257,12 @@
        (if full
          (progn
            (print "[SKIP] alienpic_e2e_test.aln: node not found")
+           (print "[SKIP] alienpic_playground_e2e_test.aln: node not found")
            (print "[SKIP] slice_w_wasm_test.aln: node not found")
            (print "[SKIP] touch_wasm32_aot_test.aln: node not found"))
          nil)
        (print "[SKIP] wasm_rpc_e2e.aln: node not found")
-       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) (if full 6 3)) (at counts 3)))
+       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) (if full 7 3)) (at counts 3)))
       ((not (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node)))
        (print "[FAIL] NODE_BIN must name an executable at an absolute path")
        (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) (at counts 3)))
@@ -277,6 +278,8 @@
                        (list
                          (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")
                               (list alien-run "--lib-dir" "lib" "tests/web/alienpic_e2e_test.aln") node-env root 240)
+                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (17/17 groups)!")
+                              (list alien-run "--lib-dir" "lib" "tests/web/alienpic_playground_e2e_test.aln") node-env root 360)
                          (vec (vec "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI")
                               (list alien-run "--lib-dir" "lib" "tests/web/slice_w_wasm_test.aln") node-env root 180)
                          (vec (vec "touch_wasm32_aot_test.aln" "touch_wasm32_aot_test")
