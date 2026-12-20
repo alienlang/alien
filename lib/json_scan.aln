@@ -1,7 +1,33 @@
 ;;; Internal byte scanner shared by the JSON, JSON-RPC, and SSE codecs.
 
 (module json_scan
-  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64!)
+  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64!
+          swar8-u64 swar8-hit swar8-eq swar8-range)
+
+  ;; Replicates byte c (0..255) across all 8 lanes of a u64 using fixnum immediates (zero BigInt boxing).
+  (defmacro swar8-u64 (c)
+    `(u64* (u64 72340172838076673) (u64 ,c)))
+
+  ;; Exact first matched lane offset (0..7) from a non-zero 8-byte high-bit mask via unboxed i64-ctz.
+  (defmacro swar8-hit (m)
+    `(fxshr (i64-ctz ,m) 3))
+
+  ;; Borrow/carry-free 8-byte u64 equality mask (bit 7 of lane k is 1 iff byte k == c, across all 256 byte values).
+  (defmacro swar8-eq (w c)
+    `(let ((eq# (u64-xor ,w (u64* (u64 72340172838076673) (u64 ,c)))))
+       (u64-and (u64-not (u64-or (u64+ (u64-and eq# (u64* (u64 72340172838076673) (u64 127)))
+                                       (u64* (u64 72340172838076673) (u64 127)))
+                                 eq#))
+                (u64* (u64 72340172838076673) (u64 128)))))
+
+  ;; Borrow/carry-free 8-byte u64 ASCII range mask (bit 7 of lane k is 1 iff lo <= byte k <= hi, 0 < lo <= hi <= 126).
+  (defmacro swar8-range (w lo hi)
+    `(let ((rg# ,w))
+       (u64-and (u64-and (u64- (u64-or rg# (u64* (u64 72340172838076673) (u64 128)))
+                               (u64* (u64 72340172838076673) (u64 ,lo)))
+                         (u64-not (u64+ (u64-and rg# (u64* (u64 72340172838076673) (u64 127)))
+                                        (u64* (u64 72340172838076673) (u64 ,(fx- 127 hi))))))
+                (u64-and (u64-not rg#) (u64* (u64 72340172838076673) (u64 128))))))
 
   ;; High-bit broadcast constant 0x8080808080808080 for 8-byte/16-byte u64 ASCII SWAR scans.
   (defmacro swar8-msb () (* 128 72340172838076673))

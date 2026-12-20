@@ -25,6 +25,7 @@
           kv-put kv-del)
 
   (import result :as r)
+  (import json_scan :as scan)
   (import common_util :as _cu)
 
   ;; ---------------------------------------------------------------------------
@@ -80,30 +81,70 @@
   ;; Regular characters: neither whitespace nor delimiter.
   (def regular? ((b i64)) -> bool (and (fx>= b 0) (fx< b 256) (fx= (byte (classes) b) 114)))
 
-  ;; Skips a comment body up to (not past) the end-of-line byte.
+  ;; Skips a comment body up to (not past) the end-of-line byte using strictly bounded 8-byte u64 SWAR (O(1) stack).
   (def- skip-comment ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) n) ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i) (t (skip-comment s (fx+ i 1) n))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (spec (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))))
+         (if (u64= spec (u64 0)) (skip-comment s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
+      ((fx>= i n) n)
+      ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i)
+      (t (skip-comment s (fx+ i 1) n))))
 
   ;; Skips whitespace and comments; returns the next significant offset (clamped to [0, len s]).
   (def skip-ws ((s str) (i i64) (n i64)) -> i64
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (fx< i 0) 0 (skip-cls s i lim-n (classes)))))
 
-  ;; Loop of skip-ws with the class table in hand.
+  ;; Loop of skip-ws with 1-byte fast path and strictly bounded 8-byte u64 SWAR for PDF whitespace runs
+  ;; (NUL, HT, LF, FF, CR, SP) + comment delegation; strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- skip-cls ((s str) (i i64) (n i64) (cls str)) -> i64
-    (cond ((fx>= i n) n)
-          ((fx= (byte cls (byte s i)) 119) (skip-cls s (fx+ i 1) n cls))
-          ((fx= (byte s i) 37) (skip-cls s (skip-comment s (fx+ i 1) n) n cls))
-          (t i)))
+    (if (fx>= i n)
+      n
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx= b0 37) (skip-cls s (skip-comment s (fx+ i 1) n) n cls))
+          ((not (fx= (byte cls b0) 119)) i)
+          (t (let ((i1 (fx+ i 1)))
+               (cond
+                 ((fx>= i1 n) n)
+                 ((fx= (byte s i1) 37) (skip-cls s (skip-comment s (fx+ i1 1) n) n cls))
+                 ((not (fx= (byte cls (byte s i1)) 119)) i1)
+                 ((fx<= (fx+ i1 8) n)
+                  (let* ((w (bytes-u64-at s i1))
+                         (ws (u64-or (u64-or (u64-or (scan/swar8-eq w 32) (scan/swar8-eq w 10))
+                                             (u64-or (scan/swar8-eq w 13) (scan/swar8-eq w 9)))
+                                     (u64-or (scan/swar8-eq w 12) (scan/swar8-eq w 0))))
+                         (bad (u64-xor ws (scan/swar8-u64 128))))
+                    (if (u64= bad (u64 0))
+                      (skip-cls s (fx+ i1 8) n cls)
+                      (let ((j (fx+ i1 (scan/swar8-hit bad))))
+                        (if (fx= (byte s j) 37) (skip-cls s (skip-comment s (fx+ j 1) n) n cls) j)))))
+                 (t (skip-cls s (fx+ i1 1) n cls)))))))))
 
   ;; End offset of the run of regular characters starting at i (clamped to [0, len s]).
   (def scan-regular ((s str) (i i64) (n i64)) -> i64
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (fx< i 0) 0 (scan-cls s i lim-n (classes)))))
 
-  ;; Loop of scan-regular with the class table in hand.
+  ;; Loop of scan-regular using strictly bounded 8-byte u64 SWAR over guaranteed-regular ASCII [A-Za-z0-9:;._-]
+  ;; with exact 256-byte class-table fallback at any other byte (O(1) stack under --wasm-no-tail-call).
   (def- scan-cls ((s str) (i i64) (n i64) (cls str)) -> i64
-    (if (and (fx< i n) (fx= (byte cls (byte s i)) 114)) (scan-cls s (fx+ i 1) n cls) i))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (wl (u64-or w (scan/swar8-u64 32)))
+              (alpha (u64-and (scan/swar8-range wl 97 122) (u64-not w)))
+              (ok (u64-or (u64-or alpha (scan/swar8-range w 48 59))
+                          (u64-or (scan/swar8-eq w 95) (u64-or (scan/swar8-eq w 45) (scan/swar8-eq w 46)))))
+              (bad (u64-xor ok (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0))
+           (scan-cls s (fx+ i 8) n cls)
+           (let ((j (fx+ i (scan/swar8-hit bad))))
+             (if (fx= (byte cls (byte s j)) 114) (scan-cls s (fx+ j 1) n cls) j)))))
+      ((and (fx< i n) (fx= (byte cls (byte s i)) 114)) (scan-cls s (fx+ i 1) n cls))
+      (t i)))
 
   ;; Value of a hexadecimal digit byte, or -1.
   (def hex-val ((b i64)) -> i64
@@ -215,33 +256,48 @@
       (octal-esc s (fx+ i 1) n (fx+ k 1) (fx+ (fx* acc 8) (fx- (byte s i) 48)))
       (values (fxand acc 255) i)))
 
+  ;; Strictly bounded 8-byte u64 SWAR scanner for literal-string plain runs inside lit-slow (stops on \, (, ), CR).
+  (def- lit-plain-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (spec (u64-or (u64-or (scan/swar8-eq w 92) (scan/swar8-eq w 40)) (u64-or (scan/swar8-eq w 41) (scan/swar8-eq w 13)))))
+         (if (u64= spec (u64 0)) (lit-plain-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
+      ((fx>= i n) n)
+      (t (let ((c (byte s i)))
+           (if (or (fx= c 92) (fx= c 40) (fx= c 41) (fx= c 13)) i (lit-plain-end s (fx+ i 1) n))))))
+
   ;; Slow literal-string path: balanced parentheses, escapes, and CR / CRLF end-of-line normalized to LF.
-  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
-  (def- lit-slow ((s str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> (values Obj i64)
-    (if (fx>= i n) (values (PErr "pdf: unterminated literal string") n)
-      (let ((c (byte s i)))
-        (case c
-          ((92)
-           (let ((j (fx+ i 1)))
-             (if (fx>= j n) (values (PErr "pdf: unterminated literal string") n)
-               (let ((e (byte s j)))
-                 (case e
-                   ((110) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 10)))
-                   ((114) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 13)))
-                   ((116) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 9)))
-                   ((98) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 8)))
-                   ((102) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 12)))
-                   ((13) (lit-slow s (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)) n depth sb))
-                   ((10) (lit-slow s (fx+ j 1) n depth sb))
-                   ((48 49 50 51 52 53 54 55)
-                    (bind ((v i64) (k i64)) (octal-esc s j n 0 0) (lit-slow s k n depth (strbuf-push-byte! sb v))))
-                   (else (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb e))))))))
-          ((40) (lit-slow s (fx+ i 1) n (fx+ depth 1) (strbuf-push-byte! sb 40)))
-          ((41) (if (fx= depth 0) (values (PStr (strbuf-to-str sb)) (fx+ i 1))
-                  (lit-slow s (fx+ i 1) n (fx- depth 1) (strbuf-push-byte! sb 41))))
-          ((13) (lit-slow s (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) n depth
-                          (strbuf-push-byte! sb 10)))
-          (else (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb c)))))))
+  ;; Bulk-copies plain runs via 8-byte SWAR lit-plain-end + strbuf-push-slice!; strictly self-tail-recursive (O(1) stack).
+  (def- lit-slow ((s str) (i0 i64) (n i64) (depth i64) (sb !strbuf)) -> (values Obj i64)
+    (let ((i (lit-plain-end s i0 n)))
+      (cond
+        ((fx> i i0) (lit-slow s i n depth (strbuf-push-slice! sb s i0 i)))
+        ((fx>= i n) (values (PErr "pdf: unterminated literal string") n))
+        (t
+         (let ((c (byte s i)))
+           (case c
+             ((92)
+              (let ((j (fx+ i 1)))
+                (if (fx>= j n) (values (PErr "pdf: unterminated literal string") n)
+                  (let ((e (byte s j)))
+                    (case e
+                      ((110) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 10)))
+                      ((114) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 13)))
+                      ((116) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 9)))
+                      ((98) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 8)))
+                      ((102) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 12)))
+                      ((13) (lit-slow s (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)) n depth sb))
+                      ((10) (lit-slow s (fx+ j 1) n depth sb))
+                      ((48 49 50 51 52 53 54 55)
+                       (bind ((v i64) (k i64)) (octal-esc s j n 0 0) (lit-slow s k n depth (strbuf-push-byte! sb v))))
+                      (else (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb e))))))))
+             ((40) (lit-slow s (fx+ i 1) n (fx+ depth 1) (strbuf-push-byte! sb 40)))
+             ((41) (if (fx= depth 0) (values (PStr (strbuf-to-str sb)) (fx+ i 1))
+                     (lit-slow s (fx+ i 1) n (fx- depth 1) (strbuf-push-byte! sb 41))))
+             ((13) (lit-slow s (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) n depth
+                             (strbuf-push-byte! sb 10)))
+             (else (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb c)))))))))
 
   ;; Parses a literal string whose body starts at i (just after the opening parenthesis). The common case, no
   ;; backslash, nested parenthesis or CR before the closing parenthesis, is a single substring copy.
@@ -559,11 +615,19 @@
   ;; The escaped form of a name, including the leading slash.
   (def escape-name ((s str)) -> str (strbuf-to-str (name-into (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 47) s 0)))
 
-  ;; End of the run of bytes at or after i that need no escape (anything but parentheses, backslash and control
-  ;; bytes).
+  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; bytes 128..255
+  ;; stay plain). Uses strictly bounded 8-byte u64 SWAR (borrow/carry-free across all 256 byte values; O(1) stack).
   (def- plain-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 92)))))
-      (plain-end s (fx+ i 1) n) i))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (h (scan/swar8-u64 128))
+              (lt32 (u64-and (u64-and (u64-not (u64- (u64-or w h) (scan/swar8-u64 32))) (u64-not w)) h))
+              (spec (u64-or lt32 (u64-or (scan/swar8-eq w 40) (u64-or (scan/swar8-eq w 41) (scan/swar8-eq w 92))))))
+         (if (u64= spec (u64 0)) (plain-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
+      ((and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 92)))))
+       (plain-end s (fx+ i 1) n))
+      (t i)))
 
   ;; Writes one byte that needs an escape: parentheses and backslash with a backslash, CR/LF/TAB/BS/FF as letter
   ;; escapes, other control bytes as three-digit octal.
@@ -595,9 +659,15 @@
   ;; Exact length of (escape-literal s), parentheses included, computed without building it.
   (def literal-len ((s str)) -> i64 (lit-len-loop s 0 2))
 
-  ;; Sums literal-byte-len over s from i.
+  ;; Sums literal-byte-len over s from i, jumping over plain runs via 8-byte SWAR plain-end (O(1) stack).
   (def- lit-len-loop ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len s)) acc (lit-len-loop s (fx+ i 1) (fx+ acc (literal-byte-len (byte s i))))))
+    (let ((n (len s)))
+      (if (fx>= i n)
+        acc
+        (let ((j (plain-end s i n)))
+          (if (fx> j i)
+            (lit-len-loop s j (fx+ acc (fx- j i)))
+            (lit-len-loop s (fx+ i 1) (fx+ acc (literal-byte-len (byte s i)))))))))
 
   ;; Appends the escaped literal-string form "(...)" directly into sb.
   (def escape-literal-into! ((sb !strbuf) (s str)) -> !strbuf
@@ -662,5 +732,4 @@
     (ser-loop sb (list (SObj o))))
 
   ;; The serialized form of an object.
-  (def serialize ((o Obj)) -> str (strbuf-to-str (serialize-into (strbuf-new 64) o)))
-  )
+  (def serialize ((o Obj)) -> str (strbuf-to-str (serialize-into (strbuf-new 64) o))))
