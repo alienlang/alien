@@ -1753,7 +1753,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-aes256-cbc-encrypt`](../src/xa_air_rt_w1_data_sha1.aln#L321):**
   - **Signature:** `(bytes-aes256-cbc-encrypt key iv blocks)`
   - **Cap:** `pure`
-  - **Description:** Raw unpadded FIPS 197 / NIST SP 800-38A AES-256-CBC encryption (`32`-byte key, fresh unpredictable `16`-byte IV per message, `len(blocks)` a multiple of `16` up to `256 MiB`). Dispatches to the `--ct-leaf`-audited `rt_aead_aes256_cbc_hw` leaf (register-resident AES-NI on x86-64, AESE/AESMC on AArch64, lazily tree-shaken so non-CBC AOT/ELF/object/ACR binaries add `0 B`, full vector/frame wipe) or the constant-time Boyar-Peralta bitsliced portable fallback (`ALIEN_NO_HW_AEAD=1`, Wasm32). Unauthenticated: pair with Encrypt-then-MAC (see `lib/crypto_stream.aln`). Invalid types or bounds are fatal.
+  - **Description:** Raw unpadded FIPS 197 / NIST SP 800-38A AES-256-CBC encryption (`32`-byte key, fresh unpredictable `16`-byte IV per message, `len(blocks)` a multiple of `16` up to `256 MiB`). Dispatches to the `--ct-leaf`-audited `rt_aead_aes256_cbc_hw` leaf (register-resident AES-NI on x86-64, AESE/AESMC on AArch64, lazily tree-shaken so non-CBC AOT/ELF/object/ACR binaries add `0 B`, full vector/frame wipe) or the constant-time Boyar-Peralta bitsliced portable fallback (`ALIEN_NO_HW_AEAD=1`, Wasm32). Unauthenticated: pair with Encrypt-then-MAC (see [`lib/crypto_stream.aln`](../lib/crypto_stream.aln)). Invalid types or bounds are fatal.
 - **[`bytes-aes256-cbc-decrypt`](../src/xa_air_rt_w1_data_sha1.aln#L323):**
   - **Signature:** `(bytes-aes256-cbc-decrypt key iv blocks)`
   - **Cap:** `pure`
@@ -1928,7 +1928,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L116):**
   - **Signature:** `(bytes-aes256-gcm-siv-seal key nonce aad pt)`
   - **Cap:** `pure`
-  - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` (`src/xa_comp_aead_simd_x64.aln`, `--ct-leaf` audited) with a portable constant-time fallback.
+  - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` ([`src/xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln), `--ct-leaf` audited) with a portable constant-time fallback.
 - **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L126):**
   - **Signature:** `(bytes-aes256-gcm-siv-open key nonce aad ct-tag)`
   - **Cap:** `pure`
@@ -2075,7 +2075,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Description:** Zero-copy stack-only RFC 5869 HKDF-SHA256 and RFC 8446 / RFC 9001 TLS 1.3 & QUIC `HKDF-Expand-Label` (`prk-len >= 32`, `okm-len <= 8160`, `1 <= label-len <= 249`, `ctx-len <= 255`) with zero heap allocation, single-midstate multi-block streaming, overlap validation (`-1`), and DSE-immune stack scrub.
 
 - The AEAD and block-cipher builtins (`bytes-aes128-*`, `bytes-aes256-cbc-*`, `bytes-aes256-ecb-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the `secret-slot-*` builtins, the 38 zero-copy `ffi-*` crypto builtins (one-shot AEAD/open-noclobb/SHA-256/HMAC-SHA256/HMAC-trunc/AES-ECB/ChaCha20, pre-expanded AES-128/256 ECB/GCM contexts, and HKDF-SHA256), `bytes-hkdf-sha256-{expand,expand-label}`, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-sha256-midstate`/`bytes-sha256-compress`/`bytes-sha256-from-midstate`, `bytes-modexp-ct`, `bytes-modexp-ct-x2`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` (and non-bound entries fail closed in `alien-eval`; `bytes-sha256-slice`, `bytes-chacha20-block`, `bytes-chacha20-xor`, `bytes-hkdf-sha256-{expand,expand-label}`, and `secret-slot-aes{128,256}-ecb{,-into}` / `secret-slot-aes128-{ecb-u64,hp-mask5}` are bound in `alien-eval`).
-- The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
+- The TLS 1.3 stack in [`lib/acr_tls.aln`](../lib/acr_tls.aln) uses the AEAD builtins for record protection and [`lib/acr_tls_psk.aln`](../lib/acr_tls_psk.aln) for RFC 8446 session tickets.
 
 ---
 
@@ -3382,7 +3382,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`prof`:**
   - **File:** [`lib/prof.aln`](../lib/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)
-  - **Key Exports & Role:** Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing `tools/scripts/alien-flamegraph.aln`.
+  - **Key Exports & Role:** Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing [`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln).
 
 ---
 
