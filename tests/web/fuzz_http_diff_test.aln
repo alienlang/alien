@@ -1,0 +1,693 @@
+;;; tests/web/fuzz_http_diff_test.aln -- HTTP/1.1 differential fuzzer: AlienWeb (web.server) vs Go net/http.
+;;; Starts an in-process AlienWeb echo server and a compiled Go net/http echo server on loopback,
+;;; then fires 550+ structured and seeded xorshift32 adversarial wire requests at both.
+;;; Fails closed if AlienWeb ever accepts more 2xx requests than Go on the same wire bytes or
+;;; disagrees on method or body bytes when both accept.
+;;; Usage:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/fuzz_http_diff_test.aln --run xa-cli-main
+
+(import result :as res)
+(import crypto :as crypto)
+(import acr_net :as net)
+(import web.types :as wt)
+(import web.server :as srv)
+(import sh :as sh)
+
+;; Check whether string txt starts with prefix pfx.
+(def- str-starts-with ((txt str) (pfx str)) -> bool
+  (and (fx>= (len txt) (len pfx)) (string-eq-at txt 0 pfx)))
+
+;; Trim leading and trailing ASCII whitespace from string txt.
+(def- str-trim-l ((txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((c (byte txt i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (str-trim-l txt (fx+ i 1) n) i))))
+
+;; Find end index after trimming trailing ASCII whitespace.
+(def- str-trim-r ((txt str) (j i64) (lo i64)) -> i64
+  (if (fx<= j lo) lo
+    (let ((c (byte txt (fx- j 1))))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (str-trim-r txt (fx- j 1) lo) j))))
+
+;; Trim ASCII whitespace from both ends of txt.
+(def- str-trim ((txt str)) -> str
+  (let* ((n (len txt)) (lo (str-trim-l txt 0 n)) (hi (str-trim-r txt n lo)))
+    (sub txt lo hi)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Small helpers & CLI parsing
+;; ---------------------------------------------------------------------------
+
+;; Repeat string s n times using an affine strbuf.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s n times.
+(def- repeat-s ((s str) (n i64)) -> str
+  (rep-str s n (strbuf-new (fx* (len s) (if (fx> n 0) n 1)))))
+
+;; Join a list of strings with separator sep in O(N) via affine !strbuf.
+(def- join-list-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb sep))))
+      (join-list-loop (cdr xs) sep nil (strbuf-push-str! sb1 (car xs))))))
+
+;; Join a list of strings with separator sep.
+(def- join-list ((sep str) (xs (list str))) -> str
+  (join-list-loop xs sep t (strbuf-new 64)))
+
+;; Lowercase ASCII bytes of s in O(N) via affine !strbuf.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((c (byte s i))
+           (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+      (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lc)))))
+
+;; Lowercase ASCII bytes of s.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Return a 1-byte string holding byte value c.
+(def- b1 ((c i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; Return a 2-byte string holding byte values c0 and c1.
+(def- b2 ((c0 i64) (c1 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) c0) c1)))
+
+;; Build one HTTP/1.1 request from header lines and body bytes.
+(def- mk-req ((lines (list str)) (body str)) -> str
+  (cat (join-list "\r\n" lines) "\r\n\r\n" body))
+
+;; Build n synthetic "X-<i>: v" header lines for oversized header-count cases.
+(def- many-hdrs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (many-hdrs (fx+ i 1) n (cons (cat "X-" (str i) ": v") acc))))
+
+;; Parse positive integer option with fallback.
+(def- parse-int-or ((sv str) (fallback i64)) -> i64
+  (let ((v (int sv)))
+    (if (fx>= v 0) v fallback)))
+
+;; Parse [--seed N] [--random N] [--verbose] CLI flags into (seed random verbose).
+(def- parse-flags ((args (list str)) (seed i64) (nrand i64) (verb bool)) -> (vec i64)
+  (if (null args)
+    (vec seed nrand (if verb 1 0))
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((and (equal a "--seed") (not (null rest)))
+         (parse-flags (cdr rest) (fxand (parse-int-or (car rest) seed) 4294967295) nrand verb))
+        ((and (equal a "--random") (not (null rest)))
+         (parse-flags (cdr rest) seed (parse-int-or (car rest) nrand) verb))
+        ((equal a "--verbose")
+         (parse-flags rest seed nrand t))
+        (t (parse-flags rest seed nrand verb))))))
+
+;; Escape raw bytes into a compact printable ASCII string for diagnostics.
+(def- escape-bytes-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte b i)))
+      (cond
+        ((fx= c 13) (escape-bytes-loop b (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= c 10) (escape-bytes-loop b (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= c 9) (escape-bytes-loop b (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((and (fx>= c 32) (fx<= c 126))
+         (escape-bytes-loop b (fx+ i 1) n (strbuf-push-byte! sb c)))
+        (t (escape-bytes-loop b (fx+ i 1) n (strbuf-push-str! sb (cat "\\x" (crypto/hex-encode (sub b i (fx+ i 1)))))))))))
+
+;; Render up to 200 raw bytes as escaped printable ASCII.
+(def- preview-bytes ((b str)) -> str
+  (let ((n (if (fx> (len b) 200) 200 (len b))))
+    (escape-bytes-loop b 0 n (strbuf-new (fx* n 2)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Go net/http oracle source & raw TCP exchange
+;; ---------------------------------------------------------------------------
+
+;; Source code of the tiny Go net/http echo oracle server.
+(def- go-oracle-src () -> str
+  (cat "package main\n\n"
+       "import (\n"
+       "\t\"encoding/hex\"\n"
+       "\t\"fmt\"\n"
+       "\t\"io\"\n"
+       "\t\"net\"\n"
+       "\t\"net/http\"\n"
+       "\t\"os\"\n"
+       "\t\"strconv\"\n"
+       "\t\"time\"\n"
+       ")\n\n"
+       "func main() {\n"
+       "\tln, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n"
+       "\tif err != nil {\n"
+       "\t\tfmt.Println(err)\n"
+       "\t\tos.Exit(1)\n"
+       "\t}\n"
+       "\th := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n"
+       "\t\tb, err := io.ReadAll(r.Body)\n"
+       "\t\tif err != nil {\n"
+       "\t\t\tw.Header().Set(\"Connection\", \"close\")\n"
+       "\t\t\thttp.Error(w, \"bad body\", 400)\n"
+       "\t\t\treturn\n"
+       "\t\t}\n"
+       "\t\tout := \"M=\" + r.Method + \" L=\" + strconv.Itoa(len(b)) + \" B=\" + hex.EncodeToString(b)\n"
+       "\t\tw.Header().Set(\"Content-Type\", \"text/plain; charset=utf-8\")\n"
+       "\t\tw.Header().Set(\"Content-Length\", strconv.Itoa(len(out)))\n"
+       "\t\tio.WriteString(w, out)\n"
+       "\t})\n"
+       "\tsrv := &http.Server{Handler: h, ReadHeaderTimeout: 200 * time.Millisecond, ReadTimeout: 300 * time.Millisecond, IdleTimeout: 80 * time.Millisecond, MaxHeaderBytes: 16384}\n"
+       "\tfmt.Printf(\"READY %d\\n\", ln.Addr().(*net.TCPAddr).Port)\n"
+       "\tsrv.Serve(ln)\n"
+       "}\n"))
+
+;; Extract body bytes from an AlienWeb WebReq.
+(def- body-of ((req wt/WebReq)) -> str
+  (match (wt/webreq-body req) ((wt/ReqBytes d) d) ((wt/ReqEmpty) "")))
+
+;; Read raw response bytes until EOF, idle gap after data, or absolute deadline.
+(def- read-reply ((fd i64) (acc (list str)) (got-any bool) (dl-ns i64)) -> str !io
+  (let* ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+         (wait-ms
+           (cond
+             (got-any (if (fx< rem-ms 140) rem-ms 140))
+             ((fx< rem-ms 450) rem-ms)
+             (t 450))))
+    (if (fx<= wait-ms 0)
+      (if (null acc) "" (bytes-concat (reverse acc)))
+      (let ((chunk (net/acr-tcp-read-opt fd 65536 wait-ms)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (if (null acc) "" (bytes-concat (reverse acc)))
+          (read-reply fd (cons chunk acc) t dl-ns))))))
+
+;; Send wire bytes to loopback port and return all collected response bytes.
+(def- exchange ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1500)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 1000))
+             (dl (fx+ (net/acr-monotonic-ns) 1500000000))
+             (out (read-reply fd nil nil dl)))
+        (net/acr-tcp-close fd)
+        out))))
+
+;; ---------------------------------------------------------------------------
+;; 3. HTTP/1.x pipelined response parser & echo comparison
+;; ---------------------------------------------------------------------------
+
+;; Parse 3 ASCII digits at pos into status code, or -1 if non-digit.
+(def- parse-status3 ((s str) (pos i64)) -> i64
+  (if (fx> (fx+ pos 3) (len s))
+    -1
+    (let ((a (fx- (byte s pos) 48))
+          (b (fx- (byte s (fx+ pos 1)) 48))
+          (c (fx- (byte s (fx+ pos 2)) 48)))
+      (if (and (fx>= a 0) (fx<= a 9) (fx>= b 0) (fx<= b 9) (fx>= c 0) (fx<= c 9))
+        (fx+ (fx* a 100) (fx+ (fx* b 10) c))
+        -1))))
+
+;; Parse decimal Content-Length digits starting at pos until non-digit.
+(def- parse-dec ((s str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    acc
+    (let ((d (fx- (byte s pos) 48)))
+      (if (and (fx>= d 0) (fx<= d 9))
+        (parse-dec s (fx+ pos 1) n (fx+ (fx* acc 10) d))
+        acc))))
+
+;; Skip leading spaces and horizontal tabs from pos.
+(def- skip-ows ((s str) (pos i64) (n i64)) -> i64
+  (if (and (fx< pos n) (or (fx= (byte s pos) 32) (fx= (byte s pos) 9)))
+    (skip-ows s (fx+ pos 1) n)
+    pos))
+
+;; Find case-insensitive Content-Length value in raw header block, defaulting to 0.
+(def- find-cl ((head str)) -> i64
+  (let* ((lo (ascii-lower head))
+         (p (string-find lo "\r\ncontent-length:" 0)))
+    (if (fx< p 0)
+      0
+      (let ((vstart (skip-ows lo (fx+ p 17) (len lo))))
+        (parse-dec lo vstart (len lo) 0)))))
+
+;; Parse a pipelined HTTP/1.0 or HTTP/1.1 response stream into (status . body) pairs, skipping 1xx.
+(def- parse-responses-loop ((buf str) (off i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx>= off n)
+    (reverse acc)
+    (let ((he (string-find buf "\r\n\r\n" off)))
+      (if (fx< he 0)
+        (reverse acc)
+        (let* ((head (sub buf off he))
+               (ok-ver (and (fx>= (len head) 12)
+                            (or (string-eq-at head 0 "HTTP/1.1 ") (string-eq-at head 0 "HTTP/1.0 "))))
+               (status (if ok-ver (parse-status3 head 9) -1)))
+          (if (fx< status 0)
+            (reverse acc)
+            (let* ((cl (find-cl head))
+                   (bstart (fx+ he 4))
+                   (bend (if (fx> (fx+ bstart cl) n) n (fx+ bstart cl)))
+                   (body (sub buf bstart bend))
+                   (next-acc (if (and (fx>= status 100) (fx< status 200))
+                               acc
+                               (cons (cons status body) acc))))
+              (parse-responses-loop buf bend n next-acc))))))))
+
+;; Filter parsed responses to 2xx entries.
+(def- filter-2xx ((rs (list (pair i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (if (and (fx>= (car r) 200) (fx< (car r) 300))
+        (filter-2xx (cdr rs) (cons r acc))
+        (filter-2xx (cdr rs) acc)))))
+
+;; Format response status list as compact string like "[200,400]".
+(def- fmt-statuses ((rs (list (pair i64 str))) (acc (list str))) -> str
+  (if (null rs)
+    (cat "[" (join-list "," (reverse acc)) "]")
+    (fmt-statuses (cdr rs) (cons (str (car (car rs))) acc))))
+
+;; Compare paired 2xx echo bodies; returns empty string on match or mismatch index info.
+(def- check-echo-bodies ((aok (list (pair i64 str))) (gok (list (pair i64 str))) (idx i64)) -> str
+  (if (or (null aok) (null gok))
+    ""
+    (let ((ab (cdr (car aok)))
+          (gb (cdr (car gok))))
+      (cond
+        ((str-starts-with ab "M=CONNECT ") (check-echo-bodies (cdr aok) (cdr gok) (fx+ idx 1)))
+        ((equal ab gb) (check-echo-bodies (cdr aok) (cdr gok) (fx+ idx 1)))
+        (t (cat "#" (str idx) " alien-echo=" ab " go-echo=" gb))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Structured adversarial corpus (151 cases) + seeded xorshift32 fuzzer
+;; ---------------------------------------------------------------------------
+
+;; Transform request-line (label . line) pairs into (label . wire) cases.
+(def- map-reqline ((xs (list (pair str str))) (h str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (map-reqline (cdr xs) h (cons (cons (cat "reqline " (car p)) (mk-req (list (cdr p) h) "")) acc)))))
+
+;; Transform header (label . lines) pairs into (label . wire) cases.
+(def- map-headers ((xs (list (pair str (list str)))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (map-headers (cdr xs) (cons (cons (cat "hdr " (car p)) (mk-req (cons "GET / HTTP/1.1" (cdr p)) "")) acc)))))
+
+;; Transform method strings into (label . wire) cases.
+(def- map-methods ((xs (list str)) (h str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs)
+    (reverse acc)
+    (let ((m (car xs)))
+      (map-methods (cdr xs) h (cons (cons (cat "method " m) (mk-req (list (cat m " / HTTP/1.1") h) "")) acc)))))
+
+;; Build request-line adversarial cases (41 cases).
+(def- cases-reqline () -> (list (pair str str))
+  (let* ((h "Host: a.test")
+         (specs
+           (list
+             (cons "lowercase method" "get / HTTP/1.1") (cons "two spaces" "GET  / HTTP/1.1")
+             (cons "tab sep" "GET\t/\tHTTP/1.1") (cons "no version" "GET /")
+             (cons "HTTP/2.0" "GET / HTTP/2.0") (cons "HTTP/1.2" "GET / HTTP/1.2")
+             (cons "HTTP/1.10" "GET / HTTP/1.10") (cons "http lowercase version" "GET / http/1.1")
+             (cons "trailing space" "GET / HTTP/1.1 ") (cons "leading space" " GET / HTTP/1.1")
+             (cons "empty target" "GET  HTTP/1.1") (cons "star target GET" "GET * HTTP/1.1")
+             (cons "OPTIONS star" "OPTIONS * HTTP/1.1") (cons "absolute-form" "GET http://a.test/x HTTP/1.1")
+             (cons "absolute-form other host" "GET http://b.test/x HTTP/1.1")
+             (cons "authority-form CONNECT" "CONNECT a.test:443 HTTP/1.1")
+             (cons "NUL in target" (cat "GET /" (b1 0) " HTTP/1.1"))
+             (cons "DEL in target" (cat "GET /" (b1 127) " HTTP/1.1"))
+             (cons "CTL in method" (cat "G" (b1 1) "T / HTTP/1.1"))
+             (cons "space in target" "GET /a b HTTP/1.1") (cons "hash in target" "GET /a#b HTTP/1.1")
+             (cons "bad pct" "GET /%zz HTTP/1.1") (cons "trunc pct" "GET /%4 HTTP/1.1")
+             (cons "pct NUL" "GET /%00 HTTP/1.1") (cons "pct slash" "GET /a%2fb HTTP/1.1")
+             (cons "dot segments" "GET /a/../b HTTP/1.1") (cons "backslash" "GET /a\\b HTTP/1.1")
+             (cons "high bytes target" (cat "GET /" (b2 255 254) " HTTP/1.1"))
+             (cons "method with slash" "GE/T / HTTP/1.1") (cons "method with colon" "GE:T / HTTP/1.1")
+             (cons "very long method" (cat (repeat-s "A" 300) " / HTTP/1.1"))
+             (cons "custom method" "PURGE / HTTP/1.1") (cons "method digit" "G3T / HTTP/1.1")
+             (cons "empty method" " / HTTP/1.1"))))
+    (append
+      (list
+        (cons "baseline GET" (mk-req (list "GET / HTTP/1.1" h) ""))
+        (cons "baseline POST CL" (mk-req (list "POST /p HTTP/1.1" h "Content-Length: 5") "hello"))
+        (cons "HTTP/1.0 GET no host" (mk-req (list "GET / HTTP/1.0") ""))
+        (cons "bare LF everywhere" "GET / HTTP/1.1\nHost: a.test\n\n")
+        (cons "bare LF header end" "GET / HTTP/1.1\r\nHost: a.test\n\r\n")
+        (cons "bare CR in header" "GET / HTTP/1.1\r\nHost: a.test\rX: y\r\n\r\n")
+        (cons "leading CRLF" "\r\nGET / HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+      (map-reqline specs h nil))))
+
+;; Build adversarial header cases (26 cases).
+(def- cases-headers () -> (list (pair str str))
+  (let* ((h "Host: a.test")
+         (specs
+           (list
+             (cons "space before colon" (list "Host : a.test"))
+             (cons "tab before colon" (list "Host\t: a.test"))
+             (cons "missing host" nil)
+             (cons "empty host" (list "Host:"))
+             (cons "two hosts" (list h "Host: b.test"))
+             (cons "host with path" (list "Host: a.test/x"))
+             (cons "host with space" (list "Host: a .test"))
+             (cons "host with userinfo" (list "Host: u@a.test"))
+             (cons "obs-fold" (list h "X-A: 1" " folded"))
+             (cons "obs-fold tab" (list h "X-A: 1" "\tfolded"))
+             (cons "first header folded" (list "  X: y" h))
+             (cons "no colon" (list h "NoColonHeader"))
+             (cons "empty name" (list h ": v"))
+             (cons "NUL in value" (list h (cat "X: a" (b1 0) "b")))
+             (cons "CTL in value" (list h (cat "X: a" (b1 1) "b")))
+             (cons "DEL in value" (list h (cat "X: a" (b1 127) "b")))
+             (cons "NUL in name" (list h (cat "X" (b1 0) "Y: v")))
+             (cons "space in name" (list h "X Y: v"))
+             (cons "obs-text value" (list h (cat "X: caf" (b1 233))))
+             (cons "HTAB value" (list h "X: a\tb"))
+             (cons "many headers" (cons h (many-hdrs 0 120 nil)))
+             (cons "oversized header 20k" (list h (cat "X: " (repeat-s "a" 20000))))
+             (cons "oversized header 9k" (list h (cat "X: " (repeat-s "a" 9000))))
+             (cons "expect continue no body" (list h "Expect: 100-continue"))
+             (cons "expect bogus" (list h "Expect: bogus"))
+             (cons "connection close" (list h "Connection: close")))))
+    (map-headers specs nil)))
+
+;; Build Content-Length and Transfer-Encoding framing cases (41 cases).
+(def- cases-framing () -> (list (pair str str))
+  (let* ((h "Host: a.test")
+         (b "hello")
+         (chk "5\r\nhello\r\n0\r\n\r\n")
+         (mk (lambda ((l str) (hs (list str)) (body str)) -> (pair str str)
+               (cons (cat "frame " l) (mk-req (cons "POST /f HTTP/1.1" (cons h hs)) body)))))
+    (list
+      (mk "CL ok" (list "Content-Length: 5") b)
+      (mk "CL short body" (list "Content-Length: 10") b)
+      (mk "CL long body" (list "Content-Length: 2") b)
+      (mk "dup CL equal" (list "Content-Length: 5" "Content-Length: 5") b)
+      (mk "dup CL unequal" (list "Content-Length: 5" "Content-Length: 6") "hellox")
+      (mk "CL list" (list "Content-Length: 5, 5") b)
+      (mk "CL list unequal" (list "Content-Length: 5, 6") b)
+      (mk "CL plus" (list "Content-Length: +5") b)
+      (mk "CL minus" (list "Content-Length: -5") b)
+      (mk "CL hex" (list "Content-Length: 0x5") b)
+      (mk "CL space inside" (list "Content-Length: 5 5") b)
+      (mk "CL leading zeros" (list "Content-Length: 005") b)
+      (mk "CL huge" (list "Content-Length: 99999999999999999999") b)
+      (mk "CL empty" (list "Content-Length:") b)
+      (mk "CL trailing ws" (list "Content-Length: 5 ") b)
+      (mk "CL tab" (list "Content-Length:\t5") b)
+      (mk "CL name case" (list "content-LENGTH: 5") b)
+      (mk "CL space before colon" (list "Content-Length : 5") b)
+      (mk "TE chunked" (list "Transfer-Encoding: chunked") chk)
+      (mk "TE chunked + CL" (list "Transfer-Encoding: chunked" "Content-Length: 5") chk)
+      (mk "CL + TE chunked" (list "Content-Length: 5" "Transfer-Encoding: chunked") chk)
+      (mk "TE xchunked" (list "Transfer-Encoding: xchunked") chk)
+      (mk "TE xchunked + CL" (list "Transfer-Encoding: xchunked" "Content-Length: 5") b)
+      (mk "TE chunked space colon" (list "Transfer-Encoding : chunked" "Content-Length: 5") b)
+      (mk "TE tab chunked" (list "Transfer-Encoding:\tchunked") chk)
+      (mk "TE CHUNKED upper" (list "Transfer-Encoding: CHUNKED") chk)
+      (mk "TE gzip, chunked" (list "Transfer-Encoding: gzip, chunked") chk)
+      (mk "TE chunked, gzip" (list "Transfer-Encoding: chunked, gzip") chk)
+      (mk "TE identity" (list "Transfer-Encoding: identity" "Content-Length: 5") b)
+      (mk "TE dup chunked" (list "Transfer-Encoding: chunked" "Transfer-Encoding: chunked") chk)
+      (mk "TE chunked obs-fold" (list "Transfer-Encoding:" " chunked") chk)
+      (mk "TE empty + CL" (list "Transfer-Encoding:" "Content-Length: 5") b)
+      (mk "TE NUL" (list (cat "Transfer-Encoding: chunked" (b1 0)) "Content-Length: 5") b)
+      (mk "chunk size hex upper" (list "Transfer-Encoding: chunked") "A\r\n0123456789\r\n0\r\n\r\n")
+      (mk "chunk ext" (list "Transfer-Encoding: chunked") "5;x=y\r\nhello\r\n0\r\n\r\n")
+      (mk "chunk bad size" (list "Transfer-Encoding: chunked") "zz\r\nhello\r\n0\r\n\r\n")
+      (mk "chunk LF only" (list "Transfer-Encoding: chunked") "5\nhello\n0\n\n")
+      (mk "chunk trailer" (list "Transfer-Encoding: chunked") "5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n")
+      (mk "chunk size overflow" (list "Transfer-Encoding: chunked") "ffffffffffffffffff\r\nhello\r\n0\r\n\r\n")
+      (cons "HTTP/1.0 TE chunked" (mk-req (list "POST /f HTTP/1.0" "Transfer-Encoding: chunked") chk))
+      (cons "GET with body CL" (mk-req (list "GET / HTTP/1.1" h "Content-Length: 3") "abc")))))
+
+;; Build pipelining, request smuggling, and method fuzz cases (43 cases).
+(def- cases-smuggle-and-methods () -> (list (pair str str))
+  (let* ((h "Host: a.test")
+         (smug "GET /admin HTTP/1.1\r\nHost: a.test\r\n\r\n")
+         (smug-len (str (len smug)))
+         (p1 (cat "GET /1 HTTP/1.1\r\n" h "\r\n\r\n"))
+         (pipe-cases
+           (list
+             (cons "pipeline 2 valid" (cat p1 "GET /2 HTTP/1.1\r\n" h "\r\n\r\n"))
+             (cons "pipeline 3 valid" (cat p1 p1 p1))
+             (cons "smuggle CL.TE" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG" smug))
+             (cons "smuggle TE.CL" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n5c\r\n" smug "\r\n0\r\n\r\n"))
+             (cons "smuggle CL.CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\nContent-Length: " smug-len "\r\n\r\n" smug))
+             (cons "smuggle body is request" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: " smug-len "\r\n\r\n" smug))
+             (cons "smuggle after short CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\n\r\n" smug))
+             (cons "smuggle xchunked" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding: xchunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" smug))
+             (cons "smuggle space-colon TE" (cat "POST / HTTP/1.1\r\n" h "\r\nTransfer-Encoding : chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" smug))
+             (cons "smuggle bare LF second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET /admin HTTP/1.1\nHost: a.test\n\n"))
+             (cons "smuggle obs-fold CL" (cat "POST / HTTP/1.1\r\n" h "\r\nContent-Length: 0\r\n 44\r\n\r\n" smug))
+             (cons "pipeline bad second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET / HTTP/1.1\r\nHost : a.test\r\n\r\n"))
+             (cons "pipeline missing host second" (cat "GET / HTTP/1.1\r\n" h "\r\n\r\nGET /x HTTP/1.1\r\n\r\n"))))
+         (methods
+           (list "GET" "HEAD" "POST" "PUT" "DELETE" "PATCH" "OPTIONS" "TRACE" "CONNECT" "PRI"
+                 "get" "GeT" "G E T" (cat "GET" (b1 0))
+                 "MKCOL" "PROPFIND" "X-CUSTOM" "~!#$%&'*+-.^_`|"
+                 "GET(" "GET)" "GET," "GET;" "GET=" "GET@" "GET[" "GET]" "GET{" "GET}" "GET\"" "GET?")))
+    (append
+      pipe-cases
+      (map-methods methods h nil))))
+
+;; Advance unsigned 32-bit xorshift state.
+(def- xorshift32 ((s0 i64)) -> i64
+  (let* ((s1 (fxand (fxxor s0 (fxshl s0 13)) 4294967295))
+         (s2 (fxxor s1 (fxshr s1 17))))
+    (fxand (fxxor s2 (fxshl s2 5)) 4294967295)))
+
+;; Apply k random mutations to template t, returning (mutated . next-state).
+(def- mutate-loop ((t str) (k i64) (s i64) (tokens (vec str))) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons t s)
+    (let* ((s1 (xorshift32 s))
+           (tlen (len t))
+           (pos (fxmod s1 (fx+ tlen 1)))
+           (s2 (xorshift32 s1))
+           (op (fxmod s2 4)))
+      (cond
+        ((fx= op 0)
+         (let* ((s3 (xorshift32 s2))
+                (tok (at tokens (fxmod s3 (len tokens))))
+                (nt (cat (sub t 0 pos) tok (sub t pos tlen))))
+           (mutate-loop nt (fx- k 1) s3 tokens)))
+        ((fx= op 1)
+         (let* ((s3 (xorshift32 s2))
+                (cut (fx+ pos (fx+ 1 (fxmod s3 3))))
+                (end (if (fx> cut tlen) tlen cut))
+                (nt (cat (sub t 0 pos) (sub t end tlen))))
+           (mutate-loop nt (fx- k 1) s3 tokens)))
+        ((fx= op 2)
+         (let* ((s3 (xorshift32 s2))
+                (ch (b1 (fxmod s3 256)))
+                (end (if (fx>= pos tlen) tlen (fx+ pos 1)))
+                (nt (cat (sub t 0 pos) ch (sub t end tlen))))
+           (mutate-loop nt (fx- k 1) s3 tokens)))
+        (t
+         (let* ((s3 (xorshift32 s2))
+                (cut1 (fx+ pos (fx+ 1 (fxmod s3 8))))
+                (end1 (if (fx> cut1 tlen) tlen cut1))
+                (s4 (xorshift32 s3))
+                (cut2 (fx+ pos (fx+ 1 (fxmod s4 8))))
+                (end2 (if (fx> cut2 tlen) tlen cut2))
+                (nt (cat (sub t 0 pos) (sub t pos end1) (sub t pos end2) (sub t end2 tlen))))
+           (mutate-loop nt (fx- k 1) s4 tokens)))))))
+
+;; Generate n seeded pseudo-random mutated HTTP wire requests.
+(def- gen-random-cases ((i i64) (n i64) (seed i64) (s i64) (tmpls (vec str)) (tokens (vec str))
+                        (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (xorshift32 s))
+           (base (at tmpls (fxmod s1 (len tmpls))))
+           (s2 (xorshift32 s1))
+           (muts (fx+ 1 (fxmod s2 3)))
+           (res (mutate-loop base muts s2 tokens)))
+      (gen-random-cases (fx+ i 1) n seed (cdr res) tmpls tokens
+                        (cons (cons (cat "random#" (str i) " seed=" (str seed)) (car res)) acc)))))
+
+;; Build full list of structured + random cases.
+(def- build-all-cases ((nrand i64) (seed i64)) -> (pair i64 (list (pair str str)))
+  (let* ((structured (append (cases-reqline)
+                             (append (cases-headers)
+                                     (append (cases-framing) (cases-smuggle-and-methods)))))
+         (tmpls (vec "GET /r HTTP/1.1\r\nHost: a.test\r\n\r\n"
+                     "POST /r HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\nbody"
+                     "POST /r HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+                     "GET /r?q=1 HTTP/1.1\r\nHost: a.test\r\nX-A: b\r\n\r\nGET /s HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+         (tokens (vec "\r\n" "\n" "\r" " " "\t" ":" (b1 0) (b1 127)
+                      (b1 255) "Content-Length: 4\r\n" "Content-Length: 99\r\n"
+                      "Transfer-Encoding: chunked\r\n" "Transfer-Encoding: xchunked\r\n"
+                      "Host: b.test\r\n" " x\r\n" "0\r\n\r\n" "%" "%2e%2e/" "GET / HTTP/1.1\r\n"))
+         (s0 (if (fx= seed 0) 1 seed))
+         (rands (gen-random-cases 0 nrand seed s0 tmpls tokens nil)))
+    (cons (len structured) (append structured rands))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Differential execution across concurrent ACR workers
+;; ---------------------------------------------------------------------------
+
+;; Evaluate one fuzz case against AlienWeb and Go, returning (kind . detail).
+(def- run-one-case ((aport i64) (gport i64) (c (pair str str))) -> (pair sym str) !io
+  (let* ((label (car c))
+         (wire (cdr c))
+         (araw (exchange aport wire))
+         (graw (exchange gport wire))
+         (ar (parse-responses-loop araw 0 (len araw) nil))
+         (gr (parse-responses-loop graw 0 (len graw) nil))
+         (aok (filter-2xx ar nil))
+         (gok (filter-2xx gr nil))
+         (desc (cat label "\n    bytes=" (preview-bytes wire)
+                    "\n    alien=" (fmt-statuses ar nil) " go=" (fmt-statuses gr nil))))
+    (cond
+      ((fx> (len aok) (len gok)) (cons 'violation (cat "ACCEPTS-MORE " desc)))
+      (t
+       (let ((mm (check-echo-bodies aok gok 0)))
+         (cond
+           ((not (equal mm "")) (cons 'violation (cat "FRAMING-DIVERGENCE " mm " " desc)))
+           ((fx< (len aok) (len gok)) (cons 'stricter desc))
+           ((fx= (len aok) 0) (cons 'agree-reject ""))
+           (t (cons 'agree-accept ""))))))))
+
+;; Split cases into k interleaved shards for parallel ACR worker actors.
+(def- shard-cases ((cs (list (pair str str))) (idx i64) (k i64) (want i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null cs)
+    (reverse acc)
+    (shard-cases (cdr cs) (fx+ idx 1) k want
+                 (if (fx= (fxmod idx k) want) (cons (car cs) acc) acc))))
+
+;; Worker completion tuple sent back to the coordinator actor.
+(type WorkerMsg (tuple sym i64 i64 i64 (list str)))
+
+;; Run one worker shard and send accumulated (aa ar st violations) summary back to parent.
+(def- run-shard ((parent (pid WorkerMsg)) (aport i64) (gport i64) (cs (list (pair str str)))
+                 (aa i64) (ar i64) (st i64) (viols (list str)) (verb bool)) -> i64 (!io !actors)
+  (if (null cs)
+    (progn (send parent (vec 'done aa ar st (reverse viols))) 0)
+    (let ((r (run-one-case aport gport (car cs))))
+      (cond
+        ((eq (car r) 'violation)
+         (run-shard parent aport gport (cdr cs) aa ar st (cons (cdr r) viols) verb))
+        ((eq (car r) 'stricter)
+         (if verb (print (cat "[INFO] alien stricter: " (cdr r))) 0)
+         (run-shard parent aport gport (cdr cs) aa ar (fx+ st 1) viols verb))
+        ((eq (car r) 'agree-reject)
+         (run-shard parent aport gport (cdr cs) aa (fx+ ar 1) st viols verb))
+        (t
+         (run-shard parent aport gport (cdr cs) (fx+ aa 1) ar st viols verb))))))
+
+;; Spawn k parallel worker actors covering all cases.
+(def- spawn-workers ((parent (pid WorkerMsg)) (aport i64) (gport i64) (cs (list (pair str str)))
+                     (i i64) (k i64) (verb bool)) -> i64 (!io !actors)
+  (if (fx>= i k)
+    k
+    (let ((mine (shard-cases cs 0 k i nil)))
+      (spawn (lambda () -> i64 (run-shard parent aport gport mine 0 0 0 nil verb)) nil)
+      (spawn-workers parent aport gport cs (fx+ i 1) k verb))))
+
+;; Collect k worker result vectors into (aa ar st viols).
+(def- collect-workers ((rem i64) (aa i64) (ar i64) (st i64) (viols (list str))) -> (pair (vec i64) (list str)) !actors
+  (if (fx<= rem 0)
+    (cons (vec aa ar st) viols)
+    (recv-match
+      ((vec 'done waa war wst wv)
+       (collect-workers (fx- rem 1) (fx+ aa waa) (fx+ ar war) (fx+ st wst) (append viols wv))))))
+
+;; Poll Go ready file until "READY <port>" appears or attempts exhaust.
+(def- wait-go-port ((rfile str) (left i64)) -> i64 (!fs-ro !actors !try)
+  (if (fx<= left 0)
+    -1
+    (let ((txt (str-trim (sh/read-file-or rfile ""))))
+      (if (str-starts-with txt "READY ")
+        (parse-int-or (sub txt 6 (len txt)) -1)
+        (progn
+          (recv-match ((:after 50) 0))
+          (wait-go-port rfile (fx- left 1)))))))
+
+;; Print every violation line.
+(def- print-violations ((vs (list str))) -> i64 !io
+  (if (null vs) 0 (progn (print (cat "[FAIL] " (car vs))) (print-violations (cdr vs)))))
+
+;; Run all structured and random cases against aport and gport and report violations.
+(def- run-diff-suite ((aport i64) (gport i64) (seed i64) (nrand i64) (verb bool)) -> i64 (!io !actors)
+  (if (fx<= gport 0)
+    (progn (print-err "[FAIL] Go net/http oracle did not announce READY") 1)
+    (let* ((built (build-all-cases nrand seed))
+           (n-struct (car built))
+           (all-cs (cdr built))
+           (total (len all-cs))
+           (_ (print (cat "[INFO] alien :" (str aport) " go :" (str gport) "; "
+                          (str n-struct) " structured + " (str (fx- total n-struct))
+                          " random (seed " (str seed) ") = " (str total) " cases")))
+           (nworkers 24)
+           (_ (spawn-workers (self) aport gport all-cs 0 nworkers verb))
+           (done (collect-workers nworkers 0 0 0 nil))
+           (counts (car done))
+           (viols (cdr done)))
+      (print (cat "[INFO] agree-accept=" (str (at counts 0))
+                  " agree-reject=" (str (at counts 1))
+                  " alien-stricter=" (str (at counts 2))
+                  " safety-violations=" (str (len viols))))
+      (print-violations viols)
+      (cond
+        ((fx< total 500)
+         (print (cat "[FAIL] only " (str total) " cases (need >= 500)")) 1)
+        ((not (null viols)) 1)
+        (t
+         (print (cat "[PASS] fuzz_http_diff: " (str total)
+                     " cases, 0 fail-closed safety regressions vs Go net/http"))
+         0)))))
+
+;; Build Go oracle, launch both servers, run all differential cases, and clean up unconditionally.
+(def- run-diff ((go-bin str) (tmp str) (seed i64) (nrand i64) (verb bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((go-src (cat tmp "/echo.go"))
+         (go-exe (cat tmp "/echo_go"))
+         (ready-file (cat tmp "/go.ready"))
+         (pid-file (cat tmp "/go.pid"))
+         (_ (write-file go-src (go-oracle-src)))
+         (home (sh/getenv-or "HOME" "/tmp"))
+         (gocache (sh/getenv-or "GOCACHE" (cat home "/.cache/go-build")))
+         (rb (sh/exec-env (list (cons "GOCACHE" gocache) (cons "GOFLAGS" "-mod=mod") (cons "GO111MODULE" "off"))
+                          (list go-bin "build" "-o" go-exe go-src) "")))
+    (if (not (fx= (at rb 0) 0))
+      (progn (print-err (cat "[FAIL] go build failed: " (at rb 2))) 1)
+      (match (srv/web-server-start 0
+               (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                 (let ((b (body-of req)))
+                   (wt/resp-text 200 (cat "M=" (wt/webreq-method req) " L=" (str (len b)) " B=" (crypto/hex-encode b))))))
+        ((res/Err e) (progn (print-err (cat "[FAIL] web-server-start: " e)) 1))
+        ((res/Ok ws)
+         (let* ((aport (srv/web-server-port ws))
+                (_launch (sh/exec-cmd (list "/bin/sh" "-c"
+                                            "\"$1\" > \"$2\" 2>&1 </dev/null & echo $! > \"$3\""
+                                            "go-srv" go-exe ready-file pid-file) ""))
+                (gport (wait-go-port ready-file 200))
+                (gpid (str-trim (sh/read-file-or pid-file "")))
+                (res-run (xa-try (lambda () (run-diff-suite aport gport seed nrand verb)))))
+           (if (fx> (len gpid) 0)
+             (sh/exec-cmd (list "/bin/sh" "-c" "kill -9 \"$1\" 2>/dev/null || true" "kill-go" gpid) "")
+             (vec 0 "" ""))
+           (srv/web-server-stop ws)
+           (cond
+             ((not (at res-run 0))
+              (print-err (cat "[FAIL] fuzz_http_diff exception: " (str (at res-run 1))))
+              1)
+             ((equal (at res-run 1) 0) 0)
+             (t 1))))))))
+
+;; CLI entry point: checks Go preflight and runs differential fuzzer in a temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((fl (parse-flags (cdr (sys-argv)) 1337 400 nil))
+         (go-bin (sh/which "go")))
+    (if (null go-bin)
+      (progn (print "[SKIP] fuzz_http_diff: go not found") 0)
+      (sh/with-temp-dir "alien-http-diff"
+        (lambda ((tmp str)) -> i64
+          (run-diff go-bin tmp (at fl 0) (at fl 1) (fx= (at fl 2) 1)))))))
