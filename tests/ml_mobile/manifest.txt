@@ -28,6 +28,7 @@ tests/ml_mobile/test_tokenizer.aln tokenizer,fmt,size
 tests/ml_mobile/tok_harness.c tokenizer,size
 tests/ml_mobile/test_mobile.aln mobile,fmt,size
 tests/ml_mobile/ampk_jni_test.c mobile,size
+tests/ml_mobile/rt_jni_test.aln mobile,fmt,size
 tests/ml_mobile/mock_jni/jni.h mobile,size
 tests/ml_mobile/test_wasm.aln wasm,fmt,size
 tests/ml_mobile/wasm_protocol_test.aln wasm,fmt,size
@@ -54,7 +55,7 @@ tests/ml_mobile/vision_harness.c vision,size
 tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_pillow_goldens.txt vision
-tests/ml_mobile/rt_ffi_common.aln runtime,packer,metal_host,fmt,size
+tests/ml_mobile/rt_ffi_common.aln runtime,packer,metal_host,mobile,fmt,size
 tests/ml_mobile/rt_ffi_e2e.aln runtime,packer,speech,vision,fmt,size
 tests/ml_mobile/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/rt_runtime_alien.aln runtime,packer,fmt,size
