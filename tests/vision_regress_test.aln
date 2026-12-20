@@ -11,6 +11,10 @@
 ;;;   LOWs: chunked image/Image -> GrayImg & RgbaImg conversion, validated internal helpers
 ;;;       (vision-gauss-cols-to-rows-f64 & make-strip-ranges), scale-aware 1e-6 affine/perspective inversion,
 ;;;       and Canny low=high=0 on a flat constant image emitting 0 edges.
+;;;   Edge pins: lazy overflow-fallback f64-buf Gaussian blur (exact constants up to +-DBL_MAX, par==seq parity,
+;;;       NaN/Inf rejection, subnormal bit-exactness, +0.0 output normalization on -0.0 and -5e-324),
+;;;       unified column-tiled Harris tiled-vs-untiled crop parity across response and nms=0/1/2 corners,
+;;;       plus x64 runner memory/crash checks (check-harris-33m, check-harris-resp-mem, check-harris-2m-mem).
 
 (import result :as res)
 (import image :as img)
@@ -367,6 +371,377 @@
 (def- fill-step-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> u8-vec
   (if (fx>= i n) v (fill-step-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
 
+;; Checks every lane in f64-vec[i..n) is finite.
+(def- all-fin-f64? ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (vc0/f64-finite? (f64-vec-ref v i))) nil)
+    (t (all-fin-f64? v (fx+ i 1) n))))
+
+;; Checks every lane in f64-vec[i..n) is exact +0.0 (IEEE-754 bit pattern 0).
+(def- all-pos-zero? ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (f64->bits (f64-vec-ref v i)) 0) (all-pos-zero? v (fx+ i 1) n))
+    (t nil)))
+
+;; Checks every lane in f64-vec[i..n) is finite and within rel-tol of want.
+(def- all-rel-close? ((v f64-vec) (want f64) (rel-tol f64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    (t (let* ((x (f64-vec-ref v i))
+              (d (vc0/f64-abs (f64- x want)))
+              (lim (f64* rel-tol (vc0/f64-abs want))))
+         (if (and (vc0/f64-finite? x) (vc0/f64-le d lim))
+           (all-rel-close? v want rel-tol (fx+ i 1) n)
+           nil)))))
+
+;; Checks every lane in f64-vec[i..n) matches want bitwise (IEEE-754 bit equality).
+(def- all-exact-bits? ((v f64-vec) (want f64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (f64->bits (f64-vec-ref v i)) (f64->bits want)) (all-exact-bits? v want (fx+ i 1) n))
+    (t nil)))
+
+;; Checks two f64-vecs are bitwise identical across [i..n).
+(def- f64v-bit-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (f64v-bit-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Fills v[0..split) with hi and v[split..n) with lo.
+(def- fill-split-f64 ((v !f64-vec) (i i64) (n i64) (split i64) (hi f64) (lo f64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-split-f64 (f64-vec-set v i (if (fx< i split) hi lo)) (fx+ i 1) n split hi lo)))
+
+;; Builds an alternating +1e308 / -1e308 checkerboard f64 plane of size w x h.
+(def- fill-alt-1e308 ((v !f64-vec) (w i64) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+           (val (if (fx= (fxand (fx+ x y) 1) 0) 1.0e308 -1.0e308)))
+      (fill-alt-1e308 (f64-vec-set v i val) w (fx+ i 1) n))))
+
+;; Checks that placing non-finite val at lane idx of a w x h plane causes vision-gaussian-blur-f64-buf to return Err.
+(def- check-nonfin-reject ((w i64) (h i64) (idx i64) (val f64) (msg str)) -> bool
+  (let* ((n (fx* w h))
+         (buf (f64-vec-set (f64-vec-make n 1.0) idx val)))
+    (assert! (is-err? (vc/vision-gaussian-blur-f64-buf buf w h 1.0 'clamp)) msg)))
+
+;; Verifies lazy overflow-fallback f64-buf Gaussian blur: exact values up to +-DBL_MAX, par==seq, NaN/Inf Err, subnormals, +0.0 output.
+(def- test-f64-buf-extreme-and-negzero () -> bool
+  (let* ((dmax 1.7976931348623157e308)
+         (ndmax -1.7976931348623157e308)
+         (nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (sub3 (bits->f64 3))
+         (nsub1 (f64- 0.0 (bits->f64 1)))
+         (c9 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 9.0e307) 4 4 1.0 'clamp) "fbuf-9e307"))
+         (c301 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 1.0e301) 4 4 1.0 'clamp) "fbuf-1e301"))
+         (c1 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 1.0e308) 4 4 1.0 'clamp) "fbuf-1e308-clamp"))
+         (cn1 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 -1.0e308) 4 4 1.0 'clamp) "fbuf-neg1e308"))
+         (cn2 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 -2.0) 4 4 1.0 'clamp) "fbuf-neg2"))
+         (c2 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 1.0e308) 4 4 1.0 'reflect) "fbuf-1e308-reflect"))
+         (c3 (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 1.0e308) 4 4 1.0 'zero) "fbuf-1e308-zero"))
+         (cb (ok-fv (vc/vision-gaussian-blur-f64-buf (fill-alt-1e308 (f64-vec-make 64 0.0) 8 0 64) 8 8 1.4 'clamp) "fbuf-alt-1e308"))
+         (dm (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 dmax) 4 4 1.0 'clamp) "fbuf-dblmax"))
+         (ndm (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 ndmax) 4 4 1.0 'clamp) "fbuf-neg-dblmax"))
+         ;; Parallel vs sequential bitwise parity on 256x128 1e308 field (px=32768, h=128 triggers pmap-vec).
+         (pbuf (f64-vec-make 32768 1.0e308))
+         (pseq (ok-fv (vc/vision-gaussian-blur-f64-buf pbuf 256 128 1.0 'clamp) "fbuf-par-seq"))
+         (ppar (ok-fv (vc/vision-gaussian-blur-f64-buf-par pbuf 256 128 1.0 'clamp) "fbuf-par-par"))
+         ;; -0.0 normalization: all-fit (r=5 >= h=4), tall streamed (r=3 < h=12), mixed, and negative subnormal -5e-324.
+         (nz-fit (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 -0.0) 4 4 1.5 'clamp) "fbuf-negzero-fit"))
+         (nz-tall (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 48 -0.0) 4 12 1.0 'clamp) "fbuf-negzero-tall"))
+         (mz (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-set (f64-vec-make 64 -0.0) 63 1.0) 8 8 0.8 'clamp) "fbuf-mixed-negzero"))
+         (nsub-fit (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 nsub1) 4 4 1.5 'clamp) "fbuf-negsub-fit"))
+         (nsub-tall (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 48 nsub1) 4 12 1.0 'clamp) "fbuf-negsub-tall"))
+         ;; Non-overflowing subnormal preservation and huge-sum non-overflow fallback test (rows 0..20 = 1e307 -> sum=+Inf, rows 21..31 = sub3).
+         (bsub (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-make 16 sub3) 4 4 1.0 'clamp) "fbuf-sub3"))
+         (bmix (ok-fv (vc/vision-gaussian-blur-f64-buf (fill-split-f64 (f64-vec-make 1024 0.0) 0 1024 672 1.0e307 sub3) 32 32 1.0 'clamp) "fbuf-hugesum-sub3"))
+         ;; Last-lane-only raw overflow: 8x1 strip [0 x 7, 1.7e308] at sigma=1.0 must trigger fallback and stay all-finite.
+         (last-ovf (ok-fv (vc/vision-gaussian-blur-f64-buf (f64-vec-set (f64-vec-make 8 0.0) 7 1.7e308) 8 1 1.0 'clamp) "fbuf-last-ovf"))
+         (bopp (f64-vec-set (f64-vec-set (f64-vec-make 256 0.0) 0 pinf) 255 ninf)))
+    (assert! (all-rel-close? c9 9.0e307 1.0e-14 0 16) "f64-buf 9.0e307 exact within 1e-14")
+    (assert! (all-rel-close? c301 1.0e301 1.0e-14 0 16) "f64-buf 1.0e301 exact within 1e-14")
+    (assert! (all-rel-close? c1 1.0e308 1.0e-14 0 16) "f64-buf 1.0e308 clamp exact within 1e-14")
+    (assert! (all-rel-close? cn1 -1.0e308 1.0e-14 0 16) "f64-buf -1.0e308 clamp exact within 1e-14")
+    (assert! (all-rel-close? cn2 -2.0 1.0e-14 0 16) "f64-buf -2.0 clamp exact within 1e-14")
+    (assert! (all-rel-close? c2 1.0e308 1.0e-14 0 16) "f64-buf 1.0e308 reflect exact within 1e-14")
+    (assert! (and (all-fin-f64? c3 0 16) (f64> (f64-vec-ref c3 5) 0.0) (f64< (f64-vec-ref c3 5) 1.0e308)) "f64-buf 1.0e308 zero stays finite in range")
+    (assert! (all-fin-f64? cb 0 64) "f64-buf +1e308/-1e308 checkerboard stays finite")
+    (assert! (all-exact-bits? dm dmax 0 16) "f64-buf +DBL_MAX exact clamp across all lanes")
+    (assert! (all-exact-bits? ndm ndmax 0 16) "f64-buf -DBL_MAX exact clamp across all lanes")
+    (assert! (and (f64v-bit-eq? pseq ppar 0 32768) (all-rel-close? ppar 1.0e308 1.0e-14 0 32768)) "f64-buf par==seq bitwise on 256x128 1e308")
+    (assert! (all-pos-zero? nz-fit 0 16) "f64-buf all-fit -0.0 returns +0.0")
+    (assert! (all-pos-zero? nz-tall 0 48) "f64-buf tall -0.0 returns +0.0")
+    (assert! (= (f64->bits (f64-vec-ref mz 0)) 0) "f64-buf mixed -0.0 window returns +0.0")
+    (assert! (all-pos-zero? nsub-fit 0 16) "f64-buf all-fit -5e-324 normalizes to +0.0")
+    (assert! (all-pos-zero? nsub-tall 0 48) "f64-buf tall -5e-324 normalizes to +0.0")
+    (assert! (= (f64->bits (f64-vec-ref bsub 5)) 2) "f64-buf subnormal 3*5e-324 stays unscaled bit-exact")
+    (assert! (and (all-rel-close? bmix 1.0e307 1.0e-14 0 512) (= (f64->bits (f64-vec-ref bmix (fx+ (fx* 31 32) 16))) 2))
+             "f64-buf huge-sum non-overflowing plane stays unscaled bit-exact on subnormal rows")
+    (assert! (and (all-fin-f64? last-ovf 0 8) (f64> (f64-vec-ref last-ovf 7) 1.0e308))
+             "f64-buf last-lane-only overflow triggers fallback and stays finite")
+    (check-nonfin-reject 4 4 0 nan "f64-buf NaN lane 0 Err")
+    (check-nonfin-reject 4 4 8 nan "f64-buf NaN lane mid Err")
+    (check-nonfin-reject 4 4 15 nan "f64-buf NaN lane last Err")
+    (check-nonfin-reject 4 4 0 pinf "f64-buf +Inf lane 0 Err")
+    (check-nonfin-reject 4 4 8 pinf "f64-buf +Inf lane mid Err")
+    (check-nonfin-reject 4 4 15 pinf "f64-buf +Inf lane last Err")
+    (check-nonfin-reject 4 4 0 ninf "f64-buf -Inf lane 0 Err")
+    (check-nonfin-reject 4 4 8 ninf "f64-buf -Inf lane mid Err")
+    (check-nonfin-reject 4 4 15 ninf "f64-buf -Inf lane last Err")
+    (check-nonfin-reject 16 16 0 nan "f64-buf 16x16 NaN lane 0 Err")
+    (check-nonfin-reject 16 16 127 pinf "f64-buf 16x16 +Inf mid Err")
+    (check-nonfin-reject 16 16 255 ninf "f64-buf 16x16 -Inf last Err")
+    (assert! (is-err? (vc/vision-gaussian-blur-f64-buf bopp 16 16 1.0 'clamp)) "f64-buf opposite +Inf/-Inf Err")
+    t))
+
+;; Extracts column crop [x0, x0+cw) x [0, h) from row-major w x h grayscale buffer src.
+(def- crop-u8 ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (x i64) (dst !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) dst)
+    ((fx>= x cw) (crop-u8 src w h x0 cw (fx+ y 1) 0 dst))
+    (t (crop-u8 src w h x0 cw y (fx+ x 1)
+         (u8-vec-set dst (fx+ (fx* y cw) x) (u8-vec-ref src (fx+ (fx* y w) (fx+ x0 x))))))))
+
+;; Verifies full tiled response matches untiled crop response bitwise across columns [cx0, cx1) of crop for all rows.
+(def- resp-crop-match? ((full f64-vec) (w i64) (crop f64-vec) (cw i64) (h i64)
+                        (x0 i64) (cx0 i64) (cx1 i64) (y i64) (x i64)) -> bool
+  (cond
+    ((fx>= y h) t)
+    ((fx>= x cx1) (resp-crop-match? full w crop cw h x0 cx0 cx1 (fx+ y 1) cx0))
+    ((= (f64->bits (f64-vec-ref full (fx+ (fx* y w) (fx+ x0 x))))
+        (f64->bits (f64-vec-ref crop (fx+ (fx* y cw) x))))
+     (resp-crop-match? full w crop cw h x0 cx0 cx1 y (fx+ x 1)))
+    (t nil)))
+
+;; Fills vertical band [x0, x1) x [0, h) with dithered checkerboard + LCG noise producing dense Harris corners at sigma=11.
+(def- fill-rich-band ((d !u8-vec) (w i64) (h i64) (x0 i64) (x1 i64) (cell-shift i64) (hi i64) (y i64) (x i64) (st i64)) -> !u8-vec
+  (cond
+    ((fx>= y h) d)
+    ((fx>= x x1) (fill-rich-band d w h x0 x1 cell-shift hi (fx+ y 1) x0 st))
+    (t (let* ((s1 (lcg st))
+              (chk (fxand (fx+ (fxshr x cell-shift) (fxshr y cell-shift)) 1))
+              (noise (fxand (fxshr s1 16) 63))
+              (v (if (fx= chk 0) noise (fx- hi noise))))
+         (fill-rich-band (u8-vec-set d (fx+ (fx* y w) x) v) w h x0 x1 cell-shift hi y (fx+ x 1) s1)))))
+
+;; Checks that corners in full with x in [lo, hi) match corners in crop (offset x0) with x+x0 in [lo, hi) in exact order; returns count or -1.
+(def- band-corners-match ((full (vec vis/Corner)) (fi i64) (fn i64) (crop (vec vis/Corner)) (ci i64) (cn i64)
+                          (x0 i64) (lo i64) (hi i64) (cnt i64)) -> i64
+  (cond
+    ((and (fx< fi fn) (let ((fx (vis/corner-x (vec-ref full fi)))) (or (fx< fx lo) (fx>= fx hi))))
+     (band-corners-match full (fx+ fi 1) fn crop ci cn x0 lo hi cnt))
+    ((and (fx< ci cn) (let ((gx (fx+ x0 (vis/corner-x (vec-ref crop ci))))) (or (fx< gx lo) (fx>= gx hi))))
+     (band-corners-match full fi fn crop (fx+ ci 1) cn x0 lo hi cnt))
+    ((and (fx>= fi fn) (fx>= ci cn)) cnt)
+    ((or (fx>= fi fn) (fx>= ci cn)) -1)
+    (t (let ((cf (vec-ref full fi)) (cc (vec-ref crop ci)))
+         (if (and (fx= (vis/corner-x cf) (fx+ x0 (vis/corner-x cc)))
+                  (fx= (vis/corner-y cf) (vis/corner-y cc))
+                  (= (f64->bits (vis/corner-response cf)) (f64->bits (vis/corner-response cc))))
+           (band-corners-match full (fx+ fi 1) fn crop (fx+ ci 1) cn x0 lo hi (fx+ cnt 1))
+           -1)))))
+
+;; Checks pre[0..n) equals full[0..n) bit-for-bit.
+(def- cs-prefix-eq? ((pre (vec vis/Corner)) (full (vec vis/Corner)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((ca (vec-ref pre i)) (cb (vec-ref full i)))
+      (if (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+               (fx= (vis/corner-y ca) (vis/corner-y cb))
+               (= (f64->bits (vis/corner-response ca)) (f64->bits (vis/corner-response cb))))
+        (cs-prefix-eq? pre full (fx+ i 1) n)
+        nil))))
+
+;; Checks tiled corners vs 4 untiled crops (left edge, seam 0|1, seam 1|2, right edge) at one nms radius.
+(def- check-harris-tiled-nms ((g vis/GrayImg) (c0 vis/GrayImg) (c1 vis/GrayImg) (c2 vis/GrayImg) (c3 vis/GrayImg)
+                              (nms i64) (lim vis/VisionLimits) (tag str)) -> (vec vis/Corner)
+  (let* ((full (ok-cs (vis/vision-harris-corners-opts g 11.0 0.04 0.0 nms 100000 lim) (cat tag "-full")))
+         (k0 (ok-cs (vis/vision-harris-corners-opts c0 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c0")))
+         (k1 (ok-cs (vis/vision-harris-corners-opts c1 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c1")))
+         (k2 (ok-cs (vis/vision-harris-corners-opts c2 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c2")))
+         (k3 (ok-cs (vis/vision-harris-corners-opts c3 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c3")))
+         (m0 (band-corners-match full 0 (vec-len full) k0 0 (vec-len k0) 0 0 380 0))
+         (m1 (band-corners-match full 0 (vec-len full) k1 0 (vec-len k1) 15400 15500 15810 0))
+         (m2 (band-corners-match full 0 (vec-len full) k2 0 (vec-len k2) 31050 31150 31460 0))
+         (m3 (band-corners-match full 0 (vec-len full) k3 0 (vec-len k3) 32256 32370 32768 0)))
+    (assert! (fx> m0 0) (cat tag " left-edge tiled==untiled exact"))
+    (assert! (fx> m1 0) (cat tag " seam01 tiled==untiled exact"))
+    (assert! (fx> m2 0) (cat tag " seam12 tiled==untiled exact"))
+    (assert! (fx> m3 0) (cat tag " right-edge tiled==untiled exact"))
+    full))
+
+;; Computes textbook clamped Sobel (Ix, Iy) * (1/2040) on w x h u8 image into f64-vecs (ix2, iy2, ixy).
+(def- ref-sobel-tensor ((src u8-vec) (w i64) (h i64) (y i64) (x i64)
+                        (ix2 !f64-vec) (iy2 !f64-vec) (ixy !f64-vec)) -> (vec f64-vec)
+  (cond
+    ((fx>= y h) (vec ix2 iy2 ixy))
+    ((fx>= x w) (ref-sobel-tensor src w h (fx+ y 1) 0 ix2 iy2 ixy))
+    (t (let* ((ym (if (fx> y 0) (fx- y 1) 0)) (yp (if (fx< (fx+ y 1) h) (fx+ y 1) (fx- h 1)))
+              (xm (if (fx> x 0) (fx- x 1) 0)) (xp (if (fx< (fx+ x 1) w) (fx+ x 1) (fx- w 1)))
+              (p00 (f64 (u8-vec-ref src (fx+ (fx* ym w) xm)))) (p01 (f64 (u8-vec-ref src (fx+ (fx* ym w) x)))) (p02 (f64 (u8-vec-ref src (fx+ (fx* ym w) xp))))
+              (p10 (f64 (u8-vec-ref src (fx+ (fx* y w) xm)))) (p12 (f64 (u8-vec-ref src (fx+ (fx* y w) xp))))
+              (p20 (f64 (u8-vec-ref src (fx+ (fx* yp w) xm)))) (p21 (f64 (u8-vec-ref src (fx+ (fx* yp w) x)))) (p22 (f64 (u8-vec-ref src (fx+ (fx* yp w) xp))))
+              (sc 4.901960784313726e-4)
+              (gx (f64* (f64+ (f64+ (f64- p02 p00) (f64- p22 p20)) (f64* 2.0 (f64- p12 p10))) sc))
+              (gy (f64* (f64+ (f64+ (f64- p20 p00) (f64- p22 p02)) (f64* 2.0 (f64- p21 p01))) sc))
+              (o (fx+ (fx* y w) x)))
+         (ref-sobel-tensor src w h y (fx+ x 1)
+           (f64-vec-set ix2 o (f64* gx gx)) (f64-vec-set iy2 o (f64* gy gy)) (f64-vec-set ixy o (f64* gx gy)))))))
+
+;; Checks Harris response matches independent Gaussian-blurred structure tensor across every pixel [i..n) within tol.
+(def- ref-resp-match? ((r f64-vec) (sxx f64-vec) (syy f64-vec) (sxy f64-vec) (k f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((a (f64-vec-ref sxx i)) (b (f64-vec-ref syy i)) (d (f64-vec-ref sxy i))
+           (tr (f64+ a b))
+           (want (f64- (f64- (f64* a b) (f64* d d)) (f64* k (f64* tr tr))))
+           (got (f64-vec-ref r i)))
+      (if (vc0/f64-le (vc0/f64-abs (f64- got want)) 1.0e-15)
+        (ref-resp-match? r sxx syy sxy k (fx+ i 1) n)
+        nil))))
+
+;; True iff Corner vector cs contains a corner with exact x coordinate wx.
+(def- has-corner-x? ((cs (vec vis/Corner)) (i i64) (n i64) (wx i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (vis/corner-x (vec-ref cs i)) wx) t)
+    (t (has-corner-x? cs (fx+ i 1) n wx))))
+
+;; Checks every corner in cs equals response map rmap at (x, y) bit-for-bit.
+(def- corners-match-resp? ((cs (vec vis/Corner)) (rmap f64-vec) (w i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((c (vec-ref cs i))
+           (idx (fx+ (fx* (vis/corner-y c) w) (vis/corner-x c))))
+      (if (= (f64->bits (vis/corner-response c)) (f64->bits (f64-vec-ref rmap idx)))
+        (corners-match-resp? cs rmap w (fx+ i 1) n)
+        nil))))
+
+;; Counts lanes in rmap[i..n) strictly greater than thresh.
+(def- count-resp-gt ((rmap f64-vec) (thresh f64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-resp-gt rmap thresh (fx+ i 1) n (if (f64> (f64-vec-ref rmap i) thresh) (fx+ acc 1) acc))))
+
+;; Pins left/right clamp-pad halos, exact corner x coordinates, and center-range ends [nms-r, w-nms-r) against an independent oracle.
+(def- test-harris-boundary-oracle () -> bool
+  (let* ((w 24) (h 16) (px (fx* w h)) (lim (vis/vision-default-limits))
+         (d (fill-lcg (u8-vec-make px 0) 0 px 98765))
+         (g (vis/make-grayimg w h d))
+         (rmap (ok-fv (vis/vision-harris-response g 1.5 0.04) "harris-oracle-resp"))
+         (ts (ref-sobel-tensor d w h 0 0 (f64-vec-make px 0.0) (f64-vec-make px 0.0) (f64-vec-make px 0.0)))
+         (sxx (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 0) w h 1.5 'clamp) "harris-oracle-sxx"))
+         (syy (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 1) w h 1.5 'clamp) "harris-oracle-syy"))
+         (sxy (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 2) w h 1.5 'clamp) "harris-oracle-sxy"))
+         (cs0 (ok-cs (vis/vision-harris-corners-opts g 1.5 0.04 0.0 0 100000 lim) "harris-oracle-nms0"))
+         (g40 (vis/make-grayimg 40 24 (fill-lcg (u8-vec-make 960 0) 0 960 13579)))
+         (r40 (ok-fv (vis/vision-harris-response g40 1.5 0.04) "harris-oracle-r40"))
+         (c40 (ok-cs (vis/vision-harris-corners-opts g40 1.5 0.04 0.0 0 100000 lim) "harris-oracle-c40"))
+         ;; Symmetric 3x3 bright dot centered at (12, 8) on flat dark background -> unique global max at exact (12, 8).
+         (dot (vis/make-grayimg w h (draw-rect (u8-vec-make px 20) w 11 7 14 10 250 7 11)))
+         (csd (ok-cs (vis/vision-harris-corners-opts dot 1.5 0.04 0.0 1 10 lim) "harris-oracle-dot"))
+         (c0 (vec-ref csd 0)))
+    (assert! (ref-resp-match? rmap sxx syy sxy 0.04 0 px) "Harris response matches independent Sobel+Gauss oracle at all columns including x=0,w-1")
+    (assert! (and (has-corner-x? cs0 0 (vec-len cs0) 0) (has-corner-x? cs0 0 (vec-len cs0) (fx- w 1)))
+             "Harris corners cover exact boundary columns x=0 and x=w-1 at nms=0")
+    (assert! (and (fx= (vec-len cs0) (count-resp-gt rmap 0.0 0 px 0))
+                  (corners-match-resp? cs0 rmap w 0 (vec-len cs0)))
+             "Harris nms=0 24x16 corners match vision-harris-response bit-for-bit at every pixel")
+    (assert! (and (has-corner-x? c40 0 (vec-len c40) 39)
+                  (fx= (vec-len c40) (count-resp-gt r40 0.0 0 960 0))
+                  (corners-match-resp? c40 r40 40 0 (vec-len c40)))
+             "Harris nms=0 40x24 corners match vision-harris-response bit-for-bit including right edge")
+    (assert! (and (fx>= (vec-len csd) 1) (fx= (vis/corner-x c0) 12) (fx= (vis/corner-y c0) 8))
+             "Harris symmetric 3x3 dot peak lands at exact (12, 8)")
+    t))
+
+;; Verifies column-tiled Harris response parity, nms=0 response match, and inter-tile exact-full heap boundary (caps 32, 224).
+(def- test-harris-tiled-resp-and-heap () -> bool
+  (let* (;; 16384x66 noise (sigma=21.5 -> r=65 < h=66, slots=131, slots*w=2,146,304 > 2M; seams at 8004 and 16008).
+         (w2 16384) (h2 66) (px2 (fx* w2 h2)) (lim2 (vis/vision-default-limits))
+         (d2 (fill-lcg (u8-vec-make px2 0) 0 px2 424242))
+         (g2 (vis/make-grayimg w2 h2 d2))
+         (gl (vis/make-grayimg 300 h2 (crop-u8 d2 w2 h2 0 300 0 0 (u8-vec-make (fx* 300 h2) 0))))
+         (gm (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 7700 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+         (gr (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 15784 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+         (rmap (ok-fv (vis/vision-harris-response g2 21.5 0.04) "harris-tiled-resp"))
+         (rl (ok-fv (vis/vision-harris-response gl 21.5 0.04) "harris-untiled-resp-l"))
+         (rm (ok-fv (vis/vision-harris-response gm 21.5 0.04) "harris-untiled-resp-m"))
+         (rr (ok-fv (vis/vision-harris-response gr 21.5 0.04) "harris-untiled-resp-r"))
+         ;; Exact-full heap boundary across column tiles (backing 64 -> 192 -> 448 lanes -> caps 32, 224).
+         (g2-32 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 32 lim2) "harris-g2-cap32"))
+         (g2-224 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 224 lim2) "harris-g2-cap224"))
+         (g2-ref (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 300 lim2) "harris-g2-cap300")))
+    (assert! (resp-crop-match? rmap w2 rl 300 h2 0 0 220 0 0)
+             "column-tiled Harris response bit-exact vs untiled left edge [0..220)")
+    (assert! (resp-crop-match? rmap w2 rm 600 h2 7700 80 520 0 80)
+             "column-tiled Harris response bit-exact vs untiled seam 0|1 [7780..8220)")
+    (assert! (resp-crop-match? rmap w2 rr 600 h2 15784 80 600 0 80)
+             "column-tiled Harris response bit-exact vs untiled seam 1|2 + right edge [15864..16384)")
+    (assert! (and (fx= (vec-len g2-32) 32) (fx= (vec-len g2-224) 224) (fx= (vec-len g2-ref) 300))
+             "column-tiled Harris g2 nms=0 exact heap-boundary counts")
+    (assert! (and (cs-prefix-eq? g2-32 g2-ref 0 32) (cs-prefix-eq? g2-224 g2-ref 0 224))
+             "column-tiled Harris g2 nms=0 cap 32/224 exact prefixes across inter-tile heap copy")
+    (assert! (corners-match-resp? g2-ref rmap w2 0 300)
+             "column-tiled Harris g2 nms=0 corners match tiled response map bit-for-bit")
+    t))
+
+;; Verifies column-tiled Harris (slots*w > 2M) matches untiled crops bit-for-bit across response, nms=0/1/2 seams, checkerboard, and cap merge.
+(def- test-harris-column-tiling () -> bool
+  (test-harris-boundary-oracle)
+  (test-harris-tiled-resp-and-heap)
+  (let* (;; Part 2: Corners differential on 32768x40 (sigma=11.0 -> r=33 < h=40, slots=67, slots*w=2,195,456 > 2M; step=15650 -> seams near 15650 & 31300).
+         (w 32768) (h 40) (px (fx* w h))
+         (lim (vis/vision-limits 32768 32768 33554432 1024))
+         ((b0 !u8-vec) (u8-vec-make px 128))
+         ;; Left edge + interior tile-0 band (moderate contrast), Seam 0|1 + exact 3x3 peak on x=15650, Seam 1|2 + exact 3x3 peak on x=31301, Right edge.
+         ((b1 !u8-vec) (fill-rich-band b0 w h 0 180 2 200 0 0 111))
+         ((b2 !u8-vec) (fill-rich-band b1 w h 4000 4360 2 180 0 4000 155))
+         ((b3 !u8-vec) (fill-rich-band b2 w h 15520 15610 2 230 0 15520 222))
+         ((b3d !u8-vec) (draw-rect b3 w 15649 19 15652 22 255 19 15649))
+         ((b4 !u8-vec) (fill-rich-band b3d w h 31340 31430 2 245 0 31340 333))
+         ((b4d !u8-vec) (draw-rect b4 w 31300 19 31303 22 255 19 31300))
+         (b5 (fill-rich-band b4d w h 32588 32768 2 255 0 32588 444))
+         (g (vis/make-grayimg w h b5))
+         (c0 (vis/make-grayimg 512 h (crop-u8 b5 w h 0 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+         (c1 (vis/make-grayimg 512 h (crop-u8 b5 w h 15400 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+         (c2 (vis/make-grayimg 512 h (crop-u8 b5 w h 31050 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+         (c3 (vis/make-grayimg 512 h (crop-u8 b5 w h 32256 512 0 0 (u8-vec-make (fx* 512 h) 0)))))
+    (let* ((full0 (check-harris-tiled-nms g c0 c1 c2 c3 0 lim "harris-nms0"))
+           (full1 (check-harris-tiled-nms g c0 c1 c2 c3 1 lim "harris-nms1"))
+           (cap20 (ok-cs (vis/vision-harris-corners-opts g 11.0 0.04 0.0 1 20 lim) "harris-nms1-cap20"))
+           (full2 (check-harris-tiled-nms g c0 c1 c2 c3 2 lim "harris-nms2")))
+      (assert! (and (fx> (vec-len full0) 100) (fx< (vec-len full0) 100000)) "harris-nms0 uncapped (100..100000)")
+      (assert! (and (fx> (vec-len full1) 20) (fx= (vec-len cap20) 20)) "column-tiled Harris nms1 cap20 has 20 corners out of >20")
+      (assert! (cs-prefix-eq? cap20 full1 0 20) "column-tiled Harris nms1 cap=20 exact prefix of cap=100000")
+      (assert! (fx> (vec-len full2) 10) "column-tiled Harris nms2 has >10 corners")
+      (assert! (has-corner-x? full1 0 (vec-len full1) 15650) "seam 0|1 exact peak at x=15650 present at nms=1")
+      (assert! (has-corner-x? full2 0 (vec-len full2) 15650) "seam 0|1 exact peak at x=15650 present at nms=2"))
+    t))
+
+;; Direct reproducer for slots*w > 33,554,432 (crashed with Vector size out of range before column-tiled fallback).
+(def check-harris-33m () -> str
+  (let* ((lim (vis/vision-limits 32768 32768 33554432 1024))
+         (g (vis/make-grayimg 32768 513 (u8-vec-make (fx* 32768 513) 128)))
+         (cs (ok-cs (vis/vision-harris-corners-opts g 170.66 0.04 1.0e-5 32 10 lim) "harris-33m")))
+    (assert! (fx= (vec-len cs) 0) "flat 32768x513 image has 0 corners")
+    "HARRIS_33M_OK"))
+
+;; Resource bound pin for column-tiled dense Harris response (16384x257, sigma=85, slots*w=8.37M > 2M).
+(def check-harris-resp-mem () -> str
+  (let* ((g (vis/make-grayimg 16384 257 (u8-vec-make (fx* 16384 257) 128)))
+         (r (ok-fv (vis/vision-harris-response g 85.0 0.04) "harris-resp-mem")))
+    (assert! (fx= (f64-vec-len r) (fx* 16384 257)) "16384x257 response length")
+    "HARRIS_RESP_MEM_OK"))
+
+;; Resource bound pin just above the 2M column-tiling threshold (16384x132, sigma=21.5, slots*w=2.15M > 2M).
+(def check-harris-2m-mem () -> str
+  (let* ((g (vis/make-grayimg 16384 132 (u8-vec-make (fx* 16384 132) 128)))
+         (r (ok-fv (vis/vision-harris-response g 21.5 0.04) "harris-2m-mem")))
+    (assert! (fx= (f64-vec-len r) (fx* 16384 132)) "16384x132 response length")
+    "HARRIS_2M_MEM_OK"))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
@@ -378,4 +753,6 @@
   (test-strip-ranges-61bit)
   (test-hsv-large-hue-and-strip-bounds)
   (test-ncc-const-patch-and-lab-overflow)
+  (test-f64-buf-extreme-and-negzero)
+  (test-harris-column-tiling)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")
