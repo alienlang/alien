@@ -420,15 +420,16 @@
         (if (eq (xa-obj-sym-sec d) 'text) (put m (xa-obj-sym-name d) (xa-obj-sym-off d)) m)))))
 
 ;; Scan relocated references (`text-relocs` when `is-text`, else `data-relocs`) in O(R): for any non-zero addend
-;; targeting a `'text` symbol `sname` (`tgt = soff + addend`), extend `tgt` across any verified NOP slide via O(1)
-;; `xa-macho-pad-slide-hi` and deduplicate `{lo -> max_hi}` in `hi-m` (exact integer arithmetic handles 64-bit
-;; bignum addends cleanly without fixnum errors; repeated data pointers never cause O(R log R) sort work).
+;; targeting a `'text` symbol `sname` (`skind == 'text`, `tgt = soff + addend`), extend `tgt` across any verified
+;; NOP slide via O(1) `xa-macho-pad-slide-hi` and deduplicate `{lo -> max_hi}` in `hi-m` (exact integer arithmetic
+;; handles 64-bit bignum addends cleanly without fixnum errors; repeated data pointers never cause O(R log R) sort work).
 (def- xa-macho-reloc-hi-map (rels is-text tsym-m pad-hit-m text-sz hi-m)
   (if (null rels)
     hi-m
     (let* ((r (car rels))
-           (addend (if is-text (xa-obj-tr-addend r) (xa-obj-dr-addend r))))
-      (if (= addend 0)
+           (addend (if is-text (xa-obj-tr-addend r) (xa-obj-dr-addend r)))
+           (skind (if is-text (xa-obj-tr-skind r) (xa-obj-dr-skind r))))
+      (if (or (= addend 0) (not (eq skind 'text)))
         (xa-macho-reloc-hi-map (cdr rels) is-text tsym-m pad-hit-m text-sz hi-m)
         (let* ((sname (if is-text (xa-obj-tr-sname r) (xa-obj-dr-sname r)))
                (soff (get tsym-m sname)))
