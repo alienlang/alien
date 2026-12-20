@@ -1,0 +1,534 @@
+;;; Pure Protobuf v2/v3 wire validator and checked encoder
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Opt-in Lean-4.36.0-extracted `!u8-vec` leaf primitives enforcing 1..10-byte varint bounds,
+;;; 10th-byte overflow rejection, optional canonical minimal varints, field-number range
+;;; `1..536870911` + reserved `19000..19999`, wire types `0/1/2/5` (zero heap allocations in
+;;; strict proto3 mode and via `proto-validate-message-with-stack`; convenience `proto-validate-message`
+;;; with `allow-groups = t` allocates one bounded `!i64-vec` group stack for balanced `3/4`
+;;; SGROUP/EGROUP), packed repeated validators, shared RFC 3629 UTF-8 validation via
+;;; `lib/cbor_checked.aln`, bounded 61-bit ZigZag64 + full 64-bit `(hi, lo)` limb ZigZag64
+;;; bijections, and checked Result-returning encoder wrappers.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module proto_checked
+  (export ProtoVarintRes protovarintres-p protovarintres-hi protovarintres-lo protovarintres-next
+          ProtoTagRes prototagres-p prototagres-field prototagres-wire prototagres-next
+          proto-field-valid? proto-wire-valid? proto-varint-size proto-varint-size-u64 proto-tag-size
+          proto-encode-zigzag64 proto-decode-zigzag64-checked
+          proto-encode-zigzag64-hi proto-encode-zigzag64-lo proto-decode-zigzag64-hi proto-decode-zigzag64-lo
+          proto-encode-varint64 proto-encode-varint64-checked proto-encode-varint
+          proto-encode-tag proto-encode-tag-checked proto-encode-len-field proto-encode-len-field-checked
+          proto-scan-varint-skip proto-scan-varint proto-scan-tag
+          proto-validate-utf8 proto-validate-packed-varint proto-validate-packed-fixed32
+          proto-validate-packed-fixed64 proto-validate-message-with-stack
+          proto-validate-message proto-valid? proto-validate-checked)
+  (import result :as res)
+  (import cbor_checked :as cc)
+
+  ;; Decoded 64-bit unsigned varint (`hi*2^32 + lo`); `next < 0` on error (-1 bounds, -2 eof, -3 >10B, -4 b9>1, -10 non-canon).
+  (data ProtoVarintRes
+    (ProtoVarintRes (hi i64) (lo i64) (next i64)))
+
+  ;; Decoded Protobuf field tag; `next < 0` on error (-5 bad field/tag, -6 reserved 19000..19999, -8 wire 6/7).
+  (data ProtoTagRes
+    (ProtoTagRes (field i64) (wire i64) (next i64)))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Safe `i64-vec` store preserving static bounds for Lean extraction.
+  (def- put-i64 ((stk !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len stk))) (i64-vec-set stk i v) stk))
+
+  ;; Safe `i64-vec` load macro preserving builtin borrow semantics on `!i64-vec` and static bounds for Lean.
+  (defmacro get-i64 (stk i)
+    `(let ((__gi ,i)) (if (and (>= __gi 0) (< __gi (i64-vec-len ,stk))) (i64-vec-ref ,stk __gi) 0)))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; 1. Field/Wire Predicates, Canonical Varint Sizes & ZigZag64 Bijection
+
+  ;; True iff Protobuf field number is in `[1, 2^29 - 1]` and (when `strict-reserved = t`) outside `19000..19999`.
+  (def proto-field-valid? ((field i64) (strict-reserved bool)) -> bool
+    (and (>= field 1) (<= field 536870911)
+         (or (not strict-reserved) (< field 19000) (> field 19999))))
+
+  ;; True iff Protobuf wire type is valid (`0, 1, 2, 5`, plus `3, 4` when `allow-groups = t`; rejects `6, 7`).
+  (def proto-wire-valid? ((wire i64) (allow-groups bool)) -> bool
+    (cond
+      ((or (= wire 0) (= wire 1) (= wire 2) (= wire 5)) t)
+      ((and allow-groups (or (= wire 3) (= wire 4))) t)
+      (t nil)))
+
+  ;; Exact canonical Protobuf varint byte length (`1..10`) for 64-bit unsigned `(hi, lo)`, or `0` if out of range.
+  (def proto-varint-size ((hi i64) (lo i64)) -> i64
+    (cond
+      ((or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295)) 0)
+      ((= hi 0)
+       (cond
+         ((< lo 128) 1) ((< lo 16384) 2) ((< lo 2097152) 3) ((< lo 268435456) 4) (t 5)))
+      ((< hi 8) 5)
+      ((< hi 1024) 6)
+      ((< hi 131072) 7)
+      ((< hi 16777216) 8)
+      ((< hi 2147483648) 9)
+      (t 10)))
+
+  ;; Exact canonical varint byte length (`1..9`) for non-negative `v` (`0` if `v < 0`).
+  (def proto-varint-size-u64 ((v i64)) -> i64
+    (if (< v 0) 0 (proto-varint-size (/ v 4294967296) (mod v 4294967296))))
+
+  ;; Exact canonical wire length (`1..5`) of tag `(field, wire)`, or `0` if invalid.
+  (def proto-tag-size ((field i64) (wire i64) (strict-reserved bool)) -> i64
+    (if (and (proto-field-valid? field strict-reserved) (>= wire 0) (<= wire 5))
+      (proto-varint-size 0 (+ (* field 8) wire))
+      0))
+
+  ;; ZigZag encode signed integer `x` in `[-2^59, 2^59 - 1]` to non-negative 61-bit `i64` `[0, 2^60 - 1]`;
+  ;; fails closed returning `-1` outside `[-576460752303423488, 576460752303423487]` (zero 61-bit overflow).
+  (def proto-encode-zigzag64 ((x i64)) -> i64
+    (cond
+      ((or (< x -576460752303423488) (>= x 576460752303423488)) -1)
+      ((>= x 0) (* 2 x))
+      (t (let ((u (- -1 x))) (+ (+ u u) 1)))))
+
+  ;; Private ZigZag64 decoder for validated non-negative 61-bit `z` in `[0, 2^60 - 1]` back to `[-2^59, 2^59 - 1]`.
+  (def- decode-zigzag64-nonneg ((z i64)) -> i64
+    (if (= (mod z 2) 0) (/ z 2) (- (- 0 (/ z 2)) 1)))
+
+  ;; Sole public scalar ZigZag64 decoder: rejects `z < 0` with `Err -1` and decodes `z >= 0` to `Ok decoded`.
+  (def proto-decode-zigzag64-checked ((z i64)) -> (res/Result i64 i64)
+    (if (< z 0) (res/Err -1) (res/Ok (decode-zigzag64-nonneg z))))
+
+  ;; High 32-bit unsigned limb of full 64-bit ZigZag encoding for two's-complement `(hi, lo)` (`0..2^32-1`), or `-1`.
+  (def proto-encode-zigzag64-hi ((hi i64) (lo i64)) -> i64
+    (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295))
+      -1
+      (let ((shi1 (+ (* (mod hi 2147483648) 2) (/ lo 2147483648))))
+        (if (>= hi 2147483648) (- 4294967295 shi1) shi1))))
+
+  ;; Low 32-bit unsigned limb of full 64-bit ZigZag encoding for two's-complement `(hi, lo)` (`0..2^32-1`), or `-1`.
+  (def proto-encode-zigzag64-lo ((hi i64) (lo i64)) -> i64
+    (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295))
+      -1
+      (let ((slo1 (* (mod lo 2147483648) 2)))
+        (if (>= hi 2147483648) (- 4294967295 slo1) slo1))))
+
+  ;; High 32-bit unsigned limb of full 64-bit ZigZag decoding for unsigned `(zhi, zlo)` (`0..2^32-1`), or `-1`.
+  (def proto-decode-zigzag64-hi ((zhi i64) (zlo i64)) -> i64
+    (if (or (< zhi 0) (> zhi 4294967295) (< zlo 0) (> zlo 4294967295))
+      -1
+      (let ((hi1 (/ zhi 2)))
+        (if (= (mod zlo 2) 1) (- 4294967295 hi1) hi1))))
+
+  ;; Low 32-bit unsigned limb of full 64-bit ZigZag decoding for unsigned `(zhi, zlo)` (`0..2^32-1`), or `-1`.
+  (def proto-decode-zigzag64-lo ((zhi i64) (zlo i64)) -> i64
+    (if (or (< zhi 0) (> zhi 4294967295) (< zlo 0) (> zlo 4294967295))
+      -1
+      (let ((lo1 (+ (/ zlo 2) (* (mod zhi 2) 2147483648))))
+        (if (= (mod zlo 2) 1) (- 4294967295 lo1) lo1))))
+
+  ;; 2. Checked Canonical Encoders
+
+  ;; Emit `rem` base-128 varint digits of `(hi, lo)` in-place into affine `!u8-vec` at `wp`.
+  (def- write-varint64-loop ((out !u8-vec) (wp i64) (hi i64) (lo i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let* ((d (mod lo 128))
+             (b (if (= rem 1) d (+ d 128)))
+             (nlo (+ (/ lo 128) (* (mod hi 128) 33554432)))
+             (nhi (/ hi 128)))
+        (write-varint64-loop (put-u8 out wp b) (+ wp 1) nhi nlo (- rem 1)))))
+
+  ;; Encode canonical 1..10-byte unsigned 64-bit varint `(hi, lo)` in-place into `!u8-vec` at `wp`.
+  (def proto-encode-varint64 ((out !u8-vec) (wp i64) (hi i64) (lo i64)) -> !u8-vec
+    (let ((sz (proto-varint-size hi lo)))
+      (if (and (>= sz 1) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))
+        (write-varint64-loop out wp hi lo sz)
+        out)))
+
+  ;; Checked wrapper over `proto-encode-varint64` returning `Ok (buf . new-pos)` or `Err code` (-4 range, -1 bounds).
+  (def proto-encode-varint64-checked ((out !u8-vec) (wp i64) (hi i64) (lo i64))
+      -> (res/Result (pair u8-vec i64) i64)
+    (let ((sz (proto-varint-size hi lo)))
+      (cond
+        ((= sz 0) (res/Err -4))
+        ((or (< wp 0) (> wp (u8-vec-len out)) (> sz (- (u8-vec-len out) wp))) (res/Err -1))
+        (t (res/Ok (cons (proto-encode-varint64 out wp hi lo) (+ wp sz)))))))
+
+  ;; Encode canonical varint for non-negative `v` in-place into `!u8-vec` at `wp`.
+  (def proto-encode-varint ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (< v 0) out (proto-encode-varint64 out wp (/ v 4294967296) (mod v 4294967296))))
+
+  ;; Encode canonical Protobuf tag `(field, wire)` in-place into `!u8-vec` at `wp` (fails closed on invalid tag).
+  (def proto-encode-tag ((out !u8-vec) (wp i64) (field i64) (wire i64) (strict-reserved bool)) -> !u8-vec
+    (let ((sz (proto-tag-size field wire strict-reserved)))
+      (if (and (>= sz 1) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))
+        (proto-encode-varint64 out wp 0 (+ (* field 8) wire))
+        out)))
+
+  ;; Checked wrapper over `proto-encode-tag` returning `Ok (buf . new-pos)` or `Err code` (-5 invalid tag, -1 bounds).
+  (def proto-encode-tag-checked ((out !u8-vec) (wp i64) (field i64) (wire i64) (strict-reserved bool))
+      -> (res/Result (pair u8-vec i64) i64)
+    (let ((sz (proto-tag-size field wire strict-reserved)))
+      (cond
+        ((= sz 0) (res/Err -5))
+        ((or (< wp 0) (> wp (u8-vec-len out)) (> sz (- (u8-vec-len out) wp))) (res/Err -1))
+        (t (res/Ok (cons (proto-encode-tag out wp field wire strict-reserved) (+ wp sz)))))))
+
+  ;; Encode canonical LEN field (wire type 2): tag + varint length + payload `src[sp..sp+slen)`.
+  (def proto-encode-len-field ((out !u8-vec) (wp i64) (field i64) (src u8-vec) (sp i64)
+                               (slen i64) (strict-reserved bool)) -> !u8-vec
+    (let ((tsz (proto-tag-size field 2 strict-reserved))
+          (lsz (proto-varint-size-u64 slen)))
+      (if (or (= tsz 0) (= lsz 0) (< wp 0) (< sp 0) (> sp (u8-vec-len src)) (> slen (- (u8-vec-len src) sp))
+              (> (+ (+ tsz lsz) slen) (- (u8-vec-len out) wp)))
+        out
+        (let* (((o0 !u8-vec) (proto-encode-tag out wp field 2 strict-reserved))
+               ((o1 !u8-vec) (proto-encode-varint o0 (+ wp tsz) slen)))
+          (copy-u8-span o1 (+ (+ wp tsz) lsz) src sp slen)))))
+
+  ;; Checked wrapper over `proto-encode-len-field` returning `Ok (buf . new-pos)` or `Err code` (-5 bad tag, -1 bounds).
+  (def proto-encode-len-field-checked ((out !u8-vec) (wp i64) (field i64) (src u8-vec) (sp i64)
+                                       (slen i64) (strict-reserved bool))
+      -> (res/Result (pair u8-vec i64) i64)
+    (let ((tsz (proto-tag-size field 2 strict-reserved))
+          (lsz (proto-varint-size-u64 slen)))
+      (cond
+        ((= tsz 0) (res/Err -5))
+        ((or (= lsz 0) (< wp 0) (> wp (u8-vec-len out)) (< sp 0) (> sp (u8-vec-len src))
+             (> slen (- (u8-vec-len src) sp)) (> (+ (+ tsz lsz) slen) (- (u8-vec-len out) wp)))
+         (res/Err -1))
+        (t (res/Ok (cons (proto-encode-len-field out wp field src sp slen strict-reserved)
+                         (+ wp (+ (+ tsz lsz) slen))))))))
+
+  ;; 3. Zero-Alloc Varint & Tag Scanners
+
+  ;; Tail-recursive zero-alloc varint skipper (`step` in `0..9`); returns `next-pos` or `< 0` error.
+  (def- scan-varint-skip-loop ((buf u8-vec) (pos i64) (end i64) (step i64) (strict-canon bool)) -> i64
+    (requires (and (>= step 0) (<= step 9)))
+    (decreases (- 9 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      -2
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 9)
+           (cond
+             ((>= b 128) -3)
+             ((> b 1) -4)
+             ((and strict-canon (= b 0)) -10)
+             (t (+ pos 1))))
+          ((< b 128)
+           (if (and strict-canon (> step 0) (= b 0)) -10 (+ pos 1)))
+          (t (scan-varint-skip-loop buf (+ pos 1) end (+ step 1) strict-canon))))))
+
+  ;; Zero-alloc 1..10-byte Protobuf varint skipper at `buf[pos..end)`; returns `next-pos` or `< 0` error.
+  (def proto-scan-varint-skip ((buf u8-vec) (pos i64) (end i64) (strict-canon bool)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (> pos end)) -1)
+      ((= pos end) -2)
+      (t (scan-varint-skip-loop buf pos end 0 strict-canon))))
+
+  ;; Accumulate `(hi, lo)` limbs across varint byte `step` in `0..9` (`d = b mod 128`).
+  (def- varint-add-lo ((lo i64) (step i64) (d i64)) -> i64
+    (case step
+      (0 (+ lo d)) (1 (+ lo (* d 128))) (2 (+ lo (* d 16384)))
+      (3 (+ lo (* d 2097152))) (4 (+ lo (* (mod d 16) 268435456))) (else lo)))
+
+  ;; Accumulate high 32-bit limb `hi` across varint byte `step` in `4..9`.
+  (def- varint-add-hi ((hi i64) (step i64) (d i64)) -> i64
+    (case step
+      (4 (+ hi (/ d 16))) (5 (+ hi (* d 8))) (6 (+ hi (* d 1024)))
+      (7 (+ hi (* d 131072))) (8 (+ hi (* d 16777216))) (9 (+ hi (* d 2147483648))) (else hi)))
+
+  ;; Tail-recursive 1..10-byte unsigned 64-bit varint decoder into `(hi, lo)` 32-bit limbs.
+  (def- scan-varint-loop ((buf u8-vec) (pos i64) (end i64) (step i64) (hi i64) (lo i64)
+                          (strict-canon bool)) -> ProtoVarintRes
+    (requires (and (>= step 0) (<= step 9)))
+    (decreases (- 9 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      (ProtoVarintRes 0 0 -2)
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 9)
+           (cond
+             ((>= b 128) (ProtoVarintRes 0 0 -3))
+             ((> b 1) (ProtoVarintRes 0 0 -4))
+             ((and strict-canon (= b 0)) (ProtoVarintRes 0 0 -10))
+             (t (ProtoVarintRes (varint-add-hi hi 9 b) lo (+ pos 1)))))
+          ((< b 128)
+           (if (and strict-canon (> step 0) (= b 0))
+             (ProtoVarintRes 0 0 -10)
+             (ProtoVarintRes (varint-add-hi hi step b) (varint-add-lo lo step b) (+ pos 1))))
+          (t
+           (let ((d (- b 128)))
+             (scan-varint-loop buf (+ pos 1) end (+ step 1)
+                               (varint-add-hi hi step d) (varint-add-lo lo step d) strict-canon)))))))
+
+  ;; Decode 1..10-byte Protobuf unsigned 64-bit varint at `buf[pos..end)`; `next < 0` on error.
+  (def proto-scan-varint ((buf u8-vec) (pos i64) (end i64) (strict-canon bool)) -> ProtoVarintRes
+    (cond
+      ((or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (> pos end)) (ProtoVarintRes 0 0 -1))
+      ((= pos end) (ProtoVarintRes 0 0 -2))
+      (t (scan-varint-loop buf pos end 0 0 0 strict-canon))))
+
+  ;; Zero-alloc 1..5-byte unsigned 32-bit varint value decoder (`>= 0` value, `< 0` error: -2 eof, -5 >32-bit, -10 non-canon).
+  (def- scan-u32-val-loop ((buf u8-vec) (pos i64) (end i64) (step i64) (mult i64) (acc i64)
+                           (strict-canon bool)) -> i64
+    (requires (and (>= step 0) (<= step 4)))
+    (decreases (- 4 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      -2
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 4)
+           (cond
+             ((>= b 128) -5)
+             ((> b 15) -5)
+             ((and strict-canon (= b 0)) -10)
+             (t (+ acc (* b 268435456)))))
+          ((< b 128)
+           (if (and strict-canon (> step 0) (= b 0)) -10 (+ acc (* b mult))))
+          (t (scan-u32-val-loop buf (+ pos 1) end (+ step 1) (* mult 128) (+ acc (* (- b 128) mult)) strict-canon))))))
+
+  ;; Decode and validate one Protobuf field tag at `buf[pos..end)`; rejects field 0, >2^29-1, reserved, wire 6/7.
+  (def proto-scan-tag ((buf u8-vec) (pos i64) (end i64) (strict-canon bool) (strict-reserved bool)) -> ProtoTagRes
+    (match (proto-scan-varint buf pos end strict-canon)
+      ((ProtoVarintRes hi lo q)
+       (cond
+         ((< q 0) (ProtoTagRes 0 0 q))
+         ((or (> hi 0) (> (- q pos) 5)) (ProtoTagRes 0 0 -5))
+         (t
+          (let ((fld (/ lo 8)) (wt (mod lo 8)))
+            (cond
+              ((or (< fld 1) (> fld 536870911)) (ProtoTagRes 0 0 -5))
+              ((and strict-reserved (>= fld 19000) (<= fld 19999)) (ProtoTagRes 0 0 -6))
+              ((or (= wt 6) (= wt 7)) (ProtoTagRes 0 0 -8))
+              (t (ProtoTagRes fld wt q)))))))))
+
+  ;; 4. Packed Repeated & Shared RFC 3629 UTF-8 Validators
+
+  ;; Validate `buf[off..off+n)` as well-formed RFC 3629 UTF-8 (reuses `lib/cbor_checked.aln`).
+  (def proto-validate-utf8 ((buf u8-vec) (off i64) (n i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (and (>= off 0) (>= n 0) (<= off blen) (<= n (- blen off))
+           (cc/cbor-utf8-valid? buf off (+ off n)))))
+
+  ;; Bounded loop over packed repeated varints in `buf[pos..end)`; returns item count `>= 0` or `< 0` error.
+  (def- packed-varint-loop ((buf u8-vec) (pos i64) (end i64) (cnt i64) (max-items i64)
+                            (strict-canon bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= pos end) (if (= pos end) cnt -2))
+      ((<= rem 0) -2)
+      ((>= cnt max-items) -9)
+      (t
+       (let ((q (proto-scan-varint-skip buf pos end strict-canon)))
+         (if (or (< q 0) (<= q pos) (> q end))
+           (if (< q 0) q -2)
+           (packed-varint-loop buf q end (+ cnt 1) max-items strict-canon (- rem 1)))))))
+
+  ;; Validate packed repeated varint field `buf[off..off+n)`; returns element count `>= 0` or `< 0` error.
+  (def proto-validate-packed-varint ((buf u8-vec) (off i64) (n i64) (max-items i64) (strict-canon bool)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (if (or (< off 0) (< n 0) (> off blen) (> n (- blen off)) (< max-items 0))
+        -1
+        (packed-varint-loop buf off (+ off n) 0 max-items strict-canon n))))
+
+  ;; Validate packed repeated fixed32/sfixed32/float field (`n % 4 == 0`); returns element count or `< 0`.
+  (def proto-validate-packed-fixed32 ((buf u8-vec) (off i64) (n i64)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (cond
+        ((or (< off 0) (< n 0) (> off blen) (> n (- blen off))) -1)
+        ((not (= (mod n 4) 0)) -2)
+        (t (/ n 4)))))
+
+  ;; Validate packed repeated fixed64/sfixed64/double field (`n % 8 == 0`); returns element count or `< 0`.
+  (def proto-validate-packed-fixed64 ((buf u8-vec) (off i64) (n i64)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (cond
+        ((or (< off 0) (< n 0) (> off blen) (> n (- blen off))) -1)
+        ((not (= (mod n 8) 0)) -2)
+        (t (/ n 8)))))
+
+  ;; 5. Zero-Alloc Single-Pass Protobuf v2/v3 Message Validator
+
+  ;; Validate one LEN (wire type 2) payload length varint and span; returns end offset or `< 0` error.
+  (def- scan-len-payload ((buf u8-vec) (pos i64) (end i64) (max-bytes i64) (strict-canon bool)) -> i64
+    (let ((q (proto-scan-varint-skip buf pos end strict-canon)))
+      (cond
+        ((< q 0) q)
+        ((> (- q pos) 5) -2)
+        (t
+         (let ((plen (scan-u32-val-loop buf pos end 0 1 0 strict-canon)))
+           (cond
+             ((< plen 0) (if (= plen -5) -2 plen))
+             ((> plen max-bytes) -9)
+             ((> plen (- end q)) -2)
+             (t (+ q plen))))))))
+
+  ;; Zero-alloc message validator loop (strict proto3, `allow-groups = nil`, 0 heap allocs).
+  (def- validate-msg-nogrp-loop ((buf u8-vec) (pos i64) (end i64) (fields-left i64) (max-bytes i64)
+                                 (strict-canon bool) (strict-reserved bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= pos end) (if (= pos end) end -2))
+      ((<= rem 0) -2)
+      ((<= fields-left 0) -9)
+      (t
+       (let ((tval (scan-u32-val-loop buf pos end 0 1 0 strict-canon))
+             (q (proto-scan-varint-skip buf pos end strict-canon)))
+         (cond
+           ((< q 0) q)
+           ((< tval 0) tval)
+           ((> (- q pos) 5) -5)
+           (t
+            (let ((fld (/ tval 8)) (wt (mod tval 8)))
+              (cond
+                ((or (< fld 1) (> fld 536870911)) -5)
+                ((and strict-reserved (>= fld 19000) (<= fld 19999)) -6)
+                ((or (= wt 6) (= wt 7)) -8)
+                ((or (= wt 3) (= wt 4)) -7)
+                ((= wt 0)
+                 (let ((np (proto-scan-varint-skip buf q end strict-canon)))
+                   (if (< np 0) np
+                     (validate-msg-nogrp-loop buf np end (- fields-left 1) max-bytes strict-canon strict-reserved (- rem 1)))))
+                ((= wt 1)
+                 (if (< (- end q) 8) -2
+                   (validate-msg-nogrp-loop buf (+ q 8) end (- fields-left 1) max-bytes strict-canon strict-reserved (- rem 1))))
+                ((= wt 2)
+                 (let ((np (scan-len-payload buf q end max-bytes strict-canon)))
+                   (if (< np 0) np
+                     (validate-msg-nogrp-loop buf np end (- fields-left 1) max-bytes strict-canon strict-reserved (- rem 1)))))
+                (t
+                 (if (< (- end q) 4) -2
+                   (validate-msg-nogrp-loop buf (+ q 4) end (- fields-left 1) max-bytes strict-canon strict-reserved (- rem 1))))))))))))
+
+  ;; Execute one step of legacy group-enabled Protobuf v2 validation; stores `(status, npos, ngsp)` into `stk[0..2]`.
+  ;; Group field numbers live in `stk[3 + 0 .. 3 + max-depth - 1]`.
+  (def- validate-msg-grp-step ((buf u8-vec) (pos i64) (end i64) (gsp i64) (stk !i64-vec)
+                               (max-bytes i64) (max-depth i64) (strict-canon bool)
+                               (strict-reserved bool)) -> !i64-vec
+    (let ((tval (scan-u32-val-loop buf pos end 0 1 0 strict-canon))
+          (q (proto-scan-varint-skip buf pos end strict-canon)))
+      (cond
+        ((< q 0) (put-i64 stk 0 q))
+        ((< tval 0) (put-i64 stk 0 tval))
+        ((> (- q pos) 5) (put-i64 stk 0 -5))
+        (t
+         (let ((fld (/ tval 8)) (wt (mod tval 8)))
+           (cond
+             ((or (< fld 1) (> fld 536870911)) (put-i64 stk 0 -5))
+             ((and strict-reserved (>= fld 19000) (<= fld 19999)) (put-i64 stk 0 -6))
+             ((or (= wt 6) (= wt 7)) (put-i64 stk 0 -8))
+             ((= wt 0)
+              (let ((np (proto-scan-varint-skip buf q end strict-canon)))
+                (if (< np 0) (put-i64 stk 0 np) (put-i64 (put-i64 (put-i64 stk 0 0) 1 np) 2 gsp))))
+             ((= wt 1)
+              (if (< (- end q) 8) (put-i64 stk 0 -2) (put-i64 (put-i64 (put-i64 stk 0 0) 1 (+ q 8)) 2 gsp)))
+             ((= wt 2)
+              (let ((np (scan-len-payload buf q end max-bytes strict-canon)))
+                (if (< np 0) (put-i64 stk 0 np) (put-i64 (put-i64 (put-i64 stk 0 0) 1 np) 2 gsp))))
+             ((= wt 3)
+              (if (or (< gsp 0) (>= gsp max-depth))
+                (put-i64 stk 0 -7)
+                (let (((s0 !i64-vec) (put-i64 stk (+ 3 gsp) fld)))
+                  (put-i64 (put-i64 (put-i64 s0 0 0) 1 q) 2 (+ gsp 1)))))
+             ((= wt 4)
+              (if (or (<= gsp 0) (not (= (get-i64 stk (+ 3 (- gsp 1))) fld)))
+                (put-i64 stk 0 -7)
+                (put-i64 (put-i64 (put-i64 stk 0 0) 1 q) 2 (- gsp 1))))
+             (t
+              (if (< (- end q) 4) (put-i64 stk 0 -2) (put-i64 (put-i64 (put-i64 stk 0 0) 1 (+ q 4)) 2 gsp)))))))))
+
+  ;; Bounded loop for group-enabled Protobuf v2 validation; returns `end` or `< 0` error.
+  (def- validate-msg-grp-loop ((buf u8-vec) (pos i64) (end i64) (gsp i64) (stk !i64-vec)
+                               (fields-left i64) (max-bytes i64) (max-depth i64)
+                               (strict-canon bool) (strict-reserved bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= pos end) (if (and (= pos end) (= gsp 0)) end -7))
+      ((<= rem 0) -2)
+      ((<= fields-left 0) -9)
+      (t
+       (let* (((s1 !i64-vec) (validate-msg-grp-step buf pos end gsp stk max-bytes max-depth strict-canon strict-reserved))
+              (st (get-i64 s1 0))
+              (np (get-i64 s1 1))
+              (ngsp (get-i64 s1 2)))
+         (if (< st 0)
+           st
+           (validate-msg-grp-loop buf np end ngsp s1 (- fields-left 1) max-bytes max-depth strict-canon strict-reserved (- rem 1)))))))
+
+  ;; Zero-alloc Protobuf message validator using caller-supplied group stack (`len >= 3 + max-depth` when `allow-groups = t`).
+  (def proto-validate-message-with-stack ((buf u8-vec) (off i64) (n i64) (max-fields i64) (max-bytes i64)
+                                          (max-depth i64) (strict-canon bool) (strict-reserved bool)
+                                          (allow-groups bool) (stk !i64-vec)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (cond
+        ((or (< off 0) (< n 0) (> off blen) (> n (- blen off)) (< max-fields 0) (< max-bytes 0)) -1)
+        ((> n max-bytes) -9)
+        ((not allow-groups)
+         (validate-msg-nogrp-loop buf off (+ off n) max-fields max-bytes strict-canon strict-reserved n))
+        ((or (< max-depth 1) (> max-depth 128) (< (i64-vec-len stk) (+ 3 max-depth))) -1)
+        (t (validate-msg-grp-loop buf off (+ off n) 0 stk max-fields max-bytes max-depth strict-canon strict-reserved n)))))
+
+  ;; Validate Protobuf v2/v3 wire message in `buf[off..off+n)`; returns `off + n` on success or `< 0` error.
+  ;; Zero heap allocations when `allow-groups = nil` (strict proto3 mode).
+  (def proto-validate-message ((buf u8-vec) (off i64) (n i64) (max-fields i64) (max-bytes i64)
+                               (max-depth i64) (strict-canon bool) (strict-reserved bool)
+                               (allow-groups bool)) -> i64
+    (let ((blen (u8-vec-len buf)))
+      (cond
+        ((or (< off 0) (< n 0) (> off blen) (> n (- blen off)) (< max-fields 0) (< max-bytes 0)) -1)
+        ((> n max-bytes) -9)
+        ((not allow-groups)
+         (validate-msg-nogrp-loop buf off (+ off n) max-fields max-bytes strict-canon strict-reserved n))
+        ((and (>= max-depth 1) (<= max-depth 128))
+         (let ((slen (+ 3 max-depth)))
+           (if (and (>= slen 4) (<= slen 131))
+             (validate-msg-grp-loop buf off (+ off n) 0 (i64-vec-make slen 0)
+                                    max-fields max-bytes max-depth strict-canon strict-reserved n)
+             -1)))
+        (t -1))))
+
+  ;; Boolean convenience wrapper for strict proto3 validation (`strict-canon`, `strict-reserved`, no groups).
+  (def proto-valid? ((buf u8-vec) (off i64) (n i64) (max-fields i64) (max-bytes i64)
+                     (strict-canon bool)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (and (>= off 0) (>= n 0) (<= off blen) (<= n (- blen off))
+           (= (proto-validate-message buf off n max-fields max-bytes 16 strict-canon t nil) (+ off n)))))
+
+  ;; Result-returning wrapper over `proto-validate-message` with human-readable error strings.
+  (def proto-validate-checked ((buf u8-vec) (off i64) (n i64) (max-fields i64) (max-bytes i64)
+                               (max-depth i64) (strict-canon bool) (strict-reserved bool)
+                               (allow-groups bool)) -> (res/Result i64 str)
+    (let ((r (proto-validate-message buf off n max-fields max-bytes max-depth strict-canon strict-reserved allow-groups)))
+      (if (>= r 0)
+        (res/Ok r)
+        (res/Err
+          (case r
+            (-1 "proto_checked: invalid bounds or parameters")
+            (-2 "proto_checked: truncated varint or field payload")
+            (-3 "proto_checked: varint exceeds 10 bytes")
+            (-4 "proto_checked: 64-bit varint 10th-byte overflow")
+            (-5 "proto_checked: invalid field number (0, >2^29-1, or >5B tag)")
+            (-6 "proto_checked: reserved field number 19000..19999")
+            (-7 "proto_checked: group wire type forbidden, unmatched, unclosed, or too deep")
+            (-8 "proto_checked: invalid wire type 6 or 7")
+            (-9 "proto_checked: max-fields or max-bytes budget exceeded")
+            (-10 "proto_checked: non-canonical overlong varint")
+            (else "proto_checked: malformed Protobuf wire input")))))))
