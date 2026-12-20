@@ -123,6 +123,112 @@
         (cat "limiter: pinned weight " (f64->str k) ", " (str bad) " of 4000 weights zero or below the floors"))
       (cat "limiter pinned=" (f64->str k) " trials=4000 kmin=" (f64->str lo)))))
 
+;; Fill 16 identical faces into w[0..128) for batched HLLC parity checks.
+(def- fill-zmm-faces ((w !f64-vec) (i i64) (dl f64) (ul f64) (vl f64) (pl f64)
+                      (dr f64) (ur f64) (vr f64) (pr f64)) -> !f64-vec
+  (if (fx>= i 16) w
+    (let* ((p (fx* 8 i))
+           ((w0 !f64-vec) (f64-vec-set w p dl))
+           ((w1 !f64-vec) (f64-vec-set w0 (fx+ p 1) ul))
+           ((w2 !f64-vec) (f64-vec-set w1 (fx+ p 2) vl))
+           ((w3 !f64-vec) (f64-vec-set w2 (fx+ p 3) pl))
+           ((w4 !f64-vec) (f64-vec-set w3 (fx+ p 4) dr))
+           ((w5 !f64-vec) (f64-vec-set w4 (fx+ p 5) ur))
+           ((w6 !f64-vec) (f64-vec-set w5 (fx+ p 6) vr))
+           ((w7 !f64-vec) (f64-vec-set w6 (fx+ p 7) pr)))
+      (fill-zmm-faces w7 (fx+ i 1) dl ul vl pl dr ur vr pr))))
+
+;; Verify bit-exact parity between fvm-normal-flux-faces-zmm and fvm-normal-flux-faces on one 16-face batch.
+(def- zmm-face-parity? ((dl f64) (ul f64) (vl f64) (pl f64) (dr f64) (ur f64) (vr f64) (pr f64) (g f64)) -> bool
+  (let* (((wa !f64-vec) (fill-zmm-faces (f64-vec-make 1300 0.0) 0 dl ul vl pl dr ur vr pr))
+         ((wb !f64-vec) (fill-zmm-faces (f64-vec-make 1300 0.0) 0 dl ul vl pl dr ur vr pr))
+         (ra (f/fvm-normal-flux-faces wa 0 16 128 g))
+         (rb (f/fvm-normal-flux-faces-zmm wb 0 16 128 200 g)))
+    (and (f64= (f64-vec-ref ra 192) (f64-vec-ref rb 192))
+         (u64= (f64->bits (f64-vec-ref ra 128)) (f64->bits (f64-vec-ref rb 128)))
+         (u64= (f64->bits (f64-vec-ref ra 129)) (f64->bits (f64-vec-ref rb 129)))
+         (u64= (f64->bits (f64-vec-ref ra 130)) (f64->bits (f64-vec-ref rb 130)))
+         (u64= (f64->bits (f64-vec-ref ra 131)) (f64->bits (f64-vec-ref rb 131))))))
+
+;; Fill cnt non-uniform faces into w[src..src+8*cnt) for exact layout boundary and overlap checks.
+(def- fill-nonuniform-faces ((w !f64-vec) (src i64) (i i64) (cnt i64)) -> !f64-vec
+  (if (fx>= i cnt) w
+    (let* ((p (fx+ src (fx* 8 i))) (fi (f64 (fxmod i 16)))
+           ((w0 !f64-vec) (f64-vec-set w p (f64+ 1.0 (f64* 0.05 fi))))
+           ((w1 !f64-vec) (f64-vec-set w0 (fx+ p 1) (f64+ 0.25 (f64* 0.01 fi))))
+           ((w2 !f64-vec) (f64-vec-set w1 (fx+ p 2) (f64- 0.15 (f64* 0.02 fi))))
+           ((w3 !f64-vec) (f64-vec-set w2 (fx+ p 3) (f64+ 1.0 (f64* 0.08 fi))))
+           ((w4 !f64-vec) (f64-vec-set w3 (fx+ p 4) (f64+ 1.15 (f64* 0.04 fi))))
+           ((w5 !f64-vec) (f64-vec-set w4 (fx+ p 5) (f64+ 0.1 (f64* 0.01 fi))))
+           ((w6 !f64-vec) (f64-vec-set w5 (fx+ p 6) (f64- -0.1 (f64* 0.01 fi))))
+           ((w7 !f64-vec) (f64-vec-set w6 (fx+ p 7) (f64+ 1.2 (f64* 0.1 fi)))))
+      (fill-nonuniform-faces w7 src (fx+ i 1) cnt))))
+
+;; Bitwise compare lanes [i..hi) of two f64 vectors.
+(def- lanes-bit-eq? ((a f64-vec) (b f64-vec) (i i64) (hi i64)) -> bool
+  (if (fx>= i hi) t
+    (and (u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+         (lanes-bit-eq? a b (fx+ i 1) hi))))
+
+;; Verify bit-exact parity across all cnt faces + status lane for an arbitrary (n, src, cnt, dst, sbo) layout.
+(def- zmm-layout-parity? ((n i64) (src i64) (cnt i64) (dst i64) (sbo i64)) -> bool
+  (let* (((wa !f64-vec) (fill-nonuniform-faces (f64-vec-make n 0.0) src 0 cnt))
+         ((wb !f64-vec) (fill-nonuniform-faces (f64-vec-make n 0.0) src 0 cnt))
+         (ra (f/fvm-normal-flux-faces wa src cnt dst 1.4))
+         (rb (f/fvm-normal-flux-faces-zmm wb src cnt dst sbo 1.4)))
+    (lanes-bit-eq? ra rb dst (fx+ dst (fx+ (fx* 4 cnt) 1)))))
+
+;; Batched HLLC bounds-overflow safety, layout-edge/admissibility parity, and exact-solver df=+Inf guard.
+(def- zmm-and-exact-guards () -> str
+  (let* ((hi 1152921504606846875)
+         (w1 (f64-vec-make 1300 1.0))
+         (r-sbo (f/fvm-normal-flux-faces-zmm (f64-vec-make 1300 1.0) 0 16 128 hi 1.4))
+         (r-src (f/fvm-normal-flux-faces-zmm (f64-vec-make 1300 1.0) (fx+ hi 80) 16 0 200 1.4))
+         (r-dst (f/fvm-normal-flux-faces-zmm (f64-vec-make 1300 1.0) 0 16 (fx+ hi 80) 200 1.4))
+         (r-nsrc (f/fvm-normal-flux-faces-zmm (f64-vec-make 1300 1.0) -1 16 128 200 1.4))
+         (r-ndst (f/fvm-normal-flux-faces-zmm (f64-vec-make 1300 1.0) 64 16 -1 200 1.4))
+         (oob-ok (and (f64= (f64-vec-ref r-sbo 192) 16.0) (f64= (f64-vec-ref r-src 64) 1.0) (f64= (f64-vec-ref r-dst 0) 1.0)
+                      (lanes-bit-eq? w1 r-nsrc 0 1300) (lanes-bit-eq? w1 r-ndst 0 1300)))
+         (lay-ok (and (zmm-layout-parity? 1800 0 64 512 776)
+                      (zmm-layout-parity? 1800 0 64 512 777)
+                      (zmm-layout-parity? 1300 64 16 0 200)
+                      (zmm-layout-parity? 1300 72 16 0 200)
+                      (zmm-layout-parity? 1300 73 16 0 200)
+                      (zmm-layout-parity? 1300 0 16 135 200)
+                      (zmm-layout-parity? 1300 0 16 136 200)
+                      (zmm-layout-parity? 1300 0 16 137 200)))
+         (p-ok (and (zmm-face-parity? 1.0 -0.5 1e10 1.0 1.2 0.2 1e10 1.1 1.4)
+                    (zmm-face-parity? 1e8 5.833686034983038e-5 10889.670628153604 1.0
+                      1e-8 -5566.56845795297 10889.670628153604 1.1 10.0)
+                    (zmm-face-parity? 1e-8 7558.698735975933 14748.31819611461 1.0
+                      1e8 -2.0013651826185084e-4 14748.31819611461 1.1 100.0)
+                    (zmm-face-parity? 1.0 -3.679963596504641e7 0.0 3.741758753785779e14
+                      0.7018214919456759 -4.454242424386868e-9 0.0 1.0e-16 1.01)
+                    (zmm-face-parity? 1.0 -0.1 0.0 1.0 1.72 0.1 0.0 1e102 1.4)
+                    (zmm-face-parity? 1e-49 0.5 0.0 1e-49 1e49 0.2 1e49 1e49 1.4)
+                    (zmm-face-parity? 76.67 -0.01 0.0 0.823 1e-19 -0.5 0.0 1e-19 1.4)
+                    (zmm-face-parity? 76.67213439941406 -0.010002375903570329 0.0 0.8234439849853515
+                      8.142572402954102e-19 -0.021718390022156343 -8.206653594970702e-8 6.654449462890625e-19 100.0)
+                    (zmm-face-parity? 1.0 0.1 0.0 1e102 1.2 -0.1 0.0 1e102 1.4)
+                    (zmm-face-parity? 1.0 0.0 0.0 1e-102 1.2 0.0 0.0 1.1e-102 1.4)
+                    (zmm-face-parity? 1e-102 0.1 0.0 1.0 1.2 -0.1 0.0 1.1 1.4)
+                    (zmm-face-parity? 1.0 0.1 0.0 1.0 1e-102 -0.1 0.0 1.1 1.4)
+                    (zmm-face-parity? 1e102 0.0 0.0 1.0 1.2 0.0 0.0 1.1 1.4)
+                    (zmm-face-parity? 1.0 0.0 0.0 1.0 1e102 0.0 0.0 1.1 1.4)
+                    (zmm-face-parity? 1.0 0.3 0.2 1.0 1.2 0.1 -0.1 1.1 1.4)))
+         (g 1.011)
+         (cl (f64sqrt (f64* g (f64/ 1e50 1e-100))))
+         (cr (f64sqrt (f64* g (f64/ 1e-100 1e-100))))
+         (uvac (f64/ (f64* 2.0 (f64+ cl cr)) (f64- g 1.0)))
+         (df-ok (and (match (f/fvm-riemann-exact 1e-100 0.0 1e50 1e-100 (f64* uvac 0.985) 1e-100 g)
+                       ((r/Err _) t)
+                       ((r/Ok st) (f64< (f/fvmstar-pressure st) 1e-280)))
+                     (match (f/fvm-riemann-exact 1e10 0.0 1e-10 1e10 2.018013351593e-8 1e-10 1.02)
+                       ((r/Err _) nil)
+                       ((r/Ok st) (let ((p (f/fvmstar-pressure st))) (and (f64> p 9.0e-320) (f64< p 1.1e-319))))))))
+    (require (and oob-ok lay-ok p-ok df-ok) "fvm: batched zmm bounds/admissibility or exact df-overflow guard failed")
+    "zmm-guards=ok"))
+
 ;; One transcript for every mode and target; each case reports its accuracy and positivity margins.
 (def main () -> str
   (let* ((a (tube "near-vacuum" (state 1.0 -3.7 0.4) (state 1.0 3.7 0.4) 1.4 200 0.1 0.012))
@@ -131,5 +237,6 @@
          (d (tube "gamma-100" (state 1.0 10.0 0.01) (state 1.0 -10.0 0.01) 100.0 100 0.01 0.006))
          (e (tube "Sod-1e-100" (state 1e-100 0.0 1e-100) (state 1.25e-101 0.0 1e-101) 1.4 200 0.2 4e-103))
          (g (fans))
-         (h (limiter)))
-    (cat "FVM_R121_OK " a "; " b "; " c "; " d "; " e "; " g "; " h " ALL_TESTS_PASSED")))
+         (h (limiter))
+         (z (zmm-and-exact-guards)))
+    (cat "FVM_R121_OK " a "; " b "; " c "; " d "; " e "; " g "; " h "; " z " ALL_TESTS_PASSED")))

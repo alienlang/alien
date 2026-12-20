@@ -192,52 +192,54 @@
            (regular-grid? a b nt u t1 (fx+ i 1) n))))
       (t nil)))
 
-  ;; 8-wide %zmm slice sum sum_{k=lo..hi-1} x[k] for one balanced-grid unit row.
-  (def- sum-range-zmm ((x &f64-vec) (k i64) (hi i64) (acc f64)) -> f64
-    (if (fx>= k hi) acc (sum-range-zmm x (fx+ k 1) hi (f64+ acc (f64-vec-ref x k)))))
+  ;; 8-wide %zmm anchored slice sum sum_{k=lo..hi-1} (x[k] - a) for one balanced-grid unit row.
+  (def- sum-diff-zmm ((x &f64-vec) (k i64) (hi i64) (a f64) (acc f64)) -> f64
+    (if (fx>= k hi) acc (sum-diff-zmm x (fx+ k 1) hi a (f64+ acc (f64- (f64-vec-ref x k) a)))))
 
-  ;; 8-wide %zmm row accumulation col[t] += x[base + t] over t in [0..nt) for balanced-grid time sums.
-  (def- add-row-zmm! ((col !f64-vec) (x f64-vec) (base i64) (t0 i64) (nt i64)) -> !f64-vec
+  ;; 8-wide %zmm anchored unit-centered row accumulation col[t] += (x[base + t] - a) - m over t in [0..nt).
+  (def- add-row-zmm! ((col !f64-vec) (x f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
     (if (fx>= t0 nt) col
-      (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64-vec-ref x (fx+ base t0))))
-        x base (fx+ t0 1) nt)))
+      (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64- (f64- (f64-vec-ref x (fx+ base t0)) a) m)))
+        x base (fx+ t0 1) nt a m)))
 
-  ;; Accumulates unit means (rmu[u]) and time sums (csum[0..nt)) across all nu balanced-grid rows in 8-wide %zmm.
+  ;; Accumulates anchored row means (rmu[u]) and unit-centered time sums (csum[0..nt)) across all nu rows in 8-wide %zmm.
   (def- grid-accum! ((x f64-vec) (rmu !f64-vec) (csum !f64-vec) (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64))
       -> (pair f64-vec f64-vec)
     (if (fx>= u nu) (cons rmu csum)
-      (let* ((s (sum-range-zmm x base (fx+ base nt) 0.0))
-             ((r1 !f64-vec) (f64-vec-set rmu u (f64* s inv-nt)))
-             ((c1 !f64-vec) (add-row-zmm! csum x base 0 nt)))
+      (let* ((a (f64-vec-ref x base))
+             (m (f64* (sum-diff-zmm x base (fx+ base nt) a 0.0) inv-nt))
+             ((r1 !f64-vec) (f64-vec-set rmu u m))
+             ((c1 !f64-vec) (add-row-zmm! csum x base 0 nt a m)))
         (grid-accum! x r1 c1 (fx+ u 1) nu nt inv-nt (fx+ base nt)))))
 
-  ;; Centers time means cmu[t] = csum[t] * inv-nu - grand (runs once on tiny nt, scalar keeps Wasm32 compact).
-  (def- center-cmu! ((cmu !f64-vec) (csum f64-vec) (t0 i64) (nt i64) (inv-nu f64) (grand f64)) -> f64-vec
+  ;; Scales unit-centered time sums into time means cmu[t] = csum[t] * inv-nu (zero unit-FE cancellation or overflow).
+  (def- center-cmu! ((cmu !f64-vec) (csum f64-vec) (t0 i64) (nt i64) (inv-nu f64)) -> f64-vec
     (if (fx= t0 nt) cmu
-      (center-cmu! (f64-vec-set cmu t0 (f64- (f64* (f64-vec-ref csum t0) inv-nu) grand)) csum (fx+ t0 1) nt inv-nu grand)))
+      (center-cmu! (f64-vec-set cmu t0 (f64* (f64-vec-ref csum t0) inv-nu)) csum (fx+ t0 1) nt inv-nu)))
 
-  ;; 8-wide %zmm balanced-grid two-way subtract: out[base + t] = (x[base + t] - ru) - cmu[t].
-  (def- grid-sub-row! ((out !f64-vec) (x f64-vec) (cmu f64-vec) (base i64) (t0 i64) (nt i64) (ru f64)) -> !f64-vec
+  ;; 8-wide %zmm balanced-grid two-way subtract: out[base + t] = ((x[base + t] - a) - m) - cmu[t].
+  (def- grid-sub-row! ((out !f64-vec) (x f64-vec) (cmu f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
     (if (fx>= t0 nt) out
-      (grid-sub-row! (f64-vec-set out (fx+ base t0) (f64- (f64- (f64-vec-ref x (fx+ base t0)) ru) (f64-vec-ref cmu t0)))
-        x cmu base (fx+ t0 1) nt ru)))
+      (grid-sub-row!
+        (f64-vec-set out (fx+ base t0) (f64- (f64- (f64- (f64-vec-ref x (fx+ base t0)) a) m) (f64-vec-ref cmu t0)))
+        x cmu base (fx+ t0 1) nt a m)))
 
-  ;; Applies grid-sub-row! over all nu rows in one 8-wide %zmm pass.
+  ;; Applies grid-sub-row! over all nu rows in one 8-wide %zmm pass, hoisting each row anchor a = x[base] outside the loop.
   (def- grid-sub-all! ((out !f64-vec) (x f64-vec) (rmu f64-vec) (cmu f64-vec) (u i64) (nu i64) (nt i64) (base i64))
       -> f64-vec
     (if (fx>= u nu) out
-      (grid-sub-all! (grid-sub-row! out x cmu base 0 nt (f64-vec-ref rmu u))
+      (grid-sub-all! (grid-sub-row! out x cmu base 0 nt (f64-vec-ref x base) (f64-vec-ref rmu u))
         x rmu cmu (fx+ u 1) nu nt (fx+ base nt))))
 
-  ;; Exact one-shot two-way within projection on a verified regular balanced grid (P_a P_b = P_b P_a = P_grand).
+  ;; Exact one-shot two-way within projection on a verified regular balanced grid: measures each row's deviations from its
+  ;; first sample before summing time means so huge unit effects never overflow or cancel O(1) time effects.
   (def- within-grid ((x f64-vec) (nu i64) (nt i64)) -> (r/Result f64-vec str)
     (let* ((n (fx* nu nt)) (inv-nt (f64/ 1.0 (f64 nt))) (inv-nu (f64/ 1.0 (f64 nu)))
            (rc (grid-accum! x (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
            (rmu (car rc)) (csum (cdr rc))
-           (grand (f64* (sum-range-zmm rmu 0 nu 0.0) inv-nu))
-           (cmu (center-cmu! (f64-vec-make nt 0.0) csum 0 nt inv-nu grand))
+           (cmu (center-cmu! (f64-vec-make nt 0.0) csum 0 nt inv-nu))
            (out (grid-sub-all! (f64-vec-make n 0.0) x rmu cmu 0 nu nt 0)))
-      (if (and (f64= (f64- grand grand) 0.0) (m/f64-vec-all-finite-p out)) (r/Ok out)
+      (if (m/f64-vec-all-finite-p out) (r/Ok out)
         (r/Err "econ: group projection overflow"))))
 
   ;; Center every design column independently (using 1-shot %zmm within-grid on regular balanced panels).
