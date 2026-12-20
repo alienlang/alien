@@ -1,0 +1,185 @@
+;;; Pure-Alien TPM 2.0 wire command builders, response validators, and CTR-BOOT provisioning
+;;; over the thin libtpms C-ABI shim (s1_tpm_*) for stage1_kvm_vmm.
+
+(module stage1_kvm_vmm_tpm
+  (export tpm-init-instance tpm-terminate tpm-set-power-cut tpm-reset-cuts tpm-get-cuts
+          tpm-startup-clear tpm-shutdown-clear tpm-nv-counter-define tpm-nv-counter-inc
+          tpm-nv-counter-read-public tpm-nv-counter-read tpm-provision-ctr-boot)
+
+  (extern-c c-tpm-init "s1_tpm_init" ((disk-mode i32)) -> i32)
+  (extern-c c-tpm-term "s1_tpm_terminate" () -> void)
+  (extern-c c-tpm-set-cut "s1_tpm_set_power_cut" ((v i32)) -> void)
+  (extern-c c-tpm-get-cuts "s1_tpm_get_cuts" () -> i32)
+  (extern-c c-tpm-process "s1_tpm_process" ((cmd c-ptr) (clen u32) (rsp c-ptr) (rcap u32)) -> i32)
+
+  ;; Encode a 16-bit unsigned integer as 2 big-endian bytes.
+  (def- be16 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encode a 32-bit unsigned integer as 4 big-endian bytes.
+  (def- be32 ((v i64)) -> str
+    (bytes-concat
+      (list (bytes-byte (fxand (fxshr v 24) 255))
+            (bytes-byte (fxand (fxshr v 16) 255))
+            (bytes-byte (fxand (fxshr v 8) 255))
+            (bytes-byte (fxand v 255)))))
+
+  ;; Read an unsigned 16-bit big-endian integer from byte string s at offset o.
+  (def- rd-be16 ((s str) (o i64)) -> i64
+    (fxor (fxshl (byte s o) 8) (byte s (fx+ o 1))))
+
+  ;; Read an unsigned 32-bit big-endian integer from byte string s at offset o.
+  (def- rd-be32 ((s str) (o i64)) -> i64
+    (fxor (fxor (fxshl (byte s o) 24) (fxshl (byte s (fx+ o 1)) 16))
+          (fxor (fxshl (byte s (fx+ o 2)) 8) (byte s (fx+ o 3)))))
+
+  ;; Format a 32-bit integer as 8 lowercase hex digits for TPM response code diagnostics.
+  (def- hex32-loop ((v i64) (sh i64) (acc (list str))) -> str
+    (if (fx< sh 0)
+      (bytes-concat (reverse acc))
+      (let* ((nib (fxand (fxshr v sh) 15))
+             (ch (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib))))
+        (hex32-loop v (fx- sh 4) (cons (bytes-byte ch) acc)))))
+
+  ;; Send one TPM 2.0 wire command through libtpms and return the raw response string or nil.
+  (def- tpm-exec ((cmd str)) -> (? str) !ffi
+    (let* ((clen (len cmd))
+           (cbuf (ffi-alloc-buf 64))
+           (rbuf (ffi-alloc-buf 256)))
+      (if (or (= cbuf 0) (= rbuf 0) (fx<= clen 0) (fx> clen 64))
+        (progn
+          (if (not (= cbuf 0)) (ffi-free-buf cbuf 64) nil)
+          (if (not (= rbuf 0)) (ffi-free-buf rbuf 256) nil)
+          nil)
+        (progn
+          (ffi-write-bytes cbuf 64 cmd)
+          (let* ((rlen (c-tpm-process cbuf clen rbuf 256))
+                 (res (if (fx>= rlen 0) (ffi-read-str rbuf rlen) nil)))
+            (ffi-free-buf cbuf 64)
+            (ffi-free-buf rbuf 256)
+            res)))))
+
+  ;; Check whether a TPM response carries a valid 10-byte header with responseCode == 0.
+  (def- rsp-ok-p ((rsp (? str))) -> bool
+    (and (not (null rsp)) (fx>= (len rsp) 10) (fx= (rd-be32 rsp 6) 0)))
+
+  ;; Build a 5-byte empty PWAP trailing auth payload (nonce=0, attrs=0, hmac=0).
+  (def- empty-pwap-tail () -> str
+    (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+
+  ;; Execute TPM2_Startup(TPM_SU_CLEAR).
+  (def tpm-startup-clear () -> bool !ffi
+    (rsp-ok-p (tpm-exec (bytes-concat (list (be16 32769) (be32 12) (be32 324) (be16 0))))))
+
+  ;; Execute TPM2_Shutdown(TPM_SU_CLEAR).
+  (def tpm-shutdown-clear () -> bool !ffi
+    (rsp-ok-p (tpm-exec (bytes-concat (list (be16 32769) (be32 12) (be32 325) (be16 0))))))
+
+  ;; Initialize libtpms in memory or disk mode and execute TPM2_Startup(CLEAR).
+  (def tpm-init-instance ((disk-mode bool)) -> bool !ffi
+    (cond
+      ((not (fx= (c-tpm-init (if disk-mode 1 0)) 0)) nil)
+      ((tpm-startup-clear) t)
+      (t (progn (c-tpm-term) nil))))
+
+  ;; Terminate the active libtpms instance.
+  (def tpm-terminate () -> bool !ffi (c-tpm-term) t)
+
+  ;; Arm or disarm mid-write NV power-cut fault injection inside cb_nvram_storedata.
+  (def tpm-set-power-cut ((v i64)) -> bool !ffi (c-tpm-set-cut v) t)
+
+  ;; Reset the count of triggered NV power-cut interruptions and disarm power-cut injection.
+  (def tpm-reset-cuts () -> bool !ffi (c-tpm-set-cut -1) t)
+
+  ;; Return the count of triggered NV power-cut interruptions.
+  (def tpm-get-cuts () -> i64 !ffi (c-tpm-get-cuts))
+
+  ;; Define persistent TPM 2.0 NV monotonic counter at nv-index (NO_DA|OWNERREAD|COUNTER|OWNERWRITE).
+  (def tpm-nv-counter-define ((nv-index i64)) -> bool (!io !ffi)
+    (let* ((cmd (bytes-concat
+                  (list (be16 32770) (be32 45) (be32 298) (be32 1073741825)
+                        (be32 9) (be32 1073741833) (empty-pwap-tail)
+                        (be16 0) (be16 14) (be32 nv-index) (be16 11)
+                        (be32 33685522) (be16 0) (be16 8))))
+           (rsp (tpm-exec cmd))
+           (trc (if (and (not (null rsp)) (fx>= (len rsp) 10)) (rd-be32 rsp 6) 4294967295)))
+      (if (fx= trc 0)
+        t
+        (progn
+          (print-err (cat "tpm_nv_counter_define trc=0x" (hex32-loop trc 28 nil)))
+          nil))))
+
+  ;; Increment persistent TPM 2.0 NV monotonic counter at nv-index via TPM_RH_OWNER.
+  (def tpm-nv-counter-inc ((nv-index i64)) -> bool !ffi
+    (let ((cmd (bytes-concat
+                 (list (be16 32770) (be32 31) (be32 308) (be32 1073741825)
+                       (be32 nv-index) (be32 9) (be32 1073741833) (empty-pwap-tail)))))
+      (rsp-ok-p (tpm-exec cmd))))
+
+  ;; Verify persistent TPM 2.0 NV index metadata (TPM_NT_COUNTER, TPMA_NV_WRITTEN, dataSize == 8).
+  (def tpm-nv-counter-read-public ((nv-index i64)) -> bool !ffi
+    (let ((rsp (tpm-exec (bytes-concat (list (be16 32769) (be32 14) (be32 361) (be32 nv-index))))))
+      (if (or (null rsp) (fx< (len rsp) 26))
+        nil
+        (let* ((rlen (len rsp))
+               (tag (rd-be16 rsp 0))
+               (rsize (rd-be32 rsp 2))
+               (rcode (rd-be32 rsp 6))
+               (pub-sz (rd-be16 rsp 10)))
+          (if (not (and (fx= tag 32769) (fx= rsize rlen) (fx= rcode 0)
+                        (fx>= pub-sz 14) (fx<= (fx+ pub-sz 12) rlen)))
+            nil
+            (let* ((idx (rd-be32 rsp 12))
+                   (attrs (rd-be32 rsp 18))
+                   (pol-sz (rd-be16 rsp 22)))
+              (if (not (and (fx= idx nv-index)
+                            (fx= (fxand attrs 240) 16)
+                            (not (fx= (fxand attrs 536870912) 0))
+                            (fx= (fx+ pol-sz 14) pub-sz)))
+                nil
+                (let* ((data-sz (rd-be16 rsp (fx+ 24 pol-sz)))
+                       (name-off (fx+ 12 pub-sz)))
+                  (if (or (not (fx= data-sz 8)) (fx> (fx+ name-off 2) rlen))
+                    nil
+                    (let ((name-sz (rd-be16 rsp name-off)))
+                      (and (fx>= name-sz 2) (fx= (fx+ (fx+ name-off 2) name-sz) rlen))))))))))))
+
+  ;; Read persistent 64-bit TPM 2.0 NV monotonic counter with exact 29-byte response validation; -1 on error.
+  (def tpm-nv-counter-read ((nv-index i64)) -> int !ffi
+    (if (not (tpm-nv-counter-read-public nv-index))
+      -1
+      (let* ((cmd (bytes-concat
+                    (list (be16 32770) (be32 35) (be32 334) (be32 1073741825)
+                          (be32 nv-index) (be32 9) (be32 1073741833) (empty-pwap-tail)
+                          (be16 8) (be16 0))))
+             (rsp (tpm-exec cmd)))
+        (if (or (null rsp) (not (fx= (len rsp) 29)))
+          -1
+          (let ((tag (rd-be16 rsp 0))
+                (rsize (rd-be32 rsp 2))
+                (rcode (rd-be32 rsp 6))
+                (psz (rd-be32 rsp 10))
+                (bsz (rd-be16 rsp 14))
+                (tr-nonce (rd-be16 rsp 24))
+                (tr-attrs (byte rsp 26))
+                (tr-hmac (rd-be16 rsp 27)))
+            (if (not (and (fx= tag 32770) (fx= rsize 29) (fx= rcode 0) (fx= psz 10) (fx= bsz 8)
+                          (fx= tr-nonce 0) (fx= (fxand tr-attrs 254) 0) (fx= tr-hmac 0)
+                          (fx< (byte rsp 16) 128)))
+              -1
+              (+ (* (rd-be32 rsp 16) 4294967296) (rd-be32 rsp 20))))))))
+
+  ;; Increment nv-index rem times; returns nil if any increment fails.
+  (def- inc-loop ((nv-index i64) (rem i64)) -> bool !ffi
+    (cond
+      ((fx<= rem 0) t)
+      ((tpm-nv-counter-inc nv-index) (inc-loop nv-index (fx- rem 1)))
+      (t nil)))
+
+  ;; Provision CTR-BOOT at nv-index to target (1..64) and verify exact readback.
+  (def tpm-provision-ctr-boot ((nv-index i64) (target i64)) -> bool (!io !ffi)
+    (if (or (fx<= target 0) (fx> target 64))
+      nil
+      (and (tpm-nv-counter-define nv-index)
+           (inc-loop nv-index target)
+           (= (tpm-nv-counter-read nv-index) target)))))

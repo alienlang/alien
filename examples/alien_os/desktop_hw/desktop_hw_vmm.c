@@ -1,5 +1,5 @@
 /* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin /dev/kvm ioctl/mmap/signal boundary
- * for desktop_hw_vmm_main.aln (CLI parsing, ELF64 validation/loading & interactive FSM live in Pure Alien). */
+ * for desktop_hw_vmm_main.aln (CLI, ELF64, vTPM 2.0/NV/floor & interactive FSM live in Pure Alien). */
 #include "desktop_hw_vmm_internal.h"
 
 #include <errno.h>
@@ -12,7 +12,6 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -46,6 +45,8 @@ DhwVmmCtx *dhw_ctx_new(void) {
     ctx->run = MAP_FAILED;
     ctx->ram = MAP_FAILED;
     ctx->blk.dirfd = -1;
+    ctx->ks.cur_wctr = 1u;
+    ctx->tpm.tpm_idle = 1u;
     ctx->o.kvm_dev = "/dev/kvm";
     ctx->o.scenario = DHW_SCEN_A;
     ctx->o.quiet_ms = 400u;
@@ -63,9 +64,6 @@ int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
     switch (field) {
     case 0:  ctx->o.kernel_path = cp; return 0;
     case 1:  ctx->o.kvm_dev = cp; return 0;
-    case 2:  ctx->o.floor_file = cp; return 0;
-    case 3:  ctx->o.tpm_nv_file = cp; return 0;
-    case 4:  ctx->o.tpm_anchor_file = cp; return 0;
     case 5:  ctx->o.blk_image_file = cp; return 0;
     case 6:  ctx->o.scanout_ppm = cp; return 0;
     case 7:  ctx->o.lock_ppm = cp; return 0;
@@ -86,9 +84,6 @@ void dhw_opts_set_u32(DhwVmmCtx *ctx, int field, uint32_t v) {
     case 3:  ctx->o.blk_op = v; break;
     case 4:  ctx->o.interactive_flags |= v; break;
     case 5:  ctx->o.timeout_sec = (int)v; break;
-    case 6:  ctx->o.require_floor = (int)v; break;
-    case 7:  ctx->o.require_tpm_nv = (int)v; break;
-    case 8:  ctx->o.tpm_nv_init = (int)v; break;
     case 9:  ctx->o.ptr_auth = (int)v; break;
     case 10: ctx->o.test_eintr_before_entry = (int)v; break;
     default: break;
@@ -118,6 +113,29 @@ int dhw_vmm_open_kvm(DhwVmmCtx *ctx) {
 uint8_t *dhw_vmm_ram_ptr(DhwVmmCtx *ctx) { return ctx ? ctx->ram : NULL; }
 InteractiveState *dhw_vmm_is_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->is : NULL; }
 GpuState *dhw_vmm_gpu_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->gpu : NULL; }
+uint8_t *dhw_tpm_data_buf(DhwVmmCtx *ctx) { return ctx ? ctx->tpm.data_buf : NULL; }
+uint32_t dhw_tpm_get_flags(const DhwVmmCtx *ctx) {
+    return ctx ? ((ctx->tpm.loc_assigned ? 1u : 0u) | (ctx->tpm.cmd_ready ? 2u : 0u)) : 0u;
+}
+void dhw_tpm_complete_cmd(DhwVmmCtx *ctx, uint32_t tpm_sts) {
+    if (!ctx) return;
+    ctx->tpm.ctrl_start = 0u;
+    ctx->tpm.cmd_pending = 0u;
+    ctx->tpm.tpm_sts = tpm_sts ? 1u : 0u;
+}
+uint32_t dhw_ks_take_pending_wctr(DhwVmmCtx *ctx) {
+    if (!ctx) return 0u;
+    ctx->ks.floor_save_pending = 0u;
+    return ctx->ks.pending_wctr;
+}
+void dhw_ks_set_wctr(DhwVmmCtx *ctx, uint32_t w) {
+    if (ctx) ctx->ks.cur_wctr = w;
+}
+void dhw_ks_commit_wctr(DhwVmmCtx *ctx, uint32_t w) {
+    if (!ctx) return;
+    ctx->ks.cur_wctr = w;
+    ctx->ks.last_status = DHW_KS_OK;
+}
 
 static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
     uint64_t cr4_hardening = 0ull;
@@ -168,53 +186,6 @@ static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry
     return ioctl(vcpu_fd, KVM_SET_REGS, &regs);
 }
 
-static int init_tpm_state(const VmmOpts *o, TpmCrbState *tpm) {
-    memset(tpm, 0, sizeof *tpm);
-    tpm->nv_path = o->tpm_nv_file;
-    tpm->anchor_path = o->tpm_anchor_file;
-    tpm->tpm_idle = 1u;
-    init_empty_tpm_nv(&tpm->nv);
-    if (o->tpm_nv_file && load_tpm_nv_file(o->tpm_nv_file, &tpm->nv) != 0) {
-        struct stat tst;
-        if (lstat(o->tpm_nv_file, &tst) == 0) {
-            fprintf(stderr, "desktop_hw_vmm: TPM_NV_CORRUPT: %s\n", o->tpm_nv_file);
-            return -1;
-        }
-        if (o->require_tpm_nv && !o->tpm_nv_init) {
-            fprintf(stderr, "desktop_hw_vmm: TPM_NV_MISSING: %s (pass --tpm-nv-init to initialize)\n", o->tpm_nv_file);
-            return -1;
-        }
-    }
-    if (o->tpm_anchor_file) {
-        struct stat ast;
-        if (lstat(o->tpm_anchor_file, &ast) == 0) {
-            TpmAnchorImage anc;
-            if (load_tpm_anchor_file(o->tpm_anchor_file, &anc) != 0) {
-                fprintf(stderr, "desktop_hw_vmm: TPM_ANCHOR_CORRUPT: %s\n", o->tpm_anchor_file);
-                return -1;
-            }
-            uint64_t cur_wctr = tpm_nv_get_wctr(&tpm->nv);
-            uint8_t cur_digest[32];
-            uint32_t cur_dw = (uint32_t)tpm_nv_get_digest(&tpm->nv, cur_digest);
-            if (tpm->nv.nv_gen < anc.anchor_nv_gen || cur_wctr < anc.anchor_wctr ||
-                (anc.digest_written != 0u &&
-                 (cur_dw == 0u || (tpm->nv.nv_gen == anc.anchor_nv_gen &&
-                                   memcmp(cur_digest, anc.anchor_digest, 32u) != 0)))) {
-                fprintf(stderr,
-                        "desktop_hw_vmm: TPM_NV_REPLAY: nv_gen=%" PRIu64 " anchor_nv_gen=%" PRIu64
-                        " wctr=%" PRIu64 " anchor_wctr=%" PRIu64 "\n",
-                        tpm->nv.nv_gen, anc.anchor_nv_gen, cur_wctr, anc.anchor_wctr);
-                return -1;
-            }
-        } else if (o->require_tpm_nv && !o->tpm_nv_init) {
-            fprintf(stderr, "desktop_hw_vmm: TPM_ANCHOR_MISSING: %s (pass --tpm-nv-init to initialize)\n",
-                    o->tpm_anchor_file);
-            return -1;
-        }
-    }
-    return 0;
-}
-
 int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
     VmmOpts *o = &ctx->o;
     DhwBootInfo bi = {DHW_BOOTINFO_MAGIC, o->scenario, o->quiet_ms, o->sealed_wctr, o->blk_op, o->interactive_flags};
@@ -235,8 +206,6 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
     ctx->gpu.scanout_rgb = (uint8_t *)malloc(rgb_bytes);
     ctx->gpu.lock_rgb = o->lock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
     ctx->gpu.unlock_rgb = o->unlock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
-    ctx->ks.cur_wctr = 1u;
-    ctx->ks.floor_path = o->floor_file;
     if (!ctx->gpu.scanout_rgb || (o->lock_ppm && !ctx->gpu.lock_rgb) || (o->unlock_ppm && !ctx->gpu.unlock_rgb)) return -1;
     if (sigemptyset(&ctx->alrm_set) != 0 || sigaddset(&ctx->alrm_set, SIGALRM) != 0) return -1;
 
@@ -267,15 +236,7 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
         }
         ctx->gpu.quiet_stdout = 1;
     }
-    if (o->floor_file && load_floor_file(o->floor_file, &ctx->ks.cur_wctr) != 0) {
-        struct stat fst;
-        if (o->require_floor || lstat(o->floor_file, &fst) == 0) {
-            fprintf(stderr, "desktop_hw_vmm: missing, corrupt, or invalid floor file %s\n", o->floor_file);
-            return -1;
-        }
-    }
-    if (init_tpm_state(o, &ctx->tpm) != 0 || blk_init(&ctx->blk, o->blk_image_file) != 0 ||
-        interactive_init(&ctx->is, o) != 0) return -1;
+    if (blk_init(&ctx->blk, o->blk_image_file) != 0 || interactive_init(&ctx->is, o) != 0) return -1;
     if (ctx->is.enabled) {
         struct itimerval it = {.it_interval = {0, 10000}, .it_value = {0, 10000}};
         if (setitimer(ITIMER_REAL, &it, NULL) != 0) return -1;
@@ -361,18 +322,12 @@ int dhw_vmm_step(DhwVmmCtx *ctx) {
             return -1;
         }
         if (!run->mmio.is_write) memcpy(run->mmio.data, &val, 4);
+        if (ctx->tpm.cmd_pending) return 2;
+        if (ctx->ks.floor_save_pending) return 3;
         return 0;
     }
     fprintf(stderr, "desktop_hw_vmm: unexpected KVM exit_reason=%u\n", run->exit_reason);
     return -1;
-}
-
-int dhw_vmm_run_noninteractive(DhwVmmCtx *ctx) {
-    for (;;) {
-        int s = dhw_vmm_step(ctx);
-        if (s > 0) return 0;
-        if (s < 0) return 1;
-    }
 }
 
 int dhw_vmm_finish_and_free(DhwVmmCtx *ctx, int rc) {

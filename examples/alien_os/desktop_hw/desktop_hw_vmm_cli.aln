@@ -2,8 +2,9 @@
 
 (module desktop_hw_vmm_cli
   (export ParseSt make-ParseSt ParseSt-ok ParseSt-kern ParseSt-flags ParseSt-scr
+          ParseSt-flr ParseSt-tnv ParseSt-tanc
           ctx-new vmm-open-kvm vmm-ram-ptr vmm-is-ptr vmm-gpu-ptr
-          vmm-start vmm-step vmm-run-noninteractive vmm-finish-and-free
+          vmm-start vmm-step vmm-finish-and-free
           read-reg-file-nofollow parse-vmm-args load-elf64-into-ram print-usage)
 
   (extern-c c-ctx-new "dhw_ctx_new" () -> c-ptr)
@@ -17,13 +18,12 @@
   (extern-c c-gpu-ptr "dhw_vmm_gpu_ptr" ((ctx c-ptr)) -> c-ptr)
   (extern-c c-vmm-start "dhw_vmm_start" ((ctx c-ptr) (entry u64)) -> i32)
   (extern-c c-vmm-step "dhw_vmm_step" ((ctx c-ptr)) -> i32)
-  (extern-c c-vmm-run-ni "dhw_vmm_run_noninteractive" ((ctx c-ptr)) -> i32)
   (extern-c c-vmm-finish "dhw_vmm_finish_and_free" ((ctx c-ptr) (rc i32)) -> i32)
   (extern-c c-read-reg "dhw_read_reg_file_nofollow" ((path c-str) (buf c-ptr) (max-sz u64)) -> i64)
   (extern-c c-last-io-err "dhw_last_io_err" () -> c-ptr)
 
   ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint 128=kern).
-  (struct ParseSt (ok bool) (kern str) (flags i64) (scr str))
+  (struct ParseSt (ok bool) (kern str) (flags i64) (scr str) (flr str) (tnv str) (tanc str))
 
   ;; Allocate a fresh C VMM context with default option values.
   (def ctx-new () -> int !ffi (c-ctx-new))
@@ -37,10 +37,8 @@
   (def vmm-gpu-ptr ((ctx int)) -> int !ffi (c-gpu-ptr ctx))
   ;; Finalize BootInfo, vCPU long mode, devices, and interactive signal/timer setup.
   (def vmm-start ((ctx int) (entry int)) -> i64 !ffi (c-vmm-start ctx entry))
-  ;; Run one KVM_RUN iteration (0=continue, 1=shutdown_ok, -1=error).
+  ;; Run one KVM_RUN iteration (0=continue, 1=shutdown, 2=tpm_cmd, 3=floor_save, -1=error).
   (def vmm-step ((ctx int)) -> i64 !ffi (c-vmm-step ctx))
-  ;; Run non-interactive KVM loop to completion (returns 0 or 1).
-  (def vmm-run-noninteractive ((ctx int)) -> i64 !ffi (c-vmm-run-ni ctx))
   ;; Clean up devices, save requested PPMs on rc==0, free ctx, and return final exit code.
   (def vmm-finish-and-free ((ctx int) (rc i64)) -> i64 !ffi (c-vmm-finish ctx rc))
   ;; Read a regular file with O_NOFOLLOW up to max-sz bytes, returning length or -1.
@@ -165,68 +163,67 @@
 
   ;; Apply one CLI flag+value pair to ctx and ParseSt.
   (def- parse-flag-val ((ctx int) (fl str) (v str) (st ParseSt)) -> ParseSt !ffi
-    (let ((kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st)))
+    (let ((kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st))
+          (flr (ParseSt-flr st)) (tnv (ParseSt-tnv st)) (tanc (ParseSt-tanc st)))
       (cond
-        ((equal fl "--kernel") (make-ParseSt (fx= (c-opts-str ctx 0 v) 0) v (fxor fm 128) scr))
-        ((equal fl "--kvm-dev") (make-ParseSt (fx= (c-opts-str ctx 1 v) 0) kern fm scr))
-        ((equal fl "--floor-file") (make-ParseSt (fx= (c-opts-str ctx 2 v) 0) kern (fxor fm 1) scr))
-        ((equal fl "--tpm-nv") (make-ParseSt (fx= (c-opts-str ctx 3 v) 0) kern (fxor fm 2) scr))
-        ((equal fl "--tpm-anchor") (make-ParseSt (fx= (c-opts-str ctx 4 v) 0) kern (fxor fm 4) scr))
-        ((equal fl "--blk-image") (make-ParseSt (fx= (c-opts-str ctx 5 v) 0) kern fm scr))
+        ((equal fl "--kernel") (make-ParseSt (fx= (c-opts-str ctx 0 v) 0) v (fxor fm 128) scr flr tnv tanc))
+        ((equal fl "--kvm-dev") (make-ParseSt (fx= (c-opts-str ctx 1 v) 0) kern fm scr flr tnv tanc))
+        ((equal fl "--floor-file") (make-ParseSt t kern (fxor fm 1) scr v tnv tanc))
+        ((equal fl "--tpm-nv") (make-ParseSt t kern (fxor fm 2) scr flr v tanc))
+        ((equal fl "--tpm-anchor") (make-ParseSt t kern (fxor fm 4) scr flr tnv v))
+        ((equal fl "--blk-image") (make-ParseSt (fx= (c-opts-str ctx 5 v) 0) kern fm scr flr tnv tanc))
         ((or (equal fl "--scanout-ppm") (equal fl "--scanout-out"))
-         (make-ParseSt (fx= (c-opts-str ctx 6 v) 0) kern fm scr))
-        ((equal fl "--lock-ppm") (make-ParseSt (fx= (c-opts-str ctx 7 v) 0) kern fm scr))
-        ((equal fl "--unlock-ppm") (make-ParseSt (fx= (c-opts-str ctx 8 v) 0) kern fm scr))
-        ((equal fl "--interactive-sock") (make-ParseSt (fx= (c-opts-str ctx 9 v) 0) kern (fxor fm 64) scr))
-        ((equal fl "--snap-dir") (make-ParseSt (fx= (c-opts-str ctx 10 v) 0) kern fm scr))
-        ((equal fl "--input-script") (make-ParseSt (fx= (c-opts-str ctx 11 v) 0) kern (fxor fm 64) v))
+         (make-ParseSt (fx= (c-opts-str ctx 6 v) 0) kern fm scr flr tnv tanc))
+        ((equal fl "--lock-ppm") (make-ParseSt (fx= (c-opts-str ctx 7 v) 0) kern fm scr flr tnv tanc))
+        ((equal fl "--unlock-ppm") (make-ParseSt (fx= (c-opts-str ctx 8 v) 0) kern fm scr flr tnv tanc))
+        ((equal fl "--interactive-sock") (make-ParseSt (fx= (c-opts-str ctx 9 v) 0) kern (fxor fm 64) scr flr tnv tanc))
+        ((equal fl "--snap-dir") (make-ParseSt (fx= (c-opts-str ctx 10 v) 0) kern fm scr flr tnv tanc))
+        ((equal fl "--input-script") (make-ParseSt (fx= (c-opts-str ctx 11 v) 0) kern (fxor fm 64) v flr tnv tanc))
         ((equal fl "--ptr-auth")
          (let ((pa (parse-u32-span v 0 (len v) 0 nil)))
-           (if (or (fx< pa 0) (fx> pa 1)) (make-ParseSt nil kern fm scr)
+           (if (or (fx< pa 0) (fx> pa 1)) (make-ParseSt nil kern fm scr flr tnv tanc)
              (progn (c-opts-u32 ctx 9 pa) st))))
         ((equal fl "--blk-op")
          (let ((op (blk-op-code v)))
-           (if (fx= op 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 3 op) st))))
+           (if (fx= op 0) (make-ParseSt nil kern fm scr flr tnv tanc) (progn (c-opts-u32 ctx 3 op) st))))
         ((equal fl "--sealed-wctr")
          (let ((w (parse-u32-span v 0 (len v) 0 nil)))
-           (if (fx< w 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 2 w) st))))
+           (if (fx< w 0) (make-ParseSt nil kern fm scr flr tnv tanc) (progn (c-opts-u32 ctx 2 w) st))))
         ((equal fl "--scenario")
          (let ((sc (scenario-code v)))
-           (if (fx= sc 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 0 sc) st))))
+           (if (fx= sc 0) (make-ParseSt nil kern fm scr flr tnv tanc) (progn (c-opts-u32 ctx 0 sc) st))))
         ((equal fl "--quiet-ms")
          (let ((q (parse-u32-span v 0 (len v) 0 nil)))
-           (if (fx< q 0) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 1 q) st))))
+           (if (fx< q 0) (make-ParseSt nil kern fm scr flr tnv tanc) (progn (c-opts-u32 ctx 1 q) st))))
         ((equal fl "--timeout")
          (let ((ts (parse-u32-span v 0 (len v) 0 nil)))
-           (if (or (fx<= ts 0) (fx> ts 120)) (make-ParseSt nil kern fm scr) (progn (c-opts-u32 ctx 5 ts) st))))
-        ((equal fl "--input-event") (make-ParseSt (parse-input-event ctx v) kern fm scr))
-        ((equal fl "--ptr-move") (make-ParseSt (parse-ptr-move ctx v) kern fm scr))
-        ((equal fl "--ptr-btn") (make-ParseSt (parse-ptr-btn ctx v) kern fm scr))
-        ((equal fl "--passphrase-attempt") (make-ParseSt (parse-passphrase ctx v) kern fm scr))
-        (t (make-ParseSt nil kern fm scr)))))
+           (if (or (fx<= ts 0) (fx> ts 120)) (make-ParseSt nil kern fm scr flr tnv tanc) (progn (c-opts-u32 ctx 5 ts) st))))
+        ((equal fl "--input-event") (make-ParseSt (parse-input-event ctx v) kern fm scr flr tnv tanc))
+        ((equal fl "--ptr-move") (make-ParseSt (parse-ptr-move ctx v) kern fm scr flr tnv tanc))
+        ((equal fl "--ptr-btn") (make-ParseSt (parse-ptr-btn ctx v) kern fm scr flr tnv tanc))
+        ((equal fl "--passphrase-attempt") (make-ParseSt (parse-passphrase ctx v) kern fm scr flr tnv tanc))
+        (t (make-ParseSt nil kern fm scr flr tnv tanc)))))
 
   ;; Walk argv populating ctx and tracking cross-flag presence bitmask.
   (def- parse-argv-loop ((ctx int) (args (list str)) (st ParseSt)) -> ParseSt !ffi
     (if (null args) st
       (let ((fl (car args)) (rest (cdr args))
-            (kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st)))
+            (kern (ParseSt-kern st)) (fm (ParseSt-flags st)) (scr (ParseSt-scr st))
+            (flr (ParseSt-flr st)) (tnv (ParseSt-tnv st)) (tanc (ParseSt-tanc st)))
         (cond
           ((equal fl "--require-floor")
-           (c-opts-u32 ctx 6 1)
-           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 8) scr)))
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 8) scr flr tnv tanc)))
           ((equal fl "--require-tpm-nv")
-           (c-opts-u32 ctx 7 1)
-           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 16) scr)))
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 16) scr flr tnv tanc)))
           ((equal fl "--tpm-nv-init")
-           (c-opts-u32 ctx 8 1)
-           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 32) scr)))
+           (parse-argv-loop ctx rest (make-ParseSt t kern (fxor fm 32) scr flr tnv tanc)))
           ((equal fl "--spin-on-sak")
            (c-opts-u32 ctx 4 1)
            (parse-argv-loop ctx rest st))
           ((equal fl "--test-eintr-before-entry")
            (c-opts-u32 ctx 10 1)
            (parse-argv-loop ctx rest st))
-          ((null rest) (make-ParseSt nil kern fm scr))
+          ((null rest) (make-ParseSt nil kern fm scr flr tnv tanc))
           (t
            (let ((res (parse-flag-val ctx fl (car rest) st)))
              (if (not (ParseSt-ok res)) res
@@ -234,7 +231,7 @@
 
   ;; Parse CLI args into ctx and validate required cross-flag invariants.
   (def parse-vmm-args ((ctx int) (args (list str))) -> ParseSt !ffi
-    (let* ((res (parse-argv-loop ctx args (make-ParseSt t "" 0 "")))
+    (let* ((res (parse-argv-loop ctx args (make-ParseSt t "" 0 "" "" "" "")))
            (fm (ParseSt-flags res))
            (flr (not (fx= (fxand fm 1) 0)))
            (tnv (not (fx= (fxand fm 2) 0)))
@@ -249,7 +246,8 @@
                        (or (not rtpm) tnv)
                        (or (not tini) tnv)
                        (or (not tanc) tnv))))
-      (make-ParseSt valid (ParseSt-kern res) fm (ParseSt-scr res))))
+      (make-ParseSt valid (ParseSt-kern res) fm (ParseSt-scr res)
+                    (ParseSt-flr res) (ParseSt-tnv res) (ParseSt-tanc res))))
 
   ;; Read little-endian u32 at foreign buffer ptr + off.
   (def- rd32 ((p int) (off i64)) -> i64 !ffi
