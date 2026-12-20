@@ -47,7 +47,7 @@ Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground
-node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground
+./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground
 ```
 
 ## 5. Multi-Platform Universal AlienMVC + AlienDB Reference (`examples/alienpic/mvc/`)
