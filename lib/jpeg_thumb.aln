@@ -42,21 +42,30 @@
   ;; Consumes an affine !i32-vec and returns an immutable i32-vec.
   (def- freeze-i32 ((v !i32-vec)) -> i32-vec v)
 
-  ;; True iff component layout is in the explicit 3-layout fast allowlist: gray, 4:4:4, or 4:2:0.
+  ;; True iff component layout is in the 6-layout scaled-IDCT allowlist: gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, or 4:1:1.
   (def fast-scaled-layout? ((nf i64) (hs i64-vec) (vs i64-vec)) -> bool
     (cond
       ((fx= nf 1) t)
       ((and (fx= nf 3) (fx>= (len hs) 3) (fx>= (len vs) 3))
        (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)))
-         (and (fx= h0 v0) (or (fx= h0 1) (fx= h0 2))
-              (fx= (i64-vec-ref hs 1) 1) (fx= (i64-vec-ref vs 1) 1)
-              (fx= (i64-vec-ref hs 2) 1) (fx= (i64-vec-ref vs 2) 1))))
+         (and (fx= (i64-vec-ref hs 1) 1) (fx= (i64-vec-ref vs 1) 1)
+              (fx= (i64-vec-ref hs 2) 1) (fx= (i64-vec-ref vs 2) 1)
+              (or (and (fx= v0 1) (or (fx= h0 1) (fx= h0 2) (fx= h0 4)))
+                  (and (fx= v0 2) (or (fx= h0 1) (fx= h0 2)))))))
       (t nil)))
 
   ;; Per-component IDCT divisor matching libjpeg jdmaster.c (4:2:0 chroma gets scale/2: 8x8 at 1/2, 4x4 at 1/4, 2x2 at 1/8).
   (def comp-scaled-div ((max-h i64) (hi i64) (scale i64)) -> i64
     (if (or (fx<= scale 1) (fx<= hi 0) (fx< max-h hi)) 1
       (let ((d (fx/ scale (fx/ max-h hi))))
+        (if (fx< d 1) 1 d))))
+
+  ;; Exact IJG 6b / libjpeg-turbo square DCT divisor across both axes (min(max-h/hi, max-v/vi) divides scale).
+  (def- comp-scaled-div2 ((max-h i64) (max-v i64) (hi i64) (vi i64) (scale i64)) -> i64
+    (if (or (fx<= scale 1) (fx<= hi 0) (fx<= vi 0) (fx< max-h hi) (fx< max-v vi)) 1
+      (let* ((hr (fx/ max-h hi)) (vr (fx/ max-v vi))
+             (mr (if (fx< hr vr) hr vr))
+             (d (fx/ scale mr)))
         (if (fx< d 1) 1 d))))
 
   ;; Packed 4-pixel-per-i32 word stride for bw blocks at component divisor cscale in {1, 2, 4, 8}.
@@ -72,19 +81,22 @@
     (if (or (fx<= nf 0) (fx> nf (len hs)) (fx> nf (len bws)) (fx> nf (len bhs))) 0
       (scaled-planes-bytes-loop 0 nf hs bws bhs max-h eff-s 0)))
 
-  ;; Accumulates retained component plane bytes for components i..nf-1.
+  ;; Accumulates retained component plane bytes for components i..nf-1 (uses vertical ratio via bhs[i]==bhs[0]).
   (def- scaled-planes-bytes-loop ((i i64) (nf i64) (hs i64-vec) (bws i64-vec) (bhs i64-vec)
                                   (max-h i64) (eff-s i64) (acc i64)) -> i64
     (if (fx>= i nf)
       acc
-      (let* ((cs (if (fx<= eff-s 1) 1 (comp-scaled-div max-h (i64-vec-ref hs i) eff-s)))
+      (let* ((bh (i64-vec-ref bhs i))
+             (cs (cond
+                   ((fx<= eff-s 1) 1)
+                   ((fx= bh (i64-vec-ref bhs 0)) eff-s)
+                   (t (comp-scaled-div max-h (i64-vec-ref hs i) eff-s))))
              (bs (fx/ 8 cs))
              (s4 (scaled-stride4 (i64-vec-ref bws i) cs))
-             (bh (i64-vec-ref bhs i))
              (words (fx+ (fx* s4 (fx* (if (fx> bh 0) bh 0) bs)) 4)))
         (scaled-planes-bytes-loop (fx+ i 1) nf hs bws bhs max-h eff-s (fx+ acc (fxshl words 2))))))
 
-  ;; Builds 20-element jpeg_color geometry table with per-component jdmaster.c scaling (hdiv=vdiv=1, zero upsampling).
+  ;; Builds 20-element jpeg_color geometry table with per-component IJG 6b / libjpeg-turbo square scaling and upsampling ratios.
   (def build-scaled-geom ((w i64) (h i64) (nf i64) (hs i64-vec) (vs i64-vec)
                           (bw i64-vec) (max-h i64) (max-v i64) (scale i64)) -> i64-vec
     (let* ((n0
@@ -93,21 +105,38 @@
                ((fx> nf 4) 4)
                (t nf)))
            (n1 (if (fx> n0 (len hs)) (len hs) n0))
-           (n2 (if (fx> n1 (len bw)) (len bw) n1)))
-      (build-scaled-geom-loop w h n2 hs bw max-h scale 0 (i64-vec-make 20 1))))
+           (n2 (if (fx> n1 (len vs)) (len vs) n1))
+           (n3 (if (fx> n2 (len bw)) (len bw) n2)))
+      (build-scaled-geom-loop w h n3 hs vs bw max-h max-v scale 0 (i64-vec-make 20 1))))
 
-  ;; Populates per-component scaled (stride4, sw, sh, 1, 1) entries in g (g is pre-filled with 1s).
-  (def- build-scaled-geom-loop ((w i64) (h i64) (nf i64) (hs i64-vec) (bw i64-vec)
-                                (max-h i64) (scale i64) (i i64) (g !i64-vec)) -> i64-vec
+  ;; Populates per-component scaled (stride4, cw, ch, h-up, v-up) entries in g (g is pre-filled with 1s).
+  ;; At scale=8 (min_DCT_scaled_size=1), libjpeg-turbo disables fancy upsampling (uses box upsampling: negative -10 for 2x).
+  (def- build-scaled-geom-loop ((w i64) (h i64) (nf i64) (hs i64-vec) (vs i64-vec) (bw i64-vec)
+                                (max-h i64) (max-v i64) (scale i64) (i i64) (g !i64-vec)) -> i64-vec
     (if (fx>= i nf)
       g
       (let* ((b (fx* i 5))
-             (cs (comp-scaled-div max-h (i64-vec-ref hs i) scale))
+             (hi (i64-vec-ref hs i)) (vi (i64-vec-ref vs i))
+             (cs (comp-scaled-div2 max-h max-v hi vi scale))
              (s4 (scaled-stride4 (i64-vec-ref bw i) cs))
+             (sw (jtg/jpeg-scaled-dim w scale))
+             (sh (jtg/jpeg-scaled-dim h scale))
+             (cs-rat (if (fx> cs 0) (fx/ scale cs) 1))
+             (hu0 (if (and (fx> hi 0) (fx> cs-rat 0)) (fx/ (fx/ max-h hi) cs-rat) 1))
+             (vu0 (if (and (fx> vi 0) (fx> cs-rat 0)) (fx/ (fx/ max-v vi) cs-rat) 1))
+             (hu (if (fx< hu0 1) 1 hu0))
+             (vu (if (fx< vu0 1) 1 vu0))
+             (cw (fx/ (fx+ sw (fx- hu 1)) hu))
+             (ch (fx/ (fx+ sh (fx- vu 1)) vu))
+             ;; At scale=8 (1x1 IDCT), encode 2x chroma upsampling as box -10 (-(1*8+2)) to match libjpeg-turbo jdsample.c.
+             (hu-code (if (and (fx= scale 8) (fx= hu 2)) -10 hu))
+             (vu-code (if (and (fx= scale 8) (fx= vu 2)) -10 vu))
              ((g1 !i64-vec) (i64-vec-set g b s4))
-             ((g2 !i64-vec) (i64-vec-set g1 (fx+ b 1) (jtg/jpeg-scaled-dim w scale))))
-        (build-scaled-geom-loop w h nf hs bw max-h scale (fx+ i 1)
-                                (i64-vec-set g2 (fx+ b 2) (jtg/jpeg-scaled-dim h scale))))))
+             ((g2 !i64-vec) (i64-vec-set g1 (fx+ b 1) cw))
+             ((g3 !i64-vec) (i64-vec-set g2 (fx+ b 2) ch))
+             ((g4 !i64-vec) (i64-vec-set g3 (fx+ b 3) hu-code)))
+        (build-scaled-geom-loop w h nf hs vs bw max-h max-v scale (fx+ i 1)
+                                (i64-vec-set g4 (fx+ b 4) vu-code)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact IJG jidctred.c 1x1, 2x2, and 4x4 integer IDCT kernels
@@ -193,21 +222,23 @@
                ((s3 !i64-vec) (i64-vec-set s2 (fx+ wb 16) (fxshr (fx+ (fx- tmp12 o0) 2048) 12))))
           (i64-vec-set s3 (fx+ wb 24) (fxshr (fx+ (fx- tmp10 o2) 2048) 12))))))
 
-  ;; Pass 2 of exact IJG jpeg_idct_4x4 for row r in 0..3, returning unsigned 32-bit packed 4 pixels.
+  ;; Pass 2 of exact IJG jpeg_idct_4x4 for row r in 0..3, returning unsigned 32-bit packed 4 pixels (DC-row fast path).
   (def- idct-4x4-row-px ((st &i64-vec) (r i64)) -> i64
     (let* ((rb (fx+ 80 (fxshl r 3)))
            (w0 (i64-vec-ref st rb)) (w1 (i64-vec-ref st (fx+ rb 1)))
            (w2 (i64-vec-ref st (fx+ rb 2))) (w3 (i64-vec-ref st (fx+ rb 3)))
-           (w5 (i64-vec-ref st (fx+ rb 5))) (w6 (i64-vec-ref st (fx+ rb 6))) (w7 (i64-vec-ref st (fx+ rb 7)))
-           (e0 (fxshl w0 14)) (e2 (fx+ (fx* w2 15137) (fx* w6 -6270)))
-           (tmp10 (fx+ e0 e2)) (tmp12 (fx- e0 e2))
-           (o0 (fx+ (fx+ (fx* w7 -1730) (fx* w5 11893)) (fx+ (fx* w3 -17799) (fx* w1 8697))))
-           (o2 (fx+ (fx+ (fx* w7 -4176) (fx* w5 -4926)) (fx+ (fx* w3 7373) (fx* w1 20995))))
-           (p0 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ tmp10 o2) 262144) 19))))
-           (p1 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ tmp12 o0) 262144) 19))))
-           (p2 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp12 o0) 262144) 19))))
-           (p3 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp10 o2) 262144) 19)))))
-      (fxor p0 (fxor (fxshl p1 8) (fxor (fxshl p2 16) (fxshl p3 24))))))
+           (w5 (i64-vec-ref st (fx+ rb 5))) (w6 (i64-vec-ref st (fx+ rb 6))) (w7 (i64-vec-ref st (fx+ rb 7))))
+      (if (fx= (fxor (fxor (fxor w1 w2) (fxor w3 w5)) (fxor w6 w7)) 0)
+        (fx* (clamp255 (fx+ 128 (fxshr (fx+ w0 16) 5))) 16843009)
+        (let* ((e0 (fxshl w0 14)) (e2 (fx+ (fx* w2 15137) (fx* w6 -6270)))
+               (tmp10 (fx+ e0 e2)) (tmp12 (fx- e0 e2))
+               (o0 (fx+ (fx+ (fx* w7 -1730) (fx* w5 11893)) (fx+ (fx* w3 -17799) (fx* w1 8697))))
+               (o2 (fx+ (fx+ (fx* w7 -4176) (fx* w5 -4926)) (fx+ (fx* w3 7373) (fx* w1 20995))))
+               (p0 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ tmp10 o2) 262144) 19))))
+               (p1 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ tmp12 o0) 262144) 19))))
+               (p2 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp12 o0) 262144) 19))))
+               (p3 (clamp255 (fx+ 128 (fxshr (fx+ (fx- tmp10 o2) 262144) 19)))))
+          (fxor p0 (fxor (fxshl p1 8) (fxor (fxshl p2 16) (fxshl p3 24))))))))
 
   ;; Loops over active 4x4 Pass 1 columns {0, 1, 2, 3, 5, 6, 7} (skips immediately when c=0 and block is DC-only).
   (def- idct-4x4-pass1-loop! ((st !i64-vec) (c i64)) -> !i64-vec
@@ -242,31 +273,39 @@
   (def make-qzz-loop ((qt i64-vec) (k i64) (v !i64-vec)) -> i64-vec
     (make-qzz-cscale qt 0 k v))
 
-  ;; Clears only the nw non-zero AC slots recorded in st[144..144+nw).
+  ;; Clears only the nw non-zero AC slots recorded in st[144..144+nw) (4x unrolled + tail).
   (def zero-written! ((st !i64-vec) (i i64) (nw i64)) -> !i64-vec
-    (if (fx>= i nw) st (zero-written! (i64-vec-set st (i64-vec-ref st (fx+ 144 i)) 0) (fx+ i 1) nw)))
+    (cond
+      ((fx<= (fx+ i 4) nw)
+       (let* (((s1 !i64-vec) (i64-vec-set st (i64-vec-ref st (fx+ 144 i)) 0))
+              ((s2 !i64-vec) (i64-vec-set s1 (i64-vec-ref s1 (fx+ 145 i)) 0))
+              ((s3 !i64-vec) (i64-vec-set s2 (i64-vec-ref s2 (fx+ 146 i)) 0)))
+         (zero-written! (i64-vec-set s3 (i64-vec-ref s3 (fx+ 147 i)) 0) (fx+ i 4) nw)))
+      ((fx< i nw) (zero-written! (i64-vec-set st (i64-vec-ref st (fx+ 144 i)) 0) (fx+ i 1) nw))
+      (t st)))
 
   ;; Dispatches per-component IDCT Pass 1 (cscale 1=8x8, 2=4x4, 4=2x2, 8=1x1) in place on affine st.
   (def- scaled-pass1! ((st !i64-vec) (cscale i64)) -> !i64-vec
-    (cond
-      ((fx= cscale 8) st)
-      ((fx= cscale 4) (idct-2x2-pass1-loop! st 0))
-      ((fx= cscale 2) (idct-4x4-pass1-loop! st 0))
-      (t (let ((mk (i64-vec-ref st 12)))
-           (if (and (fx> mk 0) (fx<= mk 9)) (idct/idct-st-pass1-4 st 0) st)))))
+    (let ((mk (i64-vec-ref st 12)))
+      (cond
+        ((or (fx= cscale 8) (fx= mk 0)) st)
+        ((fx= cscale 4) (idct-2x2-pass1-loop! st 0))
+        ((fx= cscale 2) (idct-4x4-pass1-loop! st 0))
+        (t (if (fx<= mk 9) (idct/idct-st-pass1-4 st 0) st)))))
 
   ;; Dispatches per-component IDCT Pass 2 (cscale 1=8x8, 2=4x4, 4=2x2, 8=1x1) into dst when st[5]==0.
   (def- scaled-pass2! ((st &i64-vec) (dst !i32-vec) (bx i64) (by i64) (stride4 i64) (cscale i64)) -> !i32-vec
-    (cond
-      ((not (fx= (i64-vec-ref st 5) 0)) dst)
-      ((fx= cscale 8) (idct-1x1-i32! (i64-vec-ref st 16) dst bx by stride4))
-      ((fx= cscale 4) (idct-2x2-pass2! st dst bx by stride4))
-      ((fx= cscale 2) (idct-4x4-pass2! st dst bx by stride4))
-      (t (let ((base4 (fx+ (fx* (fxshl by 3) stride4) (fxshl bx 1))) (mk (i64-vec-ref st 12)))
-           (cond
-             ((fx= mk 0) (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref st 16)))
-             ((fx<= mk 9) (idct/idct-pass2-st-4-i32 st dst base4 stride4 0))
-             (t (idct/idct-full-8x8-i32! st dst base4 stride4)))))))
+    (let ((mk (i64-vec-ref st 12)))
+      (cond
+        ((not (fx= (i64-vec-ref st 5) 0)) dst)
+        ((fx= cscale 8) (idct-1x1-i32! (i64-vec-ref st 16) dst bx by stride4))
+        ((fx= cscale 4) (idct-2x2-pass2! st dst bx by stride4))
+        ((fx= cscale 2) (idct-4x4-pass2! st dst bx by stride4))
+        (t (let ((base4 (fx+ (fx* (fxshl by 3) stride4) (fxshl bx 1))))
+             (cond
+               ((fx= mk 0) (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref st 16)))
+               ((fx<= mk 9) (idct/idct-pass2-st-4-i32 st dst base4 stride4 0))
+               (t (idct/idct-full-8x8-i32! st dst base4 stride4))))))))
 
   ;; Unpacks 2x16-bit packed progressive coefficients for one block into st[16..79], tracking max-k and nw.
   (def unpack-prog-blk! ((coef i32-vec) (qzz i64-vec) (bidx32 i64) (wi i64)
@@ -319,7 +358,7 @@
         (prog-scaled-loop coef (make-qzz-loop qt 0 (i64-vec-make 64 0)) bw bh s4 cscale 0 0 (i64-vec-make 208 0) (alloc-scaled-plane bw bh cscale)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Baseline scaled single-scan entropy decoder (ns=1 gray, ns=3 4:4:4 & 4:2:0)
+  ;; Baseline scaled single-scan entropy decoder (gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, 4:1:1)
   ;; ---------------------------------------------------------------------------
 
   ;; Sign-extends an sz-bit unsigned JPEG Huffman extra-bits value v.
@@ -418,26 +457,17 @@
                            (decode-ac-scaled! data ac-tab qzz pk3 b2 c3 (put-ac! s0 qz val nw)))))
                      (decode-ac-scaled! data ac-tab qzz (fxor (fxand pk2 -128) (fx+ nk 1)) b2 c3 s0))))))))))
 
-  ;; Unified 7-param zero-A64-spill self-tail AC decoder k=1..63 using SWAR 48-bit refill + fused 10-bit LUT tab[1312..2335].
+  ;; Unified 7-param zero-A64-spill self-tail AC decoder k=1..63 using inline 48-bit SWAR refill + fused 10-bit LUT tab[1312..2335].
   (def- decode-ac-scaled! ((data str) (ac-tab i64-vec) (qzz i64-vec)
                            (pknm i64) (bb i64) (bc i64) (st !i64-vec)) -> !i64-vec
     (let ((k (fxand pknm 127)))
       (cond
         ((fx>= k 64) (finish-ac-st st pknm bb bc 0))
-        ((and (fx< bc 10) (fx= (i64-vec-ref st 3) 0) (fx< (fxshr pknm 22) (i64-vec-ref st 7)))
-         (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-           (refill-fast data (i64-vec-ref st 7) (fxshr pknm 22) bb bc 0)
-           (let* ((pk1 (fxor (fxand pknm 4194303) (fxshl p1 22)))
-                  ((s0 !i64-vec) (if (fx= m1 0) st (i64-vec-set st 3 m1))))
-             (decode-ac-scaled! data ac-tab qzz pk1 b1 c1 s0))))
-        ((fx<= bc 0) (finish-ac-st st pknm bb bc 1))
-        (t
-         (let* ((pk (if (fx>= bc 10) (fxand (fxshr bb (fx- bc 10)) 1023) (fxand (fxshl bb (fx- 10 bc)) 1023)))
-                (ent (i64-vec-ref ac-tab (fx+ 1312 pk))))
+        ((fx>= bc 10)
+         (let ((ent (i64-vec-ref ac-tab (fx+ 1312 (fxand (fxshr bb (fx- bc 10)) 1023)))))
            (if (fx> ent 0)
              (let ((l (fxand ent 31)))
                (cond
-                 ((fx> l bc) (finish-ac-st st pknm bb bc 1))
                  ((fx= (fxand ent 32) 32)
                   (let ((nk (fx+ k (fxand (fxshr ent 6) 15))))
                     (cond
@@ -453,17 +483,46 @@
                       (t (decode-ac-scaled! data ac-tab qzz (fxor (fxand pknm -128) (fx+ nk 1)) bb (fx- bc l) st)))))
                  ((fx< ent 64) (finish-ac-st st pknm bb (fx- bc l) 0))
                  (t (ac-scaled-sym! data ac-tab qzz pknm (fxshr ent 6) bb (fx- bc l) st))))
-             (bind ((p2 i64) (b2 i64) (c2 i64) (m2 i64))
-               (ensure-bits data (fxshr pknm 22) bb bc st 16)
-               (let* ((pk2 (fxor (fxand pknm 4194303) (fxshl p2 22)))
-                      ((s1 !i64-vec) (if (fx= m2 0) st (i64-vec-set st 3 m2)))
-                      (e2 (huff-slow ac-tab b2 c2 11)))
-                 (if (fx<= e2 0)
-                   (finish-ac-st s1 pk2 b2 c2 (if (fx< c2 16) 1 2))
-                   (let ((l2 (fxand e2 31)))
-                     (if (fx> l2 c2)
-                       (finish-ac-st s1 pk2 b2 c2 1)
-                       (ac-scaled-sym! data ac-tab qzz pk2 (fxshr e2 5) b2 (fx- c2 l2) s1))))))))))))
+             (decode-ac-slow! data ac-tab qzz pknm bb bc st))))
+        ((and (fx= (i64-vec-ref st 3) 0) (fx<= (fx+ (fxshr pknm 22) 6) (i64-vec-ref st 7)))
+         (let* ((pos (fxshr pknm 22))
+                (be6 (fxor (fxshl (bytes-u32be-at data pos) 16) (bytes-u16be-at data (fx+ pos 4))))
+                (inv6 (fxxor be6 281474976710655)))
+           (if (fx= (fxand (fxand (fx- inv6 1103823438081) be6) 141289400074368) 0)
+             (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1)))))
+               (decode-ac-scaled! data ac-tab qzz (fxor (fxand pknm 4194303) (fxshl (fx+ pos 6) 22))
+                                  (fxor (fxshl bm 48) be6) (fx+ bc 48) st))
+             (decode-ac-slow! data ac-tab qzz pknm bb bc st))))
+        (t (decode-ac-slow! data ac-tab qzz pknm bb bc st)))))
+
+  ;; Cold refill / slow-Huffman / near-EOF handler for decode-ac-scaled!.
+  (def- decode-ac-slow! ((data str) (ac-tab i64-vec) (qzz i64-vec)
+                         (pknm i64) (bb i64) (bc i64) (st !i64-vec)) -> !i64-vec
+    (bind ((p2 i64) (b2 i64) (c2 i64) (m2 i64))
+      (ensure-bits data (fxshr pknm 22) bb bc st 16)
+      (let* ((pk2 (fxor (fxand pknm 4194303) (fxshl p2 22)))
+             ((s1 !i64-vec) (if (fx= m2 0) st (i64-vec-set st 3 m2))))
+        (if (fx<= c2 0)
+          (finish-ac-st s1 pk2 b2 c2 1)
+          (let* ((pk (if (fx>= c2 10) (fxand (fxshr b2 (fx- c2 10)) 1023) (fxand (fxshl b2 (fx- 10 c2)) 1023)))
+                 (ent (i64-vec-ref ac-tab (fx+ 1312 pk))))
+            (cond
+              ((and (fx> ent 0) (fx>= c2 10)) (decode-ac-scaled! data ac-tab qzz pk2 b2 c2 s1))
+              ((fx> ent 0)
+               (let ((l (fxand ent 31)))
+                 (cond
+                   ((fx> l c2) (finish-ac-st s1 pk2 b2 c2 1))
+                   ((fx= (fxand ent 32) 32)
+                    (decode-ac-scaled! data ac-tab qzz pk2 (fxshl b2 (fx- 10 c2)) 10 s1))
+                   ((fx< ent 64) (finish-ac-st s1 pk2 b2 (fx- c2 l) 0))
+                   (t (ac-scaled-sym! data ac-tab qzz pk2 (fxshr ent 6) b2 (fx- c2 l) s1)))))
+              (t (let ((e2 (huff-slow ac-tab b2 c2 11)))
+                   (if (fx<= e2 0)
+                     (finish-ac-st s1 pk2 b2 c2 (if (fx< c2 16) 1 2))
+                     (let ((l2 (fxand e2 31)))
+                       (if (fx> l2 c2)
+                         (finish-ac-st s1 pk2 b2 c2 1)
+                         (ac-scaled-sym! data ac-tab qzz pk2 (fxshr e2 5) b2 (fx- c2 l2) s1))))))))))))
 
   ;; Handles unfused DC category cat for decode-blk-scaled! (cik=(ci<<1)|keep).
   (def- dc-cat-scaled! ((data str) (ac-tab i64-vec) (qzz i64-vec) (cik i64)
@@ -484,7 +543,7 @@
                         ((s1 !i64-vec) (i64-vec-set (i64-vec-set s0 (fx+ 8 ci) dc) 16 (fx* dc (fxshr (i64-vec-ref qzz 0) 8)))))
                    (decode-ac-scaled! data ac-tab qzz (fxor (fxshl p2 22) (fxor fl 1)) b2 c3 s1)))))))))
 
-  ;; Fast 7-param zero-A64-spill self-tail 10-bit AC skipper for scale-8 (reuses fused ac-tab[1312..2335]; delegates cold cases).
+  ;; Fast 7-param zero-A64-spill self-tail 10-bit AC skipper for scale-8 (inline 48-bit SWAR refill, reuses ac-tab[1312..2335]).
   (def- skip-ac-10! ((data str) (ac-tab i64-vec) (k i64) (pos i64) (bb i64) (bc i64) (st !i64-vec)) -> !i64-vec
     (cond
       ((fx>= k 64) (finish-ac-st st (fxshl pos 22) bb bc 0))
@@ -501,13 +560,24 @@
                ((fx< ent 64) (i64-vec-set (i64-vec-set (i64-vec-set st 0 pos) 1 bb) 2 (fx- bc l)))
                (t (ac-scaled-sym! data ac-tab ac-tab (fxor (fxshl pos 22) k) (fxshr ent 6) bb (fx- bc l) st))))
            (decode-ac-scaled! data ac-tab ac-tab (fxor (fxshl pos 22) k) bb bc st))))
+      ((and (fx= (i64-vec-ref st 3) 0) (fx<= (fx+ pos 6) (i64-vec-ref st 7)))
+       (let* ((be6 (fxor (fxshl (bytes-u32be-at data pos) 16) (bytes-u16be-at data (fx+ pos 4))))
+              (inv6 (fxxor be6 281474976710655)))
+         (if (fx= (fxand (fxand (fx- inv6 1103823438081) be6) 141289400074368) 0)
+           (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1)))))
+             (skip-ac-10! data ac-tab k (fx+ pos 6) (fxor (fxshl bm 48) be6) (fx+ bc 48) st))
+           (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64)) (ensure-bits data pos bb bc st 10)
+             (let (((s0 !i64-vec) (if (fx= m1 0) st (i64-vec-set st 3 m1))))
+               (if (fx>= c1 10)
+                 (skip-ac-10! data ac-tab k p1 b1 c1 s0)
+                 (decode-ac-scaled! data ac-tab ac-tab (fxor (fxshl p1 22) k) b1 c1 s0)))))))
       (t (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64)) (ensure-bits data pos bb bc st 10)
            (let (((s0 !i64-vec) (if (fx= m1 0) st (i64-vec-set st 3 m1))))
              (if (fx>= c1 10)
                (skip-ac-10! data ac-tab k p1 b1 c1 s0)
                (decode-ac-scaled! data ac-tab ac-tab (fxor (fxshl p1 22) k) b1 c1 s0)))))))
 
-  ;; Decodes DC + AC of one baseline block (6 params: zero TLS spills on x64 and AArch64; cik=(ci<<1)|keep).
+  ;; Decodes DC + AC of one baseline block (6 params: zero TLS spills; inline bc>=10 fast path avoids ensure-bits call).
   (def- decode-blk-scaled! ((data str) (dc-tab i64-vec) (ac-tab i64-vec) (qzz i64-vec)
                             (cik i64) (st !i64-vec)) -> !i64-vec
     (if (not (fx= (i64-vec-ref st 5) 0))
@@ -515,33 +585,49 @@
       (let* ((nw0 (i64-vec-ref st 13))
              ((s0 !i64-vec) (if (fx> nw0 0) (i64-vec-set (zero-written! st 0 nw0) 13 0) st))
              (pos (i64-vec-ref s0 0)) (bb (i64-vec-ref s0 1)) (bc (i64-vec-ref s0 2)))
-        (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64)) (ensure-bits data pos bb bc s0 10)
-          (let (((sm !i64-vec) (if (fx= m1 0) s0 (i64-vec-set s0 3 m1))))
-            (if (fx<= c1 0)
-              (finish-ac-st sm (fxshl p1 22) b1 c1 1)
-              (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
-                     (ent (i64-vec-ref dc-tab (fx+ 1312 pk))))
-                (if (fx> ent 0)
-                  (let ((l (fxand ent 31)))
-                    (cond
-                      ((fx> l c1) (finish-ac-st sm (fxshl p1 22) b1 c1 1))
-                      ((fx= (fxand ent 32) 32)
-                       (let* ((ci (fxshr cik 1)) (keep (fxand cik 1))
-                              (dc (fx+ (i64-vec-ref sm (fx+ 8 ci)) (fx- (fxshr ent 10) 2048)))
-                              ((s1 !i64-vec) (i64-vec-set (i64-vec-set sm (fx+ 8 ci) dc) 16 (fx* dc (fxshr (i64-vec-ref qzz 0) 8)))))
-                         (if (fx= keep 0)
-                           (skip-ac-10! data ac-tab 1 p1 b1 (fx- c1 l) s1)
-                           (decode-ac-scaled! data ac-tab qzz (fxor (fxshl p1 22) (fxor 2097152 1)) b1 (fx- c1 l) s1))))
-                      (t (dc-cat-scaled! data ac-tab qzz cik (fxshr ent 6) p1 b1 (fx- c1 l) sm))))
-                  (bind ((p2 i64) (b2 i64) (c2 i64) (m2 i64)) (ensure-bits data p1 b1 c1 sm 16)
-                    (let* (((sm2 !i64-vec) (if (fx= m2 0) sm (i64-vec-set sm 3 m2)))
-                           (e2 (huff-slow dc-tab b2 c2 11)))
-                      (if (fx<= e2 0)
-                        (finish-ac-st sm2 (fxshl p2 22) b2 c2 (if (fx< c2 16) 1 2))
-                        (let ((l2 (fxand e2 31)))
-                          (if (fx> l2 c2)
-                            (finish-ac-st sm2 (fxshl p2 22) b2 c2 1)
-                            (dc-cat-scaled! data ac-tab qzz cik (fxshr e2 5) p2 b2 (fx- c2 l2) sm2))))))))))))))
+        (if (fx>= bc 10)
+          (let ((ent (i64-vec-ref dc-tab (fx+ 1312 (fxand (fxshr bb (fx- bc 10)) 1023)))))
+            (if (and (fx> ent 0) (fx= (fxand ent 32) 32))
+              (let* ((l (fxand ent 31)) (ci (fxshr cik 1)) (keep (fxand cik 1))
+                     (dc (fx+ (i64-vec-ref s0 (fx+ 8 ci)) (fx- (fxshr ent 10) 2048)))
+                     ((s1 !i64-vec) (i64-vec-set (i64-vec-set s0 (fx+ 8 ci) dc) 16 (fx* dc (fxshr (i64-vec-ref qzz 0) 8)))))
+                (if (fx= keep 0)
+                  (skip-ac-10! data ac-tab 1 pos bb (fx- bc l) s1)
+                  (decode-ac-scaled! data ac-tab qzz (fxor (fxshl pos 22) (fxor 2097152 1)) bb (fx- bc l) s1)))
+              (decode-blk-dc-slow! data dc-tab ac-tab qzz cik s0)))
+          (decode-blk-dc-slow! data dc-tab ac-tab qzz cik s0)))))
+
+  ;; Cold DC refill / slow-Huffman path for decode-blk-scaled!.
+  (def- decode-blk-dc-slow! ((data str) (dc-tab i64-vec) (ac-tab i64-vec) (qzz i64-vec)
+                             (cik i64) (s0 !i64-vec)) -> !i64-vec
+    (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+      (ensure-bits data (i64-vec-ref s0 0) (i64-vec-ref s0 1) (i64-vec-ref s0 2) s0 10)
+      (let (((sm !i64-vec) (if (fx= m1 0) s0 (i64-vec-set s0 3 m1))))
+        (if (fx<= c1 0)
+          (finish-ac-st sm (fxshl p1 22) b1 c1 1)
+          (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
+                 (ent (i64-vec-ref dc-tab (fx+ 1312 pk))))
+            (if (fx> ent 0)
+              (let ((l (fxand ent 31)))
+                (cond
+                  ((fx> l c1) (finish-ac-st sm (fxshl p1 22) b1 c1 1))
+                  ((fx= (fxand ent 32) 32)
+                   (let* ((ci (fxshr cik 1)) (keep (fxand cik 1))
+                          (dc (fx+ (i64-vec-ref sm (fx+ 8 ci)) (fx- (fxshr ent 10) 2048)))
+                          ((s1 !i64-vec) (i64-vec-set (i64-vec-set sm (fx+ 8 ci) dc) 16 (fx* dc (fxshr (i64-vec-ref qzz 0) 8)))))
+                     (if (fx= keep 0)
+                       (skip-ac-10! data ac-tab 1 p1 b1 (fx- c1 l) s1)
+                       (decode-ac-scaled! data ac-tab qzz (fxor (fxshl p1 22) (fxor 2097152 1)) b1 (fx- c1 l) s1))))
+                  (t (dc-cat-scaled! data ac-tab qzz cik (fxshr ent 6) p1 b1 (fx- c1 l) sm))))
+              (bind ((p2 i64) (b2 i64) (c2 i64) (m2 i64)) (ensure-bits data p1 b1 c1 sm 16)
+                (let* (((sm2 !i64-vec) (if (fx= m2 0) sm (i64-vec-set sm 3 m2)))
+                       (e2 (huff-slow dc-tab b2 c2 11)))
+                  (if (fx<= e2 0)
+                    (finish-ac-st sm2 (fxshl p2 22) b2 c2 (if (fx< c2 16) 1 2))
+                    (let ((l2 (fxand e2 31)))
+                      (if (fx> l2 c2)
+                        (finish-ac-st sm2 (fxshl p2 22) b2 c2 1)
+                        (dc-cat-scaled! data ac-tab qzz cik (fxshr e2 5) p2 b2 (fx- c2 l2) sm2))))))))))))
 
   ;; Consumes expected DRI restart marker RST(st[6]) within st[7]=scan-end via jpeg_scan/consume-rst-blk!.
   (def- consume-rst! ((data str) (st !i64-vec)) -> !i64-vec
@@ -580,13 +666,13 @@
                   5 e0)))
       (jscan/scan-err-msg err)))
 
-  ;; Unified 1-comp (mode=0) or 3-comp 4:4:4 (mode=1) / 4:2:0 (mode=2) baseline scaled MCU loop.
-  ;; g = mode | (y_sc<<2) | (c_sc<<6) | (mcols<<10) | (mrows<<27) | (dri<<44); s4p = s4_0 | (s4_1<<20) | (s4_2<<40).
+  ;; Unified 1-comp (mode=0) or 3-comp 4:4:4(1)/4:2:0(2)/4:2:2(3)/4:4:0(4)/4:1:1(5) baseline scaled MCU loop.
+  ;; g = mode | (y_sc<<3) | (c_sc<<7) | (mcols<<11) | (mrows<<27) | (dri<<43); s4p = s4_0 | (s4_1<<20) | (s4_2<<40).
   (def- base-3comp-loop ((data str) (g i64) (s4p i64) (tabs (vec i64-vec))
                          (mx i64) (my i64) (bi i64) (rst-left i64)
                          (st !i64-vec) (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result ScaledScanOut str)
-    (let ((mode (fxand g 3)) (y-sc (fxand (fxshr g 2) 15)) (c-sc (fxand (fxshr g 6) 15))
-          (mcols (fxand (fxshr g 10) 131071)) (mrows (fxand (fxshr g 27) 131071)) (dri (fxshr g 44))
+    (let ((mode (fxand g 7)) (y-sc (fxand (fxshr g 3) 15)) (c-sc (fxand (fxshr g 7) 15))
+          (mcols (fxand (fxshr g 11) 65535)) (mrows (fxand (fxshr g 27) 65535)) (dri (fxshr g 43))
           (s4-0 (fxand s4p 1048575)) (s4-1 (fxand (fxshr s4p 20) 1048575)) (s4-2 (fxshr s4p 40)))
       (cond
         ((fx>= my mrows)
@@ -594,9 +680,16 @@
                                      (vec (freeze-i32 p0) (freeze-i32 p1) (freeze-i32 p2) (i32-vec-make 0 0)))))
         ((fx>= mx mcols)
          (base-3comp-loop data g s4p tabs 0 (fx+ my 1) 0 rst-left st p0 p1 p2))
-        ((fx< bi (if (fx= mode 2) 4 1))
-         (let* ((bx (if (fx= mode 2) (fx+ (fxshl mx 1) (fxand bi 1)) mx))
-                (by (if (fx= mode 2) (fx+ (fxshl my 1) (fxshr bi 1)) my))
+        ((fx< bi (cond ((or (fx= mode 2) (fx= mode 5)) 4) ((or (fx= mode 3) (fx= mode 4)) 2) (t 1)))
+         (let* ((bx (cond
+                      ((fx= mode 2) (fx+ (fxshl mx 1) (fxand bi 1)))
+                      ((fx= mode 3) (fx+ (fxshl mx 1) bi))
+                      ((fx= mode 5) (fx+ (fxshl mx 2) bi))
+                      (t mx)))
+                (by (cond
+                      ((fx= mode 2) (fx+ (fxshl my 1) (fxshr bi 1)))
+                      ((fx= mode 4) (fx+ (fxshl my 1) bi))
+                      (t my)))
                 ((s1 !i64-vec) (blk-step-st! data (vec-ref tabs 0) (vec-ref tabs 3) (vec-ref tabs 6) 0 y-sc st))
                 ((a1 !i32-vec) (scaled-pass2! s1 p0 bx by s4-0 y-sc)))
            (base-3comp-loop data g s4p tabs mx my (fx+ bi 1) rst-left s1 a1 p1 p2)))
@@ -655,7 +748,7 @@
   ;; Assembles final Image from scaled planes and geometry table.
   (def- assemble-scaled-img ((sw i64) (sh i64) (nf i64) (cs sym) (pls (vec i32-vec))
                              (geom i64-vec)) -> (res/Result img/Image str)
-    (let* ((img-cs (if (fx= nf 1) 'gray 'rgb))
+    (let* ((img-cs (cond ((fx= nf 1) 'gray) ((fx= nf 3) 'rgb) (t 'cmyk)))
            (sto (jcol/assemble-jpeg-image sw sh nf cs pls geom)))
       (if (fx= (vec-ref sto 2) 0)
         (img/image-make-cs sw sh nf 8 img-cs (vec-ref sto 0))
@@ -675,7 +768,9 @@
   (def- prog-comp-plane ((pp jpg/JpegProgParsed) (eff-s i64) (nf i64) (i i64)) -> i32-vec
     (if (fx>= i nf)
       (i32-vec-make 0 0)
-      (let ((cs (comp-scaled-div (jpg/jpegprogparsed-max-h pp) (i64-vec-ref (jpg/jpegprogparsed-comp-h pp) i) eff-s)))
+      (let ((cs (comp-scaled-div2 (jpg/jpegprogparsed-max-h pp) (jpg/jpegprogparsed-max-v pp)
+                                  (i64-vec-ref (jpg/jpegprogparsed-comp-h pp) i)
+                                  (i64-vec-ref (jpg/jpegprogparsed-comp-v pp) i) eff-s)))
         (idct-scaled-prog-plane (vec-ref (jpg/jpegprogparsed-coefs pp) i) (vec-ref (jpg/jpegprogparsed-qts pp) i)
                                 (i64-vec-ref (jpg/jpegprogparsed-comp-bw pp) i) (i64-vec-ref (jpg/jpegprogparsed-comp-bh pp) i) cs))))
 
@@ -727,9 +822,10 @@
            (tot-blks (if (fx= nf 1)
                        (fx* (i64-vec-ref (jpg/jpegheader-comp-cbw hdr) 0)
                             (i64-vec-ref (jpg/jpegheader-comp-cbh hdr) 0))
-                       (let ((is420? (fx= (i64-vec-ref (jpg/jpegheader-comp-h hdr) 0) 2)))
+                       (let* ((h0 (i64-vec-ref (jpg/jpegheader-comp-h hdr) 0))
+                              (v0 (i64-vec-ref (jpg/jpegheader-comp-v hdr) 0)))
                          (fx* (fx* (jpg/jpegheader-mcu-cols hdr) (jpg/jpegheader-mcu-rows hdr))
-                              (if is420? 6 3)))))
+                              (fx+ (fx* h0 v0) 2)))))
            (need (fxshr (fx+ tot-blks 3) 2))
            (sos-pos (jpg/jpegheader-sos-pos hdr)))
       (if (fx> need (fx- n sos-pos))
@@ -741,10 +837,22 @@
   (def- init-scan-st ((sos i64) (rw0 i64) (scan-end i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 208 0) 0 sos) 4 rw0) 7 scan-end) 15 sos))
 
+  ;; Classifies header layout to base-3comp-loop mode: 0=gray, 1=4:4:4, 2=4:2:0, 3=4:2:2, 4=4:4:0, 5=4:1:1.
+  (def- base-layout-mode ((nf i64) (h0 i64) (v0 i64)) -> i64
+    (cond
+      ((fx= nf 1) 0)
+      ((and (fx= h0 2) (fx= v0 2)) 2)
+      ((and (fx= h0 2) (fx= v0 1)) 3)
+      ((and (fx= h0 1) (fx= v0 2)) 4)
+      ((and (fx= h0 4) (fx= v0 1)) 5)
+      (t 1)))
+
   ;; Runs baseline 1-comp or 3-comp scaled scan via unified base-3comp-loop.
   (def- run-base-scaled-scan ((data str) (hdr jpg/JpegHeader) (eff-s i64) (st0 !i64-vec)) -> (res/Result ScaledScanOut str)
     (let* ((nf (jpg/jpegheader-ncomp hdr)) (dri (jpg/jpegheader-dri hdr))
-           (mode (cond ((fx= nf 1) 0) ((fx= (i64-vec-ref (jpg/jpegheader-comp-h hdr) 0) 2) 2) (t 1)))
+           (h0 (i64-vec-ref (jpg/jpegheader-comp-h hdr) 0))
+           (v0 (i64-vec-ref (jpg/jpegheader-comp-v hdr) 0))
+           (mode (base-layout-mode nf h0 v0))
            (c-sc (if (fx= mode 2) (fxshr eff-s 1) eff-s))
            (bw (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr)))
            (bh (if (fx= nf 1) (jpg/jpegheader-comp-cbh hdr) (jpg/jpegheader-comp-bh hdr)))
@@ -754,7 +862,7 @@
            (mr (if (fx= nf 1) bh0 (jpg/jpegheader-mcu-rows hdr)))
            (e (i64-vec-make 0 0))
            (tabs (build-comp-tabs hdr eff-s c-sc nf 0 (vec e e e e e e e e e)))
-           (g (fxor mode (fxor (fxshl eff-s 2) (fxor (fxshl c-sc 6) (fxor (fxshl mc 10) (fxor (fxshl mr 27) (fxshl dri 44)))))))
+           (g (fxor mode (fxor (fxshl eff-s 3) (fxor (fxshl c-sc 7) (fxor (fxshl mc 11) (fxor (fxshl mr 27) (fxshl dri 43)))))))
            (s4p (fxor (scaled-stride4 bw0 eff-s)
                       (fxor (fxshl (if (fx= nf 1) 0 (scaled-stride4 bw1 c-sc)) 20)
                             (fxshl (if (fx= nf 1) 0 (scaled-stride4 bw2 c-sc)) 40)))))
@@ -777,26 +885,39 @@
              (ent (if ok (fxor (fxshl (i64-vec-ref qt k) 8) (fx+ 16 nat)) 0)))
         (make-qzz-cscale qt sc (fx+ k 1) (i64-vec-set dst k ent)))))
 
-  ;; Loops over 4 rows writing either DC word w (>=0) or idct-4x4-row-px (w<0) into !u8-vec strip dst (6 params, zero spills).
-  (def- idct-4x4-u8-lp! ((st &i64-vec) (w i64) (r i64) (dst !u8-vec) (off i64) (strd i64)) -> !u8-vec
-    (if (fx>= r 4) dst
-      (idct-4x4-u8-lp! st w (fx+ r 1)
-                       (u8-vec-set-u32 dst off (if (fx>= w 0) w (idct-4x4-row-px st r)))
-                       (fx+ off strd) strd)))
-
-  ;; Writes scaled Pass 2 (cscale 8=1x1, 4=2x2, 2=4x4) directly into !u8-vec strip cur-s reusing shared IDCT row helpers.
+  ;; Writes scaled Pass 2 (cscale 8=1x1, 4=2x2, 2=4x4) directly into !u8-vec strip cur-s (unrolled 4-row 4x4, zero loop overhead).
   (def- idct-scaled-u8! ((st &i64-vec) (dst !u8-vec) (off i64) (strd i64) (cscale i64)) -> !u8-vec
     (if (not (fx= (i64-vec-ref st 5) 0))
       dst
-      (let* ((dc? (or (fx= cscale 8) (fx= (i64-vec-ref st 12) 0)))
+      (let* ((mk (i64-vec-ref st 12))
+             (dc? (or (fx= cscale 8) (fx= mk 0)))
              (v (if dc? (clamp255 (fx+ 128 (fxshr (fx+ (clamp-coef (i64-vec-ref st 16)) 4) 3))) 0)))
         (cond
           ((fx= cscale 8) (u8-vec-set dst off v))
           ((fx= cscale 4)
-           (let* ((p0 (if dc? (fx* v 257) (idct-2x2-row-px st 0)))
-                  (p1 (if dc? p0 (idct-2x2-row-px st 1))))
+           (let ((p0 (if dc? (fx* v 257) (idct-2x2-row-px st 0)))
+                 (p1 (if dc? (fx* v 257) (idct-2x2-row-px st 1))))
              (u8-vec-set-u16 (u8-vec-set-u16 dst off p0) (fx+ off strd) p1)))
-          (t (idct-4x4-u8-lp! st (if dc? (fx* v 16843009) -1) 0 dst off strd))))))
+          (dc?
+           (let* ((w (fx* v 16843009))
+                  ((d1 !u8-vec) (u8-vec-set-u32 dst off w))
+                  ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ off strd) w))
+                  ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ off (fxshl strd 1)) w)))
+             (u8-vec-set-u32 d3 (fx+ off (fx* strd 3)) w)))
+          (t
+           (let* (((d1 !u8-vec) (u8-vec-set-u32 dst off (idct-4x4-row-px st 0)))
+                  ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ off strd) (idct-4x4-row-px st 1)))
+                  ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ off (fxshl strd 1)) (idct-4x4-row-px st 2))))
+             (u8-vec-set-u32 d3 (fx+ off (fx* strd 3)) (idct-4x4-row-px st 3))))))))
+
+  ;; Finalizes EOI verification for 1-MCU-row streaming scaled decoders and computes spent work (or <0 on multi-scan).
+  (def- finish-stream-eoi ((data str) (st &i64-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((rw0 (i64-vec-ref st 4)) (pos (i64-vec-ref st 0))
+           (rw1 (fx- rw0 (fx- pos (i64-vec-ref st 15)))))
+      (match (verify-eoi data (len data) pos (i64-vec-ref st 3) rw1 (not (fx= (i64-vec-ref st 14) 0)))
+        ((res/Err e) (jt-err e))
+        ((res/Ok eoi-pr)
+         (res/Ok (cons dst (if (car eoi-pr) (fx- rw0 (cdr eoi-pr)) (fx- -1 (cdr eoi-pr)))))))))
 
   ;; Strict self-tail 1-MCU-row streaming baseline 4:4:4 scaled loop (scales 2/4/8 -> interleaved strip -> flt=9 RGB24).
   ;; Packs geometry into g0=(sw<<40)|(sh<<20)|pw and g1=(mc<<42)|(mrows<<24)|(ms<<21)|(eff_s<<17)|dri; rw0 in st[4]. O(1) Wasm stack.
@@ -809,13 +930,7 @@
            (ms (fxand (fxshr g1 21) 7))
            (eff-s (fxand (fxshr g1 17) 15)))
       (cond
-        ((fx>= my mrows)
-         (let* ((rw0 (i64-vec-ref st 4)) (pos (i64-vec-ref st 0))
-                (rw1 (fx- rw0 (fx- pos (i64-vec-ref st 15)))))
-           (match (verify-eoi data (len data) pos (i64-vec-ref st 3) rw1 (not (fx= (i64-vec-ref st 14) 0)))
-             ((res/Err e) (jt-err e))
-             ((res/Ok eoi-pr)
-              (res/Ok (cons dst (if (car eoi-pr) (fx- rw0 (cdr eoi-pr)) (fx- -1 (cdr eoi-pr)))))))))
+        ((fx>= my mrows) (finish-stream-eoi data st dst))
         ((fx>= mx mc)
          (let* ((sw (fxshr g0 40)) (sh (fxand (fxshr g0 20) 1048575))
                 (y0 (fx* my ms)) (rem (fx- sh y0)) (rend (if (fx< ms rem) ms rem)))
@@ -855,6 +970,255 @@
                        (nrst (cond ((fx< ci 2) rst-left) ((fx> dri 0) (fx- rst-left 1)) (t 0))))
                    (base-444-stream! data g0 g1 tabs my nmx nci nrst s1 cs1 cpack dst))))))))))
 
+  ;; Immutable configuration with hoisted component tables for 1-MCU-row streaming scaled 4:2:2/4:1:1/4:4:0 decode.
+  (struct SubStreamCfg (data str) (g0 i64) (g1 i64)
+          (dc0 i64-vec) (ac0 i64-vec) (q0 i64-vec)
+          (dc1 i64-vec) (ac1 i64-vec) (q1 i64-vec)
+          (dc2 i64-vec) (ac2 i64-vec) (q2 i64-vec))
+
+  ;; 4-byte SWAR exact h1v2 vertical fancy blend: dst[doff..doff+sw) = (3*s0[o0..] + s1[o1..] + bias) >> 2 (bias in {1, 2}).
+  (def- blend-31-row! ((dst !u8-vec) (doff i64) (s0 &u8-vec) (o0 i64) (s1 &u8-vec) (o1 i64)
+                       (bias i64) (x i64) (sw i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ x 4) sw)
+       (let* ((a (u8-vec-u32-at s0 (fx+ o0 x)))
+              (b (u8-vec-u32-at s1 (fx+ o1 x)))
+              (b2 (fxor bias (fxshl bias 16)))
+              (ev (fxand (fxshr (fx+ (fx+ (fx* (fxand a 16711935) 3) (fxand b 16711935)) b2) 2) 16711935))
+              (od (fxand (fxshr (fx+ (fx+ (fx* (fxand (fxshr a 8) 16711935) 3) (fxand (fxshr b 8) 16711935)) b2) 2) 16711935)))
+         (blend-31-row! (u8-vec-set-u32 dst (fx+ doff x) (fxor ev (fxshl od 8))) doff s0 o0 s1 o1 bias (fx+ x 4) sw)))
+      ((fx< x sw)
+       (let ((v (fxshr (fx+ (fx+ (fx* (u8-vec-ref s0 (fx+ o0 x)) 3) (u8-vec-ref s1 (fx+ o1 x))) bias) 2)))
+         (blend-31-row! (u8-vec-set dst (fx+ doff x) v) doff s0 o0 s1 o1 bias (fx+ x 1) sw)))
+      (t dst)))
+
+  ;; Expands n chroma bytes from src[soff..soff+n) by 2x horizontally into dst[doff..doff+2*n) for scale=8 4:2:2 box upsampling.
+  (def- expand-2x-row! ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (x i64) (n i64)) -> !u8-vec
+    (if (fx>= x n) dst
+      (expand-2x-row! (u8-vec-set-u16 dst (fx+ doff (fxshl x 1)) (fx* (u8-vec-ref src (fx+ soff x)) 257))
+                      doff src soff (fx+ x 1) n)))
+
+  ;; Expands n chroma bytes from src[soff..soff+n) by 4x horizontally into dst[doff..doff+4*n) using 1 u32 store per sample.
+  (def- expand-4x-row! ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (x i64) (n i64)) -> !u8-vec
+    (if (fx>= x n) dst
+      (expand-4x-row! (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) (fx* (u8-vec-ref src (fx+ soff x)) 16843009))
+                      doff src soff (fx+ x 1) n)))
+
+  ;; Packs one 4:4:0 upsampled chroma row (Cb + Cr) into affine cpack using 4-byte SWAR h1v2 fancy blend.
+  (def- pack-440-row! ((cpack !u8-vec) (prev-seam &u8-vec) (cur-s &u8-vec) (my i64) (r i64)
+                       (sw i64) (ch i64) (pw i64) (ms i64)) -> !u8-vec
+    (let* ((cy (fxshr r 1)) (even? (fx= (fxand r 1) 0)) (bias (if even? 1 2))
+           (cb-b (fx* (fxshl ms 1) pw)) (cr-b (fx+ cb-b (fx* ms pw)))
+           (cb0 (fx+ cb-b (fx* cy pw))) (cr0 (fx+ cr-b (fx* cy pw)))
+           (use-prev (and (fx= r 0) (fx> my 0)))
+           (ny (cond
+                 (use-prev 0)
+                 (even? (if (fx> cy 0) (fx- cy 1) 0))
+                 ((fx< (fx+ (fx* my ms) (fx+ cy 1)) ch) (fx+ cy 1))
+                 (t cy))))
+      (cond
+        (use-prev
+         (blend-31-row! (blend-31-row! cpack 0 cur-s cb0 prev-seam pw 1 0 sw) sw cur-s cr0 prev-seam (fxshl pw 1) 1 0 sw))
+        ((fx= ny cy)
+         (u8-vec-copy (u8-vec-copy cpack 0 cur-s cb0 sw) sw cur-s cr0 sw))
+        (t
+         (blend-31-row! (blend-31-row! cpack 0 cur-s cb0 cur-s (fx+ cb-b (fx* ny pw)) bias 0 sw)
+                        sw cur-s cr0 cur-s (fx+ cr-b (fx* ny pw)) bias 0 sw)))))
+
+  ;; Saves bottom row of Y, Cb, Cr from cur-s into reusable prev-seam [Y_last(pw) | Cb_last(pw) | Cr_last(pw)] for 4:4:0.
+  (def- save-440-seam! ((prev-seam !u8-vec) (cur-s &u8-vec) (pw i64) (ms i64)) -> !u8-vec
+    (let* ((ms2 (fxshl ms 1)) (cb-b (fx* ms2 pw)) (cr-b (fx+ cb-b (fx* ms pw)))
+           ((p1 !u8-vec) (u8-vec-copy prev-seam 0 cur-s (fx* (fx- ms2 1) pw) pw))
+           ((p2 !u8-vec) (u8-vec-copy p1 pw cur-s (fx+ cb-b (fx* (fx- ms 1) pw)) pw)))
+      (u8-vec-copy p2 (fxshl pw 1) cur-s (fx+ cr-b (fx* (fx- ms 1) pw)) pw)))
+
+  ;; Dedicated self-tail 1-MCU-row streaming baseline 4:2:2 scaled decoder (4 blks/MCU; scale=8 box, scale=2/4 flt=10 AVX2/NEON).
+  ;; g0 = (sw<<40)|(sh<<20)|pw; g1 = (mc<<42)|(mrows<<26)|(ms<<22)|(eff_s<<17)|dri.
+  (def- sub-422-stream! ((cfg SubStreamCfg) (my i64) (mx i64) (rst-left i64)
+                         (st !i64-vec) (cur-s !u8-vec) (cpack !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((data (substreamcfg-data cfg)) (g0 (substreamcfg-g0 cfg)) (g1 (substreamcfg-g1 cfg))
+           (pw (fxand g0 1048575)) (cw (fxshr pw 1))
+           (mc (fxand (fxshr g1 42) 65535)) (mrows (fxand (fxshr g1 26) 65535))
+           (ms (fxand (fxshr g1 22) 15)) (eff-s (fxand (fxshr g1 17) 31)))
+      (cond
+        ((fx>= my mrows) (finish-stream-eoi data st dst))
+        ((fx>= mx mc)
+         (let* ((sw (fxshr g0 40)) (sh (fxand (fxshr g0 20) 1048575)))
+           (if (fx= eff-s 8)
+             (let* ((cw-img (fxshr (fx+ sw 1) 1))
+                    ((cp1 !u8-vec) (expand-2x-row! (expand-2x-row! cpack 0 cur-s (fxshl pw 3) 0 cw-img)
+                                                   sw cur-s (fx+ (fxshl pw 3) (fxshl cw 3)) 0 cw-img))
+                    ((d1 !u8-vec) (if (fx>= my sh) dst (u8-vec-png-unfilter-row 9 3 dst (fx* my (fx* sw 3)) cur-s 0 cp1 0 sw))))
+               (sub-422-stream! cfg (fx+ my 1) 0 rst-left st cur-s cp1 d1))
+             (let* ((y0 (fx* my ms)) (rem (fx- sh y0)) (rend (if (fx< ms rem) ms rem))
+                    ((d1 !u8-vec)
+                     (if (fx<= rend 0) dst
+                       (u8-vec-png-unfilter-row 10 11 dst (fx* y0 (fx* sw 3)) cur-s
+                                                (fxor (fxshl rend 8) (fxor 131072 (fxshl pw 24))) cpack cw sw))))
+               (sub-422-stream! cfg (fx+ my 1) 0 rst-left st cur-s cpack d1)))))
+        (t
+         (let* ((y0o (fx* (fxshl mx 1) ms)) (cbo (fx+ (fxshl pw 3) (fx* mx ms))) (cro (fx+ cbo (fxshl cw 3)))
+                ((s1 !i64-vec) (blk-step-st! data (substreamcfg-dc0 cfg) (substreamcfg-ac0 cfg) (substreamcfg-q0 cfg) 0 eff-s st))
+                ((c1 !u8-vec) (idct-scaled-u8! s1 cur-s y0o pw eff-s))
+                ((s2 !i64-vec) (blk-step-st! data (substreamcfg-dc0 cfg) (substreamcfg-ac0 cfg) (substreamcfg-q0 cfg) 0 eff-s s1))
+                ((c2 !u8-vec) (idct-scaled-u8! s2 c1 (fx+ y0o ms) pw eff-s))
+                ((s3 !i64-vec) (blk-step-st! data (substreamcfg-dc1 cfg) (substreamcfg-ac1 cfg) (substreamcfg-q1 cfg) 1 eff-s s2))
+                ((c3 !u8-vec) (idct-scaled-u8! s3 c2 cbo cw eff-s))
+                ((s4 !i64-vec) (blk-step-st! data (substreamcfg-dc2 cfg) (substreamcfg-ac2 cfg) (substreamcfg-q2 cfg) 2 eff-s s3))
+                ((c4 !u8-vec) (idct-scaled-u8! s4 c3 cro cw eff-s)))
+           (if (not (fx= (i64-vec-ref s4 5) 0))
+             (jt-err (scan-err-str data s4))
+             (let* ((dri (fxand g1 131071)) (nmx (fx+ mx 1))
+                    (do-rst (and (fx> dri 0) (fx= rst-left 1) (or (fx< nmx mc) (fx< (fx+ my 1) mrows)))))
+               (if do-rst
+                 (let* (((sr !i64-vec) (consume-rst! data s4)) (re (i64-vec-ref sr 5)))
+                   (if (not (fx= re 0))
+                     (jt-err (scan-err-str data sr))
+                     (sub-422-stream! cfg my nmx dri sr c4 cpack dst)))
+                 (sub-422-stream! cfg my nmx (if (fx> dri 0) (fx- rst-left 1) 0) s4 c4 cpack dst)))))))))
+
+  ;; Dedicated self-tail 1-MCU-row streaming baseline 4:1:1 scaled decoder (6 blks/MCU; 4x1 box + flt=9 AVX2/NEON).
+  (def- sub-411-stream! ((cfg SubStreamCfg) (my i64) (mx i64) (r i64) (rst-left i64)
+                         (st !i64-vec) (cur-s !u8-vec) (cpack !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((data (substreamcfg-data cfg)) (g0 (substreamcfg-g0 cfg)) (g1 (substreamcfg-g1 cfg))
+           (pw (fxand g0 1048575)) (cw (fxshr pw 2))
+           (mc (fxand (fxshr g1 42) 65535)) (mrows (fxand (fxshr g1 26) 65535))
+           (ms (fxand (fxshr g1 22) 15)) (eff-s (fxand (fxshr g1 17) 31)))
+      (cond
+        ((fx>= my mrows) (finish-stream-eoi data st dst))
+        ((fx>= mx mc)
+         (let* ((sw (fxshr g0 40)) (sh (fxand (fxshr g0 20) 1048575))
+                (y0 (fx* my ms)) (rem (fx- sh y0)) (rend (if (fx< ms rem) ms rem)))
+           (if (or (fx<= rend 0) (fx>= r rend))
+             (sub-411-stream! cfg (fx+ my 1) 0 0 rst-left st cur-s cpack dst)
+             (let* ((cw-img (fxshr (fx+ sw 3) 2))
+                    (cboff (fx+ (fx* ms pw) (fx* r cw))) (croff (fx+ cboff (fx* ms cw)))
+                    ((cp1 !u8-vec) (expand-4x-row! (expand-4x-row! cpack 0 cur-s cboff 0 cw-img) sw cur-s croff 0 cw-img))
+                    ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst (fx* (fx+ y0 r) (fx* sw 3)) cur-s (fx* r pw) cp1 0 sw)))
+               (sub-411-stream! cfg my mx (fx+ r 1) rst-left st cur-s cp1 d1)))))
+        (t
+         (let* ((y0o (fx* (fxshl mx 2) ms)) (cbo (fx+ (fx* ms pw) (fx* mx ms))) (cro (fx+ cbo (fx* ms cw)))
+                (dc0 (substreamcfg-dc0 cfg)) (ac0 (substreamcfg-ac0 cfg)) (q0 (substreamcfg-q0 cfg))
+                ((s1 !i64-vec) (blk-step-st! data dc0 ac0 q0 0 eff-s st))
+                ((c1 !u8-vec) (idct-scaled-u8! s1 cur-s y0o pw eff-s))
+                ((s2 !i64-vec) (blk-step-st! data dc0 ac0 q0 0 eff-s s1))
+                ((c2 !u8-vec) (idct-scaled-u8! s2 c1 (fx+ y0o ms) pw eff-s))
+                ((s3 !i64-vec) (blk-step-st! data dc0 ac0 q0 0 eff-s s2))
+                ((c3 !u8-vec) (idct-scaled-u8! s3 c2 (fx+ y0o (fxshl ms 1)) pw eff-s))
+                ((s4 !i64-vec) (blk-step-st! data dc0 ac0 q0 0 eff-s s3))
+                ((c4 !u8-vec) (idct-scaled-u8! s4 c3 (fx+ y0o (fx* ms 3)) pw eff-s))
+                ((s5 !i64-vec) (blk-step-st! data (substreamcfg-dc1 cfg) (substreamcfg-ac1 cfg) (substreamcfg-q1 cfg) 1 eff-s s4))
+                ((c5 !u8-vec) (idct-scaled-u8! s5 c4 cbo cw eff-s))
+                ((s6 !i64-vec) (blk-step-st! data (substreamcfg-dc2 cfg) (substreamcfg-ac2 cfg) (substreamcfg-q2 cfg) 2 eff-s s5))
+                ((c6 !u8-vec) (idct-scaled-u8! s6 c5 cro cw eff-s)))
+           (if (not (fx= (i64-vec-ref s6 5) 0))
+             (jt-err (scan-err-str data s6))
+             (let* ((dri (fxand g1 131071)) (nmx (fx+ mx 1))
+                    (do-rst (and (fx> dri 0) (fx= rst-left 1) (or (fx< nmx mc) (fx< (fx+ my 1) mrows)))))
+               (if do-rst
+                 (let* (((sr !i64-vec) (consume-rst! data s6)) (re (i64-vec-ref sr 5)))
+                   (if (not (fx= re 0))
+                     (jt-err (scan-err-str data sr))
+                     (sub-411-stream! cfg my nmx 0 dri sr c6 cpack dst)))
+                 (sub-411-stream! cfg my nmx 0 (if (fx> dri 0) (fx- rst-left 1) 0) s6 c6 cpack dst)))))))))
+
+  ;; Dedicated self-tail 1-MCU-row streaming baseline 4:4:0 scaled decoder (4 blks/MCU; scale=8 box, scale=2/4 SWAR h1v2 fancy).
+  (def- sub-440-stream! ((cfg SubStreamCfg) (my i64) (mx i64) (r i64) (rst-left i64)
+                         (st !i64-vec) (cur-s !u8-vec) (prev-seam !u8-vec) (cpack !u8-vec)
+                         (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((data (substreamcfg-data cfg)) (g0 (substreamcfg-g0 cfg)) (g1 (substreamcfg-g1 cfg))
+           (pw (fxand g0 1048575))
+           (mc (fxand (fxshr g1 42) 65535)) (mrows (fxand (fxshr g1 26) 65535))
+           (ms (fxand (fxshr g1 22) 15)) (eff-s (fxand (fxshr g1 17) 31)))
+      (cond
+        ((fx>= my mrows) (finish-stream-eoi data st dst))
+        ((fx>= mx mc)
+         (let* ((sw (fxshr g0 40)) (sh (fxand (fxshr g0 20) 1048575)))
+           (cond
+             ((fx= eff-s 8)
+              (let* ((y0 (fxshl my 1)) (cb-b (fxshl pw 1)) (cr-b (fx* pw 3))
+                     ((cp1 !u8-vec) (u8-vec-copy (u8-vec-copy cpack 0 cur-s cb-b sw) sw cur-s cr-b sw))
+                     ((d1 !u8-vec) (if (fx>= y0 sh) dst (u8-vec-png-unfilter-row 9 3 dst (fx* y0 (fx* sw 3)) cur-s 0 cp1 0 sw)))
+                     ((d2 !u8-vec) (if (fx>= (fx+ y0 1) sh) d1
+                                     (u8-vec-png-unfilter-row 9 3 d1 (fx* (fx+ y0 1) (fx* sw 3)) cur-s pw cp1 0 sw))))
+                (sub-440-stream! cfg (fx+ my 1) 0 0 rst-left st cur-s prev-seam cp1 d2)))
+             ((and (fx< r 0) (fx> my 0))
+              (let* ((ms2 (fxshl ms 1)) (cb-b (fx* ms2 pw)) (cr-b (fx+ cb-b (fx* ms pw)))
+                     ((cp0 !u8-vec) (blend-31-row! (blend-31-row! cpack 0 prev-seam pw cur-s cb-b 2 0 sw)
+                                                   sw prev-seam (fxshl pw 1) cur-s cr-b 2 0 sw))
+                     ((d0 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst (fx* (fx- (fx* my ms2) 1) (fx* sw 3)) prev-seam 0 cp0 0 sw)))
+                (sub-440-stream! cfg my mx 0 rst-left st cur-s prev-seam cp0 d0)))
+             (t
+              (let* ((ms2 (fxshl ms 1)) (y0 (fx* my ms2)) (rem (fx- sh y0))
+                     (is-last (fx>= (fx+ my 1) mrows)) (lim-r (if is-last ms2 (fx- ms2 1)))
+                     (rend (if (fx< lim-r rem) lim-r rem)) (ri (if (fx< r 0) 0 r)))
+                (if (or (fx<= rend 0) (fx>= ri rend))
+                  (let (((ps1 !u8-vec) (if is-last prev-seam (save-440-seam! prev-seam cur-s pw ms))))
+                    (sub-440-stream! cfg (fx+ my 1) 0 0 rst-left st cur-s ps1 cpack dst))
+                  (let* (((cp1 !u8-vec) (pack-440-row! cpack prev-seam cur-s my ri sw (fxshr (fx+ sh 1) 1) pw ms))
+                         ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst (fx* (fx+ y0 ri) (fx* sw 3)) cur-s (fx* ri pw) cp1 0 sw)))
+                    (sub-440-stream! cfg my mx (fx+ ri 1) rst-left st cur-s prev-seam cp1 d1))))))))
+        (t
+         (let* ((y0o (fx* mx ms)) (y1o (fx+ (fx* ms pw) y0o))
+                (cbo (fx+ (fx* (fxshl ms 1) pw) y0o)) (cro (fx+ (fx* (fx* ms 3) pw) y0o))
+                ((s1 !i64-vec) (blk-step-st! data (substreamcfg-dc0 cfg) (substreamcfg-ac0 cfg) (substreamcfg-q0 cfg) 0 eff-s st))
+                ((c1 !u8-vec) (idct-scaled-u8! s1 cur-s y0o pw eff-s))
+                ((s2 !i64-vec) (blk-step-st! data (substreamcfg-dc0 cfg) (substreamcfg-ac0 cfg) (substreamcfg-q0 cfg) 0 eff-s s1))
+                ((c2 !u8-vec) (idct-scaled-u8! s2 c1 y1o pw eff-s))
+                ((s3 !i64-vec) (blk-step-st! data (substreamcfg-dc1 cfg) (substreamcfg-ac1 cfg) (substreamcfg-q1 cfg) 1 eff-s s2))
+                ((c3 !u8-vec) (idct-scaled-u8! s3 c2 cbo pw eff-s))
+                ((s4 !i64-vec) (blk-step-st! data (substreamcfg-dc2 cfg) (substreamcfg-ac2 cfg) (substreamcfg-q2 cfg) 2 eff-s s3))
+                ((c4 !u8-vec) (idct-scaled-u8! s4 c3 cro pw eff-s)))
+           (if (not (fx= (i64-vec-ref s4 5) 0))
+             (jt-err (scan-err-str data s4))
+             (let* ((dri (fxand g1 131071)) (nmx (fx+ mx 1))
+                    (nr (if (and (not (fx= eff-s 8)) (fx>= nmx mc) (fx> my 0)) -1 0))
+                    (do-rst (and (fx> dri 0) (fx= rst-left 1) (or (fx< nmx mc) (fx< (fx+ my 1) mrows)))))
+               (if do-rst
+                 (let* (((sr !i64-vec) (consume-rst! data s4)) (re (i64-vec-ref sr 5)))
+                   (if (not (fx= re 0))
+                     (jt-err (scan-err-str data sr))
+                     (sub-440-stream! cfg my nmx nr dri sr c4 prev-seam cpack dst)))
+                 (sub-440-stream! cfg my nmx nr (if (fx> dri 0) (fx- rst-left 1) 0) s4 c4 prev-seam cpack dst)))))))))
+
+  ;; Launches 1-MCU-row streaming baseline scaled decode for 4:2:2 (kind=0), 4:1:1 (kind=1), or 4:4:0 (kind=2).
+  (def- try-base-sub-stream ((data str) (hdr jpg/JpegHeader) (kind i64) (eff-s i64) (sw i64) (sh i64)
+                             (max-bytes i64) (rw0 i64) (scan-end i64) (lenient bool)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((out-b (fx* (fx* sw sh) 3))
+           (lim-b (if (fx< max-bytes 268435456) max-bytes 268435456))
+           (mc (jpg/jpegheader-mcu-cols hdr)) (mrows (jpg/jpegheader-mcu-rows hdr))
+           (dri (jpg/jpegheader-dri hdr))
+           (ms (fx/ 8 eff-s))
+           (pw (cond ((fx= kind 0) (fx* mc (fxshl ms 1))) ((fx= kind 1) (fx* mc (fxshl ms 2))) (t (fx* mc ms))))
+           (cw (cond ((fx= kind 0) (fxshr pw 1)) ((fx= kind 1) (fxshr pw 2)) (t pw))))
+      (if (or (fx> out-b lim-b) (fx> mc 65535) (fx> mrows 65535) (fx> dri 131071)
+              (fx> sw 65535) (fx> sh 65535) (fx> pw 1048575)
+              (and (fx= kind 0) (not (fx= eff-s 8)) (fx< sw 5)))
+        (jt-err "")
+        (let* ((e (i64-vec-make 0 0))
+               (tabs (build-comp-tabs hdr eff-s eff-s 3 0 (vec e e e e e e e e e)))
+               (g0 (fxor (fxshl sw 40) (fxor (fxshl sh 20) pw)))
+               (g1 (fxor (fxshl mc 42) (fxor (fxshl mrows 26) (fxor (fxshl ms 22) (fxor (fxshl eff-s 17) dri)))))
+               (cur-sz (cond
+                         ((fx= kind 0) (fx+ (fxshl pw 3) (fxshl cw 4)))
+                         ((fx= kind 1) (fx* ms (fx+ pw (fxshl cw 1))))
+                         (t (fx* (fxshl ms 2) pw))))
+               (seam-sz (if (and (fx= kind 2) (not (fx= eff-s 8))) (fx* pw 3) 0))
+               (cp-sz (if (and (fx= kind 0) (not (fx= eff-s 8))) 0 (fx+ (fxshl sw 1) 4)))
+               (cfg (make-substreamcfg data g0 g1
+                                       (vec-ref tabs 0) (vec-ref tabs 3) (vec-ref tabs 6)
+                                       (vec-ref tabs 1) (vec-ref tabs 4) (vec-ref tabs 7)
+                                       (vec-ref tabs 2) (vec-ref tabs 5) (vec-ref tabs 8)))
+               ;; Allocate dst BEFORE small scratch so st, cur-s, prev-seam, and cpack stay L2-resident in nursery.
+               ((dst0 !u8-vec) (u8-vec-make out-b 0))
+               ((st0 !i64-vec) (i64-vec-set (init-scan-st (jpg/jpegheader-sos-pos hdr) rw0 scan-end) 14 (if lenient 1 0)))
+               ((cur-s !u8-vec) (u8-vec-make cur-sz 0))
+               ((cpack0 !u8-vec) (u8-vec-make cp-sz 0)))
+          (cond
+            ((fx= kind 0) (sub-422-stream! cfg 0 0 dri st0 cur-s cpack0 dst0))
+            ((fx= kind 1) (sub-411-stream! cfg 0 0 0 dri st0 cur-s cpack0 dst0))
+            (t (sub-440-stream! cfg 0 0 0 dri st0 cur-s (u8-vec-make seam-sz 0) cpack0 dst0)))))))
+
   ;; Populates component i..nf-1 entries of the 9-entry component table vector [dc0..nf-1, ac0..nf-1, qz0..nf-1].
   (def- build-comp-tabs ((hdr jpg/JpegHeader) (y-sc i64) (c-sc i64) (nf i64) (i i64) (dst (vec i64-vec))) -> (vec i64-vec)
     (if (fx>= i nf)
@@ -884,7 +1248,7 @@
               (jcol/decode-420-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc)
               (jcol/decode-444-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc)))))))
 
-  ;; Unified streaming fast path for 3-comp YCbCr baseline scaled decode: R5 flt=16+9 for 4:2:0/4:4:4, 1-MCU-row fallback.
+  ;; Unified streaming fast path for 3-comp YCbCr baseline scaled decode: R5 flt=16+9 for 4:2:0/4:4:4, 1-MCU-row for 4:4:4/4:2:2/4:1:1/4:4:0.
   (def- try-base-fast ((data str) (hdr jpg/JpegHeader) (eff-s i64) (sw i64) (sh i64)
                        (max-bytes i64) (rw0 i64) (scan-end i64) (lenient bool)) -> (res/Result (pair u8-vec i64) str)
     (let ((ch (jpg/jpegheader-comp-h hdr)) (cv (jpg/jpegheader-comp-v hdr))
@@ -892,10 +1256,13 @@
       (if (or (not (fx= (jpg/jpegheader-ncomp hdr) 3)) (not (eq (jpg/resolve-colorspace hdr) 'ycbcr))
               (not (fast-scaled-layout? 3 ch cv)))
         (jt-err "")
-        (let ((h0 (i64-vec-ref ch 0)) (dri (jpg/jpegheader-dri hdr)))
+        (let ((h0 (i64-vec-ref ch 0)) (v0 (i64-vec-ref cv 0)) (dri (jpg/jpegheader-dri hdr)))
           (cond
-            ((fx= h0 2) (try-base-r5-scaled data hdr eff-s 2 dri max-bytes rw0 full-n sos))
-            ((fx= h0 1)
+            ((and (fx= h0 2) (fx= v0 2)) (try-base-r5-scaled data hdr eff-s 2 dri max-bytes rw0 full-n sos))
+            ((and (fx= h0 2) (fx= v0 1)) (try-base-sub-stream data hdr 0 eff-s sw sh max-bytes rw0 scan-end lenient))
+            ((and (fx= h0 4) (fx= v0 1)) (try-base-sub-stream data hdr 1 eff-s sw sh max-bytes rw0 scan-end lenient))
+            ((and (fx= h0 1) (fx= v0 2)) (try-base-sub-stream data hdr 2 eff-s sw sh max-bytes rw0 scan-end lenient))
+            ((and (fx= h0 1) (fx= v0 1))
              (match (try-base-r5-scaled data hdr eff-s 1 dri max-bytes rw0 full-n sos)
                ((res/Ok pr) (res/Ok pr))
                ((res/Err _)

@@ -2862,6 +2862,95 @@
               (m2j-check-alph-pal256-and-cc)
               (m2j-check-alph-unfilter-guards)))))))
 
+;; Splits raw LZW bytes into <=255-byte GIF sub-blocks terminated by a 0-length block.
+(def- gif-lzw-subblocks-loop ((raw str) (off i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= off n)
+    (strbuf-to-str (strbuf-push-byte! sb 0))
+    (let* ((k (if (fx> (fx- n off) 255) 255 (fx- n off)))
+           ((s1 !strbuf) (strbuf-push-byte! sb k))
+           ((s2 !strbuf) (strbuf-push-slice! s1 raw off (fx+ off k))))
+      (gif-lzw-subblocks-loop raw (fx+ off k) n s2))))
+
+;; Encodes indices into min-bits-prefixed GIF LZW sub-blocks (supports >255-byte multi-subblock streams).
+(def- gif-lzw-subblocks ((indices u8-vec) (min-bits i64)) -> str
+  (let ((raw (lzw/lzw-encode indices min-bits)))
+    (cat (bytes-byte min-bits) (gif-lzw-subblocks-loop raw 0 (len raw) (strbuf-new (fx+ (len raw) 16))))))
+
+;; Fills a 99x19 pattern exercising >=32-px transparent runs, >=32-px opaque runs, mixed 16-px masks, and unaligned tail.
+(def- fill-gif-simd-idx ((w i64) (h i64) (mode i64) (i i64) (n i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i n) v
+    (let* ((x (fxmod i w)) (y (fx/ i w))
+           (c (cond
+                ((fx= mode 0) (fx+ 1 (fxmod (fx+ x y) 3)))
+                ((fx= mode 1) (cond ((fx< x 35) 0) ((fx< x 70) (fx+ 1 (fxmod (fx+ x y) 3))) ((fx= (fxand (fx+ x y) 3) 0) 0) (t 2)))
+                ((fx= mode 3) (fxand (fx+ (fx* x 13) (fx+ (fx* y 29) (fxshr (fx* x y) 3))) 3))
+                (t (fx+ 1 (fxmod (fx+ x (fxshl y 1)) 3))))))
+      (fill-gif-simd-idx w h mode (fx+ i 1) n (u8-vec-set v i c)))))
+
+;; Verifies every pixel of decoded RGBA frame fb matches expected color table indices against previous frame prev-fb.
+(def- check-gif-simd-frame ((fb u8-vec) (prev-fb u8-vec) (idx u8-vec) (trans i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((c (u8-vec-ref idx i)) (o (fxshl i 2))
+           (got (u8-vec-u32-at fb o))
+           (exp (cond ((and (fx>= trans 0) (fx= c trans)) (u8-vec-u32-at prev-fb o))
+                      ((fx= c 0) 4278190080) ((fx= c 1) 4278190335) ((fx= c 2) 4278255360) (t 4294901760))))
+      (if (fx= got exp) (check-gif-simd-frame fb prev-fb idx trans (fx+ i 1) n) nil))))
+
+;; Tests Gap #4A: lzw-decode-u8 vs lzw-decode-bytes parity (>510-byte multi-subblock stream) and SIMD paint-trans / opaque-promotion / disposal.
+(def- gif-simd-trans-and-lzw-u8 () -> bool
+  (let* ((w 99) (h 19) (n (fx* w h))
+         (gct (ok (crypto/hex-decode "000000ff000000ff000000ff")))
+         (hdr (cat "GIF89a" (u16 w) (u16 h) (bytes-byte 129) (bytes-byte 0) (bytes-byte 0) gct))
+         (gce (lambda ((disp i64) (trans i64)) -> str
+                (cat "!" (bytes-byte 249) (bytes-byte 4)
+                     (bytes-byte (fxor (fxshl disp 2) (if (fx>= trans 0) 1 0)))
+                     (u16 4) (bytes-byte (if (fx>= trans 0) trans 0)) (bytes-byte 0))))
+         (i0 (fill-gif-simd-idx w h 0 0 n (u8-vec-make n 0)))
+         (i1 (fill-gif-simd-idx w h 1 0 n (u8-vec-make n 0)))
+         (i2 (fill-gif-simd-idx w h 2 0 n (u8-vec-make n 0)))
+         ;; High-entropy 100x60 pattern yields >1200 LZW bytes (>=5 sub-blocks) exercising multi-subblock refill.
+         (n3 6000)
+         (i3 (fill-gif-simd-idx 100 60 3 0 n3 (u8-vec-make n3 0)))
+         (b0 (gif-lzw-subblocks i0 2)) (b1 (gif-lzw-subblocks i1 2))
+         (b2 (gif-lzw-subblocks i2 2)) (b3 (gif-lzw-subblocks i3 2))
+         ;; Direct lzw-decode-u8 vs lzw-decode-bytes parity on >=5-subblock (>510 B) stream.
+         (du8 (lzw/lzw-decode-u8 b3 1 (len b3) n3 2))
+         (dstr (lzw/lzw-decode-bytes b3 1 (len b3) n3 2))
+         (lzw-ok (and (fx> (len b3) 510)
+                      (match du8
+                        ((res/Err _) nil)
+                        ((res/Ok v1)
+                         (match dstr
+                           ((res/Err _) nil)
+                           ((res/Ok s2)
+                            (and (fx>= (u8-vec-len v1) n3)
+                                 (equal (bytes-from-tvec v1 0 n3) s2)
+                                 (equal (bytes-from-tvec v1 0 n3) (bytes-from-tvec i3 0 n3)))))))))
+         (f0 (cat (funcall gce 1 -1) "," (u16 0) (u16 0) (u16 w) (u16 h) (bytes-byte 0) b0))
+         (f1 (cat (funcall gce 3 0) "," (u16 0) (u16 0) (u16 w) (u16 h) (bytes-byte 0) b1))
+         ;; Frame 2: trans=0 set, but i2 has ZERO 0-bytes -> triggers u8-vec-find opaque promotion + disposal=2 (background).
+         (f2 (cat (funcall gce 2 0) "," (u16 0) (u16 0) (u16 w) (u16 h) (bytes-byte 0) b2))
+         ;; Frame 3: transparent over cleared background (disposal=2 from f2 -> background=000000ff at trans=0 pixels).
+         (f3 (cat (funcall gce 1 0) "," (u16 0) (u16 0) (u16 w) (u16 h) (bytes-byte 0) b1))
+         (raw (cat hdr f0 f1 f2 f3 ";"))
+         (bg-row (u8-vec-make (fxshl n 2) 0)))
+    (match (gif/gif-decode-frames raw)
+      ((res/Err _) nil)
+      ((res/Ok anim)
+       (let ((fs (gif/gifanimation-frames anim)))
+         (and lzw-ok (fx= (len fs) 4)
+              (let ((fb0 (img/image-bytes (gif/gifframe-image (at fs 0))))
+                    (fb1 (img/image-bytes (gif/gifframe-image (at fs 1))))
+                    (fb2 (img/image-bytes (gif/gifframe-image (at fs 2))))
+                    (fb3 (img/image-bytes (gif/gifframe-image (at fs 3)))))
+                (and (check-gif-simd-frame fb0 bg-row i0 -1 0 n)
+                     (check-gif-simd-frame fb1 fb0 i1 0 0 n)
+                     (check-gif-simd-frame fb2 fb0 i2 0 0 n)
+                     ;; Frame 3 transparent pixels see cleared bg (0x00000000 in GIF89a disposal-2 transparent mode).
+                     (fx= (u8-vec-u32-at fb3 0) 0)
+                     (fx= (u8-vec-u32-at fb3 (fxshl 34 2)) 0)
+                     (not (fx= (u8-vec-u32-at fb3 (fxshl 35 2)) 0))))))))))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -2875,6 +2964,7 @@
         ((not (gif-fold-entropy-budget)) "FAIL: GIF real-LZW entropy fold budget")
         ((not (gif-delta)) "FAIL: GIF animation delta")
         ((not (gif-transparent)) "FAIL: GIF transparency")
+        ((not (gif-simd-trans-and-lzw-u8)) "FAIL: GIF SIMD paint-trans and lzw-decode-u8")
         ((not (gif-many-frames-stack-safe)) "FAIL: GIF 4000-frame stack safety")
         ((not (gif-lzw-cap-and-quant-o1-stack)) "FAIL: GIF LZW pixel cap and 256-color quant stack safety")
         ((not (gif-lzw-out-of-range-indices)) "FAIL: GIF LZW out-of-range index validation")

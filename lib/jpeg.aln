@@ -1230,7 +1230,7 @@
                              ((res/Err e) (jerr e))
                              ((res/Ok pr) (marker-loop data n end 0 (car pr) lim flags (cdr pr) c0 c1 c2 c3))))))))))))))
 
-  ;; Determines JPEG color transform symbol ('gray, 'ycbcr, 'rgb, 'cmyk, 'ycck) matching libjpeg jdcolor.c rules.
+  ;; Determines JPEG color transform symbol ('gray, 'ycbcr, 'rgb, 'cmyk, 'cmyk-adobe, 'ycck) matching libjpeg jdcolor.c rules.
   (def- resolve-colorspace-fields ((nf i64) (ids i64-vec) (saw-jfif bool) (saw-adobe bool)
                                    (adobe-transform i64)) -> sym
     (cond
@@ -1241,7 +1241,8 @@
          (saw-adobe (if (fx= adobe-transform 0) 'rgb 'ycbcr))
          ((and (fx= (i64-vec-ref ids 0) 82) (fx= (i64-vec-ref ids 1) 71) (fx= (i64-vec-ref ids 2) 66)) 'rgb)
          (t 'ycbcr)))
-      (t (if (and saw-adobe (not (fx= adobe-transform 0))) 'ycck 'cmyk))))
+      (saw-adobe (if (fx= adobe-transform 0) 'cmyk-adobe 'ycck))
+      (t 'cmyk)))
 
   ;; Determines JPEG color transform symbol from a public JpegHeader.
   (def resolve-colorspace ((hdr JpegHeader)) -> sym
@@ -1314,7 +1315,7 @@
            (fx= (i64-vec-ref hs 0) 2) (fx= (i64-vec-ref vs 0) 2) (chroma-1x1? hs vs)
            (fx>= bw0 1) (fx<= bw0 4096) (fx>= bh0 1) (fx<= bh0 4096)
            (fx>= bw1 1) (fx<= bw1 4096) (fx>= bh1 1) (fx<= bh1 4096) (fx<= (fx* bw0 bh0) 2097151)
-           (or (fx> eff-s 1) (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1))))))
+           (or (fx> eff-s 1) (and (fx>= w 5) (fx>= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))))))
 
   ;; Admits supported SOF2 layouts; scale-8 scalar chroma makes discarded-AC semantics hardware-independent.
   (def- prog-r5-eligible? ((st JpegSt) (eff-s i64)) -> bool
@@ -1692,13 +1693,15 @@
   ;; Region SOF admission, SOF layout probe, and progressive SOF2 region parse
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff component layout is in the 3-layout scaled-IDCT allowlist: gray, 4:4:4, or 4:2:0.
+  ;; True iff component layout is in the 6-layout scaled-IDCT allowlist: gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, or 4:1:1.
   (def- fast-scaled-layout-3? ((nf i64) (hs i64-vec) (vs i64-vec)) -> bool
     (cond
       ((fx= nf 1) t)
       ((fx= nf 3)
        (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)))
-         (and (fx= h0 v0) (or (fx= h0 1) (fx= h0 2)) (chroma-1x1? hs vs))))
+         (and (chroma-1x1? hs vs)
+              (or (and (fx= v0 1) (or (fx= h0 1) (fx= h0 2) (fx= h0 4)))
+                  (and (fx= v0 2) (or (fx= h0 1) (fx= h0 2)))))))
       (t nil)))
 
   ;; Sums total padded blocks across components 0..nf-1 while verifying per-component i32-vec word caps (<= 134,217,724).
