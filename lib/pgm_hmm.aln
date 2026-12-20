@@ -479,14 +479,42 @@
       (let ((nf (series-frames (car xs))))
         (max-frames (cdr xs) (if (fx> nf mx) nf mx)))))
 
-  ;; Runs one complete linear-domain E-step across xs-cur, then tail-calls into the M-step reusing alpha-buf/pf/pb/bt across rounds.
-  (def- (bw-estep-batch a) ((try0 PgmHmm) (old PgmHmm) (prev f64) (xs-all (list Series)) (xs-cur (list Series))
-                            (l a) (d i64) (i i64) (n i64) (pi f64-vec) (pf !f64-vec) (pb !f64-vec) (bt !f64-vec)
-                            (k i64) (b-base i64) (flag-idx i64) (need-m bool) (total f64) (err f64)
-                            (history !f64-vec) (alpha-buf !f64-vec) (ab !f64-vec) (rb !f64-vec)
-                            (stats !f64-vec)) -> (r/Result PgmHmmFit str)
+  ;; Computes one linear-domain M-step proposal from accumulated sufficient statistics without consuming stats.
+  (def- (bw-mstep-proposal a) ((try0 PgmHmm) (st1 &f64-vec) (d i64) (l a)) -> (r/Result PgmHmm str)
+    (let* ((pi (pgmhmm-initial try0)) (a0 (pgmhmm-transition try0)) (tab (pgmhmm-table try0))
+           (k (f64-vec-len pi)) (kk (fx* k k)) (kd (fx* k d)) (b-base (fx+ k kk))
+           (pi0 (extract-stats st1 0 pi nil 0 k (f64-vec-make k 0.0)))
+           (a-cnt (extract-stats st1 k a0 t 0 kk (f64-vec-make kk 0.0)))
+           (b-cnt (extract-b-trans st1 b-base k d 0 0 (f64-vec-make kd 0.0)))
+           (pi-new (normalize pi0 pi pi nil k 0 k (f64-vec-make k 0.0)))
+           (a-new (normalize a-cnt a0 pi nil k 0 kk (f64-vec-make kk 0.0)))
+           (b-new (normalize b-cnt tab pi nil d 0 kd (f64-vec-make kd 0.0))))
+      (pgm-hmm-discrete d pi-new a-new b-new l)))
+
+  ;; Self-tail-recursive linear-domain discrete Baum-Welch loop (O(1) stack under --wasm-no-tail-call),
+  ;; reusing pf/pb/bt/alpha-buf/stats across all sequences and EM rounds with automatic log-domain fallback.
+  ;; Pass xs-cur = nil and i = -1 on initial entry to initialize round-0 panels without duplicating setup code.
+  (def- (fit-discrete-fast a) ((try0 PgmHmm) (old PgmHmm) (prev f64) (xs-all (list Series)) (xs-cur (list Series))
+                               (l a) (d i64) (i i64) (n i64) (pi f64-vec) (pf !f64-vec) (pb !f64-vec) (bt !f64-vec)
+                               (k i64) (b-base i64) (flag-idx i64) (need-m bool) (total f64) (err f64)
+                               (history !f64-vec) (alpha-buf !f64-vec) (stats !f64-vec)) -> (r/Result PgmHmmFit str)
     (if (null xs-cur)
-      (fit-discrete-finish try0 old prev xs-all l d i n total history pf pb bt alpha-buf ab rb stats)
+      (if (and (fx>= i 0) (f64< total prev))
+        (plateau old prev i n history)
+        (let* ((next (fx+ i 1))
+               ((trace !f64-vec) (if (fx>= i 0) (f64-vec-set history i total) history)))
+          (if (fx= next n)
+            (r/Ok (make-PgmHmmFit try0 trace))
+            (match (if (fx< i 0) (r/Ok try0) (bw-mstep-proposal try0 stats d l))
+              ((r/Err why) (if (fx= i 0) (r/Err why) (plateau try0 total next n trace)))
+              ((r/Ok h)
+               (let* ((pi1 (pgmhmm-initial h)) (a1 (pgmhmm-transition h)) (tab1 (pgmhmm-table h))
+                      ((pf1 !f64-vec) (chain/chain-panel! a1 k 1 k 0 pf))
+                      ((pb1 !f64-vec) (chain/chain-panel! a1 1 k k 0 pb))
+                      ((bt1 !f64-vec) (transpose-rect tab1 k d 0 0 bt))
+                      ((st0 !f64-vec) (f64-vec-set (fill1 stats 0 flag-idx 0.0) flag-idx 1.0)))
+                 (fit-discrete-fast h try0 (if (fx< i 0) prev total) xs-all xs-all l d next n pi1 pf1 pb1 bt1
+                   k b-base flag-idx (fx< (fx+ next 1) n) 0.0 0.0 trace alpha-buf st0)))))))
       (let* ((s (car xs-cur)) (obs (series-ids s)) (nf (series-frames s)) (sym0 (i64-vec-ref obs 0)))
         (if (not (fixnump sym0))
           (fit-round try0 old prev xs-all 0.0 l i n history)
@@ -505,8 +533,8 @@
                       (if (or (fx= nf 1)
                               (bw-bwd-guard obs pb bt a2 (fx- nf 2) (fx- last-off k) k
                                 (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)))
-                        (bw-estep-batch try0 old prev xs-all (cdr xs-cur) l d i n pi pf pb bt
-                          k b-base flag-idx need-m v nerr history a2 ab rb stats)
+                        (fit-discrete-fast try0 old prev xs-all (cdr xs-cur) l d i n pi pf pb bt
+                          k b-base flag-idx need-m v nerr history a2 stats)
                         (fit-round try0 old prev xs-all 0.0 l i n history))
                       (let ((last-sym (i64-vec-ref obs (fx- nf 1))))
                         (if (not (fixnump last-sym))
@@ -515,48 +543,12 @@
                                  ((st2 !f64-vec)
                                   (if (fx= nf 1) st1
                                     (bw-bwd-loop obs pb bt a2 (fx- nf 2) (fx- last-off k) k b-base flag-idx 0
-                                      (f64-vec-make k 1.0) (f64-vec-make k 0.0) ab rb st1))))
+                                      (f64-vec-make k 1.0) (f64-vec-make k 0.0)
+                                      (f64-vec-make (fx* 8 k) 0.0) (f64-vec-make (fx* 8 k) 0.0) st1))))
                             (if (f64= (f64-vec-ref st2 flag-idx) 0.0)
                               (fit-round try0 old prev xs-all 0.0 l i n history)
-                              (bw-estep-batch try0 old prev xs-all (cdr xs-cur) l d i n pi pf pb bt
-                                k b-base flag-idx need-m v nerr history a2
-                                (f64-vec-make (fx* 8 k) 0.0) (f64-vec-make (fx* 8 k) 0.0) st2)))))))))))))))
-
-  ;; Completes one linear-domain M-step and advances to the next EM round reusing alpha-buf/pf/pb/bt/stats.
-  (def- (fit-discrete-finish a) ((try0 PgmHmm) (old PgmHmm) (prev f64) (xs (list Series)) (l a)
-                                 (d i64) (i i64) (n i64) (ll f64) (history !f64-vec) (pf !f64-vec) (pb !f64-vec)
-                                 (bt !f64-vec) (alpha-buf !f64-vec) (ab !f64-vec) (rb !f64-vec)
-                                 (st1 !f64-vec)) -> (r/Result PgmHmmFit str)
-    (if (f64< ll prev) (plateau old prev i n history)
-      (let* ((next (fx+ i 1)) ((trace !f64-vec) (f64-vec-set history i ll)))
-        (if (fx= next n) (r/Ok (make-PgmHmmFit try0 trace))
-          (let* ((pi (pgmhmm-initial try0)) (a0 (pgmhmm-transition try0)) (tab (pgmhmm-table try0))
-                 (k (f64-vec-len pi)) (kk (fx* k k)) (kd (fx* k d)) (b-base (fx+ k kk))
-                 (pi0 (extract-stats st1 0 pi nil 0 k (f64-vec-make k 0.0)))
-                 (a-cnt (extract-stats st1 k a0 t 0 kk (f64-vec-make kk 0.0)))
-                 (b-cnt (extract-b-trans st1 b-base k d 0 0 (f64-vec-make kd 0.0)))
-                 (pi-new (normalize pi0 pi pi nil k 0 k (f64-vec-make k 0.0)))
-                 (a-new (normalize a-cnt a0 pi nil k 0 kk (f64-vec-make kk 0.0)))
-                 (b-new (normalize b-cnt tab pi nil d 0 kd (f64-vec-make kd 0.0))))
-            (match (pgm-hmm-discrete d pi-new a-new b-new l)
-              ((r/Err why) (if (fx= i 0) (r/Err why) (plateau try0 ll next n trace)))
-              ((r/Ok h) (fit-discrete-fast h try0 ll xs l d next n trace pf pb bt alpha-buf ab rb st1))))))))
-
-  ;; Zero-alloc linear-domain discrete Baum-Welch round loop reusing alpha-buf across all EM rounds.
-  (def- (fit-discrete-fast a) ((try0 PgmHmm) (old PgmHmm) (prev f64) (xs (list Series)) (l a)
-                               (d i64) (i i64) (n i64) (history !f64-vec) (pf !f64-vec) (pb !f64-vec)
-                               (bt !f64-vec) (alpha-buf !f64-vec) (ab !f64-vec) (rb !f64-vec)
-                               (stats !f64-vec)) -> (r/Result PgmHmmFit str)
-    (let* ((pi (pgmhmm-initial try0)) (a0 (pgmhmm-transition try0)) (tab (pgmhmm-table try0))
-           (k (f64-vec-len pi)) (kk (fx* k k)) (kd (fx* k d))
-           (b-base (fx+ k kk)) (flag-idx (fx+ b-base kd))
-           (need-m (fx< (fx+ i 1) n))
-           ((pf1 !f64-vec) (chain/chain-panel! a0 k 1 k 0 pf))
-           ((pb1 !f64-vec) (chain/chain-panel! a0 1 k k 0 pb))
-           ((bt1 !f64-vec) (transpose-rect tab k d 0 0 bt))
-           ((st0 !f64-vec) (f64-vec-set (fill1 stats 0 flag-idx 0.0) flag-idx 1.0)))
-      (bw-estep-batch try0 old prev xs xs l d i n pi pf1 pb1 bt1 k b-base flag-idx need-m 0.0 0.0
-        history alpha-buf ab rb st0)))
+                              (fit-discrete-fast try0 old prev xs-all (cdr xs-cur) l d i n pi pf pb bt
+                                k b-base flag-idx need-m v nerr history a2 st2)))))))))))))))
 
   ;; Fills the remaining history with the last accepted likelihood on a stalled iteration.
   (def- plateau ((h PgmHmm) (v f64) (i i64) (n i64) (history !f64-vec)) -> (r/Result PgmHmmFit str)
@@ -625,11 +617,12 @@
                                  (and (fx>= (fx* tf kk) 512) (lim/fits? 8 k cap)
                                       (fx< (fx* (max-frames data 0) k) cap)
                                       (fx<= k rem) (fx<= kk (fx- rem k)) (fx<= kd (fx- (fx- rem k) kk)))))
-                        (fit-discrete-fast start start (p/log-zero) data l d 0 n (f64-vec-make n 0.0)
-                          (f64-vec-make (fx* k k) 0.0) (f64-vec-make (fx* k k) 0.0) (f64-vec-make (fx* k d) 0.0)
-                          (f64-vec-make (fx+ (fx* (max-frames data 0) k) 1) 0.0)
-                          (f64-vec-make (fx* 8 k) 0.0) (f64-vec-make (fx* 8 k) 0.0)
-                          (f64-vec-make (fx+ (fx+ k (fx+ (fx* k k) (fx* k d))) 2) 0.0))
+                        (let* ((kk (fx* k k)) (kd (fx* k d)) (b-base (fx+ k kk)) (flag-idx (fx+ b-base kd)))
+                          (fit-discrete-fast start start (p/log-zero) data nil l d -1 n (pgmhmm-initial start)
+                            (f64-vec-make kk 0.0) (f64-vec-make kk 0.0) (f64-vec-make kd 0.0)
+                            k b-base flag-idx nil 0.0 0.0 (f64-vec-make n 0.0)
+                            (f64-vec-make (fx+ (fx* (max-frames data 0) k) 1) 0.0)
+                            (f64-vec-make (fx+ flag-idx 2) 0.0)))
                         (fit-round start start (p/log-zero) data floor l 0 n (f64-vec-make n 0.0))))))))))))))
 
   ;; Fits independent packed categorical sequences with exact unsmoothed Baum-Welch updates.
