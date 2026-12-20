@@ -1,0 +1,139 @@
+;;; tests/ml_mobile/rt_a64_common.aln -- Shared freestanding AArch64 direct C API & minimal slab
+;;; bridge bindings for Pure-Alien E2E binaries (rt_runtime_a64.aln, rt_speech_a64.aln, rt_vision_a64.aln).
+
+(module rt_a64_common
+  (export
+    c-guarded c-find-tier c-tier-valid c-tier-self-check c-fpcr-get c-fpcr-set
+    c-scale-f32 c-open-pkg c-meta32
+    c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
+    c-logits-hash c-kv-hash hash-buf-hex
+    lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
+
+  ;; Guarded allocator from tests/ml_mobile/nolibc_start.c.
+  (extern-c x-guarded "hx_guarded" ((n u64)) -> c-ptr)
+
+  ;; Direct AMPK C API declarations (ext/ml_mobile/ampk.h, ampk_kernels.h, ampk_rt_internal.h).
+  (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+  (extern-c x-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
+  (extern-c x-xxh-update "ampk_xxh64_update" ((st c-ptr) (p c-ptr) (n u64)) -> void)
+  (extern-c x-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c x-decode "ampk_decode" ((m c-ptr) (cfg c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
+  (extern-c x-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
+  (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
+
+  ;; Minimal freestanding slab / ABI helpers in tests/ml_mobile/mlm_a64_bridge.c.
+  (extern-c x-tier-valid "a64_tier_valid" ((tr c-ptr) (want c-str)) -> i32)
+  (extern-c x-tier-self-check "a64_tier_self_check" () -> i32)
+  (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
+  (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
+  (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
+  (extern-c x-open-pkg "a64_open_pkg" ((path c-str) (tr c-ptr)) -> c-ptr)
+  (extern-c x-meta32 "a64_meta32" ((m c-ptr) (key u32)) -> u32)
+  (extern-c x-xxh-final "a64_xxh_final" ((st c-ptr) (out8 c-ptr)) -> void)
+  (extern-c x-kv-hash "a64_kv_hash" ((m c-ptr) (out8 c-ptr)) -> void)
+
+  ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
+  (def c-guarded ((n int)) -> int !ffi (x-guarded n))
+  ;; Resolve an AMPK CPU tier by name.
+  (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
+  ;; Verify tier vtable has exact name, non-NULL mandatory slots, and strict ISA distinctness.
+  (def c-tier-valid ((tr int) (want str)) -> bool !ffi (not (fx= (x-tier-valid tr want) 0)))
+  ;; Run partial-fallback negative self-checks on a64_tier_valid; returns true on pass.
+  (def c-tier-self-check () -> bool !ffi (not (fx= (x-tier-self-check) 0)))
+  ;; Read raw AArch64 FPCR bits (0 on non-AArch64).
+  (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
+  ;; Write raw AArch64 FPCR bits.
+  (def c-fpcr-set ((v i64)) -> void !ffi (x-fpcr-set v))
+  ;; Compute exact binary32 (float)v * f32(scale-bits) inside ampk_fenv_call, returning IEEE u32 bits.
+  (def c-scale-f32 ((v i64) (scale-bits i64)) -> i64 !ffi (x-scale-f32 v scale-bits))
+  ;; Open and validate an AMPK package into the freestanding static slab.
+  (def c-open-pkg ((path str) (tr int)) -> int !ffi (x-open-pkg path tr))
+  ;; Read a bounds-checked 32-bit META field at byte offset key.
+  (def c-meta32 ((m int) (key i64)) -> i64 !ffi (x-meta32 m key))
+  ;; Initialize an ampk_xxh64_state buffer (128 bytes).
+  (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))
+  ;; Feed n raw bytes at pointer p into ampk_xxh64_state st.
+  (def c-xxh-update ((st int) (p int) (n i64)) -> void !ffi (x-xxh-update st p n))
+  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8.
+  (def c-xxh-final ((st int) (out8 int)) -> void !ffi (x-xxh-final st out8))
+  ;; Run ampk_prefill over n int32 tokens at toks.
+  (def c-prefill ((m int) (toks int) (n i64)) -> i64 !ffi (x-prefill m toks n 0))
+  ;; Run ampk_decode with a 48-byte ampk_sampling struct buffer cfg and store next token at out-tok.
+  (def c-decode ((m int) (cfg int) (temp f64) (top-k i64) (top-p f64) (min-p f64)
+                 (rep-p f64) (seed-hi i64) (seed-lo i64) (out-tok int)) -> i64 !ffi
+    (ffi-write-f64 cfg 0 temp)
+    (ffi-write-i32 cfg 8 top-k)
+    (ffi-write-i32 cfg 12 0)
+    (ffi-write-f64 cfg 16 top-p)
+    (ffi-write-f64 cfg 24 min-p)
+    (ffi-write-f64 cfg 32 rep-p)
+    (ffi-write-i32 cfg 40 seed-lo)
+    (ffi-write-i32 cfg 44 seed-hi)
+    (x-decode m cfg out-tok 0))
+  ;; Run ampk_reset(m, keep-pos, NULL).
+  (def c-reset ((m int) (keep-pos i64)) -> i64 !ffi (x-reset m keep-pos 0))
+  ;; Run ampk_append(m, tok, NULL).
+  (def c-append ((m int) (tok i64)) -> i64 !ffi (x-append m tok 0))
+  ;; Hash current model logits into 8-byte buffer out8 using caller scratch (st128, v4); 0 on success.
+  (def c-logits-hash ((m int) (st128 int) (v4 int) (out8 int)) -> i64 !ffi
+    (ffi-write-i32 v4 0 0)
+    (let* ((lg (x-logits m v4))
+           (v (ffi-read-i32 v4 0)))
+      (if (or (= lg 0) (fx<= v 0))
+        -1
+        (progn
+          (x-xxh-init st128)
+          (x-xxh-update st128 lg (fx* v 4))
+          (x-xxh-final st128 out8)
+          0))))
+  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8.
+  (def c-kv-hash ((m int) (out8 int)) -> void !ffi (x-kv-hash m out8))
+
+  ;; Advance unsigned 32-bit LCG state (s * 1664525 + 1013904223) mod 2^32.
+  (def lcg32 ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+  ;; Return one lowercase hexadecimal character for nibble d in 0..15.
+  (def- hex-nib ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Format an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+  (def- hex8-loop ((v i64) (sh i64) (acc str)) -> str
+    (if (fx< sh 0)
+      acc
+      (hex8-loop v (fx- sh 4) (cat acc (hex-nib (fxand (fxshr v sh) 15))))))
+
+  ;; Format an unsigned 32-bit integer as 8 lowercase hex digits.
+  (def hex8 ((v i64)) -> str
+    (hex8-loop v 28 ""))
+
+  ;; Format an 8-byte little-endian uint64 buffer at buf as 16 lowercase hex digits.
+  (def hex64-buf ((buf int)) -> str !ffi
+    (cat (hex8 (ffi-read-u32 buf 4)) (hex8 (ffi-read-u32 buf 0))))
+
+  ;; Hash n raw bytes at buf into 16 lowercase XXH64 hex digits using scratch (st128, out8).
+  (def hash-buf-hex ((st128 int) (out8 int) (buf int) (n i64)) -> str !ffi
+    (x-xxh-init st128)
+    (x-xxh-update st128 buf n)
+    (x-xxh-final st128 out8)
+    (hex64-buf out8))
+
+  ;; Return true iff two 8-byte little-endian uint64 buffers are identical.
+  (def eq-u64-buf ((a int) (b int)) -> bool !ffi
+    (and (fx= (ffi-read-u32 a 0) (ffi-read-u32 b 0))
+         (fx= (ffi-read-u32 a 4) (ffi-read-u32 b 4))))
+
+  ;; Return true iff n consecutive uint32 words at a and b are bit-for-bit equal.
+  (def eq-u32-span ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4)))) nil)
+      (t (eq-u32-span a b (fx+ i 1) n))))
+
+  ;; Return the idx-th string of list xs, or "" if out of bounds.
+  (def nth-str ((xs (list str)) (idx i64)) -> str
+    (cond
+      ((null xs) "")
+      ((fx= idx 0) (car xs))
+      (t (nth-str (cdr xs) (fx- idx 1))))))

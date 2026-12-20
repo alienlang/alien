@@ -43,6 +43,8 @@
   (list (cons "harness" (list "tests/ml_mobile/vision_harness.c"))
         (cons "rt-vis" (list "tests/ml_mobile/rt_vision_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "a64-bridge" (list "tests/ml_mobile/mlm_a64_bridge.c"))
+        (cons "a64-aln" (list "tests/ml_mobile/rt_vision_a64.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
@@ -101,7 +103,7 @@
     (cons (reverse acc) st0)
     (let ((g (gen-f32s c sc st0 nil))) (gen-mat (fx- r 1) c sc (cdr g) (cons (car g) acc)))))
 
-;; vision_harness.c's det_rgb: pixel bytes are the top byte of s = s * 1664525 + 1013904223; padding 0xEE.
+;; Deterministic RGB8 generator matching rt_vision_e2e.aln / rt_vision_a64.aln: top byte of LCG, padding 0xEE.
 (def- det-rgb ((w i64) (h i64) (stride i64) (seed i64)) -> str
   (bytes-concat (rgb-rows w 0 h stride seed nil)))
 
@@ -852,7 +854,7 @@
 
 ;; ---- Fixtures and the Alien reference embeddings ----
 
-;; The E2E image set (vision_harness.c k_imgs): (w h pad seed), width 0 meaning image_size.
+;; The E2E image set matching rt_vision_e2e.aln / rt_vision_a64.aln: (w h pad seed), width 0 meaning image_size.
 (def- img-set () -> (list (list i64)) (list (list 97 61 5 1) (list 0 0 0 2) (list 5 3 0 3) (list 400 7 2 4)))
 
 ;; Reference embeddings of the image set for a package: (rc . embeddings).
@@ -1367,15 +1369,21 @@
                 (c0 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
                 (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
                 (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
+                (alno (cat dir "/a64_vis_aln.o"))
+                (c2b (if (fx= (at c2 0) 0)
+                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                          "--caps" "ffi,io" "--target" "aarch64-linux"
+                                          "--file" (input-of "a64-aln") "--out-obj" alno) "")
+                       c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
-                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c" (input-of "harness") (input-of "nolibc")))
-                (c3 (if (fx= (at c2 0) 0)
-                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-DAMPK_VISION_A64_FREESTANDING" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"
-                                                                                      "-Itests/ml_mobile" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                    (append srcs (list dp i8 fenv "-o" bin))))) "")
-                      c2)))
+                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
+                (c3 (if (fx= (at c2b 0) 0)
+                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"
+                                                                                      "-DAMPK_NOLIBC_ALIEN_MAIN" "-Itests/ml_mobile" "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                    (append srcs (list alno dp i8 fenv "-o" bin))))) "")
+                      c2b)))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] vision AArch64 build: " (at c3 2))) 1)
              (let ((f (fx+ (a64-tiers qemu bin (fx dir "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
