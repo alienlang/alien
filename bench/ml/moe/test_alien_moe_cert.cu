@@ -209,7 +209,63 @@ static void test_m40_and_router_adversarial() {
     CHECK_CUDA(cudaMemcpy(dx, h_x.data(), 256, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(dl, h_log, 8, cudaMemcpyHostToDevice));
 
-    /* B = 0 exact contract: zeroed counts, offsets, aux_loss, NULL 0-byte spans allowed. */
+    /* B = 0 exact contract: malformed (NULL, >0) spans must fail closed BEFORE any cudaMemsetAsync!
+     * Test both 1-byte boundary with all-NULL siblings AND cross-wired variants with (non-NULL, 0) siblings. */
+    CHECK_CUDA(cudaMemset(dc, 0x5a, 16));
+    CHECK_CUDA(cudaMemset(doff, 0x5a, 16));
+    CHECK_CUDA(cudaMemset(daux, 0x5a, 16));
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 1, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null x 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 1, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null logits 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 1, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_idx 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 1, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_w 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 1, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_slot_map 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 1, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_w_perm 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 1, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_x_perm 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 1, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, nullptr, 1, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null logits 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        nullptr, 1, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_idx 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, nullptr, 1, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_w 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, nullptr, 1, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_slot_map 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, nullptr, 1, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_w_perm 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, nullptr, 1, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_x_perm 1B non-null siblings");
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    int32_t hc_pre = 0, hoff_pre = 0, haux_pre = 0;
+    CHECK_CUDA(cudaMemcpy(&hc_pre, dc, 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&hoff_pre, doff, 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&haux_pre, daux, 4, cudaMemcpyDeviceToHost));
+    CHECK_EQ(hc_pre, 0x5a5a5a5a, "m40 B=0 rejected calls did not mutate out_counts");
+    CHECK_EQ(hoff_pre, 0x5a5a5a5a, "m40 B=0 rejected calls did not mutate out_offsets");
+    CHECK_EQ(haux_pre, 0x5a5a5a5a, "m40 B=0 rejected calls did not mutate out_aux_loss");
+
+    /* B = 0 exact contract: zeroed counts, offsets, aux_loss, NULL 0-byte and non-NULL spans allowed. */
     CHECK_CUDA(cudaMemset(dc, 0x7f, 16));
     CHECK_CUDA(cudaMemset(doff, 0x7f, 16));
     CHECK_CUDA(cudaMemset(daux, 0x7f, 16));
@@ -223,6 +279,12 @@ static void test_m40_and_router_adversarial() {
     CHECK_CUDA(cudaMemcpy(&haux, daux, 4, cudaMemcpyDeviceToHost));
     CHECK_EQ(hc[0], 0, "B=0 c0"); CHECK_EQ(hc[1], 0, "B=0 c1");
     CHECK_EQ(hoff[2], 0, "B=0 off2"); CHECK_TRUE(haux == 0.0f, "B=0 aux_loss == 0");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_OK, "m40 B=0 valid non-null 0B spans");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 16, dl, 16, 0, 0, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 16, daux, 16, st),
+        AMOE_OK, "m40 B=0 valid non-null 16B spans");
 
     /* B = 1, logits = [0, ln(3)] -> p = [0.25, 0.75], f = [0, 1] -> aux = 1 * 2 * (1 * 0.75) = 1.5! */
     CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
@@ -666,9 +728,30 @@ static void test_fault_graph_and_api_guards() {
     CHECK_CUDA(cudaMemcpy(dw, h_w, 32, cudaMemcpyHostToDevice));
 
     cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    /* Out-of-range num_tokens guards. */
+    /* Out-of-range num_tokens and B == 0 malformed (NULL, >0) span guards
+     * (1-byte boundary with all-NULL siblings AND cross-wired (non-NULL, 0) siblings). */
     CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, -1, st), AMOE_ERR_INVALID_ARG, "B=-1");
     CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, 65, st), AMOE_ERR_INVALID_ARG, "B>max");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 1, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null x 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 1, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null logits 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null y 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 1, dw, 0, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, dx, 0, nullptr, 1, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null logits 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, dx, 0, dw, 0, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null y 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 1, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null x 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 1, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null idx 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 1, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null w 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null y 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 1, didx, 0, dw, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, nullptr, 1, dw, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null idx 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, didx, 0, nullptr, 1, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null w 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, didx, 0, dw, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null y 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid fwd null 0B");
+    CHECK_EQ(alien_moe_forward(engA, dx, 0, dw, 0, 0, dy, 0, 0, st), AMOE_OK, "B=0 valid fwd non-null 0B");
+    CHECK_EQ(alien_moe_forward(engA, dx, 16, dw, 16, 0, dy, 16, 0, st), AMOE_OK, "B=0 valid fwd non-null 16B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid routed null 0B");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, didx, 0, dw, 0, dy, 0, 0, st), AMOE_OK, "B=0 valid routed non-null 0B");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 16, didx, 16, dw, 16, dy, 16, 0, st), AMOE_OK, "B=0 valid routed non-null 16B");
     /* Malformed W4 dims. */
     size_t tw, ts;
     CHECK_EQ(alien_moe_w4t_bytes(8, 256, 130, &tw, &ts), AMOE_ERR_INVALID_ARG, "W4 K=130");
