@@ -5,17 +5,10 @@
 ;;; Compiled natively with --strict-types --caps ffi,io,fs-ro,actors and linked against ext/ml_mobile/*.o
 ;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/run_sanitizers_test.aln.
 
-(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
-(extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
-(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
-(extern-c c-close-fd "close" ((fd i32)) -> i32)
+(import rt_ffi_common :as fc)
+
 (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
-(extern-c c-fdopen "fdopen" ((fd i32) (mode c-str)) -> c-ptr)
-(extern-c c-fread "fread" ((buf c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
 (extern-c c-fgets "fgets" ((s c-ptr) (n i32) (fp c-ptr)) -> c-ptr)
-(extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
 (extern-c c-pthread-self "pthread_self" () -> u64)
 (extern-c c-pthread-join "pthread_join" ((tid u64) (ret c-ptr)) -> i32)
 
@@ -24,7 +17,6 @@
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
-(extern-c c-close "ampk_close" ((m c-ptr)) -> void)
 (extern-c c-token-bytes "ampk_token_bytes" ((m c-ptr) (tok i32) (out-p c-ptr) (out-len c-ptr)) -> i32)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
@@ -54,29 +46,6 @@
 
 ;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/ampk_rt_internal.h, checked by test_runtime.aln).
 (def- ampk-stack-touch-bytes () -> i64 16384)
-
-;; Allocate an exact-size zeroed libc heap buffer for ASan/Valgrind boundary tracking.
-(def- xalloc ((n i64)) -> int (!ffi)
-  (c-calloc 1 n))
-
-;; Free a non-null libc heap buffer allocated by xalloc.
-(def- xfree ((p int)) -> i64 (!ffi)
-  (if (= p 0) 0 (progn (c-free p) 0)))
-
-;; Allocate an exact-size NUL-terminated libc C string copy of s (preserves ASan/Valgrind 1-byte redzones).
-(def- xalloc-cstr ((s str)) -> int (!ffi)
-  (let* ((n (len s))
-         (p (xalloc (fx+ n 1))))
-    (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
-    p))
-
-;; True when running on Linux with readable /proc/self/status.
-(def- linux-proc-p () -> bool (!ffi)
-  (fx= (c-access "/proc/self/status" 4) 0))
-
-;; Host O_RDONLY | O_NONBLOCK flag (0x800 on Linux, 0x0004 on Darwin) to prevent FIFO open hangs.
-(def- o-rdonly-nonblock () -> i64 (!ffi)
-  (if (linux-proc-p) 2048 4))
 
 ;; Single lowercase hex digit for 0..15.
 (def- hx ((n i64)) -> str
@@ -111,75 +80,6 @@
       (let ((r (parse-uint-loop s 0 n 0)))
         (if (and (car r) (fx>= (cdr r) lo) (fx<= (cdr r) hi)) r (cons nil 0))))))
 
-;; Read ampk_err message string safely (or "" when NULL).
-(def- err-msg ((err int)) -> str (!ffi)
-  (let ((mp (ffi-read-ptr err 8)))
-    (if (= mp 0) "" (let ((s (ffi-read-cstr mp 512))) (if (null s) "" s)))))
-
-;; Read entire regular readable file into exact-size calloc buffer; guards EACCES, non-regular files, and FIFO races.
-(def- slurp-file ((path str)) -> (pair int i64) (!fs-ro !ffi)
-  (if (not (fx= (c-access path 4) 0))
-    (cons 0 -1)
-    (let ((st (sys-stat path)))
-      (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)) (fx< (nth 0 st) 0))
-        (cons 0 -1)
-        (let* ((sz (nth 0 st))
-               (fd (c-open path (o-rdonly-nonblock))))
-          (if (fx< fd 0)
-            (cons 0 -1)
-            (let ((fp (c-fdopen fd "rb")))
-              (cond
-                ((= fp 0) (progn (c-close-fd fd) (cons 0 -1)))
-                ((fx= sz 0) (let ((p (xalloc 1))) (c-fclose fp) (if (= p 0) (cons 0 -1) (cons p 0))))
-                (t (let ((p (xalloc sz)))
-                     (if (= p 0)
-                       (progn (c-fclose fp) (cons 0 -1))
-                       (let ((got (c-fread p 1 sz fp)))
-                         (c-fclose fp)
-                         (if (= got sz) (cons p sz) (progn (xfree p) (cons 0 -1)))))))))))))))
-
-;; Forward-only ampk_reader.read_seq callback (caps chunks at 997 B to stress partial stream reads).
-;; seq_ctx layout (32 B): 0=buf, 8=len, 16=pos, 24=declared_len.
-(def- cb-seq-read ((ctx int) (dst int) (n int) (out-n int)) -> i64 (!ffi)
-  (let ((buf (ffi-read-ptr ctx 0))
-        (slen (ffi-read-u64 ctx 8))
-        (pos (ffi-read-u64 ctx 16)))
-    (if (>= pos slen)
-      (progn (ffi-write-u64 out-n 0 0) 0)
-      (let* ((avail (- slen pos))
-             (t0 (if (< avail n) avail n))
-             (take (if (> t0 997) 997 t0)))
-        (if (> take 0) (c-memcpy dst (ffi-ptr-add buf pos) take) 0)
-        (ffi-write-u64 ctx 16 (+ pos take))
-        (ffi-write-u64 out-n 0 take)
-        0))))
-
-;; ampk_reader.size callback reading declared_len at seq_ctx+24.
-(def- cb-seq-size ((ctx int) (out-sz int)) -> i64 (!ffi)
-  (ffi-write-u64 out-sz 0 (ffi-read-u64 ctx 24))
-  0)
-
-;; Populate 32-byte seq_ctx and 32-byte forward-only ampk_reader pointing to raw[0..fsz).
-(def- init-seq-reader ((sc int) (rd int) (raw int) (fsz i64)) -> i64 (!ffi)
-  (ffi-write-ptr sc 0 raw)
-  (ffi-write-u64 sc 8 fsz)
-  (ffi-write-u64 sc 16 0)
-  (ffi-write-u64 sc 24 fsz)
-  (ffi-write-ptr rd 0 (ffi-null-ptr))
-  (ffi-write-ptr rd 8 (ffi-callback cb-seq-read ((ctx c-ptr) (dst c-ptr) (n u64) (out-n c-ptr)) -> i32))
-  (ffi-write-ptr rd 16 (ffi-callback cb-seq-size ((ctx c-ptr) (out-sz c-ptr)) -> i32))
-  (ffi-write-ptr rd 24 sc)
-  0)
-
-;; Populate 64-byte ampk_open_opts for hosted test runs.
-(def- write-open-opts ((opts int) (wmode i64) (threads i64) (ceil int) (no-avail i64)) -> i64 (!ffi)
-  (ffi-memset opts 0 64)
-  (ffi-write-i32 opts 0 wmode)
-  (ffi-write-i32 opts 8 threads)
-  (ffi-write-u64 opts 16 ceil)
-  (ffi-write-i32 opts 32 no-avail)
-  0)
-
 ;; Populate 48-byte ampk_sampling with deterministic E2E decode settings {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0}.
 (def- write-e2e-sampling ((sp int)) -> i64 (!ffi)
   (ffi-write-f64 sp 0 0.7)
@@ -203,11 +103,11 @@
   (cond
     ((equal via "path") (c-open-path pkg opts out-m err))
     ((equal via "fd")
-     (let ((fd (c-open pkg (o-rdonly-nonblock))))
+     (let ((fd (fc/fd-open pkg (fc/o-rdonly-nonblock))))
        (if (fx< fd 0)
          2
          (let ((rc (c-open-fd fd opts out-m err)))
-           (c-close-fd fd)
+           (fc/fd-close fd)
            rc))))
     (t (progn (ffi-write-u64 sc 16 0) (c-open-reader rd opts out-m err)))))
 
@@ -256,9 +156,9 @@
 ;; Verify token_bytes(65) == "A", prefill(68), decode(3), reset(0)+68*append, reset(60)+prefill(8), post-reset decode(3).
 (def- check-e2e-model ((m int) (want-vocab i64) (via str) (threads i64) (wmode i64) (toks int) (sp int)
                        (dec-out int) (tmp int) (err int)) -> i64 (!io !ffi)
-  (let* ((tb-p (xalloc 8))
-         (tb-n (xalloc 8))
-         (v-p (xalloc 4))
+  (let* ((tb-p (fc/xalloc 8))
+         (tb-n (fc/xalloc 8))
+         (v-p (fc/xalloc 4))
          (tb-ok (and (not (= tb-p 0)) (not (= tb-n 0)) (not (= v-p 0))
                      (fx= (c-token-bytes m 65 tb-p tb-n) 0)
                      (= (ffi-read-u64 tb-n 0) 1)
@@ -268,7 +168,7 @@
            (cond
              ((not tb-ok) (progn (print-err "[FAIL] ampk_token_bytes(65) failed") 1))
              ((not (fx= (c-prefill m toks 68 err) 0))
-              (progn (print-err (cat "[FAIL] prefill(68) failed: " (err-msg err))) 1))
+              (progn (print-err (cat "[FAIL] prefill(68) failed: " (fc/err-msg err))) 1))
              (t (let ((hp (logits-hash-checked m v-p want-vocab)))
                   (if (not (car hp))
                     (progn (print-err "[FAIL] ampk_logits failed or vocab mismatch") 1)
@@ -309,59 +209,60 @@
                                                                (str d0) "," (str d1) "," (str d2) " after="
                                                                (hex64 (cdr hd)) " stack=" (str st-u)))
                                                    0))))))))))))))))))))
-    (xfree v-p)
-    (xfree tb-n)
-    (xfree tb-p)
+    (fc/xfree v-p)
+    (fc/xfree tb-n)
+    (fc/xfree tb-p)
     res))
 
 ;; --e2e mode: verify forward-only XXH64 hash, AMPK_M_VOCAB parity, and prefill/append/reset/decode parity.
 (def- run-e2e ((pkg str) (threads i64) (wmode i64) (via str)) -> i64 (!io !fs-ro !ffi)
-  (let ((sf (slurp-file pkg)))
+  (let ((sf (fc/slurp-file pkg)))
     (if (= (car sf) 0)
       (progn (print-err (cat "[FAIL] cannot read " pkg)) 1)
       (let* ((raw (car sf))
              (fsz (cdr sf))
-             (sc (xalloc 32))
-             (rd (xalloc 32))
-             (opts (xalloc 64))
-             (out-m (xalloc 8))
-             (err (xalloc 16))
-             (toks (xalloc 272))
-             (sp (xalloc 48))
-             (dec-out (xalloc 12))
-             (tmp (xalloc 4))
+             (sc (fc/xalloc 32))
+             (rd (fc/xalloc 32))
+             (opts (fc/xalloc 64))
+             (out-m (fc/xalloc 8))
+             (err (fc/xalloc 16))
+             (toks (fc/xalloc 272))
+             (sp (fc/xalloc 48))
+             (dec-out (fc/xalloc 12))
+             (tmp (fc/xalloc 4))
              (ok-alloc (and (not (= sc 0)) (not (= rd 0)) (not (= opts 0)) (not (= out-m 0))
                             (not (= err 0)) (not (= toks 0)) (not (= sp 0)) (not (= dec-out 0)) (not (= tmp 0))))
              (rc
                (if (not ok-alloc)
                  (progn (print-err "[FAIL] e2e OOM") 1)
                  (progn
-                   (init-seq-reader sc rd raw fsz)
+                   (fc/init-seq-reader sc rd raw fsz)
                    (if (not (fx= (c-verify-hash rd err) 0))
-                     (progn (print-err (cat "[FAIL] ampk_verify_hash failed: " (err-msg err))) 1)
+                     (progn (print-err (cat "[FAIL] ampk_verify_hash failed: " (fc/err-msg err))) 1)
                      ;; AMPK_META_OFFSET(640) + AMPK_M_VOCAB(64) = 704 (validated >= 1152 by ampk_verify_hash).
                      (let ((want-vocab (if (fx>= fsz 708) (ffi-read-u32 raw 704) 0)))
-                       (write-open-opts opts wmode threads 268435456 1)
+                       (fc/write-open-opts opts wmode threads 268435456 1)
                        (let* ((orc (open-via-mode pkg via opts rd sc out-m err))
                               (m (ffi-read-ptr out-m 0)))
                          (if (or (not (fx= orc 0)) (= m 0))
-                           (progn (print-err (cat "[FAIL] open (" (cat via (cat ") failed: " (err-msg err))))) 1)
+                           (progn (fc/close-if-open out-m)
+                                  (print-err (cat "[FAIL] open (" (cat via (cat ") failed: " (fc/err-msg err))))) 1)
                            (progn
                              (fill-e2e-toks toks 0 68)
                              (write-e2e-sampling sp)
                              (let ((r (check-e2e-model m want-vocab via threads wmode toks sp dec-out tmp err)))
-                               (c-close m)
+                               (fc/close-model m)
                                r))))))))))
-        (xfree tmp)
-        (xfree dec-out)
-        (xfree sp)
-        (xfree toks)
-        (xfree err)
-        (xfree out-m)
-        (xfree opts)
-        (xfree rd)
-        (xfree sc)
-        (xfree raw)
+        (fc/xfree tmp)
+        (fc/xfree dec-out)
+        (fc/xfree sp)
+        (fc/xfree toks)
+        (fc/xfree err)
+        (fc/xfree out-m)
+        (fc/xfree opts)
+        (fc/xfree rd)
+        (fc/xfree sc)
+        (fc/xfree raw)
         rc))))
 
 ;; Check whether buf[0..n) starts with ASCII key bytes without allocating Alien strings.
@@ -426,7 +327,7 @@
     (if (= fp 0)
       -1
       (let ((tot (scan-status-lines sbuf fp -1 -1)))
-        (c-fclose fp)
+        (fc/fclose-fp fp)
         tot))))
 
 ;; Fill ch tokens starting at done into toks[0..ch) for --evidence prefill loop.
@@ -455,19 +356,19 @@
 
 ;; --evidence mode: verify worker kernel stack depth < AMPK_STACK_TOUCH_BYTES and Linux RssAnon+VmSwap delta vs B.
 (def- run-evidence ((pkg str)) -> i64 (!io !fs-ro !ffi)
-  (let* ((sbuf (xalloc 512))
-         (sc (xalloc 32))
-         (rd (xalloc 32))
-         (opts (xalloc 64))
-         (bi (xalloc 88))
-         (out-m (xalloc 8))
-         (err (xalloc 16))
-         (toks (xalloc 32))
+  (let* ((sbuf (fc/xalloc 512))
+         (sc (fc/xalloc 32))
+         (rd (fc/xalloc 32))
+         (opts (fc/xalloc 64))
+         (bi (fc/xalloc 88))
+         (out-m (fc/xalloc 8))
+         (err (fc/xalloc 16))
+         (toks (fc/xalloc 32))
          (ok-alloc (and (not (= sbuf 0)) (not (= sc 0)) (not (= rd 0)) (not (= opts 0))
                         (not (= bi 0)) (not (= out-m 0)) (not (= err 0)) (not (= toks 0))))
          (pre-anon (if ok-alloc (read-proc-anon-swap sbuf) -1))
          (has-proc (fx>= pre-anon 0))
-         (sf (if ok-alloc (slurp-file pkg) (cons 0 -1)))
+         (sf (if ok-alloc (fc/slurp-file pkg) (cons 0 -1)))
          (touch (ampk-stack-touch-bytes))
          (rc
            (cond
@@ -475,23 +376,24 @@
              ((= (car sf) 0) (progn (print-err (cat "[FAIL] cannot read " pkg)) 1))
              (t (let ((raw (car sf))
                       (fsz (cdr sf)))
-                  (init-seq-reader sc rd raw fsz)
-                  (write-open-opts opts 0 4 0 0)
+                  (fc/init-seq-reader sc rd raw fsz)
+                  (fc/write-open-opts opts 0 4 0 0)
                   (let ((brc (c-budget rd opts bi err)))
-                    (xfree raw)
+                    (fc/xfree raw)
                     (if (not (fx= brc 0))
-                      (progn (print-err (cat "[FAIL] ampk_budget failed: " (err-msg err))) 1)
+                      (progn (print-err (cat "[FAIL] ampk_budget failed: " (fc/err-msg err))) 1)
                       (let ((tot-b (ffi-read-u64 bi 0))
                             (ws-b (ffi-read-u64 bi 48))
                             (eff-ctx (ffi-read-u32 bi 64)))
-                        (write-open-opts opts 0 4 tot-b 1)
+                        (fc/write-open-opts opts 0 4 tot-b 1)
                         (let* ((orc (c-open-path pkg opts out-m err))
                                (m (ffi-read-ptr out-m 0)))
                           (if (or (not (fx= orc 0)) (= m 0))
-                            (progn (print-err (cat "[FAIL] evidence open failed: " (err-msg err))) 1)
+                            (progn (fc/close-if-open out-m)
+                                   (print-err (cat "[FAIL] evidence open failed: " (fc/err-msg err))) 1)
                             (let ((peak (ev-prefill-loop m toks err sbuf has-proc 0 eff-ctx (if has-proc pre-anon 0)))
                                   (stack-u (c-model-stack-bytes m)))
-                              (c-close m)
+                              (fc/close-model m)
                               (cond
                                 ((fx= peak -1) (progn (print-err "[FAIL] evidence prefill failed") 1))
                                 ((fx= peak -2) (progn (print-err "[FAIL] evidence /proc/self/status sample read failed") 1))
@@ -509,14 +411,14 @@
                                                  (cat " ceiling=B Linux RssAnon+VmSwap delta=" (cat (str delta)
                                                  (cat " B vs B=" (cat (str tot-b) " B")))))))))))))
                                      0))))))))))))))
-    (xfree toks)
-    (xfree err)
-    (xfree out-m)
-    (xfree bi)
-    (xfree opts)
-    (xfree rd)
-    (xfree sc)
-    (xfree sbuf)
+    (fc/xfree toks)
+    (fc/xfree err)
+    (fc/xfree out-m)
+    (fc/xfree bi)
+    (fc/xfree opts)
+    (fc/xfree rd)
+    (fc/xfree sc)
+    (fc/xfree sbuf)
     rc))
 
 ;; Concurrently race ampk_ffi_close on hr; returns 1 when close succeeded (rc=0) or 0 when stop ping arrived first.
@@ -547,20 +449,20 @@
 
 ;; Open via ampk_ffi_open using an exact-size NUL-terminated libc buffer for pkg.
 (def- ffi-open-str ((pkg str) (wmode i64) (max-ctx i64) (threads i64) (ceil i64) (no-avail i64)) -> i64 (!ffi)
-  (let ((p (xalloc-cstr pkg)))
+  (let ((p (fc/xalloc-cstr pkg)))
     (if (= p 0)
       -3
       (let ((h (c-ffi-open p wmode max-ctx threads ceil no-avail)))
-        (xfree p)
+        (fc/xfree p)
         h))))
 
 ;; Call ampk_ffi_prefill_hex with an exact-size NUL-terminated libc buffer so ASan/Valgrind guard short/bad hex strings.
 (def- ffi-prefill-hex-str ((h i64) (hex str) (cnt i64)) -> i64 (!ffi)
-  (let ((p (xalloc-cstr hex)))
+  (let ((p (fc/xalloc-cstr hex)))
     (if (= p 0)
       -3
       (let ((rc (c-ffi-prefill-hex h p cnt)))
-        (xfree p)
+        (fc/xfree p)
         rc))))
 
 ;; Execute 24 race rounds on a single persistent worker actor with bounded waits and confirmed handle close.
@@ -596,7 +498,7 @@
              (rc (run-ffi-race-loop pkg 0 w))
              (_stop (send w -1))
              (done-box (recv-timeout 30000)))
-        (if (and (not (null done-box)) (linux-proc-p) (not (= w-tid 0)))
+        (if (and (not (null done-box)) (fc/is-linux-p) (not (= w-tid 0)))
           (c-pthread-join w-tid 0)
           0)
         (cond
@@ -607,10 +509,10 @@
 
 ;; Verify sNaN in ampk_ffi_sample_bits(0, ...) does not mutate host MXCSR/FPCR.
 (def- check-ffi-snan-fenv () -> bool (!io !ffi)
-  (let* ((fc0 (xalloc 8))
-         (fs0 (xalloc 8))
-         (fc1 (xalloc 8))
-         (fs1 (xalloc 8))
+  (let* ((fc0 (fc/xalloc 8))
+         (fs0 (fc/xalloc 8))
+         (fc1 (fc/xalloc 8))
+         (fs1 (fc/xalloc 8))
          (ok
            (if (or (= fc0 0) (= fs0 0) (= fc1 0) (= fs1 0))
              nil
@@ -624,10 +526,10 @@
                         (not (= (ffi-read-u64 fs0 0) (ffi-read-u64 fs1 0))))
                     (progn (print-err "[FAIL] ffi sample_bits sNaN mutated FP env") nil))
                    (t t)))))))
-    (xfree fs1)
-    (xfree fc1)
-    (xfree fs0)
-    (xfree fc0)
+    (fc/xfree fs1)
+    (fc/xfree fc1)
+    (fc/xfree fs0)
+    (fc/xfree fc0)
     ok))
 
 ;; Verify FFI prefill atomicity, token lookup, sample==decode (rp=1.1f = 0x3f8ccccd), and ABA generation bump on pkg.

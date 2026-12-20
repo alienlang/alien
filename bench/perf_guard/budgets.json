@@ -491,7 +491,7 @@
     "size.ext_ml_c.loc": 48647,
     "size.ext_ml_cu.loc": 65059,
     "size.ext_ml_h.loc": 1165178,
-    "size.ext_ml_mobile.loc": 23205,
+    "size.ext_ml_mobile.loc": 23203,
     "size.ext_other.loc": 26875,
     "size.ext_touch.loc": 42352,
     "size.hello_darwin_a64.bytes": 105496,
@@ -621,7 +621,7 @@
     "size.rt_templates.bytes": 1420000,
     "size.src.loc": 530000,
     "size.tests.loc": 1618374,
-    "size.tests_non_aln.loc": 120363,
+    "size.tests_non_aln.loc": 116452,
     "size.tools.loc": 525456,
     "size.tools_non_aln.loc": 38002
   },
