@@ -1158,6 +1158,15 @@
                         (fx- rem (fx- (strbuf-len o2) len0)) (fx+ c 1) o2)))
                    (t (res/Err "csv: output exceeds max-bytes")))))))))))
 
+  ;; A BOM formed across cells must contain the delimiter at byte 0, 1 or 2. Quote just that
+  ;; first unquoted cell. An opening quote of 0xEF followed by BB BF is inherently ambiguous.
+  (def- protect-bom ((doc str) (d i64) (q str) (rem i64)) -> (res/Result str str)
+    (cond
+      ((fx= (byte q 0) 239) (res/Err "csv: opening quote conflicts with UTF-8 BOM"))
+      ((fx> (fx+ (len doc) 2) rem) (res/Err "csv: output exceeds max-bytes"))
+      (t (let ((at (cond ((fx= d 239) 0) ((fx= d 187) 1) (t 2))))
+           (res/Ok (cat q (sub doc 0 at) q (sub doc at (len doc))))))))
+
   ;; Validate dialect and row limit, then serialize directly into out (which may carry a caller prefix).
   (def- format-doc-into ((rows Rows) (hdr (? Row)) (opts CsvOpts) (out !strbuf)) -> (res/Result str str)
     (let* ((o opts) (sep (csvopts-delimiter o)) (q (csvopts-quote-byte o)))
@@ -1178,8 +1187,11 @@
                          (budget (csvopts-limit-cells o)))
                     (if (and (not qall) (not escf) (fx= d 44) (fx= qb 34))
                       (fmt-std-rows rows hdr (vec) start n pack (fxand (fxshr pack 21) 2097151) 0 budget -1 rem -1 out)
-                      (fmt-gen-rows rows hdr (vec) start n pack (fx* d 282578800148737) (fx* qb 282578800148737)
-                        0 budget -1 rem -1 out))))))))))
+                      (ok-let ((doc (fmt-gen-rows rows hdr (vec) start n pack (fx* d 282578800148737)
+                                      (fx* qb 282578800148737) 0 budget -1 rem -1 out)))
+                        (if (and (fx= room 67108864) (csvopts-strip-bom o) (initial-bom? doc))
+                          (protect-bom doc d q rem)
+                          (res/Ok doc))))))))))))
 
   ;; Validate dialect and row limit, then serialize directly in one SWAR-accelerated pass into a fresh strbuf.
   (def- format-doc ((rows Rows) (hdr (? Row)) (opts CsvOpts)) -> (res/Result str str)
