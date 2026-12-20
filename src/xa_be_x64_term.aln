@@ -1731,8 +1731,12 @@
                 (xa-be-x64-store-gpr dx rd (if zp st1 (xa-be-x64-wrap-reg-width rd "i8" t st1))))))
            (t nil))))
       ((equal op "l.store")
-       (let* ((op-val (nth 2 rem))
-              (vty (xa-air-v-op-type op-val (xa-air-fn-valtbl air-fn)))
+       (let* ((op-val0 (nth 2 rem))
+              (stm (if (fx> (vec-len ctx) 20) (at ctx 20) nil))
+              (ste (if (and (not (null stm)) (eq (xa-air-v-op-tag op-val0) 'var))
+                     (get stm (xa-air-v-op-arg1 op-val0)) nil))
+              (op-val (if (and (pairp ste) (eq (car ste) 'alias)) (cdr ste) op-val0))
+              (vty (xa-air-v-op-type op-val0 (xa-air-fn-valtbl air-fn)))
               (mty (str (cond (has-ty (xa-air-v-op-arg1 (car args))) ((not (null vty)) vty) (t "i64"))))
               (sop (cond
                      ((and (fx= k 3) (xa-be-x64-w64-p mty)) 45)
@@ -2283,9 +2287,10 @@
 
 ;; Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 (def xa-be-x64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
-  (xa-be-x64-partition-cold-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc))
+  (let* ((n (xa-air-v-nblks blks)) (cm (xa-be-x64-cold-ord-set blks n bjoin-m)))
+    (xa-be-x64-partition-cold-loop ord blks cm hot-acc cold-acc)))
 
-;; Linear split of `ord` against precomputed cold block-name set `cm`.
+;; Linear partition of `ord` against cold-block set `cm`.
 (def- xa-be-x64-partition-cold-loop (ord blks cm hot-acc cold-acc)
   (if (null ord)
     (xa-append-fast (reverse hot-acc) (reverse cold-acc))

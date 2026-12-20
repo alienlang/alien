@@ -574,6 +574,7 @@
                 ((equal op "l.store.wb") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
                 (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
              ((and (fx= c2 99) (equal op "l.ctz")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 32)))
+             ((and (fx= c2 116) (equal op "l.trunc")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1024)))
              ((and (fx= c2 109) (equal op "l.memset")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
              ((and (fx= c2 102) (equal op "l.fp.get")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 4)))
              (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl)))))

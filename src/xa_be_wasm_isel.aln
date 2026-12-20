@@ -1386,8 +1386,10 @@
               (cons (xa-be-wasm-set dn 127 fx (cons 113 (xa-obj-wasm-i32-const 1 (cons 167 (car r))))) (cdr r)))))
          ((and (eq (xa-air-v-op-tag src) 'imm-i) (numberp (xa-be-wasm-pconst-wrap (xa-air-v-op-arg1 src) dt)))
           (cons (xa-be-wasm-set dn 126 fx (xa-obj-wasm-i64-const (xa-be-wasm-pconst-wrap (xa-air-v-op-arg1 src) dt) acc)) mc))
-         (t (let ((r (xa-be-wasm-op src 126 nil fx mc acc)))
-              (cons (xa-be-wasm-set dn 126 fx (xa-be-wasm-wrap dt (car r))) (cdr r))))))
+         (t (let* ((r (xa-be-wasm-op src 126 nil fx mc acc))
+                   (stm (get fx "sttr-m"))
+                   (nw (and (not (null stm)) (has stm dn))))
+              (cons (xa-be-wasm-set dn 126 fx (if nw (car r) (xa-be-wasm-wrap dt (car r)))) (cdr r))))))
       ("l.bitcast"
        (let* ((svt (xa-be-wasm-vt sty)) (dvt (xa-be-wasm-vt dt)))
          (cond

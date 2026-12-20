@@ -31,8 +31,8 @@
        (if (equal dt "b1")
          (let ((r (xa-be-wasm-op src 126 nil fx mc acc)))
            (list (cons 113 (xa-obj-wasm-i32-const 1 (cons 167 (car r)))) (cdr r) 127))
-         (let ((r (xa-be-wasm-op src 126 nil fx mc acc)))
-           (list (xa-be-wasm-wrap dt (car r)) (cdr r) 126))))
+         (let* ((r (xa-be-wasm-op src 126 nil fx mc acc)) (stm (get fx "sttr-m")))
+           (list (if (and (not (null stm)) (has stm (xa-air-v-dst-name d))) (car r) (xa-be-wasm-wrap dt (car r))) (cdr r) 126))))
 ;; Fold immediate integer bitcasts directly to `f64.const` / `f32.const` in treed `l.bitcast`.
       ("l.bitcast"
        (let* ((svt (xa-be-wasm-vt sty)) (dvt (xa-be-wasm-vt dt)))
