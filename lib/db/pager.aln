@@ -1062,18 +1062,17 @@
                 (chi (rd s2 (hx chi))))
                (upd-parent s2 c key (fx+ depth 1) clo chi))))))))
 
-  ;; Apply batch entries ord[i..n) (entry i when ord is empty), counting new keys: a sorted entry outside the cached
-  ;; leaf first locates its leaf with a pin-free descent (batch-locate), so a run of keys in one leaf merges in one pass.
-  ;; Execute one batch-loop step at i: merge a run into the cached leaf, overwrite a full cached leaf in place,
-  ;; or apply entry i alone via put-key; writes next-i into r2 and next-new into r3 so batch-loop stays self-tail.
-  (def- batch-step ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64))
+  ;; Execute one batch-loop step at i with pre-fetched (j, k, so): merge a run into the cached leaf, overwrite a full
+  ;; cached leaf in place, or apply entry i alone via put-key; writes next-i into r2 and next-new into r3.
+  (def- batch-step ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64)
+                    (j i64) (k i64) (so bool) (hit-in bool))
       -> !i64-vec (!fs !fs-ro !try)
     (if (errp st)
       (wr (wr st (hx r2) i) (hx r3) new)
-      (let* ((so (fx> (i64-vec-len ord) 0))
-             (j (if so (i64-vec-ref ord i) i)) (k (i64-vec-ref keys j)) (cf (fx- (rd st (hx bf)) 1))
-             (hi (rd st (hx bhi)))
-             (hit (and so (fx>= cf 0) (fx<= (rd st (hx blo)) k) (fx< k hi) (fx= (rd st (fmx cf 0)) (rd st (hx bpid)))))
+      (let* ((cf (fx- (rd st (hx bf)) 1)) (hi (rd st (hx bhi)))
+             (hit (if hit-in
+                    t
+                    (and so (fx>= cf 0) (fx<= (rd st (hx blo)) k) (fx< k hi) (fx= (rd st (fmx cf 0)) (rd st (hx bpid))))))
              (cb (fb st cf)) (room (if hit (fx- (MAXE) (rd st (fx+ cb (px n)))) 0))
              (e (if (fx> room 1) (wb/run-end keys ord (fx+ i 1) (fx+ i (if (fx< room (fx- n i)) room (fx- n i))) hi) i)))
         (cond
@@ -1097,10 +1096,12 @@
     (!fs !fs-ro !try)
     (if (or (fx>= i n) (errp st))
       (wr (wr st (hx r1) (if (errp st) 0 1)) (hx r0) new)
-      (let* ((k (i64-vec-ref keys (if (fx> (i64-vec-len ord) 0) (i64-vec-ref ord i) i))) (cf (fx- (rd st (hx bf)) 1))
+      (let* ((so (fx> (i64-vec-len ord) 0)) (j (if so (i64-vec-ref ord i) i)) (k (i64-vec-ref keys j))
+             (cf (fx- (rd st (hx bf)) 1))
              (hit (and (fx>= cf 0) (fx<= (rd st (hx blo)) k) (fx< k (rd st (hx bhi))) (fx= (rd st (fmx cf 0)) (rd st (hx bpid)))))
-             ((s0 !i64-vec) (if (or hit (fx= (i64-vec-len ord) 0)) st (batch-locate st k)))
-             ((s1 !i64-vec) (batch-step s0 keys vals ord i n new)) (ni (rd s1 (hx r2))) (nw (rd s1 (hx r3))))
+             ((s0 !i64-vec) (if (or hit (not so)) st (batch-locate st k)))
+             ((s1 !i64-vec) (batch-step s0 keys vals ord i n new j k so (and so hit)))
+             (ni (rd s1 (hx r2))) (nw (rd s1 (hx r3))))
         (batch-loop s1 keys vals ord ni n nw))))
 
   ;; Cache the leaf covering key as the put hint (frame, page id and separator bounds): from the cached leaf parent when
@@ -1260,36 +1261,48 @@
       (wr (wr (wr st (hx r2) c) (hx clo) clo) (hx chi) chi)))
 
   ;; Read-only, pin-free descent from page pid recording (pid, frame) hints and narrowing (lo, hi) to each child's
-  ;; separator bounds: it ends in leaf-get (mode 0, caching the leaf as the put / get hint), leaves the leaf frame in
-  ;; r2 and its bounds in blo / bhi (mode 1, the put descent) or only the leaf frame in r2 (mode 2: deletes, scans).
+  ;; separator bounds: checks path hint and resident directory inline (skipping fetch/pin/r2 roundtrip on resident hits),
+  ;; then ends in leaf-get (mode 0), leaves leaf frame in r2 + blo/bhi (mode 1), or leaf frame in r2 (mode 2).
   (def- descend-get ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64) (mode i64)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (fetch-at st pid -1 depth)) (f (rd s0 (hx r2))))
+    (let* ((pe (fx+ (rx path) (fx* depth 2)))
+           (np (rd st (hx npages)))
+           (valid-pid (and (fx>= pid 2) (or (fx< pid np) (fx= (rd st (hx recov)) 1))))
+           (hf (if (and valid-pid (fx<= depth 30)) (rd st (fx+ pe 1)) -1))
+           (phit (and valid-pid (fx<= depth 30) (fx= (rd st pe) pid) (fx>= hf 0) (fx< hf (rd st (hx cap)))
+                      (fx= (rd st (fmx hf 0)) pid)))
+           (df (cond (phit hf) (valid-pid (gp/dir-find-ix st pid)) (t -2))))
       (cond
-        ((fx< f 0) s0)
-        ((fx> depth 30) (wr (set-err s0 (PG-ERR-CORRUPT)) (hx r2) -1))
+        ((not valid-pid) (wr (set-err st (PG-ERR-CORRUPT)) (hx r2) -1))
+        ((fx> depth 30) (wr (set-err st (PG-ERR-CORRUPT)) (hx r2) -1))
         (t
-         (let* ((b (fb s0 f)) (pe (fx+ (rx path) (fx* depth 2)))
-                ((s1 !i64-vec) (if (and (fx= (rd s0 pe) pid) (fx= (rd s0 (fx+ pe 1)) f)) s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
-                (ty (ptype s1 b)))
-           (cond
-             ((fx= ty 2)
-              (cond
-                ((fx= mode 0) (leaf-get (wr (wr (wr (wr s1 (hx bf) (fx+ f 1)) (hx bpid) pid) (hx blo) lo) (hx bhi) hi) b key lo hi))
-                ((fx= mode 1) (wr (wr (wr s1 (hx r2) f) (hx blo) lo) (hx bhi) hi))
-                (t (wr s1 (hx r2) f))))
-             ((fx= ty 1)
-              (let* ((ht (rd s1 (hx height)))
-                     ((s1p !i64-vec) (if (and (fx= mode 1) (fx>= depth (fx- ht 2)))
-                                       (wr (wr (wr (wr s1 (hx pfr) (fx+ f 1)) (hx ppid) pid) (hx plo) lo) (hx phi) hi)
-                                       s1))
-                     (n (rd s1p (fx+ b (px n)))) (eb (ebase s1p b))
-                     (i (if (fx< key (PG-FIXMAX)) (gp/lb-bounded-ix s1p eb n (fx+ key 1) lo hi) n))
-                     (c (if (fx= i 0) (rd s1p (fx+ b (px left))) (rd s1p (fx+ eb (fx- (fx* i 2) 1)))))
-                     (clo (if (fx= i 0) lo (rd s1p (fx+ eb (fx* (fx- i 1) 2)))))
-                     (chi (if (fx< i n) (rd s1p (fx+ eb (fx* i 2))) hi)))
-                (descend-get s1p c key (fx+ depth 1) clo chi mode)))
-             (t (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))))))))
+         (let* (((s0 !i64-vec) (if (fx>= df 0)
+                                 (if (fx= (rd st (fmx df 3)) 1) st (wr st (fmx df 3) 1))
+                                 (fetch st pid -1)))
+                (f (if (fx>= df 0) df (rd s0 (hx r2)))))
+           (if (fx< f 0)
+             s0
+             (let* ((b (fb s0 f))
+                    ((s1 !i64-vec) (if phit s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
+                    (ty (ptype s1 b)))
+               (cond
+                 ((fx= ty 2)
+                  (cond
+                    ((fx= mode 0) (leaf-get (wr (wr (wr (wr s1 (hx bf) (fx+ f 1)) (hx bpid) pid) (hx blo) lo) (hx bhi) hi) b key lo hi))
+                    ((fx= mode 1) (wr (wr (wr s1 (hx r2) f) (hx blo) lo) (hx bhi) hi))
+                    (t (wr s1 (hx r2) f))))
+                 ((fx= ty 1)
+                  (let* ((ht (rd s1 (hx height)))
+                         ((s1p !i64-vec) (if (and (fx= mode 1) (fx>= depth (fx- ht 2)))
+                                           (wr (wr (wr (wr s1 (hx pfr) (fx+ f 1)) (hx ppid) pid) (hx plo) lo) (hx phi) hi)
+                                           s1))
+                         (n (rd s1p (fx+ b (px n)))) (eb (ebase s1p b))
+                         (i (if (fx< key (PG-FIXMAX)) (gp/lb-bounded-ix s1p eb n (fx+ key 1) lo hi) n))
+                         (c (if (fx= i 0) (rd s1p (fx+ b (px left))) (rd s1p (fx+ eb (fx- (fx* i 2) 1)))))
+                         (clo (if (fx= i 0) lo (rd s1p (fx+ eb (fx* (fx- i 1) 2)))))
+                         (chi (if (fx< i n) (rd s1p (fx+ eb (fx* i 2))) hi)))
+                    (descend-get s1p c key (fx+ depth 1) clo chi mode)))
+                 (t (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))))))))))
 
   ;; Look key up; r1 = 1 and r0 = its value when present, else r1 = 0. A key inside the cached leaf's separator bounds
   ;; (the put / get hint, so a run of nearby keys such as one index lookup's pks) skips the root-to-leaf descent. A
