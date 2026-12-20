@@ -1,23 +1,14 @@
-/*
- * Alien-ML Hopper (sm_90a) Batch 2 Fused Kernel Suite - C ABI
- *
- * Pure-OSS Hopper (NVIDIA H100, sm_90a) backend covering 4 ML suites:
- *   1. m40_moe_gate_dispatch:  Fused Softmax+TopK + 0-Atomic Parallel Scan + Permute + Combine
- *   2. embed:                  Zero-KV-Cache Ragged Varlen FA (D=64/128) + FP64 Pool+L2Norm
- *   3. w4a16_llama3_8b_oss:    Fused 128b W4A16 GEMV + 4-way K-split TC GEMM + Add+RMSNorm
- *   4. oss_frameworks:         Fused W8A16 GEMV + 4-way K-split TC GEMM + Dh=64 QKV+RoPE
- *
- * Return codes (all entrypoints except workspace size query):
- *   0   Success (kernel(s) enqueued cleanly on stream).
- *  -1   Invalid argument (null pointer, non-positive / out-of-range dimension, int32 overflow).
- *  -2   Unsupported CUDA device (requires exact Hopper sm_90a, compute capability 9.0).
- *  -3   Invalid pointer alignment or forbidden input/output pointer overlap/aliasing.
- * -10   CUDA kernel launch or runtime error (inspect via cudaGetLastError()).
- *
- * Aliasing contract: all distinct input and output buffers must be non-overlapping unless
- * explicitly marked inout (in rmsnorm/add_rmsnorm, Y == X / Y == X_inout exact in-place is
- * permitted; partial overlap or overlap with R or W is rejected with -3).
- */
+/* Alien-ML Hopper (sm_90a) Batch 2 Fused Kernel Suite - C ABI
+ * Suites: (1) MoE Gate/TopK/Scan/Permute/Combine, (2) Embed Varlen FA + Pool+L2Norm,
+ *         (3) W4A16 GEMV/TC-GEMM + Add+RMSNorm, (4) W8A16 GEMV/TC-GEMM + Dh=64 QKV+RoPE.
+ * Codes: 0=ok, -1=bad arg/overflow, -2=need sm_90a CC 9.0 & CUDA>=12.5 driver,
+ *        -3=bad align/u64 wrap/forbidden aliasing (in-place Y==X ok for rmsnorm/add_rmsnorm),
+ *       -10=CUDA Driver error (CUresult logged to stderr unless ALIEN_H100_QUIET=1).
+ * Lifecycle: linked with DF_1_NODELETE (process-lifetime residency; safe dlclose from pthreads);
+ * call-scoped context push/pop (concrete stream via cuStreamGetCtx; process-retained dev-0 primary
+ * ctx for NULL/legacy/per-thread default streams when no thread context is bound).
+ * Thread cancellation: safe under POSIX deferred cancellation (PTHREAD_CANCEL_DEFERRED) only;
+ * PTHREAD_CANCEL_ASYNCHRONOUS is unsupported (matching POSIX and CUDA Driver API guarantees). */
 #ifndef ALIEN_H100_BATCH2_H
 #define ALIEN_H100_BATCH2_H
 

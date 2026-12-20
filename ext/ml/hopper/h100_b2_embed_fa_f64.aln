@@ -1,0 +1,250 @@
+;;; ext/ml/hopper/h100_b2_embed_fa_f64.aln -- Outlined FP64 row attention and FA cu_seqlens validator.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Shared by Hopper sm_90a varlen Flash Attention
+;;; and Batch 2 Embed kernels:
+;;;   * entry-hdr-min (PTX .visible .entry header with .reqntid and .minnctapersm)
+;;;   * f_h100_embed_varlen_exact_row_f64 (outlined FP64 exact softmax fallback for non-finite/underflow)
+;;;   * emit-fa-validate (CTA grid check, cu_seqlens bounds check, NaN poison fill)
+
+(module h100_b2_embed_fa_f64
+  (import ml.cuda_ptx_util :as pu)
+  (import h100_b2_common :as b2c)
+  (export entry-hdr-min
+          emit-exact-row-f64-func
+          emit-fa-validate)
+
+  ;; Formats parameter declarations with trailing commas on all but the last entry.
+  (def- fmt-params ((ps (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      ((null (cdr ps)) (reverse (cons (cat "  " (car ps)) acc)))
+      (t (fmt-params (cdr ps) (cons (cat "  " (car ps) ",") acc)))))
+
+  ;; Emits .visible .entry header with .reqntid and .minnctapersm directives.
+  (def entry-hdr-min ((name str) (params (list str)) (ntid i64) (mincta i64)) -> (list str)
+    (append (list (cat ".visible .entry " name "("))
+            (fmt-params params nil)
+            (list ")"
+                  (cat ".reqntid " (str ntid) ", 1, 1")
+                  (cat ".minnctapersm " (str mincta))
+                  "{")))
+
+  ;; Emits BF16 u16 load at [ptr + off] into f64 dst, optionally predicated by pred.
+  (def- emit-ld-bf16-f64 ((dst str) (ptr str) (off i64) (pred str)) -> (list str)
+    (let ((p (if (equal pred "") "" (cat "@" pred " ")))
+          (a (if (fx= off 0) (cat "[" ptr "]") (cat "[" ptr "+" (str off) "]"))))
+      (list (pu/ins (cat p "ld.global.nc.u16 %rs0, " a))
+            (pu/ins (cat p "cvt.u32.u16 %r_u0, %rs0"))
+            (pu/ins (cat p "shl.b32 %r_u0, %r_u0, 16"))
+            (pu/ins (cat p "mov.b32 %f_v, %r_u0"))
+            (pu/ins (cat p "cvt.f64.f32 " dst ", %f_v")))))
+
+  ;; Emits Q load and O zero-init for chunks 0..3 inside exact_row_f64.
+  (def- emit-ex-load-q () -> (list str)
+    (pu/for-n 4
+              (lambda ((i i64))
+                (let ((pr (if (fx>= i 2) "%p_d128" ""))
+                      (qr (cat "%fd_q" (str i)))
+                      (or0 (cat "%fd_o" (str i))))
+                  (append (list (pu/ins (cat "mov.f64 " qr ", 0d0000000000000000"))
+                                (pu/ins (cat "mov.f64 " or0 ", 0d0000000000000000")))
+                          (emit-ld-bf16-f64 qr "%rd_qp" (fx* i 64) pr))))))
+
+  ;; Emits Q*K dot product accumulation for chunks 0..3 inside exact_row_f64.
+  (def- emit-ex-dot-k () -> (list str)
+    (pu/for-n 4
+              (lambda ((i i64))
+                (let ((pr (if (fx>= i 2) "%p_d128" ""))
+                      (p (if (fx>= i 2) "@%p_d128 " "")))
+                  (append (emit-ld-bf16-f64 "%fd_v" "%rd_kp" (fx* i 64) pr)
+                          (list (pu/ins (cat p "fma.rn.f64 %fd_dot, %fd_q" (str i) ", %fd_v, %fd_dot"))))))))
+
+  ;; Emits V weighted update for chunks 0..3 inside exact_row_f64.
+  (def- emit-ex-acc-v () -> (list str)
+    (pu/for-n 4
+              (lambda ((i i64))
+                (let ((pr (if (fx>= i 2) "%p_d128" ""))
+                      (p (if (fx>= i 2) "@%p_d128 " ""))
+                      (or0 (cat "%fd_o" (str i))))
+                  (append (emit-ld-bf16-f64 "%fd_v" "%rd_vp" (fx* i 64) pr)
+                          (list (pu/ins (cat p "mul.f64 %fd_t0, " or0 ", %fd_wo"))
+                                (pu/ins (cat p "selp.f64 %fd_t0, 0d0000000000000000, %fd_t0, %p_t0"))
+                                (pu/ins (cat p "fma.rn.f64 " or0 ", %fd_wn, %fd_v, %fd_t0"))))))))
+
+  ;; Emits O BF16 stores for chunks 0..3 at end of exact_row_f64.
+  (def- emit-ex-store-o () -> (list str)
+    (pu/for-n 4
+              (lambda ((i i64))
+                (let ((p (if (fx>= i 2) "@%p_d128 " ""))
+                      (off (fx* i 64))
+                      (or0 (cat "%fd_o" (str i))))
+                  (list (pu/ins (cat p "cvt.rn.f32.f64 %f_o, " or0))
+                        (pu/ins (cat p "selp.f32 %f_o, 0f7FC00000, %f_o, %p0"))
+                        (pu/ins (cat p "cvt.rn.bf16.f32 %h_o, %f_o"))
+                        (pu/ins (cat p "st.global.b16 [%rd_op+" (str off) "], %h_o")))))))
+
+  ;; Emits register declarations and parameter loads for exact_row_f64.
+  (def- emit-ex-prologue () -> (list str)
+    (pu/cat-lines
+      (list (list (pu/ins ".reg .pred %p<6>, %p_e0, %p_e1, %p_d128, %p_cau, %p_t0")
+                  (pu/ins ".reg .b16 %rs0, %h_o")
+                  (pu/ins ".reg .u32 %r_u0, %r_lo, %r_hi, %r_slo, %r_shi, %r_tid, %r_lane")
+                  (pu/ins (cat ".reg .s32 %r_s0, %r_sl, %r_qr, %r_hq, %r_hkv, %r_Hq, "
+                               "%r_D, %r_cau, %r_kven, %r_t, %r_e_k, %r_e_e"))
+                  (pu/ins (cat ".reg .u64 %rd_Q, %rd_K, %rd_V, %rd_O, %rd_qp, %rd_kp, "
+                               "%rd_vp, %rd_op, %rd_e_b, %rd_t0"))
+                  (pu/ins ".reg .s64 %rd_qst, %rd_kst, %rd_vst, %rd_qsb, %rd_ksb, %rd_vsb, %rd_i0, %rd_i1")
+                  (pu/ins ".reg .f32 %f_sc, %f_v, %f_o")
+                  (pu/ins (cat ".reg .f64 %fd_q<4>, %fd_o<4>, %fd_m, %fd_l, %fd_dot, %fd_s, "
+                               "%fd_nm, %fd_al, %fd_p, %fd_nl, %fd_wo, %fd_wn, %fd_sc, %fd_v, "
+                               "%fd_t0, %fd_t1, %fd_e_r, %fd_e_p, %fd_e_k, %fd_e_sc")))
+            (pu/il (cat "ld.param.u64 %rd_Q, [p_Q]|ld.param.u64 %rd_K, [p_K]|"
+                        "ld.param.u64 %rd_V, [p_V]|ld.param.u64 %rd_O, [p_O]|"
+                        "ld.param.s32 %r_s0, [p_s0]|ld.param.s32 %r_sl, [p_sl]|"
+                        "ld.param.s32 %r_qr, [p_qr]|ld.param.s32 %r_hq, [p_hq]|"
+                        "ld.param.s32 %r_hkv, [p_hkv]|ld.param.s32 %r_Hq, [p_Hq]|"
+                        "ld.param.s64 %rd_qst, [p_qst]|ld.param.s64 %rd_kst, [p_kst]|"
+                        "ld.param.s64 %rd_vst, [p_vst]|ld.param.f32 %f_sc, [p_sc]|"
+                        "ld.param.s32 %r_D, [p_D]|ld.param.s32 %r_cau, [p_cau]|"
+                        "mov.u32 %r_tid, %tid.x|and.b32 %r_lane, %r_tid, 31|"
+                        "setp.eq.s32 %p_d128, %r_D, 128|setp.ne.s32 %p_cau, %r_cau, 0|"
+                        "add.s32 %r_kven, %r_qr, 1|selp.s32 %r_kven, %r_kven, %r_sl, %p_cau|"
+                        "cvt.f64.f32 %fd_sc, %f_sc|shl.b64 %rd_qsb, %rd_qst, 1|"
+                        "shl.b64 %rd_ksb, %rd_kst, 1|shl.b64 %rd_vsb, %rd_vst, 1|"
+                        "add.s32 %r_t, %r_s0, %r_qr|cvt.s64.s32 %rd_i0, %r_t|"
+                        "mul.lo.s64 %rd_i0, %rd_i0, %rd_qsb|mul.wide.s32 %rd_i1, %r_hq, %r_D|"
+                        "shl.b64 %rd_i1, %rd_i1, 1|add.s64 %rd_i0, %rd_i0, %rd_i1|"
+                        "cvt.u64.u32 %rd_t0, %r_lane|shl.b64 %rd_t0, %rd_t0, 1|"
+                        "add.u64 %rd_qp, %rd_Q, %rd_i0|add.u64 %rd_qp, %rd_qp, %rd_t0")))))
+
+  ;; Emits outlined .func f_h100_embed_varlen_exact_row_f64 shared by all 4 FA entries.
+  (def emit-exact-row-f64-func () -> (list str)
+    (let ((params (list ".param .u64 p_Q" ".param .u64 p_K" ".param .u64 p_V" ".param .u64 p_O"
+                        ".param .s32 p_s0" ".param .s32 p_sl" ".param .s32 p_qr"
+                        ".param .s32 p_hq" ".param .s32 p_hkv" ".param .s32 p_Hq"
+                        ".param .s64 p_qst" ".param .s64 p_kst" ".param .s64 p_vst"
+                        ".param .f32 p_sc" ".param .s32 p_D" ".param .s32 p_cau")))
+      (pu/cat-lines
+        (list (list ".func f_h100_embed_varlen_exact_row_f64(")
+              (fmt-params params nil)
+              (list ")" "{")
+              (emit-ex-prologue)
+              (emit-ex-load-q)
+              (pu/il (cat "cvt.s64.s32 %rd_i0, %r_s0|mul.lo.s64 %rd_i1, %rd_i0, %rd_ksb|"
+                          "mul.wide.s32 %rd_t0, %r_hkv, %r_D|shl.b64 %rd_t0, %rd_t0, 1|"
+                          "add.u64 %rd_kp, %rd_K, %rd_i1|add.u64 %rd_kp, %rd_kp, %rd_t0|"
+                          "cvt.u64.u32 %rd_i1, %r_lane|shl.b64 %rd_i1, %rd_i1, 1|"
+                          "add.u64 %rd_kp, %rd_kp, %rd_i1|mul.lo.s64 %rd_i0, %rd_i0, %rd_vsb|"
+                          "add.u64 %rd_vp, %rd_V, %rd_i0|add.u64 %rd_vp, %rd_vp, %rd_t0|"
+                          "add.u64 %rd_vp, %rd_vp, %rd_i1|"
+                          "mov.f64 %fd_m, 0dFFF0000000000000|mov.f64 %fd_l, 0d0000000000000000|"
+                          "mov.s32 %r_t, 0|L_EX_LOOP:|setp.ge.s32 %p0, %r_t, %r_kven|"
+                          "@%p0 bra L_EX_DONE|mov.f64 %fd_dot, 0d0000000000000000"))
+              (emit-ex-dot-k)
+              (b2c/emit-f64-warp-sum "%fd_dot" (list 16 8 4 2 1)
+                                     "%r_lo" "%r_hi" "%r_slo" "%r_shi" "%fd_t0")
+              (pu/il (cat "mul.f64 %fd_s, %fd_dot, %fd_sc|setp.nan.f64 %p0, %fd_s, %fd_m|"
+                          "setp.gt.f64 %p1, %fd_s, %fd_m|selp.f64 %fd_nm, %fd_s, %fd_m, %p1|"
+                          "selp.f64 %fd_nm, 0d7FF8000000000000, %fd_nm, %p0|"
+                          "setp.eq.f64 %p0, %fd_l, 0d0000000000000000|"
+                          "setp.eq.f64 %p1, %fd_m, 0dFFF0000000000000|"
+                          "setp.eq.f64 %p2, %fd_nm, 0dFFF0000000000000|"
+                          "and.pred %p1, %p1, %p2|or.pred %p0, %p0, %p1|"
+                          "mov.f64 %fd_al, 0d0000000000000000|@%p0 bra L_EX_AL_DN|"
+                          "sub.f64 %fd_t0, %fd_m, %fd_nm"))
+              (b2c/emit-f64-exp-neg "%fd_al" "%fd_t0" "L_EX_EA")
+              (pu/il (cat "L_EX_AL_DN:|setp.eq.f64 %p1, %fd_s, 0dFFF0000000000000|"
+                          "and.pred %p1, %p1, %p2|mov.f64 %fd_p, 0d0000000000000000|"
+                          "@%p1 bra L_EX_P_DN|sub.f64 %fd_t0, %fd_s, %fd_nm"))
+              (b2c/emit-f64-exp-neg "%fd_p" "%fd_t0" "L_EX_EP")
+              (pu/il (cat "L_EX_P_DN:|mul.f64 %fd_t0, %fd_l, %fd_al|add.f64 %fd_nl, %fd_t0, %fd_p|"
+                          "setp.gt.f64 %p0, %fd_nl, 0d0000000000000000|"
+                          "div.rn.f64 %fd_t1, %fd_t0, %fd_nl|"
+                          "selp.f64 %fd_wo, %fd_t1, 0d0000000000000000, %p0|"
+                          "div.rn.f64 %fd_t0, %fd_p, %fd_nl|"
+                          "selp.f64 %fd_t1, 0d0000000000000000, 0d7FF8000000000000, %p1|"
+                          "selp.f64 %fd_wn, %fd_t0, %fd_t1, %p0|setp.eq.s32 %p_t0, %r_t, 0"))
+              (emit-ex-acc-v)
+              (pu/il (cat "mov.f64 %fd_m, %fd_nm|mov.f64 %fd_l, %fd_nl|"
+                          "add.u64 %rd_kp, %rd_kp, %rd_ksb|add.u64 %rd_vp, %rd_vp, %rd_vsb|"
+                          "add.s32 %r_t, %r_t, 1|bra L_EX_LOOP|L_EX_DONE:|"
+                          "setp.eq.f64 %p0, %fd_l, 0d0000000000000000|"
+                          "setp.nan.f64 %p1, %fd_l, %fd_l|or.pred %p0, %p0, %p1|"
+                          "add.s32 %r_t, %r_s0, %r_qr|mul.wide.s32 %rd_i0, %r_t, %r_Hq|"
+                          "cvt.s64.s32 %rd_i1, %r_hq|add.s64 %rd_i0, %rd_i0, %rd_i1|"
+                          "cvt.s64.s32 %rd_i1, %r_D|mul.lo.s64 %rd_i0, %rd_i0, %rd_i1|"
+                          "shl.b64 %rd_i0, %rd_i0, 1|cvt.u64.u32 %rd_t0, %r_lane|"
+                          "shl.b64 %rd_t0, %rd_t0, 1|add.u64 %rd_op, %rd_O, %rd_i0|"
+                          "add.u64 %rd_op, %rd_op, %rd_t0"))
+              (emit-ex-store-o)
+              (pu/il "ret|}")))))
+
+  ;; Emits CTA grid check, early exit, cu_seqlens validation (d_bad or inline), and NaN fill.
+  (def emit-fa-validate ((d i64) (pfx str)) -> (list str)
+    (let ((l-end (cat pfx "_END"))
+          (l-chk (cat pfx "_VCHK"))
+          (l-vl (cat pfx "_VL"))
+          (l-vd (cat pfx "_VD"))
+          (l-bad (cat pfx "_BAD"))
+          (l-nl (cat pfx "_NL"))
+          (l-ok (cat pfx "_OK"))
+          (d-chunks (fx/ d 32)))
+      (pu/cat-lines
+        (list (pu/il (cat "ld.param.s32 %r_B, [p_B]|ld.param.s32 %r_Hq, [p_Hq]|"
+                          "mov.u32 %r_qblk, %ctaid.x|mov.u32 %r_hq, %ctaid.y|"
+                          "mov.u32 %r_b, %ctaid.z|setp.ge.s32 %p0, %r_b, %r_B|"
+                          "setp.ge.s32 %p1, %r_hq, %r_Hq|or.pred %p0, %p0, %p1|"
+                          "@%p0 bra " l-end "|"
+                          "ld.param.u64 %rd_cu, [p_cu]|ld.param.u64 %rd_dbad, [p_dbad]|"
+                          "ld.param.s32 %r_ttok, [p_ttok]|ld.param.s32 %r_msl, [p_msl]|"
+                          "mov.u32 %r_tid, %tid.x|shr.u32 %r_warp, %r_tid, 5|"
+                          "and.b32 %r_lane, %r_tid, 31|shr.u32 %r_gr, %r_lane, 2|"
+                          "and.b32 %r_th, %r_lane, 3|shl.b32 %r_qbase, %r_qblk, 6|"
+                          "cvt.s64.s32 %rd_t0, %r_b|shl.b64 %rd_t0, %rd_t0, 2|"
+                          "add.u64 %rd_p0, %rd_cu, %rd_t0|ld.global.nc.s32 %r_s0, [%rd_p0]|"
+                          "ld.global.nc.s32 %r_s1, [%rd_p0+4]|cvt.s64.s32 %rd_s0, %r_s0|"
+                          "cvt.s64.s32 %rd_s1, %r_s1|sub.s64 %rd_sl, %rd_s1, %rd_s0|"
+                          "cvt.s64.s32 %rd_tt, %r_ttok|cvt.s64.s32 %rd_ms, %r_msl|"
+                          "setp.lt.s64 %p0, %rd_s0, 0|setp.lt.s64 %p1, %rd_sl, 0|"
+                          "or.pred %p0, %p0, %p1|setp.gt.s64 %p1, %rd_s1, %rd_tt|"
+                          "or.pred %p0, %p0, %p1|setp.gt.s64 %p1, %rd_sl, %rd_ms|"
+                          "or.pred %p0, %p0, %p1|cvt.s64.s32 %rd_t0, %r_qbase|"
+                          "setp.ge.s64 %p1, %rd_t0, %rd_sl|or.pred %p0, %p0, %p1|"
+                          "setp.eq.s32 %p_b0q0, %r_b, 0|setp.eq.s32 %p1, %r_qblk, 0|"
+                          "and.pred %p_b0q0, %p_b0q0, %p1|not.pred %p1, %p_b0q0|"
+                          "and.pred %p0, %p0, %p1|@%p0 bra " l-end "|"
+                          "setp.eq.u64 %p0, %rd_dbad, 0|@%p0 bra " l-chk "|"
+                          "ld.global.nc.s32 %r_t0, [%rd_dbad]|"
+                          "setp.ne.s32 %p_bad, %r_t0, 0|bra " l-vd))
+              (pu/il (cat l-chk ":|setp.ne.u32 %p_bl, 0, 0|setp.ne.u32 %p0, %r_tid, 0|"
+                          "@%p0 bra " l-vl "|ld.global.nc.s32 %r_t0, [%rd_cu]|"
+                          "setp.ne.s32 %p_bl, %r_t0, 0|cvt.s64.s32 %rd_t0, %r_B|"
+                          "shl.b64 %rd_t0, %rd_t0, 2|add.u64 %rd_p0, %rd_cu, %rd_t0|"
+                          "ld.global.nc.s32 %r_t0, [%rd_p0]|setp.ne.s32 %p1, %r_t0, %r_ttok|"
+                          "or.pred %p_bl, %p_bl, %p1|" l-vl ":|mov.s32 %r_i, %r_tid|"
+                          pfx "_VLP:|setp.ge.s32 %p0, %r_i, %r_B|@%p0 bra " pfx "_VBR|"
+                          "cvt.s64.s32 %rd_t0, %r_i|shl.b64 %rd_t0, %rd_t0, 2|"
+                          "add.u64 %rd_p0, %rd_cu, %rd_t0|ld.global.nc.s32 %r_t0, [%rd_p0]|"
+                          "ld.global.nc.s32 %r_t1, [%rd_p0+4]|cvt.s64.s32 %rd_t0, %r_t0|"
+                          "cvt.s64.s32 %rd_t1, %r_t1|sub.s64 %rd_t2, %rd_t1, %rd_t0|"
+                          "setp.lt.s64 %p1, %rd_t0, 0|or.pred %p_bl, %p_bl, %p1|"
+                          "setp.lt.s64 %p1, %rd_t1, %rd_t0|or.pred %p_bl, %p_bl, %p1|"
+                          "setp.gt.s64 %p1, %rd_t1, %rd_tt|or.pred %p_bl, %p_bl, %p1|"
+                          "setp.gt.s64 %p1, %rd_t2, %rd_ms|or.pred %p_bl, %p_bl, %p1|"
+                          "add.s32 %r_i, %r_i, 128|bra " pfx "_VLP|"
+                          pfx "_VBR:|bar.red.or.pred %p_bad, 0, %p_bl|" l-vd ":|"
+                          "@!%p_bad bra " l-ok "|" l-bad ":|@!%p_b0q0 bra " l-end "|"
+                          "ld.param.u64 %rd_O, [p_O]|mov.b16 %rs0, 32704|"
+                          "cvt.s64.u32 %rd_i, %r_warp|mul.wide.s32 %rd_t1, %r_hq, " (str d) "|"
+                          "shl.b64 %rd_t1, %rd_t1, 1|cvt.u64.u32 %rd_t2, %r_lane|"
+                          "shl.b64 %rd_t2, %rd_t2, 1|add.u64 %rd_p1, %rd_O, %rd_t1|"
+                          "add.u64 %rd_p1, %rd_p1, %rd_t2|"
+                          "mul.wide.s32 %rd_t0, %r_Hq, " (str (fx* d 2)) "|"
+                          l-nl ":|setp.ge.s64 %p0, %rd_i, %rd_tt|@%p0 bra " l-end "|"
+                          "mul.lo.s64 %rd_t1, %rd_i, %rd_t0|add.u64 %rd_p0, %rd_p1, %rd_t1"))
+              (pu/for-n d-chunks
+                        (lambda ((ci i64))
+                          (list (pu/ins (cat "st.global.b16 [%rd_p0+" (str (fx* ci 64)) "], %rs0")))))
+              (pu/il (cat "add.s64 %rd_i, %rd_i, 4|bra " l-nl "|"
+                          l-ok ":|cvt.s32.s64 %r_sl, %rd_sl|"
+                          "setp.ge.s32 %p0, %r_qbase, %r_sl|@%p0 bra " l-end)))))))

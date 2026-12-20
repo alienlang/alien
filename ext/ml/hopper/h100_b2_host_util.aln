@@ -1,0 +1,109 @@
+;;; ext/ml/hopper/h100_b2_host_util.aln -- Pure validation, 64-bit span safety, and MoE sizing helpers.
+;;;
+;;; Zero FFI/IO capabilities (--caps none). Rejects 64-bit device address wraparound (> UINT64_MAX),
+;;; misaligned pointers, forbidden input/output overlap, and int64 byte-size overflows.
+
+(module h100_b2_host_util
+  (export INT32-MAX INT64-MAX UINT64-MAX
+          f32-finite-p align16 aligned-p
+          span-wraps-p any-span-wraps-p range-overlap-p outs-bad-p
+          checked-mul-bytes checked-stride-bytes moe-workspace-bytes)
+
+  ;; Maximum signed 32-bit integer (2^31 - 1).
+  (def INT32-MAX () -> i64 2147483647)
+
+  ;; Maximum signed 64-bit integer (2^63 - 1).
+  (def INT64-MAX () -> int 9223372036854775807)
+
+  ;; Maximum unsigned 64-bit device address (2^64 - 1).
+  (def UINT64-MAX () -> int 18446744073709551615)
+
+  ;; Returns true iff float32 value widened to f64 is finite (not NaN or +/-Inf).
+  (def f32-finite-p ((x f64)) -> bool
+    (and (= x x) (< x 1e100) (> x -1e100)))
+
+  ;; Rounds byte count x upward to a 16-byte boundary.
+  (def align16 ((x int)) -> int
+    (* (/ (+ x 15) 16) 16))
+
+  ;; Returns true iff device pointer p is non-zero and aligned to al bytes.
+  (def aligned-p ((p int) (al int)) -> bool
+    (and (not (= p 0)) (= (mod p al) 0)))
+
+  ;; Returns true iff nonempty span [a, a + na) wraps past UINT64_MAX (or a < 0).
+  (def span-wraps-p ((a int) (na int)) -> bool
+    (if (or (= a 0) (<= na 0))
+      nil
+      (or (< a 0) (> (+ a (- na 1)) (UINT64-MAX)))))
+
+  ;; Returns true iff any span (ptr, bytes) in rs wraps past UINT64_MAX.
+  (def any-span-wraps-p ((rs (list (list int)))) -> bool
+    (cond
+      ((null rs) nil)
+      ((span-wraps-p (car (car rs)) (car (cdr (car rs)))) t)
+      (t (any-span-wraps-p (cdr rs)))))
+
+  ;; Returns true iff two nonempty byte spans [a, a+na) and [b, b+nb) overlap.
+  (def range-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (if (or (= a 0) (= b 0) (<= na 0) (<= nb 0))
+      nil
+      (and (< a (+ b nb)) (< b (+ a na)))))
+
+  ;; Returns true iff span [a, a+na) overlaps any span in rs.
+  (def- any-overlap-one ((a int) (na int) (rs (list (list int)))) -> bool
+    (cond
+      ((null rs) nil)
+      ((range-overlap-p a na (car (car rs)) (car (cdr (car rs)))) t)
+      (t (any-overlap-one a na (cdr rs)))))
+
+  ;; Returns true iff any output span overlaps another output span or any input span.
+  (def- outs-overlap-loop ((outs (list (list int))) (ins (list (list int)))) -> bool
+    (if (null outs)
+      nil
+      (let* ((cur (car outs))
+             (a (car cur))
+             (na (car (cdr cur))))
+        (if (and (not (= a 0)) (> na 0)
+                 (or (any-overlap-one a na (cdr outs))
+                     (any-overlap-one a na ins)))
+          t
+          (outs-overlap-loop (cdr outs) ins)))))
+
+  ;; Returns true iff any input/output span wraps past UINT64_MAX OR outputs overlap inputs/each other.
+  (def outs-bad-p ((outs (list (list int))) (ins (list (list int)))) -> bool
+    (or (any-span-wraps-p outs) (any-span-wraps-p ins) (outs-overlap-loop outs ins)))
+
+  ;; Overflow-checked a * b * esz in bytes; returns -1 on non-positive inputs or > INT64_MAX.
+  (def checked-mul-bytes ((a int) (b int) (esz int)) -> int
+    (if (or (<= a 0) (<= b 0) (<= esz 0))
+      -1
+      (let ((max-e (/ (INT64-MAX) esz)))
+        (if (> a (/ max-e b)) -1 (* (* a b) esz)))))
+
+  ;; Overflow-checked strided token span ((toks - 1) * stride + tail) * esz; -1 on invalid/overflow.
+  (def checked-stride-bytes ((toks int) (stride int) (tail int) (esz int)) -> int
+    (if (or (<= toks 0) (< stride tail) (<= tail 0) (<= esz 0))
+      -1
+      (let ((max-e (/ (INT64-MAX) esz)))
+        (if (or (> tail max-e)
+                (and (> toks 1) (> (- toks 1) (/ (- max-e tail) stride))))
+          -1
+          (* (+ (* (- toks 1) stride) tail) esz)))))
+
+  ;; Computes exact 16B-aligned MoE dispatch workspace size in bytes, or 0 on invalid dimensions.
+  (def moe-workspace-bytes ((n i64) (e i64) (k i64)) -> int
+    (if (or (fx<= n 0) (fx<= e 0) (fx> e 256) (fx<= k 0) (fx> k 8) (fx> k e))
+      0
+      (let ((nk (* n k)))
+        (if (> nk (INT32-MAX))
+          0
+          (let* ((gh (/ (+ nk 255) 256))
+                 (gl2 (if (> gh 256) (/ (+ gh 255) 256) 0))
+                 (gt (/ (+ n 7) 8))
+                 (btc (align16 (* (* gh e) 4)))
+                 (bto (align16 (* (* gh e) 4)))
+                 (bbs (if (> gl2 0) (align16 (* (* gl2 e) 4)) 0))
+                 (bbo (if (> gl2 0) (align16 (* (* gl2 e) 4)) 0))
+                 (bps (align16 (* (* gt e) 8)))
+                 (bep (align16 (* e 8))))
+            (+ (+ (+ btc bto) (+ bbs bbo)) (+ bps bep))))))))
