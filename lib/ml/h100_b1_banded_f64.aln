@@ -1,0 +1,379 @@
+;;; lib/ml/h100_b1_banded_f64.aln -- Outlined exact banded FP64 D=128 dot-product PTX helpers.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Implements the exact rational-equivalent
+;;; cancellation-safe banded FP64 D=128 dot product with Veltkamp split and 5-band midpoint sign
+;;; oracle (exact 0.5-ULP IEEE-754 float32 rounding, zero double-rounding) shared by:
+;;;   * Module 0 (Flash-Decode): mode "dense_bf16" and "dense_fp16"
+;;;   * Module 4 (KV-Quant Decode): mode "q8_i8" and "q8_fp8"
+
+(module ml.h100_b1_banded_f64
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.h100_b1_common :as b1c)
+  (export emit-banded-dot-funcs)
+
+  ;; Emits exact IEEE-754 ilogb(fd-in) -> s32 r-out for finite non-zero FP64 fd-in.
+  (def- emit-ilogb ((r-out str) (fd-in str) (pfx str)) -> (list str)
+    (let ((lsub (cat pfx "_SUB")) (ldn (cat pfx "_DN")))
+      (list (pu/ins (cat "mov.b64 %rd_ib, " fd-in))
+            (pu/ins "shr.u64 %rd_ib, %rd_ib, 52")
+            (pu/ins "and.b64 %rd_ib, %rd_ib, 0x7FF")
+            (pu/ins (cat "cvt.s32.u64 " r-out ", %rd_ib"))
+            (pu/ins (cat "setp.eq.s32 %p_ib, " r-out ", 0"))
+            (pu/ins (cat "@%p_ib bra " lsub))
+            (pu/ins (cat "sub.s32 " r-out ", " r-out ", 1023"))
+            (pu/ins (cat "bra " ldn))
+            (cat lsub ":")
+            (pu/ins (cat "mul.rn.f64 %fd_ib, " fd-in ", 0d4350000000000000"))
+            (pu/ins "mov.b64 %rd_ib, %fd_ib")
+            (pu/ins "shr.u64 %rd_ib, %rd_ib, 52")
+            (pu/ins "and.b64 %rd_ib, %rd_ib, 0x7FF")
+            (pu/ins (cat "cvt.s32.u64 " r-out ", %rd_ib"))
+            (pu/ins (cat "sub.s32 " r-out ", " r-out ", 1077"))
+            (cat ldn ":"))))
+
+  ;; Emits floor-div-by-d (d in {18, 24}): dst = x >= 0 ? x/d : (x - (d-1))/d.
+  (def- emit-fdiv ((dst str) (src str) (d i64)) -> (list str)
+    (list (pu/ins (cat "setp.ge.s32 %p_fd, " src ", 0"))
+          (pu/ins (cat "sub.s32 %r_fd, " src ", " (str (fx- d 1))))
+          (pu/ins (cat "selp.s32 %r_fd, " src ", %r_fd, %p_fd"))
+          (pu/ins (cat "div.s32 " dst ", %r_fd, " (str d)))))
+
+  ;; Emits exact ldexp(1.0, r-exp) -> fd-out for any s32 r-exp (handles normal, subnormal, underflow).
+  (def- emit-ldexp1 ((fd-out str) (r-exp str) (pfx str)) -> (list str)
+    (let ((lsub (cat pfx "_LS")) (lz (cat pfx "_LZ")) (ldn (cat pfx "_LD")))
+      (list (pu/ins (cat "setp.lt.s32 %p_fd, " r-exp ", -1022"))
+            (pu/ins (cat "@%p_fd bra " lsub))
+            (pu/ins (cat "add.s32 %r_fd, " r-exp ", 1023"))
+            (pu/ins "cvt.u64.s32 %rd_ib, %r_fd")
+            (pu/ins "shl.b64 %rd_ib, %rd_ib, 52")
+            (pu/ins (cat "mov.b64 " fd-out ", %rd_ib"))
+            (pu/ins (cat "bra " ldn))
+            (cat lsub ":")
+            (pu/ins (cat "setp.lt.s32 %p_fd, " r-exp ", -1074"))
+            (pu/ins (cat "@%p_fd bra " lz))
+            (pu/ins (cat "add.s32 %r_fd, " r-exp ", 1074"))
+            (pu/ins "mov.u64 %rd_ib, 1")
+            (pu/ins "shl.b64 %rd_ib, %rd_ib, %r_fd")
+            (pu/ins (cat "mov.b64 " fd-out ", %rd_ib"))
+            (pu/ins (cat "bra " ldn))
+            (cat lz ":")
+            (pu/ins (cat "mov.f64 " fd-out ", 0d0000000000000000"))
+            (cat ldn ":"))))
+
+  ;; Emits (double)q[d] * (double)k[d] -> %fd_p for mode in {"dense_bf16","dense_fp16","q8_i8","q8_fp8"}.
+  (def- emit-load-prod ((mode str) (r-d str)) -> (list str)
+    (let ((q-ld (if (equal mode "dense_fp16")
+                  (list (pu/ins (cat "cvt.u64.s32 %rd_a, " r-d))
+                        (pu/ins "shl.b64 %rd_a, %rd_a, 1")
+                        (pu/ins "add.u64 %rd_q1, %rd_qp, %rd_a")
+                        (pu/ins "ld.global.nc.b16 %h_0, [%rd_q1]")
+                        (pu/ins "cvt.f32.f16 %f_q, %h_0"))
+                  (list (pu/ins (cat "cvt.u64.s32 %rd_a, " r-d))
+                        (pu/ins "shl.b64 %rd_a, %rd_a, 1")
+                        (pu/ins "add.u64 %rd_q1, %rd_qp, %rd_a")
+                        (pu/ins "ld.global.nc.u16 %rs_0, [%rd_q1]")
+                        (pu/ins "cvt.u32.u16 %r_u, %rs_0")
+                        (pu/ins "shl.b32 %r_u, %r_u, 16")
+                        (pu/ins "mov.b32 %f_q, %r_u"))))
+          (k-ld (cond
+                  ((equal mode "dense_fp16")
+                   (list (pu/ins "add.u64 %rd_k1, %rd_kp, %rd_a")
+                         (pu/ins "ld.global.nc.b16 %h_1, [%rd_k1]")
+                         (pu/ins "cvt.f32.f16 %f_k, %h_1")))
+                  ((equal mode "dense_bf16")
+                   (list (pu/ins "add.u64 %rd_k1, %rd_kp, %rd_a")
+                         (pu/ins "ld.global.nc.u16 %rs_1, [%rd_k1]")
+                         (pu/ins "cvt.u32.u16 %r_u, %rs_1")
+                         (pu/ins "shl.b32 %r_u, %r_u, 16")
+                         (pu/ins "mov.b32 %f_k, %r_u")))
+                  ((equal mode "q8_i8")
+                   (list (pu/ins (cat "cvt.u64.s32 %rd_k1, " r-d))
+                         (pu/ins "add.u64 %rd_k1, %rd_kp, %rd_k1")
+                         (pu/ins "ld.global.nc.s8 %r_u, [%rd_k1]")
+                         (pu/ins "cvt.rn.f32.s32 %f_k, %r_u")))
+                  (t
+                   (list (pu/ins (cat "cvt.u64.s32 %rd_k1, " r-d))
+                         (pu/ins "add.u64 %rd_k1, %rd_kp, %rd_k1")
+                         (pu/ins "ld.global.nc.u8 %rs_1, [%rd_k1]")
+                         (pu/ins "mov.b16 %h_1, %rs_1")
+                         (pu/ins "cvt.rn.f16x2.e4m3x2 %r_h2, %h_1")
+                         (pu/ins "mov.b32 {%h_0, %h_1}, %r_h2")
+                         (pu/ins "cvt.f32.f16 %f_k, %h_0"))))))
+      (append q-ld
+              k-ld
+              (list (pu/ins "cvt.f64.f32 %fd_q, %f_q")
+                    (pu/ins "cvt.f64.f32 %fd_k, %f_k")
+                    (pu/ins "mul.rn.f64 %fd_p, %fd_q, %fd_k")))))
+
+  ;; Emits Veltkamp split of fd-x into fd-h and fd-l (134217729.0 = 0d41A0000002000000).
+  (def- emit-veltkamp ((fd-h str) (fd-l str) (fd-x str)) -> (list str)
+    (list (pu/ins (cat "mul.rn.f64 %fd_vc, " fd-x ", 0d41A0000002000000"))
+          (pu/ins (cat "sub.rn.f64 %fd_vt, %fd_vc, " fd-x))
+          (pu/ins (cat "sub.rn.f64 " fd-h ", %fd_vc, %fd_vt"))
+          (pu/ins (cat "sub.rn.f64 " fd-l ", " fd-x ", " fd-h))))
+
+  ;; Emits band-k sum of products with exponent in [24*k, 24*k+24) into %fd_bs.
+  (def- emit-band-sum ((mode str) (pfx str)) -> (list str)
+    (let ((lp (cat pfx "_DL")) (nx (cat pfx "_DN")) (dn (cat pfx "_DE")))
+      (append (list (pu/ins "mul.lo.s32 %r_blo, %r_k, 24")
+                    (pu/ins "add.s32 %r_bhi, %r_blo, 24")
+                    (pu/ins "mov.f64 %fd_bs, 0d0000000000000000")
+                    (pu/ins "mov.s32 %r_d, 0")
+                    (cat lp ":")
+                    (pu/ins "setp.ge.s32 %p_0, %r_d, 128")
+                    (pu/ins (cat "@%p_0 bra " dn)))
+              (emit-load-prod mode "%r_d")
+              (list (pu/ins "setp.eq.f64 %p_0, %fd_p, 0d0000000000000000")
+                    (pu/ins (cat "@%p_0 bra " nx)))
+              (emit-ilogb "%r_e" "%fd_p" (cat pfx "_IB"))
+              (list (pu/ins "setp.ge.s32 %p_0, %r_e, %r_blo")
+                    (pu/ins "setp.lt.s32 %p_1, %r_e, %r_bhi")
+                    (pu/ins "and.pred %p_0, %p_0, %p_1")
+                    (pu/ins "@%p_0 add.rn.f64 %fd_bs, %fd_bs, %fd_p")
+                    (cat nx ":")
+                    (pu/ins "add.s32 %r_d, %r_d, 1")
+                    (pu/ins (cat "bra " lp))
+                    (cat dn ":")))))
+
+  ;; Emits update of emax/emin (%r_emax, %r_emin) from non-zero FP64 fd-t.
+  (def- emit-upd-e ((fd-t str) (pfx str)) -> (list str)
+    (let ((sk (cat pfx "_SK")))
+      (append (list (pu/ins (cat "setp.eq.f64 %p_0, " fd-t ", 0d0000000000000000"))
+                    (pu/ins (cat "@%p_0 bra " sk)))
+              (emit-ilogb "%r_e" fd-t (cat pfx "_IB"))
+              (list (pu/ins "max.s32 %r_emax, %r_emax, %r_e")
+                    (pu/ins "min.s32 %r_emin, %r_emin, %r_e")
+                    (cat sk ":")))))
+
+  ;; Emits band-filtered accumulation into %fd_sb when ilogb(fd-t) in [%r_e0, %r_e1).
+  (def- emit-acc-t ((fd-t str) (pfx str)) -> (list str)
+    (let ((sk (cat pfx "_SK")))
+      (append (list (pu/ins (cat "setp.eq.f64 %p_0, " fd-t ", 0d0000000000000000"))
+                    (pu/ins (cat "@%p_0 bra " sk)))
+              (emit-ilogb "%r_e" fd-t (cat pfx "_IB"))
+              (list (pu/ins "setp.ge.s32 %p_0, %r_e, %r_e0")
+                    (pu/ins "setp.lt.s32 %p_1, %r_e, %r_e1")
+                    (pu/ins "and.pred %p_0, %p_0, %p_1")
+                    (pu/ins (cat "@%p_0 add.rn.f64 %fd_sb, %fd_sb, " fd-t))
+                    (cat sk ":")))))
+
+  ;; Emits TwoProd(bs, post_scale) + Veltkamp split terms applied to fn-op (upd-e or acc-t).
+  (def- emit-twoprod-split ((mode str) (is-acc bool) (pfx str)) -> (list str)
+    (let ((sk0 (cat pfx "_Z0")) (sk2 (cat pfx "_Z2"))
+          (op (lambda ((r str) (s str)) (if is-acc (emit-acc-t r s) (emit-upd-e r s)))))
+      (pu/cat-lines
+        (list (emit-band-sum mode (cat pfx "_BS"))
+              (list (pu/ins "setp.eq.f64 %p_0, %fd_bs, 0d0000000000000000")
+                    (pu/ins (cat "@%p_0 bra " sk0))
+                    (pu/ins "mul.rn.f64 %fd_t1, %fd_bs, %fd_ps")
+                    (pu/ins "neg.f64 %fd_nt1, %fd_t1")
+                    (pu/ins "fma.rn.f64 %fd_t2, %fd_bs, %fd_ps, %fd_nt1"))
+              (emit-veltkamp "%fd_h1" "%fd_l1" "%fd_t1")
+              (op "%fd_h1" (cat pfx "_H1"))
+              (op "%fd_l1" (cat pfx "_L1"))
+              (list (pu/ins "setp.eq.f64 %p_0, %fd_t2, 0d0000000000000000")
+                    (pu/ins (cat "@%p_0 bra " sk2)))
+              (emit-veltkamp "%fd_h2" "%fd_l2" "%fd_t2")
+              (op "%fd_h2" (cat pfx "_H2"))
+              (op "%fd_l2" (cat pfx "_L2"))
+              (list (cat sk2 ":")
+                    (cat sk0 ":"))))))
+
+  ;; Emits outlined .func f_h100_delta_sign_<mode> returning s32 in {-1, 0, +1}.
+  (def- emit-delta-sign-func ((mode str)) -> (list str)
+    (let ((fn (cat "f_h100_delta_sign_" mode)))
+      (pu/cat-lines
+        (list (list (cat ".func (.param .s32 ret_sgn) " fn "("))
+              (b1c/fmt-params (list ".param .u64 p_q" ".param .u64 p_k" ".param .f64 p_ps"
+                                    ".param .f64 p_m" ".param .s32 p_khi" ".param .s32 p_klo" ".param .s32 p_pse"))
+              (list ")" "{")
+              (pu/il (cat ".reg .pred %p_0, %p_1, %p_ib, %p_fd"
+                          "|.reg .b16 %h_0, %h_1|.reg .u16 %rs_0, %rs_1"
+                          "|.reg .b32 %r_h2|.reg .u32 %r_u|.reg .s32 %r_d, %r_e, %r_k, %r_blo, %r_bhi, %r_khi, %r_klo, %r_pse"
+                          "|.reg .s32 %r_emax, %r_emin, %r_bhi18, %r_blo18, %r_b, %r_e0, %r_e1, %r_kslo, %r_kshi, %r_fd, %r_t, %r_ret"
+                          "|.reg .u64 %rd_qp, %rd_kp, %rd_a, %rd_q1, %rd_k1, %rd_ib"
+                          "|.reg .f32 %f_q, %f_k"
+                          "|.reg .f64 %fd_ps, %fd_nm, %fd_q, %fd_k, %fd_p, %fd_bs, %fd_ib, %fd_vc, %fd_vt"
+                          "|.reg .f64 %fd_t1, %fd_nt1, %fd_t2, %fd_h1, %fd_l1, %fd_h2, %fd_l2, %fd_car, %fd_sb, %fd_ab, %fd_th"
+                          "|ld.param.u64 %rd_qp, [p_q]|ld.param.u64 %rd_kp, [p_k]"
+                          "|ld.param.f64 %fd_ps, [p_ps]|ld.param.f64 %fd_nm, [p_m]|neg.f64 %fd_nm, %fd_nm"
+                          "|ld.param.s32 %r_khi, [p_khi]|ld.param.s32 %r_klo, [p_klo]|ld.param.s32 %r_pse, [p_pse]"
+                          "|mov.s32 %r_emax, -10000|mov.s32 %r_emin, 10000"))
+              (emit-upd-e "%fd_nm" "DS_M")
+              (list (pu/ins "mov.s32 %r_k, %r_khi")
+                    "DS_E_LP:"
+                    (pu/ins "setp.lt.s32 %p_0, %r_k, %r_klo")
+                    (pu/ins "@%p_0 bra DS_E_DN"))
+              (emit-twoprod-split mode nil "DS_E")
+              (list (pu/ins "sub.s32 %r_k, %r_k, 1")
+                    (pu/ins "bra DS_E_LP")
+                    "DS_E_DN:"
+                    (pu/ins "setp.lt.s32 %p_0, %r_emax, %r_emin")
+                    (pu/ins "@%p_0 bra DS_RET0"))
+              (emit-fdiv "%r_bhi18" "%r_emax" 18)
+              (emit-fdiv "%r_blo18" "%r_emin" 18)
+              (list (pu/ins "mov.f64 %fd_car, 0d0000000000000000")
+                    (pu/ins "mov.s32 %r_b, %r_bhi18")
+                    "DS_B_LP:"
+                    (pu/ins "setp.lt.s32 %p_0, %r_b, %r_blo18")
+                    (pu/ins "@%p_0 bra DS_B_DN")
+                    (pu/ins "mul.lo.s32 %r_e0, %r_b, 18")
+                    (pu/ins "add.s32 %r_e1, %r_e0, 18")
+                    (pu/ins "mov.f64 %fd_sb, 0d0000000000000000"))
+              (emit-acc-t "%fd_nm" "DS_BM")
+              (list (pu/ins "sub.s32 %r_t, %r_e0, %r_pse")
+                    (pu/ins "sub.s32 %r_t, %r_t, 33"))
+              (emit-fdiv "%r_kslo" "%r_t" 24)
+              (list (pu/ins "sub.s32 %r_t, %r_e0, %r_pse")
+                    (pu/ins "add.s32 %r_t, %r_t, 85"))
+              (emit-fdiv "%r_kshi" "%r_t" 24)
+              (list (pu/ins "max.s32 %r_kslo, %r_kslo, %r_klo")
+                    (pu/ins "min.s32 %r_kshi, %r_kshi, %r_khi")
+                    (pu/ins "mov.s32 %r_k, %r_kshi")
+                    "DS_K_LP:"
+                    (pu/ins "setp.lt.s32 %p_0, %r_k, %r_kslo")
+                    (pu/ins "@%p_0 bra DS_K_DN"))
+              (emit-twoprod-split mode t "DS_B")
+              (list (pu/ins "sub.s32 %r_k, %r_k, 1")
+                    (pu/ins "bra DS_K_LP")
+                    "DS_K_DN:"
+                    (pu/ins "add.rn.f64 %fd_car, %fd_car, %fd_sb")
+                    (pu/ins "abs.f64 %fd_ab, %fd_car")
+                    (pu/ins "add.s32 %r_t, %r_e0, 8"))
+              (emit-ldexp1 "%fd_th" "%r_t" "DS_LD")
+              (list (pu/ins "setp.ge.f64 %p_0, %fd_ab, %fd_th")
+                    (pu/ins "@%p_0 bra DS_B_DN")
+                    (pu/ins "sub.s32 %r_b, %r_b, 1")
+                    (pu/ins "bra DS_B_LP")
+                    "DS_B_DN:"
+                    (pu/ins "setp.gt.f64 %p_0, %fd_car, 0d0000000000000000")
+                    (pu/ins "setp.lt.f64 %p_1, %fd_car, 0d0000000000000000")
+                    (pu/ins "selp.s32 %r_ret, -1, 0, %p_1")
+                    (pu/ins "selp.s32 %r_ret, 1, %r_ret, %p_0")
+                    (pu/ins "bra DS_OUT")
+                    "DS_RET0:"
+                    (pu/ins "mov.s32 %r_ret, 0")
+                    "DS_OUT:"
+                    (pu/ins "st.param.s32 [ret_sgn], %r_ret")
+                    (pu/ins "ret")
+                    "}")))))
+
+  ;; Emits call to f_h100_delta_sign_<mode>(q, k, ps, m-reg, khi, klo, pse) -> %r_sgn.
+  (def- emit-call-ds ((mode str) (m-reg str)) -> (list str)
+    (list "  {"
+          "    .param .u64 pa0; .param .u64 pa1; .param .f64 pa2; .param .f64 pa3;"
+          "    .param .s32 pa4; .param .s32 pa5; .param .s32 pa6; .param .s32 pr0;"
+          "    st.param.u64 [pa0], %rd_qp; st.param.u64 [pa1], %rd_kp;"
+          (cat "    st.param.f64 [pa2], %fd_ps; st.param.f64 [pa3], " m-reg ";")
+          "    st.param.s32 [pa4], %r_khi; st.param.s32 [pa5], %r_klo; st.param.s32 [pa6], %r_pse;"
+          (cat "    call.uni (pr0), f_h100_delta_sign_" mode ", (pa0, pa1, pa2, pa3, pa4, pa5, pa6);")
+          "    ld.param.s32 %r_sgn, [pr0];"
+          "  }"))
+
+  ;; Emits exact midpoint rounding epilogue of f_h100_exact_qk_dot_<mode>_f64.
+  (def- emit-dot-round ((mode str)) -> (list str)
+    (pu/cat-lines
+      (list (pu/il (cat "mov.f64 %fd_om, 0d47EFFFFFF0000000"
+                        "|setp.ge.f64 %p_0, %fd_rhi, %fd_om|@%p_0 bra BD_OVP"
+                        "|neg.f64 %fd_nom, %fd_om"
+                        "|setp.le.f64 %p_0, %fd_rhi, %fd_nom|@%p_0 bra BD_OVN"
+                        "|cvt.rn.f32.f64 %f_r, %fd_rhi|cvt.f64.f32 %fd_f, %f_r"
+                        "|setp.ge.f64 %p_0, %fd_rhi, %fd_f|@!%p_0 bra BD_LT"
+                        "|setp.eq.f32 %p_0, %f_r, 0f7F7FFFFF|@%p_0 bra BD_OVP"
+                        "|mov.b32 %r_u, %f_r|setp.eq.f32 %p_0, %f_r, 0f00000000"
+                        "|setp.gt.f32 %p_1, %f_r, 0f00000000|add.u32 %r_up, %r_u, 1|sub.u32 %r_dn, %r_u, 1"
+                        "|selp.u32 %r_up, %r_up, %r_dn, %p_1|selp.u32 %r_up, 1, %r_up, %p_0"
+                        "|mov.b32 %f_nb, %r_up|cvt.f64.f32 %fd_nb, %f_nb"
+                        "|add.rn.f64 %fd_mid, %fd_f, %fd_nb|mul.rn.f64 %fd_mid, %fd_mid, 0d3FE0000000000000"))
+            (emit-call-ds mode "%fd_mid")
+            (pu/il (cat "setp.gt.s32 %p_0, %r_sgn, 0|@%p_0 mov.f32 %f_r, %f_nb|@%p_0 bra BD_OUT"
+                        "|setp.lt.s32 %p_0, %r_sgn, 0|@%p_0 bra BD_OUT"
+                        "|and.b32 %r_u, %r_u, 1|setp.ne.u32 %p_0, %r_u, 0|@%p_0 mov.f32 %f_r, %f_nb|bra BD_OUT"
+                        "|BD_LT:|setp.eq.f32 %p_0, %f_r, 0fFF7FFFFF|@%p_0 bra BD_OVN"
+                        "|mov.b32 %r_u, %f_r|setp.eq.f32 %p_0, %f_r, 0f00000000"
+                        "|setp.gt.f32 %p_1, %f_r, 0f00000000|sub.u32 %r_dn, %r_u, 1|add.u32 %r_up, %r_u, 1"
+                        "|selp.u32 %r_dn, %r_dn, %r_up, %p_1|selp.u32 %r_dn, 0x80000001, %r_dn, %p_0"
+                        "|mov.b32 %f_nb, %r_dn|cvt.f64.f32 %fd_nb, %f_nb"
+                        "|add.rn.f64 %fd_mid, %fd_f, %fd_nb|mul.rn.f64 %fd_mid, %fd_mid, 0d3FE0000000000000"))
+            (emit-call-ds mode "%fd_mid")
+            (pu/il (cat "setp.lt.s32 %p_0, %r_sgn, 0|@%p_0 mov.f32 %f_r, %f_nb|@%p_0 bra BD_OUT"
+                        "|setp.gt.s32 %p_0, %r_sgn, 0|@%p_0 bra BD_OUT"
+                        "|and.b32 %r_u, %r_u, 1|setp.ne.u32 %p_0, %r_u, 0|@%p_0 mov.f32 %f_r, %f_nb|bra BD_OUT"
+                        "|BD_OVP:"))
+            (emit-call-ds mode "%fd_om")
+            (pu/il (cat "setp.ge.s32 %p_0, %r_sgn, 0|selp.f32 %f_r, 0f7F800000, 0f7F7FFFFF, %p_0|bra BD_OUT"
+                        "|BD_OVN:"))
+            (emit-call-ds mode "%fd_nom")
+            (pu/il (cat "setp.le.s32 %p_0, %r_sgn, 0|selp.f32 %f_r, 0fFF800000, 0fFF7FFFFF, %p_0"
+                        "|BD_OUT:|st.param.f32 [ret_f32], %f_r|ret|}")))))
+
+  ;; Emits outlined .func f_h100_exact_qk_dot_<mode>_f64(q, k, post_scale_f64) -> f32.
+  (def- emit-exact-dot-func ((mode str)) -> (list str)
+    (let ((fn (cat "f_h100_exact_qk_dot_" mode "_f64")))
+      (pu/cat-lines
+        (list (list (cat ".func (.param .f32 ret_f32) " fn "("))
+              (b1c/fmt-params (list ".param .u64 p_q" ".param .u64 p_k" ".param .f64 p_ps"))
+              (list ")" "{")
+              (pu/il (cat ".reg .pred %p_0, %p_1, %p_nf, %p_ib, %p_fd"
+                          "|.reg .b16 %h_0, %h_1|.reg .u16 %rs_0, %rs_1"
+                          "|.reg .b32 %r_h2|.reg .u32 %r_u, %r_up, %r_dn|.reg .s32 %r_d, %r_e, %r_maxe, %r_mine, %r_khi, %r_klo, %r_k, %r_blo, %r_bhi, %r_pse, %r_sgn, %r_fd"
+                          "|.reg .u64 %rd_qp, %rd_kp, %rd_a, %rd_q1, %rd_k1, %rd_ib"
+                          "|.reg .f32 %f_q, %f_k, %f_r, %f_nb"
+                          "|.reg .f64 %fd_ps, %fd_q, %fd_k, %fd_p, %fd_bad, %fd_ib, %fd_hi, %fd_lo, %fd_bs"
+                          "|.reg .f64 %fd_s, %fd_v, %fd_e1, %fd_e2, %fd_s2, %fd_phi, %fd_nphi, %fd_plo, %fd_rhi"
+                          "|.reg .f64 %fd_om, %fd_nom, %fd_f, %fd_nb, %fd_mid"
+                          "|ld.param.u64 %rd_qp, [p_q]|ld.param.u64 %rd_kp, [p_k]|ld.param.f64 %fd_ps, [p_ps]"
+                          "|mov.f64 %fd_bad, 0d0000000000000000|setp.ne.u32 %p_nf, 0, 0"
+                          "|mov.s32 %r_maxe, -10000|mov.s32 %r_mine, 10000|mov.s32 %r_d, 0"
+                          "|BD_P1:|setp.ge.s32 %p_0, %r_d, 128|@%p_0 bra BD_P1_DN"))
+              (emit-load-prod mode "%r_d")
+              (list (pu/ins "testp.finite.f64 %p_0, %fd_p")
+                    (pu/ins "@!%p_0 add.rn.f64 %fd_bad, %fd_bad, %fd_p")
+                    (pu/ins "@!%p_0 setp.eq.u32 %p_nf, 0, 0")
+                    (pu/ins "@!%p_0 bra BD_P1_NX")
+                    (pu/ins "setp.eq.f64 %p_0, %fd_p, 0d0000000000000000")
+                    (pu/ins "@%p_0 bra BD_P1_NX"))
+              (emit-ilogb "%r_e" "%fd_p" "BD_IB1")
+              (list (pu/ins "max.s32 %r_maxe, %r_maxe, %r_e")
+                    (pu/ins "min.s32 %r_mine, %r_mine, %r_e")
+                    "BD_P1_NX:"
+                    (pu/ins "add.s32 %r_d, %r_d, 1")
+                    (pu/ins "bra BD_P1")
+                    "BD_P1_DN:"
+                    (pu/ins "@%p_nf mul.rn.f64 %fd_bad, %fd_bad, %fd_ps")
+                    (pu/ins "@%p_nf cvt.rn.f32.f64 %f_r, %fd_bad")
+                    (pu/ins "@%p_nf bra BD_OUT")
+                    (pu/ins "setp.lt.s32 %p_0, %r_maxe, %r_mine")
+                    (pu/ins "@%p_0 bra BD_RETZ"))
+              (emit-fdiv "%r_khi" "%r_maxe" 24)
+              (emit-fdiv "%r_klo" "%r_mine" 24)
+              (list (pu/ins "mov.f64 %fd_hi, 0d0000000000000000")
+                    (pu/ins "mov.f64 %fd_lo, 0d0000000000000000")
+                    (pu/ins "mov.s32 %r_k, %r_khi")
+                    "BD_K_LP:"
+                    (pu/ins "setp.lt.s32 %p_0, %r_k, %r_klo")
+                    (pu/ins "@%p_0 bra BD_K_DN"))
+              (emit-band-sum mode "BD_BS")
+              (pu/il (cat "setp.eq.f64 %p_0, %fd_bs, 0d0000000000000000|@%p_0 bra BD_K_NX"
+                          "|add.rn.f64 %fd_s, %fd_hi, %fd_bs|sub.rn.f64 %fd_v, %fd_s, %fd_hi"
+                          "|sub.rn.f64 %fd_e1, %fd_s, %fd_v|sub.rn.f64 %fd_e1, %fd_hi, %fd_e1"
+                          "|sub.rn.f64 %fd_e2, %fd_bs, %fd_v|add.rn.f64 %fd_e1, %fd_e1, %fd_e2"
+                          "|add.rn.f64 %fd_lo, %fd_lo, %fd_e1|add.rn.f64 %fd_s2, %fd_s, %fd_lo"
+                          "|sub.rn.f64 %fd_e2, %fd_s2, %fd_s|sub.rn.f64 %fd_lo, %fd_lo, %fd_e2|mov.f64 %fd_hi, %fd_s2"
+                          "|BD_K_NX:|sub.s32 %r_k, %r_k, 1|bra BD_K_LP"
+                          "|BD_K_DN:|setp.eq.f64 %p_0, %fd_hi, 0d0000000000000000"
+                          "|setp.eq.f64 %p_1, %fd_lo, 0d0000000000000000|and.pred %p_0, %p_0, %p_1|@%p_0 bra BD_RETZ"
+                          "|testp.finite.f64 %p_0, %fd_ps|setp.eq.f64 %p_1, %fd_ps, 0d0000000000000000"
+                          "|not.pred %p_0, %p_0|or.pred %p_0, %p_0, %p_1|@!%p_0 bra BD_FIN"
+                          "|mul.rn.f64 %fd_phi, %fd_hi, %fd_ps|cvt.rn.f32.f64 %f_r, %fd_phi|bra BD_OUT"
+                          "|BD_RETZ:|mul.rn.f64 %fd_phi, 0d0000000000000000, %fd_ps|cvt.rn.f32.f64 %f_r, %fd_phi|bra BD_OUT"
+                          "|BD_FIN:|mul.rn.f64 %fd_phi, %fd_hi, %fd_ps|neg.f64 %fd_nphi, %fd_phi"
+                          "|fma.rn.f64 %fd_plo, %fd_hi, %fd_ps, %fd_nphi|fma.rn.f64 %fd_plo, %fd_lo, %fd_ps, %fd_plo"
+                          "|add.rn.f64 %fd_rhi, %fd_phi, %fd_plo"))
+              (emit-ilogb "%r_pse" "%fd_ps" "BD_IBP")
+              (emit-dot-round mode)))))
+
+  ;; Emits both delta_sign and exact_qk_dot outlined .func definitions for one mode.
+  (def emit-banded-dot-funcs ((mode str)) -> (list str)
+    (append (emit-delta-sign-func mode)
+            (emit-exact-dot-func mode))))

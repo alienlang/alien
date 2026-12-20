@@ -1,0 +1,21 @@
+{
+  global:
+    alien_h100_flash_decode_lse_floats;
+    alien_h100_qkv_rope_bwd_workspace_floats;
+    alien_h100_swiglu_bwd_workspace_floats;
+    alien_h100_kvq_decode_pick_splits;
+    alien_h100_flash_decode;
+    alien_h100_fp8_quant_tensor;
+    alien_h100_fp8_quant_rowwise;
+    alien_h100_fp8_quant_transpose;
+    alien_h100_fp8_dequant;
+    alien_h100_fp8_wgmma_gemm;
+    alien_h100_qkv_rope_fwd;
+    alien_h100_qkv_rope_bwd;
+    alien_h100_swiglu_fwd;
+    alien_h100_swiglu_bwd;
+    alien_h100_kvq_write;
+    alien_h100_kvq_decode;
+  local:
+    *;
+};

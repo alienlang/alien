@@ -490,7 +490,7 @@
     "size.ext_db_mobile.loc": 21968,
     "size.ext_ml.tu_bytes": 50666111,
     "size.ext_ml_c.loc": 48617,
-    "size.ext_ml_cu.loc": 62469,
+    "size.ext_ml_cu.loc": 58922,
     "size.ext_ml_h.loc": 1151940,
     "size.ext_ml_mobile.loc": 23203,
     "size.ext_other.loc": 25761,
@@ -634,7 +634,7 @@
     "size.symbolic_lisp_o2_x64.rodata": 0,
     "size.symbolic_lisp_o2_x64.text": 236022,
     "size.tests.loc": 1618374,
-    "size.tests_non_aln.loc": 104443,
+    "size.tests_non_aln.loc": 102112,
     "size.tools.loc": 510260,
     "size.tools_non_aln.loc": 18780
   },

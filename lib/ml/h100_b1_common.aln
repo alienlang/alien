@@ -1,0 +1,231 @@
+;;; lib/ml/h100_b1_common.aln -- Shared Pure-Alien Hopper sm_90a PTX 8.5 helpers for Batch 1.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Composable PTX 8.5 helpers shared across all
+;;; 5 Hopper Batch 1 suites (Flash-Decode, FP8 Quant/WGMMA, QKV+RoPE, SwiGLU, KV-Quant):
+;;;   * 2D entry header (.reqntid bx, by, 1) and mincta header (.minnctapersm)
+;;;   * NaN-propagating max.NaN.f32, <=1-ULP Cody-Waite IEEE expf(x<=0), HW tanh.approx.f32
+;;;   * HW FP8 E4M3FN pack/unpack (cvt.rn.satfinite.e4m3x2.f32, cvt.rn.f16x2.e4m3x2)
+;;;   * FP16x2 / BF16x2 pack/unpack, ldmatrix.x4.trans, mma.m16n8k16 (f16 & bf16)
+;;;   * Streaming 64-bit / 128-bit global loads/stores and warp shuffles
+
+(module ml.h100_b1_common
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (export ptx-hdr
+          emit-f64-exp-neg
+          fmt-params
+          entry-hdr-2d
+          entry-hdr-min
+          fmax-nan
+          exp-f32-regs
+          exp-f32
+          tanh-approx
+          cvt-f32x2-e4m3x2
+          cvt-e4m3x2-f16x2
+          f16x2-unpack
+          f16x2-pack
+          bf16x2-unpack
+          bf16x2-pack
+          ld-ca-v4
+          ld-nc-v4
+          st-cs-v4
+          st-cs-v2
+          ldmatrix-x4-trans
+          mma-m16n8k16
+          shfl-down-b32
+          shfl-bfly-b32
+          shfl-bfly-mask)
+
+  ;; Formats parameter list with trailing commas on all but the last entry.
+  (def- fmt-params-loop ((ps (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      ((null (cdr ps)) (reverse (cons (cat "  " (car ps)) acc)))
+      (t (fmt-params-loop (cdr ps) (cons (cat "  " (car ps) ",") acc)))))
+
+  ;; Public parameter list formatter for PTX .entry / .func headers.
+  (def fmt-params ((ps (list str))) -> (list str)
+    (fmt-params-loop ps nil))
+
+  ;; Emits .visible .entry header with 2D .reqntid (bx, by, 1).
+  (def entry-hdr-2d ((name str) (params (list str)) (bx i64) (by i64)) -> (list str)
+    (append (list (cat ".visible .entry " name "("))
+            (fmt-params params)
+            (list ")"
+                  (cat ".reqntid " (str bx) ", " (str by) ", 1")
+                  "{")))
+
+  ;; Emits .visible .entry header with .reqntid and .minnctapersm directives.
+  (def entry-hdr-min ((name str) (params (list str)) (ntid i64) (mincta i64)) -> (list str)
+    (append (list (cat ".visible .entry " name "("))
+            (fmt-params params)
+            (list ")"
+                  (cat ".reqntid " (str ntid) ", 1, 1")
+                  (cat ".minnctapersm " (str mincta))
+                  "{")))
+
+  ;; Native Hopper NaN-propagating FP32 max.
+  (def fmax-nan ((dst str) (a str) (b str)) -> str
+    (pu/ins (cat "max.NaN.f32 " dst ", " a ", " b)))
+
+  ;; Register declarations required by exp-f32 (zero collision with caller registers).
+  (def exp-f32-regs () -> (list str)
+    (list (pu/ins ".reg .pred %p_e0, %p_e1")
+          (pu/ins ".reg .s32 %r_ek, %r_ee")
+          (pu/ins ".reg .f32 %f_ex, %f_ek, %f_er, %f_ep, %f_esc")))
+
+  ;; IEEE-754 FP32 expf(src) -> dst for src <= 0.0f (Cody-Waite + degree-7 Horner, <= 1 ULP incl. subnormals; -Inf -> 0, NaN -> NaN).
+  (def exp-f32 ((dst str) (src str)) -> (list str)
+    (list (pu/ins (cat "setp.le.f32 %p_e0, " src ", 0fC2CFF1B5"))
+          (pu/ins (cat "selp.f32 %f_ex, 0fC2D00000, " src ", %p_e0"))
+          (pu/ins "mul.f32 %f_ek, %f_ex, 0f3FB8AA3B")
+          (pu/ins "cvt.rni.f32.f32 %f_ek, %f_ek")
+          (pu/ins "cvt.rni.s32.f32 %r_ek, %f_ek")
+          (pu/ins "fma.rn.f32 %f_er, %f_ek, 0fBF317200, %f_ex")
+          (pu/ins "fma.rn.f32 %f_er, %f_ek, 0fB5BFBE8E, %f_er")
+          (pu/ins "mov.f32 %f_ep, 0f39500D01")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3AB60B61")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3C088889")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3D2AAAAB")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3E2AAAAB")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F000000")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000")
+          (pu/ins "fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000")
+          (pu/ins "setp.lt.s32 %p_e1, %r_ek, -126")
+          (pu/ins "selp.s32 %r_ee, 191, 127, %p_e1")
+          (pu/ins "add.s32 %r_ee, %r_ek, %r_ee")
+          (pu/ins "shl.b32 %r_ee, %r_ee, 23")
+          (pu/ins "mov.b32 %f_esc, %r_ee")
+          (pu/ins "mul.f32 %f_ep, %f_ep, %f_esc")
+          (pu/ins "@%p_e1 mul.f32 %f_ep, %f_ep, 0f1F800000")
+          (pu/ins (cat "selp.f32 " dst ", 0f00000000, %f_ep, %p_e0"))))
+
+  ;; Native Hopper sm_90 MUFU tanh.approx.f32 instruction.
+  (def tanh-approx ((dst str) (src str)) -> str
+    (pu/ins (cat "tanh.approx.f32 " dst ", " src)))
+
+  ;; Native Hopper hardware FP8 E4M3FN pack: (lo=f0, hi=f1) -> b16 dst.
+  (def cvt-f32x2-e4m3x2 ((dst-b16 str) (f0 str) (f1 str)) -> str
+    (pu/ins (cat "cvt.rn.satfinite.e4m3x2.f32 " dst-b16 ", " f1 ", " f0)))
+
+  ;; Native Hopper hardware FP8 E4M3FN -> FP16x2 (packed b32) conversion.
+  (def cvt-e4m3x2-f16x2 ((dst-b32 str) (src-b16 str)) -> str
+    (pu/ins (cat "cvt.rn.f16x2.e4m3x2 " dst-b32 ", " src-b16)))
+
+  ;; Unpacks packed FP16x2 b32 register into two FP32 registers using two b16 scratch regs.
+  (def f16x2-unpack ((f0 str) (f1 str) (src-b32 str) (h0 str) (h1 str)) -> (list str)
+    (list (pu/ins (cat "mov.b32 {" h0 ", " h1 "}, " src-b32))
+          (pu/ins (cat "cvt.f32.f16 " f0 ", " h0))
+          (pu/ins (cat "cvt.f32.f16 " f1 ", " h1))))
+
+  ;; Packs two FP32 registers (lo=f0, hi=f1) into FP16x2 b32 register.
+  (def f16x2-pack ((dst-b32 str) (f0 str) (f1 str)) -> str
+    (pu/ins (cat "cvt.rn.f16x2.f32 " dst-b32 ", " f1 ", " f0)))
+
+  ;; Unpacks packed BF16x2 b32 register into two FP32 registers using u32 scratch t0.
+  (def bf16x2-unpack ((f0 str) (f1 str) (src-b32 str) (t0 str)) -> (list str)
+    (list (pu/ins (cat "shl.b32 " t0 ", " src-b32 ", 16"))
+          (pu/ins (cat "mov.b32 " f0 ", " t0))
+          (pu/ins (cat "and.b32 " t0 ", " src-b32 ", 0xFFFF0000"))
+          (pu/ins (cat "mov.b32 " f1 ", " t0))))
+
+  ;; Packs two FP32 registers (lo=f0, hi=f1) into BF16x2 b32 register.
+  (def bf16x2-pack ((dst-b32 str) (f0 str) (f1 str)) -> str
+    (pu/ins (cat "cvt.rn.bf16x2.f32 " dst-b32 ", " f1 ", " f0)))
+
+  ;; 128-bit L1/L2 cached global vector load (ld.global.ca.v4.u32).
+  (def ld-ca-v4 ((r0 str) (r1 str) (r2 str) (r3 str) (ptr str)) -> str
+    (pu/ins (cat "ld.global.ca.v4.u32 {" r0 "," r1 "," r2 "," r3 "}, [" ptr "]")))
+
+  ;; 128-bit read-only non-coherent global vector load (ld.global.nc.v4.u32).
+  (def ld-nc-v4 ((r0 str) (r1 str) (r2 str) (r3 str) (ptr str)) -> str
+    (pu/ins (cat "ld.global.nc.v4.u32 {" r0 "," r1 "," r2 "," r3 "}, [" ptr "]")))
+
+  ;; 128-bit cache-streaming global vector store (st.global.cs.v4.u32).
+  (def st-cs-v4 ((ptr str) (r0 str) (r1 str) (r2 str) (r3 str)) -> str
+    (pu/ins (cat "st.global.cs.v4.u32 [" ptr "], {" r0 "," r1 "," r2 "," r3 "}")))
+
+  ;; 64-bit cache-streaming global vector store (st.global.cs.v2.u32).
+  (def st-cs-v2 ((ptr str) (r0 str) (r1 str)) -> str
+    (pu/ins (cat "st.global.cs.v2.u32 [" ptr "], {" r0 "," r1 "}")))
+
+  ;; Shared-memory ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 helper.
+  (def ldmatrix-x4-trans ((r0 str) (r1 str) (r2 str) (r3 str) (saddr str)) -> str
+    (pu/ins (cat "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {"
+                 r0 "," r1 "," r2 "," r3 "}, [" saddr "]")))
+
+  ;; Warp-level mma.sync.aligned.m16n8k16.row.col.f32.{f16|bf16}.{f16|bf16}.f32 in-place accumulate.
+  (def mma-m16n8k16 ((is-fp16 bool) (c0 str) (c1 str) (c2 str) (c3 str)
+                     (a0 str) (a1 str) (a2 str) (a3 str) (b0 str) (b1 str)) -> str
+    (let ((ty (if is-fp16 "f16" "bf16")))
+      (pu/ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." ty "." ty ".f32 {"
+                   c0 "," c1 "," c2 "," c3 "}, {" a0 "," a1 "," a2 "," a3 "}, {"
+                   b0 "," b1 "}, {" c0 "," c1 "," c2 "," c3 "}"))))
+
+  ;; Full-mask warp shuffle-down on 32-bit registers.
+  (def shfl-down-b32 ((dst str) (src str) (delta i64)) -> str
+    (pu/ins (cat "shfl.sync.down.b32 " dst ", " src ", " (str delta) ", 31, 0xffffffff")))
+
+  ;; Full-mask warp butterfly shuffle on 32-bit registers with explicit clamp.
+  (def shfl-bfly-b32 ((dst str) (src str) (delta i64) (clamp i64)) -> str
+    (pu/ins (cat "shfl.sync.bfly.b32 " dst ", " src ", " (str delta) ", " (str clamp) ", 0xffffffff")))
+
+  ;; Standard PTX 8.5 / sm_90a / 64-bit header lines.
+  (def ptx-hdr () -> (list str)
+    (h90/ptx85-hdr nil))
+
+  ;; IEEE-754 FP64 exp(x) for x <= 0 (Cody-Waite + degree-13 Horner, <= 1 ULP).
+  (def emit-f64-exp-neg ((dst-f64 str) (src-f64 str) (lbl-pfx str)) -> (list str)
+    (let ((l-nan (cat lbl-pfx "_nan"))
+          (l-zero (cat lbl-pfx "_z"))
+          (l-sub (cat lbl-pfx "_sub"))
+          (l-done (cat lbl-pfx "_dn")))
+      (list (pu/ins (cat "setp.nan.f64 %p_e0, " src-f64 ", " src-f64))
+            (pu/ins (cat "@%p_e0 bra " l-nan))
+            (pu/ins (cat "setp.le.f64 %p_e0, " src-f64 ", 0dC0874910D52D3052"))
+            (pu/ins (cat "@%p_e0 bra " l-zero))
+            (pu/ins (cat "mul.f64 %fd_e_k, " src-f64 ", 0d3FF71547652B82FE"))
+            (pu/ins "cvt.rni.f64.f64 %fd_e_k, %fd_e_k")
+            (pu/ins "cvt.rni.s32.f64 %r_e_k, %fd_e_k")
+            (pu/ins (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBFE62E42FEFA39EF, " src-f64))
+            (pu/ins "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBC7ABC9E3B39803F, %fd_e_r")
+            (pu/ins "mov.f64 %fd_e_p, 0d3DE6124613A86D09")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E21EED8EFF8D898")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E5AE64567F544E4")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E927E4FB7789F5C")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EC71DE3A556C734")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EFA01A01A01A01A")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F2A01A01A01A01A")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F56C16C16C16C17")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F81111111111111")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FA5555555555555")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FC5555555555555")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FE0000000000000")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
+            (pu/ins "setp.lt.s32 %p_e1, %r_e_k, -1022")
+            (pu/ins (cat "@%p_e1 bra " l-sub))
+            (pu/ins "add.s32 %r_e_e, %r_e_k, 1023")
+            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
+            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
+            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
+            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, %fd_e_sc"))
+            (pu/ins (cat "bra " l-done))
+            (cat l-sub ":")
+            (pu/ins "add.s32 %r_e_e, %r_e_k, 1535")
+            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
+            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
+            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
+            (pu/ins "mul.f64 %fd_e_p, %fd_e_p, %fd_e_sc")
+            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, 0d1FF0000000000000"))
+            (pu/ins (cat "bra " l-done))
+            (cat l-zero ":")
+            (pu/ins (cat "mov.f64 " dst-f64 ", 0d0000000000000000"))
+            (pu/ins (cat "bra " l-done))
+            (cat l-nan ":")
+            (pu/ins (cat "mov.f64 " dst-f64 ", 0d7FF8000000000000"))
+            (cat l-done ":"))))
+
+  ;; Explicit-mask warp butterfly shuffle on 32-bit registers (e.g., 16-lane subwarp 0x0000FFFF).
+  (def shfl-bfly-mask ((dst str) (src str) (delta i64) (clamp i64) (mask str)) -> str
+    (pu/ins (cat "shfl.sync.bfly.b32 " dst ", " src ", " (str delta) ", " (str clamp) ", " mask))))
