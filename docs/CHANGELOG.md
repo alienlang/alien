@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **[AlienTouch](TOUCH.md) Wave 2B Pure-`.aln` Conversion (`71a8d2dd5f`):** Retired `-541` net non-`.aln` LOC across `ext/touch/{core,web}/`, passing `-10,287` cumulative non-`.aln` LOC retired across Mobile.
 - **Zero-GC `c-ptr` Leaf `--lib` & Closed-World Dead-Runtime Shaking (`9f559bb076`):** Shrank Wasm32 `leaf_cptr.wasm` to `8,748 B` and hit `1.39-1.69 ns/call` on x86-64 across Wasm32, x86-64, and AArch64.
 - **728th Verified Perf Merge (`#1074`, `5f8011d9ec`) & Web E2E Pure-`.aln` Conversion (`1d461e4860`):** Swept `21/21 #1` across `sysid` (`sindy 37.3x` Clang), `survival` (`km 15.6x` GCC), `queue_rely` (`design 7.87x` Clang), `mvg` (`lo_ransac 19.8x` GCC), `fmm_levelset` (`fmm 1.39x #1` vs GCC), and `regcsv` (`6/6 #1`), and converted `tests/web/*.mjs` E2E suites to pure `.aln`.
 - **Pure-`.aln` Burn-Down Waves & OTel Precision (`bd96d51a6a`, `7352e89750`, `6fe92b64bb`):** Retired `-1,362` C/H LOC in OS Wave 2C (`leaf_security_test.c` & `desktop_hw_vmm_interactive.c` -> pure `.aln`) and `-662` net non-`.aln` LOC in DB-Mobile Core Wave 2A, plus `OtelU64` masking & `ExpHistogram` `log2` precision hardening.
