@@ -28,6 +28,15 @@ extern i64 ktpm_leaf_build_nv_define(u8 *params, i64 plen, const u8 *inb, i64 il
 extern i64 ktpm_leaf_parse_pub(const u8 *rsp, i64 rsp_len, i64 rlen, i64 kind, u8 *out, i64 out_len);
 extern i64 ktpm_leaf_pcr_sel_parse(const u8 *rp, i64 rplen, u8 *io, i64 iolen, i64 mode);
 extern i64 ktpm_leaf_validate_stage1_handles(const u8 *inb, i64 ilen);
+extern i64 ktpm_leaf_build_create_seed(const u8 *seed, i64 slen, const u8 *pub, i64 plen, u8 *out, i64 olen);
+extern i64 ktpm_leaf_parse_create_rsp(const u8 *rp, i64 rcap, i64 rplen, i64 cap);
+extern i64 ktpm_leaf_check_marker(const u8 *mkb, i64 mlen, i64 nv_ctr, i64 locked);
+extern i64 ktpm_leaf_pack_create_primary(const u8 *srk_pub, i64 slen, u8 *params, i64 plen);
+extern i64 ktpm_leaf_pack_hmac_req(u8 *req, i64 rlen, const u8 *meta, i64 mlen, const u8 *hs, i64 hslen);
+extern i64 ktpm_leaf_pack_nv_cmd(const u8 *name, i64 nlen, const u8 *data, i64 dlen, u8 *out, i64 olen);
+extern i64 ktpm_leaf_check_nv_read_rsp(const u8 *rp, i64 rplen, i64 sz, u8 *out, i64 olen);
+extern i64 ktpm_leaf_unseal_rc_map(i64 step, i64 trc, i64 has_seed);
+extern i64 ktpm_leaf_stage1_classify(i64 mask, i64 ctr_a, i64 fr_a, i64 mk_a);
 
 /* ---- TPM 2.0 Constants ---- */
 #define KTPM_SU_CLEAR 0x0000u
@@ -92,7 +101,6 @@ static u32 ktpm_be32(const u8 *p) {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 }
 static u64 ktpm_be64(const u8 *p) { return ((u64)ktpm_be32(p) << 32) | (u64)ktpm_be32(p + 4); }
-static u64 ktpm_le64(const u8 *p) { u64 v; __builtin_memcpy(&v, p, 8); return v; }
 static void ktpm_wr16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)(v & 0xFFu); }
 static void ktpm_wr32(u8 *p, u32 v) {
     p[0] = (u8)(v >> 24); p[1] = (u8)((v >> 16) & 0xFFu);
@@ -257,15 +265,17 @@ static i64 ktpm_cmd_hmac(ktpm_sess_t *s, u32 cc, const u32 *handles, u32 nhandle
                          u32 rsp_nhandles, const u8 **rsp_params, u32 *rsp_plen) {
     static u8 req_buf[116 + 4100];
     if (nhandles > 8u || hnames_len > 4100u || plen > 4100u - hnames_len) return AOS_EINVAL;
-    ktpm_zero(req_buf, 116u);
-    ktpm_wr_le32(req_buf + 0, cc);
-    ktpm_wr_le32(req_buf + 4, nhandles);
-    ktpm_wr_le32(req_buf + 8, hnames_len);
-    ktpm_wr_le32(req_buf + 12, plen);
-    ktpm_wr_le32(req_buf + 16, s->handle);
-    ktpm_cpy(req_buf + 20, s->nonce_caller, 32);
-    ktpm_cpy(req_buf + 52, s->nonce_tpm, 32);
-    for (u32 i = 0; i < nhandles; i++) ktpm_wr_le32(req_buf + 84 + i * 4u, handles[i]);
+    u8 meta[84];
+    ktpm_wr_le32(meta + 0, cc);
+    ktpm_wr_le32(meta + 4, nhandles);
+    ktpm_wr_le32(meta + 8, hnames_len);
+    ktpm_wr_le32(meta + 12, plen);
+    ktpm_wr_le32(meta + 16, s->handle);
+    ktpm_cpy(meta + 20, s->nonce_caller, 32);
+    ktpm_cpy(meta + 52, s->nonce_tpm, 32);
+    if (ktpm_leaf_pack_hmac_req(req_buf, 116, meta, sizeof meta,
+                                handles ? (const u8 *)handles : meta, (i64)(nhandles * 4u)) != 0)
+        return AOS_EINVAL;
     if (hnames_len > 0) ktpm_cpy(req_buf + 116, hnames, hnames_len);
     if (plen > 0) ktpm_cpy(req_buf + 116 + hnames_len, params, plen);
     i64 clen = ktpm_leaf_build_cmd_hmac(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf,
@@ -350,26 +360,32 @@ static i64 ktpm_nv_read_public(u32 handle, ktpm_nv_info_t *info) {
     return 0;
 }
 
+_Static_assert(KTPM_RH_OWNER == 0x40000001u && KTPM_ALG_SHA256 == 0x000Bu &&
+                   KTPM_RC_VALUE == 0x84u && KTPM_RC_PCR_CHANGED == 0x127u && KTPM_RC_POLICY_FAIL == 0x99Du &&
+                   KTPMA_NV_WRITTEN == (1u << 29) && KTPMA_NV_WRITELOCKED == (1u << 11),
+               "TPM constants ABI mismatch with capstone_tpm_leaves.aln");
+
 static i64 ktpm_nv_read(ktpm_sess_t *s, u32 handle, const u8 nv_name[34], u16 size, u8 *out) {
     u32 hs[2] = {KTPM_RH_OWNER, handle};
-    u8 hn[38], params[4];
-    ktpm_wr32(hn, KTPM_RH_OWNER); ktpm_cpy(hn + 4, nv_name, 34);
-    ktpm_wr16(params, size); ktpm_wr16(params + 2, 0u);
-    const u8 *rp = NULL; u32 rplen = 0;
-    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_NV_READ, hs, 2, hn, 38, params, 4, 0, &rp, &rplen);
+    u8 buf[304];
+    ktpm_wr_le32(buf + 0, 0u);
+    ktpm_wr_le32(buf + 4, (u32)size);
+    if (ktpm_leaf_pack_nv_cmd(nv_name, 34, buf, 0, buf, sizeof buf) != 4) return AOS_EINVAL;
+    const u8 *rp = NULL;
+    u32 rplen = 0;
+    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_NV_READ, hs, 2, buf, 38, buf + 40, 4, 0, &rp, &rplen);
     if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
-    if (rplen < 2u || (u32)size > rplen - 2u || ktpm_be16(rp) != size) return AOS_ETPM_TAMPER;
-    ktpm_cpy(out, rp + 2, size);
-    return 0;
+    return ktpm_leaf_check_nv_read_rsp(rp, (i64)rplen, (i64)size, out, (i64)size) == 0 ? 0 : AOS_ETPM_TAMPER;
 }
 
 static i64 ktpm_nv_write(ktpm_sess_t *s, u32 handle, const u8 nv_name[34], const u8 *data, u16 size) {
     u32 hs[2] = {KTPM_RH_OWNER, handle};
-    u8 hn[38], params[260];
-    if ((u32)size > sizeof(params) - 4u) return AOS_EINVAL;
-    ktpm_wr32(hn, KTPM_RH_OWNER); ktpm_cpy(hn + 4, nv_name, 34);
-    ktpm_wr16(params, size); ktpm_cpy(params + 2, data, size); ktpm_wr16(params + 2u + size, 0u);
-    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_NV_WRITE, hs, 2, hn, 38, params, 4u + size, 0, NULL, NULL);
+    u8 buf[304];
+    ktpm_wr_le32(buf + 0, 1u);
+    ktpm_wr_le32(buf + 4, 0u);
+    i64 plen = ktpm_leaf_pack_nv_cmd(nv_name, 34, data, (i64)size, buf, sizeof buf);
+    if (plen < 0) return AOS_EINVAL;
+    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_NV_WRITE, hs, 2, buf, 38, buf + 40, (u32)plen, 0, NULL, NULL);
     return rc == 0 ? 0 : (rc < 0 ? rc : AOS_ETPM_FAULT);
 }
 
@@ -378,8 +394,10 @@ static i64 ktpm_nv_define(ktpm_sess_t *s, u32 handle, u32 attrs, const u8 *pol, 
     u32 hs[1] = {KTPM_RH_OWNER};
     u8 hn[4], inb[44], params[80];
     ktpm_wr32(hn, KTPM_RH_OWNER);
-    ktpm_wr_le32(inb, handle); ktpm_wr_le32(inb + 4, attrs);
-    ktpm_wr_le16(inb + 8, dsz); ktpm_wr_le16(inb + 10, pol_len);
+    ktpm_wr_le32(inb, handle);
+    ktpm_wr_le32(inb + 4, attrs);
+    ktpm_wr_le16(inb + 8, dsz);
+    ktpm_wr_le16(inb + 10, pol_len);
     if (pol_len > 0) ktpm_cpy(inb + 12, pol, pol_len);
     i64 plen = ktpm_leaf_build_nv_define(params, sizeof params, inb, (i64)(12u + pol_len));
     if (plen < 0) return AOS_EINVAL;
@@ -389,9 +407,11 @@ static i64 ktpm_nv_define(ktpm_sess_t *s, u32 handle, u32 attrs, const u8 *pol, 
 
 static i64 ktpm_nv_simple_owner(ktpm_sess_t *s, u32 cc, u32 handle, const u8 name[34], const u8 *p, u32 plen) {
     u32 hs[2] = {KTPM_RH_OWNER, handle};
-    u8 hn[38];
-    ktpm_wr32(hn, KTPM_RH_OWNER); ktpm_cpy(hn + 4, name, 34);
-    i64 rc = ktpm_cmd_hmac(s, cc, hs, 2, hn, 38, p, plen, 0, NULL, NULL);
+    u8 buf[304];
+    ktpm_wr_le32(buf + 0, 2u);
+    ktpm_wr_le32(buf + 4, 0u);
+    if (ktpm_leaf_pack_nv_cmd(name, 34, buf, 0, buf, sizeof buf) != 0) return AOS_EINVAL;
+    i64 rc = ktpm_cmd_hmac(s, cc, hs, 2, buf, 38, p, plen, 0, NULL, NULL);
     return rc == 0 ? 0 : (rc < 0 ? rc : AOS_ETPM_FAULT);
 }
 
@@ -401,29 +421,34 @@ static i64 ktpm_nv_increment_policy(u32 handle) {
     u32 rlen = 0;
     i64 cl = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 2, KTPM_CC_POLICY_COMMANDCODE, ps.handle, KTPM_CC_NV_INCREMENT);
     if (ktpm_transact(g_tpm_cmd_buf, (u32)cl, g_tpm_rsp_buf, &rlen) != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != 0) {
-        ktpm_flush_context(ps.handle); return AOS_ETPM_FAULT;
+        ktpm_flush_context(ps.handle);
+        return AOS_ETPM_FAULT;
     }
     cl = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 5, KTPM_CC_NV_INCREMENT, handle, ps.handle);
     if (ktpm_transact(g_tpm_cmd_buf, (u32)cl, g_tpm_rsp_buf, &rlen) != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != 0) {
-        ktpm_flush_context(ps.handle); return AOS_ETPM_FAULT;
+        ktpm_flush_context(ps.handle);
+        return AOS_ETPM_FAULT;
     }
     return 0;
 }
 
 static i64 ktpm_pcr_extend(ktpm_sess_t *s, u32 pcr_idx, const u8 digest[32]) {
     u32 hs[1] = {pcr_idx};
-    u8 hn[4], params[38];
-    ktpm_wr32(hn, pcr_idx); ktpm_wr32(params, 1u); ktpm_wr16(params + 4, KTPM_ALG_SHA256);
-    ktpm_cpy(params + 6, digest, 32);
-    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_PCR_EXTEND, hs, 1, hn, 4, params, 38, 0, NULL, NULL);
+    u8 buf[304];
+    ktpm_wr_le32(buf + 0, 3u);
+    ktpm_wr_le32(buf + 4, pcr_idx);
+    if (ktpm_leaf_pack_nv_cmd(buf, 0, digest, 32, buf, sizeof buf) != 38) return AOS_EINVAL;
+    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_PCR_EXTEND, hs, 1, buf, 4, buf + 40, 38, 0, NULL, NULL);
     return rc == 0 ? 0 : (rc < 0 ? rc : AOS_ETPM_FAULT);
 }
 
 static i64 ktpm_pcr_read_range(ktpm_sess_t *s, u32 lo, u32 hi, u8 out_lo[32], u8 out_hi[32]) {
     u8 io[80];
-    io[0] = (u8)lo; io[1] = (u8)hi;
+    io[0] = (u8)lo;
+    io[1] = (u8)hi;
     if (ktpm_leaf_pcr_sel_parse(io, 0, io, sizeof io, 0) != 10) return AOS_EINVAL;
-    const u8 *rp = NULL; u32 rplen = 0;
+    const u8 *rp = NULL;
+    u32 rplen = 0;
     i64 rc = ktpm_cmd_hmac(s, KTPM_CC_PCR_READ, NULL, 0, NULL, 0, io, 10, 0, &rp, &rplen);
     if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
     i64 mode = (lo == hi) ? 1 : 2;
@@ -431,10 +456,6 @@ static i64 ktpm_pcr_read_range(ktpm_sess_t *s, u32 lo, u32 hi, u8 out_lo[32], u8
     ktpm_cpy(out_lo, io + 16, 32);
     if (mode == 2 && out_hi) ktpm_cpy(out_hi, io + 48, 32);
     return 0;
-}
-
-static int ktpm_is_policy_fail_rc(u32 rc) {
-    return rc == KTPM_RC_VALUE || rc == KTPM_RC_PCR_CHANGED || rc == KTPM_RC_POLICY_FAIL;
 }
 
 /* Executes PolicyPCR(PCR12=0^32) -> PolicyCommandCode(Unseal) -> TPM2_Unseal(TPM_H_SEED).
@@ -447,39 +468,38 @@ static i64 ktpm_unseal_seed_impl(u8 *seed_out) {
         return AOS_ETPM_FAULT;
     }
     i64 ret = AOS_ETPM_FAULT;
+    i64 hs = seed_out ? 1 : 0;
     int need_flush = 1;
     u32 rlen = 0;
-    i64 cl = ktpm_leaf_build_pol_pcr(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, ps.handle,
-                                     g_tpm_sha_scratch, sizeof g_tpm_sha_scratch);
-    if (cl < 0 || ktpm_transact(g_tpm_cmd_buf, (u32)cl, g_tpm_rsp_buf, &rlen) != 0) {
-        ret = seed_out ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
-        goto out;
-    }
-    u32 trc = ktpm_be32(g_tpm_rsp_buf + 6);
-    if (trc != KTPM_RC_SUCCESS) {
-        ret = (seed_out || ktpm_is_policy_fail_rc(trc)) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
-        goto out;
-    }
-    cl = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 2, KTPM_CC_POLICY_COMMANDCODE, ps.handle, KTPM_CC_UNSEAL);
-    if (ktpm_transact(g_tpm_cmd_buf, (u32)cl, g_tpm_rsp_buf, &rlen) != 0) goto out;
-    trc = ktpm_be32(g_tpm_rsp_buf + 6);
-    if (trc != KTPM_RC_SUCCESS) {
-        ret = (!seed_out && ktpm_is_policy_fail_rc(trc)) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
-        goto out;
-    }
-    cl = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 4, KTPM_CC_UNSEAL, TPM_H_SEED, ps.handle);
-    if (ktpm_transact(g_tpm_cmd_buf, (u32)cl, g_tpm_rsp_buf, &rlen) != 0) {
-        ret = seed_out ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
-        goto out;
-    }
-    trc = ktpm_be32(g_tpm_rsp_buf + 6);
-    if (trc != KTPM_RC_SUCCESS) {
-        ret = (seed_out || ktpm_is_policy_fail_rc(trc)) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
-        goto out;
+    i64 cls[3] = {
+        ktpm_leaf_build_pol_pcr(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, ps.handle,
+                                g_tpm_sha_scratch, sizeof g_tpm_sha_scratch),
+        0,
+        0
+    };
+    for (i64 step = 0; step < 3; ++step) {
+        if (step == 1)
+            cls[1] = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 2,
+                                         KTPM_CC_POLICY_COMMANDCODE, ps.handle, KTPM_CC_UNSEAL);
+        else if (step == 2)
+            cls[2] = ktpm_leaf_build_cmd(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf, 4,
+                                         KTPM_CC_UNSEAL, TPM_H_SEED, ps.handle);
+        if (cls[step] < 0 || ktpm_transact(g_tpm_cmd_buf, (u32)cls[step], g_tpm_rsp_buf, &rlen) != 0) {
+            ret = (step != 1 && hs) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
+            goto out;
+        }
+        i64 mapped = ktpm_leaf_unseal_rc_map(step, (i64)ktpm_be32(g_tpm_rsp_buf + 6), hs);
+        if (mapped != 0) {
+            ret = (mapped == 1) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
+            goto out;
+        }
     }
     need_flush = 0;
     if (seed_out) {
-        if (rlen < 48u || ktpm_be16(g_tpm_rsp_buf + 14) != 32u) { ret = AOS_ETPM_TAMPER; goto out; }
+        if (rlen < 48u || ktpm_be16(g_tpm_rsp_buf + 14) != 32u) {
+            ret = AOS_ETPM_TAMPER;
+            goto out;
+        }
         ktpm_cpy(seed_out, g_tpm_rsp_buf + 16, 32);
     }
     ret = 0;
@@ -501,7 +521,7 @@ static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 pp[192]) {
     const u8 *rp = NULL; u32 rplen = 0;
 
     /* Step 1: CreatePrimary(SRK) + EvictControl -> TPM_H_SRK */
-    ktpm_wr16(params, 4u); ktpm_wr16(params + 6, 26u); ktpm_cpy(params + 8, srk_pub, 26u);
+    if (ktpm_leaf_pack_create_primary(srk_pub, 26, params, sizeof params) != 40) goto out;
     i64 rc = ktpm_cmd_hmac(s, KTPM_CC_CREATE_PRIMARY, hs1, 1, hn1, 4, params, 40u, 1, &rp, &rplen);
     if (rc != 0) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
     u32 srk_th = ktpm_be32(g_tpm_rsp_buf + 10);
@@ -518,18 +538,23 @@ static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 pp[192]) {
     ktpm_cpy(raw_seed, rp + 2, 32);
     ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
 
-    ktpm_zero(params, sizeof params);
-    ktpm_wr16(params, 36u); ktpm_wr16(params + 4, 32u); ktpm_cpy(params + 6, raw_seed, 32);
+    if (ktpm_leaf_build_create_seed(raw_seed, 32, seed_pub, 46, params, sizeof params) != 92) {
+        ktpm_zero(raw_seed, 32);
+        goto out;
+    }
     ktpm_zero(raw_seed, 32);
-    ktpm_wr16(params + 38, 46u); ktpm_cpy(params + 40, seed_pub, 46u);
     rc = ktpm_cmd_hmac(s, KTPM_CC_CREATE, hs2, 1, srk_name, 34, params, 92u, 0, &rp, &rplen);
     ktpm_zero(params, sizeof params);
-    if (rc != 0 || rplen < 6u) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
-    u16 priv_len = ktpm_be16(rp);
-    if ((u32)priv_len > rplen - 2u || (rplen - 2u - (u32)priv_len) < 2u) { ret = AOS_ETPM_TAMPER; goto out; }
-    u16 opub_len = ktpm_be16(rp + 2u + priv_len);
-    u32 load_len = 4u + (u32)priv_len + (u32)opub_len;
-    if ((u32)opub_len > rplen - 4u - (u32)priv_len || load_len > sizeof(params)) { ret = AOS_ETPM_TAMPER; goto out; }
+    if (rc != 0) {
+        ret = rc < 0 ? rc : AOS_ETPM_FAULT;
+        goto out;
+    }
+    i64 load_len_i = ktpm_leaf_parse_create_rsp(rp, (i64)rplen, (i64)rplen, (i64)sizeof params);
+    if (load_len_i < 0) {
+        ret = (load_len_i == -2) ? AOS_ETPM_FAULT : AOS_ETPM_TAMPER;
+        goto out;
+    }
+    u32 load_len = (u32)load_len_i;
 
     ktpm_cpy(params, rp, load_len);
     ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
@@ -625,63 +650,70 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
 
     int need_cleanup = 0, need_provision = 0;
     u64 svn_base = 0, nv_counter = 0;
-    if (mask == 0u) {
+    i64 cls = ktpm_leaf_stage1_classify((i64)mask, (i64)ctr_i.attrs, (i64)fresh_i.attrs, (i64)mk_i.attrs);
+    if (cls < 0) {
+        static const char *const cls_r[3] = {"s4_ctr_unwritten", "s5_unwritten", "s6_marker_unwritten"};
+        ktpm_flush_context(hs.handle);
+        *err_tag = "ERR_TPM_TAMPERED";
+        *err_reason = cls_r[(-cls - 1) < 3 ? (-cls - 1) : 0];
+        return AOS_ETPM_TAMPER;
+    }
+    if (cls == 1) {
         need_provision = 1;
-    } else if (mask == 1u || mask == 3u || mask == 7u) {
+    } else if (cls == 2) {
         need_cleanup = need_provision = 1;
-    } else if (mask == 15u) {
-        if (!(ctr_i.attrs & KTPMA_NV_WRITTEN)) {
-            ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s4_ctr_unwritten"; return AOS_ETPM_TAMPER;
-        }
-        if (fresh_i.attrs & KTPMA_NV_WRITTEN) {
-            u8 fbuf[112];
-            i64 rc = ktpm_nv_read(&hs, TPM_H_FRESH, fresh_i.name, 112u, fbuf);
-            if (rc != 0) {
-                ktpm_flush_context(hs.handle);
-                *err_tag = (rc == AOS_ETPM_TAMPER) ? "ERR_TPM_TAMPERED" : "ERR_TPM_FAULT";
-                *err_reason = "s4_fresh_read"; return rc;
-            }
-            if (!ktpm_is_all_zero(fbuf, 112)) {
-                ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s4_fresh_noninit"; return AOS_ETPM_TAMPER;
-            }
+    } else if (cls == 3) {
+        u8 fbuf[112];
+        i64 rc = ktpm_nv_read(&hs, TPM_H_FRESH, fresh_i.name, 112u, fbuf);
+        if (rc != 0 || !ktpm_is_all_zero(fbuf, 112)) {
+            ktpm_flush_context(hs.handle);
+            *err_tag = (rc != 0 && rc != AOS_ETPM_TAMPER) ? "ERR_TPM_FAULT" : "ERR_TPM_TAMPERED";
+            *err_reason = rc != 0 ? "s4_fresh_read" : "s4_fresh_noninit";
+            return rc != 0 ? rc : AOS_ETPM_TAMPER;
         }
         need_cleanup = need_provision = 1;
     } else {
-        if (!(ctr_i.attrs & KTPMA_NV_WRITTEN) || !(fresh_i.attrs & KTPMA_NV_WRITTEN)) {
-            ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s5_unwritten"; return AOS_ETPM_TAMPER;
-        }
         u8 ctr_b[8], mkb[16];
         i64 rc = ktpm_nv_read(&hs, TPM_H_CTR_SVN, ctr_i.name, 8u, ctr_b);
         if (rc != 0) {
             ktpm_flush_context(hs.handle);
             *err_tag = (rc == AOS_ETPM_TAMPER) ? "ERR_TPM_TAMPERED" : "ERR_TPM_FAULT";
-            *err_reason = "ctr_read"; return rc;
+            *err_reason = "ctr_read";
+            return rc;
         }
         nv_counter = ktpm_be64(ctr_b);
-        if (!(mk_i.attrs & KTPMA_NV_WRITELOCKED)) {
+        if (cls == 4) {
             u8 fbuf[112];
             if (ktpm_nv_read(&hs, TPM_H_FRESH, fresh_i.name, 112u, fbuf) != 0 || !ktpm_is_all_zero(fbuf, 112)) {
-                ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s5_fresh_noninit"; return AOS_ETPM_TAMPER;
+                ktpm_flush_context(hs.handle);
+                *err_tag = "ERR_TPM_TAMPERED";
+                *err_reason = "s5_fresh_noninit";
+                return AOS_ETPM_TAMPER;
             }
             if ((mk_i.attrs & KTPMA_NV_WRITTEN) &&
                 (ktpm_nv_read(&hs, TPM_H_MARKER, mk_i.name, 16u, mkb) != 0 ||
-                 !ktpm_ct_eq(mkb, (const u8 *)"AOSV21M1", 8) || ktpm_le64(mkb + 8) != nv_counter)) {
-                ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s5_marker_mismatch"; return AOS_ETPM_TAMPER;
+                 ktpm_leaf_check_marker(mkb, sizeof mkb, (i64)nv_counter, 0) < 0)) {
+                ktpm_flush_context(hs.handle);
+                *err_tag = "ERR_TPM_TAMPERED";
+                *err_reason = "s5_marker_mismatch";
+                return AOS_ETPM_TAMPER;
             }
             need_cleanup = need_provision = 1;
         } else {
-            if (!(mk_i.attrs & KTPMA_NV_WRITTEN)) {
-                ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s6_marker_unwritten"; return AOS_ETPM_TAMPER;
-            }
             if ((rc = ktpm_nv_read(&hs, TPM_H_MARKER, mk_i.name, 16u, mkb)) != 0) {
                 ktpm_flush_context(hs.handle);
                 *err_tag = (rc == AOS_ETPM_TAMPER) ? "ERR_TPM_TAMPERED" : "ERR_TPM_FAULT";
-                *err_reason = "s6_marker_read"; return rc;
+                *err_reason = "s6_marker_read";
+                return rc;
             }
-            svn_base = ktpm_le64(mkb + 8);
-            if (!ktpm_ct_eq(mkb, (const u8 *)"AOSV21M1", 8) || nv_counter < svn_base) {
-                ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "s6_marker_invalid"; return AOS_ETPM_TAMPER;
+            i64 sb_i = ktpm_leaf_check_marker(mkb, sizeof mkb, (i64)nv_counter, 1);
+            if (sb_i < 0) {
+                ktpm_flush_context(hs.handle);
+                *err_tag = "ERR_TPM_TAMPERED";
+                *err_reason = "s6_marker_invalid";
+                return AOS_ETPM_TAMPER;
             }
+            svn_base = (u64)sb_i;
         }
     }
 
@@ -722,10 +754,11 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
             ktpm_flush_context(hs.handle); *err_reason = "post_prov_read"; return AOS_ETPM_FAULT;
         }
         nv_counter = ktpm_be64(ctr_b);
-        svn_base = ktpm_le64(mkb + 8);
-        if (!ktpm_ct_eq(mkb, (const u8 *)"AOSV21M1", 8) || nv_counter < svn_base) {
+        i64 sb_i = ktpm_leaf_check_marker(mkb, sizeof mkb, (i64)nv_counter, 1);
+        if (sb_i < 0) {
             ktpm_flush_context(hs.handle); *err_tag = "ERR_TPM_TAMPERED"; *err_reason = "post_prov_marker_invalid"; return AOS_ETPM_TAMPER;
         }
+        svn_base = (u64)sb_i;
     }
 
     g_tpm_svn_base = svn_base;

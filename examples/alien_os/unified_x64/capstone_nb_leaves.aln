@@ -212,9 +212,211 @@
         (put-u64! out 24 (load-u64 pg 92))
         (return 1)))))
 
-;; Full Ring-0 NetBroker Typed Alien-S leaf module (8 leaves).
+;; NetBroker pool slot state machine, virtqueue desc map ops, and SYS_BLK_IO NET_OP_*_IDX validator.
+(def xa-nb-slot-src ()
+  '(;; Per-slot state machine over g_net_slots[64] (40 B/slot: state@0, tx_len@2, rx_len@4, owner_tx_id@6,
+    ;; slot_gen@8, drv_gen@16, q_epoch@24, owner_tx_gen@32).
+    ;; op: 0=boot_init, 1=retire_or_free(a0=idx), 2=find_free().
+    (def knb_leaf_slot_ops ((slots (slice u8 mut)) (op i64) (a0 i64) (a1 i64)) -> i64
+      (if (< (len slots) 2560) (return -1))
+      (if (= op 0)
+        (let ((i i64 0))
+          (while (< i 2560) (put-u64! slots i 0) (set! i (+ i 8)))
+          (set! i 0)
+          (while (< i 64) (put-u32! slots (+ (* i 40) 8) 1) (set! i (+ i 1)))
+          (return 0)))
+      (if (= op 1)
+        (progn
+          (if (u>= a0 64) (return -1))
+          (let* ((o i64 (* a0 40)) (g i64 (load-u32 slots (+ o 8))))
+            (put-u16! slots (+ o 2) 0) (put-u16! slots (+ o 4) 0)
+            (put-u16! slots (+ o 6) 0) (put-u64! slots (+ o 32) 0)
+            (if (>= (+ g 1) 8388607)
+              (progn (put-u32! slots (+ o 8) 8388607) (put! slots o 7))
+              (progn (put-u32! slots (+ o 8) (+ g 1)) (put! slots o 0)))
+            (return 0))))
+      (if (= op 2)
+        (let ((i i64 0))
+          (while (< i 64)
+            (let ((o i64 (* i 40)))
+              (if (and (= (at slots o) 0) (< (load-u32 slots (+ o 8)) 8388607)) (return i)))
+            (set! i (+ i 1)))
+          (return -1)))
+      (return -1))
+
+    ;; Virtqueue descriptor-to-slot map ops over i32[n]: op=0 reset all to -1, op=1 find first < 0.
+    (def knb_leaf_desc_map_op ((maps (slice u8 mut)) (op i64) (n i64)) -> i64
+      (if (or (< n 0) (> (shl n 2) (len maps))) (return -1))
+      (if (= op 0)
+        (let ((i i64 0))
+          (while (< i n) (put-u32! maps (shl i 2) 4294967295) (set! i (+ i 1)))
+          (return 0)))
+      (if (= op 1)
+        (let ((i i64 0))
+          (while (< i n)
+            (if (>= (load-u32 maps (shl i 2)) 2147483648) (return i))
+            (set! i (+ i 1)))
+          (return -1)))
+      (return -1))
+
+    ;; Validates SYS_BLK_IO NET_OP_TX_IDX/RX_IDX slot ownership against g_net_slots[64].
+    ;; meta[0..32): op(8) arg(8) caller_dom_gen(8) live_q_epoch(8). Returns owner_tx_id (>=0) or -1.
+    (def knb_leaf_check_net_idx_slot ((slots (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len slots) 2560) (< (len meta) 32)) (return -1))
+      (let* ((op i64 (load-u64 meta 0)) (arg i64 (load-u64 meta 8))
+             (si i64 (bit-and arg 255)) (agen i64 (bit-and (shr arg 8) 16777215))
+             (expect i64 (if (= op 7) 1 4)))
+        (if (or (!= (shr arg 32) 0) (>= si 64) (= agen 0) (>= agen 8388607)) (return -1))
+        (let ((o i64 (* si 40)))
+          (if (or (!= (at slots o) expect) (!= (load-u32 slots (+ o 8)) agen)
+                  (!= (load-u64 slots (+ o 16)) (load-u64 meta 16))
+                  (!= (load-u64 slots (+ o 24)) (load-u64 meta 24)))
+            (return -1))
+          (return (load-u16 slots (+ o 6))))))
+
+    ;; Builds 4096-B cap_ipc_env page + 32-B ring32 desc at hdr[64..96); returns encoded IPC msg word.
+    ;; hdr[0..64): op(2) err(2) rtag(2) is_rep(2) src_dom(4) mk1(1) prov(1) rsv(2) src_gen(8) arg0(8) arg1(8) arg3(8) rtok(8) rsv(8).
+    (def knb_leaf_build_ipc_env ((pg (slice u8 mut)) (pl (slice u8)) (hdr (slice u8 mut))) -> i64
+      (let ((plen i64 (len pl)))
+        (if (or (< (len pg) 4096) (< (len hdr) 96) (> plen 4024)) (return -1))
+        (let ((z i64 0)) (while (< z 4096) (put-u64! pg z 0) (set! z (+ z 8))))
+        (let* ((op i64 (load-u16 hdr 0)) (err i64 (load-u16 hdr 2))
+               (rtag i64 (bit-and (load-u16 hdr 4) 16383)) (is_rep i64 (load-u16 hdr 6))
+               (sdom i64 (load-u32 hdr 8)) (sgen i64 (load-u64 hdr 16))
+               (msg i64 (bit-or op (bit-or (shl err 16)
+                                           (bit-or (shl plen 32)
+                                                   (bit-or (shl rtag 48)
+                                                           (if (!= is_rep 0) (shl 1 62) 0)))))))
+          (put-u64! pg 0 3549769206890450753)
+          (put-u16! pg 8 1) (put-u16! pg 10 op) (put-u16! pg 12 err)
+          (put-u32! pg 16 sdom) (put-u64! pg 24 sgen)
+          (put-u64! pg 40 (load-u64 hdr 24)) (put-u64! pg 48 (load-u64 hdr 32))
+          (put-u64! pg 64 (load-u64 hdr 40))
+          (let ((i i64 0)) (while (< i plen) (put! pg (+ 72 i) (at pl i)) (set! i (+ i 1))))
+          ;; 32-byte ring32 descriptor at hdr[64..96)
+          (put-u64! hdr 64 msg) (put-u32! hdr 72 sdom)
+          (put-u16! hdr 76 0) (put! hdr 78 (at hdr 12)) (put! hdr 79 (at hdr 13))
+          (put-u64! hdr 80 sgen) (put-u64! hdr 88 (load-u64 hdr 48))
+          (return msg))))))
+
+;; NetBroker Root-15/AOSN1 release argument vector packers.
+(def xa-nb-args-src ()
+  '(;; Packs 19-u64 cap_egress_allowed args into out[0..152) from 16-u64 compact params p[0..128).
+    ;; p: valid boot_a boot_b dom_a dom_b gen_a gen_b ep_a ep_b sep_a sep_b hwm fhwm ceil now exp.
+    (def knb_leaf_build_egress_args ((p (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len p) 128) (< (len out) 152)) (return -1))
+      (put-u64! out 0 (load-u64 p 0))   (put-u64! out 8 1)
+      (put-u64! out 16 (load-u64 p 8))  (put-u64! out 24 (load-u64 p 16))
+      (put-u64! out 32 (load-u64 p 24)) (put-u64! out 40 (load-u64 p 32))
+      (put-u64! out 48 (load-u64 p 40)) (put-u64! out 56 (load-u64 p 48))
+      (put-u64! out 64 (load-u64 p 56)) (put-u64! out 72 (load-u64 p 64))
+      (put-u64! out 80 (load-u64 p 72)) (put-u64! out 88 (load-u64 p 80))
+      (put-u64! out 96 4)               (put-u64! out 104 (load-u64 p 88))
+      (put-u64! out 112 (load-u64 p 96)) (put-u64! out 120 (load-u64 p 104))
+      (put-u64! out 128 4)              (put-u64! out 136 (load-u64 p 112))
+      (put-u64! out 144 (load-u64 p 120))
+      (return 0))
+
+    ;; Packs 36-u64 d_args (out[0..288)) and 27-u64 t_args (out[288..504)) from 20-u64 p[0..160).
+    ;; p: boot dom gen now_ms untrust hwm fhwm ceil ops flags sinks zones schemes tls gport dport zone zsink plen_16 mreq.
+    (def knb_leaf_build_dial_tx_args ((p (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len p) 160) (< (len out) 504)) (return -1))
+      (let* ((boot i64 (load-u64 p 0)) (dom i64 (load-u64 p 8)) (gen i64 (load-u64 p 16))
+             (now i64 (load-u64 p 24)) (untr i64 (load-u64 p 32)) (hwm i64 (load-u64 p 40))
+             (fhwm i64 (load-u64 p 48)) (ceil i64 (load-u64 p 56)))
+        (put-u64! out 0 1) (put-u64! out 8 1) (put-u64! out 16 boot) (put-u64! out 24 boot)
+        (put-u64! out 32 dom) (put-u64! out 40 dom) (put-u64! out 48 gen) (put-u64! out 56 gen)
+        (put-u64! out 64 1) (put-u64! out 72 1) (put-u64! out 80 1) (put-u64! out 88 1)
+        (put-u64! out 96 now) (put-u64! out 104 0) (put-u64! out 112 0) (put-u64! out 120 untr)
+        (put-u64! out 128 hwm) (put-u64! out 136 fhwm) (put-u64! out 144 ceil) (put-u64! out 152 0)
+        (put-u64! out 160 (load-u64 p 64))  (put-u64! out 168 (load-u64 p 72))
+        (put-u64! out 176 (load-u64 p 80))  (put-u64! out 184 (load-u64 p 88))
+        (put-u64! out 192 (load-u64 p 96))  (put-u64! out 200 (load-u64 p 104))
+        (put-u64! out 208 (load-u64 p 112)) (put-u64! out 216 (load-u64 p 112))
+        (put-u64! out 224 1) (put-u64! out 232 32) (put-u64! out 240 (load-u64 p 120))
+        (put-u64! out 248 (load-u64 p 128)) (put-u64! out 256 1) (put-u64! out 264 1)
+        (put-u64! out 272 0) (put-u64! out 280 1)
+        ;; t_args at out[288..504)
+        (put-u64! out 288 1) (put-u64! out 296 0) (put-u64! out 304 1) (put-u64! out 312 1)
+        (put-u64! out 320 1) (put-u64! out 328 boot) (put-u64! out 336 boot)
+        (put-u64! out 344 dom) (put-u64! out 352 dom) (put-u64! out 360 gen) (put-u64! out 368 gen)
+        (put-u64! out 376 1) (put-u64! out 384 1) (put-u64! out 392 1) (put-u64! out 400 1)
+        (put-u64! out 408 1) (put-u64! out 416 1) (put-u64! out 424 now) (put-u64! out 432 0)
+        (put-u64! out 440 0) (put-u64! out 448 hwm) (put-u64! out 456 fhwm) (put-u64! out 464 ceil)
+        (put-u64! out 472 (load-u64 p 136)) (put-u64! out 480 0)
+        (put-u64! out 488 (load-u64 p 144)) (put-u64! out 496 (load-u64 p 152))
+        (return 0)))
+
+    ;; Packs 25-u64 os_net_rx_chunk_ok args into out[0..200) from 13-u64 p[0..104).
+    ;; p: slot_ep boot dom gen net_ep q_ep nic_live now_ms quar cls sinks obs_chunk max_rx.
+    (def knb_leaf_build_rx_args ((p (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len p) 104) (< (len out) 200)) (return -1))
+      (let* ((sep i64 (load-u64 p 0)) (boot i64 (load-u64 p 8)) (dom i64 (load-u64 p 16))
+             (gen i64 (load-u64 p 24)) (nep i64 (load-u64 p 32)) (qep i64 (load-u64 p 40)))
+        (put-u64! out 0 1) (put-u64! out 8 0) (put-u64! out 16 1)
+        (put-u64! out 24 sep) (put-u64! out 32 sep) (put-u64! out 40 boot) (put-u64! out 48 boot)
+        (put-u64! out 56 dom) (put-u64! out 64 dom) (put-u64! out 72 gen) (put-u64! out 80 gen)
+        (put-u64! out 88 nep) (put-u64! out 96 nep) (put-u64! out 104 qep) (put-u64! out 112 qep)
+        (put-u64! out 120 (load-u64 p 48)) (put-u64! out 128 1) (put-u64! out 136 (load-u64 p 56))
+        (put-u64! out 144 0) (put-u64! out 152 (load-u64 p 64)) (put-u64! out 160 (load-u64 p 72))
+        (put-u64! out 168 (load-u64 p 80)) (put-u64! out 176 0) (put-u64! out 184 (load-u64 p 88))
+        (put-u64! out 192 (load-u64 p 96))
+        (return 0)))
+
+    ;; Arms g_net_slots[idx] with state/tx_len/drv_gen/q_epoch/owner_tx_id/owner_tx_gen from m[0..40) and returns slot_gen.
+    ;; m: idx(u32)@0 state(u8)@4 tx_len(u16)@6 owner_tx_id(u16)@8 drv_gen(u64)@16 q_epoch(u64)@24 owner_tx_gen(u64)@32.
+    (def knb_leaf_arm_slot ((slots (slice u8 mut)) (m (slice u8))) -> i64
+      (if (or (< (len slots) 2560) (< (len m) 40)) (return -1))
+      (let ((idx i64 (load-u32 m 0)))
+        (if (u>= idx 64) (return -1))
+        (let ((o i64 (* idx 40)) (st i64 (at m 4)))
+          (put! slots o st)
+          (if (= st 1) (put-u16! slots (+ o 2) (load-u16 m 6)))
+          (put-u16! slots (+ o 6) (load-u16 m 8))
+          (put-u64! slots (+ o 16) (load-u64 m 16))
+          (put-u64! slots (+ o 24) (load-u64 m 24))
+          (put-u64! slots (+ o 32) (load-u64 m 32))
+          (return (load-u32 slots (+ o 8))))))
+
+    ;; Evaluates NetBroker Step A read-only authority/zone/grant/size/consent checks from p[0..104).
+    ;; p: dma_q@0 nic_l@8 z_ok@16 has_gr@24 plen16@32 max_r@40 is_c@48 cb_rc@56 cb_dip@64 tx_dip@72 cb_dp@80 tx_dp@88 cb_pr_sk@96.
+    ;; Returns 0 if admitted, else (deny_stage << 16) | deny_err.
+    (def knb_leaf_step_a_check ((p (slice u8))) -> i64
+      (if (< (len p) 104) (return (bit-or (shl 8 16) 26)))
+      (if (or (!= (load-u64 p 0) 0) (= (load-u64 p 8) 0)) (return (bit-or (shl 8 16) 26)))
+      (if (!= (load-u64 p 16) 1) (return (bit-or (shl 1 16) 16)))
+      (if (= (load-u64 p 24) 0) (return (bit-or (shl 2 16) 16)))
+      (if (u> (load-u64 p 32) (load-u64 p 40)) (return 17))
+      (if (!= (load-u64 p 48) 0)
+        (let ((crc i64 (load-u64 p 56)))
+          (if (!= crc 0) (return crc))
+          (let ((ps i64 (load-u64 p 96)))
+            (if (or (!= (load-u64 p 64) (load-u64 p 72))
+                    (!= (load-u64 p 80) (load-u64 p 88))
+                    (!= (bit-and ps 65535) 17)
+                    (!= (shr ps 16) 16))
+              (return (bit-or (shl 6 16) 9))))))
+      (return 0))
+
+    ;; Processes one VirtIO-Net TX (is_rx=0) or RX (is_rx=1) used-ring completion word u against slots[2560] and dmap[32].
+    ;; Returns 1=woke, 0=noop (slot not inflight), or -1=quarantine (malformed desc_id, unowned slot, or RX used_len > 4096).
+    (def knb_leaf_irq_complete_used ((slots (slice u8 mut)) (dmap (slice u8 mut)) (u i64) (is_rx i64)) -> i64
+      (if (or (< (len slots) 2560) (< (len dmap) 32) (< u 0)) (return -1))
+      (let* ((did i64 (bit-and u 255)) (ulen i64 (shr u 8)))
+        (if (or (>= did 8) (and (!= is_rx 0) (u> ulen 4096))) (return -1))
+        (let ((si i64 (load-u32 dmap (shl did 2))))
+          (if (>= si 2147483648) (return -1))
+          (put-u32! dmap (shl did 2) 4294967295)
+          (if (< si 64)
+            (let ((o i64 (* si 40)))
+              (if (= is_rx 0)
+                (if (= (at slots o) 2) (progn (put! slots o 3) (return 1)))
+                (if (= (at slots o) 5) (progn (put-u16! slots (+ o 4) (bit-and ulen 65535)) (put! slots o 6) (return 1))))))
+          (return 0))))))
+
+;; Full Ring-0 NetBroker release Typed Alien-S leaf module (18 leaves).
 (def xa-nb-mod-src ()
-  (append (xa-nb-wire-src) (xa-nb-proto-src)))
+  (append (xa-nb-wire-src) (xa-nb-proto-src) (xa-nb-slot-src) (xa-nb-args-src)))
 
 ;; Emits the Ring-0 NetBroker leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-nb-emit (raw wrapper dump) !fs-rw
