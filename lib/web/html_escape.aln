@@ -130,48 +130,27 @@
       (34 (strbuf-push-u16! (strbuf-push-u32! sb 1869967654) 15220))
       (else (strbuf-push-u16! (strbuf-push-u32! sb 846734118) 15159))))
 
-  ;; Clean-run HTML text escaper for short spans: scans in registers (fast-skipping >62 and <34) and flushes clean runs.
+  ;; Clean-run HTML text escaper for short spans: skips non-special bytes via 29-bit mask and flushes clean runs inline.
   (def- push-text-run! ((s str) (rs i64) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       (cond
         ((fx<= n rs) sb)
         ((fx= (fx- n rs) 1) (strbuf-push-byte! sb (byte s rs)))
         (t (strbuf-push-slice! sb s rs n)))
-      (let ((b (byte s i)))
-        (if (or (fx> b 62) (fx< b 34))
+      (let* ((b (byte s i)) (d (fx- b 34)))
+        (if (or (not (fx= (fxand d -32) 0)) (fx= (fxand (fxshr 335544369 d) 1) 0))
           (push-text-run! s rs (fx+ i 1) n sb)
-          (case b
-            (60
-             (let (((sb1 !strbuf) (cond
-                                    ((fx<= i rs) sb)
-                                    ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
-                                    (t (strbuf-push-slice! sb s rs i)))))
-               (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u32! sb1 997485606))))
-            (62
-             (let (((sb1 !strbuf) (cond
-                                    ((fx<= i rs) sb)
-                                    ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
-                                    (t (strbuf-push-slice! sb s rs i)))))
-               (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u32! sb1 997484326))))
-            (38
-             (let (((sb1 !strbuf) (cond
-                                    ((fx<= i rs) sb)
-                                    ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
-                                    (t (strbuf-push-slice! sb s rs i)))))
-               (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-byte! (strbuf-push-u32! sb1 1886216486) 59))))
-            (34
-             (let (((sb1 !strbuf) (cond
-                                    ((fx<= i rs) sb)
-                                    ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
-                                    (t (strbuf-push-slice! sb s rs i)))))
-               (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb1 1869967654) 15220))))
-            (39
-             (let (((sb1 !strbuf) (cond
-                                    ((fx<= i rs) sb)
-                                    ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
-                                    (t (strbuf-push-slice! sb s rs i)))))
-               (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb1 846734118) 15159))))
-            (else (push-text-run! s rs (fx+ i 1) n sb)))))))
+          (let (((sb1 !strbuf) (cond
+                                 ((fx<= i rs) sb)
+                                 ((fx= (fx- i rs) 1) (strbuf-push-byte! sb (byte s rs)))
+                                 ((fx= (fx- i rs) 4) (strbuf-push-u32! sb (bytes-u32-at s rs)))
+                                 (t (strbuf-push-slice! sb s rs i)))))
+            (case b
+              (60 (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u32! sb1 997485606)))
+              (62 (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u32! sb1 997484326)))
+              (38 (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-byte! (strbuf-push-u32! sb1 1886216486) 59)))
+              (34 (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb1 1869967654) 15220)))
+              (else (push-text-run! s (fx+ i 1) (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb1 846734118) 15159)))))))))
 
   ;; Stream HTML-escaped text for s[i..n) into !strbuf using SIMD bytes-find-html-special to skip long clean spans.
   (def- push-text-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -444,23 +423,43 @@
         ((or (fx= b0 35) (fx= b0 63)) 1)
         (t -1))))
 
+  ;; Inline loop-free 7-byte SWAR cleanliness check for "https://" URLs of length 8..29 (prefix bytes [0..7] are clean).
+  (defmacro https-short-clean-p (u n)
+    `(cond
+       ((fx<= ,n 15) (url-clean-word-p (bytes-u56-at ,u (fx- ,n 7))))
+       ((fx<= ,n 22) (and (url-clean-word-p (bytes-u56-at ,u 8)) (url-clean-word-p (bytes-u56-at ,u (fx- ,n 7)))))
+       (t
+        (and (url-clean-word-p (bytes-u56-at ,u 8))
+             (url-clean-word-p (bytes-u56-at ,u 15))
+             (url-clean-word-p (bytes-u56-at ,u (fx- ,n 7)))))))
+
   ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
   (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
     (let ((n (len u)))
       (if (fx= n 0)
         (strbuf-push-str! sb "#blocked-url")
-        (let ((plen (url-scheme-prefix-len u n)))
+        (let ((b0 (byte u 0)))
           (cond
-            ((fx< plen 0) (strbuf-push-str! sb "#blocked-url"))
-            ((and (fx>= n 7) (url-clean-swar-p u plen n)) (strbuf-push-str! sb u))
-            ((fx< n 16)
-             (let ((cls (url-short-class u 0 n 0)))
+            ((and (fx= b0 104) (fx>= n 8) (fx= (bytes-u56-at u 0) 13293591387731048) (fx= (byte u 7) 47))
+             (cond
+               ((if (fx<= n 29) (https-short-clean-p u n) (url-clean-swar-p u 8 n)) (strbuf-push-str! sb u))
+               ((url-has-bad-fast-p u n) (strbuf-push-str! sb "#blocked-url"))
+               (t (strbuf-push-html-text! sb u))))
+            ((not (or (fx= b0 104) (fx= b0 47) (fx= b0 72) (fx= b0 109) (fx= b0 77) (fx= b0 46) (fx= b0 35) (fx= b0 63)))
+             (strbuf-push-str! sb "#blocked-url"))
+            (t
+             (let ((plen (url-scheme-prefix-len u n)))
                (cond
-                 ((fx>= cls 2) (strbuf-push-str! sb "#blocked-url"))
-                 ((fx= cls 1) (push-text-run! u 0 0 n sb))
-                 (t (strbuf-push-str! sb u)))))
-            ((url-has-bad-fast-p u n) (strbuf-push-str! sb "#blocked-url"))
-            (t (strbuf-push-html-text! sb u)))))))
+                 ((fx< plen 0) (strbuf-push-str! sb "#blocked-url"))
+                 ((and (fx>= n 7) (url-clean-swar-p u plen n)) (strbuf-push-str! sb u))
+                 ((fx< n 16)
+                  (let ((cls (url-short-class u 0 n 0)))
+                    (cond
+                      ((fx>= cls 2) (strbuf-push-str! sb "#blocked-url"))
+                      ((fx= cls 1) (push-text-run! u 0 0 n sb))
+                      (t (strbuf-push-str! sb u)))))
+                 ((url-has-bad-fast-p u n) (strbuf-push-str! sb "#blocked-url"))
+                 (t (strbuf-push-html-text! sb u))))))))))
 
   ;; Escape text for HTML text context; text with no special byte is returned unchanged (zero copy).
   (def html-escape-text ((s str)) -> str
@@ -582,13 +581,20 @@
     (let ((n (len nonce)))
       (and (fx>= n 16) (fx<= n 128) (nonce-loop nonce (nonce-tbl) 0 n))))
 
-  ;; Fast inline decimal integer emitter into !strbuf (u8/u16 fast path for 0..99, fallback to strbuf-push-i64!).
+  ;; Fast inline decimal integer emitter into !strbuf (div-free 2-digit LUT for 0..9999, fallback to strbuf-push-i64!).
   (def strbuf-push-i64-fast! ((sb !strbuf) (v i64)) -> !strbuf
-    (cond
-      ((and (fx>= v 0) (fx< v 10)) (strbuf-push-byte! sb (fx+ 48 v)))
-      ((and (fx>= v 10) (fx< v 100))
-       (strbuf-push-u16! sb (bytes-u16-at "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899" (fxshl v 1))))
-      (t (strbuf-push-i64! sb v))))
+    (let ((lut "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"))
+      (cond
+        ((or (fx< v 0) (fx>= v 10000)) (strbuf-push-i64! sb v))
+        ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+        ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at lut (fxshl v 1))))
+        ((fx< v 1000)
+         (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+           (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at lut (fxshl lo 1)))))
+        (t
+         (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+           (strbuf-push-u32! sb (fxor (bytes-u16-at lut (fxshl hi 1))
+                                      (fxshl (bytes-u16-at lut (fxshl lo 1)) 16))))))))
 
   ;; Inner validated loop escaping <, >, &, U+2028, and U+2029 for JSON script tags into !strbuf.
   (def- push-json-script-go ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf

@@ -29,7 +29,7 @@
     ;; 4. Fused multi-way join+filter+agg
     dw-fj-mp-aggs-ok-p dw-fj-mp-slice dw-fj-finalize-direct2
     ;; 5. Fused 2-key hash join + optional unique-key join + agg
-    Dw2KeyHT dw2keyht-next dw2keyht-nrows dw-fj-build-2k-ht dw-fj-2k-slice
+    Dw2KeyHT dw2keyht-next dw2keyht-nrows dw2keyht-has-dups dw-fj-build-2k-ht dw-fj-2k-slice
     ;; 6. Single-use probe-CTE inlining & shared pure helpers
     dw-fj-inline-probe-cte
     dw-fj-list->pvec-grps dw-fj-merge-band-u8 dw-fj-merge-band-aggs
@@ -1085,7 +1085,8 @@
     (next i32-vec)
     (nrows i64)
     (rcols (pvec c/DwColChunk))
-    (sc s/DwSchema))
+    (sc s/DwSchema)
+    (has-dups bool))
 
   ;; Frozen read-only context for 2-key join + unique-key join + Direct1 profit agg.
   (struct P2kCtx
@@ -1109,17 +1110,27 @@
   (def- hash-2k ((a i64) (b i64) (mask i64)) -> i64
     (au/dw-hash-i64-slot (fxxor a (fx* b 2654435761)) mask))
 
+  ;; Bounded O(1)-step duplicate check along bucket chain head b1 (conservatively returns t if chain exceeds 8 steps).
+  (def- chain-dup-2k-p ((k0 &i64-vec) (k1 &i64-vec) (nx &i32-vec) (b1 i64) (a i64) (b i64) (steps i64)) -> bool
+    (cond
+      ((fx< b1 0) nil)
+      ((fx>= steps 8) t)
+      ((and (fx= (i64-vec-ref k0 b1) a) (fx= (i64-vec-ref k1 b1) b)) t)
+      (t (chain-dup-2k-p k0 k1 nx (i32-vec-ref nx b1) a b (fx+ steps 1)))))
+
+  ;; Build chained 2-key hash table while soundly tracking exact (k0, k1) duplicate keys in O(N) worst-case time.
   (def- build-2k-lp ((c0 c/DwColChunk) (c1 c/DwColChunk) (r i64) (nr i64) (mask i64)
-                     (fcols (pvec c/DwColChunk)) (sc s/DwSchema)
+                     (fcols (pvec c/DwColChunk)) (sc s/DwSchema) (dups bool)
                      (k0 !i64-vec) (k1 !i64-vec) (hd !i32-vec) (nx !i32-vec)) -> Dw2KeyHT
     (cond
-      ((fx>= r nr) (make-dw2keyht mask k0 k1 hd nx nr fcols sc))
+      ((fx>= r nr) (make-dw2keyht mask k0 k1 hd nx nr fcols sc dups))
       ((and (c/dw-valid-get (c/dw-col-valid c0) r) (c/dw-valid-get (c/dw-col-valid c1) r))
        (let* ((a (c/dw-col-i64-at c0 r)) (b (c/dw-col-i64-at c1 r))
-              (sl (hash-2k a b mask)) (old (i32-vec-ref hd sl)))
-         (build-2k-lp c0 c1 (fx+ r 1) nr mask fcols sc (i64-vec-set k0 r a) (i64-vec-set k1 r b)
+              (sl (hash-2k a b mask)) (old (i32-vec-ref hd sl))
+              (dups1 (or dups (and (fx>= old 0) (chain-dup-2k-p k0 k1 nx old a b 0)))))
+         (build-2k-lp c0 c1 (fx+ r 1) nr mask fcols sc dups1 (i64-vec-set k0 r a) (i64-vec-set k1 r b)
                       (i32-vec-set hd sl r) (i32-vec-set nx r old))))
-      (t (build-2k-lp c0 c1 (fx+ r 1) nr mask fcols sc k0 k1 hd nx))))
+      (t (build-2k-lp c0 c1 (fx+ r 1) nr mask fcols sc dups k0 k1 hd nx))))
 
   (def- flat-all-cols ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (nr i64) (acc (pvec c/DwColChunk)))
                       -> (? (pvec c/DwColChunk))
@@ -1135,23 +1146,25 @@
         ((not (and (sj/dw-semi-int-key-p sc rk0) (sj/dw-semi-int-key-p sc rk1)))
          nil)
         ((fx= nr 0)
-         (make-dw2keyht 15 (i64-vec-make 1 0) (i64-vec-make 1 0) (i32-vec-make 16 -1) (i32-vec-make 1 -1) 0 (pvec-empty) sc))
+         (make-dw2keyht 15 (i64-vec-make 1 0) (i64-vec-make 1 0) (i32-vec-make 16 -1) (i32-vec-make 1 -1) 0 (pvec-empty) sc nil))
         (t
          (let* ((chs (sj/dw-semi-tbl-chunks (c/dwtable-stripes tbl) 0 (pvec-empty)))
                 (fcols (flat-all-cols chs 0 (s/dw-schema-col-count sc) nr (pvec-empty))))
            (if (null fcols) nil
              (let* ((cap (_cu/next-pow2-2 (fx* nr 2) 16)) (mask (fx- cap 1)))
-               (build-2k-lp (pvec-ref fcols rk0) (pvec-ref fcols rk1) 0 nr mask fcols sc
+               (build-2k-lp (pvec-ref fcols rk0) (pvec-ref fcols rk1) 0 nr mask fcols sc nil
                             (i64-vec-make nr 0) (i64-vec-make nr 0) (i32-vec-make cap -1) (i32-vec-make nr -1)))))))))
 
-  ;; Self-tail bucket-chain accumulator for 2-key hash join (returns (sum-delta . cnt-delta); O(1) Wasm32 stack!).
+  ;; Self-tail bucket-chain accumulator for 2-key hash join (early-exits on first match when keys are proven unique).
   (def- probe-2k-chain-acc ((ht Dw2KeyHT) (scv f64-vec) (a i64) (b i64) (b1 i64)
                             (ep-v f64) (qty-f f64) (acc f64) (cnt i64)) -> (pair f64 i64)
     (if (fx< b1 0) (cons acc cnt)
       (let ((nx (i32-vec-ref (dw2keyht-next ht) b1)))
         (if (and (fx= (i64-vec-ref (dw2keyht-k0 ht) b1) a) (fx= (i64-vec-ref (dw2keyht-k1 ht) b1) b))
           (let ((v (f64- ep-v (f64* (f64-vec-ref scv b1) qty-f))))
-            (probe-2k-chain-acc ht scv a b nx ep-v qty-f (f64+ acc v) (fx+ cnt 1)))
+            (if (dw2keyht-has-dups ht)
+              (probe-2k-chain-acc ht scv a b nx ep-v qty-f (f64+ acc v) (fx+ cnt 1))
+              (cons (f64+ acc v) (fx+ cnt 1))))
           (probe-2k-chain-acc ht scv a b nx ep-v qty-f acc cnt)))))
 
   ;; Unified self-tail chunk+row loop for Q9 2-key join + unique-key join + Direct1 profit (O(1) Wasm32 stack!).

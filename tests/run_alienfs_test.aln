@@ -3932,6 +3932,21 @@
                               (put (map) 1 (vec (spacestate-entries spF) 99999 (make-entriestrie (os-fs-empty-trie-cid) -1 nil) nil (spacestate-policy-floors spF) (list 2))) nil 1))))
     (and odd-rb-ok snap-id-ok neg-flr neg-snflr neg-mcls neg-ctr neg-el)))
 
+;; Populate n live objects in tier-1 space 1 for snapshot-cap boundary testing.
+(def- t1-mk-objs ((st FsStore) (cs i64) (i i64) (n i64)) -> FsStore
+  (if (fx> i n) st (t1-mk-objs (fsoutcome-store (os-fs-create st cs 3 (fx+ 200 i) 1 1 0 1 0 (cat "o" (str i)) nil (map) "x")) cs (fx+ i 1) n)))
+;; Pin tier-1 64-vs-65 live-object snapshot cap (64 OK, 65 ERR_QUOTA: exceeded, clean writable remount with 65 objs & 1 snap).
+(def- check-t1-snap-cap-64 () -> bool
+  (let* ((be (os-fs-make-nor-backend 4096 16 131072 t)) (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "c64")) 1 "kernel" nil) 3 "app" nil))
+         (rmc (os-fs-mint-root-cap (fsoutcome-store (os-fs-create-space st0 1 "cap" 3 0 nil nil 65536 32768 80 4 28672 4096)) 1))
+         (cs (acc/caprecord-slot-id (cdr (res/ok-val rmc)))) (sn64 (os-fs-snapshot-create (t1-mk-objs (car (res/ok-val rmc)) cs 1 64) cs 3 300 1 "s64"))
+         (st65 (fsoutcome-store (os-fs-create (fsoutcome-store sn64) cs 3 301 1 1 0 1 0 "o65" nil (map) "x"))) (sn65 (os-fs-snapshot-create st65 cs 3 302 1 "s65"))
+         (rmnt (os-fs-mount be (fsstore-media (fsoutcome-store sn65)) 1 nil 0 "c64-r" (fsstore-domains (fsoutcome-store sn65)) nil nil nil 4096))
+         (stM (if (res/ok-p rmnt) (res/ok-val rmnt) st65)) (spM (get (fsstore-spaces stM) 1)))
+    (and (os-fs-outcome-ok-p sn64) (not (os-fs-outcome-ok-p sn65)) (equal (fsoutcome-err sn65) "ERR_QUOTA: exceeded") (not (fsstore-quarantined (fsoutcome-store sn65)))
+         (res/ok-p rmnt) (not (fsstore-quarantined stM)) (fsstore-promoted-rw stM) (fx= (len (spacestate-entries spM)) 65) (fx= (len (spacestate-snapshots spM)) 1))))
+
+;; Run all AlienFS core, HAL, CoW, fast-log, compaction, service, replay, and tier-1 quota tests.
 (def xa-cli-main () -> i64 (!io !actors !try)
   (let* ((ok1 (test-golden-vectors))
          (ok2 (test-hal-nor-crash-recovery))
@@ -3947,7 +3962,8 @@
          (ok12 (chk (and (check-pad0-fast-parity (list 1 2 4 8 16 32 64))
                          (check-slot-stride-parity (list 1 2 4 8 16 32 64 128 256 100 12))
                          (check-bigo-wire-log-parity)
-                         (check-incremental-trie-and-replay))
+                         (check-incremental-trie-and-replay)
+                         (check-t1-snap-cap-64))
                     "0:PAD fast-path, slot-stride, O(N) place-frames-loop/union-i64, 4-part CKPT_PART & incremental EntriesTrie/replay parity" t)))
     (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
       (progn
