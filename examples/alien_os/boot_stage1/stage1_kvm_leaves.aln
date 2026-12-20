@@ -18,7 +18,7 @@
 ;;;   s1_m5_recovery_bcb_reset_ok(buf, buf_len, mode, tgt)  [4 words, M5c MODE-RECOVERY=3 BCB-RESET(4) PENDING tries=1]
 ;;;   s1_m5_aospv2_rollover_step(ver, cg, pg, mask, idx)    [5 words, M5c AOSPV2 idempotent 19-index rollover step]
 ;;;   Guest TPM/boot/handoff leaves (xa-bpk-s1-guest-{tpm,boot}-src, linked via xa-bpk-s1-all-src):
-;;;   s1_be32_at, s1_tpm_build_cmd, s1_tpm_check_nv_pub, s1_tpm_parse_nv_read, s1_tpm_parse_rng_pcr,
+;;;   s1_be32_at, s1_tpm_build_cmd, s1_tpm_check_nv_pub, s1_tpm_parse_nv_read, s1_guest_tpm_step,
 ;;;   s1_stage_buffers, s1_guest_prep_choice, s1_guest_admit_release, s1_guest_m5_k8_check,
 ;;;   s1_guest_m5_k9_check, s1_guest_build_secret_page, s1_guest_build_handoff, s1_kernel_audit_handoff.
 
@@ -374,28 +374,45 @@
               (lo i64 (call-leaf s1_be32_at rsp 20)))
           (return (bit-or (shl hi 32) lo)))))
 
-    ;; Extracts GetRandom(32) (mode=1), saves PCR12 digest (mode=2), or checks PCR12 changed (mode=3).
-    (def s1_tpm_parse_rng_pcr ((rsp (slice u8)) (rlen i64) (buf32 (slice u8 mut)) (mode i64)) -> i64
-      (if (or (> rlen (len rsp)) (< (len buf32) 32)) (return 0))
-      (if (= mode 1)
-        (progn
-          (if (< rlen 44) (return 0))
-          (let ((i i64 0) (acc i64 0))
+    ;; Drives Stage-1 TPM CRB phase 0 (NV_ReadPublic+NV_Read) and phase 1 (RNG + SPINE-9(n) retire + PCR12).
+    ;; Returns >0=(kind | (retire<<8)), 0=phase_done, or negative err (-1..-7).
+    (def s1_guest_tpm_step ((rsp (slice u8)) (st (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len st) 32) (< (len out) 72)) (return -1))
+      (let ((step i64 (load-u64 st 0))
+            (rlen i64 (load-u64 st 8))
+            (rc i64 (load-u64 st 16))
+            (rok i64 (load-u64 st 24)))
+        (put-u64! st 0 (+ step 1))
+        (if (= step 0) (return 257))
+        (if (= step 1)
+          (return (if (and (= rc 0) (= rok 1) (= (call-leaf s1_tpm_check_nv_pub rsp rlen) 1)) 258 -1)))
+        (if (= step 2)
+          (if (or (!= rc 0) (!= rok 1))
+            (return -1)
+            (let ((flr i64 (call-leaf s1_tpm_parse_nv_read rsp rlen)))
+              (if (< flr 0) (return -1))
+              (put-u64! out 64 flr)
+              (return 0))))
+        (if (= step 3) (return 259))
+        (if (= step 6) (return (if (= rc 0) 4 -5)))
+        (let ((minl i64 (if (= step 4) 44 62)))
+          (if (or (!= rc 0) (< rlen minl) (> rlen (len rsp)))
+            (return (if (= step 4) -2 (if (= step 5) -4 -6))))
+          (let ((src i64 (if (= step 4) 12 (- rlen 32)))
+                (dst i64 (if (= step 4) 0 32))
+                (i i64 0)
+                (flag i64 0))
             (while (< i 32)
-              (let ((b i64 (at rsp (+ 12 i))))
-                (put! buf32 i b)
-                (set! acc (bit-or acc b)))
+              (let ((b i64 (at rsp (+ src i))))
+                (if (= step 7)
+                  (if (!= b (at out (+ 32 i))) (set! flag 1))
+                  (progn
+                    (put! out (+ dst i) b)
+                    (set! flag (bit-or flag b)))))
               (set! i (+ i 1)))
-            (return (if (!= acc 0) 1 0)))))
-      (if (< rlen 62) (return 0))
-      (let ((base i64 (- rlen 32)) (i i64 0) (diff i64 0))
-        (while (< i 32)
-          (let ((b i64 (at rsp (+ base i))))
-            (if (= mode 2)
-              (put! buf32 i b)
-              (if (!= b (at buf32 i)) (set! diff 1))))
-          (set! i (+ i 1)))
-        (return (if (= mode 2) 1 diff))))))
+            (if (= step 4) (return (if (and (= rok 1) (!= flag 0)) 4 -3)))
+            (if (= step 5) (return 5))
+            (return (if (and (= step 7) (!= flag 0)) 0 -7))))))))
 
 ;; Guest staging, policy orchestration, M5c K8/K9 self-tests, and B.13 handoff leaves.
 (def xa-bpk-s1-guest-boot-src ()
@@ -450,20 +467,31 @@
         (return 0))
       (return 1))
 
-    ;; Runs K8 M5c MODE-RECOVERY BCB-RESET positive and single-field CRC-valid negative checks.
-    (def s1_guest_m5_k8_check ((win (slice u8)) (reb (slice u8)) (mut (slice u8 mut))) -> i64
-      (if (or (< (len win) 128) (< (len reb) 128) (< (len mut) 128)) (return 0))
-      (if (or (= (call-leaf s1_m5_k8_mut_neg win mut 1) 0)
-              (= (call-leaf s1_m5_k8_mut_neg win mut 2) 0)
-              (= (call-leaf s1_m5_k8_mut_neg win mut 3) 0))
-        (return 0))
-      (if (or (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 0) 1)
-              (!= (call-leaf s1_m5_recovery_bcb_reset_ok reb 3 1) 1)
-              (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 1 0) 0)
-              (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 1) 0)
-              (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 2) 0))
-        (return 0))
-      (return 1))
+    ;; Runs K8/K9 M5c self-tests based on bm[424] (m5_test_mode=0/1/2); caller verifies choice==2 on K8.
+    ;; Returns 0=none, 1=k8_ok, 2=k9_ok, or negative error (-1=k9_neg, -2=k9_cut, -3=k9_done, -4=k8_fail).
+    (def s1_guest_m5_dispatch ((bm (slice u8)) (win (slice u8)) (mut (slice u8 mut))) -> i64
+      (if (or (< (len bm) 556) (< (len win) 128) (< (len mut) 128)) (return -4))
+      (let ((mode i64 (load-u32 bm 424)))
+        (if (= mode 0) (return 0))
+        (if (= mode 2)
+          (let ((k9 i64 (call-leaf s1_guest_m5_k9_check)))
+            (return (if (= k9 0) 2 k9))))
+        (if (!= mode 1) (return 0))
+        (let ((k i64 1))
+          (while (<= k 3)
+            (if (= (call-leaf s1_m5_k8_mut_neg win mut k) 0) (return -4))
+            (set! k (+ k 1))))
+        (let ((i i64 0))
+          (while (< i 128)
+            (put! mut i (at bm (+ 428 i)))
+            (set! i (+ i 1))))
+        (if (or (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 0) 1)
+                (!= (call-leaf s1_m5_recovery_bcb_reset_ok mut 3 1) 1)
+                (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 1 0) 0)
+                (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 1) 0)
+                (!= (call-leaf s1_m5_recovery_bcb_reset_ok win 3 2) 0))
+          (return -4))
+        (return 1)))
 
     ;; Runs K9 M5c AOSPV2 rollover bounds, sparse bit 13, idempotency, and 19-index convergence checks.
     (def s1_guest_m5_k9_check () -> i64
@@ -600,7 +628,23 @@
           (while (< i nxt)
             (put-u64! arena i 0)
             (set! i (+ i 8))))
-        (return cur)))))
+        (return cur)))
+
+    ;; Returns 1 iff every 64-bit word in buf[0..len) is 0 (using volatile mmio-load-u64 reads), else 0.
+    (def s1_is_zero_u64 ((buf (slice u8))) -> i64
+      (let ((n i64 (len buf)) (i i64 0))
+        (while (<= (+ i 8) n)
+          (if (!= (mmio-load-u64 buf i) 0) (return 0))
+          (set! i (+ i 8)))
+        (return 1)))
+
+    ;; Poisons 64 KiB Stage-1 secret-salt scratch pages with 0xDEADBEEFCAFEBABE before SPINE-9 scrub.
+    (def s1_poison_salt ((salt (slice u8 mut))) -> i64
+      (let ((n i64 (len salt)) (i i64 0))
+        (while (<= (+ i 8) n)
+          (put-u64! salt i -2401053089206453570)
+          (set! i (+ i 8)))
+        (return 0)))))
 
 ;; Combines the 13 core K10 leaves with guest TPM/boot/handoff leaves for live KVM builds.
 (def xa-bpk-s1-all-src ()

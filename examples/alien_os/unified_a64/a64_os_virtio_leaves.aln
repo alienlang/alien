@@ -217,23 +217,6 @@
         (put-u32! cands (+ coff 12) 1)
         (return 0)))))
 
-;; Checks live caller domain ownership against bound VirtIO slot under lock; returns 1 ok, 0 stale.
-(def aos_a64_vio_dom_owner_ok ((dom (slice u8)) (vslot (slice u8)) (args (slice u8))) -> i64
-  (if (or (< (len dom) 1304) (< (len vslot) 48) (< (len args) 24)) (return 0))
-  (let* ((cslot i64 (load-u64 args 0))
-         (wdom i64 (load-u64 args 8))
-         (cgen i64 (load-u64 args 16))
-         (used i64 (load-u32 dom 0))
-         (st i64 (load-u32 dom 4))
-         (did i64 (load-u32 dom 8))
-         (dgen i64 (load-u64 dom 48))
-         (oslot i64 (load-u32 vslot 16))
-         (ogen i64 (load-u64 vslot 24)))
-    (if (and (!= used 0) (>= st 1) (<= st 3) (= did wdom) (= dgen cgen)
-             (= oslot cslot) (= ogen cgen))
-      (return 1))
-    (return 0)))
-
 ;; Finishes 4 KiB SYS_BLK_IO bounce transfer: copies bounce -> dst when rc == 0 (AOS_OK), else zeroes dst (-5 AOS_EIO).
 (def aos_a64_vio_finish_bounce ((dst (slice u8 mut)) (bounce (slice u8)) (rc i64)) -> i64
   (if (or (< (len dst) 4096) (< (len bounce) 4096)) (return -5))
@@ -318,3 +301,147 @@
     (let* ((pte i64 (load-u64 l3 (* (shr (- va 4194304) 12) 8)))
            (cls i64 (if (= pte 36028797018963968) -2 (if (= (bit-and pte 3) 3) 1 0))))
       (return (if (= (call-leaf aos_a64_check_el0_rw_pte pte cls dpa) 0) 1 0)))))
+
+;; Copies n bytes from src[0..n) to dst[0..n); returns 0.
+(def aos_a64_memcopy ((dst (slice u8 mut)) (src (slice u8)) (n i64)) -> i64
+  (if (or (< n 0) (> n (len dst)) (> n (len src))) (return -1))
+  (let ((i i64 0))
+    (while (< i n)
+      (put! dst i (at src i))
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Prepares or finishes VirtIO-Blk v2 DMA transfer buffer: dir=0 copies meta+write payload into dma,
+;; dir=1 copies read payload out of dma+0x1000 into buf. meta[32]=(dir, type, len, sector, dma_pa).
+(def aos_a64_vio_v2_io_buf ((dma (slice u8 mut)) (buf (slice u8 mut)) (meta (slice u8))) -> i64
+  (if (or (< (len dma) 8192) (< (len meta) 32)) (return -1))
+  (let ((dir i64 (load-u32 meta 0))
+        (rtype i64 (load-u32 meta 4))
+        (rlen i64 (load-u32 meta 8))
+        (rsec i64 (load-u64 meta 16))
+        (dpa i64 (load-u64 meta 24)))
+    (if (= dir 0)
+      (progn
+        (put-u32! dma 768 rtype)
+        (put-u32! dma 772 rlen)
+        (put-u64! dma 776 rsec)
+        (put-u64! dma 784 dpa)
+        (if (and (= rtype 1) (> rlen 0) (<= rlen 4096) (<= rlen (len buf)))
+          (let ((i i64 0))
+            (while (< i rlen) (put! dma (+ 4096 i) (at buf i)) (set! i (+ i 1))))))
+      (if (and (= rtype 0) (> rlen 0) (<= rlen 4096) (<= rlen (len buf)))
+        (let ((i i64 0))
+          (while (< i rlen) (put! buf i (at dma (+ 4096 i))) (set! i (+ i 1))))))
+    (return 0)))
+
+;; Atomically updates either low u32 (hi=0, owner_slot) or high u32 (hi=1, dma_quarantined) of the
+;; aligned 64-bit word at vslots[off] via 64-bit CAS so concurrent updates to sibling fields never tear.
+(def aos_a64_cas_u32_in_u64 ((buf (slice u8 mut)) (off i64) (hi i64) (val i64)) -> i64
+  (let ((done i64 0) (v32 i64 (bit-and val 4294967295)))
+    (while (= done 0)
+      (let* ((old i64 (atomic-load-acq-u64 buf off))
+             (des i64 (if (= hi 0)
+                        (bit-or (bit-and old (shl 4294967295 32)) v32)
+                        (bit-or (bit-and old 4294967295) (shl v32 32))))
+             (prev i64 (atomic-cas-u64! buf off old des)))
+        (if (= prev old) (set! done 1))))
+    (return 0)))
+
+;; Binds or unbinds an EL0 domain (owner_slot, owner_gen) to VirtIO slot 0 (blk) or 1 (net).
+;; Returns SPI INTID (32..95) if GICv3 SPI rebind is required, else 0.
+(def aos_a64_vio_owner_set ((vslots (slice u8 mut)) (slot_idx i64) (owner_slot i64) (owner_gen i64)) -> i64
+  (if (or (< (len vslots) 144) (and (!= slot_idx 0) (!= slot_idx 1))) (return 0))
+  (let ((vb i64 (* slot_idx 48)))
+    (if (= owner_slot -2)
+      (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ vb 16) 0 4294967294)))
+        (atomic-store-rel-u64! vslots (+ vb 24) 0)
+        (let ((intid i64 (load-u32 vslots (+ vb 8))))
+          (return (if (and (>= intid 32) (< intid 96)) intid 0)))))
+    (if (or (< owner_slot 0) (>= owner_slot 16) (= owner_gen 0)) (return 0))
+    (atomic-store-rel-u64! vslots (+ vb 24) owner_gen)
+    (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ vb 16) 0 owner_slot))
+          (intid i64 (load-u32 vslots (+ vb 8))))
+      (return (if (and (>= intid 32) (< intid 96)) intid 0)))))
+
+;; Marks VirtIO slot slot_idx permanently DMA-quarantined and clears its kernel ring ready flag.
+;; Returns 1 if slot_idx == 0 (caller must also quarantine Stage-1 DMA), else 0.
+(def aos_a64_vio_mark_quar ((vslots (slice u8 mut)) (rings (slice u8 mut)) (slot_idx i64)) -> i64
+  (if (or (< (len vslots) 144) (< (len rings) 72) (< slot_idx 0) (>= slot_idx 3)) (return 0))
+  (put-u32! rings (* slot_idx 24) 0)
+  (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ (* slot_idx 48) 16) 1 1)))
+    (return (if (= slot_idx 0) 1 0))))
+
+;; Checks Stage-1 handoff pre-conditions (phase=0) or marks release ring handed off (phase=1).
+;; flags packs (topo_ok & 1) | ((s1_quar & 1) << 1) | ((phase & 1) << 2); returns 0 ok or -1 reject.
+(def aos_a64_vio_handoff_step ((vslots (slice u8)) (rings (slice u8 mut)) (flags i64)) -> i64
+  (if (or (< (len vslots) 144) (< (len rings) 72)) (return -1))
+  (let ((phase i64 (bit-and (shr flags 2) 1)))
+    (if (= phase 0)
+      (let* ((topo i64 (bit-and flags 1))
+             (s1q i64 (bit-and (shr flags 1) 1))
+             (mbase i64 (load-u64 vslots 0))
+             (dquar i64 (bit-and (shr (atomic-load-acq-u64 vslots 16) 32) 4294967295)))
+        (return (if (or (= topo 0) (!= s1q 0) (= mbase 0) (!= dquar 0)) -1 0)))
+      (progn
+        (put-u32! rings 0 0)
+        (put-u32! rings 4 1)
+        (return 0)))))
+
+;; Records one probed VirtIO-MMIO slot (net=1 or blk=2) into vslots/cands; io[40]=(rc, base, intid, found_net, cand_cnt).
+;; Returns 0=continue, 1=need_gic_bind_net(intid, owner_slot in io[0..16]), or -2 legacy v1 reject.
+(def aos_a64_vio_probe_step ((vslots (slice u8 mut)) (cands (slice u8 mut)) (io (slice u8 mut))) -> i64
+  (if (or (< (len vslots) 144) (< (len cands) 64) (< (len io) 40)) (return -1))
+  (let ((rc i64 (load-u64 io 0))
+        (base i64 (load-u64 io 8))
+        (intid i64 (load-u64 io 16))
+        (fnet i64 (load-u64 io 24))
+        (ccnt i64 (load-u64 io 32)))
+    (if (= rc -2) (return -2))
+    (if (and (= rc 1) (= fnet 0))
+      (let* ((os_u i64 (bit-and (atomic-load-acq-u64 vslots 64) 4294967295))
+             (os i64 (if (>= os_u 2147483648) (- os_u 4294967296) os_u)))
+        (put-u64! vslots 48 base)
+        (put-u32! vslots 56 intid)
+        (put-u64! io 24 1)
+        (put-u64! io 0 os)
+        (return 1)))
+    (if (= rc 2)
+      (put-u64! io 32 (call-leaf aos_a64_vio_record_blk_cand cands ccnt base intid)))
+    (return 0)))
+
+;; Unified SYS_BLK_IO pre-admit leaf: routes op, checks live owner/quarantine, and validates sector/length.
+;; Transforms io[64] into (idx, wdom, mmio_base, owner_slot, dma_quar, need_xfer, arg_rc, 0); returns 0 or errno.
+(def aos_a64_vio_sys_admit_pre ((doms (slice u8)) (vslots (slice u8)) (io (slice u8 mut))) -> i64
+  (if (or (< (len doms) 20864) (< (len vslots) 144) (< (len io) 64)) (return -22))
+  (let* ((cslot i64 (load-u64 io 0))
+         (cdom i64 (load-u64 io 8))
+         (cgen i64 (load-u64 io 16))
+         (op i64 (load-u64 io 24))
+         (a1 i64 (load-u64 io 32))
+         (a2 i64 (load-u64 io 40))
+         (route i64 (call-leaf aos_a64_vio_sys_route_op cslot cdom cgen op)))
+    (if (< route 0) (return route))
+    (let* ((idx i64 (bit-and route 255))
+           (wdom i64 (bit-and (shr route 8) 255))
+           (db i64 (* cslot 1304))
+           (vb i64 (* idx 48))
+           (oq i64 (atomic-load-acq-u64 vslots (+ vb 16)))
+           (oslot_u i64 (bit-and oq 4294967295))
+           (oslot i64 (if (>= oslot_u 2147483648) (- oslot_u 4294967296) oslot_u))
+           (dquar i64 (bit-and (shr oq 32) 4294967295))
+           (ogen i64 (atomic-load-acq-u64 vslots (+ vb 24)))
+           (used i64 (load-u32 doms db))
+           (st i64 (load-u32 doms (+ db 4))))
+      (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 doms (+ db 8)) wdom)
+              (!= (load-u64 doms (+ db 48)) cgen) (!= oslot cslot) (!= ogen cgen)
+              (!= (bit-and (atomic-load-acq-u64 vslots (+ vb 16)) 4294967295) oslot_u))
+        (return -1))
+      (let ((arc i64 (call-leaf aos_a64_vio_sys_check_io_args op a1 a2)))
+        (put-u64! io 0 idx)
+        (put-u64! io 8 wdom)
+        (put-u64! io 16 (load-u64 vslots vb))
+        (put-u64! io 24 oslot)
+        (put-u64! io 32 dquar)
+        (put-u64! io 40 (if (and (or (= op 2) (= op 3)) (!= a2 0)) 1 0))
+        (put-u64! io 48 arc)
+        (return 0)))))
