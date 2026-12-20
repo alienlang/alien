@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **Dual Licensing Under `MIT OR Apache-2.0` (`fc1a2e149c`, `7299f3ba15`):** Dual-licensed Alien under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, `README.md`, and CI docs-fast allowlist).
+- **OS/XR AArch64 Bare-Metal Wave 9C (`9002724b71`) & Hardening (`deb7d80211`, `3c510d618b`):** Retired `-1,355` AArch64 bare-metal C/H LOC via 73 dual-arch freestanding `--strict-unpriv` MIR-verified Typed Alien-S leaves across `unified_a64`/VirtIO-MMIO/EL0/SigBlock (`183/183` `qemu-aarch64` PASS; OS/XR cumulative `-26,373` LOC = `-33.8%`), hardened `db_mobile` ADRS / VMM `--input-script` / `leaf_security` guards, and eliminated the `W=4` monitor race in `t_r12_acr_net_sup_cluster 2E`.
 - **Incremental Dirty-Set AIR-L IPA & Wasm32 LICM (`a77413f6b3`):** Cut compile cycles `-23.6%`, compile branches `-1.796B`, and compiler RSS `-23.5%`.
 - **Stdlib Geomean Reaches `2.15x` Best Native & `102` Verified `#1` Sweeps (`187e1a16fe`) + Mobile Wave #18 (`a61bd4a531`):** Pushed [`bench/stdlib_summary.json`](../bench/stdlib_summary.json) to **`2.15x`** vs `min(C, Rust, Go)` (**`2.28x`** C `-O3`, **`2.39x`** Rust `-O`, **`3.77x`** Go, **`36.0x`** Python) and retired `-3,709` non-`.aln` LOC across `tests/touch/` & `tests/media/sdk_c_*` (Mobile cumulative `-44,894` LOC).
 - **Cross-Target SIMD/BCE/PWF & Pure-Alien Zstd `0.786x` (`ca8f2f711c`):** Landed cross-target SIMD, bounds-check elimination, and PWF passes shrinking `-Os` on all 3 targets while lifting pure-Alien [`lib/zstd.aln`](../lib/zstd.aln) to `0.786x` vs C `libzstd`.
