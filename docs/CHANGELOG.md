@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **Incremental Dirty-Set AIR-L IPA & Wasm32 LICM (`a77413f6b3`):** Cut compile cycles `-23.6%`, compile branches `-1.796B`, and compiler RSS `-23.5%`.
+- **Stdlib Geomean Reaches `2.15x` Best Native & `102` Verified `#1` Sweeps (`187e1a16fe`) + Mobile Wave #18 (`a61bd4a531`):** Pushed [`bench/stdlib_summary.json`](../bench/stdlib_summary.json) to **`2.15x`** vs `min(C, Rust, Go)` (**`2.28x`** C `-O3`, **`2.39x`** Rust `-O`, **`3.77x`** Go, **`36.0x`** Python) and retired `-3,709` non-`.aln` LOC across `tests/touch/` & `tests/media/sdk_c_*` (Mobile cumulative `-44,894` LOC).
 - **Cross-Target SIMD/BCE/PWF & Pure-Alien Zstd `0.786x` (`ca8f2f711c`):** Landed cross-target SIMD, bounds-check elimination, and PWF passes shrinking `-Os` on all 3 targets while lifting pure-Alien [`lib/zstd.aln`](../lib/zstd.aln) to `0.786x` vs C `libzstd`.
 - **Historic 735th Verified Perf Merge (`#1081`, `ae8214d561`):** 7-suite Active-WIP closer shrinking all 7 Wasm32 binaries `-2.7%` to `-12.9%` (`tsdb/decompress #1`, `cp/queens #1` 0 GCs, `smt/{euf,lra} #1`, `control #1`, `sparse_direct`, `prob`, `autodiff`).
 - **Pure-`.aln` Burn-Down & Stdlib Fixes (`2d8c635062`, `c5dad8bd83`, `fb5cc95f07`):** Retired `-1,188` LOC in `ext/touch/web/` (Mobile cumulative `-41,185` LOC) and `-479` C LOC in `ml_mobile` Wave D8, plus numerical/overflow/bounds fixes across `fvm`, `fmm`, `econ`, `aero`, and `ts`.
