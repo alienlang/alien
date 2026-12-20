@@ -1866,9 +1866,26 @@
           (st-check (and rb-ok cat-ok)
                     "collect-repo-bloat covers .mjs/.mts/.metal/.html, emits all 19 size.* + 2 info.* metrics, and fails closed on 0-line lib/ subsystem")))))
 
+  ;; Verifies `-O2` vs `-Os` Pareto ROI summary formatting across high-ROI tradeoffs and Pareto-dominant wins.
+  (def- test-o2-pareto-summary ((f i64)) -> i64 !io
+    (let* ((rows (list (vec "size.deltablue_o2_x64.bytes" "size" 174000 168128 171490 "WARN" 350 1)
+                       (vec "size.deltablue_os_a64.bytes" "size" 65040 65040 66340 "PASS" 0 1)
+                       (vec "runtime.awfy_deltablue.insns" "runtime_insns" 580000000 667867787 687903820 "IMPROVED" -1315 1)
+                       (vec "size.pc_lib_o2.bytes" "size" 135000 149890 152887 "IMPROVED" -993 1)
+                       (vec "size.pc_lib_os.bytes" "size" 121200 121200 123624 "PASS" 0 1)
+                       (vec "size.richards_o2_x64.bytes" "size" 120000 136360 139087 "IMPROVED" -1200 1)
+                       (vec "runtime.awfy_richards.insns" "runtime_insns" 250000000 266217722 274204253 "IMPROVED" -609 1)))
+           (ls (pgr/format-o2-pareto-lines rows))
+           (ok (and (fx= (len ls) 3)
+                    (s/contains (nth 0 ls) "-O2/-Os 2.68x")
+                    (s/contains (nth 0 ls) "ROI 3.76x (high-ROI)")
+                    (s/contains (nth 1 ls) "Pareto-dominant (faster + smaller)")
+                    (s/contains (nth 2 ls) "-O2/-Os 1.11x"))))
+      (st-check ok "format-o2-pareto-lines contrasts -O2 vs -Os ratios and computes speed-vs-size Pareto ROI" f)))
+
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))
+    (let ((f (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))))))))
       (print (if (fx= f 0)
                "check_perf_guard self-test: ALL PASSED"
                (cat "check_perf_guard self-test: " (str f) " FAILED")))
