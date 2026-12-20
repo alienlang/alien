@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **[Pure-Alien `.aln -> PTX` GPU Architecture Design](ALIEN-PURE-ALN-GPU-DESIGN.md) (`103c7a7592`):** Approved v16 architecture defining 100% Pure-Alien `.aln -> PTX` GPU kernels and the `-1.33M` LOC `ext/ml/` retirement roadmap.
+- **Target-Aware LICM Register-Pressure Model (`ebce7c2d5c`) & Stdlib Perf (`2883196e6e`, `94e1e34b59`):** Added target-aware LICM register-pressure modeling across x86-64, AArch64, and Wasm32 (Wasm32 `Json -7.6%`, `-353 B --wasm-compact`), plus struct LRA / single-arena EUF DAG `smt` speedups and `jsonpatch`/`heat_rad`/`color_spectral` fixes.
+- **Pure-`.aln` Burn-Down Waves (`4cc548e9f6`, `d8196eba0e`):** Retired `-1,615` C LOC (`touch_dev_posix.c` -> Pure `.aln`, Mobile cumulative `-18,384` LOC) and `-3,321` `.mjs` LOC (`-26.8%`, `0 B` Wasm32 delta, OS/XR cumulative `-13,045` LOC).
 - **Pure-`.aln` Burn-Down & Test-Helper Dedup (`8c3be34895`, `0c71b8493f`, `58535b74d7`, `88b099a7bc`):** Retired `-1,237` C/H LOC in OS Wave 3C (`boot_x64`/`smp_net_x64` CLI/bench -> pure `.aln`), `-2,009` non-`.aln` LOC (`-4,677 B` `-Os .text`) in DB-Mobile JNI/Core Wave 3A, `-4,473` non-`.aln` LOC in Touch Android Wave 3A (bringing Mobile cumulative retirement to `-16,769` non-`.aln` LOC across 9 waves), and deduplicated `-1,960` LOC under `tests/` (Quality Wave 2B).
 
 ## Daily Entries (Newest First)
