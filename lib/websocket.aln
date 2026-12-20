@@ -549,7 +549,7 @@
         ((or (fx<= n 0) (fx< doff 0) (fx< soff 0) (fx> n (fx- (u8-vec-len dst) doff)) (fx> n (fx- (u8-vec-len src) soff))) dst)
         ((fx= ku 0) (u8-vec-copy dst doff src soff n))
         ((and (fx>= n 256) (not (eq dst src)))
-         (let* ((mlen (if (fx< n 8192) (fxand (fx+ n 3) -4) 8192))
+         (let* ((mlen (if (fx< n 4096) (fxand (fx+ n 3) -4) 4096))
                 (m (fill-mask-pow2 (u8-vec-set-u32 (u8-vec-make mlen 0) 0 ku) 4 mlen)))
            (mask-u8-tiled dst doff src soff m mlen n)))
         (t (mask-u8-56 dst doff src soff (fx- (fx+ soff n) 57) (mask-word ku 0))))))

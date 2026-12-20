@@ -666,8 +666,11 @@
          (let* ((p# (fx+ o# 9))
                 (rem# (fx- avail# 9))
                 (h0# (bytes-u32be-at b# o#))
-                (,fl-v (byte b# (fx+ o# 4)))
-                (,sid-v (fxand (bytes-u32be-at b# (fx+ o# 5)) 2147483647))
+                (h1# (u64-bswap (bytes-u64-at b# (fx+ o# 1))))
+                (fl0# (u64->i64 (u64-and (u64-shr h1# 32) 255)))
+                (sid0# (u64->i64 (u64-and h1# 2147483647)))
+                (,fl-v (if (fixnump fl0#) fl0# 0))
+                (,sid-v (if (fixnump sid0#) sid0# 0))
                 (n# (fxshr h0# 8))
                 (,ty-v (fxand h0# 255)))
            (cond
