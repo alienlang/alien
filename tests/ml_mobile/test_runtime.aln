@@ -1028,13 +1028,21 @@
           (cons 0 bin)
           (progn (print-err (cat "[FAIL] runtime alien rt_ffi_e2e build: " (cat (at l 1) (at l 2)))) (cons 1 "")))))))
 
-;; Build and run pure-Alien --w2-oracles against `cc`: returns failure count + skip marks.
-(def- run-w2-oracles-check ((cc str) (dir str) (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)) -> i64 (!io !fs-ro !exec)
+;; Build and run pure-Alien --w2-oracles and --runtime-negatives against `cc`; returns failure count + skip marks.
+(def- run-rt-ffi-checks ((cc str) (dir str) (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)
+                         (btok-p str) (btail-p str) (novf-p str) (govf-p str) (bwkey-p str)) -> i64 (!io !fs-ro !exec)
   (let ((b (build-rt-ffi-bin cc dir)))
     (if (not (fx= (car b) 0))
-      (car b)
-      (let ((r (run-expect-pass "w2-oracles" (list (cdr b) "--w2-oracles" q4e-p q6e-p p0-p p2-p))))
-        (if (car r) (progn (print (cdr r)) 0) 1)))))
+      (if (fx> (tc/skips-of (car b)) 0)
+        (fx+ (car b) (tc/skip "runtime negatives: unsupported host target for Alien native object link"))
+        (car b))
+      (let* ((rw (run-expect-marker "w2-oracles" "[PASS] w2-oracles"
+                                    (list (cdr b) "--w2-oracles" q4e-p q6e-p p0-p p2-p)))
+             (rn (run-expect-marker "runtime negatives" "[PASS] runtime negatives"
+                                    (list (cdr b) "--runtime-negatives" btok-p btail-p novf-p govf-p bwkey-p))))
+        (if (car rw) (print (cdr rw)) nil)
+        (if (car rn) (print (cdr rn)) nil)
+        (fx+ (if (car rw) 0 1) (if (car rn) 0 1))))))
 
 ;; Count nil `car` entries in a list of `(ok . out)` check results.
 (def- count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64
@@ -1049,13 +1057,17 @@
              (sp (string-find rest " stack=" 0)))
         (s/trim (if (fx> sp 0) (sub rest 0 sp) rest))))))
 
-;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
-(def- run-expect-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+;; Run one command and verify exit 0 + exact expected `[PASS]` marker with zero `[FAIL]`; returns (ok . stdout).
+(def- run-expect-marker ((label str) (marker str) (argv (list str))) -> (pair bool str) (!io !exec)
   (let ((r (sh/exec-cmd argv "")))
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]") (not (s/contains (at r 1) "[FAIL]")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) marker) (not (s/contains (at r 1) "[FAIL]")))
       (cons t (s/trim (at r 1)))
       (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
              (cons nil "")))))
+
+;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
+(def- run-expect-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+  (run-expect-marker label "[PASS]" argv))
 
 ;; Verify E2E run matches expected signature `ref-sig`.
 (def- check-e2e-sig ((label str) (argv (list str)) (ref-sig str)) -> i64 (!io !exec)
@@ -1284,9 +1296,8 @@
                   (r-samp (run-expect-pass "sampler oracle" (list bin "sample" samp-p)))
                   (r-l1 (run-expect-pass "layout1 parity" (list bin "layout1")))
                   (r-l2p (run-expect-pass "l2-pad" (list bin "l2-pad")))
-                  (fw2 (run-w2-oracles-check cl dir q4e-p q6e-p p0-p p2-p))
+                  (fw2 (run-rt-ffi-checks cl dir q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
-                  (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p bwkey-p)))
                   (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
                   (r-adm (run-expect-pass "admission" (list bin "admission" llama-p)))
                   (r-hot (if is-linux (run-expect-pass "hot-alloc" (list bin "hot-alloc" llama-p)) (cons t "")))
@@ -1298,7 +1309,6 @@
                   (_p2 (if (car r-l1) (print (cdr r-l1)) nil))
                   (_p2a (if (car r-l2p) (print (cdr r-l2p)) nil))
                   (_p3 (if (car r-st) (print (cdr r-st)) nil))
-                  (_p3b (if (car r-neg) (print (cdr r-neg)) nil))
                   (_p4 (if (car r-adm) (print (cdr r-adm)) nil))
                   (_p5 (if (and is-linux (car r-hot)) (print (cdr r-hot)) nil))
                   (_p6 (if (car r-ev) (print (cdr r-ev)) nil))
@@ -1364,7 +1374,7 @@
                   (base-fails
                     (fx+ (car rg5)
                          (count-failed-runs
-                           (list r-samp r-l1 r-l2p r-st r-neg r-adm r-hot r-ev r-pa r-pa-ub r-ea r-eb r-ek) 0)))
+                           (list r-samp r-l1 r-l2p r-st r-adm r-hot r-ev r-pa r-pa-ub r-ea r-eb r-ek) 0)))
                   (tot-f (fx+ (fx+ base-fails f-tail)
                               (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
                   (tot-s (fx+ (tc/skips-of fw2)

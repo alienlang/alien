@@ -96,42 +96,15 @@ static int embed_set(ampk_model *m, uint64_t *sig, uint64_t *xa, uint64_t *fa, i
 
 /* ---- Minimal in-memory ampk_model builder for single-op differential testing ---- */
 
-typedef struct {
-    ampk_model m;
-    uint8_t meta[256];
-    uint8_t tensors[16 + 8 * 64];
-    uint8_t plan[16 + 16 + 16 * 32 + 64];
-    uint8_t memplan[16 + 8 * 32];
-    uint8_t r2[1u << 20];
-    uint8_t r4[1u << 16];
-    uint8_t weights[1u << 20];
-    uint32_t n_ten, n_buf, n_view;
-    uint64_t r2_cur, w_cur;
-} mini_env;
-
-static void w_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); }
-static void w_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-static void w_u64(uint8_t *p, uint64_t v) { w_u32(p, (uint32_t)v); w_u32(p + 4, (uint32_t)(v >> 32)); }
+#define MLM_MINI_R2_BYTES (1u << 20)
+#define MLM_MINI_R4_BYTES (1u << 16)
+#define MLM_MINI_W_BYTES  (1u << 20)
+#include "mlm_mini_env.h"
 
 /* Fresh environment with the vision META fields the ops read. */
 static void mini_init(mini_env *e, uint32_t arch, uint32_t s, uint32_t ps, uint32_t emb, uint32_t tsrc,
                       uint32_t heads, uint32_t hd, uint32_t out_d) {
-    memset(e, 0, sizeof(*e));
-    e->m.meta_sec = e->meta;
-    e->m.pi.meta = e->meta;
-    e->m.tensors_sec = e->tensors;
-    e->m.plan_sec = e->plan;
-    e->m.memplan_sec = e->memplan;
-    e->m.r2_static = e->r2;
-    e->m.r4_scratch = e->r4;
-    e->m.lay.per_thread_scratch = sizeof(e->r4);
-    e->m.weights_base = e->weights;
-    e->m.weights_size = sizeof(e->weights);
-    e->m.tier = ampk_find_tier("scalar");
-    e->m.eff_threads = 1u;
+    mini_init_base(e);
     w_u32(e->meta + AMPK_M_MODEL_KIND, AMPK_KIND_VISION);
     w_u32(e->meta + AMPK_M_ARCH, arch);
     w_u32(e->meta + AMPK_M_IMAGE_SIZE, s);
@@ -142,102 +115,29 @@ static void mini_init(mini_env *e, uint32_t arch, uint32_t s, uint32_t ps, uint3
     w_u32(e->meta + AMPK_M_KV_HEADS, heads);
     w_u32(e->meta + AMPK_M_HEAD_DIM, hd);
     w_u32(e->meta + AMPK_M_EMBEDDING_OUT, out_d);
-    w_u32(e->plan + AMPK_P_PROGRAMS, 1u);
-}
-
-static uint32_t mini_add_buf(mini_env *e, uint64_t bytes, uint8_t **out_ptr) {
-    uint64_t off = (e->r2_cur + 63u) & ~(uint64_t)63u, sz = (bytes + 63u) & ~(uint64_t)63u;
-    uint32_t bid = e->n_buf++;
-    uint8_t *b = e->memplan + AMPK_MEMPLAN_HEADER + 32u * bid;
-    w_u64(b + AMPK_B_OFFSET, off);
-    w_u64(b + AMPK_B_SIZE, sz);
-    e->r2_cur = off + sz;
-    if (out_ptr) *out_ptr = e->r2 + off;
-    return bid;
 }
 
 static uint32_t mini_add_ten(mini_env *e, uint32_t d0, uint32_t rows, uint8_t **out_ptr) {
-    uint64_t off = (e->w_cur + 63u) & ~(uint64_t)63u, bytes = 4ull * d0 * rows;
-    uint32_t tid = e->n_ten++;
-    uint8_t *t = e->tensors + AMPK_TENSORS_HEADER + 64u * tid;
-    w_u32(t + 0u, tid);
-    w_u16(t + 4u, AMPK_DT_F32);
-    w_u32(t + 16u, d0);
-    w_u32(t + 20u, rows);
-    w_u64(t + 32u, off);
-    w_u64(t + 40u, bytes);
-    e->w_cur = off + ((bytes + 63u) & ~(uint64_t)63u);
-    *out_ptr = e->weights + off;
-    return tid;
+    return mini_add_ten_raw(e, AMPK_DT_F32, d0, rows, NULL, 4ull * d0 * rows, out_ptr);
 }
 
 static uint32_t mini_view(mini_env *e, uint32_t target, uint32_t rows, uint32_t rb) {
-    uint32_t vid = e->n_view++;
-    uint8_t *v = e->plan + AMPK_PLAN_HEADER + 16u + 32u * vid;
-    w_u32(v + AMPK_V_TARGET, target);
-    w_u32(v + AMPK_V_MODE, (rows == 1u && !(target & AMPK_VIEW_TENSOR)) ? AMPK_ROWS_ONE : AMPK_ROWS_CONST);
-    w_u32(v + AMPK_V_STRIDE, rb);
-    w_u32(v + AMPK_V_ROW_BYTES, rb);
-    w_u32(v + AMPK_V_ROWS, rows);
-    return vid;
+    return mini_add_view(e, target, rows, rb, rb);
 }
 
 /* Run a one-op IMAGE_ENCODE program. */
 static int mini_run(mini_env *e, uint16_t op, uint16_t fl, uint8_t n_ops, const uint32_t *vs, const uint32_t *ints,
                     uint32_t f0_bits) {
-    w_u32(e->plan + AMPK_P_VIEWS, e->n_view);
-    w_u32(e->plan + AMPK_P_OPS, 1u);
-    uint8_t *o = e->plan + AMPK_PLAN_HEADER + 16u + 32u * e->n_view;
-    memset(o, 0, 64u);
-    w_u16(o + AMPK_O_OPCODE, op);
-    w_u16(o + AMPK_O_FLAGS, fl);
-    o[AMPK_O_OPERANDS] = n_ops;
-    for (uint8_t k = 0u; k < n_ops; k++) w_u32(o + AMPK_O_VIEWS + 4u * k, vs[k]);
-    for (uint32_t k = 0u; k < 6u; k++) w_u32(o + AMPK_O_INTS + 4u * k, ints[k]);
-    w_u32(o + AMPK_O_F32, f0_bits);
+    mini_write_op(e, op, fl, n_ops, vs, ints, f0_bits);
     e->m.image_first_op = 0u;
     e->m.image_op_count = 1u;
     return ampk_exec_image_encode(&e->m);
 }
 
-static int read_f32s(FILE *fp, float *dst, uint64_t n) {
-    for (uint64_t i = 0u; i < n; i++) {
-        unsigned int u = 0u;
-        if (fscanf(fp, "%x", &u) != 1) return 0;
-        dst[i] = ampk_bits_f32(u);
-    }
-    return 1;
-}
-
-static int read_u8s(FILE *fp, uint8_t *dst, uint64_t n) {
-    for (uint64_t i = 0u; i < n; i++) {
-        unsigned int u = 0u;
-        if (fscanf(fp, "%x", &u) != 1) return 0;
-        dst[i] = (uint8_t)u;
-    }
-    return 1;
-}
-
-static int same_f32(const char *tag, const float *got, const float *want, uint64_t n) {
-    for (uint64_t i = 0u; i < n; i++) {
-        if (ampk_f32_bits(got[i]) != ampk_f32_bits(want[i])) {
-            fprintf(stderr, "[FAIL] vision diff %s[%llu]: got 0x%08x want 0x%08x\n", tag, (unsigned long long)i,
-                    ampk_f32_bits(got[i]), ampk_f32_bits(want[i]));
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int same_u8(const char *tag, const uint8_t *got, const uint8_t *want, uint64_t n) {
-    for (uint64_t i = 0u; i < n; i++) {
-        if (got[i] != want[i]) {
-            fprintf(stderr, "[FAIL] vision diff %s[%llu]: got %u want %u\n", tag, (unsigned long long)i, got[i], want[i]);
-            return 0;
-        }
-    }
-    return 1;
-}
+#define read_f32s mini_read_f32s
+#define read_u8s mini_read_u8s
+#define same_f32 mini_check_f32
+#define same_u8 mini_check_u8
 
 typedef struct {
     const uint8_t *base;
@@ -603,55 +503,7 @@ int main(int argc, char **argv) {
 
 #else /* AMPK_VISION_A64_FREESTANDING */
 
-/* Static 4 MiB BSS slab for freestanding AArch64 execution under qemu-aarch64 (no libc/malloc). */
-static uint8_t g_a64_slab[4u * 1024u * 1024u + 65536u];
-
-static void a64_hex64(uint64_t v) {
-    static const char hx[] = "0123456789abcdef";
-    char s[17];
-    for (int i = 15; i >= 0; i--) { s[i] = hx[v & 15u]; v >>= 4; }
-    s[16] = '\0';
-    hx_puts(1, s);
-}
-
-/* Copy the validated sections of a package into a single-thread slab, as speech_harness.c does. */
-static ampk_model *a64_open_pkg(const char *path, const ampk_tier *tier) {
-    char *raw = NULL;
-    long n = hx_read_file(path, &raw);
-    if (n < (long)AMPK_PREFIX_BYTES || !raw) return NULL;
-    const uint8_t *pkg = (const uint8_t *)raw;
-    ampk_prefix_info pi; ampk_diag diag; ampk_err err = {0, NULL};
-    if (ampk_validate_prefix(pkg, (size_t)n, 0, &pi, &diag) != AMPK_OK) return NULL;
-    ampk_open_opts opts; AMPK_MEMSET(&opts, 0, sizeof(opts)); opts.threads = 1u;
-    ampk_layout lay;
-    uint64_t r0s = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u;
-    if (ampk_compute_layout(&pi, &opts, r0s, AMPK_MIN_WORKER_STACK, &lay, NULL, &err) != AMPK_OK) return NULL;
-    if (lay.slab_size > 4u * 1024u * 1024u) return NULL;
-    uintptr_t p = (uintptr_t)g_a64_slab;
-    uint8_t *slab = (uint8_t *)((p + 65535u) & ~(uintptr_t)65535u);
-    AMPK_MEMSET(slab, 0, (size_t)lay.slab_size);
-    ampk_model *m = (ampk_model *)(void *)slab;
-    uint8_t *r1 = slab + lay.r1_off;
-    m->slab_base = slab; m->slab_size = lay.slab_size; m->eff_threads = 1u; m->lay = lay; m->pi = pi; m->tier = tier;
-    m->r2_static = slab + lay.r2_off;
-    m->r4_scratch = slab + lay.r4_off;
-    const ampk_section *sm = &pi.sec[0], *st = &pi.sec[pi.idx[AMPK_SEC_TENSORS]];
-    const ampk_section *sp = &pi.sec[pi.idx[AMPK_SEC_PLAN]], *smp = &pi.sec[pi.idx[AMPK_SEC_MEMPLAN]];
-    const ampk_section *sw = &pi.sec[pi.idx[AMPK_SEC_WEIGHTS]];
-    AMPK_MEMCPY(r1 + lay.meta_off, pkg + sm->offset, (size_t)sm->size);
-    AMPK_MEMCPY(r1 + lay.tensors_off, pkg + st->offset, (size_t)st->size);
-    AMPK_MEMCPY(r1 + lay.plan_off, pkg + sp->offset, (size_t)sp->size);
-    AMPK_MEMCPY(r1 + lay.memplan_off, pkg + smp->offset, (size_t)smp->size);
-    AMPK_MEMCPY(slab + lay.r5_off, pkg + sw->offset, (size_t)sw->size);
-    m->pi.meta = r1 + lay.meta_off; m->meta_sec = m->pi.meta;
-    m->tensors_sec = r1 + lay.tensors_off; m->plan_sec = r1 + lay.plan_off;
-    m->memplan_sec = r1 + lay.memplan_off; m->weights_base = slab + lay.r5_off; m->weights_size = sw->size;
-    if (ampk_validate_tensors(m->tensors_sec, st->size, &m->pi, &diag) != AMPK_OK) return NULL;
-    if (ampk_validate_plan_full(m->plan_sec, sp->size, m->memplan_sec, smp->size, m->tensors_sec, st->size,
-                                &m->pi, r1 + lay.plan_work_off, (size_t)lay.plan_work_size, &diag) != AMPK_OK) return NULL;
-    if (ampk_init_roles(m, &err) != AMPK_OK) return NULL;
-    return m;
-}
+#include "mlm_a64_slab.h"
 
 int hx_main(int argc, char **argv) {
     if (argc != 3) { hx_puts(2, "usage: vision_a64 <pkg> <tier>\n"); return 2; }
