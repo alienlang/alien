@@ -545,107 +545,11 @@ uint8_t adm_store_strongest_root_class(void) {
 #endif
 }
 
-static bool csv_has_token_opt(const char *opts, const char *tok, bool allow_colon) {
-    if (opts == NULL || tok == NULL) return false;
-    size_t tlen = strlen(tok);
-    for (const char *p = opts; *p != '\0'; ) {
-        const char *comma = strchr(p, ',');
-        size_t slen = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
-        if ((slen == tlen || (allow_colon && slen > tlen && p[tlen] == ':')) && memcmp(p, tok, tlen) == 0) {
-            return true;
-        }
-        if (comma == NULL) break;
-        p = comma + 1;
-    }
-    return false;
-}
-
-static bool csv_has_token(const char *opts, const char *tok) { return csv_has_token_opt(opts, tok, false); }
-static bool csv_has_token_or_colon_arg(const char *opts, const char *tok) { return csv_has_token_opt(opts, tok, true); }
-
-/* Parse /proc/self/mountinfo content for (dev_major, dev_minor) per section 4 allowlist.
- * Fails closed to ADM_DUR_CLASS_TERM if any matching mount entry degrades barriers, omits
- * required options, uses an unallowlisted fstype, is truncated without trailing newline,
- * or cannot be parsed cleanly. */
+/* Parse /proc/self/mountinfo content for (dev_major, dev_minor) via pure-Alien adm_hc_parse_mountinfo_class. */
 uint8_t adm_store_parse_mountinfo_class(const char *mountinfo_text, unsigned long dev_major, unsigned long dev_minor) {
-    if (mountinfo_text == NULL) {
-        return ADM_DUR_CLASS_TERM;
-    }
-    char want_dev[64];
-    snprintf(want_dev, sizeof(want_dev), "%lu:%lu", dev_major, dev_minor);
-    size_t want_len = strlen(want_dev);
-    bool found = false;
-    const char *line = mountinfo_text;
-    while (*line != '\0') {
-        const char *nl = strchr(line, '\n');
-        if (nl == NULL) {
-            return ADM_DUR_CLASS_TERM;
-        }
-        size_t llen = (size_t)(nl - line);
-        if (llen > 0u) {
-            if (llen >= 2048u) {
-                for (size_t pos = 0u; pos + want_len <= llen; pos++) {
-                    if (memcmp(line + pos, want_dev, want_len) == 0 &&
-                        (pos == 0u || line[pos - 1u] == ' ') &&
-                        (pos + want_len == llen || line[pos + want_len] == ' ')) {
-                        return ADM_DUR_CLASS_TERM;
-                    }
-                }
-            } else {
-                char buf[2048];
-                memcpy(buf, line, llen);
-                buf[llen] = '\0';
-                /* Fields: 1:id 2:parent 3:major:minor 4:root 5:mount 6:mount_opts ... "-" fstype src super_opts */
-                char *save = NULL;
-                char *f1 = strtok_r(buf, " ", &save);
-                char *f2 = strtok_r(NULL, " ", &save);
-                char *f3 = strtok_r(NULL, " ", &save);
-                char *f4 = strtok_r(NULL, " ", &save);
-                char *f5 = strtok_r(NULL, " ", &save);
-                char *f6 = strtok_r(NULL, " ", &save);
-                (void)f1;
-                (void)f2;
-                (void)f4;
-                (void)f5;
-                if (f3 != NULL && strcmp(f3, want_dev) == 0) {
-                    if (f6 == NULL) {
-                        return ADM_DUR_CLASS_TERM;
-                    }
-                    char *tok = strtok_r(NULL, " ", &save);
-                    while (tok != NULL && strcmp(tok, "-") != 0) {
-                        tok = strtok_r(NULL, " ", &save);
-                    }
-                    char *fstype = (tok != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                    char *src = (fstype != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                    char *sopts = (src != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                    (void)src;
-                    if (fstype == NULL || sopts == NULL) {
-                        return ADM_DUR_CLASS_TERM;
-                    }
-                    bool nobar = csv_has_token(f6, "nobarrier") || csv_has_token(f6, "barrier=0") ||
-                                 csv_has_token(sopts, "nobarrier") || csv_has_token(sopts, "barrier=0");
-                    bool line_power = false;
-                    if (strcmp(fstype, "ext4") == 0) {
-                        line_power = !nobar;
-                    } else if (strcmp(fstype, "f2fs") == 0) {
-                        bool ckpt_off = csv_has_token_or_colon_arg(f6, "checkpoint=disable") ||
-                                        csv_has_token_or_colon_arg(sopts, "checkpoint=disable");
-                        bool fsync_ok = csv_has_token(f6, "fsync_mode=posix") ||
-                                        csv_has_token(f6, "fsync_mode=strict") ||
-                                        csv_has_token(sopts, "fsync_mode=posix") ||
-                                        csv_has_token(sopts, "fsync_mode=strict");
-                        line_power = (!nobar && !ckpt_off && fsync_ok);
-                    }
-                    if (!line_power) {
-                        return ADM_DUR_CLASS_TERM;
-                    }
-                    found = true;
-                }
-            }
-        }
-        line = nl + 1;
-    }
-    return found ? ADM_DUR_CLASS_POWER : ADM_DUR_CLASS_TERM;
+    if (mountinfo_text == NULL) return ADM_DUR_CLASS_TERM;
+    return (uint8_t)adm_hc_parse_mountinfo_class(mountinfo_text, (uint64_t)strlen(mountinfo_text),
+                                                 (uint64_t)dev_major, (uint64_t)dev_minor);
 }
 
 static bool find_nearest_existing_dir(const char *path, char *out, size_t out_cap) {
@@ -789,8 +693,9 @@ uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
  * Quarantine & in-process lock registries (sections 6.3, 6.4)
  * -------------------------------------------------------------------------- */
 
-static void mark_quar(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
-    if (*overflow) {
+void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
+    if (tab == NULL || overflow == NULL || *overflow ||
+        enc_name == NULL || enc_name[0] == '\0' || ed_id == NULL || ed_id[0] == '\0') {
         return;
     }
     for (size_t i = 0; i < ADM_QUAR_CAP; i++) {
@@ -811,12 +716,16 @@ static void mark_quar(AdmQuarEntry *tab, bool *overflow, const char *enc_name, c
     *overflow = true;
 }
 
-static bool is_quar(const AdmQuarEntry *tab, bool overflow, const char *enc_name, const char *ed_id) {
-    if (overflow) {
+bool adm_store_quar_has(const AdmQuarEntry *tab, bool overflow, const char *enc_name, const char *ed_id) {
+    if (overflow || tab == NULL) {
         return true;
     }
+    if (enc_name == NULL) {
+        return false;
+    }
     for (size_t i = 0; i < ADM_QUAR_CAP; i++) {
-        if (tab[i].used && strcmp(tab[i].enc_name, enc_name) == 0 && strcmp(tab[i].ed_id, ed_id) == 0) {
+        if (tab[i].used && strcmp(tab[i].enc_name, enc_name) == 0 &&
+            (ed_id == NULL || strcmp(tab[i].ed_id, ed_id) == 0)) {
             return true;
         }
     }
@@ -827,7 +736,7 @@ static void mark_quar_locked(AdmStore *store, AdmQuarEntry *tab, bool *overflow,
                              const char *enc_name, const char *ed_id) {
     if (store == NULL || enc_name == NULL || ed_id == NULL) return;
     pthread_mutex_lock(&store->mu);
-    mark_quar(tab, overflow, enc_name, ed_id);
+    adm_store_quar_mark(tab, overflow, enc_name, ed_id);
     pthread_mutex_unlock(&store->mu);
 }
 
@@ -835,7 +744,7 @@ static bool is_quar_locked(AdmStore *store, const AdmQuarEntry *tab, const bool 
                            const char *enc_name, const char *ed_id) {
     if (store == NULL || enc_name == NULL || ed_id == NULL) return true;
     pthread_mutex_lock(&store->mu);
-    bool r = is_quar(tab, *overflow, enc_name, ed_id);
+    bool r = adm_store_quar_has(tab, *overflow, enc_name, ed_id);
     pthread_mutex_unlock(&store->mu);
     return r;
 }
@@ -1257,19 +1166,7 @@ static void ed_scan_cleanup(AdmEdScanCache *sc) {
 }
 
 #if defined(__linux__) && defined(SYS_getdents64)
-/* Parse checkpoint id from a canonical row-segment filename "seg-<digits>-0.adms"; returns 0 if non-matching. */
-static uint64_t parse_row_seg_ckpt_id_name(const char *s) {
-    if (s == NULL || strncmp(s, "seg-", 4u) != 0) return 0u;
-    const char *p = s + 4u;
-    if (*p < '1' || *p > '9') return 0u;
-    uint64_t v = 0u;
-    while (*p >= '0' && *p <= '9') {
-        if (v > (ADM_U60_MAX / 10u)) return 0u;
-        v = v * 10u + (uint64_t)(*p - '0');
-        p++;
-    }
-    return (strcmp(p, "-0.adms") == 0) ? v : 0u;
-}
+static uint64_t parse_row_seg_ckpt_id_name(const char *s) { return adm_hc_parse_seq_name(1, s); }
 #endif
 
 /* Open one manifest slot for open classification (O_RDWR when writable open requested, falling back to O_RDONLY). */
@@ -1743,25 +1640,13 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         close(ed_fd);
     }
 
-    /* Apply strict section 3.2 priority order (M8: .created and .stable must agree). */
-    if (out->destroying_unreadable || out->created_unreadable || out->stable_unreadable ||
-        out->slot0_unreadable || out->slot1_unreadable || ev_unreadable) {
-        out->state = ADM_ED_UNREADABLE_META;
-    } else if (out->has_created && out->has_stable) {
-        if (out->created_rec.mode == out->stable_rec.mode &&
-            out->created_rec.cls == out->stable_rec.cls &&
-            out->created_rec.heap_budget == out->stable_rec.heap_budget) {
-            out->state = ADM_ED_STABLE;
-        } else {
-            out->state = ADM_ED_CORRUPT;
-        }
-    } else if (out->has_created && !out->has_stable && !out->evidence_of_use) {
-        out->state = ADM_ED_UNSTABLE;
-    } else if (out->has_created || out->has_stable || out->evidence_of_use) {
-        out->state = ADM_ED_CORRUPT;
-    } else {
-        out->state = ADM_ED_GARBAGE;
-    }
+    /* Apply strict section 3.2 priority order via pure-Alien adm_hc_classify_edition_state. */
+    bool any_unr = out->destroying_unreadable || out->created_unreadable || out->stable_unreadable ||
+                   out->slot0_unreadable || out->slot1_unreadable || ev_unreadable;
+    out->state = (AdmEdStateKind)adm_hc_classify_edition_state(
+        any_unr, out->has_created, out->created_rec.mode, out->created_rec.cls, out->created_rec.heap_budget,
+        out->has_stable, out->stable_rec.mode, out->stable_rec.cls, out->stable_rec.heap_budget,
+        out->evidence_of_use);
     return ADM_OK;
 }
 

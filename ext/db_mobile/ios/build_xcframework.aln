@@ -141,7 +141,7 @@
          (r2 (if (fx= r1 0)
                (run-step (cat "compile host_codec_native " slice-name)
                  (list alien-bin "--target" alien-target "--minos" slice-minos
-                       "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                       "--strict-types" "--strict-c-abi" "-Os" "--lib" "--lib-prefix" "adm_hc_"
                        "--lib-dir" lib-dir "--file" hc-aln "--out-obj" hc-obj))
                r1))
          (r3 (if (and (fx= r2 0) with-seal)
