@@ -645,14 +645,14 @@ Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + T
 
 ### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
 
-Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (PyTorch `2.16.0+cpu`, shared-host `host_loadavg` `34.9-54.2`; exact `git_commit` and `host_loadavg` provenance recorded in [`bench/ml/results_scale.json`](../bench/ml/results_scale.json) and [`bench/ml/results.json`](../bench/ml/results.json)) across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets, `active_handles == 0`).
+Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (PyTorch `2.16.0+cu132` CPU/oneDNN execution, shared-host `uptime_snapshot` loadavg `55.8`; exact base `git_commit`, `git_dirty`, and environment provenance recorded in [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)) across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets, `active_handles == 0`).
 
-- **Matched-precision LLM scorecard (`FP32`, `BF16`, `Q8_VNNI` W8A8, same-precision continuous batching):** **118 / 120 clear wins (`>= 1.03x`, `98.3%`), 0 noise-band results, and 2 losses** against PyTorch oneDNN and `torch.compile`:
-  - **Single-request full-model (`55/56`):** Alien sweeps `FP32` (`16/16`, **1.41x-2.72x**) and `BF16` (`24/24`, **1.28x-2.50x**) and wins `15/16` `Q8_VNNI` W8A8 cells (`1B 16T` `Q8_VNNI` TPOT `17.69` vs `16.66 ms` at `host_loadavg` `54.2` listed below as Active WIP).
-  - **Same-precision continuous batching (`63/64`, `98.4%`):** Alien sweeps **32/32 (`100%`)** of all `B=4` continuous-batch cells (`1.16x-2.62x` across `FP32`, `BF16` vs oneDNN/`torch.compile`, and `INT8`, eliminating all 6 prior `B=4` losses and the prior noise-band cell) and wins `31/32` `B=1` cells (`1B 8T` `B=1 INT8` decode listed below as Active WIP).
-- **Weight-only LLM scorecard (`Q4_G32` W4A32 and `Q8_0` W8A32 vs PyTorch W8A8 `int8` / `int8_onednn_head`, reported separately):** **26 / 32 Alien wins (`81.3%`)**:
-  - `Q4_G32` (W4A32) wins **15/16** cells (`1B 8T` TPOT `22.60` vs `21.10 ms` listed below as Active WIP).
-  - `Q8_0` (W8A32) wins **11/16** cells (including `1B 16T` TTFT `36.03` vs `36.11 ms` / TPOT `13.25` vs `16.66 ms` and `3B 16T` TPOT `25.81` vs `40.72 ms`); `Q8_0` trails `int8_onednn_head` (W8A8 VNNI) on `1B 8T` TTFT, `3B 8T` TTFT/TPOT, and `3B 16T` TTFT (`0.97x`), while matched-precision `Q8_VNNI` (W8A8) wins `15/16` cells (`1.09x-4.29x`).
+- **Matched-precision LLM scorecard (`FP32`, `BF16`, `Q8_VNNI` W8A8, same-precision continuous batching):** **120 / 120 clear wins (`>= 1.03x`, `100%` sweep), 0 noise-band results, and 0 losses** against PyTorch oneDNN and `torch.compile`:
+  - **Single-request full-model (`56/56`, `100%`):** Alien sweeps `FP32` (`16/16`, **1.16x-2.27x** vs `fp32_onednn`, up to **7.98x** vs eager), `BF16` (`24/24`, **1.19x-2.52x** vs eager / oneDNN / `torch.compile`), and `Q8_VNNI` W8A8 (`16/16`, **1.52x-5.24x**, including **1.52x-2.23x** vs `int8_onednn_head`, closing the prior `1B 16T` TPOT gap via packed `M=1` 64-col 4x-unrolled VNNI + fused exact `f64` epilogue + dynamic work-stealing + 2 MiB `MADV_HUGEPAGE`).
+  - **Same-precision continuous batching (`64/64`, `100%`):** Alien sweeps **32/32 (`100%`)** `B=1` cells and **32/32 (`100%`)** `B=4` cells (**1.09x-2.82x** across `FP32`, `BF16` vs oneDNN/`torch.compile`, and `INT8`, flipping `1B 8T B=1 INT8` decode from `32.90` vs `37.59 tok/s` [`0.88x`] to **87.0** vs `45.9 tok/s` [**1.89x**]).
+- **Weight-only LLM scorecard (`Q4_G32` W4A8 packed prefill / W4A32 decode and `Q8_0` W8A32 vs PyTorch W8A8 `int8` / `int8_onednn_head`, reported separately):** **28 / 32 Alien wins (`87.5%`)**:
+  - `Q4_G32` (W4A8 packed prefill for `M >= 4`, W4A32 canonical decode for `M = 1`) sweeps **16/16 (`100%`)** cells (**1.58x-6.25x**, flipping `1B 8T` TPOT from `22.60` vs `21.10 ms` [`0.93x`] to **11.86** vs `27.11 ms` [**2.29x**, `84.3 tok/s`] via scratch-reused activation pre-split, inner-group prefetch, dynamic work-stealing, and `MADV_HUGEPAGE`).
+  - `Q8_0` (W8A32) wins **12/16** cells (sweeping **8/8** TPOT cells and **8/8** vs PyTorch stock `int8`, flipping `3B 8T` TPOT to **35.47** vs `44.84 ms` [**1.26x**] and `3B 8T` TTFT vs stock `int8` to **157.07** vs `181.99 ms` [**1.16x**]); the 4 remaining cells compare W8A32 `Q8_0` FP32-activation prefill against PyTorch `int8_onednn_head` (dynamic INT8 transformer linears + oneDNN FP32 head), listed below alongside Alien's matched W8A8 `Q8_VNNI` results which win all 4 cells by **1.65x-2.04x**.
 - **Unified RecSys CPU suite (`8` threads, [`bench/ml/bench_recsys_cpu_suite.aln`](../bench/ml/bench_recsys_cpu_suite.aln), [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)):** **39 / 39 live Alien wins (`100%` sweep)** (optional `ann`/`featprep` skipped without `faiss`/`mmh3`/`xxhash`):
   - `tbe_v2` (DLRM/TBE): **7/7** wins (**2.19x-16.34x** vs PyTorch).
   - `hstu_and_dlrm_dot`: **24/24** wins (**3.53x-93.43x** vs PyTorch).
@@ -681,28 +681,28 @@ Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (PyTorch `2.16.0+cpu`, sha
   - `Q4_0` RSS `16T`: `732.5` vs `1,420.5 MiB` (`~half`).
 - **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0`)**:
   - `1B 16T ggml_q8_0 -> fp32`:
-    - Speedup: **1.24x** (`299.8` vs `372.7 ms`).
+    - Speedup: **1.40x** (`329.2` vs `459.8 ms`).
     - Acceptance: `11/13` draft tokens.
   - `1B 8T ggml_q8_0 -> fp32`:
-    - Speedup: **1.07x** (`339.2` vs `362.5 ms`).
+    - Speedup: **1.11x** (`345.2` vs `381.7 ms`).
     - Acceptance: `11/13` draft tokens.
   - `3B 16T ggml_q8_0 -> fp32`:
-    - Speedup: **1.15x** (`722.7` vs `831.4 ms`).
+    - Speedup: **1.11x** (`822.9` vs `916.6 ms`).
     - Acceptance: `8/13` draft tokens.
   - `3B 8T ggml_q8_0 -> fp32` (Active WIP):
-    - Speedup: `0.94x` (`1,061.6` vs `997.2 ms`).
+    - Speedup: `0.98x` (`1,318.2` vs `1,294.8 ms`).
     - Acceptance: `8/13` draft tokens.
   - `1B 16T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.74x` (`506.4` vs `372.7 ms`).
+    - Speedup: `1.00x` (`462.0` vs `459.8 ms`).
     - Acceptance: `1/6` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `1B 8T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.77x` (`468.9` vs `362.5 ms`).
+    - Speedup: `0.80x` (`474.8` vs `381.7 ms`).
     - Acceptance: `1/6` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `3B 16T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.93x` (`891.1` vs `831.4 ms`).
+    - Speedup: `0.76x` (`1,210.9` vs `916.6 ms`).
     - Acceptance: `0/5` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `3B 8T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.77x` (`1,296.6` vs `997.2 ms`).
+    - Speedup: `0.83x` (`1,551.3` vs `1,294.8 ms`).
     - Acceptance: `0/5` draft tokens (rate-gated backoff on near-tied synthetic logits).
 - **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial)**:
   - `q4_g32 -> fp32`: **1.10x** (**0.53** vs `0.58 ms`, `exact_parity=true`).
@@ -711,51 +711,50 @@ Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (PyTorch `2.16.0+cpu`, sha
 <summary>Full 192-vCPU AMD EPYC-Genoa scale LLM inference breakdown</summary>
 
 - **1B 8T:**
-  - **`FP32` B=1 TTFT / TPOT:** **77.55** / **24.37 ms** vs 111.15 / 47.27 ms `fp32_onednn` (**1.43x** / **1.94x**)
-  - **`BF16` B=1 TTFT:** **38.89 ms** vs 64.62 ms `bf16_onednn` (**1.66x**) / 67.38 ms `compile_bf16` (**1.73x**)
-  - **`BF16` B=1 TPOT:** **12.16 ms** vs 22.95 ms `bf16_onednn` (**1.89x**) / 25.17 ms `compile_bf16` (**2.07x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **29.07** / **16.24 ms** vs 45.37 / 21.10 ms `int8_onednn_head` (**1.56x** / **1.30x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **37.15** / `22.60 ms` (`44.2 tok/s`)
-  - **`B=4` Continuous Batch `BF16`:** **240.8 tok/s** vs 92.0 oneDNN (**2.62x**) / 96.9 compile (**2.48x**)
-  - **`B=4` Continuous Batch `INT8`:** **259.4 tok/s** vs 130.4 (**1.99x**)
+  - **`FP32` B=1 TTFT / TPOT:** **79.99** / **29.72 ms** vs 123.31 / 67.57 ms `fp32_onednn` (**1.54x** / **2.27x**)
+  - **`BF16` B=1 TTFT:** **43.45 ms** vs 73.34 ms `bf16_onednn` (**1.69x**) / 62.15 ms `compile_bf16` (**1.43x**)
+  - **`BF16` B=1 TPOT:** **14.34 ms** vs 26.61 ms `bf16_onednn` (**1.86x**) / 28.04 ms `compile_bf16` (**1.96x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **29.83** / **12.13 ms** vs 53.09 / 27.11 ms `int8_onednn_head` (**1.78x** / **2.23x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **27.87** / **11.86 ms** (`84.3 tok/s`, **1.90x** / **2.29x** vs `int8_onednn_head`)
+  - **`B=1` Continuous Batch `INT8`:** **87.0 tok/s** vs 45.9 (**1.89x**)
+  - **`B=4` Continuous Batch `BF16`:** **215.1 tok/s** vs 79.5 oneDNN (**2.71x**) / 79.8 compile (**2.69x**)
+  - **`B=4` Continuous Batch `INT8`:** **248.6 tok/s** vs 125.8 (**1.98x**)
 - **1B 16T:**
-  - **`FP32` B=1 TTFT / TPOT:** **50.91** / **17.46 ms** vs 82.21 / 47.47 ms `fp32_onednn` (**1.61x** / **2.72x**)
-  - **`BF16` B=1 TTFT:** **28.98 ms** vs 44.39 ms `compile_bf16` (**1.53x**) / 57.11 ms `bf16_onednn` (**1.97x**)
-  - **`BF16` B=1 TPOT:** **11.06 ms** vs 20.41 ms `compile_bf16` (**1.84x**) / 27.64 ms `bf16_onednn` (**2.50x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **25.97** / `17.69 ms` vs 36.11 / 16.66 ms `int8_onednn_head` (**1.39x** / `0.94x` Active WIP)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **20.05** / **11.10 ms** (`90.1 tok/s`)
-  - **`B=4` Continuous Batch `BF16`:** **263.0 tok/s** vs 104.2 oneDNN (**2.52x**) / 130.9 compile (**2.01x**)
-  - **`B=4` Continuous Batch `INT8`:** **313.5 tok/s** vs 164.3 (**1.91x**)
+  - **`FP32` B=1 TTFT / TPOT:** **73.92** / **26.11 ms** vs 97.50 / 44.34 ms `fp32_onednn` (**1.32x** / **1.70x**)
+  - **`BF16` B=1 TTFT:** **30.86 ms** vs 59.50 ms `compile_bf16` (**1.93x**) / 57.05 ms `bf16_onednn` (**1.85x**)
+  - **`BF16` B=1 TPOT:** **11.74 ms** vs 29.62 ms `compile_bf16` (**2.52x**) / 28.71 ms `bf16_onednn` (**2.45x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **20.56** / **10.99 ms** vs 40.87 / 19.50 ms `int8_onednn_head` (**1.99x** / **1.77x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **20.07** / **9.22 ms** (`108.5 tok/s`, **2.04x** / **2.12x** vs `int8_onednn_head`)
+  - **`B=1` Continuous Batch `INT8`:** **84.3 tok/s** vs 38.6 (**2.18x**)
+  - **`B=4` Continuous Batch `BF16`:** **250.2 tok/s** vs 97.0 oneDNN (**2.58x**) / 109.7 compile (**2.28x**)
+  - **`B=4` Continuous Batch `INT8`:** **303.9 tok/s** vs 160.2 (**1.90x**)
 - **3B 8T:**
-  - **`FP32` B=1 TTFT / TPOT:** **195.61** / **55.33 ms** vs 296.42 / 100.74 ms `fp32_onednn` (**1.52x** / **1.82x**)
-  - **`BF16` B=1 TTFT:** **120.15 ms** vs 166.33 ms `compile_bf16` (**1.38x**) / 189.86 ms `bf16_onednn` (**1.58x**)
-  - **`BF16` B=1 TPOT:** **38.70 ms** vs 52.67 ms `compile_bf16` (**1.36x**) / 72.89 ms `bf16_onednn` (**1.88x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **66.32** / **36.97 ms** vs 103.74 / 40.47 ms `int8_onednn_head` (**1.56x** / **1.09x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **69.98** / **31.42 ms** (`31.8 tok/s`)
-  - **`B=4` Continuous Batch `BF16`:** **90.0 tok/s** vs 38.2 oneDNN (**2.35x**) / 38.1 compile (**2.36x**)
-  - **`B=4` Continuous Batch `INT8`:** **96.4 tok/s** vs 64.8 (**1.49x**)
+  - **`FP32` B=1 TTFT / TPOT:** **243.42** / **96.75 ms** vs 303.18 / 126.21 ms `fp32_onednn` (**1.25x** / **1.30x**)
+  - **`BF16` B=1 TTFT:** **123.43 ms** vs 174.52 ms `compile_bf16` (**1.41x**) / 182.39 ms `bf16_onednn` (**1.48x**)
+  - **`BF16` B=1 TPOT:** **46.70 ms** vs 65.49 ms `compile_bf16` (**1.40x**) / 69.45 ms `bf16_onednn` (**1.49x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **68.40** / **29.57 ms** vs 112.59 / 44.84 ms `int8_onednn_head` (**1.65x** / **1.52x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **71.38** / **27.65 ms** (`36.2 tok/s`, **1.58x** / **1.62x** vs `int8_onednn_head`)
+  - **`B=1` Continuous Batch `INT8`:** **38.6 tok/s** vs 18.3 (**2.11x**)
+  - **`B=4` Continuous Batch `BF16`:** **83.5 tok/s** vs 32.9 oneDNN (**2.54x**) / 29.7 compile (**2.82x**)
+  - **`B=4` Continuous Batch `INT8`:** **123.5 tok/s** vs 64.9 (**1.90x**)
 - **3B 16T:**
-  - **`FP32` B=1 TTFT / TPOT:** **136.82** / **51.08 ms** vs 193.48 / 89.32 ms `fp32_onednn` (**1.41x** / **1.75x**)
-  - **`BF16` B=1 TTFT:** **86.23 ms** vs 110.10 ms `compile_bf16` (**1.28x**) / 135.88 ms `bf16_onednn` (**1.58x**)
-  - **`BF16` B=1 TPOT:** **30.83 ms** vs 42.77 ms `bf16` eager (**1.39x**) / 64.41 ms `bf16_onednn` (**2.09x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **47.87** / **25.76 ms** vs 84.58 / 40.72 ms `int8_onednn_head` (**1.77x** / **1.58x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **59.99** / **36.10 ms** (`27.7 tok/s`)
-  - **`B=4` Continuous Batch `BF16`:** **114.9 tok/s** vs 56.3 oneDNN (**2.04x**) / 48.8 compile (**2.36x**)
-  - **`B=4` Continuous Batch `INT8`:** **139.4 tok/s** vs 94.1 (**1.48x**)
+  - **`FP32` B=1 TTFT / TPOT:** **163.52** / **66.43 ms** vs 189.49 / 100.97 ms `fp32_onednn` (**1.16x** / **1.52x**)
+  - **`BF16` B=1 TTFT:** **74.37 ms** vs 132.26 ms `compile_bf16` (**1.78x**) / 128.03 ms `bf16_onednn` (**1.72x**)
+  - **`BF16` B=1 TPOT:** **30.00 ms** vs 55.45 ms `bf16` eager (**1.85x**) / 54.47 ms `bf16_onednn` (**1.82x**) / 71.62 ms `compile_bf16` (**2.39x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **49.15** / **23.59 ms** vs 100.38 / 44.35 ms `int8_onednn_head` (**2.04x** / **1.88x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **45.26** / **18.37 ms** (`54.4 tok/s`, **2.22x** / **2.41x** vs `int8_onednn_head`)
+  - **`B=1` Continuous Batch `INT8`:** **44.9 tok/s** vs 23.3 (**1.93x**)
+  - **`B=4` Continuous Batch `BF16`:** **100.0 tok/s** vs 57.9 oneDNN (**1.73x**) / 55.0 compile (**1.82x**)
+  - **`B=4` Continuous Batch `INT8`:** **150.4 tok/s** vs 70.4 (**2.14x**)
 
 </details>
 
-*Honest accounting of all trailing and noise-band (`<= 1.03x`) cells (Active WIP, optimization in progress):*
+*Honest accounting of all trailing cells (0 matched-precision losses; 4 cross-precision `Q8_0` W8A32 TTFT cells vs PyTorch W8A8 `int8_onednn_head`, Active WIP):*
 
-- **Matched-precision (`2` losses, `0` noise-band out of `120` cells; `32/32` `B=4` continuous-batch sweep):**
-  - `1B 8T` continuous-batch `B=1 int8` decode: `32.90` vs `37.59 tok/s` (`0.88x`, Active WIP).
-  - `1B 16T` `q8_vnni` B=1 TPOT vs `int8_onednn_head`: `17.69` vs `16.66 ms` (`0.94x`, Active WIP; end-of-preset `host_loadavg` `54.2`).
-- **Weight-only (`6` losses out of `32` cells, `W8A32`/`W4A32` vs PyTorch W8A8; matched `Q8_VNNI` W8A8 wins `15/16`):**
-  - `1B 8T q8_0` TTFT vs `int8_onednn_head`: `57.53` vs `45.37 ms` (`0.79x`, Active WIP).
-  - `1B 8T q4_g32` TPOT vs `int8_onednn_head`: `22.60` vs `21.10 ms` (`0.93x`, Active WIP).
-  - `3B 8T q8_0` TTFT vs `int8` / `int8_onednn_head`: `156.16` vs `149.67` (`0.96x`) / `103.74 ms` (`0.66x`, Active WIP).
-  - `3B 8T q8_0` TPOT vs `int8_onednn_head`: `45.96` vs `40.47 ms` (`0.88x`, Active WIP).
-  - `3B 16T q8_0` TTFT vs `int8_onednn_head`: `87.38` vs `84.58 ms` (`0.97x`, Active WIP).
+- **Matched-precision (`0` losses, `0` noise-band out of `120` cells; `100%` sweep):** all 56 single-request cells (`FP32`, `BF16`, `Q8_VNNI` W8A8) and all 64 continuous-batching cells (`B=1` and `B=4`) are `#1` Alien wins (`1.09x-7.98x`).
+- **Weight-only (`4` cross-precision TTFT Active WIP cells out of `32`; `Q4_G32` sweeps `16/16`, `Q8_0` sweeps `8/8` TPOT and `8/8` vs stock `int8`):**
+  - `Q8_0` (W8A32 FP32-activation `vfmadd231ps`, theoretical 16 FP32 MACs/inst) TTFT vs PyTorch `int8_onednn_head` (dynamic INT8 linears + oneDNN FP32 head, Active WIP): `1B 8T` `62.21` vs `53.09 ms` (`0.85x`), `1B 16T` `47.07` vs `40.87 ms` (`0.87x`), `3B 8T` `157.07` vs `112.59 ms` (`0.72x`), `3B 16T` `104.14` vs `100.38 ms` (`0.96x`).
+  - **Precision context:** `Q8_0` preserves exact FP32 activations (`vfmadd231ps`, 16 FP32 MACs/inst) rather than quantizing prefill activations to INT8 (where AVX-512 VNNI `vpdpbusd` provides a theoretical 64 INT8 MACs/inst). When Alien runs the matched W8A8 precision (`Q8_VNNI`), Alien wins all 4 TTFT cells by **1.65x-2.04x** (`29.83`, `20.56`, `68.40`, `49.15 ms`).
 
 #### 166-vCPU AMD EPYC-Genoa Portable CPU Audio, Vision & Attention Ops
 
