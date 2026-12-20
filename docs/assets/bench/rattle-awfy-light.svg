@@ -9,7 +9,7 @@
   </style>
   <rect x="0.5" y="0.5" width="389" height="401" rx="10" fill="#ffffff" stroke="#d0d7de"/>
   <text x="16" y="23" class="t" fill="#1f2328">Alien vs Rattle: AWFY 14/14 (1.603x Faster Geomean)</text>
-  <text x="16" y="38" class="sub" fill="#59636e">11 #1 vs Rattle best | 3 Active WIP until soc (lower ms = better)</text>
+  <text x="16" y="38" class="sub" fill="#59636e">11 #1 vs Rattle best | 3 Active WIP (lower ms = better)</text>
   <rect x="16" y="47" width="8" height="6" rx="1.5" fill="#1a7f37"/><text x="28" y="53" class="n" fill="#59636e">Alien (#1)</text>
   <rect x="84" y="47" width="8" height="6" rx="1.5" fill="#7d4e00"/><text x="96" y="53" class="n" fill="#59636e">Alien (WIP)</text>
   <rect x="160" y="47" width="8" height="6" rx="1.5" fill="#0969da"/><text x="172" y="53" class="n" fill="#59636e">Rattle best</text>
