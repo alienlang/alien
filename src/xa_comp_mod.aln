@@ -2031,18 +2031,55 @@
           (cons e acc)
           acc)))))
 
-;; Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
-;; `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+;; Drop unreferenced 4-item static `.data` f64 box records (`(46 bits) (46 4312) (0 lbl) (50)` in reversed `xcmdata`)
+;; whose `lbl` is absent from `live-m`, returning `(cons new-data changed-p)`.
+(def- xa-m4b-filter-df64-data (xs live-m acc chg)
+  (if (null xs)
+    (cons (if chg (reverse acc) nil) chg)
+    (let* ((e0 (car xs))
+           (r1 (cdr xs))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (drop-p (and (pairp r3)
+                        (pairp e0) (equal (car e0) 46)
+                        (pairp (car r1)) (equal (car (car r1)) 46) (equal (nth 1 (car r1)) 4312)
+                        (pairp (car r2)) (equal (car (car r2)) 0) (pairp (cdr (car r2)))
+                        (xa-df64-lbl-p (nth 1 (car r2))) (not (xa-sb-has-p (nth 1 (car r2)) live-m))
+                        (pairp (car r3)) (equal (car (car r3)) 50))))
+      (if drop-p
+        (xa-m4b-filter-df64-data (cdr r3) live-m acc t)
+        (xa-m4b-filter-df64-data r1 live-m (cons e0 acc) chg)))))
+
+;; Drop dead `"F:..."` static `.data` f64 entries from slot-22 map `tbl` whose label is absent from `live-m` in O(|tbl|),
+;; returning `(cons tbl nil)` with zero rebuilds when every entry survives.
+(def- xa-m4b-filter-df64-qlbls (tbl live-m)
+  (map-fold (lambda (st k v)
+              (if (and (stringp k) (fx>= (len k) 2) (string-eq-at k 0 "F:")
+                       (stringp v) (not (xa-sb-has-p v live-m)))
+                (cons (del (car st) k) t)
+                st))
+    (cons tbl nil) tbl))
+
+;; Shake unreferenced pre-interned `xq_*` quotes, dead `xsym_*`/`xstr_*`/`xbig_*` literals, and dead static
+;; `xbx_df64_*` boxes not referenced in `live-m` (or by surviving quotes) from `cmod`.
 (def xa-obj-shake-cmod-lits-from-refs (cmod live-m)
   (let* ((quos0 (xa-cmod-xcmquos cmod))
          (quos1 (xa-m4b-filter-quos quos0 cmod live-m nil))
+         (d0 (xa-cmod-xcmdata cmod))
+         (dpr (xa-m4b-filter-df64-data d0 live-m nil nil))
+         (d1 (if (cdr dpr) (car dpr) d0))
+         (q0 (xa-cmod-xcmqlbls cmod))
+         (qpr (if (mapp q0) (xa-m4b-filter-df64-qlbls q0 live-m) (cons q0 nil)))
+         (q1 (car qpr))
          (qs (xa-m4b-scan-qvals (xa-m4b-quos-vals quos1 nil) (map) (map) (map))))
     (if (eq qs 'bail)
-      (if (fx= (xa-list-len quos1) (xa-list-len quos0)) cmod (xa-cmod-upd cmod :quos quos1))
+      (if (and (fx= (xa-list-len quos1) (xa-list-len quos0)) (not (cdr dpr)) (not (cdr qpr)))
+        cmod
+        (xa-cmod-upd cmod :quos quos1 :data d1 :qlbls q1))
       (let* ((syms1 (xa-m4b-filter-ord (xa-cmod-xcmsymord cmod) "xsym_" cmod live-m (nth 0 qs) nil))
              (strs1 (xa-m4b-filter-ord (xa-cmod-xcmstrord cmod) "xstr_" cmod live-m (nth 1 qs) nil))
              (bigs1 (xa-m4b-filter-ord (xa-cmod-xcmbigord cmod) "xbig_" cmod live-m (nth 2 qs) nil)))
-        (xa-cmod-upd cmod :quos quos1 :symord syms1 :strord strs1 :bigord bigs1)))))
+        (xa-cmod-upd cmod :quos quos1 :symord syms1 :strord strs1 :bigord bigs1 :data d1 :qlbls q1)))))
 
 ;; Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
 ;; compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.

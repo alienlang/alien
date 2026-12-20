@@ -227,8 +227,8 @@
        "(export-c \"caller_all\" caller-all ((x i64)) -> i64)\n"
        "(export-c \"hl\" h-loop ((i i32) (acc i32)) -> i64)\n"))
 
-;; Comprehensive Node/Bun JS verifier decoding Wasm sections, enforcing size/section invariants, and running live tests.
-(def- verify-js () -> str
+;; JS verifier prelude: imports, ULEB128/section decoder, and `alien_last_error` reader.
+(def- verify-js-hdr () -> str
   (cat "import fs from 'node:fs';\n"
        "import zlib from 'node:zlib';\n"
        "import assert from 'node:assert/strict';\n"
@@ -261,8 +261,11 @@
        "  }\n"
        "  return { secs, names, raw: buf.length, gz9: zlib.gzipSync(buf, { level: 9 }).length };\n"
        "}\n"
-       "const readErr = (e) => { const p = e.alien_last_error(); if (!p) return ''; const m = new Uint8Array(e.memory.buffer); let q = p; while (m[q]) q++; return Buffer.from(m.subarray(p, q)).toString('utf8'); };\n"
-       "// 1. Pure leaf --lib\n"
+       "const readErr = (e) => { const p = e.alien_last_error(); if (!p) return ''; const m = new Uint8Array(e.memory.buffer); let q = p; while (m[q]) q++; return Buffer.from(m.subarray(p, q)).toString('utf8'); };\n"))
+
+;; JS verifier groups 1-4: pure leaf, mixed mem, closures/byte-table, and GC allocators.
+(def- verify-js-g1-g4 () -> str
+  (cat "// 1. Pure leaf --lib\n"
        "{\n"
        "  const buf = fs.readFileSync(`${dir}/pure_leaf.wasm`);\n"
        "  const info = parseSections(buf);\n"
@@ -320,12 +323,10 @@
        "  const fv = new Float32Array(e.memory.buffer, pOut, 3);\n"
        "  assert.equal(fv[0], 100); assert.equal(fv[1], 42.5); assert.equal(fv[2], Math.fround(4294967294));\n"
        "  assert.equal(e.leaf_inc(41n), 42n);\n"
-       "  // Interleaved pure-leaf overflow trap -> lasterr set -> non-leaf call clears lasterr\n"
        "  assert.throws(() => e.leaf_inc(1n << 61n));\n"
        "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
        "  assert.equal(e.mem_sum_and_scale(pIn, 4n, 5, -2, pOut), 103n);\n"
        "  assert.equal(e.alien_last_error(), 0);\n"
-       "  // f32-vec-set OOB trap + clean recovery\n"
        "  assert.throws(() => e.bad_f32_oob());\n"
        "  assert.ok(readErr(e).includes('Index out of bounds'));\n"
        "  assert.equal(e.mem_sum_and_scale(pIn, 4n, 1, 2, pOut), 103n);\n"
@@ -365,8 +366,11 @@
        "  const errMsg = readErr(e);\n"
        "  assert.equal(errMsg, 'LispError: u8-vec operation expects a u8-vec, got pair\\n', `${tag} exact type err: ${JSON.stringify(errMsg)}`);\n"
        "  assert.equal(e.gc_churn(16n, 2n), 272n);\n"
-       "}\n"
-       "// 5. WASI CLI executable (-O1 and -O2 --wasm-compact)\n"
+       "}\n"))
+
+;; JS verifier groups 5-7: WASI CLI, embedded 1-page MCU kernels, and w7_gaps / w7_lib.
+(def- verify-js-g5-g7 () -> str
+  (cat "// 5. WASI CLI executable (-O1 and -O2 --wasm-compact)\n"
        "for (const tag of ['wasi_o1', 'wasi_cmp']) {\n"
        "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
        "  const info = parseSections(buf);\n"
@@ -445,8 +449,11 @@
        "  assert.equal(le.alien_lib_init(), 0);\n"
        "  assert.equal(le.alien_q8_0_noop(41n), 42n);\n"
        "  assert.equal(le.alien_q8_0_max_nb_i32(), 480n);\n"
-       "}\n"
-       "// 8a. Mixed heap + leaf --lib failed heap-init OOM: leaf export MUST trap and preserve alien_last_error()\n"
+       "}\n"))
+
+;; JS verifier groups 8a-8f: OOM init, symbol-free errors, f32 slow path, diamond/BigInt witnesses, and retguard recovery.
+(def- verify-js-g8a-g8f () -> str
+  (cat "// 8a. Mixed heap + leaf --lib failed heap-init OOM: leaf export MUST trap and preserve alien_last_error()\n"
        "{\n"
        "  const buf = fs.readFileSync(`${dir}/mixed_oom.wasm`);\n"
        "  parseSections(buf);\n"
@@ -538,8 +545,11 @@
        "  assert.equal(e.top(), 42n, `${tag} pre-trap`);\n"
        "  assert.throws(() => e.boom(10000n));\n"
        "  assert.equal(e.top(), 42n, `${tag} post-trap recovery`);\n"
-       "}\n"
-       "// 8g. exp-has-64=nil pure-MCU module (i32 + 0-param) keeps all 15 ABI-v1 exports\n"
+       "}\n"))
+
+;; JS verifier groups 8g-8j: pure-MCU i32, shift-fusion, leaf-clone collisions, and zero-GC c-ptr/arena shaking.
+(def- verify-js-g8g-g8j () -> str
+  (cat "// 8g. exp-has-64=nil pure-MCU module (i32 + 0-param) keeps all 15 ABI-v1 exports\n"
        "{\n"
        "  const buf = fs.readFileSync(`${dir}/mcu_i32.wasm`);\n"
        "  parseSections(buf);\n"
@@ -583,7 +593,145 @@
        "  assert.equal(e.direct_top(), e.hl(10, 0), `${tag} post-trap direct_top`);\n"
        "  assert.equal(e.alien_last_error(), 0, `${tag} post-trap err cleared`);\n"
        "}\n"
+       "// 8j. Zero-GC c-ptr+f32 leaf shaking + w7_lib arena shaking + nested arena negative control\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/leaf_cptr.wasm`);\n"
+       "  const nbuf = fs.readFileSync(`${dir}/leaf_cptr_named.wasm`);\n"
+       "  assert.ok(buf.length <= 8500, `leaf_cptr stripped ${buf.length} B > 8500 B`);\n"
+       "  const ninfo = parseSections(nbuf);\n"
+       "  for (const dead of ['rt_gc_run', 'rt_alloc', 'rt_f64_box', 'rt_ffi_box_f64']) {\n"
+       "    assert.ok(!ninfo.names.includes(dead), `leaf_cptr leaked ${dead}`);\n"
+       "  }\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  const wOff = e.alien_wasm_alloc(256), aOff = e.alien_wasm_alloc(256), outOff = e.alien_wasm_alloc(64);\n"
+       "  const mem = new Uint8Array(e.memory.buffer);\n"
+       "  mem.fill(0, wOff, wOff + 256); mem.fill(0, aOff, aOff + 256); mem.fill(0, outOff, outOff + 64);\n"
+       "  for (let b = 0; b < 3; b++) {\n"
+       "    mem[wOff + b*34] = 0x00; mem[wOff + b*34 + 1] = 0x3c;\n"
+       "    mem[aOff + b*36] = 0x00; mem[aOff + b*36 + 1] = 0x38;\n"
+       "    for (let j = 0; j < 32; j++) { mem[wOff + b*34 + 2 + j] = (b === 1 ? -2 : 2) & 0xff; mem[aOff + b*36 + 4 + j] = 3; }\n"
+       "  }\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, aOff, 3n), 96.0);\n"
+       "  assert.equal(e.leaf_q8_dot(0, aOff, 3n), 0.0);\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, 0, 3n), 0.0);\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, aOff, 0n), 0.0);\n"
+       "  assert.equal(e.leaf_write_f32(outOff, 8n, 42.5), 0n);\n"
+       "  assert.equal(new DataView(e.memory.buffer).getFloat32(outOff + 8, true), 42.5);\n"
+       "  assert.equal(e.leaf_write_f32(0, 0n, 1.0), -1n);\n"
+       "  e.alien_wasm_free(wOff); e.alien_wasm_free(aOff); e.alien_wasm_free(outOff);\n"
+       "  const w7sz = fs.readFileSync(`${dir}/w7_lib.wasm`).length;\n"
+       "  assert.ok(w7sz <= 52500, `w7_lib stripped ${w7sz} B > 52500 B`);\n"
+       "  const anb = fs.readFileSync(`${dir}/arena_nest.wasm`);\n"
+       "  const aninfo = parseSections(anb);\n"
+       "  assert.ok(aninfo.names.includes('rt_w1s_arena_exit_evac') && aninfo.names.includes('rt_w1s_arena_exit_nest'), 'nested arena neg control must retain evac+nest');\n"
+       "  const ae = new WebAssembly.Instance(new WebAssembly.Module(anb), {}).exports;\n"
+       "  assert.equal(ae.nest_sum(4n), 5n, 'nested arena neg control value');\n"
+       "  for (const tag of ['int_f64_o1', 'int_f64_o2']) {\n"
+       "    const fe = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(fe.scale(7n), 3.5, `${tag} scale`);\n"
+       "    assert.equal(fe.scalef(7n), 1.75, `${tag} scalef`);\n"
+       "    assert.equal(fe.b1(0n), 1.5, `${tag} b1`);\n"
+       "    assert.equal(fe.b2(0n), 2.5, `${tag} b2`);\n"
+       "  }\n"
+       "  const he = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/hof_arena.wasm`)), {}).exports;\n"
+       "  assert.equal(he.loop_mf(0n, 200n, 0n), 2000n, 'hof arena map-fold');\n"
+       "  assert.equal(he.loop_ap(0n, 200n, 0n), 1000n, 'hof arena apply');\n"
+       "  assert.equal(he.loop_try(0n, 200n, 0n), 1000n, 'hof arena xa-try');\n"
+       "  for (const tag of ['eq_arena_o1', 'eq_arena_o2']) {\n"
+       "    const qe = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(qe.same(2.5), 1n, `${tag} outer-heap f64 eq identity`);\n"
+       "  }\n"
+       "  for (const tag of ['tc_dual_o1', 'tc_dual_o2']) {\n"
+       "    const te = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(te.wrapper(0n), 0.0, `${tag} wrapper returns 0.0`);\n"
+       "    assert.equal(te.alien_last_error(), 0, `${tag} wrapper no error`);\n"
+       "    te.h_i64(0n);\n"
+       "    assert.notEqual(te.alien_last_error(), 0, `${tag} h_i64 must set alien_last_error`);\n"
+       "    assert.ok(readErr(te).includes('Expected integer'), `${tag} h_i64 error message`);\n"
+       "  }\n"
+       "}\n"
        "console.log('WASM_DIET_SUITE_OK');\n"))
+
+;; Assemble full Node/Bun JS verifier decoding Wasm sections, enforcing size/section invariants, and running live tests.
+(def- verify-js () -> str
+  (cat (verify-js-hdr) (verify-js-g1-g4) (verify-js-g5-g7) (verify-js-g8a-g8f) (verify-js-g8g-g8j)))
+
+;; Zero-GC `c-ptr` + FP16 + `f32` leaf C-ABI `--lib` source (shakes GC/alloc/f64-box completely on Wasm32).
+(def- leaf-cptr-src () -> str
+  (cat
+    "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+    "(def- ptr-u16-at ((p int) (off i64)) -> i64 !ffi (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))\n"
+    "(def- ptr-block-isum ((w int) (wo i64) (a int) (ao i64) (j i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx>= j 32) acc\n"
+    "    (ptr-block-isum w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (ffi-read-u8 w (fx+ wo j))) (s8 (ffi-read-u8 a (fx+ ao j))))))))\n"
+    "(def- ptr-dot-loop ((w int) (a int) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64 !ffi\n"
+    "  (if (fx>= b nb) (f64+ acc0 acc1)\n"
+    "    (let* ((wb (fx* b 34)) (ab (fx* b 36)) (isum (ptr-block-isum w (fx+ wb 2) a (fx+ ab 4) 0 0))\n"
+    "           (term (f64* (f64 isum) (f64* (f16-bits->f32 (ptr-u16-at w wb)) (f16-bits->f32 (ptr-u16-at a ab))))))\n"
+    "      (if (fx= (fxand b 1) 0) (ptr-dot-loop w a (fx+ b 1) nb (f64+ acc0 term) acc1)\n"
+    "        (ptr-dot-loop w a (fx+ b 1) nb acc0 (f64+ acc1 term))))))\n"
+    "(def leaf-q8-dot ((w int) (a int) (nb i64)) -> f64 !ffi\n"
+    "  (if (or (fx<= nb 0) (ffi-ptr-null? w) (ffi-ptr-null? a)) 0.0 (ptr-dot-loop w a 0 nb 0.0 0.0)))\n"
+    "(def leaf-write-f32 ((out int) (off i64) (v f64)) -> i64 !ffi\n"
+    "  (if (ffi-ptr-null? out) -1 (progn (ffi-write-f32 out off v) 0)))\n"
+    "(export-c \"leaf_q8_dot\" leaf-q8-dot ((w c-ptr) (a c-ptr) (nb i64)) -> f32)\n"
+    "(export-c \"leaf_write_f32\" leaf-write-f32 ((out c-ptr) (off i64) (v f32)) -> i64)\n"))
+
+;; Nested `with-arena` negative control returning a heap vector (must retain `rt_w1s_arena_exit_{evac,nest}` on Wasm32).
+(def- arena-nest-neg-src () -> str
+  (cat
+    "(def nest-sum ((n i64)) -> i64\n"
+    "  (with-arena (let ((v (with-arena (f32-vec-make n 2.5)))) (int (f64+ (f32-vec-ref v 0) (f32-vec-ref v (fx- n 1)))))))\n"
+    "(export-c \"nest_sum\" nest-sum ((n i64)) -> i64)\n"))
+
+;; Int-param -> `f64`/`f32` exports (both MCU-routed and paired with two-caller helper keeping `rt_ffi_val_to_f64` live).
+(def- int-f64-mcu-src () -> str
+  (cat
+    "(def- k2 ((n i64)) -> f64 (if (fx= n 0) 1.5 2.5))\n"
+    "(def b1 ((n i64)) -> f64 (k2 n))\n"
+    "(def b2 ((n i64)) -> f64 (k2 (fx+ n 1)))\n"
+    "(def scale ((n i64)) -> f64 (f64* (f64 n) 0.5))\n"
+    "(def scalef ((n i64)) -> f64 (f64* (f64 n) 0.25))\n"
+    "(export-c \"b1\" b1 ((n i64)) -> f64)\n"
+    "(export-c \"b2\" b2 ((n i64)) -> f64)\n"
+    "(export-c \"scale\" scale ((n i64)) -> f64)\n"
+    "(export-c \"scalef\" scalef ((n i64)) -> f32)\n"))
+
+;; Runtime HOF (`map-fold`/`apply`/`xa-try`) nested `with-arena` source (must retain `rt_w1s_arena_exit_nest` on Wasm32).
+(def- hof-arena-src () -> str
+  (cat
+    "(def cb ((acc i64) (k i64) (v i64)) -> i64 (fx+ acc (with-arena (i32-vec-ref (i32-vec-make (fx+ v 1) 3) 0))))\n"
+    "(def inner-a ((n i64)) -> i64 (with-arena (i32-vec-ref (i32-vec-make (fx+ n 1) 5) 0)))\n"
+    "(def outer-mf ((n i64)) -> i64 (with-arena (map-fold cb n (map-put (map-put (map) 1 2) 3 4))))\n"
+    "(def outer-ap ((n i64)) -> i64 (with-arena (apply inner-a (list n))))\n"
+    "(def outer-try ((n i64)) -> i64 !try (with-arena (at (xa-try (lambda () (inner-a n))) 1)))\n"
+    "(def loop-mf ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-mf (fx+ i 1) lim (fx+ acc (outer-mf 4)))))\n"
+    "(def loop-ap ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-ap (fx+ i 1) lim (fx+ acc (outer-ap 2)))))\n"
+    "(def loop-try ((i i64) (lim i64) (acc i64)) -> i64 !try (if (fx>= i lim) acc (loop-try (fx+ i 1) lim (fx+ acc (outer-try 2)))))\n"
+    "(export-c \"loop_mf\" loop-mf ((i i64) (lim i64) (acc i64)) -> i64)\n"
+    "(export-c \"loop_ap\" loop-ap ((i i64) (lim i64) (acc i64)) -> i64)\n"
+    "(export-c \"loop_try\" loop-try ((i i64) (lim i64) (acc i64)) -> i64)\n"))
+
+;; Outer-heap `f64` `(eq b c)` identity regression source through `with-arena` on Wasm32.
+(def- eq-arena-src () -> str
+  (cat
+    "(def same ((x f64)) -> i64\n"
+    "  (let* ((b (f64+ x 1.0)) (c (with-arena (let ((v (f64-vec-make 2 b))) (if (f64< (f64-vec-ref v 0) -100.0) 0.0 b)))))\n"
+    "    (if (eq b c) 1 0)))\n"
+    "(export-c \"same\" same ((x f64)) -> i64)\n"))
+
+;; Tailcall callee `h` also exported as non-float `export-c` `h_i64` must stay boxed at both `-O1` and `-O2`.
+(def- tc-dual-exp-src () -> str
+  (cat
+    "(def- spin ((i i64) (acc i64)) -> i64 (if (fx<= i 0) acc (spin (fx- i 1) (fx+ acc i))))\n"
+    "(def h ((x i64))\n"
+    "  (let* ((a (spin x 0)) (b (spin (fx+ x 1) a)) (c (spin (fx+ x 2) b))\n"
+    "         (d (spin (fx+ x 3) c)) (e (spin (fx+ x 4) d)) (f (spin (fx+ x 5) e))\n"
+    "         (g (spin (fx+ x 6) f)) (k (spin (fx+ x 7) g)))\n"
+    "    (if (fx= (fx+ (fx+ a b) (fx+ c d)) (fx- (fx+ e f) (fx+ g k))) 1.5 0.0)))\n"
+    "(def wrapper ((x i64)) (h x))\n"
+    "(export-c \"wrapper\" wrapper ((x i64)) -> f64)\n"
+    "(export-c \"h_i64\" h ((x i64)) -> i64)\n"))
 
 ;; Compile one test case and return updated fail count.
 (def- build-case ((alien str) (label str) (args (list str)) (fail i64)) -> i64 (!io !exec)
@@ -610,6 +758,12 @@
          (s-mi32 (sh/path-join dir "mcu_i32.aln"))
          (s-shft (sh/path-join dir "shift_edge.aln"))
          (s-lcol (sh/path-join dir "leaf_clone_col.aln"))
+         (s-cptr (sh/path-join dir "leaf_cptr.aln"))
+         (s-anest (sh/path-join dir "arena_nest.aln"))
+         (s-if64 (sh/path-join dir "int_f64.aln"))
+         (s-hofa (sh/path-join dir "hof_arena.aln"))
+         (s-eqa (sh/path-join dir "eq_arena.aln"))
+         (s-tcd (sh/path-join dir "tc_dual.aln"))
          (js (sh/path-join dir "verify.mjs"))
          (_w1 (write-file s-leaf (pure-leaf-src)))
          (_w2 (write-file s-mix (mixed-mem-src)))
@@ -627,6 +781,12 @@
          (_w12c (write-file s-mi32 (mcu-i32-src)))
          (_w12d (write-file s-shft (shift-edge-src)))
          (_w12e (write-file s-lcol (leaf-clone-col-src)))
+         (_w12f (write-file s-cptr (leaf-cptr-src)))
+         (_w12g (write-file s-anest (arena-nest-neg-src)))
+         (_w12h (write-file s-if64 (int-f64-mcu-src)))
+         (_w12i (write-file s-hofa (hof-arena-src)))
+         (_w12j (write-file s-eqa (eq-arena-src)))
+         (_w12k (write-file s-tcd (tc-dual-exp-src)))
          (_w13 (write-file js (verify-js)))
          (f0 0)
          (f1 (build-case alien "pure_leaf" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-leaf "--out-obj" (sh/path-join dir "pure_leaf.wasm")) f0))
@@ -657,16 +817,26 @@
          (f22d (build-case alien "shift_edge" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-shft "--out-obj" (sh/path-join dir "shift_edge.wasm")) f22c))
          (f22e (build-case alien "lcol_emb1" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_emb1.wasm")) f22d))
          (f22f (build-case alien "lcol_cmp" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-no-eh" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_cmp.wasm")) f22e))
+         (f22g (build-case alien "leaf_cptr" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-cptr "--out-obj" (sh/path-join dir "leaf_cptr.wasm")) f22f))
+         (f22h (build-case alien "leaf_cptr_named" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-cptr "--out-obj" (sh/path-join dir "leaf_cptr_named.wasm")) f22g))
+         (f22i (build-case alien "arena_nest" (list "--target" "wasm32-web" "--lib" "--strict-types" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-anest "--out-obj" (sh/path-join dir "arena_nest.wasm")) f22h))
+         (f22j (build-case alien "int_f64_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-if64 "--out-obj" (sh/path-join dir "int_f64_o1.wasm")) f22i))
+         (f22k (build-case alien "int_f64_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-if64 "--out-obj" (sh/path-join dir "int_f64_o2.wasm")) f22j))
+         (f22l (build-case alien "hof_arena" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-hofa "--out-obj" (sh/path-join dir "hof_arena.wasm")) f22k))
+         (f22m (build-case alien "eq_arena_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--verify-ir" "--file" s-eqa "--out-obj" (sh/path-join dir "eq_arena_o1.wasm")) f22l))
+         (f22n (build-case alien "eq_arena_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-eqa "--out-obj" (sh/path-join dir "eq_arena_o2.wasm")) f22m))
+         (f22o (build-case alien "tc_dual_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o1.wasm")) f22n))
+         (f22p (build-case alien "tc_dual_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o2.wasm")) f22o))
          (node (sh/which "node"))
          (bun (sh/which "bun"))
          (f23 (cond
-                ((fx> f22f 0) f22f)
-                ((null node) (progn (print "  [SKIP] node not found") f22f))
+                ((fx> f22p 0) f22p)
+                ((null node) (progn (print "  [SKIP] node not found") f22p))
                 (t (let ((r (sh/exec-cmd (list node js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
-                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22f)))))
+                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22p)))))
          (f24 (cond
-                ((fx> f22f 0) f23)
+                ((fx> f22p 0) f23)
                 ((null bun) (progn (print "  [SKIP] bun not found") f23))
                 (t (let ((r (sh/exec-cmd (list bun js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))

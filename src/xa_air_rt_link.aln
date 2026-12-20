@@ -486,7 +486,6 @@
              ((eq tg 'imm-sym)
               (let ((s (if (stringp v) v (str v))))
                 (if (or (equal s "t") (equal s "T")) acc (cons "rt_intern_buf" acc))))
-             ((eq tg 'imm-f) (cons "rt_f64_box" acc))
              ((and (eq tg 'imm-i) (numberp v) (not (f64p v)) (not (xa-air-rt-fixnum-fits-p v))
                    (or (equal op "h.const")
                        (let ((ds (xa-air-inst-dsts ins)))
@@ -497,9 +496,6 @@
                 (cond
                   ((and (fx>= (len ds) 3) (equal (sub ds 0 3) "bi_")) (cons "rt_cstr_to_num" acc))
                   ((and (fx>= (len ds) 4) (equal (sub ds 0 4) "sym_")) (cons "rt_intern_buf" acc))
-                  ((or (and (fx>= (len ds) 4) (equal (sub ds 0 4) "f64_"))
-                       (and (fx>= (len ds) 5) (equal (sub ds 0 5) "xf64_")))
-                   (cons "rt_f64_box" acc))
                   (t acc))))
              (t acc)))
          acc))
