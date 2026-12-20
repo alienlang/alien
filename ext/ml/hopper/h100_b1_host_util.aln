@@ -1,0 +1,141 @@
+;;; ext/ml/hopper/h100_b1_host_util.aln -- Pure workspace, Split-K sizing, and validation helpers for Batch 1.
+;;;
+;;; Zero FFI/IO capabilities (--caps none). Implements the exact host sizing formulas and
+;;; pointer/alignment/dimension validators matching alien_h100_batch1.h.
+
+(module h100_b1_host_util
+  (import h100_b2_host_util :as hu)
+  (export SM-COUNT
+          CUDA-OK
+          CUDA-ERR-INVALID
+          CUDA-ERR-UNSUP
+          CUDA-ERR-UNKNOWN
+          map-drv-rc
+          aligned-p
+          int-to-i64
+          flash-decode-lse-floats
+          qkv-rope-bwd-stripes
+          qkv-rope-bwd-tree-scratch-rows
+          qkv-rope-bwd-workspace-floats
+          swiglu-bwd-stripes
+          swiglu-bwd-workspace-floats
+          pick-kvq-splits
+          kvq-decode-pick-splits)
+
+  ;; H100 SXM5 SM count used for persistent stripe and split-K heuristics.
+  (def SM-COUNT () -> i64 132)
+
+  ;; cudaSuccess (0).
+  (def CUDA-OK () -> i64 0)
+
+  ;; cudaErrorInvalidValue (1).
+  (def CUDA-ERR-INVALID () -> i64 1)
+
+  ;; cudaErrorNotSupported (801).
+  (def CUDA-ERR-UNSUP () -> i64 801)
+
+  ;; cudaErrorUnknown (999).
+  (def CUDA-ERR-UNKNOWN () -> i64 999)
+
+  ;; Maps internal driver shim codes (0, -CUresult, -801, -999) to exact cudaError_t values without collisions.
+  (def map-drv-rc ((rc i64)) -> i64
+    (if (fx>= rc 0) 0 (fx- 0 rc)))
+
+  ;; Returns true iff device pointer p is non-null and aligned to al bytes.
+  (def aligned-p ((p int) (al int)) -> bool
+    (hu/aligned-p p al))
+
+  ;; Tail-recursive accumulator converting non-negative int (<= 2^31-1) to fixnum i64.
+  (def- int-to-i64-acc ((x int) (bit i64) (acc i64)) -> i64
+    (if (<= x 0)
+      acc
+      (int-to-i64-acc (/ x 2) (fx* bit 2) (if (= (mod x 2) 1) (fx+ acc bit) acc))))
+
+  ;; Converts a small non-negative int (<= 2^31-1) to fixnum i64 in O(log x) tail steps.
+  (def int-to-i64 ((x int)) -> i64
+    (int-to-i64-acc x 1 0))
+
+  ;; Returns required float count for Flash-Decode / KV-Quant part_lse[B, Hq, S, 2] (0 on invalid dims).
+  (def flash-decode-lse-floats ((b i64) (hq i64) (s i64)) -> int
+    (if (or (fx<= b 0) (fx> b 65535) (fx<= hq 0) (fx> hq 65535) (fx<= s 0) (fx> s 256))
+      0
+      (* (* (* 2 b) hq) s)))
+
+  ;; Returns stripe count per head for QKV+RoPE backward dw accumulation (0 on invalid head counts).
+  (def qkv-rope-bwd-stripes ((hq i64) (hkv i64)) -> i64
+    (let ((htot (fx+ hq (fx* 2 hkv))))
+      (if (or (fx<= htot 0) (fx> htot 65535))
+        0
+        (let* ((raw (fx/ (fx+ (fx* (SM-COUNT) 6) (fx- htot 1)) htot))
+               (c1 (if (fx< raw 4) 4 raw)))
+          (if (fx> c1 32) 32 c1)))))
+
+  ;; Returns total scratch rows needed by the 32-way multilevel dw tree reduction.
+  (def- tree-scratch-loop ((n-rows i64) (extra i64)) -> i64
+    (if (fx<= n-rows 32)
+      extra
+      (let ((nxt (fx/ (fx+ n-rows 31) 32)))
+        (tree-scratch-loop nxt (fx+ extra nxt)))))
+
+  ;; Public helper returning multilevel dw tree scratch rows for n-rows partial rows.
+  (def qkv-rope-bwd-tree-scratch-rows ((n-rows i64)) -> i64
+    (tree-scratch-loop n-rows 0))
+
+  ;; Returns required float count for QKV+RoPE backward dw_part workspace (0 on invalid dims).
+  (def qkv-rope-bwd-workspace-floats ((hq i64) (hkv i64) (d i64)) -> int
+    (if (or (fx<= hq 0) (fx<= hkv 0) (and (not (fx= d 128)) (not (fx= d 256))))
+      0
+      (let ((htot (fx+ hq (fx* 2 hkv))))
+        (if (or (fx<= htot 0) (fx> htot 65535))
+          0
+          (let ((stripes (qkv-rope-bwd-stripes hq hkv)))
+            (if (fx<= stripes 0)
+              0
+              (let* ((nq (fx* hq stripes))
+                     (nk (fx* hkv stripes))
+                     (scq (qkv-rope-bwd-tree-scratch-rows nq))
+                     (sck (qkv-rope-bwd-tree-scratch-rows nk))
+                     (sc (if (fx> scq sck) scq sck)))
+                (* (+ (+ nq nk) sc) d))))))))
+
+  ;; Returns stripe count for SwiGLU backward dbias partial accumulation (0 on invalid M/H).
+  (def swiglu-bwd-stripes ((m i64) (h i64)) -> i64
+    (let ((h8 (fx/ h 8)))
+      (if (or (fx<= h8 0) (fx<= m 0))
+        0
+        (let* ((col-tiles (fx/ (fx+ h8 255) 256))
+               (ns (fx/ (fx* (SM-COUNT) 2) col-tiles))
+               (c1 (if (fx< ns 1) 1 ns))
+               (c2 (if (fx> c1 264) 264 c1)))
+          (if (fx> c2 m) m c2)))))
+
+  ;; Returns required float count for SwiGLU backward dbias_part workspace (0 on invalid M/H).
+  (def swiglu-bwd-workspace-floats ((m i64) (h i64)) -> int
+    (if (or (fx<= m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)))
+      0
+      (let ((stripes (swiglu-bwd-stripes m h)))
+        (if (fx<= stripes 0)
+          0
+          (* stripes (* 2 h))))))
+
+  ;; Doubles split count while under max-s and SM occupancy cap.
+  (def- pick-splits-loop ((s i64) (max-s i64) (base i64) (cap i64)) -> i64
+    (if (and (fx<= (fx* s 2) max-s) (fx<= (fx* (fx* base s) 2) cap))
+      (pick-splits-loop (fx* s 2) max-s base cap)
+      s))
+
+  ;; Picks power-of-two KV-Quant decode split count S for (B, Hkv, Tkv).
+  (def pick-kvq-splits ((b i64) (hkv i64) (tkv i64)) -> i64
+    (let* ((base (fx* b hkv))
+           (raw (fx/ tkv 128))
+           (m1 (if (fx> raw 1) raw 1))
+           (max-s (if (fx> m1 64) 64 m1)))
+      (pick-splits-loop 1 max-s base (fx* (SM-COUNT) 8))))
+
+  ;; Public helper for alien_h100_kvq_decode_pick_splits (0 on invalid dims).
+  (def kvq-decode-pick-splits ((b i64) (hkv i64) (max-blocks i64)) -> i64
+    (if (or (fx<= b 0) (fx> b 65535) (fx<= hkv 0) (fx> hkv 65535) (fx<= max-blocks 0))
+      0
+      (let* ((cap (fx* max-blocks 16))
+             (tkv (if (fx> cap 2147483647) 2147483647 cap)))
+        (pick-kvq-splits b hkv tkv)))))

@@ -1,0 +1,558 @@
+;;; lib/ml/h100_b1_swiglu.aln -- Pure-Alien Hopper sm_90a Fused SwiGLU/GEGLU/ReGLU PTX 8.5.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits all 13 Batch 1 Suite 4 kernels:
+;;;   * k_h100_swiglu_fwd_{swi,ge,re}_b{0,1}  (6 fwd kernels: 128-bit ld.nc / st.cs, 8 BF16/thread)
+;;;   * k_h100_swiglu_bwd_nb_{swi,ge,re}      (3 bwd no-bias kernels)
+;;;   * k_h100_swiglu_bwd_b1_{swi,ge,re}      (3 persistent vertical-stripe bwd + 0-atomic dbias s1)
+;;;   * k_h100_swiglu_dbias_s2                (1 L2-resident stage-2 dbias reduction)
+;;; Uses outlined FP64 cold-path .func (reusing ml.h100_b1_common/emit-f64-exp-neg) for SwiGLU tails
+;;; and native Hopper tanh.approx.f32 for GEGLU.
+
+(module ml.h100_b1_swiglu
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import ml.h100_b1_common :as b1c)
+  (export h100-b1-swiglu-ptx)
+
+  ;; Returns short activation tag for kernel naming (0=swi, 1=ge, 2=re).
+  (def- act-tag ((act i64)) -> str
+    (cond
+      ((fx= act 0) "swi")
+      ((fx= act 1) "ge")
+      (t "re")))
+
+  ;; Outlined FP64 SwiGLU forward cold path: f_h100_swi_fwd_f64(g, u) -> f32.
+  (def- emit-swi-fwd-f64 () -> (list str)
+    (pu/cat-lines
+      (list (list ".func (.param .f32 ret_y) f_h100_swi_fwd_f64(.param .f32 p_g, .param .f32 p_u) {"
+                  (pu/ins ".reg .pred %p0, %p_neg, %p_e0, %p_e1")
+                  (pu/ins ".reg .s32 %r_e_k, %r_e_e")
+                  (pu/ins ".reg .u64 %rd_e_b")
+                  (pu/ins ".reg .f32 %fg, %fu, %fy")
+                  (pu/ins ".reg .f64 %fd_g, %fd_u, %fd_x, %fd_ex, %fd_den, %fd_s, %fd_t0, %fd_e_k, %fd_e_r, %fd_e_p, %fd_e_sc")
+                  (pu/ins "ld.param.f32 %fg, [p_g]")
+                  (pu/ins "ld.param.f32 %fu, [p_u]")
+                  (pu/ins "setp.lt.f32 %p0, %fg, 0fC42F0000")
+                  (pu/ins "@!%p0 bra SF_CALC")
+                  (pu/ins "testp.finite.f32 %p0, %fu")
+                  (pu/ins "mul.f32 %fy, %fu, 0f00000000")
+                  (pu/ins "selp.f32 %fy, 0f00000000, %fy, %p0")
+                  (pu/ins "bra SF_OUT")
+                  "SF_CALC:"
+                  (pu/ins "cvt.f64.f32 %fd_g, %fg")
+                  (pu/ins "cvt.f64.f32 %fd_u, %fu")
+                  (pu/ins "setp.lt.f64 %p_neg, %fd_g, 0d0000000000000000")
+                  (pu/ins "neg.f64 %fd_x, %fd_g")
+                  (pu/ins "selp.f64 %fd_x, %fd_g, %fd_x, %p_neg"))
+            (b1c/emit-f64-exp-neg "%fd_ex" "%fd_x" "SF_EX")
+            (list (pu/ins "add.rn.f64 %fd_den, %fd_ex, 0d3FF0000000000000")
+                  (pu/ins "selp.f64 %fd_s, %fd_ex, 0d3FF0000000000000, %p_neg")
+                  (pu/ins "div.rn.f64 %fd_s, %fd_s, %fd_den")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_g, %fd_s")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_t0, %fd_u")
+                  (pu/ins "cvt.rn.f32.f64 %fy, %fd_t0")
+                  "SF_OUT:"
+                  (pu/ins "st.param.f32 [ret_y], %fy")
+                  (pu/ins "ret")
+                  "}"))))
+
+  ;; Outlined FP64 SwiGLU backward cold path: f_h100_swi_bwd_f64(g, u, dy) -> b64(lo=dg, hi=du).
+  (def- emit-swi-bwd-f64 () -> (list str)
+    (pu/cat-lines
+      (list (list ".func (.param .b64 ret_pair) f_h100_swi_bwd_f64(.param .f32 p_g, .param .f32 p_u, .param .f32 p_dy) {"
+                  (pu/ins ".reg .pred %p0, %p1, %p_neg, %p_e0, %p_e1")
+                  (pu/ins ".reg .s32 %r_e_k, %r_e_e")
+                  (pu/ins ".reg .u64 %rd_e_b")
+                  (pu/ins ".reg .b64 %rd_ret")
+                  (pu/ins ".reg .f32 %fg, %fu, %fdy, %fdg, %fdu")
+                  (pu/ins ".reg .f64 %fd_g, %fd_u, %fd_dy, %fd_x, %fd_ex, %fd_den, %fd_s, %fd_om, %fd_t0, %fd_t1, %fd_e_k, %fd_e_r, %fd_e_p, %fd_e_sc")
+                  (pu/ins "ld.param.f32 %fg, [p_g]")
+                  (pu/ins "ld.param.f32 %fu, [p_u]")
+                  (pu/ins "ld.param.f32 %fdy, [p_dy]")
+                  (pu/ins "setp.lt.f32 %p0, %fg, 0fC42F0000")
+                  (pu/ins "@!%p0 bra SB_CALC")
+                  (pu/ins "testp.finite.f32 %p0, %fdy")
+                  (pu/ins "testp.finite.f32 %p1, %fu")
+                  (pu/ins "mul.f32 %fdu, %fdy, 0f00000000")
+                  (pu/ins "mul.f32 %fdg, %fdu, %fu")
+                  (pu/ins "selp.f32 %fdu, 0f00000000, %fdu, %p0")
+                  (pu/ins "and.pred %p0, %p0, %p1")
+                  (pu/ins "selp.f32 %fdg, 0f00000000, %fdg, %p0")
+                  (pu/ins "bra SB_OUT")
+                  "SB_CALC:"
+                  (pu/ins "cvt.f64.f32 %fd_g, %fg")
+                  (pu/ins "cvt.f64.f32 %fd_u, %fu")
+                  (pu/ins "cvt.f64.f32 %fd_dy, %fdy")
+                  (pu/ins "setp.lt.f64 %p_neg, %fd_g, 0d0000000000000000")
+                  (pu/ins "neg.f64 %fd_x, %fd_g")
+                  (pu/ins "selp.f64 %fd_x, %fd_g, %fd_x, %p_neg"))
+            (b1c/emit-f64-exp-neg "%fd_ex" "%fd_x" "SB_EX")
+            (list (pu/ins "add.rn.f64 %fd_den, %fd_ex, 0d3FF0000000000000")
+                  (pu/ins "selp.f64 %fd_s, %fd_ex, 0d3FF0000000000000, %p_neg")
+                  (pu/ins "selp.f64 %fd_om, 0d3FF0000000000000, %fd_ex, %p_neg")
+                  (pu/ins "div.rn.f64 %fd_s, %fd_s, %fd_den")
+                  (pu/ins "div.rn.f64 %fd_om, %fd_om, %fd_den")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_g, %fd_s")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_dy, %fd_t0")
+                  (pu/ins "cvt.rn.f32.f64 %fdu, %fd_t0")
+                  (pu/ins "fma.rn.f64 %fd_t0, %fd_g, %fd_om, 0d3FF0000000000000")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_s, %fd_t0")
+                  (pu/ins "mul.rn.f64 %fd_t1, %fd_dy, %fd_u")
+                  (pu/ins "mul.rn.f64 %fd_t0, %fd_t1, %fd_t0")
+                  (pu/ins "cvt.rn.f32.f64 %fdg, %fd_t0")
+                  "SB_OUT:"
+                  (pu/ins "mov.b64 %rd_ret, {%fdg, %fdu}")
+                  (pu/ins "st.param.b64 [ret_pair], %rd_ret")
+                  (pu/ins "ret")
+                  "}"))))
+
+  ;; Emits inline forward activation y = act(g) * u into f-out for act in {0, 1, 2}.
+  (def- emit-act-fwd ((act i64) (f-out str) (f-g str) (f-u str) (pfx str)) -> (list str)
+    (cond
+      ((fx= act 0)
+       (let ((lhi (cat pfx "_HI")) (lcold (cat pfx "_CD")) (ldn (cat pfx "_DN")))
+         (append (list (pu/ins (cat "setp.gt.f32 %p0, " f-g ", 0f42B40000"))
+                       (pu/ins (cat "@%p0 bra " lhi))
+                       (pu/ins (cat "abs.f32 %ft0, " f-u))
+                       (pu/ins (cat "setp.le.f32 %p0, " f-g ", 0fC1A00000"))
+                       (pu/ins "setp.gt.f32 %p1, %ft0, 0f5D5E0B6B")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins (cat "setp.ne.f32 %p1, " f-u ", 0f00000000"))
+                       (pu/ins "setp.lt.f32 %p2, %ft0, 0f219392EF")
+                       (pu/ins "and.pred %p1, %p1, %p2")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins (cat "@%p0 bra " lcold))
+                       (pu/ins (cat "setp.lt.f32 %p1, " f-g ", 0f00000000"))
+                       (pu/ins (cat "neg.f32 %ft0, " f-g))
+                       (pu/ins (cat "selp.f32 %ft0, " f-g ", %ft0, %p1")))
+                 (b1c/exp-f32 "%ft1" "%ft0")
+                 (list (pu/ins "add.f32 %ft2, %ft1, 0f3F800000")
+                       (pu/ins "selp.f32 %ft0, %ft1, 0f3F800000, %p1")
+                       (pu/ins "div.rn.f32 %ft0, %ft0, %ft2")
+                       (pu/ins (cat "mul.f32 %ft0, " f-g ", %ft0"))
+                       (pu/ins (cat "mul.f32 " f-out ", %ft0, " f-u))
+                       (pu/ins (cat "bra " ldn))
+                       (cat lcold ":")
+                       (cat "  { .param .f32 pa0; .param .f32 pa1; .param .f32 pr0; st.param.f32 [pa0], " f-g
+                            "; st.param.f32 [pa1], " f-u "; call.uni (pr0), f_h100_swi_fwd_f64, (pa0, pa1); ld.param.f32 " f-out ", [pr0]; }")
+                       (pu/ins (cat "bra " ldn))
+                       (cat lhi ":")
+                       (pu/ins (cat "mul.f32 " f-out ", " f-g ", " f-u))
+                       (cat ldn ":")))))
+      ((fx= act 1)
+       (let ((lhi (cat pfx "_HI")) (llo (cat pfx "_LO")) (ldn (cat pfx "_DN")))
+         (list (pu/ins (cat "setp.gt.f32 %p0, " f-g ", 0f41700000"))
+               (pu/ins (cat "@%p0 bra " lhi))
+               (pu/ins (cat "setp.lt.f32 %p0, " f-g ", 0fC1700000"))
+               (pu/ins (cat "@%p0 bra " llo))
+               (pu/ins (cat "mul.f32 %ft1, " f-g ", 0f3F4C422A"))
+               (pu/ins (cat "mul.f32 %ft0, " f-g ", 0f3D372713"))
+               (pu/ins (cat "fma.rn.f32 %ft0, %ft0, " f-g ", 0f3F800000"))
+               (pu/ins "mul.f32 %ft0, %ft1, %ft0")
+               (b1c/tanh-approx "%ft0" "%ft0")
+               (pu/ins "add.f32 %ft0, %ft0, 0f3F800000")
+               (pu/ins (cat "mul.f32 %ft1, " f-g ", 0f3F000000"))
+               (pu/ins "mul.f32 %ft0, %ft1, %ft0")
+               (pu/ins (cat "mul.f32 " f-out ", %ft0, " f-u))
+               (pu/ins (cat "bra " ldn))
+               (cat llo ":")
+               (pu/ins (cat "testp.finite.f32 %p0, " f-u))
+               (pu/ins (cat "mul.f32 " f-out ", " f-u ", 0f00000000"))
+               (pu/ins (cat "selp.f32 " f-out ", 0f00000000, " f-out ", %p0"))
+               (pu/ins (cat "bra " ldn))
+               (cat lhi ":")
+               (pu/ins (cat "mul.f32 " f-out ", " f-g ", " f-u))
+               (cat ldn ":"))))
+      (t
+       (list (pu/ins (cat "setp.nan.f32 %p0, " f-g ", " f-g))
+             (pu/ins (cat "setp.gt.f32 %p1, " f-g ", 0f00000000"))
+             (pu/ins (cat "testp.finite.f32 %p2, " f-u))
+             (pu/ins (cat "mul.f32 %ft0, " f-g ", " f-u))
+             (pu/ins (cat "mul.f32 %ft1, " f-u ", 0f00000000"))
+             (pu/ins "selp.f32 %ft1, 0f00000000, %ft1, %p2")
+             (pu/ins (cat "selp.f32 " f-out ", %ft0, %ft1, %p1"))
+             (pu/ins (cat "selp.f32 " f-out ", " f-g ", " f-out ", %p0"))))))
+
+  ;; Emits inline backward activation (dg, du) from (g, u, dy) for act in {0, 1, 2}.
+  (def- emit-act-bwd ((act i64) (f-dg str) (f-du str) (f-g str) (f-u str) (f-dy str) (pfx str)) -> (list str)
+    (cond
+      ((fx= act 0)
+       (let ((lhi (cat pfx "_HI")) (lcold (cat pfx "_CD")) (ldn (cat pfx "_DN")))
+         (append (list (pu/ins (cat "setp.gt.f32 %p0, " f-g ", 0f42B40000"))
+                       (pu/ins (cat "@%p0 bra " lhi))
+                       (pu/ins (cat "abs.f32 %ft0, " f-u))
+                       (pu/ins (cat "abs.f32 %ft1, " f-dy))
+                       (pu/ins (cat "setp.le.f32 %p0, " f-g ", 0fC1A00000"))
+                       (pu/ins "setp.gt.f32 %p1, %ft0, 0f5D5E0B6B")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins "setp.gt.f32 %p1, %ft1, 0f5D5E0B6B")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins (cat "setp.ne.f32 %p1, " f-u ", 0f00000000"))
+                       (pu/ins "setp.lt.f32 %p2, %ft0, 0f219392EF")
+                       (pu/ins "and.pred %p1, %p1, %p2")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins (cat "setp.ne.f32 %p1, " f-dy ", 0f00000000"))
+                       (pu/ins "setp.lt.f32 %p2, %ft1, 0f219392EF")
+                       (pu/ins "and.pred %p1, %p1, %p2")
+                       (pu/ins "or.pred %p0, %p0, %p1")
+                       (pu/ins (cat "@%p0 bra " lcold))
+                       (pu/ins (cat "setp.lt.f32 %p1, " f-g ", 0f00000000"))
+                       (pu/ins (cat "neg.f32 %ft0, " f-g))
+                       (pu/ins (cat "selp.f32 %ft0, " f-g ", %ft0, %p1")))
+                 (b1c/exp-f32 "%ft1" "%ft0")
+                 (list (pu/ins "add.f32 %ft2, %ft1, 0f3F800000")
+                       (pu/ins "selp.f32 %ft0, %ft1, 0f3F800000, %p1")
+                       (pu/ins "div.rn.f32 %ft0, %ft0, %ft2")
+                       (pu/ins (cat "mul.f32 %ft1, " f-g ", %ft0"))
+                       (pu/ins (cat "mul.f32 " f-du ", " f-dy ", %ft1"))
+                       (pu/ins "sub.f32 %ft2, 0f3F800000, %ft0")
+                       (pu/ins (cat "fma.rn.f32 %ft2, " f-g ", %ft2, 0f3F800000"))
+                       (pu/ins "mul.f32 %ft2, %ft0, %ft2")
+                       (pu/ins (cat "mul.f32 %ft2, " f-dy ", %ft2"))
+                       (pu/ins (cat "mul.f32 " f-dg ", %ft2, " f-u))
+                       (pu/ins (cat "bra " ldn))
+                       (cat lcold ":")
+                       (cat "  { .param .f32 pa0; .param .f32 pa1; .param .f32 pa2; .param .b64 pr0; .reg .b64 %rd_rp; st.param.f32 [pa0], "
+                            f-g "; st.param.f32 [pa1], " f-u "; st.param.f32 [pa2], " f-dy
+                            "; call.uni (pr0), f_h100_swi_bwd_f64, (pa0, pa1, pa2); ld.param.b64 %rd_rp, [pr0]; mov.b64 {"
+                            f-dg ", " f-du "}, %rd_rp; }")
+                       (pu/ins (cat "bra " ldn))
+                       (cat lhi ":")
+                       (pu/ins (cat "mul.f32 " f-du ", " f-dy ", " f-g))
+                       (pu/ins (cat "mul.f32 " f-dg ", " f-dy ", " f-u))
+                       (cat ldn ":")))))
+      ((fx= act 1)
+       (let ((lhi (cat pfx "_HI")) (llo (cat pfx "_LO")) (ldn (cat pfx "_DN")))
+         (list (pu/ins (cat "setp.gt.f32 %p0, " f-g ", 0f41700000"))
+               (pu/ins (cat "@%p0 bra " lhi))
+               (pu/ins (cat "setp.lt.f32 %p0, " f-g ", 0fC1700000"))
+               (pu/ins (cat "@%p0 bra " llo))
+               (pu/ins (cat "mul.f32 %ft0, " f-g ", " f-g))
+               (pu/ins "fma.rn.f32 %ft1, %ft0, 0f3D372713, 0f3F800000")
+               (pu/ins (cat "mul.f32 %ft2, " f-g ", 0f3F4C422A"))
+               (pu/ins "mul.f32 %ft1, %ft2, %ft1")
+               (b1c/tanh-approx "%ft1" "%ft1")
+               (pu/ins "add.f32 %ft2, %ft1, 0f3F800000")
+               (pu/ins (cat "mul.f32 %ft3, " f-g ", 0f3F000000"))
+               (pu/ins "mul.f32 %ft4, %ft3, %ft2")
+               (pu/ins (cat "mul.f32 " f-du ", " f-dy ", %ft4"))
+               (pu/ins "mul.f32 %ft4, %ft1, %ft1")
+               (pu/ins "sub.f32 %ft4, 0f3F800000, %ft4")
+               (pu/ins "mul.f32 %ft3, %ft3, %ft4")
+               (pu/ins "fma.rn.f32 %ft0, %ft0, 0f3E095D4E, 0f3F800000")
+               (pu/ins "mul.f32 %ft0, %ft0, 0f3F4C422A")
+               (pu/ins "mul.f32 %ft0, %ft0, %ft3")
+               (pu/ins "fma.rn.f32 %ft2, %ft2, 0f3F000000, %ft0")
+               (pu/ins (cat "abs.f32 %ft0, " f-dy))
+               (pu/ins (cat "abs.f32 %ft1, " f-u))
+               (pu/ins "setp.gt.f32 %p0, %ft0, 0f5D5E0B6B")
+               (pu/ins "setp.lt.f32 %p1, %ft1, 0f3F800000")
+               (pu/ins "and.pred %p0, %p0, %p1")
+               (pu/ins (cat "setp.ne.f32 %p1, " f-dy ", 0f00000000"))
+               (pu/ins "setp.lt.f32 %p2, %ft0, 0f219392EF")
+               (pu/ins "and.pred %p1, %p1, %p2")
+               (pu/ins "setp.gt.f32 %p2, %ft1, 0f3F800000")
+               (pu/ins "and.pred %p1, %p1, %p2")
+               (pu/ins "selp.f32 %ft0, 0f3E800000, 0f3F800000, %p0")
+               (pu/ins "selp.f32 %ft1, 0f40800000, 0f3F800000, %p0")
+               (pu/ins "selp.f32 %ft0, 0f4E800000, %ft0, %p1")
+               (pu/ins "selp.f32 %ft1, 0f30800000, %ft1, %p1")
+               (pu/ins (cat "mul.f32 %ft0, " f-dy ", %ft0"))
+               (pu/ins "mul.f32 %ft0, %ft0, %ft2")
+               (pu/ins (cat "mul.f32 %ft1, " f-u ", %ft1"))
+               (pu/ins (cat "mul.f32 " f-dg ", %ft0, %ft1"))
+               (pu/ins (cat "bra " ldn))
+               (cat llo ":")
+               (pu/ins (cat "testp.finite.f32 %p0, " f-dy))
+               (pu/ins (cat "testp.finite.f32 %p1, " f-u))
+               (pu/ins (cat "mul.f32 " f-du ", " f-dy ", 0f00000000"))
+               (pu/ins (cat "mul.f32 " f-dg ", " f-du ", " f-u))
+               (pu/ins (cat "selp.f32 " f-du ", 0f00000000, " f-du ", %p0"))
+               (pu/ins "and.pred %p0, %p0, %p1")
+               (pu/ins (cat "selp.f32 " f-dg ", 0f00000000, " f-dg ", %p0"))
+               (pu/ins (cat "bra " ldn))
+               (cat lhi ":")
+               (pu/ins (cat "mul.f32 " f-du ", " f-dy ", " f-g))
+               (pu/ins (cat "mul.f32 " f-dg ", " f-dy ", " f-u))
+               (cat ldn ":"))))
+      (t
+       (list (pu/ins (cat "setp.nan.f32 %p0, " f-g ", " f-g))
+             (pu/ins (cat "setp.gt.f32 %p1, " f-g ", 0f00000000"))
+             (pu/ins (cat "testp.finite.f32 %p2, " f-dy))
+             (pu/ins (cat "testp.finite.f32 %p3, " f-u))
+             (pu/ins (cat "mul.f32 %ft0, " f-dy ", " f-g))
+             (pu/ins (cat "mul.f32 %ft1, " f-dy ", 0f00000000"))
+             (pu/ins "selp.f32 %ft2, 0f00000000, %ft1, %p2")
+             (pu/ins (cat "selp.f32 " f-du ", %ft0, %ft2, %p1"))
+             (pu/ins (cat "selp.f32 " f-du ", " f-g ", " f-du ", %p0"))
+             (pu/ins (cat "mul.f32 %ft0, " f-dy ", " f-u))
+             (pu/ins (cat "mul.f32 %ft1, %ft1, " f-u))
+             (pu/ins "and.pred %p2, %p2, %p3")
+             (pu/ins "selp.f32 %ft2, 0f00000000, %ft1, %p2")
+             (pu/ins (cat "selp.f32 " f-dg ", %ft0, %ft2, %p1"))
+             (pu/ins (cat "selp.f32 " f-dg ", " f-g ", " f-dg ", %p0"))))))
+
+  ;; Emits one forward kernel for (act, has-bias).
+  (def- emit-swiglu-fwd ((act i64) (has-bias bool)) -> (list str)
+    (let ((nm (cat "k_h100_swiglu_fwd_" (act-tag act) "_b" (if has-bias "1" "0"))))
+      (pu/cat-lines
+        (list (h90/entry-hdr nm
+                             (list ".param .u64 p_gu" ".param .u64 p_b" ".param .u64 p_y"
+                                   ".param .s32 p_m" ".param .s32 p_h")
+                             256 t)
+              (pu/il (cat ".reg .pred %p<4>"
+                          "|.reg .b32 %ro<4>"
+                          "|.reg .u32 %rg<4>, %ru<4>, %rbg<4>, %rbu<4>, %rt0, %rt1, %rcol8, %rh8"
+                          "|.reg .s32 %rm, %rh"
+                          "|.reg .u64 %rd_gu, %rd_b, %rd_y, %rd_row, %rd_m, %rd_gy, %rd_h8, %rd_off, %rd_p"
+                          "|.reg .f32 %fg0, %fg1, %fu0, %fu1, %fbg0, %fbg1, %fbu0, %fbu1, %fy0, %fy1, %ft<4>"
+                          "|.reg .pred %p_e0, %p_e1|.reg .s32 %r_ek, %r_ee|.reg .f32 %f_ex, %f_ek, %f_er, %f_ep, %f_esc"
+                          "|ld.param.u64 %rd_gu, [p_gu]|ld.param.u64 %rd_b, [p_b]|ld.param.u64 %rd_y, [p_y]"
+                          "|ld.param.s32 %rm, [p_m]|ld.param.s32 %rh, [p_h]"
+                          "|shr.s32 %rh8, %rh, 3|mov.u32 %rt0, %ctaid.x|shl.b32 %rt0, %rt0, 8"
+                          "|mov.u32 %rt1, %tid.x|add.u32 %rcol8, %rt0, %rt1"
+                          "|setp.ge.u32 %p0, %rcol8, %rh8|@%p0 bra L_EX"
+                          "|cvt.u64.u32 %rd_h8, %rh8|cvt.s64.s32 %rd_m, %rm"
+                          "|mov.u32 %rt0, %ctaid.y|cvt.u64.u32 %rd_row, %rt0"
+                          "|mov.u32 %rt0, %nctaid.y|cvt.u64.u32 %rd_gy, %rt0"))
+              (if has-bias
+                (list (pu/ins "cvt.u64.u32 %rd_p, %rcol8")
+                      (pu/ins "shl.b64 %rd_p, %rd_p, 4")
+                      (pu/ins "add.u64 %rd_p, %rd_b, %rd_p")
+                      (b1c/ld-nc-v4 "%rbg0" "%rbg1" "%rbg2" "%rbg3" "%rd_p")
+                      (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                      (pu/ins "add.u64 %rd_p, %rd_p, %rd_off")
+                      (b1c/ld-nc-v4 "%rbu0" "%rbu1" "%rbu2" "%rbu3" "%rd_p"))
+                nil)
+              (list "L_ROW:"
+                    (pu/ins "setp.ge.s64 %p0, %rd_row, %rd_m")
+                    (pu/ins "@%p0 bra L_EX")
+                    (pu/ins "mul.lo.u64 %rd_off, %rd_row, %rd_h8")
+                    (pu/ins "shl.b64 %rd_off, %rd_off, 1")
+                    (pu/ins "cvt.u64.u32 %rd_p, %rcol8")
+                    (pu/ins "add.u64 %rd_p, %rd_off, %rd_p")
+                    (pu/ins "shl.b64 %rd_p, %rd_p, 4")
+                    (pu/ins "add.u64 %rd_p, %rd_gu, %rd_p")
+                    (b1c/ld-nc-v4 "%rg0" "%rg1" "%rg2" "%rg3" "%rd_p")
+                    (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                    (pu/ins "add.u64 %rd_p, %rd_p, %rd_off")
+                    (b1c/ld-nc-v4 "%ru0" "%ru1" "%ru2" "%ru3" "%rd_p"))
+              (pu/for-n 4
+                (lambda ((j i64))
+                  (let ((js (str j)))
+                    (pu/cat-lines
+                      (list (b1c/bf16x2-unpack "%fg0" "%fg1" (cat "%rg" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fu0" "%fu1" (cat "%ru" js) "%rt0")
+                            (if has-bias
+                              (append (b1c/bf16x2-unpack "%fbg0" "%fbg1" (cat "%rbg" js) "%rt0")
+                                      (b1c/bf16x2-unpack "%fbu0" "%fbu1" (cat "%rbu" js) "%rt0")
+                                      (list (pu/ins "add.f32 %fg0, %fg0, %fbg0")
+                                            (pu/ins "add.f32 %fg1, %fg1, %fbg1")
+                                            (pu/ins "add.f32 %fu0, %fu0, %fbu0")
+                                            (pu/ins "add.f32 %fu1, %fu1, %fbu1")))
+                              nil)
+                            (emit-act-fwd act "%fy0" "%fg0" "%fu0" (cat "LF" js "A"))
+                            (emit-act-fwd act "%fy1" "%fg1" "%fu1" (cat "LF" js "B"))
+                            (list (b1c/bf16x2-pack (cat "%ro" js) "%fy0" "%fy1")))))))
+              (list (pu/ins "mul.lo.u64 %rd_p, %rd_row, %rd_h8")
+                    (pu/ins "cvt.u64.u32 %rd_off, %rcol8")
+                    (pu/ins "add.u64 %rd_p, %rd_p, %rd_off")
+                    (pu/ins "shl.b64 %rd_p, %rd_p, 4")
+                    (pu/ins "add.u64 %rd_p, %rd_y, %rd_p")
+                    (b1c/st-cs-v4 "%rd_p" "%ro0" "%ro1" "%ro2" "%ro3")
+                    (pu/ins "add.u64 %rd_row, %rd_row, %rd_gy")
+                    (pu/ins "bra L_ROW")
+                    "L_EX:"
+                    (pu/ins "ret")
+                    "}")))))
+
+  ;; Emits one backward no-bias kernel for act in {0, 1, 2}.
+  (def- emit-swiglu-bwd-nb ((act i64)) -> (list str)
+    (let ((nm (cat "k_h100_swiglu_bwd_nb_" (act-tag act))))
+      (pu/cat-lines
+        (list (h90/entry-hdr nm
+                             (list ".param .u64 p_gu" ".param .u64 p_dy" ".param .u64 p_dgu"
+                                   ".param .s32 p_m" ".param .s32 p_h")
+                             256 t)
+              (pu/il (cat ".reg .pred %p<4>"
+                          "|.reg .b32 %rdg<4>, %rdu<4>"
+                          "|.reg .u32 %rg<4>, %ru<4>, %rdy<4>, %rt0, %rt1, %rcol8, %rh8"
+                          "|.reg .s32 %rm, %rh"
+                          "|.reg .u64 %rd_gu, %rd_dy, %rd_dgu, %rd_row, %rd_m, %rd_gy, %rd_h8, %rd_off, %rd_p, %rd_p1"
+                          "|.reg .f32 %fg0, %fg1, %fu0, %fu1, %fd0, %fd1, %fdg0, %fdg1, %fdu0, %fdu1, %ft<5>"
+                          "|.reg .pred %p_e0, %p_e1|.reg .s32 %r_ek, %r_ee|.reg .f32 %f_ex, %f_ek, %f_er, %f_ep, %f_esc"
+                          "|ld.param.u64 %rd_gu, [p_gu]|ld.param.u64 %rd_dy, [p_dy]|ld.param.u64 %rd_dgu, [p_dgu]"
+                          "|ld.param.s32 %rm, [p_m]|ld.param.s32 %rh, [p_h]"
+                          "|shr.s32 %rh8, %rh, 3|mov.u32 %rt0, %ctaid.x|shl.b32 %rt0, %rt0, 8"
+                          "|mov.u32 %rt1, %tid.x|add.u32 %rcol8, %rt0, %rt1"
+                          "|setp.ge.u32 %p0, %rcol8, %rh8|@%p0 bra L_EX"
+                          "|cvt.u64.u32 %rd_h8, %rh8|cvt.s64.s32 %rd_m, %rm"
+                          "|mov.u32 %rt0, %ctaid.y|cvt.u64.u32 %rd_row, %rt0"
+                          "|mov.u32 %rt0, %nctaid.y|cvt.u64.u32 %rd_gy, %rt0"
+                          "|L_ROW:|setp.ge.s64 %p0, %rd_row, %rd_m|@%p0 bra L_EX"
+                          "|mul.lo.u64 %rd_off, %rd_row, %rd_h8|shl.b64 %rd_off, %rd_off, 1"
+                          "|cvt.u64.u32 %rd_p, %rcol8|add.u64 %rd_p, %rd_off, %rd_p|shl.b64 %rd_p, %rd_p, 4"
+                          "|add.u64 %rd_p1, %rd_gu, %rd_p"))
+              (list (b1c/ld-nc-v4 "%rg0" "%rg1" "%rg2" "%rg3" "%rd_p1")
+                    (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_p1, %rd_off")
+                    (b1c/ld-nc-v4 "%ru0" "%ru1" "%ru2" "%ru3" "%rd_p1")
+                    (pu/ins "mul.lo.u64 %rd_p1, %rd_row, %rd_h8")
+                    (pu/ins "cvt.u64.u32 %rd_off, %rcol8")
+                    (pu/ins "add.u64 %rd_p1, %rd_p1, %rd_off")
+                    (pu/ins "shl.b64 %rd_p1, %rd_p1, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_dy, %rd_p1")
+                    (b1c/ld-nc-v4 "%rdy0" "%rdy1" "%rdy2" "%rdy3" "%rd_p1"))
+              (pu/for-n 4
+                (lambda ((j i64))
+                  (let ((js (str j)))
+                    (pu/cat-lines
+                      (list (b1c/bf16x2-unpack "%fg0" "%fg1" (cat "%rg" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fu0" "%fu1" (cat "%ru" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fd0" "%fd1" (cat "%rdy" js) "%rt0")
+                            (emit-act-bwd act "%fdg0" "%fdu0" "%fg0" "%fu0" "%fd0" (cat "LN" js "A"))
+                            (emit-act-bwd act "%fdg1" "%fdu1" "%fg1" "%fu1" "%fd1" (cat "LN" js "B"))
+                            (list (b1c/bf16x2-pack (cat "%rdg" js) "%fdg0" "%fdg1")
+                                  (b1c/bf16x2-pack (cat "%rdu" js) "%fdu0" "%fdu1")))))))
+              (list (pu/ins "add.u64 %rd_p1, %rd_dgu, %rd_p")
+                    (b1c/st-cs-v4 "%rd_p1" "%rdg0" "%rdg1" "%rdg2" "%rdg3")
+                    (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_p1, %rd_off")
+                    (b1c/st-cs-v4 "%rd_p1" "%rdu0" "%rdu1" "%rdu2" "%rdu3")
+                    (pu/ins "add.u64 %rd_row, %rd_row, %rd_gy")
+                    (pu/ins "bra L_ROW")
+                    "L_EX:"
+                    (pu/ins "ret")
+                    "}")))))
+
+  ;; Emits one persistent vertical-stripe backward + register dbias s1 kernel for act in {0, 1, 2}.
+  (def- emit-swiglu-bwd-b1 ((act i64)) -> (list str)
+    (let ((nm (cat "k_h100_swiglu_bwd_b1_" (act-tag act))))
+      (pu/cat-lines
+        (list (h90/entry-hdr nm
+                             (list ".param .u64 p_gu" ".param .u64 p_b" ".param .u64 p_dy"
+                                   ".param .u64 p_dgu" ".param .u64 p_part"
+                                   ".param .s32 p_m" ".param .s32 p_h" ".param .s32 p_ns")
+                             256 t)
+              (pu/il (cat ".reg .pred %p<4>"
+                          "|.reg .b32 %rdg<4>, %rdu<4>"
+                          "|.reg .u32 %rg<4>, %ru<4>, %rbg<4>, %rbu<4>, %rdy<4>, %rt0, %rt1, %rcol8, %rh8"
+                          "|.reg .s32 %rm, %rh, %rns"
+                          "|.reg .u64 %rd_gu, %rd_b, %rd_dy, %rd_dgu, %rd_part, %rd_h8, %rd_m, %rd_ns, %rd_st, %rd_rp, %rd_row, %rd_end, %rd_off, %rd_p, %rd_p1"
+                          "|.reg .f32 %fag<8>, %fau<8>, %fg0, %fg1, %fu0, %fu1, %fbg0, %fbg1, %fbu0, %fbu1, %fd0, %fd1, %fdg0, %fdg1, %fdu0, %fdu1, %ft<5>"
+                          "|.reg .pred %p_e0, %p_e1|.reg .s32 %r_ek, %r_ee|.reg .f32 %f_ex, %f_ek, %f_er, %f_ep, %f_esc"
+                          "|ld.param.u64 %rd_gu, [p_gu]|ld.param.u64 %rd_b, [p_b]|ld.param.u64 %rd_dy, [p_dy]"
+                          "|ld.param.u64 %rd_dgu, [p_dgu]|ld.param.u64 %rd_part, [p_part]"
+                          "|ld.param.s32 %rm, [p_m]|ld.param.s32 %rh, [p_h]|ld.param.s32 %rns, [p_ns]"
+                          "|shr.s32 %rh8, %rh, 3|mov.u32 %rt0, %ctaid.x|shl.b32 %rt0, %rt0, 8"
+                          "|mov.u32 %rt1, %tid.x|add.u32 %rcol8, %rt0, %rt1"
+                          "|setp.ge.u32 %p0, %rcol8, %rh8|@%p0 bra L_EX"
+                          "|cvt.u64.u32 %rd_h8, %rh8|cvt.s64.s32 %rd_m, %rm|cvt.s64.s32 %rd_ns, %rns"
+                          "|mov.u32 %rt0, %ctaid.y|cvt.u64.u32 %rd_st, %rt0"
+                          "|add.s64 %rd_rp, %rd_m, %rd_ns|sub.s64 %rd_rp, %rd_rp, 1|div.s64 %rd_rp, %rd_rp, %rd_ns"
+                          "|mul.lo.s64 %rd_row, %rd_st, %rd_rp|add.s64 %rd_end, %rd_row, %rd_rp|min.s64 %rd_end, %rd_end, %rd_m"
+                          "|cvt.u64.u32 %rd_p, %rcol8|shl.b64 %rd_p, %rd_p, 4|add.u64 %rd_p, %rd_b, %rd_p"))
+              (list (b1c/ld-nc-v4 "%rbg0" "%rbg1" "%rbg2" "%rbg3" "%rd_p")
+                    (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                    (pu/ins "add.u64 %rd_p, %rd_p, %rd_off")
+                    (b1c/ld-nc-v4 "%rbu0" "%rbu1" "%rbu2" "%rbu3" "%rd_p"))
+              (pu/for-n 8 (lambda ((k i64)) (list (pu/ins (cat "mov.f32 %fag" (str k) ", 0f00000000"))
+                                                  (pu/ins (cat "mov.f32 %fau" (str k) ", 0f00000000")))))
+              (list "L_ROW:"
+                    (pu/ins "setp.ge.s64 %p0, %rd_row, %rd_end")
+                    (pu/ins "@%p0 bra L_STR")
+                    (pu/ins "mul.lo.u64 %rd_off, %rd_row, %rd_h8")
+                    (pu/ins "shl.b64 %rd_off, %rd_off, 1")
+                    (pu/ins "cvt.u64.u32 %rd_p, %rcol8")
+                    (pu/ins "add.u64 %rd_p, %rd_off, %rd_p")
+                    (pu/ins "shl.b64 %rd_p, %rd_p, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_gu, %rd_p")
+                    (b1c/ld-nc-v4 "%rg0" "%rg1" "%rg2" "%rg3" "%rd_p1")
+                    (pu/ins "shl.b64 %rd_off, %rd_h8, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_p1, %rd_off")
+                    (b1c/ld-nc-v4 "%ru0" "%ru1" "%ru2" "%ru3" "%rd_p1")
+                    (pu/ins "mul.lo.u64 %rd_p1, %rd_row, %rd_h8")
+                    (pu/ins "cvt.u64.u32 %rd_off, %rcol8")
+                    (pu/ins "add.u64 %rd_p1, %rd_p1, %rd_off")
+                    (pu/ins "shl.b64 %rd_p1, %rd_p1, 4")
+                    (pu/ins "add.u64 %rd_p1, %rd_dy, %rd_p1")
+                    (b1c/ld-nc-v4 "%rdy0" "%rdy1" "%rdy2" "%rdy3" "%rd_p1"))
+              (pu/for-n 4
+                (lambda ((j i64))
+                  (let ((js (str j)) (k0 (str (fx* j 2))) (k1 (str (fx+ (fx* j 2) 1))))
+                    (pu/cat-lines
+                      (list (b1c/bf16x2-unpack "%fg0" "%fg1" (cat "%rg" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fu0" "%fu1" (cat "%ru" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fd0" "%fd1" (cat "%rdy" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fbg0" "%fbg1" (cat "%rbg" js) "%rt0")
+                            (b1c/bf16x2-unpack "%fbu0" "%fbu1" (cat "%rbu" js) "%rt0")
+                            (list (pu/ins "add.f32 %fg0, %fg0, %fbg0")
+                                  (pu/ins "add.f32 %fg1, %fg1, %fbg1")
+                                  (pu/ins "add.f32 %fu0, %fu0, %fbu0")
+                                  (pu/ins "add.f32 %fu1, %fu1, %fbu1"))
+                            (emit-act-bwd act "%fdg0" "%fdu0" "%fg0" "%fu0" "%fd0" (cat "LB" js "A"))
+                            (emit-act-bwd act "%fdg1" "%fdu1" "%fg1" "%fu1" "%fd1" (cat "LB" js "B"))
+                            (list (pu/ins (cat "add.f32 %fag" k0 ", %fag" k0 ", %fdg0"))
+                                  (pu/ins (cat "add.f32 %fag" k1 ", %fag" k1 ", %fdg1"))
+                                  (pu/ins (cat "add.f32 %fau" k0 ", %fau" k0 ", %fdu0"))
+                                  (pu/ins (cat "add.f32 %fau" k1 ", %fau" k1 ", %fdu1"))
+                                  (b1c/bf16x2-pack (cat "%rdg" js) "%fdg0" "%fdg1")
+                                  (b1c/bf16x2-pack (cat "%rdu" js) "%fdu0" "%fdu1")))))))
+              (pu/il (cat "add.u64 %rd_p1, %rd_dgu, %rd_p"
+                          "|st.global.cs.v4.u32 [%rd_p1], {%rdg0,%rdg1,%rdg2,%rdg3}"
+                          "|shl.b64 %rd_off, %rd_h8, 4|add.u64 %rd_p1, %rd_p1, %rd_off"
+                          "|st.global.cs.v4.u32 [%rd_p1], {%rdu0,%rdu1,%rdu2,%rdu3}"
+                          "|add.s64 %rd_row, %rd_row, 1|bra L_ROW"
+                          "|L_STR:|cvt.s64.s32 %rd_off, %rh|shl.b64 %rd_off, %rd_off, 3"
+                          "|mul.lo.u64 %rd_p, %rd_st, %rd_off|add.u64 %rd_p, %rd_part, %rd_p"
+                          "|cvt.u64.u32 %rd_p1, %rcol8|shl.b64 %rd_p1, %rd_p1, 5|add.u64 %rd_p, %rd_p, %rd_p1"
+                          "|st.global.v4.f32 [%rd_p], {%fag0,%fag1,%fag2,%fag3}"
+                          "|st.global.v4.f32 [%rd_p+16], {%fag4,%fag5,%fag6,%fag7}"
+                          "|cvt.s64.s32 %rd_off, %rh|shl.b64 %rd_off, %rd_off, 2|add.u64 %rd_p, %rd_p, %rd_off"
+                          "|st.global.v4.f32 [%rd_p], {%fau0,%fau1,%fau2,%fau3}"
+                          "|st.global.v4.f32 [%rd_p+16], {%fau4,%fau5,%fau6,%fau7}"
+                          "|L_EX:|ret|}"))))))
+
+  ;; Emits stage-2 L2-resident dbias reduction kernel: k_h100_swiglu_dbias_s2.
+  (def- emit-swiglu-dbias-s2 () -> (list str)
+    (append (h90/entry-hdr "k_h100_swiglu_dbias_s2"
+                           (list ".param .u64 p_part" ".param .u64 p_db"
+                                 ".param .s64 p_th4" ".param .s32 p_ns")
+                           256 t)
+            (pu/il (cat ".reg .pred %p0"
+                        "|.reg .b32 %ro0, %ro1|.reg .u32 %rt0, %rt1"
+                        "|.reg .s32 %rns, %rst"
+                        "|.reg .u64 %rd_part, %rd_db, %rd_th4, %rd_c4, %rd_st, %rd_p"
+                        "|.reg .f32 %fs0, %fs1, %fs2, %fs3, %fv0, %fv1, %fv2, %fv3"
+                        "|ld.param.u64 %rd_part, [p_part]|ld.param.u64 %rd_db, [p_db]"
+                        "|ld.param.s64 %rd_th4, [p_th4]|ld.param.s32 %rns, [p_ns]"
+                        "|mov.u32 %rt0, %ctaid.x|cvt.u64.u32 %rd_c4, %rt0|shl.b64 %rd_c4, %rd_c4, 8"
+                        "|mov.u32 %rt1, %tid.x|cvt.u64.u32 %rd_st, %rt1|add.u64 %rd_c4, %rd_c4, %rd_st"
+                        "|setp.ge.s64 %p0, %rd_c4, %rd_th4|@%p0 bra L_EX"
+                        "|mov.f32 %fs0, 0f00000000|mov.f32 %fs1, 0f00000000"
+                        "|mov.f32 %fs2, 0f00000000|mov.f32 %fs3, 0f00000000"
+                        "|mov.s32 %rst, 0"
+                        "|L_LP:|setp.ge.s32 %p0, %rst, %rns|@%p0 bra L_DN"
+                        "|cvt.u64.s32 %rd_st, %rst|mul.lo.u64 %rd_p, %rd_st, %rd_th4|add.u64 %rd_p, %rd_p, %rd_c4"
+                        "|shl.b64 %rd_p, %rd_p, 4|add.u64 %rd_p, %rd_part, %rd_p"
+                        "|ld.global.v4.f32 {%fv0,%fv1,%fv2,%fv3}, [%rd_p]"
+                        "|add.f32 %fs0, %fs0, %fv0|add.f32 %fs1, %fs1, %fv1"
+                        "|add.f32 %fs2, %fs2, %fv2|add.f32 %fs3, %fs3, %fv3"
+                        "|add.s32 %rst, %rst, 1|bra L_LP"
+                        "|L_DN:|cvt.rn.bf16x2.f32 %ro0, %fs1, %fs0|cvt.rn.bf16x2.f32 %ro1, %fs3, %fs2"
+                        "|shl.b64 %rd_p, %rd_c4, 3|add.u64 %rd_p, %rd_db, %rd_p"
+                        "|st.global.v2.u32 [%rd_p], {%ro0,%ro1}"
+                        "|L_EX:|ret|}"))))
+
+  ;; Emits complete Module 3 PTX 8.5 string (13 kernels + 2 outlined SwiGLU FP64 cold helpers).
+  (def h100-b1-swiglu-ptx () -> str
+    (h90/emit-lines
+      (list (b1c/ptx-hdr)
+            (emit-swi-fwd-f64)
+            (emit-swi-bwd-f64)
+            (emit-swiglu-fwd 0 nil) (emit-swiglu-fwd 0 t)
+            (emit-swiglu-fwd 1 nil) (emit-swiglu-fwd 1 t)
+            (emit-swiglu-fwd 2 nil) (emit-swiglu-fwd 2 t)
+            (emit-swiglu-bwd-nb 0) (emit-swiglu-bwd-nb 1) (emit-swiglu-bwd-nb 2)
+            (emit-swiglu-bwd-b1 0) (emit-swiglu-bwd-b1 1) (emit-swiglu-bwd-b1 2)
+            (emit-swiglu-dbias-s2)))))

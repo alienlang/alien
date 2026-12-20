@@ -6,8 +6,9 @@
  *   pointer non-nullness and required alignments, dimension bounds, divisibility,
  *   and explicit workspace capacities fail-closed BEFORE enqueuing any GPU memset
  *   or kernel launch, returning cudaError_t (0 == cudaSuccess).
- *   Note: default builds omit --use_fast_math for IEEE-754 arithmetic; GEGLU uses
- *   Hopper hardware tanh.approx.f32 strictly for the GELU-tanh activation.
+ *   Note: Pure-Alien PTX 8.5 kernels keep IEEE-754 arithmetic (<=1 ULP Cody-Waite
+ *   expf; GEGLU uses tanh.approx.f32); shim needs CUDA>=12.5, binds stream/dev-0
+ *   ctx, links -z nodelete, deferred cancel only, logs stderr unless ALIEN_H100_QUIET=1.
  *
  * Caller memory contract (not observable from raw C pointers):
  *   - All input/output/workspace buffers must be disjoint and sized to at least
@@ -20,9 +21,8 @@
  *       * Scalar float / int32_t / uint32_t buffers: 4 B (part_o: 16 B;
  *         part_lse: 8 B for float2 (m, l) pairs; SwiGLU dbias_part: 16 B).
  *   - Device-side metadata:
- *       * Out-of-range physical page IDs (< 0 or >= num_pages) are masked to
- *         -INFINITY in softmax (zero phantom token contribution).
- *       * Out-of-range context_lens (< 0 or > max_blocks * 16) write NaN.
+ *       * Out-of-range physical page IDs (<0 or >=num_pages) mask to -INFINITY;
+ *         context_lens outside [0, max_blocks*16] write NaN; kvq slots >=0 unique.
  */
 #ifndef ALIEN_H100_BATCH1_H
 #define ALIEN_H100_BATCH1_H

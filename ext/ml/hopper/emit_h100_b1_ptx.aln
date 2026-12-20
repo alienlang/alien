@@ -1,0 +1,31 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/hopper/emit_h100_b1_ptx.aln -- CLI emitter for all 5 Pure-Alien Hopper Batch 1 PTX modules.
+;;;
+;;; Usage: alien-run --lib-dir lib ext/ml/hopper/emit_h100_b1_ptx.aln --emit-ptx <OUT_DIR>
+
+(import sh :as sh)
+(import ml.h100_b1_flash_decode :as b1fd)
+(import ml.h100_b1_fp8 :as b1fp8)
+(import ml.h100_b1_qkv_rope :as b1qkv)
+(import ml.h100_b1_swiglu :as b1swi)
+(import ml.h100_b1_kvq :as b1kvq)
+
+;; Writes all 5 Pure-Alien Batch 1 sm_90a PTX 8.5 modules (43 kernels) into directory dir.
+(def emit-all ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (sh/mkdir-p dir)
+  (sh/write-atomic (sh/path-join dir "h100_b1_flash_decode.ptx") (b1fd/h100-b1-flash-decode-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b1_fp8.ptx") (b1fp8/h100-b1-fp8-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b1_qkv_rope.ptx") (b1qkv/h100-b1-qkv-rope-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b1_swiglu.ptx") (b1swi/h100-b1-swiglu-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b1_kvq.ptx") (b1kvq/h100-b1-kvq-ptx) 420)
+  0)
+
+;; CLI entrypoint parsing --emit-ptx <DIR> and writing all 5 Batch 1 PTX files.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx>= (length args) 2) (equal (car args) "--emit-ptx"))
+       (emit-all (car (cdr args))))
+      (t
+       (print-err "Usage: emit_h100_b1_ptx.aln --emit-ptx DIR")
+       2))))

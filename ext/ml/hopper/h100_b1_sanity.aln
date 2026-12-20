@@ -1,0 +1,342 @@
+;;; ext/ml/hopper/h100_b1_sanity.aln -- Pure-Alien standalone H100 GPU sanity gate for Batch 1.
+;;;
+;;; Exercises all 16 alien_h100_* Batch 1 C-ABI entrypoints on real CUDA GPU memory (via libcuda.so.1)
+;;; with verified finite outputs, exact value regressions, and fail-closed negative guards across all 5 suites:
+;;;   1. Flash-Decode (BF16 dense GQA=8, FP16 paged page_size=48 finite check, non-identity bt={2,0,1} FP64 fallback o0~=0.25)
+;;;   2. FP8 Quant/Rowwise(1024/4096/11008/1031)/Transpose(w=0,1 odd)/Dequant/WGMMA 256x256x256
+;;;   3. Fused QKV+RoPE Fwd+Bwd (D=128/256, qkn=0/1, odd T=65, partial tail warp T=5 extreme grad 1e25)
+;;;   4. Fused SwiGLU/GEGLU/ReGLU Fwd+Bwd (act=0/1/2, bias=0/1 with finite dy=0.25 + GEGLU g=1e20 dy=1.0 finite)
+;;;   5. KV-Quant INT8/FP8 Write+Decode (72 slots incl. page 8, |Q|=1e5, Tkv={0,7}, multi-page Tkv={32,7} FP64 o0~=1.0)
+
+(extern-c c-exit "exit" ((code i32)) -> i32)
+(extern-c cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+(extern-c cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+(extern-c cu-ctx-sync "cuCtxSynchronize" () -> i32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (bytes u64)) -> i32)
+(extern-c cu-free "cuMemFree_v2" ((dptr u64)) -> i32)
+(extern-c cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (bytes u64)) -> i32)
+(extern-c cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (bytes u64)) -> i32)
+(extern-c cu-memset "cuMemsetD8_v2" ((dst u64) (val u32) (bytes u64)) -> i32)
+
+(extern-c b1-fd-lse "alien_h100_flash_decode_lse_floats" ((b i32) (hq i32) (s i32)) -> i64)
+(extern-c b1-qkv-ws "alien_h100_qkv_rope_bwd_workspace_floats" ((hq i32) (hkv i32) (d i32)) -> i64)
+(extern-c b1-swi-ws "alien_h100_swiglu_bwd_workspace_floats" ((m i32) (h i32)) -> i64)
+(extern-c b1-kvq-ps "alien_h100_kvq_decode_pick_splits" ((b i32) (hkv i32) (mb i32)) -> i32)
+(extern-c b1-fd "h100_b1_san_fd"
+  ((q u64) (k u64) (v u64) (bt u64) (o u64) (po u64) (pl u64) (dims c-ptr) (sc f32) (st c-ptr)) -> i32)
+(extern-c b1-fp8-t "alien_h100_fp8_quant_tensor"
+  ((x u64) (q u64) (dab u64) (oa u64) (os u64) (ois u64) (n i64) (st c-ptr)) -> i32)
+(extern-c b1-fp8-r "alien_h100_fp8_quant_rowwise"
+  ((x u64) (q u64) (is u64) (m i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b1-fp8-tr "alien_h100_fp8_quant_transpose"
+  ((x u64) (q u64) (qt u64) (dab u64) (oa u64) (os u64) (ois u64) (m i32) (k i32) (wq i32) (st c-ptr)) -> i32)
+(extern-c b1-fp8-dq "alien_h100_fp8_dequant" ((q u64) (is u64) (o u64) (n i64) (st c-ptr)) -> i32)
+(extern-c b1-fp8-wg "alien_h100_fp8_wgmma_gemm"
+  ((a u64) (b u64) (c u64) (sa u64) (sb u64) (m i32) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b1-qkv-f "h100_b1_san_qkv_f"
+  ((qkv u64) (cs u64) (sn u64) (wq u64) (wk u64) (qo u64) (ko u64) (vo u64) (qr u64) (kr u64)
+   (dims c-ptr) (st c-ptr)) -> i32)
+(extern-c b1-qkv-b "h100_b1_san_qkv_b" ((ptrs c-ptr) (dwpe i64) (dims c-ptr) (st c-ptr)) -> i32)
+(extern-c b1-swi-f "alien_h100_swiglu_fwd"
+  ((gu u64) (b u64) (y u64) (m i32) (h i32) (act i32) (hb i32) (st c-ptr)) -> i32)
+(extern-c b1-swi-b "alien_h100_swiglu_bwd"
+  ((gu u64) (b u64) (dy u64) (dgu u64) (db u64) (dbp u64) (dbpe i64)
+   (m i32) (h i32) (act i32) (hb i32) (st c-ptr)) -> i32)
+(extern-c b1-kvq-w "alien_h100_kvq_write"
+  ((kn u64) (vn u64) (kc u64) (vc u64) (ks u64) (vs u64) (sm u64)
+   (nt i32) (hkv i32) (ps i32) (np i32) (fp8 i32) (st c-ptr)) -> i32)
+(extern-c b1-kvq-d "h100_b1_san_kvq_d" ((ptrs c-ptr) (dims c-ptr) (sc f32) (st c-ptr)) -> i32)
+
+;; Exits non-zero if cond is false.
+(def- ok! ((msg str) (cond bool)) -> i64 (!io !ffi)
+  (if cond 0 (progn (print (cat "FAIL: " msg)) (c-exit 1) 1)))
+
+;; Allocates device buffer via cuMemAlloc_v2.
+(def- dalloc ((nb i64)) -> int (!io !ffi)
+  (let* ((p (ffi-alloc-buf 8)) (rc (cu-alloc p nb)) (dp (ffi-read-u64 p 0)))
+    (ffi-free-buf p 8)
+    (ok! "cuMemAlloc_v2" (and (fx= rc 0) (not (= dp 0))))
+    dp))
+
+;; Writes little-endian u16 into host buffer.
+(def- put-u16! ((hb int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 hb off (fxand v 255))
+  (ffi-write-u8 hb (fx+ off 1) (fxand (fxshr v 8) 255))
+  0)
+
+;; Fills n u16 elements in host buffer with v.
+(def- fill-u16 ((hb int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put-u16! hb (fx* i 2) v) (fill-u16 hb (fx+ i 1) n v))))
+
+;; Uploads n u16 elements of value v to existing device pointer dp.
+(def- fill-dev-u16 ((dp int) (n i64) (v i64)) -> i64 (!io !ffi)
+  (let* ((nb (fx* n 2)) (hb (ffi-alloc-buf nb)))
+    (fill-u16 hb 0 n v) (ok! "htod u16" (fx= (cu-htod dp hb nb) 0)) (ffi-free-buf hb nb) 0))
+
+;; Allocates and fills device u16 buffer.
+(def- dalloc-u16 ((n i64) (v i64)) -> int (!io !ffi)
+  (let ((dp (dalloc (fx* n 2))))
+    (fill-dev-u16 dp n v) dp))
+
+;; Fills n f32 elements in host buffer with v.
+(def- fill-f32 ((hb int) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 hb (fx* i 4) v) (fill-f32 hb (fx+ i 1) n v))))
+
+;; Allocates and fills device f32 buffer.
+(def- dalloc-f32 ((n i64) (v f64)) -> int (!io !ffi)
+  (let* ((nb (fx* n 4)) (hb (ffi-alloc-buf nb)) (dp (dalloc nb)))
+    (fill-f32 hb 0 n v) (ok! "htod f32" (fx= (cu-htod dp hb nb) 0)) (ffi-free-buf hb nb) dp))
+
+;; Fills sequential i32 [0..n-1] into host buffer.
+(def- fill-seq-i32 ((hb int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 hb (fx* i 4) i) (fill-seq-i32 hb (fx+ i 1) n))))
+
+;; Allocates device sequential i32 [0..n-1] buffer.
+(def- dalloc-seq-i32 ((n i64)) -> int (!io !ffi)
+  (let* ((nb (fx* n 4)) (hb (ffi-alloc-buf nb)) (dp (dalloc nb)))
+    (fill-seq-i32 hb 0 n) (ok! "htod i32" (fx= (cu-htod dp hb nb) 0)) (ffi-free-buf hb nb) dp))
+
+;; Checks all n 16-bit floats in hb are finite given exponent mask (BF16=32640, FP16=31744).
+(def- check-fin-u16-loop ((hb int) (i i64) (n i64) (emask i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((lo (ffi-read-u8 hb (fx* i 2)))
+           (hi (ffi-read-u8 hb (fx+ (fx* i 2) 1)))
+           (u (fxor lo (fxshl hi 8))))
+      (if (fx= (fxand u emask) emask) nil (check-fin-u16-loop hb (fx+ i 1) n emask)))))
+
+;; Verifies n BF16 elements on GPU are finite.
+(def- verify-fin-bf16 ((msg str) (dp int) (n i64)) -> i64 (!io !ffi)
+  (let* ((nb (fx* n 2)) (hb (ffi-alloc-buf nb)))
+    (ok! (cat msg " dtoh") (fx= (cu-dtoh hb dp nb) 0))
+    (let ((good (check-fin-u16-loop hb 0 n 32640)))
+      (ffi-free-buf hb nb) (ok! (cat msg " finite") good))))
+
+;; Verifies n FP16 elements on GPU are finite.
+(def- verify-fin-fp16 ((msg str) (dp int) (n i64)) -> i64 (!io !ffi)
+  (let* ((nb (fx* n 2)) (hb (ffi-alloc-buf nb)))
+    (ok! (cat msg " dtoh") (fx= (cu-dtoh hb dp nb) 0))
+    (let ((good (check-fin-u16-loop hb 0 n 31744)))
+      (ffi-free-buf hb nb) (ok! (cat msg " finite") good))))
+
+;; Reads first BF16 element from GPU buffer dp and checks its raw u16 bits lie in [lo-u16, hi-u16].
+(def- verify-bf16-first ((msg str) (dp int) (lo-u16 i64) (hi-u16 i64)) -> i64 (!io !ffi)
+  (let ((hb (ffi-alloc-buf 8)))
+    (ok! (cat msg " dtoh0") (fx= (cu-dtoh hb dp 2) 0))
+    (let* ((lo (ffi-read-u8 hb 0)) (hi (ffi-read-u8 hb 1)) (u (fxor lo (fxshl hi 8))))
+      (ffi-free-buf hb 8)
+      (ok! (cat msg " val") (and (fx>= u lo-u16) (fx<= u hi-u16))))))
+
+;; Writes 10 i32 entries into dims buffer for Flash-Decode sanity calls.
+(def- set-fd-dims! ((d int) (b i64) (hq i64) (hkv i64) (tkv i64) (s i64)
+                    (ps i64) (mp i64) (np i64) (f16 i64) (pg i64)) -> i64 !ffi
+  (ffi-write-i32 d 0 b) (ffi-write-i32 d 4 hq) (ffi-write-i32 d 8 hkv) (ffi-write-i32 d 12 tkv)
+  (ffi-write-i32 d 16 s) (ffi-write-i32 d 20 ps) (ffi-write-i32 d 24 mp) (ffi-write-i32 d 28 np)
+  (ffi-write-i32 d 32 f16) (ffi-write-i32 d 36 pg) 0)
+
+;; Runs Suite 1 Flash-Decode sanity checks (dense BF16, paged FP16 finite, non-identity bt={2,0,1} FP64 o0~=0.25).
+(def- run-suite-1 () -> i64 (!io !ffi)
+  (let* ((q (dalloc-u16 8192 16000)) (k (dalloc-u16 147456 15900)) (v (dalloc-u16 147456 16128))
+         (o (dalloc 16384)) (po (dalloc 131072)) (pl (dalloc (fx* (b1-fd-lse 2 32 4) 4)))
+         (bt (dalloc-seq-i32 6)) (dims (ffi-alloc-buf 40)) (hbt (ffi-alloc-buf 12)) (pge 24576))
+    (set-fd-dims! dims 2 32 4 144 4 0 0 0 0 0)
+    (ok! "fd bf16 dense" (fx= (b1-fd q k v 0 o po pl dims 0.0883883476 0) 0))
+    (ok! "fd sync 1" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "fd bf16 dense" o 8192)
+    (fill-dev-u16 q 4096 13312) (fill-dev-u16 k 147456 12493) (fill-dev-u16 v 147456 14336)
+    (set-fd-dims! dims 2 16 4 144 4 48 3 6 1 1)
+    (ok! "fd fp16 paged" (fx= (b1-fd q k v bt o po pl dims 0.0883883476 0) 0))
+    (ok! "fd sync 2" (fx= (cu-ctx-sync) 0))
+    (verify-fin-fp16 "fd fp16 paged" o 4096)
+    (fill-dev-u16 q 2048 16000)
+    (ffi-write-i32 hbt 0 2) (ffi-write-i32 hbt 4 0) (ffi-write-i32 hbt 8 1)
+    (ok! "fd bt nonid" (fx= (cu-htod bt hbt 12) 0))
+    (ok! "fd zero k" (fx= (cu-memset k 0 (fx* (fx* 3 pge) 2)) 0))
+    (ok! "fd zero v" (fx= (cu-memset v 0 (fx* (fx* 3 pge) 2)) 0))
+    (fill-dev-u16 k pge 15396) (fill-dev-u16 v pge 16000)
+    (fill-dev-u16 (+ k (* pge 2)) pge 15396) (fill-dev-u16 (+ v (* pge 2)) pge 16256)
+    (set-fd-dims! dims 1 16 4 96 1 48 3 6 0 1)
+    (ok! "fd nonid f64" (fx= (b1-fd q k v bt o po pl dims 1e21 0) 0))
+    (ok! "fd sync 3" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "fd nonid f64" o 2048)
+    (verify-bf16-first "fd nonid o0=0.25" o 15960 16020)
+    (set-fd-dims! dims 2 32 4 144 257 0 0 0 0 0)
+    (ok! "fd neg s=257" (not (fx= (b1-fd q k v 0 o po pl dims 0.1 0) 0)))
+    (ffi-free-buf dims 40) (ffi-free-buf hbt 12)
+    (cu-free q) (cu-free k) (cu-free v) (cu-free o) (cu-free po) (cu-free pl) (cu-free bt)
+    0))
+
+;; Runs Suite 2 FP8 Quant/Rowwise/Transpose/Dequant/WGMMA sanity checks.
+(def- run-suite-2 () -> i64 (!io !ffi)
+  (let* ((ne (fx* 256 11008)) (x (dalloc-u16 ne 16256)) (dq (dalloc (fx* ne 2)))
+         (q (dalloc ne)) (qt (dalloc ne)) (bf (dalloc 65536)) (c (dalloc 131072))
+         (dab (dalloc 4)) (oa (dalloc 4)) (os (dalloc 4)) (ois (dalloc 4))
+         (rs (dalloc 1024)) (scb (dalloc-f32 1 1.0)))
+    (ok! "fp8 memset B" (fx= (cu-memset bf 56 65536) 0))
+    (ok! "fp8 tensor odd" (fx= (b1-fp8-t x q dab oa os ois 1031 0) 0))
+    (ok! "fp8 dequant odd" (fx= (b1-fp8-dq q ois dq 1031 0) 0))
+    (ok! "fp8 row 1024" (fx= (b1-fp8-r x q rs 32 1024 0) 0))
+    (ok! "fp8 row 4096" (fx= (b1-fp8-r x q rs 32 4096 0) 0))
+    (ok! "fp8 row 11008" (fx= (b1-fp8-r x q rs 16 11008 0) 0))
+    (ok! "fp8 row 1031" (fx= (b1-fp8-r x q rs 17 1031 0) 0))
+    (ok! "fp8 tr w1" (fx= (b1-fp8-tr x q qt dab oa os ois 128 256 1 0) 0))
+    (ok! "fp8 tr w0 odd" (fx= (b1-fp8-tr x 0 qt dab oa os ois 17 65 0 0) 0))
+    (ok! "fp8 wgmma" (fx= (b1-fp8-wg q bf c ois scb 256 256 256 0) 0))
+    (ok! "fp8 sync" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "fp8 wgmma" c 65536)
+    (ok! "fp8 neg k=64" (not (fx= (b1-fp8-wg q bf c ois scb 128 256 64 0) 0)))
+    (ok! "fp8 swi ws 64b" (> (b1-swi-ws 1 1073741824) 0))
+    (cu-free x) (cu-free dq) (cu-free q) (cu-free qt) (cu-free bf) (cu-free c)
+    (cu-free dab) (cu-free oa) (cu-free os) (cu-free ois) (cu-free rs) (cu-free scb)
+    0))
+
+;; Runs Suite 3 QKV+RoPE Fwd+Bwd sanity checks (D=128/256, qkn=0/1, odd T=65, partial tail warp T=5 extreme 1e25).
+(def- run-suite-3 () -> i64 (!io !ffi)
+  (let* ((t0 65) (hq 8) (hkv 2) (d 256) (ws (b1-qkv-ws hq hkv d))
+         (qkv (dalloc-u16 (fx* (fx* t0 12) d) 16000)) (dqkv (dalloc (fx* (fx* (fx* t0 12) d) 2)))
+         (wq (dalloc-u16 d 16256)) (wk (dalloc-u16 d 16256)) (dwq (dalloc (fx* d 2))) (dwk (dalloc (fx* d 2)))
+         (qo (dalloc (fx* (fx* (fx* hq t0) d) 2))) (ko (dalloc (fx* (fx* (fx* hkv t0) d) 2)))
+         (vo (dalloc (fx* (fx* (fx* hkv t0) d) 2))) (cs (dalloc-f32 (fx* t0 128) 0.8))
+         (sn (dalloc-f32 (fx* t0 128) 0.6)) (qr (dalloc (fx* (fx* hq t0) 4)))
+         (kr (dalloc (fx* (fx* hkv t0) 4))) (dwp (dalloc (fx* ws 4)))
+         (df (ffi-alloc-buf 24)) (db (ffi-alloc-buf 20)) (pt (ffi-alloc-buf 112)))
+    (ffi-write-u64 pt 0 qkv) (ffi-write-u64 pt 8 cs) (ffi-write-u64 pt 16 sn)
+    (ffi-write-u64 pt 24 wq) (ffi-write-u64 pt 32 wk) (ffi-write-u64 pt 40 qr) (ffi-write-u64 pt 48 kr)
+    (ffi-write-u64 pt 56 qo) (ffi-write-u64 pt 64 ko) (ffi-write-u64 pt 72 vo)
+    (ffi-write-u64 pt 80 dqkv) (ffi-write-u64 pt 88 dwq) (ffi-write-u64 pt 96 dwk) (ffi-write-u64 pt 104 dwp)
+    (ffi-write-i32 df 0 t0) (ffi-write-i32 df 4 hq) (ffi-write-i32 df 8 hkv)
+    (ffi-write-i32 df 12 128) (ffi-write-i32 df 16 0) (ffi-write-i32 df 20 0)
+    (ok! "qkv f 128 qkn0" (fx= (b1-qkv-f qkv cs sn 0 0 qo ko vo 0 0 df 0) 0))
+    (ffi-write-i32 db 0 t0) (ffi-write-i32 db 4 hq) (ffi-write-i32 db 8 hkv)
+    (ffi-write-i32 db 12 128) (ffi-write-i32 db 16 0)
+    (ok! "qkv b 128 qkn0" (fx= (b1-qkv-b pt 0 db 0) 0))
+    (ok! "qkv sync qkn0" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "qkv qkn0 qo" qo (fx* (fx* hq t0) 128))
+    (verify-fin-bf16 "qkv qkn0 dqkv" dqkv (fx* (fx* t0 12) 128))
+    (ffi-write-i32 df 16 1) (ffi-write-i32 df 20 1) (ffi-write-i32 db 16 1)
+    (ok! "qkv f 128" (fx= (b1-qkv-f qkv cs sn wq wk qo ko vo qr kr df 0) 0))
+    (ok! "qkv b 128" (fx= (b1-qkv-b pt ws db 0) 0))
+    (ffi-write-i32 df 12 256) (ffi-write-i32 db 12 256)
+    (ok! "qkv f 256" (fx= (b1-qkv-f qkv cs sn wq wk qo ko vo qr kr df 0) 0))
+    (ok! "qkv b 256" (fx= (b1-qkv-b pt ws db 0) 0))
+    (ok! "qkv sync" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "qkv dqkv" dqkv (fx* (fx* t0 12) 256))
+    (ffi-write-i32 df 0 5) (ffi-write-i32 df 12 128) (ffi-write-i32 db 0 5) (ffi-write-i32 db 12 128)
+    (ok! "qkv f t5" (fx= (b1-qkv-f qkv cs sn wq wk qo ko vo qr kr df 0) 0))
+    (fill-dev-u16 qo 5120 26884)
+    (ok! "qkv b t5" (fx= (b1-qkv-b pt ws db 0) 0))
+    (ok! "qkv sync t5" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "qkv t5 dqkv" dqkv 7680)
+    (ffi-write-i32 df 12 64)
+    (ok! "qkv neg d=64" (not (fx= (b1-qkv-f qkv cs sn wq wk qo ko vo qr kr df 0) 0)))
+    (ffi-free-buf df 24) (ffi-free-buf db 20) (ffi-free-buf pt 112)
+    (cu-free qkv) (cu-free dqkv) (cu-free wq) (cu-free wk) (cu-free dwq) (cu-free dwk)
+    (cu-free qo) (cu-free ko) (cu-free vo) (cu-free cs) (cu-free sn) (cu-free qr) (cu-free kr) (cu-free dwp)
+    0))
+
+;; Runs Suite 4 SwiGLU/GEGLU/ReGLU sanity checks (finite dy=0.25 across act=0/1/2 + GEGLU g=1e20 dy=1.0 finite).
+(def- run-suite-4 () -> i64 (!io !ffi)
+  (let* ((m 128) (h 512) (ws (b1-swi-ws m h))
+         (gu (dalloc-u16 (fx* m 1024) 16000)) (dgu (dalloc (fx* (fx* m 1024) 2)))
+         (bias (dalloc-u16 1024 15821)) (db (dalloc 2048))
+         (y (dalloc (fx* (fx* m h) 2))) (dy (dalloc-u16 (fx* m h) 16000)) (dbp (dalloc (fx* ws 4))))
+    (ok! "swi f 0" (fx= (b1-swi-f gu bias y m h 0 1 0) 0))
+    (ok! "swi b 0" (fx= (b1-swi-b gu bias dy dgu db dbp ws m h 0 1 0) 0))
+    (ok! "swi sync 0" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "swiglu y" y (fx* m h))
+    (verify-fin-bf16 "swiglu dgu" dgu (fx* m 1024))
+    (ok! "swi f 1" (fx= (b1-swi-f gu bias y m h 1 1 0) 0))
+    (ok! "swi b 1" (fx= (b1-swi-b gu bias dy dgu db dbp ws m h 1 1 0) 0))
+    (ok! "swi sync 1" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "geglu y" y (fx* m h))
+    (verify-fin-bf16 "geglu dgu" dgu (fx* m 1024))
+    (ok! "swi f 2" (fx= (b1-swi-f gu 0 y m h 2 0 0) 0))
+    (ok! "swi b 2" (fx= (b1-swi-b gu 0 dy dgu 0 0 0 m h 2 0 0) 0))
+    (ok! "swi sync 2" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "reglu dgu" dgu (fx* m 1024))
+    (fill-dev-u16 gu (fx* m 1024) 24749) (fill-dev-u16 dy (fx* m h) 16256)
+    (ok! "geglu b 1e20" (fx= (b1-swi-b gu bias dy dgu db dbp ws m h 1 1 0) 0))
+    (ok! "geglu sync" (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 "geglu 1e20 dgu" dgu (fx* m 1024))
+    ;; Finite BF16 gate+bias overflow (2e38f + 2e38f = +Inf, u+bu = 3.0, dy = 1.5 -> dg=db_g=4.5, du=db_u=+Inf)
+    (fill-dev-u16 gu 8 32534) (fill-dev-u16 (+ gu 16) 8 16416)
+    (fill-dev-u16 bias 8 32534) (fill-dev-u16 (+ bias 16) 8 16128)
+    (fill-dev-u16 dy 8 16320)
+    (ok! "swi b ovf" (fx= (b1-swi-b gu bias dy dgu db dbp (b1-swi-ws 1 8) 1 8 0 1 0) 0))
+    (ok! "swi ovf sync" (fx= (cu-ctx-sync) 0))
+    (verify-bf16-first "swi ovf dg=4.5" dgu 16528 16528)
+    (verify-bf16-first "swi ovf dbg=4.5" db 16528 16528)
+    (verify-bf16-first "swi ovf du=+Inf" (+ dgu 16) 32640 32640)
+    (verify-bf16-first "swi ovf dbu=+Inf" (+ db 16) 32640 32640)
+    (ok! "swi neg act=3" (not (fx= (b1-swi-f gu bias y m h 3 1 0) 0)))
+    (cu-free gu) (cu-free dgu) (cu-free bias) (cu-free db) (cu-free y) (cu-free dy) (cu-free dbp)
+    0))
+
+;; Populates 72-slot mapping (slots 0..63 = pages 0..3; slots 128..135 = page 8 for batch 1).
+(def- fill-kvq-slots ((hsm int) (i i64)) -> i64 !ffi
+  (if (fx>= i 72)
+    0
+    (progn
+      (ffi-write-i32 hsm (fx* i 4) (if (fx< i 64) i (fx+ 128 (fx- i 64))))
+      (fill-kvq-slots hsm (fx+ i 1)))))
+
+;; Runs one KV-Quant mode (is-fp8 in {0, 1}): extreme |Q|=1e5 Tkv={0,7} + multi-page FP64 fallback o0~=1.0.
+(def- run-kvq-mode ((is-fp8 i64) (kn int) (vn int) (kc int) (vc int) (ks int) (vs int) (sm int)
+                    (cl int) (o int) (pt int) (dm int) (hcl int)) -> i64 (!io !ffi)
+  (let ((tag (if (fx= is-fp8 0) "kvq i8" "kvq fp8")) (pe 8192))
+    (fill-dev-u16 kn 36864 15949) (fill-dev-u16 vn 36864 14120)
+    (ffi-write-i32 hcl 0 0) (ffi-write-i32 hcl 4 7)
+    (ok! "kvq cl0" (fx= (cu-htod cl hcl 8) 0))
+    (ok! (cat tag " w1") (fx= (b1-kvq-w kn vn kc vc ks vs sm 72 4 16 16 is-fp8 0) 0))
+    (ffi-write-i32 dm 20 4) (ffi-write-i32 dm 24 is-fp8)
+    (ok! (cat tag " d1") (fx= (b1-kvq-d pt dm 0.0883883476 0) 0))
+    (ok! (cat tag " s1") (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 (cat tag " ext") o 4096)
+    (fill-dev-u16 kn pe 15949) (fill-dev-u16 vn pe 16256)
+    (ok! "kvq zkn" (fx= (cu-memset (+ kn (* pe 2)) 0 (fx* pe 2)) 0))
+    (ok! "kvq zvn" (fx= (cu-memset (+ vn (* pe 2)) 0 (fx* pe 2)) 0))
+    (ok! (cat tag " w2") (fx= (b1-kvq-w kn vn kc vc ks vs sm 72 4 16 16 is-fp8 0) 0))
+    (ffi-write-i32 hcl 0 32) (ffi-write-i32 hcl 4 7)
+    (ok! "kvq cl2" (fx= (cu-htod cl hcl 8) 0))
+    (ffi-write-i32 dm 20 1)
+    (ok! (cat tag " d2") (fx= (b1-kvq-d pt dm 1e21 0) 0))
+    (ok! (cat tag " s2") (fx= (cu-ctx-sync) 0))
+    (verify-fin-bf16 (cat tag " mp") o 4096)
+    (verify-bf16-first (cat tag " o0=1.0") o 16244 16262)))
+
+;; Runs Suite 5 KV-Quant INT8/FP8 sanity checks.
+(def- run-suite-5 () -> i64 (!io !ffi)
+  (let* ((q (dalloc-u16 4096 18371)) (kn (dalloc 73728)) (vn (dalloc 73728))
+         (o (dalloc 8192)) (kc (dalloc 131072)) (vc (dalloc 131072))
+         (ks (dalloc 4096)) (vs (dalloc 4096)) (sm (dalloc 288)) (bt (dalloc-seq-i32 16))
+         (cl (dalloc 8)) (po (dalloc 65536)) (pl (dalloc (fx* (b1-fd-lse 2 16 4) 4)))
+         (hsm (ffi-alloc-buf 288)) (hcl (ffi-alloc-buf 8)) (pt (ffi-alloc-buf 80)) (dm (ffi-alloc-buf 28)))
+    (fill-kvq-slots hsm 0)
+    (ok! "kvq htod sm" (fx= (cu-htod sm hsm 288) 0))
+    (ffi-write-u64 pt 0 q) (ffi-write-u64 pt 8 kc) (ffi-write-u64 pt 16 vc)
+    (ffi-write-u64 pt 24 ks) (ffi-write-u64 pt 32 vs) (ffi-write-u64 pt 40 bt) (ffi-write-u64 pt 48 cl)
+    (ffi-write-u64 pt 56 o) (ffi-write-u64 pt 64 po) (ffi-write-u64 pt 72 pl)
+    (ffi-write-i32 dm 0 2) (ffi-write-i32 dm 4 16) (ffi-write-i32 dm 8 4)
+    (ffi-write-i32 dm 12 8) (ffi-write-i32 dm 16 16)
+    (ok! "kvq pick splits" (fx> (b1-kvq-ps 2 4 8) 0))
+    (run-kvq-mode 0 kn vn kc vc ks vs sm cl o pt dm hcl)
+    (run-kvq-mode 1 kn vn kc vc ks vs sm cl o pt dm hcl)
+    (ok! "kvq neg ps=32" (not (fx= (b1-kvq-w kn vn kc vc ks vs sm 64 4 32 16 1 0) 0)))
+    (ffi-free-buf hsm 288) (ffi-free-buf hcl 8) (ffi-free-buf pt 80) (ffi-free-buf dm 28)
+    (cu-free q) (cu-free kn) (cu-free vn) (cu-free o) (cu-free kc) (cu-free vc)
+    (cu-free ks) (cu-free vs) (cu-free sm) (cu-free bt) (cu-free cl) (cu-free po) (cu-free pl)
+    0))
+
+;; Main entrypoint exported to tiny C main() trampoline.
+(def b1-sanity-main () -> i64 (!io !ffi)
+  (ok! "cuInit" (fx= (cu-init 0) 0))
+  (let* ((cp (ffi-alloc-buf 8)) (r0 (cu-prim-ret cp 0)) (ctx (ffi-read-u64 cp 0)))
+    (ffi-free-buf cp 8)
+    (ok! "prim ctx" (and (fx= r0 0) (not (= ctx 0))))
+    (ok! "ctx push" (fx= (cu-ctx-push ctx) 0))
+    (run-suite-1) (run-suite-2) (run-suite-3) (run-suite-4) (run-suite-5)
+    (print "H100_BATCH1_SANITY_PASS (16/16 exports, Pure-Alien GPU gate)")
+    0))
+
+(export-c "h100_b1_sanity_main" b1-sanity-main () -> i32 :on-error 1)
