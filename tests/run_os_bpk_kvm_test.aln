@@ -233,32 +233,28 @@
                   (vec nil "" 0 0 "K10: freestanding aarch64-none s1-leaves-a64.elf failed binary ELF64 zero-libc audit"))
                  (t (vec t s1-asm x64-sz a64-sz ""))))))))))
 
-;; Build freestanding Stage 1 KVM guest + libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
+;; Execute build steps sequentially, returning empty string on success or first failure diagnostic.
+(def- run-build-steps ((steps (list (pair str (list str))))) -> str (!io !fs-ro !exec !try)
+  (if (null steps) ""
+    (let ((r (sh/exec-cmd (cdr (car steps)) "")))
+      (if (fx= (at r 0) 0) (run-build-steps (cdr steps))
+        (cat (car (car steps)) " failed: " (at r 2))))))
+
+;; Build freestanding Stage 1 KVM guest + Pure-Alien libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
 (def- build-kvm-vmm ((root str) (td str) (s1-asm str) (inc-f str) (lib-f str) (gcc-p str) (ld-p str)) -> (vec any) (!io !fs !fs-ro !exec !try)
-  (let* ((s1-obj (sh/path-join td "s1-leaves.o"))
-         (ent-obj (sh/path-join td "entry.o"))
-         (gst-obj (sh/path-join td "guest.o"))
-         (gst-elf (sh/path-join td "stage1_guest.elf"))
-         (vmm-bin (sh/path-join td "stage1_vmm"))
+  (let* ((s1-obj (sh/path-join td "s1-leaves.o")) (ent-obj (sh/path-join td "entry.o"))
+         (gst-obj (sh/path-join td "guest.o")) (gst-elf (sh/path-join td "stage1_guest.elf"))
+         (vmm-obj (sh/path-join td "stage1_vmm_aln.o")) (vmm-bin (sh/path-join td "stage1_vmm"))
          (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
-         (r5 (sh/exec-cmd (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj) ""))
-         (r6 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"
-                                (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj) ""))
-         (r7 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone"
-                                "-mno-sse" "-mno-sse2" "-mno-mmx" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
-         (r8 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
-                                "-z" "max-page-size=0x1000"
-                                ent-obj gst-obj s1-obj "-o" gst-elf) ""))
-         (r9 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
-                                (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
-    (cond
-      ((not (fx= (at r5 0) 0)) (vec nil "" "" (cat "assemble s1-leaves.S failed: " (at r5 2))))
-      ((not (fx= (at r6 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_entry.S failed: " (at r6 2))))
-      ((not (fx= (at r7 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_guest.c failed: " (at r7 2))))
-      ((not (fx= (at r8 0) 0)) (vec nil "" "" (cat "link stage1_guest.elf failed: " (at r8 2))))
-      ((not (fx= (at r9 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_vmm.c failed: " (at r9 2))))
-      (t (vec t vmm-bin gst-elf "")))))
+         (ff (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"))
+         (err (run-build-steps
+                (list (cons "assemble s1-leaves.S" (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj))
+                      (cons "compile stage1_kvm_entry.S" (append ff (list (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj)))
+                      (cons "compile stage1_kvm_guest.c" (append ff (list "-mno-sse" "-mno-sse2" "-mno-mmx" "-std=c11" (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj)))
+                      (cons "link stage1_guest.elf" (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib" "-z" "max-page-size=0x1000" ent-obj gst-obj s1-obj "-o" gst-elf))
+                      (cons "compile stage1_kvm_vmm_main.aln" (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--lib-dir" bdir "--out-obj" vmm-obj "--file" (sh/path-join bdir "stage1_kvm_vmm_main.aln")))
+                      (cons "link stage1_kvm_vmm" (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f vmm-obj (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-lm" "-o" vmm-bin))))))
+    (if (fx= (len err) 0) (vec t vmm-bin gst-elf "") (vec nil "" "" err))))
 
 ;; K11: Multi-reboot /dev/kvm + persistent libtpms NV (CTR-BOOT) power-cut soak in isolated soak subdir.
 (def- run-kvm-k11-soak ((vmm str) (gst str) (td str)) -> bool (!io !fs !fs-ro !exec !try)

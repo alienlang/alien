@@ -1,0 +1,329 @@
+;;; Pure-Alien entry point and execution modes for stage1_kvm_vmm:
+;;; single boot + VMM_AUDIT, --bench N statistics/JSON, and --soak-reboots K11 5-boot NV power-cut soak.
+
+(import stage1_kvm_vmm_cli :as cli)
+(import stage1_kvm_vmm_elf :as elf)
+(import stage1_kvm_vmm_tpm :as tpm)
+
+(extern-c c-unsetenv-tpm "s1_unsetenv_tpm_path" () -> void)
+(extern-c c-chdir "s1_chdir" ((dir c-str)) -> i32)
+(extern-c c-kvm-open "s1_kvm_open" () -> i32)
+(extern-c c-kvm-close "s1_kvm_close" ((fd i32)) -> void)
+(extern-c c-vm-alloc "s1_vm_alloc" ((kvm-fd i32)) -> c-ptr)
+(extern-c c-vm-ram "s1_vm_ram" ((ctx c-ptr)) -> c-ptr)
+(extern-c c-vm-free "s1_vm_free" ((ctx c-ptr)) -> void)
+(extern-c c-vm-run-free "s1_vm_run_and_free"
+  ((ctx c-ptr) (kvm-fd i32) (entry u64) (ser c-ptr) (ser-cap u32) (meta c-ptr) (us c-ptr)) -> i32)
+
+;; Result of a single /dev/kvm + libtpms Stage 1 guest boot.
+(struct RunRes (ok bool) (guest-exec-us f64) (peak-mem i64) (crb-zero bool) (serial str))
+
+;; Accumulated benchmark state across N measured guest boots.
+(struct BenchAcc (all-ok bool) (peak-mem i64) (samples (list f64)))
+
+;; Return true when needle appears anywhere inside hay.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Scan decimal digits starting at i in s; return value only if followed by space, newline, or EOS.
+(def- scan-peak-digits ((s str) (i i64) (n i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i n)
+    (if any acc 0)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (scan-peak-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        ((and any (or (fx= b 32) (fx= b 10))) acc)
+        (t 0)))))
+
+;; Extract integer following "peak_mem=" in guest serial output, or 0 if absent/malformed.
+(def- parse-peak-mem ((serial str)) -> i64
+  (let ((pos (string-find serial "peak_mem=" 0)))
+    (if (fx< pos 0)
+      0
+      (scan-peak-digits serial (fx+ pos 9) (len serial) 0 nil))))
+
+;; Format a non-negative f64 with exactly two fractional digits (matching C printf %.2f).
+(def- fmt-f64-2 ((x f64)) -> str
+  (let* ((v (if (f64< x 0.0) 0.0 x))
+         (cents (f64->int (f64-floor (f64+ (f64* v 100.0) 0.5))))
+         (whole (/ cents 100))
+         (frac (mod cents 100)))
+    (cat (str whole) "." (if (< frac 10) "0" "") (str frac))))
+
+;; Split a list of f64 values into two balanced halves for O(n log n) merge sort.
+(def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+  (if (null xs)
+    (cons a b)
+    (split-f64 (cdr xs) b (cons (car xs) a))))
+
+;; Merge two sorted lists of f64 values into ascending order (tail-recursive).
+(def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((f64< (car a) (car b)) (merge-f64 (cdr a) b (cons (car a) acc)))
+    (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+;; Sort a list of f64 values in ascending order in O(n log n) time.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((sp (split-f64 xs nil nil)))
+      (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+
+;; Execute one fresh /dev/kvm + libtpms Stage 1 guest boot with full tamper/mode/NV configuration.
+(def- run-once-cfg ((kvm-fd i64) (img str) (tamper-ma bool) (tamper-both bool)
+                    (tamper-conflict bool) (tamper-rb bool) (tamper-ho bool) (tamper-dup-sec bool)
+                    (m5-mode i64) (custom-ma str) (custom-mb str) (rel-svn i64) (floor-svn i64)
+                    (disk-mode bool) (clean-shutdown bool)) -> RunRes (!io !ffi)
+  (let ((fail-res (make-RunRes nil 0.0 0 nil "")))
+    (if (not (tpm/tpm-init-instance disk-mode))
+      fail-res
+      (let* ((use-fl (if (fx>= floor-svn 0) floor-svn 3))
+             (prov-ok (if disk-mode
+                        t
+                        (tpm/tpm-provision-ctr-boot 20971521 (if (fx> use-fl 0) use-fl 1)))))
+        (if (not prov-ok)
+          (progn (tpm/tpm-terminate) fail-res)
+          (let ((vm-ctx (c-vm-alloc kvm-fd)))
+            (if (ffi-ptr-null? vm-ctx)
+              (progn (tpm/tpm-terminate) fail-res)
+              (let* ((ram (c-vm-ram vm-ctx))
+                     (entry (elf/load-guest-elf img ram)))
+                (if (fx< entry 0)
+                  (progn (c-vm-free vm-ctx) (tpm/tpm-terminate) fail-res)
+                  (let* ((_bm (elf/populate-boot-media
+                                ram tamper-ma tamper-both tamper-conflict tamper-rb tamper-ho
+                                tamper-dup-sec m5-mode custom-ma custom-mb rel-svn))
+                         (sbuf (ffi-alloc-buf 512))
+                         (meta (ffi-alloc-buf 16))
+                         (usbuf (ffi-alloc-buf 8)))
+                    (if (or (= sbuf 0) (= meta 0) (= usbuf 0))
+                      (progn
+                        (if (not (= sbuf 0)) (ffi-free-buf sbuf 512) nil)
+                        (if (not (= meta 0)) (ffi-free-buf meta 16) nil)
+                        (if (not (= usbuf 0)) (ffi-free-buf usbuf 8) nil)
+                        (c-vm-free vm-ctx)
+                        (tpm/tpm-terminate)
+                        fail-res)
+                      (let* ((_rc (c-vm-run-free vm-ctx kvm-fd entry sbuf 511 meta usbuf))
+                             (ok0 (not (fx= (ffi-read-u32 meta 0) 0)))
+                             (crb-z (not (fx= (ffi-read-u32 meta 4) 0)))
+                             (slen (ffi-read-u32 meta 8))
+                             (us (ffi-read-f64 usbuf 0))
+                             (ser (if (fx> slen 0) (ffi-read-str sbuf slen) ""))
+                             (_f1 (ffi-free-buf sbuf 512))
+                             (_f2 (ffi-free-buf meta 16))
+                             (_f3 (ffi-free-buf usbuf 8))
+                             (ok1 (if clean-shutdown
+                                    (if (tpm/tpm-shutdown-clear) ok0 nil)
+                                    ok0))
+                             (_t (tpm/tpm-terminate)))
+                        (make-RunRes ok1 us (parse-peak-mem ser) crb-z ser)))))))))))))
+
+;; Run one ephemeral-NV boot with the parsed CLI tamper/mode flags.
+(def- run-once ((kvm-fd i64) (img str) (c cli/VmmCli)) -> RunRes (!io !ffi)
+  (run-once-cfg kvm-fd img
+                (cli/VmmCli-tamper-ma c) (cli/VmmCli-tamper-both c)
+                (cli/VmmCli-tamper-conflict c) (cli/VmmCli-tamper-rb c)
+                (cli/VmmCli-tamper-ho c) (cli/VmmCli-tamper-dup-sec c)
+                (cli/VmmCli-m5-mode c) "" "" -1 -1 nil nil))
+
+;; Verify a K11 soak boot succeeded with expected mirror/choice marker, zeroed CRB, and peak_mem budget.
+(def- soak-boot-ok-p ((r RunRes) (must-have str)) -> bool
+  (let ((ser (RunRes-serial r))
+        (pm (RunRes-peak-mem r)))
+    (and (RunRes-ok r)
+         (RunRes-crb-zero r)
+         (contains-p ser "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status=OK ")
+         (not (contains-p ser "status=FAIL"))
+         (contains-p ser must-have)
+         (fx>= pm 131072)
+         (fx<= pm 458752))))
+
+;; Provision persistent disk-backed CTR-BOOT=3 and cleanly shut down libtpms; returns ctr1 or -1.
+(def- soak-provision-nv ((ctr-idx i64)) -> int (!io !ffi)
+  (if (not (tpm/tpm-init-instance t))
+    -1
+    (let ((ok (and (tpm/tpm-nv-counter-define ctr-idx)
+                   (tpm/tpm-nv-counter-inc ctr-idx)
+                   (tpm/tpm-nv-counter-inc ctr-idx)
+                   (tpm/tpm-nv-counter-inc ctr-idx))))
+      (if (not ok)
+        (progn (tpm/tpm-terminate) -1)
+        (let* ((v (tpm/tpm-nv-counter-read ctr-idx))
+               (sd (if (>= v 0) (tpm/tpm-shutdown-clear) nil)))
+          (tpm/tpm-terminate)
+          (if sd v -1))))))
+
+;; Execute the Boot 2 mid-write power-cut fault injection and post-cut cold reload readback; returns ctr2 or -1.
+(def- soak-power-cut-step ((ctr-idx i64)) -> int (!io !ffi)
+  (if (not (tpm/tpm-init-instance t))
+    (progn (print-err "soak: b2 init failed") -1)
+    (progn
+      (tpm/tpm-set-power-cut 1)
+      (tpm/tpm-nv-counter-inc ctr-idx)
+      (tpm/tpm-set-power-cut 0)
+      (tpm/tpm-terminate)
+      (cond
+        ((fx< (tpm/tpm-get-cuts) 1)
+         (progn (print-err "soak: b2 power-cut callback was not triggered by libtpms NV_Increment") -1))
+        ((not (tpm/tpm-init-instance t))
+         (progn (print-err "soak: b2 post-cut reload NV read failed") -1))
+        (t
+         (let ((v (tpm/tpm-nv-counter-read ctr-idx)))
+           (tpm/tpm-terminate)
+           (if (< v 0)
+             (progn (print-err "soak: b2 post-cut reload NV read failed") -1)
+             v)))))))
+
+;; Open persistent disk-backed libtpms, optionally increment ctr-idx, read value, shut down cleanly; -1 on error.
+(def- soak-nv-step ((ctr-idx i64) (do-inc bool) (err-msg str)) -> int (!io !ffi)
+  (if (not (tpm/tpm-init-instance t))
+    (progn (print-err err-msg) -1)
+    (let* ((inc-ok (if do-inc (tpm/tpm-nv-counter-inc ctr-idx) t))
+           (v (if inc-ok (tpm/tpm-nv-counter-read ctr-idx) -1))
+           (sd (if (>= v 0) (tpm/tpm-shutdown-clear) nil)))
+      (tpm/tpm-terminate)
+      (if sd v (progn (print-err err-msg) -1)))))
+
+;; Return the larger of two i64 values.
+(def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; K11: Multi-reboot /dev/kvm + callback-backed persistent libtpms NV (CTR-BOOT) power-cut soak across 5 boots.
+(def- run-soak-reboots ((kvm-fd i64) (img str)) -> i64 (!io !ffi)
+  (let ((ctr-idx 20971521))
+    (c-unsetenv-tpm)
+    (tpm/tpm-set-power-cut 0)
+    (tpm/tpm-reset-cuts)
+    (let ((ctr1 (soak-provision-nv ctr-idx)))
+      (if (< ctr1 0)
+        (progn (print-err "soak: NV provision failed") 1)
+        (let* ((ma (elf/build-aosc 10 20 1))
+               (mb (elf/build-aosc 9 19 1))
+               (b1 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 ma mb 3 0 t t))
+               (ctr2 (soak-power-cut-step ctr-idx)))
+          (if (< ctr2 0)
+            1
+            (let* ((ma-torn (elf/xor-byte-at ma 12 165))
+                   (b2 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 ma-torn mb 3 0 t nil))
+                   (ctr3 (soak-nv-step ctr-idx t "soak: b3 NV inc failed")))
+              (if (< ctr3 0)
+                1
+                (let* ((ma3 (elf/build-aosc 11 21 0))
+                       (mb3 (elf/build-aosc 10 20 1))
+                       (b3 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 ma3 mb3 4 0 t t))
+                       (ctr4 (soak-nv-step ctr-idx nil "soak: b4 NV read failed")))
+                  (if (< ctr4 0)
+                    1
+                    (let* ((b4 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 ma3 mb3 3 0 t t))
+                           (ctr5 (soak-nv-step ctr-idx nil "soak: b5 NV read failed")))
+                      (if (< ctr5 0)
+                        1
+                        (let* ((b5 (run-once-cfg kvm-fd img nil nil nil nil nil nil 2 ma3 mb3 4 0 t t))
+                               (cuts (tpm/tpm-get-cuts))
+                               (max-pm (max2 (max2 (RunRes-peak-mem b1) (RunRes-peak-mem b2))
+                                             (max2 (RunRes-peak-mem b3) (RunRes-peak-mem b5))))
+                               (b4s (RunRes-serial b4))
+                               (ok (and (= ctr1 3) (= ctr2 3) (= ctr3 4) (= ctr4 4) (= ctr5 4)
+                                        (fx>= cuts 1)
+                                        (soak-boot-ok-p b1 "mirror=1 choice=1")
+                                        (soak-boot-ok-p b2 "mirror=2 choice=1")
+                                        (soak-boot-ok-p b3 "mirror=1 choice=0")
+                                        (RunRes-ok b4) (RunRes-crb-zero b4)
+                                        (contains-p b4s "status=DENY_ROLLBACK")
+                                        (not (contains-p b4s "KERNEL_ENTERED=1"))
+                                        (soak-boot-ok-p b5 "m5_k9_ok=1")
+                                        (fx>= max-pm 131072) (fx<= max-pm 458752))))
+                          (print (cat "SOAK_K11 ok=" (if ok "1" "0")
+                                      " reboots=5 ctrs=" (str ctr1) "," (str ctr2) ","
+                                      (str ctr3) "," (str ctr4) "," (str ctr5)
+                                      " cuts=" (str cuts) " max_peak_mem=" (str max-pm)))
+                          (if ok 0 1))))))))))))))
+
+;; Check whether a benchmark boot satisfied all Stage 1 invariants and memory budget.
+(def- bench-run-ok-p ((r RunRes)) -> bool
+  (let ((ser (RunRes-serial r))
+        (pm (RunRes-peak-mem r)))
+    (and (RunRes-ok r)
+         (contains-p ser "KERNEL_ENTERED=1")
+         (contains-p ser "status=OK")
+         (contains-p ser "scrub_ok=1")
+         (contains-p ser "handoff_ok=1")
+         (contains-p ser "crb_retired=1")
+         (RunRes-crb-zero r)
+         (fx>= pm 131072)
+         (fx<= pm 458752))))
+
+;; Run rem measured benchmark boots, accumulating ok flag, peak_mem max, and guest_exec_us samples.
+(def- bench-loop ((kvm-fd i64) (img str) (rem i64) (acc BenchAcc)) -> BenchAcc (!io !ffi)
+  (if (fx<= rem 0)
+    acc
+    (let* ((r (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
+           (ok1 (and (BenchAcc-all-ok acc) (bench-run-ok-p r)))
+           (pm1 (max2 (BenchAcc-peak-mem acc) (RunRes-peak-mem r)))
+           (s1 (cons (RunRes-guest-exec-us r) (BenchAcc-samples acc))))
+      (bench-loop kvm-fd img (fx- rem 1) (make-BenchAcc ok1 pm1 s1)))))
+
+;; Execute 2 warmup boots + N measured /dev/kvm boots and emit exact JSON metrics.
+(def- run-bench ((kvm-fd i64) (img str) (bench-n i64)) -> i64 (!io !ffi)
+  (let* ((n (if (fx> bench-n 200) 200 bench-n))
+         (_w1 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
+         (_w2 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
+         (acc (bench-loop kvm-fd img n (make-BenchAcc t 0 nil)))
+         (sv (f64-vec-from-list (sort-f64 (BenchAcc-samples acc))))
+         (p50 (f64-vec-ref sv (fx/ (fx* (fx- n 1) 50) 100)))
+         (p95 (f64-vec-ref sv (fx/ (fx* (fx- n 1) 95) 100)))
+         (mn (f64-vec-ref sv 0))
+         (all-ok (BenchAcc-all-ok acc)))
+    (print (cat "{\"ok\":" (if all-ok "true" "false")
+                ",\"runs\":" (str n)
+                ",\"timing_scope\":\"guest_exec_only\""
+                ",\"p50_us\":" (fmt-f64-2 p50)
+                ",\"p95_us\":" (fmt-f64-2 p95)
+                ",\"min_us\":" (fmt-f64-2 mn)
+                ",\"peak_working_mem_bytes\":" (str (BenchAcc-peak-mem acc))
+                ",\"budget_bytes\":458752}"))
+    (if all-ok 0 1)))
+
+;; Execute one single boot and emit guest serial output plus the VMM_AUDIT summary line.
+(def- run-single ((kvm-fd i64) (img str) (c cli/VmmCli)) -> i64 (!io !ffi)
+  (let* ((r (run-once kvm-fd img c))
+         (ser (RunRes-serial r))
+         (slen (len ser)))
+    (if (fx> slen 0)
+      (if (fx= (byte ser (fx- slen 1)) 10)
+        (print (sub ser 0 (fx- slen 1)))
+        (print ser))
+      nil)
+    (print (cat "VMM_AUDIT halted=" (if (RunRes-ok r) "1" "0")
+                " crb_zero=" (if (RunRes-crb-zero r) "1" "0")
+                " guest_exec_us=" (fmt-f64-2 (RunRes-guest-exec-us r))
+                " peak_mem=" (str (RunRes-peak-mem r))))
+    (if (RunRes-ok r) 0 1)))
+
+;; Entry point for stage1_kvm_vmm.
+(def main () -> i64 (!io !fs-ro !try !ffi)
+  (let* ((argv (sys-argv))
+         (args (if (pairp argv) (cdr argv) nil))
+         (cfg (cli/parse-vmm-args args)))
+    (if (not (cli/VmmCli-ok cfg))
+      (progn (print-err (cli/VmmCli-err cfg)) 2)
+      (let ((img (elf/read-guest-file (cli/VmmCli-guest-path cfg))))
+        (cond
+          ((null img)
+           (progn (print-err (cat "failed to read guest ELF: " (cli/VmmCli-guest-path cfg))) 1))
+          ((and (cli/VmmCli-has-state-dir cfg) (not (fx= (c-chdir (cli/VmmCli-state-dir cfg)) 0)))
+           1)
+          (t
+           (let ((kvm-fd (c-kvm-open)))
+             (if (fx< kvm-fd 0)
+               77
+               (let ((rc (cond
+                           ((cli/VmmCli-soak cfg) (run-soak-reboots kvm-fd img))
+                           ((fx> (cli/VmmCli-bench-n cfg) 0)
+                            (run-bench kvm-fd img (cli/VmmCli-bench-n cfg)))
+                           (t (run-single kvm-fd img cfg)))))
+                 (c-kvm-close kvm-fd)
+                 rc)))))))))

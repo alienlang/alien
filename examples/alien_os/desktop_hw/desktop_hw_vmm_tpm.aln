@@ -1,0 +1,328 @@
+;;; Pure-Alien TPM 2.0 CRB command processor (Startup, NV_ReadPublic, NV_DefineSpace,
+;;; NV_Increment, NV_Read, NV_Write) and deferred FloorPort floor-file persistence.
+
+(module desktop_hw_vmm_tpm
+  (import desktop_hw_vmm_tpm_nv :as nv)
+  (export tpm-handle-cmd! ks-handle-floor-save! ks-set-wctr!)
+
+  (extern-c c-tpm-data-buf "dhw_tpm_data_buf" ((ctx c-ptr)) -> c-ptr)
+  (extern-c c-tpm-get-flags "dhw_tpm_get_flags" ((ctx c-ptr)) -> u32)
+  (extern-c c-tpm-complete "dhw_tpm_complete_cmd" ((ctx c-ptr) (tpm-sts u32)) -> void)
+  (extern-c c-ks-take-wctr "dhw_ks_take_pending_wctr" ((ctx c-ptr)) -> u32)
+  (extern-c c-ks-set-wctr "dhw_ks_set_wctr" ((ctx c-ptr) (w u32)) -> void)
+  (extern-c c-ks-commit-wctr "dhw_ks_commit_wctr" ((ctx c-ptr) (w u32)) -> void)
+
+  ;; Set initial FloorPort wctr in C KsState before vmm-start.
+  (def ks-set-wctr! ((ctx int) (w i64)) -> bool !ffi
+    (c-ks-set-wctr ctx w)
+    t)
+
+  ;; Persist deferred FloorPort wctr bump to AOSF floor file before committing KsState; logs on fault.
+  (def ks-handle-floor-save! ((ctx int) (st nv/TpmSt)) -> bool (!io !ffi)
+    (let ((w (c-ks-take-wctr ctx)))
+      (if (nv/save-floor-file! st w)
+        (progn (c-ks-commit-wctr ctx w) t)
+        (progn (print-err "desktop_hw_vmm: MMIO fault addr=0xd0004008 write=1") nil))))
+
+  ;; Build a 10-byte TPM 2.0 error response with RC code rc into rsp.
+  (def- tpm-build-err ((rsp int) (rc i64)) -> i64 !ffi
+    (nv/wr-be16 rsp 0 32769)
+    (ffi-write-u32-be rsp 2 10)
+    (ffi-write-u32-be rsp 6 rc)
+    10)
+
+  ;; Build a TPM 2.0 RC_SUCCESS response with optional session trailer and params[0..plen).
+  (def- tpm-build-ok ((rsp int) (has-sess bool) (sess-attrs i64) (params int) (plen i64)) -> i64 !ffi
+    (let ((extra (if has-sess 9 0)))
+      (if (fx> plen (fx- 3958 extra))
+        (tpm-build-err rsp 257)
+        (let* ((p0 (if has-sess (progn (ffi-write-u32-be rsp 10 plen) 14) 10))
+               (p1 (if (fx> plen 0) (progn (ffi-memcpy (ffi-ptr-add rsp p0) params plen) (fx+ p0 plen)) p0))
+               (p2 (if has-sess
+                     (progn
+                       (nv/wr-be16 rsp p1 0)
+                       (ffi-write-u8 rsp (fx+ p1 2) sess-attrs)
+                       (nv/wr-be16 rsp (fx+ p1 3) 0)
+                       (fx+ p1 5))
+                     p1)))
+          (nv/wr-be16 rsp 0 (if has-sess 32770 32769))
+          (ffi-write-u32-be rsp 2 p2)
+          (ffi-write-u32-be rsp 6 0)
+          p2))))
+
+  ;; Execute TPM2_Startup (CC 0x144).
+  (def- exec-startup ((st nv/TpmSt) (rsp int) (has-sess bool) (sess-attrs i64)
+                      (params int) (plen i64)) -> (pair bool i64) !ffi
+    (cond
+      (has-sess (cons nil (tpm-build-err rsp 132)))
+      ((not (fx= plen 2)) (cons nil (tpm-build-err rsp 322)))
+      (t
+       (let ((su (nv/be16 params 0)))
+         (if (and (not (fx= su 0)) (not (fx= su 1)))
+           (cons nil (tpm-build-err rsp 132))
+           (progn (nv/tpm-set-started! st) (cons nil (tpm-build-ok rsp nil sess-attrs 0 0))))))))
+
+  ;; Execute TPM2_NV_ReadPublic (CC 0x169) computing TPMS_NV_PUBLIC Name via builtin sha256.
+  (def- exec-nv-readpublic ((st nv/TpmSt) (work int) (rsp int) (has-sess bool) (sess-attrs i64)
+                            (h0 i64) (plen i64)) -> (pair bool i64) !ffi
+    (if (not (fx= plen 0))
+      (cons nil (tpm-build-err rsp 322))
+      (let ((slot (nv/nv-find-slot work h0)))
+        (if (fx< slot 0)
+          (cons nil (tpm-build-err rsp 395))
+          (let* ((soff (nv/nv-slot-off slot))
+                 (scr (ffi-ptr-add (nv/TpmSt-meta st) 32))
+                 (handle (ffi-read-u32 work (fx+ soff 4)))
+                 (nalg (ffi-read-u16 work (fx+ soff 8)))
+                 (dsz (ffi-read-u16 work (fx+ soff 10)))
+                 (attrs (ffi-read-u32 work (fx+ soff 12))))
+            (nv/wr-be16 scr 0 14)
+            (ffi-write-u32-be scr 2 handle)
+            (nv/wr-be16 scr 6 nalg)
+            (ffi-write-u32-be scr 8 attrs)
+            (nv/wr-be16 scr 12 0)
+            (nv/wr-be16 scr 14 dsz)
+            (let ((dig (sha256 (ffi-read-str (ffi-ptr-add scr 2) 14))))
+              (nv/wr-be16 scr 16 34)
+              (nv/wr-be16 scr 18 11)
+              (ffi-write-bytes (ffi-ptr-add scr 20) 32 dig)
+              (cons nil (tpm-build-ok rsp has-sess sess-attrs scr 52))))))))
+
+  ;; Execute TPM2_NV_DefineSpace (CC 0x12A), mutating work NV image on success.
+  (def- exec-nv-define-space ((work int) (rsp int) (has-sess bool) (sess-attrs i64)
+                              (h0 i64) (params int) (plen i64)) -> (pair bool i64) !ffi
+    (cond
+      ((not (fx= h0 1073741825)) (cons nil (tpm-build-err rsp 139)))
+      ((not has-sess) (cons nil (tpm-build-err rsp 329)))
+      ((fx< plen 4) (cons nil (tpm-build-err rsp 149)))
+      (t
+       (let ((auth-len (nv/be16 params 0))
+             (pub-len (nv/be16 params 2)))
+         (if (or (not (fx= auth-len 0)) (fx< pub-len 14) (fx> pub-len (fx- plen 4))
+                 (not (fx= (fx+ 4 pub-len) plen)))
+           (cons nil (tpm-build-err rsp 149))
+           (let ((nv-h (ffi-read-u32-be params 4))
+                 (nalg (nv/be16 params 8))
+                 (attrs (ffi-read-u32-be params 10))
+                 (pol-len (nv/be16 params 14))
+                 (dsz (nv/be16 params 16)))
+             (cond
+               ((or (not (fx= (fxshr nv-h 24) 1)) (not (fx= nalg 11)))
+                (cons nil (tpm-build-err rsp 132)))
+               ((or (not (fx= pol-len 0)) (not (fx= pub-len 14))
+                    (fx= dsz 0) (fx> dsz 128)
+                    (and (fx= (fxand attrs 240) 16) (not (fx= dsz 8))))
+                (cons nil (tpm-build-err rsp 149)))
+               ((fx>= (nv/nv-find-slot work nv-h) 0)
+                (cons nil (tpm-build-err rsp 332)))
+               (t
+                (let ((slot (nv/nv-find-free-slot work)))
+                  (if (fx< slot 0)
+                    (cons nil (tpm-build-err rsp 2306))
+                    (let ((soff (nv/nv-slot-off slot)))
+                      (ffi-memset (ffi-ptr-add work soff) 0 152)
+                      (ffi-write-i32 work soff 1)
+                      (ffi-write-i32 work (fx+ soff 4) nv-h)
+                      (ffi-write-u16 work (fx+ soff 8) nalg)
+                      (ffi-write-u16 work (fx+ soff 10) dsz)
+                      (ffi-write-i32 work (fx+ soff 12) (fxand attrs 3758094335))
+                      (cons t (tpm-build-ok rsp has-sess sess-attrs 0 0)))))))))))))
+
+  ;; Execute TPM2_NV_Increment (CC 0x134), advancing monotonic counter in work NV image.
+  (def- exec-nv-increment ((work int) (rsp int) (has-sess bool) (sess-attrs i64)
+                           (h0 i64) (h1 i64) (plen i64)) -> (pair bool i64) !ffi
+    (if (not (fx= plen 0))
+      (cons nil (tpm-build-err rsp 322))
+      (let ((slot (nv/nv-find-slot work h1)))
+        (if (fx< slot 0)
+          (cons nil (tpm-build-err rsp 139))
+          (let* ((soff (nv/nv-slot-off slot))
+                 (attrs (ffi-read-u32 work (fx+ soff 12))))
+            (cond
+              ((not (fx= (fxand attrs 240) 16)) (cons nil (tpm-build-err rsp 132)))
+              ((not (fx= (fxand attrs 2048) 0)) (cons nil (tpm-build-err rsp 328)))
+              ((or (not has-sess) (fx= (fxand attrs 2) 0) (not (fx= h0 1073741825)))
+               (cons nil (tpm-build-err rsp 329)))
+              ((fx= (fxand attrs 536870912) 0)
+               (let ((base (ffi-read-u64 work 24)))
+                 (if (= base 18446744073709551615)
+                   (cons nil (tpm-build-err rsp 257))
+                   (let ((nb (+ base 1)))
+                     (ffi-write-u64 work 24 nb)
+                     (ffi-write-u64 work (fx+ soff 16) nb)
+                     (ffi-write-i32 work (fx+ soff 12) (fxor attrs 536870912))
+                     (ffi-write-u64-be work (fx+ soff 24) nb)
+                     (cons t (tpm-build-ok rsp has-sess sess-attrs 0 0))))))
+              (t
+               (let ((cv (ffi-read-u64 work (fx+ soff 16))))
+                 (if (= cv 18446744073709551615)
+                   (cons nil (tpm-build-err rsp 257))
+                   (let ((nc (+ cv 1)))
+                     (ffi-write-u64 work (fx+ soff 16) nc)
+                     (ffi-write-u64-be work (fx+ soff 24) nc)
+                     (cons t (tpm-build-ok rsp has-sess sess-attrs 0 0))))))))))))
+
+  ;; Execute TPM2_NV_Read (CC 0x14E).
+  (def- exec-nv-read ((st nv/TpmSt) (work int) (rsp int) (has-sess bool) (sess-attrs i64)
+                      (h0 i64) (h1 i64) (params int) (plen i64)) -> (pair bool i64) !ffi
+    (if (not (fx= plen 4))
+      (cons nil (tpm-build-err rsp 322))
+      (let ((slot (nv/nv-find-slot work h1)))
+        (if (fx< slot 0)
+          (cons nil (tpm-build-err rsp 139))
+          (let* ((soff (nv/nv-slot-off slot))
+                 (attrs (ffi-read-u32 work (fx+ soff 12))))
+            (cond
+              ((or (not has-sess) (fx= (fxand attrs 131072) 0) (not (fx= h0 1073741825)))
+               (cons nil (tpm-build-err rsp 329)))
+              ((fx= (fxand attrs 536870912) 0) (cons nil (tpm-build-err rsp 330)))
+              (t
+               (let ((sz-r (nv/be16 params 0))
+                     (off (nv/be16 params 2))
+                     (dsz (ffi-read-u16 work (fx+ soff 10))))
+                 (if (fx> (fx+ off sz-r) dsz)
+                   (cons nil (tpm-build-err rsp 326))
+                   (let ((scr (ffi-ptr-add (nv/TpmSt-meta st) 32)))
+                     (nv/wr-be16 scr 0 sz-r)
+                     (cond
+                       ((and (fx= (fxand attrs 240) 16) (fx= sz-r 8) (fx= off 0))
+                        (ffi-write-u64-be scr 2 (ffi-read-u64 work (fx+ soff 16))))
+                       ((fx> sz-r 0)
+                        (ffi-memcpy (ffi-ptr-add scr 2) (ffi-ptr-add work (fx+ (fx+ soff 24) off)) sz-r))
+                       (t nil))
+                     (cons nil (tpm-build-ok rsp has-sess sess-attrs scr (fx+ sz-r 2)))))))))))))
+
+  ;; Execute TPM2_NV_Write (CC 0x137), rejecting counter writes with RC_NV_AUTHORIZATION.
+  (def- exec-nv-write ((work int) (rsp int) (has-sess bool) (sess-attrs i64)
+                       (h0 i64) (h1 i64) (params int) (plen i64)) -> (pair bool i64) !ffi
+    (let ((slot (nv/nv-find-slot work h1)))
+      (if (fx< slot 0)
+        (cons nil (tpm-build-err rsp 139))
+        (let* ((soff (nv/nv-slot-off slot))
+               (attrs (ffi-read-u32 work (fx+ soff 12))))
+          (cond
+            ((not (fx= (fxand attrs 2048) 0)) (cons nil (tpm-build-err rsp 328)))
+            ((fx= (fxand attrs 240) 16) (cons nil (tpm-build-err rsp 329)))
+            ((or (not has-sess) (fx= (fxand attrs 2) 0) (not (fx= h0 1073741825)))
+             (cons nil (tpm-build-err rsp 329)))
+            ((fx< plen 4) (cons nil (tpm-build-err rsp 322)))
+            (t
+             (let ((dlen (nv/be16 params 0)))
+               (if (or (fx> dlen (fx- plen 4)) (not (fx= (fx+ 4 dlen) plen)))
+                 (cons nil (tpm-build-err rsp 149))
+                 (let ((off (nv/be16 params (fx+ 2 dlen)))
+                       (dsz (ffi-read-u16 work (fx+ soff 10))))
+                   (if (fx> (fx+ off dlen) dsz)
+                     (cons nil (tpm-build-err rsp 326))
+                     (progn
+                       (if (fx> dlen 0)
+                         (ffi-memcpy (ffi-ptr-add work (fx+ (fx+ soff 24) off))
+                                     (ffi-ptr-add params 2) dlen)
+                         nil)
+                       (ffi-write-i32 work (fx+ soff 12) (fxor attrs 536870912))
+                       (cons t (tpm-build-ok rsp has-sess sess-attrs 0 0)))))))))))))
+
+  ;; Commit mutated work NV image atomically to NV and anchor files; returns final response length.
+  (def- commit-nv-mutation! ((st nv/TpmSt) (work int) (rsp int) (rlen i64)) -> i64 !ffi
+    (let ((nv-gen (ffi-read-u64 work 16)))
+      (if (= nv-gen 18446744073709551615)
+        (tpm-build-err rsp 257)
+        (progn
+          (ffi-write-u64 work 16 (+ nv-gen 1))
+          (if (not (nv/save-tpm-nv-file! (nv/TpmSt-nv-path st) work))
+            (tpm-build-err rsp 257)
+            (progn
+              (ffi-memcpy (nv/TpmSt-nv st) work 1256)
+              (if (not (nv/save-tpm-anchor-file! st))
+                (tpm-build-err rsp 257)
+                rlen)))))))
+
+  ;; Dispatch validated TPM 2.0 command body and commit any NV state mutations.
+  (def- dispatch-tpm-cc ((st nv/TpmSt) (rsp int) (cc i64) (has-sess bool) (sess-attrs i64)
+                         (h0 i64) (h1 i64) (params int) (plen i64)) -> i64 !ffi
+    (if (and (not (fx= cc 324)) (not (nv/tpm-started? st)))
+      (tpm-build-err rsp 256)
+      (let* ((work (nv/TpmSt-work st))
+             (_cp (ffi-memcpy work (nv/TpmSt-nv st) 1256))
+             (res (cond
+                    ((fx= cc 324) (exec-startup st rsp has-sess sess-attrs params plen))
+                    ((fx= cc 361) (exec-nv-readpublic st work rsp has-sess sess-attrs h0 plen))
+                    ((fx= cc 298) (exec-nv-define-space work rsp has-sess sess-attrs h0 params plen))
+                    ((fx= cc 308) (exec-nv-increment work rsp has-sess sess-attrs h0 h1 plen))
+                    ((fx= cc 334) (exec-nv-read st work rsp has-sess sess-attrs h0 h1 params plen))
+                    ((fx= cc 311) (exec-nv-write work rsp has-sess sess-attrs h0 h1 params plen))
+                    (t (cons nil (tpm-build-err rsp 323))))))
+        (if (car res)
+          (commit-nv-mutation! st work rsp (cdr res))
+          (cdr res)))))
+
+  ;; Parse TPM 2.0 command header, handles, and optional PWAP auth area, then execute command.
+  (def- tpm-exec-cmd! ((st nv/TpmSt) (cmd int) (cmd-len i64) (rsp int)) -> i64 !ffi
+    (if (or (fx< cmd-len 10) (fx> cmd-len 3968))
+      (tpm-build-err rsp 322)
+      (let ((tag (nv/be16 cmd 0))
+            (wire-sz (ffi-read-u32-be cmd 2))
+            (cc (ffi-read-u32-be cmd 6)))
+        (cond
+          ((not (fx= wire-sz cmd-len)) (tpm-build-err rsp 322))
+          ((and (not (fx= tag 32769)) (not (fx= tag 32770))) (tpm-build-err rsp 132))
+          (t
+           (let ((nh (cond ((fx= cc 324) 0) ((or (fx= cc 298) (fx= cc 361)) 1)
+                           ((or (fx= cc 308) (fx= cc 334) (fx= cc 311)) 2) (t -1))))
+             (cond
+               ((fx< nh 0) (tpm-build-err rsp 323))
+               ((fx> (fx+ 10 (fx* nh 4)) cmd-len) (tpm-build-err rsp 322))
+               (t
+                (let* ((h0 (if (fx>= nh 1) (ffi-read-u32-be cmd 10) 0))
+                       (h1 (if (fx>= nh 2) (ffi-read-u32-be cmd 14) 0))
+                       (pos (fx+ 10 (fx* nh 4)))
+                       (has-sess (fx= tag 32770)))
+                  (cond
+                    ((not has-sess)
+                     (dispatch-tpm-cc st rsp cc nil 0 h0 h1
+                                      (ffi-ptr-add cmd pos) (fx- cmd-len pos)))
+                    ((fx> (fx+ pos 4) cmd-len) (tpm-build-err rsp 322))
+                    (t
+                     (let ((auth-sz (ffi-read-u32-be cmd pos))
+                           (apos (fx+ pos 4)))
+                       (if (or (fx< auth-sz 9) (fx> auth-sz (fx- cmd-len apos)))
+                         (tpm-build-err rsp 322)
+                         (let ((auth-h (ffi-read-u32-be cmd apos))
+                               (nlen (nv/be16 cmd (fx+ apos 4)))
+                               (aend (fx+ apos auth-sz)))
+                           (if (or (fx> nlen 32) (fx> (fx+ nlen 3) (fx- aend (fx+ apos 6))))
+                             (tpm-build-err rsp 149)
+                             (let* ((spos (fx+ (fx+ apos 6) nlen))
+                                    (sattrs (ffi-read-u8 cmd spos))
+                                    (hlen (nv/be16 cmd (fx+ spos 1)))
+                                    (aend-chk (fx+ spos 3)))
+                               (if (or (not (fx= auth-h 1073741833))
+                                       (not (fx= hlen 0))
+                                       (not (fx= aend-chk aend)))
+                                 (tpm-build-err rsp 2446)
+                                 (dispatch-tpm-cc st rsp cc t sattrs h0 h1
+                                                  (ffi-ptr-add cmd aend)
+                                                  (fx- cmd-len aend)))))))))))))))))))
+
+  ;; Process one pending CRB_CTRL_START_0 command in-place, scrub DATA_BUF, and complete CRB state.
+  (def tpm-handle-cmd! ((ctx int) (st nv/TpmSt)) -> bool !ffi
+    (let* ((flags (c-tpm-get-flags ctx))
+           (buf (c-tpm-data-buf ctx))
+           (rsp (nv/TpmSt-rsp st))
+           (loc-ok (not (fx= (fxand flags 1) 0)))
+           (rdy-ok (not (fx= (fxand flags 2) 0))))
+      (ffi-memset rsp 0 3968)
+      (let* ((sts-and-len
+               (if (or (not loc-ok) (not rdy-ok))
+                 (cons 1 (tpm-build-err rsp 2311))
+                 (let ((wlen (ffi-read-u32-be buf 2)))
+                   (if (or (fx< wlen 10) (fx> wlen 3968))
+                     (cons 1 (tpm-build-err rsp 322))
+                     (cons 0 (tpm-exec-cmd! st buf wlen rsp))))))
+             (tpm-sts (car sts-and-len))
+             (rlen0 (cdr sts-and-len))
+             (rlen (if (fx> rlen0 3968) (tpm-build-err rsp 257) rlen0)))
+        (ffi-memset buf 0 3968)
+        (ffi-memcpy buf rsp rlen)
+        (c-tpm-complete ctx tpm-sts)
+        t))))
