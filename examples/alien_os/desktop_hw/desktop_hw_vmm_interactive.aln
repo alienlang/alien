@@ -4,6 +4,7 @@
 
 (module desktop_hw_vmm_interactive
   (import desktop_hw_vmm_cli :as cli)
+  (import desktop_hw_vmm_mmio :as mmio)
   (export Ist ist-new ist-free ist-load-script interactive-poll! check-watchdog quit-requested?)
 
   (extern-c c-send-reply "dhw_send_reply" ((is c-ptr) (msg c-str)) -> i32)
@@ -13,10 +14,10 @@
     ((is c-ptr) (ty u32) (code u32) (val u32) (ms u32) (seq-out c-ptr)) -> i32)
   (extern-c c-is-get "dhw_is_get" ((is c-ptr) (field i32)) -> u64)
   (extern-c c-is-set "dhw_is_set" ((is c-ptr) (field i32) (val u64)) -> void)
-  (extern-c c-gpu-get "dhw_gpu_get" ((gpu c-ptr) (field i32)) -> u64)
   (extern-c c-trigger-sak "interactive_trigger_sak" ((is c-ptr)) -> void)
   (extern-c c-check-wd "interactive_check_watchdog" ((is c-ptr)) -> i32)
-  (extern-c c-snap-submit "dhw_snap_submit" ((is c-ptr) (gpu c-ptr) (name c-str)) -> i32)
+  (extern-c c-snap-submit "dhw_snap_submit"
+    ((is c-ptr) (have i32) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
   (extern-c c-snap-poll "dhw_snap_poll_done"
     ((is c-ptr) (out-gen c-ptr) (out-name c-ptr) (cap u64)) -> i32)
   (extern-c c-snap-stall "dhw_snap_set_stall" ((is c-ptr) (kind i32) (ms i32)) -> i32)
@@ -240,7 +241,7 @@
                     (send-reply! is st (cat "(ok ev " (str seq) ")\n")))))))))))
 
   ;; Handle SNAP, ARM_SAK, STALL_SNAP, STATUS, and WAIT_* commands.
-  (def- cmd-ctrl ((is int) (gpu int) (st Ist) (line str)) -> bool !ffi
+  (def- cmd-ctrl ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
     (cond
       ((equal line "SAK")
        (c-trigger-sak is)
@@ -252,7 +253,7 @@
          (if (or (not (TokI64-ok rt)) (not (fx= (TokI64-next rt) (len line))))
            (send-reply! is st "(err bad_wait)\n")
            (progn (reg-set st 0 1) (reg-set st 8 (TokI64-val rt))
-                  (reg-set st 16 (as-fx (c-gpu-get gpu 0))) t))))
+                  (reg-set st 16 (mmio/mmio-gpu-get m 0)) t))))
       ((starts-with? line "WAIT_LOCK ")
        (let ((rt (tok-u32 line 10)))
          (if (or (not (TokI64-ok rt)) (not (fx= (TokI64-next rt) (len line))))
@@ -274,9 +275,9 @@
        (send-reply! is st
          (cat "(ok status sak_gen=" (str (c-is-get is 3))
               " locked_gen=" (str (c-is-get is 4))
-              " flushes=" (str (c-gpu-get gpu 0))
-              " dropped_flushes=" (str (c-gpu-get gpu 1))
-              " last_ev_seq=" (str (c-gpu-get gpu 2))
+              " flushes=" (str (mmio/mmio-gpu-get m 0))
+              " dropped_flushes=" (str (mmio/mmio-gpu-get m 1))
+              " last_ev_seq=" (str (mmio/mmio-gpu-get m 2))
               " route_ok=" (str (c-is-get is 5))
               " route_drop=" (str (c-is-get is 6))
               " fifo=" (str (c-is-get is 0))
@@ -286,7 +287,9 @@
        (let ((nm (sub line 5 (len line))))
          (if (not (valid-snap-name? nm))
            (send-reply! is st "(err bad_snap_name)\n")
-           (let ((rc (c-snap-submit is gpu nm)))
+           (let ((rc (c-snap-submit is (mmio/mmio-gpu-have-scanout m)
+                                    (mmio/mmio-gpu-sak-gen m)
+                                    (mmio/mmio-gpu-scanout-rgb m) nm)))
              (cond
                ((fx= rc -1) (send-reply! is st "(err no_snap_dir)\n"))
                ((fx= rc -2) (send-reply! is st "(err snap_pending_lock)\n"))
@@ -297,7 +300,7 @@
               (code (cond ((equal hk "after_claim") 1) ((equal hk "after_fields") 2)
                           ((equal hk "before_flush") 3) ((equal hk "before_route_commit") 4) (t 0))))
          (if (fx= code 0) (send-reply! is st "(err bad_hook)\n")
-           (progn (c-is-set is 1 code) (send-reply! is st "(ok armed)\n")))))
+           (progn (c-is-set is 15 code) (send-reply! is st "(ok armed)\n")))))
       ((starts-with? line "STALL_SNAP ")
        (let* ((rk (tok-word line 11))
               (rm (if (TokStr-ok rk) (tok-u32 line (TokStr-next rk)) (make-TokI64 nil 0 0))))
@@ -312,11 +315,11 @@
               (if (fx= kd 0) (send-reply! is st "(err bad_stall)\n")
                 (progn (c-snap-stall is kd (TokI64-val rm)) (send-reply! is st "(ok stalled)\n"))))))))
       ((equal line "QUIT")
-       (reg-set st 0 0) (c-is-set is 2 1) (send-reply! is st "(ok quit)\n"))
+       (reg-set st 0 0) (c-is-set is 10 1) (send-reply! is st "(ok quit)\n"))
       (t (send-reply! is st "(err unknown_cmd)\n"))))
 
   ;; Dispatch one normalized interactive protocol command line.
-  (def- handle-command-line ((is int) (gpu int) (st Ist) (line str)) -> bool !ffi
+  (def- handle-command-line ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
     (cond
       ((starts-with? line "PTR ") (cmd-ptr is st line))
       ((starts-with? line "MOVE ")
@@ -343,9 +346,9 @@
              (if (fx< s1 0) (send-reply! is st "(err fifo_full)\n")
                (send-reply! is st (cat "(ok ev " (str s1) ")\n")))))))
       ((equal line "TIMER_REDRAW")
-       (c-is-set is 0 1) (send-reply! is st "(ok timer_redraw)\n"))
+       (c-is-set is 16 1) (send-reply! is st "(ok timer_redraw)\n"))
       ((starts-with? line "PASS ") (cmd-pass is st line))
-      (t (cmd-ctrl is gpu st line))))
+      (t (cmd-ctrl is m st line))))
 
   ;; Poll off-loop SNAP completion and emit reply (unlinking any SAK-raced output).
   (def- check-snap-completion ((is int) (st Ist)) -> bool !ffi
@@ -369,22 +372,22 @@
           (send-reply! is st reply)))))
 
   ;; Check and discharge satisfied pending client WAIT_* barriers.
-  (def- check-pending-wait ((is int) (gpu int) (st Ist)) -> bool !ffi
+  (def- check-pending-wait ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
     (let ((wk (reg-get st 0)) (wt (reg-get st 8)))
       (cond
         ((fx= wk 1)
-         (let ((fl (as-fx (c-gpu-get gpu 0)))
-               (seq (as-fx (c-gpu-get gpu 2))))
+         (let ((fl (mmio/mmio-gpu-get m 0))
+               (seq (mmio/mmio-gpu-get m 2)))
            (if (if (fx= wt 0) (fx> fl (reg-get st 16)) (fx>= seq wt))
              (progn (reg-set st 0 0)
                     (send-reply! is st
-                      (cat "(ok flush " (str fl) " " (str seq) " " (str (c-gpu-get gpu 3)) ")\n")))
+                      (cat "(ok flush " (str fl) " " (str seq) " " (str (mmio/mmio-gpu-get m 3)) ")\n")))
              t)))
         ((fx= wk 2)
          (let ((lg (as-fx (c-is-get is 4))))
            (if (fx>= lg wt)
              (progn (reg-set st 0 0)
-                    (send-reply! is st (cat "(ok locked " (str lg) " " (str (c-gpu-get gpu 3)) ")\n")))
+                    (send-reply! is st (cat "(ok locked " (str lg) " " (str (mmio/mmio-gpu-get m 3)) ")\n")))
              t)))
         ((fx= wk 3)
          (let ((ro (as-fx (c-is-get is 5))))
@@ -399,9 +402,9 @@
         (t t))))
 
   ;; Fast-track priority SAK/QUIT immediately or append line (<= 511B) to 64-slot 514B-stride ring.
-  (def- enqueue-or-dispatch ((is int) (gpu int) (st Ist) (line str)) -> bool !ffi
+  (def- enqueue-or-dispatch ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
     (if (or (equal line "SAK") (equal line "QUIT"))
-      (progn (handle-command-line is gpu st line) (check-pending-wait is gpu st))
+      (progn (handle-command-line is m st line) (check-pending-wait is m st))
       (let ((plen (reg-get st 72)) (llen (len line)))
         (cond
           ((fx> llen 511) (send-reply! is st "(err line_too_long)\n"))
@@ -420,7 +423,7 @@
       (reg-set st 24 rem)))
 
   ;; Extract and dispatch complete framed lines from rx-buf with NUL and >511 rejection.
-  (def- drain-rx-lines ((is int) (gpu int) (st Ist)) -> bool !ffi
+  (def- drain-rx-lines ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
     (let ((rx-len (reg-get st 24)) (rx (Ist-rx st)))
       (if (or (= (c-is-get is 9) 0) (fx<= rx-len 0)) t
         (let ((nl (scan-byte-raw rx 0 rx-len 10)))
@@ -435,24 +438,24 @@
               (cond
                 (disc
                  (reg-set st 32 0) (shift-rx rx rx-len (fx+ nl 1) st)
-                 (drain-rx-lines is gpu st))
+                 (drain-rx-lines is m st))
                 ((fx< (scan-byte-raw rx 0 nl 0) nl)
                  (shift-rx rx rx-len (fx+ nl 1) st)
                  (send-reply! is st "(err bad_cmd)\n")
-                 (drain-rx-lines is gpu st))
+                 (drain-rx-lines is m st))
                 ((fx>= nl 512)
                  (shift-rx rx rx-len (fx+ nl 1) st)
                  (send-reply! is st "(err line_too_long)\n")
-                 (drain-rx-lines is gpu st))
+                 (drain-rx-lines is m st))
                 (t
                  (let* ((clen (trim-end-raw rx 0 nl))
                         (line (if (fx> clen 0) (ffi-read-str rx clen) "")))
                    (shift-rx rx rx-len (fx+ nl 1) st)
-                   (if (fx> clen 0) (enqueue-or-dispatch is gpu st line) nil)
-                   (if (not (quit-requested? is)) (drain-rx-lines is gpu st) t))))))))))
+                   (if (fx> clen 0) (enqueue-or-dispatch is m st line) nil)
+                   (if (not (quit-requested? is)) (drain-rx-lines is m st) t))))))))))
 
   ;; Drain queued non-priority client lines whenever not waiting or quitting.
-  (def- drain-pending-q ((is int) (gpu int) (st Ist)) -> bool !ffi
+  (def- drain-pending-q ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
     (let ((plen (reg-get st 72)))
       (if (or (= (c-is-get is 9) 0) (not (fx= (reg-get st 0) 0))
               (quit-requested? is) (fx<= plen 0))
@@ -463,12 +466,12 @@
                (line (if (fx> llen 0) (ffi-read-str (ffi-ptr-add slot 2) llen) "")))
           (reg-set st 64 (mod (fx+ hd 1) 64))
           (reg-set st 72 (fx- plen 1))
-          (handle-command-line is gpu st line)
-          (check-pending-wait is gpu st)
-          (drain-pending-q is gpu st)))))
+          (handle-command-line is m st line)
+          (check-pending-wait is m st)
+          (drain-pending-q is m st)))))
 
   ;; Stream preloaded --input-script lines in O(n) total time whenever not waiting or quitting.
-  (def- drain-script ((is int) (gpu int) (st Ist)) -> bool !ffi
+  (def- drain-script ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
     (let* ((sbuf (Ist-sbuf st))
            (slen (Ist-slen st))
            (sbox (Ist-sbox st))
@@ -483,15 +486,15 @@
           (ffi-write-i64 sbox 0 next-pos)
           (if (and (fx> llen 0) (not (fx= (ffi-read-u8 sbuf pos) 35)))
             (let ((ln (ffi-read-str (ffi-ptr-add sbuf pos) llen)))
-              (handle-command-line is gpu st ln)
-              (check-pending-wait is gpu st))
+              (handle-command-line is m st ln)
+              (check-pending-wait is m st))
             nil)
-          (drain-script is gpu st)))))
+          (drain-script is m st)))))
 
   ;; Execute one nonblocking interactive poll cycle (SNAP completion, waits, socket I/O, script).
-  (def interactive-poll! ((is int) (gpu int) (st Ist)) -> bool !ffi
+  (def interactive-poll! ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
     (check-snap-completion is st)
-    (check-pending-wait is gpu st)
+    (check-pending-wait is m st)
     (if (fx= (c-sock-accept is) 1) (reset-client-state st nil) nil)
     (if (not (= (c-is-get is 9) 0))
       (let* ((rx-len (reg-get st 24))
@@ -501,7 +504,7 @@
           (reset-client-state st t)
           (progn
             (if (> r 0) (reg-set st 24 (fx+ rx-len (as-fx r))) nil)
-            (drain-rx-lines is gpu st)
-            (drain-pending-q is gpu st))))
+            (drain-rx-lines is m st)
+            (drain-pending-q is m st))))
       nil)
-    (drain-script is gpu st)))
+    (drain-script is m st)))

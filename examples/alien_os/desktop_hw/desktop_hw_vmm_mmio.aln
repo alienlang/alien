@@ -1,0 +1,413 @@
+;;; Pure-Alien VirtIO-GPU, VirtIO-Input, Keystore FloorPort, TPM 2.0 CRB MMIO
+;;; handlers and P6 PPM scanout writer (replacing desktop_hw_vmm_virtio.c and C TPM CRB).
+
+(module desktop_hw_vmm_mmio
+  (import desktop_hw_vmm_blk :as blk)
+  (import desktop_hw_vmm_tpm_nv :as tnv)
+  (import desktop_hw_vmm_tpm :as tpm)
+  (export MmioSt mmio-new mmio-free mmio-add-event! mmio-set-wctr! mmio-set-quiet!
+          mmio-gpu-get mmio-gpu-have-scanout mmio-gpu-sak-gen mmio-gpu-scanout-rgb
+          mmio-dispatch! mmio-save-ppms!)
+
+  (extern-c c-now-ns "now_ns" () -> u64)
+  (extern-c c-is-get "dhw_is_get" ((is c-ptr) (field i32)) -> u64)
+  (extern-c c-is-set "dhw_is_set" ((is c-ptr) (field i32) (val u64)) -> void)
+  (extern-c c-is-claim "dhw_is_claim_ev" ((is c-ptr)) -> i64)
+  (extern-c c-trigger-sak "interactive_trigger_sak" ((is c-ptr)) -> void)
+  (extern-c c-check-wd "interactive_check_watchdog" ((is c-ptr)) -> i32)
+  (extern-c c-write-ppm "dhw_write_ppm_p6"
+    ((path c-str) (hdr c-str) (hlen u64) (rgb c-ptr) (rlen u64)) -> i32)
+
+  ;; Pure-Alien MMIO device bank state.
+  ;; regs layout (224B, 28 i64 slots):
+  ;;   0=fb_gpa 8=flushes 16=dropped_flushes 24=last_tag 32=last_ev_seq 40=staged_ev_seq
+  ;;   48=flush_sak_gen 56=lock_gen 64=scanout_sak_gen 72=last_strip_fnv 80=last_full_fnv
+  ;;   88=have_scanout 96=have_lock 104=have_unlock 112=quiet_stdout 120=vmm_clock_ms
+  ;;   128=ev_idx 136=ev_count 144=ks_cur_wctr 152=ks_last_status 160=ks_lock_ack_gen
+  ;;   168=ks_rollback_cnt 176=tpm_loc 184=tpm_ready 192=tpm_sts 200=tpm_idle 208=tpm_start
+  (struct MmioSt (regs int) (scanout-rgb int) (lock-rgb int) (unlock-rgb int)
+          (tpm-buf int) (ev-buf int))
+
+  ;; Narrow a fixnum-safe int to i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+  ;; Read 64-bit register slot in MmioSt.regs.
+  (def- mget ((m MmioSt) (off i64)) -> i64 !ffi (as-fx (ffi-read-i64 (MmioSt-regs m) off)))
+  ;; Write 64-bit register slot in MmioSt.regs.
+  (def- mset ((m MmioSt) (off i64) (v i64)) -> bool !ffi (ffi-write-i64 (MmioSt-regs m) off v) t)
+
+  ;; Allocate Pure-Alien MMIO device buffers and initialize default register state.
+  (def mmio-new ((want-lock bool) (want-unlock bool)) -> MmioSt !ffi
+    (let ((regs (ffi-alloc-buf 224))
+          (srgb (ffi-alloc-buf 3072000))
+          (lrgb (if want-lock (ffi-alloc-buf 3072000) 0))
+          (urgb (if want-unlock (ffi-alloc-buf 3072000) 0))
+          (tbuf (ffi-alloc-buf 3968))
+          (ebuf (ffi-alloc-buf 4096)))
+      (ffi-write-i64 regs 48 4294967295)
+      (ffi-write-i64 regs 56 4294967295)
+      (ffi-write-i64 regs 144 1)
+      (ffi-write-i64 regs 200 1)
+      (make-MmioSt regs srgb lrgb urgb tbuf ebuf)))
+
+  ;; Release all raw memory buffers owned by MmioSt.
+  (def mmio-free ((m MmioSt)) -> bool !ffi
+    (ffi-free-buf (MmioSt-regs m) 224)
+    (ffi-free-buf (MmioSt-scanout-rgb m) 3072000)
+    (if (not (= (MmioSt-lock-rgb m) 0)) (ffi-free-buf (MmioSt-lock-rgb m) 3072000) nil)
+    (if (not (= (MmioSt-unlock-rgb m) 0)) (ffi-free-buf (MmioSt-unlock-rgb m) 3072000) nil)
+    (ffi-free-buf (MmioSt-tpm-buf m) 3968)
+    (ffi-free-buf (MmioSt-ev-buf m) 4096)
+    t)
+
+  ;; Append one scripted non-interactive VirtIO-Input event (monotonic time_ms, cap 256).
+  (def mmio-add-event! ((m MmioSt) (ty i64) (code i64) (val i64) (ms i64)) -> bool !ffi
+    (let ((cnt (mget m 136))
+          (ebuf (MmioSt-ev-buf m)))
+      (cond
+        ((fx>= cnt 256) nil)
+        ((and (fx> cnt 0) (fx< ms (ffi-read-u32 ebuf (fx+ (fx* (fx- cnt 1) 16) 12)))) nil)
+        (t
+         (let ((off (fx* cnt 16)))
+           (ffi-write-i32 ebuf off ty)
+           (ffi-write-i32 ebuf (fx+ off 4) code)
+           (ffi-write-i32 ebuf (fx+ off 8) val)
+           (ffi-write-i32 ebuf (fx+ off 12) ms)
+           (mset m 136 (fx+ cnt 1)))))))
+
+  ;; Set initial FloorPort wctr loaded from floor file before vCPU start.
+  (def mmio-set-wctr! ((m MmioSt) (w i64)) -> bool !ffi (mset m 144 w))
+  ;; Enable or disable stdout VMM_SCANOUT_DIGEST printing (quiet in interactive mode).
+  (def mmio-set-quiet! ((m MmioSt) (q bool)) -> bool !ffi (mset m 112 (if q 1 0)))
+
+  ;; Read GPU counter for interactive FSM (0=flushes, 1=dropped, 2=last_ev_seq, 3=last_strip_fnv).
+  (def mmio-gpu-get ((m MmioSt) (field i64)) -> i64 !ffi
+    (cond
+      ((fx= field 0) (mget m 8))
+      ((fx= field 1) (mget m 16))
+      ((fx= field 2) (mget m 32))
+      ((fx= field 3) (mget m 72))
+      (t 0)))
+
+  ;; Return 1 when at least one scanout has been captured, else 0.
+  (def mmio-gpu-have-scanout ((m MmioSt)) -> i64 !ffi (mget m 88))
+  ;; Return the SAK generation of the latest captured scanout.
+  (def mmio-gpu-sak-gen ((m MmioSt)) -> i64 !ffi (mget m 64))
+  ;; Return raw pointer to the 3,072,000-byte RGB scanout buffer for SNAP submission.
+  (def mmio-gpu-scanout-rgb ((m MmioSt)) -> int (MmioSt-scanout-rgb m))
+
+  ;; Advance 52-bit FNV-1a hash by one byte; fx* wraps modulo 2^61 so the low 52 bits stay exact (16777619 = 2^24 + 403).
+  (def- fnv52-byte ((h i64) (b i64)) -> i64
+    (let* ((x (fxxor h b))
+           (hi (fxshl (fxand x 268435455) 24))
+           (lo (fxand (fx* x 403) 4503599627370495)))
+      (fxand (fx+ hi lo) 4503599627370495)))
+
+  ;; Single-pass 1280x800 RGBA8 -> RGB conversion and strip (first 51,200 px) + full FNV-52 digest.
+  (def- capture-and-fnv-loop ((rgba int) (rgb int) (i i64) (h i64) (strip-h i64))
+    -> (pair i64 i64) !ffi
+    (if (fx>= i 1024000)
+      (cons strip-h h)
+      (let* ((w (ffi-read-u32 rgba (fx* i 4)))
+             (r (fxand w 255))
+             (g (fxand (fxshr w 8) 255))
+             (b (fxand (fxshr w 16) 255))
+             (a (fxand (fxshr w 24) 255))
+             (ro (fx* i 3))
+             (h1 (fnv52-byte (fnv52-byte (fnv52-byte (fnv52-byte h r) g) b) a))
+             (sh (if (fx= i 51199) h1 strip-h)))
+        (ffi-write-u8 rgb ro r)
+        (ffi-write-u8 rgb (fx+ ro 1) g)
+        (ffi-write-u8 rgb (fx+ ro 2) b)
+        (capture-and-fnv-loop rgba rgb (fx+ i 1) h1 sh))))
+
+  ;; Commit an accepted GPU scanout flush: capture RGB, compute FNV-52 digests, update state & buffers.
+  (def- commit-gpu-flush! ((m MmioSt) (is int) (is-en bool) (ram int) (tag i64)
+                          (lgen i64) (sseq i64)) -> i64 (!io !ffi)
+    (let* ((rgba (ffi-ptr-add ram (mget m 0)))
+           (srgb (MmioSt-scanout-rgb m))
+           (digs (capture-and-fnv-loop rgba srgb 0 2166136261 0))
+           (sfnv (car digs))
+           (ffnv (cdr digs))
+           (fl (fxand (fx+ (mget m 8) 1) 4294967295)))
+      (mset m 72 sfnv)
+      (mset m 80 ffnv)
+      (mset m 88 1)
+      (mset m 24 tag)
+      ;; Never attach ordinary staged_ev_seq to a DHW_TAG_LOCKED_C (4) lock frame (Sol M5).
+      (if (and (not (fx= tag 4)) (not (fx= sseq 0))) (mset m 32 sseq) nil)
+      (mset m 8 fl)
+      (if is-en
+        (let ((cur-gen (as-fx (c-is-get is 3))))
+          (mset m 64 cur-gen)
+          (if (and (fx= tag 4) (fx= lgen cur-gen))
+            (progn (c-is-set is 4 cur-gen) (c-is-set is 13 0))
+            nil))
+        nil)
+      (if (fx= (mget m 112) 0)
+        (print (cat "VMM_SCANOUT_DIGEST flush=" (str fl) " tag=" (str tag)
+                    " vmm_sdig=" (str sfnv) " vmm_fdig=" (str ffnv)))
+        nil)
+      (if (fx< (mget m 120) 10) (mset m 120 10) nil)
+      (cond
+        ((and (fx= tag 4) (not (= (MmioSt-lock-rgb m) 0)))
+         (ffi-memcpy (MmioSt-lock-rgb m) srgb 3072000)
+         (mset m 96 1))
+        ((and (fx= tag 5) (not (= (MmioSt-unlock-rgb m) 0)))
+         (ffi-memcpy (MmioSt-unlock-rgb m) srgb 3072000)
+         (mset m 104 1))
+        (t nil))
+      0))
+
+  ;; Handle a DHW_GPU_REG_FLUSH_TAG write with interactive SAK generation and watchdog guards.
+  (def- handle-gpu-flush! ((m MmioSt) (is int) (is-en bool) (ram int) (tag i64)) -> i64 (!io !ffi)
+    (let ((fgen (mget m 48))
+          (lgen (mget m 56))
+          (sseq (mget m 40))
+          (fgpa (mget m 0)))
+      ;; Consume one-shot flush/lock gen and staged_ev_seq on every flush attempt (accepted or dropped).
+      (mset m 48 4294967295)
+      (mset m 56 4294967295)
+      (mset m 40 0)
+      (cond
+        ((or (fx= fgpa 0) (fx> (fx+ fgpa 4096000) 33554432)) -1)
+        (is-en
+         (let ((cur-gen (as-fx (c-is-get is 3)))
+               (lp (not (= (c-is-get is 13) 0))))
+           (cond
+             ((not (fx= tag 4))
+              ;; Unconditionally reject all ordinary non-lock flushes while lock_pending != 0 (Sol H1).
+              (if (or lp (not (fx= fgen cur-gen)))
+                (progn (mset m 16 (fxand (fx+ (mget m 16) 1) 4294967295)) 0)
+                (commit-gpu-flush! m is t ram tag lgen sseq)))
+             ((not (fx= lgen cur-gen)) (mset m 16 (fxand (fx+ (mget m 16) 1) 4294967295)) 0)
+             ;; Fail closed if lock watchdog already expired before committing lock capture (Sol M4).
+             ((and lp (>= (c-now-ns) (c-is-get is 14))) (c-check-wd is) -1)
+             (t (commit-gpu-flush! m is t ram tag lgen sseq)))))
+        (t (commit-gpu-flush! m is nil ram tag lgen sseq)))))
+
+  ;; Service a 4-byte VirtIO-GPU MMIO read or write at offset off.
+  (def- handle-gpu-mmio! ((m MmioSt) (is int) (is-en bool) (ram int) (off i64)
+                          (is-write bool) (val i64) (t0-ns int)) -> (pair i64 i64) (!io !ffi)
+    (cond
+      (is-write
+       (cond
+         ((fx= off 24)
+          (if (fx> (fx+ val 4096000) 33554432) (cons -1 0) (progn (mset m 0 val) (cons 0 0))))
+         ((fx= off 44)
+          (if (fx> val 2147483647) (cons -1 0) (progn (mset m 40 val) (cons 0 0))))
+         ((fx= off 48)
+          (mset m 48 val)
+          (if (and is-en (= (c-is-get is 15) 3))
+            (progn (c-is-set is 15 0) (c-trigger-sak is))
+            nil)
+          (cons 0 0))
+         ((fx= off 52) (mset m 56 val) (cons 0 0))
+         ((fx= off 28) (cons (handle-gpu-flush! m is is-en ram val) 0))
+         (t (cons -1 0))))
+      ((fx= off 0) (cons 0 1953655158))
+      ((fx= off 4) (cons 0 2))
+      ((fx= off 8) (cons 0 16))
+      ((fx= off 16) (cons 0 1280))
+      ((fx= off 20) (cons 0 800))
+      ((fx= off 24) (cons 0 (mget m 0)))
+      ((fx= off 32) (cons 0 (mget m 8)))
+      ((fx= off 36) (cons 0 (mget m 120)))
+      ((fx= off 40) (cons 0 (fxand (as-fx (/ (- (c-now-ns) t0-ns) 1000000)) 4294967295)))
+      ((fx= off 44) (cons 0 (mget m 32)))
+      ((fx= off 56)
+       (if (and is-en (not (= (c-is-get is 16) 0)))
+         (progn (c-is-set is 16 0) (cons 0 1))
+         (cons 0 0)))
+      (t (cons 0 0))))
+
+  ;; Service a 4-byte VirtIO-Input MMIO access in interactive atomic-claim mode.
+  (def- handle-inp-interactive! ((m MmioSt) (is int) (off i64) (is-write bool) (val i64))
+    -> (pair i64 i64) !ffi
+    (if is-write
+      (cond
+        ((fx= off 44)
+         (let ((tms (as-fx (c-is-claim is))))
+           (if (fx>= tms 0)
+             (progn
+               (if (fx> tms (mget m 120)) (mset m 120 tms) nil)
+               (if (= (c-is-get is 15) 1) (progn (c-is-set is 15 0) (c-trigger-sak is)) nil))
+             nil)
+           (cons 0 0)))
+        ((fx= off 56)
+         (if (= (c-is-get is 15) 4) (progn (c-is-set is 15 0) (c-trigger-sak is)) nil)
+         (let ((cur-gen (as-fx (c-is-get is 3)))
+               (lp (not (= (c-is-get is 13) 0))))
+           ;; Unconditionally reject ROUTE_COMMIT while lock_pending != 0 (Sol H1).
+           (if (and (not lp) (fx= val cur-gen)) (c-is-set is 5 1) (c-is-set is 6 1))
+           (cons 0 0)))
+        ((fx= off 36) (cons 0 0))
+        (t (cons -1 0)))
+      (let ((cv (not (= (c-is-get is 18) 0))))
+        (cond
+          ((fx= off 0) (cons 0 1953655158))
+          ((fx= off 4) (cons 0 2))
+          ((fx= off 8) (cons 0 18))
+          ((fx= off 16)
+           (cons 0 (fxor (if (> (c-is-get is 0) 0) 1 0) (if cv 4 0))))
+          ((fx= off 40) (cons 0 (as-fx (c-is-get is 3))))
+          ((fx= off 20) (cons 0 (if cv (as-fx (c-is-get is 19)) 0)))
+          ((fx= off 24) (cons 0 (if cv (as-fx (c-is-get is 20)) 0)))
+          ((fx= off 28) (cons 0 (if cv (as-fx (c-is-get is 21)) 0)))
+          ((fx= off 32) (cons 0 (if cv (as-fx (c-is-get is 22)) 0)))
+          ((fx= off 48) (cons 0 (if cv (as-fx (c-is-get is 23)) 0)))
+          ((fx= off 52)
+           (let ((sg (if cv (as-fx (c-is-get is 24)) 0)))
+             (if (and cv (= (c-is-get is 15) 2))
+               (progn (c-is-set is 15 0) (c-trigger-sak is))
+               nil)
+             (cons 0 sg)))
+          (t (cons 0 0))))))
+
+  ;; Service a 4-byte VirtIO-Input MMIO access in non-interactive scripted event-list mode.
+  (def- handle-inp-scripted! ((m MmioSt) (off i64) (is-write bool)) -> (pair i64 i64) !ffi
+    (let ((idx (mget m 128))
+          (cnt (mget m 136))
+          (ebuf (MmioSt-ev-buf m)))
+      (if is-write
+        (if (fx= off 36)
+          (progn
+            (if (fx< idx cnt)
+              (let ((tms (ffi-read-u32 ebuf (fx+ (fx* idx 16) 12))))
+                (if (fx> tms (mget m 120)) (mset m 120 tms) nil)
+                (mset m 128 (fx+ idx 1)))
+              nil)
+            (cons 0 0))
+          (cons -1 0))
+        (let ((rdy (fx< idx cnt))
+              (base (fx* idx 16)))
+          (cond
+            ((fx= off 0) (cons 0 1953655158))
+            ((fx= off 4) (cons 0 2))
+            ((fx= off 8) (cons 0 18))
+            ((fx= off 16) (cons 0 (if rdy 1 2)))
+            ((fx= off 20) (cons 0 (if rdy (ffi-read-u32 ebuf base) 0)))
+            ((fx= off 24) (cons 0 (if rdy (ffi-read-u32 ebuf (fx+ base 4)) 0)))
+            ((fx= off 28) (cons 0 (if rdy (ffi-read-u32 ebuf (fx+ base 8)) 0)))
+            ((fx= off 32) (cons 0 (if rdy (ffi-read-u32 ebuf (fx+ base 12)) 0)))
+            (t (cons 0 0)))))))
+
+  ;; Service a 4-byte FloorPort Keystore MMIO access, persisting floor file before committing wctr.
+  (def- handle-ks-mmio! ((m MmioSt) (tst tnv/TpmSt) (off i64) (is-write bool) (val i64)) -> (pair i64 i64) !ffi
+    (cond
+      (is-write
+       (cond
+         ((fx= off 8)
+          (cond
+            ((fx<= val (mget m 144))
+             (progn (mset m 152 1) (mset m 168 (fxand (fx+ (mget m 168) 1) 4294967295)) (cons 0 0)))
+            ((tnv/save-floor-file! tst val)
+             (progn (mset m 144 val) (mset m 152 0) (cons 0 0)))
+            (t (cons -1 0))))
+         ((fx= off 16) (mset m 160 val) (cons 0 0))
+         (t (cons -1 0))))
+      ((fx= off 0) (cons 0 1397444417))
+      ((fx= off 4) (cons 0 (mget m 144)))
+      ((fx= off 12) (cons 0 (mget m 152)))
+      ((fx= off 16) (cons 0 (mget m 160)))
+      ((fx= off 20) (cons 0 (mget m 168)))
+      (t (cons 0 0))))
+
+  ;; Service a 4-byte TPM 2.0 CRB MMIO access, running Pure-Alien command dispatch on START_0.
+  (def- handle-tpm-mmio! ((m MmioSt) (tst tnv/TpmSt) (off i64) (is-write bool) (val i64)) -> (pair i64 i64) !ffi
+    (cond
+      ((or (fx>= off 4096) (not (fx= (fxand off 3) 0))) (cons -1 0))
+      ((fx>= off 128)
+       (let ((boff (fx- off 128))
+             (tbuf (MmioSt-tpm-buf m)))
+         (cond
+           ((fx> (fx+ boff 4) 3968) (cons -1 0))
+           (is-write (progn (ffi-write-i32 tbuf boff val) (cons 0 0)))
+           (t (cons 0 (ffi-read-u32 tbuf boff))))))
+      (is-write
+       (cond
+         ((fx= off 8)
+          (if (not (fx= (fxand val 1) 0)) (mset m 176 1) nil)
+          (if (not (fx= (fxand val 2) 0)) (mset m 176 0) nil)
+          (cons 0 0))
+         ((fx= off 64)
+          (if (not (fx= (fxand val 1) 0))
+            (progn (mset m 184 1) (mset m 200 0) (mset m 192 0))
+            nil)
+          (if (not (fx= (fxand val 2) 0))
+            (progn
+              (mset m 184 0)
+              (mset m 200 1)
+              (mset m 208 0)
+              (ffi-memset (MmioSt-tpm-buf m) 0 3968))
+            nil)
+          (cons 0 0))
+         ((fx= off 76)
+          (if (not (fx= (fxand val 1) 0))
+            (let* ((flags (fxor (if (not (fx= (mget m 176) 0)) 1 0)
+                                (if (not (fx= (mget m 184) 0)) 2 0)))
+                   (sts (tpm/tpm-handle-cmd-buf! (MmioSt-tpm-buf m) flags tst)))
+              (mset m 208 0)
+              (mset m 192 (if (not (fx= sts 0)) 1 0)))
+            nil)
+          (cons 0 0))
+         (t (cons 0 0))))
+      (t
+       (cond
+         ((fx= off 0) (cons 0 (fxor 129 (if (not (fx= (mget m 176) 0)) 2 0))))
+         ((fx= off 64) (cons 0 (if (not (fx= (mget m 184) 0)) 1 0)))
+         ((fx= off 68)
+          (cons 0 (fxor (if (not (fx= (mget m 192) 0)) 1 0)
+                        (if (not (fx= (mget m 200) 0)) 2 0))))
+         ((fx= off 76) (cons 0 (mget m 208)))
+         ((or (fx= off 88) (fx= off 100)) (cons 0 3968))
+         ((or (fx= off 92) (fx= off 104)) (cons 0 4275306624))
+         (t (cons 0 0))))))
+
+  ;; Format a non-negative integer as lowercase 0x... hexadecimal for MMIO diagnostics.
+  (def- hex-digits ((v int) (acc str)) -> str
+    (if (= v 0)
+      (if (fx= (len acc) 0) "0x0" (cat "0x" acc))
+      (let* ((d (as-fx (mod v 16)))
+             (ch (sub "0123456789abcdef" d (fx+ d 1))))
+        (hex-digits (/ v 16) (cat ch acc)))))
+
+  ;; Dispatch a 4-byte KVM MMIO exit across GPU, Input, Keystore, Blk, and TPM CRB apertures.
+  (def mmio-dispatch! ((m MmioSt) (b blk/BlkSt) (tst tnv/TpmSt) (is int) (ram int)
+                       (addr int) (is-write bool) (val i64) (t0-ns int))
+    -> (pair i64 i64) (!io !ffi)
+    (let* ((is-en (not (= (c-is-get is 12) 0)))
+           (res
+             (cond
+               ((and (>= addr 3489669120) (< addr 3489673216))
+                (handle-gpu-mmio! m is is-en ram (as-fx (- addr 3489669120)) is-write val t0-ns))
+               ((and (>= addr 3489673216) (< addr 3489677312))
+                (if is-en
+                  (handle-inp-interactive! m is (as-fx (- addr 3489673216)) is-write val)
+                  (handle-inp-scripted! m (as-fx (- addr 3489673216)) is-write)))
+               ((and (>= addr 3489677312) (< addr 3489681408))
+                (handle-ks-mmio! m tst (as-fx (- addr 3489677312)) is-write val))
+               ((and (>= addr 3489681408) (< addr 3489685504))
+                (blk/handle-blk-mmio! b ram (as-fx (- addr 3489681408)) is-write val))
+               ((and (>= addr 4275306496) (< addr 4275310592))
+                (handle-tpm-mmio! m tst (as-fx (- addr 4275306496)) is-write val))
+               (t (cons -1 0)))))
+      (if (and (not (fx= (car res) 0)) (= (c-is-get is 17) 0))
+        (print-err (cat "desktop_hw_vmm: MMIO fault addr=" (hex-digits addr "")
+                        " write=" (if is-write "1" "0")))
+        nil)
+      res))
+
+  ;; Write one captured 1280x800 RGB buffer as P6 PPM when path is non-empty; returns t on success.
+  (def- save-one-ppm! ((path str) (have bool) (rgb int)) -> bool !ffi
+    (cond
+      ((fx= (len path) 0) t)
+      ((or (not have) (= rgb 0)) nil)
+      (t
+       (let ((hdr "P6\n1280 800\n255\n"))
+         (fx= (c-write-ppm path hdr (len hdr) rgb 3072000) 0)))))
+
+  ;; Save all requested scanout, lock, and unlock P6 PPM artifacts after clean guest shutdown.
+  (def mmio-save-ppms! ((m MmioSt) (sppm str) (lppm str) (uppm str)) -> bool !ffi
+    (and (save-one-ppm! sppm (not (fx= (mget m 88) 0)) (MmioSt-scanout-rgb m))
+         (save-one-ppm! lppm (not (fx= (mget m 96) 0)) (MmioSt-lock-rgb m))
+         (save-one-ppm! uppm (not (fx= (mget m 104) 0)) (MmioSt-unlock-rgb m)))))

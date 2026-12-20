@@ -85,6 +85,39 @@ void os_note_dirty_trap(uint64_t saved_rflags) {
 
 extern int64_t boot_rdmsr(int64_t msr);
 extern int64_t boot_wrmsr(int64_t msr, int64_t val);
+extern int64_t ud_aln_elf_plan(const uint8_t *elf, uint64_t n, uint8_t *out, uint64_t out_n);
+extern int64_t ud_aln_mutate_elf(uint8_t *buf, uint64_t n, int64_t fault, int64_t phoff, int64_t size);
+extern int64_t ud_aln_cap_find(const uint8_t *caps, uint64_t n, int64_t h);
+extern int64_t ud_aln_cap_revoke(uint8_t *caps, uint64_t n, int64_t parent_h, int64_t target_h);
+extern int64_t ud_aln_kv_reply_ok(const uint8_t *req, uint64_t rn, const uint8_t *rep, uint64_t pn, int64_t op);
+extern int64_t ud_aln_protect_kernel(uint8_t *kpt, uint64_t kn, uint8_t *pd_mmio, uint64_t mn,
+                                     const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_kernel_mappings_ok(const uint8_t *kpt, uint64_t kn, const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_verify_kv_bounds(uint8_t *req, uint64_t rn, uint8_t *rep, uint64_t pn);
+extern int64_t ud_aln_new_tables(uint8_t *tbl, uint64_t tn, const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_cap_mint(uint8_t *caps, uint64_t cn, const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_user_span(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
+                                const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_rx_alias_ok(const uint8_t *pt, uint64_t pn, const uint8_t *kpt, uint64_t kn);
+extern int64_t ud_aln_reject_wx(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
+                                uint8_t *pbuf, uint64_t pn);
+extern int64_t ud_aln_valid_return(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
+                                   const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_alloc_page(uint8_t *pt, uint64_t pn, uint8_t *owners, uint64_t on,
+                                 const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_service_clean(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on);
+
+_Static_assert(sizeof(struct cap) == 32 && offsetof(struct cap, handle) == 0 &&
+               offsetof(struct cap, parent) == 8 && offsetof(struct cap, generation) == 16 &&
+               offsetof(struct cap, rights) == 24 && offsetof(struct cap, target) == 28 &&
+               sizeof(struct kv_request) >= 32 &&
+               offsetof(struct kv_request, key_len) == 0 && offsetof(struct kv_request, value_len) == 8 &&
+               offsetof(struct kv_request, cursor) == 16 && offsetof(struct kv_request, result) == 24 &&
+               SYS_FS_PUT == 7 && SYS_FS_GET == 8 && SYS_FS_LIST == 9 && SYS_FS_DEL == 12 &&
+               USER_KEY_BYTES == 32 && USER_VALUE_BYTES == 256 && ALIENFS_RECORDS == 127 &&
+               USER_BASE == 0x40000000u && USER_STACK == 0x4001f000u && USER_TOP == 0x40020000u &&
+               NFRAME == 64u && RAM_PAGES == 2048u,
+               "struct cap, kv_request, and syscall/VM ABI must match ud_aln_* leaves");
 
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
@@ -97,17 +130,12 @@ static uint64_t *pte(const struct process *p, uint64_t va) { return &table[id(p)
 
 /* Demote bootstrap huge pages to supervisor RX, RO/NX, or RW/NX. Leave page zero unmapped. */
 static void protect_kernel(void) {
-    uintptr_t leaves = (uintptr_t)__alien_leaves_vma & ~(uintptr_t)(PAGE - 1);
-    kernel_pt[0][0] = 0;
-    for (uintptr_t i = 1; i < RAM_PAGES; ++i) {
-        uintptr_t pa = i * PAGE;
-        int exec = (pa >= (uintptr_t)__kernel_text_start && pa < (uintptr_t)__kernel_text_end) ||
-                   (pa >= leaves && pa < (uintptr_t)__alien_leaves_end);
-        int ro = pa >= (uintptr_t)__kernel_text_end && pa < (uintptr_t)__kernel_ro_end;
-        kernel_pt[i / 512][i % 512] = pa | PRESENT | (exec ? 0 : ro ? NX : WRITE | NX);
-    }
+    uint64_t args[5] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
+                        (uintptr_t)__kernel_ro_end, (uintptr_t)__alien_leaves_vma & ~(uintptr_t)(PAGE - 1),
+                        (uintptr_t)__alien_leaves_end};
+    if (ud_aln_protect_kernel((uint8_t *)kernel_pt, sizeof kernel_pt, (uint8_t *)pd_mmio, sizeof pd_mmio,
+                              (const uint8_t *)args, sizeof args) != 0) os_panic("protect_kernel");
     for (unsigned i = 0; i < RAM_PAGES / 512; ++i) pd_low[i] = (uintptr_t)kernel_pt[i] | PRESENT | WRITE;
-    for (unsigned i = 0; i < 512; ++i) pd_mmio[i] |= NX;
     cr3((uintptr_t)pml4);
 }
 
@@ -168,13 +196,9 @@ void os_user_init(void) {
 
 static void new_tables(struct process *p) {
     uint64_t (*t)[512] = table[id(p)];
-    memset(t, 0, sizeof(table[0]));
-    const uint64_t u = PRESENT | WRITE | USER;
-    t[0][0] = (uintptr_t)t[1] | u;
-    t[1][0] = (uintptr_t)pd_low | PRESENT | WRITE;
-    t[1][1] = (uintptr_t)t[2] | u;
-    t[1][3] = (uintptr_t)pd_mmio | PRESENT | WRITE | NX;
-    t[2][0] = (uintptr_t)t[3] | u;
+    uint64_t args[3] = {(uintptr_t)t, (uintptr_t)pd_low, (uintptr_t)pd_mmio};
+    if (ud_aln_new_tables((uint8_t *)t, sizeof(table[0]), (const uint8_t *)args, sizeof args) != 0)
+        os_panic("new_tables");
 }
 
 /* Executable user frames have no writable supervisor alias while runnable. These
@@ -190,14 +214,12 @@ static void kernel_alias_write(uintptr_t pa, int write) {
 }
 
 static void *alloc_page(struct process *p, uint64_t va, uint64_t flags) {
-    for (unsigned i = 0; i < NFRAME; ++i) {
-        if (owners[i]) continue;
-        owners[i] = (uint8_t)(id(p) + 1);
-        memset(pages[i], 0, PAGE);
-        *pte(p, va) = (uintptr_t)pages[i] | PRESENT | USER | flags;
-        return pages[i];
-    }
-    return NULL;
+    uint64_t args[4] = {va, flags, (uintptr_t)pages, id(p) + 1u};
+    int64_t idx = ud_aln_alloc_page((uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                    owners, sizeof owners, (const uint8_t *)args, sizeof args);
+    if (idx < 0) return NULL;
+    memset(pages[idx], 0, PAGE);
+    return pages[idx];
 }
 static void release_pages(struct process *p) {
     memset(table[id(p)][3], 0, PAGE);
@@ -224,38 +246,15 @@ struct ehdr {
 struct phdr { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; };
 _Static_assert(sizeof(struct ehdr) == 64 && sizeof(struct phdr) == 56, "ELF64 LE layouts");
 
-static int elf_header(const uint8_t *elf, size_t n, struct ehdr *h) {
-    if (n < sizeof(*h)) return 0;
-    memcpy(h, elf, sizeof(*h));
-    return h->ident[0] == 0x7f && h->ident[1] == 'E' && h->ident[2] == 'L' && h->ident[3] == 'F' &&
-           h->ident[4] == 2 && h->ident[5] == 1 && h->ident[6] == 1 && h->version == 1 &&
-           h->type == 2 && h->machine == 62 && h->ehsize == sizeof(*h) && h->phentsize == sizeof(struct phdr) &&
-           h->phnum && h->phnum <= 16 && h->phoff >= sizeof(*h) && h->phoff <= n &&
-           h->phnum * sizeof(struct phdr) <= n - h->phoff;
-}
-
-/* Parse all headers and the entry point before creating a runnable address space. */
+/* Parse all headers and the entry point in freestanding Typed Alien-S before creating an address space. */
 static int elf_plan(const uint8_t *elf, size_t n, struct ehdr *h, struct phdr plan[16]) {
-    if (!elf_header(elf, n, h)) return -1;
-    uint32_t occupied = 0;
-    int entry = 0;
-    for (unsigned i = 0; i < h->phnum; ++i) {
-        struct phdr *s = &plan[i];
-        memcpy(s, elf + h->phoff + i * sizeof(*s), sizeof(*s));
-        if (s->type != 1 || s->filesz > s->memsz || s->off > n || s->filesz > n - s->off ||
-            (s->flags & ~7u)) return -1;
-        if ((s->flags & 3u) == 3u) return -2; /* Reject PF_W + PF_X, including empty segments. */
-        if (!s->memsz) continue;
-        if (!(s->flags & 4) || s->va < USER_BASE || s->va >= ELF_END || s->memsz > ELF_END - s->va ||
-            ((s->off ^ s->va) & (PAGE - 1)) || (s->align > 1 && ((s->align & (s->align - 1)) ||
-             ((s->off ^ s->va) & (s->align - 1))))) return -1;
-        for (size_t pg = page_ix(s->va); pg <= page_ix(s->va + s->memsz - 1); ++pg) {
-            if (occupied & (1u << pg)) return -1;
-            occupied |= 1u << pg;
-        }
-        if ((s->flags & 1) && h->entry >= s->va && h->entry - s->va < s->filesz) entry = 1;
+    uint8_t buf[sizeof(*h) + 16 * sizeof(*plan)];
+    int rc = (int)ud_aln_elf_plan(elf, n, buf, sizeof buf);
+    if (rc == 0) {
+        memcpy(h, buf, sizeof(*h));
+        memcpy(plan, buf + sizeof(*h), (size_t)h->phnum * sizeof(*plan));
     }
-    return entry ? 0 : -1;
+    return rc;
 }
 
 static int load_segment(struct process *p, const uint8_t *elf, const struct phdr *s) {
@@ -311,19 +310,15 @@ static int frame_owned(struct process const *p, uintptr_t pa) {
 
 /* Check a complete one-page user span before doing any I/O, then use its supervisor alias. */
 static void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t required) {
-    if (va < USER_BASE || va >= USER_TOP || n > PAGE - (va & (PAGE - 1))) return NULL;
-    uint64_t v = *pte(p, va), mask = PRESENT | USER | required;
-    uintptr_t pa = v & ADDR;
-    if ((v & mask) != mask || !frame_owned(p, pa)) return NULL;
-    return (void *)(pa | (va & (PAGE - 1)));
+    uint64_t args[5] = {va, n, required, (uintptr_t)pages, id(p) + 1u};
+    int64_t pa = ud_aln_user_span((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                  owners, sizeof owners, (const uint8_t *)args, sizeof args);
+    return pa ? (void *)(uintptr_t)pa : NULL;
 }
 
 static struct cap *find_cap(struct process *p, uint64_t h) {
-    for (unsigned i = 0; i < NCAP; ++i) {
-        struct cap *c = &p->caps[i];
-        if (c->rights && c->handle == h) return c;
-    }
-    return NULL;
+    int64_t idx = ud_aln_cap_find((const uint8_t *)p->caps, sizeof p->caps, (int64_t)h);
+    return (idx >= 0) ? &p->caps[idx] : NULL;
 }
 static struct cap *authorize(struct process *p, uint64_t handle, unsigned right) {
     struct cap *c = find_cap(p, handle);
@@ -340,33 +335,17 @@ static void grant_peer(struct process *p, struct process *peer) {
 }
 static int64_t mint(struct process *p, uint64_t parent, uint64_t rights) {
     struct cap *c = authorize(p, parent, CAP_GRANT);
-    if (!c || !rights || (rights & ~(uint64_t)c->rights)) return -13;
-    for (unsigned i = 2; i < NCAP; ++i) {
-        if (p->caps[i].rights) continue;
-        if (p->next_handle >= INT64_MAX) break;
-        p->caps[i] = (struct cap){p->next_handle++, parent, c->generation, (unsigned)rights, c->target};
-        return (int64_t)p->caps[i].handle;
-    }
-    return -28;
+    if (!c) return -13;
+    uint64_t args[6] = {parent, c->rights, c->generation, c->target, rights, p->next_handle};
+    int64_t h = ud_aln_cap_mint((uint8_t *)p->caps, sizeof p->caps, (const uint8_t *)args, sizeof args);
+    if (h >= 0) ++p->next_handle;
+    return h;
 }
 
-/* Mark descendants before erasing the lineage. A slot reused by mint gets a fresh handle. */
+/* Mark descendants before erasing the lineage via freestanding Typed Alien-S leaf. */
 static int64_t revoke(struct process *p, uint64_t parent, uint64_t handle) {
-    struct cap *c = find_cap(p, handle);
-    if (handle < 2 || !c || !authorize(p, parent, CAP_GRANT)) return -13;
-    struct cap *a = c;
-    do { a = find_cap(p, a->parent); } while (a && a->handle >= 2 && a->handle != parent);
-    if (!a || a->handle != parent) return -13;
-    unsigned mask = 1u << (c - p->caps);
-    for (unsigned pass = 0; pass < NCAP - 2; ++pass) {
-        for (unsigned i = 2; i < NCAP; ++i) {
-            if (!p->caps[i].rights) continue;
-            struct cap *q = find_cap(p, p->caps[i].parent);
-            if (q && (mask & (1u << (q - p->caps)))) mask |= 1u << i;
-        }
-    }
-    for (unsigned i = 2; i < NCAP; ++i) if (mask & (1u << i)) p->caps[i].rights = 0;
-    return 0;
+    if (!authorize(p, parent, CAP_GRANT)) return -13;
+    return ud_aln_cap_revoke((uint8_t *)p->caps, sizeof p->caps, (int64_t)parent, (int64_t)handle);
 }
 
 /* Deliver directly to a receiver blocked in RECV, or queue one bounded word. */
@@ -468,8 +447,9 @@ static int64_t perform(struct process *p, const struct user_regs *r) {
 /* SYSRET faults in Ring 0 on some CPUs if RCX is noncanonical. The allowed RIP
  * and RSP windows are strictly canonical and require the matching PTE permissions. */
 static int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
-    return user_span(p, rip, 1, 0) && !(*pte(p, rip) & (NX | WRITE)) &&
-           rsp > USER_STACK && rsp <= USER_TOP && user_span(p, rsp - 1, 1, WRITE);
+    uint64_t args[4] = {rip, rsp, (uintptr_t)pages, id(p) + 1u};
+    return ud_aln_valid_return((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                               owners, sizeof owners, (const uint8_t *)args, sizeof args) == 1;
 }
 
 int os_user_syscall(struct user_regs *r) {
@@ -571,11 +551,8 @@ static int kv_lengths_ok(const struct kv_request *r) {
 
 /* Check a fixed-size snapshot before publishing any untrusted reply to the shell. */
 static int kv_reply_ok(unsigned op, const struct kv_request *req, const struct kv_request *reply) {
-    if (!kv_lengths_ok(reply) || reply->key_len != req->key_len || reply->value_len != req->value_len) return 0;
-    int reading = op == SYS_FS_GET || op == SYS_FS_LIST;
-    if (reply->result > (int64_t)(reading ? USER_VALUE_BYTES : 0)) return 0;
-    if (op != SYS_FS_LIST || reply->result < 0) return reply->cursor == req->cursor;
-    return !reply->cursor || (reply->result > 0 && reply->cursor > req->cursor && reply->cursor < ALIENFS_RECORDS);
+    return ud_aln_kv_reply_ok((const uint8_t *)req, sizeof *req,
+                              (const uint8_t *)reply, sizeof *reply, (int64_t)op) == 1;
 }
 
 int os_kv_call(unsigned op, struct kv_request *r) {
@@ -616,23 +593,9 @@ fail:
 }
 
 static int reject_wx(void) {
-    uint8_t *copy = elf_test_copy;
+    uint8_t pbuf[sizeof(struct ehdr) + 16 * sizeof(struct phdr)];
     size_t n = (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue;
-    struct ehdr h;
-    struct phdr plan[16];
-    if (n > sizeof(elf_test_copy) || elf_plan(elf_rogue, n, &h, plan)) return 0;
-    memcpy(copy, elf_rogue, n);
-    for (unsigned i = 0; i < h.phnum; ++i) {
-        if (!(plan[i].flags & 1)) continue;
-        copy[h.phoff + i * sizeof(struct phdr) + offsetof(struct phdr, flags)] |= 2;
-        break;
-    }
-    if (elf_plan(copy, n, &h, plan) != -2) return 0;
-    /* Re-parse the clean image before testing an empty W+X segment (memsz == 0, PF_W | PF_X). */
-    if (elf_plan(elf_rogue, n, &h, plan) || h.phnum < 2 || plan[1].memsz != 0) return 0;
-    memcpy(copy, elf_rogue, n);
-    copy[h.phoff + sizeof(struct phdr) + offsetof(struct phdr, flags)] |= 3;
-    return elf_plan(copy, n, &h, plan) == -2;
+    return ud_aln_reject_wx(elf_rogue, n, elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
 }
 
 enum elf_fault {
@@ -641,7 +604,7 @@ enum elf_fault {
     ENTRY_DATA, ENTRY_OUTSIDE, ENTRY_NONCANON
 };
 
-/* Mutate one checked ELF field at a time and exercise the real plan stage without mapping it. */
+/* Mutate one checked ELF field at a time via freestanding Alien leaf and exercise elf_plan. */
 static int reject_elf_case(enum elf_fault fault) {
     uint8_t *copy = elf_test_copy;
     size_t size = (uintptr_t)elf_kv_end - (uintptr_t)elf_kv;
@@ -649,36 +612,7 @@ static int reject_elf_case(enum elf_fault fault) {
     struct phdr plan[16];
     if (size > sizeof(elf_test_copy) || elf_plan(elf_kv, size, &h, plan) || h.phnum < 2 || !(plan[0].flags & 1)) return 0;
     memcpy(copy, elf_kv, size);
-    switch (fault) {
-    case MEM_WRAP: plan[0].memsz = UINT64_MAX; break;
-    case FILE_GT_MEM: plan[0].memsz = plan[0].filesz - 1; break;
-    case FILE_OVERRUN: plan[0].off = size; break;
-    case OFF_WRAP: plan[0].off = UINT64_MAX - 15; plan[0].filesz = 32; break;
-    case PHOFF_WRAP: h.phoff = UINT64_MAX - 16; break;
-    case LOAD_OVERLAP: plan[1] = plan[0]; break;
-    case SAME_PAGE_OVERLAP:
-        plan[1].va = plan[0].va + 0x800;
-        plan[1].off = plan[0].off + 0x800;
-        plan[1].filesz = 0;
-        plan[1].memsz = 0x100;
-        break;
-    case VA_ZERO: plan[0].va = 0; break;
-    case SUPERVISOR_VA: plan[0].va = 0x100000; break;
-    case VA_NONCANON: plan[0].va = UINT64_C(0x800000000000); break;
-    case UPPER_VA: plan[0].va = UINT64_C(0xffff800000000000); break;
-    case VA_STRADDLE:
-        plan[1].va = ELF_END - PAGE;
-        plan[1].off = 0;
-        plan[1].filesz = 0;
-        plan[1].memsz = 2 * PAGE;
-        break;
-    case NO_READ_PERM: plan[1].flags = 2; break;
-    case ENTRY_DATA: h.entry = USER_PRIVATE; break; /* RW/NX BSS is not an entry segment. */
-    case ENTRY_OUTSIDE: h.entry = USER_MOVE; break;
-    case ENTRY_NONCANON: h.entry = UINT64_C(0x800000000000); break;
-    }
-    memcpy(copy, &h, sizeof(h));
-    if (fault != PHOFF_WRAP) memcpy(copy + h.phoff, plan, h.phnum * sizeof(*plan));
+    if (ud_aln_mutate_elf(copy, size, (int64_t)fault, (int64_t)h.phoff, (int64_t)size) != 0) return 0;
     return elf_plan(copy, size, &h, plan) == -1;
 }
 
@@ -691,16 +625,9 @@ static int verify_elf_rejections(void) {
 static int verify_rx_alias(void) {
     struct process *p = &proc[3];
     if (!load(p, &rogue, 0, ROGUE_KERNEL)) return 0;
-    int valid = 1, count = 0;
-    for (unsigned i = 0; i < PAGE / sizeof(uint64_t); ++i) {
-        uint64_t e = table[id(p)][3][i];
-        if (!(e & PRESENT) || (e & NX)) continue;
-        size_t page = (e & ADDR) / PAGE;
-        uint64_t alias = kernel_pt[page / 512][page % 512];
-        valid &= (e & (USER | WRITE)) == USER &&
-                 (alias & (PRESENT | WRITE | USER | NX | ADDR)) == (PRESENT | NX | (e & ADDR));
-        ++count;
-    }
+    int64_t rxc = ud_aln_rx_alias_ok((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                     (const uint8_t *)kernel_pt, sizeof kernel_pt);
+    int valid = (rxc > 0), count = (rxc > 0) ? (int)rxc : 0;
     /* Exercise the same guard assembly relies on, without executing an invalid return. */
     valid &= valid_return(p, p->regs.rip, USER_TOP) && !valid_return(p, USER_STACK, USER_TOP) &&
              !valid_return(p, p->regs.rip, USER_STACK) && !valid_return(p, p->regs.rip, USER_TOP + 1) &&
@@ -727,52 +654,22 @@ static int verify_rx_alias(void) {
 static int service_budget_ok(void) {
     if (alive(&proc[0])) return 0;
     if (start_service(KV_TEST_BUDGET) || proc[0].state != EXITED || proc[0].y != USER_SCHED_ROUNDS) return 0;
-    for (unsigned i = 0; i < NFRAME; ++i) if (owners[i] == 1) return 0;
-    for (unsigned i = 0; i < PAGE / sizeof(uint64_t); ++i) if (table[0][3][i]) return 0;
-    return 1;
+    return ud_aln_service_clean((const uint8_t *)table[0][3], sizeof(table[0][3]), owners, sizeof owners) == 1;
 }
 
 static int verify_kv_bounds(void) {
-    const struct kv_request req = {0};
-    const struct kv_request cases[] = {
-        {0}, {.result = USER_VALUE_BYTES}, {.result = USER_VALUE_BYTES + 1}, {.result = INT64_MAX},
-        {.key_len = USER_KEY_BYTES + 1}, {.value_len = USER_VALUE_BYTES + 1}, {.result = 1}
-    };
-    const struct kv_request request_page = {.cursor = 3};
-    const struct kv_request next = {.cursor = 4, .result = 1};
-    const struct kv_request stalled = {.cursor = 3, .result = 1};
-    const struct kv_request empty = {.cursor = 4, .result = 0};
-    const struct kv_request outside = {.cursor = ALIENFS_RECORDS, .result = 1};
-    return service_budget_ok() && kv_reply_ok(SYS_FS_GET, &req, &cases[0]) &&
-           kv_reply_ok(SYS_FS_GET, &req, &cases[1]) && !kv_reply_ok(SYS_FS_GET, &req, &cases[2]) &&
-           !kv_reply_ok(SYS_FS_LIST, &req, &cases[3]) && !kv_reply_ok(SYS_FS_GET, &req, &cases[4]) &&
-           !kv_reply_ok(SYS_FS_GET, &req, &cases[5]) && !kv_reply_ok(SYS_FS_DEL, &req, &cases[6]) &&
-           kv_reply_ok(SYS_FS_PUT, &req, &cases[0]) && kv_reply_ok(SYS_FS_LIST, &request_page, &next) &&
-           !kv_reply_ok(SYS_FS_LIST, &request_page, &stalled) && !kv_reply_ok(SYS_FS_LIST, &request_page, &empty) &&
-           !kv_reply_ok(SYS_FS_LIST, &request_page, &outside);
-}
-
-static int kernel_span_ok(uintptr_t lo, uintptr_t hi, uint64_t flags, uint64_t ignore) {
-    if (lo > hi || hi > (uintptr_t)RAM_PAGES * PAGE) return 0;
-    if (lo == hi) return 1;
-    for (size_t page = lo / PAGE; page <= (hi - 1) / PAGE; ++page) {
-        uint64_t entry = kernel_pt[page / 512][page % 512];
-        uint64_t mask = (ADDR | PRESENT | USER | WRITE | NX) & ~ignore;
-        if ((entry & mask) != (page * PAGE | PRESENT | flags)) return 0;
-    }
-    return 1;
+    uint8_t req[32], rep[32];
+    return service_budget_ok() && ud_aln_verify_kv_bounds(req, sizeof req, rep, sizeof rep) == 1;
 }
 
 static int kernel_mappings_ok(void) {
-    uintptr_t pool = (uintptr_t)pages, pool_end = pool + sizeof(pages);
-    return !kernel_pt[0][0] &&
-           kernel_span_ok((uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end, 0, 0) &&
-           kernel_span_ok((uintptr_t)__kernel_text_end, (uintptr_t)__kernel_ro_end, NX, 0) &&
-           kernel_span_ok((uintptr_t)__kernel_ro_end, pool, WRITE | NX, 0) &&
-           kernel_span_ok(pool_end, (uintptr_t)__bss_end, WRITE | NX, 0) &&
-           /* Executable user frames have a read-only supervisor alias inside the pool. */
-           kernel_span_ok(pool, pool_end, NX, WRITE) &&
-           kernel_span_ok((uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end, 0, 0);
+    /* Executable user frames have a read-only supervisor alias inside the pool. */
+    uintptr_t pool = (uintptr_t)pages;
+    uint64_t args[8] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
+                        (uintptr_t)__kernel_ro_end, pool, pool + sizeof(pages), (uintptr_t)__bss_end,
+                        (uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end};
+    return ud_aln_kernel_mappings_ok((const uint8_t *)kernel_pt, sizeof kernel_pt,
+                                     (const uint8_t *)args, sizeof args) == 1;
 }
 
 /* Run context-switch, live Ring-3 AC/DF, and UMIP witnesses, then read back privileged state. */
