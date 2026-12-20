@@ -846,10 +846,11 @@
                   (mr (xav-fp-dec-modrm s (fx+ p3 1) end rex-r rex-x rex-b))
                   (pe (if (fx= op 58) (fx+ (at mr 0) 1) (at mr 0)))
                   (wr3 (and (fx= op 58) (fx>= op3 20) (fx<= op3 23)))
-                  (fpx (if (and (fx= op 58) (fx= op3 11)) 'sse41 nil)))
+                  (fpx (cond ((and (fx= op 58) (fx= op3 11)) 'sse41) ((and (fx= op 56) (fx= op3 0)) 'ssse3) (t nil)))
+                  (rop3 (if (and (fx= op 56) (fx= op3 0)) '(nop) '(kill-all))))
              (if (or (fx< (at mr 0) 0) (fx> pe end)) (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
                (vec (fx- pe p0) 'other 0 0 (if (at mr 4) (if wr3 'write16 'read16) nil)
-                 (if (at mr 4) (fx+ (fx+ pc (fx- pe p0)) (at mr 5)) 0) nil fpx '(kill-all))))))
+                 (if (at mr 4) (fx+ (fx+ pc (fx- pe p0)) (at mr 5)) 0) nil fpx rop3)))))
         ((not (xav-fp-0f-modrm-ok-p op)) (vec -1 'other 0 0 nil 0 nil nil '(kill-all)))
         (t
          (let* ((mr (xav-fp-dec-modrm s p3 end rex-r rex-x rex-b))
@@ -877,7 +878,12 @@
                     nil))
                 (rop (cond
                        ((or (fx= op 31) (fx= op 16) (fx= op 40) (and (fx>= op 81) (fx<= op 95))
-                            (fx= op 110) (fx= op 111)) '(nop))
+                            (fx= op 108) (fx= op 110) (fx= op 111) (fx= op 112) (fx= op 222) (fx= op 252)
+                            (and (fx= op 126) pf3) (and (fx= op 127) (fx= mod 3))) '(nop))
+                       ((or (fx= op 17) (fx= op 41) (fx= op 127))
+                        (if (at mr 6) (list 'kill-slot (at mr 7) 16 t) '(kill-mem t)))
+                       ((and (not (fx= mod 3)) (or (fx= op 214) (and (fx= op 126) (not pf3))))
+                        (if (at mr 6) (list 'kill-slot (at mr 7) 8 t) '(kill-mem t)))
                        ((or (fx= op 182) (fx= op 183) (fx= op 190) (fx= op 191) (and (fx>= op 64) (fx<= op 79)))
                         (list 'kill-r (at mr 2) t))
                        ((or (fx= op 175) (fx= op 184) (fx= op 188) (fx= op 189))
@@ -1121,79 +1127,26 @@
 
 ;; Trusted stub names allowed in `(stub NAME tramp ...)` records (all compiler trampolines + HW crypto/PQC/ECC/FFI leaves).
 (def- xav-fp-known-stub-p ((nm str)) -> bool
-  (or (equal nm "_start") (equal nm "m4b_detect_cpu_features") (equal nm "m4b_detect_sse42") (equal nm "m4b_detect_sse41") (equal nm "m4b_detect_avx512vl_dq") (equal nm "m4b_detect_bmi2")
-      (equal nm "m4b_cstr_eq") (equal nm "m4b_cstr_len") (equal nm "m4b_write_u64")
-      (equal nm "m4b_print_gc_stats") (equal nm "m4b_gc_kv") (equal nm "m4b_parse_cli_dashdash") (equal nm "m4b_run_cli_call")
-      (equal nm "rt_gc_entry") (equal nm "rt_call_clo") (equal nm "rt_tail_guard")
-      (equal nm "rt_tail_guard_ret") (equal nm "rt_tail_guard_chk") (equal nm "rt_x64_wr_slow")
-      (equal nm "rt_x64_u8_copy_fast") (equal nm "rt_x64_u8_copy_avx512") (equal nm "rt_x64_sys_time_ns") (equal nm "rt_call_clo_vec")
-      (equal nm "rt_catch_barrier") (equal nm "rt_bad_ret") (equal nm "rt_unwind_return")
-      (equal nm "rt_b_xa_try") (equal nm "rt_try_catch") (equal nm "rt_m4b_ur_arena_r15")
-      (equal nm "rt_clone_thread") (equal nm "rt_sb_longjmp") (equal nm "rt_jit_invoke_tramp")
-      (equal nm "rt_sb_catch") (equal nm "rt_crc32c_hw") (equal nm "rt_sandbox_worker_main")
-      (equal nm "rt_w2s_jit_cli_exec") (equal nm "rt_w2s_jit_cli_cleanup") (equal nm "rt_b_xa_jit_call")
-      (equal nm "xa_init_program") (equal nm "rt_w2s_unwind_try_jit") (equal nm "rt_thr_pthread_start")
-      (equal nm "rt_sha256_blocks_shani") (equal nm "rt_sha1_blocks_shani") (equal nm "rt_aead_hw_probe") (equal nm "rt_aead_aes128_ecb_hw") (equal nm "rt_aead_aes256_ecb_hw")
-      (equal nm "rt_aead_aes_ecb_hw") (equal nm "rt_aead_aes128_cbcmac_hw") (equal nm "rt_aead_aes128_ctr_hw") (equal nm "rt_aead_aes256_cbc_hw")
-      (equal nm "rt_aead_chacha20_block_hw") (equal nm "rt_aead_chacha20_xor_hw")
-      (equal nm "rt_aead_aes128_gcm_hw") (equal nm "rt_aead_aes256_gcm_hw") (equal nm "rt_aead_aes128_gcm_fast_hw") (equal nm "rt_aead_aes256_gcm_fast_hw") (equal nm "rt_adler32_hw") (equal nm "rt_aead_aes256_gcm_siv_hw") (equal nm "rt_argon2_fill_block_avx512") (equal nm "rt_argon2_fill_block_avx2") (equal nm "rt_cg3_probe") (equal nm "rt_crc32_ieee_hw") (equal nm "rt_media_hw_probe") (equal nm "rt_aead_chacha20_avx2") (equal nm "rt_aead_chacha20_avx512")
-      (equal nm "rt_aead_poly1305_x64") (equal nm "rt_sha512_hw_probe") (equal nm "rt_sha512_blocks_hw") (equal nm "rt_sha512_blocks_avx512")
-      (equal nm "rt_pqc_hw_probe") (equal nm "rt_keccak1x_hw") (equal nm "rt_keccak1x_avx512")
-      (equal nm "rt_keccak1x_absorb_avx512") (equal nm "rt_keccak4x_hw")
-      (equal nm "rt_ntt_avx2") (equal nm "rt_pqmul_avx2") (equal nm "rt_ecc_hw_probe")
-      (equal nm "rt_fe25519_mul_hw") (equal nm "rt_fe25519_sq_hw") (equal nm "rt_p256_mont_mul_hw")
-      (equal nm "rt_p256_mont_sq_hw") (equal nm "rt_fe25519_add_hw") (equal nm "rt_fe25519_sub_hw")
-      (equal nm "rt_p256_add_hw") (equal nm "rt_p256_sub_hw") (equal nm "rt_p256_dbl_hw")
-      (equal nm "rt_p256_madd_hw") (equal nm "rt_fe25519_ed_dbl_hw") (equal nm "rt_fe25519_ed_add_hw")
-      (equal nm "rt_ecc_lookup_hw")
-      (equal nm "rt_p384_mont_mul_hw") (equal nm "rt_p384_mont_sq_hw")
-      (equal nm "rt_p384_add_hw") (equal nm "rt_p384_sub_hw") (equal nm "rt_p384_lookup_hw")
-      (equal nm "rt_modexp_hw_probe") (equal nm "rt_mont_mul_hw")
-      (equal nm "rt_mont_sqr_hw") (equal nm "rt_mont_gather_hw")
-      (equal nm "rt_mont_amm_ifma20_hw") (equal nm "rt_mont_amm_ifma40_hw")
-      (equal nm "rt_mont_amm_ifma20_x2_hw") (equal nm "rt_mont_gather_zmm_hw")
-      (equal nm "rt_ffi_bmi2_probe")
-      (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")
-      (equal nm "rt_bytes_notstr") (equal nm "rt_f64_xmm0_to_int")
+  (or (fx>= (string-find " _start m4b_detect_cpu_features m4b_detect_sse42 m4b_detect_sse41 m4b_detect_avx512vl_dq m4b_detect_bmi2 m4b_cstr_eq m4b_cstr_len m4b_write_u64 m4b_print_gc_stats m4b_gc_kv m4b_parse_cli_dashdash m4b_run_cli_call rt_gc_entry rt_call_clo rt_tail_guard rt_tail_guard_ret rt_tail_guard_chk rt_x64_wr_slow rt_x64_u8_copy_fast rt_x64_u8_copy_avx512 rt_x64_sys_time_ns rt_call_clo_vec rt_catch_barrier rt_bad_ret rt_unwind_return rt_b_xa_try rt_try_catch rt_m4b_ur_arena_r15 rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_sb_catch rt_crc32c_hw rt_sandbox_worker_main rt_w2s_jit_cli_exec rt_w2s_jit_cli_cleanup rt_b_xa_jit_call xa_init_program rt_w2s_unwind_try_jit rt_thr_pthread_start rt_sha256_blocks_shani rt_sha1_blocks_shani rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes256_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes256_cbc_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_adler32_hw rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_cg3_probe rt_crc32_ieee_hw rt_media_hw_probe rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_poly1305_x64 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_keccak4x_hw rt_ntt_avx2 rt_pqmul_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_amm_ifma20_hw rt_mont_amm_ifma40_hw rt_mont_amm_ifma20_x2_hw rt_mont_gather_zmm_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 rt_bytes_notstr rt_f64_xmm0_to_int " (cat " " nm " ") 0) 0)
       (and (fx>= (len nm) 12) (equal (sub nm 0 12) "rt_err_i64_r"))))
 
 ;; Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
 ;; allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 (def- xav-fp-hw-avx2-stub-p ((nm str)) -> bool
-  (or (equal nm "rt_aead_aes128_gcm_hw") (equal nm "rt_aead_aes256_gcm_hw")
-      (equal nm "rt_aead_aes256_gcm_siv_hw") (equal nm "rt_aead_chacha20_avx2")
-      (equal nm "rt_aead_chacha20_avx512") (equal nm "rt_aead_chacha20_block_hw")
-      (equal nm "rt_aead_chacha20_xor_hw") (equal nm "rt_argon2_fill_block_avx2")
-      (equal nm "rt_argon2_fill_block_avx512") (equal nm "rt_sha512_blocks_hw")
-      (equal nm "rt_sha512_blocks_avx512") (equal nm "rt_keccak1x_avx512")
-      (equal nm "rt_keccak1x_absorb_avx512") (equal nm "rt_keccak4x_hw")
-      (equal nm "rt_ntt_avx2") (equal nm "rt_pqmul_avx2")
-      (equal nm "rt_ecc_lookup_hw") (equal nm "rt_p384_lookup_hw")
-      (equal nm "rt_mont_gather_hw") (equal nm "rt_mont_gather_zmm_hw")
-      (equal nm "rt_mont_amm_ifma20_hw") (equal nm "rt_mont_amm_ifma40_hw") (equal nm "rt_mont_amm_ifma20_x2_hw")
-      (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw") (equal nm "rt_crc32c_hw")
-      (equal nm "rt_x64_u8_copy_fast") (equal nm "rt_x64_u8_copy_avx512")))
+  (fx>= (string-find " rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes256_gcm_siv_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_argon2_fill_block_avx2 rt_argon2_fill_block_avx512 rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_keccak4x_hw rt_ntt_avx2 rt_pqmul_avx2 rt_ecc_lookup_hw rt_p384_lookup_hw rt_mont_gather_hw rt_mont_gather_zmm_hw rt_mont_amm_ifma20_hw rt_mont_amm_ifma40_hw rt_mont_amm_ifma20_x2_hw rt_adler32_hw rt_crc32_ieee_hw rt_crc32c_hw rt_x64_u8_copy_fast rt_x64_u8_copy_avx512 " (cat " " nm " ") 0) 0))
 
 ;; Known trusted HW stubs gated by their own CPUID BMI2/ADX probe (AEAD/SHA-512/ECC/ModExp/LEB128), allowed `'bmi2`.
 (def- xav-fp-hw-bmi2-stub-p ((nm str)) -> bool
-  (or (equal nm "rt_aead_chacha20_avx2") (equal nm "rt_aead_chacha20_avx512") (equal nm "rt_aead_poly1305_x64")
-      (equal nm "rt_sha512_blocks_hw") (equal nm "rt_sha512_blocks_avx512")
-      (equal nm "rt_fe25519_mul_hw") (equal nm "rt_fe25519_sq_hw")
-      (equal nm "rt_p256_mont_mul_hw") (equal nm "rt_p256_mont_sq_hw")
-      (equal nm "rt_p384_mont_mul_hw") (equal nm "rt_p384_mont_sq_hw")
-      (equal nm "rt_mont_mul_hw") (equal nm "rt_mont_sqr_hw")
-      (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")))
+  (fx>= (string-find " rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_poly1305_x64 rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_mont_mul_hw rt_mont_sqr_hw rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 " (cat " " nm " ") 0) 0))
+
+;; Known trusted HW stubs gated by their own CPUID SSSE3 probe (SHA-NI/AEAD/ChaCha20/Adler32), allowed `'ssse3`.
+(def- xav-fp-hw-ssse3-stub-p ((nm str)) -> bool
+  (fx>= (string-find " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_aead_aes256_gcm_siv_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_adler32_hw " (cat " " nm " ") 0) 0))
 
 ;; Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
 ;; gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
 (def- xav-fp-hw-avx2-rt-p ((nm str)) -> bool
-  (or (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw")
-      (equal nm "rt_r4_byte_op_hw") (equal nm "rt_r4_swizzle4_hw")
-      (equal nm "rt_r4_deinterleave_hw") (equal nm "rt_r4_interleave_hw")
-      (equal nm "rt_r4_resample_h_hw")
-      (equal nm "rt_r4_resample_v16_hw")
-      (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
-      (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
+  (fx>= (string-find " rt_adler32_hw rt_crc32_ieee_hw rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw " (cat " " nm " ") 0) 0))
 
 ;; Template-pinned `rt` AVX-512 HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
 ;; AVX-512 modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
@@ -1287,7 +1240,8 @@
         ((not (equal (car ir) "")) (vec (car ir) nil nil nil))
         ((and (eq (at it 1) 'stub) (not (null fpx))
               (not (and (or (eq fpx 'avx2) (eq fpx 'avx512)) (xav-fp-hw-avx2-stub-p nm)))
-              (not (and (eq fpx 'bmi2) (xav-fp-hw-bmi2-stub-p nm))))
+              (not (and (eq fpx 'bmi2) (xav-fp-hw-bmi2-stub-p nm)))
+              (not (and (eq fpx 'ssse3) (xav-fp-hw-ssse3-stub-p nm))))
          (vec (cat "stub " nm " contains forbidden FMA/F16C instruction") nil nil nil))
         ((and (not (null rk)) (or (xav-fp-overlap-flag-p ra mw g-fma) (xav-fp-overlap-flag-p ra mw g-f16))
               (or (eq rk 'lea) (and (not det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
@@ -1499,6 +1453,8 @@
          (vec (cat nm "@" (str (at ins 0)) ": unguarded F16C instruction (never excused by fpre)") nil))
         ((and (eq fpx 'sse41) (fx= (fxand gm 4) 0))
          (vec (cat nm "@" (str (at ins 0)) ": unguarded SSE4.1 roundsd instruction (never excused by fpre)") nil))
+        ((and (eq fpx 'ssse3) (fx= hw-vec 0) (fx= (fxand hw-mode 8) 0) (fx= (fxand gm 4) 0))
+         (vec (cat nm "@" (str (at ins 0)) ": unguarded SSSE3 pshufb instruction (never excused by fpre)") nil))
         ((and (eq fpx 'bmi2) (not hw-bmi) (fx= (fxand gm 16) 0))
          (vec (cat nm "@" (str (at ins 0)) ": unguarded BMI2 instruction (never excused by fpre)") nil))
         ((and (eq fpx 'tzcnt) (fx= (fxand gm 16) 0))
@@ -1936,11 +1892,12 @@
         (vec (at r1 0) states-v p0)
         (let* ((sts1 (xav-fp-guard-wl (at r1 2) ins-v ni o2i (at r1 1) g-fma g-f16 g-s41 g-512 g-bmi call-ok-m))
                (has-int (not (null (get-or ent-m nm nil))))
-               (hw-mode (fxor (cond ((and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm)) 2)
-                                    ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx512-rt-p nm)) 2)
-                                    ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm)) 1)
-                                    (t 0))
-                              (if (and (eq (at it 1) 'stub) (xav-fp-hw-bmi2-stub-p nm)) 4 0)))
+               (hw-mode (fxor (fxor (cond ((and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm)) 2)
+                                          ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx512-rt-p nm)) 2)
+                                          ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm)) 1)
+                                          (t 0))
+                                    (if (and (eq (at it 1) 'stub) (xav-fp-hw-bmi2-stub-p nm)) 4 0))
+                              (if (and (eq (at it 1) 'stub) (xav-fp-hw-ssse3-stub-p nm)) 8 0)))
                (fr (xav-fp-check-item-fpx ins-v sts1 0 ni nm nil hw-mode)))
           (if (not (equal (at fr 0) ""))
             (vec (at fr 0) states-v p0)
@@ -2987,8 +2944,22 @@
          (e2 (if (equal e1 "") (xav-fp-u-run-cases (xav-fp-u-call-cases st g-fma tgt fma-ret)) e1))
          (e3 (if (equal e2 "") (xav-fp-u-hw-mid-tests st evex-pmovusdw-ret) e2))
          (e4 (if (equal e3 "") (xav-fp-u-run-cases (xav-fp-u-straddle-cases st g-fma g-512)) e3))
-         (e5 (if (equal e4 "") (xav-fp-u-run-cases (xav-fp-u-wide-mem-rej-cases st g-fma g-512)) e4)))
-    (if (equal e5 "") (xav-fp-u-run-cases (xav-fp-u-boundary-cases st g-fma g-512)) e5)))
+         (e5 (if (equal e4 "") (xav-fp-u-run-cases (xav-fp-u-wide-mem-rej-cases st g-fma g-512)) e4))
+         (e6 (if (equal e5 "") (xav-fp-u-run-cases (xav-fp-u-ssse3-cases st g-f16 g-s41)) e5)))
+    (if (equal e6 "") (xav-fp-u-run-cases (xav-fp-u-boundary-cases st g-fma g-512)) e6)))
+
+;; Decoder unit-test cases for SSSE3 `pshufb` (`66 0F 38 00`) guard enforcement.
+(def- xav-fp-u-ssse3-cases ((st i64) (g-f16 i64) (g-s41 i64)) -> list
+  (let ((psh-ret (xav-fp-u-bytes '(102 15 56 0 193 195) nil)))
+    (list (list "ssse3-stub" "xa_init_program" 'stub psh-ret "contains forbidden FMA/F16C instruction")
+          (list "ssse3-shani-stub-ok" "rt_sha256_blocks_shani" 'stub psh-ret "GUARDED")
+          (list "ssse3-pshufb-unguarded" "xfn_u" 'user psh-ret "unguarded SSSE3 pshufb instruction")
+          (list "ssse3-pshufb-wrong-flag" "xfn_u" 'user
+                (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-f16)
+                     (xav-fp-u-bytes '(77 133 219 117 1 195) nil) psh-ret) "unguarded SSSE3 pshufb instruction")
+          (list "ssse3-pshufb-guarded" "xfn_u" 'user
+                (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-s41)
+                     (xav-fp-u-bytes '(77 133 219 117 1 195) nil) psh-ret) "GUARDED"))))
 
 ;; Run a list of `(tag nm kd raw want)` direct decoder unit cases; return "" on all-pass or first failure message.
 (def- xav-fp-u-run-cases ((cs list)) -> str

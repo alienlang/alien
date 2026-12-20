@@ -1735,6 +1735,18 @@
                      (t st))))
          (->> st1 (xa-be-a64-e5 mop rd ra rb rc) (xa-be-a64-store-gpr dst-xloc rd)))))))
 
+;; Lower 16-byte `v.shufb` (`(vec i8 16)`) to NEON `TBL Vd.16B, {Vn.16B}, Vm.16B` (`v-tbl1-16b`).
+(def- xa-be-a64-emit-vshufb16 (ins ctx st)
+  (let* ((args (xa-air-inst-args ins)) (data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
+         (d0-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) loc-map vmap fr))
+         (dx (xa-be-a64-op-fpr-id d0-xloc)) (rd (if (fx>= dx 0) dx 30))
+         (op-a (nth 0 args)) (op-b (nth 1 args))
+         (ra0 (xa-be-a64-op-fpr-reg op-a loc-map vmap fr)) (rb0 (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+         (s0 (if (fx>= ra0 0) st (xa-be-a64-load-op-fpr op-a 30 loc-map vmap fr data-map st)))
+         (s1 (if (fx>= rb0 0) s0 (xa-be-a64-load-op-fpr op-b 31 loc-map vmap fr data-map s0)))
+         (s2 (xa-be-a64-e4 'v-tbl1-16b rd (if (fx>= ra0 0) ra0 30) (if (fx>= rb0 0) rb0 31) s1)))
+    (if (fx= dx rd) s2 (xa-be-a64-store-fpr d0-xloc rd fr s2))))
+
 ;; Mark fused intermediate instructions `i+1 .. i+skip-1` for translation-validation evidence dumps.
 (def- xa-be-a64-ev-mark-fused-n (ctx i skip st)
   (if (fx<= skip 1) st (xa-be-a64-ev-mark-fused-n ctx (fx+ i 1) (fx- skip 1) (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st))))
@@ -1777,7 +1789,10 @@
   (let* ((st (xa-be-a64-ev-mark ctx i (xa-dws-x64-ckpt-at insts i st0)))
          (rem (fx- n i)))
     (if (not (and (fx= c0 108) (fx>= rem 3) (fx> (len op0) 2)))
-      (xa-be-a64-lower-blk-insts-fuse insts i n bstart air-fn ctx st ins op0 c0)
+      (if (and (fx= c0 118) (equal op0 "v.shufb") (pairp (xa-air-inst-dsts ins))
+               (fx= (xa-be-x64-v-bytes (xa-air-v-param-type (car (xa-air-inst-dsts ins)))) 16))
+        (xa-be-a64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx (xa-be-a64-emit-vshufb16 ins ctx st))
+        (xa-be-a64-lower-blk-insts-fuse insts i n bstart air-fn ctx st ins op0 c0))
       (let* ((c2 (char-code-at op0 2))
              (mhit
                (case c2
@@ -2472,7 +2487,7 @@
               (xa-be-a64-chk-reg31-p (nth 3 ins)) (xa-be-a64-chk-reg31-p (nth 4 ins)))
        errs
        (cons (cat "invalid NEON 3-reg operand at #" (str idx)) errs)))
-    ((v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d)
+    ((v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-tbl1-16b)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins)))
        errs

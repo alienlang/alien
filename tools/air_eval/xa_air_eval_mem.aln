@@ -1969,6 +1969,7 @@
     (("rt_b_u8_vec_copy_str" "rt_fbip_u8_vec_copy_str") (cons 3 u8-vec-copy-str))
     (("rt_b_u8_vec_copy_str_2d" "rt_fbip_u8_vec_copy_str_2d") (cons 5 u8-vec-copy-str-2d))
     (("rt_b_u8_vec_blit_2d" "rt_fbip_u8_vec_blit_2d") (cons 8 u8-vec-blit-2d))
+    (("rt_b_u8_vec_swizzle16" "rt_fbip_u8_vec_swizzle16") (cons 6 u8-vec-swizzle16))
     ("rt_b_bytes_sha256_slice" (cons 4 bytes-sha256-slice))
     ("rt_b_u64" (cons 1 u64))
     ("rt_b_u64_to_i64" (cons 1 u64->i64))
@@ -2125,9 +2126,9 @@
     (("bytes-xxh64-low" "rt_b_bytes_xxh64_low") '("rt_b_bytes_xxh64_low" 4 xxh64-low))
     (else nil)))
 
-;; Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
-;; integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
-;; XXH64 is arena-wrapped like every interpreted allocation.
+;; Interpret the range hashes like the native rt_w1d_xxh_entry: a string or u8-vec ("Expected string"), then three
+;; exact integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a
+;; BigInt XXH64 is arena-wrapped like every interpreted allocation.
 (def xaire-byte-xxh ((op sym) (args xaae-any-list) (dgen xaae-gen-set) (astk xaae-arena-stack) (mem xaae-mem-map))
   (bind (ok-s s) (xaire-deref-mem (nth 0 args) dgen mem)
     (bind (ok-a a) (xaire-deref-mem (nth 1 args) dgen mem)
@@ -2138,7 +2139,7 @@
             ((null ok-a) (values nil a))
             ((null ok-b) (values nil b))
             ((null ok-k) (values nil k))
-            ((not (stringp s)) (values nil (list 'trap "type" "Expected string")))
+            ((not (or (stringp s) (u8-vecp s))) (values nil (list 'trap "type" "Expected string")))
             ((not (and (integerp a) (integerp b) (integerp k))) (values nil (list 'trap "type" "Expected integer")))
             ((or (not (fixnump a)) (not (fixnump b)) (< a 0) (< b a) (> b (len s)))
              (values nil (list 'trap "bounds" "Index out of bounds")))

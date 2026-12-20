@@ -2599,11 +2599,13 @@
                      (ns-p 'wasm-ns)
                      ((xa-air-v-has-attr-p fattrs "loop-opt") t) (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
-         (st0a (xa-air-h2l-st-set-o2
-                 (xa-air-h2l-st-set-elidebox
-                   (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st uvals0 blkidx subst0) kmap1 data-map)
-                   elide-m)
-                 o2-p))
+         (st0a (xa-air-h2l-st-set-x64
+                 (xa-air-h2l-st-set-o2
+                   (xa-air-h2l-st-set-elidebox
+                     (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st uvals0 blkidx subst0) kmap1 data-map)
+                     elide-m)
+                   o2-p)
+                 (and (not wasm-p) (not (xa-air-v-has-attr-p fattrs "tgt-a64")))))
          (lc (nth 3 sr))
          (st0l (xa-air-h2l-st-set-localf st0a (if (fx= (map-len lc) 0) lc (xa-air-h2l-localf-prune blocks 0 nb lc))))
          (st0v (if (null vsr)

@@ -2191,6 +2191,89 @@
       ir
       (xa-md-intern-rw ir (xa-md-intern-assign (reverse rev) (fx+ (car sc) 1) (map)) fname nil))))
 
+;; True when every byte in `s[i..end)` is in `0..15` or `128..255` (so raw SSSE3 `pshufb` needs no `0x70` bias).
+(def- xa-be-x64-pshufb-bytes-clean-p (s (i i64) (end i64)) -> bool
+  (if (fx>= i end) t
+    (let ((b (char-code-at s i)))
+      (if (or (fx< b 16) (fx>= b 128)) (xa-be-x64-pshufb-bytes-clean-p s (fx+ i 1) end) nil))))
+
+;; Resolve an SSA `base` operand (peeling up to 2 `h.refine` hops) to a static immutable string payload in `data-map`, or nil.
+(def- xa-be-x64-pshufb-const-str (opnd blocks valtbl data-map (hops i64))
+  (if (or (fx< hops 0) (null data-map) (not (eq (xa-air-v-op-tag opnd) 'var))) nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 opnd) valtbl)))
+      (if (not (and (pairp ve) (numberp (nth 3 ve)) (fx>= (nth 3 ve) 0) (fx>= (nth 4 ve) 0))) nil
+        (let* ((ins (xa-air-v-inst-at (xa-air-blk-insts (xa-air-v-blk-at blocks (nth 3 ve))) (nth 4 ve)))
+               (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+          (cond
+            ((and (equal op "h.refine") (pairp as))
+             (xa-be-x64-pshufb-const-str (car as) blocks valtbl data-map (fx- hops 1)))
+            ((and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-data))
+             (let ((ent (get data-map (xa-air-v-op-arg1 (car as)))))
+               (if (and (pairp ent) (or (equal (nth 0 ent) "string") (equal (nth 0 ent) "bytes")) (stringp (nth 1 ent)))
+                 (nth 1 ent) nil)))
+            (t nil)))))))
+
+;; True when `op-m` is a `v.load` from a static string in `data-map` whose accessed bytes all lie in `0..15` or `128..255`.
+(def- xa-be-x64-vshufb16-clean-p (op-m air-fn data-map) -> bool
+  (if (not (eq (xa-air-v-op-tag op-m) 'var)) nil
+    (let* ((valtbl (xa-air-fn-valtbl air-fn)) (blocks (xa-air-fn-blocks air-fn))
+           (ve (xa-air-v-val-entry (xa-air-v-op-arg1 op-m) valtbl)))
+      (if (not (and (pairp ve) (equal (str (nth 5 ve)) "v.load") (numberp (nth 3 ve)) (fx>= (nth 3 ve) 0) (fx>= (nth 4 ve) 0))) nil
+        (let* ((ins (xa-air-v-inst-at (xa-air-blk-insts (xa-air-v-blk-at blocks (nth 3 ve))) (nth 4 ve)))
+               (as (xa-air-inst-args ins))
+               (rem (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (cdr as) as))
+               (s (if (and (pairp rem) (pairp (cdr rem)))
+                    (xa-be-x64-pshufb-const-str (nth 0 rem) blocks valtbl data-map 2) nil)))
+          (if (or (null s) (fx< (len s) 16)) nil
+            (let* ((oo (nth 1 rem)) (ext (cdr (cdr rem))) (d0 (xa-be-x64-v-ext-disp ext)) (sc (xa-be-x64-v-ext-sc ext)))
+              (if (and (eq (xa-air-v-op-tag oo) 'imm-i) (fx= sc 0))
+                (let ((bo (- (+ (xa-air-v-op-arg1 oo) d0) 14)))
+                  (and (>= bo 0) (<= (+ bo 16) (len s)) (xa-be-x64-pshufb-bytes-clean-p s bo (+ bo 16))))
+                (and (fx<= (len s) 4096) (xa-be-x64-pshufb-bytes-clean-p s 0 (len s)))))))))))
+
+;; Lower 16-byte `v.shufb` (`(vec i8 16)`) with exact `out[k] = (m[k] < 16) ? a[m[k]] : 0` semantics on baseline SSSE3.
+(def xa-be-x64-emit-vshufb16 (ins air-fn ctx st)
+  (let* ((args (xa-air-inst-args ins))
+         (dsts (xa-air-inst-dsts ins))
+         (data-map (at ctx 1))
+         (loc-map (at ctx 2))
+         (vmap (at ctx 3))
+         (fr (at ctx 4))
+         (d0-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name (car dsts)) loc-map vmap fr))
+         (op-a (nth 0 args))
+         (op-m (nth 1 args)))
+    (if (xa-be-x64-vshufb16-clean-p op-m air-fn data-map)
+      (xa-be-x64-emit-xmm-binop-ex 156 d0-xloc op-a op-m loc-map vmap fr data-map st "i64" nil t)
+      (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
+             (ax (xa-be-x64-v-op-xid op-a loc-map vmap fr))
+             (mx (xa-be-x64-v-op-xid op-m loc-map vmap fr))
+             (tc (xa-be-x64-pick-xmm-temp fr (list dx ax mx)))
+             (tm (if (fx>= mx 0) mx (xa-be-x64-pick-xmm-temp fr (list dx ax mx tc))))
+             (rd
+               (cond
+                 ((fx>= dx 0) dx)
+                 ((fx>= mx 0) (xa-be-x64-pick-xmm-temp fr (list dx ax mx tc)))
+                 (t tm)))
+             (need-tm (or (fx< mx 0) (fx< dx 0)))
+             (tsav (if (fx< mx 0) tm rd))
+             (tmp0 (xa-be-x64-fr-tmp0 fr))
+             (tmp1 (xa-be-x64-fr-tmp1 fr))
+             (s0 (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tc st))
+             (s1 (if need-tm (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp1 tsav s0) s0))
+             (s2 (->> s1
+                   (xa-be-x64-emit '(4 11 8102099357864587376))
+                   (xa-be-x64-emit (list 79 tc 11))
+                   (xa-be-x64-emit (list 85 tc tc))))
+             (s3 (if (fx>= mx 0) s2 (xa-be-x64-load-op-xmm-typed op-m "i64" tm loc-map vmap fr data-map s2)))
+             (s4 (->> s3
+                   (xa-be-x64-emit (list 179 tc tm))
+                   (xa-be-x64-emit (list 364 tc tm))
+                   (xa-be-x64-load-op-xmm-typed op-a "i64" rd loc-map vmap fr data-map)
+                   (xa-be-x64-emit (list 156 rd tc))
+                   (xa-be-x64-store-xmm d0-xloc rd fr)))
+             (s5 (if need-tm (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tsav tmp1 s4) s4)))
+        (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tc tmp0 s5)))))
+
 ;;; ----------------------------------------------------------------------------
 ;;; Whole-Frame Strided AVX-512BW + AVX2 YUV420 / NV12 / NV21 Kernels
 ;;; ----------------------------------------------------------------------------
