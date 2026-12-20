@@ -1697,7 +1697,7 @@
          (gdefs0 (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil))
          (gdefs (if otel-p (cons "alien_otel_after_fork" gdefs0) gdefs0))
          (opts (list (cons 'lib-p t) (cons 'lib-pfx "") (cons 'minos (xa-obj-parse-ver minos))
-                     (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
+                     (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split)) (cons 'ro-ok-p t)))
          (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td opts)))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td)))) (if apple-p
       (let ((pb (xa-obj-prune-bss-bundle bundle)))

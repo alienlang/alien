@@ -1010,17 +1010,18 @@
 ;; matching `xa-dwa-mark-call-brackets` semantics for closed `stp x29, x30, [sp, #-16]!; bl; ldp x29, x30, [sp], #16`.
 (def- xa-dwo-m-cb-call-ok-p (text p1 a-lo a-hi mrel prim-m)
   (let* ((pk1 (xa-dwa-decode text p1 a-hi))
-         (k1 (xa-dwc-pk-kind pk1)) (a1 (xa-dwc-pk-arg pk1)))
-    (if (not (fx= k1 18)) nil
-      (cond
-        ((fx= a1 (xa-dwc-no-target)) t)
-        ((and (not (null mrel)) (has mrel p1))
-         (let ((tv (get mrel p1)))
-           (or (not (numberp tv)) (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv))))
-        ((and (null mrel) (fx= a1 -4)) t)
-        (t
-         (let ((tv (fx+ (fx+ p1 4) a1)))
-           (or (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv))))))))
+         (k1 (xa-dwc-pk-kind pk1))
+         (a1 (xa-dwc-pk-arg pk1)))
+    (cond
+      ((not (fx= k1 18)) nil)
+      ((fx= a1 (xa-dwc-no-target)) t)
+      ((and (not (null mrel)) (has mrel p1))
+       (let ((tv (get mrel p1)))
+         (or (not (numberp tv)) (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv))))
+      ((and (null mrel) (fx= a1 -4)) t)
+      (t
+       (let ((tv (fx+ (fx+ p1 4) a1)))
+         (or (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv)))))))
 
 ;; Precompute `cb-ldp-m` (`p+8 -> t`) in strict O(a-hi - a-lo) for every closed 3-word call bracket
 ;; `stp x29, x30, [sp, #-16]!; bl/blr; ldp x29, x30, [sp], #16` where neither `p+4` nor `p+8` is in `br-tgts-m`,
@@ -1241,30 +1242,32 @@
                  ((or ovf-in (eq v0 'overflow)) 0)
                  ((vecp v0) (xa-dwc-merge (at v0 0) in0))
                  (t (xa-dwo-m-vis-join v0 in0)))))
-    (if (or ovf-in (eq v0 'overflow) (not (null (get oent1 pos))) (not (xa-dwo-m-known-non-entry-p jst0)))
-      (let ((has-sv0 (or (eq in0 'ovf0) in0-sv0 prev-sv0)))
-        (vec (if has-sv0 'overflow-sv0 'overflow) (if has-sv0 'ovf0 'ovf)
-             (put own-m pos (cons 'many 0)) oent1 t))
-      (if (not in0-ne)
-        (let* ((oe (get own-m pos))
-               (cur-own (if (null oe) nil (car oe)))
-               (sd (if (vecp v0) (at v0 2) nil)))
-          (vec (if (vecp v0) v0 (vec jst0 cur-own sd prev-sv0)) jst0 own-m oent1 nil))
-        (let* ((own0 (xa-dwo-m-record-own own-m pos root-s0 in0))
-               (own1 (xa-dwo-m-record-own own0 pos root-s0 jst0))
-               (cur-own (car (get own1 pos)))
-               (cs-conf (and (not (fx= (xa-dwc-st-csm jst0) 0))
-                             (null (xa-dwo-m-cs-for-owners cur-own rcsm))))
-               (jst (if cs-conf (xa-dwc-st-with-csm jst0 0) jst0))
-               (own2 (if cs-conf (xa-dwo-m-record-own own1 pos root-s0 jst) own1))
-               (sd (if (vecp v0) (or (at v0 2) (not hop)) (not hop)))
-               (sv0 (or prev-sv0 in0-sv0))
-               (changed (or (not (vecp v0))
-                            (not (fx= jst (at v0 0)))
-                            (not (equal cur-own (at v0 1)))
-                            (not (eq sd (at v0 2)))
-                            (not (eq sv0 (at v0 3))))))
-          (vec (vec jst cur-own sd sv0) jst own2 oent1 changed))))))
+    (cond
+      ((or ovf-in (eq v0 'overflow) (not (null (get oent1 pos))) (not (xa-dwo-m-known-non-entry-p jst0)))
+       (let ((has-sv0 (or (eq in0 'ovf0) in0-sv0 prev-sv0)))
+         (vec (if has-sv0 'overflow-sv0 'overflow) (if has-sv0 'ovf0 'ovf)
+              (put own-m pos (cons 'many 0)) oent1 t)))
+      ((not in0-ne)
+       (let* ((oe (get own-m pos))
+              (cur-own (if (null oe) nil (car oe)))
+              (sd (if (vecp v0) (at v0 2) nil)))
+         (vec (if (vecp v0) v0 (vec jst0 cur-own sd prev-sv0)) jst0 own-m oent1 nil)))
+      (t
+       (let* ((own0 (xa-dwo-m-record-own own-m pos root-s0 in0))
+              (own1 (xa-dwo-m-record-own own0 pos root-s0 jst0))
+              (cur-own (car (get own1 pos)))
+              (cs-conf (and (not (fx= (xa-dwc-st-csm jst0) 0))
+                            (null (xa-dwo-m-cs-for-owners cur-own rcsm))))
+              (jst (if cs-conf (xa-dwc-st-with-csm jst0 0) jst0))
+              (own2 (if cs-conf (xa-dwo-m-record-own own1 pos root-s0 jst) own1))
+              (sd (if (vecp v0) (or (at v0 2) (not hop)) (not hop)))
+              (sv0 (or prev-sv0 in0-sv0))
+              (changed (or (not (vecp v0))
+                           (not (fx= jst (at v0 0)))
+                           (not (equal cur-own (at v0 1)))
+                           (not (eq sd (at v0 2)))
+                           (not (eq sv0 (at v0 3))))))
+         (vec (vec jst cur-own sd sv0) jst own2 oent1 changed))))))
 
 ;; True when `pos` matches `root-cs-rec`'s completing callee-save store with valid incoming frame state (`fp == fp-d`
 ;; suffices for `x29`-based saves with `fp-d >= 0`, allowing `sub sp, sp, Xm, ext`; `sp`-relative saves require exact `sp`).
@@ -1497,11 +1500,12 @@
 
 ;; Exact O(hi4 - lo) Minimax Peak map `m-map[w] = min_{pi: lo ~> w} max(pi)` over `[lo, hi4)`.
 (def- xa-dwo-m-minimax-peak (sctx lim m-map wait)
-  (if (fx>= lim (at sctx 2)) m-map
-    (if (or (fx= lim (at sctx 1)) (and (has wait lim) (not (has m-map lim))))
-      (let ((r (xa-dwo-m-minimax-dfs sctx lim (list lim) m-map wait)))
-        (xa-dwo-m-minimax-peak sctx (fx+ lim 4) (car r) (cdr r)))
-      (xa-dwo-m-minimax-peak sctx (fx+ lim 4) m-map wait))))
+  (cond
+    ((fx>= lim (at sctx 2)) m-map)
+    ((or (fx= lim (at sctx 1)) (and (has wait lim) (not (has m-map lim))))
+     (let ((r (xa-dwo-m-minimax-dfs sctx lim (list lim) m-map wait)))
+       (xa-dwo-m-minimax-peak sctx (fx+ lim 4) (car r) (cdr r))))
+    (t (xa-dwo-m-minimax-peak sctx (fx+ lim 4) m-map wait))))
 
 ;; Compute synthetic split seed for locally unreachable word `p` inside a kept FDE interval:
 ;; - `nil` when dead/padding or a known-non-entry `own-m`-only state with `sv < 0` (mid-prologue `bl`-clobbered `x30`).
@@ -1526,14 +1530,16 @@
 ;; Pass 1 (`inf-cuts`): scan `p = lo + 4 .. hi4 - 4` with `vis` initialized to `m-map`, recording each unreachable live
 ;; start `p -> synth-seed` and marking its local reach inside `[p, hi4)` to prevent over-splitting.
 (def- xa-dwo-m-inf-cuts-scan (sctx p hi4 ent-st root-cs-m vis inf-cuts)
-  (if (fx>= p hi4) inf-cuts
-    (if (has vis p)
-      (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts)
-      (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
-        (if (null sd)
-          (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts)
-          (let ((vis1 (xa-dwo-m-local-reach (at sctx 0) p hi4 (at sctx 3) (list p) vis)))
-            (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis1 (put inf-cuts p sd))))))))
+  (cond
+    ((fx>= p hi4) inf-cuts)
+    ((has vis p)
+     (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts))
+    (t
+     (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
+       (if (null sd)
+         (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts)
+         (let ((vis1 (xa-dwo-m-local-reach (at sctx 0) p hi4 (at sctx 3) (list p) vis)))
+           (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis1 (put inf-cuts p sd))))))))
 
 ;; Pass 2 (Backward Cascade Sweep): scan `p = hi4 - 4` down to `lo + 4` maintaining `cur-hi`, emitting every `inf-cuts`
 ;; word AND every word whose Minimax Peak `M(p) >= cur-hi` (cascading any arbitrary depth in one O(hi - lo) pass).
@@ -1555,15 +1561,17 @@
 ;; Fail-closed fallback (only reachable at `depth <= 0` on adversarial >=9-layer interleaved weaves): split every live
 ;; word `p` in `[p, hi4)` so zero live instructions can ever lose their required CFA row.
 (def- xa-dwo-m-split-all-live (sctx p hi4 ent-st root-cs-m add-m init-st-m)
-  (if (fx>= p hi4) (cons add-m init-st-m)
-    (if (has add-m p)
-      (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m)
-      (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
-        (if (null sd)
-          (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m)
-          (let ((add1 (put add-m p t))
-                (ist1 (if (not (null (cdr sd))) (put init-st-m p (cdr sd)) init-st-m)))
-            (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add1 ist1)))))))
+  (cond
+    ((fx>= p hi4) (cons add-m init-st-m))
+    ((has add-m p)
+     (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m))
+    (t
+     (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
+       (if (null sd)
+         (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m)
+         (let ((add1 (put add-m p t))
+               (ist1 (if (not (null (cdr sd))) (put init-st-m p (cdr sd)) init-st-m)))
+           (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add1 ist1)))))))
 
 (def- xa-dwo-m-split-sub-list (text ss hi mrel ent-st own-m oent-m root-cs-m add-m init-st-m depth)
   (if (null ss)
@@ -1944,7 +1952,7 @@
          (nsyms (xa-list-len sym-list2))
          (str-off (fx+ sym-off (fx* nsyms 16)))
          (st-res (xa-macho-build-strtab sym-list2 1 (list (bytes-byte 0)) nil))
-         (sects (list (vec "__text" "__TEXT" 0 text-sz hsz 4 trel-off tn 2147484672)
+         (sects (list (vec "__text" "__TEXT" 0 text-sz hsz (at orig 15) trel-off tn 2147484672)
                       (if (null ro) nil (vec "__const" "__TEXT" ro-addr (string-length ro-bytes) ro-off 4 0 0 0))
                       (vec "__data" "__DATA" data-addr data-sz data-off 4 drel-off dn 0)
                       (vec "__bss" "__DATA" new-bss-addr bss-sz 0 4 0 0 1)
@@ -2096,7 +2104,7 @@
            (orig (vec (xa-dwo-rd b 24 4) (substring b (fx+ 344 d) (fx+ 368 d)) (substring b (fx+ 392 d) (fx+ 472 d)) text data
                       bss-addr bss-sz tpad data-addr n-trel
                       (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) "")
-                      n-drel (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) "") leaf ro-rec))
+                      n-drel (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) "") leaf ro-rec (xa-dwo-rd b 156 4)))
            (dw (vec ab-b (at dw0 0) (at dw0 2) (at dw0 4) (at dw0 6) (at fr0 0) (at dw0 8)
                     (xa-dwo-m-enc-rel (at dw0 1)) (xa-dwo-m-enc-rel (at dw0 3)) (xa-dwo-m-enc-rel (at dw0 5))
                     (xa-dwo-m-enc-rel (at dw0 7)) (xa-dwo-m-enc-rel frels) (xa-dwo-m-enc-rel (at dw0 9)) (at dw0 10) eh-m)))
@@ -2368,7 +2376,7 @@
            (str-off2 (fx+ sym-off2 (fx* nsyms2 16)))
            (st-res (xa-macho-build-strtab sym-list 1 (list (bytes-byte 0)) nil))
            (sects (xa-be-leaf-drop-nils
-                    (list (vec "__text" "__TEXT" 0 text-sz hsz 4 trel2 n-trel 2147484672)
+                    (list (vec "__text" "__TEXT" 0 text-sz hsz (xa-dwo-rd b 156 4) trel2 n-trel 2147484672)
                           (if (fx= rd 0) nil (vec "__const" "__TEXT" ro-addr ro-sz ro-off2 4 0 0 0))
                           (vec "__data" "__DATA" data-addr data-sz data-off2 4 drel2 n-drel 0)
                           (vec "__bss" "__DATA" new-bss-addr bss-sz 0 4 0 0 1)

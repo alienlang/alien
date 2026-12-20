@@ -1527,11 +1527,11 @@
                     (t (error (cat "xa-be-a64-emit-obj-bundle: global symbol not defined: " (str lname))))))
                 (sym (if hid-p (list (nth 0 sym0) (nth 1 sym0) (nth 2 sym0) (nth 3 sym0) (nth 4 sym0) 'hidden) sym0)))
            (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons sym acc))))))))
-;; True when raw 32-bit word `w` encodes an AArch64 PC-relative branch (`b`, `bl`, `b.cond`, `cbz/cbnz`, `tbz/tbnz`)
-;; or PC-relative address/literal load (`adr`, `adrp`, `ldr (literal)`).
+;; True when raw 32-bit word `w` encodes an AArch64 PC-relative branch (`b`, `bl`, `b.cond`/`bc.cond`, `cbz/cbnz`,
+;; `tbz/tbnz`) or PC-relative address/literal load (`adr`, `adrp`, `ldr (literal)`).
 (def- xa-be-a64-raw-br-p (w)
   (or (fx= (fxand w 2080374784) 335544320)
-      (fx= (fxand w 4278190096) 1409286144)
+      (fx= (fxand w 4278190080) 1409286144)
       (fx= (fxand w 2113929216) 872415232)
       (fx= (fxand w 2113929216) 905969664)
       (fx= (fxand w 520093696) 268435456)
@@ -1960,20 +1960,82 @@
 (def- xa-be-a64-seed-root-aligns (rv i n acc)
   (if (fx>= i n) acc
     (xa-be-a64-seed-root-aligns rv (fx+ i 1) n (cons (fx+ (fx* (i64-vec-ref rv i) 128) 4) acc))))
-;; Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function alignment directives on Mach-O & ELF64 `--function-sections`.
-;; Zero HAMT allocation when no alignment directive emits non-zero padding.
-(def- xa-be-a64-collect-pad-ends-ext (forms (pos i64) all-align-p acc)
+;; Collect exact `{entry_off -> pad_bytes}` provenance for contiguous dead inter-function alignment directive runs
+;; on Mach-O & ELF64 `--function-sections`: preserves `run` across deferred `(lbl ...)` forms (matching
+;; `xa-be-a64-layout-loop`, which binds pending labels at the next real instruction, never inside padding)
+;; and resets `run` at any real instruction; zero HAMT allocation when no padding is emitted.
+(def- xa-be-a64-collect-pad-ends-ext (forms (pos i64) (run i64) all-align-p acc)
   (if (null forms)
     acc
     (let* ((f (car forms))
            (op (car f))
            (sz (xa-be-a64-form-size f pos))
            (is-pad (if all-align-p (or (eq op 'align16-pad) (eq op 'align8) (eq op 'align16) (eq op 'align32)) (eq op 'align16-pad)))
-           (acc1 (if (and is-pad (fx> pos 0) (fx> sz 0))
-                   (put (if (null acc) (map) acc) (fx+ pos sz) sz)
+           (run1 (cond (is-pad (fx+ run sz)) ((eq op 'lbl) run) (t 0)))
+           (end-pos (fx+ pos sz))
+           (acc1 (if (and is-pad (fx> run1 0) (fx> end-pos run1))
+                   (put (if (null acc) (map) acc) end-pos run1)
                    acc)))
-      (xa-be-a64-collect-pad-ends-ext (cdr forms) (fx+ pos sz) all-align-p acc1))))
-(def xa-be-a64-collect-pad-ends (forms (pos i64) acc) (xa-be-a64-collect-pad-ends-ext forms pos nil acc))
+      (xa-be-a64-collect-pad-ends-ext (cdr forms) end-pos run1 all-align-p acc1))))
+(def xa-be-a64-collect-pad-ends (forms (pos i64) acc) (xa-be-a64-collect-pad-ends-ext forms pos 0 nil acc))
+;; Encode AArch64 `code-forms` + pre-laid-out `data-forms`/`bss` into a relocatable ObjBundle.
+;; Shared by the initial pass and the optional post-coalescing Apple Mach-O `--function-sections` re-encode pass.
+(def- xa-be-a64-encode-bundle-core (code-forms coal-root-lbls data-forms data-lbls bss-pairs bss-lbls bss-size
+                                    d-defs b-defs global-defs ext-syms ext-set0 tgt-desc opts apple-p lib-p gc-sec-p)
+  (let* ((cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
+         (text-lbls (nth 1 cinfo))
+         (wcode (nth 2 cinfo))
+         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (root-offs (if (and gc-sec-p (not apple-p))
+                      (i64-vec-from-list
+                        (xa-macho-sort-ints-asc
+                          (xa-be-a64-collect-root-offs-g resolved-globals
+                            (xa-be-a64-collect-root-offs-w wcode text-lbls '(0)))))
+                      nil))
+         (cres (xa-be-a64-obj-encode-code-gc wcode 0 text-lbls data-lbls bss-lbls ext-set0 apple-p root-offs nil nil ext-syms))
+         (text-bytes (nth 0 cres))
+         (all-exts (nth 2 cres))
+         (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls ext-set0 nil nil))
+         (data-bytes (car dres))
+         ;; Numeric AIR block labels referenced by relocations get local `.Lxa_blk_<n>` defs (ELF64 and Mach-O).
+         (tmap (xa-obj-map-num-trelocs (nth 1 cres) text-lbls data-lbls (map) nil nil))
+         (dmap (xa-obj-map-num-drelocs (cdr dres) text-lbls data-lbls (nth 2 tmap) (nth 1 tmap) nil))
+         (text-relocs (nth 0 tmap))
+         (data-relocs (nth 0 dmap))
+         (t-defs (xa-be-a64-obj-collect-defs wcode 'text text-lbls 'func (map) nil))
+         (local-defs (xa-append-fast t-defs (xa-append-fast d-defs (xa-append-fast b-defs (reverse (nth 1 dmap))))))
+         (os (xa-tgt-os tgt-desc))
+         (obj-fmt (xa-tgt-obj-fmt tgt-desc))
+         (lib-pfx (xa-be-a64-obj-opt opts 'lib-pfx ""))
+         (minos (xa-be-a64-obj-opt opts 'minos 0))
+         (sdk (xa-be-a64-obj-opt opts 'sdk 0))
+         (pad-ends (if (or apple-p gc-sec-p) (xa-be-a64-collect-pad-ends-ext wcode 0 0 gc-sec-p nil) nil))
+         (bundle (xa-obj-mk-bundle "aarch64" os obj-fmt lib-p lib-pfx minos sdk
+                   text-bytes data-bytes bss-size text-relocs data-relocs local-defs resolved-globals all-exts)))
+    (xa-obj-set-a64-gc-roots (xa-obj-set-pad-ends bundle pad-ends)
+      (cond
+        ((and gc-sec-p (not apple-p))
+         (cons 'a64-enc
+           (i64-vec-from-list
+             (xa-macho-sort-ints-asc
+               (xa-be-a64-align-pts wcode 0 (xa-be-a64-seed-root-aligns root-offs 0 (i64-vec-len root-offs) nil))))))
+        ((and gc-sec-p apple-p)
+         (let ((cr-offs (if (null coal-root-lbls) nil
+                          (xa-be-a64-collect-root-offs-g resolved-globals
+                            (xa-be-a64-mc-resolve-lbls coal-root-lbls text-lbls '(0)))))
+               (al-pts (xa-be-a64-align-pts wcode 0 nil)))
+           (cons (list 'macho-gc (xa-be-a64-max-text-align-log2 wcode 2)
+                   (if (null al-pts) nil (i64-vec-from-list (reverse al-pts))))
+                 cr-offs)))
+        (apple-p
+         (let ((al-pts (xa-be-a64-align-pts wcode 0 nil)))
+           (if (null al-pts) nil
+             (cons (list 'macho-al (xa-be-a64-max-text-align-log2 wcode 2)
+                     (i64-vec-from-list (reverse al-pts)))
+                   nil))))
+        (t nil))
+      (and (not (null root-offs)) (fx> (i64-vec-len root-offs) 1)))))
+
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 (def xa-be-a64-emit-obj-bundle (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)
   (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
@@ -1987,15 +2049,13 @@
                         code-forms0))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (lib-p (xa-be-a64-obj-opt opts 'lib-p nil))
+         (ro-ok-p (xa-be-a64-obj-opt opts 'ro-ok-p nil))
          (gc-sec-p (and lib-p (xa-tgt-gc-sec-p tgt-desc)))
          (gset0 (if (and gc-sec-p (not (xa-obj-leaf-short-catch-p tgt-desc))) (xa-be-a64-gdef-lbl-set global-defs (map)) nil))
          (lbl-sid0 (if (not (null gset0)) (xa-be-a64-index-fn-lbls code-forms1 0 nil nil gset0 (map)) nil))
-         (code-forms (if (not (null lbl-sid0))
-                       (xa-be-a64-widen-cross-br-loop code-forms1 0 nil gset0 lbl-sid0 nil)
-                       code-forms1))
-         (cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
-         (text-lbls (nth 1 cinfo))
-         (wcode (nth 2 cinfo))
+         (code-forms2 (if (not (null lbl-sid0))
+                        (xa-be-a64-widen-cross-br-loop code-forms1 0 nil gset0 lbl-sid0 nil)
+                        code-forms1))
          (dlay (xa-be-a64-layout-loop data-forms 0 0 nil (map)))
          (data-lbls (cdr dlay))
          (extra-bss0 (xa-be-a64-obj-opt opts 'bss-lbls nil))
@@ -2004,46 +2064,429 @@
                       extra-bss0))
          (bss-pairs (cons (cons "xa_bss_base" 0) extra-bss))
          (bss-lbls (xa-o2-fwd-alist-to-map bss-pairs (map)))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
-         (root-offs (if (and gc-sec-p (not apple-p))
-                      (i64-vec-from-list
-                        (xa-macho-sort-ints-asc
-                          (xa-be-a64-collect-root-offs-g resolved-globals
-                            (xa-be-a64-collect-root-offs-w wcode text-lbls '(0)))))
-                      nil))
          (ext-set0 (xa-obj-x64-str-set ext-syms (map)))
-         (cres (xa-be-a64-obj-encode-code-gc wcode 0 text-lbls data-lbls bss-lbls ext-set0 apple-p root-offs nil nil ext-syms))
-         (text-bytes (nth 0 cres))
-         (all-exts (nth 2 cres))
-         (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls ext-set0 nil nil))
-         (data-bytes (car dres))
-         ;; Numeric AIR block labels referenced by relocations get local `.Lxa_blk_<n>` defs (ELF64 and Mach-O).
-         (tmap (xa-obj-map-num-trelocs (nth 1 cres) text-lbls data-lbls (map) nil nil))
-         (dmap (xa-obj-map-num-drelocs (cdr dres) text-lbls data-lbls (nth 2 tmap) (nth 1 tmap) nil))
-         (text-relocs (nth 0 tmap))
-         (data-relocs (nth 0 dmap))
-         (t-defs (xa-be-a64-obj-collect-defs wcode 'text text-lbls 'func (map) nil))
          (d-defs (if (xa-be-a64-has-a32-p data-forms)
                    (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil)
                    (xa-be-a64-obj-data-defs data-forms data-lbls (map) nil nil)))
          (b-defs (xa-be-a64-obj-collect-bss-defs bss-pairs (map) nil))
-         (local-defs (xa-append-fast t-defs (xa-append-fast d-defs (xa-append-fast b-defs (reverse (nth 1 dmap))))))
-         (os (xa-tgt-os tgt-desc))
-         (obj-fmt (xa-tgt-obj-fmt tgt-desc))
-         (lib-pfx (xa-be-a64-obj-opt opts 'lib-pfx ""))
-         (minos (xa-be-a64-obj-opt opts 'minos 0))
-         (sdk (xa-be-a64-obj-opt opts 'sdk 0))
-         (pad-ends (if (or apple-p gc-sec-p) (xa-be-a64-collect-pad-ends-ext wcode 0 gc-sec-p nil) nil))
-         (bundle (xa-obj-mk-bundle "aarch64" os obj-fmt lib-p lib-pfx minos sdk
-                   text-bytes data-bytes bss-size text-relocs data-relocs local-defs resolved-globals all-exts)))
-    (xa-obj-set-a64-gc-roots (xa-obj-set-pad-ends bundle pad-ends)
-      (if (and gc-sec-p (not apple-p))
-        (cons 'a64-enc
-          (i64-vec-from-list
-            (xa-macho-sort-ints-asc
-              (xa-be-a64-align-pts wcode 0 (xa-be-a64-seed-root-aligns root-offs 0 (i64-vec-len root-offs) nil)))))
-        nil)
-      (and (not (null root-offs)) (fx> (i64-vec-len root-offs) 1)))))
+         (b0 (xa-be-a64-encode-bundle-core code-forms2 nil data-forms data-lbls bss-pairs bss-lbls bss-size
+               d-defs b-defs global-defs ext-syms ext-set0 tgt-desc opts apple-p lib-p gc-sec-p))
+         (b1 (if (and gc-sec-p apple-p (not (null lbl-sid0)))
+               (let ((mcoal (xa-be-a64-macho-coal-code code-forms2 b0 global-defs gset0 ro-ok-p)))
+                 (if (null (cdr mcoal))
+                   b0
+                   (xa-be-a64-encode-bundle-core (car mcoal) (cdr mcoal) data-forms data-lbls bss-pairs bss-lbls bss-size
+                     d-defs b-defs global-defs ext-syms ext-set0 tgt-desc opts apple-p lib-p gc-sec-p)))
+               b0)))
+    (if ro-ok-p (xa-obj-mark-ro-ok b1) b1)))
+;; Build an AArch64 ObjBundle and emit it directly to Mach-O64 file `out-path` in memory (preserving HAMT fields such as `pad-ends`),
+;; returning the built bundle.
+(def xa-be-a64-emit-macho-file (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts out-path) !fs-rw
+  (let ((b (xa-be-a64-emit-obj-bundle code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)))
+    (progn (xa-obj-macho-emit-file b out-path) b)))
+;; True when `code-forms` or `global-defs` contains raw/pre-offset items that forbid Mach-O liveness reordering.
+(def- xa-be-a64-mc-unsafe-p (forms gdefs)
+  (cond
+    ((pairp gdefs)
+     (let ((g (car gdefs)))
+       (if (and (pairp g) (fx>= (xa-list-len g) 5) (numberp (xa-obj-sym-off g)))
+         t (xa-be-a64-mc-unsafe-p forms (cdr gdefs)))))
+    ((null forms) nil)
+    (t (let ((f (car forms)))
+         (if (or (not (pairp f)) (eq (car f) 'bytes) (eq (car f) 'u64)
+                 (and (eq (car f) 'raw-u32) (xa-be-a64-raw-br-p (cadr f))))
+           t (xa-be-a64-mc-unsafe-p (cdr forms) nil))))))
+;; True when `op` is a code alignment directive that should travel with the function label it precedes.
+(def- xa-be-a64-mc-align-op-p (op)
+  (or (eq op 'align8) (eq op 'align16) (eq op 'align16-pad) (eq op 'align32)))
+;; True when `op` is an unconditional AArch64 control-flow terminator (no fall-through into the next chunk).
+(def- xa-be-a64-mc-term-op-p (op)
+  (or (eq op 'ret) (eq op 'b) (eq op 'b-far) (eq op 'br) (eq op 'brk)))
+;; Partition `code-forms` into indivisible self-contained function chunks, mirroring `xa-be-a64-index-fn-lbls`
+;; and `xa-macho-scan-spans`: consecutive leading `(lbl ...)` + `align*` forms stay buffered in `pend` and travel
+;; together with the function they precede when `pend` contains a function-root label after an unconditional
+;; terminator; any explicit `(nop)` clears `last-term`, and if the final chunk lacks a proven terminator (or has
+;; dangling EOF forms in `pend`), bail out (`nil`) so reordering can never turn a trailing chunk into a fall-through.
+(def- xa-be-a64-mc-split-code (forms cur pend has-root last-term gset acc)
+  (if (null forms)
+    (if (and (pairp cur) (or (not last-term) (pairp pend)))
+      nil
+      (let ((c1 (xa-rev-prepend (reverse pend) cur)))
+        (reverse (if (null c1) acc (cons (reverse c1) acc)))))
+    (let* ((f (car forms)) (op (car f)))
+      (cond
+        ((xa-be-a64-mc-align-op-p op)
+         (xa-be-a64-mc-split-code (cdr forms) cur (cons f pend) has-root last-term gset acc))
+        ((eq op 'lbl)
+         (let ((r1 (or has-root (and (stringp (cadr f)) (xa-be-a64-fn-root-lbl-g-p (cadr f) gset)))))
+           (xa-be-a64-mc-split-code (cdr forms) cur (cons f pend) r1 last-term gset acc)))
+        ((and has-root (pairp cur) last-term)
+         (xa-be-a64-mc-split-code (cdr forms) (cons f pend) nil nil (xa-be-a64-mc-term-op-p op) gset
+           (cons (reverse cur) acc)))
+        (t
+         (xa-be-a64-mc-split-code (cdr forms) (cons f (xa-rev-prepend (reverse pend) cur))
+           nil nil (xa-be-a64-mc-term-op-p op) gset acc))))))
+;; Return the preferred entry label of chunk `forms` (first function-root label in its leading label/align run,
+;; falling back to the first label in `forms`, or nil).
+(def- xa-be-a64-mc-first-lbl-go (forms gset fb)
+  (if (null forms) fb
+    (let* ((f (car forms)) (op (car f)))
+      (cond
+        ((xa-be-a64-mc-align-op-p op) (xa-be-a64-mc-first-lbl-go (cdr forms) gset fb))
+        ((eq op 'lbl)
+         (let ((nm (cadr f)))
+           (if (and (stringp nm) (xa-be-a64-fn-root-lbl-g-p nm gset)) nm
+             (xa-be-a64-mc-first-lbl-go (cdr forms) gset (if (null fb) nm fb)))))
+        (t fb)))))
+;; Return the entry label name of chunk `forms`, or nil if none.
+(def- xa-be-a64-mc-first-lbl (forms gset) (xa-be-a64-mc-first-lbl-go forms gset nil))
+;; Record all leading entry labels (at offset 0 before the first real instruction) of chunk `forms` into `entry-m`
+;; iff that leading run contains a `xa-be-a64-fn-root-lbl-g-p` label (which places that offset in Mach-O `cands-vec`).
+(def- xa-be-a64-mc-mark-entry-lbls-go (forms acc has-r gset entry-m)
+  (if (null forms) (if has-r (xa-be-a64-mc-put-lbls acc entry-m) entry-m)
+    (let* ((f (car forms)) (op (car f)))
+      (cond
+        ((xa-be-a64-mc-align-op-p op) (xa-be-a64-mc-mark-entry-lbls-go (cdr forms) acc has-r gset entry-m))
+        ((eq op 'lbl)
+         (let ((nm (cadr f)))
+           (xa-be-a64-mc-mark-entry-lbls-go (cdr forms) (cons nm acc)
+             (or has-r (and (stringp nm) (xa-be-a64-fn-root-lbl-g-p nm gset))) gset entry-m)))
+        (t (if has-r (xa-be-a64-mc-put-lbls acc entry-m) entry-m))))))
+;; Insert every label name in `lbls` into map `m`.
+(def- xa-be-a64-mc-put-lbls (lbls m)
+  (if (null lbls) m (xa-be-a64-mc-put-lbls (cdr lbls) (put m (car lbls) t))))
+;; Record leading entry labels of chunk `forms` into `entry-m`.
+(def- xa-be-a64-mc-mark-entry-lbls (forms gset entry-m) (xa-be-a64-mc-mark-entry-lbls-go forms nil nil gset entry-m))
+;; Build entry-label membership map across all `n-t` text chunks.
+(def- xa-be-a64-mc-all-entry-lbls (nodes-v i n-t gset entry-m)
+  (if (fx>= i n-t) entry-m
+    (xa-be-a64-mc-all-entry-lbls nodes-v (fx+ i 1) n-t gset
+      (xa-be-a64-mc-mark-entry-lbls (vec-ref nodes-v i) gset entry-m))))
+;; True when `op` is a non-relocated short PC-relative branch that creates a Mach-O span if crossing chunks.
+(def- xa-be-a64-mc-short-pcrel-p (op)
+  (case op ((bcond cbz cbnz tbz tbnz) t) (else nil)))
+;; True when `op` emits a direct AArch64 `B`/`BL` word (including widened `*-far` conditionals) whose Mach-O span
+;; merges across chunks whenever its target is a non-root interior label not in `cands-vec`.
+(def- xa-be-a64-mc-br-op-p (op)
+  (case op ((b bl b-far bcond-far cbz-far cbnz-far tbz-far tbnz-far) t) (else nil)))
+;; Record cross-chunk span-creating edges from chunk `u` into `!i64-vec` `mend` (`mend[min(u,v)] = max(..., max(u,v))`),
+;; setting sentinel slot `mend[n-t] = 1` whenever any edge is recorded (zero consing, O(E) in-place).
+(def- xa-be-a64-mc-scan-xint-chunk (forms u n-t owner-m entry-m gset (mend !i64-vec)) -> !i64-vec
+  (if (null forms) mend
+    (let* ((f (car forms)) (op (car f))
+           (ref (xa-be-a64-mc-form-ref f))
+           (v (if (null ref) nil (get owner-m ref))))
+      (if (and (numberp v) (fx< v n-t) (not (fx= v u))
+               (or (xa-be-a64-mc-short-pcrel-p op)
+                   (and (xa-be-a64-mc-br-op-p op)
+                        (not (or (and (stringp ref) (xa-be-a64-fn-root-lbl-g-p ref gset)) (has entry-m ref))))))
+        (let* ((lo (if (fx< u v) u v))
+               (hi (if (fx> u v) u v))
+               (prev (i64-vec-ref mend lo)))
+          (xa-be-a64-mc-scan-xint-chunk (cdr forms) u n-t owner-m entry-m gset
+            (i64-vec-set (if (fx> hi prev) (i64-vec-set mend lo hi) mend) n-t 1)))
+        (xa-be-a64-mc-scan-xint-chunk (cdr forms) u n-t owner-m entry-m gset mend)))))
+;; Scan all text chunks `0..n-t-1` to fill span upper-bound array `mend` in O(N + E) time.
+(def- xa-be-a64-mc-scan-xint-all (tv i n-t owner-m entry-m gset (mend !i64-vec)) -> !i64-vec
+  (if (fx>= i n-t) mend
+    (xa-be-a64-mc-scan-xint-all tv (fx+ i 1) n-t owner-m entry-m gset
+      (xa-be-a64-mc-scan-xint-chunk (vec-ref tv i) i n-t owner-m entry-m gset mend))))
+;; Sweep `tv[0..n-t-1]` with interval upper-bound vector `mend`, merging any overlapping `[lo..hi]` span
+;; into one contiguous indivisible chunk so reordering can never widen a Mach-O merge span.
+(def- xa-be-a64-mc-sweep-merge (tv i n-t mend cur-hi cur-forms acc)
+  (if (fx>= i n-t)
+    (reverse acc)
+    (let* ((me (i64-vec-ref mend i))
+           (hi1 (if (fx> me cur-hi) me cur-hi))
+           (cf1 (xa-rev-prepend (vec-ref tv i) cur-forms)))
+      (if (fx>= i hi1)
+        (xa-be-a64-mc-sweep-merge tv (fx+ i 1) n-t mend (fx+ i 1) nil (cons (reverse cf1) acc))
+        (xa-be-a64-mc-sweep-merge tv (fx+ i 1) n-t mend hi1 cf1 acc)))))
+;; Merge contiguous text chunks spanned by any cross-chunk interior branch or short PC-relative branch (O(N + E)).
+(def- xa-be-a64-mc-merge-xint (tchunks gset)
+  (let* ((tv (apply vec tchunks))
+         (n-t (vec-len tv))
+         (owner-m (xa-be-a64-mc-index-all tv 0 n-t (map)))
+         (entry-m (xa-be-a64-mc-all-entry-lbls tv 0 n-t gset (map)))
+         (mend (xa-be-a64-mc-scan-xint-all tv 0 n-t owner-m entry-m gset (i64-vec-make (fx+ n-t 1) 0))))
+    (if (fx= (i64-vec-ref mend n-t) 0)
+      tchunks
+      (xa-be-a64-mc-sweep-merge tv 0 n-t mend 0 nil nil))))
+;; True when any `.text` or `.data` relocation targets a `'text` symbol with a non-zero addend (forbids text reordering;
+;; exact `=` handles 64-bit bignum addends cleanly without fixnum errors).
+(def- xa-be-a64-mc-has-text-addend-p (trels drels)
+  (cond
+    ((pairp trels)
+     (let ((r (car trels)))
+       (if (and (or (eq (xa-obj-tr-skind r) 'text) (equal (xa-obj-tr-skind r) "text"))
+                (not (= (xa-obj-tr-addend r) 0)))
+         t (xa-be-a64-mc-has-text-addend-p (cdr trels) drels))))
+    ((pairp drels)
+     (let ((r (car drels)))
+       (if (and (or (eq (xa-obj-dr-skind r) 'text) (equal (xa-obj-dr-skind r) "text"))
+                (not (= (xa-obj-dr-addend r) 0)))
+         t (xa-be-a64-mc-has-text-addend-p nil (cdr drels)))))
+    (t nil)))
+;; Collect byte offsets of all defined `'data` symbols in `defs` into map `m`.
+(def- xa-be-a64-mc-dsym-offs (defs m)
+  (if (null defs) m
+    (let* ((d (car defs)) (sec (xa-obj-sym-sec d)))
+      (xa-be-a64-mc-dsym-offs (cdr defs)
+        (if (or (eq sec 'data) (equal sec "data")) (put m (xa-obj-sym-off d) t) m)))))
+;; Filter `xa-obj-gc-data-roots` vector `dv` to offsets that actually host a `'data` symbol (always keeping 0),
+;; matching Mach-O's emitted primary `__DATA,__data` atoms 1-for-1 (even across alignment gaps).
+(def- xa-be-a64-mc-filter-droots (dv i n dsym-m acc)
+  (if (fx>= i n) (i64-vec-from-list (reverse acc))
+    (let ((off (i64-vec-ref dv i)))
+      (xa-be-a64-mc-filter-droots dv (fx+ i 1) n dsym-m
+        (if (or (fx= off 0) (has dsym-m off)) (cons off acc) acc)))))
+;; Binary search ascending `droots` within inclusive bracket `[lo, hi]` for largest index with `droots[idx] <= off`.
+(def- xa-be-a64-mc-bsearch (droots off lo hi)
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+      (if (fx<= (i64-vec-ref droots mid) off)
+        (xa-be-a64-mc-bsearch droots off mid hi)
+        (xa-be-a64-mc-bsearch droots off lo (fx- mid 1))))))
+;; Exponentially gallop forward from `lo` (`step = 1, 2, 4, ...`) to bracket `off` tightly in `O(log delta)` steps,
+;; then binary-search `[lo, hi]`: strictly `O(N + D)` across any sorted sequence (even skipping atoms) and `O(N log D)` worst-case.
+(def- xa-be-a64-mc-gallop (droots n-d off lo step)
+  (let ((hi (fx+ lo step)))
+    (cond
+      ((fx>= hi n-d) (xa-be-a64-mc-bsearch droots off lo (fx- n-d 1)))
+      ((fx<= (i64-vec-ref droots hi) off) (xa-be-a64-mc-gallop droots n-d off hi (fxshl step 1)))
+      (t (xa-be-a64-mc-bsearch droots off lo (fx- hi 1))))))
+;; Find owner data-root index for byte offset `off` in ascending `droots`, returning `(idx . next-di)`.
+;; O(1) when `off` stays in `droots[di]`; exponential galloping forward gives strictly O(N + D) on any sorted
+;; query sequence (including sparse/every-other-atom queries), with O(log D) binary search on backward queries
+;; so worst-case arbitrary query order is strictly O(N log D).
+(def- xa-be-a64-mc-droots-adv (droots n-d di off)
+  (cond
+    ((or (fx< di 0) (fx>= di n-d) (fx< off (i64-vec-ref droots di)))
+     (let ((idx (xa-obj-elf-gc-idx droots off))) (cons idx idx)))
+    ((or (fx>= (fx+ di 1) n-d) (fx< off (i64-vec-ref droots (fx+ di 1))))
+     (cons di di))
+    (t (let ((idx (xa-be-a64-mc-gallop droots n-d off (fx+ di 1) 1)))
+         (cons idx idx)))))
+;; Register every `'data` symbol in `defs` into `owner-m` under its exact Mach-O `__DATA,__data` atom node `n-t + idx`
+;; in O(S + D) on any sorted offsets (O(S log D) worst-case on arbitrary query order via binary-search fallback).
+(def- xa-be-a64-mc-index-data-syms (defs n-t droots n-d di owner-m)
+  (if (null defs) owner-m
+    (let* ((d (car defs)) (sec (xa-obj-sym-sec d)))
+      (if (or (eq sec 'data) (equal sec "data"))
+        (let ((st (xa-be-a64-mc-droots-adv droots n-d di (xa-obj-sym-off d))))
+          (xa-be-a64-mc-index-data-syms (cdr defs) n-t droots n-d (cdr st)
+            (put owner-m (xa-obj-sym-name d) (fx+ n-t (car st)))))
+        (xa-be-a64-mc-index-data-syms (cdr defs) n-t droots n-d di owner-m)))))
+;; Build outgoing neighbor lists for data atoms `n-t .. n-t + n-d - 1` directly from post-rodata-split `drelocs`
+;; in O(R + D) on any sorted offsets (O(R log D) worst-case on arbitrary query order via binary-search fallback).
+(def- xa-be-a64-mc-drel-edges (drels n-t droots n-d di owner-m seen-e dadj-m)
+  (if (null drels) dadj-m
+    (let* ((r (car drels))
+           (st (xa-be-a64-mc-droots-adv droots n-d di (xa-obj-dr-off r)))
+           (u (fx+ n-t (car st)))
+           (di1 (cdr st))
+           (v (get owner-m (xa-obj-dr-sname r)))
+           (ek (if (numberp v) (fx+ (fxshl u 24) v) -1)))
+      (if (and (numberp v) (not (fx= v u)) (not (has seen-e ek)))
+        (xa-be-a64-mc-drel-edges (cdr drels) n-t droots n-d di1 owner-m (put seen-e ek t)
+          (put dadj-m u (cons v (get dadj-m u))))
+        (xa-be-a64-mc-drel-edges (cdr drels) n-t droots n-d di1 owner-m seen-e dadj-m)))))
+;; Append data-atom adjacency lists `n-t .. n-t + n-d - 1` from `dadj-m` onto reversed list `acc`.
+(def- xa-be-a64-mc-append-dadj (i end dadj-m acc)
+  (if (fx>= i end) (apply vec (reverse acc))
+    (xa-be-a64-mc-append-dadj (fx+ i 1) end dadj-m (cons (get dadj-m i) acc))))
+;; Return the single label operand referenced by an AArch64 code or data form, or nil.
+(def- xa-be-a64-mc-form-ref (f)
+  (let ((op (car f)))
+    (case op
+      ((bl b b-far u64-lbl addr) (cadr f))
+      ((u64) (if (stringp (cadr f)) (cadr f) nil))
+      ((bcond bcond-far cbz cbnz cbz-far cbnz-far adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl
+        adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl) (nth 2 f))
+      ((tbz tbnz tbz-far tbnz-far adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl) (nth 3 f))
+      (else nil))))
+;; Register every `(lbl nm)` in text node `u`'s forms into `owner-m` (mapping numeric `<n>` also to `.Lxa_blk_<n>`).
+(def- xa-be-a64-mc-index-node (forms u owner-m)
+  (if (null forms) owner-m
+    (let ((f (car forms)))
+      (if (eq (car f) 'lbl)
+        (let* ((nm (cadr f))
+               (m1 (put owner-m nm u)))
+          (xa-be-a64-mc-index-node (cdr forms) u
+            (if (numberp nm) (put m1 (cat ".Lxa_blk_" (str nm)) u) m1)))
+        (xa-be-a64-mc-index-node (cdr forms) u owner-m)))))
+;; Register label ownership for every text node `i..n-1` in `nodes-v`.
+(def- xa-be-a64-mc-index-all (nodes-v i n owner-m)
+  (if (fx>= i n) owner-m
+    (xa-be-a64-mc-index-all nodes-v (fx+ i 1) n (xa-be-a64-mc-index-node (vec-ref nodes-v i) i owner-m))))
+;; Collect deduplicated outgoing neighbor node IDs (`v != u`) for text node `u`.
+(def- xa-be-a64-mc-node-adj (forms u owner-m seen acc)
+  (if (null forms) acc
+    (let* ((ref (xa-be-a64-mc-form-ref (car forms)))
+           (v (if (null ref) nil (get owner-m ref))))
+      (if (and (numberp v) (not (fx= v u)) (not (has seen v)))
+        (xa-be-a64-mc-node-adj (cdr forms) u owner-m (put seen v t) (cons v acc))
+        (xa-be-a64-mc-node-adj (cdr forms) u owner-m seen acc)))))
+;; Build reversed adjacency list for text nodes `0..n-t-1`, then append data-atom lists `n-t..n-tot-1`.
+(def- xa-be-a64-mc-build-adj (tv i n-t n-tot owner-m dadj-m acc)
+  (if (fx>= i n-t)
+    (xa-be-a64-mc-append-dadj n-t n-tot dadj-m acc)
+    (xa-be-a64-mc-build-adj tv (fx+ i 1) n-t n-tot owner-m dadj-m
+      (cons (xa-be-a64-mc-node-adj (vec-ref tv i) i owner-m (map) nil) acc))))
+;; Extract external BFS root node IDs and `ext-node-m` from `global-defs` via `owner-m`.
+(def- xa-be-a64-mc-ext-roots (gdefs owner-m seen acc)
+  (if (null gdefs) (cons (reverse acc) seen)
+    (let* ((g (car gdefs))
+           (hid-p (and (pairp g) (eq (car g) 'hidden) (stringp (cdr g))))
+           (lname (cond (hid-p (cdr g))
+                        ((stringp g) g)
+                        ((and (pairp g) (fx>= (xa-list-len g) 5))
+                         (if (stringp (xa-obj-sym-off g)) (xa-obj-sym-off g) (xa-obj-sym-name g)))
+                        ((pairp g) (cdr g))
+                        (t nil)))
+           (u (if (null lname) nil (get owner-m lname))))
+      (if (and (numberp u) (not (has seen u)))
+        (xa-be-a64-mc-ext-roots (cdr gdefs) owner-m (put seen u t) (cons u acc))
+        (xa-be-a64-mc-ext-roots (cdr gdefs) owner-m seen acc)))))
+;; Tail-recursive DFS setting 1 bit in flat `8 * n-tot` `!i64-vec` `rbits` (`8 x 32 = 256` bits per node)
+;; in strict O(1) per edge with zero per-visit string/map allocation.
+(def- xa-be-a64-mc-dfs-bits (stk ns adj-v w bit (rbits !i64-vec)) -> !i64-vec
+  (cond
+    ((pairp ns)
+     (let* ((v (car ns)) (idx (fx+ (fxshl v 3) w)) (old (i64-vec-ref rbits idx)))
+       (if (fx= (fxand old bit) 0)
+         (xa-be-a64-mc-dfs-bits (cons v stk) (cdr ns) adj-v w bit (i64-vec-set rbits idx (fxor old bit)))
+         (xa-be-a64-mc-dfs-bits stk (cdr ns) adj-v w bit rbits))))
+    ((pairp stk)
+     (xa-be-a64-mc-dfs-bits (cdr stk) (vec-ref adj-v (car stk)) adj-v w bit rbits))
+    (t rbits)))
+;; Run exact ReachSet bitset DFS across all external roots `roots` (`idx = 0..K-1`, `K <= 256`).
+(def- xa-be-a64-mc-all-dfs (roots idx adj-v (rbits !i64-vec)) -> !i64-vec
+  (if (null roots) rbits
+    (let* ((rt (car roots))
+           (w (fxshr idx 5))
+           (bit (fxshl 1 (fxand idx 31)))
+           (ridx (fx+ (fxshl rt 3) w))
+           (old (i64-vec-ref rbits ridx)))
+      (xa-be-a64-mc-all-dfs (cdr roots) (fx+ idx 1) adj-v
+        (if (fx= (fxand old bit) 0)
+          (xa-be-a64-mc-dfs-bits (list rt) nil adj-v w bit (i64-vec-set rbits ridx (fxor old bit)))
+          rbits)))))
+;; Format node `u`'s 256-bit ReachSet (`8` 32-bit words in `rbits`) into a canonical O(1) key (`""` if unreachable).
+(def- xa-be-a64-mc-reach-key (rbits u)
+  (let* ((b (fxshl u 3))
+         (w0 (i64-vec-ref rbits b)) (w1 (i64-vec-ref rbits (fx+ b 1)))
+         (w2 (i64-vec-ref rbits (fx+ b 2))) (w3 (i64-vec-ref rbits (fx+ b 3)))
+         (w4 (i64-vec-ref rbits (fx+ b 4))) (w5 (i64-vec-ref rbits (fx+ b 5)))
+         (w6 (i64-vec-ref rbits (fx+ b 6))) (w7 (i64-vec-ref rbits (fx+ b 7))))
+    (if (and (fx= w0 0) (fx= w1 0) (fx= w2 0) (fx= w3 0)
+             (fx= w4 0) (fx= w5 0) (fx= w6 0) (fx= w7 0))
+      ""
+      (cat (str w0) ":" (str w1) ":" (str w2) ":" (str w3) ":"
+           (str w4) ":" (str w5) ":" (str w6) ":" (str w7)))))
+;; Partition text chunks `0..n-t-1` stably by canonical ReachSet key, keeping every `N_EXT` chunk as a primary class head.
+(def- xa-be-a64-mc-group (i n-t rbits ext-m cls-ext cls-loc cls-ord)
+  (if (fx>= i n-t)
+    (list cls-ext cls-loc (reverse cls-ord))
+    (let* ((rk (xa-be-a64-mc-reach-key rbits i))
+           (is-ext (has ext-m i)))
+      (if is-ext
+        (if (has cls-ext rk)
+          (let ((ek (cat "E" (str i))))
+            (xa-be-a64-mc-group (fx+ i 1) n-t rbits ext-m (put cls-ext ek i) cls-loc (cons ek cls-ord)))
+          (xa-be-a64-mc-group (fx+ i 1) n-t rbits ext-m (put cls-ext rk i) cls-loc
+            (if (has cls-loc rk) cls-ord (cons rk cls-ord))))
+        (let ((prev (get cls-loc rk)))
+          (xa-be-a64-mc-group (fx+ i 1) n-t rbits ext-m cls-ext (put cls-loc rk (cons i prev))
+            (if (or (has cls-ext rk) (not (null prev))) cls-ord (cons rk cls-ord))))))))
+;; Compute maximum interior log2 alignment (2..5) required by any member chunk in `ms`.
+(def- xa-be-a64-mc-members-max-al (ms nodes-v cur)
+  (if (null ms) cur
+    (xa-be-a64-mc-members-max-al (cdr ms) nodes-v
+      (xa-be-a64-max-text-align-log2 (vec-ref nodes-v (car ms)) cur))))
+;; Prepend all forms of member chunks `ms` onto reversed accumulator `acc`.
+(def- xa-be-a64-mc-append-members (ms nodes-v acc)
+  (if (null ms) acc
+    (xa-be-a64-mc-append-members (cdr ms) nodes-v (xa-rev-prepend (vec-ref nodes-v (car ms)) acc))))
+;; Flatten grouped equivalence classes into `(cons reordered-code-forms class-root-lbls)`.
+;; Emits a dead inter-atom alignment directive (`align8`/`align16-pad`/`align32`) before any non-initial class
+;; containing an interior `align*` so its atom root satisfies `r mod A == 0` without ever merging distinct liveness classes.
+(def- xa-be-a64-mc-emit-classes (ord cls-ext cls-loc nodes-v gset forms-acc rlbls-acc)
+  (if (null ord)
+    (cons (reverse forms-acc) (reverse rlbls-acc))
+    (let* ((k (car ord))
+           (locs (reverse (get cls-loc k)))
+           (ms (if (has cls-ext k) (cons (get cls-ext k) locs) locs))
+           (rl (xa-be-a64-mc-first-lbl (vec-ref nodes-v (car ms)) gset))
+           (al (if (pairp forms-acc) (xa-be-a64-mc-members-max-al ms nodes-v 2) 2))
+           (acc0 (case al
+                   ((3) (cons '(align8) forms-acc))
+                   ((4) (cons '(align16-pad) forms-acc))
+                   ((5) (cons '(align32) forms-acc))
+                   (else forms-acc))))
+      (xa-be-a64-mc-emit-classes (cdr ord) cls-ext cls-loc nodes-v gset
+        (xa-be-a64-mc-append-members ms nodes-v acc0)
+        (if (null rl) rlbls-acc (cons rl rlbls-acc))))))
+;; Resolve equivalence-class root labels to byte offsets via `text-lbls`.
+(def- xa-be-a64-mc-resolve-lbls (lbls text-lbls acc)
+  (if (null lbls) acc
+    (let* ((info (get text-lbls (car lbls)))
+           (off (if (pairp info) (car info) info)))
+      (xa-be-a64-mc-resolve-lbls (cdr lbls) text-lbls
+        (if (numberp off) (cons off acc) acc)))))
+;; Lossless liveness-equivalence Mach-O `--function-sections` coalescer:
+;; uses the ACTUAL post-rodata-split bundle (`xa-obj-split-rodata-bundle` + `xa-obj-gc-data-roots`) so data-atom
+;; boundaries and `drelocs` match `xa-obj-macho-emit` 1-for-1, merges any cross-chunk Mach-O span before reordering,
+;; and groups non-external functions with identical external-export ReachSet into contiguous `N_ALT_ENTRY` atoms.
+;; Fails open to `(cons code-forms nil)` if unsafe, non-zero `.text` addends exist, or >256 external roots.
+(def- xa-be-a64-macho-coal-code (code-forms b0 global-defs gset ro-ok-p)
+  (if (xa-be-a64-mc-unsafe-p code-forms global-defs)
+    (cons code-forms nil)
+    (let* ((b0s (if ro-ok-p (cdr (xa-obj-split-rodata-bundle (xa-obj-mark-ro-ok b0))) b0))
+           (trels (xa-obj-b-trelocs b0s))
+           (drels (xa-obj-b-drelocs b0s)))
+      (if (xa-be-a64-mc-has-text-addend-p trels drels)
+        (cons code-forms nil)
+        (let* ((tchunks0 (xa-be-a64-mc-split-code code-forms nil nil nil nil gset nil))
+               (tchunks (if (fx< (xa-list-len tchunks0) 2) tchunks0 (xa-be-a64-mc-merge-xint tchunks0 gset)))
+               (n-t (xa-list-len tchunks)))
+          (if (or (fx< n-t 2) (null (xa-be-a64-mc-first-lbl (car tchunks) gset)))
+            (cons code-forms nil)
+            (let* ((tv (apply vec tchunks))
+                   (locals (xa-obj-b-locals b0s))
+                   (globals (xa-obj-b-globals b0s))
+                   (text-str (xa-obj-elf-payload-str (xa-obj-b-text b0s)))
+                   (data-sz (len (xa-obj-elf-payload-str (xa-obj-b-data b0s))))
+                   (droots (if (fx<= data-sz 0)
+                             (i64-vec-make 0 0)
+                             (let* ((dv (car (xa-obj-gc-data-roots locals globals trels drels text-str data-sz ro-ok-p nil)))
+                                    (dm (xa-be-a64-mc-dsym-offs globals (xa-be-a64-mc-dsym-offs locals (map)))))
+                               (xa-be-a64-mc-filter-droots dv 0 (i64-vec-len dv) dm nil))))
+                   (n-d (i64-vec-len droots))
+                   (n-tot (fx+ n-t n-d))
+                   (owner-t (xa-be-a64-mc-index-all tv 0 n-t (map)))
+                   (owner-m (if (fx= n-d 0)
+                              owner-t
+                              (xa-be-a64-mc-index-data-syms globals n-t droots n-d 0
+                                (xa-be-a64-mc-index-data-syms locals n-t droots n-d 0 owner-t))))
+                   (er (xa-be-a64-mc-ext-roots global-defs owner-m (map) nil))
+                   (roots (car er))
+                   (ext-m (cdr er))
+                   (n-r (xa-list-len roots)))
+              (if (or (fx= n-r 0) (fx> n-r 256))
+                (cons code-forms nil)
+                (let* ((dadj-m (if (fx= n-d 0) (map) (xa-be-a64-mc-drel-edges drels n-t droots n-d 0 owner-m (map) (map))))
+                       (adj-v (xa-be-a64-mc-build-adj tv 0 n-t n-tot owner-m dadj-m nil))
+                       (rbits (xa-be-a64-mc-all-dfs roots 0 adj-v (i64-vec-make (fxshl n-tot 3) 0)))
+                       (grp (xa-be-a64-mc-group 0 n-t rbits ext-m (map) (map) nil)))
+                  (xa-be-a64-mc-emit-classes (nth 2 grp) (nth 0 grp) (nth 1 grp) tv gset nil nil))))))))))
+;; Maximum required log2 alignment (2..5) across all `align*` directives in `forms`, for Mach-O `__TEXT,__text`.
+(def- xa-be-a64-max-text-align-log2 (forms (cur i64))
+  (if (null forms) cur
+    (let* ((op (car (car forms)))
+           (a (case op ((align8) 3) ((align16 align16-pad) 4) ((align32) 5) (else 2))))
+      (xa-be-a64-max-text-align-log2 (cdr forms) (if (fx> a cur) a cur)))))
 ;; Aligned positions of every `align*` directive in `forms`, encoded `pos * 128 + A`, for ELF64 `--function-sections`.
 (def- xa-be-a64-align-pts (forms (pos i64) acc)
   (if (null forms) acc
