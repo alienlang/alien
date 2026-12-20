@@ -35,9 +35,12 @@
     (anch bool) (lit str) (fixed-len i64) (exact-lit str) (alt-lits (vec str)) (cls-plus i64) (pf-sb i64-vec)
     (pfs sx/PfSpec) (fixed-caps i64-vec) (pf-kind i64) (onepass (? dfa/OnePass)) (dfa dfa/Dfa))
 
-  ;; One match: span [start, end) and text of the whole match, the (start, end) offsets of capture groups 1..n
-  ;; (-1 for a group that did not participate) and the searched subject.
-  (struct RegexMatch (start i64) (end i64) (text str) (groups i64-vec) (subject str))
+  ;; One match: span [start, end), capture group offsets 1..n (-1 if unset), and searched subject (text sliced lazily).
+  (struct RegexMatch (start i64) (end i64) (groups i64-vec) (subject str))
+
+  ;; Matched text slice s[start..end) computed on demand from the match's subject without per-match allocation in find-all.
+  (def regexmatch-text ((m RegexMatch)) -> str
+    (sub (regexmatch-subject m) (regexmatch-start m) (regexmatch-end m)))
 
   ;; Replacement template part: literal text or a group reference.
   (data Tp (TLit (s str)) (TRef (g i64)))
@@ -689,7 +692,7 @@
     (let* ((st (at mem best))
            (e (at mem (fx+ best 1)))
            (gv (if (fx<= k 2) empty-g (read-groups-vec mem (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0)))))
-      (make-regexmatch st e (sub s st e) gv s)))
+      (make-regexmatch st e gv s)))
 
   ;; Direct zero-intermediate-list search loop building RegexMatch values straight from mem (inlines 1-group copies).
   (def- find-all-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64) (empty-g i64-vec)
@@ -704,18 +707,18 @@
             (cond
               ((fx<= k 2)
                (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                              (cons (make-regexmatch st e (sub s st e) empty-g s) acc)))
+                              (cons (make-regexmatch st e empty-g s) acc)))
               ((fx= k 4)
                (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
                       (gv (put (put (i64-vec-make 2 0) 0 g0) 1 g1)))
                  (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+                                (cons (make-regexmatch st e gv s) acc))))
               ((fx= k 6)
                (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
                       (g2 (at mem1 (fx+ best 4))) (g3 (at mem1 (fx+ best 5)))
                       (gv (put (put (put (put (i64-vec-make 4 0) 0 g0) 1 g1) 2 g2) 3 g3)))
                  (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+                                (cons (make-regexmatch st e gv s) acc))))
               ((fx= k 8)
                (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
                       (g2 (at mem1 (fx+ best 4))) (g3 (at mem1 (fx+ best 5)))
@@ -723,10 +726,10 @@
                       ((v0 !i64-vec) (put (put (put (i64-vec-make 6 0) 0 g0) 1 g1) 2 g2))
                       (gv (put (put (put v0 3 g3) 4 g4) 5 g5)))
                  (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+                                (cons (make-regexmatch st e gv s) acc))))
               (t (let ((gv (read-groups-vec mem1 (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0))))
                    (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                  (cons (make-regexmatch st e (sub s st e) gv s) acc))))))))))
+                                  (cons (make-regexmatch st e gv s) acc))))))))))
 
   ;; Specialized zero-dispatch DFA find-all loop for group-free patterns (k <= 2): eliminates per-match srch/k
   ;; dispatch and mem[2]/best-slot roundtrips across dense match streams (such as 200k \b\w+\b matches).
@@ -747,9 +750,9 @@
                   (reverse acc)
                   (let ((st2 (at m3 96)) (e2 (at m3 97)))
                     (find-all-dfa-k2 d x s n flen m3 empty-g e2 (if (fx= st2 e2) e2 -1)
-                                     (cons (make-regexmatch st2 e2 (sub s st2 e2) empty-g s) acc)))))
+                                     (cons (make-regexmatch st2 e2 empty-g s) acc)))))
               (find-all-dfa-k2 d x s n flen m2 empty-g e (if (fx= st e) e -1)
-                               (cons (make-regexmatch st e (sub s st e) empty-g s) acc))))))))
+                               (cons (make-regexmatch st e empty-g s) acc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure-literal & pure-alternation SIMD fast paths (zero DFA / Pike VM allocation)
@@ -765,7 +768,7 @@
     (let ((j (lit-find s lit pos)))
       (if (fx< j 0)
         (reverse acc)
-        (lit-find-all s lit ll (fx+ j ll) empty-g (cons (make-regexmatch j (fx+ j ll) lit empty-g s) acc)))))
+        (lit-find-all s lit ll (fx+ j ll) empty-g (cons (make-regexmatch j (fx+ j ll) empty-g s) acc)))))
 
   ;; Splits s on up to limit occurrences of pure literal lit.
   (def- lit-split ((s str) (lit str) (ll i64) (pos i64) (limit i64) (acc (list str))) -> (list str)
@@ -875,14 +878,14 @@
       (if (fx< bp 0)
         nil
         (let ((lit (at lits bi)))
-          (make-regexmatch bp (fx+ bp (len lit)) lit (i64-vec-make 0 0) s)))
+          (make-regexmatch bp (fx+ bp (len lit)) (i64-vec-make 0 0) s)))
       (let* ((lit (at lits i))
              (j (if (and (fx>= bp 0) (fx= (len lit) 1))
                   (bytes-find-byte-in s start bp (byte lit 0))
                   (lit-find s lit start))))
         (if (and (fx>= j 0) (or (fx< bp 0) (fx< j bp)))
           (if (fx= j start)
-            (make-regexmatch j (fx+ j (len lit)) lit (i64-vec-make 0 0) s)
+            (make-regexmatch j (fx+ j (len lit)) (i64-vec-make 0 0) s)
             (alt-find-at-loop s lits start (fx+ i 1) k j i))
           (alt-find-at-loop s lits start (fx+ i 1) k bp bi)))))
 
@@ -915,7 +918,7 @@
         (reverse acc)
         (let* ((lit (at lits (at p1 (fx+ k 1))))
                (e (fx+ j (len lit))))
-          (alt-find-all-loop s lits k p1 e empty-g (cons (make-regexmatch j e lit empty-g s) acc))))))
+          (alt-find-all-loop s lits k p1 e empty-g (cons (make-regexmatch j e empty-g s) acc))))))
 
   ;; Splits s on up to limit occurrences of pure literal alternation lits via cursor-cached SIMD string-find.
   (def- alt-split-loop ((s str) (lits (vec str)) (k i64) (posv !i64-vec) (pos i64) (limit i64)
@@ -1058,7 +1061,7 @@
       (if (fx>= st n)
         (reverse acc)
         (let ((e (word-skip-in-l s (fx+ st 1) n lut)))
-          (word-find-all s (fx+ e 1) n lut empty-g (cons (make-regexmatch st e (sub s st e) empty-g s) acc))))))
+          (word-find-all s (fx+ e 1) n lut empty-g (cons (make-regexmatch st e empty-g s) acc))))))
 
   ;; Collects all maximal C+ runs for ctab[off] in one tight leaf scan (zero DFA / i32-vec allocation).
   (def- cls-find-all ((ctab str) (off i64) (s str) (pos i64) (n i64) (empty-g i64-vec)
@@ -1067,7 +1070,7 @@
       (if (fx>= st n)
         (reverse acc)
         (let ((e (cls-skip-in ctab off s (fx+ st 1) n)))
-          (cls-find-all ctab off s (fx+ e 1) n empty-g (cons (make-regexmatch st e (sub s st e) empty-g s) acc))))))
+          (cls-find-all ctab off s (fx+ e 1) n empty-g (cons (make-regexmatch st e empty-g s) acc))))))
 
   ;; Splits s on up to limit maximal cls-plus runs without DFA allocation.
   (def- cls-split-loop ((ctab str) (cp i64) (s str) (pos i64) (n i64) (limit i64) (last i64)
@@ -1207,7 +1210,7 @@
           (cond
             ((fx> (len elit) 0)
              (let ((j (lit-find s elit start)))
-               (if (fx< j 0) nil (make-regexmatch j (fx+ j (len elit)) elit (i64-vec-make 0 0) s))))
+               (if (fx< j 0) nil (make-regexmatch j (fx+ j (len elit)) (i64-vec-make 0 0) s))))
             ((fx> (len alts) 0)
              (alt-find-at-loop s alts start 0 (len alts) -1 -1))
             ((not (fx= cp -1))
@@ -1215,7 +1218,7 @@
                (if (fx>= st n)
                  nil
                  (let ((e (cls-run-end (regex-ctab re) cp s st n)))
-                   (make-regexmatch st e (sub s st e) (i64-vec-make 0 0) s)))))
+                   (make-regexmatch st e (i64-vec-make 0 0) s)))))
             (t
              (let ((q (prefilter-pos re s start n)))
                (if (fx< q 0)
