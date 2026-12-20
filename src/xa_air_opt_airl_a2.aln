@@ -2877,3 +2877,73 @@
                   (cons (list 'eval a1 (if mul-t (not u1) tag-p)) (cons (list 'emit vop) (cdr stk))))
                 vals ops bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))))
          (t nil))))))
+
+;; Collect non-unique packed-vec/string `val` param indices of `ps` (fast zero-waste GFP seeding).
+(def- xa-air-r7rp-val-ks (ps (k i64) acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (fs (xa-air-v-param-facts p)))
+      (xa-air-r7rp-val-ks (cdr ps) (fx+ k 1)
+        (if (and (equal (str (xa-air-v-param-type p)) "val") (not (xa-air-v-has-fact-p fs "unique"))
+                 (xa-air-opt-licm-pvec-kind-p fs))
+          (cons k acc) acc)))))
+;; True iff `fs` carries an explicit `(kind K)` that is NOT a packed numeric vector.
+(def- xa-air-r7rp-non-pvec-p (fs) -> bool
+  (cond ((null fs) nil)
+        ((and (pairp (car fs)) (equal (str (car (car fs))) "kind") (pairp (cdr (car fs))))
+         (not (xa-set-has (str (cadr (car fs))) " u8-vec i32-vec i64-vec f64-vec ")))
+        (t (xa-air-r7rp-non-pvec-p (cdr fs)))))
+;; Fast O(nb) check: true iff no `ret` in `blks` returns an explicit non-`pvec` kind (filters fix/vec/void functions out of GFP).
+(def- xa-air-r7rp-rets-pvec-p ((blks vec) (b i64) (nb i64) vt) -> bool
+  (if (fx>= b nb) t
+    (let ((tm (xa-air-blk-term (vec-ref blks b))))
+      (if (or (null tm) (not (equal (xa-r23-top tm) "ret"))) (xa-air-r7rp-rets-pvec-p blks (fx+ b 1) nb vt)
+        (let ((tas (xa-air-term-args tm)))
+          (if (and (fx= (xa-list-len tas) 1) (eq (xa-air-v-op-tag (car tas)) 'var)
+                   (not (xa-air-r7rp-non-pvec-p (xa-air-opt-licm-facts-of (xa-air-v-op-arg1 (car tas)) vt))))
+            (xa-air-r7rp-rets-pvec-p blks (fx+ b 1) nb vt) nil))))))
+;; Seed return-param GFP candidates for `sv-nomv` `-O2` functions returning a packed-vector `val`.
+(def xa-air-r7rp-seed (fns rp-m)
+  (if (null fns) rp-m
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+      (if (or (fx< nb 1) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-v-has-attr-p at "sv-nomv")) (xa-air-v-has-attr-p at "ffi-export") (xa-air-v-has-attr-p at "wproof-body") (let ((rs (xa-air-fn-rets fn))) (not (and (pairp rs) (null (cdr rs)) (equal (str (car rs)) "val")))))
+        (xa-air-r7rp-seed (cdr fns) rp-m)
+        (let* ((ps (xa-air-blk-params (vec-ref blks 0))) (ks (if (fx= (xa-list-len ps) (xa-list-len (xa-air-fn-params fn))) (xa-air-r7rp-val-ks ps 0 nil) nil)))
+          (xa-air-r7rp-seed (cdr fns) (if (and (pairp ks) (not (xa-air-opt-has-handler-p blks 0 nb)) (xa-air-r7rp-rets-pvec-p blks 0 nb (xa-air-fn-valtbl fn)) (fx= (map-len (xa-air-dbp-inst-tgts-blks blks 0 nb (map))) 0)) (put rp-m nm ks) rp-m)))))))
+;; Inductive GFP proving `i64` block params `>= 0` across multi-pred headers.
+(def- xa-air-r5ss-nn-ok-es (es p cand (blks vec) def-m lm euler nn ndom non-self) -> bool
+  (if (null es) non-self
+    (let* ((e (car es)) (pb (nth 0 e)) (a (nth 1 e)) (tnm (nth 2 e)) (tg (xa-air-v-op-tag a)))
+      (cond ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a)) (fx>= (xa-air-v-op-arg1 a) 0)) (xa-air-r5ss-nn-ok-es (cdr es) p cand blks def-m lm euler nn ndom t))
+            ((eq tg 'var)
+             (let ((v (xa-air-v-op-arg1 a)))
+               (cond ((equal v p) (xa-air-r5ss-nn-ok-es (cdr es) p cand blks def-m lm euler nn ndom non-self))
+                     ((or (has cand v) (has nn v) (xa-air-r2h-any-dom-p (get ndom v) pb euler) (xa-air-r5ss-edge-nn-p pb tnm v blks def-m lm))
+                      (xa-air-r5ss-nn-ok-es (cdr es) p cand blks def-m lm euler nn ndom t)) (t nil)))) (t nil)))))
+;; Prune non-negative GFP candidates whose incoming edges fail `xa-air-r5ss-nn-ok-es`.
+(def- xa-air-r5ss-nn-prune (ks em cand (blks vec) def-m lm euler nn ndom chg)
+  (cond ((null ks) (cons cand chg))
+        ((xa-air-r5ss-nn-ok-es (get em (car ks)) (car ks) cand blks def-m lm euler nn ndom nil) (xa-air-r5ss-nn-prune (cdr ks) em cand blks def-m lm euler nn ndom chg))
+        (t (xa-air-r5ss-nn-prune (cdr ks) em (del cand (car ks)) blks def-m lm euler nn ndom t))))
+;; Greatest fixed point over `i64` block params to prove non-negativity across loops.
+(def- xa-air-r5ss-nn-gfp (em cand (blks vec) def-m lm euler nn ndom (rem i64))
+  (cond ((fx= (map-len cand) 0) cand) ((fx<= rem 0) (map))
+        (t (let ((r (xa-air-r5ss-nn-prune (map-keys cand) em cand blks def-m lm euler nn ndom nil)))
+             (if (not (cdr r)) (car r) (xa-air-r5ss-nn-gfp em (car r) blks def-m lm euler nn ndom (fx- rem 1)))))))
+;; Insert every key in `ks` into map `m` mapped to `t`.
+(def- xa-air-r5ss-put-ks (ks m) (if (null ks) m (xa-air-r5ss-put-ks (cdr ks) (put m (car ks) t))))
+;; Filter `ks` to those present in `want` (`nil` means keep all).
+(def- xa-air-r5ss-keep-ks (ks want acc)
+  (cond ((null ks) acc) ((or (null want) (has want (car ks))) (xa-air-r5ss-keep-ks (cdr ks) want (cons (car ks) acc)))
+        (t (xa-air-r5ss-keep-ks (cdr ks) want acc))))
+;; Compute `(list nn-set ndom ldom)` proving `v >= 0` and dominating `len >= k` (`want-ld`: `'none` skips `ldom-enrich`, `do-gfp` gates `bp-edges`+`nn-gfp`).
+(def xa-air-r5ss-nonneg-ctx-ex (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler want-ld do-gfp)
+  (let* ((nn0 (xa-air-r5ss-seed-rpo rpo blks def-m lm vt (map))) (bd (xa-air-r5ss-br-scan blks 0 nb bi preds-m it euler def-m lm nn0 (map) (map)))
+         (em (if do-gfp (xa-air-r2h-bp-edges blks 0 nb bi it (map)) (map)))
+         (nn1 (if (fx= (map-len em) 0) nn0 (xa-air-r5ss-put-ks (map-keys (xa-air-r5ss-nn-gfp em (xa-air-r5ss-put-ks (map-keys em) (map)) blks def-m lm euler nn0 (car bd) 24)) nn0)))
+         (ld0 (cdr bd))
+         (ldks (if (or (eq want-ld 'none) (fx= (map-len ld0) 0)) nil (xa-air-r5ss-keep-ks (map-keys ld0) want-ld nil)))
+         (ld1 (if (null ldks) ld0 (xa-air-r5ss-ldom-enrich rpo blks preds-m it euler (map) ldks ld0 256))))
+    (list nn1 (car bd) ld1)))
+;; Compute full non-negative and length-bound context with GFP and join-enrichment enabled.
+(def xa-air-r5ss-nonneg-ctx (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler)
+  (xa-air-r5ss-nonneg-ctx-ex rpo blks nb bi preds-m it def-m lm vt euler nil t))
