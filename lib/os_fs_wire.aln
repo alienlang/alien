@@ -173,7 +173,7 @@
          (fx= (superblock-key-epoch a) (superblock-key-epoch b))
          (fx= (superblock-max-rec-payload a) (superblock-max-rec-payload b))
          (fx= (superblock-prog-unit a) (superblock-prog-unit b))
-         (equal (superblock-store-uuid a) (superblock-store-uuid b))))
+         (or (eq (superblock-store-uuid a) (superblock-store-uuid b)) (equal (superblock-store-uuid a) (superblock-store-uuid b)))))
   (struct KeySlot
     (space-id i64) (slot-gen i64) (max-attempted-slot-gen i64) (wrap-key-epoch i64)
     (slot-state i64) (revoked-flag i64) (min-valid-space-gen i64) (wrapped-dek str))
@@ -1087,13 +1087,33 @@
   ;; Push rem 0xFF padding bytes directly into affine strbuf sb using word stores.
   (def- push-ff-pad ((sb !strbuf) (rem i64)) -> !strbuf
     (cond ((fx>= rem 8) (push-ff-pad (strbuf-push-u64! sb -1) (fx- rem 8))) ((fx>= rem 4) (push-ff-pad (strbuf-push-u32! sb 4294967295) (fx- rem 4))) ((fx> rem 0) (push-ff-pad (strbuf-push-byte! sb 255) (fx- rem 1))) (t sb)))
-  ;; Encode 100-byte AOSB Superblock padded with 0xFF to stride bytes in one FBIP zero-copy output buffer (non-acyclic).
+  ;; Encode 100-byte AOSB Superblock padded with 0xFF to stride bytes using packed u64 strbuf pushes (non-acyclic).
   (def os-fs-encode-superblock-padded ((sb Superblock) (stride i64)) -> str
     (if (fx< (len (superblock-store-uuid sb)) 0) (os-fs-encode-superblock-padded sb stride)
-      (let* ((body (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 96) 1112756033) (superblock-version sb)) (superblock-flags sb)) (superblock-sb-seq sb)) (superblock-durable-seq sb)) (superblock-ckpt-seq sb)) (superblock-log-start sb)) (superblock-ring-cap sb)) (superblock-ring-head sb)) (superblock-ring-tail sb)) (superblock-erase-block-size sb)) (superblock-key-epoch sb)) (superblock-store-uuid sb)) (superblock-max-rec-payload sb)) (superblock-prog-unit sb))))
+      (let* ((ver (superblock-version sb)) (fl (superblock-flags sb))
+             (eb (superblock-erase-block-size sb)) (ke (superblock-key-epoch sb))
+             (mpl (superblock-max-rec-payload sb)) (pu (superblock-prog-unit sb))
+             ((sb0 !strbuf) (if (and (fx>= ver 0) (fx<= ver 65535) (fx>= fl 0) (fx<= fl 4095))
+                              (strbuf-push-u64! (strbuf-new 96) (fxor 1112756033 (fxor (fxshl ver 32) (fxshl fl 48))))
+                              (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 96) 1112756033) ver) fl)))
+             ((sb0 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb0
+                                (superblock-sb-seq sb)) (superblock-durable-seq sb)) (superblock-ckpt-seq sb))
+                              (superblock-log-start sb)) (superblock-ring-cap sb)) (superblock-ring-head sb))
+                            (superblock-ring-tail sb)))
+             ((sb0 !strbuf) (if (and (fx>= ke 0) (fx<= ke 134217727))
+                              (strbuf-push-u64! sb0 (fxor (fxand eb 4294967295) (fxshl ke 32)))
+                              (strbuf-push-u32! (strbuf-push-u32! sb0 eb) ke)))
+             ((sb0 !strbuf) (strbuf-push-str! sb0 (superblock-store-uuid sb)))
+             ((sb0 !strbuf) (if (and (fx>= pu 0) (fx<= pu 134217727))
+                              (strbuf-push-u64! sb0 (fxor (fxand mpl 4294967295) (fxshl pu 32)))
+                              (strbuf-push-u32! (strbuf-push-u32! sb0 mpl) pu)))
+             (body (strbuf-to-str sb0))
              (bl (len body)) (blen (fx+ bl 4)) (crc (crc32c-str 0 body 0 bl)))
-        (cond ((and (fx= stride 112) (fx= blen 100)) (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 112) body) crc) -1) 4294967295)))
-              ((or (fx<= stride 100) (fx<= stride blen)) (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new blen) body) crc)))
+        (cond ((and (fx= stride 112) (fx= blen 100))
+               (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 112) body) crc) -1) 4294967295)))
+              ((or (fx<= stride 100) (fx<= stride blen))
+               (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new blen) body) crc)))
               (t (strbuf-to-str (push-ff-pad (strbuf-push-u32! (strbuf-push-str! (strbuf-new stride) body) crc) (fx- stride blen))))))))
   ;; Encode 100-byte AOSB Superblock (section 5.1).
   (def os-fs-encode-superblock ((sb Superblock)) -> str (os-fs-encode-superblock-padded sb 100))
@@ -1568,19 +1588,24 @@
       (cond ((fx= pad-pl -1) (let ((e0 (fx+ cur-off rl0))) (cons (if (fx= e0 log-end) log-start e0) fr0)))
             ((fx>= pad-pl 0) (let ((e1 (fx+ cur-off (fx+ rl0 (fx+ 32 pad-pl))))) (cons (if (fx= e1 log-end) log-start e1) (append-pad0-fast fr0 pad-pl))))
             (t (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64))))))
-  ;; Fused 6:SNAP_OP create encoder + prog_unit 0:PAD planner (non-acyclic).
+  ;; Fused 6:SNAP_OP create encoder + prog_unit 0:PAD planner using packed u64 strbuf pushes (non-acyclic).
   (def os-fs-plan-snap-create-bytes ((seq i64) (sid i64) (soq i64) (sg i64) (rcid str) (nm str) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (values i64 str)
     (if (fx< (len nm) 0) (os-fs-plan-snap-create-bytes seq sid soq sg rcid nm cur-off log-start log-end prog-unit max-pad)
       (let* ((nl (len nm)) (n (fx+ (fx+ 27 (len rcid)) nl)) (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
         (if (fx< pad-pl -1)
           (let ((pr (os-fs-plan-records-bytes (list (os-fs-encode-record (make-logrecord 6 0 seq sid (os-fs-encode-snap-op-raw 1 soq soq sg rcid nm)))) cur-off log-start log-end prog-unit max-pad))) (values (car pr) (cdr pr)))
           (let* ((hlen (fx+ 28 n))
-                 (hp (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new hlen) 1280528193) 1) 6) 0) seq) sid) n) 1) soq) soq) sg) rcid) nl) nm)))
+                 (hp (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new hlen) 6602645262145) seq) sid) n) 1) soq) soq) sg) rcid) nl) nm)))
                  (crc (crc32c-str 0 hp 0 hlen)) (tot (if (fx< pad-pl 0) rlen (fx+ rlen (fx+ 32 pad-pl))))
                  (nxt0 (fx+ cur-off tot)) (nxt (if (fx= nxt0 log-end) log-start nxt0)))
             (if (fx< pad-pl 0)
               (values nxt (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) hp) crc)))
-              (values nxt (strbuf-to-str (strbuf-push-u32! (push-zeros (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) hp) crc) 1280528193) 1) 0) 0) pad-pl) pad-pl) (pad0-crc pad-pl))))))))))
+              (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) hp) crc) 5575495489) 0) 0) pad-pl))
+                     ((sb !strbuf) (if (fx>= pad-pl 8) (strbuf-push-u64! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 4) 0)) (strbuf-push-u32! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 2) 0)) (strbuf-push-u16! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 1) 0)) (strbuf-push-byte! sb 0) sb)))
+                (values nxt (strbuf-to-str (strbuf-push-u32! sb (pad0-crc pad-pl)))))))))))
   (def- count-sec-fences ((ks (list str)) (m (map str FenceEntry)) (acc i64)) -> i64
     (if (null ks)
       acc
@@ -1887,9 +1912,20 @@
   ;; Update SpaceState commit fields via sp-with-impl (single copy at -O2).
   (def os-fs-sp-commit ((sp SpaceState) (sg i64) (noid i64) (root str) (used i64) (sbytes i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
     (sp-with-impl sp (spacestate-min-cls sp) sg (spacestate-snap-op-seq sp) noid (spacestate-obj-epoch sp) (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp) (spacestate-root-cid sp) root used sbytes ents flrs lbls (spacestate-snapshots sp) fcs peers))
-  ;; Update SpaceState snapshot fields via sp-with-impl (single copy at -O2).
+  ;; Update SpaceState snapshot fields directly without 19-arg sp-with-impl trampoline (non-acyclic: keeps caller frame compact).
   (def os-fs-sp-snap ((sp SpaceState) (soq i64) (sbytes i64) (flrs (map i64 PolicyFloor)) (snps (map i64 SnapshotRecord))) -> SpaceState
-    (sp-with-impl sp (spacestate-min-cls sp) (spacestate-space-gen sp) soq (spacestate-next-obj-id sp) (spacestate-obj-epoch sp) (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp) (spacestate-prev-root-cid sp) (spacestate-root-cid sp) (spacestate-used-bytes sp) sbytes (spacestate-entries sp) flrs (spacestate-labels sp) snps (spacestate-fences sp) (spacestate-sync-peers sp)))
+    (if (fx< (len (spacestate-name sp)) 0) (os-fs-sp-snap sp soq sbytes flrs snps)
+      (make-spacestate (spacestate-space-id sp) (spacestate-name sp) (spacestate-owner-dom sp) (spacestate-min-cls sp)
+                       (spacestate-chunk-size sp) (spacestate-space-gen sp) soq (spacestate-next-obj-id sp)
+                       (spacestate-obj-epoch sp) (spacestate-space-key-gen sp) (spacestate-op-revoked sp)
+                       (spacestate-encrypted sp) (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp)
+                       (spacestate-ever-synced sp) (spacestate-root-op-mask sp) (spacestate-root-type-mask sp)
+                       (spacestate-root-sink-mask sp) (spacestate-root-meta-mask sp) (spacestate-root-max-cls sp)
+                       (spacestate-root-remint-allowed sp) (spacestate-prev-root-cid sp) (spacestate-root-cid sp)
+                       (spacestate-max-bytes sp) (spacestate-used-bytes sp) (spacestate-max-snap-bytes sp) sbytes
+                       (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
+                       (spacestate-entries sp) flrs (spacestate-labels sp) snps (spacestate-fences sp)
+                       (spacestate-sync-peers sp))))
   ;; Update ObjectMeta mutable fields preserving immutable obj_id/type_bit/owner_dom/created_ms/label and bumping rev.
   (def os-fs-om-update ((om ObjectMeta) (cid str) (cls i64) (sealed i64) (sinks i64) (fgn i64) (pep i64)
                         (sz i64) (now-ms i64) (tags (list str)) (attrs (map str str))) -> ObjectMeta
