@@ -1,0 +1,188 @@
+;;; Pure-Alien host VMM pre-KVM ELF64/PVH note parser, PVH start_info writer,
+;;; and final exit-verdict reporter for kvm_smp_net.
+
+(module kvm_smp_net_vmm
+  (export prepare-elf write-pvh-start-info report-final-verdict)
+
+  (extern-c c-read-reg "ksn_read_reg_file" ((path c-str) (min-sz u64) (max-sz u64) (out-sz c-ptr)) -> c-ptr)
+  (extern-c c-free-ptr "ksn_free_ptr" ((p c-ptr)) -> void)
+  (extern-c c-elf-validate-loads "ksn_elf_validate_loads" ((img c-ptr) (sz u64) (entry u64)) -> c-ptr)
+  (extern-c c-elf-set-img "ksn_elf_set_image" ((img c-ptr) (sz u64) (entry u64)) -> void)
+
+  ;; Result of scanning PT_NOTE / program headers for Xen PVH entry.
+  (struct NoteScan (err str) (found bool) (entry i64))
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Align non-negative integer v up to power-of-two alignment al (4 or 8).
+  (def- align-up ((v i64) (al i64)) -> i64
+    (let ((m (fx- al 1)))
+      (fxand (fx+ v m) (fx- -1 m))))
+
+  ;; Scan one PT_NOTE span [p, end) for Xen XEN_ELFNOTE_PHYS32_ENTRY (type 18).
+  (def- scan-notes-loop ((img int) (p i64) (end i64) (al i64) (found bool) (entry i64)) -> NoteScan !ffi
+    (cond
+      ((fx>= p end) (make-NoteScan "" found entry))
+      ((fx< (fx- end p) 12) (make-NoteScan "truncated ELF note header" nil 0))
+      (t
+       (let* ((nsz (ffi-read-u32 img p))
+              (dsz (ffi-read-u32 img (fx+ p 4)))
+              (ntype (ffi-read-u32 img (fx+ p 8)))
+              (name-off (fx+ p 12))
+              (nspan (align-up nsz al))
+              (dspan (align-up dsz al)))
+         (if (or (fx< nsz 0) (fx< dsz 0) (fx> nspan (fx- end name-off))
+                 (fx> dspan (fx- (fx- end name-off) nspan)))
+           (make-NoteScan "truncated ELF note payload" nil 0)
+           (let* ((desc-off (fx+ name-off nspan))
+                  (nxt (fx+ desc-off dspan)))
+             (if (and (fx= nsz 4) (fx= ntype 18)
+                      (fx= (ffi-read-u8 img name-off) 88)
+                      (fx= (ffi-read-u8 img (fx+ name-off 1)) 101)
+                      (fx= (ffi-read-u8 img (fx+ name-off 2)) 110)
+                      (fx= (ffi-read-u8 img (fx+ name-off 3)) 0))
+               (if (not (fx= dsz 4))
+                 (make-NoteScan "invalid PVH entry size" nil 0)
+                 (let ((e (ffi-read-u32 img desc-off)))
+                   (if (and found (not (fx= entry e)))
+                     (make-NoteScan "conflicting PVH entries" nil 0)
+                     (scan-notes-loop img nxt end al t e))))
+               (scan-notes-loop img nxt end al found entry))))))))
+
+  ;; Scan all program headers for PT_INTERP/PT_DYNAMIC/PT_TLS/exec PT_GNU_STACK and PT_NOTE PVH entry.
+  (def- scan-phdrs-loop ((img int) (sz i64) (phoff i64) (i i64) (phnum i64)
+                         (found bool) (entry i64)) -> NoteScan !ffi
+    (if (fx>= i phnum)
+      (make-NoteScan "" found entry)
+      (let* ((off (fx+ phoff (fx* i 56)))
+             (ptype (ffi-read-u32 img off))
+             (pflags (ffi-read-u32 img (fx+ off 4)))
+             (poff-u (ffi-read-u64 img (fx+ off 8)))
+             (pfsz-u (ffi-read-u64 img (fx+ off 32)))
+             (palign (as-fx (ffi-read-u64 img (fx+ off 48)))))
+        (cond
+          ((or (not (fixnump poff-u)) (not (fixnump pfsz-u)))
+           (make-NoteScan "phdr file span out of bounds" nil 0))
+          (t
+           (let ((poff (as-fx poff-u))
+                 (pfsz (as-fx pfsz-u)))
+             (cond
+               ((or (fx< poff 0) (fx< pfsz 0) (fx> poff sz) (fx> pfsz (fx- sz poff)))
+                (make-NoteScan "phdr file span out of bounds" nil 0))
+               ((or (fx= ptype 3) (fx= ptype 2) (fx= ptype 7))
+                (make-NoteScan "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS" nil 0))
+               ((and (fx= ptype 1685382481) (not (fx= (fxand pflags 1) 0)))
+                (make-NoteScan "executable PT_GNU_STACK" nil 0))
+               ((fx= ptype 4)
+                (let* ((al (if (fx= palign 8) 8 4))
+                       (nr (scan-notes-loop img poff (fx+ poff pfsz) al found entry)))
+                  (if (fx> (len (NoteScan-err nr)) 0)
+                    nr
+                    (scan-phdrs-loop img sz phoff (fx+ i 1) phnum (NoteScan-found nr) (NoteScan-entry nr)))))
+               (t (scan-phdrs-loop img sz phoff (fx+ i 1) phnum found entry)))))))))
+
+  ;; Validate ELF64 LSB x86-64 ET_EXEC header, Xen PVH note, and delegate formal-anchored PT_LOAD checks to C.
+  (def- validate-elf-buf ((img int) (sz i64)) -> (pair str i64) !ffi
+    (cond
+      ((or (not (fx= (ffi-read-u8 img 0) 127)) (not (fx= (ffi-read-u8 img 1) 69))
+           (not (fx= (ffi-read-u8 img 2) 76)) (not (fx= (ffi-read-u8 img 3) 70))
+           (not (fx= (ffi-read-u8 img 4) 2)) (not (fx= (ffi-read-u8 img 5) 1))
+           (not (fx= (ffi-read-u8 img 6) 1)) (not (fx= (ffi-read-u32 img 20) 1))
+           (not (fx= (ffi-read-u16 img 16) 2)) (not (fx= (ffi-read-u16 img 18) 62))
+           (not (fx= (ffi-read-u16 img 52) 64)) (not (fx= (ffi-read-u16 img 54) 56)))
+       (cons "invalid ELF64 header (want ELF64 LSB x86-64 ET_EXEC)" 0))
+      (t
+       (let ((phoff (as-fx (ffi-read-u64 img 32)))
+             (phnum (ffi-read-u16 img 56))
+             (e-entry (ffi-read-u64 img 24)))
+         (cond
+           ((or (fx= phnum 0) (fx> phnum 64)) (cons "bad program header count" 0))
+           ((or (fx< phoff 64) (fx> phoff sz) (fx> (fx* phnum 56) (fx- sz phoff)))
+            (cons "program header table out of bounds" 0))
+           (t
+            (let ((sr (scan-phdrs-loop img sz phoff 0 phnum nil 0)))
+              (cond
+                ((fx> (len (NoteScan-err sr)) 0) (cons (NoteScan-err sr) 0))
+                ((not (NoteScan-found sr)) (cons "missing PVH entry note" 0))
+                ((not (= e-entry (NoteScan-entry sr))) (cons "e_entry does not match the PVH entry note" 0))
+                (t
+                 (let ((err-p (c-elf-validate-loads img sz (NoteScan-entry sr))))
+                   (if (= err-p 0)
+                     (cons "" (NoteScan-entry sr))
+                     (let ((es (ffi-read-cstr err-p 128)))
+                       (cons (if (stringp es) es "invalid PT_LOAD") 0)))))))))))))
+
+  ;; Read and validate the ELF64 PVH kernel before /dev/kvm opens; prints diagnostics and returns 0 or -1.
+  (def prepare-elf ((path str)) -> i64 (!io !ffi)
+    (let ((sbuf (ffi-alloc-buf 8)))
+      (if (= sbuf 0)
+        -1
+        (let ((img (c-read-reg path 64 68157440 sbuf)))
+          (if (= img 0)
+            (let* ((ec (as-fx (ffi-read-u64 sbuf 0)))
+                   (why (cond
+                          ((fx= ec 1) "cannot open the kernel image")
+                          ((fx= ec 2) "kernel image is not a regular file of a plausible size")
+                          (t "short read of the kernel image"))))
+              (ffi-free-buf sbuf 8)
+              (print-err (cat "kvm_smp_net: bad ELF: " why))
+              (print-err (cat "kvm_smp_net: cannot load PVH ELF kernel " path))
+              -1)
+            (let* ((sz (as-fx (ffi-read-u64 sbuf 0)))
+                   (_ (ffi-free-buf sbuf 8))
+                   (vr (validate-elf-buf img sz)))
+              (if (fx> (len (car vr)) 0)
+                (progn
+                  (print-err (cat "kvm_smp_net: bad ELF: " (car vr)))
+                  (print-err (cat "kvm_smp_net: cannot load PVH ELF kernel " path))
+                  (c-free-ptr img)
+                  -1)
+                (progn
+                  (c-elf-set-img img sz (cdr vr))
+                  0))))))))
+
+  ;; Write Xen PVH v1 hvm_start_info (0x6000), 3-entry E820 memmap (0x6040), and cmdline (0x6100).
+  (def write-pvh-start-info ((ram int) (cpus i64) (tsc-khz int)) -> bool !ffi
+    (let* ((p-info (ffi-ptr-add ram 24576))
+           (p-map (ffi-ptr-add ram 24640))
+           (p-cmd (ffi-ptr-add ram 24832))
+           (cmd (cat "cpus=" (str cpus) " tsc_khz=" (str tsc-khz))))
+      (ffi-memset p-info 0 56)
+      (ffi-memset p-map 0 72)
+      (ffi-write-u64 p-map 0 0)
+      (ffi-write-u64 p-map 8 67108864)
+      (ffi-write-i32 p-map 16 1)
+      (ffi-write-u64 p-map 24 3489660928)
+      (ffi-write-u64 p-map 32 4096)
+      (ffi-write-i32 p-map 40 2)
+      (ffi-write-u64 p-map 48 4273995776)
+      (ffi-write-u64 p-map 56 20971520)
+      (ffi-write-i32 p-map 64 2)
+      (ffi-write-i32 p-info 0 862897528)
+      (ffi-write-i32 p-info 4 1)
+      (ffi-write-u64 p-info 24 24832)
+      (ffi-write-u64 p-info 40 24640)
+      (ffi-write-i32 p-info 48 3)
+      (ffi-write-bytes p-cmd (len cmd) cmd)
+      (ffi-write-u8 p-cmd (len cmd) 0)
+      t))
+
+  ;; Compute final exit status and print kvm_smp_net summary line to stderr.
+  (def report-final-verdict ((code0 i64) (why0 str) (vnet-broken bool) (vnet-err str)
+                             (done i64) (total i64) (fails i64) (last-err str)
+                             (tx int) (rx int) (drops int) (notifies int)) -> i64 !io
+    (let* ((pair1 (if (and (fx= code0 0) vnet-broken) (cons 1 vnet-err) (cons code0 why0)))
+           (c1 (car pair1))
+           (w1 (cdr pair1))
+           (pair2 (if (and (fx= c1 0) (or (not (fx= fails 0)) (not (fx= done total))))
+                    (cons 1 (cat "wire: " (str done) "/" (str total) " phases, "
+                                 (str fails) " failures (" last-err ")"))
+                    (cons c1 w1)))
+           (code (car pair2))
+           (why (cdr pair2)))
+      (print-err (cat "kvm_smp_net: " why " (exit " (str code)
+                      "; tx=" (str tx) " rx=" (str rx)
+                      " rx_drops=" (str drops) " notifies=" (str notifies) ")"))
+      code))
+)
