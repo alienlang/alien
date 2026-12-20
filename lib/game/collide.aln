@@ -95,12 +95,12 @@
 
   ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
   ;; Returns unit contact normal (nx, ny) pointing out of the box toward the circle center.
-  ;; Fails closed to no-hit on non-finite inputs or negative radius/extents.
+  ;; Fails closed to no-hit on non-finite inputs or negative radius/extents (single IEEE sum-of-(x-x) finite check).
   (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
-    (if (or (not (f64= (f64- cx cx) 0.0)) (not (f64= (f64- cy cy) 0.0))
-            (not (f64= (f64- r r) 0.0)) (not (f64= (f64- rx rx) 0.0))
-            (not (f64= (f64- ry ry) 0.0)) (not (f64= (f64- rw rw) 0.0))
-            (not (f64= (f64- rh rh) 0.0))
+    (if (or (not (f64= (f64+ (f64+ (f64- cx cx) (f64- cy cy))
+                             (f64+ (f64- r r) (f64+ (f64+ (f64- rx rx) (f64- ry ry))
+                                                    (f64+ (f64- rw rw) (f64- rh rh)))))
+                       0.0))
             (f64< r 0.0) (f64< rw 0.0) (f64< rh 0.0))
       (make-circleaabbhit nil 0.0 0.0 0.0)
       (let* ((qx (clamp-span cx rx rw))
@@ -143,9 +143,9 @@
 
   ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
   (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
-    (if (or (not (f64= (f64- x0 x0) 0.0)) (not (f64= (f64- y0 y0) 0.0))
-            (not (f64= (f64- r0 r0) 0.0)) (not (f64= (f64- x1 x1) 0.0))
-            (not (f64= (f64- y1 y1) 0.0)) (not (f64= (f64- r1 r1) 0.0))
+    (if (or (not (f64= (f64+ (f64+ (f64- x0 x0) (f64- y0 y0))
+                             (f64+ (f64- r0 r0) (f64+ (f64- x1 x1) (f64+ (f64- y1 y1) (f64- r1 r1)))))
+                       0.0))
             (f64< r0 0.0) (f64< r1 0.0))
       nil
       (let* ((dx (f64- x1 x0))
@@ -160,10 +160,9 @@
   ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents.
   (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
                        (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
-    (if (or (not (f64= (f64- x0 x0) 0.0)) (not (f64= (f64- y0 y0) 0.0))
-            (not (f64= (f64- w0 w0) 0.0)) (not (f64= (f64- h0 h0) 0.0))
-            (not (f64= (f64- x1 x1) 0.0)) (not (f64= (f64- y1 y1) 0.0))
-            (not (f64= (f64- w1 w1) 0.0)) (not (f64= (f64- h1 h1) 0.0))
+    (if (or (not (f64= (f64+ (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- w0 w0) (f64- h0 h0)))
+                             (f64+ (f64+ (f64- x1 x1) (f64- y1 y1)) (f64+ (f64- w1 w1) (f64- h1 h1))))
+                       0.0))
             (f64< w0 0.0) (f64< h0 0.0) (f64< w1 0.0) (f64< h1 0.0))
       nil
       (and (not (f64> x0 (f64+ x1 w1)))

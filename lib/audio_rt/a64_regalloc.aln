@@ -12,7 +12,7 @@
     lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to
     lp-max-spills lp-used-vregs lp-free-vregs lp-free-gregs lp-v3-free-p lp-x456-free-p
     compute-last-use compute-last-use-ext
-    stmts-peak-regs collect-v4-consts collect-s32-consts collect-sfor-aptrs)
+    stmts-peak-regs collect-v4-consts collect-s32-consts collect-s32-nonimm-consts collect-sfor-aptrs)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.regalloc_common :as rc)
@@ -254,6 +254,20 @@
   (def collect-s32-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
     (if (fx<= cap 0) nil
       (let ((m (scan-s32-stmts ss (map))))
+        (rc/top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil))))
+
+  ;; Filter `m` keeping only non-zero, non-`fmov #imm8` f32 bit patterns (worth pinning in a spare GPR: 3 insns -> 1 `fmov`).
+  (def- keep-nonimm-map ((ks (list i64)) (m (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks) acc
+      (let* ((u (car ks))
+             (acc1 (if (or (fx= u 0) (fx>= (enc/f32-to-imm8 u) 0)) acc (map-put acc u (or (map-get m u) 0)))))
+        (keep-nonimm-map (cdr ks) m acc1))))
+
+  ;; Collect top `cap` hottest non-imm8 scalar `TF32` constants in `ss` (excluding `skip-m`, score `>= min-s`) for GPR pinning.
+  (def collect-s32-nonimm-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
+    (if (fx<= cap 0) nil
+      (let* ((m0 (scan-s32-stmts ss (map)))
+             (m (keep-nonimm-map (map-keys m0) m0 (map))))
         (rc/top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil))))
 
   ;; True when `ix` contains a negative `IMulc` (matches `emit_a64_expr`'s offset-peeling guard).

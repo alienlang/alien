@@ -309,7 +309,7 @@
 
   ;; Closed allowlist of 3-register AdvSIMD opcodes (`(u & 0xFFE0FC00)`).
   (def- allowed-v3-base-p ((b i64)) -> bool
-    (or (fx= b 1310774272) (fx= b 1319162880) (fx= b 1847647232) (fx= b 1847655424)
+    (or (fx= b 1310774272) (fx= b 1319162880) (fx= b 1856033792) (fx= b 1847647232) (fx= b 1847655424)
         (fx= b 1310772224) (fx= b 1319160832) (fx= b 1310778368) (fx= b 1856037888) (fx= b 1847649280) (fx= b 1847645184)
         (fx= b 1314968576) (fx= b 1323357184) (fx= b 1851841536) (fx= b 1851849728)
         (fx= b 1314966528) (fx= b 1323355136) (fx= b 1314972672) (fx= b 1860232192) (fx= b 1851843584) (fx= b 1851839488)
@@ -365,7 +365,7 @@
              (fx= (fxand u 4288708608) 520126464) ;; fmsub S/D (0xFFA08000 -> 0x1F008000)
              (fx= (fxand u 4292878304) 505417728) ;; fmov sd, #imm8 (0xFFE01FE0 -> 0x1E201000)
              (fx= (fxand u 4294507520) 1325462528) ;; fmov vd.4s, #imm8 (0xFFF8FC00 -> 0x4F00F400)
-             (fx= m22 505593856) (fx= m22 509755392))
+             (fx= m22 505593856) (fx= m22 509755392) (fx= m22 505757696))
          (AIVecPure rd))
         ;; NEON 3-reg / 2-reg allowlist
         ((or (allowed-v3-base-p m16) (allowed-v2-base-p m22)) (AIVecPure rd))
