@@ -1206,41 +1206,46 @@
   (let ((v (get-or doc suite-k nil)))
     (if (vecp v) (find-row-loop v 0 id) (map))))
 
-;; Render all 4 SVGs directly from a decoded results.json document.
+;; Return the metrics map for row id in suite only when status == "ok", else an empty map.
+(def- ok-row-metrics ((doc (map str any)) (suite-k str) (id str)) -> (map str any)
+  (let ((row (find-row doc suite-k id)))
+    (if (equal (get-or row "status" "") "ok") (mget-map row "metrics") (map))))
+
+;; Render all 4 SVGs directly from a decoded results.json document (honoring row status == "ok").
 (def- render-svgs-from-doc ((doc (map str any))) -> (vec str)
-  (let* ((s1a-m (mget-map (find-row doc "suite1_packet_and_loopback" "alien_os_net_dualstack_ring") "metrics"))
-         (lwip-m (mget-map (find-row doc "suite1_packet_and_loopback" "c_lwip_ring") "metrics"))
-         (s1b-m (mget-map (find-row doc "suite1_packet_and_loopback" "alien_os_net_loopback") "metrics"))
-         (clb-m (mget-map (find-row doc "suite1_packet_and_loopback" "c_loopback_ring") "metrics"))
+  (let* ((s1a-m (ok-row-metrics doc "suite1_packet_and_loopback" "alien_os_net_dualstack_ring"))
+         (lwip-m (ok-row-metrics doc "suite1_packet_and_loopback" "c_lwip_ring"))
+         (s1b-m (ok-row-metrics doc "suite1_packet_and_loopback" "alien_os_net_loopback"))
+         (clb-m (ok-row-metrics doc "suite1_packet_and_loopback" "c_loopback_ring"))
          (a-s1a (mget-f64 (mget-map s1a-m "seg1220") "ops_per_sec"))
          (lwip-s1a (mget-f64 (mget-map lwip-m "seg1220") "ops_per_sec"))
          (a-s1b (mget-f64 (mget-map s1b-m "seg1220") "ops_per_sec"))
          (c-s1b (mget-f64 (mget-map clb-m "seg1220") "ops_per_sec"))
-         (a-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_codec") "metrics") "ops_per_sec"))
-         (g-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "go_net_http") "metrics") "ops_per_sec"))
-         (a-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "metrics") "ops_per_sec"))
-         (c-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_llhttp") "metrics") "ops_per_sec"))
-         (a-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_h2") "metrics") "ops_per_sec"))
-         (c-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_nghttp2") "metrics") "ops_per_sec"))
-         (a-h3 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_h3") "metrics") "ops_per_sec"))
-         (c-h3 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_ls_qpack") "metrics") "ops_per_sec"))
-         (a-hs (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_handshake") "metrics") "ops_per_sec"))
-         (o-hs-m (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_handshake") "metrics"))
+         (a-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_codec") "ops_per_sec"))
+         (g-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "go_net_http") "ops_per_sec"))
+         (a-h1s (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "ops_per_sec"))
+         (c-h1s (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "c_llhttp") "ops_per_sec"))
+         (a-h2 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_h2") "ops_per_sec"))
+         (c-h2 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "c_nghttp2") "ops_per_sec"))
+         (a-h3 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_h3") "ops_per_sec"))
+         (c-h3 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "c_ls_qpack") "ops_per_sec"))
+         (a-hs (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_tls_native_handshake") "ops_per_sec"))
+         (o-hs-m (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_bio_handshake"))
          (o-hs-pq (mget-f64 (mget-map o-hs-m "handshake_x25519mlkem768") "ops_per_sec"))
-         (a-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "metrics") "mib_per_sec"))
-         (o-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "metrics") "mib_per_sec"))
-         (a-rw (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal_open") "metrics") "mib_per_sec"))
-         (o-rw (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_write_read") "metrics") "mib_per_sec"))
-         (a-q1rtt (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "metrics") "ops_per_sec"))
-         (o-q1rtt (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_quic_1rtt") "metrics") "ops_per_sec"))
-         (t1l-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T1-TLS-Live") "metrics") "pss_kb"))
-         (t1c-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T1-TLS-CA") "metrics") "pss_kb"))
-         (t2d-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T2-native-dualstack") "metrics") "pss_kb"))
-         (t2h-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T2-host-v2") "metrics") "pss_kb"))
-         (go-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "go_net_http_proc") "metrics") "pss_kb"))
-         (os-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "c_openssl3_bio_proc") "metrics") "pss_kb"))
-         (wp-gz (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-prod") "metrics") "bundle_total_gzip_bytes"))
-         (wv-gz (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-browser-v2") "metrics") "bundle_total_gzip_bytes")))
+         (a-seal (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "mib_per_sec"))
+         (o-seal (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "mib_per_sec"))
+         (a-rw (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal_open") "mib_per_sec"))
+         (o-rw (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_write_read") "mib_per_sec"))
+         (a-q1rtt (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "ops_per_sec"))
+         (o-q1rtt (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_quic_1rtt") "ops_per_sec"))
+         (t1l-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T1-TLS-Live") "pss_kb"))
+         (t1c-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T1-TLS-CA") "pss_kb"))
+         (t2d-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T2-native-dualstack") "pss_kb"))
+         (t2h-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T2-host-v2") "pss_kb"))
+         (go-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "go_net_http_proc") "pss_kb"))
+         (os-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "c_openssl3_bio_proc") "pss_kb"))
+         (wp-gz (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T3-Wasm-prod") "bundle_total_gzip_bytes"))
+         (wv-gz (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T3-Wasm-browser-v2") "bundle_total_gzip_bytes")))
     (vec (render-svg-1 nil a-s1a lwip-s1a a-s1b c-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
          (render-svg-1 t a-s1a lwip-s1a a-s1b c-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
          (render-svg-2 nil t1l-pss t1c-pss t2d-pss t2h-pss go-pss os-pss wp-gz wv-gz)
@@ -1290,52 +1295,271 @@
          (c13 (check-readme-needle readme "T3-Wasm-browser-v2 total gz" (cat (fmt-commas (mget-i64 wv-m "bundle_total_gzip_bytes")) " B"))))
     (and c1 c2 c3 c4 c4b c5 c6 c7 c8 c9 c10 c11 c12 c13)))
 
+;; Format a non-negative f64 with 1 decimal place and thousands commas (e.g. 56681.014 -> "56,681.0").
+(def- fmt1-commas ((x f64)) -> str
+  (let* ((s (fmt1 x))
+         (dot (string-find s "." 0)))
+    (if (fx> dot 3)
+      (cat (fmt-commas-loop (sub s 0 dot) dot "") (sub s dot (len s)))
+      s)))
+
+;; Return t iff row id in suite has status "ok" and positive f64 metric key (or nested sub.key).
+(def- row-ok-f64-p ((doc (map str any)) (suite str) (id str) (sub-k str) (k str)) -> bool
+  (let* ((row (find-row doc suite id))
+         (st (get-or row "status" ""))
+         (m (mget-map row "metrics"))
+         (m2 (if (fx> (len sub-k) 0) (mget-map m sub-k) m)))
+    (and (equal st "ok") (f64> (mget-f64 m2 k) 0.0))))
+
+;; Return t iff row id in suite has status "ok" and positive i64 metric key.
+(def- row-ok-i64-p ((doc (map str any)) (suite str) (id str) (k str)) -> bool
+  (let* ((row (find-row doc suite id))
+         (st (get-or row "status" ""))
+         (m (mget-map row "metrics")))
+    (and (equal st "ok") (fx> (mget-i64 m k) 0))))
+
+;; Return t iff every row in suite array has status "ok" or "unavailable" (rejecting "error" or malformed rows).
+(def- suite-statuses-valid-loop ((rows (vec any)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((r (at rows i))
+           (st (if (mapp r) (get-or r "status" "") "")))
+      (if (or (equal st "ok") (equal st "unavailable"))
+        (suite-statuses-valid-loop rows (fx+ i 1) n)
+        nil))))
+
+;; Return t iff suite key exists as a non-empty array whose rows are all "ok" or "unavailable".
+(def- suite-statuses-valid-p ((doc (map str any)) (suite str)) -> bool
+  (let ((rows (get-or doc suite nil)))
+    (and (vecp rows) (fx> (len rows) 0) (suite-statuses-valid-loop rows 0 (len rows)))))
+
+;; Return t iff optional comparator row is either "unavailable" or "ok" with a positive f64 metric.
+(def- opt-row-valid-f64-p ((doc (map str any)) (suite str) (id str) (sub-k str) (k str)) -> bool
+  (let* ((row (find-row doc suite id))
+         (st (get-or row "status" "")))
+    (cond
+      ((equal st "unavailable") t)
+      ((equal st "ok")
+       (let* ((m (mget-map row "metrics"))
+              (m2 (if (fx> (len sub-k) 0) (mget-map m sub-k) m)))
+         (f64> (mget-f64 m2 k) 0.0)))
+      (t nil))))
+
+;; Fail-closed schema and required-row validator for bench/os_net/results.json before chart rendering or checking.
+(def- validate-scorecard-doc-p ((doc (map str any))) -> bool !io
+  (let* ((sv (mget-i64 doc "schema_version"))
+         (ok-meta (and (fx>= sv 1)
+                       (suite-statuses-valid-p doc "suite1_packet_and_loopback")
+                       (suite-statuses-valid-p doc "suite2_http_codecs")
+                       (suite-statuses-valid-p doc "suite3_tls13_bio")
+                       (suite-statuses-valid-p doc "suite4_memory_and_size")))
+         (ok-s1 (and (row-ok-f64-p doc "suite1_packet_and_loopback" "alien_os_net_dualstack_ring" "seg1220" "ops_per_sec")
+                     (opt-row-valid-f64-p doc "suite1_packet_and_loopback" "c_lwip_ring" "seg1220" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "alien_os_net_loopback" "seg64" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "alien_os_net_loopback" "seg64" "mib_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "alien_os_net_loopback" "seg1220" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "alien_os_net_loopback" "seg1220" "mib_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "c_loopback_ring" "seg64" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "c_loopback_ring" "seg64" "mib_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "c_loopback_ring" "seg1220" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "c_loopback_ring" "seg1220" "mib_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "rust_loopback_ring" "seg64" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "rust_loopback_ring" "seg64" "mib_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "rust_loopback_ring" "seg1220" "ops_per_sec")
+                     (row-ok-f64-p doc "suite1_packet_and_loopback" "rust_loopback_ring" "seg1220" "mib_per_sec")))
+         (ok-s2 (and (row-ok-f64-p doc "suite2_http_codecs" "alien_os_net_http1_codec" "" "ops_per_sec")
+                     (row-ok-f64-p doc "suite2_http_codecs" "go_net_http" "" "ops_per_sec")
+                     (row-ok-f64-p doc "suite2_http_codecs" "alien_os_net_http1_span_parse" "" "ops_per_sec")
+                     (opt-row-valid-f64-p doc "suite2_http_codecs" "c_llhttp" "" "ops_per_sec")
+                     (row-ok-f64-p doc "suite2_http_codecs" "alien_os_net_h2" "" "ops_per_sec")
+                     (opt-row-valid-f64-p doc "suite2_http_codecs" "c_nghttp2" "" "ops_per_sec")
+                     (row-ok-f64-p doc "suite2_http_codecs" "alien_os_net_h3" "" "ops_per_sec")
+                     (opt-row-valid-f64-p doc "suite2_http_codecs" "c_ls_qpack" "" "ops_per_sec")))
+         (ok-s3 (and (row-ok-f64-p doc "suite3_tls13_bio" "alien_os_net_tls_native_handshake" "" "ops_per_sec")
+                     (opt-row-valid-f64-p doc "suite3_tls13_bio" "c_openssl3_bio_handshake" "handshake_x25519mlkem768" "ops_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal" "" "mib_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only" "" "mib_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal_open" "" "mib_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_write_read" "" "mib_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open" "" "ops_per_sec")
+                     (row-ok-f64-p doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open" "" "mib_per_sec")
+                     (opt-row-valid-f64-p doc "suite3_tls13_bio" "c_openssl3_quic_1rtt" "" "ops_per_sec")))
+         (ok-s4 (and (row-ok-i64-p doc "suite4_memory_and_size" "T1-TLS-Live" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "T1-TLS-CA" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "T2-native-dualstack" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "T2-host-v2" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "go_net_http_proc" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "c_openssl3_bio_proc" "pss_kb")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "T3-Wasm-prod" "bundle_total_gzip_bytes")
+                     (row-ok-i64-p doc "suite4_memory_and_size" "T3-Wasm-browser-v2" "bundle_total_gzip_bytes"))))
+    (if (and ok-meta ok-s1 ok-s2 ok-s3 ok-s4)
+      t
+      (progn
+        (print-err "[FAIL] scorecard validation failed: invalid status or missing required suite1..4 chart metrics")
+        nil))))
+
+;; Extract the single line starting at payload prefix needle inside section text, or "" if absent.
+(def- extract-line-after ((sec str) (prefix str)) -> str
+  (let ((p (string-find sec prefix 0)))
+    (if (fx< p 0)
+      ""
+      (let ((e (string-find sec "\n" p)))
+        (if (fx< e 0) (sub sec p (len sec)) (sub sec p e))))))
+
+;; Verify one Suite 1b loopback row bound strictly to its comparator section and payload lines in README.md.
+(def- check-readme-s1b-row-p ((readme str) (doc (map str any)) (id str) (hdr str) (tag str)) -> bool !io
+  (let ((hp (string-find readme hdr 0)))
+    (if (fx< hp 0)
+      (progn (print-err (cat "[FAIL] --check: README missing section for " tag ": " hdr)) nil)
+      (let* ((nxt (string-find readme "\n  - **" (fx+ hp (len hdr))))
+             (sec (if (fx> nxt hp) (sub readme hp nxt) (sub readme hp (len readme))))
+             (l64 (extract-line-after sec "- 64 B payload:"))
+             (l1220 (extract-line-after sec "- 1,220 B payload:"))
+             (m (ok-row-metrics doc "suite1_packet_and_loopback" id))
+             (s64 (mget-map m "seg64"))
+             (s1220 (mget-map m "seg1220"))
+             (c1 (check-readme-needle l64 (cat tag " 64B msg/s") (cat "`" (fmt-ops (mget-f64 s64 "ops_per_sec")) " msg/s`")))
+             (c2 (check-readme-needle l64 (cat tag " 64B MiB/s") (cat "`" (fmt1-commas (mget-f64 s64 "mib_per_sec")) " MiB/s`")))
+             (c3 (check-readme-needle l1220 (cat tag " 1220B msg/s") (cat "`" (fmt-ops (mget-f64 s1220 "ops_per_sec")) " msg/s`")))
+             (c4 (check-readme-needle l1220 (cat tag " 1220B MiB/s") (cat "`" (fmt1-commas (mget-f64 s1220 "mib_per_sec")) " MiB/s`"))))
+        (and c1 c2 c3 c4)))))
+
+;; Verify Suite 1b loopback numbers for Alien, C11, and Rust in bench/os_net/README.md match results.json.
+(def- check-readme-s1b-p ((readme str) (doc (map str any))) -> bool !io
+  (and (check-readme-s1b-row-p readme doc "alien_os_net_loopback" "**Alien `os_net_loopback`" "alien loopback")
+       (check-readme-s1b-row-p readme doc "c_loopback_ring" "**C11 `-O3 -march=native` (`c_loopback_ring.c`" "C11 loopback")
+       (check-readme-s1b-row-p readme doc "rust_loopback_ring" "**Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`" "Rust loopback")))
+
+;; Count leading space characters starting at pos in s.
+(def- count-indent ((s str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (and (fx< pos n) (fx= (byte s pos) 32))
+    (count-indent s (fx+ pos 1) n (fx+ acc 1))
+    acc))
+
+;; Return end offset of the Markdown item subtree starting at pos (handling lazy continuations, blank lines, and child bullets).
+(def- find-md-subtree-end ((s str) (pos i64) (n i64) (base-ind i64) (prev-blank bool)) -> i64
+  (let ((nl (string-find s "\n" pos)))
+    (if (fx< nl 0)
+      n
+      (let* ((nxt (fx+ nl 1))
+             (nl2 (string-find s "\n" nxt))
+             (e2 (if (fx< nl2 0) n nl2))
+             (ind2 (count-indent s nxt e2 0))
+             (tr (s/trim (sub s nxt e2))))
+        (cond
+          ((fx= (len tr) 0) (find-md-subtree-end s nxt n base-ind t))
+          ((s/starts-with tr "#") nl)
+          ((s/starts-with tr "- ")
+           (if (fx<= ind2 base-ind) nl (find-md-subtree-end s nxt n base-ind nil)))
+          ((and prev-blank (fx<= ind2 base-ind)) nl)
+          (t (find-md-subtree-end s nxt n base-ind nil)))))))
+
+;; Scan Suite 2 lines: for every line naming id/name, inspect its complete indented subtree and reject ops/s or ratio.
+(def- scan-s2-unavail-items ((s2 str) (pos i64) (n i64) (id str) (name str) (saw-unav bool)) -> bool
+  (if (fx>= pos n)
+    saw-unav
+    (let* ((nl (string-find s2 "\n" pos))
+           (lend (if (fx< nl 0) n nl))
+           (ln (sub s2 pos lend))
+           (lnxt (if (fx< nl 0) n (fx+ nl 1)))
+           (mentions (or (fx>= (string-find ln id 0) 0)
+                         (fx>= (string-find ln (cat "`" name "`") 0) 0))))
+      (if (not mentions)
+        (scan-s2-unavail-items s2 lnxt n id name saw-unav)
+        (let* ((base-ind (count-indent s2 pos lend 0))
+               (end (find-md-subtree-end s2 pos n base-ind nil))
+               (item (sub s2 pos end))
+               (nxt (if (fx< end n) (fx+ end 1) n)))
+          (if (or (fx>= (string-find item " ops/s" 0) 0)
+                  (fx>= (string-find item "faster" 0) 0)
+                  (fx>= (string-find item "vs C11" 0) 0))
+            nil
+            (scan-s2-unavail-items s2 nxt n id name (or saw-unav (fx>= (string-find item "unavailable" 0) 0)))))))))
+
+;; Verify an unavailable optional Suite 2 comparator is marked unavailable (with zero ops/s or ratio items) in Suite 2.
+(def- check-opt-s2-unavail-p ((readme str) (id str) (name str) (label str)) -> bool !io
+  (let* ((s2p (string-find readme "### Suite 2:" 0))
+         (s3p (if (fx>= s2p 0) (string-find readme "### Suite 3:" s2p) -1))
+         (s2 (cond
+               ((and (fx>= s2p 0) (fx> s3p s2p)) (sub readme s2p s3p))
+               ((fx>= s2p 0) (sub readme s2p (len readme)))
+               (t ""))))
+    (if (scan-s2-unavail-items s2 0 (len s2) id name nil)
+      t
+      (progn (print-err (cat "[FAIL] --check: Suite 2 README must mark " label " unavailable with zero ops/s or ratio items")) nil))))
+
 ;; Verify checked-in SVGs and bench/os_net/README.md match bench/os_net/results.json (--check).
 (def- run-check-mode () -> i64 (!io !fs-ro)
   (let* ((raw-j (read-file "bench/os_net/results.json"))
          (doc (decode-json-map raw-j)))
-    (if (null doc)
-      (progn (print-err "[FAIL] --check: could not decode bench/os_net/results.json") 1)
-      (let* ((svgs (render-svgs-from-doc doc))
-             (ok1 (equal (read-file "docs/assets/bench/os-net-1-light.svg") (at svgs 0)))
-             (ok2 (equal (read-file "docs/assets/bench/os-net-1-dark.svg") (at svgs 1)))
-             (ok3 (equal (read-file "docs/assets/bench/os-net-2-light.svg") (at svgs 2)))
-             (ok4 (equal (read-file "docs/assets/bench/os-net-2-dark.svg") (at svgs 3)))
-             (readme (read-file "bench/os_net/README.md"))
-             (a-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_codec") "metrics") "ops_per_sec"))
-             (g-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "go_net_http") "metrics") "ops_per_sec"))
-             (a-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "metrics") "ops_per_sec"))
-             (c-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_llhttp") "metrics") "ops_per_sec"))
-             (a-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_h2") "metrics") "ops_per_sec"))
-             (c-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_nghttp2") "metrics") "ops_per_sec"))
-             (a-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "metrics") "mib_per_sec"))
-             (o-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "metrics") "mib_per_sec"))
-             (a-q1 (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "metrics") "mib_per_sec"))
-             (ok-r1 (check-readme-needle readme "alien H1 ops/s" (cat (fmt-ops a-h1) " ops/s")))
-             (ok-r2 (check-readme-needle readme "go H1 ops/s" (cat (fmt-ops g-h1) " ops/s")))
-             (ok-r2s (check-readme-needle readme "alien H1 span ops/s" (cat (fmt-ops a-h1s) " ops/s")))
-             (ok-r2c1 (check-readme-needle readme "llhttp H1 span ops/s" (cat (fmt-ops c-h1s) " ops/s")))
-             (ok-r2b (check-readme-needle readme "alien H2 ops/s" (cat (fmt-ops a-h2) " ops/s")))
-             (ok-r2c (check-readme-needle readme "nghttp2 H2 ops/s" (cat (fmt-ops c-h2) " ops/s")))
-             (ok-r3 (check-readme-needle readme "alien TLS seal MiB/s" (cat (fmt1 a-seal) " MiB/s")))
-             (ok-r4 (check-readme-needle readme "openssl TLS seal MiB/s" (cat (fmt1 o-seal) " MiB/s")))
-             (ok-r5 (check-readme-needle readme "alien QUIC 1-RTT MiB/s" (cat (fmt1 a-q1) " MiB/s")))
-             (ok-s4 (check-readme-s4-p readme doc)))
-        (if (and ok1 ok2 ok3 ok4 ok-r1 ok-r2 ok-r2s ok-r2c1 ok-r2b ok-r2c ok-r3 ok-r4 ok-r5 ok-s4)
-          (progn (print "[PASS] bench/os_net/run_bench.aln --check: SVGs and README match results.json") 0)
-          (progn
-            (if (not ok1) (print-err "[FAIL] --check: os-net-1-light.svg is stale") nil)
-            (if (not ok2) (print-err "[FAIL] --check: os-net-1-dark.svg is stale") nil)
-            (if (not ok3) (print-err "[FAIL] --check: os-net-2-light.svg is stale") nil)
-            (if (not ok4) (print-err "[FAIL] --check: os-net-2-dark.svg is stale") nil)
-            1))))))
+    (cond
+      ((null doc)
+       (progn (print-err "[FAIL] --check: could not decode bench/os_net/results.json") 1))
+      ((not (validate-scorecard-doc-p doc)) 1)
+      (t
+       (let* ((svgs (render-svgs-from-doc doc))
+              (ok1 (equal (read-file "docs/assets/bench/os-net-1-light.svg") (at svgs 0)))
+              (ok2 (equal (read-file "docs/assets/bench/os-net-1-dark.svg") (at svgs 1)))
+              (ok3 (equal (read-file "docs/assets/bench/os-net-2-light.svg") (at svgs 2)))
+              (ok4 (equal (read-file "docs/assets/bench/os-net-2-dark.svg") (at svgs 3)))
+              (readme (read-file "bench/os_net/README.md"))
+              (a-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_codec") "ops_per_sec"))
+              (g-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "go_net_http") "ops_per_sec"))
+              (a-h1s (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "ops_per_sec"))
+              (c-h1s (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "c_llhttp") "ops_per_sec"))
+              (a-h2 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_h2") "ops_per_sec"))
+              (c-h2 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "c_nghttp2") "ops_per_sec"))
+              (a-seal (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "mib_per_sec"))
+              (o-seal (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "mib_per_sec"))
+              (a-q1 (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "mib_per_sec"))
+              (ok-s1b (check-readme-s1b-p readme doc))
+              (ok-r1 (check-readme-needle readme "alien H1 ops/s" (cat (fmt-ops a-h1) " ops/s")))
+              (ok-r2 (check-readme-needle readme "go H1 ops/s" (cat (fmt-ops g-h1) " ops/s")))
+              (ok-r2s (check-readme-needle readme "alien H1 span ops/s" (cat (fmt-ops a-h1s) " ops/s")))
+              (ok-r2c1 (if (f64> c-h1s 0.0)
+                         (check-readme-needle readme "llhttp H1 span ops/s" (cat (fmt-ops c-h1s) " ops/s"))
+                         (check-opt-s2-unavail-p readme "c_llhttp" "llhttp" "llhttp")))
+              (ok-r2b (check-readme-needle readme "alien H2 ops/s" (cat (fmt-ops a-h2) " ops/s")))
+              (ok-r2c (if (f64> c-h2 0.0)
+                        (check-readme-needle readme "nghttp2 H2 ops/s" (cat (fmt-ops c-h2) " ops/s"))
+                        (check-opt-s2-unavail-p readme "c_nghttp2" "nghttp2" "nghttp2")))
+              (ok-r3 (check-readme-needle readme "alien TLS seal MiB/s" (cat (fmt1 a-seal) " MiB/s")))
+              (ok-r4 (check-readme-needle readme "openssl TLS seal MiB/s" (cat (fmt1 o-seal) " MiB/s")))
+              (ok-r5 (check-readme-needle readme "alien QUIC 1-RTT MiB/s" (cat (fmt1 a-q1) " MiB/s")))
+              (ok-s4 (check-readme-s4-p readme doc)))
+         (if (and ok1 ok2 ok3 ok4 ok-s1b ok-r1 ok-r2 ok-r2s ok-r2c1 ok-r2b ok-r2c ok-r3 ok-r4 ok-r5 ok-s4)
+           (progn (print "[PASS] bench/os_net/run_bench.aln --check: SVGs and README match results.json") 0)
+           (progn
+             (if (not ok1) (print-err "[FAIL] --check: os-net-1-light.svg is stale") nil)
+             (if (not ok2) (print-err "[FAIL] --check: os-net-1-dark.svg is stale") nil)
+             (if (not ok3) (print-err "[FAIL] --check: os-net-2-light.svg is stale") nil)
+             (if (not ok4) (print-err "[FAIL] --check: os-net-2-dark.svg is stale") nil)
+             1)))))))
 
-;; Check whether "--check" was passed in argv.
-(def- has-check-flag-p ((args (list str))) -> bool
+;; Check whether a specific CLI flag was passed in argv.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
   (cond
     ((null args) nil)
-    ((equal (car args) "--check") t)
-    (t (has-check-flag-p (cdr args)))))
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Regenerate only the 4 responsive SVGs from the checked-in bench/os_net/results.json (--render-charts).
+(def- run-render-charts-mode () -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw-j (read-file "bench/os_net/results.json"))
+         (doc (decode-json-map raw-j)))
+    (cond
+      ((null doc)
+       (progn (print-err "[FAIL] --render-charts: could not decode bench/os_net/results.json") 1))
+      ((not (validate-scorecard-doc-p doc)) 1)
+      (t
+       (let* ((svgs (render-svgs-from-doc doc))
+              (_mk (sh/mkdir-p "docs/assets/bench")))
+         (if (and (write-checked "docs/assets/bench/os-net-1-light.svg" (at svgs 0))
+                  (write-checked "docs/assets/bench/os-net-1-dark.svg" (at svgs 1))
+                  (write-checked "docs/assets/bench/os-net-2-light.svg" (at svgs 2))
+                  (write-checked "docs/assets/bench/os-net-2-dark.svg" (at svgs 3)))
+           (progn (print "[PASS] bench/os_net/run_bench.aln --render-charts: regenerated 4 responsive SVGs") 0)
+           1))))))
 
 ;; Build all Section 8.2 optional comparator skip rows after probing local install paths.
 (def- build-all-skip-rows () -> (vec (list (map str any))) (!io !fs-ro !exec)
@@ -1465,8 +1689,10 @@
                   (progn (print "[PASS] bench/os_net/run_bench.aln: wrote results.json and 4 responsive SVGs") 0)
                   1)))))))))
 
-;; Main CLI entry point: supports --check freshness mode or full benchmark run.
+;; Main CLI entry point: supports --check freshness mode, --render-charts SVG sync, or full benchmark run.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (if (has-check-flag-p (cdr (sys-argv)))
-    (run-check-mode)
-    (run-full-bench)))
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((has-flag-p args "--check") (run-check-mode))
+      ((has-flag-p args "--render-charts") (run-render-charts-mode))
+      (t (run-full-bench)))))

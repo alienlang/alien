@@ -2774,6 +2774,7 @@
            (hd (car (if (null sunk-rev) rest (reverse sunk-rev))))
            (join-id (cond ((equal hd t0) f0) ((equal hd f0) t0) (t -1))))
       (if (or (fx< join-id 0) (fx<= bk 0) (and (not (null align-m)) (has align-m bk))
+              (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks join-id)) "cold")
               (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "handler")
               (xa-air-v-has-attr-p at "loop-header") (fx> ni 16) (and (fx= step 1) (fx<= ni 0))
               (if (fx= step 1)
