@@ -219,70 +219,6 @@
       (set! s (+ s 1))))
   (return 0))
 
-;; Clears one move_slot m (0..7) in dom and appends its non-zero PA to scrub_out[0..127] (<= 16 PAs).
-(def aos_a64_clear_ms ((dom (slice u8 mut)) (m i64) (sc_cnt i64) (scrub_out (slice u8 mut))) -> i64
-  (let ((st i64 (load-u32 dom (+ 96 (* m 4))))
-        (pa i64 (load-u64 dom (+ 192 (* m 8))))
-        (nc i64 sc_cnt))
-    (if (and (!= st 0) (!= pa 0) (>= nc 0) (< (* nc 8) 128) (<= (* (+ nc 1) 8) (len scrub_out)))
-      (progn
-        (put-u64! scrub_out (* nc 8) pa)
-        (set! nc (+ nc 1))))
-    (put-u32! dom (+ 96 (* m 4)) 0)
-    (put-u64! dom (+ 128 (* m 8)) 0)
-    (put-u64! dom (+ 192 (* m 8)) 0)
-    (put-u64! dom (+ 256 (* m 8)) 0)
-    (return nc)))
-
-;; Cut-2 reap peer-purge: removes stale replies (preventing stale-gen reply hijacking) and compacts
-;; ipc_q dropping ghost requests from dead_sw; writes detached PAs to scrub_out[0..127], returns count.
-(def aos_a64_reap_purge_peer ((peer (slice u8 mut)) (dead_slot i64) (dead_sw i64) (scrub_out (slice u8 mut))) -> i64
-  (if (or (< (len peer) 1304) (< (len scrub_out) 320) (< dead_slot 0) (>= dead_slot 16)) (return 0))
-  (let ((sc i64 0))
-    (if (!= (at peer (+ 520 dead_slot)) 0)
-      (let* ((roff i64 (+ 536 (* dead_slot 24)))
-             (rms i64 (at peer (+ roff 16))))
-        (if (< rms 8) (set! sc (call-leaf aos_a64_clear_ms peer rms sc scrub_out)))
-        (put! peer (+ 520 dead_slot) 0)
-        (put-u64! peer roff 0)
-        (put-u64! peer (+ roff 8) 0)
-        (put-u64! peer (+ roff 16) 255)))
-    (let ((qcnt i64 (load-u32 peer 324))
-          (qhead i64 (load-u32 peer 320)))
-      (if (and (> qcnt 0) (!= dead_sw 0))
-        (progn
-          (if (> qcnt 8) (set! qcnt 8))
-          ;; Compact in-place using scratch at scrub_out[128..319] (len >= 320 checked above).
-          (let ((kept i64 0) (qi i64 0))
-            (while (< qi qcnt)
-              (let* ((eoff i64 (+ 328 (* (bit-and (+ qhead qi) 7) 24)))
-                     (sw i64 (load-u64 peer (+ eoff 8))))
-                (if (= sw dead_sw)
-                  (let ((qms i64 (at peer (+ eoff 16))))
-                    (if (< qms 8) (set! sc (call-leaf aos_a64_clear_ms peer qms sc scrub_out))))
-                  (let ((koff i64 (+ 128 (* kept 24))))
-                    (put-u64! scrub_out koff (load-u64 peer eoff))
-                    (put-u64! scrub_out (+ koff 8) sw)
-                    (put-u64! scrub_out (+ koff 16) (at peer (+ eoff 16)))
-                    (set! kept (+ kept 1)))))
-              (set! qi (+ qi 1)))
-            (let ((j i64 0))
-              (while (< j 8)
-                (let ((doff i64 (+ 328 (* j 24))))
-                  (if (< j kept)
-                    (let ((koff i64 (+ 128 (* j 24))))
-                      (put-u64! peer doff (load-u64 scrub_out koff))
-                      (put-u64! peer (+ doff 8) (load-u64 scrub_out (+ koff 8)))
-                      (put-u64! peer (+ doff 16) (load-u64 scrub_out (+ koff 16))))
-                    (progn
-                      (put-u64! peer doff 0)
-                      (put-u64! peer (+ doff 8) 0)
-                      (put-u64! peer (+ doff 16) 255))))
-                (set! j (+ j 1))))
-            (put-u32! peer 320 0)
-            (put-u32! peer 324 kept)))))
-    (return sc)))
-
 ;; Picks first DS_RUNNABLE domain in g_doms[16], marks DS_RUNNING + loaded_cpu_mask |= (1<<cpu),
 ;; writes (dom_gen, ttbr0_pa, entry_va, stack_va) into out[32], and returns slot (0..15) or -1.
 (def aos_a64_sched_pick_runnable ((doms (slice u8 mut)) (cpu i64) (out (slice u8 mut))) -> i64
@@ -306,27 +242,6 @@
       (set! s (+ s 1))))
   (return -1))
 
-;; Validates live caller domain against loaded_gen; returns dom_id (> 0) if valid, else -1.
-(def aos_a64_caller_auth_check ((dom (slice u8)) (loaded_gen i64)) -> i64
-  (if (or (< (len dom) 1304) (<= loaded_gen 0)) (return -1))
-  (let ((used i64 (load-u32 dom 0))
-        (st i64 (load-u32 dom 4))
-        (dgen i64 (load-u64 dom 48)))
-    (if (and (!= used 0) (>= st 1) (<= st 3) (= dgen loaded_gen))
-      (return (load-u32 dom 8)))
-    (return -1)))
-
-;; Increments ready_ver on live generation-matched caller domain; returns new ready_ver or -116 (AOS_ESTALE).
-(def aos_a64_svc_ready_bump ((dom (slice u8 mut)) (loaded_gen i64)) -> i64
-  (if (or (< (len dom) 1304) (<= loaded_gen 0)) (return -116))
-  (let ((used i64 (load-u32 dom 0))
-        (st i64 (load-u32 dom 4))
-        (dgen i64 (load-u64 dom 48)))
-    (if (or (= used 0) (< st 1) (> st 3) (!= dgen loaded_gen)) (return -116))
-    (let ((nv i64 (+ (load-u32 dom 32) 1)))
-      (put-u32! dom 32 nv)
-      (return nv))))
-
 ;; Validates SYS_IPC_RECV / SYS_IPC_WAIT arguments; returns 0 (AOS_OK) or negative AOS_* errno.
 (def aos_a64_ipc_check_recv_args ((caller_slot i64) (want_reply_dom i64) (rx_va_hint i64)) -> i64
   (if (or (< caller_slot 0) (>= caller_slot 16)) (return -1))
@@ -336,34 +251,6 @@
       (if (!= (bit-and rx_va_hint 4095) 0) (return -22))
       (if (or (< rx_va_hint 5242880) (>= rx_va_hint 6287360)) (return -14))))
   (return 0))
-
-;; Cut-2 reap pool scrub: detaches and clears any move_slot in peer whose PA lies in [pool_lo, pool_hi).
-;; Records PAs to scrub in scrub_out (u64[8]) and returns PA count.
-(def aos_a64_reap_scrub_pool_slots ((peer (slice u8 mut)) (pool_lo i64) (pool_hi i64) (scrub_out (slice u8 mut))) -> i64
-  (if (< (len peer) 1304) (return 0))
-  (let ((sc i64 0) (m i64 0))
-    (while (< m 8)
-      (let ((mpa i64 (load-u64 peer (+ 192 (* m 8)))))
-        (if (and (!= mpa 0) (>= mpa pool_lo) (< mpa pool_hi))
-          (progn
-            (if (<= (* (+ sc 1) 8) (len scrub_out))
-              (progn
-                (put-u64! scrub_out (* sc 8) mpa)
-                (set! sc (+ sc 1))))
-            (put-u32! peer (+ 96 (* m 4)) 0)
-            (put-u64! peer (+ 128 (* m 8)) 0)
-            (put-u64! peer (+ 192 (* m 8)) 0)
-            (put-u64! peer (+ 256 (* m 8)) 0)
-            (let ((q i64 0))
-              (while (< q 8)
-                (if (= (at peer (+ 344 (* q 24))) m) (put! peer (+ 344 (* q 24)) 255))
-                (set! q (+ q 1))))
-            (let ((r i64 0))
-              (while (< r 16)
-                (if (= (at peer (+ 552 (* r 24))) m) (put! peer (+ 552 (* r 24)) 255))
-                (set! r (+ r 1)))))))
-      (set! m (+ m 1)))
-    (return sc)))
 
 ;; Maps page-aligned EL0 VA in [0x00400000, 0x00600000) to L3 index 0..511, or -1 if invalid.
 (def aos_a64_mmu_va_to_l3_idx ((va i64)) -> i64
@@ -420,19 +307,26 @@
       (set! idx (+ idx 1))))
   (return 0))
 
-;; Validates caller liveness/gen, dequeues next IPC entry, claims optional move slot, and wakes DS_BLOCKED.
-;; Writes (msg, src_word, has_move, move_pa, move_orig_va) into out[40]; returns 1 on msg, -16 empty, else errno.
-(def aos_a64_ipc_recv_step ((caller (slice u8 mut)) (loaded_gen i64) (want_rep i64) (out (slice u8 mut))) -> i64
+;; Validates caller liveness/gen, dequeues IPC entry, claims move slot, and updates DS_BLOCKED/DS_RUNNING.
+;; want_fl=(want_rep & 0xffffffff) | (blocking<<32) | (last_spin<<33). Returns 1=msg, 2=yield, <0=errno.
+(def aos_a64_ipc_recv_step ((caller (slice u8 mut)) (loaded_gen i64) (want_fl i64) (out (slice u8 mut))) -> i64
   (if (or (< (len caller) 1304) (< (len out) 40)) (return -116))
   (let ((used i64 (load-u32 caller 0))
         (st i64 (load-u32 caller 4))
         (did i64 (load-u32 caller 8))
         (closed i64 (load-u32 caller 16))
-        (dgen i64 (load-u64 caller 48)))
+        (dgen i64 (load-u64 caller 48))
+        (want_rep i64 (bit-and want_fl 4294967295))
+        (blocking i64 (bit-and (shr want_fl 32) 1))
+        (is_last i64 (bit-and (shr want_fl 33) 1)))
     (if (or (= used 0) (< st 1) (> st 3) (!= closed 0) (<= loaded_gen 0) (!= loaded_gen dgen))
       (return -116))
     (if (and (!= want_rep 0) (= want_rep did)) (return -22))
-    (if (!= (call-leaf aos_a64_ipc_dequeue caller want_rep out) 1) (return -16))
+    (if (!= (call-leaf aos_a64_ipc_dequeue caller want_rep out) 1)
+      (progn
+        (if (= blocking 0) (return -16))
+        (put-u32! caller 4 (if (!= is_last 0) 2 3))
+        (return (if (!= is_last 0) -16 2))))
     (let ((ms i64 (at out 16))
           (has_mv i64 0)
           (mpa i64 0)
@@ -503,44 +397,10 @@
       (set! idx (+ idx 1)))
     (return cnt)))
 
-;; Authorizes non-IPC syscalls (CAP32_OP/DOM_IDENT/FLOOR_OP/SPAWN_CERT/SVC_READY) under lock;
-;; returns immediate value (>=0), -1000 floor advance, -1001 spawn, or negative AOS_* errno.
-(def aos_a64_svc_auth_plan ((dom (slice u8 mut)) (loaded_gen i64) (args (slice u8))) -> i64
-  (if (or (< (len dom) 1304) (< (len args) 32)) (return -1))
-  (let* ((nr i64 (load-u64 args 0))
-         (a0 i64 (load-u64 args 8))
-         (a1 i64 (load-u64 args 16))
-         (flr_ver i64 (load-u64 args 24))
-         (did i64 (call-leaf aos_a64_caller_auth_check dom loaded_gen)))
-    (if (= nr 20)
-      (return (if (and (u<= a1 2) (= did 3)) 0 -38)))
-    (if (= nr 23)
-      (return (if (> did 0) did -1)))
-    (if (= nr 26)
-      (return (call-leaf aos_a64_svc_ready_bump dom loaded_gen)))
-    (if (= nr 24)
-      (progn
-        (if (and (!= a1 0) (!= a1 1)) (return -22))
-        (let ((perm i64 (if (= a1 0) 1 2)))
-          (if (or (!= did 2)
-                  (= (call-leaf aos_a64_cap_permit_check dom loaded_gen a0 (bit-or 1 (shl perm 32))) 0))
-            (return -1)))
-        (if (= a1 0) (return (if (>= flr_ver 0) flr_ver -1)))
-        (return -1000)))
-    (if (= nr 25)
-      (progn
-        (if (or (!= did 2)
-                (= (call-leaf aos_a64_cap_permit_check dom loaded_gen a0 (bit-or 2 (shl 4 32))) 0)
-                (u> a1 4294967295)
-                (!= (call-leaf aos_a64_dom_id_allowed a1) 1))
-          (return -1))
-        (return -1001)))
-    (return -38)))
-
-;; Coarse IPC send pre-step under lock: checks args/caller/PTE/dst/free-ms and reserves src move slot.
-;; args[64] in=[cslot,lgen,dst_dom,msg,page_va,flags,cpu,0], out=[dst_slot,dst_ms,src_ms,moved_pa,others,0,0,0].
+;; Coarse IPC send pre-step under lock: validates args/caller/PTE/dst and reserves src move slot.
+;; Transforms args[72] in-place into the 9-word plan for direct handoff to aos_a64_ipc_send_post.
 (def aos_a64_ipc_send_pre ((doms (slice u8 mut)) (l3 (slice u8)) (args (slice u8 mut))) -> i64
-  (if (or (< (len doms) 20864) (< (len args) 64)) (return -22))
+  (if (or (< (len doms) 20864) (< (len args) 72)) (return -22))
   (let* ((cslot i64 (load-u64 args 0))
          (lgen i64 (load-u64 args 8))
          (ddom i64 (load-u64 args 16))
@@ -550,6 +410,7 @@
          (cpu i64 (load-u64 args 48))
          (is_mv i64 (if (!= (bit-and flags 1) 0) 1 0))
          (is_rep i64 (if (!= (bit-and flags 2) 0) 1 0)))
+    (if (!= (bit-and flags -4) 0) (return -22))
     (if (or (< cslot 0) (>= cslot 16)) (return (if (!= is_mv 0) -14 -1)))
     (let ((achk i64 (call-leaf aos_a64_ipc_check_send_args ddom msg pva flags)))
       (if (!= achk 0) (return achk)))
@@ -592,11 +453,15 @@
                 (put-u64! doms (+ (+ cbase 256) (* sms 8)) pva)
                 (put-u32! doms (+ cbase 24) (+ (load-u32 doms (+ cbase 24)) 1))
                 (set! others (bit-and (load-u64 doms (+ cbase 56)) (bit-xor -1 (shl 1 cpu))))))
-            (put-u64! args 0 dslot)
-            (put-u64! args 8 dms)
-            (put-u64! args 16 sms)
-            (put-u64! args 24 mpa)
-            (put-u64! args 32 others)
+            (put-u64! args 0 cslot)
+            (put-u64! args 8 dslot)
+            (put-u64! args 16 dms)
+            (put-u64! args 24 sms)
+            (put-u64! args 32 msg)
+            (put-u64! args 40 mpa)
+            (put-u64! args 48 pva)
+            (put-u64! args 56 flags)
+            (put-u64! args 64 others)
             (return 0)))))))
 
 ;; Coarse IPC send post-step under lock: clears src move slot, publishes dst move slot, and delivers msg.
@@ -678,3 +543,251 @@
     (put-u32! pc (+ pb 4) 1)
     (put-u64! pc (+ pb 8) 0))
   (return 0))
+
+;; Validates spawn allowlist & snapshot presence, finds snapshot index & free non-dup slot.
+;; io[32] in=(dom_id, snap_valid, 0, 0), out=(snap_idx, slot, asid, critical); returns 0 ok or errno.
+(def aos_a64_spawn_plan ((doms (slice u8)) (snaps (slice u8)) (io (slice u8 mut))) -> i64
+  (if (< (len io) 32) (return -22))
+  (let ((did i64 (load-u64 io 0))
+        (sval i64 (load-u64 io 8)))
+    (if (or (= sval 0) (= (call-leaf aos_a64_dom_id_allowed did) 0)) (return -1))
+    (let ((sidx i64 -1) (i i64 0))
+      (if (>= (len snaps) 1048640)
+        (while (< i 4)
+          (let ((b i64 (* i 262160)))
+            (if (and (!= (load-u32 snaps b) 0) (= (load-u32 snaps (+ b 4)) did))
+              (progn (set! sidx i) (set! i 4))
+              (set! i (+ i 1))))))
+      (if (< sidx 0) (return -22))
+      (let ((slot i64 (call-leaf aos_a64_dom_find_spawn_slot doms did)))
+        (if (< slot 0) (return slot))
+        (put-u64! io 0 sidx)
+        (put-u64! io 8 slot)
+        (put-u64! io 16 (+ slot 1))
+        (put-u64! io 24 (if (or (= did 40) (= did 3)) 1 0))
+        (return 0)))))
+
+;; Monotonic boot-wide 52-bit domain generation allocator via atomic-xadd-u64!; returns gen or -12 (AOS_ENOMEM).
+(def aos_a64_alloc_dom_gen ((gnext (slice u8 mut))) -> i64
+  (if (< (len gnext) 8) (return -12))
+  (let ((cur i64 (atomic-xadd-u64! gnext 0 1)))
+    (if (or (= cur 0) (u>= cur 4503599627370496)) (return -12))
+    (return cur)))
+
+;; Lock-held EL0 SVC dispatcher validating nr, caller identity, and auth plan via io[64].
+;; Returns 0=done(io[0]=ret,io[7]=x1), 1=ipc_send, 2=ipc_recv, 3=ipc_wait, 4=blk_io, 5=floor_adv, 6=spawn.
+(def aos_a64_svc_dispatch ((doms (slice u8 mut)) (pc (slice u8)) (io (slice u8 mut))) -> i64
+  (if (or (< (len doms) 20864) (< (len pc) 96) (< (len io) 64)) (return 0))
+  (let* ((cpu i64 (load-u64 io 0))
+         (nr i64 (load-u64 io 8))
+         (a0 i64 (load-u64 io 16))
+         (a1 i64 (load-u64 io 24))
+         (a3 i64 (load-u64 io 40))
+         (fver i64 (load-u64 io 48)))
+    (put-u64! io 56 0)
+    (if (or (< cpu 0) (>= cpu 4) (< nr 0) (>= nr 27))
+      (progn
+        (put-u64! io 0 -38)
+        (return 0)))
+    (let* ((pb i64 (* cpu 24))
+           (cslot i64 (load-u32 pc pb))
+           (lgen i64 (load-u64 pc (+ pb 8))))
+      (if (= nr 6)
+        (if (!= (bit-and a3 (bit-xor -1 3)) 0)
+          (progn
+            (put-u64! io 0 -22)
+            (return 0))
+          (progn
+            (put-u64! io 0 cslot)
+            (return 1))))
+      (if (or (= nr 7) (= nr 8))
+        (progn
+          (put-u64! io 0 cslot)
+          (return (if (= nr 8) 3 2))))
+      (if (= nr 19)
+        (if (or (< cslot 0) (>= cslot 16))
+          (progn
+            (put-u64! io 0 -1)
+            (return 0))
+          (let* ((db i64 (* cslot 1304))
+                 (used i64 (load-u32 doms db))
+                 (st i64 (load-u32 doms (+ db 4)))
+                 (did i64 (load-u32 doms (+ db 8)))
+                 (dgen i64 (load-u64 doms (+ db 48))))
+            (if (or (= used 0) (< st 1) (> st 3) (= dgen 0) (= lgen 0) (!= dgen lgen) (<= did 0))
+              (progn
+                (put-u64! io 0 -1)
+                (return 0)))
+            (put-u64! io 0 cslot)
+            (put-u64! io 8 did)
+            (put-u64! io 16 lgen)
+            (return 4))))
+      (if (or (= nr 20) (= nr 23) (= nr 24) (= nr 25) (= nr 26))
+        (progn
+          (if (and (= nr 24) (!= a1 0) (!= a1 1))
+            (progn
+              (put-u64! io 0 -22)
+              (return 0)))
+          (if (or (< cslot 0) (>= cslot 16))
+            (progn
+              (put-u64! io 0 (if (= nr 20) -38 -1))
+              (return 0)))
+          (let* ((db i64 (* cslot 1304))
+                 (used i64 (load-u32 doms db))
+                 (st i64 (load-u32 doms (+ db 4)))
+                 (did i64 (load-u32 doms (+ db 8)))
+                 (dgen i64 (load-u64 doms (+ db 48))))
+            (if (or (= used 0) (< st 1) (> st 3) (= dgen 0) (<= lgen 0) (!= dgen lgen))
+              (let ((err i64 -1))
+                (if (= nr 20) (set! err -38))
+                (if (= nr 26) (set! err -116))
+                (put-u64! io 0 err)
+                (return 0)))
+            (if (= nr 20)
+              (progn
+                (put-u64! io 0 (if (and (u<= a1 2) (= did 3)) 0 -38))
+                (return 0)))
+            (if (= nr 23)
+              (progn
+                (put-u64! io 0 did)
+                (return 0)))
+            (if (= nr 26)
+              (let ((rv i64 (+ (load-u32 doms (+ db 32)) 1)))
+                (put-u32! doms (+ db 32) rv)
+                (put-u64! io 0 rv)
+                (return 0)))
+            (if (= did 2)
+              (let* ((req_obj i64 (if (= nr 24) 1 2))
+                     (req_perm i64 (if (= nr 24) (if (= a1 1) 2 1) 4))
+                     (ok i64 0))
+                (if (and (>= a0 0) (< a0 16))
+                  (let ((ce i64 (+ (+ db 920) (* a0 24))))
+                    (if (and (!= (load-u32 doms ce) 0)
+                             (= (load-u64 doms (+ ce 16)) dgen)
+                             (= (load-u32 doms (+ ce 4)) req_obj)
+                             (= (bit-and (load-u32 doms (+ ce 8)) req_perm) req_perm))
+                      (set! ok 1))))
+                (if (= ok 0)
+                  (progn
+                    (put-u64! io 0 -1)
+                    (return 0)))
+                (if (= nr 24)
+                  (if (= a1 0)
+                    (progn
+                      (put-u64! io 0 (if (< fver 0) -1 fver))
+                      (return 0))
+                    (return 5)))
+                (if (or (u> a1 4294967295) (!= (call-leaf aos_a64_dom_id_allowed a1) 1))
+                  (progn
+                    (put-u64! io 0 -1)
+                    (return 0)))
+                (return 6)))
+            (put-u64! io 0 -1)
+            (return 0))))
+      (put-u64! io 0 -38)
+      (return 0))))
+
+;; Finds the first quiescent DS_DYING slot (start..15) in g_doms[16] ready for Cut-2 reap, or -1 if none.
+(def aos_a64_reap_find_dying ((doms (slice u8)) (start i64)) -> i64
+  (if (or (< (len doms) 20864) (< start 0)) (return -1))
+  (let ((s i64 start))
+    (while (< s 16)
+      (let ((b i64 (* s 1304)))
+        (if (and (!= (load-u32 doms b) 0) (= (load-u32 doms (+ b 4)) 4)
+                 (= (load-u64 doms (+ b 56)) 0) (= (load-u32 doms (+ b 24)) 0))
+          (return s)))
+      (set! s (+ s 1))))
+  (return -1))
+
+;; Helper clearing move_slot m at doms[base..] and appending its non-zero PA to scrub[0..1535].
+;; m_sc packs (m & 15) | (sc << 8) to stay within 6 flattened ABI words.
+(def aos_a64_clear_ms_at ((doms (slice u8 mut)) (base i64) (m_sc i64) (scrub (slice u8 mut))) -> i64
+  (let* ((m i64 (bit-and m_sc 15))
+         (nc i64 (shr m_sc 8))
+         (st i64 (load-u32 doms (+ (+ base 96) (* m 4))))
+         (pa i64 (load-u64 doms (+ (+ base 192) (* m 8)))))
+    (if (and (!= st 0) (!= pa 0) (>= nc 0) (< (* nc 8) 1536))
+      (progn
+        (put-u64! scrub (* nc 8) pa)
+        (set! nc (+ nc 1))))
+    (put-u32! doms (+ (+ base 96) (* m 4)) 0)
+    (put-u64! doms (+ (+ base 128) (* m 8)) 0)
+    (put-u64! doms (+ (+ base 192) (* m 8)) 0)
+    (put-u64! doms (+ (+ base 256) (* m 8)) 0)
+    (return nc)))
+
+;; Purges stale replies, compacts ghost requests, and clears pool move_slots across all peers in g_doms[16].
+;; args[32]=(dslot, dsw, plo, phi); appends detached PAs to scrub[0..1535] (scratch@1536) and returns count.
+(def aos_a64_reap_purge_all_peers ((doms (slice u8 mut)) (scrub (slice u8 mut)) (args (slice u8))) -> i64
+  (if (or (< (len doms) 20864) (< (len scrub) 1728) (< (len args) 32)) (return 0))
+  (let ((dslot i64 (load-u64 args 0))
+        (dsw i64 (load-u64 args 8))
+        (plo i64 (load-u64 args 16))
+        (phi i64 (load-u64 args 24))
+        (sc i64 0)
+        (j i64 0))
+    (if (or (< dslot 0) (>= dslot 16)) (return 0))
+    (while (< j 16)
+      (let ((pb i64 (* j 1304)))
+        (if (and (!= j dslot) (!= (load-u32 doms pb) 0))
+          (progn
+            (if (!= (at doms (+ (+ pb 520) dslot)) 0)
+              (let* ((roff i64 (+ (+ pb 536) (* dslot 24)))
+                     (rms i64 (at doms (+ roff 16))))
+                (if (< rms 8) (set! sc (call-leaf aos_a64_clear_ms_at doms pb (bit-or rms (shl sc 8)) scrub)))
+                (put! doms (+ (+ pb 520) dslot) 0)
+                (put-u64! doms roff 0)
+                (put-u64! doms (+ roff 8) 0)
+                (put-u64! doms (+ roff 16) 255)))
+            (let ((qcnt i64 (load-u32 doms (+ pb 324)))
+                  (qhead i64 (load-u32 doms (+ pb 320))))
+              (if (and (> qcnt 0) (!= dsw 0))
+                (progn
+                  (if (> qcnt 8) (set! qcnt 8))
+                  (let ((kept i64 0) (qi i64 0))
+                    (while (< qi qcnt)
+                      (let* ((eoff i64 (+ (+ pb 328) (* (bit-and (+ qhead qi) 7) 24)))
+                             (sw i64 (load-u64 doms (+ eoff 8))))
+                        (if (= sw dsw)
+                          (let ((qms i64 (at doms (+ eoff 16))))
+                            (if (< qms 8)
+                              (set! sc (call-leaf aos_a64_clear_ms_at doms pb (bit-or qms (shl sc 8)) scrub))))
+                          (let ((koff i64 (+ 1536 (* kept 24))))
+                            (put-u64! scrub koff (load-u64 doms eoff))
+                            (put-u64! scrub (+ koff 8) sw)
+                            (put-u64! scrub (+ koff 16) (at doms (+ eoff 16)))
+                            (set! kept (+ kept 1)))))
+                      (set! qi (+ qi 1)))
+                    (let ((k i64 0))
+                      (while (< k 8)
+                        (let ((doff i64 (+ (+ pb 328) (* k 24))))
+                          (if (< k kept)
+                            (let ((koff i64 (+ 1536 (* k 24))))
+                              (put-u64! doms doff (load-u64 scrub koff))
+                              (put-u64! doms (+ doff 8) (load-u64 scrub (+ koff 8)))
+                              (put-u64! doms (+ doff 16) (load-u64 scrub (+ koff 16))))
+                            (progn
+                              (put-u64! doms doff 0)
+                              (put-u64! doms (+ doff 8) 0)
+                              (put-u64! doms (+ doff 16) 255))))
+                        (set! k (+ k 1))))
+                    (put-u32! doms (+ pb 320) 0)
+                    (put-u32! doms (+ pb 324) kept)))))
+            (if (!= phi 0)
+              (let ((m i64 0))
+                (while (< m 8)
+                  (let ((mpa i64 (load-u64 doms (+ (+ pb 192) (* m 8)))))
+                    (if (and (!= mpa 0) (>= mpa plo) (< mpa phi))
+                      (progn
+                        (set! sc (call-leaf aos_a64_clear_ms_at doms pb (bit-or m (shl sc 8)) scrub))
+                        (let ((q i64 0))
+                          (while (< q 8)
+                            (if (= (at doms (+ (+ pb 344) (* q 24))) m) (put! doms (+ (+ pb 344) (* q 24)) 255))
+                            (set! q (+ q 1))))
+                        (let ((r i64 0))
+                          (while (< r 16)
+                            (if (= (at doms (+ (+ pb 552) (* r 24))) m) (put! doms (+ (+ pb 552) (* r 24)) 255))
+                            (set! r (+ r 1)))))))
+                  (set! m (+ m 1))))))))
+      (set! j (+ j 1)))
+    (return sc)))

@@ -1,11 +1,7 @@
-/* examples/alien_os/unified_a64/user_a64_rt.h -- Freestanding EM_AARCH64 EL0 syscall ABI & helpers.
- * Matches entry_a64.S (.Lel0_sync: x8 = nr, x0..x5 = args, x0/x1 = ret/aux, x2..x4 restored, x5..x18 zeroed on return)
- * and unified_a64.h (CAPSTONE-A64-V1, syscalls 0..26, zero libc, zero FP/SIMD). */
+/* examples/alien_os/unified_a64/user_a64_rt.h -- Razor-thin freestanding EM_AARCH64 EL0 SVC #0 ABI.
+ * Matches entry_a64.S (.Lel0_sync: x8 = nr, x0..x5 = args, x0..x2 = ret/aux) and unified_a64.h. */
 #ifndef A64_IPC_SRC_PACK
 #include <stdint.h>
-/* Canonical SYS_IPC_WAIT / SYS_IPC_RECV x1 source-identity word and message reply bit shared by
- * EL1 kernel_a64.c and EL0 services: bits[11:0] = src_dom (12-bit domain ID),
- * bits[63:12] = src_gen (52-bit gen). */
 #define A64_IPC_SRC_DOM_MASK       0xfffULL
 #define A64_IPC_SRC_GEN_SHIFT      12U
 #define A64_IPC_SRC_PACK(dom, gen) \
@@ -20,7 +16,6 @@
 #define A64_U_HEAP_HI              0x00000000005ff000ULL
 #endif
 
-/* ---- Region-3 AlienFS LBA base (8 MiB disk = 2048 x 4 KiB blocks; Region 3 = LBA 1026..2047) ---- */
 #ifndef A64_REGION3_MIN_LBA
 #define A64_REGION3_MIN_LBA        1026U
 #endif
@@ -32,86 +27,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ---- Active EL0 syscall numbers (exact parity with unified_a64.h) ---- */
-#define A64_SYS_IPC_SEND_MOVE      6ULL
-#define A64_SYS_IPC_WAIT           8ULL
-#define A64_SYS_BLK_IO             19ULL  /* BLK_OP_* (1..5) + NET_OP_TX_IDX(7)/RX_IDX(8) */
-#define A64_SYS_CAP32_OP           20ULL  /* SpaceEpoch subops (0..2) for files(3) only */
-#define A64_SYS_DOM_IDENT          23ULL
-#define A64_SYS_FLOOR_OP           24ULL
-#define A64_SYS_DOMAIN_SPAWN_CERT  25ULL
-#define A64_SYS_SVC_READY          26ULL
-
-/* ---- Signed AOSI1-A64 domain IDs ---- */
-#define A64_DOM_INIT               2U
-#define A64_DOM_FILES              3U
-#define A64_DOM_BLK                40U
-#define A64_DOM_NIC                46U
-
-/* ---- Seeded init(2) capability slots, floor ops & IPC flags ---- */
-#define A64_CAP_FLOOR_SLOT         0ULL
-#define A64_CAP_SPAWN_SLOT         1ULL
-#define A64_FLOOR_OP_READ          0ULL
-#define A64_FLOOR_OP_ADVANCE       1ULL
-#define A64_OUTCOME_CLEAN_NONE     0ULL
-#define A64_OUTCOME_COMMITTED      1ULL
-#define A64_IPC_F_MOVE_PAGE        1ULL
-#define A64_IPC_F_REPLY            2ULL
-#define A64_BLK_OP_INIT            1ULL
-#define A64_BLK_OP_READ            2ULL
-#define A64_BLK_OP_STATUS          5ULL
-#define A64_CAP32_EPOCH_READ       0ULL
-#define A64_CAP32_EPOCH_BEGIN      1ULL
-#define A64_CAP32_EPOCH_END        2ULL
-
-/* ---- Kernel errno & Capstone wire codes used by C SVC shells (full policy in a64_os_user_leaves.aln) ---- */
-#define A64_OK                     0LL
-#define A64_EBUSY                  (-16LL)
-#define A64_EINVAL                 (-22LL)
-#define CAP_ERR_OK                 0U
-#define CAP_ERR_NET_PROTO          28U
-
-/* ---- Files state & AOSKBLK1 buffer sizing (framing/IFC policy in a64_os_user_leaves.aln) ---- */
-#define A64_FILES_MAX_DOMS         64U
-#define A64_FILES_MAX_OBJS         32U
 #define A64_AOSKBLK1_SECTOR_BYTES  4096U
-
-/* ---- IPC opcodes used by C SVC shells (dispatch policy in a64_os_user_leaves.aln) ---- */
-#define OP_BLK_PING                0x00ffU
-#define OP_FS_CTL_MOUNT_SEAL       0x0113U
-#define OP_NET_UDP_DIAL_SEND       0x0300U
-#define OP_BLK_READ_4K             0x0400U
-#define OP_BLK_WRITE_4K            0x0401U
-#define OP_BLK_FLUSH               0x0402U
-
-/* ---- IPC message word packing ---- */
-
-static inline uint64_t a64_ipc_pack_req(uint16_t op, uint16_t aux16, uint32_t arg30) {
-  return (uint64_t)op | ((uint64_t)aux16 << 16) | ((uint64_t)(arg30 & 0x3fffffffU) << 32);
-}
-
-static inline uint64_t a64_ipc_pack_rep(uint16_t op, uint16_t err_code, uint32_t outcome, uint32_t val24) {
-  return A64_IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) |
-         ((uint64_t)(outcome & 0xfU) << 32) | ((uint64_t)(val24 & 0xffffffU) << 36);
-}
-
-static inline uint16_t a64_ipc_msg_op(uint64_t msg) {
-  return (uint16_t)(msg & 0xffffU);
-}
-
-static inline uint16_t a64_ipc_rep_err(uint64_t rep) {
-  return (uint16_t)((rep >> 16) & 0xffffU);
-}
-
-/* ---- Freestanding zero-FP/zero-libc byte helpers ---- */
-static inline void *u_memcpy(void *dst, const void *src, size_t n) {
-  uint8_t *d = (uint8_t *)dst;
-  const uint8_t *s = (const uint8_t *)src;
-  for (size_t i = 0U; i < n; i++) {
-    d[i] = s[i];
-  }
-  return dst;
-}
 
 static inline void *u_memset(void *dst, int c, size_t n) {
   uint8_t *d = (uint8_t *)dst;
@@ -122,7 +38,6 @@ static inline void *u_memset(void *dst, int c, size_t n) {
   return dst;
 }
 
-/* ---- Raw EL0 AArch64 SVC #0 syscall primitive ---- */
 #ifdef A64_USER_UNIT_TEST
 extern int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                  uint64_t a3, uint64_t a4, uint64_t a5,
@@ -159,50 +74,6 @@ static inline int64_t a64_svc6_x2(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
   return (int64_t)x0;
 }
 #endif
-
-static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                               uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
-  return a64_svc6_x2(nr, a0, a1, a2, a3, a4, a5, out_x1, NULL);
-}
-
-/* ---- Typed EL0 syscall wrappers ---- */
-static inline int64_t u_sys_ipc_send_move(uint64_t dst_dom, uint64_t msg, uint64_t page_va, uint64_t flags) {
-  return a64_svc6(A64_SYS_IPC_SEND_MOVE, dst_dom, msg, page_va, flags, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_ipc_wait_ex(uint64_t *out_src_word, uint64_t *out_page_va) {
-  return a64_svc6_x2(A64_SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, out_page_va);
-}
-
-static inline int64_t u_sys_ipc_wait_reply(uint32_t peer_dom, uint64_t rx_va_hint,
-                                           uint64_t *out_src_word, uint64_t *out_page_va) {
-  return a64_svc6_x2(A64_SYS_IPC_WAIT, (uint64_t)peer_dom, rx_va_hint, 0ULL, 0ULL, 0ULL, 0ULL,
-                     out_src_word, out_page_va);
-}
-
-static inline int64_t u_sys_blk_io(uint64_t cap, uint64_t op, uint64_t a1, uint64_t a2) {
-  return a64_svc6(A64_SYS_BLK_IO, cap, op, a1, a2, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_cap32_op(uint64_t cap, uint64_t subop, uint64_t a1, uint64_t a2) {
-  return a64_svc6(A64_SYS_CAP32_OP, cap, subop, a1, a2, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_dom_ident(void) {
-  return a64_svc6(A64_SYS_DOM_IDENT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_floor_op(uint64_t cap, uint64_t op, uint64_t *out_outcome) {
-  return a64_svc6(A64_SYS_FLOOR_OP, cap, op, 0ULL, 0ULL, 0ULL, 0ULL, out_outcome);
-}
-
-static inline int64_t u_sys_domain_spawn_cert(uint64_t cap, uint32_t dom_id) {
-  return a64_svc6(A64_SYS_DOMAIN_SPAWN_CERT, cap, (uint64_t)dom_id, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_svc_ready(void) {
-  return a64_svc6(A64_SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-}
 
 static inline void u_cpu_yield(void) {
 #if !defined(A64_USER_UNIT_TEST) && defined(__aarch64__)
