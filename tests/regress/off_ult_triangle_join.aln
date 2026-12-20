@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; End-to-end soundness regression exercising `prop-sym-len` (`_psl_l_`, active at `-O2`) and
+;; negative-index bounds checking across O1/O2/GC64K/AArch64 (C1 is pinned by `r3-audit-selftest`).
+
+;; Opaque value barrier preventing constant folding.
+(def hide (x) x)
+
+;; Non-inlined recursive helper preventing if-conversion of the negative-index branch.
+(def- bump ((k i64) (v i64)) -> i64
+  (if (fx<= k 0) v (bump (fx- k 1) (fx+ v 1))))
+
+;; Non-inlined recursive identity helper preventing constant propagation of `k`.
+(def- keep-n ((k i64)) -> i64
+  (if (fx< k -999999) (keep-n (fx+ k 1)) k))
+
+;; Closed-world helper receiving `(s, (len s))` with a real triangle join before `(< x n)`.
+(def- tri-scan ((s str) (n i64) (x i64) (steps i64) (acc i64)) -> i64
+  (if (fx<= steps 0)
+    acc
+    (let ((flag (if (fx< x 0) (bump (keep-n 1) 0) 0)))
+      (if (< x n)
+        (tri-scan s n x (fx- steps 1) (fx+ acc (fx+ flag (byte s x))))
+        (tri-scan s n x (fx- steps 1) (fx+ acc 1000))))))
+
+;; Direct typed caller so `prop-sym-len` sees `(len s)` passed as `(s, n)` into `tri-scan`.
+(def- tri-go ((s str) (x i64)) -> i64
+  (tri-scan s (len s) x (keep-n 3) 0))
+
+;; Run `tri-go` catching out-of-bounds error as `-999`.
+(def- tri-run ((s str) (x i64)) -> i64 (!try)
+  (let ((r (xa-try (lambda () (tri-go s x)))))
+    (if (eq (at r 0) 'ok) (at r 1) -999)))
+
+;; Key-collision regression (`|v#s3|` vs `v`): proves `(< |v#s3| (len s))` never collides with
+;; `(byte s v)`'s shifted-length key for `v` and traps cleanly on OOB `v` across -O1/-O2/GC64K/AArch64.
+(def- key-col-loop ((s str) (|v#s3| i64) (v i64) (steps i64) (acc i64)) -> i64
+  (if (fx<= steps 0)
+    acc
+    (let ((n (len s)))
+      (if (and (>= |v#s3| 0) (< |v#s3| n))
+        (key-col-loop s |v#s3| v (fx- steps 1) (fx+ acc (byte s v)))
+        (key-col-loop s |v#s3| v (fx- steps 1) acc)))))
+
+;; Direct OOB probe with `|v#s3|` in-bounds (`2`) and `v` wildly out-of-bounds (`1000000`).
+(def- key-col-oob ((s str) (|v#s3| i64) (v i64)) -> i64 (!try)
+  (let ((r (xa-try (lambda () (key-col-loop s |v#s3| v (keep-n 2) 0)))))
+    (if (eq (at r 0) 'ok) (at r 1) -777)))
+
+;; Print verified results across all test modes.
+(def main () -> i64 (!io !try)
+  (let ((s (cat (hide "he") "llo"))
+        (i2 (fx+ (if (eq (hide 1) 1) 2 0) 0))
+        (big (fx+ (if (eq (hide 1) 1) 1000000 0) 0))
+        (im3 (fx- 0 (if (eq (hide 1) 1) 3 0)))
+        (im100 (fx- 0 (if (eq (hide 1) 1) 100 0))))
+    (print (cat "r1=" (str (tri-run s i2)) " r2=" (str (tri-run s im3))
+                " r3=" (str (tri-run s im100)) " r4=" (str (key-col-oob s i2 big))))
+    0))
+
+(main)

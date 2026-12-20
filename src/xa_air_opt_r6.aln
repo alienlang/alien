@@ -560,29 +560,29 @@
 ;; ============================================================================
 (def- xa-air-r9al-esc-ops (ops skip0 m)
   (if (null ops) m
-    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+    (let* ((a (car ops)) (tg (car a)))
       (cond
         (skip0 (xa-air-r9al-esc-ops (cdr ops) nil m))
+        ((or (eq tg 'var) (eq tg 'imm-i)) (xa-air-r9al-esc-ops (cdr ops) nil m))
         ((eq tg 'imm-sym)
-         (let* ((s (str (xa-air-v-op-arg1 a))) (pt (xa-air-wproof-partner s)) (m1 (put m s t)))
+         (let* ((s (str (nth 1 a))) (pt (xa-air-wproof-partner s)) (m1 (put m s t)))
            (xa-air-r9al-esc-ops (cdr ops) nil (if (null pt) m1 (put m1 pt t)))))
-        ((eq tg 'blk-ref) (xa-air-r9al-esc-ops (xa-append-fast (xa-air-v-op-arg2 a) (cdr ops)) nil m))
+        ((eq tg 'blk-ref) (let ((ea (nth 2 a))) (xa-air-r9al-esc-ops (if (null ea) (cdr ops) (xa-append-fast ea (cdr ops))) nil m)))
         ((eq tg 'sw-arm) (xa-air-r9al-esc-ops (cons (nth 2 a) (cdr ops)) nil m))
         (t (xa-air-r9al-esc-ops (cdr ops) nil m))))))
 (def- xa-air-r9al-esc-iv ((iv vec) (i i64) (n i64) m)
   (if (fx>= i n) m
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-           (is-dc (and (equal op "call") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))))
-      (xa-air-r9al-esc-iv iv (fx+ i 1) n (xa-air-r9al-esc-ops as is-dc m)))))
+    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)))
+      (if (xa-air-r3lp-nosym-op-p op) (xa-air-r9al-esc-iv iv (fx+ i 1) n m)
+        (let ((as (xa-air-inst-args ins))) (xa-air-r9al-esc-iv iv (fx+ i 1) n (xa-air-r9al-esc-ops as (and (if (stringp op) (and (fx= (len op) 4) (fx= (byte op 0) 99) (equal op "call")) (eq op 'call)) (pairp as) (eq (car (car as)) 'imm-sym)) m)))))))
 (def- xa-air-r9al-esc-blks ((blks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (m1 (xa-air-r9al-esc-iv iv 0 (vec-len iv) m))
-           (m2 (if (null tm) m1
-                 (let* ((top (str (xa-air-term-op tm))) (tas (xa-air-term-args tm))
-                        (is-dt (and (equal top "tailcall") (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))))
-                   (xa-air-r9al-esc-ops tas is-dt m1)))))
-      (xa-air-r9al-esc-blks blks (fx+ b 1) nb m2))))
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (m1 (xa-air-r9al-esc-iv iv 0 (vec-len iv) m)))
+      (xa-air-r9al-esc-blks blks (fx+ b 1) nb
+        (if (null tm) m1
+          (let* ((top (xa-air-term-op tm)) (tas (xa-air-term-args tm))
+                 (is-dt (and (if (stringp top) (and (fx= (len top) 8) (fx= (byte top 0) 116) (equal top "tailcall")) (eq top 'tailcall)) (pairp tas) (eq (car (car tas)) 'imm-sym))))
+            (xa-air-r9al-esc-ops tas is-dt m1)))))))
 (def xa-air-r9al-esc-fns (fns m)
   (if (null fns) m
     (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
@@ -2558,8 +2558,7 @@
         xa-air-opt-r4-hoist-i32-rng-fn
         xa-air-r8-cd-strided-bce-fn
         xa-air-opt-r6-neg-idx-dom-fn
-        xa-air-opt-r2h-all-fn
-        xa-air-opt-r10-post-dsb-sink-fn))))
+        xa-air-opt-r2h-all-fn xa-air-opt-r10-post-dsb-sink-fn xa-air-opt-off-ult-norm-fn))))
 ;; Apply `xa-air-opt-r10-post-mod-one` across module functions (parallel when >= 8 fns).
 (def xa-air-opt-r10-post-mod-fns (fns acc)
   (cond ((and (null acc) (fx>= (xa-list-len fns) 8)) (xa-be-x64-vec-to-list (pmap-vec xa-air-opt-r10-post-mod-one (xa-air-list-to-vec fns))))
