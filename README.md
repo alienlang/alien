@@ -1304,3 +1304,10 @@ make check        # Full gate: test + examples + formal proof verification
   - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,otel,touch,web}/`.
 - [`skills/`](skills/): Standard Agent Skills playbook ([`skills/alien/SKILL.md`](skills/alien/SKILL.md)) for external coding agents authoring `.aln` code.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): Contribution guidelines, open-source scope, and dual-licensing terms (`MIT OR Apache-2.0`).
+
+---
+
+## License
+
+Alien is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`), except for prior external contributions noted as MIT-only and third-party files that retain their original notices. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms, prior MIT-only contributor notices, and third-party notices.
