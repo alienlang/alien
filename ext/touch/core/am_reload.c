@@ -105,21 +105,38 @@ int am_reload_verify_request(AmReloadAuth *auth, const uint8_t *req, size_t req_
     return AM_OK;
 }
 
-bool am_reload_verify_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
-                               const uint8_t nonce_h[16], const uint8_t nonce_c[16],
-                               uint64_t reload_seq, int32_t status, const uint8_t mac[32]) {
-    uint8_t want[32];
-    am_reload_host_mac(key, nonce_h, nonce_c, reload_seq, status, want);
-    return am_ct_memeq(want, mac, 32);
-}
-
 /* ========================================================================= */
 /* Transactional reload + State migration                                    */
 /* ========================================================================= */
 
-static bool desc_equal(const AmCodeSlot *a, const AmCodeSlot *b) {
-    if (a->schema_hash != b->schema_hash || a->desc_len != b->desc_len) return false;
-    return am_memcmp(a->desc, b->desc, a->desc_len) == 0;
+static bool schema_desc_eq(uint64_t hash_a, const uint8_t *desc_a, uint32_t len_a,
+                           const AmCodeSlot *b) {
+    return hash_a == b->schema_hash && len_a == b->desc_len &&
+           am_memcmp(desc_a, b->desc, len_a) == 0;
+}
+
+static bool slot_has_migrate(const AmCodeSlot *ns) {
+    return (ns->is_aot && ns->aot->fn_migrate != NULL) ||
+           (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
+}
+
+/* Roll back staged turn state and restore active code slot on any migration/replay/pipeline error. */
+static void reload_abort_cleanup(AmApp *app, AmCodeSlot *ns, AmCodeSlot *old) {
+    am_turn_rollback(app);
+    am_arena_reset(&ns->str_arena);
+    app->ctx.trap = 0;
+    am_ctx_setup(app, &app->ctx, old);
+}
+
+static int reload_finish_pipeline(AmApp *app, AmCodeSlot *ns, AmVal st,
+                                  AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
+    int rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
+    if (rc < 0) {
+        am_arena_reset(&ns->str_arena);
+        app->ctx.trap = 0;
+        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
+    }
+    return rc;
 }
 
 /* Lossless 16-char lowercase hex of the old schema_hash (most significant first). */
@@ -143,8 +160,18 @@ static int reload_parse_opt_vp(AmApp *app, const uint8_t *opt_vp, size_t opt_vp_
                                         app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
         if (rc != AM_OK) return rc;
         if (vh->flags != 0U && vh->flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
-        if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1) {
-            /* §A.5.3: Wave 3 opt_viewport_amev must be an exact [VIEWPORT, INSETS] pair. */
+        bool need_pair = (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1);
+        if (!need_pair) {
+            for (uint32_t i = 0; i < vh->event_count; ++i) {
+                if (app->ev_recs[i].kind == AM_EV_INSETS) need_pair = true;
+                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
+            }
+            if (need_pair && (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1)) {
+                return AM_ERR_INVALID;
+            }
+        }
+        /* WAVE3_V1 (and UI_V1 with INSETS) requires an exact [VIEWPORT, INSETS] pair with matching seq+ts. */
+        if (need_pair) {
             if (vh->event_count != 2U ||
                 app->ev_recs[0].kind != AM_EV_VIEWPORT ||
                 app->ev_recs[1].kind != AM_EV_INSETS ||
@@ -153,154 +180,33 @@ static int reload_parse_opt_vp(AmApp *app, const uint8_t *opt_vp, size_t opt_vp_
                 return AM_ERR_INVALID;
             }
             *out_insets_pair = true;
-        } else {
-            bool has_insets = false;
-            for (uint32_t i = 0; i < vh->event_count; ++i) {
-                if (app->ev_recs[i].kind == AM_EV_INSETS) has_insets = true;
-                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
-            }
-            if (has_insets) {
-                if (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1 ||
-                    vh->event_count != 2U ||
-                    app->ev_recs[0].kind != AM_EV_VIEWPORT ||
-                    app->ev_recs[1].kind != AM_EV_INSETS ||
-                    app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-                    app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
-                    return AM_ERR_INVALID;
-                }
-                *out_insets_pair = true;
-            }
         }
     } else if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1 && !app->has_tree) {
-        /* §A.5.3: pre-first-mount Wave 3 reload requires a nonempty VIEWPORT+INSETS pair. */
         return AM_ERR_INVALID;
     }
     return AM_OK;
 }
 
-static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
-                        const uint8_t *opt_vp, size_t opt_vp_len,
-                        bool allow_wave3_insets, bool allow_diff,
-                        AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    int rc = am_app_guard_turn(app);
-    if (rc != AM_OK) return rc;
-    AmCodeSlot *old = &app->code[app->code_active];
-    uint32_t ns_idx = 1U - app->code_active;
-    AmCodeSlot *ns = &app->code[ns_idx];
-    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL ||
-        (opt_vp == NULL && opt_vp_len != 0U)) return AM_ERR_INVALID;
-    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-    if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-    AmEvHdr vh;
-    bool reload_insets_pair = false;
-    rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, allow_wave3_insets, &vh, &reload_insets_pair);
-    if (rc != AM_OK) return rc;
-    ns->loaded = false;
-    rc = am_vm_load_slot(app, ns, ambc, len);
-    if (rc != AM_OK) {
-        ns->loaded = false;
-        am_arena_reset(&ns->str_arena);
-        return rc;
-    }
-    am_turn_begin(app, AM_TK_RELOAD);
-    AmTurn *t = &app->turn;
-    t->staged_code_slot = ns_idx;
-    t->staged_code_epoch = app->committed_code_epoch + 1U;
-    bool same_schema = desc_equal(old, ns);
-    bool has_migrate = (ns->is_aot && ns->aot->fn_migrate != NULL) ||
-                       (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
-    /* Differential hot reload: preserve mounted native views and emit minimal
-     * AMBP diff ops when schema is unchanged and a live shadow tree exists. */
-    bool can_diff = allow_diff && app->has_tree && !app->force_full_reset &&
-                    opt_vp_len == 0U && same_schema;
-    t->want_full_reset = !can_diff;
-    t->is_reload = true;
-    t->pending_async_count = 0;
-    t->staged_next_effect_id = 1;
-    if (reload_insets_pair) {
-        /* Environment-only staging during reload: does NOT call update() (§A.5.3). */
-        rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
-    } else {
-        for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i) {
-            rc = am_viewport_admit(app, &app->ev_recs[i]);
-        }
-    }
-    /* When differential hot reload encounters a schema change without an
-     * explicit migrate() entrypoint, fall back to a clean init() state reset
-     * plus FULL_RESET patch (matching diff_hot_reload_state_and_rollback_safety). */
-    bool reset_state = allow_diff && !same_schema && !has_migrate;
-    /* 1. serialize committed State under the old schema (old spaces) */
-    uint32_t amst_len = 0;
-    if (rc == AM_OK && !reset_state) {
-        am_ctx_setup(app, &app->ctx, old);
-        rc = am_amst_encode(&app->ctx, app->committed_state, old->desc, old->desc_len,
-                            app->reload_buf, app->cfg.reload_amst_bytes, &amst_len);
-    }
-    /* 2. decode directly (identical descriptor), migrate(amst, old_hex), or
-     *    reset via init() on unmigrated differential schema change. */
-    AmVal st = AM_NIL;
-    if (rc == AM_OK) {
-        am_ctx_setup(app, &app->ctx, ns);
-        if (same_schema) {
-            rc = am_amst_decode_direct(&app->ctx, app->reload_buf, amst_len, ns->desc, ns->desc_len, &st);
-        } else if (has_migrate) {
-            AmVal amst = AM_NIL, hex = AM_NIL;
-            int err = 0;
-            rc = am_amst_decode_amstval(&app->ctx, app->reload_buf, amst_len, &amst);
-            if (rc == AM_OK) {
-                hex = schema_hex(&app->ctx, old->schema_hash, &err);
-                rc = err;
-            }
-            if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
-        } else if (reset_state) {
-            rc = am_engine_init(app, ns, &st);
-        } else {
-            rc = AM_ERR_SCHEMA_MISMATCH;
-        }
-    }
-    if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-    if (rc != AM_OK) {
-        am_turn_rollback(app);
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, old);
-        return rc;
-    }
-    rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
-    if (rc < 0) {
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
-    }
-    return rc;
-}
-
-static int hot_reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
-                               const uint8_t *opt_viewport_amev, size_t opt_vp_len,
-                               bool allow_wave3_insets, bool allow_diff,
-                               AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    int rc = am_app_enter(app);
-    if (rc != AM_OK) return rc;
-    if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
-    if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    rc = reload_inner(app, ambc, len, opt_viewport_amev, opt_vp_len,
-                      allow_wave3_insets, allow_diff, out_patch, out_measure);
-    am_app_leave(app);
-    return rc;
-}
+static int reload_live_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
+                                const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                                uint32_t flags, bool allow_wave3_insets,
+                                bool reset_on_mismatch,
+                                AmPatchEnvelope *out_patch,
+                                AmMeasureEnvelope *out_measure,
+                                AmLiveReloadReport *out_report);
 
 int am_app_hot_reload(AmApp *app, const uint8_t *ambc, size_t len,
                       const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                       AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true, false,
-                               out_patch, out_measure);
+    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, 0U,
+                                true, false, out_patch, out_measure, NULL);
 }
 
 int am_app_hot_reload_diff(AmApp *app, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                            AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true, true,
-                               out_patch, out_measure);
+    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, AM_RELOAD_FLAG_DIFF,
+                                true, true, out_patch, out_measure, NULL);
 }
 
 int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
@@ -316,8 +222,8 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
     uint8_t nonce_c[16];
     int rc = am_reload_verify_request(auth, req, req_len, &ambc, &n, &seq, nonce_c);
     if (rc != AM_OK) return rc;
-    rc = hot_reload_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, false, false,
-                             out_patch, out_measure);
+    rc = reload_live_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, 0U,
+                              false, false, out_patch, out_measure, NULL);
     if (out_host_mac != NULL) am_reload_host_mac(auth->key, auth->nonce_h, nonce_c, seq, (int32_t)rc, out_host_mac);
     return rc;
 }
@@ -713,46 +619,6 @@ static bool mig_skip_texpr(const Mig *m, uint32_t pos, uint32_t *out) {
     }
 }
 
-static int mig_index(Mig *m) {
-    if (m->d == NULL || m->d_len < 2U) return AM_ERR_INVALID;
-    uint32_t pos = 2U;
-    m->type_count = am_rd_u16(m->d);
-    m->types = NULL;
-    if (m->type_count != 0U) {
-        m->types = (uint32_t *)am_arena_alloc_raw(m->ctx->arena, 4U * (size_t)m->type_count);
-        if (m->types == NULL) return AM_ERR_OOM;
-    }
-    for (uint32_t i = 0; i < m->type_count; ++i) {
-        m->types[i] = pos;
-        if (pos >= m->d_len) return AM_ERR_INVALID;
-        uint8_t k = m->d[pos++];
-        if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
-        if (m->d_len - pos < 2U) return AM_ERR_INVALID;
-        uint16_t cnt = am_rd_u16(m->d + pos);
-        pos += 2U;
-        if (k == AMR_SD_STRUCT) {
-            for (uint32_t j = 0; j < cnt; ++j) {
-                if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
-                if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
-            }
-        } else if (k == AMR_SD_ADT) {
-            for (uint32_t j = 0; j < cnt; ++j) {
-                if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
-                if (m->d_len - pos < 2U) return AM_ERR_INVALID;
-                uint16_t fc = am_rd_u16(m->d + pos);
-                pos += 2U;
-                for (uint32_t x = 0; x < fc; ++x) {
-                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
-                }
-            }
-        } else {
-            return AM_ERR_INVALID;
-        }
-    }
-    if (pos >= m->d_len) return AM_ERR_INVALID;
-    return (int)pos;
-}
-
 static bool mig_name_eq(const Mig *m, uint32_t name_off,
                         const uint8_t *s, uint32_t slen) {
     if (name_off > m->d_len || m->d_len - name_off < 2U) return false;
@@ -770,49 +636,90 @@ static AmVal *mig_amst_fields(const AmExecCtx *ctx, AmVal v, uint16_t ctor,
     return am_struct_fields(so);
 }
 
-static bool mig_struct_find(const AmExecCtx *ctx, AmVal struct_val,
-                            const uint8_t *fname, uint32_t fnl, AmVal *out) {
-    uint32_t fc;
-    AmVal *f = mig_amst_fields(ctx, struct_val, AM_AMST_CTOR_STRUCT, &fc);
-    if (f == NULL || fc != 2U) return false;
-    AmVal *pairs; uint32_t pn;
-    if (!am_val_get_vec(ctx, f[1], &pairs, &pn)) return false;
+typedef struct {
+    const AmExecCtx *ctx;
+    const AmVal     *pairs;
+    uint32_t         pn;
+    uint32_t        *ht;   /* 0 = empty, else pair index + 1 */
+    uint32_t         mask;
+} MigFieldIdx;
+
+static uint32_t mig_hash_bytes(const uint8_t *s, uint32_t len) {
+    uint32_t h = 2166136261U;
+    for (uint32_t i = 0; i < len; ++i) {
+        h ^= s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+/* Single-pass name index over old struct fields preserving first-match semantics. */
+static int mig_field_idx_init(Mig *m, const AmVal *f, uint32_t fc, uint32_t new_fc,
+                              MigFieldIdx *out) {
+    am_memset(out, 0, sizeof(*out));
+    out->ctx = m->ctx;
+    AmVal *pairs = NULL;
+    uint32_t pn = 0;
+    if (fc != 2U || !am_val_get_vec(m->ctx, f[1], &pairs, &pn) || pn == 0U) return AM_OK;
+    out->pairs = pairs;
+    out->pn = pn;
+    if (pn <= 4U || new_fc <= 1U) return AM_OK;
+    if (pn > (1U << 20)) return AM_ERR_STATE_TOO_LARGE;
+    uint32_t cap = 8U;
+    while (cap < pn * 2U) cap <<= 1U;
+    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(m->ctx->arena, 4U * (size_t)cap);
+    if (ht == NULL) return AM_ERR_OOM;
+    am_memset(ht, 0, 4U * (size_t)cap);
+    uint32_t mask = cap - 1U;
     for (uint32_t i = 0; i < pn; ++i) {
-        AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pairs[i], AM_TAG_PAIR);
+        AmPairObj *pr = (AmPairObj *)am_val_obj(m->ctx, pairs[i], AM_TAG_PAIR);
         if (pr == NULL) continue;
         const uint8_t *nb; uint32_t nl;
-        if (!am_val_get_str(ctx, pr->car, &nb, &nl)) continue;
-        if (nl == fnl && am_memcmp(nb, fname, fnl) == 0) {
+        if (!am_val_get_str(m->ctx, pr->car, &nb, &nl)) continue;
+        uint32_t slot = mig_hash_bytes(nb, nl) & mask;
+        for (;;) {
+            uint32_t ent = ht[slot];
+            if (ent == 0U) { ht[slot] = i + 1U; break; }
+            AmPairObj *epr = (AmPairObj *)am_val_obj(m->ctx, pairs[ent - 1U], AM_TAG_PAIR);
+            const uint8_t *eb; uint32_t el;
+            if (epr != NULL && am_val_get_str(m->ctx, epr->car, &eb, &el) &&
+                el == nl && am_memcmp(eb, nb, nl) == 0) {
+                break; /* keep first match */
+            }
+            slot = (slot + 1U) & mask;
+        }
+    }
+    out->ht = ht;
+    out->mask = mask;
+    return AM_OK;
+}
+
+static bool mig_field_idx_find(const MigFieldIdx *idx, const uint8_t *fname, uint32_t fnl,
+                               AmVal *out) {
+    if (idx->pn == 0U) return false;
+    if (idx->ht == NULL) {
+        for (uint32_t i = 0; i < idx->pn; ++i) {
+            AmPairObj *pr = (AmPairObj *)am_val_obj(idx->ctx, idx->pairs[i], AM_TAG_PAIR);
+            if (pr == NULL) continue;
+            const uint8_t *nb; uint32_t nl;
+            if (am_val_get_str(idx->ctx, pr->car, &nb, &nl) &&
+                nl == fnl && am_memcmp(nb, fname, fnl) == 0) {
+                *out = pr->cdr;
+                return true;
+            }
+        }
+        return false;
+    }
+    uint32_t slot = mig_hash_bytes(fname, fnl) & idx->mask;
+    while (idx->ht[slot] != 0U) {
+        AmPairObj *pr = (AmPairObj *)am_val_obj(idx->ctx, idx->pairs[idx->ht[slot] - 1U], AM_TAG_PAIR);
+        const uint8_t *nb; uint32_t nl;
+        if (pr != NULL && am_val_get_str(idx->ctx, pr->car, &nb, &nl) &&
+            nl == fnl && am_memcmp(nb, fname, fnl) == 0) {
             *out = pr->cdr;
             return true;
         }
-    }
-    return false;
-}
-
-static bool mig_adt_ctor(const Mig *m, uint32_t toff, uint32_t ctor_idx,
-                         uint32_t *out_name_off, uint32_t *out_fc, uint32_t *out_foff) {
-    uint32_t pos = 0;
-    if (!mig_skip_name(m, toff + 1U, &pos)) return false;
-    if (m->d_len - pos < 2U) return false;
-    uint16_t cc = am_rd_u16(m->d + pos);
-    pos += 2U;
-    if (ctor_idx >= cc) return false;
-    for (uint32_t c = 0; c < cc; ++c) {
-        uint32_t noff = pos;
-        if (!mig_skip_name(m, pos, &pos)) return false;
-        if (m->d_len - pos < 2U) return false;
-        uint16_t fc = am_rd_u16(m->d + pos);
-        pos += 2U;
-        if (c == ctor_idx) {
-            if (out_name_off != NULL) *out_name_off = noff;
-            if (out_fc != NULL) *out_fc = fc;
-            if (out_foff != NULL) *out_foff = pos;
-            return true;
-        }
-        for (uint32_t x = 0; x < fc; ++x) {
-            if (!mig_skip_texpr(m, pos, &pos)) return false;
-        }
+        slot = (slot + 1U) & idx->mask;
     }
     return false;
 }
@@ -1156,6 +1063,9 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                     flds = (AmVal *)am_arena_alloc_raw(m->ctx->arena, 8U * (size_t)new_fc);
                     if (flds == NULL) return AM_ERR_OOM;
                 }
+                MigFieldIdx fidx;
+                int irc = mig_field_idx_init(m, f, fc, new_fc, &fidx);
+                if (irc != AM_OK) return irc;
                 for (uint32_t i = 0; i < new_fc; ++i) {
                     if (m->d_len - pos < 2U) return AM_ERR_INVALID;
                     uint16_t fnl = am_rd_u16(m->d + pos);
@@ -1170,7 +1080,7 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                         if (drc != AM_OK) return drc;
                     }
                     AmVal old_fv;
-                    if (mig_struct_find(m->ctx, old_amst, fnb, fnl, &old_fv)) {
+                    if (mig_field_idx_find(&fidx, fnb, fnl, &old_fv)) {
                         int rc = mig_val(m, ftpos, old_fv, def_fv, depth + 1U, &flds[i]);
                         if (rc != AM_OK) return rc;
                     } else {
@@ -1199,10 +1109,23 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
             if (!mig_skip_name(m, toff + 1U, &pos)) return AM_ERR_INVALID;
             if (m->d_len - pos < 2U) return AM_ERR_INVALID;
             uint16_t cc = am_rd_u16(m->d + pos);
-            uint32_t found = 0xFFFFFFFFU, name_off = 0, new_fc = 0, foff = 0;
+            pos += 2U;
+            uint32_t found = 0xFFFFFFFFU, new_fc = 0, foff = 0;
             for (uint32_t c = 0; c < cc; ++c) {
-                if (!mig_adt_ctor(m, toff, c, &name_off, &new_fc, &foff)) return AM_ERR_INVALID;
-                if (mig_name_eq(m, name_off, cnm, cnml)) { found = c; break; }
+                uint32_t noff = pos;
+                if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+                if (m->d_len - pos < 2U) return AM_ERR_INVALID;
+                uint16_t cfc = am_rd_u16(m->d + pos);
+                pos += 2U;
+                if (mig_name_eq(m, noff, cnm, cnml)) {
+                    found = c;
+                    new_fc = cfc;
+                    foff = pos;
+                    break;
+                }
+                for (uint32_t x = 0; x < cfc; ++x) {
+                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
+                }
             }
             if (found == 0xFFFFFFFFU || new_fc != vals_cn) {
                 m->defaulted++;
@@ -1247,7 +1170,7 @@ static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal 
     m.ctx = &app->ctx;
     m.d = ns->desc;
     m.d_len = ns->desc_len;
-    int root = mig_index(&m);
+    int root = am_sd_index(m.ctx, m.d, m.d_len, &m.types, &m.type_count);
     if (root < 0) return root;
     int hrc = mig_compute_min_heights(&m);
     if (hrc != AM_OK) return hrc;
@@ -1258,13 +1181,67 @@ static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal 
     return AM_OK;
 }
 
+/* Shared state-migration kernel used by reload_live_inner and tape_replay_inner. */
+static int reload_migrate_state(AmApp *app, AmCodeSlot *ns,
+                                const uint8_t *amst_buf, uint32_t amst_len,
+                                uint64_t old_schema_hash,
+                                bool force_reset, bool same_schema, bool has_migrate,
+                                bool auto_mig, bool reset_on_decode_fail,
+                                AmVal *out_st, uint32_t *out_mode,
+                                uint32_t *out_preserved, uint32_t *out_defaulted) {
+    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
+    AmVal st = AM_NIL;
+    int rc;
+    am_ctx_setup(app, &app->ctx, ns);
+    if (force_reset) {
+        rc = am_engine_init(app, ns, &st);
+    } else if (same_schema) {
+        rc = am_amst_decode_direct(&app->ctx, amst_buf, amst_len, ns->desc, ns->desc_len, &st);
+        mode = AM_RELOAD_MODE_SAME_SCHEMA;
+    } else if (has_migrate) {
+        AmVal amst = AM_NIL, hex = AM_NIL;
+        int err = 0;
+        rc = am_amst_decode_amstval(&app->ctx, amst_buf, amst_len, &amst);
+        if (rc == AM_OK) { hex = schema_hex(&app->ctx, old_schema_hash, &err); rc = err; }
+        if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
+        mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
+    } else if (auto_mig) {
+        AmVal amst = AM_NIL, def_st = AM_NIL;
+        rc = am_amst_decode_amstval(&app->ctx, amst_buf, amst_len, &amst);
+        if (rc == AM_OK || reset_on_decode_fail) mode = AM_RELOAD_MODE_AUTO_MIGRATED;
+        if (rc == AM_OK) rc = am_engine_init(app, ns, &def_st);
+        if (rc == AM_OK) rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
+    } else {
+        rc = AM_ERR_SCHEMA_MISMATCH;
+    }
+    if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
+    if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
+        am_arena_reset(&app->frame);
+        app->ctx.fuel = AM_MAX_FUEL_INSTR;
+        app->ctx.work = AM_MAX_WORK_UNITS;
+        app->ctx.depth = 0;
+        app->ctx.trap = 0;
+        rc = am_engine_init(app, ns, &st);
+        if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
+        mode = AM_RELOAD_MODE_RESET;
+        preserved = 0;
+        defaulted = 0;
+    }
+    *out_st = st;
+    *out_mode = mode;
+    *out_preserved = preserved;
+    *out_defaulted = defaulted;
+    return rc;
+}
+
 /* ========================================================================= */
-/* am_app_hot_reload_live: flagged reload + structural auto-migration        */
+/* Unified live/legacy/diff hot-reload entrypoint                            */
 /* ========================================================================= */
 
 static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
                              const uint8_t *opt_vp, size_t opt_vp_len,
-                             uint32_t flags,
+                             uint32_t flags, bool allow_wave3_insets,
+                             bool reset_on_mismatch,
                              AmPatchEnvelope *out_patch,
                              AmMeasureEnvelope *out_measure,
                              AmLiveReloadReport *out_report) {
@@ -1275,11 +1252,11 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
     AmCodeSlot *ns = &app->code[ns_idx];
     if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL ||
         (opt_vp == NULL && opt_vp_len != 0U)) return AM_ERR_INVALID;
-    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-    if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
+    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT ||
+        app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     AmEvHdr vh;
     bool reload_insets_pair = false;
-    rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, true, &vh, &reload_insets_pair);
+    rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, allow_wave3_insets, &vh, &reload_insets_pair);
     if (rc != AM_OK) return rc;
     ns->loaded = false;
     rc = am_vm_load_slot(app, ns, ambc, len);
@@ -1303,17 +1280,10 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
         }
     }
 
-    bool same_schema = (old->schema_hash == ns->schema_hash && old->desc_len == ns->desc_len &&
-                        am_memcmp(old->desc, ns->desc, old->desc_len) == 0);
-    bool has_migrate = (ns->is_aot && ns->aot->fn_migrate != NULL) ||
-                       (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
-    bool force_reset = (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U;
-    bool auto_mig = (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U;
-    bool allow_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U;
-
-    uint32_t mode = AM_RELOAD_MODE_RESET;
-    uint32_t preserved = 0, defaulted = 0;
-
+    bool same_schema = schema_desc_eq(old->schema_hash, old->desc, old->desc_len, ns);
+    bool has_migrate = slot_has_migrate(ns);
+    bool force_reset = (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U ||
+                       (reset_on_mismatch && !same_schema && !has_migrate);
     uint32_t amst_len = 0;
     if (rc == AM_OK && !force_reset) {
         am_ctx_setup(app, &app->ctx, old);
@@ -1322,80 +1292,47 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
     }
 
     AmVal st = AM_NIL;
+    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
     if (rc == AM_OK) {
-        am_ctx_setup(app, &app->ctx, ns);
-        if (force_reset) {
-            rc = am_engine_init(app, ns, &st);
-            mode = AM_RELOAD_MODE_RESET;
-        } else if (same_schema) {
-            rc = am_amst_decode_direct(&app->ctx, app->reload_buf, amst_len,
-                                       ns->desc, ns->desc_len, &st);
-            mode = AM_RELOAD_MODE_SAME_SCHEMA;
-        } else if (has_migrate) {
-            AmVal amst = AM_NIL, hex = AM_NIL;
-            int err = 0;
-            rc = am_amst_decode_amstval(&app->ctx, app->reload_buf, amst_len, &amst);
-            if (rc == AM_OK) {
-                hex = schema_hex(&app->ctx, old->schema_hash, &err);
-                rc = err;
-            }
-            if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
-            mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
-        } else if (auto_mig) {
-            AmVal amst = AM_NIL, def_st = AM_NIL;
-            rc = am_amst_decode_amstval(&app->ctx, app->reload_buf, amst_len, &amst);
-            if (rc == AM_OK) rc = am_engine_init(app, ns, &def_st);
-            if (rc == AM_OK) {
-                rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
-            }
-            mode = AM_RELOAD_MODE_AUTO_MIGRATED;
-        } else {
-            rc = AM_ERR_SCHEMA_MISMATCH;
-        }
+        rc = reload_migrate_state(app, ns, app->reload_buf, amst_len, old->schema_hash,
+                                  force_reset, same_schema, has_migrate,
+                                  (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U, true,
+                                  &st, &mode, &preserved, &defaulted);
     }
-    if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-
-    if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
-        /* Structural migration failed (incompatible value, depth, OOM, or budget):
-         * reclaim transient migration allocations/budgets and fall back to a
-         * clean init() reset + FULL_RESET patch. */
-        am_arena_reset(&app->frame);
-        app->ctx.fuel = AM_MAX_FUEL_INSTR;
-        app->ctx.work = AM_MAX_WORK_UNITS;
-        app->ctx.depth = 0;
-        app->ctx.trap = 0;
-        rc = am_engine_init(app, ns, &st);
-        if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-        mode = AM_RELOAD_MODE_RESET;
-        preserved = 0;
-        defaulted = 0;
-    }
-
     if (rc != AM_OK) {
-        am_turn_rollback(app);
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, old);
+        reload_abort_cleanup(app, ns, old);
         return rc;
     }
 
-    bool can_diff = allow_diff && app->has_tree && !app->force_full_reset && opt_vp_len == 0U &&
+    bool can_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U && app->has_tree &&
+                    !app->force_full_reset && opt_vp_len == 0U &&
                     (mode == AM_RELOAD_MODE_SAME_SCHEMA || mode == AM_RELOAD_MODE_AUTO_MIGRATED);
     t->want_full_reset = !can_diff;
-
     if (out_report != NULL) {
         out_report->mode = mode;
         out_report->fields_preserved = preserved;
         out_report->fields_defaulted = defaulted;
         out_report->was_full_reset = t->want_full_reset ? 1U : 0U;
     }
+    return reload_finish_pipeline(app, ns, st, out_patch, out_measure);
+}
 
-    rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
-    if (rc < 0) {
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
-    }
+static int reload_live_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
+                                const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                                uint32_t flags, bool allow_wave3_insets,
+                                bool reset_on_mismatch,
+                                AmPatchEnvelope *out_patch,
+                                AmMeasureEnvelope *out_measure,
+                                AmLiveReloadReport *out_report) {
+    int rc = am_app_enter(app);
+    if (rc != AM_OK) return rc;
+    if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
+    if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
+    if (out_report != NULL) am_memset(out_report, 0, sizeof(*out_report));
+    rc = reload_live_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, flags,
+                           allow_wave3_insets, reset_on_mismatch,
+                           out_patch, out_measure, out_report);
+    am_app_leave(app);
     return rc;
 }
 
@@ -1405,15 +1342,8 @@ int am_app_hot_reload_live(AmApp *app, const uint8_t *ambc, size_t len,
                            AmPatchEnvelope *out_patch,
                            AmMeasureEnvelope *out_measure,
                            AmLiveReloadReport *out_report) {
-    int rc = am_app_enter(app);
-    if (rc != AM_OK) return rc;
-    if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
-    if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    if (out_report != NULL) am_memset(out_report, 0, sizeof(*out_report));
-    rc = reload_live_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, flags,
-                           out_patch, out_measure, out_report);
-    am_app_leave(app);
-    return rc;
+    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, flags,
+                                true, false, out_patch, out_measure, out_report);
 }
 
 /* ========================================================================= */
@@ -1471,34 +1401,28 @@ int am_dev_tape_record(AmDevTape *tape, const uint8_t *amev, size_t len) {
 static int tape_run_one(AmApp *app, AmCodeSlot *slot, const AmEvRec *r, AmVal *state) {
     AmExecCtx *ctx = &app->ctx;
     if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
-    int err = 0;
-    AmVal f[AM_EVENT_FIELD_COUNT];
-    f[0] = am_val_from_i59((int64_t)r->target_node_id);
-    f[1] = am_val_from_i59((int64_t)r->handler_id);
-    f[2] = am_val_from_i59(r->arg0);
-    f[3] = am_val_from_i59((int64_t)r->arg1_u);
-    f[4] = am_val_from_i59((int64_t)r->arg2);
-    f[5] = am_val_from_i59((int64_t)r->arg3_u);
-    f[6] = am_val_from_i59((int64_t)r->arg4_u);
-    f[7] = AM_NIL;
-    if (r->kind == AM_EV_TEXT_CHANGE || r->kind == AM_EV_EFFECT_RESULT ||
-        r->kind == AM_EV_DEEP_LINK || r->kind == AM_EV_NATIVE_EVENT) {
-        f[7] = am_rt_mk_str(ctx, r->str, r->str_len, &err);
-        if (err != 0) return err;
-    }
-    AmVal ev = am_rt_mk_struct(ctx, am_struct_tag(AM_EVENT_TYPE_ID, r->kind), f, AM_EVENT_FIELD_COUNT, &err);
-    if (err != 0) return err;
-    AmVal res;
-    int rc = am_engine_update(app, slot, *state, ev, &res);
+    AmVal ev = AM_NIL, res = AM_NIL;
+    int rc = am_ev_to_val(ctx, r, &ev);
+    if (rc != AM_OK) return rc;
+    rc = am_engine_update(app, slot, *state, ev, &res);
     if (rc != AM_OK) return rc;
     AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, res, AM_TAG_PAIR);
     if (pr == NULL) return AM_ERR_INVALID;
-    AmVal ns = pr->car;
     /* Effects are intentionally dropped during replay. */
-    rc = am_state_conforms(ctx, ns, slot->desc, slot->desc_len);
-    if (rc != AM_OK) return rc;
-    *state = ns;
-    return AM_OK;
+    rc = am_state_conforms(ctx, pr->car, slot->desc, slot->desc_len);
+    if (rc == AM_OK) *state = pr->car;
+    return rc;
+}
+
+static void tape_fill_report(AmTapeReplayReport *out, uint32_t replayed, int32_t failed,
+                             uint32_t mode, uint32_t preserved, uint32_t defaulted, uint32_t full) {
+    if (out == NULL) return;
+    out->turns_replayed = replayed;
+    out->failed_turn_idx = failed;
+    out->reload.mode = mode;
+    out->reload.fields_preserved = preserved;
+    out->reload.fields_defaulted = defaulted;
+    out->reload.was_full_reset = full;
 }
 
 static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
@@ -1511,23 +1435,18 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
     AmCodeSlot *old = &app->code[app->code_active];
     uint32_t ns_idx = 1U - app->code_active;
     AmCodeSlot *ns = &app->code[ns_idx];
-    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL) {
-        return AM_ERR_INVALID;
-    }
+    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL) return AM_ERR_INVALID;
     if (tape->ckpt_len == 0U || tape->ckpt_len > sizeof(tape->ckpt_amst) ||
         tape->ckpt_desc_len == 0U || tape->ckpt_desc_len > sizeof(tape->ckpt_desc) ||
-        tape->turn_count > AM_DEV_TAPE_MAX_TURNS ||
-        tape->ev_used > sizeof(tape->ev_buf)) {
+        tape->turn_count > AM_DEV_TAPE_MAX_TURNS || tape->ev_used > sizeof(tape->ev_buf)) {
         return AM_ERR_INVALID;
     }
     for (uint32_t i = 0; i < tape->turn_count; ++i) {
         if (tape->ev_off[i] > sizeof(tape->ev_buf) ||
-            tape->ev_len[i] > sizeof(tape->ev_buf) - tape->ev_off[i]) {
-            return AM_ERR_INVALID;
-        }
+            tape->ev_len[i] > sizeof(tape->ev_buf) - tape->ev_off[i]) return AM_ERR_INVALID;
     }
-    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-    if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
+    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT ||
+        app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
 
     ns->loaded = false;
     rc = am_vm_load_slot(app, ns, ambc, len);
@@ -1544,90 +1463,28 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
     t->pending_async_count = 0;
     t->staged_next_effect_id = 1;
 
-    bool same_schema = (tape->ckpt_schema_hash == ns->schema_hash &&
-                        tape->ckpt_desc_len == ns->desc_len &&
-                        am_memcmp(tape->ckpt_desc, ns->desc, tape->ckpt_desc_len) == 0);
-    bool has_migrate = (ns->is_aot && ns->aot->fn_migrate != NULL) ||
-                       (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
-    bool force_reset = (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U;
-    bool auto_mig = (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U;
-    bool allow_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U;
-
-    uint32_t mode = AM_RELOAD_MODE_RESET;
-    uint32_t preserved = 0, defaulted = 0;
     AmVal st = AM_NIL;
-
-    am_ctx_setup(app, &app->ctx, ns);
-    if (force_reset) {
-        rc = am_engine_init(app, ns, &st);
-        mode = AM_RELOAD_MODE_RESET;
-    } else if (same_schema) {
-        rc = am_amst_decode_direct(&app->ctx, tape->ckpt_amst, tape->ckpt_len,
-                                   ns->desc, ns->desc_len, &st);
-        mode = AM_RELOAD_MODE_SAME_SCHEMA;
-    } else if (has_migrate) {
-        AmVal amst = AM_NIL, hex = AM_NIL;
-        int err = 0;
-        rc = am_amst_decode_amstval(&app->ctx, tape->ckpt_amst, tape->ckpt_len, &amst);
-        if (rc == AM_OK) {
-            hex = schema_hex(&app->ctx, tape->ckpt_schema_hash, &err);
-            rc = err;
-        }
-        if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
-        mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
-    } else if (auto_mig) {
-        AmVal amst = AM_NIL, def_st = AM_NIL;
-        rc = am_amst_decode_amstval(&app->ctx, tape->ckpt_amst, tape->ckpt_len, &amst);
-        if (rc == AM_OK) {
-            mode = AM_RELOAD_MODE_AUTO_MIGRATED;
-            rc = am_engine_init(app, ns, &def_st);
-            if (rc == AM_OK) rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
-        }
-    } else {
-        rc = AM_ERR_SCHEMA_MISMATCH;
-    }
-    if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-    if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
-        am_arena_reset(&app->frame);
-        app->ctx.fuel = AM_MAX_FUEL_INSTR;
-        app->ctx.work = AM_MAX_WORK_UNITS;
-        app->ctx.depth = 0;
-        app->ctx.trap = 0;
-        rc = am_engine_init(app, ns, &st);
-        if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-        mode = AM_RELOAD_MODE_RESET;
-        preserved = 0;
-        defaulted = 0;
-    }
+    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
+    rc = reload_migrate_state(app, ns, tape->ckpt_amst, tape->ckpt_len, tape->ckpt_schema_hash,
+                              (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U,
+                              schema_desc_eq(tape->ckpt_schema_hash, tape->ckpt_desc, tape->ckpt_desc_len, ns),
+                              slot_has_migrate(ns), (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U, false,
+                              &st, &mode, &preserved, &defaulted);
     if (rc != AM_OK) {
-        am_turn_rollback(app);
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, old);
-        if (out_report != NULL) {
-            out_report->turns_replayed = 0;
-            out_report->failed_turn_idx = -1;
-            out_report->reload.mode = mode;
-            out_report->reload.fields_preserved = preserved;
-            out_report->reload.fields_defaulted = defaulted;
-            out_report->reload.was_full_reset = 1U;
-        }
+        reload_abort_cleanup(app, ns, old);
+        tape_fill_report(out_report, 0, -1, mode, preserved, defaulted, 1U);
         return rc;
     }
 
     int32_t failed = -1;
     uint32_t replayed = 0;
     for (uint32_t i = 0; i < tape->turn_count; ++i) {
-        const uint8_t *buf = tape->ev_buf + tape->ev_off[i];
-        uint32_t blen = tape->ev_len[i];
         AmEvHdr h;
-        /* Each recorded turn ran live under its own am_turn_begin budget, so replay
-         * grants every turn a fresh one: many cheap turns must not exhaust a single
-         * turn's fuel and blame a turn whose update is fine. */
+        /* Reset per-turn fuel and work budgets before replaying each recorded AMEV batch. */
         app->ctx.fuel = AM_MAX_FUEL_INSTR;
         app->ctx.work = AM_MAX_WORK_UNITS;
-        rc = am_amev_decode_profile((uint32_t)app->profile, buf, blen, &h,
-                                    app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+        rc = am_amev_decode_profile((uint32_t)app->profile, tape->ev_buf + tape->ev_off[i],
+                                    tape->ev_len[i], &h, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
         if (rc != AM_OK) { failed = (int32_t)i; break; }
         for (uint32_t j = 0; j < h.event_count; ++j) {
             const AmEvRec *r = &app->ev_recs[j];
@@ -1639,41 +1496,16 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
         replayed += 1U;
     }
     if (rc != AM_OK) {
-        am_turn_rollback(app);
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, old);
-        if (out_report != NULL) {
-            out_report->turns_replayed = replayed;
-            out_report->failed_turn_idx = failed;
-            out_report->reload.mode = mode;
-            out_report->reload.fields_preserved = preserved;
-            out_report->reload.fields_defaulted = defaulted;
-            out_report->reload.was_full_reset = 1U;
-        }
+        reload_abort_cleanup(app, ns, old);
+        tape_fill_report(out_report, replayed, failed, mode, preserved, defaulted, 1U);
         return rc;
     }
 
-    bool can_diff = allow_diff && app->has_tree && !app->force_full_reset &&
+    bool can_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U && app->has_tree && !app->force_full_reset &&
                     (mode == AM_RELOAD_MODE_SAME_SCHEMA || mode == AM_RELOAD_MODE_AUTO_MIGRATED);
     t->want_full_reset = !can_diff;
-
-    if (out_report != NULL) {
-        out_report->turns_replayed = replayed;
-        out_report->failed_turn_idx = -1;
-        out_report->reload.mode = mode;
-        out_report->reload.fields_preserved = preserved;
-        out_report->reload.fields_defaulted = defaulted;
-        out_report->reload.was_full_reset = t->want_full_reset ? 1U : 0U;
-    }
-
-    rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
-    if (rc < 0) {
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
-    }
-    return rc;
+    tape_fill_report(out_report, replayed, -1, mode, preserved, defaulted, t->want_full_reset ? 1U : 0U);
+    return reload_finish_pipeline(app, ns, st, out_patch, out_measure);
 }
 
 int am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
