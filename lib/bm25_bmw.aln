@@ -219,17 +219,15 @@
       (let ((par (fxshr (fx- pos 1) 1)))
         (heap-up-f64 (f64-vec-set v pos (f64-vec-ref v par)) k par dst))))
 
-  ;; Traces sift-down path for (d, hscs[k]) from npos=(n<<27)|pos; returns (dep<<30)|right-mask (6 fixnum/borrow params).
-  (def- heap-down-path ((hids &i32-vec) (hscs &f64-vec) (npos i64) (pdep i64) (k i64) (d i64)) -> i64
-    (let* ((n (fxshr npos 27))
-           (pos (fxand npos 134217727))
-           (left (fx+ (fxshl pos 1) 1)))
-      (if (fx>= left n)
+  ;; Traces sift-down path for (d, hscs[k]) from pos in a full k-element heap; returns (dep<<30)|right-mask (6 params, zero npos pack).
+  (def- heap-down-path ((hids &i32-vec) (hscs &f64-vec) (pos i64) (pdep i64) (k i64) (d i64)) -> i64
+    (let ((left (fx+ (fxshl pos 1) 1)))
+      (if (fx>= left k)
         pdep
         (let* ((right (fx+ left 1))
                (lid (i32-vec-ref hids left))
                (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right n) (worse? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
+               (use-r (and (fx< right k) (worse? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
                (ch (if use-r right left))
                (cid (if use-r (i32-vec-ref hids right) lid))
                (csc (if use-r (f64-vec-ref hscs right) lsc)))
@@ -237,7 +235,7 @@
             (let* ((dep (fxshr pdep 30))
                    (path (fxand pdep 1073741823))
                    (npath (if use-r (fxor path (fxshl 1 dep)) path)))
-              (heap-down-path hids hscs (fxor (fxshl n 27) ch) (fxor (fxshl (fx+ dep 1) 30) npath) k d))
+              (heap-down-path hids hscs ch (fxor (fxshl (fx+ dep 1) 30) npath) k d))
             pdep)))))
 
   ;; Replays sift-down path of length dep on !i32-vec v from pos and writes val at final slot (5 params).
@@ -258,7 +256,7 @@
   (def- heap-plan ((hids &i32-vec) (hscs &f64-vec) (k i64) (hlen i64) (d i64)) -> i64
     (if (fx< hlen k)
       (heap-up-dst hids hscs k hlen d)
-      (fx- -1 (heap-down-path hids hscs (fxshl k 27) 0 k d))))
+      (fx- -1 (heap-down-path hids hscs 0 0 k d))))
 
   ;; Applies planned sift-up (plan >= 0) or sift-down (plan < 0) to !i32-vec hids (4 params).
   (def- heap-apply-i32 ((hids !i32-vec) (hlen i64) (plan i64) (d i64)) -> !i32-vec
@@ -310,7 +308,7 @@
         (if (fx<= n 0)
           nacc
           (let* ((lid (i32-vec-ref hids n))
-                 (dp (heap-down-path hids hscs (fxshl n 27) 0 n lid))
+                 (dp (heap-down-path hids hscs 0 0 n lid))
                  (dep (fxshr dp 30))
                  (path (fxand dp 1073741823)))
             (drain-loop (heap-down-i32 hids 0 path dep lid) (heap-down-f64 hscs n 0 path dep) n nacc))))))
@@ -539,7 +537,7 @@
       (t (fxor (fxshl ps 27) pl))))
 
   ;; Scans all matches in block pair [ps..se) x [pl..le) via zero-frame conj-find-match + tf==1 zero-division fast-reject.
-  ;; Returns (nps<<27)|npl >= 0 when one block finishes, or -1-((ps<<27)|pl) < 0 on a match with sc >= thr.
+  ;; Returns (nps<<27)|npl >= 0 when one block finishes, or -1-((ps<<27)|pl) < 0 on a match with sc >= thr (zero f64 boxing!).
   (def- conj-scan-blk ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ps i64) (pl i64) (ends i64)
                        (ik1s f64) (ik1l f64) (thr f64) (dncut f64)) -> i64
     (let ((se (fxshr ends 27))
@@ -620,9 +618,9 @@
                         (hps (fxshr val 27))
                         (hpl (fxand val 134217727))
                         (d (i32-vec-ref pdocs hps))
-                        (dn (f64-vec-ref dnorms d))
                         (fs (f64 (i32-vec-ref ptfs hps)))
                         (fl (f64 (i32-vec-ref ptfs hpl)))
+                        (dn (f64-vec-ref dnorms d))
                         (sc (f64+ (f64/ (f64* ik10 fs) (f64+ fs dn))
                                   (f64/ (f64* ik11 fl) (f64+ fl dn)))))
                    (if (not (worse? thr (i32-vec-ref hids 0) sc d))
@@ -896,8 +894,8 @@
                      (if (fx>= r 0)
                        (bmw2-one-dom pdocs ptfs bdoc bq dnorms k ppr bbr tmqr ik1r (fxshr r 27) ppc bbc tmqc ik1c (fxand r 134217727) hids hscs thrq dcr dcp)
                        (let* ((val (fx- -1 r)) (hpr (fxshr val 27)) (hpc (fxand val 134217727))
-                              (d (i32-vec-ref pdocs hpr)) (dn (f64-vec-ref dnorms d))
-                              (fr (f64 (i32-vec-ref ptfs hpr))) (fc (f64 (i32-vec-ref ptfs hpc)))
+                              (d (i32-vec-ref pdocs hpr)) (fr (f64 (i32-vec-ref ptfs hpr))) (fc (f64 (i32-vec-ref ptfs hpc)))
+                              (dn (f64-vec-ref dnorms d))
                               (sc (f64+ (f64/ (f64* ik1r fr) (f64+ fr dn)) (f64/ (f64* ik1c fc) (f64+ fc dn)))))
                          (if (not (worse? thr (i32-vec-ref hids 0) sc d))
                            (bmw2-one-dom pdocs ptfs bdoc bq dnorms k ppr bbr tmqr ik1r (fx+ hpr 1) ppc bbc tmqc ik1c (fx+ hpc 1) hids hscs thrq dcr dcp)
@@ -969,6 +967,23 @@
              (b0 (fxand bb0 134217727))
              (b0e (fxshr bb0 27)))
         (cond
+          ((and (fx= hlen k) (fx< tmq0 thrq) (fx< tmq1 thrq))
+           (let ((dc (dnorm-cut-tf1 (f64+ ik10 ik11) (f64-vec-ref hscs 0))))
+             (if (fx<= (fx- p0e pos0) (fx- (fxshr pp1 27) pos1))
+               (bmw2-conj pdocs ptfs bdoc bq dnorms k pp0 bb0 ik10 pos0
+                          pp1 bb1 ik11 pos1 (fx+ tmq0 tmq1) hids hscs thrq dc)
+               (bmw2-conj pdocs ptfs bdoc bq dnorms k pp1 bb1 ik11 pos1
+                          pp0 bb0 ik10 pos0 (fx+ tmq0 tmq1) hids hscs thrq dc))))
+          ((and (fx= hlen k) (fx< tmq0 thrq))
+           (let ((thr (f64-vec-ref hscs 0)))
+             (bmw2-one-dom pdocs ptfs bdoc bq dnorms k pp1 bb1 tmq1 ik11 pos1
+                           pp0 bb0 tmq0 ik10 pos0 hids hscs thrq
+                           (dnorm-cut-tf1 ik11 thr) (dnorm-cut-tf1 (f64+ ik10 ik11) thr))))
+          ((and (fx= hlen k) (fx< tmq1 thrq))
+           (let ((thr (f64-vec-ref hscs 0)))
+             (bmw2-one-dom pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 pos0
+                           pp1 bb1 tmq1 ik11 pos1 hids hscs thrq
+                           (dnorm-cut-tf1 ik10 thr) (dnorm-cut-tf1 (f64+ ik10 ik11) thr))))
           ((and (fx< doc0 doc1) (fx>= tmq0 thrq))
            (let ((nb0 (fx+ b0 (fxshr (fx- pos0 p0) 6))))
              (cond
@@ -1016,23 +1031,6 @@
                   (bmw2-push! pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 nc0 pp1 bb1 tmq1 ik11 c1 hids hscs hlen doc0 sc))))))
           ((or (fx>= doc1 (doc-sentinel)) (fx< (fx+ tmq0 tmq1) thrq))
            (drain-loop hids hscs hlen nil))
-          ((and (fx= hlen k) (fx< tmq0 thrq) (fx< tmq1 thrq))
-           (let ((dc (dnorm-cut-tf1 (f64+ ik10 ik11) (f64-vec-ref hscs 0))))
-             (if (fx<= (fx- p0e pos0) (fx- (fxshr pp1 27) pos1))
-               (bmw2-conj pdocs ptfs bdoc bq dnorms k pp0 bb0 ik10 pos0
-                          pp1 bb1 ik11 pos1 (fx+ tmq0 tmq1) hids hscs thrq dc)
-               (bmw2-conj pdocs ptfs bdoc bq dnorms k pp1 bb1 ik11 pos1
-                          pp0 bb0 ik10 pos0 (fx+ tmq0 tmq1) hids hscs thrq dc))))
-          ((and (fx= hlen k) (fx< tmq0 thrq))
-           (let ((thr (f64-vec-ref hscs 0)))
-             (bmw2-one-dom pdocs ptfs bdoc bq dnorms k pp1 bb1 tmq1 ik11 pos1
-                           pp0 bb0 tmq0 ik10 pos0 hids hscs thrq
-                           (dnorm-cut-tf1 ik11 thr) (dnorm-cut-tf1 (f64+ ik10 ik11) thr))))
-          ((and (fx= hlen k) (fx< tmq1 thrq))
-           (let ((thr (f64-vec-ref hscs 0)))
-             (bmw2-one-dom pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 pos0
-                           pp1 bb1 tmq1 ik11 pos1 hids hscs thrq
-                           (dnorm-cut-tf1 ik10 thr) (dnorm-cut-tf1 (f64+ ik10 ik11) thr))))
           (t
            (let* ((p1 (fxand pp1 134217727))
                   (p1e (fxshr pp1 27))

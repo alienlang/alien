@@ -284,7 +284,15 @@
                 ((EBad w) (match b ((EBad w2) (let ((c (str-cmp w w2))) (if (fx= c 0) (expr-cmp-go 1 a b wl) c))) (_ (expr-cmp-go 1 a b wl))))
                 (_ (expr-cmp-go 1 a b wl)))))))))
 
-  ;; A total order: powers compare as (base, exponent) with plain expressions as (e, 1); zero heap alloc on common leaf/fun/pow cases.
+  ;; Zero-alloc reverse-order comparison for 2-element EAdd/EMul lists; falls back to expr-cmp-go for other lengths.
+  (def- expr-cmp-pair2 ((xs (list Expr)) (ys (list Expr)) (a Expr) (b Expr)) -> i64
+    (if (and (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs)))
+             (pairp ys) (pairp (cdr ys)) (null (cdr (cdr ys))))
+      (let ((c1 (expr-cmp (car (cdr xs)) (car (cdr ys)))))
+        (if (fx= c1 0) (expr-cmp (car xs) (car ys)) c1))
+      (expr-cmp-go 0 a b nil)))
+
+  ;; A total order: powers compare as (base, exponent) with plain expressions as (e, 1); zero heap alloc on common cases.
   (def expr-cmp ((a Expr) (b Expr)) -> i64
     (if (eq a b) 0
       (let ((ra (rank-m a)) (rb (rank-m b)))
@@ -297,54 +305,10 @@
              ((EFun f x _n _d)
               (match b ((EFun f2 x2 _n2 _d2) (let ((c (str-cmp f f2))) (if (fx= c 0) (expr-cmp-go 0 x x2 nil) c))) (_ 0)))
              (_ 0)))
-          ((and (fx= ra 2) (fx= rb 2))
-           (match a
-             ((EPow ba ea _n _d)
-              (match b
-                ((EPow bb eb _n2 _d2)
-                 (match ba
-                   ((EVar sa)
-                    (match bb
-                      ((EVar sb)
-                       (let ((cs (str-cmp sa sb)))
-                         (cond
-                           ((not (fx= cs 0)) cs)
-                           ((and (num-m ea) (num-m eb)) (q/rat-cmp (rat-m ea) (rat-m eb)))
-                           (t (expr-cmp-go 0 ea eb nil)))))
-                      (_ (expr-cmp-go 0 a b nil))))
-                   (_ (expr-cmp-go 0 a b nil))))
-                (_ 0)))
-             (_ 0)))
-          ((and (fx= ra 2) (fx= rb 1))
-           (match a
-             ((EPow ba ea _n _d)
-              (match ba
-                ((EVar sa)
-                 (match b
-                   ((EVar sb)
-                    (let ((cs (str-cmp sa sb)))
-                      (cond
-                        ((not (fx= cs 0)) cs)
-                        ((num-m ea) (q/rat-cmp (rat-m ea) (q/rat-one)))
-                        (t (expr-cmp-go 0 ea (e-one) nil)))))
-                   (_ 0)))
-                (_ (expr-cmp-go 0 a b nil))))
-             (_ 0)))
-          ((and (fx= ra 1) (fx= rb 2))
-           (match b
-             ((EPow bb eb _n _d)
-              (match bb
-                ((EVar sb)
-                 (match a
-                   ((EVar sa)
-                    (let ((cs (str-cmp sa sb)))
-                      (cond
-                        ((not (fx= cs 0)) cs)
-                        ((num-m eb) (q/rat-cmp (q/rat-one) (rat-m eb)))
-                        (t (expr-cmp-go 0 (e-one) eb nil)))))
-                   (_ 0)))
-                (_ (expr-cmp-go 0 a b nil))))
-             (_ 0)))
+          ((and (fx= ra 4) (fx= rb 4))
+           (match a ((EMul fs _n da) (match b ((EMul fs2 _n2 db) (if (and (fx<= da 32) (fx<= db 32)) (expr-cmp-pair2 fs fs2 a b) (expr-cmp-go 0 a b nil))) (_ 0))) (_ 0)))
+          ((and (fx= ra 5) (fx= rb 5))
+           (match a ((EAdd ts _n da) (match b ((EAdd ts2 _n2 db) (if (and (fx<= da 32) (fx<= db 32)) (expr-cmp-pair2 ts ts2 a b) (expr-cmp-go 0 a b nil))) (_ 0))) (_ 0)))
           (t (expr-cmp-go 0 a b nil))))))
 
   ;; Structural equality of canonical expressions.
