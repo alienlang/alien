@@ -292,8 +292,33 @@
             (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_c.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
         (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))))
 
-;; Build both the loadable CLAP `.so` plugin and the test driver binary, then run under optional `LD_PRELOAD`.
-(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str)
+;; Determine canonical Alien host target for --out-obj, or "" when unsupported.
+(def- host-alien-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Compile Pure-Alien plugin_shim_driver.aln to a relocatable host object under --strict-types --verify-ir.
+(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((obj (sh/path-join tmp "plugin_shim_driver.o"))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                   "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                   "--target" tgt
+                                   "--file" (sh/path-join root "tests/audio_rt/plugin_shim_driver.aln")
+                                   "--out-obj" obj)
+                             "")))
+        (if (fx= (at r 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile plugin_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
+
+;; Build both the loadable CLAP `.so` plugin and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
+(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str)
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
@@ -307,7 +332,8 @@
          (r-so (sh/exec-cmd so-cmd "")))
     (if (not (fx= (at r-so 0) 0))
       (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1)
-      (let* ((bin-srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+      (let* ((bin-srcs (list drv-obj
+                             (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                              (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
@@ -351,8 +377,11 @@
 
 ;; Entry point: emit W1/W3/W5 C11, build RT interposer, audit AUv3 render symbols, run interposer/UBSan/Valgrind.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root (sh/cwd))))
-    (if-some (clang (find-tool "clang"))
+  (let ((root (find-root (sh/cwd)))
+        (tgt (host-alien-target)))
+    (if (equal tgt "")
+      (progn (print "[SKIP] plugin_shim_test: unsupported host target for --out-obj") 0)
+      (if-some (clang (find-tool "clang"))
       (sh/with-temp-dir "adsp-plugin-shim"
         (lambda ((tmp str)) -> i64
           (let ((e1 (c11/emit-c11 (kw1/w1-biquad8 t)))
@@ -383,12 +412,15 @@
                        (if (not (fx= (at iso 0) 0))
                          (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
                          (let* ((r-sym (audit-auv3-render-symbols clang root abs-tmp))
-                                (r-int (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc "rt_interpose"
-                                                           (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
-                                                                 (cat "-Wl,-rpath," abs-tmp))
-                                                           iso-so))
-                                (r-ub (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc "ubsan_trap"
-                                                          (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") ""))
+                                (drv-obj (compile-driver-obj root abs-tmp))
+                                (r-int (if (null drv-obj) 1
+                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj "rt_interpose"
+                                                             (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
+                                                                   (cat "-Wl,-rpath," abs-tmp))
+                                                             iso-so)))
+                                (r-ub (if (null drv-obj) 1
+                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj "ubsan_trap"
+                                                            (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                                 (r-vg (if (fx= r-ub 0)
                                         (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
                                                       (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so"))
@@ -396,4 +428,4 @@
                                 (r-ab (run-atomic-batch-suite clang root abs-tmp k3 iso-so))
                                 (r-apl (probe-apple-auv3 root)))
                            (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-ab r-apl)))))))))))))))))
-      (progn (print "[SKIP] plugin_shim_test: clang not found") 0))))
+      (progn (print "[SKIP] plugin_shim_test: clang not found") 0)))))
