@@ -67,9 +67,9 @@ Build the driver with `build/alien --lib-dir lib --caps io,fs -O2 --file bench/j
 
 ## Current Results and Open Compiler Optimization Opportunities
 
-Latest CPU-140 9-rep in-process measurements (`results.json`, C ASan+UBSan+LSan skipped in this snapshot: `[SKIP] sanitizer runtimes unavailable`):
+Latest CPU-24 9-rep in-process measurements (`results.json`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan clean, all 41 arms `med/min <= 1.151`, max Alien `1.071`, `2.86x` equal-suite geomean vs best native):
 
-- **Alien #1 on 9 of 9 workloads (pending sanitizer re-verification):** `json` **15.41 ms** (vs Rust 26.10 ms, C 50.64 ms), `sjson` **17.09 ms** (vs Rust 26.44 ms, C 50.90 ms), `jsonl` **47.37 ms** (vs C 52.04 ms, Rust 73.69 ms, Node 197.29 ms, Python 359.41 ms, Go 422.41 ms), `jsonrpc` **34.53 ms** (vs Node 133.14 ms, Go 201.54 ms), `sse` **19.66 ms** (vs Go 100.80 ms, Node 158.07 ms), `jwt-hs256` **51.79 ms** (vs Go 277.51 ms, Python 476.98 ms), `jwt-eddsa` **99.40 ms** (vs Go 120.41 ms, Node 262.75 ms), `semver` **34.52 ms** (vs Go 109.34 ms, Node 130.88 ms), `glob` **12.59 ms** (vs Node 114.73 ms, Go 195.07 ms).
+- **Alien #1 on 9 of 9 workloads:** `json` **18.31 ms** (**1.34x** Rust `24.56 ms`, **2.05x** Node `37.54 ms`, **2.09x** C `38.34 ms`, **3.34x** Python `61.11 ms`, **5.43x** Go `99.47 ms`), `sjson` **18.71 ms** (**1.27x** Rust `23.85 ms`, **2.03x** Node `37.90 ms`, **2.07x** C `38.72 ms`, **3.30x** Python `61.67 ms`, **5.31x** Go `99.44 ms`), `jsonl` **42.42 ms** (**1.05x** C `44.73 ms`, **1.51x** Rust `64.05 ms`, **2.86x** Node `121.29 ms`, **6.52x** Python `276.75 ms`, **10.18x** Go `431.86 ms`), `jsonrpc` **31.11 ms** (**2.60x** Node `80.88 ms`, **6.45x** Go `200.61 ms`, **7.76x** Python `241.52 ms`), `sse` **10.90 ms** (**8.03x** Node `87.58 ms`, **8.67x** Go `94.55 ms`, **16.55x** Python `180.43 ms`), `jwt-hs256` **61.76 ms** (**4.57x** Go `282.36 ms`, **5.74x** Python `354.81 ms`, **14.28x** Node `881.70 ms`), `jwt-eddsa` **97.31 ms** (**1.21x** Go `118.16 ms`, **2.23x** Node `216.56 ms`), `semver` **43.27 ms** (**1.94x** Node `83.93 ms`, **2.43x** Go `105.36 ms`, **3.75x** Python `162.27 ms`), `glob` **10.98 ms** (**6.09x** Node `66.84 ms`, **9.95x** Python `109.26 ms`, **17.11x** Go `187.80 ms`).
 
 Open compiler optimization opportunities on `jsonl`:
 
