@@ -281,4 +281,163 @@ static inline const AmTNode *find_node(AmApp *app, uint8_t kind, int64_t key) {
     return NULL;
 }
 
+static inline uint8_t *am_test_slurp(const char *path, size_t max_bytes, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0 || (uint64_t)n > (uint64_t)max_bytes || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *b = (uint8_t *)malloc((size_t)n + 1U);
+    if (!b) { fclose(f); return NULL; }
+    if (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); fclose(f); return NULL; }
+    int extra = fgetc(f);
+    int rc = fclose(f);
+    if (extra != EOF || rc != 0) { free(b); return NULL; }
+    b[n] = 0;
+    if (out_len) *out_len = (size_t)n;
+    return b;
+}
+
+static inline void am_test_to_hex(char *out, const uint8_t *p, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) { out[2 * i] = hex[p[i] >> 4]; out[2 * i + 1] = hex[p[i] & 15]; }
+    out[2 * n] = '\0';
+}
+
+static inline int am_test_measure_cell(AmApp *app, AmPatchEnvelope *patch, AmMeasureEnvelope *mq, bool check_eof) {
+    uint8_t mr[AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH];
+    const uint8_t *q = mq->ammq_bytes;
+    REQUIRE(mq->ammq_len >= AM_AMMQ_HDR_SIZE);
+    uint32_t n = am_rd_u32(q + 20);
+    REQUIRE(n > 0U && n <= AM_MAX_MEASURE_BATCH);
+    REQUIRE(am_ammr_write_header(mr, sizeof(mr), mq->round, mq->pending_token, mq->measure_env_gen, n) ==
+            (int)AM_AMMR_HDR_SIZE);
+    for (size_t pos = AM_AMMQ_HDR_SIZE, i = 0; i < n; ++i) {
+        REQUIRE(pos + 20U <= mq->ammq_len);
+        int64_t font = am_rd_i32(q + pos + 8);
+        uint16_t bytes = am_rd_u16(q + pos + 18);
+        REQUIRE(pos + 20U + bytes <= mq->ammq_len);
+        int64_t cps = 0;
+        for (uint16_t j = 0; j < bytes; ++j) cps += (q[pos + 20U + j] & 0xc0U) != 0x80U;
+        uint8_t *p = mr + AM_AMMR_HDR_SIZE + 12U * i;
+        am_wr_u32(p, am_rd_u32(q + pos));
+        int64_t cell = font / 2, w = cps * cell, h = font * 5 / 4, hint = am_rd_i32(q + pos + 12);
+        if (cell != 0 && w > hint) {
+            int64_t cols = hint < cell ? 1 : hint / cell;
+            w = hint;
+            h *= (cps + cols - 1) / cols;
+        }
+        am_wr_i32(p + 4, (int32_t)w);
+        am_wr_i32(p + 8, (int32_t)h);
+        pos += 20U + bytes;
+        if (check_eof && i + 1U == n) REQUIRE(pos == mq->ammq_len);
+    }
+    return am_app_provide_measures(app, mq->pending_token, mr, AM_AMMR_HDR_SIZE + 12U * n, patch, mq);
+}
+
+static inline int am_test_run_cell_turn(AmApp *app, AmVal st, bool force_reset, bool check_eof,
+                                        AmPatchEnvelope *patch) {
+    AmMeasureEnvelope mq;
+    int rc = am_turn_view_and_pipeline(app, st, force_reset, patch, &mq);
+    for (int round = 0; rc == AM_STATUS_MEASURE_PENDING; ++round) {
+        REQUIRE(round < 16);
+        rc = am_test_measure_cell(app, patch, &mq, check_eof);
+    }
+    return rc;
+}
+
+typedef struct { int32_t id; int64_t value; } AmTestScalar;
+typedef struct { int32_t id; const char *text; uint32_t len; } AmTestStrProp;
+typedef struct { int32_t ev; int64_t handler; } AmTestBind;
+typedef struct { int64_t f[AM_VN_STYLE_FIELDS]; } AmTestSty;
+
+static inline AmVal am_test_mk_vec(AmExecCtx *ctx, const AmVal *v, uint32_t n, int *err) {
+    int e = AM_OK;
+    AmVal r = am_rt_mk_vec(ctx, v, n, &e);
+    if (*err == AM_OK) *err = e;
+    return r;
+}
+static inline AmVal am_test_mk_pair(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
+    int e = AM_OK;
+    AmVal r = am_rt_mk_pair(ctx, a, b, &e);
+    if (*err == AM_OK) *err = e;
+    return r;
+}
+static inline AmVal am_test_mk_str(AmExecCtx *ctx, const char *s, uint32_t l, int *err) {
+    int e = AM_OK;
+    AmVal r = am_rt_mk_str(ctx, (const uint8_t *)s, l, &e);
+    if (*err == AM_OK) *err = e;
+    return r;
+}
+static inline AmTestSty am_test_sty(int64_t w, int64_t h) {
+    AmTestSty s;
+    memset(&s, 0, sizeof(s));
+    s.f[0] = w; s.f[1] = h; s.f[3] = AM_Q4_COORD_MAX; s.f[5] = AM_Q4_COORD_MAX;
+    s.f[12] = 1; s.f[13] = -1; s.f[14] = AM_ALIGN_STRETCH; s.f[16] = 255;
+    return s;
+}
+static inline AmVal am_test_mk_vnode(AmExecCtx *ctx, int *err, int kind, int64_t key, AmTestSty st,
+                                     const AmTestScalar *ps, uint32_t np, const AmTestStrProp *ss, uint32_t ns,
+                                     const AmTestBind *bs, uint32_t nb, const AmVal *kids, uint32_t nk, AmVal extra) {
+    AmVal pv[80], bv[24], sv[AM_VN_STYLE_FIELDS], a[AM_VN_ARGC_MAX];
+    REQUIRE(np <= 80U && ns <= 80U - np && nb <= 24U);
+    for (uint32_t i = 0; i < np; ++i)
+        pv[i] = am_test_mk_pair(ctx, am_val_from_i59(ps[i].id), am_val_from_i59(ps[i].value), err);
+    for (uint32_t i = 0; i < ns; ++i)
+        pv[np + i] = am_test_mk_pair(ctx, am_val_from_i59(ss[i].id), am_test_mk_str(ctx, ss[i].text, ss[i].len, err), err);
+    for (uint32_t i = 0; i < nb; ++i)
+        bv[i] = am_test_mk_pair(ctx, am_val_from_i59(bs[i].ev), am_val_from_i59(bs[i].handler), err);
+    for (uint32_t i = 0; i < AM_VN_STYLE_FIELDS; ++i) sv[i] = am_val_from_i59(st.f[i]);
+    a[AM_VN_ARG_KIND] = am_val_from_i59(kind); a[AM_VN_ARG_KEY] = am_val_from_i59(key);
+    a[AM_VN_ARG_PROPS] = am_test_mk_vec(ctx, pv, np + ns, err);
+    a[AM_VN_ARG_BINDS] = am_test_mk_vec(ctx, bv, nb, err);
+    a[AM_VN_ARG_CHILDREN] = am_test_mk_vec(ctx, kids, nk, err);
+    a[AM_VN_ARG_STYLE] = am_test_mk_vec(ctx, sv, AM_VN_STYLE_FIELDS, err);
+    a[AM_VN_ARG_EXTRA] = extra;
+    if (*err != AM_OK) return AM_NIL;
+    return am_rt_mk_vnode(ctx, a, AM_VN_ARGC_MAX, err);
+}
+static inline AmVal am_test_overflow_box(AmExecCtx *ctx, int *err, const AmTestScalar *ps, uint32_t np) {
+    AmVal wide = am_test_mk_vnode(ctx, err, AM_VIEW_BOX, 2, am_test_sty(AM_Q4_COORD_MAX, 640),
+                                  NULL, 0, NULL, 0, NULL, 0, NULL, 0, AM_NIL);
+    AmTestSty s = am_test_sty(-1, 640); s.f[9] = 16;
+    return am_test_mk_vnode(ctx, err, AM_VIEW_BOX, 1, s, ps, np, NULL, 0, NULL, 0, &wide, 1, AM_NIL);
+}
+static inline int am_test_aot_init_nil(AmExecCtx *ctx, AmVal *out) { (void)ctx; *out = AM_NIL; return AM_OK; }
+static inline int am_test_aot_update_invalid(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out) {
+    (void)ctx; (void)st; (void)ev; (void)out; return AM_ERR_INVALID;
+}
+
+static inline int am_test_step_rec_fixed(AmApp *app, const AmEvRec *rec, AmPatchEnvelope *p) {
+    uint8_t ev[256];
+    int h = am_amev_write_header(ev, sizeof(ev), 0U, app->committed_view_epoch, app->committed_frame_seq, 1U);
+    if (h < 0) return h;
+    int r = am_amev_write_record(ev + (size_t)h, sizeof(ev) - (size_t)h, rec);
+    if (r < 0) return r;
+    AmMeasureEnvelope m;
+    memset(p, 0, sizeof(*p)); memset(&m, 0, sizeof(m));
+    int rc = am_app_step(app, ev, (size_t)(h + r), p, &m);
+    for (int round = 0; rc == AM_STATUS_MEASURE_PENDING && round < 16; ++round) {
+        if (!m.ammq_bytes || m.ammq_len < AM_AMMQ_HDR_SIZE) return AM_ERR_INVALID;
+        uint32_t n = am_rd_u32(m.ammq_bytes + 20U);
+        uint8_t mr[AM_AMMR_HDR_SIZE + 12U * 32U];
+        if (n == 0U || n > 32U) return AM_ERR_INVALID;
+        int mh = am_ammr_write_header(mr, sizeof(mr), m.round, m.pending_token, m.measure_env_gen, n);
+        if (mh < 0) return mh;
+        size_t q = AM_AMMQ_HDR_SIZE;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (q + 20U > m.ammq_len) return AM_ERR_INVALID;
+            uint16_t tl = am_rd_u16(m.ammq_bytes + q + 18U);
+            if ((size_t)tl > m.ammq_len - q - 20U) return AM_ERR_INVALID;
+            am_wr_u32(mr + AM_AMMR_HDR_SIZE + i * 12U, am_rd_u32(m.ammq_bytes + q));
+            am_wr_i32(mr + AM_AMMR_HDR_SIZE + i * 12U + 4U, (int32_t)(tl * 128U));
+            am_wr_i32(mr + AM_AMMR_HDR_SIZE + i * 12U + 8U, 280);
+            q += 20U + (size_t)tl;
+        }
+        if (q != m.ammq_len) return AM_ERR_INVALID;
+        rc = am_app_provide_measures(app, m.pending_token, mr, AM_AMMR_HDR_SIZE + 12U * n, p, &m);
+    }
+    return rc == AM_STATUS_PATCH_PENDING ? am_app_commit(app, p->pending_token) : rc;
+}
+
 #endif /* AM_TEST_TOUCH_BC_HELPER_H */
