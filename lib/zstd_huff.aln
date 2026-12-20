@@ -5,12 +5,12 @@
   (import compress_bytes :as b)
   (import zstd_fse :as f)
 
-  ;; Packed i32 lookup table maps each depth-bit prefix to (symbol * 16 + width), with an optional cached 2048-slot
-  ;; 2-symbol decode table: sym1(8) | sym2(8)<<8 | total_bits(4)<<16 | shift(8 or 16)<<24.
-  (struct Huff (depth i64) (tab i32-vec) (tab2 (? (i32-vec 2048))))
+  ;; Packed i32 lookup table maps each depth-bit prefix to (symbol * 16 + width), with optional cached 2048-slot
+  ;; 2-symbol decode table and companion 2048-byte meta2 table (nbBits | nbBytes<<6) reused across treeless blocks.
+  (struct Huff (depth i64) (tab i32-vec) (tab2 (? (i32-vec 2048))) (meta2 (? (u8-vec 2048))))
 
   ;; An empty Huffman table prohibits treeless literals until initialized.
-  (def no-huff () -> Huff (make-huff 0 (i32-vec-make 0 0) nil))
+  (def no-huff () -> Huff (make-huff 0 (i32-vec-make 0 0) nil nil))
 
   ;; Unpacks direct four-bit weights in natural symbol order.
   (def- direct ((s str) (p i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
@@ -122,13 +122,20 @@
             (if (not (huff-gap-valid? rank1 gap))
               (values (no-huff) -1)
               (let ((tab (canonical ws n (fx- 64 (i64-clz gap)) depth (i32-vec-make size 0))))
-                (values (make-huff depth tab nil) p))))))))
+                (values (make-huff depth tab nil nil) p))))))))
 
-  ;; Pre-builds the cached 2048-slot 2-symbol lookup table on a valid Huffman tree (for prepared dictionaries).
+  ;; Pre-builds the cached 2048-slot 2-symbol lookup table and companion meta2 on a valid Huffman tree (for dicts).
   (def warm-huff ((tree Huff)) -> Huff
-    (let ((d (huff-depth tree)))
-      (if (or (fx<= d 0) (not (null (huff-tab2 tree)))) tree
-        (make-huff d (huff-tab tree) (build-tab2 (huff-tab tree) (fx- 11 d) 0 (i32-vec-make 2048 0))))))
+    (let ((d (huff-depth tree)) (ct2 (huff-tab2 tree)) (cm2 (huff-meta2 tree)))
+      (cond
+        ((fx<= d 0) tree)
+        ((null ct2)
+         (let* ((t2 (build-tab2 (huff-tab tree) (fx- 11 d) 0 (i32-vec-make 2048 0)))
+                (m2 (build-meta2 t2 0 (u8-vec-make 2048 0))))
+           (make-huff d (huff-tab tree) t2 m2)))
+        ((null cm2)
+         (make-huff d (huff-tab tree) ct2 (build-meta2 ct2 0 (u8-vec-make 2048 0))))
+        (t tree))))
 
   ;; Decodes either Huffman tree header representation without reading past its enclosing section.
   (def read-huff ((s str) (p i64) (end i64)) -> (values Huff i64)
@@ -201,7 +208,7 @@
   (struct QuadEnd (a i64) (c i64) (d i64) (e i64) (end i64) (left i64) (last i64)
                   (depth i64) (mask i64) (orig i32-vec))
 
-  ;; One 4-stream X2 step using cached tab2 directly (zero build-meta2 for repeat/small blocks < 10 KiB).
+  ;; One 4-stream X2 step using cached tab2 directly whenever companion meta2 is absent.
   (defmacro decode-quad-step-t2 (table out bA bC bD bE oa oc od oe nbA nbC nbD nbE noa noc nod noe nout body)
     `(let* ((kA# (u64-shr ,bA 53)) (eA# (i32-vec-ref ,table (fxand (if (fixnump kA#) kA# 0) 2047)))
             (,nbA (u64-shl ,bA (u64 (fxshr eA# 16))))
@@ -538,7 +545,7 @@
                (oa1 (u8-vec-u32-at o0 (fx- u 4))))
           (quad4-x1-tails-u8 s qe ap1 cp1 dp1 ep1 oa1 o0)))))
 
-  ;; Tail-recursive, zero-BCE (i32-vec 2048), 5-lookup/refill 4-stream X2 decoder directly on cached tab2 (< 10 KiB).
+  ;; Tail-recursive, zero-BCE (i32-vec 2048), 5-lookup/refill 4-stream X2 decoder directly on cached tab2 (when meta2 is nil).
   (def- quad4-x2-t2 ((s str) (tab2 (i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                      (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
     (let* ((sd (fx- se left)) (sc (fx- sd left)) (sa (fx- sc left))
@@ -579,9 +586,9 @@
       (quad4-exit buf ap cp dp ep oac ode)
       (quad4-x2 s tab2 meta2 left se ac64 de64 ap cp dp ep oac ode buf)))
 
-  ;; Launches leaf quad4-x2 (with 6-cycle meta2 for >= 10 KiB blocks, else direct tab2) into reusable !u8-vec.
+  ;; Launches leaf quad4-x2 (using cached meta2 whenever present, else direct tab2) into reusable !u8-vec.
   (def- quad4-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
-                        (ap i64) (cp i64) (dp i64) (ep i64) (tab2 (i32-vec 2048))
+                        (ap i64) (cp i64) (dp i64) (ep i64) (tab2 (i32-vec 2048)) (meta2 (? (u8-vec 2048)))
                         (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (se (fx- total 10))
@@ -600,8 +607,8 @@
                 (fx> se (fx- (u8-vec-len buf) 74)))
           (quad4-tails-u8 s tab2 qe ap cp dp ep 0 left (fxshl left 1) (fx* left 3) buf)
           (let* (((o0 !u8-vec)
-                  (if (fx>= total 10240)
-                    (quad4-meta2-go s tab2 (build-meta2 tab2 0 (u8-vec-make 2048 0)) left se ac64 de64
+                  (if (not (null meta2))
+                    (quad4-meta2-go s tab2 meta2 left se ac64 de64
                                     (fx- ap 57) (fx- cp 57) (fx- dp 57) (fx- ep 57) oac0 ode0 buf)
                     (quad4-x2-t2 s tab2 left se ac64 de64
                                  (fx- ap 57) (fx- cp 57) (fx- dp 57) (fx- ep 57) oac0 ode0 buf)))
@@ -672,7 +679,7 @@
                      (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n buf0)
                      (quad4-x1-start-u8 s a c d e end ap cp dp ep depth mask tab k last buf0)))
                   (t
-                   (quad4-start-u8 s a c d e end ap cp dp ep tab2 depth mask tab k last buf0))))))))))
+                   (quad4-start-u8 s a c d e end ap cp dp ep tab2 (huff-meta2 tree) depth mask tab k last buf0))))))))))
 
   ;; Copies n bytes from string s[q..q+n) into reusable padded !u8-vec (zero-alloc for short spans).
   (def- raw-to-u8 ((s str) (q i64) (n i64) (dst !u8-vec) (i i64)) -> !u8-vec
@@ -687,7 +694,10 @@
   (def parse-literals-hdr ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 i64 i64 i64 i64 Huff)
     (if (or (fx< p 0) (fx>= p end) (fx> end (len s)))
       (values "zstd: missing literals header" 0 0 p p 0 prev)
-      (let* ((x (byte s p)) (kind (fxand x 3)) (fmt (fxand (fxshr x 2) 3)) (raw (fx< kind 2))
+      (let* ((x (byte s p))
+             (kind (fxand x 3))
+             (fmt (fxand (fxshr x 2) 3))
+             (raw (fx< kind 2))
              (hs (cond (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1))) ((fx< fmt 2) 3) (t (fx+ fmt 2))))
              (q (fx+ p hs)))
         (if (fx> q end)
@@ -697,19 +707,31 @@
                  (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
                  (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
                  (r (fx+ q k)))
-            (cond ((or (fx> n max) (fx> n 67108864)) (values msg 0 0 p -1 0 prev))
-                  ((fx> r end) (values "zstd: truncated literals" 0 0 p p 0 prev))
-                  ((fx< kind 2) (values "" kind fmt q r n prev))
-                  (t (bind ((tree Huff) (start i64)) (if (fx= kind 2) (read-huff s q r) (values prev q))
-                       (if (or (fx< start 0) (fx= (huff-depth tree) 0))
-                         (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
-                         (let* ((cached (huff-tab2 tree))
-                                (want-x2 (and (null cached) (or (fx>= n 8192) (and (fx= kind 3) (fx>= n 512))) (or (fx= fmt 0) (fx< r 134217720))))
-                                (tree2 (if want-x2
-                                         (make-huff (huff-depth tree) (huff-tab tree)
-                                           (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0)))
-                                         tree)))
-                           (values "" kind fmt start r n tree2)))))))))))
+            (cond
+              ((or (fx> n max) (fx> n 67108864)) (values msg 0 0 p -1 0 prev))
+              ((fx> r end) (values "zstd: truncated literals" 0 0 p p 0 prev))
+              ((fx< kind 2) (values "" kind fmt q r n prev))
+              (t
+               (bind ((tree Huff) (start i64))
+                 (if (fx= kind 2) (read-huff s q r) (values prev q))
+                 (if (or (fx< start 0) (fx= (huff-depth tree) 0))
+                   (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
+                   (let* ((cached (huff-tab2 tree))
+                          (cached-m (huff-meta2 tree))
+                          (want-m? (and (not (fx= fmt 0)) (fx< r 134217720)
+                                        (or (fx>= n 4096) (and (fx= kind 3) (fx>= n 1024)))))
+                          (tree2
+                            (cond
+                              ((null cached)
+                               (if (and (or (fx>= n 8192) (and (fx= kind 3) (fx>= n 512))) (or (fx= fmt 0) (fx< r 134217720)))
+                                 (let* ((t2 (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0)))
+                                        (m2 (if want-m? (build-meta2 t2 0 (u8-vec-make 2048 0)) nil)))
+                                   (make-huff (huff-depth tree) (huff-tab tree) t2 m2))
+                                 tree))
+                              ((and (null cached-m) want-m?)
+                               (make-huff (huff-depth tree) (huff-tab tree) cached (build-meta2 cached 0 (u8-vec-make 2048 0))))
+                              (t tree))))
+                     (values "" kind fmt start r n tree2)))))))))))
 
   ;; Decodes parsed literals directly into caller-owned reusable affine !u8-vec (returns len == 0 on Huffman error).
   (def decode-literals-into ((s str) (kind i64) (fmt i64) (start i64) (r i64) (n i64) (tree Huff) (buf !u8-vec)) -> !u8-vec
