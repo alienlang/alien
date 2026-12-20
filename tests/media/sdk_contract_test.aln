@@ -1,0 +1,500 @@
+#!/usr/bin/env alien-run
+;;; tests/media/sdk_contract_test.aln -- Pure-Alien Mobile Media SDK contract suite & synthetic Wasm32 emitter.
+;;; Covers FFI :on-error export-c contracts, wire-limits/span/error-classification invariants, multi-container
+;;; probe/ROI/thumbnail/258-APP15/metadata parity, and emits synthetic Wasm32 manifest fixtures (--emit-synth DIR).
+
+(import result :as res)
+(import image :as img)
+(import jpeg_enc :as jenc)
+(import png_enc :as penc)
+(import media_frame :as mf)
+(import media_tile :as mt)
+(import media_meta :as mm)
+(import media_ffi_common :as mc)
+
+;; Prepends msg to errs when cond-ok is false.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; Appends unsigned LEB128 encoding of non-negative v into sb.
+(def- push-uleb! ((sb !strbuf) (v i64)) -> !strbuf
+  (let ((b (fxand v 127))
+        (rest (fxshr v 7)))
+    (if (fx> rest 0)
+      (push-uleb! (strbuf-push-byte! sb (fxor b 128)) rest)
+      (strbuf-push-byte! sb b))))
+
+;; Appends a raw byte list into sb in linear time.
+(def- push-bytes! ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs)
+    sb
+    (push-bytes! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Appends a Wasm section (id + uleb(len) + body) into sb.
+(def- push-wasm-sec! ((sb !strbuf) (id i64) (body str)) -> !strbuf
+  (strbuf-push-str! (push-uleb! (strbuf-push-byte! sb id) (len body)) body))
+
+;; Appends a length-prefixed UTF-8 name into sb.
+(def- push-wasm-name! ((sb !strbuf) (nm str)) -> !strbuf
+  (strbuf-push-str! (push-uleb! sb (len nm)) nm))
+
+;; Encodes a raw byte list as a string.
+(def- bytes-of ((bs (list i64))) -> str
+  (strbuf-to-str (push-bytes! (strbuf-new (length bs)) bs)))
+
+;; Frozen Wave 12 full-profile function export names (26 functions; excludes memory).
+(def- w12-fn-names () -> (list str)
+  (list "alien_wasm_alloc" "alien_wasm_free" "alien_wasm_reset" "alien_abi_version"
+        "alien_last_error" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count"
+        "alien_out_ptr" "alien_out_len" "alien_out_reset" "alien_exit_code"
+        "alien_lib_init" "alien_lib_thread_detach" "alien_lib_thread_trim"
+        "alien_lib_shutdown" "alien_gc_stats" "amm_profile_level"
+        "amm_wasm_exif_orient" "amm_wasm_decode" "amm_wasm_last_error_len"
+        "amm_wasm_last_error_copy" "amm_wasm_encode" "amm_wasm_camera_grade"
+        "amm_wasm_probe" "amm_wasm_decode_region" "amm_wasm_extract_meta"))
+
+;; Removes target string from xs preserving order.
+(def- remove-str ((xs (list str)) (target str) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) target) (remove-str (cdr xs) target acc))
+    (t (remove-str (cdr xs) target (cons (car xs) acc)))))
+
+;; Maps a synthetic Wasm function name to its type index (0:()->i32, 1:()->i64, 2:(i32)->i32).
+(def- w12-func-type ((nm str)) -> i64
+  (cond
+    ((or (equal nm "amm_profile_level") (equal nm "alien_lib_thread_trim")) 1)
+    ((or (equal nm "alien_wasm_alloc") (equal nm "alien_gc_stats")) 2)
+    (t 0)))
+
+;; Encodes the Wasm function section body for fn-names.
+(def- mk-func-sec-body ((names (list str)) (sb !strbuf)) -> str
+  (if (null names)
+    (strbuf-to-str sb)
+    (mk-func-sec-body (cdr names) (strbuf-push-byte! sb (w12-func-type (car names))))))
+
+;; Encodes the Wasm export section body for memory + fn-names, optionally corrupting bad-mem-name's kind to memory.
+(def- mk-exp-sec-loop ((names (list str)) (idx i64) (bad-mem-name str) (sb !strbuf)) -> str
+  (if (null names)
+    (strbuf-to-str sb)
+    (let* ((nm (car names))
+           (is-bad (and (fx> (len bad-mem-name) 0) (equal nm bad-mem-name)))
+           (kind (if is-bad 2 0))
+           (eidx (if is-bad 0 idx))
+           ((sb1 !strbuf) (push-uleb! (strbuf-push-byte! (push-wasm-name! sb nm) kind) eidx)))
+      (mk-exp-sec-loop (cdr names) (fx+ idx 1) bad-mem-name sb1))))
+
+;; Encodes one Wasm function body for fn-name (bump allocator for alien_wasm_alloc when bump? is true).
+(def- push-fn-body! ((sb !strbuf) (nm str) (bump? bool)) -> !strbuf
+  (cond
+    ((equal nm "amm_profile_level") (push-bytes! sb (list 4 0 66 1 11)))
+    ((equal nm "alien_lib_thread_trim") (push-bytes! sb (list 4 0 66 0 11)))
+    ((and bump? (equal nm "alien_wasm_alloc"))
+     (push-bytes! sb (list 21 1 1 127 35 0 34 1 32 0 65 15 106 65 112 113 106 36 0 32 1 11)))
+    (t (push-bytes! sb (list 4 0 65 0 11)))))
+
+;; Encodes the Wasm code section body for fn-names.
+(def- mk-code-sec-loop ((names (list str)) (bump? bool) (sb !strbuf)) -> str
+  (if (null names)
+    (strbuf-to-str sb)
+    (mk-code-sec-loop (cdr names) bump? (push-fn-body! sb (car names) bump?))))
+
+;; Builds a synthetic W12-family Wasm32 module with the given function list, bump-alloc mode, and optional bad-kind export.
+(def- build-synth-w12-wasm ((names (list str)) (bump? bool) (bad-mem-name str)) -> str
+  (let* ((type-body (bytes-of (list 3 96 0 1 127 96 0 1 126 96 1 127 1 127)))
+         (func-body (mk-func-sec-body names (push-uleb! (strbuf-new 64) (length names))))
+         (mem-body (bytes-of (list 1 0 64)))
+         (glob-body (bytes-of (list 1 127 1 65 128 8 11)))
+         ((exp-init !strbuf) (push-uleb! (strbuf-push-byte!
+                                           (push-wasm-name! (push-uleb! (strbuf-new 1024) (fx+ (length names) 1)) "memory")
+                                           2)
+                                         0))
+         (exp-body (mk-exp-sec-loop names 0 bad-mem-name exp-init))
+         (code-body (mk-code-sec-loop names bump? (push-uleb! (strbuf-new 256) (length names))))
+         ((sb !strbuf) (push-bytes! (strbuf-new 2048) (list 0 97 115 109 1 0 0 0)))
+         ((sb !strbuf) (push-wasm-sec! sb 1 type-body))
+         ((sb !strbuf) (push-wasm-sec! sb 3 func-body))
+         ((sb !strbuf) (push-wasm-sec! sb 5 mem-body))
+         ((sb !strbuf) (push-wasm-sec! sb 6 glob-body))
+         ((sb !strbuf) (push-wasm-sec! sb 7 exp-body))
+         ((sb !strbuf) (push-wasm-sec! sb 10 code-body)))
+    (strbuf-to-str sb)))
+
+;; Appends export entries x0..x(n-1) pointing to func 0 into sb.
+(def- push-many-exps! ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((nm (cat "x" (str i)))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (push-wasm-name! sb nm) 0) 0)))
+      (push-many-exps! (fx+ i 1) n sb1))))
+
+;; Builds a synthetic Wasm32 module exporting n dummy functions (for O(1) oversized-export rejection tests).
+(def- build-synth-many-wasm ((n i64)) -> str
+  (let* ((type-body (bytes-of (list 1 96 0 0)))
+         (func-body (bytes-of (list 1 0)))
+         (exp-body (push-many-exps! 0 n (push-uleb! (strbuf-new (fx* n 8)) n)))
+         (code-body (bytes-of (list 1 2 0 11)))
+         ((sb !strbuf) (push-bytes! (strbuf-new (fx+ (fx* n 8) 64)) (list 0 97 115 109 1 0 0 0)))
+         ((sb !strbuf) (push-wasm-sec! sb 1 type-body))
+         ((sb !strbuf) (push-wasm-sec! sb 3 func-body))
+         ((sb !strbuf) (push-wasm-sec! sb 7 exp-body))
+         ((sb !strbuf) (push-wasm-sec! sb 10 code-body)))
+    (strbuf-to-str sb)))
+
+;; Skips ASCII whitespace and ; line comments in src starting at i.
+(def- skip-ws-cmt ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte src i)))
+      (cond
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-cmt src (fx+ i 1) n))
+        ((fx= b 59)
+         (let ((nl (bytes-find-byte-in src i n 10)))
+           (if (fx< nl 0) n (skip-ws-cmt src (fx+ nl 1) n))))
+        (t i)))))
+
+;; Advances past a double-quoted string starting after opening quote; returns index after closing quote or n.
+(def- skip-quoted ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 34) (fx+ i 1))
+        ((fx= b 92) (skip-quoted src (fx+ i 2) n))
+        (t (skip-quoted src (fx+ i 1) n))))))
+
+;; Finds the index right after the closing ) balancing an opening ( at depth=1, skipping strings and ; comments.
+(def- find-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (if (or (fx>= i n) (fx<= depth 0))
+    i
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 34) (find-form-end src (skip-quoted src (fx+ i 1) n) n depth))
+        ((fx= b 59)
+         (let ((nl (bytes-find-byte-in src i n 10)))
+           (if (fx< nl 0) n (find-form-end src (fx+ nl 1) n depth))))
+        ((fx= b 40) (find-form-end src (fx+ i 1) n (fx+ depth 1)))
+        ((fx= b 41) (find-form-end src (fx+ i 1) n (fx- depth 1)))
+        (t (find-form-end src (fx+ i 1) n depth))))))
+
+;; Advances past a non-whitespace, non-comment token in s[i..n).
+(def- scan-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59))
+        i
+        (scan-tok-end s (fx+ i 1) n)))))
+
+;; Extracts all non-comment tokens from s[i..n) in order, skipping whitespace and ; line comments.
+(def- tokenize-no-cmt ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((p (skip-ws-cmt s i n)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((e (scan-tok-end s p n)))
+        (tokenize-no-cmt s e n (cons (sub s p e) acc))))))
+
+;; Scans top-level forms in src checking every (export-c "amm_..." ... -> i64 ...) :on-error contract.
+(def- scan-ffi-exports ((rel str) (src str) (i i64) (n i64) (cnt i64) (errs (list str))) -> (values i64 (list str))
+  (let ((p (skip-ws-cmt src i n)))
+    (cond
+      ((fx>= p n) (values cnt errs))
+      ((not (fx= (byte src p) 40))
+       (scan-ffi-exports rel src (fx+ p 1) n cnt errs))
+      (t
+       (let ((end (find-form-end src (fx+ p 1) n 1)))
+         (if (not (and (fx<= (fx+ p 10) end) (string-eq-at src p "(export-c ")))
+           (scan-ffi-exports rel src end n cnt errs)
+           (let* ((q0 (skip-ws-cmt src (fx+ p 10) end))
+                  (q1 (if (and (fx< q0 end) (fx= (byte src q0) 34)) (skip-quoted src (fx+ q0 1) end) q0))
+                  (nm (if (fx> q1 (fx+ q0 1)) (sub src (fx+ q0 1) (fx- q1 1)) "")))
+             (if (not (and (fx>= (len nm) 4) (string-eq-at nm 0 "amm_")))
+               (scan-ffi-exports rel src end n cnt errs)
+               (let* ((form-s (sub src p (fx- end 1)))
+                      (arr (string-find form-s "-> i64" 0))
+                      (toks (if (fx>= arr 0) (tokenize-no-cmt form-s (fx+ arr 6) (len form-s) nil) (list "MISSING")))
+                      (want (cond
+                              ((or (equal nm "amm_profile_level") (equal nm "amm_wasm_last_error_len")) nil)
+                              ((equal nm "amm_wasm_last_error_copy") (list ":on-error" "-8"))
+                              (t (list ":on-error" "0")))))
+                 (scan-ffi-exports rel src end n (fx+ cnt 1)
+                                   (chk (equal toks want)
+                                        (cat rel ": " nm " bad :on-error tokens")
+                                        errs)))))))))))
+
+;; Checks all 4 lib/media_ffi_*.aln files for exact 28 amm_* export-c declarations and :on-error sentinels.
+(def- test-ffi-on-error-contracts ((files (list str)) (cnt i64) (errs (list str))) -> (list str) !fs-ro
+  (if (null files)
+    (let ((cmt-src "(export-c \"amm_x\" f () -> i64 ; comment\n :on-error 0)\n"))
+      (bind (c-ok e-ok) (scan-ffi-exports "selftest" cmt-src 0 (len cmt-src) 0 nil)
+        (chk (and (fx= cnt 28) (fx= c-ok 1) (null e-ok))
+             (cat "expected 28 amm_* export-c declarations + comment self-test, got " (str cnt)) errs)))
+    (let* ((rel (car files))
+           (src (read-file rel)))
+      (bind (c1 e1) (scan-ffi-exports rel src 0 (len src) cnt errs)
+        (test-ffi-on-error-contracts (cdr files) c1 e1)))))
+
+;; Appends a 32-bit little-endian unsigned word into sb.
+(def- push-u32le! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (fxand v 255))
+        (fxand (fxshr v 8) 255))
+      (fxand (fxshr v 16) 255))
+    (fxand (fxshr v 24) 255)))
+
+;; Appends a 64-bit little-endian unsigned word into sb.
+(def- push-u64le! ((sb !strbuf) (v i64)) -> !strbuf
+  (push-u32le! (push-u32le! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+;; Builds a 56-byte wire limits string with u64 fields (mw mh mpx mb mfr minb) and u32 fields (flags moutb).
+(def- mk-wire-lim ((mw i64) (mh i64) (mpx i64) (mb i64) (mfr i64) (minb i64) (flags i64) (moutb i64)) -> str
+  (let* (((sb !strbuf) (push-u64le! (strbuf-new 56) mw))
+         ((sb !strbuf) (push-u64le! sb mh))
+         ((sb !strbuf) (push-u64le! sb mpx))
+         ((sb !strbuf) (push-u64le! sb mb))
+         ((sb !strbuf) (push-u64le! sb mfr))
+         ((sb !strbuf) (push-u64le! sb minb))
+         ((sb !strbuf) (push-u32le! sb flags))
+         ((sb !strbuf) (push-u32le! sb moutb)))
+    (strbuf-to-str sb)))
+
+;; Tests pure media_ffi_common wire-limits boundaries, span disjointness, format codes, and error classification.
+(def- test-ffi-common-contracts ((errs (list str))) -> (list str)
+  (let* ((u60-max (fx- (fxshl 1 60) 1))
+         (u60-over (fxshl 1 60))
+         (ok-u60 (mc/parse-wire-limits (mk-wire-lim 2048 2048 u60-max u60-max 16 8388608 1 8388608)))
+         (bad-u60 (mc/parse-wire-limits (mk-wire-lim 2048 2048 u60-over 16777216 16 8388608 1 8388608)))
+         (bad-mw (mc/parse-wire-limits (mk-wire-lim 4294967296 2048 4194304 16777216 16 8388608 1 8388608)))
+         (bad-flags (mc/parse-wire-limits (mk-wire-lim 2048 2048 4194304 16777216 16 8388608 3 8388608)))
+         (bad-mfr (mc/parse-wire-limits (mk-wire-lim 2048 2048 4194304 16777216 0 8388608 1 8388608)))
+         (e0 (chk (res/ok-p ok-u60) "wire-lim: 2^60-1 must pass" errs))
+         (e1 (chk (res/err-p bad-u60) "wire-lim: 2^60 must fail" e0))
+         (e2 (chk (res/err-p bad-mw) "wire-lim: >u32 max_width must fail" e1))
+         (e3 (chk (res/err-p bad-flags) "wire-lim: reserved flag bits must fail" e2))
+         (e4 (chk (res/err-p bad-mfr) "wire-lim: max_frames=0 must fail" e3))
+         (e5 (chk (and (mc/span-range-ok? 1024 64)
+                       (not (mc/span-range-ok? 0 64))
+                       (not (mc/span-range-ok? 1024 268435457))
+                       (not (mc/span-range-ok? 4294967290 10))
+                       (mc/spans-disjoint? 100 50 150 50)
+                       (not (mc/spans-disjoint? 100 50 149 50))
+                       (not (mc/spans-disjoint? 100 50 100 50)))
+                  "span range/disjoint contract mismatch" e4))
+         (e6 (chk (and (fx= (mc/probe-fmt-code 'png) 1) (fx= (mc/probe-fmt-code 'webp-ll) 2)
+                       (fx= (mc/probe-fmt-code 'webp-vp8) 3) (fx= (mc/probe-fmt-code 'jpeg) 4)
+                       (fx= (mc/probe-fmt-code 'gif) 5) (fx= (mc/probe-fmt-code 'bmp) 6)
+                       (fx= (mc/probe-fmt-code 'webp-anim) 7)
+                       (fx= (mc/classify-decode-err "unsupported format" nil) -2)
+                       (fx= (mc/classify-decode-err "ROI out of bounds" t) -1)
+                       (fx= (mc/classify-decode-err "exceeds limit" nil) -3)
+                       (fx= (mc/classify-decode-err "bad stream" nil) -4)
+                       (fx= (mc/classify-encode-err "output budget exceeded") -3)
+                       (fx= (mc/classify-encode-err "encoder error") -6))
+                  "probe/error code contract mismatch" e5)))
+    e6))
+
+;; Builds minimal valid TIFF IFD0 EXIF orientation payload (26 bytes, little-endian).
+(def- mk-exif-tiff ((ori i64)) -> str
+  (bytes-of (list 73 73 42 0 8 0 0 0 1 0 18 1 3 0 1 0 0 0 ori 0 0 0 0 0 0 0)))
+
+;; Prepends APP1 Exif, optional APP1 XMP, and optional APP2 ICC segments after JPEG SOI.
+(def- inject-jpeg-meta ((jpg str) (ori i64) (xmp str) (icc str)) -> str
+  (let* ((tiff (mk-exif-tiff ori))
+         (exif-len (fx+ 8 (len tiff)))
+         ((sb !strbuf) (strbuf-new (fx+ (len jpg) 256)))
+         ((sb !strbuf) (push-bytes! sb (list 255 216)))
+         ((sb !strbuf) (if (fx> (len icc) 0)
+                         (let ((ilen (fx+ 16 (len icc))))
+                           (strbuf-push-str!
+                             (push-bytes!
+                               (strbuf-push-str!
+                                 (push-bytes! sb (list 255 226 (fxand (fxshr ilen 8) 255) (fxand ilen 255)))
+                                 "ICC_PROFILE")
+                               (list 0 1 1))
+                             icc))
+                         sb))
+         ((sb !strbuf) (if (fx> (len xmp) 0)
+                         (let ((xlen (fx+ 31 (len xmp))))
+                           (strbuf-push-str!
+                             (strbuf-push-byte!
+                               (strbuf-push-str!
+                                 (push-bytes! sb (list 255 225 (fxand (fxshr xlen 8) 255) (fxand xlen 255)))
+                                 "http://ns.adobe.com/xap/1.0/")
+                               0)
+                             xmp))
+                         sb))
+         ((sb !strbuf) (strbuf-push-str!
+                         (push-bytes!
+                           (strbuf-push-str!
+                             (push-bytes! sb (list 255 225 (fxand (fxshr exif-len 8) 255) (fxand exif-len 255)))
+                             "Exif")
+                           (list 0 0))
+                         tiff))
+         ((sb !strbuf) (strbuf-push-str! sb (sub jpg 2 (len jpg)))))
+    (strbuf-to-str sb)))
+
+;; Prepends n empty APP15 segments immediately after JPEG SOI in O(n) time.
+(def- prepend-app15-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (prepend-app15-loop (fx+ i 1) n (push-bytes! sb (list 255 239 0 2)))))
+
+;; Tests multi-container probe (indexed PNG, SOF2 JPEG, CMYK JPEG, 12-bit err, GIF, BMP, animated WebP).
+(def- test-multicontainer-probe ((errs (list str))) -> (list str)
+  (let* ((lim (mt/tile-default-limits))
+         (idx-png (bytes-of (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 2 0 0 0 3
+                                  8 3 0 0 0 0 0 0 0 0 0 0 3 80 76 84 69 17 34 51 0 0 0 0
+                                  0 0 0 1 116 82 78 83 128 0 0 0 0 0 0 0 0 73 68 65 84 0 0 0 0)))
+         (sof2-jpg (bytes-of (list 255 216 255 194 0 17 8 0 6 0 10 3
+                                   1 17 0 2 17 1 3 17 1 255 217)))
+         (cmyk-jpg (bytes-of (list 255 216 255 192 0 20 8 0 8 0 12 4
+                                   1 17 0 2 17 1 3 17 1 4 17 0 255 217)))
+         (jpg-12b (bytes-of (list 255 216 255 193 0 17 12 0 6 0 10 3
+                                  1 17 0 2 17 1 3 17 1 255 217)))
+         (gif89 (bytes-of (list 71 73 70 56 57 97 4 0 3 0 0 0 0 59)))
+         (bmp24 (bytes-of (list 66 77 54 0 0 0 0 0 0 0 54 0 0 0
+                                40 0 0 0 2 0 0 0 2 0 0 0 1 0 24 0
+                                0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (anim-webp (bytes-of (list 82 73 70 70 22 0 0 0 87 69 66 80 86 80 56 88 10 0 0 0
+                                    2 0 0 0 4 0 0 3 0 0)))
+         (e0 (match (mt/media-probe idx-png lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'png) (fx= (mt/mediaprobe-width pr) 2)
+                                      (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4)
+                                      (fx= (mt/mediaprobe-bit-depth pr) 8))
+                                 "probe indexed PNG mismatch" errs))
+               ((res/Err e) (cons (cat "probe indexed PNG err: " e) errs))))
+         (e1 (match (mt/media-probe sof2-jpg lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 10)
+                                      (fx= (mt/mediaprobe-height pr) 6) (fx= (mt/mediaprobe-channels pr) 3)
+                                      (fx= (mt/mediaprobe-bit-depth pr) 8) (mt/mediaprobe-progressive pr))
+                                 "probe SOF2 JPEG mismatch" e0))
+               ((res/Err e) (cons (cat "probe SOF2 JPEG err: " e) e0))))
+         (e2 (match (mt/media-probe cmyk-jpg lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 12)
+                                      (fx= (mt/mediaprobe-height pr) 8) (fx= (mt/mediaprobe-channels pr) 4)
+                                      (fx= (mt/mediaprobe-bit-depth pr) 8) (not (mt/mediaprobe-progressive pr)))
+                                 "probe CMYK JPEG mismatch" e1))
+               ((res/Err e) (cons (cat "probe CMYK JPEG err: " e) e1))))
+         (e3 (chk (res/err-p (mt/media-probe jpg-12b lim)) "probe 12-bit JPEG must fail" e2))
+         (e4 (match (mt/media-probe gif89 lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'gif) (fx= (mt/mediaprobe-width pr) 4)
+                                      (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4))
+                                 "probe GIF mismatch" e3))
+               ((res/Err e) (cons (cat "probe GIF err: " e) e3))))
+         (e5 (match (mt/media-probe bmp24 lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'bmp) (fx= (mt/mediaprobe-width pr) 2)
+                                      (fx= (mt/mediaprobe-height pr) 2) (fx= (mt/mediaprobe-channels pr) 3))
+                                 "probe BMP mismatch" e4))
+               ((res/Err e) (cons (cat "probe BMP err: " e) e4))))
+         (e6 (match (mt/media-probe anim-webp lim)
+               ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'webp-anim) (fx= (mt/mediaprobe-width pr) 5)
+                                      (fx= (mt/mediaprobe-height pr) 4) (fx= (mt/mediaprobe-channels pr) 4))
+                                 "probe anim WebP mismatch" e5))
+               ((res/Err e) (cons (cat "probe anim WebP err: " e) e5)))))
+    e6))
+
+;; Fills an 8x4 RGBA8 gradient buffer for ROI / limit parity checks.
+(def- fill-rgba8x4 ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 32)
+    v
+    (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fxshl i 2))
+           ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255)))
+           ((v !u8-vec) (u8-vec-set v (fx+ off 3) 255)))
+      (fill-rgba8x4 v (fx+ i 1)))))
+
+;; Tests asymmetric ROI limits, exact max-output-bytes 59/60, ICC+EXIF+XMP extraction, and 258-APP15 cap=1 parity.
+(def- test-roi-meta-and-258-app15 ((errs (list str))) -> (list str)
+  (let* ((rgba (fill-rgba8x4 (u8-vec-make 128 0) 0))
+         (png-r (penc/png-encode-raw 8 4 4 8 'rgba rgba (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive))
+         (rgb (u8-vec-make 48 96))
+         (im-r (img/image-make-cs 4 4 3 8 'rgb rgb)))
+    (match png-r
+      ((res/Err e) (cons (cat "encode png fixture err: " e) errs))
+      ((res/Ok png)
+       (let* ((asym-bad (mt/make-tilelimits 67108864 7 10 16777216 67108864 16777216 536870912 nil))
+              (asym-ok (mt/make-tilelimits 67108864 8 4 16777216 67108864 16777216 536870912 nil))
+              (cap-59 (mt/make-tilelimits 67108864 16384 16384 16777216 59 16777216 536870912 nil))
+              (cap-60 (mt/make-tilelimits 67108864 16384 16384 16777216 60 16777216 536870912 nil))
+              (e0 (chk (res/err-p (mt/media-decode-region png 0 0 2 2 asym-bad)) "asym max_width=7 must fail" errs))
+              (e1 (chk (res/ok-p (mt/media-decode-region png 0 0 2 2 asym-ok)) "asym 8x4 must pass" e0))
+              (e2 (chk (res/err-p (mt/media-decode-region png 2 1 5 3 cap-59)) "max_bytes=59 must fail 60B ROI" e1))
+              (e3 (chk (res/ok-p (mt/media-decode-region png 2 1 5 3 cap-60)) "max_bytes=60 must pass 60B ROI" e2)))
+         (match im-r
+           ((res/Err e) (cons (cat "image-make err: " e) e3))
+           ((res/Ok im)
+            (match (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 85 'auto t 0 65536))
+              ((res/Err e) (cons (cat "jpeg encode err: " e) e3))
+              ((res/Ok jpg)
+               (let* ((xmp-xml "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">AlienMediaW14</x:xmpmeta>")
+                      (icc-raw "0123456789ABCDEF")
+                      (j-meta (inject-jpeg-meta jpg 6 xmp-xml icc-raw))
+                      (e4 (match (mm/media-extract-meta j-meta (mm/meta-default-limits))
+                            ((res/Err e) (cons (cat "extract-meta err: " e) e3))
+                            ((res/Ok m)
+                             (chk (and (equal (mm/mediameta-icc m) icc-raw)
+                                       (equal (mm/mediameta-xmp m) xmp-xml)
+                                       (not (null (mm/mediameta-exif m)))
+                                       (fx= (len (mm/mediameta-exif m)) 26))
+                                  "extract-meta ICC+EXIF+XMP mismatch" e3))))
+                      ((sb258 !strbuf) (strbuf-new (fx+ (len j-meta) 1040)))
+                      ((sb258 !strbuf) (strbuf-push-str! sb258 (sub j-meta 0 2)))
+                      ((sb258 !strbuf) (prepend-app15-loop 0 258 sb258))
+                      ((sb258 !strbuf) (strbuf-push-str! sb258 (sub j-meta 2 (len j-meta))))
+                      (j258 (strbuf-to-str sb258)))
+                 (match (mt/media-decode-thumbnail-meta j258 4 4 t (mt/tile-default-limits))
+                   ((res/Err e) (cons (cat "258-app15 thumb err: " e) e4))
+                   ((res/Ok tr)
+                    (chk (and (fx= (mt/thumbresult-orientation tr) 1)
+                              (not (mt/thumbresult-orient-applied tr)))
+                         "258-APP15 must cap EXIF orientation to 1" e4)))))))))))))
+
+;; Verifies the 4 synthetic Wasm32 manifest fixtures start with valid Wasm v1 magic and expected relative sizes.
+(def- test-synth-wasm-emitter ((errs (list str))) -> (list str)
+  (let* ((w12 (build-synth-w12-wasm (w12-fn-names) t ""))
+         (pre (build-synth-w12-wasm (remove-str (w12-fn-names) "alien_gc_stats" nil) nil ""))
+         (bad (build-synth-w12-wasm (w12-fn-names) t "alien_gc_stats"))
+         (many (build-synth-many-wasm 2000))
+         (hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
+    (chk (and (string-eq-at w12 0 hdr) (string-eq-at pre 0 hdr)
+              (string-eq-at bad 0 hdr) (string-eq-at many 0 hdr)
+              (fx> (len w12) (len pre))
+              (fx= (len w12) (len bad))
+              (fx> (len many) 10000))
+         "synthetic wasm32 emitter header/size invariant failed" errs)))
+
+;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for ext/media_mobile/web/test_web_sdk.mjs.
+(def- emit-synth-wasm ((out-dir str)) -> i64 (!fs !io)
+  (let ((names (w12-fn-names)))
+    (write-file (cat out-dir "/w12_legacy.wasm") (build-synth-w12-wasm names t ""))
+    (write-file (cat out-dir "/pre_gc_26.wasm") (build-synth-w12-wasm (remove-str names "alien_gc_stats" nil) nil ""))
+    (write-file (cat out-dir "/bad_kind.wasm") (build-synth-w12-wasm names t "alien_gc_stats"))
+    (write-file (cat out-dir "/many_2000.wasm") (build-synth-many-wasm 2000))
+    0))
+
+;; Compiled suite entrypoint invoked by tests/media/run_media_tests.aln.
+(def main () -> str !fs-ro
+  (let* ((ffi-files (list "lib/media_ffi_decode_wasm.aln" "lib/media_ffi_full_wasm.aln"
+                          "lib/media_ffi_decode_native.aln" "lib/media_ffi_full_native.aln"))
+         (e0 (test-ffi-on-error-contracts ffi-files 0 nil))
+         (e1 (test-ffi-common-contracts e0))
+         (e2 (test-multicontainer-probe e1))
+         (e3 (test-roi-meta-and-258-app15 e2))
+         (e4 (test-synth-wasm-emitter e3)))
+    (if (null e4)
+      "MEDIA_SDK_CONTRACT_OK"
+      (cat "FAIL: " (car (reverse e4))))))
+
+;; CLI entrypoint supporting --emit-synth DIR (called by wasm_parity_test.aln) or running all contract checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (length args) 2) (equal (car args) "--emit-synth"))
+       (emit-synth-wasm (nth 1 args)))
+      (t
+       (let ((res (main)))
+         (print res)
+         (if (equal res "MEDIA_SDK_CONTRACT_OK") 0 1))))))

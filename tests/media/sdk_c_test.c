@@ -499,12 +499,14 @@ static void test_profile_full(void) {
     /* Large out_cap (> 256 MiB) must succeed cleanly! */
     CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 8u, 8u, 1u, 42u,
                                 out_rgba, (size_t)300u * 1024u * 1024u) == AMM_OK);
-    /* Overlap rejected */
+    /* Overlap rejected; bad NV21 stride + short out_cap must return INVALID_ARG before LIMIT_EXCEEDED */
     CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 4u, 4u, 0u, 1u,
                                 nv21, 64u) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 1u, 16u, 8u, 8u, 0u, 1u,
+                                out_rgba, 1u) == AMM_ERR_INVALID_ARG);
 
-    /* Wave 12: amm_probe across PNG (RGBA8 & indexed PLTE+tRNS), WebP-LL, WebP-VP8, WebP-Anim,
-     * JPEG (SOF0 EXIF ori=6, SOF2 progressive, 4-comp CMYK, 12-bit Err), GIF, BMP. */
+    /* Wave 12: C-ABI amm_probe across PNG (RGBA8 & indexed PLTE+tRNS), SOF2 progressive JPEG,
+     * 4-comp CMYK JPEG, 12-bit JPEG error, GIF (5), BMP (6), and VP8X animated WebP (7). */
     {
         uint8_t *png_buf = NULL;
         size_t png_len = 0u;
@@ -517,87 +519,57 @@ static void test_profile_full(void) {
               pr.channels == 4u && pr.bit_depth == 8u && pr.interlaced == 0u &&
               pr.progressive == 0u && pr.orientation == 1u);
 
-        /* Indexed PNG (ct=3) with PLTE + tRNS -> channels=4, bit_depth=8 */
         static const uint8_t k_idx_png[] = {
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
-            0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x03, 0x50, 0x4c, 0x54, 0x45,
-            0x11, 0x22, 0x33, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x01, 0x74, 0x52, 0x4e, 0x53,
-            0x80, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x49, 0x44, 0x41, 0x54,
-            0x00, 0x00, 0x00, 0x00
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
+            0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x50, 0x4c, 0x54, 0x45, 0x11, 0x22, 0x33, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x74, 0x52, 0x4e, 0x53, 0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x44, 0x41, 0x54, 0x00, 0x00, 0x00, 0x00
         };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_idx_png, sizeof(k_idx_png), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_PNG && pr.width == 2u && pr.height == 3u &&
-              pr.channels == 4u && pr.bit_depth == 8u);
-
-        /* Minimal SOF2 progressive JPEG (8-bit, 3 comp, 10x6) -> Ok, progressive=1 */
         static const uint8_t k_sof2_jpg[] = {
-            0xff, 0xd8, 0xff, 0xc2, 0x00, 0x11, 0x08,
-            0x00, 0x06, 0x00, 0x0a, 0x03,
-            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
-            0xff, 0xd9
+            0xff, 0xd8, 0xff, 0xc2, 0x00, 0x11, 0x08, 0x00, 0x06, 0x00, 0x0a, 0x03,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
         };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_sof2_jpg, sizeof(k_sof2_jpg), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_JPEG && pr.width == 10u && pr.height == 6u &&
-              pr.channels == 3u && pr.bit_depth == 8u && pr.progressive == 1u);
-
-        /* Minimal 4-comp CMYK SOF0 JPEG (8-bit, 4 comp, 12x8) -> Ok, channels=4 */
         static const uint8_t k_cmyk_jpg[] = {
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x14, 0x08,
-            0x00, 0x08, 0x00, 0x0c, 0x04,
-            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0x04, 0x11, 0x00,
-            0xff, 0xd9
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x08, 0x00, 0x0c, 0x04,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0x04, 0x11, 0x00, 0xff, 0xd9
         };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_cmyk_jpg, sizeof(k_cmyk_jpg), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_JPEG && pr.width == 12u && pr.height == 8u &&
-              pr.channels == 4u && pr.bit_depth == 8u && pr.progressive == 0u);
-
-        /* 12-bit JPEG -> Err (rejected) */
         static const uint8_t k_12bit_jpg[] = {
-            0xff, 0xd8, 0xff, 0xc1, 0x00, 0x11, 0x0c,
-            0x00, 0x06, 0x00, 0x0a, 0x03,
-            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
-            0xff, 0xd9
+            0xff, 0xd8, 0xff, 0xc1, 0x00, 0x11, 0x0c, 0x00, 0x06, 0x00, 0x0a, 0x03,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
         };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_12bit_jpg, sizeof(k_12bit_jpg), &pr) != AMM_OK);
-        CHECK(pr.struct_size == (uint32_t)sizeof(AmmProbe) && pr.format == 0u);
-
-        /* Minimal GIF89a (4x3) -> AMM_FMT_GIF */
-        static const uint8_t k_gif[] = {
-            'G', 'I', 'F', '8', '9', 'a', 4, 0, 3, 0, 0, 0, 0, 0x3b
-        };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_gif, sizeof(k_gif), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_GIF && pr.width == 4u && pr.height == 3u && pr.channels == 4u);
-
-        /* Minimal 24-bit BMP (2x2) -> AMM_FMT_BMP */
+        static const uint8_t k_gif[] = { 'G', 'I', 'F', '8', '9', 'a', 4, 0, 3, 0, 0, 0, 0, 0x3b };
         static const uint8_t k_bmp[54] = {
             'B', 'M', 54, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
             40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0
         };
-        amm_probe_init(&pr);
-        CHECK(amm_probe(k_bmp, sizeof(k_bmp), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_BMP && pr.width == 2u && pr.height == 2u && pr.channels == 3u);
-
-        /* Minimal VP8X animated WebP (5x4) -> AMM_FMT_WEBP_ANIM */
         static const uint8_t k_webp_anim[] = {
             'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
-            'V', 'P', '8', 'X', 10, 0, 0, 0, 0x02, 0, 0, 0,
-            4, 0, 0, 3, 0, 0
+            'V', 'P', '8', 'X', 10, 0, 0, 0, 0x02, 0, 0, 0, 4, 0, 0, 3, 0, 0
         };
         amm_probe_init(&pr);
-        CHECK(amm_probe(k_webp_anim, sizeof(k_webp_anim), &pr) == AMM_OK);
-        CHECK(pr.format == AMM_FMT_WEBP_ANIM && pr.width == 5u && pr.height == 4u && pr.channels == 4u);
+        CHECK(amm_probe(k_idx_png, sizeof(k_idx_png), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_PNG && pr.width == 2u && pr.height == 3u && pr.channels == 4u && pr.bit_depth == 8u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_sof2_jpg, sizeof(k_sof2_jpg), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_JPEG && pr.width == 10u && pr.height == 6u && pr.channels == 3u && pr.progressive == 1u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_cmyk_jpg, sizeof(k_cmyk_jpg), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_JPEG && pr.width == 12u && pr.height == 8u && pr.channels == 4u && pr.progressive == 0u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_12bit_jpg, sizeof(k_12bit_jpg), &pr) != AMM_OK &&
+              pr.struct_size == (uint32_t)sizeof(AmmProbe) && pr.format == 0u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_gif, sizeof(k_gif), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_GIF && pr.width == 4u && pr.height == 3u && pr.channels == 4u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_bmp, sizeof(k_bmp), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_BMP && pr.width == 2u && pr.height == 2u && pr.channels == 3u);
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_webp_anim, sizeof(k_webp_anim), &pr) == AMM_OK &&
+              pr.format == AMM_FMT_WEBP_ANIM && pr.width == 5u && pr.height == 4u && pr.channels == 4u);
 
-        /* Wave 12: amm_decode_region exact match + asymmetric max_width/max_height + max_output_bytes */
         AmmImage reg;
         amm_image_init(&reg);
         CHECK(amm_decode_region(png_buf, png_len, 2u, 1u, 5u, 3u, NULL, &reg) == AMM_OK);
@@ -612,7 +584,7 @@ static void test_profile_full(void) {
         }
         amm_image_free(&reg);
 
-        /* Asymmetric max_width/max_height: 8x4 rejected by max_width=7, max_height=10 */
+        /* Asymmetric AmmLimits C-ABI wire check: 8x4 rejected by max_width=7, max_height=10 */
         AmmLimits lasym = amm_limits_default();
         lasym.max_width = 7u;
         lasym.max_height = 10u;
@@ -1161,6 +1133,17 @@ int main(int argc, char **argv) {
 #if AMM_PROFILE >= 1
     amm_meta_free(&post_shut_meta);
     CHECK(post_shut_meta.exif_data == NULL && post_shut_meta.struct_size == (uint32_t)sizeof(AmmMeta));
+    /* Post-shutdown pre-submit validation precedence: bad dst_fmt with NULL pixels -> UNSUPPORTED_FORMAT (not SHUTDOWN) */
+    {
+        uint8_t *eb = NULL;
+        size_t el = 0u;
+        CHECK(amm_encode(NULL, 0u, 1u, 1u, AMM_PIX_RGB8, 99u, 75u, NULL, &eb, &el) == AMM_ERR_UNSUPPORTED_FORMAT);
+        CHECK(eb == NULL && el == 0u);
+        uint8_t nv_dummy[6] = {0};
+        uint8_t rgba_dummy[16] = {0};
+        CHECK(amm_camera_nv21_grade(nv_dummy, sizeof(nv_dummy), 16u, 16u, 1u, 16u, 8u, 8u, 0u, 1u,
+                                    rgba_dummy, 1u) == AMM_ERR_INVALID_ARG);
+    }
 #endif
     printf("AMM_SDK_C_TEST_OK (profile=%d)\n", AMM_PROFILE);
     return 0;
