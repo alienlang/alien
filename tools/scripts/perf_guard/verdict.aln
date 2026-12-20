@@ -42,9 +42,11 @@
     (equal id "mem.deltablue_o2_x64_par.max_rss_kb"))
 
   ;; Classifies a metric id into its budget or reporting category.
+  ;; `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-`.aln` test coverage in `tests/` can
+  ;; grow freely, while `size.tests_non_aln.loc` stays strictly gated (`size`, `abs_limit_bytes=0`).
   (def metric-cat ((id str)) -> str
     (cond
-      ((or (s/starts-with id "info.") (mt-spin-pmu-p id)) "info")
+      ((or (s/starts-with id "info.") (mt-spin-pmu-p id) (equal id "size.tests.loc")) "info")
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m")) "cachegrind")
       ((s/ends-with id ".cycles") "cycles")
       ((s/ends-with id ".branches") "branches")
