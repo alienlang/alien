@@ -102,31 +102,33 @@
     (cond
       ((and (not (null in-path)) (safe-user-bin-p in-path)) (vec 'ok in-path))
       ((and (fx> (len home-bin) 0) (safe-user-bin-p home-bin)) (vec 'ok home-bin))
-      (t (let* ((gcc-p (sh/which "gcc"))
-                (src (sh/path-join root "tests/os_bpk_tpm_sim.c"))
-                (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
-                (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a")))
-                (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
-                (has-sys (and (sh/file-p "/usr/include/libtpms/tpm_library.h")
-                              (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
-                                  (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")
-                                  (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.a") (sh/file-p "/usr/lib/libtpms.a"))))
+      (t (let* ((cc-p (sh/which "cc"))
+                (b-alien (sh/path-join root "build/alien"))
+                (alien-p (if (sh/exec-p b-alien) b-alien (sh/which "alien")))
+                (lib-dir (sh/path-join root "lib"))
+                (src (sh/path-join root "tests/os_bpk_tpm_sim.aln"))
+                (loc-dir (if (null home) "" (sh/path-join home ".local/lib")))
+                (a-loc (if (equal loc-dir "") "" (sh/path-join loc-dir "libtpms.a")))
+                (has-a-loc (and (fx> (len a-loc) 0) (sh/file-p a-loc)))
+                (has-sys (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
+                             (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")
+                             (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.a") (sh/file-p "/usr/lib/libtpms.a")))
                 (out (sh/path-join td "alien-libtpms-sim")))
            (cond
-             ((not (sh/file-p src)) (vec 'err "missing tests/os_bpk_tpm_sim.c"))
-             ((null gcc-p) (vec 'skip "gcc not found"))
-             (has-loc
-              (let ((r (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                          (cat "-I" (sh/path-join home ".local/include"))
-                                          src a-loc "-lcrypto" "-o" out) "")))
+             ((not (sh/file-p src)) (vec 'err "missing tests/os_bpk_tpm_sim.aln"))
+             ((null alien-p) (vec 'err "missing build/alien compiler"))
+             ((null cc-p) (vec 'skip "cc not found"))
+             (has-a-loc
+              (let ((r (sh/exec-cmd (list alien-p "-O2" "--lib-dir" lib-dir "--file" src "--link-exe" out
+                                          "--link-dir" loc-dir "--link-lib" ":libtpms.a" "--link-lib" "crypto") "")))
                 (if (and (fx= (at r 0) 0) (sh/exec-p out)) (vec 'ok out)
-                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.c: " (at r 2))))))
+                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.aln: " (at r 2))))))
              (has-sys
-              (let ((r (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                          src "-ltpms" "-lcrypto" "-o" out) "")))
+              (let ((r (sh/exec-cmd (list alien-p "-O2" "--lib-dir" lib-dir "--file" src "--link-exe" out
+                                          "--link-lib" "tpms" "--link-lib" "crypto") "")))
                 (if (and (fx= (at r 0) 0) (sh/exec-p out)) (vec 'ok out)
-                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.c: " (at r 2))))))
-             (t (vec 'skip "libtpms headers/library not found"))))))))
+                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.aln: " (at r 2))))))
+             (t (vec 'skip "libtpms library not found"))))))))
 
 (def- parse-port-loop ((s str) (i i64) (acc i64) (any bool)) -> i64
   (if (fx>= i (len s)) (if (and any (fx> acc 0) (fx<= acc 65535)) acc 0)

@@ -604,7 +604,7 @@
     "size.src.loc": 530000,
     "size.tests.loc": 1456789,
     "size.tools.loc": 487454,
-    "size.tools_non_aln.loc": 38696
+    "size.tools_non_aln.loc": 38002
   },
   "profiles": [
     {
