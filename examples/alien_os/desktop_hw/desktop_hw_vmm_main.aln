@@ -40,6 +40,7 @@
          (has-nv (not (fx= (fxand fm 2) 0)))
          (has-anc (not (fx= (fxand fm 4) 0)))
          (is-int (not (fx= (fxand fm 64) 0)))
+         (has-scr (not (fx= (fxand fm 256) 0)))
          (rflr (not (fx= (fxand fm 8) 0)))
          (rtpm (not (fx= (fxand fm 16) 0)))
          (tini (not (fx= (fxand fm 32) 0)))
@@ -56,7 +57,7 @@
                     (is-int
                      (let* ((script-path (cli/ParseSt-scr parsed))
                             (st0 (inter/ist-new))
-                            (loaded (if (fx> (len script-path) 0)
+                            (loaded (if has-scr
                                       (inter/ist-load-script st0 script-path)
                                       (cons t st0))))
                        (if (not (car loaded))
