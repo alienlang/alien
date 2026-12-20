@@ -13,6 +13,8 @@
 (import mvc.core :as core)
 (import mvc.changeset :as cs)
 (import mvc.schema :as schema)
+(import mvc.rowpack :as mrp)
+(import mvc.repo_fast :as rf)
 (import mvc.types :as mt)
 
 ;; Fail loudly with a descriptive message if ok is nil.
@@ -852,6 +854,326 @@
          (chk "before-continue" (fx= (outcome-status (require-auth alice)) 0))
          (chk "flash" (and (equal (mt/flash-message (mt/FlashNotice "saved")) "saved") (equal (mt/flash-message (mt/FlashNone)) ""))))))
 
+;; Build a kind-1 optional-row packed reply [u32=1, u8=1, row] whose row starts at offset 5.
+(def- pack-opt-reply ((r dbt/DbRow)) -> str
+  (strbuf-to-str (mrp/rowpack-push-row! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 160) 1) 1) r)))
+
+;; Build a kind-2 row-list packed reply [u32=1, u8=2, u32=len, rows...] whose first row starts at offset 9.
+(def- pack-k2-reply ((rs (list dbt/DbRow))) -> str
+  (strbuf-to-str (mrp/rowpack-push-rows! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 2) rs)))
+
+;; Build a kind-4 grouped-rows packed reply [u32=1, u8=4, u32=1, i64=gid, u32=len, rows...].
+(def- pack-k4-reply ((gid i64) (rs (list dbt/DbRow))) -> str
+  (strbuf-to-str (rf/pack-groups-pub! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 4) 1)
+                   (put (map) gid rs) (list gid))))
+
+;; Replace single byte at off in s with byte b.
+(def- set-byte-at ((s str) (off i64) (b i64)) -> str
+  (strbuf-to-str (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (len s)) s 0 off) b)
+                   s (fx+ off 1) (len s))))
+
+;; True iff a RepoErr Result is RepoErrInternal.
+(def- (repo-internal-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Err (core/RepoErrInternal _)) t) (_ nil)))
+
+;; True iff a RepoErr Result is RepoErrDecode.
+(def- (repo-decode-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Err (core/RepoErrDecode _)) t) (_ nil)))
+
+;; True iff a RepoErr Result is RepoErrNotFound.
+(def- (repo-notfound-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Err (core/RepoErrNotFound _)) t) (_ nil)))
+
+;; True iff packed->post, packed->post-json!, packed->post-json-at!, and packed->post-chunks-json ALL reject row/chunk.
+(def- post-packed-all-reject-p ((raw str) (k2 str)) -> bool
+  (let ((j1 (strbuf-to-str (packed->post-json! (strbuf-push-str! (strbuf-new 32) "KEEP") raw 0)))
+        (j2 (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 32) "KEEP") raw 0 (len raw)))))
+    (and (res/err-p (packed->post raw 0))
+         (equal j1 "KEEP")
+         (equal j2 "KEEP")
+         (res/err-p (packed->post-chunks-json (res/Ok (list k2)))))))
+
+;; Insert 1 hidden gap byte "G" right before column col-idx of packed row s (starting at p), shifting offsets [col-idx..ncols) and end by +1.
+(def- inject-col-gap ((s str) (p i64) (col-idx i64)) -> str
+  (let* ((ncols (bytes-u32-at s (fx+ p 8)))
+         (cut (bytes-u32-at s (fx+ p (fx+ 16 (fx* 4 col-idx)))))
+         (s1 (cat (sub s 0 cut) "G" (sub s cut (len s))))
+         (s2 (bytes-patch-u32 s1 (fx+ p 12) (fx+ (bytes-u32-at s1 (fx+ p 12)) 1))))
+    (shift-col-offs s2 p col-idx ncols)))
+
+;; Increment column offsets [i..ncols) of packed row at p by +1.
+(def- shift-col-offs ((s str) (p i64) (i i64) (ncols i64)) -> str
+  (if (fx>= i ncols) s
+    (let ((slot (fx+ p (fx+ 16 (fx* 4 i)))))
+      (shift-col-offs (bytes-patch-u32 s slot (fx+ (bytes-u32-at s slot) 1)) p (fx+ i 1) ncols))))
+
+;; Verify defschema packed decoders and streaming JSON enforce strict contiguous column offsets (preventing
+;; :expose/:secret aliasing and overlap alloc bombs), reject inner-row trailing bytes, and avoid 61-bit offset wrap.
+(def- test-schema-rowpack-security () -> bool
+  (let* (;; Post cols: 0:id(i64) 1:title(str) 2:body(str) 3:user-id(i64) 4:published(bool) 5:internal-note(str,hidden) 6:created-at(i64) 7:row-ver(i64)
+         ;; Include valid bool-tag bytes "\x04\x01" inside body so aliasing col 4 (bool) onto body passes tag+val checks unless contiguity is enforced.
+         (btag (cat "B" (bytes-byte 4) (bytes-byte 1) "Z"))
+         (p0 (make-post 7 "public-title" btag 7 t "TOP-SECRET-NOTE" 100 1))
+         (row (post->dbrow p0))
+         (raw (strbuf-to-str (mrp/rowpack-push-row! (strbuf-new 160) row)))
+         (k2 (pack-k2-reply (list row)))
+         ;; Raw offsets table at [16..48), k2 offsets table at [25..57) (row starts at 9).
+         (r-o0 (bytes-u32-at raw 16)) (r-o1 (bytes-u32-at raw 20)) (r-o2 (bytes-u32-at raw 24))
+         (r-o3 (bytes-u32-at raw 28)) (r-o4 (bytes-u32-at raw 32)) (r-o5 (bytes-u32-at raw 36))
+         (k-o0 (bytes-u32-at k2 25)) (k-o1 (bytes-u32-at k2 29)) (k-o2 (bytes-u32-at k2 33))
+         (k-o3 (bytes-u32-at k2 37)) (k-o4 (bytes-u32-at k2 41)) (k-o5 (bytes-u32-at k2 45))
+         ;; 1. Alias public `title` (col 1) onto hidden `internal-note` (col 5) -> would leak TOP-SECRET-NOTE!
+         (sec-raw (bytes-patch-u32 raw 20 r-o5))
+         (sec-k2 (bytes-patch-u32 k2 29 k-o5))
+         ;; 2. Alias `body` (col 2) onto `title` (col 1) -> overlap alloc/JSON amplification bomb.
+         (dup-raw (bytes-patch-u32 raw 24 r-o1))
+         (dup-k2 (bytes-patch-u32 k2 33 k-o1))
+         ;; 3. Alias i64 `user-id` (col 3) onto i64 `id` (col 0), and col 0 onto col 3 (same value 7 so pk matches!).
+         (i64-raw (bytes-patch-u32 raw 28 r-o0))
+         (i64-k2 (bytes-patch-u32 k2 37 k-o0))
+         (pk-raw (bytes-patch-u32 raw 16 r-o3))
+         (pk-k2 (bytes-patch-u32 k2 25 k-o3))
+         ;; 4. Alias bool `published` (col 4) onto "\x04\x01" bytes inside `body` (r-o2 + 6).
+         (bool-raw (bytes-patch-u32 raw 32 (fx+ r-o2 6)))
+         (bool-k2 (bytes-patch-u32 k2 41 (fx+ k-o2 6)))
+         ;; 5. Trailing hidden byte inside [hdr, end), plus 1-byte gaps before str/i64/bool cols and 1-byte truncated last i64 col.
+         (tr-raw (bytes-patch-u32 (cat raw "Z") 12 (fx+ (bytes-u32-at raw 12) 1)))
+         (tr-k2 (bytes-patch-u32 (cat k2 "Z") 21 (fx+ (bytes-u32-at k2 21) 1)))
+         (gap-str-raw (inject-col-gap raw 0 1)) (gap-str-k2 (inject-col-gap k2 9 1))
+         (gap-i64-raw (inject-col-gap raw 0 3)) (gap-i64-k2 (inject-col-gap k2 9 3))
+         (gap-bool-raw (inject-col-gap raw 0 4)) (gap-bool-k2 (inject-col-gap k2 9 4))
+         (ti64-raw (bytes-patch-u32 (sub raw 0 (fx- (len raw) 1)) 12 (fx- (len raw) 1)))
+         (ti64-k2 (bytes-patch-u32 (sub k2 0 (fx- (len k2) 1)) 21 (fx- (len k2) 1)))
+         ;; 6. Out-of-position str col 1 header (o1 = end - 4, rejected by contiguity) & u32-max offset.
+         (tstr-raw (set-byte-at (bytes-patch-u32 raw 20 (fx- (len raw) 4)) (fx- (len raw) 4) 3))
+         (tstr-k2 (set-byte-at (bytes-patch-u32 k2 29 (fx- (len k2) 4)) (fx- (len k2) 4) 3))
+         (u32m-raw (bytes-patch-u32 raw 20 4294967295))
+         (u32m-k2 (bytes-patch-u32 k2 29 4294967295))
+         ;; 7. Truncated i64/str/bool payloads & invalid b7/bool/tag checks.
+         (bad-b7-raw (set-byte-at raw (fx+ r-o0 8) 16))
+         (bad-b7-k2 (set-byte-at k2 (fx+ k-o0 8) 16))
+         (bad-bv-raw (set-byte-at raw (fx+ r-o4 1) 2))
+         (bad-bv-k2 (set-byte-at k2 (fx+ k-o4 1) 2))
+         (bad-slen-raw (bytes-patch-u32 raw (fx+ r-o1 1) 999))
+         (bad-slen-k2 (bytes-patch-u32 k2 (fx+ k-o1 1) 999))
+         ;; 8. Valid extreme 61-bit fixnum PK bounds (DB-I61-MIN and DB-I61-MAX) with an empty string column.
+         (pmin (make-post (dbt/DB-I61-MIN) "min" "" (dbt/DB-I61-MAX) nil "sec" 0 1))
+         (raw-min (strbuf-to-str (mrp/rowpack-push-row! (strbuf-new 160) (post->dbrow pmin))))
+         (k2-min (pack-k2-reply (list (post->dbrow pmin))))
+         ;; 9. Extreme 61-bit offsets in json-at! and rows-json! (previously wrapped fx+ to negative -> OOB raise!).
+         (pmax (dbt/DB-I61-MAX))
+         (short-hdr-k2 (bytes-patch-u32 (sub k2 0 56) 21 56)) ;; len=56, end=56, 56-9=47 < hdr-sz (48)
+         (valid-json (packed->post-chunks-json (res/Ok (list k2))))
+         (valid-j1 (strbuf-to-str (packed->post-json! (strbuf-new 160) raw 0))))
+    (and
+      (chk "rp-valid-post-roundtrip-no-secret"
+        (and (match (packed->post raw 0) ((res/Ok p) (and (fx= (post-id p) 7) (equal (post-title p) "public-title"))) (_ nil))
+             (match valid-json
+               ((res/Ok js) (and (fx< (string-find js "TOP-SECRET-NOTE" 0) 0) (equal js (cat "[" valid-j1 "]"))))
+               (_ nil))))
+      (chk "rp-valid-i61-min-max-roundtrip"
+        (and (match (packed->post raw-min 0)
+               ((res/Ok p) (and (fx= (post-id p) (dbt/DB-I61-MIN)) (fx= (post-user-id p) (dbt/DB-I61-MAX))))
+               (_ nil))
+             (res/ok-p (packed->post-chunks-json (res/Ok (list k2-min))))))
+      (chk "rp-secret-col-alias-rejected" (post-packed-all-reject-p sec-raw sec-k2))
+      (chk "rp-str-overlap-bomb-rejected" (post-packed-all-reject-p dup-raw dup-k2))
+      (chk "rp-i64-alias-rejected" (and (post-packed-all-reject-p i64-raw i64-k2) (post-packed-all-reject-p pk-raw pk-k2)))
+      (chk "rp-bool-alias-rejected" (post-packed-all-reject-p bool-raw bool-k2))
+      (chk "rp-inner-trailing-byte-rejected" (post-packed-all-reject-p tr-raw tr-k2))
+      (chk "rp-inner-col-gaps-rejected"
+        (and (post-packed-all-reject-p gap-str-raw gap-str-k2)
+             (post-packed-all-reject-p gap-i64-raw gap-i64-k2)
+             (post-packed-all-reject-p gap-bool-raw gap-bool-k2)
+             (post-packed-all-reject-p ti64-raw ti64-k2)))
+      (chk "rp-str-hdr-trunc-and-u32max-rejected"
+        (and (post-packed-all-reject-p tstr-raw tstr-k2) (post-packed-all-reject-p u32m-raw u32m-k2)))
+      (chk "rp-bad-b7-bool-strlen-rejected"
+        (and (post-packed-all-reject-p bad-b7-raw bad-b7-k2)
+             (post-packed-all-reject-p bad-bv-raw bad-bv-k2)
+             (post-packed-all-reject-p bad-slen-raw bad-slen-k2)))
+      (chk "rp-json-at-extreme-offset-no-wrap"
+        (and (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw pmax (len raw))) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw pmax -100)) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw -1 (len raw))) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw -9 (len raw))) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw 0 (fx+ (len raw) 1))) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") (sub raw 0 (fx- (len raw) 1)) 0 (len raw))) "K")
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw 0 47)) "K")))
+      (chk "rp-rows-json-extreme-offset-and-short-hdr-no-wrap"
+        (and (repo-internal-p (packed->post-rows-json! (strbuf-new 16) raw pmax 1 t nil))
+             (repo-internal-p (packed->post-rows-json! (strbuf-new 16) raw (fx- pmax 15) 1 t nil))
+             (repo-internal-p (packed->post-rows-json! (strbuf-new 16) raw -1 1 t nil))
+             (repo-internal-p (packed->post-rows-json! (strbuf-new 16) raw -13 1 t nil))
+             (repo-decode-p (packed->post-chunks-json (res/Ok (list short-hdr-k2)))))))))
+
+;; Verify mvc.repo_fast single-buffer and chunked packed decoders reject trailing bytes and extreme-offset wraps.
+(def- test-repo-fast-rowpack-trailing () -> bool
+  (let* ((row (post->dbrow (make-post 11 "ok" "body" 2 t "hidden" 50 1)))
+         (k0 (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 8) 1) 0)))
+         (k1 (pack-opt-reply row))
+         (k2 (pack-k2-reply (list row)))
+         (k2-empty (pack-k2-reply nil))
+         (k4 (pack-k4-reply 99 (list row)))
+         (k4-empty (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 16) 1) 4) 0)))
+         (k4-trunc-grp (strbuf-to-str (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 32) 1) 4) 1) 99) "abc")))
+         (bad-k1 (set-byte-at k1 13 6)))
+    (and
+      (chk "rf-opt-k0-exact-notfound-and-trailing-rejected"
+        (and (repo-notfound-p (rf/dec-packed-opt-pub (res/Ok k0) packed->post "Post"))
+             (repo-internal-p (rf/dec-packed-opt-pub (res/Ok (cat k0 "X")) packed->post "Post"))))
+      (chk "rf-opt-k1-valid-decode-err-and-trailing-rejected"
+        (and (match (rf/dec-packed-opt-pub (res/Ok k1) packed->post "Post")
+               ((res/Ok p) (fx= (post-id p) 11)) (_ nil))
+             (repo-decode-p (rf/dec-packed-opt-pub (res/Ok bad-k1) packed->post "Post"))
+             (repo-internal-p (rf/dec-packed-opt-pub (res/Ok (cat k1 "X")) packed->post "Post"))))
+      (chk "rf-list-valid-and-trailing-rejected"
+        (and (match (rf/dec-packed-list-pub (res/Ok k2) packed->post) ((res/Ok ps) (fx= (len ps) 1)) (_ nil))
+             (match (rf/dec-packed-list-pub (res/Ok k2-empty) packed->post) ((res/Ok ps) (null ps)) (_ nil))
+             (repo-internal-p (rf/dec-packed-list-pub (res/Ok (cat k2 "X")) packed->post))
+             (repo-internal-p (rf/dec-packed-list-pub (res/Ok (cat k2-empty "X")) packed->post))))
+      (chk "rf-map-valid-and-trailing-rejected"
+        (and (match (rf/dec-packed-map-pub (res/Ok k2) packed->post) ((res/Ok m) (has m 11)) (_ nil))
+             (match (rf/dec-packed-map-pub (res/Ok k2-empty) packed->post) ((res/Ok m) (fx= (len m) 0)) (_ nil))
+             (repo-internal-p (rf/dec-packed-map-pub (res/Ok (cat k2 "X")) packed->post))
+             (repo-internal-p (rf/dec-packed-map-pub (res/Ok (cat k2-empty "X")) packed->post))))
+      (chk "rf-groups-valid-trunc-and-trailing-rejected"
+        (and (match (rf/dec-packed-groups-pub (res/Ok k4) packed->post) ((res/Ok m) (fx= (len (get-or m 99 nil)) 1)) (_ nil))
+             (match (rf/dec-packed-groups-pub (res/Ok k4-empty) packed->post) ((res/Ok m) (fx= (len m) 0)) (_ nil))
+             (repo-internal-p (rf/dec-packed-groups-pub (res/Ok (cat k4 "X")) packed->post))
+             (repo-internal-p (rf/dec-packed-groups-pub (res/Ok (cat k4-empty "X")) packed->post))
+             (repo-internal-p (rf/dec-packed-groups-pub (res/Ok k4-trunc-grp) packed->post))))
+      (chk "rf-groups-chunks-valid-trunc-and-trailing-rejected"
+        (and (match (rf/dec-packed-groups-chunks-pub (res/Ok (list k4)) packed->post)
+               ((res/Ok m) (fx= (len (get-or m 99 nil)) 1)) (_ nil))
+             (repo-internal-p (rf/dec-packed-groups-chunks-pub (res/Ok (list (cat k4 "X"))) packed->post))
+             (repo-internal-p (rf/dec-packed-groups-chunks-pub (res/Ok (list k4-trunc-grp)) packed->post)))))))
+
+;; Truncate packed row at p in s to byte offset cut and patch its header end field to cut.
+(def- trunc-row ((s str) (p i64) (cut i64)) -> str
+  (bytes-patch-u32 (sub s 0 cut) (fx+ p 12) cut))
+
+;; Pin column tag checks (i64/str/bool), exact str/bool truncation boundaries (including lsym >= 0 and -1 sentinel),
+;; json-at! short-buffer header guard (len = end = 47), and rows-json! 15-byte tail guard on a claimed extra row.
+(def- test-schema-rowpack-bounds-tags () -> bool
+  (let* ((p0 (make-post 7 "public-title" "body" 7 t "TOP-SECRET-NOTE" 100 1))
+         (row (post->dbrow p0))
+         (raw (strbuf-to-str (mrp/rowpack-push-row! (strbuf-new 160) row)))
+         (k2 (pack-k2-reply (list row)))
+         (r-o1 (bytes-u32-at raw 20)) (r-o3 (bytes-u32-at raw 28)) (r-o4 (bytes-u32-at raw 32))
+         (k-o1 (bytes-u32-at k2 29)) (k-o3 (bytes-u32-at k2 37)) (k-o4 (bytes-u32-at k2 41))
+         ;; Wrong type tags on i64 (user-id -> tag 2), str (title -> tag 5), bool (published -> tag 7), and b7=239.
+         (tag-i64-raw (set-byte-at raw r-o3 2)) (tag-i64-k2 (set-byte-at k2 k-o3 2))
+         (tag-str-raw (set-byte-at raw r-o1 5)) (tag-str-k2 (set-byte-at k2 k-o1 5))
+         (tag-bool-raw (set-byte-at raw r-o4 7)) (tag-bool-k2 (set-byte-at k2 k-o4 7))
+         (bad-b7n-raw (set-byte-at raw (fx+ r-o3 8) 239)) (bad-b7n-k2 (set-byte-at k2 (fx+ k-o3 8) 239))
+         ;; Rows truncated exactly at and inside str col 1 (title) and bool col 4 (published).
+         (cut-str0-raw (trunc-row raw 0 r-o1)) (cut-str0-k2 (trunc-row k2 9 k-o1))
+         (cut-str4-raw (trunc-row raw 0 (fx+ r-o1 4))) (cut-str4-k2 (trunc-row k2 9 (fx+ k-o1 4)))
+         (cut-bool0-raw (trunc-row raw 0 r-o4)) (cut-bool0-k2 (trunc-row k2 9 k-o4))
+         (cut-bool1-raw (trunc-row raw 0 (fx+ r-o4 1))) (cut-bool1-k2 (trunc-row k2 9 (fx+ k-o4 1)))
+         ;; Buffer cut inside offset table (len = end = 47 < hdr-sz 48) and chunk claiming row 2 with 15 junk bytes.
+         (raw-47 (sub raw 0 47))
+         (k2-tail15 (cat (bytes-patch-u32 k2 5 2) "123456789012345")))
+    (and
+      (chk "rp-wrong-i64-tag-and-b7n-rejected"
+        (and (post-packed-all-reject-p tag-i64-raw tag-i64-k2) (post-packed-all-reject-p bad-b7n-raw bad-b7n-k2)))
+      (chk "rp-wrong-str-tag-rejected" (post-packed-all-reject-p tag-str-raw tag-str-k2))
+      (chk "rp-wrong-bool-tag-rejected" (post-packed-all-reject-p tag-bool-raw tag-bool-k2))
+      (chk "rp-cut-at-str-col-rejected" (post-packed-all-reject-p cut-str0-raw cut-str0-k2))
+      (chk "rp-cut-in-str-hdr-rejected" (post-packed-all-reject-p cut-str4-raw cut-str4-k2))
+      (chk "rp-cut-at-bool-col-rejected" (post-packed-all-reject-p cut-bool0-raw cut-bool0-k2))
+      (chk "rp-cut-in-bool-col-rejected" (post-packed-all-reject-p cut-bool1-raw cut-bool1-k2))
+      (chk "rp-json-at-47b-buf-rejected"
+        (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw-47 0 47)) "K"))
+      (chk "rp-rows-json-extra-row-15b-tail-rejected"
+        (repo-internal-p (packed->post-chunks-json (res/Ok (list k2-tail15))))))))
+
+;; Add delta d to column offsets [i..ncols) of packed row at p in s.
+(def- add-col-offs ((s str) (p i64) (i i64) (ncols i64) (d i64)) -> str
+  (if (fx>= i ncols) s
+    (let ((slot (fx+ p (fx+ 16 (fx* 4 i)))))
+      (add-col-offs (bytes-patch-u32 s slot (fx+ (bytes-u32-at s slot) d)) p (fx+ i 1) ncols d))))
+
+;; Re-wrap a raw packed row (starting at offset 0) as a single-row kind-2 chunk (row at offset 9).
+(def- raw-row->k2 ((raw str)) -> str
+  (let* ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 9) 1) 2) 1)))
+         (s1 (cat hdr raw))
+         (ncols (bytes-u32-at s1 17))
+         (s2 (bytes-patch-u32 s1 21 (fx+ (bytes-u32-at s1 21) 9))))
+    (add-col-offs s2 9 0 ncols 9)))
+
+;; Drop bytes [a, b) from raw packed row s (p=0), re-point column ci to target, and shift offsets [ci+1..ncols) and end by -(b-a).
+(def- alias-back-col ((raw str) (ci i64) (target i64) (a i64) (b i64)) -> str
+  (let* ((d (fx- a b))
+         (ncols (bytes-u32-at raw 8))
+         (s1 (cat (sub raw 0 a) (sub raw b (len raw))))
+         (s2 (bytes-patch-u32 s1 12 (fx+ (bytes-u32-at s1 12) d)))
+         (s3 (bytes-patch-u32 s2 (fx+ 16 (fx* 4 ci)) target)))
+    (add-col-offs s3 0 (fx+ ci 1) ncols d)))
+
+;; True iff all 4 packed Post entrypoints reject raw and its re-wrapped kind-2 chunk.
+(def- post-raw-all-reject-p ((raw str)) -> bool
+  (post-packed-all-reject-p raw (raw-row->k2 raw)))
+
+;; Pin contiguity direction (o == exp vs o <= exp across i64/str-fast/str-strict/bool), lower wrong tags (0/2/3),
+;; empty-last-group kind-4 replies (12-byte group header boundary), rows-json! offset-0 and 16-byte-tail boundaries,
+;; and p = -1 wrap-free rejection on shifted raw rows.
+(def- test-schema-rowpack-direction-and-boundaries () -> bool
+  (let* ((p0 (make-post 7 "public-title" "body" 7 t "TOP-SECRET-NOTE" 100 1))
+         (row (post->dbrow p0))
+         (raw (strbuf-to-str (mrp/rowpack-push-row! (strbuf-new 160) row)))
+         (k2 (pack-k2-reply (list row)))
+         (r-o1 (bytes-u32-at raw 20)) (r-o2 (bytes-u32-at raw 24)) (r-o3 (bytes-u32-at raw 28))
+         (r-o4 (bytes-u32-at raw 32)) (r-o6 (bytes-u32-at raw 40)) (r-o7 (bytes-u32-at raw 44))
+         ;; 1. Backward i64 overlap: re-point col 7 (row-ver) at col 6 (created-at), drop last 9 bytes.
+         (back-i64 (alias-back-col raw 7 r-o6 r-o7 (len raw)))
+         ;; 2. Backward str overlap (JSON amplification class): re-point col 2 (body) at col 1 (title), drop body bytes.
+         (back-str (alias-back-col raw 2 r-o1 r-o2 r-o3))
+         ;; 3. Backward bool overlap: user-id = 0x0104000000000007 puts "\x04\x01" at user-id+7..8; re-point published there.
+         (pbool (make-post 7 "public-title" "body" 73183493944770567 nil "TOP-SECRET-NOTE" 100 1))
+         (braw (strbuf-to-str (mrp/rowpack-push-row! (strbuf-new 160) (post->dbrow pbool))))
+         (b-o3 (bytes-u32-at braw 28)) (b-o4 (bytes-u32-at braw 32)) (b-o5 (bytes-u32-at braw 36))
+         (back-bool (alias-back-col braw 4 (fx+ b-o3 7) b-o4 b-o5))
+         ;; 4. Lower wrong tags (0 for i64, 2 for str, 3 for bool) killing tag == -> <= mutants on all 4 arms.
+         (lo-tag-i64 (set-byte-at raw r-o3 0))
+         (lo-tag-str (set-byte-at raw r-o1 2))
+         (lo-tag-bool (set-byte-at raw r-o4 3))
+         ;; 5. Encoder-built kind-4 reply with group 99 (1 row) followed by empty last group 100 (p == len - 12).
+         (k4-empty-last
+           (strbuf-to-str
+             (rf/pack-groups-pub! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 4) 2)
+               (put (put (map) 99 (list row)) 100 nil) (list 99 100))))
+         ;; 6. rows-json! offset-0 direct call, exact 16-byte extra-row tail with in-range end (RepoErrDecode vs Internal),
+         ;;    and 1-byte-left-shifted row at p = -1 pinning (fx< mvc_p 0) vs (fx< mvc_p -1).
+         (valid-j1 (strbuf-to-str (packed->post-json! (strbuf-new 160) raw 0)))
+         (tail16-end (fx+ (len k2) 16))
+         (tail16 (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 16) 0) 0) tail16-end)))
+         (k2-tail16 (cat (bytes-patch-u32 k2 5 2) tail16))
+         (raw-m1 (add-col-offs (bytes-patch-u32 (sub raw 1 (len raw)) 11 (fx- (len raw) 1)) -1 0 8 -1)))
+    (and
+      (chk "rp-back-overlap-i64-rejected" (post-raw-all-reject-p back-i64))
+      (chk "rp-back-overlap-str-rejected" (post-raw-all-reject-p back-str))
+      (chk "rp-back-overlap-bool-rejected" (post-raw-all-reject-p back-bool))
+      (chk "rp-low-wrong-tags-rejected"
+        (and (post-raw-all-reject-p lo-tag-i64)
+             (post-raw-all-reject-p lo-tag-str)
+             (post-raw-all-reject-p lo-tag-bool)))
+      (chk "rf-groups-empty-last-group-ok"
+        (and (match (rf/dec-packed-groups-pub (res/Ok k4-empty-last) packed->post)
+               ((res/Ok m) (and (fx= (len (get-or m 99 nil)) 1) (has m 100) (null (get-or m 100 nil))))
+               (_ nil))
+             (match (rf/dec-packed-groups-chunks-pub (res/Ok (list k4-empty-last)) packed->post)
+               ((res/Ok m) (and (fx= (len (get-or m 99 nil)) 1) (has m 100) (null (get-or m 100 nil))))
+               (_ nil))))
+      (chk "rp-rows-json-off0-tail16-and-neg1-pinned"
+        (and (match (packed->post-rows-json! (strbuf-push-byte! (strbuf-new 160) 91) raw 0 1 t nil)
+               ((res/Ok js) (equal js (cat "[" valid-j1 "]")))
+               (_ nil))
+             (repo-decode-p (packed->post-chunks-json (res/Ok (list k2-tail16))))
+             (equal (strbuf-to-str (packed->post-json-at! (strbuf-push-str! (strbuf-new 16) "K") raw-m1 -1 (len raw-m1))) "K")
+             (repo-internal-p (packed->post-rows-json! (strbuf-new 16) raw-m1 -1 1 t nil)))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -861,6 +1183,8 @@
   (if (and (test-swar) (test-exact-cap) (test-sticky) (test-sticky-blocks) (test-embed-pending) (test-embed-depth)
            (test-embed-nesting) (test-doc-root) (test-live-root) (test-json-ids) (test-fragment) (test-bootstrap)
            (test-attrs-leaf) (test-legacy-parity) (test-core) (test-changeset) (test-schema-meta)
-           (test-schema-changesets) (test-schema-dbrow) (test-schema-item) (test-schema-rules) (test-types))
+           (test-schema-changesets) (test-schema-dbrow) (test-schema-item) (test-schema-rules) (test-types)
+           (test-schema-rowpack-security) (test-schema-rowpack-bounds-tags)
+           (test-schema-rowpack-direction-and-boundaries) (test-repo-fast-rowpack-trailing))
     42
     0))
