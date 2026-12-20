@@ -51,13 +51,12 @@
                       (dictionary-tail s start tree of ml ll)))))))))))
 
   ;; Zero length disables dictionary decoding; a nonempty unformatted dictionary needs eight bytes.
-  ;; `eager-pad` pre-pads raw dictionaries <= 16 MiB into `content-u8` once (for `prepare-dict` reuse);
-  ;; one-shot `decompress-dict` keeps raw dictionaries zero-copy in `content` with no padding.
+  ;; Pads raw dictionaries <= 8 MiB (or <= 16 MiB when `eager-pad` is set) into `content-u8` for fast SIMD leaf execution.
   (def- dict-of ((s str) (eager-pad bool)) -> (res/Result Dictionary str)
     (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
           ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
           ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
-          (eager-pad
+          ((or eager-pad (fx<= (len s) 8388608))
            (let* ((du8 (seq/pad-dict-range s 0 (len s)))
                   (content (if (fx> (u8-vec-len du8) 0) "" s)))
              (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
@@ -390,18 +389,19 @@
       (t (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
            (frames-start s end start cap win (b/limit-message cap) dict 4194304)))))
 
-  ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + output buffer parity) with 256B wildcopy slack.
+  ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + in-place literal workspace) with 640B slack.
   (def make-dctx ((cap-hint i64)) -> !u8-vec
     (let ((c (if (fx< cap-hint 64) 64 (b/min-size cap-hint 67108864))))
-      (u8-vec-make (fx+ c 256) 0)))
+      (u8-vec-make (fx+ (fx+ c (b/min-size c 131072)) 640) 0)))
 
   ;; Stamps `(no, err-code, cap-flag)` into `dst`'s trailer (`[u-12..u)`), growing tiny buffers to >= 128B first.
   (def- dctx-stamp ((dst !u8-vec) (no i64) (err i64) (cap-flag i64)) -> !u8-vec
     (let* (((d0 !u8-vec) (if (fx< (u8-vec-len dst) 128) (u8-vec-make 128 0) dst))
-           (u (u8-vec-len d0))
-           ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx- u 12) no))
-           ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 8) err)))
-      (u8-vec-set-u32 d2 (fx- u 4) cap-flag)))
+           (u (u8-vec-len d0)))
+      (if (fx< u 16) d0
+        (let* (((d1 !u8-vec) (u8-vec-set-u32 d0 (fx- u 12) no))
+               ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 8) err)))
+          (u8-vec-set-u32 d2 (fx- u 4) cap-flag)))))
 
   ;; Returns decoded byte count `[0..67108864]` in `dst` after `decompress-*-into-u8!`, or `-1` on error.
   (def dctx-decoded-len ((dst &u8-vec)) -> i64
@@ -434,65 +434,61 @@
             ((37) "zstd: unexpected resource refusal")
             (else (seq/direct-u8-err-msg ec hmsg)))))))
 
-  ;; Maps any RFC 8878 diagnostic string from `frames-start` to its lossless `dctx-err` code (`1..38`).
-  (def- dctx-err-code ((e str) (lim-msg str)) -> i64
+  ;; Tail-recursive multi-frame DCtx decoder writing every frame directly into `dst[o0..no)` with zero intermediate strings.
+  (def- dctx-frames-loop! ((dst !u8-vec) (o0 i64) (s str) (p0 i64) (send i64)
+                           (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy (? seq/Entropy))
+                           (cap-rem i64) (orig-cap i64) (cf i64) (win-cap i64)) -> !u8-vec
     (cond
-      ((equal e lim-msg) 4)
-      ((equal e "zstd: truncated sequence bits") 1)
-      ((equal e "zstd: invalid end of sequence bitstream") 2)
-      ((equal e "zstd: sequence overruns literals") 3)
-      ((equal e "zstd: offset exceeds window or available history") 5)
-      ((equal e "zstd: block exceeds maximum size") 6)
-      ((equal e "zstd: truncated block header") 7)
-      ((equal e "zstd: reserved block type") 8)
-      ((equal e "zstd: invalid block size") 9)
-      ((equal e "zstd: invalid Huffman literals") 10)
-      ((equal e "zstd: truncated sequence count") 11)
-      ((equal e "zstd: invalid empty sequence section") 12)
-      ((equal e "zstd: frame sequence budget exceeded") 13)
-      ((equal e "zstd: missing sequence mode byte") 14)
-      ((equal e "zstd: reserved sequence mode bits") 15)
-      ((equal e "zstd: invalid literal-length FSE table") 16)
-      ((equal e "zstd: invalid offset FSE table") 17)
-      ((equal e "zstd: invalid match-length FSE table") 18)
-      ((equal e "zstd: truncated initial sequence states") 19)
-      ((equal e "zstd: missing literals header") 20)
-      ((equal e "zstd: invalid Huffman tree") 21)
-      ((equal e "zstd: truncated skippable frame") 24)
-      ((equal e "zstd: truncated frame magic") 25)
-      ((equal e "zstd: invalid frame magic") 26)
-      ((equal e "zstd: missing frame descriptor") 27)
-      ((equal e "zstd: reserved frame descriptor bit") 28)
-      ((equal e "zstd: truncated frame header") 29)
-      ((equal e "zstd: window exceeds limit") 30)
-      ((equal e "zstd: missing or mismatched dictionary ID") 31)
-      ((equal e "zstd: content size mismatch") 32)
-      ((equal e "zstd: truncated content checksum") 33)
-      ((equal e "zstd: content checksum mismatch") 34)
-      ((equal e "zstd: truncated literals header") 35)
-      ((equal e "zstd: truncated literals") 36)
-      ((equal e "zstd: unexpected resource refusal") 37)
-      (t 38)))
-
-  ;; Appends decoded suffix frames `s[after..send)` onto `dst[0..no)` without re-decoding or re-hashing Frame 1.
-  (def- dctx-append-multi ((dst !u8-vec) (no i64) (res (res/Result str str)) (lim-msg str) (cap-flag i64)) -> !u8-vec
-    (match res
-      ((res/Err e) (dctx-stamp dst 0 (dctx-err-code e lim-msg) cap-flag))
-      ((res/Ok tail)
-       (let* ((m (len tail))
-              (tot (fx+ no m)))
-         (if (fx= m 0)
-           (dctx-stamp dst no 0 cap-flag)
-           (let* (((d0 !u8-vec)
-                   (if (fx<= (fx+ tot 256) (u8-vec-len dst))
-                     dst
-                     (u8-vec-copy (u8-vec-make (fx+ tot 256) 0) 0 dst 0 no)))
-                  ((d1 !u8-vec) (u8-vec-copy-str d0 no tail)))
-             (dctx-stamp d1 tot 0 cap-flag)))))))
+      ((fx> (fx+ p0 4) send) (dctx-stamp dst 0 25 cf))
+      ((not (fx= (bytes-u32-at s p0) 4247762216)) (dctx-stamp dst 0 26 cf))
+      (t (let ((p (fx+ p0 4)))
+           (if (fx>= p send) (dctx-stamp dst 0 27 cf)
+             (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
+                    (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
+                    (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+                    (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+               (cond
+                 ((fx> (fxand flags 8) 0) (dctx-stamp dst 0 28 cf))
+                 ((fx> end send) (dctx-stamp dst 0 29 cf))
+                 (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                    ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                           (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
+                           (st (validate-frame-params nil one n win cap-rem win-cap id dict-id)))
+                      (cond
+                        ((fx= st 2) (dctx-stamp dst 0 4 cf))
+                        ((fx= st 4) (dctx-stamp dst 0 30 cf))
+                        ((fx= st 5) (dctx-stamp dst 0 31 cf))
+                        (t (let* ((hcap (if (fx< n 0) cap-rem n))
+                                  (fcs-msg? (and (fx>= n 0) (fx< n cap-rem)))
+                                  (cf1 (if fcs-msg? 2 cf))
+                                  (hmsg (if fcs-msg? "zstd: content size mismatch" (b/limit-message orig-cap)))
+                                  (hint (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
+                                  ((o1 !u8-vec) (seq/expand-frame-into-u8-at! dst o0 s send content cstart content-u8
+                                                                              win (block-max-for-frame one win) hcap hmsg
+                                                                              end entropy hint 4194304))
+                                  (u (u8-vec-len o1))
+                                  (next (u8-vec-u56-at o1 (fx- u 20)))
+                                  (no (u8-vec-u32-at o1 (fx- u 12)))
+                                  (ec (u8-vec-u32-at o1 (fx- u 8))))
+                             (if (not (fx= ec 0))
+                               (dctx-stamp o1 0 ec cf1)
+                               (let ((chk? (fx> (fxand flags 4) 0))
+                                     (flen (fx- no o0)))
+                                 (cond
+                                   ((and (fx>= n 0) (not (fx= flen n))) (dctx-stamp o1 0 32 cf))
+                                   ((and chk? (fx> (fx+ next 4) send)) (dctx-stamp o1 0 33 cf))
+                                   ((and chk? (not (fx= (bytes-xxh64-low o1 o0 no 0) (bytes-u32-at s next))))
+                                    (dctx-stamp o1 0 34 cf))
+                                   (t (let ((after (skip-leading-skippables s (if chk? (fx+ next 4) next) send)))
+                                        (cond
+                                          ((fx< after 0) (dctx-stamp o1 0 24 cf))
+                                          ((fx= after send) (dctx-stamp o1 no 0 cf))
+                                          (t (dctx-frames-loop! o1 no s after send dict-id content cstart content-u8 entropy
+                                                                (fx- orig-cap no) orig-cap cf win-cap))))))))))))))))))))
 
   ;; Zero-alloc reusable-buffer range decoder (`ZSTD_decompressDCtx` / `ZSTD_decompress_usingDDict` parity).
   (def- dctx-decode-in! ((dst !u8-vec) (s str) (start i64) (send i64)
-                         (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy seq/Entropy)
+                         (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy (? seq/Entropy))
                          (output-limit i64) (window-limit i64)) -> !u8-vec
     (let* ((cap (b/clamp-output output-limit))
            (cf (if (fx= cap 67108864) 1 0))
@@ -504,54 +500,7 @@
              (cond
                ((fx< p0 0) (dctx-stamp dst 0 24 cf))
                ((fx= p0 send) (dctx-stamp dst 0 0 cf))
-               ((fx> (fx+ p0 4) send) (dctx-stamp dst 0 25 cf))
-               ((not (fx= (bytes-u32-at s p0) 4247762216)) (dctx-stamp dst 0 26 cf))
-               (t (let ((p (fx+ p0 4)))
-                    (if (fx>= p send) (dctx-stamp dst 0 27 cf)
-                      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
-                             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
-                             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
-                             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-                        (cond
-                          ((fx> (fxand flags 8) 0) (dctx-stamp dst 0 28 cf))
-                          ((fx> end send) (dctx-stamp dst 0 29 cf))
-                          (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                             ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                                    (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
-                                    (st (validate-frame-params nil one n win cap win-cap id dict-id)))
-                               (cond
-                                 ((fx= st 2) (dctx-stamp dst 0 4 cf))
-                                 ((fx= st 4) (dctx-stamp dst 0 30 cf))
-                                 ((fx= st 5) (dctx-stamp dst 0 31 cf))
-                                 (t (let* ((hcap (if (fx< n 0) cap n))
-                                           (fcs-msg? (and (fx>= n 0) (fx< n cap)))
-                                           (cf1 (if fcs-msg? 2 cf))
-                                           (hmsg (if fcs-msg? "zstd: content size mismatch" (b/limit-message cap)))
-                                           (hint (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
-                                           ((o1 !u8-vec) (seq/expand-frame-into-u8! dst s send content cstart content-u8
-                                                                                    win (block-max-for-frame one win) hcap hmsg
-                                                                                    end entropy hint 4194304))
-                                           (u (u8-vec-len o1))
-                                           (next (u8-vec-u56-at o1 (fx- u 20)))
-                                           (no (u8-vec-u32-at o1 (fx- u 12)))
-                                           (ec (u8-vec-u32-at o1 (fx- u 8))))
-                                      (if (not (fx= ec 0))
-                                        (dctx-stamp o1 0 ec cf1)
-                                        (let ((chk? (fx> (fxand flags 4) 0)))
-                                          (cond
-                                            ((and (fx>= n 0) (not (fx= no n))) (dctx-stamp o1 0 32 cf))
-                                            ((and chk? (fx> (fx+ next 4) send)) (dctx-stamp o1 0 33 cf))
-                                            ((and chk? (not (fx= (xx/xxh64-low-u8 o1 no) (bytes-u32-at s next))))
-                                             (dctx-stamp o1 0 34 cf))
-                                            (t (let ((after (skip-leading-skippables s (if chk? (fx+ next 4) next) send)))
-                                                 (cond
-                                                   ((fx< after 0) (dctx-stamp o1 0 24 cf))
-                                                   ((fx= after send) (dctx-stamp o1 no 0 cf))
-                                                   (t (let ((lim-msg (b/limit-message cap)))
-                                                        (dctx-append-multi o1 no
-                                                          (frames-start s send after (fx- cap no) win-cap lim-msg
-                                                            (make-dictionary dict-id content cstart content-u8 entropy) 4194304)
-                                                          lim-msg cf)))))))))))))))))))))))))
+               (t (dctx-frames-loop! dst 0 s p0 send dict-id content cstart content-u8 entropy cap cap cf win-cap))))))))
 
   ;; Decompresses `s[start..end)` with a prepared `Dictionary` directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-prepared-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
@@ -564,7 +513,7 @@
   ;; Decompresses `s[start..end)` without a dictionary directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
                                   (output-limit i64) (window-limit i64)) -> !u8-vec
-    (dctx-decode-in! dst s start end 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) output-limit window-limit))
+    (dctx-decode-in! dst s start end 0 "" 0 (u8-vec-make 0 0) nil output-limit window-limit))
 
   ;; Decompresses `s` directly into reusable `dst !u8-vec` under the default 64 MiB output / 8 MiB window caps.
   (def decompress-into-u8! ((dst !u8-vec) (s str)) -> !u8-vec

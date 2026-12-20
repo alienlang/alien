@@ -1,5 +1,6 @@
 ;;; Decode throughput and pre-allocation rejection gates. Timing is best of five runs.
 (import zstd :as z)
+(import zstd_huff :as zh)
 (import lz4 :as l)
 (import compress_bytes :as b)
 (import result :as r)
@@ -49,14 +50,42 @@
         (cat "FAIL " codec ": timing budget exceeded" timings)
         (cat "COMPRESSION_SCALE_OK " codec timings)))))
 
+;; Appends 8 single-byte raw literals starting at base to verify geometric ensure-lit-buf growth above 64 MiB.
+(def- append-above-64m ((i i64) (base i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i 8) buf
+    (append-above-64m (fx+ i 1) base (zh/decode-literals-into-at "Z" 0 0 0 1 1 (zh/no-huff) (fx+ base i) buf))))
+
+;; Exercises the 27-bit u8-x2-one boundary (`lbase = 134217720`), >64 MiB geometric ensure-lit-buf growth,
+;; base=67108864 acceptance, and exact 256 MiB raw dictionary handling.
+(def- zstd-large-edges () -> bool
+  (let* ((s (cat (hex "8aba9876543210") (cat (b/repeat-byte 0 22) (hex "01"))))
+         (tree0 (bind (tr _p) (zh/read-huff s 0 7) (zh/warm-huff tr)))
+         ((o1 !u8-vec) (zh/decode-literals-into-at s 2 0 7 (len s) 16 tree0 134217720 (u8-vec-make 16 99)))
+         (ok-huff (and (fx>= (u8-vec-len o1) 134217864)
+                       (fx= (u8-vec-ref o1 2) 99)
+                       (fx= (u8-vec-ref o1 134217720) 10)
+                       (fx= (u8-vec-ref o1 134217735) 10)))
+         ((o-big !u8-vec) (append-above-64m 0 67240832 (u8-vec-make 67240960 0)))
+         (ok-grow64m (and (fx= (u8-vec-len o-big) 134481920)
+                          (fx= (u8-vec-ref o-big 67240832) 90)
+                          (fx= (u8-vec-ref o-big 67240839) 90)))
+         ((sb !strbuf) (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 268435456) 65) 1 268435452))
+         (d256m (strbuf-to-str (strbuf-push-str! sb "DEF")))
+         ;; Single-seq frame with l=0, RLE OF=2 (v = 4 + 2 = 6 -> dist = 3), RLE ML=0 (m = 3):
+         (fr256 (hex "28b52ffd00383d000000015400020006"))
+         (ok-d256 (and (fx= (len d256m) 268435456)
+                       (match (z/decompress-dict fr256 d256m 1024 131072) ((r/Ok v) (equal v "DEF")) (_ nil)))))
+    (and ok-huff ok-grow64m ok-d256)))
+
 ;; A tiny multi-block stream must stop at a custom cap before any RLE regeneration.
 (def zstd-scale () -> str !io
-  (let* ((wire (zstd-run)) (msg "compression: output exceeds limit")
-         (scale (best-scale z/decompress wire (b/repeat-byte 90 2097152) 5 5000000000))
-         (bomb (best-bomb (lambda ((s str)) -> (r/Result str str) (z/decompress-limits s 1024 8388608)) wire msg 5 5000000000))
-         (declared (best-bomb z/decompress (hex "28b52ffde00100000400000000")
-                              (b/limit-message 67108864) 5 5000000000)))
-    (report "zstd" scale bomb declared)))
+  (if (not (zstd-large-edges)) "FAIL zstd: large cursor or 256 MiB dictionary edge"
+    (let* ((wire (zstd-run)) (msg "compression: output exceeds limit")
+           (scale (best-scale z/decompress wire (b/repeat-byte 90 2097152) 5 5000000000))
+           (bomb (best-bomb (lambda ((s str)) -> (r/Result str str) (z/decompress-limits s 1024 8388608)) wire msg 5 5000000000))
+           (declared (best-bomb z/decompress (hex "28b52ffde00100000400000000")
+                                (b/limit-message 67108864) 5 5000000000)))
+      (report "zstd" scale bomb declared))))
 
 ;; Exercises the packed cursor above 2^27 without shipping a large fixture. The second frame
 ;; uses both literal and match extensions; the final literal-only sequences take the unpacking path.
