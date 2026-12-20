@@ -16,11 +16,11 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/rope_crdt/results.json`, CPU 40, 7 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan CLEAN, `1.18x` Suite Geomean)
+## Latest Verified Results (`bench/rope_crdt/results.json`, CPU 74, 7 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan CLEAN, All 10 Arms `med/min <= 1.039`, `1.19x` Suite Geomean)
 
-- **`rope` (`#1` overall):** Alien **92.28 ms** kernel (`102.91 ms` wall; **1.59x** faster than C -O3 `146.32 ms`, **2.60x** faster than Go `240.11 ms`, **5.12x** faster than Node.js `472.65 ms`, **19.32x** faster than Python `1,783.09 ms`).
-- **`rga` (Active WIP vs C -O3):** Alien **80.96 ms** kernel (`86.37 ms` wall; beats Go `375.58 ms` by **4.64x**, Node.js `774.72 ms` by **9.57x**, Python `2,590.78 ms` by **32.00x**; trails GCC 15.2.1 -O3 `71.12 ms` by `+13.8%` [`0.88x`], Active WIP).
+- **`rope` (`#1` overall):** Alien **89.24 ms** kernel (`99.80 ms` wall; **1.62x** faster than C -O3 `144.84 ms`, **2.52x** faster than Go `225.28 ms`, **5.16x** faster than Node.js `460.67 ms`, **19.83x** faster than Python `1,769.88 ms`).
+- **`rga` (Active WIP vs C -O3):** Alien **79.33 ms** kernel (`85.50 ms` wall; beats Go `386.95 ms` by **4.88x**, Node.js `773.73 ms` by **9.75x**, Python `2,499.80 ms` by **31.51x**; trails GCC 15.2.1 -O3 `69.71 ms` by `+13.8%` [`0.88x`], Active WIP).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Persistent RGA path-copying allocation (`rga` `80.96 ms` vs C `71.12 ms`, `+13.8%`):** Alien's persistent `RgaText` API preserves value immutability across 150,000 replica apply operations vs C's in-place mutable arrays. Further linear/affine `!RgaText` in-place FBIP mutation and compact unboxed B-tree node layouts are Active WIP.
+- **Persistent RGA path-copying allocation (`rga` `79.33 ms` vs C `69.71 ms`, `+13.8%`):** Alien's persistent `RgaText` API preserves value immutability across 150,000 replica apply operations vs C's in-place mutable arrays. Further linear/affine `!RgaText` in-place FBIP mutation and compact unboxed B-tree node layouts are Active WIP.
