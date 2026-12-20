@@ -17,8 +17,17 @@
           (filter-c-h-files (cdr entries) (cons e acc))
           (filter-c-h-files (cdr entries) acc)))))
 
-  ;; Hashes each sorted source file in src-dir into a deterministic manifest entry list.
-  (def- hash-rt-sources-loop ((src-dir str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+  ;; Filters directory entry names to Alien source files (*.aln).
+  (def- filter-aln-files ((entries (list str)) (acc (list str))) -> (list str)
+    (if (null entries)
+      acc
+      (let ((e (car entries)))
+        (if (s/ends-with e ".aln")
+          (filter-aln-files (cdr entries) (cons e acc))
+          (filter-aln-files (cdr entries) acc)))))
+
+  ;; Hashes each sorted source file in src-dir into a deterministic manifest entry list with key prefix pfx.
+  (def- hash-rt-sources-loop ((src-dir str) (pfx str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
     (if (null files)
       (reverse acc)
       (let* ((fname (car files))
@@ -26,9 +35,35 @@
         (if (sh/file-p fpath)
           (let* ((content (read-file fpath))
                  (digest (s/bytes-to-hex (sha256 content)))
-                 (entry (string-join (list fname (str (len content)) digest) ":")))
-            (hash-rt-sources-loop src-dir (cdr files) (cons entry acc)))
-          (hash-rt-sources-loop src-dir (cdr files) acc)))))
+                 (entry (string-join (list (cat pfx fname) (str (len content)) digest) ":")))
+            (hash-rt-sources-loop src-dir pfx (cdr files) (cons entry acc)))
+          (hash-rt-sources-loop src-dir pfx (cdr files) acc)))))
+
+  ;; Hashes a fixed list of repo-relative files when present.
+  (def- hash-repo-files-loop ((repo-root str) (rels (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null rels)
+      (reverse acc)
+      (let* ((rel (car rels))
+             (fpath (sh/path-join repo-root rel)))
+        (if (sh/file-p fpath)
+          (let* ((content (read-file fpath))
+                 (digest (s/bytes-to-hex (sha256 content)))
+                 (entry (string-join (list rel (str (len content)) digest) ":")))
+            (hash-repo-files-loop repo-root (cdr rels) (cons entry acc)))
+          (hash-repo-files-loop repo-root (cdr rels) acc)))))
+
+  ;; True when ALIEN_ML_NO_GEN_PTX=1 explicitly opts out of generated Pure-Alien PTX overlays.
+  (def- gen-ptx-disabled-p () -> bool (!fs-ro !exec)
+    (equal (sh/getenv-or "ALIEN_ML_NO_GEN_PTX" "") "1"))
+
+  ;; Resolves alien-run for emitting Pure-Alien PTX overlays (ALIEN_RUN, repo build/alien-run, then PATH).
+  (def- find-alien-run ((repo-root str)) -> (? str) (!fs-ro !exec)
+    (let* ((env-ar (sh/getenv-or "ALIEN_RUN" ""))
+           (local-ar (sh/path-join repo-root "build/alien-run")))
+      (cond
+        ((and (fx> (len env-ar) 0) (sh/file-p env-ar) (sh/exec-p env-ar)) env-ar)
+        ((and (sh/file-p local-ar) (sh/exec-p local-ar)) local-ar)
+        (t (sh/which "alien-run")))))
 
   ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
   (def- isa-flag-p ((f str)) -> bool
@@ -61,16 +96,23 @@
              (isa (s/sort-strings (filter-isa-flags (s/split-ws line) nil))))
         (cat "isa=" (string-join isa ",")))))
 
-  ;; Computes the daemon cache key over all ext/ml/*.c, *.h and *.m sources, build mode, and host ISA.
-  (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
+  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, ext/ml/kernels/*.aln, emitter lib deps, mode, and host ISA.
+  (def- compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)) -> str !fs-ro
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
+           (kdir (sh/path-join src-dir "kernels"))
+           (k-files (if (sh/dir-p kdir) (s/sort-strings (filter-aln-files (sys-readdir kdir) nil)) nil))
+           (lib-deps (list "lib/common_util.aln" "lib/ml/math_pure.aln"
+                           "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln"))
            (mode-tag (cat (if asan-p
-                            "rt-v3:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v3:asan=0:-O3-march=native-ffp-contract=off")
-                          ":"
+                            "rt-v4:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v4:asan=0:-O3-march=native-ffp-contract=off")
+                          (if gen-ptx-p ":gen_ptx=1:" ":gen_ptx=0:")
                           (host-isa-tag)))
-           (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
+           (parts (cons mode-tag
+                        (append (hash-rt-sources-loop src-dir "" c-h-files nil)
+                                (hash-rt-sources-loop kdir "kernels/" k-files nil)
+                                (hash-repo-files-loop repo-root lib-deps nil)))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Sanitizer flags of an ASan build (UBSan reports fatal), shared by the daemon and rt_metal_ops.m.
@@ -113,16 +155,17 @@
 
   ;; Tries each compiler with native ISA flags first, then with portable flags, returning the last error.
   ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
-  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!fs-ro !exec)
+  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool)
+                            (ptx-flags (list str)) (last-err str)) -> (pair sym any) (!fs-ro !exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
       (let* ((cc (car ccs))
              (darwin (darwin-host-p))
              (mtl (darwin-metal-link-args cc src-path out-path asan-p darwin)))
         (if (not (eq (car mtl) 'ok))
-          (try-compile-daemon (cdr ccs) src-path out-path asan-p (cdr mtl))
+          (try-compile-daemon (cdr ccs) src-path out-path asan-p ptx-flags (cdr mtl))
           (let* ((flags (daemon-compile-flags src-path out-path asan-p
-                          (append (vulkan-link-args src-path) (cdr mtl)) darwin))
+                          (append ptx-flags (vulkan-link-args src-path) (cdr mtl)) darwin))
                  (native (if asan-p (list "-O1" "-g" "-march=native") (list "-O3" "-march=native")))
                  (res (sh/exec-cmd (cons cc (cons "-std=c11" (append native flags))) "")))
             (if (fx= (at res 0) 0)
@@ -131,7 +174,7 @@
                      (res-fb (sh/exec-cmd (cons cc (cons "-std=c11" (append portable flags))) "")))
                 (if (fx= (at res-fb 0) 0)
                   (cons 'ok out-path)
-                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))))
+                  (try-compile-daemon (cdr ccs) src-path out-path asan-p ptx-flags (at res-fb 2))))))))))
 
   ;; Resolves ALIEN_ML_SAN_CC like a command name: a value containing '/' must name an executable file, and a bare
   ;; name is looked up with sh/which (never in the CWD, where sys-exec could not run it); nil when unset or unusable.
@@ -222,33 +265,80 @@
         t
         (progn (sys-unlink tmp) nil))))
 
-  ;; Atomically compiles and publishes out-path + sidecar-path via unique sibling temp paths so parallel
-  ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY.
-  (def- build-and-publish ((ccs (list str)) (src-path str) (out-path str) (sidecar-path str)
-                            (src-hash str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
-           (tmp-out (cat out-path ".tmp." tok))
-           (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
-           (res (try-compile-daemon ccs src-path tmp-out asan-p "no compiler succeeded"))
-           (_uo (sys-unlink tmp-obj)))
-      (cond
-        ((not (eq (car res) 'ok))
-         (let ((_ub (sys-unlink tmp-out)))
-           res))
-        ((sys-rename tmp-out out-path)
-         (let* ((_wr (write-sidecar-atomic sidecar-path (cat src-hash "\n")))
-                (_sw (sweep-stale-tmps out-path sidecar-path)))
-           (cons 'ok out-path)))
-        (t
-         (let ((_ub (sys-unlink tmp-out)))
-           (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))))
+  ;; Canonicalizes an existing directory path using POSIX `cd -P && pwd -P` (Linux + macOS /var -> /private/var).
+  (def- canon-dir-posix ((dir str)) -> (? str) !exec
+    (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" "cd -P -- \"$1\" && pwd -P" "--" dir) ""))
+           (out (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
 
-  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar. Returns `(ok . path)`,
-  ;; `(no-cc . msg)` without a C11 compiler, `(no-sanitizer . reason)` for an ASan build on a host whose compilers cannot
-  ;; build sanitized programs (both a [SKIP] for callers), or `(err . msg)` when the sources fail to compile.
+  ;; Emits Pure-Alien PTX overlays into a canonicalized private temp directory when enabled,
+  ;; failing closed when the emitter script, alien-run, or temp dir is missing.
+  (def- prepare-ptx-overlays ((repo-root str) (src-dir str) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (if (not gen-ptx-p)
+      (cons 'ok (cons nil nil))
+      (let ((emit-script (sh/path-join (sh/path-join src-dir "kernels") "emit_ml_ptx.aln")))
+        (if (not (sh/file-p emit-script))
+          (cons 'err (cat "rt-build-daemon: missing Pure-Alien PTX emitter: " emit-script
+                          " (set ALIEN_ML_NO_GEN_PTX=1 to opt out)"))
+          (let ((ar (find-alien-run repo-root)))
+            (if (null ar)
+              (cons 'err "rt-build-daemon: alien-run not found for Pure-Alien PTX overlay emission (set ALIEN_ML_NO_GEN_PTX=1 to opt out)")
+              (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_ptx_")))
+                (if (not (stringp raw-dir))
+                  (cons 'err "rt-build-daemon: mktemp-dir failed for Pure-Alien PTX overlays")
+                  (let ((ptx-dir (canon-dir-posix raw-dir)))
+                    (if (null ptx-dir)
+                      (progn
+                        (sh/rm-rf raw-dir)
+                        (cons 'err (cat "rt-build-daemon: failed canonicalizing temp dir: " raw-dir)))
+                      (let* ((lib-dir (sh/path-join repo-root "lib"))
+                             (res (sh/exec-env (list (cons "TMPDIR" ptx-dir))
+                                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir) "")))
+                        (if (fx= (at res 0) 0)
+                          (cons 'ok (cons ptx-dir (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir))))
+                          (progn
+                            (sh/rm-rf ptx-dir)
+                            (cons 'err (cat "rt-build-daemon: emit_ml_ptx.aln failed: " (at res 2))))))))))))))))
+
+  ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
+  (def- file-sha256-hex ((path str)) -> str !fs-ro
+    (s/bytes-to-hex (sha256 (read-file path))))
+
+  ;; Atomically compiles and publishes out-path + sidecar-path via unique sibling temp paths so parallel
+  ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY. Sidecar binds both
+  ;; src-hash and binary SHA-256 so an externally overwritten binary (e.g. make ML_GEN_PTX=0) never hits cache.
+  (def- build-and-publish ((ccs (list str)) (repo-root str) (src-dir str) (src-path str) (out-path str)
+                            (sidecar-path str) (src-hash str) (asan-p bool) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((ov (prepare-ptx-overlays repo-root src-dir gen-ptx-p)))
+      (if (not (eq (car ov) 'ok))
+        ov
+        (let* ((ptx-dir (car (cdr ov)))
+               (ptx-flags (cdr (cdr ov)))
+               (tok (s/bytes-to-hex (sys-random-bytes 8)))
+               (tmp-out (cat out-path ".tmp." tok))
+               (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
+               (res (try-compile-daemon ccs src-path tmp-out asan-p ptx-flags "no compiler succeeded"))
+               (_uo (sys-unlink tmp-obj))
+               (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
+          (cond
+            ((not (eq (car res) 'ok))
+             (let ((_ub (sys-unlink tmp-out)))
+               res))
+            (t
+             (let ((bin-hash (file-sha256-hex tmp-out)))
+               (if (sys-rename tmp-out out-path)
+                 (let* ((_wr (write-sidecar-atomic sidecar-path (cat src-hash ":" bin-hash "\n")))
+                        (_sw (sweep-stale-tmps out-path sidecar-path)))
+                   (cons 'ok out-path))
+                 (let ((_ub (sys-unlink tmp-out)))
+                   (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))))))))
+
+  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary only when both source-hash and binary SHA-256 match
+  ;; the sidecar. Returns `(ok . path)`, `(no-cc . msg)`, `(no-sanitizer . reason)`, or `(err . msg)`.
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((is-repo (and (sh/dir-p out-or-repo)
                          (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
+           (repo-root (if is-repo out-or-repo "."))
            (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
            (src-path (sh/path-join src-dir "alien_ml_rt.c"))
            (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
@@ -257,17 +347,20 @@
                        out-or-repo))
            (sidecar-path (if is-repo
                            (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
-                           (cat out-or-repo ".rt_src.sha256"))))
+                           (cat out-or-repo ".rt_src.sha256")))
+           (gen-ptx-p (not (gen-ptx-disabled-p))))
       (if (not (sh/file-p src-path))
         (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
-        (let ((src-hash (compute-rt-src-hash src-dir asan-p)))
+        (let ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p)))
           (if (and (sh/file-p out-path)
                    (sh/exec-p out-path)
                    (sh/file-p sidecar-path)
-                   (equal (s/trim (read-file sidecar-path)) src-hash))
+                   (equal (s/trim (read-file sidecar-path))
+                          (cat src-hash ":" (file-sha256-hex out-path))))
             (cons 'ok out-path)
             (let ((sel (select-compilers asan-p)))
               (if (not (eq (car sel) 'ok))
                 sel
                 (let ((_mk (if is-repo (sh/mkdir-p bdir) nil)))
-                  (build-and-publish (cdr sel) src-path out-path sidecar-path src-hash asan-p))))))))))
+                  (build-and-publish (cdr sel) repo-root src-dir src-path out-path
+                                     sidecar-path src-hash asan-p gen-ptx-p))))))))))

@@ -1,0 +1,519 @@
+;;; ext/ml/kernels/emit_sm90a_wgmma_attn_d128_ops.aln -- Pure-Alien PTX sub-emitters for
+;;; Hopper sm_90a 3-WG Warp-Specialized Ping-Pong FA3 (D=128) QK/PV/Softmax/Pack/Epilogue.
+;;; 100% pure (--caps none, zero effects, zero !dyn).
+
+(module emit_sm90a_wgmma_attn_d128_ops
+  (import emit_sm90a_wgmma_common :as c)
+  (export push-d128-qk!
+          push-d128-pv!
+          push-d128-sm1-and-pack!
+          push-d128-rescale-only!
+          push-d128-adv-stg!
+          push-d128-step!
+          push-d128-epilogue!)
+
+  ;; Emits Q@K^T WGMMA steps for one slab of D=128 FA3.
+  (def- push-qk-slab! ((sb !strbuf) (sl i64) (ks i64) (k-steps i64) (is-fp8 bool) (s-csv str)) -> !strbuf
+    (if (fx>= ks k-steps)
+      sb
+      (let* ((q-slab-b (if is-fp8 4096 8192))
+             (k-slab-b (if is-fp8 8192 16384))
+             (q-sh (fx+ (fxshr (fx* sl q-slab-b) 4) (fx* ks 2)))
+             (k-sh (fx+ (fxshr (fx* sl k-slab-b) 4) (fx* ks 2)))
+             (sc-d (if (and (fx= sl 0) (fx= ks 0)) "0" "1"))
+             (w-ln (if is-fp8
+                     (cat "  wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {" s-csv "}, %rd_da, %rd_db, " sc-d ", 1, 1;")
+                     (cat "  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {" s-csv "}, %rd_da, %rd_db, " sc-d ", 1, 1, 0, 0;"))))
+        (push-qk-slab!
+          (c/push-lines! sb
+            (list (cat "  add.u64 %rd_da, %rd_dq_my, " (str q-sh) ";")
+                  (cat "  add.u64 %rd_db, %rd_dk_cur, " (str k-sh) ";")
+                  w-ln))
+          sl (fx+ ks 1) k-steps is-fp8 s-csv))))
+
+  ;; Emits fenced Q@K^T WGMMA group across both 64-dim slabs for D=128 FA3.
+  (def push-d128-qk! ((sb !strbuf) (is-fp8 bool) (s-csv str)) -> !strbuf
+    (let* ((k-steps (if is-fp8 2 4))
+           ((sb1 !strbuf) (c/push-ln! sb "  wgmma.fence.sync.aligned;"))
+           ((sb2 !strbuf) (push-qk-slab! sb1 0 0 k-steps is-fp8 s-csv))
+           ((sb3 !strbuf) (push-qk-slab! sb2 1 0 k-steps is-fp8 s-csv)))
+      (c/push-ln! sb3 "  wgmma.commit_group.sync.aligned;")))
+
+  ;; Emits FP8 P@V_T WGMMA loop (2 k-halves x 2 sub-steps).
+  (def- push-pv-fp8-go! ((sb !strbuf) (ks i64) (apfx str) (o-csv str)) -> !strbuf
+    (if (fx>= ks 4)
+      sb
+      (let* ((kh (fxshr ks 1))
+             (sub (fxand ks 1))
+             (off (fx+ (fx* kh 512) (fx* sub 2)))
+             (kss (str ks)))
+        (push-pv-fp8-go!
+          (c/push-lines! sb
+            (list (cat "  add.u64 %rd_db, %rd_dv_cur, " (str off) ";")
+                  (cat "  wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {" o-csv "}, {"
+                       apfx "_" kss "_0," apfx "_" kss "_1," apfx "_" kss "_2," apfx "_" kss "_3}, %rd_db, 1, 1, 1;")))
+          (fx+ ks 1) apfx o-csv))))
+
+  ;; Emits BF16 P@V WGMMA loop (8 k-steps, trans_b=1).
+  (def- push-pv-bf16-go! ((sb !strbuf) (ks i64) (apfx str) (o-csv str)) -> !strbuf
+    (if (fx>= ks 8)
+      sb
+      (let ((kss (str ks)))
+        (push-pv-bf16-go!
+          (c/push-lines! sb
+            (list (cat "  add.u64 %rd_db, %rd_dv_cur, " (str (fx* ks 128)) ";")
+                  (cat "  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {" o-csv "}, {"
+                       apfx "_" kss "_0," apfx "_" kss "_1," apfx "_" kss "_2," apfx "_" kss "_3}, %rd_db, 1, 1, 1, 1;")))
+          (fx+ ks 1) apfx o-csv))))
+
+  ;; Emits fenced P@V WGMMA group for D=128 FA3.
+  (def push-d128-pv! ((sb !strbuf) (apfx str) (is-fp8 bool) (o-csv str)) -> !strbuf
+    (let* (((sb1 !strbuf) (c/push-ln! sb "  wgmma.fence.sync.aligned;"))
+           ((sb2 !strbuf) (if is-fp8
+                            (push-pv-fp8-go! sb1 0 apfx o-csv)
+                            (push-pv-bf16-go! sb1 0 apfx o-csv))))
+      (c/push-ln! sb2 "  wgmma.commit_group.sync.aligned;")))
+
+  ;; Emits one FP8 pack quad for k-step ks into dst-pfx.
+  (def- push-pack-fp8-quad! ((sb !strbuf) (dst-pfx str) (ks i64) (ai i64) (ta i64) (tb i64) (q0 i64) (q1 i64)) -> !strbuf
+    (c/push-lines! sb
+      (list (cat "  cvt.rn.satfinite.e4m3x2.f32 %h0, %s_" (str (fx+ (fx* 4 ta) q1)) ", %s_" (str (fx+ (fx* 4 ta) q0)) ";")
+            (cat "  cvt.rn.satfinite.e4m3x2.f32 %h1, %s_" (str (fx+ (fx* 4 tb) q1)) ", %s_" (str (fx+ (fx* 4 tb) q0)) ";")
+            (cat "  mov.b32 " dst-pfx "_" (str ks) "_" (str ai) ", {%h0, %h1};"))))
+
+  ;; Emits pack-only loop for FP8 or BF16 (used in HSTU path).
+  (def- push-pack-only-go! ((sb !strbuf) (ks i64) (dst-pfx str) (is-fp8 bool)) -> !strbuf
+    (cond
+      (is-fp8
+       (if (fx>= ks 4)
+         sb
+         (let* ((bnt (fx* ks 4))
+                ((sb1 !strbuf) (push-pack-fp8-quad! sb dst-pfx ks 0 bnt (fx+ bnt 1) 0 1))
+                ((sb2 !strbuf) (push-pack-fp8-quad! sb1 dst-pfx ks 1 bnt (fx+ bnt 1) 2 3))
+                ((sb3 !strbuf) (push-pack-fp8-quad! sb2 dst-pfx ks 2 (fx+ bnt 2) (fx+ bnt 3) 0 1))
+                ((sb4 !strbuf) (push-pack-fp8-quad! sb3 dst-pfx ks 3 (fx+ bnt 2) (fx+ bnt 3) 2 3)))
+           (push-pack-only-go! sb4 (fx+ ks 1) dst-pfx t))))
+      ((fx>= ks 8) sb)
+      (t
+       (let ((ta (fx* ks 2))
+             (tb (fx+ (fx* ks 2) 1))
+             (kss (str ks)))
+         (push-pack-only-go!
+           (c/push-lines! sb
+             (list (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_0, %s_" (str (fx+ (fx* 4 ta) 1)) ", %s_" (str (fx* 4 ta)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_1, %s_" (str (fx+ (fx* 4 ta) 3)) ", %s_" (str (fx+ (fx* 4 ta) 2)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_2, %s_" (str (fx+ (fx* 4 tb) 1)) ", %s_" (str (fx* 4 tb)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_3, %s_" (str (fx+ (fx* 4 tb) 3)) ", %s_" (str (fx+ (fx* 4 tb) 2)) ";")))
+           (fx+ ks 1) dst-pfx nil)))))
+
+  ;; Emits scaled+masked S preprocessing loop for 16 column tiles.
+  (def- push-sm-mask-loop! ((sb !strbuf) (nt i64) (sc-reg str) (mask-val str)) -> !strbuf
+    (if (fx>= nt 16)
+      sb
+      (let* ((c0 (str (fx* nt 8)))
+             (c1 (str (fx+ (fx* nt 8) 1)))
+             (s0 (cat "%s_" (str (fx* 4 nt))))
+             (s1 (cat "%s_" (str (fx+ (fx* 4 nt) 1))))
+             (s2 (cat "%s_" (str (fx+ (fx* 4 nt) 2))))
+             (s3 (cat "%s_" (str (fx+ (fx* 4 nt) 3)))))
+        (push-sm-mask-loop!
+          (c/push-lines! sb
+            (list (cat "  add.s32 %r_kc, %r_k0, " c0 "; add.s32 %r_kc, %r_kc, %r_csub2;")
+                  (cat "  mul.f32 " s0 ", " s0 ", " sc-reg "; mul.f32 " s2 ", " s2 ", " sc-reg ";")
+                  (cat "  setp.ge.s32 %p_vis, %r_kc, %r_elim0; @%p_vis mov.f32 " s0 ", " mask-val ";")
+                  (cat "  setp.ge.s32 %p_vis, %r_kc, %r_elim1; @%p_vis mov.f32 " s2 ", " mask-val ";")
+                  (cat "  add.s32 %r_kc, %r_k0, " c1 "; add.s32 %r_kc, %r_kc, %r_csub2;")
+                  (cat "  mul.f32 " s1 ", " s1 ", " sc-reg "; mul.f32 " s3 ", " s3 ", " sc-reg ";")
+                  (cat "  setp.ge.s32 %p_vis, %r_kc, %r_elim0; @%p_vis mov.f32 " s1 ", " mask-val ";")
+                  (cat "  setp.ge.s32 %p_vis, %r_kc, %r_elim1; @%p_vis mov.f32 " s3 ", " mask-val ";")))
+          (fx+ nt 1) sc-reg mask-val))))
+
+  ;; Emits 16-tile row-max reduction loop into %f_rm0/%f_rm0b/%f_rm1/%f_rm1b.
+  (def- push-rmax-loop! ((sb !strbuf) (nt i64)) -> !strbuf
+    (if (fx>= nt 16)
+      sb
+      (let ((b (fx* 4 nt)))
+        (push-rmax-loop!
+          (c/push-lines! sb
+            (list (cat "  max.NaN.f32 %f_rm0, %f_rm0, %s_" (str b) "; max.NaN.f32 %f_rm0b, %f_rm0b, %s_" (str (fx+ b 1)) ";")
+                  (cat "  max.NaN.f32 %f_rm1, %f_rm1, %s_" (str (fx+ b 2)) "; max.NaN.f32 %f_rm1b, %f_rm1b, %s_" (str (fx+ b 3)) ";")))
+          (fx+ nt 1)))))
+
+  ;; Emits 16-tile per-element op loop (0=add-nml, 1=ex2, 2=zero-inv, 3=fma-scl2e).
+  (def- push-s16-op! ((sb !strbuf) (nt i64) (kind i64)) -> !strbuf
+    (if (fx>= nt 16)
+      sb
+      (let* ((b (fx* 4 nt))
+             (s0 (cat "%s_" (str b)))
+             (s1 (cat "%s_" (str (fx+ b 1))))
+             (s2 (cat "%s_" (str (fx+ b 2))))
+             (s3 (cat "%s_" (str (fx+ b 3))))
+             (ls (cond
+                   ((fx= kind 0)
+                    (list (cat "  add.f32 " s0 ", " s0 ", %f_nml0; add.f32 " s1 ", " s1 ", %f_nml0;")
+                          (cat "  add.f32 " s2 ", " s2 ", %f_nml1; add.f32 " s3 ", " s3 ", %f_nml1;")))
+                   ((fx= kind 1)
+                    (list (cat "  ex2.approx.ftz.f32 " s0 ", " s0 "; ex2.approx.ftz.f32 " s1 ", " s1 ";")
+                          (cat "  ex2.approx.ftz.f32 " s2 ", " s2 "; ex2.approx.ftz.f32 " s3 ", " s3 ";")))
+                   ((fx= kind 2)
+                    (list (cat "  @!%p_v0 mov.f32 " s0 ", 0f00000000; @!%p_v0 mov.f32 " s1 ", 0f00000000;")
+                          (cat "  @!%p_v1 mov.f32 " s2 ", 0f00000000; @!%p_v1 mov.f32 " s3 ", 0f00000000;")))
+                   (t
+                    (list (cat "  fma.rn.f32 " s0 ", " s0 ", %f_scl2e, %f_nml0; fma.rn.f32 " s1 ", " s1 ", %f_scl2e, %f_nml0;")
+                          (cat "  fma.rn.f32 " s2 ", " s2 ", %f_scl2e, %f_nml1; fma.rn.f32 " s3 ", " s3 ", %f_scl2e, %f_nml1;"))))))
+        (push-s16-op! (c/push-lines! sb ls) (fx+ nt 1) kind))))
+
+  ;; Emits butterfly row-max update and alpha/l rescale for D=128 softmax.
+  (def- push-rmax-update! ((sb !strbuf) (fast-scale bool) (is-fp8 bool)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              '("  max.NaN.f32 %f_rm0, %f_rm0, %f_rm0b; max.NaN.f32 %f_rm1, %f_rm1, %f_rm1b;"
+                "  shfl.sync.bfly.b32 %ft0, %f_rm0, 2, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;"
+                "  shfl.sync.bfly.b32 %ft0, %f_rm0, 1, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;"
+                "  shfl.sync.bfly.b32 %ft0, %f_rm1, 2, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;"
+                "  shfl.sync.bfly.b32 %ft0, %f_rm1, 1, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;")))
+           ((sb2 !strbuf)
+            (if fast-scale
+              (c/push-lines! sb1
+                '("  mul.f32 %ft0, %f_rm0, %f_scl2e; mov.f32 %f_rm0, %ft0;"
+                  "  mul.f32 %ft0, %f_rm1, %f_scl2e; mov.f32 %f_rm1, %ft0;"))
+              sb1)))
+      (c/push-lines! sb2
+        (list "  max.NaN.f32 %f_nm0, %f_m0, %f_rm0; max.NaN.f32 %f_nm1, %f_m1, %f_rm1;"
+              "  setp.gtu.f32 %p_v0, %f_nm0, 0fFF000000; setp.gtu.f32 %p_v1, %f_nm1, 0fFF000000;"
+              "  mov.f32 %f_al0, 0f3F800000; mov.f32 %f_al1, 0f3F800000;"
+              "  sub.f32 %ft0, %f_m0, %f_nm0; @%p_v0 ex2.approx.ftz.f32 %f_al0, %ft0;"
+              "  sub.f32 %ft0, %f_m1, %f_nm1; @%p_v1 ex2.approx.ftz.f32 %f_al1, %ft0;"
+              "  mul.f32 %f_l0, %f_l0, %f_al0; mul.f32 %f_l1, %f_l1, %f_al1;"
+              "  mov.f32 %f_m0, %f_nm0; mov.f32 %f_m1, %f_nm1;"
+              (if is-fp8
+                "  sub.f32 %f_nml0, 0f41000000, %f_m0; sub.f32 %f_nml1, 0f41000000, %f_m1;"
+                "  neg.f32 %f_nml0, %f_m0; neg.f32 %f_nml1, %f_m1;")
+              "  @!%p_v0 mov.f32 %f_nml0, 0f00000000; @!%p_v1 mov.f32 %f_nml1, 0f00000000;"))))
+
+  ;; Emits pipelined BF16 fast-path FMA + EX2 + SUM + BF16 pack loop (ks in 0..7).
+  (def- push-bf16-fast-pipe! ((sb !strbuf) (ks i64) (dst-pfx str)) -> !strbuf
+    (if (fx>= ks 8)
+      sb
+      (let* ((ta (fx* ks 2))
+             (tb (fx+ ta 1))
+             (bta (fx* 4 ta))
+             (btb (fx* 4 tb))
+             ((sb1 !strbuf)
+              (if (fx> ks 0)
+                (let* ((pa (fx* (fx- ks 1) 2))
+                       (pb (fx+ pa 1))
+                       (bpa (fx* 4 pa))
+                       (bpb (fx* 4 pb))
+                       (pks (str (fx- ks 1))))
+                  (c/push-lines! sb
+                    (list (cat "  ex2.approx.ftz.f32 %s_" (str bta) ", %s_" (str bta) "; add.f32 %f_rs0, %f_rs0, %s_" (str bpa) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ bta 1)) ", %s_" (str (fx+ bta 1)) "; add.f32 %f_rs0b, %f_rs0b, %s_" (str (fx+ bpa 1)) "; cvt.rn.bf16x2.f32 " dst-pfx "_" pks "_0, %s_" (str (fx+ bpa 1)) ", %s_" (str bpa) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ bta 2)) ", %s_" (str (fx+ bta 2)) "; add.f32 %f_rs1, %f_rs1, %s_" (str (fx+ bpa 2)) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ bta 3)) ", %s_" (str (fx+ bta 3)) "; add.f32 %f_rs1b, %f_rs1b, %s_" (str (fx+ bpa 3)) "; cvt.rn.bf16x2.f32 " dst-pfx "_" pks "_1, %s_" (str (fx+ bpa 3)) ", %s_" (str (fx+ bpa 2)) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str btb) ", %s_" (str btb) "; add.f32 %f_rs0, %f_rs0, %s_" (str bpb) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ btb 1)) ", %s_" (str (fx+ btb 1)) "; add.f32 %f_rs0b, %f_rs0b, %s_" (str (fx+ bpb 1)) "; cvt.rn.bf16x2.f32 " dst-pfx "_" pks "_2, %s_" (str (fx+ bpb 1)) ", %s_" (str bpb) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ btb 2)) ", %s_" (str (fx+ btb 2)) "; add.f32 %f_rs1, %f_rs1, %s_" (str (fx+ bpb 2)) ";")
+                          (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ btb 3)) ", %s_" (str (fx+ btb 3)) "; add.f32 %f_rs1b, %f_rs1b, %s_" (str (fx+ bpb 3)) "; cvt.rn.bf16x2.f32 " dst-pfx "_" pks "_3, %s_" (str (fx+ bpb 3)) ", %s_" (str (fx+ bpb 2)) ";"))))
+                (c/push-lines! sb
+                  (list (cat "  ex2.approx.ftz.f32 %s_" (str bta) ", %s_" (str bta) "; ex2.approx.ftz.f32 %s_" (str (fx+ bta 1)) ", %s_" (str (fx+ bta 1)) ";")
+                        (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ bta 2)) ", %s_" (str (fx+ bta 2)) "; ex2.approx.ftz.f32 %s_" (str (fx+ bta 3)) ", %s_" (str (fx+ bta 3)) ";")
+                        (cat "  ex2.approx.ftz.f32 %s_" (str btb) ", %s_" (str btb) "; ex2.approx.ftz.f32 %s_" (str (fx+ btb 1)) ", %s_" (str (fx+ btb 1)) ";")
+                        (cat "  ex2.approx.ftz.f32 %s_" (str (fx+ btb 2)) ", %s_" (str (fx+ btb 2)) "; ex2.approx.ftz.f32 %s_" (str (fx+ btb 3)) ", %s_" (str (fx+ btb 3)) ";")))))
+             ((sb2 !strbuf)
+              (if (fx< ks 7)
+                (let* ((na (fx* (fx+ ks 1) 2))
+                       (nb (fx+ na 1))
+                       (bna (fx* 4 na))
+                       (bnb (fx* 4 nb)))
+                  (c/push-lines! sb1
+                    (list (cat "  fma.rn.f32 %s_" (str bna) ", %s_" (str bna) ", %f_scl2e, %f_nml0; fma.rn.f32 %s_" (str (fx+ bna 1)) ", %s_" (str (fx+ bna 1)) ", %f_scl2e, %f_nml0;")
+                          (cat "  fma.rn.f32 %s_" (str (fx+ bna 2)) ", %s_" (str (fx+ bna 2)) ", %f_scl2e, %f_nml1; fma.rn.f32 %s_" (str (fx+ bna 3)) ", %s_" (str (fx+ bna 3)) ", %f_scl2e, %f_nml1;")
+                          (cat "  fma.rn.f32 %s_" (str bnb) ", %s_" (str bnb) ", %f_scl2e, %f_nml0; fma.rn.f32 %s_" (str (fx+ bnb 1)) ", %s_" (str (fx+ bnb 1)) ", %f_scl2e, %f_nml0;")
+                          (cat "  fma.rn.f32 %s_" (str (fx+ bnb 2)) ", %s_" (str (fx+ bnb 2)) ", %f_scl2e, %f_nml1; fma.rn.f32 %s_" (str (fx+ bnb 3)) ", %s_" (str (fx+ bnb 3)) ", %f_scl2e, %f_nml1;"))))
+                sb1)))
+        (push-bf16-fast-pipe! sb2 (fx+ ks 1) dst-pfx))))
+
+  ;; Emits one fused sum+pack quad for FP8 softmax.
+  (def- push-sum-pack-fp8-quad! ((sb !strbuf) (dst-pfx str) (ks i64) (ai i64) (ta i64) (tb i64) (q0 i64) (q1 i64) (r0 str) (r1 str)) -> !strbuf
+    (let ((sa0 (cat "%s_" (str (fx+ (fx* 4 ta) q0))))
+          (sa1 (cat "%s_" (str (fx+ (fx* 4 ta) q1))))
+          (sb0 (cat "%s_" (str (fx+ (fx* 4 tb) q0))))
+          (sb1 (cat "%s_" (str (fx+ (fx* 4 tb) q1)))))
+      (c/push-lines! sb
+        (list (cat "  add.f32 " r0 ", " r0 ", " sa0 "; add.f32 " r1 ", " r1 ", " sa1 ";")
+              (cat "  cvt.rn.satfinite.e4m3x2.f32 %h0, " sa1 ", " sa0 ";")
+              (cat "  add.f32 " r0 ", " r0 ", " sb0 "; add.f32 " r1 ", " r1 ", " sb1 ";")
+              (cat "  cvt.rn.satfinite.e4m3x2.f32 %h1, " sb1 ", " sb0 ";")
+              (cat "  mov.b32 " dst-pfx "_" (str ks) "_" (str ai) ", {%h0, %h1};")))))
+
+  ;; Emits fused row-sum and register-A pack loop for FP8 or BF16.
+  (def- push-sum-pack-go! ((sb !strbuf) (ks i64) (dst-pfx str) (is-fp8 bool)) -> !strbuf
+    (cond
+      (is-fp8
+       (if (fx>= ks 4)
+         sb
+         (let* ((bnt (fx* ks 4))
+                ((sb1 !strbuf) (push-sum-pack-fp8-quad! sb dst-pfx ks 0 bnt (fx+ bnt 1) 0 1 "%f_rs0" "%f_rs0b"))
+                ((sb2 !strbuf) (push-sum-pack-fp8-quad! sb1 dst-pfx ks 1 bnt (fx+ bnt 1) 2 3 "%f_rs1" "%f_rs1b"))
+                ((sb3 !strbuf) (push-sum-pack-fp8-quad! sb2 dst-pfx ks 2 (fx+ bnt 2) (fx+ bnt 3) 0 1 "%f_rs0" "%f_rs0b"))
+                ((sb4 !strbuf) (push-sum-pack-fp8-quad! sb3 dst-pfx ks 3 (fx+ bnt 2) (fx+ bnt 3) 2 3 "%f_rs1" "%f_rs1b")))
+           (push-sum-pack-go! sb4 (fx+ ks 1) dst-pfx t))))
+      ((fx>= ks 8) sb)
+      (t
+       (let ((ta (fx* ks 2))
+             (tb (fx+ (fx* ks 2) 1))
+             (kss (str ks)))
+         (push-sum-pack-go!
+           (c/push-lines! sb
+             (list (cat "  add.f32 %f_rs0, %f_rs0, %s_" (str (fx* 4 ta)) "; add.f32 %f_rs0b, %f_rs0b, %s_" (str (fx+ (fx* 4 ta) 1)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_0, %s_" (str (fx+ (fx* 4 ta) 1)) ", %s_" (str (fx* 4 ta)) ";")
+                   (cat "  add.f32 %f_rs1, %f_rs1, %s_" (str (fx+ (fx* 4 ta) 2)) "; add.f32 %f_rs1b, %f_rs1b, %s_" (str (fx+ (fx* 4 ta) 3)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_1, %s_" (str (fx+ (fx* 4 ta) 3)) ", %s_" (str (fx+ (fx* 4 ta) 2)) ";")
+                   (cat "  add.f32 %f_rs0, %f_rs0, %s_" (str (fx* 4 tb)) "; add.f32 %f_rs0b, %f_rs0b, %s_" (str (fx+ (fx* 4 tb) 1)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_2, %s_" (str (fx+ (fx* 4 tb) 1)) ", %s_" (str (fx* 4 tb)) ";")
+                   (cat "  add.f32 %f_rs1, %f_rs1, %s_" (str (fx+ (fx* 4 tb) 2)) "; add.f32 %f_rs1b, %f_rs1b, %s_" (str (fx+ (fx* 4 tb) 3)) ";")
+                   (cat "  cvt.rn.bf16x2.f32 " dst-pfx "_" kss "_3, %s_" (str (fx+ (fx* 4 tb) 3)) ", %s_" (str (fx+ (fx* 4 tb) 2)) ";")))
+           (fx+ ks 1) dst-pfx nil)))))
+
+  ;; Emits HSTU SiLU activation loop across all 64 S registers.
+  (def- push-hstu-silu! ((sb !strbuf) (i i64)) -> !strbuf
+    (if (fx>= i 64)
+      sb
+      (let ((sr (cat "%s_" (str i))))
+        (push-hstu-silu!
+          (c/push-lines! sb
+            (list (cat "  mul.f32 %ft0, " sr ", 0fBFB8AA3B; min.f32 %ft0, %ft0, 0f42FC0000; max.f32 %ft0, %ft0, 0fC2FC0000;")
+                  "  ex2.approx.ftz.f32 %ft0, %ft0; add.f32 %ft0, %ft0, 0f3F800000; rcp.approx.ftz.f32 %ft0, %ft0;"
+                  (cat "  setp.lt.f32 %p_t1, " sr ", 0fC2B00000; @%p_t1 mov.f32 %ft0, 0f00000000;")
+                  (cat "  mul.f32 " sr ", " sr ", %ft0;")))
+          (fx+ i 1)))))
+
+  ;; Emits complete D=128 Softmax (masked + fast unmasked) and HSTU SiLU + A-pack block.
+  (def push-d128-sm1-and-pack! ((sb !strbuf) (tag str) (k0-reg str) (dst-pfx str) (is-fp8 bool)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              (list (cat "  @%p_hstu bra L_HSTU_" tag ";")
+                    (cat "  add.u64 %rd_t0, " k0-reg ", 128;")
+                    "  setp.le.u64 %p_fast, %rd_t0, %rd_fast_kend;"
+                    "  and.pred %p_fast, %p_fast, %p_pos_sc;"
+                    (cat "  @%p_fast bra L_SM1_FAST_" tag ";")
+                    (cat "  cvt.s32.u64 %r_k0, " k0-reg ";"))))
+           ((sb2 !strbuf) (push-sm-mask-loop! sb1 0 "%f_scl2e" "0fFF800000"))
+           ((sb3 !strbuf) (c/push-ln! sb2 "  mov.f32 %f_rm0, 0fFF800000; mov.f32 %f_rm0b, 0fFF800000; mov.f32 %f_rm1, 0fFF800000; mov.f32 %f_rm1b, 0fFF800000;"))
+           ((sb4 !strbuf) (push-rmax-loop! sb3 0))
+           ((sb5 !strbuf) (push-rmax-update! sb4 nil is-fp8))
+           ((sb6 !strbuf) (push-s16-op! sb5 0 0))
+           ((sb7 !strbuf) (push-s16-op! sb6 0 1))
+           ((sb8 !strbuf) (push-s16-op! sb7 0 2))
+           ((sb9 !strbuf)
+            (c/push-lines! sb8
+              (list (cat "  bra L_SM1_SUM_" tag ";")
+                    (cat "L_SM1_FAST_" tag ":")
+                    "  mov.f32 %f_rm0, 0fFF800000; mov.f32 %f_rm0b, 0fFF800000; mov.f32 %f_rm1, 0fFF800000; mov.f32 %f_rm1b, 0fFF800000;")))
+           ((sb10 !strbuf) (push-rmax-loop! sb9 0))
+           ((sb11 !strbuf) (push-rmax-update! sb10 t is-fp8))
+           ((sb12 !strbuf)
+            (if is-fp8
+              (push-s16-op! (push-s16-op! sb11 0 3) 0 1)
+              (let* (((fa !strbuf)
+                      (c/push-lines! sb11
+                        '("  mov.f32 %f_rs0, 0f00000000; mov.f32 %f_rs0b, 0f00000000; mov.f32 %f_rs1, 0f00000000; mov.f32 %f_rs1b, 0f00000000;"
+                          "  fma.rn.f32 %s_0, %s_0, %f_scl2e, %f_nml0; fma.rn.f32 %s_1, %s_1, %f_scl2e, %f_nml0;"
+                          "  fma.rn.f32 %s_2, %s_2, %f_scl2e, %f_nml1; fma.rn.f32 %s_3, %s_3, %f_scl2e, %f_nml1;"
+                          "  fma.rn.f32 %s_4, %s_4, %f_scl2e, %f_nml0; fma.rn.f32 %s_5, %s_5, %f_scl2e, %f_nml0;"
+                          "  fma.rn.f32 %s_6, %s_6, %f_scl2e, %f_nml1; fma.rn.f32 %s_7, %s_7, %f_scl2e, %f_nml1;")))
+                     ((fb !strbuf) (push-bf16-fast-pipe! fa 0 dst-pfx)))
+                (c/push-lines! fb
+                  (list (cat "  add.f32 %f_rs0, %f_rs0, %s_56; add.f32 %f_rs0b, %f_rs0b, %s_57; cvt.rn.bf16x2.f32 " dst-pfx "_7_0, %s_57, %s_56;")
+                        (cat "  add.f32 %f_rs1, %f_rs1, %s_58; add.f32 %f_rs1b, %f_rs1b, %s_59; cvt.rn.bf16x2.f32 " dst-pfx "_7_1, %s_59, %s_58;")
+                        (cat "  add.f32 %f_rs0, %f_rs0, %s_60; add.f32 %f_rs0b, %f_rs0b, %s_61; cvt.rn.bf16x2.f32 " dst-pfx "_7_2, %s_61, %s_60;")
+                        (cat "  add.f32 %f_rs1, %f_rs1, %s_62; add.f32 %f_rs1b, %f_rs1b, %s_63; cvt.rn.bf16x2.f32 " dst-pfx "_7_3, %s_63, %s_62;")
+                        "  add.f32 %f_rs0, %f_rs0, %f_rs0b; add.f32 %f_rs1, %f_rs1, %f_rs1b;"
+                        "  add.f32 %f_l0, %f_l0, %f_rs0; add.f32 %f_l1, %f_l1, %f_rs1;"
+                        (cat "  bra L_SM_DONE_" tag ";"))))))
+           ((sb13 !strbuf)
+            (c/push-lines! sb12
+              (list (cat "L_SM1_SUM_" tag ":")
+                    "  mov.f32 %f_rs0, 0f00000000; mov.f32 %f_rs0b, 0f00000000; mov.f32 %f_rs1, 0f00000000; mov.f32 %f_rs1b, 0f00000000;")))
+           ((sb14 !strbuf) (push-sum-pack-go! sb13 0 dst-pfx is-fp8))
+           ((sb15 !strbuf)
+            (c/push-lines! sb14
+              (list "  add.f32 %f_rs0, %f_rs0, %f_rs0b; add.f32 %f_rs1, %f_rs1, %f_rs1b;"
+                    "  add.f32 %f_l0, %f_l0, %f_rs0; add.f32 %f_l1, %f_l1, %f_rs1;"
+                    (cat "  bra L_SM_DONE_" tag ";")
+                    (cat "L_HSTU_" tag ":")
+                    (cat "  cvt.s32.u64 %r_k0, " k0-reg ";")
+                    "  mov.f32 %f_al0, 0f3F800000; mov.f32 %f_al1, 0f3F800000;")))
+           ((sb16 !strbuf) (push-sm-mask-loop! sb15 0 "%f_scale" "0f00000000"))
+           ((sb17 !strbuf) (push-hstu-silu! sb16 0))
+           ((sb18 !strbuf) (push-pack-only-go! sb17 0 dst-pfx is-fp8)))
+      (c/push-ln! sb18 (cat "L_SM_DONE_" tag ":"))))
+
+  ;; Emits 16-tile O accumulator rescale loop.
+  (def- push-rescale-loop! ((sb !strbuf) (nt i64)) -> !strbuf
+    (if (fx>= nt 16)
+      sb
+      (let ((b (fx* 4 nt)))
+        (push-rescale-loop!
+          (c/push-lines! sb
+            (list (cat "  mul.f32 %o_" (str b) ", %o_" (str b) ", %f_al0; mul.f32 %o_" (str (fx+ b 1)) ", %o_" (str (fx+ b 1)) ", %f_al0;")
+                  (cat "  mul.f32 %o_" (str (fx+ b 2)) ", %o_" (str (fx+ b 2)) ", %f_al1; mul.f32 %o_" (str (fx+ b 3)) ", %o_" (str (fx+ b 3)) ", %f_al1;")))
+          (fx+ nt 1)))))
+
+  ;; Emits warp-voted O rescale skip + 64-register multiply for D=128 FA3.
+  (def push-d128-rescale-only! ((sb !strbuf) (tag str)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              (list "  setp.eq.f32 %p_t0, %f_al0, 0f3F800000; setp.eq.f32 %p_t1, %f_al1, 0f3F800000;"
+                    "  and.pred %p_t0, %p_t0, %p_t1; vote.sync.all.pred %p_t0, %p_t0, 0xffffffff;"
+                    (cat "  @%p_t0 bra L_OSKIP_" tag ";"))))
+           ((sb2 !strbuf) (push-rescale-loop! sb1 0)))
+      (c/push-ln! sb2 (cat "L_OSKIP_" tag ":"))))
+
+  ;; Emits circular 3-stage ring counter and phase advance.
+  (def push-d128-adv-stg! ((sb !strbuf) (s-in str) (p-in str) (s-out str) (p-out str)) -> !strbuf
+    (c/push-lines! sb
+      (list (cat "  add.u32 " s-out ", " s-in ", 1; mov.u32 " p-out ", " p-in ";")
+            (cat "  setp.eq.u32 %p0, " s-out ", 3; @%p0 mov.u32 " s-out ", 0; @%p0 xor.b32 " p-out ", " p-out ", 1;"))))
+
+  ;; Emits one unrolled ping-pong KV pipeline step for D=128 FA3.
+  (def push-d128-step! ((sb !strbuf) (tag str) (pv-src str) (pk-dst str) (is-fp8 bool) (s-csv str) (o-csv str)) -> !strbuf
+    (let* ((mb-kf (if is-fp8 16 32))
+           (mb-vf (fx+ mb-kf 24))
+           (mb-ke (fx+ mb-vf 24))
+           (mb-ve (fx+ mb-ke 24))
+           (k-tile-sh (if is-fp8 1024 2048))
+           (v-tile-sh (if is-fp8 1024 2048))
+           ((sb1 !strbuf)
+            (c/push-lines! sb
+              '("  @!%p_is_wg1 bar.sync 1, 256;"
+                "  @%p_is_wg1  bar.sync 2, 256;"
+                "  add.u64 %rd_tnxt, %rd_tile, 1;")))
+           ((sb2 !strbuf) (push-d128-adv-stg! sb1 "%r_stg" "%r_ph" "%r_stg2" "%r_ph2"))
+           ((sb3 !strbuf)
+            (c/push-ln! sb2 (cat "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-kf) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb4 !strbuf) (c/push-mbar-wait! sb3 (cat "L_WKF_" tag) "%r_mb_cur" "%r_ph2"))
+           ((sb5 !strbuf)
+            (c/push-lines! sb4
+              (list (cat "  mul.lo.u32 %r_t1, %r_stg2, " (str k-tile-sh) "; cvt.u64.u32 %rd_t0, %r_t1;")
+                    "  add.u64 %rd_dk_cur, %rd_dk0, %rd_t0;")))
+           ((sb6 !strbuf) (push-d128-qk! sb5 is-fp8 s-csv))
+           ((sb7 !strbuf) (if is-fp8 sb6 (push-d128-rescale-only! sb6 tag)))
+           ((sb8 !strbuf)
+            (c/push-ln! sb7 (cat "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-vf) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb9 !strbuf) (c/push-mbar-wait! sb8 (cat "L_WVF_" tag) "%r_mb_cur" "%r_ph"))
+           ((sb10 !strbuf)
+            (c/push-lines! sb9
+              (list (cat "  mul.lo.u32 %r_t1, %r_stg, " (str v-tile-sh) "; cvt.u64.u32 %rd_t0, %r_t1;")
+                    "  add.u64 %rd_dv_cur, %rd_dv0, %rd_t0;")))
+           ((sb11 !strbuf) (push-d128-pv! sb10 pv-src is-fp8 o-csv))
+           ((sb12 !strbuf)
+            (c/push-lines! sb11
+              (list "  @!%p_is_wg1 bar.arrive 2, 256;"
+                    "  @%p_is_wg1  bar.arrive 1, 256;"
+                    "  wgmma.wait_group.sync.aligned 1;"
+                    (cat "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-ke) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")
+                    "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                    "  mul.lo.u64 %rd_k1, %rd_tnxt, 128;")))
+           ((sb13 !strbuf) (push-d128-sm1-and-pack! sb12 tag "%rd_k1" pk-dst is-fp8))
+           ((sb14 !strbuf)
+            (c/push-lines! sb13
+              (list "  wgmma.wait_group.sync.aligned 0;"
+                    (cat "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-ve) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")
+                    "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+           ((sb15 !strbuf) (if is-fp8 (push-d128-rescale-only! sb14 tag) sb14)))
+      (c/push-lines! sb15
+        '("  mov.u64 %rd_tile, %rd_tnxt;"
+          "  mov.u32 %r_stg, %r_stg2; mov.u32 %r_ph, %r_ph2;"))))
+
+  ;; Emits 16 streaming global output stores for one row in D=128 FA3 epilogue.
+  (def- push-ep-row! ((sb !strbuf) (nt i64) (q-base i64) (inv-r str) (ob str) (out-dt str)) -> !strbuf
+    (if (fx>= nt 16)
+      sb
+      (let* ((o0 (cat "%o_" (str (fx+ (fx* 4 nt) q-base))))
+             (o1 (cat "%o_" (str (fx+ (fx+ (fx* 4 nt) q-base) 1))))
+             (ls (if (equal out-dt "bf16")
+                   (let ((off (str (fx* nt 16)))
+                         (off2 (str (fx+ (fx* nt 16) 2))))
+                     (list (cat "  mul.f32 " o0 ", " o0 ", " inv-r "; mul.f32 " o1 ", " o1 ", " inv-r "; cvt.rn.bf16x2.f32 %r_v0, " o1 ", " o0 ";")
+                           (cat "  @%p_oaln st.global.cs.b32 [" ob "+" off "], %r_v0;")
+                           (cat "  @!%p_oaln mov.b32 {%h0, %h1}, %r_v0; @!%p_oaln st.global.cs.b16 [" ob "+" off "], %h0; @!%p_oaln st.global.cs.b16 [" ob "+" off2 "], %h1;")))
+                   (let ((off (str (fx* nt 8)))
+                         (off1 (str (fx+ (fx* nt 8) 1))))
+                     (list (cat "  mul.f32 " o0 ", " o0 ", " inv-r "; mul.f32 " o1 ", " o1 ", " inv-r "; cvt.rn.satfinite.e4m3x2.f32 %h0, " o1 ", " o0 ";")
+                           (cat "  @%p_oaln st.global.cs.b16 [" ob "+" off "], %h0;")
+                           (cat "  @!%p_oaln cvt.u32.u16 %r_v0, %h0; @!%p_oaln st.global.cs.u8 [" ob "+" off "], %r_v0; @!%p_oaln shr.u32 %r_v0, %r_v0, 8; @!%p_oaln st.global.cs.u8 [" ob "+" off1 "], %r_v0;"))))))
+        (push-ep-row! (c/push-lines! sb ls) (fx+ nt 1) q-base inv-r ob out-dt))))
+
+  ;; Emits complete D=128 FA3 epilogue (jagged + dense BSHD LSE, optional norm, streaming O stores).
+  (def push-d128-epilogue! ((sb !strbuf) (is-fp8 bool) (out-dt str)) -> !strbuf
+    (let* ((lse-sub8 (if is-fp8 " @%p_l0v sub.f32 %ft0, %ft0, 0f41000000;" ""))
+           (lse-sub8-1 (if is-fp8 " @%p_l1v sub.f32 %ft0, %ft0, 0f41000000;" ""))
+           (o-al-mask (if (equal out-dt "bf16") "3" "1"))
+           (sh-bf16 (if (equal out-dt "bf16") "shl.b64 %rd_ob0, %rd_ob0, 1; " ""))
+           (sh-bf16-1 (if (equal out-dt "bf16") "shl.b64 %rd_ob1, %rd_ob1, 1; " ""))
+           (ep-end (if is-fp8 "L_DONE" "L_C_NEXT_W"))
+           ((sb1 !strbuf)
+            (c/push-lines! sb
+              (list "  ld.param.u64 %rd_out, [p_out]; ld.param.u64 %rd_lse, [p_lse];"
+                    "  ld.param.u64 %rd_cuk, [p_cu_k]; ld.param.f32 %f_osc, [p_out_scale];"
+                    "  ld.param.s64 %rds_t, [p_total_q]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rd_totQ, %rds_t;"
+                    "  ld.param.s64 %rds_t, [p_H]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rd_H, %rds_t;"
+                    "  cvt.u64.u32 %rd_ql0, %r_ql0; add.u64 %rd_ql1, %rd_ql0, 8;"
+                    "  cvt.u64.u32 %rd_qr0, %r_qr0; add.u64 %rd_qr1, %rd_qr0, 8;"
+                    "  cvt.u64.u32 %rd_b, %r_b32; cvt.u64.u32 %rd_h, %r_h32; cvt.u64.u32 %rd_qlen, %r_qlen32;"
+                    "  setp.lt.u64 %p_r0, %rd_ql0, %rd_qlen; setp.lt.u64 %p_r1, %rd_ql1, %rd_qlen;"
+                    "  shfl.sync.bfly.b32 %ft0, %f_l0, 2, 31, 0xffffffff; add.f32 %f_l0, %f_l0, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %f_l0, 1, 31, 0xffffffff; add.f32 %f_l0, %f_l0, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %f_l1, 2, 31, 0xffffffff; add.f32 %f_l1, %f_l1, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %f_l1, 1, 31, 0xffffffff; add.f32 %f_l1, %f_l1, %ft0;"
+                    "  setp.gtu.f32 %p_l0v, %f_l0, 0f00000000; setp.gtu.f32 %p_l1v, %f_l1, 0f00000000;"
+                    "  mov.f32 %f_inv0, 0f00000000; mov.f32 %f_inv1, 0f00000000;"
+                    "  @%p_l0v rcp.rn.f32 %f_inv0, %f_l0; @%p_l1v rcp.rn.f32 %f_inv1, %f_l1;"
+                    "  mov.f32 %f_rinv0, %f_inv0; mov.f32 %f_rinv1, %f_inv1;"
+                    "  selp.f32 %f_inv0, %f_osc, %f_inv0, %p_hstu; selp.f32 %f_inv1, %f_osc, %f_inv1, %p_hstu;"
+                    "  @!%p_hstu mul.f32 %f_inv0, %f_inv0, %f_osc; @!%p_hstu mul.f32 %f_inv1, %f_inv1, %f_osc;"
+                    "  mov.u32 %r_t0, %tid.x; and.b32 %r_csub, %r_t0, 3; shl.b32 %r_csub2, %r_csub, 1;"
+                    "  setp.eq.u32 %p_c0, %r_csub, 0; setp.ne.u64 %p_lse, %rd_lse, 0;"
+                    "  and.pred %p_lse, %p_lse, %p_c0; not.pred %p_t1, %p_hstu; and.pred %p_lse, %p_lse, %p_t1;"
+                    "  setp.ne.u64 %p_norm, %rd_cuk, 0; and.pred %p_norm, %p_norm, %p_dense;"
+                    "  and.pred %p_norm, %p_norm, %p_c0; and.pred %p_norm, %p_norm, %p_t1;"
+                    "  and.pred %p_t1, %p_lse, %p_r0; @!%p_t1 bra L_SNRM0;"
+                    "  mov.f32 %ft0, 0fFF800000;"
+                    (cat "  @%p_l0v lg2.approx.f32 %ft0, %f_l0;" lse-sub8 " @%p_l0v add.f32 %ft0, %ft0, %f_m0; @%p_l0v mul.f32 %ft0, %ft0, 0f3F317218;")
+                    "  mad.lo.u64 %rd_t0, %rd_h, %rd_totQ, %rd_qr0;"
+                    "  @%p_dense mad.lo.u64 %rd_idx, %rd_b, %rd_H, %rd_h; @%p_dense mad.lo.u64 %rd_t0, %rd_idx, %rd_qlen, %rd_ql0;"
+                    "  shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_t0, %rd_lse, %rd_t0; st.global.cs.f32 [%rd_t0], %ft0;"
+                    "L_SNRM0:"
+                    "  and.pred %p_t1, %p_norm, %p_r0; @!%p_t1 bra L_SLSE1;"
+                    "  mov.f32 %ft0, 0fFF800000; @%p_l0v mul.f32 %ft0, %f_m0, 0f3F317218;"
+                    "  mad.lo.u64 %rd_idx, %rd_b, %rd_H, %rd_h; mad.lo.u64 %rd_t0, %rd_idx, %rd_qlen, %rd_ql0;"
+                    "  shl.b64 %rd_t0, %rd_t0, 3; add.u64 %rd_t0, %rd_cuk, %rd_t0;"
+                    "  st.global.cs.v2.f32 [%rd_t0], {%ft0, %f_rinv0};"
+                    "L_SLSE1:"
+                    "  and.pred %p_t1, %p_lse, %p_r1; @!%p_t1 bra L_SNRM1;"
+                    "  mov.f32 %ft0, 0fFF800000;"
+                    (cat "  @%p_l1v lg2.approx.f32 %ft0, %f_l1;" lse-sub8-1 " @%p_l1v add.f32 %ft0, %ft0, %f_m1; @%p_l1v mul.f32 %ft0, %ft0, 0f3F317218;")
+                    "  mad.lo.u64 %rd_t0, %rd_h, %rd_totQ, %rd_qr1;"
+                    "  @%p_dense mad.lo.u64 %rd_idx, %rd_b, %rd_H, %rd_h; @%p_dense mad.lo.u64 %rd_t0, %rd_idx, %rd_qlen, %rd_ql1;"
+                    "  shl.b64 %rd_t0, %rd_t0, 2; add.u64 %rd_t0, %rd_lse, %rd_t0; st.global.cs.f32 [%rd_t0], %ft0;"
+                    "L_SNRM1:"
+                    "  and.pred %p_t1, %p_norm, %p_r1; @!%p_t1 bra L_SO0;"
+                    "  mov.f32 %ft0, 0fFF800000; @%p_l1v mul.f32 %ft0, %f_m1, 0f3F317218;"
+                    "  mad.lo.u64 %rd_idx, %rd_b, %rd_H, %rd_h; mad.lo.u64 %rd_t0, %rd_idx, %rd_qlen, %rd_ql1;"
+                    "  shl.b64 %rd_t0, %rd_t0, 3; add.u64 %rd_t0, %rd_cuk, %rd_t0;"
+                    "  st.global.cs.v2.f32 [%rd_t0], {%ft0, %f_rinv1};"
+                    "L_SO0:"
+                    (cat "  and.b64 %rd_t0, %rd_out, " o-al-mask "; setp.eq.u64 %p_oaln, %rd_t0, 0;")
+                    "  @!%p_r0 bra L_SO1;"
+                    "  mad.lo.u64 %rd_ob0, %rd_qr0, %rd_H, %rd_h; shl.b64 %rd_ob0, %rd_ob0, 7; cvt.u64.u32 %rd_t0, %r_csub2;"
+                    (cat "  add.u64 %rd_ob0, %rd_ob0, %rd_t0; " sh-bf16 "add.u64 %rd_ob0, %rd_out, %rd_ob0;"))))
+           ((sb2 !strbuf) (push-ep-row! sb1 0 0 "%f_inv0" "%rd_ob0" out-dt))
+           ((sb3 !strbuf)
+            (c/push-lines! sb2
+              (list "L_SO1:"
+                    (cat "  @!%p_r1 bra " ep-end ";")
+                    "  mad.lo.u64 %rd_ob1, %rd_qr1, %rd_H, %rd_h; shl.b64 %rd_ob1, %rd_ob1, 7; cvt.u64.u32 %rd_t0, %r_csub2;"
+                    (cat "  add.u64 %rd_ob1, %rd_ob1, %rd_t0; " sh-bf16-1 "add.u64 %rd_ob1, %rd_out, %rd_ob1;")))))
+      (push-ep-row! sb3 0 2 "%f_inv1" "%rd_ob1" out-dt))))

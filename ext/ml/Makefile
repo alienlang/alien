@@ -23,9 +23,16 @@ test-bmm-ex:
 	"$$d/test_rt_bmm_ex" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cublas.log"
 
 test-jagged-bmm-attn:
-	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror $(LDFLAGS) \
-		test_rt_cuda_jagged_bmm_attn.c $(LDLIBS) -o build/test_rt_cuda_jagged_bmm_attn
+	@set -eu; \
+	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
+		printf '[SKIP] jagged-bmm-attn: %s not found\n' '$(firstword $(CC))'; exit 0; \
+	fi; \
+	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] jagged-bmm-attn: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d" --only jagged-bmm-attn; \
+	mkdir -p build; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
+		test_rt_cuda_jagged_bmm_attn.c $(LDLIBS) -o build/test_rt_cuda_jagged_bmm_attn; \
 	./build/test_rt_cuda_jagged_bmm_attn
 
 test-pinned-async-lt:
@@ -55,10 +62,11 @@ test-sm90a-wgmma:
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] sm90a-wgmma mock CUDA requires Linux\n'; exit 0; fi; \
 	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
-	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
-	"$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
+	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
@@ -72,9 +80,10 @@ test-hopper-soc:
 		printf '[SKIP] hopper-soc: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] hopper-soc: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
-	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
-	"$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
+	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d" --only sm90a; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
 		test_rt_hopper_soc.c rt_cuda_hopper_soc.c -o "$$d/test_rt_hopper_soc" -pthread -ldl -lm $(LDLIBS); \
 	"$$d/test_rt_hopper_soc"
