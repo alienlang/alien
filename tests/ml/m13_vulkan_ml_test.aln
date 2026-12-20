@@ -49,9 +49,12 @@
         "VkDescriptorSetLayout" "VkCommandBuffer" "PFN_vkGetInstanceProcAddr" "RT_VULKAN_ERR_OVERFLOW"))
     (expect-all! "rt_vulkan_spirv.h" spv
       (list "0x07230203u" "0x00010000u" "SpvOpCapability" "SpvExecModelGLCompute" "SpvExecModeLocalSize"
-        "SpvSCStorageBuffer" "SpvSCPushConstant" "SPV_KHR_storage_buffer_storage_class" "rt_spv_verify_layout"
-        "rt_spv_verify_flow" "rt_spv_verify_interface" "section order violation (spec 2.4)"
-        "5.42101086242752217e-20f"))
+        "SpvSCStorageBuffer" "SpvSCPushConstant" "rt_spv_verify_layout"
+        "rt_spv_verify_flow" "rt_spv_verify_interface" "section order violation (spec 2.4)"))
+    (expect-contains! "emit_vulkan_spirv_core.aln" (read-file "ext/ml/kernels/emit_vulkan_spirv_core.aln")
+      "SPV_KHR_storage_buffer_storage_class")
+    (expect-contains! "emit_vulkan_spirv.aln" (read-file "ext/ml/kernels/emit_vulkan_spirv.aln")
+      "(c/spv-cf-bits (cdr rif) 528482304)")
     (expect-all! "m13_vulkan_driver.c" drv
       (list "rt_vulkan_add_f32(g_ctx" "rt_vulkan_swiglu_f32(g_ctx" "rt_vulkan_rmsnorm_f32(g_ctx"
         "rt_vulkan_softmax_f32(g_ctx" "rt_vulkan_rope_f32(g_ctx" "rt_vulkan_gemm_f32(g_ctx"
@@ -71,18 +74,30 @@
     (print "[PASS] Static audit: dlopen loader, Vulkan ABI, SPIR-V verifier, 8-op driver, SDK-free runtime dispatch")
     t))
 
+;; Emits the Pure-Alien SPIR-V 1.0 shader overlay into dir/spv_gen and returns the compiler flags.
+(def- gen-spirv-flags! ((dir str) (timer str)) -> (list str) (!fs !exec)
+  (let* ((gen-dir (sh/path-join dir "spv_gen"))
+         (_mk (sh/mkdir-p gen-dir))
+         (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
+                   ((not (null (sh/which "alien-run"))) (str (sh/which "alien-run")))
+                   (t "alien-run"))))
+    (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" gen-dir "--only" "vulkan-spirv"))
+    (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir))))
+
 ;; Returns the strict C11 flag list shared by every native build of the driver.
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"))
+(def- strict-flags ((gen-flags (list str))) -> (list str)
+  (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
+          gen-flags))
 
 ;; Returns the driver + backend source pair compiled into every test executable.
 (def- driver-srcs () -> (list str)
   (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c"))
 
 ;; Builds the driver with `cc` plus extra flags, runs it and returns its output after checking the pass marker.
-(def- build-and-run! ((dir str) (cc str) (tag str) (extra (list str)) (timer str)) -> str (!io !exec)
+(def- build-and-run! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!io !exec)
   (let ((exe (sh/path-join dir (cat "m13-vulkan-" tag))))
-    (checked! timer "180" (append (list cc) (strict-flags) extra (driver-srcs) (list "-o" exe "-ldl" "-lm")))
+    (checked! timer "180" (append (list cc) (strict-flags gen-flags) extra (driver-srcs) (list "-o" exe "-ldl" "-lm")))
     (let ((out (checked! timer "600" (list exe))))
       (expect-contains! (cat tag " driver") out "failures=0")
       (expect-contains! (cat tag " driver") out "M13_VULKAN_DRIVER_PASSED")
@@ -99,27 +114,27 @@
   t)
 
 ;; Runs the gcc and clang strict builds plus the UBSan trap-mode builds of the full driver.
-(def- run-native-builds! ((dir str) (gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !exec)
+(def- run-native-builds! ((dir str) (gcc-bin any) (clang-bin any) (gen-flags (list str)) (timer str)) -> bool (!io !exec)
   (if (null gcc-bin)
     (print "[SKIP] gcc -Werror driver build: gcc not found")
     (let* ((gcc (str gcc-bin))
-           (out (build-and-run! dir gcc "gcc" (list) timer)))
+           (out (build-and-run! dir gcc "gcc" gen-flags (list) timer)))
       (print "[PASS] gcc -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels), FTZ+DAZ RMSNorm 3e38")
       (report-live! "gcc" out)
-      (build-and-run! dir gcc "gcc-ubsan"
+      (build-and-run! dir gcc "gcc-ubsan" gen-flags
         (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-undefined-trap-on-error") timer)
       (print "[PASS] gcc UBSan trap mode (-fsanitize=undefined,float-divide-by-zero)")))
   (if (null clang-bin)
     (print "[SKIP] clang -Werror driver build: clang not found")
     (let* ((clang (str clang-bin))
-           (out (build-and-run! dir clang "clang" (list) timer)))
+           (out (build-and-run! dir clang "clang" gen-flags (list) timer)))
       (print "[PASS] clang -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels), FTZ+DAZ RMSNorm 3e38")
       (report-live! "clang" out)
-      (build-and-run! dir clang "clang-ubsan"
+      (build-and-run! dir clang "clang-ubsan" gen-flags
         (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-trap=undefined,float-divide-by-zero") timer)
       (print "[PASS] clang UBSan trap mode (-fsanitize-trap=undefined,float-divide-by-zero)")
       (checked! timer "120"
-        (append (list clang) (strict-flags) (list "-Wpedantic" "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "rvo.o"))))
+        (append (list clang) (strict-flags gen-flags) (list "-Wpedantic" "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "rvo.o"))))
       (print "[PASS] clang -Wpedantic -Werror -c ext/ml/rt_vulkan_ops.c (no Vulkan SDK headers)")))
   t)
 
@@ -136,21 +151,21 @@
     shim))
 
 ;; Cross-compiles the backend and driver for AArch64 Linux (Mali / Adreno class SoCs) with host clang.
-(def- verify-aarch64-cross! ((dir str) (clang-bin any) (timer str)) -> bool (!io !fs-ro !fs !exec)
+(def- verify-aarch64-cross! ((dir str) (clang-bin any) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (if (null clang-bin)
     (print "[SKIP] AArch64 cross-compile: clang not found")
     (let ((shim (write-aarch64-shim! dir)) (clang (str clang-bin)))
       (checked! timer "120"
-        (append (list clang "--target=aarch64-linux-gnu") (strict-flags)
+        (append (list clang "--target=aarch64-linux-gnu") (strict-flags gen-flags)
           (list (cat "-I" shim) "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "rvo-a64.o"))))
       (checked! timer "120"
-        (append (list clang "--target=aarch64-linux-gnu") (strict-flags)
+        (append (list clang "--target=aarch64-linux-gnu") (strict-flags gen-flags)
           (list (cat "-I" shim) "-c" "tests/ml/fixtures/m13_vulkan_driver.c" "-o" (sh/path-join dir "drv-a64.o"))))
       (print "[PASS] clang --target=aarch64-linux-gnu -Werror: backend + driver (LP64 Vulkan ABI layout pins)")))
   t)
 
 ;; Builds the full driver with the Android NDK aarch64-linux-android26-clang when $ANDROID_NDK_HOME is set.
-(def- verify-android-ndk! ((dir str) (timer str)) -> bool (!io !fs-ro !exec)
+(def- verify-android-ndk! ((dir str) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !exec)
   (let ((ndk (sh/getenv "ANDROID_NDK_HOME")))
     (if (null ndk)
       (print "[SKIP] Android NDK aarch64-linux-android26-clang build: $ANDROID_NDK_HOME not set")
@@ -161,7 +176,7 @@
           (print "[SKIP] Android NDK build: aarch64-linux-android26-clang not found under $ANDROID_NDK_HOME")
           (progn
             (checked! timer "300"
-              (append (list cc) (strict-flags) (driver-srcs) (list "-o" (sh/path-join dir "m13-vulkan-android") "-ldl" "-lm")))
+              (append (list cc) (strict-flags gen-flags) (driver-srcs) (list "-o" (sh/path-join dir "m13-vulkan-android") "-ldl" "-lm")))
             (print "[PASS] Android NDK aarch64-linux-android26-clang -Werror: dlopen(libvulkan.so) backend + driver"))))))
   t)
 
@@ -174,7 +189,7 @@
       (spirv-val-all! val spv-dir (cdr names) timer))))
 
 ;; Dumps all 11 emitted modules and validates each with spirv-val when it is installed.
-(def- verify-spirv-val! ((dir str) (cc any) (timer str)) -> bool (!io !fs-ro !fs !exec)
+(def- verify-spirv-val! ((dir str) (cc any) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (let ((val (sh/which "spirv-val")))
     (cond
       ((null val) (print "[SKIP] spirv-val --target-env vulkan1.1: spirv-val not found"))
@@ -183,7 +198,7 @@
        (let ((exe (sh/path-join dir "m13-vulkan-dump"))
              (spv-dir (sh/path-join dir "spv")))
          (sh/mkdir-p spv-dir)
-         (checked! timer "180" (append (list (str cc)) (strict-flags) (driver-srcs) (list "-o" exe "-ldl" "-lm")))
+         (checked! timer "180" (append (list (str cc)) (strict-flags gen-flags) (driver-srcs) (list "-o" exe "-ldl" "-lm")))
          (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 15")
          (spirv-val-all! (str val) spv-dir
            (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32"
@@ -196,7 +211,7 @@
   t)
 
 ;; Verifies rt_vulkan_ops.c clamps driver-returned extension counts above RT_VK_MAX_EXTS without OOB read.
-(def- verify-ext-count-clamp! ((dir str) (cc any) (timer str)) -> bool (!io !fs-ro !fs !exec)
+(def- verify-ext-count-clamp! ((dir str) (cc any) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (if (null cc)
     t
     (let* ((fake-c (sh/path-join dir "fake_vk_ext.c"))
@@ -223,7 +238,7 @@
              "  RtVulkanStatus st = rt_vulkan_init_ex(&ctx, argc > 1 ? argv[1] : NULL, err, sizeof(err));\n"
              "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL) ? 0 : 1;\n}\n"))
       (checked! timer "60" (list (str cc) "-std=c11" "-O1" "-g" "-shared" "-fPIC" fake-c "-o" fake-so))
-      (checked! timer "60" (append (list (str cc)) (strict-flags) (list "-g" drv-c "ext/ml/rt_vulkan_ops.c" "-o" drv-exe "-ldl" "-lm")))
+      (checked! timer "60" (append (list (str cc)) (strict-flags gen-flags) (list "-g" drv-c "ext/ml/rt_vulkan_ops.c" "-o" drv-exe "-ldl" "-lm")))
       (checked! timer "60" (list drv-exe fake-so))
       (if (null vg)
         (print "[SKIP] Vulkan extension-count clamp Valgrind check: valgrind not found")
@@ -231,6 +246,154 @@
           (checked! timer "120" (list (str vg) "--leak-check=full" "--error-exitcode=1" drv-exe fake-so))
           (print "[PASS] Valgrind: Vulkan extension-count clamp rejects VK_INCOMPLETE n_ext > RT_VK_MAX_EXTS with 0 OOB reads")))
       t)))
+
+;; Verifies PTX-only builds (ALIEN_ML_HAVE_GENERATED_PTX without ALIEN_ML_HAVE_GENERATED_SPIRV)
+;; compile with no SPIR-V header present and fail closed with RT_VULKAN_ERR_UNAVAILABLE.
+(def- verify-no-spirv-unavailable! ((dir str) (cc any) (timer str)) -> bool (!io !fs-ro !fs !exec)
+  (if (null cc)
+    t
+    (let* ((empty-inc (sh/path-join dir "ptx_only_empty_inc"))
+           (drv-c (sh/path-join dir "no_spirv_drv.c"))
+           (drv-exe (sh/path-join dir "no_spirv_drv")))
+      (sh/mkdir-p empty-inc)
+      (write-file drv-c
+        (cat "#include <stdio.h>\n#include <string.h>\n#include \"rt_vulkan_ops.h\"\n"
+             "int main(void){\n"
+             "  RtVulkanCtx *ctx = NULL; char err[256] = {0};\n"
+             "  RtVulkanStatus st = rt_vulkan_init_ex(&ctx, \"/nonexistent\", err, sizeof(err));\n"
+             "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL && strstr(err, \"SPIR-V\") != NULL) ? 0 : 1;\n}\n"))
+      (checked! timer "60"
+        (list (str cc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+              "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" empty-inc) "-I." "-Iext/ml"
+              drv-c "ext/ml/rt_vulkan_ops.c" "-o" drv-exe "-ldl" "-lm"))
+      (checked! timer "60" (list drv-exe))
+      (print "[PASS] PTX-only build without ALIEN_ML_HAVE_GENERATED_SPIRV compiles cleanly and fails closed with RT_VULKAN_ERR_UNAVAILABLE")
+      t)))
+
+;; Asserts a leaf-builder negative invocation exits non-zero, publishes no output, and prints needle.
+(def- expect-leaf-reject! ((label str) (res any) (out-path str) (needle str)) -> bool (!fs-ro)
+  (let ((rc (at res 0))
+        (diag (cat (at res 1) (at res 2))))
+    (if (fx= rc 0)
+      (error (cat "build_fs_leaf_obj.aln unexpectedly succeeded for " label)) t)
+    (if (and (fx> (len out-path) 0) (sh/file-p out-path))
+      (error (cat "build_fs_leaf_obj.aln published output on rejected " label ": " out-path)) t)
+    (expect-contains! (cat "build_fs_leaf_obj.aln " label) diag needle)
+    t))
+
+;; Verifies build_fs_leaf_obj.aln rejects relocation-only and undefined-symbol-only ELF objects
+;; on both elf64 and macho64 paths plus EISDIR renames, asserting exact diagnostics and 0 leaked temps.
+(def- verify-leaf-builder-rejects-reloc! ((dir str) (cc any) (timer str)) -> bool (!io !fs-ro !fs !exec)
+  (let ((alien (if (sh/exec-p "build/alien") "build/alien" (let ((w (sh/which "alien"))) (if (null w) "" (str w)))))
+        (arun (if (sh/exec-p "build/alien-run") "build/alien-run" (let ((w (sh/which "alien-run"))) (if (null w) "" (str w)))))
+        (ver (if (sh/exec-p "build/alien-ir-verify") "build/alien-ir-verify" (let ((w (sh/which "alien-ir-verify"))) (if (null w) "" (str w))))))
+    (if (or (null cc) (fx= (len alien) 0) (fx= (len arun) 0) (fx= (len ver) 0))
+      (progn
+        (print "[SKIP] build_fs_leaf_obj.aln negative audit: cc, alien, alien-run, or alien-ir-verify not found")
+        t)
+      (let* ((sub (sh/path-join dir "leaf_reloc_neg"))
+             (rel-o (sh/path-join sub "reloc_only.o"))
+             (und-o (sh/path-join sub "undef_only.o"))
+             (patch-c (sh/path-join sub "mk_bad_elf.c"))
+             (patch-exe (sh/path-join sub "mk_bad_elf"))
+             (good-o (sh/path-join sub "good.o"))
+             (good-mir (sh/path-join sub "good.mir"))
+             (stub-rel (sh/path-join sub "stub_reloc.sh"))
+             (stub-und (sh/path-join sub "stub_undef.sh"))
+             (out-rel-elf (sh/path-join sub "pub_rel_elf.o"))
+             (out-rel-mac (sh/path-join sub "pub_rel_mac.o"))
+             (out-und-elf (sh/path-join sub "pub_und_elf.o"))
+             (out-und-mac (sh/path-join sub "pub_und_mac.o"))
+             (dir-out (sh/path-join sub "eisdir.o")))
+        (sh/mkdir-p sub)
+        (sh/mkdir-p dir-out)
+        ;; Build a valid host-independent ELF64 leaf object with build/alien (--target x86-64-none), then
+        ;; derive two host-independent ELF64 negative fixtures directly from it (works on Linux and Darwin):
+        ;;   1) reloc_only.o: appends one non-empty SHT_RELA section header (0 undefined symbols).
+        ;;   2) undef_only.o: sets the first STB_GLOBAL symbol's st_shndx to SHN_UNDEF (0 relocations).
+        (checked! timer "60"
+          (list alien "--target" "x86-64-none" "-O2" "--file" "ext/ml/vlm/vlm_arena_leaves.aln"
+                "--quoted-def" "xa-vlm-arena-leaves-src" "--trap-mode" "inline"
+                "--out-obj" good-o "--emit-mir" good-mir "--verify-ir"))
+        (write-file patch-c
+          (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+               "int main(int argc, char **argv){\n"
+               "  if(argc!=4) return 1;\n"
+               "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 2;\n"
+               "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);\n"
+               "  unsigned char *b=malloc((size_t)n); if(!b||fread(b,1,(size_t)n,f)!=(size_t)n) return 3; fclose(f);\n"
+               "  uint64_t shoff; uint16_t shent, shnum;\n"
+               "  memcpy(&shoff,b+40,8); memcpy(&shent,b+58,2); memcpy(&shnum,b+60,2);\n"
+               "  if(shent!=64||shnum==0) return 4;\n"
+               "  /* 1) reloc_only.o: append 24B zero payload + relocated shdr table with extra SHT_RELA */\n"
+               "  size_t rel_sz=(size_t)n+24+(size_t)(shnum+1)*64;\n"
+               "  unsigned char *r=calloc(1,rel_sz); if(!r) return 5;\n"
+               "  memcpy(r,b,(size_t)n);\n"
+               "  uint64_t new_shoff=(uint64_t)n+24; uint16_t new_shnum=(uint16_t)(shnum+1);\n"
+               "  memcpy(r+40,&new_shoff,8); memcpy(r+60,&new_shnum,2);\n"
+               "  memcpy(r+new_shoff,b+shoff,(size_t)shnum*64);\n"
+               "  unsigned char *ns=r+new_shoff+(size_t)shnum*64;\n"
+               "  uint32_t ty=4; uint64_t off=(uint64_t)n, sz=24, esz=24;\n"
+               "  memcpy(ns+4,&ty,4); memcpy(ns+24,&off,8); memcpy(ns+32,&sz,8); memcpy(ns+56,&esz,8);\n"
+               "  FILE *o1=fopen(argv[2],\"wb\"); if(!o1||fwrite(r,1,rel_sz,o1)!=rel_sz) return 6; fclose(o1); free(r);\n"
+               "  /* 2) undef_only.o: flip first STB_GLOBAL symbol in SHT_SYMTAB to SHN_UNDEF */\n"
+               "  int patched=0;\n"
+               "  for(uint16_t i=0;i<shnum&&!patched;i++){\n"
+               "    unsigned char *s=b+shoff+(size_t)i*64; uint32_t sty; memcpy(&sty,s+4,4);\n"
+               "    if(sty==2){\n"
+               "      uint64_t soff, ssz; memcpy(&soff,s+24,8); memcpy(&ssz,s+32,8);\n"
+               "      for(uint64_t j=0;j+24<=ssz;j+=24){\n"
+               "        unsigned char *sym=b+soff+j;\n"
+               "        if((sym[4]>>4)==1){ uint16_t z=0; memcpy(sym+6,&z,2); patched=1; break; }\n"
+               "      }\n"
+               "    }\n"
+               "  }\n"
+               "  if(!patched) return 7;\n"
+               "  FILE *o2=fopen(argv[3],\"wb\"); if(!o2||fwrite(b,1,(size_t)n,o2)!=(size_t)n) return 8; fclose(o2); free(b);\n"
+               "  return 0;\n}\n"))
+        (checked! timer "60" (list (str cc) "-std=c11" "-O2" patch-c "-o" patch-exe))
+        (checked! timer "60" (list patch-exe good-o rel-o und-o))
+        (write-file stub-rel
+          (cat "#!/bin/sh\nset -eu\no=''; m=''\n"
+               "while [ $# -gt 0 ]; do\n"
+               "  case \"$1\" in --out-obj) o=\"$2\"; shift 2 ;; --emit-mir) m=\"$2\"; shift 2 ;; *) shift ;; esac\n"
+               "done\ncp \"" rel-o "\" \"$o\"\ncp \"" good-mir "\" \"$m\"\n"))
+        (write-file stub-und
+          (cat "#!/bin/sh\nset -eu\no=''; m=''\n"
+               "while [ $# -gt 0 ]; do\n"
+               "  case \"$1\" in --out-obj) o=\"$2\"; shift 2 ;; --emit-mir) m=\"$2\"; shift 2 ;; *) shift ;; esac\n"
+               "done\ncp \"" und-o "\" \"$o\"\ncp \"" good-mir "\" \"$m\"\n"))
+        (checked! timer "30" (list "chmod" "+x" stub-rel stub-und))
+        (let ((r1 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--alien" stub-rel "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
+                                     "--out" out-rel-elf) ""))
+              (r2 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--alien" stub-rel "--verifier" ver "--target" "x86-64-none" "--format" "macho64"
+                                     "--out" out-rel-mac) ""))
+              (r3 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--alien" stub-und "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
+                                     "--out" out-und-elf) ""))
+              (r4 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--alien" stub-und "--verifier" ver "--target" "x86-64-none" "--format" "macho64"
+                                     "--out" out-und-mac) ""))
+              (r5 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--alien" alien "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
+                                     "--out" dir-out) "")))
+          (expect-leaf-reject! "reloc-only elf64" r1 out-rel-elf "non-empty relocation section refused")
+          (expect-leaf-reject! "reloc-only macho64" r2 out-rel-mac "non-empty relocation section refused")
+          (expect-leaf-reject! "undef-only elf64" r3 out-und-elf "undefined symbol refused")
+          (expect-leaf-reject! "undef-only macho64" r4 out-und-mac "undefined symbol refused")
+          (expect-leaf-reject! "EISDIR rename" r5 "" "atomic rename failed")
+          (let ((leaked (sh/exec-cmd (list "sh" "-c" (cat "ls \"" sub "\"/*.tmp.* 2>/dev/null || true")) "")))
+            (if (fx> (len (at leaked 1)) 0)
+              (error (cat "build_fs_leaf_obj.aln leaked temp files: " (at leaked 1))) t))
+          (print "[PASS] build_fs_leaf_obj.aln rejects reloc-only, undef-only (ELF64 & Mach-O 64), and EISDIR rename with exact diagnostics and 0 leaked temps")
+          t)))))
 
 ;; Entrypoint: static audit, strict native/UBSan builds, cross builds and spirv-val, then the pass marker.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
@@ -245,10 +408,13 @@
       (t
        (sh/with-temp-dir "m13-vulkan"
          (lambda ((dir str))
-           (run-native-builds! dir gcc clang (str timer))
-           (verify-ext-count-clamp! dir (if (null gcc) clang gcc) (str timer))
-           (verify-aarch64-cross! dir clang (str timer))
-           (verify-android-ndk! dir (str timer))
-           (verify-spirv-val! dir (if (null cc) (if (null gcc) clang gcc) cc) (str timer))))))
+           (let ((gen-flags (gen-spirv-flags! dir (str timer))))
+             (run-native-builds! dir gcc clang gen-flags (str timer))
+             (verify-no-spirv-unavailable! dir (if (null gcc) clang gcc) (str timer))
+             (verify-leaf-builder-rejects-reloc! dir (if (null gcc) clang gcc) (str timer))
+             (verify-ext-count-clamp! dir (if (null gcc) clang gcc) gen-flags (str timer))
+             (verify-aarch64-cross! dir clang gen-flags (str timer))
+             (verify-android-ndk! dir gen-flags (str timer))
+             (verify-spirv-val! dir (if (null cc) (if (null gcc) clang gcc) cc) gen-flags (str timer)))))))
     (print "M13_VULKAN_ML_PASSED")
     0))

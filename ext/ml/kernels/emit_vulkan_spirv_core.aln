@@ -1,0 +1,435 @@
+;;; ext/ml/kernels/emit_vulkan_spirv_core.aln -- Pure (--caps none) SPIR-V 1.0 builder & structured CFG core.
+;;; Emits exact SPIR-V 1.0 compute shader word streams matching the Clang-built baseline C emitter bit-for-bit.
+
+(module emit_vulkan_spirv_core
+  (import str :as s)
+  (export spv-begin spv-id spv-put spv-ins spv-ins-str spv-ptr-t spv-const spv-cu spv-cf-bits
+          spv-ssbo spv-push-block spv-bi-var spv-wg-arr spv-fn-begin spv-local
+          spv-op1 spv-op2 spv-sel spv-ext1 spv-ext2 spv-fma spv-ld spv-st spv-bi spv-pc
+          spv-sb-ptr spv-ldf spv-stf spv-ldu spv-stu spv-wg-ptr spv-v2f32
+          spv-barrier spv-label spv-br spv-for-begin spv-for-end spv-if spv-else spv-endif
+          spv-finish spv-tree-reduce spv-wg-reduce spv-grid-loop spv-lane-loop spv-group-loop
+          spv-facc format-u32-array)
+
+  ;; Masks x to unsigned 32-bit integer.
+  (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+  ;; Appends one u32 word to section sec-idx (0..10) in builder state b.
+  (def spv-put ((b any) (sec-idx i64) (w i64)) -> any
+    (let* ((secs (get b "sec"))
+           (cur (at secs sec-idx)))
+      (put b "sec" (put secs sec-idx (cons (u32 w) cur)))))
+
+  ;; Appends a list of u32 words to section sec-idx in order.
+  (def- spv-put-list ((b any) (sec-idx i64) (ws (list i64))) -> any
+    (if (null ws) b (spv-put-list (spv-put b sec-idx (car ws)) sec-idx (cdr ws))))
+
+  ;; Allocates the next SPIR-V SSA id; returns (cons id b1).
+  (def spv-id ((b any)) -> (pair i64 any)
+    (let ((id (get b "nid")))
+      (cons id (put b "nid" (fx+ id 1)))))
+
+  ;; Emits one SPIR-V instruction with opcode op and operand list args into section sec-idx.
+  (def spv-ins ((b any) (sec-idx i64) (op i64) (args (list i64))) -> any
+    (let ((hdr (fxor (fxshl (fx+ (length args) 1) 16) op)))
+      (spv-put-list (spv-put b sec-idx hdr) sec-idx args)))
+
+  ;; Encodes a NUL-terminated UTF-8/ASCII string into little-endian u32 SPIR-V literal words.
+  (def- pack-str-words ((txt str) (i i64) (sw i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i sw)
+      (reverse acc)
+      (let* ((b0 (if (fx< (fx* i 4) n) (byte txt (fx* i 4)) 0))
+             (b1 (if (fx< (fx+ (fx* i 4) 1) n) (byte txt (fx+ (fx* i 4) 1)) 0))
+             (b2 (if (fx< (fx+ (fx* i 4) 2) n) (byte txt (fx+ (fx* i 4) 2)) 0))
+             (b3 (if (fx< (fx+ (fx* i 4) 3) n) (byte txt (fx+ (fx* i 4) 3)) 0))
+             (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+        (pack-str-words txt (fx+ i 1) sw n (cons w acc)))))
+
+  ;; Emits a SPIR-V instruction with pre-operands, a literal string, and post-operands.
+  (def spv-ins-str ((b any) (sec-idx i64) (op i64) (pre (list i64)) (txt str) (post (list i64))) -> any
+    (let* ((n (len txt))
+           (sw (fx+ (fx/ n 4) 1))
+           (ws (pack-str-words txt 0 sw n nil))
+           (all (append pre (append ws post))))
+      (spv-ins b sec-idx op all)))
+
+  ;; Interns OpTypePointer for (sc, ty); returns (cons id b1).
+  (def spv-ptr-t ((b any) (sc i64) (ty i64)) -> (pair i64 any)
+    (let* ((key (fxor (fxshl sc 24) ty))
+           (pm (get b "ptrs"))
+           (ex (get pm key)))
+      (if (not (null ex))
+        (cons ex b)
+        (let* ((r (spv-id b))
+               (id (car r))
+               (b1 (spv-ins (cdr r) 7 32 (list id sc ty))))
+          (cons id (put b1 "ptrs" (put pm key id)))))))
+
+  ;; Interns OpConstant for (ty, bits); returns (cons id b1).
+  (def spv-const ((b any) (ty i64) (bits i64)) -> (pair i64 any)
+    (let* ((ub (u32 bits))
+           (key (cat (str ty) ":" (str ub)))
+           (cm (get b "consts"))
+           (ex (get cm key)))
+      (if (not (null ex))
+        (cons ex b)
+        (let* ((r (spv-id b))
+               (id (car r))
+               (b1 (spv-ins (cdr r) 7 43 (list ty id ub))))
+          (cons id (put b1 "consts" (put cm key id)))))))
+
+  ;; Interns a u32 OpConstant; returns (cons id b1).
+  (def spv-cu ((b any) (v i64)) -> (pair i64 any)
+    (spv-const b (get b "t_u32") v))
+
+  ;; Interns an f32 OpConstant from raw IEEE-754 u32 bits; returns (cons id b1).
+  (def spv-cf-bits ((b any) (bits i64)) -> (pair i64 any)
+    (spv-const b (get b "t_f32") bits))
+
+  ;; Starts a new SPIR-V 1.0 compute shader builder with standard header, scalar types, and GLSL.std.450.
+  (def spv-begin () -> any
+    (let* ((b0 (put (put (put (put (put (put (put (map) "sec" (vec nil nil nil nil nil nil nil nil nil nil nil))
+                                             "nid" 1)
+                                        "ptrs" (map))
+                                   "consts" (map))
+                              "bi" (map))
+                         "iface" nil)
+                    "t_v2f32" 0))
+           (b1 (spv-ins b0 0 17 '(1)))
+           (b2 (spv-ins-str b1 1 10 nil "SPV_KHR_storage_buffer_storage_class" nil))
+           (rg (spv-id b2))
+           (glsl (car rg))
+           (b3 (spv-ins-str (put (cdr rg) "glsl" glsl) 2 11 (list glsl) "GLSL.std.450" nil))
+           (b4 (spv-ins b3 3 14 '(0 1)))
+           (rv (spv-id b4)) (tv (car rv)) (b5 (spv-ins (put (cdr rv) "t_void" tv) 7 19 (list tv)))
+           (rb (spv-id b5)) (tb (car rb)) (b6 (spv-ins (put (cdr rb) "t_bool" tb) 7 20 (list tb)))
+           (ru (spv-id b6)) (tu (car ru)) (b7 (spv-ins (put (cdr ru) "t_u32" tu) 7 21 (list tu 32 0)))
+           (rf (spv-id b7)) (tf (car rf)) (b8 (spv-ins (put (cdr rf) "t_f32" tf) 7 22 (list tf 32)))
+           (r3 (spv-id b8)) (t3 (car r3)) (b9 (spv-ins (put (cdr r3) "t_v3u32" t3) 7 23 (list t3 tu 3)))
+           (rn (spv-id b9)) (tn (car rn)) (b10 (spv-ins (put (cdr rn) "t_fn" tn) 7 33 (list tn tv)))
+           (ri (spv-id b10)) (fn (car ri)))
+      (put (put (put (put (cdr ri) "fn_id" fn) "ss0" 0) "ss1" 0) "wg_arr" 0)))
+
+  ;; Declares storage buffer `binding` (is-u32=1 -> u32, 0 -> f32); returns (cons var-id b1).
+  (def spv-ssbo ((b any) (binding i64) (is-u32 i64)) -> (pair i64 any)
+    (let* ((k (if (fx= is-u32 0) "ss0" "ss1"))
+           (ss (get b k))
+           (b1 (if (not (fx= ss 0))
+                 b
+                 (let* ((rr (spv-id b)) (rta (car rr))
+                        (et (if (fx= is-u32 0) (get b "t_f32") (get b "t_u32")))
+                        (ba (spv-ins (cdr rr) 7 29 (list rta et)))
+                        (bb (spv-ins ba 6 71 (list rta 6 4)))
+                        (rs (spv-id bb)) (sid (car rs))
+                        (bc (spv-ins (cdr rs) 7 30 (list sid rta)))
+                        (bd (spv-ins bc 6 71 (list sid 2)))
+                        (be (spv-ins bd 6 72 (list sid 0 35 0))))
+                   (put be k sid))))
+           (st (get b1 k))
+           (rp (spv-ptr-t b1 12 st))
+           (rv (spv-id (cdr rp)))
+           (vid (car rv))
+           (b2 (spv-ins (cdr rv) 7 59 (list (car rp) vid 12)))
+           (b3 (spv-ins b2 6 71 (list vid 34 0)))
+           (b4 (spv-ins b3 6 71 (list vid 33 binding))))
+      (cons vid b4)))
+
+  ;; Builds PushConstant struct member type list and member Offset decorations.
+  (def- push-members ((b any) (st i64) (i i64) (n i64) (fmask i64) (acc (list i64))) -> (pair (list i64) any)
+    (if (fx>= i n)
+      (cons (reverse acc) b)
+      (let* ((ty (if (fx= (fxand (fxshr fmask i) 1) 1) (get b "t_f32") (get b "t_u32")))
+             (b1 (spv-ins b 6 72 (list st i 35 (fx* i 4)))))
+        (push-members b1 st (fx+ i 1) n fmask (cons ty acc)))))
+
+  ;; Declares PushConstant Block with n 32-bit members (bit i of fmask marks f32).
+  (def spv-push-block ((b any) (n i64) (fmask i64)) -> any
+    (let* ((rs (spv-id b)) (st (car rs))
+           (pm (push-members (cdr rs) st 0 n fmask nil))
+           (b1 (spv-ins (cdr pm) 7 30 (cons st (car pm))))
+           (b2 (spv-ins b1 6 71 (list st 2)))
+           (rp (spv-ptr-t b2 9 st))
+           (rv (spv-id (cdr rp))) (vid (car rv))
+           (b3 (spv-ins (cdr rv) 7 59 (list (car rp) vid 9))))
+      (put (put b3 "pc_var" vid) "pc_float" fmask)))
+
+  ;; Declares (once) an Input uvec3 builtin variable and registers it in entry point interface.
+  (def spv-bi-var ((b any) (slot i64) (builtin i64)) -> (pair i64 any)
+    (let* ((bm (get b "bi"))
+           (ex (get bm slot)))
+      (if (not (null ex))
+        (cons ex b)
+        (let* ((rp (spv-ptr-t b 1 (get b "t_v3u32")))
+               (rv (spv-id (cdr rp))) (vid (car rv))
+               (b1 (spv-ins (cdr rv) 7 59 (list (car rp) vid 1)))
+               (b2 (spv-ins b1 6 71 (list vid 11 builtin))))
+          (cons vid (put (put b2 "bi" (put bm slot vid)) "iface" (cons vid (get b2 "iface"))))))))
+
+  ;; Declares a Workgroup float[wlen] shared array variable; returns (cons var-id b1).
+  (def spv-wg-arr ((b any) (wlen i64)) -> (pair i64 any)
+    (let* ((wa (get b "wg_arr"))
+           (b1 (if (not (fx= wa 0))
+                 b
+                 (let* ((ra (spv-id b)) (aid (car ra))
+                        (rc (spv-cu (cdr ra) wlen))
+                        (ba (spv-ins (cdr rc) 7 28 (list aid (get b "t_f32") (car rc)))))
+                   (put ba "wg_arr" aid))))
+           (rp (spv-ptr-t b1 4 (get b1 "wg_arr")))
+           (rv (spv-id (cdr rp))) (vid (car rv))
+           (b2 (spv-ins (cdr rv) 7 59 (list (car rp) vid 4))))
+      (cons vid b2)))
+
+  ;; Opens entry function and its first block.
+  (def spv-fn-begin ((b any)) -> any
+    (let* ((b1 (spv-ins b 8 54 (list (get b "t_void") (get b "fn_id") 0 (get b "t_fn"))))
+           (rl (spv-id b1)))
+      (spv-ins (cdr rl) 8 248 (list (car rl)))))
+
+  ;; Declares a Function-storage local variable; returns (cons var-id b1).
+  (def spv-local ((b any) (ty i64)) -> (pair i64 any)
+    (let* ((rp (spv-ptr-t b 7 ty))
+           (rv (spv-id (cdr rp))) (vid (car rv))
+           (b1 (spv-ins (cdr rv) 9 59 (list (car rp) vid 7))))
+      (cons vid b1)))
+
+  ;; Emits a 1-operand instruction into FBODY; returns (cons id b1).
+  (def spv-op1 ((b any) (op i64) (ty i64) (x i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 op (list ty (car r) x)))))
+
+  ;; Emits a 2-operand instruction into FBODY; returns (cons id b1).
+  (def spv-op2 ((b any) (op i64) (ty i64) (x i64) (y i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 op (list ty (car r) x y)))))
+
+  ;; Emits OpSelect into FBODY; returns (cons id b1).
+  (def spv-sel ((b any) (ty i64) (c i64) (x i64) (y i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 169 (list ty (car r) c x y)))))
+
+  ;; Emits a 1-arg GLSL.std.450 OpExtInst returning f32; returns (cons id b1).
+  (def spv-ext1 ((b any) (inst i64) (x i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 12 (list (get b "t_f32") (car r) (get b "glsl") inst x)))))
+
+  ;; Emits a 2-arg GLSL.std.450 OpExtInst returning f32; returns (cons id b1).
+  (def spv-ext2 ((b any) (inst i64) (x i64) (y i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 12 (list (get b "t_f32") (car r) (get b "glsl") inst x y)))))
+
+  ;; Emits GLSL.std.450 Fma(x, y, z) returning f32; returns (cons id b1).
+  (def spv-fma ((b any) (x i64) (y i64) (z i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 12 (list (get b "t_f32") (car r) (get b "glsl") 50 x y z)))))
+
+  ;; Emits OpLoad; returns (cons id b1).
+  (def spv-ld ((b any) (ty i64) (ptr i64)) -> (pair i64 any)
+    (let ((r (spv-id b))) (cons (car r) (spv-ins (cdr r) 10 61 (list ty (car r) ptr)))))
+
+  ;; Emits OpStore into FBODY.
+  (def spv-st ((b any) (ptr i64) (val i64)) -> any
+    (spv-ins b 10 62 (list ptr val)))
+
+  ;; Loads component `comp` of a uvec3 builtin; returns (cons id b1).
+  (def spv-bi ((b any) (slot i64) (builtin i64) (comp i64)) -> (pair i64 any)
+    (let* ((rv (spv-bi-var b slot builtin))
+           (rl (spv-ld (cdr rv) (get b "t_v3u32") (car rv)))
+           (ri (spv-id (cdr rl))))
+      (cons (car ri) (spv-ins (cdr ri) 10 81 (list (get b "t_u32") (car ri) (car rl) comp)))))
+
+  ;; Loads push constant member `m`; returns (cons id b1).
+  (def spv-pc ((b any) (m i64)) -> (pair i64 any)
+    (let* ((ty (if (fx= (fxand (fxshr (get b "pc_float") m) 1) 1) (get b "t_f32") (get b "t_u32")))
+           (rp (spv-ptr-t b 9 ty))
+           (ri (spv-id (cdr rp)))
+           (rc (spv-cu (cdr ri) m))
+           (b1 (spv-ins (cdr rc) 10 65 (list (car rp) (car ri) (get b "pc_var") (car rc)))))
+      (spv-ld b1 ty (car ri))))
+
+  ;; Returns pointer to element `idx` of storage buffer `var`; returns (cons ptr-id b1).
+  (def spv-sb-ptr ((b any) (var i64) (elem-t i64) (idx i64)) -> (pair i64 any)
+    (let* ((rp (spv-ptr-t b 12 elem-t))
+           (ri (spv-id (cdr rp)))
+           (rc (spv-cu (cdr ri) 0))
+           (b1 (spv-ins (cdr rc) 10 65 (list (car rp) (car ri) var (car rc) idx))))
+      (cons (car ri) b1)))
+
+  ;; Loads f32 element `idx` from storage buffer `var`.
+  (def spv-ldf ((b any) (var i64) (idx i64)) -> (pair i64 any)
+    (let ((rp (spv-sb-ptr b var (get b "t_f32") idx))) (spv-ld (cdr rp) (get b "t_f32") (car rp))))
+
+  ;; Stores f32 `val` into storage buffer `var` at `idx`.
+  (def spv-stf ((b any) (var i64) (idx i64) (val i64)) -> any
+    (let ((rp (spv-sb-ptr b var (get b "t_f32") idx))) (spv-st (cdr rp) (car rp) val)))
+
+  ;; Loads u32 element `idx` from storage buffer `var`.
+  (def spv-ldu ((b any) (var i64) (idx i64)) -> (pair i64 any)
+    (let ((rp (spv-sb-ptr b var (get b "t_u32") idx))) (spv-ld (cdr rp) (get b "t_u32") (car rp))))
+
+  ;; Stores u32 `val` into storage buffer `var` at `idx`.
+  (def spv-stu ((b any) (var i64) (idx i64) (val i64)) -> any
+    (let ((rp (spv-sb-ptr b var (get b "t_u32") idx))) (spv-st (cdr rp) (car rp) val)))
+
+  ;; Returns Workgroup float pointer to `arr[idx]`; returns (cons ptr-id b1).
+  (def spv-wg-ptr ((b any) (arr i64) (idx i64)) -> (pair i64 any)
+    (let* ((rp (spv-ptr-t b 4 (get b "t_f32")))
+           (ri (spv-id (cdr rp)))
+           (b1 (spv-ins (cdr ri) 10 65 (list (car rp) (car ri) arr idx))))
+      (cons (car ri) b1)))
+
+  ;; Lazily declares vec2<f32>; returns (cons ty-id b1).
+  (def spv-v2f32 ((b any)) -> (pair i64 any)
+    (let ((cur (get b "t_v2f32")))
+      (if (not (fx= cur 0))
+        (cons cur b)
+        (let* ((r (spv-id b)) (tid (car r))
+               (b1 (spv-ins (put (cdr r) "t_v2f32" tid) 7 23 (list tid (get b "t_f32") 2))))
+          (cons tid b1)))))
+
+  ;; Emits Workgroup AcqRel ControlBarrier.
+  (def spv-barrier ((b any)) -> any
+    (let* ((r1 (spv-cu b 2))
+           (r2 (spv-cu (cdr r1) 264)))
+      (spv-ins (cdr r2) 10 224 (list (car r1) (car r1) (car r2)))))
+
+  ;; Emits OpLabel into FBODY.
+  (def spv-label ((b any) (id i64)) -> any (spv-ins b 10 248 (list id)))
+
+  ;; Emits OpBranch into FBODY.
+  (def spv-br ((b any) (target i64)) -> any (spv-ins b 10 249 (list target)))
+
+  ;; Starts a structured counted loop; returns (vec i-id loop-desc b1).
+  (def spv-for-begin ((b any) (var i64) (init i64) (lim i64) (step i64)) -> (vec any)
+    (let* ((r1 (spv-id b)) (cond-l (car r1))
+           (r2 (spv-id (cdr r1))) (body-l (car r2))
+           (r3 (spv-id (cdr r2))) (hdr (car r3))
+           (r4 (spv-id (cdr r3))) (cont (car r4))
+           (r5 (spv-id (cdr r4))) (merge (car r5))
+           (b1 (spv-label (spv-br (spv-st (cdr r5) var init) hdr) hdr))
+           (b2 (spv-label (spv-br (spv-ins b1 10 246 (list merge cont 0)) cond-l) cond-l))
+           (ri (spv-ld b2 (get b "t_u32") var))
+           (rc (spv-op2 (cdr ri) 176 (get b "t_bool") (car ri) lim))
+           (b3 (spv-label (spv-ins (cdr rc) 10 250 (list (car rc) body-l merge)) body-l)))
+      (vec (car ri) (vec var step hdr cont merge) b3)))
+
+  ;; Closes a structured counted loop.
+  (def spv-for-end ((b any) (ld (vec any))) -> any
+    (let* ((var (at ld 0)) (step (at ld 1)) (hdr (at ld 2)) (cont (at ld 3)) (merge (at ld 4))
+           (b1 (spv-label (spv-br b cont) cont))
+           (ri (spv-ld b1 (get b "t_u32") var))
+           (rn (spv-op2 (cdr ri) 128 (get b "t_u32") (car ri) step)))
+      (spv-label (spv-br (spv-st (cdr rn) var (car rn)) hdr) merge)))
+
+  ;; Opens a structured selection; returns (cons if-desc b1).
+  (def spv-if ((b any) (c i64) (has-else bool)) -> (pair (vec any) any)
+    (let* ((r1 (spv-id b)) (then-l (car r1))
+           (r2 (spv-id (cdr r1))) (merge (car r2))
+           (r3 (if has-else (spv-id (cdr r2)) (cons 0 (cdr r2))))
+           (else-l (car r3))
+           (b1 (spv-ins (cdr r3) 10 247 (list merge 0)))
+           (b2 (spv-ins b1 10 250 (list c then-l (if has-else else-l merge))))
+           (b3 (spv-label b2 then-l)))
+      (cons (vec else-l merge) b3)))
+
+  ;; Switches from then-branch to else-branch of a structured selection.
+  (def spv-else ((b any) (id (vec any))) -> any
+    (spv-label (spv-br b (at id 1)) (at id 0)))
+
+  ;; Closes a structured selection.
+  (def spv-endif ((b any) (id (vec any))) -> any
+    (spv-label (spv-br b (at id 1)) (at id 1)))
+
+  ;; Concatenates all 11 sections into a flat list of u32 SPIR-V words with the 5-word header.
+  (def- concat-secs ((secs any) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0)
+      acc
+      (concat-secs secs (fx- i 1) (append (reverse (at secs i)) acc))))
+
+  ;; Closes the entry function, emits OpEntryPoint & LocalSize, and returns the flat SPIR-V word list.
+  (def spv-finish ((b any) (lx i64) (ly i64)) -> (list i64)
+    (let* ((b1 (spv-ins (spv-ins b 10 253 nil) 10 56 nil))
+           (b2 (spv-ins-str b1 4 15 (list 5 (get b1 "fn_id")) "main" (reverse (get b1 "iface"))))
+           (b3 (spv-ins b2 5 16 (list (get b2 "fn_id") 17 lx ly 1)))
+           (body (concat-secs (get b3 "sec") 10 nil)))
+      (cons 119734787 (cons 65536 (cons 0 (cons (get b3 "nid") (cons 0 body)))))))
+
+  ;; Shared-memory tree reduction step at stride s (32, 16, 8, 4, 2, 1).
+  (def- tree-reduce-loop ((b any) (tid i64) (arr i64) (kind i64) (stride i64)) -> any
+    (if (fx<= stride 0)
+      b
+      (let* ((rs (spv-cu b stride))
+             (rc (spv-op2 (cdr rs) 176 (get b "t_bool") tid (car rs)))
+             (ri (spv-if (cdr rc) (car rc) nil))
+             (rpa (spv-wg-ptr (cdr ri) arr tid))
+             (rx (spv-ld (cdr rpa) (get b "t_f32") (car rpa)))
+             (rs2 (spv-cu (cdr rx) stride))
+             (rad (spv-op2 (cdr rs2) 128 (get b "t_u32") tid (car rs2)))
+             (rpb (spv-wg-ptr (cdr rad) arr (car rad)))
+             (ry (spv-ld (cdr rpb) (get b "t_f32") (car rpb)))
+             (rr (cond
+                   ((fx= kind 0) (spv-op2 (cdr ry) 129 (get b "t_f32") (car rx) (car ry)))
+                   ((fx= kind 1) (spv-ext2 (cdr ry) 40 (car rx) (car ry)))
+                   (t (let ((rgt (spv-op2 (cdr ry) 186 (get b "t_bool") (car ry) (car rx))))
+                        (spv-sel (cdr rgt) (get b "t_f32") (car rgt) (car ry) (car rx))))))
+             (b1 (spv-barrier (spv-endif (spv-st (cdr rr) (car rpa) (car rr)) (car ri)))))
+        (tree-reduce-loop b1 tid arr kind (fxshr stride 1)))))
+
+  ;; Unrolled shared-memory tree reduction over 64 lanes.
+  (def spv-tree-reduce ((b any) (tid i64) (arr i64) (kind i64)) -> any
+    (tree-reduce-loop b tid arr kind 32))
+
+  ;; Publishes lane partial, tree-reduces, reads arr[0], and barriers for reuse; returns (cons id b1).
+  (def spv-wg-reduce ((b any) (tid i64) (arr i64) (val i64) (kind i64)) -> (pair i64 any)
+    (let* ((rp (spv-wg-ptr b arr tid))
+           (b1 (spv-tree-reduce (spv-barrier (spv-st (cdr rp) (car rp) val)) tid arr kind))
+           (rz (spv-cu b1 0))
+           (rp0 (spv-wg-ptr (cdr rz) arr (car rz)))
+           (rl (spv-ld (cdr rp0) (get b "t_f32") (car rp0))))
+      (cons (car rl) (spv-barrier (cdr rl)))))
+
+  ;; Grid-stride elementwise loop; returns (vec i-id loop-desc b1).
+  (def spv-grid-loop ((b any) (n i64)) -> (vec any)
+    (let* ((rg (spv-bi b 0 28 0))
+           (rn (spv-bi (cdr rg) 1 24 0))
+           (rw (spv-cu (cdr rn) 64))
+           (rs (spv-op2 (cdr rw) 132 (get b "t_u32") (car rn) (car rw)))
+           (rv (spv-local (cdr rs) (get b "t_u32"))))
+      (spv-for-begin (cdr rv) (car rv) (car rg) n (car rs))))
+
+  ;; Lane-strided row loop; returns (vec j-id loop-desc b1).
+  (def spv-lane-loop ((b any) (var i64) (tid i64) (lim i64)) -> (vec any)
+    (let ((rw (spv-cu b 64)))
+      (spv-for-begin (cdr rw) var tid lim (car rw))))
+
+  ;; Workgroup-strided outer loop; returns (vec r-id loop-desc b1).
+  (def spv-group-loop ((b any) (lim i64)) -> (vec any)
+    (let* ((rw (spv-bi b 2 26 0))
+           (rn (spv-bi (cdr rw) 1 24 0))
+           (rv (spv-local (cdr rn) (get b "t_u32"))))
+      (spv-for-begin (cdr rv) (car rv) (car rw) lim (car rn))))
+
+  ;; Declares an f32 accumulator initialized to `init`; returns (cons var-id b1).
+  (def spv-facc ((b any) (init i64)) -> (pair i64 any)
+    (let ((rv (spv-local b (get b "t_f32"))))
+      (cons (car rv) (spv-st (cdr rv) (car rv) init))))
+
+  ;; Formats a single u32 as 8-digit lowercase hex "0x%08xu".
+  (def- hex-nibble ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Formats u32 word w as "0xXXXXXXXXu".
+  (def- fmt-u32-hex ((w i64)) -> str
+    (cat "0x"
+         (hex-nibble (fxand (fxshr w 28) 15)) (hex-nibble (fxand (fxshr w 24) 15))
+         (hex-nibble (fxand (fxshr w 20) 15)) (hex-nibble (fxand (fxshr w 16) 15))
+         (hex-nibble (fxand (fxshr w 12) 15)) (hex-nibble (fxand (fxshr w 8) 15))
+         (hex-nibble (fxand (fxshr w 4) 15))  (hex-nibble (fxand w 15)) "u"))
+
+  ;; Joins u32 words into compact C11 initializer lines (8 words per line).
+  (def- fmt-lines ((ws (list i64)) (col i64) (cur (list str)) (lines (list str))) -> (list str)
+    (cond
+      ((null ws)
+       (reverse (if (null cur) lines (cons (cat "    " (string-join (reverse cur) ",")) lines))))
+      ((fx= col 8)
+       (fmt-lines ws 0 nil (cons (cat "    " (string-join (reverse cur) ",") ",") lines)))
+      (t
+       (fmt-lines (cdr ws) (fx+ col 1) (cons (fmt-u32-hex (car ws)) cur) lines))))
+
+  ;; Formats a static const uint32_t C array declaration from a SPIR-V word list.
+  (def format-u32-array ((name str) (ws (list i64))) -> str
+    (cat "static const uint32_t " name "[" (str (length ws)) "] = {\n"
+         (string-join (fmt-lines ws 0 nil nil) "\n") "\n};\n")))

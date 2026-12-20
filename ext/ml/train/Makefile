@@ -7,7 +7,10 @@ CUDA_LIBS ?= -lcublasLt -lcudart
 SANITIZER ?= $(CUDA_ROOT)/compute-sanitizer/compute-sanitizer
 
 ALIEN ?= ../../../build/alien
+ALIEN_RUN ?= ../../../build/alien-run
+ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB_DIR ?= ../../../lib
+LEAF_BUILDER ?= ../kernels/build_fs_leaf_obj.aln
 CC ?= gcc
 CXX ?= g++
 AR ?= ar
@@ -18,9 +21,26 @@ NVCC_FLAGS := -std=c++17 -O3 $(GENCODE_FLAGS) -I$(CUDA_INC) -I. -Xcompiler -fPIC
 HEADERS := alien_train_cuda.h at_arena_manifest.h at_train_guards.h at_flash_attn.cuh at_kernels.cuh \
            at_fp8.cuh at_engine_gemm.cuh at_engine_step.cuh at_engine_ffi.cuh
 
-.PHONY: all c11-check host-whitebox test-pure-aln test-host spill-gate smoke sanitize aln clean
+ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
+VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
+LEAF_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
+LEAF_TOOL_STAMP := .at_arena_leaves.tools
+
+.PHONY: all c11-check host-whitebox test-pure-aln test-host spill-gate smoke sanitize aln clean force-leaf-tools
 
 all: c11-check libalien_train_cuda.a libalien_train_cuda.so test_at_smoke
+
+force-leaf-tools:
+
+$(LEAF_TOOL_STAMP): force-leaf-tools
+	@set -eu; cur=$$(cat "$@" 2>/dev/null || true); \
+	if [ "$$cur" != "$(LEAF_TOOL_KEY)" ]; then printf '%s' "$(LEAF_TOOL_KEY)" > "$@"; fi
+
+at_arena_leaves.o: at_arena_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP)
+	@set -eu; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
+	  --src at_arena_leaves.aln --quoted-def xa-at-arena-leaves-src --out "$@" \
+	  --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)"
 
 c11-check: alien_train_cuda.h at_arena_manifest.h at_train_guards.h
 	@printf '#include "alien_train_cuda.h"\n#include "at_arena_manifest.h"\n#include "at_train_guards.h"\nint main(void){return 0;}\n' \
@@ -28,12 +48,15 @@ c11-check: alien_train_cuda.h at_arena_manifest.h at_train_guards.h
 	@rm -f .c11_check_bin
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check"
 
-host-whitebox: test_at_host_whitebox.c alien_train_cuda.h at_arena_manifest.h at_train_guards.h
-	$(CC) $(CFLAGS) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -I. test_at_host_whitebox.c -lm -o .host_whitebox_bin
+host-whitebox: test_at_host_whitebox.c at_arena_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP) alien_train_cuda.h at_arena_manifest.h at_train_guards.h
+	@set -eu; \
+	trap 'rm -f .host_whitebox_bin .host_leaves.o' EXIT; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
+	  --src at_arena_leaves.aln --quoted-def xa-at-arena-leaves-src --out .host_leaves.o \
+	  --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)"; \
+	$(CC) $(CFLAGS) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -I. test_at_host_whitebox.c .host_leaves.o -lm -o .host_whitebox_bin; \
 	./.host_whitebox_bin
-	@rm -f .host_whitebox_bin
 
-ALIEN_RUN ?= ../../../build/alien-run
 test-pure-aln:
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB_DIR) test_pure_aln.aln
 
@@ -51,11 +74,11 @@ at_engine.o: at_engine.cu $(HEADERS)
 
 spill-gate: at_engine.o
 
-libalien_train_cuda.a: at_engine.o
-	$(AR) rcs $@ $<
+libalien_train_cuda.a: at_engine.o at_arena_leaves.o
+	$(AR) rcs $@ at_engine.o at_arena_leaves.o
 
-libalien_train_cuda.so: at_engine.o
-	$(NVCC) $(GENCODE_FLAGS) -shared -o $@ at_engine.o -L$(CUDA_LIB) -Xlinker -rpath,$(CUDA_LIB) $(addprefix -Xlinker ,$(CUDA_LIBS)) -lpthread
+libalien_train_cuda.so: at_engine.o at_arena_leaves.o
+	$(NVCC) $(GENCODE_FLAGS) -shared -o $@ at_engine.o at_arena_leaves.o -L$(CUDA_LIB) -Xlinker -rpath,$(CUDA_LIB) $(addprefix -Xlinker ,$(CUDA_LIBS)) -lpthread
 
 test_at_smoke: test_at_smoke.c libalien_train_cuda.so $(HEADERS)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I. test_at_smoke.c \
@@ -77,5 +100,5 @@ aln: libalien_train_cuda.a
 	strip --strip-unneeded alien-train-stripped || true
 
 clean:
-	rm -f at_engine.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke \
-	      alien-train alien-train-stripped .ptxas.log .c11_check_bin .host_whitebox_bin
+	rm -f at_engine.o at_arena_leaves.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke \
+	      alien-train alien-train-stripped .ptxas.log .c11_check_bin .host_whitebox_bin .at_arena_leaves.mir $(LEAF_TOOL_STAMP)

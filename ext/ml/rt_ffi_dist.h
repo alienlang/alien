@@ -43,27 +43,8 @@ static int32_t ffi_dist_map_err(const RtState *st, const char *errcode) {
     return ffi_gpu_code_status(errcode);
 }
 
-/* Validates one tensor slot's backing size, nullness, natural alignment, and address range. */
-static int32_t ffi_dist_validate_backing(const RtSlot *s, const char *name) {
-    size_t eb = rt_dtype_size(s->dtype);
-    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
-        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s has malformed tensor backing", name);
-    }
-    if (s->nbytes > 0) {
-        if (s->is_cuda) {
-            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 ||
-                s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s misaligned or null CUDA buffer", name);
-            }
-        } else {
-            uintptr_t p = (uintptr_t)s->host_ptr;
-            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s misaligned or null host buffer", name);
-            }
-        }
-    }
-    return RT_FFI_OK;
+static inline int32_t ffi_dist_validate_backing(const RtSlot *s, const char *name) {
+    return ffi_common_validate_backing(s, "alltoall", name);
 }
 
 /* Validates handles, backend match, dtype, non-mmap/kv-pool/Metal, backing, and non-overlap. */
@@ -93,20 +74,10 @@ static int32_t ffi_dist_validate_slots(const RtState *st, uint64_t in_h, uint64_
                         in->numel, out->numel);
     }
     if (in->numel > 0 || out->numel > 0) {
-        if (in_h == out_h) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall requires distinct in_h and out_h");
-        }
-        if (in->is_cuda) {
-            if (rt_nccl_dev_ranges_overlap(in->dev_ptr, in->nbytes, out->dev_ptr, out->nbytes)) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall overlapping CUDA byte ranges");
-            }
-        } else if (in->host_ptr && out->host_ptr && in->nbytes > 0 && out->nbytes > 0) {
-            uintptr_t a0 = (uintptr_t)in->host_ptr, b0 = (uintptr_t)out->host_ptr;
-            uintptr_t a1 = (a0 <= UINTPTR_MAX - in->nbytes) ? (a0 + in->nbytes) : UINTPTR_MAX;
-            uintptr_t b1 = (b0 <= UINTPTR_MAX - out->nbytes) ? (b0 + out->nbytes) : UINTPTR_MAX;
-            if (a0 < b1 && b0 < a1) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall overlapping host buffers");
-            }
+        if (in_h == out_h) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall requires distinct in_h and out_h");
+        if (ffi_common_slots_overlap(in, out)) {
+            return ffi_fail(RT_FFI_E_INVAL, in->is_cuda ? "ERR_INVALID_ARG alltoall overlapping CUDA byte ranges"
+                                                        : "ERR_INVALID_ARG alltoall overlapping host buffers");
         }
     }
     *out_in = in;

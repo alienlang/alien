@@ -24,6 +24,7 @@
 (import emit_lora :as lora)
 (import emit_paged_attn :as pa)
 (import emit_plan_ops :as pops)
+(import emit_vulkan_spirv :as vkspv)
 (import sh :as sh)
 
 ;; True when sys-lstat tuple st describes a regular file (S_IFREG).
@@ -141,9 +142,11 @@
        "\n"
        "#endif /* ALIEN_ML_RT_CUBLASLT_FP8_PTX_H */\n"))
 
-;; Emits one named overlay into out-dir when enabled by target.
+;; Emits one named overlay into out-dir when enabled by target ("all", "ptx" = non-SPIR-V, or exact name).
 (def- emit-one ((dir str) (target str) (name str) (fname str) (content-fn (fn () str))) -> bool (!io !fs !fs-ro !try)
-  (if (or (equal target "all") (equal target name))
+  (if (or (equal target "all")
+          (equal target name)
+          (and (equal target "ptx") (not (equal name "vulkan-spirv"))))
     (if (write-if-changed dir fname (funcall content-fn))
       t
       (progn (print-err (cat "emit_ml_ptx: failed writing " fname)) nil))
@@ -189,7 +192,8 @@
         (list "recsys" "rt_cuda_recsys_ptx.h" (lambda () -> str (rec/emit-recsys-ptx-header)))
         (list "lora" "rt_cuda_lora_ptx.h" (lambda () -> str (lora/emit-lora-ptx-header)))
         (list "paged-attn" "rt_cuda_paged_attn_ptx.h" (lambda () -> str (pa/emit-paged-attn-ptx-header)))
-        (list "plan-ops" "rt_cuda_plan_ops_ptx.h" (lambda () -> str (pops/emit-plan-ops-ptx-header)))))
+        (list "plan-ops" "rt_cuda_plan_ops_ptx.h" (lambda () -> str (pops/emit-plan-ops-ptx-header)))
+        (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))))
 
 ;; Collects overlay selector names from specs in order.
 (def- spec-names-loop ((specs (list (list any))) (acc (list str))) -> (list str)
@@ -202,9 +206,9 @@
     ((equal only (car (car specs))) t)
     (t (valid-only-loop only (cdr specs)))))
 
-;; True when only names "all" or a supported overlay selector.
+;; True when only names "all", "ptx", or a supported overlay selector.
 (def- valid-only-p ((only str) (specs (list (list any)))) -> bool
-  (or (equal only "all") (valid-only-loop only specs)))
+  (or (equal only "all") (equal only "ptx") (valid-only-loop only specs)))
 
 ;; Emits all matching overlays from specs into dir.
 (def- emit-specs-loop ((dir str) (only str) (specs (list (list any)))) -> bool (!io !fs !fs-ro !try)
