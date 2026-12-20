@@ -90,8 +90,11 @@
   (def trap-exit ((flag bool)) -> bool !actors
     (__acr_rt_trap_exit flag))
 
-  ;; Send a supervision exit signal with reason to target pid p (an exit signal is not a mailbox
-  ;; message, so p's own protocol m is unconstrained).
+  ;; Send a supervision exit signal with reason to target pid p (p's static message protocol m is
+  ;; unconstrained). Untrappable 'kill bypasses the mailbox and forces exit on green actors (native
+  ;; main is skipped); non-'kill signals are ignored on non-trapping green actors when reason is
+  ;; 'normal, force exit otherwise, or deliver (list 'exit self reason) to trap-exit actors subject
+  ;; to ALIEN_ACR_MAX_MBOX (raising mailbox capacity exceeded when p's data mailbox is full).
   (def (exit-actor m a) ((p (pid m)) (reason a)) -> bool !actors
     (__acr_rt_exit_signal p reason))
 

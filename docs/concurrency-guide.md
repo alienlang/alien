@@ -366,7 +366,7 @@ Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(impor
 
 - `(link pid)` / `(unlink pid)`: Establish or remove a bidirectional link with `pid`.
 - `(trap-exit flag)`: Enable (`t`) or disable (`nil`) exit trapping on the current actor, returning the previous boolean state. When enabled, abnormal exit signals arrive in the mailbox as `(list 'exit from-pid reason)` instead of terminating the actor (except an untrappable `'kill` signal).
-- `(exit-actor pid reason)`: Send an exit signal with `reason` (e.g. `'shutdown`, `'kill`, `'error`) to `pid`.
+- `(exit-actor pid reason)`: Send an exit signal with `reason` (e.g. `'shutdown`, `'kill`, `'error`) to `pid`. Untrappable `'kill` bypasses the mailbox and terminates immediately; non-`'kill` signals delivered to a `trap-exit` actor count against `ALIEN_ACR_MAX_MBOX` and raise `mailbox capacity exceeded` when the target mailbox is full, whereas runtime-generated linked `exit` and monitor `down`/`:down` notices are cap-exempt.
 
 ### Choosing a Supervision Strategy & Sliding Restart Intensity
 
@@ -795,7 +795,7 @@ Compiled ACR binaries read these core settings at subsystem init (see [ACR Refer
 - **`ALIEN_ACR_MAX_MBOX`:**
   - **Range:** `1..100000000`
   - **Default:** `1000000`
-  - **Purpose:** Maximum queued messages per actor mailbox (back-pressure cap)
+  - **Purpose:** Maximum queued ordinary application messages per actor mailbox (back-pressure cap, including user-initiated trapped `exit-actor` notices; runtime-generated linked `exit` and local/remote monitor `down`/`:down` notices are cap-exempt)
 - **`ALIEN_ACR_FSGSBASE`:**
   - **Range:** `0..1`
   - **Default:** `1` (auto)
@@ -849,7 +849,7 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 ### High-Leverage Patterns & Anti-Patterns
 
 - **Message sizing**: Keep routine control messages small (fixnums, symbols, small structs/ADTs) or send large immutable payloads as `>= 4 KB` strings/binaries so they take the zero-copy ref-counted `SHARED_BIN` path. Avoid repeatedly sending huge nested lists between actors.
-- **Back-pressure**: Set `ALIEN_ACR_MAX_MBOX` to a realistic bound. If a live recipient's mailbox is full, `send` raises an error in the sender; it does not block or terminate the recipient.
+- **Back-pressure**: Set `ALIEN_ACR_MAX_MBOX` to a realistic bound. If a live recipient's mailbox is full, `send` (and non-`'kill` `exit-actor` into a `trap-exit` actor) raises an error in the sender without blocking or terminating the recipient, while runtime-generated linked `exit` and monitor `down`/`:down` notices remain deliverable at cap.
 - **Worker sizing**: Size `ALIEN_ACR_WORKERS` to available physical cores (default `max(1, min(allowed CPUs, online CPUs, 4))`). Oversubscribing workers beyond physical cores adds contention without improving throughput.
 - **Dirty I/O sizing**: If your service runs heavy concurrent disk writes/reads alongside actors, raise `ALIEN_ACR_DIRTY_WORKERS` (up to `16`); otherwise keep the default (`2`).
 - **Supervisor strategy discipline**:

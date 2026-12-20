@@ -245,7 +245,10 @@
                             (st (? storage/StorageBackend)) (owns-st bool)
                             (mt (? mail/MailTransport)) (owns-mt bool)
                             (whp (? wh/WebhookBreakerPool)) (dl-ns i64)) -> bool (!io !actors !try)
-    (let* ((tel-ok (if (null th) t (tel/telemetry-stop-deadline th dl-ns)))
+    (let* ((tel-ok (if (null th)
+                     t
+                     (let ((r (xa-try (lambda () -> bool (tel/telemetry-stop-deadline th dl-ns)))))
+                       (and (vecp r) (eq (at r 0) 'ok) (not (null (at r 1)))))))
            (_c (if (not (null ocell))
                  (xa-try (lambda () -> bool (progn (send ocell (OriginCellStop)) t)))
                  nil))
@@ -396,7 +399,10 @@
                          (rt0 app/MvcRuntimeHandle)) -> (res/Result (pair (? tel/TelemetryHandle) c) str) (!io !actors !try !fs-ro !fs)
     (match (boot-pre-listen-telemetry cfg rt0) ((res/Err e) (res/Err e))
       ((res/Ok th) (match (funcall boot rt0)
-                     ((res/Err e) (if (null th) nil (tel/telemetry-stop-deadline th (fx+ (net/acr-monotonic-ns) 5000000000))) (res/Err e))
+                     ((res/Err e)
+                      (if (null th) nil
+                        (xa-try (lambda () -> bool (tel/telemetry-stop-deadline th (fx+ (net/acr-monotonic-ns) 5000000000)))))
+                      (res/Err e))
                      ((res/Ok c1) (res/Ok (cons th c1)))))))
 
   ;; Apply f to x and the remaining arguments (keeps indirect calls out of the hook lambdas).
