@@ -70,6 +70,9 @@
             (vec "deltablue_o2_x64" "quick" db "-O2" "x86-64-linux" "elf" nil)
             (vec "deltablue_o2_a64" "full" db "-O2" "aarch64-linux" "elf" nil)
             (vec "deltablue_o2_wasm32" "full" db "-O2" "wasm32" "obj" nil)
+            (vec "symbolic_lisp_o1_x64" "full" "bench/symbolic_lisp/symbolic_lisp.aln" "-O1" "x86-64-linux" "elf" nil)
+            (vec "symbolic_lisp_o2_x64" "quick" "bench/symbolic_lisp/symbolic_lisp.aln" "-O2" "x86-64-linux" "elf" nil)
+            (vec "symbolic_lisp_o2_wasm32" "full" "bench/symbolic_lisp/symbolic_lisp.aln" "-O2" "wasm32" "obj" nil)
             (vec "pc_lib_o1" "full" pc "-O1" "x86-64-linux" "obj" (lib-flags))
             (vec "pc_lib_o2" "quick" pc "-O2" "x86-64-linux" "obj" (lib-flags))
             (vec "pc_lib_os" "full" pc "-Os" "x86-64-linux" "obj" (lib-flags)))))
@@ -196,7 +199,7 @@
 
   ;; Wasm32 compile outputs whose gzip -9 size is budgeted as size.<id>.gz9.
   (def gz-outputs () -> (list str)
-    (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "hello_wasi"
+    (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "symbolic_lisp_o2_wasm32" "hello_wasi"
           "browser_web_wasm32" "media_decode_wasm32" "media_full_wasm32"
           "app_dbm_wasm32" "app_db_offline_wasm32" "app_ml_retrieval_wasm32"
           "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32"
@@ -210,6 +213,7 @@
   ;; ELF64 x86-64 and AArch64 outputs whose .text/.rodata/.data/.bss/.rela/.dirty_pages are budgeted.
   (def segment-outputs () -> (list str)
     (list "hello_o1_x64" "hello_o0_x64" "mini_o1_x64" "deltablue_o2_x64" "deltablue_o0_x64"
+          "symbolic_lisp_o2_x64"
           "pc_lib_android_a64" "leaf_cabi_x64" "leaf_cabi_x64_r15" "leaf_cabi_a64"
           "codec_webp_only_a64" "codec_jpeg_only_a64" "codec_png_only_a64"
           "codec_gif_only_a64" "codec_yuv_only_a64" "media_os_a64"
@@ -294,6 +298,7 @@
     (list "tools/scripts/perf_guard/catalog.aln"
           "examples/hello_pure.aln"
           "bench/perf_guard/mini_alien.aln"
+          "bench/symbolic_lisp/symbolic_lisp.aln"
           "tests/multi_target/fixtures/leaf_cabi/pc.aln"
           "bench/perf_guard/awfy/Bounce.aln"
           "bench/perf_guard/awfy/DeltaBlue.aln"
