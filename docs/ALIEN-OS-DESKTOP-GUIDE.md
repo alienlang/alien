@@ -35,7 +35,7 @@
 Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) (matching 52-bit `1280x40` strip FNV-1a digest `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and [`build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln):
 
 - **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS, WM 2.0, Capability Clipboard, AlienStore staging & Lean-extracted session/V2 SMs):**
-  - **311.4 KiB** gzip (`318,904 B` gzip `<= 385,000 B` ratchet / `813,725 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../examples/alien_os/desktop/desktop_core_wasm.aln) is **232.8 KiB** gzip)
+  - **320.9 KiB** gzip (`328,616 B` gzip `<= 385,000 B` ratchet / `835,259 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../examples/alien_os/desktop/desktop_core_wasm.aln) is **232.8 KiB** gzip)
   - **0** Wasm imports (`18` C-ABI exports)
   - **0 B** `T2` desktop symbol delta
 - **Lazy Opt-In Wasm32 Modules (`0 B` fetched on cold boot):**
@@ -44,16 +44,16 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
   - `alien_calc.wasm` (signed `AOSPKG2` Store demo, TC1): **~15.2 KiB** gzip (`<= 35 KiB` cap, `<= 64` pages)
   - `alien_pkg_verify.wasm` (hybrid Ed25519 + ML-DSA-65 `AOSPKG2` verifier): **~107 KiB** gzip (`<= 160 KiB` cap, `0` imports)
   - `alien_browser_v16.wasm`: **207.1 KiB** gzip (`212,081 B` gz / `573,121 B` raw, `0` imports)
-- **Compositor & Input Routing Latency (Native x86-64, `host_load_1m = 49.89`):**
-  - **8.91 us** p50 (`15.32 us` p99) `1280x800` 10% clustered damage composition (beats V8 JS at `17.63 us` p50 by **1.98x**; C11 `-O3` measured `16.37 us` / `29.63 us` in this loaded run and `~7.8-11.4 us` in quieter runs, near-tie / `Active WIP (optimization in progress)`)
-  - **131.61 us** p50 (`142.60 us` p99) `1280x800` 100% full damage composition (near-tie / `Active WIP (optimization in progress)` vs C11 `-O3` at `132.00 us` / `144.11 us` and V8 JS at `133.13 us` / `142.85 us`)
-  - **0.025 us** (`25 ns`) p50 input focus routing; **2 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../bench/alien_os/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.04 ns`); **9.70 us** `Compact48` decode; **2.71 ms** still PNG encode
-  - **3.16 us** p50 (`3.24 us` p99) safe dynamic 1-row L1 TCB strip self-check (beats matched C11 `-O3` 1-row L1 ref at `3.33 us` / `4.24 us` by **1.05x** p50 and **1.31x** p99, **3.12x** faster than full 204.8 KiB C11 scratch `9.87 us`, **21.59x** faster than V8 JS `68.30 us`; `0` bounds checks, delta-skipping glyph loops, 32 B seed doubling, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
-- **Compositor & Input Routing Latency (`T3-Wasm`, p50 vs V8 JS; Wasm32 p50/p99 are batch-mean over 500 compose / 25 strip ops while V8 JS p99s are per-op):**
-  - **9.51 us** p50 (`11.02 us` batch-mean p99) `1280x800` 10% clustered damage composition (**1.85x** faster p50 vs V8 JS at `17.63 us` p50 / `243.41 us` per-op p99)
-  - **139.41 us** p50 (`140.70 us` batch-mean p99) `1280x800` 100% full damage composition (cut `-17.0%` from `168.05 us` via 4 KiB-aligned large `u8-vec` payloads and checked Wasm `__wasm_memset`/`__wasm_memcpy` `memory.fill`/`memory.copy` helpers; near-tie / `Active WIP (optimization in progress)` vs V8 JS `TypedArray.fill/set` at `133.13 us` p50 / `142.85 us` per-op p99)
-  - **0.14 us** p50 input focus routing; **1.91 ns** p50 (`2.18 ns` batch-mean p99) inlined `Root6`; **34.30 us** `Compact48`; **6.85 ms** still PNG encode
-  - **21.20 us** p50 (`70.01 us` batch-mean p99) 1-row L1 TCB strip self-check (**3.22x** faster p50 vs V8 JS full 204.8 KiB scratch alloc+render at `68.30 us` p50 / `2517.61 us` per-op p99)
+- **Compositor & Input Routing Latency (Native x86-64, pinned idle core, `host_load_1m = 75.87`):**
+  - **8.72 us** p50 (`9.04 us` p99) `1280x800` 10% clustered damage composition (**1.88x** faster than C11 `-O3` at `16.41 us` / `28.99 us` and **1.96x** faster than V8 JS at `17.08 us`)
+  - **99.17 us** p50 (`122.77 us` p99) `1280x800` 100% full damage composition (**1.35x** faster p50 and **1.27x** faster p99 than matched-source C11 `-O3` at `133.93 us` / `155.54 us`, and **1.38x** faster than V8 JS at `136.69 us`, via `-O2` bulk-fill dispatch and guarded affine fill dead-store trimming)
+  - **0.024 us** (`24 ns`) p50 input focus routing; **2 ns** p50 (`3 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../bench/alien_os/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.19 ns`); **4.20 us** `Compact48` decode (`8.54 us` p99); **2.17 ms** still PNG encode (`2.95 ms` p99); **223 us** adverse 56-surface scene
+  - **3.22 us** p50 (`3.33 us` p99) safe dynamic 1-row L1 TCB strip self-check (beats matched C11 `-O3` 1-row L1 ref at `3.33 us` / `3.39 us` by **1.04x** p50, **3.09x** faster than full 204.8 KiB C11 scratch `9.94 us`, **23.35x** faster than V8 JS `75.07 us`; `0` bounds checks, delta-skipping glyph loops, 32 B seed doubling, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
+- **Compositor & Input Routing Latency (`T3-Wasm`, Node v24; Wasm32 reports 500-op compose / 25-op strip batch-mean p50/p99 alongside V8 JS per-op p50/p99):**
+  - **9.75 us** batch-mean p50 (`9.93 us` batch-mean p99) `1280x800` 10% clustered damage composition (V8 JS per-op reference: `17.08 us` p50 / `293.40 us` p99)
+  - **99.10 us** batch-mean p50 (`99.86 us` batch-mean p99) `1280x800` 100% full damage composition (V8 JS matched-source `TypedArray.fill/set` per-op reference: `136.69 us` p50 / `179.10 us` p99; lowered via large-fill `memory.fill` dispatch and guarded affine fill dead-store trimming)
+  - **0.15 us** p50 input focus routing; **1.70 ns** p50 (`2.10 ns` batch-mean p99) inlined `Root6`; **8.86 us** `Compact48`; **8.48 ms** still PNG encode
+  - **22.38 us** batch-mean p50 (`65.48 us` batch-mean p99) 1-row L1 TCB strip self-check (V8 JS full 204.8 KiB scratch alloc+render per-op reference: `75.07 us` p50 / `2188.24 us` p99)
 - **Real-Browser & Mobile Safari Verification:**
   - Headless Chromium (`1280x800@1x` & `390x844@2x`): all 15 Node E2E groups (incl. 120-step hostile IPC fuzz), real-browser interactive journey (zero CSP errors, exact 1:1 DPR, SAK camera/mic indicator teardown), real IDB/OPFS persistence gate, and `OfflineAudioContext`/`AudioContext` DSP worklet gate pass.
   - Real iOS 26.2 Mobile Safari (iPhone 17 Pro Simulator, `@3x` Retina `1206x800` canvas): zero uncaught errors, zero horizontal overflow (`scrollWidth = 402 === innerWidth = 402`), live `AOSD1` attestation, and verified lock-to-unlocked TCB strip transition.

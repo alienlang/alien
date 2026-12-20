@@ -2525,6 +2525,7 @@
                              (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                                   (let ((rn (str (xa-air-v-op-arg1 (car as)))))
                                     (or (equal rn "rt_w1d_vec_writable") (equal rn "rt_w1f_u8_copy_fast")
+                                        (equal rn "rt_w1f_u8_fill_avx")
                                         (equal rn "rt_x64_u8_copy_fast") (equal rn "rt_w1d_u8_move"))))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Solve candidate unboxing fixpoint in O(D*P + |deps|) worst-case time via unsorted reverse-dependency worklist
