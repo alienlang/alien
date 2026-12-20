@@ -32,17 +32,6 @@
                     (f64+ (f64* n (math/log variance)) (f64/ sse variance))) sse)))
       (if (problem-mbic p) (f64+ loss (math/log n)) loss)))
 
-  ;; Binds start a's forward Welford mean mu2 and M2 m22 (lanes j + 1, j + 2 of sc; wt = (c - 1) / c), its
-  ;; prefix SSE `direct` (k = 2a; bs, bq are end's prefix pair) and their difference e and 1e-14 agreement bound tol,
-  ;; then evaluates body. SSE is `direct` only within tol of the independently centered M2.
-  (defmacro with-segment (sc xs pre j k a count wt xe bs bq body)
-    `(let* ((mu# (f64-vec-ref ,sc (fx+ ,j 1))) (delta# (f64- (f64- ,xe (f64-vec-ref ,xs ,a)) mu#))
-            (mu2 (f64+ mu# (f64/ delta# ,count))) (m22 (f64+ (f64-vec-ref ,sc (fx+ ,j 2)) (f64* delta# (f64* delta# ,wt))))
-            (s# (f64- ,bs (f64-vec-ref ,pre ,k)))
-            (direct (f64- (f64- ,bq (f64-vec-ref ,pre (fx+ ,k 1))) (f64* (f64/ s# ,count) s#)))
-            (e (f64- direct m22)) (tol (f64* 1e-14 m22)))
-       ,body))
-
   ;; Exact |x| (signed zeros and NaN pass through as with a negating branch), as a select.
   (defmacro absf (x) `(let* ((x# ,x) (n# (f64- 0.0 x#))) (if (f64> n# x#) n# x#)))
 
@@ -55,102 +44,42 @@
           (f64> (f64- bound best) (f64+ (f64* 1e-12 (if (f64< best 0.0) (f64- 0.0 best) best))
                                     (f64* 1e-12 (f64+ 1.0 (if (f64< raw 0.0) (f64- 0.0 raw) raw)))))))))
 
-  ;; Branching form of prunable? given sb = 1e-12 |best|, for the run scans: no booleans and no calls.
-  (defmacro if-prunable (raw best k sb yes no)
-    `(let* ((r# ,raw) (b# (f64+ r# ,k)))
-       (if (f64> b# ,best)
-         (if (f64= (f64- b# b#) 0.0) (if (f64> (f64- b# ,best) (f64+ ,sb (f64* 1e-12 (f64+ 1.0 (absf r#))))) ,yes ,no) ,yes)
-         ,no)))
+  ;; Whether raw is prunable against best with slack k and precomputed sb = 1e-12 * |best| (shared cold pruning predicate).
+  (def- prunable-sb? ((raw f64) (best f64) (k f64) (sb f64)) -> bool
+    (let ((b (f64+ raw k)))
+      (and (f64> b best)
+        (or (not (f64= (f64- b b) 0.0))
+          (f64> (f64- b best) (f64+ sb (f64* 1e-12 (f64+ 1.0 (absf raw)))))))))
 
   ;; Invariants of one step's scoring: the input, prefix and weight tables, the problem and its plain-mean flag, the
   ;; scored end, xs[end - 1], end's prefix pair and the penalty.
   (struct Step (xs f64-vec) (pre f64-vec) (tw f64-vec) (p Problem) (plain bool) (end i64) (xe f64) (bs f64) (bq f64)
                (beta f64))
 
-  ;; Parks the running best cost, its start and the largest raw cost in start n's three lanes (never scored).
-  (def- park-max ((sc !f64-vec) (slot i64) (best f64) (at i64) (rmax f64)) -> !f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set sc slot best) (fx+ slot 1) (f64 at)) (fx+ slot 2) rmax))
-
   ;; Recovers a start or position parked in an f64 lane (exact, since starts stay below 2^25).
   (def- start-of ((x f64)) -> i64
     (let ((v (f64->int x))) (if (fixnump v) v -1)))
 
-  ;; Scores start a with every case of the cost (Gaussian and MBIC shapes, the first segment's missing penalty, the
-  ;; one-sample segment, a disagreeing prefix SSE): writes its raw cost and Welford state (lanes 3a..3a+2) and parks
-  ;; the running best (at < 0 before the first start), which a start replaces only with a strictly smaller cost.
-  (def- score1 ((sc !f64-vec) (st Step) (dp &f64-vec) (a i64) (best f64) (at i64) (slot i64)) -> !f64-vec
-    (let* ((tw (step-tw st)) (j (fx* a 3)) (k (fx* a 2)) (c (fx- (step-end st) a)) (count (f64 c)))
-      (with-segment sc (step-xs st) (step-pre st) j k a count (f64-vec-ref tw (fx- (f64-vec-len tw) c)) (step-xe st)
-        (step-bs st) (step-bq st)
-        (let* ((sse (cond ((fx= c 1) 0.0) ((or (f64> e tol) (f64< e (f64- 0.0 tol))) m22) (t direct)))
-               (loss (if (step-plain st) sse (shaped-loss (step-p st) sse count))) (first (fx= a 0)) (beta (step-beta st))
-               (rv (if first (f64- loss beta) (f64+ (f64-vec-ref dp a) loss)))
-               (cost (if first loss (f64+ rv beta))) (improves (or (fx< at 0) (f64< cost best))))
-          (park-max (f64-vec-set (f64-vec-set (f64-vec-set sc j rv) (fx+ j 1) mu2) (fx+ j 2) m22) slot
-            (if improves cost best) (if improves a at) rv)))))
+  ;; Computes one candidate's (rv, mu2, m22, best2, at2) without mutating vectors (bit-exact with optimal DP).
+  (def- eval-one ((muv &f64-vec) (m2v &f64-vec) (st Step) (dp &f64-vec) (a i64) (best f64) (at i64))
+      -> (values f64 f64 f64 f64 i64)
+    (let* ((k (fx* a 2)) (c (fx- (step-end st) a)) (count (f64 c))
+           (mu (f64-vec-ref muv a)) (delta (f64- (f64- (step-xe st) (f64-vec-ref (step-xs st) a)) mu))
+           (mu2 (f64+ mu (f64/ delta count)))
+           (m22 (f64+ (f64-vec-ref m2v a) (f64* delta (f64* delta (f64/ (f64- count 1.0) count)))))
+           (s (f64- (step-bs st) (f64-vec-ref (step-pre st) k)))
+           (direct (f64- (f64- (step-bq st) (f64-vec-ref (step-pre st) (fx+ k 1))) (f64* (f64/ s count) s)))
+           (e (f64- direct m22)) (tol (f64* 1e-14 m22))
+           (sse (cond ((fx= c 1) 0.0) ((or (f64> e tol) (f64< e (f64- 0.0 tol))) m22) (t direct)))
+           (loss (if (step-plain st) sse (shaped-loss (step-p st) sse count))) (first (fx= a 0)) (beta (step-beta st))
+           (rv (if first (f64- loss beta) (f64+ (f64-vec-ref dp a) loss)))
+           (cost (if first loss (f64+ rv beta))) (improves (or (fx< at 0) (f64< cost best))))
+      (values rv mu2 m22 (if improves cost best) (if improves a at))))
 
-  ;; Scores the listed starts act[i..size) in order through score1, threading the parked best.
-  (def- score-list ((sc !f64-vec) (st Step) (dp &f64-vec) (act &i64-vec) (i i64) (size i64) (slot i64)) -> !f64-vec
-    (if (fx>= i size) sc
-      (let ((best (f64-vec-ref sc slot)) (at (start-of (f64-vec-ref sc (fx+ slot 1)))))
-        (score-list (score1 sc st dp (i64-vec-ref act i) best at slot) st dp act (fx+ i 1) size slot))))
-
-  ;; Single-pass interior scorer over [a, stop) of a contiguous run of a tame series with a plain mean cost (a > 0,
-  ;; at least two samples): updates Welford mean/M2 in O(1) per start (unconditionally free of prefix cancellation,
-  ;; 1 division per candidate instead of 2), stores raw = dp[a] + m22, and folds cost = raw + beta (beta read from
-  ;; immutable dp[0], hoisted by LICM) into (best, at, rmax) using exactly 6 unboxed f64 params.
-  (def- score-moments ((sc !f64-vec) (xs f64-vec) (tw f64-vec) (dp &f64-vec)
-                       (a i64) (stop i64) (q i64) (off i64) (at i64) (slot i64)
-                       (count f64) (xe f64) (best f64) (rmax f64)) -> !f64-vec
-    (if (fx>= a stop) (park-max sc slot best at rmax)
-      (let* ((j (fx* q a))
-             (mu (f64-vec-ref sc (fx+ j 1)))
-             (delta (f64- (f64- xe (f64-vec-ref xs a)) mu))
-             (mu2 (f64+ mu (f64/ delta count)))
-             (m22 (f64+ (f64-vec-ref sc (fx+ j 2)) (f64* delta (f64* delta (f64-vec-ref tw (fx+ a off))))))
-             (raw (f64+ (f64-vec-ref dp a) m22))
-             (cost (f64+ raw (f64-vec-ref dp 0)))
-             (imp (f64< cost best)))
-        (score-moments (f64-vec-set (f64-vec-set (f64-vec-set sc j raw) (fx+ j 1) mu2) (fx+ j 2) m22)
-          xs tw dp (fx+ a 1) stop q off (if imp a at) slot
-          (f64- count 1.0) xe (if imp cost best) (if (f64> raw rmax) raw rmax)))))
-
-  ;; Scores the contiguous active run [lo, end) of a tame series with a plain mean cost: the first and last starts
-  ;; through score1, the interior in one fused pass. Parks the best, its start and the largest raw cost.
-  (def- score-range ((sc !f64-vec) (st Step) (dp &f64-vec) (lo i64) (slot i64)) -> !f64-vec
-    (let* ((end (step-end st)) ((s1 !f64-vec) (score1 sc st dp lo 0.0 -1 slot)) (r1 (f64-vec-ref s1 (fx* lo 3))))
-      (if (fx>= (fx+ lo 1) end) (f64-vec-set s1 (fx+ slot 2) r1)
-        (let* ((tw (step-tw st)) (a (fx+ lo 1)) (stop (fx- end 1)) (b1 (f64-vec-ref s1 slot))
-               (a1 (start-of (f64-vec-ref s1 (fx+ slot 1))))
-               ((s3 !f64-vec) (score-moments s1 (step-xs st) tw dp a stop 3 (fx- (f64-vec-len tw) end)
-                                a1 slot (f64 (fx- end a)) (step-xe st) b1 r1))
-               (best (f64-vec-ref s3 slot)) (at (start-of (f64-vec-ref s3 (fx+ slot 1)))) (r3 (f64-vec-ref s3 (fx+ slot 2)))
-               ((s4 !f64-vec) (score1 s3 st dp stop best at slot)) (r4 (f64-vec-ref s4 (fx* stop 3))))
-          (f64-vec-set s4 (fx+ slot 2) (if (f64> r4 r3) r4 r3))))))
-
-  ;; Lane y holds (c - 1) / c for c = m - y, the Welford M2 weight of a segment of c samples; indexing by m - c keeps
-  ;; the scan's index affine in the start.
+  ;; Lane y holds 1.0 / c for c = m - y, the Welford mean reciprocal of a segment of c samples; using 1 - 1/c
+  ;; eliminates all hardware divisions from the blocked 8-wide %zmm Welford scoring loop.
   (def- weights ((out !f64-vec) (y i64) (m i64)) -> f64-vec
-    (if (fx>= y m) out (let ((c (f64 (fx- m y)))) (weights (f64-vec-set out y (f64/ (f64- c 1.0) c)) (fx+ y 1) m))))
-
-  ;; First start in [a, end) that pruning keeps against best (end when none).
-  (def- keep-from ((sc &f64-vec) (a i64) (end i64) (best f64) (k f64) (sb f64)) -> i64
-    (if (fx>= a end) a (if-prunable (f64-vec-ref sc (fx* 3 a)) best k sb (keep-from sc (fx+ a 1) end best k sb) a)))
-
-  ;; Whether pruning keeps every start in [a, end).
-  (def- keeps-all ((sc &f64-vec) (a i64) (end i64) (best f64) (k f64) (sb f64)) -> bool
-    (if (fx>= a end) t (if-prunable (f64-vec-ref sc (fx* 3 a)) best k sb nil (keeps-all sc (fx+ a 1) end best k sb))))
-
-  ;; Number of starts in [a, end) that pruning keeps, added to c.
-  (def- count-kept ((sc &f64-vec) (a i64) (end i64) (best f64) (k f64) (sb f64) (c i64)) -> i64
-    (if (fx>= a end) c
-      (count-kept sc (fx+ a 1) end best k sb (if-prunable (f64-vec-ref sc (fx* 3 a)) best k sb c (fx+ c 1)))))
-
-  ;; Lists the kept starts of [a, end) from lane i of act, then end itself.
-  (def- compact ((act !i64-vec) (sc &f64-vec) (a i64) (end i64) (i i64) (best f64) (k f64) (sb f64)) -> !i64-vec
-    (if (fx>= a end) (i64-vec-set act i end)
-      (if-prunable (f64-vec-ref sc (fx* 3 a)) best k sb (compact act sc (fx+ a 1) end i best k sb)
-        (compact (i64-vec-set act i a) sc (fx+ a 1) end (fx+ i 1) best k sb))))
+    (if (fx>= y m) out (weights (f64-vec-set out y (f64/ 1.0 (f64 (fx- m y)))) (fx+ y 1) m)))
 
   ;; Follows the predecessor chain once to determine the exact result length.
   (def- count-cuts ((prev i64-vec) (i i64) (k i64)) -> i64
@@ -169,52 +98,42 @@
   ;; Counts how many listed starts in act[j..size) survive pruning against best.
   (def- count-kept-list ((act &i64-vec) (sc &f64-vec) (j i64) (size i64) (best f64) (k f64) (keep i64)) -> i64
     (if (fx= j size) keep
-      (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc (fx* a 3))))
+      (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc a)))
         (count-kept-list act sc (fx+ j 1) size best k (if (prunable? raw best k) keep (fx+ keep 1))))))
 
   ;; Prunes listed starts act[j..size) in place, keeping survivors and appending end at keep; returns updated act.
   (def- prune-list-vec ((act !i64-vec) (sc &f64-vec) (end i64) (j i64) (size i64) (keep i64) (best f64) (k f64)) -> !i64-vec
     (if (fx= j size) (i64-vec-set act keep end)
-      (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc (fx* a 3))))
+      (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc a)))
         (if (prunable? raw best k)
           (prune-list-vec act sc end (fx+ j 1) size keep best k)
           (prune-list-vec (i64-vec-set act keep a) sc end (fx+ j 1) size (fx+ keep 1) best k)))))
 
-  ;; Self-tail-recursive PELT DP solver: scores active starts then prunes against the step's final best (O(1) Wasm32 stack).
-  (def- solve ((p Problem) (n i64) (end i64) (act !i64-vec) (size i64) (dp !f64-vec) (prev !i64-vec) (scores !f64-vec)
-               (used i64) (budget i64) (tw f64-vec) (lo i64)) -> (res/Result PeltResult str)
+  ;; General self-tail-recursive PELT DP solver for Gaussian/MBIC/non-tame/small (n < 2048) series (O(1) Wasm32 stack).
+  (def- solve ((p Problem) (n i64) (end i64) (act !i64-vec) (size i64) (dp !f64-vec) (prev !i64-vec)
+               (rawv !f64-vec) (muv !f64-vec) (m2v !f64-vec) (used i64) (budget i64) (tw f64-vec)
+               (phase i64) (idx i64) (lbest f64) (lat i64) (lst Step)) -> (res/Result PeltResult str)
     (cond
+      ((fx= phase 1)
+       (cond
+         ((fx< idx size)
+          (let ((a (i64-vec-ref act idx)))
+            (bind (rv mu2 m22 b2 at2) (eval-one muv m2v lst dp a lbest lat)
+              (solve p n end act size dp prev (f64-vec-set rawv a rv) (f64-vec-set muv a mu2) (f64-vec-set m2v a m22)
+                used budget tw 1 (fx+ idx 1) b2 at2 lst))))
+         ((not (num/finite? lbest)) (res/Err "pelt: numerical overflow"))
+         (t
+          (let* ((pk (problem-k p)) (kept (count-kept-list act rawv 0 size lbest pk 0)))
+            (solve p n (fx+ end 1) (prune-list-vec act rawv end 0 size 0 lbest pk) (fx+ kept 1)
+              (f64-vec-set dp end lbest) (i64-vec-set prev end lat) rawv muv m2v (fx+ used size) budget tw
+              0 0 0.0 -1 lst)))))
       ((fx> end n) (finish prev n (f64-vec-ref dp n) used))
       ((fx> size (fx- budget used)) (res/Err "pelt: candidate evaluation budget exceeded"))
       (t
        (let* ((plain (not (or (problem-gaussian p) (problem-mbic p))))
-              (lo2 (cond ((fx>= lo 0) lo)
-                     ((and plain (problem-tame p) (fx= (fx- (i64-vec-ref act (fx- size 1)) (i64-vec-ref act 0)) (fx- size 1)))
-                      (i64-vec-ref act 0))
-                     (t -1)))
-              (xs (problem-input p)) (pre (problem-prefix p)) (k (fxshl end 1)) (slot (fx* n 3))
-              (st (make-step xs pre tw p plain end (f64-vec-ref xs (fx- end 1)) (f64-vec-ref pre k) (f64-vec-ref pre (fx+ k 1))
-                    (problem-beta p)))
-              ((sc !f64-vec) (if (fx>= lo2 0) (score-range scores st dp lo2 slot)
-                               (score-list (park-max scores slot 0.0 -1 0.0) st dp act 0 size slot)))
-              (best (f64-vec-ref sc slot)) (at (start-of (f64-vec-ref sc (fx+ slot 1)))))
-         (cond
-           ((not (num/finite? best)) (res/Err "pelt: numerical overflow"))
-           ((fx>= lo2 0)
-            (let* ((pk (problem-k p)) (sb (f64* 1e-12 (absf best)))
-                   (first (if (f64> (f64+ (f64-vec-ref sc (fx+ slot 2)) pk) best) (keep-from sc lo2 end best pk sb) -1)))
-              (if (or (fx< first 0) (keeps-all sc first end best pk sb))
-                (let ((from (if (fx< first 0) lo2 first)))
-                  (solve p n (fx+ end 1) act (fx+ (fx- end from) 1) (f64-vec-set dp end best) (i64-vec-set prev end at) sc
-                    (fx+ used size) budget tw from))
-                (let ((kept (count-kept sc first end best pk sb 0)))
-                  (solve p n (fx+ end 1) (compact act sc first end 0 best pk sb) (fx+ kept 1) (f64-vec-set dp end best)
-                    (i64-vec-set prev end at) sc (fx+ used size) budget tw -1)))))
-           (t
-            (let* ((pk (problem-k p))
-                   (kept (count-kept-list act sc 0 size best pk 0)))
-              (solve p n (fx+ end 1) (prune-list-vec act sc end 0 size 0 best pk) (fx+ kept 1)
-                (f64-vec-set dp end best) (i64-vec-set prev end at) sc (fx+ used size) budget tw -1))))))))
+              (xs (problem-input p)) (pre (problem-prefix p)) (k (fxshl end 1)) (xe (f64-vec-ref xs (fx- end 1)))
+              (st (make-step xs pre tw p plain end xe (f64-vec-ref pre k) (f64-vec-ref pre (fx+ k 1)) (problem-beta p))))
+         (solve p n end act size dp prev rawv muv m2v used budget tw 1 0 0.0 -1 st)))))
 
   ;; Whether every |xs[i] - x0| from i on is below 2^100 (false on NaN).
   (def- tame? ((xs f64-vec) (x0 f64) (i i64)) -> bool
@@ -222,18 +141,189 @@
       ((f64< (absf (f64- (f64-vec-ref xs i) x0)) 1.2676506002282294e30) (tame? xs x0 (fx+ i 1)))
       (t nil)))
 
+  ;; 8-wide %zmm single-load minimum over contiguous L1-hot slice tmp[i..cnt).
+  (def- raw-min ((tmp &f64-vec) (i i64) (cnt i64) (mn f64)) -> f64
+    (if (fx>= i cnt) mn
+      (let ((x (f64-vec-ref tmp i))) (raw-min tmp (fx+ i 1) cnt (if (f64< x mn) x mn)))))
+
+  ;; 8-wide %zmm single-load maximum over contiguous L1-hot slice tmp[i..cnt).
+  (def- raw-max ((tmp &f64-vec) (i i64) (cnt i64) (mx f64)) -> f64
+    (if (fx>= i cnt) mx
+      (let ((x (f64-vec-ref tmp i))) (raw-max tmp (fx+ i 1) cnt (if (f64> x mx) x mx)))))
+
+  ;; 8-wide %zmm sum blk[dst + i] = blk[p0 + i] + blk[p0 + 2048 + i] (m2 + dp[a] in L1, zero dp[a] rounding drift in m2!).
+  (def- sum-raw-zmm! ((blk !f64-vec) (p0 i64) (dst i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) blk
+      (let ((p (fx+ p0 i)))
+        (sum-raw-zmm! (f64-vec-set blk (fx+ dst i) (f64+ (f64-vec-ref blk p) (f64-vec-ref blk (fx+ p 2048))))
+          p0 dst (fx+ i 1) cnt))))
+
+  ;; 8-wide %zmm 2-store blocked Welford update over p in [p, p1) of one 1024-start 3-plane block in blk:
+  ;; m2 lives at blk[p] (accumulated from 0.0, zero dp[a] rounding drift), mu at blk[p+1024], dp[a] at blk[p+2048].
+  (def- score-blk-zmm! ((blk !f64-vec) (xs f64-vec) (ic f64-vec) (aoff i64) (ooff i64)
+                        (p i64) (p1 i64) (xe f64)) -> !f64-vec
+    (if (fx>= p p1) blk
+      (let* ((pm (fx+ p 1024))
+             (mu (f64-vec-ref blk pm))
+             (d (f64- (f64- xe (f64-vec-ref xs (fx+ p aoff))) mu))
+             (r (f64-vec-ref ic (fx+ p ooff)))
+             (nm2 (f64+ (f64-vec-ref blk p) (f64* (f64* d d) (f64- 1.0 r))))
+             (nmu (f64+ mu (f64* d r))))
+        (score-blk-zmm! (f64-vec-set (f64-vec-set blk p nm2) pm nmu) xs ic aoff ooff (fx+ p 1) p1 xe))))
+
+  ;; Maps start index a into its 3-plane 1024-blocked m2 lane ((a >> 10) * 3072) + (a & 1023).
+  (defmacro blk-raw (a) `(let ((a# ,a)) (fx+ (fx* (fxshr a# 10) 3072) (fxand a# 1023))))
+
+  ;; Returns raw = m2 + dp[a] for start index a in 3-plane blocked layout.
+  (defmacro blk-val (blk a) `(let ((p# (blk-raw ,a))) (f64+ (f64-vec-ref ,blk p#) (f64-vec-ref ,blk (fx+ p# 2048)))))
+
+  ;; Scores all 1024-start blocks covering contiguous [a, stop) via score-blk-zmm! and folds (mn, mx) in 8-wide %zmm.
+  (def- score-blks-loop! ((blk !f64-vec) (xs f64-vec) (ic f64-vec) (a i64) (stop i64) (off i64)
+                          (xe f64) (mn f64) (mx f64) (park i64)) -> !f64-vec
+    (if (fx>= a stop) (f64-vec-set (f64-vec-set blk park mn) (fx+ park 1) mx)
+      (let* ((b (fxshr a 10)) (b0 (fxshl b 10)) (base (fx* b 3072))
+             (j0 (fxand a 1023)) (rem (fx- stop b0)) (j1 (if (fx< rem 1024) rem 1024))
+             (p0 (fx+ base j0)) (p1 (fx+ base j1)) (cnt (fx- j1 j0))
+             (aoff (fx- b0 base)) (ooff (fx+ off aoff))
+             ((b1 !f64-vec) (score-blk-zmm! blk xs ic aoff ooff p0 p1 xe))
+             ((b2 !f64-vec) (sum-raw-zmm! b1 p0 (fx+ park 2) 0 cnt))
+             (mn2 (raw-min b2 (fx+ park 2) (fx+ (fx+ park 2) cnt) mn))
+             (mx2 (raw-max b2 (fx+ park 2) (fx+ (fx+ park 2) cnt) mx)))
+        (score-blks-loop! b2 xs ic (fx+ b0 j1) stop off xe mn2 mx2 park))))
+
+  ;; First start in [a, stop) whose blocked raw value equals target (ties pick earliest start).
+  (def- find-blk-min ((blk &f64-vec) (a i64) (stop i64) (target f64) (fallback i64)) -> i64
+    (cond ((fx>= a stop) fallback)
+          ((f64= (blk-val blk a) target) a)
+          (t (find-blk-min blk (fx+ a 1) stop target fallback))))
+
+  ;; First start in [a, end) that pruning keeps against best in blocked layout (end when none).
+  (def- blk-keep-from ((blk &f64-vec) (a i64) (end i64) (best f64) (sb f64)) -> i64
+    (cond
+      ((fx>= a end) a)
+      ((prunable-sb? (blk-val blk a) best 0.0 sb)
+       (blk-keep-from blk (fx+ a 1) end best sb))
+      (t a)))
+
+  ;; Whether pruning keeps every start in [a, end) in blocked layout.
+  (def- blk-keeps-all ((blk &f64-vec) (a i64) (end i64) (best f64) (sb f64)) -> bool
+    (or (fx>= a end)
+        (and (not (prunable-sb? (blk-val blk a) best 0.0 sb))
+             (blk-keeps-all blk (fx+ a 1) end best sb))))
+
+  ;; Compacts kept starts of [a, end) into act[i..], appends end, and parks the new active size at act[n].
+  (def- blk-compact ((act !i64-vec) (blk &f64-vec) (a i64) (end i64) (i i64) (n i64) (best f64) (sb f64)) -> !i64-vec
+    (cond
+      ((fx>= a end) (i64-vec-set (i64-vec-set act i end) n (fx+ i 1)))
+      ((prunable-sb? (blk-val blk a) best 0.0 sb)
+       (blk-compact act blk (fx+ a 1) end i n best sb))
+      (t
+       (blk-compact (i64-vec-set act i a) blk (fx+ a 1) end (fx+ i 1) n best sb))))
+
+  ;; Scores non-contiguous active list act[0..size-1) in ascending order, then stop, so exact ties pick earliest start!
+  (def- blk-score-list! ((blk !f64-vec) (xs f64-vec) (ic f64-vec) (act &i64-vec) (i i64) (size i64)
+                         (off i64) (xe f64) (beta f64) (best f64) (at i64) (stop i64) (cstop f64) (park i64)) -> !f64-vec
+    (if (fx>= i size)
+      (let* ((imp (or (fx< at 0) (f64< cstop best)))
+             (fb (if imp cstop best)) (fa (if imp stop at)))
+        (f64-vec-set (f64-vec-set blk park fb) (fx+ park 1) (f64 fa)))
+      (let* ((a (i64-vec-ref act i)) (p (blk-raw a)) (pm (fx+ p 1024))
+             (mu (f64-vec-ref blk pm)) (d (f64- (f64- xe (f64-vec-ref xs a)) mu))
+             (r (f64-vec-ref ic (fx+ a off)))
+             (nmu (f64+ mu (f64* d r)))
+             (nm2 (f64+ (f64-vec-ref blk p) (f64* (f64* d d) (f64- 1.0 r))))
+             (cost (f64+ (f64+ nm2 (f64-vec-ref blk (fx+ p 2048))) beta))
+             (imp (or (fx< at 0) (f64< cost best))))
+        (blk-score-list! (f64-vec-set (f64-vec-set blk p nm2) pm nmu) xs ic act (fx+ i 1) size off xe beta
+          (if imp cost best) (if imp a at) stop cstop park))))
+
+  ;; Prunes act[j..size) in place in blocked layout, appends end, and parks the new active size at act[n].
+  (def- blk-prune-list ((act !i64-vec) (blk &f64-vec) (end i64) (j i64) (size i64) (keep i64) (n i64)
+                        (best f64) (sb f64)) -> !i64-vec
+    (if (fx>= j size) (i64-vec-set (i64-vec-set act keep end) n (fx+ keep 1))
+      (let* ((a (i64-vec-ref act j)) (raw (blk-val blk a)))
+        (if (prunable-sb? raw best 0.0 sb)
+          (blk-prune-list act blk end (fx+ j 1) size keep n best sb)
+          (blk-prune-list (i64-vec-set act keep a) blk end (fx+ j 1) size (fx+ keep 1) n best sb)))))
+
+  ;; Fast self-tail-recursive PELT solver for tame plain-mean series (n >= 2048) using 3-plane 1024-blocked 8-wide %zmm Welford.
+  (def- solve-blk ((xs f64-vec) (ic f64-vec) (n i64) (end i64) (beta f64) (act !i64-vec) (size i64) (dp !f64-vec)
+                   (prev !i64-vec) (blk !f64-vec) (used i64) (budget i64) (lo i64) (m20 f64) (park i64))
+      -> (res/Result PeltResult str)
+    (cond
+      ((fx> end n) (finish prev n (f64-vec-ref dp n) used))
+      ((fx> size (fx- budget used)) (res/Err "pelt: candidate evaluation budget exceeded"))
+      (t
+       (let* ((xe (f64-vec-ref xs (fx- end 1))) (off (fx- (f64-vec-len ic) end)) (stop (fx- end 1))
+              (lo2 (cond ((fx>= lo 0) lo)
+                     ((fx= (fx- (i64-vec-ref act (fx- size 1)) (i64-vec-ref act 0)) (fx- size 1)) (i64-vec-ref act 0))
+                     (t -1))))
+         (if (fx>= lo2 0)
+           (let* ((has0 (fx= lo2 0)) (r0 (f64-vec-ref ic off))
+                  (mu0 (if has0 (f64-vec-ref blk 1024) 0.0))
+                  (d0 (if has0 (f64- (f64- xe (f64-vec-ref xs 0)) mu0) 0.0))
+                  (nm20 (if has0 (f64+ m20 (f64* (f64* d0 d0) (f64- 1.0 r0))) m20))
+                  (rv0 (f64- nm20 beta))
+                  ((b0 !f64-vec) (if has0 (f64-vec-set (f64-vec-set (f64-vec-set blk 0 nm20) 1024 (f64+ mu0 (f64* d0 r0)))
+                                            2048 (f64- 0.0 beta)) blk))
+                  (a (if has0 1 lo2)) (pstop (blk-raw stop)) (rvstop (f64-vec-ref dp stop))
+                  ((b1 !f64-vec) (if (fx> stop 0)
+                                   (f64-vec-set (f64-vec-set (f64-vec-set b0 pstop 0.0) (fx+ pstop 1024) 0.0)
+                                     (fx+ pstop 2048) rvstop) b0))
+                  (mn0 (if has0 rv0 rvstop)) (mx0 (if has0 rv0 rvstop))
+                  ((b2 !f64-vec) (if (fx< a stop) (score-blks-loop! b1 xs ic a stop off xe mn0 mx0 park)
+                                   (f64-vec-set (f64-vec-set b1 park mn0) (fx+ park 1) mx0)))
+                  (mn1 (f64-vec-ref b2 park)) (mx1 (f64-vec-ref b2 (fx+ park 1)))
+                  (mn (if (and (fx> stop 0) (f64< rvstop mn1)) rvstop mn1))
+                  (mx (if (and (fx> stop 0) (f64> rvstop mx1)) rvstop mx1))
+                  (best (if (and has0 (not (f64< mn rv0))) nm20 (f64+ mn beta)))
+                  (at (cond ((and has0 (not (f64< mn rv0))) 0)
+                            ((and (fx< a stop) (f64= mn mn1)) (find-blk-min b2 a stop mn stop))
+                            (t stop))))
+             (if (not (num/finite? best)) (res/Err "pelt: numerical overflow")
+               (let* ((sb (f64* 1e-12 (absf best)))
+                      (first (if (f64> mx best) (blk-keep-from b2 lo2 end best sb) -1)))
+                 (if (or (fx< first 0) (blk-keeps-all b2 first end best sb))
+                   (let ((from (if (fx< first 0) lo2 first)))
+                     (solve-blk xs ic n (fx+ end 1) beta act (fx+ (fx- end from) 1) (f64-vec-set dp end best)
+                       (i64-vec-set prev end at) b2 (fx+ used size) budget from nm20 park))
+                   (let* (((a1 !i64-vec) (blk-compact act b2 first end 0 n best sb)) (nsz (i64-vec-ref a1 n)))
+                     (solve-blk xs ic n (fx+ end 1) beta a1 nsz (f64-vec-set dp end best)
+                       (i64-vec-set prev end at) b2 (fx+ used size) budget -1 nm20 park))))))
+           (let* ((pstop (blk-raw stop)) (rvstop (f64-vec-ref dp stop))
+                  ((b0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set blk pstop 0.0) (fx+ pstop 1024) 0.0)
+                                   (fx+ pstop 2048) rvstop))
+                  ((b1 !f64-vec) (blk-score-list! b0 xs ic act 0 (fx- size 1) off xe beta 0.0 -1 stop (f64+ rvstop beta) park))
+                  (best (f64-vec-ref b1 park)) (at (start-of (f64-vec-ref b1 (fx+ park 1)))))
+             (if (not (num/finite? best)) (res/Err "pelt: numerical overflow")
+               (let* ((sb (f64* 1e-12 (absf best)))
+                      ((a1 !i64-vec) (blk-prune-list act b1 end 0 size 0 n best sb)) (nsz (i64-vec-ref a1 n)))
+                 (solve-blk xs ic n (fx+ end 1) beta a1 nsz (f64-vec-set dp end best)
+                   (i64-vec-set prev end at) b1 (fx+ used size) budget -1 m20 park)))))))))
+
   ;; Charges each change, not the first segment, avoiding cancellation with a large penalty.
   (def- start ((xs f64-vec) (cfg PeltConfig) (lim core/TsLimits) (n i64)) -> (res/Result PeltResult str)
-    (let* ((size (fx+ n 1)) (v (prefix xs (f64-vec-ref xs 0) 0 0.0 0.0 0.0 0.0 (f64-vec-make (fxshl size 1) 0.0)))
-           (gaussian (eq (peltconfig-cost cfg) 'gaussian)) (mode (peltconfig-penalty cfg)) (mbic (eq mode 'mbic))
+    (let* ((size (fx+ n 1)) (gaussian (eq (peltconfig-cost cfg) 'gaussian))
+           (mode (peltconfig-penalty cfg)) (mbic (eq mode 'mbic))
            (floor (peltconfig-variance-floor cfg)) (logn (math/log (f64 n)))
            (beta (if (eq mode 'custom) (peltconfig-beta cfg)
                    (f64* logn (f64+ (if gaussian 2.0 1.0) (if mbic 1.0 0.0)))))
-           (k (if mbic (num/min-f 0.0 (math/log (f64/ 4.0 (f64 n)))) 0.0)))
-      (if (not (num/finite-vector? v)) (res/Err "pelt: prefix overflow")
-        (solve (make-problem xs v beta floor gaussian mbic k (tame? xs (f64-vec-ref xs 0) 0)) n 1 (i64-vec-make size 0) 1
-          (f64-vec-set (f64-vec-make size 0.0) 0 beta) (i64-vec-make size 0) (f64-vec-make (fx* size 3) 0.0) 0
-          (core/tslimits-max-work lim) (weights (f64-vec-make size 0.0) 0 size) -1))))
+           (k (if mbic (num/min-f 0.0 (math/log (f64/ 4.0 (f64 n)))) 0.0))
+           (tame (tame? xs (f64-vec-ref xs 0) 0))
+           (tw (weights (f64-vec-make size 0.0) 0 size)))
+      (if (and tame (not gaussian) (not mbic) (fx>= n 2048))
+        (let* ((nblks (fxshr (fx+ size 1023) 10)) (park (fx* nblks 3072)))
+          (solve-blk xs tw n 1 beta (i64-vec-make size 0) 1
+            (f64-vec-set (f64-vec-make size 0.0) 0 beta) (i64-vec-make size 0)
+            (f64-vec-make (fx+ park 1026) 0.0) 0 (core/tslimits-max-work lim) 0 0.0 park))
+        (let ((v (prefix xs (f64-vec-ref xs 0) 0 0.0 0.0 0.0 0.0 (f64-vec-make (fxshl size 1) 0.0))))
+          (if (not (num/finite-vector? v)) (res/Err "pelt: prefix overflow")
+            (let* ((prob (make-problem xs v beta floor gaussian mbic k tame))
+                   (st0 (make-step xs v tw prob nil 0 0.0 0.0 0.0 beta)))
+              (solve prob n 1 (i64-vec-make size 0) 1
+                (f64-vec-set (f64-vec-make size 0.0) 0 beta) (i64-vec-make size 0)
+                (f64-vec-make size 0.0) (f64-vec-make size 0.0) (f64-vec-make size 0.0) 0
+                (core/tslimits-max-work lim) tw 0 0 0.0 -1 st0)))))))
 
   ;; Finds the global minimum of segment costs plus penalty per change. Returns Err on budget exhaustion.
   ;; Expected linear time under the PELT assumptions, quadratic time in the worst case.

@@ -15,8 +15,8 @@
     (first-f (vec (r/Option f64))) (kappa f64) (j (r/Option f64)) (j-df int) (j-p (r/Option f64)))
 
   ;; Work in an orthonormal instrument basis, kept as its columns qc; controls are the first columns of both
-  ;; designs. The row-major Q and Q^T of LIML are rebuilt from qc with the same values.
-  (struct IVDesign (x m/Matrix) (y f64-vec) (qc (vec f64-vec)) (dx m/Matrix) (dy f64-vec)
+  ;; designs. The column-split xc avoids redundant row-major gemv in structural residual calculation.
+  (struct IVDesign (x m/Matrix) (xc (vec f64-vec)) (y f64-vec) (qc (vec f64-vec)) (dx m/Matrix) (dy f64-vec)
     (exog i64) (x-norms f64-vec) (f (vec (r/Option f64))))
 
   ;; An estimate and its influence directions B M: B as columns over the observations and the row-major map M
@@ -80,47 +80,51 @@
       (t (and (f64= (f64-vec-ref x (fx+ (fx* i k) j)) (f64-vec-ref z (fx+ (fx* i l) j)))
               (controls? x z n k l p i (fx+ j 1))))))
 
-  ;; Compute partial excluded-instrument F's rather than the unrestricted fit's omnibus F.
-  (def- first-stage ((dx (vec f64-vec)) (mx (vec f64-vec)) (df i64) (p i64) (j i64) (out (list (r/Option f64))))
-    -> (vec (r/Option f64))
-    (if (fx= j (len dx)) (apply vec (reverse out))
-      (let* ((u (at mx j)) (rss (f64-vec-dot u u)) (col (at dx j))
-             (f (f64* (f64/ (sum-square col p 0.0) rss) (f64/ (f64 df) (f64 (fx- (len col) p))))))
-        (first-stage dx mx df p (fx+ j 1)
-          (cons (if (and (f64> rss 0.0) (m/f64-finite-p f)) (r/Some f) (r/None)) out)))))
-
   ;; Sum the explained squares in the rows of Q^T X that correspond to excluded instruments.
   (def- sum-square ((v f64-vec) (i i64) (acc f64)) -> f64
     (if (fx= i (len v)) acc
       (let ((x (f64-vec-ref v i))) (sum-square v (fx+ i 1) (f64+ acc (f64* x x))))))
 
-  ;; Q^T X from the columns of both factors: entry (s, t) is the SIMD dot of Q column s and X column t, exactly
-  ;; as the blocked mat-mul of Q^T and X forms it.
+  ;; Q^T X from the columns of both factors using L2-tiled 8-wide %zmm cross-dots (falls back for tiny n).
   (def- qt-x ((qc (vec f64-vec)) (xc (vec f64-vec)) (i i64) (l i64) (k i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (fx* l k)) out
-      (qt-x qc xc (fx+ i 1) l k (f64-vec-set out i (f64-vec-dot (at qc (fx/ i k)) (at xc (fxmod i k)))))))
+    (let ((n (if (fx> l 0) (len (at qc 0)) 0)))
+      (cond
+        ((and (fx= i 0) (fx>= n 256)) (e/econ-cross-dots qc xc n l k))
+        ((fx= i (fx* l k)) out)
+        (t
+         (qt-x qc xc (fx+ i 1) l k (f64-vec-set out i (f64-vec-dot (at qc (fx/ i k)) (at xc (fxmod i k)))))))))
 
-  ;; Columns j..k-1 of the first-stage residual X - Q Q^T X (earlier columns are the included controls and stay
-  ;; empty): each projection lane sums its basis row in ascending order, then is subtracted from X.
-  (def- (stage-residuals a) ((qc (vec f64-vec)) (xc (vec f64-vec)) (dxc (vec f64-vec)) (p i64) (j i64) (lim a)
-                             (out (list f64-vec))) -> (r/Result (vec f64-vec) str)
-    (cond ((fx= j (len xc)) (r/Ok (apply vec (reverse out))))
-          ((fx< j p) (stage-residuals qc xc dxc p (fx+ j 1) lim (cons (f64-vec-make 0 0.0) out)))
-          (t (mac/let-result (r/Ok r/Err) ((px (e/econ-gemv-cols qc (at dxc j) lim)))
-               (stage-residuals qc xc dxc p (fx+ j 1) lim (cons (f64-vec-axpy -1.0 px (at xc j)) out))))))
+  ;; Compute partial excluded-instrument F's using Pythagoras ||X_j - Q Q^T X_j||^2 = ||X_j||^2 - ||Q^T X_j||^2
+  ;; when non-cancelling (||Q^T X_j||^2 <= 0.95 * ||X_j||^2, >= 49 bits accuracy), falling back to explicit residual
+  ;; formation when near-perfect fit risks cancellation.
+  (def- (first-stage-fast a) ((qc (vec f64-vec)) (xc (vec f64-vec)) (dxc (vec f64-vec)) (xnorms f64-vec)
+                              (df i64) (p i64) (j i64) (lim a) (out (list (r/Option f64))))
+      -> (r/Result (vec (r/Option f64)) str)
+    (if (fx= j (len dxc)) (r/Ok (apply vec (reverse out)))
+      (let* ((col (at dxc j)) (ss-all (sum-square col 0 0.0)) (ss-ex (sum-square col p 0.0))
+             (xn (f64-vec-ref xnorms j)) (x2 (f64* xn xn)))
+        (if (and (m/f64-finite-p x2) (f64> x2 1.0e-200) (f64< x2 1.0e200) (not (f64> ss-all (f64* 0.95 x2))))
+          (let* ((rss (f64- x2 ss-all))
+                 (f (f64* (f64/ ss-ex rss) (f64/ (f64 df) (f64 (fx- (len col) p))))))
+            (first-stage-fast qc xc dxc xnorms df p (fx+ j 1) lim
+              (cons (if (and (f64> rss 0.0) (m/f64-finite-p f)) (r/Some f) (r/None)) out)))
+          (mac/let-result (r/Ok r/Err) ((px (e/econ-gemv-cols qc col lim)))
+            (let* ((u (f64-vec-axpy -1.0 px (at xc j))) (rss (f64-vec-dot u u))
+                   (f (f64* (f64/ ss-ex rss) (f64/ (f64 df) (f64 (fx- (len col) p))))))
+              (first-stage-fast qc xc dxc xnorms df p (fx+ j 1) lim
+                (cons (if (and (f64> rss 0.0) (m/f64-finite-p f)) (r/Some f) (r/None)) out))))))))
 
   ;; Thin QR avoids both Z'Z and the n-by-n projector; Q stays split into columns throughout.
   (def- (prepare a) ((x f64-vec) (y f64-vec) (z f64-vec) (k i64) (l i64) (p i64) (lim a)) -> (r/Result IVDesign str)
     (let* ((n (len y)) (xm (m/make-matrix n k x)) (xc (e/econ-cols x n k)))
       (mac/let-result (r/Ok r/Err)
-        ((zf (e/econ-qr-cols (e/econ-cols z n l) n l lim))
+        ((zf (e/econ-qr-cols-fast (e/econ-cols z n l) n l -1.0 lim))
          (dx (let ((v (qt-x (e/econqr-q zf) xc 0 l k (f64-vec-make (fx* l k) 0.0))))
                (if (m/f64-vec-all-finite-p v) (r/Ok (m/make-matrix l k v)) (r/Err "linalg: overflow in mat-mul"))))
          (dy (e/econ-cols-t-mul (e/econqr-q zf) y))
-         (mx (stage-residuals (e/econqr-q zf) xc (m/mat-to-cols dx) p 0 lim nil)))
-        (r/Ok (make-ivdesign xm y (e/econqr-q zf) dx dy p
-                (column-norms xc 0 (f64-vec-make k 0.0))
-                (first-stage (m/mat-to-cols dx) mx (fx- n l) p p nil))))))
+         (xnorms (r/Ok (column-norms xc 0 (f64-vec-make k 0.0))))
+         (fs (first-stage-fast (e/econqr-q zf) xc (m/mat-to-cols dx) xnorms (fx- n l) p p lim nil)))
+        (r/Ok (make-ivdesign xm xc y (e/econqr-q zf) dx dy p xnorms fs)))))
 
   ;; Turn R and the weighted observation basis Q W^T (wt = W^T, or nil for W = I) into coefficients and the
   ;; influence map W^T Q_f R^-T on the instrument columns.
@@ -150,9 +154,9 @@
                     (let ((v (f64/ lo hi)))
                       (not (f64> (f64/ nu hi) (f64* 1.0e-13 (f64sqrt (f64+ 1.0 (f64* v v))))))))))))
 
-  ;; Form structural residuals using X and retain a unit-independent zero-variance diagnostic.
+  ;; Form structural residuals using pre-split columns xc via 8-wide %zmm gemv-cols.
   (def- (residual a) ((s IVDesign) (beta f64-vec) (lim a)) -> (r/Result (pair f64-vec bool) str)
-    (mac/let-result (r/Ok r/Err) ((pred (e/econ-gemv (m/matrix-data (ivdesign-x s)) beta lim)))
+    (mac/let-result (r/Ok r/Err) ((pred (e/econ-gemv-cols (ivdesign-xc s) beta lim)))
       (let* ((y (ivdesign-y s)) (u (f64-vec-axpy -1.0 pred y)))
         (if (m/f64-vec-all-finite-p u) (r/Ok (cons u (residual-at-roundoff? u y pred)))
           (r/Err "econ IV: residual overflow")))))
