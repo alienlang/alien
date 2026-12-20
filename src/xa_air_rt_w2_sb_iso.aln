@@ -38,7 +38,7 @@
   + tc 432)0 0)($x45(+ tc 440)0 0)($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc 472)0
   0)($x45(+ tc 496)0 0)($x45(+ tc 504)0 0)($x45(+ tc 63400)0 0)($x45(+ tc 65528)0 0)($x9(jht($x6(+ tc 69728)
   0)jhsz($x6(+ tc 69736)0))($x45(+ tc 69728)0 0)($x45(+ tc 69736)0 0)($x50(+ tc 69744)0(nil))($x12 jht(
-  sys-void munmap jht jhsz)))(tc-store is-major 0)(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
+  sys-void munmap jht jhsz)))(tc-store is-major(if(and(!=(tc-load is-major)0)(==(tc-load remset-buf)0))1 0))(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
   store val mv 0(nil))(store val mv 8(nil))(store val mv 16(nil))(store val mv 24(nil)))(if(==(tc-load
   sandbox)3)($x9(stop_node($x6(+ tc 63408)0))(while(== 1 1)(let((node i64($x6(+ tc 400)0)))(if(or(== node 0)
   (== node stop_node))(break))(if(!=($x6(+ node 33554352)0)1)(break))($x45(+ tc 280)0($x6(+ node 33554360)0)
@@ -190,13 +190,8 @@
   if(==(tc-load non-main)2)(memset(i64->ptr p)(trunc i8 0)sz))($x45 p 0(or(shl sz 8)16))(call-void
   \"rt_w2s_rem_push_obj\"p)(let((ad i64(tc-load arena-depth)))(if(> ad 0)($x8(ent(+(+(tc-load base)63424)(
   shl(- ad 1)5))fl($x6 ent 16))($x45 ent 16(or fl 2)))))(ret p)))")
-    (parse-s "rt_w2s_rem_push_obj" ((obj i64)) nil (attrs noguard)
-      "(routine\"rt_w2s_rem_push_obj\"((obj i64))-> nil(attrs noguard)($x9(cnt(tc-load remset-count)cap(
-  tc-load remset-cap)buf(tc-load remset-buf))(if(or(== buf 0)(>= cnt cap))($x8(ncap(if(<= cap 0)512(shl cap
-  1))nbytes(shl ncap 3)m(sys mmap 0 nbytes 3 34 -1 0))(if(or(<= m 0)(u> m -4096))(progn(call-void
-  \"rt_gc_oom\")(ret)))(if(and(!= buf 0)(> cnt 0))(memcpy(i64->ptr m)(i64->ptr buf)(shl cnt 3)))(if(and(!=
-  buf 0)(> cap 0))(sys-void munmap buf(shl cap 3)))(set! buf m)(tc-store remset-buf m)(tc-store remset-cap
-  ncap)))(storex i64(i64->ptr buf)cnt 8 0(or obj 1))(tc-store remset-count(+ cnt 1))))")))
+    (routine "rt_w2s_rem_push_obj" ((obj i64)) -> nil (attrs noguard)
+      (tailcall "rt_w1s_rem_grow_and_push" (or obj 1)))))
 
 ;; Compact Wave 2 sandbox JEV routines (part 1).
 (def- xa-air-rt-w2s-jev-g-1 ()
@@ -464,7 +459,7 @@
   ($x45(+ tc 432)0 0)($x45(+ tc 440)0 0)($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc
   472)0 0)($x45(+ tc 496)0 0)($x45(+ tc 504)0 0)($x45(+ tc 63400)0 0)($x45(+ tc 65528)0 0)($x9(jht($x6(+ tc
   69728)0)jhsz($x6(+ tc 69736)0))($x45(+ tc 69728)0 0)($x45(+ tc 69736)0 0)($x50(+ tc 69744)0(nil))($x12 jht
-  (sys-void munmap jht jhsz)))(tc-store is-major 0)(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
+  (sys-void munmap jht jhsz)))(tc-store is-major(if(and(!=(tc-load is-major)0)(==(tc-load remset-buf)0))1 0))(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
   store val mv 0(nil))(store val mv 8(nil))(store val mv 16(nil))(store val mv 24(nil)))($x9(maddr($x6(+ tc
   88)0)msz($x6(+ tc 312)0))($x12 maddr(progn($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap maddr msz)
   )))($x9(ebuf($x6(+ tc 65504)0)esz($x6(+ tc 65512)0))($x45(+ tc 65504)0 0)($x45(+ tc 65512)0 0)($x12 ebuf(

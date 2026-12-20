@@ -1330,10 +1330,9 @@
       (if (== (tc-load sandbox) 2)
         (call-void "rt_w1d_ecc_fuel" code lo hi (load i64 (i64->ptr (val->i64 st)) 3)))
       (let* ((cnt i64 (load i64 (i64->ptr (val->i64 st)) 3))
-             (totb i64 (+ 16 (shl cnt 3)))
-             (pc i64 (call "rt_alloc" totb)))
-        (memcpy (i64->ptr pc) (i64->ptr (- (val->i64 st) 5)) totb)
-        (store i64 (i64->ptr pc) 0 (and (load i64 (i64->ptr (- (val->i64 st) 5)) 0) -5))
+             (base i64 (+ 16 (shl cnt 3)))
+             (pc i64 (call "rt_w1d_vec_alloc" base 136 cnt)))
+        (if (> base 16) (memcpy (i64->ptr (+ pc 16)) (i64->ptr (+ (- (val->i64 st) 5) 16)) (- base 16)))
         (call-void "rt_w1d_ecc_exec" (+ pc 5) code lo hi)
         (ret (i64->val (or pc 5)))))
 

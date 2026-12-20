@@ -333,9 +333,9 @@ load-acq i64(i64->ptr(sym-addr\"acr_live_actors\"))0)target)4194304)target)($x14
 1))size)65536)($x9(need(+(-(load-acq i64(i64->ptr(sym-addr\"acr_nur_grown\"))0)held)target))(ret(if(<=
 need(load-acq i64(i64->ptr(sym-addr\"acr_nur_budget\"))0))target 65536))))(routine
 \"rt_acr_nursery_unspill\"(($x7 cns base_size))->()(attrs noguard)(let((ns i64(tc-load nursery-start)))(if
-(or(== ns 0)(== ns cns))(ret))(if(or(!=(hp-get)ns)(!=(tc-load remset-count)0))(let((tc i64(tc-load base)))
+(or(== ns 0)(== ns cns))(ret))(if(or(!=(hp-get)ns)(!=(tc-load remset-count)0)(!=(tc-load is-major)0))(let((tc i64(tc-load base)))
 ($x45 tc 122904 1)(call-void\"rt_gc_entry\")($x45 tc 122904 0)))(set! ns(tc-load nursery-start))(if(or(==
-ns cns)(!=(hp-get)ns)(!=(tc-load remset-count)0))(ret))($x9(gsz(tc-load nursery-size))(call-void
+ns cns)(!=(hp-get)ns)(!=(tc-load remset-count)0)(!=(tc-load is-major)0))(ret))($x9(gsz(tc-load nursery-size))(call-void
 \"rt_acr_nur_free\"ns gsz)(xadd i64(i64->ptr(sym-addr\"acr_nur_grown\"))0(- 0 gsz)))(tc-store
 nursery-start cns)(tc-store nursery-end(+ cns base_size))(tc-store nursery-size base_size)(hp-set cns)(
 hl-set(+ cns base_size))))"))
@@ -1052,8 +1052,8 @@ old_ac)))(call-void\"rt_acr_desc_release\"act))))))(if(and(<= dres 0)(== imm 0))
 (def- xa-acr-rt-abi-move-detach ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_mv_detach\"((msg val))i64($x9(mw(val->i64 msg))($x14(!=(and mw 7)5)0)($x8(obj(- mw 5)
-hdr($x6 obj 0)sub(and hdr 255)totb(shr hdr 8))($x14(or(and(!= sub 136)(!= sub 56))(u< totb 65536)(u> totb
-268435472)(!= totb(+ 16(shl($x6 obj 8)3))))0)($x9(ns(tc-load nursery-start)ne(tc-load nursery-end)os(
+hdr($x6 obj 0)sub(and hdr 255)totb(shr hdr 8)base(+ 16(shl($x6 obj 8)3)))($x14(or(and(!= sub 136)(!= sub
+56))(u< totb 65536)(u> totb 268435480)(and(!= totb base)(!= totb(+ base 8))))0)($x9(ns(tc-load nursery-start)ne(tc-load nursery-end)os(
 tc-load old-start)ob(tc-load old-bump))($x14(not(or(and(!= ns 0)(u>= obj ns)(u<=(+ obj totb)ne))(and(!= os
 0)(u>= obj os)(u<=(+ obj totb)ob))))0))($x8(a(if(==(arch-id)1)(and(+ obj 16399)-16384)(and(+ obj 4111)
 -4096))b(if(==(arch-id)1)(and(+ obj totb)-16384)(and(+ obj totb)-4096))len(- b a)h(- a obj)tl(-(+ obj totb
@@ -1111,7 +1111,7 @@ len len 3 dst))))(if(== rc dst)(progn($x45(+ tc 184)0 1)($x45 m 24 0))(progn(if(
 \"rt_w1s_ring_leave\"(tc-load old-start)(tc-load old-end)))(call-void\"rt_acr_mv_drop\"m)(if(or(== rc -12)
 (== rr -12))(call-void\"rt_gc_oom\")(call-void\"rt_fatal_str\"(data\"acr_d_msg_mv_remap\")))(ret(nil)))))(
 memcpy(i64->ptr dst)(i64->ptr pg)len))))(memcpy(i64->ptr q2)(i64->ptr(+ m 64))h)(memcpy(i64->ptr(+ dst len
-))(i64->ptr($x40 m 64 h))tl)(call-void\"rt_acr_mv_drop\"m)(ret(i64->val(or q2 5)))))))(routine
+))(i64->ptr($x40 m 64 h))tl)(if(== totb(+ 24(shl($x6 q2 8)3)))($x45(+ q2(- totb 8))0 0))(call-void\"rt_acr_mv_drop\"m)(ret(i64->val(or q2 5)))))))(routine
 \"rt_acr_send_move\"((pid val)(msg val))->(val)(call-void\"rt_w1s_chk_cap\"32)(let((wp i64(val->i64 pid)))
 ($x16(or(!=(and wp 7)5)(!=(and($x6(- wp 5)0)248)72))\"rt_acr_send\"pid msg)($x8(raw_pid($x6(- wp 5)8)
 dst_node(shr raw_pid 32)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))($x16(and(!= dst_node

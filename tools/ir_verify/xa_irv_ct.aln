@@ -1604,7 +1604,7 @@
        (xcb-clobber (if (fx= base 16) (xcb-set-yh st1 r (xct-top)) st1) mask base (fx+ r 1))))
     (t (xcb-clobber st mask base (fx+ r 1)))))
 
-;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` (gs:[65488/65496/320/40/56]) is public.
+;; Check that every `gs:` TLS word read by `rt_x64_wr_slow` (gs:[65488/65496/320/40/56/272/73936/70112]) is public.
 (def- xcb-wr-slow-tc-check ((c xai-cfg-map) st (offs list) (where str) (sec bool))
   (if (null offs)
     (values c sec)
@@ -1613,52 +1613,47 @@
              (c2 (if s (xct-viol c1 (cat where ": secret thread-context word gs:[" (str (car offs)) "] read by rt_x64_wr_slow")) c1)))
         (xcb-wr-slow-tc-check c2 st (cdr offs) where (or sec s))))))
 
-;; True when dereferencing `[r10+0]` (and when bit 2 of the header is set, `[r10-8]` refcount and `[r10+([r10]>>8)]`
-;; freeze-memo word) on region `id` at object offset 0 may observe secret data or a forged header. Only two cases
-;; pass: (1) a field-tracked region whose `fld[0]` is public with bit 2 provably 0 (so `-8` and `+(hdr>>8)` are
-;; never reached), or (2) an unmodified runtime metadata container (`str`/`i64vec`/`sbuf` with clean `dhdr`, no
-;; prior raw/unattributed/global write `unkwr`/`unkstk`/`unkdhdr`/`unkglb`/`bukill raw-p`, and public metadata:
-;; nursery objects keep header bit 2 clear and exit before `[r10-8]`, while LOS/xf-leaf slabs store public
-;; runtime-owned metadata at `-8` and `+(hdr>>8)`). All other regions (including `"const"`, `"unk"`, `"tcb"`,
-;; dirty-header containers, and unverified `"obj"`/`"hp@..."`) fail closed.
+;; True when `rt_x64_wr_slow` reads on `id` at offset 0 (header, bit-2 slab, or vector length/arena trailer) may see secrets.
+;; Unmodified runtime metadata containers (`dhdr` covers `[0..16)` on `"i64vec"`/`"str"`, `[0..8)` on `"sbuf"`) rely on the
+;; Level B heap-metadata-integrity boundary (runtime-owned `-40`/`+8`/`+min_totb`/`+totb` metadata disjoint from bounds-checked elements).
 (def- xcb-wr-slow-id-sec ((c xai-cfg-map) (id str)) -> bool
   (let ((fv (xct-fld-load c (list id) 0 8)))
-    (cond
-      ((not (null fv))
-       (not (and (not (xct-s fv)) (not (fx= (fxand (xct-kz fv) 4) 0)))))
-      (t
-       (let ((r (xct-rg-get c id))
-             (dm (get c "dhdr")))
-         (if (and (xct-meta-kind-p (at r 3)) (not (get c "unkwr")) (not (get c "unkstk")) (not (get c "unkdhdr"))
-                  (not (get c "unkglb")) (not (xcb-ukill-raw-p (get c "bukill")))
-                  (not (and (not (null dm)) (has dm id))))
-           (not (null (at r 0)))
-           t))))))
+    (if (null fv)
+      (let ((r (xct-rg-get c id)) (dm (get c "dhdr")))
+        (if (and (xct-meta-kind-p (at r 3)) (not (get c "unkwr")) (not (get c "unkstk")) (not (get c "unkdhdr"))
+                 (not (get c "unkglb")) (not (xcb-ukill-raw-p (get c "bukill"))) (not (and (not (null dm)) (has dm id))))
+          (not (null (at r 0))) t))
+      (let ((sub (fxand (xct-ko fv) 248)))
+        (cond
+          ((not (and (not (xct-s fv)) (not (fx= (fxand (xct-kz fv) 4) 0)))) t)
+          ((not (fx= (fxand (xct-kz fv) 8) 0)) nil)
+          ((not (fx= (fxand (fxor (xct-kz fv) (xct-ko fv)) 248) 248)) t)
+          ((not (or (fx= sub 56) (fx= sub 88) (fx= sub 104) (fx= sub 136) (fx= sub 184) (fx= sub 248))) nil)
+          ((not (xct-known-p fv)) t)
+          (t
+           (let* ((totb (fxshr (xct-ko fv) 8)) (lv (xct-fld-load c (list id) 8 8)))
+             (if (or (null lv) (xct-s lv)) t
+               (let* ((kn (xct-known-p lv)) (n (if kn (xct-ko lv) 0))
+                      (eb (cond ((not kn) -1) ((fx< n 0) 0)
+                                ((or (fx= sub 56) (fx= sub 104) (fx= sub 136)) (if (fx<= n 33554432) (fx+ (fxshl n 3) 24) 0))
+                                ((or (fx= sub 88) (fx= sub 184)) (if (fx<= n 134217722) (fxand (fx+ (fxshl n 2) 31) -8) 0))
+                                (t (if (fx<= n 268435456) (fxand (fx+ n 31) -8) 0)))))
+                 (if (or (fx< totb 24) (and (fx>= eb 0) (or (fx= eb 0) (not (fx= totb eb)))))
+                   nil
+                   (let ((tv (xct-fld-load c (list id) (fx- totb 8) 8))) (or (null tv) (xct-s tv)))))))))))))
 
-;; Model the shared x86-64 out-of-line slow half `rt_x64_wr_slow(r10=obj) -> r10=0|1` of `rt_w1d_vec_writable`:
-;; requires public attributed `r10` at object offset 0, public TLS words gs:[65488/65496/320/40/56], and a verified
-;; public header (failing closed on unattributed `r10`, payload offsets, dirty headers, or unproven bit-2 slab reads at
-;; `[r10-8]` and `[r10+([r10]>>8)]`), writing `r10` to public `{0, 1}` and clobbering only `r11` and `RFLAGS`.
-;; Relies on the runtime header bit-2 gate (unmodified nursery headers keep bit 2 clear and never reach `[r10-8]`) and
-;; on the Level B heap-metadata-integrity boundary: object headers, slab refcounts, and freeze-memo words are written
-;; only by the runtime, and bounds-checked stores cannot reach them (the same assumption as Level A / AArch64 `meta0`).
+;; Model `rt_x64_wr_slow(r10=obj) -> r10=0|1`: requires public offset-0 `r10`, public TLS (incl. gs:[70112]), and public metadata.
 (def- xcb-rt-wr-slow ((c xai-cfg-map) st (idx i64))
   (let* ((where (xcb-where c idx))
          (obj (xcb-reg st 10))
          (c1 (xct-need-pub c obj "object pointer in r10 passed to rt_x64_wr_slow" where))
-         (c2 (if (null (xct-so obj))
-               c1
-               (xct-viol c1 (cat where ": stack address in r10 passed to rt_x64_wr_slow (fail closed)")))))
-    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st (list 65488 65496 320 40 56 272 73936) where nil)
+         (c2 (if (null (xct-so obj)) c1 (xct-viol c1 (cat where ": stack address in r10 passed to rt_x64_wr_slow (fail closed)")))))
+    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st (list 65488 65496 320 40 56 272 73936 70112) where nil)
       (let* ((hdr-sec (or (not (equal (xct-po obj) 0))
                           (xav-list-any-p (lambda ((id str)) -> bool (xcb-wr-slow-id-sec c3 id)) (xct-base-ids obj))))
-             (c4 (if hdr-sec
-                   (xct-viol c3 (cat where ": secret or unverified object header/slab read in r10 passed to rt_x64_wr_slow"))
-                   c3))
+             (c4 (if hdr-sec (xct-viol c3 (cat where ": secret or unverified object header/slab read in r10 passed to rt_x64_wr_slow")) c3))
              (sec (or (not (null (xct-s obj))) tc-sec hdr-sec))
-             (r10-out (xct-mk sec 65534 0 t t nil nil))
-             (r11-out (xct-mk sec 0 0 nil nil (xct-mem-rs obj) nil))
-             (st1 (xcb-set (xcb-set st 10 r10-out) 11 r11-out)))
+             (st1 (xcb-set (xcb-set st 10 (xct-mk sec 65534 0 t t nil nil)) 11 (xct-mk sec 0 0 nil nil nil nil))))
         (values c4 (xcb-set-flags st1 sec nil))))))
 
 ;; Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at

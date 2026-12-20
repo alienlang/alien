@@ -703,9 +703,10 @@
                  ((fx= k 0) (xct-rg-put c1 id s nil t (at r 3)))
                  ((fx= k 1) (xct-rg-put c1 id nil s fx (at r 3)))
                  (t (xct-rg-put c1 id s s fx (at r 3)))))
-           (c3 (if (and (not (equal id "unk")) (or (equal id "cstr") (equal id "const") (xct-hdr-touch-p objrel)))
-                 (xct-mark-dhdr c2 id)
-                 c2)))
+           (c3 (if (and (not (equal id "unk"))
+                        (or (equal id "cstr") (equal id "const")
+                            (if (or (equal (at r 3) "i64vec") (equal (at r 3) "str")) (not (fx= k 1)) (xct-hdr-touch-p objrel))))
+                 (xct-mark-dhdr c2 id) c2)))
       (xct-rg-join-loop c3 (cdr ids) objrel s fx))))
 
 ;; Join a store through the heap pointer into every inline bump object region, dropping their field slots.

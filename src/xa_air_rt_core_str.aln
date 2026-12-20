@@ -390,7 +390,8 @@
   call-void\"rt_err_expects\"(data\"rt_d_ef_vset\")wv)(ret(nil))))(if(!=(and wi 7)0)(progn(call-void
   \"rt_prim_oob\")(ret(nil))))($x8(n($x6(- wv 5)8)i(sar wi 3))(if(< i 0)($x23 i n))($x11(or(< i 0)(>= i n))(
   call-void\"rt_prim_oob\")(ret(nil)))($x8(totb(+ 16(* n 8))p(call\"rt_alloc\"totb)ov(-(val->i64 v)5))(
-  memcpy(i64->ptr p)(i64->ptr ov)totb)(storex val(i64->ptr p)i 8 16 val_v)(ret(i64->val(or p 5)))))))")
+  memcpy(i64->ptr p)(i64->ptr ov)totb)($x45 p 0(or(shl totb 8)104))(storex val(i64->ptr p)i 8 16 val_v)(ret(
+  i64->val(or p 5)))))))")
     (parse-s "rt_b_len" ((v val)) (val) nil
       "(routine\"rt_b_len\"((v val))->(val)($x8(w(val->i64 v)tg(and w 7))($x14(== w 7)(i64->val 0))(if(== tg
   2)(tailcall\"rt_b_string_length\"v))(if(== tg 1)(tailcall\"rt_b_length\"v))(if(== tg 5)(let((sub i64(and(

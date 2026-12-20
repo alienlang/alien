@@ -480,16 +480,89 @@
       ($x8
         (ns (tc-load nursery-start) ab (tc-load arena-base) lo (if (u< ns ab) ab ns) ne (tc-load nursery-end))
         (ret (if (and (u>= obj lo) (u< obj ne)) 1 0))))
-    ;; Wasm32 is single-threaded with no JIT or sandbox modes 1/2, so certified affine scalar packed vectors
-    ;; in [nursery-start, nursery-end) U [old-start, old-bump) are writable in place even under with-arena.
-    (parse-s "rt_w1d_vec_writable" ((obj i64)) (i64) (attrs noguard)
-      "(routine\"rt_w1d_vec_writable\"((obj i64))i64(impl(wasm32(ret(if(and(!=(tc-load sandbox)2)(or(and(u>=
-  obj(tc-load nursery-start))(u< obj(tc-load nursery-end)))(and(u>= obj(tc-load old-start))(u< obj(tc-load
-  old-bump)))))1 0)))(portable($x8(ns(tc-load nursery-start)ab(tc-load arena-base)lo(if(u< ns ab)ab ns)ne(
-  tc-load nursery-end))($x14(and(u>= obj lo)(u< obj ne))1)($x14(or(!= ab 0)(!=(tc-load arena-depth)0))0)(
-  let((sb i64(tc-load sandbox)))($x14(and(!= sb 0)(!= sb 3))0)($x14(and(u>= obj(tc-load old-start))(u< obj(
-  tc-load old-bump)))1)($x14(!=(and obj 4095)48)0)(let((hdr i64($x6 obj 0)))(ret(if(and(!=(and hdr 4)0)(==(
-  load-acq i64(i64->ptr obj)-40)1)(==($x6(+ obj(shr hdr 8))0)0))1 0))))))))")
+    (routine "rt_w1d_vec_writable" ((obj i64)) -> (i64)
+      (attrs noguard wasm-unchecked)
+      (impl
+        (x86-64 (ret (call-rt "rt_w1d_vec_writable" obj)))
+        (portable
+          (let* ((ns i64 (tc-load nursery-start)) (ab i64 (tc-load arena-base))
+                 (lo i64 (select (u< ns ab) ab ns)) (ne i64 (tc-load nursery-end)))
+            (if (u< (- obj lo) (- ne lo)) (ret 1))
+            (impl (wasm32 (progn)) (portable (let ((sb i64 (tc-load sandbox))) (if (and (!= sb 0) (!= sb 3)) (ret 0)))))
+            (let ((p ptr (i64->ptr obj)) (os i64 (tc-load old-start)))
+              (if (u>= (- obj os) (- (tc-load old-bump) os))
+                (impl
+                  (wasm32 (ret 0))
+                  (portable
+                    (if (!= (and obj 4095) 48) (ret 0))
+                    (let ((h0 i64 (load i64 p 0)))
+                      (if (or (== (and h0 4) 0) (!= (load-acq i64 p -40) 1)
+                              (!= (load i64 (i64->ptr (+ obj (shr h0 8))) 0) 0))
+                        (ret 0))))))
+              (if (== (or ab (tc-load arena-depth)) 0) (ret 1))
+              (let ((ep i64 (tc-load arena-epoch)))
+                (if (== ep 0) (ret 0))
+                (let* ((hdr i64 (load i64 p 0)) (totb i64 (shr hdr 8))
+                       (sh i64 (and (shr 1537299076051490133 (and (shr hdr 2) 62)) 3))
+                       (n i64 (load i64 p 8)))
+                  (if (or (== sh 1) (u> n (shr 536870888 sh)) (!= totb (and (+ (shl n sh) 31) -8))) (ret 0))
+                  (ret (select (== (load i64 (i64->ptr (+ obj (- totb 8))) 0) ep) 1 0)))))))))
+    (routine "rt_w1d_vec_writable_noar" ((obj i64)) -> (i64)
+      (attrs noguard wasm-unchecked)
+      (impl
+        (x86-64 (ret (call-rt "rt_w1d_vec_writable" obj)))
+        (portable
+          (let ((ns i64 (tc-load nursery-start)))
+            (if (u< (- obj ns) (- (tc-load nursery-end) ns)) (ret 1))
+            (let ((sb i64 (tc-load sandbox)) (os i64 (tc-load old-start)))
+              (if (and (!= sb 0) (!= sb 3)) (ret 0))
+              (if (u< (- obj os) (- (tc-load old-bump) os)) (ret 1))
+              (impl
+                (wasm32 (ret 0))
+                (portable
+                  (if (!= (and obj 4095) 48) (ret 0))
+                  (let* ((p ptr (i64->ptr obj)) (h0 i64 (load i64 p 0)))
+                    (ret (if (and (!= (and h0 4) 0) (== (load-acq i64 p -40) 1)
+                                  (== (load i64 (i64->ptr (+ obj (shr h0 8))) 0) 0)) 1 0))))))))))
+    (routine "rt_w1d_arena_epoch_get" () -> (i64)
+      (attrs noguard wasm-unchecked)
+      (impl
+        (wasm32 (if (== (tc-load arena-depth) 0) (ret 0)))
+        (portable (if (or (== (tc-load arena-depth) 0) (== (tc-load sandbox) 2)) (ret 0))))
+      (let ((ep i64 (tc-load arena-epoch)))
+        (if (== ep 0)
+          (impl
+            (wasm32
+              (set! ep (+ (tc-load arena-epoch-gen) 1))
+              (tc-store arena-epoch-gen ep)
+              (tc-store arena-epoch ep))
+            (portable
+              (let ((gen i64 (tc-load arena-epoch-gen)))
+                (if (<= (sext i64 (trunc i32 gen)) 0)
+                  (let ((step i64 4294967296))
+                    ;; Global monotonic high-32-bit epoch generator lives at rt_slab_pool+64 (dedicated cache line in .bss).
+                    (set! gen (+ (xadd i64 (i64->ptr (sym-addr "rt_slab_pool")) 64 step) step))))
+                (set! ep (+ gen 1))
+                (tc-store arena-epoch-gen ep)
+                (tc-store arena-epoch ep)))))
+        (ret ep)))
+    ;; Allocate a vector of `base` bytes (`sub`, `n`), stamping a trailing +8B arena-epoch word when inside with-arena
+    ;; (sandbox != 2) and `base + 8` fits the hard 512 MiB single-object allocator cap (`536870912` B). Only the two
+    ;; exact-512 MiB ceiling lengths (`i32-vec`/`f32-vec` of 134217723 or 134217724 lanes, `base == 536870912`) omit
+    ;; the trailer to avoid exceeding the 512 MiB cap and fall back cleanly to COW inside with-arena.
+    (routine "rt_w1d_vec_alloc" ((base i64) (sub i64) (n i64)) -> (i64)
+      (attrs noguard wasm-unchecked)
+      (let* ((ep i64 (if (and (!= (tc-load arena-depth) 0) (u<= base 536870904))
+                       (call "rt_w1d_arena_epoch_get") 0))
+             (totb i64 (+ base (select (!= ep 0) 8 0)))
+             (p i64 (call "rt_alloc" totb)) (pp ptr (i64->ptr p)))
+        (store i64 pp 0 (or (shl totb 8) sub)) (store i64 pp 8 n)
+        (if (!= ep 0) (store i64 pp base ep))
+        (ret p)))
+    (routine "rt_w1d_vec_alloc_noar" ((base i64) (sub i64) (n i64)) -> (i64)
+      (attrs noguard wasm-unchecked)
+      (let* ((p i64 (call "rt_alloc" base)) (pp ptr (i64->ptr p)))
+        (store i64 pp 0 (or (shl base 8) sub)) (store i64 pp 8 n) (ret p)))
     (parse-s "rt_w1d_alloc_big2" (($x7 sign lo)) (val) nil
       "(routine\"rt_w1d_alloc_big2\"(($x7 sign lo))->(val)(let*((p i64(call\"rt_alloc\"32))(pp ptr(i64->ptr
   p)))($x3 pp 0 8240 8 sign 16 2)(store i32 pp 24(trunc i32 lo))(store i32 pp 28(trunc i32(shr lo 32)))(ret(
@@ -1639,10 +1712,12 @@
 ;; Beam-block argument checks and in-place runners.
 (def- xa-air-rt-w1d-beam-run ()
   '(
-    (parse-s "rt_w1d_f64v_copy" ((s val)) (val) nil
-      "(routine\"rt_w1d_f64v_copy\"((s val))->(val)($x8(n($x6(val->i64 s)3)totb(+ 16(shl n 3))p(call
-  \"rt_alloc\"totb))(memcpy(i64->ptr p)(i64->ptr(-(val->i64 s)5))totb)($x45 p 0(or(shl totb 8)56))(ret(
-  i64->val(or p 5)))))")
+    (routine "rt_w1d_f64v_copy" ((s val)) -> (val)
+      (let* ((n i64 (load i64 (i64->ptr (val->i64 s)) 3))
+             (base i64 (+ 16 (shl n 3)))
+             (p i64 (call "rt_w1d_vec_alloc" base 56 n)))
+        (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (val->i64 s) 11)) (shl n 3))
+        (ret (i64->val (or p 5)))))
     (routine "rt_w1d_f64v_inplace" ((s val))
       i64
       (let ((ws i64 (val->i64 s)))
