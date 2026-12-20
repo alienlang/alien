@@ -498,19 +498,19 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
-- **[`read-file`](../src/xa_air_rt_w1_sys_io.aln#L408):**
+- **[`read-file`](../src/xa_air_rt_w1_sys_io.aln#L419):**
   - **Signature:** `(read-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`).
-- **[`write-file`](../src/xa_air_rt_w1_sys_io.aln#L445):**
+- **[`write-file`](../src/xa_air_rt_w1_sys_io.aln#L456):**
   - **Signature:** `(write-file path str)`
   - **Cap:** `!fs`
   - **Description:** Write string `str` to `path` (creates/truncates file), returning `t`.
-- **[`append-file`](../src/xa_air_rt_w1_sys_io.aln#L449):**
+- **[`append-file`](../src/xa_air_rt_w1_sys_io.aln#L460):**
   - **Signature:** `(append-file path str)`
   - **Cap:** `!fs`
   - **Description:** Append string `str` to `path` (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`.
-- **[`read-line`](../src/xa_air_rt_w1_sys_io.aln#L532):**
+- **[`read-line`](../src/xa_air_rt_w1_sys_io.aln#L543):**
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
@@ -522,7 +522,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L632):**
+- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L643):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -597,7 +597,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/xa_air_lower_plan.aln#L1143) *(form)*:**
+- **[`map`](../src/xa_air_lower_plan.aln#L1151) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -2356,35 +2356,35 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-random-bytes n)`
   - **Cap:** `!fs-ro`
   - **Description:** Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors.
-- **[`sys-stat`](../src/xa_air_rt_w1_sys_io.aln#L616):**
+- **[`sys-stat`](../src/xa_air_rt_w1_sys_io.aln#L627):**
   - **Signature:** `(sys-stat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-lstat`](../src/xa_air_rt_w1_sys_io.aln#L621):**
+- **[`sys-lstat`](../src/xa_air_rt_w1_sys_io.aln#L632):**
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L622):**
+- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L633):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L628):**
+- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L639):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L713):**
+- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L724):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L696):**
+- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L707):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L704):**
+- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L715):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L708):**
+- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L719):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2409,11 +2409,11 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
-- **[`mmap-file`](../src/xa_air_rt_w1_sys_io.aln#L456):**
+- **[`mmap-file`](../src/xa_air_rt_w1_sys_io.aln#L467):**
   - **Signature:** `(mmap-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`.
-- **[`xa-write-elf-raw`](../src/xa_air_rt_w1_sys_io.aln#L585):**
+- **[`xa-write-elf-raw`](../src/xa_air_rt_w1_sys_io.aln#L596):**
   - **Signature:** `(xa-write-elf-raw path bytes)`
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
@@ -2588,35 +2588,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L856):**
+- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L867):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L886):**
+- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L897):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L877):**
+- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L888):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L987):**
+- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L998):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L988):**
+- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L999):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L994):**
+- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1005):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1001):**
+- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1012):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1015):**
+- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1026):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.
