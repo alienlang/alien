@@ -1,0 +1,244 @@
+;;; Shared C-ABI bindings, byte/IPC helpers, and assertion runner for the Pure-Alien
+;;; EM_AARCH64 EL0 + C-PQ1 ML-DSA-65 qemu-aarch64 unit test suite.
+
+(module user_a64_unit_abi
+  (export as-i64 chk! rd32 wr16 wr32 rd64 wr64 pack-req pack-rep rep-val24
+          ipc-src-pack ipc-src-dom ipc-src-gen buf-all-byte-p mem-eq-p
+          init-aosk-sec
+          init-fault-policy blk-admit-request
+          files-path-valid files-space-op-admit files-udp-export-admit
+          files-ifc-admit files-aoskblk1-check files-state-init
+          files-get-dom-hwm files-get-dom-eff-sinks files-get-dom-last-sinks
+          files-io-sec-buf files-get-io-sec-mapped files-get-store-fenced
+          files-get-mounted files-handle-req
+          nic-admit-ipc nic-ipv4-checksum nic-build-udp-frame
+          mldsa65-verify
+          sigblk-check sigblk-next-ord sigblk-build-stmt sigblk-build-pq
+          sigblk-classify sigblk-finalize
+          shim-set-blk-reply shim-set-ebusy shim-get-ebusy-left
+          shim-set-bad-reply shim-get-svc-calls
+          shim-scratch-ptr shim-fix-ptr shim-fix-len shim-exit)
+
+  (extern-c c-init-fault "a64_init_fault_policy"
+    ((fault-dom u32) (nic-respawns u32) (max-respawns u32)) -> u32)
+  (extern-c c-blk-admit "a64_blk_admit_request"
+    ((src-dom u32) (op u32) (lba u32)) -> u32)
+  (extern-c c-files-path "a64_files_path_valid" ((path c-ptr) (plen u32)) -> i32)
+  (extern-c c-files-space "a64_files_space_op_admit"
+    ((src-dom u32) (space-id u32) (op u32)) -> u32)
+  (extern-c c-files-udp "a64_files_udp_export_admit"
+    ((src-dom u32) (dst-ipv4 u32) (dst-port u32) (plen u32)) -> u32)
+  (extern-c c-files-ifc "a64_files_ifc_admit"
+    ((op u32) (cls u32) (hwm u32) (ceil u32) (req u32) (fenced u32) (bm u32)
+     (ohwm c-ptr) (osinks c-ptr)) -> u32)
+  (extern-c c-files-aosk "a64_files_aoskblk1_check"
+    ((sec c-ptr) (slen u32) (fgen u64) (exact u32)
+     (oplen c-ptr) (ofgen c-ptr) (obgen c-ptr) (obseq c-ptr) (owctr c-ptr)) -> u32)
+  (extern-c c-files-init "a64_files_state_init" () -> void)
+  (extern-c c-files-hwm "a64_files_get_dom_hwm" ((dom u32)) -> u32)
+  (extern-c c-files-eff "a64_files_get_dom_eff_sinks" ((dom u32)) -> u32)
+  (extern-c c-files-last "a64_files_get_dom_last_sinks" ((dom u32)) -> u32)
+  (extern-c c-files-sec "a64_files_io_sec_buf" () -> u64)
+  (extern-c c-files-mapped "a64_files_get_io_sec_mapped" () -> u32)
+  (extern-c c-files-fenced "a64_files_get_store_fenced" () -> u32)
+  (extern-c c-files-mounted "a64_files_get_mounted" () -> u32)
+  (extern-c c-files-req "a64_files_handle_req"
+    ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
+  (extern-c c-nic-admit "a64_nic_admit_ipc" ((src-dom u32) (op u32)) -> u32)
+  (extern-c c-nic-cksum "a64_nic_ipv4_checksum" ((hdr c-ptr) (hlen u32)) -> u32)
+  (extern-c c-nic-udp "a64_nic_build_udp_frame"
+    ((out c-ptr) (cap u32) (sip u32) (dip u32) (sport u32) (dport u32)
+     (pay c-ptr) (plen u32)) -> u32)
+  (extern-c c-mldsa "cap_mldsa65_verify"
+    ((pk c-ptr) (pklen u64) (ms c-ptr) (mslen u64) (scr c-ptr) (slen u64)) -> i64)
+  (extern-c c-sb-check "u_sigblk_check" ((sb c-ptr) (n u64)) -> i64)
+  (extern-c c-sb-ord "u_sigblk_next_ord" ((sb c-ptr) (i u32) (prev u64)) -> u64)
+  (extern-c c-sb-stmt "u_sigblk_build_stmt" ((h c-ptr) (out c-ptr)) -> void)
+  (extern-c c-sb-pq "u_sigblk_build_pq" ((st c-ptr) (sig c-ptr) (out c-ptr)) -> void)
+  (extern-c c-sb-cls "u_sigblk_classify" ((e c-ptr) (rk c-ptr) (pk c-ptr)) -> u32)
+  (extern-c c-sb-fin "u_sigblk_finalize" ((admit i64) (pqf i32) (edf i32)) -> i64)
+  (extern-c c-shim-blk-rep "u_shim_set_blk_reply" ((sec c-ptr) (err u32)) -> void)
+  (extern-c c-shim-set-ebusy "u_shim_set_ebusy" ((n u32)) -> void)
+  (extern-c c-shim-get-ebusy "u_shim_get_ebusy_left" () -> u32)
+  (extern-c c-shim-bad-rep "u_shim_set_bad_reply" ((mode u32)) -> void)
+  (extern-c c-shim-svc-calls "u_shim_get_svc_calls" () -> u32)
+  (extern-c c-shim-scratch "u_shim_scratch_ptr" () -> u64)
+  (extern-c c-shim-fix-ptr "u_shim_fix_ptr" ((id i32)) -> u64)
+  (extern-c c-shim-fix-len "u_shim_fix_len" ((id i32)) -> u64)
+  (extern-c c-shim-exit "u_shim_exit" ((code i32)) -> void)
+
+  ;; Narrow an exact integer known to fit in a fixnum to i64.
+  (def as-i64 ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+
+  ;; Increment check counter n when ok holds; otherwise print failure and exit with code.
+  (def chk! ((n i64) (ok bool) (code i64)) -> i64 (!io !ffi)
+    (if ok
+      (fx+ n 1)
+      (progn
+        (print-err (cat "FAIL [user_a64_unit_test] check code=" (str code)
+                        " (after " (str n) " passed)"))
+        (c-shim-exit code)
+        n)))
+
+  ;; Read unsigned 32-bit little-endian integer at p + off.
+  (def rd32 ((p int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u16 p off) (fxshl (ffi-read-u16 p (fx+ off 2)) 16)))
+
+  ;; Write unsigned 16-bit little-endian integer at p + off.
+  (def wr16 ((p int) (off i64) (v i64)) -> bool !ffi
+    (ffi-write-u16 p off (fxand v 65535))
+    t)
+
+  ;; Write unsigned 32-bit little-endian integer at p + off.
+  (def wr32 ((p int) (off i64) (v int)) -> bool !ffi
+    (ffi-write-u16 p off (as-i64 (mod v 65536)))
+    (ffi-write-u16 p (fx+ off 2) (as-i64 (mod (/ v 65536) 65536)))
+    t)
+
+  ;; Read unsigned 64-bit little-endian integer at p + off.
+  (def rd64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))
+
+  ;; Write unsigned 64-bit little-endian integer at p + off.
+  (def wr64 ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-u64 p off v) t)
+
+  ;; Pack an EL0 IPC request word from op, aux16, and arg30.
+  (def pack-req ((op i64) (aux16 i64) (arg30 i64)) -> int
+    (+ op (* aux16 65536) (* (fxand arg30 1073741823) 4294967296)))
+
+  ;; Pack an EL0 IPC reply word with A64_IPC_MSG_IS_REPLY (bit 62) set.
+  (def pack-rep ((op i64) (err i64) (outcome i64) (val24 i64)) -> int
+    (+ 4611686018427387904 op (* err 65536)
+       (* (fxand outcome 15) 4294967296)
+       (* (fxand val24 16777215) 68719476736)))
+
+  ;; Extract the 24-bit reply value bits[59:36] from a packed reply word.
+  (def rep-val24 ((rep int)) -> i64 (as-i64 (mod (/ rep 68719476736) 16777216)))
+
+  ;; Pack canonical A64_IPC_SRC_PACK(dom, gen) word.
+  (def ipc-src-pack ((dom i64) (gen int)) -> int (+ (fxand dom 4095) (* gen 4096)))
+
+  ;; Extract bits[11:0] domain ID from a canonical A64_IPC_SRC_PACK word.
+  (def ipc-src-dom ((w int)) -> i64 (as-i64 (mod w 4096)))
+
+  ;; Extract bits[63:12] generation from a canonical A64_IPC_SRC_PACK word.
+  (def ipc-src-gen ((w int)) -> int (/ w 4096))
+
+  ;; Return true when all n bytes at p equal want.
+  (def buf-all-byte-p ((p int) (i i64) (n i64) (want i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (ffi-read-u8 p i) want)) nil)
+      (t (buf-all-byte-p p (fx+ i 1) n want))))
+
+  ;; Constant-time equality over n bytes at a and b.
+  (def- mem-eq-loop ((a int) (b int) (i i64) (n i64) (diff i64)) -> bool !ffi
+    (if (fx>= i n) (fx= diff 0)
+      (mem-eq-loop a b (fx+ i 1) n
+                   (fxor diff (fxxor (ffi-read-u8 a i) (ffi-read-u8 b i))))))
+
+  ;; Return true when n bytes at a equal n bytes at b.
+  (def mem-eq-p ((a int) (b int) (n i64)) -> bool !ffi (mem-eq-loop a b 0 n 0))
+
+  ;; Populate a valid 4 KiB AOSKBLK1 encrypted sector header at sec.
+  (def init-aosk-sec ((sec int) (flags i64) (plen i64) (fgen int) (bgen int)
+                      (bseq i64) (wctr i64)) -> bool !ffi
+    (ffi-memset sec 0 4096)
+    (ffi-write-bytes sec 8 "AOSKBLK1")
+    (wr16 sec 8 1)
+    (wr16 sec 10 flags)
+    (wr32 sec 12 plen)
+    (wr64 sec 16 fgen)
+    (wr64 sec 24 bgen)
+    (wr32 sec 32 bseq)
+    (wr32 sec 36 wctr)
+    (ffi-write-bytes (ffi-ptr-add sec 40) 4 "AAD1")
+    (wr32 sec 44 0)
+    t)
+
+  ;; Evaluate user_a64_init fault supervision policy.
+  (def init-fault-policy ((fdom i64) (nresp i64) (mresp i64)) -> i64 !ffi
+    (c-init-fault fdom nresp mresp))
+  ;; Evaluate user_a64_blk caller and Region-3 LBA admission.
+  (def blk-admit-request ((sdom i64) (op i64) (lba i64)) -> i64 !ffi
+    (c-blk-admit sdom op lba))
+  ;; Validate an AOSP1 relative path buffer of length plen.
+  (def files-path-valid ((path int) (plen i64)) -> i64 !ffi (c-files-path path plen))
+  ;; Evaluate AOSP1 space operation admission for src_dom.
+  (def files-space-op-admit ((sdom i64) (sid i64) (op i64)) -> i64 !ffi
+    (c-files-space sdom sid op))
+  ;; Evaluate AOSN1-A64 UDP export admission policy.
+  (def files-udp-export-admit ((sdom i64) (dip i64) (dport i64) (plen i64)) -> i64 !ffi
+    (c-files-udp sdom dip dport plen))
+  ;; Evaluate Section 2.2 IFC admission in user_a64_files.c.
+  (def files-ifc-admit ((op i64) (cls i64) (hwm i64) (ceil i64) (req i64)
+                        (fenced i64) (bm i64) (ohwm int) (osinks int)) -> i64 !ffi
+    (c-files-ifc op cls hwm ceil req fenced bm ohwm osinks))
+  ;; Validate 4 KiB AOSKBLK1 encrypted sector header framing.
+  (def files-aoskblk1-check ((sec int) (slen i64) (fgen int) (exact i64)
+                             (oplen int) (ofgen int) (obgen int) (obseq int) (owctr int)) -> i64 !ffi
+    (c-files-aosk sec slen fgen exact oplen ofgen obgen obseq owctr))
+  ;; Reset Files service metadata and per-domain IFC state.
+  (def files-state-init () -> bool !ffi (c-files-init) t)
+  ;; Read Files per-domain high-water mark.
+  (def files-get-dom-hwm ((dom i64)) -> i64 !ffi (c-files-hwm dom))
+  ;; Read Files per-domain effective sink mask.
+  (def files-get-dom-eff-sinks ((dom i64)) -> i64 !ffi (c-files-eff dom))
+  ;; Read Files per-domain last-granted sink mask.
+  (def files-get-dom-last-sinks ((dom i64)) -> i64 !ffi (c-files-last dom))
+  ;; Return pointer to Files 4 KiB sector I/O buffer.
+  (def files-io-sec-buf () -> int !ffi (c-files-sec))
+  ;; Return 1 when Files io_sec page is currently mapped.
+  (def files-get-io-sec-mapped () -> i64 !ffi (c-files-mapped))
+  ;; Return 1 when Files store fence is latched.
+  (def files-get-store-fenced () -> i64 !ffi (c-files-fenced))
+  ;; Return 1 when Files store is mount-sealed.
+  (def files-get-mounted () -> i64 !ffi (c-files-mounted))
+  ;; Dispatch one live request through a64_files_handle_req.
+  (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64)
+                         (orep int) (osinks int)) -> i64 !ffi
+    (c-files-req src gen msg sec slen orep osinks))
+  ;; Evaluate user_a64_nic IPC caller admission.
+  (def nic-admit-ipc ((sdom i64) (op i64)) -> i64 !ffi (c-nic-admit sdom op))
+  ;; Compute RFC 791 IPv4 header checksum.
+  (def nic-ipv4-checksum ((hdr int) (hlen i64)) -> i64 !ffi
+    (fxand (c-nic-cksum hdr hlen) 65535))
+  ;; Encode an AOSN1-A64 Ethernet/IPv4/UDP frame into out.
+  (def nic-build-udp-frame ((out int) (cap i64) (sip i64) (dip i64)
+                            (sport i64) (dport i64) (pay int) (plen i64)) -> i64 !ffi
+    (c-nic-udp out cap sip dip sport dport pay plen))
+  ;; Verify an ML-DSA-65 signature via AArch64 mldsa65-leaf.a64.o.
+  (def mldsa65-verify ((pk int) (pklen i64) (ms int) (mslen i64)
+                       (scr int) (slen i64)) -> i64 !ffi
+    (c-mldsa pk pklen ms mslen scr slen))
+
+  ;; Call shared capstone_a64_sigblk.h framing and strict key_id order check.
+  (def sigblk-check ((sb int) (n i64)) -> i64 !ffi (c-sb-check sb n))
+  ;; Call shared capstone_a64_sigblk.h monotonic ordinal mapper.
+  (def sigblk-next-ord ((sb int) (i i64) (prev i64)) -> i64 !ffi (as-i64 (c-sb-ord sb i prev)))
+  ;; Call shared capstone_a64_sigblk.h Section 2.5 statement builder.
+  (def sigblk-build-stmt ((h int) (out int)) -> bool !ffi (c-sb-stmt h out) t)
+  ;; Call shared capstone_a64_sigblk.h Section 2.5 ML-DSA-65 input builder.
+  (def sigblk-build-pq ((st int) (sig int) (out int)) -> bool !ffi (c-sb-pq st sig out) t)
+  ;; Call shared capstone_a64_sigblk.h key classifier (bit 0 = known, bit 1 = release).
+  (def sigblk-classify ((e int) (rk int) (pk int)) -> i64 !ffi (c-sb-cls e rk pk))
+  ;; Call shared capstone_a64_sigblk.h final return-code mapper.
+  (def sigblk-finalize ((admit i64) (pqf i64) (edf i64)) -> i64 !ffi (c-sb-fin admit pqf edf))
+
+  ;; Configure mock blk_drv reply sector pointer and status code.
+  (def shim-set-blk-reply ((sec int) (err i64)) -> bool !ffi (c-shim-blk-rep sec err) t)
+  ;; Configure transient EBUSY reply count in SVC hook.
+  (def shim-set-ebusy ((n i64)) -> bool !ffi (c-shim-set-ebusy n) t)
+  ;; Return remaining transient EBUSY replies in SVC hook.
+  (def shim-get-ebusy-left () -> i64 !ffi (c-shim-get-ebusy))
+  ;; Configure bad-reply injection mode (0..4) in SVC hook.
+  (def shim-set-bad-reply ((mode i64)) -> bool !ffi (c-shim-bad-rep mode) t)
+  ;; Return total SVC hook invocations so far.
+  (def shim-get-svc-calls () -> i64 !ffi (c-shim-svc-calls))
+  ;; Return pointer to page-aligned 64 KiB ML-DSA-65 scratch buffer.
+  (def shim-scratch-ptr () -> int !ffi (c-shim-scratch))
+  ;; Return pointer to fixture buffer id (0..6).
+  (def shim-fix-ptr ((id i64)) -> int !ffi (c-shim-fix-ptr id))
+  ;; Return byte length of fixture buffer id (0..6).
+  (def shim-fix-len ((id i64)) -> i64 !ffi (as-i64 (c-shim-fix-len id)))
+  ;; Terminate immediately via Linux exit_group(code).
+  (def shim-exit ((code i64)) -> bool !ffi (c-shim-exit code) t))

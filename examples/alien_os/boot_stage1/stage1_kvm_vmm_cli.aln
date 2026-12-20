@@ -1,0 +1,83 @@
+;;; Pure-Alien CLI option parser and validation for stage1_kvm_vmm.
+
+(module stage1_kvm_vmm_cli
+  (export VmmCli make-VmmCli
+          VmmCli-ok VmmCli-err VmmCli-guest-path VmmCli-has-state-dir VmmCli-state-dir
+          VmmCli-tamper-ma VmmCli-tamper-both VmmCli-tamper-conflict VmmCli-tamper-rb
+          VmmCli-tamper-ho VmmCli-tamper-dup-sec VmmCli-m5-mode VmmCli-bench-n VmmCli-soak
+          parse-vmm-args)
+
+  ;; Parsed CLI flags and validation status for stage1_kvm_vmm.
+  (struct VmmCli
+    (ok bool) (err str)
+    (guest-path str) (has-state-dir bool) (state-dir str)
+    (tamper-ma bool) (tamper-both bool) (tamper-conflict bool)
+    (tamper-rb bool) (tamper-ho bool) (tamper-dup-sec bool)
+    (m5-mode i64) (bench-n i64) (soak bool))
+
+  ;; Construct default VmmCli before scanning argv.
+  (def- default-cli () -> VmmCli
+    (make-VmmCli t "" "" nil "" nil nil nil nil nil nil 0 0 nil))
+
+  ;; Construct a rejected VmmCli carrying an error message.
+  (def- err-cli ((msg str)) -> VmmCli
+    (make-VmmCli nil msg "" nil "" nil nil nil nil nil nil 0 0 nil))
+
+  ;; Accumulate ASCII decimal digits in s[i..n) with saturation cap; returns parsed integer.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (parse-uint-loop s (fx+ i 1) n (if (fx> nxt 1000000) 1000000 nxt)))
+          acc))))
+
+  ;; Parse a C atoi-compatible integer from s for --bench N (negative or non-digit yields 0).
+  (def- parse-bench-n ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) 0)
+        ((fx= (byte s 0) 45) 0)
+        ((fx= (byte s 0) 43) (parse-uint-loop s 1 n 0))
+        (t (parse-uint-loop s 0 n 0)))))
+
+  ;; Walk argv tokens and update VmmCli fields; fail closed on unknown flags or missing values.
+  (def- parse-loop ((args (list str)) (c VmmCli)) -> VmmCli
+    (if (null args)
+      (if (fx= (len (VmmCli-guest-path c)) 0)
+        (err-cli "missing --guest <elf>")
+        c)
+      (let ((a (car args))
+            (rest (cdr args)))
+        (cond
+          ((and (equal a "--guest") (pairp rest))
+           (parse-loop (cdr rest) (VmmCli-with-guest-path c (car rest))))
+          ((and (equal a "--state-dir") (pairp rest))
+           (parse-loop (cdr rest)
+                       (VmmCli-with-state-dir (VmmCli-with-has-state-dir c t) (car rest))))
+          ((equal a "--tamper-mirror-a")
+           (parse-loop rest (VmmCli-with-tamper-ma c t)))
+          ((equal a "--tamper-both-mirrors")
+           (parse-loop rest (VmmCli-with-tamper-both c t)))
+          ((equal a "--tamper-conflict")
+           (parse-loop rest (VmmCli-with-tamper-conflict c t)))
+          ((equal a "--tamper-rollback")
+           (parse-loop rest (VmmCli-with-tamper-rb c t)))
+          ((equal a "--tamper-handoff")
+           (parse-loop rest (VmmCli-with-tamper-ho c t)))
+          ((equal a "--tamper-dup-secret")
+           (parse-loop rest (VmmCli-with-tamper-dup-sec c t)))
+          ((equal a "--m5-recovery-reimage")
+           (parse-loop rest (VmmCli-with-m5-mode c 1)))
+          ((equal a "--m5-aospv2-rollover")
+           (parse-loop rest (VmmCli-with-m5-mode c 2)))
+          ((equal a "--soak-reboots")
+           (parse-loop rest (VmmCli-with-soak c t)))
+          ((and (equal a "--bench") (pairp rest))
+           (parse-loop (cdr rest) (VmmCli-with-bench-n c (parse-bench-n (car rest)))))
+          (t (err-cli (cat "unknown arg: " a)))))))
+
+  ;; Parse argv tail into a validated VmmCli record.
+  (def parse-vmm-args ((args (list str))) -> VmmCli
+    (parse-loop args (default-cli))))

@@ -1,11 +1,24 @@
 ;;; Pure-Alien entry point for desktop_hw_vmm: parses CLI options, opens /dev/kvm,
-;;; validates and loads the freestanding guest ELF64, and orchestrates KVM execution.
+;;; validates and loads the freestanding guest ELF64, initializes vTPM 2.0 NV & floor
+;;; persistence, and orchestrates KVM execution.
 
 (import desktop_hw_vmm_cli :as cli)
 (import desktop_hw_vmm_interactive :as inter)
+(import desktop_hw_vmm_tpm_nv :as tnv)
+(import desktop_hw_vmm_tpm :as tpm)
 
-;; Run interactive KVM loop polling Pure-Alien socket/script FSM before each KVM_RUN step.
-(def- run-interactive-loop ((ctx int) (is int) (gpu int) (st inter/Ist)) -> i64 !ffi
+;; Run non-interactive KVM loop, servicing Pure-Alien vTPM CRB and FloorPort saves.
+(def- run-noninteractive-loop ((ctx int) (tst tnv/TpmSt)) -> i64 (!io !ffi)
+  (let ((s (cli/vmm-step ctx)))
+    (cond
+      ((fx= s 0) (run-noninteractive-loop ctx tst))
+      ((fx= s 1) 0)
+      ((fx= s 2) (tpm/tpm-handle-cmd! ctx tst) (run-noninteractive-loop ctx tst))
+      ((fx= s 3) (if (tpm/ks-handle-floor-save! ctx tst) (run-noninteractive-loop ctx tst) 1))
+      (t 1))))
+
+;; Run interactive KVM loop polling Pure-Alien socket/script FSM, vTPM CRB, and FloorPort.
+(def- run-interactive-loop ((ctx int) (is int) (gpu int) (st inter/Ist) (tst tnv/TpmSt)) -> i64 (!io !ffi)
   (inter/interactive-poll! is gpu st)
   (cond
     ((not (fx= (inter/check-watchdog is) 0)) 1)
@@ -13,26 +26,54 @@
     (t
      (let ((s (cli/vmm-step ctx)))
        (cond
-         ((fx> s 0) 0)
-         ((fx< s 0) 1)
-         (t (run-interactive-loop ctx is gpu st)))))))
+         ((fx= s 0) (run-interactive-loop ctx is gpu st tst))
+         ((fx= s 1) 0)
+         ((fx= s 2) (tpm/tpm-handle-cmd! ctx tst) (run-interactive-loop ctx is gpu st tst))
+         ((fx= s 3)
+          (if (tpm/ks-handle-floor-save! ctx tst) (run-interactive-loop ctx is gpu st tst) 1))
+         (t 1))))))
 
-;; Load optional --input-script before starting KVM/deadline, then run interactive loop.
-(def- run-interactive-vmm ((ctx int) (entry int) (script-path str)) -> i64 (!io !ffi)
-  (let* ((st0 (inter/ist-new))
-         (loaded (if (fx> (len script-path) 0)
-                   (inter/ist-load-script st0 script-path)
-                   (cons t st0))))
-    (if (not (car loaded))
+;; Initialize floor file and vTPM NV/anchor state, start KVM vCPU, and run the guest loop.
+(def- start-and-run-vmm ((ctx int) (entry int) (parsed cli/ParseSt)) -> i64 (!io !ffi)
+  (let* ((fm (cli/ParseSt-flags parsed))
+         (has-flr (not (fx= (fxand fm 1) 0)))
+         (has-nv (not (fx= (fxand fm 2) 0)))
+         (has-anc (not (fx= (fxand fm 4) 0)))
+         (is-int (not (fx= (fxand fm 64) 0)))
+         (rflr (not (fx= (fxand fm 8) 0)))
+         (rtpm (not (fx= (fxand fm 16) 0)))
+         (tini (not (fx= (fxand fm 32) 0)))
+         (tst (tnv/tpm-st-new (cli/ParseSt-tnv parsed) (cli/ParseSt-tanc parsed) (cli/ParseSt-flr parsed)))
+         (flr-res (tnv/init-floor-wctr! tst has-flr rflr)))
+    (if (not (car flr-res))
+      (progn (tnv/tpm-st-free tst) 1)
       (progn
-        (inter/ist-free st0)
-        (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
-        1)
-      (let ((st (cdr loaded)))
-        (if (not (fx= (cli/vmm-start ctx entry) 0))
-          (progn (inter/ist-free st) 1)
-          (let ((rc (run-interactive-loop ctx (cli/vmm-is-ptr ctx) (cli/vmm-gpu-ptr ctx) st)))
-            (inter/ist-free st)
+        (tpm/ks-set-wctr! ctx (cdr flr-res))
+        (if (not (tnv/init-tpm-state! tst has-nv has-anc rtpm tini))
+          (progn (tnv/tpm-st-free tst) 1)
+          (let ((rc
+                  (cond
+                    (is-int
+                     (let* ((script-path (cli/ParseSt-scr parsed))
+                            (st0 (inter/ist-new))
+                            (loaded (if (fx> (len script-path) 0)
+                                      (inter/ist-load-script st0 script-path)
+                                      (cons t st0))))
+                       (if (not (car loaded))
+                         (progn
+                           (inter/ist-free st0)
+                           (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
+                           1)
+                         (let ((st (cdr loaded)))
+                           (if (not (fx= (cli/vmm-start ctx entry) 0))
+                             (progn (inter/ist-free st) 1)
+                             (let ((r (run-interactive-loop ctx (cli/vmm-is-ptr ctx)
+                                                            (cli/vmm-gpu-ptr ctx) st tst)))
+                               (inter/ist-free st)
+                               r))))))
+                    ((not (fx= (cli/vmm-start ctx entry) 0)) 1)
+                    (t (run-noninteractive-loop ctx tst)))))
+            (tnv/tpm-st-free tst)
             rc))))))
 
 ;; Main entry point for desktop_hw_vmm.
@@ -47,10 +88,4 @@
           (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (cli/vmm-ram-ptr ctx))))
             (if (< entry 0)
               (cli/vmm-finish-and-free ctx 1)
-              (let ((is-int (not (fx= (fxand (cli/ParseSt-flags parsed) 64) 0))))
-                (cli/vmm-finish-and-free ctx
-                  (if is-int
-                    (run-interactive-vmm ctx entry (cli/ParseSt-scr parsed))
-                    (if (not (fx= (cli/vmm-start ctx entry) 0))
-                      1
-                      (cli/vmm-run-noninteractive ctx))))))))))))
+              (cli/vmm-finish-and-free ctx (start-and-run-vmm ctx entry parsed)))))))))
