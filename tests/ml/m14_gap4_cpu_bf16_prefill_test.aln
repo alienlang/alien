@@ -272,6 +272,8 @@
 ;; Runs the quantized pack shapes and error checks.
 (def- gate-quant! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((v (check-q-shape! sess 1 37 19 11))
+         (_m1a (check-q-shape! sess 1 513 257 19))
+         (_m1b (check-q-shape! sess 1 256 8192 20))
          (_a (check-q-shape! sess 2 70 64 12))
          (_b (check-q-shape! sess 5 100 96 13))
          (_c (check-q-shape! sess 9 48 130 14))
@@ -528,6 +530,185 @@
     (print "  [PASS] Gate 4: scale benchmark ran FP32/Q8_VNNI/Q4_G32/BF16 packed modes and B=1/B=4 batching")
     t))
 
+;; Verifies warm-pool FP control propagation (x87 rounding + MXCSR), exact +0.0f under FE_DOWNWARD,
+;; and real-daemon FTZ+DAZ + unmasked FE_INVALID packed-vs-unpacked Q8_VNNI bit-identity on K=17.
+(def- gate-fp-env! ((tmpdir str) (rt-bin str) (vnni bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cc (let ((c (sh/sys-which "cc"))) (if (null c) (sh/sys-which "gcc") c)))
+         (src (sh/path-join tmpdir "fp_env_probe.c"))
+         (bin (sh/path-join tmpdir "fp_env_probe"))
+         (code
+           (cat
+             "#include \"ext/ml/rt_common.h\"\n"
+             "static int g_rm[RT_POOL_MAX_THREADS];\n"
+             "static uint32_t g_mx[RT_POOL_MAX_THREADS];\n"
+             "static void probe_fp(void *ctx, int tid, int nt) {\n"
+             "    (void)ctx; (void)nt;\n"
+             "    g_rm[tid] = fegetround(); g_mx[tid] = rt_mxcsr_get();\n"
+             "}\n"
+             "int main(void) {\n"
+             "    setenv(\"ALIEN_ML_THREADS\", \"4\", 1);\n"
+             "    RtPool p; memset(&p, 0, sizeof(p)); rt_pool_init(&p);\n"
+             "    if (p.nthreads < 4) return 10;\n"
+             "    fesetround(FE_TONEAREST); rt_pool_run(&p, 4, probe_fp, NULL);\n"
+             "    for (int i = 0; i < 4; ++i) if (g_rm[i] != FE_TONEAREST) return 1;\n"
+             "    fesetround(FE_DOWNWARD);\n"
+             "#if defined(__x86_64__)\n"
+             "    uint32_t orig_mx = rt_mxcsr_get();\n"
+             "    rt_mxcsr_set(orig_mx | 0x8040u);\n"
+             "#endif\n"
+             "    uint32_t want_mx = rt_mxcsr_get();\n"
+             "    rt_pool_run(&p, 4, probe_fp, NULL);\n"
+             "    for (int i = 0; i < 4; ++i) if (g_rm[i] != FE_DOWNWARD || g_mx[i] != want_mx) return 2;\n"
+             "#if defined(__x86_64__)\n"
+             "    rt_mxcsr_set(orig_mx);\n"
+             "#endif\n"
+             "    fesetround(FE_TONEAREST); rt_pool_destroy(&p);\n"
+             "    return 0;\n"
+             "}\n")))
+    (if (null cc) (progn (print "  [SKIP] Gate 6: no C compiler found") t)
+      (let* ((_w (write-file src code))
+             (cb (sh/exec-cmd (list cc "-std=c11" "-O2" "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                    "-I." src "-o" bin "-pthread" "-lm") ""))
+             (_ok1 (assert-true (cat "compile fp_env_probe: " (at cb 2)) (fx= (at cb 0) 0)))
+             (rr (sh/exec-cmd (list bin) ""))
+             (_ok2 (assert-true (cat "run fp_env_probe rc=" (str (at rr 0)) " " (at rr 2)) (fx= (at rr 0) 0)))
+             (ran-daemon (if vnni (gate-fp-daemon! tmpdir cc rt-bin)
+                           (progn (print "  [SKIP] Gate 6 daemon: AVX-512 VNNI unavailable") nil))))
+        (print (if ran-daemon
+                 "  [PASS] Gate 6: 4-thread warm-pool FP propagation, FE_DOWNWARD +0.0f, and FTZ+DAZ+FE_INVALID K=17 daemon parity"
+                 "  [PASS] Gate 6: 4-thread warm-pool FP propagation (daemon VNNI check skipped)"))
+        t))))
+
+;; Runs one op line, downloads its raw output bytes (exact IEEE-754 bits), and frees the handle.
+(def- run-dl-bytes! ((sess rt/RtSession) (op str)) -> bytes (!io !fs !fs-ro !net !try)
+  (let* ((h (run1! sess op))
+         (b (assert-ok "download bytes" (rt/rt-download-bytes sess h)))
+         (_f (free-all! sess (list h))))
+    b))
+
+;; POSIX single-quote escapes a path for sh scripts.
+(def- sh-squote ((p str)) -> str
+  (cat "'" (strx/replace-all p "'" "'\\''") "'"))
+
+;; Runs the real daemon with FE_DOWNWARD + FTZ+DAZ + unmasked FE_INVALID via a tiny LD_PRELOAD shim,
+;; proves the constructor took effect (add(1,-1)==-0.0f, add(FLT_TRUE_MIN,0)==0.0f, sqrt(-1) traps),
+;; and asserts bit-identical packed vs unpacked Q8_VNNI on M=1 N=20 K=17 (all FLT_MIN & active 0.0f)
+;; and exact +0.0f on zero-dot under FE_DOWNWARD. Fails closed on build/start/parity errors on Linux x86-64.
+(def- gate-fp-daemon! ((tmpdir str) (cc str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((uname-b (sh/sys-which "uname"))
+         (ldd-b (sh/sys-which "ldd"))
+         (chmod-b (sh/sys-which "chmod"))
+         (arch (if (null uname-b) (vec 1 "" "") (sh/exec-cmd (list uname-b "-sm") "")))
+         (linux-x64 (and (fx= (at arch 0) 0) (strx/contains (at arch 1) "Linux") (strx/contains (at arch 1) "x86_64")))
+         (ldd-out (if (and linux-x64 (not (null ldd-b))) (sh/exec-cmd (list ldd-b rt-bin) "") (vec 1 "" "")))
+         (ldd-ok (fx= (at ldd-out 0) 0))
+         (ldd-s (at ldd-out 1))
+         (has-san (and ldd-ok (or (strx/contains ldd-s "asan") (strx/contains ldd-s "tsan")
+                                  (strx/contains ldd-s "ubsan") (strx/contains ldd-s "msan")))))
+    (cond
+      ((null uname-b) (progn (print "  [SKIP] Gate 6 daemon: uname tool not found") nil))
+      ((not linux-x64) (progn (print "  [SKIP] Gate 6 daemon: Linux x86_64 preload required") nil))
+      ((null ldd-b) (progn (print "  [SKIP] Gate 6 daemon: ldd tool not found") nil))
+      ((null chmod-b) (progn (print "  [SKIP] Gate 6 daemon: chmod tool not found") nil))
+      ((not ldd-ok) (progn (print "  [SKIP] Gate 6 daemon: ldd failed or static rt-bin") nil))
+      (has-san (progn (print "  [SKIP] Gate 6 daemon: sanitizer-instrumented rt-bin incompatible with constructor preload") nil))
+      (t
+      (let* ((psrc (sh/path-join tmpdir "fp_preload.c"))
+             (pso (sh/path-join tmpdir "fp_preload.so"))
+             (wrap (sh/path-join tmpdir "rt_fp_wrap"))
+             (pcode
+               (cat
+                 "#define _GNU_SOURCE\n"
+                 "#include <fenv.h>\n"
+                 "#include <stdint.h>\n"
+                 "__attribute__((constructor)) static void set_fp_env(void) {\n"
+                 "    (void)fesetround(FE_DOWNWARD);\n"
+                 "    uint32_t m = 0; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(m));\n"
+                 "    m = (m | 0x8040u) & ~0x80u; /* FTZ + DAZ + unmask FE_INVALID */\n"
+                 "    __asm__ volatile(\"ldmxcsr %0\" :: \"m\"(m));\n"
+                 "}\n"))
+             (_w1 (write-file psrc pcode))
+             (cb (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" psrc "-o" pso "-lm") ""))
+             (_okc (assert-true (cat "compile fp_preload.so: " (at cb 2)) (fx= (at cb 0) 0)))
+             (_w2 (write-file wrap (cat "#!/bin/sh\nALIEN_ML_QGEMM_IMPL=avx512 LD_PRELOAD=" (sh-squote pso) " exec " (sh-squote rt-bin) " \"$@\"\n")))
+             (ch (sh/exec-cmd (list chmod-b "+x" wrap) ""))
+             (_okm (assert-true (cat "chmod rt_fp_wrap: " (at ch 2)) (fx= (at ch 0) 0)))
+             (s (assert-ok "start fp-preload daemon" (rt/rt-start wrap "cpu")))
+             (res (xa-try
+                    (lambda ()
+                      ;; Live proof that LD_PRELOAD constructor set FE_DOWNWARD, DAZ, and FTZ independently inside daemon:
+                      ;; 1 + (-1) == -0.0f proves FE_DOWNWARD; FLT_TRUE_MIN * 2^23 == +0.0f proves DAZ; FLT_MIN * 0.5 == +0.0f proves FTZ.
+                      (let* ((hp1 (assert-ok "up +1" (rt/rt-upload-f32 s (f32-vec-make 1 1.0))))
+                             (hm1 (assert-ok "up -1" (rt/rt-upload-f32 s (f32-vec-make 1 -1.0))))
+                             (hp0 (assert-ok "up +0" (rt/rt-upload-f32 s (f32-vec-make 1 0.0))))
+                             (hm0 (assert-ok "up -0" (rt/rt-upload-f32 s (f32-vec-make 1 (f64* -1.0 0.0)))))
+                             (hsub (assert-ok "up sub" (rt/rt-upload-f32 s (f32-vec-make 1 1.401298464324817e-45))))
+                             (h2p23 (assert-ok "up 2^23" (rt/rt-upload-f32 s (f32-vec-make 1 8388608.0))))
+                             (hfmin (assert-ok "up fmin" (rt/rt-upload-f32 s (f32-vec-make 1 1.1754943508222875e-38))))
+                             (hhalf (assert-ok "up 0.5" (rt/rt-upload-f32 s (f32-vec-make 1 0.5))))
+                             (bneg0 (assert-ok "dl -0" (rt/rt-download-bytes s hm0)))
+                             (bpos0 (assert-ok "dl +0" (rt/rt-download-bytes s hp0)))
+                             (badd (run-dl-bytes! s (cat "EW_BINARY add " (href hp1) " " (href hm1))))
+                             (bdaz (run-dl-bytes! s (cat "EW_BINARY mul " (href hsub) " " (href h2p23))))
+                             (bftz (run-dl-bytes! s (cat "EW_BINARY mul " (href hfmin) " " (href hhalf))))
+                             (_p1 (assert-true "control: FE_DOWNWARD active (1 + -1 == -0.0f)" (equal badd bneg0)))
+                             (_p2 (assert-true "control: DAZ active (FLT_TRUE_MIN * 2^23 == +0.0f)" (equal bdaz bpos0)))
+                             (_p3 (assert-true "control: FTZ active (FLT_MIN * 0.5 == +0.0f)" (equal bftz bpos0)))
+                             (_fp (free-all! s (list hp1 hm1 hp0 hm0 hsub h2p23 hfmin hhalf)))
+                             ;; Case A: M=1 N=20 K=17 with all FLT_MIN and mixed active 0.0f at index 16 under FTZ+DAZ + FE_INVALID
+                             (fmin 1.1754943508222875e-38)
+                             (ha (assert-ok "up a17" (rt/rt-upload-f32 s (f32-vec-make 17 fmin))))
+                             (amix (f32-vec-from-list (list fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin fmin 0.0)))
+                             (ham (assert-ok "up amix" (rt/rt-upload-f32 s amix)))
+                             (hw (assert-ok "up w20x17" (rt/rt-upload-f32 s (f32-vec-make 340 -1.0))))
+                             (q8 (assert-ok "q8 20x17" (rt/rt-batch-run s nil (list 0 1)
+                                   (list (cat "QUANT_PACK_W q8_0 " (href hw) " 20 17 0")
+                                         (cat "QUANT_PACK_S q8_0 " (href hw) " 20 17 0")))))
+                             (q8m (assert-ok "q8 mix pack" (rt/rt-batch-run s nil (list 0 1)
+                                   (list (cat "QUANT_PACK_W q8_0 " (href ham) " 1 17 0")
+                                         (cat "QUANT_PACK_S q8_0 " (href ham) " 1 17 0")))))
+                             (q8mb (assert-ok "dl q8m" (rt/rt-download-bytes s (car q8m))))
+                             (_cm (assert-true "QUANT_PACK_W scalar tail active-zero == 0" (fx= (at q8mb 16) 0)))
+                             (op (cat "QGEMM q8_vnni " (href ha) " " (href (car q8)) " " (href (cadr q8)) " 1 20 17"))
+                             (opm (cat "QGEMM q8_vnni " (href ham) " " (href (car q8)) " " (href (cadr q8)) " 1 20 17"))
+                             (ref (run-dl-bytes! s op))
+                             (refm (run-dl-bytes! s opm))
+                             (pk (run1! s (wpack-op "q8_vnni" (car q8) (cadr q8) 20 17)))
+                             (got (run-dl-bytes! s op))
+                             (gotm (run-dl-bytes! s opm))
+                             (_c1 (assert-true "FTZ+DAZ+FE_INVALID K=17 all-FLT_MIN packed == unpacked bitwise" (equal got ref)))
+                             (_c1m (assert-true "FTZ+DAZ+FE_INVALID K=17 active-zero packed == unpacked bitwise" (equal gotm refm)))
+                             (_f1 (free-all! s (list ha ham hw (car q8) (cadr q8) (car q8m) (cadr q8m) pk)))
+                             ;; Case B: exact zero dot under FE_DOWNWARD -> +0.0f (all zero bytes) bitwise
+                             (haz (assert-ok "up az" (rt/rt-upload-f32 s (f32-vec-from-list
+                                   (list 1.0 -1.0 1.0 -1.0 1.0 -1.0 1.0 -1.0 1.0 -1.0 1.0 -1.0 1.0 -1.0 1.0 -1.0)))))
+                             (hwz (assert-ok "up wz" (rt/rt-upload-f32 s (f32-vec-make 320 1.0))))
+                             (qz (assert-ok "q8 z" (rt/rt-batch-run s nil (list 0 1)
+                                   (list (cat "QUANT_PACK_W q8_0 " (href hwz) " 20 16 0")
+                                         (cat "QUANT_PACK_S q8_0 " (href hwz) " 20 16 0")))))
+                             (opz (cat "QGEMM q8_vnni " (href haz) " " (href (car qz)) " " (href (cadr qz)) " 1 20 16"))
+                             (refz (run-dl-bytes! s opz))
+                             (pkz (run1! s (wpack-op "q8_vnni" (car qz) (cadr qz) 20 16)))
+                             (gotz (run-dl-bytes! s opz))
+                             (hz0 (assert-ok "up z20" (rt/rt-upload-f32 s (f32-vec-make 20 0.0))))
+                             (posz (assert-ok "dl z20" (rt/rt-download-bytes s hz0)))
+                             (_c2 (assert-true "FE_DOWNWARD zero-dot packed == +0.0f bitwise"
+                                               (and (equal gotz posz) (equal refz posz))))
+                             (_f2 (free-all! s (list haz hwz (car qz) (cadr qz) pkz hz0))))
+                        (assert-handles! "after fp daemon" s 0)
+                        ;; Live control: sqrt(-1.0) must terminate the daemon with SIGFPE (status 136 = 128 + 8),
+                        ;; confirmed by both follow-up rt-info failure and reaped exit status == 136.
+                        (let* ((hneg (assert-ok "up neg" (rt/rt-upload-f32 s (f32-vec-make 1 -1.0))))
+                               (ctl (xa-try (lambda () (rt/rt-batch-run s nil (list 0) (list (cat "EW_UNARY sqrt " (href hneg)))))))
+                               (dead (xa-try (lambda () (rt/rt-info s))))
+                               (st (rt/rt-stop s)))
+                          (assert-true (cat "control: FE_INVALID unmasked (expected SIGFPE rc=136, got " (format-sexp st) ")")
+                                       (and (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))
+                                            (not (and (vecp dead) (eq (at dead 0) 'ok) (pairp (at dead 1)) (eq (car (at dead 1)) 'ok)))
+                                            (pairp st) (eq (car st) 'ok) (fx= (cdr st) 136))))))))
+             (_st (if (and (vecp res) (eq (at res 0) 'ok)) nil (xa-try (lambda () (rt/rt-stop s))))))
+        (if (and (vecp res) (eq (at res 0) 'ok)) t (error (format-sexp res))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -552,6 +733,7 @@
                          (vnni (gate-quant! sess))
                          (_e (gate-engine! sess f32-ok vnni bf16))
                          (_p (gate-parallel-ew! sess))
+                         (_fpe (gate-fp-env! tmpdir rt-bin vnni))
                          (_s (assert-ok "rt-stop" (rt/rt-stop sess))))
                     (gate-bench! tmpdir rt-bin f32-ok bf16)
                     (print "M14_GAP4_CPU_PACKS_OK")
