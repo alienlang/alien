@@ -1158,13 +1158,11 @@
   (def- make-lit-pf ((kind i64) (rs str) (mn i64) (mx i64) (b2 i64) (d2 i64)) -> PfSpec
     (let ((rl (len rs)) (b0 (byte rs 0)))
       (cond
-        ((and (fx= rl 2) (fx> (byte-rarity (byte rs 1)) (byte-rarity b0)))
-         (make-pfspec 2 "" (byte rs 1) (fx+ mn 1) (fx+ mx 1) b0 -1 ""))
         ((fx>= rl 3)
          (bind ((sub-lit str) (off i64)) (rare-sub-lit rs)
            (if (and (fx= off 0) (fx= (len sub-lit) rl))
              (make-pfspec kind rs b0 mn mx b2 d2 "")
-             (make-pfspec 2 sub-lit (byte sub-lit 0) (fx+ mn off) (fx+ mx off) -1 0 ""))))
+             (make-pfspec 2 sub-lit (byte sub-lit 0) (fx+ mn off) (fx+ mx off) b2 d2 ""))))
         (t (make-pfspec kind rs b0 mn mx b2 d2 "")))))
 
   ;; Finds another required literal run with exact constant distance from run r0, returning (b2, d2) or (-1, 0).
@@ -1183,30 +1181,34 @@
           (find-partner r0 (cdr all) best-b2 best-d2 best-sc)))))
 
   ;; Scores one required literal run and produces its PfSpec if better than the current best.
-  (def- pick-best-run ((xs (list LitRun)) (all (list LitRun)) (best PfSpec) (best-sc i64)) -> PfSpec
+  (def- pick-best-run ((xs (list LitRun)) (all (list LitRun)) (full str) (best PfSpec) (best-sc i64)) -> PfSpec
     (if (null xs) best
       (let* ((r0 (car xs)) (rs (litrun-s r0)) (rl (len rs))
              (mn (litrun-mn r0)) (mx (litrun-mx r0)) (b0 (byte rs 0)))
         (if (and (fx>= mx 0) (fx<= (fx- mx mn) 64))
-          (bind ((b2 i64) (d2 i64)) (if (fx= rl 1) (find-partner r0 all -1 0 -1) (values -1 0))
+          (bind ((b2 i64) (d2 i64))
+                (cond
+                  ((fx= rl 1) (find-partner r0 all -1 0 -1))
+                  ((and (fx= mn 0) (fx= mx 0) (equal rs full)) (values (litrun-alo r0) (litrun-ahi r0)))
+                  (t (values -1 0)))
             (let* ((kind (if (and (fx= mn 0) (fx= mx 0)) 1 2))
                    (sc (cond
-                         ((and (fx= kind 1) (fx>= rl 2)) (fx+ 1000 (fx* rl 20)))
+                         ((and (fx= kind 1) (fx>= rl 2)) (fx+ (fx+ 1000 (fx* rl 20)) (if (fx>= b2 0) 1 0)))
                          ((fx>= rl 2) (fx- (fx+ 500 (fx* rl 20)) (fx- mx mn)))
                          ((fx>= b2 0) (fx- (fx+ 400 (fx+ (byte-rarity b0) (byte-rarity b2))) (fx- mx mn)))
                          (t (fx- (fx+ 200 (byte-rarity b0)) (fx- mx mn))))))
               (if (fx> sc best-sc)
-                (pick-best-run (cdr xs) all (make-lit-pf kind rs mn mx b2 d2) sc)
-                (pick-best-run (cdr xs) all best best-sc))))
+                (pick-best-run (cdr xs) all full (make-lit-pf kind rs mn mx b2 d2) sc)
+                (pick-best-run (cdr xs) all full best best-sc))))
           (let* ((pre (litrun-pre r0)) (pcnt (set-count pre 0 0)))
             (if (and (fx> pcnt 0) (fx<= pcnt 256))
               (let* ((disj (if (set-has pre b0) 0 120))
                      (sc (fx+ 150 (fx+ (fx* rl 20) (fx+ (byte-rarity b0) disj))))
                      (pre-tab (if (fx= pcnt 256) "" (set-table pre))))
                 (if (fx> sc best-sc)
-                  (pick-best-run (cdr xs) all (make-pfspec 3 rs b0 mn -1 (litrun-alo r0) (litrun-ahi r0) pre-tab) sc)
-                  (pick-best-run (cdr xs) all best best-sc)))
-              (pick-best-run (cdr xs) all best best-sc)))))))
+                  (pick-best-run (cdr xs) all full (make-pfspec 3 rs b0 mn -1 (litrun-alo r0) (litrun-ahi r0) pre-tab) sc)
+                  (pick-best-run (cdr xs) all full best best-sc)))
+              (pick-best-run (cdr xs) all full best best-sc)))))))
 
   ;; Selects the best sound SIMD prefilter specification for nd (falling back to existing lit/pf1 prefix).
   (def- select-pf ((nd Node) (lit str) (pf1 i64) (anch bool)) -> PfSpec
@@ -1221,7 +1223,7 @@
                         ((fx>= pf1 0) (fx+ 250 (byte-rarity pf1)))
                         (t -1)))
              (runs (collect-runs (flat-top nd nil) 0 0 (set-empty) nil)))
-        (pick-best-run runs runs base base-sc))))
+        (pick-best-run runs runs lit base base-sc))))
 
   ;; Compiles pattern into its forward and reversed programs, or returns an error message for malformed,
   ;; unsupported or oversized patterns.
