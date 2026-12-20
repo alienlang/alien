@@ -1,0 +1,352 @@
+;;; audio_layout.aln -- Pure-Alien Off-Heap AgEngine Layout, Weight/Persist Slab
+;;; Pointer Binding, and Slaney Mel / DFT / Hann Table Initialization.
+
+(module audio_layout
+  (import audio_drv :as drv)
+  (import audio_planner :as pl)
+  (import ml.math_pure :as mp)
+  (export
+    ;; Off-heap AgEngine struct (total 16,384 B, 64-byte aligned via posix_memalign):
+    ;;   +0..+255:     scalars & handles
+    ;;   +256..+511:   AudioArenaPlan (32 x u64 = 256 B)
+    ;;   +512..+575:   AgConfig (16 x u32 = 64 B)
+    ;;   +576..+831:   Persist pointers (32 x u64 = 256 B)
+    ;;   +832..+895:   pthread_mutex_t call_mu (64 B, atomic per-engine mutual exclusion)
+    ;;   +896..+903:   call_mu_init flag (u64)
+    ;;   +1024..+1535: CUfunction table fns[64] (64 x u64 = 512 B)
+    ;;   +1536..+1983: Graphs[14] (each 32 B: +0 B_bkt, +4 beam, +8 valid, +16 graph, +24 exec)
+    ;;   +2048..+2103: FA3 TMA bucket table b_bkt[7] (7 x u64 = 56 B)
+    ;;   +2112..+4799: FA3 TMA TensorMaps[7] (each 384 B = 3x128 B tq/tk/tv, 64B-aligned!)
+    ;;   +5120..+13399: Weight pointers w_ptrs (1,035 x u64 = 8,280 B)
+    ENG-SIZE
+    ENG-GSTATE ENG-CU-DEV ENG-PRIMARY-CTX ENG-SLAB ENG-HOST-STAGE ENG-STREAM
+    ENG-LT-HANDLE ENG-PTX-MOD ENG-PLAN-CACHE ENG-KPARAM ENG-SCRATCH
+    ENG-SM-ARCH ENG-SM-COUNT ENG-EFF-BURST ENG-RESERVED-BYTES ENG-RES-HELD
+    ENG-PCTX-RETAINED ENG-DMA-STATE ENG-BUSY ENG-POISONED ENG-LOADED
+    ENG-C-VERIFIED ENG-MODEL-GEN ENG-NUM-GRAPHS ENG-NUM-TMAPS
+    ENG-CALL-MU ENG-CALL-MU-INIT
+    ENG-PLAN-OFF ENG-CFG-OFF ENG-PERSIST-OFF ENG-FNS-OFF ENG-GRAPHS-OFF
+    ENG-TMAP-BKT-OFF ENG-TMAPS-OFF ENG-WEIGHTS-OFF
+    ;; Exact AudioArenaPlan 32-word indices (matching audio_planner.aln w28)
+    PL-WEIGHTS-OFF PL-WEIGHTS-BYTES PL-PERSIST-OFF PL-KV-CROSS-OFF PL-KV-SELF-OFF
+    PL-WORK-OFF PL-WORK-BYTES PL-H0-OFF PL-H0-BYTES PL-H1-OFF PL-H1-BYTES
+    PL-CUBLAS-WS-OFF PL-SLAB-TOTAL PL-HOST-STAGE
+    ;; Weight pointer accessors (index inside ENG-WEIGHTS-OFF)
+    W-CONV1-W W-CONV1-B W-CONV2-W W-CONV2-B W-ENC-POS W-ENC-LN-W W-ENC-LN-B
+    W-DEC-TOK W-DEC-POS W-DEC-LN-W W-DEC-LN-B
+    w-enc-ptr w-dec-ptr
+    ;; Persist pointer accessors (index inside ENG-PERSIST-OFF)
+    P-HANN P-DFT-COS P-DFT-SIN P-MEL-FB P-SUP-MASK P-FAULT P-ROW-LIVE P-ACTIVE
+    P-CUR-POS P-GEN-STEP P-CUR-TOK P-OUT-TOK P-OUT-LEN P-OUT-SC P-MMAX-TMP
+    P-ANC0 P-ANC1 P-TOK0 P-TOK1 P-SC0 P-SC1 P-TS0 P-TS1
+    P-FIN-TOK P-FIN-LEN P-FIN-SC P-FIN-CNT P-BUF-IDX P-STEP-PARAMS P-FP8-SC P-TMAPS
+    eng-w eng-p eng-fn eng-plan-word eng-cfg-u32
+    bind-weight-ptrs! bind-persist-ptrs!
+    init-mel-tables!
+    f64-to-f32-bits)
+
+  (def ENG-SIZE () -> i64 16384)
+  (def ENG-GSTATE () -> i64 0)
+  (def ENG-CU-DEV () -> i64 8)
+  (def ENG-PRIMARY-CTX () -> i64 16)
+  (def ENG-SLAB () -> i64 24)
+  (def ENG-HOST-STAGE () -> i64 32)
+  (def ENG-STREAM () -> i64 40)
+  (def ENG-LT-HANDLE () -> i64 48)
+  (def ENG-PTX-MOD () -> i64 56)
+  (def ENG-PLAN-CACHE () -> i64 64)
+  (def ENG-KPARAM () -> i64 72)
+  (def ENG-SCRATCH () -> i64 80)
+  (def ENG-SM-ARCH () -> i64 88)
+  (def ENG-SM-COUNT () -> i64 96)
+  (def ENG-EFF-BURST () -> i64 104)
+  (def ENG-RESERVED-BYTES () -> i64 112)
+  (def ENG-RES-HELD () -> i64 120)
+  (def ENG-PCTX-RETAINED () -> i64 128)
+  (def ENG-DMA-STATE () -> i64 136)
+  (def ENG-BUSY () -> i64 144)
+  (def ENG-POISONED () -> i64 152)
+  (def ENG-LOADED () -> i64 160)
+  (def ENG-C-VERIFIED () -> i64 168)
+  (def ENG-MODEL-GEN () -> i64 176)
+  (def ENG-NUM-GRAPHS () -> i64 184)
+  (def ENG-NUM-TMAPS () -> i64 192)
+
+  (def ENG-PLAN-OFF () -> i64 256)
+  (def ENG-CFG-OFF () -> i64 512)
+  (def ENG-PERSIST-OFF () -> i64 576)
+  (def ENG-CALL-MU () -> i64 832)
+  (def ENG-CALL-MU-INIT () -> i64 896)
+  (def ENG-FNS-OFF () -> i64 1024)
+  (def ENG-GRAPHS-OFF () -> i64 1536)
+  (def ENG-TMAP-BKT-OFF () -> i64 2048)
+  (def ENG-TMAPS-OFF () -> i64 2112)
+  (def ENG-WEIGHTS-OFF () -> i64 5120)
+
+  (def PL-WEIGHTS-OFF () -> i64 6)
+  (def PL-WEIGHTS-BYTES () -> i64 7)
+  (def PL-PERSIST-OFF () -> i64 10)
+  (def PL-KV-CROSS-OFF () -> i64 12)
+  (def PL-KV-SELF-OFF () -> i64 14)
+  (def PL-WORK-OFF () -> i64 16)
+  (def PL-WORK-BYTES () -> i64 17)
+  (def PL-H0-OFF () -> i64 18)
+  (def PL-H0-BYTES () -> i64 19)
+  (def PL-H1-OFF () -> i64 20)
+  (def PL-H1-BYTES () -> i64 21)
+  (def PL-CUBLAS-WS-OFF () -> i64 22)
+  (def PL-SLAB-TOTAL () -> i64 24)
+  (def PL-HOST-STAGE () -> i64 25)
+
+  ;; Top-level weight indices (0..10), enc[32] (11 + l*12 + f), dec[32] (395 + l*20 + f)
+  (def W-CONV1-W () -> i64 0)
+  (def W-CONV1-B () -> i64 1)
+  (def W-CONV2-W () -> i64 2)
+  (def W-CONV2-B () -> i64 3)
+  (def W-ENC-POS () -> i64 4)
+  (def W-ENC-LN-W () -> i64 5)
+  (def W-ENC-LN-B () -> i64 6)
+  (def W-DEC-TOK () -> i64 7)
+  (def W-DEC-POS () -> i64 8)
+  (def W-DEC-LN-W () -> i64 9)
+  (def W-DEC-LN-B () -> i64 10)
+
+  ;; Enc layer fields: 0=ln1_w, 1=ln1_b, 2=qkv_w, 3=qkv_b, 4=out_w, 5=out_b,
+  ;;                   6=ln2_w, 7=ln2_b, 8=fc1_w, 9=fc1_b, 10=fc2_w, 11=fc2_b
+  (def w-enc-ptr ((eng i64) (l i64) (fld i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-WEIGHTS-OFF) (fx* (fx+ 11 (fx+ (fx* l 12) fld)) 8))))
+
+  ;; Dec layer fields: 0=ln1_w, 1=ln1_b, 2=sa_qkv_w, 3=sa_qkv_b, 4=sa_out_w, 5=sa_out_b,
+  ;;                   6=ln2_w, 7=ln2_b, 8=xa_q_w, 9=xa_q_b, 10=xa_kv_w, 11=xa_kv_b,
+  ;;                   12=xa_out_w, 13=xa_out_b, 14=ln3_w, 15=ln3_b, 16=fc1_w, 17=fc1_b, 18=fc2_w, 19=fc2_b
+  (def w-dec-ptr ((eng i64) (l i64) (fld i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-WEIGHTS-OFF) (fx* (fx+ 395 (fx+ (fx* l 20) fld)) 8))))
+
+  (def eng-w ((eng i64) (idx i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-WEIGHTS-OFF) (fx* idx 8))))
+
+  ;; Persist indices (0..29)
+  (def P-HANN () -> i64 0)
+  (def P-DFT-COS () -> i64 1)
+  (def P-DFT-SIN () -> i64 2)
+  (def P-MEL-FB () -> i64 3)
+  (def P-SUP-MASK () -> i64 4)
+  (def P-FAULT () -> i64 5)
+  (def P-ROW-LIVE () -> i64 6)
+  (def P-ACTIVE () -> i64 7)
+  (def P-CUR-POS () -> i64 8)
+  (def P-GEN-STEP () -> i64 9)
+  (def P-CUR-TOK () -> i64 10)
+  (def P-OUT-TOK () -> i64 11)
+  (def P-OUT-LEN () -> i64 12)
+  (def P-OUT-SC () -> i64 13)
+  (def P-MMAX-TMP () -> i64 14)
+  (def P-ANC0 () -> i64 15)
+  (def P-ANC1 () -> i64 16)
+  (def P-TOK0 () -> i64 17)
+  (def P-TOK1 () -> i64 18)
+  (def P-SC0 () -> i64 19)
+  (def P-SC1 () -> i64 20)
+  (def P-TS0 () -> i64 21)
+  (def P-TS1 () -> i64 22)
+  (def P-FIN-TOK () -> i64 23)
+  (def P-FIN-LEN () -> i64 24)
+  (def P-FIN-SC () -> i64 25)
+  (def P-FIN-CNT () -> i64 26)
+  (def P-BUF-IDX () -> i64 27)
+  (def P-STEP-PARAMS () -> i64 28)
+  (def P-FP8-SC () -> i64 29)
+  (def P-TMAPS () -> i64 30)
+
+  (def eng-p ((eng i64) (idx i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-PERSIST-OFF) (fx* idx 8))))
+
+  (def eng-fn ((eng i64) (idx i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-FNS-OFF) (fx* idx 8))))
+
+  (def eng-plan-word ((eng i64) (w i64)) -> i64 (!ffi)
+    (drv/mem-u64 eng (fx+ (ENG-PLAN-OFF) (fx* w 8))))
+
+  (def eng-cfg-u32 ((eng i64) (idx i64)) -> i64 (!ffi)
+    (drv/mem-u32 eng (fx+ (ENG-CFG-OFF) (fx* idx 4))))
+
+  ;; Bind all 1,035 weight pointers matching ag_weights_layout.cuh byte-for-byte.
+  (def- bind-w! ((eng i64) (idx i64) (cur i64) (elems i64)) -> i64 (!ffi)
+    (progn
+      (drv/mem-w64 eng (fx+ (ENG-WEIGHTS-OFF) (fx* idx 8)) cur)
+      (fx+ cur (fx* elems 2))))
+
+  (def- bind-enc-layers! ((eng i64) (l i64) (cur i64)) -> i64 (!ffi)
+    (if (fx>= l 32) cur
+      (let* ((bi (fx+ 11 (fx* l 12)))
+             (c0 (bind-w! eng (fx+ bi 0) cur 1280))
+             (c1 (bind-w! eng (fx+ bi 1) c0 1280))
+             (c2 (bind-w! eng (fx+ bi 2) c1 (fx* 3840 1280)))
+             (c3 (bind-w! eng (fx+ bi 3) c2 3840))
+             (c4 (bind-w! eng (fx+ bi 4) c3 (fx* 1280 1280)))
+             (c5 (bind-w! eng (fx+ bi 5) c4 1280))
+             (c6 (bind-w! eng (fx+ bi 6) c5 1280))
+             (c7 (bind-w! eng (fx+ bi 7) c6 1280))
+             (c8 (bind-w! eng (fx+ bi 8) c7 (fx* 5120 1280)))
+             (c9 (bind-w! eng (fx+ bi 9) c8 5120))
+             (c10 (bind-w! eng (fx+ bi 10) c9 (fx* 1280 5120)))
+             (c11 (bind-w! eng (fx+ bi 11) c10 1280)))
+        (bind-enc-layers! eng (fx+ l 1) c11))))
+
+  (def- bind-dec-layers! ((eng i64) (l i64) (cur i64)) -> i64 (!ffi)
+    (if (fx>= l 32) cur
+      (let* ((bi (fx+ 395 (fx* l 20)))
+             (c0 (bind-w! eng (fx+ bi 0) cur 1280))
+             (c1 (bind-w! eng (fx+ bi 1) c0 1280))
+             (c2 (bind-w! eng (fx+ bi 2) c1 (fx* 3840 1280)))
+             (c3 (bind-w! eng (fx+ bi 3) c2 3840))
+             (c4 (bind-w! eng (fx+ bi 4) c3 (fx* 1280 1280)))
+             (c5 (bind-w! eng (fx+ bi 5) c4 1280))
+             (c6 (bind-w! eng (fx+ bi 6) c5 1280))
+             (c7 (bind-w! eng (fx+ bi 7) c6 1280))
+             (c8 (bind-w! eng (fx+ bi 8) c7 (fx* 1280 1280)))
+             (c9 (bind-w! eng (fx+ bi 9) c8 1280))
+             (c10 (bind-w! eng (fx+ bi 10) c9 (fx* 2560 1280)))
+             (c11 (bind-w! eng (fx+ bi 11) c10 2560))
+             (c12 (bind-w! eng (fx+ bi 12) c11 (fx* 1280 1280)))
+             (c13 (bind-w! eng (fx+ bi 13) c12 1280))
+             (c14 (bind-w! eng (fx+ bi 14) c13 1280))
+             (c15 (bind-w! eng (fx+ bi 15) c14 1280))
+             (c16 (bind-w! eng (fx+ bi 16) c15 (fx* 5120 1280)))
+             (c17 (bind-w! eng (fx+ bi 17) c16 5120))
+             (c18 (bind-w! eng (fx+ bi 18) c17 (fx* 1280 5120)))
+             (c19 (bind-w! eng (fx+ bi 19) c18 1280)))
+        (bind-dec-layers! eng (fx+ l 1) c19))))
+
+  (def bind-weight-ptrs! ((eng i64) (base i64)) -> i64 (!ffi)
+    (let* ((c0 (bind-w! eng (W-CONV1-W) base (fx* 1280 384)))
+           (c1 (bind-w! eng (W-CONV1-B) c0 1280))
+           (c2 (bind-w! eng (W-CONV2-W) c1 (fx* 1280 3840)))
+           (c3 (bind-w! eng (W-CONV2-B) c2 1280))
+           (c4 (bind-w! eng (W-ENC-POS) c3 (fx* 1500 1280)))
+           (c5 (bind-w! eng (W-ENC-LN-W) c4 1280))
+           (c6 (bind-w! eng (W-ENC-LN-B) c5 1280))
+           (c7 (bind-w! eng (W-DEC-TOK) c6 (fx* 51968 1280)))
+           (c8 (bind-w! eng (W-DEC-POS) c7 (fx* 448 1280)))
+           (c9 (bind-w! eng (W-DEC-LN-W) c8 1280))
+           (c10 (bind-w! eng (W-DEC-LN-B) c9 1280))
+           (c11 (bind-enc-layers! eng 0 c10)))
+      (bind-dec-layers! eng 0 c11)))
+
+  (def- bind-p! ((eng i64) (idx i64) (cur i64) (bytes i64)) -> i64 (!ffi)
+    (progn
+      (drv/mem-w64 eng (fx+ (ENG-PERSIST-OFF) (fx* idx 8)) cur)
+      (fx+ cur (pl/align-up-256 bytes))))
+
+  (def bind-persist-ptrs! ((eng i64) (base i64)) -> i64 (!ffi)
+    (let* ((c0 (bind-p! eng (P-HANN) base (fx* 400 4)))
+           (c1 (bind-p! eng (P-DFT-COS) c0 (fx* (fx* 201 400) 4)))
+           (c2 (bind-p! eng (P-DFT-SIN) c1 (fx* (fx* 201 400) 4)))
+           (c3 (bind-p! eng (P-MEL-FB) c2 (fx* (fx* 128 201) 4)))
+           (c4 (bind-p! eng (P-SUP-MASK) c3 (fx* 1624 4)))
+           (c5 (bind-p! eng (P-FAULT) c4 (fx* 32 4)))
+           (c6 (bind-p! eng (P-ROW-LIVE) c5 (fx* 160 4)))
+           (c7 (bind-p! eng (P-ACTIVE) c6 16))
+           (c8 (bind-p! eng (P-CUR-POS) c7 16))
+           (c9 (bind-p! eng (P-GEN-STEP) c8 16))
+           (c10 (bind-p! eng (P-CUR-TOK) c9 (fx* 160 4)))
+           (c11 (bind-p! eng (P-OUT-TOK) c10 (fx* (fx* 32 448) 4)))
+           (c12 (bind-p! eng (P-OUT-LEN) c11 (fx* 32 4)))
+           (c13 (bind-p! eng (P-OUT-SC) c12 (fx* 32 4)))
+           (c14 (bind-p! eng (P-MMAX-TMP) c13 (fx* 32 4)))
+           ;; Ping-pong beam buffers (b = 0, then b = 1 matching ag_weights_layout.cuh)
+           (c15 (bind-p! eng (P-ANC0) c14 (fx* (fx* 256 448) 4)))
+           (c16 (bind-p! eng (P-TOK0) c15 (fx* (fx* 256 448) 4)))
+           (c17 (bind-p! eng (P-SC0) c16 (fx* 256 4)))
+           (c18 (bind-p! eng (P-TS0) c17 (fx* 1024 4)))
+           (c19 (bind-p! eng (P-ANC1) c18 (fx* (fx* 256 448) 4)))
+           (c20 (bind-p! eng (P-TOK1) c19 (fx* (fx* 256 448) 4)))
+           (c21 (bind-p! eng (P-SC1) c20 (fx* 256 4)))
+           (c22 (bind-p! eng (P-TS1) c21 (fx* 1024 4)))
+           (c23 (bind-p! eng (P-FIN-TOK) c22 (fx* (fx* 256 448) 4)))
+           (c24 (bind-p! eng (P-FIN-LEN) c23 (fx* 256 4)))
+           (c25 (bind-p! eng (P-FIN-SC) c24 (fx* 256 4)))
+           (c26 (bind-p! eng (P-FIN-CNT) c25 (fx* 32 4)))
+           (c27 (bind-p! eng (P-BUF-IDX) c26 16))
+           (c28 (bind-p! eng (P-STEP-PARAMS) c27 32))
+           (c29 (bind-p! eng (P-FP8-SC) c28 (fx* 5120 4))))
+      (bind-p! eng (P-TMAPS) c29 (fx* 7 384))))
+
+  ;; Convert f64 to IEEE-754 binary32 bit pattern (u32) using Alien built-in f64->f32-bits / ffi-write-f32.
+  (def f64-to-f32-bits ((x f64) (sc4 i64)) -> i64 (!ffi)
+    (progn
+      (ffi-write-f32 sc4 0 x)
+      (drv/mem-u32 sc4 0)))
+
+  ;; ---- Slaney Hz <-> Mel + Hann/DFT/Mel table population ----
+  (def- hz-to-mel ((f f64)) -> f64
+    (if (not (f64< f 1000.0))
+      (f64+ 15.0 (f64* (mp/log (f64/ f 1000.0)) (f64/ 27.0 (mp/log 6.4))))
+      (f64/ (f64* 3.0 f) 200.0)))
+
+  (def- mel-to-hz ((m f64)) -> f64
+    (if (not (f64< m 15.0))
+      (f64* 1000.0 (mp/exp (f64* (f64/ (mp/log 6.4) 27.0) (f64- m 15.0))))
+      (f64/ (f64* 200.0 m) 3.0)))
+
+  (def- fill-hann! ((dst i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= n 400) 0
+      (let* ((ang (f64/ (f64* 6.28318530717958647692 (f64 n)) 400.0))
+             (v (f64* 0.5 (f64- 1.0 (mp/cos ang)))))
+        (ffi-write-f32 dst (fx* n 4) v)
+        (fill-hann! dst (fx+ n 1)))))
+
+  (def- fill-dft-row! ((cos-dst i64) (sin-dst i64) (k i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= n 400) 0
+      (let* ((ang (f64/ (f64* 6.28318530717958647692 (f64 (fx* k n))) 400.0))
+             (off (fx* (fx+ (fx* k 400) n) 4)))
+        (ffi-write-f32 cos-dst off (mp/cos ang))
+        (ffi-write-f32 sin-dst off (mp/sin ang))
+        (fill-dft-row! cos-dst sin-dst k (fx+ n 1)))))
+
+  (def- fill-dft! ((cos-dst i64) (sin-dst i64) (k i64)) -> i64 (!ffi)
+    (if (fx>= k 201) 0
+      (progn
+        (fill-dft-row! cos-dst sin-dst k 0)
+        (fill-dft! cos-dst sin-dst (fx+ k 1)))))
+
+  (def- fill-mel-row! ((dst i64) (m i64) (f-lo f64) (f-mid f64) (f-hi f64) (enorm f64) (k i64)) -> i64 (!ffi)
+    (if (fx>= k 201) 0
+      (let* ((f (f64/ (f64* 8000.0 (f64 k)) 200.0))
+             (dn (f64/ (f64- f f-lo) (f64- f-mid f-lo)))
+             (up (f64/ (f64- f-hi f) (f64- f-hi f-mid)))
+             (w0 (if (f64< dn up) dn up))
+             (w (if (f64< w0 0.0) 0.0 w0)))
+        (ffi-write-f32 dst (fx* (fx+ (fx* m 201) k) 4) (f64* w enorm))
+        (fill-mel-row! dst m f-lo f-mid f-hi enorm (fx+ k 1)))))
+
+  (def- fill-mel! ((dst i64) (mel-min f64) (mel-span f64) (m i64)) -> i64 (!ffi)
+    (if (fx>= m 128) 0
+      (let* ((f-lo (mel-to-hz (f64+ mel-min (f64/ (f64* mel-span (f64 m)) 129.0))))
+             (f-mid (mel-to-hz (f64+ mel-min (f64/ (f64* mel-span (f64 (fx+ m 1))) 129.0))))
+             (f-hi (mel-to-hz (f64+ mel-min (f64/ (f64* mel-span (f64 (fx+ m 2))) 129.0))))
+             (enorm (f64/ 2.0 (f64- f-hi f-lo))))
+        (fill-mel-row! dst m f-lo f-mid f-hi enorm 0)
+        (fill-mel! dst mel-min mel-span (fx+ m 1)))))
+
+  ;; Populate Hann [400], DFT cos/sin [201*400], Slaney Mel [128*201] into host_stage and copy to A_persist.
+  (def init-mel-tables! ((eng i64)) -> i64 (!ffi)
+    (let* ((hs (drv/mem-u64 eng (ENG-HOST-STAGE)))
+           (st (drv/mem-u64 eng (ENG-STREAM)))
+           (h-hann hs)
+           (h-cos (fx+ hs 2048))
+           (h-sin (fx+ h-cos (fx* (fx* 201 400) 4)))
+           (h-mel (fx+ h-sin (fx* (fx* 201 400) 4)))
+           (mmin (hz-to-mel 0.0))
+           (mspan (f64- (hz-to-mel 8000.0) mmin)))
+      (fill-hann! h-hann 0)
+      (fill-dft! h-cos h-sin 0)
+      (fill-mel! h-mel mmin mspan 0)
+      (drv/mem-w64 eng (ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (let ((r0 (drv/cu-memcpy-h2d-async (eng-p eng (P-HANN)) h-hann (fx* 400 4) st)))
+        (if (not (fx= r0 0)) r0
+          (let ((r1 (drv/cu-memcpy-h2d-async (eng-p eng (P-DFT-COS)) h-cos (fx* (fx* 201 400) 4) st)))
+            (if (not (fx= r1 0)) r1
+              (let ((r2 (drv/cu-memcpy-h2d-async (eng-p eng (P-DFT-SIN)) h-sin (fx* (fx* 201 400) 4) st)))
+                (if (not (fx= r2 0)) r2
+                  (drv/cu-memcpy-h2d-async (eng-p eng (P-MEL-FB)) h-mel (fx* (fx* 128 201) 4) st))))))))))
