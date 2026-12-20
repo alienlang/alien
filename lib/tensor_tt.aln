@@ -124,27 +124,9 @@
                      (lp (fx- (fx- 1023 (fx+ e top)) (if (f64< mm 2.0) 0 1))))
                 (fit-bounds v (fx+ i 1) n s0 f (if (fx> la a) la a) (if (fx< lp bp) lp bp) l (fx+ c 1)))))))))
 
-  ;; Inline absolute value for fast 4x-unrolled max-abs loops.
-  (defmacro fabsv (x) `(let ((_x ,x)) (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
-
-  ;; 4x-unrolled #505-BCE maximum absolute value over v[i..end4) (bit-exact with l/vec-max-abs).
-  (def- max-abs4 ((v f64-vec) (i i64) (end4 i64) (best f64)) -> f64
-    (if (fx>= i end4) best
-      (let* ((a0 (fabsv (f64-vec-ref v i))) (a1 (fabsv (f64-vec-ref v (fx+ i 1))))
-             (a2 (fabsv (f64-vec-ref v (fx+ i 2)))) (a3 (fabsv (f64-vec-ref v (fx+ i 3))))
-             (m01 (if (f64> a1 a0) a1 a0)) (m23 (if (f64> a3 a2) a3 a2))
-             (m (if (f64> m23 m01) m23 m01)))
-        (max-abs4 v (fx+ i 4) end4 (if (f64> m best) m best)))))
-
-  ;; Scalar tail maximum absolute value over remaining 0..3 lanes.
-  (def- max-abs1 ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
-    (if (fx>= i end) best
-      (let ((a (fabsv (f64-vec-ref v i)))) (max-abs1 v (fx+ i 1) end (if (f64> a best) a best)))))
-
-  ;; Fast 4x-unrolled #505-BCE maximum absolute value over v[s..e).
+  ;; Fast 8-wide %zmm maximum absolute value over finite slice v[s..e).
   (def- max-abs-range ((v f64-vec) (s i64) (e i64)) -> f64
-    (let* ((len (fx- e s)) (end4 (fx+ s (fxand len -4))))
-      (max-abs1 v end4 e (max-abs4 v s end4 0.0))))
+    (c/zmm-max-abs-range v s e))
 
   ;; Shift of lanes i..n-1 (0 when all are zero) before they multiply the next factor f. The slice rule from their own
   ;; peak and smallest lane comes first: a run spanning at most 1022 binades moves its peak into [1, 2). It then moves
