@@ -956,7 +956,10 @@
          (clone-p (or uses-jit-p (xa-sb-has-p "rt_clone_thread" ref-m)))
          (sblj-p (or uses-jit-p try-p ffi-p (xa-sb-has-p "rt_sb_longjmp" ref-m)
                      (xa-sb-has-p "rt_jit_invoke_tramp" ref-m)))
-         (wr-p (or uses-jit-p (xa-sb-has-p "rt_x64_wr_slow" ref-m)))
+         (wr-p (cond ((or uses-jit-p
+                          (and (xa-sb-has-p "rt_x64_wr_slow" ref-m) (xa-sb-has-p "rt_arena_enter" ref-m))) t)
+                     ((xa-sb-has-p "rt_x64_wr_slow" ref-m) 'noar)
+                     (t nil)))
          (t0 (xa-air-m4b-tramp-clo-ir-shaken nil tc-r15-p gc-p tguard-p cvec-p wr-p))
          (t1 (cond (try-p (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 tc-r15-p ffi-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m))))
                    (catch-p (xa-air-m4b-tramp-catch-only-ir-td t0 tc-r15-p))

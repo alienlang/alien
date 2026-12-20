@@ -407,7 +407,7 @@ sc_act 88)0))(call-void\"rt_acr_desc_release\"sc_act)(progn(@s w 104 sc_act)(@s 
 call-void\"rt_acr_desc_release\"old_wc)))))))))($x12 atc(call-void\"rt_acr_tc_ffi_release\"atc))($x12 atc(
 $x8(slab_r(@gla\"acr_slab_enabled\")cns($x13 slab_r(+ atc 123008)(+(+ sb ssz)3456))bnsz(@gla
 \"acr_nursery_bytes\"))($x11(and(!= saved_ns 0)(!= saved_ns cns))(call-void\"rt_acr_nur_free\"saved_ns
-bnsz)(set! saved_ns 0))($x11(and(!= saved_rb 0)(!= saved_rb(+ cns bnsz)))(sys-void munmap saved_rb 4096)(
+bnsz)(set! saved_ns 0))($x11(and(!= saved_rb 0)(!= saved_rb(+ cns bnsz)))(sys-void munmap saved_rb 8192)(
 set! saved_rb 0))))($x11(and(> pcap 0)(!= sb 0)(!= atc 0)(== ssz cur_stk_sz)(> ssz 4096)(==(@gla
 \"acr_slab_enabled\")0)(<(@la w 136)pcap))(call-void\"rt_acr_scrub_tc\"atc)(call-void\"rt_spin_lock\"w)(
 $x9(pcnt(@l w 136))(if(< pcnt pcap)($x9(phead(@l w 128))(@s(+ atc 122944)0 phead)(@s(+ atc 122952)0 sb)(@s
@@ -1121,7 +1121,7 @@ and(!= os 0)(u> oe os))(if(!= os_split 0)(sys-void munmap os(- oe os))(call-void
 os)-1))))(tc-store old-start 0)(tc-store old-end 0)(tc-store old-bump 0)(if(and(!= alt_s 0)(!= alt_s os)(
 != alt_s ns)(u> alt_e alt_s))(sys-void munmap alt_s(- alt_e alt_s)))(tc-store old-alt-start 0)(tc-store
 old-alt-end 0)(tc-store remset-count 0)($x11(and(!= rb 0)(!= rc 512))(if(> rc 0)(sys-void munmap rb(shl rc
-3)))(tc-store remset-buf 0)(tc-store remset-cap 0))(tc-store semi-size(@gla\"acr_nursery_bytes\")))))(
+4)))(tc-store remset-buf 0)(tc-store remset-cap 0))(tc-store semi-size(@gla\"acr_nursery_bytes\")))))(
 routine\"rt_acr_actor_catch\"((msg val))->()(attrs noguard noreturn)($x8(tc(tc-load base)sv(@l(+ tc 122920
 )0))(@s(+ tc 122904)0(+(@l(+ tc 122904)0)1))(@s(+ tc 63392)0 0)(@s(+ tc 504)0 0)($x12(@l(+ tc 69632)0)(
 progn(sys-void exit_group 125)(ret)))($x11(== sv 0)(call-void\"rt_write_cstr\"2(data\"acr_d_err_pfx\"))(
@@ -1179,7 +1179,7 @@ and(!= stk1 0)(!=(@gla\"acr_slab_enabled\")0))1 0)cns($x12 slab1($x40 stk1 ssz1 
 keep_ns(if(== ns cns)1 0)keep_rb(if(== rb(+ cns base_nsz))1 0))($x12 keep_ns(@s(+ tc1 122968)0 ns)(progn(
 @s(+ tc1 122968)0 0)(if(and(!= ns 0)(> nsz 0))($x12 slab1(progn(call-void\"rt_acr_nur_free\"ns nsz)(xadd
 i64(i64->ptr(sym-addr\"acr_nur_grown\"))0(- 0 nsz)))(sys-void munmap ns nsz)))))($x12 keep_rb(@s(+ tc1
-122976)0 rb)(progn(@s(+ tc1 122976)0 0)(if(and(!= rb 0)(> rc 0))(sys-void munmap rb(shl rc 3))))))($x9(
+122976)0 rb)(progn(@s(+ tc1 122976)0 0)(if(and(!= rb 0)(> rc 0))(sys-void munmap rb(shl rc 4))))))($x9(
 os_split(@l(+ tc1 184)0))(if(!= os_split 0)(@s(+ tc1 184)0 0))(if(and(!= os 0)(u> oe os))(if(!= os_split 0
 )(sys-void munmap os(- oe os))(call-void\"rt_acr_old_free\"os(- oe os)(if(u>= ob os)(- ob os)(- oe os)))))
 )(if(and(!= alt_s 0)(!= alt_s os)(!= alt_s ns)(u> alt_e alt_s))(sys-void munmap alt_s(- alt_e alt_s))))(

@@ -1124,8 +1124,8 @@
                     (cat "(extern-c c-mid \"host_nest_mid\" () -> i64)\n"
                          "(extern-c c-thr \"host_cancel_hook\" () -> i64)\n"
                          "(def nest-imm-helper ((k i64)) -> i64 !ffi (let ((m (fx+ k 16909032))) (progn (c-thr) (fx- m 16909032))))\n"
-                         "(def nest-inner () -> i64 !ffi (nest-imm-helper 1))\n"
-                         "(def nest-outer () -> i64 !ffi (fx+ 1000 (c-mid)))\n"
+                         "(def nest-inner () -> i64 !ffi (with-arena (let (((vi !i64-vec) (i64-vec-make 12000 3))) (progn (nest-imm-helper (i64-vec-ref vi 0))))))\n"
+                         "(def nest-outer () -> i64 !ffi (with-arena (let* (((vo !i64-vec) (i64-vec-make 12000 5)) (r (c-mid)) ((vo2 !i64-vec) (i64-vec-set vo 0 r))) (fx+ 1000 (i64-vec-ref vo2 0)))))\n"
                          "(export-c \"nest_inner\" nest-inner () -> i64 :on-error -1)\n"
                          "(export-c \"nest_outer\" nest-outer () -> i64 :on-error -1)\n")))
              (cn (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "cn_" "--lib-shared-rt" "--file" sn "--out-obj" on) ""))

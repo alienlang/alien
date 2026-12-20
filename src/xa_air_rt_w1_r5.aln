@@ -132,14 +132,14 @@
           '($x0 $x1 $x2 $x3)
           (nth 0 sp) (nth 1 sp) attrs acc)))))
 
-;; Clone an i64-vec (charging sandbox copy fuel when sb == 2) keeping dst GC-rooted across rt_alloc.
+;; Clone an i64-vec (charging sandbox copy fuel when sb == 2) keeping dst GC-rooted across rt_w1d_vec_alloc.
 (def- xa-air-rt-w1r5-clone-i64v-routine ()
   '(routine "rt_w1f_clone_i64v" ((dst val) (dlen i64) (sb i64)) -> (val)
     (let ((total i64 (and (+ (shl dlen 3) 23) -8)))
       (if (== sb 2) (call-void "rt_w1d_sb_charge" (shr total 6)))
-      (let* ((obj i64 (call "rt_alloc" total)) (dsrc i64 (- (val->i64 dst) 5)))
-        (memcpy (i64->ptr (+ obj 8)) (i64->ptr (+ dsrc 8)) (- total 8))
-        (store i64 (i64->ptr obj) 0 (or (shl total 8) 136)) (ret (i64->val (or obj 5)))))))
+      (let* ((obj i64 (call "rt_w1d_vec_alloc" total 136 dlen)) (dsrc i64 (- (val->i64 dst) 5)))
+        (memcpy (i64->ptr (+ obj 16)) (i64->ptr (+ dsrc 16)) (- total 16))
+        (ret (i64->val (or obj 5)))))))
 
 ;; Hardware leaf stubs for all 5 R5 codec builtins (return 0 when not overridden by target SIMD leaf).
 (def- xa-air-rt-w1r5-hw-stubs ()
