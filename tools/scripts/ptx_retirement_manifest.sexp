@@ -3,7 +3,7 @@
 ;;; Ratchet strictly downward as Pure-Alien GPU waves retire checked-in PTX, .cu/.cuh, and .py.
 
 (cu-budget 129 62469)
-(py-budget 0 6)
+(py-budget 0 2)
 (aln-ptx-budget 435607 49)
 
 (ptx-entry "ext/ml/q3_bf16_moe_ptx.h" "class_d_nvcc_nvrtc" 25958 2 "P2-W3")
