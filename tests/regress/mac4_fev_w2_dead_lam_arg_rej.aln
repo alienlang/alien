@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2
+;; Wave 2 regression: ill-typed lambda passed as an unused argument to a local lambda must still be rejected.
+
+;; Pass an ill-typed lambda as an unused argument to a local lambda; must be drained and rejected.
+(defmacro w2-dead-lam-arg (k)
+  (let ((f (lambda (g) k)))
+    (f (lambda (y) (fx+ "s" y)))))
+
+;; Invoke `w2-dead-lam-arg`.
+(def main () (w2-dead-lam-arg 1))

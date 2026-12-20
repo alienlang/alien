@@ -1303,16 +1303,19 @@
 ;;; Wave 13 track B: Tier-2 raw f64 frame area, ABI lowering & `-v2` dump evidence
 ;;; ============================================================================
 
-;; Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`.
-(def- xa-be-x64-tier2-max-insts (insts i n tgt acc)
+;; Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n` (skips attr-free ops in O(1)).
+(def- xa-be-x64-tier2-max-insts ((insts vec) (i i64) (n i64) tgt (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (m (if (or (equal op "call") (equal op "call.u"))
-                (xa-air-int-tier2-count (xa-air-int-call-layout ins tgt))
-                0)))
-      (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt (if (fx> m acc) m acc)))))
+           (attrs (xa-air-inst-attrs ins)))
+      (if (null attrs)
+        (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt acc)
+        (let* ((op0 (xa-air-inst-op ins))
+               (is-call (or (eq op0 'call) (eq op0 'call.u)
+                            (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u")))))
+               (m (if is-call (xa-air-int-tier2-count (xa-air-int-call-layout ins tgt)) 0)))
+          (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt (if (fx> m acc) m acc)))))))
 
 ;; Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
 (def xa-be-x64-tier2-max-blks (blks b nb tgt acc)

@@ -96,7 +96,7 @@
 
 ;; xa-be-x64-ddb-index with each referenced fixnum label of `lo..hi` marked in slot `l - lo` of `sb` (filled in place)
 ;; instead of `all-m`, which keeps every other referenced label; returns `(list all-m addr-m dead tramps sb)`.
-(def- xa-be-x64-ddb-index-bs (xs after-term all-m (sb !i64-vec) (lo i64) (hi i64) addr-m dead tramps)
+(def- xa-be-x64-ddb-index-bs (xs after-term (all-m !map) (sb !i64-vec) (lo i64) (hi i64) (addr-m !map) dead (tramps !map))
   (if (null xs)
     (list all-m addr-m dead tramps sb)
     (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
@@ -123,9 +123,9 @@
                 (dead1 (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead))))
                          (cons 'unlabeled-dead dead)
                          dead))
-                (addr-m1 (if (or (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47))
-                           (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m)
-                           addr-m)))
+                ((addr-m1 !map) (if (or (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47))
+                                  (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m)
+                                  addr-m)))
            (if (and (numberp l) (fx>= l lo) (fx<= l hi))
              (xa-be-x64-ddb-index-bs rest term-p all-m (i64-vec-set sb (fx- l lo) 1) lo hi addr-m1 dead1 tramps)
              (xa-be-x64-ddb-index-bs rest term-p (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) sb lo hi addr-m1 dead1 tramps))))
@@ -161,50 +161,93 @@
     ((let ((l (nth 1 (car lbls)))) (or (not (xa-be-x64-peep-local-lbl-p l)) (has root-m l))) t)
     (t (xa-be-x64-ddb-root-lbls-p (cdr lbls) root-m))))
 
-;; Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
-;; then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
-(def- xa-be-x64-ddb-seed (blks i nb root-m l2b work (reach !map))
+;; Seed BFS worklist and dense `!i64-vec` `reach` with entry block 0 plus all non-local/data-ref/address-taken roots,
+;; then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!i64-vec`). Returns `(cons reach nreach)`.
+(def- xa-be-x64-ddb-seed ((blks vec) (i i64) (nb i64) root-m l2b work (reach !i64-vec) (nr i64))
   (cond
-    ((fx>= i nb) (xa-be-x64-ddb-bfs blks nb l2b work reach))
+    ((fx>= i nb) (xa-be-x64-ddb-bfs blks nb l2b work reach nr))
     ((or (fx= i 0) (xa-be-x64-ddb-root-lbls-p (at (vec-ref blks i) 1) root-m))
-     (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b (cons i work) (put reach i t)))
-    (t (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b work reach))))
+     (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b (cons i work) (i64-vec-set reach i 1) (fx+ nr 1)))
+    (t (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b work reach nr))))
 
-;; Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
-(def- xa-be-x64-ddb-bfs (blks nb l2b work (reach !map))
+;; Iterative BFS over local CFG edges computing dense `!i64-vec` of reachable block ids and total reachable count.
+(def- xa-be-x64-ddb-bfs ((blks vec) (nb i64) l2b work (reach !i64-vec) (nr i64))
+  (if (null work) (cons reach nr)
+    (let* ((bid (car work)) (b (vec-ref blks bid)))
+      (xa-be-x64-ddb-bfs-ins (at b 2) (at b 3) (fx+ bid 1) blks nb l2b (cdr work) reach nr))))
+
+;; Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and dense `reach`.
+(def- xa-be-x64-ddb-bfs-ins (rev-ins ft-p (ft-id i64) (blks vec) (nb i64) l2b work (reach !i64-vec) (nr i64))
+  (if (null rev-ins)
+    (if (and ft-p (fx< ft-id nb) (fx= (i64-vec-ref reach ft-id) 0))
+      (xa-be-x64-ddb-bfs blks nb l2b (cons ft-id work) (i64-vec-set reach ft-id 1) (fx+ nr 1))
+      (xa-be-x64-ddb-bfs blks nb l2b work reach nr))
+    (let* ((ins (car rev-ins)) (op (car ins))
+           (tgt (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((or (fx= op 7) (fx= op 8)) (nth 1 ins)) (t nil)))
+           (tbid (if (null tgt) nil (get l2b tgt))))
+      (if (and (not (null tbid)) (fx= (i64-vec-ref reach tbid) 0))
+        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b (cons tbid work) (i64-vec-set reach tbid 1) (fx+ nr 1))
+        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b work reach nr)))))
+
+;; Emit reachable blocks backward from `nb-1` down to `0` into forward `acc` (single pass, zero per-block reverse),
+;; keeping any bare `(51)`/`(191)`/`(267)` alignment directive immediately before a reachable block header.
+(def- xa-be-x64-ddb-emit ((blks vec) (i i64) (nb i64) (reach i64-vec) acc)
+  (cond
+    ((fx< i 0) acc)
+    ((not (fx= (i64-vec-ref reach i) 0))
+     (let* ((b (vec-ref blks i))
+            (lbls (at b 1))
+            (a1 (xa-rev-prepend (at b 2) acc))
+            (a2 (cond ((null lbls) a1) ((null (cdr lbls)) (cons (car lbls) a1)) (t (xa-append-fast lbls a1)))))
+       (xa-be-x64-ddb-emit blks (fx- i 1) nb reach a2)))
+    ((and (fx< (fx+ i 1) nb) (not (fx= (i64-vec-ref reach (fx+ i 1)) 0))
+          (let ((b (vec-ref blks i)))
+            (and (null (at b 1)) (or (equal (at b 2) '((51))) (equal (at b 2) '((191))) (equal (at b 2) '((267)))))))
+     (xa-be-x64-ddb-emit blks (fx- i 1) nb reach (cons (car (at (vec-ref blks i) 2)) acc)))
+    (t (xa-be-x64-ddb-emit blks (fx- i 1) nb reach acc))))
+
+;; Map-backed BFS fallback for large CFGs (`nb > 256`) so Stage-0 avoids O(B^2) vector copying.
+(def- xa-be-x64-ddb-seed-m ((blks vec) (i i64) (nb i64) root-m l2b work (reach !map))
+  (cond
+    ((fx>= i nb) (xa-be-x64-ddb-bfs-m blks nb l2b work reach))
+    ((or (fx= i 0) (xa-be-x64-ddb-root-lbls-p (at (vec-ref blks i) 1) root-m))
+     (xa-be-x64-ddb-seed-m blks (fx+ i 1) nb root-m l2b (cons i work) (put reach i t)))
+    (t (xa-be-x64-ddb-seed-m blks (fx+ i 1) nb root-m l2b work reach))))
+
+;; Iterative map-backed BFS over local CFG edges for `nb > 256`.
+(def- xa-be-x64-ddb-bfs-m ((blks vec) (nb i64) l2b work (reach !map))
   (if (null work) reach
     (let* ((bid (car work)) (b (vec-ref blks bid)))
-      (xa-be-x64-ddb-bfs-ins (at b 2) (at b 3) (fx+ bid 1) blks nb l2b (cdr work) reach))))
+      (xa-be-x64-ddb-bfs-ins-m (at b 2) (at b 3) (fx+ bid 1) blks nb l2b (cdr work) reach))))
 
-;; Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
-(def- xa-be-x64-ddb-bfs-ins (rev-ins ft-p ft-id blks nb l2b work (reach !map))
+;; Walks one block's reversed instructions pushing unseen targets onto `work` and `!map` `reach` (`nb > 256`).
+(def- xa-be-x64-ddb-bfs-ins-m (rev-ins ft-p (ft-id i64) (blks vec) (nb i64) l2b work (reach !map))
   (if (null rev-ins)
     (if (and ft-p (fx< ft-id nb) (not (has reach ft-id)))
-      (xa-be-x64-ddb-bfs blks nb l2b (cons ft-id work) (put reach ft-id t))
-      (xa-be-x64-ddb-bfs blks nb l2b work reach))
+      (xa-be-x64-ddb-bfs-m blks nb l2b (cons ft-id work) (put reach ft-id t))
+      (xa-be-x64-ddb-bfs-m blks nb l2b work reach))
     (let* ((ins (car rev-ins)) (op (car ins))
            (tgt (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((or (fx= op 7) (fx= op 8)) (nth 1 ins)) (t nil)))
            (tbid (if (null tgt) nil (get l2b tgt))))
       (if (and (not (null tbid)) (not (has reach tbid)))
-        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b (cons tbid work) (put reach tbid t))
-        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b work reach)))))
+        (xa-be-x64-ddb-bfs-ins-m (cdr rev-ins) ft-p ft-id blks nb l2b (cons tbid work) (put reach tbid t))
+        (xa-be-x64-ddb-bfs-ins-m (cdr rev-ins) ft-p ft-id blks nb l2b work reach)))))
 
-;; Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
-;; that `lv-split` separated immediately before a reachable block header.
-(def- xa-be-x64-ddb-emit (blks i nb reach acc)
+;; Emit reachable blocks backward from `nb-1` down to `0` using map-backed `reach` (`nb > 256`).
+(def- xa-be-x64-ddb-emit-m ((blks vec) (i i64) (nb i64) reach acc)
   (cond
-    ((fx>= i nb) (reverse acc))
+    ((fx< i 0) acc)
     ((has reach i)
-     (let ((b (vec-ref blks i)))
-       (->> acc
-         (xa-rev-prepend (at b 1))
-         (xa-rev-prepend (reverse (at b 2)))
-         (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach))))
+     (let* ((b (vec-ref blks i))
+            (lbls (at b 1))
+            (a1 (xa-rev-prepend (at b 2) acc))
+            (a2 (cond ((null lbls) a1) ((null (cdr lbls)) (cons (car lbls) a1)) (t (xa-append-fast lbls a1)))))
+       (xa-be-x64-ddb-emit-m blks (fx- i 1) nb reach a2)))
     ((and (fx< (fx+ i 1) nb) (has reach (fx+ i 1))
           (let ((b (vec-ref blks i)))
             (and (null (at b 1)) (or (equal (at b 2) '((51))) (equal (at b 2) '((191))) (equal (at b 2) '((267)))))))
-     (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach (cons (car (at (vec-ref blks i) 2)) acc)))
-    (t (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach acc))))
+     (xa-be-x64-ddb-emit-m blks (fx- i 1) nb reach (cons (car (at (vec-ref blks i) 2)) acc)))
+    (t (xa-be-x64-ddb-emit-m blks (fx- i 1) nb reach acc))))
 
 ;; Exclude address-taken trampoline labels and caller-supplied roots from threading.
 (def- xa-be-x64-ddb-prune-tramps (labels root-m tramps)
@@ -246,13 +289,16 @@
     ir
     (let* ((r0 (if (null ref0) (map) ref0))
            (rg (xa-be-x64-peep-def-lbl-span ir 0 0 nil))
-           (bs-p (and (not (null rg)) (fx<= (fx- (cdr rg) (car rg)) 65535)))
+           (bs-p (and (not (null rg)) (fx<= (fx- (cdr rg) (car rg)) 256)))
            (lo (if bs-p (car rg) 0))
            (hi (if bs-p (cdr rg) -1))
            (idx (if bs-p
-                  (xa-be-x64-ddb-index-bs ir nil r0
-                    (xa-be-x64-ddb-seed-bits (if (fx= (map-len r0) 0) nil (map-keys r0)) (i64-vec-make (fx+ (fx- hi lo) 1) 0) lo hi)
-                    lo hi r0 nil (map))
+                  (let* ((r0-empty (fx= (map-len r0) 0))
+                         ((am0 !map) (if r0-empty (map) (xa-air-copy-to-umap (map-keys r0) r0 (map))))
+                         ((dm0 !map) (if r0-empty (map) (xa-air-copy-to-umap (map-keys r0) r0 (map)))))
+                    (xa-be-x64-ddb-index-bs ir nil am0
+                      (xa-be-x64-ddb-seed-bits (if r0-empty nil (map-keys r0)) (i64-vec-make (fx+ (fx- hi lo) 1) 0) lo hi)
+                      lo hi dm0 nil (map)))
                   (xa-be-x64-ddb-index ir nil r0 r0 nil (map))))
            (tm0 (nth 3 idx))
            (tm (if (fx= (map-len tm0) 0) tm0 (xa-be-x64-ddb-prune-tramps (map-keys tm0) (nth 1 idx) tm0)))
@@ -269,9 +315,12 @@
           (if (null blks-raw)
             ir1
             (let* ((blks (xa-air-list-to-vec blks-raw))
-                   (nb (vec-len blks))
-                   (reach (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) l2b nil (map))))
-              (if (fx= (map-len reach) nb) ir1 (xa-be-x64-ddb-emit blks 0 nb reach nil)))))))))
+                   (nb (vec-len blks)))
+              (if (fx<= nb 256)
+                (let ((rr (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) l2b nil (i64-vec-make nb 0) 0)))
+                  (if (fx= (cdr rr) nb) ir1 (xa-be-x64-ddb-emit blks (fx- nb 1) nb (car rr) nil)))
+                (let ((rm (xa-be-x64-ddb-seed-m blks 0 nb (nth 1 idx) l2b nil (map))))
+                  (if (fx= (map-len rm) nb) ir1 (xa-be-x64-ddb-emit-m blks (fx- nb 1) nb rm nil)))))))))))
 
 ;; Hoist single-predecessor cold edge stubs into their unique target blocks and collapse exposed fallthrough branches.
 (def xa-be-x64-post-lv-br-clean (ir ref0 cold-first counted-p)
@@ -825,39 +874,44 @@
          (xa-be-x64-ll-prescan (cdr xs) (fx- n 1) a16 jm))
         (t (xa-be-x64-ll-prescan (cdr xs) n a16 jm))))))
 
-;; Forward redundant-`lea` elimination over the peepholed IR: `lea d, [s + disp]` is dropped when d already holds
-;; exactly s + disp (the same lea executed earlier on every path, with neither d nor s written since). Facts survive
-;; fallthrough-only labels and the fallthrough of a jcc, and are dropped at referenced labels, unconditional
-;; transfers, calls and any instruction whose GPR writes are not known exactly.
-(def xa-be-x64-lea-cse (xs ref lm acc)
+;; Zero-alloc pending-slice worker for `xa-be-x64-lea-cse`: skips opcode classification whenever `lm` is empty and
+;; `op != 14`, and shares the untouched input list whenever zero redundant `lea`s are dropped.
+(def- xa-be-x64-lea-cse-loop (xs ref lm pending acc orig)
   (if (null xs)
-    (reverse acc)
+    (if (eq pending orig) orig (xa-rev-prepend acc pending))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
+        ((null lm)
+         (if (fx= op 14)
+           (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
+             (if (or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5))
+               (xa-be-x64-lea-cse-loop r1 ref nil pending acc orig)
+               (xa-be-x64-lea-cse-loop r1 ref (list (cons d (cons b disp))) pending acc orig)))
+           (xa-be-x64-lea-cse-loop r1 ref nil pending acc orig)))
         ((or (fx= op 1) (fx= op 2) (fx= op 4))
-         (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 1 ins) nil)) (cons ins acc)))
-        ((fx= op 3) (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
+         (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm (nth 1 ins) nil) pending acc orig))
+        ((fx= op 3) (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
         ((fx= op 0)
-         (xa-be-x64-lea-cse r1 ref
+         (xa-be-x64-lea-cse-loop r1 ref
            (if (or (has ref (nth 1 ins)) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil lm)
-           (cons ins acc)))
+           pending acc orig))
         ((case op ((5 6 10 13 22 28 263 51 191 267 91) t) (else nil))
-         (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
+         (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
         ((fx= op 14)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
            (cond
              ((and (not (fx= d b)) (not (fx= b 4)) (not (fx= b 5))
                    (let ((h (xa-air-ra-alist-get-int d lm))) (and (pairp h) (fx= (car h) b) (equal (cdr h) disp))))
-              (xa-be-x64-lea-cse r1 ref lm acc))
+              (xa-be-x64-lea-cse-loop r1 ref lm r1 (xa-be-x64-br-flush pending xs acc) orig))
              ((or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5))
-              (xa-be-x64-lea-cse r1 ref (xa-be-x64-lcse-kill lm d nil) (cons ins acc)))
-             (t (xa-be-x64-lea-cse r1 ref (cons (cons d (cons b disp)) (xa-be-x64-lcse-kill lm d nil)) (cons ins acc))))))
+              (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm d nil) pending acc orig))
+             (t (xa-be-x64-lea-cse-loop r1 ref (cons (cons d (cons b disp)) (xa-be-x64-lcse-kill lm d nil)) pending acc orig)))))
         ((case op ((39 41 43 45 188 190 248 389 71 96 98 107 115 122 128 136 142 144 150 151 292 307 327 340) t) (else nil))
-         (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
+         (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
         ((or (xa-be-x64-peep-single-gpr-def-p op) (fx= op 163))
-         (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 1 ins) nil)) (cons ins acc)))
+         (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm (nth 1 ins) nil) pending acc orig))
         ((or (fx= op 76) (fx= op 140) (fx= op 145))
-         (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 2 ins) nil)) (cons ins acc)))
+         (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm (nth 2 ins) nil) pending acc orig))
         ((or (and (fx>= op 289) (fx<= op 382) (not (fx= op 292)) (not (fx= op 307))
                   (not (fx= op 327)) (not (fx= op 340)))
              (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404))
@@ -869,8 +923,15 @@
                  112 113 114 116 117 118 119 121 123 124 125 126 127 129 130 131 133 134 262 264
                  265 268 269 270 273 274 275 276 277 278) t)
                (else nil)))
-         (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
-        (t (xa-be-x64-lea-cse r1 ref nil (cons ins acc)))))))
+         (xa-be-x64-lea-cse-loop r1 ref lm pending acc orig))
+        (t (xa-be-x64-lea-cse-loop r1 ref nil pending acc orig))))))
+
+;; Forward redundant-`lea` elimination over the peepholed IR: `lea d, [s + disp]` is dropped when d already holds
+;; exactly s + disp (the same lea executed earlier on every path, with neither d nor s written since).
+(def xa-be-x64-lea-cse (xs ref lm acc)
+  (if (and (null acc) (null lm))
+    (xa-be-x64-lea-cse-loop xs ref nil xs nil xs)
+    (xa-rev-prepend acc (xa-be-x64-lea-cse-loop xs ref lm xs nil xs))))
 
 ;; True for the condition codes `xa-be-x64-invert-cc` accepts (integer and overflow/sign flags; never parity).
 (def xa-be-x64-invertible-cc-p (cc)
@@ -1021,7 +1082,7 @@
 ;; duplication grows the jump-target set with the header exits and must not pay a second traversal to see them.
 ;; Back-edge duplication only rewrites `jmp H` edges, which `xa-be-x64-ret-body` already refuses, so no return block
 ;; it collected here changes and none appears. Returns `(hdrs . rets)`.
-(def- xa-be-x64-hdr-ret-scan (xs cold-first (prev-op i64) in-cold jm hdrs rets)
+(def- xa-be-x64-hdr-ret-scan (xs cold-first (prev-op i64) in-cold jm (hdrs !map) (rets !map))
   (if (null xs)
     (cons hdrs rets)
     (let* ((ins (car xs))
@@ -1040,7 +1101,7 @@
 
 ;; Keep only the surveyed return blocks whose label some `jmp` targets (per `jm`): the set xa-be-x64-dup-ret-jumps
 ;; may copy, so no edge is lost by duplicating a block that only ends a function path.
-(def- xa-be-x64-rets-for-tgts (ks rets jm m)
+(def- xa-be-x64-rets-for-tgts (ks rets jm (m !map)) -> map
   (if (null ks)
     m
     (let ((k (car ks)))
@@ -1870,9 +1931,8 @@
            (not (equal tgt "rt_tail_guard"))
            (not (equal tgt "rt_tail_guard_chk")))))
 
-;; Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-;; invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
-(def- xa-be-x64-dcl-scan (xs cold-first seen-m bad-m cjmp-m cand-m)
+;; Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates in place over `!map`s.
+(def- xa-be-x64-dcl-scan (xs cold-first (seen-m !map) (bad-m !map) (cjmp-m !map) (cand-m !map))
   (if (null xs)
     (vec bad-m cjmp-m cand-m)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -1882,17 +1942,18 @@
         ((fx= op 7)
          (let ((tgt (cadr ins)))
            (if (and (xa-be-x64-peep-local-lbl-p tgt) (has seen-m tgt))
-             (xa-be-x64-dcl-scan r1 cold-first seen-m bad-m
-               (put cjmp-m tgt (fx+ (if (has cjmp-m tgt) (get cjmp-m tgt) 0) 1)) cand-m)
+             (let ((c0 (get cjmp-m tgt)))
+               (xa-be-x64-dcl-scan r1 cold-first seen-m bad-m (put cjmp-m tgt (if (null c0) 1 (fx+ c0 1))) cand-m))
              (xa-be-x64-dcl-scan r1 cold-first seen-m (put bad-m tgt t) cjmp-m cand-m))))
         ((or (fx= op 5) (fx= op 6))
          (let ((tgt (nth 2 ins)))
            (if (and (xa-be-x64-peep-local-lbl-p tgt) (has seen-m tgt)
                     (xa-be-x64-invertible-cc-p (nth 1 ins)) (pairp r1) (fx= (car (car r1)) 7)
                     (xa-be-x64-dcl-err-tgt-ok-p (cadr (car r1))))
-             (xa-be-x64-dcl-scan (cdr r1) cold-first seen-m
-               (put bad-m (cadr (car r1)) t)
-               (put cjmp-m tgt (fx+ (if (has cjmp-m tgt) (get cjmp-m tgt) 0) 1)) cand-m)
+             (let ((c0 (get cjmp-m tgt)))
+               (xa-be-x64-dcl-scan (cdr r1) cold-first seen-m
+                 (put bad-m (cadr (car r1)) t)
+                 (put cjmp-m tgt (if (null c0) 1 (fx+ c0 1))) cand-m))
              (xa-be-x64-dcl-scan r1 cold-first seen-m (put bad-m tgt t) cjmp-m cand-m))))
         ((or (fx= op 15) (fx= op 16))
          (xa-be-x64-dcl-scan r1 cold-first seen-m (put bad-m (nth 2 ins) t) cjmp-m cand-m))
@@ -2493,9 +2554,8 @@
                      (w1 (if (fx= f src) w0 (xa-append-fast w0 (list (list 1 f src))))))
                 (xa-be-x64-lv-prepend-rewritten w1 l-ld tail-o tail-l lbl-to-bid live-in-m call-arity-m ret-mask)))))))))
 
-;; Scan IR for forward `(140 cc r); (141 r); [(3 5 off r);] (5/6 jcc L_tgt)` where `L_tgt` is a forward no-fallthrough
-;; single-predecessor block (`pos[L_tgt] > pos[jcc]`, `jcnt == 1`), regardless of `cold-first`.
-(def- xa-be-x64-ssc-scan (xs idx prev-nf pos-m nf-m jcnt-m bad-m cand-m)
+;; Scan IR for forward `(140 cc r); (141 r); [(3 5 off r);] (5/6 jcc L_tgt)` candidates in place over `!map`s.
+(def- xa-be-x64-ssc-scan (xs (idx i64) prev-nf (pos-m !map) (nf-m !map) (jcnt-m !map) (bad-m !map) (cand-m !map))
   (if (null xs)
     (vec pos-m nf-m jcnt-m bad-m cand-m)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -2506,13 +2566,13 @@
            (xa-be-x64-ssc-scan r1 (fx+ idx 1) nil (put pos-m lbl idx)
              (if prev-nf (put nf-m lbl t) nf-m) jcnt-m bad-m cand-m)))
         ((or (fx= op 5) (fx= op 6))
-         (let ((tgt (nth 2 ins)))
+         (let* ((tgt (nth 2 ins)) (c0 (get jcnt-m tgt)))
            (xa-be-x64-ssc-scan r1 (fx+ idx 1) nil pos-m nf-m
-             (put jcnt-m tgt (fx+ (if (has jcnt-m tgt) (get jcnt-m tgt) 0) 1)) bad-m cand-m)))
+             (put jcnt-m tgt (if (null c0) 1 (fx+ c0 1))) bad-m cand-m)))
         ((fx= op 7)
-         (let ((tgt (cadr ins)))
+         (let* ((tgt (cadr ins)) (c0 (get jcnt-m tgt)))
            (xa-be-x64-ssc-scan r1 (fx+ idx 1) t pos-m nf-m
-             (put jcnt-m tgt (fx+ (if (has jcnt-m tgt) (get jcnt-m tgt) 0) 1)) bad-m cand-m)))
+             (put jcnt-m tgt (if (null c0) 1 (fx+ c0 1))) bad-m cand-m)))
         ((or (fx= op 8) (fx= op 9) (fx= op 17) (fx= op 47))
          (xa-be-x64-ssc-scan r1 (fx+ idx 1) (fx= op 8) pos-m nf-m jcnt-m (put bad-m (cadr ins) t) cand-m))
         ((or (fx= op 15) (fx= op 16))

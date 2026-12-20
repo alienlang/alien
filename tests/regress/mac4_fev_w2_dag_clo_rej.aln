@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Shared DAG macro output containing a closure must be rejected in bounded steps without exponential prewalk.
+(def- dup-dag ((n i64) x)
+  (if (fx<= n 0) x (dup-dag (fx- n 1) (cons x x))))
+
+;; Macro returning a 2^24-node shared DAG containing a closure value.
+(defmacro bad-dag ()
+  (dup-dag 24 (lambda (x) x)))
+
+;; Entry point.
+(def main () (bad-dag))

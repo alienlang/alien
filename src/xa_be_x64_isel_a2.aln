@@ -199,11 +199,12 @@
 ;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
 ;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 (def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
-  (let* ((saves (xa-be-x64-csp-saves ctx ipos)) (st0 (xa-be-x64-emit-csp-saves-in nil saves fr st))
-         (st1 (xa-be-x64-emit-csp-restores-in nil saves fr
-                (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
-                  (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
-                  (xa-be-x64-lower-call-op ins air-fn ctx st0 opstr args dsts data-map loc-map vmap fr valtbl))))
+  (let* ((saves (xa-be-x64-csp-saves ctx ipos))
+         (st0 (if (null saves) st (xa-be-x64-emit-csp-saves-in nil saves fr st)))
+         (st-call (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
+                    (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
+                    (xa-be-x64-lower-call-op ins air-fn ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))
+         (st1 (if (null saves) st-call (xa-be-x64-emit-csp-restores-in nil saves fr st-call)))
          (cdm (if (fx> (vec-len ctx) 19) (at ctx 19) nil))
          (slocs (if (null cdm) nil (get cdm ipos))))
     (if (null slocs) st1 (xa-be-x64-emit-scrub-list slocs fr st1))))

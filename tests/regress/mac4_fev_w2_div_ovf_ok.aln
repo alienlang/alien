@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2
+;; Wave 2 regression: exact `-2^1024 / -1` quotient overflows the 1025-bit `xa-fev` range and must
+;; fall back cleanly to the sandbox compiler without allocating an out-of-range result on the fast path.
+
+;; Compute `-2^1024 / -1` to exercise exact overflow fallback from `xa-fev` to the sandbox compiler.
+(defmacro w2-div-ovf ()
+  (let* ((n1024 -179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216)
+         (q (/ n1024 -1)))
+    (if (= (- q 1) (- (- 0 n1024) 1)) 19 0)))
+
+;; Invoke `w2-div-ovf` and return its result.
+(def main () (w2-div-ovf))

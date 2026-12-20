@@ -898,30 +898,30 @@
         (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
           (xa-air-opt-l-sbpos-xfer-fix-only insts (fx+ i 1) n
             (if (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v) (xa-air-opt-l-sbpos-set-put fix-v d0) fix-v)))))))
-;; Fused `!vec` (`in-m`, `out-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
+;; Fused bounded optimistic fixpoint solver (`!vec` for `nb <= 256`, `!map` for `nb > 256` to avoid Stage-0 vector copies).
 ;; When `ps-cur` is non-nil, finishes meeting multi-pred incoming edges of `(car rpo)` into `(macc, miss0)` via `out-m`.
-(def- xa-air-opt-l-sbpos-fix-u ((iter i64) (max-iter i64) full-rpo rpo (blocks vec) (preds vec) blkidx (info vec)
-                                (init-bot vec) fix-only (in-m !vec) (out-m !vec) chg ps-cur macc mmiss)
+(def- xa-air-opt-l-sbpos-fix-u ((iter i64) (max-iter i64) full-rpo rpo (blocks vec) preds blkidx (info vec)
+                                (init-bot vec) fix-only use-v (in-v !vec) (out-v !vec) (in-mp !map) (out-mp !map) chg ps-cur macc mmiss)
   (cond
     ((pairp ps-cur)
      (let* ((b (car rpo))
             (p (car ps-cur))
-            (op (vec-ref out-m p))
+            (op (if use-v (vec-ref out-v p) (get out-mp p)))
             ((bb vec) (vec-ref blocks b))
             (bparams (if (fx= b 0) nil (vec-ref bb 3))))
        (if (null op)
          (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo rpo blocks preds blkidx info
-           init-bot fix-only in-m out-m chg (cdr ps-cur) macc t)
+           init-bot fix-only use-v in-v out-v in-mp out-mp chg (cdr ps-cur) macc t)
          (let (((bp vec) (vec-ref blocks p)))
            (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo rpo blocks preds blkidx info
-             init-bot fix-only in-m out-m chg (cdr ps-cur)
+             init-bot fix-only use-v in-v out-v in-mp out-mp chg (cdr ps-cur)
              (xa-air-opt-l-sbpos-meet-pred-edges op (vec-ref bp 5) blkidx info b bparams macc fix-only) mmiss)))))
     ((null rpo)
      (cond
-       ((not chg) (cons in-m out-m))
+       ((not chg) (if use-v (cons in-v out-v) (cons in-mp out-mp)))
        ((fx>= (fx+ iter 1) max-iter) nil)
        (t (xa-air-opt-l-sbpos-fix-u (fx+ iter 1) max-iter full-rpo full-rpo blocks preds blkidx info
-            init-bot fix-only in-m out-m nil nil nil nil))))
+            init-bot fix-only use-v in-v out-v in-mp out-mp nil nil nil nil))))
     ((not (null macc))
      (let* ((b (car rpo))
             ((blk vec) (vec-ref blocks b))
@@ -936,12 +936,9 @@
                  (if (and (eq n4 o4) (eq n5 o5)) st-in0
                    (vec (vec-ref st-in0 0) (vec-ref st-in0 1) (vec-ref st-in0 2)
                         (vec-ref st-in0 3) n4 n5 (vec-ref st-in0 6))))))
-            (prev-in (vec-ref in-m b))
-            (bchg (or (null prev-in)
-                      (not (if fix-only (xa-air-opt-l-sbpos-map-eq-p (vec-ref prev-in 4) (vec-ref st-in 4))
-                             (xa-air-opt-l-sbpos-state-eq-p prev-in st-in)))))
-            ((insts vec) (vec-ref blk 4))
-            (prev-out (vec-ref out-m b))
+            (prev-in (if use-v (vec-ref in-v b) (get in-mp b)))
+           (bchg (or (null prev-in) (not (if fix-only (xa-air-opt-l-sbpos-map-eq-p (vec-ref prev-in 4) (vec-ref st-in 4)) (xa-air-opt-l-sbpos-state-eq-p prev-in st-in)))))
+           ((insts vec) (vec-ref blk 4)) (prev-out (if use-v (vec-ref out-v b) (get out-mp b)))
             (out-pair (if (or bchg (null prev-out))
                         (if fix-only
                           (let ((fx1 (xa-air-opt-l-sbpos-xfer-fix-only insts 0 (vec-len insts) (vec-ref st-in 4))))
@@ -952,25 +949,26 @@
                             (vec-ref st-in 0) (vec-ref st-in 1) (vec-ref st-in 2) (vec-ref st-in 3)
                             (vec-ref st-in 4) (vec-ref st-in 5) (vec-ref st-in 6) (map) (map) (vec-ref info 1)))
                         prev-out)))
-       (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo (cdr rpo) blocks preds blkidx info init-bot fix-only
-         (if bchg (vec-set in-m b st-in) in-m)
-         (if bchg (vec-set out-m b out-pair) out-m)
+       (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo (cdr rpo) blocks preds blkidx info init-bot fix-only use-v
+         (if (and bchg use-v) (vec-set in-v b st-in) in-v)
+         (if (and bchg use-v) (vec-set out-v b out-pair) out-v)
+         (if (and bchg (not use-v)) (put in-mp b st-in) in-mp)
+         (if (and bchg (not use-v)) (put out-mp b out-pair) out-mp)
          (or chg (if (fx= iter 0) miss0 bchg)) nil nil nil)))
     (t
-     (let* ((b (car rpo)) (ps (vec-ref preds b)) (is-root (or (fx= b 0) (eq ps 'handler) (null ps))))
+     (let* ((b (car rpo)) (ps (xa-air-opt-gvn-tget preds b)) (is-root (or (fx= b 0) (eq ps 'handler) (null ps))))
        (if is-root
          (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo rpo blocks preds blkidx info
-           init-bot fix-only in-m out-m chg nil init-bot nil)
+           init-bot fix-only use-v in-v out-v in-mp out-mp chg nil init-bot nil)
          (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo rpo blocks preds blkidx info
-           init-bot fix-only in-m out-m chg ps 'top nil))))))
-;; Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
-(def- xa-air-opt-l-sbpos-fixpoint ((iter i64) (max-iter i64) rpo (blocks vec) (preds vec)
-                                   blkidx (info vec) (init-bot vec))
+           init-bot fix-only use-v in-v out-v in-mp out-mp chg ps 'top nil))))))
+;; Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` (`!vec` for `nb <= 256`, `!map` for `nb > 256`) or nil.
+(def- xa-air-opt-l-sbpos-fixpoint ((iter i64) (max-iter i64) rpo (blocks vec) preds blkidx (info vec) (init-bot vec))
   (if (fx>= iter max-iter) nil
-    (let ((nb (vec-len blocks))
-          (fix-only (and (not (vec-ref info 6)) (fx= (map-len (vec-ref info 5)) 0) (fx= (map-len (vec-ref info 7)) 0))))
-      (xa-air-opt-l-sbpos-fix-u iter max-iter rpo rpo blocks preds blkidx info init-bot fix-only
-        (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil) nil nil nil nil))))
+    (let* ((nb (vec-len blocks)) (use-v (fx<= nb 256))
+           (fix-only (and (not (vec-ref info 6)) (fx= (map-len (vec-ref info 5)) 0) (fx= (map-len (vec-ref info 7)) 0))))
+      (xa-air-opt-l-sbpos-fix-u iter max-iter rpo rpo blocks preds blkidx info init-bot fix-only use-v
+        (if use-v (xa-air-mk-vec-fill nb nil) (vec)) (if use-v (xa-air-mk-vec-fill nb nil) (vec)) (map) (map) nil nil nil nil))))
 ;; True when `(signed-i64 v) > 0` is guaranteed by `pos-m`, `pos-v`, or `nz-v` + `fix-v`.
 (def- xa-air-opt-l-sbpos-pos-proven-p (v pos-m pos-v nz-v fix-v vb-m)
   (if (has pos-m v)
@@ -1038,12 +1036,12 @@
         (t
          (xa-air-opt-l-sbpos-rw-insts insts i1 n nil pos-m pos-v nz-v fix-v bg-v (map) info folded-b1 (if chg (cons ins acc) acc) chg))))))
 ;; Rewrites all reachable blocks in RPO order using the converged dataflow states and folds `br` on folded b1s.
-(def xa-air-opt-l-sbpos-rw-rpo (rpo (blocks vec) (in-m vec) (info vec) folded-b1 blks-m)
+(def xa-air-opt-l-sbpos-rw-rpo (rpo (blocks vec) in-m (info vec) folded-b1 blks-m)
   (if (null rpo)
     blks-m
     (let* ((b (car rpo))
            ((blk vec) (vec-ref blocks b))
-           ((st vec) (vec-ref in-m b))
+           ((st vec) (xa-air-opt-gvn-tget in-m b))
            ((insts vec) (vec-ref blk 4))
            (rr (if (and (not (vec-ref info 6)) (fx= (map-len (vec-ref info 5)) 0) (fx= (map-len (vec-ref info 7)) 0))
                  (xa-air-opt-l-sbpos-rw-fix-only insts 0 (vec-len insts) (vec-ref (vec-ref st 4) 0)
@@ -1148,11 +1146,11 @@
         (t nil)))))
 ;; Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
 ;; with computed exit state, else `nil`.
-(def xa-air-opt-l-sbpos-pred-sb-mix (ps dst-b blocks (out-m vec) blkidx info has-t has-nil)
+(def xa-air-opt-l-sbpos-pred-sb-mix (ps dst-b blocks out-m blkidx info has-t has-nil)
   (if (null ps)
     (if (and has-t has-nil) (cons has-t has-nil) nil)
     (let* ((p (car ps))
-           (op (vec-ref out-m p))
+           (op (xa-air-opt-gvn-tget out-m p))
            (term (xa-air-blk-term (vec-ref blocks p)))
            (top (if (null term) "" (str (xa-air-term-op term))))
            (targs (if (null term) nil (xa-air-term-args term))))
@@ -1188,12 +1186,12 @@
       (xa-air-opt-l-sbpos-mk-pre-params (cdr bparams) pfx (fx+ k 1)
         (cons qp pacc) (cons (list 'var qnm) aacc)))))
 ;; Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
-(def xa-air-opt-l-sbpos-redir-preds (ps dst-b pre-name blocks (out-m vec) blkidx info blks-m)
+(def xa-air-opt-l-sbpos-redir-preds (ps dst-b pre-name blocks out-m blkidx info blks-m)
   (if (null ps)
     blks-m
     (let* ((p (car ps))
            (blk (let ((m (get blks-m p))) (if (null m) (vec-ref blocks p) m)))
-           (op (vec-ref out-m p))
+           (op (xa-air-opt-gvn-tget out-m p))
            (term (xa-air-blk-term blk))
            (top (str (xa-air-term-op term)))
            (targs (xa-air-term-args term))
@@ -1230,10 +1228,10 @@
               (xa-air-blk-insts blk) nterm (xa-air-blk-attrs blk))))))))
 ;; Finds the first loop-header sandbox-check block with mixed `sb == nil` (entry) and `sb == t` (back-edge)
 ;; predecessors and peels a pre-check block on entry edges so back-edges skip `tc.load sandbox` (W12C).
-(def- xa-air-opt-l-sbpos-try-split-loop (rpo blocks (preds vec) (in-m vec) (out-m vec) blkidx info nb)
+(def- xa-air-opt-l-sbpos-try-split-loop (rpo blocks preds in-m out-m blkidx info nb)
   (if (null rpo)
     nil
-    (let* ((b (car rpo)) (st (vec-ref in-m b)) (ps (vec-ref preds b)))
+    (let* ((b (car rpo)) (st (xa-air-opt-gvn-tget in-m b)) (ps (xa-air-opt-gvn-tget preds b)))
       (if (or (fx= b 0) (null st) (vec-ref st 0) (eq ps 'handler) (not (pairp ps)) (not (pairp (cdr ps))))
         (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)
         (let* ((blk (vec-ref blocks b))

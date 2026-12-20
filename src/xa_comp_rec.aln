@@ -1187,30 +1187,52 @@
             (eq (xa-air-v-op-tag off) 'imm-i) (numberp (xa-air-v-op-arg1 off)) (>= (xa-air-v-op-arg1 off) 11))))
     (t nil)))
 
+;; True when memory GVN key `k` survives a `val`-base element store at offset >= 11 (immutable header/length/tc/imm loads).
+(def xa-air-opt-gvn-valel-mem-keep-p (k valtbl)
+  (cond
+    ((equal k "l.tc.load:sandbox") t)
+    ((string-eq-at k 0 "l.load.imm:") t)
+    ((string-eq-at k 0 "l.load:var:-5:i64:") t)
+    ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:3:i64:") (fx> (len k) 17))
+     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (sub k 17 (len k)) valtbl)))
+    (t nil)))
+
+;; True when GVN key `k` survives a plain store (`val-el-p` true for val-element stores at offset >= 11).
 (def- xa-air-opt-gvn-store-keep-key-p (k val-el-p valtbl)
   (cond
     ((not (xa-air-opt-gvn-key-mem-p k)) t)
     ((not val-el-p) nil)
-    ((equal k "l.tc.load:sandbox") t)
-    ((string-eq-at k 0 "l.load.imm:") t)
-    ((string-eq-at k 0 "l.load:var:-5:i64:") t)
-    ((and (string-eq-at k 0 "l.load:var:3:i64:") (fx> (len k) 17))
-     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (sub k 17 (len k)) valtbl)))
-    (t nil)))
-;; Filter GVN state across a plain store starting from `spm` (preserving LCA log sharing) via unordered `map-fold`.
-;; Invariant: every `(k, ent)` in `spm` passed `xa-air-opt-gvn-safe-p` (`(not (null ent))` and `(not (key-mem-p k))`),
-;; so `xa-air-opt-gvn-store-keep-key-p` is unconditionally `t` for every key in `spm` regardless of `val-el-p`.
+    (t (xa-air-opt-gvn-valel-mem-keep-p k valtbl))))
+
+;; Filter GVN state across a plain store in strictly O(1) for 7-slot states via pre-maintained projections:
+;; slot 5 (`valel-pm`) survives `val-el` stores and slot 6 (`nonmem-pm`) survives all plain stores (zero map folds).
 (def xa-air-opt-gvn-filter-store (av op args valtbl)
-  (let* ((m (vec-ref av 0)) (spm (xa-air-opt-gvn-av-safe av)) (sm (vec-ref spm 0)) (ml (map-len m)))
-    (if (or (fx= ml 0) (eq sm m))
-      av
-      (let* ((val-el-p (xa-air-opt-gvn-val-el-store-p op args valtbl))
-             (pm (map-fold (lambda (acc k ent)
-                             (if (and (not (null ent)) (not (has sm k)) (xa-air-opt-gvn-store-keep-key-p k val-el-p valtbl))
-                               (xa-air-opt-pmap-add acc k ent) acc))
-                   spm m)))
-        (if (fx= (vec-ref pm 2) ml) av
-          (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm (or (fx<= (vec-len av) 4) (vec-ref av 4))))))))
+  (let* ((m (vec-ref av 0))
+         (spm (xa-air-opt-gvn-av-safe av))
+         (sm (vec-ref spm 0))
+         (ml (map-len m))
+         (n (vec-len av))
+         (has-ve (fx> n 6))
+         (ve (if has-ve (vec-ref av 5) 'legacy)))
+    (cond
+      ((or (fx= ml 0) (eq sm m)) av)
+      ((and has-ve (not (eq ve 'legacy)))
+       (let* ((hp (vec-ref av 4))
+              (nm (vec-ref av 6))
+              (val-el-p (xa-air-opt-gvn-val-el-store-p op args valtbl)))
+         (cond
+           (val-el-p
+            (if (eq (vec-ref ve 0) m) av (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref ve 2) spm hp ve nm)))
+           ((eq (vec-ref nm 0) m) av)
+           (t (vec (vec-ref nm 0) (vec-ref nm 1) (vec-ref nm 2) spm hp nm nm)))))
+      (t
+       (let* ((val-el-p (xa-air-opt-gvn-val-el-store-p op args valtbl))
+              (pm (map-fold (lambda (acc k ent)
+                              (if (and (not (null ent)) (not (has sm k)) (xa-air-opt-gvn-store-keep-key-p k val-el-p valtbl))
+                                (xa-air-opt-pmap-add acc k ent) acc))
+                    spm m)))
+         (if (fx= (vec-ref pm 2) ml) av
+           (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm (or (fx<= n 4) (vec-ref av 4)))))))))
 
 ;; Accumulate SSA variable uses only for candidate names in `want-m` (zero puts for non-candidates).
 (def- xa-air-brs-ucnt-ops (ops want-m (uses-m !map)) -> !map
@@ -2286,11 +2308,12 @@
        (if (null r) (xa-air-ptw-apply-fns (cdr fns) twins conv ro-fns retp (cons fn acc) extra)
          (xa-air-ptw-apply-fns (cdr fns) twins conv ro-fns retp (cons (xa-air-ptw-wrap-orig r) acc)
            (cons (xa-air-ptw-build-twin r twins conv ro-fns retp) extra)))))))
-;; True when `fn` is a large (>= 120 blks) PTW fallback wrapper whose `ptw_go` block still tail-calls `<fn>__pwf`.
+;; True when `fn` is a large (`>= 32` blocks) PTW fallback wrapper whose `ptw_go` block still tail-calls `<fn>__pwf`
+;; (its duplicated fallback body executes only in sandbox mode or on guard failure, so redundant O2 loop/post passes are skipped).
 (def xa-air-ptw-cold-wrap-p (fn) -> bool
   (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ptw-wrap")
        (let ((blks (xa-air-fn-blocks fn)))
-         (and (vecp blks) (fx>= (vec-len blks) 120)
+         (and (vecp blks) (fx>= (vec-len blks) 32)
               (let ((gid (get (xa-air-fn-blkidx fn) "ptw_go")))
                 (and (numberp gid) (fx>= gid 0) (fx< gid (vec-len blks))
                      (let* ((tm (xa-air-blk-term (vec-ref blks gid))) (as (if (null tm) nil (xa-air-term-args tm))))
@@ -2432,6 +2455,7 @@
 ;; Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 ;; Post-PWF AIR-L per-function optimization pipeline with optional opt-notes (`on-p`).
 (def xa-air-opt-l-fn-post-ro-on (fn ro-fns on-p)
+  (if (xa-air-ptw-cold-wrap-p fn) (xa-on-ret (xa-air-wproof-l-check fn) nil on-p)
   (let* ((rp (xa-air-opt-pwf-fn-ro-on fn ro-fns on-p))
          (f0 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-on-v rp on-p))))))
          (f8 (xa-be-wasm-spec-str-fn
@@ -2459,7 +2483,7 @@
          (fa8 (xa-air-fn-attrs f8))
          (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
                 (xa-air-opt-dedup-traps-fn f8) f8)))
-    (xa-on-ret out (xa-on-e rp on-p) on-p)))
+    (xa-on-ret out (xa-on-e rp on-p) on-p))))
 
 ;; Post-PWF AIR-L per-function optimization pipeline (wrapper over `xa-air-opt-l-fn-post-ro-on`).
 (def xa-air-opt-l-fn-post-ro (fn ro-fns) (xa-air-opt-l-fn-post-ro-on fn ro-fns nil))

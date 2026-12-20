@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2
+;; Wave 2 regression: discarded non-let lambda with static type error must be drained and rejected.
+
+;; Discard an ill-typed lambda inside `progn`; must be drained and rejected.
+(defmacro w2-dead-lam ()
+  (progn
+    (lambda (a) (fx+ "s" a))
+    7))
+
+;; Invoke `w2-dead-lam`.
+(def main () (w2-dead-lam))
