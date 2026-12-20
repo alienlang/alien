@@ -10671,16 +10671,125 @@ static inline bool rt_q4_scales_safe(const float *s, int64_t ng) {
     return true;
 }
 
+/* Error-free TwoSum (Knuth Theorem B): computes s = fl(a + b) and exact rounding error err so
+ * s + err == a + b over the reals with no multiplications (immune to FMA contraction). */
+static inline void rt_f64_two_sum(double a, double b, double *s, double *err) {
+    double x = a + b;
+    double bv = x - a;
+    double av = x - bv;
+    double br = b - bv;
+    double ar = a - av;
+    *s = x;
+    *err = ar + br;
+}
+
+/* Shewchuk Grow-Expansion (Theorem 12): adds exact double b into non-overlapping expansion e[0..m-1]. */
+static inline int rt_f64_exp_grow(double *e, int m, double b) {
+    double q = b;
+    int out = 0;
+    for (int i = 0; i < m; ++i) {
+        double s, err;
+        rt_f64_two_sum(q, e[i], &s, &err);
+        q = s;
+        if (err != 0.0) e[out++] = err;
+    }
+    if (q != 0.0) e[out++] = q;
+    return out;
+}
+
+/* Shewchuk Compress (Theorem 23): condenses non-overlapping expansion e[0..m-1] preserving exact sum. */
+static inline int rt_f64_exp_compress(double *e, int m) {
+    if (m <= 1) return m;
+    int bot = m - 1;
+    double q = e[bot];
+    for (int i = m - 2; i >= 0; --i) {
+        double s, err;
+        rt_f64_two_sum(q, e[i], &s, &err);
+        if (err != 0.0) {
+            e[bot--] = s;
+            q = err;
+        } else {
+            q = s;
+        }
+    }
+    e[bot] = q;
+    int top = 0;
+    q = e[bot];
+    for (int i = bot + 1; i < m; ++i) {
+        double s, err;
+        rt_f64_two_sum(e[i], q, &s, &err);
+        if (err != 0.0) e[top++] = err;
+        q = s;
+    }
+    if (q != 0.0) e[top++] = q;
+    return top;
+}
+
+/* Pure-integer check: true iff every f32 in x[0..n-1] is finite (no NaN or Inf, zero FP exceptions). */
+static inline bool rt_f32_all_finite(const float *x, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t u;
+        memcpy(&u, x + i, sizeof(u));
+        if (__builtin_expect((u & 0x7F800000u) == 0x7F800000u, 0)) return false;
+    }
+    return true;
+}
+
+/* Cold cancellation-exact unpacked Q4 dot product using Shewchuk adaptive FP64 expansion.
+ * For finite float a[j], float s[g], and q in [-8..7], each product ((double)a[j] * q) * (double)s[g]
+ * has <= 51 significand bits and exponent in [-298, +259] (exact normal double), so TwoSum accumulation
+ * computes the exact mathematical real sum in O(K) time / O(1) stack with zero catastrophic cancellation
+ * at any exponent span (2-term, 4-term, or N-term). Non-finite inputs preserve IEEE FP64 propagation. */
+static __attribute__((noinline, cold)) float rt_q4_dot_exact_f32(
+    const float *a, const uint8_t *w, const float *s, int64_t ng, int64_t gsz) {
+    const int64_t half_g = gsz / 2;
+    const int64_t k = ng * gsz;
+    if (__builtin_expect(!rt_f32_all_finite(s, ng) || !rt_f32_all_finite(a, k), 0)) {
+        double acc = 0.0;
+        for (int64_t g = 0; g < ng; ++g)
+            acc += rt_f64_mul_nc(rt_dot_q4_group_f64(a + g * gsz, w + g * half_g, gsz), (double)s[g]);
+        return (float)acc;
+    }
+    double exp[64];
+    int elen = 0;
+    for (int64_t g = 0; g < ng; ++g) {
+        float sf = s[g];
+        if (sf == 0.0f) continue;
+        double sd = (double)sf;
+        const float *ag = a + g * gsz;
+        const uint8_t *wg = w + g * half_g;
+        for (int64_t i = 0; i < half_g; ++i) {
+            uint8_t byte = wg[i];
+            int q0 = (int)(byte & 0x0Fu) - 8;
+            int q1 = (int)(byte >> 4) - 8;
+            float a0 = ag[2 * i], a1 = ag[2 * i + 1];
+            if (q0 != 0 && a0 != 0.0f) {
+                double t0 = rt_f64_mul_nc((double)a0 * (double)q0, sd);
+                elen = rt_f64_exp_grow(exp, elen, t0);
+                if (__builtin_expect(elen >= 48, 0)) elen = rt_f64_exp_compress(exp, elen);
+                if (__builtin_expect(elen >= 63, 0)) elen = rt_f64_exp_compress(exp, elen);
+            }
+            if (q1 != 0 && a1 != 0.0f) {
+                double t1 = rt_f64_mul_nc((double)a1 * (double)q1, sd);
+                elen = rt_f64_exp_grow(exp, elen, t1);
+                if (__builtin_expect(elen >= 48, 0)) elen = rt_f64_exp_compress(exp, elen);
+                if (__builtin_expect(elen >= 63, 0)) elen = rt_f64_exp_compress(exp, elen);
+            }
+        }
+    }
+    elen = rt_f64_exp_compress(exp, elen);
+    elen = rt_f64_exp_compress(exp, elen);
+    if (elen == 0) return 0.0f;
+    double sum = 0.0;
+    for (int i = 0; i < elen; ++i) sum += exp[i];
+    return (float)sum;
+}
+
 /* Retry an exceptional result from scratch, including cross-group cancellation. */
 static inline float rt_q4_finish_f32(float y, const float *a, const uint8_t *w, const float *s,
                                      int64_t ng, int64_t gsz) {
     if (isfinite(y)) return y;
-    double acc = 0.0;
-    int64_t half_g = gsz / 2;
-    for (int64_t g = 0; g < ng; ++g) {
-        acc += rt_f64_mul_nc(rt_dot_q4_group_f64(a + g * gsz, w + g * half_g, gsz), (double)s[g]);
-    }
-    return (float)acc;
+    return rt_q4_dot_exact_f32(a, w, s, ng, gsz);
 }
 
 /* Overflow-safe chunked u8 * i8 - 128 * w_sum integer dot product (bit-identical across tiers). */
@@ -10853,6 +10962,9 @@ typedef struct {
     int64_t k;
     int64_t a_k_stride;
     int64_t group_size;
+    bool q4_a_prechecked;
+    bool q4_all_a_safe;
+    const uint8_t *q4_a_row_safe;
     _Atomic bool non_finite;
 } RtQgemmTask;
 
@@ -12118,12 +12230,12 @@ static inline __m512 rt_wpq4_mul_nc(__m512 a, __m512 b) {
     return p;
 }
 
-/* Folds one finished group dot v into acc with its broadcast group scale vs (non-contracting). */
+/* Folds one finished group dot v into acc with its broadcast group scale vs. */
 static inline __m512 rt_q4_fold_v_avx512(__m512 acc, __m512 v, __m512 vs) {
-    return _mm512_add_ps(acc, rt_wpq4_mul_nc(v, vs));
+    return _mm512_fmadd_ps(v, vs, acc);
 }
 
-/* Folds one finished group dot v into acc with its group scale s (non-contracting). */
+/* Folds one finished group dot v into acc with its group scale s. */
 static inline __m512 rt_q4_fold_avx512(__m512 acc, __m512 v, float s) {
     return rt_q4_fold_v_avx512(acc, v, _mm512_set1_ps(s));
 }
@@ -12938,15 +13050,22 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
         int64_t ng = k / gsz;
         int64_t half_k = k / 2;
         int64_t half_g = gsz / 2;
-        bool all_a_safe = (k <= 2097152);
-        for (int64_t mi = 0; mi < m && all_a_safe; ++mi)
-            if (__builtin_expect(!rt_q4_a_row_safe(t->a + mi * k, k), 0)) all_a_safe = false;
+        bool all_a_safe;
+        if (t->q4_a_prechecked) {
+            all_a_safe = t->q4_all_a_safe;
+        } else {
+            all_a_safe = (k <= 2097152);
+            for (int64_t mi = 0; mi < m && all_a_safe; ++mi)
+                if (__builtin_expect(!rt_q4_a_row_safe(t->a + mi * k, k), 0)) all_a_safe = false;
+        }
         bool all_s_safe = all_a_safe && rt_q4_scales_safe(t->sw + n0 * ng, (n1 - n0) * ng);
         if (__builtin_expect(!all_s_safe, 0)) {
             for (int64_t mi = 0; mi < m; ++mi) {
                 const float *arow = t->a + mi * k;
                 float *crow = t->out + mi * n;
-                bool a_ok = rt_q4_a_row_safe(arow, k);
+                bool a_ok = (t->q4_a_prechecked && t->q4_a_row_safe)
+                    ? (t->q4_a_row_safe[mi] != 0)
+                    : rt_q4_a_row_safe(arow, k);
                 for (int64_t ni = n0; ni < n1; ++ni) {
                     const uint8_t *wrow = t->qw + ni * half_k;
                     const float *srow = t->sw + ni * ng;
@@ -13344,6 +13463,9 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
     task.k = k;
     task.a_k_stride = k_stride;
     task.group_size = gsz;
+    task.q4_a_prechecked = false;
+    task.q4_all_a_safe = false;
+    task.q4_a_row_safe = NULL;
     atomic_init(&task.non_finite, false);
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
@@ -13360,8 +13482,24 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
         return true;
     }
 #endif
+    uint8_t a_safe_stack[64];
+    uint8_t *a_safe_heap = NULL;
+    if (mode != RT_QUANT_Q8_0 && mode != RT_QUANT_Q8_VNNI) {
+        uint8_t *row_buf = (m <= 64) ? a_safe_stack : (a_safe_heap = (uint8_t *)malloc((size_t)m));
+        bool all_ok = (k <= 2097152);
+        for (int64_t mi = 0; mi < m; ++mi) {
+            bool ok = all_ok ? rt_q4_a_row_safe(task.a + mi * k, k)
+                             : (k <= 2097152 && rt_q4_a_row_safe(task.a + mi * k, k));
+            if (row_buf) row_buf[mi] = ok ? 1u : 0u;
+            if (!ok) all_ok = false;
+        }
+        task.q4_a_prechecked = true;
+        task.q4_all_a_safe = all_ok;
+        task.q4_a_row_safe = row_buf;
+    }
     int max_t = rt_qop_threads((double)mn * (double)k, (n + 7) / 8);
     rt_pool_run(&st->pool, max_t, rt_qgemm_worker, &task);
+    free(a_safe_heap);
     return true;
 }
 

@@ -447,9 +447,9 @@ static inline void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da
 }
 
 /* MR activation rows x one panel pair over all blocks (prefill microkernel). Separate Q8 and Q4
- * functions keep Q8 at MR <= 6 (zero ZMM spills) and Q4 at MR <= 4 (zero ZMM spills) with bounded
- * L1 software prefetching along the packed weight stream. */
-#define RT_QD_DEF_TILE_Q8(MR)                                                                                 \
+ * functions keep Q8 at MR <= 6 (zero ZMM spills on both GCC and Clang) and Q4 at MR <= 4 (zero
+ * ZMM spills) with bounded L1 software prefetching along the packed weight stream. */
+#define RT_QD_DEF_TILE_Q8(MR, GU)                                                                             \
     static void rt_qd_tile_q8_vnni_##MR(const int8_t *qa, int64_t k, const float *da,                         \
                                         const int32_t *corr, const uint8_t *w0, const uint16_t *s0,           \
                                         int64_t nb, float *out) {                                             \
@@ -475,7 +475,7 @@ static inline void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da
                 x0[i] = _mm512_set1_epi32(corr[i * nb + b]);                                                  \
                 x1[i] = x0[i];                                                                                \
             }                                                                                                 \
-            _Pragma("GCC unroll 8") for (int g = 0; g < 8; ++g) {                                             \
+            GU for (int g = 0; g < 8; ++g) {                                                                  \
                 __m512i v0 = _mm512_loadu_si512((const void *)(wb0 + 64 * g));                                \
                 __m512i v1 = _mm512_loadu_si512((const void *)(wb1 + 64 * g));                                \
                 _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                        \
@@ -497,12 +497,17 @@ static inline void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da
             _mm512_storeu_ps(out + i * 32 + 16, acc1[i]);                                                     \
         }                                                                                                     \
     }
-RT_QD_DEF_TILE_Q8(1)
-RT_QD_DEF_TILE_Q8(2)
-RT_QD_DEF_TILE_Q8(3)
-RT_QD_DEF_TILE_Q8(4)
-RT_QD_DEF_TILE_Q8(5)
-RT_QD_DEF_TILE_Q8(6)
+RT_QD_DEF_TILE_Q8(1, _Pragma("GCC unroll 8"))
+RT_QD_DEF_TILE_Q8(2, _Pragma("GCC unroll 8"))
+RT_QD_DEF_TILE_Q8(3, _Pragma("GCC unroll 8"))
+RT_QD_DEF_TILE_Q8(4, _Pragma("GCC unroll 8"))
+#if defined(__clang__)
+RT_QD_DEF_TILE_Q8(5, _Pragma("GCC unroll 4"))
+RT_QD_DEF_TILE_Q8(6, _Pragma("GCC unroll 4"))
+#else
+RT_QD_DEF_TILE_Q8(5, _Pragma("GCC unroll 8"))
+RT_QD_DEF_TILE_Q8(6, _Pragma("GCC unroll 8"))
+#endif
 #undef RT_QD_DEF_TILE_Q8
 
 #define RT_QD_DEF_TILE_Q4(MR)                                                                                 \

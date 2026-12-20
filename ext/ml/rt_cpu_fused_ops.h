@@ -3907,18 +3907,15 @@ typedef struct {
 } RtLsDraftCtx;
 
 #if defined(__AVX512F__)
-/* Cold exact wide-FP64 recompute for one unpacked q4_g32 column with out-of-window scales or activations. */
+/* Cold cancellation-exact Shewchuk FP64-expansion recompute for one unpacked q4_g32 column. */
 static __attribute__((noinline, cold)) float rt_ls_q4g32_dot_f64(
     const float *a, const uint8_t *w, const float *s, int64_t ng) {
-    double acc = 0.0;
-    for (int64_t g = 0; g < ng; ++g)
-        acc += rt_f64_mul_nc(rt_dot_q4_group_f64(a + g * 32, w + g * 16, 32), (double)s[g]);
-    return (float)acc;
+    return rt_q4_dot_exact_f32(a, w, s, ng, 32);
 }
 
 /* Computes dst[0..nc-1] = silu(g[j]) * u[j] for q4_g32. Fast path checks |g|,|u| <= 2^60 in one
  * integer compare per 16 neurons (guaranteeing |silu(g)*u| <= 2^120 < FLT_MAX); any > 2^60 neuron
- * is recomputed in exact FP64 before SwiGLU so multi-term cancellation residuals cannot trap. */
+ * is recomputed via exact Shewchuk expansion before SwiGLU so arbitrary cancellation residuals cannot trap. */
 static inline void rt_ls_swiglu_q4_row(const float *a_f32, const uint8_t *qw_g, const float *sc_g,
                                        const uint8_t *qw_u, const float *sc_u,
                                        const float *gbuf, const float *ubuf, float *dst,
@@ -4094,8 +4091,8 @@ static inline __m128 rt_ls_scale4_load_safe(const float *sp, __mmask8 *b_any) {
  * Processes 4 groups (128 weights = 64 bytes) per single 512-bit load and 2x vpdpbusd,
  * hoisting activations/biases into registers across all output rows for k == 128.
  * Packs all 4 columns' weight scales into one 512-bit vector per iteration for a single
- * branchless integer range check + masked multiply (_mm512_maskz_mul_ps, zero pre-scan pass)
- * and non-contracting group products so opposite-sign groups cancel to exact +0.0f. */
+ * branchless integer range check + integer-domain zeroing (_mm512_maskz_mov_epi32) before
+ * _mm512_mul_ps (zero pre-scan pass, prevents compiler speculation of unmasked FP multiply). */
 static inline void rt_ls_q4g32_vnni(const float *a_f32, const int8_t *qa_e, const int8_t *qa_o,
                                     const float *da, const int32_t *gsum8, const uint8_t *qw,
                                     const float *sw, float *out, int64_t k, int64_t c0, int64_t c1) {
@@ -4205,22 +4202,22 @@ static inline void rt_ls_q4g32_vnni(const float *a_f32, const int8_t *qa_e, cons
             __m512i b0 = _mm512_loadu_si512((const void *)(w0 + g * 16));
             __m512i d0 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, _mm512_and_si512(b0, m0f), ae),
                                              _mm512_and_si512(_mm512_srli_epi16(b0, 4), m0f), ao);
-            acc0 = _mm512_add_ps(acc0, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d0), _mm512_permutexvar_ps(p4_0, sd4)));
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_permutexvar_ps(p4_0, sd4), acc0);
 
             __m512i b1 = _mm512_loadu_si512((const void *)(w1 + g * 16));
             __m512i d1 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, _mm512_and_si512(b1, m0f), ae),
                                              _mm512_and_si512(_mm512_srli_epi16(b1, 4), m0f), ao);
-            acc1 = _mm512_add_ps(acc1, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d1), _mm512_permutexvar_ps(p4_1, sd4)));
+            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_permutexvar_ps(p4_1, sd4), acc1);
 
             __m512i b2 = _mm512_loadu_si512((const void *)(w2 + g * 16));
             __m512i d2 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, _mm512_and_si512(b2, m0f), ae),
                                              _mm512_and_si512(_mm512_srli_epi16(b2, 4), m0f), ao);
-            acc2 = _mm512_add_ps(acc2, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d2), _mm512_permutexvar_ps(p4_2, sd4)));
+            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d2), _mm512_permutexvar_ps(p4_2, sd4), acc2);
 
             __m512i b3 = _mm512_loadu_si512((const void *)(w3 + g * 16));
             __m512i d3 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, _mm512_and_si512(b3, m0f), ae),
                                              _mm512_and_si512(_mm512_srli_epi16(b3, 4), m0f), ao);
-            acc3 = _mm512_add_ps(acc3, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d3), _mm512_permutexvar_ps(p4_3, sd4)));
+            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d3), _mm512_permutexvar_ps(p4_3, sd4), acc3);
         }
         rt_avx512_hsum4_store_ps(acc0, acc1, acc2, acc3, out + n);
         if (__builtin_expect(bad_any != 0, 0)) {
@@ -4245,7 +4242,7 @@ static inline void rt_ls_q4g32_vnni(const float *a_f32, const int8_t *qa_e, cons
             __m512i d0 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, _mm512_and_si512(b0, m0f), ae),
                                              _mm512_and_si512(_mm512_srli_epi16(b0, 4), m0f), ao);
             __m512 sc0 = _mm512_permutexvar_ps(p4_0, _mm512_castps128_ps512(_mm_mul_ps(vs0, _mm_loadu_ps(da + g))));
-            acc0 = _mm512_add_ps(acc0, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d0), sc0));
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), sc0, acc0);
         }
         float v = rt_avx512_hsum_ps(acc0);
         out[n] = __builtin_expect(b0_any != 0 || !isfinite(v), 0) ? rt_ls_q4g32_dot_f64(a_f32, w0, s0, ng) : v;
@@ -4298,7 +4295,7 @@ static inline void rt_ls_q4g32_vnni_m_preq_range(const float *a_f32, const int8_
                     __m512i ao = _mm512_loadu_si512((const void *)(qo + r * hk + g * 16));
                     __m512i d = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, lo, ae), hi, ao);
                     __m512 sc = _mm512_permutexvar_ps(p4, _mm512_castps128_ps512(_mm_mul_ps(vs, _mm_loadu_ps(da + r * ng + g))));
-                    acc[r] = _mm512_add_ps(acc[r], rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d), sc));
+                    acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), sc, acc[r]);
                 }
             } else {
                 for (int64_t r = 0; r < M; ++r) {
@@ -4310,7 +4307,7 @@ static inline void rt_ls_q4g32_vnni_m_preq_range(const float *a_f32, const int8_
                     __m512i ao = _mm512_loadu_si512((const void *)(qo + r * hk + g * 16));
                     __m512i d = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(vb, lo, ae), hi, ao);
                     __m512 sc = _mm512_permutexvar_ps(p4, _mm512_castps128_ps512(_mm_mul_ps(vs, _mm_loadu_ps(da + r * ng + g))));
-                    acc[r] = _mm512_add_ps(acc[r], rt_wpq4_mul_nc(_mm512_cvtepi32_ps(d), sc));
+                    acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), sc, acc[r]);
                 }
             }
         }

@@ -917,6 +917,9 @@
                            (g0g4-cancel-scales-loop v 0 32 20 140737505132544.0 -140737505132544.0 0.0)))
                (gsc-3term (let (((v !f32-vec) (f32-vec-make 640 0.0)))
                             (g0g4-cancel-scales-loop v 0 32 20 105553141432320.0 -70368760954880.0 -35184380477440.0)))
+               (gsc-4term (let (((v !f32-vec) (f32-vec-make 640 0.0)))
+                            (cancel4-scales-loop v 0 32 20 140737488355328.0 -0.0009765625
+                                                 -140737488355328.0 0.0009765625)))
                (usc-p47 (f32-vec-make 640 140737488355328.0))
                (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
                                             255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
@@ -929,13 +932,16 @@
                (ksg (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-g0g4
                                              255 usc-p47 255 (f32-vec-make 640 1.0) nil))
                (ksg3 (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-3term
+                                              255 usc-p47 255 (f32-vec-make 640 1.0) nil))
+               (ksg4 (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-4term
                                               255 usc-p47 255 (f32-vec-make 640 1.0) nil)))
           (assert-true (cat tag " unpacked K=640 extreme A == ref") (f64= (f32-max-diff kref ka 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme SW == ref") (f64= (f32-max-diff kref ks 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme cancel 0xff == ref") (f64= (f32-max-diff kref kc 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme 1e38/1e-38 == ref") (f64= (f32-max-diff kref kt 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 SwiGLU g0+g4 cancel == ref") (f64= (f32-max-diff kref ksg 0 0.0) 0.0))
-          (assert-true (cat tag " unpacked K=640 SwiGLU 3-term cancel == ref") (f64= (f32-max-diff kref ksg3 0 0.0) 0.0)))))
+          (assert-true (cat tag " unpacked K=640 SwiGLU 3-term cancel == ref") (f64= (f32-max-diff kref ksg3 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 SwiGLU 4-term 57b cancel == ref") (f64= (f32-max-diff kref ksg4 0 0.0) 0.0)))))
     ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
     (let* ((a4 (f32-vec-make 256 1.0e37))
            (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
@@ -1536,6 +1542,17 @@
            ((v2 !f32-vec) (put v1 (fx+ base 4) s4))
            ((v3 !f32-vec) (put v2 (fx+ base 8) s8)))
       (g0g4-cancel-scales-loop v3 (fx+ r 1) nrows ng s0 s4 s8))))
+
+;; Sets per-row groups 0..3 to (s0, s1, s2, s3) across nrows rows of stride ng (57-bit 4-term cancel test).
+(def- cancel4-scales-loop ((v !f32-vec) (r i64) (nrows i64) (ng i64)
+                           (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f32-vec
+  (if (fx>= r nrows) v
+    (let* ((base (fx* r ng))
+           ((v1 !f32-vec) (put v base s0))
+           ((v2 !f32-vec) (put v1 (fx+ base 1) s1))
+           ((v3 !f32-vec) (put v2 (fx+ base 2) s2))
+           ((v4 !f32-vec) (put v3 (fx+ base 3) s3)))
+      (cancel4-scales-loop v4 (fx+ r 1) nrows ng s0 s1 s2 s3))))
 
 ;; Runs one 2-layer CPU_LLAMA_SPEC_RUN step (decode when prompt=nil, prefill otherwise) with custom L0 MLP scales,
 ;; returning Layer-1 K floats for packed (use-wp=t -> rt_ls_wpq4_panel_compact) or unpacked.
