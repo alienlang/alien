@@ -7,103 +7,17 @@
 #endif
 #include "adm_core.c"
 
-#include <dirent.h>
-#include <sys/stat.h>
+#include "adm_test_helpers.h"
 
-static int g_checks = 0, g_fails = 0;
-#define CHECK(cond, msg) do { \
-    g_checks++; \
-    if (!(cond)) { \
-        fprintf(stderr, "  [CHECK-FAIL] line %d: %s\n", __LINE__, (msg)); \
-        g_fails++; \
-    } \
-} while (0)
-
-typedef struct WbBuf {
-    uint8_t *data;
-    size_t len;
-    size_t cap;
-} WbBuf;
-
-static void buf_init(WbBuf *b, size_t cap) {
-    b->data = (uint8_t *)malloc(cap);
-    b->len = 0u;
-    b->cap = cap;
-}
-static void buf_free(WbBuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = b->cap = 0u;
-}
-static void buf_put(WbBuf *b, const void *p, size_t n) {
-    if (b->len + n > b->cap) {
-        b->cap = b->cap * 2u + n + 256u;
-        b->data = (uint8_t *)realloc(b->data, b->cap);
-    }
-    memcpy(b->data + b->len, p, n);
-    b->len += n;
-}
-static void buf_u8(WbBuf *b, uint8_t v) { buf_put(b, &v, 1u); }
-static void buf_u32(WbBuf *b, uint32_t v) {
-    uint8_t t[4];
-    adm_put_le32(t, v);
-    buf_put(b, t, 4u);
-}
-static void buf_i64(WbBuf *b, int64_t v) {
-    uint8_t t[8];
-    adm_put_le64(t, (uint64_t)v);
-    buf_put(b, t, 8u);
-}
-static void mv_bool(WbBuf *b, bool v) { buf_u8(b, v ? 2u : 1u); }
-static void mv_int(WbBuf *b, int64_t v) {
-    buf_u8(b, 3u);
-    buf_i64(b, v);
-}
-static void mv_str(WbBuf *b, const char *s) {
-    uint32_t n = (uint32_t)strlen(s);
-    buf_u8(b, 5u);
-    buf_u32(b, n);
-    buf_put(b, s, n);
-}
-static void mv_bytes(WbBuf *b, const uint8_t *p, size_t n) {
-    buf_u8(b, 6u);
-    buf_u32(b, (uint32_t)n);
-    if (n) buf_put(b, p, n);
-}
-static void mv_list(WbBuf *b, uint32_t cnt) {
-    buf_u8(b, 7u);
-    buf_u32(b, cnt);
-}
-static void finish_admq(WbBuf *msg, uint32_t op, const WbBuf *body) {
-    msg->len = 0u;
-    buf_put(msg, "ADMQ", 4u);
-    buf_u32(msg, 1u);
-    buf_u32(msg, (uint32_t)(16u + body->len + 4u));
-    buf_u32(msg, op);
-    buf_put(msg, body->data, body->len);
-    buf_u32(msg, adm_crc32c(msg->data, msg->len));
-}
-
-static void rm_rf_tree(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (S_ISDIR(st.st_mode)) {
-        DIR *d = opendir(path);
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d)) != NULL) {
-                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                char child[1024];
-                int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
-                if (n > 0 && (size_t)n < sizeof(child)) rm_rf_tree(child);
-            }
-            closedir(d);
-        }
-        (void)rmdir(path);
-    } else {
-        (void)unlink(path);
-    }
-}
+typedef AdmTestBuf WbBuf;
+#define buf_init adm_buf_init
+#define buf_free adm_buf_free
+#define mv_int adm_mv_int
+#define mv_str adm_mv_str
+#define mv_bytes adm_mv_bytes
+#define mv_list adm_mv_list
+#define finish_admq adm_finish_admq
+#define rm_rf_tree adm_test_rm_rf
 
 static int64_t (*real_ckpt_attach)(int64_t, const void *, int64_t, int64_t, void *, int64_t);
 static int64_t (*real_load_ext)(int64_t, const void *, int64_t, int64_t, void *, int64_t);
@@ -143,77 +57,35 @@ static size_t g_rlen = 0u;
 
 static void create_db(AdmShell *sh, const char *name) {
     WbBuf body, msg;
-    buf_init(&body, 512u);
-    buf_init(&msg, 1024u);
+    buf_init(&body, 512u); buf_init(&msg, 1024u);
     uint8_t salt1[8] = {11, 22, 33, 44, 55, 66, 77, 88};
-    mv_list(&body, 9u);
-    mv_list(&body, 1u);
-    mv_list(&body, 7u);
-    mv_int(&body, 1);
-    mv_str(&body, "r2_items");
-    mv_int(&body, 1);
-    mv_str(&body, "id");
-    mv_int(&body, 0);
-    mv_int(&body, 0);
-    mv_list(&body, 2u);
-    mv_list(&body, 9u);
-    mv_int(&body, 1);
-    mv_str(&body, "id");
-    mv_int(&body, 0);
-    mv_bool(&body, false);
-    mv_bool(&body, false);
-    mv_int(&body, 0);
-    mv_bool(&body, false);
-    mv_int(&body, 0);
-    mv_int(&body, 0);
-    mv_list(&body, 9u);
-    mv_int(&body, 2);
-    mv_str(&body, "body");
-    mv_int(&body, 3);
-    mv_bool(&body, false);
-    mv_bool(&body, true);
-    mv_int(&body, 512);
-    mv_bool(&body, false);
-    mv_int(&body, 0);
-    mv_int(&body, 0);
-    mv_int(&body, 1);
-    mv_int(&body, ADM_DUR_MODE_NONE);
-    mv_int(&body, ADM_DUR_CLASS_NONE);
-    mv_int(&body, INT64_C(8) * 1024 * 1024);
-    mv_int(&body, 0);
-    mv_int(&body, 1);
-    mv_bytes(&body, salt1, sizeof(salt1));
-    mv_int(&body, 1);
+    mv_list(&body, 9u); mv_list(&body, 1u); mv_list(&body, 7u);
+    mv_int(&body, 1); mv_str(&body, "r2_items"); mv_int(&body, 1); mv_str(&body, "id");
+    mv_int(&body, 0); mv_int(&body, 0); mv_list(&body, 2u);
+    adm_mv_col_def(&body, 1, "id", 0, false, false, 0);
+    adm_mv_col_def(&body, 2, "body", 3, false, true, 512);
+    mv_int(&body, 1); mv_int(&body, ADM_DUR_MODE_NONE); mv_int(&body, ADM_DUR_CLASS_NONE);
+    mv_int(&body, INT64_C(8) * 1024 * 1024); mv_int(&body, 0); mv_int(&body, 1);
+    mv_bytes(&body, salt1, sizeof(salt1)); mv_int(&body, 1);
     finish_admq(&msg, 1u, &body);
-    int32_t rc = adm_db_create(sh, name, ADM_DUR_MODE_NONE, UINT64_C(8) * 1024u * 1024u,
-                               msg.data, msg.len, g_resp, 262144u, &g_rlen);
-    CHECK(rc == ADM_OK, "create db");
-    buf_free(&body);
-    buf_free(&msg);
+    CHECK(adm_db_create(sh, name, ADM_DUR_MODE_NONE, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, g_resp, 262144u, &g_rlen) == ADM_OK, "create db");
+    buf_free(&body); buf_free(&msg);
 }
 
 static void write_rows(AdmDbHandle *db, int64_t lo, int64_t hi) {
     WbBuf body, msg;
-    buf_init(&body, 512u);
-    buf_init(&msg, 1024u);
+    buf_init(&body, 256u); buf_init(&msg, 512u);
     for (int64_t pk = lo; pk <= hi; pk++) {
-        body.len = 0u;
-        mv_list(&body, 2u);
-        mv_list(&body, 1u);
-        mv_list(&body, 3u);
-        mv_int(&body, 1);
-        mv_int(&body, 1);
-        mv_list(&body, 2u);
-        mv_int(&body, pk);
-        mv_list(&body, 2u);
-        mv_int(&body, pk);
-        mv_str(&body, "mapped-row-payload-data-for-r2-whitebox");
+        body.len = 0u; mv_list(&body, 2u); mv_list(&body, 1u);
+        mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+        mv_list(&body, 2u); mv_int(&body, pk);
+        mv_list(&body, 2u); mv_int(&body, pk); mv_str(&body, "mapped-row-payload-data-for-r2-whitebox");
         mv_int(&body, INT64_C(100) * 1024 * 1024);
         finish_admq(&msg, 16u, &body);
         CHECK(adm_db_write_raw(db, msg.data, msg.len, 0, g_resp, 262144u, &g_rlen) == ADM_OK, "write row");
     }
-    buf_free(&body);
-    buf_free(&msg);
+    buf_free(&body); buf_free(&msg);
 }
 
 static bool pk_ok(AdmDbHandle *db, int64_t pk) {
@@ -228,6 +100,40 @@ static AdmDbHandle *open_db(AdmShell *sh, const char *name, int32_t *rc_out) {
     int32_t rc = adm_db_open(sh, name, 1, &db, &w, &d);
     if (rc_out) *rc_out = rc;
     return (rc == ADM_OK) ? db : NULL;
+}
+
+static void run_p4_full_table_guard(AdmShell *sh) {
+    int32_t orc = 0;
+    AdmDbHandle *db = open_db(sh, "r2_wb_db", &orc);
+    CHECK(db != NULL && orc == ADM_OK, "reopen for P4");
+    if (db == NULL) return;
+    write_rows(db, 900, 905);
+    uint32_t save_n = db->mapped_seg_count;
+    static char save_names[ADM_MAX_SEG_META][64];
+    static int64_t save_toks[ADM_MAX_SEG_META];
+    for (uint32_t i = 0; i < save_n; i++) {
+        memcpy(save_names[i], db->mapped_segs[i].name, 64u);
+        save_toks[i] = db->mapped_segs[i].slot_tok;
+    }
+    CHECK(db_ensure_mapped_cap(db, ADM_MAX_SEG_META), "P4 reserve full mapped_segs table");
+    for (uint32_t i = save_n; i < ADM_MAX_SEG_META; i++) {
+        snprintf(db->mapped_segs[i].name, sizeof(db->mapped_segs[i].name), "zz-wb-fake-%u.adms", i);
+        db->mapped_segs[i].slot_tok = INT64_C(0x7fff000000) + (int64_t)i;
+    }
+    db->mapped_seg_count = ADM_MAX_SEG_META;
+    g_fake_status = 0u; g_ckpt_calls = 0;
+    CHECK(adm_db_maintain_checkpoint(db, g_resp, 262144u, &g_rlen) == ADM_ERR_CAPACITY_EXCEEDED, "P4 full table returns CAPACITY_EXCEEDED");
+    CHECK(g_ckpt_calls == 0 && db->mapped_seg_count == ADM_MAX_SEG_META, "P4 fails closed with zero engine attach calls");
+    CHECK(pk_ok(db, 7) && pk_ok(db, 900), "P4 live lookups intact");
+    db->mapped_seg_count = save_n;
+    for (uint32_t i = 0; i < save_n; i++) {
+        memcpy(db->mapped_segs[i].name, save_names[i], 64u);
+        db->mapped_segs[i].slot_tok = save_toks[i];
+    }
+    g_ckpt_calls = 0;
+    CHECK(adm_db_maintain_checkpoint(db, g_resp, 262144u, &g_rlen) == ADM_OK && g_ckpt_calls == 1 &&
+              adm_db_mapped_segment_count(db) == 1u, "P4 restored table checkpoints cleanly");
+    CHECK(adm_db_close(db) == ADM_OK, "close after P4");
 }
 
 int main(void) {
@@ -338,42 +244,7 @@ int main(void) {
         }
     }
 
-    /* P4: checkpoint with full mapped-segment table fails closed before calling engine attach. */
-    db = open_db(sh, "r2_wb_db", &orc);
-    CHECK(db != NULL && orc == ADM_OK, "reopen for P4");
-    if (db) {
-        write_rows(db, 900, 905);
-        uint32_t save_n = db->mapped_seg_count;
-        static char save_names[ADM_MAX_SEG_META][64];
-        static int64_t save_toks[ADM_MAX_SEG_META];
-        for (uint32_t i = 0; i < save_n; i++) {
-            memcpy(save_names[i], db->mapped_segs[i].name, 64u);
-            save_toks[i] = db->mapped_segs[i].slot_tok;
-        }
-        CHECK(db_ensure_mapped_cap(db, ADM_MAX_SEG_META), "P4 reserve full mapped_segs table");
-        for (uint32_t i = save_n; i < ADM_MAX_SEG_META; i++) {
-            snprintf(db->mapped_segs[i].name, sizeof(db->mapped_segs[i].name), "zz-wb-fake-%u.adms", i);
-            db->mapped_segs[i].slot_tok = INT64_C(0x7fff000000) + (int64_t)i;
-        }
-        db->mapped_seg_count = ADM_MAX_SEG_META;
-        g_fake_status = 0u;
-        g_ckpt_calls = 0;
-        int32_t rc = adm_db_maintain_checkpoint(db, g_resp, 262144u, &g_rlen);
-        CHECK(rc == ADM_ERR_CAPACITY_EXCEEDED, "P4 full table returns CAPACITY_EXCEEDED");
-        CHECK(g_ckpt_calls == 0 && db->mapped_seg_count == ADM_MAX_SEG_META,
-              "P4 fails closed with zero engine attach calls");
-        CHECK(pk_ok(db, 7) && pk_ok(db, 900), "P4 live lookups intact");
-        db->mapped_seg_count = save_n;
-        for (uint32_t i = 0; i < save_n; i++) {
-            memcpy(db->mapped_segs[i].name, save_names[i], 64u);
-            db->mapped_segs[i].slot_tok = save_toks[i];
-        }
-        g_ckpt_calls = 0;
-        CHECK(adm_db_maintain_checkpoint(db, g_resp, 262144u, &g_rlen) == ADM_OK && g_ckpt_calls == 1 &&
-                  adm_db_mapped_segment_count(db) == 1u,
-              "P4 restored table checkpoints cleanly");
-        CHECK(adm_db_close(db) == ADM_OK, "close after P4");
-    }
+    run_p4_full_table_guard(sh);
 
     CHECK(adm_db_destroy(sh, "r2_wb_db") == ADM_OK, "destroy db");
     CHECK(adm_shell_destroy(sh) == ADM_OK, "destroy shell");
