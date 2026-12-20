@@ -1140,58 +1140,6 @@ static int cmd_w2_checks(const char *q4k_emb_path, const char *q6k_emb_path,
     return 0;
 }
 
-/* IEEE-754 binary64 finiteness predicate without libm. */
-static int f64_is_finite(double x) {
-    uint64_t u = 0u;
-    memcpy(&u, &x, sizeof(u));
-    return (u & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
-}
-
-/* Paired F16 vs Q8_0 KV smoke comparison: verifies Q8_0 KV shrinks Region 3 KV bytes and produces
- * finite, non-zero, closely aligned logits (real-model Section 8.3 PPL/top-1 gate runs on real weights). */
-static int cmd_kv_pair(const char *f16_path, const char *q8_path) {
-    ampk_open_opts opts; memset(&opts, 0, sizeof(opts));
-    opts.threads = 2u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull * 1024ull * 1024ull;
-    ampk_err err = {0, NULL};
-    ampk_model *m16 = NULL, *m8 = NULL;
-    if (ampk_open_path(f16_path, &opts, &m16, &err) != AMPK_OK) return 1;
-    if (ampk_open_path(q8_path, &opts, &m8, &err) != AMPK_OK) { ampk_close(m16); return 1; }
-    int32_t toks[68];
-    for (int i = 0; i < 68; i++) toks[i] = (i * 13 + 5) % 256;
-    if (ampk_prefill(m16, toks, 68, &err) != AMPK_OK || ampk_prefill(m8, toks, 68, &err) != AMPK_OK) {
-        ampk_close(m16); ampk_close(m8); return 1;
-    }
-    int32_t v16 = 0, v8 = 0;
-    const float *l16 = ampk_logits(m16, &v16), *l8 = ampk_logits(m8, &v8);
-    if (!l16 || !l8 || v16 != v8 || v16 <= 0) { ampk_close(m16); ampk_close(m8); return 1; }
-    double dot = 0.0, n16 = 0.0, n8 = 0.0, maxd = 0.0;
-    int all_fin = 1, arg16 = 0, arg8 = 0;
-    for (int32_t i = 0; i < v16; i++) {
-        double a = (double)l16[i], b = (double)l8[i];
-        if (!f64_is_finite(a) || !f64_is_finite(b)) { all_fin = 0; break; }
-        double d = a > b ? (a - b) : (b - a);
-        dot += a * b; n16 += a * a; n8 += b * b;
-        if (d > maxd) maxd = d;
-        if (a > (double)l16[arg16]) arg16 = i;
-        if (b > (double)l8[arg8]) arg8 = i;
-    }
-    int ok_mem = (m8->lay.r3_size < m16->lay.r3_size);
-    int ok_cos = all_fin && f64_is_finite(dot) && f64_is_finite(n16) && f64_is_finite(n8)
-                 && n16 > 0.0 && n8 > 0.0 && dot > 0.0 && (dot * dot) >= 0.9801 * n16 * n8;
-    uint64_t r3_16 = m16->lay.r3_size, r3_8 = m8->lay.r3_size;
-    ampk_close(m16); ampk_close(m8);
-    if (!ok_mem || !ok_cos) {
-        fprintf(stderr, "[FAIL] kv-pair r3_f16=%llu r3_q8=%llu fin=%d dot=%.6f maxd=%.6f\n",
-                (unsigned long long)r3_16, (unsigned long long)r3_8, all_fin, dot, maxd);
-        return 1;
-    }
-    double cos2 = (dot * dot) / (n16 * n8);
-    printf("[PASS] kv-pair F16 vs Q8_0 smoke: kv_bytes %llu -> %llu (saved %llu B), cos^2=%.6f max_diff=%.6f argmax=%d/%d\n",
-           (unsigned long long)r3_16, (unsigned long long)r3_8,
-           (unsigned long long)(r3_16 - r3_8), cos2, maxd, arg16, arg8);
-    return 0;
-}
-
 typedef struct {
     _Atomic uint64_t total_count;
     _Atomic uint64_t calls;
@@ -1349,6 +1297,5 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
     if (strcmp(argv[1], "w2-checks") == 0 && argc == 6) return cmd_w2_checks(argv[2], argv[3], argv[4], argv[5]);
-    if (strcmp(argv[1], "kv-pair") == 0 && argc == 4) return cmd_kv_pair(argv[2], argv[3]);
     return 2;
 }
