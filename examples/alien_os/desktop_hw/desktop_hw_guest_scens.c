@@ -28,14 +28,7 @@ void run_guest_scenario_a(void) {
     serial_puts("\n");
 }
 
-static int has_competing_key_held(const uint8_t key_held[256], uint32_t allow_code) {
-    for (uint32_t k = 0; k < 256u; ++k) {
-        if (k != allow_code && key_held[k] != 0u) return 1;
-    }
-    return 0;
-}
-
-/* Scenario B: VirtIO-Input 400ms quiet-window consent inside guest. */
+/* Scenario B: VirtIO-Input 400ms quiet-window consent inside guest (decision in freestanding Alien leaf). */
 void run_guest_scenario_b(uint32_t quiet_ms) {
     (void)draw_unlocked_desktop_apps();
     dim_app_area();
@@ -57,20 +50,14 @@ void run_guest_scenario_b(uint32_t quiet_ms) {
     while (poll_input_event(&ev_type, &ev_code, &ev_val, &ev_ms)) {
         if (ev_type == DHW_EV_KEY && ev_code == DHW_KEY_ENTER && ev_val == 1u) {
             uint32_t dt = (ev_ms >= last_anchor_ms) ? (ev_ms - last_anchor_ms) : 0u;
-            uint32_t dt_ov = (ev_ms >= overlay_commit_ms) ? (ev_ms - overlay_commit_ms) : 0u;
-            if (!have_focus_anchor) {
+            int64_t bargs[5] = {have_focus_anchor, ev_ms, overlay_commit_ms, last_anchor_ms, quiet_ms};
+            int64_t verdict = dhw_aln_scen_b_enter(key_held, sizeof key_held,
+                                                   (const uint8_t *)bargs, sizeof bargs);
+            if (verdict != 0) {
                 ++premature_rejects;
-                serial_puts("DESKTOP_HW_CONSENT_REJECT reason=no_focus_anchor elapsed_ms=");
-                serial_put_u64(dt);
-                serial_puts("\n");
-            } else if (ev_ms < overlay_commit_ms || dt < quiet_ms || dt_ov < quiet_ms) {
-                ++premature_rejects;
-                serial_puts("DESKTOP_HW_CONSENT_REJECT reason=quiet_window elapsed_ms=");
-                serial_put_u64(dt);
-                serial_puts("\n");
-            } else if (has_competing_key_held(key_held, DHW_KEY_ENTER)) {
-                ++premature_rejects;
-                serial_puts("DESKTOP_HW_CONSENT_REJECT reason=competing_held elapsed_ms=");
+                serial_puts(verdict == 1 ? "DESKTOP_HW_CONSENT_REJECT reason=no_focus_anchor elapsed_ms="
+                            : verdict == 2 ? "DESKTOP_HW_CONSENT_REJECT reason=quiet_window elapsed_ms="
+                                           : "DESKTOP_HW_CONSENT_REJECT reason=competing_held elapsed_ms=");
                 serial_put_u64(dt);
                 serial_puts("\n");
             } else if (allow_commits == 0u) {
@@ -402,28 +389,11 @@ void run_guest_scenario_f(void) {
         } else if (ev_type == DHW_INP_PTR_BTN && ev_val == 1u) {
             ++click_id;
             uint32_t raw_auth = (ev_code & DHW_PTR_AUTH_BIT) ? 1u : 0u;
-            int oob = (cur_x < 0 || cur_x >= (int32_t)DHW_SCREEN_W ||
-                       cur_y < 0 || cur_y >= (int32_t)DHW_SCREEN_H);
-            uint32_t eff_auth = (raw_auth && !oob && mode != 2u) ? 1u : 0u;
-            uint32_t in_strip = (!oob && cur_y < (int32_t)DHW_STRIP_H) ? 1u : 0u;
-            uint32_t secure_mode = (mode == 1u || mode == 2u) ? 1u : 0u;
-            int in_pic_decor = (!oob && mode != 2u && cur_x >= 80 && cur_x < 540 && cur_y >= 92 && cur_y < 120);
-            int in_pic_client = (!oob && mode != 2u && cur_x >= 80 && cur_x < 540 && cur_y >= 120 && cur_y < 440);
-            int in_files_decor = (!oob && mode != 2u && cur_x >= 600 && cur_x < 1180 && cur_y >= 130 && cur_y < 158);
-            int in_files_client = (!oob && mode != 2u && cur_x >= 600 && cur_x < 1180 && cur_y >= 158 && cur_y < 618);
-            uint32_t in_decor = (in_pic_decor || in_files_decor) ? 1u : 0u;
-            uint32_t hit_found = (in_decor || in_pic_client || in_files_client) ? 1u : 0u;
-            uint32_t hit_input_ok = (in_pic_client || in_files_client) ? 1u : 0u;
-            uint32_t hit_stable = hit_input_ok;
-            uint32_t hit_is_tcb = 0u;
-
             /* Call the REAL freestanding Alien-compiled Root 7 decision kernel! */
-            int64_t pargs[10] = {
-                (int64_t)eff_auth, (int64_t)in_strip, (int64_t)secure_mode,
-                (int64_t)in_decor, 0, 0,
-                (int64_t)hit_found, (int64_t)hit_input_ok, (int64_t)hit_stable,
-                (int64_t)hit_is_tcb
-            };
+            int64_t pargs[10];
+            if (dhw_aln_scen_f_pargs((uint8_t *)pargs, sizeof pargs, cur_x, cur_y, mode, raw_auth) != 0) {
+                memset(pargs, 0, sizeof pargs);
+            }
             uint32_t route = (uint32_t)dhw_aln_ptr_route((const uint8_t *)pargs, sizeof(pargs));
 
             if (route == DHW_ROUTE_DISPLAY) ++display_cnt;
@@ -436,13 +406,11 @@ void run_guest_scenario_f(void) {
             serial_puts(" mode="); serial_put_u64(mode);
             serial_puts(" raw_auth="); serial_put_u64(raw_auth);
             serial_puts(" flags=");
-            serial_put_u64(eff_auth); serial_putc(',');
-            serial_put_u64(in_strip); serial_putc(',');
-            serial_put_u64(secure_mode); serial_putc(',');
-            serial_put_u64(in_decor); serial_puts(",0,0,");
-            serial_put_u64(hit_found); serial_putc(',');
-            serial_put_u64(hit_input_ok); serial_putc(',');
-            serial_put_u64(hit_stable); serial_puts(",0 route=");
+            for (int fi = 0; fi < 10; ++fi) {
+                if (fi > 0) serial_putc(',');
+                serial_put_u64((uint64_t)pargs[fi]);
+            }
+            serial_puts(" route=");
             serial_put_u64(route);
             serial_puts("\n");
         }

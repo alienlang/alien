@@ -35,6 +35,22 @@ extern int64_t boot_out8(int64_t port, int64_t val);
 extern int64_t boot_out16(int64_t port, int64_t val);
 extern int64_t boot_out32(int64_t port, int64_t val);
 extern int64_t boot_rdtsc(void);
+extern int64_t guest_aln_parse_u32(const uint8_t *s, uint64_t n);
+extern int64_t guest_aln_check_pvh_memmap(const uint8_t *mm, uint64_t mlen, uint8_t *out, uint64_t olen,
+                                          int64_t n, int64_t img_end);
+extern int64_t guest_aln_sanitize_ascii(const uint8_t *src, uint64_t sn, uint8_t *dst, uint64_t dn,
+                                        int64_t n, int64_t allow_nl);
+extern int64_t guest_aln_init_tss(uint8_t *tss, uint64_t tn, uint8_t *desc, uint64_t dn,
+                                  const uint8_t *args, uint64_t an);
+extern int64_t guest_aln_init_idt(uint8_t *idt, uint64_t in_len, const uint8_t *vecs, uint64_t vn,
+                                  const uint8_t *ist_tab, uint64_t isn);
+extern int64_t guest_aln_exception_gates_ok(const uint8_t *idt, uint64_t in_len,
+                                            const uint8_t *vecs, uint64_t vn,
+                                            const uint8_t *ist_tab, uint64_t isn);
+extern int64_t guest_aln_user_fault_vec(int64_t vec);
+extern int64_t guest_aln_ist_gates_ok(const uint8_t *idt, uint64_t in_len,
+                                      const uint8_t *tss, uint64_t tn,
+                                      const uint8_t *tops, uint64_t tpn);
 extern int alienfs_crc_selftest(void);
 extern void enter_probe(void), isr_bad(void);
 extern void (*const boot_exception_vectors[32])(void);
@@ -67,8 +83,14 @@ struct hvm_start_info {
 };
 struct hvm_memmap_entry { uint64_t addr, size; uint32_t type, reserved; };
 
-_Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
-_Static_assert(sizeof(struct gate64) == 16, "x86 IDT gate layout");
+_Static_assert(sizeof(struct tss64) == 104 && offsetof(struct tss64, rsp) == 4 &&
+               offsetof(struct tss64, ist) == 36 && offsetof(struct tss64, iomap) == 102,
+               "x86 TSS layout must match guest_aln_init_tss");
+_Static_assert(sizeof(struct gate64) == 16 && offsetof(struct gate64, selector) == 2 &&
+               offsetof(struct gate64, ist) == 4 && offsetof(struct gate64, type) == 5 &&
+               offsetof(struct gate64, mid) == 6 && offsetof(struct gate64, hi) == 8 &&
+               offsetof(struct gate64, reserved) == 12,
+               "x86 IDT gate layout must match guest_aln_* leaves");
 _Static_assert(sizeof(struct hvm_start_info) == 56, "PVH start_info layout");
 _Static_assert(sizeof(struct hvm_memmap_entry) == 24, "PVH memmap layout");
 _Static_assert(BLK_RING_BYTES <= DMA_PAYLOAD, "virtio ring overlaps the DMA payload");
@@ -205,28 +227,22 @@ void os_rsp0(uintptr_t sp) {
 }
 void os_rsp0_reset(void) { os_rsp0((uintptr_t)exception_stack_top); }
 
-/* A nonzero ist selects a TSS IST stack, which the CPU loads even for a CPL0 fault. */
-static void set_gate(unsigned vector, void (*isr)(void), uint8_t ist) {
-    uintptr_t addr = (uintptr_t)isr;
-    idt[vector] = (struct gate64){(uint16_t)addr, 0x18, ist, 0x8e,
-                                  (uint16_t)(addr >> 16), (uint32_t)(addr >> 32), 0};
-}
+/* Populate TSS64, GDT TSS descriptor, and 256-entry IDT via freestanding Typed Alien-S leaves. */
 static void init_traps(void) {
     const struct table_ptr idtr = {sizeof(idt) - 1, (uintptr_t)idt};
     const uint16_t selector = 0x38;
-    const uintptr_t base = (uintptr_t)&tss;
-    os_rsp0_reset();
-    tss.ist[0] = (uintptr_t)pf_ist_top;
-    tss.ist[1] = (uintptr_t)df_ist_top;
-    tss.ist[2] = (uintptr_t)db_ist_top;
-    tss.ist[3] = (uintptr_t)nmi_ist_top;
-    tss.ist[4] = (uintptr_t)mc_ist_top;
-    tss.iomap = sizeof(tss);
-    tss_descriptor[0] = (sizeof(tss) - 1) | ((base & 0xffffffu) << 16)
-                        | UINT64_C(0x890000000000) | ((base & 0xff000000u) << 32);
-    tss_descriptor[1] = base >> 32;
-    for (unsigned i = 0; i < 32; ++i) set_gate(i, boot_exception_vectors[i], exception_ist[i]);
-    for (unsigned i = 32; i < 256; ++i) set_gate(i, isr_bad, 0);
+    const uint64_t targs[7] = {
+        (uintptr_t)&tss, (uintptr_t)exception_stack_top,
+        (uintptr_t)pf_ist_top, (uintptr_t)df_ist_top, (uintptr_t)db_ist_top,
+        (uintptr_t)nmi_ist_top, (uintptr_t)mc_ist_top
+    };
+    if (guest_aln_init_tss((uint8_t *)&tss, sizeof tss, (uint8_t *)tss_descriptor, sizeof tss_descriptor,
+                           (const uint8_t *)targs, sizeof targs) != 0) panic("init TSS");
+    uint64_t vecs[33];
+    for (unsigned i = 0; i < 32; ++i) vecs[i] = (uintptr_t)boot_exception_vectors[i];
+    vecs[32] = (uintptr_t)isr_bad;
+    if (guest_aln_init_idt((uint8_t *)idt, sizeof idt, (const uint8_t *)vecs, sizeof vecs,
+                           exception_ist, sizeof exception_ist) != 0) panic("init IDT");
     __asm__ volatile("ltr %0; lidt %1" :: "r"(selector), "m"(idtr) : "memory");
 }
 
@@ -276,29 +292,19 @@ static int debug_at_syscall_entry(uint64_t vector, uint64_t cs, uintptr_t rip) {
 }
 /* Verify the full exception table, not only the entries with dedicated ISTs. */
 static int exception_gates_ok(void) {
-    for (unsigned i = 0; i < 32; ++i) {
-        const struct gate64 *g = &idt[i];
-        uintptr_t address = (uintptr_t)g->lo | ((uintptr_t)g->mid << 16) | ((uintptr_t)g->hi << 32);
-        if (address != (uintptr_t)boot_exception_vectors[i] || g->ist != exception_ist[i] ||
-            g->selector != 0x18 || g->type != 0x8e || g->reserved != 0u) return 0;
-        for (unsigned j = 0; j < i; ++j)
-            if (boot_exception_vectors[j] == boot_exception_vectors[i]) return 0;
-    }
-    return 1;
+    return guest_aln_exception_gates_ok((const uint8_t *)idt, sizeof idt,
+                                        (const uint8_t *)boot_exception_vectors, sizeof boot_exception_vectors,
+                                        exception_ist, sizeof exception_ist) == 1;
 }
 int os_debug_gate_ok(void) {
-    static const unsigned vectors[] = {14, 8, 1, 2, 18};
-    const uintptr_t tops[] = {(uintptr_t)pf_ist_top, (uintptr_t)df_ist_top, (uintptr_t)db_ist_top,
-                             (uintptr_t)nmi_ist_top, (uintptr_t)mc_ist_top};
-    uintptr_t entry = (uintptr_t)os_syscall_entry, prior = (uintptr_t)exception_stack_top;
+    const uint64_t tops[6] = {(uintptr_t)exception_stack_top, (uintptr_t)pf_ist_top, (uintptr_t)df_ist_top,
+                              (uintptr_t)db_ist_top, (uintptr_t)nmi_ist_top, (uintptr_t)mc_ist_top};
+    uintptr_t entry = (uintptr_t)os_syscall_entry;
     uint16_t tr;
     __asm__ volatile("str %0" : "=r"(tr));
-    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
-        if (idt[vectors[i]].ist != i + 1 || tss.ist[i] != tops[i] ||
-            (tops[i] & 15u) || tops[i] < prior + PAGE) return 0;
-        prior = tops[i];
-    }
-    return exception_gates_ok() && tr == 0x38 && tss.rsp[0] == (uintptr_t)exception_stack_top &&
+    return guest_aln_ist_gates_ok((const uint8_t *)idt, sizeof idt, (const uint8_t *)&tss, sizeof tss,
+                                  (const uint8_t *)tops, sizeof tops) == 1 &&
+           exception_gates_ok() && tr == 0x38 &&
            boot_pte_map(BUF_ARGS(user_pt), UINT64_C(1) << 52) == -1 &&
            boot_pte_map(BUF_ARGS(user_pt), 1) == -1 &&
            alienfs_crc_selftest() &&
@@ -308,13 +314,7 @@ int os_debug_gate_ok(void) {
 
 /* Only exceptions implemented by the process ABI can retire a user process. */
 static int user_fault_vector(uint64_t vector) {
-    switch (vector) {
-    case 0: case 1: case 3: case 4: case 5: case 6: case 7:
-    case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 19: case 21:
-        return 1;
-    default:
-        return 0;
-    }
+    return guest_aln_user_fault_vec((int64_t)vector) == 1;
 }
 
 /* User traps use the TSS or a dedicated IST, never an untrusted or shell stack. */
@@ -378,14 +378,11 @@ static char *word(char **rest) {
     return start;
 }
 static int decimal(const char *s, uint32_t *out) {
-    if (!*s) return 0;
-    uint64_t n = 0;
-    for (; *s; ++s) {
-        if (*s < '0' || *s > '9') return 0;
-        n = n * 10 + (unsigned)(*s - '0');
-        if (n > UINT32_MAX) return 0;
-    }
-    *out = (uint32_t)n;
+    size_t n = 0;
+    while (s[n]) ++n;
+    int64_t v = guest_aln_parse_u32((const uint8_t *)s, n + 1);
+    if (v < 0) return 0;
+    *out = (uint32_t)v;
     return 1;
 }
 static int slot_arg(char **rest, uint32_t *out) {
@@ -575,9 +572,10 @@ static void storage_bytes(const struct kv_request *r, int list) {
     if (!storage_payload_ok(r)) { err("invalid filesystem reply"); return; }
     char safe[USER_VALUE_BYTES];
     size_t n = (size_t)r->result;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char b = (unsigned char)r->value[i];
-        safe[i] = (b >= ' ' && b <= '~') || (list && b == '\n') ? (char)b : '?';
+    if (guest_aln_sanitize_ascii((const uint8_t *)r->value, sizeof r->value,
+                                 (uint8_t *)safe, sizeof safe, (int64_t)n, list != 0) != (int64_t)n) {
+        err("invalid filesystem reply");
+        return;
     }
     uart_write(safe, n);
 }
@@ -709,16 +707,13 @@ static void check_boot_info(void) {
     const uint64_t n = si->memmap_entries, map = si->memmap_paddr;
     if (si->version < 1 || n == 0 || n > 64 || map == 0 || map >= BOOT_RAM_LIMIT ||
         n * sizeof(struct hvm_memmap_entry) > BOOT_RAM_LIMIT - map) panic("PVH memmap");
-    const struct hvm_memmap_entry *e = (const void *)(uintptr_t)map;
     uint64_t ram = 0;
-    int covers = 0;
-    for (uint64_t i = 0; i < n; ++i) {
-        if (e[i].type != 1) continue;
-        if (e[i].size > UINT64_MAX - e[i].addr || e[i].size > UINT64_MAX - ram) panic("PVH memmap");
-        ram += e[i].size;
-        if (e[i].addr <= 0x100000 && e[i].addr + e[i].size >= (uintptr_t)__image_end) covers = 1;
-    }
-    if (!covers) panic("PVH memmap does not cover the kernel");
+    int64_t mrc = guest_aln_check_pvh_memmap((const uint8_t *)(uintptr_t)map,
+                                             n * sizeof(struct hvm_memmap_entry),
+                                             (uint8_t *)&ram, sizeof ram,
+                                             (int64_t)n, (int64_t)(uintptr_t)__image_end);
+    if (mrc < 0) panic("PVH memmap");
+    if (mrc == 0) panic("PVH memmap does not cover the kernel");
     boot_proto = "pvh";
     boot_ram = ram;
     boot_memmap_entries = (unsigned)n;

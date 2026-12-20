@@ -1,0 +1,166 @@
+;;; Pure-Alien VirtIO-Blk MMIO device with path traversal validation and
+;;; dirfd-pinned atomic fsync persistence (replacing desktop_hw_vmm_blk.c).
+
+(module desktop_hw_vmm_blk
+  (export BlkSt BlkSt-ok blk-init! blk-cleanup! handle-blk-mmio!)
+
+  (extern-c c-blk-open-dir "dhw_blk_open_dir" ((dir c-str)) -> i32)
+  (extern-c c-blk-load-at "dhw_blk_load_at" ((dirfd i32) (base c-str) (buf c-ptr) (max-sz u64)) -> i32)
+  (extern-c c-blk-flush-at "dhw_blk_flush_at" ((dirfd i32) (base c-str) (buf c-ptr) (n u64)) -> i32)
+  (extern-c c-close-fd "dhw_close_fd" ((fd i32)) -> void)
+  (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
+
+  ;; Pure-Alien VirtIO-Blk device state (regs: 0=dirfd, 8=capacity, 16=cur_sector, 24=buf_gpa,
+  ;; 32=last_status, 40=read_cnt, 48=write_cnt, 56=flush_cnt, 64=dirty).
+  (struct BlkSt (ok bool) (regs int) (disk-buf int) (base-name str))
+
+  ;; Narrow a fixnum-safe int to i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+  ;; Read 64-bit register slot in BlkSt.regs.
+  (def- bget ((b BlkSt) (off i64)) -> i64 !ffi (as-fx (ffi-read-i64 (BlkSt-regs b) off)))
+  ;; Write 64-bit register slot in BlkSt.regs.
+  (def- bset ((b BlkSt) (off i64) (v i64)) -> bool !ffi (ffi-write-i64 (BlkSt-regs b) off v) t)
+
+  ;; Scan s for any ".." path component; returns t when safe.
+  (def- path-safe-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx= (byte s i) 46)
+            (fx< (fx+ i 1) n)
+            (fx= (byte s (fx+ i 1)) 46)
+            (or (fx= i 0) (fx= (byte s (fx- i 1)) 47))
+            (or (fx= (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 47)))
+       nil)
+      (t (path-safe-loop s (fx+ i 1) n))))
+
+  ;; Reject empty paths and any ".." traversal component before touching the host filesystem.
+  (def- blk-path-safe? ((path str)) -> bool
+    (let ((n (len path)))
+      (and (fx> n 0) (path-safe-loop path 0 n))))
+
+  ;; Scan backwards from idx for '/' (47); returns index or -1 if absent.
+  (def- rfind-slash ((s str) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (byte s idx) 47) idx)
+      (t (rfind-slash s (fx- idx 1)))))
+
+  ;; Split image path into (dir . base), rejecting traversal, ".", "..", or >200-byte basenames.
+  (def- blk-split-path ((path str)) -> (pair bool (pair str str))
+    (if (not (blk-path-safe? path))
+      (cons nil (cons "" ""))
+      (let* ((n (len path))
+             (sl (rfind-slash path (fx- n 1)))
+             (dir (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub path 0 sl))))
+             (base (if (fx< sl 0) path (sub path (fx+ sl 1) n)))
+             (blen (len base)))
+        (if (or (fx= blen 0) (fx> blen 200) (equal base ".") (equal base ".."))
+          (cons nil (cons "" ""))
+          (cons t (cons dir base))))))
+
+  ;; Convert a POSIX errno value into a non-null error string via strerror.
+  (def- err-str ((e i64)) -> str !ffi
+    (let ((s (ffi-read-cstr (c-strerror e) 128)))
+      (if (stringp s) s "unknown error")))
+
+  ;; Initialize VirtIO-Blk state: pin no-symlink parent dirfd and load existing regular image if present.
+  (def blk-init! ((image-path str)) -> BlkSt (!io !ffi)
+    (let ((regs (ffi-alloc-buf 72)))
+      (ffi-write-i64 regs 0 -1)
+      (if (fx= (len image-path) 0)
+        (make-BlkSt t regs 0 "")
+        (let ((sp (blk-split-path image-path)))
+          (if (not (car sp))
+            (progn
+              (print-err (cat "desktop_hw_vmm: unsafe --blk-image path (traversal/basename rejected): "
+                              image-path))
+              (ffi-free-buf regs 72)
+              (make-BlkSt nil 0 0 ""))
+            (let* ((dir (car (cdr sp)))
+                   (base (cdr (cdr sp)))
+                   (dirfd (c-blk-open-dir dir)))
+              (if (fx< dirfd 0)
+                (let ((emsg (if (fx< dirfd -1) (err-str (fx- 0 dirfd)) "invalid path")))
+                  (print-err (cat "desktop_hw_vmm: cannot open --blk-image parent dir " dir ": " emsg))
+                  (ffi-free-buf regs 72)
+                  (make-BlkSt nil 0 0 ""))
+                (let* ((disk-bytes 131072)
+                       (buf (ffi-alloc-buf disk-bytes))
+                       (lrc (c-blk-load-at dirfd base buf disk-bytes)))
+                  (if (not (fx= lrc 0))
+                    (let ((emsg (if (fx< lrc -100)
+                                  (cat ": " (err-str (fx- (fx- 0 lrc) 100)))
+                                  " (must be a regular aligned file <= 128 KiB)")))
+                      (print-err (cat "desktop_hw_vmm: invalid or unreadable --blk-image " image-path emsg))
+                      (c-close-fd dirfd)
+                      (ffi-free-buf buf disk-bytes)
+                      (ffi-free-buf regs 72)
+                      (make-BlkSt nil 0 0 ""))
+                    (progn
+                      (ffi-write-i64 regs 0 dirfd)
+                      (ffi-write-i64 regs 8 256)
+                      (make-BlkSt t regs buf base)))))))))))
+
+  ;; Release pinned parent dirfd, RAM disk buffer, and register block.
+  (def blk-cleanup! ((b BlkSt)) -> bool !ffi
+    (if (not (= (BlkSt-regs b) 0))
+      (let ((dirfd (bget b 0)))
+        (if (fx>= dirfd 0) (c-close-fd dirfd) nil)
+        (ffi-free-buf (BlkSt-regs b) 72))
+      nil)
+    (if (not (= (BlkSt-disk-buf b) 0)) (ffi-free-buf (BlkSt-disk-buf b) 131072) nil)
+    t)
+
+  ;; Execute a DHW_BLK_REG_CMD write (1=READ, 2=WRITE, 3=FLUSH) against guest RAM and pinned dirfd.
+  (def- exec-blk-cmd! ((b BlkSt) (ram int) (cmd i64)) -> i64 !ffi
+    (let ((buf (BlkSt-disk-buf b))
+          (cap (bget b 8)))
+      (cond
+        ((or (= buf 0) (fx= cap 0)) (bset b 32 1) 0)
+        ((fx= cmd 3)
+         (let ((frc (c-blk-flush-at (bget b 0) (BlkSt-base-name b) buf (fx* cap 512))))
+           (if (not (fx= frc 0))
+             (progn (bset b 32 3) 0)
+             (progn
+               (bset b 64 0)
+               (bset b 56 (fxand (fx+ (bget b 56) 1) 4294967295))
+               (bset b 32 0)
+               0))))
+        ((and (not (fx= cmd 1)) (not (fx= cmd 2))) (bset b 32 4) 0)
+        (t
+         (let ((sec (bget b 16))
+               (gpa (bget b 24)))
+           (if (or (fx>= sec cap) (fx< gpa 1048576) (fx> (fx+ gpa 512) 33554432))
+             (progn (bset b 32 2) 0)
+             (let ((doff (fx* sec 512)))
+               (if (fx= cmd 1)
+                 (progn
+                   (ffi-memcpy (ffi-ptr-add ram gpa) (ffi-ptr-add buf doff) 512)
+                   (bset b 40 (fxand (fx+ (bget b 40) 1) 4294967295)))
+                 (progn
+                   (ffi-memcpy (ffi-ptr-add buf doff) (ffi-ptr-add ram gpa) 512)
+                   (bset b 64 1)
+                   (bset b 48 (fxand (fx+ (bget b 48) 1) 4294967295))))
+               (bset b 32 0)
+               0)))))))
+
+  ;; Service a 4-byte VirtIO-Blk MMIO read or write at offset off; returns (cons rc read-val).
+  (def handle-blk-mmio! ((b BlkSt) (ram int) (off i64) (is-write bool) (val i64)) -> (pair i64 i64) !ffi
+    (cond
+      (is-write
+       (cond
+         ((fx= off 20) (bset b 16 val) (cons 0 0))
+         ((fx= off 24) (bset b 24 val) (cons 0 0))
+         ((fx= off 28) (cons (exec-blk-cmd! b ram val) 0))
+         (t (cons -1 0))))
+      ((fx= off 0) (cons 0 1953655158))
+      ((fx= off 4) (cons 0 2))
+      ((fx= off 8) (cons 0 2))
+      ((fx= off 16) (cons 0 (bget b 8)))
+      ((fx= off 20) (cons 0 (bget b 16)))
+      ((fx= off 24) (cons 0 (bget b 24)))
+      ((fx= off 32) (cons 0 (bget b 32)))
+      ((fx= off 36) (cons 0 (bget b 40)))
+      ((fx= off 40) (cons 0 (bget b 48)))
+      ((fx= off 44) (cons 0 (bget b 56)))
+      (t (cons 0 0)))))
