@@ -24,6 +24,7 @@
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.emit_wasm :as ew)
+(import wasm_oracle_check :as woc)
 
 ;; Unwrap a lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -1323,26 +1324,13 @@
               (step-check-hdr (car pr))
               (step-check-regions p wml (car pr)))))))
 
-;; Run `wasm_oracle.mjs` under engine `eng-name` (looked up via `sh/which`), printing `[SKIP]` when absent
-;; and requiring a structured `[OK] wasm_oracle (<eng>-...): <want-mods> modules bit-exact` completion marker.
+;; Run Pure-Alien `wasm_oracle_check` via thin `wasm_oracle_shim.mjs` under engine `eng-name` (looked up via `sh/which`),
+;; printing `[SKIP]` when absent and verifying all `want-mods` modules bit-exact in Pure Alien.
 (def- run-engine ((root str) (spec-path str) (eng-name str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
   (if-some (bin (sh/which eng-name))
     (if (equal bin "")
       (progn (print (cat "[SKIP] wasm_oracle_test: " eng-name " not found on PATH")) 0)
-      (let* ((r (sh/exec-cmd (list bin (sh/path-join root "tests/audio_rt/wasm_oracle.mjs") spec-path) ""))
-             (rc (at r 0))
-             (out (s/trim (at r 1)))
-             (err (s/trim (at r 2)))
-             (marker-eng (cat "[OK] wasm_oracle (" eng-name "-"))
-             (marker-cnt (cat "): " (str want-mods) " modules bit-exact vs audio_rt.sched:")))
-        (progn
-          (if (not (equal out "")) (print out) nil)
-          (cond
-            ((not (fx= rc 0))
-             (error (cat "wasm_oracle (" eng-name ") failed (rc=" (str rc) "):\n" out "\n" err)))
-            ((or (not (s/contains out marker-eng)) (not (s/contains out marker-cnt)))
-             (error (cat "wasm_oracle (" eng-name ") exited 0 without expected completion marker:\n" out "\n" err)))
-            (t 0)))))
+      (woc/run-wasm-oracle root bin eng-name spec-path want-mods))
     (progn (print (cat "[SKIP] wasm_oracle_test: " eng-name " not found on PATH")) 0)))
 
 ;; Resolve repository root.

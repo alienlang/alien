@@ -448,7 +448,7 @@
     "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
     "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
-;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
+;; Run the real Node.js Studio harness and web_worklet_browser.aln --studio-dir self-check.
 (def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (node-bin (sh/which "node"))
     (if (equal node-bin "")
@@ -462,12 +462,14 @@
         (assert-true (fx= (at r1 0) 0) (cat "studio_node_harness failed:\n" o1 "\n" e1))
         (assert-true (s/contains o1 "all 19 built Studio wasm32 modules verified")
                      "studio_node_harness missing pass marker")
-        (let* ((br (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
-               (r2 (sh/exec-cmd (list node-bin br "--studio-dir" sdir "--self-check") ""))
+        (let* ((ar (sh/path-join root "build/alien-run"))
+               (lib-d (sh/path-join root "lib"))
+               (br (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
+               (r2 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir "--self-check") ""))
                (o2 (s/trim (at r2 1)))
                (e2 (s/trim (at r2 2))))
           (if (not (equal o2 "")) (print o2) nil)
-          (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser_test --studio-dir --self-check failed:\n" o2 "\n" e2))
+          (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser --studio-dir --self-check failed:\n" o2 "\n" e2))
           0)))
     (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
 
