@@ -18,7 +18,7 @@
           CscMatrix cscmatrix-p cscmatrix-nrows cscmatrix-ncols cscmatrix-indptr cscmatrix-indices cscmatrix-data
           csr-nnz csr-check csr-validate csr-from-coo csr-from-dense csr-to-dense csr-identity csr-poisson-2d
           csr-get csr-diagonal csr-transpose csr-to-csc csc-to-csr
-          csr-spmv csr-spmv-par csr-spmv-into csr-spmv-par-into csr-spmm csr-add csr-axpby csr-scale csr-norm
+          csr-spmv csr-spmv-par csr-spmv-into csr-spmv-par-into csr-uniform8-balanced-p csr-spmm csr-add csr-axpby csr-scale csr-norm
           SolveOpts solveopts-p solveopts-rtol solveopts-atol solveopts-maxiter solveopts-restart
           SolveResult solveresult-p solveresult-x solveresult-iterations solveresult-residual solveresult-status
           solve-opts solve-status-name sparse-cg sparse-pcg sparse-bicgstab sparse-gmres)
@@ -497,6 +497,21 @@
               (if (and (fx= (f64-vec-len part) cnt) (sc/vec-finite-p part)) part (f64-vec-make 0 0.0)))
             (f64-vec-make 0 0.0))))))
 
+  ;; O(1) check that each equal-row strip [k*nr/8, (k+1)*nr/8) has nnz within exact +/-6.25% of nnz/8:
+  ;; |cnt_k - nnz/8| <= nnz/128  <=>  |128*cnt_k - 16*nnz| <= nnz (exact integer arithmetic, zero truncation bias).
+  (def- uniform8-ok? ((ap &i32-vec) (nr i64) (nnz i64) (k i64) (prev-p i64)) -> bool
+    (if (fx>= k 8)
+      t
+      (let* ((r1 (fxshr (fx* (fx+ k 1) nr) 3))
+             (p1 (i32-vec-ref ap r1))
+             (cnt (fx- p1 prev-p))
+             (c128 (fxshl cnt 7))
+             (n16 (fxshl nnz 4))
+             (diff (if (fx>= c128 n16) (fx- c128 n16) (fx- n16 c128))))
+        (if (and (fx>= cnt 0) (fx<= diff nnz))
+          (uniform8-ok? ap nr nnz (fx+ k 1) p1)
+          nil))))
+
   ;; Computes 8 nnz-balanced strip boundaries sb[0..8] (tapers p7 for nnz <= 524,288, equal 1/8 above).
   (def- par8-bounds ((ap i32-vec) (nr i64) (nnz i64) (med bool) (t-idx i64) (prev i64) (sb !i32-vec)) -> i32-vec
     (if (fx>= t-idx 8)
@@ -507,6 +522,20 @@
              (s0 (ap-lb ap prev nr target))
              (s (if (fx< s0 prev) prev s0)))
         (par8-bounds ap nr nnz med (fx+ t-idx 1) s (i32-vec-set sb t-idx s)))))
+
+  ;; Verifies every parallel strip returned its exact expected row count (uniform row-split path).
+  (def- par8-ok-u? ((ps (vec f64-vec)) (nr i64) (idx i64)) -> bool
+    (cond
+      ((fx>= idx 8) t)
+      ((fx= (f64-vec-len (vec-ref ps idx)) (fx- (fxshr (fx* (fx+ idx 1) nr) 3) (fxshr (fx* idx nr) 3)))
+       (par8-ok-u? ps nr (fx+ idx 1)))
+      (t nil)))
+
+  ;; Copies the 8 verified uniform-strip parallel outputs into reusable unique y.
+  (def- par8-merge-u! ((idx i64) (nr i64) (y !f64-vec) (ps (vec f64-vec))) -> !f64-vec
+    (if (fx>= idx 8) y
+      (let* ((r0 (fxshr (fx* idx nr) 3)) (r1 (fxshr (fx* (fx+ idx 1) nr) 3)))
+        (par8-merge-u! (fx+ idx 1) nr (copy-strip! y r0 (vec-ref ps idx) 0 (fx- r1 r0)) ps))))
 
   ;; Verifies every parallel strip returned its exact expected row count.
   (def- par8-ok? ((ps (vec f64-vec)) (sb i32-vec) (idx i64)) -> bool
@@ -522,17 +551,26 @@
       (let* ((r0 (i32-vec-ref sb idx)) (r1 (i32-vec-ref sb (fx+ idx 1))))
         (par8-merge! (fx+ idx 1) (copy-strip! y r0 (vec-ref ps idx) 0 (fx- r1 r0)) ps sb))))
 
-  ;; Single-closure 8-strip pmap-vec parallel SpMV with precomputed strip bounds sb[0..8];
-  ;; tapers p7 for medium matrices (nnz <= 524,288) so main and workers converge cleanly, staying equal 1/8 for large matrices.
+  ;; Single-closure 8-strip pmap-vec parallel SpMV into reusable unique y: uses O(1) uniform row strips when each
+  ;; strip is nnz-balanced within +/-6.25% of nnz/8 (skipping ap-lb binary searches and sb allocation), else exact
+  ;; nnz-balanced ap-lb strip bounds.
   (def- run-par8-into ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec) (y !f64-vec)
                        (nr i64) (nc i64) (nnz i64) (tr bool)) -> !f64-vec
-    (let* ((sb (par8-bounds ap nr nnz (fx<= nnz 524288) 1 0 (i32-vec-make 9 0)))
-           (ps (pmap-vec (lambda ((t-idx i64)) -> f64-vec
-                           (par-strip-work ap ai ad x (i32-vec-ref sb t-idx) (i32-vec-ref sb (fx+ t-idx 1)) nnz nc tr))
-                         (vec 0 1 2 3 4 5 6 7))))
-      (if (par8-ok? ps sb 0)
-        (par8-merge! 0 y ps sb)
-        (spmv-err-vec nr))))
+    (if (uniform8-ok? ap nr nnz 0 0)
+      (let ((ps (pmap-vec (lambda ((t-idx i64)) -> f64-vec
+                            (par-strip-work ap ai ad x (fxshr (fx* t-idx nr) 3)
+                                            (fxshr (fx* (fx+ t-idx 1) nr) 3) nnz nc tr))
+                          (vec 0 1 2 3 4 5 6 7))))
+        (if (par8-ok-u? ps nr 0)
+          (par8-merge-u! 0 nr y ps)
+          (spmv-err-vec nr)))
+      (let* ((sb (par8-bounds ap nr nnz (fx<= nnz 524288) 1 0 (i32-vec-make 9 0)))
+             (ps (pmap-vec (lambda ((t-idx i64)) -> f64-vec
+                             (par-strip-work ap ai ad x (i32-vec-ref sb t-idx) (i32-vec-ref sb (fx+ t-idx 1)) nnz nc tr))
+                           (vec 0 1 2 3 4 5 6 7))))
+        (if (par8-ok? ps sb 0)
+          (par8-merge! 0 y ps sb)
+          (spmv-err-vec nr)))))
 
   ;; Fast generic CSR SpMV for nr >= 64 into reusable unique y: validates header in O(1), fuses indptr monotonicity
   ;; and column bounds inside drv (zero seal trust), and dispatches verified constant-coeff 5-point stencil chunks.
@@ -605,6 +643,21 @@
   ;; y = A x over 8 pmap-vec row strips in place into reusable unique y (length nrows); mismatched length signals error.
   (def csr-spmv-par-into ((a sc/CsrMatrix) (x f64-vec) (y !f64-vec)) -> !f64-vec
     (fast-spmv-par-into a x y))
+
+  ;; O(1) predicate returning t iff A has a valid CSR header and each of its 8 equal-row strips holds nnz within
+  ;; exact +/-6.25% of nnz/8 (|128*cnt_k - 16*nnz| <= nnz; fails closed on malformed headers).
+  (def csr-uniform8-balanced-p ((a sc/CsrMatrix)) -> bool
+    (let* ((nr (sc/csrmatrix-nrows a))
+           (nc (sc/csrmatrix-ncols a))
+           (ap (sc/csrmatrix-indptr a))
+           (ai (sc/csrmatrix-indices a))
+           (ad (sc/csrmatrix-data a))
+           (nnz (f64-vec-len ad)))
+      (and (fx>= nr 64) (fx>= nc 0) (fx<= nr (sc/sparse-max-dim)) (fx<= nc (sc/sparse-max-dim))
+           (fx<= nnz (sc/sparse-max-nnz))
+           (fx= (i32-vec-len ap) (fx+ nr 1)) (fx= (i32-vec-len ai) nnz)
+           (fx= (i32-vec-ref ap 0) 0) (fx= (i32-vec-ref ap nr) nnz)
+           (uniform8-ok? ap nr nnz 0 0))))
 
   ;; C = A B by Gustavson's algorithm (canonical output).
   (def csr-spmm ((a sc/CsrMatrix) (b sc/CsrMatrix)) -> (res/Result sc/CsrMatrix str) (sc/csr-spmm a b))

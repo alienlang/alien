@@ -2,22 +2,30 @@
 ;;;
 ;;; Pure (`--caps none --strict-types`). `gk15` applies the 7-point Gauss / 15-point Kronrod pair on one interval
 ;;; with QUADPACK's error estimate (the resasc (200 err / resasc)^1.5 heuristic and the 50 eps resabs roundoff
-;;; floor). `quad` keeps the subintervals in a flat max-error heap with running totals (re-summed exactly whenever
-;;; the worst subinterval holds over a quarter of the error, before any convergence decision and at the cap) and
-;;; bisects the worst one until the total error meets max(epsabs, epsrel * |I|), the subinterval cap is reached, or
-;;; bisection stalls. Midpoints and half-widths are formed as 0.5 a + 0.5 b and 0.5 b - 0.5 a, so intervals near the
-;;; f64 limit do not overflow. Infinite bounds use QUADPACK's map x = a + (1 - t) / t over t in (0, 1]
-;;; (dx = dt / t^2), placing infinity at t = 0 where the f64 grid is finest. The integrand is never trusted: a
-;;; non-finite value ends the run with status 3 instead of raising.
+;;; floor). `quad` keeps the subintervals in a flat max-error heap with an O(log n) pairwise subtree-sum tree
+;;; (strict O(n log n) worst case with an automatic O(1)-update 75-lane exact Kulisch superaccumulator for
+;;; cancelling sums near +-DBL_MAX) and bisects the worst one until the total error meets max(epsabs, epsrel * |I|),
+;;; the subinterval cap is reached, or bisection stalls. Midpoints and half-widths are formed as 0.5 a + 0.5 b and
+;;; 0.5 b - 0.5 a, so intervals near the f64 limit do not overflow. Infinite bounds use QUADPACK's map
+;;; x = a + (1 - t) / t over t in (0, 1] (dx = dt / t^2), placing infinity at t = 0 where the f64 grid is finest.
+;;; The integrand is never trusted: a non-finite value ends the run with status 3 instead of raising.
 
 (module interp_quad
   (export QuadResult quadresult-p quadresult-value quadresult-abserr quadresult-neval quadresult-nsub quadresult-status
-          QuadFn QuadVecFn quad quad-vec gk15 gk15-vec quad-status-name
-          gk15-nodes16 gk15-weights16 gk15-val-at gk15-err-at gk15-abs15
-          quad-hdr-sift-down quad-hdr-sift-up quad-hdr-resum-val quad-hdr-resum-err
+          QuadFn QuadVecFn QuadKulisch quad quad-vec gk15 gk15-vec quad-status-name
+          gk15-nodes16 gk15-nodes16-ok? gk15-weights16 gk15-val-at gk15-err-at gk15-abs15 gk15-panel-safe gk15-panel-safe-at!
+          quad-ys-any-nz? quad-restore-2p16
+          quad-hdr-sift-down quad-hdr-sift-down-stop quad-hdr-sift-up
+          quad-hdr-st-fixup! quad-hdr-st-build! quad-hdr-safe-sum-val
+          quad-kulisch-empty quad-kulisch-active?
+          quad-hdr-kulisch-build quad-hdr-kulisch-step! quad-hdr-kulisch-val
+          quad-hdr-resum-val quad-hdr-resum-err
           quad-hdr-ensure-cap quad-hdr-result quad-validate-args define-quad-avx)
 
   (import result :as res)
+
+  ;; Opaque affine handle wrapping a 75-lane exact base-2^30 Kulisch superaccumulator (or 0-lane inactive sentinel).
+  (newtype QuadKulisch !i64-vec)
 
   ;; Scalar integrand.
   (type QuadFn (fn (f64) f64))
@@ -45,6 +53,10 @@
 
   ;; Returns t iff x is neither NaN nor an infinity (inlined to avoid boxing).
   (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Clamps sample coordinate x strictly into [lo, hi] (lo <= hi) so subnormal rounding never evaluates outside [a, b].
+  (defmacro clamp-ab (lo hi x)
+    `(let ((x# ,x)) (if (f64< x# ,lo) ,lo (if (f64> x# ,hi) ,hi x#))))
 
   ;; Branchless magnitude via vmaxsd for already-unboxed f64 expressions (preserves NaN and maps -0.0 to +0.0).
   (defmacro absf-u (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
@@ -98,10 +110,19 @@
                                     (dev2-m 0.169004726639267902826583426598550 ,a4 ,b4 mean#))
                               (f64+ (dev2-m 0.190350578064785409913256402421014 ,a5 ,b5 mean#)
                                     (dev2-m 0.204432940075298892414161999234649 ,a6 ,b6 mean#)))))
-            (k# (fxshl ,dst 2)))
-       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b)
-                                 (fx+ k# 2) (f64* resk# ,hw))
-                    (fx+ k# 3) (qk-err-m (absf-m (f64* (f64- resk# resg#) ,hw)) (f64* ,dh asc#) (f64* ,dh resabs#)))))
+            (k# (fxshl ,dst 2))
+            (v# (f64* resk# ,hw))
+            (e# (qk-err-m (absf-m (f64* (f64- resk# resg#) ,hw)) (f64* ,dh asc#) (f64* ,dh resabs#))))
+       (if (and (not (f64< ,dh 1.0e-300))
+                (or (and (not (f64< resabs# 1.0e-288)) (not (f64< (absf-m resk#) 1.0e-288)))
+                    (and (f64= ,fc 0.0) (f64= ,a0 0.0) (f64= ,b0 0.0) (f64= ,a1 0.0) (f64= ,b1 0.0)
+                         (f64= ,a2 0.0) (f64= ,b2 0.0) (f64= ,a3 0.0) (f64= ,b3 0.0) (f64= ,a4 0.0)
+                         (f64= ,b4 0.0) (f64= ,a5 0.0) (f64= ,b5 0.0) (f64= ,a6 0.0) (f64= ,b6 0.0)))
+                (fin? v#) (fin? e#))
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b) (fx+ k# 2) v#) (fx+ k# 3) e#)
+         (let* ((ys# (f64-vec-from-list (list ,fc ,a0 ,b0 ,a1 ,b1 ,a2 ,b2 ,a3 ,b3 ,a4 ,b4 ,a5 ,b5 ,a6 ,b6)))
+                (ve# (gk15-panel-safe ys# 0 ,a ,b)))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b) (fx+ k# 2) (car ve#)) (fx+ k# 3) (cdr ve#))))))
 
   ;; Inline 15-point GK15 reduction from ys[off..off+14] directly into h[dst] (hoists pwf in enclosing loop).
   (defmacro gk15-from-ys-inline! (ys off a b h dst)
@@ -116,24 +137,58 @@
             (a6# (f64-vec-ref ,ys (fx+ ,off 13))) (b6# (f64-vec-ref ,ys (fx+ ,off 14))))
        (gk15-finish! ,h ,dst ,a ,b hw# dh# fc# a0# b0# a1# b1# a2# b2# a3# b3# a4# b4# a5# b5# a6# b6#)))
 
-  ;; One 15-point Gauss-Kronrod panel on [a, b], writing (a, b, value, error) directly into heap record `dst`
-  ;; (zero Seg allocation, zero (values f64 f64) boxing, all arithmetic unboxed).
-  (def- gk15-into! ((f QuadFn) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
-    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (absf-m hw)) (fc (f c))
-           (u0 (f64* hw 0.991455371120812639206854697526329)) (u1 (f64* hw 0.949107912342758524526189684047851))
+  ;; Cold subnormal-safe 15-point scalar panel evaluator clamping every node strictly into [lo, hi].
+  (def- gk15-into-sub! ((f QuadFn) (a f64) (b f64) (lo f64) (hi f64) (c f64) (hw f64) (h !f64-vec) (dst i64)) -> !f64-vec
+    (let* ((u0 (f64* hw 0.991455371120812639206854697526329)) (u1 (f64* hw 0.949107912342758524526189684047851))
            (u2 (f64* hw 0.864864423359769072789712788640926)) (u3 (f64* hw 0.741531185599394439863864773280788))
            (u4 (f64* hw 0.586087235467691130294144845693013)) (u5 (f64* hw 0.405845151377397166906606412076961))
            (u6 (f64* hw 0.207784955007898467600689403773245))
-           (a0 (f (f64- c u0))) (b0 (f (f64+ c u0))) (a1 (f (f64- c u1))) (b1 (f (f64+ c u1)))
-           (a2 (f (f64- c u2))) (b2 (f (f64+ c u2))) (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
-           (a4 (f (f64- c u4))) (b4 (f (f64+ c u4))) (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
-           (a6 (f (f64- c u6))) (b6 (f (f64+ c u6))))
-      (gk15-finish! h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))
+           (ys (f64-vec-from-list
+                 (list (f (clamp-ab lo hi c))
+                       (f (clamp-ab lo hi (f64- c u0))) (f (clamp-ab lo hi (f64+ c u0)))
+                       (f (clamp-ab lo hi (f64- c u1))) (f (clamp-ab lo hi (f64+ c u1)))
+                       (f (clamp-ab lo hi (f64- c u2))) (f (clamp-ab lo hi (f64+ c u2)))
+                       (f (clamp-ab lo hi (f64- c u3))) (f (clamp-ab lo hi (f64+ c u3)))
+                       (f (clamp-ab lo hi (f64- c u4))) (f (clamp-ab lo hi (f64+ c u4)))
+                       (f (clamp-ab lo hi (f64- c u5))) (f (clamp-ab lo hi (f64+ c u5)))
+                       (f (clamp-ab lo hi (f64- c u6))) (f (clamp-ab lo hi (f64+ c u6))))))
+           (ve (gk15-panel-safe ys 0 a b))
+           (k (fxshl dst 2)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h k a) (fx+ k 1) b) (fx+ k 2) (car ve)) (fx+ k 3) (cdr ve))))
+
+  ;; One 15-point Gauss-Kronrod panel on [a, b], writing (a, b, value, error) directly into heap record `dst`
+  ;; (zero Seg allocation, zero (values f64 f64) boxing, all arithmetic unboxed; clamps subnormal samples into [a, b]).
+  (def- gk15-into! ((f QuadFn) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
+    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (absf-m hw)))
+      (if (f64< dh 1.0e-300)
+        (gk15-into-sub! f a b (if (f64< b a) b a) (if (f64< b a) a b) c hw h dst)
+        (let* ((fc (f c))
+               (u0 (f64* hw 0.991455371120812639206854697526329)) (u1 (f64* hw 0.949107912342758524526189684047851))
+               (u2 (f64* hw 0.864864423359769072789712788640926)) (u3 (f64* hw 0.741531185599394439863864773280788))
+               (u4 (f64* hw 0.586087235467691130294144845693013)) (u5 (f64* hw 0.405845151377397166906606412076961))
+               (u6 (f64* hw 0.207784955007898467600689403773245))
+               (a0 (f (f64- c u0))) (b0 (f (f64+ c u0))) (a1 (f (f64- c u1))) (b1 (f (f64+ c u1)))
+               (a2 (f (f64- c u2))) (b2 (f (f64+ c u2))) (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
+               (a4 (f (f64- c u4))) (b4 (f (f64+ c u4))) (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
+               (a6 (f (f64- c u6))) (b6 (f (f64+ c u6))))
+          (gk15-finish! h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))))
 
   ;; Pure single-store affine loop writing 15 abscissas c + hw * sgn_xgk[k] into xs[off + k] (auto-vectorizes to AVX2!).
   (def- fill-xs-avx! ((qtol &f64-vec) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec
     (if (fx>= k 15) xs
       (fill-xs-avx! qtol c hw (f64-vec-set xs (fx+ off k) (f64+ c (f64* hw (f64-vec-ref qtol (fx+ k 3))))) off (fx+ k 1))))
+
+  ;; Cold subnormal-safe abscissa writer clamping each sample c + hw * sgn_xgk[k] strictly into [lo, hi].
+  (def- fill-xs-clamp! ((qtol &f64-vec) (lo f64) (hi f64) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec
+    (if (fx>= k 15) xs
+      (let ((x0 (f64+ c (f64* hw (f64-vec-ref qtol (fx+ k 3))))))
+        (fill-xs-clamp! qtol lo hi c hw (f64-vec-set xs (fx+ off k) (clamp-ab lo hi x0)) off (fx+ k 1)))))
+
+  ;; Writes 15 abscissas for [a, b] into xs[off..off+14], using pure AVX2 on normal intervals and [lo, hi] clamping on subnormals.
+  (def- fill-xs! ((qtol &f64-vec) (a f64) (b f64) (c f64) (hw f64) (xs !f64-vec) (off i64)) -> !f64-vec
+    (if (f64< (absf-m hw) 1.0e-300)
+      (fill-xs-clamp! qtol (if (f64< b a) b a) (if (f64< b a) a b) c hw xs off 0)
+      (fill-xs-avx! qtol c hw xs off 0)))
 
   ;; Evaluates a 15-point GK15 panel from ys[off..off+14] into heap record dst.
   (def- gk15-from-ys-at! ((ys &f64-vec) (off i64) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
@@ -150,7 +205,7 @@
   (def gk15-vec ((f QuadVecFn) (a f64) (b f64)) -> (pair f64 f64)
     (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a)))
            (qtol (make-qtol 0.0 0.0 1))
-           (xs (fill-xs-avx! qtol c hw (f64-vec-make 15 0.0) 0 0))
+           (xs (fill-xs! qtol a b c hw (f64-vec-make 15 0.0) 0))
            (ys (f xs))
            ((tmp !f64-vec) (if (fx= (f64-vec-len ys) 15)
                              (gk15-from-ys-at! ys 0 a b (f64-vec-make 4 0.0) 0)
@@ -210,6 +265,210 @@
         (let* ((lim1 (fx+ limit 1)) (c2 (fxshl cap 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
           (hcopy! (f64-vec-make (fxshl ncap 2) 0.0) h 0 (fxshl n 2))))))
 
+  ;; Ensures the parallel subtree-sum vector st (2 lanes per heap node: [sub_val, sub_err]) has room for index n.
+  (def- ensure-st-cap ((st !f64-vec) (n i64) (limit i64)) -> !f64-vec
+    (let ((cap (fxshr (f64-vec-len st) 1)))
+      (if (fx< n cap) st
+        (let* ((lim1 (fx+ limit 1)) (c2 (fxshl cap 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
+          (hcopy! (f64-vec-make (fxshl ncap 1) 0.0) st 0 (fxshl n 1))))))
+
+  ;; Read-only O(log n) walk returning the final node index where `key` lands under max-error sift-down from i.
+  (def- sift-down-stop ((h &f64-vec) (base i64) (i i64) (n i64) (key f64)) -> i64
+    (let* ((l (fx+ (fxshl i 1) 1))
+           (r (fx+ l 1))
+           (c (if (and (fx< r n)
+                       (f64> (f64-vec-ref h (fx+ base (fx+ (fxshl r 2) 3)))
+                             (f64-vec-ref h (fx+ base (fx+ (fxshl l 2) 3)))))
+                r l)))
+      (if (and (fx< c n) (f64> (f64-vec-ref h (fx+ base (fx+ (fxshl c 2) 3))) key))
+        (sift-down-stop h base c n key)
+        i)))
+
+  ;; Narrows a non-negative < 2^60 u64 bitfield to strict i64 (inlined; always fixnum for IEEE 754 exp/mantissa fields).
+  (defmacro u64->fx (v) `(let ((x# ,v)) (if (fixnump x#) x# 0)))
+
+  ;; Adds `sgn * v * 2^sh-extra` (sgn in {-1, 1}, sh-extra in {0, 16}) into a 75-lane base-2^30 Kulisch superaccumulator.
+  ;; Limbs 0..70 hold unsigned 30-bit chunks after carry propagation, limb 71 is signed, and lanes 72..74 track multiset
+  ;; counts of (NaN, +Inf, -Inf); any unmatched non-finite removal sets sticky poison lane 72 = -1 (permanent NaN).
+  (def- kulisch-add-sh! ((acc !i64-vec) (v f64) (sgn i64) (sh-extra i64)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-ref acc 72) 0) acc)
+      ((not (f64= v v))
+       (let ((c (i64-vec-ref acc 72)))
+         (if (and (fx< sgn 0) (fx<= c 0))
+           (i64-vec-set acc 72 -1)
+           (i64-vec-set acc 72 (fx+ c sgn)))))
+      ((not (fin? v))
+       (let* ((idx (if (f64> v 0.0) 73 74))
+              (c (i64-vec-ref acc idx)))
+         (if (and (fx< sgn 0) (fx<= c 0))
+           (i64-vec-set acc 72 -1)
+           (i64-vec-set acc idx (fx+ c sgn)))))
+      ((f64= v 0.0) acc)
+      (t
+       (let* ((bits (f64->bits v))
+              (vneg (u64= (u64-shr bits (u64 63)) (u64 1)))
+              (eb (u64->fx (u64-and (u64-shr bits (u64 52)) (u64 2047))))
+              (mant (u64->fx (u64-and bits (u64 4503599627370495))))
+              (b (fx+ (if (fx= eb 0) 0 (fx- eb 1)) sh-extra))
+              (m (if (fx= eb 0) mant (fx+ 4503599627370496 mant)))
+              (eff-neg (if (fx< sgn 0) (not vneg) vneg))
+              (limb (fx/ b 30)) (sh (fxmod b 30)) (rem (fx- 30 sh))
+              (c0 (fxshl (fxand m (fx- (fxshl 1 rem) 1)) sh))
+              (m1 (fxshr m rem))
+              (c1 (fxand m1 1073741823))
+              (c2 (fxshr m1 30))
+              (l1 (fx+ limb 1)) (l2 (fx+ limb 2))
+              (a0 (i64-vec-ref acc limb)) (a1 (i64-vec-ref acc l1)) (a2 (i64-vec-ref acc l2)))
+         (if eff-neg
+           (i64-vec-set (i64-vec-set (i64-vec-set acc limb (fx- a0 c0)) l1 (fx- a1 c1)) l2 (fx- a2 c2))
+           (i64-vec-set (i64-vec-set (i64-vec-set acc limb (fx+ a0 c0)) l1 (fx+ a1 c1)) l2 (fx+ a2 c2)))))))
+
+  ;; Copies 72 limbs from borrowed Kulisch accumulator `src` into `dst` while propagating signed base-2^30 carries.
+  (def- kulisch-norm-copy! ((dst !i64-vec) (src &i64-vec) (k i64) (carry i64)) -> !i64-vec
+    (if (fx>= k 71)
+      (i64-vec-set dst 71 (fx+ (i64-vec-ref src 71) carry))
+      (let ((v (fx+ (i64-vec-ref src k) carry)))
+        (kulisch-norm-copy! (i64-vec-set dst k (fxand v 1073741823)) src (fx+ k 1) (fxshr v 30)))))
+
+  ;; Negates a normalized negative 72-limb base-2^30 accumulator into its exact positive magnitude in-place.
+  (def- kulisch-neg! ((mag !i64-vec) (k i64) (bor i64)) -> !i64-vec
+    (if (fx>= k 71)
+      (i64-vec-set mag 71 (fx- (fx- 0 (i64-vec-ref mag 71)) bor))
+      (let ((v (fx- (fx- 0 (i64-vec-ref mag k)) bor)))
+        (kulisch-neg! (i64-vec-set mag k (fxand v 1073741823)) (fx+ k 1) (fx- 0 (fxshr v 30))))))
+
+  ;; Highest nonzero limb index in [0..k] of non-negative 72-limb magnitude, or -1 if all zero.
+  (def- kulisch-hi-limb ((mag &i64-vec) (k i64)) -> i64
+    (cond
+      ((fx< k 0) -1)
+      ((not (fx= (i64-vec-ref mag k) 0)) k)
+      (t (kulisch-hi-limb mag (fx- k 1)))))
+
+  ;; Bit length of positive integer x < 2^30.
+  (def- kulisch-bitlen ((x i64) (n i64)) -> i64
+    (if (fx<= x 0) n (kulisch-bitlen (fxshr x 1) (fx+ n 1))))
+
+  ;; True iff any limb in mag[k..end) is nonzero (exact sticky-bit scan).
+  (def- kulisch-any-nz? ((mag &i64-vec) (k i64) (end i64)) -> bool
+    (cond
+      ((fx>= k end) nil)
+      ((not (fx= (i64-vec-ref mag k) 0)) t)
+      (t (kulisch-any-nz? mag (fx+ k 1) end))))
+
+  ;; Rounds exact non-negative 72-limb base-2^30 magnitude (in 2^-1074 units) with sign `neg` to IEEE 754 f64.
+  (def- kulisch-mag->f64 ((mag &i64-vec) (neg bool)) -> f64
+    (let ((inf (f64/ 1.0 0.0)))
+      (if (not (fx= (i64-vec-ref mag 71) 0))
+        (if neg (f64- 0.0 inf) inf)
+        (let ((hi (kulisch-hi-limb mag 70)))
+          (if (fx< hi 0)
+            0.0
+            (let ((msb (fx- (fx+ (fx* hi 30) (kulisch-bitlen (i64-vec-ref mag hi) 0)) 1)))
+              (if (fx>= msb 2098)
+                (if neg (f64- 0.0 inf) inf)
+                (let* ((sh (if (fx> msb 52) (fx- msb 52) 0))
+                       (sl (fx/ sh 30)) (sb (fxmod sh 30))
+                       (l0 (if (fx< sl 72) (i64-vec-ref mag sl) 0))
+                       (l1 (if (fx< (fx+ sl 1) 72) (i64-vec-ref mag (fx+ sl 1)) 0))
+                       (l2 (if (fx< (fx+ sl 2) 72) (i64-vec-ref mag (fx+ sl 2)) 0))
+                       (p0 (fxshr l0 sb))
+                       (p1 (fxshl l1 (fx- 30 sb)))
+                       (p2 (if (fx> sb 6) (fxshl l2 (fx- 60 sb)) 0))
+                       (sig0 (fx+ (fx+ p0 p1) p2))
+                       (inc (if (fx> sh 0)
+                              (let* ((ridx (fx- sh 1)) (rl (fx/ ridx 30)) (rb (fxmod ridx 30))
+                                     (rbit (fxand (fxshr (i64-vec-ref mag rl) rb) 1)))
+                                (if (fx= rbit 0)
+                                  nil
+                                  (or (not (fx= (fxand (i64-vec-ref mag rl) (fx- (fxshl 1 rb) 1)) 0))
+                                      (kulisch-any-nz? mag 0 rl)
+                                      (fx= (fxand sig0 1) 1))))
+                              nil))
+                       (sig1 (if inc (fx+ sig0 1) sig0))
+                       (carry-up (fx= sig1 9007199254740992))
+                       (sig2 (if carry-up 4503599627370496 sig1))
+                       (sh2 (if carry-up (fx+ sh 1) sh)))
+                  (if (and (fx= sh2 0) (fx< sig2 4503599627370496))
+                    (bits->f64 (u64-or (if neg (u64-shl (u64 1) (u64 63)) (u64 0)) (u64 sig2)))
+                    (let ((bexp (fx+ sh2 1)))
+                      (if (fx>= bexp 2047)
+                        (if neg (f64- 0.0 inf) inf)
+                        (bits->f64 (u64-or (if neg (u64-shl (u64 1) (u64 63)) (u64 0))
+                                           (u64-or (u64-shl (u64 bexp) (u64 52))
+                                                   (u64 (fx- sig2 4503599627370496))))))))))))))))
+
+  ;; Exact IEEE 754 round-to-nearest-even readout from a 75-lane Kulisch superaccumulator (respects signed NaN/+Inf/-Inf counts).
+  (def- kulisch-to-f64 ((acc &i64-vec)) -> f64
+    (if (fx< (i64-vec-len acc) 75)
+      (f64/ 0.0 0.0)
+      (let ((nan-c (i64-vec-ref acc 72))
+            (pinf-c (i64-vec-ref acc 73))
+            (ninf-c (i64-vec-ref acc 74)))
+        (cond
+          ((or (not (fx= nan-c 0)) (fx< pinf-c 0) (fx< ninf-c 0) (and (fx> pinf-c 0) (fx> ninf-c 0)))
+           (f64/ 0.0 0.0))
+          ((fx> pinf-c 0) (f64/ 1.0 0.0))
+          ((fx> ninf-c 0) (f64/ -1.0 0.0))
+          (t
+           (let (((norm !i64-vec) (kulisch-norm-copy! (i64-vec-make 72 0) acc 0 0)))
+             (if (fx< (i64-vec-ref norm 71) 0)
+               (kulisch-mag->f64 (kulisch-neg! norm 0 0) t)
+               (kulisch-mag->f64 norm nil))))))))
+
+  ;; Accumulates heap record values h[base + 4*i + 2] for i in [i, n) into 75-lane exact Kulisch accumulator `acc`.
+  (def- kulisch-build-loop! ((acc !i64-vec) (h &f64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      acc
+      (kulisch-build-loop! (kulisch-add-sh! acc (f64-vec-ref h (fx+ base (fx+ (fxshl i 2) 2))) 1 0)
+                           h base (fx+ i 1) n)))
+
+  ;; Restores exact IEEE 754 rounded (hi + lo) * 2^+16 for ANY arbitrary (hi, lo) (finite or non-finite, zero spurious NaN/overflow).
+  (def quad-restore-2p16 ((hi f64) (lo f64)) -> f64
+    (if (or (not (fin? hi)) (not (fin? lo)))
+      (f64+ hi lo)
+      (let ((hi16 (f64* hi 65536.0))
+            (lo16 (f64* lo 65536.0)))
+        (if (and (fin? hi16) (fin? lo16))
+          (f64+ hi16 lo16)
+          (kulisch-to-f64 (kulisch-add-sh! (kulisch-add-sh! (i64-vec-make 75 0) hi 1 16) lo 1 16))))))
+
+  ;; Exact IEEE 754 round-to-nearest-even sum of panel values over heap records [0, n) starting at lane `base`.
+  (def- exact-sum-vals ((h &f64-vec) (base i64) (n i64)) -> f64
+    (kulisch-to-f64 (kulisch-build-loop! (i64-vec-make 75 0) h base 0 n)))
+
+  ;; Recomputes pairwise subtree (val, err) sums in st[2*u..2*u+1] bottom-up along u -> parent(u) -> ... -> 0
+  ;; in strict O(log n) time (zero subtraction, zero O(n) rescan), for heap records starting at lane `base` (0 or 8).
+  (def- st-fixup-off! ((st !f64-vec) (h &f64-vec) (base i64) (u i64) (n i64)) -> !f64-vec
+    (let* ((ku (fx+ base (fxshl u 2)))
+           (l (fx+ (fxshl u 1) 1))
+           (r (fx+ l 1))
+           (lv (if (fx< l n) (f64-vec-ref st (fxshl l 1)) 0.0))
+           (le (if (fx< l n) (f64-vec-ref st (fx+ (fxshl l 1) 1)) 0.0))
+           (rv (if (fx< r n) (f64-vec-ref st (fxshl r 1)) 0.0))
+           (re (if (fx< r n) (f64-vec-ref st (fx+ (fxshl r 1) 1)) 0.0))
+           (sv (f64+ (f64-vec-ref h (fx+ ku 2)) (f64+ lv rv)))
+           (se (f64+ (f64-vec-ref h (fx+ ku 3)) (f64+ le re)))
+           (su (fxshl u 1))
+           ((st1 !f64-vec) (f64-vec-set (f64-vec-set st su sv) (fx+ su 1) se)))
+      (if (fx<= u 0) st1 (st-fixup-off! st1 h base (fxshr (fx- u 1) 1) n))))
+
+  ;; Builds pairwise subtree (val, err) sums in st[0..2*n) bottom-up in O(n).
+  (def- st-build-off! ((st !f64-vec) (h &f64-vec) (base i64) (u i64) (n i64)) -> !f64-vec
+    (if (fx< u 0)
+      st
+      (let* ((ku (fx+ base (fxshl u 2)))
+             (l (fx+ (fxshl u 1) 1))
+             (r (fx+ l 1))
+             (lv (if (fx< l n) (f64-vec-ref st (fxshl l 1)) 0.0))
+             (le (if (fx< l n) (f64-vec-ref st (fx+ (fxshl l 1) 1)) 0.0))
+             (rv (if (fx< r n) (f64-vec-ref st (fxshl r 1)) 0.0))
+             (re (if (fx< r n) (f64-vec-ref st (fx+ (fxshl r 1) 1)) 0.0))
+             (su (fxshl u 1)))
+        (st-build-off! (f64-vec-set (f64-vec-set st su (f64+ (f64-vec-ref h (fx+ ku 2)) (f64+ lv rv)))
+                                    (fx+ su 1) (f64+ (f64-vec-ref h (fx+ ku 3)) (f64+ le re)))
+                       h base (fx- u 1) n))))
+
   ;; Result for n subintervals (every bisection evaluates two 15-point panels, so neval = 15 (2 n - 1)).
   (def- result-of ((val f64) (err f64) (n i64) (status i64)) -> QuadResult
     (make-quadresult val err (fx* 15 (fx- (fxshl n 1) 1)) n status))
@@ -252,69 +511,90 @@
        (if (f64> re# (f64-vec-ref h# (fx+ (fxshl (fxshr (fx- n# 1) 1) 2) 3)))
          (sift-up h# n#) h#)))
 
-  ;; Adaptive subdivision loop for scalar integrand (6 params -> val and err stay unboxed f64 in XMM registers).
-  (def- adapt ((g QuadFn) (qtol f64-vec) (h !f64-vec) (n i64) (val f64) (err f64)) -> QuadResult
-    (let* ((epsabs (f64-vec-ref qtol 0)) (epsrel (f64-vec-ref qtol 1)) (limit (f64->int (f64-vec-ref qtol 2)))
-           (need-resum (or (not (and (fin? val) (fin? err))) (not (f64> err (tol-m epsabs epsrel val))) (fx>= n limit)))
-           (v0 (if need-resum (resum-val h 0 n 0.0) val))
-           (e0 (if need-resum (resum-err h 0 n 0.0) err)))
+  ;; Adaptive subdivision loop for scalar integrand with O(log n) pairwise subtree-sum tree st (strict O(n log n);
+  ;; switches once to an exact 75-lane Kulisch superaccumulator with O(1) incremental updates near +-DBL_MAX).
+  (def- adapt ((g QuadFn) (qtol f64-vec) (h !f64-vec) (st !f64-vec) (n i64) (kacc !i64-vec)) -> QuadResult
+    (let* ((epsabs (f64-vec-ref qtol 0))
+           (epsrel (f64-vec-ref qtol 1))
+           (limit (f64->int (f64-vec-ref qtol 2)))
+           (use-k (fx> (i64-vec-len kacc) 0))
+           (v0 (if use-k (kulisch-to-f64 kacc) (f64-vec-ref st 0)))
+           (e0 (f64-vec-ref st 1)))
       (cond
-        ((and need-resum (not (and (fin? v0) (fin? e0)))) (result-of v0 e0 n 3))
-        ((and need-resum (not (f64> e0 (tol-m epsabs epsrel v0)))) (result-of v0 e0 n 0))
-        ((and need-resum (fx>= n limit)) (result-of v0 e0 n 1))
+        ((and (not use-k) (fin? e0) (or (not (fin? v0)) (f64> (absf-u v0) 1.7e308)))
+         (let* (((ka1 !i64-vec) (kulisch-build-loop! (i64-vec-make 75 0) h 0 0 n))
+                (vchk (kulisch-to-f64 ka1)))
+           (if (fin? vchk) (adapt g qtol h st n ka1) (result-of vchk e0 n 3))))
+        ((not (and (fin? v0) (fin? e0))) (result-of v0 e0 n 3))
+        ((not (f64> e0 (tol-m epsabs epsrel v0))) (result-of v0 e0 n 0))
+        ((fx>= n limit) (result-of v0 e0 n 1))
         (t
-         (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1))
-                (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
+         (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1)) (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
                 (mid (f64+ (f64* 0.5 a) (f64* 0.5 b))))
            (if (or (not (f64> mid a)) (not (f64< mid b)) (f64= we 0.0))
-             (result-of (resum-val h 0 n 0.0) (resum-err h 0 n 0.0) n 2)
+             (result-of v0 e0 n 2)
              (let* (((h0 !f64-vec) (ensure-cap h n limit))
+                    ((st0 !f64-vec) (ensure-st-cap st n limit))
                     ((h1 !f64-vec) (gk15-into! g a mid h0 0))
                     (lv (f64-vec-ref h1 2)) (le (f64-vec-ref h1 3))
-                    ((h1s !f64-vec) (maybe-sift-down h1 n le))
+                    (nsd (and (fx> n 1) (or (f64> (f64-vec-ref h1 7) le) (and (fx> n 2) (f64> (f64-vec-ref h1 11) le)))))
+                    (p (if nsd (sift-down-stop h1 0 0 n le) 0))
+                    ((h1s !f64-vec) (if nsd (sift-down h1 0 n) h1))
+                    ((st1 !f64-vec) (if nsd (st-fixup-off! st0 h1s 0 p n) st0))
                     ((h2 !f64-vec) (gk15-into! g mid b h1s n))
-                    (kn (fxshl n 2)) (rv (f64-vec-ref h2 (fx+ kn 2))) (re (f64-vec-ref h2 (fx+ kn 3)))
+                    (rv (f64-vec-ref h2 (fx+ (fxshl n 2) 2)))
+                    (re (f64-vec-ref h2 (fx+ (fxshl n 2) 3)))
                     ((h3 !f64-vec) (maybe-sift-up h2 n re))
                     (n1 (fx+ n 1))
-                    (v1 (f64+ (f64- v0 wv) (f64+ lv rv)))
-                    (e1 (if (f64> we (f64* 0.25 e0)) (resum-err h3 0 n1 0.0) (f64+ (f64- e0 we) (f64+ le re)))))
-               (adapt g qtol h3 n1 v1 e1))))))))
+                    ((st2 !f64-vec) (st-fixup-off! st1 h3 0 n n1))
+                    ((ka1 !i64-vec) (if use-k (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! kacc wv -1 0) lv 1 0) rv 1 0) kacc)))
+               (adapt g qtol h3 st2 n1 ka1))))))))
 
-  ;; Adaptive subdivision loop for vectorized batch integrand (6 params -> val and err stay unboxed f64;
-  ;; evaluates both child panels = 30 nodes in ONE vectorized call, zero per-node boxing).
-  (def- adapt-vec ((g QuadVecFn) (qtol f64-vec) (h !f64-vec) (n i64) (val f64) (err f64)) -> QuadResult
-    (let* ((epsabs (f64-vec-ref qtol 0)) (epsrel (f64-vec-ref qtol 1)) (limit (f64->int (f64-vec-ref qtol 2)))
-           (need-resum (or (not (and (fin? val) (fin? err))) (not (f64> err (tol-m epsabs epsrel val))) (fx>= n limit)))
-           (v0 (if need-resum (resum-val h 0 n 0.0) val))
-           (e0 (if need-resum (resum-err h 0 n 0.0) err)))
+  ;; Adaptive subdivision loop for vectorized batch integrand with O(log n) subtree-sum tree st (strict O(n log n);
+  ;; evaluates both child panels = 30 nodes in ONE vectorized call and switches once to O(1) Kulisch near +-DBL_MAX).
+  (def- adapt-vec ((g QuadVecFn) (qtol f64-vec) (h !f64-vec) (st !f64-vec) (n i64) (kacc !i64-vec)) -> QuadResult
+    (let* ((epsabs (f64-vec-ref qtol 0))
+           (epsrel (f64-vec-ref qtol 1))
+           (limit (f64->int (f64-vec-ref qtol 2)))
+           (use-k (fx> (i64-vec-len kacc) 0))
+           (v0 (if use-k (kulisch-to-f64 kacc) (f64-vec-ref st 0)))
+           (e0 (f64-vec-ref st 1)))
       (cond
-        ((and need-resum (not (and (fin? v0) (fin? e0)))) (result-of v0 e0 n 3))
-        ((and need-resum (not (f64> e0 (tol-m epsabs epsrel v0)))) (result-of v0 e0 n 0))
-        ((and need-resum (fx>= n limit)) (result-of v0 e0 n 1))
+        ((and (not use-k) (fin? e0) (or (not (fin? v0)) (f64> (absf-u v0) 1.7e308)))
+         (let* (((ka1 !i64-vec) (kulisch-build-loop! (i64-vec-make 75 0) h 0 0 n))
+                (vchk (kulisch-to-f64 ka1)))
+           (if (fin? vchk) (adapt-vec g qtol h st n ka1) (result-of vchk e0 n 3))))
+        ((not (and (fin? v0) (fin? e0))) (result-of v0 e0 n 3))
+        ((not (f64> e0 (tol-m epsabs epsrel v0))) (result-of v0 e0 n 0))
+        ((fx>= n limit) (result-of v0 e0 n 1))
         (t
-         (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1))
-                (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
+         (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1)) (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
                 (mid (f64+ (f64* 0.5 a) (f64* 0.5 b))))
            (if (or (not (f64> mid a)) (not (f64< mid b)) (f64= we 0.0))
-             (result-of (resum-val h 0 n 0.0) (resum-err h 0 n 0.0) n 2)
+             (result-of v0 e0 n 2)
              (let* (((h0 !f64-vec) (ensure-cap h n limit))
+                    ((st0 !f64-vec) (ensure-st-cap st n limit))
                     (cl (f64+ (f64* 0.5 a) (f64* 0.5 mid))) (hwl (f64- (f64* 0.5 mid) (f64* 0.5 a)))
                     (cr (f64+ (f64* 0.5 mid) (f64* 0.5 b))) (hwr (f64- (f64* 0.5 b) (f64* 0.5 mid)))
-                    (xs (fill-xs-avx! qtol cr hwr (fill-xs-avx! qtol cl hwl (f64-vec-make 30 0.0) 0 0) 15 0))
+                    (xs (fill-xs! qtol mid b cr hwr (fill-xs! qtol a mid cl hwl (f64-vec-make 30 0.0) 0) 15))
                     (ys (g xs))
                     (ok-len (fx= (f64-vec-len ys) 30))
                     ((h1 !f64-vec) (if ok-len (gk15-from-ys-inline! ys 0 a mid h0 0)
                                               (hset h0 0 a mid (f64/ 0.0 0.0) (f64/ 0.0 0.0))))
                     (lv (f64-vec-ref h1 2)) (le (f64-vec-ref h1 3))
-                    ((h1s !f64-vec) (maybe-sift-down h1 n le))
+                    (nsd (and (fx> n 1) (or (f64> (f64-vec-ref h1 7) le) (and (fx> n 2) (f64> (f64-vec-ref h1 11) le)))))
+                    (p (if nsd (sift-down-stop h1 0 0 n le) 0))
+                    ((h1s !f64-vec) (if nsd (sift-down h1 0 n) h1))
+                    ((st1 !f64-vec) (if nsd (st-fixup-off! st0 h1s 0 p n) st0))
                     ((h2 !f64-vec) (if ok-len (gk15-from-ys-inline! ys 15 mid b h1s n)
                                               (hset h1s n mid b (f64/ 0.0 0.0) (f64/ 0.0 0.0))))
-                    (kn (fxshl n 2)) (rv (f64-vec-ref h2 (fx+ kn 2))) (re (f64-vec-ref h2 (fx+ kn 3)))
+                    (rv (f64-vec-ref h2 (fx+ (fxshl n 2) 2)))
+                    (re (f64-vec-ref h2 (fx+ (fxshl n 2) 3)))
                     ((h3 !f64-vec) (maybe-sift-up h2 n re))
                     (n1 (fx+ n 1))
-                    (v1 (f64+ (f64- v0 wv) (f64+ lv rv)))
-                    (e1 (if (f64> we (f64* 0.25 e0)) (resum-err h3 0 n1 0.0) (f64+ (f64- e0 we) (f64+ le re)))))
-               (adapt-vec g qtol h3 n1 v1 e1))))))))
+                    ((st2 !f64-vec) (st-fixup-off! st1 h3 0 n n1))
+                    ((ka1 !i64-vec) (if use-k (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! kacc wv -1 0) lv 1 0) rv 1 0) kacc)))
+               (adapt-vec g qtol h3 st2 n1 ka1))))))))
 
   ;; Maps u in (0, 1] -> x = a + (1-u)/u into out for semi-infinite [a, +Inf).
   (def- map-inf-hi! ((us &f64-vec) (xs !f64-vec) (a f64) (i i64) (n i64)) -> f64-vec
@@ -397,7 +677,8 @@
              ((not (and (fin? v0) (fin? e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
              ((not (f64> e0 tol)) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 0)))
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
-             (t (res/Ok (adapt g (make-qtol epsabs epsrel limit) h0 1 v0 e0)))))))))
+             (t (res/Ok (adapt g (make-qtol epsabs epsrel limit) h0
+                               (f64-vec-set (f64-vec-set (f64-vec-make (fxshl init-cap 1) 0.0) 0 v0) 1 e0) 1 (i64-vec-make 0 0))))))))))
 
   ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs) -> ys (evaluates 15 initial / 30 child nodes
   ;; per call with zero per-node f64 boxing; bit-identical semantics and error rules to `quad`).
@@ -442,7 +723,7 @@
                 (lim1 (fx+ limit 1)) (init-cap (if (fx< 32 lim1) 32 lim1))
                 (qtol (make-qtol epsabs epsrel limit))
                 (c0 (f64+ (f64* 0.5 lo) (f64* 0.5 hi))) (hw0 (f64- (f64* 0.5 hi) (f64* 0.5 lo)))
-                (xs0 (fill-xs-avx! qtol c0 hw0 (f64-vec-make 15 0.0) 0 0))
+                (xs0 (fill-xs! qtol lo hi c0 hw0 (f64-vec-make 15 0.0) 0))
                 (ys0 (g xs0))
                 ((h0 !f64-vec) (if (fx= (f64-vec-len ys0) 15)
                                  (gk15-from-ys-at! ys0 0 lo hi (f64-vec-make (fxshl init-cap 2) 0.0) 0)
@@ -453,7 +734,8 @@
              ((not (and (fin? v0) (fin? e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
              ((not (f64> e0 tol)) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 0)))
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
-             (t (res/Ok (adapt-vec g qtol h0 1 v0 e0)))))))))
+             (t (res/Ok (adapt-vec g qtol h0
+                                   (f64-vec-set (f64-vec-set (f64-vec-make (fxshl init-cap 1) 0.0) 0 v0) 1 e0) 1 (i64-vec-make 0 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared AVX2 GK15 helpers & compile-time specialization macro `define-quad-avx`
@@ -478,6 +760,30 @@
                      -0.207784955007898467600689403773245 0.207784955007898467600689403773245
                      0.0)
                0))
+
+  ;; Inline O(1) check that `tab` matches the canonical 15 GK15 abscissae (lanes 0..14, exact +0.0 at lane 0; lane 15 is padding).
+  (defmacro gk15-tab-ok-m (tab)
+    `(let ((t# ,tab))
+       (and (fx= (f64-vec-len t#) 16)
+            (u64= (f64->bits (f64-vec-ref t# 0)) (u64 0))
+            (f64= (f64-vec-ref t# 1) -0.991455371120812639206854697526329)
+            (f64= (f64-vec-ref t# 2) 0.991455371120812639206854697526329)
+            (f64= (f64-vec-ref t# 3) -0.949107912342758524526189684047851)
+            (f64= (f64-vec-ref t# 4) 0.949107912342758524526189684047851)
+            (f64= (f64-vec-ref t# 5) -0.864864423359769072789712788640926)
+            (f64= (f64-vec-ref t# 6) 0.864864423359769072789712788640926)
+            (f64= (f64-vec-ref t# 7) -0.741531185599394439863864773280788)
+            (f64= (f64-vec-ref t# 8) 0.741531185599394439863864773280788)
+            (f64= (f64-vec-ref t# 9) -0.586087235467691130294144845693013)
+            (f64= (f64-vec-ref t# 10) 0.586087235467691130294144845693013)
+            (f64= (f64-vec-ref t# 11) -0.405845151377397166906606412076961)
+            (f64= (f64-vec-ref t# 12) 0.405845151377397166906606412076961)
+            (f64= (f64-vec-ref t# 13) -0.207784955007898467600689403773245)
+            (f64= (f64-vec-ref t# 14) 0.207784955007898467600689403773245))))
+
+  ;; Verifies in O(1) that `tab` matches the canonical 15 GK15 abscissae (lanes 0..14, exact +0.0 at lane 0; lane 15 is padding).
+  (def gk15-nodes16-ok? ((tab &f64-vec)) -> bool
+    (gk15-tab-ok-m tab))
 
   ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd).
   (defmacro dev2-at (w ys i j mean)
@@ -543,6 +849,135 @@
                  (fl (f64* 1.1102230246251565e-14 resabs)))
             (if (and (f64> resabs 2.004168360008973e-294) (f64> fl e1)) fl e1))))))
 
+  ;; Checks finiteness and computes max |ys[off..off+14]| (-1.0 if any lane is non-finite).
+  (def- ys-max-abs15 ((ys &f64-vec) (off i64) (k i64) (mx f64)) -> f64
+    (if (fx>= k 15)
+      mx
+      (let ((v (f64-vec-ref ys (fx+ off k))))
+        (if (fin? v)
+          (let ((av (absf-m v))) (ys-max-abs15 ys off (fx+ k 1) (if (f64> av mx) av mx)))
+          -1.0))))
+
+  ;; Scales 15 lanes ys[off..off+14] by exact power-of-two factor sc into dst[0..14].
+  (def- ys-scale15! ((dst !f64-vec) (ys &f64-vec) (off i64) (sc f64) (k i64)) -> !f64-vec
+    (if (fx>= k 15) dst
+      (ys-scale15! (f64-vec-set dst k (f64* (f64-vec-ref ys (fx+ off k)) sc)) ys off sc (fx+ k 1))))
+
+  ;; Combines a scaled unnormalized GK15 quantity x with interval width (d, hw-raw) and inverse scale inv-sc
+  ;; without subnormal underflow or intermediate overflow.
+  (def- gk15-scale-width ((x f64) (d f64) (hw-raw f64) (inv-sc f64)) -> f64
+    (cond
+      ((and (fin? d) (f64< d 1.0e-300))
+       (if (f64> inv-sc 1.0)
+         (f64* x (f64* 0.5 (f64* d inv-sc)))
+         (f64* (f64* (f64* x 0.5) d) inv-sc)))
+      ((or (and (f64> inv-sc 1.0) (f64< hw-raw 1.0)) (and (f64< inv-sc 1.0) (f64> hw-raw 1.0)))
+       (f64* x (f64* hw-raw inv-sc)))
+      (t (f64* (f64* x hw-raw) inv-sc))))
+
+  ;; Computes 2^+512-upscaled GK15 value from symmetric pairs when all 8 pair sums satisfy |p_k| < 1e-150
+  ;; (handles subnormal center/pairs alongside huge cancelling outer pairs like [bits->f64(1), 1e308, -1e308, ...]).
+  (def- gk15-val-pairs-up ((ys &f64-vec) (off i64) (sup f64)) -> f64
+    (let* ((p0 (f64-vec-ref ys off))
+           (p1 (f64+ (f64-vec-ref ys (fx+ off 1)) (f64-vec-ref ys (fx+ off 2))))
+           (p2 (f64+ (f64-vec-ref ys (fx+ off 3)) (f64-vec-ref ys (fx+ off 4))))
+           (p3 (f64+ (f64-vec-ref ys (fx+ off 5)) (f64-vec-ref ys (fx+ off 6))))
+           (p4 (f64+ (f64-vec-ref ys (fx+ off 7)) (f64-vec-ref ys (fx+ off 8))))
+           (p5 (f64+ (f64-vec-ref ys (fx+ off 9)) (f64-vec-ref ys (fx+ off 10))))
+           (p6 (f64+ (f64-vec-ref ys (fx+ off 11)) (f64-vec-ref ys (fx+ off 12))))
+           (p7 (f64+ (f64-vec-ref ys (fx+ off 13)) (f64-vec-ref ys (fx+ off 14))))
+           (m01 (let ((a (absf-m p0)) (b (absf-m p1))) (if (f64> a b) a b)))
+           (m23 (let ((a (absf-m p2)) (b (absf-m p3))) (if (f64> a b) a b)))
+           (m45 (let ((a (absf-m p4)) (b (absf-m p5))) (if (f64> a b) a b)))
+           (m67 (let ((a (absf-m p6)) (b (absf-m p7))) (if (f64> a b) a b)))
+           (m03 (if (f64> m01 m23) m01 m23))
+           (m47 (if (f64> m45 m67) m45 m67))
+           (mp (if (f64> m03 m47) m03 m47)))
+      (if (and (fin? mp) (f64< mp 1.0e-150))
+        (f64+ (f64+ (f64+ (f64* (f64* p0 sup) 0.209482141084727828012999174891714)
+                          (f64* (f64* p1 sup) 0.022935322010529224963732008058970))
+                    (f64+ (f64* (f64* p2 sup) 0.063092092629978553290700663189204)
+                          (f64* (f64* p3 sup) 0.104790010322250183839876322541518)))
+              (f64+ (f64+ (f64* (f64* p4 sup) 0.140653259715525918745189590510238)
+                          (f64* (f64* p5 sup) 0.169004726639267902826583426598550))
+                    (f64+ (f64* (f64* p6 sup) 0.190350578064785409913256402421014)
+                          (f64* (f64* p7 sup) 0.204432940075298892414161999234649))))
+        (f64/ 0.0 0.0))))
+
+  ;; Cold overflow- and subnormal-safe 15-point GK15 evaluator from ys[off..off+14] on [a, b].
+  ;; Uses exact power-of-two scaling (2^-512 / 2^+512) and full subnormal width d = hi - lo so subnormal intervals
+  ;; like [0, bits->f64(1)] and extreme finite integrands like 1e308 on [0, 1e-3] stay exact without hot-path cost.
+  ;; Preserves exact finite unscaled value (or upscaled symmetric-pair value) when 2^-512 scaling is used for error safety.
+  (def gk15-panel-safe ((ys &f64-vec) (off i64) (a f64) (b f64)) -> (pair f64 f64)
+    (if (or (fx< off 0) (fx> off (fx- (f64-vec-len ys) 15)) (not (fin? a)) (not (fin? b)))
+      (cons (f64/ 0.0 0.0) (f64/ 0.0 0.0))
+      (let ((ymax (ys-max-abs15 ys off 0 0.0)))
+        (cond
+          ((f64< ymax 0.0) (cons (f64/ 0.0 0.0) (f64/ 0.0 0.0)))
+          ((or (f64= a b) (f64= ymax 0.0)) (cons 0.0 0.0))
+          (t
+           (let* ((flip (f64< b a)) (lo (if flip b a)) (hi (if flip a b))
+                  (d (f64- hi lo)) (hw-raw (f64- (f64* 0.5 hi) (f64* 0.5 lo)))
+                  (s-dn (bits->f64 (u64-shl (u64 511) (u64 52))))
+                  (s-up (bits->f64 (u64-shl (u64 1535) (u64 52))))
+                  (sc (cond ((f64> ymax 1.0e150) s-dn) ((f64< ymax 1.0e-150) s-up) (t 1.0)))
+                  (inv-sc (cond ((f64> ymax 1.0e150) s-up) ((f64< ymax 1.0e-150) s-dn) (t 1.0)))
+                  (ys2 (ys-scale15! (f64-vec-make 16 0.0) ys off sc 0))
+                  (resk (gk15-val-at ys2 0))
+                  (fc (f64-vec-ref ys2 0))
+                  (resg (f64+ (f64+ (f64* fc 0.417959183673469387755102040816327)
+                                    (f64* 0.129484966168869693270611432679082 (f64+ (f64-vec-ref ys2 3) (f64-vec-ref ys2 4))))
+                              (f64+ (f64* 0.279705391489276667901467771423780 (f64+ (f64-vec-ref ys2 7) (f64-vec-ref ys2 8)))
+                                    (f64* 0.381830050505118944950369775488975 (f64+ (f64-vec-ref ys2 11) (f64-vec-ref ys2 12))))))
+                  (mean (f64* resk 0.5))
+                  (asc (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (absf-m (f64- fc mean)))
+                                         (dev2-at 0.022935322010529224963732008058970 ys2 1 2 mean))
+                                   (f64+ (dev2-at 0.063092092629978553290700663189204 ys2 3 4 mean)
+                                         (dev2-at 0.104790010322250183839876322541518 ys2 5 6 mean)))
+                             (f64+ (f64+ (dev2-at 0.140653259715525918745189590510238 ys2 7 8 mean)
+                                         (dev2-at 0.169004726639267902826583426598550 ys2 9 10 mean))
+                                   (f64+ (dev2-at 0.190350578064785409913256402421014 ys2 11 12 mean)
+                                         (dev2-at 0.204432940075298892414161999234649 ys2 13 14 mean)))))
+                  (ra (gk15-abs15 ys2 (gk15-weights16) 0 0.0))
+                  (e0 (absf-m (f64- resk resg)))
+                  (e1r (if (and (not (f64= asc 0.0)) (not (f64= e0 0.0)))
+                         (let ((e200 (f64* 200.0 e0)))
+                           (if (f64< e200 asc) (f64* e200 (f64sqrt (f64/ e200 asc))) asc))
+                         e0))
+                  (vabs
+                   (if (not (f64> sc 1.0))
+                     (let ((rk-raw (if (f64< sc 1.0) (gk15-val-at ys off) resk)))
+                       (if (fin? rk-raw)
+                         (let ((vup (if (f64< (absf-m rk-raw) 1.0e-288)
+                                      (gk15-val-pairs-up ys off s-up)
+                                      (f64/ 0.0 0.0))))
+                           (if (fin? vup)
+                             (gk15-scale-width vup d hw-raw s-dn)
+                             (let ((vr (if (and (fin? d) (f64< d 1.0e-300))
+                                         (f64* (f64* rk-raw 0.5) d)
+                                         (f64* rk-raw hw-raw))))
+                               (if (fin? vr) vr (gk15-scale-width resk d hw-raw inv-sc)))))
+                         (gk15-scale-width resk d hw-raw inv-sc)))
+                     (gk15-scale-width resk d hw-raw inv-sc)))
+                  (val (if flip (f64- 0.0 vabs) vabs))
+                  (e1 (gk15-scale-width e1r d hw-raw inv-sc))
+                  (resabs (gk15-scale-width ra d hw-raw inv-sc))
+                  (fl (cond
+                        ((not (fin? resabs))
+                         (gk15-scale-width (f64* 1.1102230246251565e-14 ra) d hw-raw inv-sc))
+                        ((f64> resabs 2.004168360008973e-294) (f64* 1.1102230246251565e-14 resabs))
+                        (t 0.0))))
+             (cons val (if (f64> fl e1) fl e1))))))))
+
+  ;; Cold helper writing overflow-/subnormal-safe GK15 (val, err) from ys[off..off+14] on [a, b] into h[slot+2..slot+3]
+  ;; (no-op on OOB, overflow-safe bounds check) so define-quad-avx keeps its hot path 100% unboxed with zero cons allocation.
+  (def gk15-panel-safe-at! ((h !f64-vec) (slot i64) (ys &f64-vec) (off i64) (a f64) (b f64)) -> !f64-vec
+    (let ((hl (f64-vec-len h)))
+      (if (or (fx< slot 0) (fx< hl 4) (fx> slot (fx- hl 4)))
+        h
+        (let ((ve (gk15-panel-safe ys off a b)))
+          (f64-vec-set (f64-vec-set h (fx+ slot 2) (car ve)) (fx+ slot 3) (cdr ve))))))
+
   ;; Swaps headered-heap records i and j (records start at lane 8: k = 8 + 4*i).
   (def- hdr-swap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
     (hdr-swap-loop h (fx+ 8 (fxshl i 2)) (fx+ 8 (fxshl j 2)) 0))
@@ -574,6 +1009,73 @@
       (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         h
         (hdr-sift-down-loop h i n))))
+
+  ;; Returns the O(log n) stopping node index of max-error sift-down of `key` from i among n headered records (0 on OOB).
+  (def quad-hdr-sift-down-stop ((h &f64-vec) (i i64) (n i64) (key f64)) -> i64
+    (let ((hl (f64-vec-len h)))
+      (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
+        0
+        (sift-down-stop h 8 i n key))))
+
+  ;; Recursive scan returning t iff any of ys[off+k..off+14] is nonzero (including subnormals and NaN).
+  (def- ys-any-nz15-loop ((ys &f64-vec) (off i64) (k i64)) -> bool
+    (cond
+      ((fx>= k 15) nil)
+      ((not (f64= (f64-vec-ref ys (fx+ off k)) 0.0)) t)
+      (t (ys-any-nz15-loop ys off (fx+ k 1)))))
+
+  ;; Returns t iff any of the 15 samples ys[off..off+14] is nonzero (t on OOB so callers fall back safely).
+  (def quad-ys-any-nz? ((ys &f64-vec) (off i64)) -> bool
+    (if (or (fx< off 0) (fx> off (fx- (f64-vec-len ys) 15)))
+      t
+      (ys-any-nz15-loop ys off 0)))
+
+  ;; Updates pairwise subtree (val, err) sums in st along u -> parent(u) -> ... -> 0 for an 8-lane-headered heap (no-op on OOB).
+  (def quad-hdr-st-fixup! ((st !f64-vec) (h &f64-vec) (u i64) (n i64)) -> !f64-vec
+    (let ((hl (f64-vec-len h)) (sl (f64-vec-len st)))
+      (if (or (fx< u 0) (fx<= n u) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)) (fx> n (fxshr sl 1)))
+        st
+        (st-fixup-off! st h 8 u n))))
+
+  ;; Builds pairwise subtree (val, err) sums in st[0..2*n) bottom-up for an 8-lane-headered heap in O(n) (no-op on OOB).
+  (def quad-hdr-st-build! ((st !f64-vec) (h &f64-vec) (n i64)) -> !f64-vec
+    (let ((hl (f64-vec-len h)) (sl (f64-vec-len st)))
+      (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)) (fx> n (fxshr sl 1)))
+        st
+        (st-build-off! st h 8 (fx- n 1) n))))
+
+  ;; Exact IEEE 754 round-to-nearest-even sum of values in an 8-lane-headered heap [0, n)
+  ;; (+Inf/-Inf when all non-finite panels share one sign; NaN on OOB, NaN, or mixed +Inf/-Inf).
+  (def quad-hdr-safe-sum-val ((h &f64-vec) (n i64)) -> f64
+    (let ((hl (f64-vec-len h)))
+      (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
+        (f64/ 0.0 0.0)
+        (exact-sum-vals h 8 n))))
+
+  ;; Inactive 0-lane sentinel QuadKulisch handle used by define-quad-avx tree mode until +-DBL_MAX escalation.
+  (def quad-kulisch-empty () -> QuadKulisch (make-quadkulisch (i64-vec-make 0 0)))
+
+  ;; True iff opaque QuadKulisch handle `acc` holds an active 75-lane exact superaccumulator.
+  (def quad-kulisch-active? ((acc &QuadKulisch)) -> bool (fx> (i64-vec-len (quadkulisch-val acc)) 0))
+
+  ;; Builds an opaque 75-lane exact Kulisch superaccumulator over an 8-lane-headered heap [0, n) (returns inactive sentinel on OOB).
+  (def quad-hdr-kulisch-build ((h &f64-vec) (n i64)) -> QuadKulisch
+    (let ((hl (f64-vec-len h)))
+      (make-quadkulisch
+        (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
+          (i64-vec-make 0 0)
+          (kulisch-build-loop! (i64-vec-make 75 0) h 8 0 n)))))
+
+  ;; O(1) incremental Kulisch update replacing `old-v` with children `lv` + `rv` (no-op on inactive empty handle).
+  (def quad-hdr-kulisch-step! ((acc QuadKulisch) (old-v f64) (lv f64) (rv f64)) -> QuadKulisch
+    (let (((v !i64-vec) (quadkulisch-val acc)))
+      (make-quadkulisch
+        (if (fx< (i64-vec-len v) 75)
+          v
+          (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! v old-v -1 0) lv 1 0) rv 1 0)))))
+
+  ;; O(1) exact IEEE 754 round-to-nearest-even f64 readout from an opaque QuadKulisch handle (NaN if inactive/corrupt).
+  (def quad-hdr-kulisch-val ((acc &QuadKulisch)) -> f64 (kulisch-to-f64 (quadkulisch-val acc)))
 
   ;; Inner sum loop for headered-heap record values [i, n).
   (def- hdr-resum-val-loop ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
@@ -644,234 +1146,457 @@
       (let* ((v (f64-vec-ref ys i)) (nv (f64- 0.0 v)))
         (gk15-abs15 ys w (fx+ i 1) (f64+ acc (f64* (f64-vec-ref w i) (if (f64> v nv) v nv)))))))
 
-  ;; Cold QUADPACK roundoff-floor helper for define-quad-avx (returns fl if resabs > uflow else 0.0; only 3 f64 params so zero boxing).
-  (defmacro gk15-floor-body (ys resk asc dh)
-    `(let* ((__qf_d14 (f64-vec-ref ,ys 14)) (__qf_fc (f64-vec-ref ,ys 0))
-            (__qf_ra (if (and (f64= (f64- ,resk ,resk) 0.0) (not (f64< ,resk 0.0))
-                              (or (and (f64> ,resk 1.0e-300) (not (f64> ,asc (f64* 0.01146766 ,resk))))
-                                  (not (f64< (let* ((__qm0 (if (f64< __qf_fc (f64-vec-ref ,ys 1)) __qf_fc (f64-vec-ref ,ys 1)))
-                                                    (__qm1 (if (f64< (f64-vec-ref ,ys 2) (f64-vec-ref ,ys 3)) (f64-vec-ref ,ys 2) (f64-vec-ref ,ys 3)))
-                                                    (__qm2 (if (f64< (f64-vec-ref ,ys 4) (f64-vec-ref ,ys 5)) (f64-vec-ref ,ys 4) (f64-vec-ref ,ys 5)))
-                                                    (__qm3 (if (f64< (f64-vec-ref ,ys 6) (f64-vec-ref ,ys 7)) (f64-vec-ref ,ys 6) (f64-vec-ref ,ys 7)))
-                                                    (__qm4 (if (f64< (f64-vec-ref ,ys 8) (f64-vec-ref ,ys 9)) (f64-vec-ref ,ys 8) (f64-vec-ref ,ys 9)))
-                                                    (__qm5 (if (f64< (f64-vec-ref ,ys 10) (f64-vec-ref ,ys 11)) (f64-vec-ref ,ys 10) (f64-vec-ref ,ys 11)))
-                                                    (__qm6 (if (f64< (f64-vec-ref ,ys 12) (f64-vec-ref ,ys 13)) (f64-vec-ref ,ys 12) (f64-vec-ref ,ys 13)))
-                                                    (__qm01 (if (f64< __qm0 __qm1) __qm0 __qm1)) (__qm23 (if (f64< __qm2 __qm3) __qm2 __qm3))
-                                                    (__qm45 (if (f64< __qm4 __qm5) __qm4 __qm5)) (__qm67 (if (f64< __qm6 __qf_d14) __qm6 __qf_d14))
-                                                    (__qma (if (f64< __qm01 __qm23) __qm01 __qm23)) (__qmb (if (f64< __qm45 __qm67) __qm45 __qm67)))
-                                               (if (f64< __qma __qmb) __qma __qmb))
-                                             0.0))))
-                       (f64+ ,resk 0.0)
-                       (f64+ (f64+ (f64+ (absf-m (f64* __qf_fc 0.209482141084727828012999174891714))
-                                         (abs2-at 0.022935322010529224963732008058970 ,ys 1 2))
-                                   (f64+ (abs2-at 0.063092092629978553290700663189204 ,ys 3 4)
-                                         (abs2-at 0.104790010322250183839876322541518 ,ys 5 6)))
-                             (f64+ (f64+ (abs2-at 0.140653259715525918745189590510238 ,ys 7 8)
-                                         (abs2-at 0.169004726639267902826583426598550 ,ys 9 10))
-                                   (f64+ (abs2-at 0.190350578064785409913256402421014 ,ys 11 12)
-                                         (abs2-at 0.204432940075298892414161999234649 ,ys 13 14))))))
-            (__qf_resabs (f64* ,dh __qf_ra)))
-       (if (f64> __qf_resabs 2.004168360008973e-294) (f64* 1.1102230246251565e-14 __qf_resabs) 0.0)))
+  ;; Branchless min evaluating each operand once (lowers to single minsd with zero duplicate loads).
+  (defmacro min2-u (a b)
+    `(let ((__m2_a ,a) (__m2_b ,b)) (if (f64< __m2_a __m2_b) __m2_a __m2_b)))
 
-  ;; 15-point GK15 Kronrod value reduction with dominating ys[14] bounds check (eliminates all 14 remaining checks).
-  (defmacro gk15-val-body (ys)
-    `(let ((__qv_y14 (f64-vec-ref ,ys 14)))
-       (f64+ (f64+ (f64+ (f64* (f64-vec-ref ,ys 0) 0.209482141084727828012999174891714)
-                         (f64* 0.022935322010529224963732008058970 (f64+ (f64-vec-ref ,ys 1) (f64-vec-ref ,ys 2))))
-                   (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (f64-vec-ref ,ys 3) (f64-vec-ref ,ys 4)))
-                         (f64* 0.104790010322250183839876322541518 (f64+ (f64-vec-ref ,ys 5) (f64-vec-ref ,ys 6)))))
-             (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (f64-vec-ref ,ys 7) (f64-vec-ref ,ys 8)))
-                         (f64* 0.169004726639267902826583426598550 (f64+ (f64-vec-ref ,ys 9) (f64-vec-ref ,ys 10))))
-                   (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (f64-vec-ref ,ys 11) (f64-vec-ref ,ys 12)))
-                         (f64* 0.204432940075298892414161999234649 (f64+ (f64-vec-ref ,ys 13) __qv_y14)))))))
+  ;; Cold QUADPACK roundoff-floor tail-call helper returning max(fl, e1) at compile-time offset `off` (0 or 16).
+  (defmacro gk15-floor-body (ys off resk asc dh e1)
+    (let ((o0 off) (o1 (+ off 1)) (o2 (+ off 2)) (o3 (+ off 3)) (o4 (+ off 4))
+          (o5 (+ off 5)) (o6 (+ off 6)) (o7 (+ off 7)) (o8 (+ off 8)) (o9 (+ off 9))
+          (o10 (+ off 10)) (o11 (+ off 11)) (o12 (+ off 12)) (o13 (+ off 13)) (o14 (+ off 14)))
+      `(let* ((__qf_d14 (f64-vec-ref ,ys ,o14)) (__qf_fc (f64-vec-ref ,ys ,o0))
+              (__qf_ra (if (and (f64= (f64- ,resk ,resk) 0.0) (not (f64< ,resk 0.0))
+                                (or (and (f64> ,resk 1.0e-300) (not (f64> ,asc (f64* ,resk 0.01146766))))
+                                    (not (f64< (let* ((__qm0 (min2-u __qf_fc (f64-vec-ref ,ys ,o1)))
+                                                      (__qm1 (min2-u (f64-vec-ref ,ys ,o2) (f64-vec-ref ,ys ,o3)))
+                                                      (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o4)))
+                                                      (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o5)))
+                                                      (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o6)))
+                                                      (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o7)))
+                                                      (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o8)))
+                                                      (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o9)))
+                                                      (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o10)))
+                                                      (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o11)))
+                                                      (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o12)))
+                                                      (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o13)))
+                                                      (__qm0 (min2-u __qm0 __qf_d14)))
+                                                 (min2-u __qm0 __qm1))
+                                               0.0))))
+                         (f64+ ,resk 0.0)
+                         (f64+ (f64+ (f64+ (absf-m (f64* __qf_fc 0.209482141084727828012999174891714))
+                                           (abs2-at 0.022935322010529224963732008058970 ,ys ,o1 ,o2))
+                                     (f64+ (abs2-at 0.063092092629978553290700663189204 ,ys ,o3 ,o4)
+                                           (abs2-at 0.104790010322250183839876322541518 ,ys ,o5 ,o6)))
+                               (f64+ (f64+ (abs2-at 0.140653259715525918745189590510238 ,ys ,o7 ,o8)
+                                           (abs2-at 0.169004726639267902826583426598550 ,ys ,o9 ,o10))
+                                     (f64+ (abs2-at 0.190350578064785409913256402421014 ,ys ,o11 ,o12)
+                                           (abs2-at 0.204432940075298892414161999234649 ,ys ,o13 ,o14))))))
+              (__qf_resabs (f64* ,dh __qf_ra))
+              (__qf_fl (if (f64> __qf_resabs 2.004168360008973e-294) (f64* __qf_resabs 1.1102230246251565e-14) 0.0)))
+         (if (f64> __qf_fl ,e1) __qf_fl ,e1))))
 
-  ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd, unboxed inputs).
+  ;; 15-point GK15 Kronrod value reduction at compile-time offset `off` (0 or 16) with 1 dominating BCE load.
+  (defmacro gk15-val-body (ys off)
+    (let ((o0 off) (o1 (+ off 1)) (o2 (+ off 2)) (o3 (+ off 3)) (o4 (+ off 4))
+          (o5 (+ off 5)) (o6 (+ off 6)) (o7 (+ off 7)) (o8 (+ off 8)) (o9 (+ off 9))
+          (o10 (+ off 10)) (o11 (+ off 11)) (o12 (+ off 12)) (o13 (+ off 13)) (o14 (+ off 14)))
+      `(let ((__qv_y14 (f64-vec-ref ,ys ,o14)))
+         (f64+ (f64+ (f64+ (f64* (f64-vec-ref ,ys ,o0) 0.209482141084727828012999174891714)
+                           (f64* (f64+ (f64-vec-ref ,ys ,o1) (f64-vec-ref ,ys ,o2)) 0.022935322010529224963732008058970))
+                     (f64+ (f64* (f64+ (f64-vec-ref ,ys ,o3) (f64-vec-ref ,ys ,o4)) 0.063092092629978553290700663189204)
+                           (f64* (f64+ (f64-vec-ref ,ys ,o5) (f64-vec-ref ,ys ,o6)) 0.104790010322250183839876322541518)))
+               (f64+ (f64+ (f64* (f64+ (f64-vec-ref ,ys ,o7) (f64-vec-ref ,ys ,o8)) 0.140653259715525918745189590510238)
+                           (f64* (f64+ (f64-vec-ref ,ys ,o9) (f64-vec-ref ,ys ,o10)) 0.169004726639267902826583426598550))
+                     (f64+ (f64* (f64+ (f64-vec-ref ,ys ,o11) (f64-vec-ref ,ys ,o12)) 0.190350578064785409913256402421014)
+                           (f64* (f64+ (f64-vec-ref ,ys ,o13) __qv_y14) 0.204432940075298892414161999234649)))))))
+
+  ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd, dead sum on LHS for 2-op SSE).
   (defmacro dev2-u (w ys i j mean)
-    `(let ((m# ,mean)) (f64* ,w (f64+ (absf-u (f64- (f64-vec-ref ,ys ,i) m#)) (absf-u (f64- (f64-vec-ref ,ys ,j) m#))))))
+    `(let ((m# ,mean)) (f64* (f64+ (absf-u (f64- (f64-vec-ref ,ys ,i) m#)) (absf-u (f64- (f64-vec-ref ,ys ,j) m#))) ,w)))
 
-  ;; Hot GK15 error estimator with inline constant weights, dominating ys[14] bounds check, exact QUADPACK floor-dominance
-  ;; fast path (skips asc/div/sqrt whenever e200 < 1e-14*resk OR e200^3 < 0.98*asc_lb*fl0^2 using the exact lower bound
-  ;; asc >= w3*|y4-y3| from already-loaded Gauss samples y3/y4, plus all 15 samples >= 0 so floor = 50*eps*dh*resk >= e1),
-  ;; zero redundant f64+0.0 in absf-u, and out-of-line cold floor helper gfl.
-  (defmacro gk15-err-body (ys resk dh gfl)
-    `(let* ((__qp_y14 (f64-vec-ref ,ys 14)) (__qp_fc (f64-vec-ref ,ys 0))
-            (__qp_y3 (f64-vec-ref ,ys 3)) (__qp_y4 (f64-vec-ref ,ys 4))
-            (__qp_resg (f64+ (f64+ (f64* __qp_fc 0.417959183673469387755102040816327)
-                                   (f64* 0.129484966168869693270611432679082 (f64+ __qp_y3 __qp_y4)))
-                             (f64+ (f64* 0.279705391489276667901467771423780 (f64+ (f64-vec-ref ,ys 7) (f64-vec-ref ,ys 8)))
-                                   (f64* 0.381830050505118944950369775488975 (f64+ (f64-vec-ref ,ys 11) (f64-vec-ref ,ys 12))))))
-            (__qp_e0 (absf-u (f64- ,resk __qp_resg)))
-            (__qp_e200 (f64* 200.0 __qp_e0))
-            (__qp_ark (absf-u ,resk))
-            (__qp_fl0 (f64* 1.1102230246251565e-14 __qp_ark))
-            (__qp_alb (f64* 0.063092092629978553290700663189204 (absf-u (f64- __qp_y4 __qp_y3)))))
-       (if (and (f64> ,resk 1.0e-300) (f64< ,resk 1.0e90)
-                (or (f64< __qp_e200 (f64* 0.5 __qp_fl0))
-                    (and (f64< __qp_e200 __qp_alb) (f64> __qp_fl0 1.0e-50) (f64< __qp_alb 1.0e90) (f64< __qp_fl0 1.0e90)
-                         (f64< (f64* __qp_e200 (f64* __qp_e200 __qp_e200)) (f64* (f64* 0.5 __qp_alb) (f64* __qp_fl0 __qp_fl0)))))
-                (let ((__qp_ra0 (f64* ,dh ,resk))) (and (f64= (f64- __qp_ra0 __qp_ra0) 0.0) (f64> __qp_ra0 (f64+ 2.004168360008973e-294 2.004168360008973e-294))))
-                (not (f64< (let* ((__qm0 (if (f64< __qp_fc (f64-vec-ref ,ys 1)) __qp_fc (f64-vec-ref ,ys 1)))
-                                  (__qm1 (if (f64< (f64-vec-ref ,ys 2) __qp_y3) (f64-vec-ref ,ys 2) __qp_y3))
-                                  (__qm2 (if (f64< __qp_y4 (f64-vec-ref ,ys 5)) __qp_y4 (f64-vec-ref ,ys 5)))
-                                  (__qm3 (if (f64< (f64-vec-ref ,ys 6) (f64-vec-ref ,ys 7)) (f64-vec-ref ,ys 6) (f64-vec-ref ,ys 7)))
-                                  (__qm4 (if (f64< (f64-vec-ref ,ys 8) (f64-vec-ref ,ys 9)) (f64-vec-ref ,ys 8) (f64-vec-ref ,ys 9)))
-                                  (__qm5 (if (f64< (f64-vec-ref ,ys 10) (f64-vec-ref ,ys 11)) (f64-vec-ref ,ys 10) (f64-vec-ref ,ys 11)))
-                                  (__qm6 (if (f64< (f64-vec-ref ,ys 12) (f64-vec-ref ,ys 13)) (f64-vec-ref ,ys 12) (f64-vec-ref ,ys 13)))
-                                  (__qm01 (if (f64< __qm0 __qm1) __qm0 __qm1)) (__qm23 (if (f64< __qm2 __qm3) __qm2 __qm3))
-                                  (__qm45 (if (f64< __qm4 __qm5) __qm4 __qm5)) (__qm67 (if (f64< __qm6 __qp_y14) __qm6 __qp_y14))
-                                  (__qma (if (f64< __qm01 __qm23) __qm01 __qm23)) (__qmb (if (f64< __qm45 __qm67) __qm45 __qm67)))
-                             (if (f64< __qma __qmb) __qma __qmb))
-                           0.0)))
-         (f64* 1.1102230246251565e-14 (f64* ,dh ,resk))
-         (let* ((__qp_m (f64* ,resk 0.5))
-                (__qp_ae0 (f64* 0.209482141084727828012999174891714 (absf-u (f64- __qp_fc __qp_m))))
-                (__qp_ao0 (dev2-u 0.022935322010529224963732008058970 ,ys 1 2 __qp_m))
-                (__qp_ae1 (f64+ __qp_ae0 (f64* 0.063092092629978553290700663189204 (f64+ (absf-u (f64- __qp_y3 __qp_m)) (absf-u (f64- __qp_y4 __qp_m))))))
-                (__qp_ao1 (f64+ __qp_ao0 (dev2-u 0.104790010322250183839876322541518 ,ys 5 6 __qp_m)))
-                (__qp_ae2 (f64+ __qp_ae1 (dev2-u 0.140653259715525918745189590510238 ,ys 7 8 __qp_m)))
-                (__qp_ao2 (f64+ __qp_ao1 (dev2-u 0.169004726639267902826583426598550 ,ys 9 10 __qp_m)))
-                (__qp_ae3 (f64+ __qp_ae2 (dev2-u 0.190350578064785409913256402421014 ,ys 11 12 __qp_m)))
-                (__qp_ao3 (f64+ __qp_ao2 (f64* 0.204432940075298892414161999234649
-                                                (f64+ (absf-u (f64- (f64-vec-ref ,ys 13) __qp_m)) (absf-u (f64- __qp_y14 __qp_m))))))
-                (__qp_asc (f64+ __qp_ae3 __qp_ao3))
-                (__qp_e1r (cond
-                            ((f64= __qp_e0 0.0) 0.0)
-                            ((f64< __qp_e200 __qp_asc)
-                             (if (and (f64> (f64* ,dh __qp_ark) 2.004168360008973e-294)
-                                      (f64> __qp_fl0 1.0e-50) (f64< (f64+ __qp_asc __qp_fl0) 1.0e90)
-                                      (not (f64> (f64* __qp_e200 (f64* __qp_e200 __qp_e200)) (f64* __qp_asc (f64* __qp_fl0 __qp_fl0)))))
-                               0.0
-                               (f64* __qp_e200 (f64sqrt (f64/ __qp_e200 __qp_asc)))))
-                            ((f64= __qp_asc 0.0) __qp_e0)
-                            (t __qp_asc)))
-                (__qp_e1 (f64* ,dh __qp_e1r))
-                (__qp_ub (f64* 1.01 (f64* ,dh (f64+ __qp_asc __qp_ark)))))
-           (if (and (f64= (f64- __qp_ub __qp_ub) 0.0) (not (f64> (f64* 1.1102230246251565e-14 __qp_ub) __qp_e1)))
-             __qp_e1
-             (if (and (f64= (f64- ,resk ,resk) 0.0) (f64> ,resk 1.0e-300)
-                      (not (f64> __qp_asc (f64* 0.01146766 ,resk))))
-               (let* ((__qp_ra (f64* ,dh ,resk)) (__qp_fl (f64* 1.1102230246251565e-14 __qp_ra)))
-                 (if (and (f64> __qp_ra 2.004168360008973e-294) (f64> __qp_fl __qp_e1)) __qp_fl __qp_e1))
-               (let ((__qp_fl (,gfl ,ys (f64+ ,resk 0.0) __qp_asc ,dh)))
-                 (if (f64> __qp_fl __qp_e1) __qp_fl __qp_e1))))))))
+  ;; Call-free zero-spill GK15 asc + QUADPACK error tail stage at compile-time offset `off` (0 or 16).
+  (defmacro gk15-asc-body (ys off resk dh e0 gfl)
+    (let ((o0 off) (o1 (+ off 1)) (o2 (+ off 2)) (o3 (+ off 3)) (o4 (+ off 4))
+          (o5 (+ off 5)) (o6 (+ off 6)) (o7 (+ off 7)) (o8 (+ off 8)) (o9 (+ off 9))
+          (o10 (+ off 10)) (o11 (+ off 11)) (o12 (+ off 12)) (o13 (+ off 13)) (o14 (+ off 14)))
+      `(let* ((__qp_y14 (f64-vec-ref ,ys ,o14))
+              (__qp_rk (f64+ ,resk 0.0))
+              (__qp_e0 (f64+ ,e0 0.0))
+              (__qp_e200 (f64* __qp_e0 200.0))
+              (__qp_m (f64* __qp_rk 0.5))
+              (__qp_ae (f64* (absf-u (f64- (f64-vec-ref ,ys ,o0) __qp_m)) 0.209482141084727828012999174891714))
+              (__qp_ao (dev2-u 0.022935322010529224963732008058970 ,ys ,o1 ,o2 __qp_m))
+              (__qp_ae (f64+ __qp_ae (dev2-u 0.063092092629978553290700663189204 ,ys ,o3 ,o4 __qp_m)))
+              (__qp_ao (f64+ __qp_ao (dev2-u 0.104790010322250183839876322541518 ,ys ,o5 ,o6 __qp_m)))
+              (__qp_ae (f64+ __qp_ae (dev2-u 0.140653259715525918745189590510238 ,ys ,o7 ,o8 __qp_m)))
+              (__qp_ao (f64+ __qp_ao (dev2-u 0.169004726639267902826583426598550 ,ys ,o9 ,o10 __qp_m)))
+              (__qp_ae (f64+ __qp_ae (dev2-u 0.190350578064785409913256402421014 ,ys ,o11 ,o12 __qp_m)))
+              (__qp_ao (f64+ __qp_ao (f64* (f64+ (absf-u (f64- (f64-vec-ref ,ys ,o13) __qp_m)) (absf-u (f64- __qp_y14 __qp_m)))
+                                           0.204432940075298892414161999234649)))
+              (__qp_asc (f64+ __qp_ae __qp_ao))
+              (__qp_ark (absf-u __qp_rk))
+              (__qp_fl0 (f64* __qp_ark 1.1102230246251565e-14))
+              (__qp_e1r (cond
+                          ((f64= __qp_e0 0.0) 0.0)
+                          ((f64< __qp_e200 __qp_asc)
+                           (if (and (f64> (f64* ,dh __qp_ark) 2.004168360008973e-294)
+                                    (f64> __qp_fl0 1.0e-50) (f64< (f64+ __qp_asc __qp_fl0) 1.0e90)
+                                    (not (f64> (f64* (f64* __qp_e200 __qp_e200) __qp_e200) (f64* (f64* __qp_fl0 __qp_fl0) __qp_asc))))
+                             0.0
+                             (f64* (f64sqrt (f64/ __qp_e200 __qp_asc)) __qp_e200)))
+                          ((f64= __qp_asc 0.0) __qp_e0)
+                          (t __qp_asc)))
+              (__qp_e1 (f64* __qp_e1r ,dh))
+              (__qp_ub (f64* (f64* (f64+ __qp_asc __qp_ark) ,dh) 1.01)))
+         (if (and (f64= (f64- __qp_ub __qp_ub) 0.0) (not (f64> (f64* __qp_ub 1.1102230246251565e-14) __qp_e1)))
+           __qp_e1
+           (if (and (f64= (f64- __qp_rk __qp_rk) 0.0) (f64> __qp_rk 1.0e-300)
+                    (not (f64> __qp_asc (f64* __qp_rk 0.01146766))))
+             (let* ((__qp_ra (f64* ,dh __qp_rk)) (__qp_fl (f64* __qp_ra 1.1102230246251565e-14)))
+               (if (and (f64> __qp_ra 2.004168360008973e-294) (f64> __qp_fl __qp_e1)) __qp_fl __qp_e1))
+             (,gfl ,ys __qp_rk __qp_asc ,dh __qp_e1))))))
+
+  ;; Call-free zero-spill GK15 error fast stage at compile-time offset `off` (0 or 16): handles 85% of smooth
+  ;; panels without touching asc or WGK weights, and tail-calls `gasc` when asc is needed (zero CSE spill).
+  (defmacro gk15-err-body (ys off resk dh gasc)
+    (let ((o0 off) (o1 (+ off 1)) (o2 (+ off 2)) (o3 (+ off 3)) (o4 (+ off 4))
+          (o5 (+ off 5)) (o6 (+ off 6)) (o7 (+ off 7)) (o8 (+ off 8)) (o9 (+ off 9))
+          (o10 (+ off 10)) (o11 (+ off 11)) (o12 (+ off 12)) (o13 (+ off 13)) (o14 (+ off 14)))
+      `(let* ((__qp_y14 (f64-vec-ref ,ys ,o14)) (__qp_fc (f64-vec-ref ,ys ,o0))
+              (__qp_rk (f64+ ,resk 0.0))
+              (__qp_y3 (f64-vec-ref ,ys ,o3)) (__qp_y4 (f64-vec-ref ,ys ,o4))
+              (__qp_resg (f64+ (f64+ (f64* __qp_fc 0.417959183673469387755102040816327)
+                                     (f64* (f64+ __qp_y3 __qp_y4) 0.129484966168869693270611432679082))
+                               (f64+ (f64* (f64+ (f64-vec-ref ,ys ,o7) (f64-vec-ref ,ys ,o8)) 0.279705391489276667901467771423780)
+                                     (f64* (f64+ (f64-vec-ref ,ys ,o11) (f64-vec-ref ,ys ,o12)) 0.381830050505118944950369775488975))))
+              (__qp_e0 (absf-u (f64- __qp_rk __qp_resg)))
+              (__qp_e200 (f64* __qp_e0 200.0))
+              (__qp_ark (absf-u __qp_rk))
+              (__qp_fl0 (f64* __qp_ark 1.1102230246251565e-14))
+              (__qp_alb (f64* (absf-u (f64- __qp_y4 __qp_y3)) 0.063092092629978553290700663189204)))
+         (if (and (f64> __qp_rk 1.0e-300) (f64< __qp_rk 1.0e90)
+                  (or (f64< __qp_e200 (f64* __qp_fl0 0.5))
+                      (and (f64< __qp_e200 __qp_alb) (f64> __qp_fl0 1.0e-50) (f64< __qp_alb 1.0e90) (f64< __qp_fl0 1.0e90)
+                           (f64< (f64* (f64* __qp_e200 __qp_e200) __qp_e200) (f64* (f64* __qp_fl0 __qp_fl0) (f64* __qp_alb 0.5)))))
+                  (let ((__qp_ra0 (f64* ,dh __qp_rk))) (and (f64= (f64- __qp_ra0 __qp_ra0) 0.0) (f64> __qp_ra0 4.008336720017946e-294)))
+                  (not (f64< (let* ((__qm0 (min2-u __qp_fc (f64-vec-ref ,ys ,o1)))
+                                    (__qm1 (min2-u (f64-vec-ref ,ys ,o2) __qp_y3))
+                                    (__qm0 (min2-u __qm0 __qp_y4))
+                                    (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o5)))
+                                    (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o6)))
+                                    (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o7)))
+                                    (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o8)))
+                                    (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o9)))
+                                    (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o10)))
+                                    (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o11)))
+                                    (__qm0 (min2-u __qm0 (f64-vec-ref ,ys ,o12)))
+                                    (__qm1 (min2-u __qm1 (f64-vec-ref ,ys ,o13)))
+                                    (__qm0 (min2-u __qm0 __qp_y14)))
+                               (min2-u __qm0 __qm1))
+                             0.0)))
+           (f64* (f64* ,dh __qp_rk) 1.1102230246251565e-14)
+           (,gasc ,ys __qp_rk ,dh __qp_e0)))))
+
+  ;; Fast adaptive subdivision body of define-quad-avx: runs dual-panel eval-hi and unboxed GK15 val/err reducers
+  ;; with zero st-tree allocation on smooth/shallow integrals; tail-calls `csafe` on subnormal/overflow panels and
+  ;; hands off once via sentinel -4.0 to the O(log n) subtree-sum tree mode if n >= 16 ever needs a rescan (strict O(n log n)).
+  (defmacro gk15-adapt-body (adapt-fn csafe eval-hi gvl gvr gel ger rv re)
+    `(let* ((__qa_we (f64-vec-ref __qa_h 11)) (__qa_ea (f64-vec-ref __qa_h 1)) (__qa_er (f64-vec-ref __qa_h 2))
+            (__qa_av (absf-u __qa_val)) (__qa_rt (f64* __qa_av __qa_er)) (__qa_tol (if (f64> __qa_rt __qa_ea) __qa_rt __qa_ea))
+            (__qa_done (or (not (and (f64= (f64- __qa_val __qa_val) 0.0) (f64= (f64- __qa_err __qa_err) 0.0)))
+                           (not (f64> __qa_err __qa_tol)) (fx>= __qa_n __qa_lim))))
+       (if __qa_done
+         (let* ((__qa_v0r (,rv __qa_h 0 __qa_n 0.0)) (__qa_e0 (,re __qa_h 0 __qa_n 0.0))
+                (__qa_v0 (if (and (f64= (f64- __qa_e0 __qa_e0) 0.0)
+                                  (or (not (f64= (f64- __qa_v0r __qa_v0r) 0.0)) (f64> (absf-u __qa_v0r) 1.7e308)))
+                           (quad-hdr-safe-sum-val __qa_h __qa_n) __qa_v0r))
+                (__qa_av0 (absf-u __qa_v0)) (__qa_rt0 (f64* __qa_av0 __qa_er)) (__qa_tol0 (if (f64> __qa_rt0 __qa_ea) __qa_rt0 __qa_ea))
+                (__qa_st (cond ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0))) 3)
+                               ((not (f64> __qa_e0 __qa_tol0)) 0) ((fx>= __qa_n __qa_lim) 1) (t -1))))
+           (if (fx>= __qa_st 0)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_v0) 5 __qa_e0) 6 (f64 __qa_n)) 7 (f64 __qa_st))
+             (if (fx>= __qa_n 16)
+               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_v0) 5 __qa_e0) 6 (f64 __qa_n)) 7 -4.0)
+               (,adapt-fn __qa_h __qa_tab __qa_y32 __qa_n __qa_lim __qa_v0 __qa_e0))))
+         (let* ((__qa_a (f64-vec-ref __qa_h 8)) (__qa_b (f64-vec-ref __qa_h 9)) (__qa_wv (f64-vec-ref __qa_h 10))
+                (__qa_ha (f64* __qa_a 0.5)) (__qa_hb (f64* __qa_b 0.5)) (__qa_mid (f64+ __qa_ha __qa_hb)))
+           (if (or (not (f64> __qa_mid __qa_a)) (not (f64< __qa_mid __qa_b)) (f64= __qa_we 0.0))
+             (let* ((__qa_v0r (,rv __qa_h 0 __qa_n 0.0)) (__qa_e0 (,re __qa_h 0 __qa_n 0.0))
+                    (__qa_v0 (if (and (f64= (f64- __qa_e0 __qa_e0) 0.0)
+                                      (or (not (f64= (f64- __qa_v0r __qa_v0r) 0.0)) (f64> (absf-u __qa_v0r) 1.7e308)))
+                               (quad-hdr-safe-sum-val __qa_h __qa_n) __qa_v0r)))
+               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_v0) 5 __qa_e0) 6 (f64 __qa_n)) 7 2.0))
+             (if (fx>= __qa_n (fxshr (fx- (f64-vec-len __qa_h) 8) 2))
+               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_val) 5 __qa_err) 6 (f64 __qa_n)) 7 -2.0)
+               (if (f64< (f64- __qa_hb __qa_ha) 2.0e-300)
+                 (let* ((__qa_kn (fx+ 8 (fxshl __qa_n 2)))
+                        ((__qa_h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set __qa_h (fx+ __qa_kn 1) __qa_b) __qa_kn __qa_mid) 9 __qa_mid)))
+                   (,csafe __qa_h0 __qa_tab __qa_y32 __qa_n __qa_lim __qa_val __qa_err t))
+                 (let* ((__qa_ctx (f64-vec-ref __qa_h 0))
+                        (__qa_hm (f64* __qa_mid 0.5)) (__qa_cl (f64+ __qa_ha __qa_hm))
+                        (__qa_hwl (f64- __qa_hm __qa_ha)) (__qa_cr (f64+ __qa_hm __qa_hb))
+                        (__qa_hwr (f64- __qa_hb __qa_hm))
+                        (__qa_kn (fx+ 8 (fxshl __qa_n 2))) (__qa_n1 (fx+ __qa_n 1))
+                        ((__qa_y1 !f64-vec) (,eval-hi __qa_y32 __qa_ctx __qa_tab __qa_cl __qa_hwl __qa_cr __qa_hwr 0))
+                        ((__qa_h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set __qa_h (fx+ __qa_kn 1) __qa_b) __qa_kn __qa_mid) 9 __qa_mid))
+                        (__qa_rkl (,gvl __qa_y1)) (__qa_rkr (,gvr __qa_y1))
+                        (__qa_lv (f64* __qa_rkl __qa_hwl)) (__qa_rv (f64* __qa_rkr __qa_hwr))
+                        (__qa_le (,gel __qa_y1 __qa_rkl __qa_hwl))
+                        (__qa_re (,ger __qa_y1 __qa_rkr __qa_hwr))
+                        (__qa_v1 (f64+ (f64- __qa_val __qa_wv) (f64+ __qa_lv __qa_rv)))
+                        (__qa_ee (f64+ (f64- __qa_err __qa_we) (f64+ __qa_le __qa_re)))
+                        (__qa_ve (f64+ __qa_v1 __qa_ee)))
+                   (if (and (f64< __qa_hwl 1.0e20)
+                            (or (f64> __qa_lv 1.0e-268) (f64< __qa_lv -1.0e-268))
+                            (or (f64> __qa_rv 1.0e-268) (f64< __qa_rv -1.0e-268))
+                            (f64= (f64- __qa_ve __qa_ve) 0.0))
+                       (let* ((__qa_nre (and (f64> __qa_we (f64* __qa_err 0.5)) (f64< (f64+ __qa_le __qa_re) (f64* __qa_we 0.125))))
+                              ((__qa_h1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0
+                                                    (fx+ __qa_kn 3) __qa_re) (fx+ __qa_kn 2) __qa_rv) 11 __qa_le) 10 __qa_lv))
+                              (__qa_nsd (and (fx> __qa_n 1) (or (f64> (f64-vec-ref __qa_h1 15) __qa_le) (and (fx> __qa_n 2) (f64> (f64-vec-ref __qa_h1 19) __qa_le)))))
+                              (__qa_nsu (f64> __qa_re (f64-vec-ref __qa_h1 (fx+ 11 (fxshl (fxshr (fx- __qa_n 1) 1) 2)))))
+                              ((__qa_hf !f64-vec)
+                               (if (or __qa_nsd __qa_nsu)
+                                 (let (((__qa_h2 !f64-vec) (if __qa_nsd (quad-hdr-sift-down __qa_h1 0 __qa_n) __qa_h1)))
+                                   (if (f64> __qa_re (f64-vec-ref __qa_h2 (fx+ 11 (fxshl (fxshr (fx- __qa_n 1) 1) 2))))
+                                     (quad-hdr-sift-up __qa_h2 __qa_n) __qa_h2))
+                                 __qa_h1)))
+                         (if (and __qa_nre (fx>= __qa_n1 16))
+                           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_hf 4 __qa_v1) 5 __qa_ee) 6 (f64 __qa_n1)) 7 -4.0)
+                           (let ((__qa_e1 (if __qa_nre (,re __qa_hf 0 __qa_n1 0.0) __qa_ee)))
+                             (,adapt-fn __qa_hf __qa_tab __qa_y1 __qa_n1 __qa_lim __qa_v1 __qa_e1))))
+                       (,csafe __qa_h0 __qa_tab __qa_y1 __qa_n __qa_lim __qa_val __qa_err nil))))))))))
+
+  ;; O(log n) subtree-sum adaptive subdivision body of define-quad-avx (entered at most once if n >= 16 triggers
+  ;; cancellation rescan, guaranteeing strict O(n log n) total work across all adversarial integrands; switches once to
+  ;; an opaque 75-lane exact Kulisch superaccumulator with O(1) incremental updates near +-DBL_MAX).
+  (defmacro gk15-adapt-tree-body (adapt-t eval-hi eval-sub gvl gvr gel ger)
+    `(let* ((__qa_usek (quad-kulisch-active? __qa_ka))
+            (__qa_val (if __qa_usek (quad-hdr-kulisch-val __qa_ka) (f64-vec-ref __qa_st 0)))
+            (__qa_err (f64-vec-ref __qa_st 1))
+            (__qa_we (f64-vec-ref __qa_h 11)) (__qa_ea (f64-vec-ref __qa_h 1)) (__qa_er (f64-vec-ref __qa_h 2))
+            (__qa_av (absf-u __qa_val)) (__qa_rt (f64* __qa_av __qa_er)) (__qa_tol (if (f64> __qa_rt __qa_ea) __qa_rt __qa_ea))
+            (__qa_vok (f64= (f64- __qa_val __qa_val) 0.0)) (__qa_eok (f64= (f64- __qa_err __qa_err) 0.0))
+            (__qa_stcode (cond
+                           ((not (and __qa_vok __qa_eok)) 3.0)
+                           ((not (f64> __qa_err __qa_tol)) 0.0)
+                           ((fx>= __qa_n __qa_lim) 1.0)
+                           (t -1.0))))
+       (if (and (not __qa_usek) __qa_eok (or (not __qa_vok) (f64> __qa_av 1.7e308)))
+         (let* (((__qa_ka1 QuadKulisch) (quad-hdr-kulisch-build __qa_h __qa_n))
+                (__qa_vc (quad-hdr-kulisch-val __qa_ka1)))
+           (if (f64= (f64- __qa_vc __qa_vc) 0.0)
+             (,adapt-t __qa_h __qa_tab __qa_y32 __qa_st __qa_n __qa_lim __qa_ka1)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_vc) 5 __qa_err) 6 (f64 __qa_n)) 7 3.0)))
+         (if (not (f64< __qa_stcode 0.0))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_val) 5 __qa_err) 6 (f64 __qa_n)) 7 __qa_stcode)
+           (let* ((__qa_a (f64-vec-ref __qa_h 8)) (__qa_b (f64-vec-ref __qa_h 9)) (__qa_wv (f64-vec-ref __qa_h 10))
+                  (__qa_ha (f64* __qa_a 0.5)) (__qa_hb (f64* __qa_b 0.5)) (__qa_mid (f64+ __qa_ha __qa_hb)))
+             (if (or (not (f64> __qa_mid __qa_a)) (not (f64< __qa_mid __qa_b)) (f64= __qa_we 0.0))
+               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_val) 5 __qa_err) 6 (f64 __qa_n)) 7 2.0)
+               (if (or (fx>= __qa_n (fxshr (fx- (f64-vec-len __qa_h) 8) 2))
+                       (fx>= __qa_n (fxshr (f64-vec-len __qa_st) 1)))
+                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_val) 5 __qa_err) 6 (f64 __qa_n)) 7 (if __qa_usek -5.0 -4.0))
+                 (let* ((__qa_ctx (f64-vec-ref __qa_h 0))
+                        (__qa_hm (f64* __qa_mid 0.5)) (__qa_cl (f64+ __qa_ha __qa_hm))
+                        (__qa_hwl (f64- __qa_hm __qa_ha)) (__qa_cr (f64+ __qa_hm __qa_hb))
+                        (__qa_hwr (f64- __qa_hb __qa_hm)) (__qa_sub (f64< (f64- __qa_hb __qa_ha) 2.0e-300))
+                        (__qa_kn (fx+ 8 (fxshl __qa_n 2))) (__qa_n1 (fx+ __qa_n 1))
+                        ((__qa_y1 !f64-vec)
+                         (if __qa_sub
+                           (,eval-sub (,eval-sub __qa_y32 __qa_ctx __qa_tab __qa_a __qa_mid __qa_cl __qa_hwl 0 0)
+                                      __qa_ctx __qa_tab __qa_mid __qa_b __qa_cr __qa_hwr 16 0)
+                           (,eval-hi __qa_y32 __qa_ctx __qa_tab __qa_cl __qa_hwl __qa_cr __qa_hwr 0)))
+                        ((__qa_h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set __qa_h (fx+ __qa_kn 1) __qa_b) __qa_kn __qa_mid) 9 __qa_mid))
+                        (__qa_rkl (,gvl __qa_y1)) (__qa_rkr (,gvr __qa_y1))
+                        (__qa_lv0 (f64* __qa_rkl __qa_hwl)) (__qa_rv0 (f64* __qa_rkr __qa_hwr))
+                        (__qa_le0 (,gel __qa_y1 __qa_rkl __qa_hwl))
+                        (__qa_re0 (,ger __qa_y1 __qa_rkr __qa_hwr))
+                        (__qa_snl (and (f64< (absf-u __qa_rkl) 1.0e-288)
+                                       (or (not (f64= __qa_rkl 0.0)) (not (f64= __qa_le0 0.0)) (quad-ys-any-nz? __qa_y1 0))))
+                        (__qa_snr (and (f64< (absf-u __qa_rkr) 1.0e-288)
+                                       (or (not (f64= __qa_rkr 0.0)) (not (f64= __qa_re0 0.0)) (quad-ys-any-nz? __qa_y1 16))))
+                        (__qa_lok (and (not __qa_sub) (not __qa_snl) (f64= (f64- __qa_lv0 __qa_lv0) 0.0) (f64= (f64- __qa_le0 __qa_le0) 0.0)))
+                        (__qa_rok (and (not __qa_sub) (not __qa_snr) (f64= (f64- __qa_rv0 __qa_rv0) 0.0) (f64= (f64- __qa_re0 __qa_re0) 0.0)))
+                        ((__qa_h1 !f64-vec)
+                         (if (and __qa_lok __qa_rok)
+                           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0
+                                          (fx+ __qa_kn 3) __qa_re0) (fx+ __qa_kn 2) __qa_rv0) 11 __qa_le0) 10 __qa_lv0)
+                           (let (((__qa_hl !f64-vec) (if __qa_lok
+                                                       (f64-vec-set (f64-vec-set __qa_h0 11 __qa_le0) 10 __qa_lv0)
+                                                       (gk15-panel-safe-at! __qa_h0 8 __qa_y1 0 __qa_a __qa_mid))))
+                             (if __qa_rok
+                               (f64-vec-set (f64-vec-set __qa_hl (fx+ __qa_kn 3) __qa_re0) (fx+ __qa_kn 2) __qa_rv0)
+                               (gk15-panel-safe-at! __qa_hl __qa_kn __qa_y1 16 __qa_mid __qa_b)))))
+                        (__qa_lv (f64-vec-ref __qa_h1 10)) (__qa_le (f64-vec-ref __qa_h1 11))
+                        (__qa_rv (f64-vec-ref __qa_h1 (fx+ __qa_kn 2))) (__qa_re (f64-vec-ref __qa_h1 (fx+ __qa_kn 3)))
+                        (__qa_nsd (and (fx> __qa_n 1) (or (f64> (f64-vec-ref __qa_h1 15) __qa_le) (and (fx> __qa_n 2) (f64> (f64-vec-ref __qa_h1 19) __qa_le)))))
+                        (__qa_p (if __qa_nsd (quad-hdr-sift-down-stop __qa_h1 0 __qa_n __qa_le) 0))
+                        ((__qa_h2 !f64-vec) (if __qa_nsd (quad-hdr-sift-down __qa_h1 0 __qa_n) __qa_h1))
+                        ((__qa_st1 !f64-vec) (if __qa_nsd (quad-hdr-st-fixup! __qa_st __qa_h2 __qa_p __qa_n) __qa_st))
+                        ((__qa_h3 !f64-vec) (if (f64> __qa_re (f64-vec-ref __qa_h2 (fx+ 11 (fxshl (fxshr (fx- __qa_n 1) 1) 2))))
+                                              (quad-hdr-sift-up __qa_h2 __qa_n) __qa_h2))
+                        ((__qa_st2 !f64-vec) (quad-hdr-st-fixup! __qa_st1 __qa_h3 __qa_n __qa_n1))
+                        ((__qa_ka2 QuadKulisch) (if __qa_usek (quad-hdr-kulisch-step! __qa_ka __qa_wv __qa_lv __qa_rv) __qa_ka)))
+                   (,adapt-t __qa_h3 __qa_tab __qa_y1 __qa_st2 __qa_n1 __qa_lim __qa_ka2)))))))))
+
+  ;; Cold fallback body for define-quad-avx when a split hits subnormal width, near-subnormal/overflow values,
+  ;; or cancelling sums; evaluates clamped subnormal nodes when `sub?` is true, updates heap safely, and hands off
+  ;; to tree mode once n >= 16.
+  (defmacro gk15-csafe-body (adapt-fn eval-sub rv re)
+    `(let* ((__qa_kn (fx+ 8 (fxshl __qa_n 2))) (__qa_n1 (fx+ __qa_n 1))
+            (__qa_a (f64-vec-ref __qa_h0 8)) (__qa_mid (f64-vec-ref __qa_h0 9))
+            (__qa_b (f64-vec-ref __qa_h0 (fx+ __qa_kn 1)))
+            (__qa_ctx (f64-vec-ref __qa_h0 0))
+            ((__qa_y1 !f64-vec)
+             (if __qa_sub
+               (let* ((__qa_ha (f64* __qa_a 0.5)) (__qa_hm (f64* __qa_mid 0.5)) (__qa_hb (f64* __qa_b 0.5)))
+                 (,eval-sub (,eval-sub __qa_y0 __qa_ctx __qa_tab __qa_a __qa_mid (f64+ __qa_ha __qa_hm) (f64- __qa_hm __qa_ha) 0 0)
+                            __qa_ctx __qa_tab __qa_mid __qa_b (f64+ __qa_hm __qa_hb) (f64- __qa_hb __qa_hm) 16 0))
+               __qa_y0))
+            ((__qa_hl !f64-vec) (gk15-panel-safe-at! __qa_h0 8 __qa_y1 0 __qa_a __qa_mid))
+            ((__qa_h1 !f64-vec) (gk15-panel-safe-at! __qa_hl __qa_kn __qa_y1 16 __qa_mid __qa_b))
+            ((__qa_h2 !f64-vec) (quad-hdr-sift-down __qa_h1 0 __qa_n))
+            ((__qa_h3 !f64-vec) (quad-hdr-sift-up __qa_h2 __qa_n))
+            (__qa_v1r (,rv __qa_h3 0 __qa_n1 0.0))
+            (__qa_e1 (,re __qa_h3 0 __qa_n1 0.0))
+            (__qa_v1 (if (and (f64= (f64- __qa_e1 __qa_e1) 0.0)
+                              (or (not (f64= (f64- __qa_v1r __qa_v1r) 0.0)) (f64> (absf-u __qa_v1r) 1.7e308)))
+                       (quad-hdr-safe-sum-val __qa_h3 __qa_n1) __qa_v1r)))
+       (if (fx>= __qa_n1 16)
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h3 4 __qa_v1) 5 __qa_e1) 6 (f64 __qa_n1)) 7 -4.0)
+         (,adapt-fn __qa_h3 __qa_tab __qa_y1 __qa_n1 __qa_lim __qa_v1 __qa_e1))))
+
+  ;; Reusable-workspace entry body for define-quad-avx (authenticates canonical GK15 abscissa table, validates args,
+  ;; runs initial GK15 panel with subnormal clamping and overflow fallback, then enters fast adaptive loop).
+  (defmacro gk15-into-body (eval-lo eval-sub gvl gel adapt-fn grow-fn)
+    `(cond
+       ((or (fx< (f64-vec-len __qa_h) 12) (not (gk15-tab-ok-m __qa_tab))
+            (and (not (and (f64= (f64- __qa_a __qa_a) 0.0) (f64= (f64- __qa_b __qa_b) 0.0)
+                           (f64> __qa_ea 0.0) (f64< __qa_ea 1.0e300) (f64> __qa_er 0.0) (f64< __qa_er 1.0e300)
+                           (fx>= __qa_lim 1) (fx<= __qa_lim 10000)))
+                 (fx> (len (quad-validate-args __qa_a __qa_b __qa_ea __qa_er __qa_lim)) 0)))
+        (f64-vec-set (f64-vec-make 8 0.0) 7 -3.0))
+       ((f64= __qa_a __qa_b)
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 0.0) 5 0.0) 6 0.0) 7 0.0))
+       (t
+        (let* ((__qa_flip (f64< __qa_b __qa_a)) (__qa_lo (if __qa_flip __qa_b __qa_a)) (__qa_hi (if __qa_flip __qa_a __qa_b))
+               (__qa_c0 (f64+ (f64* __qa_lo 0.5) (f64* __qa_hi 0.5))) (__qa_hw0 (f64- (f64* __qa_hi 0.5) (f64* __qa_lo 0.5)))
+               (__qa_dh0 (absf-u __qa_hw0))
+               ((__qa_y0 !f64-vec)
+                (if (f64< __qa_dh0 1.0e-300)
+                  (,eval-sub (f64-vec-make 32 0.0) __qa_ctx __qa_tab __qa_lo __qa_hi __qa_c0 __qa_hw0 0 0)
+                  (,eval-lo (f64-vec-make 32 0.0) __qa_ctx __qa_tab __qa_c0 __qa_hw0 0)))
+               (__qa_rk0 (,gvl __qa_y0)) (__qa_v0f (f64* __qa_rk0 __qa_hw0))
+               (__qa_e0f (,gel __qa_y0 __qa_rk0 __qa_dh0))
+               (__qa_sn0 (and (f64< (absf-u __qa_rk0) 1.0e-288)
+                              (or (not (f64= __qa_rk0 0.0)) (not (f64= __qa_e0f 0.0)) (quad-ys-any-nz? __qa_y0 0))))
+               (__qa_ok0 (and (not (f64< __qa_dh0 1.0e-300)) (not __qa_sn0)
+                              (f64= (f64- __qa_v0f __qa_v0f) 0.0) (f64= (f64- __qa_e0f __qa_e0f) 0.0)))
+               ((__qa_hb !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                                     (f64-vec-set (f64-vec-set __qa_h 0 __qa_ctx) 1 __qa_ea) 2 __qa_er) 3 (f64 __qa_lim)) 8 __qa_lo) 9 __qa_hi))
+               ((__qa_h0 !f64-vec) (if __qa_ok0
+                                     (f64-vec-set (f64-vec-set __qa_hb 10 __qa_v0f) 11 __qa_e0f)
+                                     (gk15-panel-safe-at! __qa_hb 8 __qa_y0 0 __qa_lo __qa_hi)))
+               (__qa_v0 (f64-vec-ref __qa_h0 10)) (__qa_e0 (f64-vec-ref __qa_h0 11))
+               (__qa_av0 (absf-u __qa_v0)) (__qa_rt0 (f64* __qa_av0 __qa_er)) (__qa_tol0 (if (f64> __qa_rt0 __qa_ea) __qa_rt0 __qa_ea))
+               (__qa_st0 (cond
+                           ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0))) 3.0)
+                           ((not (f64> __qa_e0 __qa_tol0)) 0.0)
+                           ((fx<= __qa_lim 1) 1.0)
+                           (t -1.0)))
+               ((__qa_h1 !f64-vec)
+                (if (not (f64< __qa_st0 0.0))
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 __qa_st0)
+                  (,grow-fn __qa_tab (,adapt-fn __qa_h0 __qa_tab __qa_y0 1 __qa_lim __qa_v0 __qa_e0) __qa_lim))))
+          (if __qa_flip (f64-vec-set __qa_h1 4 (f64- 0.0 (f64-vec-ref __qa_h1 4))) __qa_h1)))))
 
   ;; Compile-time specialized adaptive GK15 generator (Alien equivalent of Rust's generic `quad<F: Fn(f64)->f64>`).
   ;; Defines `(name ctx a b epsabs epsrel limit) -> (res/Result QuadResult str)` and reusable-workspace
-  ;; `(into-name ctx tab a b epsabs epsrel limit h) -> !f64-vec` using AVX-512/AVX2 integrand evaluation,
-  ;; zero-boxing unboxed GK15 reduction with inline constant weights, ping-pong 16-lane panel buffers (`yl`/`yr`) in a
-  ;; 7-param __pwf-hoisted adapt loop, and exact QUADPACK error, subinterval and status semantics.
-  ;; On invalid args or workspace length < 12, `into-name` returns an 8-lane sentinel with slot 7 = -3.0.
+  ;; `(into-name ctx tab a b epsabs epsrel limit h) -> !f64-vec` using fused dual-panel AVX-512/AVX2 integrand
+  ;; evaluation (`eval-hi` writing left/right panels into one 32-lane buffer `y32`), split zero-spill call-free
+  ;; GK15 val/err/asc reducers with compile-time offsets, lazy O(log n) pairwise subtree-sum tree (strict O(n log n)
+  ;; worst case with zero allocation overhead on shallow integrals), subnormal/extreme-value overflow safety, and
+  ;; canonical `tab` authentication. On invalid args, forged `tab`, or workspace length < 12, returns slot 7 = -3.0.
   (defmacro define-quad-avx (name into-name eval-lo eval-hi adapt-fn ctx-var x-var expr)
-    (let ((gv (sym (cat (str name) "-gk-val")))
-          (ge (sym (cat (str name) "-gk-err")))
-          (gfl (sym (cat (str name) "-gk-floor")))
+    (let ((gvl (sym (cat (str name) "-gk-vl")))
+          (gvr (sym (cat (str name) "-gk-vr")))
+          (gel (sym (cat (str name) "-gk-el")))
+          (ger (sym (cat (str name) "-gk-er")))
+          (gal (sym (cat (str name) "-gk-al")))
+          (gar (sym (cat (str name) "-gk-ar")))
+          (gfl-l (sym (cat (str name) "-gk-fl-lo")))
+          (gfl-r (sym (cat (str name) "-gk-fl-hi")))
           (re (sym (cat (str name) "-resum-err")))
           (rv (sym (cat (str name) "-resum-val")))
+          (csafe (sym (cat (str name) "-csafe")))
+          (eval-sub (sym (cat (str name) "-eval-sub")))
+          (adapt-t (sym (cat (str name) "-adapt-t")))
           (grow-fn (sym (cat (str name) "-grow"))))
       `(progn
-         (def- ,gfl ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_asc f64) (__qa_dh f64)) -> f64
-           (if (f64= __qa_dh -1.0) (,gfl __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_asc 0.0) (f64+ __qa_dh 1.0))
-             (gk15-floor-body __qa_ys __qa_resk __qa_asc __qa_dh)))
-         (def- ,gv ((__qa_ys &f64-vec)) -> f64 (gk15-val-body __qa_ys))
-         (def- ,ge ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_dh f64)) -> f64
-           (if (f64= __qa_dh -1.0) (,ge __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_dh 1.0))
-             (gk15-err-body __qa_ys __qa_resk __qa_dh ,gfl)))
+         (def- ,gfl-l ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_asc f64) (__qa_dh f64) (__qa_e1 f64)) -> f64
+           (if (f64= __qa_dh -1.0)
+             (,gfl-l __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_asc 0.0) (f64+ __qa_dh 1.0) (f64+ __qa_e1 0.0))
+             (gk15-floor-body __qa_ys 0 __qa_resk __qa_asc __qa_dh __qa_e1)))
+         (def- ,gfl-r ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_asc f64) (__qa_dh f64) (__qa_e1 f64)) -> f64
+           (if (f64= __qa_dh -1.0)
+             (,gfl-r __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_asc 0.0) (f64+ __qa_dh 1.0) (f64+ __qa_e1 0.0))
+             (gk15-floor-body __qa_ys 16 __qa_resk __qa_asc __qa_dh __qa_e1)))
+         (def- ,gal ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_dh f64) (__qa_e0 f64)) -> f64
+           (if (f64= __qa_dh -1.0)
+             (,gal __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_dh 1.0) (f64+ __qa_e0 0.0))
+             (gk15-asc-body __qa_ys 0 __qa_resk __qa_dh __qa_e0 ,gfl-l)))
+         (def- ,gar ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_dh f64) (__qa_e0 f64)) -> f64
+           (if (f64= __qa_dh -1.0)
+             (,gar __qa_ys (f64+ __qa_resk 0.0) (f64+ __qa_dh 1.0) (f64+ __qa_e0 0.0))
+             (gk15-asc-body __qa_ys 16 __qa_resk __qa_dh __qa_e0 ,gfl-r)))
+         (def- ,gvl ((__qa_ys &f64-vec)) -> f64 (gk15-val-body __qa_ys 0))
+         (def- ,gvr ((__qa_ys &f64-vec)) -> f64 (gk15-val-body __qa_ys 16))
+         (def- ,gel ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_dh f64)) -> f64
+           (gk15-err-body __qa_ys 0 __qa_resk __qa_dh ,gal))
+         (def- ,ger ((__qa_ys &f64-vec) (__qa_resk f64) (__qa_dh f64)) -> f64
+           (gk15-err-body __qa_ys 16 __qa_resk __qa_dh ,gar))
          (def- ,rv ((__qa_h &f64-vec) (__qa_i i64) (__qa_n i64) (__qa_acc f64)) -> f64
            (if (fx< __qa_i __qa_n) (,rv __qa_h (fx+ __qa_i 1) __qa_n (f64+ __qa_acc (f64-vec-ref __qa_h (fx+ 10 (fxshl __qa_i 2))))) __qa_acc))
          (def- ,re ((__qa_h &f64-vec) (__qa_i i64) (__qa_n i64) (__qa_acc f64)) -> f64
-           (if (fx<= (fx+ __qa_i 4) __qa_n)
-             (let* ((__qa_k (fx+ 11 (fxshl __qa_i 2)))
-                    (__qa_e3 (f64-vec-ref __qa_h (fx+ __qa_k 12)))
-                    (__qa_a1 (f64+ __qa_acc (f64-vec-ref __qa_h __qa_k)))
-                    (__qa_a2 (f64+ __qa_a1 (f64-vec-ref __qa_h (fx+ __qa_k 4))))
-                    (__qa_a3 (f64+ __qa_a2 (f64-vec-ref __qa_h (fx+ __qa_k 8)))))
-               (,re __qa_h (fx+ __qa_i 4) __qa_n (f64+ __qa_a3 __qa_e3)))
-             (if (fx< __qa_i __qa_n)
-               (,re __qa_h (fx+ __qa_i 1) __qa_n (f64+ __qa_acc (f64-vec-ref __qa_h (fx+ 11 (fxshl __qa_i 2)))))
-               __qa_acc)))
+           (if (fx< __qa_i __qa_n) (,re __qa_h (fx+ __qa_i 1) __qa_n (f64+ __qa_acc (f64-vec-ref __qa_h (fx+ 11 (fxshl __qa_i 2))))) __qa_acc))
          (def- ,eval-lo ((__qa_ys !f64-vec) (,ctx-var f64) (__qa_tab (f64-vec 16)) (__qa_c f64) (__qa_hw f64) (__qa_i i64)) -> !f64-vec
            (if (fx>= __qa_i 16) __qa_ys (let ((,x-var (f64+ (f64* (f64-vec-ref __qa_tab __qa_i) __qa_hw) __qa_c))) (,eval-lo (f64-vec-set __qa_ys __qa_i ,expr) ,ctx-var __qa_tab __qa_c __qa_hw (fx+ __qa_i 1)))))
-         (def- ,eval-hi ((__qa_ys !f64-vec) (,ctx-var f64) (__qa_tab (f64-vec 16)) (__qa_c f64) (__qa_hw f64) (__qa_i i64)) -> !f64-vec
-           (,eval-lo __qa_ys ,ctx-var __qa_tab __qa_c __qa_hw __qa_i))
-         (def- ,adapt-fn ((__qa_h !f64-vec) (__qa_tab (f64-vec 16)) (__qa_yl !f64-vec) (__qa_yr !f64-vec) (__qa_n i64) (__qa_val f64) (__qa_err f64)) -> !f64-vec
-           (let* ((__qa_we (f64-vec-ref __qa_h 11)) (__qa_ea (f64-vec-ref __qa_h 1)) (__qa_er (f64-vec-ref __qa_h 2))
-                  (__qa_av (absf-m __qa_val)) (__qa_rt (f64* __qa_er __qa_av)) (__qa_tol (if (f64> __qa_rt __qa_ea) __qa_rt __qa_ea))
-                  (__qa_done (or (not (and (f64= (f64- __qa_val __qa_val) 0.0) (f64= (f64- __qa_err __qa_err) 0.0)))
-                                 (not (f64> __qa_err __qa_tol)) (not (f64< (f64 __qa_n) (f64-vec-ref __qa_h 3))))))
-             (if __qa_done
-               (let* ((__qa_v0 (,rv __qa_h 0 __qa_n 0.0)) (__qa_e0 (,re __qa_h 0 __qa_n 0.0))
-                      (__qa_av0 (absf-m __qa_v0)) (__qa_rt0 (f64* __qa_er __qa_av0)) (__qa_tol0 (if (f64> __qa_rt0 __qa_ea) __qa_rt0 __qa_ea))
-                      (__qa_st (cond ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0))) 3)
-                                     ((not (f64> __qa_e0 __qa_tol0)) 0) ((not (f64< (f64 __qa_n) (f64-vec-ref __qa_h 3))) 1) (t -1))))
-                 (if (fx>= __qa_st 0)
-                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_v0) 5 __qa_e0) 6 (f64 __qa_n)) 7 (f64 __qa_st))
-                   (,adapt-fn __qa_h __qa_tab __qa_yl __qa_yr __qa_n __qa_v0 __qa_e0)))
-               (let* ((__qa_a (f64-vec-ref __qa_h 8)) (__qa_b (f64-vec-ref __qa_h 9)) (__qa_wv (f64-vec-ref __qa_h 10))
-                      (__qa_ha (f64* 0.5 __qa_a)) (__qa_hb (f64* 0.5 __qa_b)) (__qa_mid (f64+ __qa_ha __qa_hb)))
-                 (if (or (not (f64> __qa_mid __qa_a)) (not (f64< __qa_mid __qa_b)) (f64= __qa_we 0.0))
-                   (let ((__qa_v0 (,rv __qa_h 0 __qa_n 0.0)) (__qa_e0 (,re __qa_h 0 __qa_n 0.0)))
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_v0) 5 __qa_e0) 6 (f64 __qa_n)) 7 2.0))
-                   (if (fx>= __qa_n (fxshr (fx- (f64-vec-len __qa_h) 8) 2))
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 __qa_val) 5 __qa_err) 6 (f64 __qa_n)) 7 -2.0)
-                     (let* ((__qa_ctx (f64-vec-ref __qa_h 0))
-                            (__qa_hm (f64* 0.5 __qa_mid)) (__qa_cl (f64+ __qa_ha __qa_hm))
-                            (__qa_hwl (f64- __qa_hm __qa_ha)) (__qa_cr (f64+ __qa_hm __qa_hb))
-                            (__qa_hwr (f64- __qa_hb __qa_hm))
-                            ((__qa_yl1 !f64-vec) (,eval-lo __qa_yl __qa_ctx __qa_tab __qa_cl __qa_hwl 0))
-                            ((__qa_yr1 !f64-vec) (,eval-lo __qa_yr __qa_ctx __qa_tab __qa_cr __qa_hwr 0))
-                            (__qa_rkl (,gv __qa_yl1)) (__qa_rkr (,gv __qa_yr1))
-                            (__qa_lv (f64* __qa_rkl __qa_hwl)) (__qa_rv (f64* __qa_rkr __qa_hwr))
-                            (__qa_le (,ge __qa_yl1 __qa_rkl __qa_hwl))
-                            (__qa_re (,ge __qa_yr1 __qa_rkr __qa_hwr))
-                            (__qa_kn (fx+ 8 (fxshl __qa_n 2))) (__qa_n1 (fx+ __qa_n 1))
-                            (__qa_v1 (f64+ (f64- __qa_val __qa_wv) (f64+ __qa_lv __qa_rv)))
-                            (__qa_ee (f64+ (f64- __qa_err __qa_we) (f64+ __qa_le __qa_re)))
-                            (__qa_nre (and (f64> __qa_we (f64* 0.5 __qa_err)) (f64< (f64+ __qa_le __qa_re) (f64* 0.125 __qa_we))))
-                            ((__qa_h1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h
-                                                  (fx+ __qa_kn 3) __qa_re) (fx+ __qa_kn 2) __qa_rv) (fx+ __qa_kn 1) __qa_b) __qa_kn __qa_mid) 11 __qa_le) 10 __qa_lv) 9 __qa_mid))
-                            (__qa_nsd (and (fx> __qa_n 1) (or (f64> (f64-vec-ref __qa_h1 15) __qa_le) (and (fx> __qa_n 2) (f64> (f64-vec-ref __qa_h1 19) __qa_le)))))
-                            (__qa_nsu (f64> __qa_re (f64-vec-ref __qa_h1 (fx+ 11 (fxshl (fxshr (fx- __qa_n 1) 1) 2))))))
-                       (if (or __qa_nsd __qa_nsu)
-                         (let* (((__qa_h2 !f64-vec) (if __qa_nsd (quad-hdr-sift-down __qa_h1 0 __qa_n) __qa_h1))
-                                ((__qa_h3 !f64-vec) (if (f64> __qa_re (f64-vec-ref __qa_h2 (fx+ 11 (fxshl (fxshr (fx- __qa_n 1) 1) 2)))) (quad-hdr-sift-up __qa_h2 __qa_n) __qa_h2))
-                                (__qa_e1 (if __qa_nre (,re __qa_h3 0 __qa_n1 0.0) __qa_ee)))
-                           (,adapt-fn __qa_h3 __qa_tab __qa_yr1 __qa_yl1 __qa_n1 __qa_v1 __qa_e1))
-                         (let ((__qa_e1 (if __qa_nre (,re __qa_h1 0 __qa_n1 0.0) __qa_ee)))
-                           (,adapt-fn __qa_h1 __qa_tab __qa_yr1 __qa_yl1 __qa_n1 __qa_v1 __qa_e1))))))))))
+         (def- ,eval-hi ((__qa_y32 !f64-vec) (,ctx-var f64) (__qa_tab (f64-vec 16))
+                         (__qa_cl f64) (__qa_hwl f64) (__qa_cr f64) (__qa_hwr f64) (__qa_i i64)) -> !f64-vec
+           (if (fx>= __qa_i 16)
+             __qa_y32
+             (let* ((__qa_ti (f64-vec-ref __qa_tab __qa_i))
+                    (__qa_vl (let ((,x-var (f64+ (f64* __qa_ti __qa_hwl) __qa_cl))) ,expr))
+                    (__qa_vr (let ((,x-var (f64+ (f64* __qa_ti __qa_hwr) __qa_cr))) ,expr)))
+               (,eval-hi (f64-vec-set (f64-vec-set __qa_y32 __qa_i __qa_vl) (fx+ __qa_i 16) __qa_vr)
+                         ,ctx-var __qa_tab __qa_cl __qa_hwl __qa_cr __qa_hwr (fx+ __qa_i 1)))))
+         (def- ,eval-sub ((__qa_ys !f64-vec) (,ctx-var f64) (__qa_tab (f64-vec 16))
+                          (__qa_lo f64) (__qa_hi f64) (__qa_c f64) (__qa_hw f64) (__qa_off i64) (__qa_i i64)) -> !f64-vec
+           (if (fx>= __qa_i 15) __qa_ys
+             (let* ((__qa_x0 (f64+ (f64* (f64-vec-ref __qa_tab __qa_i) __qa_hw) __qa_c))
+                    (,x-var (if (f64< __qa_x0 __qa_lo) __qa_lo (if (f64> __qa_x0 __qa_hi) __qa_hi __qa_x0))))
+               (,eval-sub (f64-vec-set __qa_ys (fx+ __qa_off __qa_i) ,expr) ,ctx-var __qa_tab __qa_lo __qa_hi __qa_c __qa_hw __qa_off (fx+ __qa_i 1)))))
+         (def- ,csafe ((__qa_h0 !f64-vec) (__qa_tab (f64-vec 16)) (__qa_y0 !f64-vec) (__qa_n i64) (__qa_lim i64)
+                       (__qa_val f64) (__qa_err f64) (__qa_sub bool)) -> !f64-vec
+           (gk15-csafe-body ,adapt-fn ,eval-sub ,rv ,re))
+         (def- ,adapt-fn ((__qa_h !f64-vec) (__qa_tab (f64-vec 16)) (__qa_y32 !f64-vec) (__qa_n i64) (__qa_lim i64) (__qa_val f64) (__qa_err f64)) -> !f64-vec
+           (gk15-adapt-body ,adapt-fn ,csafe ,eval-hi ,gvl ,gvr ,gel ,ger ,rv ,re))
+         (def- ,adapt-t ((__qa_h !f64-vec) (__qa_tab (f64-vec 16)) (__qa_y32 !f64-vec) (__qa_st !f64-vec) (__qa_n i64) (__qa_lim i64) (__qa_ka QuadKulisch)) -> !f64-vec
+           (gk15-adapt-tree-body ,adapt-t ,eval-hi ,eval-sub ,gvl ,gvr ,gel ,ger))
          (def- ,grow-fn ((__qa_tab (f64-vec 16)) (__qa_h !f64-vec) (__qa_lim i64)) -> !f64-vec
-           (if (f64= (f64-vec-ref __qa_h 7) -2.0)
-             (let* ((__qa_n (f64->int (f64-vec-ref __qa_h 6))) (__qa_v (f64-vec-ref __qa_h 4)) (__qa_e (f64-vec-ref __qa_h 5))
-                    ((__qa_hg !f64-vec) (quad-hdr-ensure-cap __qa_h __qa_n __qa_lim))
-                    ((__qa_h1 !f64-vec) (,adapt-fn __qa_hg __qa_tab (f64-vec-make 16 0.0) (f64-vec-make 16 0.0) __qa_n __qa_v __qa_e)))
-               (,grow-fn __qa_tab __qa_h1 __qa_lim))
-             __qa_h))
+           (let ((__qa_tag (f64-vec-ref __qa_h 7)))
+             (cond
+               ((f64= __qa_tag -2.0)
+                (let* ((__qa_n (f64->int (f64-vec-ref __qa_h 6))) (__qa_v (f64-vec-ref __qa_h 4)) (__qa_e (f64-vec-ref __qa_h 5))
+                       ((__qa_hg !f64-vec) (quad-hdr-ensure-cap __qa_h __qa_n __qa_lim))
+                       ((__qa_h1 !f64-vec) (,adapt-fn __qa_hg __qa_tab (f64-vec-make 32 0.0) __qa_n __qa_lim __qa_v __qa_e)))
+                  (,grow-fn __qa_tab __qa_h1 __qa_lim)))
+               ((or (f64= __qa_tag -4.0) (f64= __qa_tag -5.0))
+                (let* ((__qa_n (f64->int (f64-vec-ref __qa_h 6)))
+                       (__qa_usek (f64= __qa_tag -5.0))
+                       ((__qa_hg !f64-vec) (quad-hdr-ensure-cap __qa_h __qa_n __qa_lim))
+                       (__qa_hcap (fxshr (fx- (f64-vec-len __qa_hg) 8) 2))
+                       (__qa_lim1 (fx+ __qa_lim 1))
+                       (__qa_scap (if (fx< __qa_hcap __qa_lim1) __qa_hcap __qa_lim1))
+                       ((__qa_stg !f64-vec) (quad-hdr-st-build! (f64-vec-make (fxshl __qa_scap 1) 0.0) __qa_hg __qa_n))
+                       ((__qa_kag QuadKulisch) (if __qa_usek (quad-hdr-kulisch-build __qa_hg __qa_n) (quad-kulisch-empty)))
+                       ((__qa_h1 !f64-vec) (,adapt-t __qa_hg __qa_tab (f64-vec-make 32 0.0) __qa_stg __qa_n __qa_lim __qa_kag)))
+                  (,grow-fn __qa_tab __qa_h1 __qa_lim)))
+               (t __qa_h))))
          (def- ,into-name ((__qa_ctx f64) (__qa_tab (f64-vec 16)) (__qa_a f64) (__qa_b f64) (__qa_ea f64) (__qa_er f64) (__qa_lim i64) (__qa_h !f64-vec)) -> !f64-vec
-           (cond
-             ((or (fx< (f64-vec-len __qa_h) 12) (fx> (len (quad-validate-args __qa_a __qa_b __qa_ea __qa_er __qa_lim)) 0))
-              (f64-vec-set (f64-vec-make 8 0.0) 7 -3.0))
-             ((f64= __qa_a __qa_b)
-              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h 4 0.0) 5 0.0) 6 0.0) 7 0.0))
-             (t
-              (let* ((__qa_flip (f64< __qa_b __qa_a)) (__qa_lo (if __qa_flip __qa_b __qa_a)) (__qa_hi (if __qa_flip __qa_a __qa_b))
-                     (__qa_c0 (f64+ (f64* 0.5 __qa_lo) (f64* 0.5 __qa_hi))) (__qa_hw0 (f64- (f64* 0.5 __qa_hi) (f64* 0.5 __qa_lo)))
-                     (__qa_dh0 (absf-u __qa_hw0))
-                     ((__qa_yl0 !f64-vec) (,eval-lo (f64-vec-make 16 0.0) __qa_ctx __qa_tab __qa_c0 __qa_hw0 0))
-                     (__qa_rk0 (,gv __qa_yl0)) (__qa_v0 (f64* __qa_rk0 __qa_hw0))
-                     (__qa_e0 (,ge __qa_yl0 __qa_rk0 __qa_dh0))
-                     (__qa_av0 (absf-u __qa_v0)) (__qa_rt0 (f64* __qa_er __qa_av0)) (__qa_tol0 (if (f64> __qa_rt0 __qa_ea) __qa_rt0 __qa_ea))
-                     ((__qa_h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h
-                                             0 __qa_ctx) 1 __qa_ea) 2 __qa_er) 3 (f64 __qa_lim)) 8 __qa_lo) 9 __qa_hi) 10 __qa_v0) 11 __qa_e0))
-                     (__qa_st0 (cond
-                                 ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0))) 3.0)
-                                 ((not (f64> __qa_e0 __qa_tol0)) 0.0)
-                                 ((fx<= __qa_lim 1) 1.0)
-                                 (t -1.0)))
-                     ((__qa_h1 !f64-vec)
-                      (if (not (f64< __qa_st0 0.0))
-                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 __qa_st0)
-                        (,grow-fn __qa_tab (,adapt-fn __qa_h0 __qa_tab __qa_yl0 (f64-vec-make 16 0.0) 1 __qa_v0 __qa_e0) __qa_lim))))
-                (if __qa_flip (f64-vec-set __qa_h1 4 (f64- 0.0 (f64-vec-ref __qa_h1 4))) __qa_h1)))))
+           (gk15-into-body ,eval-lo ,eval-sub ,gvl ,gel ,adapt-fn ,grow-fn))
          (def- ,name ((__qa_ctx f64) (__qa_a f64) (__qa_b f64) (__qa_ea f64) (__qa_er f64) (__qa_lim i64)) -> (res/Result QuadResult str)
            (let ((__qa_err (quad-validate-args __qa_a __qa_b __qa_ea __qa_er __qa_lim)))
              (if (fx> (len __qa_err) 0)
