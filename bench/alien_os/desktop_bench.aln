@@ -172,27 +172,29 @@
          (al (if dark "#58a6ff" "#0969da"))
          (ot (if dark "#6e7681" "#8c959f"))
          (trk (if dark "#21262d" "#eaeef2"))
-         (bar (lambda ((lbl str) (a-val f64) (o-val f64) (o-name str) (unit str) (y i64)) -> str
+         (bar (lambda ((lbl str) (a-name str) (a-val f64) (o-val f64) (o-name str) (unit str) (y i64)) -> str
                 (let* ((mx (if (f64> a-val o-val) a-val o-val))
                        (aw (let ((x (int (f64* 346.0 (f64/ a-val (if (f64> mx 0.0) mx 1.0)))))) (if (fx< x 6) 6 x)))
                        (ow (let ((x (int (f64* 346.0 (f64/ o-val (if (f64> mx 0.0) mx 1.0)))))) (if (fx< x 6) 6 x))))
                   (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
-                       "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Alien: " (fmt2 a-val) " " unit "</text>\n"
+                       "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">" a-name ": " (fmt2 a-val) " " unit "</text>\n"
                        "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" o-name ": " (fmt2 o-val) " " unit "</text>\n"
                        "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
                        "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"" (str aw) "\" height=\"9\" rx=\"4\" fill=\"" al "\"/>\n"
                        "  <rect x=\"20\" y=\"" (str (fx+ y 39)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
                        "  <rect x=\"20\" y=\"" (str (fx+ y 39)) "\" width=\"" (str ow) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n")))))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 430\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"430\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"410\" rx=\"8\" fill=\"" card "\"/>\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 458\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
+         "  <rect width=\"386\" height=\"458\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
+         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"438\" rx=\"8\" fill=\"" card "\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienOS Desktop Shell (p50)</text>\n"
          "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">1280x800 compose &amp; strip - kernel " (str (fx/ k-gz 1024)) " KiB gz</text>\n"
-         (bar "Native: 10% Damage Blit (1280x800)" nat-c10 c-c10 "C11 -O3" "us" 86)
-         (bar "Native: 100% Full Frame Compose" nat-c100 c-c100 "C11 -O3" "us" 152)
-         (bar "Native: TCB Strip + Self-Check" nat-strip c-strip "C11 -O3" "us" 218)
-         (bar "Wasm32: 10% Damage Blit (Node v24)" wasm-c10 js-c10 "V8 JS" "us" 284)
-         (bar "Wasm32: 100% Full Frame Compose" wasm-c100 js-c100 "V8 JS" "us" 350)
+         (bar "Native: 10% Damage Blit (1280x800)" "Alien" nat-c10 c-c10 "C11 -O3" "us" 86)
+         (bar "Native: 100% Full Frame Compose" "Alien" nat-c100 c-c100 "C11 -O3" "us" 152)
+         (bar "Native: TCB Strip + Self-Check" "Alien" nat-strip c-strip "C11 -O3" "us" 218)
+         (bar "Wasm32 10% Blit* / V8 JS (unranked)" "Wasm32*" wasm-c10 js-c10 "V8 JS" "us" 284)
+         (bar "Wasm32 100% Comp* / V8 JS (unranked)" "Wasm32*" wasm-c100 js-c100 "V8 JS" "us" 350)
+         "  <text x=\"20\" y=\"420\" fill=\"" mut "\" font-size=\"13\">* Unranked: Wasm32 is 500-op batch mean;</text>\n"
+         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">V8 JS is per-op median.</text>\n"
          "</svg>\n")))
 
 ;; Read 1-minute host load average from /proc/loadavg (returns -1.0 when unavailable).
