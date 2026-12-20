@@ -11,6 +11,7 @@
   (export CORS-SAME-ORIGIN CORS-NO-CORS CORS-CORS CRED-OMIT CRED-SAME-ORIGIN CRED-INCLUDE CorsReq make-corsreq CorsDecision CorsAllow CorsNeedPreflight CorsDeny cors-is-safelisted-header? cors-send-credentials? cors-non-safelisted-headers cors-check-request cors-check-response cors-check-preflight-response corp-check-response sri-sha256-b64 sri-token-valid? sri-verify-bytes)
 
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
@@ -41,10 +42,10 @@
 
   ;; Trim leading and trailing ASCII OWS from `s`.
   (def- trim-lo ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws-byte-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+    (if (and (fx< i n) (_cu/ws-byte-p (lim/lim-b-at s i))) (trim-lo s (fx+ i 1) n) i))
 
   (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
-    (if (and (fx> hi lo) (_cu/ws-byte-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+    (if (and (fx> hi lo) (_cu/ws-byte-p (lim/lim-b-at s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
 
   (def- trim-ows ((s str)) -> str
     (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n)))
@@ -54,7 +55,7 @@
   (def- token-clean-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 65) (fx<= b 90))
                 (and (fx>= b 97) (fx<= b 122))
                 (and (fx>= b 48) (fx<= b 57))
@@ -71,7 +72,7 @@
   (def- val-clean-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
           (val-clean-loop s (fx+ i 1) n)
           nil))))
@@ -99,7 +100,7 @@
   (def- safe-hdr-bytes-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx< b 32) (fx>= b 127) (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 58)
                 (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64) (fx= b 91) (fx= b 92)
                 (fx= b 93) (fx= b 123) (fx= b 125))
@@ -111,7 +112,7 @@
   (def- lang-hdr-bytes-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 48) (fx<= b 57))
                 (and (fx>= b 65) (fx<= b 90))
                 (and (fx>= b 97) (fx<= b 122))
@@ -326,7 +327,7 @@
   ;; Strip trailing DNS root dot from a host name for fail-closed CORP same-site comparison.
   (def- strip-dot ((h str)) -> str
     (let ((n (len h)))
-      (if (and (fx> n 0) (fx= (byte h (fx- n 1)) 46)) (strip-dot (sub h 0 (fx- n 1))) h)))
+      (if (and (fx> n 0) (fx= (lim/lim-b-at h (fx- n 1)) 46)) (strip-dot (sub h 0 (fx- n 1))) h)))
 
   ;; Fail-closed normalized site key for CORP `same-site`: without an embedded full Public Suffix List,
   ;; returns the exact lowercased dot-stripped host verbatim (never collapsing unrelated multi-tenant cloud,
@@ -370,16 +371,16 @@
 
   (def- b64-enc-32-loop ((raw str) (i i64) (sb !strbuf)) -> str
     (if (fx>= i 30)
-      (let* ((b0 (byte raw 30))
-             (b1 (byte raw 31))
+      (let* ((b0 (lim/lim-b-at raw 30))
+             (b1 (lim/lim-b-at raw 31))
              ((s1 !strbuf) (strbuf-push-byte! sb (b64-char (fxshr b0 2))))
              ((s2 !strbuf) (strbuf-push-byte! s1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
              ((s3 !strbuf) (strbuf-push-byte! s2 (b64-char (fxshl (fxand b1 15) 2))))
              ((s4 !strbuf) (strbuf-push-byte! s3 61)))
         (strbuf-to-str s4))
-      (let* ((b0 (byte raw i))
-             (b1 (byte raw (fx+ i 1)))
-             (b2 (byte raw (fx+ i 2)))
+      (let* ((b0 (lim/lim-b-at raw i))
+             (b1 (lim/lim-b-at raw (fx+ i 1)))
+             (b2 (lim/lim-b-at raw (fx+ i 2)))
              ((s1 !strbuf) (strbuf-push-byte! sb (b64-char (fxshr b0 2))))
              ((s2 !strbuf) (strbuf-push-byte! s1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
              ((s3 !strbuf) (strbuf-push-byte! s2 (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))))
@@ -389,7 +390,7 @@
   (def- hex64-to-raw32 ((hx str) (i i64) (sb !strbuf)) -> str
     (if (fx>= i 64)
       (strbuf-to-str sb)
-      (let ((hi (_cu/hexv (byte hx i))) (lo (_cu/hexv (byte hx (fx+ i 1)))))
+      (let ((hi (_cu/hex-val (lim/lim-b-at hx i))) (lo (_cu/hex-val (lim/lim-b-at hx (fx+ i 1)))))
         (if (or (fx< hi 0) (fx< lo 0))
           ""
           (hex64-to-raw32 hx (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
@@ -419,14 +420,14 @@
   (def- b64-chars-ok? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fx>= (b64-data-val (byte s i)) 0) (b64-chars-ok? s (fx+ i 1) n))
+      ((fx>= (b64-data-val (lim/lim-b-at s i)) 0) (b64-chars-ok? s (fx+ i 1) n))
       (t nil)))
 
   ;; True when s[i..n) consists solely of ASCII hexadecimal digits.
   (def- hex-chars-ok? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fx>= (_cu/hexv (byte s i)) 0) (hex-chars-ok? s (fx+ i 1) n))
+      ((fx>= (_cu/hex-val (lim/lim-b-at s i)) 0) (hex-chars-ok? s (fx+ i 1) n))
       (t nil)))
 
   ;; Validate a single SRI metadata token (`sha256-<44-char-canonical-base64>` or `sha256-<64-char-hex>`).
@@ -434,16 +435,16 @@
     (let ((n (len tok)))
       (if (and (fx>= n 8) (se? (sub tok 0 7) "sha256-"))
         (let ((d (sub tok 7 n)))
-          (or (and (fx= (len d) 44) (fx= (byte d 43) 61)
+          (or (and (fx= (len d) 44) (fx= (lim/lim-b-at d 43) 61)
                    (b64-chars-ok? d 0 43)
-                   (fx= (fxand (b64-data-val (byte d 42)) 3) 0))
+                   (fx= (fxand (b64-data-val (lim/lim-b-at d 42)) 3) 0))
               (and (fx= (len d) 64) (hex-chars-ok? d 0 64))))
         nil)))
 
   (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
     (if (fx>= i n)
       (fx= diff 0)
-      (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+      (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (lim/lim-b-at a i) (lim/lim-b-at b i))))))
 
   (def- ct-str-eq? ((a str) (b str)) -> bool
     (and (fx= (len a) (len b)) (ct-eq-loop a b 0 (len a) 0)))
@@ -451,7 +452,7 @@
   (def- raw32-to-hex64 ((raw str) (i i64) (sb !strbuf)) -> str
     (if (fx>= i 32)
       (strbuf-to-str sb)
-      (let* ((b (byte raw i))
+      (let* ((b (lim/lim-b-at raw i))
              (hi (fxshr b 4))
              (lo (fxand b 15))
              (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
@@ -467,7 +468,7 @@
         (t ""))))
 
   (def- sri-tok-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((b (byte s i))) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
+    (if (and (fx< i n) (let ((b (lim/lim-b-at s i))) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
       (sri-tok-end s (fx+ i 1) n)
       i))
 

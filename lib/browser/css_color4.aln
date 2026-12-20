@@ -258,16 +258,17 @@
   ;; Zero-list tail-recursive scanner for CSS Color 4 functional arguments feeding `eval-c4`.
   (def- scan-c4-fn ((s str) (i0 i64) (e i64) (k i64) (idx i64) (sp i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
     (let ((i (c4-skip s i0 e nil)))
-      (if (fx>= i e)
-        (if (fx= idx 3) (eval-c4 k sp c0 c1 c2 a) -1)
-        (if (fx>= idx 3) -1
-          (let* ((j (c4-skip s i e t)) (tok (sub s i j)))
-            (if (fx< idx 0)
-              (let ((sp1 (c4-tab-k "|srgb=1|srgb-linear=2|display-p3=3|a98-rgb=4|prophoto-rgb=5|rec2020=6|xyz=7|xyz-d65=7|xyz-d50=8|" tok 0)))
-                (if (fx= sp1 0) -1 (scan-c4-fn s j e k 0 sp1 c0 c1 c2 a)))
-              (let ((v (parse-c4-ch tok k idx)))
-                (if (fx< v -100000000000) -1
-                  (scan-c4-fn s j e k (fx+ idx 1) sp (if (fx= idx 0) v c0) (if (fx= idx 1) v c1) (if (fx= idx 2) v c2) a)))))))))
+      (cond
+        ((fx>= i e) (if (fx= idx 3) (eval-c4 k sp c0 c1 c2 a) -1))
+        ((fx>= idx 3) -1)
+        (t
+         (let* ((j (c4-skip s i e t)) (tok (sub s i j)))
+           (if (fx< idx 0)
+             (let ((sp1 (c4-tab-k "|srgb=1|srgb-linear=2|display-p3=3|a98-rgb=4|prophoto-rgb=5|rec2020=6|xyz=7|xyz-d65=7|xyz-d50=8|" tok 0)))
+               (if (fx= sp1 0) -1 (scan-c4-fn s j e k 0 sp1 c0 c1 c2 a)))
+             (let ((v (parse-c4-ch tok k idx)))
+               (if (fx< v -100000000000) -1
+                 (scan-c4-fn s j e k (fx+ idx 1) sp (if (fx= idx 0) v c0) (if (fx= idx 1) v c1) (if (fx= idx 2) v c2) a)))))))))
 
   ;; Unified CSS Color 4 functional color parser dispatching into root-free `eval-c4`.
   (def- parse-c4-fn ((s str) (n i64) (lp i64) (k i64)) -> i64
@@ -412,14 +413,14 @@
          (let* ((m? (fx= op 42)) (r2 (if m? n2 d2)) (q2 (if m? d2 n2))
                 (rem1 (xprod-rem n1 q2 d1 r2 0 rem nil)))
            (if (fx< rem1 0) (rat-err)
-             (rat-norm rd (not (equal g1 g2)) (bn-mul-u n1 r2) (bn-mul-u d1 q2) (if m? (fx+ e1 e2) (fx- e1 e2)) rem1))))
+             (rat-norm rd (not (eq g1 g2)) (bn-mul-u n1 r2) (bn-mul-u d1 q2) (if m? (fx+ e1 e2) (fx- e1 e2)) rem1))))
         ((null n2) (rat-norm rd g1 n1 d1 e1 (fx- rem 1)))
         ((null n1) (rat-norm rd g2 n2 d2 e2 (fx- rem 1)))
         ((fx< e1 e2) (rat-op (if (fx= op 45) (make-mqrat (fxxor (mqrat-hdr b) 8) n2 d2 e2) b) a 43 rd rem))
         (t (let* ((de (fx- e1 e2)) (rem1 (xprod-rem n1 d1 n2 d2 de rem t)))
              (if (fx< rem1 0) (rat-err)
                (let* ((t1 (bn-mul10 (bn-mul-u n1 d2) de)) (t2 (bn-mul-u n2 d1))
-                      (cmp (if (equal g1 g2) 2 (bn-cmp t1 t2 0)))
+                      (cmp (if (eq g1 g2) 2 (bn-cmp t1 t2 0)))
                       (nr (if (fx= cmp 0) nil (bn-as (if (fx< cmp 0) t2 t1) (if (fx< cmp 0) t1 t2) (not (fx= cmp 2)) 0 nil))))
                  (rat-norm rd (if (fx< cmp 0) g2 g1) nr (bn-mul-u d1 d2) e2 rem1))))))))
 

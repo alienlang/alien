@@ -570,15 +570,18 @@
   (def- lower-opt ((x (? str))) -> (? str)
     (if (null x) nil (bytes-ascii-downcase x)))
 
+  ;; Exact string equality avoiding polymorphic `rt_b_equal` pull-in.
+  (def- tok-se? ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
+
   ;; Determines the document mode of a DOCTYPE token: 0 no-quirks, 1 quirks, 2 limited-quirks (13.2.6.4.1).
   (def tok-doctype-quirks ((d DocTok)) -> i64
     (let ((name (doctok-name d)) (pub (lower-opt (doctok-public d))) (sys (lower-opt (doctok-system d))))
       (cond
-        ((or (doctok-force-quirks d) (null name) (not (equal name "html"))) 1)
-        ((and pub (or (equal pub "-//w3o//dtd w3 html strict 3.0//en//") (equal pub "-/w3c/dtd html 4.0 transitional/en")
-                      (equal pub "html") (let ((qp (quirk-prefixes-s))) (any-prefix-s? pub (len pub) qp 0 (len qp)))))
+        ((or (doctok-force-quirks d) (null name) (not (tok-se? name "html"))) 1)
+        ((and pub (or (tok-se? pub "-//w3o//dtd w3 html strict 3.0//en//") (tok-se? pub "-/w3c/dtd html 4.0 transitional/en")
+                      (tok-se? pub "html") (let ((qp (quirk-prefixes-s))) (any-prefix-s? pub (len pub) qp 0 (len qp)))))
          1)
-        ((and sys (equal sys "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) 1)
+        ((and sys (tok-se? sys "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) 1)
         ((and pub (null sys) (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
                                  (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
          1)

@@ -6,11 +6,10 @@
 
 (module browser.js_dom_v14
   (export
-           v14-promise-coll-guard? v14-style-prop-allowed? v14-dom-build-parents v14-dom-build-parents-p core-dom-insert-before-pm-p core-dom-remove-attr v14-map-op-p v14-set-op-p v14-coll-key-ok? v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
+           v14-promise-coll-guard? v14-style-prop-allowed? v14-dom-build-parents v14-dom-build-parents-p core-dom-insert-before-pm-p core-dom-remove-attr v14-map-op-p v14-set-op-p v14-coll-key-ok? v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p v15-build-bubble-path v15-str-pad)
 
   (import result :as res)
   (import common_util :as _cu)
-  (import browser.limits :as lim)
   (import browser.limits :as lim)
   (import browser.js_builtins :as bi)
   (import browser.js_dom_v11 :as d11)
@@ -23,6 +22,16 @@
   (def- V14-MAX-TEXT-BYTES () -> i64 8192)
   (def- V14-MAX-PROMISES () -> i64 64)
   (def- V14-MAX-COLL-ENTRIES () -> i64 256)
+  ;; Out-of-line monomorphic `(map str d11/JsDomNode)` membership check.
+  (def- dm-h ((m (map str d11/JsDomNode)) (k str)) -> bool (if (fx< (len k) 0) (dm-h m k) (has m k)))
+  ;; Out-of-line monomorphic `(map str d11/JsDomNode)` read helper.
+  (def- dm-g ((m (map str d11/JsDomNode)) (k str)) -> d11/JsDomNode (if (fx< (len k) 0) (dm-g m k) (get m k)))
+  ;; Out-of-line monomorphic `(map str d11/JsDomNode)` insert helper.
+  (def- dm-p ((m (map str d11/JsDomNode)) (k str) (v d11/JsDomNode)) -> (map str d11/JsDomNode) (if (fx< (len k) 0) (dm-p m k v) (put m k v)))
+  ;; Out-of-line monomorphic `(map str bool)` membership check.
+  (def- vb-h ((m (map str bool)) (k str)) -> bool (if (fx< (len k) 0) (vb-h m k) (has m k)))
+  ;; Out-of-line monomorphic `(map str bool)` insert helper.
+  (def- vb-p ((m (map str bool)) (k str)) -> (map str bool) (if (fx< (len k) 0) (vb-p m k) (put m k t)))
 
   ;; Pre-guarded wrapper over Lean-verified `sec-js-dom-mut-v14-ok` (fails closed without trapping).
   (def- v14-dom-mut-guard? ((created-nodes i64) (tree-depth i64) (style-props i64) (text-bytes i64)) -> bool
@@ -51,7 +60,7 @@
   ;; True when a Map/Set key string is safe (non-prototype-polluting, non-internal VM sentinel `" __*"`, and <= 256 B).
   (def v14-coll-key-ok? ((k str)) -> bool
     (and (fx<= (len k) 256) (not (bi/js-prop-forbidden? k))
-         (not (and (fx>= (len k) 3) (fx= (byte k 0) 32) (fx= (byte k 1) 95) (fx= (byte k 2) 95)))))
+         (not (and (fx>= (len k) 3) (fx= (lim/lim-b-at k 0) 32) (fx= (lim/lim-b-at k 1) 95) (fx= (lim/lim-b-at k 2) 95)))))
 
   ;; --- Bounded DOM Mutation V14: `insertBefore` & `removeAttribute` ---
 
@@ -60,8 +69,8 @@
     (cond
       ((fx<= rem 0) t)
       ((equal cur needle) t)
-      ((or (has vis cur) (not (has dom cur))) nil)
-      (t (dom-contains-kids dom (d11/jsdomnode-children (get dom cur)) needle (fx- rem 1) (put vis cur t)))))
+      ((or (vb-h vis cur) (not (dm-h dom cur))) nil)
+      (t (dom-contains-kids dom (d11/jsdomnode-children (dm-g dom cur)) needle (fx- rem 1) (vb-p vis cur)))))
 
   (def- dom-contains-kids ((dom (map str d11/JsDomNode)) (ks (list str)) (needle str) (rem i64) (vis (map str bool))) -> bool
     (cond
@@ -71,9 +80,9 @@
 
   ;; Subtree height of `cur` in `dom` with visited-set guard, capped at V14-MAX-TREE-DEPTH + 1.
   (def- dom-depth-go ((dom (map str d11/JsDomNode)) (cur str) (d i64) (vis (map str bool))) -> i64
-    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur) (not (has dom cur)))
+    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (vb-h vis cur) (not (dm-h dom cur)))
       d
-      (dom-depth-kids dom (d11/jsdomnode-children (get dom cur)) (fx+ d 1) d (put vis cur t))))
+      (dom-depth-kids dom (d11/jsdomnode-children (dm-g dom cur)) (fx+ d 1) d (vb-p vis cur))))
 
   (def- dom-depth-kids ((dom (map str d11/JsDomNode)) (ks (list str)) (nd i64) (best i64) (vis (map str bool))) -> i64
     (if (null ks)
@@ -106,23 +115,23 @@
                            (to-str (fn (v) str))) -> i64
     (cond
       ((equal cur cid) -1)
-      ((or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur) (not (has parents cur))) d)
+      ((or (fx> d (V14-MAX-TREE-DEPTH)) (vb-h vis cur) (not (has parents cur))) d)
       (t (let ((par (funcall to-str (get parents cur))))
-           (if (fx= (len par) 0) -2 (anc-walk-pm-p parents par cid (fx+ d 1) (put vis cur t) to-str))))))
+           (if (fx= (len par) 0) -2 (anc-walk-pm-p parents par cid (fx+ d 1) (vb-p vis cur) to-str))))))
 
   ;; Find parent ID of `target` in `dom` in canonical key order (fallback for malformed multi-parent DOMs).
   (def- find-parent-fallback ((dom (map str d11/JsDomNode)) (ks (list str)) (target str)) -> str
     (if (null ks)
       ""
       (let ((k (car ks)))
-        (if (_cu/str-in-p (d11/jsdomnode-children (get dom k)) target) k (find-parent-fallback dom (cdr ks) target)))))
+        (if (_cu/str-in-p (d11/jsdomnode-children (dm-g dom k)) target) k (find-parent-fallback dom (cdr ks) target)))))
 
   ;; Compute ancestor depth of `cur` in malformed multi-parent DOMs (bounded at V14-MAX-TREE-DEPTH + 1).
   (def- anc-depth-fallback ((dom (map str d11/JsDomNode)) (ks (list str)) (cur str) (d i64) (vis (map str bool))) -> i64
-    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur))
+    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (vb-h vis cur))
       d
       (let ((par (find-parent-fallback dom ks cur)))
-        (if (fx= (len par) 0) d (anc-depth-fallback dom ks par (fx+ d 1) (put vis cur t))))))
+        (if (fx= (len par) 0) d (anc-depth-fallback dom ks par (fx+ d 1) (vb-p vis cur))))))
 
   ;; Reverse-append `rev-pref` onto `tail` (tail-recursive).
   (def- rev-app-str ((rev-pref (list str)) (tail (list str))) -> (list str)
@@ -139,7 +148,7 @@
     (map-fold (lambda ((d0 (map str d11/JsDomNode)) (k str) (nd d11/JsDomNode)) -> (map str d11/JsDomNode)
                 (let ((ch (d11/jsdomnode-children nd)))
                   (if (and (not (equal k skip-pid)) (_cu/str-in-p ch cid))
-                    (put d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                    (dm-p d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
                                                   (d11/jsdomnode-attrs nd) (remove-id ch cid nil)))
                     d0)))
               dom dom))
@@ -153,13 +162,13 @@
       (let ((opid (funcall to-str (get parents cid))))
         (cond
           ((fx= (len opid) 0) (detach-all-except dom cid skip-pid))
-          ((or (equal opid skip-pid) (not (has dom opid))) dom)
+          ((or (equal opid skip-pid) (not (dm-h dom opid))) dom)
           (t
-           (let* ((ond (get dom opid))
+           (let* ((ond (dm-g dom opid))
                   (ch (d11/jsdomnode-children ond)))
              (if (not (_cu/str-in-p ch cid))
                dom
-               (put dom opid (d11/make-jsdomnode opid (d11/jsdomnode-tag ond) (d11/jsdomnode-text ond)
+               (dm-p dom opid (d11/make-jsdomnode opid (d11/jsdomnode-tag ond) (d11/jsdomnode-text ond)
                                                  (d11/jsdomnode-attrs ond) (remove-id ch cid nil))))))))))
 
   ;; Single-pass O(N) detach + parent-map builder for standalone callers without a cached `parents` map.
@@ -175,7 +184,7 @@
                     (let* ((drop? (and (not (equal k skip-pid)) (_cu/str-in-p ch cid)))
                            (ch1 (if drop? (remove-id ch cid nil) ch))
                            (d1 (if drop?
-                                 (put d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                                 (dm-p d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
                                                                (d11/jsdomnode-attrs nd) ch1))
                                  d0)))
                       (cons d1 (add-kids-par-p ch1 k "" pm0 pm0))))))
@@ -196,7 +205,7 @@
                                         (lims lim/BrowserLimits) (to-str (fn (v) str)) (mk-str (fn (str) v)))
       -> (res/Result (pair d11/RealmCore (map str v)) (pair bool str))
     (let ((dom (d11/realmcore-dom c)))
-      (if (or (not (has dom pid)) (not (has dom cid)))
+      (if (or (not (dm-h dom pid)) (not (dm-h dom cid)))
         (res/Err (cons nil "NotFoundError: insertBefore requires existing DOM nodes"))
         (let* ((anc0 (anc-walk-pm-p parents pid cid 0 (map) to-str))
                (sub0 (if (fx= anc0 -1) 0 (dom-depth-go dom cid 1 (map))))
@@ -205,10 +214,10 @@
                            (and (fx= anc0 -2) (dom-contains-go dom cid pid (V14-MAX-TREE-DEPTH) (map))))))
           (cond
             (cycle? (res/Err (cons nil "HierarchyRequestError: insertBefore would create a DOM cycle")))
-            ((and (fx> (len ref-id) 0) (not (has dom ref-id)))
+            ((and (fx> (len ref-id) 0) (not (dm-h dom ref-id)))
              (res/Err (cons nil "NotFoundError: insertBefore reference node does not exist")))
             (t
-             (let* ((pnd (get dom pid))
+             (let* ((pnd (dm-g dom pid))
                     (orig-kids (d11/jsdomnode-children pnd))
                     (self-noop? (and (equal cid ref-id) (_cu/str-in-p orig-kids cid))))
                (if self-noop?
@@ -222,7 +231,7 @@
                      (let* ((dom0 (detach-from-parent-pm-p dom parents cid pid to-str))
                             (pnd1 (d11/make-jsdomnode pid (d11/jsdomnode-tag pnd) (d11/jsdomnode-text pnd)
                                                       (d11/jsdomnode-attrs pnd) (cdr ins)))
-                            (dom1 (put dom0 pid pnd1))
+                            (dom1 (dm-p dom0 pid pnd1))
                             (anc-d (if (fx>= anc0 0) anc0 (anc-depth-fallback dom1 (map-keys dom1) pid 0 (map))))
                             (abs-d (fx+ anc-d sub0)))
                        (if (not (v14-dom-mut-guard? 0 abs-d 0 0))
@@ -244,14 +253,14 @@
       -> (res/Result d11/RealmCore (pair bool str))
     (let ((dom (d11/realmcore-dom c)))
       (cond
-        ((or (not (has dom pid)) (not (has dom cid)))
+        ((or (not (dm-h dom pid)) (not (dm-h dom cid)))
          (res/Err (cons nil "NotFoundError: insertBefore requires existing DOM nodes")))
         ((or (equal pid cid) (dom-contains-go dom cid pid (V14-MAX-TREE-DEPTH) (map)))
          (res/Err (cons nil "HierarchyRequestError: insertBefore would create a DOM cycle")))
-        ((and (fx> (len ref-id) 0) (not (has dom ref-id)))
+        ((and (fx> (len ref-id) 0) (not (dm-h dom ref-id)))
          (res/Err (cons nil "NotFoundError: insertBefore reference node does not exist")))
         (t
-         (let* ((pnd (get dom pid))
+         (let* ((pnd (dm-g dom pid))
                 (orig-kids (d11/jsdomnode-children pnd))
                 (self-noop? (and (equal cid ref-id) (_cu/str-in-p orig-kids cid))))
            (if self-noop?
@@ -267,7 +276,7 @@
                         (pm0 (cdr dp))
                         (pnd1 (d11/make-jsdomnode pid (d11/jsdomnode-tag pnd) (d11/jsdomnode-text pnd)
                                                   (d11/jsdomnode-attrs pnd) (cdr ins)))
-                        (dom1 (put dom0 pid pnd1))
+                        (dom1 (dm-p dom0 pid pnd1))
                         (anc0 (anc-walk-pm-p pm0 pid cid 0 (map) (lambda ((s str)) -> str s)))
                         (anc-d (if (fx>= anc0 0) anc0 (anc-depth-fallback dom1 (map-keys dom1) pid 0 (map))))
                         (sub-d (dom-depth-go dom1 cid 1 (map)))
@@ -289,19 +298,19 @@
       -> (res/Result d11/RealmCore str)
     (let ((k (bytes-ascii-downcase raw-name)) (dom (d11/realmcore-dom c)))
       (cond
-        ((not (has dom nid)) (res/Err (cat "TypeError: removeAttribute on missing node " nid)))
+        ((not (dm-h dom nid)) (res/Err (cat "TypeError: removeAttribute on missing node " nid)))
         ((not (bi/dom-attr-allowed? k)) (res/Err (cat "SecurityError: blocked DOM attribute " k)))
         (t
          (match (d11/core-charge c 2 16 lims)
            ((res/Err e) (res/Err e))
            ((res/Ok c1)
-            (let* ((nd (get dom nid))
+            (let* ((nd (dm-g dom nid))
                    (muts (fx+ (d11/realmcore-muts c1) 1)))
               (if (fx> muts (lim/browserlimits-max-dom-mutations lims))
                 (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
                 (let ((nd1 (d11/make-jsdomnode nid (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
                                                (del (d11/jsdomnode-attrs nd) k) (d11/jsdomnode-children nd))))
-                  (res/Ok (d11/make-realmcore (put dom nid nd1) (d11/realmcore-logs c1) (d11/realmcore-effects c1)
+                  (res/Ok (d11/make-realmcore (dm-p dom nid nd1) (d11/realmcore-logs c1) (d11/realmcore-effects c1)
                                               (d11/realmcore-fuel c1) (d11/realmcore-heap c1) muts
                                               (d11/realmcore-listeners c1))))))))))))
 
@@ -311,7 +320,7 @@
     (if (null ks)
       (reverse acc)
       (let ((k (car ks)))
-        (obj-vals-go m (cdr ks) (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (get m k) acc))))))
+        (obj-vals-go m (cdr ks) (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 32))) acc (cons (get m k) acc))))))
 
   ;; Extract own enumerable non-internal values of `m` as `(vec v)` (capped at 4096).
   (def- (v14-obj-values-p v) ((m (map str v))) -> (res/Result (vec v) str)
@@ -324,7 +333,7 @@
       (reverse acc)
       (let ((k (car ks)))
         (obj-ents-go m (cdr ks) mk-pair
-          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (funcall mk-pair k (get m k)) acc))))))
+          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 32))) acc (cons (funcall mk-pair k (get m k)) acc))))))
 
   ;; Extract own `[key, val]` entries of `m` as `(vec v)` (capped at 4096).
   (def- (v14-obj-entries-p v) ((m (map str v)) (mk-pair (fn (str v) v))) -> (res/Result (vec v) str)
@@ -338,7 +347,7 @@
       (let ((k (car ks)))
         (cond
           ((bi/js-prop-forbidden? k) (res/Err (cat "SecurityError: Object.assign forbidden key " k)))
-          ((and (fx> (len k) 0) (fx= (byte k 0) 32)) (obj-assign-go dst src (cdr ks)))
+          ((and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 32)) (obj-assign-go dst src (cdr ks)))
           ((and (not (has dst k)) (fx>= (len dst) 4096)) (res/Err "ERR_LIMIT: Object.assign exceeds 4096 entries"))
           (t (obj-assign-go (put dst k (get src k)) src (cdr ks)))))))
 
@@ -431,7 +440,7 @@
     (if (null ks) (reverse acc)
       (let ((k (car ks)))
         (obj-key-list-p (cdr ks) mk-str
-          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (funcall mk-str k) acc))))))
+          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 32))) acc (cons (funcall mk-str k) acc))))))
 
   ;; Fold `v14-obj-assign-p` across all source arguments in `srcs`.
   (def- (obj-assign-all-p v) ((dst (map str v)) (srcs (list v)) (as-obj (fn (v) (? (map str v)))))
@@ -517,4 +526,35 @@
 
   (def (v14-coll-init-p v) ((is-map bool) (xs (vec v)) (as-arr (fn (v) (? (vec v)))) (to-key (fn (v) str)) (marker v))
       -> (res/Result (map str v) str)
-    (coll-init-go-p is-map xs 0 (len xs) (map) as-arr to-key marker)))
+    (coll-init-go-p is-map xs 0 (len xs) (map) as-arr to-key marker))
+
+  ;; Walk parent map from `cur` up to root under visited-set and verified `sec-event-bubble-ok` depth cap.
+  (def- bubble-go ((parents (map str str)) (cur str) (depth i64) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((or (fx= (len cur) 0) (has seen cur)) (reverse acc))
+      ((not (fx= (vs/sec-event-bubble-ok (_cu/clampi depth 0 1000) 0 1 0) 1)) (reverse acc))
+      (t
+       (let ((p (get-or parents cur "")))
+         (bubble-go parents p (fx+ depth 1) (put seen cur t) (cons cur acc))))))
+
+  ;; Precompute event propagation path `[target, parent, ..., root]` once before invoking listeners.
+  (def v15-build-bubble-path ((parents (map str str)) (target-id str)) -> (list str)
+    (bubble-go parents target-id 0 (map) nil))
+
+  ;; Repeat `pad` slices into `!strbuf` until `need` bytes have been emitted.
+  (def- build-pad-go ((pad str) (need i64) (sb !strbuf)) -> str
+    (if (fx<= need 0) (strbuf-to-str sb)
+      (let ((pl (len pad)))
+        (if (fx>= need pl)
+          (build-pad-go pad (fx- need pl) (strbuf-push-str! sb pad))
+          (strbuf-to-str (strbuf-push-str! sb (sub pad 0 need)))))))
+
+  ;; Bounded `String.prototype.padStart` / `padEnd` capped at 65,536 bytes.
+  (def v15-str-pad ((s str) (target-len i64) (pad-str str) (at-start? bool)) -> (res/Result str str)
+    (let ((sn (len s)))
+      (cond
+        ((fx> target-len 65536) (res/Err "RangeError: String.pad exceeds 65536 bytes"))
+        ((or (fx<= target-len sn) (fx= (len pad-str) 0)) (res/Ok s))
+        (t
+         (let ((fill (build-pad-go pad-str (fx- target-len sn) (strbuf-new (fx- target-len sn)))))
+           (res/Ok (if at-start? (cat fill s) (cat s fill)))))))))

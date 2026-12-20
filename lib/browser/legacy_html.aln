@@ -9,13 +9,17 @@
   (import common_util :as _cu)
   (import html5 :as h5)
   (import html5_tags :as h5t)
-  (import browser.web_v16_sel :as w16)
+  (import browser.web_v16_sc :as w16)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)
   (import browser.css_parse :as css)
   (import browser.legacy_parse :as lp) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  ;; Out-of-line monomorphic `(map str str)` lookup returning `""` on miss.
+  (def- at-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (at-g m k) (get-or m k "")))
+  ;; Out-of-line monomorphic `(map str (list css/CompiledRule))` bucket lookup.
+  (def- ix-g ((m (map str (list css/CompiledRule))) (k str)) -> (list css/CompiledRule) (if (fx< (len k) 0) (ix-g m k) (get-or m k nil)))
 
   ;; Re-export cold LegacyNode / LegacyDoc types and parser entrypoints from browser.legacy_parse.
   (type LegacyNode lp/LegacyNode)
@@ -46,9 +50,9 @@
   (def legacy-decode-entities ((s str)) -> str (lp/legacy-decode-entities s))
 
   (def- hws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-  (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (fp-skip-ws s (fx+ i 1) n) i))
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (hws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
-  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (hws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
+  (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (fp-skip-ws s (fx+ i 1) n) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (hws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (hws? (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1)) i))
   (def- trim-ascii ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (fx>= a b) "" (sub s a b))))
   (def- fast-downcase ((s str)) -> str (bytes-ascii-downcase s))
 
@@ -100,7 +104,7 @@
            (let ((tn (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) (legacynode-text nd) 0 0 nil nil)))
              (safe-reader-iter rst upol (cons tn acc) stk)))
           ((se? tg "a")
-           (let* ((href (get-or (legacynode-attrs nd) "href" ""))
+           (let* ((href (at-g (legacynode-attrs nd) "href"))
                   (pr (match (u/sec-url-parse href upol)
                         ((res/Ok su)
                          (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
@@ -147,24 +151,20 @@
                             (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits))
       -> (res/Result (pair ast/ComputedStyle bool) str)
     (let* ((attrs (legacynode-attrs nd))
-           (inline-s (get-or attrs "style" ""))
+           (inline-s (at-g attrs "style"))
            (idecls (if (fx= (len inline-s) 0) nil (car (css/css-parse-inline-decls inline-s))))
            (nid (legacynode-dom-id nd)))
       (if (and (not (null hdoc)) (fx>= nid 0))
         (css/css-resolve-style-for-html-node compiled hdoc nid idecls lims)
-        (let* ((idv (get-or attrs "id" ""))
-               (cl-s (get-or attrs "class" ""))
+        (let* ((idv (at-g attrs "id"))
+               (cl-s (at-g attrs "class"))
                (cl-list (split-classes-loop cl-s 0 (len cl-s) nil)))
           (css/css-resolve-style-for-elem sheet (legacynode-tag nd) idv cl-list idecls lims)))))
 
   ;; Deduplicating style table built while lowering: reversed style list, entry count, key -> style id map,
-  ;; and single-rule order -> (sid . disp-none?) cache for O(1) reuse across repeated cards/items.
-  (struct StyleTab
-    (styles (list ast/ComputedStyle))
-    (cnt i64)
-    (seen (map str i64))
-    (rcache (map i64 (pair i64 bool)))
-    (scache (map str (pair i64 bool))))
+  ;; single-rule & simple-sheet caches, and shared per-document selector context (of-type table + step budget/sib cache).
+  (struct StyleTab (styles (list ast/ComputedStyle)) (cnt i64) (seen (map str i64))
+    (rcache (map i64 (pair i64 bool))) (scache (map str (pair i64 bool))) (tix i64-vec) (sel w16/MRes))
 
   ;; Push comma-separated integer onto sb.
   (def- sb-push-i! ((sb !strbuf) (v i64)) -> !strbuf
@@ -190,7 +190,8 @@
         ((has (styletab-seen tab) k) (cons (get (styletab-seen tab) k) tab))
         ((fx>= (styletab-cnt tab) (lim/browserlimits-max-styles lims)) (cons 0 tab))
         (t (let ((sid (styletab-cnt tab)))
-             (cons sid (make-styletab (cons c (styletab-styles tab)) (fx+ sid 1) (put (styletab-seen tab) k sid) (styletab-rcache tab) (styletab-scache tab))))))))
+             (cons sid (make-styletab (cons c (styletab-styles tab)) (fx+ sid 1) (put (styletab-seen tab) k sid)
+                                      (styletab-rcache tab) (styletab-scache tab) (styletab-tix tab) (styletab-sel tab))))))))
 
   ;; Index compiled CSS4 rules by rightmost selector bucket (`#id`, `.class`, `t:tag`, `*`) for O(1) candidate lookup.
   ;; Selectors containing backslash escapes fall back to the universal `*` bucket to preserve matching soundness.
@@ -218,15 +219,15 @@
                (cls (fast-downcase (if (and (fx= i 0) (fx= e n)) s (sub s i e)))))
           (if (has seen cls)
             (class-cands-go idx s e n seen acc)
-            (class-cands-go idx s e n (put seen cls t) (prepend-cands (get-or idx (cat "." cls) nil) acc)))))))
+            (class-cands-go idx s e n (put seen cls t) (prepend-cands (ix-g idx (cat "." cls)) acc)))))))
 
   ;; Candidate compiled rules for element (tg, attrs) from bucketed index idx (preserving full CSS4 soundness).
   (def- node-cands ((idx (map str (list css/CompiledRule))) (tg str) (attrs (map str str))) -> (list css/CompiledRule)
-    (let* ((c0 (get-or idx "*" nil))
-           (c1 (prepend-cands (get-or idx (cat "t:" tg) nil) c0))
-           (idv (get-or attrs "id" ""))
+    (let* ((c0 (ix-g idx "*"))
+           (c1 (prepend-cands (ix-g idx (cat "t:" tg)) c0))
+           (idv (at-g attrs "id"))
            (c2 (if (fx= (len idv) 0) c1 (prepend-cands (get-or idx (cat "#" (fast-downcase idv)) nil) c1)))
-           (cls (get-or attrs "class" "")))
+           (cls (at-g attrs "class")))
       (if (fx= (len cls) 0) c2 (class-cands-go idx cls 0 (len cls) (map) c2))))
 
   ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
@@ -236,7 +237,7 @@
   ;; True when every byte in s[i, n) is a plain ASCII CSS identifier continuation character.
   (def- single-atom-sel? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
                 (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
           (single-atom-sel? s (fx+ i 1) n) nil))))
@@ -244,25 +245,29 @@
   ;; True when s[i, n) is a valid CSS Syntax 4.3.10 ASCII identifier (rejects leading digits and lone/digit-followed `-`).
   (def- simple-ident? ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n)
-         (let ((b0 (byte s i)))
+         (let ((b0 (lim/lim-b-at s i)))
            (if (fx= b0 45)
              (and (fx< (fx+ i 1) n)
-                  (let ((b1 (byte s (fx+ i 1))))
+                  (let ((b1 (lim/lim-b-at s (fx+ i 1))))
                     (and (or (ascii-id-start? b1) (fx= b1 45)) (single-atom-sel? s (fx+ i 2) n))))
              (and (ascii-id-start? b0) (single-atom-sel? s (fx+ i 1) n))))))
 
-  ;; True when every raw CssRule in `rs` is a single simple `*`, tag, `.class`, or `#id` selector with a valid CSS ident.
-  (def- rules-simple-only? ((rs (list css/CssRule))) -> bool
+  ;; True when any stylesheet rule uses an `*-of-type` pseudo-class requiring a per-parent type index.
+  (def- rules-need-tix? ((rs (list css/CssRule))) -> bool
+    (cond ((null rs) nil) ((w16/h5-sel-needs-tix? (css/cssrule-selector (car rs))) t) (t (rules-need-tix? (cdr rs)))))
+
+  ;; True when every raw CssRule in `rs` is a single simple selector safe for the fast path (`*`/tag always; `.class`/`#id` when not quirks).
+  (def- rules-simple-only? ((rs (list css/CssRule)) (quirks? bool)) -> bool
     (if (null rs) t
       (let* ((sel (css/cssrule-selector (car rs))) (n (len sel)))
         (if (and (fx> n 0)
-                 (or (and (fx= n 1) (fx= (byte sel 0) 42))
-                     (and (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (simple-ident? sel 1 n))
+                 (or (and (fx= n 1) (fx= (lim/lim-b-at sel 0) 42))
+                     (and (not quirks?) (fx> n 1) (or (fx= (lim/lim-b-at sel 0) 46) (fx= (lim/lim-b-at sel 0) 35)) (simple-ident? sel 1 n))
                      (simple-ident? sel 0 n)))
-          (rules-simple-only? (cdr rs)) nil))))
+          (rules-simple-only? (cdr rs) quirks?) nil))))
 
   (def- fp-ws-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (_cu/ws?-2 (byte s i)))) (fp-ws-end s (fx+ i 1) n) i))
+    (if (and (fx< i n) (not (_cu/ws?-2 (lim/lim-b-at s i)))) (fp-ws-end s (fx+ i 1) n) i))
 
   (def- has-cls-word? ((s str) (w str) (i i64) (n i64) (wn i64)) -> bool
     (let ((i0 (fp-skip-ws s i n)))
@@ -275,11 +280,11 @@
     (let ((n (len sel)))
       (cond
         ((fx= n 0) nil)
-        ((and (fx= n 1) (fx= (byte sel 0) 42)) t)
-        ((fx= (byte sel 0) 46)
-         (let ((cl (get-or attrs "class" "")) (want (sub sel 1 n)))
+        ((and (fx= n 1) (fx= (lim/lim-b-at sel 0) 42)) t)
+        ((fx= (lim/lim-b-at sel 0) 46)
+         (let ((cl (at-g attrs "class")) (want (sub sel 1 n)))
            (and (fx> (len cl) 0) (has-cls-word? cl want 0 (len cl) (len want)))))
-        ((fx= (byte sel 0) 35) (equal (get-or attrs "id" "") (sub sel 1 n)))
+        ((fx= (lim/lim-b-at sel 0) 35) (equal (at-g attrs "id") (sub sel 1 n)))
         (html-ns? (equal tg (bytes-ascii-downcase sel)))
         (t (equal tg sel)))))
 
@@ -303,14 +308,14 @@
                              (simple? bool) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab))
       -> (res/Result (pair (pair i64 bool) StyleTab) str)
     (let* ((attrs (legacynode-attrs nd))
-           (inline-s (get-or attrs "style" ""))
+           (inline-s (at-g attrs "style"))
            (has-inl (fx> (len inline-s) 0))
            (nid (legacynode-dom-id nd))
            (ns (if (or (null hdoc) (fx< nid 0)) 'html (h5/html-namespace hdoc nid)))
            (html-ns? (eq ns 'html))
-           (idv (if simple? (get-or attrs "id" "") "x"))
+           (idv (if simple? (at-g attrs "id") "x"))
            (can-sc (and simple? html-ns? (not has-inl) (fx= (len idv) 0)))
-           (sck (if can-sc (cat (cat tg (bytes-byte 0)) (get-or attrs "class" "")) "")))
+           (sck (if can-sc (cat (cat tg (bytes-byte 0)) (at-g attrs "class")) "")))
       (if (and can-sc (has (styletab-scache tab) sck))
         (res/Ok (cons (get (styletab-scache tab) sck) tab))
         (let ((r (resolve-intern-node-miss nd tg ns attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
@@ -320,8 +325,8 @@
               ((res/Err e) (res/Err e))
               ((res/Ok sr)
                (let* ((res-p (car sr)) (t1 (cdr sr))
-                      (t2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1)
-                                         (styletab-rcache t1) (put (styletab-scache t1) sck res-p))))
+                      (t2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (styletab-rcache t1)
+                                         (put (styletab-scache t1) sck res-p) (styletab-tix t1) (styletab-sel t1))))
                  (res/Ok (cons res-p t2))))))))))
 
   ;; Cache-miss style resolution and interning for one element node (simple-sheet fast path or full CSS4).
@@ -330,43 +335,44 @@
                                   (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab)) -> (res/Result (pair (pair i64 bool) StyleTab) str)
     (if (or simple? (and (not (null hdoc)) (fx>= nid 0)))
       (let ((cands (node-cands cidx tg attrs)))
-        (if (and (null cands) (not has-inl))
-          (res/Ok (cons (cons 0 nil) tab))
+        (if (and (null cands) (not has-inl)) (res/Ok (cons (cons 0 nil) tab))
           (let ((mres
                   (cond
                     (simple?
-                     (let* ((html-ns? (eq ns 'html))
-                            (match-tg (if (eq ns 'svg) (h5t/html-svg-tag-case tg) tg)))
-                       (match-simple-cands cands match-tg html-ns? attrs 0 (lim/browserlimits-max-selector-work lims) nil 0)))
-                    ((null hdoc) (res/Ok nil))
-                    (t
-                     (css/css-match-html-node cands hdoc nid (lim/browserlimits-max-selector-work lims))))))
+                     (let ((match-tg (if (eq ns 'svg) (h5t/html-svg-tag-case tg) tg)))
+                       (match (match-simple-cands cands match-tg (eq ns 'html) attrs 0 (lim/browserlimits-max-selector-work lims) nil 0)
+                         ((res/Err e) (res/Err e)) ((res/Ok ms) (res/Ok (cons ms (styletab-sel tab)))))))
+                    ((null hdoc) (res/Ok (cons nil (styletab-sel tab))))
+                    (t (let ((sel0 (styletab-sel tab)))
+                         (css/css-match-html-node-ctx cands hdoc (styletab-tix tab) nid (lim/browserlimits-max-selector-work lims)
+                           (w16/mres-rem sel0) (w16/mres-sc sel0)))))))
             (match mres
               ((res/Err e) (res/Err e))
-              ((res/Ok matched)
-               (cond
-                 ((and (null matched) (not has-inl)) (res/Ok (cons (cons 0 nil) tab)))
-                 ((and (not has-inl) (not (null matched)) (null (cdr matched)))
-                  (let* ((oid (css/cssrule-order (car matched)))
-                         (rc (styletab-rcache tab)))
-                    (if (has rc oid)
-                      (res/Ok (cons (get rc oid) tab))
-                      (let ((sp (css/css-apply-rules-decls matched nil)))
-                        (if (cdr sp)
-                          (let ((tab1 (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab) (put rc oid (cons 0 t)) (styletab-scache tab))))
-                            (res/Ok (cons (cons 0 t) tab1)))
-                          (let* ((si (style-intern tab (car sp) lims))
-                                 (sid (car si))
-                                 (t1 (cdr si))
-                                 (tab2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (put (styletab-rcache t1) oid (cons sid nil)) (styletab-scache t1))))
-                            (res/Ok (cons (cons sid nil) tab2))))))))
-                 (t
-                  (let* ((idecls (if has-inl (car (css/css-parse-inline-decls inline-s)) nil))
-                         (sp (css/css-apply-rules-decls matched idecls)))
-                    (if (cdr sp)
-                      (res/Ok (cons (cons 0 t) tab))
-                      (let ((si (style-intern tab (car sp) lims)))
-                        (res/Ok (cons (cons (car si) nil) (cdr si)))))))))))))
+              ((res/Ok mpr)
+               (let* ((matched (car mpr))
+                      (tab (if simple? tab
+                             (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab)
+                                            (styletab-rcache tab) (styletab-scache tab) (styletab-tix tab) (cdr mpr)))))
+                 (cond
+                   ((and (null matched) (not has-inl)) (res/Ok (cons (cons 0 nil) tab)))
+                   ((and (not has-inl) (not (null matched)) (null (cdr matched)))
+                    (let* ((oid (css/cssrule-order (car matched))) (rc (styletab-rcache tab)))
+                      (if (has rc oid) (res/Ok (cons (get rc oid) tab))
+                        (let ((sp (css/css-apply-rules-decls matched nil)))
+                          (if (cdr sp)
+                            (res/Ok (cons (cons 0 t)
+                                          (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab)
+                                                         (put rc oid (cons 0 t)) (styletab-scache tab) (styletab-tix tab) (styletab-sel tab))))
+                            (let* ((si (style-intern tab (car sp) lims)) (sid (car si)) (t1 (cdr si)))
+                              (res/Ok (cons (cons sid nil)
+                                            (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1)
+                                                           (put (styletab-rcache t1) oid (cons sid nil)) (styletab-scache t1)
+                                                           (styletab-tix t1) (styletab-sel t1))))))))))
+                   (t
+                    (let* ((idecls (if has-inl (car (css/css-parse-inline-decls inline-s)) nil))
+                           (sp (css/css-apply-rules-decls matched idecls)))
+                      (if (cdr sp) (res/Ok (cons (cons 0 t) tab))
+                        (let ((si (style-intern tab (car sp) lims))) (res/Ok (cons (cons (car si) nil) (cdr si))))))))))))))
       (match (resolve-node-style nd sheet nil hdoc lims)
         ((res/Err e) (res/Err e))
         ((res/Ok sp)
@@ -400,8 +406,8 @@
                 (res/Ok (LwrLeaf nil tab1))
                 (let* ((sid (car pair-sd))
                        (attrs (legacynode-attrs nd))
-                       (txt (cond ((se? tg "a") (get-or attrs "href" ""))
-                                  ((se? tg "img") (get-or attrs "src" ""))
+                       (txt (cond ((se? tg "a") (at-g attrs "href"))
+                                  ((se? tg "img") (at-g attrs "src"))
                                   (t "")))
                        (kd (html-tag-to-aml-kind tg))
                        (cs (legacynode-children nd)))
@@ -473,12 +479,17 @@
         ((res/Err e) (res/Err e))
         ((res/Ok sheet)
          (let* ((hdoc (legacydoc-raw-doc ldoc))
-                (simple? (and (rules-simple-only? (css/csssheet-rules sheet))
-                              (or (null hdoc) (not (fx= (h5/htmldoc-quirks hdoc) 1)))))
-                (compiled (if simple? (css/css-wrap-sheet-rules sheet) (css/css-compile-sheet-selectors sheet)))
-                (cidx (index-compiled-go compiled (map)))
+                (quirks? (and (not (null hdoc)) (fx= (h5/htmldoc-quirks hdoc) 1)))
+                (simple? (rules-simple-only? (css/csssheet-rules sheet) quirks?))
+                (cpr (if simple? (cons (css/css-wrap-sheet-rules sheet) (w16/empty-sibcache))
+                       (css/css-compile-sheet-selectors-sc sheet)))
+                (sc0 (cdr cpr))
+                (cidx (index-compiled-go (car cpr) (map)))
+                (tix (if (or simple? (null hdoc)) (i64-vec-make 0 0)
+                       (w16/h5-make-tix hdoc (rules-need-tix? (css/csssheet-rules sheet)))))
                 (d0 (ast/default-computed-style))
-                (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map))))
+                (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map) tix
+                        (w16/make-mres nil (fx* (lim/browserlimits-max-selector-work lims) 1000) sc0))))
            (match (lower-styled-children (legacynode-children (legacydoc-root ldoc)) sheet cidx simple? hdoc lims tab0 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok cr)
@@ -499,7 +510,7 @@
   (def- form-url-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((or (and (fx>= b 48) (fx<= b 57))
                (and (fx>= b 65) (fx<= b 90))

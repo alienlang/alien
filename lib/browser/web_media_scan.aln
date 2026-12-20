@@ -6,17 +6,18 @@
   (export web-extract-all-subresources web-collect-inline-media-json web-json-escape)
 
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import html5_tags :as tg)
   (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Skip leading ASCII whitespace from i in s[0, n).
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (skip-ws s (fx+ i 1) n) i))
+    (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
 
   ;; Trim trailing ASCII whitespace down to lo.
   (def- trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+    (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
 
   ;; Trim leading and trailing ASCII whitespace.
   (def- trim ((s str)) -> str
@@ -27,7 +28,7 @@
   (def- json-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 34) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
           ((fx= b 92) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
@@ -96,10 +97,10 @@
   (def- unescape-amp-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
       ((fx>= i n) (strbuf-to-str sb))
-      ((and (fx= (byte s i) 38) (fx<= (fx+ i 5) n)
+      ((and (fx= (lim/lim-b-at s i) 38) (fx<= (fx+ i 5) n)
             (se? (bytes-ascii-downcase (sub s i (fx+ i 5))) "&amp;"))
        (unescape-amp-go s (fx+ i 5) n (strbuf-push-byte! sb 38)))
-      (t (unescape-amp-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+      (t (unescape-amp-go s (fx+ i 1) n (strbuf-push-byte! sb (lim/lim-b-at s i))))))
 
   ;; Unescape `&amp;` in an HTML attribute string without allocating when absent.
   (def- unescape-amp ((s str)) -> str
@@ -111,43 +112,43 @@
   (def- scan-tag-name-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (_cu/ws?-2 b) (fx= b 47) (fx= b 62)) i (scan-tag-name-end s (fx+ i 1) n)))))
 
   ;; Scan end index of an HTML5 attribute name (HTML5 13.2.5.33: stops at ASCII whitespace, `/`, `>`, or `=`).
   (def- scan-attr-name-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (_cu/ws?-2 b) (fx= b 47) (fx= b 62) (fx= b 61)) i (scan-attr-name-end s (fx+ i 1) n)))))
 
   ;; Zero-alloc ASCII case-insensitive match of s[i, i+plen) against lowercase ASCII literal pat.
   (def- ci-bytes-eq? ((s str) (i i64) (pat str) (k i64) (plen i64)) -> bool
     (cond
       ((fx>= k plen) t)
-      ((let ((b (byte s (fx+ i k))) (p (byte pat k)))
+      ((let ((b (lim/lim-b-at s (fx+ i k))) (p (lim/lim-b-at pat k)))
          (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
        (ci-bytes-eq? s i pat (fx+ k 1) plen))
       (t nil)))
 
   ;; True when tag s[t0, te) equals 3-byte lowercase literal with bytes b0, b1, b2 (c0 already lowercased).
   (def- tag3-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64)) -> bool
-    (and (fx= (fx- te t0) 3) (fx= (fxor (byte s (fx+ t0 1)) 32) b1) (fx= (fxor (byte s (fx+ t0 2)) 32) b2)))
+    (and (fx= (fx- te t0) 3) (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1) (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)))
 
   ;; True when tag s[t0, te) equals 4-byte lowercase literal with bytes b1, b2, b3 (c0 already checked).
   (def- tag4-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
     (and (fx= (fx- te t0) 4)
-         (fx= (fxor (byte s (fx+ t0 1)) 32) b1)
-         (fx= (fxor (byte s (fx+ t0 2)) 32) b2)
-         (fx= (fxor (byte s (fx+ t0 3)) 32) b3)))
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1)
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 3)) 32) b3)))
 
   ;; True when tag s[t0, te) equals 5-byte lowercase literal with bytes b1..b4 (c0 already checked).
   (def- tag5-eq? ((s str) (t0 i64) (te i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> bool
     (and (fx= (fx- te t0) 5)
-         (fx= (fxor (byte s (fx+ t0 1)) 32) b1)
-         (fx= (fxor (byte s (fx+ t0 2)) 32) b2)
-         (fx= (fxor (byte s (fx+ t0 3)) 32) b3)
-         (fx= (fxor (byte s (fx+ t0 4)) 32) b4)))
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 1)) 32) b1)
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 2)) 32) b2)
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 3)) 32) b3)
+         (fx= (fxor (lim/lim-b-at s (fx+ t0 4)) 32) b4)))
 
   ;; True when tag slice s[t0, te) equals lowercase ASCII literal pat of length plen.
   (def- tag-ci-eq? ((s str) (t0 i64) (te i64) (pat str) (plen i64)) -> bool
@@ -157,29 +158,29 @@
   (def- scan-unquoted-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (_cu/ws?-2 b) (fx= b 62)) i (scan-unquoted-end s (fx+ i 1) n)))))
 
   ;; Skip ASCII whitespace backwards from i down to lo (returns index of first non-ws byte, or lo - 1).
   (def- rskip-ws ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx>= i lo) (_cu/ws?-2 (byte s i))) (rskip-ws s (fx- i 1) lo) i))
+    (if (and (fx>= i lo) (_cu/ws?-2 (lim/lim-b-at s i))) (rskip-ws s (fx- i 1) lo) i))
 
   ;; Skip unquoted attribute value in s[i, lim) up to first whitespace or lim.
   (def- skip-unq-to ((s str) (i i64) (lim i64)) -> i64
     (cond
       ((fx>= i lim) lim)
-      ((_cu/ws?-2 (byte s i)) i)
+      ((_cu/ws?-2 (lim/lim-b-at s i)) i)
       (t (skip-unq-to s (fx+ i 1) lim))))
 
   ;; Find closing quote `q` from `i` in s[0, n): straight-line check for 0..4 byte values before SIMD `bytes-find-byte`.
   (def- find-quote-fast ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((fx= (byte s i) q) i)
-      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q)) (fx+ i 1))
-      ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) q)) (fx+ i 2))
-      ((and (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 3)) q)) (fx+ i 3))
-      ((and (fx< (fx+ i 4) n) (fx= (byte s (fx+ i 4)) q)) (fx+ i 4))
+      ((fx= (lim/lim-b-at s i) q) i)
+      ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) q)) (fx+ i 1))
+      ((and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) q)) (fx+ i 2))
+      ((and (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 3)) q)) (fx+ i 3))
+      ((and (fx< (fx+ i 4) n) (fx= (lim/lim-b-at s (fx+ i 4)) q)) (fx+ i 4))
       ((fx>= (fx+ i 5) n) -1)
       (t (bytes-find-byte s (fx+ i 5) q))))
 
@@ -189,16 +190,16 @@
       (fx+ gt 1)
       (let ((has-nm (cond
                       ((fx<= eq i) nil)
-                      ((fx> (byte s (fx- eq 1)) 47) t)
+                      ((fx> (lim/lim-b-at s (fx- eq 1)) 47) t)
                       (t (let ((m (rskip-ws s (fx- eq 1) i)))
-                           (and (fx>= m i) (not (fx= (byte s m) 47))))))))
+                           (and (fx>= m i) (not (fx= (lim/lim-b-at s m) 47))))))))
         (if (not has-nm)
           (skip-tag-gt s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61))
           (let ((vs (let ((v0 (fx+ eq 1)))
-                      (if (and (fx< v0 gt) (not (_cu/ws?-2 (byte s v0)))) v0 (skip-ws s v0 gt)))))
+                      (if (and (fx< v0 gt) (not (_cu/ws?-2 (lim/lim-b-at s v0)))) v0 (skip-ws s v0 gt)))))
             (if (fx>= vs gt)
               (fx+ gt 1)
-              (let ((q (byte s vs)))
+              (let ((q (lim/lim-b-at s vs)))
                 (if (or (fx= q 34) (fx= q 39))
                   (let ((q2 (find-quote-fast s (fx+ vs 1) n q)))
                     (cond
@@ -225,16 +226,16 @@
   (def- skip-tag-end-sq ((s str) (i i64) (n i64) (sqh i64) (eqh i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (byte s i) 62) (fx+ i 1))
+      ((fx= (lim/lim-b-at s i) 62) (fx+ i 1))
       (t
        (let ((gt (bytes-find-byte s i 62)))
          (cond
            ((or (fx< gt 0) (fx>= gt n)) n)
            ((and (or (fx< sqh 0) (fx>= sqh gt))
-                 (let ((b1 (byte s (fx- gt 1))))
-                   (or (and (fx= b1 34) (fx>= (fx- gt 2) i) (non-open-quote-prev? (byte s (fx- gt 2))))
-                       (and (fx= b1 47) (fx>= (fx- gt 3) i) (fx= (byte s (fx- gt 2)) 34)
-                            (non-open-quote-prev? (byte s (fx- gt 3)))))))
+                 (let ((b1 (lim/lim-b-at s (fx- gt 1))))
+                   (or (and (fx= b1 34) (fx>= (fx- gt 2) i) (non-open-quote-prev? (lim/lim-b-at s (fx- gt 2))))
+                       (and (fx= b1 47) (fx>= (fx- gt 3) i) (fx= (lim/lim-b-at s (fx- gt 2)) 34)
+                            (non-open-quote-prev? (lim/lim-b-at s (fx- gt 3)))))))
             (fx+ gt 1))
            ((fx= eqh -1) (fx+ gt 1))
            (t
@@ -250,22 +251,22 @@
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (fxor (fxshl n 1) 1))
-        ((fx= (byte s j) 62) (fxshl (fx+ j 1) 1))
-        ((fx= (byte s j) 47)
+        ((fx= (lim/lim-b-at s j) 62) (fxshl (fx+ j 1) 1))
+        ((fx= (lim/lim-b-at s j) 47)
          (cond
            ((fx>= (fx+ j 1) n) (fxor (fxshl n 1) 1))
-           ((fx= (byte s (fx+ j 1)) 62) (fxor (fxshl (fx+ j 2) 1) 1))
+           ((fx= (lim/lim-b-at s (fx+ j 1)) 62) (fxor (fxshl (fx+ j 2) 1) 1))
            (t (scan-foreign-open-exact s (fx+ j 1) n))))
         (t
          (let ((ne (scan-attr-name-end s j n)))
            (if (fx= ne j)
              (scan-foreign-open-exact s (fx+ j 1) n)
              (let ((eqp (skip-ws s ne n)))
-               (if (and (fx< eqp n) (fx= (byte s eqp) 61))
+               (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
                  (let ((vs (skip-ws s (fx+ eqp 1) n)))
                    (if (fx>= vs n)
                      (fxor (fxshl n 1) 1)
-                     (let ((q (byte s vs)))
+                     (let ((q (lim/lim-b-at s vs)))
                        (if (or (fx= q 34) (fx= q 39))
                          (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
                            (if (or (fx< q2 0) (fx>= q2 n))
@@ -278,22 +279,22 @@
   (def- skip-tag-gt-sc ((s str) (i i64) (gt i64) (n i64) (eq i64) (lq i64)) -> i64
     (if (or (fx< eq 0) (fx>= eq gt))
       (cond
-        ((and (fx= (byte s (fx- gt 1)) 47) (fx= lq (fx- gt 2)))
+        ((and (fx= (lim/lim-b-at s (fx- gt 1)) 47) (fx= lq (fx- gt 2)))
          (fxor (fxshl (fx+ gt 1) 1) 1))
-        ((fx= (byte s (fx- gt 1)) 47) -1)
+        ((fx= (lim/lim-b-at s (fx- gt 1)) 47) -1)
         (t (fxshl (fx+ gt 1) 1)))
       (let ((has-nm (cond
                       ((fx<= eq i) nil)
-                      ((fx> (byte s (fx- eq 1)) 47) t)
+                      ((fx> (lim/lim-b-at s (fx- eq 1)) 47) t)
                       (t (let ((m (rskip-ws s (fx- eq 1) i)))
-                           (and (fx>= m i) (not (fx= (byte s m) 47))))))))
+                           (and (fx>= m i) (not (fx= (lim/lim-b-at s m) 47))))))))
         (if (not has-nm)
           (skip-tag-gt-sc s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61) lq)
           (let ((vs (let ((v0 (fx+ eq 1)))
-                      (if (and (fx< v0 gt) (not (_cu/ws?-2 (byte s v0)))) v0 (skip-ws s v0 gt)))))
+                      (if (and (fx< v0 gt) (not (_cu/ws?-2 (lim/lim-b-at s v0)))) v0 (skip-ws s v0 gt)))))
             (if (fx>= vs gt)
-              (if (fx= (byte s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
-              (let ((q (byte s vs)))
+              (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
+              (let ((q (lim/lim-b-at s vs)))
                 (if (or (fx= q 34) (fx= q 39))
                   (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
                     (cond
@@ -304,21 +305,21 @@
                            ((or (fx< gt2 0) (fx>= gt2 n)) (fxor (fxshl n 1) 1))
                            ((fx<= gt2 (fx+ q2 3))
                             (cond
-                              ((and (fx= (byte s (fx- gt2 1)) 47) (fx= q2 (fx- gt2 2)))
+                              ((and (fx= (lim/lim-b-at s (fx- gt2 1)) 47) (fx= q2 (fx- gt2 2)))
                                (fxor (fxshl (fx+ gt2 1) 1) 1))
-                              ((fx= (byte s (fx- gt2 1)) 47) -1)
+                              ((fx= (lim/lim-b-at s (fx- gt2 1)) 47) -1)
                               (t (fxshl (fx+ gt2 1) 1))))
                            (t (skip-tag-gt-sc s (fx+ q2 1) gt2 n (bytes-find-byte-in s (fx+ q2 1) gt2 61) q2)))))
                       ((fx<= gt (fx+ q2 3))
                        (cond
-                         ((and (fx= (byte s (fx- gt 1)) 47) (fx= q2 (fx- gt 2)))
+                         ((and (fx= (lim/lim-b-at s (fx- gt 1)) 47) (fx= q2 (fx- gt 2)))
                           (fxor (fxshl (fx+ gt 1) 1) 1))
-                         ((fx= (byte s (fx- gt 1)) 47) -1)
+                         ((fx= (lim/lim-b-at s (fx- gt 1)) 47) -1)
                          (t (fxshl (fx+ gt 1) 1))))
                       (t (skip-tag-gt-sc s (fx+ q2 1) gt n (bytes-find-byte-in s (fx+ q2 1) gt 61) q2))))
                   (let ((k (skip-unq-to s (fx+ vs 1) gt)))
                     (if (fx>= k gt)
-                      (if (fx= (byte s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
+                      (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
                       (skip-tag-gt-sc s (fx+ k 1) gt n (bytes-find-byte-in s (fx+ k 1) gt 61) -1)))))))))))
 
   ;; Backward scan from p inside `..."/` (at most `rem` steps) verifying `<non-eq><ws><ident>="<no-eq-or-quote>"/>`.
@@ -326,11 +327,11 @@
   (def- fast-sc-ident? ((s str) (p i64) (lo i64)) -> bool
     (if (fx< p lo)
       nil
-      (let ((b (byte s p)))
+      (let ((b (lim/lim-b-at s p)))
         (cond
           ((_cu/ws?-2 b)
            (let ((m (rskip-ws s (fx- p 1) lo)))
-             (or (fx< m lo) (not (fx= (byte s m) 61)))))
+             (or (fx< m lo) (not (fx= (lim/lim-b-at s m) 61)))))
           ((or (fx= b 61) (fx= b 34) (fx= b 47)) nil)
           (t (fast-sc-ident? s (fx- p 1) lo))))))
 
@@ -338,38 +339,38 @@
   (def- fast-sc-val? ((s str) (p i64) (lo i64) (rem i64)) -> bool
     (cond
       ((or (fx< p lo) (fx<= rem 0)) nil)
-      ((fx= (byte s p) 34)
-       (and (fx> p (fx+ lo 1)) (fx= (byte s (fx- p 1)) 61) (fast-sc-ident? s (fx- p 2) lo)))
-      ((fx= (byte s p) 61) nil)
+      ((fx= (lim/lim-b-at s p) 34)
+       (and (fx> p (fx+ lo 1)) (fx= (lim/lim-b-at s (fx- p 1)) 61) (fast-sc-ident? s (fx- p 2) lo)))
+      ((fx= (lim/lim-b-at s p) 61) nil)
       (t (fast-sc-val? s (fx- p 1) lo (fx- rem 1)))))
 
   ;; Single-pass foreign start-tag scan returning packed `(nxt << 1) | self-closing-bit` with zero allocations.
   (def- scan-foreign-open-sq ((s str) (i i64) (n i64) (sqh i64) (eqh i64)) -> i64
     (cond
       ((fx>= i n) (fxor (fxshl n 1) 1))
-      ((fx= (byte s i) 62) (fxshl (fx+ i 1) 1))
-      ((and (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 62)) (fxor (fxshl (fx+ i 2) 1) 1))
+      ((fx= (lim/lim-b-at s i) 62) (fxshl (fx+ i 1) 1))
+      ((and (fx= (lim/lim-b-at s i) 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 62)) (fxor (fxshl (fx+ i 2) 1) 1))
       (t
        (let ((gt (bytes-find-byte s i 62)))
          (cond
            ((or (fx< gt 0) (fx>= gt n)) (fxor (fxshl n 1) 1))
            ((and (or (fx< sqh 0) (fx>= sqh gt))
-                 (fx= (byte s (fx- gt 1)) 34) (fx>= (fx- gt 2) i)
-                 (non-open-quote-prev? (byte s (fx- gt 2))))
+                 (fx= (lim/lim-b-at s (fx- gt 1)) 34) (fx>= (fx- gt 2) i)
+                 (non-open-quote-prev? (lim/lim-b-at s (fx- gt 2))))
             (fxshl (fx+ gt 1) 1))
            ((and (or (fx< sqh 0) (fx>= sqh gt))
-                 (fx= (byte s (fx- gt 1)) 47) (fx>= (fx- gt 3) i)
-                 (fx= (byte s (fx- gt 2)) 34) (non-open-quote-prev? (byte s (fx- gt 3)))
+                 (fx= (lim/lim-b-at s (fx- gt 1)) 47) (fx>= (fx- gt 3) i)
+                 (fx= (lim/lim-b-at s (fx- gt 2)) 34) (non-open-quote-prev? (lim/lim-b-at s (fx- gt 3)))
                  (if (fx<= (fx- gt i) 40)
                    (fast-sc-val? s (fx- gt 3) i 24)
-                   (and (fx= (byte s i) 32) (fx> (byte s (fx+ i 1)) 47)
-                        (fx= (byte s (fx+ i 2)) 61) (fx= (byte s (fx+ i 3)) 34)
+                   (and (fx= (lim/lim-b-at s i) 32) (fx> (lim/lim-b-at s (fx+ i 1)) 47)
+                        (fx= (lim/lim-b-at s (fx+ i 2)) 61) (fx= (lim/lim-b-at s (fx+ i 3)) 34)
                         (fx= (bytes-find-byte s (fx+ i 4) 34) (fx- gt 2)))))
             (fxor (fxshl (fx+ gt 1) 1) 1))
            (t
             (let* ((eq1 (if (or (fx= eqh -1) (fx>= eqh i)) eqh (bytes-find-byte-in s i gt 61)))
                    (r (if (or (fx< eq1 0) (fx>= eq1 gt))
-                        (if (fx= (byte s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
+                        (if (fx= (lim/lim-b-at s (fx- gt 1)) 47) -1 (fxshl (fx+ gt 1) 1))
                         (skip-tag-gt-sc s i gt n eq1 -1))))
               (if (fx< r 0) (scan-foreign-open-exact s i n) r))))))))
 
@@ -378,19 +379,19 @@
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (cons (map) n))
-        ((fx= (byte s j) 62) (cons acc (fx+ j 1)))
-        ((fx= (byte s j) 47) (parse-tag-attrs s (fx+ j 1) n acc))
+        ((fx= (lim/lim-b-at s j) 62) (cons acc (fx+ j 1)))
+        ((fx= (lim/lim-b-at s j) 47) (parse-tag-attrs s (fx+ j 1) n acc))
         (t
          (let ((ne (scan-attr-name-end s j n)))
            (if (fx= ne j)
              (parse-tag-attrs s (fx+ j 1) n acc)
              (let* ((k (bytes-ascii-downcase (sub s j ne)))
                     (eqp (skip-ws s ne n)))
-               (if (and (fx< eqp n) (fx= (byte s eqp) 61))
+               (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
                  (let ((vs (skip-ws s (fx+ eqp 1) n)))
                    (if (fx>= vs n)
                      (cons (map) n)
-                     (let ((q (byte s vs)))
+                     (let ((q (lim/lim-b-at s vs)))
                        (if (or (fx= q 34) (fx= q 39))
                          (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
                            (if (or (fx< q2 0) (fx>= q2 n))
@@ -402,7 +403,7 @@
 
   ;; End of a whitespace-delimited token in s[i, n) (always advances past any non-whitespace byte).
   (def- scan-ws-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (_cu/ws?-2 (byte s i))) i (scan-ws-end s (fx+ i 1) n)))
+    (if (or (fx>= i n) (_cu/ws?-2 (lim/lim-b-at s i))) i (scan-ws-end s (fx+ i 1) n)))
 
   ;; Scan rel tokens: true iff "stylesheet" is present and "alternate" is absent (case-insensitive).
   (def- rel-scan ((rel str) (i i64) (n i64) (has-ss bool) (has-alt bool)) -> bool
@@ -420,7 +421,7 @@
   ;; True when index end terminates an HTML5 raw-text end-tag name (EOF, whitespace, `/`, or `>`).
   (def- raw-end-delim? ((s str) (end i64) (n i64)) -> bool
     (or (fx>= end n)
-        (let ((b (byte s end)))
+        (let ((b (lim/lim-b-at s end)))
           (or (_cu/ws?-2 b) (fx= b 47) (fx= b 62)))))
 
   ;; Skip HTML5 comment body starting at i (after `<!--`) up to `-->` or `--!>`, or EOF.
@@ -430,9 +431,9 @@
       (let ((d (string-find s "--" i)))
         (cond
           ((or (fx< d 0) (fx>= (fx+ d 2) n)) n)
-          ((fx= (byte s (fx+ d 2)) 62) (fx+ d 3))
-          ((and (fx= (byte s (fx+ d 2)) 33) (fx< (fx+ d 3) n) (fx= (byte s (fx+ d 3)) 62)) (fx+ d 4))
-          ((fx= (byte s (fx+ d 2)) 45) (skip-comment-loop s (fx+ d 1) n))
+          ((fx= (lim/lim-b-at s (fx+ d 2)) 62) (fx+ d 3))
+          ((and (fx= (lim/lim-b-at s (fx+ d 2)) 33) (fx< (fx+ d 3) n) (fx= (lim/lim-b-at s (fx+ d 3)) 62)) (fx+ d 4))
+          ((fx= (lim/lim-b-at s (fx+ d 2)) 45) (skip-comment-loop s (fx+ d 1) n))
           (t (skip-comment-loop s (fx+ d 2) n))))))
 
   ;; Skip an HTML5 comment starting at lt (`<!--`), handling abrupt `<!-->` and `<!--->` closings.
@@ -440,8 +441,8 @@
     (let ((p (fx+ lt 4)))
       (cond
         ((fx>= p n) n)
-        ((fx= (byte s p) 62) (fx+ p 1))
-        ((and (fx= (byte s p) 45) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62)) (fx+ p 2))
+        ((fx= (lim/lim-b-at s p) 62) (fx+ p 1))
+        ((and (fx= (lim/lim-b-at s p) 45) (fx< (fx+ p 1) n) (fx= (lim/lim-b-at s (fx+ p 1)) 62)) (fx+ p 2))
         (t (skip-comment-loop s p n)))))
 
   ;; Skip an HTML5 bogus comment (`<!`, `<?`, or `</` + non-alpha) up to the first `>`, or EOF.
@@ -458,7 +459,7 @@
   (def- ci-slice-eq? ((s str) (a i64) (b i64) (rem i64)) -> bool
     (cond
       ((fx<= rem 0) t)
-      ((let ((c1 (byte s a)) (c2 (byte s b)))
+      ((let ((c1 (lim/lim-b-at s a)) (c2 (lim/lim-b-at s b)))
          (or (fx= c1 c2) (fx= (_cu/lower c1) (_cu/lower c2))))
        (ci-slice-eq? s (fx+ a 1) (fx+ b 1) (fx- rem 1)))
       (t nil)))
@@ -470,7 +471,7 @@
     (cond
       ((fx> id 0)
        (if (not (fx= (fxand (tg/html-tag-props id) (tg/pbit heading)) 0)) (tg/tag h1) id))
-      ((fx= (fx- b a) 1) (fx+ 256 (fxor (byte s a) 32)))
+      ((fx= (fx- b a) 1) (fx+ 256 (fxor (lim/lim-b-at s a) 32)))
       (t (fxor (fxshl (fx- b a) 24) a))))
 
   ;; Pack foreign-stack entry (ns: 0=html/1=svg/2=math, ip: 0..3, tpl: 0..255, tkey: 48-bit exact key).
@@ -499,7 +500,7 @@
         (t
          (let ((e0 (fxand ek 16777215))
                (last (fx- tlen 1)))
-           (and (let ((c1 (byte s (fx+ e0 last))) (c2 (byte s (fx+ t0 last))))
+           (and (let ((c1 (lim/lim-b-at s (fx+ e0 last))) (c2 (lim/lim-b-at s (fx+ t0 last))))
                   (or (fx= c1 c2) (fx= (_cu/lower c1) (_cu/lower c2))))
                 (ci-slice-eq? s e0 t0 last)))))))
 
@@ -634,8 +635,8 @@
   (def- font-breakout? ((s str) (i i64) (n i64)) -> bool
     (let ((j (skip-ws s i n)))
       (cond
-        ((or (fx>= j n) (fx= (byte s j) 62)) nil)
-        ((fx= (byte s j) 47) (font-breakout? s (fx+ j 1) n))
+        ((or (fx>= j n) (fx= (lim/lim-b-at s j) 62)) nil)
+        ((fx= (lim/lim-b-at s j) 47) (font-breakout? s (fx+ j 1) n))
         (t
          (let ((ne (scan-attr-name-end s j n)))
            (cond
@@ -643,11 +644,11 @@
              ((or (tag-ci-eq? s j ne "color" 5) (tag-ci-eq? s j ne "face" 4) (tag-ci-eq? s j ne "size" 4)) t)
              (t
               (let ((eqp (skip-ws s ne n)))
-                (if (and (fx< eqp n) (fx= (byte s eqp) 61))
+                (if (and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
                   (let ((vs (skip-ws s (fx+ eqp 1) n)))
                     (if (fx>= vs n)
                       nil
-                      (let ((q (byte s vs)))
+                      (let ((q (lim/lim-b-at s vs)))
                         (if (or (fx= q 34) (fx= q 39))
                           (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
                             (if (or (fx< q2 0) (fx>= q2 n)) nil (font-breakout? s (fx+ q2 1) n)))
@@ -658,8 +659,8 @@
   (def- ann-xml-html? ((s str) (i i64) (n i64)) -> bool
     (let ((j (skip-ws s i n)))
       (cond
-        ((or (fx>= j n) (fx= (byte s j) 62)) nil)
-        ((fx= (byte s j) 47) (ann-xml-html? s (fx+ j 1) n))
+        ((or (fx>= j n) (fx= (lim/lim-b-at s j) 62)) nil)
+        ((fx= (lim/lim-b-at s j) 47) (ann-xml-html? s (fx+ j 1) n))
         (t
          (let ((ne (scan-attr-name-end s j n)))
            (if (fx= ne j)
@@ -667,11 +668,11 @@
              (let* ((is-enc (tag-ci-eq? s j ne "encoding" 8))
                     (eqp (skip-ws s ne n)))
                (cond
-                 ((and (fx< eqp n) (fx= (byte s eqp) 61))
+                 ((and (fx< eqp n) (fx= (lim/lim-b-at s eqp) 61))
                   (let ((vs (skip-ws s (fx+ eqp 1) n)))
                     (if (fx>= vs n)
                       nil
-                      (let ((q (byte s vs)))
+                      (let ((q (lim/lim-b-at s vs)))
                         (if (or (fx= q 34) (fx= q 39))
                           (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
                             (cond
@@ -713,7 +714,7 @@
 
   ;; Index of the first non-`-` byte in s[i, n).
   (def- skip-dashes ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 45)) (skip-dashes s (fx+ i 1) n) i))
+    (if (and (fx< i n) (fx= (lim/lim-b-at s i) 45)) (skip-dashes s (fx+ i 1) n) i))
 
   ;; Skip HTML5 `<script>` body in strict O(N) time respecting escaped (`<!--`/`-->`) and double-escaped states.
   (def- skip-script-end ((s str) (i i64) (n i64) (esc bool) (dbl bool) (dd0 i64)) -> i64
@@ -724,10 +725,10 @@
         (if (not esc)
           (cond
             ((fx>= lt n) n)
-            ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+            ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 33) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
              ;; `<!--` enters script-data-escaped-dash-dash: further `-` stay there and `>` exits (`<!-->`, `<!--->`).
              (let ((j (skip-dashes s (fx+ lt 4) n)))
-               (if (and (fx< j n) (fx= (byte s j) 62))
+               (if (and (fx< j n) (fx= (lim/lim-b-at s j) 62))
                  (skip-script-end s (fx+ j 1) n nil nil -1)
                  (skip-script-end s j n t nil -1))))
             ((and (fx<= (fx+ lt 8) n) (ci-bytes-eq? s lt "</script" 0 8) (raw-end-delim? s (fx+ lt 8) n))
@@ -812,7 +813,7 @@
     (let ((tlen (fx- te t0)))
       (if (fx< tlen 3)
         nil
-        (let ((c1 (fxor (byte s (fx+ t0 1)) 32)))
+        (let ((c1 (fxor (lim/lim-b-at s (fx+ t0 1)) 32)))
           (cond
             ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
             ((fx= c0 108) (and (fx= tlen 4) (fx= c1 105)))
@@ -968,7 +969,7 @@
       -> (values i64 i64 (list i64) SubAcc bool)
     (let* ((tplc (st-tpl st))
            (tlen (fx- te t0))
-           (c0 (fxor (byte s t0) 32)))
+           (c0 (fxor (lim/lim-b-at s t0) 32)))
       (cond
         ((and (not (null fs)) (fx= (fs-tpl (car fs)) tplc)
               (or (and (fx= tlen 1) (fx= (fs-tkey (car fs)) (fx+ 256 c0)))
@@ -1017,10 +1018,10 @@
                      (st i64) (fs (list i64)) (sqh i64) (eqh i64) (acc SubAcc)) -> SubAcc
     (if (or (fx>= i n) (and (fx>= (subacc-ncss acc) max-css) (fx>= (subacc-nimg acc) max-imgs) (fx>= (subacc-naud acc) max-aud)))
       acc
-      (let ((lt (if (fx= (byte s i) 60) i (bytes-find-byte s (fx+ i 1) 60))))
+      (let ((lt (if (fx= (lim/lim-b-at s i) 60) i (bytes-find-byte s (fx+ i 1) 60))))
         (if (or (fx< lt 0) (fx>= (fx+ lt 1) n))
           acc
-          (let ((b1 (byte s (fx+ lt 1))))
+          (let ((b1 (lim/lim-b-at s (fx+ lt 1))))
             (cond
               ((_cu/alpha? b1)
                (let* ((t0 (fx+ lt 1)) (c0 (fxor b1 32)) (te (scan-tag-name-end s (fx+ t0 1) n)))
@@ -1038,10 +1039,10 @@
                (let ((t0 (fx+ lt 2)))
                  (cond
                    ((fx>= t0 n) acc)
-                   ((_cu/alpha? (byte s t0))
+                   ((_cu/alpha? (lim/lim-b-at s t0))
                     (let* ((te (scan-tag-name-end s (fx+ t0 1) n))
                            (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
-                           (nxt (if (and (fx< te n) (fx= (byte s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
+                           (nxt (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
                       (if (and (fx= (st-tpl st) 0) (null fs))
                         (scan-subres s nxt n base max-css max-imgs max-aud st nil sq1 eqh acc)
                         (bind (ni nst nfs nacc stop?) (handle-fs-end s t0 te nxt n st fs acc)
@@ -1049,7 +1050,7 @@
                    (t (scan-subres s (skip-bogus-comment s t0 n) n base max-css max-imgs max-aud st fs sqh eqh acc)))))
               ((fx= b1 33)
                (cond
-                 ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+                 ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
                   (scan-subres s (skip-comment-end s lt n) n base max-css max-imgs max-aud st fs sqh eqh acc))
                  ((and (not (null fs)) (not (fx= (fs-ns (car fs)) 0))
                        (fx<= (fx+ lt 9) n) (string-eq-at s (fx+ lt 2) "[CDATA["))
@@ -1074,14 +1075,14 @@
   ;; tags skip their attributes with HTML5 quoted-value semantics, `<![CDATA[ ... ]]>` is skipped whole, `<!`/`<?`/`</`+non-alpha
   ;; bogus comments end at the first `>`, `</>` is dropped, and any other `<` is text (lt + 1).
   (def- inline-svg-tag-skip ((s str) (lt i64) (t0 i64) (n i64)) -> i64
-    (let ((b1 (byte s t0)))
+    (let ((b1 (lim/lim-b-at s t0)))
       (cond
-        ((or (_cu/alpha? b1) (and (fx= b1 47) (fx< (fx+ t0 1) n) (_cu/alpha? (byte s (fx+ t0 1)))))
+        ((or (_cu/alpha? b1) (and (fx= b1 47) (fx< (fx+ t0 1) n) (_cu/alpha? (lim/lim-b-at s (fx+ t0 1)))))
          (skip-tag-end s (scan-tag-name-end s (fx+ t0 (if (fx= b1 47) 2 1)) n) n))
         ((fx= b1 47)
          (cond
            ((fx>= (fx+ t0 1) n) n)
-           ((fx= (byte s (fx+ t0 1)) 62) (fx+ t0 2))
+           ((fx= (lim/lim-b-at s (fx+ t0 1)) 62) (fx+ t0 2))
            (t (skip-bogus-comment s (fx+ t0 1) n))))
         ((and (fx= b1 33) (fx<= (fx+ lt 9) n) (string-eq-at s (fx+ lt 2) "[CDATA[")) (skip-cdata-end s lt n))
         ((or (fx= b1 33) (fx= b1 63)) (skip-bogus-comment s (fx+ t0 1) n))
@@ -1095,9 +1096,9 @@
         (cond
           ((fx< lt 0) n)
           ((fx>= (fx+ lt 1) n) n)
-          ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+          ((and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 33) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
            (find-svg-end s (skip-comment-end s lt n) n depth))
-          ((and (fx<= (fx+ lt 5) n) (fx= (byte s (fx+ lt 1)) 47) (ci-bytes-eq? s (fx+ lt 2) "svg" 0 3)
+          ((and (fx<= (fx+ lt 5) n) (fx= (lim/lim-b-at s (fx+ lt 1)) 47) (ci-bytes-eq? s (fx+ lt 2) "svg" 0 3)
                 (raw-end-delim? s (fx+ lt 5) n))
            (let ((nx (skip-tag-end s (fx+ lt 5) n)))
              (if (fx<= depth 1) nx (find-svg-end s nx n (fx- depth 1)))))
@@ -1123,7 +1124,7 @@
     (let ((tlen (fx- te t0)))
       (if (fx< tlen 3)
         nil
-        (let ((c1 (fxor (byte s (fx+ t0 1)) 32)))
+        (let ((c1 (fxor (lim/lim-b-at s (fx+ t0 1)) 32)))
           (cond
             ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
             ((fx= c0 115)
@@ -1184,7 +1185,7 @@
         (cond
           ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) sb)
           (t
-           (let* ((t0 (fx+ lt 1)) (b1 (byte s t0)))
+           (let* ((t0 (fx+ lt 1)) (b1 (lim/lim-b-at s t0)))
              (cond
                ((_cu/alpha? b1)
                 (let* ((c0 (fxor b1 32))
@@ -1199,7 +1200,7 @@
                            (let (((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k kind pay)))
                              (scan-inline-media s nxt n max-items (fx+ cnt 1) nsvg ndata sq1 eqh nseen sb1))
                            (scan-inline-media s nxt n max-items cnt nsvg ndata sq1 eqh nseen sb)))))
-                    ((fx= (byte s te) 62)
+                    ((fx= (lim/lim-b-at s te) 62)
                      (scan-inline-media s (fx+ te 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
                     (t
                      (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
@@ -1208,26 +1209,26 @@
                 (let ((t1 (fx+ lt 2)))
                   (cond
                     ((fx>= t1 n) sb)
-                    ((_cu/alpha? (byte s t1))
+                    ((_cu/alpha? (lim/lim-b-at s t1))
                      (cond
-                       ((and (fx< (fx+ t1 1) n) (fx= (byte s (fx+ t1 1)) 62))
+                       ((and (fx< (fx+ t1 1) n) (fx= (lim/lim-b-at s (fx+ t1 1)) 62))
                         (scan-inline-media s (fx+ t1 2) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 2) n) (fx= (byte s (fx+ t1 2)) 62))
+                       ((and (fx< (fx+ t1 2) n) (fx= (lim/lim-b-at s (fx+ t1 2)) 62))
                         (scan-inline-media s (fx+ t1 3) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 3) n) (fx= (byte s (fx+ t1 3)) 62))
+                       ((and (fx< (fx+ t1 3) n) (fx= (lim/lim-b-at s (fx+ t1 3)) 62))
                         (scan-inline-media s (fx+ t1 4) n max-items cnt svg-idx data-idx sqh eqh seen sb))
-                       ((and (fx< (fx+ t1 4) n) (fx= (byte s (fx+ t1 4)) 62))
+                       ((and (fx< (fx+ t1 4) n) (fx= (lim/lim-b-at s (fx+ t1 4)) 62))
                         (scan-inline-media s (fx+ t1 5) n max-items cnt svg-idx data-idx sqh eqh seen sb))
                        (t
                         (let* ((te (scan-tag-name-end s (fx+ t1 1) n))
                                (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
-                               (nxt (if (and (fx< te n) (fx= (byte s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
+                               (nxt (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
                           (scan-inline-media s nxt n max-items cnt svg-idx data-idx sq1 eqh seen sb)))))
-                    ((fx= (byte s t1) 62)
+                    ((fx= (lim/lim-b-at s t1) 62)
                      (scan-inline-media s (fx+ t1 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
                     (t (scan-inline-media s (skip-bogus-comment s t1 n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))))
                ((fx= b1 33)
-                (if (and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+                (if (and (fx<= (fx+ lt 4) n) (fx= (lim/lim-b-at s (fx+ lt 2)) 45) (fx= (lim/lim-b-at s (fx+ lt 3)) 45))
                   (scan-inline-media s (skip-comment-end s lt n) n max-items cnt svg-idx data-idx sqh eqh seen sb)
                   (scan-inline-media s (skip-bogus-comment s (fx+ lt 2) n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))
                ((fx= b1 63)

@@ -42,9 +42,11 @@
   (def origin-same? ((a Origin) (b Origin)) -> bool
     (if (or (origin-opaque a) (origin-opaque b))
       nil
-      (and (fx= (origin-scheme-id a) (origin-scheme-id b))
-           (equal (origin-host a) (origin-host b))
-           (fx= (origin-port a) (origin-port b)))))
+      (let ((ha (origin-host a)) (hb (origin-host b)))
+        (and (fx= (origin-scheme-id a) (origin-scheme-id b))
+             (fx= (len ha) (len hb))
+             (or (fx= (len ha) 0) (fx= (string-find ha hb 0) 0))
+             (fx= (origin-port a) (origin-port b))))))
 
   ;; Convert any i64 to decimal ASCII without invoking polymorphic `rt_b_str` / `rt_b_number_to_string`.
   (def- u-i64->str ((n i64)) -> str (lim/lim-i64->str n))
@@ -158,7 +160,7 @@
 
   ;; Parse 4 canonical decimal IPv4 octets recursively (no leading zeros / obfuscation).
   (def- parse-v4-go ((ps (list str)) (acc (list i64))) -> (vec i64)
-    (if (null ps) (if (fx= (len acc) 4) (apply vec (reverse acc)) (vec))
+    (if (null ps) (if (fx= (len acc) 4) (lim/lim-rev->vec acc) (vec))
       (let* ((p (car ps)) (n (len p)) (v (if (or (fx= n 0) (obfuscated-ipv4-part? p)) -1 (parse-dec-range p 0 n 0 0 255))))
         (if (fx< v 0) (vec) (parse-v4-go (cdr ps) (cons v acc))))))
 
@@ -208,7 +210,7 @@
                 ((res/Ok pre)
                  (let ((h0 (fxor (fxshl (vi v4 0) 8) (vi v4 1)))
                        (h1 (fxor (fxshl (vi v4 2) 8) (vi v4 3))))
-                   (res/Ok (append pre (list h0 h1))))))))
+                   (res/Ok (lim/lim-app pre (list h0 h1))))))))
           (parse-v6-groups ps nil)))))
 
   (def- zeros-list ((n i64) (acc (list i64))) -> (list i64)
@@ -230,7 +232,7 @@
             ((fx< dc 0)
              (match (expand-v6-side raw)
                ((res/Err e) (res/Err e))
-               ((res/Ok gs) (if (fx= (len gs) 8) (res/Ok (apply vec gs)) (res/Err "ERR_INVALID_HOST: IPv6 needs 8 groups")))))
+               ((res/Ok gs) (if (fx= (len gs) 8) (res/Ok (lim/lim-list->vec gs)) (res/Err "ERR_INVALID_HOST: IPv6 needs 8 groups")))))
             ((fx>= (find-dcolon raw (fx+ dc 2) n) 0)
              (res/Err "ERR_INVALID_HOST: multiple :: in IPv6"))
             (t
@@ -244,7 +246,7 @@
                      (let ((miss (fx- 8 (fx+ (len lhs) (len rhs)))))
                        (if (fx< miss 1)
                          (res/Err "ERR_INVALID_HOST: too many IPv6 groups")
-                         (res/Ok (apply vec (append lhs (append (zeros-list miss nil) rhs)))))))))))))))))
+                         (res/Ok (lim/lim-list->vec (lim/lim-app lhs (lim/lim-app (zeros-list miss nil) rhs)))))))))))))))))
 
   ;; Out-of-line indexed lookup on `(vec i64)` (avoids repeating inline pvec index expansion across hextet checks).
   (def- vi ((v (vec i64)) (i i64)) -> i64 (at v i))
@@ -422,7 +424,7 @@
                  (new-len (fx+ out-len 1))
                  (new-bias (puny-adapt (fx- i1 old-i) new-len (fx= old-i 0)))
                  (new-cp (fx+ cp (lim/lim-fxd i1 new-len)))
-                 (ins-idx (fxmod i1 new-len)))
+                 (ins-idx (lim/lim-fxmod i1 new-len)))
             (if (or (fx> new-cp 1114111) (and (fx>= new-cp 55296) (fx<= new-cp 57343)))
               (res/Err "ERR_INVALID_HOST: invalid punycode scalar")
               (puny-loop s nxt-pos nlen new-cp (fx+ ins-idx 1) new-bias
@@ -768,7 +770,8 @@
 
   ;; Resolve a relative or absolute URL reference against a validated base SafeUrl.
   (def sec-url-resolve ((base SafeUrl) (ref str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
-    (let ((n (len ref)) (opaque-base? (origin-opaque (safeurl-origin base))))
+    (let ((n (len ref))
+          (opaque-base? (origin-opaque (safeurl-origin base))))
       (cond
         ((fx= n 0) (if (fx= (len (safeurl-fragment base)) 0) (res/Ok base) (base-with-frag base "" nil)))
         ((has-bad-raw-byte? ref 0 n) (res/Err "ERR_URL: control byte or backslash rejected"))
@@ -785,10 +788,13 @@
          (if opaque-base? (res/Err "ERR_URL: cannot resolve fragment against opaque base")
            (base-with-frag base (pct-encode-req-target (sub ref 1 n)) t)))
         (t
-         (if (fx> (find-scheme-colon ref 0 n) 0) (sec-url-parse ref pol)
-           (if opaque-base? (res/Err "ERR_URL: cannot resolve relative path against opaque base")
-             (let* ((bp (safeurl-path base)) (last-sl (find-last-byte bp (fx- (len bp) 1) 47 0)))
-               (sec-url-parse (cat (cat (origin-to-str (safeurl-origin base)) (sub bp 0 (fx+ last-sl 1))) ref) pol))))))))
+         (cond
+           ((fx> (find-scheme-colon ref 0 n) 0) (sec-url-parse ref pol))
+           (opaque-base?
+            (res/Err "ERR_URL: cannot resolve relative path against opaque base"))
+           (t
+            (let* ((bp (safeurl-path base)) (last-sl (find-last-byte bp (fx- (len bp) 1) 47 0)))
+              (sec-url-parse (cat (cat (origin-to-str (safeurl-origin base)) (sub bp 0 (fx+ last-sl 1))) ref) pol))))))))
 
   ;; RFC 3986 scheme-prefix scanner (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`), returning colon index or -1.
   (def- find-scheme-colon ((s str) (i i64) (n i64)) -> i64
