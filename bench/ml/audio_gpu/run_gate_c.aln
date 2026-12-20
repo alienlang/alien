@@ -1,0 +1,300 @@
+;;; bench/ml/audio_gpu/run_gate_c.aln -- Pure-Alien Gate C & Gate P Verification Suite
+;;; for 100% Pure-Alien (.aln -> PTX) AlienAudio-GPU.
+;;;
+;;; Concurrency-safe and non-destructive: all temporary builds, PTX/CUBIN artifacts, and
+;;; symlink shims run strictly inside a private per-run mktemp directory and never write
+;;; into or clean the source checkout.
+;;;
+;;; Verifies:
+;;;   1. Pure-Alien planner, liveness, WAV, BPE, long-form, and manifest unit suite
+;;;   2. Build + strip size verification of Pure-Alien CLI (< 10 MiB) and shared library
+;;;   3. Dual-arch programmatic PTX emission (60 sm_80 + 61 sm_90a entries = 121 total)
+;;;   4. Zero-stack, zero-spill ptxas -O3 --verbose assembly + per-kernel Tensor-Core SASS
+;;;      (HMMA.168 & LDGSTS inside ag_fa2_sm80_{0,1}; HGMMA, UTMALDG & SETMAXNREG inside
+;;;      ag_fa3_sm90a_encoder_kernel)
+
+(import sh :as sh)
+(import str :as s)
+
+(def- run! ((argv (list (? str)))) -> (vec any) (!exec)
+  (sh/exec-cmd argv ""))
+
+(def- count-lines-containing ((txt str) (needle str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub txt i end))
+           (hit (if (s/contains ln needle) 1 0)))
+      (count-lines-containing txt needle (fx+ end 1) n (fx+ acc hit)))))
+
+(def- count-bad-spills ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub txt i end))
+           (tln (trim-ws ln))
+           ;; Exact full-line match: "80 bytes stack frame, ..." can NEVER match!
+           (bad (if (and (s/contains tln "stack frame")
+                         (not (equal tln "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
+                  1 0)))
+      (count-bad-spills txt (fx+ end 1) n (fx+ acc bad)))))
+
+(def- count-zero-spill-summaries ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (tln (trim-ws (sub txt i end)))
+           (ok (if (equal tln "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads") 1 0)))
+      (count-zero-spill-summaries txt (fx+ end 1) n (fx+ acc ok)))))
+
+;; Exact match for cuobjdump SASS function header ("Function : <kname>"), never substring!
+(def- line-trim-end ((ln str) (i i64)) -> str
+  (if (fx<= i 0) ""
+    (let ((b (byte ln (fx- i 1))))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 13))
+        (line-trim-end ln (fx- i 1))
+        (sub ln 0 i)))))
+
+(def- line-trim-start ((ln str) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (let ((b (byte ln i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 13))
+        (line-trim-start ln (fx+ i 1) n)
+        (sub ln i n)))))
+
+(def- trim-ws ((ln str)) -> str
+  (let ((s1 (line-trim-start ln 0 (len ln))))
+    (line-trim-end s1 (len s1))))
+
+;; Parse decimal integer starting at idx in str s.
+(def- parse-dec-at ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-dec-at txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Extract ptxas "Used N registers" count strictly for kernel `kname` (-1 if not found).
+(def- find-kernel-regs-go ((txt str) (kname str) (i i64) (n i64) (in-k bool)) -> i64
+  (if (fx>= i n) -1
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub txt i end))
+           (is-hdr (s/contains ln "Compiling entry function"))
+           (next-in (if is-hdr (s/contains ln (cat "'" kname "'")) in-k)))
+      (if (and next-in (not is-hdr) (s/contains ln "Used ") (s/contains ln " registers"))
+        (let ((pos (s/index-of ln "Used ")))
+          (if (fx>= pos 0) (parse-dec-at ln (fx+ pos 5) (len ln) 0) -1))
+        (find-kernel-regs-go txt kname (fx+ end 1) n next-in)))))
+
+;; Count occurrences of `pat` strictly inside the exact cuobjdump SASS section of kernel `kname`.
+(def- count-in-kernel-go ((txt str) (kname str) (pat str) (i i64) (n i64) (in-k bool) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub txt i end))
+           (tln (trim-ws ln))
+           (is-hdr (s/starts-with tln "Function : "))
+           (next-in (if is-hdr (equal tln (cat "Function : " kname)) in-k))
+           (hit (if (and next-in (not is-hdr) (s/contains ln pat)) 1 0)))
+      (count-in-kernel-go txt kname pat (fx+ end 1) n next-in (fx+ acc hit)))))
+
+(def- count-in-kernel ((txt str) (kname str) (pat str)) -> i64
+  (count-in-kernel-go txt kname pat 0 (len txt) nil 0))
+
+(def- check-rc ((res (vec any)) (label str)) -> bool (!io)
+  (if (fx= (at res 0) 0) t
+    (progn
+      (print-err (cat "FAIL [" label "] rc=" (str (at res 0)) ": " (at res 2)))
+      nil)))
+
+(def- step-gate-p ((td str) (pkg-dir str) (cuda-root str) (cuda-lib str) (cuda-stubs str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ptxas (cat cuda-root "/bin/ptxas"))
+         (cuobjdump (cat cuda-root "/bin/cuobjdump"))
+         (sm80-ptx (cat td "/ag_sm80.ptx"))
+         (sm90-ptx (cat td "/ag_sm90a.ptx"))
+         (sm80-cubin (cat td "/ag_sm80.cubin"))
+         (sm90-cubin (cat td "/ag_sm90a.cubin"))
+         (emit-aln (cat pkg-dir "/_gc_emit.aln"))
+         (emit-bin (cat td "/ag_gc_emit"))
+         (stub-dir (cat td "/stub"))
+         (emit-src (cat "(import audio_ptx_mod :as pmod)\n"
+                        "(def xa-cli-main () -> i64 (!io !fs)\n"
+                        "  (write-file \"" sm80-ptx "\" (pmod/emit-full-ptx-for-arch 80))\n"
+                        "  (write-file \"" sm90-ptx "\" (pmod/emit-full-ptx-for-arch 90))\n"
+                        "  0)\n")))
+    (write-file emit-aln emit-src)
+    (let ((rb (run! (list "./build/alien" "--lib-dir" "lib"
+                          "--file" emit-aln "--link-exe" emit-bin
+                          "--link-lib" "cuda" "--link-lib" "cublasLt"
+                          "--link-dir" cuda-lib
+                          "--link-dir" cuda-stubs))))
+      (if (not (check-rc rb "build ptx emitter")) 1
+        (let ((rmk (run! (list "mkdir" "-p" stub-dir)))
+              (rln (run! (list "ln" "-sf" (cat cuda-stubs "/libcuda.so") (cat stub-dir "/libcuda.so.1")))))
+          (if (or (not (check-rc rmk "mkdir stub")) (not (check-rc rln "symlink stub"))) 1
+            (let ((re (run! (list "env" (cat "LD_LIBRARY_PATH=" stub-dir ":" cuda-lib) emit-bin))))
+              (if (not (check-rc re "emit dual-arch PTX")) 1
+                (let ((p80 (run! (list ptxas "-O3" "--verbose" "-arch=sm_80" sm80-ptx "-o" sm80-cubin)))
+                      (p90 (run! (list ptxas "-O3" "--verbose" "-arch=sm_90a" sm90-ptx "-o" sm90-cubin))))
+                  (if (or (not (check-rc p80 "ptxas sm_80")) (not (check-rc p90 "ptxas sm_90a"))) 1
+                    (let* ((e80 (at p80 2))
+                           (e90 (at p90 2))
+                           (n80 (count-lines-containing e80 "Compiling entry" 0 (len e80) 0))
+                           (n90 (count-lines-containing e90 "Compiling entry" 0 (len e90) 0))
+                           (ok80 (count-zero-spill-summaries e80 0 (len e80) 0))
+                           (ok90 (count-zero-spill-summaries e90 0 (len e90) 0))
+                           (b80 (count-bad-spills e80 0 (len e80) 0))
+                           (b90 (count-bad-spills e90 0 (len e90) 0))
+                           (fa3-regs (find-kernel-regs-go e90 "ag_fa3_sm90a_encoder_kernel" 0 (len e90) nil))
+                           (fa3-rpool (fx* (fx/ (fx+ fa3-regs 7) 8) 8))
+                           (ptx90-txt (read-file sm90-ptx))
+                           (has-dec40 (s/contains ptx90-txt "setmaxnreg.dec.sync.aligned.u32 40;"))
+                           (has-inc232 (s/contains ptx90-txt "setmaxnreg.inc.sync.aligned.u32 232;"))
+                           ;; Mirror exact runtime admission invariant (audio_ptx_mod.aln):
+                           ;; rpool = round_up_8(regs) must satisfy 3*rpool >= 504 (rpool >= 168) AND 384*rpool <= 65536 (rpool <= 168)!
+                           (reg-pool-ok (and (fx> fa3-regs 0) (fx>= fa3-rpool 168) (fx<= fa3-rpool 168)
+                                             (fx>= (fx* 3 fa3-rpool) 504)
+                                             (fx<= (fx* 384 fa3-rpool) 65536)
+                                             has-dec40 has-inc232
+                                             (fx<= (fx+ (fx* 128 40) (fx* 256 232)) 65536)))
+                           (s80 (run! (list cuobjdump "--dump-sass" sm80-cubin)))
+                           (s90 (run! (list cuobjdump "--dump-sass" sm90-cubin))))
+                      (if (or (not (check-rc s80 "cuobjdump sm_80")) (not (check-rc s90 "cuobjdump sm_90a"))) 1
+                        (let* ((o80 (at s80 1))
+                               (o90 (at s90 1))
+                               (hmma0 (count-in-kernel o80 "ag_fa2_sm80_0" "HMMA.168"))
+                               (ldgs0 (count-in-kernel o80 "ag_fa2_sm80_0" "LDGSTS"))
+                               (hmma1 (count-in-kernel o80 "ag_fa2_sm80_1" "HMMA.168"))
+                               (ldgs1 (count-in-kernel o80 "ag_fa2_sm80_1" "LDGSTS"))
+                               (hgmma (count-in-kernel o90 "ag_fa3_sm90a_encoder_kernel" "HGMMA"))
+                               (tma (count-in-kernel o90 "ag_fa3_sm90a_encoder_kernel" "UTMALDG"))
+                               (sreg (count-in-kernel o90 "ag_fa3_sm90a_encoder_kernel" "USETMAXREG")))
+                          (print (cat "GATE_P sm_80=" (str n80) "/" (str ok80) " 0-spill (bad=" (str b80)
+                                      ", fa2_0 HMMA=" (str hmma0) "/LDGSTS=" (str ldgs0)
+                                      ", fa2_1 HMMA=" (str hmma1) "/LDGSTS=" (str ldgs1)
+                                      ") | sm_90a=" (str n90) "/" (str ok90) " 0-spill (bad=" (str b90)
+                                      ", fa3 regs=" (str fa3-regs) "<=168 HGMMA=" (str hgmma)
+                                      "/UTMALDG=" (str tma) "/USETMAXREG=" (str sreg) ")"))
+                          (if (or (not (fx= b80 0)) (not (fx= b90 0))
+                                  (not (fx= ok80 n80)) (not (fx= ok90 n90))
+                                  (not (fx= n80 60)) (not (fx= n90 61))
+                                  (not reg-pool-ok)
+                                  (fx< hmma0 32) (fx< ldgs0 4) (fx< hmma1 32) (fx< ldgs1 4)
+                                  (fx< hgmma 8) (fx< tma 2) (fx< sreg 2))
+                            (progn (print-err "FAIL: Gate P spill, register-pool, or per-kernel SASS check failed") 1)
+                            0))))))))))))))
+
+(def- resolve-cuda-lib-dir ((cuda-root str)) -> str (!fs-ro)
+  (let ((l64 (cat cuda-root "/lib64"))
+        (l (cat cuda-root "/lib")))
+    (cond
+      ((sh/file-p (cat l64 "/libcublasLt.so")) l64)
+      ((sh/file-p (cat l "/libcublasLt.so")) l)
+      (t ""))))
+
+(def- resolve-cuda-stub-dir ((cuda-root str)) -> str (!fs-ro)
+  (let ((s64 (cat cuda-root "/lib64/stubs"))
+        (s (cat cuda-root "/lib/stubs")))
+    (cond
+      ((sh/file-p (cat s64 "/libcuda.so")) s64)
+      ((sh/file-p (cat s "/libcuda.so")) s)
+      (t ""))))
+
+(def- run-all-in-tmpdir ((td str) (cuda-root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cuda-lib (resolve-cuda-lib-dir cuda-root))
+         (cuda-stubs (resolve-cuda-stub-dir cuda-root)))
+    (if (or (fx= (len cuda-lib) 0) (fx= (len cuda-stubs) 0))
+      (progn
+        (print-err (cat "FAIL: CUDA toolkit lib/stubs not found under CUDA_ROOT=" cuda-root
+                        " (expected lib64 or lib with libcublasLt.so and stubs/libcuda.so)"))
+        1)
+      (let* ((pkg-dir (cat td "/audio_gpu"))
+             (rcp (run! (list "cp" "-r" "ext/ml/audio_gpu" pkg-dir)))
+             (rcp2 (run! (list "cp" "bench/ml/audio_gpu/test_alien_pure.aln" (cat pkg-dir "/test_alien_pure.aln")))))
+        (if (or (not (check-rc rcp "copy ext/ml/audio_gpu")) (not (check-rc rcp2 "copy test_alien_pure.aln"))) 1
+          (progn
+            (print "=== [1/4] Pure-Alien Planner / WAV / BPE / Longform / Production Loader & ABI Suite ===")
+            (let* ((stub-dir (cat td "/stub1"))
+                   (rmk (run! (list "mkdir" "-p" stub-dir)))
+                   (rln (run! (list "ln" "-sf" (cat cuda-stubs "/libcuda.so") (cat stub-dir "/libcuda.so.1"))))
+                   (r1 (if (and (check-rc rmk "mkdir stub1") (check-rc rln "symlink stub1"))
+                         (run! (list "./build/alien" "--lib-dir" "lib"
+                                     "--file" (cat pkg-dir "/test_alien_pure.aln") "--link-exe" (cat td "/test_pure")
+                                     "--link-lib" "cuda" "--link-lib" "cublasLt"
+                                     "--link-dir" cuda-lib
+                                     "--link-dir" cuda-stubs))
+                         (vec 1 "" "stub failed"))))
+              (if (not (check-rc r1 "compile test_alien_pure.aln")) 1
+                (let ((r1b (run! (list "env" (cat "LD_LIBRARY_PATH=" stub-dir ":" cuda-lib) (cat td "/test_pure")))))
+                  (if (not (check-rc r1b "run test_alien_pure")) 1
+                    (let* ((_wp (write-file (cat pkg-dir "/mt_probe.aln")
+                                            "(module mt_probe (import audio_drv :as drv) (export mt-gs-ptr) (export-c \"mt_gs_ptr\" mt-gs-ptr () -> i64) (def mt-gs-ptr () -> i64 (!ffi) (drv/drv-globals-ptr)))\n"))
+                           (rmt (run! (list "./build/alien" "--lib-dir" "lib"
+                                            "--file" (cat pkg-dir "/mt_probe.aln")
+                                            "--link-shared" (cat td "/libmt_probe.so")
+                                            "--link-lib" "cuda" "--link-lib" "cublasLt"
+                                            "--link-dir" cuda-lib
+                                            "--link-dir" cuda-stubs)))
+                           (py-leader
+                             (cat "import ctypes,os,threading,time\n"
+                                  "lib=ctypes.CDLL('" td "/libmt_probe.so'); lib.mt_gs_ptr.restype=ctypes.c_int64\n"
+                                  "libc=ctypes.CDLL('libc.so.6'); libc.pthread_exit.argtypes=[ctypes.c_void_p]\n"
+                                  "def w():\n"
+                                  "  try:\n"
+                                  "    saw_z=False\n"
+                                  "    for _ in range(200):\n"
+                                  "      if ') Z ' in open(f'/proc/{os.getpid()}/stat').read(): saw_z=True; break\n"
+                                  "      time.sleep(0.005)\n"
+                                  "    if not saw_z: os._exit(8)\n"
+                                  "    g1=lib.mt_gs_ptr(); g2=lib.mt_gs_ptr(); os._exit(0 if (g1>0 and g1==g2) else 7)\n"
+                                  "  except BaseException:\n"
+                                  "    os._exit(9)\n"
+                                  "threading.Thread(target=w).start(); libc.pthread_exit(None)\n"))
+                           (rle (if (check-rc rmt "compile mt_probe.aln")
+                                  (run! (list "env" (cat "LD_LIBRARY_PATH=" stub-dir ":" cuda-lib)
+                                              "python3" "-c" py-leader))
+                                  (vec 1 "" "mt_probe failed"))))
+                      (if (not (check-rc rle "leader pthread_exit /proc/thread-self/maps regression")) 1
+                        (progn
+                          (print "ALL_PURE_ALIEN_TESTS_PASS (incl. leader pthread_exit /proc/thread-self/maps)")
+                          (print "=== [2/4] Build Pure-Alien CLI & Shared Library in Isolated Temp Dir ===")
+                          (let* ((cli-bin (cat td "/alien_audio_gpu"))
+                                 (so-bin (cat td "/libalien_audio_gpu.so"))
+                                 (rso (run! (list "./build/alien" "--lib-dir" "lib"
+                                                  "--file" (cat pkg-dir "/audio_c_abi.aln")
+                                                  "--link-shared" so-bin
+                                                  "--link-lib" "cuda" "--link-lib" "cublasLt"
+                                                  "--link-dir" cuda-lib
+                                                  "--link-dir" cuda-stubs)))
+                                 (rcli (run! (list "./build/alien" "--lib-dir" "lib"
+                                                   "--file" (cat pkg-dir "/alien_audio_gpu.aln")
+                                                   "--link-exe" cli-bin
+                                                   "--link-lib" "cuda" "--link-lib" "cublasLt"
+                                                   "--link-dir" cuda-lib
+                                                   "--link-dir" cuda-stubs))))
+                            (if (or (not (check-rc rso "build libalien_audio_gpu.so"))
+                                    (not (check-rc rcli "build alien_audio_gpu CLI"))) 1
+                              (let ((rst (run! (list "strip" cli-bin so-bin))))
+                                (if (not (check-rc rst "strip binaries")) 1
+                                  (let ((cli-sz (sh/file-size cli-bin))
+                                        (so-sz (sh/file-size so-bin)))
+                                    (print (cat "STRIPPED PURE-ALIEN CLI=" (str cli-sz) " B | SO=" (str so-sz) " B"))
+                                    (if (or (fx<= cli-sz 0) (fx>= cli-sz 10485760) (fx<= so-sz 0) (fx>= so-sz 10485760))
+                                      (progn (print-err "FAIL: stripped binary size out of bounds (< 10 MiB)") 1)
+                                      (progn
+                                        (print "=== [3/4] Emit Dual-Arch PTX & Verify ptxas 0-Stack / 0-Spill + Per-Kernel SASS ===")
+                                        (let ((rp (step-gate-p td pkg-dir cuda-root cuda-lib cuda-stubs)))
+                                          (if (not (fx= rp 0)) rp
+                                            (progn
+                                              (print "=== [4/4] ALL PURE-ALIEN GATE C & GATE P CHECKS PASSED ===")
+                                              0)))))))))))))))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cuda-root (sh/getenv-or "CUDA_ROOT" "/usr/local/cuda"))
+         (td (sh/mktemp-dir "ag_gate_c_")))
+    (if (fx= (len td) 0)
+      (progn (print-err "FAIL: mktemp-dir failed") 1)
+      (let ((rc (run-all-in-tmpdir td cuda-root)))
+        (sh/rm-rf td)
+        rc))))

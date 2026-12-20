@@ -1,0 +1,175 @@
+{
+  "gpu": "NVIDIA A100 (40GB)",
+  "sm": "sm_80",
+  "fa3_sm90a_active": false,
+  "sm_count": 108,
+  "vram_gib": 39.5,
+  "versions": {
+    "torch": "2.17.0a0",
+    "cuda": "13.3.0",
+    "transformers": "4.57.1",
+    "ctranslate2": "4.8.4"
+  },
+  "parity": {
+    "suite_kind": "seeded_1.55B_regression_not_formal_heldout_gate_a_b",
+    "greedy_feat_64": 64,
+    "greedy_pcm_64": 64,
+    "beam5_feat_64": 58,
+    "ct2_fixed64_len": 64,
+    "ct2_greedy_match_64": 25,
+    "beam5_first_diff_step": 36,
+    "beam5_cum_score_delta_al_minus_hf": -0.645329,
+    "beam5_cum_score_gap": 0.645329,
+    "beam5_diff_step_margin": 0.046875
+  },
+  "workloads": {
+    "W1_B1_beam1_64tok_vs_HF_eager": {
+      "n_blocks": 24,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 1594.9091627262533,
+      "alien_med_ms": 282.7080059796572,
+      "ratio_med": 5.6430982990224035,
+      "ci95_med": [
+        5.601528262329874,
+        5.667639140074419
+      ],
+      "p_val_vs_102": 5.960464477539063e-08,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 1631.4718965557404,
+      "alien_p95_ms": 283.11387904686853,
+      "ratio_p95": 5.762599495468945,
+      "ci95_p95": [
+        5.649498925164787,
+        5.8982839913452
+      ],
+      "gate_b_pass": true
+    },
+    "W2_B1_beam5_64tok_vs_HF_eager": {
+      "n_blocks": 20,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 2354.1460423730314,
+      "alien_med_ms": 413.13059453386813,
+      "ratio_med": 5.698776721765659,
+      "ci95_med": [
+        5.675051244492601,
+        5.725242934085562
+      ],
+      "p_val_vs_102": 9.5367431640625e-07,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 2415.793363028206,
+      "alien_p95_ms": 413.67139947833493,
+      "ratio_p95": 5.839884908830221,
+      "ci95_p95": [
+        5.737397584194703,
+        6.021679016386891
+      ],
+      "gate_b_pass": true
+    },
+    "W3_B8_beam1_64tok_vs_HF_eager": {
+      "n_blocks": 20,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 1935.823151259683,
+      "alien_med_ms": 824.7913501691073,
+      "ratio_med": 2.3477891834035414,
+      "ci95_med": [
+        2.3413485217916827,
+        2.3625655594403323
+      ],
+      "p_val_vs_102": 9.5367431640625e-07,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 2011.0682403552346,
+      "alien_p95_ms": 825.7658823975362,
+      "ratio_p95": 2.435397590557121,
+      "ci95_p95": [
+        2.377944561601241,
+        2.504336910860243
+      ],
+      "gate_b_pass": true
+    },
+    "W1_B1_beam1_64tok_vs_CT2": {
+      "n_blocks": 24,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 528.4502721624449,
+      "alien_med_ms": 283.37765124160796,
+      "ratio_med": 1.8674928645713553,
+      "ci95_med": [
+        1.8601661209010327,
+        1.8713592485094408
+      ],
+      "p_val_vs_102": 5.960464477539063e-08,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 664.1904164920561,
+      "alien_p95_ms": 283.7247163755819,
+      "ratio_p95": 2.340967769663151,
+      "ci95_p95": [
+        1.8761483628414457,
+        2.390036125769279
+      ],
+      "gate_b_pass": true
+    },
+    "W2_B1_beam5_64tok_vs_CT2": {
+      "n_blocks": 20,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 765.6970412936062,
+      "alien_med_ms": 413.44267036765814,
+      "ratio_med": 1.8542479647338777,
+      "ci95_med": [
+        1.8419899848074035,
+        1.9069435417101503
+      ],
+      "p_val_vs_102": 9.5367431640625e-07,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 844.4361303118059,
+      "alien_p95_ms": 414.1393677215092,
+      "ratio_p95": 2.0390143901500632,
+      "ci95_p95": [
+        1.9276401116848454,
+        2.394130818074487
+      ],
+      "gate_b_pass": true
+    },
+    "W3_B8_beam1_64tok_vs_CT2": {
+      "n_blocks": 20,
+      "block_design": "4_call_ABBA_block_mean_pair",
+      "base_med_ms": 1224.465721170418,
+      "alien_med_ms": 826.8370381556451,
+      "ratio_med": 1.4801327731380711,
+      "ci95_med": [
+        1.4746259028385538,
+        1.4860205980069217
+      ],
+      "p_val_vs_102": 9.5367431640625e-07,
+      "p_val_method": "exact_one_sided_paired_sign_test_median_ratio_gt_1.02",
+      "base_p95_ms": 1253.8422525627539,
+      "alien_p95_ms": 827.7908450807445,
+      "ratio_p95": 1.5146848506647248,
+      "ci95_p95": [
+        1.4886909429574582,
+        1.520950867799826
+      ],
+      "gate_b_pass": true
+    }
+  },
+  "protocol": {
+    "feature_boundary": "identical precomputed [B, 128, 3000] mel features across HF, CT2, and Alien",
+    "residency_boundary": "HF starts from GPU-resident FP16 input_features and returns GPU tensors; CT2 starts from FP32 StorageView(al_f.astype(np.float32)); Alien starts from host NumPy FP16 features, stages and uploads H2D, runs GPU inference, copies D2H, and builds Python token lists inside the timer (asymmetry conservatively favors HF)",
+    "blocks": "4-call counterbalanced ABBA/BAAB blocks with per-call realized 64-token/zero-EOT validation outside timer",
+    "estimator": "median of paired block ratios (base_blk / alien_blk), 10000-resample block-paired bootstrap 95% CI, exact one-sided paired sign test H0: median(r_i) <= 1.02 with Holm-Bonferroni adjustment"
+  },
+  "holm_bonferroni_p_adj": {
+    "W1_B1_beam1_64tok_vs_HF_eager": 3.5762786865234375e-07,
+    "W1_B1_beam1_64tok_vs_CT2": 3.5762786865234375e-07,
+    "W2_B1_beam5_64tok_vs_HF_eager": 3.814697265625e-06,
+    "W3_B8_beam1_64tok_vs_HF_eager": 3.814697265625e-06,
+    "W2_B1_beam5_64tok_vs_CT2": 3.814697265625e-06,
+    "W3_B8_beam1_64tok_vs_CT2": 3.814697265625e-06
+  },
+  "gate_b_status": {
+    "pass": true,
+    "suite_completed": true,
+    "stage_errors": [],
+    "parity_failures": [],
+    "missing_workloads": [],
+    "failures": []
+  }
+}
