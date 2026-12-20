@@ -906,17 +906,17 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
 
 ### Incremental Hot-Reload, Authenticated Push & DevTools
 
-- **Incremental Mobile Iteration Engine (`lib/touch/inc_compile.aln`, `examples/touch/touch_dev_daemon.aln`, `examples/touch/touch_dev_posix.c`, `ext/touch/core/am_reload.c`, `ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java`)**:
+- **Incremental Mobile Iteration Engine (`lib/touch/inc_compile.aln`, `examples/touch/touch_dev_daemon.aln`, `examples/touch/touch_dev_posix.aln`, `ext/touch/core/am_reload.c`, `ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java`)**:
   - Per-`def` pure-Alien incremental compiler ([`bench/touch/bench_inc_iteration.aln`](../bench/touch/bench_inc_iteration.aln), [`bench/touch/iteration_scaling_report.json`](../bench/touch/iteration_scaling_report.json)): **0.03 ms** on `AlienPic`, **0.22 ms** at 10k LOC, and **0.46 ms** at 25k LOC (**186.5x** faster than cold).
   - Multi-file incremental builds (`inc-compile-modules` / `inc-update-modules`): SHA-256 hashes each module, skips unchanged files, and reuses per-`def` caches (**14.6 us** median 1-function edit in a 10-module / 30-function app).
   - Mode classification & reader guards: `State` struct/ADT edits report `INC-MODE-SCHEMA`, body/constant edits report `INC-MODE-FAST`, incomplete forms fail closed with the module's own error, and only the first module may start with `#!`.
-  - Compact `AMDP v1` delta patches (**104 B-820 B**, verified byte-exact by freestanding C11 `am_bc_apply_delta`) with zero-poll `inotify`/`kqueue` watch and persistent `AMDV` TCP push (**0.98 ms** save-to-socket).
+  - Compact `AMDP v1` delta patches (**104 B-820 B**, verified byte-exact by freestanding C11 `am_bc_apply_delta`) with stat-first Pure-Alien ACR file watch (`< 5 ms` wake, `~2%` idle CPU) and persistent `AMDV v2` TCP push.
   - Structural field-name `State` auto-migration (`AM_RELOAD_FLAG_AUTO_MIGRATE`, zero view resets across `State` edits) and non-destructive error HUD across iOS, Android, and Web (zero symbols under `-DALIEN_TOUCH_RELEASE`).
 - **Deterministic 64-Turn `AmDevTape` Gesture Replay**:
   - `touch_dev_daemon --replay` broadcasts `AMDV_KIND_REPLAY_AMBC` (4) with the full AMBC, and every dev host replays its recorded tape against it.
   - Host entrypoints: iOS (`am_ios_host_tape_*`, `-startGestureTape`, `-hotReloadReplayTapeWithBytecodeData:flags:`), Android (`nativeTape*`, `AlienTouchHost.startGestureTape`, `hotReloadReplayTape`, `AlienDevPushClient.HostListener`), and Web (`am_wasm_tape_*`, `am_wasm_hot_reload_live`, `am_wasm_apply_delta` via `am_web_dev_client.mjs`).
   - Only committed turns are recorded, a trapping replay rolls back cleanly to the exact prior frame, and release builds contain zero tape or reload symbols.
-- **Authenticated `AMDV v2` Push & Reconnect Catch-Up (`examples/touch/touch_dev_posix.c` `push-hub`)**:
+- **Authenticated `AMDV v2` Push & Reconnect Catch-Up (`examples/touch/touch_dev_posix.aln` `push-hub`)**:
   - Requires a per-session 32-byte key from `--key-out KEY` (mode `0600`) or `--key KEY`, forwarded by `touch_dev_daemon`.
   - Handshake: connections receive `HELLO` (version 2, session id, hub nonce) and must reply within 2 s with HMAC-SHA256 `AUTH` before entering one of 16 broadcast slots (up to 16 pending sockets, oldest evicted).
   - Per-frame MAC: every subsequent frame carries a 32-byte tag `HMAC(Kc, counter || header || SHA-256(payload))` bound to both nonces.

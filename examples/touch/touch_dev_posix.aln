@@ -1,0 +1,1906 @@
+#!/usr/bin/env alien-run
+;;; examples/touch/touch_dev_posix.aln -- Pure-Alien ACR development adapter:
+;;; loopback TCP AMDV v2 push-hub, authenticated hot-reload bridge & real
+;;; Pure-Alien AlienTouch host, stat-first file watcher, and loopback DevTools HTTP server.
+;;;
+;;; Compile with:
+;;;   ./build/alien --acr --strict-types --lib-dir lib -O2 --file examples/touch/touch_dev_posix.aln --bin OUT
+;;;
+;;; Subcommands:
+;;;   bridge PORT SOURCE
+;;;   host PORT AMBC KEY
+;;;   devtools-http PORT HTML_FILE JSON_FILE
+;;;   push-hub PORT [--watch PATH] (--key PATH | --key-out PATH)
+
+(import acr_net :as net)
+(import sh :as sh)
+(import touch.dev_server :as ds)
+(import touch_dev_host :as th)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; 1. Protocol Constants & Exact Unsigned 64-bit Arithmetic (hi32, lo32)
+;; ---------------------------------------------------------------------------
+
+;; AMDV magic word "AMDV" little-endian (0x56444D41).
+(def- AMDV-MAGIC () -> i64 1447316801)
+
+;; AMDV fixed frame header size in bytes (magic:u32 kind:u8 seq:u64 len:u32).
+(def- AMDV-HDR-BYTES () -> i64 17)
+
+;; Maximum AMDV payload size (4 MiB).
+(def- AMDV-MAX-PAYLOAD () -> i64 4194304)
+
+;; AMDV full AMBC frame kind.
+(def- AMDV-KIND-FULL () -> i64 1)
+
+;; AMDV delta AMDP frame kind.
+(def- AMDV-KIND-DELTA () -> i64 2)
+
+;; AMDV diagnostic error frame kind.
+(def- AMDV-KIND-DIAG () -> i64 3)
+
+;; AMDV replay full AMBC frame kind.
+(def- AMDV-KIND-REPLAY () -> i64 4)
+
+;; AMDV ping/sync frame kind.
+(def- AMDV-KIND-PING () -> i64 5)
+
+;; AMDV v2 server HELLO frame kind.
+(def- AMDV-KIND-HELLO () -> i64 6)
+
+;; AMDV v2 client AUTH frame kind.
+(def- AMDV-KIND-AUTH () -> i64 7)
+
+;; AMDV v2 protocol version.
+(def- AMDV-VERSION () -> i64 2)
+
+;; AMDV key size in bytes.
+(def- AMDV-KEY-BYTES () -> i64 32)
+
+;; AMDV session id size in bytes.
+(def- AMDV-SID-BYTES () -> i64 8)
+
+;; AMDV nonce size in bytes.
+(def- AMDV-NONCE-BYTES () -> i64 32)
+
+;; AMDV HELLO payload size (version:u32 + sid:8 + nonce_h:32).
+(def- AMDV-HELLO-BYTES () -> i64 44)
+
+;; AMDV AUTH payload size (nonce_c:32 + sid:8 + mac:32).
+(def- AMDV-AUTH-BYTES () -> i64 72)
+
+;; Maximum live authenticated broadcast clients.
+(def- PUSH-MAX-CLIENTS () -> i64 16)
+
+;; Maximum concurrent unauthenticated pending sockets.
+(def- PUSH-MAX-PENDING () -> i64 16)
+
+;; Hard upper bound on total concurrent connections (clients + pending + catching-up).
+(def- PUSH-MAX-TOTAL () -> i64 32)
+
+;; Pending AUTH handshake deadline in milliseconds.
+(def- PUSH-AUTH-MS () -> i64 2000)
+
+;; Catch-up replay deadline in milliseconds.
+(def- PUSH-CATCHUP-MS () -> i64 3000)
+
+;; Maximum frames retained in the reconnect catch-up ring.
+(def- PUSH-RING-FRAMES () -> i64 64)
+
+;; Maximum payload bytes retained in the reconnect catch-up ring (8 MiB).
+(def- PUSH-RING-BYTES () -> i64 8388608)
+
+;; Reload host reply size in bytes (status:i32 + host_mac:32).
+(def- REPLY-BYTES () -> i64 36)
+
+;; Bounded TCP write slice size in bytes (16 KiB, guaranteeing O(n) slicing and partial-send tracking).
+(def- TCP-WRITE-CHUNK () -> i64 16384)
+
+;; Unsigned 64-bit integer split into two unsigned 32-bit fixnums (0..4294967295).
+(struct U64 (hi i64) (lo i64))
+
+;; Zero U64 constant.
+(def- u64-zero () -> U64 (make-U64 0 0))
+
+;; Return true iff a == b for unsigned 64-bit values.
+(def- u64-eq ((a U64) (b U64)) -> bool
+  (and (fx= (U64-hi a) (U64-hi b)) (fx= (U64-lo a) (U64-lo b))))
+
+;; Return true iff a < b for unsigned 64-bit values.
+(def- u64-lt ((a U64) (b U64)) -> bool
+  (let ((ah (U64-hi a))
+        (bh (U64-hi b)))
+    (or (fx< ah bh) (and (fx= ah bh) (fx< (U64-lo a) (U64-lo b))))))
+
+;; Return true iff a <= b for unsigned 64-bit values.
+(def- u64-le ((a U64) (b U64)) -> bool
+  (not (u64-lt b a)))
+
+;; Return true iff a > b for unsigned 64-bit values.
+(def- u64-gt ((a U64) (b U64)) -> bool
+  (u64-lt b a))
+
+;; Increment a U64 by 1 modulo 2^64.
+(def- u64-inc ((a U64)) -> U64
+  (let ((lo (fx+ (U64-lo a) 1)))
+    (if (fx> lo 4294967295)
+      (make-U64 (fxand (fx+ (U64-hi a) 1) 4294967295) 0)
+      (make-U64 (U64-hi a) lo))))
+
+;; Encode an unsigned 32-bit fixnum as 4 little-endian bytes.
+(def- wr-u32 ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Encode a signed 32-bit fixnum as 4 little-endian two's-complement bytes.
+(def- wr-i32 ((v i64)) -> str
+  (bytes-u32 (fxand (if (fx>= v 0) v (fx+ 4294967296 v)) 4294967295)))
+
+;; Encode a U64 as 8 little-endian bytes.
+(def- wr-u64 ((v U64)) -> str
+  (cat (bytes-u32 (U64-lo v)) (bytes-u32 (U64-hi v))))
+
+;; Read an unsigned 32-bit little-endian integer from s at byte offset off.
+(def- rd-u32 ((s str) (off i64)) -> i64
+  (let ((b0 (byte s off))
+        (b1 (byte s (fx+ off 1)))
+        (b2 (byte s (fx+ off 2)))
+        (b3 (byte s (fx+ off 3))))
+    (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+;; Read an unsigned 64-bit little-endian integer from s at byte offset off.
+(def- rd-u64 ((s str) (off i64)) -> U64
+  (make-U64 (rd-u32 s (fx+ off 4)) (rd-u32 s off)))
+
+;; Parse an unsigned 64-bit decimal substring s[pos..end) into (? U64), rejecting overflow > 2^64-1.
+(def- parse-u64-loop ((s str) (pos i64) (end i64) (hi i64) (lo i64)) -> (? U64)
+  (if (fx>= pos end)
+    (make-U64 hi lo)
+    (let ((c (byte s pos)))
+      (if (or (fx< c 48) (fx> c 57))
+        nil
+        (let* ((d (fx- c 48))
+               (lo1 (fx+ (fx* lo 10) d))
+               (carry (fxshr lo1 32))
+               (nlo (fxand lo1 4294967295))
+               (nhi (fx+ (fx* hi 10) carry)))
+          (if (fx> nhi 4294967295)
+            nil
+            (parse-u64-loop s (fx+ pos 1) end nhi nlo)))))))
+
+;; Parse a non-empty strict decimal string s[pos..end) into (? U64).
+(def- parse-u64-range ((s str) (pos i64) (end i64)) -> (? U64)
+  (if (fx>= pos end) nil (parse-u64-loop s pos end 0 0)))
+
+;; Parse a non-empty strict decimal string s[pos..end) into (? i64) bounded by max-v.
+(def- parse-bounded-uint-loop ((s str) (pos i64) (end i64) (acc i64) (max-v i64)) -> (? i64)
+  (if (fx>= pos end)
+    acc
+    (let ((c (byte s pos)))
+      (if (or (fx< c 48) (fx> c 57))
+        nil
+        (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+          (if (fx> nv max-v)
+            nil
+            (parse-bounded-uint-loop s (fx+ pos 1) end nv max-v)))))))
+
+;; Parse a non-empty strict decimal string into (? i64) in 0..max-v.
+(def- parse-bounded-uint ((s str) (max-v i64)) -> (? i64)
+  (if (fx= (len s) 0) nil (parse-bounded-uint-loop s 0 (len s) 0 max-v)))
+
+;; Convert binary byte string bs to lowercase hex in O(n).
+(def- hex-encode-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((v (byte bs i))
+           (hi (fxshr v 4))
+           (lo (fxand v 15))
+           (hc (bytes-byte (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi))))
+           (lc (bytes-byte (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))))
+      (hex-encode-loop bs (fx+ i 1) n (cons lc (cons hc acc))))))
+
+;; Encode raw bytes to lowercase hex string.
+(def- hex-encode ((bs str)) -> str
+  (hex-encode-loop bs 0 (len bs) nil))
+
+;; Return true iff string s starts with prefix p.
+(def- starts-with-p ((s str) (p str)) -> bool
+  (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Buffered Stdin Binary/Line Reader (Zero Mixing with Buffered stdio)
+;; ---------------------------------------------------------------------------
+
+;; Buffered raw stdin state holding unread bytes, current offset, and EOF status.
+(struct StdinBuf (data str) (pos i64) (eof bool))
+
+;; Create an empty StdinBuf.
+(def- stdin-buf-new () -> StdinBuf
+  (make-StdinBuf "" 0 nil))
+
+;; Read one chunk from fd 0 into a string, returning "" on EOF or error.
+(def- stdin-read-chunk () -> str (!io !try)
+  (let ((tr (xa-try (lambda () -> u8-vec (sys-fd-read-bytes 0 65536)))))
+    (if (not (eq (at tr 0) 'ok))
+      ""
+      (let* ((v (at tr 1))
+             (n (u8-vec-len v)))
+        (if (fx= n 0) "" (bytes-from-tvec v 0 n))))))
+
+;; Read exactly need bytes from StdinBuf, returning (cons bytes-or-nil updated-buf).
+(def- stdin-read-exact-loop ((sb StdinBuf) (rem i64) (acc (list str))) -> (pair (? str) StdinBuf) (!io !try)
+  (if (fx<= rem 0)
+    (cons (bytes-concat (reverse acc)) sb)
+    (let* ((d (StdinBuf-data sb))
+           (p (StdinBuf-pos sb))
+           (avail (fx- (len d) p)))
+      (cond
+        ((fx> avail 0)
+         (let* ((take (if (fx< avail rem) avail rem))
+                (piece (sub d p (fx+ p take)))
+                (nsb (make-StdinBuf d (fx+ p take) (StdinBuf-eof sb))))
+           (stdin-read-exact-loop nsb (fx- rem take) (cons piece acc))))
+        ((StdinBuf-eof sb) (cons nil sb))
+        (t
+         (let ((chunk (stdin-read-chunk)))
+           (if (fx= (len chunk) 0)
+             (cons nil (make-StdinBuf "" 0 t))
+             (stdin-read-exact-loop (make-StdinBuf chunk 0 nil) rem acc))))))))
+
+;; Read exactly n bytes from StdinBuf.
+(def- stdin-read-exact ((sb StdinBuf) (n i64)) -> (pair (? str) StdinBuf) (!io !try)
+  (if (fx= n 0)
+    (cons "" sb)
+    (stdin-read-exact-loop sb n nil)))
+
+;; Read a single byte (0..255) from StdinBuf, or -1 on EOF.
+(def- stdin-read-byte ((sb StdinBuf)) -> (pair i64 StdinBuf) (!io !try)
+  (let* ((d (StdinBuf-data sb))
+         (p (StdinBuf-pos sb))
+         (n (len d)))
+    (cond
+      ((fx< p n) (cons (byte d p) (make-StdinBuf d (fx+ p 1) (StdinBuf-eof sb))))
+      ((StdinBuf-eof sb) (cons -1 sb))
+      (t
+       (let ((chunk (stdin-read-chunk)))
+         (if (fx= (len chunk) 0)
+           (cons -1 (make-StdinBuf "" 0 t))
+           (cons (byte chunk 0) (make-StdinBuf chunk 1 nil))))))))
+
+;; Strip optional single trailing '\r' from a line.
+(def- strip-cr ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13))
+      (sub s 0 (fx- n 1))
+      s)))
+
+;; Read remainder of a '\n'-terminated line up to rem bytes (excluding '\n'), prepending prefix acc.
+(def- stdin-read-line-loop ((sb StdinBuf) (rem i64) (acc (list str))) -> (pair (? str) StdinBuf) (!io !try)
+  (let* ((d (StdinBuf-data sb))
+         (p (StdinBuf-pos sb))
+         (n (len d))
+         (avail (fx- n p)))
+    (cond
+      ((fx> avail 0)
+       (let ((nl (bytes-find-byte d p 10)))
+         (cond
+           ((fx>= nl 0)
+            (let ((seg-len (fx- nl p)))
+              (if (fx> seg-len rem)
+                (cons nil sb)
+                (let ((piece (sub d p nl))
+                      (nsb (make-StdinBuf d (fx+ nl 1) (StdinBuf-eof sb))))
+                  (cons (strip-cr (bytes-concat (reverse (cons piece acc)))) nsb)))))
+           ((fx> avail rem) (cons nil sb))
+           (t
+            (let ((piece (sub d p n)))
+              (stdin-read-line-loop (make-StdinBuf "" 0 (StdinBuf-eof sb)) (fx- rem avail) (cons piece acc)))))))
+      ((StdinBuf-eof sb) (cons nil sb))
+      (t
+       (let ((chunk (stdin-read-chunk)))
+         (if (fx= (len chunk) 0)
+           (cons nil (make-StdinBuf "" 0 t))
+           (stdin-read-line-loop (make-StdinBuf chunk 0 nil) rem acc)))))))
+
+;; Read a '\n'-terminated line starting with already-read first byte b0, bounded to cap bytes.
+(def- stdin-read-line-with ((sb StdinBuf) (b0 i64) (cap i64)) -> (pair (? str) StdinBuf) (!io !try)
+  (stdin-read-line-loop sb (fx- cap 1) (list (bytes-byte b0))))
+
+;; ---------------------------------------------------------------------------
+;; 3. O(n) Chunked TCP Exact I/O, Hardened File Reads & Stat-First Watcher
+;; ---------------------------------------------------------------------------
+
+;; Write data[off..n) to TCP socket fd in bounded 16 KiB slices before absolute deadline dl-ns.
+(def- tcp-write-dl-loop ((fd i64) (data str) (off i64) (n i64) (dl-ns i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let ((left-ns (fx- dl-ns (net/acr-monotonic-ns))))
+      (if (fx<= left-ns 0)
+        nil
+        (let* ((ms (fx/ (fx+ left-ns 999999) 1000000))
+               (end (let ((e (fx+ off (TCP-WRITE-CHUNK)))) (if (fx< e n) e n)))
+               (chunk (if (and (fx= off 0) (fx= end (len data))) data (sub data off end)))
+               (w (net/acr-tcp-write-opt fd chunk ms)))
+          (if (or (null w) (fx<= w 0))
+            nil
+            (tcp-write-dl-loop fd data (fx+ off w) n dl-ns)))))))
+
+;; Write all bytes of data to TCP socket fd within timeout-ms.
+(def- tcp-write-all ((fd i64) (data str) (timeout-ms i64)) -> bool !io
+  (if (fx= (len data) 0)
+    t
+    (tcp-write-dl-loop fd data 0 (len data) (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))))
+
+;; Write all bytes of data to TCP socket fd before absolute monotonic deadline dl-ns.
+(def- tcp-write-until ((fd i64) (data str) (dl-ns i64)) -> bool !io
+  (if (fx= (len data) 0)
+    t
+    (tcp-write-dl-loop fd data 0 (len data) dl-ns)))
+
+;; Write data[off..n) in bounded 16 KiB slices, returning (cons ok total-bytes-sent).
+(def- tcp-write-count-loop ((fd i64) (data str) (off i64) (n i64) (dl-ns i64) (sent i64)) -> (pair bool i64) !io
+  (if (fx>= off n)
+    (cons t sent)
+    (let ((left-ns (fx- dl-ns (net/acr-monotonic-ns))))
+      (if (fx<= left-ns 0)
+        (cons nil sent)
+        (let* ((ms (fx/ (fx+ left-ns 999999) 1000000))
+               (end (let ((e (fx+ off (TCP-WRITE-CHUNK)))) (if (fx< e n) e n)))
+               (chunk (if (and (fx= off 0) (fx= end (len data))) data (sub data off end)))
+               (w (net/acr-tcp-write-opt fd chunk ms)))
+          (if (or (null w) (fx<= w 0))
+            (cons nil sent)
+            (tcp-write-count-loop fd data (fx+ off w) n dl-ns (fx+ sent w))))))))
+
+;; Write bridge reload frame (60 B header first, then body in 16 KiB slices) tracking exact bytes sent.
+(def- tcp-write-bridge-frame ((fd i64) (req str) (dl-ns i64)) -> (pair bool i64) !io
+  (let* ((n (len req))
+         (h-end (let ((h (ds/RELOAD-REQ-HDR))) (if (fx< h n) h n)))
+         (r1 (tcp-write-count-loop fd req 0 h-end dl-ns 0)))
+    (if (not (car r1))
+      r1
+      (tcp-write-count-loop fd req h-end n dl-ns (cdr r1)))))
+
+;; Read exactly need bytes from TCP socket fd before absolute monotonic deadline dl-ns.
+(def- tcp-read-exact-loop ((fd i64) (rem i64) (dl-ns i64) (acc (list str))) -> (? str) !io
+  (if (fx<= rem 0)
+    (bytes-concat (reverse acc))
+    (let ((left-ns (fx- dl-ns (net/acr-monotonic-ns))))
+      (if (fx<= left-ns 0)
+        nil
+        (let* ((ms (fx/ (fx+ left-ns 999999) 1000000))
+               (chunk (net/acr-tcp-read-opt fd rem ms)))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            nil
+            (tcp-read-exact-loop fd (fx- rem (len chunk)) dl-ns (cons chunk acc))))))))
+
+;; Read exactly n bytes from TCP socket fd within timeout-ms.
+(def- tcp-read-exact ((fd i64) (n i64) (timeout-ms i64)) -> (? str) !io
+  (if (fx= n 0)
+    ""
+    (tcp-read-exact-loop fd n (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)) nil)))
+
+;; Read exactly n bytes from TCP socket fd before absolute monotonic deadline dl-ns.
+(def- tcp-read-exact-until ((fd i64) (n i64) (dl-ns i64)) -> (? str) !io
+  (if (fx= n 0)
+    ""
+    (tcp-read-exact-loop fd n dl-ns nil)))
+
+;; Read regular file fd[off..sz) in bounded 64 KiB fd-pread chunks without throwing.
+(def- pread-all-fd ((fd i64) (off i64) (sz i64) (acc (list str))) -> (? str) (!fs !try)
+  (if (fx>= off sz)
+    (bytes-concat (reverse acc))
+    (let* ((rem (fx- sz off))
+           (want (if (fx> rem 65536) 65536 rem))
+           (rr (xa-try (lambda () -> str (fd-pread fd want off)))))
+      (if (not (eq (at rr 0) 'ok))
+        nil
+        (let ((chunk (at rr 1)))
+          (if (fx= (len chunk) 0)
+            nil
+            (pread-all-fd fd (fx+ off (len chunk)) sz (cons chunk acc))))))))
+
+;; Safely read a bounded regular file (0..max-bytes) via O_RDONLY|O_NOFOLLOW|O_NONBLOCK|S_ISREG (448),
+;; checking fd-size BEFORE allocating/reading so FIFOs, symlinks, and giant files never deadlock or OOM.
+(def- try-read-reg-file-bounded ((path str) (max-bytes i64)) -> (? str) (!fs !fs-ro !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      nil
+      (let* ((sz (fd-size fd))
+             (data (if (and (fx>= sz 0) (fx<= sz max-bytes))
+                     (pread-all-fd fd 0 sz nil)
+                     nil)))
+        (fd-close fd)
+        data))))
+
+;; Read up to 4 MiB of a regular file without following symlinks or blocking on FIFOs.
+(def- try-read-reg-file ((path str)) -> (? str) (!fs !fs-ro !try)
+  (try-read-reg-file-bounded path (AMDV-MAX-PAYLOAD)))
+
+;; Probe sys-stat on path without throwing, returning (? (list i64)).
+(def- try-stat ((path str)) -> (? (list i64)) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-stat path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+;; Probe sys-lstat on path without throwing, returning (? (list i64)).
+(def- try-lstat ((path str)) -> (? (list i64)) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-lstat path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+;; Snapshot of a watched regular file for sub-5 ms change detection (direct and atomic saves).
+(struct FileSnap (present bool) (size i64) (mtime i64) (digest str))
+
+;; Take an initial full FileSnap of regular file path (size, mtime, SHA-256 content digest).
+(def- take-file-snap ((path str)) -> FileSnap (!fs !fs-ro !try)
+  (let ((st (try-stat path)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+      (make-FileSnap nil 0 0 "")
+      (let ((body (try-read-reg-file path)))
+        (if (null body)
+          (make-FileSnap nil 0 0 "")
+          (make-FileSnap t (nth 0 st) (nth 1 st) (sha256 body)))))))
+
+;; Stat-first incremental FileSnap: skips file read & SHA-256 completely when size & mtime match
+;; and mtime is older than now-s - 1 unless periodic force-hash is requested (catches preserved-mtime saves).
+(def- take-file-snap-fast ((path str) (prev FileSnap) (now-s i64) (allow-hash bool) (force-hash bool))
+    -> FileSnap (!fs !fs-ro !try)
+  (let ((st (try-stat path)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+      (make-FileSnap nil 0 0 "")
+      (let ((sz (nth 0 st))
+            (mt (nth 1 st)))
+        (cond
+          ((and (not force-hash)
+                (FileSnap-present prev)
+                (fx= sz (FileSnap-size prev))
+                (fx= mt (FileSnap-mtime prev))
+                (or (fx< mt (fx- now-s 1)) (not allow-hash)))
+           prev)
+          (t
+           (let ((body (try-read-reg-file path)))
+             (if (null body)
+               (make-FileSnap nil 0 0 "")
+               (make-FileSnap t sz mt (sha256 body))))))))))
+
+;; Return true iff cur differs from prev (presence, size, mtime, or content digest).
+(def- snap-changed-p ((prev FileSnap) (cur FileSnap)) -> bool
+  (and (FileSnap-present cur)
+       (or (not (FileSnap-present prev))
+           (not (fx= (FileSnap-size prev) (FileSnap-size cur)))
+           (not (fx= (FileSnap-mtime prev) (FileSnap-mtime cur)))
+           (not (equal (FileSnap-digest prev) (FileSnap-digest cur))))))
+
+;; Report -1 ("unknown") because sys-stat exposes whole-second mtime only (never fabricate 0 us lag).
+(def- snap-lag-us () -> i64 -1)
+
+;; ---------------------------------------------------------------------------
+;; 4. AMDV v2 Framing, Cryptography, Key Files & Push Hub
+;; ---------------------------------------------------------------------------
+
+;; Build 17-byte AMDV header (magic:u32 kind:u8 seq:u64 len:u32).
+(def- amdv-header ((kind i64) (seq U64) (plen i64)) -> str
+  (bytes-concat (list (wr-u32 (AMDV-MAGIC)) (bytes-byte kind) (wr-u64 seq) (wr-u32 plen))))
+
+;; Compute AMDV v2 AUTH MAC: HMAC(key, "AMDV2 auth" || nonce_h || nonce_c || sid || u64le(resume)).
+(def- amdv-auth-mac ((key str) (nh str) (nc str) (sid str) (resume U64)) -> str
+  (hmac-sha256 key (bytes-concat (list "AMDV2 auth" nh nc sid (wr-u64 resume)))))
+
+;; Derive per-connection AMDV v2 frame key: HMAC(key, "AMDV2 conn" || nonce_h || nonce_c).
+(def- amdv-conn-key ((key str) (nh str) (nc str)) -> str
+  (hmac-sha256 key (bytes-concat (list "AMDV2 conn" nh nc))))
+
+;; Compute per-frame AMDV v2 tag: HMAC(kc, u64le(ctr) || hdr17 || digest32).
+(def- amdv-frame-tag ((kc str) (ctr U64) (hdr str) (digest str)) -> str
+  (hmac-sha256 kc (bytes-concat (list (wr-u64 ctr) hdr digest))))
+
+;; Validate 17-byte AUTH header (magic == AMDV, kind == AUTH, len == 72).
+(def- auth-header-ok-p ((hdr str)) -> bool
+  (and (fx= (len hdr) (AMDV-HDR-BYTES))
+       (fx= (rd-u32 hdr 0) (AMDV-MAGIC))
+       (fx= (byte hdr 4) (AMDV-KIND-AUTH))
+       (fx= (rd-u32 hdr 13) (AMDV-AUTH-BYTES))))
+
+;; Verify lstat metadata indicates a 32-byte regular file with zero group/other bits (mode & 077 == 0).
+(def- key-stat-ok-p ((st (? (list i64)))) -> bool
+  (and (not (null st))
+       (fx= (fxand (nth 2 st) 61440) 32768)
+       (fx= (fxand (nth 2 st) 63) 0)
+       (fx= (nth 0 st) (AMDV-KEY-BYTES))))
+
+;; Write a fresh 32-byte key to a 0600 exclusive temp file and rename over path.
+(def- write-key-file ((path str) (key str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((tmp (cat path "." (hex-encode (sys-random-bytes 6)) ".tmp"))
+         ;; 333 = O_WRONLY(1) | O_CREAT(4) | O_EXCL(8) | O_NOFOLLOW(64) | S_ISREG(256), mode 0600 (384).
+         (fd (fd-open tmp 333 384)))
+    (if (fx< fd 0)
+      nil
+      (let* ((w (fd-pwrite fd key 0))
+             (c (fd-close fd))
+             (ok (and (fx= w (AMDV-KEY-BYTES)) (fx= c 0))))
+        (if (and ok (sys-rename tmp path))
+          t
+          (progn (xa-try (lambda () -> bool (sys-unlink tmp))) nil))))))
+
+;; Skip horizontal whitespace (space or tab) starting at pos.
+(def- skip-ws-at ((s str) (pos i64) (end i64)) -> i64
+  (if (and (fx< pos end) (or (fx= (byte s pos) 32) (fx= (byte s pos) 9)))
+    (skip-ws-at s (fx+ pos 1) end)
+    pos))
+
+;; Advance past ASCII decimal digits starting at pos.
+(def- scan-digits-end ((s str) (pos i64) (end i64)) -> i64
+  (if (and (fx< pos end) (fx>= (byte s pos) 48) (fx<= (byte s pos) 57))
+    (scan-digits-end s (fx+ pos 1) end)
+    pos))
+
+;; Parse effective UID (2nd decimal field on "Uid:\t<real>\t<eff>...") from /proc/self/status.
+(def- parse-proc-euid ((buf str)) -> (? i64)
+  (let* ((idx (string-find buf "\nUid:" 0))
+         (pos
+           (cond
+             ((fx>= idx 0) (fx+ idx 5))
+             ((starts-with-p buf "Uid:") 4)
+             (t -1))))
+    (if (fx< pos 0)
+      nil
+      (let* ((nl (bytes-find-byte buf pos 10))
+             (end (if (fx< nl 0) (len buf) nl))
+             (p1 (skip-ws-at buf pos end))
+             (e1 (scan-digits-end buf p1 end))
+             (p2 (skip-ws-at buf e1 end))
+             (e2 (scan-digits-end buf p2 end)))
+        (if (or (fx= p1 e1) (fx= p2 e2))
+          nil
+          (parse-bounded-uint-loop buf p2 e2 0 4294967295))))))
+
+;; Read current process effective UID from /proc/self/status.
+(def- current-euid () -> (? i64) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (eq (at tr 0) 'ok)) nil (parse-proc-euid (at tr 1)))))
+
+;; Verify key file at path is owned by current process effective UID via direct execve of stat (lstat, no shell).
+(def- key-owner-uid-ok-p ((path str)) -> bool (!fs-ro !exec !try)
+  (let ((euid (current-euid)))
+    (if (null euid)
+      nil
+      (let* ((r (sh/exec-cmd (list "/usr/bin/stat" "-c" "%u" "--" path) ""))
+             (rc (at r 0))
+             (out (at r 1)))
+        (if (not (fx= rc 0))
+          nil
+          (let* ((n (len out))
+                 (end (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (fx- n 1) n))
+                 (fuid (parse-bounded-uint-loop out 0 end 0 4294967295)))
+            (and (not (null fuid)) (fx= fuid euid))))))))
+
+;; Load a 32-byte provisioned key file safely: pre-lstat + O_RDONLY|O_NOFOLLOW|O_NONBLOCK|S_ISREG (448)
+;; so writerless FIFOs NEVER deadlock, plus owner-UID == euid, post-lstat, and fd-size == 32 before pread.
+(def- load-key-file ((path str)) -> (? str) (!fs !fs-ro !exec !try)
+  (if (not (key-stat-ok-p (try-lstat path)))
+    nil
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        nil
+        (let* ((ok-meta (and (key-owner-uid-ok-p path)
+                             (key-stat-ok-p (try-lstat path))
+                             (fx= (fd-size fd) (AMDV-KEY-BYTES))))
+               (data (if ok-meta
+                       (let ((rr (xa-try (lambda () -> str (fd-pread fd (AMDV-KEY-BYTES) 0)))))
+                         (if (eq (at rr 0) 'ok) (at rr 1) nil))
+                       nil)))
+          (fd-close fd)
+          (if (and (not (null data)) (fx= (len data) (AMDV-KEY-BYTES))) data nil))))))
+
+;; Authenticated push-hub broadcast client record.
+(struct PushClient (fd i64) (ctr U64) (kc str))
+
+;; Unauthenticated pending handshake record.
+(struct PushPending (id i64) (fd i64))
+
+;; Stored broadcast frame or catch-up snapshot record.
+(struct PushRec (kind i64) (seq U64) (data str) (digest str))
+
+;; O(1)-amortized two-list catch-up ring queue holding up to 64 frames / 8 MiB.
+(struct RingQ (front (list PushRec)) (back (list PushRec)) (count i64) (bytes i64) (floor U64))
+
+;; Construct an empty RingQ at floor seq.
+(def- ring-empty ((floor U64)) -> RingQ
+  (make-RingQ nil nil 0 0 floor))
+
+;; Pop oldest PushRec from non-empty RingQ in amortized O(1).
+(def- ring-pop ((q RingQ)) -> RingQ
+  (let ((fr (RingQ-front q))
+        (bk (RingQ-back q)))
+    (cond
+      ((not (null fr))
+       (let ((old (car fr)))
+         (make-RingQ (cdr fr) bk (fx- (RingQ-count q) 1)
+                     (fx- (RingQ-bytes q) (len (PushRec-data old))) (PushRec-seq old))))
+      ((not (null bk))
+       (let* ((rfr (reverse bk))
+              (old (car rfr)))
+         (make-RingQ (cdr rfr) nil (fx- (RingQ-count q) 1)
+                     (fx- (RingQ-bytes q) (len (PushRec-data old))) (PushRec-seq old))))
+      (t q))))
+
+;; Evict oldest ring frames until count < 64 and bytes + add-len <= 8 MiB.
+(def- ring-trim ((q RingQ) (add-len i64)) -> RingQ
+  (if (and (fx> (RingQ-count q) 0)
+           (or (fx>= (RingQ-count q) (PUSH-RING-FRAMES))
+               (fx> (fx+ (RingQ-bytes q) add-len) (PUSH-RING-BYTES))))
+    (ring-trim (ring-pop q) add-len)
+    q))
+
+;; Push a new PushRec onto RingQ in amortized O(1) after trimming.
+(def- ring-push ((q RingQ) (rec PushRec)) -> RingQ
+  (let* ((plen (len (PushRec-data rec)))
+         (q1 (ring-trim q plen)))
+    (make-RingQ (RingQ-front q1) (cons rec (RingQ-back q1))
+                (fx+ (RingQ-count q1) 1) (fx+ (RingQ-bytes q1) plen) (RingQ-floor q1))))
+
+;; Snapshot RingQ elements in chronological order for a catch-up actor.
+(def- ring-to-list ((q RingQ)) -> (list PushRec)
+  (append (RingQ-front q) (reverse (RingQ-back q))))
+
+;; Control message for shutting down accept actors cleanly.
+(data AcceptCtrl (AcceptStop))
+
+;; Control message pacing hub-stdin-actor with the latest head-seq.
+(data StdinAck (HubCmdAck (head-seq U64)))
+
+;; Result of a concurrent single-client broadcast write or liveness probe.
+(data WorkerRes (WRes (idx i64) (ok bool)))
+
+;; Immutable catch-up snapshot passed to hub-catchup-actor off the coordinator loop.
+(struct CatchupSnap
+  (sid str)
+  (empty-digest str)
+  (head-seq U64)
+  (ring-floor U64)
+  (snap (? PushRec))
+  (ring (list PushRec)))
+
+;; Mutable-by-recursion push-hub coordinator state.
+(struct PushHub
+  (lfd i64)
+  (accept-pid (pid AcceptCtrl))
+  (key str)
+  (sid str)
+  (empty-digest str)
+  (clients (list PushClient))
+  (pending (list PushPending))
+  (catching-up i64)
+  (ring RingQ)
+  (head-seq U64)
+  (snap (? PushRec))
+  (next-id i64))
+
+;; Messages delivered to the push-hub coordinator actor.
+(data HubMsg
+  (HubAccepted (cfd i64))
+  (HubAuthDone (id i64) (ok bool) (cfd i64) (nh str) (nc str) (prev-sid str) (resume U64))
+  (HubCatchupDone (ok bool) (c PushClient) (at-seq U64) (round i64))
+  (HubWatch (lag-us i64))
+  (HubCmdFrame (snap-only bool) (kind i64) (seq U64) (payload str) (img str) (ack-pid (pid StdinAck)))
+  (HubCmdQuit)
+  (HubCmdErr))
+
+;; Parse decimal fields of `P kind seq len [image_len]` or `S seq len` strictly.
+(def- parse-space-u64-fields ((line str) (pos i64) (n i64) (acc (list U64))) -> (? (list U64))
+  (if (fx>= pos n)
+    nil
+    (let* ((sp (bytes-find-byte line pos 32))
+           (end (if (fx< sp 0) n sp))
+           (val (parse-u64-range line pos end)))
+      (cond
+        ((null val) nil)
+        ((fx< sp 0) (reverse (cons val acc)))
+        ((fx>= (len acc) 3) nil)
+        (t (parse-space-u64-fields line (fx+ sp 1) n (cons val acc)))))))
+
+;; Return true iff kind carries code (FULL_AMBC, DELTA_AMDP, or REPLAY_AMBC).
+(def- code-kind-p ((kind i64)) -> bool
+  (or (fx= kind (AMDV-KIND-FULL))
+      (fx= kind (AMDV-KIND-DELTA))
+      (fx= kind (AMDV-KIND-REPLAY))))
+
+;; Parse a P/S push-hub command line into (vec snap-only kind seq plen ilen) or nil on malformed input.
+(def- parse-push-cmd ((line str)) -> (? (tuple bool i64 U64 i64 i64))
+  (let ((n (len line)))
+    (if (or (fx< n 3) (not (fx= (byte line 1) 32)))
+      nil
+      (let* ((c0 (byte line 0))
+             (snap-only (fx= c0 83))
+             (is-p (fx= c0 80)))
+        (if (not (or snap-only is-p))
+          nil
+          (let ((fs (parse-space-u64-fields line 2 n nil)))
+            (if (null fs)
+              nil
+              (let ((nf (len fs)))
+                (cond
+                  ((and snap-only (fx= nf 2))
+                   (let ((seq (nth 0 fs))
+                         (plen-u (nth 1 fs)))
+                     (if (or (not (fx= (U64-hi plen-u) 0)) (fx> (U64-lo plen-u) (AMDV-MAX-PAYLOAD)))
+                       nil
+                       (vec t (AMDV-KIND-FULL) seq (U64-lo plen-u) 0))))
+                  ((and is-p (or (fx= nf 3) (fx= nf 4)))
+                   (let ((kind-u (nth 0 fs))
+                         (seq (nth 1 fs))
+                         (plen-u (nth 2 fs))
+                         (ilen-u (if (fx= nf 4) (nth 3 fs) (u64-zero))))
+                     (if (or (not (fx= (U64-hi kind-u) 0))
+                             (fx< (U64-lo kind-u) (AMDV-KIND-FULL))
+                             (fx> (U64-lo kind-u) (AMDV-KIND-PING))
+                             (not (fx= (U64-hi plen-u) 0))
+                             (fx> (U64-lo plen-u) (AMDV-MAX-PAYLOAD))
+                             (not (fx= (U64-hi ilen-u) 0))
+                             (fx> (U64-lo ilen-u) (AMDV-MAX-PAYLOAD)))
+                       nil
+                       (vec nil (U64-lo kind-u) seq (U64-lo plen-u) (U64-lo ilen-u)))))
+                  (t nil))))))))))
+
+;; Actor accepting loopback TCP connections with EMFILE/ENFILE 10 ms backoff recovery and clean AcceptStop.
+(def- hub-accept-actor ((lfd i64) (hub-pid (pid HubMsg))) -> i64 (!io !actors)
+  (recv-match
+    ((AcceptStop) 0)
+    ((:after 0)
+     (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
+       (if (not (null cfd))
+         (progn
+           (send hub-pid (HubAccepted cfd))
+           (hub-accept-actor lfd hub-pid))
+         (recv-match
+           ((AcceptStop) 0)
+           ((:after 10) (hub-accept-actor lfd hub-pid))))))))
+
+;; Stat-first watch actor: 2 ms stat-only when idle (~2% CPU), 1 ms tie-break during active 1s edit window,
+;; plus 150 ms periodic content-hash recheck so preserved-mtime same-size atomic saves are always detected.
+(def- hub-watch-actor ((path str) (prev FileSnap) (last-hash-ns i64) (hub-pid (pid HubMsg))) -> i64
+    (!io !fs !fs-ro !actors !try)
+  (let* ((now-s (sys-wall-seconds))
+         (hot (and (FileSnap-present prev) (fx>= (FileSnap-mtime prev) (fx- now-s 1))))
+         (wait-ms (if hot 1 2)))
+    (recv-match
+      ((:after wait-ms)
+       (let* ((now-ns (net/acr-monotonic-ns))
+              (do-hash (fx>= (fx- now-ns last-hash-ns) 150000000))
+              (cur (take-file-snap-fast path prev (sys-wall-seconds) t do-hash))
+              (nh-ns (if do-hash now-ns last-hash-ns)))
+         (if (snap-changed-p prev cur)
+           (progn
+             (send hub-pid (HubWatch (snap-lag-us)))
+             (hub-watch-actor path cur now-ns hub-pid))
+           (hub-watch-actor path (if (FileSnap-present cur) prev cur) nh-ns hub-pid)))))))
+
+;; Actor sending HELLO (500 ms) and reading/verifying 89-byte AUTH (within PUSH_AUTH_MS) off hub-loop.
+(def- hub-pending-auth-actor ((id i64) (cfd i64) (key str) (sid str) (head-seq U64) (hub-pid (pid HubMsg))) -> i64
+    (!io !fs-ro !actors)
+  (let* ((nh (sys-random-bytes (AMDV-NONCE-BYTES)))
+         (hello (bytes-concat (list (amdv-header (AMDV-KIND-HELLO) head-seq (AMDV-HELLO-BYTES))
+                                    (wr-u32 (AMDV-VERSION))
+                                    sid
+                                    nh))))
+    (if (not (tcp-write-all cfd hello 500))
+      (progn
+        (net/acr-tcp-close cfd)
+        (send hub-pid (HubAuthDone id nil cfd nh "" "" (u64-zero)))
+        0)
+      (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (PUSH-AUTH-MS) 1000000)))
+             (hdr (tcp-read-exact-until cfd (AMDV-HDR-BYTES) dl-ns)))
+        (if (or (null hdr) (not (auth-header-ok-p hdr)))
+          (progn
+            (net/acr-tcp-close cfd)
+            (send hub-pid (HubAuthDone id nil cfd nh "" "" (u64-zero)))
+            0)
+          (let ((body (tcp-read-exact-until cfd (AMDV-AUTH-BYTES) dl-ns)))
+            (if (null body)
+              (progn
+                (net/acr-tcp-close cfd)
+                (send hub-pid (HubAuthDone id nil cfd nh "" "" (u64-zero)))
+                0)
+              (let* ((nc (sub body 0 32))
+                     (prev-sid (sub body 32 40))
+                     (got-mac (sub body 40 72))
+                     (resume (rd-u64 hdr 5))
+                     (want-mac (amdv-auth-mac key nh nc prev-sid resume))
+                     (ok (ds/reload-ct-eq got-mac want-mac)))
+                (if (not ok) (net/acr-tcp-close cfd) nil)
+                (send hub-pid (HubAuthDone id ok cfd nh nc prev-sid resume))
+                0))))))))
+
+;; Validate push-hub sequence ordering against known head-seq BEFORE reading up to 4 MiB of body.
+(def- cmd-seq-valid-p ((snap-only bool) (kind i64) (seq U64) (head-seq U64)) -> bool
+  (if snap-only
+    (not (u64-lt seq head-seq))
+    (or (fx= kind (AMDV-KIND-PING)) (u64-gt seq head-seq))))
+
+;; Wait for HubCmdAck from hub-loop so stdin commands are paced 1-at-a-time with up-to-date head-seq.
+(def- wait-stdin-ack () -> U64 !actors
+  (recv-match
+    ((HubCmdAck hseq) hseq)))
+
+;; Actor reading push-hub commands from stdin, pre-validating header/seq before body read, and pacing via ack.
+(def- hub-stdin-actor ((sb StdinBuf) (head-seq U64) (hub-pid (pid HubMsg))) -> i64 (!io !actors !try)
+  (let* ((r0 (stdin-read-byte sb))
+         (b0 (car r0))
+         (sb1 (cdr r0))
+         (me (self)))
+    (cond
+      ((fx< b0 0) (progn (send hub-pid (HubCmdQuit)) 0))
+      ((or (fx= b0 10) (fx= b0 13)) (hub-stdin-actor sb1 head-seq hub-pid))
+      ((fx= b0 81)
+       (let ((_r (stdin-read-line-with sb1 b0 16)))
+         (send hub-pid (HubCmdQuit))
+         0))
+      ((fx= b0 65)
+       (let* ((rh (stdin-read-exact sb1 (fx- (AMDV-HDR-BYTES) 1)))
+              (hrest (car rh))
+              (sb2 (cdr rh)))
+         (if (null hrest)
+           (progn (send hub-pid (HubCmdErr)) 0)
+           (let* ((hdr (cat "A" hrest))
+                  (magic (rd-u32 hdr 0))
+                  (kind (byte hdr 4))
+                  (seq (rd-u64 hdr 5))
+                  (plen (rd-u32 hdr 13)))
+             (if (or (not (fx= magic (AMDV-MAGIC)))
+                     (fx< kind (AMDV-KIND-FULL))
+                     (fx> kind (AMDV-KIND-PING))
+                     (fx> plen (AMDV-MAX-PAYLOAD))
+                     (not (cmd-seq-valid-p nil kind seq head-seq)))
+               (progn (send hub-pid (HubCmdErr)) 0)
+               (let* ((rp (stdin-read-exact sb2 plen))
+                      (pl (car rp))
+                      (sb3 (cdr rp)))
+                 (if (null pl)
+                   (progn (send hub-pid (HubCmdErr)) 0)
+                   (progn
+                     (send hub-pid (HubCmdFrame nil kind seq pl "" me))
+                     (hub-stdin-actor sb3 (wait-stdin-ack) hub-pid)))))))))
+      ((or (fx= b0 80) (fx= b0 83))
+       (let* ((rl (stdin-read-line-with sb1 b0 128))
+              (line (car rl))
+              (sb2 (cdr rl)))
+         (if (null line)
+           (progn (send hub-pid (HubCmdErr)) 0)
+           (let ((parsed (parse-push-cmd line)))
+             (if (null parsed)
+               (progn (send hub-pid (HubCmdErr)) 0)
+               (let* ((snap-only (at parsed 0))
+                      (kind (at parsed 1))
+                      (seq (at parsed 2))
+                      (plen (at parsed 3))
+                      (ilen (at parsed 4)))
+                 (if (or (and (fx> ilen 0) (not (code-kind-p kind)))
+                         (not (cmd-seq-valid-p snap-only kind seq head-seq)))
+                   (progn (send hub-pid (HubCmdErr)) 0)
+                   (let* ((rp (stdin-read-exact sb2 plen))
+                          (pl (car rp))
+                          (sb3 (cdr rp)))
+                     (if (null pl)
+                       (progn (send hub-pid (HubCmdErr)) 0)
+                       (let* ((ri (stdin-read-exact sb3 ilen))
+                              (img (car ri))
+                              (sb4 (cdr ri)))
+                         (if (null img)
+                           (progn (send hub-pid (HubCmdErr)) 0)
+                           (progn
+                             (send hub-pid (HubCmdFrame snap-only kind seq pl img me))
+                             (hub-stdin-actor sb4 (wait-stdin-ack) hub-pid)))))))))))))
+      (t (progn (send hub-pid (HubCmdErr)) 0)))))
+
+;; Write hdr, payload, and tag32 directly to fd without concatenating large frames before dl-ns.
+(def- write-tagged-frame ((fd i64) (hdr str) (payload str) (tag str) (dl-ns i64)) -> bool !io
+  (and (tcp-write-until fd hdr dl-ns)
+       (tcp-write-until fd payload dl-ns)
+       (tcp-write-until fd tag dl-ns)))
+
+;; Send one stored PushRec to client c before absolute deadline dl-ns, returning updated PushClient or nil.
+(def- send-rec-client ((c PushClient) (r PushRec) (dl-ns i64)) -> (? PushClient) !io
+  (let* ((pl (PushRec-data r))
+         (hdr (amdv-header (PushRec-kind r) (PushRec-seq r) (len pl)))
+         (tag (amdv-frame-tag (PushClient-kc c) (PushClient-ctr c) hdr (PushRec-digest r))))
+    (if (write-tagged-frame (PushClient-fd c) hdr pl tag dl-ns)
+      (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c))
+      nil)))
+
+;; Replay ring entries strictly newer than from-seq onto client c before dl-ns.
+(def- catchup-ring-loop ((c PushClient) (ring (list PushRec)) (from-seq U64) (dl-ns i64)) -> (? PushClient) !io
+  (if (null ring)
+    c
+    (let ((r (car ring)))
+      (if (u64-gt (PushRec-seq r) from-seq)
+        (let ((c2 (send-rec-client c r dl-ns)))
+          (if (null c2) nil (catchup-ring-loop c2 (cdr ring) from-seq dl-ns)))
+        (catchup-ring-loop c (cdr ring) from-seq dl-ns)))))
+
+;; Execute contiguous catch-up replay for one authenticated client off hub-loop; enforces gap safety
+;; (requires snapshot when resume < ring-floor, closing client if no snapshot exists).
+(def- hub-catchup-actor ((snap CatchupSnap) (c PushClient) (prev-sid str) (resume U64) (round i64)
+                          (hub-pid (pid HubMsg))) -> i64 (!io !actors)
+  (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (PUSH-CATCHUP-MS) 1000000)))
+         (head-seq (CatchupSnap-head-seq snap))
+         (rfloor (CatchupSnap-ring-floor snap))
+         (same (and (equal prev-sid (CatchupSnap-sid snap)) (u64-le resume head-seq)))
+         (from0 (if same resume (u64-zero)))
+         (sp (CatchupSnap-snap snap))
+         (gap (and (u64-lt from0 rfloor) (u64-gt head-seq (u64-zero))))
+         (need-snap (or gap (and (not same) (not (null sp))))))
+    (if (and gap (null sp))
+      (progn
+        (net/acr-tcp-close (PushClient-fd c))
+        (send hub-pid (HubCatchupDone nil c head-seq round))
+        0)
+      (let* ((step1 (if (and need-snap (not (null sp))
+                             (or (not same) (u64-gt (PushRec-seq sp) resume)))
+                      (cons (send-rec-client c sp dl-ns) (PushRec-seq sp))
+                      (cons c from0)))
+             (c1 (car step1))
+             (from1 (cdr step1))
+             (contig-ok (not (u64-lt from1 rfloor)))
+             (c2 (if (or (null c1) (not contig-ok)) nil (catchup-ring-loop c1 (CatchupSnap-ring snap) from1 dl-ns)))
+             (c3 (cond
+                   ((null c2) nil)
+                   ((fx= round 0)
+                    (send-rec-client c2
+                                     (make-PushRec (AMDV-KIND-PING) head-seq "" (CatchupSnap-empty-digest snap))
+                                     dl-ns))
+                   (t c2))))
+        (if (null c3)
+          (progn
+            (net/acr-tcp-close (PushClient-fd c))
+            (send hub-pid (HubCatchupDone nil c head-seq round))
+            0)
+          (progn
+            (send hub-pid (HubCatchupDone t c3 head-seq round))
+            0))))))
+
+;; Drain up to 64 unexpected inbound chunks on an idle client socket; return t if still alive, nil to evict.
+(def- drain-idle-client ((fd i64) (chunks i64)) -> bool !io
+  (let ((got (net/acr-tcp-read-opt fd 256 0)))
+    (cond
+      ((null got) t)
+      ((fx= (len got) 0) nil)
+      ((fx>= (fx+ chunks 1) 64) nil)
+      (t (drain-idle-client fd (fx+ chunks 1))))))
+
+;; Worker probing one idle client for FIN (CLOSE_WAIT) or instant kernel ECONNRESET (TCP RST).
+;; A healthy idle socket parks for ~2 ms and returns nil; an RST'd socket fails in < 1 ms.
+(def- rst-probe-worker ((idx i64) (fd i64) (reply-pid (pid WorkerRes))) -> i64 (!io !actors)
+  (if (not (drain-idle-client fd 0))
+    (progn (send reply-pid (WRes idx nil)) 0)
+    (let* ((t0 (net/acr-monotonic-ns))
+           (got (net/acr-tcp-read-opt fd 1 2))
+           (dt (fx- (net/acr-monotonic-ns) t0))
+           (alive (cond
+                    ((not (null got)) (and (fx> (len got) 0) (drain-idle-client fd 1)))
+                    (t (fx>= dt 1000000)))))
+      (send reply-pid (WRes idx alive))
+      0)))
+
+;; Spawn one rst-probe-worker per client in cs, returning count spawned.
+(def- spawn-rst-probes ((cs (list PushClient)) (idx i64) (me (pid WorkerRes))) -> i64 (!io !actors)
+  (if (null cs)
+    idx
+    (progn
+      (spawn rst-probe-worker (list idx (PushClient-fd (car cs)) me))
+      (spawn-rst-probes (cdr cs) (fx+ idx 1) me))))
+
+;; Collect rem WorkerRes replies into a (map i64 bool).
+(def- collect-worker-res ((rem i64) (acc (map i64 bool))) -> (map i64 bool) !actors
+  (if (fx<= rem 0)
+    acc
+    (recv-match
+      ((WRes idx ok) (collect-worker-res (fx- rem 1) (put acc idx ok))))))
+
+;; Keep clients whose verdict in res-map is true, closing evicted sockets.
+(def- filter-probed-clients ((cs (list PushClient)) (idx i64) (rm (map i64 bool))
+                             (acc (list PushClient))) -> (list PushClient) !io
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs))
+          (ok (get rm idx)))
+      (if (and (not (null ok)) ok)
+        (filter-probed-clients (cdr cs) (fx+ idx 1) rm (cons c acc))
+        (progn
+          (net/acr-tcp-close (PushClient-fd c))
+          (filter-probed-clients (cdr cs) (fx+ idx 1) rm acc))))))
+
+;; Fast non-blocking FIN/flood prune (0 ms, no blocking).
+(def- prune-clients-fast ((cs (list PushClient)) (acc (list PushClient))) -> (list PushClient) !io
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs)))
+      (if (drain-idle-client (PushClient-fd c) 0)
+        (prune-clients-fast (cdr cs) (cons c acc))
+        (progn
+          (net/acr-tcp-close (PushClient-fd c))
+          (prune-clients-fast (cdr cs) acc))))))
+
+;; Concurrent FIN + TCP RST (ECONNRESET) liveness prune (<= 2 ms total across all clients).
+(def- prune-clients-rst ((cs (list PushClient))) -> (list PushClient) (!io !actors)
+  (let ((cs1 (prune-clients-fast cs nil)))
+    (if (null cs1)
+      nil
+      (let* ((me (self))
+             (n (spawn-rst-probes cs1 0 me))
+             (rm (collect-worker-res n (map))))
+        (filter-probed-clients cs1 0 rm nil)))))
+
+;; Worker writing one tagged frame (hdr, payload, tag) to client fd before shared dl-ns.
+(def- broadcast-worker ((idx i64) (fd i64) (hdr str) (payload str) (tag str) (dl-ns i64)
+                        (reply-pid (pid WorkerRes))) -> i64 (!io !actors)
+  (let ((ok (write-tagged-frame fd hdr payload tag dl-ns)))
+    (send reply-pid (WRes idx ok))
+    0))
+
+;; Spawn concurrent broadcast workers for all clients sharing one 100 ms deadline dl-ns (zero concat).
+(def- spawn-broadcasts ((cs (list PushClient)) (idx i64) (hdr str) (payload str) (digest str)
+                        (dl-ns i64) (me (pid WorkerRes))) -> i64 (!io !actors)
+  (if (null cs)
+    idx
+    (let* ((c (car cs))
+           (tag (amdv-frame-tag (PushClient-kc c) (PushClient-ctr c) hdr digest)))
+      (spawn broadcast-worker (list idx (PushClient-fd c) hdr payload tag dl-ns me))
+      (spawn-broadcasts (cdr cs) (fx+ idx 1) hdr payload digest dl-ns me))))
+
+;; Apply concurrent broadcast verdicts: increment ctr on survivors, close evicted sockets, count sent.
+(def- apply-broadcast-res ((cs (list PushClient)) (idx i64) (rm (map i64 bool))
+                           (acc (list PushClient)) (sent i64)) -> (pair (list PushClient) i64) !io
+  (if (null cs)
+    (cons (reverse acc) sent)
+    (let ((c (car cs))
+          (ok (get rm idx)))
+      (if (and (not (null ok)) ok)
+        (apply-broadcast-res (cdr cs) (fx+ idx 1) rm
+                             (cons (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c)) acc)
+                             (fx+ sent 1))
+        (progn
+          (net/acr-tcp-close (PushClient-fd c))
+          (apply-broadcast-res (cdr cs) (fx+ idx 1) rm acc sent))))))
+
+;; Broadcast one frame concurrently across all clients under ONE shared deadline-ms (zero 64 MiB concat).
+(def- broadcast-clients-concurrent ((cs (list PushClient)) (hdr str) (payload str) (digest str)
+                                    (timeout-ms i64)) -> (pair (list PushClient) i64) (!io !actors)
+  (if (null cs)
+    (cons nil 0)
+    (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
+           (me (self))
+           (n (spawn-broadcasts cs 0 hdr payload digest dl-ns me))
+           (rm (collect-worker-res n (map))))
+      (apply-broadcast-res cs 0 rm nil 0))))
+
+;; Remove pending entry with id from list, returning (cons found-p remaining-list).
+(def- remove-pending-loop ((ps (list PushPending)) (id i64) (acc (list PushPending))) -> (pair bool (list PushPending))
+  (cond
+    ((null ps) (cons nil (reverse acc)))
+    ((fx= (PushPending-id (car ps)) id) (cons t (append (reverse acc) (cdr ps))))
+    (t (remove-pending-loop (cdr ps) id (cons (car ps) acc)))))
+
+;; Record a broadcast frame in O(1)-amortized ring and update snap and head-seq.
+(def- hub-record-frame ((h PushHub) (kind i64) (seq U64) (payload str) (digest str) (img str)) -> PushHub
+  (if (fx= kind (AMDV-KIND-PING))
+    h
+    (let* ((rec (make-PushRec kind seq payload digest))
+           (nring (ring-push (PushHub-ring h) rec))
+           (snap-kind (if (fx= kind (AMDV-KIND-REPLAY)) (AMDV-KIND-REPLAY) (AMDV-KIND-FULL)))
+           (nsnap (cond
+                    ((fx> (len img) 0) (make-PushRec snap-kind seq img (sha256 img)))
+                    ((or (fx= kind (AMDV-KIND-FULL)) (fx= kind (AMDV-KIND-REPLAY))) rec)
+                    ((fx= kind (AMDV-KIND-DELTA)) nil)
+                    (t (PushHub-snap h)))))
+      (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                    (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h)
+                    (PushHub-catching-up h) nring seq nsnap (PushHub-next-id h)))))
+
+;; Handle a newly accepted TCP connection with hard total admission cap, zero blocking on hub-loop,
+;; and exclusive fd ownership (evicted pending actors close their own fd on finish -- never double-closed).
+(def- hub-on-accepted ((h PushHub) (cfd i64) (self-pid (pid HubMsg))) -> PushHub (!io !fs-ro !actors)
+  (let* ((ps0 (PushHub-pending h))
+         (ps1 (if (fx>= (len ps0) (PUSH-MAX-PENDING)) (cdr ps0) ps0))
+         (tot (fx+ (fx+ (len (PushHub-clients h)) (len ps1)) (PushHub-catching-up h))))
+    (if (fx>= tot (PUSH-MAX-TOTAL))
+      (progn
+        (net/acr-tcp-close cfd)
+        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                      (PushHub-empty-digest h) (PushHub-clients h) ps1 (PushHub-catching-up h)
+                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
+      (let* ((id (PushHub-next-id h))
+             (_sp (spawn hub-pending-auth-actor
+                         (list id cfd (PushHub-key h) (PushHub-sid h) (PushHub-head-seq h) self-pid)))
+             (ps2 (append ps1 (list (make-PushPending id cfd)))))
+        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                      (PushHub-empty-digest h) (PushHub-clients h) ps2 (PushHub-catching-up h)
+                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (fx+ id 1))))))
+
+;; Handle completion of one pending AUTH actor: prune FIN/RST dead clients if full, spawn catch-up off hub-loop.
+(def- hub-on-auth-done ((h PushHub) (id i64) (ok bool) (cfd i64) (nh str) (nc str)
+                        (prev-sid str) (resume U64) (self-pid (pid HubMsg))) -> PushHub (!io !actors)
+  (let* ((rem (remove-pending-loop (PushHub-pending h) id nil))
+         (found (car rem))
+         (ps1 (cdr rem)))
+    (if (or (not found) (not ok))
+      (progn
+        (if ok (net/acr-tcp-close cfd) nil)
+        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                      (PushHub-empty-digest h) (PushHub-clients h) ps1 (PushHub-catching-up h)
+                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
+      (let* ((cs0 (PushHub-clients h))
+             (cu (PushHub-catching-up h))
+             (cs1 (if (fx>= (fx+ (len cs0) cu) (PUSH-MAX-CLIENTS)) (prune-clients-rst cs0) cs0))
+             (cs2 (if (fx>= (fx+ (len cs1) cu) (PUSH-MAX-CLIENTS))
+                    (let ((phdr (amdv-header (AMDV-KIND-PING) (PushHub-head-seq h) 0)))
+                      (car (broadcast-clients-concurrent cs1 phdr "" (PushHub-empty-digest h) 1)))
+                    cs1)))
+        (if (fx>= (fx+ (len cs2) cu) (PUSH-MAX-CLIENTS))
+          (progn
+            (net/acr-tcp-close cfd)
+            (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                          (PushHub-empty-digest h) cs2 ps1 cu (PushHub-ring h) (PushHub-head-seq h)
+                          (PushHub-snap h) (PushHub-next-id h)))
+          (let* ((kc (amdv-conn-key (PushHub-key h) nh nc))
+                 (c0 (make-PushClient cfd (u64-zero) kc))
+                 (csnap (make-CatchupSnap (PushHub-sid h) (PushHub-empty-digest h) (PushHub-head-seq h)
+                                          (RingQ-floor (PushHub-ring h)) (PushHub-snap h)
+                                          (ring-to-list (PushHub-ring h)))))
+            (spawn hub-catchup-actor (list csnap c0 prev-sid resume 0 self-pid))
+            (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                          (PushHub-empty-digest h) cs2 ps1 (fx+ cu 1) (PushHub-ring h)
+                          (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))))))))
+
+;; Promote a caught-up client into the live broadcast list ONLY when contiguous with head-seq;
+;; any frames arrived mid-replay are replayed off hub-loop in a follow-up catch-up actor (max 8 rounds).
+(def- hub-on-catchup-done ((h PushHub) (ok bool) (c PushClient) (at-seq U64) (round i64)
+                           (self-pid (pid HubMsg))) -> PushHub (!io !actors)
+  (let ((cu1 (let ((x (fx- (PushHub-catching-up h) 1))) (if (fx< x 0) 0 x))))
+    (cond
+      ((not ok)
+       (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                     (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h) cu1
+                     (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
+      ((u64-eq at-seq (PushHub-head-seq h))
+       (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                     (PushHub-empty-digest h) (append (PushHub-clients h) (list c))
+                     (PushHub-pending h) cu1 (PushHub-ring h) (PushHub-head-seq h)
+                     (PushHub-snap h) (PushHub-next-id h)))
+      ((fx>= round 8)
+       (net/acr-tcp-close (PushClient-fd c))
+       (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                     (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h) cu1
+                     (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
+      (t
+       (let ((csnap (make-CatchupSnap (PushHub-sid h) (PushHub-empty-digest h) (PushHub-head-seq h)
+                                      (RingQ-floor (PushHub-ring h)) (PushHub-snap h)
+                                      (ring-to-list (PushHub-ring h)))))
+         (spawn hub-catchup-actor (list csnap c (PushHub-sid h) at-seq (fx+ round 1) self-pid))
+         h)))))
+
+;; Close all authenticated client sockets.
+(def- hub-close-clients ((cs (list PushClient))) -> i64 !io
+  (if (null cs)
+    0
+    (progn (net/acr-tcp-close (PushClient-fd (car cs))) (hub-close-clients (cdr cs)))))
+
+;; Close live client sockets and listener owned by PushHub and signal hub-accept-actor to exit
+;; (in-flight pending auth fds remain owned by their actors / reclaimed on process exit; never double-closed).
+(def- hub-close-all ((h PushHub)) -> i64 (!io !actors)
+  (send (PushHub-accept-pid h) (AcceptStop))
+  (hub-close-clients (PushHub-clients h))
+  (net/acr-tcp-close (PushHub-lfd h))
+  0)
+
+;; Handle one parsed HubCmdFrame (snap-only S or concurrent broadcast P/A), returning (cons ok-p updated-hub).
+(def- hub-on-cmd-frame ((h PushHub) (snap-only bool) (kind i64) (seq U64) (payload str) (img str))
+    -> (pair bool PushHub) (!io !actors)
+  (cond
+    ((not (cmd-seq-valid-p snap-only kind seq (PushHub-head-seq h))) (cons nil h))
+    (snap-only
+     (let* ((dig (sha256 payload))
+            (nsnap (make-PushRec (AMDV-KIND-FULL) seq payload dig))
+            (h2 (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                              (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h)
+                              (PushHub-catching-up h) (ring-empty seq) seq nsnap (PushHub-next-id h))))
+       (print "OK 0 0")
+       (cons t h2)))
+    (t
+     (let* ((digest (if (fx= (len payload) 0) (PushHub-empty-digest h) (sha256 payload)))
+            (cs1 (prune-clients-fast (PushHub-clients h) nil))
+            (hdr (amdv-header kind seq (len payload)))
+            (t0 (net/acr-monotonic-ns))
+            (br (broadcast-clients-concurrent cs1 hdr payload digest 100))
+            (push-us (fx/ (fx- (net/acr-monotonic-ns) t0) 1000))
+            (h1 (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                              (PushHub-empty-digest h) (car br) (PushHub-pending h)
+                              (PushHub-catching-up h) (PushHub-ring h) (PushHub-head-seq h)
+                              (PushHub-snap h) (PushHub-next-id h)))
+            (h2 (hub-record-frame h1 kind seq payload digest img)))
+       (print (cat "OK " (str (cdr br)) " " (str push-us)))
+       (cons t h2)))))
+
+;; Main push-hub coordinator actor event loop with periodic 500 ms idle FIN/RST client eviction.
+(def- hub-loop ((h PushHub) (self-pid (pid HubMsg))) -> i64 (!io !fs-ro !actors)
+  (recv-match
+    ((HubAccepted cfd)
+     (hub-loop (hub-on-accepted h cfd self-pid) self-pid))
+    ((HubAuthDone id ok cfd nh nc prev-sid resume)
+     (hub-loop (hub-on-auth-done h id ok cfd nh nc prev-sid resume self-pid) self-pid))
+    ((HubCatchupDone ok c at-seq round)
+     (hub-loop (hub-on-catchup-done h ok c at-seq round self-pid) self-pid))
+    ((HubWatch lag-us)
+     (print (cat "W " (str lag-us)))
+     (hub-loop h self-pid))
+    ((HubCmdFrame snap-only kind seq payload img ack-pid)
+     (let ((r (hub-on-cmd-frame h snap-only kind seq payload img)))
+       (if (car r)
+         (let ((h2 (cdr r)))
+           (send ack-pid (HubCmdAck (PushHub-head-seq h2)))
+           (hub-loop h2 self-pid))
+         (progn (hub-close-all h) 1))))
+    ((HubCmdQuit)
+     (hub-close-all h)
+     0)
+    ((HubCmdErr)
+     (hub-close-all h)
+     1)
+    ((:after 500)
+     (let ((cs1 (prune-clients-rst (PushHub-clients h))))
+       (hub-loop (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                               (PushHub-empty-digest h) cs1 (PushHub-pending h) (PushHub-catching-up h)
+                               (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))
+                 self-pid)))))
+
+;; Parse push-hub CLI options (--watch, --key, --key-out), each at most once.
+(def- parse-push-hub-opts ((args (list str)) (watch (? str)) (key-in (? str)) (key-out (? str)))
+    -> (? (tuple (? str) (? str) (? str)))
+  (cond
+    ((null args) (vec watch key-in key-out))
+    ((null (cdr args)) nil)
+    (t
+     (let ((flag (car args))
+           (val (cadr args))
+           (rest (cddr args)))
+       (cond
+         ((and (equal flag "--watch") (null watch)) (parse-push-hub-opts rest val key-in key-out))
+         ((and (equal flag "--key") (null key-in)) (parse-push-hub-opts rest watch val key-out))
+         ((and (equal flag "--key-out") (null key-out)) (parse-push-hub-opts rest watch key-in val))
+         (t nil))))))
+
+;; Entry point for `push-hub PORT [--watch PATH] (--key PATH | --key-out PATH)`.
+(def- push-hub-main ((port i64) (opts-args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((parsed (parse-push-hub-opts opts-args nil nil nil)))
+    (if (null parsed)
+      2
+      (let ((watch-path (at parsed 0))
+            (key-in (at parsed 1))
+            (key-out (at parsed 2)))
+        (if (equal (null key-in) (null key-out))
+          (progn
+            (print-err "mobile dev: push-hub needs exactly one of --key PATH or --key-out PATH")
+            2)
+          (let ((lp (net/acr-tcp-listen-opt port)))
+            (if (null lp)
+              (progn (print-err "mobile dev: push-hub bind loopback failed") 1)
+              (let* ((lfd (car lp))
+                     (bport (cdr lp))
+                     (key (if (not (null key-in))
+                            (load-key-file key-in)
+                            (let ((k (sys-random-bytes (AMDV-KEY-BYTES))))
+                              (if (and (not (null key-out)) (write-key-file key-out k)) k nil)))))
+                (if (null key)
+                  (progn
+                    (net/acr-tcp-close lfd)
+                    (print-err "mobile dev: push-hub key load/write failed")
+                    1)
+                  (let* ((sid (sys-random-bytes (AMDV-SID-BYTES)))
+                         (self-pid (self))
+                         (apid (spawn hub-accept-actor (list lfd self-pid)))
+                         (h (make-PushHub lfd apid key sid (sha256 "") nil nil 0
+                                          (ring-empty (u64-zero)) (u64-zero) nil 1)))
+                    (if (not (null watch-path))
+                      (spawn hub-watch-actor (list watch-path (take-file-snap watch-path) (net/acr-monotonic-ns) self-pid))
+                      self-pid)
+                    (spawn hub-stdin-actor (list (stdin-buf-new) (u64-zero) self-pid))
+                    (print (cat "LISTEN " (str bport)))
+                    (hub-loop h self-pid)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Authenticated Hot-Reload Bridge (`bridge PORT SOURCE`)
+;; ---------------------------------------------------------------------------
+
+;; Messages delivered from the bridge stdin reader actor to the bridge coordinator.
+(data BridgeStdinMsg
+  (BStdinCmd (b i64))
+  (BStdinFrame (req str))
+  (BStdinEof))
+
+;; Actor reading bridge commands ('r','w','p','o','x','s'+frame) from stdin without blocking watch.
+(def- bridge-stdin-actor ((sb StdinBuf) (br-pid (pid BridgeStdinMsg))) -> i64 (!io !actors !try)
+  (let* ((r0 (stdin-read-byte sb))
+         (b0 (car r0))
+         (sb1 (cdr r0)))
+    (cond
+      ((fx< b0 0) (progn (send br-pid (BStdinEof)) 0))
+      ((fx= b0 115)
+       (let* ((rh (stdin-read-exact sb1 (ds/RELOAD-REQ-HDR)))
+              (hdr (car rh))
+              (sb2 (cdr rh)))
+         (if (null hdr)
+           (progn (send br-pid (BStdinEof)) 0)
+           (match (ds/reload-check-prebody-len hdr)
+             ((res/Err _) (progn (send br-pid (BStdinEof)) 0))
+             ((res/Ok n)
+              (let* ((rb (stdin-read-exact sb2 n))
+                     (body (car rb))
+                     (sb3 (cdr rb)))
+                (if (null body)
+                  (progn (send br-pid (BStdinEof)) 0)
+                  (progn
+                    (send br-pid (BStdinFrame (cat hdr body)))
+                    (bridge-stdin-actor sb3 br-pid)))))))))
+      (t
+       (send br-pid (BStdinCmd b0))
+       (bridge-stdin-actor sb1 br-pid)))))
+
+;; Watch source path with stat-first polling plus 150 ms periodic content-hash recheck (catches
+;; preserved-mtime same-size atomic saves) while preserving challenge bytes read into peer-buf.
+(def- bridge-watch-loop ((path str) (prev FileSnap) (managed-peer i64) (peer-buf str)
+                         (retry bool) (end-ns i64) (last-hash-ns i64))
+    -> (tuple sym FileSnap str) (!io !fs !fs-ro !actors !try)
+  (let* ((now-s (sys-wall-seconds))
+         (now-ns (net/acr-monotonic-ns))
+         (do-hash (fx>= (fx- now-ns last-hash-ns) 150000000))
+         (cur (take-file-snap-fast path prev now-s t do-hash))
+         (nh-ns (if do-hash now-ns last-hash-ns)))
+    (cond
+      ((snap-changed-p prev cur)
+       (progn
+         (print (str (snap-lag-us)))
+         (vec 'ok cur peer-buf)))
+      ((and retry (fx>= now-ns end-ns))
+       (progn (print "retry") (vec 'ok prev peer-buf)))
+      (t
+       (let* ((need (fx- (ds/RELOAD-NONCE-BYTES) (len peer-buf)))
+              (probe (if (and (fx>= managed-peer 0) (fx> need 0))
+                       (net/acr-tcp-read-opt managed-peer need 0)
+                       nil))
+              (dead (and (not (null probe)) (fx= (len probe) 0)))
+              (pbuf1 (if (and (not (null probe)) (fx> (len probe) 0))
+                       (cat peer-buf probe)
+                       peer-buf))
+              (wait-ms (if (and (FileSnap-present prev) (fx>= (FileSnap-mtime prev) (fx- now-s 1))) 1 2)))
+         (if dead
+           (progn (print "disconnected") (vec 'stop prev pbuf1))
+           (recv-match
+             ((BStdinEof) (vec 'stop prev pbuf1))
+             ((:after wait-ms)
+              (bridge-watch-loop path (if (FileSnap-present cur) prev cur)
+                                 managed-peer pbuf1 retry end-ns nh-ns)))))))))
+
+;; Complete reading a 16-byte host challenge nonce by consuming peer-buf first, then reading any remainder.
+(def- bridge-read-challenge ((peer i64) (peer-buf str)) -> (? str) !io
+  (let ((blen (len peer-buf))
+        (want (ds/RELOAD-NONCE-BYTES)))
+    (cond
+      ((fx>= blen want) (sub peer-buf 0 want))
+      ((fx< peer 0) nil)
+      (t
+       (let ((rest (tcp-read-exact peer (fx- want blen) 500)))
+         (if (null rest) nil (cat peer-buf rest)))))))
+
+;; Main bridge command loop owning listener, peer socket, buffered peer challenge bytes, and watched FileSnap.
+(def- bridge-loop ((lfd i64) (source str) (snap FileSnap) (peer i64)
+                   (managed bool) (peer-buf str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (recv-match
+    ((BStdinEof)
+     (if (fx>= peer 0) (net/acr-tcp-close peer) nil)
+     (net/acr-tcp-close lfd)
+     0)
+    ((BStdinCmd cmd)
+     (cond
+       ((fx= cmd 114)
+        (if (fx>= peer 0) (net/acr-tcp-close peer) nil)
+        (let ((p2 (net/acr-tcp-accept-opt lfd 2000)))
+          (if (null p2)
+            (progn
+              (print "unavailable")
+              (net/acr-tcp-close lfd)
+              0)
+            (let ((nh (tcp-read-exact p2 (ds/RELOAD-NONCE-BYTES) 500)))
+              (if (not (null nh))
+                (progn
+                  (print "ready")
+                  (bridge-loop lfd source snap p2 t nh))
+                (progn
+                  (net/acr-tcp-close p2)
+                  (print "unavailable")
+                  (net/acr-tcp-close lfd)
+                  0))))))
+       ((or (fx= cmd 119) (fx= cmd 112))
+        (let* ((retry (fx= cmd 112))
+               (now-ns (net/acr-monotonic-ns))
+               (end-ns (if retry (fx+ now-ns 250000000) 0))
+               (wr (bridge-watch-loop source snap (if managed peer -1) peer-buf retry end-ns now-ns)))
+          (if (eq (at wr 0) 'ok)
+            (bridge-loop lfd source (at wr 1) peer managed (at wr 2))
+            (progn
+              (if (fx>= peer 0) (net/acr-tcp-close peer) nil)
+              (net/acr-tcp-close lfd)
+              0))))
+       ((fx= cmd 111)
+        (let* ((p1 (if (and (fx< peer 0) (not managed))
+                     (let ((ap (net/acr-tcp-accept-opt lfd 0))) (if (null ap) -1 ap))
+                     peer))
+               (nh (bridge-read-challenge p1 peer-buf)))
+          (if (not (null nh))
+            (let ((nc (sys-random-bytes (ds/RELOAD-NONCE-BYTES))))
+              (print (hex-encode (cat nh nc)))
+              (bridge-loop lfd source snap p1 managed ""))
+            (progn
+              (if (fx>= p1 0) (net/acr-tcp-close p1) nil)
+              (print "unavailable")
+              (bridge-loop lfd source snap -1 managed "")))))
+       ((fx= cmd 120)
+        (if (fx>= peer 0) (net/acr-tcp-close peer) nil)
+        (bridge-loop lfd source snap -1 managed ""))
+       (t
+        (if (fx>= peer 0) (net/acr-tcp-close peer) nil)
+        (net/acr-tcp-close lfd)
+        0)))
+    ((BStdinFrame req)
+     (if (fx< peer 0)
+       (progn
+         (print "not-sent")
+         (bridge-loop lfd source snap -1 managed ""))
+       (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 500000000))
+              (wr (tcp-write-bridge-frame peer req dl-ns))
+              (sent-ok (car wr))
+              (reply (if sent-ok (tcp-read-exact peer (REPLY-BYTES) 500) nil)))
+         (if (not (null reply))
+           (progn
+             (print (hex-encode reply))
+             (bridge-loop lfd source snap peer managed ""))
+           (progn
+             (net/acr-tcp-close peer)
+             ;; Once any write call is attempted on a live peer, tcp-write may have transmitted
+             ;; a prefix before failing; always classify as "unavailable" (never "not-sent").
+             (print "unavailable")
+             (bridge-loop lfd source snap -1 managed ""))))))))
+
+;; Entry point for `bridge PORT SOURCE`.
+(def- bridge-main ((port i64) (source str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      (progn (print-err "mobile dev: bind loopback failed") 1)
+      (let* ((lfd (car lp))
+             (bport (cdr lp))
+             (secret (sys-random-bytes (ds/RELOAD-KEY-BYTES)))
+             (snap (take-file-snap source)))
+        (spawn bridge-stdin-actor (list (stdin-buf-new) (self)))
+        (print (str bport))
+        (print (hex-encode secret))
+        (bridge-loop lfd source snap -1 nil "")))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Headless Authenticated Reload Host (`host PORT AMBC KEY`)
+;; ---------------------------------------------------------------------------
+
+;; Compute client-to-host reload MAC with full unsigned 64-bit seq (exact match with am_reload.c).
+(def- host-client-mac-u64 ((key str) (nh str) (nc str) (seq U64) (ambc str)) -> str
+  (hmac-sha256 key (bytes-concat (list "AM-RELOAD-C2H-V1" nh nc (wr-u64 seq) (wr-u32 (len ambc)) (sha256 ambc)))))
+
+;; Compute host-to-client reload MAC with full unsigned 64-bit seq (exact match with am_reload.c).
+(def- host-reply-mac-u64 ((key str) (nh str) (nc str) (seq U64) (status i64)) -> str
+  (hmac-sha256 key (bytes-concat (list "AM-RELOAD-H2C-V1" nh nc (wr-u64 seq) (wr-i32 status)))))
+
+;; Serve mutual-HMAC hot-reload rounds against a real Pure-Alien AlienTouch DevHost until EOF or auth error.
+(def- host-serve-loop ((fd i64) (dh0 th/DevHost) (key str) (last-seq U64)) -> i64 (!io !fs-ro)
+  (let ((nh (sys-random-bytes (ds/RELOAD-NONCE-BYTES))))
+    (if (not (tcp-write-all fd nh 500))
+      0
+      (let ((first (net/acr-tcp-read-opt fd (ds/RELOAD-REQ-HDR) -1)))
+        (if (or (null first) (fx= (len first) 0))
+          0
+          (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 500000000))
+                 (rem-h (fx- (ds/RELOAD-REQ-HDR) (len first)))
+                 (rest-h (if (fx> rem-h 0) (tcp-read-exact-until fd rem-h dl-ns) "")))
+            (if (null rest-h)
+              0
+              (let ((hdr (cat first rest-h)))
+                (match (ds/reload-check-prebody-len hdr)
+                  ((res/Err _) 0)
+                  ((res/Ok plen)
+                   (let ((body (tcp-read-exact fd plen 500)))
+                     (if (null body)
+                       0
+                       (let* ((nc (sub hdr 0 16))
+                              (seq (rd-u64 hdr 16))
+                              (got-mac (sub hdr 28 60))
+                              (want-mac (host-client-mac-u64 key nh nc seq body)))
+                         (if (or (not (ds/reload-ct-eq got-mac want-mac))
+                                 (not (u64-gt seq last-seq)))
+                           0
+                           (let* ((rr (th/dev-host-hot-reload dh0 body))
+                                  (status (car rr))
+                                  (dh1 (cdr rr))
+                                  (hmac (host-reply-mac-u64 key nh nc seq status))
+                                  (reply (cat (wr-i32 status) hmac)))
+                             (if (tcp-write-all fd reply 500)
+                               (host-serve-loop fd dh1 key seq)
+                               0))))))))))))))))
+
+;; Entry point for `host PORT AMBC KEY` backed by real AMBC verification, VM, and DesktopHost mount.
+(def- host-main ((port i64) (ambc-path str) (key-path str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((key (try-read-reg-file-bounded key-path (ds/RELOAD-KEY-BYTES)))
+        (ambc (try-read-reg-file ambc-path)))
+    (if (or (null key)
+            (not (fx= (len key) (ds/RELOAD-KEY-BYTES)))
+            (null ambc))
+      (progn (print-err "mobile dev: headless host failed to mount or connect") 1)
+      (match (th/dev-host-mount ambc)
+        ((res/Err _)
+         (progn (print-err "mobile dev: headless host failed to mount or connect") 1))
+        ((res/Ok dh0)
+         (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+           (if (null fd)
+             (progn (print-err "mobile dev: headless host failed to mount or connect") 1)
+             (progn
+               (host-serve-loop fd dh0 key (u64-zero))
+               (net/acr-tcp-close fd)
+               0))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Loopback DevTools HTTP Server (`devtools-http PORT HTML_FILE JSON_FILE`)
+;; ---------------------------------------------------------------------------
+
+;; Messages delivered to the DevTools HTTP server loop.
+(data HttpMsg
+  (HttpClient (cfd i64))
+  (HttpQuit))
+
+;; ASCII case-insensitive equality of s[pos..pos+n) against lowercase literal pat of length n.
+(def- ascii-ieq-at ((s str) (pos i64) (pat str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((c (byte s (fx+ pos i)))
+           (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+      (if (fx= lc (byte pat i))
+        (ascii-ieq-at s pos pat (fx+ i 1) n)
+        nil))))
+
+;; Return true iff byte c is a valid RFC 7230 token character (tchar).
+(def- http-tchar-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38)
+      (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 46)
+      (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
+
+;; Return true iff s[pos..end) is a non-empty RFC 7230 header field-name (all tchars, no spaces).
+(def- http-field-name-p ((s str) (pos i64) (end i64)) -> bool
+  (if (fx>= pos end)
+    nil
+    (http-field-name-scan s pos end)))
+
+;; Scan s[pos..end) verifying every byte is an RFC 7230 tchar.
+(def- http-field-name-scan ((s str) (pos i64) (end i64)) -> bool
+  (if (fx>= pos end)
+    t
+    (and (http-tchar-p (byte s pos)) (http-field-name-scan s (fx+ pos 1) end))))
+
+;; Scan HTTP request head s[0..end) rejecting NUL, bare CR, bare LF, and illegal C0/DEL control bytes.
+(def- http-head-bytes-ok-loop ((s str) (pos i64) (end i64)) -> bool
+  (if (fx>= pos end)
+    t
+    (let ((c (byte s pos)))
+      (cond
+        ((fx= c 13)
+         (and (fx< (fx+ pos 1) end)
+              (fx= (byte s (fx+ pos 1)) 10)
+              (http-head-bytes-ok-loop s (fx+ pos 2) end)))
+        ((fx= c 10) nil)
+        ((or (fx= c 0) (fx= c 127) (and (fx< c 32) (not (fx= c 9)))) nil)
+        (t (http-head-bytes-ok-loop s (fx+ pos 1) end))))))
+
+;; Parse strict TCP port in 1..65535 from s[pos..end) (rejecting 0, >65535, and leading-zero '00').
+(def- valid-port-range-p ((s str) (pos i64) (end i64)) -> bool
+  (let ((n (fx- end pos)))
+    (if (or (fx< n 1) (fx> n 5) (fx= (byte s pos) 48))
+      nil
+      (let ((p (parse-bounded-uint-loop s pos end 0 65535)))
+        (and (not (null p)) (fx>= p 1))))))
+
+;; Return true iff s[pos..end) is a loopback Host authority (127.0.0.1, localhost, or [::1], optional :1..65535).
+;; Returns 0 for valid loopback, 400 for malformed port syntax, 403 for non-loopback host.
+(def- classify-loopback-host ((s str) (pos i64) (end i64)) -> i64
+  (let* ((n (fx- end pos))
+         (hlen (cond
+                 ((and (fx>= n 9) (string-eq-at s pos "127.0.0.1")) 9)
+                 ((and (fx>= n 9) (ascii-ieq-at s pos "localhost" 0 9)) 9)
+                 ((and (fx>= n 5) (string-eq-at s pos "[::1]")) 5)
+                 (t 0))))
+    (cond
+      ((fx= hlen 0) 403)
+      ((fx= hlen n) 0)
+      ((not (fx= (byte s (fx+ pos hlen)) 58)) 403)
+      ((valid-port-range-p s (fx+ pos (fx+ hlen 1)) end) 0)
+      (t 400))))
+
+;; Advance index past ASCII space/tab bytes.
+(def- skip-ows-left ((s str) (pos i64) (end i64)) -> i64
+  (if (and (fx< pos end) (or (fx= (byte s pos) 32) (fx= (byte s pos) 9)))
+    (skip-ows-left s (fx+ pos 1) end)
+    pos))
+
+;; Retreat index past trailing ASCII space/tab bytes.
+(def- skip-ows-right ((s str) (start i64) (end i64)) -> i64
+  (if (and (fx> end start) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9)))
+    (skip-ows-right s start (fx- end 1))
+    end))
+
+;; Return true iff s[pos..end) has no ASCII space or tab bytes.
+(def- http-no-ws-loop ((s str) (pos i64) (end i64)) -> bool
+  (if (fx>= pos end)
+    t
+    (let ((c (byte s pos)))
+      (and (not (fx= c 32)) (not (fx= c 9)) (http-no-ws-loop s (fx+ pos 1) end)))))
+
+;; Strictly parse RFC 7230 request-line "<method> <origin-target> HTTP/1.[01]" in req[0..first-eol).
+(def- parse-http-request-line ((req str) (first-eol i64)) -> (? (tuple str str))
+  (let ((sp1 (bytes-find-byte req 0 32)))
+    (if (or (fx<= sp1 0) (fx>= sp1 first-eol) (not (http-field-name-p req 0 sp1)))
+      nil
+      (let ((sp2 (bytes-find-byte req (fx+ sp1 1) 32)))
+        (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 first-eol))
+          nil
+          (let* ((t-start (fx+ sp1 1))
+                 (v-start (fx+ sp2 1))
+                 (v-len (fx- first-eol v-start)))
+            (if (or (not (fx= (byte req t-start) 47))
+                    (not (http-no-ws-loop req t-start sp2))
+                    (not (fx= v-len 8))
+                    (not (or (string-eq-at req v-start "HTTP/1.1")
+                             (string-eq-at req v-start "HTTP/1.0"))))
+              nil
+              (vec (sub req 0 sp1) (sub req t-start sp2)))))))))
+
+;; Validate DevTools HTTP headers returning 0 (ok), 400 (missing Host/syntax/duplicate/bad port), or 403 (policy reject).
+(def- validate-http-headers-loop ((req str) (pos i64) (end i64) (is-post bool)
+                                  (saw-host bool) (saw-orig bool) (saw-sfs bool)) -> i64
+  (if (fx>= pos end)
+    (if saw-host 0 400)
+    (let ((eol (string-find req "\r\n" pos)))
+      (cond
+        ((or (fx< eol 0) (fx> eol end)) 400)
+        ((fx= eol pos) (if saw-host 0 400))
+        (t
+         (let ((colon (bytes-find-byte req pos 58)))
+           (if (or (fx< colon 0) (fx>= colon eol) (not (http-field-name-p req pos colon)))
+             400
+             (let* ((klen (fx- colon pos))
+                    (vs (skip-ows-left req (fx+ colon 1) eol))
+                    (ve (skip-ows-right req vs eol))
+                    (vlen (fx- ve vs)))
+               (cond
+                 ((and (fx= klen 4) (ascii-ieq-at req pos "host" 0 4))
+                  (if saw-host
+                    400
+                    (let ((hc (classify-loopback-host req vs ve)))
+                      (if (not (fx= hc 0))
+                        hc
+                        (validate-http-headers-loop req (fx+ eol 2) end is-post t saw-orig saw-sfs)))))
+                 ((and (fx= klen 6) (ascii-ieq-at req pos "origin" 0 6))
+                  (cond
+                    (saw-orig 400)
+                    ((not is-post)
+                     (validate-http-headers-loop req (fx+ eol 2) end is-post saw-host t saw-sfs))
+                    ((or (fx<= vlen 7) (not (ascii-ieq-at req vs "http://" 0 7))) 403)
+                    (t
+                     (let ((hc (classify-loopback-host req (fx+ vs 7) ve)))
+                       (if (not (fx= hc 0))
+                         hc
+                         (validate-http-headers-loop req (fx+ eol 2) end is-post saw-host t saw-sfs))))))
+                 ((and (fx= klen 14) (ascii-ieq-at req pos "sec-fetch-site" 0 14))
+                  (cond
+                    (saw-sfs 400)
+                    ((not is-post)
+                     (validate-http-headers-loop req (fx+ eol 2) end is-post saw-host saw-orig t))
+                    ((or (and (fx= vlen 11) (ascii-ieq-at req vs "same-origin" 0 11))
+                         (and (fx= vlen 4) (ascii-ieq-at req vs "none" 0 4)))
+                     (validate-http-headers-loop req (fx+ eol 2) end is-post saw-host saw-orig t))
+                    (t 403)))
+                 (t (validate-http-headers-loop req (fx+ eol 2) end is-post saw-host saw-orig saw-sfs)))))))))))
+
+;; Validate DevTools HTTP request head framing, request-line syntax, and headers; returns (vec code method target).
+(def- validate-devtools-request ((req str) (hdr-end i64)) -> (tuple i64 str str)
+  (if (not (http-head-bytes-ok-loop req 0 (fx+ hdr-end 4)))
+    (vec 400 "" "")
+    (let ((first-eol (string-find req "\r\n" 0)))
+      (if (fx< first-eol 0)
+        (vec 400 "" "")
+        (let ((rl (parse-http-request-line req first-eol)))
+          (if (null rl)
+            (vec 400 "" "")
+            (let* ((meth (at rl 0))
+                   (tgt (at rl 1))
+                   (vcode (validate-http-headers-loop req (fx+ first-eol 2) (fx+ hdr-end 2)
+                                                      (equal meth "POST") nil nil nil)))
+              (vec vcode meth tgt))))))))
+
+;; Send one complete HTTP/1.1 response with strict security headers.
+(def- http-send-resp ((fd i64) (status str) (ctype str) (body str)) -> bool !io
+  (let ((hdr (cat "HTTP/1.1 " status "\r\nContent-Type: " ctype
+                  "\r\nContent-Length: " (str (len body))
+                  "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff"
+                  "\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n")))
+    (and (tcp-write-all fd hdr 2000) (tcp-write-all fd body 2000))))
+
+;; Read HTTP request headers up to 4096 bytes until "\r\n\r\n" within deadline dl-ns.
+(def- read-http-req-loop ((fd i64) (acc (list str)) (probe str) (tot i64) (dl-ns i64)) -> (? (pair str i64)) !io
+  (let ((phit (if (fx> (len probe) 0) (string-find probe "\r\n\r\n" 0) -1)))
+    (cond
+      ((fx>= phit 0)
+       (cons (bytes-concat (reverse acc)) (fx+ (fx- tot (len probe)) phit)))
+      ((fx>= tot 4095) nil)
+      (t
+       (let ((left-ns (fx- dl-ns (net/acr-monotonic-ns))))
+         (if (fx<= left-ns 0)
+           nil
+           (let* ((ms (fx/ (fx+ left-ns 999999) 1000000))
+                  (chunk (net/acr-tcp-read-opt fd (fx- 4095 tot) ms)))
+             (if (or (null chunk) (fx= (len chunk) 0))
+               nil
+               (let* ((pn (len probe))
+                      (tail (if (fx> pn 3) (sub probe (fx- pn 3) pn) probe))
+                      (nprobe (cat tail chunk)))
+                 (read-http-req-loop fd (cons chunk acc) nprobe (fx+ tot (len chunk)) dl-ns))))))))))
+
+;; Scan strict decimal digits for scrub turn in 0..63 from target[pos..n), allowing end-of-target or '&'.
+(def- parse-scrub-digits ((target str) (pos i64) (n i64) (acc i64) (has-d bool)) -> (? i64)
+  (if (fx>= pos n)
+    (if has-d acc nil)
+    (let ((c (byte target pos)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+           (if (fx>= nv 64) nil (parse-scrub-digits target (fx+ pos 1) n nv t))))
+        ((and has-d (fx= c 38)) acc)
+        (t nil)))))
+
+;; Parse scrub turn integer (0..63) immediately following "/api/scrub?turn=".
+(def- parse-scrub-turn ((target str)) -> (? i64)
+  (parse-scrub-digits target 16 (len target) 0 nil))
+
+;; Handle one DevTools HTTP client connection and close cfd.
+(def- handle-devtools-client ((cfd i64) (html-path str) (json-path str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 2000000000))
+         (rr (read-http-req-loop cfd nil "" 0 dl-ns)))
+    (cond
+      ((null rr) (http-send-resp cfd "400 Bad Request" "text/plain" "bad request\n"))
+      (t
+       (let* ((req (car rr))
+              (hdr-end (cdr rr))
+              (vr (validate-devtools-request req hdr-end))
+              (vcode (at vr 0))
+              (meth (at vr 1))
+              (tgt (at vr 2)))
+         (cond
+           ((fx= vcode 400)
+            (http-send-resp cfd "400 Bad Request" "text/plain" "bad request\n"))
+           ((not (fx= vcode 0))
+            (http-send-resp cfd "403 Forbidden" "text/plain" "forbidden\n"))
+           ((and (equal meth "GET") (or (equal tgt "/") (equal tgt "/index.html")))
+            (let ((b (try-read-reg-file html-path)))
+              (if (null b)
+                (http-send-resp cfd "404 Not Found" "text/plain" "not found\n")
+                (http-send-resp cfd "200 OK" "text/html; charset=utf-8" b))))
+           ((and (equal meth "GET") (equal tgt "/api/snapshot"))
+            (let ((b (try-read-reg-file json-path)))
+              (if (null b)
+                (http-send-resp cfd "200 OK" "application/json" "{}\n")
+                (http-send-resp cfd "200 OK" "application/json" b))))
+           ((and (equal meth "POST") (starts-with-p tgt "/api/scrub?turn="))
+            (let ((turn (parse-scrub-turn tgt)))
+              (if (null turn)
+                (http-send-resp cfd "400 Bad Request" "application/json" "{\"error\":\"invalid turn\"}\n")
+                (progn
+                  (print (cat "SCRUB " (str turn)))
+                  (http-send-resp cfd "200 OK" "application/json" (cat "{\"scrubbed\":" (str turn) "}\n"))))))
+           (t (http-send-resp cfd "404 Not Found" "text/plain" "not found\n"))))))
+    (net/acr-tcp-close cfd)
+    0))
+
+;; Actor accepting DevTools HTTP connections with EMFILE/ENFILE 10 ms backoff recovery and AcceptStop.
+(def- http-accept-actor ((lfd i64) (hp (pid HttpMsg))) -> i64 (!io !actors)
+  (recv-match
+    ((AcceptStop) 0)
+    ((:after 0)
+     (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
+       (if (not (null cfd))
+         (progn (send hp (HttpClient cfd)) (http-accept-actor lfd hp))
+         (recv-match
+           ((AcceptStop) 0)
+           ((:after 10) (http-accept-actor lfd hp))))))))
+
+;; Actor reading stdin until 'Q' or EOF and signaling HttpQuit.
+(def- http-stdin-actor ((sb StdinBuf) (hp (pid HttpMsg))) -> i64 (!io !actors !try)
+  (let* ((r0 (stdin-read-byte sb))
+         (b0 (car r0)))
+    (if (or (fx< b0 0) (fx= b0 81))
+      (progn (send hp (HttpQuit)) 0)
+      (http-stdin-actor (cdr r0) hp))))
+
+;; DevTools HTTP server event loop.
+(def- devtools-http-loop ((lfd i64) (apid (pid AcceptCtrl)) (html-path str) (json-path str))
+    -> i64 (!io !fs !fs-ro !actors !try)
+  (recv-match
+    ((HttpQuit)
+     (send apid (AcceptStop))
+     (net/acr-tcp-close lfd)
+     0)
+    ((HttpClient cfd)
+     (handle-devtools-client cfd html-path json-path)
+     (devtools-http-loop lfd apid html-path json-path))))
+
+;; Entry point for `devtools-http PORT HTML_FILE JSON_FILE`.
+(def- devtools-http-main ((port i64) (html-path str) (json-path str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      (progn (print-err "mobile dev: devtools-http bind loopback failed") 1)
+      (let* ((lfd (car lp))
+             (bport (cdr lp))
+             (hp (self))
+             (apid (spawn http-accept-actor (list lfd hp))))
+        (spawn http-stdin-actor (list (stdin-buf-new) hp))
+        (print (cat "LISTEN " (str bport)))
+        (devtools-http-loop lfd apid html-path json-path)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. CLI Dispatcher & Release Guard
+;; ---------------------------------------------------------------------------
+
+;; Scan NUL-delimited /proc/self/environ buffer for a non-empty, non-"0" ALIEN_TOUCH_RELEASE value.
+(def- env-has-release-loop ((buf str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    nil
+    (let* ((z (bytes-find-byte buf pos 0))
+           (end (if (fx< z 0) n z))
+           (vpos (fx+ pos 20)))
+      (if (and (fx<= vpos end) (string-eq-at buf pos "ALIEN_TOUCH_RELEASE="))
+        (let ((val (sub buf vpos end)))
+          (and (fx> (len val) 0) (not (equal val "0"))))
+        (env-has-release-loop buf (fx+ end 1) n)))))
+
+;; Return true iff ALIEN_TOUCH_RELEASE is set to a non-empty, non-"0" value (dev-only adapter guard).
+(def- release-env-active-p () -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/environ")))))
+    (if (not (eq (at tr 0) 'ok))
+      nil
+      (let ((buf (at tr 1)))
+        (env-has-release-loop buf 0 (len buf))))))
+
+;; CLI entrypoint dispatching bridge, host, devtools-http, and push-hub subcommands.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (release-env-active-p)
+    (progn
+      (print-err "mobile dev: touch_dev_posix must not run under ALIEN_TOUCH_RELEASE")
+      2)
+    (let* ((argv (cdr (sys-argv)))
+           (argc (len argv)))
+      (if (fx< argc 2)
+        2
+        (let ((cmd (nth 0 argv))
+              (port (parse-bounded-uint (nth 1 argv) 65535)))
+          (cond
+            ((null port) 2)
+            ((and (fx= argc 3) (equal cmd "bridge"))
+             (bridge-main port (nth 2 argv)))
+            ((and (fx= argc 4) (fx> port 0) (equal cmd "host"))
+             (host-main port (nth 2 argv) (nth 3 argv)))
+            ((and (fx= argc 4) (equal cmd "devtools-http"))
+             (devtools-http-main port (nth 2 argv) (nth 3 argv)))
+            ((equal cmd "push-hub")
+             (push-hub-main port (cdr (cdr argv))))
+            (t 2)))))))
