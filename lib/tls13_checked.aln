@@ -1,0 +1,877 @@
+;;; Pure, zero-HAMT, checked RFC 8446 TLS 1.3 record-layer, handshake-framing, structured
+;;; context-aware extension, and canonical Result-returning wire codec (`--caps none --strict-types`).
+;;; Reuses `lib/codec_emit.aln` overflow-free bounded-slice validation (`check-lit-span`) and
+;;; operates on `u8-vec` / affine `!u8-vec` / `!i64-vec` with strictly self-tail-recursive
+;;; O(n) loops (O(1) call stack on Wasm32 `--wasm-no-tail-call`).
+;;; Ownership-preserving reusable scratch API (`tls13-validate-handshake-into`,
+;;; `tls13-validate-extensions-into`) uses a single caller-owned 2187-word `!i64-vec`
+;;; (slot 0 = return code, slots 1..1093 = 65,580-bit extension-type bitset, slots 1094..2186 =
+;;; 65,580-bit ClientHello key_share named-group bitset; 1093 x 60-bit words, 61-bit fixnum safe)
+;;; with O(exts) / O(groups) sparse dirty-word reset on exit so repeated calls and multi-entry
+;;; `Certificate` messages allocate 0 heap bytes and run in strict O(n) time.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module tls13_checked
+  (export tls13-hs-type-valid? tls13-record-type-valid? tls13-hostname-byte? tls13-hrr-random?
+          tls13-seen-make tls13-seen-rc tls13-seen-clear tls13-seen-has? tls13-seen-set
+          tls13-validate-record tls13-validate-record-stream tls13-valid-records?
+          tls13-validate-sni tls13-validate-sig-algs tls13-validate-alpn tls13-validate-alpn-single
+          tls13-validate-supported-versions tls13-validate-key-share
+          tls13-ext-allowed-in-ctx? tls13-validate-psk tls13-validate-ext-body
+          tls13-validate-extensions-into tls13-validate-extensions
+          tls13-validate-handshake-into tls13-validate-handshake tls13-valid-handshake?
+          tls13-encode-record-hdr-checked tls13-encode-hs-hdr-checked
+          tls13-encode-key-update-checked tls13-encode-supported-versions-sh-checked
+          tls13-encode-alpn-ext-checked)
+  (import result :as res)
+  (import codec_emit :as ce)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Big-Endian Wire Primitives (reusing codec_emit/check-lit-span)
+  ;; ==========================================================================
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe big-endian u16 load from `buf[pos..pos+2)`.
+  (def- get-u16be ((buf u8-vec) (pos i64)) -> i64
+    (if (ce/check-lit-span (u8-vec-len buf) pos 2)
+      (+ (* (get-u8 buf pos) 256) (get-u8 buf (+ pos 1)))
+      0))
+
+  ;; Safe big-endian u24 load from `buf[pos..pos+3)`.
+  (def- get-u24be ((buf u8-vec) (pos i64)) -> i64
+    (if (ce/check-lit-span (u8-vec-len buf) pos 3)
+      (+ (+ (* (get-u8 buf pos) 65536)
+            (* (get-u8 buf (+ pos 1)) 256))
+         (get-u8 buf (+ pos 2)))
+      0))
+
+  ;; Safe big-endian u32 load from `buf[pos..pos+4)`.
+  (def- get-u32be ((buf u8-vec) (pos i64)) -> i64
+    (if (ce/check-lit-span (u8-vec-len buf) pos 4)
+      (+ (+ (+ (* (get-u8 buf pos) 16777216)
+               (* (get-u8 buf (+ pos 1)) 65536))
+            (* (get-u8 buf (+ pos 2)) 256))
+         (get-u8 buf (+ pos 3)))
+      0))
+
+  ;; Safe big-endian u16 store into affine `!u8-vec` at `wp..wp+2`.
+  (def- put-u16be ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= v 0) (<= v 65535) (ce/check-lit-span (u8-vec-len out) wp 2))
+      (put-u8 (put-u8 out wp (/ v 256)) (+ wp 1) (mod v 256))
+      out))
+
+  ;; Safe big-endian u24 store into affine `!u8-vec` at `wp..wp+3`.
+  (def- put-u24be ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= v 0) (<= v 16777215) (ce/check-lit-span (u8-vec-len out) wp 3))
+      (let* (((o0 !u8-vec) (put-u8 out wp (/ v 65536)))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 256) 256))))
+        (put-u8 o1 (+ wp 2) (mod v 256)))
+      out))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (get-u8 src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; ==========================================================================
+  ;; 2. RFC 8446 Predicates & Reusable 2187-Word Scratch Bitset (2 x 65,580-Bit)
+  ;; ==========================================================================
+
+  ;; True when `ctype` is a valid RFC 8446 record content type (`20..23`).
+  (def tls13-record-type-valid? ((ctype i64)) -> bool
+    (or (= ctype 20) (= ctype 21) (= ctype 22) (= ctype 23)))
+
+  ;; True when `mtype` is one of the 8 core RFC 8446 TLS 1.3 handshake message types.
+  (def tls13-hs-type-valid? ((mtype i64)) -> bool
+    (or (= mtype 1) (= mtype 2) (= mtype 4) (= mtype 8)
+        (= mtype 11) (= mtype 15) (= mtype 20) (= mtype 24)))
+
+  ;; True when byte `b` is a valid printable non-space ASCII hostname byte (`0x21..0x7E`, no NUL/control/space).
+  (def tls13-hostname-byte? ((b i64)) -> bool
+    (and (>= b 33) (<= b 126)))
+
+  ;; True when `buf[rpos..rpos+32)` matches the RFC 8446 Section 4.1.3 SHA-256("HelloRetryRequest")
+  ;; special ServerHello random: CF 21 AD 74 E5 9A 61 11 BE 1D 8C 02 1E 65 B8 91
+  ;;                             C2 A2 11 16 7A BB 8C 5E 07 9E 09 E2 C8 A8 33 9C.
+  (def tls13-hrr-random? ((buf u8-vec) (rpos i64)) -> bool
+    (if (not (ce/check-lit-span (u8-vec-len buf) rpos 32))
+      nil
+      (and (= (get-u32be buf rpos) 3475090804)
+           (= (get-u32be buf (+ rpos 4)) 3852099857)
+           (= (get-u32be buf (+ rpos 8)) 3189607426)
+           (= (get-u32be buf (+ rpos 12)) 509982865)
+           (= (get-u32be buf (+ rpos 16)) 3265401110)
+           (= (get-u32be buf (+ rpos 20)) 2059111518)
+           (= (get-u32be buf (+ rpos 24)) 127797730)
+           (= (get-u32be buf (+ rpos 28)) 3366466460))))
+
+  ;; Pure 60-bit word helper: test bit `b` (`0..59`) in `word`.
+  (def- bit60-has? ((word i64) (b i64)) -> bool
+    (not (= (fxand word (fxshl 1 b)) 0)))
+
+  ;; Pure 60-bit word helper: set bit `b` (`0..59`) in `word`.
+  (def- bit60-set ((word i64) (b i64)) -> i64
+    (fxor word (fxshl 1 b)))
+
+  ;; Store return code `rc` into scratch slot `0` (preserving slots `1..2186`).
+  (def- st-set-rc ((st !i64-vec) (rc i64)) -> !i64-vec
+    (if (>= (i64-vec-len st) 1) (i64-vec-set st 0 rc) st))
+
+  ;; Read return code stored in scratch slot `0` without consuming `st` (`-1` if empty).
+  (def tls13-seen-rc ((st &i64-vec)) -> i64
+    (if (>= (i64-vec-len st) 1) (i64-vec-ref st 0) -1))
+
+  ;; Allocate a fresh zeroed 2187-word reusable scratch `!i64-vec`:
+  ;; slot 0 = return code, slots 1..1093 = 65,580-bit ext-type mask, slots 1094..2186 = 65,580-bit group mask.
+  (def tls13-seen-make () -> !i64-vec
+    (i64-vec-make 2187 0))
+
+  ;; Strictly self-tail-recursive loop clearing `st[i..i+rem)` to `0`.
+  (def- seen-clear-loop ((st !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) st)
+      ((and (>= i 0) (< i (i64-vec-len st)))
+       (seen-clear-loop (i64-vec-set st i 0) (+ i 1) (- rem 1)))
+      (t st)))
+
+  ;; Zero all 2187 words of a caller-owned `!i64-vec` scratch buffer.
+  (def tls13-seen-clear ((st !i64-vec)) -> !i64-vec
+    (if (>= (i64-vec-len st) 2187)
+      (seen-clear-loop st 0 2187)
+      st))
+
+  ;; O(1) bitset lookup for `key` (`0..65535`) in 1093-word slice starting at `base` (fails closed `t` on OOB).
+  (def- bitset-has? ((st &i64-vec) (base i64) (key i64)) -> bool
+    (let ((slen (i64-vec-len st)))
+      (cond
+        ((< key 0) t)
+        ((> key 65535) t)
+        ((< base 1) t)
+        ((< slen 2187) t)
+        (t
+         (let* ((w (+ base (/ key 60)))
+                (b (mod key 60)))
+           (cond
+             ((or (< w base) (>= w slen)) t)
+             ((or (< b 0) (>= b 60)) t)
+             (t (bit60-has? (i64-vec-ref st w) b))))))))
+
+  ;; O(1) bitset mark for `key` (`0..65535`) in 1093-word slice starting at `base` (60-bit fixnum safe).
+  (def- bitset-set ((st !i64-vec) (base i64) (key i64)) -> !i64-vec
+    (if (and (>= key 0) (<= key 65535) (>= base 1) (>= (i64-vec-len st) 2187))
+      (let* ((w (+ base (/ key 60)))
+             (b (mod key 60)))
+        (if (and (>= w base) (< w (i64-vec-len st)))
+          (let ((nv (bit60-set (i64-vec-ref st w) b)))
+            (if (and (>= nv 0) (<= nv 1152921504606846975))
+              (i64-vec-set st w nv)
+              st))
+          st))
+      st))
+
+  ;; O(1) sparse dirty-word reset clearing the single 60-bit word containing `key` at `base`.
+  (def- bitset-reset-word ((st !i64-vec) (base i64) (key i64)) -> !i64-vec
+    (if (and (>= key 0) (<= key 65535) (>= base 1) (>= (i64-vec-len st) 2187))
+      (let ((w (+ base (/ key 60))))
+        (if (and (>= w base) (< w (i64-vec-len st)))
+          (i64-vec-set st w 0)
+          st))
+      st))
+
+  ;; O(1) duplicate-extension lookup in slots `1..1093` (fails closed `t` on OOB `ext-type` or undersized `st`).
+  (def tls13-seen-has? ((st &i64-vec) (ext-type i64)) -> bool
+    (bitset-has? st 1 ext-type))
+
+  ;; O(1) duplicate-extension mark in slots `1..1093` for `ext-type` in `0..65535`.
+  (def tls13-seen-set ((st !i64-vec) (ext-type i64)) -> !i64-vec
+    (bitset-set st 1 ext-type))
+
+  ;; ==========================================================================
+  ;; 3. RFC 8446 Section 5.1 / 5.2 Record Layer & Stream Validator
+  ;; ==========================================================================
+
+  ;; Validate one RFC 8446 record starting at `buf[pos..end)`.
+  ;; Receiver compatibility (RFC 8446 Section 5.1 / Appendix D): plaintext handshake records (`22`)
+  ;; accept legacy_record_version `0x0301..0x0303` (`769..771`, supporting fragmented initial ClientHello
+  ;; records), while `CCS (20)`, `Alert (21)`, and `ApplicationData (23)` require canonical `0x0303` (`771`).
+  ;; Returns next offset (`> pos`, `<= end`) on success, or `< 0` on rejection:
+  ;; -1 trunc/oob, -2 bad content_type, -3 bad legacy_ver, -4 bad length, -5 bad CCS/Alert payload.
+  (def tls13-validate-record ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< pos 0) (< end 0) (> pos end) (> end n)) -1)
+        ((< (- end pos) 5) -1)
+        (t
+         (let* ((ctype (get-u8 buf pos))
+                (ver (get-u16be buf (+ pos 1)))
+                (rlen (get-u16be buf (+ pos 3)))
+                (pstart (+ pos 5)))
+           (cond
+             ((not (tls13-record-type-valid? ctype)) -2)
+             ((> rlen (- end pstart)) -1)
+             ((= ctype 20)
+              (cond
+                ((not (= ver 771)) -3)
+                ((not (= rlen 1)) -4)
+                ((not (= (get-u8 buf pstart) 1)) -5)
+                (t (+ pstart 1))))
+             ((= ctype 21)
+              (cond
+                ((not (= ver 771)) -3)
+                ((not (= rlen 2)) -4)
+                (t
+                 (let ((lvl (get-u8 buf pstart)))
+                   (if (or (= lvl 1) (= lvl 2)) (+ pstart 2) -5)))))
+             ((= ctype 22)
+              (cond
+                ((or (< rlen 1) (> rlen 16384)) -4)
+                ((and (>= ver 769) (<= ver 771)) (+ pstart rlen))
+                (t -3)))
+             (t
+              (cond
+                ((not (= ver 771)) -3)
+                ((or (< rlen 1) (> rlen 16640)) -4)
+                (t (+ pstart rlen))))))))))
+
+  ;; Strictly self-tail-recursive loop validating consecutive TLS 1.3 records across `buf[pos..end)`.
+  (def- record-stream-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) pos)
+      ((<= rem 0) -1)
+      (t
+       (let ((nxt (tls13-validate-record buf pos end)))
+         (if (or (<= nxt pos) (> nxt end))
+           (if (< nxt 0) nxt -1)
+           (record-stream-loop buf nxt end (- rem 1)))))))
+
+  ;; Validate a non-empty stream of RFC 8446 TLS 1.3 records consuming `buf[pos..end)` exactly.
+  ;; Returns `end` on success or `< 0` on rejection.
+  (def tls13-validate-record-stream ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (if (or (< pos 0) (< end 0) (>= pos end) (> end n))
+        -1
+        (record-stream-loop buf pos end (- end pos)))))
+
+  ;; Fail-closed top-level predicate checking `buf[off..off+n)` is a valid non-empty TLS 1.3 record stream.
+  (def tls13-valid-records? ((buf u8-vec) (off i64) (n i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (if (and (>= off 0) (> n 0) (<= off blen) (<= n (- blen off)))
+        (= (tls13-validate-record-stream buf off (+ off n)) (+ off n))
+        nil)))
+
+  ;; ==========================================================================
+  ;; 4. RFC 8446 Section 4.2 Context-Aware Structured Extension Validators
+  ;;    ctx: 1=ClientHello, 2=ServerHello, 3=HelloRetryRequest,
+  ;;         4=EncryptedExtensions, 5=NewSessionTicket, 6=CertificateEntry
+  ;; ==========================================================================
+
+  ;; Validate all bytes in `buf[p..end)` satisfy `tls13-hostname-byte?`.
+  (def- hostname-bytes-loop ((buf u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) t)
+      ((<= rem 0) nil)
+      ((or (< p 0) (> p end) (>= p (u8-vec-len buf))) nil)
+      ((not (tls13-hostname-byte? (get-u8 buf p))) nil)
+      (t (hostname-bytes-loop buf (+ p 1) end (- rem 1)))))
+
+  ;; Validate RFC 6066 Section 3 `server_name` (0x0000) ClientHello payload `buf[dstart..dend)`:
+  ;; MUST contain exactly ONE `host_name (0)` entry (`1..255` printable ASCII bytes, no trailing `.`).
+  (def tls13-validate-sni ((buf u8-vec) (dstart i64) (dend i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 6))
+        nil
+        (let* ((llen (get-u16be buf dstart))
+               (ntype (get-u8 buf (+ dstart 2)))
+               (hlen (get-u16be buf (+ dstart 3)))
+               (hstart (+ dstart 5)))
+          (cond
+            ((not (= ntype 0)) nil)
+            ((or (< hlen 1) (> hlen 255)) nil)
+            ((not (= (+ 3 hlen) llen)) nil)
+            ((not (= (+ hstart hlen) dend)) nil)
+            ((= (get-u8 buf (- dend 1)) 46) nil)
+            (t (hostname-bytes-loop buf hstart dend hlen)))))))
+
+  ;; Validate RFC 8446 Section 4.2.3 `signature_algorithms` (0x000d) payload `buf[dstart..dend)`.
+  (def tls13-validate-sig-algs ((buf u8-vec) (dstart i64) (dend i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 2))
+        nil
+        (let ((llen (get-u16be buf dstart)))
+          (and (>= llen 2) (<= llen 65534) (= (mod llen 2) 0)
+               (= (+ (+ dstart 2) llen) dend))))))
+
+  ;; Validate RFC 7301 ALPN protocol-name list entries over `buf[p..end)`.
+  (def- alpn-entries-loop ((buf u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) t)
+      ((<= rem 0) nil)
+      ((or (< p 0) (> p end) (>= p (u8-vec-len buf))) nil)
+      (t
+       (let* ((plen (get-u8 buf p))
+              (nxt (+ (+ p 1) plen)))
+         (if (or (< plen 1) (> nxt end))
+           nil
+           (alpn-entries-loop buf nxt end (- rem 1)))))))
+
+  ;; Validate RFC 7301 ALPN (0x0010) ClientHello payload `buf[dstart..dend)` (`>= 1` non-empty protocols).
+  (def tls13-validate-alpn ((buf u8-vec) (dstart i64) (dend i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 2))
+        nil
+        (let ((llen (get-u16be buf dstart)))
+          (if (or (< llen 1) (not (= (+ (+ dstart 2) llen) dend)))
+            nil
+            (alpn-entries-loop buf (+ dstart 2) dend llen))))))
+
+  ;; Validate RFC 7301 Section 3.1 ALPN (0x0010) EncryptedExtensions payload `buf[dstart..dend)`:
+  ;; server MUST select exactly ONE non-empty protocol name.
+  (def tls13-validate-alpn-single ((buf u8-vec) (dstart i64) (dend i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 4))
+        nil
+        (let* ((llen (get-u16be buf dstart))
+               (plen (get-u8 buf (+ dstart 2))))
+          (and (>= plen 1)
+               (= (+ 1 plen) llen)
+               (= (+ (+ dstart 2) llen) dend))))))
+
+  ;; Scan 2-byte ClientHello `supported_versions` list `buf[p..end)` for at least one `0x0304` (`772`).
+  (def- sv-has-tls13-loop ((buf u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) nil)
+      ((>= p end) nil)
+      ((> (+ p 2) end) nil)
+      ((= (get-u16be buf p) 772) t)
+      (t (sv-has-tls13-loop buf (+ p 2) end (- rem 1)))))
+
+  ;; Validate RFC 8446 Section 4.2.1 `supported_versions` (0x002b) payload `buf[dstart..dend)` in `ctx`:
+  ;; `ctx=1` (CH): even list `2..254` containing `0x0304`; `ctx=2,3` (SH/HRR): exact `0x0304`; forbidden in `4..6`.
+  (def tls13-validate-supported-versions ((buf u8-vec) (dstart i64) (dend i64) (ctx i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< dstart 0) (< dend 0) (> dstart dend) (> dend n)) nil)
+        ((= ctx 1)
+         (if (< (- dend dstart) 1)
+           nil
+           (let ((llen (get-u8 buf dstart)))
+             (and (>= llen 2) (<= llen 254) (= (mod llen 2) 0)
+                  (= (+ (+ dstart 1) llen) dend)
+                  (sv-has-tls13-loop buf (+ dstart 1) dend llen)))))
+        ((or (= ctx 2) (= ctx 3))
+         (and (= (- dend dstart) 2)
+              (= (get-u16be buf dstart) 772)))
+        (t nil))))
+
+  ;; Sparse O(groups) cleanup resetting ONLY words in `st[1094..2186]` dirtied by KeyShareEntry items in `buf[p..stop)`.
+  (def- key-share-ch-reset-loop ((buf u8-vec) (p i64) (stop i64) (st !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) st)
+      ((>= p stop) st)
+      ((> (+ p 4) stop) st)
+      (t
+       (let* ((grp (get-u16be buf p))
+              (kxlen (get-u16be buf (+ p 2)))
+              (nxt (+ (+ p 4) kxlen)))
+         (if (> nxt stop)
+           st
+           (key-share-ch-reset-loop buf nxt stop (bitset-reset-word st 1094 grp) (- rem 1)))))))
+
+  ;; Wrapper launching `key-share-ch-reset-loop` only when `stop > pstart`.
+  (def- key-share-ch-reset ((buf u8-vec) (pstart i64) (stop i64) (st !i64-vec)) -> !i64-vec
+    (if (> stop pstart) (key-share-ch-reset-loop buf pstart stop st (- stop pstart)) st))
+
+  ;; Validate ClientHello KeyShareEntry list `buf[p..end)` rejecting duplicate named groups in O(1)/group
+  ;; via `st[1094..2186]`, sparse-resetting `st[1094..2186]` before storing `1` (valid) or `0` (bad) in `st[0]`.
+  (def- key-share-ch-loop ((buf u8-vec) (pstart i64) (p i64) (end i64)
+                            (st !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) (st-set-rc (key-share-ch-reset buf pstart p st) 1))
+      ((<= rem 0) (st-set-rc (key-share-ch-reset buf pstart p st) 0))
+      ((> (+ p 4) end) (st-set-rc (key-share-ch-reset buf pstart p st) 0))
+      (t
+       (let* ((grp (get-u16be buf p))
+              (kxlen (get-u16be buf (+ p 2)))
+              (nxt (+ (+ p 4) kxlen)))
+         (if (or (< kxlen 1) (> nxt end) (bitset-has? st 1094 grp))
+           (st-set-rc (key-share-ch-reset buf pstart p st) 0)
+           (key-share-ch-loop buf pstart nxt end (bitset-set st 1094 grp) (- rem 1)))))))
+
+  ;; Validate ClientHello `key_share` (0x0033) payload `buf[dstart..dend)` into caller scratch `st` (0 alloc).
+  (def- validate-key-share-ch-into ((buf u8-vec) (dstart i64) (dend i64) (st !i64-vec)) -> !i64-vec
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 2))
+         (st-set-rc st 0))
+        ((< (i64-vec-len st) 2187)
+         (st-set-rc st 0))
+        (t
+         (let ((llen (get-u16be buf dstart)))
+           (cond
+             ((not (= (+ (+ dstart 2) llen) dend)) (st-set-rc st 0))
+             ((= llen 0) (st-set-rc st 1))
+             (t (key-share-ch-loop buf (+ dstart 2) (+ dstart 2) dend st llen))))))))
+
+  ;; Validate RFC 8446 Section 4.2.8 `key_share` (0x0033) payload `buf[dstart..dend)` in `ctx`:
+  ;; `ctx=1` (CH): unique-group list; `ctx=2` (SH): full KeyShareServerHello (`dlen >= 5`);
+  ;; `ctx=3` (HRR): exact 2-byte selected group; forbidden in `ctx=4..6`.
+  (def tls13-validate-key-share ((buf u8-vec) (dstart i64) (dend i64) (ctx i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< dstart 0) (< dend 0) (> dstart dend) (> dend n)) nil)
+        ((= ctx 1)
+         (if (< (- dend dstart) 2)
+           nil
+           (let ((llen (get-u16be buf dstart)))
+             (cond
+               ((not (= (+ (+ dstart 2) llen) dend)) nil)
+               ((= llen 0) t)
+               (t (= (tls13-seen-rc (validate-key-share-ch-into buf dstart dend (tls13-seen-make))) 1))))))
+        ((= ctx 2)
+         (if (< (- dend dstart) 5)
+           nil
+           (let ((kxlen (get-u16be buf (+ dstart 2))))
+             (and (>= kxlen 1) (= (+ (+ dstart 4) kxlen) dend)))))
+        ((= ctx 3)
+         (= (- dend dstart) 2))
+        (t nil))))
+
+  ;; RFC 8446 Section 4.2 Table 1 extension-context policy across all 22 standardized TLS 1.3
+  ;; extension IDs (`ctx`: 1=CH, 2=SH, 3=HRR, 4=EE, 5=NST, 6=CertEntry).
+  ;; Returns `t` for forward-compatible unknown IDs in `0..65535` when `ctx` is in `1..6`.
+  (def tls13-ext-allowed-in-ctx? ((ext-type i64) (ctx i64)) -> bool
+    (cond
+      ((or (< ext-type 0) (> ext-type 65535) (< ctx 1) (> ctx 6)) nil)
+      ((or (= ext-type 0) (= ext-type 1) (= ext-type 10) (= ext-type 14)
+           (= ext-type 15) (= ext-type 16) (= ext-type 19) (= ext-type 20))
+       (or (= ctx 1) (= ctx 4)))
+      ((or (= ext-type 5) (= ext-type 18))
+       (or (= ctx 1) (= ctx 6)))
+      ((or (= ext-type 13) (= ext-type 21) (= ext-type 45) (= ext-type 47)
+           (= ext-type 49) (= ext-type 50))
+       (= ctx 1))
+      ((= ext-type 41) (or (= ctx 1) (= ctx 2)))
+      ((= ext-type 42) (or (= ctx 1) (= ctx 4) (= ctx 5)))
+      ((or (= ext-type 43) (= ext-type 51)) (or (= ctx 1) (= ctx 2) (= ctx 3)))
+      ((= ext-type 44) (or (= ctx 1) (= ctx 3)))
+      ((= ext-type 48) nil)
+      (t t)))
+
+  ;; Count RFC 8446 Section 4.2.11 PskIdentity entries across `buf[p..end)` (`-1` on framing error).
+  (def- psk-identities-loop ((buf u8-vec) (p i64) (end i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) cnt)
+      ((<= rem 0) -1)
+      ((> (+ p 6) end) -1)
+      (t
+       (let* ((idlen (get-u16be buf p))
+              (nxt (+ (+ p 6) idlen)))
+         (if (or (< idlen 1) (> nxt end))
+           -1
+           (psk-identities-loop buf nxt end (+ cnt 1) (- rem 1)))))))
+
+  ;; Count RFC 8446 Section 4.2.11 PskBinderEntry items across `buf[p..end)` (`-1` on framing error).
+  (def- psk-binders-loop ((buf u8-vec) (p i64) (end i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) cnt)
+      ((<= rem 0) -1)
+      ((>= p end) -1)
+      (t
+       (let* ((klen (get-u8 buf p))
+              (nxt (+ (+ p 1) klen)))
+         (if (or (< klen 32) (> nxt end))
+           -1
+           (psk-binders-loop buf nxt end (+ cnt 1) (- rem 1)))))))
+
+  ;; Validate RFC 8446 Section 4.2.11 `pre_shared_key` (0x0029) payload `buf[dstart..dend)` in `ctx`:
+  ;; `ctx=2` (SH): exact 2-byte `selected_identity`; `ctx=1` (CH): `OfferedPsks` with
+  ;; `identities<7..2^16-1>`, `binders<33..2^16-1>`, and exact matching counts `bc == ic >= 1`.
+  (def tls13-validate-psk ((buf u8-vec) (dstart i64) (dend i64) (ctx i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< dstart 0) (< dend 0) (> dstart dend) (> dend n)) nil)
+        ((= ctx 2) (= (- dend dstart) 2))
+        ((= ctx 1)
+         (if (< (- dend dstart) 4)
+           nil
+           (let* ((ilen (get-u16be buf dstart))
+                  (istart (+ dstart 2))
+                  (bstart (+ istart ilen)))
+             (cond
+               ((< ilen 7) nil)
+               ((> (+ bstart 2) dend) nil)
+               (t
+                (let ((blen (get-u16be buf bstart)))
+                  (cond
+                    ((< blen 33) nil)
+                    ((not (= (+ (+ bstart 2) blen) dend)) nil)
+                    (t
+                     (let ((ic (psk-identities-loop buf istart bstart 0 ilen)))
+                       (if (< ic 1)
+                         nil
+                         (= (psk-binders-loop buf (+ bstart 2) dend 0 blen) ic)))))))))))
+        (t nil))))
+
+  ;; Total fail-closed RFC 8446 extension-body validator enforcing bounds, full RFC 8446 Section 4.2
+  ;; Table 1 context policy (`tls13-ext-allowed-in-ctx?`), and structured payload framing.
+  (def tls13-validate-ext-body ((buf u8-vec) (ext-type i64) (dstart i64) (dend i64) (ctx i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< dstart 0) (< dend 0) (> dstart dend) (> dend n)) nil)
+        ((not (tls13-ext-allowed-in-ctx? ext-type ctx)) nil)
+        ((= ext-type 0)
+         (if (= ctx 1) (tls13-validate-sni buf dstart dend) (= dstart dend)))
+        ((= ext-type 13)
+         (tls13-validate-sig-algs buf dstart dend))
+        ((= ext-type 16)
+         (if (= ctx 1) (tls13-validate-alpn buf dstart dend) (tls13-validate-alpn-single buf dstart dend)))
+        ((= ext-type 41)
+         (tls13-validate-psk buf dstart dend ctx))
+        ((= ext-type 43)
+         (tls13-validate-supported-versions buf dstart dend ctx))
+        ((= ext-type 51)
+         (tls13-validate-key-share buf dstart dend ctx))
+        (t t))))
+
+  ;; Sparse O(exts) cleanup resetting ONLY words in `st[1..1093]` dirtied by extensions in `buf[p..stop)`.
+  (def- ext-reset-loop ((buf u8-vec) (p i64) (stop i64) (st !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) st)
+      ((>= p stop) st)
+      ((> (+ p 4) stop) st)
+      (t
+       (let* ((etype (get-u16be buf p))
+              (elen (get-u16be buf (+ p 2)))
+              (nxt (+ (+ p 4) elen)))
+         (if (> nxt stop)
+           st
+           (ext-reset-loop buf nxt stop (bitset-reset-word st 1 etype) (- rem 1)))))))
+
+  ;; Wrapper launching `ext-reset-loop` only when `stop > pstart`.
+  (def- ext-reset ((buf u8-vec) (pstart i64) (stop i64) (st !i64-vec)) -> !i64-vec
+    (if (> stop pstart) (ext-reset-loop buf pstart stop st (- stop pstart)) st))
+
+  ;; Validate one extension at `buf[p..end)` in context `ctx` (`1..6`) reusing `st` (0 alloc).
+  ;; On success marks `etype` in `st[1..1093]` and writes `dend` into `st[0]`; on failure writes
+  ;; `-1` (trunc), `-6` (duplicate), or `-7` (invalid/forbidden body or non-last CH PSK) into `st[0]`.
+  (def- ext-entry-next-into ((buf u8-vec) (p i64) (end i64) (ctx i64) (st !i64-vec)) -> !i64-vec
+    (if (> (+ p 4) end)
+      (st-set-rc st -1)
+      (let* ((etype (get-u16be buf p))
+             (elen (get-u16be buf (+ p 2)))
+             (dstart (+ p 4))
+             (dend (+ dstart elen)))
+        (cond
+          ((> dend end) (st-set-rc st -1))
+          ((bitset-has? st 1 etype) (st-set-rc st -6))
+          ((and (= ctx 1) (= etype 41) (not (= dend end))) (st-set-rc st -7))
+          ((and (= ctx 1) (= etype 51))
+           (let (((st1 !i64-vec) (validate-key-share-ch-into buf dstart dend st)))
+             (if (= (tls13-seen-rc st1) 1)
+               (st-set-rc (bitset-set st1 1 etype) dend)
+               (st-set-rc st1 -7))))
+          ((not (tls13-validate-ext-body buf etype dstart dend ctx)) (st-set-rc st -7))
+          (t (st-set-rc (bitset-set st 1 etype) dend))))))
+
+  ;; Strictly self-tail-recursive loop validating extensions `buf[p..end)` in context `ctx` (`1..6`)
+  ;; with O(1) duplicate rejection, RFC 8446 Section 4.2.11 PSK-last check, required `supported_versions`
+  ;; for `ctx in {1,2,3}`, and O(exts) sparse dirty-word reset before writing result into `st[0]`.
+  (def- extensions-loop ((buf u8-vec) (pstart i64) (p i64) (end i64) (ctx i64)
+                         (has-sv bool) (st !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end)
+       (let (((st1 !i64-vec) (ext-reset buf pstart p st)))
+         (if (and (<= ctx 3) (not has-sv))
+           (st-set-rc st1 -7)
+           (st-set-rc st1 end))))
+      ((<= rem 0) (st-set-rc (ext-reset buf pstart p st) -1))
+      (t
+       (let* (((st1 !i64-vec) (ext-entry-next-into buf p end ctx st))
+              (dend (tls13-seen-rc st1)))
+         (if (or (<= dend p) (> dend end))
+           (let ((err (if (< dend 0) dend -1)))
+             (st-set-rc (ext-reset buf pstart p st1) err))
+           (extensions-loop buf pstart dend end ctx (or has-sv (= (get-u16be buf p) 43))
+                            st1 (- rem 1)))))))
+
+  ;; Ownership-preserving zero-alloc extension-span validator over `buf[pos..end)` in `ctx` (`1..6`).
+  ;; Expects `st` of length `>= 2187` with `st[1..2186] == 0`; stores `end` (ok) or `< 0` (err) in `st[0]`
+  ;; and sparse-resets ONLY dirtied words so `st[1..2186]` are all zero again on return.
+  (def tls13-validate-extensions-into ((buf u8-vec) (pos i64) (end i64) (ctx i64)
+                                       (st !i64-vec)) -> !i64-vec
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< pos 0) (< end 0) (> pos end) (> end n) (< ctx 1) (> ctx 6))
+         (st-set-rc st -1))
+        ((< (i64-vec-len st) 2187)
+         (st-set-rc st -1))
+        ((= pos end)
+         (st-set-rc st (if (<= ctx 3) -7 end)))
+        (t (extensions-loop buf pos pos end ctx nil st (- end pos))))))
+
+  ;; Convenience extension-span validator delegating directly to `tls13-validate-extensions-into`.
+  (def tls13-validate-extensions ((buf u8-vec) (pos i64) (end i64) (ctx i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< pos 0) (< end 0) (> pos end) (> end n) (< ctx 1) (> ctx 6)) -1)
+        ((= pos end) (if (<= ctx 3) -7 end))
+        (t (tls13-seen-rc (tls13-validate-extensions-into buf pos end ctx (tls13-seen-make)))))))
+
+  ;; ==========================================================================
+  ;; 5. RFC 8446 Section 4 Handshake Message Validators (All 8 Core Types)
+  ;; ==========================================================================
+
+  ;; Validate an exact u16-length-prefixed extensions vector at `buf[pos..bend)` with `[min-elen..max-elen]`.
+  (def- validate-ext-vec-into ((buf u8-vec) (pos i64) (bend i64) (ctx i64)
+                               (min-elen i64) (max-elen i64) (st !i64-vec)) -> !i64-vec
+    (if (> (+ pos 2) bend)
+      (st-set-rc st -1)
+      (let* ((elen (get-u16be buf pos))
+             (estart (+ pos 2)))
+        (cond
+          ((or (< elen min-elen) (> elen max-elen)) (st-set-rc st -4))
+          ((not (= (+ estart elen) bend)) (st-set-rc st -1))
+          (t (tls13-validate-extensions-into buf estart bend ctx st))))))
+
+  ;; Validate RFC 8446 Section 4.1.2 ClientHello body `buf[bpos..bend)` reusing `st` (0 alloc).
+  (def- validate-client-hello-into ((buf u8-vec) (bpos i64) (bend i64) (st !i64-vec)) -> !i64-vec
+    (cond
+      ((> (+ bpos 35) bend) (st-set-rc st -1))
+      ((not (= (get-u16be buf bpos) 771)) (st-set-rc st -3))
+      (t
+       (let* ((sid-len (get-u8 buf (+ bpos 34)))
+              (cs-pos (+ (+ bpos 35) sid-len)))
+         (cond
+           ((> sid-len 32) (st-set-rc st -4))
+           ((> (+ cs-pos 2) bend) (st-set-rc st -1))
+           (t
+            (let* ((cs-len (get-u16be buf cs-pos))
+                   (cm-pos (+ (+ cs-pos 2) cs-len)))
+              (cond
+                ((or (< cs-len 2) (> cs-len 65534) (not (= (mod cs-len 2) 0))) (st-set-rc st -4))
+                ((> (+ cm-pos 2) bend) (st-set-rc st -1))
+                ((or (not (= (get-u8 buf cm-pos) 1))
+                     (not (= (get-u8 buf (+ cm-pos 1)) 0))) (st-set-rc st -5))
+                (t (validate-ext-vec-into buf (+ cm-pos 2) bend 1 8 65535 st))))))))))
+
+  ;; Validate RFC 8446 Section 4.1.3 ServerHello / HelloRetryRequest body `buf[bpos..bend)` reusing `st`.
+  (def- validate-server-hello-into ((buf u8-vec) (bpos i64) (bend i64) (st !i64-vec)) -> !i64-vec
+    (cond
+      ((> (+ bpos 35) bend) (st-set-rc st -1))
+      ((not (= (get-u16be buf bpos) 771)) (st-set-rc st -3))
+      (t
+       (let* ((sid-len (get-u8 buf (+ bpos 34)))
+              (cs-pos (+ (+ bpos 35) sid-len)))
+         (cond
+           ((> sid-len 32) (st-set-rc st -4))
+           ((> (+ cs-pos 3) bend) (st-set-rc st -1))
+           ((not (= (get-u8 buf (+ cs-pos 2)) 0)) (st-set-rc st -5))
+           (t
+            (let ((ctx (if (tls13-hrr-random? buf (+ bpos 2)) 3 2)))
+              (validate-ext-vec-into buf (+ cs-pos 3) bend ctx 6 65535 st))))))))
+
+  ;; Validate RFC 8446 Section 4.6.1 NewSessionTicket body `buf[bpos..bend)` reusing `st` (0 alloc).
+  (def- validate-new-session-ticket-into ((buf u8-vec) (bpos i64) (bend i64) (st !i64-vec)) -> !i64-vec
+    (cond
+      ((> (+ bpos 9) bend) (st-set-rc st -1))
+      ((> (get-u32be buf bpos) 604800) (st-set-rc st -4))
+      (t
+       (let* ((nlen (get-u8 buf (+ bpos 8)))
+              (tpos (+ (+ bpos 9) nlen)))
+         (if (> (+ tpos 2) bend)
+           (st-set-rc st -1)
+           (let* ((tlen (get-u16be buf tpos))
+                  (epos (+ (+ tpos 2) tlen)))
+             (cond
+               ((or (< tlen 1) (> epos bend)) (st-set-rc st -4))
+               (t (validate-ext-vec-into buf epos bend 5 0 65534 st)))))))))
+
+  ;; Validate one RFC 8446 Section 4.4.2 CertificateEntry at `buf[p..end)` reusing `st` (0 alloc).
+  (def- cert-entry-next-into ((buf u8-vec) (p i64) (end i64) (st !i64-vec)) -> !i64-vec
+    (if (> (+ p 3) end)
+      (st-set-rc st -1)
+      (let* ((clen (get-u24be buf p))
+             (epos (+ (+ p 3) clen)))
+        (cond
+          ((< clen 1) (st-set-rc st -4))
+          ((> (+ epos 2) end) (st-set-rc st -1))
+          (t
+           (let* ((elen (get-u16be buf epos))
+                  (estart (+ epos 2))
+                  (nxt (+ estart elen)))
+             (if (> nxt end)
+               (st-set-rc st -1)
+               (tls13-validate-extensions-into buf estart nxt 6 st))))))))
+
+  ;; Strictly self-tail-recursive loop validating CertificateEntry list over `buf[p..end)` reusing `st`.
+  (def- cert-entries-loop-into ((buf u8-vec) (p i64) (end i64) (st !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) (st-set-rc st end))
+      ((<= rem 0) (st-set-rc st -1))
+      (t
+       (let* (((st1 !i64-vec) (cert-entry-next-into buf p end st))
+              (nxt (tls13-seen-rc st1)))
+         (if (or (<= nxt p) (> nxt end))
+           (if (< nxt 0) st1 (st-set-rc st1 -1))
+           (cert-entries-loop-into buf nxt end st1 (- rem 1)))))))
+
+  ;; Validate RFC 8446 Section 4.4.2 Certificate body `buf[bpos..bend)` reusing `st` (0 alloc, O(n)).
+  (def- validate-certificate-into ((buf u8-vec) (bpos i64) (bend i64) (st !i64-vec)) -> !i64-vec
+    (if (>= bpos bend)
+      (st-set-rc st -1)
+      (let* ((ctx-len (get-u8 buf bpos))
+             (lpos (+ (+ bpos 1) ctx-len)))
+        (if (> (+ lpos 3) bend)
+          (st-set-rc st -1)
+          (let* ((llen (get-u24be buf lpos))
+                 (lstart (+ lpos 3)))
+            (if (not (= (+ lstart llen) bend))
+              (st-set-rc st -1)
+              (cert-entries-loop-into buf lstart bend st (- bend lstart))))))))
+
+  ;; Validate RFC 8446 Section 4.4.3 CertificateVerify body `buf[bpos..bend)`.
+  (def- validate-cert-verify ((buf u8-vec) (bpos i64) (bend i64)) -> i64
+    (if (> (+ bpos 4) bend)
+      -1
+      (let ((slen (get-u16be buf (+ bpos 2))))
+        (if (and (>= slen 1) (= (+ (+ bpos 4) slen) bend)) bend -4))))
+
+  ;; Validate RFC 8446 Section 4.4.4 Finished body `buf[bpos..bend)` (RFC 8446 Section 8.4 SHA-256/384).
+  (def- validate-finished ((bpos i64) (bend i64)) -> i64
+    (let ((dlen (- bend bpos)))
+      (if (or (= dlen 32) (= dlen 48)) bend -4)))
+
+  ;; Validate RFC 8446 Section 4.6.3 KeyUpdate body `buf[bpos..bend)`.
+  (def- validate-key-update ((buf u8-vec) (bpos i64) (bend i64)) -> i64
+    (if (not (= (- bend bpos) 1))
+      -4
+      (let ((ru (get-u8 buf bpos)))
+        (if (or (= ru 0) (= ru 1)) bend -5))))
+
+  ;; Ownership-preserving zero-alloc handshake validator over `buf[pos..end)` reusing caller `st` (`len >= 2187`).
+  ;; Writes `msg_end = pos + 4 + body_len` (ok) or `< 0` (err) into `st[0]` and leaves `st[1..2186]` zero
+  ;; so consecutive calls compose with zero heap allocation across all 8 handshake message types.
+  (def tls13-validate-handshake-into ((buf u8-vec) (pos i64) (end i64) (st !i64-vec)) -> !i64-vec
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< pos 0) (< end 0) (> pos end) (> end n)) (st-set-rc st -1))
+        ((< (i64-vec-len st) 2187) (st-set-rc st -1))
+        ((< (- end pos) 4) (st-set-rc st -1))
+        (t
+         (let* ((mtype (get-u8 buf pos))
+                (blen (get-u24be buf (+ pos 1)))
+                (bpos (+ pos 4))
+                (bend (+ bpos blen)))
+           (cond
+             ((> bend end) (st-set-rc st -1))
+             ((= mtype 1) (validate-client-hello-into buf bpos bend st))
+             ((= mtype 2) (validate-server-hello-into buf bpos bend st))
+             ((= mtype 4) (validate-new-session-ticket-into buf bpos bend st))
+             ((= mtype 8) (validate-ext-vec-into buf bpos bend 4 0 65535 st))
+             ((= mtype 11) (validate-certificate-into buf bpos bend st))
+             ((= mtype 15) (st-set-rc st (validate-cert-verify buf bpos bend)))
+             ((= mtype 20) (st-set-rc st (validate-finished bpos bend)))
+             ((= mtype 24) (st-set-rc st (validate-key-update buf bpos bend)))
+             (t (st-set-rc st -2))))))))
+
+  ;; Convenience handshake message validator delegating directly to `tls13-validate-handshake-into`
+  ;; (zero duplicated dispatch; prefer `tls13-validate-handshake-into` for zero-alloc repeated calls).
+  (def tls13-validate-handshake ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (tls13-seen-rc (tls13-validate-handshake-into buf pos end (tls13-seen-make))))
+
+  ;; Fail-closed top-level predicate checking `buf[off..off+n)` is one exact RFC 8446 handshake message.
+  (def tls13-valid-handshake? ((buf u8-vec) (off i64) (n i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (if (and (>= off 0) (> n 0) (<= off blen) (<= n (- blen off)))
+        (= (tls13-validate-handshake buf off (+ off n)) (+ off n))
+        nil)))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Checked Result-Returning Wire Encoders (`lib/result.aln`)
+  ;; ==========================================================================
+
+  ;; Encode a canonical 5-byte RFC 8446 TLS 1.3 record header using canonical sender version `0x0303` (`771`),
+  ;; failing closed on invalid content type, version, or length.
+  (def tls13-encode-record-hdr-checked ((ctype i64) (legacy-ver i64) (length i64)) -> (res/Result u8-vec i64)
+    (let ((ok (cond
+                ((= ctype 20) (and (= legacy-ver 771) (= length 1)))
+                ((= ctype 21) (and (= legacy-ver 771) (= length 2)))
+                ((= ctype 22) (and (= legacy-ver 771) (>= length 1) (<= length 16384)))
+                ((= ctype 23) (and (= legacy-ver 771) (>= length 1) (<= length 16640)))
+                (t nil))))
+      (if (not ok)
+        (res/Err -1)
+        (let* (((o0 !u8-vec) (put-u8 (u8-vec-make 5 0) 0 ctype))
+               ((o1 !u8-vec) (put-u16be o0 1 legacy-ver)))
+          (res/Ok (put-u16be o1 3 length))))))
+
+  ;; Encode a canonical 4-byte RFC 8446 handshake header, failing closed on unknown type or >24-bit length.
+  (def tls13-encode-hs-hdr-checked ((msg-type i64) (body-len i64)) -> (res/Result u8-vec i64)
+    (if (or (not (tls13-hs-type-valid? msg-type)) (< body-len 0) (> body-len 16777215))
+      (res/Err -1)
+      (let (((o0 !u8-vec) (put-u8 (u8-vec-make 4 0) 0 msg-type)))
+        (res/Ok (put-u24be o0 1 body-len)))))
+
+  ;; Encode a canonical 5-byte RFC 8446 Section 4.6.3 KeyUpdate handshake message (`request_update` in `{0, 1}`).
+  (def tls13-encode-key-update-checked ((req-update i64)) -> (res/Result u8-vec i64)
+    (if (or (= req-update 0) (= req-update 1))
+      (let* (((o0 !u8-vec) (put-u8 (u8-vec-make 5 0) 0 24))
+             ((o1 !u8-vec) (put-u24be o0 1 1)))
+        (res/Ok (put-u8 o1 4 req-update)))
+      (res/Err -1)))
+
+  ;; Encode the canonical 6-byte RFC 8446 Section 4.2.1 ServerHello `supported_versions` (0x002b -> 0x0304) extension.
+  (def tls13-encode-supported-versions-sh-checked () -> (res/Result u8-vec i64)
+    (let* (((o0 !u8-vec) (put-u16be (u8-vec-make 6 0) 0 43))
+           ((o1 !u8-vec) (put-u16be o0 2 2)))
+      (res/Ok (put-u16be o1 4 772))))
+
+  ;; Encode a canonical RFC 7301 ALPN (0x0010) extension carrying a single non-empty protocol name (`1..255` B).
+  (def tls13-encode-alpn-ext-checked ((proto u8-vec)) -> (res/Result u8-vec i64)
+    (let ((plen (u8-vec-len proto)))
+      (if (or (< plen 1) (> plen 255))
+        (res/Err -1)
+        (let* ((total (+ 7 plen))
+               ((o0 !u8-vec) (put-u16be (u8-vec-make total 0) 0 16))
+               ((o1 !u8-vec) (put-u16be o0 2 (+ 3 plen)))
+               ((o2 !u8-vec) (put-u16be o1 4 (+ 1 plen)))
+               ((o3 !u8-vec) (put-u8 o2 6 plen)))
+          (res/Ok (copy-u8-span o3 7 proto 0 plen)))))))
