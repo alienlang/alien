@@ -660,7 +660,7 @@
        (xac-err-opts opts "cli" "--function-sections is not supported with --freestanding" 1 t0))
       ((and (get opts "function-sections") (get opts "acr"))
        (xac-err-opts opts "cli" "--function-sections cannot be combined with --acr" 1 t0))
-      ((and (get opts "function-sections") (or (not (get opts "lib")) (null (get opts "out-obj"))))
+      ((and (get opts "function-sections") (or (not (xac-effective-lib-p opts)) (null (get opts "out-obj"))))
        (xac-err-opts opts "cli" "--function-sections/--gc-sections requires --lib and --out-obj <path.o>" 1 t0))
       ((and (get opts "lib-shared-rt") (get opts "emit-lib-rt"))
        (xac-err-opts opts "cli" "--lib-shared-rt and --emit-lib-rt are mutually exclusive" 1 t0))
