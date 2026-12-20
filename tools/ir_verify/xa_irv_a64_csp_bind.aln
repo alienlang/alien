@@ -1737,12 +1737,10 @@
 (def xav-a64-sa-ind-call-arity ((imap vec) (j i64) (lim i64)) -> i64
   (xav-a64-sa-ind-call-arity-loop imap j lim 9))
 
-;; Return the effective `clo-stin` mask for an indirect call of proven arity `ar` (`>= 0`: exact arity `ar` plus wildcard
+;; Return the lower 10-bit `clo-stin` mask for an indirect call of proven arity `ar` (`>= 0`: exact arity `ar` plus wildcard
 ;; `-1` closures; `< 0`: fail-closed union `clo-stin` across all arities).
 (def xav-a64-sa-cstin-for ((clo-stin i64) (clo-astin xai-int-int-map) (ar i64)) -> i64
-  (if (fx< ar 0)
-    clo-stin
-    (fxor (get-or clo-astin ar 0) (get-or clo-astin -1 0))))
+  (fxand (xav-a64-sa-amap-for clo-stin clo-astin ar) 1023))
 
 ;; Merge closure arity `ar` into `ataken[fn]` (`-1` on conflict / wildcard).
 (def xav-a64-sa-ataken-put ((ataken map) (fn str) (ar i64)) -> map
@@ -1872,7 +1870,7 @@
   (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
               (let* ((va (get-or a k 0))
                      (vb (get-or b k 0))
-                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 31)))))
+                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 63)))))
                 (cond ((fx= v 0) (if (has m k) (del m k) m)) ((fx= (get-or m k -1) v) m) (t (put m k v)))))
     acc src))
 
@@ -1890,7 +1888,7 @@
 ;; word only `dsa`, and a partial write folds old taint (including clearable bit 16) into non-clearable bit 2 + `dsa` +
 ;; old stack-word bits 4,8 (never keeping bit 16).
 (def xav-a64-word-mark-loop ((ins list) (m xai-int-int-map) (old xai-int-int-map) (w i64) (elo i64) (ehi i64)
-                              (em i64) (sa-raw i64) (dsa bool) (es-p bool)) -> xai-int-int-map
+                              (em i64) (sa-raw i64) (dsa bool) (es-p bool) (xm i64)) -> xai-int-int-map
   (if (fx>= w ehi)
     m
     (let* ((whole (and (fx<= elo w) (fx>= ehi (fx+ w 8))))
@@ -1905,9 +1903,14 @@
                    (fpw dsa)
                    (t (or (not (fx= (fxand (get-or old w 0) 18) 0)) dsa))))
            (s-hi (and es-p (fx>= src 0) (fx< src 30) (not (fx= (fxand sa-hi (xav-bit src)) 0))))
-           (v (fxor (fxor (if (eq e es-p) 1 0) (fxor (if s-lo 2 0) (if s-hi 16 0)))
+           (s-xt (and es-p
+                      (cond
+                        ((fx>= src 0) (and (fx< src 30) (not (fx= (fxand xm (xav-bit src)) 0))))
+                        (fpw nil)
+                        (t (not (fx= (fxand (get-or old w 0) 32) 0))))))
+           (v (fxor (fxor (if (eq e es-p) 1 0) (fxor (if s-lo 2 0) (fxor (if s-hi 16 0) (if s-xt 32 0))))
                 (if whole 0 (fxand (get-or old w 0) 12)))))
-      (xav-a64-word-mark-loop ins (if (fx= v 0) m (put m w v)) old (fx+ w 8) elo ehi em sa-raw dsa es-p))))
+      (xav-a64-word-mark-loop ins (if (fx= v 0) m (put m w v)) old (fx+ w 8) elo ehi em sa-raw dsa es-p xm))))
 
 ;; True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
 (def xav-a64-fp-store-op-p (op) -> bool
@@ -1943,12 +1946,12 @@
                       (es1 (if is-stk
                              (let ((elo (fx+ boff lo)) (ehi (fx+ boff hi)))
                                (xav-a64-word-mark-loop ins (xav-a64-del-overlap es elo ehi) es
-                                 (fxand elo -8) elo ehi em sa-raw dsa t))
+                                 (fxand elo -8) elo ehi em sa-raw dsa t (get-or (at st 13) 900 0)))
                              es))
                       (tcf0 (if is-tc
                               (let* ((elo (fx+ toff lo)) (ehi (fx+ toff hi))
                                      (m0 (xav-a64-word-mark-loop ins (xav-a64-del-overlap tcf elo ehi) tcf
-                                           (fxand elo -8) elo ehi em sa-raw dsa nil)))
+                                           (fxand elo -8) elo ehi em sa-raw dsa nil 0)))
                                 (if (and tco-p (not dsa) (fx>= elo 512) (fx< elo 768)
                                          (fx= (fxand elo 7) 0) (fx= ehi (fx+ elo 8)))
                                   (put m0 elo (fxor (get-or m0 elo 0) 16))
@@ -2015,10 +2018,10 @@
                                                         (fxor (fxshl fhi-pt 20) (fxshl fhi-m 30))))))
                                         (xav-a64-sa-acc-keep-rno (vec gn18 g08 g18 f08 f18 meta1 ek1 tcr0 (at acc 8) (at acc 9)) acc)))))))))))))))))))))
 
-;; Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-;; `clo-gen`/`clo-stin`/`clo-cs`). Only uses the `x9` arity guard on closure `rt_tail_guard` when `disp-k == 0`.
-(def xav-a64-sa-resolve-tgt (tgt (sums map) (clo-gen i64) (clo-agen xai-int-int-map) (clo-stin i64)
-                             (clo-astin xai-int-int-map) (clo-cs i64) (disp-k i64) imap (idx i64))
+;; Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, HOF helpers, `rt_*`,
+;; and arity-scoped `clo-gen`/`clo-stin`/`clo-cs`). Only uses the `x9` arity guard on closure `rt_tail_guard` when `disp-k == 0`.
+(def xav-a64-sa-resolve-tgt (tgt (sums map) fn-sclo (clo-gen i64) (clo-agen xai-int-int-map) (clo-stin i64)
+                             (clo-astin xai-int-int-map) (clo-cs i64) (disp-k i64) imap (idx i64) (nt5-cs bool) (clo-nrsh bool))
   -> (values bool (? vec) i64)
   (let* ((tg (if (and (equal tgt "rt_tail_guard") (vecp imap) (fx> idx 0))
                (xav-a64-blk-reg-src imap (fx- idx 1) 10 256 t) nil))
@@ -2033,20 +2036,22 @@
                ((and (vecp imap) (equal te "rt_tail_guard") (fx= disp-k 0))
                 (xav-a64-sa-ind-call-arity imap (fx- idx 1) (if (fx> (fx- idx 16) 0) (fx- idx 16) 0)))
                (t -1)))
-         (cg (xav-a64-sa-cstin-for clo-gen clo-agen ar))
-         (cs (xav-a64-sa-cstin-for clo-stin clo-astin ar))
-         (ind-sv (vec cg 0 0 0 0 (fxor cs (if (fx= (fxand cs 256) 0) 0 70368744177664)) -281474976710657 (if (fx= (fxand cs 512) 0) 0 8589934591) 561850441793536 clo-cs)))
+         (cg (xav-a64-sa-amap-for clo-gen clo-agen ar))
+         (cs (if nt5-cs (xav-a64-sa-cstin-nt5-for clo-stin clo-astin ar) (xav-a64-sa-cstin-for clo-stin clo-astin ar)))
+         (sh8 (if (and nt5-cs (not clo-nrsh)) 560750930165760 561850441793536))
+         (ind-sv (vec cg 0 0 0 0 (fxor cs (if (fx= (fxand cs 256) 0) 0 70368744177664)) -281474976710657 (if (fx= (fxand cs 512) 0) 0 8589934591) sh8 clo-cs)))
     (cond
       ((not (stringp tgt)) (values nil ind-sv 0))
       ((or (equal te "rt_call_clo") (equal te "rt_b_funcall") (equal te "rt_b_apply"))
        (values nil ind-sv 0))
+      ((xav-a64-sa-hof-rt-p te) (values nil (xav-a64-sa-hof-sv te sums fn-sclo clo-gen clo-stin clo-astin clo-cs idx) 0))
       ((equal tgt "rt_tail_guard")
        (if (stringp tg)
          (if (xav-str-starts-with-p tg "rt_") (values nil nil (xav-a64-rt-sa-pass-mask tg)) (values t (get-or sums tg nil) 0))
          (let* ((am (if (and (vecp imap) (fx> idx 0)) (xav-env-a-clo-use imap (fx- idx 1) 32 10 t) 255))
                 (cs1 (fxand cs (fxor am 768))))
            (values nil (vec cg 0 0 0 0 (fxor cs1 (if (fx= (fxand cs1 256) 0) 0 70368744177664)) -281474976710657
-                            (if (fx= (fxand cs1 512) 0) 0 8589934591) 561850441793536 clo-cs) 0))))
+                            (if (fx= (fxand cs1 512) 0) 0 8589934591) sh8 clo-cs) 0))))
       ((xav-str-starts-with-p tgt "rt_") (values nil nil (xav-a64-rt-sa-pass-mask tgt)))
       (t (values t (get-or sums tgt nil) 0)))))
 
@@ -2260,32 +2265,6 @@
                       (values (fxor rm0 rm)
                         (if (and (at st 1) (fx< soff 0)) (fx+ (at st 3) soff) so0)))
                     (values rm0 so0)))))))))))
-
-;; If `imap[j]` (or `imap[j-2]` across a single `cmp-i`/`bcond` guard with no intervening write to `r` or `[x29+off]`)
-;; is `(ldur-x r 29 off)` / `(ldr-x r 29 off)` with `off < 0` and `st` is framed, drop `hi`-only taint (bit 16) -- or
-;; both bits (`18`) when `both-p` -- from the corresponding `eslots` word `fpo + off`.
-(def xav-a64-st-drop-slot-from-ld ((st vec) (imap vec) (j i64) (r i64) (both-p bool)) -> vec
-  (if (or (not (at st 1)) (fx< j 0) (fx< r 0) (fx>= r 30))
-    st
-    (let* ((ins0 (at imap j))
-           (ins
-             (cond
-               ((and (or (eq (car ins0) 'ldur-x) (eq (car ins0) 'ldr-x)) (equal (xav-i1 ins0) r) (equal (xav-i2 ins0) 29))
-                ins0)
-               ((and (fx>= j 2) (eq (car ins0) 'bcond) (eq (car (at imap (fx- j 1))) 'cmp-i))
-                (at imap (fx- j 2)))
-               (t ins0))))
-      (if (and (or (eq (car ins) 'ldur-x) (eq (car ins) 'ldr-x))
-               (equal (xav-i1 ins) r) (equal (xav-i2 ins) 29) (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 0))
-        (let* ((w (fx+ (at st 3) (xav-i3 ins)))
-               (es (at st 23))
-               (ov (get-or es w 0))
-               (clr (if both-p 18 16)))
-          (if (fx= (fxand ov clr) 0)
-            st
-            (let ((nv (fxand ov (fxxor clr 31))))
-              (put (xav-a64-st-clone st) 23 (if (fx= nv 0) (del es w) (put es w nv))))))
-        st))))
 
 ;; Drop each spilled `4000+off` (`ro`) and `7000+off` (`ubnd`) consts marker whose `x29` word `[off, off + 8)` store `ins`
 ;; may overwrite (any span on a stack base, every key on a frame pointer of unknown offset), skipping in O(1) when absent.
@@ -2530,7 +2509,11 @@
                  (put (if (null so1a) (map) so1a) (fx+ 300 d) (get sp-off (fx+ 4000 off))) so1a))
          (so1 (if (and is-x (fx< off 0) (fx>= off -1000) (not (null sp-off)) (has sp-off (fx+ 7000 off)))
                 (put (if (null so1b) (map) so1b) (fx+ 500 d) (get sp-off (fx+ 7000 off))) so1b))
-         (hit380 (and is-x (not (null sp-off)) (has sp-off 380) (fx= off (get sp-off 380))))
+         (hit380 (or (and is-x (not (null sp-off))
+                          (or (and (has sp-off 380) (fx= off (get sp-off 380)))
+                              (and (fx< off 0) (fx>= off -1000) (has sp-off (fx+ 10000 off)))))
+                     (and (not is-x) (xav-a64-sa-xtry-p sp-off (xav-i2 ins))
+                          (xav-a64-tcm-nt5-p tcm1a (xav-i2 ins)))))
          (tcm1 (xav-a64-tcm-set-nt5 tcm1a d hit380))
          (spm1 (cond
                  ((and hit380 (fx= d 0)) (fxor spm1a 8796093022208))
@@ -2579,8 +2562,10 @@
                     (fhi-g (fxand (fxshr gen 24) 65535))
                     (fhi-m (fxand (fxshr meta 30) 65535))
                     (fhi-p (xav-a64-sa-apply-dep (fxand (fxshr meta 20) 1023) p0 p1 afp atc))
-                    (fhi-v (fxor (if (fx= fhi-g 0) 0 1024) fhi-p))
-                    (nfph (fxor fph815 (fxor fhi-g (if (fx= fhi-p 0) 0 fhi-m))))
+                    (fhi-in (if (fx= (fxand fhi-p 256) 0) 0 (fxshl fhi-m 16)))
+                    (fhi-p1 (fxand fhi-p 3839))
+                    (fhi-v (fxor (if (fx= fhi-g 0) 0 1024) fhi-p1))
+                    (nfph (fxor fph815 (fxor fhi-in (fxor fhi-g (if (fx= fhi-p1 0) 0 fhi-m)))))
                     (nfp1 (fxor d5 (fxor (fxshl d6 12) (fxor (fxshl d7 24) (fxor (fxshl fhi-v 36) d815)))))
                     (tcv (fxor (if (fx= (fxand gen 1099511627776) 0) 0 1024)
                            (xav-a64-sa-apply-dep (fxand (fxshr meta 10) 1023) p0 p1 afp atc)))
@@ -2635,7 +2620,7 @@
                  (let ((sh (fxand (get s4 395) (fxxor (xav-bit r) 8589934591))))
                    (if (fx= sh 0) (del s4 395) (put s4 395 sh)))
                  s4))
-           (s6 (xav-a64-sa-alias-del (xav-a64-sa-ic-del s5 r) r)))
+           (s6 (xav-a64-sa-alias-del (xav-a64-sa-xtry-del (xav-a64-sa-ic-del s5 r) r) r)))
       (if (fx= (map-len s6) 0) nil s6))))
 
 ;; Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
@@ -2680,7 +2665,7 @@
            (m0 (if (or (null a) (null b))
                  (map)
                  (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
-                             (if (or (fx= k 395) (fx= k 396) (fx= k 397) (and (fx>= k 7000) (fx< k 9000)) (not (has b k)))
+                             (if (or (fx= k 395) (fx= k 396) (fx= k 397) (fx= k 398) (and (fx>= k 7000) (fx< k 10000)) (not (has b k)))
                                acc
                                (let ((vb (get b k)))
                                  (cond
@@ -2698,7 +2683,7 @@
                  (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
                              (if (and (fx>= k 7000) (fx< k 8000)) (put acc k v) acc)) m1 b)))
            (m3 (if (fx= sh 0) m2 (put m2 395 sh)))
-           (m (xav-a64-sa-ic-join a b m3)))
+           (m (xav-a64-sa-xtry-join a b (xav-a64-sa-ic-join a b m3))))
       (if (fx= (map-len m) 0) nil m))))
 
 ;; Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
@@ -2731,13 +2716,13 @@
 
 ;; Check whether every caller GPR `0..7` carrying `gen` (bit 10) into callee `dep0` (`0..1023`) has `nt5` set in `tcm`
 ;; (and neither FP nor TC `gen` enters `dep0`), so a callee with `may-t15 == 0` preserves `may-t15 == 0` on its result.
-(def xav-a64-sa-in-nt5-p ((dep0 i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc (tcm i64)) -> bool
+(def xav-a64-sa-in-nt5-p ((dep0 i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc (tcm i64) (rsh-p bool)) -> bool
   (if (or (and (not (fx= (fxand dep0 256) 0))
                (not (fx= (fxand (xav-a64-fp-caller-union fp0 fp1 fph) 1024) 0)))
           (and (not (fx= (fxand dep0 512) 0)) (not (fx= (fxand (xav-a64-sa-tc-out tc) 1024) 0))))
     nil
     (let ((d8 (fxand dep0 255))
-          (nm (fxshr tcm 30)))
+          (nm (if rsh-p 0 (fxshr tcm 30))))
       (if (fx= d8 0)
         t
         (and (or (fx= (fxand d8 1) 0) (fx= (fxand p0 1024) 0) (not (fx= (fxand nm 1) 0)))
@@ -2814,7 +2799,7 @@
 
 ;; Drop ONLY the high half (`clo-gen`, bits 30..59) of `sa-m` for register `r` (0..29) on `st`, keeping low `sa-m` intact.
 (def xav-a64-st-drop-hi ((st vec) (r i64)) -> vec
-  (if (or (fx< r 0) (fx>= r 30))
+  (if (or (fx< r 0) (fx>= r 30) (not (fx= (fxand (get-or (at st 13) 900 0) (xav-bit r)) 0)))
     st
     (let* ((sa (at st 25))
            (b (xav-bit (fx+ r 30))))
