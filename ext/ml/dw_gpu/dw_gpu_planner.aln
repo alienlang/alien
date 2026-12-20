@@ -1,0 +1,277 @@
+;;; dw_gpu_planner.aln -- Pure (--caps none) Closed-Form Static VRAM Arena Planner
+;;; Matches ext/ml/dw_gpu/dw_arena_manifest.h and bench/verify/dw_gpu/DwArenaProofs.lean byte-for-byte.
+
+(module dw_gpu_planner
+  (export align-up align-up-256 next-pow2 dtype-bytes
+          DwPlanCfg make-dwplancfg
+          DwArenaResult make-dwarenaresult
+          dwarenaresult-valid dwarenaresult-off-r0 dwarenaresult-sz-r0
+          dwarenaresult-off-r1 dwarenaresult-sz-r1
+          dwarenaresult-off-r2 dwarenaresult-sz-r2
+          dwarenaresult-off-r3 dwarenaresult-sz-r3
+          dwarenaresult-off-r4 dwarenaresult-sz-r4
+          dwarenaresult-slot-data dwarenaresult-slot-valid
+          dwarenaresult-sz-filter dwarenaresult-sz-sort
+          dwarenaresult-sz-join dwarenaresult-sz-agg
+          dwarenaresult-sz-tpch dwarenaresult-sz-vec
+          dwarenaresult-total-slab
+          dw-plan-arena preset-rel-only preset-hybrid-vec)
+
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  (def align-up ((x i64) (a i64)) -> i64
+    (if (or (fx<= x 0) (fx<= a 0))
+      0
+      (fx* (fx/ (fx+ x (fx- a 1)) a) a)))
+
+  (def align-up-256 ((x i64)) -> i64 (align-up x 256))
+
+  (def- next-pow2-loop ((x i64) (p i64) (fuel i64)) -> i64
+    (cond
+      ((fx>= p x) p)
+      ((fx<= fuel 0) p)
+      (t (next-pow2-loop x (fx* p 2) (fx- fuel 1)))))
+
+  (def next-pow2 ((x i64)) -> i64
+    (if (fx<= x 1) 1 (next-pow2-loop x 1 60)))
+
+  (def dtype-bytes ((dt i64)) -> i64
+    (cond
+      ((or (fx= dt 9) (fx= dt 10) (fx= dt 11)) 1)
+      ((or (fx= dt 7) (fx= dt 8)) 2)
+      ((or (fx= dt 1) (fx= dt 2) (fx= dt 5)) 4)
+      ((or (fx= dt 3) (fx= dt 4) (fx= dt 6)) 8)
+      (t 0)))
+
+  (struct DwPlanCfg
+    (max-col-slots i64)
+    (max-rows-per-slot i64)
+    (max-col-elem-bytes i64)
+    (max-hash-tables i64)
+    (max-hash-partitions i64)
+    (max-hash-key-bytes i64)
+    (max-groups i64)
+    (max-vec-n i64)
+    (max-vec-d i64)
+    (vec-dtype i64)
+    (max-queries i64)
+    (max-k i64)
+    (max-r i64)
+    (max-nlist i64)
+    (max-m-sub i64)
+    (max-graph-deg i64)
+    (max-upper-levels i64)
+    (max-upper-nodes i64)
+    (max-upper-edges i64)
+    (max-graph-visited-cap i64)
+    (max-itopk i64)
+    (max-search-width i64)
+    (rerank-fp32 i64)
+    (ivfpq-build i64)
+    (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64))
+
+  (struct DwArenaResult
+    (valid bool)
+    (off-r0 i64) (sz-r0 i64)
+    (off-r1 i64) (sz-r1 i64)
+    (off-r2 i64) (sz-r2 i64)
+    (off-r3 i64) (sz-r3 i64)
+    (off-r4 i64) (sz-r4 i64)
+    (slot-data i64) (slot-valid i64)
+    (sz-filter i64) (sz-sort i64) (sz-join i64)
+    (sz-agg i64) (sz-tpch i64) (sz-vec i64)
+    (total-slab i64))
+
+  (def- hash-table-sz ((b i64) (p i64) (kb i64)) -> i64
+    (if (fx<= b 0)
+      0
+      (let* ((slots (fx+ (fx* 4 b) (fx* 17 p))))
+        (fx+ (align-up-256 (fx* slots kb))
+             (fx+ (fx* 2 (align-up-256 (fx* slots 4)))
+                  (fx+ (align-up-256 (fx* b 4))
+                       (fx* 2 (align-up-256 (fx* (fx+ p 1) 4)))))))))
+
+  (def- get-b ((c DwPlanCfg) (idx i64)) -> i64
+    (cond
+      ((fx= idx 0) (dwplancfg-b0 c))
+      ((fx= idx 1) (dwplancfg-b1 c))
+      ((fx= idx 2) (dwplancfg-b2 c))
+      ((fx= idx 3) (dwplancfg-b3 c))
+      ((fx= idx 4) (dwplancfg-b4 c))
+      ((fx= idx 5) (dwplancfg-b5 c))
+      (t 0)))
+
+  (def- compute-r1-sz ((c DwPlanCfg) (i i64) (acc i64)) -> i64
+    (if (fx>= i (dwplancfg-max-hash-tables c))
+      acc
+      (compute-r1-sz c (fx+ i 1)
+        (fx+ acc (hash-table-sz (get-b c i)
+                                (dwplancfg-max-hash-partitions c)
+                                (dwplancfg-max-hash-key-bytes c))))))
+
+  (def- compute-max-b ((c DwPlanCfg) (i i64) (acc i64)) -> i64
+    (if (fx>= i (dwplancfg-max-hash-tables c))
+      acc
+      (compute-max-b c (fx+ i 1) (max-i64 acc (get-b c i)))))
+
+  (def- compute-r2 ((c DwPlanCfg)) -> i64
+    (let* ((dt (dwplancfg-vec-dtype c))
+           (eb (dtype-bytes dt)))
+      (if (or (fx= dt 0) (fx= eb 0))
+        0
+        (let* ((n (dwplancfg-max-vec-n c))
+               (d (dwplancfg-max-vec-d c))
+               (q (dwplancfg-max-queries c))
+               (k (dwplancfg-max-k c))
+               (nl (dwplancfg-max-nlist c))
+               (ms (dwplancfg-max-m-sub c))
+               (deg (dwplancfg-max-graph-deg c))
+               (rr (dwplancfg-rerank-fp32 c))
+               (d-pad (align-up d (fx/ 16 eb)))
+               (d-f32 (align-up d 4))
+               (sq (if (and (fx> q 0) (fx> k 0))
+                     (fx+ (align-up-256 (fx* (fx* q d-pad) eb))
+                          (fx+ (if (not (fx= rr 0)) (align-up-256 (fx* (fx* q d-f32) 4)) 0)
+                               (fx+ (fx* 2 (align-up-256 (fx* q 4)))
+                                    (fx+ (align-up-256 (fx* q 8))
+                                         (fx* 2 (align-up-256 (fx* (fx* q k) 4)))))))
+                     0))
+               (sb (if (fx> n 0)
+                     (fx+ (align-up-256 (fx* (fx* n d-pad) eb))
+                          (fx+ (if (not (fx= rr 0)) (align-up-256 (fx* (fx* n d-f32) 4)) 0)
+                               (fx+ (fx* 2 (align-up-256 (fx* n 4)))
+                                    (align-up-256 (fx* n 8)))))
+                     0))
+               (si (if (fx> nl 0)
+                     (let* ((n-ivf (fx+ n (fx* 31 nl))))
+                       (fx+ (align-up-256 (fx* (fx* nl d-f32) 4))
+                            (fx+ (align-up-256 (fx* (fx* 256 d) 4))
+                                 (fx+ (align-up-256 (fx* (fx+ nl 1) 4))
+                                      (fx+ (align-up-256 (fx* nl 4))
+                                           (fx+ (align-up-256 (fx* n-ivf ms))
+                                                (align-up-256 (fx* n-ivf 4))))))))
+                     0))
+               (sg (if (and (fx> deg 0) (fx> n 0))
+                     (let* ((un (dwplancfg-max-upper-nodes c))
+                            (ue (dwplancfg-max-upper-edges c))
+                            (ul (dwplancfg-max-upper-levels c))
+                            (bg (align-up-256 (fx* (fx* n deg) 4)))
+                            (ug (if (fx> un 0)
+                                  (fx+ (align-up-256 (fx* (fx+ ul 1) 4))
+                                       (fx+ (align-up-256 (fx* (fx+ un 1) 4))
+                                            (fx+ (align-up-256 (fx* ue 4))
+                                                 (fx* 2 (align-up-256 (fx* un 4))))))
+                                  0)))
+                       (fx+ bg ug))
+                     0)))
+          (fx+ sq (fx+ sb (fx+ si sg)))))))
+
+  (def- compute-vec-work ((c DwPlanCfg)) -> i64
+    (if (fx= (dwplancfg-vec-dtype c) 0)
+      0
+      (let* ((n (dwplancfg-max-vec-n c))
+             (d (dwplancfg-max-vec-d c))
+             (q (dwplancfg-max-queries c))
+             (k (dwplancfg-max-k c))
+             (r (dwplancfg-max-r c))
+             (nl (dwplancfg-max-nlist c))
+             (ms (dwplancfg-max-m-sub c))
+             (deg (dwplancfg-max-graph-deg c))
+             (rr (dwplancfg-rerank-fp32 c))
+             (r-ex (if (not (fx= rr 0)) r k))
+             (d-f32 (align-up d 4))
+             (sz-ex (if (and (fx> q 0) (fx> r-ex 0))
+                      (fx+ (align-up-256 (fx* (fx* (fx* q 64) r-ex) 8))
+                           (align-up-256 (fx* (fx* q r-ex) 8)))
+                      0))
+             (bit-b (fx+ (fx* (fx/ (fx+ n 31) 32) 4) 64))
+             (sz-ivf-imp (if (fx> nl 0) (align-up-256 bit-b) 0))
+             (sz-ivf-q (if (and (fx> nl 0) (fx> q 0))
+                         (let* ((q256 (fx* q 256))
+                                (sb (align-up-256 (fx* q256 8)))
+                                (sc (align-up-256 (fx* (fx* q256 8) 8)))
+                                (s24 (fx+ (align-up-256 (fx* q256 12))
+                                          (fx+ (align-up-256 (fx* (fx+ nl 1) 4))
+                                               (fx+ (align-up-256 (fx* (fx* q256 r) 8))
+                                                    (fx+ (align-up-256 (fx* (fx* q r) 8))
+                                                         (fx+ (align-up-256 (fx* (fx* (fx* 512 256) ms) 4))
+                                                              (align-up-256 bit-b))))))))
+                           (fx+ sb (max-i64 sc s24)))
+                         0))
+             (sz-ivf (max-i64 sz-ivf-imp sz-ivf-q))
+             (sz-bld (if (and (not (fx= (dwplancfg-ivfpq-build c) 0)) (fx> nl 0))
+                       (let* ((nl256 (max-i64 nl 256))
+                              (pa (fx+ (align-up-256 (fx* (fx* 262144 d-f32) 4))
+                                       (fx+ (align-up-256 (fx* 262144 4))
+                                            (fx+ (align-up-256 (fx* (fx* nl256 d-f32) 4))
+                                                 (align-up-256 (fx* nl256 4))))))
+                              (pcd (fx+ (align-up-256 (fx* n 4))
+                                        (align-up-256 (fx* (fx+ nl 1) 4)))))
+                         (max-i64 pa pcd))
+                       0))
+             (sz-gr (if (fx> deg 0)
+                      (let* ((itopk (dwplancfg-max-itopk c))
+                             (cand (fx+ itopk (fx* (dwplancfg-max-search-width c) deg))))
+                        (fx+ (align-up-256 (fx* (fx* 512 (dwplancfg-max-graph-visited-cap c)) 8))
+                             (fx+ (align-up-256 (fx* (fx* 512 cand) 8))
+                                  (align-up-256 (fx* (fx* 512 itopk) 8)))))
+                      0)))
+        (max-i64 (max-i64 sz-ex sz-ivf) (max-i64 sz-bld sz-gr)))))
+
+  (def dw-plan-arena ((c DwPlanCfg)) -> DwArenaResult
+    (let* ((mr (dwplancfg-max-rows-per-slot c))
+           (slot-d (align-up-256 (fx+ (fx* mr (dwplancfg-max-col-elem-bytes c)) 64)))
+           (slot-v (align-up-256 (fx+ (fx* (fx/ (fx+ mr 31) 32) 4) 64)))
+           (sz-r0 (fx* (dwplancfg-max-col-slots c) (fx+ slot-d slot-v)))
+           (sz-r1 (compute-r1-sz c 0 0))
+           (mb (compute-max-b c 0 0))
+           (sz-r2 (compute-r2 c))
+           (sz-r3 2048)
+           (ft (fx/ (fx+ mr 4095) 4096))
+           (st (fx/ (fx+ mr 4095) 4096))
+           (sz-f (fx+ (align-up-256 (fx* (fx+ ft 1) 4))
+                      (fx* 2 (align-up-256 (fx* (fx+ ft 1) 8)))))
+           (sz-lb8 (fx+ (align-up-256 (fx* (fx* st 256) 4))
+                        (fx* 2 (align-up-256 (fx* (fx* st 256) 8)))))
+           (sz-h11 (align-up-256 (fx* (fx* st 2048) 4)))
+           (sz-s (fx+ (fx* 5 (align-up-256 (fx* mr 8)))
+                      (fx+ (align-up-256 (fx* (fx* 8 2048) 8))
+                           (max-i64 sz-lb8 sz-h11))))
+           (sz-j (fx+ (align-up-256 (fx* mb 16))
+                      (fx+ (align-up-256 (fx* mr 16))
+                           (fx+ (align-up-256 (fx* mr 4))
+                                (fx+ sz-f (max-i64 sz-s (align-up-256 (fx* mr 8))))))))
+           (sa1 (align-up-256 (fx* 512 212992)))
+           (gcap (next-pow2 (max-i64 16 (fx* 2 (dwplancfg-max-groups c)))))
+           (sa2 (fx+ (align-up-256 (fx* (fx+ gcap 1) 224))
+                     (fx+ (align-up-256 (fx* mr 16))
+                          (fx+ (align-up-256 (fx* (fx+ (dwplancfg-max-hash-partitions c) 1) 4))
+                               sz-s))))
+           (sz-a (max-i64 sa1 sa2))
+           (sq1 (align-up-256 (fx* 512 384)))
+           (sq9 (align-up-256 (fx* 512 2800)))
+           (sqd (fx+ (align-up-256 (fx* mr 4)) (fx+ (align-up-256 (fx* mr 8)) sz-s)))
+           (scb (fx+ (align-up-256 (fx* 1024 16)) sz-a))
+           (sz-t (max-i64 (max-i64 sq1 sq9) (max-i64 sqd scb)))
+           (sz-v (compute-vec-work c))
+           (sz-r4 (max-i64 (max-i64 (max-i64 sz-f sz-s) (max-i64 sz-j sz-a))
+                           (max-i64 sz-t sz-v)))
+           (off-r0 0)
+           (off-r1 (fx+ off-r0 sz-r0))
+           (off-r2 (fx+ off-r1 sz-r1))
+           (off-r3 (fx+ off-r2 sz-r2))
+           (off-r4 (fx+ off-r3 sz-r3))
+           (total (fx+ off-r4 sz-r4)))
+      (make-dwarenaresult t off-r0 sz-r0 off-r1 sz-r1 off-r2 sz-r2
+                          off-r3 sz-r3 off-r4 sz-r4 slot-d slot-v
+                          sz-f sz-s sz-j sz-a sz-t sz-v total)))
+
+  (def preset-rel-only () -> DwPlanCfg
+    (make-dwplancfg 16 1048576 8 6 256 8 100000
+                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    65536 65536 65536 65536 65536 0))
+
+  (def preset-hybrid-vec () -> DwPlanCfg
+    (make-dwplancfg 8 65536 8 2 64 4 16384
+                    100000 128 5 64 10 128 256 16 32 4 4096 16384 2048 64 4 1 1
+                    16384 16384 0 0 0 0)))

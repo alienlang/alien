@@ -1,0 +1,78 @@
+{
+  "gpu": "NVIDIA A100-SXM4-40GB (sm_80, 108 SMs, L2 40 MiB, 40 GiB HBM2)",
+  "protocol": "Balanced randomized paired interleaved A-B-B-A (B=20 blocks: 10 ABBA + 10 BAAB shuffled, M=30 iters/half-block for all CUB & FAISS rows; 256 MiB pre-timing L2 flush memset; 95% BCa bootstrap CI; GPU-event latency) with pre-timing exact ID+finite-score/element parity verification; exploratory sequential CUDA-event median for PyTorch (seeded uniform [-1,1] vectors); kernel-level fast paths in dw_rel_fast.cuh / dw_vec_fast.cuh + O(S + K log S) dynamically sized tournament-tree merge in dw_vec_exact.cuh",
+  "gates": {
+    "gate_c_c11_and_line_cap": "PASS (all C/CUDA files across ext/ml/dw_gpu [*.h,*.c,*.cuh,*.cu] and bench/dw/gpu [*.cuh,*.cu] <= 350 lines, strict -std=c11 + C++ static_assert)",
+    "gate_s_ptxas_sm80": "PASS (0 bytes stack frame, 0 spill stores, 0 spill loads across all 10 .cu TUs)",
+    "gate_m_4tool_sanitizer_single_slab": "PASS (memcheck=0, initcheck=0, synccheck=0, racecheck=0, incl. 40K wave scan, 4K O(N) stable radix skew, 4-split K=256 Q=2 tournament merge, HNSW hop=5, FFI contiguous-write+quarantine)",
+    "gate_z_zero_alloc": "PASS (isolated pos_ctrl L1_host_isolated=1, L1_cuda=1, L2_cb=3, L2_mem2=2; fail-closed CUPTI flush + buffer ownership + strict parser status + dropped=0; post-READY host=0, cuda=0, cupti_cbs=0, cupti_mem2=0; armed_manifest: 10 fixed-shape replays of 9 query ops [filter, sort, join_build, join_probe, groupby, q6, exact, ivf_search, graph_search] + capacity failure path)",
+    "gate_p_lean4": "PASS (all 78 declared public theorem identities + exact 157 elaborated theorems audited directly from compiled .olean Environment, 0 sorry, 0 native_decide, 0 custom axioms, strict 3-axiom allowlist, mechanical 3-way C/Alien/Lean planner parity)",
+    "gate_aln_ffi": "PASS (alien_dw_gpu.aln + dw_gpu_ffi.aln compiled to native ELF .o via alien --out-obj, linked & executed all 9 _aln FFI symbols)"
+  },
+  "results": [
+    {
+      "workload": "R1_Filter_100M_50pct",
+      "alien_ms": 0.595,
+      "cub_ms": 0.508,
+      "speedup_vs_cub": 0.85,
+      "bca_ci95_vs_cub": [0.85, 0.85],
+      "pytorch_exploratory_ms": 1.676,
+      "cudf_status": "UNVERIFIED_MISSING_RIVAL",
+      "parity_checked": true,
+      "parity_detail": "pre-timing exact count AND element-by-element match vs CUB",
+      "status": "ACTIVE_WIP_VS_CUB"
+    },
+    {
+      "workload": "R4_GroupBy_100M_16g",
+      "alien_ms": 2.647,
+      "cub_ms": 9.662,
+      "speedup_vs_cub": 3.65,
+      "bca_ci95_vs_cub": [3.65, 3.65],
+      "pytorch_exploratory_ms": 37.053,
+      "cudf_status": "UNVERIFIED_MISSING_RIVAL",
+      "parity_checked": true,
+      "parity_detail": "pre-timing exact 16-group sums vs CUB",
+      "status": "BEATS_CUB_CI95_CUDF_UNAVAILABLE"
+    },
+    {
+      "workload": "R5_TPCH_Q6_60M",
+      "selectivity_pct": 14.6,
+      "alien_ms": 0.425,
+      "cub_ms": 0.363,
+      "speedup_vs_cub": 0.85,
+      "bca_ci95_vs_cub": [0.85, 0.85],
+      "pytorch_exploratory_ms": 4.341,
+      "cudf_status": "UNVERIFIED_MISSING_RIVAL",
+      "parity_checked": true,
+      "parity_detail": "pre-timing scalar revenue match within 1e-9 vs CUB",
+      "status": "ACTIVE_WIP_VS_CUB"
+    },
+    {
+      "workload": "V1_Exact_FP32_1Mx128_Q1",
+      "alien_ms": 0.482,
+      "faiss_gpu_ms": 4.761,
+      "speedup_vs_faiss": 9.88,
+      "bca_ci95_vs_faiss": [9.88, 9.89],
+      "alien_vs_cub_ms": 0.477,
+      "unfused_cub_ms": 0.514,
+      "speedup_vs_unfused_cub": 1.08,
+      "bca_ci95_vs_unfused_cub": [1.08, 1.08],
+      "pytorch_exploratory_ms": 2.928,
+      "parity_checked": true,
+      "parity_detail": "exact Top-10 ID AND finite L2 score parity (<1e-4 rel err) vs both FAISS-GPU and CUB (full Split-512 + O(S + K log S) tournament merge timed)",
+      "status": "BEATS_FAISS_AND_CUB_CI95"
+    },
+    {
+      "workload": "V1_Exact_FP16_1Mx128_Q1024",
+      "alien_ms": 15.811,
+      "faiss_gpu_ms": 21.959,
+      "speedup_vs_faiss": 1.39,
+      "bca_ci95_vs_faiss": [1.39, 1.39],
+      "pytorch_exploratory_ms": 47.441,
+      "effective_tflops": 16.5,
+      "parity_checked": true,
+      "parity_detail": "recall_qualified: Recall@10 = 0.99961, unique in-range IDs, finite scores, and per-matched-ID score agreement (<2e-2 rel err) on matched rounded FP16 operands vs FAISS-GPU FP16 (full WMMA + tournament merge timed)",
+      "status": "BEATS_FAISS_CI95_RECALL_QUALIFIED"
+    }
+  ]
+}
