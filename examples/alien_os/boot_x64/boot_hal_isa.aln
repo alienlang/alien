@@ -1,0 +1,168 @@
+;;; examples/alien_os/boot_x64/boot_hal_isa.aln -- Privileged x86-64 ISA HAL Typed Alien-S leaves
+;;; for COM1 UART init/TX/RX/readline, ACPI poweroff, CPUID probing/decoding, and MSR setup/readback.
+;;; Gated by dual MIR verification (non-strict PASS + --strict-unpriv privileged-op REJECT).
+
+;; Privileged x86-64 ISA HAL leaves (COM1 port I/O, ACPI/ISA exit, CPUID, MSRs).
+(def xa-boot-hal-isa-src ()
+  '(;; Initialize 16550A COM1 UART (0x3f8..0x3fc) to 115200 8N1 with FIFO enabled.
+    (def hal_uart_init () -> i64
+      (x64-out8! 1017 0)
+      (x64-out8! 1019 128)
+      (x64-out8! 1016 1)
+      (x64-out8! 1017 0)
+      (x64-out8! 1019 3)
+      (x64-out8! 1018 7)
+      (x64-out8! 1020 3)
+      (return 0))
+
+    ;; Write buf[0..len) to COM1 in 16-byte THRE FIFO batches (packed!=0: packed OUTL/OUTW/OUTB;
+    ;; packed==0: poll THRE ready and return 0 so caller issues one 16-byte rep outsb VM exit).
+    (def hal_uart_write ((buf (slice u8)) (packed i64)) -> i64
+      (if (= packed 0)
+        (let* ((wait i64 1))
+          (while (= wait 1)
+            (if (!= (bit-and (x64-in8 1021) 32) 0) (set! wait 0)))
+          (return 0)))
+      (let* ((n i64 (len buf))
+             (pos i64 0))
+        (while (< pos n)
+          (let* ((rem i64 (- n pos))
+                 (cnt i64 (if (> rem 16) 16 rem))
+                 (end i64 (+ pos cnt)))
+            (let* ((wait i64 1))
+              (while (= wait 1)
+                (if (!= (bit-and (x64-in8 1021) 32) 0) (set! wait 0))))
+            (while (<= (+ pos 4) end)
+              (x64-out32! 1016 (load-u32 buf pos))
+              (set! pos (+ pos 4)))
+            (if (<= (+ pos 2) end)
+              (progn
+                (x64-out16! 1016 (load-u16 buf pos))
+                (set! pos (+ pos 2))))
+            (if (< pos end)
+              (progn
+                (x64-out8! 1016 (at buf pos))
+                (set! pos (+ pos 1))))))
+        (return n)))
+
+    ;; Poll COM1 for one printable ASCII command line into line[0..cap), NUL-terminated; 1=ok, 0=overflow.
+    (def hal_uart_readline ((line (slice u8 mut))) -> i64
+      (let* ((cap i64 (len line))
+             (n i64 0)
+             (ovf i64 0))
+        (if (<= cap 0) (return 0))
+        (while (= 1 1)
+          (let* ((wait i64 1))
+            (while (= wait 1)
+              (if (!= (bit-and (x64-in8 1021) 1) 0) (set! wait 0))))
+          (let* ((ch i64 (x64-in8 1016)))
+            (if (or (= ch 10) (= ch 13)) (break))
+            (if (or (= ch 8) (= ch 127))
+              (if (> n 0) (set! n (- n 1)))
+              (if (and (>= ch 32) (<= ch 126))
+                (if (< (+ n 1) cap)
+                  (progn (put! line n ch) (set! n (+ n 1)))
+                  (set! ovf 1))))))
+        (put! line n 0)
+        (return (if (= ovf 0) 1 0))))
+
+    ;; Flush COM1 transmitter, trigger ACPI PM1a (0x604) or ISA debug-exit (0xf4), then HLT.
+    (def hal_poweroff ((failure i64)) -> i64
+      (let* ((wait i64 1))
+        (while (= wait 1)
+          (if (!= (bit-and (x64-in8 1021) 64) 0) (set! wait 0))))
+      (if (= failure 0) (x64-out16! 1540 8192))
+      (x64-out8! 244 (if (= failure 0) 0 1))
+      (x64-hlt)
+      (return 0))
+
+    ;; Probe CPUID leaves (0x80000000, 0x80000001, 0, 1, 7) and decode {amd, sep, cr4_prot} into out[24].
+    ;; Returns 0 on ok, -1 if extended features missing, -2 if NX/SYSCALL missing.
+    (def hal_cpuid_decode ((out (slice u8 mut))) -> i64
+      (if (< (len out) 24) (return -1))
+      (let-mv ((e0a i64) (e0b i64) (e0c i64) (e0d i64)) (x64-cpuid 2147483648 0)
+        (if (u< e0a 2147483649) (return -1))
+        (let-mv ((e1a i64) (e1b i64) (e1c i64) (e1d i64)) (x64-cpuid 2147483649 0)
+          (if (!= (bit-and e1d 1050624) 1050624) (return -2))
+          (let-mv ((mb i64) (vb i64) (vc i64) (vd i64)) (x64-cpuid 0 0)
+            (let-mv ((l1a i64) (l1b i64) (l1c i64) (l1d i64)) (x64-cpuid 1 0)
+              (let* ((amd i64 (if (or (and (= vb 1752462657) (= vd 1769238117) (= vc 1145913699))
+                                      (and (= vb 1869052232) (= vd 1852131182) (= vc 1701734773))) 1 0))
+                     (sep i64 (if (!= (bit-and l1d 2048) 0) 1 0))
+                     (cr4 i64 (if (!= (bit-and l1c 131072) 0) 131072 0)))
+                (if (u>= mb 7)
+                  (let-mv ((l7a i64) (l7b i64) (l7c i64) (l7d i64)) (x64-cpuid 7 0)
+                    (if (!= (bit-and l7b 128) 0) (set! cr4 (bit-or cr4 1048576)))
+                    (if (!= (bit-and l7b 1048576) 0) (set! cr4 (bit-or cr4 2097152)))
+                    (if (!= (bit-and l7c 4) 0) (set! cr4 (bit-or cr4 2048)))))
+                (put-u64! out 0 amd)
+                (put-u64! out 8 sep)
+                (put-u64! out 16 cr4)
+                (return 0)))))))
+
+    ;; Configure EFER/STAR/LSTAR/FS/GS/KGS/CSTAR/SYSENTER MSRs (FMASK 0xc0000084 stays anchored in C).
+    (def hal_init_msrs ((syscall_entry i64) (amd i64) (sep i64)) -> i64
+      (x64-wrmsr! 3221225600 (bit-or (x64-rdmsr 3221225600) 2049))
+      (x64-wrmsr! 3221225601 (bit-or (shl 32 48) (shl 24 32)))
+      (x64-wrmsr! 3221225602 syscall_entry)
+      (x64-wrmsr! 3221225728 0)
+      (x64-wrmsr! 3221225729 0)
+      (x64-wrmsr! 3221225730 0)
+      (if (!= amd 0) (x64-wrmsr! 3221225603 0))
+      (if (!= sep 0)
+        (progn
+          (x64-wrmsr! 372 0)
+          (x64-wrmsr! 373 0)
+          (x64-wrmsr! 374 0)))
+      (return 0))
+
+    ;; Snapshot architectural MSRs into elf-arch args[128..208) (EFER, FS/GS/KGS, CSTAR, SYSENTER, amd, sep).
+    (def hal_read_arch_msrs ((args (slice u8 mut)) (amd i64) (sep i64)) -> i64
+      (if (< (len args) 208) (return -1))
+      (put-u64! args 128 (x64-rdmsr 3221225600))
+      (put-u64! args 136 (x64-rdmsr 3221225728))
+      (put-u64! args 144 (x64-rdmsr 3221225729))
+      (put-u64! args 152 (x64-rdmsr 3221225730))
+      (put-u64! args 160 (if (!= amd 0) (x64-rdmsr 3221225603) 0))
+      (put-u64! args 168 (if (!= sep 0) (x64-rdmsr 372) 0))
+      (put-u64! args 176 (if (!= sep 0) (x64-rdmsr 373) 0))
+      (put-u64! args 184 (if (!= sep 0) (x64-rdmsr 374) 0))
+      (put-u64! args 192 amd)
+      (put-u64! args 200 sep)
+      (return 0))))
+
+;; Exported symbols of the privileged x86-64 ISA HAL module.
+(def xa-boot-hal-isa-exports ()
+  '("hal_uart_init" "hal_uart_write" "hal_uart_readline" "hal_poweroff"
+    "hal_cpuid_decode" "hal_init_msrs" "hal_read_arch_msrs"))
+
+;; Lowers, AIR-verifies (privileged), optimizes, and emits boot-hal-isa.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-boot-emit-hal-isa (raw wrapper mir-x64) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-hal-isa-src)))
+         (m (xa-os-s-lower-and-verify routines "x86-64"))
+         (opt (xa-air-opt-l-mod m))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (labels (xa-os-s-build-labels routines (map)))
+         (comp (xa-boot-compile-x64-loop (xa-air-mod-funcs lmod) labels (xa-cmod-new) nil))
+         (fn-irs (nth 0 comp))
+         (cmod-out (nth 1 comp))
+         (ir (xa-os-s-flatten fn-irs nil))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 HAL ISA text base"))
+    (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot HAL ISA leaf needs no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
+    (write-file mir-x64
+      (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+        (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))
+        ")\n"))
+    (write-file wrapper
+      (xa-boot-asm-symbols-at (xa-boot-hal-isa-exports) "boot_hal_isa" tbl base size
+        (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nboot_hal_isa:\n"
+             ".incbin \"boot-hal-isa.elf\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))

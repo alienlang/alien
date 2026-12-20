@@ -1,0 +1,113 @@
+;;; examples/alien_os/smp_net_x64/smp_hal_isa.aln -- Privileged x86-64 ISA HAL leaves for
+;;; smp_kernel.c: COM1 LSR/RBR port-IO primitives, ACPI poweroff/halt, CPUID + IA32_APIC_BASE,
+;;; serialized RDTSC, MSR access, GS_BASE setup, and io-test port probes.
+;;;
+;;; Linked into both smpnet-aos.elf and smpnet-c.elf (.text.alien_hal), gated in build_smp_net.aln
+;;; by BOTH non-strict alien-ir-verify PASS (exact mir_fns) AND --strict-unpriv REJECT.
+
+;; Privileged x86-64 ISA HAL leaf module source (8 non-spinning leaves; caller loops with PAUSE).
+(def xa-sk-hal-isa-src ()
+  '(;; Read COM1 Line Status Register (0x3fd) once so caller can poll with PAUSE.
+    (def hal_com1_status () -> i64
+      (return (x64-in8 1021)))
+
+    ;; Read one byte from COM1 Receive Buffer Register (0x3f8) after caller saw LSR DR.
+    (def hal_com1_getc_now () -> i64
+      (return (x64-in8 1016)))
+
+    ;; Signal ACPI shutdown on port 0x604 (after caller drained COM1 TEMT with PAUSE) and halt forever.
+    (def hal_poweroff ((failure i64)) -> i64
+      (x64-out16! 1540 (if (!= failure 0) 8193 8192))
+      (while (= 1 1)
+        (x64-hlt))
+      (return 0))
+
+    ;; Query CPUID(0,0) and CPUID(7,0), store {max_leaf, ebx, ecx} in ctx[720..744), return IA32_APIC_BASE.
+    (def hal_cpuid_apic ((ctx (slice u8 mut))) -> i64
+      (if (< (len ctx) 744) (return 0))
+      (let* ((ml i64 0)
+             (b7 i64 0)
+             (c7 i64 0))
+        (let-mv ((a0 i64) (b0 i64) (c0 i64) (d0 i64)) (x64-cpuid 0 0)
+          (set! ml a0))
+        (if (u>= ml 7)
+          (let-mv ((a1 i64) (b1 i64) (c1 i64) (d1 i64)) (x64-cpuid 7 0)
+            (set! b7 b1)
+            (set! c7 c1)))
+        (put-u64! ctx 720 ml)
+        (put-u64! ctx 728 b7)
+        (put-u64! ctx 736 c7)
+        (return (x64-rdmsr 27))))
+
+    ;; Read serialized 64-bit hardware timestamp counter (LFENCE + RDTSC).
+    (def hal_rdtsc () -> i64
+      (fence-acq)
+      (return (x64-rdtsc)))
+
+    ;; Read 64-bit model-specific register or install IA32_GS_BASE / IA32_KERNEL_GS_BASE.
+    ;; When msr == 0, writes GS_BASE=val and KERNEL_GS_BASE=0; otherwise reads msr.
+    (def hal_msr_op ((msr i64) (val i64)) -> i64
+      (if (= msr 0)
+        (progn
+          (x64-wrmsr! 3221225729 val)
+          (x64-wrmsr! 3221225730 0)
+          (return 0))
+        (return (x64-rdmsr msr))))
+
+    ;; Execute single port-IO policy test `which` (0,1,2,4) after caller drained COM1 TEMT with PAUSE.
+    (def hal_io_test ((which i64)) -> i64
+      (if (= which 0) (return (x64-in8 128)))
+      (if (= which 1) (return (x64-in16 1016)))
+      (if (= which 2) (return (x64-in8 1540)))
+      (if (= which 3) (return 1))
+      (if (= which 4) (x64-out8! 1021 0))
+      (return 0))
+
+    ;; Execute non-spinning BSP ISA ops (1=out8 6=rdtsc 9=cpuid_apic 20=io_test after TEMT wait).
+    ;; Writes return value to ctx[448]; returns 1 if handled, 2 if io_test==3 needs rep insb, 0 otherwise.
+    (def hal_bsp_op ((ctx (slice u8 mut))) -> i64
+      (if (< (len ctx) 744) (return 0))
+      (let* ((op i64 (load-u64 ctx 384))
+             (a0 i64 (load-u64 ctx 408))
+             (a1 i64 (load-u64 ctx 416)))
+        (if (= op 1)
+          (progn (x64-out8! a0 (bit-and a1 255)) (put-u64! ctx 448 0) (return 1)))
+        (if (= op 6)
+          (progn (put-u64! ctx 448 (call-leaf hal_rdtsc)) (return 1)))
+        (if (= op 9)
+          (progn (put-u64! ctx 448 (call-leaf hal_cpuid_apic ctx)) (return 1)))
+        (if (= op 20)
+          (if (= a0 3) (return 2)
+            (progn
+              (let* ((_t i64 (call-leaf hal_io_test a0))) (set! _t 0))
+              (put-u64! ctx 448 0)
+              (return 1))))
+        (return 0)))))
+
+;; Public exported ABI symbols of smp-hal-isa.o called from smp_kernel.c.
+(def xa-sk-hal-isa-exports ()
+  '("hal_com1_status" "hal_com1_getc_now" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"))
+
+;; Compiles, AIR-verifies (privileged), optimizes, and emits smp-hal-isa.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-sn-emit-hal (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-sk-hal-isa-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-s-lower-and-verify routines "x86-64"))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 hal text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "smp_hal_isa leaves need no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-sn-asm-symbols-at (xa-sk-hal-isa-exports) "smp_hal_isa" tbl base size
+        (cat ".section .text.alien_hal,\"ax\",@progbits\n.balign 16\nsmp_hal_isa:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))

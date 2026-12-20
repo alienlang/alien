@@ -1,4 +1,4 @@
-/* Freestanding wrappers around the checked Alien-S leaves linked into each user ELF. */
+/* Freestanding Ring-3 syscall wrappers driving verified Typed Alien-S user leaves. */
 #include <stddef.h>
 #include <stdint.h>
 #include "user_abi.h"
@@ -8,7 +8,8 @@ extern int64_t user_pattern(void *, size_t, uint64_t, uint64_t);
 extern int64_t user_key(const char *, size_t);
 extern int64_t uex_kv_req_zero(const void *, size_t);
 extern int64_t uex_demo_step(uint64_t *, size_t, int64_t, int64_t, int64_t, int64_t);
-extern int64_t uex_ptr_check_step(uint64_t *, size_t, int64_t, int64_t);
+extern int64_t uex_mover_bench_prep(void *, size_t, int64_t, int64_t, int64_t);
+extern int64_t uex_rogue_step(uint64_t *, size_t, int64_t, int64_t, int64_t);
 
 static inline int64_t call(uint64_t id, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     register uint64_t r10 __asm__("r10") = d;
@@ -48,10 +49,6 @@ _Noreturn void user_main(uint64_t role) {
     }
 }
 #elif USER_KIND == 1
-static int64_t word(uint64_t index, uint64_t value) {
-    return user_word((void *)(uintptr_t)USER_MOVE, 4096, index, value);
-}
-
 /* Loading a valid user data selector must not be observable in a different domain. */
 static _Noreturn void segments(uint64_t role) {
     uint16_t ds, es, fs, gs;
@@ -67,6 +64,7 @@ static _Noreturn void segments(uint64_t role) {
 
 /* A round schedules two domains alternately. Each arm counts 256 operations per domain. */
 _Noreturn void user_main(uint64_t role) {
+    void *mpage = (void *)(uintptr_t)USER_MOVE;
     if (role == SEGMENT_SET || role == SEGMENT_CHECK) segments(role);
     if (role == DEMO_SEND || role == DEMO_RECV || role == DEMO_SEND_WRITE) {
         uint64_t out[8] = {0};
@@ -74,20 +72,18 @@ _Noreturn void user_main(uint64_t role) {
         for (int64_t step = 0;; ++step) {
             uex_demo_step(out, sizeof out, step, rc, (int64_t)role, (int64_t)USER_TOKEN);
             if (out[0] == 0) rc = call(out[1], out[2], out[3], out[4], out[5]);
-            else if (out[0] == 1) rc = user_pattern((void *)(uintptr_t)USER_MOVE, 4096, USER_TOKEN, out[1]);
-            else if (out[0] == 2) rc = word(out[1], out[2]);
+            else if (out[0] == 1) rc = user_pattern(mpage, 4096, USER_TOKEN, out[1]);
+            else if (out[0] == 2) rc = user_word(mpage, 4096, out[1], out[2]);
             else exit_user((unsigned)out[1]);
         }
     }
-    if (role == BENCH_SEND && word(0, USER_TOKEN) != (int64_t)USER_TOKEN) exit_user(4);
-    for (uint64_t i = 0; i < USER_BENCH_STEPS; ++i) {
-        if (role != BENCH_SYS) {
-            uint64_t step = 2 * i + (role == BENCH_RECV);
-            if (word(0, 0) != (int64_t)(USER_TOKEN + step) ||
-                word(0, USER_TOKEN + step + 1) != (int64_t)(USER_TOKEN + step + 1) ||
-                call(SYS_MOVE_PAGE, 1, USER_MOVE, USER_MOVE, 0) != 0)
-                exit_user(5);
-        }
+    if (role == BENCH_SEND && uex_mover_bench_prep(mpage, 4096, (int64_t)role, -1, (int64_t)USER_TOKEN))
+        exit_user(4);
+    for (int64_t i = 0; i < (int64_t)USER_BENCH_STEPS; ++i) {
+        if (role != BENCH_SYS &&
+            (uex_mover_bench_prep(mpage, 4096, (int64_t)role, i, (int64_t)USER_TOKEN) ||
+             call(SYS_MOVE_PAGE, 1, USER_MOVE, USER_MOVE, 0) != 0))
+            exit_user(5);
         if (call(SYS_YIELD, 0, 0, 0, 0) != 0) exit_user(6);
     }
     exit_user(0);
@@ -102,18 +98,15 @@ static int64_t dirty_flags_syscall(int64_t num, uint64_t *rflags_out) {
 
 /* Negative protection tests use ordinary accesses and do not install any code or mappings. */
 _Noreturn void user_main(uint64_t role) {
-    if (role == ROGUE_POINTERS) {
-        uint64_t out[4] = {0};
-        int64_t rc = 0;
-        for (int64_t step = 0;; ++step) {
-            uex_ptr_check_step(out, sizeof out, step, rc);
-            if (out[0] == 1) exit_user((unsigned)out[1]);
-            rc = call(out[1], 0, out[2], out[3], 0);
-        }
+    if (role != ROGUE_POINTERS && !user_key("rogue", 5)) exit_user(7);
+    uint64_t out[5] = {0};
+    int64_t rc = 0;
+    for (int64_t step = 0;; ++step) {
+        uex_rogue_step(out, sizeof out, step, rc, (int64_t)role);
+        if (out[0] == 1) exit_user((unsigned)out[1]);
+        if (out[0] == 2) break;
+        rc = call(out[1], out[2], out[3], out[4], 0);
     }
-    if (!user_key("rogue", 5) || call(SYS_FS_LIST, 0, 0, 0, 0) != -13 ||
-        call(SYS_MOVE_PAGE, 1, USER_MOVE, USER_MOVE, 0) != -13 ||
-        call(SYS_CONSOLE_WRITE, 0, 0, 0, 0) != -13) exit_user(7);
     if (role == ROGUE_KERNEL) (void)*(volatile uint64_t *)(uintptr_t)0x100000;
     else if (role == ROGUE_SIBLING) (void)*(volatile uint64_t *)(uintptr_t)USER_PRIVATE;
     else if (role == ROGUE_RX_WRITE) *(volatile uint8_t *)(uintptr_t)USER_BASE = 0;
