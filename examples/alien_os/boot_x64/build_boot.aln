@@ -25,7 +25,7 @@
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
-        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot" "boot_probe"))
+        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln.o" "kvm_boot" "boot_probe"))
 
 ;; Unlink symlinks as well as regular files and attempt every cleanup even if one is blocked.
 ;; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -339,14 +339,19 @@
                              (cat work "/user-domain.o") (cat work "/alienfs.o"))
                        120))))
 
-;; The launcher is a host executable; the comparator emits a line and exits with raw syscalls.
+;; The launcher is a Pure-Alien host executable linked with thin KVM/syscall C shims;
+;; the comparator emits a line and exits with raw syscalls.
 (def- build-host ((work str) (cc str)) -> bool (!fs-ro !exec !io)
-  (and (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat (boot-src) "kvm_boot.c")
-                           "-o" (cat work "/kvm_boot"))
-                     120)
-       (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
-                           (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe"))
-                     120)))
+  (let ((aln-o (cat work "/kvm_boot_aln.o")))
+    (and (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
+                             "--out-obj" aln-o "--file" (cat (boot-src) "kvm_boot_main.aln"))
+                       120)
+         (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" aln-o
+                             (cat (boot-src) "kvm_boot.c") "-lm" "-o" (cat work "/kvm_boot"))
+                       120)
+         (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
+                             (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe"))
+                       120))))
 
 ;; Compile only after every stale output has been cleared, including on missing prerequisites (exit 77 skips).
 (def- build-clean ((work str) (verifier str)) -> i64 (!fs-ro !fs !io !exec)
@@ -355,6 +360,8 @@
       ((not (rm-stale work (boot-outputs) t)) 1)
       ((not (sh/exec-p "build/alien-compiler"))
        (print "[SKIP] boot build: build/alien-compiler not found") 77)
+      ((not (sh/exec-p "build/alien"))
+       (print "[SKIP] boot build: build/alien not found") 77)
       ((not (sh/exec-p verifier)) (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) 1)
       ((not cc) (print "[SKIP] boot build: cc not found") 77)
       ((not as) (print "[SKIP] boot build: as not found") 77)

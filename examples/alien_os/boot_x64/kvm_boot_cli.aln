@@ -1,0 +1,230 @@
+;;; Pure-Alien strict CLI argument parser and usage printer for kvm_boot.
+
+(module kvm_boot_cli
+  (export BootCfg make-BootCfg BootCfg-ok BootCfg-err-code BootCfg-err-msg
+          BootCfg-kernel BootCfg-disk BootCfg-script BootCfg-baseline BootCfg-json
+          BootCfg-kvm-dev BootCfg-bench-boot BootCfg-bench-warm BootCfg-bench-user
+          BootCfg-blk-slot BootCfg-legacy-used BootCfg-blk-stall BootCfg-no-start-info
+          BootCfg-mask-smap BootCfg-mask-umip BootCfg-timeout BootCfg-warm-fault
+          parse-boot-args print-usage)
+
+  ;; Parsed kvm_boot CLI configuration (err-code: 0=ok, 2=usage or fault-flag error).
+  (struct BootCfg
+    (ok bool) (err-code i64) (err-msg str)
+    (kernel str) (disk str) (script str) (baseline str) (json str) (kvm-dev str)
+    (bench-boot bool) (bench-warm bool) (bench-user i64)
+    (blk-slot i64) (legacy-used bool) (blk-stall i64) (no-start-info bool)
+    (mask-smap bool) (mask-umip bool) (timeout i64) (warm-fault i64)
+    (seen-mask i64))
+
+  ;; Construct default empty BootCfg before walking argv.
+  (def- empty-cfg () -> BootCfg
+    (make-BootCfg t 0 "" "" "" "" "" "" "/dev/kvm" nil nil 0 0 nil 0 nil nil nil -1 0 0))
+
+  ;; Return a failed BootCfg that prints Usage: and exits 2.
+  (def- bad-usage ((cfg BootCfg)) -> BootCfg
+    (make-BootCfg nil 2 "" "" "" "" "" "" "" nil nil 0 0 nil 0 nil nil nil -1 0 0))
+
+  ;; Return a failed BootCfg with a custom stderr message and exit code 2.
+  (def- bad-msg ((msg str)) -> BootCfg
+    (make-BootCfg nil 2 msg "" "" "" "" "" "" nil nil 0 0 nil 0 nil nil nil -1 0 0))
+
+  ;; Print CLI usage synopsis to stderr matching kvm_boot.
+  (def print-usage ((prog str)) -> bool !io
+    (print-err
+      (cat "Usage:\n"
+           "  " prog " --kernel ELF --disk FILE\n"
+           "  " prog " --kernel ELF --disk FILE --script FILE\n"
+           "  " prog " --kernel ELF --disk FILE --bench-boot [--bench-warm] --baseline PATH --json PATH\n"
+           "  " prog " --kernel ELF --disk ALIENFS_IMG {--bench|--bench-warm} [--baseline PATH] --json PATH\n"
+           "  taskset -c 12-15 " prog " --kernel ELF --disk EXISTING_FILE --bench-user --json PATH\n"
+           "  " prog " --kernel ELF --disk EXISTING_FILE --bench-user-fallback --json PATH\n"
+           "Test-only quirks (interactive or --script only):\n"
+           "  --blk-slot N       place the block device in 512-byte slot N (0..7) at 0xfeb00000\n"
+           "  --blk-legacy-used  omit the status byte from used.len\n"
+           "  --blk-stall        never complete requests; require a guest reset before shutdown\n"
+           "  --no-start-info    enter the PVH entry point with EBX=0\n"
+           "  --nosmap           mask CPUID.7.0:EBX.SMAP from the vCPU\n"
+           "  --noumip           mask CPUID.7.0:ECX.UMIP from the vCPU\n"
+           "Options:\n"
+           "  --timeout SEC      stop a --script guest that has not shut down after SEC (1..3600, default 120)\n"
+           "  --kvm-dev PATH     KVM device to open (default /dev/kvm)"))
+    t)
+
+  ;; True when path operand is non-empty and does not start with "--".
+  (def- path-arg-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (not (and (fx>= n 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45))))))
+
+  ;; Parse strict ASCII decimal integer in [lo, hi] (no sign, whitespace, or leading zero); -1 on error.
+  (def- parse-bounded-dec-loop ((s str) (i i64) (n i64) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx< acc lo) -1 acc)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((d (fx- c 48)))
+            (if (fx> acc (fx/ (fx- hi d) 10))
+              -1
+              (parse-bounded-dec-loop s (fx+ i 1) n lo hi (fx+ (fx* acc 10) d))))
+          -1))))
+
+  ;; Validate strict decimal prefix (non-empty, no leading zero on multi-digit) and parse into [lo, hi].
+  (def- parse-bounded-dec ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (len s)))
+      (if (or (fx= n 0)
+              (fx< (byte s 0) 48)
+              (fx> (byte s 0) 57)
+              (and (fx= (byte s 0) 48) (fx> n 1)))
+        -1
+        (parse-bounded-dec-loop s 0 n lo hi 0))))
+
+  ;; Map test-only warm fault name to enum id 1..6, or 0 if unknown.
+  (def- warm-fault-id ((kind str)) -> i64
+    (cond
+      ((equal kind "slot1") 1)
+      ((equal kind "slot2") 2)
+      ((equal kind "host-bitmap") 3)
+      ((equal kind "dr0") 4)
+      ((equal kind "tsc") 5)
+      ((equal kind "xsave") 6)
+      (t 0)))
+
+  ;; True when seen-mask bitmask has bit b set.
+  (def- seen-p ((c BootCfg) (b i64)) -> bool
+    (not (fx= (fxand (BootCfg-seen-mask c) b) 0)))
+
+  ;; Return updated BootCfg copying fields with new string value for one path option.
+  (def- with-path-opt ((c BootCfg) (slot i64) (v str) (bit i64)) -> BootCfg
+    (let ((sm (fxor (BootCfg-seen-mask c) bit)))
+      (make-BootCfg t 0 ""
+        (if (fx= slot 0) v (BootCfg-kernel c))
+        (if (fx= slot 1) v (BootCfg-disk c))
+        (if (fx= slot 2) v (BootCfg-script c))
+        (if (fx= slot 3) v (BootCfg-baseline c))
+        (if (fx= slot 4) v (BootCfg-json c))
+        (if (fx= slot 5) v (BootCfg-kvm-dev c))
+        (BootCfg-bench-boot c) (BootCfg-bench-warm c) (BootCfg-bench-user c)
+        (BootCfg-blk-slot c) (BootCfg-legacy-used c) (BootCfg-blk-stall c)
+        (BootCfg-no-start-info c) (BootCfg-mask-smap c) (BootCfg-mask-umip c)
+        (BootCfg-timeout c) (BootCfg-warm-fault c) sm)))
+
+  ;; Return updated BootCfg with modified integer/boolean flags and seen-mask bit.
+  (def- with-flags ((c BootCfg) (bb bool) (bw bool) (bu i64) (bslot i64)
+                    (leg bool) (stall i64) (nosi bool) (nsm bool) (num bool)
+                    (tmo i64) (wf i64) (bit i64)) -> BootCfg
+    (make-BootCfg t 0 ""
+      (BootCfg-kernel c) (BootCfg-disk c) (BootCfg-script c)
+      (BootCfg-baseline c) (BootCfg-json c) (BootCfg-kvm-dev c)
+      bb bw bu bslot leg stall nosi nsm num tmo wf
+      (fxor (BootCfg-seen-mask c) bit)))
+
+  ;; Apply one flag requiring a value operand; returns updated BootCfg (ok=nil on error).
+  ;; seen-mask bits: 1=kern 2=disk 4=script 8=base 16=json 32=blkslot 64=kvmdev 128=quirky.
+  (def- apply-val-opt ((c BootCfg) (fl str) (v str)) -> BootCfg
+    (cond
+      ((equal fl "--kernel")
+       (if (or (seen-p c 1) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 0 v 1)))
+      ((equal fl "--disk")
+       (if (or (seen-p c 2) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 1 v 2)))
+      ((equal fl "--script")
+       (if (or (seen-p c 4) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 2 v 4)))
+      ((equal fl "--baseline")
+       (if (or (seen-p c 8) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 3 v 8)))
+      ((equal fl "--json")
+       (if (or (seen-p c 16) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 4 v 16)))
+      ((equal fl "--kvm-dev")
+       (if (or (seen-p c 64) (not (path-arg-valid-p v))) (bad-usage c) (with-path-opt c 5 v 64)))
+      ((equal fl "--blk-slot")
+       (if (or (seen-p c 32) (not (fx= (len v) 1)) (fx< (byte v 0) 48) (fx> (byte v 0) 55))
+         (bad-usage c)
+         (with-flags c (BootCfg-bench-boot c) (BootCfg-bench-warm c) (BootCfg-bench-user c)
+           (fx- (byte v 0) 48) (BootCfg-legacy-used c) (BootCfg-blk-stall c)
+           (BootCfg-no-start-info c) (BootCfg-mask-smap c) (BootCfg-mask-umip c)
+           (BootCfg-timeout c) (BootCfg-warm-fault c) (fxor 32 128))))
+      ((equal fl "--timeout")
+       (let ((tmo (parse-bounded-dec v 1 3600)))
+         (if (or (fx>= (BootCfg-timeout c) 0) (fx< tmo 0))
+           (bad-usage c)
+           (with-flags c (BootCfg-bench-boot c) (BootCfg-bench-warm c) (BootCfg-bench-user c)
+             (BootCfg-blk-slot c) (BootCfg-legacy-used c) (BootCfg-blk-stall c)
+             (BootCfg-no-start-info c) (BootCfg-mask-smap c) (BootCfg-mask-umip c)
+             tmo (BootCfg-warm-fault c) 0))))
+      (t (bad-usage c))))
+
+  ;; Apply one zero-operand flag (including test-only warm fault flags when enabled).
+  (def- apply-solo-opt ((c BootCfg) (fl str) (faults-on bool)) -> (pair bool BootCfg)
+    (let ((bb (BootCfg-bench-boot c)) (bw (BootCfg-bench-warm c)) (bu (BootCfg-bench-user c))
+          (bs (BootCfg-blk-slot c)) (lu (BootCfg-legacy-used c)) (st (BootCfg-blk-stall c))
+          (ns (BootCfg-no-start-info c)) (sm (BootCfg-mask-smap c)) (um (BootCfg-mask-umip c))
+          (tm (BootCfg-timeout c)) (wf (BootCfg-warm-fault c)))
+      (cond
+        ((equal fl "--bench")
+         (cons t (if (or bb bw) (bad-usage c) (with-flags c t t bu bs lu st ns sm um tm wf 0))))
+        ((equal fl "--bench-boot")
+         (cons t (if bb (bad-usage c) (with-flags c t bw bu bs lu st ns sm um tm wf 0))))
+        ((equal fl "--bench-warm")
+         (cons t (if bw (bad-usage c) (with-flags c bb t bu bs lu st ns sm um tm wf 0))))
+        ((or (equal fl "--bench-user") (equal fl "--bench-user-fallback"))
+         (let ((kind (if (equal fl "--bench-user-fallback") 2 1)))
+           (cons t (if (not (fx= bu 0)) (bad-usage c) (with-flags c bb bw kind bs lu st ns sm um tm wf 0)))))
+        ((equal fl "--blk-legacy-used")
+         (cons t (if lu (bad-usage c) (with-flags c bb bw bu bs t st ns sm um tm wf 128))))
+        ((equal fl "--blk-stall")
+         (cons t (if (not (fx= st 0)) (bad-usage c) (with-flags c bb bw bu bs lu 1 ns sm um tm wf 128))))
+        ((equal fl "--no-start-info")
+         (cons t (if ns (bad-usage c) (with-flags c bb bw bu bs lu st t sm um tm wf 128))))
+        ((equal fl "--nosmap")
+         (cons t (if sm (bad-usage c) (with-flags c bb bw bu bs lu st ns t um tm wf 128))))
+        ((equal fl "--noumip")
+         (cons t (if um (bad-usage c) (with-flags c bb bw bu bs lu st ns sm t tm wf 128))))
+        ((and faults-on (equal fl "--test-stall-after-fs-replay"))
+         (cons t (with-flags c bb bw bu bs lu 9 ns sm um tm wf 128)))
+        ((and faults-on (fx>= (len fl) 20) (equal (sub fl 0 20) "--warm-inject-fault="))
+         (let ((fid (warm-fault-id (sub fl 20 (len fl)))))
+           (cons t (if (or (not (fx= wf 0)) (fx= fid 0))
+                     (bad-msg "kvm_boot: unknown or repeated warm test fault")
+                     (with-flags c bb bw bu bs lu st ns sm um tm fid 0)))))
+        (t (cons nil c)))))
+
+  ;; Walk argv tail updating BootCfg until end or first error.
+  (def- parse-loop ((args (list str)) (c BootCfg) (faults-on bool)) -> BootCfg
+    (cond
+      ((not (BootCfg-ok c)) c)
+      ((null args) c)
+      (t
+       (let* ((fl (car args))
+              (rest (cdr args))
+              (solo (apply-solo-opt c fl faults-on)))
+         (cond
+           ((car solo) (parse-loop rest (cdr solo) faults-on))
+           ((null rest) (bad-usage c))
+           (t
+            (parse-loop (cdr rest) (apply-val-opt c fl (car rest)) faults-on)))))))
+
+  ;; Parse and cross-validate all kvm_boot CLI options, matching C exit-2 contract exactly.
+  (def parse-boot-args ((args (list str)) (faults-on bool)) -> BootCfg
+    (let* ((c (parse-loop args (empty-cfg) faults-on))
+           (bb (BootCfg-bench-boot c))
+           (bw (BootCfg-bench-warm c))
+           (bu (not (fx= (BootCfg-bench-user c) 0)))
+           (any-bench (or bb bw bu))
+           (has-kern (seen-p c 1))
+           (has-disk (seen-p c 2))
+           (has-scr (seen-p c 4))
+           (has-base (seen-p c 8))
+           (has-json (seen-p c 16))
+           (quirky (seen-p c 128))
+           (has-tmo (fx>= (BootCfg-timeout c) 0))
+           (has-wf (not (fx= (BootCfg-warm-fault c) 0))))
+      (cond
+        ((not (BootCfg-ok c)) c)
+        ((or (not has-kern) (not has-disk)
+             (and has-wf (not bw))
+             (and any-bench (or (not has-json) has-scr quirky))
+             (and (not any-bench) (or has-base has-json))
+             (and bb (not bw) (not has-base))
+             (and bu (or bb bw has-base))
+             (and has-tmo (not has-scr)))
+         (bad-usage c))
+        (t c)))))

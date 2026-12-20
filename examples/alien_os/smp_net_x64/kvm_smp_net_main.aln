@@ -1,0 +1,58 @@
+;;; Pure-Alien entry point for kvm_smp_net: parses strict CLI options, starts multi-vCPU
+;;; KVM VM + VirtIO-Net device + watchdog threads via C shims, runs the Pure-Alien 405-check
+;;; wire client on the main thread, and joins/reports final status.
+
+(import kvm_smp_net_cli :as cli)
+(import kvm_smp_net_wire :as wire)
+
+(extern-c c-opts-init "ksn_opts_init" () -> void)
+(extern-c c-opts-str "ksn_opts_set_str" ((field i32) (s c-str)) -> void)
+(extern-c c-opts-int "ksn_opts_set_int" ((field i32) (v i32)) -> void)
+(extern-c c-opts-pin "ksn_opts_set_pin" ((idx i32) (cpu i32)) -> void)
+(extern-c c-start-vm "ksn_start_vm" () -> i32)
+(extern-c c-finish-vm "ksn_finish_and_join"
+  ((done i32) (total i32) (fails i32) (last-err c-str)) -> i32)
+
+;; Populate C Opts struct from validated Pure-Alien SmpCfg.
+(def- push-opts ((c cli/SmpCfg)) -> bool !ffi
+  (c-opts-init)
+  (c-opts-str 0 (cli/SmpCfg-kernel c))
+  (if (cli/SmpCfg-has-script-path c) (c-opts-str 1 (cli/SmpCfg-script-path c)) nil)
+  (if (cli/SmpCfg-has-script-text c) (c-opts-str 2 (cli/SmpCfg-script-text c)) nil)
+  (c-opts-str 3 (cli/SmpCfg-kvm-dev c))
+  (c-opts-int 0 (cli/SmpCfg-cpus c))
+  (c-opts-pin 0 (cli/SmpCfg-pin0 c))
+  (c-opts-pin 1 (cli/SmpCfg-pin1 c))
+  (c-opts-pin 2 (cli/SmpCfg-pin2 c))
+  (c-opts-pin 3 (cli/SmpCfg-pin3 c))
+  (c-opts-int 1 (cli/SmpCfg-dev-cpu c))
+  (c-opts-int 2 (cli/SmpCfg-wire-cpu c))
+  (c-opts-int 3 (if (cli/SmpCfg-net-test c) 1 0))
+  (c-opts-int 4 (cli/SmpCfg-bench-iters c))
+  (c-opts-int 5 (if (cli/SmpCfg-poll-mode c) 1 0))
+  (c-opts-int 6 (cli/SmpCfg-timeout c))
+  (c-opts-int 7 (if (cli/SmpCfg-quiet c) 1 0))
+  (c-opts-int 8 (if (cli/SmpCfg-mask-smap c) 1 0))
+  (c-opts-int 9 (if (cli/SmpCfg-mask-umip c) 1 0))
+  t)
+
+;; Main entry point for kvm_smp_net.
+(def main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (args (if (pairp argv) (cdr argv) nil))
+         (cfg (cli/parse-smp-args args)))
+    (if (not (cli/SmpCfg-ok cfg))
+      (progn (cli/print-usage) 2)
+      (progn
+        (push-opts cfg)
+        (let ((rc (c-start-vm)))
+          (if (not (fx= rc 0))
+            rc
+            (let ((wr (wire/run-wire-client
+                        (cli/SmpCfg-net-test cfg)
+                        (cli/SmpCfg-bench-iters cfg))))
+              (c-finish-vm
+                (wire/WireRes-done wr)
+                (wire/WireRes-total wr)
+                (wire/WireRes-failures wr)
+                (wire/WireRes-last-err wr)))))))))

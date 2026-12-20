@@ -5,8 +5,8 @@
  * its LAPIC timers and IPIs are delivered by KVM. The BSP enters through Xen PVH (flat 32-bit protected mode,
  * EBX = hvm_start_info with a "cpus=N tsc_khz=K" command line). Devices: polled COM1, ACPI-style shutdown on
  * port 0x604, and a virtio-mmio v2 network device at 0xd0000000 (vmm_vnet.h) whose wire is a Unix
- * socketpair(AF_UNIX, SOCK_DGRAM); the host end is driven by the scripted test/benchmark client in
- * vmm_wire.h. Intended for trusted guests only.
+ * socketpair(AF_UNIX, SOCK_DGRAM); the host end is driven by the Pure-Alien scripted test/benchmark client in
+ * kvm_smp_net_{frames,wire}.aln. Intended for trusted guests only.
  *
  * Usage: kvm_smp_net --kernel ELF [--cpus N] [--pin C0,..] [--dev-cpu C] [--wire-cpu C] [--script F | --script-text T]
  *        [--net-test | --bench-net ITERS] [--net-mode notify|poll] [--timeout SEC] [--quiet] [--kvm-dev PATH]
@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/kvm.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -35,7 +36,6 @@
 
 #include "smp_net.h"
 #include "vmm_vnet.h"
-#include "vmm_wire.h"
 
 #define EXIT_NO_KVM 77
 #define PVH_MAGIC 0x336ec578u
@@ -88,9 +88,8 @@ typedef struct {
 static Vm vm;
 static Com1 com1;
 static Vnet vnet;
-static Wire wire;
 static Opts opt;
-
+static void ready_on_signal(void), ready_on_quit(void);
 static void on_kick(int sig) { (void)sig; }
 
 static uint64_t now_ns(void) {
@@ -108,6 +107,7 @@ static void vm_finish(int code, const char *why) {
         if (vm.run[i]) __atomic_store_n(&vm.run[i]->immediate_exit, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < vm.ncpu; ++i)
         if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
+    ready_on_quit();
     atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
 }
 
@@ -334,7 +334,7 @@ static void com1_track_ready(uint8_t ch) {
 }
 static void com1_out(uint8_t ch) {
     if (ch == '\n') {
-        if (com1.ready_seen) wire_on_ready(&wire);
+        if (com1.ready_seen) ready_on_signal();
         com1.ready_seen = 0;
         com1.ready_match = 0;
         com1_flush_locked(1);
@@ -742,41 +742,17 @@ static void *poll_thread(void *arg) {
     }
     return NULL;
 }
-static void *wire_main(void *arg) {
-    pin_self(opt.wire_cpu);
-    return wire_thread(arg);
+static void *watchdog_thread(void *arg) {
+    (void)arg;
+    uint64_t t0 = now_ns();
+    while (!atomic_load_explicit(&vm.stop_ready, memory_order_acquire)) {
+        usleep(2000);
+        if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) vm_finish(1, vnet.err);
+        if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
+    }
+    return NULL;
 }
 
-static void usage(void);
-/* Strict decimal integer in [lo, hi]: ASCII digits only (no sign, whitespace or leading zero); anything else
- * (empty, trailing junk, overflow) is a usage error. */
-static int opt_int(const char *s, long lo, long hi) {
-    long v = 0;
-    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1])) usage();
-    for (const char *p = s; *p; ++p) {
-        if (*p < '0' || *p > '9' || v > (hi - (*p - '0')) / 10) usage();
-        v = v * 10 + (*p - '0');
-    }
-    if (v < lo) usage();
-    return (int)v;
-}
-/* A path operand: non-empty and not option-like. */
-static const char *opt_path(const char *s) {
-    if (!s[0] || !strncmp(s, "--", 2)) usage();
-    return s;
-}
-/* "C0,C1,..": 1..MAX_CPUS host CPU numbers below CPU_SETSIZE, no empty entries. */
-static void parse_pins(const char *s) {
-    char buf[64];
-    if (strlen(s) >= sizeof buf) usage();
-    strcpy(buf, s);
-    int n = 0;
-    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        if (n >= MAX_CPUS) usage();
-        opt.pin[n++] = opt_int(tok, 0, CPU_SETSIZE - 1);
-    }
-    if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
-}
 /* Snapshots a bounded (16 MiB) regular script file completely; NULL on any error. O_NONBLOCK makes a FIFO fail the
  * regular-file check instead of blocking open() until a writer appears, and a short read never runs a truncated
  * script. */
@@ -804,66 +780,125 @@ static char *read_text(const char *path, size_t *len) {
     *len = want;
     return buf;
 }
-static void usage(void) {
-    fprintf(stderr,
-            "Usage: kvm_smp_net --kernel ELF [--cpus 1..4] [--pin C0,C1,..] [--dev-cpu C] [--wire-cpu C]\n"
-            "       [--script FILE | --script-text TEXT] [--net-test | --bench-net ITERS]\n"
-            "       [--net-mode notify|poll] [--timeout SEC] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n");
-    exit(2);
+
+/* ---- Razor-thin C-ABI boundary shims called from Pure-Alien kvm_smp_net_{main,wire}.aln ---- */
+typedef struct {
+    int fd;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int ready_signals;
+    int quit;
+    uint64_t digest;
+} ReadySync;
+
+static ReadySync wire_sync;
+static pthread_t g_dev_thread, g_wd_thread;
+static char *g_opt_strs[4];
+
+static void ready_on_signal(void) {
+    pthread_mutex_lock(&wire_sync.lock);
+    ++wire_sync.ready_signals;
+    pthread_cond_signal(&wire_sync.cond);
+    pthread_mutex_unlock(&wire_sync.lock);
 }
-/* Sets a flag option once; a repeated flag is a usage error. */
-static void opt_flag(int *flag) {
-    if (*flag) usage();
-    *flag = 1;
+
+static void ready_on_quit(void) {
+    pthread_mutex_lock(&wire_sync.lock);
+    wire_sync.quit = 1;
+    pthread_cond_broadcast(&wire_sync.cond);
+    pthread_mutex_unlock(&wire_sync.lock);
 }
-/* Every option may appear at most once; values are strict and path operands may not look like options. */
-static void parse_args(int argc, char **argv) {
-    enum { S_KERNEL, S_CPUS, S_PIN, S_DEV, S_WIRE, S_SCRIPT, S_TEXT, S_BENCH, S_TIMEOUT, S_MODE, S_KVM, S_N };
-    int seen[S_N] = {0};
+
+void ksn_opts_init(void) {
+    memset(&opt, 0, sizeof opt);
     opt.cpus = 1;
     opt.dev_cpu = opt.wire_cpu = -1;
     opt.timeout = 120;
     opt.kvm_dev = "/dev/kvm";
     for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = -1;
-    for (int i = 1; i < argc; ++i) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        int slot = !strcmp(a, "--kernel") ? S_KERNEL : !strcmp(a, "--cpus") ? S_CPUS : !strcmp(a, "--pin") ? S_PIN
-                   : !strcmp(a, "--dev-cpu") ? S_DEV : !strcmp(a, "--wire-cpu") ? S_WIRE
-                   : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
-                   : !strcmp(a, "--bench-net") ? S_BENCH : !strcmp(a, "--timeout") ? S_TIMEOUT
-                   : !strcmp(a, "--net-mode") ? S_MODE : !strcmp(a, "--kvm-dev") ? S_KVM : -1;
-        if (!strcmp(a, "--net-test")) opt_flag(&opt.net_test);
-        else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
-        else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
-        else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
-        else if (slot < 0 || !v || seen[slot]++) usage();
-        else {
-            ++i;
-            switch (slot) {
-            case S_KERNEL: opt.kernel = opt_path(v); break;
-            case S_CPUS: opt.cpus = opt_int(v, 1, MAX_CPUS); break;
-            case S_PIN: parse_pins(v); break;
-            case S_DEV: opt.dev_cpu = opt_int(v, 0, CPU_SETSIZE - 1); break;
-            case S_WIRE: opt.wire_cpu = opt_int(v, 0, CPU_SETSIZE - 1); break;
-            case S_SCRIPT: opt.script_path = opt_path(v); break;
-            case S_TEXT: opt.script_text = v; break;
-            case S_BENCH: opt.bench_iters = opt_int(v, 1, 1000000); break;
-            case S_TIMEOUT: opt.timeout = opt_int(v, 1, 3600); break;
-            case S_MODE:
-                if (strcmp(v, "notify") && strcmp(v, "poll")) usage();
-                opt.poll_mode = !strcmp(v, "poll");
-                break;
-            default: opt.kvm_dev = opt_path(v); break;
-            }
-        }
-    }
-    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]) ||
-        (opt.net_test && seen[S_BENCH]))
-        usage();
 }
 
-int main(int argc, char **argv) {
-    parse_args(argc, argv);
+void ksn_opts_set_str(int field, const char *s) {
+    if (field < 0 || field >= 4) return;
+    char *dup = strdup(s);
+    if (!dup) {
+        fprintf(stderr, "kvm_smp_net: out of memory\n");
+        exit(1);
+    }
+    free(g_opt_strs[field]);
+    g_opt_strs[field] = dup;
+    if (field == 0) opt.kernel = g_opt_strs[0];
+    else if (field == 1) opt.script_path = g_opt_strs[1];
+    else if (field == 2) opt.script_text = g_opt_strs[2];
+    else opt.kvm_dev = g_opt_strs[3];
+}
+
+void ksn_opts_set_int(int field, int v) {
+    switch (field) {
+    case 0: opt.cpus = v; break;
+    case 1: opt.dev_cpu = v; break;
+    case 2: opt.wire_cpu = v; break;
+    case 3: opt.net_test = v; break;
+    case 4: opt.bench_iters = v; break;
+    case 5: opt.poll_mode = v; break;
+    case 6: opt.timeout = v; break;
+    case 7: opt.quiet = v; break;
+    case 8: opt.mask_smap = v; break;
+    case 9: opt.mask_umip = v; break;
+    default: break;
+    }
+}
+
+void ksn_opts_set_pin(int idx, int cpu) {
+    if (idx >= 0 && idx < MAX_CPUS) opt.pin[idx] = cpu;
+}
+
+void ksn_wire_pin(void) { pin_self(opt.wire_cpu); }
+
+int ksn_wire_wait_ready(int phase_idx) {
+    pthread_mutex_lock(&wire_sync.lock);
+    while (wire_sync.ready_signals <= phase_idx && !wire_sync.quit)
+        pthread_cond_wait(&wire_sync.cond, &wire_sync.lock);
+    int ok = !wire_sync.quit;
+    pthread_mutex_unlock(&wire_sync.lock);
+    return ok;
+}
+
+int ksn_wire_send(const uint8_t *buf, uint64_t n) {
+    ssize_t r;
+    do { r = send(wire_sync.fd, buf, (size_t)n, 0); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)n ? 0 : -1;
+}
+
+int64_t ksn_wire_recv(uint8_t *buf, uint64_t cap, int ms) {
+    struct pollfd p = {wire_sync.fd, POLLIN, 0};
+    int rc;
+    do { rc = poll(&p, 1, ms); } while (rc < 0 && errno == EINTR);
+    if (rc <= 0) return -1;
+    ssize_t n;
+    do { n = recv(wire_sync.fd, buf, (size_t)cap, 0); } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+    uint64_t h = wire_sync.digest;
+    for (ssize_t i = 0; i < n; ++i) h = (h ^ buf[i]) * 1099511628211ULL;
+    wire_sync.digest = h;
+    return (int64_t)n;
+}
+
+uint64_t ksn_wire_digest(void) { return wire_sync.digest; }
+
+uint64_t ksn_now_ns(void) { return now_ns(); }
+
+void ksn_stdout_print_line(const char *s) {
+    flockfile(stdout);
+    fputs(s, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    funlockfile(stdout);
+}
+
+int ksn_memcmp(const void *a, const void *b, uint64_t n) { return memcmp(a, b, (size_t)n); }
+
+int ksn_start_vm(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -905,51 +940,36 @@ int main(int argc, char **argv) {
     _Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");
     _Static_assert(NET_DMA_OFF == NET_RXD && NET_DMA_OFF % 4096 == 0, "the DMA aperture starts at the first ring");
     vnet_init_net_region(&vnet, vm.ram + G_NET, G_NET, sv[0], opt.poll_mode);
-    memset(&wire, 0, sizeof wire);
-    wire.fd = sv[1];
-    pthread_mutex_init(&wire.lock, NULL);
-    pthread_cond_init(&wire.cond, NULL);
-    wire.digest = 0xcbf29ce484222325ull;
-    if (opt.bench_iters > 0) {
-        wire.bench_iters = opt.bench_iters;
-        wire.phases_total = 1;
-    } else if (opt.net_test) {
-        static const char *const ph[3] = {"basic", "revoked", "granted"};
-        wire.phases_total = 3;
-        for (int k = 0; k < 3; ++k) wire.phase_names[k] = ph[k];
-    }
-    pthread_t dev, wt;
-    if (pthread_create(&dev, NULL, opt.poll_mode ? poll_thread : rx_thread, NULL) != 0 ||
-        pthread_create(&wt, NULL, wire_main, &wire) != 0)
+    memset(&wire_sync, 0, sizeof wire_sync);
+    wire_sync.fd = sv[1];
+    wire_sync.digest = 14695981039346656037ULL;
+    pthread_mutex_init(&wire_sync.lock, NULL);
+    pthread_cond_init(&wire_sync.cond, NULL);
+    if (pthread_create(&g_dev_thread, NULL, opt.poll_mode ? poll_thread : rx_thread, NULL) != 0)
         return perror("pthread_create"), 1;
-    uint64_t t0 = now_ns();
     if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) return perror("pthread_barrier_init"), 1;
     for (int i = 0; i < vm.ncpu; ++i)
         if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) return perror("vcpu thread"), 1;
     pthread_barrier_wait(&vm.start);
-    while (!atomic_load_explicit(&vm.stop_ready, memory_order_acquire)) {
-        usleep(2000);
-        if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) vm_finish(1, vnet.err);
-        if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
-    }
+    if (pthread_create(&g_wd_thread, NULL, watchdog_thread, NULL) != 0) return perror("watchdog thread"), 1;
+    return 0;
+}
+
+int ksn_finish_and_join(int phases_done, int phases_total, int failures, const char *last_err) {
+    pthread_join(g_wd_thread, NULL);
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
     pthread_mutex_lock(&com1.lock);
     com1_flush_locked(0);
     pthread_mutex_unlock(&com1.lock);
-    pthread_mutex_lock(&wire.lock);
-    wire.quit = 1;
-    pthread_cond_broadcast(&wire.cond);
-    pthread_mutex_unlock(&wire.lock);
-    pthread_join(wt, NULL);
-    pthread_join(dev, NULL);
+    pthread_join(g_dev_thread, NULL);
     int code = atomic_load(&vm.exit_code);
     if (code == 0 && atomic_load_explicit(&vnet.broken, memory_order_acquire)) {
         snprintf(vm.why, sizeof vm.why, "%s", vnet.err);
         code = 1;
     }
-    if (code == 0 && (wire.failures || wire.phases_done != wire.phases_total)) {
-        snprintf(vm.why, sizeof vm.why, "wire: %d/%d phases, %d failures (%s)", wire.phases_done, wire.phases_total,
-                 wire.failures, wire.last_err);
+    if (code == 0 && (failures || phases_done != phases_total)) {
+        snprintf(vm.why, sizeof vm.why, "wire: %d/%d phases, %d failures (%s)", phases_done, phases_total,
+                 failures, last_err ? last_err : "");
         code = 1;
     }
     fprintf(stderr, "kvm_smp_net: %s (exit %d; tx=%llu rx=%llu rx_drops=%llu notifies=%llu)\n", vm.why, code,

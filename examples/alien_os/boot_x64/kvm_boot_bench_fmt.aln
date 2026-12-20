@@ -1,0 +1,365 @@
+;;; Pure-Alien statistics, host-metadata parser, JSON emitter, and summary formatter for kvm_boot benchmarks.
+
+(module kvm_boot_bench_fmt
+  (export ArmStats make-ArmStats ArmStats-ok ArmStats-skip
+          ArmStats-min ArmStats-med ArmStats-p95 ArmStats-p99 ArmStats-max ArmStats-sum ArmStats-samples
+          ArmEntry make-ArmEntry ArmEntry-name ArmEntry-scope ArmEntry-arm
+          compute-arm-stats make-skipped-arm
+          trim-ws public-kernel-ver parse-cpu-model
+          format-boot-bench-json format-user-bench-json
+          print-boot-summary print-user-summary)
+
+  ;; Computed nearest-rank statistics for one 31-sample benchmark arm.
+  (struct ArmStats
+    (ok bool) (skip str)
+    (min int) (med int) (p95 int) (p99 int) (max int) (sum int)
+    (samples (list int)))
+
+  ;; Named benchmark arm entry pairing JSON key, timing scope, and stats.
+  (struct ArmEntry (name str) (scope str) (arm ArmStats))
+
+  ;; Create a skipped ArmStats record with a human-readable skip reason.
+  (def make-skipped-arm ((reason str)) -> ArmStats
+    (make-ArmStats nil reason 0 0 0 0 0 0 nil))
+
+  ;; Merge two sorted lists of int samples in O(n).
+  (def- merge-ints ((a (list int)) (b (list int)) (acc (list int))) -> (list int)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((<= (car a) (car b)) (merge-ints (cdr a) b (cons (car a) acc)))
+      (t (merge-ints a (cdr b) (cons (car b) acc)))))
+
+  ;; Split list xs into alternating halves for O(n log n) merge sort.
+  (def- split-ints ((xs (list int)) (a (list int)) (b (list int))) -> (pair (list int) (list int))
+    (if (null xs) (cons a b) (split-ints (cdr xs) b (cons (car xs) a))))
+
+  ;; Sort a list of int timestamps in ascending order in O(n log n).
+  (def- sort-ints ((xs (list int))) -> (list int)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-ints xs nil nil)))
+        (merge-ints (sort-ints (car sp)) (sort-ints (cdr sp)) nil))))
+
+  ;; Sum elements and count length of a list of int timestamps.
+  (def- list-sum-len ((xs (list int)) (tot int) (cnt i64)) -> (pair int i64)
+    (if (null xs)
+      (cons tot cnt)
+      (list-sum-len (cdr xs) (+ tot (car xs)) (fx+ cnt 1))))
+
+  ;; Return the 0-based k-th element of sorted list xs.
+  (def- list-at ((xs (list int)) (k i64)) -> int
+    (if (fx<= k 0) (car xs) (list-at (cdr xs) (fx- k 1))))
+
+  ;; Nearest-rank percentile index (0-based) for n samples and pct in 1..100.
+  (def- nearest-rank-idx ((n i64) (pct i64)) -> i64
+    (let ((rk (fx/ (fx+ (fx* pct n) 99) 100)))
+      (cond
+        ((fx<= rk 1) 0)
+        ((fx>= rk n) (fx- n 1))
+        (t (fx- rk 1)))))
+
+  ;; Compute exact min, median, p95, p99, max, and sum from a 31-sample list.
+  (def compute-arm-stats ((samples (list int))) -> ArmStats
+    (let* ((sl (list-sum-len samples 0 0))
+           (tot (car sl))
+           (n (cdr sl))
+           (sorted (sort-ints samples)))
+      (make-ArmStats t ""
+        (list-at sorted 0)
+        (list-at sorted (nearest-rank-idx n 50))
+        (list-at sorted (nearest-rank-idx n 95))
+        (list-at sorted (nearest-rank-idx n 99))
+        (list-at sorted (fx- n 1))
+        tot samples)))
+
+  ;; Push a hex nibble (0..15) as lowercase ASCII byte onto !strbuf.
+  (def- push-hex-nibble! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! sb (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+  ;; Append JSON-escaped quoted string to !strbuf in O(n).
+  (def- push-json-str-loop! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((c (byte s i)))
+        (push-json-str-loop!
+          (cond
+            ((fx= c 34) (strbuf-push-str! sb "\\\""))
+            ((fx= c 92) (strbuf-push-str! sb "\\\\"))
+            ((fx= c 10) (strbuf-push-str! sb "\\n"))
+            ((fx= c 13) (strbuf-push-str! sb "\\r"))
+            ((fx= c 9) (strbuf-push-str! sb "\\t"))
+            ((fx< c 32)
+             (push-hex-nibble!
+               (push-hex-nibble! (strbuf-push-str! sb "\\u00") (fxand (fxshr c 4) 15))
+               (fxand c 15)))
+            (t (strbuf-push-byte! sb c)))
+          s (fx+ i 1) n))))
+
+  ;; Append JSON-quoted string s into !strbuf.
+  (def- push-json-str! ((sb !strbuf) (s str)) -> !strbuf
+    (push-json-str-loop! (strbuf-push-byte! sb 34) s 0 (len s)))
+
+  ;; Format non-negative integer ratio (num / den) rounded to one decimal place (round half to even).
+  (def- fmt-tenths ((num int) (den int)) -> str
+    (let* ((scaled (* num 10))
+           (q (/ scaled den))
+           (r (- scaled (* q den)))
+           (r2 (* r 2))
+           (t10 (if (or (> r2 den) (and (= r2 den) (= (- q (* (/ q 2) 2)) 1))) (+ q 1) q))
+           (whole (/ t10 10))
+           (frac (- t10 (* whole 10))))
+      (cat (str whole) "." (str frac))))
+
+  ;; Trim leading and trailing ASCII whitespace (space, tab, CR, LF) from string s.
+  (def trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Find first non-whitespace index in s[i..n).
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+          (trim-lo s (fx+ i 1) n) i))))
+
+  ;; Find one-past-last non-whitespace index in s[lo..hi).
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (fx<= hi lo) lo
+      (let ((c (byte s (fx- hi 1))))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+          (trim-hi s lo (fx- hi 1)) hi))))
+
+  ;; Scan decimal digits in s starting at i; returns (cons next-idx digit-count).
+  (def- scan-digits ((s str) (i i64) (n i64) (cnt i64)) -> (pair i64 i64)
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (scan-digits s (fx+ i 1) n (fx+ cnt 1))
+      (cons i cnt)))
+
+  ;; Extract strictly numeric major.minor[.patch] prefix from kernel release string (strips build flavor).
+  (def public-kernel-ver ((ostype str) (rel str)) -> str
+    (let* ((n (len rel))
+           (d1 (scan-digits rel 0 n 0))
+           (p1 (car d1)))
+      (if (or (fx= (cdr d1) 0) (fx>= p1 n) (not (fx= (byte rel p1) 46)))
+        ostype
+        (let* ((d2 (scan-digits rel (fx+ p1 1) n 0))
+               (p2 (car d2)))
+          (cond
+            ((fx= (cdr d2) 0) ostype)
+            ((and (fx< p2 n) (fx= (byte rel p2) 46))
+             (let ((d3 (scan-digits rel (fx+ p2 1) n 0)))
+               (if (fx> (cdr d3) 0)
+                 (cat ostype " " (sub rel 0 (car d3)))
+                 (cat ostype " " (sub rel 0 p2)))))
+            (t (cat ostype " " (sub rel 0 p2))))))))
+
+  ;; Scan /proc/cpuinfo text for the first "model name" line and return its trimmed value.
+  (def parse-cpu-model ((txt str) (pos i64) (n i64)) -> str
+    (if (fx>= pos n)
+      "unknown"
+      (let* ((nl (bytes-find-byte-in txt pos n 10))
+             (end (if (fx< nl 0) n nl))
+             (next (if (fx< nl 0) n (fx+ nl 1))))
+        (if (and (fx>= (fx- end pos) 10) (equal (sub txt pos (fx+ pos 10)) "model name"))
+          (let ((col (bytes-find-byte-in txt pos end 58)))
+            (if (fx< col 0) "unknown" (trim-ws (sub txt (fx+ col 1) end))))
+          (parse-cpu-model txt next n)))))
+
+  ;; Append comma-separated integer samples from list xs into !strbuf.
+  (def- push-samples! ((sb !strbuf) (xs (list int)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (push-samples!
+        (strbuf-push-str! (strbuf-push-str! sb (if first "" ", ")) (str (car xs)))
+        (cdr xs) nil)))
+
+  ;; Append one benchmark arm JSON property to !strbuf, prepending ",\n" when comma is true.
+  (def- push-arm-json! ((sb !strbuf) (name str) (scope str) (arm ArmStats) (comma bool)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (cat (if comma ",\n" "") "    \"" name "\": {\n      \"timing_scope\": ")))
+           ((s2 !strbuf) (push-json-str! s1 scope))
+           ((s3 !strbuf) (strbuf-push-str! s2 ",\n")))
+      (if (not (ArmStats-ok arm))
+        (let* (((s4 !strbuf) (strbuf-push-str! s3 "      \"status\": \"skipped\",\n      \"skip_reason\": "))
+               ((s5 !strbuf) (push-json-str! s4 (ArmStats-skip arm))))
+          (strbuf-push-str! s5 "\n    }"))
+        (let* ((n (length (ArmStats-samples arm)))
+               ((s4 !strbuf) (strbuf-push-str! s3
+                               (cat "      \"status\": \"ok\",\n"
+                                    "      \"runs\": " (str n) ",\n"
+                                    "      \"min_ns\": " (str (ArmStats-min arm)) ",\n"
+                                    "      \"median_ns\": " (str (ArmStats-med arm)) ",\n"
+                                    "      \"p95_ns\": " (str (ArmStats-p95 arm)) ",\n"
+                                    "      \"p99_ns\": " (str (ArmStats-p99 arm)) ",\n"
+                                    "      \"max_ns\": " (str (ArmStats-max arm)) ",\n"
+                                    "      \"mean_ns\": " (fmt-tenths (ArmStats-sum arm) n) ",\n"
+                                    "      \"samples_ns\": [")))
+               ((s5 !strbuf) (push-samples! s4 (ArmStats-samples arm) t)))
+          (strbuf-push-str! s5 "]\n    }")))))
+
+  ;; Append all active arms from a list of ArmEntry records into !strbuf.
+  (def- push-arms-list! ((sb !strbuf) (entries (list ArmEntry)) (comma bool)) -> !strbuf
+    (if (null entries)
+      sb
+      (let* ((e (car entries))
+             ((s1 !strbuf) (push-arm-json! sb (ArmEntry-name e) (ArmEntry-scope e) (ArmEntry-arm e) comma)))
+        (push-arms-list! s1 (cdr entries) t))))
+
+  ;; Render alien-os-kvm-boot-bench/1 JSON payload for cold/warm boot benchmarks.
+  (def format-boot-bench-json ((kern-ver str) (cpu-model str) (guest-ram int)
+                               (cpu0 i64) (cpu1 i64) (cpu-fb bool) (disk-bytes int)
+                               (do-warm bool) (w-rounds i64) (w-msrs i64) (w-pages i64)
+                               (entries (list ArmEntry))) -> str
+    (let* (((s0 !strbuf) (strbuf-new 8192))
+           ((s1 !strbuf) (strbuf-push-str! s0
+                           (cat "{\n"
+                                "  \"schema\": \"alien-os-kvm-boot-bench/1\",\n"
+                                "  \"runs\": 31,\n"
+                                "  \"warmup\": 1,\n"
+                                "  \"percentile_method\": \"nearest-rank\",\n"
+                                "  \"units\": \"ns\",\n"
+                                "  \"clock\": \"CLOCK_MONOTONIC_RAW\",\n"
+                                "  \"meta\": {\n"
+                                "    \"kernel\": ")))
+           ((s2 !strbuf) (push-json-str! s1 kern-ver))
+           ((s3 !strbuf) (strbuf-push-str! s2 ",\n    \"cpu_model\": "))
+           ((s4 !strbuf) (push-json-str! s3 cpu-model))
+           ((s5 !strbuf) (strbuf-push-str! s4
+                           (cat ",\n    \"pinned\": true,\n"
+                                "    \"cpu_set\": [" (str cpu0) ", " (str cpu1) "],\n"
+                                "    \"cpu_set_fallback\": " (if cpu-fb "true" "false") ",\n"
+                                "    \"pin_skip_reason\": null,\n"
+                                "    \"guest_ram_bytes\": " (str guest-ram) ",\n"
+                                "    \"disk_bytes\": " (str disk-bytes) ",\n"
+                                "    \"serial_transport\": \"pvh-packed-com1\",\n"
+                                "    \"banner\": \"AlienOS x86-64 blk=ok\\nos> \",\n"
+                                "    \"ps_reply\": \"ps active=0\\nos> \",\n"
+                                "    \"baseline_reply\": \"ready\\n\"")))
+           ((s6 !strbuf) (strbuf-push-str! s5
+                           (if do-warm
+                             (cat ",\n    \"warm_witness\": \"ring0-ring3-alienfs-read-only\",\n"
+                                  "    \"warm_verified_rounds\": " (str w-rounds) ",\n"
+                                  "    \"warm_dirty_slots\": 3,\n"
+                                  "    \"warm_msr_count\": " (str w-msrs) ",\n"
+                                  "    \"warm_restored_pages_max\": " (str w-pages))
+                             "")))
+           ((s7 !strbuf) (strbuf-push-str! s6 "\n  },\n  \"results\": {\n"))
+           ((s8 !strbuf) (push-arms-list! s7 entries nil)))
+      (strbuf-to-str (strbuf-push-str! s8 "\n  }\n}\n"))))
+
+  ;; Render alien-os-kvm-user-bench/1 JSON payload for user-ELF syscall and move benchmarks.
+  (def format-user-bench-json ((kern-ver str) (cpu-model str) (guest-ram int)
+                               (cpus (vec i64)) (allow-fb bool) (used-fb bool) (disk-bytes int)
+                               (sys-arm ArmStats) (move-arm ArmStats)) -> str
+    (let* ((sys-scope
+             (cat "Host prompt-to-reply: enqueue command through exact matching reply and next prompt. "
+                  "Includes COM1 I/O, guest setup and teardown of two ELF processes, and 512 SYS_YIELD operations. "
+                  "Excludes VM boot and halt."))
+           (move-scope
+             (cat "Host prompt-to-reply: enqueue command through exact matching reply and next prompt. "
+                  "Includes COM1 I/O, guest setup and teardown of two ELF processes, and 512 guest-validated "
+                  "zero-copy transfers each followed by SYS_YIELD. Excludes VM boot and halt."))
+           (pol (if allow-fb "prefer 12-15; otherwise lowest four allowed"
+                  "exact inherited mask; no repinning"))
+           ((s0 !strbuf) (strbuf-new 4096))
+           ((s1 !strbuf) (strbuf-push-str! s0
+                           (cat "{\n"
+                                "  \"schema\": \"alien-os-kvm-user-bench/1\",\n"
+                                "  \"runs\": 31,\n"
+                                "  \"warmup\": 1,\n"
+                                "  \"percentile_method\": \"nearest-rank\",\n"
+                                "  \"units\": \"ns\",\n"
+                                "  \"clock\": \"CLOCK_MONOTONIC_RAW\",\n"
+                                "  \"round_order\": \"sys then move at warmup and even zero-based rounds; move then sys at odd rounds\",\n"
+                                "  \"meta\": {\n"
+                                "    \"kernel\": ")))
+           ((s2 !strbuf) (push-json-str! s1 kern-ver))
+           ((s3 !strbuf) (strbuf-push-str! s2 ",\n    \"cpu_model\": "))
+           ((s4 !strbuf) (push-json-str! s3 cpu-model))
+           ((s5 !strbuf) (strbuf-push-str! s4 ",\n    \"pinned\": true,\n    \"affinity_policy\": "))
+           ((s6 !strbuf) (push-json-str! s5 pol))
+           ((s7 !strbuf) (strbuf-push-str! s6
+                           (cat ",\n    \"cpu_set_fallback\": " (if used-fb "true" "false") ",\n"
+                                "    \"cpu_set\": [" (str (at cpus 0)) ", " (str (at cpus 1)) ", "
+                                (str (at cpus 2)) ", " (str (at cpus 3)) "],\n"
+                                "    \"guest_vms\": 1,\n"
+                                "    \"guest_vcpus\": 1,\n"
+                                "    \"guest_ram_bytes\": " (str guest-ram) ",\n"
+                                "    \"disk_bytes\": " (str disk-bytes) ",\n"
+                                "    \"disk_read_only\": true,\n"
+                                "    \"operations_per_command\": 512,\n"
+                                "    \"elf_processes_per_command\": 2,\n"
+                                "    \"sys_reply\": \"elf-bench-sys ok\\nos> \",\n"
+                                "    \"move_reply\": \"elf-bench-move ok\\nos> \"\n"
+                                "  },\n  \"results\": {\n")))
+           ((s8 !strbuf) (push-arm-json! s7 "elf-bench-sys" sys-scope sys-arm nil))
+           ((s9 !strbuf) (push-arm-json! s8 "elf-bench-move" move-scope move-arm t)))
+      (strbuf-to-str (strbuf-push-str! s9 "\n  }\n}\n"))))
+
+  ;; Repeat ASCII space ch n times (used for column alignment in human summary output).
+  (def- spaces ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (spaces (fx- n 1) (cat acc " "))))
+
+  ;; Left-align label into at least width columns.
+  (def- pad-right ((s str) (w i64)) -> str
+    (let ((d (fx- w (len s)))) (if (fx> d 0) (cat s (spaces d "")) s)))
+
+  ;; Right-align string into at least width columns.
+  (def- pad-left ((s str) (w i64)) -> str
+    (let ((d (fx- w (len s)))) (if (fx> d 0) (cat (spaces d "") s) s)))
+
+  ;; Format nanoseconds as microseconds with one decimal place, right-aligned to 8 chars.
+  (def- fmt-us8 ((ns int)) -> str
+    (pad-left (fmt-tenths ns 1000) 8))
+
+  ;; Print one human-readable benchmark row to stdout.
+  (def- print-row ((label str) (arm ArmStats)) -> bool !io
+    (if (not (ArmStats-ok arm))
+      (print (cat "  " (pad-right label 28) " [SKIP] " (ArmStats-skip arm)))
+      (print (cat "  " (pad-right label 28)
+                  " median=" (fmt-us8 (ArmStats-med arm)) " us"
+                  "  p95=" (fmt-us8 (ArmStats-p95 arm)) " us"
+                  "  p99=" (fmt-us8 (ArmStats-p99 arm)) " us"
+                  "  min=" (fmt-us8 (ArmStats-min arm)) " us"
+                  "  max=" (fmt-us8 (ArmStats-max arm)) " us")))
+    t)
+
+  ;; Print all rows in a list of ArmEntry records.
+  (def- print-rows ((rows (list ArmEntry))) -> bool !io
+    (if (null rows) t
+      (let ((r (car rows)))
+        (print-row (ArmEntry-name r) (ArmEntry-arm r))
+        (print-rows (cdr rows)))))
+
+  ;; Print human-readable cold/warm boot benchmark summary to stdout.
+  (def print-boot-summary ((guest-ram int) (cpu0 i64) (cpu1 i64) (cpu-fb bool)
+                           (do-cold bool) (do-warm bool)
+                           (w-rounds i64) (w-msrs i64) (w-pages i64)
+                           (cold-rows (list ArmEntry)) (warm-rows (list ArmEntry))
+                           (base-rows (list ArmEntry))) -> bool !io
+    (let ((mode-lbl (cond ((and do-cold do-warm) "cold+warm boot")
+                          (do-warm "warm-boot")
+                          (t "cold-boot")))
+          (guest-pages (/ guest-ram 4096)))
+      (print (cat "AlienOS KVM " mode-lbl " benchmark (31 runs, nearest-rank p99, pin="
+                  (str cpu0) "," (str cpu1) (if cpu-fb " fallback" "") "):"))
+      (print-rows cold-rows)
+      (print-rows warm-rows)
+      (if do-warm
+        (print (cat "  [PASS] warm isolation: " (str w-rounds) " audited rounds; "
+                    (str w-msrs) " MSRs; at most " (str w-pages) "/" (str guest-pages)
+                    " pages restored per hybrid reset"))
+        nil)
+      (print-rows base-rows)))
+
+  ;; Print human-readable user ELF benchmark summary to stdout.
+  (def print-user-summary ((cpus (vec i64)) (used-fb bool) (sys-arm ArmStats) (move-arm ArmStats)) -> bool !io
+    (print (cat "AlienOS KVM user ELF benchmark (31 rounds, CPUs "
+                (str (at cpus 0)) "," (str (at cpus 1)) ","
+                (str (at cpus 2)) "," (str (at cpus 3))
+                (if used-fb " fallback" "") "):"))
+    (print "  Host prompt-to-reply per command, 512 operations over 2 ELF processes, including setup and teardown.")
+    (print-row "elf-bench-sys" sys-arm)
+    (print-row "elf-bench-move" move-arm)))

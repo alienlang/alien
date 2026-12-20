@@ -1,0 +1,212 @@
+;;; Pure-Alien strict CLI argument parser and usage printer for kvm_smp_net.
+
+(module kvm_smp_net_cli
+  (export SmpCfg make-SmpCfg SmpCfg-ok
+          SmpCfg-kernel SmpCfg-script-path SmpCfg-script-text SmpCfg-kvm-dev
+          SmpCfg-has-script-path SmpCfg-has-script-text
+          SmpCfg-cpus SmpCfg-pin0 SmpCfg-pin1 SmpCfg-pin2 SmpCfg-pin3
+          SmpCfg-dev-cpu SmpCfg-wire-cpu SmpCfg-net-test SmpCfg-bench-iters
+          SmpCfg-poll-mode SmpCfg-timeout SmpCfg-quiet SmpCfg-mask-smap SmpCfg-mask-umip
+          parse-smp-args print-usage)
+
+  ;; Parsed kvm_smp_net CLI configuration matching all 47 strict CLI checks.
+  (struct SmpCfg
+    (ok bool)
+    (kernel str) (script-path str) (script-text str) (kvm-dev str)
+    (cpus i64) (pin0 i64) (pin1 i64) (pin2 i64) (pin3 i64)
+    (dev-cpu i64) (wire-cpu i64) (net-test bool) (bench-iters i64)
+    (poll-mode bool) (timeout i64) (quiet bool) (mask-smap bool) (mask-umip bool)
+    (seen-mask i64))
+
+  ;; Construct default empty SmpCfg before walking argv.
+  (def- empty-cfg () -> SmpCfg
+    (make-SmpCfg t "" "" "" "/dev/kvm" 1 -1 -1 -1 -1 -1 -1 nil 0 nil 120 nil nil nil 0))
+
+  ;; Construct failed SmpCfg indicating Usage: exit 2.
+  (def- bad-cfg () -> SmpCfg
+    (make-SmpCfg nil "" "" "" "" 0 -1 -1 -1 -1 -1 -1 nil 0 nil 0 nil nil nil 0))
+
+  ;; True when seen-mask has bit b set.
+  ;; Bits: 1=kernel 2=cpus 4=pin 8=dev 16=wire 32=script 64=text 128=bench 256=timeout 512=mode 1024=kvm.
+  (def- seen-p ((c SmpCfg) (b i64)) -> bool
+    (not (fx= (fxand (SmpCfg-seen-mask c) b) 0)))
+
+  ;; True when --script was supplied on the command line.
+  (def SmpCfg-has-script-path ((c SmpCfg)) -> bool (seen-p c 32))
+
+  ;; True when --script-text was supplied on the command line.
+  (def SmpCfg-has-script-text ((c SmpCfg)) -> bool (seen-p c 64))
+
+  ;; Print CLI usage synopsis to stderr matching kvm_smp_net.
+  (def print-usage () -> bool !io
+    (print-err
+      (cat "Usage: kvm_smp_net --kernel ELF [--cpus 1..4] [--pin C0,C1,..] [--dev-cpu C] [--wire-cpu C]\n"
+           "       [--script FILE | --script-text TEXT] [--net-test | --bench-net ITERS]\n"
+           "       [--net-mode notify|poll] [--timeout SEC] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]"))
+    t)
+
+  ;; True when path operand is non-empty and does not start with "--".
+  (def- path-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (not (and (fx>= n 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45))))))
+
+  ;; Parse strict ASCII decimal in s[lo..hi) within [min-v, max-v]; -1 on invalid syntax or range.
+  (def- parse-dec-span-loop ((s str) (i i64) (hi i64) (min-v i64) (max-v i64) (acc i64)) -> i64
+    (if (fx>= i hi)
+      (if (fx< acc min-v) -1 acc)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((d (fx- c 48)))
+            (if (fx> acc (fx/ (fx- max-v d) 10))
+              -1
+              (parse-dec-span-loop s (fx+ i 1) hi min-v max-v (fx+ (fx* acc 10) d))))
+          -1))))
+
+  ;; Validate strict decimal prefix in s[lo..hi) (non-empty, no leading zero on multi-digit) and parse.
+  (def- parse-dec-span ((s str) (lo i64) (hi i64) (min-v i64) (max-v i64)) -> i64
+    (let ((n (fx- hi lo)))
+      (if (or (fx<= n 0)
+              (fx< (byte s lo) 48)
+              (fx> (byte s lo) 57)
+              (and (fx= (byte s lo) 48) (fx> n 1)))
+        -1
+        (parse-dec-span-loop s lo hi min-v max-v 0))))
+
+  ;; Parse strict decimal string in [min-v, max-v], or -1 on error.
+  (def- parse-dec ((s str) (min-v i64) (max-v i64)) -> i64
+    (parse-dec-span s 0 (len s) min-v max-v))
+
+  ;; Parse comma-separated CPU pin list "C0[,C1[,C2[,C3]]]" (1..4 entries in 0..1023, no empty entries).
+  (def- parse-pins-loop ((s str) (pos i64) (n i64) (cnt i64)
+                         (p0 i64) (p1 i64) (p2 i64) (p3 i64)) -> (vec i64)
+    (if (or (fx>= cnt 4) (fx>= pos n))
+      (vec 0 -1 -1 -1 -1)
+      (let* ((cm (bytes-find-byte-in s pos n 44))
+             (end (if (fx< cm 0) n cm))
+             (v (parse-dec-span s pos end 0 1023)))
+        (if (fx< v 0)
+          (vec 0 -1 -1 -1 -1)
+          (let ((np0 (if (fx= cnt 0) v p0))
+                (np1 (if (fx= cnt 1) v p1))
+                (np2 (if (fx= cnt 2) v p2))
+                (np3 (if (fx= cnt 3) v p3)))
+            (cond
+              ((fx< cm 0) (vec 1 np0 np1 np2 np3))
+              ((fx>= (fx+ cm 1) n) (vec 0 -1 -1 -1 -1))
+              (t (parse-pins-loop s (fx+ cm 1) n (fx+ cnt 1) np0 np1 np2 np3))))))))
+
+  ;; Copy SmpCfg updating one string field and setting seen-mask bit.
+  (def- with-str ((c SmpCfg) (slot i64) (v str) (bit i64)) -> SmpCfg
+    (make-SmpCfg t
+      (if (fx= slot 0) v (SmpCfg-kernel c))
+      (if (fx= slot 1) v (SmpCfg-script-path c))
+      (if (fx= slot 2) v (SmpCfg-script-text c))
+      (if (fx= slot 3) v (SmpCfg-kvm-dev c))
+      (SmpCfg-cpus c) (SmpCfg-pin0 c) (SmpCfg-pin1 c) (SmpCfg-pin2 c) (SmpCfg-pin3 c)
+      (SmpCfg-dev-cpu c) (SmpCfg-wire-cpu c) (SmpCfg-net-test c) (SmpCfg-bench-iters c)
+      (SmpCfg-poll-mode c) (SmpCfg-timeout c) (SmpCfg-quiet c)
+      (SmpCfg-mask-smap c) (SmpCfg-mask-umip c)
+      (fxor (SmpCfg-seen-mask c) bit)))
+
+  ;; Copy SmpCfg updating integer/boolean options and seen-mask bit.
+  (def- with-nums ((c SmpCfg) (cpus i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+                   (dev i64) (wire i64) (nt bool) (bi i64) (pm bool) (tmo i64)
+                   (qt bool) (nsm bool) (num bool) (bit i64)) -> SmpCfg
+    (make-SmpCfg t
+      (SmpCfg-kernel c) (SmpCfg-script-path c) (SmpCfg-script-text c) (SmpCfg-kvm-dev c)
+      cpus p0 p1 p2 p3 dev wire nt bi pm tmo qt nsm num
+      (fxor (SmpCfg-seen-mask c) bit)))
+
+  ;; Apply one value-taking flag+operand pair to SmpCfg.
+  (def- apply-val-opt ((c SmpCfg) (fl str) (v str)) -> SmpCfg
+    (let ((cp (SmpCfg-cpus c)) (p0 (SmpCfg-pin0 c)) (p1 (SmpCfg-pin1 c))
+          (p2 (SmpCfg-pin2 c)) (p3 (SmpCfg-pin3 c)) (dc (SmpCfg-dev-cpu c))
+          (wc (SmpCfg-wire-cpu c)) (nt (SmpCfg-net-test c)) (bi (SmpCfg-bench-iters c))
+          (pm (SmpCfg-poll-mode c)) (tm (SmpCfg-timeout c)) (qt (SmpCfg-quiet c))
+          (sm (SmpCfg-mask-smap c)) (um (SmpCfg-mask-umip c)))
+      (cond
+        ((equal fl "--kernel")
+         (if (or (seen-p c 1) (not (path-valid-p v))) (bad-cfg) (with-str c 0 v 1)))
+        ((equal fl "--script")
+         (if (or (seen-p c 32) (not (path-valid-p v))) (bad-cfg) (with-str c 1 v 32)))
+        ((equal fl "--script-text")
+         (if (seen-p c 64) (bad-cfg) (with-str c 2 v 64)))
+        ((equal fl "--kvm-dev")
+         (if (or (seen-p c 1024) (not (path-valid-p v))) (bad-cfg) (with-str c 3 v 1024)))
+        ((equal fl "--cpus")
+         (let ((n (parse-dec v 1 4)))
+           (if (or (seen-p c 2) (fx< n 0)) (bad-cfg)
+             (with-nums c n p0 p1 p2 p3 dc wc nt bi pm tm qt sm um 2))))
+        ((equal fl "--pin")
+         (if (or (seen-p c 4) (fx>= (len v) 64)) (bad-cfg)
+           (let ((ps (parse-pins-loop v 0 (len v) 0 -1 -1 -1 -1)))
+             (if (fx= (at ps 0) 0) (bad-cfg)
+               (with-nums c cp (at ps 1) (at ps 2) (at ps 3) (at ps 4) dc wc nt bi pm tm qt sm um 4)))))
+        ((equal fl "--dev-cpu")
+         (let ((d (parse-dec v 0 1023)))
+           (if (or (seen-p c 8) (fx< d 0)) (bad-cfg)
+             (with-nums c cp p0 p1 p2 p3 d wc nt bi pm tm qt sm um 8))))
+        ((equal fl "--wire-cpu")
+         (let ((w (parse-dec v 0 1023)))
+           (if (or (seen-p c 16) (fx< w 0)) (bad-cfg)
+             (with-nums c cp p0 p1 p2 p3 dc w nt bi pm tm qt sm um 16))))
+        ((equal fl "--bench-net")
+         (let ((it (parse-dec v 1 1000000)))
+           (if (or (seen-p c 128) (fx< it 0)) (bad-cfg)
+             (with-nums c cp p0 p1 p2 p3 dc wc nt it pm tm qt sm um 128))))
+        ((equal fl "--timeout")
+         (let ((tmo (parse-dec v 1 3600)))
+           (if (or (seen-p c 256) (fx< tmo 0)) (bad-cfg)
+             (with-nums c cp p0 p1 p2 p3 dc wc nt bi pm tmo qt sm um 256))))
+        ((equal fl "--net-mode")
+         (cond
+           ((or (seen-p c 512) (and (not (equal v "notify")) (not (equal v "poll")))) (bad-cfg))
+           (t (with-nums c cp p0 p1 p2 p3 dc wc nt bi (equal v "poll") tm qt sm um 512))))
+        (t (bad-cfg)))))
+
+  ;; Apply one zero-operand boolean flag if matched; returns (cons matched? updated-cfg).
+  (def- apply-solo-opt ((c SmpCfg) (fl str)) -> (pair bool SmpCfg)
+    (let ((cp (SmpCfg-cpus c)) (p0 (SmpCfg-pin0 c)) (p1 (SmpCfg-pin1 c))
+          (p2 (SmpCfg-pin2 c)) (p3 (SmpCfg-pin3 c)) (dc (SmpCfg-dev-cpu c))
+          (wc (SmpCfg-wire-cpu c)) (nt (SmpCfg-net-test c)) (bi (SmpCfg-bench-iters c))
+          (pm (SmpCfg-poll-mode c)) (tm (SmpCfg-timeout c)) (qt (SmpCfg-quiet c))
+          (sm (SmpCfg-mask-smap c)) (um (SmpCfg-mask-umip c)))
+      (cond
+        ((equal fl "--net-test")
+         (cons t (if nt (bad-cfg) (with-nums c cp p0 p1 p2 p3 dc wc t bi pm tm qt sm um 0))))
+        ((equal fl "--quiet")
+         (cons t (if qt (bad-cfg) (with-nums c cp p0 p1 p2 p3 dc wc nt bi pm tm t sm um 0))))
+        ((equal fl "--nosmap")
+         (cons t (if sm (bad-cfg) (with-nums c cp p0 p1 p2 p3 dc wc nt bi pm tm qt t um 0))))
+        ((equal fl "--noumip")
+         (cons t (if um (bad-cfg) (with-nums c cp p0 p1 p2 p3 dc wc nt bi pm tm qt sm t 0))))
+        (t (cons nil c)))))
+
+  ;; Walk argv tail updating SmpCfg until end or first error.
+  (def- parse-loop ((args (list str)) (c SmpCfg)) -> SmpCfg
+    (cond
+      ((not (SmpCfg-ok c)) c)
+      ((null args) c)
+      (t
+       (let* ((fl (car args))
+              (rest (cdr args))
+              (solo (apply-solo-opt c fl)))
+         (cond
+           ((car solo) (parse-loop rest (cdr solo)))
+           ((null rest) (bad-cfg))
+           (t (parse-loop (cdr rest) (apply-val-opt c fl (car rest)))))))))
+
+  ;; Parse and cross-validate all kvm_smp_net CLI options, matching C exit-2 rules exactly.
+  (def parse-smp-args ((args (list str))) -> SmpCfg
+    (let ((c (parse-loop args (empty-cfg))))
+      (cond
+        ((not (SmpCfg-ok c)) c)
+        ((or (not (seen-p c 1))
+             (fx< (SmpCfg-cpus c) 1)
+             (fx> (SmpCfg-cpus c) 4)
+             (fx< (SmpCfg-timeout c) 1)
+             (and (seen-p c 32) (seen-p c 64))
+             (and (SmpCfg-net-test c) (seen-p c 128)))
+         (bad-cfg))
+        (t c)))))
