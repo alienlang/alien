@@ -715,6 +715,7 @@
                 (ent-obj (sh/path-join ktd "entry.o"))
                 (gst-obj (sh/path-join ktd "guest.o"))
                 (gst-elf (sh/path-join ktd "stage1_guest.elf"))
+                (vmm-o (sh/path-join ktd "stage1_vmm.o"))
                 (vmm-bin (sh/path-join ktd "stage1_vmm"))
                 (_w (write-file emit-src
                       (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
@@ -737,8 +738,12 @@
                     (r6 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
                                            "-z" "max-page-size=0x1000"
                                            ent-obj gst-obj s1-obj "-o" gst-elf) ""))
-                    (r7 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
-                                           (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
+                    (r7a (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--lib-dir" bdir
+                                           "--out-obj" vmm-o "--file" (sh/path-join bdir "stage1_kvm_vmm_main.aln")) ""))
+                    (r7 (if (fx= (at r7a 0) 0)
+                          (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
+                                             vmm-o (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-lm" "-o" vmm-bin) "")
+                          r7a)))
                (if (not (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
                              (fx= (at r4 0) 0) (fx= (at r5 0) 0) (fx= (at r6 0) 0) (fx= (at r7 0) 0)))
                    (vec 'err "kvm_s1 guest/vmm build failed")

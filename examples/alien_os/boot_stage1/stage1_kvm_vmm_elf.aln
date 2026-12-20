@@ -1,0 +1,181 @@
+;;; Pure-Alien pre-chdir ELF64 validation/loading, Castagnoli CRC-32C AOSC builder,
+;;; and BootMedia population at guest physical address 0x200000 for stage1_kvm_vmm.
+
+(module stage1_kvm_vmm_elf
+  (export read-guest-file load-guest-elf build-aosc-ex build-aosc xor-byte-at populate-boot-media)
+
+  ;; Narrow a bounded exact integer to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Encode a 16-bit unsigned integer as 2 little-endian bytes.
+  (def- le16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Read an exact unsigned 64-bit little-endian integer from byte string s at offset off.
+  (def- rd-u64-exact ((s str) (off i64)) -> int
+    (+ (bytes-u32-at s off) (* (bytes-u32-at s (fx+ off 4)) 4294967296)))
+
+  ;; Read an unsigned 16-bit little-endian integer from byte string s at offset off.
+  (def- rd-u16-le ((s str) (off i64)) -> i64
+    (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+  ;; Build a 32-byte ascending sequence starting at base (0xA0 or 0xB0) for AOSC slot digest slots.
+  (def- seq32-loop ((base i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (seq32-loop base (fx- i 1) (cons (bytes-byte (fxand (fx+ base i) 255)) acc))))
+
+  ;; Build a valid 128-byte AOSC record with Castagnoli CRC-32C matching lib/os_boot_codec.aln byte-for-byte.
+  (def build-aosc-ex ((bcb-seq i64) (boot-seq i64) (active i64) (flags i64)
+                      (st-a i64) (tr-a i64) (st-b i64) (tr-b i64)) -> str
+    (let* ((body (bytes-concat
+                   (list (bytes-u32 1129533249)
+                         (le16 1)
+                         (le16 flags)
+                         (bytes-u64 bcb-seq)
+                         (bytes-u64 boot-seq)
+                         (bytes-byte active)
+                         (bytes-byte st-a)
+                         (bytes-byte tr-a)
+                         (bytes-byte st-b)
+                         (bytes-byte tr-b)
+                         (bytes-byte 0)
+                         (bytes-byte 0)
+                         (bytes-byte 0)
+                         (seq32-loop 160 31 nil)
+                         (seq32-loop 176 31 nil)
+                         (bytes-u32 3)
+                         (bytes-u32 4)
+                         (bytes-u64 10)
+                         (bytes-u64 11)
+                         (bytes-u32 0))))
+           (crc (bytes-crc32c body 0 124)))
+      (cat body (bytes-u32 crc))))
+
+  ;; Build a standard 128-byte AOSC record with default flags and slot states.
+  (def build-aosc ((bcb-seq i64) (boot-seq i64) (active i64)) -> str
+    (build-aosc-ex bcb-seq boot-seq active 0 2 3 2 1))
+
+  ;; Return a copy of s with the byte at offset off XORed with mask.
+  (def xor-byte-at ((s str) (off i64) (mask i64)) -> str
+    (cat (sub s 0 off)
+         (bytes-byte (fxxor (byte s off) mask))
+         (sub s (fx+ off 1) (len s))))
+
+  ;; Read guest ELF64 binary into memory BEFORE chdir(state_dir), enforcing [64 B, 4 MiB] bounds.
+  (def read-guest-file ((path str)) -> (? str) (!fs-ro !try)
+    (let ((sr (xa-try (lambda () -> (list i64) (sys-stat path)))))
+      (if (not (eq (at sr 0) 'ok))
+        nil
+        (let ((st (at sr 1)))
+          (if (or (null st)
+                  (not (fx= (fxand (nth 2 st) 61440) 32768))
+                  (fx< (car st) 64)
+                  (fx> (car st) 4194304))
+            nil
+            (let ((rr (xa-try (lambda () -> str (read-file path)))))
+              (if (not (eq (at rr 0) 'ok))
+                nil
+                (let ((buf (at rr 1)))
+                  (if (and (fx>= (len buf) 64) (fx<= (len buf) 4194304)) buf nil)))))))))
+
+  ;; Load each PT_LOAD program header into guest RAM using overflow-safe subtraction bounds.
+  (def- load-phdrs ((img str) (img-len i64) (ram int) (phoff i64) (phentsz i64) (i i64) (phnum i64)) -> bool !ffi
+    (if (fx>= i phnum)
+      t
+      (let* ((poff (fx+ phoff (fx* i phentsz)))
+             (ptype (bytes-u32-at img poff))
+             (p-offset (rd-u64-exact img (fx+ poff 8)))
+             (p-paddr (rd-u64-exact img (fx+ poff 24)))
+             (p-filesz (rd-u64-exact img (fx+ poff 32)))
+             (p-memsz (rd-u64-exact img (fx+ poff 40))))
+        (cond
+          ((or (not (fx= ptype 1)) (= p-memsz 0))
+           (load-phdrs img img-len ram phoff phentsz (fx+ i 1) phnum))
+          ((> p-filesz p-memsz) nil)
+          ((or (> p-paddr 4194304) (> p-memsz (- 4194304 p-paddr))) nil)
+          ((or (> p-offset img-len) (> p-filesz (- img-len p-offset))) nil)
+          (t
+           (let ((pa-fx (as-fx p-paddr))
+                 (msz-fx (as-fx p-memsz))
+                 (fsz-fx (as-fx p-filesz))
+                 (off-fx (as-fx p-offset)))
+             (ffi-memset (ffi-ptr-add ram pa-fx) 0 msz-fx)
+             (if (fx> fsz-fx 0)
+               (ffi-write-bytes (ffi-ptr-add ram pa-fx) fsz-fx (sub img off-fx (fx+ off-fx fsz-fx)))
+               0)
+             (load-phdrs img img-len ram phoff phentsz (fx+ i 1) phnum)))))))
+
+  ;; Validate ELF64 header and load PT_LOAD segments into 4 MiB guest RAM; returns entry or -1 on error.
+  (def load-guest-elf ((img str) (ram int)) -> i64 !ffi
+    (let ((img-len (len img)))
+      (if (fx< img-len 64)
+        -1
+        (let* ((hdr-ok (and (fx= (byte img 0) 127)
+                            (fx= (byte img 1) 69)
+                            (fx= (byte img 2) 76)
+                            (fx= (byte img 3) 70)
+                            (fx= (byte img 4) 2)
+                            (fx= (byte img 5) 1)
+                            (fx= (rd-u16-le img 18) 62)))
+               (phentsz (rd-u16-le img 54))
+               (phnum (rd-u16-le img 56))
+               (phoff (rd-u64-exact img 32))
+               (entry (rd-u64-exact img 24)))
+          (cond
+            ((or (not hdr-ok) (fx< phentsz 56) (fx= phnum 0)) -1)
+            ((or (> phoff img-len) (> phnum (/ (- img-len phoff) phentsz))) -1)
+            ((>= entry 4194304) -1)
+            ((not (load-phdrs img img-len ram (as-fx phoff) phentsz 0 phnum)) -1)
+            (t (as-fx entry)))))))
+
+  ;; Write the 18-entry BootMedia admission vector at bm + 256 (poisoning floor_svn to 0).
+  (def- write-admit-vec ((bm int) (m5-mode i64) (use-rel i64)) -> bool !ffi
+    (let* ((m5v (if (fx= m5-mode 1) 2 1))
+           (admit (bytes-concat
+                    (list (bytes-u64 2) (bytes-u64 2) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)
+                          (bytes-u64 m5v) (bytes-u64 m5v) (bytes-u64 1) (bytes-u64 1)
+                          (bytes-u64 use-rel) (bytes-u64 0) (bytes-u64 100)
+                          (bytes-u64 7) (bytes-u64 7) (bytes-u64 2) (bytes-u64 2)
+                          (bytes-u64 1) (bytes-u64 1)))))
+      (ffi-write-bytes (ffi-ptr-add bm 256) 144 admit)
+      t))
+
+  ;; Populate guest BootMedia struct at guest physical address 0x200000 (640 B).
+  (def populate-boot-media ((ram int) (tamper-ma bool) (tamper-both bool) (tamper-conflict bool)
+                            (tamper-rb bool) (tamper-ho bool) (tamper-dup-sec bool) (m5-mode i64)
+                            (custom-ma str) (custom-mb str) (rel-svn i64)) -> bool !ffi
+    (let ((bm (ffi-ptr-add ram 2097152)))
+      (ffi-memset bm 0 640)
+      (cond
+        ((and (fx= (len custom-ma) 128) (fx= (len custom-mb) 128))
+         (ffi-write-bytes bm 128 custom-ma)
+         (ffi-write-bytes (ffi-ptr-add bm 128) 128 custom-mb))
+        ((fx= m5-mode 1)
+         (ffi-write-bytes bm 128 (build-aosc-ex 8 13 0 4 1 1 2 1))
+         (ffi-write-bytes (ffi-ptr-add bm 128) 128 (build-aosc-ex 7 12 1 0 2 3 2 1))
+         (ffi-write-bytes (ffi-ptr-add bm 428) 128 (build-aosc-ex 9 14 1 4 2 3 1 1)))
+        (t
+         (ffi-write-bytes bm 128 (build-aosc 7 12 1))
+         (ffi-write-bytes (ffi-ptr-add bm 128) 128
+                          (if tamper-conflict (build-aosc 7 12 0) (build-aosc 6 11 1)))))
+      (if (or tamper-ma tamper-both)
+        (ffi-write-u8 bm 10 (fxxor (ffi-read-u8 bm 10) 255))
+        nil)
+      (if tamper-both
+        (ffi-write-u8 bm 138 (fxxor (ffi-read-u8 bm 138) 255))
+        nil)
+      (let ((use-rel
+              (cond
+                ((fx>= rel-svn 0) rel-svn)
+                (tamper-rb 2)
+                (t 4))))
+        (write-admit-vec bm m5-mode use-rel)
+        (ffi-write-u64 bm 400 12)
+        (ffi-write-i32 bm 408 (if (fx= m5-mode 1) 3 1))
+        (ffi-write-i32 bm 412 (if (fx= m5-mode 1) 1 0))
+        (ffi-write-i32 bm 416 (if tamper-ho 1 0))
+        (ffi-write-i32 bm 420 (if tamper-dup-sec 1 0))
+        (ffi-write-i32 bm 424 m5-mode)
+        (ffi-write-i32 bm 556 0)
+        t))))

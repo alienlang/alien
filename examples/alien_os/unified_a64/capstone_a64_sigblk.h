@@ -1,6 +1,6 @@
 /* examples/alien_os/unified_a64/capstone_a64_sigblk.h -- Shared freestanding SIG-HYBRID-1
  * SigBlock framing, strict key_id ordering, monotonic ordinal mapping, and return-code helpers
- * shared by kernel_a64.c (EL1 Stage-1) and user_a64_unit_test.c (live qemu-aarch64 suite). */
+ * shared by kernel_a64.c (EL1 Stage-1) and user_a64_unit_shim.c / user_a64_unit_pq.aln (live qemu-aarch64 suite). */
 #ifndef ALIEN_OS_CAPSTONE_A64_SIGBLK_H
 #define ALIEN_OS_CAPSTONE_A64_SIGBLK_H
 
