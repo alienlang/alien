@@ -15,17 +15,35 @@
 #define ALIEN_ML_RT_COMMON_H
 typedef int CUresult;
 typedef int CUdevice;
+typedef void *CUcontext;
 typedef uint64_t CUdeviceptr;
 typedef void *CUmodule;
 typedef void *CUfunction;
 typedef void *CUstream;
 #define CUDA_SUCCESS 0
 typedef struct {
+    bool is_cuda;
+    bool poisoned;
+    uint64_t cuda_launches;
     struct {
-        bool loaded, is_capturing;
+        bool loaded, is_mock, is_capturing, capture_stuck;
         CUdevice dev;
+        CUcontext ctx;
         void *dl_handle;
         CUstream stream;
+        void *sm90a_wgmma;
+        CUmodule hsoc_rms_mod;
+        CUfunction hsoc_rms_d8192;
+        CUfunction hsoc_rms_gen;
+        int8_t hsoc_rms_state;
+        uint64_t hsoc_rms_launches;
+        uint64_t hsoc_gg_launches;
+        uint64_t hsoc_fa3_bf16_launches;
+        uint64_t hsoc_fa3_fp8_launches;
+        uint64_t legacy_gg_tma_launches;
+        uint64_t legacy_gg_fb_launches;
+        uint64_t legacy_fa3_bf16_launches;
+        uint64_t legacy_fa3_fp8_launches;
         CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
         CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, void *, void **);
         CUresult (*cuModuleUnload)(CUmodule);
@@ -36,6 +54,11 @@ typedef struct {
                                    CUstream, void **, void **);
     } cu;
 } RtState;
+static inline bool rt_cublas_defer_stuck_handle(void *h) { (void)h; return true; }
+static inline int rt_cuda_capture_state(const RtState *st) {
+    return (st && (st->cu.is_capturing || st->cu.capture_stuck)) ? 1 : 0;
+}
+static inline void rt_cgraph_mark_failed(RtState *st) { (void)st; }
 #include "rt_cuda_sm90a_wgmma.h"
 
 #define CHECK(cond)                                                                     \
@@ -803,8 +826,8 @@ static void run_mock_arch_scenario(const char *mock_cuda_path, const char *cc_ma
     setenv("ALIEN_ML_MOCK_CUDA_LOG", cu_log, 1);
     CHECK(alien_ml_ffi_wgmma_prepare(st) == RT_FFI_OK);
     unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
-    CHECK(file_count_substr(cu_log, "cuModuleLoadDataEx") == (expect_90a ? 2 : 1));
-    CHECK(file_count_substr(cu_log, "cuModuleGetFunction") == (expect_90a ? 34 : 17));
+    CHECK(file_count_substr(cu_log, "cuModuleLoadDataEx") == (expect_90a ? 3 : 1));
+    CHECK(file_count_substr(cu_log, "cuModuleGetFunction") == (expect_90a ? 38 : 17));
 
     /* 3. Idempotent prepare MUST NOT unload or reload modules (protects captured graphs from UAF). */
     unlink(cu_log);
@@ -827,8 +850,8 @@ static void run_mock_arch_scenario(const char *mock_cuda_path, const char *cc_ma
     CHECK(file_count_substr(cu_log, "cuStreamSynchronize") == 0);
     CHECK(file_count_substr(cu_log, "cuCtxSynchronize") == 0);
     CHECK(file_count_substr(cu_log, "cuLaunchKernel") == 2);
-    /* Expect 3 TMA encodes (Q,K,V) + 2 TMA encodes (X,W) = 5 iff sm_90a is active, else 0! */
-    CHECK(file_count_substr(cu_log, "cuTensorMapEncodeTiled") == (expect_90a ? 5 : 0));
+    /* Expect 3 TMA encodes (Q,K,V) + 3 TMA encodes (X,W,O) = 6 iff sm_90a is active, else 0! */
+    CHECK(file_count_substr(cu_log, "cuTensorMapEncodeTiled") == (expect_90a ? 6 : 0));
 
     int32_t gid = -1;
     CHECK(alien_ml_ffi_cgraph_end(st, &gid) == RT_FFI_OK && gid >= 0);

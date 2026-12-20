@@ -979,11 +979,15 @@ static void ffi_cuda_rebind(FfiCudaKeep *k, bool known, CUcontext ctx) {
  * drops our primary-context retain and marks the driver unloaded, so rt_cleanup_all frees the host state
  * and only closes the driver handle. */
 static void ffi_cuda_abandon(RtState *st) {
-    if (!st->is_cuda || !st->cu.loaded) return;
+    if (!st->is_cuda || !st->cu.loaded) {
+        rt_hopper_soc_rms_clear_host(st);
+        return;
+    }
     if (st->cu.cuCtxSetCurrent != NULL) (void)st->cu.cuCtxSetCurrent(NULL);
     if (st->cu.ctx != NULL && st->cu.cuDevicePrimaryCtxRelease != NULL) (void)st->cu.cuDevicePrimaryCtxRelease(st->cu.dev);
     st->cu.ctx = NULL;
     st->cu.loaded = false;
+    rt_hopper_soc_rms_clear_host(st);
 }
 
 /* Undoes a CUDA init whose create failed later, handing the creating thread its own binding back. */
