@@ -1,0 +1,209 @@
+;;; Pure-Alien off-loop SNAP state lifecycle, SAK generation counter, and main-thread
+;;; submission/polling coordination backed by --strict-unpriv Typed Alien-S 64-bit atomics.
+
+(module desktop_hw_vmm_snap
+  (import desktop_hw_vmm_posix :as posix)
+  (export snap-init! snap-cleanup! sak-inc! snap-stat snap-submit!
+          snap-poll-done! snap-set-stall! snap-is-active?)
+
+  (extern-c c-atomic-load "dhw_vmm_atomic_load_acq" ((buf c-ptr) (len i64) (off i64)) -> i64)
+  (extern-c c-atomic-store "dhw_vmm_atomic_store_rel" ((buf c-ptr) (len i64) (off i64) (val i64)) -> i64)
+  (extern-c c-atomic-xadd "dhw_vmm_atomic_xadd" ((buf c-ptr) (len i64) (off i64) (delta i64)) -> i64)
+  (extern-c c-snap-spawn "dhw_snap_spawn_thread" ((ss c-ptr)) -> i32)
+  (extern-c c-mu-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mu-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+  (extern-c c-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c c-mu-trylock "pthread_mutex_trylock" ((mu c-ptr)) -> i32)
+  (extern-c c-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c c-ca-init "pthread_condattr_init" ((attr c-ptr)) -> i32)
+  (extern-c c-ca-setclk "pthread_condattr_setclock" ((attr c-ptr) (clk i32)) -> i32)
+  (extern-c c-ca-destroy "pthread_condattr_destroy" ((attr c-ptr)) -> i32)
+  (extern-c c-cv-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-cv-destroy "pthread_cond_destroy" ((cv c-ptr)) -> i32)
+  (extern-c c-cv-signal "pthread_cond_signal" ((cv c-ptr)) -> i32)
+  (extern-c c-cv-bcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+  (extern-c c-timedjoin "pthread_timedjoin_np" ((th u64) (ret c-ptr) (abstime c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+  (extern-c c-detach "pthread_detach" ((th u64)) -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (c i32) (n u64)) -> c-ptr)
+
+  ;; SnapState (240B) offsets:
+  ;;   0=active_sak_gen(atomic u64), 8=snap_post_load_hits(atomic u64), 16=snap_stop(atomic u64),
+  ;;   24=snap_seq(u64), 32=snap_rgb(ptr), 40=snap_dir_fd(i32), 44=snap_thread_started(i32),
+  ;;   48=snap_busy(i32), 52=snap_done(i32), 56=snap_result(i32), 60=snap_job_sak_gen(u32),
+  ;;   64=snap_stall_pre_linkat_ms(i32), 68=snap_stall_post_load_ms(i32), 72..143=snap_name[72],
+  ;;   144=snap_thread(u64), 152=snap_mu(40B), 192=snap_cv(48B).
+
+  ;; Pointer to SnapState.snap_mu at offset 152.
+  (def- ss-mu ((ss int)) -> int !ffi (ffi-ptr-add ss 152))
+  ;; Pointer to SnapState.snap_cv at offset 192.
+  (def- ss-cv ((ss int)) -> int !ffi (ffi-ptr-add ss 192))
+
+  ;; Initialize SnapState, validate snap_dir if non-empty, and start off-loop SNAP writer thread.
+  (def snap-init! ((ss int) (snap-dir str)) -> i64 (!io !ffi)
+    (c-memset ss 0 240)
+    (ffi-write-i32 ss 40 -1)
+    (c-atomic-store ss 240 0 0)
+    (c-atomic-store ss 240 8 0)
+    (c-atomic-store ss 240 16 0)
+    (if (fx= (len snap-dir) 0)
+      0
+      (let ((dfd (posix/validate-safe-dir snap-dir)))
+        (if (fx< dfd 0)
+          (progn (print-err (cat "desktop_hw_vmm: unsafe --snap-dir " snap-dir)) -1)
+          (let ((rgb (c-malloc 3072000)))
+            (cond
+              ((= rgb 0) (progn (posix/close-fd dfd) -1))
+              ((not (fx= (c-mu-init (ss-mu ss) 0) 0))
+               (progn (c-free rgb) (posix/close-fd dfd) -1))
+              (t
+               (let* ((cattr (ffi-alloc-buf 16))
+                      (ok-cv (and (fx= (c-ca-init cattr) 0)
+                                  (fx= (c-ca-setclk cattr 1) 0)
+                                  (fx= (c-cv-init (ss-cv ss) cattr) 0))))
+                 (c-ca-destroy cattr)
+                 (ffi-free-buf cattr 16)
+                 (if (not ok-cv)
+                   (progn (c-mu-destroy (ss-mu ss)) (c-free rgb) (posix/close-fd dfd) -1)
+                   (progn
+                     (ffi-write-i32 ss 40 dfd)
+                     (ffi-write-u64 ss 32 rgb)
+                     (if (not (fx= (c-snap-spawn ss) 0))
+                       (progn
+                         (c-cv-destroy (ss-cv ss))
+                         (c-mu-destroy (ss-mu ss))
+                         (c-free rgb)
+                         (ffi-write-u64 ss 32 0)
+                         (posix/close-fd dfd)
+                         (ffi-write-i32 ss 40 -1)
+                         -1)
+                       (progn (ffi-write-i32 ss 44 1) 0))))))))))))
+
+  ;; Signal SNAP worker shutdown, join with bounded 200ms timeout, and free resources if joined.
+  (def snap-cleanup! ((ss int)) -> bool !ffi
+    (let* ((started (not (fx= (ffi-read-i32 ss 44) 0)))
+           (joined
+             (if (not started)
+               t
+               (progn
+                 (c-mu-lock (ss-mu ss))
+                 (c-atomic-store ss 240 16 1)
+                 (c-cv-bcast (ss-cv ss))
+                 (c-mu-unlock (ss-mu ss))
+                 (let* ((jts (ffi-alloc-buf 16))
+                        (th (ffi-read-u64 ss 144))
+                        (got-t (fx= (c-clock-gettime 0 jts) 0))
+                        (ok
+                          (if got-t
+                            (let* ((tot (+ (ffi-read-i64 jts 8) 200000000))
+                                   (carry (if (>= tot 1000000000) 1 0))
+                                   (sec (+ (ffi-read-i64 jts 0) carry))
+                                   (nsec (if (>= tot 1000000000) (- tot 1000000000) tot)))
+                              (ffi-write-i64 jts 0 sec)
+                              (ffi-write-i64 jts 8 nsec)
+                              (if (fx= (c-timedjoin th 0 jts) 0)
+                                t
+                                (progn (c-detach th) nil)))
+                            (progn (c-join th 0) t))))
+                   (ffi-free-buf jts 16)
+                   (if ok (progn (c-mu-destroy (ss-mu ss)) (c-cv-destroy (ss-cv ss))) nil)
+                   (ffi-write-i32 ss 44 0)
+                   ok)))))
+      (if joined
+        (let ((rgb (ffi-read-u64 ss 32))
+              (dfd (ffi-read-i32 ss 40)))
+          (if (not (= rgb 0)) (progn (c-free rgb) (ffi-write-u64 ss 32 0)) nil)
+          (if (fx>= dfd 0) (progn (posix/close-fd dfd) (ffi-write-i32 ss 40 -1)) nil))
+        nil)
+      t))
+
+  ;; Atomically increment active_sak_gen via Typed Alien-S lock xadd and return the new generation.
+  (def sak-inc! ((ss int)) -> i64 !ffi
+    (fxand (fx+ (c-atomic-xadd ss 240 0 1) 1) 4294967295))
+
+  ;; Read atomic/scalar SnapState field (0=sak_gen, 1=post_load_hits, 2=thread_started, 3=dir_fd).
+  (def snap-stat ((ss int) (field i64)) -> i64 !ffi
+    (cond
+      ((fx= field 0) (fxand (c-atomic-load ss 240 0) 4294967295))
+      ((fx= field 1) (fxand (c-atomic-load ss 240 8) 4294967295))
+      ((fx= field 2) (ffi-read-i32 ss 44))
+      ((fx= field 3) (ffi-read-i32 ss 40))
+      (t 0)))
+
+  ;; Submit one 1280x800 RGB snapshot job to the off-loop SNAP thread; returns >=0 or negative error.
+  (def snap-submit! ((ss int) (scanout-gen i64) (scanout-rgb int) (name str)) -> i64 !ffi
+    (cond
+      ((or (fx< (ffi-read-i32 ss 40) 0) (fx= (ffi-read-i32 ss 44) 0)) -1)
+      ((or (= scanout-rgb 0)
+           (not (fx= scanout-gen (fxand (c-atomic-load ss 240 0) 4294967295))))
+       -2)
+      (t
+       (c-mu-lock (ss-mu ss))
+       (if (or (not (fx= (ffi-read-i32 ss 48) 0)) (not (fx= (ffi-read-i32 ss 52) 0)))
+         (progn (c-mu-unlock (ss-mu ss)) -3)
+         (let* ((dst-rgb (ffi-read-u64 ss 32))
+                (nlen (let ((k (len name))) (if (fx> k 71) 71 k)))
+                (nptr (ffi-ptr-add ss 72)))
+           (c-memcpy dst-rgb scanout-rgb 3072000)
+           (if (fx> nlen 0) (ffi-write-bytes nptr nlen (sub name 0 nlen)) nil)
+           (ffi-write-u8 nptr nlen 0)
+           (ffi-write-i32 ss 60 scanout-gen)
+           (let ((tgt (if (fx> (ffi-read-i32 ss 68) 0)
+                        (fxand (fx+ (c-atomic-load ss 240 8) 1) 4294967295)
+                        0)))
+             (ffi-write-i32 ss 52 0)
+             (ffi-write-i32 ss 56 0)
+             (ffi-write-i32 ss 48 1)
+             (c-cv-signal (ss-cv ss))
+             (c-mu-unlock (ss-mu ss))
+             tgt))))))
+
+  ;; Nonblocking poll for completed SNAP job; writes out-gen and out-name and returns status (0=none).
+  (def snap-poll-done! ((ss int) (out-gen int) (out-name int) (name-cap i64)) -> i64 !ffi
+    (if (or (fx= (ffi-read-i32 ss 44) 0) (not (fx= (c-mu-trylock (ss-mu ss)) 0)))
+      0
+      (let ((res
+              (if (fx= (ffi-read-i32 ss 52) 0)
+                0
+                (let ((r (ffi-read-i32 ss 56)))
+                  (if (not (= out-gen 0)) (ffi-write-i32 out-gen 0 (ffi-read-i32 ss 60)) nil)
+                  (if (and (not (= out-name 0)) (fx> name-cap 0))
+                    (let* ((nm0 (ffi-read-cstr (ffi-ptr-add ss 72) 72))
+                           (nm (if (stringp nm0) nm0 ""))
+                           (k (if (fx>= (len nm) name-cap) (fx- name-cap 1) (len nm))))
+                      (if (fx> k 0) (ffi-write-bytes out-name k (sub nm 0 k)) nil)
+                      (ffi-write-u8 out-name k 0))
+                    nil)
+                  (ffi-write-i32 ss 52 0)
+                  (ffi-write-i32 ss 48 0)
+                  (c-cv-signal (ss-cv ss))
+                  r))))
+        (c-mu-unlock (ss-mu ss))
+        res)))
+
+  ;; Configure deterministic SNAP test stall (kind=1 pre-linkat, kind=2 post-load) in milliseconds.
+  (def snap-set-stall! ((ss int) (kind i64) (ms i64)) -> i64 !ffi
+    (if (fx= (ffi-read-i32 ss 44) 0)
+      -1
+      (progn
+        (c-mu-lock (ss-mu ss))
+        (cond
+          ((fx= kind 1) (ffi-write-i32 ss 64 ms))
+          ((fx= kind 2) (ffi-write-i32 ss 68 ms))
+          (t nil))
+        (c-mu-unlock (ss-mu ss))
+        0)))
+
+  ;; Return true when a SNAP job is currently busy or awaiting completion harvest.
+  (def snap-is-active? ((ss int)) -> bool !ffi
+    (if (fx= (ffi-read-i32 ss 44) 0)
+      nil
+      (progn
+        (c-mu-lock (ss-mu ss))
+        (let ((act (or (not (fx= (ffi-read-i32 ss 48) 0)) (not (fx= (ffi-read-i32 ss 52) 0)))))
+          (c-mu-unlock (ss-mu ss))
+          act)))))

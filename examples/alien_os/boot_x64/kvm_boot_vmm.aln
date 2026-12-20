@@ -11,7 +11,9 @@
 
   (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
   (extern-c c-stop-signal "kb_stop_signal" () -> i32)
-  (extern-c c-vcpu-step "kb_vcpu_step" ((vm c-ptr) (out6 c-ptr)) -> i32)
+  (extern-c c-set-stop-signal "kb_set_stop_signal" ((sig i32)) -> void)
+  (extern-c c-vblk-mmio "kb_vblk_mmio" ((vm c-ptr) (off u64) (len u32) (wr i32)) -> i32)
+  (extern-c c-check-io "kb_check_io" ((vm c-ptr) (out5 c-ptr)) -> i32)
 
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
@@ -258,10 +260,73 @@
             0)
            (t 0))))))
 
-  ;; Tail-recursive vCPU execution loop driving kb_vcpu_step and Pure-Alien COM1 until stop or error.
+  ;; Retry KVM_RUN across EINTR while checking async stop signals and blocked SIGUSR1 kicks.
+  (def- kvm-run-retry ((vm int) (run int) (sig-buf int)) -> i64 (!io !ffi)
+    (let ((st0 (c-stop-signal)))
+      (if (not (fx= st0 0))
+        (fx+ 128 st0)
+        (let ((rc (ksys/kvm-ioctl vm 10 0)))
+          (if (fx>= rc 0)
+            0
+            (let ((err (ksys/errno-val)))
+              (if (not (fx= err 4))
+                (progn (print-err (cat "kvm_boot: KVM_RUN: " (ksys/err-str err))) 1)
+                (let ((st1 (c-stop-signal)))
+                  (if (not (fx= st1 0))
+                    (fx+ 128 st1)
+                    (let ((sig (ksys/sigtimedwait-usr1 sig-buf)))
+                      (if (fx> sig 0)
+                        (progn
+                          (c-set-stop-signal sig)
+                          (ffi-write-u8 run 1 1)
+                          (fx+ 128 sig))
+                        (kvm-run-retry vm run sig-buf))))))))))))
+
+  ;; Execute KVM_RUN in Pure Alien, servicing VirtIO-MMIO exits inline until an I/O, halt, or fault exit.
+  (def- vcpu-step-loop ((vm int) (evt int) (sig-buf int) (mmio-seen i64)) -> i64 (!io !ffi)
+    (let* ((run (ffi-read-u64 vm 24))
+           (rrc (kvm-run-retry vm run sig-buf)))
+      (if (not (fx= rrc 0))
+        rrc
+        (let* ((reason (ffi-read-u32 run 8))
+               (pend (if (or (fx= reason 2) (fx= reason 6)) 1 0)))
+          (ffi-write-i32 vm 72 pend)
+          (cond
+            ((fx= reason 6)
+             (let ((addr (ffi-read-u64 run 32))
+                   (mlen (ffi-read-u32 run 48))
+                   (wr (ffi-read-u8 run 52)))
+               (if (or (fx> wr 1) (fx= mlen 0) (fx> mlen 8)
+                       (< addr 4272947200) (>= addr 4272951296)
+                       (> mlen (- 4272951296 addr)))
+                 (progn
+                   (ffi-write-u64 evt 0 0)
+                   (ffi-write-u64 evt 8 wr)
+                   (ffi-write-u64 evt 16 addr)
+                   (ffi-write-u64 evt 24 mlen)
+                   6)
+                 (let ((off (- addr 4272947200)))
+                   (if (not (fx= (c-vblk-mmio vm off mlen wr) 0))
+                     (progn
+                       (ffi-write-u64 evt 0 1)
+                       (ffi-write-u64 evt 8 wr)
+                       (ffi-write-u64 evt 16 off)
+                       (ffi-write-u64 evt 24 mlen)
+                       6)
+                     (vcpu-step-loop vm evt sig-buf 1))))))
+            ((fx= reason 2)
+             (if (not (fx= (c-check-io vm evt) 0))
+               1
+               (progn (ffi-write-u64 evt 40 mmio-seen) 0)))
+            ((fx= reason 5) 2)
+            ((fx= reason 8) 3)
+            ((fx= reason 17) (ffi-write-u64 evt 0 (ffi-read-u32 run 32)) 4)
+            (t (ffi-write-u64 evt 0 reason) 5))))))
+
+  ;; Tail-recursive vCPU execution loop driving Pure-Alien KVM_RUN and COM1 until stop or error.
   (def- run-until-loop ((vm int) (u com1/Com1) (stop i64) (sample-buf int)
-                        (evt int) (poll-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
-    (let ((rc (c-vcpu-step vm evt)))
+                        (evt int) (sig-buf int) (poll-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+    (let ((rc (vcpu-step-loop vm evt sig-buf 0)))
       (cond
         ((fx= rc 0)
          (let* ((port (as-fx (ffi-read-u64 evt 0)))
@@ -280,7 +345,7 @@
                  ((fx= crc 0)
                   (if (stop-reached-p vm u1 stop port dir)
                     (cons 0 u1)
-                    (run-until-loop vm u1 stop sample-buf evt poll-buf)))
+                    (run-until-loop vm u1 stop sample-buf evt sig-buf poll-buf)))
                  ((fx= crc 1) (print-err "kvm_boot: EOF on input before guest halt") (cons 1 u1))
                  ((fx= crc 2) (print-err (cat "kvm_boot: bench mismatch: " (com1/Com1-bench-err u1))) (cons 1 u1))
                  ((fx= crc 4) (cons (fx+ 128 (c-stop-signal)) u1))
@@ -311,12 +376,13 @@
   ;; Run vCPU until stop condition (0=halt 1=pre-banner 2=banner 3=ps 4=exchange).
   (def vm-run-until ((vm int) (u com1/Com1) (stop i64) (sample-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
     (let* ((need-poll (fx= (com1/Com1-mode u) 0))
-           (sz (if need-poll 4160 64))
+           (sz (if need-poll 4304 208))
            (buf (ffi-alloc-buf sz)))
       (if (= buf 0)
         (cons 1 u)
-        (let* ((poll-buf (if need-poll (ffi-ptr-add buf 64) 0))
-               (res (run-until-loop vm u stop sample-buf buf poll-buf)))
+        (let* ((sig-buf (ffi-ptr-add buf 64))
+               (poll-buf (if need-poll (ffi-ptr-add buf 208) 0))
+               (res (run-until-loop vm u stop sample-buf buf sig-buf poll-buf)))
           (ffi-free-buf buf sz)
           res))))
 

@@ -7,16 +7,52 @@
 
   (import kvm_smp_net_frames :as fr)
 
-  (extern-c c-wire-pin "ksn_wire_pin" () -> void)
-  (extern-c c-wire-wait "ksn_wire_wait_ready" ((ph i32)) -> i32)
+  (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
+  (extern-c c-vm-ctrl "vmm_aln_vm_ctrl" ((st c-ptr) (sn i64) (op i64) (arg i64)) -> i64)
+  (extern-c c-usleep "usleep" ((usec u32)) -> i32)
+  (extern-c c-setaffinity "sched_setaffinity" ((pid i32) (sz u64) (mask c-ptr)) -> i32)
+  (extern-c c-exit "exit" ((code i32)) -> void)
   (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
   (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
   (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (ms i32)) -> i32)
   (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-fnv1a "vmm_aln_fnv1a" ((buf c-ptr) (blen i64) (n i64) (h u64)) -> u64)
-  (extern-c c-print-line "ksn_stdout_print_line" ((s c-str)) -> void)
+  (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
   (extern-c c-memcmp "vmm_aln_memcmp" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (n i64)) -> i64)
+
+  ;; Write all n bytes from buf to fd, retrying on EINTR.
+  (def- write-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> bool !ffi
+    (if (fx>= off n) t
+      (let ((w (as-fx (c-write fd (ffi-ptr-add buf off) (fx- n off)))))
+        (cond
+          ((fx> w 0) (write-all-loop fd buf (fx+ off w) n))
+          ((and (fx< w 0) (fx= (as-fx (ffi-read-i32 (c-errno-loc) 0)) 4)) (write-all-loop fd buf off n))
+          (t nil)))))
+
+  ;; Print line s + "\n" to stdout atomically under com1.lock so wire output never interleaves with COM1.
+  (def- c-print-line ((s str)) -> bool !ffi
+    (let* ((ptrs (ffi-alloc-buf 136))
+           (n (len s))
+           (buf (ffi-alloc-buf (fx+ n 1))))
+      (if (or (= ptrs 0) (= buf 0))
+        (progn
+          (if (not (= ptrs 0)) (ffi-free-buf ptrs 136) nil)
+          (if (not (= buf 0)) (ffi-free-buf buf (fx+ n 1)) nil)
+          nil)
+        (progn
+          (c-get-ptrs ptrs)
+          (let ((lock-p (ffi-read-u64 ptrs 48)))
+            (ffi-free-buf ptrs 136)
+            (if (fx> n 0) (ffi-write-bytes buf n s) nil)
+            (ffi-write-u8 buf n 10)
+            (c-mutex-lock lock-p)
+            (write-all-loop 1 buf 0 (fx+ n 1))
+            (c-mutex-unlock lock-p)
+            (ffi-free-buf buf (fx+ n 1))
+            t)))))
 
   ;; Summary returned to kvm_smp_net_main after all wire phases complete or abort.
   (struct WireRes (done i64) (total i64) (failures i64) (last-err str))
@@ -504,30 +540,63 @@
           (bench-tput w (fx* iters 8) 32)
           (w-stop w)))))
 
+  ;; Pin the wire-client main thread to opt.wire_cpu when >= 0 via sched_setaffinity.
+  (def- wire-pin ((opt-p int)) -> bool (!io !ffi)
+    (let ((cpu (as-fx (ffi-read-i32 opt-p 20))))
+      (if (fx< cpu 0) t
+        (let ((mask (ffi-alloc-buf 128)))
+          (if (= mask 0) nil
+            (progn
+              (ffi-memset mask 0 128)
+              (if (fx< cpu 1024)
+                (ffi-write-u64 mask (fx* (fxshr cpu 6) 8) (u64-shl (u64 1) (fxand cpu 63)))
+                nil)
+              (let ((rc (as-fx (c-setaffinity 0 128 mask))))
+                (ffi-free-buf mask 128)
+                (if (fx= rc 0) t
+                  (progn
+                    (print-err (cat "kvm_smp_net: cannot pin to CPU " (str cpu)))
+                    (c-exit 1)
+                    nil)))))))))
+
+  ;; Poll atomic COM1 ready_signals/quit via vmm_aln_vm_ctrl with 100 us sleep (bounded by VM watchdog
+  ;; setting quit) until phase ph is ready (1) or VM quit (0).
+  (def- wire-wait-ready ((st int) (ph i64)) -> i64 !ffi
+    (let ((r (as-fx (c-vm-ctrl st 128 4 ph))))
+      (cond
+        ((fx> r 0) 1)
+        ((fx< r 0) 0)
+        (t (progn (c-usleep 100) (wire-wait-ready st ph))))))
+
   ;; Run wire phases sequentially on the main thread, waiting for each guest "net: ready" signal.
-  (def- run-phases-loop ((w WireCtx) (ph i64) (total i64) (bench-iters i64) (names (list str))) -> i64 (!io !ffi)
+  (def- run-phases-loop ((w WireCtx) (st int) (ph i64) (total i64) (bench-iters i64)
+                         (names (list str))) -> i64 (!io !ffi)
     (cond
       ((fx>= ph total) ph)
-      ((fx= (c-wire-wait ph) 0) ph)
+      ((fx= (wire-wait-ready st ph) 0) ph)
       (t
        (progn
          (if (fx> bench-iters 0)
            (run-bench w bench-iters)
            (run-phase w (car names)))
-         (run-phases-loop w (fx+ ph 1) total bench-iters (if (pairp names) (cdr names) nil))))))
+         (run-phases-loop w st (fx+ ph 1) total bench-iters (if (pairp names) (cdr names) nil))))))
 
   ;; Execute the Pure-Alien wire client (0 phases if neither --net-test nor --bench-net).
   (def run-wire-client ((wire-fd i64) (net-test bool) (bench-iters i64)) -> WireRes (!io !ffi)
     (let ((total (cond ((fx> bench-iters 0) 1) (net-test 3) (t 0))))
       (if (fx= total 0)
         (make-WireRes 0 0 0 "")
-        (progn
-          (c-wire-pin)
-          (let* ((w (ctx-new wire-fd))
-                 (names (if net-test (list "basic" "revoked" "granted") nil))
-                 (done (run-phases-loop w 0 total bench-iters names))
-                 (fails (get-failures w))
-                 (es (ffi-read-cstr (WireCtx-err-buf w) 200))
-                 (last-err (if (stringp es) es "")))
-            (ctx-free w)
-            (make-WireRes done total fails last-err)))))))
+        (let ((ptrs (ffi-alloc-buf 136)))
+          (c-get-ptrs ptrs)
+          (let ((opt-p (ffi-read-u64 ptrs 8))
+                (st-p (ffi-read-u64 ptrs 16)))
+            (ffi-free-buf ptrs 136)
+            (wire-pin opt-p)
+            (let* ((w (ctx-new wire-fd))
+                   (names (if net-test (list "basic" "revoked" "granted") nil))
+                   (done (run-phases-loop w st-p 0 total bench-iters names))
+                   (fails (get-failures w))
+                   (es (ffi-read-cstr (WireCtx-err-buf w) 200))
+                   (last-err (if (stringp es) es "")))
+              (ctx-free w)
+              (make-WireRes done total fails last-err))))))))

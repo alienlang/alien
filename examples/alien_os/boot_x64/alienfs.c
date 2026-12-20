@@ -1,148 +1,111 @@
+/* Thin freestanding C ABI wrapper linking canonical kernel-leaves.o VirtIO-Blk I/O
+ * with unified Typed Alien-S AlienFS volume state leaves (boot-extra-leaves.o). */
 #include "alienfs.h"
+#include "user_abi.h"
 
-#include <errno.h>
-
-/* Reads batch 16 sectors (8 KiB) into the polled device's DMA window; append commits remain single-sector writes. */
-extern const uint8_t *os_block_read8k(uint32_t sector);
-extern void os_block_ack_isr(void);
-extern int os_block_sector(uint32_t sector, int write, void *buf);
-
-/* Freestanding Typed Alien-S AlienFS v1 replay, codec, and entry-table leaves (boot-extra-leaves.o). */
-extern int64_t afs_aln_kat_ok(uint8_t *st, uint64_t slen);
-extern int64_t afs_aln_reset(uint8_t *entries, uint64_t elen, uint8_t *st, uint64_t slen);
-extern int64_t afs_aln_replay_chunk(uint8_t *entries, uint64_t elen, uint8_t *st, uint64_t slen,
-                                    const uint8_t *batch, uint64_t blen);
-extern int64_t afs_aln_prep_op(const uint8_t *entries, uint64_t elen, uint8_t *st, uint64_t slen,
-                               const uint8_t *key, uint64_t klen);
-extern int64_t afs_aln_encode_crc(uint8_t *st, uint64_t slen, const uint8_t *key, uint64_t klen,
-                                  const uint8_t *val, uint64_t vlen);
-extern int64_t afs_aln_commit_rec(uint8_t *entries, uint64_t elen, uint8_t *st, uint64_t slen);
-extern int64_t afs_aln_get_copy(const uint8_t *entries, uint64_t elen,
-                                const uint8_t *key, uint64_t klen, uint8_t *out, uint64_t cap);
-extern int64_t afs_aln_list_checked(const uint8_t *entries, uint64_t elen, const uint8_t *st, uint64_t slen,
-                                    uint8_t *out, uint64_t cap);
-
-enum {
-    SUPER_SECTOR = 128, LOG_START = 129, LOG_END = 256,
-    SECTOR_SIZE = 512, SECTORS_PER_READ = 16,
-    REC_PUT = 1, REC_DEL = 2,
-    FS_READY = 2, FS_WRITE_FAILED = 3
-};
-
-_Static_assert(LOG_END - LOG_START == ALIENFS_RECORDS, "cursor limit matches log capacity");
-_Static_assert(SUPER_SECTOR % SECTORS_PER_READ == 0 && LOG_END % SECTORS_PER_READ == 0,
-               "replay windows must fit entirely within the AlienFS volume");
+extern void *memcpy(void *, const void *, size_t);
+extern void *os_blk_mmio(uint8_t **dma_out);
+extern void os_blk_disable(void);
+extern int64_t boot_blk_read8k(void *, size_t, void *, size_t, uintptr_t, uint64_t);
+extern int64_t boot_blk_request(void *, size_t, void *, size_t, uintptr_t, uint64_t);
+extern int64_t boot_blk_ack_isr(void *, size_t);
+extern int64_t afs_vol_op(uint8_t *vol, uint64_t vlen, const uint8_t *batch, uint64_t blen, int64_t op);
 
 struct entry {
     uint8_t key[ALIENFS_KEY_MAX], value[ALIENFS_VALUE_MAX];
     uint16_t vlen;
-    uint8_t klen; /* Zero denotes a free slot. */
-    uint8_t khash;
+    uint8_t klen, khash;
 };
 
 struct afs_state {
     uint64_t high_slot, tail, flags, next_sector, op_meta, op_kind;
-    uint8_t crc_tab[1024], scratch[SECTOR_SIZE], rbuf[SECTOR_SIZE];
+    uint8_t crc_tab[1024], scratch[512], rbuf[512];
+};
+
+struct afs_vol {
+    struct afs_state st;
+    struct kv_request req;
+    struct entry entries[ALIENFS_RECORDS];
 };
 
 _Static_assert(sizeof(struct entry) == 292 && offsetof(struct entry, value) == 32 &&
                offsetof(struct entry, vlen) == 288 && offsetof(struct entry, klen) == 290 &&
-               offsetof(struct entry, khash) == 291, "struct entry ABI must match afs_aln_* leaves");
-_Static_assert(sizeof(struct afs_state) == 2096 && offsetof(struct afs_state, high_slot) == 0 &&
-               offsetof(struct afs_state, tail) == 8 && offsetof(struct afs_state, flags) == 16 &&
-               offsetof(struct afs_state, next_sector) == 24 && offsetof(struct afs_state, op_meta) == 32 &&
-               offsetof(struct afs_state, op_kind) == 40 && offsetof(struct afs_state, crc_tab) == 48 &&
-               offsetof(struct afs_state, scratch) == 1072 && offsetof(struct afs_state, rbuf) == 1584,
-               "struct afs_state ABI must match afs_aln_* leaves");
+               offsetof(struct entry, khash) == 291 && sizeof(struct afs_state) == 2096 &&
+               offsetof(struct afs_state, high_slot) == 0 && offsetof(struct afs_state, tail) == 8 &&
+               offsetof(struct afs_state, flags) == 16 && offsetof(struct afs_state, next_sector) == 24 &&
+               offsetof(struct afs_state, op_meta) == 32 && offsetof(struct afs_state, op_kind) == 40 &&
+               offsetof(struct afs_state, crc_tab) == 48 && offsetof(struct afs_state, scratch) == 1072 &&
+               offsetof(struct afs_state, rbuf) == 1584 && sizeof(struct afs_vol) == 39504 &&
+               offsetof(struct afs_vol, req) == 2096 && offsetof(struct afs_vol, entries) == 2416,
+               "afs_vol ABI layout must match afs_vol_* Typed Alien-S leaves");
 
-static struct entry entries[LOG_END - LOG_START] __attribute__((section(".bss.cold")));
-static struct afs_state st;
-static uint8_t dummy[1];
+static struct afs_vol vol __attribute__((section(".bss.cold")));
+static const uint8_t empty_batch[1];
 
-static void set_fs_state(unsigned s) { st.flags = (st.flags & ~UINT64_C(0xFF00)) | ((uint64_t)s << 8); }
-
-/* IEEE 802.3 / ISO-HDLC known-answer test over ASCII "123456789". */
-int alienfs_crc_selftest(void) {
-    return afs_aln_kat_ok((uint8_t *)&st, sizeof st) == 1;
+static int64_t vol_op(const uint8_t *batch, size_t blen, int64_t op) {
+    return afs_vol_op((uint8_t *)&vol, sizeof vol, batch, blen, op);
 }
 
+static int blk_write512(uint64_t sector, const uint8_t *src) {
+    uint8_t *dma;
+    void *mmio = os_blk_mmio(&dma);
+    if (!mmio) return -5;
+    memcpy(dma + 512, src, 512);
+    int64_t rc = boot_blk_request(mmio, 512, dma, 8704, (uintptr_t)dma, (sector << 2) | 1u);
+    if (rc == -2 || rc == -3) os_blk_disable();
+    return rc == 0 ? 0 : -5;
+}
+
+int alienfs_crc_selftest(void) { return vol_op(empty_batch, 1, 2) == 1; }
+
 int alienfs_mount(uint64_t sectors) {
-    afs_aln_reset((uint8_t *)entries, sizeof entries, (uint8_t *)&st, sizeof st);
-    if (sectors < LOG_END) return -ENODEV;
-    for (uint32_t base = SUPER_SECTOR; base < LOG_END; base += SECTORS_PER_READ) {
-        const uint8_t *batch = os_block_read8k(base);
-        st.op_meta = base;
-        if (!batch || afs_aln_replay_chunk((uint8_t *)entries, sizeof entries, (uint8_t *)&st, sizeof st,
-                                           batch, SECTORS_PER_READ * SECTOR_SIZE) != 0) {
-            os_block_ack_isr();
-            afs_aln_reset((uint8_t *)entries, sizeof entries, (uint8_t *)&st, sizeof st);
-            return -EIO;
+    (void)vol_op(empty_batch, 1, 0);
+    uint8_t *dma;
+    void *mmio = os_blk_mmio(&dma);
+    if (sectors < 256u || !mmio) return -19;
+    for (uint64_t base = 128; base < 256; base += 16) {
+        int64_t rc = boot_blk_read8k(mmio, 512, dma, 8704, (uintptr_t)dma, base);
+        if (rc != 0) {
+            (void)boot_blk_ack_isr(mmio, 512);
+            if (rc == -2 || rc == -3) os_blk_disable();
+            (void)vol_op(empty_batch, 1, 0);
+            return -5;
+        }
+        vol.st.op_meta = base;
+        if (vol_op(dma + 512, 8192, 1) != 0) {
+            (void)boot_blk_ack_isr(mmio, 512);
+            (void)vol_op(empty_batch, 1, 0);
+            return -5;
         }
     }
-    os_block_ack_isr();
+    (void)boot_blk_ack_isr(mmio, 512);
     return 0;
 }
 
-/* A failed write may have persisted anyway. Remount to reconcile before reusing its slot. */
-static int write_sector_checked(uint32_t sector, uint8_t *buf) {
-    if (!os_block_sector(sector, 1, buf)) return 0;
-    set_fs_state(FS_WRITE_FAILED);
-    return -EIO;
-}
-
-static int mutate_op(uint8_t op, const char *key, size_t klen, const char *val, size_t vlen) {
-    if (!key || (!val && vlen) || vlen > ALIENFS_VALUE_MAX) return -EINVAL;
-    st.op_kind = op;
-    int64_t sb = afs_aln_prep_op((const uint8_t *)entries, sizeof entries, (uint8_t *)&st, sizeof st,
-                                 (const uint8_t *)key, klen);
-    if (sb < 0) return (int)sb;
-    if (sb == 1) {
-        if (write_sector_checked(SUPER_SECTOR, st.scratch)) return -EIO;
-        set_fs_state(FS_READY);
+int alienfs_exec_req(unsigned op, struct kv_request *r) {
+    vol.req = *r;
+    if (op == SYS_FS_GET || op == SYS_FS_LIST) {
+        int rc = (int)vol_op(empty_batch, 1, (int64_t)op);
+        *r = vol.req;
+        return rc;
     }
-    if (afs_aln_encode_crc((uint8_t *)&st, sizeof st, (const uint8_t *)key, klen,
-                           val ? (const uint8_t *)val : dummy, vlen) != 0) return -EIO;
-    int err = write_sector_checked((uint32_t)st.next_sector, st.rbuf);
-    if (err) return err;
-    return (int)afs_aln_commit_rec((uint8_t *)entries, sizeof entries, (uint8_t *)&st, sizeof st);
+    if (op != SYS_FS_PUT && op != SYS_FS_DEL) return -22;
+    int64_t prep = vol_op(empty_batch, 1, (int64_t)op);
+    if (prep < 0) return (int)prep;
+    if (prep == 1) {
+        if (blk_write512(128, vol.st.scratch) != 0) {
+            (void)vol_op(empty_batch, 1, 13);
+            return -5;
+        }
+        (void)vol_op(empty_batch, 1, 14);
+    }
+    if (blk_write512(vol.st.next_sector, vol.st.rbuf) != 0) {
+        (void)vol_op(empty_batch, 1, 13);
+        return -5;
+    }
+    return (int)vol_op(empty_batch, 1, 15);
 }
 
-int alienfs_put(const char *key, size_t klen, const char *value, size_t vlen) {
-    return mutate_op(REC_PUT, key, klen, value, vlen);
+uint64_t alienfs_status_word(void) {
+    return (uint64_t)(((vol.st.flags >> 8) & 0xFFu) == 3u) | (((vol.st.flags >> 16) & 0xFFu) << 8);
 }
-
-int alienfs_del(const char *key, size_t klen) {
-    return mutate_op(REC_DEL, key, klen, NULL, 0);
-}
-
-int alienfs_get(const char *key, size_t klen, char *out, size_t cap) {
-    if (!key || (!out && cap)) return -EINVAL;
-    size_t ccap = (cap > (size_t)INT64_MAX) ? (size_t)INT64_MAX : cap;
-    size_t hi = (st.high_slot <= ALIENFS_RECORDS) ? (size_t)st.high_slot : ALIENFS_RECORDS;
-    int64_t r = afs_aln_get_copy((const uint8_t *)entries, hi * sizeof(struct entry),
-                                 (const uint8_t *)key, klen, out ? (uint8_t *)out : dummy, ccap);
-    if (r == -EINVAL) return -EINVAL;
-    if (((st.flags >> 8) & 0xFFu) == 0u) return -ENODEV;
-    return (int)r;
-}
-
-static int list_common(uint64_t cursor, char *out, size_t cap, uint64_t *next, int64_t paged) {
-    if ((!out && cap) || (paged && !next)) return -EINVAL;
-    size_t ccap = (cap > (size_t)INT64_MAX) ? (size_t)INT64_MAX : cap;
-    st.op_meta = cursor;
-    st.op_kind = (uint64_t)paged;
-    int64_t r = afs_aln_list_checked((const uint8_t *)entries, sizeof entries, (const uint8_t *)&st, sizeof st,
-                                     out ? (uint8_t *)out : dummy, ccap);
-    if (paged) *next = (r < 0) ? 0 : (uint64_t)(r >> 32);
-    return (r < 0) ? (int)r : (int)(r & 0xFFFFFFFFll);
-}
-
-int alienfs_list(char *out, size_t cap) {
-    return list_common(0, out, cap, NULL, 0);
-}
-int alienfs_list_from(uint64_t cursor, char *out, size_t cap, uint64_t *next) {
-    return list_common(cursor, out, cap, next, 1);
-}
-
-int alienfs_recovered(void) { return (int)((st.flags >> 16) & 0xFFu); }
-int alienfs_write_failed(void) { return ((st.flags >> 8) & 0xFFu) == FS_WRITE_FAILED; }

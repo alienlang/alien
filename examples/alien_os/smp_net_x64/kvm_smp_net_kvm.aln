@@ -19,7 +19,7 @@
   (extern-c c-patch-cpuid "vmm_aln_patch_cpuid"
     ((ents c-ptr) (en i64) (nent i64) (id i64) (mf i64)) -> i64)
   (extern-c c-bsp-regs "vmm_aln_bsp_regs" ((sr c-ptr) (sn i64) (r c-ptr) (rn i64) (entry i64)) -> i64)
-  (extern-c c-attach-vm "ksn_attach_vm" ((info c-ptr) (elf-img c-ptr)) -> i32)
+  (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
 
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
@@ -230,6 +230,51 @@
                (progn (print-err (cat "kvm_smp_net: KVM_CREATE_IRQCHIP: " (err-str (get-errno)))) 1))
               (t 0)))))))
 
+  ;; Copy validated ELF PT_LOAD file spans into guest RAM directly via ffi-memcpy.
+  (def- copy-spans-loop ((ram int) (elf-img int) (spans int) (j i64) (n i64)) -> bool !ffi
+    (if (fx>= j n) t
+      (let* ((base (ffi-ptr-add spans (fx* j 56)))
+             (lo (as-fx (ffi-read-u64 base 0)))
+             (fhi (as-fx (ffi-read-u64 base 16)))
+             (off (as-fx (ffi-read-u64 base 40))))
+        (if (fx> fhi lo)
+          (ffi-memcpy (ffi-ptr-add ram lo) (ffi-ptr-add elf-img off) (fx- fhi lo))
+          nil)
+        (copy-spans-loop ram elf-img spans (fx+ j 1) n))))
+
+  ;; Populate Vm/Opts structs and copy ELF PT_LOAD file spans directly through ksn_get_ptrs.
+  (def- attach-vm-pure ((c cli/SmpCfg) (ncpu i64) (msz i64) (ram int) (info int) (elf-img int)) -> bool !ffi
+    (let ((ptrs (ffi-alloc-buf 136)))
+      (if (= ptrs 0) nil
+        (progn
+          (c-get-ptrs ptrs)
+          (let ((vm-p (ffi-read-u64 ptrs 0))
+                (opt-p (ffi-read-u64 ptrs 8))
+                (spans (ffi-read-u64 ptrs 32))
+                (nspans (as-fx (ffi-read-u64 ptrs 40))))
+            (ffi-free-buf ptrs 136)
+            (ffi-write-i32 vm-p 0 ncpu)
+            (ffi-write-i32 vm-p 4 (ffi-read-i32 info 144))
+            (ffi-write-i32 vm-p 8 (as-fx (ffi-read-u64 info 40)))
+            (ffi-write-i32 vm-p 12 (as-fx (ffi-read-u64 info 48)))
+            (ffi-write-i32 vm-p 16 (as-fx (ffi-read-u64 info 56)))
+            (ffi-write-i32 vm-p 20 (as-fx (ffi-read-u64 info 64)))
+            (ffi-write-u64 vm-p 24 (ffi-read-u64 info 72))
+            (ffi-write-u64 vm-p 32 (ffi-read-u64 info 80))
+            (ffi-write-u64 vm-p 40 (ffi-read-u64 info 88))
+            (ffi-write-u64 vm-p 48 (ffi-read-u64 info 96))
+            (ffi-write-u64 vm-p 56 msz)
+            (ffi-write-u64 vm-p 64 ram)
+            (ffi-write-i32 opt-p 0 (cli/SmpCfg-pin0 c))
+            (ffi-write-i32 opt-p 4 (cli/SmpCfg-pin1 c))
+            (ffi-write-i32 opt-p 8 (cli/SmpCfg-pin2 c))
+            (ffi-write-i32 opt-p 12 (cli/SmpCfg-pin3 c))
+            (ffi-write-i32 opt-p 16 (cli/SmpCfg-dev-cpu c))
+            (ffi-write-i32 opt-p 20 (cli/SmpCfg-wire-cpu c))
+            (ffi-write-i32 opt-p 24 (if (cli/SmpCfg-poll-mode c) 1 0))
+            (ffi-write-i32 opt-p 28 (cli/SmpCfg-timeout c))
+            (copy-spans-loop ram elf-img spans 0 nspans))))))
+
   ;; Create vCPUs, query TSC, set BSP PVH regs, attach C Vm struct, and copy ELF spans; returns #(rc ram khz).
   (def- setup-vm-vcpus ((c cli/SmpCfg) (kvm i64) (vmfd i64) (ram int) (msz i64)
                         (elf-img int) (entry i64)) -> (vec int) (!io !ffi)
@@ -253,26 +298,12 @@
                       (ffi-free-buf info 184)
                       (print-err (cat "kvm_smp_net: BSP registers: " (err-str berr)))
                       (vec 1 0 0))
-                    (progn
-                      (ffi-write-u64 info 0 kvm)
-                      (ffi-write-u64 info 8 vmfd)
-                      (ffi-write-u64 info 16 ncpu)
-                      (ffi-write-u64 info 24 msz)
-                      (ffi-write-u64 info 32 ram)
-                      (ffi-write-u64 info 104 khz)
-                      (ffi-write-i32 info 112 (cli/SmpCfg-pin0 c))
-                      (ffi-write-i32 info 116 (cli/SmpCfg-pin1 c))
-                      (ffi-write-i32 info 120 (cli/SmpCfg-pin2 c))
-                      (ffi-write-i32 info 124 (cli/SmpCfg-pin3 c))
-                      (ffi-write-i32 info 128 (cli/SmpCfg-dev-cpu c))
-                      (ffi-write-i32 info 132 (cli/SmpCfg-wire-cpu c))
-                      (ffi-write-i32 info 136 (if (cli/SmpCfg-poll-mode c) 1 0))
-                      (ffi-write-i32 info 140 (cli/SmpCfg-timeout c))
-                      (let ((arc (as-fx (c-attach-vm info elf-img))))
-                        (ffi-free-buf info 184)
-                        (if (not (fx= arc 0))
-                          (progn (print-err "kvm_smp_net: ksn_attach_vm: invalid vCPU count") (vec 1 0 0))
-                          (vec 0 ram khz)))))))))))))
+                    (let ((ok (and (fx> ncpu 0) (fx<= ncpu 4)
+                                   (attach-vm-pure c ncpu msz ram info elf-img))))
+                      (ffi-free-buf info 184)
+                      (if (not ok)
+                        (progn (print-err "kvm_smp_net: attach_vm failed") (vec 1 0 0))
+                        (vec 0 ram khz))))))))))))
 
   ;; Build VM, guest RAM, IRQCHIP, vCPUs, CPUID, BSP regs, attach to C Vm struct, and copy ELF spans.
   ;; Returns #(rc ram tsc_khz).
