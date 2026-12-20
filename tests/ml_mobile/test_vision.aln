@@ -759,7 +759,7 @@
                             " malformed towers refused naming the tensor or rule, BF16 sources pack, and both towers lower exactly the Section 9.4 ops (SigLIP probe head, CLIP class token)")))
                 0)))))
 
-;; ---- Differential vectors (ref_vision.aln -> vision_harness.c) ----
+;; ---- Differential vectors (ref_vision.aln -> rt_vision_e2e.aln) ----
 
 ;; RESIZE cases for the differential vectors.
 (def- resize-vectors ((cs (list (list i64))) (acc (list str))) -> (list str)
@@ -1071,69 +1071,29 @@
           (cons 0 obj)
           (progn (print-err (cat "[FAIL] rt_vision_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
-;; Build pure-C hosted vision_diff binary alone (independent of host Alien target): (ok . path).
-(def- build-diff-only ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((dbin (cat dir (cat "/vision_diff_" tag)))
-         (aux (aux-objs cc opt extra dir (cat "d_" tag)))
-         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (c (if (null aux) (vec 1 "" "auxiliary objects")
-              (sh/exec-cmd (cons cc (append base (append defs (cons (input-of "harness")
-                                            (append (hosted-c-srcs) (append aux (list "-pthread" "-o" dbin))))))) ""))))
-    (if (fx= (at c 0) 0) (cons t dbin) (progn (print-err (cat "[FAIL] vision diff build " (cat tag (cat ": " (at c 2))))) (cons nil "")))))
-
-;; Compile hosted runtime C sources once into .o files with flags + defs; returns objects or nil.
-(def- compile-c-objs ((cc str) (flags (list str)) (defs (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
-  -> (? (list str)) (!io !fs-ro !exec)
-  (if (null srcs)
-    (reverse acc)
-    (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
-           (c (sh/exec-cmd (cons cc (append flags (append defs (list "-c" (car srcs) "-o" o)))) "")))
-      (if (fx= (at c 0) 0)
-        (compile-c-objs cc flags defs (cdr srcs) dir tag (cons o acc))
-        (progn (print-err (cat "[FAIL] vision compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
-
-;; Build hosted vision diff-ops binary and pure-Alien rt_vision_e2e binary sharing compiled runtime objects:
-;; returns (ok . (diff-bin . e2e-bin)).
-(def- build-hosted-pair ((cc str) (opt str) (extra (list str)) (with-wrap bool) (rt-obj str) (dir str) (tag str))
-  -> (pair bool (pair str str)) (!io !fs-ro !exec)
-  (let* ((dbin (cat dir (cat "/vision_diff_" tag)))
-         (ebin (cat dir (cat "/vision_e2e_" tag)))
+;; Build pure-Alien rt_vision_e2e binary (diff-ops + vision-e2e + vision-fault): (ok . path).
+(def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (rt-obj str) (dir str) (tag str))
+  -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((ebin (cat dir (cat "/vision_e2e_" tag)))
          (wb-o (cat dir (cat "/vision_wb_" (cat tag ".o"))))
          (aux (aux-objs cc opt extra dir tag))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (objs (if (null aux) nil (compile-c-objs cc base defs (hosted-c-srcs) dir (cat "h_" tag) nil)))
-         (c-d (if (null objs) (vec 1 "" "runtime objects")
-                (sh/exec-cmd (cons cc (append base (append defs (cons (input-of "harness")
-                                              (append objs (append aux (list "-pthread" "-o" dbin))))))) "")))
          (wb-defs (append defs (cons "-DAMPK_VISION_WB_BRIDGE" (if with-wrap (list "-DAMPK_HAVE_INTERPOSE") nil))))
-         (c-w (if (fx= (at c-d 0) 0)
-                (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" (input-of "harness") "-o" wb-o)))) "")
-                c-d))
+         (c-w (if (null aux) (vec 1 "" "auxiliary objects")
+                (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" (input-of "harness") "-o" wb-o)))) "")))
          (wsrc (if with-wrap (list (input-of "interpose")) nil))
          (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
          (c-e (if (fx= (at c-w 0) 0)
-                (sh/exec-cmd (cons cc (append base (cons rt-obj (cons wb-o (append wsrc (append objs (append aux (append lflags (list "-o" ebin))))))))) "")
+                (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append wsrc (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin)))))))))) "")
                 c-w)))
     (if (fx= (at c-e 0) 0)
-      (cons t (cons dbin ebin))
-      (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c-e 2))))) (cons nil (cons "" ""))))))
+      (cons t ebin)
+      (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
 
-;; Build pure-Alien rt_vision_e2e binary alone (for opt-level parity where diff-ops is not re-run): (ok . path).
+;; Build pure-Alien rt_vision_e2e binary alone (for opt-level parity): (ok . path).
 (def- build-hosted-e2e ((cc str) (opt str) (rt-obj str) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((ebin (cat dir (cat "/vision_e2e_" tag)))
-         (wb-o (cat dir (cat "/vision_wb_" (cat tag ".o"))))
-         (aux (aux-objs cc opt nil dir tag))
-         (base (append (tc/base-flags) (cons opt (tc/host-isa nil))))
-         (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (c-w (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append base (append defs (list "-DAMPK_VISION_WB_BRIDGE" "-c" (input-of "harness") "-o" wb-o)))) "")))
-         (lflags (append (tc/host-link-libs) (list "-lm")))
-         (c-e (if (fx= (at c-w 0) 0)
-                (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin))))))))) "")
-                c-w)))
-    (if (fx= (at c-e 0) 0) (cons t ebin) (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
+  (build-hosted cc opt nil nil rt-obj dir tag))
 
 ;; Hosted runtime sources of the standalone vision profile: text, full attention and vision (no speech or Whisper).
 (def- vision-c-srcs ((xs (list str))) -> (list str)
@@ -1258,18 +1218,48 @@
           ((and (fx> (len want) 0) (equal (field (cdr r) key) want)) 0)
           (t (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat (field (cdr r) key) (cat " != " want))))))) 1)))))
 
-;; Diff-ops under every hosted build plus premature-EOF truncation regression: failures.
+;; Run one vision diff-ops negative case written to dir/<name>, requiring rc == 1 and stderr containing needle.
+(def- check-vis-diff-neg ((ebin str) (dir str) (name str) (body str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((p (cat dir (cat "/" name)))
+         (_ (write-file p body))
+         (r (sh/exec-cmd (list ebin "diff-ops" p) "")))
+    (if (and (fx= (at r 0) 1) (s/contains (at r 2) needle))
+      0
+      (progn
+        (print-err (bytes-concat (list "[FAIL] vision diff-ops negative " name " rc=" (str (at r 0)) " err=" (at r 2))))
+        1))))
+
+;; Run vision diff-ops parser and hostile op-bounds regressions against ebin (UBSan build when present).
+(def- run-vis-diff-negatives ((ebin str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((f0 (fx+ (check-vis-diff-neg ebin dir "vd_trunc.txt" "COUNT 41\n" "truncated")
+                  (fx+ (check-vis-diff-neg ebin dir "vd_trail.txt" "COUNT 1\nL2_NORM 1 0 0 3f800000 3f800000 EXTRA\n" "trailing tokens")
+                       (fx+ (check-vis-diff-neg ebin dir "vd_badhex.txt" "COUNT 1\nL2_NORM 1 0 0 zzzzzzzz 3f800000\n" "failed at case 0")
+                            (check-vis-diff-neg ebin dir "vd_empty.txt" "" "cannot open")))))
+         (f1 (fx+ (check-vis-diff-neg ebin dir "vd_nul.txt" (cat "COUNT 1\nL2" (cat (bytes-byte 0) "_NORM 1 0 0 3f800000 3f800000\n")) "invalid op token")
+                  (fx+ (check-vis-diff-neg ebin dir "vd_long.txt" "COUNT 1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" "invalid op token")
+                       (check-vis-diff-neg ebin dir "vd_u32ovf.txt" "COUNT 1\nL2_NORM 4294967296 0 0\n" "failed at case 0"))))
+         (rmis (sh/exec-cmd (list ebin "diff-ops" (cat dir "/no_such_vision_diff.txt")) ""))
+         (rdir (sh/exec-cmd (list ebin "diff-ops" dir) ""))
+         (f2 (if (and (fx= (at rmis 0) 1) (s/contains (at rmis 2) "cannot open")
+                      (fx= (at rdir 0) 1) (s/contains (at rdir 2) "cannot open"))
+               0
+               (progn (print-err "[FAIL] vision diff-ops missing/dir check") 1)))
+         (f3 (fx+ (check-vis-diff-neg ebin dir "vd_rsz_oob.txt"
+                                      "COUNT 1\nRESIZE 7 2 100 1 3\n01 02 03 00 00 00 00 00 00 00 00 00\n"
+                                      "RESIZE bounds rejected")
+                  (fx+ (check-vis-diff-neg ebin dir "vd_pe_div0.txt" "COUNT 1\nPATCH_EMBED 8 0 1 4 0 0\n" "PATCH_EMBED bounds rejected")
+                       (check-vis-diff-neg ebin dir "vd_pe_r4.txt" "COUNT 1\nPATCH_EMBED 105 105 1 1 0 0\n" "PATCH_EMBED bounds rejected"))))
+         (f4 (fx+ (check-vis-diff-neg ebin dir "vd_pool_m.txt" "COUNT 1\nPOOL 99 1 1 4 0 0\n" "POOL bounds rejected")
+                  (fx+ (check-vis-diff-neg ebin dir "vd_pool_hd.txt" "COUNT 1\nPOOL 0 1 1 512 0 0\n" "POOL bounds rejected")
+                       (check-vis-diff-neg ebin dir "vd_gelu_big.txt" "COUNT 1\nGELU 0 65536 65536 0\n" "GELU bounds rejected")))))
+    (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4)))))
+
+;; Diff-ops under every hosted build plus parser and hostile op-bounds regressions: failures.
 (def- run-diff ((dir str) (bins (list str))) -> i64 (!io !fs !exec)
-  (let* ((trunc (cat dir "/vision_diff_trunc.txt"))
-         (_ (write-file trunc "COUNT 41\n"))
-         (rt (sh/exec-cmd (list (car bins) "diff-ops" trunc) ""))
-         (tok (if (and (fx= (at rt 0) 1) (s/contains (at rt 2) "truncated"))
-                t
-                (progn (print-err (cat "[FAIL] vision diff-ops truncated COUNT 41 expected rc=1 + diagnostic, got rc="
-                                       (cat (str (at rt 0)) (cat ": " (at rt 2)))))
-                       nil)))
+  (let* ((neg-bin (if (pairp (cdr bins)) (car (cdr bins)) (car bins)))
+         (fneg (run-vis-diff-negatives neg-bin dir))
          (rs (diff-loop (cat dir "/vision_diff.txt") bins nil)))
-    (if (and tok (all-ok rs))
+    (if (and (fx= fneg 0) (all-ok rs))
       (progn (print (cdr (car rs))) 0)
       1)))
 
@@ -1877,16 +1867,10 @@
             (check-packer (pkg-of pk "src_sig") (pkg-of pk "src_clip") (pkg-of pk "sig_f16") (pkg-of pk "sig_q8l0")
                           (pkg-of pk "clip_f16") (pkg-of pk "clip_q8l0")))))
 
-;; Fallback when host Alien native object link is unsupported: keep pure-C diff-ops, AArch64, and static Wasm audits
-;; running, and emit explicit [SKIP] markers for each hosted-Alien-dependent family.
-(def- run-native-no-alien-obj ((cl str) (gcc-opt (? str)) (dir str) (pk (list (pair str str))) (r-ao i64)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((d-cl (build-diff-only cl "-O2" nil dir "clang"))
-         (d-ub (build-diff-only cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") dir "ubsan"))
-         (d-gc (if (null gcc-opt) (cons nil "") (build-diff-only gcc-opt "-O2" nil dir "gcc")))
-         (fd (if (or (not (car d-cl)) (not (car d-ub)) (and (not (null gcc-opt)) (not (car d-gc))))
-               1
-               (run-diff dir (append (list (cdr d-cl) (cdr d-ub)) (if (null gcc-opt) nil (list (cdr d-gc)))))))
-         (rsf (ref-sigs (pkg-of pk "sig_f16")))
+;; Fallback when host Alien native object link is unsupported: keep AArch64 and static Wasm audits running,
+;; and emit explicit [SKIP] markers for each hosted-Alien-dependent family.
+(def- run-native-no-alien-obj ((dir str) (pk (list (pair str str))) (r-ao i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rsf (ref-sigs (pkg-of pk "sig_f16")))
          (rcq (ref-sigs (pkg-of pk "clip_q8l0")))
          (fa64 (if (or (null rsf) (null rcq)) 1 (run-a64 dir (car rsf) (car rcq))))
          (wcl (tc/find-wasm-clang dir))
@@ -1896,9 +1880,21 @@
                    (t (let ((bw (build-wasm wcl wld dir)))
                         (fx+ (cdr bw) (fx+ (if (null (car bw)) 0 (check-wasm-grow (car bw)))
                                            (tc/skip "vision wasm32 E2E: unsupported host target for Alien native object link")))))))
-         (sk (fx+ (tc/skip "vision standalone profile: unsupported host target for Alien native object link")
-                  (tc/skip "vision alien ffi e2e: unsupported host target for Alien native object link"))))
-    (fx+ r-ao (fx+ fd (fx+ fa64 (fx+ fw sk))))))
+         (sk (fx+ (tc/skip "vision diff-ops: unsupported host target for Alien native object link")
+                  (fx+ (tc/skip "vision standalone profile: unsupported host target for Alien native object link")
+                       (tc/skip "vision alien ffi e2e: unsupported host target for Alien native object link")))))
+    (fx+ r-ao (fx+ fa64 (fx+ fw sk)))))
+
+;; Emit explicit [SKIP] lines for every native/cross-target vision family when no host C compiler is installed.
+(def- skip-all-native-vision () -> i64 !io
+  (fx+ (tc/skip "vision diff-ops: no C compiler")
+       (fx+ (tc/skip "vision E2E parity: no C compiler")
+            (fx+ (tc/skip "vision standalone profile: no C compiler")
+                 (fx+ (tc/skip "vision AArch64 E2E parity: no C compiler")
+                      (fx+ (tc/skip "vision weak/strong pruning: no C compiler")
+                           (fx+ (tc/skip "vision wasm single memory.grow audit: no C compiler")
+                                (fx+ (tc/skip "vision wasm32 E2E: no C compiler")
+                                     (tc/skip "vision alien ffi e2e: no C compiler")))))))))
 
 ;; Hosted builds, differential ops, the E2E matrix and the cross-target checks: total (failures + skip marks).
 (def- run-native ((dir str) (pk (list (pair str str))) (full bool)) -> i64 (!io !fs !fs-ro !exec)
@@ -1910,22 +1906,21 @@
          (rc-h (check-vis-header-constants)))
     (cond
       ((not (fx= rc-h 0)) 1)
-      ((equal cl "") (tc/skip "vision native checks: no C compiler"))
+      ((equal cl "") (skip-all-native-vision))
       (t (let* ((ao (build-rt-vision-obj dir))
                 (r-ao (car ao)) (rt-obj (cdr ao)))
            (cond
              ((fx> (tc/fails-of r-ao) 0) 1)
-             ((fx= (len rt-obj) 0) (run-native-no-alien-obj cl gcc-opt dir pk r-ao))
-             (t (let* ((b-cl (build-hosted-pair cl "-O2" nil is-linux rt-obj dir "clang"))
-                       (b-ub (build-hosted-pair cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil rt-obj dir "ubsan"))
-                       (b-gc (if (null gcc-opt) (cons nil (cons "" "")) (build-hosted-pair gcc-opt "-O2" nil nil rt-obj dir "gcc"))))
+             ((fx= (len rt-obj) 0) (run-native-no-alien-obj dir pk r-ao))
+             (t (let* ((b-cl (build-hosted cl "-O2" nil is-linux rt-obj dir "clang"))
+                       (b-ub (build-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil rt-obj dir "ubsan"))
+                       (b-gc (if (null gcc-opt) (cons nil "") (build-hosted gcc-opt "-O2" nil nil rt-obj dir "gcc"))))
                   (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
                     1
-                    (let* ((d-cl (car (cdr b-cl))) (e-cl (cdr (cdr b-cl)))
-                           (d-ub (car (cdr b-ub))) (e-ub (cdr (cdr b-ub)))
-                           (d-gc (if (null gcc-opt) nil (car (cdr b-gc))))
-                           (e-gc (if (null gcc-opt) nil (cdr (cdr b-gc))))
-                           (fd (run-diff dir (append (list d-cl d-ub) (if (null d-gc) nil (list d-gc)))))
+                    (let* ((e-cl (cdr b-cl))
+                           (e-ub (cdr b-ub))
+                           (e-gc (if (null gcc-opt) nil (cdr b-gc)))
+                           (fd (run-diff dir (append (list e-cl e-ub) (if (null e-gc) nil (list e-gc)))))
                            (sk-g (if (null gcc-opt) (tc/skip "vision GCC-O2 parity: gcc not found") 0))
                            (sk-a (if is-linux 0 (tc/skip "vision zero-alloc hot interval: GNU ld --wrap unavailable on this OS")))
                            (me (run-e2e-matrix dir pk e-cl e-ub e-gc rt-obj is-linux full cl))
