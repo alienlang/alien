@@ -578,9 +578,39 @@
 (def- leaf-security-name () -> str
   "leaf security parity: S1 epochs/caps, short slices, corrupt rings, traps, fuzz (Alien-S + hardened C)")
 
+;; Replace the token between start and the next delim in raw with val.
+(def- patch-token ((raw str) (start i64) (delim str) (val str)) -> str
+  (let ((end (if (fx>= start 0) (string-find raw delim start) -1)))
+    (if (fx< end 0) raw (cat (sub raw 0 start) val (sub raw end (len raw))))))
+
+;; Run leaf_security_test once and require exact rc, required stderr substring, no LispError, and optional forbidden substring.
+(def- chk-lsec ((tag str) (cmd (list str)) (rc i64) (want str) (forbid str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 15 nil cmd nil)) (err (at r 2)))
+    (if (and (fx= (at r 0) rc) (not (s/contains err "LispError")) (s/contains err want)
+             (or (fx= (len forbid) 0) (not (s/contains err forbid))))
+      "" (cat tag ": rc=" (str (at r 0)) " " (s/trim err)))))
+
+;; Verify leaf_security_test fails closed cleanly on missing wrapper, 2^64-1/2^64 wrapper offsets, and FUZZ_ITERS cap.
+(def- check-leaf-sec-cli-guards ((work str) (bin str)) -> str (!fs-ro !fs !exec)
+  (let* ((elf (cat work "/smp-net-leaves.elf")) (miss (cat work "/missing_wrap.S"))
+         (raw (read-file (cat work "/smp-net-leaves.S"))) (cmap "cannot map the Alien-S leaves")
+         (w-base (cat work "/lsec_ovf_base.S")) (w-sym (cat work "/lsec_ovf_sym.S")) (w-max (cat work "/lsec_max_sym.S"))
+         (inc (string-find raw ".incbin \"" 0)) (ic (if (fx>= inc 0) (string-find raw "\"," inc) -1))
+         (pc (string-find raw ".set pte_encode, smp_net_leaves+" 0)) (ps (if (fx>= pc 0) (fx+ pc 32) -1))
+         (_ (write-file w-base (patch-token raw (if (fx>= ic 0) (fx+ ic 2) -1) "," "18446744073709551616")))
+         (_ (write-file w-sym (patch-token raw ps "\n" "18446744073709551616")))
+         (_ (write-file w-max (patch-token raw ps "\n" "18446744073709551615")))
+         (e1 (chk-lsec "missing wrapper" (list bin elf miss "0") 1 cmap ""))
+         (e2 (if (fx= (len e1) 0) (chk-lsec "u64-ovf base" (list bin elf w-base "0") 1 cmap "") e1))
+         (e3 (if (fx= (len e2) 0) (chk-lsec "u64-ovf sym" (list bin elf w-sym "0") 1 "bad offset for pte_encode" "") e2))
+         (e4 (if (fx= (len e3) 0) (chk-lsec "u64-max sym" (list bin elf w-max "0") 1 cmap "bad offset") e3))
+         (e5 (if (fx= (len e4) 0) (chk-lsec "iters max" (list bin elf miss "1000000009") 1 cmap "invalid FUZZ_ITERS") e4))
+         (e6 (if (fx= (len e5) 0) (chk-lsec "iters max+1" (list bin elf miss "1000000010") 2 "invalid FUZZ_ITERS" "") e5)))
+    (if (fx= (len e6) 0) (chk-lsec "iters ovf" (list bin elf miss "500000000000000000") 2 "invalid FUZZ_ITERS" "") e6)))
+
 ;; Compiles leaf_security_test.aln + leaf_security_shim.c against the C twin and runs it on both twins (no KVM needed):
 ;; every hostile input must give the expected result and byte-identical memory in both, or trap in both.
-(def- check-leaf-security ((work str)) -> sym (!fs-ro !exec !io)
+(def- check-leaf-security ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let ((cc (sh/which "cc"))
         (src "examples/alien_os/smp_net_x64/leaf_security_test.aln")
         (shim "examples/alien_os/smp_net_x64/leaf_security_shim.c"))
@@ -608,9 +638,13 @@
            (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
            (let* ((r (sh/exec-timeout 120 nil
                        (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil))
-                  (line (line-with (at r 1) "LEAF-SECURITY PASS")))
-             (report (and (fx= (at r 0) 0) (fx> (len line) 0)) (leaf-security-name)
-                     (if (fx= (at r 0) 0) line (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))))))))))
+                  (line (line-with (at r 1) "LEAF-SECURITY PASS"))
+                  (cli-err (if (and (fx= (at r 0) 0) (fx> (len line) 0)) (check-leaf-sec-cli-guards work bin) "")))
+             (report (and (fx= (at r 0) 0) (fx> (len line) 0) (fx= (len cli-err) 0)) (leaf-security-name)
+                     (cond
+                       ((not (fx= (at r 0) 0)) (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))
+                       ((fx> (len cli-err) 0) cli-err)
+                       (t line))))))))))
 
 ;; Runs kvm_smp_net on one malformed kernel path with --kvm-dev pointing at a missing device: exit 1 (never 77)
 ;; proves the loader rejected the image before any KVM device was opened. "" or what happened instead.

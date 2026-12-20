@@ -618,13 +618,14 @@
                (ffi-write-i64 io 0 tid) (ffi-write-u64 io 8 eo) (ffi-write-u64 io 16 nr)
                (ffi-write-u64 io 24 po) (ffi-write-u64 io 32 oo) (ffi-write-u64 io 40 ds) 1))))))
     ((fx= mode 2)
-     (let ((pv (ffi-read-i64 io 0)))
+     (let* ((hp (not (fx= a2 0))) (pv (if hp (ffi-read-i64 io 0) 0)))
        (if (or (fx< a1 0) (fx> a1 1000000) (fx> (fx* a1 8) in-len) (not (fixnump pv))) 0
-         (let ((r (verify-pks-loop p0 0 0 a1 (not (fx= a2 0)) pv))) (if (car r) (progn (ffi-write-i64 io 0 (cdr r)) 1) 0)))))
+         (let ((r (verify-pks-loop p0 0 0 a1 hp pv))) (if (car r) (progn (if (fx> a1 0) (ffi-write-i64 io 0 (cdr r)) nil) 1) 0)))))
     ((fx= mode 3)
-     (if (or (fx< a1 0) (fx> a1 1000001) (fx> (fx* a1 4) in-len) (fx< a0 0) (fx< a2 0) (fx> a0 a2)) 0
-       (let ((r (verify-offs-loop p0 0 0 a1 (not (fx= first 0)) a0 a2 (ffi-read-u32 io 0))))
-         (if (fx< r 0) 0 (progn (ffi-write-i32 io 0 r) 1)))))
+     (let ((f0 (not (fx= first 0))) (pv (ffi-read-u32 io 0)))
+       (if (or (fx< a1 0) (fx> a1 1000001) (fx> (fx* a1 4) in-len) (fx< a0 0) (fx< a2 0) (fx> a0 a2)
+               (and f0 (fx= a1 0)) (and (not f0) (or (fx< pv a0) (fx> pv a2)))) 0
+         (let ((r (verify-offs-loop p0 0 0 a1 f0 a0 a2 pv))) (if (fx< r 0) 0 (progn (ffi-write-i32 io 0 r) 1))))))
     (t 0)))
 
 ;; Verify all nt tables of an in-memory ADRS v2 payload starting at prev-end; returns 1 iff exact end == pay-len.

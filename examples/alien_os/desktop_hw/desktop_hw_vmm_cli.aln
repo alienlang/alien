@@ -22,7 +22,7 @@
   (extern-c c-read-reg "dhw_read_reg_file_nofollow" ((path c-str) (buf c-ptr) (max-sz u64)) -> i64)
   (extern-c c-last-io-err "dhw_last_io_err" () -> c-ptr)
 
-  ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint 128=kern).
+  ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint 128=kern 256=has-scr).
   (struct ParseSt (ok bool) (kern str) (flags i64) (scr str) (flr str) (tnv str) (tanc str))
 
   ;; Allocate a fresh C VMM context with default option values.
@@ -178,7 +178,7 @@
         ((equal fl "--unlock-ppm") (make-ParseSt (fx= (c-opts-str ctx 8 v) 0) kern fm scr flr tnv tanc))
         ((equal fl "--interactive-sock") (make-ParseSt (fx= (c-opts-str ctx 9 v) 0) kern (fxor fm 64) scr flr tnv tanc))
         ((equal fl "--snap-dir") (make-ParseSt (fx= (c-opts-str ctx 10 v) 0) kern fm scr flr tnv tanc))
-        ((equal fl "--input-script") (make-ParseSt (fx= (c-opts-str ctx 11 v) 0) kern (fxor fm 64) v flr tnv tanc))
+        ((equal fl "--input-script") (make-ParseSt (fx= (c-opts-str ctx 11 v) 0) kern (fxor fm 320) v flr tnv tanc))
         ((equal fl "--ptr-auth")
          (let ((pa (parse-u32-span v 0 (len v) 0 nil)))
            (if (or (fx< pa 0) (fx> pa 1)) (make-ParseSt nil kern fm scr flr tnv tanc)
