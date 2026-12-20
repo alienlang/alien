@@ -5,6 +5,7 @@
 (import sat_gen :as g)
 (import sat_arena :as a)
 (import sat_cdcl_kernel :as kc)
+(import sat_cdcl_pk3 :as pk3)
 (import sat_cdcl :as cdcl)
 (import sat_dlx :as dlx)
 (import sat_check :as k)
@@ -1306,6 +1307,83 @@
          (fls-ok (and (fx= (a/val-of mf 260) 1) (fx= (a/val-of mfl 260) 1))))
     (and lay-ok bin-ok lng-ok act-ok fls-ok)))
 
+;; Extracts a 1-based signed model list from a solved CdclRun arena for sat-verify-model.
+(def- arena-model-list ((m &i32-vec) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= v 0) acc
+    (arena-model-list m (fx- v 1) (cons (kc/cdcl-model-lit-ref m v) acc))))
+
+;; Pins 28-bit h-stamp rollover (268435452 -> 268435455 -> 1) in pk3 post-min-p3 on SAT/UNSAT random 3-SAT instances
+;; and verifies exact LBD=3 when rolling over 268435455 -> 1 with stale pk3-zb marks pre-populated to 1.
+(def- test-pk3-stamp-wrap () -> bool
+  (let* ((inst-s (g/gen-rand-k 80 341 3 4)) (cs-s (g/gencnf-clauses inst-s))
+         (cnf-s (flat 80 cs-s)) (lits-s (d/flatcnf-lits cnf-s))
+         (norm-s (a/arena-normalize lits-s (len lits-s) 80))
+         ((ms !i32-vec) (put (kc/cdcl-init norm-s 80 4000000) (a/h-stamp) 268435452))
+         (pk3-s (i32-vec-ref ms (a/h-pack3)))
+         (lim (kc/make-cdcllimits 200000 200000 20000000 4000000))
+         (run-s (kc/cdcl-resume ms lim (i32-vec-make 0 0)))
+         (st-s (kc/cdclrun-status run-s))
+         (confs-s (kc/cdclrun-conflicts run-s))
+         (mod-s (if (fx= st-s 10) (arena-model-list (kc/cdclrun-arena run-s) 80 nil) nil))
+         (inst-u (g/gen-rand-k 80 341 3 3)) (cs-u (g/gencnf-clauses inst-u))
+         (cnf-u (flat 80 cs-u)) (lits-u (d/flatcnf-lits cnf-u))
+         (norm-u (a/arena-normalize lits-u (len lits-u) 80))
+         ((mu !i32-vec) (put (kc/cdcl-init norm-u 80 4000000) (a/h-stamp) 268435452))
+         (run-u (kc/cdcl-resume mu lim (i32-vec-make 0 0)))
+         ;; Exact LBD=3 pin across 268435455 -> 1 wrap with stale pk3-zb[1..3] == 1.
+         (norm-lbd (a/arena-normalize (i32-vec-from-list (list 1 4 3 2 0 1 4 3 -2 0)) 10 4))
+         ((ml !i32-vec) (kc/cdcl-drive-mut (kc/cdcl-init norm-lbd 4 4000000) (kc/make-cdcllimits 0 100 10000 4000000)))
+         (dl-pre (i32-vec-ref ml (a/h-dl))) (cf-pre (i32-vec-ref ml (a/h-conf)))
+         (zb (i32-vec-ref ml (a/h-zb)))
+         ((ml !i32-vec) (put (put (put (put ml (a/h-stamp) 268435455) (fx+ zb 1) 1) (fx+ zb 2) 1) (fx+ zb 3) 1))
+         ((ml !i32-vec) (if (fx>= cf-pre 0) (pk3/analyze-p3 ml) ml)))
+    (and (fx= pk3-s 1) (fx= st-s 10) (fx> confs-s 4) (sat/sat-verify-model 80 cs-s mod-s)
+         (fx= (kc/cdclrun-status run-u) 20) (fx> (kc/cdclrun-conflicts run-u) 4)
+         (fx= dl-pre 3) (fx>= cf-pre 0) (fx= (i32-vec-ref ml (a/h-stamp)) 1)
+         (fx= (i32-vec-ref ml (a/h-ls)) 3) (fx= (i32-vec-ref ml (a/h-ret2)) 3))))
+
+;; Verifies public cdcl-run-raw fail-closed guards (invalid raw, memory-limit, root UNSAT vs mc=0, pk3 cold budget escapes).
+(def- test-cdcl-run-raw-guards () -> bool
+  (let* ((lim (kc/make-cdcllimits 1000 1000 100000 4000000))
+         (lim-mc0 (kc/make-cdcllimits 0 1000 100000 4000000))
+         (lim-md0 (kc/make-cdcllimits 1000 0 100000 4000000))
+         (lim-mp0 (kc/make-cdcllimits 1000 1000 0 4000000))
+         (lim-mw (kc/make-cdcllimits 1000 1000 100000 100))
+         (r-bad (kc/cdcl-run-raw (i32-vec-from-list (list 1)) 1 1 lim nil))
+         (r-oob (kc/cdcl-run-raw (i32-vec-from-list (list 99 0)) 2 1 lim nil))
+         (u-raw (i32-vec-from-list (list 1 0 -1 0)))
+         (r-u20 (kc/cdcl-run-raw u-raw 4 1 lim nil))
+         (r-u0 (kc/cdcl-run-raw u-raw 4 1 lim-mc0 nil))
+         (s-raw (i32-vec-from-list (list 1 2 3 0 -1 2 3 0 1 -2 3 0 -1 -2 3 0)))
+         (r-oom (kc/cdcl-run-raw s-raw 16 3 lim-mw nil))
+         (r-md0 (kc/cdcl-run-raw s-raw 16 3 lim-md0 nil))
+         (r-mp0 (kc/cdcl-run-raw (i32-vec-from-list (list 1 0 -1 2 0)) 5 2 lim-mp0 nil))
+         (inst (g/gen-rand-k 80 341 3 4)) (cnf (flat 80 (g/gencnf-clauses inst)))
+         (lits (d/flatcnf-lits cnf))
+         (r-mc1 (kc/cdcl-run-raw lits (len lits) 80 (kc/make-cdcllimits 1 10000 100000 4000000) nil)))
+    (and (fx= (kc/cdclrun-status r-bad) 0) (equal (kc/cdclrun-reason r-bad) "invalid-cnf")
+         (fx= (kc/cdclrun-status r-oob) 0) (equal (kc/cdclrun-reason r-oob) "invalid-cnf")
+         (fx= (kc/cdclrun-status r-u20) 20) (equal (kc/cdclrun-reason r-u20) "")
+         (fx= (kc/cdclrun-status r-u0) 0) (equal (kc/cdclrun-reason r-u0) "max-conflicts")
+         (fx= (kc/cdclrun-status r-oom) 0) (equal (kc/cdclrun-reason r-oom) "memory-limit")
+         (fx= (kc/cdclrun-status r-md0) 0) (equal (kc/cdclrun-reason r-md0) "max-decisions")
+         (fx= (kc/cdclrun-status r-mp0) 0) (equal (kc/cdclrun-reason r-mp0) "work-limit")
+         (fx= (kc/cdclrun-status r-mc1) 0) (equal (kc/cdclrun-reason r-mc1) "max-conflicts"))))
+
+;; Builds k binary pairs `(x v y) & (x v ~y)` over fresh variables starting at base to trigger repeated proof-logged escapes.
+(def- mk-pair-clauses ((i i64) (k i64) (base i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i k) acc
+    (let ((x (fx+ base (fxshl i 1))) (y (fx+ base (fx+ (fxshl i 1) 1))))
+      (mk-pair-clauses (fx+ i 1) k base (cons (list x y) (cons (list x (fx- 0 y)) acc))))))
+
+;; Exercises repeated cold escapes (proof-logged learning + restarts) through self-tail-recursive search-drive-mut.
+(def- test-repeated-cold-escapes () -> bool
+  (let* ((inst (g/gen-rand-k 80 341 3 4))
+         (cs (mk-pair-clauses 0 200 81 (g/gencnf-clauses inst)))
+         (cnf (flat 480 cs))
+         (run (sat/sat-solve-flat cnf (full))))
+    (and (fx= (sat/satrun-status run) 10) (fx> (sat/satrun-conflicts run) 50) (sat/sat-run-model-ok cnf run))))
+
 ;; Verifies sat_check rejects empty, truncated, forged-record, and out-of-range proof inputs, and sat_gen guards bad args.
 (def- check-guard-tests () -> (list str)
   (let* ((empty (i32-vec-make 0 0))
@@ -1353,6 +1431,12 @@
           (test (fx= (len (a/arena-seed-heap (i32-vec-make 0 0) 1 5 10)) 0) "sat_arena: arena-seed-heap rejects empty arena")
           (test (test-cdcl-drive-mut-guards)
                 "sat_cdcl_kernel: cdcl-drive-mut fail-closed guards (short/oom/unsat/exit-31/local/gfl) and search-mut zeroing")
+          (test (test-pk3-stamp-wrap)
+                "sat_cdcl_pk3: 28-bit h-stamp rollover (268435452 -> 1) preserves SAT/UNSAT and certified model on n=80/m=341")
+          (test (test-cdcl-run-raw-guards)
+                "sat_cdcl_kernel: cdcl-run-raw fail-closed guards (invalid/OOB raw, root UNSAT vs mc=0, OOM, pk3 budget escapes)")
+          (test (test-repeated-cold-escapes)
+                "sat_cdcl_kernel: repeated proof-logged cold escapes solve SAT via strictly self-tail-recursive search-drive-mut")
           (test (test-cdcl-resume-mut-guards)
                 "sat_cdcl_kernel: cdcl-resume-mut fail-closed guards (exit-30 dl0/dl>0, sticky exit-31 with assumptions, short/oom/gfl, neg limits)")
           (test (and (test-exit30-retract-assume-layout 3 1 1)
