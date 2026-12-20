@@ -1057,11 +1057,10 @@
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
 
-;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
-;; and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label so out-of-line and inlined
+;; `h.const` loads share one `eq`-identical object (`f64` constants emit static `.data` boxes via `xa-cmod-add-static-f64`).
 (def xa-be-a64-data-quote (kind lbl payload cm)
-  (if (or (equal kind "vec")
-          (and (equal kind "f64") (f64p payload) (null (xa-be-x64-float-special-bits (f64->str payload)))))
+  (if (equal kind "vec")
     (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
       (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-a64-norm-qval payload) cm) (cons hit cm)))
     (xa-cmod-add-quote (xa-be-a64-norm-qval payload) cm)))
@@ -2123,6 +2122,71 @@
                 (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                 (cons '(ret)))))
     (reverse a15)))
+
+;; Marshal register-only no-GC export-c args directly into AArch64 `x0..x7` / `d0..d7` (with 32B stack BigInt for `c-ptr >= 2^60`).
+(def- xa-be-a64-nogc-marshal-args (params gi fi vi xfi ci base c-sym acc)
+  (if (null params) acc
+    (let* ((fty (xa-be-x64-param-fty (car params))) (is-fp (or (equal fty "f64") (equal fty "f32"))) (is-ptr (equal fty "c-ptr"))
+           (src-off (if is-fp (fx+ base (fx+ 224 (fx* fi 8))) (fx+ base (fx+ 160 (fx* gi 8)))))
+           (a1 (cond
+                 ((equal fty "f64") (xa-be-a64-emit-load-off-onto 'd xfi 31 src-off 17 acc))
+                 ((equal fty "f32") (cons (list 'fcvt-ds xfi xfi) (xa-be-a64-emit-load-off-onto 's xfi 31 src-off 17 acc)))
+                 ((equal fty "i32") (cons (list 'ubfm vi vi 61 60) (xa-be-a64-emit-load-off-onto 'sw vi 31 src-off 17 acc)))
+                 ((equal fty "u32") (cons (list 'ubfm vi vi 61 60) (xa-be-a64-emit-load-off-onto 'w vi 31 src-off 17 acc)))
+                 ((equal fty "bool")
+                  (->> acc (xa-be-a64-emit-load-off-onto 'b vi 31 src-off 17)
+                    (xa-rev-prepend (list '(adr-ldr-x 16 "rt_val_t") '(movz 17 7 0) (list 'cmp-i vi 0) (list 'csel vi 16 17 "ne")))))
+                 ((or (equal fty "i64") (equal fty "int"))
+                  (let ((lok (cat ".Lng_a64_ok_" (cat c-sym (cat "_" (str gi))))))
+                    (->> acc (xa-be-a64-emit-load-off-onto 'x 9 31 src-off 17)
+                      (xa-rev-prepend (list '(sbfm 10 9 0 60) '(cmp-r 9 10) (list 'bcond "eq" lok)
+                                            '(bl "rt_err_i64_ovf") (list 'lbl lok) (list 'ubfm vi 9 61 60))))))
+                 (is-ptr
+                  (let ((lbg (cat ".Lng_a64_bg_" (cat c-sym (cat "_" (str ci))))) (ldn (cat ".Lng_a64_dn_" (cat c-sym (cat "_" (str ci)))))
+                        (boff (fx* ci 32)))
+                    (->> acc (xa-be-a64-emit-load-off-onto 'x 9 31 src-off 17)
+                      (xa-rev-prepend (list '(ubfm 10 9 60 63) (list 'cbnz 10 lbg) (list 'ubfm vi 9 61 60) (list 'b ldn) (list 'lbl lbg)))
+                      (xa-be-a64-emit-add-off-onto 10 31 boff 17)
+                      (xa-rev-prepend (list '(movz 11 8240 0) '(str-x 11 10 0) '(movz 11 1 0) '(str-x 11 10 8)
+                                            '(movz 11 2 0) '(str-x 11 10 16) '(str-x 9 10 24) (list 'add-i vi 10 6) (list 'lbl ldn))))))
+                 (t acc))))
+      (xa-be-a64-nogc-marshal-args (cdr params)
+        (if is-fp gi (fx+ gi 1)) (if is-fp (fx+ fi 1) fi) (if is-fp vi (fx+ vi 1)) (if is-fp (fx+ xfi 1) xfi)
+        (if is-ptr (fx+ ci 1) ci) base c-sym a1))))
+
+;; Emit AArch64 zero-GC export-c trampoline (supports `c-ptr` via 32B stack BigInt, unboxed `f32`/`f64`, strict `i64`).
+(def xa-be-a64-emit-nogc-tramp (c-sym alien-fn params ret-ty rf64-p tgt-desc lse-p on-err out-p)
+  (let* ((cls-list (xa-be-a64-classify-args params tgt-desc 0)) (ncptr (xa-lrt-count-cptr params 0))
+         (big-bytes (fx* ncptr 32)) (gc-bytes (fx+ 32 big-bytes)) (tramp-fp-off (fx- gc-bytes 16))
+         (base gc-bytes) (frame-sz (fx+ base 448)) (ret-off (fx+ base 408)) (reent-off (fx+ base 424))
+         (fail-lbl (cat ".Ltramp_fail_" c-sym)) (epi-lbl (cat ".Ltramp_epi_" c-sym))
+         (c-gprs (xa-append-fast (list (cons 29 base) (cons 30 (fx+ base 8))) (xa-be-a64-tramp-reg-pairs 19 28 (fx+ base 16) nil)))
+         (c-fprs (xa-be-a64-tramp-reg-pairs 8 15 (fx+ base 96) nil))
+         (lmasks (xa-be-a64-tramp-lane-masks cls-list 0 0))
+         (in-gprs (xa-be-a64-tramp-mask-pairs (car lmasks) 0 (fx+ base 160) nil))
+         (in-fprs (xa-be-a64-tramp-mask-pairs (cdr lmasks) 0 (fx+ base 224) nil))
+         (tc-specs (xa-be-a64-tramp-tc-specs))
+         (a9 (->> (list (list 'lbl c-sym)) (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 frame-sz) 17)
+               (xa-be-a64-tramp-save-regs 'x c-gprs) (xa-be-a64-tramp-save-regs 'd c-fprs)
+               (xa-be-a64-tramp-save-regs 'x in-gprs) (xa-be-a64-tramp-save-regs 'd in-fprs)
+               (cons '(bl "rt_lib_attach_tc")) (xa-cl3 'cbz 0 fail-lbl) (cons '(mov-rr 28 0))
+               (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17) (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)
+               (xa-be-a64-emit-add-off-onto 29 31 tramp-fp-off 17)
+               (xa-rev-prepend '((str-x 31 29 0) (stur-x 31 29 -8) (movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0)))
+               (xa-be-a64-tramp-entry-onto c-sym tc-specs base reent-off t tgt-desc lse-p out-p)))
+         (a10a (->> a9 (xa-be-a64-nogc-marshal-args params 0 0 0 0 0 base c-sym) (xa-cl2 'bl alien-fn)))
+         (a10 (cond
+                ((and rf64-p (equal ret-ty "f64")) (xa-be-a64-emit-store-off-onto 'd 0 31 ret-off 17 a10a))
+                ((and rf64-p (equal ret-ty "f32")) (xa-be-a64-emit-store-off-onto 's 0 31 ret-off 17 (cons '(fcvt-sd 0 0) a10a)))
+                (t (xa-be-a64-tramp-marshal-ret ret-ty ret-off a10a))))
+         (a11 (xa-be-a64-tramp-exit-onto c-sym tc-specs base reent-off t lse-p out-p a10))
+         (a12 (cond ((equal ret-ty "void") a11) ((equal ret-ty "f64") (xa-be-a64-emit-load-off-onto 'd 0 31 ret-off 17 a11))
+                    ((equal ret-ty "f32") (xa-be-a64-emit-load-off-onto 's 0 31 ret-off 17 a11))
+                    (t (xa-be-a64-emit-load-off-onto 'x 0 31 ret-off 17 a11)))))
+    (->> a12 (xa-cl2 'b epi-lbl) (xa-be-a64-tramp-catch-onto c-sym tc-specs base ret-ty on-err out-p nil epi-lbl)
+      (xa-cl2 'lbl fail-lbl) (xa-be-a64-tramp-err-ret ret-ty on-err) (xa-cl2 'lbl epi-lbl)
+      (xa-be-a64-tramp-load-regs 'd c-fprs) (xa-be-a64-tramp-load-regs 'x c-gprs)
+      (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17) (cons '(ret)) reverse)))
 
 ;; Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
 (def- xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)

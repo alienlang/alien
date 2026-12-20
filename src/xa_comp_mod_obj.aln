@@ -1260,7 +1260,10 @@
          (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p) (not coff-p)
                        (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
-         (lmod1 (nth 0 shk-pr))
+         (lmod1a (if shake-p (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) (nth 0 shk-pr)))
+         (ng-pr (if shake-p (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map "x86-64") (cons lmod1a nil)))
+         (lmod1 (car ng-pr))
+         (nogc-lib-p (cdr ng-pr))
          (kept-fns (nth 1 shk-pr))
          (kept-flbls (nth 2 shk-pr))
          (bclo-refs0 (if shake-p (xa-air-rt-collect-bclo-refs lmod1 cmod0) bclo-pre))
@@ -1278,9 +1281,10 @@
       (let* ((exp-pr (xa-obj-x64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs
                        (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                            (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))) cmod2))
-             (exp-ir (nth 0 exp-pr))
+             (exp-ir0 (nth 0 exp-pr))
              (cmod2 (nth 1 exp-pr))
              (exp-tags (nth 2 exp-pr))
+             (exp-ir (if nogc-lib-p (xa-lrt-nogc-exps "x86-64" exps lmod1 fn-lbl-map exp-ir0 tgt-desc nil (and lib-p (xa-cmod-o2-strict-p cmod0))) exp-ir0))
              (u-irs (xa-obj-align-uirs-if lib-p cmod0 lmod1 u-irs nil))
              (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map))
              (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -1298,8 +1302,12 @@
              (bytes
                (if (not (null lrt-out))
                  lrt-out
-                 (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
+                 (let* ((eb-stub-p (and nogc-lib-p eb-p))
+                    (cmod2 (xa-lrt-emit-eb-magic eb-stub-p cmod2))
+                    (entry-ir (xa-obj-x64-use-err-h htake-p
                                     (cond
+                                      (eb-stub-p (xa-append-fast (xa-lrt-x64-leaf-eb-stubs (if (stringp lib-pfx) lib-pfx "") win64-p)
+                                                   (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc nil)))
                                       (lib-p (xa-obj-x64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod2) win64-p
                                                (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p)))
                                       (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
@@ -1307,7 +1315,7 @@
                     (exact-p (not uses-jit-p))
                     (ir-refs (if uses-jit-p nil
                                (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-                    (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
+                    (eb-roots (if (and eb-p (not eb-stub-p)) (xa-ffi-eb-rt-roots) nil))
                     (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
                     (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
                     (cmod2-lits (if (or uses-jit-p qs-p) cmod2
@@ -1315,7 +1323,9 @@
                     (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2-lits lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls))))
                     (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
                     (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
-                    (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
+                    (obj-alts (if uses-jit-p nil
+                                (xa-lrt-append-obj-alts lmod1 (and (null exts) (null cbs) (not (xa-air-rt-refs-use-par-p u-refs0))) nogc-lib-p cmod2-lits
+                                  (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p))))
                     (mv-skip (xa-obj-x64-mv-skip lib-p lmod1 cmod0 fn-lbl-map))
                     (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts))))
                (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p) (xa-air-m4b-tmpl-have-p)
@@ -1454,24 +1464,22 @@
          (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p)
                        (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
-         (lmod1 (nth 0 shk-pr))
-         (kept-fns (nth 1 shk-pr))
-         (kept-flbls (nth 2 shk-pr))
+         (ng-pr (if shake-p (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) exps exts cbs bclo-pre tgt-desc data-map "aarch64") (cons (nth 0 shk-pr) nil)))
+         (lmod1 (car ng-pr)) (nogc-lib-p (cdr ng-pr))
+         (kept-fns (nth 1 shk-pr)) (kept-flbls (nth 2 shk-pr))
          (bclo-refs0 (if shake-p (xa-air-rt-collect-bclo-refs lmod1 cmod0) bclo-pre))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (ra-tgt (xa-air-ra-target-a64))
          (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt
                (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod1) cmod0) check-p nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur)))
+         (cmod2 (car ur)) (u-irs (cdr ur)))
     (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
       (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
       (let* ((skip-leaf (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                             (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))))
              (exp-pr (xa-obj-a64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod0 cmod2))
-             (exp-ir (nth 0 exp-pr))
-             (cmod2 (nth 1 exp-pr))
-             (exp-tags (nth 2 exp-pr))
+             (cmod2 (nth 1 exp-pr)) (exp-tags (nth 2 exp-pr))
+             (exp-ir (if nogc-lib-p (xa-lrt-nogc-exps "aarch64" exps lmod1 fn-lbl-map (nth 0 exp-pr) tgt-desc (xa-be-a64-use-lse-p cmod0) (and lib-p (xa-cmod-o2-strict-p cmod0))) (nth 0 exp-pr)))
              (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
                       (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
          (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
@@ -1489,33 +1497,30 @@
          (lrt-ir (xa-lrt-maybe-a64-ir lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)))
     (if (not (null lrt-ir))
       lrt-ir
-      (let* ((entry-ir (xa-obj-a64-use-err-h htake-p
-                         (cond
-                           (lib-p (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))
-                           (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
-                           (t main-ir0))))
+      (let* ((eb-stub-p (and nogc-lib-p eb-p)) (cmod2 (xa-lrt-emit-eb-magic eb-stub-p cmod2))
+         (entry-ir (xa-obj-a64-use-err-h htake-p
+                     (cond
+                       (eb-stub-p (xa-append-fast (xa-lrt-a64-leaf-eb-stubs (if (stringp lib-pfx) lib-pfx "")) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx nil)))
+                       (lib-p (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))
+                       (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
          (cmod2-lits (if uses-jit-p cmod2
                        (xa-obj-shake-cmod-lits-from-refs cmod2
                          (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod2) kept-flbls)
                            (xa-obj-a64-irs-collect-ref-lbls (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map))))))
-         (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
-         (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
-         (extra-roots (xa-append-fast htake-roots
-                        (xa-append-fast eb-roots
-                          (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
-                            (xa-obj-a64-darwin-main-roots apple-p lib-p
-                              (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
+         (eb-roots (if (and eb-p (not eb-stub-p)) (xa-ffi-eb-rt-roots) nil)) (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
+         (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots
+                        (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
+                          (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (tgt-desc1 (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0))) (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc1))
-         (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
+         (obj-alts (if uses-jit-p nil
+                     (xa-lrt-append-obj-alts lmod1 (and (null exts) (null cbs) (not (xa-air-rt-refs-use-par-p u-refs0))) nogc-lib-p cmod2-lits
+                       (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p))))
          (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts)))
          (raw (xa-air-rt-shaken-raw-from-refs-opts tgt-desc1 u-refs0 extra-roots link-mode nil))
-         (rt-mod-data (nth 0 raw))
-         (rt-rforms0 (nth 1 raw))
-         (rt-sigs (nth 2 raw))
-         (rt-lbl-map (nth 3 raw))
+         (rt-mod-data (nth 0 raw)) (rt-rforms0 (nth 1 raw)) (rt-sigs (nth 2 raw)) (rt-lbl-map (nth 3 raw))
          (rt-names-m (xa-air-rt-rform-names-map rt-rforms0 (map)))
          (entry-ir (if lib-p (xa-obj-a64-prewarm-init-ir entry-ir (xa-sb-has-p "rt_w1d_aead_hw_flags" rt-names-m) (xa-sb-has-p "rt_w1d_sha256_hw_flag" rt-names-m) nil nil) entry-ir))
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))

@@ -150,7 +150,7 @@
                       (list 'tailcall "rt_fatal_str" (list 'data (nth 2 r)))))))
       (xa-air-rt-core-traps (cdr rows) (cons built acc)))))
 
-;; Core I/O and error-trap routines rt_type_name through rt_err_i64raw_ovf (part 2 of 4 of xa-air-rt-core-io-err-routines).
+;; Core I/O and error-trap routines rt_type_name through rt_err_i64_ovf for xa-air-rt-core-io-err-routines.
 (def- xa-air-rt-core-io-err-part-2 ()
   (cons
     ;; Runtime diagnostic names of the rt_ef_type classifier.
@@ -189,7 +189,7 @@
         (routine "rt_err_match_fail" "rt_d_msg_match_fail")
         (routine "rt_err_not_str_val" val "rt_err_not_str")
         (routine "rt_err_not_num_val" val "rt_err_not_num")
-        (routine "rt_err_i64raw_ovf" "rt_d_msg_i64raw_ovf"))
+        (routine "rt_err_i64raw_ovf" "rt_d_msg_i64raw_ovf") (routine "rt_err_i64_ovf" "rt_d_msg_i64ovf"))
       nil)))
 
 ;; Core I/O and error-trap routines rt_err_i64_msg through rt_clo_name (part 3 of 4 of xa-air-rt-core-io-err-routines).
