@@ -591,8 +591,8 @@
                          (plan-cm-loop fd sz mh loc lim (m/field-children f) 0 nil ni1 (fx+ bi 2) (at po 0) (at po 1) (at po 2) (at po 3) stk1 (at po 4))))
                       (t (plan-cm-loop fd sz mh loc lim (m/field-children f) 0 nil ni1 (fx+ bi 1) (at pv 0) (at pv 1) (at pv 2) (at pv 3) stk1 (at pv 4)))))))))))))
 
-  ;; Collects compressed-mmap batch plans until cumulative live wave input win reaches <= 32 MiB (threading win
-  ;; into plan-cm-loop so cumulative live wave input is charged against limits-bytes before every pread).
+  ;; Collects compressed-mmap batch plans until cumulative live wave input win reaches <= 32 MiB or adding batch i
+  ;; hits limits-bytes (flushing completed non-empty waves before peaking past limits-bytes).
   (def- collect-cm-wave ((fd i64) (sz i64) (mh i64) (ft m/Footer) (limit i64) (sc m/Schema) (tot (pair i64 i64))
                           (lim m/Limits) (i i64) (cnt i64) (used i64) (win i64) (umh? bool) (acc (list CMPlan)))
     -> (r/Result (tuple (list CMPlan) i64 i64 bool) str) (!fs-ro !try)
@@ -602,10 +602,16 @@
         (let ((h (diskloc-hdr loc)))
           (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
             (r/Err "arrow: record batch node or buffer count does not match the schema")
-            (ok-let ((pl (plan-cm-loop fd sz mh loc lim (m/schema-fields sc) 0 t 0 0 used win 0 nil nil nil)))
-              (let ((cp (car pl)))
-                (collect-cm-wave fd sz mh ft limit sc tot lim (fx+ i 1) cnt (cdr pl)
-                                 (cmplan-in-bytes cp) (or umh? (cmplan-used-mh? cp)) (cons cp acc)))))))))
+            (match (plan-cm-loop fd sz mh loc lim (m/schema-fields sc) 0 t 0 0 used win 0 nil nil nil)
+              ((r/Ok pl)
+               (let ((cp (car pl)))
+                 (collect-cm-wave fd sz mh ft limit sc tot lim (fx+ i 1) cnt (cdr pl)
+                                  (cmplan-in-bytes cp) (or umh? (cmplan-used-mh? cp)) (cons cp acc))))
+              ((r/Err e)
+               (if (and (not (null acc)) (fx> win 0)
+                        (equal e "arrow: read exceeds the materialized byte limit"))
+                 (r/Ok (vec (reverse acc) i used umh?))
+                 (r/Err e)))))))))
 
   ;; Collects all jobs across a wave's CMPlans in linear time.
   (def- cm-wave-jobs ((ps (list CMPlan)) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
@@ -658,14 +664,18 @@
           ((fx< (m/rbheader-codec (waveloc-hdr (car ps))) 0) t)
           (t (wave-has-plain? (cdr ps)))))
 
-  ;; Computes the exclusive end batch index hi (> i) and end byte offset fitting inside cap bytes from base.
-  (def- wave-span ((ft m/Footer) (base i64) (i i64) (cnt i64) (cap i64) (last-hi i64) (last-end i64)) -> (r/Result (pair i64 i64) str)
+  ;; Computes the exclusive end batch index hi (> start) and end byte offset fitting inside cap bytes from base
+  ;; without bridging sparse inter-block gaps (> 64 KiB) that would over-read dead bytes into heap.
+  (def- wave-span ((ft m/Footer) (base i64) (start i64) (i i64) (cnt i64) (cap i64) (last-hi i64) (last-end i64))
+    -> (r/Result (pair i64 i64) str)
     (if (fx>= i cnt)
       (r/Ok (cons last-hi last-end))
       (ok-let ((b (m/block-at (m/footer-batches ft) i)))
-        (let ((end (fx+ (fx+ (m/block-offset b) (m/block-meta b)) (m/block-body b))))
-          (if (fx<= (fx- end base) cap)
-            (wave-span ft base (fx+ i 1) cnt cap (fx+ i 1) end)
+        (let* ((off (m/block-offset b))
+               (end (fx+ (fx+ off (m/block-meta b)) (m/block-body b))))
+          (if (and (fx<= (fx- end base) cap)
+                   (or (fx= i start) (fx<= (fx- off last-end) 65536)))
+            (wave-span ft base start (fx+ i 1) cnt cap (fx+ i 1) end)
             (r/Ok (cons last-hi last-end)))))))
 
   ;; Parses and plans batches i .. hi-1 located inside chunk starting at file offset base, checking absolute 8-byte
@@ -774,13 +784,13 @@
                                (_pk (charge-bytes used (fx+ (fx+ inb n) (fx+ outb pfx)) lim)))
                         (r/Ok (vec (cons (vec bi off n pfx) items) used (fx+ inb n) (fx+ outb pfx) big?))))))))))))
 
-  ;; True when a TFixedList node's immediate child node exists and has exact length n * k without overflow.
+  ;; True when a TFixedList node's immediate child node exists and has at least n * k entries without overflow.
   (def- large-flist-ok? ((h m/RbHeader) (ty m/DType) (n i64) (ni1 i64)) -> bool
     (match ty
       ((m/TFixedList k)
        (and (fx>= k 0) (fx< ni1 (m/rbheader-node-count h))
             (or (fx= k 0) (fx<= n (fx/ 1152921504606846975 k)))
-            (fx= (car (m/node-at h ni1)) (fx* n k))))
+            (fx>= (car (m/node-at h ni1)) (fx* n k))))
       (_ t)))
 
   ;; Walks ALL schema fields + FieldNodes of an oversized batch in O(1) stack to validate every node, minimum buffer
@@ -906,20 +916,22 @@
             ((fx> b0-len 67108864)
              (ok-let ((x (read-single-large-batch fd sz ft limit sc sel ds lim i used)))
                (read-waves-fd fd sz ft limit sc sel ds lim (fx+ i 1) cnt (cdr x) wave-cap full? (cons (car x) acc))))
-            (t (ok-let ((sp (wave-span ft base i cnt wave-cap i base)))
-                 (let* ((hi0 (car sp)) (end0 (cdr sp))
-                        (hi (if (fx> hi0 i) hi0 (fx+ i 1)))
-                        (span (if (fx> hi0 i) (fx- end0 base) b0-len)))
-                   (ok-let ((u-span (charge-bytes used span lim))
-                            (chunk (pread-exact fd sz base span))
-                            (ps (plan-wave-chunk chunk base ft sc sel lim i hi nil))
-                            (js (r/Ok (wave-all-jobs ps nil)))
-                            (has-plain? (r/Ok (wave-has-plain? ps)))
-                            (u-base (r/Ok (if has-plain? u-span used)))
-                            (decd (if (null js) (r/Ok (cons (vec) u-base)) (run-planned js u-base lim)))
-                            (u-ret (if has-plain? (r/Ok (cdr decd)) (charge-retained-src js (car decd) chunk span (cdr decd) lim)))
-                            (wres (load-wave-batches ps sc sel ds lim (car decd) 0 u-ret acc)))
-                     (read-waves-fd fd sz ft limit sc sel ds lim hi cnt (cdr wres) wave-cap full? (car wres)))))))))))
+            (t (let* ((room (fx- (m/limits-bytes lim) used))
+                      (eff-cap (cond ((fx< room 0) 0) ((fx< room wave-cap) room) (t wave-cap))))
+                 (ok-let ((sp (wave-span ft base i i cnt eff-cap i base)))
+                   (let* ((hi0 (car sp)) (end0 (cdr sp))
+                          (hi (if (fx> hi0 i) hi0 (fx+ i 1)))
+                          (span (if (fx> hi0 i) (fx- end0 base) b0-len)))
+                     (ok-let ((u-span (charge-bytes used span lim))
+                              (chunk (pread-exact fd sz base span))
+                              (ps (plan-wave-chunk chunk base ft sc sel lim i hi nil))
+                              (js (r/Ok (wave-all-jobs ps nil)))
+                              (has-plain? (r/Ok (wave-has-plain? ps)))
+                              (u-base (r/Ok (if has-plain? u-span used)))
+                              (decd (if (null js) (r/Ok (cons (vec) u-base)) (run-planned js u-base lim)))
+                              (u-ret (if has-plain? (r/Ok (cdr decd)) (charge-retained-src js (car decd) chunk span (cdr decd) lim)))
+                              (wres (load-wave-batches ps sc sel ds lim (car decd) 0 u-ret acc)))
+                       (read-waves-fd fd sz ft limit sc sel ds lim hi cnt (cdr wres) wave-cap full? (car wres))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public file entry points
@@ -1319,80 +1331,101 @@
     (if (fx>= i n) (r/Ok out)
       (ok-let ((a (materialize-marray (at cs i)))) (mat-marrays cs (fx+ i 1) n (vec-set out i a)))))
 
-  ;; True when every batch field index is >= 0 and distinct (and < nf when nf >= 0).
+  ;; True when every batch field index is a fixnum >= 0 and distinct (and < nf when nf >= 0).
   (def- mat-fields-ok? ((flds (vec i64)) (i i64) (nf i64) (seen (map i64 bool))) -> bool
     (if (fx>= i (len flds))
       t
       (let ((fi (at flds i)))
-        (if (or (fx< fi 0) (and (fx>= nf 0) (fx>= fi nf)) (has seen fi))
+        (if (or (not (fixnump fi)) (fx< fi 0) (and (fx>= nf 0) (fx>= fi nf)) (has seen fi))
           nil
           (mat-fields-ok? flds (fx+ i 1) nf (put seen fi t))))))
 
-  ;; True when every chunk in dictionary chunks cs[i..len) has array-type equal to ty.
+  ;; True when every chunk in dictionary chunks cs[i..len) has array-type equal to ty and is not itself dictionary-encoded.
   (def- dict-chunks-type-ok? ((cs (vec m/Array)) (ty m/DType) (i i64)) -> bool
     (if (fx>= i (len cs))
       t
-      (and (equal (m/array-type (at cs i)) ty)
-           (dict-chunks-type-ok? cs ty (fx+ i 1)))))
+      (let ((c (at cs i)))
+        (and (equal (m/array-type c) ty)
+             (null (m/array-dict c))
+             (dict-chunks-type-ok? cs ty (fx+ i 1))))))
 
-  ;; True when array a has a valid DType, valid child count/shape for its type (no unexpected children on leaf or
-  ;; dictionary arrays, valid TMap entry struct with 2 children), and dictionary chunks matching its enclosing DType.
-  (def- mat-shape-ok? ((a m/Array)) -> bool
-    (let ((ty (m/array-type a)) (cs (m/array-children a)) (d (m/array-dict a)))
+  ;; True when plain array a has a valid DType and valid child count/shape for its type (no unexpected children on
+  ;; leaf arrays, valid TMap entry struct with 2 children).
+  (def- mat-plain-shape-ok? ((a m/Array)) -> bool
+    (let ((ty (m/array-type a)) (cs (m/array-children a)))
       (and (m/type-ok? ty)
-           (if (not (null d))
-             (and (fx= (len cs) 0)
-                  (fx> (len (m/dict-chunks d)) 0)
-                  (dict-chunks-type-ok? (m/dict-chunks d) ty 0))
-             (match ty
-               ((m/TList) (fx= (len cs) 1))
-               ((m/TLargeList) (fx= (len cs) 1))
-               ((m/TFixedList _k) (fx= (len cs) 1))
-               ((m/TMap _s)
-                (and (fx= (len cs) 1)
-                     (match (m/array-type (at cs 0))
-                       ((m/TStruct) (fx= (len (m/array-children (at cs 0))) 2))
-                       (_ nil))))
-               ((m/TStruct) t)
-               (_ (fx= (len cs) 0)))))))
+           (match ty
+             ((m/TList) (fx= (len cs) 1))
+             ((m/TLargeList) (fx= (len cs) 1))
+             ((m/TFixedList _k) (fx= (len cs) 1))
+             ((m/TMap _s)
+              (and (fx= (len cs) 1)
+                   (match (m/array-type (at cs 0))
+                     ((m/TStruct) (fx= (len (m/array-children (at cs 0))) 2))
+                     (_ nil))))
+             ((m/TStruct) t)
+             (_ (fx= (len cs) 0))))))
 
-  ;; Validates every materialized array tree in O(1) stack: enforces DType/child-shape invariants and structural
-  ;; invariants everywhere (depth <= 64), and runs FULL rd/validate-array (monotonic offsets, child bounds, nested
-  ;; dictionary indices) on every dictionary chunk and its nested children.
+  ;; Validates every materialized array tree in O(1) stack and O(C) dictionary time: enforces DType/child-shape
+  ;; invariants (depth <= 64), deduplicates validated dictionary chunks via rd/DictSeen (rejecting direct
+  ;; dictionary-encoded chunks and forged dict-counts), and runs FULL rd/validate-array on unseen dictionary chunks.
   (def- validate-mat-tree ((as (vec m/Array)) (i i64) (depth i64) (in-dict? bool)
-                           (stk (list (tuple (vec m/Array) i64 i64 bool)))) -> (r/Result bool str)
+                           (stk (list (tuple (vec m/Array) i64 i64 bool)))
+                           (seen (map int rd/DictSeen))) -> (r/Result bool str)
     (cond
       ((fx>= i (len as))
        (if (null stk) (r/Ok t)
-         (let ((up (car stk))) (validate-mat-tree (at up 0) (at up 1) (at up 2) (at up 3) (cdr stk)))))
+         (let ((up (car stk))) (validate-mat-tree (at up 0) (at up 1) (at up 2) (at up 3) (cdr stk) seen))))
       ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
-      (t (let* ((a (at as i)) (i1 (fx+ i 1)) (d (m/array-dict a)) (cs (m/array-children a))
-                (s1 (if (fx< i1 (len as)) (cons (vec as i1 depth in-dict?) stk) stk))
-                (s2 (if (fx> (len cs) 0) (cons (vec cs 0 (fx+ depth 1) in-dict?) s1) s1))
-                (s3 (if (and (not (null d)) (fx> (len (m/dict-chunks d)) 0))
-                      (cons (vec (m/dict-chunks d) 0 (fx+ depth 1) t) s2)
-                      s2)))
-           (if (not (mat-shape-ok? a))
-             (r/Err "arrow: invalid array type, child shape, or dictionary chunk type")
-             (ok-let ((_s (if in-dict? (rd/validate-array a) (rd/validate-array-structural a))))
-               (if (null s3) (r/Ok t)
-                 (let ((nx (car s3)))
-                   (validate-mat-tree (at nx 0) (at nx 1) (at nx 2) (at nx 3) (cdr s3))))))))))
+      (t
+       (let* ((a (at as i))
+              (i1 (fx+ i 1))
+              (d (m/array-dict a))
+              (cs (m/array-children a))
+              (s1 (if (fx< i1 (len as)) (cons (vec as i1 depth in-dict?) stk) stk)))
+         (cond
+           ((not (null d))
+            (let* ((ty (m/array-type a)) (dcs (m/dict-chunks d)) (id (m/dict-id d))
+                   (vf (m/make-field "" t ty nil (vec) nil))
+                   (prev (get-or seen id nil))
+                   (ck (rd/dict-cache-check d vf prev))
+                   (start (at ck 0)) (dcnt (at ck 1)) (hit? (at ck 2)))
+              (cond
+                ((or (not (m/type-ok? ty)) (fx> (len cs) 0))
+                 (r/Err "arrow: invalid array type, child shape, or dictionary chunk type"))
+                ((fx< dcnt 0) (r/Err "arrow: invalid dictionary chunk count"))
+                ((not (dict-chunks-type-ok? dcs ty start))
+                 (r/Err "arrow: invalid array type, child shape, or dictionary chunk type"))
+                (t (ok-let ((_s (if in-dict? (rd/validate-array-nodict a) (rd/validate-array-structural-nodict a))))
+                     (let* ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf))))
+                            (s2 (if (fx< start (len dcs)) (cons (vec dcs start depth t) s1) s1)))
+                       (if (null s2) (r/Ok t)
+                         (let ((nx (car s2)))
+                           (validate-mat-tree (at nx 0) (at nx 1) (at nx 2) (at nx 3) (cdr s2) seen1)))))))))
+           ((not (mat-plain-shape-ok? a))
+            (r/Err "arrow: invalid array type, child shape, or dictionary chunk type"))
+           (t
+            (ok-let ((_s (if in-dict? (rd/validate-array a) (rd/validate-array-structural a))))
+              (let ((s2 (if (fx> (len cs) 0) (cons (vec cs 0 (fx+ depth 1) in-dict?) s1) s1)))
+                (if (null s2) (r/Ok t)
+                  (let ((nx (car s2)))
+                    (validate-mat-tree (at nx 0) (at nx 1) (at nx 2) (at nx 3) (cdr s2) seen)))))))))))
 
   ;; Materializes one MmapBatch into a fully validated standard m/Batch (checking field-index cardinality/uniqueness
-  ;; in [0, nc), batch/column lengths, DType/child shapes, full dictionary chunk validation + type match, monotonic
-  ;; offsets, and dictionary index bounds).
+  ;; in [0, nc), batch/column lengths, DType/child shapes, deduplicated dictionary chunk validation + type match,
+  ;; monotonic offsets, and dictionary index bounds).
   (def mmap-materialize-batch ((b MmapBatch)) -> (r/Result m/Batch str) !fs-ro
-    (let* ((cs (mmapbatch-columns b)) (flds (mmapbatch-fields b)) (nc (len cs)) (n (mmapbatch-length b)))
+    (let* ((cs (mmapbatch-columns b)) (flds (mmapbatch-fields b)) (nc (len cs)) (n (mmapbatch-length b))
+           (id? (and (fx= (len flds) nc) (mfields-identity? flds 0))))
       (cond
-        ((or (not (fx= (len flds) nc)) (not (mat-fields-ok? flds 0 nc (map))))
+        ((and (not id?) (or (not (fx= (len flds) nc)) (not (mat-fields-ok? flds 0 nc (map)))))
          (r/Err "arrow: batch field indices do not match columns"))
         ((or (fx< n 0) (not (mcol-lengths-ok? cs 0 n)))
          (r/Err "arrow: column length differs from the batch length"))
         (t (ok-let ((mcs (mat-marrays cs 0 nc (vec-make nc (dummy-arr))))
-                    (_st (validate-mat-tree mcs 0 0 nil nil)))
+                    (_st (validate-mat-tree mcs 0 1 nil nil (map))))
              (let ((mb (m/make-batch n mcs flds)))
-               (ok-let ((_v (rd/validate-batches-parallel (list mb) t))) (r/Ok mb))))))))
+               (ok-let ((_v (rd/validate-batches-parallel (list mb) nil))) (r/Ok mb))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; O(1)-heap chunked direct validation over live MmapTable (no data copying)
@@ -1466,10 +1499,22 @@
                           (j i64) (k i64) (i0 i64)) -> bool !fs-ro
     (if (fx>= j k) t
       (let* ((idx (fx+ i0 j))
-             (ok (or (and (not nn) (let ((bv (mbuf-u8-at v (fxshr idx 3))))
-                                     (and (fx>= bv 0) (fx= (fxand (fxshr bv (fxand idx 7)) 1) 0))))
-                     (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt))))))
+             (ok (if nn
+                   (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt)))
+                   (let ((bv (mbuf-u8-at v (fxshr idx 3))))
+                     (and (fx>= bv 0)
+                          (or (fx= (fxand (fxshr bv (fxand idx 7)) 1) 0)
+                              (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt)))))))))
         (and ok (scan-u8-dict-idx u v nn w signed cnt (fx+ j 1) k i0)))))
+
+  ;; Validates memory-backed dictionary indices in s[off..) against [0, cnt) while checking mmap-backed validity v.
+  (def- scan-mem-dict-idx ((s str) (off i64) (v MmapBuf) (w i64) (signed bool) (cnt i64) (i i64) (n i64)) -> bool !fs-ro
+    (if (fx>= i n) t
+      (let ((bv (mbuf-u8-at v (fxshr i 3))))
+        (and (fx>= bv 0)
+             (or (fx= (fxand (fxshr bv (fxand i 7)) 1) 0)
+                 (let ((x (rd/index-at s (fx+ off (fx* i w)) w signed))) (and (fx>= x 0) (fx< x cnt))))
+             (scan-mem-dict-idx s off v w signed cnt (fx+ i 1) n)))))
 
   ;; Scans mmap-backed dictionary index buffer in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
   (def- scan-mbuf-dict-chunks ((b MmapBuf) (v MmapBuf) (nn bool) (w i64) (signed bool) (cnt i64)
@@ -1483,7 +1528,7 @@
                           (scan-u8-dict-idx u v nn w signed cnt 0 take i))))))
         (and ok (scan-mbuf-dict-chunks b v nn w signed cnt (fx+ i take) n)))))
 
-  ;; Validates dictionary indices of an MmapArray directly in O(1) heap (memory-backed or mmap-backed);
+  ;; Validates dictionary indices of an MmapArray directly in O(1) heap (memory-backed, mmap-backed, or mixed);
   ;; assumes dict-count has already been verified by validate-marray-direct so memory-backed dicts avoid O(B*C) recount.
   (def- validate-mdict-idx ((a MmapArray) (d m/Dict) (cnt i64)) -> (r/Result bool str) !fs-ro
     (match (m/dict-index d)
@@ -1498,16 +1543,20 @@
              ((and (not nn) (not (mbuf-live-range? v 0 (rd/bitmap-bytes n)))) (r/Err "arrow: validity bitmap closed or out of bounds"))
              ((fx> (mmapbuf-handle b) 0)
               (if (scan-mbuf-dict-chunks b v nn w signed cnt 0 n) (r/Ok t) (r/Err "arrow: dictionary index out of range")))
+             ((and (not nn) (fx> (mmapbuf-handle v) 0))
+              (if (scan-mem-dict-idx (mmapbuf-mem b) (mmapbuf-off b) v w signed cnt 0 n)
+                (r/Ok t)
+                (r/Err "arrow: dictionary index out of range")))
              (t (let ((ma (m/make-array (mmaparray-type a) n (mmaparray-nulls a)
-                                        (m/make-buf (mmapbuf-mem v) (mmapbuf-off v) (mmapbuf-len v))
+                                        (if nn (m/empty-buf) (m/make-buf (mmapbuf-mem v) (mmapbuf-off v) (mmapbuf-len v)))
                                         (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) (mmapbuf-len b))
                                         (m/empty-buf) (vec) d)))
                   (rd/validate-array-nodict ma)))))))
       (_ (r/Err "arrow: invalid dictionary index type"))))
 
   ;; Validates one MmapArray against its schema field in O(1) heap (skipping fixed-width/string-data copies so
-  ;; > 64 MiB columns pass cleanly), checking exact dict-count and deduplicating dictionary chunks via rd/DictSeen.
-  (def- validate-marray-direct ((f m/Field) (a MmapArray) (seen (map int rd/DictSeen)))
+  ;; > 64 MiB columns pass cleanly), checking exact dict-count and threading rd/DictSeen across nested dictionaries.
+  (def- validate-marray-direct ((f m/Field) (a MmapArray) (depth i64) (seen (map int rd/DictSeen)))
     -> (r/Result (map int rd/DictSeen) str) !fs-ro
     (let* ((ty (mmaparray-type a)) (n (mmaparray-length a)) (de (m/field-dict f)) (d (mmaparray-dict a))
            (v (mmaparray-validity a)) (b1 (mmaparray-b1 a)) (b2 (mmaparray-b2 a)) (cs (mmaparray-children a)))
@@ -1531,9 +1580,10 @@
                         (start (at ck 0)) (dcnt (at ck 1)) (hit? (at ck 2)))
                    (if (fx< dcnt 0)
                      (r/Err "arrow: invalid dictionary chunk count")
-                     (ok-let ((_dc (if (fx= start (len dcs)) (r/Ok t) (validate-mdict-chunks dcs vf start)))
-                              (_ix (validate-mdict-idx a d dcnt)))
-                       (r/Ok (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf))))))))
+                     (let ((seen0 (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf)))))
+                       (ok-let ((seen1 (a/validate-dict-chunks vf dcs start depth seen0))
+                                (_ix (validate-mdict-idx a d dcnt)))
+                         (r/Ok seen1))))))
                (ok-let ((_o (match ty
                               ((m/TUtf8) (validate-moffs b1 n 4 (mmapbuf-len b2) "utf8"))
                               ((m/TBinary) (validate-moffs b1 n 4 (mmapbuf-len b2) "binary"))
@@ -1544,14 +1594,6 @@
                               ((m/TLargeList) (validate-moffs b1 n 8 (mmaparray-length (at cs 0)) "large list"))
                               (_ (r/Ok t)))))
                  (r/Ok seen))))))))
-
-  ;; Validates dictionary chunks i..len-1 (in-memory m/Arrays) against value field vf (including nested child field types).
-  (def- validate-mdict-chunks ((cs (vec m/Array)) (vf m/Field) (i i64)) -> (r/Result bool str)
-    (if (fx>= i (len cs)) (r/Ok t)
-      (let ((c (at cs i)))
-        (ok-let ((_v (a/validate-table (a/make-table (m/make-schema (vec vf) nil)
-                                                     (list (m/make-batch (m/array-length c) (vec c) (vec 0))) nil))))
-          (validate-mdict-chunks cs vf (fx+ i 1))))))
 
   ;; Iteratively validates a vector of MmapArrays against schema fields in O(1) stack and O(1) heap.
   (def- validate-mwork ((fs (vec m/Field)) (as (vec MmapArray)) (i i64) (depth i64)
@@ -1566,7 +1608,7 @@
       ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
       (t (let* ((f (at fs i)) (a (at as i)) (i1 (fx+ i 1)) (cs (mmaparray-children a))
                 (s1 (if (fx< i1 (len fs)) (cons (vec fs as i1 depth) stk) stk)))
-           (ok-let ((seen1 (validate-marray-direct f a seen)))
+           (ok-let ((seen1 (validate-marray-direct f a depth seen)))
              (if (and (null (m/field-dict f)) (fx> (len (m/field-children f)) 0))
                (validate-mwork (m/field-children f) cs 0 (fx+ depth 1) s1 seen1)
                (if (fx> (len cs) 0)
@@ -1575,7 +1617,9 @@
 
   ;; True when flds is the identity permutation [0, 1, ..., len(flds)-1].
   (def- mfields-identity? ((flds (vec i64)) (i i64)) -> bool
-    (or (fx>= i (len flds)) (and (fx= (at flds i) i) (mfields-identity? flds (fx+ i 1)))))
+    (or (fx>= i (len flds))
+        (let ((fi (at flds i)))
+          (and (fixnump fi) (fx= fi i) (mfields-identity? flds (fx+ i 1))))))
 
   ;; Reorders schema fields fs according to validated batch field indices flds so cols[i] matches fs[flds[i]].
   (def- mfields-select ((fs (vec m/Field)) (flds (vec i64)) (i i64) (acc (list m/Field))) -> (vec m/Field)
@@ -1589,13 +1633,14 @@
     -> (r/Result bool str) !fs-ro
     (if (null bs) (r/Ok t)
       (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (mmapbatch-columns b))
-             (flds (mmapbatch-fields b)) (n (mmapbatch-length b)))
+             (flds (mmapbatch-fields b)) (n (mmapbatch-length b)) (nf (len fs))
+             (id? (and (fx= (len flds) nf) (mfields-identity? flds 0))))
         (cond
-          ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
-          ((or (not (fx= (len flds) (len cs))) (not (mat-fields-ok? flds 0 (len fs) (map))))
+          ((not (fx= (len cs) nf)) (r/Err "arrow: batch column count does not match the schema"))
+          ((and (not id?) (or (not (fx= (len flds) nf)) (not (mat-fields-ok? flds 0 nf (map)))))
            (r/Err "arrow: batch field indices do not match the schema"))
           ((or (fx< n 0) (not (mcol-lengths-ok? cs 0 n))) (r/Err "arrow: column length differs from the batch length"))
-          (t (let ((efs (if (mfields-identity? flds 0) fs (mfields-select fs flds 0 nil))))
+          (t (let ((efs (if id? fs (mfields-select fs flds 0 nil))))
                (ok-let ((seen1 (validate-mwork efs cs 0 0 nil seen)))
                  (validate-mbatches sc (cdr bs) seen1))))))))
 
