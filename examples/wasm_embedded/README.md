@@ -1,6 +1,6 @@
 # Freestanding Embedded Safety-Critical Reference Kit (`--wasm-embedded`)
 
-Four freestanding, zero-allocation, zero-GC embedded modules compiled from single-source pure Alien across Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`, `1` page / `64 KiB` RAM, `1` global, `0` imports, no EH/SIMD/tail-call proposals, stripped debug names, `1,011-2,305 B` raw / `612-1,054 B` gzip-9), freestanding native x86-64 ELF64 (`--lib --freestanding`, `966-2,782 B` `.text`, `0` undefined symbols, links with `-nostdlib -static`), and freestanding native AArch64 ELF64 (`--lib --freestanding`, `916-2,164 B` `.text`, `0` undefined symbols), with **zero-drift Lean 4 formal proofs** extracted directly via `build/alien-lean` across all four modules. See [`bench/embedded/README.md`](../../bench/embedded/README.md) for live native (`clang -O3` / `rustc no_std`) and Wasm32 V8 benchmarks.
+Four freestanding, zero-allocation, zero-GC embedded modules compiled from single-source pure Alien across Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`: `1` page / `64 KiB` RAM, `0` imports, no EH/SIMD/tail-call proposals, stripped debug names, `840-1,347 B` raw at `-Os` / `1,003-2,277 B` at `-O2` with full 15-export ABI v1, or `282-789 B` full-kit / `166-366 B` per-kernel with `-Os --wasm-minimal-abi`, `0` globals, `0` data segments), freestanding native x86-64 ELF64 (`--lib --freestanding`, `966-2,766 B` `.text`, `0` undefined symbols, links with `-nostdlib -static`), and freestanding native AArch64 ELF64 (`--lib --freestanding`, `916-2,164 B` `.text`, `0` undefined symbols), with **zero-drift Lean 4 formal proofs** extracted directly via `build/alien-lean` across all four modules. See [`bench/embedded/README.md`](../../bench/embedded/README.md) for live native (`clang -O3` / `rustc no_std`) and Wasm32 V8 benchmarks.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/embedded-native-light.svg"><img src="../../docs/assets/bench/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput" width="390"></picture>
@@ -18,9 +18,11 @@ Four freestanding, zero-allocation, zero-GC embedded modules compiled from singl
 
 - Build a 1-page (`64 KiB` RAM) freestanding Wasm32 module with IR verification:
   `build/alien --target wasm32-unknown-unknown --lib -O2 --wasm-embedded --wasm-max-pages 1 --verify-ir --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.wasm`
+- Build a 0-global, 0-data minimal-ABI 1-page Wasm32 module (`282 B` raw / `231 B` gz9 for `dsp_signal`):
+  `build/alien --target wasm32-unknown-unknown --lib -Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1 --verify-ir --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal_min.wasm`
 - Build a zero-libc, zero-GC freestanding native ELF64 object (`0` undefined symbols, `-nostdlib` linkable) for x86-64 or AArch64:
   `build/alien --target x86-64-linux --lib --freestanding -O2 --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.o`
-- Run the 4-module Wasm32 1-page build, smoke size caps (`<= 1,850-3,100 B`), and live Node/V8 runtime audit:
+- Run the 4-module Wasm32 1-page build, smoke size caps (`<= 1,050-2,350 B` ABI-v1; `<= 320-850 B` minimal-ABI), and live Node/V8 runtime audit:
   `build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln`
 - Run the tighter 1-page MCU size diet ratchet (`<= 1,060-2,360 B` raw / `<= 670-1,100 B` gzip-9), ABI-v1 export, and `retguard` recovery suite:
   `build/alien-run --lib-dir lib tests/multi_target/wasm32_lib_mcu_size_diet_test.aln`
