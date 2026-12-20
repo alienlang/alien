@@ -82,73 +82,6 @@
     (let ((p (at b 1)) (q (at b 0)))
       (d/sysid-tabulate (fx* n p) cap (lambda ((i i64)) -> f64 (feature x (fx* (fx/ i p) q) b (fxmod i p))))))
 
-  ;; Constant 1.0 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c0 ((p i64) (f i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out (mono-c0 p f (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) 1.0))))
-
-  ;; Degree-1 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c1 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out
-      (mono-c1 x q p f (fx+ r 1) n i1 (f64-vec-set out (fx+ (fx* r p) f) (f64* 1.0 (f64-vec-ref x (fx+ (fx* r q) i1)))))))
-
-  ;; Degree-2 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c2 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out
-      (let ((o (fx* r q)))
-        (mono-c2 x q p f (fx+ r 1) n i1 i2
-                 (f64-vec-set out (fx+ (fx* r p) f)
-                              (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2))))))))
-
-  ;; Degree-3 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c3 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out
-      (let* ((o (fx* r q)) (v2 (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2)))))
-        (mono-c3 x q p f (fx+ r 1) n i1 i2 i3
-                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v2 (f64-vec-ref x (fx+ o i3))))))))
-
-  ;; Degree-4 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c4 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out
-      (let* ((o (fx* r q))
-             (v3 (f64* (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2))) (f64-vec-ref x (fx+ o i3)))))
-        (mono-c4 x q p f (fx+ r 1) n i1 i2 i3 i4
-                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v3 (f64-vec-ref x (fx+ o i4))))))))
-
-  ;; Degree-5 monomial column for samples r..n-1 (#505 BCE).
-  (def- mono-c5 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (i5 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out
-      (let* ((o (fx* r q))
-             (v4 (f64* (f64* (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2)))
-                             (f64-vec-ref x (fx+ o i3))) (f64-vec-ref x (fx+ o i4)))))
-        (mono-c5 x q p f (fx+ r 1) n i1 i2 i3 i4 i5
-                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v4 (f64-vec-ref x (fx+ o i5))))))))
-
-  ;; One sinusoidal column for samples r..n-1 through the per-lane feature evaluator (#505 BCE).
-  (def- wave-col ((x f64-vec) (b Basis) (q i64) (p i64) (f i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r n) out (wave-col x b q p f (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) (feature x (fx* r q) b f)))))
-
-  ;; Fills columns f.. of the design dispatching each monomial to its branchless degree-specialized BCE kernel.
-  (def- design-cols ((x f64-vec) (n i64) (b Basis) (f i64) (out !f64-vec)) -> f64-vec
-    (let* ((q (at b 0)) (p (at b 1)) (code (at b 2)) (r (fx+ q 1)))
-      (cond ((fx>= f p) out)
-            ((fx>= f (len code)) (design-cols x n b (fx+ f 1) (wave-col x b q p f 0 n out)))
-            (t (let* ((k0 (i64-vec-ref code f)) (k1 (fx/ k0 r)) (k2 (fx/ k1 r)) (k3 (fx/ k2 r)) (k4 (fx/ k3 r))
-                      (i1 (fx- (fxmod k0 r) 1)) (i2 (fx- (fxmod k1 r) 1)) (i3 (fx- (fxmod k2 r) 1))
-                      (i4 (fx- (fxmod k3 r) 1)) (i5 (fx- (fxmod k4 r) 1)))
-                 (design-cols x n b (fx+ f 1)
-                   (cond
-                     ((fx= k0 0) (mono-c0 p f 0 n out))
-                     ((fx= k1 0) (mono-c1 x q p f 0 n i1 out))
-                     ((fx= k2 0) (mono-c2 x q p f 0 n i1 i2 out))
-                     ((fx= k3 0) (mono-c3 x q p f 0 n i1 i2 i3 out))
-                     ((fx= k4 0) (mono-c4 x q p f 0 n i1 i2 i3 i4 out))
-                     (t (mono-c5 x q p f 0 n i1 i2 i3 i4 i5 out)))))))))
-
-  ;; The design of design, column by column without per-lane integer division (degree at most five).
-  (def- fast-design ((x f64-vec) (n i64) (b Basis) (cap i64)) -> f64-vec
-    (let ((size (fx* n (at b 1))))
-      (if (c/ctrl-bounded-int? size 0 cap) (design-cols x n b 0 (f64-vec-make size 0.0)) (f64-vec-make 0 0.0))))
-
   ;; Ensures that feature counts and all per-sample shapes are safe before enumeration.
   (def- library-shape? ((x f64-vec) (n int) (q int) (degree int) (h int) (p d/SysidBudget)) -> bool
     (and (fixnump n) (fixnump q) (fixnump degree) (fixnump h) (c/ctrl-bounded-int? q 1 (at p 1))
@@ -394,10 +327,199 @@
                   (top (d/sysid-tabulate n0 cap (lambda ((i i64)) -> f64 (f64-vec-ref q i)))))
              (r/Ok (cons top rt))))))))
 
-  ;; Fits a checked design and packages only finite coefficients.
-  (def- fit ((x f64-vec) (y f64-vec) (n i64) (q i64) (u i64) (degree i64) (h i64) (opt FitOptions) (cap i64))
-    -> (r/Result SindyModel str)
-    (let* ((b (basis (fx+ q u) degree h)) (p (at b 1)) (a (fast-design x n b cap)))
+  ;; Extracts all q columns of row-major m (n x q) into a vector of q contiguous n-lane f64-vecs.
+  (def- split-cols ((m f64-vec) (n i64) (q i64) (j i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= j q) out
+      (split-cols m n q (fx+ j 1) (put out j (extract-col! m n q j 0 (f64-vec-make n 0.0))))))
+
+  ;; Locates previously built monomial column index j < lim matching encoded parent key target, or -1.
+  (def- find-code ((code &i64-vec) (target i64) (j i64) (lim i64)) -> i64
+    (cond ((fx>= j lim) -1) ((fx= (i64-vec-ref code j) target) j) (t (find-code code target (fx+ j 1) lim))))
+
+  ;; Builds all p polynomial feature columns in degree order reusing prefix columns via single SIMD f64-vec-mul.
+  (def- build-poly-cols ((xc (vec f64-vec)) (n i64) (b Basis) (f i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (let* ((q (at b 0)) (p (at b 1)) (code (at b 2)) (r (fx+ q 1)))
+      (if (fx>= f p) out
+        (let* ((k0 (i64-vec-ref code f)) (rest (fx/ k0 r))
+               (col (cond
+                      ((fx= k0 0) (f64-vec-make n 1.0))
+                      ((fx= rest 0) (at xc (fx- (fxmod k0 r) 1)))
+                      (t (let ((pi (find-code code rest 0 f)) (ch (at xc (fx- (fxmod k0 r) 1))))
+                           (if (fx>= pi 0) (f64-vec-mul (at out pi) ch) (f64-vec-mul (at xc 0) ch)))))))
+          (build-poly-cols xc n b (fx+ f 1) (put out f col))))))
+
+  ;; Verifies finiteness of every column vector and returns 1 if all finite and in-range [1e-60, 1e60], 0 if finite out-of-range, -1 if nonfinite.
+  (def- check-cols ((cols (vec f64-vec)) (i i64) (p i64) (in-rng bool)) -> i64
+    (if (fx>= i p) (if in-rng 1 0)
+      (let* ((v (at cols i)) (s (f64-vec-sum v))
+             (fin (if (f64= (f64- s s) 0.0) t (c/ctrl-vec-finite? v))))
+        (if (not fin) -1
+          (let ((mx (d/sysid-max-abs v)))
+            (check-cols cols (fx+ i 1) p
+              (and in-rng (or (f64= mx 0.0) (and (not (f64< mx 1.0e-60)) (not (f64> mx 1.0e60)))))))))))
+
+  ;; Computes symmetric Gram G = A^T A (p x p) using hardware SIMD f64-vec-dot on contiguous columns.
+  (def- build-gram ((cols (vec f64-vec)) (i i64) (j i64) (p i64) (g !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i p) g)
+      ((fx>= j p) (build-gram cols (fx+ i 1) (fx+ i 1) p g))
+      (t (let* ((v (f64-vec-dot (at cols i) (at cols j)))
+                ((g1 !f64-vec) (f64-vec-set g (fx+ (fx* i p) j) v))
+                ((g2 !f64-vec) (if (fx= i j) g1 (f64-vec-set g1 (fx+ (fx* j p) i) v))))
+           (build-gram cols i (fx+ j 1) p g2)))))
+
+  ;; Computes A^T y (length p) for one target column y using hardware SIMD f64-vec-dot.
+  (def- build-aty ((cols (vec f64-vec)) (y f64-vec) (i i64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i p) out (build-aty cols y (fx+ i 1) p (f64-vec-set out i (f64-vec-dot (at cols i) y)))))
+
+  ;; Inner dot product for Cholesky factor row i against row j over k in [0..j).
+  (def- chol-dot ((l &f64-vec) (ri i64) (rj i64) (k i64) (j i64) (acc f64)) -> f64
+    (if (fx>= k j) acc (chol-dot l ri rj (fx+ k 1) j (f64+ acc (f64* (f64-vec-ref l (fx+ ri k)) (f64-vec-ref l (fx+ rj k)))))))
+
+  ;; Computes lower-triangular Cholesky L of k x k SPD submatrix G[ix, ix] + alpha*I (returns None if not SPD).
+  (def- chol-sub ((g f64-vec) (p i64) (ix (vec i64)) (k i64) (alpha f64) (i i64) (j i64) (l !f64-vec)) -> (r/Option f64-vec)
+    (cond
+      ((fx>= i k) (r/Some l))
+      ((fx> j i) (chol-sub g p ix k alpha (fx+ i 1) 0 l))
+      (t (let* ((ii (at ix i)) (jj (at ix j))
+                (raw (f64-vec-ref g (fx+ (fx* ii p) jj)))
+                (val (if (fx= i j) (f64+ raw alpha) raw))
+                (s (f64- val (chol-dot l (fx* i k) (fx* j k) 0 j 0.0))))
+           (if (fx= i j)
+             (if (and (f64> s 0.0) (c/ctrl-finite? s))
+               (chol-sub g p ix k alpha (fx+ i 1) 0 (f64-vec-set l (fx+ (fx* i k) i) (f64sqrt s)))
+               (r/None))
+             (let ((ljj (f64-vec-ref l (fx+ (fx* j k) j))))
+               (chol-sub g p ix k alpha i (fx+ j 1) (f64-vec-set l (fx+ (fx* i k) j) (f64/ s ljj)))))))))
+
+  ;; Forward solve L z = b for lower-triangular k x k L.
+  (def- chol-fwd ((l &f64-vec) (b &f64-vec) (k i64) (i i64) (j i64) (sum f64) (z !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i k) z)
+      ((fx>= j i)
+       (let ((v (f64/ (f64- (f64-vec-ref b i) sum) (f64-vec-ref l (fx+ (fx* i k) i)))))
+         (chol-fwd l b k (fx+ i 1) 0 0.0 (f64-vec-set z i v))))
+      (t (chol-fwd l b k i (fx+ j 1) (f64+ sum (f64* (f64-vec-ref l (fx+ (fx* i k) j)) (f64-vec-ref z j))) z))))
+
+  ;; Backward solve L^T x = z for lower-triangular k x k L.
+  (def- chol-bwd ((l &f64-vec) (z &f64-vec) (k i64) (i i64) (j i64) (sum f64) (x !f64-vec)) -> f64-vec
+    (cond
+      ((fx< i 0) x)
+      ((fx>= j k)
+       (let ((v (f64/ (f64- (f64-vec-ref z i) sum) (f64-vec-ref l (fx+ (fx* i k) i)))))
+         (chol-bwd l z k (fx- i 1) i 0.0 (f64-vec-set x i v))))
+      (t (chol-bwd l z k i (fx+ j 1) (f64+ sum (f64* (f64-vec-ref l (fx+ (fx* j k) i)) (f64-vec-ref x j))) x))))
+
+  ;; Computes ||L^{-1}||_F^2 by solving L e_c = e_c for c = 0..k-1 to certify cond_2(L) <= ||L||_F * ||L^{-1}||_F <= 1e4.
+  (def- chol-inv-norm2 ((l f64-vec) (k i64) (c i64) (acc f64)) -> f64
+    (if (fx>= c k) acc
+      (let* ((ec (f64-vec-set (f64-vec-make k 0.0) c 1.0))
+             (col (chol-fwd l ec k 0 0 0.0 (f64-vec-make k 0.0))))
+        (chol-inv-norm2 l k (fx+ c 1) (f64+ acc (f64-vec-dot col col))))))
+
+  ;; Certified k x k Cholesky solve on G[ix, ix] + alpha*I = rhs; returns None if cond_F(L) > 1e4 (triggers exact QR fallback).
+  (def- chol-solve-sub ((g f64-vec) (by f64-vec) (p i64) (ix (vec i64)) (k i64) (alpha f64)) -> (r/Option f64-vec)
+    (match (chol-sub g p ix k alpha 0 0 (f64-vec-make (fx* k k) 0.0))
+      ((r/None) (r/None))
+      ((r/Some l)
+       (let* ((ln2 (f64-vec-dot l l)) (in2 (chol-inv-norm2 l k 0 0.0)) (cf2 (f64* ln2 in2)))
+         (if (not (and (c/ctrl-finite? cf2) (f64<= cf2 1.0e8)))
+           (r/None)
+           (let* ((rhs (d/sysid-tabulate k k (lambda ((i i64)) -> f64 (f64-vec-ref by (at ix i)))))
+                  (z (chol-fwd l rhs k 0 0 0.0 (f64-vec-make k 0.0)))
+                  (x (chol-bwd l z k (fx- k 1) k 0.0 (f64-vec-make k 0.0))))
+             (if (c/ctrl-vec-finite? x) (r/Some x) (r/None))))))))
+
+  ;; Materializes row-major design matrix (n x p) from column vector cols only when fallback to exact QR is needed.
+  (def- cols->rm-row! ((col f64-vec) (f i64) (p i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out (cols->rm-row! col f p (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) (f64-vec-ref col r)))))
+
+  ;; Outer loop materializing row-major design matrix from (vec f64-vec) columns.
+  (def- cols->rm ((cols (vec f64-vec)) (n i64) (p i64) (f i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= f p) out (cols->rm cols n p (fx+ f 1) (cols->rm-row! (at cols f) f p 0 n out))))
+
+  ;; Fits all q targets via precomputed Gram G and certified Cholesky, returning None only if initial seed requires QR fallback.
+  (def- fit-stlsq-gram-cols ((cols (vec f64-vec)) (y f64-vec) (g f64-vec) (l f64-vec) (all-ix (list i64))
+                             (n i64) (p i64) (q i64) (j i64) (opt FitOptions) (cap i64) (out !f64-vec))
+    -> (r/Result f64-vec str)
+    (if (fx= j q) (r/Ok (c/mat-trans out q p))
+      (let* ((yj (extract-col! y n q j 0 (f64-vec-make n 0.0)))
+             (by (build-aty cols yj 0 p (f64-vec-make p 0.0)))
+             (z (chol-fwd l by p 0 0 0.0 (f64-vec-make p 0.0)))
+             (seed (chol-bwd l z p (fx- p 1) p 0.0 (f64-vec-make p 0.0)))
+             (a-lazy (f64-vec-make 0 0.0)))
+        (if (not (c/ctrl-vec-finite? seed))
+          (let ((a (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0))))
+            (match (restricted a yj n p all-ix (at opt 0) cap)
+              ((r/Err e) (r/Err e))
+              ((r/Ok s0)
+               (match (threshold-step a yj n p all-ix s0 (at opt 0) (at opt 1) (at opt 4) (at opt 6) cap)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok w) (fit-stlsq-gram-cols cols y g l all-ix n p q (fx+ j 1) opt cap (blit out w (fx* j p) 0 p)))))))
+          (match (stlsq-gram-step-lazy cols a-lazy g by yj n p all-ix seed (at opt 0) (at opt 1) (at opt 4) (at opt 6) cap)
+            ((r/Err e) (r/Err e))
+            ((r/Ok w) (fit-stlsq-gram-cols cols y g l all-ix n p q (fx+ j 1) opt cap (blit out w (fx* j p) 0 p))))))))
+
+  ;; Lazy wrapper materializing row-major a from cols only if any submatrix fails conditioning certification.
+  (def- stlsq-gram-step-lazy ((cols (vec f64-vec)) (a f64-vec) (g f64-vec) (by f64-vec) (y f64-vec)
+                              (n i64) (p i64) (ix (list i64)) (b f64-vec) (alpha f64) (cut f64)
+                              (left i64) (debias bool) (cap i64)) -> (r/Result f64-vec str)
+    (let ((next (support b cut (fx- p 1) nil)))
+      (cond
+        ((or (fx= left 1) (equal next ix))
+         (if (not debias)
+           (r/Ok (d/sysid-tabulate p cap (lambda ((i i64)) -> f64
+             (let ((x (f64-vec-ref b i))) (if (f64>= (c/ctrl-abs x) cut) x 0.0)))))
+           (let ((k (len next)))
+             (if (fx= k 0) (r/Ok (f64-vec-make p 0.0))
+               (let (((nix (vec i64)) (apply vec next)))
+                 (match (chol-solve-sub g by p nix k 0.0)
+                   ((r/Some x) (r/Ok (scatter (f64-vec-make p 0.0) nix x 0 k)))
+                   ((r/None)
+                    (let ((a1 (if (fx> (len a) 0) a (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0)))))
+                      (restricted a1 y n p next 0.0 cap)))))))))
+        (t
+         (let ((k (len next)))
+           (if (fx= k 0)
+             (stlsq-gram-step-lazy cols a g by y n p next (f64-vec-make p 0.0) alpha cut (fx- left 1) debias cap)
+             (let (((nix (vec i64)) (apply vec next)))
+               (match (chol-solve-sub g by p nix k alpha)
+                 ((r/Some x)
+                  (stlsq-gram-step-lazy cols a g by y n p next (scatter (f64-vec-make p 0.0) nix x 0 k)
+                                        alpha cut (fx- left 1) debias cap))
+                 ((r/None)
+                  (let ((a1 (if (fx> (len a) 0) a (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0)))))
+                    (match (restricted a1 y n p next alpha cap)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok b1) (threshold-step a1 y n p next b1 alpha cut (fx- left 1) debias cap)))))))))))))
+
+  ;; Fast-path STLSQ polynomial fit via 8-wide %zmm column library + SIMD Gram + certified Cholesky (with exact QR fallback).
+  (def- fit-stlsq-fast ((x f64-vec) (y f64-vec) (n i64) (q i64) (u i64) (degree i64) (b Basis)
+                        (opt FitOptions) (cap i64)) -> (r/Result SindyModel str)
+    (let* ((p (at b 1)) (qin (fx+ q u))
+           (xc (split-cols x n qin 0 (vec-make qin (f64-vec-make 0 0.0))))
+           (cols (build-poly-cols xc n b 0 (vec-make p (f64-vec-make 0 0.0))))
+           (st (check-cols cols 0 p t)))
+      (cond
+        ((fx< st 0) (r/Err "sysid: nonfinite SINDy design"))
+        ((fx= st 0) (fit-generic x y n q u degree 0 b opt cap (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0))))
+        (t
+         (let* ((g (build-gram cols 0 0 p (f64-vec-make (fx* p p) 0.0)))
+                (all-ix (all-features (fx- p 1) nil))
+                ((all-v (vec i64)) (apply vec all-ix)))
+           (match (chol-sub g p all-v p (at opt 0) 0 0 (f64-vec-make (fx* p p) 0.0))
+             ((r/Some l)
+              (let* ((ln2 (f64-vec-dot l l)) (in2 (chol-inv-norm2 l p 0 0.0)) (cf2 (f64* ln2 in2)))
+                (if (and (c/ctrl-finite? cf2) (f64<= cf2 1.0e8))
+                  (match (fit-stlsq-gram-cols cols y g l all-ix n p q 0 opt cap (f64-vec-make (fx* p q) 0.0))
+                    ((r/Err e) (r/Err e)) ((r/Ok w) (r/Ok (make-sindymodel q u degree 0 w))))
+                  (fit-generic x y n q u degree 0 b opt cap (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0))))))
+             ((r/None) (fit-generic x y n q u degree 0 b opt cap (cols->rm cols n p 0 (f64-vec-make (fx* n p) 0.0))))))))))
+
+  ;; Generic checked fit path (handles SR3, sinusoidal features, and ill-conditioned fallback).
+  (def- fit-generic ((x f64-vec) (y f64-vec) (n i64) (q i64) (u i64) (degree i64) (h i64) (b Basis)
+                     (opt FitOptions) (cap i64) (a f64-vec)) -> (r/Result SindyModel str)
+    (let ((p (at b 1)))
       (if (not (c/ctrl-vec-finite? a)) (r/Err "sysid: nonfinite SINDy design")
         (match (quadratic a n p opt cap)
           ((r/Err e) (r/Err e))
@@ -407,6 +529,14 @@
              ((r/Ok seeds)
               (match (fit-columns a y l n p q 0 opt cap seeds (f64-vec-make (fx* p q) 0.0))
                 ((r/Err e) (r/Err e)) ((r/Ok w) (r/Ok (make-sindymodel q u degree h w)))))))))))
+
+  ;; Fits a checked design and packages only finite coefficients.
+  (def- fit ((x f64-vec) (y f64-vec) (n i64) (q i64) (u i64) (degree i64) (h i64) (opt FitOptions) (cap i64))
+    -> (r/Result SindyModel str)
+    (let* ((b (basis (fx+ q u) degree h)) (p (at b 1)))
+      (if (and (f64= (at opt 2) 0.0) (fx= h 0) (fx> n (fxshl p 1)))
+        (fit-stlsq-fast x y n q u degree b opt cap)
+        (fit-generic x y n q u degree h b opt cap (design x n b cap)))))
 
   ;; Rejects impossible dimensions, feature counts, and all scratch shapes before fitting.
   (def- (checked-fit a) ((x f64-vec) (y f64-vec) (n int) (q int) (u int) (degree int) (h int) (opt FitOptions) (limits a))
