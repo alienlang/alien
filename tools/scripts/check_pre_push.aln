@@ -20,7 +20,8 @@
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced code commit (including merges):
-;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) on 3-LLM paths +
+;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol` or OpenAI frontier
+;;;      sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`) on 3-LLM paths +
 ;;;      allowlisted frontier IDs on standard code paths + exact `(0C/0H/0M[/<N>L])`
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
 ;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer] [--self-test]
@@ -619,7 +620,8 @@
 ;; Classifies ONE exact allowlisted frontier reviewer model ID into `#(any-bit panel-bit)`:
 ;;   - `any-bit`: allowlisted frontier model for >=1-reviewer non-critical code commits (rejects obsolete models)
 ;;   - `panel-bit`: exact designated 3-LLM panel from AGENTS.md (`gemini-4-neon`/`neon` = 1,
-;;                  `claude-opus-5-5`/`opus` = 2, `gpt-6.2-sol`/`sol` = 4) required on 3-LLM paths
+;;                  `claude-opus-5-5`/`opus` = 2, `gpt-6.2-sol`/`sol` or OpenAI frontier sibling fallback
+;;                  `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` = 4) required on 3-LLM paths
 (def- reviewer-token-bits ((tok str)) -> (vec i64)
   (let ((tk (ascii-lower (s/trim tok))))
     (cond
@@ -628,8 +630,8 @@
       ((equal-any-p tk (list "claude-opus-5-5" "opus")) (vec 2 2))
       ((equal-any-p tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
                              "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
-      ((equal-any-p tk (list "gpt-6.2-sol" "sol")) (vec 4 4))
-      ((equal-any-p tk (list "gpt-6.3-astra" "gpt-6.1-sol" "gpt-5.6-sol" "gpt-6-luna")) (vec 4 0))
+      ((equal-any-p tk (list "gpt-6.2-sol" "sol" "gpt-6.3-astra" "gpt-6-luna" "gpt-6.1-sol")) (vec 4 4))
+      ((equal tk "gpt-5.6-sol") (vec 4 0))
       (t (vec 0 0)))))
 
 ;; Parses comma-separated reviewer list into `#(ok any-mask panel-mask)`.
@@ -686,7 +688,8 @@
               (fxor amask (at pr 1)) (fxor pmask (at pr 2)))))))))
 
 ;; Validates git Reviewed-By: trailer records (RS-separated `%(trailers:key=Reviewed-By,separator=%x1e)`).
-;; On 3-LLM paths, strictly requires ALL THREE designated panel models (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`).
+;; On 3-LLM paths, strictly requires ALL THREE designated panel families (`gemini-4-neon`, `claude-opus-5-5`,
+;; and `gpt-6.2-sol` or OpenAI frontier sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`).
 (def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str
   (if (not any-code)
     ""
@@ -702,7 +705,7 @@
         ((fx= seen 0)
          (cat "commit " sha ": missing git Reviewed-By: trailer (zero unreviewed code pushes)"))
         ((and need-3 (not (fx= pmask 7)))
-         (cat "commit " sha ": 3-LLM scope requires exact designated panel in Reviewed-By: (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol)"))
+         (cat "commit " sha ": 3-LLM scope requires exact designated panel in Reviewed-By: (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol [or OpenAI fallback gpt-6.3-astra/gpt-6-luna/gpt-6.1-sol])"))
         ((fx= amask 0)
          (cat "commit " sha ": Reviewed-By: must name at least one allowlisted frontier reviewer"))
         (t "")))))
@@ -1586,12 +1589,16 @@
                           (fx> (len (check-review-trailer "a" "" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-1.0-pro, claude-2, gpt-3.5-turbo (0C/0H/0M)" t t)) 0)
-                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash, claude-sonnet-5, gpt-6-luna (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash, claude-sonnet-5, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash (0C/0H/0M)" t nil) "")
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon skipped, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t)) 0)
                           (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.2-sol (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-5 (0C/0H/0M)") t t)) 0)
                           (equal (check-review-trailer "a" "Reviewed-By: claude-opus-5-5 (0C/0H/0M/2L)" t nil) "")
-                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t) ""))
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.3-astra (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6-luna (0C/0H/0M)" t t) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
     (print (if (fx= f8 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f8) " FAILED")))
     f8))
