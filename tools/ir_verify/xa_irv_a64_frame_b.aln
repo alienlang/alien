@@ -2470,7 +2470,7 @@
                (put s1 15 (put (at s1 15) 134 (fxor (get-or (at s1 15) 134 0) (xav-bit rd))))
                s1)))))
       ((or (eq op 'csinc) (eq op 'csinv)) (xav-a64-gc-step-csop op ins st0))
-      ((eq op 'adr-ldr-x) (if (fixnump (xav-i1 ins)) (xav-a64-gc-upd-gpr st0 (xav-i1 ins) t nil nil nil nil 0 -2) st0))
+      ((eq op 'adr-ldr-x) (if (fixnump (xav-i1 ins)) (xav-a64-gc-upd-gpr st0 (xav-i1 ins) (xav-a64-value-cell-lbl-p (xav-i2 ins)) nil nil nil nil 0 -2) st0))
       ((eq op 'adr-lbl-add)
        (let ((rd (xav-i1 ins)) (off (xav-i3 ins)))
          (if (not (fixnump rd)) st0

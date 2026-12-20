@@ -142,13 +142,13 @@ int main(void) {
   PAR_FAST(w4h_crc32c_small, in_a, 257);
   CHECK(w4h_crc32c_small(in_a, 257) == -1);
 
-  /* 3. w4h_crc32c_dyn (T2: fast inline LUT <= 32 B, real Tier-2 bail to HW rt_crc32c_hw for > 32 B!). */
+  /* 3. w4h_crc32c_dyn (T2: fast inline HW/SW <= 64 B, real Tier-2 bail to HW rt_crc32c_hw for > 64 B!). */
   PAR_FAST(w4h_crc32c_dyn, (P)rfc, 9);
   CHECK((u32)w4h_crc32c_dyn((P)rfc, 9) == 0xe3069283u);
   PAR_FAST(w4h_crc32c_dyn, in_a, 32);
   CHECK((u32)w4h_crc32c_dyn(in_a, 32) == ref_crc32c(in_a, 32));
-  PAR_BAIL(w4h_crc32c_dyn, in_a, 64);
-  CHECK((u32)w4h_crc32c_dyn(in_a, 64) == ref_crc32c(in_a, 64));
+  PAR_FAST(w4h_crc32c_dyn, in_a, 64); CHECK((u32)w4h_crc32c_dyn(in_a, 64) == ref_crc32c(in_a, 64));
+  PAR_BAIL(w4h_crc32c_dyn, in_a, 128); CHECK((u32)w4h_crc32c_dyn(in_a, 128) == ref_crc32c(in_a, 128));
   PAR_BAIL(w4h_crc32c_dyn, in_a, 512);
   CHECK((u32)w4h_crc32c_dyn(in_a, 512) == ref_crc32c(in_a, 512));
   PAR_BAIL(w4h_crc32c_dyn, in_a, 1500);

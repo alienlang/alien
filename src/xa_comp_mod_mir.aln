@@ -1331,6 +1331,25 @@
     '((21) (19 3) (0 ".Lrt_det_shani_done") (17 "rt_has_sha_ni" 0) (4 0 1) (5 "e" ".Lrt_det_shani_done") (13 3 536870912) (103) (27 1 1) (4 0 7) (5 "ne" ".Lrt_det_shani_done") (10 1 524800) (31 1 524800) (103) (4 0 1) (5 "b" ".Lrt_det_shani_done") (10 0 7) (103) (4 0 0) (18 3) (0 "rt_x64_detect_sha_ni") (21) (19 3) (0 ".Lrt_det_sse41_done") (17 "rt_has_sse41" 0) (4 0 1) (5 "e" ".Lrt_det_sse41_done") (13 1 524288) (103) (4 0 1) (5 "b" ".Lrt_det_sse41_done") (10 0 1) (103) (4 0 0) (18 3) (0 "rt_x64_detect_sse41"))
     acc))
 
+;; Emit `rt_x64_detect_sse42()`: probe CPUID SSE4.2 / PCLMULQDQ / AVX2+VPCLMULQDQ into `rt_has_sse42` for C-hosted
+;; `--out-obj`/`--lib` binaries (no-op when `ALIEN_NO_SSE42=1` set bit 1). Preserves nonvolatile `rbx` via `push`/`pop`.
+(def xa-rt-x64-detect-sse42-onto (acc)
+  (xa-asm acc
+    (label "rt_x64_detect_sse42") (push 3)
+    (mov-rrip 9 "rt_has_sse42") (test-ri 9 2) (jcc "ne" ".Lrt_det_s42_ret")
+    (mov-ri 0 1) (xor-rr 1 1) (cpuid)
+    (mov-ri 8 2) (test-ri 1 1048576) (jcc "e" ".Lrt_det_s42_st")
+    (mov-ri 8 1) (test-ri 1 2) (jcc "e" ".Lrt_det_s42_st")
+    (mov-ri 8 3) (mov-rr 10 1) (and-ri 10 402653184) (cmp-ri 10 402653184) (jcc "ne" ".Lrt_det_s42_st")
+    (test-ri 9 8) (jcc "ne" ".Lrt_det_s42_cap3")
+    (xor-rr 0 0) (cpuid) (cmp-ri 0 7) (jcc "b" ".Lrt_det_s42_st")
+    (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_s42_st")
+    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" ".Lrt_det_s42_st")
+    (test-ri 1 1024) (jcc "e" ".Lrt_det_s42_st") (mov-ri 8 7) (jmp ".Lrt_det_s42_st")
+    (label ".Lrt_det_s42_cap3") (mov-ri 8 11)
+    (label ".Lrt_det_s42_st") (mov-ripr "rt_has_sse42" 8)
+    (label ".Lrt_det_s42_ret") (pop 3) (ret)))
+
 ;; Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table.
 (def- xa-air-m4b-rt-jsym-strs (syms idx acc)
   (if (null syms)

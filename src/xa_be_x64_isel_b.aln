@@ -892,6 +892,11 @@
                 ""))
          (dg (xa-be-x64-op-gpr-id d0-xloc)))
     (cond
+      ((equal raw "crc32c")
+       (if (fx>= dg 0)
+         (->> st (xa-be-x64-emit (list 16 dg "rt_has_sse42")) (xa-be-x64-emit (list 31 dg 1)))
+         (->> st (xa-be-x64-emit (list 16 11 "rt_has_sse42")) (xa-be-x64-emit (list 31 11 1))
+           (xa-be-x64-store-gpr d0-xloc 11))))
       ((or (equal raw "avx2-fma") (equal raw "f16c") (equal raw "sse41") (equal raw "avx512vl-dq") (equal raw "bmi2"))
        (let ((label (cond ((equal raw "f16c") "rt_has_f16c") ((equal raw "sse41") "rt_has_sse41")
                           ((equal raw "avx512vl-dq") "rt_has_avx512vl_dq") ((equal raw "bmi2") "rt_has_bmi2") (t "rt_has_avx2_fma"))))
@@ -908,6 +913,35 @@
       ((equal raw "bmi2") (xa-be-x64-emit-cpuid-bit 7 0 3 256 nil d0-xloc fr st))
       ((equal raw "lzcnt") (xa-be-x64-emit-cpuid-bit 2147483649 0 1 32 nil d0-xloc fr st))
       (t (xa-be-x64-store-const-xloc d0-xloc (list 'imm-i 0) nil nil st)))))
+
+;; Lower `(l.crc32c (type i8|i16|i32|i64) crc val) -> i64` to SSE4.2 `crc32c-rr` (op 405), handling all reg/spill collisions.
+(def xa-be-x64-emit-crc32c (dst-xloc args loc-map vmap fr data-map st)
+  (let* ((mty (str (xa-air-v-op-arg1 (nth 0 args))))
+         (w (cond ((equal mty "i64") 8) ((equal mty "i32") 4) ((equal mty "i16") 2) (t 1)))
+         (op-a (nth 1 args)) (op-b (nth 2 args))
+         (a-var-p (eq (xa-air-v-op-tag op-a) 'var)) (b-var-p (eq (xa-air-v-op-tag op-b) 'var))
+         (a-xloc (if a-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr) nil))
+         (b-xloc (if b-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr) nil))
+         (dg (xa-be-x64-op-gpr-id dst-xloc))
+         (ag (if a-var-p (xa-be-x64-op-gpr-id a-xloc) -1)) (bg (if b-var-p (xa-be-x64-op-gpr-id b-xloc) -1)))
+    (cond
+      ((fx>= dg 0)
+       (cond
+         ((and (fx= bg dg) (not (equal a-xloc b-xloc)))
+          (->> st (xa-be-x64-emit (list 1 11 bg)) (xa-be-x64-load-op-gpr op-a dg loc-map vmap fr nil data-map) (xa-be-x64-emit (list 405 dg 11 w))))
+         ((fx>= bg 0)
+          (->> st (xa-be-x64-load-op-gpr op-a dg loc-map vmap fr nil data-map) (xa-be-x64-emit (list 405 dg bg w))))
+         (t
+          (->> st (xa-be-x64-load-op-gpr op-a dg loc-map vmap fr nil data-map)
+            (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 405 dg 11 w))))))
+      ((fx>= bg 0)
+       (->> st (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 405 11 bg w)) (xa-be-x64-store-gpr dst-xloc 11)))
+      (t
+       (let ((t0 (xa-be-x64-pick-gpr-temp (if (fx>= ag 0) (list ag) nil))) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+         (->> st (xa-be-x64-emit (list 3 5 tmp0 t0)) (xa-be-x64-load-op-gpr op-a t0 loc-map vmap fr nil data-map)
+           (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 405 t0 11 w))
+           (xa-be-x64-store-gpr dst-xloc t0) (xa-be-x64-emit (list 2 t0 5 tmp0))))))))
 
 ;; Lower l.tc.load from a named thread-context `gs:` slot (direct displacement or indexed off `gs:[0]`).
 (def xa-be-x64-emit-tc-load (dst-xloc args d0-ty loc-map vmap fr data-map st)

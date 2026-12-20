@@ -838,7 +838,7 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-conv.
 (def- xa-air-v-typing-conv-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|"))
+  (xa-air-v-tok-in-p opstr "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.crc32c|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|"))
 
 ;; Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops.
 (def- xa-air-v-check-inst-typing-conv (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -916,6 +916,16 @@
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-raw-int-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce 1 raw integer dst")))))
          (xa-air-v-check-all-args-raw-int args valtbl fn-name blk-name src opstr e1)))
+      ((equal opstr "l.crc32c")
+       (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+              (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) ""))
+              (e1 (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "i64"))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "l.crc32c must produce 1 i64 dst")))
+              (e2 (if (and has-ty (xa-set-has mty " i8 i16 i32 i64 ") (fx= (xa-list-len args) 3))
+                    e1 (xa-air-v-push-err e1 fn-name blk-name src "l.crc32c expects (type i8|i16|i32|i64) crc val"))))
+         (if (fx= (xa-list-len args) 3)
+           (xa-air-v-check-all-args-raw-int (cdr args) valtbl fn-name blk-name src opstr e2)
+           e2)))
       ((or (equal opstr "l.zext") (equal opstr "l.sext") (equal opstr "l.trunc"))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
