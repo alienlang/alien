@@ -51,19 +51,13 @@
   (extern-c c-leaf-hsig-cnt "cap_hybrid_sig_count" ((args c-ptr) (alen u64)) -> i64)
   (extern-c c-leaf-elf-chk "elf_hdr_check_a64" ((img c-ptr) (ilen u64)) -> i64)
 
-  (extern-c c-files-ifc "a64_files_ifc_admit"
-    ((op u32) (cls u32) (hwm u32) (ceil u32) (req u32) (fenced u32) (bm u32)
-     (out-hwm c-ptr) (out-sinks c-ptr)) -> u32)
-  (extern-c c-files-aosk "a64_files_aoskblk1_check"
-    ((sec c-ptr) (slen u32) (fgen u64) (exact u32)
-     (oplen c-ptr) (ofgen c-ptr) (obgen c-ptr) (obseq c-ptr) (owctr c-ptr)) -> u32)
+  (extern-c c-files-ifc "aos_a64_files_ifc_admit"
+    ((args c-ptr) (alen u64) (out c-ptr) (olen u64)) -> i64)
+  (extern-c c-files-aosk "aos_a64_files_aoskblk1_check"
+    ((sec c-ptr) (slen u64) (fgen i64) (exact i64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-init "a64_files_state_init" () -> void)
-  (extern-c c-files-hwm "a64_files_get_dom_hwm" ((dom u32)) -> u32)
-  (extern-c c-files-eff "a64_files_get_dom_eff_sinks" ((dom u32)) -> u32)
-  (extern-c c-files-last "a64_files_get_dom_last_sinks" ((dom u32)) -> u32)
+  (extern-c c-files-state "a64_files_state_ptr" () -> u64)
   (extern-c c-files-sec "a64_files_io_sec_buf" () -> u64)
-  (extern-c c-files-fenced "a64_files_get_store_fenced" () -> u32)
-  (extern-c c-files-mounted "a64_files_get_mounted" () -> u32)
   (extern-c c-files-req "a64_files_handle_req"
     ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
 
@@ -72,21 +66,19 @@
   (extern-c c-ht-rel-disk "ht_set_rel_disk" ((ptr c-ptr) (sz u64)) -> void)
   (extern-c c-ht-blk-rep "ht_set_blk_reply" ((sec c-ptr) (err u32)) -> void)
   (extern-c c-ht-ctrl "ht_set_mock_ctrl" ((which u32) (val i64)) -> void)
+  (extern-c c-ht-addr "ht_addr" ((which u32)) -> u64)
   (extern-c c-ht-svc-gen "ht_call_svc_gen_ex"
     ((slot u32) (gen u64) (nr u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (ox12 c-ptr)) -> i64)
-  (extern-c c-ht-flr-read "ht_floor_read_dual" ((out4 c-ptr)) -> i32)
-  (extern-c c-ht-dom-get "ht_dom_get" ((slot u32) (field u32) (idx u32)) -> u64)
-  (extern-c c-ht-dom-set "ht_dom_set" ((slot u32) (field u32) (val u64)) -> void)
-  (extern-c c-ht-glob "ht_global_get" ((which u32)) -> u64)
-  (extern-c c-ht-cap-perm "ht_cap_permit" ((slot u32) (ch u64) (obj u32) (perm u32)) -> i32)
-  (extern-c c-ht-mmu-cls "ht_mmu_classify" ((slot u32) (va u64)) -> i64)
+  (extern-c c-k-flr-read "a64_floor_read_dual" ((out c-ptr)) -> i32)
+  (extern-c c-k-cap-perm "a64_cap_permit" ((dom c-ptr) (ch u64) (obj u32) (perm u32)) -> i32)
+  (extern-c c-k-mmu-cls "a64_mmu_classify_page" ((l3 c-ptr) (va u64)) -> i64)
+  (extern-c c-k-rel-rst "a64_host_virtio_release_reset_count" () -> u32)
   (extern-c c-ht-cut1 "ht_cut1_end" ((slot u32) (gen u64)) -> i32)
   (extern-c c-ht-el0-flt "ht_el0_fault_redirect" ((slot u32) (gen u64) (ospsr c-ptr)) -> i32)
   (extern-c c-ht-fat-flt "ht_fatal_fault_reentrant"
     ((e0 u64) (f0 u64) (r0 u64) (e2 u64) (f2 u64) (r2 u64)) -> void)
   (extern-c c-ht-snap "ht_get_snapshot" ((dom u32) (opair c-ptr)) -> i32)
-  (extern-c c-ht-sig-ord "ht_sigblk_next_ordinal" ((sb c-ptr) (idx u32) (prev u64)) -> u64)
-  (extern-c c-ht-pa-kva "ht_pa_to_kva" ((pa u64)) -> u64)
+  (extern-c c-sb-ord "aos_a64_sigblk_next_ord" ((sb c-ptr) (n u64) (idx i64) (prev i64)) -> i64)
 
   ;; Narrow an exact integer known to fit in a 61-bit fixnum to i64.
   (def as-i64 ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
@@ -264,28 +256,55 @@
   ;; Validate AArch64 ELF header via elf_hdr_check_a64 leaf.
   (def leaf-elf-hdr-check ((img int) (ilen i64)) -> int !ffi (c-leaf-elf-chk img ilen))
 
-  ;; Evaluate Section 2.2 IFC admission in user_a64_files.c.
+  ;; Evaluate Section 2.2 IFC admission leaf directly and unpack optional out pointers.
   (def files-ifc-admit ((op i64) (cls i64) (hwm i64) (ceil i64) (req i64) (fenced i64) (bm i64)
                         (ohwm int) (osinks int)) -> i64 !ffi
-    (c-files-ifc op cls hwm ceil req fenced bm ohwm osinks))
-  ;; Validate 4 KiB AOSKBLK1 encrypted sector header framing.
+    (let ((ab (ffi-alloc-buf 40)))
+      (wr32 ab 0 op) (wr32 ab 4 cls) (wr32 ab 8 hwm) (wr32 ab 12 ceil)
+      (wr32 ab 16 req) (wr32 ab 20 fenced) (wr32 ab 24 bm) (wr32 ab 28 0)
+      (wr64 ab 32 0)
+      (let ((err (c-files-ifc ab 32 (ffi-ptr-add ab 32) 8)))
+        (if (fx= err 0)
+          (progn
+            (if (not (= ohwm 0)) (wr32 ohwm 0 (rd32 ab 32)) nil)
+            (if (not (= osinks 0)) (wr32 osinks 0 (rd32 ab 36)) nil))
+          nil)
+        (ffi-free-buf ab 40)
+        err)))
+  ;; Validate 4 KiB AOSKBLK1 encrypted sector header via leaf directly and unpack optional out pointers.
   (def files-aoskblk1-check ((sec int) (slen i64) (fgen int) (exact i64)
                              (oplen int) (ofgen int) (obgen int) (obseq int) (owctr int)) -> i64 !ffi
-    (c-files-aosk sec slen fgen exact oplen ofgen obgen obseq owctr))
+    (if (= sec 0) 1
+      (let ((ob (ffi-alloc-buf 40)))
+        (ffi-memset ob 0 40)
+        (let ((err (c-files-aosk sec slen (as-i64 fgen) exact ob 40)))
+          (if (fx= err 0)
+            (progn
+              (if (not (= oplen 0)) (wr32 oplen 0 (rd64 ob 0)) nil)
+              (if (not (= ofgen 0)) (wr64 ofgen 0 (rd64 ob 8)) nil)
+              (if (not (= obgen 0)) (wr64 obgen 0 (rd64 ob 16)) nil)
+              (if (not (= obseq 0)) (wr32 obseq 0 (rd64 ob 24)) nil)
+              (if (not (= owctr 0)) (wr32 owctr 0 (rd64 ob 32)) nil))
+            nil)
+          (ffi-free-buf ob 40)
+          err))))
   ;; Reset Files service metadata and per-domain IFC state.
   (def files-state-init () -> bool !ffi (c-files-init) t)
-  ;; Read Files per-domain high-water mark.
-  (def files-get-hwm ((dom i64)) -> i64 !ffi (c-files-hwm dom))
-  ;; Read Files per-domain effective sink mask.
-  (def files-get-eff-sinks ((dom i64)) -> i64 !ffi (c-files-eff dom))
-  ;; Read Files per-domain last-granted sink mask.
-  (def files-get-last-sinks ((dom i64)) -> i64 !ffi (c-files-last dom))
+  ;; Read Files per-domain high-water mark from g_fs.dom_hwm (@ 888).
+  (def files-get-hwm ((dom i64)) -> i64 !ffi
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 888 (fx* dom 4))) 0))
+  ;; Read Files per-domain effective sink mask from g_fs.dom_eff_sinks (@ 1912).
+  (def files-get-eff-sinks ((dom i64)) -> i64 !ffi
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 1912 (fx* dom 4))) 0))
+  ;; Read Files per-domain last-granted sink mask from g_fs.dom_last_sinks (@ 2168).
+  (def files-get-last-sinks ((dom i64)) -> i64 !ffi
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 2168 (fx* dom 4))) 0))
   ;; Return pointer to Files host sector I/O buffer.
   (def files-io-sec-buf () -> int !ffi (c-files-sec))
-  ;; Return 1 when Files store fence is latched.
-  (def files-get-fenced () -> i64 !ffi (c-files-fenced))
-  ;; Return 1 when Files store is mount-sealed.
-  (def files-get-mounted () -> i64 !ffi (c-files-mounted))
+  ;; Return 1 when Files store fence is latched (g_fs.store_fenced @ 36).
+  (def files-get-fenced () -> i64 !ffi (rd32 (c-files-state) 36))
+  ;; Return 1 when Files store is mount-sealed (g_fs.mounted @ 32).
+  (def files-get-mounted () -> i64 !ffi (rd32 (c-files-state) 32))
   ;; Dispatch one live request through a64_files_handle_req.
   (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64) (orep int) (osinks int)) -> i64 !ffi
     (c-files-req src gen msg sec slen orep osinks))
@@ -297,17 +316,21 @@
       (wr32 mmio (fx+ base 4) 2)
       (wr32 mmio (fx+ base 8) dev-id)))
 
+  ;; Return base address of g_doms[slot] (sizeof a64_dom_t = 1304).
+  (def- dom-ptr ((slot i64)) -> int !ffi
+    (ffi-ptr-add (c-ht-addr 0) (fx* slot 1304)))
+
   ;; Count non-free domain slots across g_doms[0..16) in Pure Alien.
   (def- count-active-doms ((s i64) (acc i64)) -> i64 !ffi
     (if (fx>= s 16)
       acc
-      (let ((used (c-ht-dom-get s 0 0))
-            (st (c-ht-dom-get s 1 0)))
-        (count-active-doms (fx+ s 1) (if (or (not (= used 0)) (not (= st 0))) (fx+ acc 1) acc)))))
+      (let ((d (dom-ptr s)))
+        (count-active-doms (fx+ s 1)
+          (if (or (not (fx= (rd32 d 0) 0)) (not (fx= (rd32 d 4) 0))) (fx+ acc 1) acc)))))
 
   ;; Populate g_mmio in Pure Alien and install normal (0) or shifted (1) mock VirtIO-MMIO topology.
   (def ht-setup-topology ((shifted i64)) -> bool !ffi
-    (let ((mmio (c-ht-glob 27)))
+    (let ((mmio (c-ht-addr 4)))
       (ffi-memset mmio 0 2048)
       (if (fx= shifted 0)
         (progn
@@ -324,10 +347,10 @@
   ;; Bind mock release disk buffer and byte length.
   (def ht-set-rel-disk ((ptr int) (sz i64)) -> bool !ffi (c-ht-rel-disk ptr sz) t)
   ;; Return address of 8 KiB mock floor disk buffer.
-  (def ht-floor-disk-ptr () -> int !ffi (c-ht-glob 26))
+  (def ht-floor-disk-ptr () -> int !ffi (c-ht-addr 3))
   ;; Populate AOSBI1 boot info in Pure Alien with the 32-byte kernel SHA-256 and install it.
   (def ht-set-boot-info ((ksha int)) -> bool !ffi
-    (let ((bi (c-ht-glob 28)))
+    (let ((bi (c-ht-addr 5)))
       (ffi-memset bi 0 56)
       (ffi-write-bytes bi 6 "AOSBI1")
       (wr32 bi 8 1)
@@ -347,27 +370,105 @@
     (ht-call-svc-ex slot nr a0 a1 a2 a3 out16))
   ;; Transition RUNNABLE slot to RUNNING on CPU 0 and invoke EL0 SVC syscall via loaded_gen.
   (def ht-call-svc-ex ((slot i64) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
-    (let ((lgen (if (and (fx>= slot 0) (fx< slot 16)) (c-ht-dom-get slot 3 0) 0)))
-      (if (and (fx>= slot 0) (fx< slot 16) (= (c-ht-dom-get slot 1 0) 1))
-        (progn (c-ht-dom-set slot 1 2) (c-ht-dom-set slot 7 1))
+    (let ((lgen (if (and (fx>= slot 0) (fx< slot 16)) (ht-dom-get slot 3 0) 0)))
+      (if (and (fx>= slot 0) (fx< slot 16) (= (ht-dom-get slot 1 0) 1))
+        (progn (ht-dom-set slot 1 2) (ht-dom-set slot 7 1))
         nil)
       (c-ht-svc-gen slot lgen nr a0 a1 a2 a3 out16)))
   ;; Invoke EL0 SVC syscall with explicit per-CPU loaded_gen.
   (def ht-call-svc-gen ((slot i64) (gen int) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
     (c-ht-svc-gen slot gen nr a0 a1 a2 a3 out16))
-  ;; Read dual-mirror AOSFLR1 state into out32 (4 x u64).
-  (def ht-floor-read-dual ((out32 int)) -> i64 !ffi (c-ht-flr-read out32))
-  ;; Read one field from g_doms[slot].
-  (def ht-dom-get ((slot i64) (field i64) (idx i64)) -> int !ffi (c-ht-dom-get slot field idx))
-  ;; Write one field on g_doms[slot] (field 6 zeroes the slot).
-  (def ht-dom-set ((slot i64) (field i64) (val int)) -> bool !ffi (c-ht-dom-set slot field val) t)
-  ;; Read one kernel or host-mock global counter/state value (14 counts active domains in Pure Alien).
+  ;; Read dual-mirror AOSFLR1 state into out32 (4 x u64) via direct a64_floor_read_dual call.
+  (def ht-floor-read-dual ((out32 int)) -> i64 !ffi
+    (let* ((fb (ffi-alloc-buf 24))
+           (_ (ffi-memset fb 0 24))
+           (rc (c-k-flr-read fb)))
+      (if (not (= out32 0))
+        (progn
+          (wr64 out32 0 (rd32 fb 0))
+          (wr64 out32 8 (rd32 fb 4))
+          (wr64 out32 16 (rd64 fb 8))
+          (wr64 out32 24 (rd64 fb 16)))
+        nil)
+      (ffi-free-buf fb 24)
+      rc))
+  ;; Read one field from g_doms[slot] in Pure Alien using _Static_assert-verified struct offsets.
+  (def ht-dom-get ((slot i64) (field i64) (idx i64)) -> int !ffi
+    (if (or (fx< slot 0) (fx>= slot 16)) 0
+      (let ((d (dom-ptr slot)))
+        (cond
+          ((fx= field 0) (rd32 d 0))
+          ((fx= field 1) (rd32 d 4))
+          ((fx= field 2) (rd32 d 8))
+          ((fx= field 3) (rd64 d 48))
+          ((fx= field 4) (rd32 d 36))
+          ((fx= field 5) (rd64 d 72))
+          ((fx= field 6) (rd64 d 80))
+          ((fx= field 7) (rd32 d 24))
+          ((fx= field 8) (if (and (fx>= idx 0) (fx< idx 8)) (rd32 d (fx+ 96 (fx* idx 4))) 0))
+          ((fx= field 9) (if (and (fx>= idx 0) (fx< idx 8)) (rd64 d (fx+ 192 (fx* idx 8))) 0))
+          ((fx= field 10) (if (and (fx>= idx 0) (fx< idx 8)) (rd64 d (fx+ 256 (fx* idx 8))) 0))
+          ((fx= field 11) (if (and (fx>= idx 0) (fx< idx 16)) (ffi-read-u8 d (fx+ 520 idx)) 0))
+          ((fx= field 12)
+           (let ((l3 (rd64 d 88)))
+             (if (and (fx>= idx 0) (fx< idx 512) (not (= l3 0)))
+               (* (/ (mod (rd64 l3 (fx* idx 8)) 281474976710656) 4096) 4096)
+               0)))
+          ((fx= field 13) (rd32 (c-ht-addr 1) (fx* slot 4)))
+          (t 0)))))
+  ;; Write one field on g_doms[slot] in Pure Alien (field 6 zeroes the slot).
+  (def ht-dom-set ((slot i64) (field i64) (val int)) -> bool !ffi
+    (if (or (fx< slot 0) (fx>= slot 16)) t
+      (let ((d (dom-ptr slot)))
+        (cond
+          ((fx= field 0) (wr32 d 0 val))
+          ((fx= field 1) (wr32 d 4 val))
+          ((fx= field 2) (wr32 d 8 val))
+          ((fx= field 3) (wr64 d 48 val))
+          ((fx= field 4) (wr64 d 56 val))
+          ((fx= field 5) (wr32 d 16 val))
+          ((fx= field 6) (progn (ffi-memset d 0 1304) t))
+          ((fx= field 7) (wr64 d 56 (fxor (as-i64 (rd64 d 56)) (as-i64 val))))
+          (t t)))))
+  ;; Read one kernel or host-mock global counter/state value in Pure Alien.
   (def ht-global-get ((which i64)) -> int !ffi
-    (if (fx= which 14) (count-active-doms 0 0) (c-ht-glob which)))
-  ;; Check seeded capability permission on g_doms[slot].
-  (def ht-cap-permit ((slot i64) (ch int) (obj i64) (perm i64)) -> i64 !ffi (c-ht-cap-perm slot ch obj perm))
-  ;; Classify L3 PTE state for VA in g_doms[slot].
-  (def ht-mmu-classify ((slot i64) (va int)) -> i64 !ffi (c-ht-mmu-cls slot va))
+    (cond
+      ((fx= which 0) (rd32 (c-ht-addr 10) 0))
+      ((fx= which 1) (rd64 (c-ht-addr 11) 0))
+      ((fx= which 2) (rd32 (c-ht-addr 12) 0))
+      ((fx= which 3) (rd32 (c-ht-addr 13) 0))
+      ((fx= which 4) (rd32 (c-ht-addr 14) 0))
+      ((fx= which 5) (rd32 (c-ht-addr 15) 0))
+      ((fx= which 6) (rd32 (c-ht-addr 16) 0))
+      ((fx= which 7) (rd32 (c-ht-addr 17) 0))
+      ((fx= which 8) (rd32 (c-ht-addr 18) 0))
+      ((fx= which 9) (rd32 (c-ht-addr 9) 0))
+      ((fx= which 10) (rd32 (c-ht-addr 9) 4))
+      ((fx= which 11) (rd64 (c-ht-addr 9) 8))
+      ((fx= which 12) (rd64 (c-ht-addr 9) 16))
+      ((fx= which 13) (rd64 (c-ht-addr 9) 24))
+      ((fx= which 14) (count-active-doms 0 0))
+      ((fx= which 15) (c-k-rel-rst))
+      ((fx= which 16) (rd64 (c-ht-addr 2) 72))
+      ((fx= which 17) (rd64 (c-ht-addr 2) 80))
+      ((fx= which 18) (rd64 (c-ht-addr 2) 0))
+      ((fx= which 19) (rd64 (c-ht-addr 2) 8))
+      ((fx= which 20) (rd64 (c-ht-addr 2) 16))
+      ((fx= which 21) (rd64 (c-ht-addr 2) 24))
+      ((fx= which 22) (rd64 (c-ht-addr 2) 32))
+      ((fx= which 23) (rd64 (c-ht-addr 2) 96))
+      ((fx= which 24) (rd64 (c-ht-addr 2) 104))
+      ((fx= which 25) (rd64 (c-ht-addr 2) 136))
+      (t 0)))
+  ;; Check seeded capability permission on g_doms[slot] via direct a64_cap_permit call.
+  (def ht-cap-permit ((slot i64) (ch int) (obj i64) (perm i64)) -> i64 !ffi
+    (if (and (fx>= slot 0) (fx< slot 16)) (c-k-cap-perm (dom-ptr slot) ch obj perm) 0))
+  ;; Classify L3 PTE state for VA in g_doms[slot] via direct a64_mmu_classify_page call.
+  (def ht-mmu-classify ((slot i64) (va int)) -> i64 !ffi
+    (if (and (fx>= slot 0) (fx< slot 16))
+      (let ((l3 (rd64 (dom-ptr slot) 88)))
+        (if (not (= l3 0)) (c-k-mmu-cls l3 va) -1))
+      -1))
   ;; Acquire g_sched_lock and run cut1_end_locked(slot, gen).
   (def ht-cut1-end ((slot i64) (gen int)) -> i64 !ffi (c-ht-cut1 slot gen))
   ;; Trigger EL0 Data Abort on slot and return 1 when ELR targets idle trampoline, writing SPSR to ospsr.
@@ -378,20 +479,21 @@
   ;; Retrieve Stage-1 verified EL0 snapshot (ptr, len) into out16 for dom_id.
   (def ht-get-snapshot ((dom i64) (out16 int)) -> i64 !ffi (c-ht-snap dom out16))
   ;; Return address of kernel a64_pq_scratch buffer.
-  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-glob 29))
-  ;; Return byte size of kernel a64_pq_scratch buffer.
-  (def ht-pq-scratch-sz () -> i64 !ffi (as-i64 (c-ht-glob 30)))
+  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-addr 6))
+  ;; Return byte size of kernel a64_pq_scratch buffer (_Static_assert == 65536).
+  (def ht-pq-scratch-sz () -> i64 65536)
   ;; Return address of pinned ML-DSA-65 release public key.
-  (def ht-ml-pk-ptr () -> int !ffi (c-ht-glob 31))
+  (def ht-ml-pk-ptr () -> int !ffi (c-ht-addr 7))
   ;; Return address of pinned platform role key_id.
-  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-glob 32))
-  ;; Compute next SigBlock key_id ordinal via capstone_a64_sigblk.h.
-  (def ht-sigblk-next-ordinal ((sb int) (idx i64) (prev int)) -> int !ffi (c-ht-sig-ord sb idx prev))
-  ;; Convert physical address to host-test KVA.
-  (def ht-pa-to-kva ((pa int)) -> int !ffi (c-ht-pa-kva pa))
-  ;; Return live A64_BOOT_INFO_GPA macro value from unified_a64.h.
-  (def ht-boot-info-gpa () -> int !ffi (c-ht-glob 33))
-  ;; Return live A64_RAM_PA_BASE macro value from unified_a64.h.
-  (def ht-ram-pa-base () -> int !ffi (c-ht-glob 34))
-  ;; Return live A64_DMA_PA_BASE macro value from unified_a64.h.
-  (def ht-dma-pa-base () -> int !ffi (c-ht-glob 35)))
+  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-addr 8))
+  ;; Compute next SigBlock key_id ordinal directly via aos_a64_sigblk_next_ord leaf.
+  (def ht-sigblk-next-ordinal ((sb int) (idx i64) (prev int)) -> int !ffi
+    (if (= sb 0) 0 (c-sb-ord sb (fx+ 1 (fx* (fx+ idx 1) 3405)) idx (as-i64 prev))))
+  ;; Convert physical address to host-test KVA (identity on A64_HOST_TEST).
+  (def ht-pa-to-kva ((pa int)) -> int pa)
+  ;; Return live A64_BOOT_INFO_GPA constant (_Static_assert == 0x43fff000).
+  (def ht-boot-info-gpa () -> int 1140846592)
+  ;; Return live A64_RAM_PA_BASE constant (_Static_assert == 0x40000000).
+  (def ht-ram-pa-base () -> int 1073741824)
+  ;; Return live A64_DMA_PA_BASE constant (_Static_assert == 0x44000000).
+  (def ht-dma-pa-base () -> int 1140850688))
