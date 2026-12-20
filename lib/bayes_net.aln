@@ -4,7 +4,8 @@
   (import bayes_net_factor :as f)
   (import prob_limits :as p)
   (import result :as r)
-  (export BnNode BnGraph BnDistribution BnMap bn-node bn-build bn-size bn-query bn-joint bn-map bn-d-separated?
+  (export BnNode BnGraph BnDistribution BnMap bn-node bn-build bn-size bn-query bn-joint bn-query-batch
+    bn-joint-batch bn-query-batch-sparse bn-joint-batch-sparse bn-map bn-d-separated?
     bndistribution-log-mass bndistribution-probabilities bnmap-states bnmap-log-joint)
 
   (type BnNode g/BnNode)
@@ -41,6 +42,26 @@
   ;; Computes the exact unnormalized joint with evidence, marginalizing all other variables.
   (def bn-joint ((net BnGraph) (vars (list i64)) (evidence i32-vec)) -> (r/Result BnDistribution str)
     (f/distribution net vars evidence nil))
+
+  ;; Evaluates a batch of exact conditional queries with dense evidence, validating net once and reusing workspace.
+  (def bn-query-batch ((net BnGraph) (vars (vec (list i64))) (evidences (vec i32-vec)))
+      -> (r/Result (vec BnDistribution) str)
+    (f/distribution-batch net vars evidences t))
+
+  ;; Evaluates a batch of exact unnormalized joint queries with dense evidence, reusing workspace across queries.
+  (def bn-joint-batch ((net BnGraph) (vars (vec (list i64))) (evidences (vec i32-vec)))
+      -> (r/Result (vec BnDistribution) str)
+    (f/distribution-batch net vars evidences nil))
+
+  ;; Evaluates a batch of exact conditional queries with sparse (var . val) evidence lists in O(|E|) per query.
+  (def bn-query-batch-sparse ((net BnGraph) (vars (vec (list i64))) (evidences (vec (list (pair i64 i64)))))
+      -> (r/Result (vec BnDistribution) str)
+    (f/distribution-batch-sparse net vars evidences t))
+
+  ;; Evaluates a batch of exact unnormalized joint queries with sparse (var . val) evidence lists.
+  (def bn-joint-batch-sparse ((net BnGraph) (vars (vec (list i64))) (evidences (vec (list (pair i64 i64)))))
+      -> (r/Result (vec BnDistribution) str)
+    (f/distribution-batch-sparse net vars evidences nil))
 
   ;; Finds a MAP witness after marginalizing unrequested variables; request all unobserved nodes for MPE.
   (def bn-map ((net BnGraph) (vars (list i64)) (evidence i32-vec)) -> (r/Result BnMap str)
