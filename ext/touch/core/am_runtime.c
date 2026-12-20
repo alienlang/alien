@@ -139,7 +139,7 @@ const AmSlabConfig AM_SLAB_MAX = {
     .bc_verify_scratch_bytes = AM_BC_VERIFY_SCRATCH,
 };
 
-/* WIDGET tier: frozen <1 MiB preset (ALIEN-UI-DESIGN §3.1) sized for embedded
+/* WIDGET tier: frozen <1 MiB preset (ALIEN-UI-DESIGN sec. 3.1) sized for embedded
  * web islands, SDUI widgets, and App Clips (908,096 B LP64 release / 940,864 B
  * LP64 dev; 22/23 fresh-instance wasm32 pages with 256 KiB stack). Passes the
  * full counter.ambc Wave 1B suite with byte-identical AMBP output. */
@@ -213,39 +213,31 @@ const AmSlabConfig AM_SLAB_FEED = {
     .bc_verify_scratch_bytes = 32U   * 1024U,
 };
 
-/* Fail-closed predicate on an AmSlabConfig: non-zero, within the historical
- * worst-case ceiling, mcache_slots a power of two, mcache_max_entries
- * strictly < mcache_slots. Invalid configs are refused by
- * am_app_init_with_config() / am_app_create_with_config(). */
+static inline bool am_u32_in(uint32_t v, uint32_t lo, uint32_t hi) { return v >= lo && v <= hi; }
+
 bool am_slab_config_valid(const AmSlabConfig *cfg) {
     if (cfg == NULL) return false;
-    if (cfg->frame_arena_bytes == 0U || cfg->frame_arena_bytes > AM_FRAME_ARENA_BYTES) return false;
-    if (cfg->state_nursery_bytes == 0U || cfg->state_nursery_bytes > AM_STATE_NURSERY_BYTES) return false;
-    if (cfg->old_gen_bytes == 0U || cfg->old_gen_bytes > AM_OLD_GEN_BYTES) return false;
-    if (cfg->layout_scratch_bytes == 0U || cfg->layout_scratch_bytes > AM_LAYOUT_SCRATCH_BYTES) return false;
-    if (cfg->patch_buf_bytes < AM_AMBP_HDR_SIZE || cfg->patch_buf_bytes > AM_PATCH_BUF_BYTES) return false;
-    if (cfg->effect_buf_bytes < AM_AMEF_HDR_SIZE || cfg->effect_buf_bytes > AM_EFFECT_BUF_BYTES) return false;
-    if (cfg->tree_snapshot_bytes < 64U + sizeof(AmTNode) ||
-        cfg->tree_snapshot_bytes > AM_TREE_SNAPSHOT_BYTES ||
-        (cfg->tree_snapshot_bytes & 7U) != 0U) return false;
-    if (cfg->mmq_buf_bytes < AM_AMMQ_HDR_SIZE + 20U ||
-        cfg->mmq_buf_bytes > AM_MMQ_BUF_BYTES) return false;
-    if (cfg->mcache_slots == 0U || cfg->mcache_slots > AM_MCACHE_SLOTS) return false;
-    if ((cfg->mcache_slots & (cfg->mcache_slots - 1U)) != 0U) return false;
-    if (cfg->mcache_max_entries == 0U || cfg->mcache_max_entries >= cfg->mcache_slots) return false;
-    if (cfg->mcache_pool_bytes == 0U || cfg->mcache_pool_bytes > AM_MCACHE_POOL_BYTES) return false;
+    return am_u32_in(cfg->frame_arena_bytes, 1U, AM_FRAME_ARENA_BYTES) &&
+           am_u32_in(cfg->state_nursery_bytes, 1U, AM_STATE_NURSERY_BYTES) &&
+           am_u32_in(cfg->old_gen_bytes, 1U, AM_OLD_GEN_BYTES) &&
+           am_u32_in(cfg->layout_scratch_bytes, 1U, AM_LAYOUT_SCRATCH_BYTES) &&
+           am_u32_in(cfg->patch_buf_bytes, AM_AMBP_HDR_SIZE, AM_PATCH_BUF_BYTES) &&
+           am_u32_in(cfg->effect_buf_bytes, AM_AMEF_HDR_SIZE, AM_EFFECT_BUF_BYTES) &&
+           am_u32_in(cfg->tree_snapshot_bytes, 64U + (uint32_t)sizeof(AmTNode), AM_TREE_SNAPSHOT_BYTES) &&
+           (cfg->tree_snapshot_bytes & 7U) == 0U &&
+           am_u32_in(cfg->mmq_buf_bytes, AM_AMMQ_HDR_SIZE + 20U, AM_MMQ_BUF_BYTES) &&
+           am_u32_in(cfg->mcache_slots, 1U, AM_MCACHE_SLOTS) &&
+           (cfg->mcache_slots & (cfg->mcache_slots - 1U)) == 0U &&
+           cfg->mcache_max_entries != 0U && cfg->mcache_max_entries < cfg->mcache_slots &&
+           am_u32_in(cfg->mcache_pool_bytes, 1U, AM_MCACHE_POOL_BYTES) &&
 #ifndef ALIEN_TOUCH_RELEASE
-    if (cfg->reload_amst_bytes == 0U || cfg->reload_amst_bytes > AM_RELOAD_AMST_BYTES) return false;
+           am_u32_in(cfg->reload_amst_bytes, 1U, AM_RELOAD_AMST_BYTES) &&
 #endif
-    if (cfg->bc_max_bytes < (uint32_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES ||
-        cfg->bc_max_bytes > AM_BC_MAX_BYTES) return false;
-    if (cfg->bc_max_consts == 0U || cfg->bc_max_consts > AM_BC_MAX_CONSTS) return false;
-    if (cfg->bc_max_strs == 0U || cfg->bc_max_strs > AM_BC_MAX_STRS) return false;
-    if (cfg->code_str_arena_bytes == 0U ||
-        cfg->code_str_arena_bytes > AM_CODE_STR_ARENA_BYTES) return false;
-    if (cfg->bc_verify_scratch_bytes == 0U ||
-        cfg->bc_verify_scratch_bytes > AM_BC_VERIFY_SCRATCH) return false;
-    return true;
+           am_u32_in(cfg->bc_max_bytes, (uint32_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES, AM_BC_MAX_BYTES) &&
+           am_u32_in(cfg->bc_max_consts, 1U, AM_BC_MAX_CONSTS) &&
+           am_u32_in(cfg->bc_max_strs, 1U, AM_BC_MAX_STRS) &&
+           am_u32_in(cfg->code_str_arena_bytes, 1U, AM_CODE_STR_ARENA_BYTES) &&
+           am_u32_in(cfg->bc_verify_scratch_bytes, 1U, AM_BC_VERIFY_SCRATCH);
 }
 
 #include "am_rt_slab.h"
@@ -484,23 +476,15 @@ int am_turn_begin(AmApp *app, AmTurnKind kind) {
     t->old_watermark = app->old_gen[app->old_active].used;
     t->staged_next_effect_id = app->next_effect_id;
     t->pending_async_count = app->pending_async_count;
-    if (app->pending_async_count > 0U) {
-        am_memcpy(t->pending_async, app->pending_async,
-                  (size_t)app->pending_async_count * sizeof(AmAsyncSlot));
-    }
+    if (app->pending_async_count > 0U)
+        am_memcpy(t->pending_async, app->pending_async, (size_t)app->pending_async_count * sizeof(AmAsyncSlot));
     t->has_old_tree = app->has_tree;
     t->want_full_reset = app->force_full_reset || !app->has_tree;
     t->next_req_id = 1;
-    am_arena_reset(&app->frame);
-    am_arena_reset(&app->scratch);
-    app->mreq_count = 0;
-    app->mmq_len = 0;
-    app->staged_effect_len = 0;
+    am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
+    app->mreq_count = 0; app->mmq_len = 0; app->staged_effect_len = 0;
     AmExecCtx *ctx = &app->ctx;
-    ctx->fuel = AM_MAX_FUEL_INSTR;
-    ctx->work = AM_MAX_WORK_UNITS;
-    ctx->depth = 0;
-    ctx->trap = 0;
+    ctx->fuel = AM_MAX_FUEL_INSTR; ctx->work = AM_MAX_WORK_UNITS; ctx->depth = 0; ctx->trap = 0;
     am_ctx_setup(app, ctx, &app->code[t->staged_code_slot]);
     am_amef_begin(&t->ef, app->effect_buf, app->cfg.effect_buf_bytes);
     return AM_OK;
@@ -511,16 +495,10 @@ AM_WASM_NOINLINE void am_turn_rollback(AmApp *app) {
     app->old_gen[app->old_active].used = t->old_watermark;
     if (t->compacted) am_arena_reset(&app->old_gen[1U - app->old_active]);
     am_arena_reset(&app->nursery[1U - app->state_active]);
-    am_arena_reset(&app->frame);
-    am_arena_reset(&app->scratch);
+    am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
     if (t->staged_code_slot != app->code_active) app->code[t->staged_code_slot].loaded = false;
-    app->mreq_count = 0;
-    app->mmq_len = 0;
-    app->staged_effect_len = 0;
-    app->ctx.depth = 0;
-    t->token = 0;
-    t->state_changed = false;
-    t->compacted = false;
+    app->mreq_count = 0; app->mmq_len = 0; app->staged_effect_len = 0; app->ctx.depth = 0;
+    t->token = 0; t->state_changed = false; t->compacted = false;
     app->turn_state = AM_TURN_IDLE;
 }
 
@@ -531,24 +509,14 @@ static void env_clear(AmPatchEnvelope *p, AmMeasureEnvelope *m) {
 
 static int turn_stage_patch(AmApp *app, uint32_t patch_len, AmPatchEnvelope *out) {
     AmTurn *t = &app->turn;
-    if (t->effect_count > 0U) {
-        am_amef_finish(&t->ef, t->staged_code_epoch);
-        app->staged_effect_len = t->ef.len;
-    } else {
-        app->staged_effect_len = 0;
-    }
+    if (t->effect_count > 0U) { am_amef_finish(&t->ef, t->staged_code_epoch); app->staged_effect_len = t->ef.len; }
+    else app->staged_effect_len = 0;
     app->turn_state = AM_TURN_PATCH;
-    out->pending_token = t->token;
-    out->code_epoch = t->staged_code_epoch;
-    out->measure_env_gen = t->measure_env_gen;
-    out->patch_bytes = app->patch_buf;
-    out->patch_len = patch_len;
-    out->consumed_count = t->consumed_count;
-    out->consumed_async = app->consumed;
-    out->committed_text_rev_count = t->text_rev_count;
-    out->committed_text_revs = app->text_revs;
-    out->committed_scroll_ack_count = t->scroll_ack_count;
-    out->committed_scroll_acks = app->scroll_acks;
+    out->pending_token = t->token; out->code_epoch = t->staged_code_epoch;
+    out->measure_env_gen = t->measure_env_gen; out->patch_bytes = app->patch_buf; out->patch_len = patch_len;
+    out->consumed_count = t->consumed_count; out->consumed_async = app->consumed;
+    out->committed_text_rev_count = t->text_rev_count; out->committed_text_revs = app->text_revs;
+    out->committed_scroll_ack_count = t->scroll_ack_count; out->committed_scroll_acks = app->scroll_acks;
     return AM_STATUS_PATCH_PENDING;
 }
 
@@ -557,23 +525,14 @@ static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnv
     int rc = am_layout_run(app);
     if (rc == AM_STATUS_MEASURE_PENDING) {
         app->turn_state = AM_TURN_MEASURE;
-        out_measure->pending_token = t->token;
-        out_measure->measure_env_gen = t->measure_env_gen;
+        out_measure->pending_token = t->token; out_measure->measure_env_gen = t->measure_env_gen;
         out_measure->round = (uint16_t)t->measure_round;
-        out_measure->ammq_bytes = app->mmq_buf;
-        out_measure->ammq_len = app->mmq_len;
+        out_measure->ammq_bytes = app->mmq_buf; out_measure->ammq_len = app->mmq_len;
         return AM_STATUS_MEASURE_PENDING;
     }
-    if (rc != AM_OK) {
-        am_turn_rollback(app);
-        return rc < 0 ? rc : AM_ERR_INVALID;
-    }
+    if (rc != AM_OK) { am_turn_rollback(app); return rc < 0 ? rc : AM_ERR_INVALID; }
     int len = am_reconcile_emit(app);
-    if (len < 0) {
-        am_turn_rollback(app);
-        return len;
-    }
-    /* next_tree and the patch are self-contained: reclaim the frame arena */
+    if (len < 0) { am_turn_rollback(app); return len; }
     am_arena_reset(&app->frame);
     return turn_stage_patch(app, (uint32_t)len, out_patch);
 }
@@ -609,87 +568,64 @@ int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
 /* Event admission                                                           */
 /* ========================================================================= */
 
-static bool q4_in_env(int64_t v) {
-    return (uint64_t)v <= (uint64_t)AM_Q4_COORD_MAX;
-}
+static bool q4_in_env(int64_t v) { return (uint64_t)v <= (uint64_t)AM_Q4_COORD_MAX; }
 
 static bool vp_rec_bounds_ok(const AmEvRec *r) {
     return r->arg0 >= AM_SCALE_Q4_MIN && r->arg0 <= AM_SCALE_Q4_MAX &&
            q4_in_env(r->arg1) && q4_in_env(r->arg2) && q4_in_env(r->arg3) && q4_in_env(r->arg4);
 }
 
+static void vp_commit_base(AmTurn *t, const AmEvRec *r, uint32_t gen) {
+    t->vp.scale = (int32_t)r->arg0;
+    t->vp.w = r->arg1; t->vp.h = r->arg2;
+    t->vp.safe_top = r->arg3; t->vp.safe_bot = r->arg4;
+    t->measure_env_gen = gen;
+    t->fast_scroll_state = 1U;
+}
+
 int am_viewport_admit(AmApp *app, const AmEvRec *r) {
     AmTurn *t = &app->turn;
     uint32_t gen = r->aux_seq;
-    /* Defense in depth for callers that hand in a record which never went
-     * through am_amev_decode: every viewport dimension and inset stays in the
-     * q4 size envelope so layout arithmetic cannot overflow (R15 H-1). */
     if (!vp_rec_bounds_ok(r)) return AM_ERR_INVALID;
-    int32_t scale = (int32_t)r->arg0;
-    if (gen < t->measure_env_gen || (scale != t->vp.scale && gen <= t->measure_env_gen)) {
+    if (gen < t->measure_env_gen || ((int32_t)r->arg0 != t->vp.scale && gen <= t->measure_env_gen))
         return AM_ERR_MEASURE_ENV;
-    }
-    t->vp.scale = scale;
-    t->vp.w = r->arg1;
-    t->vp.h = r->arg2;
-    t->vp.safe_top = r->arg3;
-    t->vp.safe_bot = r->arg4;
-    t->measure_env_gen = gen;
-    t->fast_scroll_state = 1U;
+    vp_commit_base(t, r, gen);
     return AM_OK;
 }
 
-/* Wave 3 §A.5.3 paired VIEWPORT(1)+INSETS(13) geometry admission and freshness
- * fence: validates bounds, generation >= 1 && < AM_ROLLOVER_LIMIT, monotonic
- * non-regression, and rejects reusing the same committed generation with any
- * changed viewport/inset/scale field. */
+/* R15 H-1: validate viewport/insets inside the q4 size envelope. */
 int am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec) {
     AmTurn *t = &app->turn;
     if (vp_rec == NULL || in_rec == NULL ||
-        vp_rec->kind != AM_EV_VIEWPORT || in_rec->kind != AM_EV_INSETS) {
-        return AM_ERR_INVALID;
-    }
-    if (!vp_rec_bounds_ok(vp_rec) ||
+        vp_rec->kind != AM_EV_VIEWPORT || in_rec->kind != AM_EV_INSETS ||
+        !vp_rec_bounds_ok(vp_rec) ||
         !q4_in_env(in_rec->arg1) || !q4_in_env(in_rec->arg2) || !q4_in_env(in_rec->arg3)) {
         return AM_ERR_INVALID;
     }
     uint32_t gen = vp_rec->aux_seq;
-    if (gen == 0U || gen >= AM_ROLLOVER_LIMIT || in_rec->aux_seq != gen ||
-        in_rec->timestamp_ms != vp_rec->timestamp_ms) {
-        return (gen == 0U || gen >= AM_ROLLOVER_LIMIT) ? AM_ERR_MEASURE_ENV : AM_ERR_INVALID;
-    }
-    int32_t scale = (int32_t)vp_rec->arg0;
+    if (gen == 0U || gen >= AM_ROLLOVER_LIMIT) return AM_ERR_MEASURE_ENV;
+    if (in_rec->aux_seq != gen || in_rec->timestamp_ms != vp_rec->timestamp_ms) return AM_ERR_INVALID;
     if (gen < t->measure_env_gen) return AM_ERR_MEASURE_ENV;
     if (app->has_tree && gen == t->measure_env_gen) {
-        bool same = scale == t->vp.scale && vp_rec->arg1 == t->vp.w && vp_rec->arg2 == t->vp.h &&
-                    vp_rec->arg3 == t->vp.safe_top && vp_rec->arg4 == t->vp.safe_bot &&
-                    in_rec->arg1 == t->vp.safe_left && in_rec->arg2 == t->vp.safe_right &&
-                    in_rec->arg3 == t->vp.keyboard_bot;
-        if (!same) return AM_ERR_MEASURE_ENV;
+        if ((int32_t)vp_rec->arg0 != t->vp.scale || vp_rec->arg1 != t->vp.w || vp_rec->arg2 != t->vp.h ||
+            vp_rec->arg3 != t->vp.safe_top || vp_rec->arg4 != t->vp.safe_bot ||
+            in_rec->arg1 != t->vp.safe_left || in_rec->arg2 != t->vp.safe_right ||
+            in_rec->arg3 != t->vp.keyboard_bot) {
+            return AM_ERR_MEASURE_ENV;
+        }
     }
-    t->vp.scale = scale;
-    t->vp.w = vp_rec->arg1;
-    t->vp.h = vp_rec->arg2;
-    t->vp.safe_top = vp_rec->arg3;
-    t->vp.safe_bot = vp_rec->arg4;
+    vp_commit_base(t, vp_rec, gen);
     t->vp.safe_left = in_rec->arg1;
     t->vp.safe_right = in_rec->arg2;
     t->vp.keyboard_bot = in_rec->arg3;
-    t->measure_env_gen = gen;
-    t->fast_scroll_state = 1U;
     return AM_OK;
 }
 
 static uint32_t effect_cap_bit(uint32_t kind) {
-    switch (kind) {
-        case AM_EFF_TIMER:   return AM_CAP_TIMER;
-        case AM_EFF_LOG:     return AM_CAP_LOG;
-        case AM_EFF_HAPTIC:  return AM_CAP_HAPTIC;
-        case AM_EFF_HTTP:    return AM_CAP_NET;
-        case AM_EFF_STORAGE: return AM_CAP_STORAGE;
-        case AM_EFF_NATIVE:  return AM_CAP_NATIVE;
-        default:             return 0;
-    }
+    static const uint32_t bits[7] = {
+        0U, AM_CAP_TIMER, AM_CAP_LOG, AM_CAP_HAPTIC, AM_CAP_NET, AM_CAP_STORAGE, AM_CAP_NATIVE
+    };
+    return (kind < 7U) ? bits[kind] : 0U;
 }
 
 static int add_effect(AmApp *app, AmVal e) {
@@ -698,26 +634,21 @@ static int add_effect(AmApp *app, AmVal e) {
     AmCodeSlot *slot = &app->code[t->staged_code_slot];
     AmStructObj *so = (AmStructObj *)am_val_obj(ctx, e, AM_TAG_STRUCT);
     if (so == NULL || (so->type_tag >> 16) != AM_EFFECT_TYPE_ID || so->field_count != 1U) return AM_ERR_INVALID;
-    uint32_t kind = so->type_tag & 0xFFFFU;
-    if (!am_profile_effect_admitted((uint32_t)app->profile, kind)) return AM_ERR_INVALID;
-    uint32_t cap = effect_cap_bit(kind);
-    if (cap == 0U) return AM_ERR_INVALID;
+    uint32_t kind = so->type_tag & 0xFFFFU, cap = effect_cap_bit(kind);
+    if (!am_profile_effect_admitted((uint32_t)app->profile, kind) || cap == 0U) return AM_ERR_INVALID;
     if ((slot->cap_mask & cap) == 0U || (app->host_policy_mask & cap) == 0U) return AM_ERR_CAP_DENIED;
-    const uint8_t *s;
-    uint32_t l;
+    const uint8_t *s; uint32_t l;
     if (!am_val_get_str(ctx, am_struct_fields(so)[0], &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
     if (kind == AM_EFF_NATIVE) {
         int frc = am_eff_native_validate_payload(s, l);
         if (frc != AM_OK) return frc;
     }
-    if (t->staged_next_effect_id >= AM_ROLLOVER_LIMIT || t->staged_next_effect_id == 0U) return AM_ERR_EFFECT_CAP;
     bool tracks = kind == AM_EFF_TIMER || kind == AM_EFF_HTTP ||
                   kind == AM_EFF_STORAGE || kind == AM_EFF_NATIVE;
-    if (tracks && t->pending_async_count >= AM_PENDING_ASYNC_MAX) return AM_ERR_EFFECT_CAP;
-    if (app->profile == AM_PROFILE_UI_V1 &&
-        (t->ef.len > t->ef.cap || 8U + l > t->ef.cap - t->ef.len)) {
+    if (t->staged_next_effect_id >= AM_ROLLOVER_LIMIT || t->staged_next_effect_id == 0U ||
+        (tracks && t->pending_async_count >= AM_PENDING_ASYNC_MAX)) return AM_ERR_EFFECT_CAP;
+    if (app->profile == AM_PROFILE_UI_V1 && (t->ef.len > t->ef.cap || 8U + l > t->ef.cap - t->ef.len))
         return AM_ERR_OOM;
-    }
     uint32_t id = t->staged_next_effect_id;
     int rc = am_amef_add(&t->ef, id, (uint8_t)kind, s, l);
     if (rc != AM_OK) return rc;
@@ -727,8 +658,7 @@ static int add_effect(AmApp *app, AmVal e) {
         ps->kind = (uint8_t)(kind == AM_EFF_TIMER ? AM_EV_TIMER : AM_EV_EFFECT_RESULT);
         ps->id = id;
     }
-    t->staged_next_effect_id += 1U;
-    t->effect_count += 1U;
+    t->staged_next_effect_id += 1U; t->effect_count += 1U;
     return AM_OK;
 }
 
@@ -829,28 +759,36 @@ static bool async_remove(AmTurn *t, uint8_t kind, uint32_t id) {
     return false;
 }
 
-/* node_id -> committed tree index (scratch-backed open addressing). */
+/* node_id -> committed tree index + turn-local staged event HTs (scratch-backed). */
 typedef struct {
     bool      built;
     uint32_t *ht;
     uint32_t  cap;
     uint8_t  *tb;
+    uint32_t *ev_ht[3];
+    uint32_t  ev_cap;
 } NodeIdx;
 
 static uint32_t nidx_hash(uint32_t id, uint32_t mask) {
     return (id * 2654435761U) & mask;
 }
 
+uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap) {
+    uint32_t cap = 8U;
+    while (cap < n * 2U) cap <<= 1;
+    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cap);
+    if (ht != NULL) am_memset(ht, 0, 4U * (size_t)cap);
+    *out_cap = cap;
+    return ht;
+}
+
 static int nidx_build(AmApp *app, NodeIdx *ix) {
     ix->tb = app->tree_buf[app->tree_active];
     AmTreeHdr *h = am_tree_hdr(ix->tb);
     AmTNode *nodes = am_tree_nodes(ix->tb);
-    uint32_t cap = 16;
-    while (cap < h->node_count * 2U) cap <<= 1;
-    ix->ht = (uint32_t *)am_arena_alloc_raw(&app->scratch, 4U * (size_t)cap);
+    ix->ht = am_alloc_ht32(&app->scratch, h->node_count, &ix->cap);
     if (ix->ht == NULL) return AM_ERR_OOM;
-    am_memset(ix->ht, 0, 4U * (size_t)cap);
-    ix->cap = cap;
+    uint32_t cap = ix->cap;
     for (uint32_t i = 0; i < h->node_count; ++i) {
         uint32_t s = nidx_hash(nodes[i].node_id, cap - 1U);
         while (ix->ht[s] != 0U) s = (s + 1U) & (cap - 1U);
@@ -880,57 +818,123 @@ static uint32_t tnode_binding(uint8_t *tb, const AmTNode *n, uint8_t kind) {
     return 0;
 }
 
-static uint32_t staged_host_rev(const AmApp *app, const AmTNode *n) {
-    uint32_t rev = n->last_host_rev;
-    for (uint32_t i = 0; i < app->turn.staged_edit_count; ++i) {
-        if (app->staged_edit[i].old_node_id == n->node_id) rev = app->staged_edit[i].rev;
+static uint32_t staged_key(const AmApp *app, int kind, uint32_t idx) {
+    return kind == 0 ? app->staged_scroll[idx].list_id
+         : (kind == 1 ? app->staged_sv[idx].old_node_id : app->staged_edit[idx].old_node_id);
+}
+
+static uint32_t staged_probe(const AmApp *app, const uint32_t *ht, uint32_t cap, int kind, uint32_t key) {
+    uint32_t mask = cap - 1U, s = nidx_hash(key, mask);
+    while (ht[s] != 0U && staged_key(app, kind, ht[s] - 1U) != key) s = (s + 1U) & mask;
+    return s;
+}
+
+uint32_t *am_staged_ht_slot(AmApp *app, uint32_t **htp, uint32_t cap, int kind, uint32_t key) {
+    uint32_t *ht = *htp;
+    if (ht == NULL) {
+        uint32_t dummy = 0U;
+        ht = am_alloc_ht32(&app->scratch, cap >> 1, &dummy);
+        if (ht == NULL) return NULL;
+        *htp = ht;
     }
-    return rev;
+    return &ht[staged_probe(app, ht, cap, kind, key)];
+}
+
+int am_staged_ht_build(AmApp *app, int kind, uint32_t **out_ht, uint32_t *out_cap) {
+    *out_ht = NULL; *out_cap = 0U;
+    uint32_t cnt = kind == 0 ? app->turn.staged_scroll_count
+                 : (kind == 1 ? app->turn.staged_sv_count : app->turn.staged_edit_count);
+    if (cnt == 0U) return AM_OK;
+    uint32_t cap = 0U, *ht = am_alloc_ht32(&app->scratch, cnt, &cap);
+    if (ht == NULL) return AM_ERR_OOM;
+    for (uint32_t k = 0; k < cnt; ++k)
+        ht[staged_probe(app, ht, cap, kind, staged_key(app, kind, k))] = k + 1U;
+    *out_ht = ht; *out_cap = cap;
+    return AM_OK;
+}
+
+uint32_t am_staged_ht_find(const AmApp *app, const uint32_t *ht, uint32_t cap, int kind, uint32_t key) {
+    return ht != NULL ? ht[staged_probe(app, ht, cap, kind, key)] : 0U;
+}
+
+static int process_ui_event(AmApp *app, NodeIdx *ix, const AmTNode *n,
+                            const AmEvRec *r, bool fire, AmVal *state) {
+    AmTurn *t = &app->turn;
+    switch (r->kind) {
+        case AM_EV_TEXT_CHANGE: {
+            if (n->kind != AM_VIEW_TEXT_FIELD || !fire) return AM_OK;
+            uint32_t rev = r->arg1_u;
+            if (rev == 0U || rev >= AM_ROLLOVER_LIMIT || (rev & 1U) != 0U) return AM_OK;
+            uint32_t *sp = am_staged_ht_slot(app, &ix->ev_ht[2], ix->ev_cap, 2, n->node_id);
+            if (sp == NULL) return AM_ERR_OOM;
+            uint32_t prev = *sp != 0U ? app->staged_edit[*sp - 1U].rev : n->last_host_rev;
+            if (rev <= prev) return AM_OK;
+            int err = 0;
+            AmVal text = am_rt_mk_str(&app->ctx, r->str, r->str_len, &err);
+            if (err != 0) return err;
+            uint32_t idx = t->staged_edit_count++;
+            AmStagedEdit *e = &app->staged_edit[idx];
+            e->field_id = n->field_id; e->old_node_id = n->node_id; e->rev = rev; e->text = text;
+            *sp = idx + 1U;
+            AmTextRevReceipt *tr = &app->text_revs[t->text_rev_count++];
+            tr->field_id = n->field_id; tr->rev = rev;
+            return run_update(app, r, state);
+        }
+        case AM_EV_SCROLL:
+            if (n->kind == AM_VIEW_LAZY_LIST) {
+                if (r->arg4_u != n->scroll_gen) return AM_OK;
+                uint32_t *sp = am_staged_ht_slot(app, &ix->ev_ht[0], ix->ev_cap, 0, n->list_id);
+                if (sp == NULL) return AM_ERR_OOM;
+                AmStagedScroll *ss = *sp != 0U ? &app->staged_scroll[*sp - 1U] : NULL;
+                if (r->aux_seq <= (ss != NULL ? ss->sample_seq : n->last_sample_seq)) return AM_OK;
+                if (ss == NULL) { uint32_t idx = t->staged_scroll_count++; ss = &app->staged_scroll[idx]; *sp = idx + 1U; }
+                ss->list_id = n->list_id; ss->scroll_y = r->arg0; ss->velocity = r->arg2;
+                ss->sample_seq = r->aux_seq; ss->origin_gen = r->arg4_u;
+                AmScrollAckReceipt *ak = &app->scroll_acks[t->scroll_ack_count++];
+                ak->list_id = n->list_id; ak->origin_scroll_gen = r->arg4_u; ak->sample_seq = r->aux_seq;
+                return fire ? run_update(app, r, state) : AM_OK;
+            }
+            if (n->kind == AM_VIEW_SCROLL_VIEW) {
+                uint32_t *sp = am_staged_ht_slot(app, &ix->ev_ht[1], ix->ev_cap, 1, n->node_id);
+                if (sp == NULL) return AM_ERR_OOM;
+                AmStagedSv *sv = *sp != 0U ? &app->staged_sv[*sp - 1U] : NULL;
+                if (sv == NULL) { uint32_t idx = t->staged_sv_count++; sv = &app->staged_sv[idx]; *sp = idx + 1U; }
+                sv->old_node_id = n->node_id; sv->scroll_y = r->arg0;
+                return fire ? run_update(app, r, state) : AM_OK;
+            }
+            return AM_OK;
+        case AM_EV_REFRESH:
+            return (fire && (n->kind == AM_VIEW_SCROLL_VIEW || n->kind == AM_VIEW_LAZY_LIST))
+                ? run_update(app, r, state) : AM_OK;
+        case AM_EV_NATIVE_EVENT:
+            return (fire && n->kind == AM_VIEW_NATIVE) ? run_update(app, r, state) : AM_OK;
+        default:
+            return fire ? run_update(app, r, state) : AM_OK;
+    }
 }
 
 static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_ui, AmVal *state) {
     AmTurn *t = &app->turn;
-    /* Defense in depth against internal C callers that bypass
-     * am_amev_decode_profile: reject kinds outside the committed profile
-     * (notably reserved hole 10) with AM_ERR_INVALID before touching
-     * state or allocating event structs (§A.6). */
-    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) {
-        return AM_ERR_INVALID;
-    }
+    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
     switch (r->kind) {
-        case AM_EV_VIEWPORT:
-            return am_viewport_admit(app, r);
-        case AM_EV_INSETS:
-            /* Wave 3 §A.5.3: INSETS is only admitted as part of a validated
-             * [VIEWPORT, INSETS] pair in step_inner -> am_insets_admit. Direct
-             * standalone invocation fails closed. */
-            return AM_ERR_INVALID;
+        case AM_EV_VIEWPORT: return am_viewport_admit(app, r);
+        case AM_EV_INSETS:   return AM_ERR_INVALID;
         case AM_EV_DEEP_LINK:
         case AM_EV_LIFECYCLE:
-            /* §A.5.4 / Wave 26D defense in depth: step_inner already verified singleton,
-             * flags==0, has_tree, in_sync, and committed_code_epoch. */
-            if (!app->has_tree || !allow_ui || r->arg3_u != app->committed_code_epoch) {
-                return AM_ERR_INVALID;
-            }
+            if (!app->has_tree || !allow_ui || r->arg3_u != app->committed_code_epoch) return AM_ERR_INVALID;
             return run_update(app, r, state);
+        /* R15 H-8: drop stale-epoch or unmatched async completions without side effects. */
         case AM_EV_TIMER:
         case AM_EV_EFFECT_RESULT: {
-            if (r->arg3_u != app->committed_code_epoch) return AM_OK;
-            /* Only a completion for an effect committed (and so delivered)
-             * before this batch began, and still pending in it, may run
-             * update(): a forged, duplicated or replayed completion, or one
-             * naming an effect emitted earlier in this same batch, is dropped
-             * without a receipt or a state change (R15 H-8, Neon HIGH-1). */
-            if (!async_committed(app, r->kind, r->arg1_u)) return AM_OK;
-            if (!async_remove(t, r->kind, r->arg1_u)) return AM_OK;
+            if (r->arg3_u != app->committed_code_epoch ||
+                !async_committed(app, r->kind, r->arg1_u) ||
+                !async_remove(t, r->kind, r->arg1_u)) return AM_OK;
             AmAsyncReceipt *rc = &app->consumed[t->consumed_count++];
             am_memset(rc, 0, sizeof(*rc));
-            rc->kind = r->kind;
-            rc->id = r->arg1_u;
+            rc->kind = r->kind; rc->id = r->arg1_u;
             return run_update(app, r, state);
         }
-        default:
-            break;
+        default: break;
     }
     if (!allow_ui || r->arg3_u != app->committed_view_epoch) return AM_OK;
     if (r->kind == AM_EV_NAV_POP) return run_update(app, r, state);
@@ -942,72 +946,7 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
     const AmTNode *n = nidx_find(ix, r->target_node_id);
     if (n == NULL) return AM_OK;
     uint32_t bound = tnode_binding(ix->tb, n, r->kind);
-    bool fire = bound != 0U && bound == r->handler_id;
-    switch (r->kind) {
-        case AM_EV_TEXT_CHANGE: {
-            if (n->kind != AM_VIEW_TEXT_FIELD || !fire) return AM_OK;
-            uint32_t rev = r->arg1_u;
-            /* The host must reset before entering the reserved rollover range.
-             * A matching echo could otherwise commit that revision silently. */
-            if (rev == 0U || rev >= AM_ROLLOVER_LIMIT || (rev & 1U) != 0U ||
-                rev <= staged_host_rev(app, n)) return AM_OK;
-            int err = 0;
-            AmVal text = am_rt_mk_str(&app->ctx, r->str, r->str_len, &err);
-            if (err != 0) return err;
-            AmStagedEdit *e = &app->staged_edit[t->staged_edit_count++];
-            e->field_id = n->field_id;
-            e->old_node_id = n->node_id;
-            e->rev = rev;
-            e->text = text;
-            AmTextRevReceipt *tr = &app->text_revs[t->text_rev_count++];
-            tr->field_id = n->field_id;
-            tr->rev = rev;
-            return run_update(app, r, state);
-        }
-        case AM_EV_SCROLL: {
-            if (n->kind == AM_VIEW_LAZY_LIST) {
-                if (r->arg4_u != n->scroll_gen) return AM_OK;
-                AmStagedScroll *ss = NULL;
-                for (uint32_t i = 0; i < t->staged_scroll_count; ++i) {
-                    if (app->staged_scroll[i].list_id == n->list_id) ss = &app->staged_scroll[i];
-                }
-                uint32_t last = ss != NULL ? ss->sample_seq : n->last_sample_seq;
-                if (r->aux_seq <= last) return AM_OK;
-                if (ss == NULL) ss = &app->staged_scroll[t->staged_scroll_count++];
-                ss->list_id = n->list_id;
-                ss->scroll_y = r->arg0;
-                ss->velocity = r->arg2;
-                ss->sample_seq = r->aux_seq;
-                ss->origin_gen = r->arg4_u;
-                AmScrollAckReceipt *ak = &app->scroll_acks[t->scroll_ack_count++];
-                ak->list_id = n->list_id;
-                ak->origin_scroll_gen = r->arg4_u;
-                ak->sample_seq = r->aux_seq;
-                return fire ? run_update(app, r, state) : AM_OK;
-            }
-            if (n->kind == AM_VIEW_SCROLL_VIEW) {
-                AmStagedSv *sv = NULL;
-                for (uint32_t i = 0; i < t->staged_sv_count; ++i) {
-                    if (app->staged_sv[i].old_node_id == n->node_id) sv = &app->staged_sv[i];
-                }
-                if (sv == NULL) sv = &app->staged_sv[t->staged_sv_count++];
-                sv->old_node_id = n->node_id;
-                sv->scroll_y = r->arg0;
-                return fire ? run_update(app, r, state) : AM_OK;
-            }
-            return AM_OK;
-        }
-        case AM_EV_REFRESH:
-            if ((n->kind != AM_VIEW_SCROLL_VIEW && n->kind != AM_VIEW_LAZY_LIST) || !fire) {
-                return AM_OK;
-            }
-            return run_update(app, r, state);
-        case AM_EV_NATIVE_EVENT:
-            if (n->kind != AM_VIEW_NATIVE || !fire) return AM_OK;
-            return run_update(app, r, state);
-        default:
-            return fire ? run_update(app, r, state) : AM_OK;
-    }
+    return process_ui_event(app, ix, n, r, bound != 0U && bound == r->handler_id, state);
 }
 
 /* ========================================================================= */
@@ -1124,51 +1063,34 @@ static int recovery_inner(AmApp *app, AmPatchEnvelope *op, bool record, uint32_t
     AmTurn *t = &app->turn;
     const AmTreeHdr *h = am_tree_hdr(app->tree_buf[app->tree_active]);
     t->measure_env_gen = h->measure_env_gen;
-    t->vp.w = h->vp_w;
-    t->vp.h = h->vp_h;
-    t->vp.safe_top = h->vp_safe_top;
-    t->vp.safe_bot = h->vp_safe_bot;
+    t->vp.w = h->vp_w; t->vp.h = h->vp_h;
+    t->vp.safe_top = h->vp_safe_top; t->vp.safe_bot = h->vp_safe_bot;
     t->vp.scale = h->display_scale;
     if (h->env_off != 0U && h->env_off + (uint32_t)sizeof(AmWave3EnvBlock) <= h->cap) {
         const AmWave3EnvBlock *eb =
             (const AmWave3EnvBlock *)(const void *)(app->tree_buf[app->tree_active] + h->env_off);
-        t->vp.safe_left = eb->safe_left;
-        t->vp.safe_right = eb->safe_right;
-        t->vp.keyboard_bot = eb->keyboard_bot;
+        t->vp.safe_left = eb->safe_left; t->vp.safe_right = eb->safe_right; t->vp.keyboard_bot = eb->keyboard_bot;
     } else {
-        t->vp.safe_left = 0;
-        t->vp.safe_right = 0;
-        t->vp.keyboard_bot = 0;
+        t->vp.safe_left = 0; t->vp.safe_right = 0; t->vp.keyboard_bot = 0;
     }
     int len = am_reconcile_recovery(app);
-    if (len < 0) {
-        am_turn_rollback(app);
-        return len;
-    }
-    t->record_mismatch = record;
-    t->mismatch_epoch = me;
-    t->mismatch_seq = ms;
+    if (len < 0) { am_turn_rollback(app); return len; }
+    t->record_mismatch = record; t->mismatch_epoch = me; t->mismatch_seq = ms;
     return turn_stage_patch(app, (uint32_t)len, op);
 }
 
 static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
-    if (h->event_count != 1U) return AM_ERR_INVALID;
     const AmEvRec *r = &app->ev_recs[0];
-    if ((r->kind != AM_EV_TIMER && r->kind != AM_EV_EFFECT_RESULT) ||
-        r->arg3_u != app->committed_code_epoch) {
-        return AM_ERR_INVALID;
-    }
-    /* Quarantine retires exactly one issued completion: an unissued or
-     * already-consumed (kind, id) has nothing to retire and is rejected
-     * before any turn is staged (R15 H-8). */
-    if (!async_committed(app, r->kind, r->arg1_u)) return AM_ERR_INVALID;
+    if (h->event_count != 1U ||
+        (r->kind != AM_EV_TIMER && r->kind != AM_EV_EFFECT_RESULT) ||
+        r->arg3_u != app->committed_code_epoch ||
+        !async_committed(app, r->kind, r->arg1_u)) return AM_ERR_INVALID;
     am_turn_begin(app, AM_TK_QUARANTINE);
     AmTurn *t = &app->turn;
     (void)async_remove(t, r->kind, r->arg1_u);
-    AmAsyncReceipt *rc = &app->consumed[0];
-    am_memset(rc, 0, sizeof(*rc));
-    rc->kind = r->kind;
-    rc->id = r->arg1_u;
+    am_memset(&app->consumed[0], 0, sizeof(app->consumed[0]));
+    app->consumed[0].kind = r->kind;
+    app->consumed[0].id = r->arg1_u;
     t->consumed_count = 1;
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
@@ -1274,9 +1196,8 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
     if (rc != AM_OK) return rc;
     if (!app->code[app->code_active].loaded || amev == NULL) return AM_ERR_INVALID;
     AmEvHdr hdr;
-    rc = am_amev_decode_profile((uint32_t)app->profile, amev, len, &hdr, app->ev_recs,
-                                AM_MAX_EVENTS_PER_BATCH);
-    if (rc != AM_OK) return rc;
+    if ((rc = am_amev_decode_profile((uint32_t)app->profile, amev, len, &hdr, app->ev_recs,
+                                     AM_MAX_EVENTS_PER_BATCH)) != AM_OK) return rc;
     bool req_reset = (hdr.flags & AM_EV_FLAG_REQUEST_RESET) != 0U;
     bool quar = (hdr.flags & AM_EV_FLAG_QUARANTINE_ASYNC) != 0U;
     bool has_committed = app->has_tree;
@@ -1289,90 +1210,42 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
         else if (k == AM_EV_INSETS) has_insets = true;
         else if (k == AM_EV_DEEP_LINK || k == AM_EV_LIFECYCLE) has_dl = true;
     }
-    /* §A.5.4 DEEP_LINK admission (checked before quarantine/recovery/damping):
-     * must be a singleton flags-0 batch after first mount, in sync with the
-     * committed view_epoch/frame_seq, and stamped with committed_code_epoch. */
-    if (has_dl) {
-        if (hdr.event_count != 1U || hdr.flags != 0U || !has_committed || !in_sync ||
-            app->ev_recs[0].arg3_u != app->committed_code_epoch) {
-            return AM_ERR_INVALID;
-        }
-    }
-    /* §A.5.3 Wave 3 VIEWPORT(1)+INSETS(13) pair admission:
-     * - Under AM_PROFILE_WAVE3_V1, pre-first-mount and every batch carrying
-     *   VIEWPORT or INSETS must be a flags 0/REQUEST_RESET 2-record pair
-     *   [VIEWPORT, INSETS] with matching aux_seq and timestamp_ms.
-     * - Under AM_PROFILE_UI_V1, any batch carrying INSETS must likewise be
-     *   a valid [VIEWPORT, INSETS] pair (standalone VIEWPORT stays allowed
-     *   for UI_V1 compatibility). */
-    bool pair_required = (app->profile == AM_PROFILE_WAVE3_V1 &&
-                          (!has_committed || has_vp || has_insets)) ||
-                         (app->profile == AM_PROFILE_UI_V1 && has_insets);
-    bool is_insets_pair = false;
-    if (pair_required) {
-        if (quar || hdr.event_count != 2U ||
-            app->ev_recs[0].kind != AM_EV_VIEWPORT ||
-            app->ev_recs[1].kind != AM_EV_INSETS ||
-            app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-            app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
-            return AM_ERR_INVALID;
-        }
-        is_insets_pair = true;
-    }
-    /* QUARANTINE_ASYNC admission (Opus M-6): hoist the mandatory single-event
-     * check from step_quarantine() up here as defense-in-depth before dispatch.
-     * We INTENTIONALLY DO NOT demand host-sync (view_epoch / frame_seq) for
-     * quarantine: timers and effect-results arrive out-of-band from the host
-     * so acknowledging them must not be blocked by a stale UI epoch. The
-     * test_wave1b_core.c `test_effects_quarantine` suite exercises exactly
-     * this contract with view_epoch=12345 and frame_seq=678 (comment:
-     * "bypasses host-sync check") and must continue to pass all 6,812 checks.
-     * step_quarantine() still enforces kind == TIMER/EFFECT_RESULT AND
-     * arg3_u == committed_code_epoch, so adding sync here would break the
-     * documented async-ack admission contract for zero security gain. */
-    if (quar) {
-        if (hdr.event_count != 1U) return AM_ERR_INVALID;
-        return step_quarantine(app, &hdr, op);
-    }
-    if (req_reset && in_sync && hdr.event_count == 0U && has_committed) {
-        return recovery_inner(app, op, false, 0, 0);
-    }
+    if (has_dl && (hdr.event_count != 1U || hdr.flags != 0U || !has_committed || !in_sync ||
+                   app->ev_recs[0].arg3_u != app->committed_code_epoch)) return AM_ERR_INVALID;
+    bool pair_req = (app->profile == AM_PROFILE_WAVE3_V1 && (!has_committed || has_vp || has_insets)) ||
+                    (app->profile == AM_PROFILE_UI_V1 && has_insets);
+    if (pair_req && (quar || hdr.event_count != 2U ||
+                     app->ev_recs[0].kind != AM_EV_VIEWPORT || app->ev_recs[1].kind != AM_EV_INSETS ||
+                     app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+                     app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms)) return AM_ERR_INVALID;
+    /* Opus M-6: hoist mandatory single-event QUARANTINE_ASYNC check before turn staging. */
+    if (quar) return hdr.event_count == 1U ? step_quarantine(app, &hdr, op) : AM_ERR_INVALID;
+    if (req_reset && in_sync && hdr.event_count == 0U && has_committed) return recovery_inner(app, op, false, 0, 0);
     if (!in_sync && has_committed && !(req_reset && has_vp)) {
         if (app->has_mismatch && app->last_mismatch_epoch == hdr.view_epoch &&
-            app->last_mismatch_seq == hdr.last_applied_frame_seq) {
-            return AM_OK; /* damped: stale batch already recovered, nothing staged */
-        }
+            app->last_mismatch_seq == hdr.last_applied_frame_seq) return AM_OK;
         return recovery_inner(app, op, true, hdr.view_epoch, hdr.last_applied_frame_seq);
     }
-    bool allow_ui = in_sync || !has_committed;
     am_turn_begin(app, AM_TK_STEP);
     AmTurn *t = &app->turn;
     if (req_reset) t->want_full_reset = true;
     AmVal state = app->committed_state;
-    if (is_insets_pair) {
+    if (pair_req) {
         rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
         if (rc == AM_OK) rc = run_update(app, &app->ev_recs[1], &state);
-        if (rc != AM_OK) {
-            am_turn_rollback(app);
-            return rc;
-        }
     } else {
-        NodeIdx ix;
-        am_memset(&ix, 0, sizeof(ix));
-        for (uint32_t i = 0; i < hdr.event_count; ++i) {
+        bool allow_ui = in_sync || !has_committed;
+        NodeIdx ix = {0};
+        ix.ev_cap = 16U;
+        while (ix.ev_cap < hdr.event_count * 2U) ix.ev_cap <<= 1;
+        for (uint32_t i = 0; i < hdr.event_count && rc == AM_OK; ++i)
             rc = process_event(app, &ix, &app->ev_recs[i], allow_ui, &state);
-            if (rc != AM_OK) {
-                am_turn_rollback(app);
-                return rc;
-            }
-        }
     }
+    if (rc != AM_OK) { am_turn_rollback(app); return rc; }
     am_arena_reset(&app->scratch);
     if (t->fast_scroll_state == 0U && state == app->committed_state) {
         int fast_rc = AM_OK;
-        if (try_fast_intra_window_scroll(app, op, &fast_rc)) {
-            return fast_rc;
-        }
+        if (try_fast_intra_window_scroll(app, op, &fast_rc)) return fast_rc;
     }
     return am_turn_view_and_pipeline(app, state, state != app->committed_state, op, om);
 }
@@ -1410,9 +1283,7 @@ int am_app_emit_recovery_reset(AmApp *app, AmPatchEnvelope *out_patch) {
 
 static int measures_validate(AmApp *app, uint64_t token, const uint8_t *ammr, size_t len) {
     AmTurn *t = &app->turn;
-    uint16_t round;
-    uint64_t tok;
-    uint32_t gen, count;
+    uint16_t round; uint64_t tok; uint32_t gen, count;
     int rc = am_ammr_parse_header(ammr, len, &round, &tok, &gen, &count);
     if (rc != AM_OK) return rc;
     if (tok != token || round != (uint16_t)t->measure_round) return AM_ERR_INVALID;
@@ -1420,19 +1291,13 @@ static int measures_validate(AmApp *app, uint64_t token, const uint8_t *ammr, si
     if (count != app->mreq_count) return AM_ERR_INVALID;
     for (uint32_t i = 0; i < app->mreq_count; ++i) app->mreqs[i].answered = 0;
     uint32_t first = app->mreq_count > 0U ? app->mreqs[0].req_id : 0U;
-    rc = AM_OK;
     for (uint32_t i = 0; i < count && rc == AM_OK; ++i) {
         const uint8_t *p = ammr + AM_AMMR_HDR_SIZE + 12U * (size_t)i;
-        uint32_t id = am_rd_u32(p);
+        uint32_t id = am_rd_u32(p), k = id - first;
         int32_t w = am_rd_i32(p + 4), h = am_rd_i32(p + 8);
-        uint32_t k = id - first;
-        if (k >= app->mreq_count || app->mreqs[k].req_id != id || app->mreqs[k].answered != 0U) {
-            rc = AM_ERR_INVALID;
-        } else if (w < 0 || h < 0 || w > AM_Q4_COORD_MAX || h > AM_Q4_COORD_MAX) {
-            rc = AM_ERR_INVALID;
-        } else {
-            app->mreqs[k].answered = 1U;
-        }
+        if (k >= app->mreq_count || app->mreqs[k].req_id != id || app->mreqs[k].answered != 0U ||
+            !q4_in_env(w) || !q4_in_env(h)) rc = AM_ERR_INVALID;
+        else app->mreqs[k].answered = 1U;
     }
     for (uint32_t i = 0; i < app->mreq_count; ++i) app->mreqs[i].answered = 0;
     return rc;
@@ -1443,36 +1308,21 @@ int am_app_provide_measures(AmApp *app, uint64_t token, const uint8_t *ammr, siz
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
     AmTurn *t = &app->turn;
-    if (out_patch == NULL || out_measure == NULL || ammr == NULL) {
-        rc = AM_ERR_INVALID;
-    } else if (app->turn_state != AM_TURN_MEASURE || token == 0U || token != t->token) {
+    if (out_patch == NULL || out_measure == NULL || ammr == NULL ||
+        app->turn_state != AM_TURN_MEASURE || token == 0U || token != t->token) {
         rc = AM_ERR_INVALID;
     } else {
         rc = measures_validate(app, token, ammr, ammr_len);
     }
-    if (rc != AM_OK) {
-        am_app_leave(app);
-        return rc; /* turn stays MEASURE_PENDING: host retries or aborts */
-    }
+    if (rc != AM_OK) { am_app_leave(app); return rc; }
     env_clear(out_patch, out_measure);
     for (uint32_t i = 0; i < app->mreq_count; ++i) {
         const uint8_t *p = ammr + AM_AMMR_HDR_SIZE + 12U * (size_t)i;
-        uint32_t k = am_rd_u32(p) - app->mreqs[0].req_id;
-        const AmMReq *q = &app->mreqs[k];
-        AmMKey key;
-        key.font_id = q->font_id;
-        key.font_weight = q->font_weight;
-        key.max_lines = q->max_lines;
-        key.font_size_q4 = q->font_size_q4;
-        key.max_w_q4 = q->max_w_q4;
-        key.text = app->mmq_buf + q->text_off;
-        key.text_len = q->text_len;
+        const AmMReq *q = &app->mreqs[am_rd_u32(p) - app->mreqs[0].req_id];
+        AmMKey key = { q->font_id, q->font_weight, q->max_lines, q->font_size_q4,
+                       q->max_w_q4, app->mmq_buf + q->text_off, q->text_len };
         int mrc = am_mcache_insert(app, &key, am_rd_i32(p + 4), am_rd_i32(p + 8));
-        if (mrc != AM_OK) {
-            am_turn_rollback(app);
-            am_app_leave(app);
-            return mrc;
-        }
+        if (mrc != AM_OK) { am_turn_rollback(app); am_app_leave(app); return mrc; }
     }
     rc = am_turn_pipeline(app, out_patch, out_measure);
     am_app_leave(app);
@@ -1487,16 +1337,11 @@ int am_app_commit(AmApp *app, uint64_t token) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
     AmTurn *t = &app->turn;
-    if (app->turn_state != AM_TURN_PATCH || token == 0U || token != t->token) {
-        am_app_leave(app);
-        return AM_ERR_INVALID;
-    }
+    if (app->turn_state != AM_TURN_PATCH || token == 0U || token != t->token
 #ifdef AM_RT_AOT_ONLY
-    if (t->staged_code_slot != app->code_active) {
-        am_app_leave(app);
-        return AM_ERR_INVALID;
-    }
+        || t->staged_code_slot != app->code_active
 #endif
+    ) { am_app_leave(app); return AM_ERR_INVALID; }
     app->committed_measure_env_gen = t->measure_env_gen;
     app->committed_vp = t->vp;
     if (t->tree_changed) {
@@ -1516,10 +1361,7 @@ int am_app_commit(AmApp *app, uint64_t token) {
         app->committed_frame_seq = t->staged_frame_seq;
         if (t->is_full_reset) app->force_full_reset = false;
     }
-    if (t->state_changed) {
-        app->state_active ^= 1U;
-        app->committed_state = t->staged_state;
-    }
+    if (t->state_changed) { app->state_active ^= 1U; app->committed_state = t->staged_state; }
     if (t->compacted) app->old_active ^= 1U;
 #ifndef AM_RT_AOT_ONLY
     if (t->staged_code_slot != app->code_active) {
@@ -1539,12 +1381,8 @@ int am_app_commit(AmApp *app, uint64_t token) {
         app->last_mismatch_epoch = t->mismatch_epoch;
         app->last_mismatch_seq = t->mismatch_seq;
     }
-    if (t->effect_count > 0U) {
-        app->effect_len = app->staged_effect_len;
-        app->unacked_effects = true;
-    } else {
-        app->effect_len = 0;
-    }
+    app->effect_len = t->effect_count > 0U ? app->staged_effect_len : 0U;
+    if (t->effect_count > 0U) app->unacked_effects = true;
     am_arena_reset(&app->frame);
     am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
     app->stats.old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
@@ -1557,9 +1395,8 @@ int am_app_commit(AmApp *app, uint64_t token) {
 int am_app_abort(AmApp *app, uint64_t token, AmAbortReason reason) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
-    AmTurn *t = &app->turn;
     if ((app->turn_state != AM_TURN_MEASURE && app->turn_state != AM_TURN_PATCH) || token == 0U ||
-        token != t->token || (reason != AM_ABORT_VALIDATION && reason != AM_ABORT_HOST_RESET)) {
+        token != app->turn.token || (reason != AM_ABORT_VALIDATION && reason != AM_ABORT_HOST_RESET)) {
         am_app_leave(app);
         return AM_ERR_INVALID;
     }
@@ -1573,17 +1410,9 @@ int am_app_abort(AmApp *app, uint64_t token, AmAbortReason reason) {
 int am_app_read_effects(AmApp *app, const uint8_t **out_buf, uint32_t *out_len) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
-    if (out_buf == NULL || out_len == NULL) {
-        am_app_leave(app);
-        return AM_ERR_INVALID;
-    }
-    if (app->unacked_effects) {
-        *out_buf = app->effect_buf;
-        *out_len = app->effect_len;
-    } else {
-        *out_buf = NULL;
-        *out_len = 0;
-    }
+    if (out_buf == NULL || out_len == NULL) { am_app_leave(app); return AM_ERR_INVALID; }
+    *out_buf = app->unacked_effects ? app->effect_buf : NULL;
+    *out_len = app->unacked_effects ? app->effect_len : 0U;
     am_app_leave(app);
     return AM_OK;
 }
@@ -1603,17 +1432,9 @@ void am_app_get_stats(const AmApp *app, AmAppStats *out_stats) {
     out_stats->old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
 }
 
-uint32_t am_app_committed_view_epoch(const AmApp *app) {
-    return app != NULL ? app->committed_view_epoch : 0U;
-}
-
-uint32_t am_app_committed_code_epoch(const AmApp *app) {
-    return app != NULL ? app->committed_code_epoch : 0U;
-}
-
-uint32_t am_app_committed_frame_seq(const AmApp *app) {
-    return app != NULL ? app->committed_frame_seq : 0U;
-}
+uint32_t am_app_committed_view_epoch(const AmApp *app) { return app ? app->committed_view_epoch : 0U; }
+uint32_t am_app_committed_code_epoch(const AmApp *app) { return app ? app->committed_code_epoch : 0U; }
+uint32_t am_app_committed_frame_seq(const AmApp *app)  { return app ? app->committed_frame_seq : 0U; }
 
 /* ========================================================================= */
 /* Direct Native AOT Runtime Helpers (exact I_MOB 59-bit & struct semantics) */
@@ -1628,17 +1449,12 @@ static AmVal aot_rt_fail(AmExecCtx *ctx, int *err, int code) {
 /* op_id: 0=+ 1=- 2=* 3=/ 4=% 5=shl 6=shr-a 7=shr-l 8=and 9=or 10=xor
  *        11=< 12=<= 13=> 14=>= 15=min 16=max 17=abs */
 AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal av, AmVal bv, int *err) {
-    int64_t a = 0;
-    int64_t b = 0;
-    int64_t r = 0;
+    int64_t a = 0, b = 0, r = 0;
     int rc = AM_OK;
     if (!am_val_get_i64(av, &a)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
     if (op_id == 17U) {
-        if (a < 0) {
-            if (!am_mob_sub(0, a, &r)) return aot_rt_fail(ctx, err, AM_ERR_OVERFLOW);
-        } else {
-            r = a;
-        }
+        if (a < 0) { if (!am_mob_sub(0, a, &r)) return aot_rt_fail(ctx, err, AM_ERR_OVERFLOW); }
+        else r = a;
         return am_val_from_i59(r);
     }
     if (!am_val_get_i64(bv, &b)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
@@ -1662,27 +1478,19 @@ AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal av, AmVal bv, int *err)
         case 16U: r = (a > b) ? a : b; break;
         default:  return aot_rt_fail(ctx, err, AM_ERR_INVALID);
     }
-    if (rc != AM_OK) return aot_rt_fail(ctx, err, rc);
-    return am_val_from_i59(r);
+    return rc != AM_OK ? aot_rt_fail(ctx, err, rc) : am_val_from_i59(r);
 }
 
 AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal xv, AmVal lov, AmVal hiv, int *err) {
-    int64_t x = 0;
-    int64_t lo = 0;
-    int64_t hi = 0;
-    if (!am_val_get_i64(xv, &x) || !am_val_get_i64(lov, &lo) || !am_val_get_i64(hiv, &hi)) {
+    int64_t x = 0, lo = 0, hi = 0;
+    if (!am_val_get_i64(xv, &x) || !am_val_get_i64(lov, &lo) || !am_val_get_i64(hiv, &hi) || lo > hi)
         return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    }
-    if (lo > hi) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    int64_t r = (x < lo) ? lo : ((x > hi) ? hi : x);
-    return am_val_from_i59(r);
+    return am_val_from_i59((x < lo) ? lo : ((x > hi) ? hi : x));
 }
 
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err) {
     (void)err;
     if (am_val_tag(obj) != AM_TAG_STRUCT) return AM_FALSE;
-    AmObjHdr *h = am_val_obj(ctx, obj, AM_TAG_STRUCT);
-    if (h == NULL) return AM_FALSE;
-    const AmStructObj *so = (const AmStructObj *)h;
-    return am_val_from_bool(so->type_tag == expected_tag);
+    const AmStructObj *so = (const AmStructObj *)am_val_obj(ctx, obj, AM_TAG_STRUCT);
+    return am_val_from_bool(so != NULL && so->type_tag == expected_tag);
 }
