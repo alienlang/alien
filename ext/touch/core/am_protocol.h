@@ -424,14 +424,6 @@ typedef enum {
 /* Normative Property Defaults and Validation Helpers                        */
 /* ========================================================================= */
 
-static inline bool am_prop_is_i32(uint16_t prop_id) {
-    return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SCROLL_CONTENT_H;
-}
-
-static inline bool am_prop_is_str(uint16_t prop_id) {
-    return prop_id >= AM_PROP_TEXT && prop_id <= AM_PROP_TEST_ID;
-}
-
 #if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 int32_t am_prop_i32_default(uint16_t prop_id);
 bool am_prop_i32_valid(uint16_t prop_id, int32_t val);
