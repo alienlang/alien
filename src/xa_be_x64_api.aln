@@ -1435,12 +1435,13 @@
          (ir-gcd (if isr-p ir-dts (xa-be-x64-gcd-opts ir-dts fr cmod1 (nth 2 st3) gcd-cold-m sz-p)))
          (ccw-res (if (or isr-p leaf-cabi-p) (cons ir-gcd (nth 2 st3))
                     (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3))))
-         (sw-res (if (or isr-p leaf-cabi-p) ccw-res
-                   (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res))))
-         (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep))))
-         (ir-zcw (if (or isr-p leaf-cabi-p rt-p (not (xa-cmod-o2-p cmod1))) (car fx-res)
-                   (xa-be-x64-zero-cs-call-wrap (car fx-res) air-l-fn fr clo-self-vids has-sw has-fp-get has-eh mv-ret-p (cdr fx-res))))
-         (ir-dead0 (xa-be-x64-drop-dead-blks ir-zcw nil))
+         (ir-zcw (if (or isr-p leaf-cabi-p rt-p (not (xa-cmod-o2-p cmod1))) (car ccw-res)
+                   (xa-be-x64-zero-cs-call-wrap (car ccw-res) air-l-fn fr clo-self-vids has-sw has-fp-get has-eh mv-ret-p (cdr ccw-res))))
+         (zcw-ok (not (eq ir-zcw (car ccw-res))))
+         (sw-res (if (or isr-p leaf-cabi-p zcw-ok) (cons ir-zcw (cdr ccw-res))
+                   (xa-be-x64-shrink-wrap-ex ir-zcw air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res))))
+         (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (or zcw-ok (not (eq ir-rcs ir-peep)))))
+         (ir-dead0 (xa-be-x64-drop-dead-blks (car fx-res) nil))
          (ir-dead (if (or isr-p leaf-cabi-p) ir-dead0 (xa-be-x64-guard-sink ir-dead0 (cdr fx-res))))
          (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
