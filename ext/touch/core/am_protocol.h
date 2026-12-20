@@ -564,50 +564,41 @@ static inline uint32_t am_lazy_worst_vis_rows(uint32_t total, int32_t viewport_h
     return (uint32_t)w;
 }
 
-static inline int64_t am_lazy_logical_base_q4(int64_t window_origin_y_q4,
-                                              int64_t window_span_q4,
-                                              int64_t content_h_q4,
-                                              int64_t display_scale_q4) {
+#if defined(AM_COLD_OUTLINE)
+int64_t am_lazy_logical_base_q4(int64_t window_origin_y_q4, int64_t window_span_q4,
+                                int64_t content_h_q4, int64_t display_scale_q4);
+bool am_lazy_is_viewport_covered(int64_t y, int64_t content_h_q4, int64_t list_frame_h_q4,
+                                 int64_t logical_base_y_q4, int64_t s_phys,
+                                 int64_t window_origin_y_q4, int64_t window_span_q4);
+#endif
+#if !defined(AM_COLD_OUTLINE) || defined(AM_NATIVE_OUTLINE_IMPL)
+AM_COLD_LINK int64_t am_lazy_logical_base_q4(int64_t window_origin_y_q4, int64_t window_span_q4,
+                                             int64_t content_h_q4, int64_t display_scale_q4) {
     int64_t s_phys = am_lazy_phys_surface_q4(display_scale_q4);
-    if (content_h_q4 <= s_phys) {
-        return 0;
-    }
-    /* Every term saturates: hosts may call this on wire values before every
-     * range check has run, and validated inputs never saturate, so the result
-     * is unchanged on every legal frame (R15 H-2). */
+    if (content_h_q4 <= s_phys) return 0;
     int64_t max_base = am_sat_sub_i64(content_h_q4, s_phys);
     int64_t ideal = am_sat_sub_i64(window_origin_y_q4,
                                    am_sat_sub_i64(s_phys, window_span_q4) / 2);
     return am_clamp_i64(ideal, 0, max_base);
 }
 
-/* Shared coverage predicate used identically by Pass 1, Pass 2, and drag callbacks.
- * Sums saturate so arbitrary int64 inputs are well defined (R15 H-2). */
-static inline bool am_lazy_is_viewport_covered(int64_t y,
-                                               int64_t content_h_q4,
-                                               int64_t list_frame_h_q4,
-                                               int64_t logical_base_y_q4,
-                                               int64_t s_phys,
-                                               int64_t window_origin_y_q4,
-                                               int64_t window_span_q4) {
+AM_COLD_LINK bool am_lazy_is_viewport_covered(int64_t y, int64_t content_h_q4, int64_t list_frame_h_q4,
+                                              int64_t logical_base_y_q4, int64_t s_phys,
+                                              int64_t window_origin_y_q4, int64_t window_span_q4) {
     int64_t max_scroll = am_sat_sub_i64(content_h_q4, list_frame_h_q4);
     if (max_scroll < 0) max_scroll = 0;
-    if (y < 0 || y > max_scroll) {
-        return false;
-    }
+    if (y < 0 || y > max_scroll) return false;
     int64_t y_end = am_sat_add_i64(y, list_frame_h_q4);
     int64_t need_start = am_clamp_i64(y, 0, content_h_q4);
     int64_t need_end = am_clamp_i64(y_end, 0, content_h_q4);
-    if (need_start >= need_end) {
-        return true;
-    }
+    if (need_start >= need_end) return true;
     bool surface_ok = (content_h_q4 <= s_phys) ||
-                      (y >= logical_base_y_q4 &&
-                       y_end <= am_sat_add_i64(logical_base_y_q4, s_phys));
+                      (y >= logical_base_y_q4 && y_end <= am_sat_add_i64(logical_base_y_q4, s_phys));
     bool window_ok = (need_start >= window_origin_y_q4 &&
                       need_end <= am_sat_add_i64(window_origin_y_q4, window_span_q4));
     return surface_ok && window_ok;
 }
+#endif
 
 #ifdef __cplusplus
 }

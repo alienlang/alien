@@ -17,15 +17,25 @@
 extern "C" {
 #endif
 
-/* Under -DAM_WASM_OUTLINE_HELPERS (used only by ext/touch/web/build_wasm.aln),
- * shared helper bodies are emitted once in am_codec.c (AM_WASM_OUTLINE_IMPL)
- * and declared extern in sibling TUs so LLVM -Oz -flto never duplicates 30
- * TU-private static copies across Wasm32 object files. Native builds remain
- * 100% static inline with zero codegen change. */
+/* Under -DAM_WASM_OUTLINE_HELPERS (used by ext/touch/web/build_wasm.aln),
+ * Wasm32 shared helpers are emitted once in am_codec.c (AM_WASM_OUTLINE_IMPL).
+ * Under explicit -DAM_NATIVE_OUTLINE_HELPERS, selected large cold helpers are
+ * emitted once in am_runtime.c (AM_NATIVE_OUTLINE_IMPL) while all hot per-node
+ * and per-value accessors remain static inline. Default native builds keep
+ * every helper static inline regardless of -O2/-Os so mixed-TU links stay safe. */
+#if defined(AM_WASM_OUTLINE_HELPERS) && defined(AM_NATIVE_OUTLINE_HELPERS)
+#  error "Define only one of AM_WASM_OUTLINE_HELPERS or AM_NATIVE_OUTLINE_HELPERS"
+#endif
 #if defined(AM_WASM_OUTLINE_HELPERS)
 #  define AM_OUT_LINK
 #else
 #  define AM_OUT_LINK static inline
+#endif
+#if defined(AM_NATIVE_OUTLINE_HELPERS) && !defined(__wasm__)
+#  define AM_COLD_OUTLINE 1
+#  define AM_COLD_LINK
+#else
+#  define AM_COLD_LINK static inline
 #endif
 
 /* ========================================================================= */
@@ -36,51 +46,50 @@ extern "C" {
  * (<= 64 B covers >95% of touch props, binds, strings & vecs) while letting
  * large buffers use compiler/libc SIMD. Freestanding Wasm32 (-fno-builtin /
  * -DAM_NO_HOST_ALLOC) retains compact zero-import byte loops. */
-#if !defined(__wasm__) && !defined(AM_NO_HOST_ALLOC) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(__wasm__) && !defined(AM_NO_HOST_ALLOC) && defined(__STDC_HOSTED__) && (__STDC_HOSTED__ == 1) && (defined(__clang__) || defined(__GNUC__))
 static inline void *am_memcpy(void *dst, const void *src, size_t n) {
+#if defined(__OPTIMIZE_SIZE__)
+    if (n != 0) __builtin_memcpy(dst, src, n);
+    return dst;
+#else
     if (__builtin_constant_p(n)) {
         if (n != 0) __builtin_memcpy(dst, src, n);
         return dst;
     }
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    while (n >= 8U) {
-        __builtin_memcpy(d, s, 8U);
-        d += 8U; s += 8U; n -= 8U;
-    }
+    while (n >= 8U) { __builtin_memcpy(d, s, 8U); d += 8U; s += 8U; n -= 8U; }
     if (n >= 4U) { __builtin_memcpy(d, s, 4U); d += 4U; s += 4U; n -= 4U; }
     if (n >= 2U) { __builtin_memcpy(d, s, 2U); d += 2U; s += 2U; n -= 2U; }
     if (n != 0U) *d = *s;
     return dst;
+#endif
 }
 
 static inline void *am_memmove(void *dst, const void *src, size_t n) {
     if (n != 0) __builtin_memmove(dst, src, n);
     return dst;
 }
-
 static inline void *am_memset(void *dst, int v, size_t n) {
     if (n != 0) __builtin_memset(dst, v, n);
     return dst;
 }
 
 static inline int am_memcmp(const void *a, const void *b, size_t n) {
-    if (__builtin_constant_p(n)) {
-        return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
-    }
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
+#if defined(__OPTIMIZE_SIZE__)
+    return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
+#else
+    if (__builtin_constant_p(n)) return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
     while (n >= 8U) {
         uint64_t va, vb;
-        __builtin_memcpy(&va, pa, 8U);
-        __builtin_memcpy(&vb, pb, 8U);
+        __builtin_memcpy(&va, pa, 8U); __builtin_memcpy(&vb, pb, 8U);
         if (va != vb) break;
         pa += 8U; pb += 8U; n -= 8U;
     }
-    for (size_t i = 0; i < n; ++i) {
-        if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
-    }
+    for (size_t i = 0; i < n; ++i) if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
     return 0;
+#endif
 }
 #else
 #if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__) && defined(__wasm_bulk_memory__)
@@ -177,9 +186,8 @@ static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
 /* Explicit little-endian wire readers/writers (zero unaligned struct casts) */
 /* ========================================================================= */
 
-#if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__)
-/* Wasm32 linear memory is little-endian with native unaligned 16/32/64-bit loads/stores;
- * __builtin_memcpy emits single i32/i64 load/store instructions with zero UB or aliasing issues. */
+#if (defined(AM_WASM_AOT_ONLY) && defined(__wasm32__)) || (!defined(__wasm__) && defined(__OPTIMIZE_SIZE__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (defined(__clang__) || defined(__GNUC__)))
+/* Little-endian unaligned loads/stores via __builtin_memcpy (zero UB/aliasing issues). */
 static inline uint16_t am_rd_u16(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
 static inline uint32_t am_rd_u32(const uint8_t *p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
 static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
@@ -254,10 +262,16 @@ static inline void am_wr_i64(uint8_t *p, int64_t v) {
 /* Strict length-delimited RFC 3629 UTF-8 validation (allows embedded U+0000)*/
 /* ========================================================================= */
 
-#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+#if defined(AM_WASM_OUTLINE_HELPERS) || defined(AM_COLD_OUTLINE)
 bool am_utf8_valid(const uint8_t *s, size_t len);
+#endif
+#if (defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)) || (defined(AM_COLD_OUTLINE) && !defined(AM_NATIVE_OUTLINE_IMPL))
+#else
+#if defined(AM_COLD_OUTLINE)
+AM_COLD_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
 #else
 AM_OUT_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
+#endif
     size_t i = 0;
     while (i < len) {
         uint8_t b0 = s[i];
@@ -445,38 +459,28 @@ static inline int am_mob_shr_log(int64_t a, int64_t s, int64_t *out) {
  * (d > 0), implemented with portable 32-bit limbs (zero __int128 dependency,
  * zero overflow UB). Caller ensures quotient fits in uint64_t.
  */
-static inline uint64_t am_muldiv_floor_u64(uint64_t a, uint64_t b, uint64_t d) {
-    uint64_t a_lo = a & 0xFFFFFFFFULL;
-    uint64_t a_hi = a >> 32;
-    uint64_t b_lo = b & 0xFFFFFFFFULL;
-    uint64_t b_hi = b >> 32;
-
-    uint64_t p0 = a_lo * b_lo;
-    uint64_t p1 = a_lo * b_hi;
-    uint64_t p2 = a_hi * b_lo;
-    uint64_t p3 = a_hi * b_hi;
-
+#if defined(AM_COLD_OUTLINE)
+uint64_t am_muldiv_floor_u64(uint64_t a, uint64_t b, uint64_t d);
+#endif
+#if !defined(AM_COLD_OUTLINE) || defined(AM_NATIVE_OUTLINE_IMPL)
+AM_COLD_LINK uint64_t am_muldiv_floor_u64(uint64_t a, uint64_t b, uint64_t d) {
+    uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32;
+    uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32;
+    uint64_t p0 = a_lo * b_lo, p1 = a_lo * b_hi, p2 = a_hi * b_lo, p3 = a_hi * b_hi;
     uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
     uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
     uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-
-    if (hi == 0) {
-        return lo / d;
-    }
-    /* Long division of 128-bit (hi:lo) by d using binary restoring division. */
-    uint64_t q = 0;
-    uint64_t rem = hi % d;
+    if (hi == 0) return lo / d;
+    uint64_t q = 0, rem = hi % d;
     for (int i = 63; i >= 0; --i) {
         uint64_t bit = (lo >> (unsigned)i) & 1ULL;
         bool carry = (rem >> 63) != 0;
         rem = (rem << 1) | bit;
-        if (carry || rem >= d) {
-            rem -= d;
-            q |= (1ULL << (unsigned)i);
-        }
+        if (carry || rem >= d) { rem -= d; q |= (1ULL << (unsigned)i); }
     }
     return q;
 }
+#endif
 
 static inline int64_t am_clamp_i64(int64_t x, int64_t lo, int64_t hi) {
     if (x < lo) return lo;
