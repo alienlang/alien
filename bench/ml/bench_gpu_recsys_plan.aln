@@ -54,7 +54,8 @@
 
 ;; Spawns the reference worker and connects to its socket; returns (proc . fd).
 (def- pt-start! ((py str) (sock str)) -> (pair i64 i64) (!io !net !exec !try)
-  (let* ((ph (proc-spawn (list py "bench/ml/bench_gpu_recsys_ref_pt.py" "--worker" sock)))
+  (let* ((ref-pt (sh/getenv-or "ALIEN_RECSYS_REF_PT" "bench/ml/bench_gpu_recsys_ref_pt.py"))
+         (ph (proc-spawn (list py ref-pt "--worker" sock)))
          (line (strx/trim (proc-read-line ph))))
     (if (not (strx/starts-with line "READY "))
       (error (cat "PyTorch worker failed READY handshake: " line))
@@ -698,7 +699,10 @@
          (parity-only (equal (flag-or argv "--parity-only" "0") "1"))
          (reps (if parity-only 0 reps))
          (tmpdir (sh/mktemp-dir "bench-gpu-recsys"))
-         (rt-bin (must-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (env-rt (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (rt-bin (if (and (fx> (len env-rt) 0) (sh/file-p env-rt))
+                   env-rt
+                   (must-ok "build daemon" (rt/rt-build-daemon "." nil))))
          (sess (start-cuda-daemon! rt-bin tmpdir))
          (pt (pt-start! py (sh/path-join tmpdir "pt.sock")))
          (r (xa-try

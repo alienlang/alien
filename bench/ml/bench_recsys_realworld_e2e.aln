@@ -1514,21 +1514,33 @@
                                                         (ckpt-sf-to-serve-flat sf-v1 nt vocab d din bot-dims top-dims))))
          (_sv2 (must "save v2" (mdata/save-infer-bundle v2-dir "DLRM" 2 cfg-map
                                                         (ckpt-sf-to-serve-flat sf-v2 nt vocab d din bot-dims top-dims))))
-         (srv-bin (sh/path-join workdir "serve_recsys_bin"))
+         (env-srv (sh/getenv-or "ALIEN_SERVE_BIN" ""))
+         (env-cli (sh/getenv-or "ALIEN_SOAK_CLIENT_BIN" ""))
+         (_chk-srv (if (and (fx> (len env-srv) 0) (not (sh/file-p env-srv)))
+                     (error (cat "FATAL: ALIEN_SERVE_BIN points to missing file: " env-srv)) t))
+         (_chk-cli (if (and (fx> (len env-cli) 0) (not (sh/file-p env-cli)))
+                     (error (cat "FATAL: ALIEN_SOAK_CLIENT_BIN points to missing file: " env-cli)) t))
+         (srv-bin (if (fx> (len env-srv) 0) env-srv (sh/path-join workdir "serve_recsys_bin")))
          (cli-src (sh/path-join workdir "soak_client.aln"))
-         (cli-bin (sh/path-join workdir "soak_client_bin"))
-         (_wc (write-file cli-src (soak-client-source)))
-         (r-bsrv (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
-                                                "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) ""))
-         (_c1 (assert-true (cat "compile serve_recsys: " (at r-bsrv 2)) (fx= (at r-bsrv 0) 0)))
-         (r-bcli (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
-                                                "--file" cli-src "--bin" cli-bin) ""))
-         (_c2 (assert-true (cat "compile soak_client: " (at r-bcli 2)) (fx= (at r-bcli 0) 0)))
+         (cli-bin (if (fx> (len env-cli) 0) env-cli (sh/path-join workdir "soak_client_bin")))
+         (_c1 (if (equal srv-bin env-srv) t
+                (let ((r-bsrv (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                             "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) "")))
+                  (assert-true (cat "compile serve_recsys: " (at r-bsrv 2)) (fx= (at r-bsrv 0) 0)))))
+         (_c2 (if (equal cli-bin env-cli) t
+                (let* ((_wc (write-file cli-src (soak-client-source)))
+                       (r-bcli (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                              "--file" cli-src "--bin" cli-bin) "")))
+                  (assert-true (cat "compile soak_client: " (at r-bcli 2)) (fx= (at r-bcli 0) 0)))))
+         (rt-bin-d (resolve-rt-bin!))
          (pfile (sh/path-join workdir "serve.port"))
          (pidf (sh/path-join workdir "serve.pid"))
-         (launch-cmd (cat "echo $$ > '" pidf "'; exec '" srv-bin "' --port 0 --bundle '" v1-dir
-                          "' --workers 2 --engine fused --max-batch 32 --max-queue 512 --port-file '" pfile "'"))
-         (ph (proc-spawn (list "/bin/sh" "-c" launch-cmd)))
+         ;; Pass every path via argv to /bin/sh (zero shell string interpolation; safe for quotes/spaces).
+         (ph (proc-spawn (list "/bin/sh" "-c" "echo $$ > \"$1\"; shift; exec \"$@\"" "_"
+                               pidf srv-bin "--port" "0" "--bundle" v1-dir
+                               "--rt-bin" rt-bin-d "--enable-admin" "--workers" "2"
+                               "--engine" "fused" "--max-batch" "32" "--max-queue" "512"
+                               "--port-file" pfile)))
          (n-bodies (if (fx< n-va 256) n-va 256))
          (bodies (build-soak-bodies-loop va-sp 0 n-bodies nil))
          (bf (sh/path-join workdir "soak_bodies.txt"))
@@ -1581,11 +1593,13 @@
 (def- map-f64->str ((xs (list f64)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (map-f64->str (cdr xs) (cons (f64->str (car xs)) acc))))
 
-;; Resolves the alien-ml-rt daemon binary path.
+;; Resolves the alien-ml-rt daemon binary path (fails closed if explicit ALIEN_ML_RT_BIN is missing).
 (def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
   (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (cond
-      ((and (fx> (len env-b) 0) (sh/file-p env-b)) env-b)
+      ((fx> (len env-b) 0)
+       (if (sh/file-p env-b) env-b
+         (error (cat "FATAL: ALIEN_ML_RT_BIN points to missing file: " env-b))))
       ((sh/file-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
       (t (must "rt-build-daemon" (rt/rt-build-daemon "ext/ml" t))))))
 
@@ -1763,8 +1777,8 @@
 ;; Runs all 4 stages (A, B, C, D) with leak-free cleanup of GPU session and temp workdir on any error.
 (def- run-realworld-e2e! ((backend str) (out-json str) (py-bin str) (skip-pt bool) (quick-p bool))
   -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((workdir (sh/mktemp-dir "m2_realworld_e2e_"))
-         (rt-bin (resolve-rt-bin!))
+  (let* ((rt-bin (resolve-rt-bin!))
+         (workdir (sh/mktemp-dir "m2_realworld_e2e_"))
          (bot-dims (list 32 16))
          (top-dims (list 64 32 1))
          (d 16)
@@ -1792,8 +1806,12 @@
                           (pt-json
                             (if skip-pt nil
                               (let* ((pt-out (sh/path-join workdir "pt_res.json"))
+                                     (env-pts (sh/getenv-or "ALIEN_RW_PT_SCRIPT" ""))
+                                     (_chk-pts (if (and (fx> (len env-pts) 0) (not (sh/file-p env-pts)))
+                                                 (error (cat "FATAL: ALIEN_RW_PT_SCRIPT points to missing file: " env-pts)) t))
+                                     (pt-script (if (fx> (len env-pts) 0) env-pts "bench/ml/bench_recsys_realworld_e2e_pt.py"))
                                      (r-pt (sh/exec-timeout 300 nil
-                                             (list py-bin "bench/ml/bench_recsys_realworld_e2e_pt.py"
+                                             (list py-bin pt-script
                                                    "--workdir" workdir "--device" backend "--out-json" pt-out) "")))
                                 (assert-true (cat "PyTorch parity script failed: " (at r-pt 2)) (fx= (at r-pt 0) 0))
                                 (must "parse pt json" (sj/decode (read-file pt-out))))))
@@ -1813,8 +1831,12 @@
       (error (str (at tr-all 1)))
       (progn (print "REALWORLD_RECSYS_E2E_ALL_PASSED") 0))))
 
+;; POSIX-safe single-quoted shell argument helper.
+(def- shell-quote ((arg str)) -> str
+  (cat "'" (s/replace-all arg "'" "'\"'\"'") "'"))
+
 ;; Formats the complete E2E benchmark results JSON payload.
-(def- format-results-json ((backend str) (git-sha str) (epochs i64) (h-epochs i64)
+(def- format-results-json ((backend str) (git-sha str) (out-json-label str) (epochs i64) (h-epochs i64)
                            (dlrm-ms f64) (hstu-ms f64) (d-ep-ms f64) (h-ep-ms f64)
                            (sm-init rm/MetricsSummary) (sm-v1 rm/MetricsSummary) (d-losses (list f64))
                            (h-init (list f64)) (h-fin (list f64)) (h-losses (list f64))
@@ -1825,15 +1847,22 @@
   (let* ((pt-d (get pt-json "dlrm"))
          (pt-h (get pt-json "hstu"))
          (pt-d-ep-ms (jnum (get pt-d "epoch_wall_ms")))
-         (pt-h-ep-ms (jnum (get pt-h "epoch_wall_ms"))))
+         (pt-h-ep-ms (jnum (get pt-h "epoch_wall_ms")))
+         (repro-out (if (fx> (len out-json-label) 0) out-json-label "bench/ml/results_recsys_realworld_e2e.json"))
+         (repro-str (cat "./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e && /tmp/bench_rw_e2e --backend "
+                         (shell-quote backend) " --out-json " (shell-quote repro-out))))
     (cat
       "{\n"
       "  \"suite\": \"recsys_realworld_e2e_v1\",\n"
-      "  \"git_commit\": \"" git-sha "\",\n"
-      "  \"backend\": \"" backend "\",\n"
-      "  \"pytorch_device\": \"" (str (get pt-json "device")) "\",\n"
-      "  \"torch_version\": \"" (str (get pt-json "torch_version")) "\",\n"
-      "  \"repro_cmd\": \"./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e && /tmp/bench_rw_e2e --backend cuda --out-json bench/ml/results_a100_recsys_realworld_e2e.json\",\n"
+      "  \"benchmark_status\": \"provisional_offline_host_pytorch\",\n"
+      "  \"git_commit\": " (sj/encode git-sha) ",\n"
+      "  \"backend\": " (sj/encode backend) ",\n"
+      "  \"gpu\": " (sj/encode (str (map-get-or pt-json "gpu" "unknown"))) ",\n"
+      "  \"compute_capability\": " (sj/encode (str (map-get-or pt-json "compute_capability" "unknown"))) ",\n"
+      "  \"cuda_version\": " (sj/encode (str (map-get-or pt-json "cuda_version" "unknown"))) ",\n"
+      "  \"pytorch_device\": " (sj/encode (str (get pt-json "device"))) ",\n"
+      "  \"torch_version\": " (sj/encode (str (get pt-json "torch_version"))) ",\n"
+      "  \"repro_cmd\": " (sj/encode repro-str) ",\n"
       "  \"stage_a_dlrm_v2\": {\n"
       "    \"dataset\": \"synthetic_criteo_zipf115\",\n"
       "    \"warmup_epochs\": 1,\n"
@@ -1958,8 +1987,10 @@
     (assert-true "HSTU AUC parity <= 0.003" (f64-le h-auc-diff 0.003))
     (assert-true "HSTU NDCG@10 parity <= 1e-4" (f64-le h-ndcg-diff 1.0e-4))
     (if (fx> (len out-json) 0)
-      (let* ((git-sha (current-git-commit))
-             (body (format-results-json backend git-sha epochs h-epochs dlrm-ms hstu-ms d-ep-ms h-ep-ms
+      (let* ((env-sha (sh/getenv-or "ALIEN_GIT_COMMIT" ""))
+             (git-sha (if (fx> (len env-sha) 0) env-sha (current-git-commit)))
+             (out-lbl (sh/getenv-or "ALIEN_RW_REPRO_OUT" out-json))
+             (body (format-results-json backend git-sha out-lbl epochs h-epochs dlrm-ms hstu-ms d-ep-ms h-ep-ms
                                         sm-init sm-v1 d-losses h-init h-fin h-losses sb q-i8 q-i4
                                         i8-delta i4-delta sd pt-json d-ll-diff d-auc-diff
                                         h-ll-diff h-auc-diff h-ndcg-diff)))
