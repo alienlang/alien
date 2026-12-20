@@ -1199,14 +1199,14 @@
                  5 (fx+ pos 1) '(7) 1 2))))
       (seq-prefill-draft! sess ed et (cdr toks) (fx+ pos 1)))))
 
-;; Regresses MEDIUM-2: batched vs sequential Q4 draft prefill KV parity on alternating ordinary + 1e-39f rows.
+;; Regresses batched vs sequential Q4 draft prefill KV parity on alternating ordinary + 1e-39f + 1e-30f rows.
 (def- check-r2-mixed-prefill-shape! ((sess rt/RtSession) (tag str) (d i64) (nh i64) (nk i64)
-                                     (ff i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+                                     (ff i64) (seed i64) (use-wp bool)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((cfg (mdl/make-infermodelconfig 'llama 2 nh nk d 32 ff 8 16 1.0e-5 10000.0 0 '(7) nil))
          (p0 (llama/llama-init-params (llama/make-llamaconfig 8 d ff 2 nh nk 16 1.0e-5 10000.0 nil) seed))
          (ek "model.embed_tokens.weight")
          (e1 (patch-tensor-range (get p0 ek) (fx* 2 d) (fx* 3 d) 1.0e-39))
-         (e2 (patch-tensor-range e1 (fx* 4 d) (fx* 5 d) 1.0e-39))
+         (e2 (patch-tensor-range e1 (fx* 4 d) (fx* 5 d) 1.0e-30))
          (p (put p0 ek e2))
          (prompt '(1 2 3 4 5))
          (ed-b (assert-ok "r2b db" (eng/infer-engine-init-live! sess cfg p 'q4_g32 4 8 nil)))
@@ -1214,6 +1214,9 @@
          (ed-s (assert-ok "r2b ds" (eng/infer-engine-init-live! sess cfg p 'q4_g32 4 8 nil)))
          (et-s (assert-ok "r2b ts" (eng/infer-engine-init-live! sess cfg p 'none 4 8 nil)))
          (wdb (car (eng/inferengine-weight-snaps ed-b))) (wtb (car (eng/inferengine-weight-snaps et-b)))
+         (wds (car (eng/inferengine-weight-snaps ed-s)))
+         (pk-b (if use-wp (wpack-q4-layers! sess (eng/weightsnapshot-weights wdb) cfg 0 2 nil) nil))
+         (pk-s (if use-wp (wpack-q4-layers! sess (eng/weightsnapshot-weights wds) cfg 0 2 nil) nil))
          (_rb (assert-ok "r2b batch" (sf/spec-run-in-daemon! sess
                 (eng/weightsnapshot-weights wdb) (eng/weightsnapshot-plan wdb)
                 (eng/inferengine-k-pools ed-b) (eng/inferengine-v-pools ed-b) '(0 1) 8 0 prompt
@@ -1222,17 +1225,23 @@
          (_rs (seq-prefill-draft! sess ed-s et-s prompt 0))
          (k0b (kv-layer-bytes! sess ed-b 0)) (k0s (kv-layer-bytes! sess ed-s 0))
          (k1b (kv-layer-bytes! sess ed-b 1)) (k1s (kv-layer-bytes! sess ed-s 1))
-         (lbl (cat "r2b " tag " d=" (str d))))
+         (lbl (cat "r2b " tag " d=" (str d) " ff=" (str ff) (if use-wp " wpq4" " unpk"))))
     (assert-eq (cat lbl " L0 KV batched==seq") k0s k0b)
     (assert-eq (cat lbl " L1 KV batched==seq") k1s k1b)
+    (free-all-hs! sess pk-b) (free-all-hs! sess pk-s)
     (assert-ok "td" (eng/infer-engine-teardown! ed-b)) (assert-ok "td" (eng/infer-engine-teardown! et-b))
     (assert-ok "td" (eng/infer-engine-teardown! ed-s)) (assert-ok "td" (eng/infer-engine-teardown! et-s))
     t))
 
-;; Runs batched vs sequential Q4 draft prefill KV parity for d=128 (VNNI/non-VNNI) and d=96 (d%128!=0).
+;; Runs batched vs sequential Q4 draft prefill KV parity across d=128, d=96, and threshold-crossing d=96,ff=1376.
 (def- check-r2-mixed-prefill! ((sess rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
-  (check-r2-mixed-prefill-shape! sess tag 128 4 2 256 53)
-  (check-r2-mixed-prefill-shape! sess tag 96 3 3 96 54)
+  (check-r2-mixed-prefill-shape! sess tag 128 4 2 256 53 nil)
+  (check-r2-mixed-prefill-shape! sess tag 96 3 3 96 54 nil)
+  ;; Threshold-crossing shape: d*ff = 96*1376 = 132096 >= 131072 so 8T launches multi-threaded workers.
+  (check-r2-mixed-prefill-shape! sess tag 96 3 3 1376 55 nil)
+  (if (probe-wpack-supported! sess "q4_g32")
+    (check-r2-mixed-prefill-shape! sess tag 96 3 3 1376 55 t)
+    t)
   t)
 
 ;; Runs one N=K=32, M=4 QGEMM q4_g32 extreme-scale case (exercising packed RT_WPQ4_UKR) vs unpacked.
@@ -1267,35 +1276,39 @@
     (free-all-hs! s8 (list rp4 wp ru4 hsc hqw ha4))
     t))
 
-;; Replaces one q4_g32 weight in mw with custom (qbyte, sc-vec), returning (new-mw . extra-handles).
-(def- override-q4-weight! ((s8 rt/RtSession) (mw mdl/ModelWeights) (key str) (qbyte i64)
-                           (sc-vec f32-vec)) -> (pair mdl/ModelWeights (list i64)) (!io !fs !net !try)
-  (let* ((hqw (assert-ok "ov hqw" (rt/rt-upload-bytes s8 'u8 512 (u8-vec-make 512 qbyte))))
+;; Replaces one q4_g32 weight of shape (n, k) in mw with custom (qbyte, sc-vec), returning (new-mw . handles).
+(def- override-q4-weight! ((s8 rt/RtSession) (mw mdl/ModelWeights) (key str) (n i64) (k i64)
+                           (qbyte i64) (sc-vec f32-vec)) -> (pair mdl/ModelWeights (list i64)) (!io !fs !net !try)
+  (let* ((nb (fx* n (fx/ k 2)))
+         (hqw (assert-ok "ov hqw" (rt/rt-upload-bytes s8 'u8 nb (u8-vec-make nb qbyte))))
          (hsc (assert-ok "ov hsc" (rt/rt-upload-f32 s8 sc-vec)))
-         (qws (put (mdl/modelweights-q-weights mw) key (qnt/make-quantweight 'q4_g32 32 32 32 hqw hsc 512)))
+         (qws (put (mdl/modelweights-q-weights mw) key (qnt/make-quantweight 'q4_g32 n k 32 hqw hsc nb)))
          (mw2 (mdl/make-modelweights (mdl/modelweights-arch mw) (mdl/modelweights-cfg mw)
                 (mdl/modelweights-quant-mode mw) (mdl/modelweights-fp-handles mw)
                 qws (mdl/modelweights-owns-handles mw) (mdl/modelweights-uploaded mw))))
     (cons mw2 (list hqw hsc))))
 
-;; Runs one 2-layer CPU_LLAMA_SPEC_RUN draft decode with custom L0 gate/up/down q4_g32 scales,
-;; returning Layer-1 K floats for either packed (use-wp=t -> rt_ls_wpq4_panel_compact) or unpacked.
+;; Runs one 2-layer CPU_LLAMA_SPEC_RUN step (decode when prompt=nil, prefill otherwise) with custom L0 MLP scales,
+;; returning Layer-1 K floats for packed (use-wp=t -> rt_ls_wpq4_panel_compact) or unpacked.
 (def- run-compact-extreme-kv! ((s8 rt/RtSession) (cfg mdl/InferModelConfig) (p-draft (map str ten/Tensor))
-                               (p-tgt (map str ten/Tensor)) (gb i64) (gsc f32-vec) (ub i64) (usc f32-vec)
-                               (db i64) (dsc f32-vec) (use-wp bool)) -> f32-vec (!io !fs !fs-ro !net !try)
-  (let* ((ed (assert-ok "rcx ed" (eng/infer-engine-init-live! s8 cfg p-draft 'q4_g32 4 8 nil)))
+                               (p-tgt (map str ten/Tensor)) (prompt (list i64)) (gb i64) (gsc f32-vec)
+                               (ub i64) (usc f32-vec) (db i64) (dsc f32-vec)
+                               (use-wp bool)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((d (mdl/infermodelconfig-d-model cfg)) (ff (mdl/infermodelconfig-d-ff cfg))
+         (ed (assert-ok "rcx ed" (eng/infer-engine-init-live! s8 cfg p-draft 'q4_g32 4 8 nil)))
          (et (assert-ok "rcx et" (eng/infer-engine-init-live! s8 cfg p-tgt 'none 4 8 nil)))
          (wd (car (eng/inferengine-weight-snaps ed))) (wt (car (eng/inferengine-weight-snaps et)))
-         (o1 (override-q4-weight! s8 (eng/weightsnapshot-weights wd) "model.layers.0.mlp.gate_proj.weight" gb gsc))
-         (o2 (override-q4-weight! s8 (car o1) "model.layers.0.mlp.up_proj.weight" ub usc))
-         (o3 (override-q4-weight! s8 (car o2) "model.layers.0.mlp.down_proj.weight" db dsc))
+         (o1 (override-q4-weight! s8 (eng/weightsnapshot-weights wd) "model.layers.0.mlp.gate_proj.weight" ff d gb gsc))
+         (o2 (override-q4-weight! s8 (car o1) "model.layers.0.mlp.up_proj.weight" ff d ub usc))
+         (o3 (override-q4-weight! s8 (car o2) "model.layers.0.mlp.down_proj.weight" d ff db dsc))
          (mw-ov (car o3))
          (ex-hs (append (cdr o1) (append (cdr o2) (cdr o3))))
          (pks (if use-wp (wpack-q4-layers! s8 mw-ov cfg 0 2 nil) nil))
+         (plen (len prompt))
          (r (assert-ok "rcx spec run" (sf/spec-run-in-daemon! s8 mw-ov (eng/weightsnapshot-plan wd)
-              (eng/inferengine-k-pools ed) (eng/inferengine-v-pools ed) '(0 1) 8 0 nil
+              (eng/inferengine-k-pools ed) (eng/inferengine-v-pools ed) '(0 1) 8 0 prompt
               (eng/weightsnapshot-weights wt) (eng/weightsnapshot-plan wt)
-              (eng/inferengine-k-pools et) (eng/inferengine-v-pools et) '(0 1) 8 0 nil 0 0 '(7) 1 3)))
+              (eng/inferengine-k-pools et) (eng/inferengine-v-pools et) '(0 1) 8 plen nil 0 plen '(7) 1 3)))
          (_dr (assert-true "rcx drafted > 0" (fx> (nth 2 r) 0)))
          (k1 (assert-ok "rcx dl k1" (rt/rt-download-f32 s8 (nth 1 (eng/inferengine-k-pools ed))))))
     (free-all-hs! s8 pks)
@@ -1304,8 +1317,132 @@
     (assert-ok "td" (eng/infer-engine-teardown! et))
     k1))
 
-;; Regresses MEDIUM-3 & Opus LOW-1: all 3 extreme-scale cases at M=4 (QGEMM RT_WPQ4_UKR) and inside
-;; CPU_LLAMA_SPEC_RUN draft decode (rt_ls_wpq4_panel_compact).
+;; Builds an f32-vec of length n alternating vals a (even idx) and b (odd idx).
+(def- alt-f32-loop ((v !f32-vec) (i i64) (n i64) (a f64) (b f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v2 !f32-vec) (put v i (if (fx= (fxmod i 2) 0) a b))))
+      (alt-f32-loop v2 (fx+ i 1) n a b))))
+
+;; Builds a deterministic u8-vec of length n from seed for non-constant Q4 nibbles.
+(def- gen-u8-loop ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let* ((nxt (fxmod (fx+ (fx* seed 48271) 1) 2147483647))
+           ((v2 !u8-vec) (put v i (fxmod nxt 256))))
+      (gen-u8-loop v2 (fx+ i 1) n nxt))))
+
+;; Builds positive non-dyadic f32 scales in [0.25, 1.25] from seed.
+(def- gen-pos-f32-loop ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nxt (fxmod (fx+ (fx* seed 48271) 1) 2147483647))
+           (x (f64+ 0.25 (f64/ (f64 (fxmod nxt 1009)) 1009.0)))
+           ((v2 !f32-vec) (put v i x)))
+      (gen-pos-f32-loop v2 (fx+ i 1) n nxt))))
+
+;; Copies f32-vec src, overwriting indices [lo, hi) with val.
+(def- patch-f32-vec-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64) (lo i64) (hi i64)
+                          (val f64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let (((d2 !f32-vec) (put dst i (if (and (fx>= i lo) (fx< i hi)) val (at src i)))))
+      (patch-f32-vec-loop src d2 (fx+ i 1) n lo hi val))))
+
+;; Copies the first n elements of f32-vec src into a new f32-vec.
+(def- slice-f32-vec-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let (((d2 !f32-vec) (put dst i (at src i))))
+      (slice-f32-vec-loop src d2 (fx+ i 1) n))))
+
+;; Asserts every lane except columns c-skip1 and c-skip2 across rows [0, m) is bit-identical in va vs vb.
+(def- assert-lane-bits-eq ((va f32-vec) (vb f32-vec) (idx i64) (tot i64) (n i64)
+                           (c-skip1 i64) (c-skip2 i64)) -> bool
+  (if (fx>= idx tot) t
+    (let ((col (fxmod idx n)))
+      (if (or (fx= col c-skip1) (fx= col c-skip2)) t
+        (assert-eq (cat "lane bit-invariance idx=" (str idx))
+                   (bc/f32-to-bits (at va idx)) (bc/f32-to-bits (at vb idx))))
+      (assert-lane-bits-eq va vb (fx+ idx 1) tot n c-skip1 c-skip2))))
+
+;; Regresses wide cross-group FP64 cancellation (K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f)
+;; in both QGEMM (RT_WPQ4_UKR) and CPU_LLAMA_SPEC_RUN M=4 prefill (rt_ls_wpq4_panel_compact).
+(def- check-wpq4-cross-group-cancel! ((s8 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a4 (f32-vec-make 256 1.0e37))
+         (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
+         (qw (u8-vec-make 32 255))
+         (ha4 (assert-ok "xg ha4" (rt/rt-upload-f32 s8 a4)))
+         (hqw (assert-ok "xg hqw" (rt/rt-upload-bytes s8 'u8 32 qw)))
+         (hsc (assert-ok "xg hsc" (rt/rt-upload-f32 s8 sc)))
+         (op4 (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 1 64"))
+         (ru4 (car (assert-ok "xg ru4" (rt/rt-batch-run s8 nil '(0) (list op4)))))
+         (bu4 (assert-ok "xg bu4" (rt/rt-download-bytes s8 ru4)))
+         (wp (car (assert-ok "xg wp" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
+         (rp4 (car (assert-ok "xg rp4" (rt/rt-batch-run s8 nil '(0) (list op4)))))
+         (bp4 (assert-ok "xg bp4" (rt/rt-download-bytes s8 rp4)))
+         (vp4 (assert-ok "xg vp4" (rt/rt-download-f32 s8 rp4))))
+    (assert-eq "xg qgemm row0 exact +0.0f" 0 (bc/f32-to-bits (at vp4 0)))
+    (assert-eq "xg qgemm row3 exact +0.0f" 0 (bc/f32-to-bits (at vp4 3)))
+    (assert-eq "xg qgemm packed==unpacked bytes" bu4 bp4)
+    (free-all-hs! s8 (list rp4 wp ru4 hsc hqw ha4)))
+  ;; Same cross-group cancellation inside CPU_LLAMA_SPEC_RUN M=4 prefill (rt_ls_wpq4_panel_compact).
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 2 2 2 64 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
+         (p0 (llama/llama-init-params (llama/make-llamaconfig 8 64 32 2 2 2 16 1.0e-5 10000.0 nil) 68))
+         (o64 (ten/tensor-full '(64) 'f32 1.0))
+         (p-base (put (put (put (put p0 "model.embed_tokens.weight" (ten/tensor-full '(8 64) 'f32 1.0))
+                                "model.layers.0.input_layernorm.weight" o64)
+                           "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(64 64) 'f32 0.0))
+                      "model.layers.1.input_layernorm.weight" o64))
+         (p-xg (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(64) 'f32 1.0e37)))
+         (gsc (let (((v !f32-vec) (f32-vec-make 64 0.0))) (alt-f32-loop v 0 64 1.0 -1.0)))
+         (ku (run-compact-extreme-kv! s8 cfg p-xg p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 (f32-vec-make 64 1.0) nil))
+         (kp (run-compact-extreme-kv! s8 cfg p-xg p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 (f32-vec-make 64 1.0) t))
+         (diff (f32-max-diff ku kp 0 0.0)))
+    (assert-true (cat "xg compact K=64 packed==unpacked diff=" (str diff)) (and (f64= diff diff) (f64< diff 1.0e-4)))
+    t))
+
+;; Regresses per-row and per-lane bit-invariance in packed QGEMM q4_g32 (M=4 vs M=5, extreme sibling rows/lanes).
+(def- check-wpq4-row-lane-invariance! ((s8 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((a-ord5 (gen-f32 640 901))
+         (a-ord (let (((v !f32-vec) (f32-vec-make 512 0.0))) (slice-f32-vec-loop a-ord5 v 0 512)))
+         (a-ext1 (let (((v !f32-vec) (f32-vec-make 512 0.0))) (patch-f32-vec-loop a-ord v 0 512 256 384 1.0e-30)))
+         (a-ext (let (((v !f32-vec) (f32-vec-make 512 0.0))) (patch-f32-vec-loop a-ext1 v 0 512 384 512 1.0e-39)))
+         (a-m5 (let (((v !f32-vec) (f32-vec-make 640 0.0))) (patch-f32-vec-loop a-ord5 v 0 640 512 640 1.0e-39)))
+         (qw (let (((v !u8-vec) (u8-vec-make 2048 0))) (gen-u8-loop v 0 2048 902)))
+         (sc (let (((v !f32-vec) (f32-vec-make 128 0.0))) (gen-pos-f32-loop v 0 128 903)))
+         ;; Mutate sibling column 1 (half 0) to 1e-30f and sibling column 17 (half 1) to 1e37f on group 0.
+         (sc-m1 (let (((v !f32-vec) (f32-vec-make 128 0.0))) (patch-f32-vec-loop sc v 0 128 4 5 1.0e-30)))
+         (sc-mut (let (((v !f32-vec) (f32-vec-make 128 0.0))) (patch-f32-vec-loop sc-m1 v 0 128 68 69 1.0e37)))
+         (ha4 (assert-ok "rl ha4" (rt/rt-upload-f32 s8 a-ord)))
+         (hae (assert-ok "rl hae" (rt/rt-upload-f32 s8 a-ext)))
+         (ha5 (assert-ok "rl ha5" (rt/rt-upload-f32 s8 a-m5)))
+         (hqw (assert-ok "rl hqw" (rt/rt-upload-bytes s8 'u8 2048 qw)))
+         (hsc (assert-ok "rl hsc" (rt/rt-upload-f32 s8 sc)))
+         (hsm (assert-ok "rl hsm" (rt/rt-upload-f32 s8 sc-mut)))
+         (wp (car (assert-ok "rl wp" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 32 128"))))))
+         (r4 (car (assert-ok "rl r4" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 32 128"))))))
+         (re (car (assert-ok "rl re" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "QGEMM q4_g32 h:" (str hae) " h:" (str hqw) " h:" (str hsc) " 4 32 128"))))))
+         (r5 (car (assert-ok "rl r5" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "QGEMM q4_g32 h:" (str ha5) " h:" (str hqw) " h:" (str hsc) " 5 32 128"))))))
+         (b4 (assert-ok "rl b4" (rt/rt-download-bytes s8 r4)))
+         (be (assert-ok "rl be" (rt/rt-download-bytes s8 re)))
+         (b5 (assert-ok "rl b5" (rt/rt-download-bytes s8 r5)))
+         (v4 (assert-ok "rl v4" (rt/rt-download-f32 s8 r4)))
+         (wpm (car (assert-ok "rl wpm" (rt/rt-batch-run s8 nil '(0)
+                     (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsm) " 32 128"))))))
+         (rm (car (assert-ok "rl rm" (rt/rt-batch-run s8 nil '(0)
+                    (list (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsm) " 4 32 128"))))))
+         (vm (assert-ok "rl vm" (rt/rt-download-f32 s8 rm))))
+    ;; Rows 0..1 (256 bytes) must be bit-identical whether sibling rows 2..3 are ordinary or 1e-30f/1e-39f.
+    (assert-eq "rl rows0..1 M=4 ord == M=4 with 1e-30f/1e-39f siblings" (sub b4 0 256) (sub be 0 256))
+    ;; Row 0 must be bit-identical across MR=4 (M=4) and MR=3 (M=5) strips.
+    (assert-eq "rl row0 M=4 (MR=4) == M=5 (MR=3)" (sub b4 0 128) (sub b5 0 128))
+    (assert-lane-bits-eq v4 vm 0 128 32 1 17)
+    (free-all-hs! s8 (list rm wpm r5 re r4 wp hsm hsc hqw ha5 hae ha4))
+    t))
+
+;; Regresses wpq4 extreme-scale (overflow/subnormal/0*Inf), cross-group cancellation, and row/lane bit-invariance
+;; in both QGEMM (RT_WPQ4_UKR) and CPU_LLAMA_SPEC_RUN (rt_ls_wpq4_panel_compact).
 (def- test-r2-wpq4-extreme-scale! ((s8 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (if (not (probe-wpack-supported! s8 "q4_g32"))
     (progn (print "  [SKIP] Section 4d (wpq4 extreme scale): CPU_WPACK q4_g32 ERR_UNSUPPORTED") t)
@@ -1314,6 +1451,8 @@
            (_c2 (check-wpq4-qgemm-m4-case! s8 "subnormal 1e-20*1e-25" 1.0e-20 1.0e-25 255 160))
            ;; 0 * (1e37f * 1e5f) must yield exact +0.0f (bits = 0), never NaN.
            (_c3 (check-wpq4-qgemm-m4-case! s8 "zero*inf 1e37*1e5" 1.0e37 1.0e5 136 0))
+           (_xg (check-wpq4-cross-group-cancel! s8))
+           (_rl (check-wpq4-row-lane-invariance! s8))
            ;; Exercise rt_ls_wpq4_panel_compact inside CPU_LLAMA_SPEC_RUN draft decode for all 3 cases.
            (cfg (mdl/make-infermodelconfig 'llama 2 1 1 32 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
            (p0 (llama/llama-init-params (llama/make-llamaconfig 8 32 32 2 1 1 16 1.0e-5 10000.0 nil) 67))
@@ -1325,13 +1464,13 @@
            ;; Cases (a)+(b) in rt_ls_wpq4_panel_compact: norm2=1e-20f, gate=(0xff,1e-25f), up=(0xff,1e37f).
            (p-ab (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(32) 'f32 1.0e-20)))
            (dsc-ab (put (f32-vec-make 32 0.0) 0 1.0e24))
-           (k-ab-u (run-compact-extreme-kv! s8 cfg p-ab p0 255 (f32-vec-make 32 1.0e-25) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab nil))
-           (k-ab-p (run-compact-extreme-kv! s8 cfg p-ab p0 255 (f32-vec-make 32 1.0e-25) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab t))
-           (k-ab-z (run-compact-extreme-kv! s8 cfg p-ab p0 255 (f32-vec-make 32 0.0) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab t))
+           (k-ab-u (run-compact-extreme-kv! s8 cfg p-ab p0 nil 255 (f32-vec-make 32 1.0e-25) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab nil))
+           (k-ab-p (run-compact-extreme-kv! s8 cfg p-ab p0 nil 255 (f32-vec-make 32 1.0e-25) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab t))
+           (k-ab-z (run-compact-extreme-kv! s8 cfg p-ab p0 nil 255 (f32-vec-make 32 0.0) 255 (f32-vec-make 32 1.0e37) 255 dsc-ab t))
            ;; Case (c) in rt_ls_wpq4_panel_compact: norm2=1e37f, gate=(0x88,1e5f), up=(0xff,1e-37f).
            (p-c (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(32) 'f32 1.0e37)))
-           (k-c-u (run-compact-extreme-kv! s8 cfg p-c p0 136 (f32-vec-make 32 1.0e5) 255 (f32-vec-make 32 1.0e-37) 255 (f32-vec-make 32 1.0) nil))
-           (k-c-p (run-compact-extreme-kv! s8 cfg p-c p0 136 (f32-vec-make 32 1.0e5) 255 (f32-vec-make 32 1.0e-37) 255 (f32-vec-make 32 1.0) t)))
+           (k-c-u (run-compact-extreme-kv! s8 cfg p-c p0 nil 136 (f32-vec-make 32 1.0e5) 255 (f32-vec-make 32 1.0e-37) 255 (f32-vec-make 32 1.0) nil))
+           (k-c-p (run-compact-extreme-kv! s8 cfg p-c p0 nil 136 (f32-vec-make 32 1.0e5) 255 (f32-vec-make 32 1.0e-37) 255 (f32-vec-make 32 1.0) t)))
       (let ((d-up (f32-max-diff k-ab-u k-ab-p 0 0.0))
             (d-pz (f32-max-diff k-ab-p k-ab-z 0 0.0))
             (d-c (f32-max-diff k-c-u k-c-p 0 0.0)))

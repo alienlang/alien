@@ -1808,107 +1808,185 @@ static inline bool rt_wpq4_scale_f32_safe(float x) {
     return u == 0u || (u >= 0x21800000u && u <= 0x5D800000u);
 }
 
-/* True when every lane of sc is 0 or in [2^-60, 2^60] (pure AVX-512F integer/mask ops, zero FPE). */
-static inline bool rt_wpq4_scale_vec_safe(__m512 sc) {
+/* Lane mask of sc entries that are nonzero and outside [2^-60, 2^60] (pure AVX-512F integer/mask ops, zero FPE). */
+static inline __mmask16 rt_wpq4_scale_vec_unsafe_mask(__m512 sc) {
     const __m512i u = _mm512_and_si512(_mm512_castps_si512(sc), _mm512_set1_epi32(0x7FFFFFFF));
     const __mmask16 nz = _mm512_test_epi32_mask(u, u);
     return _mm512_mask_cmpgt_epu32_mask(nz, _mm512_sub_epi32(u, _mm512_set1_epi32(0x21800000)),
-                                        _mm512_set1_epi32(0x5D800000 - 0x21800000)) == 0;
+                                        _mm512_set1_epi32(0x5D800000 - 0x21800000));
 }
 
-/* Exact FP64 fallback for extreme-scale q4_g32 lanes: FLT_MAX^2 << DBL_MAX and FLT_TRUE_MIN^2 >> DBL_MIN,
- * so finite (as * sc) never overflows (0 * Inf -> NaN) or underflows subnormals to 0. */
-static inline __m512 rt_wpq4_scale_fmadd_f64(__m512i dot_i32, __m512 as_v, __m512 sc_v, __m512 acc) {
-    __m512d d_lo = _mm512_cvtepi32_pd(_mm512_castsi512_si256(dot_i32));
-    __m512d d_hi = _mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(dot_i32, 1));
-    __m512d a_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(as_v));
-    __m512d a_hi = _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(as_v), 1)));
-    __m512d s_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(sc_v));
-    __m512d s_hi = _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(sc_v), 1)));
-    __m256 p_lo = _mm512_cvtpd_ps(_mm512_mul_pd(d_lo, _mm512_mul_pd(a_lo, s_lo)));
-    __m256 p_hi = _mm512_cvtpd_ps(_mm512_mul_pd(d_hi, _mm512_mul_pd(a_hi, s_hi)));
-    __m512 prod = _mm512_castpd_ps(_mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_castps_pd(p_lo)),
-                                                      _mm256_castps_pd(p_hi), 1));
-    return _mm512_add_ps(acc, prod);
+/* Lane mask of non-finite (+-Inf or NaN) FP32 entries (pure AVX-512F integer/mask ops, zero FPE). */
+static inline __mmask16 rt_wpq4_vec_nonfinite_mask(__m512 v) {
+    const __m512i u = _mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32(0x7FFFFFFF));
+    return _mm512_cmpge_epu32_mask(u, _mm512_set1_epi32(0x7F800000));
 }
+
+/* Cold exact wide-FP64 recompute for flagged lanes of one 16-column packed q4_g32 half.
+ * Accumulates across all K/32 groups in FP64 without per-group narrowing so extreme-scale
+ * subnormals, 0 * (large * large) -> +0.0f, and cross-group cancellation match unpacked Q4
+ * while keeping every safe (row, lane) bit-independent of sibling rows and lanes. */
+static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
+    const uint8_t *w, const float *s, const int8_t *as8_r, const int32_t *gsum_r,
+    float asr, int64_t ngrp, __mmask16 mask, float *dst) {
+    uint32_t m = (uint32_t)mask;
+    const double da = (double)asr;
+    while (m) {
+        int l = __builtin_ctz(m);
+        m &= m - 1u;
+        double sum = 0.0;
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            int32_t dot = -gsum_r[gi];
+            for (int st = 0; st < 4; ++st) {
+                int64_t step = gi * 4 + st;
+                const int8_t *ar = as8_r + 8 * step;
+                const uint8_t *wb = w + step * 64 + l * 4;
+                for (int b = 0; b < 4; ++b) {
+                    uint8_t byte = wb[b];
+                    dot += (int32_t)(byte & 0x0Fu) * (int32_t)ar[b] +
+                           (int32_t)(byte >> 4) * (int32_t)ar[4 + b];
+                }
+            }
+            const double ds = (double)s[gi * 16 + l];
+            sum += (double)dot * (da * ds);
+        }
+        dst[l] = (float)sum;
+    }
+}
+
+/* Explicit-register q4 MR x 32 microkernel core over all K/32 groups of one 32-column panel.
+ * Uses scalar ZMM accumulators (zero indexed vector arrays, zero hot-loop spills) and
+ * branchless per-lane unsafe-scale masks so safe lanes never depend on sibling rows/lanes. */
+#define RT_WPQ4_FOR_1(OP) OP(0)
+#define RT_WPQ4_FOR_2(OP) OP(0); OP(1)
+#define RT_WPQ4_FOR_3(OP) OP(0); OP(1); OP(2)
+#define RT_WPQ4_FOR_4(OP) OP(0); OP(1); OP(2); OP(3)
+
+#define RT_WPQ4_DECL_ROW(R)                                                                      \
+    const float asr_##R = azero[r0 + (R)] ? 0.0f : ascale[r0 + (R)];                             \
+    const bool rbad_##R = !rt_wpq4_scale_f32_safe(asr_##R);                                      \
+    __m512 f0_##R = _mm512_setzero_ps(), f1_##R = _mm512_setzero_ps();                           \
+    const __m512 as_##R = _mm512_set1_ps(asr_##R)
+
+#define RT_WPQ4_INIT_I(R)                                                                        \
+    __m512i i0_##R = _mm512_set1_epi32(-gsum[(r0 + (R)) * ngrp + gi]);                           \
+    __m512i i1_##R = i0_##R
+
+#define RT_WPQ4_DP_ROW(R)                                                                        \
+    do {                                                                                         \
+        const int8_t *ar = as8 + (r0 + (R)) * ka + 8 * s;                                        \
+        int32_t plo, phi;                                                                        \
+        memcpy(&plo, ar, 4);                                                                     \
+        memcpy(&phi, ar + 4, 4);                                                                 \
+        __m512i alo = _mm512_set1_epi32(plo), ahi = _mm512_set1_epi32(phi);                      \
+        i0_##R = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i0_##R, l0, alo), h0, ahi);             \
+        i1_##R = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i1_##R, l1, alo), h1, ahi);             \
+    } while (0)
+
+#define RT_WPQ4_FMA_ROW(R)                                                                       \
+    do {                                                                                         \
+        f0_##R = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0_##R), _mm512_mul_ps(as_##R, sc0), f0_##R); \
+        f1_##R = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1_##R), _mm512_mul_ps(as_##R, sc1), f1_##R); \
+    } while (0)
+
+#define RT_WPQ4_STORE_ROW(R)                                                                     \
+    float *crow_##R = dst + (int64_t)(R) * dst_ld;                                               \
+    _mm512_mask_storeu_ps(crow_##R, mk0, f0_##R);                                                \
+    if (mk1) _mm512_mask_storeu_ps(crow_##R + 16, mk1, f1_##R);                                  \
+    const __mmask16 fix0_##R = (__mmask16)(mk0 & ((rbad_##R ? (__mmask16)0xFFFFu : sc_bad0) |    \
+                                                  rt_wpq4_vec_nonfinite_mask(f0_##R)));          \
+    const __mmask16 fix1_##R = (__mmask16)(mk1 & ((rbad_##R ? (__mmask16)0xFFFFu : sc_bad1) |    \
+                                                  rt_wpq4_vec_nonfinite_mask(f1_##R)));          \
+    any_fix |= (uint32_t)(fix0_##R | fix1_##R)
+
+#define RT_WPQ4_FIX_ROW(R)                                                                       \
+    do {                                                                                         \
+        if ((uint32_t)(fix0_##R | fix1_##R) != 0u) {                                             \
+            const int8_t *ar = as8 + (r0 + (R)) * ka;                                            \
+            const int32_t *gr = gsum + (r0 + (R)) * ngrp;                                        \
+            if (fix0_##R)                                                                        \
+                rt_wpq4_recompute_half_f64(w0, s0, ar, gr, asr_##R, ngrp, fix0_##R, crow_##R);   \
+            if (fix1_##R)                                                                        \
+                rt_wpq4_recompute_half_f64(w1, s1, ar, gr, asr_##R, ngrp, fix1_##R,              \
+                                           crow_##R + 16);                                       \
+        }                                                                                        \
+    } while (0)
+
+#define RT_WPQ4_CORE(MR)                                                                         \
+    static __attribute__((noinline)) void rt_wpq4_core_##MR(                                     \
+        const uint8_t *wp, const int8_t *as8, const int32_t *gsum, const float *ascale,          \
+        const uint8_t *azero, int64_t r0, int64_t cg, int nv, int64_t N, int64_t K, int64_t ka,  \
+        float *dst, int64_t dst_ld) {                                                            \
+        const int64_t k8 = K / 8, ngrp = K / 32;                                                 \
+        const int64_t ng16 = rt_wp_ceil(N, 16);                                                  \
+        const uint8_t *w0 = wp + (size_t)cg * (size_t)k8 * 64u;                                  \
+        const uint8_t *w1 = nv > 1 ? w0 + (size_t)k8 * 64u : w0;                                 \
+        const float *s0 = (const float *)(const void *)(wp + (size_t)ng16 * (size_t)k8 * 64u) +  \
+                          (size_t)cg * (size_t)ngrp * 16u;                                       \
+        const float *s1 = nv > 1 ? s0 + ngrp * 16 : s0;                                          \
+        const __m512i m4 = _mm512_set1_epi8(0x0F);                                               \
+        RT_WPQ4_FOR_##MR(RT_WPQ4_DECL_ROW);                                                      \
+        __mmask16 sc_bad0 = 0, sc_bad1 = 0;                                                      \
+        for (int64_t gi = 0; gi < ngrp; ++gi) {                                                  \
+            if (gi + 2 < ngrp) {                                                                 \
+                _mm_prefetch((const char *)(w0 + (gi + 2) * 256), _MM_HINT_T0);                  \
+                _mm_prefetch((const char *)(w1 + (gi + 2) * 256), _MM_HINT_T0);                  \
+            }                                                                                    \
+            RT_WPQ4_FOR_##MR(RT_WPQ4_INIT_I);                                                    \
+            _Pragma("GCC unroll 4") for (int st = 0; st < 4; ++st) {                             \
+                int64_t s = gi * 4 + st;                                                         \
+                __m512i v0 = _mm512_loadu_si512((const void *)(w0 + s * 64));                    \
+                __m512i v1 = _mm512_loadu_si512((const void *)(w1 + s * 64));                    \
+                __m512i l0 = _mm512_and_si512(v0, m4);                                           \
+                __m512i h0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), m4);                     \
+                __m512i l1 = _mm512_and_si512(v1, m4);                                           \
+                __m512i h1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), m4);                     \
+                RT_WPQ4_FOR_##MR(RT_WPQ4_DP_ROW);                                                \
+            }                                                                                    \
+            __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);     \
+            RT_WPQ4_FOR_##MR(RT_WPQ4_FMA_ROW);                                                   \
+            sc_bad0 |= rt_wpq4_scale_vec_unsafe_mask(sc0);                                       \
+            sc_bad1 |= rt_wpq4_scale_vec_unsafe_mask(sc1);                                       \
+        }                                                                                        \
+        int64_t c0 = cg * 16;                                                                    \
+        int64_t nc = N - c0 < 16 * nv ? N - c0 : 16 * nv;                                        \
+        __mmask16 mk0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);             \
+        __mmask16 mk1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0                   \
+                                                     : (__mmask16)((1u << (nc - 16)) - 1u);      \
+        uint32_t any_fix = 0u;                                                                   \
+        RT_WPQ4_FOR_##MR(RT_WPQ4_STORE_ROW);                                                     \
+        if (__builtin_expect(any_fix != 0u, 0)) {                                                \
+            RT_WPQ4_FOR_##MR(RT_WPQ4_FIX_ROW);                                                   \
+        }                                                                                        \
+    }
+
+RT_WPQ4_CORE(1)
+RT_WPQ4_CORE(2)
+RT_WPQ4_CORE(3)
+RT_WPQ4_CORE(4)
 
 /* q4 MR x 32 block over all K/32 groups of one 32-column panel (two 16-column groups). */
 #define RT_WPQ4_UKR(MR)                                                                          \
-    static void rt_wpq4_ukr_##MR(const RtWpqGemm *g, int64_t r0, int64_t cg, int nv) {         \
-        const int64_t k8 = g->k / 8, ngrp = g->k / 32;                                         \
-        const int64_t ng16 = rt_wp_ceil(g->n, 16);                                                 \
-        const uint8_t *w0 = g->wp + (size_t)cg * (size_t)k8 * 64u;                             \
-        const uint8_t *w1 = nv > 1 ? w0 + (size_t)k8 * 64u : w0;                               \
-        const float *s0 = (const float *)(const void *)(g->wp + (size_t)ng16 * (size_t)k8 * 64u) + \
-                          (size_t)cg * (size_t)ngrp * 16u;                                     \
-        const float *s1 = nv > 1 ? s0 + ngrp * 16 : s0;                                        \
-        const __m512i m4 = _mm512_set1_epi8(0x0F);                                             \
-        __m512 f0[MR], f1[MR], as[MR];                                                         \
-        bool as_ok = true;                                                                     \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                                 \
-            float asr = g->azero[r0 + r] ? 0.0f : g->ascale[r0 + r];                           \
-            f0[r] = _mm512_setzero_ps();                                                       \
-            f1[r] = _mm512_setzero_ps();                                                       \
-            as[r] = _mm512_set1_ps(asr);                                                       \
-            as_ok = as_ok && rt_wpq4_scale_f32_safe(asr);                                      \
-        }                                                                                      \
-        for (int64_t gi = 0; gi < ngrp; ++gi) {                                                \
-            if (gi + 2 < ngrp) {                                                               \
-                _mm_prefetch((const char *)(w0 + (gi + 2) * 256), _MM_HINT_T0);                \
-                _mm_prefetch((const char *)(w1 + (gi + 2) * 256), _MM_HINT_T0);                \
-            }                                                                                  \
-            __m512i i0[MR], i1[MR];                                                            \
-            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                             \
-                i0[r] = _mm512_set1_epi32(-g->gsum[(r0 + r) * ngrp + gi]);                     \
-                i1[r] = i0[r];                                                                 \
-            }                                                                                  \
-            _Pragma("GCC unroll 4") for (int st = 0; st < 4; ++st) {                           \
-                int64_t s = gi * 4 + st;                                                       \
-                __m512i v0 = _mm512_loadu_si512((const void *)(w0 + s * 64));                  \
-                __m512i v1 = _mm512_loadu_si512((const void *)(w1 + s * 64));                  \
-                __m512i l0 = _mm512_and_si512(v0, m4);                                         \
-                __m512i h0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), m4);                   \
-                __m512i l1 = _mm512_and_si512(v1, m4);                                         \
-                __m512i h1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), m4);                   \
-                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                         \
-                    const int8_t *ar = g->as8 + (r0 + r) * g->ka + 8 * s;                      \
-                    int32_t plo, phi;                                                          \
-                    memcpy(&plo, ar, 4);                                                       \
-                    memcpy(&phi, ar + 4, 4);                                                   \
-                    __m512i alo = _mm512_set1_epi32(plo), ahi = _mm512_set1_epi32(phi);        \
-                    i0[r] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i0[r], l0, alo), h0, ahi); \
-                    i1[r] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i1[r], l1, alo), h1, ahi); \
-                }                                                                              \
-            }                                                                                  \
-            __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);   \
-            if (__builtin_expect(as_ok && rt_wpq4_scale_vec_safe(sc0) && rt_wpq4_scale_vec_safe(sc1), 1)) { \
-                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                         \
-                    f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]); \
-                    f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]); \
-                }                                                                              \
-            } else {                                                                           \
-                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                         \
-                    f0[r] = rt_wpq4_scale_fmadd_f64(i0[r], as[r], sc0, f0[r]);                 \
-                    f1[r] = rt_wpq4_scale_fmadd_f64(i1[r], as[r], sc1, f1[r]);                 \
-                }                                                                              \
-            }                                                                                  \
-        }                                                                                      \
-        int64_t c0 = cg * 16;                                                                  \
-        int64_t nc = g->n - c0 < 16 * nv ? g->n - c0 : 16 * nv;                                \
-        __mmask16 mk0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);           \
-        __mmask16 mk1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0                 \
-                                                     : (__mmask16)((1u << (nc - 16)) - 1u);    \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                                 \
-            float *crow = g->c + (r0 + r) * g->n + c0;                                         \
-            _mm512_mask_storeu_ps(crow, mk0, f0[r]);                                           \
-            if (mk1) _mm512_mask_storeu_ps(crow + 16, mk1, f1[r]);                             \
-        }                                                                                      \
+    static void rt_wpq4_ukr_##MR(const RtWpqGemm *g, int64_t r0, int64_t cg, int nv) {           \
+        rt_wpq4_core_##MR(g->wp, g->as8, g->gsum, g->ascale, g->azero, r0, cg, nv, g->n, g->k,   \
+                          g->ka, g->c + r0 * g->n + cg * 16, g->n);                              \
     }
 RT_WPQ4_UKR(1)
 RT_WPQ4_UKR(2)
 RT_WPQ4_UKR(3)
 RT_WPQ4_UKR(4)
 #undef RT_WPQ4_UKR
+#undef RT_WPQ4_CORE
+#undef RT_WPQ4_FIX_ROW
+#undef RT_WPQ4_STORE_ROW
+#undef RT_WPQ4_FMA_ROW
+#undef RT_WPQ4_DP_ROW
+#undef RT_WPQ4_INIT_I
+#undef RT_WPQ4_DECL_ROW
+#undef RT_WPQ4_FOR_4
+#undef RT_WPQ4_FOR_3
+#undef RT_WPQ4_FOR_2
+#undef RT_WPQ4_FOR_1
 
 typedef void (*RtWpq4Ukr)(const RtWpqGemm *, int64_t, int64_t, int);
 static const RtWpq4Ukr rt_wpq4_ukrs[5] = { NULL, rt_wpq4_ukr_1, rt_wpq4_ukr_2, rt_wpq4_ukr_3, rt_wpq4_ukr_4 };
@@ -4230,76 +4308,22 @@ static inline void rt_ls_wpq4_panel(const uint8_t *wp, const int8_t *as8, const 
     }
 }
 
-/* Computes 32-col panel u of packed q4_g32 into a compact [mr, 32] staging buffer out32. */
+/* Computes 32-col panel u of packed q4_g32 into a compact [mr, 32] staging buffer out32.
+ * Dispatches 4/3/2/1-row strips to specialized register-resident rt_wpq4_core_1..4 kernels. */
 static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const int8_t *as8, const int32_t *gsum,
                                             const float *ascale, const uint8_t *azero,
                                             int64_t r_start, int64_t mr, int64_t N, int64_t K, int64_t u,
                                             float *out32) {
     int64_t ng16 = rt_wp_ceil(N, 16), cg = 2 * u;
     int nv = cg + 1 < ng16 ? 2 : 1;
-    int64_t c0 = cg * 16, nc = N - c0 < 32 ? N - c0 : 32;
-    const int64_t k8 = K / 8, ngrp = K / 32;
-    const uint8_t *w0 = wp + (size_t)cg * (size_t)k8 * 64u;
-    const uint8_t *w1 = nv > 1 ? w0 + (size_t)k8 * 64u : w0;
-    const float *s0 = (const float *)(const void *)(wp + (size_t)ng16 * (size_t)k8 * 64u) +
-                      (size_t)cg * (size_t)ngrp * 16u;
-    const float *s1 = nv > 1 ? s0 + ngrp * 16 : s0;
-    const __m512i m4 = _mm512_set1_epi8(0x0F);
-    __mmask16 mk0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);
-    __mmask16 mk1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0 : (__mmask16)((1u << (nc - 16)) - 1u);
     for (int64_t ri = 0; ri < mr; ri += 4) {
         int64_t rc = mr - ri < 4 ? mr - ri : 4;
-        __m512 f0[4], f1[4], as[4];
-        bool as_ok = true;
-        for (int64_t r = 0; r < rc; ++r) {
-            int64_t rr = r_start + ri + r;
-            float asr = azero[rr] ? 0.0f : ascale[rr];
-            f0[r] = _mm512_setzero_ps();
-            f1[r] = _mm512_setzero_ps();
-            as[r] = _mm512_set1_ps(asr);
-            as_ok = as_ok && rt_wpq4_scale_f32_safe(asr);
-        }
-        for (int64_t gi = 0; gi < ngrp; ++gi) {
-            if (gi + 2 < ngrp) {
-                _mm_prefetch((const char *)(w0 + (gi + 2) * 256), _MM_HINT_T0);
-                _mm_prefetch((const char *)(w1 + (gi + 2) * 256), _MM_HINT_T0);
-            }
-            __m512i i0[4], i1[4];
-            for (int64_t r = 0; r < rc; ++r) {
-                i0[r] = _mm512_set1_epi32(-gsum[(r_start + ri + r) * ngrp + gi]);
-                i1[r] = i0[r];
-            }
-            _Pragma("GCC unroll 4") for (int st = 0; st < 4; ++st) {
-                int64_t s = gi * 4 + st;
-                __m512i v0 = _mm512_loadu_si512((const void *)(w0 + s * 64));
-                __m512i v1 = _mm512_loadu_si512((const void *)(w1 + s * 64));
-                __m512i l0 = _mm512_and_si512(v0, m4), h0 = _mm512_and_si512(_mm512_srli_epi16(v0, 4), m4);
-                __m512i l1 = _mm512_and_si512(v1, m4), h1 = _mm512_and_si512(_mm512_srli_epi16(v1, 4), m4);
-                for (int64_t r = 0; r < rc; ++r) {
-                    const int8_t *ar = as8 + (r_start + ri + r) * K + 8 * s;
-                    int32_t plo, phi;
-                    memcpy(&plo, ar, 4); memcpy(&phi, ar + 4, 4);
-                    __m512i alo = _mm512_set1_epi32(plo), ahi = _mm512_set1_epi32(phi);
-                    i0[r] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i0[r], l0, alo), h0, ahi);
-                    i1[r] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(i1[r], l1, alo), h1, ahi);
-                }
-            }
-            __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);
-            if (__builtin_expect(as_ok && rt_wpq4_scale_vec_safe(sc0) && rt_wpq4_scale_vec_safe(sc1), 1)) {
-                for (int64_t r = 0; r < rc; ++r) {
-                    f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]);
-                    f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]);
-                }
-            } else {
-                for (int64_t r = 0; r < rc; ++r) {
-                    f0[r] = rt_wpq4_scale_fmadd_f64(i0[r], as[r], sc0, f0[r]);
-                    f1[r] = rt_wpq4_scale_fmadd_f64(i1[r], as[r], sc1, f1[r]);
-                }
-            }
-        }
-        for (int64_t r = 0; r < rc; ++r) {
-            _mm512_mask_storeu_ps(out32 + (ri + r) * 32, mk0, f0[r]);
-            if (mk1) _mm512_mask_storeu_ps(out32 + (ri + r) * 32 + 16, mk1, f1[r]);
+        float *dst = out32 + ri * 32;
+        switch (rc) {
+            case 4: rt_wpq4_core_4(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
+            case 3: rt_wpq4_core_3(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
+            case 2: rt_wpq4_core_2(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
+            default: rt_wpq4_core_1(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
         }
     }
 }
