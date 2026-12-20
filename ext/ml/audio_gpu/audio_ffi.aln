@@ -1,0 +1,109 @@
+;;; audio_ffi.aln -- Native Pure-Alien Scalar c-ptr FFI Bindings to libalien_audio_gpu_cuda.so
+;;; Crosses every C11 ABI struct strictly by pointer (zero by-value struct arguments).
+
+(module audio_ffi
+  (export ffi-alloc-zero
+          ffi-free
+          ffi-write-u32
+          ffi-write-u64
+          ffi-write-f32-bits
+          ffi-write-bytes
+          ffi-read-u32
+          ffi-read-i32
+          ffi-read-u64
+          ffi-read-cstr
+          ffi-plan-compute
+          ffi-engine-create
+          ffi-engine-destroy
+          ffi-engine-load-model
+          ffi-engine-mel-global-max
+          ffi-engine-transcribe)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-ag-plan-compute "ag_plan_compute"
+    ((cfg c-ptr) (out-plan c-ptr) (out-err c-ptr)) -> i32)
+  (extern-c c-ag-engine-create "ag_engine_create"
+    ((cfg c-ptr) (expected-plan c-ptr) (out-eng c-ptr) (out-err c-ptr)) -> i32)
+  (extern-c c-ag-engine-destroy "ag_engine_destroy"
+    ((eng c-ptr) (out-err c-ptr)) -> i32)
+  (extern-c c-ag-engine-load-model "ag_engine_load_model"
+    ((eng c-ptr) (req c-ptr) (out-err c-ptr)) -> i32)
+  (extern-c c-ag-engine-mel-global-max "ag_engine_mel_global_max"
+    ((eng c-ptr) (req c-ptr) (out-m c-ptr) (out-err c-ptr)) -> i32)
+  (extern-c c-ag-engine-transcribe "ag_engine_transcribe"
+    ((eng c-ptr) (req c-ptr) (out c-ptr) (out-err c-ptr)) -> i32)
+
+  (def ffi-alloc-zero ((n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0 (c-calloc 1 n)))
+
+  (def ffi-free ((p i64)) -> i64 !ffi
+    (progn (if (fx= p 0) nil (c-free p)) 0))
+
+  (def ffi-write-u32 ((p i64) (off i64) (v i64)) -> i64 !ffi
+    (progn
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+      (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+      (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+      0))
+
+  (def ffi-write-u64 ((p i64) (off i64) (v i64)) -> i64 !ffi
+    (progn
+      (ffi-write-u32 p off v)
+      (ffi-write-u32 p (fx+ off 4) (fxshr v 32))
+      0))
+
+  (def ffi-write-f32-bits ((p i64) (off i64) (bits i64)) -> i64 !ffi
+    (ffi-write-u32 p off bits))
+
+  (def- write-bytes-go ((p i64) (off i64) (s str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u8 p (fx+ off i) (byte s i))
+        (write-bytes-go p off s (fx+ i 1) n))))
+
+  (def ffi-write-bytes ((p i64) (off i64) (s str)) -> i64 !ffi
+    (write-bytes-go p off s 0 (len s)))
+
+  (def ffi-read-u32 ((p i64) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 p off)
+      (fxor (fxshl (ffi-read-u8 p (fx+ off 1)) 8)
+        (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 16)
+              (fxshl (ffi-read-u8 p (fx+ off 3)) 24)))))
+
+  (def ffi-read-i32 ((p i64) (off i64)) -> i64 !ffi
+    (let ((u (ffi-read-u32 p off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def ffi-read-u64 ((p i64) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u32 p off)
+          (fxshl (ffi-read-u32 p (fx+ off 4)) 32)))
+
+  (def- read-cstr-go ((sb !strbuf) (p i64) (off i64) (i i64) (max-len i64)) -> !strbuf !ffi
+    (if (fx>= i max-len) sb
+      (let ((b (ffi-read-u8 p (fx+ off i))))
+        (if (fx= b 0) sb
+          (let (((s1 !strbuf) (strbuf-push-byte! sb b)))
+            (read-cstr-go s1 p off (fx+ i 1) max-len))))))
+
+  (def ffi-read-cstr ((p i64) (off i64) (max-len i64)) -> str !ffi
+    (strbuf-to-str (read-cstr-go (strbuf-new 64) p off 0 max-len)))
+
+  (def ffi-plan-compute ((cfg i64) (out-plan i64) (out-err i64)) -> i64 !ffi
+    (c-ag-plan-compute cfg out-plan out-err))
+
+  (def ffi-engine-create ((cfg i64) (expected-plan i64) (out-eng i64) (out-err i64)) -> i64 !ffi
+    (c-ag-engine-create cfg expected-plan out-eng out-err))
+
+  (def ffi-engine-destroy ((eng i64) (out-err i64)) -> i64 !ffi
+    (c-ag-engine-destroy eng out-err))
+
+  (def ffi-engine-load-model ((eng i64) (req i64) (out-err i64)) -> i64 !ffi
+    (c-ag-engine-load-model eng req out-err))
+
+  (def ffi-engine-mel-global-max ((eng i64) (req i64) (out-m i64) (out-err i64)) -> i64 !ffi
+    (c-ag-engine-mel-global-max eng req out-m out-err))
+
+  (def ffi-engine-transcribe ((eng i64) (req i64) (out i64) (out-err i64)) -> i64 !ffi
+    (c-ag-engine-transcribe eng req out out-err)))
