@@ -318,12 +318,91 @@
     (bytes-concat (reverse acc))
     (join-ids (cdr xs) nil (cons (if first (str (car xs)) (cat "," (str (car xs)))) acc))))
 
-;; Format a 32-bit unsigned integer as 8 lowercase hex digits.
-(def- hex8-u32 ((v i64) (rem i64) (acc (list str))) -> str
-  (if (fx<= rem 0)
-    (bytes-concat acc)
-    (let ((d (fxand v 15)))
-      (hex8-u32 (fxshr v 4) (fx- rem 1) (cons (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) acc)))))
+;; Build 68 deterministic prompt tokens `(i * 13 + 5) % 256` matching the F16 vs Q8_0 KV smoke test.
+(def- kv-pair-toks ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 68)
+    (reverse acc)
+    (kv-pair-toks (fx+ i 1) (cons (fxand (fx+ (fx* i 13) 5) 255) acc))))
+
+;; True iff binary32 bit pattern u encodes a finite number (exponent bits [30:23] != 0xFF).
+(def- f32-bits-finite-p ((u i64)) -> bool
+  (not (fx= (fxand u 2139095040) 2139095040)))
+
+;; Accumulate cosine-similarity dot, norms, max abs diff, and argmax across logits [i, v) of two handles.
+(def- kv-pair-scan ((h16 i64) (h8 i64) (i i64) (v i64) (dot f64) (n16 f64) (n8 f64) (maxd f64)
+                    (arg16 i64) (max16 f64) (arg8 i64) (max8 f64))
+  -> (values bool f64 f64 f64 f64 i64 i64) !ffi
+  (if (fx>= i v)
+    (values t dot n16 n8 maxd arg16 arg8)
+    (let ((u16 (rt/rt-logit-bits h16 i))
+          (u8 (rt/rt-logit-bits h8 i)))
+      (if (or (fx< u16 0) (fx< u8 0) (not (f32-bits-finite-p u16)) (not (f32-bits-finite-p u8)))
+        (values nil dot n16 n8 maxd arg16 arg8)
+        (let* ((a (f32-bits->f64 u16))
+               (b (f32-bits->f64 u8))
+               (d (if (f64> a b) (f64- a b) (f64- b a)))
+               (md (if (f64> d maxd) d maxd))
+               (a16 (if (or (fx= i 0) (f64> a max16)) i arg16))
+               (m16 (if (or (fx= i 0) (f64> a max16)) a max16))
+               (a8 (if (or (fx= i 0) (f64> b max8)) i arg8))
+               (m8 (if (or (fx= i 0) (f64> b max8)) b max8)))
+          (kv-pair-scan h16 h8 (fx+ i 1) v (f64+ dot (f64* a b)) (f64+ n16 (f64* a a))
+                        (f64+ n8 (f64* b b)) md a16 m16 a8 m8))))))
+
+;; Binary-search exact minimum accepted runtime memory_ceiling (bi->total_bytes), advancing only on -AMPK_ERR_MEMORY (-3).
+(def- probe-min-budget-loop ((path str) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    hi
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (h (rt/rt-open path 0 0 2 mid t)))
+      (cond
+        ((fx> h 0) (progn (rt/rt-close h) (probe-min-budget-loop path lo mid)))
+        ((and (fx= h -3) (equal (cdr (rt/rt-last-error)) "model budget exceeds host memory ceiling"))
+         (probe-min-budget-loop path (fx+ mid 1) hi))
+        (t -1)))))
+
+;; Probe exact minimum accepted runtime memory_ceiling after verifying upper bound hi admits the package; -1 on error.
+(def- probe-min-budget ((path str) (lo i64) (hi i64)) -> i64 !ffi
+  (let ((h (rt/rt-open path 0 0 2 hi t)))
+    (if (fx<= h 0)
+      -1
+      (progn (rt/rt-close h) (probe-min-budget-loop path lo hi)))))
+
+;; --kv-pair mode: paired F16 vs Q8_0 KV smoke test verifying live runtime slab shrink (when ctx crosses 64 KiB)
+;; and finite closely aligned logits (cos^2 >= 0.9801).
+(def- run-kv-pair ((f16-path str) (q8-path str) (big-f16 str) (big-q8 str)) -> i64 (!io !ffi)
+  (let* ((b16 (probe-min-budget big-f16 65536 16777216))
+         (b8 (probe-min-budget big-q8 65536 16777216)))
+    (if (not (and (fx> b16 0) (fx> b8 0) (fx< b8 b16)))
+      (progn (print-err (cat "[FAIL] kv-pair live runtime budget probe failed or did not shrink: f16=" (str b16) " q8=" (str b8))) 1)
+      (let ((h16 (rt/rt-open f16-path 0 0 2 268435456 t)))
+        (if (fx<= h16 0)
+          (progn (print-err "[FAIL] kv-pair open f16 failed") 1)
+          (let ((h8 (rt/rt-open q8-path 0 0 2 268435456 t)))
+            (if (fx<= h8 0)
+              (progn (rt/rt-close h16) (print-err "[FAIL] kv-pair open q8 failed") 1)
+              (let* ((toks (kv-pair-toks 0 nil))
+                     (p16 (rt/rt-prefill h16 toks))
+                     (p8 (rt/rt-prefill h8 toks))
+                     (v16 (if (fx= p16 0) (rt/rt-vocab h16) 0))
+                     (v8 (if (fx= p8 0) (rt/rt-vocab h8) 0)))
+                (bind ((fin bool) (dot f64) (n16 f64) (n8 f64) (maxd f64) (arg16 i64) (arg8 i64))
+                      (if (and (fx= p16 0) (fx= p8 0) (fx> v16 0) (fx= v16 v8))
+                        (kv-pair-scan h16 h8 0 v16 0.0 0.0 0.0 0.0 0 0.0 0 0.0)
+                        (values nil 0.0 0.0 0.0 0.0 0 0))
+                  (let ((_c1 (rt/rt-close h16))
+                        (_c2 (rt/rt-close h8))
+                        (ok (and fin (f64= (f64- dot dot) 0.0) (f64= (f64- n16 n16) 0.0) (f64= (f64- n8 n8) 0.0)
+                                 (f64> n16 0.0) (f64> n8 0.0) (f64> dot 0.0)
+                                 (let ((lhs (f64* dot dot)) (rhs (f64* 0.9801 (f64* n16 n8))))
+                                   (or (f64> lhs rhs) (f64= lhs rhs))))))
+                    (if (not ok)
+                      (progn (print-err (cat "[FAIL] kv-pair fin=" (if fin "1" "0") " dot=" (str dot) " maxd=" (str maxd))) 1)
+                      (let ((cos2 (f64/ (f64* dot dot) (f64* n16 n8))))
+                        (print (cat "[PASS] kv-pair F16 vs Q8_0 smoke: live_budget " (str b16) " -> " (str b8)
+                                    " (saved " (str (fx- b16 b8)) " B), cos^2=" (str cos2) " max_diff=" (str maxd)
+                                    " argmax=" (str arg16) "/" (str arg8)))
+                        0))))))))))))
 
 ;; --ffi-long mode: verify atomic 1,025-token single-transaction prefill and bit-exact parity with 1024 + 1.
 (def- run-ffi-long ((path str)) -> i64 (!io !ffi)
@@ -348,7 +427,7 @@
               (progn (print-err (cat "[FAIL] ffi-long 1025-token parity failed (" (str l0) " vs " (str l1) ")")) 1)
               (progn
                 (print (cat "[PASS] ffi-long: single-transaction 1025-token prefill atomic + bit-exact with 1024+1 (logit0="
-                            (hex8-u32 l0 8 nil) ")"))
+                            (hex8 l0 28 nil) ")"))
                 0))))))))
 
 ;; --tok-open mode: open AMPK model and run rt-tokenize; print open_ok/tok_rc/ids for positive and decode-only checks.
@@ -376,10 +455,12 @@
        (run-speech (at args 2) (at args 3) (int (at args 4)) (int (at args 5))))
       ((and (fx= (len args) 4) (equal (cadr args) "--vision")) (run-vision (at args 2) (at args 3)))
       ((and (fx= (len args) 3) (equal (cadr args) "--ffi-long")) (run-ffi-long (at args 2)))
+      ((and (fx= (len args) 6) (equal (cadr args) "--kv-pair"))
+       (run-kv-pair (at args 2) (at args 3) (at args 4) (at args 5)))
       ((and (fx= (len args) 5) (equal (cadr args) "--tok-open"))
        (run-tok-open (at args 2) (at args 3) (at args 4)))
       ((fx< (len args) 2)
-       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech ... | --vision ... | --ffi-long <m> | --tok-open <m> <txt> <flags>") 2))
+       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech ... | --vision ... | --ffi-long <m> | --kv-pair <f16> <q8> <bf16> <bq8> | --tok-open <m> <txt> <flags>") 2))
       (t (let* ((path (cadr args))
                 (fn (run-negatives path)))
            (if (not (fx= fn 0))

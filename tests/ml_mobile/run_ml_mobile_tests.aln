@@ -59,7 +59,7 @@
            (list "mobile timing adapter" "mobile native builds")
            (list "mobile apple swift/host" "mobile native builds") (list "mobile:")))
     ((equal id "wasm")
-     (list (list "wasm artifacts") (list "wasm single memory.grow")
+     (list (list "wasm artifacts") (list "wasm import audit") (list "wasm single memory.grow")
            (list "wasm protocol + e2e under node") (list "wasm protocol + e2e under bun")
            (list "wasm:")))
     ((equal id "metal_emu")
