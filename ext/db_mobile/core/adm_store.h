@@ -91,6 +91,10 @@ typedef struct AdmStore {
     bool unmap_quar_overflow;
     AdmLockEntry locks[ADM_MAX_INPROC_LOCKS];
 
+    /* Reusable 64 KiB + ADMQ headroom buffer for single-slot manifest reads (avoids per-open 16 minflt). */
+    uint8_t *slot_scratch;
+    bool slot_scratch_in_use;
+
     AdmFaultHooks faults;
 } AdmStore;
 
@@ -161,6 +165,7 @@ typedef struct AdmStoreHandle {
     bool dur_degraded;
     bool was_unstable;
     bool stable_valid;
+    uint64_t selected_manifest_gen;
     bool mutation_prepared;
     bool poisoned;
     bool dir_dirty;
@@ -180,10 +185,10 @@ typedef struct AdmStoreHandle {
     uint64_t ed_dev;
     uint64_t ed_ino;
 
-    /* 16-entry LRU cache + 448-entry succeeded early-flush table. */
+    /* 16-entry LRU cache + lazily-allocated 448-entry succeeded early-flush table. */
     AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];
     uint64_t lru_clock;
-    AdmEarlyFlushEntry early_flushed[ADM_EARLY_FLUSH_CAP];
+    AdmEarlyFlushEntry *early_flushed;
     uint64_t early_seq;
 
     /* Per-log append/flush ledger for S2 and section 9 trap drain. */
@@ -198,6 +203,17 @@ typedef struct AdmStoreHandle {
     size_t cached_m0_len;
     uint8_t *cached_m1;
     size_t cached_m1_len;
+
+    /* One-shot open metadata & parallel prefetch caches captured under exclusive flock. */
+    bool had_diff_boot_wf;
+    bool had_garbage_eds;
+    bool cached_eng_valid;
+    size_t cached_eng_cnt;
+    char cached_eng_files[32][64];
+    char premmap_name[64];
+    void *premmap_base;
+    size_t premmap_len;
+    bool premmap_adaptive_random;
 } AdmStoreHandle;
 
 /* Initial files produced by engine OP-CREATE for S4 creation. */
@@ -247,9 +263,20 @@ AdmStatus adm_store_create_edition(AdmStore *store, const char *raw_name, uint8_
                                    const AdmCreateFiles *files, char *out_ed_id, size_t out_ed_cap);
 AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const AdmStoreOpenOpts *opts,
                                  AdmStoreHandle *out);
+AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const AdmStoreOpenOpts *opts,
+                                    bool hint_lazy_v2, AdmStoreHandle *out);
 AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name);
 
+/* Reusable single-slot manifest scratch buffer helpers (thread-safe under store->mu). */
+uint8_t *adm_store_borrow_slot_buf(AdmStore *store);
+void adm_store_release_slot_buf(AdmStore *store, uint8_t *buf);
+
 /* Open handle operations (sections 3.3, 5.2, 6.2, 6.5, 9). */
+uint64_t adm_store_handle_free_space(const AdmStoreHandle *h);
+AdmStatus adm_store_handle_take_premmap(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
+                                        int seg_kind, void **out_base, size_t *out_len,
+                                        bool *out_adaptive_random);
+void adm_store_handle_discard_premmap(AdmStoreHandle *h);
 AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h);
 AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                      uint8_t *buf, size_t len, size_t *out_read);

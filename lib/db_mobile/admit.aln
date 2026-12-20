@@ -26,7 +26,7 @@
     available-space storage-deficit storage-reserve needs-rotation-p
     admit-frame-storage admit-start-ckpt admit-continue-ckpt
     ledger-stage-frame ledger-frame-appended ledger-rotate ledger-dispatch-ckpt-step ledger-ckpt-step-done
-    ledger-abandoned-step-done ledger-abandon-ckpt ledger-complete-ckpt ledger-delete-obsolete
+    ledger-abandoned-step-done ledger-abandon-ckpt ledger-complete-ckpt ledger-complete-ckpt-with-log ledger-delete-obsolete
     ledger-advance-durable-frontier
     heap-used heap-admit-delta admit-rebuild-migration admit-open-mandatory-peak
     admit-stage-txn stage-published stage-flushed admit-normal-frame admit-table-rows admit-search-delta)
@@ -482,6 +482,22 @@
                                            (storageledger-max-recoverable-ckpt sl))
                               (storageledger-active-log-bytes sl) new-listed-logs new-listed-segs obs
                               (storageledger-has-more-obsolete sl) new-reclaimable-logs new-replaceable-segs))))))
+
+  ;; Complete checkpoint while simultaneously rotating the active log to a fresh header-only file (new-active-log-bytes).
+  (def ledger-complete-ckpt-with-log ((sl StorageLedger) (new-listed-logs i64) (new-listed-segs i64)
+                                      (newly-obsolete-bytes i64) (new-reclaimable-logs i64)
+                                      (new-replaceable-segs i64) (new-active-log-bytes i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (fx< new-active-log-bytes 0)
+      (res/Err (AdmitBadInput))
+      (match (ledger-complete-ckpt sl new-listed-logs new-listed-segs newly-obsolete-bytes
+                                   new-reclaimable-logs new-replaceable-segs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sl1)
+         (res/Ok (sl-upd-lay sl1 new-active-log-bytes (storageledger-listed-logs sl1)
+                             (storageledger-listed-segs sl1) (storageledger-known-obsolete-bytes sl1)
+                             (storageledger-has-more-obsolete sl1) (storageledger-reclaimable-log-bytes sl1)
+                             (storageledger-replaceable-seg-bytes sl1)))))))
 
   ;; Ledger transition: obsolete files finished deleting on disk (reduces known-obsolete-bytes; clears
   ;; has-more-obsolete only when the caller confirms the directory listing found no further obsolete files).

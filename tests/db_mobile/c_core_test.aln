@@ -220,7 +220,7 @@
                                      ((equal os-name "Linux")
                                       (run-c-unit root wd cc hc-obj "c_store_wrap_test"
                                                   "tests/db_mobile/c_store_wrap_test.c" nil
-                                                  (list "-Wl,--wrap=fstatat" "-Wl,--wrap=readdir")))
+                                                  (list "-Wl,--wrap=fstatat" "-Wl,--wrap=readdir" "-Wl,--wrap=pread")))
                                      (t (progn (print "[SKIP] c_store_wrap_test: Linux ELF --wrap unavailable") 0))))
                               (r2 (if (fx= r1w 0)
                                     (run-c-unit root wd cc hc-obj "posix_fault_test"

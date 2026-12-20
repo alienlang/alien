@@ -13,6 +13,7 @@
 (import db_mobile.admit :as ad)
 (import db_mobile.recover :as rc)
 (import db_mobile.codec :as cd)
+(import db_mobile.verified_view :as vv)
 (import db_mobile.engine :as en)
 
 ;; Fail-closed assertion helper.
@@ -1976,6 +1977,44 @@
                                  (chk "finish-replay-snap compacts dead pinned heap RowSegView" compact-ok)
                                  (chk "host-mapped skip and did-compaction ret-ds guard fail closed" guards-ok)))))))))))))))))))
 
+;; Group 13: C3 regression -- pub-rotate-pending-p blocks eng-stage-write & eng-stage-custom-frame while
+;; eng-ckpt-start-v2-vcache-rot (PubCkpt with cut-log-seq > 0) is in flight, then admits writes on the new log.
+(def- g-ckpt-rot-blocks-stage () -> bool
+  (let ((t1 (mk-tbl 1 "items" (val/SyncLocal) 'local 256)))
+    (match (en/eng-create (list t1) 1 2 2 2097152 0 1 "SALT0013")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 "alpha"))) 8388608)
+         ((res/Err _) nil)
+         ((res/Ok e1)
+          (let ((cvr (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2")))
+            (match (vv/vblkresult-val cvr)
+              ((res/Err _) nil)
+              ((res/Ok ck)
+               (let* ((e2 (en/ckptstartresult-engine ck))
+                      (w-rej (match (en/eng-stage-write e2 (list (cd/OpPut 1 (mk-row2 2 "blocked"))) 8388608)
+                               ((res/Err (en/EngInvalidState)) t) (_ nil)))
+                      (c-rej (match (en/eng-stage-custom-frame e2 (lg/ADML-OP-GROUP) nil "grp" t 8388608)
+                               ((res/Err (en/EngInvalidState)) t) (_ nil)))
+                      (cut-ok (and (equal (en/ckptstartresult-new-log-name ck) "log-2.adml")
+                                   (fx= (len (en/ckptstartresult-new-log-header ck)) 36))))
+                 (match (en/eng-ckpt-seg-written e2)
+                   ((res/Err _) nil)
+                   ((res/Ok e3)
+                    (match (en/eng-on-manifest-published e3 (en/ckptstartresult-manifest-gen ck))
+                      ((res/Err _) nil)
+                      ((res/Ok mr)
+                       (let* ((e4 (en/manifestpubresult-engine mr))
+                              (rot-done (and (fx= (en/engine-active-log-seq e4) 2)
+                                             (fx= (en/engine-manifest-gen e4) 2)
+                                             (equal (en/engine-active-log-salt e4) "ROTSALT2")))
+                              (w-after (res/ok-p (en/eng-stage-write e4 (list (cd/OpPut 1 (mk-row2 2 "ok"))) 8388608))))
+                         (and (chk "ckpt-rot produced fresh 36B log-2.adml" cut-ok)
+                              (chk "eng-stage-write rejected while PubCkpt cut-log-seq > 0 in flight" w-rej)
+                              (chk "eng-stage-custom-frame rejected while PubCkpt cut-log-seq > 0 in flight" c-rej)
+                              (chk "eng-on-manifest-published switched active log to seq 2" rot-done)
+                              (chk "eng-stage-write succeeds on new log after publish" w-after)))))))))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1991,4 +2030,5 @@
     ((not (g-alternating-tid-stack)) 10)
     ((not (g-shared-rsv-replay-retained)) 11)
     ((not (g-replay-compact-heap-rsv)) 12)
+    ((not (g-ckpt-rot-blocks-stage)) 13)
     (t 0)))
