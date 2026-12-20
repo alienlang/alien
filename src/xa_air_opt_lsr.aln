@@ -283,12 +283,14 @@
         (cons (xa-air-mk-term "jump" (list (if (eq k 't) (nth 1 as) (nth 2 as)))
                 (xa-air-term-src tm) (xa-air-term-attrs tm)) t)))))
 
-;; Rewrite all blocks of `fn` using `cmp-m`.
+;; Rewrite all blocks of `fn` using `cmp-m`; keep `lv-wdisp` block `br` terminators intact for ACR revocation.
 (def- xa-air-nosb2-rw-blks (blks (b i64) (nb i64) cmp-m acc chg)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
     (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
            (ri (xa-air-nosb2-rw-insts is 0 (vec-len is) cmp-m nil nil))
-           (rt (xa-air-nosb2-rw-term (xa-air-blk-term blk) cmp-m))
+           (rt (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wdisp")
+                 (cons (xa-air-blk-term blk) nil)
+                 (xa-air-nosb2-rw-term (xa-air-blk-term blk) cmp-m)))
            (c1 (or (cdr ri) (cdr rt)))
            (nb1 (if c1 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                          (car ri) (car rt) (xa-air-blk-attrs blk)) blk)))

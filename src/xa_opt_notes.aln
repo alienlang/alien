@@ -1532,20 +1532,25 @@
              (or (and (xa-air-opt-licm-var-p (nth 0 as)) (equal (nth 1 as) '(imm-i 0)))
                  (and (xa-air-opt-licm-var-p (nth 1 as)) (equal (nth 0 as) '(imm-i 0)))))))))
 
-;; Zero-alloc O(B) fast-path gate: true when any block in `blocks[b..nb)` ends in `(br (var v) ...)` with local `(l.ne _ 0)`.
+;; Zero-alloc O(B) fast-path gate: true when any non-`lv-wdisp` block in `blocks[b..nb)` ends in `(br (var v) ...)` with local `(l.ne _ 0)`.
 (def- xa-air-sab-has-cand-p ((blocks vec) (b i64) (nb i64) vt)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
-           (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil)))
+           (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")
+                         (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wdisp")))
+                  (xa-air-term-args tm) nil)))
       (if (and (fx= (xa-list-len tas) 3) (xa-air-opt-licm-var-p (nth 0 tas))
                (xa-air-sab-def-ne0-p (nth 1 (nth 0 tas)) b (xa-air-blk-insts blk) vt))
         t (xa-air-sab-has-cand-p blocks (fx+ b 1) nb vt)))))
 
 ;; Split fused `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` into `(br c1 chk2 slow)` + `chk2: (br c2 fast slow)`.
+;; Skips `lv-wdisp` blocks so ACR revocation (`xa-air-opt-loop-unforce-fn`) always finds the single `br` to `lv-wfh`.
 (def- xa-air-sab-blks ((blocks vec) (b i64) (nb i64) vt um pfx acc extra (n-extra i64) chg)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (xa-append-fast (reverse acc) (reverse extra))) chg)
-    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
-           (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil))
+    (let* ((blk (vec-ref blocks b)) (ba (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk))
+           (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")
+                         (not (xa-air-v-has-attr-p ba "lv-wdisp")))
+                  (xa-air-term-args tm) nil))
            (cond-vn (if (and (fx= (xa-list-len tas) 3) (xa-air-opt-licm-var-p (nth 0 tas))
                              (equal (get um (nth 1 (nth 0 tas))) 1))
                       (nth 1 (nth 0 tas)) nil))
@@ -1560,12 +1565,14 @@
                (ss (xa-air-sab-subsat i2 dm um (nth 5 m))) (sk (car ss))
                (tsrc (xa-air-term-src tm)) (tat (xa-air-term-attrs tm))
                (lbl (cat pfx "and2_" (str b)))
+               (b2a0 (if (xa-air-v-has-attr-p ba "pwf-cold") (list "pwf-cold") nil))
+               (b2a (if (xa-air-v-has-attr-p ba "cold") (cons "cold" b2a0) b2a0))
                (b1 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                      (xa-air-sab-filter-iv iv 0 n sk nil)
                      (xa-air-mk-term "br" (list (xa-air-vop c1) (xa-air-bref lbl nil) fj) tsrc tat)
-                     (xa-air-blk-attrs blk)))
+                     ba))
                (b2 (xa-air-mk-blk (fx+ nb n-extra) lbl nil (xa-air-list-to-vec (cdr ss))
-                     (xa-air-mk-term "br" (list (xa-air-vop c2) tj fj) tsrc tat) nil)))
+                     (xa-air-mk-term "br" (list (xa-air-vop c2) tj fj) tsrc tat) b2a)))
           (xa-air-sab-blks blocks (fx+ b 1) nb vt um pfx (cons b1 acc) (cons b2 extra) (fx+ n-extra 1) t))))))
 
 ;; Rewrite `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` branches into short-circuit `cmp; jcc` pairs.
