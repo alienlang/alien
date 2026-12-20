@@ -252,9 +252,8 @@ int handle_ks_mmio(KsState *ks, uint64_t off, int is_write, uint32_t *val) {
                 ++ks->rollback_cnt;
                 return 0;
             }
-            if (save_floor_file(ks->floor_path, *val) != 0) return -1;
-            ks->cur_wctr = *val;
-            ks->last_status = DHW_KS_OK;
+            ks->pending_wctr = *val;
+            ks->floor_save_pending = 1u;
             return 0;
         }
         if (off == DHW_KS_REG_LOCK_ACK) {
