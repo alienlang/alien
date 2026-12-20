@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_a64_csp.aln -- AArch64 csp-v1 cold-safepoint verifier self-test fixtures.
+;;; tests/ir_verify/xa_irv_tests_a64_csp.aln -- AArch64 csp-v1 cold-safepoint verifier self-test fixtures.
 
 ;;; ---- W13-A: csp-v1 cold-safepoint evidence fixtures ----
 ;;; Machine-only fixtures (dumps without AIR-L) exercise the frame, footprint, store-address, call-shape and scratch

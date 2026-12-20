@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_a64_hof.aln -- AArch64 HOF, xa_try, FP-Bank, and CFG sclo Self-Test Fixtures
+;;; tests/ir_verify/xa_irv_tests_a64_hof.aln -- AArch64 HOF, xa_try, FP-Bank, and CFG sclo Self-Test Fixtures
 ;;; Concatenated right after tools/ir_verify/xa_irv_tests_leaf.aln in Makefile IR_VERIFY_MODULES.
 
 
