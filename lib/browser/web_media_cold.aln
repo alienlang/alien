@@ -243,7 +243,7 @@
       (if (fx= (len resolved) 0) ""
         (let* ((clean (strip-frag-query resolved))
                (qcap (_cu/imax 1 (fx- 4097 (len clean))))
-               (qs (strbuf-to-str (form-one-pair submit-name submit-val qcap (form-pairs-go vals (map-keys vals) qcap (strbuf-new 128)))))
+               (qs (strbuf-to-str (form-one-pair submit-name submit-val qcap (form-pairs-go vals (lim/lim-mkeys-s vals) qcap (strbuf-new 128)))))
                (full (if (fx= (len qs) 0) clean (cat (cat clean "?") qs))))
           (if (fx= (vs/sec-form-url-ok (web-url-scheme-code full) (_cu/imin (len full) 1000000000)) 1)
             (audit-sub-url base hb full) "")))))

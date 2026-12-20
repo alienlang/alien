@@ -8,23 +8,13 @@
 
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
-  (import common_util :as _cu) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (lim/lim-se? a b) (equal a b)))
+  (import common_util :as _cu)
+  (import browser.web_v16_mat :as m16)
 
-  ;; --- Exact signed floor / ceil division (never truncates toward zero for negatives) ---
-
-  ;; Exact mathematical floor(num / den) for any non-zero signed den (clamps I61-MIN / -1 to I61-MAX).
-  (def v16-div-floor ((num i64) (den i64)) -> i64
-    (cond
-      ((fx= den 0) 0)
-      ((and (fx= den -1) (fx= num (fx- -1152921504606846975 1))) 1152921504606846975)
-      (t (lim/lim-fxd num den))))
-
-  ;; Exact mathematical ceil(num / den) for any positive den without negating num (overflow-free at I61-MIN).
-  (def v16-div-ceil ((num i64) (den i64)) -> i64
-    (if (fx<= den 0)
-      0
-      (let ((q (lim/lim-fxd num den)))
-        (if (fx= (lim/lim-fxmod num den) 0) q (fx+ q 1)))))
+  ;; Exact mathematical floor(num / den) (re-exported from `browser.web_v16_mat`).
+  (def v16-div-floor ((num i64) (den i64)) -> i64 (m16/v16-div-floor num den))
+  ;; Exact mathematical ceil(num / den) (re-exported from `browser.web_v16_mat`).
+  (def v16-div-ceil ((num i64) (den i64)) -> i64 (m16/v16-div-ceil num den))
 
   ;; Exact straight-alpha over opaque dst: (src*a + dst*(255-a) + 127) / 255.
   (def- blend255 ((src i64) (dst i64) (a i64)) -> i64
@@ -36,10 +26,37 @@
 
   ;; --- 1. Checked-Step Q16 2D Affine Transforms (`#68 sec-css-transform-ok`) ---
 
-  ;; CSS-pixel Q16 2x3 affine matrix: [a b tx; c d ty; 0 0 1], where 1.0 == 65536.
-  (struct Mat2D (a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64))
+  ;; Re-exported Q16 2x3 affine matrix type and accessors from `browser.web_v16_mat`.
+  (type Mat2D m16/Mat2D)
+  ;; Construct a `Mat2D` affine matrix `[a b tx; c d ty; 0 0 1]`.
+  (def make-mat2d ((a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64)) -> Mat2D (m16/make-mat2d a b c d tx ty))
+  ;; Entry `a` (row 0, col 0) of `Mat2D` `m`.
+  (def mat2d-a ((m Mat2D)) -> i64 (m16/mat2d-a m))
+  ;; Entry `b` (row 0, col 1) of `Mat2D` `m`.
+  (def mat2d-b ((m Mat2D)) -> i64 (m16/mat2d-b m))
+  ;; Entry `c` (row 1, col 0) of `Mat2D` `m`.
+  (def mat2d-c ((m Mat2D)) -> i64 (m16/mat2d-c m))
+  ;; Entry `d` (row 1, col 1) of `Mat2D` `m`.
+  (def mat2d-d ((m Mat2D)) -> i64 (m16/mat2d-d m))
+  ;; Translation `tx` of `Mat2D` `m`.
+  (def mat2d-tx ((m Mat2D)) -> i64 (m16/mat2d-tx m))
+  ;; Translation `ty` of `Mat2D` `m`.
+  (def mat2d-ty ((m Mat2D)) -> i64 (m16/mat2d-ty m))
   (struct ClipEntryV16 (mat Mat2D) (w i64) (h i64) (rad i64))
-  (struct AabbV16 (x0 i64) (y0 i64) (x1 i64) (y1 i64))
+  ;; Conservative half-open integer backing-pixel bounding box [x0, x1) x [y0, y1).
+  (struct AabbV16Data (x0 i64) (y0 i64) (x1 i64) (y1 i64) (_b bool))
+  ;; Public alias for backing-pixel AABB records.
+  (type AabbV16 AabbV16Data)
+  ;; Construct an `AabbV16` bounding box.
+  (def make-aabbv16 ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> AabbV16 (make-aabbv16data x0 y0 x1 y1 nil))
+  ;; Return `x0` of `AabbV16`.
+  (def aabbv16-x0 ((a AabbV16)) -> i64 (aabbv16data-x0 a))
+  ;; Return `y0` of `AabbV16`.
+  (def aabbv16-y0 ((a AabbV16)) -> i64 (aabbv16data-y0 a))
+  ;; Return `x1` of `AabbV16`.
+  (def aabbv16-x1 ((a AabbV16)) -> i64 (aabbv16data-x1 a))
+  ;; Return `y1` of `AabbV16`.
+  (def aabbv16-y1 ((a AabbV16)) -> i64 (aabbv16data-y1 a))
   (struct PresentedBoxV16
     (mat Mat2D) (w i64) (h i64) (rad i64)
     (aabb AabbV16) (clips (list ClipEntryV16))
@@ -264,21 +281,10 @@
 
   ;; --- 2. Device-Pixel Center Sample, Exact Raw-Det Inverse, Conservative AABB & Unified Coverage ---
 
-  ;; Canonical device-pixel center in viewport CSS-pixel Q16 (`dpr-q4` in 16..48).
-  (def v16-dev-sample-q16 ((ix i64) (iy i64) (dpr-q4 i64)) -> (pair i64 i64)
-    (cons (v16-div-floor (fx* (fx+ (fxshl ix 1) 1) 524288) dpr-q4)
-          (v16-div-floor (fx* (fx+ (fxshl iy 1) 1) 524288) dpr-q4)))
-
-  ;; Exact single-division floor inverse M^{-1}(vx_q16, vy_q16) -> integer local (lx, ly) (zero double-rounding!).
-  (def v16-mat-inv-exact ((m Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (pair i64 i64)
-    (let* ((a (mat2d-a m)) (b (mat2d-b m)) (c (mat2d-c m)) (d (mat2d-d m))
-           (det (fx- (fx* a d) (fx* b c)))
-           (dx (fx- vx-q16 (mat2d-tx m)))
-           (dy (fx- vy-q16 (mat2d-ty m))))
-      (if (fx= det 0)
-        (cons -999999 -999999)
-        (cons (v16-div-floor (fx- (fx* d dx) (fx* b dy)) det)
-              (v16-div-floor (fx+ (fx* (fx- 0 c) dx) (fx* a dy)) det)))))
+  ;; Canonical device-pixel center in viewport CSS-pixel Q16 (re-exported from `browser.web_v16_mat`).
+  (def v16-dev-sample-q16 ((ix i64) (iy i64) (dpr-q4 i64)) -> (pair i64 i64) (m16/v16-dev-sample-q16 ix iy dpr-q4))
+  ;; Exact single-division floor inverse M^{-1}(vx_q16, vy_q16) (re-exported from `browser.web_v16_mat`).
+  (def v16-mat-inv-exact ((m Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (pair i64 i64) (m16/v16-mat-inv-exact m vx-q16 vy-q16))
 
   ;; Corner-derived unclipped device-pixel AABB (bounded to [-32768, 32768]) with 1-px outward guard.
   (def- v16-box-unclipped-aabb ((m Mat2D) (w i64) (h i64) (dpr-q4 i64)) -> AabbV16
@@ -304,13 +310,6 @@
           (x1 (_cu/imin (aabbv16-x1 a) (aabbv16-x1 b)))
           (y1 (_cu/imin (aabbv16-y1 a) (aabbv16-y1 b))))
       (make-aabbv16 x0 y0 (_cu/imax x0 x1) (_cu/imax y0 y1))))
-
-  (def- v16-aabb-union ((a AabbV16) (b AabbV16)) -> AabbV16
-    (cond
-      ((or (fx>= (aabbv16-x0 a) (aabbv16-x1 a)) (fx>= (aabbv16-y0 a) (aabbv16-y1 a))) b)
-      ((or (fx>= (aabbv16-x0 b) (aabbv16-x1 b)) (fx>= (aabbv16-y0 b) (aabbv16-y1 b))) a)
-      (t (make-aabbv16 (_cu/imin (aabbv16-x0 a) (aabbv16-x0 b)) (_cu/imin (aabbv16-y0 a) (aabbv16-y0 b))
-                       (_cu/imax (aabbv16-x1 a) (aabbv16-x1 b)) (_cu/imax (aabbv16-y1 a) (aabbv16-y1 b))))))
 
   (def v16-aabb-area ((a AabbV16)) -> i64
     (let ((w (fx- (aabbv16-x1 a) (aabbv16-x0 a)))
@@ -621,11 +620,16 @@
              ((d4 !u8-vec) (u8-vec-set d3 (fx+ po 3) (_cu/clampi sa 0 255))))
         (blur-h-row! src d4 lw y (fx+ x 1) rad win))))
 
-  (struct RgbaSum (r i64) (g i64) (b i64) (a i64))
-  (def- tuple-r ((s RgbaSum)) -> i64 (rgbasum-r s))
-  (def- tuple-g ((s RgbaSum)) -> i64 (rgbasum-g s))
-  (def- tuple-b ((s RgbaSum)) -> i64 (rgbasum-b s))
-  (def- tuple-a ((s RgbaSum)) -> i64 (rgbasum-a s))
+  ;; Boxed RGBA channel sum accumulator (`_b` field forces boxed representation to trim Wasm32 code).
+  (struct RgbaSumData (r i64) (g i64) (b i64) (a i64) (_b bool))
+  ;; Internal alias for `RgbaSumData`.
+  (type RgbaSum RgbaSumData)
+  ;; Construct an `RgbaSum` channel sum accumulator.
+  (def- make-rgbasum ((r i64) (g i64) (b i64) (a i64)) -> RgbaSum (make-rgbasumdata r g b a nil))
+  (def- tuple-r ((s RgbaSum)) -> i64 (rgbasumdata-r s))
+  (def- tuple-g ((s RgbaSum)) -> i64 (rgbasumdata-g s))
+  (def- tuple-b ((s RgbaSum)) -> i64 (rgbasumdata-b s))
+  (def- tuple-a ((s RgbaSum)) -> i64 (rgbasumdata-a s))
 
   (def- blur-h-win ((src u8-vec) (lw i64) (y i64) (k i64) (k1 i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> RgbaSum
     (if (fx> k k1) (make-rgbasum sr sg sb sa)
@@ -721,39 +725,5 @@
         (if (or (fx<= dev-w 0) (fx<= dev-h 0) (fx> dev-w 16384) (fx> dev-h 16384)
                 (fx>= x0 x1) (fx>= y0 y1) (fx< (u8-vec-len fb) (fxshl (fx* dev-w dev-h) 2)))
           fb
-          (fl-blit-fb-go! fb dev-w (filterlayerv16-rgba ly) (filterlayerv16-lw ly) lx0 ly0 y0 y1 x0 x0 x1)))))
+          (fl-blit-fb-go! fb dev-w (filterlayerv16-rgba ly) (filterlayerv16-lw ly) lx0 ly0 y0 y1 x0 x0 x1))))))
 
-  ;; --- 4. Transformed Solid Box Rasterizer (shares v16-point-in-presented-box? verbatim!) ---
-
-  (def- paint-xform-go! ((fb !u8-vec) (dev-w i64) (dpr-q4 i64) (box PresentedBoxV16)
-                         (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64)
-                         (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (cond
-      ((fx>= y y1) fb)
-      ((fx>= x x1) (paint-xform-go! fb dev-w dpr-q4 box (fx+ y 1) y1 x0 x0 x1 sr sg sb sa))
-      ((v16-point-in-presented-box? x y dpr-q4 box)
-       (let* ((doff (fxshl (fx+ (fx* y dev-w) x) 2))
-              (dr (u8-vec-ref fb doff)) (dg (u8-vec-ref fb (fx+ doff 1))) (db (u8-vec-ref fb (fx+ doff 2)))
-              (nr (blend255 sr dr sa))
-              (ng (blend255 sg dg sa))
-              (nb (blend255 sb db sa))
-              ((f1 !u8-vec) (u8-vec-set fb doff nr))
-              ((f2 !u8-vec) (u8-vec-set f1 (fx+ doff 1) ng))
-              ((f3 !u8-vec) (u8-vec-set f2 (fx+ doff 2) nb))
-              ((f4 !u8-vec) (u8-vec-set f3 (fx+ doff 3) 255)))
-         (paint-xform-go! f4 dev-w dpr-q4 box y y1 (fx+ x 1) x0 x1 sr sg sb sa)))
-      (t (paint-xform-go! fb dev-w dpr-q4 box y y1 (fx+ x 1) x0 x1 sr sg sb sa))))
-
-  (def- v16-paint-transformed-solid! ((fb !u8-vec) (dev-w i64) (dev-h i64) (dpr-q4 i64)
-                                     (box PresentedBoxV16) (rgba-col i64)) -> !u8-vec
-    (let* ((ab (presentedboxv16-aabb box))
-           (x0 (_cu/imax 0 (aabbv16-x0 ab))) (y0 (_cu/imax 0 (aabbv16-y0 ab)))
-           (x1 (_cu/imin dev-w (aabbv16-x1 ab))) (y1 (_cu/imin dev-h (aabbv16-y1 ab)))
-           (sa (fxand rgba-col 255)))
-      (if (or (not (presentedboxv16-admitted box)) (fx<= sa 0)
-              (fx<= dev-w 0) (fx<= dev-h 0) (fx> dev-w 16384) (fx> dev-h 16384)
-              (fx>= x0 x1) (fx>= y0 y1)
-              (fx< (u8-vec-len fb) (fxshl (fx* dev-w dev-h) 2)))
-        fb
-        (paint-xform-go! fb dev-w dpr-q4 box y0 y1 x0 x0 x1
-          (fxand (fxshr rgba-col 24) 255) (fxand (fxshr rgba-col 16) 255) (fxand (fxshr rgba-col 8) 255) sa)))))
