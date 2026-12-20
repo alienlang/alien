@@ -44,20 +44,20 @@
   (defmacro present? (dense defs i mx)
     `(or ,dense (fx= (i64-vec-ref ,defs ,i) ,mx)))
 
-  ;; Scalar tail for dense prefix offsets of PLAIN byte arrays (remaining 0..7 entries).
-  (def- plain-offsets-dense-tail ((s str) (p i64) (end4 i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+  ;; Param-0 PTW scalar tail for dense prefix offsets of PLAIN byte arrays (remaining 0..7 entries).
+  (def- plain-offsets-dense-tail ((out !i64-vec) (s str) (p i64) (end4 i64) (i i64) (n i64)) -> !i64-vec
     (cond
       ((fx>= i n) out)
       ((fx> p end4) (i64-vec-set out 0 -1))
       (t
        (let ((q (fx+ (fx+ p 4) (bytes-u32-at s p))))
          (if (fx> q (fx+ end4 4)) (i64-vec-set out 0 -1)
-           (plain-offsets-dense-tail s q end4 (fx+ i 1) n (i64-vec-set out (fx+ i 1) q)))))))
+           (plain-offsets-dense-tail (i64-vec-set out (fx+ i 1) q) s q end4 (fx+ i 1) n))))))
 
-  ;; 8x-unrolled dense prefix offsets for PLAIN byte arrays (6 register args, #505 loop-BCE on out, halves loop overhead).
-  (def- plain-offsets-dense ((s str) (p i64) (end4 i64) (i i64) (n8 i64) (out !i64-vec)) -> !i64-vec
+  ;; Param-0 PTW 8x-unrolled dense prefix offsets for PLAIN byte arrays (0 rt_x64_wr_slow, 0 rt_fbip, high-offset-first BCE).
+  (def- plain-offsets-dense ((out !i64-vec) (s str) (p i64) (end4 i64) (i i64) (n8 i64)) -> !i64-vec
     (cond
-      ((fx>= i n8) (plain-offsets-dense-tail s p end4 i (fx- (len out) 1) out))
+      ((fx>= i n8) (let ((n (fx- (i64-vec-len out) 1))) (plain-offsets-dense-tail out s p end4 i n)))
       ((fx> p end4) (i64-vec-set out 0 -1))
       (t
        (let ((q1 (fx+ (fx+ p 4) (bytes-u32-at s p))))
@@ -68,54 +68,54 @@
                  (if (fx> q3 end4) (i64-vec-set out 0 -1)
                    (let ((q4 (fx+ (fx+ q3 4) (bytes-u32-at s q3))))
                      (if (fx> q4 end4) (i64-vec-set out 0 -1)
-                       (let* (((v1 !i64-vec) (i64-vec-set out (fx+ i 1) q1))
-                              ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 2) q2))
-                              ((v3 !i64-vec) (i64-vec-set v2 (fx+ i 3) q3))
-                              ((v4 !i64-vec) (i64-vec-set v3 (fx+ i 4) q4))
-                              (q5 (fx+ (fx+ q4 4) (bytes-u32-at s q4))))
-                         (if (fx> q5 end4) (i64-vec-set v4 0 -1)
+                       (let ((q5 (fx+ (fx+ q4 4) (bytes-u32-at s q4))))
+                         (if (fx> q5 end4) (i64-vec-set out 0 -1)
                            (let ((q6 (fx+ (fx+ q5 4) (bytes-u32-at s q5))))
-                             (if (fx> q6 end4) (i64-vec-set v4 0 -1)
+                             (if (fx> q6 end4) (i64-vec-set out 0 -1)
                                (let ((q7 (fx+ (fx+ q6 4) (bytes-u32-at s q6))))
-                                 (if (fx> q7 end4) (i64-vec-set v4 0 -1)
+                                 (if (fx> q7 end4) (i64-vec-set out 0 -1)
                                    (let ((q8 (fx+ (fx+ q7 4) (bytes-u32-at s q7))))
-                                     (if (fx> q8 (fx+ end4 4)) (i64-vec-set v4 0 -1)
-                                       (let* (((v5 !i64-vec) (i64-vec-set v4 (fx+ i 5) q5))
-                                              ((v6 !i64-vec) (i64-vec-set v5 (fx+ i 6) q6))
-                                              ((v7 !i64-vec) (i64-vec-set v6 (fx+ i 7) q7)))
-                                         (plain-offsets-dense s q8 end4 (fx+ i 8) n8 (i64-vec-set v7 (fx+ i 8) q8))))))))))))))))))))))
+                                     (if (fx> q8 (fx+ end4 4)) (i64-vec-set out 0 -1)
+                                       (let* (((v8 !i64-vec) (i64-vec-set out (fx+ i 8) q8))
+                                              ((v1 !i64-vec) (i64-vec-set v8 (fx+ i 1) q1))
+                                              ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 2) q2))
+                                              ((v3 !i64-vec) (i64-vec-set v2 (fx+ i 3) q3))
+                                              ((v4 !i64-vec) (i64-vec-set v3 (fx+ i 4) q4))
+                                              ((v5 !i64-vec) (i64-vec-set v4 (fx+ i 5) q5))
+                                              ((v6 !i64-vec) (i64-vec-set v5 (fx+ i 6) q6)))
+                                         (plain-offsets-dense (i64-vec-set v6 (fx+ i 7) q7) s q8 end4 (fx+ i 8) n8)))))))))))))))))))))
 
-  ;; Spaced prefix offsets for PLAIN values: each present entry advances past its 4-byte length and payload, a null
-  ;; repeats the offset. Every length is checked against the extent; on failure offsets[0] becomes -1.
-  (def- plain-offsets ((s str) (p i64) (end i64) (defs i64-vec) (mx i64) (dense bool) (base i64) (i i64) (n i64)
-                       (out !i64-vec)) -> !i64-vec
+  ;; Param-0 PTW spaced prefix offsets for PLAIN values: each present entry advances past its 4-byte length and payload,
+  ;; a null repeats the offset. Every length is checked against the extent; on failure offsets[0] becomes -1.
+  (def- plain-offsets ((out !i64-vec) (s str) (p i64) (end i64) (defs i64-vec) (mx i64) (dense bool)
+                       (base i64) (i i64) (n i64)) -> !i64-vec
     (cond ((fx= i n) out)
           ((not (present? dense defs (fx+ base i) mx))
-           (plain-offsets s p end defs mx dense base (fx+ i 1) n (i64-vec-set out (fx+ i 1) p)))
+           (plain-offsets (i64-vec-set out (fx+ i 1) p) s p end defs mx dense base (fx+ i 1) n))
           ((fx< (fx- end p) 4) (i64-vec-set out 0 -1))
           (t (let ((q (fx+ (fx+ p 4) (bytes-u32-at s p))))
                (if (fx> q end) (i64-vec-set out 0 -1)
-                 (plain-offsets s q end defs mx dense base (fx+ i 1) n (i64-vec-set out (fx+ i 1) q)))))))
+                 (plain-offsets (i64-vec-set out (fx+ i 1) q) s q end defs mx dense base (fx+ i 1) n))))))
 
   ;; Borrows a PLAIN BYTE_ARRAY page as a prefixed segment after checking every length.
   (def plain-seg ((s str) (p i64) (end i64) (base i64) (n i64) (defs i64-vec) (mx i64) (dense bool)) -> (r/Result Seg str)
     (let* (((init !i64-vec) (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 p))
-           (off (if dense (plain-offsets-dense s p (fx- end 4) 0 (fx- n 7) init)
-                  (plain-offsets s p end defs mx nil base 0 n init))))
+           (off (if dense (plain-offsets-dense init s p (fx- end 4) 0 (fx- n 7))
+                  (plain-offsets init s p end defs mx nil base 0 n))))
       (if (fx< (i64-vec-ref off 0) 0) (r/Err "parquet: truncated PLAIN byte array")
         (r/Ok (make-seg base n s off t)))))
 
-  ;; Dense offsets for back-to-back fixed-width values (5 args, #505 loop-BCE on out).
-  (def- fixed-offsets-dense ((wd i64) (i i64) (n i64) (acc i64) (out !i64-vec)) -> !i64-vec
+  ;; Param-0 PTW dense offsets for back-to-back fixed-width values (5 args, #505 loop-BCE on out).
+  (def- fixed-offsets-dense ((out !i64-vec) (wd i64) (i i64) (n i64) (acc i64)) -> !i64-vec
     (if (fx>= i n) out
       (let ((a (fx+ acc wd)))
-        (fixed-offsets-dense wd (fx+ i 1) n a (i64-vec-set out (fx+ i 1) a)))))
+        (fixed-offsets-dense (i64-vec-set out (fx+ i 1) a) wd (fx+ i 1) n a))))
 
   ;; Spaced offsets for fixed-width values laid out back to back from start.
   (def- fixed-offsets ((defs i64-vec) (mx i64) (dense bool) (base i64) (wd i64) (i i64) (n i64) (acc i64)
                        (out !i64-vec)) -> !i64-vec
     (cond
-      (dense (fixed-offsets-dense wd i n acc out))
+      (dense (fixed-offsets-dense out wd i n acc))
       ((fx= i n) out)
       (t
        (let ((a (if (fx= (i64-vec-ref defs (fx+ base i)) mx) (fx+ acc wd) acc)))

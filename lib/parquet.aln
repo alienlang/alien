@@ -699,9 +699,9 @@
             ((r/Err _e) nil)
             ((r/Ok seg) (inflate-bytes-segs s codec (cdr xs) (fx+ base pn) empty (cons seg acc))))))))
 
-  ;; Ensures reusable page-decompression scratch holds at least mx + 128 bytes without reallocating across chunks.
+  ;; Ensures reusable page-decompression scratch holds at least mx + 256 bytes (matching zstd_seq/ensure-u8-room).
   (def- ensure-page-scratch ((sc !u8-vec) (mx i64)) -> !u8-vec
-    (if (fx>= (u8-vec-len sc) (fx+ mx 128)) sc (zstd/make-dctx mx)))
+    (if (fx>= (u8-vec-len sc) (fx+ mx 256)) sc (zstd/make-dctx mx)))
 
   ;; Shared eligibility check and page planner for the required-PLAIN fast path across codecs 0/1/6/7 (rejects LZ4_RAW
   ;; pages over 16 MiB so scratch is never over-allocated before block-decompress-into-u8! declines).
