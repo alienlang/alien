@@ -2455,7 +2455,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 with live OpenSSL,
 #      crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
-#   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
+#   5. All 11 Pure-Alien OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.aln` via `--link-exe --link-lib crypto`).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the
 #      machine-code audit of every hand-emitted crypto leaf (`alien-ir-verify --ct-leaf` via
 #      `tests/crypto/ct_leaf_audit_test.aln`).

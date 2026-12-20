@@ -11,7 +11,7 @@
 ;;;      Cases 1..7 across 1..257 B chunk splits + empty chunks + immutable mid-stream checkpointing.
 ;;;   5. O(1)-RAM streaming AES-256-CBC enc/dec across arbitrary hostile chunk splits (1..1024 B +
 ;;;      empty chunks), post-final & truncated/non-aligned rejections, and 4 MiB streaming run.
-;;;   6. `rpc` entrypoint for live OpenSSL 3.5.9 differential oracle (`diff_crypto_stream_openssl.py`).
+;;;   6. `rpc` entrypoint for live OpenSSL 3.5.9 differential oracle (`diff_crypto_stream_openssl.aln`).
 
 (import result :as res)
 (import crypto :as c)

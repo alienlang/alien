@@ -1,0 +1,134 @@
+;;; tests/crypto/diff_gcm_siv_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for RFC 8452 AES-256-GCM-SIV.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_gcm_siv_openssl.aln --link-exe /tmp/diff_siv --link-lib crypto && /tmp/diff_siv
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; Encode a list of byte strings as quoted hex literals for --args.
+(def- quote-hex-list ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (u/quote-alien-str (u/hex-encode (car xs))) (quote-hex-list (cdr xs)))))
+
+;; Call an oracle entry point on the compiled Alien crypto_safe_suite binary (via pinned QEMU fd when exe is non-nil).
+(def- rpc ((exe (? (pair str i64))) (prefix (list str)) (entry str) (args (list str))) -> str (!fs-ro !ffi !exec !actors)
+  (let* ((enc (cat "(" (u/join-sep (quote-hex-list args) " ") ")"))
+         (argv (append prefix (list "--call" entry "--args" enc)))
+         (out (if (null exe) (u/must-exec argv "" (cat "rpc " entry)) (o/ossl-must-exec-exe exe argv "" (cat "rpc " entry)))))
+    (u/strip-alien-quotes out)))
+
+;; Deterministic length schedule matching RFC 8452 edge blocks (0, 1, 15..97, 255, 1000).
+(def- pt-lengths () -> (list i64)
+  (list 0 1 15 16 17 31 32 33 47 48 49 64 95 96 97 255 1000))
+
+;; Run one seeded AES-256-GCM-SIV case: seal, open, nonce reuse, and 3 tamper rejections (7 checks).
+(def- check-one ((exe (? (pair str i64))) (prefix (list str)) (mode str) (i i64) (r u/Rng)) -> (pair i64 u/Rng) (!fs-ro !ffi !exec !actors)
+  (let* ((lens (pt-lengths))
+         (p1 (u/rng-bytes r 32)) (key (car p1))
+         (p2 (u/rng-bytes (cdr p1) 12)) (nonce (car p2))
+         (p3 (if (fx< i (len lens)) (cons (nth i lens) (cdr p2)) (u/rng-range (cdr p2) 300)))
+         (p4 (u/rng-bytes (cdr p3) (car p3))) (pt (car p4))
+         (aad-lens (list 0 1 16 33))
+         (p5 (if (fx< i 8) (cons (nth (fxand i 3) aad-lens) (cdr p4)) (u/rng-range (cdr p4) 80)))
+         (p6 (u/rng-bytes (cdr p5) (car p5))) (aad (car p6))
+         (want (o/ossl-aead-seal "aes-256-gcm-siv" key nonce aad pt))
+         (_w (u/check! (not (null want)) (cat mode ": OpenSSL GCM-SIV seal returned nil")))
+         (wbytes (if (null want) "" want))
+         (got (rpc exe prefix "oracle-siv-seal" (list key nonce aad pt)))
+         (_1 (u/check! (equal got (u/hex-encode wbytes)) (cat mode ": seal mismatch len(pt)=" (str (len pt)))))
+         (got-pt (rpc exe prefix "oracle-siv-open" (list key nonce aad wbytes)))
+         (_2 (u/check! (equal got-pt (u/hex-encode pt)) (cat mode ": Alien failed to open OpenSSL ct")))
+         (other (cat pt (u/bytes-fill 1 1)))
+         (want2 (o/ossl-aead-seal "aes-256-gcm-siv" key nonce aad other))
+         (w2 (if (null want2) "" want2))
+         (got2 (rpc exe prefix "oracle-siv-seal" (list key nonce aad other)))
+         (tag1 (sub wbytes (fx- (len wbytes) 16) (len wbytes)))
+         (tag2 (sub w2 (fx- (len w2) 16) (len w2)))
+         (_3 (u/check! (and (equal got2 (u/hex-encode w2)) (not (equal tag1 tag2))) (cat mode ": nonce-reuse mismatch")))
+         (pos (if (fx= (len pt) 0) (fx- (len wbytes) 1) (fxshr (len pt) 1)))
+         (bad-ct (u/bytes-flip-byte wbytes pos 1))
+         (bad-aad (cat aad "x"))
+         (bad-nonce (u/bytes-flip-byte nonce 0 1))
+         (_4 (u/check! (and (null (o/ossl-aead-open "aes-256-gcm-siv" key nonce aad bad-ct))
+                            (s/starts-with (rpc exe prefix "oracle-siv-open" (list key nonce aad bad-ct)) "ERR "))
+                       (cat mode ": tampered ct/tag byte not rejected")))
+         (_5 (u/check! (and (null (o/ossl-aead-open "aes-256-gcm-siv" key nonce bad-aad wbytes))
+                            (s/starts-with (rpc exe prefix "oracle-siv-open" (list key nonce bad-aad wbytes)) "ERR "))
+                       (cat mode ": tampered aad not rejected")))
+         (_6 (u/check! (and (null (o/ossl-aead-open "aes-256-gcm-siv" key bad-nonce aad wbytes))
+                            (s/starts-with (rpc exe prefix "oracle-siv-open" (list key bad-nonce aad wbytes)) "ERR "))
+                       (cat mode ": tampered nonce not rejected"))))
+    (cons 7 (cdr p6))))
+
+;; Run n-cases seeded AES-256-GCM-SIV checks for one build mode.
+(def- check-mode-loop ((exe (? (pair str i64))) (prefix (list str)) (mode str) (i i64) (n i64) (r u/Rng) (acc i64)) -> i64 (!fs-ro !ffi !exec !actors)
+  (if (fx>= i n)
+    acc
+    (let ((res (check-one exe prefix mode i r)))
+      (check-mode-loop exe prefix mode (fx+ i 1) n (cdr res) (fx+ acc (car res))))))
+
+;; Execute one mode and print its PASS summary line.
+(def- check-mode ((exe (? (pair str i64))) (prefix (list str)) (mode str) (seed i64) (n-cases i64)) -> nil (!io !fs-ro !ffi !exec !actors)
+  (let ((checks (check-mode-loop exe prefix mode 0 n-cases (u/rng-new seed) 0)))
+    (print (cat "[PASS] " mode ": " (str checks) " AES-256-GCM-SIV OpenSSL checks"))
+    nil))
+
+;; Parse standalone CLI flags (--cases N >= 1, --seed N, --require); rejects unknown flags.
+(def- parse-args ((args (list str)) (cases i64) (seed i64) (req bool)) -> (tuple i64 i64 bool)
+  (cond
+    ((null args) (vec cases seed req))
+    ((and (equal (car args) "--cases") (not (null (cdr args))))
+     (let ((cval (u/parse-i64-dec (cadr args))))
+       (if (fx> cval 0)
+         (parse-args (cddr args) cval seed req)
+         (error "diff_gcm_siv_openssl: --cases must be >= 1"))))
+    ((and (equal (car args) "--seed") (not (null (cdr args))))
+     (parse-args (cddr args) cases (u/parse-i64-dec (cadr args)) req))
+    ((equal (car args) "--require")
+     (parse-args (cdr args) cases seed t))
+    (t (error (cat "diff_gcm_siv_openssl: unknown argument: " (car args))))))
+
+;; Compile and verify one (opt, target) combination (plus GC64K on native x86-64 -O2).
+(def- run-target ((alien str) (qemu (? (pair str i64))) (req bool) (bin str) (opt str) (tgt str) (seed i64) (n-cases i64)) -> nil (!io !fs-ro !ffi !exec !actors)
+  (let ((emu (equal tgt "aarch64-linux")))
+    (if (and emu (null qemu))
+      (if req
+        (error (cat "diff_gcm_siv_openssl: --require set and qemu-aarch64 not found (" tgt " " opt ")"))
+        (progn (print (cat "[SKIP] diff_gcm_siv_openssl " tgt " " opt ": qemu-aarch64 not found")) nil))
+      (let* ((_c (u/must-exec (list alien opt "--target" tgt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                    "--file" "tests/crypto/crypto_safe_suite.aln" "--bin" bin)
+                              "" (cat "compile " tgt " " opt)))
+             (exe (if emu qemu nil))
+             (pfx (list bin)))
+        (check-mode exe pfx (cat tgt " " opt) seed n-cases)
+        (if (and (not emu) (equal opt "-O2"))
+          (check-mode nil (append pfx (list "--gc-size" "65536")) (cat tgt " -O2 GC64K") seed n-cases)
+          nil)))))
+
+;; Entry point: verify AES-256-GCM-SIV across -O1/-O2/GC64K/AArch64 against OpenSSL 3.5+ libcrypto.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((cfg (parse-args (cdr (sys-argv)) 24 8452 nil))
+         (n-cases (at cfg 0))
+         (seed (at cfg 1))
+         (req (at cfg 2))
+         (alien (sh/path-join (sh/cwd) "build/alien")))
+    (cond
+      ((not (o/ossl-has-cipher "AES-256-GCM-SIV"))
+       (if req
+         (progn (print "[FAIL] diff_gcm_siv_openssl: --require set and AES-256-GCM-SIV unavailable") 1)
+         (progn (print "[SKIP] diff_gcm_siv_openssl: libcrypto.so.3 with AES-256-GCM-SIV not found") 0)))
+      ((not (sh/exec-p alien))
+       (print "[FAIL] diff_gcm_siv_openssl: build/alien not found")
+       1)
+      (t
+       (let ((qemu (o/ossl-open-qemu)))
+         (sh/with-temp-dir "alien-gcm-siv"
+           (lambda (td)
+             (let ((bin (sh/path-join td "siv")))
+               (run-target alien qemu req bin "-O1" "x86-64-linux" seed n-cases)
+               (run-target alien qemu req bin "-O2" "x86-64-linux" seed n-cases)
+               (run-target alien qemu req bin "-O1" "aarch64-linux" seed n-cases)
+               (run-target alien qemu req bin "-O2" "aarch64-linux" seed n-cases)
+               (o/ossl-close-exe qemu)
+               (print "ALL_GCM_SIV_OPENSSL_DIFF_OK")
+               0))))))))

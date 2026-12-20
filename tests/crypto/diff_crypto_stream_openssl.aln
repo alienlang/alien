@@ -1,0 +1,102 @@
+;;; tests/crypto/diff_crypto_stream_openssl.aln -- Pure-Alien OpenSSL 3.5+ oracle for lib/crypto_stream.aln.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_crypto_stream_openssl.aln --link-exe /tmp/diff_stream --link-lib crypto && /tmp/diff_stream
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; One precomputed streaming differential trial: RPC request string + 6 expected pipe-delimited hex fields.
+(struct Trial (idx i64) (pt-len i64) (req str) (want (list str)))
+
+;; 44 edge lengths spanning 0..4112 B plus 16 seeded random lengths (60 trials total).
+(def- edge-lengths () -> (list i64)
+  (list 0 1 2 7 14 15 16 17 18 31 32 33 47 48 49
+        55 56 63 64 65 79 80 127 128 129 239 240 255
+        256 257 271 272 273 511 512 513 592 1023 1024 1025
+        2048 4095 4096 4112))
+
+;; Append k seeded random lengths in [0, 4112] to base lengths.
+(def- add-rand-lens ((r u/Rng) (k i64) (acc (list i64))) -> (pair (list i64) u/Rng)
+  (if (fx<= k 0)
+    (cons (reverse acc) r)
+    (let ((p (u/rng-randint r 0 4112)))
+      (add-rand-lens (cdr p) (fx- k 1) (cons (car p) acc)))))
+
+;; Build all 60 precomputed trials backed by OpenSSL 3.5+ EVP_aes_256_cbc, EVP_sha256, and EVP_MAC HMAC.
+(def- build-trials ((lens (list i64)) (idx i64) (r u/Rng) (acc (list Trial))) -> (list Trial) !ffi
+  (if (null lens)
+    (reverse acc)
+    (let* ((pt-len (car lens))
+           (hmk-lens (list 0 1 16 20 32 63 64 65 128 131 200))
+           (s1-choices (list 1 3 7 15 16 17 31 32 33 63 64 65 128 257 1024))
+           (s2-choices (list 1 5 15 16 17 31 32 33 64 255 512))
+           (p1 (u/rng-bytes r 32)) (ek (car p1))
+           (p2 (u/rng-bytes (cdr p1) 32)) (mk (car p2))
+           (p3 (u/rng-bytes (cdr p2) (nth (fxmod idx (len hmk-lens)) hmk-lens))) (hmk (car p3))
+           (p4 (u/rng-bytes (cdr p3) 16)) (iv (car p4))
+           (p5 (if (fx= (fxmod idx 5) 0) (cons 0 (cdr p4)) (u/rng-randint (cdr p4) 1 130)))
+           (p6 (u/rng-bytes (cdr p5) (car p5))) (ad (car p6))
+           (p7 (u/rng-bytes (cdr p6) pt-len)) (pt (car p7))
+           (p8 (u/rng-choice (cdr p7) s1-choices)) (step1 (car p8))
+           (p9 (u/rng-choice (cdr p8) s2-choices)) (step2 (car p9))
+           (want-ct (o/ossl-aes-cbc-pkcs7-enc ek iv pt))
+           (_dec (u/check! (equal (o/ossl-aes-cbc-pkcs7-dec ek iv want-ct) pt) "OpenSSL CBC roundtrip"))
+           (want-tag (o/ossl-hmac "SHA256" mk (cat (u/u64-be-bytes (len ad)) ad iv want-ct)))
+           (want-etm (cat want-ct want-tag))
+           (want-sha (o/ossl-digest "sha256" pt))
+           (want-hmac (o/ossl-hmac "SHA256" hmk pt))
+           (ct-h (u/hex-encode want-ct))
+           (want (list ct-h (u/hex-encode want-etm) (u/hex-encode want-sha) (u/hex-encode want-hmac) ct-h "1"))
+           (req (u/join-sep (list (u/hex-encode ek) (u/hex-encode mk) (u/hex-encode iv) (u/hex-encode ad)
+                                  (u/hex-encode pt) (str step1) (str step2) (u/hex-encode hmk)) "|")))
+      (build-trials (cdr lens) (fx+ idx 1) (cdr p9) (cons (make-trial idx pt-len req want) acc)))))
+
+;; Compare the 6 fields of one RPC response against expected values, returning checks added (6).
+(def- check-fields ((mode str) (idx i64) (nms (list str)) (got (list str)) (want (list str)) (acc i64)) -> i64
+  (if (null nms)
+    acc
+    (progn
+      (u/check! (equal (car got) (car want))
+                (cat "MISMATCH mode=" mode " trial=" (str idx) " " (car nms) ": got=" (car got) " want=" (car want)))
+      (check-fields mode idx (cdr nms) (cdr got) (cdr want) (fx+ acc 1)))))
+
+;; Run all trials under one environment mode (HW or SW), returning total checks.
+(def- run-mode ((bin str) (mode str) (env (list (pair str (? str)))) (ts (list Trial)) (acc i64)) -> i64 (!fs-ro !ffi !exec)
+  (if (null ts)
+    acc
+    (let* ((tr (car ts))
+           (raw (u/must-exec-env (list bin "--call" "rpc" "--args" (cat "(" (u/quote-alien-str (trial-req tr)) ")"))
+                                 env "" (cat mode " trial " (str (trial-idx tr)))))
+           (got (u/split-char (u/strip-alien-quotes raw) "|"))
+           (_ (u/check! (fx= (len got) 6) (cat mode " trial " (str (trial-idx tr)) ": bad rpc len")))
+           (c (check-fields mode (trial-idx tr) (list "cbc_pkcs7" "etm" "sha256_stream" "hmac_stream" "cbc_stream" "dec_ok")
+                            got (trial-want tr) 0)))
+      (run-mode bin mode env (cdr ts) (fx+ acc c)))))
+
+;; Entry point: verify 720 streaming checks (HW + SW) + 65 MiB / 256 MiB large-bounds check.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !try)
+  (let* ((_noargs (if (null (cdr (sys-argv))) t (error (cat "diff_crypto_stream_openssl: unknown argument: " (cadr (sys-argv))))))
+         (root (sh/cwd))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "tests/crypto/crypto_stream_test.aln")))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[SKIP] diff_crypto_stream_openssl: " alien " not found")) 0)
+      (sh/with-temp-dir "diff_crypto_stream"
+        (lambda (td)
+          (let* ((bin (sh/path-join td "crypto_stream_bin"))
+                 (_c (u/must-exec (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                        "--file" src "--bin" bin) "" "compile crypto_stream_test"))
+                 (lp (add-rand-lens (u/rng-new 20261218) 16 (reverse (edge-lengths))))
+                 (lens (car lp))
+                 (trials (build-trials lens 0 (cdr lp) nil))
+                 (hw-env (list (cons "ALIEN_NO_HW_AEAD" nil) (cons "ALIEN_NO_SHA_NI" nil)))
+                 (sw-env (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_NO_SHA_NI" "1")))
+                 (c1 (run-mode bin "hw" hw-env trials 0))
+                 (c2 (run-mode bin "sw" sw-env trials c1))
+                 (lb (s/trim (u/must-exec-env (list bin "--call" "test-large-bounds") hw-env "" "test-large-bounds"))))
+            (u/check! (s/contains lb "LARGE_BOUNDS_OK") (cat "large-bounds failed: " lb))
+            (print (cat (str c2) " checks across " (str (len lens))
+                        " trials x 2 modes (HW + SW, 0..4112 B, HMAC keys 0..200 B, " lb "), 0 mismatches, 0 skips"))
+            (print "CRYPTO_STREAM_DIFF_OK")
+            0))))))
