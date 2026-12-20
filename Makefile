@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm verify-moe verify-dw-gpu test-moe bench-moe
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm verify-moe verify-dw-gpu test-moe bench-moe
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -2403,6 +2403,65 @@ test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-test-hygiene.aln
+
+# Pure-Alien fail-closed pre-commit & pre-push gate (`origin/main..HEAD`; also invoked by `.githooks/pre-commit` & `.githooks/pre-push`).
+PRE_PUSH_BASE ?= origin/main
+export PRE_PUSH_BASE
+check-pre-push: build/alien-compiler build/alien build/alien-run build/alien-fmt
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --base "$$PRE_PUSH_BASE" --head HEAD
+
+# Enable repo-managed pre-commit (staged hygiene) & pre-push (push + Reviewed-By: checks) installed outside the
+# working tree under `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*` along with the complete
+# trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`) and an immutable bootstrap `lib/`+`tools/scripts/`.
+# Snapshots are immutable once published and never pruned during install so concurrent installs, included configs, and
+# in-flight hooks can never lose a live generation.
+install-hooks: build/alien-compiler build/alien build/alien-run build/alien-fmt
+	@set -eu; \
+	CDIR=$$(cd "$$(git rev-parse --git-common-dir)" && pwd); \
+	VROOT="$$CDIR/alien-trusted-hooks.d"; \
+	mkdir -p "$$VROOT"; \
+	STAGE=$$(mktemp -d "$$VROOT/stage-XXXXXXXX"); \
+	cleanup() { \
+	  if [ -n "$$STAGE" ]; then rm -rf "$$STAGE"; STAGE=""; fi; \
+	}; \
+	on_sig() { cleanup; exit 130; }; \
+	trap 'cleanup' EXIT; \
+	trap 'on_sig' HUP INT TERM; \
+	mkdir -p "$$STAGE/tools"; \
+	cp -f .githooks/pre-commit "$$STAGE/pre-commit"; \
+	cp -f .githooks/pre-push "$$STAGE/pre-push"; \
+	cp -f build/alien-compiler "$$STAGE/alien-compiler"; \
+	cp -f build/alien "$$STAGE/alien"; \
+	cp -f build/alien-run "$$STAGE/alien-run"; \
+	cp -f build/alien-fmt "$$STAGE/alien-fmt"; \
+	cp -R lib "$$STAGE/lib"; \
+	cp -R tools/scripts "$$STAGE/tools/scripts"; \
+	chmod +x "$$STAGE/pre-commit" "$$STAGE/pre-push" "$$STAGE/alien-compiler" "$$STAGE/alien" "$$STAGE/alien-run" "$$STAGE/alien-fmt"; \
+	PATH="/usr/bin:/bin" "$$STAGE/alien-run" --lib-dir "$$STAGE/lib" "$$STAGE/tools/scripts/check_pre_push.aln" --self-test >/dev/null; \
+	VDIR=$$(mktemp -d "$$VROOT/v-XXXXXXXX"); \
+	rmdir "$$VDIR"; \
+	mv "$$STAGE" "$$VDIR"; \
+	STAGE=""; \
+	if [ "$$(git config --bool --get extensions.worktreeConfig 2>/dev/null || echo false)" = "true" ]; then \
+	  CFG_ARG="--worktree"; \
+	  SCOPE=" (worktree config)"; \
+	else \
+	  CFG_ARG="--local"; \
+	  SCOPE=""; \
+	fi; \
+	n=0; \
+	until git config "$$CFG_ARG" core.hooksPath "$$VDIR" 2>/dev/null; do \
+	  n=$$((n + 1)); \
+	  if [ "$$n" -ge 40 ]; then git config "$$CFG_ARG" core.hooksPath "$$VDIR"; fi; \
+	  sleep 0.05; \
+	done; \
+	EFF=$$(git config --includes --get core.hooksPath 2>/dev/null || true); \
+	if [ "$$EFF" != "$$VDIR" ]; then \
+	  echo "install-hooks: effective core.hooksPath ('$$EFF') does not match installed '$$VDIR'; check 'git config --show-origin --includes --get-all core.hooksPath'" >&2; \
+	  exit 1; \
+	fi; \
+	echo "[OK] Installed & verified trusted hooks + full toolchain in $$VDIR$$SCOPE"
 
 # Perf & compile-time guard v3.0 (tools/scripts/check_perf_guard.aln + tools/scripts/perf_guard/*.aln, budgets in
 # bench/perf_guard/budgets.json): 32-core dynamic work queue, 4-counter PMU (instructions, cycles, branches,
