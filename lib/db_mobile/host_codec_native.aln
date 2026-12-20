@@ -1,0 +1,392 @@
+;;; AlienDB Mobile standalone C-ABI host codec & validator library (--lib --lib-prefix adm_hc_).
+;;; Replaces the ADMK/ADMT/ADMD/ADMF/ADMN codecs and name/edition/boot-id/engine-filename validators
+;;; previously in ext/db_mobile/core/adm_crc32c.c by reusing lib/db_mobile/{store,segment}.aln.
+;;; Intentional strictness: ADMK/ADMT/ADMD/ADMF decoders delegate to db_mobile.store and reject
+;;; embedded NUL bytes inside wire name/id fields (preventing C-string truncation mismatch).
+;;; Every C-ABI export carries a fail-closed :on-error sentinel (including true/1 on
+;;; adm_intent_failed_active and adm_post_create_engine_file under RLIMIT_AS exhaustion).
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.segment :as sg)
+(import db_mobile.store :as st)
+
+;; ---------------------------------------------------------------------------
+;; Constants & Safe Bounded C-String / Buffer Marshaling Helpers
+;; ---------------------------------------------------------------------------
+
+;; Status code for success (ADM_OK = 0).
+(def- HC-OK () -> i64 0)
+
+;; Status code for invalid argument (ADM_ERR_BAD_ARG = -1).
+(def- HC-ERR-BAD-ARG () -> i64 -1)
+
+;; Status code for malformed record (ADM_ERR_BAD_RECORD = -2).
+(def- HC-ERR-BAD-RECORD () -> i64 -2)
+
+;; Scan NUL terminator within [0..max-len] without reading past NUL; returns index or -1 if > max-len.
+(def- cstr-len-bounded ((ptr int) (i i64) (max-len i64)) -> i64 !ffi
+  (cond
+    ((fx> i max-len) -1)
+    ((fx= (ffi-read-u8 ptr i) 0) i)
+    (t (cstr-len-bounded ptr (fx+ i 1) max-len))))
+
+;; Read a NUL-terminated C string up to max-len bytes, or nil if ptr is NULL or strlen > max-len.
+(def- read-cstr-max ((ptr int) (max-len i64)) -> (? str) !ffi
+  (if (ffi-ptr-null? ptr)
+    nil
+    (let ((n (cstr-len-bounded ptr 0 max-len)))
+      (cond
+        ((fx< n 0) nil)
+        ((fx= n 0) "")
+        (t (ffi-read-str ptr n))))))
+
+;; Write Alien string s plus a trailing NUL byte into dst[0..cap); returns true on fit, false otherwise.
+(def- write-cstr-fit ((dst int) (cap int) (s str)) -> bool !ffi
+  (let ((n (len s)))
+    (cond
+      ((ffi-ptr-null? dst) nil)
+      ((< cap (fx+ n 1)) nil)
+      (t (progn
+           (if (fx> n 0) (ffi-write-bytes dst n s) nil)
+           (ffi-write-u8 dst n 0)
+           t)))))
+
+;; Write raw bytes s into out[0..out-cap) and store len(s) into *out-len; returns ADM_OK or ADM_ERR_BAD_ARG.
+(def- write-rec-out ((out int) (out-cap int) (out-len int) (s str)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n))
+      (HC-ERR-BAD-ARG)
+      (progn
+        (if (fx> n 0) (ffi-write-bytes out n s) nil)
+        (ffi-write-u64 out-len 0 n)
+        (HC-OK)))))
+
+;; ---------------------------------------------------------------------------
+;; Validators & Name Encoding (Reusing db_mobile.store & db_mobile.segment)
+;; ---------------------------------------------------------------------------
+
+;; Validate durability (mode, cls) pair (masks C uint8_t low byte).
+(def hc-durability-valid ((mode i64) (cls i64)) -> bool
+  (sg/durability-valid-p (fxand mode 255) (fxand cls 255)))
+
+;; Validate 16-byte lowercase hex edition identifier.
+(def hc-edition-id-valid ((ed-id int)) -> bool !ffi
+  (let ((s (read-cstr-max ed-id 16)))
+    (if (null s) nil (st/edition-id-valid-p s))))
+
+;; Validate 19-byte edition directory name "ed-<16 lowercase hex>".
+(def hc-edition-dir-valid ((dir-name int)) -> bool !ffi
+  (let ((s (read-cstr-max dir-name 19)))
+    (if (null s) nil (st/edition-dir-valid-p s))))
+
+;; Check whether byte c is permitted in a raw database name [a-zA-Z0-9_-].
+(def- raw-name-char-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)
+      (fx= c 45)))
+
+;; Verify all bytes in s[i..n) are valid raw database name characters.
+(def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (raw-name-char-p (char-code-at s i))) nil)
+    (t (raw-name-loop s (fx+ i 1) n))))
+
+;; Validate raw database name (1..120 bytes of [a-zA-Z0-9_-]).
+(def hc-raw-name-valid ((name int)) -> bool !ffi
+  (let ((s (read-cstr-max name 120)))
+    (if (null s)
+      nil
+      (let ((n (len s)))
+        (and (fx>= n 1) (fx<= n 120) (raw-name-loop s 0 n))))))
+
+;; Encode valid raw database name s[i..n) into sb, escaping uppercase A..Z as +a..+z.
+(def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 65) (fx<= c 90))
+        (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ c 32)))
+        (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+;; Encode raw database name into out[0..out-cap) with NUL terminator; returns ADM_OK or ADM_ERR_BAD_ARG.
+(def hc-encode-name ((raw-name int) (out int) (out-cap int)) -> i64 !ffi
+  (let ((s (read-cstr-max raw-name 120)))
+    (if (or (null s) (fx< (len s) 1) (not (raw-name-loop s 0 (len s))))
+      (HC-ERR-BAD-ARG)
+      (let ((enc (encode-name-loop s 0 (len s) (strbuf-new (fx* (len s) 2)))))
+        (if (write-cstr-fit out out-cap enc) (HC-OK) (HC-ERR-BAD-ARG))))))
+
+;; Validate canonical +-encoded database name (1..240 bytes, 1..120 decoded chars).
+(def hc-enc-name-valid ((enc-name int)) -> bool !ffi
+  (let ((s (read-cstr-max enc-name 240)))
+    (if (null s) nil (st/enc-name-valid-p s))))
+
+;; Validate boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding ".", "..", and "unknown").
+(def hc-boot-id-valid ((boot-id int)) -> bool !ffi
+  (let ((s (read-cstr-max boot-id 128)))
+    (if (null s) nil (st/boot-id-valid-p s))))
+
+;; Validate bridge queryTag characters [0-9A-Za-z._:-] and reject consecutive ".." traversal sequences.
+(def- query-tag-loop ((s str) (i i64) (n i64) (prev i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx= c 46) (fx= prev 46)) nil)
+        ((or (and (fx>= c 48) (fx<= c 57))
+             (and (fx>= c 65) (fx<= c 90))
+             (and (fx>= c 97) (fx<= c 122))
+             (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
+         (query-tag-loop s (fx+ i 1) n c))
+        (t nil)))))
+
+;; Validate bridge queryTag (1..64 bytes of [0-9A-Za-z._:-] with no "..").
+(def hc-bridge-query-tag-valid ((query-tag int)) -> bool !ffi
+  (let ((s (read-cstr-max query-tag 64)))
+    (if (null s)
+      nil
+      (let ((n (len s)))
+        (and (fx>= n 1) (fx<= n 64) (query-tag-loop s 0 n 0))))))
+
+;; Validate engine filename (manifest.{0,1}, genesis.adms, log-<u60>.adml, seg-<u60>-<u60>.adms).
+(def hc-engine-file-name-valid ((fname int)) -> bool !ffi
+  (let ((s (read-cstr-max fname 32)))
+    (if (null s) nil (st/engine-file-name-p s))))
+
+;; Return 1 iff fname is an engine file that initial creation never writes (fail-closed :on-error 1).
+(def hc-post-create-engine-file ((fname int)) -> i64 !ffi
+  (let ((s (read-cstr-max fname 32)))
+    (cond
+      ((null s) 0)
+      ((and (st/engine-file-name-p s)
+            (not (equal s "manifest.0"))
+            (not (equal s "manifest.1"))
+            (not (equal s "genesis.adms"))
+            (not (equal s "log-1.adml")))
+       1)
+      (t 0))))
+
+;; ---------------------------------------------------------------------------
+;; Native .intent-failed-* Marker Helpers
+;; ---------------------------------------------------------------------------
+
+;; Build .intent-failed-<boot_id|unknown> filename into out[0..out-cap); returns ADM_OK or ADM_ERR_BAD_ARG.
+(def hc-intent-failed-filename ((boot-known bool) (boot-id int) (out int) (out-cap int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out) (<= out-cap 0))
+    (HC-ERR-BAD-ARG)
+    (let ((bid (if boot-known (read-cstr-max boot-id 128) "")))
+      (if (null bid)
+        (HC-ERR-BAD-ARG)
+        (match (st/intent-failed-filename boot-known bid)
+          ((res/Err _) (HC-ERR-BAD-ARG))
+          ((res/Ok fname) (if (write-cstr-fit out out-cap fname) (HC-OK) (HC-ERR-BAD-ARG))))))))
+
+;; Check whether C string at ptr begins with the exact 15-byte prefix ".intent-failed-".
+(def- has-intent-prefix-p ((ptr int) (i i64)) -> bool !ffi
+  (if (fx>= i 15)
+    t
+    (let ((c (ffi-read-u8 ptr i)))
+      (if (not (fx= c (char-code-at ".intent-failed-" i))) nil (has-intent-prefix-p ptr (fx+ i 1))))))
+
+;; Return 1 iff fname is an active .intent-failed-* marker for the current boot (fail-closed :on-error 1).
+(def hc-intent-failed-active ((fname int) (cur-boot-known bool) (cur-boot-id int)) -> i64 !ffi
+  (cond
+    ((ffi-ptr-null? fname) 0)
+    ((not (has-intent-prefix-p fname 0)) 0)
+    ((not cur-boot-known) 1)
+    (t (let ((cur-s (read-cstr-max cur-boot-id 128))
+             (full-s (read-cstr-max fname 143)))
+         (cond
+           ((null cur-s) 1)
+           ((null full-s) 1)
+           (t (if (st/intent-failed-active-p full-s t cur-s) 1 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; ADMK / ADMT / ADMD / ADMF Record Codecs & Zero-Copy ADMN Slot Header Parser
+;; ---------------------------------------------------------------------------
+
+;; Encode AdmCreationRec (offset 0:mode, 1:cls, 8:heap_budget, 16:ed_id[17], 33:enc_name[241]) as ADMK or ADMT.
+(def- encode-creation-rec ((is-stable bool) (rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+    (HC-ERR-BAD-ARG)
+    (let* ((mode (ffi-read-u8 rec 0))
+           (cls (ffi-read-u8 rec 1))
+           (hb (ffi-read-u64 rec 8))
+           (ed (read-cstr-max (ffi-ptr-add rec 16) 16))
+           (nm (read-cstr-max (ffi-ptr-add rec 33) 240)))
+      (if (or (null ed) (null nm) (not (fixnump hb)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX)))
+        (HC-ERR-BAD-ARG)
+        (let ((cr (st/make-creationrec mode cls hb ed nm)))
+          (match (if is-stable (st/admt-encode cr) (st/admk-encode cr))
+            ((res/Err _) (HC-ERR-BAD-ARG))
+            ((res/Ok bytes) (write-rec-out out out-cap out-len bytes))))))))
+
+;; Decode ADMK or ADMT record from buf[0..len) and populate AdmCreationRec *out.
+(def- decode-creation-rec ((is-stable bool) (buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
+          (not (fixnump len)) (fx< len 43) (fx> len 282))
+    (HC-ERR-BAD-RECORD)
+    (let ((ed-s (read-cstr-max exp-ed 16))
+          (nm-s (read-cstr-max exp-nm 240)))
+      (if (or (null ed-s) (null nm-s))
+        (HC-ERR-BAD-RECORD)
+        (let ((raw (ffi-read-str buf len)))
+          (match (if is-stable (st/admt-decode raw ed-s nm-s) (st/admk-decode raw ed-s nm-s))
+            ((res/Err _) (HC-ERR-BAD-RECORD))
+            ((res/Ok cr)
+             (progn
+               (ffi-write-u8 out 0 (st/creationrec-mode cr))
+               (ffi-write-u8 out 1 (st/creationrec-cls cr))
+               (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
+               (write-cstr-fit (ffi-ptr-add out 16) 17 (st/creationrec-ed-id cr))
+               (write-cstr-fit (ffi-ptr-add out 33) 241 (st/creationrec-enc-name cr))
+               (HC-OK)))))))))
+
+;; Encode .created (ADMK) record.
+(def hc-admk-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
+  (encode-creation-rec nil rec out out-cap out-len))
+
+;; Decode and validate .created (ADMK) record against expected ed_id and enc_name.
+(def hc-admk-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
+  (decode-creation-rec nil buf len exp-ed exp-nm out))
+
+;; Encode .stable (ADMT) record.
+(def hc-admt-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
+  (encode-creation-rec t rec out out-cap out-len))
+
+;; Decode and validate .stable (ADMT) record against expected ed_id and enc_name.
+(def hc-admt-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
+  (decode-creation-rec t buf len exp-ed exp-nm out))
+
+;; Encode .destroying (ADMD) record from AdmDestroyRec (0:mode, 1:cls, 2:ed_id[17], 19:enc_name[241]).
+(def hc-admd-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+    (HC-ERR-BAD-ARG)
+    (let* ((mode (ffi-read-u8 rec 0))
+           (cls (ffi-read-u8 rec 1))
+           (ed (read-cstr-max (ffi-ptr-add rec 2) 16))
+           (nm (read-cstr-max (ffi-ptr-add rec 19) 240)))
+      (if (or (null ed) (null nm))
+        (HC-ERR-BAD-ARG)
+        (match (st/admd-encode (st/make-destroyrec mode cls ed nm))
+          ((res/Err _) (HC-ERR-BAD-ARG))
+          ((res/Ok bytes) (write-rec-out out out-cap out-len bytes)))))))
+
+;; Decode and validate .destroying (ADMD) record into AdmDestroyRec *out.
+(def hc-admd-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
+          (not (fixnump len)) (fx< len 35) (fx> len 274))
+    (HC-ERR-BAD-RECORD)
+    (let ((ed-s (read-cstr-max exp-ed 16))
+          (nm-s (read-cstr-max exp-nm 240)))
+      (if (or (null ed-s) (null nm-s))
+        (HC-ERR-BAD-RECORD)
+        (match (st/admd-decode (ffi-read-str buf len) ed-s nm-s)
+          ((res/Err _) (HC-ERR-BAD-RECORD))
+          ((res/Ok dr)
+           (progn
+             (ffi-write-u8 out 0 (st/destroyrec-mode dr))
+             (ffi-write-u8 out 1 (st/destroyrec-cls dr))
+             (write-cstr-fit (ffi-ptr-add out 2) 17 (st/destroyrec-ed-id dr))
+             (write-cstr-fit (ffi-ptr-add out 19) 241 (st/destroyrec-enc-name dr))
+             (HC-OK))))))))
+
+;; Encode .write-failed (ADMF) record from AdmWriteFailedRec (0:boot_known, 1:boot_id[129], 130:ed_id[17], 147:enc_name[241]).
+(def hc-admf-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+    (HC-ERR-BAD-ARG)
+    (let* ((bk (not (fx= (ffi-read-u8 rec 0) 0)))
+           (bid (read-cstr-max (ffi-ptr-add rec 1) 128))
+           (ed (read-cstr-max (ffi-ptr-add rec 130) 16))
+           (nm (read-cstr-max (ffi-ptr-add rec 147) 240)))
+      (if (or (null bid) (null ed) (null nm))
+        (HC-ERR-BAD-ARG)
+        (match (st/admf-encode (st/make-writefailedrec bk bid ed nm))
+          ((res/Err _) (HC-ERR-BAD-ARG))
+          ((res/Ok bytes) (write-rec-out out out-cap out-len bytes)))))))
+
+;; Decode and validate .write-failed (ADMF) record into AdmWriteFailedRec *out.
+(def hc-admf-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
+          (not (fixnump len)) (fx< len 37) (fx> len 404))
+    (HC-ERR-BAD-RECORD)
+    (let ((ed-s (read-cstr-max exp-ed 16))
+          (nm-s (read-cstr-max exp-nm 240)))
+      (if (or (null ed-s) (null nm-s))
+        (HC-ERR-BAD-RECORD)
+        (match (st/admf-decode (ffi-read-str buf len) ed-s nm-s)
+          ((res/Err _) (HC-ERR-BAD-RECORD))
+          ((res/Ok wf)
+           (progn
+             (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
+             (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
+             (write-cstr-fit (ffi-ptr-add out 130) 17 (st/writefailedrec-ed-id wf))
+             (write-cstr-fit (ffi-ptr-add out 147) 241 (st/writefailedrec-enc-name wf))
+             (HC-OK))))))))
+
+;; Zero-copy validate a 64 KiB ADMN v1 manifest slot directly from raw pointer (0 B GC alloc)
+;; and populate AdmSlotHeader (0:gen, 8:mode, 9:cls, 16:heap_budget).
+(def hc-admn-slot-header ((slot int) (len int) (out int)) -> i64 !ffi
+  (let ((sbytes (sg/ADMN-SLOT-BYTES)))
+    (cond
+      ((or (ffi-ptr-null? slot) (ffi-ptr-null? out) (not (fixnump len)) (not (fx= len sbytes)))
+       (HC-ERR-BAD-RECORD))
+      ((or (not (fx= (ffi-read-u32 slot 0) 1313686593))
+           (not (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION))))
+       (HC-ERR-BAD-RECORD))
+      ((not (fx= (ffi-crc32c slot (fx- sbytes 4)) (ffi-read-u32 slot (fx- sbytes 4))))
+       (HC-ERR-BAD-RECORD))
+      (t
+       (let ((gen (ffi-read-u64 slot 8))
+             (mode (ffi-read-u8 slot 16))
+             (cls (ffi-read-u8 slot 17))
+             (raw-bud (ffi-read-u64 slot 20)))
+         (cond
+           ((or (not (fixnump gen)) (fx< gen 1) (fx> gen (dbt/DB-U60-MAX)))
+            (HC-ERR-BAD-RECORD))
+           ((not (sg/durability-valid-p mode cls))
+            (HC-ERR-BAD-RECORD))
+           (t
+            (let ((bud (if (and (fixnump raw-bud) (fx>= raw-bud 0) (fx<= raw-bud (dbt/DB-U60-MAX)))
+                         raw-bud
+                         -1)))
+              (ffi-write-u64 out 0 gen)
+              (ffi-write-u8 out 8 mode)
+              (ffi-write-u8 out 9 cls)
+              (ffi-write-i64 out 16 bud)
+              (HC-OK)))))))))
+
+;; ---------------------------------------------------------------------------
+;; C-ABI Exports (Exact Prototypes Matching ext/db_mobile/core/adm_types.h)
+;; ---------------------------------------------------------------------------
+
+(export-c "adm_durability_valid" hc-durability-valid ((mode u32) (cls u32)) -> bool)
+(export-c "adm_edition_id_valid" hc-edition-id-valid ((ed-id c-ptr)) -> bool)
+(export-c "adm_edition_dir_valid" hc-edition-dir-valid ((dir-name c-ptr)) -> bool)
+(export-c "adm_raw_name_valid" hc-raw-name-valid ((name c-ptr)) -> bool)
+(export-c "adm_enc_name_valid" hc-enc-name-valid ((enc-name c-ptr)) -> bool)
+(export-c "adm_encode_name" hc-encode-name ((raw-name c-ptr) (out c-ptr) (out-cap u64)) -> i32 :on-error -1)
+(export-c "adm_boot_id_valid" hc-boot-id-valid ((boot-id c-ptr)) -> bool)
+(export-c "adm_bridge_query_tag_valid" hc-bridge-query-tag-valid ((query-tag c-ptr)) -> bool)
+(export-c "adm_engine_file_name_valid" hc-engine-file-name-valid ((fname c-ptr)) -> bool)
+(export-c "adm_post_create_engine_file" hc-post-create-engine-file ((fname c-ptr)) -> i32 :on-error 1)
+(export-c "adm_intent_failed_filename" hc-intent-failed-filename
+          ((boot-known bool) (boot-id c-ptr) (out c-ptr) (out-cap u64)) -> i32 :on-error -1)
+(export-c "adm_intent_failed_active" hc-intent-failed-active
+          ((fname c-ptr) (cur-boot-known bool) (cur-boot-id c-ptr)) -> i32 :on-error 1)
+(export-c "adm_admk_encode" hc-admk-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
+(export-c "adm_admk_decode" hc-admk-decode
+          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admt_encode" hc-admt-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
+(export-c "adm_admt_decode" hc-admt-decode
+          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admd_encode" hc-admd-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
+(export-c "adm_admd_decode" hc-admd-decode
+          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admf_encode" hc-admf-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
+(export-c "adm_admf_decode" hc-admf-decode
+          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admn_slot_header" hc-admn-slot-header ((slot c-ptr) (len u64) (out c-ptr)) -> i32 :on-error -2)
