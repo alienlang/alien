@@ -302,6 +302,12 @@ static int32_t amoe_forward_impl(
     if (num_tokens == 0) {
         if (x_bytes > 0 && !x_bf16) return AMOE_ERR_INVALID_ARG;
         if (y_out_bytes > 0 && !y_out_bf16) return AMOE_ERR_INVALID_ARG;
+        if (!pre_routed) {
+            if (logits_bytes > 0 && !router_logits) return AMOE_ERR_INVALID_ARG;
+        } else {
+            if (ext_idx_bytes > 0 && !ext_topk_idx) return AMOE_ERR_INVALID_ARG;
+            if (ext_w_bytes > 0 && !ext_topk_w) return AMOE_ERR_INVALID_ARG;
+        }
         return AMOE_OK;
     }
 
@@ -468,6 +474,14 @@ int32_t alien_moe_gate_dispatch(
             return AMOE_ERR_INVALID_ARG;
     }
     if (num_tokens == 0) {
+        if ((x_bytes > 0 && !x_bf16) ||
+            (logits_bytes > 0 && !router_logits) ||
+            (out_topk_idx_bytes > 0 && !out_topk_idx) ||
+            (out_topk_w_bytes > 0 && !out_topk_w) ||
+            (out_slot_map_bytes > 0 && !out_slot_map) ||
+            (out_w_perm_bytes > 0 && !out_w_perm) ||
+            (out_x_perm_bytes > 0 && !out_x_perm))
+            return AMOE_ERR_INVALID_ARG;
         if (amoe_spans_overlap(sp_out[2], sp_out[3]) || amoe_spans_overlap(sp_out[2], sp_out[7]) ||
             amoe_spans_overlap(sp_out[3], sp_out[7])) return AMOE_ERR_INVALID_ARG;
         if (cudaMemsetAsync(out_counts, 0, E * 4u, stream) != cudaSuccess ||

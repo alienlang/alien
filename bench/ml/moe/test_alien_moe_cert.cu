@@ -209,6 +209,36 @@ static void test_m40_and_router_adversarial() {
     CHECK_CUDA(cudaMemcpy(dx, h_x.data(), 256, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(dl, h_log, 8, cudaMemcpyHostToDevice));
 
+    /* B = 0 exact contract: malformed (NULL, >0) spans must fail closed BEFORE any cudaMemsetAsync! */
+    CHECK_CUDA(cudaMemset(dc, 0x5a, 16));
+    CHECK_CUDA(cudaMemset(doff, 0x5a, 16));
+    CHECK_CUDA(cudaMemset(daux, 0x5a, 16));
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 16, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null x non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 16, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null logits non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 16, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_idx non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_w non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 16, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_slot_map non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 16, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_w_perm non-zero bytes");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 16, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_x_perm non-zero bytes");
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    int32_t hc_pre = 0;
+    CHECK_CUDA(cudaMemcpy(&hc_pre, dc, 4, cudaMemcpyDeviceToHost));
+    CHECK_EQ(hc_pre, 0x5a5a5a5a, "m40 B=0 rejected calls did not mutate out_counts");
+
     /* B = 0 exact contract: zeroed counts, offsets, aux_loss, NULL 0-byte spans allowed. */
     CHECK_CUDA(cudaMemset(dc, 0x7f, 16));
     CHECK_CUDA(cudaMemset(doff, 0x7f, 16));
@@ -666,9 +696,14 @@ static void test_fault_graph_and_api_guards() {
     CHECK_CUDA(cudaMemcpy(dw, h_w, 32, cudaMemcpyHostToDevice));
 
     cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    /* Out-of-range num_tokens guards. */
+    /* Out-of-range num_tokens and B == 0 malformed (NULL, >0) span guards. */
     CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, -1, st), AMOE_ERR_INVALID_ARG, "B=-1");
     CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, 65, st), AMOE_ERR_INVALID_ARG, "B>max");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 64, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 null logits");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 64, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 null idx");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 64, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 null w");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid fwd");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid routed");
     /* Malformed W4 dims. */
     size_t tw, ts;
     CHECK_EQ(alien_moe_w4t_bytes(8, 256, 130, &tw, &ts), AMOE_ERR_INVALID_ARG, "W4 K=130");

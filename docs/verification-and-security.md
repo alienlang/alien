@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **265** Lean 4 proof files prove **11,300 public / 14,851 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **265** Lean 4 proof files prove **11,308 public / 14,859 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire Codecs & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-tv-x86`
@@ -778,9 +778,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienMoE Formal Safety Proofs (Router, Dispatch, Tile/Ring & Workspace/TMA):**
   - **Directory / Files:** [`bench/verify/moe/`](../bench/verify/moe/) (`MoeRouterProofs`, `MoeDispatchProofs`, `MoeTileProofs`, `MoeWorkspaceProofs`)
   - **Files:** 4
-  - **Public Theorems:** 100
-  - **Total Theorems:** 100
-  - **Make Target / Notes:** `make verify-moe` (also run by `make verify`; Init-only Lean 4.36.0 proofs covering `amoe_ord32` NaN/subnormal total order and deterministic tie-breaking, zero-atomic chunked dispatch bijection and OOB fault-containment safety, `TM in {16, 64}` padded tiling + Split-K + generation-tagged per-stage 2-consumer-WG Hopper TMA/WGMMA/mbarrier ring soundness rejecting inactive slots, stale generations, premature TMA-in-flight arrivals, and unwaited-WGMMA arrivals, and overflow-checked 256B workspace arena disjointness + 3D/2D Hopper TMA descriptor legality with `tmaWeightBf16GateUp box1=128`; `0 sorry`, `0 axiom`, 100/100 `#print axioms` audited; see [AlienMoE Design](ALIEN-MOE-DESIGN.md))
+  - **Public Theorems:** 108
+  - **Total Theorems:** 108
+  - **Make Target / Notes:** `make verify-moe` (also run by `make verify`; Init-only Lean 4.36.0 proofs covering `amoe_ord32` NaN/subnormal total order and deterministic tie-breaking, zero-atomic chunked dispatch bijection, OOB fault-containment safety, and 4-warp parallel `C == 1` prefix-scan equivalence `dispatch_c1_4warp_scan_eq_serial`, `TM in {16, 64}` padded tiling + exact tight launch-grid bound `totalTiles_tight_grid_bound` + `bf16_direct` prefill/decode storage separation + Split-K + generation-tagged per-stage 2-consumer-WG Hopper TMA/WGMMA/mbarrier ring soundness rejecting inactive slots, stale generations, premature TMA-in-flight arrivals, and unwaited-WGMMA arrivals, and overflow-checked 256B workspace arena disjointness + 3D/2D Hopper TMA descriptor legality with `tmaWeightBf16GateUp box1=128`; `0 sorry`, `0 axiom`, 108/108 `#print axioms` audited; see [AlienMoE Design](ALIEN-MOE-DESIGN.md))
 - **Correctly-Rounded Binary32 Math Ziv Rounding Proofs (`bench/verify/f32_math/`):**
   - **Directory / Files:** [`bench/verify/f32_math/`](../bench/verify/f32_math/) (`F32MathExtracted`, `F32MathProof`)
   - **Files:** 2
@@ -808,8 +808,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **265**
-  - **Public Theorems:** **11,300**
-  - **Total Theorems:** **14,851**
+  - **Public Theorems:** **11,308**
+  - **Total Theorems:** **14,859**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
