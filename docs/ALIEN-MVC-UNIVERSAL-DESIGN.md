@@ -32,7 +32,7 @@ Universal AlienMVC draws the cross-platform seam at the **compile-time applicati
   2. **Interactive App View (`mvc.universal/defui-view`)**: unified flat `:keyword` layout DSL compiling at macro time to `touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`), consumed by:
      - **iOS, Android, and Web PWA (AMBC/AOT/Wasm)** via existing `ext/touch/{core,ios,android,web}/` (`AMBP v1` / `AMBC v1`),
      - **AlienOS isolated GUI domains** via `mvc.display` -> compact renderable `CompactDisplayFrame` (`<= 3,900 B` inside AlienOS's `4,096 B` linear frame ceiling) -> separate `compositor` `os-run` domain validating and rasterizing via unmodified `browser.paint/compositor-validate-display-list` + `compositor-paint-rgba`,
-     - **Native Desktop** via `mvc.desktop` (single authoritative `DiskDb` + `mvc.display` full-frame software rasterizer) and an independent freestanding C11 `AMBP v1` desktop runner (`ext/touch/desktop/am_desktop_host.c` over `ext/touch/core/am_runtime.h` + `am_aot_rt.h`).
+     - **Native Desktop** via `mvc.desktop` (single authoritative `DiskDb` + `mvc.display` full-frame software rasterizer) and an independent pure-Alien `AMBP v1` desktop host (`lib/touch/desktop_host.aln` over `touch.app` + `touch.codec`).
 - **Honest AlienTouch Pure Profile (`.ambc`) Boundary:**
   - `lib/touch/fe.aln` rejects `(module ...)`, `(import ...)`, generic structs/ADTs, user `defmacro`, unordered `map`, closures, floats, and `!strbuf`, and constrains integers to `I_MOB` (`[-2^58, 2^58 - 1]`).
   - Therefore, **AOT AlienTouch / Native / Wasm32** builds import `examples/alienpic/mvc/schema.aln` and `store.aln` directly verbatim, while **`.ambc` AlienTouch Pure Profile** builds consume a checked standalone monomorphic projection emitted by `tools/mvc/alien_mvc.aln gen touch-schema` (using bounded integer fields and list-backed local state synchronized over `mvc-delta-v1`). The design never claims `db.store` compiles through `lib/touch/fe.aln`.
@@ -75,14 +75,14 @@ Universal AlienMVC draws the cross-platform seam at the **compile-time applicati
 - **Explicit Non-Goals**:
   - No replacing `SafeHtmlBuilder` web pages with fixed-frame Q4 canvas rendering.
   - No implicit `defview -> AML` compiler or MVC WebSocket server rewrite in this phase (WS serving remains staged per `docs/ALIEN-MVC-DESIGN.md` Phase 4).
-  - No X11/Wayland/AppKit build-time link dependencies in CI; `ext/touch/desktop/` is a pure C11 (`-std=c11 -Wall -Wextra -Werror`) pluggable-callback host plus a headless PPM fixture (explicitly distinct from a windowed OS backend).
+  - No X11/Wayland/AppKit build-time link dependencies in CI; `lib/touch/desktop_host.aln` (`touch.desktop_host`) is a pure-Alien (`--caps none --strict-types`) pluggable-callback host plus a headless RGBA/PPM fixture (explicitly distinct from a windowed OS backend).
   - No modifying `examples/alienpic/alienpic.aln`, `examples/alienpic/assets/*`, or `examples/alienpic/playground/*`.
 
 ---
 
 ## 2. Module Architecture and Normative Contracts
 
-All new library modules are strictly additive under `lib/mvc/` and `ext/touch/desktop/`:
+All new library modules are strictly additive under `lib/mvc/` and `lib/touch/desktop_host.aln`:
 
 - **`lib/mvc/universal.aln`:**
   - **Target LOC (Cap):** ~480 (2,000)
@@ -108,10 +108,10 @@ All new library modules are strictly additive under `lib/mvc/` and `ext/touch/de
   - **Target LOC (Cap):** ~380 (2,000)
   - **Purity / Caps:** `!fs !fs-ro !io !try`
   - **Responsibility:** Offline-first native desktop MVC host with **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + `disk-db-create` only on a genuinely empty/uninitialized dir), single-txn atomic commits via `disk-db-exec-txn-checked` adopting the replacement handle on BOTH outcomes (reserved sync table `65500`), explicit `disk-db-checkpoint` + fence check + checked `disk-db-close`, `mvc.display` rendering (always refreshing `(frame-seq, hit-bindings)`), and `mvc.sync` delta import/export
-- **`ext/touch/desktop/am_desktop_host.{h,c}`:**
-  - **Target LOC (Cap):** ~400 C11
-  - **Purity / Caps:** Freestanding C11
-  - **Responsibility:** Standalone C11 `AMBP v1` desktop host for `ext/touch/core/{am_runtime.h,am_aot_rt.h,am_protocol.h}` (`AM_PROFILE_UI_V1 = 2`): full 4-phase commit protocol (Phase-1 shadow validation + `am_app_abort` / `am_app_emit_recovery_reset`; Phase-2 pre-reserved effect staging before `am_app_commit` + `am_app_read_effects`/`am_app_ack_effects`; Phase-3 shadow swap + `present_frame`; Phase-4 best-effort `handle_effect`) + headless PPM software fixture (`test_desktop_host.c`)
+- **`lib/touch/desktop_host.aln`:**
+  - **Target LOC (Cap):** ~650 (2,000)
+  - **Purity / Caps:** `--caps none`
+  - **Responsibility:** Standalone pure-Alien `AMBP v1` desktop host (`touch.desktop_host`) over `touch.app` and `touch.codec` (`AM_PROFILE_UI_V1 = 2`): full 4-phase commit protocol (Phase-1 shadow validation + `app-abort` / `app-emit-recovery-reset`; Phase-2 pre-reserved effect staging + `app-commit` / `app-read-effects` / `app-ack-effects`; Phase-3 shadow swap + `present-frame`; Phase-4 best-effort `handle-effect`) + headless RGBA/PPM software fixture (`tests/touch/test_desktop_host.aln`)
 
 ---
 
@@ -376,7 +376,7 @@ Enforces genuine SDK capability isolation over unmodified `os` + `os_ref` + `os_
 
 ---
 
-### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `ext/touch/desktop/`)
+### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `lib/touch/desktop_host.aln`)
 
 1. **Single Authoritative `DiskDb` Desktop Host (`lib/mvc/desktop.aln`)**:
    - Holds **ONE authoritative `stg/DiskDb` root** (never a separate unsynced `DbEngine`).
@@ -394,8 +394,8 @@ Enforces genuine SDK capability isolation over unmodified `os` + `os_ref` + `os_
        - On `Ok(ddb1)`: records `fenced = (stg/diskdb-fenced-p ddb1)`, calls `closed = (stg/disk-db-close ddb1)` unconditionally, and fails closed if `fenced` OR `(not closed)` (surfacing close failures cleanly!).
        - On `Err(e)`: calls `closed = (stg/disk-db-close ddb)` unconditionally to avoid leaking `lock-fd`/`wal-fd`, and returns `Err(e)` (annotating close failure if `not closed`).
    - **Render & Hit-Test**: `desktop-render` lays out `VNode` via `mvc.display`, checks `mvc-display-frame-fingerprint` to skip pixel rasterization when pixels are unchanged, AND **unconditionally swaps in the new `(frame-seq, hit-bindings)`** so handler-only updates take effect immediately.
-2. **Standalone Freestanding C11 `AMBP v1` Desktop Host (`ext/touch/desktop/am_desktop_host.{h,c}`)**:
-   - Independent C11 desktop host for `ext/touch/core/{am_runtime.h,am_aot_rt.h,am_protocol.h}` (`AM_PROFILE_UI_V1 = 2`, distinct from the pure-Alien `mvc.display` presenter), implementing the complete 4-phase transaction protocol aligned with `docs/ALIEN-UI-DESIGN.md` §4.2:
+2. **Standalone Pure-Alien `AMBP v1` Desktop Host (`lib/touch/desktop_host.aln`, `touch.desktop_host`)**:
+   - Independent pure-Alien desktop host for `touch.app` and `touch.codec` (`AM_PROFILE_UI_V1 = 2`, distinct from the `mvc.display` presenter), implementing the complete 4-phase transaction protocol aligned with `docs/ALIEN-UI-DESIGN.md` §4.2:
      - **Init**: `am_app_init_with_config_profile(AM_PROFILE_UI_V1, host_policy_mask, slab, slab_bytes, &cfg)` (`am_runtime.h`), pre-reserving the host's `AMEF` staging buffer (`AM_AMEF_MAX` capacity) at init so post-commit effect staging cannot OOM!
      - **Turn & Measure**: encode `AMEV` bound to `am_app_committed_view_epoch` and committed node IDs -> `am_app_step` -> on `AM_STATUS_MEASURE_PENDING`, decode `AMMQ` -> invoke `measure_text` callback -> encode `AMMR` -> call `am_app_provide_measures` (`am_aot_rt.h`).
      - **Phase 1 (Decode & Shadow-Validate BEFORE Commit)**: verify `AMBP` header/profile, check `am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, ...)` / `am_profile_prop_str_admitted(AM_PROFILE_UI_V1, ...)` (`am_protocol.h`), simulate every op against a private shadow node table checking `AM_VIEW_NATIVE` leafness, tree acyclicity, valid parent/child IDs, and bounds; on failure call `am_app_abort(app, token, AM_ABORT_VALIDATION)` and enter bounded recovery (`am_app_emit_recovery_reset`, max 2 attempts -> `FAULTED`).
@@ -404,7 +404,7 @@ Enforces genuine SDK capability isolation over unmodified `os` + `os_ref` + `os_
        - On `rc == AM_OK`: call `am_app_read_effects`, copy into the pre-reserved FIFO, and call `am_app_ack_effects` (retrying + probing via `am_app_read_effects` on non-OK; unproven intake discards staged FIFO without dispatch and enters terminal `FAULTED`, NEVER calling `am_app_abort` post-commit).
      - **Phase 3 (Publish)**: hold the input quarantine gate **BEFORE** swapping the shadow tree into the committed tree and throughout `present_frame` (blocking any reentrant input callbacks against an unpublished frame); release the input gate ONLY after `present_frame` returns cleanly. On unexpected host presentation failure, keep input quarantined, do NOT call `am_app_abort` (token consumed), preserve the already-ACKed Phase 2 staged FIFO without re-running `update`, and trigger `am_app_emit_recovery_reset` (max 2 attempts -> `FAULTED`, discarding staged FIFO on terminal `FAULTED`). During recovery turns, Phase 2 emits zero new effects and MUST NOT overwrite the preserved staged FIFO.
      - **Phase 4 (Effects)**: ONLY after the **first** successful Phase 3 (or recovery Phase 3) publication, drain and dispatch the staged FIFO effects **at most once** in strict FIFO order to `handle_effect` callback (logging/surfacing callback errors without corrupting committed core state; matching `docs/ALIEN-UI-DESIGN.md` §4.2).
-     - Enforces single-thread affinity and ships a deterministic headless RGBA/PPM software fixture (`ext/touch/desktop/test_desktop_host.c`, compiled cleanly with GCC `-std=c11 -Wall -Wextra -Werror` and Clang ASan+UBSan; explicitly distinguished from a future windowed Cocoa/Wayland/Win32 backend).
+     - Enforces single-turn reentrancy quarantine and ships a deterministic headless RGBA/PPM software fixture (`tests/touch/test_desktop_host.aln`, compiled and verified under `--strict-types` at both `-O1` and `-O2`; explicitly distinguished from a future windowed Cocoa/Wayland/Win32 backend).
 
 ---
 
@@ -448,8 +448,8 @@ Planned deliverable turning AlienPic into a runnable multi-platform reference ap
 1. **Universal MVC & 4-Platform AlienPic Test Suite (`tests/mvc/mvc_universal_alienpic_test.aln`, wired into `make test-mvc`)**:
    - Unit + adversarial tests for `universal.aln` (capability monotonicity, `mvc-caps->touch-mask` read-only separation, single-decode `%252e%252e` & `/%61pi` prefix rejection, `expected-app` authority mismatch, acceptance at `2^52 - 1` and rejection at `2^52` including Web handler `universal-parse-id` check, `BearerScopeTable` overlap rejection, `defui-view` `:field-id` / false-`:when` zero-gap layout / unknown-attr & duplicate-attr rejection), `sync.aln` + `sync_broker.aln` (`mvc-delta-v1` SSE round-trip, generation-qualified attach `(gen=1,seq=100)` vs `(gen=2,seq=3)`, serialized Cases A-D attach replay, Bearer `"jwt:" + jti` grant, credential-expiry disconnect, generation-first lost-publish sweep + `db-gen < broker-gen` fail-closed, in-transaction `can-mutate?` authorization before cached receipt, `id`/`seq`/`gen` mismatch, duplicate JSON keys, depth `> 16`, `\u0000` rejection, gap/gen-change/corrupt-tail/revoked terminal state, stale same-gen & new-gen snapshot rejection, `expected_ver` persistence in `PendingMutation`, 256 KiB Desktop vs 8 KiB AlienOS outbox caps, `client-session-gen` callback fencing + `401`/`403` (`revoked`/`expired`) reconnect purge vs `403` (`forbidden`) per-entry quarantine + partition lock), `display.aln` (exact `proto_ids` mapping, scroll-offset hit-testing, `HIT-ACTION` bounds check, untrusted viewport/geometry/non-`HIT-ACTION` decoder refusal, depth `> 126` refusal, SHA-256 fingerprint pixel-change test on same-length text edit, handler-only hit refresh on fingerprint hit, valid PNG output, `CompactDisplayFrame` encode/decode/oversize refusal), `os.aln` (disjoint `os-run` `ERR_ARG` switch-role denial, `ERR_PATH`, `ERR_RIGHTS`, `ERR_MOVED`, `ERR_CAS`, `ref-drain`, real `compositor` decode+validate+paint+release, `(frame-seq, hit-idx)` 2-phase click round-trip + state-committed/frame-failed repaint recovery), and `desktop.aln` (4-arg `disk-db-open-mode` + empty-dir-only `disk-db-create` + partial-dir fail-closed + `disk-db-exec-txn-checked` both-branch handle adoption + table `65500` atomic commit + fenced-handle/close-failure test).
    - **4-Platform AlienPic Parity & Sync E2E**: authenticated comment + like committed on Web SSR AlienDB (`web_app.aln`) emits `mvc-delta-v1` SSE via `SyncBroker` -> applied via `SyncCursor` into Mobile (`touch_app.aln`), Native Desktop (`desktop_app.aln`), and AlienOS (`alienos_app.aln`) -> verifies identical AlienDB rows, idempotent crash-replay of `set-state` deltas, rejected XSS/invalid/unauthorized/duplicate-key/idempotency-conflict writes, and verified Web HTML, Mobile `LayoutNode`, Desktop RGBA/PNG pixels (pixel diff verified when like count changes), and AlienOS compositor-painted RGBA canvas.
-2. **Freestanding C11 Desktop Host Gate**:
-   - GCC `-std=c11 -Wall -Wextra -Werror` and Clang `-fsanitize=address,undefined -fno-omit-frame-pointer` on `ext/touch/desktop/test_desktop_host.c` linked with `ext/touch/core/*.c`, driving real `AM_PROFILE_UI_V1` 4-phase loop (`am_app_step` -> `AMMQ`/`am_app_provide_measures` -> shadow validate/`am_app_abort`/`am_app_emit_recovery_reset` -> pre-reserved effect intake + `am_app_commit`/`am_app_read_effects`/`am_app_ack_effects` + Phase-2 commit-error fault injection for BOTH provably uncommitted `PATCH` and uncertain commit states + Phase-3 presentation-failure recovery verifying pre-swap input gating, preserved FIFO non-overwrite, single effect dispatch, and zero input against unpublished frames -> PPM pixel output).
+2. **Pure-Alien Desktop Host Gate**:
+   - `--strict-types` `-O1`/`-O2` parity and `alien-run` verification on `tests/touch/test_desktop_host.aln` over `lib/touch/desktop_host.aln`, driving real `AM_PROFILE_UI_V1` 4-phase loops (`app-step` -> live `cb.measure-text` / canonical `AMMQ`/`AMMR` -> shadow validate/`app-abort`/`app-emit-recovery-reset` -> capability gating + `app-commit`/`app-read-effects`/`app-ack-effects` + Phase-2 commit-error fault injection for BOTH provably uncommitted `PATCH_PENDING` and uncertain commit states + Phase-3 presentation-failure recovery verifying pre-swap input gating, preserved FIFO non-overwrite, single effect dispatch, and zero input against unpublished frames -> RGBA/PPM pixel goldens).
 3. **Wasm32 & AlienTouch Pure Profile Gates**:
    - Pure `lib/mvc/{universal,sync}.aln` and `examples/alienpic/mvc/schema.aln` compile cleanly under `--target wasm32-web --strict-types`; `alien-mvc gen touch-schema` output compiles cleanly through `lib/touch/fe.aln`.
 4. **Planned Formal Proof Extension (`bench/verify/mvc/AlienMvcSafety.lean`)**:

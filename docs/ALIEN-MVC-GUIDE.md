@@ -635,14 +635,14 @@ Those definitions then compile directly to target-native view and runtime backen
 
 The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldErr`, `TouchPath`, required/length/range/inclusion/custom validators, and typed route helpers into self-contained `.ambc`-ready Alien code.
 
-### 9.4 Native Desktop (`mvc.desktop` & `ext/touch/desktop/`)
+### 9.4 Native Desktop (`mvc.desktop` & `touch.desktop_host`)
 
 - **Pure-Alien Offline-First Desktop Host ([`lib/mvc/desktop.aln`](../lib/mvc/desktop.aln) + [`lib/mvc/display.aln`](../lib/mvc/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
   - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
-- **Freestanding C11 `AMBP v1` Desktop Host ([`ext/touch/desktop/`](../ext/touch/desktop/am_desktop_host.h))**:
-  - Zero-dependency C11 host driving [`ext/touch/core/am_runtime.h`](../ext/touch/core/am_runtime.h) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
-  - Includes a headless RGBA/PPM test fixture verified under GCC `-Werror` and Clang ASan+UBSan.
+- **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln))**:
+  - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/app.aln`](../lib/touch/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
+  - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/test_desktop_host.aln`](../tests/touch/test_desktop_host.aln).
 
 ### 9.5 AlienOS Capability-Isolated Domains (`mvc.os`)
 
