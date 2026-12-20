@@ -316,11 +316,12 @@
 (def- xa-comp-tmpl-skip-to-sp (s i end)
   (if (or (fx>= i end) (fx= (char-code-at s i) 32)) i (xa-comp-tmpl-skip-to-sp s (fx+ i 1) end)))
 
-;; Split line 0 of the template table into a label dictionary vector using inline byte scanning.
+;; Split line 0 of the template table into a label dictionary vector using SIMD `string-find` and O(W) bulk conversion.
 (def- xa-comp-tmpl-words (s i end acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
-    (let ((j (xa-comp-tmpl-skip-to-sp s i end)))
+    (let* ((sp (string-find s " " i))
+           (j (if (or (fx< sp 0) (fx> sp end)) end sp)))
       (xa-comp-tmpl-words s (fx+ j 1) end (cons (sub s i j) acc)))))
 
 ;; Decode the final 0..7 bytes `[i, j)` of a template base64 code run, enforcing identical corruption checks.
@@ -370,47 +371,43 @@
   (let ((a (char-code-at lut (char-code-at s i))) (b (char-code-at lut (char-code-at s (fx+ i 1)))))
     (if (fx> (fxor a b) 63) (xa-air-m4b-tmpl-corrupt) (fxor a (fxshl b 6)))))
 
-;; Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil.
-(def- xa-comp-tmpl-records (lut s i n dict shard o2-p acc acc2)
+;; Map each routine name in shard `shard` directly into affine `!map` tables `acc`/`acc2` (in-place FBIP `put`),
+;; continuing directly into `xa-comp-tmpl-index-opts` for remaining shards.
+(def- xa-comp-tmpl-records (lut s i n dict shard o2-p (acc !map) (acc2 !map) rest subs fpre lazy-p)
   (if (fx>= i n)
-    (cons acc acc2)
+    (xa-comp-tmpl-index-opts lut rest (fx+ shard 1) subs acc acc2 fpre o2-p lazy-p)
     (let* ((eol (string-find s "\n" i)) (o2 (fx= (char-code-at s i) 42)))
       (if (and o2 (not o2-p))
         (if (fx< eol (fx+ i 4))
           (xa-air-m4b-tmpl-corrupt)
-          (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc acc2))
+          (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc acc2 rest subs fpre lazy-p))
         (let ((st (if o2 (fx+ i 1) i)))
           (if (fx< eol (fx+ st 3))
             (xa-air-m4b-tmpl-corrupt)
             (let ((name (at dict (xa-comp-tmpl-idx2 lut s st))) (start (fx+ (fxshl st 4) shard)))
               (if o2
-                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc (put acc2 name start))
-                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p (put acc name start) acc2)))))))))
+                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc (put acc2 name start) rest subs fpre lazy-p)
+                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p (put acc name start) acc2 rest subs fpre lazy-p)))))))))
 
-;; Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`).
-(def- xa-comp-tmpl-shard-opts (lut text shard o1 o2 fpre o2-p lazy-p)
-  (let ((n (len text)))
-    (if (fx= n 0)
-      (list (vec text (vec) (vec) -1) o1 o2 fpre)
-      (let* ((e1 (string-find text "\n" 0)) (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
-        (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
-          (xa-air-m4b-tmpl-corrupt)
-          (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
-                 (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
-                 (dict (xa-comp-tmpl-words text 0 e1 nil))
-                 (features (xa-air-m4b-tmpl-read-fpre text r0 n fpre))
-                 (recs (xa-comp-tmpl-records lut text (car features) n dict shard o2-p o1 o2))
-                 (pcs (if lazy-p (cons (fx+ e1 1) e2) (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil))))
-            (list (vec text dict pcs lk) (car recs) (cdr recs) (cdr features))))))))
-
-;; Parse shard tables in order using `o2-p` and `lazy-p` flags.
-(def- xa-comp-tmpl-index-opts (lut texts shard subs o1 o2 fpre o2-p lazy-p)
+;; Parse shard tables in order with affine `!map` `o1`/`o2`, optional -O2 skipping (`o2-p`), and deferred pool decoding (`lazy-p`).
+(def- xa-comp-tmpl-index-opts (lut texts shard subs (o1 !map) (o2 !map) fpre o2-p lazy-p)
   (cond
     ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2 fpre))
     ((fx>= shard (xa-air-m4b-tmpl-max-shards)) (xa-air-m4b-tmpl-corrupt))
     (t
-     (let ((r (xa-comp-tmpl-shard-opts lut (car texts) shard o1 o2 fpre o2-p lazy-p)))
-       (xa-comp-tmpl-index-opts lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r) (nth 3 r) o2-p lazy-p)))))
+     (let* ((text (car texts)) (rest (cdr texts)) (n (len text)))
+       (if (fx= n 0)
+         (xa-comp-tmpl-index-opts lut rest (fx+ shard 1) (cons (vec text (vec) (vec) -1) subs) o1 o2 fpre o2-p lazy-p)
+         (let* ((e1 (string-find text "\n" 0)) (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
+           (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
+             (xa-air-m4b-tmpl-corrupt)
+             (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
+                    (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
+                    (dict (xa-comp-tmpl-words text 0 e1 nil))
+                    (features (xa-air-m4b-tmpl-read-fpre text r0 n fpre))
+                    (pcs (if lazy-p (cons (fx+ e1 1) e2) (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil))))
+               (xa-comp-tmpl-records lut text (car features) n dict shard o2-p o1 o2 rest
+                 (cons (vec text dict pcs lk) subs) (cdr features) lazy-p)))))))))
 
 ;; Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set.
 (def xa-comp-tmpl-index (texts)
@@ -541,8 +538,9 @@
          (let ((r (xa-comp-tmpl-run-direct lut s i end pos acc)))
            (xa-comp-tmpl-code-direct lut s (nth 0 r) end sdict pieces vbase (nth 1 r) labels (nth 2 r))))))))
 
-;; Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`).
-(def- xa-comp-tmpl-link-direct (index start cur-id mod vbase pos acc gtbl)
+;; Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc`, then tail-calling
+;; `xa-comp-rt-stream-chunk-loop` for remaining starts with zero intermediate tuple allocation.
+(def- xa-comp-tmpl-link-direct (index start rest-starts cur-id mod vbase pos acc gtbl collect-bc-p bacc)
   (let* ((sub (at (at index 0) (fxand start 15)))
          (s (at sub 0)) (dict (at sub 1)) (pieces (at sub 2)) (lut (at index 4))
          (off (fxshr start 4)) (end (string-find s "\n" off))
@@ -567,15 +565,14 @@
          (gap (fx- (xa-air-m4b-tmpl-num s (fx+ h 1) hend) next-id)))
     (if (fx< gap 0)
       (xa-air-m4b-tmpl-corrupt)
-      (list (fx+ id1 gap) m1 (car code) (cdr code) (cdr df) bclos))))
+      (xa-comp-rt-stream-chunk-loop rest-starts (fx+ id1 gap) m1 vbase (car code) (cdr code) (cdr df)
+        collect-bc-p (if collect-bc-p (cons bclos bacc) bacc) index))))
 
 ;; Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing.
 (def- xa-comp-rt-stream-chunk-loop (starts cur-id mod vbase pos acc gtbl collect-bc-p bacc tmpl)
   (if (null starts)
     (list mod pos acc gtbl (if collect-bc-p (xa-air-list-to-vec (reverse bacc)) nil))
-    (let ((res (xa-comp-tmpl-link-direct tmpl (car starts) cur-id mod vbase pos acc gtbl)))
-      (xa-comp-rt-stream-chunk-loop (cdr starts) (nth 0 res) (nth 1 res) vbase (nth 2 res) (nth 3 res) (nth 4 res)
-        collect-bc-p (if collect-bc-p (cons (nth 5 res) bacc) bacc) tmpl))))
+    (xa-comp-tmpl-link-direct tmpl (car starts) (cdr starts) cur-id mod vbase pos acc gtbl collect-bc-p bacc)))
 
 ;; Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
 ;; preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.

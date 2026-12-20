@@ -2807,6 +2807,7 @@
 
 ;; Prescanned M4b twin of `xa-air-opt-l-fn-post-ro` (plus native `tailcall.rt` promotion) with optional `lpres` and opt-notes (`on-p`).
 (def xa-air-m4b-opt-l-fn-post-ro-lp-on (fn ro-fns lpres on-p)
+  (if (xa-air-ptw-cold-wrap-p fn) (xa-on-ret (xa-air-wproof-l-check fn) nil on-p)
   (let* ((nm0 (xa-air-fn-name fn))
          (nm (if (stringp nm0) nm0 (str nm0)))
          (bnm (xa-air-m4b-base-nm nm)))
@@ -2882,7 +2883,7 @@
                         (fa19 (xa-air-fn-attrs q19)))
                    (if (or (xa-air-v-has-attr-p fa19 "opt-size") (xa-air-v-has-attr-p fa19 "tgt-wasm"))
                      (xa-air-opt-dedup-traps-fn q19) q19)))))
-        (xa-on-ret out ev0 on-p)))))
+        (xa-on-ret out ev0 on-p))))))
 
 ;; Prescanned M4b twin of `xa-air-opt-l-fn-post-ro` (plus native `tailcall.rt` promotion).
 (def xa-air-m4b-opt-l-fn-post-ro (fn ro-fns) (xa-air-m4b-opt-l-fn-post-ro-lp-on fn ro-fns nil nil))
