@@ -1497,7 +1497,9 @@
                   (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) cs0)
                   cs0))
            (sc1 (xa-be-a64-mir-scan-inst ins op c0 (at menv 8) (at menv 9) sc0))
-           (extra (if (and (fx= c0 104) (equal op "h.case")) 512 0)))
+           (extra (cond ((and (fx= c0 104) (equal op "h.case")) 512)
+                        ((and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 116) (equal op "l.trunc")) 2048)
+                        (t 0))))
       (xa-be-a64-mir-insts-rev-scan insts (fx+ i 1) n menv
         (cons mi acc)
         (fxor fmask (fxor (xa-air-ra-minst-flags mi) extra))
@@ -1514,7 +1516,7 @@
                       (put mblks0 0 (put b0 3 (xa-append-fast (vec-ref b0 3) cs-vids))))
                     mblks0)))
       (list mblks (not (fx= (fxand bflags 1) 0)) (not (fx= (fxand bflags 2) 0)) cs-vids
-        (list (nth 0 sc) (nth 1 sc) (not (fx= (fxand bflags 4) 0)) (nth 2 sc)) (nth 3 sc)))
+        (list (nth 0 sc) (nth 1 sc) (not (fx= (fxand bflags 4) 0)) (nth 2 sc) (not (fx= (fxand bflags 8) 0))) (nth 3 sc)))
     (let* ((blocks (at menv 0))
            (bmap (at menv 1))
            (bpvids (at menv 2))
@@ -1576,7 +1578,7 @@
            (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
            (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
            (is-sw (and (fx= tc0 115) (equal tm-op "switch")))
-           (bf1 (fxor bflags (fxor (if blk-sp 1 0) (fxor (if blk-catch 2 0) (if is-sw 4 0)))))
+           (bf1 (fxor bflags (fxor (if blk-sp 1 0) (fxor (if blk-catch 2 0) (fxor (if is-sw 4 0) (if (fx= (fxand body-fmask 2048) 0) 0 8))))))
            (sc2 (cond
                   (tcall-p
                    (cond

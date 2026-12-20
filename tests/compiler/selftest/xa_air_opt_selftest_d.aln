@@ -1734,6 +1734,111 @@
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
           (xa-air-r17-map-fns fns nil) (xa-air-mod-attrs m)))))))
 
+;; True if x86-64 MIR list `ir` contains an instruction `(op a1 a2 reg ...)` at opcode `op` with value GPR `reg` (index 3).
+(def- xa-be-r6-x64-has-sib-st-p (ir (op i64) (reg i64)) -> bool
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (fx= (car (car ir)) op) (fx>= (xa-list-len (car ir)) 4) (fx= (nth 3 (car ir)) reg)) t)
+    (t (xa-be-r6-x64-has-sib-st-p (cdr ir) op reg))))
+;; True if x86-64 MIR list `ir` contains any instruction with opcode `op`.
+(def- xa-be-r6-x64-has-op-p (ir (op i64)) -> bool
+  (cond ((null ir) nil) ((and (pairp (car ir)) (fx= (car (car ir)) op)) t) (t (xa-be-r6-x64-has-op-p (cdr ir) op))))
+;; True if AArch64 MIR list `ir` contains an instruction whose head symbol is `sym`.
+(def- xa-be-r6-a64-has-op-p (ir sym) -> bool
+  (cond ((null ir) nil) ((and (pairp (car ir)) (eq (car (car ir)) sym)) t) (t (xa-be-r6-a64-has-op-p (cdr ir) sym))))
+;; True if AArch64 MIR list `ir` contains a narrow store (`str-w`/`stur-w`/`str-b`/`stur-b`/`str-rw`/`str-rb`) storing GPR `reg`.
+(def- xa-be-r6-a64-has-st-reg-p (ir (reg i64)) -> bool
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir))
+          (let ((op (car (car ir))))
+            (or (eq op 'str-w) (eq op 'stur-w) (eq op 'str-b) (eq op 'stur-b) (eq op 'str-rw) (eq op 'str-rb)))
+          (pairp (cdr (car ir))) (fx= (nth 1 (car ir)) reg)) t)
+    (t (xa-be-r6-a64-has-st-reg-p (cdr ir) reg))))
+;; True if byte/marker list `bs` contains exact opcode byte `b`.
+(def- xa-be-r6-bytes-has-p (bs (b i64)) -> bool
+  (cond ((null bs) nil) ((and (numberp (car bs)) (fx= (car bs) b)) t) (t (xa-be-r6-bytes-has-p (cdr bs) b))))
+;; Verify Wasm32 store-only `l.trunc` elision (treed i32/i8 + non-treed i16 drop extend*_s; sign-sensitive `l.lt` consumer retains 196).
+(def- xa-be-r6-wasm-sttr-selftest () -> bool
+  (let* ((s-w "(air-module m (attrs privileged) (func f ((p ptr) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (x i64)) (= (t1 i32) (l.trunc (type i32) x)) (l.store (type i32) p (i 0) t1) (= (t2 i16) (l.trunc (type i16) x)) (l.store (type i16) p (i 4) t2) (l.store (type i16) p (i 6) t2) (= (t3 i8) (l.trunc (type i8) x)) (l.store (type i8) p (i 8) t3) (ret x))))")
+         (s-k "(air-module m (attrs privileged) (func f ((p ptr) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (x i64)) (= (t1 i32) (l.trunc (type i32) x)) (l.store (type i32) p (i 0) t1) (= (b b1) (l.lt t1 (i 0))) (= (r i64) (l.zext (type i64) b)) (ret r))))")
+         (pw (xa-air-parse-str s-w)) (pk (xa-air-parse-str s-k))
+         (mw (cdr pw)) (mk (cdr pk))
+         (fw (car (xa-air-mod-funcs mw))) (fk (car (xa-air-mod-funcs mk)))
+         (infos (put (map) "rt_wasm_oob_trap" '(1)))
+         (mc-o1 (put (put (map) "nogc" (map)) "fns" infos))
+         (mc-o2 (put mc-o1 "wo" (put (map) "o2" t)))
+         (b-o1 (reverse (nth 4 (car (xa-be-wasm-compile-fn fw nil nil nil mc-o1)))))
+         (b-o2 (reverse (nth 4 (car (xa-be-wasm-compile-fn fw nil nil nil mc-o2)))))
+         (bk-o2 (reverse (nth 4 (car (xa-be-wasm-compile-fn fk nil nil nil mc-o2))))))
+    (and (car pw) (car pk) (car (xa-air-verify-mod-opts mw t)) (car (xa-air-verify-mod-opts mk t))
+         ;; -O1 emits i64.extend8_s(194), i64.extend16_s(195), i64.extend32_s(196); -O2 elides all three!
+         (xa-be-r6-bytes-has-p b-o1 194) (xa-be-r6-bytes-has-p b-o1 195) (xa-be-r6-bytes-has-p b-o1 196)
+         (not (xa-be-r6-bytes-has-p b-o2 194)) (not (xa-be-r6-bytes-has-p b-o2 195)) (not (xa-be-r6-bytes-has-p b-o2 196))
+         ;; Non-store l.trunc under -O2 MUST retain i64.extend32_s(196).
+         (xa-be-r6-bytes-has-p bk-o2 196))))
+;; Verify compiled x86-64 & AArch64 MIR for SIB-fused aliased `l.store` (i32 + i8), `'nowrap` dead-src (no movslq), and multi-block live holes.
+(def- xa-be-r6-sib-and-nowrap-selftest () -> bool
+  (let* ((s-sib32 "(air-module m (attrs privileged) (func f ((p ptr) (idx i64) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (idx i64) (x i64)) (= (tt i32) (l.trunc (type i32) x)) (= (off i64) (l.shl idx (i 2))) (= (q ptr) (l.ptr.add p off)) (l.store (type i32) q (i 8) tt) (= (r i64) (l.add x idx)) (ret r))))")
+         (s-sib8 "(air-module m (attrs privileged) (func f ((p ptr) (idx i64) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (idx i64) (x i64)) (= (tt i8) (l.trunc (type i8) x)) (= (q ptr) (l.ptr.add p idx)) (l.store (type i8) q (i 11) tt) (l.store (type i8) p (i 12) tt) (= (r i64) (l.add x idx)) (ret r))))")
+         (s-nw "(air-module m (attrs privileged) (func f ((p ptr) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (x i64)) (= (tt i32) (l.trunc (type i32) x)) (l.store (type i32) p (i 0) tt) (l.store (type i32) p (i 4) tt) (ret (i 0)))))")
+         (s-hole "(air-module m (attrs privileged) (func f ((p ptr) (c b1) (x i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((p ptr) (c b1) (x i64)) (= (tt i32) (l.trunc (type i32) x)) (br c b1 b2)) (block b1 () (l.store (type i32) p (i 0) tt) (ret x)) (block b2 () (l.store (type i32) p (i 4) tt) (ret (i 0)))))")
+         (s-var "(air-module m (attrs privileged) (func f ((p ptr) (idx i64) (x i64) (y i64) (z i64)) -> (i64) (attrs (effects read write sync) loop-opt) (block a ((p ptr) (idx i64) (x i64) (y i64) (z i64)) (= (t1 i32) (l.trunc (type i32) x)) (= (t2 i16) (l.trunc (type i16) x)) (= (t3 i8) (l.trunc (type i8) x)) (= (t4 i32) (l.trunc (type i32) y)) (= (t5 i32) (l.trunc (type i32) z)) (= (o5 i64) (l.sext (type i64) t5)) (l.store.vol (type i32) p (i 0) t1) (l.storex (type i16) p idx (i 2) t2) (l.storex (type i8) p idx (i 1) (i 4) t3) (l.store.rel (type i32) p (i 8) t4) (l.store (type i32) p o5 t1) (ret x))))")
+         (p32 (xa-air-parse-str s-sib32)) (p8 (xa-air-parse-str s-sib8))
+         (pnw (xa-air-parse-str s-nw)) (ph (xa-air-parse-str s-hole)) (pvr (xa-air-parse-str s-var))
+         (m32 (cdr p32)) (m8 (cdr p8)) (mnw (cdr pnw)) (mh (cdr ph)) (mvr (cdr pvr))
+         (vok (and (car p32) (car p8) (car pnw) (car ph) (car pvr)
+                   (car (xa-air-verify-mod-opts m32 t)) (car (xa-air-verify-mod-opts m8 t))
+                   (car (xa-air-verify-mod-opts mnw t)) (car (xa-air-verify-mod-opts mh t))
+                   (car (xa-air-verify-mod-opts mvr t))))
+         (f32 (car (xa-air-mod-funcs m32))) (f8 (car (xa-air-mod-funcs m8)))
+         (fnw (car (xa-air-mod-funcs mnw))) (fh (car (xa-air-mod-funcs mh))) (fvr (car (xa-air-mod-funcs mvr)))
+         (flm (put (map) "f" (list "xfn_f" "xclo_f" 3)))
+         (r32 (xa-be-x64-compile-fn f32 flm (map) (xa-cmod-new) nil))
+         (r8 (xa-be-x64-compile-fn f8 flm (map) (xa-cmod-new) nil))
+         (rnw (xa-be-x64-compile-fn fnw (put (map) "f" (list "xfn_f" "xclo_f" 2)) (map) (xa-cmod-new) nil))
+         (a32 (xa-be-a64-compile-fn-opts f32 flm (map) (xa-cmod-new) nil nil))
+         (a8 (xa-be-a64-compile-fn-opts f8 flm (map) (xa-cmod-new) nil nil))
+         (ir32 (nth 0 (cdr r32))) (ir8 (nth 0 (cdr r8))) (irnw (nth 0 (cdr rnw)))
+         (ia32 (nth 0 (cdr a32))) (ia8 (nth 0 (cdr a8)))
+         ;; x64: SIB stores read rdx(2), never rax(0); AArch64: emits zero sbfm trunc and stores x2(2) directly!
+         (ok-sib (and (car r32) (car r8) (car a32) (car a8)
+                      (xa-be-r6-x64-has-sib-st-p ir32 43 2) (not (xa-be-r6-x64-has-sib-st-p ir32 43 0))
+                      (xa-be-r6-x64-has-sib-st-p ir8 41 2) (not (xa-be-r6-x64-has-sib-st-p ir8 41 0))
+                      (not (xa-be-r6-a64-has-op-p ia32 'sbfm)) (xa-be-r6-a64-has-st-reg-p ia32 2)
+                      (not (xa-be-r6-a64-has-op-p ia8 'sbfm)) (xa-be-r6-a64-has-st-reg-p ia8 2)))
+         ;; Dead-src `'nowrap` on x64 emits zero movslq (op 109) and is omitted on AArch64; multi-block hole rejects `'alias`.
+         (tx (xa-air-ra-target-x64)) (ta (xa-air-ra-target-a64))
+         (vmnw (nth 0 (xa-air-ra-bridge-vregs-loop (xa-air-v-ordered-vars fnw) (xa-air-fn-valtbl fnw) 0 (map) (map) nil)))
+         (ranw-x (xa-air-ra-allocate (xa-air-ra-from-air-fn fnw tx) tx))
+         (ranw-a (xa-air-ra-allocate (xa-air-ra-from-air-fn fnw ta) ta))
+         (mnw-x (xa-be-x64-store-only-truncs fnw ranw-x (xa-air-ra-res-loc-map ranw-x) vmnw nil 11 -1))
+         (mnw-a (xa-be-x64-store-only-truncs fnw ranw-a (xa-air-ra-res-loc-map ranw-a) vmnw t 16 17))
+         (vmh (nth 0 (xa-air-ra-bridge-vregs-loop (xa-air-v-ordered-vars fh) (xa-air-fn-valtbl fh) 0 (map) (map) nil)))
+         (rah-x (xa-air-ra-allocate (xa-air-ra-from-air-fn fh tx) tx))
+         (mh-x (xa-be-x64-store-only-truncs fh rah-x (xa-air-ra-res-loc-map rah-x) vmh nil 11 -1))
+         (ok-nw (and (car rnw) (mapp mnw-x) (eq (get mnw-x "tt") 'nowrap) (null mnw-a)
+                     (not (xa-be-r6-x64-has-op-p irnw 109))
+                     (mapp mh-x) (eq (get mh-x "tt") 'nowrap)))
+         ;; Store variants + Wasm32 store-only set: t1/t2/t3 accepted (store.vol, 5-arg & 6-arg storex); t4 (store.rel) & t5 (l.sext use) rejected.
+         (wset (xa-be-x64-store-only-truncs-set fvr))
+         (ok-vr (and (mapp wset) (has wset "t1") (has wset "t2") (has wset "t3") (not (has wset "t4")) (not (has wset "t5")))))
+    (and vok ok-sib ok-nw ok-vr (xa-be-r6-wasm-sttr-selftest))))
+;; Verify Round-6 store-only `l.trunc` (x64, AArch64, Wasm32) including SIB-fused stores, `'nowrap`, and store-variant rejections.
+(def xa-be-r6-sttr-and-layout-selftest () -> bool
+  (let* ((s1 "(air-module m (func f ((p val ((kind i32-vec))) (x i64) (y i64)) -> (i64) (attrs (effects read write trap) loop-opt) (block a ((p val ((kind i32-vec))) (x i64) (y i64)) (= (t1 i32) (l.trunc (type i32) x)) (= (t2 i32) (l.trunc (type i32) y)) (= (t3 i16) (l.trunc (type i16) x)) (= (s2 i64) (l.sext (type i64) t2)) (l.store (type i32) p (i 11) t1) (l.store (type i32) p (i 15) t1) (l.store (type i16) p (i 19) t3) (= (r i64) (l.add x s2)) (ret r))))")
+         (v1 (xa-air-verify-str s1))
+         (f1 (car (xa-air-mod-funcs (cdr (xa-air-parse-str s1)))))
+         (tx (xa-air-ra-target-x64)) (ta (xa-air-ra-target-a64))
+         (vm (nth 0 (xa-air-ra-bridge-vregs-loop (xa-air-v-ordered-vars f1) (xa-air-fn-valtbl f1) 0 (map) (map) nil)))
+         (ra-x (xa-air-ra-allocate (xa-air-ra-from-air-fn f1 tx) tx))
+         (ra-a (xa-air-ra-allocate (xa-air-ra-from-air-fn f1 ta) ta))
+         (mx (xa-be-x64-store-only-truncs f1 ra-x (xa-air-ra-res-loc-map ra-x) vm nil 11 -1))
+         (ma (xa-be-x64-store-only-truncs f1 ra-a (xa-air-ra-res-loc-map ra-a) vm t 16 17))
+         (ok-m (and (mapp mx) (mapp ma) (pairp (get mx "t1")) (eq (car (get mx "t1")) 'alias) (not (has mx "t2")) (has mx "t3")
+                    (pairp (get ma "t1")) (eq (car (get ma "t1")) 'alias) (not (has ma "t2")) (has ma "t3"))))
+    (and (car v1) ok-m (xa-be-r6-sib-and-nowrap-selftest))))
+
 (def- xa-air-r17-map-fns (fns acc)
   (if (null fns) (reverse acc)
     (xa-air-r17-map-fns (cdr fns) (cons (xa-air-opt-r17-post-mod-fn (car fns)) acc))))
