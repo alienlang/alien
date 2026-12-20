@@ -127,16 +127,16 @@
         (set! spin (+ spin 1)))
       (return -3))))
 
-;; Verifies bound VirtIO-MMIO slots match signed AOSH1-A64 topology & pinned INTIDs (48/49/50).
-;; Returns 1 iff valid, 0 otherwise.
-(def aos_a64_vio_check_topology ((vslots (slice u8))) -> i64
-  (if (< (len vslots) 144) (return 0))
-  (if (or (!= (load-u64 vslots 0) 167772160)
-          (!= (load-u32 vslots 8) 48)
-          (!= (load-u64 vslots 48) 167772672)
-          (!= (load-u32 vslots 56) 49)
-          (!= (load-u64 vslots 96) 167773184)
-          (!= (load-u32 vslots 104) 50))
+;; Verifies bound VirtIO-MMIO slots in vio.vslots[4096..4240) match signed AOSH1-A64 topology
+;; & pinned INTIDs (48/49/50). Returns 1 iff valid, 0 otherwise.
+(def aos_a64_vio_check_topology ((vio (slice u8))) -> i64
+  (if (< (len vio) 4376) (return 0))
+  (if (or (!= (load-u64 vio 4096) 167772160)
+          (!= (load-u32 vio 4104) 48)
+          (!= (load-u64 vio 4144) 167772672)
+          (!= (load-u32 vio 4152) 49)
+          (!= (load-u64 vio 4192) 167773184)
+          (!= (load-u32 vio 4200) 50))
     (return 0))
   (return 1))
 
@@ -169,62 +169,64 @@
       (if (or (< a2 5242880) (>= a2 6287360)) (return -14))))
   (return 0))
 
-;; Clears VirtIO slot bindings (full_reset=0) or full mock state (full_reset=1) across 3 slots & rings.
-(def aos_a64_vio_clear_state ((vslots (slice u8 mut)) (rings (slice u8 mut)) (full_reset i64)) -> i64
-  (if (or (< (len vslots) 144) (< (len rings) 72)) (return -1))
+;; Clears VirtIO slot bindings inside vio[4376]: mode=0 bindings only, mode=1 full host mock reset,
+;; mode=2 bindings + handed_off reset (used by probe_init).
+(def aos_a64_vio_clear_state ((vio (slice u8 mut)) (mode i64)) -> i64
+  (if (< (len vio) 4376) (return -1))
   (let ((i i64 0))
     (while (< i 3)
-      (let ((vb i64 (* i 48)) (rb i64 (* i 24)))
-        (put-u64! vslots vb 0)
-        (put-u32! vslots (+ vb 8) 0)
-        (put-u32! rings rb 0)
-        (if (!= full_reset 0)
+      (let ((vb i64 (+ 4096 (* i 48))) (rb i64 (+ 4240 (* i 24))))
+        (put-u64! vio vb 0)
+        (put-u32! vio (+ vb 8) 0)
+        (put-u32! vio rb 0)
+        (if (= mode 2) (put-u32! vio (+ rb 4) 0))
+        (if (= mode 1)
           (progn
-            (put-u32! vslots (+ vb 16) (if (= i 2) 4294967295 4294967294))
-            (put-u32! vslots (+ vb 20) 0)
-            (put-u64! vslots (+ vb 24) 0)
-            (put-u32! rings (+ rb 4) 0)
-            (put-u16! rings (+ rb 8) 0)
-            (put-u16! rings (+ rb 10) 0))))
+            (put-u32! vio (+ vb 16) (if (= i 2) 4294967295 4294967294))
+            (put-u32! vio (+ vb 20) 0)
+            (put-u64! vio (+ vb 24) 0)
+            (put-u32! vio (+ rb 4) 0)
+            (put-u16! vio (+ rb 8) 0)
+            (put-u16! vio (+ rb 10) 0))))
       (set! i (+ i 1))))
   (return 0))
 
-;; Records one probed VirtIO-MMIO block candidate (dev=2) into cands[4 x 16 B]; returns updated cand_cnt.
-(def aos_a64_vio_record_blk_cand ((cands (slice u8 mut)) (cnt i64) (base i64) (intid i64)) -> i64
-  (if (or (< (len cands) 64) (< cnt 0) (>= cnt 4)) (return cnt))
-  (let ((off i64 (* cnt 16)))
-    (put-u64! cands off base)
-    (put-u32! cands (+ off 8) intid)
-    (put-u32! cands (+ off 12) 0)
+;; Records one probed VirtIO-MMIO block candidate (dev=2) into vio.blk_cands[4312..4376); returns cnt+1.
+(def aos_a64_vio_record_blk_cand ((vio (slice u8 mut)) (cnt i64) (base i64) (intid i64)) -> i64
+  (if (or (< (len vio) 4376) (< cnt 0) (>= cnt 4)) (return cnt))
+  (let ((off i64 (+ 4312 (* cnt 16))))
+    (put-u64! vio off base)
+    (put-u32! vio (+ off 8) intid)
+    (put-u32! vio (+ off 12) 0)
     (return (+ cnt 1))))
 
-;; Checks/commits VirtIO block role binding (commit=0 validates & returns intid; commit=1 writes vslots+cands).
-(def aos_a64_vio_bind_role_step ((vslots (slice u8 mut)) (cands (slice u8 mut)) (meta (slice u8))) -> i64
-  (if (or (< (len vslots) 144) (< (len cands) 64) (< (len meta) 32)) (return -1))
-  (let* ((cidx i64 (load-u64 meta 0))
-         (ccnt i64 (load-u64 meta 8))
-         (role i64 (load-u64 meta 16))
-         (commit i64 (load-u64 meta 24)))
+;; Checks/commits VirtIO block role binding inside vio[4376] (commit=0 validates & returns intid; commit=1 commits).
+(def aos_a64_vio_bind_role_step ((vio (slice u8 mut)) (meta (slice u8))) -> i64
+  (if (or (< (len vio) 4376) (< (len meta) 40)) (return -1))
+  (let* ((cidx i64 (load-u64 meta 8))
+         (ccnt i64 (load-u64 meta 16))
+         (role i64 (load-u64 meta 24))
+         (commit i64 (load-u64 meta 32)))
     (if (or (< cidx 0) (>= cidx ccnt) (>= cidx 4)) (return -1))
-    (let ((coff i64 (* cidx 16)))
-      (if (!= (load-u32 cands (+ coff 12)) 0) (return -1))
+    (let ((coff i64 (+ 4312 (* cidx 16))))
+      (if (!= (load-u32 vio (+ coff 12)) 0) (return -1))
       (if (or (< role 0) (>= role 3)) (return -3))
-      (let ((voff i64 (* role 48)))
-        (if (!= (load-u64 vslots voff) 0) (return -3))
-        (if (= commit 0) (return (load-u32 cands (+ coff 8))))
-        (put-u64! vslots voff (load-u64 cands coff))
-        (put-u32! vslots (+ voff 8) (load-u32 cands (+ coff 8)))
-        (put-u32! cands (+ coff 12) 1)
+      (let ((voff i64 (+ 4096 (* role 48))))
+        (if (!= (load-u64 vio voff) 0) (return -3))
+        (if (= commit 0) (return (load-u32 vio (+ coff 8))))
+        (put-u64! vio voff (load-u64 vio coff))
+        (put-u32! vio (+ voff 8) (load-u32 vio (+ coff 8)))
+        (put-u32! vio (+ coff 12) 1)
         (return 0)))))
 
-;; Finishes 4 KiB SYS_BLK_IO bounce transfer: copies bounce -> dst when rc == 0 (AOS_OK), else zeroes dst (-5 AOS_EIO).
-(def aos_a64_vio_finish_bounce ((dst (slice u8 mut)) (bounce (slice u8)) (rc i64)) -> i64
-  (if (or (< (len dst) 4096) (< (len bounce) 4096)) (return -5))
+;; Finishes 4 KiB SYS_BLK_IO bounce transfer: copies vio.sys_blk_bounce[0..4096) -> dst on rc==0, else zeroes dst.
+(def aos_a64_vio_finish_bounce ((dst (slice u8 mut)) (vio (slice u8)) (rc i64)) -> i64
+  (if (or (< (len dst) 4096) (< (len vio) 4096)) (return -5))
   (let ((i i64 0))
     (if (= rc 0)
       (progn
         (while (< i 4096)
-          (put-u64! dst i (load-u64 bounce i))
+          (put-u64! dst i (load-u64 vio i))
           (set! i (+ i 8)))
         (return 0))
       (progn
@@ -232,26 +234,6 @@
           (put-u64! dst i 0)
           (set! i (+ i 8)))
         (return -5)))))
-
-;; Direct kernel block xfer admission reading vslots[3 x 48 B] and rings[3 x 24 B].
-;; args[40] = (slot_idx, type, len, topo_ok, s1_quar); returns 0 or negative errno.
-(def aos_a64_vio_blk_xfer_check ((vslots (slice u8)) (rings (slice u8)) (args (slice u8))) -> i64
-  (if (or (< (len vslots) 144) (< (len rings) 72) (< (len args) 40)) (return -1))
-  (let ((slot i64 (load-u64 args 0))
-        (rtype i64 (load-u64 args 8))
-        (rlen i64 (load-u64 args 16))
-        (topo i64 (load-u64 args 24))
-        (s1q i64 (load-u64 args 32)))
-    (if (and (!= slot 0) (!= slot 2)) (return -1))
-    (if (or (< rlen 0) (> rlen 8192)
-            (and (!= rtype 4) (or (= rlen 0) (!= (bit-and rlen 511) 0))))
-      (return -1))
-    (let ((vb i64 (* slot 48)) (rb i64 (* slot 24)))
-      (if (or (= topo 0) (= (load-u64 vslots vb) 0) (!= (load-u32 vslots (+ vb 20)) 0))
-        (return -116))
-      (if (and (= slot 0) (!= s1q 0)) (return -116))
-      (if (and (= slot 0) (!= (load-u32 rings (+ rb 4)) 0)) (return -1))
-      (return 0))))
 
 ;; SYS_BLK_IO pre-I/O pin under lock: verifies caller/owner/PTE and increments move_inflight_cnt (op==2).
 ;; io[56] in=(cslot,wdom,cgen,oslot,ogen,op,va), out[0]=dst_pa. Returns 0 ok or negative errno.
@@ -347,72 +329,195 @@
         (if (= prev old) (set! done 1))))
     (return 0)))
 
-;; Binds or unbinds an EL0 domain (owner_slot, owner_gen) to VirtIO slot 0 (blk) or 1 (net).
+;; Binds or unbinds an EL0 domain (owner_slot, owner_gen) to VirtIO slot 0 (blk) or 1 (net) inside vio[4376].
 ;; Returns SPI INTID (32..95) if GICv3 SPI rebind is required, else 0.
-(def aos_a64_vio_owner_set ((vslots (slice u8 mut)) (slot_idx i64) (owner_slot i64) (owner_gen i64)) -> i64
-  (if (or (< (len vslots) 144) (and (!= slot_idx 0) (!= slot_idx 1))) (return 0))
-  (let ((vb i64 (* slot_idx 48)))
+(def aos_a64_vio_owner_set ((vio (slice u8 mut)) (slot_idx i64) (owner_slot i64) (owner_gen i64)) -> i64
+  (if (or (< (len vio) 4376) (and (!= slot_idx 0) (!= slot_idx 1))) (return 0))
+  (let ((vb i64 (+ 4096 (* slot_idx 48))))
     (if (= owner_slot -2)
-      (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ vb 16) 0 4294967294)))
-        (atomic-store-rel-u64! vslots (+ vb 24) 0)
-        (let ((intid i64 (load-u32 vslots (+ vb 8))))
+      (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vio (+ vb 16) 0 4294967294)))
+        (atomic-store-rel-u64! vio (+ vb 24) 0)
+        (let ((intid i64 (load-u32 vio (+ vb 8))))
           (return (if (and (>= intid 32) (< intid 96)) intid 0)))))
     (if (or (< owner_slot 0) (>= owner_slot 16) (= owner_gen 0)) (return 0))
-    (atomic-store-rel-u64! vslots (+ vb 24) owner_gen)
-    (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ vb 16) 0 owner_slot))
-          (intid i64 (load-u32 vslots (+ vb 8))))
+    (atomic-store-rel-u64! vio (+ vb 24) owner_gen)
+    (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vio (+ vb 16) 0 owner_slot))
+          (intid i64 (load-u32 vio (+ vb 8))))
       (return (if (and (>= intid 32) (< intid 96)) intid 0)))))
 
-;; Marks VirtIO slot slot_idx permanently DMA-quarantined and clears its kernel ring ready flag.
-;; Returns 1 if slot_idx == 0 (caller must also quarantine Stage-1 DMA), else 0.
-(def aos_a64_vio_mark_quar ((vslots (slice u8 mut)) (rings (slice u8 mut)) (slot_idx i64)) -> i64
-  (if (or (< (len vslots) 144) (< (len rings) 72) (< slot_idx 0) (>= slot_idx 3)) (return 0))
-  (put-u32! rings (* slot_idx 24) 0)
-  (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vslots (+ (* slot_idx 48) 16) 1 1)))
-    (return (if (= slot_idx 0) 1 0))))
+;; GICv3 INTID owner table & gic_ready state helper: op=0 reset owners to -2 & ready=0,
+;; op=1 set ready=1, op=2 write owners[arg&0xff]=(arg>>32) if ready, op=3 read ready.
+(def aos_a64_gic_owner_op ((ks (slice u8 mut)) (owners (slice u8 mut)) (op i64) (arg i64)) -> i64
+  (if (or (< (len ks) 208) (< (len owners) 384)) (return -1))
+  (if (= op 0)
+    (let ((i i64 0))
+      (atomic-store-rel-u64! ks 120 0)
+      (while (< i 96)
+        (put-u32! owners (* i 4) 4294967294)
+        (set! i (+ i 1)))
+      (return 0)))
+  (if (= op 1)
+    (progn
+      (atomic-store-rel-u64! ks 120 1)
+      (return 0)))
+  (if (= op 2)
+    (let ((id i64 (bit-and arg 255))
+          (own i64 (bit-and (shr arg 32) 4294967295)))
+      (if (or (= (atomic-load-acq-u64 ks 120) 0) (< id 32) (>= id 96)) (return -1))
+      (put-u32! owners (* id 4) own)
+      (return 0)))
+  (return (atomic-load-acq-u64 ks 120)))
 
-;; Checks Stage-1 handoff pre-conditions (phase=0) or marks release ring handed off (phase=1).
-;; flags packs (topo_ok & 1) | ((s1_quar & 1) << 1) | ((phase & 1) << 2); returns 0 ok or -1 reject.
-(def aos_a64_vio_handoff_step ((vslots (slice u8)) (rings (slice u8 mut)) (flags i64)) -> i64
-  (if (or (< (len vslots) 144) (< (len rings) 72)) (return -1))
-  (let ((phase i64 (bit-and (shr flags 2) 1)))
-    (if (= phase 0)
-      (let* ((topo i64 (bit-and flags 1))
-             (s1q i64 (bit-and (shr flags 1) 1))
-             (mbase i64 (load-u64 vslots 0))
-             (dquar i64 (bit-and (shr (atomic-load-acq-u64 vslots 16) 32) 4294967295)))
-        (return (if (or (= topo 0) (!= s1q 0) (= mbase 0) (!= dquar 0)) -1 0)))
-      (progn
-        (put-u32! rings 0 0)
-        (put-u32! rings 4 1)
-        (return 0)))))
+;; Direct kernel block xfer admission reading ks[208], vio[4376], and full-width req[32]=(op,slot,type,len).
+(def aos_a64_vio_blk_xfer_admit ((ks (slice u8)) (vio (slice u8)) (req (slice u8))) -> i64
+  (if (or (< (len ks) 208) (< (len vio) 4376) (< (len req) 32)) (return -1))
+  (let ((slot i64 (load-u64 req 8))
+        (rtype i64 (load-u64 req 16))
+        (rlen i64 (load-u64 req 24)))
+    (if (and (!= slot 0) (!= slot 2)) (return -1))
+    (if (and (!= rtype 0) (!= rtype 1) (!= rtype 4)) (return -1))
+    (if (or (< rlen 0) (> rlen 8192)
+            (and (= rtype 4) (!= rlen 0))
+            (and (!= rtype 4) (or (= rlen 0) (!= (bit-and rlen 511) 0))))
+      (return -1))
+    (let ((vb i64 (+ 4096 (* slot 48)))
+          (rb i64 (+ 4240 (* slot 24))))
+      (if (or (= (atomic-load-acq-u64 ks 80) 0) (= (load-u64 vio vb) 0)
+              (!= (bit-and (shr (atomic-load-acq-u64 vio (+ vb 16)) 32) 4294967295) 0))
+        (return -116))
+      (if (and (= slot 0) (!= (atomic-load-acq-u64 ks 72) 0)) (return -116))
+      (if (and (= slot 0) (!= (load-u32 vio (+ rb 4)) 0)) (return -1))
+      (return 0))))
 
-;; Records one probed VirtIO-MMIO slot (net=1 or blk=2) into vslots/cands; io[40]=(rc, base, intid, found_net, cand_cnt).
-;; Returns 0=continue, 1=need_gic_bind_net(intid, owner_slot in io[0..16]), or -2 legacy v1 reject.
-(def aos_a64_vio_probe_step ((vslots (slice u8 mut)) (cands (slice u8 mut)) (io (slice u8 mut))) -> i64
-  (if (or (< (len vslots) 144) (< (len cands) 64) (< (len io) 40)) (return -1))
-  (let ((rc i64 (load-u64 io 0))
-        (base i64 (load-u64 io 8))
-        (intid i64 (load-u64 io 16))
-        (fnet i64 (load-u64 io 24))
-        (ccnt i64 (load-u64 io 32)))
+;; Acquires vio_blk_lock(ks[24]), zeroes vio.sys_blk_bounce[0..4096), and checks live owner/quarantine.
+;; req[32]=(op, idx, cslot, cgen); returns -1 if lock was NOT acquired (invalid args/lock err),
+;; 1 if lock IS held and stale/quarantined (aborted), or 0 if lock IS held and ready for blk I/O.
+(def aos_a64_vio_sys_bounce_enter ((ks (slice u8 mut)) (vio (slice u8 mut)) (req (slice u8))) -> i64
+  (if (or (< (len ks) 208) (< (len vio) 4376) (< (len req) 32)) (return -1))
+  (let ((lrc i64 (call-leaf aos_a64_lock ks 24)))
+    (if (!= lrc 0) (return -1))
+    (let ((i i64 0))
+      (while (< i 4096)
+        (put-u64! vio i 0)
+        (set! i (+ i 8))))
+    (let ((idx i64 (load-u64 req 8))
+          (cslot i64 (load-u64 req 16))
+          (cgen i64 (load-u64 req 24)))
+      (if (or (< idx 0) (>= idx 3)) (return 1))
+      (let* ((vb i64 (+ 4096 (* idx 48)))
+             (oq i64 (atomic-load-acq-u64 vio (+ vb 16)))
+             (os_u i64 (bit-and oq 4294967295))
+             (os i64 (if (>= os_u 2147483648) (- os_u 4294967296) os_u))
+             (dq i64 (bit-and (shr oq 32) 4294967295))
+             (og i64 (atomic-load-acq-u64 vio (+ vb 24))))
+        (return (if (or (!= dq 0) (!= os cslot) (!= og cgen)) 1 0))))))
+
+;; Unified VirtIO-MMIO control dispatcher over ks[208] & vio[4376]:
+;;   op=0 clear_bindings, op=1 probe_init, op=2 slot_quar(arg), op=3 s1_dma_quar, op=4 topo_valid,
+;;   op=5 mark_quar(arg), op=6 handoff_pre, op=7 handoff_finish, op=8 bind_pre, op=9 bind_post,
+;;   op=10 sys_bounce_exit (zeroes bounce + unlocks vio_blk_lock).
+(def aos_a64_vio_ctl ((ks (slice u8 mut)) (vio (slice u8 mut)) (op i64) (arg i64)) -> i64
+  (if (or (< (len ks) 208) (< (len vio) 4376)) (return -1))
+  (if (= op 0)
+    (progn
+      (atomic-store-rel-u64! ks 80 0)
+      (return (call-leaf aos_a64_vio_clear_state vio 0))))
+  (if (= op 1)
+    (progn
+      (put-u64! ks 112 0)
+      (atomic-store-rel-u64! ks 80 0)
+      (return (call-leaf aos_a64_vio_clear_state vio 2))))
+  (if (= op 2)
+    (progn
+      (if (or (< arg 0) (>= arg 3)) (return 1))
+      (return (if (!= (bit-and (shr (atomic-load-acq-u64 vio (+ 4112 (* arg 48))) 32) 4294967295) 0) 1 0))))
+  (if (= op 3) (return (if (!= (atomic-load-acq-u64 ks 72) 0) 1 0)))
+  (if (= op 4) (return (if (!= (atomic-load-acq-u64 ks 80) 0) 1 0)))
+  (if (= op 5)
+    (progn
+      (if (or (< arg 0) (>= arg 3)) (return 0))
+      (put-u32! vio (+ 4240 (* arg 24)) 0)
+      (let ((_ i64 (call-leaf aos_a64_cas_u32_in_u64 vio (+ 4112 (* arg 48)) 1 1)))
+        (if (= arg 0) (atomic-store-rel-u64! ks 72 1))
+        (return 0))))
+  (if (= op 6)
+    (let* ((topo i64 (atomic-load-acq-u64 ks 80))
+           (s1q i64 (atomic-load-acq-u64 ks 72))
+           (mbase i64 (load-u64 vio 4096))
+           (dquar i64 (bit-and (shr (atomic-load-acq-u64 vio 4112) 32) 4294967295)))
+      (return (if (or (= topo 0) (!= s1q 0) (= mbase 0) (!= dquar 0)) -1 0))))
+  (if (= op 7)
+    (progn
+      (put-u32! vio 4240 0)
+      (put-u32! vio 4244 1)
+      (return 0)))
+  (if (= op 8)
+    (progn
+      (atomic-store-rel-u64! ks 80 0)
+      (if (!= (atomic-load-acq-u64 ks 72) 0)
+        (let ((_c i64 (call-leaf aos_a64_vio_clear_state vio 0))) (return -5)))
+      (if (< (load-u64 ks 112) 2)
+        (let ((_c i64 (call-leaf aos_a64_vio_clear_state vio 0))) (return -1)))
+      (return 0)))
+  (if (= op 9)
+    (progn
+      (if (!= (call-leaf aos_a64_vio_check_topology vio) 1)
+        (let ((_c i64 (call-leaf aos_a64_vio_clear_state vio 0))) (return -4)))
+      (atomic-store-rel-u64! ks 80 1)
+      (return 0)))
+  (if (= op 10)
+    (let ((i i64 0))
+      (while (< i 4096) (put-u64! vio i 0) (set! i (+ i 8)))
+      (let ((_u i64 (call-leaf aos_a64_unlock ks 24))) (return 0))))
+  (return -1))
+
+;; Records one probed VirtIO-MMIO slot (net=1 or blk=2) into vio[4376]; io[48]=(op,rc,base,intid,fnet,ccnt).
+(def aos_a64_vio_probe_step ((vio (slice u8 mut)) (io (slice u8 mut))) -> i64
+  (if (or (< (len vio) 4376) (< (len io) 48)) (return -1))
+  (let ((rc i64 (load-u64 io 8))
+        (base i64 (load-u64 io 16))
+        (intid i64 (load-u64 io 24))
+        (fnet i64 (load-u64 io 32))
+        (ccnt i64 (load-u64 io 40)))
     (if (= rc -2) (return -2))
     (if (and (= rc 1) (= fnet 0))
-      (let* ((os_u i64 (bit-and (atomic-load-acq-u64 vslots 64) 4294967295))
+      (let* ((os_u i64 (bit-and (atomic-load-acq-u64 vio 4160) 4294967295))
              (os i64 (if (>= os_u 2147483648) (- os_u 4294967296) os_u)))
-        (put-u64! vslots 48 base)
-        (put-u32! vslots 56 intid)
-        (put-u64! io 24 1)
-        (put-u64! io 0 os)
+        (put-u64! vio 4144 base)
+        (put-u32! vio 4152 intid)
+        (put-u64! io 32 1)
+        (put-u64! io 8 os)
         (return 1)))
     (if (= rc 2)
-      (put-u64! io 32 (call-leaf aos_a64_vio_record_blk_cand cands ccnt base intid)))
+      (put-u64! io 40 (call-leaf aos_a64_vio_record_blk_cand vio ccnt base intid)))
     (return 0)))
 
-;; Unified SYS_BLK_IO pre-admit leaf: routes op, checks live owner/quarantine, and validates sector/length.
+;; Unified VirtIO-MMIO slice-payload dispatcher over ks[208], vio[4376], and io[48]:
+;;   io[0]=1 probe_step, io[0]=2 bind_role_step, io[0]=3 owner_set, io[0]=4 blk_xfer_admit,
+;;   io[0]=5 sys_bounce_enter_locked, io[0]=6 load_owner(idx=io[1] -> io[2..3]).
+(def aos_a64_vio_ops ((ks (slice u8 mut)) (vio (slice u8 mut)) (io (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len vio) 4376) (< (len io) 32)) (return -1))
+  (let ((op i64 (load-u64 io 0)))
+    (if (= op 1) (return (call-leaf aos_a64_vio_probe_step vio io)))
+    (if (= op 2) (return (call-leaf aos_a64_vio_bind_role_step vio io)))
+    (if (= op 3) (return (call-leaf aos_a64_vio_owner_set vio (load-u64 io 8) (load-u64 io 16) (load-u64 io 24))))
+    (if (= op 4) (return (call-leaf aos_a64_vio_blk_xfer_admit ks vio io)))
+    (if (= op 5) (return (call-leaf aos_a64_vio_sys_bounce_enter ks vio io)))
+    (if (= op 6)
+      (let ((idx i64 (load-u64 io 8)))
+        (if (or (< idx 0) (>= idx 3)) (return -1))
+        (let* ((vb i64 (+ 4096 (* idx 48)))
+               (oq i64 (atomic-load-acq-u64 vio (+ vb 16)))
+               (og i64 (atomic-load-acq-u64 vio (+ vb 24))))
+          (put-u64! io 16 (bit-and oq 4294967295))
+          (put-u64! io 24 og)
+          (return 0))))
+    (return -1)))
+
+;; Unified SYS_BLK_IO pre-admit leaf: routes op, checks live owner/quarantine in vio[4376], and validates sector/length.
 ;; Transforms io[64] into (idx, wdom, mmio_base, owner_slot, dma_quar, need_xfer, arg_rc, 0); returns 0 or errno.
-(def aos_a64_vio_sys_admit_pre ((doms (slice u8)) (vslots (slice u8)) (io (slice u8 mut))) -> i64
-  (if (or (< (len doms) 20864) (< (len vslots) 144) (< (len io) 64)) (return -22))
+(def aos_a64_vio_sys_admit_pre ((doms (slice u8)) (vio (slice u8)) (io (slice u8 mut))) -> i64
+  (if (or (< (len doms) 20864) (< (len vio) 4376) (< (len io) 64)) (return -22))
   (let* ((cslot i64 (load-u64 io 0))
          (cdom i64 (load-u64 io 8))
          (cgen i64 (load-u64 io 16))
@@ -424,22 +529,22 @@
     (let* ((idx i64 (bit-and route 255))
            (wdom i64 (bit-and (shr route 8) 255))
            (db i64 (* cslot 1304))
-           (vb i64 (* idx 48))
-           (oq i64 (atomic-load-acq-u64 vslots (+ vb 16)))
+           (vb i64 (+ 4096 (* idx 48)))
+           (oq i64 (atomic-load-acq-u64 vio (+ vb 16)))
            (oslot_u i64 (bit-and oq 4294967295))
            (oslot i64 (if (>= oslot_u 2147483648) (- oslot_u 4294967296) oslot_u))
            (dquar i64 (bit-and (shr oq 32) 4294967295))
-           (ogen i64 (atomic-load-acq-u64 vslots (+ vb 24)))
+           (ogen i64 (atomic-load-acq-u64 vio (+ vb 24)))
            (used i64 (load-u32 doms db))
            (st i64 (load-u32 doms (+ db 4))))
       (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 doms (+ db 8)) wdom)
               (!= (load-u64 doms (+ db 48)) cgen) (!= oslot cslot) (!= ogen cgen)
-              (!= (bit-and (atomic-load-acq-u64 vslots (+ vb 16)) 4294967295) oslot_u))
+              (!= (bit-and (atomic-load-acq-u64 vio (+ vb 16)) 4294967295) oslot_u))
         (return -1))
       (let ((arc i64 (call-leaf aos_a64_vio_sys_check_io_args op a1 a2)))
         (put-u64! io 0 idx)
         (put-u64! io 8 wdom)
-        (put-u64! io 16 (load-u64 vslots vb))
+        (put-u64! io 16 (load-u64 vio vb))
         (put-u64! io 24 oslot)
         (put-u64! io 32 dquar)
         (put-u64! io 40 (if (and (or (= op 2) (= op 3)) (!= a2 0)) 1 0))
