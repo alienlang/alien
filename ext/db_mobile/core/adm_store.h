@@ -246,6 +246,8 @@ AdmStatus adm_store_random_bytes(uint8_t *out, size_t len);
 bool adm_store_boot_id(const AdmStore *store, char *out, size_t out_cap);
 
 /* Quarantine registry helpers (section 6.4). */
+void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id);
+bool adm_store_quar_has(const AdmQuarEntry *tab, bool overflow, const char *enc_name, const char *ed_id);
 void adm_store_mark_data_quarantine(AdmStore *store, const char *enc_name, const char *ed_id);
 bool adm_store_is_data_quarantined(AdmStore *store, const char *enc_name, const char *ed_id);
 void adm_store_mark_intent_quarantine(AdmStore *store, const char *enc_name, const char *ed_id);
