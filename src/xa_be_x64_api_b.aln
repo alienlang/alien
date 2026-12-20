@@ -2300,7 +2300,10 @@
          (mod1r (xa-scan-top-loop-pre mforms mod0))
          (_ffi (xa-ffi-validate-mod mod1r))
          (mod1 (xa-rstl-lower-cmod mod1r))
-         (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
+         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)))
+         ;; Match the demand JIT, including full-program token validation and post-erasure caps.
+         (mod1o (xa-otel-frontend-stage mod1u nil nil))
+         (mod1s (xa-otel-check-post-shake-caps (xa-shake-mod mod1o nil)))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod-opts-try mod1f t t)))
     (cons mod1ty uforms)))
