@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (--caps none --strict-types), ZERO crypto imports (0 transitive crypto!), ZERO edits to
 ;;; lib/os_access*, lib/os_fs_*, lib/os_whole_access.aln, or bench/verify/os/.
-;;; Aligns byte-for-byte with locked AOSW2 constants & Roots 27..33 (agent:yariv.os-caps):
+;;; Aligns byte-for-byte with locked AOSW2 constants & Roots 27..33:
 ;;;   - WC-PATH-VAULT-BLIND = 6 (the ONE enumerated vault declassification boundary; sink = 0)
 ;;;   - WC-HELD-VAULT-SECRET = 2097152 (bit 21, dom=18), WC-HELD-VLT-UI = 4194304 (bit 22, dom=19),
 ;;;     WC-HELD-VLT-LEASE = 8388608 (bit 23, blind agent handle)
