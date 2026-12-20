@@ -1,0 +1,1013 @@
+;;; audio_safetensors.aln -- Pure-Alien Single-Pass Zero-TOCTOU Streaming Safetensors
+;;; Loader with Strict RFC-8259 JSON Validation, Exact 1,259-Tensor (ndim, shape) Binding,
+;;; Contiguous Gapless Coverage Proof over [0, data_bytes), Single-Pass Hardware SHA-NI
+;;; SHA-256 Verification, and Zero Post-READY C/CUDA Allocations.
+;;;
+;;; Uses eng->host_stage strictly in-place:
+;;;   [0 .. 16 MiB):       raw Safetensors JSON header + scratch
+;;;   [16 MiB .. 32 MiB):  parsed tensor table (max 2048 entries x 160 B + sorted u32 key-order
+;;;                        index kord[2048] + 2048 x i32 sorted offset-order table for O(N log N)
+;;;                        duplicate-key rejection & gapless coverage check + 256-slot __metadata__
+;;;                        key table & u32 sort index at idx + 393216)
+;;;   [32 MiB .. 64 MiB):  32 MiB pinned streaming pread -> cuMemcpyHtoDAsync_v2 staging chunk
+
+(module audio_safetensors
+  (import audio_drv :as drv)
+  (import audio_layout :as lay)
+  (import crypto_stream :as cs)
+  (import result :as res)
+  (export load-safetensors-streaming!
+          validate-safetensors-json-for-test)
+
+  (def- ST-TABLE-OFF () -> i64 16777216) ;; 16 MiB
+  (def- ST-IO-OFF () -> i64 33554432) ;; 32 MiB
+  (def- ST-IO-CHUNK () -> i64 33554432) ;; 32 MiB
+  ;; Index layout at host_stage + 16 MiB:
+  ;;   +0:       u64 count
+  ;;   +8:       u64 meta_seen (0 or 1, rejects duplicate __metadata__)
+  ;;   +16:      i32 kord[2048] (16,384 B region; heapsorted lexicographically after '}' for O(N log N) dup check & O(log N) bsearch)
+  ;;   +16400:   entries[2048], each 160 B:
+  ;;               +0..+95   name_cstr (max 95 chars + NUL)
+  ;;               +96       u32 ndim
+  ;;               +100      u32 pad
+  ;;               +104      u64 shape[0]
+  ;;               +112      u64 shape[1]
+  ;;               +120      u64 shape[2]
+  ;;               +128      u64 off0
+  ;;               +136      u64 off1
+  ;;               +144      u64 dst_dev
+  ;;               +152      u64 name_len
+  ;;   +344080:  i32 ord[2048] (8,192 B, offset-sorted index for O(N log N) contiguous gapless coverage proof)
+  ;;   +393216:  __metadata__ table (256 x 256 B key slots + u32 mord[256] heapsort index at +458752)
+  (def- IDX-HTAB-OFF () -> i64 16)
+  (def- IDX-ENT-OFF () -> i64 16400)
+  (def- IDX-ENT-SZ () -> i64 160)
+  (def- IDX-ORD-OFF () -> i64 344080)
+
+  (def- PINNED-MODEL-SHA256-HEX () -> str
+    "a8e94b85976e5864ba3e9525c7e6c83b2a1eca42d4b797a0c7c24d778e40fd95")
+
+  (def- pread-exact! ((fd i64) (buf i64) (n i64) (off i64) (done i64)) -> bool (!ffi)
+    (if (fx>= done n) t
+      (let ((r (drv/sys-pread fd (fx+ buf done) (fx- n done) (fx+ off done))))
+        (if (fx<= r 0) nil
+          (pread-exact! fd buf n off (fx+ done r))))))
+
+  ;; ---- Strict Zero-Alloc Off-Heap RFC-8259 JSON Parser for Safetensors Header ----
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  (def- skip-ws ((buf i64) (pos i64) (end i64)) -> i64 (!ffi)
+    (if (or (fx>= pos end) (not (ws-byte-p (drv/mem-u8 buf pos)))) pos
+      (skip-ws buf (fx+ pos 1) end)))
+
+  ;; Exact byte-for-byte comparison between C buffer [p..p+plen) and Alien string lit.
+  (def- mem-eq-str-go ((p i64) (s str) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (drv/mem-u8 p i) (byte s i))) nil)
+      (t (mem-eq-str-go p s (fx+ i 1) n))))
+
+  (def- mem-eq-str ((p i64) (plen i64) (s str)) -> bool (!ffi)
+    (if (not (fx= plen (len s))) nil
+      (mem-eq-str-go p s 0 plen)))
+
+  ;; Push a Unicode scalar value (0..0x10FFFF, excluding surrogates) as strict UTF-8 into dst.
+  ;; Returns new out-i, or -1 if max-len would be exceeded.
+  (def- push-utf8-cp! ((dst i64) (out-i i64) (max-len i64) (cp i64)) -> i64 (!ffi)
+    (cond
+      ((fx< cp 128)
+       (if (and (not (fx= dst 0)) (fx>= out-i max-len)) -1
+         (progn
+           (if (not (fx= dst 0)) (drv/mem-w8 dst out-i cp) 0)
+           (fx+ out-i 1))))
+      ((fx< cp 2048)
+       (if (and (not (fx= dst 0)) (fx> (fx+ out-i 2) max-len)) -1
+         (progn
+           (if (not (fx= dst 0))
+             (progn
+               (drv/mem-w8 dst out-i (fxor 192 (fxshr cp 6)))
+               (drv/mem-w8 dst (fx+ out-i 1) (fxor 128 (fxand cp 63))))
+             0)
+           (fx+ out-i 2))))
+      ((fx< cp 65536)
+       (if (and (not (fx= dst 0)) (fx> (fx+ out-i 3) max-len)) -1
+         (progn
+           (if (not (fx= dst 0))
+             (progn
+               (drv/mem-w8 dst out-i (fxor 224 (fxshr cp 12)))
+               (drv/mem-w8 dst (fx+ out-i 1) (fxor 128 (fxand (fxshr cp 6) 63)))
+               (drv/mem-w8 dst (fx+ out-i 2) (fxor 128 (fxand cp 63))))
+             0)
+           (fx+ out-i 3))))
+      (t
+       (if (and (not (fx= dst 0)) (fx> (fx+ out-i 4) max-len)) -1
+         (progn
+           (if (not (fx= dst 0))
+             (progn
+               (drv/mem-w8 dst out-i (fxor 240 (fxshr cp 18)))
+               (drv/mem-w8 dst (fx+ out-i 1) (fxor 128 (fxand (fxshr cp 12) 63)))
+               (drv/mem-w8 dst (fx+ out-i 2) (fxor 128 (fxand (fxshr cp 6) 63)))
+               (drv/mem-w8 dst (fx+ out-i 3) (fxor 128 (fxand cp 63))))
+             0)
+           (fx+ out-i 4))))))
+
+  (def- parse-hex4 ((buf i64) (p i64)) -> i64 (!ffi)
+    (let* ((d0 (hex-val (drv/mem-u8 buf p)))
+           (d1 (hex-val (drv/mem-u8 buf (fx+ p 1))))
+           (d2 (hex-val (drv/mem-u8 buf (fx+ p 2))))
+           (d3 (hex-val (drv/mem-u8 buf (fx+ p 3)))))
+      (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+        -1
+        (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3))))))
+
+  (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Parse a strict RFC-8259 + RFC-3629 JSON string starting after opening '"' into dst (max-len bytes + NUL).
+  ;; Validates raw non-ASCII bytes as strict UTF-8, decodes \uXXXX and UTF-16 surrogate pairs into UTF-8,
+  ;; and rejects unescaped control bytes < 0x20, lone surrogates, overlong encodings, and bad escapes.
+  (def- parse-jstr-go ((buf i64) (pos i64) (end i64) (dst i64) (out-i i64) (max-len i64) (out-len-ptr i64)) -> i64 (!ffi)
+    (if (fx>= pos end)
+      -1
+      (let ((b (drv/mem-u8 buf pos)))
+        (cond
+          ((fx= b 34) ;; closing '"'
+           (if (not (fx= dst 0)) (drv/mem-w8 dst out-i 0) 0)
+           (if (not (fx= out-len-ptr 0)) (drv/mem-w64 out-len-ptr 0 out-i) 0)
+           (fx+ pos 1))
+          ((fx< b 32) -1) ;; RFC-8259 forbids unescaped control bytes < 0x20
+          ((fx= b 92) ;; '\\'
+           (if (fx>= (fx+ pos 1) end)
+             -1
+             (let ((e (drv/mem-u8 buf (fx+ pos 1))))
+               (cond
+                 ((or (fx= e 34) (fx= e 92) (fx= e 47) (fx= e 98) (fx= e 102) (fx= e 110) (fx= e 114) (fx= e 116))
+                  (let ((ch (cond ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) ((fx= e 98) 8) ((fx= e 102) 12) (t e))))
+                    (if (and (not (fx= dst 0)) (fx>= out-i max-len)) -1
+                      (progn
+                        (if (not (fx= dst 0)) (drv/mem-w8 dst out-i ch) 0)
+                        (parse-jstr-go buf (fx+ pos 2) end dst (fx+ out-i 1) max-len out-len-ptr)))))
+                 ((fx= e 117) ;; \uXXXX -- decode to strict UTF-8, handling surrogate pairs
+                  (if (fx> (fx+ pos 6) end) -1
+                    (let ((u1 (parse-hex4 buf (fx+ pos 2))))
+                      (cond
+                        ((fx< u1 0) -1)
+                        ;; High surrogate 0xD800..0xDBFF: MUST be followed by \uDC00..0xDFFF
+                        ((and (fx>= u1 55296) (fx<= u1 56319))
+                         (if (or (fx> (fx+ pos 12) end)
+                                 (not (fx= (drv/mem-u8 buf (fx+ pos 6)) 92))
+                                 (not (fx= (drv/mem-u8 buf (fx+ pos 7)) 117)))
+                           -1
+                           (let ((u2 (parse-hex4 buf (fx+ pos 8))))
+                             (if (or (fx< u2 56320) (fx> u2 57343))
+                               -1
+                               (let* ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))))
+                                      (ni (push-utf8-cp! dst out-i max-len cp)))
+                                 (if (fx< ni 0) -1
+                                   (parse-jstr-go buf (fx+ pos 12) end dst ni max-len out-len-ptr)))))))
+                        ;; Lone low surrogate 0xDC00..0xDFFF: invalid
+                        ((and (fx>= u1 56320) (fx<= u1 57343)) -1)
+                        (t
+                         (let ((ni (push-utf8-cp! dst out-i max-len u1)))
+                           (if (fx< ni 0) -1
+                             (parse-jstr-go buf (fx+ pos 6) end dst ni max-len out-len-ptr))))))))
+                 (t -1)))))
+          ((fx< b 128)
+           (if (and (not (fx= dst 0)) (fx>= out-i max-len)) -1
+             (progn
+               (if (not (fx= dst 0)) (drv/mem-w8 dst out-i b) 0)
+               (parse-jstr-go buf (fx+ pos 1) end dst (fx+ out-i 1) max-len out-len-ptr))))
+          ;; Strict RFC-3629 multi-byte UTF-8 validation
+          ((and (fx>= b 194) (fx<= b 223)) ;; 2-byte UTF-8
+           (cond
+             ((or (fx> (fx+ pos 2) end) (not (utf8-cont-p (drv/mem-u8 buf (fx+ pos 1)))))
+              -1)
+             ((and (not (fx= dst 0)) (fx> (fx+ out-i 2) max-len)) -1)
+             (t
+              (progn
+                (if (not (fx= dst 0))
+                  (progn (drv/mem-w8 dst out-i b)
+                         (drv/mem-w8 dst (fx+ out-i 1) (drv/mem-u8 buf (fx+ pos 1))))
+                  0)
+                (parse-jstr-go buf (fx+ pos 2) end dst (fx+ out-i 2) max-len out-len-ptr)))))
+          ((and (fx>= b 224) (fx<= b 239)) ;; 3-byte UTF-8
+           (if (fx> (fx+ pos 3) end) -1
+             (let ((b1 (drv/mem-u8 buf (fx+ pos 1)))
+                   (b2 (drv/mem-u8 buf (fx+ pos 2))))
+               (cond
+                 ((not (utf8-cont-p b2)) -1)
+                 ((and (fx= b 224) (or (fx< b1 160) (fx> b1 191))) -1) ;; overlong
+                 ((and (fx= b 237) (or (fx< b1 128) (fx> b1 159))) -1) ;; UTF-16 surrogates
+                 ((not (utf8-cont-p b1)) -1)
+                 ((and (not (fx= dst 0)) (fx> (fx+ out-i 3) max-len)) -1)
+                 (t
+                  (progn
+                    (if (not (fx= dst 0))
+                      (progn (drv/mem-w8 dst out-i b) (drv/mem-w8 dst (fx+ out-i 1) b1) (drv/mem-w8 dst (fx+ out-i 2) b2))
+                      0)
+                    (parse-jstr-go buf (fx+ pos 3) end dst (fx+ out-i 3) max-len out-len-ptr)))))))
+          ((and (fx>= b 240) (fx<= b 244)) ;; 4-byte UTF-8
+           (if (fx> (fx+ pos 4) end) -1
+             (let ((b1 (drv/mem-u8 buf (fx+ pos 1)))
+                   (b2 (drv/mem-u8 buf (fx+ pos 2)))
+                   (b3 (drv/mem-u8 buf (fx+ pos 3))))
+               (cond
+                 ((or (not (utf8-cont-p b2)) (not (utf8-cont-p b3))) -1)
+                 ((and (fx= b 240) (or (fx< b1 144) (fx> b1 191))) -1) ;; overlong
+                 ((and (fx= b 244) (or (fx< b1 128) (fx> b1 143))) -1) ;; > U+10FFFF
+                 ((not (utf8-cont-p b1)) -1)
+                 ((and (not (fx= dst 0)) (fx> (fx+ out-i 4) max-len)) -1)
+                 (t
+                  (progn
+                    (if (not (fx= dst 0))
+                      (progn (drv/mem-w8 dst out-i b) (drv/mem-w8 dst (fx+ out-i 1) b1)
+                             (drv/mem-w8 dst (fx+ out-i 2) b2) (drv/mem-w8 dst (fx+ out-i 3) b3))
+                      0)
+                    (parse-jstr-go buf (fx+ pos 4) end dst (fx+ out-i 4) max-len out-len-ptr)))))))
+          (t -1)))))
+
+  (def- parse-jstr ((buf i64) (pos i64) (end i64) (dst i64) (max-len i64) (out-len-ptr i64)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (if (or (fx>= p end) (not (fx= (drv/mem-u8 buf p) 34))) -1
+        (parse-jstr-go buf (fx+ p 1) end dst 0 max-len out-len-ptr))))
+
+  ;; Parse RFC-8259 unsigned decimal integer (rejects leading zeros and values >= 2^60).
+  (def- parse-ju64-go ((buf i64) (pos i64) (end i64) (acc i64) (nd i64) (out-val-ptr i64)) -> i64 (!ffi)
+    (if (fx>= pos end)
+      (if (fx= nd 0) -1 (progn (drv/mem-w64 out-val-ptr 0 acc) pos))
+      (let ((b (drv/mem-u8 buf pos)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (fx- b 48)))
+             (if (or (fx> acc 115292150460684697)
+                     (and (fx= acc 115292150460684697) (fx> d 5)))
+               -1
+               (parse-ju64-go buf (fx+ pos 1) end (fx+ (fx* acc 10) d) (fx+ nd 1) out-val-ptr))))
+          ((fx= nd 0) -1)
+          (t (progn (drv/mem-w64 out-val-ptr 0 acc) pos))))))
+
+  (def- parse-ju64 ((buf i64) (pos i64) (end i64) (out-val-ptr i64)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (if (fx>= p end) -1
+        (let ((b0 (drv/mem-u8 buf p)))
+          (cond
+            ((fx= b0 48) ;; '0': must NOT be followed by another digit
+             (if (and (fx< (fx+ p 1) end)
+                      (let ((b1 (drv/mem-u8 buf (fx+ p 1)))) (and (fx>= b1 48) (fx<= b1 57))))
+               -1
+               (progn (drv/mem-w64 out-val-ptr 0 0) (fx+ p 1))))
+            ((and (fx>= b0 49) (fx<= b0 57))
+             (parse-ju64-go buf p end 0 0 out-val-ptr))
+            (t -1))))))
+
+  ;; Zero-alloc worst-case O(N log N) duplicate-key detection for __metadata__ at idx + 393216:
+  ;;   mtab + 0..65535:     256 key slots (each 8B len + 248B decoded key)
+  ;;   mtab + 65536..66559: 256 u32 sort indices (heapsorted lexicographically after '}', zero hash DoS!)
+  (def- key-cmp-bytes ((a i64) (la i64) (b i64) (lb i64)) -> i64 (!ffi)
+    (let* ((m (if (fx< la lb) la lb))
+           (c (if (fx> m 0) (drv/mem-cmp a b m) 0)))
+      (if (not (fx= c 0)) c (fx- la lb))))
+
+  (def- mord-get ((mtab i64) (i i64)) -> i64 (!ffi)
+    (drv/mem-i32 mtab (fx+ 65536 (fx* i 4))))
+
+  (def- mord-set! ((mtab i64) (i i64) (v i64)) -> i64 (!ffi)
+    (drv/mem-w32 mtab (fx+ 65536 (fx* i 4)) v))
+
+  (def- mkey-cmp ((mtab i64) (i i64) (j i64)) -> i64 (!ffi)
+    (let* ((sa (fx+ mtab (fx* (mord-get mtab i) 256)))
+           (sb (fx+ mtab (fx* (mord-get mtab j) 256))))
+      (key-cmp-bytes (fx+ sa 8) (drv/mem-u64 sa 0) (fx+ sb 8) (drv/mem-u64 sb 0))))
+
+  (def- mkey-sift! ((mtab i64) (root i64) (end i64)) -> i64 (!ffi)
+    (let ((left (fx+ (fx* root 2) 1)))
+      (if (fx>= left end) 0
+        (let* ((right (fx+ left 1))
+               (sw0 (if (fx> (mkey-cmp mtab left root) 0) left root))
+               (sw (if (and (fx< right end) (fx> (mkey-cmp mtab right sw0) 0)) right sw0)))
+          (if (fx= sw root) 0
+            (let ((vr (mord-get mtab root)) (vs (mord-get mtab sw)))
+              (mord-set! mtab root vs)
+              (mord-set! mtab sw vr)
+              (mkey-sift! mtab sw end)))))))
+
+  (def- mkey-heapify! ((mtab i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx< i 0) 0 (progn (mkey-sift! mtab i n) (mkey-heapify! mtab (fx- i 1) n))))
+
+  (def- mkey-drain! ((mtab i64) (end i64)) -> i64 (!ffi)
+    (if (fx<= end 1) 0
+      (let* ((last (fx- end 1))
+             (v0 (mord-get mtab 0))
+             (vl (mord-get mtab last)))
+        (mord-set! mtab 0 vl)
+        (mord-set! mtab last v0)
+        (mkey-sift! mtab 0 last)
+        (mkey-drain! mtab last))))
+
+  (def- mkey-no-dups-go ((mtab i64) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= (fx+ i 1) n) t)
+      ((fx= (mkey-cmp mtab i (fx+ i 1)) 0) nil)
+      (t (mkey-no-dups-go mtab (fx+ i 1) n))))
+
+  (def- mkey-check-unique! ((mtab i64) (n i64)) -> bool (!ffi)
+    (if (fx<= n 1) t
+      (progn
+        (mkey-heapify! mtab (fxshr (fx- n 2) 1) n)
+        (mkey-drain! mtab n)
+        (mkey-no-dups-go mtab 0 n))))
+
+  ;; Parse flat string-only __metadata__ object (rejects nested types, trailing commas, and duplicate keys in worst-case O(N log N)).
+  (def- skip-meta-pairs ((buf i64) (pos i64) (end i64) (mtab i64) (mcnt i64) (sc i64) (after-comma bool)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (cond
+        ((fx>= p end) -1)
+        ((fx= (drv/mem-u8 buf p) 125)
+         (cond
+           (after-comma -1)
+           ((mkey-check-unique! mtab mcnt) (fx+ p 1))
+           (t -1)))
+        ((fx>= mcnt 256) -1)
+        (t
+         (let* ((slot (fx+ mtab (fx* mcnt 256)))
+                (kdst (fx+ slot 8))
+                (p1 (parse-jstr buf p end kdst 247 sc)))
+           (if (fx< p1 0) -1
+             (progn
+               (drv/mem-w64 slot 0 (drv/mem-u64 sc 0))
+               (mord-set! mtab mcnt mcnt)
+               (let ((p2 (skip-ws buf p1 end)))
+                 (if (or (fx>= p2 end) (not (fx= (drv/mem-u8 buf p2) 58))) -1
+                   (let ((p3 (parse-jstr buf (fx+ p2 1) end 0 0 0)))
+                     (if (fx< p3 0) -1
+                       (let ((p4 (skip-ws buf p3 end)))
+                         (if (fx>= p4 end) -1
+                           (let ((c (drv/mem-u8 buf p4)))
+                             (cond
+                               ((fx= c 44) (skip-meta-pairs buf (fx+ p4 1) end mtab (fx+ mcnt 1) sc t))
+                               ((fx= c 125) (if (mkey-check-unique! mtab (fx+ mcnt 1)) (fx+ p4 1) -1))
+                               (t -1))))))))))))))))
+
+  (def- skip-meta-obj ((buf i64) (pos i64) (end i64) (idx i64) (sc i64)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (if (or (fx>= p end) (not (fx= (drv/mem-u8 buf p) 123))) -1
+        (skip-meta-pairs buf (fx+ p 1) end (fx+ idx 393216) 0 sc nil))))
+
+  ;; Parse [d0, d1, d2] shape array into entry e (+96 ndim, +104..+120 shape[0..2]), rejecting trailing commas.
+  (def- parse-shape-elems ((buf i64) (pos i64) (end i64) (e i64) (nd i64) (sc i64) (after-comma bool)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (cond
+        ((fx>= p end) -1)
+        ((fx= (drv/mem-u8 buf p) 93) ;; ']'
+         (if after-comma -1 (progn (drv/mem-w32 e 96 nd) (fx+ p 1))))
+        ((fx>= nd 3) -1)
+        (t
+         (let ((p1 (parse-ju64 buf p end sc)))
+           (if (fx< p1 0) -1
+             (progn
+               (drv/mem-w64 e (fx+ 104 (fx* nd 8)) (drv/mem-u64 sc 0))
+               (let ((p2 (skip-ws buf p1 end)))
+                 (if (fx>= p2 end) -1
+                   (let ((c (drv/mem-u8 buf p2)))
+                     (cond
+                       ((fx= c 44) (parse-shape-elems buf (fx+ p2 1) end e (fx+ nd 1) sc t))
+                       ((fx= c 93) (progn (drv/mem-w32 e 96 (fx+ nd 1)) (fx+ p2 1)))
+                       (t -1))))))))))))
+
+  ;; Parse [off0, off1] array into entry e (+128 off0, +136 off1).
+  (def- parse-offsets ((buf i64) (pos i64) (end i64) (e i64) (sc i64)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (if (or (fx>= p end) (not (fx= (drv/mem-u8 buf p) 91))) -1
+        (let ((p1 (parse-ju64 buf (fx+ p 1) end sc)))
+          (if (fx< p1 0) -1
+            (progn
+              (drv/mem-w64 e 128 (drv/mem-u64 sc 0))
+              (let ((p2 (skip-ws buf p1 end)))
+                (if (or (fx>= p2 end) (not (fx= (drv/mem-u8 buf p2) 44))) -1
+                  (let ((p3 (parse-ju64 buf (fx+ p2 1) end sc)))
+                    (if (fx< p3 0) -1
+                      (progn
+                        (drv/mem-w64 e 136 (drv/mem-u64 sc 0))
+                        (let ((p4 (skip-ws buf p3 end)))
+                          (if (or (fx>= p4 end) (not (fx= (drv/mem-u8 buf p4) 93))) -1
+                            (fx+ p4 1))))))))))))))
+
+  ;; Parse one tensor value object {"dtype":"F16","shape":[...],"data_offsets":[o0,o1]}.
+  ;; Exact key matching, rejects duplicate fields and trailing commas.
+  ;; Note: Alien `fxor` is bitwise OR (|), NOT XOR (`fxxor`).
+  (def- parse-tensor-fields ((buf i64) (pos i64) (end i64) (e i64) (seen i64) (sc i64) (after-comma bool)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (cond
+        ((fx>= p end) -1)
+        ((fx= (drv/mem-u8 buf p) 125) ;; '}'
+         (if (or after-comma (not (fx= seen 7))) -1 (fx+ p 1)))
+        (t
+         (let* ((kbuf (fx+ sc 32))
+                (klptr (fx+ sc 16))
+                (p1 (parse-jstr buf p end kbuf 31 klptr)))
+           (if (fx< p1 0)
+             -1
+             (let ((p2 (skip-ws buf p1 end)))
+               (if (or (fx>= p2 end) (not (fx= (drv/mem-u8 buf p2) 58)))
+                 -1
+                 (let* ((klen (drv/mem-u64 klptr 0))
+                        (pv (fx+ p2 1))
+                        (res
+                          (cond
+                            ((mem-eq-str kbuf klen "dtype")
+                             (if (not (fx= (fxand seen 1) 0))
+                               (vec -1 0) ;; duplicate "dtype"
+                               (let* ((vbuf (fx+ sc 80))
+                                      (vlp (fx+ sc 24))
+                                      (pn (parse-jstr buf pv end vbuf 15 vlp)))
+                                 (if (and (fx>= pn 0) (mem-eq-str vbuf (drv/mem-u64 vlp 0) "F16"))
+                                   (vec pn (fxor seen 1)) ;; bitwise OR
+                                   (vec -1 0)))))
+                            ((mem-eq-str kbuf klen "shape")
+                             (if (not (fx= (fxand seen 2) 0))
+                               (vec -1 0) ;; duplicate "shape"
+                               (let ((ps (skip-ws buf pv end)))
+                                 (if (or (fx>= ps end) (not (fx= (drv/mem-u8 buf ps) 91)))
+                                   (vec -1 0)
+                                   (vec (parse-shape-elems buf (fx+ ps 1) end e 0 sc nil) (fxor seen 2))))))
+                            ((mem-eq-str kbuf klen "data_offsets")
+                             (if (not (fx= (fxand seen 4) 0))
+                               (vec -1 0) ;; duplicate "data_offsets"
+                               (vec (parse-offsets buf pv end e sc) (fxor seen 4))))
+                            (t (vec -1 0))))
+                        (pn (at res 0))
+                        (nseen (at res 1)))
+                   (if (fx< pn 0) -1
+                     (let ((p3 (skip-ws buf pn end)))
+                       (if (fx>= p3 end) -1
+                         (let ((c (drv/mem-u8 buf p3)))
+                           (cond
+                             ((fx= c 44) (parse-tensor-fields buf (fx+ p3 1) end e nseen sc t))
+                             ((fx= c 125) (if (fx= nseen 7) (fx+ p3 1) -1))
+                             (t -1)))))))))))))))
+
+  ;; Worst-case O(N log N) lexicographic key index (heapsort + adjacent duplicate scan + O(log N) binary search).
+  ;; Stored in IDX-HTAB-OFF (u32[0..cnt)): zero hash function, zero collision clusters, zero quadratic DoS!
+  (def- st-ent ((idx i64) (i i64)) -> i64
+    (fx+ (fx+ idx (IDX-ENT-OFF)) (fx* i (IDX-ENT-SZ))))
+
+  (def- kord-get ((idx i64) (i i64)) -> i64 (!ffi)
+    (drv/mem-i32 idx (fx+ (IDX-HTAB-OFF) (fx* i 4))))
+
+  (def- kord-set! ((idx i64) (i i64) (v i64)) -> i64 (!ffi)
+    (drv/mem-w32 idx (fx+ (IDX-HTAB-OFF) (fx* i 4)) v))
+
+  (def- tkey-cmp ((idx i64) (i i64) (j i64)) -> i64 (!ffi)
+    (let* ((ea (st-ent idx (kord-get idx i)))
+           (eb (st-ent idx (kord-get idx j))))
+      (key-cmp-bytes ea (drv/mem-u64 ea 152) eb (drv/mem-u64 eb 152))))
+
+  (def- tkey-sift! ((idx i64) (root i64) (end i64)) -> i64 (!ffi)
+    (let ((left (fx+ (fx* root 2) 1)))
+      (if (fx>= left end) 0
+        (let* ((right (fx+ left 1))
+               (sw0 (if (fx> (tkey-cmp idx left root) 0) left root))
+               (sw (if (and (fx< right end) (fx> (tkey-cmp idx right sw0) 0)) right sw0)))
+          (if (fx= sw root) 0
+            (let ((vr (kord-get idx root)) (vs (kord-get idx sw)))
+              (kord-set! idx root vs)
+              (kord-set! idx sw vr)
+              (tkey-sift! idx sw end)))))))
+
+  (def- tkey-heapify! ((idx i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx< i 0) 0 (progn (tkey-sift! idx i n) (tkey-heapify! idx (fx- i 1) n))))
+
+  (def- tkey-drain! ((idx i64) (end i64)) -> i64 (!ffi)
+    (if (fx<= end 1) 0
+      (let* ((last (fx- end 1))
+             (v0 (kord-get idx 0))
+             (vl (kord-get idx last)))
+        (kord-set! idx 0 vl)
+        (kord-set! idx last v0)
+        (tkey-sift! idx 0 last)
+        (tkey-drain! idx last))))
+
+  (def- tkey-no-dups-go ((idx i64) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= (fx+ i 1) n) t)
+      ((fx= (tkey-cmp idx i (fx+ i 1)) 0) nil)
+      (t (tkey-no-dups-go idx (fx+ i 1) n))))
+
+  (def- sort-keys-and-check-unique! ((idx i64) (n i64)) -> bool (!ffi)
+    (if (fx<= n 1) t
+      (progn
+        (tkey-heapify! idx (fxshr (fx- n 2) 1) n)
+        (tkey-drain! idx n)
+        (tkey-no-dups-go idx 0 n))))
+
+  (def- st-bsearch-buf ((idx i64) (nbuf i64) (nlen i64) (lo i64) (hi i64)) -> i64 (!ffi)
+    (if (fx>= lo hi) -1
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (ei (kord-get idx mid))
+             (e (st-ent idx ei))
+             (c (key-cmp-bytes e (drv/mem-u64 e 152) nbuf nlen)))
+        (cond
+          ((fx= c 0) ei)
+          ((fx< c 0) (st-bsearch-buf idx nbuf nlen (fx+ mid 1) hi))
+          (t (st-bsearch-buf idx nbuf nlen lo mid))))))
+
+  ;; Parse top-level JSON object { ... } into idx table, rejecting duplicate __metadata__, duplicate tensor keys (O(N log N) worst case), & trailing commas.
+  (def- parse-top-entries ((buf i64) (pos i64) (end i64) (data-bytes i64) (idx i64) (sc i64) (after-comma bool)) -> i64 (!ffi)
+    (let ((p (skip-ws buf pos end)))
+      (cond
+        ((fx>= p end) -1)
+        ((fx= (drv/mem-u8 buf p) 125)
+         (cond
+           (after-comma -1)
+           ((sort-keys-and-check-unique! idx (drv/mem-u64 idx 0)) (fx+ p 1))
+           (t -1)))
+        (t
+         (let ((cnt (drv/mem-u64 idx 0)))
+           (if (fx>= cnt 2048) -1
+             (let* ((e (st-ent idx cnt))
+                    (_ (drv/mem-zero e (IDX-ENT-SZ)))
+                    (p1 (parse-jstr buf p end e 95 (fx+ e 152))))
+               (if (fx< p1 0) -1
+                 (let ((p2 (skip-ws buf p1 end)))
+                   (if (or (fx>= p2 end) (not (fx= (drv/mem-u8 buf p2) 58))) -1
+                     (let* ((nlen (drv/mem-u64 e 152))
+                            (is-meta (mem-eq-str e nlen "__metadata__"))
+                            (pv (fx+ p2 1))
+                            (p3
+                              (if is-meta
+                                (if (not (fx= (drv/mem-u64 idx 8) 0))
+                                  -1 ;; duplicate __metadata__ key!
+                                  (progn (drv/mem-w64 idx 8 1) (skip-meta-obj buf pv end idx sc)))
+                                (let ((ps (skip-ws buf pv end)))
+                                  (if (or (fx>= ps end) (not (fx= (drv/mem-u8 buf ps) 123))) -1
+                                    (let ((pn (parse-tensor-fields buf (fx+ ps 1) end e 0 sc nil)))
+                                      (if (fx< pn 0) -1
+                                        (let ((o0 (drv/mem-u64 e 128))
+                                              (o1 (drv/mem-u64 e 136)))
+                                          (if (or (fx> o0 o1) (fx> o1 data-bytes)) -1
+                                            (progn
+                                              (kord-set! idx cnt cnt)
+                                              (drv/mem-w64 idx 0 (fx+ cnt 1))
+                                              pn))))))))))
+                       (if (fx< p3 0) -1
+                         (let ((p4 (skip-ws buf p3 end)))
+                           (if (fx>= p4 end) -1
+                             (let ((c (drv/mem-u8 buf p4)))
+                               (cond
+                                 ((fx= c 44) (parse-top-entries buf (fx+ p4 1) end data-bytes idx sc t))
+                                 ((fx= c 125)
+                                  (if (sort-keys-and-check-unique! idx (drv/mem-u64 idx 0)) (fx+ p4 1) -1))
+                                 (t -1)))))))))))))))))
+
+  ;; ---- In-Place O(N log N) Zero-Alloc Heapsort & Contiguous Gapless Partition Proof ----
+  (def- ord-get ((idx i64) (i i64)) -> i64 (!ffi)
+    (drv/mem-i32 idx (fx+ (IDX-ORD-OFF) (fx* i 4))))
+
+  (def- ord-set! ((idx i64) (i i64) (v i64)) -> i64 (!ffi)
+    (drv/mem-w32 idx (fx+ (IDX-ORD-OFF) (fx* i 4)) v))
+
+  (def- ord-o0 ((idx i64) (i i64)) -> i64 (!ffi)
+    (drv/mem-u64 (st-ent idx (ord-get idx i)) 128))
+
+  (def- ord-init! ((idx i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= i n) 0
+      (progn (ord-set! idx i i) (ord-init! idx (fx+ i 1) n))))
+
+  (def- sift-down! ((idx i64) (root i64) (end i64)) -> i64 (!ffi)
+    (let ((left (fx+ (fx* root 2) 1)))
+      (if (fx>= left end) 0
+        (let* ((right (fx+ left 1))
+               (sw0 (if (fx> (ord-o0 idx left) (ord-o0 idx root)) left root))
+               (sw (if (and (fx< right end) (fx> (ord-o0 idx right) (ord-o0 idx sw0))) right sw0)))
+          (if (fx= sw root) 0
+            (let ((vr (ord-get idx root)) (vs (ord-get idx sw)))
+              (ord-set! idx root vs)
+              (ord-set! idx sw vr)
+              (sift-down! idx sw end)))))))
+
+  (def- heapify! ((idx i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx< i 0) 0
+      (progn (sift-down! idx i n) (heapify! idx (fx- i 1) n))))
+
+  (def- heapsort-drain! ((idx i64) (end i64)) -> i64 (!ffi)
+    (if (fx<= end 1) 0
+      (let* ((last (fx- end 1))
+             (v0 (ord-get idx 0))
+             (vl (ord-get idx last)))
+        (ord-set! idx 0 vl)
+        (ord-set! idx last v0)
+        (sift-down! idx 0 last)
+        (heapsort-drain! idx last))))
+
+  (def- check-gapless-go ((idx i64) (i i64) (n i64) (expect-off i64) (data-bytes i64)) -> bool (!ffi)
+    (if (fx>= i n)
+      (fx= expect-off data-bytes)
+      (let* ((e (st-ent idx (ord-get idx i)))
+             (o0 (drv/mem-u64 e 128))
+             (o1 (drv/mem-u64 e 136)))
+        (if (or (not (fx= o0 expect-off)) (fx<= o1 o0))
+          nil
+          (check-gapless-go idx (fx+ i 1) n o1 data-bytes)))))
+
+  (def- sort-and-verify-gapless! ((idx i64) (n i64) (data-bytes i64)) -> bool (!ffi)
+    (if (fx<= n 0) nil
+      (progn
+        (ord-init! idx 0 n)
+        (heapify! idx (fxshr (fx- n 2) 1) n)
+        (heapsort-drain! idx n)
+        (check-gapless-go idx 0 n 0 data-bytes))))
+
+  ;; Bind one tensor name -> dst_dev verifying exact (ndim, d0, d1, d2) and byte size.
+  (def- bind-tensor! ((idx i64) (nm str) (dst-dev i64) (ndim i64) (d0 i64) (d1 i64) (d2 i64)
+                      (sc i64) (bound-ptr i64)) -> bool (!ffi)
+    (let ((nlen (len nm))
+          (nbuf (fx+ sc 128)))
+      (drv/mem-write-cstr nbuf 0 nm)
+      (let ((ei (st-bsearch-buf idx nbuf nlen 0 (drv/mem-u64 idx 0))))
+        (if (fx< ei 0) nil
+          (let* ((e (st-ent idx ei))
+                 (elems (fx* (if (fx>= ndim 1) d0 1) (fx* (if (fx>= ndim 2) d1 1) (if (fx>= ndim 3) d2 1)))))
+            (if (or (not (fx= (drv/mem-u64 e 144) 0))
+                    (not (fx= (drv/mem-u32 e 96) ndim))
+                    (and (fx>= ndim 1) (not (fx= (drv/mem-u64 e 104) d0)))
+                    (and (fx>= ndim 2) (not (fx= (drv/mem-u64 e 112) d1)))
+                    (and (fx>= ndim 3) (not (fx= (drv/mem-u64 e 120) d2)))
+                    (not (fx= (fx- (drv/mem-u64 e 136) (drv/mem-u64 e 128)) (fx* elems 2))))
+              nil
+              (progn
+                (drv/mem-w64 e 144 dst-dev)
+                (drv/mem-w64 bound-ptr 0 (fx+ (drv/mem-u64 bound-ptr 0) 1))
+                t)))))))
+
+  (def- bind-enc-all! ((eng i64) (idx i64) (l i64) (sc i64) (bp i64)) -> bool (!ffi)
+    (if (fx>= l 32) t
+      (let ((pfx (cat "model.encoder.layers." (str l) ".")))
+        (if (and
+              (bind-tensor! idx (cat pfx "self_attn_layer_norm.weight") (lay/w-enc-ptr eng l 0) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn_layer_norm.bias") (lay/w-enc-ptr eng l 1) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.q_proj.weight") (lay/w-enc-ptr eng l 2) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.k_proj.weight") (fx+ (lay/w-enc-ptr eng l 2) (fx* (fx* 1280 1280) 2)) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.v_proj.weight") (fx+ (lay/w-enc-ptr eng l 2) (fx* (fx* 2560 1280) 2)) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.q_proj.bias") (lay/w-enc-ptr eng l 3) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.v_proj.bias") (fx+ (lay/w-enc-ptr eng l 3) (fx* 2560 2)) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.out_proj.weight") (lay/w-enc-ptr eng l 4) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.out_proj.bias") (lay/w-enc-ptr eng l 5) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "final_layer_norm.weight") (lay/w-enc-ptr eng l 6) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "final_layer_norm.bias") (lay/w-enc-ptr eng l 7) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc1.weight") (lay/w-enc-ptr eng l 8) 2 5120 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc1.bias") (lay/w-enc-ptr eng l 9) 1 5120 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc2.weight") (lay/w-enc-ptr eng l 10) 2 1280 5120 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc2.bias") (lay/w-enc-ptr eng l 11) 1 1280 0 0 sc bp))
+          (bind-enc-all! eng idx (fx+ l 1) sc bp)
+          nil))))
+
+  (def- bind-dec-all! ((eng i64) (idx i64) (l i64) (sc i64) (bp i64)) -> bool (!ffi)
+    (if (fx>= l 32) t
+      (let ((pfx (cat "model.decoder.layers." (str l) ".")))
+        (if (and
+              (bind-tensor! idx (cat pfx "self_attn_layer_norm.weight") (lay/w-dec-ptr eng l 0) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn_layer_norm.bias") (lay/w-dec-ptr eng l 1) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.q_proj.weight") (lay/w-dec-ptr eng l 2) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.k_proj.weight") (fx+ (lay/w-dec-ptr eng l 2) (fx* (fx* 1280 1280) 2)) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.v_proj.weight") (fx+ (lay/w-dec-ptr eng l 2) (fx* (fx* 2560 1280) 2)) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.q_proj.bias") (lay/w-dec-ptr eng l 3) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.v_proj.bias") (fx+ (lay/w-dec-ptr eng l 3) (fx* 2560 2)) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.out_proj.weight") (lay/w-dec-ptr eng l 4) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "self_attn.out_proj.bias") (lay/w-dec-ptr eng l 5) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn_layer_norm.weight") (lay/w-dec-ptr eng l 6) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn_layer_norm.bias") (lay/w-dec-ptr eng l 7) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.q_proj.weight") (lay/w-dec-ptr eng l 8) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.q_proj.bias") (lay/w-dec-ptr eng l 9) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.k_proj.weight") (lay/w-dec-ptr eng l 10) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.v_proj.weight") (fx+ (lay/w-dec-ptr eng l 10) (fx* (fx* 1280 1280) 2)) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.v_proj.bias") (fx+ (lay/w-dec-ptr eng l 11) (fx* 1280 2)) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.out_proj.weight") (lay/w-dec-ptr eng l 12) 2 1280 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "encoder_attn.out_proj.bias") (lay/w-dec-ptr eng l 13) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "final_layer_norm.weight") (lay/w-dec-ptr eng l 14) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "final_layer_norm.bias") (lay/w-dec-ptr eng l 15) 1 1280 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc1.weight") (lay/w-dec-ptr eng l 16) 2 5120 1280 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc1.bias") (lay/w-dec-ptr eng l 17) 1 5120 0 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc2.weight") (lay/w-dec-ptr eng l 18) 2 1280 5120 0 sc bp)
+              (bind-tensor! idx (cat pfx "fc2.bias") (lay/w-dec-ptr eng l 19) 1 1280 0 0 sc bp))
+          (bind-dec-all! eng idx (fx+ l 1) sc bp)
+          nil))))
+
+  ;; Zero k_proj biases (not present in Whisper-large-v3) & dec_tok_emb vocab padding [51866..51968).
+  (def- zero-kbias-enc! ((eng i64) (l i64) (st i64)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let ((rc (drv/cu-memset-d8-async (fx+ (lay/w-enc-ptr eng l 3) (fx* 1280 2)) 0 (fx* 1280 2) st)))
+        (if (not (fx= rc 0)) rc (zero-kbias-enc! eng (fx+ l 1) st)))))
+
+  (def- zero-kbias-dec! ((eng i64) (l i64) (st i64)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let ((r1 (drv/cu-memset-d8-async (fx+ (lay/w-dec-ptr eng l 3) (fx* 1280 2)) 0 (fx* 1280 2) st)))
+        (if (not (fx= r1 0)) r1
+          (let ((r2 (drv/cu-memset-d8-async (lay/w-dec-ptr eng l 11) 0 (fx* 1280 2) st)))
+            (if (not (fx= r2 0)) r2 (zero-kbias-dec! eng (fx+ l 1) st)))))))
+
+  ;; ---- Single-Pass Streaming Hardware SHA-NI SHA-256 Helper ----
+  (def- sha-feed-buf! ((sha cs/Sha256Stream) (buf i64) (off i64) (rem i64)) -> (res/Result cs/Sha256Stream str) (!ffi)
+    (if (fx<= rem 0)
+      (res/Ok sha)
+      (let* ((take (if (fx> rem 262144) 262144 rem))
+             (nxt (with-arena (cs/sha256-stream-update sha (ffi-read-str (fx+ buf off) take)))))
+        (match nxt
+          ((res/Err e) (res/Err e))
+          ((res/Ok s1) (sha-feed-buf! s1 buf (fx+ off take) (fx- rem take)))))))
+
+  (def- any-nonzero-32p ((p i64) (i i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i 32) nil)
+      ((not (fx= (drv/mem-u8 p i) 0)) t)
+      (t (any-nonzero-32p p (fx+ i 1)))))
+
+  (def- hex-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+      (t 0)))
+
+  (def- digest-eq-c32-go ((d str) (cptr i64) (i i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i 32) t)
+      ((not (fx= (byte d i) (drv/mem-u8 cptr i))) nil)
+      (t (digest-eq-c32-go d cptr (fx+ i 1)))))
+
+  (def- digest-eq-hex-go ((d str) (hx str) (i i64)) -> bool
+    (cond
+      ((fx>= i 32) t)
+      (t
+       (let ((eb (fxor (fxshl (hex-nibble (byte hx (fx* i 2))) 4)
+                       (hex-nibble (byte hx (fx+ (fx* i 2) 1))))))
+         (if (not (fx= (byte d i) eb)) nil
+           (digest-eq-hex-go d hx (fx+ i 1)))))))
+
+  ;; Stream one tensor [o0..o1) in <= 32 MiB pinned chunks via pread -> optional SHA-NI -> cuMemcpyHtoDAsync_v2.
+  ;; Invalidates ENG-LOADED / ENG-C-VERIFIED and sets sc[232]=1 ONLY immediately before the very first GPU H2D write!
+  ;; Returns (pair rc sha-stream).
+  (def- stream-one-tensor! ((eng i64) (sc i64) (fd i64) (io-buf i64) (st i64)
+                            (file-off i64) (dst-dev i64) (rem i64)
+                            (do-sha bool) (sha cs/Sha256Stream)) -> (pair i64 cs/Sha256Stream) (!ffi)
+    (if (fx<= rem 0)
+      (cons 0 sha)
+      (let ((chunk (if (fx> rem (ST-IO-CHUNK)) (ST-IO-CHUNK) rem)))
+        (if (not (pread-exact! fd io-buf chunk file-off 0))
+          (cons (drv/AG-ERR-IO) sha)
+          (let ((sha-res (if do-sha (sha-feed-buf! sha io-buf 0 chunk) (res/Ok sha))))
+            (match sha-res
+              ((res/Err _e) (cons (drv/AG-ERR-IO) sha))
+              ((res/Ok sha1)
+               (progn
+                 (if (fx= (drv/mem-u64 sc 232) 0)
+                   (progn
+                     (drv/mem-w64 sc 232 1)
+                     (drv/mem-w64 eng (lay/ENG-LOADED) 0)
+                     (drv/mem-w64 eng (lay/ENG-C-VERIFIED) 0))
+                   0)
+                 (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+                 (let ((r1 (drv/cu-memcpy-h2d-async dst-dev io-buf chunk st)))
+                   (if (not (fx= r1 0)) (cons r1 sha1)
+                     (let ((r2 (drv/cu-stream-sync st)))
+                       (if (not (fx= r2 0)) (cons r2 sha1)
+                         (progn
+                           (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                           (stream-one-tensor! eng sc fd io-buf st
+                                               (fx+ file-off chunk) (fx+ dst-dev chunk) (fx- rem chunk)
+                                               do-sha sha1))))))))))))))
+
+  ;; Stream all 1,259 tensors in exact ascending file-offset order (ord[0..n)) so one pass covers [0, data_bytes).
+  (def- stream-all-sorted! ((eng i64) (sc i64) (fd i64) (idx i64) (io-buf i64) (st i64)
+                             (data-base i64) (i i64) (n i64)
+                             (do-sha bool) (sha cs/Sha256Stream)) -> (pair i64 cs/Sha256Stream) (!ffi)
+    (if (fx>= i n)
+      (cons 0 sha)
+      (let* ((e (st-ent idx (ord-get idx i)))
+             (o0 (drv/mem-u64 e 128))
+             (o1 (drv/mem-u64 e 136))
+             (dst (drv/mem-u64 e 144))
+             (pr (stream-one-tensor! eng sc fd io-buf st (fx+ data-base o0) dst (fx- o1 o0) do-sha sha))
+             (rc (car pr))
+             (sha1 (cdr pr)))
+        (if (not (fx= rc 0)) pr
+          (stream-all-sorted! eng sc fd idx io-buf st data-base (fx+ i 1) n do-sha sha1)))))
+
+  ;; Build suppress_mask bitset [1624 x u32] in host_stage using Alien's bitwise OR `fxor` (`h.fx.or`, idempotent; NOT `fxxor`!).
+  (def- fill-sup-mask! ((sup-ptr i64) (n-sup i64) (i i64) (mask-buf i64)) -> i64 (!ffi)
+    (if (fx>= i n-sup) 0
+      (let ((tok (drv/mem-i32 sup-ptr (fx* i 4))))
+        (if (and (fx>= tok 0) (fx< tok 51866))
+          (let* ((wi (fxshr tok 5))
+                 (cur (drv/mem-u32 mask-buf (fx* wi 4))))
+            (drv/mem-w32 mask-buf (fx* wi 4) (fxor cur (fxshl 1 (fxand tok 31))))) ;; h.fx.or (bitwise OR)
+          0)
+        (fill-sup-mask! sup-ptr n-sup (fx+ i 1) mask-buf))))
+
+  (def- has-nul-p ((ptr i64) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (drv/mem-u8 ptr i) 0) t)
+      (t (has-nul-p ptr (fx+ i 1) n))))
+
+  ;; Zero-alloc exact verification of the 88 official HF openai/whisper-large-v3 suppress_tokens mask.
+  (def- mask-bit-p ((mb i64) (tok i64)) -> bool (!ffi)
+    (not (fx= (fxand (drv/mem-u32 mb (fx* (fxshr tok 5) 4)) (fxshl 1 (fxand tok 31))) 0)))
+
+  (def- popcnt-u32 ((v i64) (acc i64)) -> i64
+    (if (fx= v 0) acc (popcnt-u32 (fxand v (fx- v 1)) (fx+ acc 1))))
+
+  (def- mask-popcnt-go ((mb i64) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
+    (if (fx>= i n) acc
+      (mask-popcnt-go mb (fx+ i 1) n (fx+ acc (popcnt-u32 (drv/mem-u32 mb (fx* i 4)) 0)))))
+
+  (def- pinned-sup-mask-match-p ((mb i64)) -> bool (!ffi)
+    (and (fx= (mask-popcnt-go mb 0 1624 0) 88)
+         (mask-bit-p mb 1) (mask-bit-p mb 2) (mask-bit-p mb 7) (mask-bit-p mb 8)
+         (mask-bit-p mb 9) (mask-bit-p mb 10) (mask-bit-p mb 14) (mask-bit-p mb 25)
+         (mask-bit-p mb 26) (mask-bit-p mb 27) (mask-bit-p mb 28) (mask-bit-p mb 29)
+         (mask-bit-p mb 31) (mask-bit-p mb 58) (mask-bit-p mb 59) (mask-bit-p mb 60)
+         (mask-bit-p mb 61) (mask-bit-p mb 62) (mask-bit-p mb 63) (mask-bit-p mb 90)
+         (mask-bit-p mb 91) (mask-bit-p mb 92) (mask-bit-p mb 93) (mask-bit-p mb 359)
+         (mask-bit-p mb 503) (mask-bit-p mb 522) (mask-bit-p mb 542) (mask-bit-p mb 873)
+         (mask-bit-p mb 893) (mask-bit-p mb 902) (mask-bit-p mb 918) (mask-bit-p mb 922)
+         (mask-bit-p mb 931) (mask-bit-p mb 1350) (mask-bit-p mb 1853) (mask-bit-p mb 1982)
+         (mask-bit-p mb 2460) (mask-bit-p mb 2627) (mask-bit-p mb 3246) (mask-bit-p mb 3253)
+         (mask-bit-p mb 3268) (mask-bit-p mb 3536) (mask-bit-p mb 3846) (mask-bit-p mb 3961)
+         (mask-bit-p mb 4183) (mask-bit-p mb 4667) (mask-bit-p mb 6585) (mask-bit-p mb 6647)
+         (mask-bit-p mb 7273) (mask-bit-p mb 9061) (mask-bit-p mb 9383) (mask-bit-p mb 10428)
+         (mask-bit-p mb 10929) (mask-bit-p mb 11938) (mask-bit-p mb 12033) (mask-bit-p mb 12331)
+         (mask-bit-p mb 12562) (mask-bit-p mb 13793) (mask-bit-p mb 14157) (mask-bit-p mb 14635)
+         (mask-bit-p mb 15265) (mask-bit-p mb 15618) (mask-bit-p mb 16553) (mask-bit-p mb 16604)
+         (mask-bit-p mb 18362) (mask-bit-p mb 18956) (mask-bit-p mb 20075) (mask-bit-p mb 21675)
+         (mask-bit-p mb 22520) (mask-bit-p mb 26130) (mask-bit-p mb 26161) (mask-bit-p mb 26435)
+         (mask-bit-p mb 28279) (mask-bit-p mb 29464) (mask-bit-p mb 31650) (mask-bit-p mb 32302)
+         (mask-bit-p mb 32470) (mask-bit-p mb 36865) (mask-bit-p mb 42863) (mask-bit-p mb 47425)
+         (mask-bit-p mb 49870) (mask-bit-p mb 50254) (mask-bit-p mb 50258) (mask-bit-p mb 50359)
+         (mask-bit-p mb 50360) (mask-bit-p mb 50361) (mask-bit-p mb 50362) (mask-bit-p mb 50363)))
+
+  ;; Test entry point exercising the exact production RFC-8259 parser AND gapless coverage validator.
+  (def validate-safetensors-json-for-test ((raw str) (data-bytes i64)) -> bool (!ffi)
+    (let* ((n (len raw))
+           (buf (drv/mem-alloc-zero (fx+ n 16)))
+           (idx (drv/mem-alloc-zero 491520))
+           (sc (drv/mem-alloc-zero 512)))
+      (if (or (fx= buf 0) (fx= idx 0) (fx= sc 0))
+        (progn (drv/mem-free buf) (drv/mem-free idx) (drv/mem-free sc) nil)
+        (progn
+          (drv/mem-write-str buf 0 raw)
+          (let* ((p0 (skip-ws buf 0 n))
+                 (ok (if (or (fx>= p0 n) (not (fx= (drv/mem-u8 buf p0) 123)))
+                       nil
+                       (let ((pend (parse-top-entries buf (fx+ p0 1) n data-bytes idx sc nil)))
+                         (and (fx>= pend 0)
+                              (fx= (skip-ws buf pend n) n)
+                              (sort-and-verify-gapless! idx (drv/mem-u64 idx 0) data-bytes))))))
+            (drv/mem-free buf) (drv/mem-free idx) (drv/mem-free sc) ok)))))
+
+  ;; Main streaming Safetensors loader: returns 0 (AG_OK), negative AG_ERR_*, or positive CUresult.
+  (def load-safetensors-streaming! ((eng i64) (req i64)) -> i64 (!ffi)
+    (let* ((abi-v (drv/mem-u32 req 0))
+           (lflags (drv/mem-u32 req 4))
+           (path-ok (drv/ag-span-valid-p req 8))
+           (path-ptr (drv/mem-u64-checked req 8))
+           (path-len (drv/mem-u64-checked req 16))
+           (sup-ok (drv/ag-span-valid-p req 24))
+           (sup-ptr (drv/mem-u64-checked req 24))
+           (sup-bytes (drv/mem-u64-checked req 32))
+           (sha-ptr (fx+ req 40))
+           (rsv-ok (drv/mem-u64-zero-p req 72))
+           (has-caller-sha (any-nonzero-32p sha-ptr 0))
+           (hs (drv/mem-u64 eng (lay/ENG-HOST-STAGE)))
+           (sc (drv/mem-u64 eng (lay/ENG-SCRATCH)))
+           (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      ;; sc[232] records whether ANY GPU weight write was initiated during this load attempt (0 = working model untouched!)
+      (drv/mem-w64 sc 232 0)
+      (cond
+        ((not (fx= abi-v (drv/AG-ABI-VERSION))) (drv/AG-ERR-ABI-MISMATCH))
+        ((or (not rsv-ok) (not path-ok) (not sup-ok)
+             (not (or (fx= lflags 0) (fx= lflags (drv/AG-LOAD-VERIFY-PINNED))
+                      (fx= lflags (drv/AG-LOAD-BENCH-UNVERIFIED))))
+             (and (fx= lflags (drv/AG-LOAD-BENCH-UNVERIFIED)) has-caller-sha))
+         (drv/AG-ERR-INVALID-ARG))
+        ((or (fx<= path-len 0) (fx>= path-len 4096)
+             (has-nul-p path-ptr 0 path-len)
+             (not (fx= (fxand sup-bytes 3) 0))
+             (fx> sup-bytes 262144))
+         (drv/AG-ERR-INVALID-ARG))
+        (t
+         (let* ((want-pinned (fx= lflags (drv/AG-LOAD-VERIFY-PINNED)))
+                (do-sha (or (fx= lflags (drv/AG-LOAD-VERIFY-PINNED)) has-caller-sha))
+                ;; Validate pinned suppression mask BEFORE opening file or modifying GPU weights!
+                (_z0 (drv/mem-zero hs (fx* 1624 4)))
+                (_f0 (if (fx> sup-bytes 0) (fill-sup-mask! sup-ptr (fxshr sup-bytes 2) 0 hs) 0))
+                (pin-sup-ok (pinned-sup-mask-match-p hs))
+                ;; Place path at sc + 2048..6143 so sc[0..2047] (fstat + uname@1024 + hdr8@240 + wrote@232) never overlaps!
+                (pbuf (fx+ sc 2048)))
+           (if (and want-pinned (not pin-sup-ok))
+             (drv/AG-ERR-DIGEST-MISMATCH)
+             (progn
+               (drv/mem-copy pbuf path-ptr path-len)
+               (drv/mem-w8 pbuf path-len 0)
+               (let ((fd (drv/sys-open-ro-nofollow pbuf sc)))
+                 (if (fx< fd 0)
+                   (drv/AG-ERR-IO)
+                   (let ((fsize (drv/sys-fstat-size-reg fd sc)))
+                     (cond
+                       ((fx< fsize 16) (progn (drv/sys-close fd) (drv/AG-ERR-IO)))
+                       ((not (pread-exact! fd (fx+ sc 240) 8 0 0))
+                        (progn (drv/sys-close fd) (drv/AG-ERR-IO)))
+                       (t
+                        (let ((hdr-len (drv/mem-u64-checked sc 240)))
+                          (cond
+                            ((or (fx<= hdr-len 0) (fx> hdr-len (ST-TABLE-OFF)) (fx> (fx+ 8 hdr-len) fsize))
+                             (progn (drv/sys-close fd) (drv/AG-ERR-SAFETENSORS)))
+                            ((not (pread-exact! fd hs hdr-len 8 0))
+                             (progn (drv/sys-close fd) (drv/AG-ERR-IO)))
+                            (t
+                             (let* ((data-base (fx+ 8 hdr-len))
+                                    (data-bytes (fx- fsize data-base))
+                                    (idx (fx+ hs (ST-TABLE-OFF))))
+                               (drv/mem-w64 idx 0 0)
+                               (drv/mem-w64 idx 8 0)
+                               (let ((p0 (skip-ws hs 0 hdr-len)))
+                                 (if (or (fx>= p0 hdr-len) (not (fx= (drv/mem-u8 hs p0) 123)))
+                                   (progn (drv/sys-close fd) (drv/AG-ERR-SAFETENSORS))
+                                   (let ((pend (parse-top-entries hs (fx+ p0 1) hdr-len data-bytes idx sc nil)))
+                                     (if (or (fx< pend 0) (not (fx= (skip-ws hs pend hdr-len) hdr-len)))
+                                       (progn (drv/sys-close fd) (drv/AG-ERR-SAFETENSORS))
+                                       (let ((bp (fx+ sc 8)))
+                                         (drv/mem-w64 bp 0 0)
+                                         (let ((ok-all
+                                                 (and
+                                                   (bind-tensor! idx "model.encoder.conv1.weight" (lay/eng-w eng (lay/W-CONV1-W)) 3 1280 128 3 sc bp)
+                                                   (bind-tensor! idx "model.encoder.conv1.bias" (lay/eng-w eng (lay/W-CONV1-B)) 1 1280 0 0 sc bp)
+                                                   (bind-tensor! idx "model.encoder.conv2.weight" (lay/eng-w eng (lay/W-CONV2-W)) 3 1280 1280 3 sc bp)
+                                                   (bind-tensor! idx "model.encoder.conv2.bias" (lay/eng-w eng (lay/W-CONV2-B)) 1 1280 0 0 sc bp)
+                                                   (bind-tensor! idx "model.encoder.embed_positions.weight" (lay/eng-w eng (lay/W-ENC-POS)) 2 1500 1280 0 sc bp)
+                                                   (bind-tensor! idx "model.encoder.layer_norm.weight" (lay/eng-w eng (lay/W-ENC-LN-W)) 1 1280 0 0 sc bp)
+                                                   (bind-tensor! idx "model.encoder.layer_norm.bias" (lay/eng-w eng (lay/W-ENC-LN-B)) 1 1280 0 0 sc bp)
+                                                   (bind-tensor! idx "model.decoder.embed_tokens.weight" (lay/eng-w eng (lay/W-DEC-TOK)) 2 51866 1280 0 sc bp)
+                                                   (bind-tensor! idx "model.decoder.embed_positions.weight" (lay/eng-w eng (lay/W-DEC-POS)) 2 448 1280 0 sc bp)
+                                                   (bind-tensor! idx "model.decoder.layer_norm.weight" (lay/eng-w eng (lay/W-DEC-LN-W)) 1 1280 0 0 sc bp)
+                                                   (bind-tensor! idx "model.decoder.layer_norm.bias" (lay/eng-w eng (lay/W-DEC-LN-B)) 1 1280 0 0 sc bp)
+                                                   (bind-enc-all! eng idx 0 sc bp)
+                                                   (bind-dec-all! eng idx 0 sc bp))))
+                                           (let ((cnt (drv/mem-u64 idx 0))
+                                                 (bound (drv/mem-u64 bp 0)))
+                                             (if (or (not ok-all) (not (fx= bound 1259)) (not (fx= cnt 1259))
+                                                     (not (sort-and-verify-gapless! idx cnt data-bytes)))
+                                               (progn (drv/sys-close fd) (drv/AG-ERR-SAFETENSORS))
+                                               (let* ((sha0 (cs/sha256-stream-init))
+                                                      ;; Hash untouched raw 8-byte header prefix preserved at sc + 240!
+                                                      (sha1-r (if do-sha (sha-feed-buf! sha0 sc 240 8) (res/Ok sha0))))
+                                                 (match sha1-r
+                                                   ((res/Err _e) (progn (drv/sys-close fd) (drv/AG-ERR-IO)))
+                                                   ((res/Ok sha1)
+                                                    (let ((sha2-r (if do-sha (sha-feed-buf! sha1 hs 0 hdr-len) (res/Ok sha1))))
+                                                      (match sha2-r
+                                                        ((res/Err _e) (progn (drv/sys-close fd) (drv/AG-ERR-IO)))
+                                                        ((res/Ok sha2)
+                                                         (let* ((io-buf (fx+ hs (ST-IO-OFF)))
+                                                                (pr (stream-all-sorted! eng sc fd idx io-buf st data-base 0 cnt do-sha sha2))
+                                                                (rc0 (car pr))
+                                                                (sha-end (cdr pr)))
+                                                           (drv/sys-close fd)
+                                                           (if (not (fx= rc0 0)) rc0
+                                                             (let* ((dig (if do-sha (cs/sha256-stream-final sha-end) ""))
+                                                                    (pin-dig-ok (and do-sha (digest-eq-hex-go dig (PINNED-MODEL-SHA256-HEX) 0)))
+                                                                    (caller-dig-ok (if has-caller-sha (digest-eq-c32-go dig sha-ptr 0) t))
+                                                                    (dig-ok (and caller-dig-ok (if want-pinned pin-dig-ok t))))
+                                                               (if (not dig-ok)
+                                                                 (drv/AG-ERR-DIGEST-MISMATCH)
+                                                                 (progn
+                                                                   (drv/mem-zero io-buf (fx* 1624 4))
+                                                                   (if (fx> sup-bytes 0)
+                                                                     (fill-sup-mask! sup-ptr (fxshr sup-bytes 2) 0 io-buf)
+                                                                     0)
+                                                                   ;; Re-verify the EXACT uploaded io-buf mask right before H2D (prevents TOCTOU mutation during streaming!)
+                                                                   (let ((pin-sup-upload-ok (and pin-sup-ok (if want-pinned (pinned-sup-mask-match-p io-buf) t))))
+                                                                     (if (and want-pinned (not pin-sup-upload-ok))
+                                                                       (drv/AG-ERR-DIGEST-MISMATCH)
+                                                                       (let* ((_ (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT)))
+                                                                              (r1 (zero-kbias-enc! eng 0 st))
+                                                                              (r2 (if (fx= r1 0) (zero-kbias-dec! eng 0 st) r1))
+                                                                              (pad-off (fx* (fx* 51866 1280) 2))
+                                                                              (pad-len (fx* (fx* 102 1280) 2))
+                                                                              (r3 (if (fx= r2 0) (drv/cu-memset-d8-async (fx+ (lay/eng-w eng (lay/W-DEC-TOK)) pad-off) 0 pad-len st) r2))
+                                                                              (r4 (if (fx= r3 0) (drv/cu-memcpy-h2d-async (lay/eng-p eng (lay/P-SUP-MASK)) io-buf (fx* 1624 4) st) r3))
+                                                                              (r5 (if (fx= r4 0) (drv/cu-stream-sync st) r4)))
+                                                                         (if (not (fx= r5 0)) r5
+                                                                           (progn
+                                                                             (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                                                                             ;; Set pinned verification bit (0x1) ONLY when AG_LOAD_VERIFY_PINNED was requested AND both pinned SHA-256 and exact uploaded suppression mask matched!
+                                                                             (if (and want-pinned pin-dig-ok pin-sup-upload-ok)
+                                                                               (drv/mem-w64 eng (lay/ENG-C-VERIFIED) 1)
+                                                                               0)
+                                                                             0)))))))))))))))))))))))))))))))))))))))))

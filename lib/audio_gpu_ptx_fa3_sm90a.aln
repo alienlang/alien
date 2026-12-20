@@ -1,0 +1,317 @@
+;;; lib/audio_gpu_ptx_fa3_sm90a.aln -- Pure-Alien Programmatic Native Hopper (sm_90a) Persistent
+;;; Warp-Specialized FlashAttention-3 PTX Emitter (Encoder S=1500, Dh=64):
+;;;   - 384 threads (3 warpgroups): WG 0 TMA producer (setmaxnreg.dec 40),
+;;;     WG 1 & WG 2 WGMMA consumers (setmaxnreg.inc 232), CTA reg pool R_pool = 168.
+;;;   - 3-stage mbarrier KV ring (114,752 B SMEM), TMA 3D bulk loads (UTMALDG),
+;;;     wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 SS Q@K^T,
+;;;     shuffle-free 8-K-step wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 RS transB=1 P@V,
+;;;     and Class 1b !isfinite fault propagation (0 stack, 0 spills).
+
+(module audio_gpu_ptx_fa3_sm90a
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (export emit-fa3-sm90a-kernels)
+
+  ;; Helper: build comma-separated register list %pfx0,%pfx1,...,%pfx{n-1}.
+  (def- reg-seq ((pfx str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (reg-seq pfx (fx+ i 1) n (if (fx= i 0) (cat pfx "0") (cat acc "," pfx (str i))))))
+
+  ;; Helper: emit WGMMA descriptor (SWIZZLE_128B=1, LBO=128>>4=8, SBO=1024>>4=64):
+  ;;   desc = ((smem_addr & 0x3FFFF) >> 4) | (8 << 16) | (64 << 32) | (1 << 62)
+  ;;   constant high bits = 0x4000004000080000ULL = 4611686293300707328
+  (def- emit-gmma-desc ((dst64 str) (smem32 str) (byte-off i64)) -> (list str)
+    (list
+      (pu/ins (cat "add.u32 %u_tmp, " smem32 ", " (str byte-off)))
+      "  and.b32 %u_tmp, %u_tmp, 0x3ffff; shr.u32 %u_tmp, %u_tmp, 4;"
+      (pu/ins (cat "cvt.u64.u32 " dst64 ", %u_tmp"))
+      (pu/ins (cat "or.b64 " dst64 ", " dst64 ", 0x4000004000080000"))))
+
+  ;; Helper: emit mbarrier wait parity loop.
+  (def- emit-mbar-wait ((bar32 str) (par32 str) (lbl str)) -> (list str)
+    (list
+      (cat lbl ":")
+      (pu/ins (cat "mbarrier.try_wait.parity.shared::cta.b64 %p_mb, [" bar32 "], " par32))
+      (pu/ins (cat "@!%p_mb bra " lbl))))
+
+  ;; Helper: emit 4-step SS Q@K^T WGMMA m64n128k16.f32.f16.f16 (scale_d=0 on step 0, 1 on 1..3).
+  (def- emit-qk-wgmma () -> (list str)
+    (let ((s-regs (reg-seq "%s" 0 64 "")))
+      (pu/cat-lines
+        (list
+          (list (h90/wgmma-fence))
+          (pu/for-n 4
+            (lambda ((ks i64))
+              (pu/cat-lines
+                (list
+                  (emit-gmma-desc "%rda" "%u_qa" (fx* ks 32))
+                  (emit-gmma-desc "%rdb" "%u_ka" (fx* ks 32))
+                  (list
+                    (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {"
+                                 s-regs "}, %rda, %rdb, " (if (fx= ks 0) "0" "1") ", 1, 1, 0, 0")))))))
+          (list (h90/wgmma-commit) (h90/wgmma-wait 0))))))
+
+  ;; Helper: emit shuffle-free 8-K-step RS P@V WGMMA m64n64k16.f32.f16.f16 (transB=1).
+  ;; Packs ALL 32 u32 registers %ra0..%ra31 BEFORE wgmma.fence.sync.aligned!
+  (def- emit-pv-wgmma () -> (list str)
+    (let ((o-regs (reg-seq "%o" 0 32 "")))
+      (pu/cat-lines
+        (list
+          ;; Pack all 8 K-steps x 4 regs = 32 u32 f16x2 operands BEFORE wgmma.fence!
+          (pu/for-n 8
+            (lambda ((ks i64))
+              (let ((sb (fx* ks 8))
+                    (ab (fx* ks 4)))
+                (list
+                  (pu/ins (cat "cvt.rn.f16.f32 %h0, %s" (str sb) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ sb 1)) "; mov.b32 %ra" (str ab) ", {%h0, %h1}"))
+                  (pu/ins (cat "cvt.rn.f16.f32 %h0, %s" (str (fx+ sb 2)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ sb 3)) "; mov.b32 %ra" (str (fx+ ab 1)) ", {%h0, %h1}"))
+                  (pu/ins (cat "cvt.rn.f16.f32 %h0, %s" (str (fx+ sb 4)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ sb 5)) "; mov.b32 %ra" (str (fx+ ab 2)) ", {%h0, %h1}"))
+                  (pu/ins (cat "cvt.rn.f16.f32 %h0, %s" (str (fx+ sb 6)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ sb 7)) "; mov.b32 %ra" (str (fx+ ab 3)) ", {%h0, %h1}"))))))
+          (list (h90/wgmma-fence))
+          (pu/for-n 8
+            (lambda ((ks i64))
+              (let ((ab (fx* ks 4)))
+                (pu/cat-lines
+                  (list
+                    (emit-gmma-desc "%rdb" "%u_va" (fx* ks 2048))
+                    (list
+                      (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {"
+                                   o-regs "}, {%ra" (str ab) ",%ra" (str (fx+ ab 1)) ",%ra" (str (fx+ ab 2)) ",%ra" (str (fx+ ab 3))
+                                   "}, %rdb, 1, 1, 1, 1"))))))))
+          (list (h90/wgmma-commit) (h90/wgmma-wait 0))))))
+
+  ;; Online softmax, RS P@V WGMMA, and predicated epilogue for FA3 consumer warpgroups.
+  (def- emit-fa3-consumer-tail () -> (list str)
+    (pu/cat-lines
+      (list
+        ;; 2. Online softmax + NaN check across 16 c8 groups
+        (list
+          "  shl.b32 %r19, %r18, 7; and.b32 %r20, %r6, 3; shl.b32 %r20, %r20, 1; add.s32 %r19, %r19, %r20;" ;; col_base + (lane&3)*2
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;")
+        (pu/for-n 16
+          (lambda ((c8 i64))
+            (let ((s0 (cat "%s" (str (fx* c8 4))))
+                  (s1 (cat "%s" (str (fx+ (fx* c8 4) 1))))
+                  (s2 (cat "%s" (str (fx+ (fx* c8 4) 2))))
+                  (s3 (cat "%s" (str (fx+ (fx* c8 4) 3)))))
+              (list
+                (pu/ins (cat "add.s32 %r21, %r19, " (str (fx* c8 8))))
+                "  setp.lt.s32 %p4, %r21, 1500; add.s32 %r21, %r21, 1; setp.lt.s32 %p5, %r21, 1500;"
+                (pu/ins (cat "mul.f32 " s0 ", " s0 ", 0f3e000000; selp.f32 " s0 ", " s0 ", 0ff149f2ca, %p4"))
+                (pu/ins (cat "mul.f32 " s1 ", " s1 ", 0f3e000000; selp.f32 " s1 ", " s1 ", 0ff149f2ca, %p5"))
+                (pu/ins (cat "mul.f32 " s2 ", " s2 ", 0f3e000000; selp.f32 " s2 ", " s2 ", 0ff149f2ca, %p4"))
+                (pu/ins (cat "mul.f32 " s3 ", " s3 ", 0f3e000000; selp.f32 " s3 ", " s3 ", 0ff149f2ca, %p5"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s0 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; and.pred %p6, %p6, %p4; selp.s32 %r16, 1, %r16, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s1 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; and.pred %p6, %p6, %p5; selp.s32 %r16, 1, %r16, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s2 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; and.pred %p6, %p6, %p4; selp.s32 %r17, 1, %r17, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s3 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; and.pred %p6, %p6, %p5; selp.s32 %r17, 1, %r17, %p6"))
+                (pu/ins (cat "max.f32 %f4, %f4, " s0 "; max.f32 %f4, %f4, " s1 "; max.f32 %f5, %f5, " s2 "; max.f32 %f5, %f5, " s3))))))
+        (list
+          "  shfl.sync.bfly.b32 %r21, %r16, 1, 31, 0xffffffff; or.b32 %r16, %r16, %r21;"
+          "  shfl.sync.bfly.b32 %r21, %r16, 2, 31, 0xffffffff; or.b32 %r16, %r16, %r21;"
+          "  shfl.sync.bfly.b32 %r21, %r17, 1, 31, 0xffffffff; or.b32 %r17, %r17, %r21;"
+          "  shfl.sync.bfly.b32 %r21, %r17, 2, 31, 0xffffffff; or.b32 %r17, %r17, %r21;"
+          "  shfl.sync.bfly.b32 %f6, %f4, 1, 31, 0xffffffff; max.f32 %f4, %f4, %f6;"
+          "  shfl.sync.bfly.b32 %f6, %f4, 2, 31, 0xffffffff; max.f32 %f4, %f4, %f6;"
+          "  shfl.sync.bfly.b32 %f6, %f5, 1, 31, 0xffffffff; max.f32 %f5, %f5, %f6;"
+          "  shfl.sync.bfly.b32 %f6, %f5, 2, 31, 0xffffffff; max.f32 %f5, %f5, %f6;"
+          "  max.f32 %f6, %f0, %f4; sub.f32 %f8, %f0, %f6; mul.f32 %f8, %f8, 0f3fb8aa3b; ex2.approx.ftz.f32 %f8, %f8;"
+          "  setp.gt.f32 %p4, %f0, 0fef509d54; selp.f32 %f8, %f8, 0f00000000, %p4; mov.f32 %f0, %f6; mul.f32 %f2, %f2, %f8;"
+          "  max.f32 %f7, %f1, %f5; sub.f32 %f9, %f1, %f7; mul.f32 %f9, %f9, 0f3fb8aa3b; ex2.approx.ftz.f32 %f9, %f9;"
+          "  setp.gt.f32 %p4, %f1, 0fef509d54; selp.f32 %f9, %f9, 0f00000000, %p4; mov.f32 %f1, %f7; mul.f32 %f3, %f3, %f9;")
+        (pu/for-n 8
+          (lambda ((j i64))
+            (list
+              (pu/ins (cat "mul.f32 %o" (str (fx* j 4)) ", %o" (str (fx* j 4)) ", %f8; mul.f32 %o" (str (fx+ (fx* j 4) 1)) ", %o" (str (fx+ (fx* j 4) 1)) ", %f8"))
+              (pu/ins (cat "mul.f32 %o" (str (fx+ (fx* j 4) 2)) ", %o" (str (fx+ (fx* j 4) 2)) ", %f9; mul.f32 %o" (str (fx+ (fx* j 4) 3)) ", %o" (str (fx+ (fx* j 4) 3)) ", %f9")))))
+        (list "  mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;")
+        (pu/for-n 16
+          (lambda ((c8 i64))
+            (let ((s0 (cat "%s" (str (fx* c8 4))))
+                  (s1 (cat "%s" (str (fx+ (fx* c8 4) 1))))
+                  (s2 (cat "%s" (str (fx+ (fx* c8 4) 2))))
+                  (s3 (cat "%s" (str (fx+ (fx* c8 4) 3)))))
+              (list
+                (pu/ins (cat "setp.gt.f32 %p4, " s0 ", 0fef509d54; sub.f32 %f12, " s0 ", %f0; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s0 ", %f12, 0f00000000, %p4; add.f32 %f10, %f10, " s0))
+                (pu/ins (cat "setp.gt.f32 %p4, " s1 ", 0fef509d54; sub.f32 %f12, " s1 ", %f0; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s1 ", %f12, 0f00000000, %p4; add.f32 %f10, %f10, " s1))
+                (pu/ins (cat "setp.gt.f32 %p4, " s2 ", 0fef509d54; sub.f32 %f12, " s2 ", %f1; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s2 ", %f12, 0f00000000, %p4; add.f32 %f11, %f11, " s2))
+                (pu/ins (cat "setp.gt.f32 %p4, " s3 ", 0fef509d54; sub.f32 %f12, " s3 ", %f1; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s3 ", %f12, 0f00000000, %p4; add.f32 %f11, %f11, " s3))))))
+        (list
+          "  shfl.sync.bfly.b32 %f12, %f10, 1, 31, 0xffffffff; add.f32 %f10, %f10, %f12;"
+          "  shfl.sync.bfly.b32 %f12, %f10, 2, 31, 0xffffffff; add.f32 %f10, %f10, %f12; add.f32 %f2, %f2, %f10;"
+          "  shfl.sync.bfly.b32 %f12, %f11, 1, 31, 0xffffffff; add.f32 %f11, %f11, %f12;"
+          "  shfl.sync.bfly.b32 %f12, %f11, 2, 31, 0xffffffff; add.f32 %f11, %f11, %f12; add.f32 %f3, %f3, %f11;")
+        ;; 3. Shuffle-free 8-K-step RS P@V WGMMA
+        (emit-pv-wgmma)
+        (emit-fa3-epilogue))))
+
+  (def- emit-fa3-epilogue () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          "  mbarrier.arrive.shared::cta.b64 _, [%u13];"
+          "  add.u32 %u5, %u5, 1; add.s32 %r18, %r18, 1; bra L_fa3_ct;"
+          ;; Epilogue: release q_empty, normalize O /= l, predicated store to [B, 1500, 1280]
+          "L_fa3_cepi:"
+          "  mbarrier.arrive.shared::cta.b64 _, [%u2];"
+          "  shl.b32 %r19, %r5, 4; shr.s32 %r20, %r6, 2; add.s32 %r19, %r14, %r19; add.s32 %r19, %r19, %r20;" ;; row0
+          "  add.s32 %r20, %r19, 8;" ;; row1
+          "  mov.b32 %u_tmp, %f2; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p5, %u_tmp, 0x7f800000;"
+          "  setp.le.f32 %p6, %f2, 0f00000000; setp.ne.s32 %p7, %r16, 0; or.pred %p5, %p5, %p6; or.pred %p5, %p5, %p7;" ;; bad0
+          "  rcp.rn.f32 %f13, %f2; selp.f32 %f13, 0f00000000, %f13, %p5;" ;; il0
+          "  mov.b32 %u_tmp, %f3; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000;"
+          "  setp.le.f32 %p7, %f3, 0f00000000; setp.ne.s32 %p8, %r17, 0; or.pred %p6, %p6, %p7; or.pred %p6, %p6, %p8;" ;; bad1
+          "  rcp.rn.f32 %f14, %f3; selp.f32 %f14, 0f00000000, %f14, %p6;" ;; il1
+          "  setp.lt.s32 %p9, %r19, 1500; setp.lt.s32 %p10, %r20, 1500;"
+          "  and.pred %p7, %p5, %p9; and.pred %p8, %p6, %p10; or.pred %p7, %p7, %p8; @!%p7 bra L_fa3_st;"
+          "  mul.wide.s32 %rd2, %r13, 4; add.u64 %rd2, %rd1, %rd2; atom.global.exch.b32 %u_tmp, [%rd2], 1;"
+          "L_fa3_st:"
+          "  mul.lo.s32 %r21, %r13, 1500; add.s32 %r21, %r21, %r19; mul.wide.s32 %rd3, %r21, 2560;"
+          "  shl.b32 %r21, %r12, 7; cvt.u64.u32 %rd4, %r21; add.u64 %rd3, %rd0, %rd3; add.u64 %rd3, %rd3, %rd4;"
+          "  and.b32 %r21, %r6, 3; shl.b32 %r21, %r21, 2; cvt.u64.u32 %rd4, %r21; add.u64 %rd3, %rd3, %rd4;" ;; &O[b, row0, head*64 + (lane&3)*2]
+          "  add.u64 %rd5, %rd3, 20480;"
+          "  mov.s32 %r16, 0;")
+        (pu/for-n 8
+          (lambda ((j i64))
+            (let ((o0 (cat "%o" (str (fx* j 4))))
+                  (o1 (cat "%o" (str (fx+ (fx* j 4) 1))))
+                  (o2 (cat "%o" (str (fx+ (fx* j 4) 2))))
+                  (o3 (cat "%o" (str (fx+ (fx* j 4) 3))))
+                  (co (str (fx* j 16)))
+                  (l0 (cat "L_fa3_s0_" (str j)))
+                  (l1 (cat "L_fa3_s1_" (str j))))
+              (list
+                (pu/ins (cat "@!%p9 bra " l0))
+                (pu/ins (cat "mul.f32 %f15, " o0 ", %f13; cvt.rn.f16.f32 %h0, %f15; mul.f32 %f15, " o1 ", %f13; cvt.rn.f16.f32 %h1, %f15"))
+                "  and.b16 %h2, %h0, 0x7c00; setp.eq.u16 %p7, %h2, 0x7c00; and.b16 %h3, %h1, 0x7c00; setp.eq.u16 %p8, %h3, 0x7c00; or.pred %p7, %p7, %p8; or.pred %p7, %p7, %p5;"
+                "  selp.s32 %r16, 1, %r16, %p7; selp.b16 %h0, 0, %h0, %p7; selp.b16 %h1, 0, %h1, %p7;"
+                (pu/ins (cat "mov.b32 %u_tmp, {%h0, %h1}; st.global.u32 [%rd3 + " co "], %u_tmp"))
+                (cat l0 ":")
+                (pu/ins (cat "@!%p10 bra " l1))
+                (pu/ins (cat "mul.f32 %f15, " o2 ", %f14; cvt.rn.f16.f32 %h0, %f15; mul.f32 %f15, " o3 ", %f14; cvt.rn.f16.f32 %h1, %f15"))
+                "  and.b16 %h2, %h0, 0x7c00; setp.eq.u16 %p7, %h2, 0x7c00; and.b16 %h3, %h1, 0x7c00; setp.eq.u16 %p8, %h3, 0x7c00; or.pred %p7, %p7, %p8; or.pred %p7, %p7, %p6;"
+                "  selp.s32 %r16, 1, %r16, %p7; selp.b16 %h0, 0, %h0, %p7; selp.b16 %h1, 0, %h1, %p7;"
+                (pu/ins (cat "mov.b32 %u_tmp, {%h0, %h1}; st.global.u32 [%rd5 + " co "], %u_tmp"))
+                (cat l1 ":")))))
+        (list
+          "  setp.ne.s32 %p7, %r16, 0; @!%p7 bra L_fa3_n2;"
+          "  mul.wide.s32 %rd2, %r13, 4; add.u64 %rd2, %rd1, %rd2; atom.global.exch.b32 %u_tmp, [%rd2], 1;"
+          "L_fa3_n2:"
+          "  add.s32 %r7, %r7, %r8; bra L_fa3_cw;"
+          "L_fa3_ret:"
+          "  ret;"
+          "}"))))
+
+  ;; Emit ag_fa3_sm90a_encoder_kernel (SMEM = 114,752 B dynamic, 384 threads, R_pool <= 168).
+  (def emit-fa3-sm90a-kernels () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          ".extern .shared .align 128 .b8 smem_fa3[];"
+          ".visible .entry ag_fa3_sm90a_encoder_kernel("
+          "  .param .u64 p_tq, .param .u64 p_tk, .param .u64 p_tv,"
+          "  .param .u64 p_out, .param .u64 p_flt,"
+          "  .param .s32 p_B, .param .s32 p_tw)"
+          ".maxntid 384, 1, 1"
+          "{"
+          "  .reg .pred %p<12>, %p_mb, %p_el;"
+          "  .reg .b16 %h<4>;"
+          "  .reg .s32 %r<22>;"
+          "  .reg .u32 %u<16>, %u_tmp, %u_qa, %u_ka, %u_va;"
+          "  .reg .b32 %ra<32>;"
+          "  .reg .u64 %rd<12>, %rda, %rdb, %rd_tq, %rd_tk, %rd_tv;"
+          "  .reg .f32 %f<18>, %s<64>, %o<32>;"
+          "  ld.param.u64 %rd_tq, [p_tq]; ld.param.u64 %rd_tk, [p_tk]; ld.param.u64 %rd_tv, [p_tv];"
+          "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_flt];"
+          "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_tw];"
+          ;; SMEM layout: sQ=0 (16384B), sK=16384 (3*16384=49152B), sV=65536 (3*16384=49152B),
+          ;; bars=114688: q_full=+0, q_empty=+8, full[0..2]=+16,+24,+32, empty[0..2]=+40,+48,+56
+          "  mov.u32 %u0, smem_fa3;"
+          "  add.u32 %u1, %u0, 114688;" ;; q_full
+          "  add.u32 %u2, %u0, 114696;" ;; q_empty
+          "  add.u32 %u3, %u0, 114704;" ;; full_bar[0]
+          "  add.u32 %u4, %u0, 114728;" ;; empty_bar[0]
+          "  mov.u32 %r2, %tid.x; shr.s32 %r3, %r2, 7; and.b32 %r4, %r2, 127;" ;; tid, wg, ltid
+          "  shr.s32 %r5, %r4, 5; and.b32 %r6, %r4, 31;" ;; warp_in_wg, lane
+          "  setp.ne.s32 %p0, %r2, 0; @%p0 bra L_fa3_initd;"
+          "  mbarrier.init.shared::cta.b64 [%u1], 1;"
+          "  mbarrier.init.shared::cta.b64 [%u2], 256;"
+          "  mbarrier.init.shared::cta.b64 [%u3 + 0], 1;   mbarrier.init.shared::cta.b64 [%u4 + 0], 256;"
+          "  mbarrier.init.shared::cta.b64 [%u3 + 8], 1;   mbarrier.init.shared::cta.b64 [%u4 + 8], 256;"
+          "  mbarrier.init.shared::cta.b64 [%u3 + 16], 1;  mbarrier.init.shared::cta.b64 [%u4 + 16], 256;"
+          "  fence.proxy.async.shared::cta;"
+          "L_fa3_initd:"
+          "  bar.sync 0;"
+          "  mov.u32 %u5, 0; mov.u32 %u6, 0; mov.u32 %u7, 0; mov.u32 %u8, 0; mov.u32 %u9, 0;" ;; ring_idx, q_full_p, q_empty_p, full_p, empty_p
+          "  setp.ne.s32 %p0, %r3, 0; @%p0 bra L_fa3_cons;"
+          ;; ---- WG 0: TMA Producer (40 regs) ----
+          "  setmaxnreg.dec.sync.aligned.u32 40;"
+          "  setp.ne.s32 %p1, %r5, 0; @%p1 bra L_fa3_ret;"
+          "  elect.sync _|%p_el, 0xffffffff; @!%p_el bra L_fa3_ret;"
+          "  mov.u32 %r7, %ctaid.x; mov.u32 %r8, %nctaid.x; mov.s32 %r9, 0;" ;; w, gridDim.x, local_w
+          "L_fa3_pw:"
+          "  setp.ge.s32 %p2, %r7, %r1; @%p2 bra L_fa3_ret;"
+          "  rem.s32 %r10, %r7, 12; div.s32 %r11, %r7, 12;" ;; q_tile, bh
+          "  setp.le.s32 %p3, %r9, 0; @%p3 bra L_fa3_pq;"
+          (cat "L_fa3_wqe:")
+          "  mbarrier.try_wait.parity.shared::cta.b64 %p_mb, [%u2], %u7; @!%p_mb bra L_fa3_wqe;"
+          "  xor.b32 %u7, %u7, 1;"
+          "L_fa3_pq:"
+          "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%u1], 16384;"
+          "  shl.b32 %r12, %r10, 7;" ;; q_tile * 128
+          "  cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%u0], [%rd_tq, {0, %r12, %r11}], [%u1];"
+          "  mov.s32 %r13, 0;" ;; t = 0..11
+          "L_fa3_pt:"
+          "  setp.ge.s32 %p3, %r13, 12; @%p3 bra L_fa3_pwn;"
+          "  rem.u32 %u10, %u5, 3; shl.b32 %u11, %u10, 3;" ;; s, s*8
+          "  add.u32 %u12, %u3, %u11; add.u32 %u13, %u4, %u11;" ;; &full[s], &empty[s]
+          "  setp.lt.u32 %p4, %u5, 3; @%p4 bra L_fa3_pkv;"
+          "  shr.u32 %u14, %u9, %u10; and.b32 %u14, %u14, 1;"
+          "L_fa3_wem:"
+          "  mbarrier.try_wait.parity.shared::cta.b64 %p_mb, [%u13], %u14; @!%p_mb bra L_fa3_wem;"
+          "  shl.b32 %u15, 1, %u10; xor.b32 %u9, %u9, %u15;"
+          "L_fa3_pkv:"
+          "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%u12], 32768;"
+          "  shl.b32 %r14, %r13, 7;" ;; t * 128
+          "  shl.b32 %u14, %u10, 14;" ;; s * 16384
+          "  add.u32 %u15, %u0, 16384; add.u32 %u15, %u15, %u14;" ;; sK + s*16384
+          "  cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%u15], [%rd_tk, {0, %r14, %r11}], [%u12];"
+          "  add.u32 %u15, %u0, 65536; add.u32 %u15, %u15, %u14;" ;; sV + s*16384
+          "  cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%u15], [%rd_tv, {0, %r14, %r11}], [%u12];"
+          "  add.u32 %u5, %u5, 1; add.s32 %r13, %r13, 1; bra L_fa3_pt;"
+          "L_fa3_pwn:"
+          "  add.s32 %r7, %r7, %r8; add.s32 %r9, %r9, 1; bra L_fa3_pw;"
+          ;; ---- WG 1 & WG 2: WGMMA Consumers (232 regs) ----
+          "L_fa3_cons:"
+          "  setmaxnreg.inc.sync.aligned.u32 232;"
+          "  sub.s32 %r9, %r3, 1;" ;; cwg = wg - 1 (0 or 1)
+          "  shl.b32 %u10, %r9, 13; add.u32 %u_qa, %u0, %u10;" ;; q_smem_a = sQ + cwg * 8192
+          "  mov.u32 %r7, %ctaid.x; mov.u32 %r8, %nctaid.x;"
+          "L_fa3_cw:"
+          "  setp.ge.s32 %p2, %r7, %r1; @%p2 bra L_fa3_ret;"
+          "  rem.s32 %r10, %r7, 12; div.s32 %r11, %r7, 12;" ;; q_tile, bh
+          "  rem.s32 %r12, %r11, 20; div.s32 %r13, %r11, 20;" ;; head, b
+          "  shl.b32 %r14, %r10, 7; shl.b32 %r15, %r9, 6; add.s32 %r14, %r14, %r15;") ;; q_row_base
+        (emit-mbar-wait "%u1" "%u6" "L_fa3_wqf")
+        (list "  xor.b32 %u6, %u6, 1;")
+        (pu/for-n 32 (lambda ((i i64)) (list (pu/ins (cat "mov.f32 %o" (str i) ", 0f00000000")))))
+        (list
+          "  mov.f32 %f0, 0ff149f2ca; mov.f32 %f1, 0ff149f2ca;" ;; m0, m1
+          "  mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;" ;; l0, l1
+          "  mov.s32 %r16, 0; mov.s32 %r17, 0;"                 ;; bad0, bad1
+          "  mov.s32 %r18, 0;" ;; t = 0..11
+          "L_fa3_ct:"
+          "  setp.ge.s32 %p3, %r18, 12; @%p3 bra L_fa3_cepi;"
+          "  rem.u32 %u10, %u5, 3; shl.b32 %u11, %u10, 3;"
+          "  add.u32 %u12, %u3, %u11; add.u32 %u13, %u4, %u11;"
+          "  shr.u32 %u14, %u8, %u10; and.b32 %u14, %u14, 1;")
+        (emit-mbar-wait "%u12" "%u14" "L_fa3_wfl")
+        (list
+          "  shl.b32 %u15, 1, %u10; xor.b32 %u8, %u8, %u15;"
+          "  shl.b32 %u14, %u10, 14;"
+          "  add.u32 %u_ka, %u0, 16384; add.u32 %u_ka, %u_ka, %u14;"
+          "  add.u32 %u_va, %u0, 65536; add.u32 %u_va, %u_va, %u14;")
+        ;; 1. Q @ K^T -> %s0..%s63 via WGMMA m64n128k16 SS
+        (emit-qk-wgmma)
+        ;; 2-3. Online softmax, RS P@V WGMMA, and predicated epilogue
+        (emit-fa3-consumer-tail)))))
