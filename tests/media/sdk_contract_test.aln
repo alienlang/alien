@@ -466,7 +466,7 @@
               (fx> (len many) 10000))
          "synthetic wasm32 emitter header/size invariant failed" errs)))
 
-;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for ext/media_mobile/web/test_web_sdk.mjs.
+;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for tests/media/web_sdk_suite.aln.
 (def- emit-synth-wasm ((out-dir str)) -> i64 (!fs !io)
   (let ((names (w12-fn-names)))
     (write-file (cat out-dir "/w12_legacy.wasm") (build-synth-w12-wasm names t ""))
