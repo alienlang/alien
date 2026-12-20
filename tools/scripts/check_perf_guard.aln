@@ -1405,16 +1405,6 @@
      (raw-flag-last (cdr (cdr as)) flag (car (cdr as))))
     (t (raw-flag-last (cdr as) flag cur))))
 
-;; Checks that every non-INFO measured row has a baseline entry when --baseline was supplied.
-(def- check-baseline-coverage ((base-m any) (rows (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((or (null base-m) (null rows)) (reverse acc))
-    ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO"))
-     (check-baseline-coverage base-m (cdr rows) acc))
-    ((has base-m (at (car rows) 0)) (check-baseline-coverage base-m (cdr rows) acc))
-    (t (check-baseline-coverage base-m (cdr rows)
-                                (cons (cat "--baseline: missing baseline row for " (at (car rows) 0)) acc)))))
-
 ;; Evaluates measurements, writes --json-out atomically BEFORE mutating budgets via CAS ratchet,
 ;; and emits final summary (re-writing --json-out as ERROR only if ratcheting fails).
 (def- finalize-guard ((cfg0 any) (b1 any) (o any) (bpath str) (ks (list str)) (kh (list str))
@@ -1427,7 +1417,7 @@
          (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m)))
          (exp (pgc/expected-metrics cfg))
          (st2 (check-coverage st1 exp))
-         (st2b (add-errs st2 (check-baseline-coverage base-m rows nil)))
+         (st2b (add-errs st2 (pgv/check-baseline-coverage base-m rows nil)))
          (st3 (if (get o "skip-workload-check") st2b (add-errs st2b (pgv/check-workloads (get cfg "root") b1))))
          (st4 (add-errs st3 (pgv/check-orphans (equal (get cfg "mode") "full") (get o "only")
                                                (get cfg "perf") (not (null (get cfg "leaf-bin")))
