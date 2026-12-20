@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **740th Verified Perf Merge (`#1086`, `eb8e5cc4de`, `403/403` Swings):** Accelerated `bench/cas` (`w2 4.11x` faster, `-76.9%` insns, `-81.7%` alloc; `w3 1.38x`; `w1 1.60x #1` vs C `__int128`), `bench/wire` (`4/4 #1`, `0` GCs, `cbor -12.5%` / `msgpack -8.8%` insns), and `bench/search` (`bm25-build 1.044x`).
 - **Wasm32 `--wasm-embedded` Live-Proportional GC & `ffi-alloc-buf` Hole Packing (`332a85dc6e`, `be640d4b5e`):** Cut AWFY linear-memory peaks and runtime (`Towers 20p -> 2p` `-39%`, `List 18p -> 2p` `-14%`, `Havlak 43p -> 28p`, `Storage 53p -> 32p`, `Json 176 -> 126 ms`) and halved zero-heap `ffi-alloc-buf` module size (`13,792 -> 6,642 B`; `T0_embedded_min 14,742 B` gz9).
 - **Fragmented-4K Adaptive Nursery & `O(1)` Zero-Copy Worker LOS Transfer (`#1085`, `c3b56beb47`):** Cut `rss_lib_trim` `private_dirty -60.4%` and `runtime.copy_concat.insns -12.77%` while accelerating forced-4K workloads across `wavelet/cdf8c` (`1.65x` 4K / `1.71x` THP), `jsonschema/patch` (`1.53x`), `chem_kinetics/equilibrium` (`1.46x`), `nfilt/imm` (`1.42x`), and `bayes/logit4` (`1.31x`, `-71%` page faults).
 - **Stdlib Web/Sketch Wave (`#1084`, `83898492d1`):** Swept `hash_sketch` (`3/3 #1`, `hll 2.59x` Rust, `0` GCs), accelerated `h2_ws` (`h2frames 1.90x` / `ws 4.26x` codec, `-49.4%` alloc), and flipped `html5/parse` to `1.07x #1` vs GCC (`browser_web_wasm32 17` improved).
