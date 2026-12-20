@@ -115,8 +115,9 @@
           (return 0))))))
 
 ;; Disclosure string formatter, picker label/page validators, and 256-bit keyboard gesture state machine.
-(def xa-disp-proto-src ()
-  '(;; Appends unsigned decimal representation of v (0..65535) into out[pos..cap-1); returns new pos.
+(def xa-disp-proto-src-p1 ()
+  '(
+    ;; Appends unsigned decimal representation of v (0..65535) into out[pos..cap-1); returns new pos.
     (def udisp_put_u16_dec ((out (slice u8 mut)) (pos i64) (v0 i64)) -> i64
       (let ((cap i64 (len out)) (p i64 pos) (v i64 v0))
         (if (= v 0)
@@ -187,8 +188,11 @@
               (let ((c i64 (at buf (+ off i))))
                 (if (or (< c 32) (> c 126) (= c 92)) (return 0)))))
           (set! i (+ i 1)))
-        (return 1)))
+        (return 1)))))
 
+;; Part 2 of xa-disp-proto-src Typed Alien-S leaf definitions.
+(def xa-disp-proto-src-p2 ()
+  '(
     ;; Validates one 4096 B OP_FS_PICKER_LIST reply page; args[0..56): fg(8) rep(8) sgen(8) op_id(8) after(8) pad(8) out_next(8).
     ;; Returns entry count >= 0 or -1 on any violation.
     (def udisp_leaf_picker_page_ok ((pg (slice u8)) (args (slice u8 mut))) -> i64
@@ -260,9 +264,92 @@
                           (put-u64! st 64 now_ms)
                           (put-u64! st 72 (load-u64 st 48))
                           (put-u32! st 80 1))))))))))
-        (return 0)))))
+        (return 0)))
 
-;; Full Ring-3 Trusted Display Typed Alien-S leaf module (9 leaves).
+    ;; Focus/key helper ops on 88-B DispInpState st:
+    ;; op=0 clear gesture (ready=0, key_e=0); op=1 all_keys_up (1 if none down);
+    ;; op=2 update focus (if dom_changed!=0 or focus_gen!=new_gen, update focus_gen + clear gesture).
+    (def udisp_leaf_focus_ops ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64)) -> i64
+      (if (< (len st) 88) (return 0))
+      (if (= op 0) (progn (put-u32! st 80 0) (put-u32! st 84 0) (return 0)))
+      (if (= op 1)
+        (let ((any i64 (bit-or (bit-or (load-u64 st 0) (load-u64 st 8))
+                               (bit-or (load-u64 st 16) (load-u64 st 24)))))
+          (return (if (= any 0) 1 0))))
+      (if (= op 2)
+        (if (or (!= a0 0) (!= (load-u64 st 48) a1))
+          (progn (put-u64! st 48 a1) (put-u32! st 80 0) (put-u32! st 84 0) (return 1))))
+      (return 0))
+
+    ;; Packs picker_pick pk[0..88) and egress_snapshot eg[0..32) fields into 112-B uapp_leaf_disp_build_ticket param tp.
+    ;; Caller fills src_dom@0, sgen@8, expiry_ms@32, ev_m_gen@68 before calling uapp_leaf_disp_build_ticket.
+    (def udisp_leaf_pack_tp ((pk (slice u8)) (eg (slice u8)) (tp (slice u8 mut))) -> i64
+      (if (or (< (len pk) 88) (< (len eg) 32) (< (len tp) 112)) (return -1))
+      (let ((z i64 0)) (while (< z 112) (put-u64! tp z 0) (set! z (+ z 8))))
+      (put-u32! tp 4 (load-u32 pk 24))
+      (put-u64! tp 16 (load-u64 pk 8))
+      (put-u64! tp 24 (load-u64 pk 16))
+      (put-u64! tp 40 (load-u64 eg 0))
+      (put-u64! tp 48 (load-u64 pk 0))
+      (put-u32! tp 56 16)
+      (put-u32! tp 60 (load-u32 eg 8))
+      (put-u16! tp 64 (load-u16 eg 12))
+      (put-u16! tp 66 (load-u16 eg 14))
+      (let ((i i64 0)) (while (< i 32) (put! tp (+ 80 i) (at pk (+ 32 i))) (set! i (+ i 1))))
+      (return 0))))
+
+;; Part 3 of xa-disp-proto-src Typed Alien-S leaf definitions.
+(def xa-disp-proto-src-p3 ()
+  '(
+    ;; Validates one OP_FS_PICKER_LIST reply page pg[4096], checks epoch parity/consistency, extracts first row into
+    ;; pk[88] when total==0, and updates pargs[0..72) (fg@0 rep@8 sgen@16 pid@24 after@32 page_tot@40 next@48 epoch@56).
+    ;; Returns 0=more pages (after updated), 1=done ok (pk->epoch/count set), -1=CAP_ERR_STALE, -2=CAP_ERR_ENOENT.
+    (def udisp_leaf_picker_step ((pg (slice u8)) (pargs (slice u8 mut)) (pk (slice u8 mut))) -> i64
+      (if (or (< (len pg) 4096) (< (len pargs) 64) (< (len pk) 88)) (return -1))
+      (let ((cnt i64 (call-leaf udisp_leaf_picker_page_ok pg pargs)))
+        (if (< cnt 0) (return -1))
+        (let* ((pt i64 (load-u64 pargs 40))
+               (page i64 (bit-and pt 4294967295))
+               (tot i64 (shr pt 32))
+               (ep i64 (load-u64 pg 72))
+               (want_ep i64 (if (= page 0) ep (load-u64 pargs 56))))
+          (put-u64! pargs 56 want_ep)
+          (if (or (!= ep want_ep) (!= (bit-and ep 1) 0)) (return -1))
+          (if (and (= tot 0) (> cnt 0))
+            (progn
+              (put-u64! pk 8 (load-u64 pg 96))
+              (put-u64! pk 16 (load-u64 pg 104))
+              (put-u32! pk 24 (load-u32 pg 124))
+              (let* ((ll i64 (load-u16 pg 128)) (cl i64 (if (< ll 23) ll 23)) (i i64 0))
+                (while (< i 32) (put! pk (+ 32 i) (at pg (+ 132 i))) (set! i (+ i 1)))
+                (set! i 0)
+                (while (< i cl) (put! pk (+ 64 i) (at pg (+ 164 i))) (set! i (+ i 1)))
+                (put! pk (+ 64 cl) 0))))
+          (let ((ntot i64 (+ tot cnt)) (nxt i64 (load-u64 pargs 48)))
+            (put-u64! pargs 40 (bit-or (shl ntot 32) (+ page 1)))
+            (if (= nxt 0)
+              (progn
+                (if (= ntot 0) (return -2))
+                (put-u64! pk 0 want_ep)
+                (put-u32! pk 28 ntot)
+                (return 1)))
+            (put-u64! pargs 32 nxt)
+            (return 0)))))
+
+    ;; Validates OP_UI_POLL_GESTURE payload pl[0..plen) from src_dom (DOM_ALIEN_PIC=6).
+    ;; Returns wflags (0 or 1) if valid, -1 CAP_ERR_PERM, or -2 CAP_ERR_ARG.
+    (def udisp_leaf_check_poll_req ((pl (slice u8)) (plen i64) (src_dom i64)) -> i64
+      (if (!= src_dom 6) (return -1))
+      (if (or (!= plen 8) (< (len pl) 8)) (return -2))
+      (let ((wf i64 (load-u32 pl 0)) (wr i64 (load-u32 pl 4)))
+        (if (or (!= wr 0) (u> wf 1)) (return -2))
+        (return wf)))))
+
+;; Combined xa-disp-proto-src Typed Alien-S leaf definitions.
+(def xa-disp-proto-src ()
+  (append (xa-disp-proto-src-p1) (xa-disp-proto-src-p2) (xa-disp-proto-src-p3)))
+
+;; Full Ring-3 Trusted Display Typed Alien-S leaf module (13 leaves).
 (def xa-disp-mod-src ()
   (append (xa-disp-gfx-src) (xa-disp-proto-src)))
 
