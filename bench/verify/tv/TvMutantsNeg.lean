@@ -216,13 +216,18 @@ private theorem evalWasmFuncSt_det_obs (bt : ByteTree) (idx : WasmModuleIndex) (
 private theorem stage1_reject_of_witness (src bad : AirMod) (nm : String) (args : List Int64) (o1 o2 : Obs)
     (hne : o1 ≠ o2) (f1 f2 : Nat)
     (h1 : evalAirFn src nm args {} f1 = .done o1)
-    (h2 : evalAirFn bad nm args {} f2 = .done o2) :
+    (h2 : evalAirFn bad nm args {} f2 = .done o2)
+    (hnotub : o1 ≠ .ub := by decide) :
     ∀ wit : Stage1Witness, checkStage1Mod src bad wit = false := by
   intro wit
   cases hc : checkStage1Mod src bad wit with
   | false => rfl
   | true =>
-      obtain ⟨f', hf'⟩ := (checkStage1Mod_eval_eq src bad wit hc nm args {} o1).mp ⟨f1, h1⟩
+      have hsrc : ∃ f, findFn? src nm = some f := by
+        cases hf : findFn? src nm with
+        | some f => exact ⟨f, rfl⟩
+        | none => simp [evalAirFn, hf] at h1; exact absurd h1.symm hnotub
+      obtain ⟨f', hf'⟩ := (checkStage1Mod_eval_eq src bad wit hc nm args {} o1 hsrc).mp ⟨f1, h1⟩
       exact absurd (evalAirFn_det_obs bad nm args o1 o2 f' f2 hf' h2) hne
 
 -- M1 (Stage 1): Wrong constant fold `10 + 12` folded to `23` instead of `22`.
@@ -343,7 +348,7 @@ theorem m6_fbip_alias_universal :
                     { dst := 2, op := .copy 1 },
                     { dst := 3, op := .reuseInPlace 1 0 }],
           term := .ret [3] }] } = false := by decide
-  simp [checkStage1Mod, checkModFnsRefinesFast, checkFnRefinesFast, m6Src, hown]
+  simp [checkStage1Mod, checkModFnsRefinesFast, checkFnRefinesFast, checkStage1WithWorkersFast, checkFnRefinesWFast, buildAirFnMap_find?, m6Src, hown]
 
 -- M10 (Stage 1): Inverted branch polarity (`br c 1 2` mutated to `br c 2 1`).
 def m10Src : AirMod :=
@@ -930,6 +935,217 @@ theorem r11_mir_dup_blkid_and_param_clobber_rejected :
     checkMirCalleeSaveRestore x64Abi mirParamClobberSaved = false :=
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
+-- Pin all 5 trusted `--wasm-no-eh --lib` inlined-leaf strip guards (tee src, tee dst,
+-- `kl >= arity` on `local.tee`, and exact `i32.wrap_i64` `0xa7` in arity-1 and multi-arg
+-- overflow checks) alongside both honest positive shapes.
+theorem inlined_leaf_strip_guards_pinned :
+    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
+    let typesArr : Array WasmFuncType := #[
+      { params := [0x7e], rets := [0x7e] },
+      { params := [0x7e, 0x7e], rets := [0x7e] }]
+    let funcTypesArr : Array Nat := #[0, 1, 0, 0, 1, 0, 1]
+    let f1Air : AirFn := { name := "f1", params := [0], blks := [{ blkId := 0, params := [], insts := [], term := .ret [0] }] }
+    let f2Air : AirFn := { name := "f2", params := [0, 1], blks := [{ blkId := 0, params := [], insts := [], term := .ret [0] }] }
+    let pfx1 : List WasmInst := [.localGet 0, .globalGet 16, .arithOp 0x84, .i64Const 1152921504606846975, .arithOp 0x56, .ifOp (-64)]
+    let pfx2 : List WasmInst := [.localGet 0, .localGet 1, .arithOp 0x84, .globalGet 16, .arithOp 0x84, .i64Const 1152921504606846975, .arithOp 0x56, .ifOp (-64)]
+    let trapTail : List WasmInst := [.ifOp (-64), .i64Const (-1), .globalSet 16, .wasmTrap, .endOp, .i64Const 0, .globalSet 16, .endOp]
+    let ovf1Ok : List WasmInst := [.localGet 0, .i64Const 1, .i64Const 60, .arithOp 0x86, .arithOp 0x7c, .i64Const 61, .arithOp 0x88, .arithOp 0xa7]
+    let ovf1BadOp : List WasmInst := [.localGet 0, .i64Const 1, .i64Const 60, .arithOp 0x86, .arithOp 0x7c, .i64Const 61, .arithOp 0x88, .arithOp 0x50]
+    let ovf2Ok : List WasmInst := [.i64Const 1, .i64Const 60, .arithOp 0x86, .localTee 2, .localGet 0, .arithOp 0x7c,
+      .localGet 1, .localGet 2, .arithOp 0x7c, .arithOp 0x84, .i64Const 61, .arithOp 0x88, .arithOp 0xa7]
+    let ovf2BadKl : List WasmInst := [.i64Const 1, .i64Const 60, .arithOp 0x86, .localTee 1, .localGet 0, .arithOp 0x7c,
+      .localGet 1, .localGet 1, .arithOp 0x7c, .arithOp 0x84, .i64Const 61, .arithOp 0x88, .arithOp 0xa7]
+    let ovf2BadOp : List WasmInst := [.i64Const 1, .i64Const 60, .arithOp 0x86, .localTee 2, .localGet 0, .arithOp 0x7c,
+      .localGet 1, .localGet 2, .arithOp 0x7c, .arithOp 0x84, .i64Const 61, .arithOp 0x88, .arithOp 0x50]
+    let bPos1 : WasmFuncBody := { localTypes := [], insts :=
+      pfx1 ++ ovf1Ok ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localTee 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bPos2 : WasmFuncBody := { localTypes := [0x7e], insts :=
+      pfx2 ++ ovf2Ok ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localSet 0,
+        .localGet 1, .i64Const 3, .arithOp 0x86, .localTee 1, .drop, .localGet 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bBadTeeSrc : WasmFuncBody := { localTypes := [0x7e], insts :=
+      pfx1 ++ ovf1Ok ++ trapTail ++ [.localGet 1, .i64Const 3, .arithOp 0x86, .localTee 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bBadTeeDst : WasmFuncBody := { localTypes := [0x7e], insts :=
+      pfx1 ++ ovf1Ok ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localTee 1, .drop, .localGet 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bBadKl : WasmFuncBody := { localTypes := [], insts :=
+      pfx2 ++ ovf2BadKl ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localSet 0,
+        .localGet 1, .i64Const 3, .arithOp 0x86, .localSet 1, .localGet 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bBadOvf1 : WasmFuncBody := { localTypes := [], insts :=
+      pfx1 ++ ovf1BadOp ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localTee 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bBadOvf2 : WasmFuncBody := { localTypes := [0x7e], insts :=
+      pfx2 ++ ovf2BadOp ++ trapTail ++ [.localGet 0, .i64Const 3, .arithOp 0x86, .localSet 0,
+        .localGet 1, .i64Const 3, .arithOp 0x86, .localSet 1, .localGet 0, .i64Const 3, .arithOp 0x87, .endOp] }
+    let bodiesArr : Array (Option WasmFuncBody) :=
+      #[some bPos1, some bPos2, some bBadTeeSrc, some bBadTeeDst, some bBadKl, some bBadOvf1, some bBadOvf2]
+    let m1 : AirMod := { funcs := [f1Air] }
+    let m2 : AirMod := { funcs := [f2Air] }
+    (stripNoEhInlinedLeafBody? g 1 bPos1.insts).isSome = true ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m1 f1Air 0 = true ∧
+    (stripNoEhInlinedLeafBody? g 2 bPos2.insts).isSome = true ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 1 = true ∧
+    stripNoEhInlinedLeafBody? g 1 bBadTeeSrc.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m1 f1Air 2 = false ∧
+    stripNoEhInlinedLeafBody? g 1 bBadTeeDst.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m1 f1Air 3 = false ∧
+    stripNoEhInlinedLeafBody? g 2 bBadKl.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 4 = false ∧
+    stripNoEhInlinedLeafBody? g 1 bBadOvf1.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m1 f1Air 5 = false ∧
+    stripNoEhInlinedLeafBody? g 2 bBadOvf2.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 6 = false :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+   by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+-- Pin all Lean Wasm validator memory-presence, table/elem index, and memory-export checks
+-- (with matched positive controls proving `numMems` recording and valid indices pass).
+theorem wasm_validator_mem_table_export_guards_pinned :
+    let chk (bs : List UInt8) : Bool := validateWasmModuleFull (ByteTree.ofByteList bs) bs.length
+    -- Memory presence: store, memory.size, memory.grow, memory.copy, memory.fill, SIMD load/store/lane/zero
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,11,1,9,0,65,0,65,0,54,2,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,11,1,9,0,65,0,65,0,54,2,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,6,1,4,0,63,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,5,3,1,0,1,10,6,1,4,0,63,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,8,1,6,0,65,1,64,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,5,3,1,0,1,10,8,1,6,0,65,1,64,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,14,1,12,0,65,0,65,0,65,0,252,10,0,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,14,1,12,0,65,0,65,0,65,0,252,10,0,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,13,1,11,0,65,0,65,0,65,0,252,11,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,13,1,11,0,65,0,65,0,65,0,252,11,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,0,4,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,5,3,1,0,1,10,10,1,8,0,65,0,253,0,4,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,1,123,0,3,2,1,0,10,12,1,10,0,65,0,32,0,253,11,4,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,1,123,0,3,2,1,0,5,3,1,0,1,10,12,1,10,0,65,0,32,0,253,11,4,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,10,13,1,11,0,65,0,32,0,253,84,0,0,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,5,3,1,0,1,10,13,1,11,0,65,0,32,0,253,84,0,0,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,93,3,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,5,3,1,0,1,10,10,1,8,0,65,0,253,93,3,0,11] = true ∧
+    -- table.init, table.copy, elem.drop index bounds
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,12,0,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,14,1,12,0,65,0,65,0,65,0,252,12,0,1,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,14,1,12,0,65,0,65,0,65,0,252,12,0,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,1,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,0,1,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,0,0,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,7,1,5,0,252,13,0,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,7,1,5,0,252,13,0,11] = true ∧
+    -- Memory export index (missing memory, OOB memory index, and valid 0-page memory export)
+    chk [0,97,115,109,1,0,0,0,7,5,1,1,109,2,0] = false ∧
+    chk [0,97,115,109,1,0,0,0,5,3,1,0,1,7,5,1,1,109,2,1] = false ∧
+    chk [0,97,115,109,1,0,0,0,5,3,1,0,0,7,5,1,1,109,2,0] = true :=
+  by decide
+
+-- Pin multi-byte negative blocktype rejection (block/loop/if/try) and externref unannotated select.
+theorem wasm_validator_blocktype_and_select_pinned :
+    let chk (bs : List UInt8) : Bool := validateWasmModuleFull (ByteTree.ofByteList bs) bs.length
+    -- Reject 2-byte and 5-byte negative value-type blocktypes matching V8 / Wasm 2.0 spec
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,13,1,11,0,2,255,255,255,255,127,65,0,11,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,10,1,8,0,2,255,127,65,0,11,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,126,3,2,1,0,10,13,1,11,0,3,254,255,255,255,127,66,0,11,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,125,3,2,1,0,10,24,1,22,0,65,1,4,253,255,255,255,127,67,0,0,0,0,5,67,0,0,0,0,11,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,124,3,2,1,0,10,30,1,28,0,6,252,255,255,255,127,68,0,0,0,0,0,0,0,0,25,68,0,0,0,0,0,0,0,0,11,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,10,13,1,11,0,2,251,255,255,255,127,32,0,11,11] = false ∧
+    -- Accept 1-byte negative blocktypes and multi-byte non-negative type indices
+    chk [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,9,1,7,0,2,127,65,0,11,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,7,1,5,0,2,64,11,11] = true ∧
+    chk [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,8,1,6,0,2,128,0,11,11] = true ∧
+    -- Unannotated select on externref (reachable + unreachable) rejected; typed select accepted
+    chk [0,97,115,109,1,0,0,0,1,7,1,96,2,111,111,1,111,3,2,1,0,10,11,1,9,0,32,0,32,1,65,1,27,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,10,10,1,8,0,0,32,0,65,1,27,11] = false ∧
+    chk [0,97,115,109,1,0,0,0,1,7,1,96,2,111,111,1,111,3,2,1,0,10,13,1,11,0,32,0,32,1,65,1,28,1,111,11] = true :=
+  by decide
+
+-- Pin Stage 1 fixnum-worker (`Stage1FxWorker`) call-site `low3Zero` check, extra-fn coverage,
+-- and deterministic base-case leaf-bypass return value check (positive + 3 negatives).
+theorem fx_worker_and_bypass_guards_pinned :
+    let srcF : AirFn := { name := "sumr", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 1 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 1 5 },
+          { dst := 7, op := .call "sumr" [6] }, { dst := 8, op := .bin .add 1 7 }], term := .ret [8] }] }
+    let srcM : AirMod := { funcs := [srcF] }
+    let wrapOk : AirFn := { name := "sumr", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 1 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 1 5 },
+          { dst := 7, op := .call "sumr__fx" [6] }, { dst := 8, op := .bin .add 1 7 }], term := .ret [8] }] }
+    -- Negative 1: wrapper calls unchecked `sumr__fx` WITHOUT checking tag of param 0 (unproven low-3-zero arg!)
+    let wrapNoTag : AirFn := { name := "sumr", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 0 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 0 5 },
+          { dst := 7, op := .call "sumr__fx" [6] }, { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
+    let wrkOk : AirFn := { name := "sumr__fx", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 0 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 0 5 },
+          { dst := 9, op := .const64 0 }, { dst := 10, op := .bin .leS 6 9 }], term := .br 10 3 4 [] [] },
+      { blkId := 3, params := [], insts := [], term := .ret [0] },
+      { blkId := 4, params := [], insts := [{ dst := 7, op := .call "sumr__fx" [6] },
+          { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
+    -- Negative 2: leaf-bypass base branch returns `0` instead of `n`!
+    let wrkBadBypass : AirFn := { name := "sumr__fx", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 0 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 0 5 },
+          { dst := 9, op := .const64 0 }, { dst := 10, op := .bin .leS 6 9 }], term := .br 10 3 4 [] [] },
+      { blkId := 3, params := [], insts := [{ dst := 11, op := .const64 0 }], term := .ret [11] },
+      { blkId := 4, params := [], insts := [{ dst := 7, op := .call "sumr__fx" [6] },
+          { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
+    -- Negative 3: unverified extra function smuggled into `optMod`
+    let rogueFn : AirFn := { name := "rogue", params := [], blks := [{ blkId := 0, params := [], insts := [{ dst := 0, op := .const64 99 }], term := .ret [0] }] }
+    let wit : Stage1Witness := { fxWorkers := [{ workerName := "sumr__fx", ownerName := "sumr", fixParams := [0] }] }
+    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true ∧
+    checkStage1Mod srcM { funcs := [wrapNoTag, wrkOk] } wit = false ∧
+    checkStage1Mod srcM { funcs := [wrapOk, wrkBadBypass] } wit = false ∧
+    checkStage1Mod srcM { funcs := [wrapOk, wrkOk, rogueFn] } wit = false :=
+  ⟨by decide, by decide, by decide, by decide⟩
+
+-- Pin O(size) linear scaling of `symTreeEqModBypass` under the certificate's own
+-- elaboration limits (`maxRecDepth 131072`, `maxHeartbeats 1600000`) with 400 chained
+-- call effects in front of a bypassed recursive call (quadratic rescans time out here).
+section
+set_option maxRecDepth 131072
+set_option maxHeartbeats 1600000
+
+private def mkChainedCalls (k : Nat) (initArg : VarId) : List AirInst :=
+  (List.range k).map fun i =>
+    { dst := 100 + i, op := .call "g" [if i == 0 then initArg else 99 + i] }
+
+theorem symTreeEqModBypass_linear_scaling_pinned :
+    let srcM : AirMod := { funcs := [{ name := "sumr", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 1 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := mkChainedCalls 400 1 ++
+          [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 1 5 },
+           { dst := 7, op := .call "sumr" [6] }, { dst := 8, op := .bin .add 1 7 }], term := .ret [8] }] }] }
+    let wrapOk : AirFn := { name := "sumr", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 1 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := mkChainedCalls 400 1 ++
+          [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 1 5 },
+           { dst := 7, op := .call "sumr__fx" [6] }, { dst := 8, op := .bin .add 1 7 }], term := .ret [8] }] }
+    let wrkOk : AirFn := { name := "sumr__fx", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 2, op := .const64 0 },
+          { dst := 3, op := .bin .leS 0 2 }], term := .br 3 1 2 [] [] },
+      { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
+      { blkId := 2, params := [], insts := mkChainedCalls 400 0 ++
+          [{ dst := 5, op := .const64 8 }, { dst := 6, op := .bin .sub 0 5 },
+           { dst := 9, op := .const64 0 }, { dst := 10, op := .bin .leS 6 9 }], term := .br 10 3 4 [] [] },
+      { blkId := 3, params := [], insts := [], term := .ret [0] },
+      { blkId := 4, params := [], insts := [{ dst := 7, op := .call "sumr__fx" [6] },
+          { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
+    let wit : Stage1Witness := { fxWorkers := [{ workerName := "sumr__fx", ownerName := "sumr", fixParams := [0] }] }
+    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true :=
+  by decide
+
+end
+
 #print axioms closed_native_pipeline_refines
 #print axioms closed_wasm_pipeline_refines
 #print axioms m1_const_fold_bug_universal
@@ -971,5 +1187,10 @@ theorem r11_mir_dup_blkid_and_param_clobber_rejected :
 #print axioms r9_a64_bl_missing_lr_save_rejected
 #print axioms r9_inlined_leaf_return_and_kl_clobber_rejected
 #print axioms r11_mir_dup_blkid_and_param_clobber_rejected
+#print axioms inlined_leaf_strip_guards_pinned
+#print axioms wasm_validator_mem_table_export_guards_pinned
+#print axioms wasm_validator_blocktype_and_select_pinned
+#print axioms fx_worker_and_bypass_guards_pinned
+#print axioms symTreeEqModBypass_linear_scaling_pinned
 
 end AlienTV
