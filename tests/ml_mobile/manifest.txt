@@ -52,10 +52,11 @@ tests/ml_mobile/mlm_bench_fx_quality.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_cohorts.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_screens.aln bench_protocol,fmt,size
 tests/ml_mobile/vision_harness.c vision,size
+tests/ml_mobile/rt_vision_e2e.aln vision,fmt,size
 tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_pillow_goldens.txt vision
-tests/ml_mobile/rt_ffi_common.aln runtime,packer,metal_host,mobile,fmt,size
+tests/ml_mobile/rt_ffi_common.aln runtime,packer,metal_host,mobile,vision,fmt,size
 tests/ml_mobile/rt_ffi_e2e.aln runtime,packer,speech,vision,fmt,size
 tests/ml_mobile/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/rt_runtime_alien.aln runtime,packer,fmt,size
