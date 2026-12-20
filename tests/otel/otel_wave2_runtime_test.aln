@@ -1101,6 +1101,95 @@
           (cat "o1=" (nth 3 ra1) " o2=" (nth 3 ra2)) f3))
       (progn (print "[SKIP] wave4-a64-jit-qemu-try-span-and-syncop-O1-O2-GC64K: qemu-aarch64 not found") f3))))
 
+;; Verify Wave 6 detached open-span sidecar save/restore/reap (depth-2 + kill) and otel-spawn-child zero-capture hygiene.
+(def- test-w6-detached-spans-and-spawn-hygiene ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src
+           (cat
+             "(import acr_supervisor :as sup)\n"
+             "(def drain-collect ((cap any) (cnt i64) (err-cnt i64)) -> (pair i64 i64) (!trace !io)\n"
+             "  (let* ((v (cdr (otel-ring-drain cap 128))) (n (len v)))\n"
+             "    (if (fx= n 0)\n"
+             "      (cons cnt err-cnt)\n"
+             "      (drain-collect cap (fx+ cnt n) (fx+ err-cnt (count-err-spans v 0 n 0))))))\n"
+             "(def count-err-spans ((v any) (i i64) (n i64) (acc i64)) -> i64\n"
+             "  (if (fx>= i n) acc\n"
+             "    (let* ((s (at v i)) (fl (bytes-u32-at s 4)) (sc (fxand (fxshr fl 19) 3)))\n"
+             "      (count-err-spans v (fx+ i 1) n (if (fx= sc 2) (fx+ acc 1) acc)))))\n"
+             "(def wait-n ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wait-n (fx- n 1)))))\n"
+             "(def bcast ((ps (list any)) (msg any)) -> i64 !actors\n"
+             "  (if (null ps) 0 (progn (send (car ps) msg) (bcast (cdr ps) msg))))\n"
+             "(def kill-all ((ps (list any))) -> i64 !actors\n"
+             "  (if (null ps) 0 (progn (sup/exit-actor (car ps) 'kill) (kill-all (cdr ps)))))\n"
+             "(def nested-open-actor ((parent any) (idx i64)) -> i64 (!trace !actors)\n"
+             "  (let ((ok (with-span \"w6.outer\" (list (otel-kv-i64 \"outer\" idx))\n"
+             "              (with-span \"w6.inner\" (list (otel-kv-i64 \"inner\" idx))\n"
+             "                (send parent 'r)\n"
+             "                (let ((_g (recv))) (if (fx= (len (otel-ctx-get)) 26) 1 0))))))\n"
+             "    (send parent ok) 0))\n"
+             "(def spawn-nested ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx>= i n) acc\n"
+             "    (spawn-nested (fx+ i 1) n me (cons (otel-spawn-child nested-open-actor (list me i)) acc))))\n"
+             "(def killable-span-actor ((parent any) (idx i64)) -> i64 (!trace !actors)\n"
+             "  (with-span \"w6.killed\" (list (otel-kv-i64 \"k\" idx))\n"
+             "    (send parent 'kr)\n"
+             "    (recv) 0))\n"
+             "(def spawn-killable ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx>= i n) acc\n"
+             "    (let* ((p (otel-spawn-child killable-span-actor (list me i))) (_m (monitor p)))\n"
+             "      (spawn-killable (fx+ i 1) n me (cons p acc)))))\n"
+             "(def child-check ((parent any) (tag i64)) -> i64 (!trace !actors)\n"
+             "  (let ((ok (and (fx= (len (otel-ctx-get)) 26)\n"
+             "                 (equal (otel-ctx-tracestate) \"a=1\")\n"
+             "                 (equal (otel-ctx-baggage) \"k=v\"))))\n"
+             "    (send parent (if ok tag 0)) 0))\n"
+             "(def spawn-direct ((me any)) -> any (!trace !actors)\n"
+             "  (otel-spawn-child child-check (list me 1)))\n"
+             "(def main () -> i64 (!trace !io !actors !dyn)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 65536 16777216)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+             "         (me (self))\n"
+             "         (res (with-span \"w6.root\" nil\n"
+             "                (let ((c0 (otel-ctx-get)))\n"
+             "                  (otel-with-ctx c0 \"a=1\" \"k=v\"\n"
+             "                  ;; 1) 200 detached depth-2 open recording spans under TC_CACHE=16 -> 400 spans intact\n"
+             "                  (let* ((ns (spawn-nested 0 200 me nil)) (_r1 (wait-n 200))\n"
+             "                         (_b1 (bcast ns 'go)) (_w1 (wait-n 200))\n"
+             "                         ;; 2) 64 detached open recording spans killed while parked -> error-ended + quiescence\n"
+             "                         (ks (spawn-killable 0 64 me nil)) (_r2 (wait-n 64))\n"
+             "                         (_kl (kill-all ks)) (_w2 (wait-n 64))\n"
+             "                         ;; 3) otel-spawn-child forms: top-level sym (no !dyn), local non-capturing, expr, capturing closure\n"
+             "                         (bias 8)\n"
+             "                         (cclo (lambda ((p any) (tg i64)) (child-check p (fx+ tg bias))))\n"
+             "                         (lclo (lambda ((p any) (tg i64)) (child-check p tg)))\n"
+             "                         (_c1 (spawn-direct me))\n"
+             "                         (_c2 (otel-spawn-child lclo (list me 2)))\n"
+             "                         (_c3 (otel-spawn-child (if t child-check lclo) (list me 4)))\n"
+             "                         (_c4 (otel-spawn-child cclo (list me 0)))\n"
+             "                         (hsum (fx+ (fx+ (recv) (recv)) (fx+ (recv) (recv)))))\n"
+             "                    hsum)))))\n"
+             "         (_bs (otel-provider-begin-shutdown cap))\n"
+             "         (dr (drain-collect cap 0 0))\n"
+             "         (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= res 15) (fx= (car dr) 465) (fx= (cdr dr) 64)\n"
+             "             (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0) (car fs))\n"
+             "      0 1)))\n"))
+         (c1 (compile-bin dir "w6_detach_spans" src '("--acr" "--lib-dir" "lib" "-O2")))
+         (r1 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16" (car c1) "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (r2 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=16" (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (f1 (check "wave6-detached-depth2-spans-kill-reap-and-spawn-hygiene"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
+               (cat (nth 4 c1) (nth 1 r1) (nth 3 r1)) fails)))
+    (check "wave6-detached-depth2-spans-kill-reap-GC64K"
+      (and (fx= (nth 1 c1) 0) (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
+      (cat (nth 1 r2) (nth 3 r2)) f1)))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -1117,7 +1206,8 @@
          (f10 (test-w4-par-m4b-otel dir f9))
          (f11 (test-w4-acr-try-and-catch-regress dir f10))
          (f12 (test-w4-par-jit-and-a64-jit-otel dir f11))
+         (f13 (test-w6-detached-spans-and-spawn-hygiene dir f12))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f12 0)
+    (if (fx= f13 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f12) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f13) " ===")) (error "otel_wave2_runtime_test failed")))))
