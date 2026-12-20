@@ -375,7 +375,7 @@
 (def xav-mktemp-dir () -> (pair bool str) !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
-                     "PATH=/usr/bin:/bin; umask 077; base=\"${TMPDIR:-/tmp}\"; case \"$base\" in /*) ;; *) base=/tmp ;; esac; d=$(mktemp -d -- \"$base/xa_irv.XXXXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"")
+                     "PATH=/usr/bin:/bin; umask 077; base=\"${TMPDIR:-/tmp}\"; case \"$base\" in /*) ;; *) base=/tmp ;; esac; case \"$base\" in *[!/]*) tmpl=\"${base%/}/xa_irv.XXXXXXXX\" ;; *) tmpl=/xa_irv.XXXXXXXX ;; esac; d=$(mktemp -d -- \"$tmpl\") && (chmod 00700 -- \"$d\" 2>/dev/null || chmod 0700 -- \"$d\") && printf '%s' \"$d\"")
                ""))
          (rc (nth 0 ex))
          (td (xav-rstrip-nl (nth 1 ex))))
