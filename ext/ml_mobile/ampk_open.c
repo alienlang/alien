@@ -104,41 +104,6 @@ static uint64_t host_worker_stack_bytes(void) {
     return (s + 65535u) & ~(uint64_t)65535u;
 }
 
-#if defined(__linux__)
-/* Read a small text file from /proc or /sys into buf (NUL-terminated); returns bytes read or -1. */
-static ssize_t read_small_sysfile(const char *path, char *buf, size_t cap) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    size_t got = 0u;
-    while (got + 1u < cap) {
-        ssize_t n = read(fd, buf + got, cap - 1u - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        if (n == 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    buf[got] = '\0';
-    return (ssize_t)got;
-}
-
-static int parse_u64_dec(const char *s, uint64_t *out) {
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s < '0' || *s > '9') return 0;
-    uint64_t v = 0u;
-    while (*s >= '0' && *s <= '9') {
-        uint64_t d = (uint64_t)(*s - '0');
-        if (v > (UINT64_MAX - d) / 10u) return 0;
-        v = v * 10u + d;
-        s++;
-    }
-    *out = v;
-    return 1;
-}
-
 /* Parse a single /proc/self/mountinfo line for a cgroup2 entry, writing fields 4 (root) and 5 (mount). */
 static int parse_cgroup2_mount_line(const char *line, size_t llen,
                                     char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
@@ -200,6 +165,41 @@ int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char 
             overflow = 0;
         }
     }
+}
+
+#if defined(__linux__)
+/* Read a small text file from /proc or /sys into buf (NUL-terminated); returns bytes read or -1. */
+static ssize_t read_small_sysfile(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t got = 0u;
+    while (got + 1u < cap) {
+        ssize_t n = read(fd, buf + got, cap - 1u - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[got] = '\0';
+    return (ssize_t)got;
+}
+
+static int parse_u64_dec(const char *s, uint64_t *out) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return 0;
+    uint64_t v = 0u;
+    while (*s >= '0' && *s <= '9') {
+        uint64_t d = (uint64_t)(*s - '0');
+        if (v > (UINT64_MAX - d) / 10u) return 0;
+        v = v * 10u + d;
+        s++;
+    }
+    *out = v;
+    return 1;
 }
 
 /* Stream /proc/self/mountinfo line-by-line (unbounded file size) to locate the cgroup2 mount point
