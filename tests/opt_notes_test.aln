@@ -1055,7 +1055,7 @@
     "       \"    (block entry (\" ps \") (jump (hdr (i 0) x x x x x x x x x x x x x x x\" (if mix-p \" (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9)\" \"\") \")))\\n\"\n"
     "       \"    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64) (p9 f64) (p10 f64) (p11 f64) (p12 f64) (p13 f64) (p14 f64)\" (if mix-p \" (g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64) (g8 i64) (g9 i64)\" \"\") \") (attrs loop-header) (= (c b1) (l.lt i n)) (br c b1 done))\\n\"\n"
     "       \"    (block b1 () (= (k0 f64) (l.bitcast (type f64) (i 4607182418800017408))) (= (k1 f64) (l.bitcast (type f64) (i 4611686018427387904))) (= (k2 f64) (l.bitcast (type f64) (i 4613937818241073152))) (= (q0 f64) (l.fadd p0 k0)) (= (q1 f64) (l.fadd p1 k1)) (= (q2 f64) (l.fadd p2 k2)) (= (q3 f64) (l.fadd p3 q0)) (= (q4 f64) (l.fadd p4 q1)) (= (q5 f64) (l.fadd p5 q2)) (= (q6 f64) (l.fadd p6 q3)) (= (q7 f64) (l.fadd p7 q4)) (= (q8 f64) (l.fadd p8 q5)) (= (q9 f64) (l.fadd p9 q6)) (= (q10 f64) (l.fadd p10 q7)) (= (q11 f64) (l.fadd p11 q8)) (= (q12 f64) (l.fadd p12 q9)) (= (q13 f64) (l.fadd p13 q10)) (= (q14 f64) (l.fadd p14 q11))\"\n"
-    "       (if mix-p \" (= (vl i64) (l.load (type i64) v (i 3))) (= (h0 i64) (l.add g0 vl)) (= (h1 i64) (l.add g1 h0)) (= (h2 i64) (l.add g2 h1)) (= (h3 i64) (l.add g3 h2)) (= (h4 i64) (l.add g4 h3)) (= (h5 i64) (l.add g5 h4)) (= (h6 i64) (l.add g6 h5)) (= (h7 i64) (l.add g7 h6)) (= (h8 i64) (l.add g8 h7)) (= (h9 i64) (l.add g9 h8))\" \"\")\n"
+    "       (if mix-p \" (= (vl i64) (l.load (type i64) v (i 3))) (= (el i64) (l.load (type i64) v (i 11))) (= (h0 i64) (l.add g0 vl)) (= (h1 i64) (l.add g1 h0)) (= (h2 i64) (l.add g2 h1)) (= (h3 i64) (l.add g3 h2)) (= (h4 i64) (l.add g4 h3)) (= (h5 i64) (l.add g5 h4)) (= (h6 i64) (l.add g6 h5)) (= (h7 i64) (l.add g7 h6)) (= (h8 i64) (l.add g8 h7)) (= (h9a i64) (l.add g9 h8)) (= (h9 i64) (l.add h9a el))\" \"\")\n"
     "       \" (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14\" (if mix-p \" h0 h1 h2 h3 h4 h5 h6 h7 h8 h9\" \"\") \")))\\n\"\n"
     "       \"    (block done () \" (if mix-p \"(= (lg f64) (l.cvt.f64.i64 g9)) (= (out f64) (l.fadd p14 lg)) (ret out)\" \"(ret p14)\") \")))\\n\")))\n"))
 
@@ -1375,7 +1375,100 @@
       (print "[PASS] 15. M4b inline-p=t HOF/SROA-clo exit-2, Route obj + A64 fused D records, M4b -O1 small/parallel provenance & loop_vec -Os/handler/hcase info")
       t)))
 
-;; Run all 15 H3 --opt-notes test suites in an isolated temp workspace.
+;; 16. Target-aware LICM register-pressure, copy-alias, and sv-nomv-a64 cross-target regression suite:
+;; verifies Wasm32 (0 reg_pressure_cap + node parity), AArch64 (0 reg_pressure_cap on 12+-live loop + qemu-aarch64
+;; parity), x86-64 (-O1/-O2/GC64K parity + --verify-ir + Json/CD fallback reductions + call-free sv-nomv-a64).
+(def- test-licm-target-aware-matrix ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d16 (cat td "/licm_ta"))
+         (p-src (cat d16 "/hp_loop.aln"))
+         (p-o1 (cat d16 "/hp_o1"))
+         (p-o2 (cat d16 "/hp_o2"))
+         (p-gc (cat d16 "/hp_gc"))
+         (p-a64 (cat d16 "/hp_a64"))
+         (p-w32 (cat d16 "/hp_w32.wasm"))
+         (hp-code
+           (cat
+             ";; @opt-hot\n"
+             "(def- hp-scan ((v0 i64-vec) (v1 i64-vec) (s str) (i i64) (n i64)\n"
+             "               (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)\n"
+             "               (f0 f64) (f1 f64)) -> i64\n"
+             "  (if (fx>= i n)\n"
+             "    (fx+ (fx+ (fx+ a0 a1) (fx+ a2 a3)) (fx+ (fx+ a4 a5) (f64->int (f64+ f0 f1))))\n"
+             "    (let* ((e0 (i64-vec-ref v0 i))\n"
+             "           (e1 (i64-vec-ref v1 i))\n"
+             "           (b  (byte s i))\n"
+             "           (n0 (fx+ a0 (fx+ e0 (len v0))))\n"
+             "           (n1 (fx+ a1 (fx+ e1 (len v1))))\n"
+             "           (n2 (fx+ a2 (fx+ b (len s))))\n"
+             "           (n3 (fx+ a3 (fxxor n0 n1)))\n"
+             "           (n4 (fx+ a4 (fxand n2 255)))\n"
+             "           (n5 (fx+ a5 (fx+ n3 n4)))\n"
+             "           (g0 (f64+ (f64* f0 1.0001) 0.125))\n"
+             "           (g1 (f64+ (f64* f1 0.9999) 0.375)))\n"
+             "      (hp-scan v0 v1 s (fx+ i 1) n n0 n1 n2 n3 n4 n5 g0 g1))))\n"
+             "(def- fill-v ((v !i64-vec) (i i64) (n i64) (k i64)) -> !i64-vec\n"
+             "  (if (fx>= i n) v (fill-v (i64-vec-set v i (fx+ (fx* i k) 7)) (fx+ i 1) n k)))\n"
+             "(def xa-cli-main () -> i64 !io\n"
+             "  (let* ((v0 (fill-v (i64-vec-make 16 0) 0 16 3))\n"
+             "         (v1 (fill-v (i64-vec-make 16 0) 0 16 5))\n"
+             "         (res (hp-scan v0 v1 \"0123456789abcdef\" 0 16 1 2 3 4 5 6 1.5 2.5)))\n"
+             "    (print (str res))\n"
+             "    0))\n"))
+         (w32-eval "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['hp']});WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject()).then(({instance})=>w.start(instance));"))
+    (on-sh (cat "mkdir -p '" d16 "'"))
+    (write-file p-src hp-code)
+    (let* ((b-o1 (on-exec (list "./build/alien" "--file" p-src "-O1" "--verify-ir" "--bin" p-o1)))
+           (b-o2 (on-exec (list "./build/alien" "--file" p-src "-O2" "--verify-ir" "--bin" p-o2)))
+           (b-gc (on-exec (list "./build/alien" "--file" p-src "-O2" "--gc-size" "65536" "--bin" p-gc)))
+           (b-a64 (on-exec (list "./build/alien" "--target" "aarch64-linux" "--file" p-src "-O2" "--verify-ir" "--opt-notes-pass" "licm" "--fail-on-opt-fallback" "--json" "--bin" p-a64)))
+           (b-w32 (on-exec (list "./build/alien" "--target" "wasm32-wasi" "--file" p-src "-O2" "--verify-ir" "--opt-notes-pass" "licm" "--fail-on-opt-fallback" "--json" "--out-obj" p-w32)))
+           (r-o1 (if (fx= (nth 0 b-o1) 0) (on-exec (list p-o1)) b-o1))
+           (r-o2 (if (fx= (nth 0 b-o2) 0) (on-exec (list p-o2)) b-o2))
+           (r-gc (if (fx= (nth 0 b-gc) 0) (on-exec (list p-gc)) b-gc))
+           (has-qa (fx= (nth 0 (on-sh "command -v qemu-aarch64 >/dev/null 2>&1")) 0))
+           (has-nd (fx= (nth 0 (on-sh "command -v node >/dev/null 2>&1")) 0))
+           (r-a64 (if (and has-qa (fx= (nth 0 b-a64) 0)) (on-exec (list "/usr/bin/env" "qemu-aarch64" p-a64)) nil))
+           (r-w32 (if (and has-nd (fx= (nth 0 b-w32) 0)) (on-exec (list "/usr/bin/env" "node" "-e" w32-eval p-w32)) nil))
+           (j-x64 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/awfy/aln/Json.aln" "-O2" "--check-only" "--opt-notes-pass" "licm" "--json")))
+           (j-a64 (on-exec (list "./build/alien" "--lib-dir" "lib" "--target" "aarch64-linux" "--file" "bench/awfy/aln/Json.aln" "-O2" "--check-only" "--opt-notes-pass" "licm" "--fail-on-opt-fallback" "--json")))
+           (j-w32 (on-exec (list "./build/alien" "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" "bench/awfy/aln/Json.aln" "-O2" "--out-obj" (cat d16 "/json.wasm") "--opt-notes-pass" "licm" "--fail-on-opt-fallback" "--json")))
+           (c-a64 (on-exec (list "./build/alien" "--lib-dir" "lib" "--target" "aarch64-linux" "--file" "bench/awfy/aln/CD.aln" "-O2" "--check-only" "--opt-notes-pass" "licm" "--json")))
+           (c-w32 (on-exec (list "./build/alien" "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" "bench/awfy/aln/CD.aln" "-O2" "--out-obj" (cat d16 "/cd.wasm") "--opt-notes-pass" "licm" "--json"))))
+      (on-assert (and (fx= (nth 0 b-o1) 0) (fx= (nth 0 b-o2) 0) (fx= (nth 0 b-gc) 0))
+        (cat "x86-64 -O1/-O2/GC64K build failed: " (nth 2 b-o1) " " (nth 2 b-o2) " " (nth 2 b-gc)))
+      (on-assert (and (fx= (nth 0 r-o1) 0) (fx= (nth 0 r-o2) 0) (fx= (nth 0 r-gc) 0)
+                      (fx> (len (nth 1 r-o2)) 0)
+                      (equal (nth 1 r-o1) (nth 1 r-o2)) (equal (nth 1 r-o2) (nth 1 r-gc)))
+        (cat "x86-64 -O1/-O2/GC64K parity mismatch: " (nth 1 r-o1) " vs " (nth 1 r-o2) " vs " (nth 1 r-gc)))
+      (on-assert (and (fx= (nth 0 b-a64) 0) (on-contains (nth 1 b-a64) "\"target_bailout_count\":0")
+                      (not (on-contains (nth 1 b-a64) "\"reason_code\":\"reg_pressure_cap\"")))
+        (cat "AArch64 12+-live loop hit reg_pressure_cap: " (nth 1 b-a64) " " (nth 2 b-a64)))
+      (on-assert (and (fx= (nth 0 b-w32) 0) (on-contains (nth 1 b-w32) "\"target_bailout_count\":0")
+                      (not (on-contains (nth 1 b-w32) "\"reason_code\":\"reg_pressure_cap\""))
+                      (not (on-contains (nth 1 b-w32) "\"reason_code\":\"hot_call_const_dropped\"")))
+        (cat "Wasm32 high-pressure loop hit reg_pressure_cap/hot_call_const_dropped: " (nth 1 b-w32) " " (nth 2 b-w32)))
+      (if has-qa
+        (on-assert (and (fx= (nth 0 r-a64) 0) (equal (nth 1 r-a64) (nth 1 r-o2)))
+          (cat "AArch64 qemu parity mismatch: got=" (nth 1 r-a64) " want=" (nth 1 r-o2)))
+        (print "[SKIP] 16. AArch64 qemu-aarch64 parity: qemu-aarch64 not found"))
+      (if has-nd
+        (on-assert (and (fx= (nth 0 r-w32) 0) (equal (nth 1 r-w32) (nth 1 r-o2)))
+          (cat "Wasm32 node parity mismatch: got=" (nth 1 r-w32) " want=" (nth 1 r-o2)))
+        (print "[SKIP] 16. Wasm32 node parity: node not found"))
+      (on-assert (and (fx= (nth 0 j-x64) 0) (not (on-contains (nth 1 j-x64) "\"air_function\":\"__air_lam_literal-err-msg_rmv\",\"air_function_id\":0,\"hot\":true,\"via_inlined\":[],\"via_inlined_ids\":[],\"kind\":\"fallback\"")))
+        (cat "x86-64 Json literal-err-msg reg_pressure_cap not eliminated: " (nth 1 j-x64)))
+      (on-assert (and (fx= (nth 0 j-a64) 0) (on-contains (nth 1 j-a64) "\"bailout_count\":0"))
+        (cat "AArch64 Json reg_pressure_cap not 0: " (nth 1 j-a64)))
+      (on-assert (and (fx= (nth 0 j-w32) 0) (on-contains (nth 1 j-w32) "\"bailout_count\":0"))
+        (cat "Wasm32 Json reg_pressure_cap not 0: " (nth 1 j-w32)))
+      (on-assert (and (fx= (nth 0 c-a64) 0) (not (on-contains (nth 1 c-a64) "\"reason_code\":\"hot_call_const_dropped\"")))
+        (cat "AArch64 CD hot_call_const_dropped not 0: " (nth 1 c-a64)))
+      (on-assert (and (fx= (nth 0 c-w32) 0) (not (on-contains (nth 1 c-w32) "\"reason_code\":\"hot_call_const_dropped\"")))
+        (cat "Wasm32 CD hot_call_const_dropped not 0: " (nth 1 c-w32)))
+      (print "[PASS] 16. Target-aware LICM cross-target matrix (Wasm32 node + AArch64 qemu + x86-64 -O1/-O2/GC64K/--verify-ir + Json/CD fallback elimination)")
+      t)))
+
+;; Run all 16 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -1395,8 +1488,9 @@
                          (test-round4-barrier-and-graph td)
                          (test-layer1-pass-matrix td)
                          (test-m4b-obj-o1-loopvec-regressions td)
+                         (test-licm-target-aware-matrix td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 15 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 16 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))
