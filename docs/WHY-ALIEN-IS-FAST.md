@@ -350,9 +350,9 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **Zero-alloc HTTP/TLS/RPC/SSR:**
   - 4 `SO_REUSEPORT` ACR acceptors, direct runtime TCP hooks, unpacked exact-URL and dynamic keep-alive loops, O(1) first-byte compiled GET routing, SWAR target/header/URL validation, zero-copy `sendfile`, and compiled flat `DxPlan` HTML streaming into one `!strbuf`.
-  - Dynamic JSON API & HTTP + 10k KV: **444.5k / 457.2k req/s** in short bursts (**1.05x / 1.01x** C `-O3`) and **486.0k / 489.5k req/s** sustained (**1.07x / 1.07x** C `-O3`).
-  - Escaped SSR: **89.1k pages/s** default nursery (**1.25x** C `-O3`) and **104.3k pages/s** at `64 KiB` nursery (**1.47x** C `-O3`, **17.9x** Go).
-  - Binary `ALNR` RPC: **454.9k RPC/s** (**1.03x** C `-O3`).
+  - Dynamic JSON API & HTTP + 10k KV: **473.3k / 473.7k req/s** in short bursts (**1.23x / 1.01x** C `-O3`) and **507.2k / 509.7k req/s** sustained (**1.16x / 1.06x** C `-O3`).
+  - Escaped SSR: **98.9k pages/s** default nursery (**1.16x** C `-O3`) and **120.5k pages/s** at `64 KiB` nursery (**1.42x** C `-O3`, **21.2x** Go).
+  - Binary `ALNR` RPC: **472.1k RPC/s** (**1.13x** C `-O3`).
   - Pure-Alien TLS 1.3 + HTTP/2: **38.5k req/s** (**1.50x** Go); HTTP/3 + QUIC: **29.2k req/s**; Live CDC fan-out: **1.36M deliv/s** at 1k subscribers (**1.65x** Go).
 - **Compile-time MVC + in-process AlienDB:**
   - `defroutes`, `defview`, `defcontroller`, and `defschema` eliminate runtime reflection, hook tables, and ORM serialization; one Writer Actor broadcasts data-only `RepoWriteOp` deltas to local Reader Actors using `AmortizedLease`.
