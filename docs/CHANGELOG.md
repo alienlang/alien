@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **Pure-`.aln` Burn-Down Crosses `-120,000+` Non-`.aln` LOC (`216480c33c`, `ce0be076d9`):** Converted `desktop_e2e_test.mjs` and `desktop_media_v2_e2e.mjs` to pure `.aln` (`-4,352` non-`.aln` LOC, `-2,426` total `tests/` LOC) and consolidated `ext/touch/core/` C11 (`-2,090` non-`.aln` LOC, Mobile cumulative `-34,927` LOC).
 - **Lean 4.36.0 Checked DNS & WebSocket Wire Codecs + Zero-Alloc SWAR Masking (`bc23af80d4`):** Landed `62` public / `155` total Lean 4.36.0 theorems (`78/78` mutants killed) covering checked DNS & WebSocket wire codecs plus zero-alloc SWAR ACR WS masking (clean-room design inspiration: [anthropics/rattle](https://github.com/anthropics/rattle), Anthropic PBC, Apache-2.0).
 - **Stdlib SWAR & `arrow_ipc` Wave 2 (`83aefe418a`, `89990cfaed`, `e9373ec3a4`):** Accelerated CIDR/TSDB/`u64` SWAR lexing (`tsdb -13.54% --wasm-embedded`), shipped `arrow_ipc` Wave 2 (zero-alloc SIMD LZ4 decoder, seam-aligned 2-chunk `pread`, ZSTD LPT), and fixed `asn1`/`nlp_linalg`.
 - **Pure-`.aln` Burn-Down Crosses `-114,000+` Non-`.aln` LOC Retired (`38d641137f`, `0e121aa37b`, `5ae2a5f7f1`, `24383d2a3d`):** Retired `-4,133` C/H LOC in `tests/db_mobile/*.c` (Mobile cumulative `-32,837` LOC), `-1,811` C/H LOC porting `unified_a64`/vTPM/stage1 KVM VMM + `-917` MJS LOC in Browser Wave 3A (OS/XR cumulative `-21,726` LOC), and landed `ml_mobile` Wave D6.
