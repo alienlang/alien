@@ -10,30 +10,14 @@ import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
-  hasLiveFrame,
-  homeHtml,
-  anet5CspConnectAllowed,
-  isUnknownControlReply,
-  raceProxyAttempts,
-  readBoundedBytes,
-  rekeyFormValsForGen,
-  resetFieldForNewHtml,
-  resolveFollowHref,
-  AlienWasm,
-  decodeImageViaMediaWasm,
-  isInlineMediaDataUri,
-  putImageRgbaOnWasm,
-  tryCompileAndValidateWebWasm,
-  tryCompileAndValidateMediaWasm,
-  tryCompileAndValidateJsWasm,
-  REQUIRED_WEB_EXPORTS,
-  REQUIRED_MEDIA_EXPORTS,
-  REQUIRED_JS_EXPORTS,
-  stripChromeBidi,
-  canDispatchPageInput,
-  validateWasmMemoryCeiling,
-  atomicHostCommitFrame,
-  decodeImageViaImgdecWasm,
+  hasLiveFrame, homeHtml, anet5CspConnectAllowed, errorPageWithWasm, planFetchWithWasm,
+  applyLibraryWithFallback, buildDevtoolsReportWithWasm, fetchUrlHtml,
+  isUnknownControlReply, raceProxyAttempts, readBoundedBytes, rekeyFormValsForGen,
+  resetFieldForNewHtml, resolveFollowHref, AlienWasm, decodeImageViaMediaWasm,
+  isInlineMediaDataUri, putImageRgbaOnWasm, tryCompileAndValidateWebWasm,
+  tryCompileAndValidateMediaWasm, tryCompileAndValidateJsWasm, REQUIRED_WEB_EXPORTS,
+  REQUIRED_MEDIA_EXPORTS, REQUIRED_JS_EXPORTS, stripChromeBidi, canDispatchPageInput,
+  validateWasmMemoryCeiling, atomicHostCommitFrame, decodeImageViaImgdecWasm,
   extractInlineMediaViaImgdecWasm,
 } from "../../examples/alien_browser/web/browser_demo.mjs";
 
@@ -222,48 +206,23 @@ async function streamingFieldResetAndUnknownControl() {
 }
 
 function resolveSplitWasms() {
-  let webPath = process.env.ALIEN_WEB_WASM || "examples/alien_browser/web/alien_browser_web.wasm";
-  let imgdecPath = process.env.ALIEN_IMGDEC_WASM || "examples/alien_browser/web/alien_browser_imgdec.wasm";
-  let mediaPath = process.env.ALIEN_MEDIA_WASM || "examples/alien_browser/web/alien_browser_media.wasm";
-  let fullPath = process.env.ALIEN_FULL_WASM || "examples/alien_browser/web/alien_browser.wasm";
   let tmpDir = null;
-  if (!fs.existsSync(webPath) || !fs.existsSync(imgdecPath) || !fs.existsSync(mediaPath) || !fs.existsSync(fullPath)) {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-race-wasm-"));
-    if (!fs.existsSync(webPath)) {
-      webPath = path.join(tmpDir, "ab_web.wasm");
-      execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
-        "--file", "examples/alien_browser/browser_wasm_web.aln", "--out-obj", webPath,
-      ], { stdio: "inherit" });
-    }
-    if (!fs.existsSync(imgdecPath)) {
-      imgdecPath = path.join(tmpDir, "ab_imgdec.wasm");
-      execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call",
-        "--wasm-max-pages", "1024", "--lib-dir", "lib",
-        "--file", "examples/alien_browser/browser_wasm_imgdec.aln", "--out-obj", imgdecPath,
-      ], { stdio: "inherit" });
-    }
-    if (!fs.existsSync(mediaPath)) {
-      mediaPath = path.join(tmpDir, "ab_media.wasm");
-      execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
-        "--file", "examples/alien_browser/browser_wasm_media.aln", "--out-obj", mediaPath,
-      ], { stdio: "inherit" });
-    }
-    if (!fs.existsSync(fullPath)) {
-      fullPath = path.join(tmpDir, "ab_full.wasm");
-      execFileSync("./build/alien", [
-        "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call", "--lib-dir", "lib",
-        "--file", "examples/alien_browser/browser_wasm.aln", "--out-obj", fullPath,
-      ], { stdio: "inherit" });
-    }
-  }
+  const resolveOne = (envKey, defPath, outName, srcFile, extra = []) => {
+    const p = process.env[envKey] || defPath;
+    if (fs.existsSync(p)) return p;
+    if (!tmpDir) tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-race-wasm-"));
+    const out = path.join(tmpDir, outName);
+    execFileSync("./build/alien", [
+      "--target", "wasm32-web", "-O1", "--wasm-strip", "--wasm-compact", "--wasm-no-eh", "--wasm-no-tail-call",
+      ...extra, "--lib-dir", "lib", "--file", srcFile, "--out-obj", out,
+    ], { stdio: "inherit" });
+    return out;
+  };
   return {
-    webPath,
-    imgdecPath,
-    mediaPath,
-    fullPath,
+    webPath: resolveOne("ALIEN_WEB_WASM", "examples/alien_browser/web/alien_browser_web.wasm", "ab_web.wasm", "examples/alien_browser/browser_wasm_web.aln"),
+    imgdecPath: resolveOne("ALIEN_IMGDEC_WASM", "examples/alien_browser/web/alien_browser_imgdec.wasm", "ab_imgdec.wasm", "examples/alien_browser/browser_wasm_imgdec.aln", ["--wasm-max-pages", "1024"]),
+    mediaPath: resolveOne("ALIEN_MEDIA_WASM", "examples/alien_browser/web/alien_browser_media.wasm", "ab_media.wasm", "examples/alien_browser/browser_wasm_media.aln"),
+    fullPath: resolveOne("ALIEN_FULL_WASM", "examples/alien_browser/web/alien_browser.wasm", "ab_full.wasm", "examples/alien_browser/browser_wasm.aln"),
     cleanup: () => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); },
   };
 }
@@ -1674,6 +1633,42 @@ async function readerAiLazyModuleE2e() {
     const hugeSum = ai.summarizeReaderText("<p>Alien browser runs fast. ".repeat(10000) + "</p>", { maxBullets: 2, title: "Huge", wasm: mw });
     assert.equal(hugeSum.ok, true);
     assert.ok(hugeSum.bullets.length >= 1);
+
+    // Wave 2A Pure-Alien shell exports + exact JS-fallback parity & zero-media-fetch regressions (H1/M1/M2/M-new)
+    for (const u of [
+      "https://en.wikipedia.org/wiki/Special:Random", "https://en.wikipedia.org/wiki/File:X.png",
+      "https://en.wikipedia.org/wiki/AC/DC", "https://en.wikipedia.org/wiki/%E0%A4",
+      "https://en.wikipedia.org/wiki/Caf%C3%A9_(x)", "https://user:pw@en.m.wikipedia.org/wiki/WebAssembly?x=1",
+      "https://info.cern.ch/hypertext/WWW/TheProject.html",
+    ]) assert.deepEqual(planFetchWithWasm(null, new URL(u).href), planFetchWithWasm(mw, new URL(u).href), `planner parity: ${u}`);
+    const libArgs = [
+      [{ bookmarks: [["https://a.test", "A2"], ["https://x.test", "X", 9]], history: [["https://h1.test", "H1"]] },
+        { bookmarks: [["https://a.test", "A1"], ["https://b.test", "B1"]], history: [] }, { toggle: ["https://c.test", "C1"], histAdd: ["https://h2.test", "H2"] }, 262112],
+      [null, null, { toggle: ["https://x.test/" + "a".repeat(4005), "T"] }, 262112],
+      [{ bookmarks: [["https://a.test", "A"]], history: [["https://h1.test", "x".repeat(500)], ["https://h2.test", "y".repeat(500)]] }, null, null, 700],
+    ];
+    for (const args of libArgs) assert.deepEqual(applyLibraryWithFallback(null, ...args), applyLibraryWithFallback(mw, ...args));
+    const dtIn = { kind: "html", os: { version: "18.0", wasm_tier: "4-tier-lazy" }, imgdec_on: true, js_on: false, media_on: true, last_frame_ms: 4.5, frames: [2, 10, 4, 8, 6], meta: { boxes: 12, content_h: 480, console_logs: ["ok"] } };
+    assert.deepEqual(buildDevtoolsReportWithWasm(null, dtIn), buildDevtoolsReportWithWasm(mw, dtIn));
+    for (const host of [mw, null]) {
+      const epOk = errorPageWithWasm(host, "https://example.com/<q>", "Err & <1>", "Details", "E_42");
+      assert.ok(epOk.includes("Try again") && epOk.includes("&lt;q&gt;") && epOk.includes("E_42") && !errorPageWithWasm(host, "javascript:alert(1)", "Blocked", "No", "").includes("Try again"));
+    }
+    assert.equal(mw.withStrings(["{bad", "", ""], (s, i, d) => mw.callJson("browser_media_library_apply_json", [...s, ...i, ...d, 256n, 262112n])).ok, false);
+    assert.equal(mw.withStrings(["{}"], (p) => mw.callJson("browser_media_devtools_report_json", p)).ok, true);
+    assert.ok(mw.withStrings([JSON.stringify({ bookmarks: [["https://alien.test", "Alien Docs"]], history: [], tabs: [] }), "webassembly"], (st, q) => mw.callJson("browser_media_omnibox_query_json", [...st, ...q])).some((h) => h.url.includes("WebAssembly")));
+    const f32Planar = mw.withStrings([wav], (b) => mw.callRawBytes("browser_media_decode_audio_f32_planar", b, mw.pcm, 26460 * 4, 4 * 1024 * 1024));
+    const s16Pcm = mw.withStrings([wav], (b) => mw.callRawBytes("browser_media_decode_audio_pcm", b, mw.pcm, 26460 * 2, 4 * 1024 * 1024));
+    assert.ok(f32Planar.length === 26460 * 4 && Math.abs(new Float32Array(f32Planar.buffer, 0, 1)[0] - new DataView(s16Pcm.buffer).getInt16(0, true) / 32768) < 1e-6);
+    const origFetch = globalThis.fetch;
+    let mediaCalls = 0;
+    try {
+      globalThis.fetch = async () => new Response("<!doctype html><title>Hi</title><p>ok</p>", { status: 200, headers: { "content-type": "text/html" } });
+      const fetched = await fetchUrlHtml("https://example.com/", null, null, () => { mediaCalls++; return Promise.reject(new Error("no media")); }, () => null);
+      assert.ok(mediaCalls === 0 && fetched.html.includes("Hi"), "direct HTTP(S) page load must not await/fetch media Wasm");
+    } finally { globalThis.fetch = origFetch; }
+    const demoSrc = fs.readFileSync(path.resolve("examples/alien_browser/web/browser_demo.mjs"), "utf8");
+    assert.ok(/function errDoc\(/.test(demoSrc) && !/async function errDoc\(/.test(demoSrc) && /function updateDevtools\(/.test(demoSrc) && !/async function updateDevtools\(/.test(demoSrc) && demoSrc.includes("browser_omnibox_search_json"));
   } finally {
     cleanup();
   }
