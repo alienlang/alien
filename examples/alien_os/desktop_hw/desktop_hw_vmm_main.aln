@@ -1,0 +1,56 @@
+;;; Pure-Alien entry point for desktop_hw_vmm: parses CLI options, opens /dev/kvm,
+;;; validates and loads the freestanding guest ELF64, and orchestrates KVM execution.
+
+(import desktop_hw_vmm_cli :as cli)
+(import desktop_hw_vmm_interactive :as inter)
+
+;; Run interactive KVM loop polling Pure-Alien socket/script FSM before each KVM_RUN step.
+(def- run-interactive-loop ((ctx int) (is int) (gpu int) (st inter/Ist)) -> i64 !ffi
+  (inter/interactive-poll! is gpu st)
+  (cond
+    ((not (fx= (inter/check-watchdog is) 0)) 1)
+    ((inter/quit-requested? is) 0)
+    (t
+     (let ((s (cli/vmm-step ctx)))
+       (cond
+         ((fx> s 0) 0)
+         ((fx< s 0) 1)
+         (t (run-interactive-loop ctx is gpu st)))))))
+
+;; Load optional --input-script before starting KVM/deadline, then run interactive loop.
+(def- run-interactive-vmm ((ctx int) (entry int) (script-path str)) -> i64 (!io !ffi)
+  (let* ((st0 (inter/ist-new))
+         (loaded (if (fx> (len script-path) 0)
+                   (inter/ist-load-script st0 script-path)
+                   (cons t st0))))
+    (if (not (car loaded))
+      (progn
+        (inter/ist-free st0)
+        (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
+        1)
+      (let ((st (cdr loaded)))
+        (if (not (fx= (cli/vmm-start ctx entry) 0))
+          (progn (inter/ist-free st) 1)
+          (let ((rc (run-interactive-loop ctx (cli/vmm-is-ptr ctx) (cli/vmm-gpu-ptr ctx) st)))
+            (inter/ist-free st)
+            rc))))))
+
+;; Main entry point for desktop_hw_vmm.
+(def main () -> i64 (!io !ffi)
+  (let* ((ctx (cli/ctx-new))
+         (parsed (cli/parse-vmm-args ctx (cdr (sys-argv)))))
+    (if (not (cli/ParseSt-ok parsed))
+      (progn (cli/print-usage) (cli/vmm-finish-and-free ctx 2))
+      (let ((krc (cli/vmm-open-kvm ctx)))
+        (if (not (fx= krc 0))
+          (cli/vmm-finish-and-free ctx krc)
+          (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (cli/vmm-ram-ptr ctx))))
+            (if (< entry 0)
+              (cli/vmm-finish-and-free ctx 1)
+              (let ((is-int (not (fx= (fxand (cli/ParseSt-flags parsed) 64) 0))))
+                (cli/vmm-finish-and-free ctx
+                  (if is-int
+                    (run-interactive-vmm ctx entry (cli/ParseSt-scr parsed))
+                    (if (not (fx= (cli/vmm-start ctx entry) 0))
+                      1
+                      (cli/vmm-run-noninteractive ctx))))))))))))
