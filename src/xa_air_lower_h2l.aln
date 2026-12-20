@@ -19,9 +19,10 @@
 ;; 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 ;; 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
 ;; 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
+;; 15: x64-p (`t` when targeting x86-64, `nil` on AArch64 / Wasm32)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map) nil)))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map) nil t)))
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def- xa-air-h2l-st-vid (st) (vec-ref st 0))
 ;; Read the reversed instruction list accumulated in the currently open AIR-L block.
@@ -80,7 +81,7 @@
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
         data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14)))))
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)))))
 ;; Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
 (def xa-air-h2l-st-u64map (st) (vec-ref (vec-ref st 5) 12))
 ;; Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
@@ -106,6 +107,11 @@
 ;; Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 (def xa-air-h2l-st-set-o2 (st o2-p)
   (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
+;; True when H->L lowering targets x86-64 (neither `tgt-a64` nor `tgt-wasm`).
+(def xa-air-h2l-st-x64-p (st) (vec-ref (vec-ref st 5) 15))
+;; Update the cached x86-64 target flag in cold slot 15.
+(def xa-air-h2l-st-set-x64 (st x64-p)
+  (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 15 x64-p))))
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
   (let ((c (vec-ref st 5)))

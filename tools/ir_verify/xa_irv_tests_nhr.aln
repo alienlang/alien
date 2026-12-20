@@ -1417,6 +1417,9 @@
         (xav-pol-dump "xfn_fpx_n11" 0
           '((0 "xfn_fpx_n11") (16 1 "rt_has_sse41") (28 1 1) (5 "e" 9209) (225 0 0) (0 9209) (4 0 7) (21)))
         "xfn_fpx_n11@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence")
+      (list "fpx-neg-unguarded-pshufb" nil
+        (xav-pol-dump "xfn_fpx_n12" 0 '((0 "xfn_fpx_n12") (156 0 1) (4 0 7) (21)))
+        "xfn_fpx_n12@1: numeric SIMD opcode 156 requires proven rt_has_sse41 guard or byte-grounded CPU feature evidence")
       ;; rt_x64_wr_slow non-CT MIR soundness regressions: raw r10 result, clobbered dead r11, TC/frame arg in r10, lea-rip.
       (list "wrslow-neg-raw-r10-gc-slot" t
         (xav-pol-dump "xfn_wrs_n1" 1
@@ -1519,7 +1522,7 @@
             (0 9103) (215 0 1 2) (0 9104) (4 0 7) (21))))
       (list "fpx-pos-sse41-roundsd-guarded-je" nil
         (xav-pol-dump "xfn_fpx_p4" 0
-          '((0 "xfn_fpx_p4") (16 1 "rt_has_sse41") (28 1 1) (5 "e" 9105) (262 0 1 9) (0 9105) (4 0 7) (21))))
+          '((0 "xfn_fpx_p4") (16 1 "rt_has_sse41") (28 1 1) (5 "e" 9105) (262 0 1 9) (156 0 1) (0 9105) (4 0 7) (21))))
       ;; rt_x64_wr_slow positive controls: frameless pure call + framed preservation of tagged rax/rdi across rt_x64_wr_slow.
       (list "wrslow-pos-frameless-preserves-rax" t
         (xav-pol-dump "xfn_wrs_p1" 0

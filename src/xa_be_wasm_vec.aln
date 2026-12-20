@@ -133,24 +133,29 @@
          (ev (xa-obj-wasm-simd 201 (xa-obj-wasm-local-get tv0 sh)))
          (od (xa-obj-wasm-simd 202 (xa-obj-wasm-local-get tv0 ev))))
     (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 206 od)) (cdr r1))))
-;; Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+;; Lower `v.umulhs`, `v.shr` (including `"wasm-swizzle16"` -> `i8x16.swizzle`), and `v.shl` on 128-bit vectors.
 (def xa-be-wasm-emit-vi32ext (ins op fx mc acc)
   (let* ((args (xa-air-inst-args ins)) (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
-    (if (equal op "v.umulhs")
-      (let* ((a (nth 0 args)) (b (nth 1 args)) (sh (fx+ 32 (xa-air-v-op-arg1 (nth 2 args))))
-             (tv0 (get fx "tv0")) (tv1 (get fx "tv1"))
-             (r0 (xa-be-wasm-vpush2 a b 222 fx mc acc))
-             (c0 (xa-obj-wasm-local-set tv0 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r0)))))
-             (r1 (xa-be-wasm-vpush2 a b 223 fx (cdr r0) c0))
-             (c1 (xa-obj-wasm-local-set tv1 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r1)))))
-             (shuf (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) c1)))
-        (cons (xa-be-wasm-set d0 123 fx shuf) (cdr r1)))
-      (let* ((r (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc))
-             (k (xa-air-v-op-arg1 (nth 1 args)))
-             (i64-p (equal (str (nth 1 (xa-air-v-param-type (car (xa-air-inst-dsts ins))))) "i64"))
-             (code (cond (i64-p (cond ((equal op "v.shr") 205) ((equal op "v.sar") 204) (t 203)))
-                         ((equal op "v.shr") 173) ((equal op "v.sar") 172) (t 171))))
-        (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd code (xa-obj-wasm-i32-const k (car r)))) (cdr r))))))
+    (cond
+      ((and (equal op "v.shr") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "wasm-swizzle16"))
+       (let ((r (xa-be-wasm-vpush2 (nth 0 args) (nth 1 args) 14 fx mc acc)))
+         (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+      ((equal op "v.umulhs")
+       (let* ((a (nth 0 args)) (b (nth 1 args)) (sh (fx+ 32 (xa-air-v-op-arg1 (nth 2 args))))
+              (tv0 (get fx "tv0")) (tv1 (get fx "tv1"))
+              (r0 (xa-be-wasm-vpush2 a b 222 fx mc acc))
+              (c0 (xa-obj-wasm-local-set tv0 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r0)))))
+              (r1 (xa-be-wasm-vpush2 a b 223 fx (cdr r0) c0))
+              (c1 (xa-obj-wasm-local-set tv1 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r1)))))
+              (shuf (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) c1)))
+         (cons (xa-be-wasm-set d0 123 fx shuf) (cdr r1))))
+      (t
+       (let* ((r (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc))
+              (k (xa-air-v-op-arg1 (nth 1 args)))
+              (i64-p (equal (str (nth 1 (xa-air-v-param-type (car (xa-air-inst-dsts ins))))) "i64"))
+              (code (cond (i64-p (cond ((equal op "v.shr") 205) ((equal op "v.sar") 204) (t 203)))
+                          ((equal op "v.shr") 173) ((equal op "v.sar") 172) (t 171))))
+         (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd code (xa-obj-wasm-i32-const k (car r)))) (cdr r)))))))
 ;; Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
 ;; The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
 ;; owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
@@ -1256,28 +1261,65 @@
            (nb1 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
                   (xa-air-list-to-vec ni) (xa-air-blk-term b) (xa-air-blk-attrs b))))
       (xa-be-wasm-prune-dce-pass (cdr blks) uses cm valtbl (cons nb1 acc)))))
+;; True when instruction `ins` is a 16-byte `(vec i8 16)` `v.shufb` byte-permute op.
+(def- xa-be-wasm-vshufb16-inst-p (ins)
+  (and (equal (str (xa-air-inst-op ins)) "v.shufb") (pairp (xa-air-inst-dsts ins))
+       (let ((dty (xa-air-v-param-type (car (xa-air-inst-dsts ins)))))
+         (and (pairp dty) (equal (str (nth 1 dty)) "i8") (equal (nth 2 dty) 16)))))
+;; True when instruction vector `insts[i..n)` contains any 16-byte `v.shufb` instruction.
+(def- xa-be-wasm-has-vshufb16-insts (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-wasm-vshufb16-inst-p (xa-air-v-inst-at insts i)) t)
+    (t (xa-be-wasm-has-vshufb16-insts insts (fx+ i 1) n))))
+;; True when block vector `blks[bi..nb)` contains any 16-byte `v.shufb` instruction.
+(def- xa-be-wasm-has-vshufb16-blks (blks bi nb)
+  (if (fx>= bi nb) nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
+      (if (xa-be-wasm-has-vshufb16-insts insts 0 (xa-air-v-ninsts insts)) t (xa-be-wasm-has-vshufb16-blks blks (fx+ bi 1) nb)))))
+;; Rewrite 16-byte `v.shufb` instructions in `insts[i..n)` to `"v.shr"` carrying `"wasm-swizzle16"`.
+(def- xa-be-wasm-rw-vshufb16-insts (insts i n acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ni (if (xa-be-wasm-vshufb16-inst-p ins)
+                 (xa-air-mk-inst (xa-air-inst-dsts ins) "v.shr" (xa-air-inst-args ins)
+                   (xa-air-inst-facts ins) (xa-air-inst-src ins) (cons "wasm-swizzle16" (xa-air-inst-attrs ins)))
+                 ins)))
+      (xa-be-wasm-rw-vshufb16-insts insts (fx+ i 1) n (cons ni acc)))))
+;; Rewrite all blocks in `blks[bi..nb)` containing 16-byte `v.shufb` instructions.
+(def- xa-be-wasm-rw-vshufb16-blks (blks bi nb acc)
+  (if (fx>= bi nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((b (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts b)) (n (xa-air-v-ninsts insts))
+           (nb1 (if (xa-be-wasm-has-vshufb16-insts insts 0 n)
+                  (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                    (xa-be-wasm-rw-vshufb16-insts insts 0 n nil) (xa-air-blk-term b) (xa-air-blk-attrs b))
+                  b)))
+      (xa-be-wasm-rw-vshufb16-blks blks (fx+ bi 1) nb (cons nb1 acc)))))
+;; Rewrite 16-byte `v.shufb` instructions in `fn` to `"v.shr"` with `"wasm-swizzle16"` attr for `xa-be-wasm-emit-vi32ext`.
+(def- xa-be-wasm-rw-vshufb16-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks)))
+    (if (not (xa-be-wasm-has-vshufb16-blks blks 0 nb)) fn
+      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-be-wasm-rw-vshufb16-blks blks 0 nb nil)
+        (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
 ;; Prune Wasm32 dead sandbox (`TC[320] == 0`) and CPU-feature (`l.cpu.has == 0`) branches and unreachable blocks.
 (def xa-be-wasm-prune-fn (fn)
-  (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks)) (valtbl (xa-air-fn-valtbl fn)))
-    (if (fx<= nb 0)
-      fn
-      (let* ((cm (xa-be-wasm-pconst-blks blks 0 nb (map) valtbl))
-             (fr (if (fx= (map-len cm) 0) (cons nil nil) (xa-be-wasm-prune-fold-blks blks 0 nb cm nil nil))))
-        (if (not (cdr fr))
-          fn
-          (let* ((blks1 (reverse (car fr)))
-                 (bmap (xa-be-wasm-prune-blk-map blks1 (map)))
-                 (seen (xa-be-wasm-prune-reach (list (xa-air-blk-name (car blks1))) (map) bmap))
-                 (kept (xa-be-wasm-prune-keep-blks blks1 seen nil))
-                 (v1 (xa-air-list-to-vec kept))
-                 (u1 (xa-be-wasm-kconst-uses v1 0 (xa-air-v-nblks v1) (map)))
-                 (k2 (xa-be-wasm-prune-dce-pass kept u1 cm valtbl nil))
-                 (v2 (xa-air-list-to-vec k2))
-                 (u2 (xa-be-wasm-kconst-uses v2 0 (xa-air-v-nblks v2) (map)))
-                 (k3 (xa-be-wasm-prune-dce-pass k2 u2 cm valtbl nil)))
-            (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-              (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-list-to-vec k3)
-              valtbl (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))))
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks)) (valtbl (xa-air-fn-valtbl fn))
+         (fn1 (if (fx<= nb 0) fn
+                (let* ((cm (xa-be-wasm-pconst-blks blks 0 nb (map) valtbl))
+                       (fr (if (fx= (map-len cm) 0) (cons nil nil) (xa-be-wasm-prune-fold-blks blks 0 nb cm nil nil))))
+                  (if (not (cdr fr)) fn
+                    (let* ((blks1 (reverse (car fr))) (bmap (xa-be-wasm-prune-blk-map blks1 (map)))
+                           (seen (xa-be-wasm-prune-reach (list (xa-air-blk-name (car blks1))) (map) bmap))
+                           (kept (xa-be-wasm-prune-keep-blks blks1 seen nil)) (v1 (xa-air-list-to-vec kept))
+                           (u1 (xa-be-wasm-kconst-uses v1 0 (xa-air-v-nblks v1) (map)))
+                           (k2 (xa-be-wasm-prune-dce-pass kept u1 cm valtbl nil)) (v2 (xa-air-list-to-vec k2))
+                           (u2 (xa-be-wasm-kconst-uses v2 0 (xa-air-v-nblks v2) (map)))
+                           (k3 (xa-be-wasm-prune-dce-pass k2 u2 cm valtbl nil)))
+                      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                        (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-list-to-vec k3)
+                        valtbl (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))))
+    (xa-be-wasm-rw-vshufb16-fn fn1)))
 ;; True when `ins` is a zero-temp, pure, non-trapping single-result op safe to tree inline at its sole same-block use.
 (def- xa-be-wasm-treeable-op-p (op)
   (xa-be-wasm-str-case op
@@ -1291,11 +1333,12 @@
       "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
      t)
     (else nil)))
-;; Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing.
+;; Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing; allow `i8x16.swizzle`.
 (def- xa-be-wasm-treeable-inst-p (op dty)
-  (and (xa-be-wasm-treeable-op-p op)
-       (not (and (equal op "v.mul") (pairp dty) (equal (str (nth 1 dty)) "i8")))
-       (not (and (or (equal op "v.min") (equal op "v.max")) (pairp dty) (equal (str (nth 1 dty)) "i64")))))
+  (or (and (equal op "v.shr") (pairp dty) (equal (str (nth 1 dty)) "i8") (equal (nth 2 dty) 16))
+      (and (xa-be-wasm-treeable-op-p op)
+           (not (and (equal op "v.mul") (pairp dty) (equal (str (nth 1 dty)) "i8")))
+           (not (and (or (equal op "v.min") (equal op "v.max")) (pairp dty) (equal (str (nth 1 dty)) "i64"))))))
 ;; True when an instruction is a safepoint barrier for expression treeing.
 (def- xa-be-wasm-tree-barrier-p (op)
   (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo") (equal op "h.mv.call")

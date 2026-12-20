@@ -1272,6 +1272,10 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-swizzle4 dst doff src soff perm count-px) -> u8-vec`
   - **Cap:** `pure`
   - **Description:** Permutes 4-byte pixels (`count-px` pixels) using four 3-bit lane selectors packed in `perm` (`0..3` source lane, `4` writes `0x00`, `5` writes `0xff`). Uses AVX2/SSSE3 `vpshufb`/`pshufb` or NEON `tbl` with affine `!u8-vec` FBIP support.
+- **`u8-vec-swizzle16`:**
+  - **Signature:** `(u8-vec-swizzle16 dst doff src soff mask moff) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Overlap-safe 16-byte SIMD byte permutation into `dst[doff..doff+16)` where `src` and `mask` each accept `u8-vec` or `str` (`0 <= doff <= len(dst) - 16`, `0 <= soff <= len(src) - 16`, `0 <= moff <= len(mask) - 16`, overflow-safe bounds checks). Snapshots `S[0..15] = src[soff..soff+16)` and `M[0..15] = mask[moff..moff+16)` before storing `dst[doff + k] = (if (< M[k] 16) S[M[k]] 0)` across all mask bytes `0..255`. Supports affine `!u8-vec` in-place updates (including `src == dst` self-borrow without double-consuming `dst`) and lowers inline on `-O1`/`-O2` via SSSE3 `pshufb` on x86-64, NEON `tbl` on AArch64, and `i8x16.swizzle` on Wasm32 SIMD128 (runtime fallback under `--wasm-no-simd`).
 - **`u8-vec-deinterleave`:**
   - **Signature:** `(u8-vec-deinterleave dst doff dstride src soff ch count-px) -> u8-vec`
   - **Cap:** `pure`
@@ -1420,7 +1424,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
 - **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, `fxmulhi`, and all 25 wrapping `u64` ALU builtins (`u64`, `u64->i64`, `u64-not`, `u64-bswap`, `u64+`..`u64>=`) are modeled bit-exactly (`alien-verify` still rejects them).
-- **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `u8-vec-eq-range`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
+- **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `u8-vec-eq-range`, `u8-vec-swizzle16`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
 - **Errors & bounds:** Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`).
@@ -1611,7 +1615,7 @@ Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII lette
 
 Upstream xxHash (v0.8) XXH32 and XXH64 over `s[start..end)` bit-for-bit without copying (checksums, not cryptographic hashes; wrapped by `compress_xxh` for LZ4/Zstandard):
 - Hashes 4 untagged 32-bit/64-bit lanes per stripe (16 or 32 bytes) with zero tagging or allocation inside the loop (portable across x86-64 and AArch64).
-- Validates `str` (`Expected string`), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
+- Validates `str` or `u8-vec` (`Expected string`; borrows `!u8-vec` read-only without consuming ownership), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
 
 - **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L556):**
   - **Signature:** `(bytes-xxh32 s start end seed)`
