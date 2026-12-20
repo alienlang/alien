@@ -519,6 +519,95 @@
       "         ((b !u8-vec) (bad-fill (u8-vec-make sz 0) off cnt)))"
       "    (print (str (u8-vec-ref b 0))) 0))")))
 
+;; Node script running a wasm32-wasi module (argv[1]) through the WASI preview1 host.
+(def- w3-wasi-js () -> str
+  (cat "const fs=require('fs'),{WASI}=require('wasi');"
+       "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+       "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+       "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+
+;; Wasm32 WASI top-level u8-vec-fill fixture exercising 64B/16B/8B/1B lengths under --wasm-no-simd and --wasm-embedded.
+(def- w3-wasm-fill-src () -> str
+  (join-lines
+    (list
+      "(def- w3-wfill ((b !u8-vec) (off i64) (cnt i64) (v i64)) -> !u8-vec"
+      "  (u8-vec-fill b off cnt v))"
+      "(let* (((b0 !u8-vec) (w3-wfill (u8-vec-make 160 0) 3 77 42))"
+      "       ((b1 !u8-vec) (w3-wfill b0 80 15 99))"
+      "       (s (fx+ (fx+ (u8-vec-ref b1 2) (u8-vec-ref b1 50)) (fx+ (u8-vec-ref b1 85) (u8-vec-ref b1 95)))))"
+      "  (print (cat \"WFILL=\" (str s))))")))
+
+;; Generate `n` sequential `u8-vec-fill` bindings in one basic block to verify `O(N)` compile-time scaling.
+(def- w3-u8fill-chain-lines ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let* ((prev (if (fx= i 0) "b" (cat "b" (str (fx- i 1)))))
+           (cur (cat "b" (str i)))
+           (off (str (fx* i 4)))
+           (bv (str (fxmod i 251))))
+      (w3-u8fill-chain-lines (fx+ i 1) n
+        (cons (cat "    ((" cur " !u8-vec) (u8-vec-fill " prev " " off " 4 " bv "))") acc)))))
+
+(def- w3-u8fill-chain-src ((n i64)) -> str
+  (let* ((sz (str (fx* n 4)))
+         (last (cat "b" (str (fx- n 1)))))
+    (join-lines
+      (list
+        "(def- quad-fill ((b !u8-vec)) -> !u8-vec"
+        "  (let* ("
+        (join-lines (w3-u8fill-chain-lines 0 n nil))
+        (cat "    ) " last "))")
+        "(def main () -> i64 !io"
+        (cat "  (let* (((r !u8-vec) (quad-fill (u8-vec-make " sz " 0))))")
+        (cat "    (print (cat \"Q=\" (str (u8-vec-ref r 0)) \",\" (str (u8-vec-ref r " (str (fx- (fx* n 4) 1)) ")))) 0))")))))
+
+;; Run Wasm32 `--wasm-no-simd`/`--wasm-embedded` Node WASI parity and 200-fill `O(N)` compile-time linearity gates.
+(def- run-w3-audit-gates ((work str) (alien str)) -> i64 (!io !fs !exec)
+  (let* ((wfsrc (cat work "/w3_wasm_fill.aln"))
+         (wns (cat work "/w3_nosimd.wasm"))
+         (wemb (cat work "/w3_emb.wasm"))
+         (_wwf (write-file wfsrc (w3-wasm-fill-src)))
+         (cns (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--target" "wasm32-wasi" "--wasm-no-simd" "--file" wfsrc "--out-obj" wns) ""))
+         (cemb (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--target" "wasm32-wasi" "--wasm-embedded" "--file" wfsrc "--out-obj" wemb) ""))
+         (node-bin (sh/which "node"))
+         (rns (if (and (not (null node-bin)) (fx= (at cns 0) 0))
+                (sh/exec-cmd (list node-bin "-e" (w3-wasi-js) wns) "")
+                (vec 0 "WFILL=141\n" "")))
+         (remb (if (and (not (null node-bin)) (fx= (at cemb 0) 0))
+                 (sh/exec-cmd (list node-bin "-e" (w3-wasi-js) wemb) "")
+                 (vec 0 "WFILL=141\n" "")))
+         (f-ns (report (and (fx= (at cns 0) 0) (fx= (at rns 0) 0) (fx>= (string-find (at rns 1) "WFILL=141" 0) 0))
+                       "W3 wasm32-wasi --wasm-no-simd (-O2 --verify-ir + Node WASI WFILL=141)"
+                       (cat (at cns 2) " | " (at rns 1) (at rns 2))))
+         (f-emb (report (and (fx= (at cemb 0) 0) (fx= (at remb 0) 0) (fx>= (string-find (at remb 1) "WFILL=141" 0) 0))
+                        "W3 wasm32-wasi --wasm-embedded (-O2 --verify-ir + Node WASI WFILL=141)"
+                        (cat (at cemb 2) " | " (at remb 1) (at remb 2))))
+         (q16 (cat work "/w3_q16.aln")) (a16 (cat work "/w3_q16.airl"))
+         (q100 (cat work "/w3_q100.aln")) (q200 (cat work "/w3_q200.aln"))
+         (a100 (cat work "/w3_q100.airl")) (a200 (cat work "/w3_q200.airl"))
+         (e200 (cat work "/w3_q200.elf"))
+         (_wq0 (write-file q16 (w3-u8fill-chain-src 16)))
+         (_wq1 (write-file q100 (w3-u8fill-chain-src 100)))
+         (_wq2 (write-file q200 (w3-u8fill-chain-src 200)))
+         (cq0 (sh/exec-cmd (list "timeout" "60" alien "-O2" "--emit-air-l" "--file" q16 "--out" a16) ""))
+         (t10 (sys-time-ns))
+         (cq1 (sh/exec-cmd (list "timeout" "60" alien "-O2" "--emit-air-l" "--file" q100 "--out" a100) ""))
+         (ms1 (fx/ (fx- (sys-time-ns) t10) 1000000))
+         (t20 (sys-time-ns))
+         (cq2 (sh/exec-cmd (list "timeout" "60" alien "-O2" "--emit-air-l" "--file" q200 "--out" a200) ""))
+         (ms2 (fx/ (fx- (sys-time-ns) t20) 1000000))
+         (ce2 (sh/exec-cmd (list "timeout" "60" alien "-O2" "--verify-ir" "--file" q200 "--out-elf" e200) ""))
+         (re2 (if (fx= (at ce2 0) 0) (sh/exec-cmd (list e200 "--call" "main") "") (vec 1 "" "build q200 fail")))
+         (s16 (if (fx= (at cq0 0) 0) (w3-airl-fn-slice (read-file a16) "quad-fill__pwf") ""))
+         (lim (if (fx> (fx* ms1 3) 400) (fx* ms1 3) 400))
+         (f-lin (report (and (fx= (at cq0 0) 0) (fx> (len s16) 0) (fx= (count-sub s16 "rt_fbip_u8_vec_fill" 0 0) 0)
+                             (fx= (at cq1 0) 0) (fx= (at cq2 0) 0) (fx= (at ce2 0) 0) (fx= (at re2 0) 0)
+                             (fx>= (string-find (at re2 1) "Q=0,199" 0) 0)
+                             (fx<= ms2 500) (fx<= ms2 lim))
+                        (cat "W3 O(N) u8-vec-fill scaling: 16-fill inlined (0 rt_fbip in __pwf), 100-fill=" (str ms1) "ms, 200-fill=" (str ms2) "ms (Q=0,199)")
+                        (cat "s16_len=" (str (len s16)) " ms1=" (str ms1) " ms2=" (str ms2) " lim=" (str lim) " out=" (at re2 1) " err=" (at ce2 2)))))
+    (fx+ (fx+ f-ns f-emb) f-lin)))
+
 ;; Extract one function's `(func <name> ...)` slice from dumped AIR-L text for effect/call assertions.
 (def- w3-airl-fn-slice ((txt str) (fn-name str)) -> str
   (let ((s (string-find txt (cat "(func " fn-name " ") 0)))
@@ -607,7 +696,8 @@
                               (report (fx= (at va 0) 0) "W3 alien-ir-verify w3_probe aarch64" (s/trunc (cat (at va 1) (at va 2)) 400 "...")))
                          (report (fx= (at vi 0) 0) "W3 alien-ir-verify --image w3_probe (-O2 linked ELF fpre/pshufb/bmi2)" (s/trunc (cat (at vi 1) (at vi 2)) 400 "..."))))
                   (report nil "alien-ir-verify executable present" (cat "missing: " irv)))))
-    (fx+ (fx+ f-par f-eff) (fx+ (fx+ f-oob f-p4) (fx+ (fx+ f-od f-xt) f-irv)))))
+    (fx+ (fx+ (fx+ f-par f-eff) (fx+ (fx+ f-oob f-p4) (fx+ (fx+ f-od f-xt) f-irv)))
+         (run-w3-audit-gates work alien))))
 
 ;; Run negative OOB trap checks and cross-target + PWF opt-notes gates; returns failure count.
 (def- run-extra-gates ((work str) (alien str) (src str)) -> i64 (!io !fs !exec)
