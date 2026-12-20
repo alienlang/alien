@@ -1558,7 +1558,8 @@
     ((or (equal nm "rt_b_i32_vec_make") (equal nm "rt_b_i32_vec_from_list")
          (equal nm "rt_b_i32_vec_set") (equal nm "rt_fbip_i32_vec_set") (equal nm "rt_w1d_i32v_copy")) 184)
     ((or (equal nm "rt_b_u8_vec_make") (equal nm "rt_w1d_u8_vec_make_uninit") (equal nm "rt_b_u8_vec_from_list")
-         (equal nm "rt_b_u8_vec_set") (equal nm "rt_fbip_u8_vec_set") (equal nm "rt_w1d_u8v_copy")) 248)
+         (equal nm "rt_b_u8_vec_set") (equal nm "rt_fbip_u8_vec_set")
+         (equal nm "rt_b_u8_vec_swizzle16") (equal nm "rt_fbip_u8_vec_swizzle16") (equal nm "rt_w1d_u8v_copy")) 248)
     ((xa-set-has nm " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 ") 208)
     (t 0)))
 ;; Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag).

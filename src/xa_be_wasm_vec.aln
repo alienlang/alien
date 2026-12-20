@@ -1261,21 +1261,23 @@
            (nb1 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
                   (xa-air-list-to-vec ni) (xa-air-blk-term b) (xa-air-blk-attrs b))))
       (xa-be-wasm-prune-dce-pass (cdr blks) uses cm valtbl (cons nb1 acc)))))
-;; Prune Wasm32 dead sandbox (`TC[320] == 0`) and CPU-feature (`l.cpu.has == 0`) branches and unreachable blocks.
-;; Rewrite 16-byte `v.shufb` instructions in `fn` to `"v.shr"` with `"wasm-swizzle16"` attr for `xa-be-wasm-emit-vi32ext`.
+;; True when instruction `ins` is a 16-byte `(vec i8 16)` `v.shufb` byte-permute op.
 (def- xa-be-wasm-vshufb16-inst-p (ins)
   (and (equal (str (xa-air-inst-op ins)) "v.shufb") (pairp (xa-air-inst-dsts ins))
        (let ((dty (xa-air-v-param-type (car (xa-air-inst-dsts ins)))))
          (and (pairp dty) (equal (str (nth 1 dty)) "i8") (equal (nth 2 dty) 16)))))
+;; True when instruction vector `insts[i..n)` contains any 16-byte `v.shufb` instruction.
 (def- xa-be-wasm-has-vshufb16-insts (insts i n)
   (cond
     ((fx>= i n) nil)
     ((xa-be-wasm-vshufb16-inst-p (xa-air-v-inst-at insts i)) t)
     (t (xa-be-wasm-has-vshufb16-insts insts (fx+ i 1) n))))
+;; True when block vector `blks[bi..nb)` contains any 16-byte `v.shufb` instruction.
 (def- xa-be-wasm-has-vshufb16-blks (blks bi nb)
   (if (fx>= bi nb) nil
     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
       (if (xa-be-wasm-has-vshufb16-insts insts 0 (xa-air-v-ninsts insts)) t (xa-be-wasm-has-vshufb16-blks blks (fx+ bi 1) nb)))))
+;; Rewrite 16-byte `v.shufb` instructions in `insts[i..n)` to `"v.shr"` carrying `"wasm-swizzle16"`.
 (def- xa-be-wasm-rw-vshufb16-insts (insts i n acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -1284,6 +1286,7 @@
                    (xa-air-inst-facts ins) (xa-air-inst-src ins) (cons "wasm-swizzle16" (xa-air-inst-attrs ins)))
                  ins)))
       (xa-be-wasm-rw-vshufb16-insts insts (fx+ i 1) n (cons ni acc)))))
+;; Rewrite all blocks in `blks[bi..nb)` containing 16-byte `v.shufb` instructions.
 (def- xa-be-wasm-rw-vshufb16-blks (blks bi nb acc)
   (if (fx>= bi nb) (xa-air-list-to-vec (reverse acc))
     (let* ((b (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts b)) (n (xa-air-v-ninsts insts))
@@ -1292,12 +1295,14 @@
                     (xa-be-wasm-rw-vshufb16-insts insts 0 n nil) (xa-air-blk-term b) (xa-air-blk-attrs b))
                   b)))
       (xa-be-wasm-rw-vshufb16-blks blks (fx+ bi 1) nb (cons nb1 acc)))))
+;; Rewrite 16-byte `v.shufb` instructions in `fn` to `"v.shr"` with `"wasm-swizzle16"` attr for `xa-be-wasm-emit-vi32ext`.
 (def- xa-be-wasm-rw-vshufb16-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks)))
     (if (not (xa-be-wasm-has-vshufb16-blks blks 0 nb)) fn
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
         (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-be-wasm-rw-vshufb16-blks blks 0 nb nil)
         (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
+;; Prune Wasm32 dead sandbox (`TC[320] == 0`) and CPU-feature (`l.cpu.has == 0`) branches and unreachable blocks.
 (def xa-be-wasm-prune-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks)) (valtbl (xa-air-fn-valtbl fn))
          (fn1 (if (fx<= nb 0) fn
