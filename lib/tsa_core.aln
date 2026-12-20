@@ -163,24 +163,27 @@
            (qt-rows (dot4 out a b r c k m0 0 n (fx+ (fx* r m0) c) 0.0 0.0 0.0 0.0) a b n k m0 r (fx+ c 4)))
           (t (qt-rows (dot1 out a b r c k m0 0 n (fx+ (fx* r m0) c) 0.0) a b n k m0 r (fx+ c 1)))))
 
-  ;; Row j of Q'Y from column q of Q: out[j][c] = sum_t q[t] * y[t][c], with the sums and products of c/mat-t-mul.
-  (def- qt-row ((out !f64-vec) (q &f64-vec) (y f64-vec) (n i64) (m0 i64) (j i64) (c i64)) -> !f64-vec
-    (let ((o (fx+ (fx* j m0) c)))
-      (cond ((fx>= c m0) out)
-            ((fx<= (fx+ c 6) m0) (qt-row (dot6 out q y 0 c 1 m0 0 n o 0.0 0.0 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 6)))
-            ((fx<= (fx+ c 4) m0) (qt-row (dot4 out q y 0 c 1 m0 0 n o 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 4)))
-            (t (qt-row (dot1 out q y 0 c 1 m0 0 n o 0.0) q y n m0 j (fx+ c 1))))))
-
   ;; Copies column j of row-major n x k panel x into out[0..n-1] (O(1) Wasm32 stack).
   (def- column-copy! ((x f64-vec) (out !f64-vec) (i i64) (j i64) (n i64) (k i64)) -> !f64-vec
     (if (fx>= i n) out
       (column-copy! x (f64-vec-set out i (f64-vec-ref x (fx+ j (fx* i k)))) (fx+ i 1) j n k)))
 
-  ;; Scans the maximum absolute value of copied column vector col[0..n).
-  (def- column-max-abs ((col &f64-vec) (i i64) (n i64) (best f64)) -> f64
+  ;; 8-wide %zmm minimum reduction over col[0..n).
+  (def- col-min-zmm ((col &f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (fx>= i n) best
-      (let* ((v (f64-vec-ref col i)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
-        (column-max-abs col (fx+ i 1) n (if (f64> a best) a best)))))
+      (let ((v (f64-vec-ref col i)))
+        (col-min-zmm col (fx+ i 1) n (if (f64< v best) v best)))))
+
+  ;; 8-wide %zmm maximum reduction over col[0..n).
+  (def- col-max-zmm ((col &f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((v (f64-vec-ref col i)))
+        (col-max-zmm col (fx+ i 1) n (if (f64> v best) v best)))))
+
+  ;; Scans the maximum absolute value of copied column vector col[0..n) via 8-wide %zmm min/max reductions.
+  (def- column-max-abs ((col &f64-vec) (n i64)) -> f64
+    (let* ((lo (col-min-zmm col 0 n 0.0)) (hi (col-max-zmm col 0 n 0.0)) (alo (f64- 0.0 lo)))
+      (if (f64> alo hi) alo hi)))
 
   ;; Applies reflectors i..limit-1 to col by AVX dot and axpy, skipping zero coefficients as d/qr's band does.
   (def- reflect-up ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
@@ -191,18 +194,14 @@
             (if (f64= sc 0.0) (reflect-up col vs taus (fx+ i 1) limit)
               (reflect-up (f64-vec-axpy sc vi col) vs taus (fx+ i 1) limit)))))))
 
-  ;; The same reflectors from i down to 0, which turn a unit vector into a column of Q.
-  (def- reflect-down ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64)) -> !f64-vec
-    (if (fx< i 0) col
-      (let ((tau (f64-vec-ref taus i)))
-        (if (f64= tau 0.0) (reflect-down col vs taus (fx- i 1))
-          (let* ((vi (at vs i)) (sc (f64* tau (f64-vec-dot vi col))))
-            (if (f64= sc 0.0) (reflect-down col vs taus (fx- i 1))
-              (reflect-down (f64-vec-axpy sc vi col) vs taus (fx- i 1))))))))
-
   ;; Copies col[0..j) into column j of the row-major k x k R.
   (def- r-column ((upper !f64-vec) (col &f64-vec) (i i64) (j i64) (k i64)) -> !f64-vec
     (if (fx>= i j) upper (r-column (f64-vec-set upper (fx+ (fx* i k) j) (f64-vec-ref col i)) col (fx+ i 1) j k)))
+
+  ;; Copies the top k lanes of reflected column q into column c of row-major k x m0 rhs.
+  (def- write-rhs-col ((out !f64-vec) (q &f64-vec) (c i64) (m0 i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) out
+      (write-rhs-col (f64-vec-set out (fx+ (fx* i m0) c) (f64-vec-ref q i)) q c m0 (fx+ i 1) k)))
 
   ;; Stores +0.0 in col[i..j), four lanes per step.
   (def- clear-lanes ((col !f64-vec) (i i64) (j i64)) -> !f64-vec
@@ -220,24 +219,24 @@
   (def- finite-lanes? ((v &f64-vec)) -> bool
     (let ((s (f64-vec-sum v))) (or (f64= (f64- s s) 0.0) (finite-from? v 0 (len v)))))
 
-  ;; Rows j..k-1 of Q'Y: column j of Q is the unit vector e_j taken through reflectors j..0, built in one reused zero
-  ;; buffer and folded into row j; None if a lane of Q is not finite (d/qr then fails).
-  (def- qty-rows ((out !f64-vec) (buf !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (y f64-vec) (j i64) (n i64) (k i64)
-                  (m0 i64)) -> (r/Option f64-vec)
-    (if (fx>= j k) (r/Some out)
-      (let (((q !f64-vec) (reflect-down (f64-vec-set buf j 1.0) vs taus j)))
+  ;; Applies Householder reflectors directly to each of the m0 columns of Y to form Q'Y without materializing Q.
+  (def- qty-apply ((out !f64-vec) (buf !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (y f64-vec) (c i64) (n i64) (k i64)
+                   (m0 i64)) -> (r/Option f64-vec)
+    (if (fx>= c m0) (r/Some out)
+      (let* (((b1 !f64-vec) (column-copy! y buf 0 c n m0))
+             ((q !f64-vec) (reflect-up b1 vs taus 0 k)))
         (if (not (finite-lanes? q)) (r/None)
-          (let (((out !f64-vec) (qt-row out q y n m0 j 0))) (qty-rows out (clear-lanes q 0 n) vs taus y (fx+ j 1) n k m0))))))
+          (qty-apply (write-rhs-col out q c m0 0 k) q vs taus y (fx+ c 1) n k m0)))))
 
   ;; Strictly self-tail-recursive unscaled left-looking Householder QR of row-major n x k panel x (O(1) Wasm32 stack).
-  ;; Matches d/qr's unscaled path for k <= 64 bit-for-bit; returns None whenever d/qr would scale or fail.
+  ;; Applies reflectors directly to Y in O(k*n*m0) time (no explicit Q materialization); returns None when d/qr scales or fails.
   (def- qr-sweep ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (j i64) (n i64) (k i64)
                   (m0 i64)) -> (r/Option (pair f64-vec f64-vec))
     (if (fx>= j k)
-      (match (qty-rows (f64-vec-make (fx* k m0) 0.0) (f64-vec-make n 0.0) vs taus y 0 n k m0)
+      (match (qty-apply (f64-vec-make (fx* k m0) 0.0) (f64-vec-make n 0.0) vs taus y 0 n k m0)
         ((r/Some rhs) (r/Some (cons rhs upper))) (_ (r/None)))
       (let* (((col0 !f64-vec) (column-copy! x (f64-vec-make n 0.0) 0 j n k))
-             (peak (column-max-abs col0 0 n 0.0)))
+             (peak (column-max-abs col0 n)))
         (if (not (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))) (r/None)
           (let* (((col !f64-vec) (reflect-up col0 vs taus 0 j)) ((upper1 !f64-vec) (r-column upper col 0 j k))
                  ((vj0 !f64-vec) (clear-lanes col 0 j)) (ss (f64-vec-dot vj0 vj0)))

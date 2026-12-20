@@ -11,7 +11,7 @@
           dec-txt-fast txt-list-len emit-txt-strs
           dns-frame-tcp-fast dns-unframe-tcp-at-fast dns-unframe-tcp-all-fast enc-code-err
           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
-          valid-wire-labels-fast? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
+          valid-wire-labels-fast? valid-wire-full? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
           CompTab comp-tab-new comp-plan-wire comp-record-wire emit-planned-name)
 
   ;; Appends a big-endian uint16 to sb inline (caller has checked room).
@@ -358,6 +358,40 @@
         (cond ((fx= b 0) (fx= (fx+ i 1) n))
               ((fx<= b 63) (and (fx< (fx+ (fx+ i 1) b) n) (valid-wire-labels-loop w (fx+ (fx+ i 1) b) n)))
               (t nil)))))
+  ;; Frameless whole-string RFC 1035 wire-name validator (i=0, n=len(w) enables BCE on all 5 inline label loads).
+  (def valid-wire-full? ((w str)) -> bool
+    (let ((n (string-length w)))
+      (if (or (fx< n 1) (fx> n 255)) nil
+        (let ((b0 (byte w 0)))
+          (cond
+            ((fx= b0 0) (fx= n 1))
+            ((fx> b0 63) nil)
+            (t (let ((p1 (fx+ 1 b0)))
+                 (if (fx>= p1 n) nil
+                   (let ((b1 (byte w p1)))
+                     (cond
+                       ((fx= b1 0) (fx= (fx+ p1 1) n))
+                       ((fx> b1 63) nil)
+                       (t (let ((p2 (fx+ (fx+ p1 1) b1)))
+                            (if (fx>= p2 n) nil
+                              (let ((b2 (byte w p2)))
+                                (cond
+                                  ((fx= b2 0) (fx= (fx+ p2 1) n))
+                                  ((fx> b2 63) nil)
+                                  (t (let ((p3 (fx+ (fx+ p2 1) b2)))
+                                       (if (fx>= p3 n) nil
+                                         (let ((b3 (byte w p3)))
+                                           (cond
+                                             ((fx= b3 0) (fx= (fx+ p3 1) n))
+                                             ((fx> b3 63) nil)
+                                             (t (let ((p4 (fx+ (fx+ p3 1) b3)))
+                                                  (if (fx>= p4 n) nil
+                                                    (let ((b4 (byte w p4)))
+                                                      (cond
+                                                        ((fx= b4 0) (fx= (fx+ p4 1) n))
+                                                        ((fx> b4 63) nil)
+                                                        (t (let ((p5 (fx+ (fx+ p4 1) b4)))
+                                                             (and (fx< p5 n) (valid-wire-labels-loop w p5 n)))))))))))))))))))))))))))))
   ;; Non-recursive frameless 5-label RFC 1035 wire-name validator (handles 1..5 labels inline, incl. 5-label SRV targets).
   (def valid-wire-labels-fast? ((w str) (i i64) (n i64)) -> bool
     (if (or (fx< i 0) (fx> n (len w)) (fx>= i n)) nil
