@@ -553,12 +553,314 @@ static int daemon_mode(const char *daemon, const char *tool, const char *src, co
     return fails ? 1 : 0;
 }
 
+static int http_raw_status(unsigned port, const uint8_t *req, size_t len, char *out, size_t cap) {
+    int fd = dial(port);
+    if (fd < 0) return 0;
+    int ok = wr_all(fd, req, len);
+    size_t n = 0;
+    while (ok && n + 1 < cap) {
+        int r = rd_all(fd, (uint8_t *)out + n, 1, 2000);
+        if (r != 1) break;
+        n++;
+        if (n >= 2 && out[n - 2] == '\r' && out[n - 1] == '\n') break;
+    }
+    out[n] = 0;
+    close(fd);
+    return ok && n > 0;
+}
+
+/* Host malformed-AMBC (-22), U64 seq (>2^60), FIFO key, 16-RST eviction, concurrent slow-client bound, HTTP 400/403. */
+static int hardening_mode(const char *tool, const char *ambc_path, const char *dir) {
+    char line[256], keyp[512], badp[512], fifop[512], htmlp[512], jsonp[512];
+    snprintf(fifop, sizeof(fifop), "%s/key.fifo", dir);
+    unlink(fifop);
+    int f_ok = mkfifo(fifop, 0600) == 0;
+    char *fargv[] = {(char *)tool, "push-hub", "0", "--key", fifop, NULL};
+    int64_t ft0 = ns_now();
+    Proc fp = spawn(fargv);
+    int frc = fp.pid > 0 ? wait_exit(fp.pid, 2000) : -1;
+    int64_t fms = (ns_now() - ft0) / 1000000;
+    if (fp.in >= 0) close(fp.in);
+    if (fp.out >= 0) close(fp.out);
+    CHECK(f_ok && frc == 1 && fms < 1000, "FIFO --key is refused without deadlock (<1s)");
+
+    /* Malformed 80-byte AMBC fails initial mount AND returns authenticated -22 on reload; U64 seq > 2^60 succeeds. */
+    uint8_t bad_ambc[80];
+    memcpy(bad_ambc, "AMBC", 4);
+    memset(bad_ambc + 4, 0xFF, 44);
+    am_sha256(bad_ambc, 48, bad_ambc + 48);
+    snprintf(badp, sizeof(badp), "%s/bad.ambc", dir);
+    snprintf(keyp, sizeof(keyp), "%s/host.key", dir);
+    uint8_t hkey[32];
+    rnd(hkey, sizeof(hkey));
+    FILE *bf = fopen(badp, "wb"), *kf = fopen(keyp, "wb");
+    int w_ok = bf && fwrite(bad_ambc, 1, sizeof(bad_ambc), bf) == sizeof(bad_ambc) &&
+               kf && fwrite(hkey, 1, sizeof(hkey), kf) == sizeof(hkey);
+    if (bf) fclose(bf);
+    if (kf) fclose(kf);
+    chmod(keyp, 0600);
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int bound = lfd >= 0 && bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(lfd, 4) == 0;
+    socklen_t slen = sizeof(sa);
+    unsigned hport = (bound && getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0) ? ntohs(sa.sin_port) : 0;
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", hport);
+    char *bm_argv[] = {(char *)tool, "host", pstr, badp, keyp, NULL};
+    Proc bmp = spawn(bm_argv);
+    int bmrc = bmp.pid > 0 ? wait_exit(bmp.pid, 3000) : -1;
+    if (bmp.in >= 0) close(bmp.in);
+    if (bmp.out >= 0) close(bmp.out);
+    CHECK(w_ok && hport > 0 && bmrc == 1, "host refuses malformed 80-byte AMBC on initial mount");
+
+    FILE *af = fopen(ambc_path, "rb");
+    size_t good_len = 0;
+    uint8_t *good_ambc = NULL;
+    if (af) {
+        fseek(af, 0, SEEK_END);
+        long gn = ftell(af);
+        fseek(af, 0, SEEK_SET);
+        if (gn > 0 && (good_ambc = malloc((size_t)gn)) != NULL && fread(good_ambc, 1, (size_t)gn, af) == (size_t)gn)
+            good_len = (size_t)gn;
+        fclose(af);
+    }
+    char *h_argv[] = {(char *)tool, "host", pstr, (char *)ambc_path, keyp, NULL};
+    Proc hp = spawn(h_argv);
+    int cfd = (bound && hp.pid > 0) ? accept(lfd, NULL, NULL) : -1;
+    int host_ok = cfd >= 0 && good_len >= 80;
+    if (host_ok) {
+        uint8_t nh[16], nc[16], req[60], rep[36], want[32], dg[32];
+        /* Round 1: malformed 80-byte AMBC -> authenticated -22 */
+        host_ok = rd_all(cfd, nh, 16, 3000) == 1;
+        rnd(nc, 16);
+        am_sha256(bad_ambc, sizeof(bad_ambc), dg);
+        uint8_t c2h[16 + 16 + 16 + 8 + 4 + 32];
+        memcpy(c2h, "AM-RELOAD-C2H-V1", 16);
+        memcpy(c2h + 16, nh, 16);
+        memcpy(c2h + 32, nc, 16);
+        w64(c2h + 48, 1ULL);
+        w32(c2h + 56, (uint32_t)sizeof(bad_ambc));
+        memcpy(c2h + 60, dg, 32);
+        memcpy(req, nc, 16);
+        w64(req + 16, 1ULL);
+        w32(req + 24, (uint32_t)sizeof(bad_ambc));
+        am_hmac_sha256(hkey, 32, c2h, sizeof(c2h), req + 28);
+        host_ok = host_ok && wr_all(cfd, req, 60) && wr_all(cfd, bad_ambc, sizeof(bad_ambc)) &&
+                  rd_all(cfd, rep, 36, 3000) == 1;
+        int32_t st1 = (int32_t)u32le(rep);
+        uint8_t h2c[16 + 16 + 16 + 8 + 4];
+        memcpy(h2c, "AM-RELOAD-H2C-V1", 16);
+        memcpy(h2c + 16, nh, 16);
+        memcpy(h2c + 32, nc, 16);
+        w64(h2c + 48, 1ULL);
+        w32(h2c + 56, (uint32_t)st1);
+        am_hmac_sha256(hkey, 32, h2c, sizeof(h2c), want);
+        host_ok = host_ok && st1 == -22 && memcmp(rep + 4, want, 32) == 0;
+        /* Round 2: valid AMBC with U64 seq > 2^60 after rollback -> authenticated 0 */
+        uint64_t big_seq = (1ULL << 62) + 7ULL;
+        host_ok = host_ok && rd_all(cfd, nh, 16, 3000) == 1;
+        rnd(nc, 16);
+        am_sha256(good_ambc, good_len, dg);
+        memcpy(c2h + 16, nh, 16);
+        memcpy(c2h + 32, nc, 16);
+        w64(c2h + 48, big_seq);
+        w32(c2h + 56, (uint32_t)good_len);
+        memcpy(c2h + 60, dg, 32);
+        memcpy(req, nc, 16);
+        w64(req + 16, big_seq);
+        w32(req + 24, (uint32_t)good_len);
+        am_hmac_sha256(hkey, 32, c2h, sizeof(c2h), req + 28);
+        host_ok = host_ok && wr_all(cfd, req, 60) && wr_all(cfd, good_ambc, good_len) &&
+                  rd_all(cfd, rep, 36, 3000) == 1;
+        int32_t st2 = (int32_t)u32le(rep);
+        memcpy(h2c + 16, nh, 16);
+        memcpy(h2c + 32, nc, 16);
+        w64(h2c + 48, big_seq);
+        w32(h2c + 56, (uint32_t)st2);
+        am_hmac_sha256(hkey, 32, h2c, sizeof(h2c), want);
+        host_ok = host_ok && st2 == 0 && memcmp(rep + 4, want, 32) == 0;
+    }
+    if (cfd >= 0) close(cfd);
+    if (lfd >= 0) close(lfd);
+    if (hp.pid > 0) wait_exit(hp.pid, 3000);
+    if (hp.in >= 0) close(hp.in);
+    if (hp.out >= 0) close(hp.out);
+    free(good_ambc);
+    CHECK(host_ok, "host rejects malformed 80-byte AMBC reload with -22, rolls back, accepts U64 seq > 2^60");
+
+    /* 16 TCP RST (SO_LINGER {1,0}) clients evicted cleanly -> 17th client connects & receives frame;
+     * 4 stalled slow clients evicted concurrently within <= 250 ms. */
+    snprintf(keyp, sizeof(keyp), "%s/rst.key", dir);
+    char *pargv[] = {(char *)tool, "push-hub", "0", "--key-out", keyp, NULL};
+    Proc hub = spawn(pargv);
+    unsigned pport = 0;
+    uint8_t pkey[32];
+    int hub_up = hub.pid > 0 && rd_line(hub.out, line, sizeof(line), 3000) &&
+                 sscanf(line, "LISTEN %u", &pport) == 1 && read_key(keyp, pkey);
+    int rst_ok = hub_up;
+    for (int i = 0; i < 16 && rst_ok; ++i) {
+        Cli c;
+        if (auth(pport, pkey, ZSID, 0, &c) < 0 || !expect_sync(&c, 0)) { rst_ok = 0; break; }
+        struct linger lg = {1, 0};
+        setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        close(c.fd);
+    }
+    sleep_ms(30);
+    Cli c17;
+    const uint8_t p4[4] = {'A', 'B', 'C', 'D'};
+    rst_ok = rst_ok && auth(pport, pkey, ZSID, 0, &c17) >= 0 && expect_sync(&c17, 0) &&
+             push(&hub, K_FULL, 1, p4, 4, NULL, 0) == 1 && expect(&c17, K_FULL, 1, p4, 4);
+    cli_close(&c17);
+    CHECK(rst_ok, "16 TCP RST clients are evicted cleanly so a 17th client connects and receives frames");
+
+    Cli slows[4], fast;
+    int slow_ok = hub_up;
+    for (int i = 0; i < 4 && slow_ok; ++i) {
+        slow_ok = auth(pport, pkey, ZSID, 0, &slows[i]) >= 0 && expect(&slows[i], K_FULL, 1, p4, 4) &&
+                  expect_sync(&slows[i], 1);
+    }
+    slow_ok = slow_ok && auth(pport, pkey, ZSID, 0, &fast) >= 0 && expect(&fast, K_FULL, 1, p4, 4) &&
+              expect_sync(&fast, 1);
+    size_t big_n = 4U * 1024U * 1024U;
+    uint8_t *big = malloc(big_n);
+    if (big) memset(big, 0x42, big_n);
+    int evicted = 0;
+    int64_t max_ms = 0;
+    for (uint64_t seq = 2; seq <= 6 && slow_ok && big; ++seq) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "P 1 %llu %zu\n", (unsigned long long)seq, big_n);
+        int64_t t0 = ns_now();
+        if (!wr_all(hub.in, cmd, strlen(cmd)) || !wr_all(hub.in, big, big_n)) { slow_ok = 0; break; }
+        /* Drain fast client directly so fast client never stalls while slow clients saturate buffers. */
+        uint8_t fhdr[HDR], ftag[TAG];
+        int fok = rd_all(fast.fd, fhdr, HDR, 3000) == 1 && u32le(fhdr + 13) == big_n;
+        size_t got = 0;
+        while (fok && got < big_n) {
+            size_t want_n = big_n - got > 65536 ? 65536 : big_n - got;
+            fok = rd_all(fast.fd, big, want_n, 3000) == 1;
+            got += want_n;
+        }
+        fok = fok && rd_all(fast.fd, ftag, TAG, 3000) == 1;
+        int sent = -1;
+        if (!fok || !rd_line(hub.out, line, sizeof(line), 3000) || sscanf(line, "OK %d", &sent) != 1) {
+            slow_ok = 0;
+            break;
+        }
+        int64_t dt = (ns_now() - t0) / 1000000;
+        if (dt > max_ms) max_ms = dt;
+        if (sent == 1) { evicted = 1; break; }
+    }
+    free(big);
+    for (int i = 0; i < 4; ++i) cli_close(&slows[i]);
+    cli_close(&fast);
+    if (hub_up) {
+        (void)wr_all(hub.in, "Q\n", 2);
+        wait_exit(hub.pid, 3000);
+        close(hub.in);
+        close(hub.out);
+    }
+    CHECK(slow_ok && evicted && max_ms < 250, "4 stalled slow clients evicted concurrently in <250ms");
+
+    /* devtools-http strict 400 vs 403 checks */
+    snprintf(htmlp, sizeof(htmlp), "%s/idx.html", dir);
+    snprintf(jsonp, sizeof(jsonp), "%s/snap.json", dir);
+    write_file(htmlp, "<h1>ok</h1>");
+    write_file(jsonp, "{\"ok\":true}");
+    char *dargv[] = {(char *)tool, "devtools-http", "0", htmlp, jsonp, NULL};
+    Proc dp = spawn(dargv);
+    unsigned dport = 0;
+    int http_ok = dp.pid > 0 && rd_line(dp.out, line, sizeof(line), 3000) &&
+                  sscanf(line, "LISTEN %u", &dport) == 1 && dport > 0;
+    char st[128];
+    const uint8_t nul_req[] = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Nul: a\0b\r\n\r\n";
+    const char *bad_reqs[] = {
+        "GET / NOT-HTTP\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\nX-Bare: lf\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n",
+        "POST /api/scrub?turn=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://localhost\r\n\r\n",
+    };
+    http_ok = http_ok && http_raw_status(dport, nul_req, sizeof(nul_req) - 1, st, sizeof(st)) && strstr(st, "400 Bad Request");
+    for (size_t i = 0; i < sizeof(bad_reqs) / sizeof(bad_reqs[0]) && http_ok; ++i) {
+        http_ok = http_raw_status(dport, (const uint8_t *)bad_reqs[i], strlen(bad_reqs[i]), st, sizeof(st)) &&
+                  strstr(st, "400 Bad Request") != NULL;
+    }
+    const char *forbid = "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    http_ok = http_ok && http_raw_status(dport, (const uint8_t *)forbid, strlen(forbid), st, sizeof(st)) &&
+              strstr(st, "403 Forbidden") != NULL;
+    if (dp.pid > 0) {
+        (void)wr_all(dp.in, "Q\n", 2);
+        wait_exit(dp.pid, 3000);
+        close(dp.in);
+        close(dp.out);
+    }
+    CHECK(http_ok, "devtools-http returns 400 on bad request-line/missing-Host/NUL/bare-LF/dup-Host/bad-port and 403 on non-loopback Host");
+
+    /* Preserved-mtime same-size atomic replace detection + gap catch-up without snapshot closes client. */
+    char wp[512], wtmp[512], wkeyp[512];
+    snprintf(wp, sizeof(wp), "%s/watch_mtime.aln", dir);
+    snprintf(wtmp, sizeof(wtmp), "%s/watch_mtime.tmp", dir);
+    snprintf(wkeyp, sizeof(wkeyp), "%s/watch_mtime.key", dir);
+    write_file(wp, "alpha_1111");
+    struct timespec old_ts[2];
+    old_ts[0].tv_sec = time(NULL) - 10;
+    old_ts[0].tv_nsec = 0;
+    old_ts[1] = old_ts[0];
+    (void)utimensat(AT_FDCWD, wp, old_ts, 0);
+    char *wargv[] = {(char *)tool, "push-hub", "0", "--watch", wp, "--key-out", wkeyp, NULL};
+    Proc wh = spawn(wargv);
+    unsigned wport = 0;
+    uint8_t wkey[32];
+    int wh_up = wh.pid > 0 && rd_line(wh.out, line, sizeof(line), 3000) &&
+                sscanf(line, "LISTEN %u", &wport) == 1 && read_key(wkeyp, wkey);
+    int mtime_ok = wh_up;
+    if (mtime_ok) {
+        write_file(wtmp, "bravo_2222");
+        (void)utimensat(AT_FDCWD, wtmp, old_ts, 0);
+        mtime_ok = rename(wtmp, wp) == 0 && rd_line(wh.out, line, sizeof(line), 800) && strncmp(line, "W ", 2) == 0;
+    }
+    CHECK(mtime_ok, "watcher detects preserved-mtime same-size atomic replace via periodic hash recheck");
+
+    /* Push 70 DELTA frames without any snapshot -> ring evicts floor > 0 with snap=NULL;
+     * a new client that needs frames below floor must be closed rather than silently skipping a gap. */
+    int gap_ok = wh_up;
+    const uint8_t d1[2] = {'d', '1'};
+    for (uint64_t seq = 1; seq <= 70 && gap_ok; ++seq) {
+        gap_ok = push(&wh, K_DELTA, seq, d1, 2, NULL, 0) == 0;
+    }
+    if (gap_ok) {
+        Cli gc;
+        gap_ok = auth(wport, wkey, ZSID, 0, &gc) >= 0;
+        if (gap_ok) {
+            uint8_t tmpb[1];
+            gap_ok = rd_all(gc.fd, tmpb, 1, 1000) == -1;
+            cli_close(&gc);
+        }
+    }
+    if (wh_up) {
+        (void)wr_all(wh.in, "Q\n", 2);
+        wait_exit(wh.pid, 3000);
+        close(wh.in);
+        close(wh.out);
+    }
+    CHECK(gap_ok, "push-hub closes client instead of skipping gap when resume < ring floor and no snapshot exists");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     int rc = 2;
     if (argc == 4 && !strcmp(argv[1], "hub")) rc = hub_mode(argv[2], argv[3]);
     else if (argc == 6 && !strcmp(argv[1], "daemon")) rc = daemon_mode(argv[2], argv[3], argv[4], argv[5]);
-    else fprintf(stderr, "usage: test_touch_dev_push hub TOOL DIR | daemon DAEMON TOOL APP DIR\n");
+    else if (argc == 5 && !strcmp(argv[1], "hardening")) rc = hardening_mode(argv[2], argv[3], argv[4]);
+    else fprintf(stderr, "usage: test_touch_dev_push hub TOOL DIR | daemon DAEMON TOOL APP DIR | hardening TOOL AMBC DIR\n");
     if (rc == 0 && fails) rc = 1; /* an early `return fail(...)` reports 0 */
     if (rc == 0) printf("PASS_DEV_PUSH %s\n", argv[1]);
     return rc;

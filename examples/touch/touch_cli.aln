@@ -627,20 +627,25 @@
          (if (and managed (equal host "")) (proc-wait peer) nil)
          (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))
 
-;; Build a dev-only POSIX transport once, outside the incremental edit path.
+;; Build the Pure-Alien ACR dev transport once, outside the incremental edit path.
 (def- dev ((path str) (opts TouchOpts) (port i64)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/sys-which "cc")) (host (get-or opts "--host-bin" "")))
+  (let ((alien (if (sh/exec-p "./build/alien") "./build/alien" (sh/which "alien")))
+        (lib-dir (let ((rl (sh/realpath "lib"))) (if (null rl) "lib" rl)))
+        (dev-src (let ((rp (sh/realpath "examples/touch/touch_dev_posix.aln")))
+                   (if (null rp) "examples/touch/touch_dev_posix.aln" rp)))
+        (host (get-or opts "--host-bin" "")))
     (cond
       ((not (sh/file-p path)) (fail (cat "not a regular file: " path)))
       ((and (not (equal host "")) (not (require-tool host))) 1)
-      ((null cc) (progn (print-err "[SKIP] dev transport: cc not found") 1))
+      ((null alien) (progn (print-err "[SKIP] dev transport: alien compiler not found") 1))
       (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
-           (let ((tool (cat dir "/transport")))
-             (if (not (run (append (list cc "-Iext/touch/ios") (cflags nil) (core)
-                                  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_layout_v2.c"
-                                        "ext/touch/core/am_primitives.c" "ext/touch/core/am_reload.c"
-                                        "ext/touch/ios/am_ios_reconciler.c"
-                                        "ext/touch/ios/AMUIKitMockRuntime.c" "examples/touch/touch_dev_posix.c" "-o" tool)))) 1
+           (let* ((tool (cat dir "/transport"))
+                  (cr (sh/exec-cmd (list alien "--acr" "--strict-types" "--lib-dir" lib-dir "-O2"
+                                         "--file" dev-src "--bin" tool) "")))
+             (if (not (= (at cr 0) 0))
+               (progn
+                 (if (> (len (at cr 2)) 0) (print-err (at cr 2)) nil)
+                 1)
                (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
                       (result (xa-try (lambda () (dev-session tool path opts dir bridge)))))
                  (proc-wait bridge)

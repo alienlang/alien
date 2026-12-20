@@ -1,0 +1,1510 @@
+;;; examples/touch/touch_dev_host.aln -- Pure-Alien AMBC v1 Verifier, Register VM,
+;;; and DesktopHost Adapter for `touch_dev_posix.aln host`.
+;;;
+;;; Implements O(N) linear AMBC v1 load-time verification, fuel- and allocation-
+;;; metered 36-opcode fixed-frame register VM execution, AMSD schema conformance
+;;; and AmstVal migration, initial viewport mount, and real incremental diff
+;;; hot-reload onto the existing `touch.desktop_host/DesktopHost` with rollback.
+
+(module touch_dev_host
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.reconcile :as rec)
+  (import touch.app :as app)
+  (import touch.desktop_host :as dh)
+  (import touch.dev_server :as ds)
+  (import result :as res)
+  (export DevHost
+          VmVal
+          VmNil VmBool VmInt VmStr VmPair VmVec VmStruct VmVNode VmEffect
+          ambc-verify
+          vm-invoke
+          dev-host-mount
+          dev-host-hot-reload
+          dev-host-frame-seq
+          dev-host-view-epoch
+          dev-host-state)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Binary Decoding, Constants & UTF-8 Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum string byte length admitted by AMBC VM operations (64 KiB - 1).
+  (def- AM-STR-MAX-BYTES () -> i64 65535)
+  ;; Maximum vector length admitted by AMBC VM operations.
+  (def- AM-VEC-MAX-LEN () -> i64 65535)
+  ;; Per-turn byte allocation ceiling inside the AMBC register VM (4 MiB).
+  (def- AM-VM-HEAP-BUDGET () -> i64 4194304)
+  ;; Per-turn instruction & structural-work fuel ceiling.
+  (def- AM-VM-FUEL-LIMIT () -> i64 500000)
+  ;; Reserved struct type_id (0x7F00) for generic AmstVal migration ADT.
+  (def- AM-AMST-TYPE-SHIFTED () -> i64 2130706432)
+
+  ;; Read unsigned 16-bit little-endian integer from s at offset off.
+  (def- rd-u16 ((s str) (off i64)) -> i64
+    (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+  ;; Read unsigned 32-bit little-endian integer from s at offset off.
+  (def- rd-u32 ((s str) (off i64)) -> i64
+    (fxor (byte s off)
+          (fxor (fxshl (byte s (fx+ off 1)) 8)
+                (fxor (fxshl (byte s (fx+ off 2)) 16)
+                      (fxshl (byte s (fx+ off 3)) 24)))))
+
+  ;; Decode signed 16-bit two's-complement immediate from u16 in 0..65535.
+  (def- u16->s16 ((u i64)) -> i64
+    (if (fx<= u 32767) u (fx- u 65536)))
+
+  ;; Read signed 64-bit little-endian integer from s at offset off, checking I_MOB i59 range [-2^58, 2^58-1].
+  (def- rd-i59-checked ((s str) (off i64)) -> (pair bool i64)
+    (let* ((lo (rd-u32 s off))
+           (hi (rd-u32 s (fx+ off 4)))
+           (neg (not (fx= (fxand hi 2147483648) 0)))
+           (hi-top (fxand hi 4227858432)))
+      (cond
+        ((and (not neg) (fx= hi-top 0))
+         (cons t (fxor lo (fxshl hi 32))))
+        ((and neg (fx= hi-top 4227858432))
+         (let* ((hi-s (fx- hi 4294967296))
+                (v (fx+ (fx* hi-s 4294967296) lo)))
+           (cons t v)))
+        (t (cons nil 0)))))
+
+  ;; Verify UTF-8 validity of s[pos..end) in O(n).
+  (def- utf8-valid-loop ((s str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end)
+      t
+      (let ((b0 (byte s pos)))
+        (cond
+          ((fx< b0 128) (utf8-valid-loop s (fx+ pos 1) end))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (and (fx< (fx+ pos 1) end)
+                (fx= (fxand (byte s (fx+ pos 1)) 192) 128)
+                (utf8-valid-loop s (fx+ pos 2) end)))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (and (fx< (fx+ pos 2) end)
+                (let ((b1 (byte s (fx+ pos 1)))
+                      (b2 (byte s (fx+ pos 2))))
+                  (and (fx= (fxand b1 192) 128)
+                       (fx= (fxand b2 192) 128)
+                       (not (and (fx= b0 224) (fx< b1 160)))
+                       (not (and (fx= b0 237) (fx>= b1 160)))
+                       (utf8-valid-loop s (fx+ pos 3) end)))))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (and (fx< (fx+ pos 3) end)
+                (let ((b1 (byte s (fx+ pos 1)))
+                      (b2 (byte s (fx+ pos 2)))
+                      (b3 (byte s (fx+ pos 3))))
+                  (and (fx= (fxand b1 192) 128)
+                       (fx= (fxand b2 192) 128)
+                       (fx= (fxand b3 192) 128)
+                       (not (and (fx= b0 240) (fx< b1 144)))
+                       (not (and (fx= b0 244) (fx>= b1 144)))
+                       (utf8-valid-loop s (fx+ pos 4) end)))))
+          (t nil)))))
+
+  ;; Return true iff byte index idx in valid UTF-8 string s of length n falls on a scalar boundary.
+  (def- utf8-boundary-p ((s str) (idx i64) (n i64)) -> bool
+    (or (fx= idx n) (not (fx= (fxand (byte s idx) 192) 128))))
+
+  ;; Verify all bytes in s[pos..end) are zero (alignment padding check).
+  (def- all-zero-loop ((s str) (pos i64) (end i64)) -> bool
+    (cond
+      ((fx>= pos end) t)
+      ((not (fx= (byte s pos) 0)) nil)
+      (t (all-zero-loop s (fx+ pos 1) end))))
+
+  ;; Return lowercase ASCII hex digit byte for nibble 0..15.
+  (def- hex-nib ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Format little-endian 8-byte schema hash prefix as 16-char lowercase hex matching C schema_hex(am_rd_u64).
+  (def- schema-hash8->hex-loop ((h8 str) (i i64) (out !u8-vec)) -> str
+    (if (fx< i 0)
+      (bytes-from-tvec out 0 16)
+      (let* ((b (byte h8 i))
+             (j (fx* (fx- 7 i) 2))
+             ((o1 !u8-vec) (u8-vec-set out j (hex-nib (fxshr b 4))))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ j 1) (hex-nib (fxand b 15)))))
+        (schema-hash8->hex-loop h8 (fx- i 1) o2))))
+
+  ;; Convert 8-byte AMBC schema hash header field to 16-char lowercase hex string.
+  (def- schema-hash8->hex ((h8 str)) -> str
+    (let (((b0 !u8-vec) (u8-vec-make 16 48)))
+      (schema-hash8->hex-loop h8 7 b0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. AMSD Schema Descriptor Checker, Indexer & State Conformance Validator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate one length-prefixed UTF-8 schema identifier at d[pos..end), returning new pos or -1.
+  (def- sd-name ((d str) (pos i64) (end i64)) -> i64
+    (if (fx< (fx- end pos) 2)
+      -1
+      (let ((nl (rd-u16 d pos)))
+        (if (or (fx= nl 0) (fx> nl 255) (fx< (fx- end (fx+ pos 2)) nl)
+                (not (utf8-valid-loop d (fx+ pos 2) (fx+ (fx+ pos 2) nl))))
+          -1
+          (fx+ (fx+ pos 2) nl)))))
+
+  ;; Read a validated length-prefixed schema identifier at d[pos..), returning (cons name next-pos).
+  (def- sd-read-name ((d str) (pos i64)) -> (pair str i64)
+    (let* ((nl (rd-u16 d pos))
+           (st (fx+ pos 2)))
+      (cons (sub d st (fx+ st nl)) (fx+ st nl))))
+
+  ;; Validate one AMSD type expression (depth <= 64), returning new pos or -1.
+  (def- sd-texpr ((d str) (pos i64) (end i64) (tc i64) (depth i64)) -> i64
+    (if (or (fx> depth 64) (fx>= pos end))
+      -1
+      (let ((t0 (byte d pos))
+            (p1 (fx+ pos 1)))
+        (cond
+          ((or (fx= t0 0) (fx= t0 1) (fx= t0 2) (fx= t0 3)) p1)
+          ((or (fx= t0 4) (fx= t0 5)) (sd-texpr d p1 end tc (fx+ depth 1)))
+          ((fx= t0 8)
+           (if (fx< (fx- end p1) 2)
+             -1
+             (let ((idx (rd-u16 d p1)))
+               (if (fx< idx tc) (fx+ p1 2) -1))))
+          (t -1)))))
+
+  ;; Skip a previously verified AMSD type expression at d[pos..), returning next offset.
+  (def- sd-skip-texpr ((d str) (pos i64)) -> i64
+    (let ((t0 (byte d pos)))
+      (cond
+        ((or (fx= t0 4) (fx= t0 5)) (sd-skip-texpr d (fx+ pos 1)))
+        ((fx= t0 8) (fx+ pos 3))
+        (t (fx+ pos 1)))))
+
+  ;; Validate cnt struct fields (name + texpr) in AMSD, returning new pos or -1.
+  (def- sd-struct-fields ((d str) (pos i64) (end i64) (tc i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      pos
+      (let ((p1 (sd-name d pos end)))
+        (if (fx< p1 0)
+          -1
+          (let ((p2 (sd-texpr d p1 end tc 1)))
+            (if (fx< p2 0) -1 (sd-struct-fields d p2 end tc (fx- rem 1))))))))
+
+  ;; Validate cnt ADT constructor field texprs in AMSD, returning new pos or -1.
+  (def- sd-adt-fields ((d str) (pos i64) (end i64) (tc i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      pos
+      (let ((p1 (sd-texpr d pos end tc 1)))
+        (if (fx< p1 0) -1 (sd-adt-fields d p1 end tc (fx- rem 1))))))
+
+  ;; Validate cnt ADT constructors in AMSD, returning new pos or -1.
+  (def- sd-adt-ctors ((d str) (pos i64) (end i64) (tc i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      pos
+      (let ((p1 (sd-name d pos end)))
+        (if (or (fx< p1 0) (fx< (fx- end p1) 2))
+          -1
+          (let ((fc (rd-u16 d p1)))
+            (if (fx> fc 255)
+              -1
+              (let ((p2 (sd-adt-fields d (fx+ p1 2) end tc fc)))
+                (if (fx< p2 0) -1 (sd-adt-ctors d p2 end tc (fx- rem 1))))))))))
+
+  ;; Validate rem named types (SD_STRUCT=6 or SD_ADT=7) in AMSD, recording offsets into !i64-vec.
+  (def- sd-named-index-loop ((d str) (pos i64) (end i64) (i i64) (tc i64) (offs !i64-vec)) -> (pair i64 i64-vec)
+    (cond
+      ((fx>= i tc) (cons pos offs))
+      ((fx>= pos end) (cons -1 offs))
+      (t
+       (let* ((k (byte d pos))
+              ((o1 !i64-vec) (i64-vec-set offs i pos))
+              (p1 (sd-name d (fx+ pos 1) end)))
+         (if (or (fx< p1 0) (fx< (fx- end p1) 2))
+           (cons -1 o1)
+           (let ((cnt (rd-u16 d p1))
+                 (p2 (fx+ p1 2)))
+             (cond
+               ((fx> cnt 255) (cons -1 o1))
+               ((fx= k 6)
+                (let ((p3 (sd-struct-fields d p2 end tc cnt)))
+                  (if (fx< p3 0) (cons -1 o1) (sd-named-index-loop d p3 end (fx+ i 1) tc o1))))
+               ((and (fx= k 7) (fx> cnt 0))
+                (let ((p3 (sd-adt-ctors d p2 end tc cnt)))
+                  (if (fx< p3 0) (cons -1 o1) (sd-named-index-loop d p3 end (fx+ i 1) tc o1))))
+               (t (cons -1 o1)))))))))
+
+  ;; Parsed & indexed AMSD schema descriptor (type offset table + root type offset).
+  (struct SdIndex (desc str) (type-offs i64-vec) (type-count i64) (root-off i64))
+
+  ;; Verify AMSD schema descriptor bytes buf[off..off+dlen) and matching 8-byte SHA-256 prefix,
+  ;; returning indexed SdIndex or nil.
+  (def- sd-verify-and-index ((buf str) (off i64) (dlen i64) (hdr-hash8 str)) -> (? SdIndex)
+    (if (or (fx< dlen 3) (fx> dlen 16384))
+      nil
+      (let* ((d (sub buf off (fx+ off dlen)))
+             (tc (rd-u16 d 0)))
+        (if (fx> tc 32511)
+          nil
+          (let* (((o0 !i64-vec) (i64-vec-make (if (fx> tc 0) tc 1) 0))
+                 (ir (sd-named-index-loop d 2 dlen 0 tc o0))
+                 (root-off (car ir))
+                 (offs (cdr ir)))
+            (if (fx< root-off 0)
+              nil
+              (let ((p2 (sd-texpr d root-off dlen tc 1)))
+                (if (and (fx= p2 dlen) (equal (sub (sha256 d) 0 8) hdr-hash8))
+                  (make-SdIndex d offs tc root-off)
+                  nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AMBC v1 Decoded Representation & O(N) Load-Time Verifier (Matches am_vm.c)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decoded AMBC v1 function metadata table entry.
+  (struct BcFn (pc-start i64) (pc-end i64) (arity i64) (locals i64))
+
+  ;; Dynamic runtime value inside the Pure-Alien AMBC v1 register VM.
+  (data VmVal
+    (VmNil)
+    (VmBool (b bool))
+    (VmInt (n i64))
+    (VmStr (s str))
+    (VmPair (car VmVal) (cdr VmVal))
+    (VmVec (len i64) (elems (map i64 VmVal)))
+    (VmStruct (tag i64) (len i64) (fields (map i64 VmVal)))
+    (VmVNode (vn ui/VNode))
+    (VmEffect (ef ui/Effect)))
+
+  ;; Verified AMBC v1 bytecode module ready for register VM execution.
+  (struct BcMod
+    (cap-mask i64)
+    (schema-hash8 str)
+    (sd SdIndex)
+    (entry-init i64)
+    (entry-update i64)
+    (entry-view i64)
+    (entry-migrate i64)
+    (entry-render-row i64)
+    (consts (map i64 VmVal))
+    (fns (map i64 BcFn))
+    (code i64-vec))
+
+  ;; Look up register or table slot i in a (map i64 VmVal), defaulting to VmNil.
+  (def- vm-get ((m (map i64 VmVal)) (i i64)) -> VmVal
+    (let ((v (get m i)))
+      (if (null v) (VmNil) v)))
+
+  ;; Look up function i in (map i64 BcFn).
+  (def- fn-get ((fns (map i64 BcFn)) (i i64)) -> BcFn
+    (let ((f (get fns i)))
+      (if (null f) (make-BcFn 0 1 0 1) f)))
+
+  ;; Return arity of AM_OP_STR_OP subop (0 if invalid).
+  (def- str-op-arity ((subop i64)) -> i64
+    (cond
+      ((or (fx= subop 0) (fx= subop 1) (fx= subop 5)) 1)
+      ((or (fx= subop 2) (fx= subop 3)) 2)
+      ((fx= subop 4) 3)
+      (t 0)))
+
+  ;; Return arity of AM_OP_PRIM subop (0 if invalid).
+  (def- prim-arity ((pid i64)) -> i64
+    (cond
+      ((or (fx= pid 1) (fx= pid 2) (fx= pid 3) (fx= pid 10) (fx= pid 11)
+           (fx= pid 12) (fx= pid 13) (fx= pid 14) (fx= pid 15) (fx= pid 16)) 1)
+      ((or (fx= pid 0) (fx= pid 4) (fx= pid 6) (fx= pid 8) (fx= pid 9)) 2)
+      ((or (fx= pid 5) (fx= pid 7)) 3)
+      (t 0)))
+
+  ;; Mark byte range [pos..end) in linear !u8-vec bitmap bm in O(end-pos); sets bm[flag-idx]=1 on overlap.
+  (def- mark-bitmap-loop ((bm !u8-vec) (pos i64) (end i64) (flag-idx i64)) -> !u8-vec
+    (if (fx>= pos end)
+      bm
+      (let* ((bi (fxshr pos 3))
+             (mask (fxshl 1 (fxand pos 7)))
+             (cur (u8-vec-ref bm bi)))
+        (if (not (fx= (fxand cur mask) 0))
+          (u8-vec-set bm flag-idx 1)
+          (mark-bitmap-loop (u8-vec-set bm bi (fxor cur mask)) (fx+ pos 1) end flag-idx)))))
+
+  ;; Decode and verify string table entries (bounds, UTF-8, O(N) linear non-overlap bitmap) into (map i64 str).
+  (def- decode-strs-loop ((buf str) (ent-off i64) (pool-off i64) (pool-bytes i64) (i i64) (n i64)
+                          (bm !u8-vec) (flag-idx i64) (out (map i64 str))) -> (? (map i64 str))
+    (if (fx>= i n)
+      out
+      (let* ((eo (fx+ ent-off (fx* i 8)))
+             (so (rd-u32 buf eo))
+             (sl (rd-u32 buf (fx+ eo 4))))
+        (if (or (fx> so pool-bytes) (fx> sl (fx- pool-bytes so))
+                (not (utf8-valid-loop buf (fx+ pool-off so) (fx+ (fx+ pool-off so) sl))))
+          nil
+          (let (((bm1 !u8-vec) (mark-bitmap-loop bm so (fx+ so sl) flag-idx)))
+            (if (not (fx= (u8-vec-ref bm1 flag-idx) 0))
+              nil
+              (decode-strs-loop buf ent-off pool-off pool-bytes (fx+ i 1) n bm1 flag-idx
+                                (put out i (sub buf (fx+ pool-off so) (fx+ (fx+ pool-off so) sl))))))))))
+
+  ;; Decode and verify constant table entries into (map i64 VmVal).
+  (def- decode-consts-loop ((buf str) (c-off i64) (i i64) (n i64) (strs (map i64 str)) (scount i64)
+                            (out (map i64 VmVal))) -> (? (map i64 VmVal))
+    (if (fx>= i n)
+      out
+      (let* ((o (fx+ c-off (fx* i 12)))
+             (tag (byte buf o)))
+        (cond
+          ((or (not (fx= (byte buf (fx+ o 1)) 0))
+               (not (fx= (byte buf (fx+ o 2)) 0))
+               (not (fx= (byte buf (fx+ o 3)) 0)))
+           nil)
+          ((fx= tag 1)
+           (let ((pr (rd-i59-checked buf (fx+ o 4))))
+             (if (not (car pr)) nil
+               (decode-consts-loop buf c-off (fx+ i 1) n strs scount (put out i (VmInt (cdr pr)))))))
+          ((fx= tag 2)
+           (let ((pr (rd-i59-checked buf (fx+ o 4))))
+             (if (or (not (car pr)) (fx< (cdr pr) 0) (fx>= (cdr pr) scount))
+               nil
+               (let ((sv (get strs (cdr pr))))
+                 (decode-consts-loop buf c-off (fx+ i 1) n strs scount
+                                     (put out i (VmStr (if (null sv) "" sv))))))))
+          ((fx= tag 3)
+           (let ((pr (rd-i59-checked buf (fx+ o 4))))
+             (cond
+               ((not (car pr)) nil)
+               ((fx= (cdr pr) 0) (decode-consts-loop buf c-off (fx+ i 1) n strs scount (put out i (VmNil))))
+               ((fx= (cdr pr) 1) (decode-consts-loop buf c-off (fx+ i 1) n strs scount (put out i (VmBool nil))))
+               ((fx= (cdr pr) 2) (decode-consts-loop buf c-off (fx+ i 1) n strs scount (put out i (VmBool t))))
+               (t nil))))
+          (t nil)))))
+
+  ;; Decode and verify function table partitioning [0, code-words).
+  (def- decode-fns-loop ((buf str) (f-off i64) (i i64) (n i64) (expect i64) (cw i64)
+                         (out (map i64 BcFn))) -> (? (map i64 BcFn))
+    (if (fx>= i n)
+      (if (fx= expect cw) out nil)
+      (let* ((o (fx+ f-off (fx* i 12)))
+             (ps (rd-u32 buf o))
+             (pe (rd-u32 buf (fx+ o 4)))
+             (ar (rd-u16 buf (fx+ o 8)))
+             (lo (rd-u16 buf (fx+ o 10))))
+        (if (or (not (fx= ps expect)) (fx>= ps pe) (fx> pe cw)
+                (fx> ar 16) (fx> ar lo) (fx> lo 64))
+          nil
+          (decode-fns-loop buf f-off (fx+ i 1) n pe cw (put out i (make-BcFn ps pe ar lo)))))))
+
+  ;; Decode 32-bit little-endian code words in O(N) into a linear !i64-vec and return frozen i64-vec.
+  (def- decode-code-loop ((buf str) (off i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (decode-code-loop buf off (fx+ i 1) n (i64-vec-set out i (rd-u32 buf (fx+ off (fx* i 4)))))))
+
+  ;; Verify one entrypoint index and arity.
+  (def- entry-ok-p ((fns (map i64 BcFn)) (fn-count i64) (idx i64) (arity i64) (opt bool)) -> bool
+    (cond
+      ((and opt (fx= idx 65535)) t)
+      ((fx>= idx fn-count) nil)
+      (t (fx= (BcFn-arity (fn-get fns idx)) arity))))
+
+  ;; Verify one instruction at pc inside function f (registers, immediates, jump targets, callees).
+  (def- verify-insn-p ((w i64) (pc i64) (f BcFn) (const-count i64) (fns (map i64 BcFn)) (fn-count i64)) -> bool
+    (let* ((op (fxand w 255))
+           (a (fxand (fxshr w 8) 255))
+           (b (fxand (fxshr w 16) 255))
+           (c (fxand (fxshr w 24) 255))
+           (u16 (fxand (fxshr w 16) 65535))
+           (L (BcFn-locals f)))
+      (cond
+        ((fx= op 0) t)
+        ((or (fx= op 1) (fx= op 20) (fx= op 30)) (and (fx< a L) (fx< b L)))
+        ((fx= op 2) (and (fx< a L) (fx< u16 const-count)))
+        ((or (fx= op 3) (fx= op 4) (fx= op 5) (fx= op 25)) (fx< a L))
+        ((or (and (fx>= op 6) (fx<= op 19)) (fx= op 29)) (and (fx< a L) (fx< b L) (fx< c L)))
+        ((or (fx= op 21) (fx= op 22))
+         (let ((tgt (fx+ (fx+ pc 1) (u16->s16 u16))))
+           (and (or (fx= op 21) (fx< a L))
+                (fx>= tgt (BcFn-pc-start f))
+                (fx< tgt (BcFn-pc-end f)))))
+        ((or (fx= op 23) (fx= op 24))
+         (let ((dst (fxand (fxshr w 8) 63))
+               (base (fxand (fxshr w 14) 63))
+               (callee (fxand (fxshr w 20) 4095)))
+           (and (fx< callee fn-count)
+                (fx< dst L)
+                (fx<= (fx+ base (BcFn-arity (fn-get fns callee))) L))))
+        ((fx= op 26) (fx< (u16->s16 u16) 0))
+        ((fx= op 27)
+         (let ((n (str-op-arity c)))
+           (and (fx> n 0) (fx< a L) (fx<= (fx+ b n) L))))
+        ((fx= op 28) (and (fx< a L) (fx<= (fx+ b c) L)))
+        ((fx= op 31) (and (fx< a L) (fx< b L) (fx< (fx+ c 1) L)))
+        ((fx= op 32) (and (fx< a L) (fx<= (fx+ (fx+ b 1) c) L)))
+        ((fx= op 33) (and (fx< a L) (fx< b L)))
+        ((fx= op 34) (and (fx< a L) (fx>= c 2) (fx<= c 7) (fx<= (fx+ b c) L)))
+        ((fx= op 35)
+         (let ((n (prim-arity c)))
+           (and (fx> n 0) (fx< a L) (fx<= (fx+ b n) L))))
+        (t nil))))
+
+  ;; Verify all instructions and trailing terminator for function f.
+  (def- verify-fn-code-loop ((code i64-vec) (pc i64) (f BcFn) (const-count i64)
+                             (fns (map i64 BcFn)) (fn-count i64)) -> bool
+    (if (fx>= pc (BcFn-pc-end f))
+      (let ((last-op (fxand (i64-vec-ref code (fx- (BcFn-pc-end f) 1)) 255)))
+        (or (fx= last-op 25) (fx= last-op 26) (fx= last-op 21) (fx= last-op 24)))
+      (and (verify-insn-p (i64-vec-ref code pc) pc f const-count fns fn-count)
+           (verify-fn-code-loop code (fx+ pc 1) f const-count fns fn-count))))
+
+  ;; Verify code of all functions 0..fn-count-1.
+  (def- verify-all-fns-loop ((code i64-vec) (fi i64) (fn-count i64) (const-count i64)
+                             (fns (map i64 BcFn))) -> bool
+    (if (fx>= fi fn-count)
+      t
+      (let ((f (fn-get fns fi)))
+        (and (verify-fn-code-loop code (BcFn-pc-start f) f const-count fns fn-count)
+             (verify-all-fns-loop code (fx+ fi 1) fn-count const-count fns)))))
+
+  ;; Full O(N) AMBC v1 load-time verifier matching ext/touch/core/am_vm.c am_bc_verify_sized_profile.
+  (def ambc-verify ((buf str) (profile i64) (host-policy-mask i64)) -> (res/Result BcMod i64)
+    (let ((blen (len buf)))
+      (if (or (fx< blen 80) (fx> blen 4194304))
+        (res/Err (p/AM-ERR-VERIFY))
+        (let* ((magic (rd-u32 buf 0))
+               (ver (rd-u16 buf 4))
+               (flags (rd-u16 buf 6))
+               (total (rd-u32 buf 8))
+               (cap-mask (rd-u32 buf 12))
+               (hdr-hash8 (sub buf 16 24))
+               (cc (rd-u32 buf 24))
+               (sc (rd-u32 buf 28))
+               (fc (rd-u16 buf 32))
+               (e-init (rd-u16 buf 34))
+               (e-upd (rd-u16 buf 36))
+               (e-view (rd-u16 buf 38))
+               (e-mig (rd-u16 buf 40))
+               (e-row (rd-u16 buf 42))
+               (cw (rd-u32 buf 44))
+               (prof-caps (p/am-profile-cap-mask profile))
+               (body-end (fx- blen 32)))
+          (cond
+            ((or (not (fx= magic (p/AM-MAGIC-AMBC)))
+                 (not (fx= ver (p/AM-PROTO-VERSION)))
+                 (not (fx= flags 0))
+                 (not (fx= total blen)))
+             (res/Err (p/AM-ERR-VERIFY)))
+            ((not (ds/reload-ct-eq (sha256 (sub buf 0 body-end)) (sub buf body-end blen)))
+             (res/Err (p/AM-ERR-VERIFY)))
+            ((not (fx= (fxand cap-mask (fxxor prof-caps 4294967295)) 0))
+             (res/Err (p/AM-ERR-VERIFY)))
+            ((not (fx= (fxand cap-mask (fxxor host-policy-mask 4294967295)) 0))
+             (res/Err (p/AM-ERR-CAP-DENIED)))
+            ((or (fx> cc 65536) (fx> sc 65536) (fx< fc 1) (fx> fc 4096) (fx< cw 1) (fx> cw 524288))
+             (res/Err (p/AM-ERR-VERIFY)))
+            (t
+             (ambc-verify-sections buf body-end cap-mask hdr-hash8 cc sc fc
+                                   e-init e-upd e-view e-mig e-row cw)))))))
+
+  ;; Parse and verify AMBC sections (consts, strings, fns, code, AMSD schema) in O(N).
+  (def- ambc-verify-sections ((buf str) (end i64) (cap-mask i64) (hdr-hash8 str)
+                              (cc i64) (sc i64) (fc i64) (e-init i64) (e-upd i64)
+                              (e-view i64) (e-mig i64) (e-row i64) (cw i64)) -> (res/Result BcMod i64)
+    (let* ((c-off 48)
+           (c-bytes (fx* cc 12))
+           (s-hdr (fx+ c-off c-bytes)))
+      (if (or (fx< (fx- end c-off) c-bytes) (fx< (fx- end s-hdr) 4))
+        (res/Err (p/AM-ERR-VERIFY))
+        (let* ((sp-bytes (rd-u32 buf s-hdr))
+               (se-off (fx+ s-hdr 4))
+               (se-bytes (fx* sc 8))
+               (sp-off (fx+ se-off se-bytes))
+               (sp-pad (fxand (fx+ sp-bytes 3) -4))
+               (fn-off (fx+ sp-off sp-pad))
+               (fn-bytes (fx* fc 12))
+               (code-off (fx+ fn-off fn-bytes))
+               (code-bytes (fx* cw 4))
+               (desc-hdr (fx+ code-off code-bytes)))
+          (if (or (fx> sp-bytes 2097152)
+                  (fx< (fx- end se-off) se-bytes)
+                  (fx< (fx- end sp-off) sp-pad)
+                  (not (all-zero-loop buf (fx+ sp-off sp-bytes) (fx+ sp-off sp-pad)))
+                  (fx< (fx- end fn-off) fn-bytes)
+                  (fx< (fx- end code-off) code-bytes)
+                  (fx< (fx- end desc-hdr) 4))
+            (res/Err (p/AM-ERR-VERIFY))
+            (let* ((desc-len (rd-u32 buf desc-hdr))
+                   (desc-off (fx+ desc-hdr 4))
+                   (sdi (if (fx= (fx- end desc-off) desc-len)
+                          (sd-verify-and-index buf desc-off desc-len hdr-hash8)
+                          nil)))
+              (if (null sdi)
+                (res/Err (p/AM-ERR-VERIFY))
+                (let* ((bm-flag (fxshr (fx+ sp-bytes 7) 3))
+                       ((bm0 !u8-vec) (u8-vec-make (fx+ bm-flag 1) 0))
+                       (strs (decode-strs-loop buf se-off sp-off sp-bytes 0 sc bm0 bm-flag (map))))
+                  (if (null strs)
+                    (res/Err (p/AM-ERR-VERIFY))
+                    (let ((consts (decode-consts-loop buf c-off 0 cc strs sc (map))))
+                      (if (null consts)
+                        (res/Err (p/AM-ERR-VERIFY))
+                        (let ((fns (decode-fns-loop buf fn-off 0 fc 0 cw (map))))
+                          (if (or (null fns)
+                                  (not (entry-ok-p fns fc e-init 0 nil))
+                                  (not (entry-ok-p fns fc e-upd 2 nil))
+                                  (not (entry-ok-p fns fc e-view 1 nil))
+                                  (not (entry-ok-p fns fc e-mig 2 t))
+                                  (not (entry-ok-p fns fc e-row 3 t)))
+                            (res/Err (p/AM-ERR-VERIFY))
+                            (let* (((c0 !i64-vec) (i64-vec-make cw 0))
+                                   (code (decode-code-loop buf code-off 0 cw c0)))
+                              (if (not (verify-all-fns-loop code 0 fc cc fns))
+                                (res/Err (p/AM-ERR-VERIFY))
+                                (res/Ok (make-BcMod cap-mask hdr-hash8 sdi
+                                                    e-init e-upd e-view e-mig e-row consts fns code)))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. AMSD State Conformance & Generic AmstVal Conversion (For entry-migrate)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Locate constructor cidx inside an SD_ADT definition at d[pos..), returning (vec ok ctor-name fc fields-off).
+  (def- sd-adt-find-ctor ((d str) (pos i64) (i i64) (cnt i64) (want i64)) -> (tuple bool str i64 i64)
+    (if (fx>= i cnt)
+      (vec nil "" 0 0)
+      (let* ((np (sd-read-name d pos))
+             (fc (rd-u16 d (cdr np)))
+             (foff (fx+ (cdr np) 2)))
+        (if (fx= i want)
+          (vec t (car np) fc foff)
+          (sd-adt-find-ctor d (sd-skip-n-texprs d foff fc) (fx+ i 1) cnt want)))))
+
+  ;; Skip rem consecutive AMSD type expressions starting at d[pos..).
+  (def- sd-skip-n-texprs ((d str) (pos i64) (rem i64)) -> i64
+    (if (fx<= rem 0) pos (sd-skip-n-texprs d (sd-skip-texpr d pos) (fx- rem 1))))
+
+  ;; Check conformance of list elements iteratively (no depth growth on tail), tracking node budget rem.
+  (def- sd-conf-list ((sd SdIndex) (cur VmVal) (elem-off i64) (depth i64) (rem i64)) -> (res/Result i64 i64)
+    (match cur
+      ((VmNil) (res/Ok rem))
+      ((VmPair hd tl)
+       (if (fx<= rem 0)
+         (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+         (match (sd-conf-val sd hd elem-off (fx+ depth 1) (fx- rem 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok rem1) (sd-conf-list sd tl elem-off depth rem1)))))
+      (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+
+  ;; Check conformance of VmVec elements 0..n-1 against elem-off.
+  (def- sd-conf-vec ((sd SdIndex) (xs (map i64 VmVal)) (i i64) (n i64) (elem-off i64)
+                     (depth i64) (rem i64)) -> (res/Result i64 i64)
+    (if (fx>= i n)
+      (res/Ok rem)
+      (match (sd-conf-val sd (vm-get xs i) elem-off (fx+ depth 1) rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rem1) (sd-conf-vec sd xs (fx+ i 1) n elem-off depth rem1)))))
+
+  ;; Check conformance of SD_STRUCT fields 0..fc-1 against field entries at d[pos..).
+  (def- sd-conf-struct-fields ((sd SdIndex) (fs (map i64 VmVal)) (pos i64) (i i64) (fc i64)
+                               (depth i64) (rem i64)) -> (res/Result i64 i64)
+    (if (fx>= i fc)
+      (res/Ok rem)
+      (let* ((d (SdIndex-desc sd))
+             (tpos (cdr (sd-read-name d pos))))
+        (match (sd-conf-val sd (vm-get fs i) tpos (fx+ depth 1) rem)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rem1) (sd-conf-struct-fields sd fs (sd-skip-texpr d tpos) (fx+ i 1) fc depth rem1))))))
+
+  ;; Check conformance of SD_ADT constructor fields 0..fc-1 against field texprs at d[pos..).
+  (def- sd-conf-adt-fields ((sd SdIndex) (fs (map i64 VmVal)) (pos i64) (i i64) (fc i64)
+                            (depth i64) (rem i64)) -> (res/Result i64 i64)
+    (if (fx>= i fc)
+      (res/Ok rem)
+      (match (sd-conf-val sd (vm-get fs i) pos (fx+ depth 1) rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rem1) (sd-conf-adt-fields sd fs (sd-skip-texpr (SdIndex-desc sd) pos) (fx+ i 1) fc depth rem1)))))
+
+  ;; Validate that VmVal v conforms to AMSD type expression at tpos (matching am_state_conforms).
+  (def- sd-conf-val ((sd SdIndex) (v VmVal) (tpos i64) (depth i64) (rem i64)) -> (res/Result i64 i64)
+    (cond
+      ((fx> depth 64) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+      ((fx<= rem 0) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+      (t
+       (let* ((d (SdIndex-desc sd))
+              (k (byte d tpos))
+              (r1 (fx- rem 1)))
+         (cond
+           ((fx= k 0) (match v ((VmNil) (res/Ok r1)) (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+           ((fx= k 1) (match v ((VmBool _) (res/Ok r1)) (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+           ((fx= k 2) (match v ((VmInt x) (if (i59-ok x) (res/Ok r1) (res/Err (p/AM-ERR-SCHEMA-MISMATCH))))
+                               (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+           ((fx= k 3) (match v ((VmStr s) (if (and (fx<= (len s) (AM-STR-MAX-BYTES))
+                                                   (utf8-valid-loop s 0 (len s)))
+                                            (res/Ok r1) (res/Err (p/AM-ERR-UTF8))))
+                               (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+           ((fx= k 4) (sd-conf-list sd v (fx+ tpos 1) depth r1))
+           ((fx= k 5)
+            (match v
+              ((VmVec n xs) (sd-conf-vec sd xs 0 n (fx+ tpos 1) depth r1))
+              (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+           ((fx= k 8)
+            (let* ((idx (rd-u16 d (fx+ tpos 1)))
+                   (toff (i64-vec-ref (SdIndex-type-offs sd) idx)))
+              (match v
+                ((VmStruct tag flen fs)
+                 (if (not (fx= (fxshr tag 16) (fx+ idx 1)))
+                   (res/Err (p/AM-ERR-SCHEMA-MISMATCH))
+                   (let* ((tk (byte d toff))
+                          (np (sd-read-name d (fx+ toff 1)))
+                          (cnt (rd-u16 d (cdr np)))
+                          (body-off (fx+ (cdr np) 2)))
+                     (if (fx= tk 6)
+                       (if (or (not (fx= (fxand tag 65535) 0)) (not (fx= flen cnt)))
+                         (res/Err (p/AM-ERR-SCHEMA-MISMATCH))
+                         (sd-conf-struct-fields sd fs body-off 0 cnt depth r1))
+                       (let ((ci (sd-adt-find-ctor d body-off 0 cnt (fxand tag 65535))))
+                         (if (or (not (at ci 0)) (not (fx= flen (at ci 2))))
+                           (res/Err (p/AM-ERR-SCHEMA-MISMATCH))
+                           (sd-conf-adt-fields sd fs (at ci 3) 0 (at ci 2) depth r1)))))))
+                (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH))))))
+           (t (res/Err (p/AM-ERR-SCHEMA-MISMATCH))))))))
+
+  ;; Validate that state value v conforms to the root type of verified AMSD SdIndex sd.
+  (def- sd-state-conforms ((sd SdIndex) (v VmVal)) -> i64
+    (match (sd-conf-val sd v (SdIndex-root-off sd) 1 100000)
+      ((res/Err e) e)
+      ((res/Ok _) 0)))
+
+  ;; Build a generic AmstVal ADT VmStruct with type_id 0x7F00 and constructor tag ctor.
+  (def- mk-amst ((ctor i64) (n i64) (fs (map i64 VmVal))) -> VmVal
+    (VmStruct (fxor (AM-AMST-TYPE-SHIFTED) ctor) n fs))
+
+  ;; Convert a VmPair list into a generic AmstList VmVal under element type elem-off.
+  (def- val->amst-list ((sd SdIndex) (cur VmVal) (elem-off i64) (i i64) (acc (map i64 VmVal))
+                        (depth i64)) -> (res/Result VmVal i64)
+    (match cur
+      ((VmNil) (res/Ok (mk-amst 4 1 (put (map) 0 (VmVec i acc)))))
+      ((VmPair hd tl)
+       (if (fx>= i 100000)
+         (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+         (match (val->amst sd hd elem-off (fx+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok av) (val->amst-list sd tl elem-off (fx+ i 1) (put acc i av) depth)))))
+      (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+
+  ;; Convert VmVec elements 0..n-1 into an indexed map of AmstVal elements.
+  (def- val->amst-vec ((sd SdIndex) (xs (map i64 VmVal)) (i i64) (n i64) (elem-off i64)
+                       (acc (map i64 VmVal)) (depth i64)) -> (res/Result (map i64 VmVal) i64)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (val->amst sd (vm-get xs i) elem-off (fx+ depth 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok av) (val->amst-vec sd xs (fx+ i 1) n elem-off (put acc i av) depth)))))
+
+  ;; Convert SD_STRUCT fields into a VmVec of (VmPair (VmStr field-name) AmstVal) pairs.
+  (def- val->amst-struct-fields ((sd SdIndex) (fs (map i64 VmVal)) (pos i64) (i i64) (fc i64)
+                                 (acc (map i64 VmVal)) (depth i64)) -> (res/Result (map i64 VmVal) i64)
+    (if (fx>= i fc)
+      (res/Ok acc)
+      (let* ((d (SdIndex-desc sd))
+             (np (sd-read-name d pos))
+             (tpos (cdr np)))
+        (match (val->amst sd (vm-get fs i) tpos (fx+ depth 1))
+          ((res/Err e) (res/Err e))
+          ((res/Ok av)
+           (val->amst-struct-fields sd fs (sd-skip-texpr d tpos) (fx+ i 1) fc
+                                    (put acc i (VmPair (VmStr (car np)) av)) depth))))))
+
+  ;; Convert SD_ADT constructor fields into a VmVec of AmstVal values.
+  (def- val->amst-adt-fields ((sd SdIndex) (fs (map i64 VmVal)) (pos i64) (i i64) (fc i64)
+                              (acc (map i64 VmVal)) (depth i64)) -> (res/Result (map i64 VmVal) i64)
+    (if (fx>= i fc)
+      (res/Ok acc)
+      (match (val->amst sd (vm-get fs i) pos (fx+ depth 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok av)
+         (val->amst-adt-fields sd fs (sd-skip-texpr (SdIndex-desc sd) pos) (fx+ i 1) fc
+                               (put acc i av) depth)))))
+
+  ;; Convert a committed VmVal under old AMSD SdIndex into generic AmstVal ADT for entry-migrate.
+  (def- val->amst ((sd SdIndex) (v VmVal) (tpos i64) (depth i64)) -> (res/Result VmVal i64)
+    (if (fx> depth 64)
+      (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+      (let* ((d (SdIndex-desc sd))
+             (k (byte d tpos)))
+        (cond
+          ((fx= k 0) (res/Ok (mk-amst 0 0 (map))))
+          ((fx= k 1) (match v ((VmBool b) (res/Ok (mk-amst 1 1 (put (map) 0 (VmBool b)))))
+                              (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+          ((fx= k 2) (match v ((VmInt x) (res/Ok (mk-amst 2 1 (put (map) 0 (VmInt x)))))
+                              (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+          ((fx= k 3) (match v ((VmStr s) (res/Ok (mk-amst 3 1 (put (map) 0 (VmStr s)))))
+                              (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+          ((fx= k 4) (val->amst-list sd v (fx+ tpos 1) 0 (map) depth))
+          ((fx= k 5)
+           (match v
+             ((VmVec n xs)
+              (match (val->amst-vec sd xs 0 n (fx+ tpos 1) (map) depth)
+                ((res/Err e) (res/Err e))
+                ((res/Ok am) (res/Ok (mk-amst 5 1 (put (map) 0 (VmVec n am)))))))
+             (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))
+          ((fx= k 8)
+           (let* ((idx (rd-u16 d (fx+ tpos 1)))
+                  (toff (i64-vec-ref (SdIndex-type-offs sd) idx)))
+             (match v
+               ((VmStruct tag _flen fs)
+                (let* ((tk (byte d toff))
+                       (np (sd-read-name d (fx+ toff 1)))
+                       (tname (car np))
+                       (cnt (rd-u16 d (cdr np)))
+                       (body-off (fx+ (cdr np) 2)))
+                  (if (fx= tk 6)
+                    (match (val->amst-struct-fields sd fs body-off 0 cnt (map) depth)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pm)
+                       (res/Ok (mk-amst 6 2 (put (put (map) 0 (VmStr tname)) 1 (VmVec cnt pm))))))
+                    (let ((ci (sd-adt-find-ctor d body-off 0 cnt (fxand tag 65535))))
+                      (if (not (at ci 0))
+                        (res/Err (p/AM-ERR-SCHEMA-MISMATCH))
+                        (match (val->amst-adt-fields sd fs (at ci 3) 0 (at ci 2) (map) depth)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok vm)
+                           (res/Ok (mk-amst 7 3 (put (put (put (map) 0 (VmStr tname))
+                                                          1 (VmStr (at ci 1)))
+                                                     2 (VmVec (at ci 2) vm)))))))))))
+               (_ (res/Err (p/AM-ERR-SCHEMA-MISMATCH))))))
+          (t (res/Err (p/AM-ERR-SCHEMA-MISMATCH)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pure-Alien AMBC v1 36-Opcode Register VM (Fuel, Depth & Heap Metered)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff VmVal v is truthy (everything except VmNil and (VmBool nil)).
+  (def- vm-truthy ((v VmVal)) -> bool
+    (match v
+      ((VmNil) nil)
+      ((VmBool b) b)
+      (_ t)))
+
+  ;; Fuel-metered structural equality over VmVal:
+  ;; - Same-object O(1) fast path via eq
+  ;; - Charges 1 fuel per visited node (returns AM-ERR-FUEL on exhaustion)
+  ;; - Iterates VmPair tails without incrementing depth (only head increments depth, matching am_vm.c)
+  ;; - Returns AM-ERR-STACK when nesting depth exceeds 64 (never silently nil).
+  (def- vm-val-eq ((a VmVal) (b VmVal) (d i64) (fuel i64)) -> (res/Result (pair bool i64) i64)
+    (cond
+      ((fx<= fuel 0) (res/Err (p/AM-ERR-FUEL)))
+      ((eq a b) (res/Ok (cons t (fx- fuel 1))))
+      ((fx> d 64) (res/Err (p/AM-ERR-STACK)))
+      (t
+       (let ((f1 (fx- fuel 1)))
+         (match a
+           ((VmNil) (match b ((VmNil) (res/Ok (cons t f1))) (_ (res/Ok (cons nil f1)))))
+           ((VmBool x) (match b ((VmBool y) (res/Ok (cons (equal x y) f1))) (_ (res/Ok (cons nil f1)))))
+           ((VmInt x) (match b ((VmInt y) (res/Ok (cons (fx= x y) f1))) (_ (res/Ok (cons nil f1)))))
+           ((VmStr x)
+            (match b
+              ((VmStr y)
+               (let ((cost (fxshr (if (fx< (len x) (len y)) (len x) (len y)) 4)))
+                 (if (fx< f1 cost)
+                   (res/Err (p/AM-ERR-FUEL))
+                   (res/Ok (cons (equal x y) (fx- f1 cost))))))
+              (_ (res/Ok (cons nil f1)))))
+           ((VmPair a1 a2)
+            (match b
+              ((VmPair b1 b2)
+               (match (vm-val-eq a1 b1 (fx+ d 1) f1)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (if (not (car pr))
+                    (res/Ok pr)
+                    (vm-val-eq a2 b2 d (cdr pr))))))
+              (_ (res/Ok (cons nil f1)))))
+           ((VmVec la xs)
+            (match b
+              ((VmVec lb ys)
+               (if (not (fx= la lb))
+                 (res/Ok (cons nil f1))
+                 (vm-map-eq xs ys 0 la (fx+ d 1) f1)))
+              (_ (res/Ok (cons nil f1)))))
+           ((VmStruct ta la fa)
+            (match b
+              ((VmStruct tb lb fb)
+               (if (or (not (fx= ta tb)) (not (fx= la lb)))
+                 (res/Ok (cons nil f1))
+                 (vm-map-eq fa fb 0 la (fx+ d 1) f1)))
+              (_ (res/Ok (cons nil f1)))))
+           (_ (res/Ok (cons nil f1))))))))
+
+  ;; Fuel-metered elementwise equality over two indexed (map i64 VmVal) collections of length n.
+  (def- vm-map-eq ((xs (map i64 VmVal)) (ys (map i64 VmVal)) (i i64) (n i64) (d i64) (fuel i64))
+      -> (res/Result (pair bool i64) i64)
+    (if (fx>= i n)
+      (res/Ok (cons t fuel))
+      (match (vm-val-eq (vm-get xs i) (vm-get ys i) d fuel)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (if (not (car pr))
+           (res/Ok pr)
+           (vm-map-eq xs ys (fx+ i 1) n d (cdr pr)))))))
+
+  ;; Check I_MOB signed 59-bit range [-2^58, 2^58-1].
+  (def- i59-ok ((x i64)) -> bool
+    (and (fx>= x -288230376151711744) (fx<= x 288230376151711743)))
+
+  ;; Checked i59 multiplication preventing 64-bit wraparound BEFORE fx* (e.g. 2^32 * 2^32, 2^40 * 2^40).
+  (def- i59-mul-checked ((x i64) (y i64)) -> (res/Result VmVal i64)
+    (if (or (fx= x 0) (fx= y 0))
+      (res/Ok (VmInt 0))
+      (let ((ax (if (fx< x 0) (fx- 0 x) x))
+            (ay (if (fx< y 0) (fx- 0 y) y)))
+        (if (fx> ax (fx/ 288230376151711744 ay))
+          (res/Err (p/AM-ERR-OVERFLOW))
+          (let ((r (fx* x y)))
+            (if (i59-ok r) (res/Ok (VmInt r)) (res/Err (p/AM-ERR-OVERFLOW))))))))
+
+  ;; Checked i59 left shift preventing 64-bit wraparound BEFORE fxshl (e.g. 64 << 58, 2^40 << 24).
+  (def- i59-shl-checked ((x i64) (y i64)) -> (res/Result VmVal i64)
+    (cond
+      ((or (fx< y 0) (fx>= y 59)) (res/Err (p/AM-ERR-SHIFT)))
+      ((fx= y 0) (res/Ok (VmInt x)))
+      (t
+       (let ((ax (if (fx< x 0) (fx- 0 x) x))
+             (lim (fxshr 288230376151711744 y)))
+         (if (fx> ax lim)
+           (res/Err (p/AM-ERR-OVERFLOW))
+           (let ((r (fxshl x y)))
+             (if (and (i59-ok r) (fx= (fxshr r y) x))
+               (res/Ok (VmInt r))
+               (res/Err (p/AM-ERR-OVERFLOW)))))))))
+
+  ;; Execute arithmetic/bitwise/comparison opcode (6..19 except 17) on two VmInt operands.
+  (def- vm-arith ((op i64) (va VmVal) (vb VmVal)) -> (res/Result VmVal i64)
+    (match va
+      ((VmInt x)
+       (match vb
+         ((VmInt y)
+          (cond
+            ((fx= op 6) (let ((r (fx+ x y))) (if (i59-ok r) (res/Ok (VmInt r)) (res/Err (p/AM-ERR-OVERFLOW)))))
+            ((fx= op 7) (let ((r (fx- x y))) (if (i59-ok r) (res/Ok (VmInt r)) (res/Err (p/AM-ERR-OVERFLOW)))))
+            ((fx= op 8) (i59-mul-checked x y))
+            ((fx= op 9)
+             (cond
+               ((fx= y 0) (res/Err (p/AM-ERR-DIV-ZERO)))
+               ((and (fx= x -288230376151711744) (fx= y -1)) (res/Err (p/AM-ERR-OVERFLOW)))
+               (t (let ((r (fx/ x y))) (if (i59-ok r) (res/Ok (VmInt r)) (res/Err (p/AM-ERR-OVERFLOW)))))))
+            ((fx= op 10)
+             (cond
+               ((fx= y 0) (res/Err (p/AM-ERR-DIV-ZERO)))
+               ((and (fx= x -288230376151711744) (fx= y -1)) (res/Ok (VmInt 0)))
+               (t (res/Ok (VmInt (fxmod x y))))))
+            ((fx= op 11) (i59-shl-checked x y))
+            ((fx= op 12) (if (or (fx< y 0) (fx>= y 59)) (res/Err (p/AM-ERR-SHIFT)) (res/Ok (VmInt (fxshr x y)))))
+            ((fx= op 13)
+             (cond
+               ((or (fx< y 0) (fx>= y 59)) (res/Err (p/AM-ERR-SHIFT)))
+               ((fx= y 0) (res/Ok (VmInt x)))
+               (t (res/Ok (VmInt (fxshr (fxand x 576460752303423487) y))))))
+            ((fx= op 14) (res/Ok (VmInt (fxand x y))))
+            ((fx= op 15) (res/Ok (VmInt (fxor x y))))
+            ((fx= op 16) (res/Ok (VmInt (fxxor x y))))
+            ((fx= op 18) (res/Ok (VmBool (fx< x y))))
+            ((fx= op 19) (res/Ok (VmBool (fx<= x y))))
+            (t (res/Err (p/AM-ERR-INVALID)))))
+         (_ (res/Err (p/AM-ERR-INVALID)))))
+      (_ (res/Err (p/AM-ERR-INVALID)))))
+
+  ;; Count UTF-8 codepoints in string s.
+  (def- utf8-cp-loop ((s str) (i i64) (n i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let ((c (byte s i)))
+        (utf8-cp-loop s (fx+ i 1) n (if (fx= (fxand c 192) 128) cnt (fx+ cnt 1))))))
+
+  ;; Execute fuel- and heap-metered AM_OP_STR_OP subop (0..5), returning (tuple VmVal fuel budget).
+  (def- vm-str-op ((subop i64) (regs (map i64 VmVal)) (b i64) (fuel i64) (budget i64))
+      -> (res/Result (tuple VmVal i64 i64) i64)
+    (let ((a0 (vm-get regs b)))
+      (cond
+        ((fx= subop 0) (match a0 ((VmStr s) (res/Ok (vec (VmInt (len s)) fuel budget))) (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 1)
+         (match a0
+           ((VmStr s)
+            (let ((cost (fxshr (len s) 4)))
+              (if (fx< fuel cost)
+                (res/Err (p/AM-ERR-FUEL))
+                (res/Ok (vec (VmInt (utf8-cp-loop s 0 (len s) 0)) (fx- fuel cost) budget)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 2)
+         (match a0
+           ((VmStr s1)
+            (match (vm-get regs (fx+ b 1))
+              ((VmStr s2)
+               (let ((cost (fxshr (if (fx< (len s1) (len s2)) (len s1) (len s2)) 4)))
+                 (if (fx< fuel cost)
+                   (res/Err (p/AM-ERR-FUEL))
+                   (res/Ok (vec (VmBool (equal s1 s2)) (fx- fuel cost) budget)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 3)
+         (match a0
+           ((VmStr s1)
+            (match (vm-get regs (fx+ b 1))
+              ((VmStr s2)
+               (let* ((tot (fx+ (len s1) (len s2)))
+                      (cost (fx+ 1 (fxshr tot 4)))
+                      (nb (fx- budget (fx+ tot 16))))
+                 (cond
+                   ((fx> tot (AM-STR-MAX-BYTES)) (res/Err (p/AM-ERR-OOM)))
+                   ((fx< fuel cost) (res/Err (p/AM-ERR-FUEL)))
+                   ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                   (t (res/Ok (vec (VmStr (cat s1 s2)) (fx- fuel cost) nb))))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 4)
+         (match a0
+           ((VmStr s)
+            (match (vm-get regs (fx+ b 1))
+              ((VmInt st)
+               (match (vm-get regs (fx+ b 2))
+                 ((VmInt en)
+                  (let ((slen (len s)))
+                    (cond
+                      ((or (fx< st 0) (fx< en st) (fx> en slen)) (res/Err (p/AM-ERR-INVALID)))
+                      ((or (not (utf8-boundary-p s st slen)) (not (utf8-boundary-p s en slen)))
+                       (res/Err (p/AM-ERR-UTF8)))
+                      (t
+                       (let* ((out-len (fx- en st))
+                              (cost (fx+ 1 (fxshr out-len 4)))
+                              (nb (fx- budget (fx+ out-len 16))))
+                         (cond
+                           ((fx< fuel cost) (res/Err (p/AM-ERR-FUEL)))
+                           ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                           (t (res/Ok (vec (VmStr (sub s st en)) (fx- fuel cost) nb)))))))))
+                 (_ (res/Err (p/AM-ERR-INVALID)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 5)
+         (match a0
+           ((VmInt n)
+            (let ((nb (fx- budget 32)))
+              (if (fx< nb 0)
+                (res/Err (p/AM-ERR-OOM))
+                (res/Ok (vec (VmStr (str n)) fuel nb)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        (t (res/Err (p/AM-ERR-INVALID))))))
+
+  ;; Copy register window regs[b..b+n) into an indexed map 0..n-1.
+  (def- copy-reg-map ((regs (map i64 VmVal)) (b i64) (i i64) (n i64) (out (map i64 VmVal))) -> (map i64 VmVal)
+    (if (fx>= i n)
+      out
+      (copy-reg-map regs b (fx+ i 1) n (put out i (vm-get regs (fx+ b i))))))
+
+  ;; Slice indexed map src[start..start+n) into a fresh indexed map 0..n-1.
+  (def- slice-vm-map ((src (map i64 VmVal)) (start i64) (i i64) (n i64) (out (map i64 VmVal))) -> (map i64 VmVal)
+    (if (fx>= i n)
+      out
+      (slice-vm-map src start (fx+ i 1) n (put out i (vm-get src (fx+ start i))))))
+
+  ;; Execute fuel- and heap-metered AM_OP_PRIM subop (0..16), returning (tuple VmVal fuel budget).
+  (def- vm-prim ((pid i64) (regs (map i64 VmVal)) (b i64) (fuel i64) (budget i64))
+      -> (res/Result (tuple VmVal i64 i64) i64)
+    (let ((a0 (vm-get regs b)))
+      (cond
+        ((fx= pid 0)
+         (let ((nb (fx- budget 24)))
+           (if (fx< nb 0)
+             (res/Err (p/AM-ERR-OOM))
+             (res/Ok (vec (VmPair a0 (vm-get regs (fx+ b 1))) fuel nb)))))
+        ((fx= pid 1) (match a0 ((VmPair x _) (res/Ok (vec x fuel budget))) (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 2) (match a0 ((VmPair _ y) (res/Ok (vec y fuel budget))) (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 3) (match a0 ((VmNil) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        ((fx= pid 4)
+         (match a0
+           ((VmVec n xs)
+            (let* ((cost (fx+ 1 (fxshr n 4)))
+                   (nb (fx- budget (fx+ 16 (fx* (fx+ n 1) 8)))))
+              (cond
+                ((fx>= n (AM-VEC-MAX-LEN)) (res/Err (p/AM-ERR-OOM)))
+                ((fx< fuel cost) (res/Err (p/AM-ERR-FUEL)))
+                ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                (t (res/Ok (vec (VmVec (fx+ n 1) (put xs n (vm-get regs (fx+ b 1)))) (fx- fuel cost) nb))))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 5)
+         (match a0
+           ((VmVec n xs)
+            (match (vm-get regs (fx+ b 1))
+              ((VmInt st)
+               (match (vm-get regs (fx+ b 2))
+                 ((VmInt en)
+                  (if (or (fx< st 0) (fx< en st) (fx> en n))
+                    (res/Err (p/AM-ERR-INVALID))
+                    (let* ((sl (fx- en st))
+                           (cost (fx+ 1 (fxshr sl 4)))
+                           (nb (fx- budget (fx+ 16 (fx* sl 8)))))
+                      (cond
+                        ((fx< fuel cost) (res/Err (p/AM-ERR-FUEL)))
+                        ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                        (t (res/Ok (vec (VmVec sl (slice-vm-map xs st 0 sl (map))) (fx- fuel cost) nb)))))))
+                 (_ (res/Err (p/AM-ERR-INVALID)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 6)
+         (match a0
+           ((VmInt k)
+            (match (vm-get regs (fx+ b 1))
+              ((VmStr pl)
+               (let ((nb (fx- budget (fx+ 32 (len pl)))))
+                 (if (fx< nb 0)
+                   (res/Err (p/AM-ERR-OOM))
+                   (res/Ok (vec (VmEffect (ui/make-Effect 0 k pl)) fuel nb)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 7)
+         (match a0
+           ((VmInt x)
+            (match (vm-get regs (fx+ b 1))
+              ((VmInt lo)
+               (match (vm-get regs (fx+ b 2))
+                 ((VmInt hi)
+                  (if (fx> lo hi) (res/Err (p/AM-ERR-INVALID))
+                    (res/Ok (vec (VmInt (if (fx< x lo) lo (if (fx> x hi) hi x))) fuel budget))))
+                 (_ (res/Err (p/AM-ERR-INVALID)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 8)
+         (match a0
+           ((VmInt x)
+            (match (vm-get regs (fx+ b 1))
+              ((VmInt y) (res/Ok (vec (VmInt (if (fx< x y) x y)) fuel budget)))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 9)
+         (match a0
+           ((VmInt x)
+            (match (vm-get regs (fx+ b 1))
+              ((VmInt y) (res/Ok (vec (VmInt (if (fx> x y) x y)) fuel budget)))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 10)
+         (match a0
+           ((VmInt x)
+            (let ((r (if (fx< x 0) (fx- 0 x) x)))
+              (if (i59-ok r) (res/Ok (vec (VmInt r) fuel budget)) (res/Err (p/AM-ERR-OVERFLOW)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= pid 11) (res/Ok (vec a0 fuel budget)))
+        ((fx= pid 12) (match a0 ((VmPair _ _) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        ((fx= pid 13) (match a0 ((VmVec _ _) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        ((fx= pid 14) (match a0 ((VmStr _) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        ((fx= pid 15) (match a0 ((VmInt _) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        ((fx= pid 16) (match a0 ((VmStruct _ _ _) (res/Ok (vec (VmBool t) fuel budget))) (_ (res/Ok (vec (VmBool nil) fuel budget)))))
+        (t (res/Err (p/AM-ERR-INVALID))))))
+
+  ;; Extract integer from VmInt.
+  (def- vm-as-int ((v VmVal)) -> (? i64)
+    (match v ((VmInt n) n) (_ nil)))
+
+  ;; Decode VmVec of 17..18 ints into touch.ui/Style (or default-style on VmNil).
+  (def- vm-decode-style ((v VmVal)) -> (res/Result ui/Style i64)
+    (match v
+      ((VmNil) (res/Ok (ui/default-style)))
+      ((VmVec n xs)
+       (if (and (not (fx= n 17)) (not (fx= n 18)))
+         (res/Err (p/AM-ERR-INVALID))
+         (let ((w (vm-as-int (vm-get xs 0))) (h (vm-as-int (vm-get xs 1)))
+               (mnw (vm-as-int (vm-get xs 2))) (mxw (vm-as-int (vm-get xs 3)))
+               (mnh (vm-as-int (vm-get xs 4))) (mxh (vm-as-int (vm-get xs 5)))
+               (pt (vm-as-int (vm-get xs 6))) (pr (vm-as-int (vm-get xs 7)))
+               (pb (vm-as-int (vm-get xs 8))) (pl (vm-as-int (vm-get xs 9)))
+               (gap (vm-as-int (vm-get xs 10))) (fg (vm-as-int (vm-get xs 11)))
+               (fs (vm-as-int (vm-get xs 12))) (fb (vm-as-int (vm-get xs 13)))
+               (ai (vm-as-int (vm-get xs 14))) (jc (vm-as-int (vm-get xs 15)))
+               (as (vm-as-int (vm-get xs 16))))
+           (if (or (null w) (null h) (null mnw) (null mxw) (null mnh) (null mxh)
+                   (null pt) (null pr) (null pb) (null pl) (null gap)
+                   (null fg) (null fs) (null fb) (null ai) (null jc) (null as))
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (ui/make-Style w h mnw mnh (if (fx< mxw mnw) mnw mxw) (if (fx< mxh mnh) mnh mxh)
+                                    fg fs fb gap pt pr pb pl ai jc as))))))
+      (_ (res/Err (p/AM-ERR-INVALID)))))
+
+  ;; Decode VmVec of prop pairs into (cons props-i32 props-str).
+  (def- vm-decode-props-loop ((xs (map i64 VmVal)) (i i64) (n i64)
+                              (pi (list ui/PropI32)) (ps (list ui/PropStr)))
+      -> (res/Result (pair (list ui/PropI32) (list ui/PropStr)) i64)
+    (if (fx>= i n)
+      (res/Ok (cons (reverse pi) (reverse ps)))
+      (match (vm-get xs i)
+        ((VmPair k v)
+         (match k
+           ((VmInt pid)
+            (cond
+              ((and (fx>= pid (p/AM-PROP-BG-RGBA)) (fx<= pid (p/AM-PROP-FOCUSED)))
+               (match v
+                 ((VmInt iv) (vm-decode-props-loop xs (fx+ i 1) n (cons (ui/make-PropI32 pid iv) pi) ps))
+                 ((VmBool bv) (vm-decode-props-loop xs (fx+ i 1) n (cons (ui/make-PropI32 pid (if bv 1 0)) pi) ps))
+                 (_ (res/Err (p/AM-ERR-INVALID)))))
+              ((and (fx>= pid (p/AM-PROP-TEXT)) (fx<= pid (p/AM-PROP-NATIVE-CONFIG)))
+               (match v
+                 ((VmStr sv) (vm-decode-props-loop xs (fx+ i 1) n pi (cons (ui/make-PropStr pid sv) ps)))
+                 (_ (res/Err (p/AM-ERR-INVALID)))))
+              (t (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        (_ (res/Err (p/AM-ERR-INVALID))))))
+
+  ;; Decode VmVec of bind pairs into (list ui/EventBind).
+  (def- vm-decode-binds-loop ((xs (map i64 VmVal)) (i i64) (n i64) (acc (list ui/EventBind)))
+      -> (res/Result (list ui/EventBind) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vm-get xs i)
+        ((VmPair ek hv)
+         (match ek
+           ((VmInt k)
+            (match hv
+              ((VmInt hid)
+               (vm-decode-binds-loop xs (fx+ i 1) n
+                                     (if (fx= hid 0) acc (cons (ui/make-EventBind k hid) acc))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        (_ (res/Err (p/AM-ERR-INVALID))))))
+
+  ;; Decode VmVec of child VmVNodes into (list ui/VNode).
+  (def- vm-decode-children-loop ((xs (map i64 VmVal)) (i i64) (n i64) (acc (list ui/VNode)))
+      -> (res/Result (list ui/VNode) i64)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (vm-get xs i)
+        ((VmVNode vn) (vm-decode-children-loop xs (fx+ i 1) n (cons vn acc)))
+        (_ (res/Err (p/AM-ERR-INVALID))))))
+
+  ;; Build a touch.ui/VNode from AM_OP_MAKE_VNODE register window regs[b..b+argc).
+  (def- vm-make-vnode ((regs (map i64 VmVal)) (b i64) (argc i64)) -> (res/Result VmVal i64)
+    (let ((vk (vm-as-int (vm-get regs b)))
+          (vkey (vm-as-int (vm-get regs (fx+ b 1)))))
+      (if (or (null vk) (null vkey) (fx< vk 0) (fx> vk 255))
+        (res/Err (p/AM-ERR-INVALID))
+        (let* ((a-props (if (fx> argc 2) (vm-get regs (fx+ b 2)) (VmNil)))
+               (a-binds (if (fx> argc 3) (vm-get regs (fx+ b 3)) (VmNil)))
+               (a-kids (if (fx> argc 4) (vm-get regs (fx+ b 4)) (VmNil)))
+               (a-style (if (fx> argc 5) (vm-get regs (fx+ b 5)) (VmNil)))
+               (r-props (match a-props ((VmNil) (res/Ok (cons nil nil)))
+                                       ((VmVec n xs) (vm-decode-props-loop xs 0 n nil nil))
+                                       (_ (res/Err (p/AM-ERR-INVALID)))))
+               (r-binds (match a-binds ((VmNil) (res/Ok nil))
+                                       ((VmVec n xs) (vm-decode-binds-loop xs 0 n nil))
+                                       (_ (res/Err (p/AM-ERR-INVALID)))))
+               (r-kids (match a-kids ((VmNil) (res/Ok nil))
+                                     ((VmVec n xs) (vm-decode-children-loop xs 0 n nil))
+                                     (_ (res/Err (p/AM-ERR-INVALID)))))
+               (r-style (vm-decode-style a-style)))
+          (match r-props
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (match r-binds
+               ((res/Err e) (res/Err e))
+               ((res/Ok bs)
+                (match r-kids
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ks)
+                   (match r-style
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok st)
+                      (res/Ok (VmVNode (ui/make-VNode vk vkey st (car pr) (cdr pr) bs ks (res/None) (res/None))))))))))))))))
+
+  ;; Execute AMBC v1 bytecode function f with register map regs, fuel, byte budget, and call depth.
+  (def- vm-exec-loop ((m BcMod) (f BcFn) (pc i64) (regs (map i64 VmVal)) (fuel i64) (budget i64) (depth i64))
+      -> (res/Result (tuple VmVal i64 i64) i64)
+    (if (fx<= fuel 0)
+      (res/Err (p/AM-ERR-FUEL))
+      (let* ((w (i64-vec-ref (BcMod-code m) pc))
+             (op (fxand w 255))
+             (a (fxand (fxshr w 8) 255))
+             (b (fxand (fxshr w 16) 255))
+             (c (fxand (fxshr w 24) 255))
+             (u16 (fxand (fxshr w 16) 65535))
+             (next (fx+ pc 1))
+             (f1 (fx- fuel 1)))
+        (cond
+          ((fx= op 0) (vm-exec-loop m f next regs f1 budget depth))
+          ((fx= op 1) (vm-exec-loop m f next (put regs a (vm-get regs b)) f1 budget depth))
+          ((fx= op 2) (vm-exec-loop m f next (put regs a (vm-get (BcMod-consts m) u16)) f1 budget depth))
+          ((fx= op 3) (vm-exec-loop m f next (put regs a (VmInt (u16->s16 u16))) f1 budget depth))
+          ((fx= op 4) (vm-exec-loop m f next (put regs a (VmNil)) f1 budget depth))
+          ((fx= op 5) (vm-exec-loop m f next (put regs a (VmBool (not (fx= b 0)))) f1 budget depth))
+          ((or (and (fx>= op 6) (fx<= op 16)) (fx= op 18) (fx= op 19))
+           (match (vm-arith op (vm-get regs b) (vm-get regs c))
+             ((res/Err e) (res/Err e))
+             ((res/Ok rv) (vm-exec-loop m f next (put regs a rv) f1 budget depth))))
+          ((fx= op 17)
+           (match (vm-val-eq (vm-get regs b) (vm-get regs c) 0 f1)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr) (vm-exec-loop m f next (put regs a (VmBool (car pr))) (cdr pr) budget depth))))
+          ((fx= op 20)
+           (vm-exec-loop m f next (put regs a (VmBool (not (vm-truthy (vm-get regs b))))) f1 budget depth))
+          ((fx= op 21) (vm-exec-loop m f (fx+ next (u16->s16 u16)) regs f1 budget depth))
+          ((fx= op 22)
+           (vm-exec-loop m f (if (vm-truthy (vm-get regs a)) next (fx+ next (u16->s16 u16))) regs f1 budget depth))
+          ((fx= op 23)
+           (if (fx>= depth 64)
+             (res/Err (p/AM-ERR-STACK))
+             (let* ((dst (fxand (fxshr w 8) 63))
+                    (base (fxand (fxshr w 14) 63))
+                    (cf (fn-get (BcMod-fns m) (fxand (fxshr w 20) 4095)))
+                    (cfr (copy-reg-map regs base 0 (BcFn-arity cf) (map))))
+               (match (vm-exec-loop m cf (BcFn-pc-start cf) cfr f1 budget (fx+ depth 1))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok t3) (vm-exec-loop m f next (put regs dst (at t3 0)) (at t3 1) (at t3 2) depth))))))
+          ((fx= op 24)
+           (let* ((base (fxand (fxshr w 14) 63))
+                  (cf (fn-get (BcMod-fns m) (fxand (fxshr w 20) 4095)))
+                  (cfr (copy-reg-map regs base 0 (BcFn-arity cf) (map))))
+             (vm-exec-loop m cf (BcFn-pc-start cf) cfr f1 budget depth)))
+          ((fx= op 25) (res/Ok (vec (vm-get regs a) f1 budget)))
+          ((fx= op 26) (res/Err (u16->s16 u16)))
+          ((fx= op 27)
+           (match (vm-str-op c regs b f1 budget)
+             ((res/Err e) (res/Err e))
+             ((res/Ok t3) (vm-exec-loop m f next (put regs a (at t3 0)) (at t3 1) (at t3 2) depth))))
+          ((fx= op 28)
+           (let ((nb (fx- budget (fx+ 16 (fx* c 8)))))
+             (if (fx< nb 0)
+               (res/Err (p/AM-ERR-OOM))
+               (vm-exec-loop m f next (put regs a (VmVec c (copy-reg-map regs b 0 c (map)))) f1 nb depth))))
+          ((fx= op 29)
+           (match (vm-get regs b)
+             ((VmVec n xs)
+              (match (vm-get regs c)
+                ((VmInt idx)
+                 (if (or (fx< idx 0) (fx>= idx n))
+                   (res/Err (p/AM-ERR-INVALID))
+                   (vm-exec-loop m f next (put regs a (vm-get xs idx)) f1 budget depth)))
+                (_ (res/Err (p/AM-ERR-INVALID)))))
+             (_ (res/Err (p/AM-ERR-INVALID)))))
+          ((fx= op 30)
+           (match (vm-get regs b)
+             ((VmVec n _) (vm-exec-loop m f next (put regs a (VmInt n)) f1 budget depth))
+             (_ (res/Err (p/AM-ERR-INVALID)))))
+          ((fx= op 31)
+           (match (vm-get regs b)
+             ((VmVec n xs)
+              (match (vm-get regs c)
+                ((VmInt idx)
+                 (let ((nb (fx- budget (fx+ 16 (fx* n 8))))
+                       (cost (fxshr n 4)))
+                   (cond
+                     ((or (fx< idx 0) (fx>= idx n)) (res/Err (p/AM-ERR-INVALID)))
+                     ((fx< f1 cost) (res/Err (p/AM-ERR-FUEL)))
+                     ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                     (t (vm-exec-loop m f next
+                                      (put regs a (VmVec n (put xs idx (vm-get regs (fx+ c 1)))))
+                                      (fx- f1 cost) nb depth)))))
+                (_ (res/Err (p/AM-ERR-INVALID)))))
+             (_ (res/Err (p/AM-ERR-INVALID)))))
+          ((fx= op 32)
+           (match (vm-get regs b)
+             ((VmInt tag)
+              (let ((tid (fxshr tag 16))
+                    (nb (fx- budget (fx+ 24 (fx* c 8)))))
+                (cond
+                  ((or (fx< tag 0) (fx> tag 4294967295) (fx= tid 32513) (fx= tid 32514))
+                   (res/Err (p/AM-ERR-INVALID)))
+                  ((fx< nb 0) (res/Err (p/AM-ERR-OOM)))
+                  (t (vm-exec-loop m f next
+                                   (put regs a (VmStruct tag c (copy-reg-map regs (fx+ b 1) 0 c (map))))
+                                   f1 nb depth)))))
+             (_ (res/Err (p/AM-ERR-INVALID)))))
+          ((fx= op 33)
+           (match (vm-get regs b)
+             ((VmStruct tag n fs)
+              (cond
+                ((fx= c 255) (vm-exec-loop m f next (put regs a (VmInt tag)) f1 budget depth))
+                ((fx< c n) (vm-exec-loop m f next (put regs a (vm-get fs c)) f1 budget depth))
+                (t (res/Err (p/AM-ERR-INVALID)))))
+             (_ (res/Err (p/AM-ERR-INVALID)))))
+          ((fx= op 34)
+           (let ((nb (fx- budget 96)))
+             (if (fx< nb 0)
+               (res/Err (p/AM-ERR-OOM))
+               (match (vm-make-vnode regs b c)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok rv) (vm-exec-loop m f next (put regs a rv) f1 nb depth))))))
+          ((fx= op 35)
+           (match (vm-prim c regs b f1 budget)
+             ((res/Err e) (res/Err e))
+             ((res/Ok t3) (vm-exec-loop m f next (put regs a (at t3 0)) (at t3 1) (at t3 2) depth))))
+          (t (res/Err (p/AM-ERR-VERIFY)))))))
+
+  ;; Populate initial argument register map from a short list.
+  (def- vm-fill-args ((regs (map i64 VmVal)) (args (list VmVal)) (i i64)) -> (map i64 VmVal)
+    (if (null args)
+      regs
+      (vm-fill-args (put regs i (car args)) (cdr args) (fx+ i 1))))
+
+  ;; Invoke AMBC entrypoint function fi with list of arguments under fuel & heap limits.
+  (def vm-invoke ((m BcMod) (fi i64) (args (list VmVal))) -> (res/Result VmVal i64)
+    (let* ((f (fn-get (BcMod-fns m) fi))
+           (regs (vm-fill-args (map) args 0)))
+      (match (vm-exec-loop m f (BcFn-pc-start f) regs (AM-VM-FUEL-LIMIT) (AM-VM-HEAP-BUDGET) 1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok t3) (res/Ok (at t3 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Real Stateful AlienTouch DesktopHost Adapter (Incremental Diff + Rollback)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic text measurer matching touch_dev_host initial mount and reload turns.
+  (def- host-measure-text ((txt str) (_fid i64) (_fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+    (let* ((w (fx* (len txt) (fx/ (if (fx> fs 0) fs 224) 2)))
+           (cw (if (and (fx> mw 0) (fx> w mw)) mw w))
+           (h (if (fx> fs 0) fs 224)))
+      (cons cw h)))
+
+  ;; Build optional LazyList row renderer callback for verified module m and committed state st.
+  (def- make-row-renderer ((m BcMod) (st VmVal)) -> (res/Option (fn (i64 i64) (res/Result ui/VNode i64)))
+    (if (fx= (BcMod-entry-render-row m) 65535)
+      (res/None)
+      (res/Some
+        (lambda ((lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+          (match (vm-invoke m (BcMod-entry-render-row m) (list st (VmInt lid) (VmInt idx)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok v) (match v ((VmVNode vn) (res/Ok vn)) (_ (res/Err (p/AM-ERR-INVALID))))))))))
+
+  ;; Build initial AppSpec backed by pre-validated initial state st0 and pre-evaluated root VNode vn0
+  ;; (VM errors in view() are always caught and propagated BEFORE any DesktopHost turn).
+  (def- initial-appspec ((m BcMod) (st0 VmVal) (vn0 ui/VNode)) -> (app/AppSpec VmVal)
+    (let ((init-fn (lambda () -> VmVal st0))
+          (upd-fn (lambda ((st VmVal) (_ev cod/AmevRecord)) -> (res/Result (pair VmVal (list ui/Effect)) i64)
+                    (res/Ok (cons st nil))))
+          (view-fn (lambda ((_st VmVal)) -> ui/ViewTree (ui/make-ViewTree (res/Some vn0) nil)))
+          (row-fn (if (fx= (BcMod-entry-render-row m) 65535)
+                    (res/None)
+                    (res/Some
+                      (lambda ((st VmVal) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+                        (match (vm-invoke m (BcMod-entry-render-row m) (list st (VmInt lid) (VmInt idx)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok v) (match v ((VmVNode vn) (res/Ok vn)) (_ (res/Err (p/AM-ERR-INVALID))))))))))
+          (meas-fn (lambda ((txt str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+                     (host-measure-text txt fid fw fs mw))))
+      (app/make-appspec init-fn upd-fn view-fn row-fn meas-fn)))
+
+  ;; Invoke AMBC view(st) and verify it produces a concrete touch.ui/VNode (strict error propagation).
+  (def- vm-eval-view ((m BcMod) (st VmVal)) -> (res/Result ui/VNode i64)
+    (match (vm-invoke m (BcMod-entry-view m) (list st))
+      ((res/Err e) (res/Err e))
+      ((res/Ok v) (match v ((VmVNode vn) (res/Ok vn)) (_ (res/Err (p/AM-ERR-INVALID)))))))
+
+  ;; Live stateful AlienTouch host backing `touch_dev_posix.aln host`, preserving the single
+  ;; committed DesktopHost and TreeSnapshot across incremental diff hot reloads (`frame_seq 1 -> 2 -> 3`).
+  (struct DevHost
+    (mod BcMod)
+    (state VmVal)
+    (host (dh/DesktopHost VmVal i64))
+    (snap rec/TreeSnapshot)
+    (next-vep i64))
+
+  ;; Return the committed DesktopTree frame_seq of DevHost (1 after mount, 2 after first diff reload, ...).
+  (def dev-host-frame-seq ((d DevHost)) -> i64
+    (dh/desktoptree-frame-seq (dh/desktophost-committed (DevHost-host d))))
+
+  ;; Return the committed DesktopTree view_epoch of DevHost (1 after mount, increments on schema FULL_RESET).
+  (def dev-host-view-epoch ((d DevHost)) -> i64
+    (dh/desktoptree-view-epoch (dh/desktophost-committed (DevHost-host d))))
+
+  ;; Return the committed VmVal state of DevHost.
+  (def dev-host-state ((d DevHost)) -> VmVal
+    (DevHost-state d))
+
+  ;; Mount an initial AMBC binary on a real touch.desktop_host DesktopHost (320x640 @ 1x)
+  ;; running O(N) AMBC verification, init(), AMSD conformance, view(), layout, reconciliation, and AMBP validation.
+  (def dev-host-mount ((ambc str)) -> (res/Result DevHost i64)
+    (match (ambc-verify ambc (p/AM-PROFILE-UI-V1) 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok m)
+       (match (vm-invoke m (BcMod-entry-init m) nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok st0)
+          (let ((crc (sd-state-conforms (BcMod-sd m) st0)))
+            (if (not (fx= crc 0))
+              (res/Err crc)
+              (match (vm-eval-view m st0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vn0)
+                 (let ((spec (initial-appspec m st0 vn0))
+                       (cbs (dh/default-desktop-callbacks)))
+                   (match (dh/desktop-host-init 0 spec cbs 0)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok h0)
+                      (match (dh/desktop-host-load-spec h0 spec)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok h1)
+                         (let ((vp (dh/desktop-host-send-viewport h1 5120 10240 16)))
+                           (if (not (fx= (cdr vp) 0))
+                             (res/Err (cdr vp))
+                             (let* ((hc (car vp))
+                                    (rt (dh/desktophost-app hc)))
+                               (res/Ok (make-DevHost m st0 hc
+                                                     (app/appruntime-committed-snapshot rt)
+                                                     (app/appruntime-next-view-epoch rt))))))))))))))))))))
+
+  ;; Stage next state for hot reload: preserve on identical schema, invoke entry-migrate(amst, old_hex)
+  ;; when schema changed and entry-migrate != 65535, or fall back to init(); validate AMSD conformance.
+  (def- stage-reload-state ((old-mod BcMod) (old-st VmVal) (new-mod BcMod) (same-schema bool))
+      -> (res/Result VmVal i64)
+    (let ((r-st
+            (cond
+              (same-schema (res/Ok old-st))
+              ((not (fx= (BcMod-entry-migrate new-mod) 65535))
+               (let ((old-sd (BcMod-sd old-mod)))
+                 (match (val->amst old-sd old-st (SdIndex-root-off old-sd) 1)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok amst)
+                    (vm-invoke new-mod (BcMod-entry-migrate new-mod)
+                               (list amst (VmStr (schema-hash8->hex (BcMod-schema-hash8 old-mod)))))))))
+              (t (vm-invoke new-mod (BcMod-entry-init new-mod) nil)))))
+      (match r-st
+        ((res/Err e) (res/Err e))
+        ((res/Ok st2)
+         (let ((crc (sd-state-conforms (BcMod-sd new-mod) st2)))
+           (if (not (fx= crc 0)) (res/Err crc) (res/Ok st2)))))))
+
+  ;; Execute stateful incremental diff hot-reload on the EXISTING committed DesktopHost:
+  ;; verify incoming AMBC, preserve/migrate/init + validate AMSD state, evaluate view() (propagating
+  ;; any VM trap), lay out & reconcile against the existing committed TreeSnapshot (advancing
+  ;; frame_seq 1 -> 2 -> 3 without remounting), validate AMBP wire patch on the existing DesktopHost,
+  ;; and commit atomically, leaving dh0 completely untouched on any error.
+  (def dev-host-hot-reload ((dh0 DevHost) (ambc str)) -> (pair i64 DevHost)
+    (match (ambc-verify ambc (p/AM-PROFILE-UI-V1) 0)
+      ((res/Err e) (cons e dh0))
+      ((res/Ok m2)
+       (let* ((m1 (DevHost-mod dh0))
+              (same-schema (equal (SdIndex-desc (BcMod-sd m1)) (SdIndex-desc (BcMod-sd m2)))))
+         (match (stage-reload-state m1 (DevHost-state dh0) m2 same-schema)
+           ((res/Err e) (cons e dh0))
+           ((res/Ok st2)
+            (match (vm-eval-view m2 st2)
+              ((res/Err e) (cons e dh0))
+              ((res/Ok vn2)
+               (let* ((vt2 (ui/make-ViewTree (res/Some vn2) nil))
+                      (aerr (lay/view-admit-err (p/AM-PROFILE-UI-V1) vt2)))
+                 (if (not (fx= aerr 0))
+                   (cons aerr dh0)
+                   (let ((lctx (lay/make-layoutctx 16 (not same-schema)
+                                                   (lambda ((txt str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+                                                     (host-measure-text txt fid fw fs mw))
+                                                   (make-row-renderer m2 st2)
+                                                   nil nil (p/AM-PROFILE-UI-V1))))
+                     (match (lay/layout-admitted-tree-at vn2 0 0 5120 10240 lctx)
+                       ((res/Err e) (cons e dh0))
+                       ((res/Ok lroot)
+                        (match (rec/reconcile-admitted-trees-profile (p/AM-PROFILE-UI-V1)
+                                                                     (DevHost-snap dh0)
+                                                                     (res/Some lroot) nil
+                                                                     (not same-schema)
+                                                                     (DevHost-next-vep dh0) 1 nil)
+                          ((res/Err e) (cons e dh0))
+                          ((res/Ok rout)
+                           (match (dh/desktop-validate-patch (DevHost-host dh0)
+                                                             (rec/reconcileoutput-bytes rout))
+                             ((res/Err e) (cons e dh0))
+                             ((res/Ok vpr)
+                              (let* ((hv (car vpr))
+                                     (hc (dh/desktop-host-set-committed hv (dh/desktophost-shadow hv))))
+                                (cons 0 (make-DevHost m2 st2 hc
+                                                      (rec/reconcileoutput-snapshot rout)
+                                                      (rec/reconcileoutput-next-view-epoch rout))))))))))))))))))))))
