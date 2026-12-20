@@ -4,7 +4,7 @@
 ;;; directly). Separates TelemetryIngest (credit-bounded data plane fed by per-worker 64 KiB local
 ;;; drop-before-flush rings and a bounded 64 KiB direct-emit batcher) from TelemetryCtl (O(1) control
 ;;; lane behind a ref-keyed 4-slot monitored ScrapeGate, ALIEN_ACR_MAX_MBOX >= 64 precondition, and
-;;; direct cooperative + out-of-band exit-actor stop path). A single bounded background TelemetryPoller
+;;; direct cooperative + guarded 'shutdown / out-of-band 'kill stop path). A single bounded background TelemetryPoller
 ;;; refreshes repo/stream stats asynchronously so /metrics scrapes perform zero downstream RPCs.
 
 (module mvc.telemetry
@@ -138,6 +138,10 @@
   ;; Safe non-crashing send wrapped in xa-try so telemetry backpressure never faults callers.
   (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try)
     (let ((r (xa-try (lambda () -> bool (progn (send p msg) t))))) (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Safe non-crashing exit-actor wrapped in xa-try so shutdown on a saturated trap-exit mailbox never aborts teardown.
+  (def- (safe-exit-actor m a) ((p (pid m)) (reason a)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (sup/exit-actor p reason))))) (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Current monotonic clock in milliseconds.
   (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
@@ -710,7 +714,7 @@
     (if (__acr_rt_pid_alive (telemetryhandle-credits h)) (sup/exit-actor (telemetryhandle-credits h) 'kill) nil)
     t)
 
-  ;; Stop all telemetry actors cooperatively + via out-of-band exit-actor, killing survivors within dl-ns.
+  ;; Stop all telemetry actors cooperatively + via guarded 'shutdown exit-actor, killing survivors within dl-ns.
   (def telemetry-stop-deadline ((h TelemetryHandle) (dl-ns i64)) -> bool (!io !actors !try)
     (let* ((now-ns (net/acr-monotonic-ns)) (total-rem (if (fx> dl-ns now-ns) (fx- dl-ns now-ns) 0))
            (coop-ns (fx+ now-ns (fxshr total-rem 1))))
@@ -720,12 +724,12 @@
       (safe-send (telemetryhandle-ctl h) (CtlStop))
       (safe-send (telemetryhandle-scrape-gate h) (ScrapeGateStop))
       (safe-send (telemetryhandle-credits h) (CreditStop))
-      (sup/exit-actor (telemetryhandle-poller h) 'shutdown)
-      (sup/exit-actor (telemetryhandle-direct h) 'shutdown)
-      (sup/exit-actor (telemetryhandle-ingest h) 'shutdown)
-      (sup/exit-actor (telemetryhandle-ctl h) 'shutdown)
-      (sup/exit-actor (telemetryhandle-scrape-gate h) 'shutdown)
-      (sup/exit-actor (telemetryhandle-credits h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-poller h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-direct h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-ingest h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-ctl h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-scrape-gate h) 'shutdown)
+      (safe-exit-actor (telemetryhandle-credits h) 'shutdown)
       (if (await-all-stopped h coop-ns) t (progn (kill-survivors h) (await-all-stopped h dl-ns)))))
 
   ;; Stop telemetry subsystem within its Phase B 2.0 s teardown budget.

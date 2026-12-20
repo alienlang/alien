@@ -2479,7 +2479,7 @@ When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or 
 
 - **`(link pid)` / `(unlink pid)`**: Establish or remove a bidirectional link; an abnormal exit propagates to linked peers unless they trap exits.
 - **`(trap-exit flag)`**: Enables (`t`) or disables (`nil`) exit trapping on the current actor, delivering exit signals as `(exit from-pid reason)` mailbox messages instead of terminating the actor.
-- **`(exit-actor pid reason)`**: Sends an exit signal (including untrappable `'kill`) to `pid`.
+- **`(exit-actor pid reason)`**: Sends an exit signal (including untrappable `'kill`) to `pid`. Untrappable `'kill` bypasses the mailbox and terminates immediately; non-`'kill` signals to a `trap-exit` actor obey `ALIEN_ACR_MAX_MBOX` (raising `mailbox capacity exceeded` at cap), whereas runtime-generated linked `exit` and local/remote monitor `down`/`:down` notices are cap-exempt.
 - **`(start-supervisor strategy child-specs max-restarts)`** and **`(start-supervisor-opts strategy child-specs max-restarts max-seconds)`**: Starts a supervisor actor managing `(list id fn args)` child specs under `'one-for-one`, `'one-for-all`, or `'rest-for-one` restart strategies with a sliding restart-intensity window (`max-restarts` within `max-seconds`; `start-supervisor` defaults to 60 seconds). See [Concurrency Guide: Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) for protocol messages and full examples.
 
 ### Non-Blocking Socket & File I/O under ACR
