@@ -1,0 +1,285 @@
+;;; tests/ml_mobile/rt_runtime_a64.aln -- Pure-Alien freestanding AArch64 whole-model E2E bit-exact
+;;; parity driver (linked with nolibc_start.c + mlm_a64_bridge.c under qemu-aarch64). Verifies tier
+;;; layout-1 Q4_0/Q8_0, F16 4x3 GEMM, and expdiff_row_f32 inside ampk_fenv_call with zero FPCR-
+;;; sensitive FP ops outside the bracket, then runs prefill(68) + 3 decodes + reset(0) + 68*append.
+
+(import rt_a64_common :as a)
+
+;; Runtime-domain C ABI wrappers from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_RUNTIME).
+(extern-c x-f32-to-f16 "a64_f32_to_f16" ((bits u32)) -> u32)
+(extern-c x-rt-op "a64_rt_op" ((op i32) (tr c-ptr) (p0 c-ptr) (p1 c-ptr) (p2 c-ptr)
+                               (out c-ptr) (n0 u64) (n1 u64) (u0 u32) (u1 u32) (uret c-ptr)) -> i32)
+
+;; Named opcodes pinned to enum a64_rt_op_id in tests/ml_mobile/mlm_a64_bridge.c.
+(def- op-quant-a8-32 () -> i64 0)
+;; Opcode for tier->dot_q4_0_l1.
+(def- op-q4-0-l1-tier () -> i64 1)
+;; Opcode for ampk_dot_q4_0_l1_a8_32_scalar.
+(def- op-q4-0-l1-scalar () -> i64 2)
+;; Opcode for tier->dot_q8_0_l1.
+(def- op-q8-0-l1-tier () -> i64 3)
+;; Opcode for ampk_dot_q8_0_l1_a8_32_scalar.
+(def- op-q8-0-l1-scalar () -> i64 4)
+;; Opcode for tier->dot_q4_0_l1_mt.
+(def- op-q4-0-l1-mt-tier () -> i64 5)
+;; Opcode for ampk_dot_q4_0_l1_mt_a8_32_scalar.
+(def- op-q4-0-l1-mt-scalar () -> i64 6)
+;; Opcode for tier->dot_q8_0_l1_mt.
+(def- op-q8-0-l1-mt-tier () -> i64 7)
+;; Opcode for ampk_dot_q8_0_l1_mt_a8_32_scalar.
+(def- op-q8-0-l1-mt-scalar () -> i64 8)
+;; Opcode for ampk_dot_f16_f32_4x3.
+(def- op-dot-f16-f32-4x3 () -> i64 9)
+;; Opcode for ampk_dot_f16_f32 scalar reference.
+(def- op-dot-f16-f32 () -> i64 10)
+;; Opcode for ampk_expdiff_f32 scalar reference.
+(def- op-expdiff-f32 () -> i64 11)
+;; Opcode for ampk_expdiff_row_f32.
+(def- op-expdiff-row () -> i64 12)
+
+;; Exact binary32 literal 0.001f (0x3a83126f).
+(def- f32-001 () -> i64 981668463)
+;; Exact binary32 literal 0.02f (0x3ca3d70a).
+(def- f32-02 () -> i64 1017370378)
+;; Exact binary32 literal 0.01f (0x3c23d70a).
+(def- f32-01 () -> i64 1008981770)
+;; Exact binary32 literal 2.0f (0x40000000).
+(def- f32-2 () -> i64 1073741824)
+;; Exact binary32 literal 1.5f (0x3fc00000).
+(def- f32-1-5 () -> i64 1069547520)
+;; Exact binary32 literal -120.0f (0xc2f00000).
+(def- f32-neg120 () -> i64 3270508544)
+;; Exact binary32 literal -90.0f (0xc2b40000).
+(def- f32-neg90 () -> i64 3266576384)
+
+;; Fill 384 runtime activations x[3][128] via exact fenv-bracketed binary32 scale 0.001f; returns updated rng.
+(def- fill-x384 ((x int) (i i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i 384)
+    rng
+    (let* ((nr (a/lcg32 rng))
+           (bits (a/c-scale-f32 (fx- (fxshr nr 16) 32768) (f32-001))))
+      (ffi-write-i32 x (fx* i 4) bits)
+      (fill-x384 x (fx+ i 1) nr))))
+
+;; Quantize 3 tokens of 128 floats at x into a8 via tier->quant_a8_32; returns true on all AMPK_OK.
+(def- quant-toks3 ((tr int) (x int) (a8 int) (tk i64)) -> bool !ffi
+  (if (fx>= tk 3)
+    t
+    (let ((rc (x-rt-op (op-quant-a8-32) tr (ffi-ptr-add x (fx* tk 512)) 0 0
+                       (ffi-ptr-add a8 (fx* tk 144)) 128 0 0 0 0)))
+      (if (fx= rc 0) (quant-toks3 tr x a8 (fx+ tk 1)) nil))))
+
+;; Fill n bytes at buf from upper byte of LCG stream; returns updated rng.
+(def- fill-rng-bytes ((buf int) (i i64) (n i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i n)
+    rng
+    (let ((nr (a/lcg32 rng)))
+      (ffi-write-u8 buf i (fxand (fxshr nr 24) 255))
+      (fill-rng-bytes buf (fx+ i 1) n nr))))
+
+;; Fill 16 shared f16 scales for q4s and q8s via exact fenv-bracketed binary32 scale 0.02f.
+(def- fill-l1-scales ((q4s int) (q8s int) (i i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i 16)
+    rng
+    (let* ((nr (a/lcg32 rng))
+           (h (x-f32-to-f16 (a/c-scale-f32 (fx- (fxand nr 255) 128) (f32-02)))))
+      (ffi-write-u16 q4s (fx* i 2) h)
+      (ffi-write-u16 q8s (fx* i 2) h)
+      (fill-l1-scales q4s q8s (fx+ i 1) nr))))
+
+;; Fill 4x128 F16 weights (incl. subnormal 0x0001 at i=0 and -0.0 0x8000 at i=1) via binary32 0.01f.
+(def- fill-wf16 ((wf16 int) (i i64) (rng i64)) -> i64 !ffi
+  (if (fx>= i 512)
+    rng
+    (let* ((nr (a/lcg32 rng))
+           (h (cond
+                ((fx= i 0) 1)
+                ((fx= i 1) 32768)
+                (t (x-f32-to-f16 (a/c-scale-f32 (fx- (fxand nr 255) 128) (f32-01)))))))
+      (ffi-write-u16 wf16 (fx* i 2) h)
+      (fill-wf16 wf16 (fx+ i 1) nr))))
+
+;; Verify 4x3 F16 GEMM outputs against scalar ampk_dot_f16_f32 for row r and token tk.
+(def- chk-f16-cells ((wf16 int) (x int) (o8 int) (uret int) (n i64) (r i64) (tk i64)) -> bool !ffi
+  (cond
+    ((fx>= r 4) t)
+    ((fx>= tk 3) (chk-f16-cells wf16 x o8 uret n (fx+ r 1) 0))
+    (t (let ((rc (x-rt-op (op-dot-f16-f32) 0 (ffi-ptr-add wf16 (fx* (fx* r n) 2))
+                          (ffi-ptr-add x (fx* tk 512)) 0 0 n 0 0 0 uret)))
+         (if (and (fx= rc 0) (fx= (ffi-read-u32 o8 (fx* (fx+ (fx* r 3) tk) 4)) (ffi-read-u32 uret 0)))
+           (chk-f16-cells wf16 x o8 uret n r (fx+ tk 1))
+           nil)))))
+
+;; Sweep F16 4x3 GEMM across odd and K-tile-crossing lengths {0, 7, 13, 128}.
+(def- chk-f16-lens ((wf16 int) (x int) (xp int) (o8 int) (uret int) (ls (list i64))) -> bool !ffi
+  (if (null ls)
+    t
+    (let* ((n (car ls))
+           (rc (x-rt-op (op-dot-f16-f32-4x3) 0 wf16 xp 0 o8 (fx* n 2) n 0 0 0)))
+      (if (and (fx= rc 0) (chk-f16-cells wf16 x o8 uret n 0 0))
+        (chk-f16-lens wf16 x xp o8 uret (cdr ls))
+        nil))))
+
+;; Return true iff finite IEEE binary32 bit pattern u represents a value strictly less than 2.0f.
+(def- f32-bits-lt-2 ((u i64)) -> bool
+  (or (not (fx= (fxand u 2147483648) 0)) (fx< u (f32-2))))
+
+;; Initialize sc[0..19) and scalar reference scr[0..19) using pure bit ops + ampk_fenv_call.
+(def- init-expdiff ((x int) (sc int) (scr int) (uret int) (j i64)) -> bool !ffi
+  (if (fx>= j 19)
+    t
+    (let* ((xb (cond
+                 ((fx= j 0) (f32-2))
+                 ((fx= j 1) (f32-neg120))
+                 ((fx= j 2) (f32-neg90))
+                 (t (let ((u (ffi-read-u32 x (fx* j 4)))) (if (f32-bits-lt-2 u) u (f32-1-5))))))
+           (_ (ffi-write-i32 sc (fx* j 4) xb))
+           (rc (x-rt-op (op-expdiff-f32) 0 0 0 0 0 0 0 xb (f32-2) uret)))
+      (if (fx= rc 0)
+        (progn
+          (ffi-write-i32 scr (fx* j 4) (ffi-read-u32 uret 0))
+          (init-expdiff x sc scr uret (fx+ j 1)))
+        nil))))
+
+;; Verify tier layout-1 Q4_0/Q8_0 (1-tok & MT), F16 4x3 GEMM, and expdiff_row_f32 are 0-ULP bit-exact.
+(def- check-tier-layout1 ((tr int)) -> bool !ffi
+  (let* ((x (a/c-guarded 1536)) (a8 (a/c-guarded 432)) (q4q (a/c-guarded 256)) (q4s (a/c-guarded 32))
+         (q8q (a/c-guarded 512)) (q8s (a/c-guarded 32)) (o4 (a/c-guarded 48)) (r4 (a/c-guarded 48))
+         (o8 (a/c-guarded 48)) (r8 (a/c-guarded 48)) (ap (a/c-guarded 24)) (xp (a/c-guarded 24))
+         (wf16 (a/c-guarded 1024)) (sc (a/c-guarded 76)) (scr (a/c-guarded 76)) (tmp4 (a/c-guarded 4)))
+    (if (or (= x 0) (= a8 0) (= q4q 0) (= q4s 0) (= q8q 0) (= q8s 0) (= o4 0) (= r4 0)
+            (= o8 0) (= r8 0) (= ap 0) (= xp 0) (= wf16 0) (= sc 0) (= scr 0) (= tmp4 0))
+      nil
+      (let ((r0 (fill-x384 x 0 1437217553)))
+        (if (not (quant-toks3 tr x a8 0))
+          nil
+          (let* ((r1 (fill-rng-bytes q4q 0 256 r0))
+                 (r2 (fill-rng-bytes q8q 0 512 r1))
+                 (r3 (fill-l1-scales q4s q8s 0 r2))
+                 (_ (ffi-write-ptr ap 0 a8))
+                 (_ (ffi-write-ptr ap 8 (ffi-ptr-add a8 144)))
+                 (_ (ffi-write-ptr ap 16 (ffi-ptr-add a8 288)))
+                 (_ (ffi-write-ptr xp 0 x))
+                 (_ (ffi-write-ptr xp 8 (ffi-ptr-add x 512)))
+                 (_ (ffi-write-ptr xp 16 (ffi-ptr-add x 1024)))
+                 (ok1 (and (fx= (x-rt-op (op-q4-0-l1-tier) tr q4q q4s a8 o4 4 0 0 0 0) 0)
+                           (fx= (x-rt-op (op-q4-0-l1-scalar) 0 q4q q4s a8 r4 4 0 0 0 0) 0)
+                           (fx= (x-rt-op (op-q8-0-l1-tier) tr q8q q8s a8 o8 4 0 0 0 0) 0)
+                           (fx= (x-rt-op (op-q8-0-l1-scalar) 0 q8q q8s a8 r8 4 0 0 0 0) 0))))
+            (if (not (and ok1 (a/eq-u32-span o4 r4 0 4) (a/eq-u32-span o8 r8 0 4)))
+              nil
+              (let ((ok2 (and (fx= (x-rt-op (op-q4-0-l1-mt-tier) tr q4q q4s ap o4 3 4 0 0 0) 0)
+                              (fx= (x-rt-op (op-q4-0-l1-mt-scalar) 0 q4q q4s ap r4 3 4 0 0 0) 0)
+                              (fx= (x-rt-op (op-q8-0-l1-mt-tier) tr q8q q8s ap o8 3 4 0 0 0) 0)
+                              (fx= (x-rt-op (op-q8-0-l1-mt-scalar) 0 q8q q8s ap r8 3 4 0 0 0) 0))))
+                (if (not (and ok2 (a/eq-u32-span o4 r4 0 12) (a/eq-u32-span o8 r8 0 12)))
+                  nil
+                  (progn
+                    (fill-wf16 wf16 0 r3)
+                    (if (not (chk-f16-lens wf16 x xp o8 tmp4 (list 0 7 13 128)))
+                      nil
+                      (and (init-expdiff x sc scr tmp4 0)
+                           (fx= (x-rt-op (op-expdiff-row) 0 0 0 0 sc 19 0 (f32-2) 0 0) 0)
+                           (a/eq-u32-span sc scr 0 19)))))))))))))
+
+;; Fill 68 deterministic prompt tokens (i * 17 + 3) mod 256 into toks.
+(def- fill-toks68 ((toks int) (i i64)) -> i64 !ffi
+  (if (fx>= i 68)
+    0
+    (progn
+      (ffi-write-i32 toks (fx* i 4) (mod (fx+ (fx* i 17) 3) 256))
+      (fill-toks68 toks (fx+ i 1)))))
+
+;; Decode 3 tokens into dec3 using fixed sampling parameters; returns true on all AMPK_OK.
+(def- decode3 ((m int) (cfg int) (dec3 int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 3) t)
+    ((fx= (a/c-decode m cfg 0.7 40 0.9 0.05 1.15 305419896 2596069104 (ffi-ptr-add dec3 (fx* i 4))) 0)
+     (decode3 m cfg dec3 (fx+ i 1)))
+    (t nil)))
+
+;; Append all 68 tokens from toks one by one; returns true on all AMPK_OK.
+(def- append68 ((m int) (toks int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 68) t)
+    ((fx= (a/c-append m (ffi-read-i32 toks (fx* i 4))) 0)
+     (append68 m toks (fx+ i 1)))
+    (t nil)))
+
+;; Run prefill(68) + 3 decodes + reset(0) + 68*append and print exact XXH64 logits/KV digests.
+(def- run-e2e ((m int) (tname str)) -> i64 (!io !ffi)
+  (let* ((toks (a/c-guarded 272)) (dec3 (a/c-guarded 12)) (cfg (a/c-guarded 48))
+         (st (a/c-guarded 128)) (v4 (a/c-guarded 4))
+         (h-pre (a/c-guarded 8)) (h-kv (a/c-guarded 8)) (h-aft (a/c-guarded 8))
+         (h-app (a/c-guarded 8)) (h-kva (a/c-guarded 8)))
+    (cond
+      ((or (= toks 0) (= dec3 0) (= cfg 0) (= st 0) (= v4 0)
+           (= h-pre 0) (= h-kv 0) (= h-aft 0) (= h-app 0) (= h-kva 0))
+       (progn (print-err "[FAIL] a64 alloc") 1))
+      ((progn (fill-toks68 toks 0) (not (fx= (a/c-prefill m toks 68) 0)))
+       (progn (print-err "[FAIL] prefill") 1))
+      ((not (fx= (a/c-logits-hash m st v4 h-pre) 0)) (progn (print-err "[FAIL] logits") 1))
+      ((progn (a/c-kv-hash m h-kv) (not (decode3 m cfg dec3 0))) (progn (print-err "[FAIL] decode") 1))
+      ((not (fx= (a/c-logits-hash m st v4 h-aft) 0)) (progn (print-err "[FAIL] logits after") 1))
+      ((not (fx= (a/c-reset m 0) 0)) (progn (print-err "[FAIL] reset") 1))
+      ((not (append68 m toks 0)) (progn (print-err "[FAIL] append") 1))
+      ((not (fx= (a/c-logits-hash m st v4 h-app) 0)) (progn (print-err "[FAIL] logits app") 1))
+      ((progn (a/c-kv-hash m h-kva) (not (and (a/eq-u64-buf h-pre h-app) (a/eq-u64-buf h-kv h-kva))))
+       (progn (print-err "[FAIL] prefill!=append") 1))
+      (t
+       (let* ((d0 (str (ffi-read-i32 dec3 0)))
+              (d1 (str (ffi-read-i32 dec3 4)))
+              (d2 (str (ffi-read-i32 dec3 8)))
+              (p1 (cat "[PASS] a64-e2e " (cat tname (cat " hash=" (a/hex64-buf h-pre)))))
+              (p2 (cat " kv=" (cat (a/hex64-buf h-kv) (cat " dec=" (cat d0 (cat "," (cat d1 (cat "," d2)))))))))
+         (print (cat p1 (cat p2 (cat " after=" (a/hex64-buf h-aft)))))
+         0)))))
+
+;; Verify partial-fallback tier rejection, golden x[3][128] XXH64 under default & hostile FPCR, and FPCR restore.
+(def- run-check-guards () -> i64 (!io !ffi)
+  (let* ((x (a/c-guarded 1536))
+         (st (a/c-guarded 128))
+         (out8 (a/c-guarded 8))
+         (want "7ce59f7276e71e00")
+         (hostile 29360128))
+    (cond
+      ((or (= x 0) (= st 0) (= out8 0))
+       (progn (print-err "[FAIL] a64 guards alloc") 1))
+      ((not (a/c-tier-self-check))
+       (progn (print-err "[FAIL] a64 tier self-check") 1))
+      (t
+       (let* ((orig (a/c-fpcr-get))
+              (_ (fill-x384 x 0 1437217553))
+              (h-def (a/hash-buf-hex st out8 x 1536))
+              (_ (a/c-fpcr-set hostile))
+              (_ (fill-x384 x 0 1437217553))
+              (after-fpcr (a/c-fpcr-get))
+              (h-rz (a/hash-buf-hex st out8 x 1536)))
+         (a/c-fpcr-set orig)
+         (cond
+           ((not (equal h-def want))
+            (progn (print-err (cat "[FAIL] a64 x384 default digest " h-def)) 1))
+           ((not (equal h-rz want))
+            (progn (print-err (cat "[FAIL] a64 x384 hostile-FPCR digest " h-rz)) 1))
+           ((not (fx= after-fpcr hostile))
+            (progn (print-err "[FAIL] a64 FPCR not restored") 1))
+           (t
+            (print (cat "[PASS] a64-guards tiers=ok x384=" (cat h-rz " fpcr-restored=1")))
+            0)))))))
+
+;; Freestanding AArch64 whole-model E2E entry point (usage: runtime_a64_test <pkg> <tier> | --check-guards).
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (cond
+      ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-guards")) (run-check-guards))
+      ((not (fx= (len av) 3)) (progn (print-err "usage: runtime_a64_test <pkg> <tier>") 2))
+      (t
+       (let* ((pkg (a/nth-str av 1))
+              (tname (a/nth-str av 2))
+              (tr (a/c-find-tier tname)))
+         (cond
+           ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
+           ((not (check-tier-layout1 tr)) (progn (print-err "[FAIL] layout1/f16_4x3 tier mismatch") 1))
+           (t
+            (let ((m (a/c-open-pkg pkg tr)))
+              (if (= m 0) (progn (print-err "[FAIL] a64 open") 1) (run-e2e m tname))))))))))
