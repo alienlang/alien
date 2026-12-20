@@ -890,25 +890,34 @@
     (check-wpq4-safe-cancel! ts (cat tag " np2") 281475010265088.0 nil do-pack)
     ;; M=4, N=1, K=64 FP64-fallback non-contracting cancellation under Clang -ffp-contract=fast -> exact +0.0f.
     (check-wpq4-fp64-cancel! ts tag do-pack)
-    ;; Unpacked VNNI/FP32 draft prefill at K=640 (no resident pack, M=4): gated on AVX-512 q4_g32 spec support,
-    ;; verifying exact baseline-KV parity under live FP traps for extreme A/SW, canceling 0xff gate, and 1e38/1e-38.
-    (let* ((cfg (mdl/make-infermodelconfig 'llama 2 20 20 640 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
-           (p0 (llama/llama-init-params (llama/make-llamaconfig 8 640 32 2 20 20 16 1.0e-5 10000.0 nil) 69))
-           (o640 (ten/tensor-full '(640) 'f32 1.0))
-           (p-base (put (put (put (put p0 "model.embed_tokens.weight" (ten/tensor-full '(8 640) 'f32 1.0))
-                                  "model.layers.0.input_layernorm.weight" o640)
-                             "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(640 640) 'f32 0.0))
-                        "model.layers.1.input_layernorm.weight" o640))
-           (p-ref (put p-base "model.layers.0.post_attention_layernorm.weight" o640))
-           (ref-opt (run-compact-extreme-kv-opt! ts cfg p-ref p0 '(1 2 3 4) 136 (f32-vec-make 640 0.0)
-                                                 255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) nil)))
-      (if (null ref-opt)
-        (print (cat "  [SKIP] " tag " unpacked K=640 q4_g32 spec: UNSUPPORTED on non-AVX-512 build"))
-        (let* ((kref (car ref-opt))
+    ;; Unpacked VNNI/FP32 draft prefill at K=640 (no resident pack, M=4): gated strictly on
+    ;; INFO cpu_avx512=1 (never swallowing unexpected runtime fallback on AVX-512), verifying exact
+    ;; baseline-KV parity under live FP traps for extreme A/SW, canceling 0xff gates, and 1e38/1e-38.
+    (let* ((info (assert-ok (cat tag " info") (rt/rt-info ts)))
+           (has-a512 (equal (map-get-or info "cpu_avx512" "0") "1")))
+      (if (not has-a512)
+        (print (cat "  [SKIP] " tag " unpacked K=640 q4_g32 spec: cpu_avx512=0"))
+        (let* ((cfg (mdl/make-infermodelconfig 'llama 2 20 20 640 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
+               (p0 (llama/llama-init-params (llama/make-llamaconfig 8 640 32 2 20 20 16 1.0e-5 10000.0 nil) 69))
+               (o640 (ten/tensor-full '(640) 'f32 1.0))
+               (p-base (put (put (put (put p0 "model.embed_tokens.weight" (ten/tensor-full '(8 640) 'f32 1.0))
+                                      "model.layers.0.input_layernorm.weight" o640)
+                                 "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(640 640) 'f32 0.0))
+                            "model.layers.1.input_layernorm.weight" o640))
+               (p-ref (put p-base "model.layers.0.post_attention_layernorm.weight" o640))
+               (kref (run-compact-extreme-kv! ts cfg p-ref p0 '(1 2 3 4) 136 (f32-vec-make 640 0.0)
+                                              255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) nil))
                (p-ea (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e37)))
                (p-es (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e5)))
                (p-e38 (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e38)))
+               (p-p53 (put p-base "model.layers.0.post_attention_layernorm.weight"
+                           (ten/tensor-full '(640) 'f32 9007199254740992.0)))
                (gsc-alt (let (((v !f32-vec) (f32-vec-make 640 0.0))) (alt-f32-loop v 0 640 1.0e5 -1.0e5)))
+               (gsc-g0g4 (let (((v !f32-vec) (f32-vec-make 640 0.0)))
+                           (g0g4-cancel-scales-loop v 0 32 20 140737505132544.0 -140737505132544.0 0.0)))
+               (gsc-3term (let (((v !f32-vec) (f32-vec-make 640 0.0)))
+                            (g0g4-cancel-scales-loop v 0 32 20 105553141432320.0 -70368760954880.0 -35184380477440.0)))
+               (usc-p47 (f32-vec-make 640 140737488355328.0))
                (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
                                             255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
                (ks (run-compact-extreme-kv! ts cfg p-es p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e37)
@@ -916,11 +925,17 @@
                (kc (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 255 gsc-alt
                                             255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
                (kt (run-compact-extreme-kv! ts cfg p-e38 p0 '(1 2 3 4) 255 (f32-vec-make 640 1.0e-38)
-                                            136 (f32-vec-make 640 1.0e-38) 255 (f32-vec-make 640 1.0) nil)))
+                                            136 (f32-vec-make 640 1.0e-38) 255 (f32-vec-make 640 1.0) nil))
+               (ksg (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-g0g4
+                                             255 usc-p47 255 (f32-vec-make 640 1.0) nil))
+               (ksg3 (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-3term
+                                              255 usc-p47 255 (f32-vec-make 640 1.0) nil)))
           (assert-true (cat tag " unpacked K=640 extreme A == ref") (f64= (f32-max-diff kref ka 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme SW == ref") (f64= (f32-max-diff kref ks 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme cancel 0xff == ref") (f64= (f32-max-diff kref kc 0 0.0) 0.0))
-          (assert-true (cat tag " unpacked K=640 extreme 1e38/1e-38 == ref") (f64= (f32-max-diff kref kt 0 0.0) 0.0)))))
+          (assert-true (cat tag " unpacked K=640 extreme 1e38/1e-38 == ref") (f64= (f32-max-diff kref kt 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 SwiGLU g0+g4 cancel == ref") (f64= (f32-max-diff kref ksg 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 SwiGLU 3-term cancel == ref") (f64= (f32-max-diff kref ksg3 0 0.0) 0.0)))))
     ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
     (let* ((a4 (f32-vec-make 256 1.0e37))
            (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
@@ -1513,43 +1528,17 @@
                 qws (mdl/modelweights-owns-handles mw) (mdl/modelweights-uploaded mw))))
     (cons mw2 (list hqw hsc))))
 
+;; Sets per-row group 0=s0, group 4=s4, group 8=s8 across nrows rows of stride ng (all other groups 0.0).
+(def- g0g4-cancel-scales-loop ((v !f32-vec) (r i64) (nrows i64) (ng i64) (s0 f64) (s4 f64) (s8 f64)) -> !f32-vec
+  (if (fx>= r nrows) v
+    (let* ((base (fx* r ng))
+           ((v1 !f32-vec) (put v base s0))
+           ((v2 !f32-vec) (put v1 (fx+ base 4) s4))
+           ((v3 !f32-vec) (put v2 (fx+ base 8) s8)))
+      (g0g4-cancel-scales-loop v3 (fx+ r 1) nrows ng s0 s4 s8))))
+
 ;; Runs one 2-layer CPU_LLAMA_SPEC_RUN step (decode when prompt=nil, prefill otherwise) with custom L0 MLP scales,
 ;; returning Layer-1 K floats for packed (use-wp=t -> rt_ls_wpq4_panel_compact) or unpacked.
-;; Like run-compact-extreme-kv!, returning nil on ERR_UNSUPPORTED (non-AVX-512 build) and failing on other errors.
-(def- run-compact-extreme-kv-opt! ((s8 rt/RtSession) (cfg mdl/InferModelConfig) (p-draft (map str ten/Tensor))
-                                   (p-tgt (map str ten/Tensor)) (prompt (list i64)) (gb i64) (gsc f32-vec)
-                                   (ub i64) (usc f32-vec) (db i64) (dsc f32-vec)
-                                   (use-wp bool)) -> (list f32-vec) (!io !fs !fs-ro !net !try)
-  (let* ((d (mdl/infermodelconfig-d-model cfg)) (ff (mdl/infermodelconfig-d-ff cfg))
-         (ed (assert-ok "rcxo ed" (eng/infer-engine-init-live! s8 cfg p-draft 'q4_g32 4 8 nil)))
-         (et (assert-ok "rcxo et" (eng/infer-engine-init-live! s8 cfg p-tgt 'none 4 8 nil)))
-         (wd (car (eng/inferengine-weight-snaps ed))) (wt (car (eng/inferengine-weight-snaps et)))
-         (o1 (override-q4-weight! s8 (eng/weightsnapshot-weights wd) "model.layers.0.mlp.gate_proj.weight" ff d gb gsc))
-         (o2 (override-q4-weight! s8 (car o1) "model.layers.0.mlp.up_proj.weight" ff d ub usc))
-         (o3 (override-q4-weight! s8 (car o2) "model.layers.0.mlp.down_proj.weight" d ff db dsc))
-         (mw-ov (car o3))
-         (ex-hs (append (cdr o1) (append (cdr o2) (cdr o3))))
-         (pks (if use-wp (wpack-q4-layers! s8 mw-ov cfg 0 2 nil) nil))
-         (plen (len prompt))
-         (res (sf/spec-run-in-daemon! s8 mw-ov (eng/weightsnapshot-plan wd)
-                (eng/inferengine-k-pools ed) (eng/inferengine-v-pools ed) '(0 1) 8 0 prompt
-                (eng/weightsnapshot-weights wt) (eng/weightsnapshot-plan wt)
-                (eng/inferengine-k-pools et) (eng/inferengine-v-pools et) '(0 1) 8 plen nil 0 plen '(7) 1 3))
-         (out (cond
-                ((and (pairp res) (eq (car res) 'ok))
-                 (let ((_dr (assert-true "rcxo drafted > 0" (fx> (nth 2 (cdr res)) 0))))
-                   (list (assert-ok "rcxo dl k1" (rt/rt-download-f32 s8 (nth 1 (eng/inferengine-k-pools ed)))))))
-                ((and (pairp res) (eq (car res) 'fallback)) nil)
-                ((and (pairp res) (eq (car res) 'err) (stringp (cdr res))
-                      (or (strx/contains (cdr res) "UNSUPPORTED") (strx/contains (cdr res) "AVX-512")))
-                 nil)
-                (t (error (cat "rcxo spec run failed: " (format-sexp res)))))))
-    (free-all-hs! s8 pks)
-    (free-all-hs! s8 ex-hs)
-    (assert-ok "td" (eng/infer-engine-teardown! ed))
-    (assert-ok "td" (eng/infer-engine-teardown! et))
-    out))
-
 (def- run-compact-extreme-kv! ((s8 rt/RtSession) (cfg mdl/InferModelConfig) (p-draft (map str ten/Tensor))
                                (p-tgt (map str ten/Tensor)) (prompt (list i64)) (gb i64) (gsc f32-vec)
                                (ub i64) (usc f32-vec) (db i64) (dsc f32-vec)
