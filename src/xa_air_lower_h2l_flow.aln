@@ -1158,16 +1158,205 @@
     (xa-air-h2l-st-set-f64map
       (xa-air-h2l-st-set-subst st4 (xa-sb-put p (car r) (xa-air-h2l-st-subst st4)))
       (xa-sb-put (car r) (car c) (xa-air-h2l-st-f64map st4)))))
+;; Extract a non-negative constant fixnum index `<= 268435439` from AIR operand `op`, or nil.
+(def- xa-air-h2l-ftrim-cidx (op valtbl blocks)
+  (xa-air-h2l-const-nonneg-idx op nil (xa-air-h2l-const-fixnum op valtbl blocks) 268435439))
+
+;; Match a certified-affine `rt_fbip_u8_vec_fill` with constant non-negative `[L0, L0+C0)` (`C0 >= 64`).
+;; Checks callee symbol first so unrelated `call.rt` instructions reject in O(1) without walking args.
+(def- xa-air-h2l-ftrim-match-fill (ins valtbl blocks)
+  (let ((as (xa-air-inst-args ins)))
+    (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+             (equal (str (xa-air-v-op-arg1 (car as))) "rt_fbip_u8_vec_fill"))
+      (let ((ds (xa-air-inst-dsts ins)) (at (xa-air-inst-attrs ins)))
+        (if (and (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 5)
+                 (null (xa-air-v-get-attr at "cap"))
+                 (let ((dt (xa-air-v-param-type (car ds)))) (or (null dt) (equal (str dt) "val")))
+                 (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                 (equal (xa-air-v-op-type (nth 1 as) valtbl) "val")
+                 (equal (xa-air-v-op-type (nth 4 as) valtbl) "val"))
+          (let ((l0 (xa-air-h2l-ftrim-cidx (nth 2 as) valtbl blocks))
+                (c0 (xa-air-h2l-ftrim-cidx (nth 3 as) valtbl blocks)))
+            (if (and (not (null l0)) (not (null c0)) (fx>= c0 64) (fx<= (fx+ l0 c0) 268435439))
+              (list (xa-air-v-dst-name (car ds)) l0 c0 as (xa-air-inst-facts ins))
+              nil))
+          nil))
+      nil)))
+
+;; Scan forward over pure integer `h.const`s and chained `rt_fbip_u8_vec_copy` sites (`<= 8` copies) consuming `cur-d`.
+(def- xa-air-h2l-ftrim-scan (insts j lim cur-d valtbl blocks seen-m seen-vs skip-m copies ncp)
+  (if (or (fx>= j lim) (fx>= ncp 8))
+    (cons seen-vs (reverse copies))
+    (let* ((ni (vec-ref insts j)) (nop0 (xa-air-inst-op ni))
+           (nop (if (stringp nop0) nop0 (str nop0)))
+           (as (xa-air-inst-args ni)) (ds (xa-air-inst-dsts ni)))
+      (cond
+        ((and (equal nop "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i))
+         (let ((sk1 (if (and (pairp ds) (null (cdr ds))) (put skip-m (xa-air-v-dst-name (car ds)) t) skip-m)))
+           (xa-air-h2l-ftrim-scan insts (fx+ j 1) lim cur-d valtbl blocks seen-m seen-vs sk1 copies ncp)))
+        ((and (equal nop "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+              (equal (str (xa-air-v-op-arg1 (car as))) "rt_fbip_u8_vec_copy")
+              (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 6)
+              (null (xa-air-v-get-attr (xa-air-inst-attrs ni) "cap"))
+              (let ((dt (xa-air-v-param-type (car ds)))) (or (null dt) (equal (str dt) "val")))
+              (eq (xa-air-v-op-tag (nth 1 as)) 'var) (equal (xa-air-v-op-arg1 (nth 1 as)) cur-d)
+              (eq (xa-air-v-op-tag (nth 3 as)) 'var) (equal (xa-air-v-op-type (nth 3 as) valtbl) "val")
+              (let ((sn (xa-air-v-op-arg1 (nth 3 as))))
+                (and (not (equal sn cur-d)) (not (has seen-m sn)) (not (has skip-m sn)))))
+         (let ((do (xa-air-h2l-ftrim-cidx (nth 2 as) valtbl blocks))
+               (so (xa-air-h2l-ftrim-cidx (nth 4 as) valtbl blocks))
+               (cn (xa-air-h2l-ftrim-cidx (nth 5 as) valtbl blocks)))
+           (if (and (not (null do)) (not (null so)) (not (null cn))
+                    (fx<= (fx+ do cn) 268435439) (fx<= (fx+ so cn) 268435439))
+             (xa-air-h2l-ftrim-scan insts (fx+ j 1) lim (xa-air-v-dst-name (car ds)) valtbl blocks
+               (put seen-m cur-d t) (cons cur-d seen-vs) skip-m (cons (list (nth 3 as) do so cn) copies) (fx+ ncp 1))
+             (cons seen-vs (reverse copies)))))
+        (t (cons seen-vs (reverse copies)))))))
+
+;; Verify every intermediate chain link in `vlist` (`<= 8` names) has `<= 1` total use in cached function map `uses`.
+(def- xa-air-h2l-ftrim-uses-ok-p (vlist uses)
+  (cond
+    ((null vlist) t)
+    ((let ((c (get uses (car vlist)))) (and (not (null c)) (fx> c 1))) nil)
+    (t (xa-air-h2l-ftrim-uses-ok-p (cdr vlist) uses))))
+
+;; Insert interval `(lo . hi)` into ascending-`lo` sorted list `xs` (tail-recursive, `<= 8` items).
+(def- xa-air-h2l-ftrim-ins-iv (iv xs acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc (list iv)))
+    ((fx<= (car iv) (caar xs)) (xa-rev-prepend acc (cons iv xs)))
+    (t (xa-air-h2l-ftrim-ins-iv iv (cdr xs) (cons (car xs) acc)))))
+
+;; Collect and sort non-empty copy destination intervals `(do . do+cn)` ascending by start offset.
+(def- xa-air-h2l-ftrim-sort-ivs (copies acc)
+  (if (null copies) acc
+    (let* ((cp (car copies)) (do (nth 1 cp)) (cn (nth 3 cp)))
+      (xa-air-h2l-ftrim-sort-ivs (cdr copies)
+        (if (fx> cn 0) (xa-air-h2l-ftrim-ins-iv (cons do (fx+ do cn)) acc nil) acc)))))
+
+;; Merge overlapping or adjacent sorted `(lo . hi)` intervals.
+(def- xa-air-h2l-ftrim-merge-ivs (xs cur acc)
+  (if (null xs) (reverse (cons cur acc))
+    (let ((nx (car xs)))
+      (if (fx<= (car nx) (cdr cur))
+        (xa-air-h2l-ftrim-merge-ivs (cdr xs) (cons (car cur) (if (fx> (cdr nx) (cdr cur)) (cdr nx) (cdr cur))) acc)
+        (xa-air-h2l-ftrim-merge-ivs (cdr xs) nx (cons cur acc))))))
+
+;; Trim `[lo, hi)` from left and right against sorted disjoint intervals `ivs`, returning `(new-lo . new-cnt)`.
+(def- xa-air-h2l-ftrim-apply-ivs (ivs lo hi)
+  (cond
+    ((or (fx>= lo hi) (null ivs)) (cons lo (if (fx> hi lo) (fx- hi lo) 0)))
+    (t
+     (let ((a (caar ivs)) (b (cdar ivs)))
+       (cond
+         ((and (fx<= a lo) (fx>= b hi)) (cons lo 0))
+         ((and (fx<= a lo) (fx> b lo)) (xa-air-h2l-ftrim-apply-ivs (cdr ivs) b hi))
+         ((and (fx< a hi) (fx>= b hi)) (xa-air-h2l-ftrim-apply-ivs (cdr ivs) lo a))
+         (t (xa-air-h2l-ftrim-apply-ivs (cdr ivs) lo hi)))))))
+
+;; Maximum destination byte end across `copies`, starting from `mx = L0 + C0`.
+(def- xa-air-h2l-ftrim-max-end (copies mx)
+  (if (null copies) mx
+    (let ((e (fx+ (nth 1 (car copies)) (nth 3 (car copies)))))
+      (xa-air-h2l-ftrim-max-end (cdr copies) (if (fx> e mx) e mx)))))
+
+;; Emit u8-vec type, non-aliasing (`sv != dv`), and source-span guards for each copy in `copies`, jumping to `fail` on miss.
+(def- xa-air-h2l-ftrim-chk-srcs (copies dbits subst kmap fail src st)
+  (if (null copies) st
+    (let* ((cp (car copies)) (sv0 (nth 0 cp)) (send (fx+ (nth 2 cp) (nth 3 cp)))
+           (sv (if (fx= (map-len subst) 0) sv0 (xa-air-h2l-subst-op sv0 subst)))
+           (ku8 (or (xa-air-h2l-op-is-kind-p sv0 kmap "u8-vec") (xa-air-h2l-op-is-kind-p sv kmap "u8-vec")))
+           (s1 (if ku8 st (xa-air-h2l-emit-subtag-guard sv 248 fail src st)))
+           (sbr (xa-air-h2l-ef1 "i64" "l.val.bits" sv s1))
+           (s2 (xa-air-h2l-gd2 "l.ne" (xa-air-vop dbits) (xa-air-vop (car sbr)) fail src (cdr sbr)))
+           (s3 (if (fx> send 0)
+                 (let ((slr (xa-air-h2l-ef3 "i64" "l.load" (xa-air-top "i64") sv (xa-air-iop 3) s2)))
+                   (xa-air-h2l-gd2 "l.uge" (xa-air-vop (car slr)) (xa-air-iop send) fail src (cdr slr)))
+                 s2)))
+      (xa-air-h2l-ftrim-chk-srcs (cdr copies) dbits subst kmap fail src s3))))
+
+;; Emit guarded dead-store-trimmed `rt_fbip_u8_vec_fill` (`[L0, L0+C0)` -> `[new-L, new-L+new-C)`) with cold fallback.
+(def- xa-air-h2l-ftrim-emit (d1 l0 c0 new-l new-c orig-args facts copies src valtbl blocks st)
+  (let* ((st0 (if (eq (vec-ref (vec-ref st 5) 3) src) st (xa-air-h2l-st-set-src st src)))
+         (subst (vec-ref (vec-ref st0 5) 2))
+         (args (if (fx= (map-len subst) 0) orig-args (xa-air-h2l-subst-ops orig-args subst)))
+         (kmap (xa-air-h2l-st-kmap st0)) (dv (nth 1 args)) (bv (nth 4 args))
+         (kd (xa-air-h2l-arg-kind-p 1 nil orig-args args kmap "u8-vec"))
+         (kb (xa-air-h2l-arg-fix-p 4 nil orig-args args kmap valtbl blocks))
+         (max-d (xa-air-h2l-ftrim-max-end copies (fx+ l0 c0)))
+         (fr (xa-air-h2l-fresh-blk st0)) (fail (car fr))
+         (jr (xa-air-h2l-fresh-blk (cdr fr))) (jblk (car jr))
+         (sbm (xa-air-h2l-ef2 "i64" "l.tc.load" (xa-air-top "i64") '(imm-sym "sandbox") (cdr jr)))
+         (s0 (xa-air-h2l-gd2 "l.ne" (xa-air-vop (car sbm)) (xa-air-iop 2) fail src (cdr sbm)))
+         (s1 (if kd s0 (xa-air-h2l-emit-subtag-guard dv 248 fail src s0)))
+         (s2 (if kb s1 (xa-air-h2l-emit-fix-guard bv fail src s1)))
+         (dlr (xa-air-h2l-ef3 "i64" "l.load" (xa-air-top "i64") dv (xa-air-iop 3) s2))
+         (s3 (xa-air-h2l-gd2 "l.uge" (xa-air-vop (car dlr)) (xa-air-iop max-d) fail src (cdr dlr)))
+         (dbr (xa-air-h2l-ef1 "i64" "l.val.bits" dv s3))
+         (s4 (xa-air-h2l-ftrim-chk-srcs copies (car dbr) subst kmap fail src (cdr dbr)))
+         (s5 (if (fx= new-c 0)
+               (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (xa-air-v-op-arg1 dv) src) s4)
+               (let* ((vlr (xa-air-h2l-fresh-val s4)) (vl (car vlr))
+                      (sa (xa-air-h2l-emit-facts (list (list vl "val")) "h.const" (list (xa-air-iop new-l)) (list "fix") nil (cdr vlr)))
+                      (vcr (xa-air-h2l-fresh-val sa)) (vc (car vcr))
+                      (sb (xa-air-h2l-emit-facts (list (list vc "val")) "h.const" (list (xa-air-iop new-c)) (list "fix") nil (cdr vcr)))
+                      (dfr (xa-air-h2l-fresh-val sb)) (df (car dfr))
+                      (sc (xa-air-h2l-emit-facts (list (list df "val")) "call.rt"
+                            (list '(imm-sym "rt_fbip_u8_vec_fill") dv (xa-air-vop vl) (xa-air-vop vc) bv) facts nil (cdr dfr))))
+                 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk df src) sc))))
+         (dsr (xa-air-h2l-fresh-val (xa-air-h2l-open-blk fail nil (list "cold") s5))) (ds (car dsr))
+         (s6 (xa-air-h2l-emit-facts (list (list ds "val")) "call.rt" args facts nil (cdr dsr)))
+         (s7 (xa-air-h2l-ob1 jblk (list d1 "val" facts) nil (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk ds src) s6))))
+    (xa-air-h2l-st-set-kinds s7 (xa-sb-put d1 "u8-vec" (xa-air-h2l-st-kmap s7)) (xa-air-h2l-st-dkmap s7))))
+
+;; Try dead-store-trimming an `rt_fbip_u8_vec_fill` overwritten by immediately following single-use `rt_fbip_u8_vec_copy`s.
+;; Returns nil when skipped without touching `st`, `(cons nil st1)` when `ftrim-uses` was lazily cached on a miss, or `(cons t st2)`.
+(def- xa-air-h2l-ftrim-try (ins insts i n valtbl blocks st)
+  (if (or (not (xa-air-h2l-st-o2-p st)) (xa-air-h2l-st-sz-p st))
+    nil
+    (let ((fm (xa-air-h2l-ftrim-match-fill ins valtbl blocks)))
+      (if (null fm)
+        nil
+        (let* ((d1 (nth 0 fm)) (l0 (nth 1 fm)) (c0 (nth 2 fm)) (vs (xa-air-h2l-st-vs st)))
+          (if (and (not (null vs)) (or (xa-sb-has-p d1 (vec-ref vs 0)) (not (null (xa-sb-get-val d1 (vec-ref vs 5))))))
+            nil
+            (let* ((lim (if (fx< (fx+ i 32) n) (fx+ i 32) n))
+                   (cr (xa-air-h2l-ftrim-scan insts (fx+ i 1) lim d1 valtbl blocks (map) nil (map) nil 0))
+                   (copies (cdr cr)))
+              (if (null copies)
+                nil
+                (let ((sivs (xa-air-h2l-ftrim-sort-ivs copies nil)))
+                  (if (null sivs)
+                    nil
+                    (let* ((mivs (xa-air-h2l-ftrim-merge-ivs (cdr sivs) (car sivs) nil))
+                           (tr (xa-air-h2l-ftrim-apply-ivs mivs l0 (fx+ l0 c0)))
+                           (nl (car tr)) (nc (cdr tr)))
+                      (if (fx< (fx- c0 nc) 64)
+                        nil
+                        (let* ((u0 (xa-air-h2l-st-fuses st))
+                               (uses (if (not (null u0)) u0
+                                       (xa-air-opt-count-uses-blks-u blocks 0 (vec-len blocks) (vec) 0 0 (map))))
+                               (st1 (if (not (null u0)) st (xa-air-h2l-st-set-fuses st uses))))
+                          (if (not (xa-air-h2l-ftrim-uses-ok-p (car cr) uses))
+                            (cons nil st1)
+                            (cons t (xa-air-h2l-ftrim-emit d1 l0 c0 nl nc (nth 3 fm) (nth 4 fm) copies
+                                      (xa-air-inst-src ins) valtbl blocks st1))))))))))))))))
+
 ;; Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
+;; Gates `xa-air-h2l-ftrim-try` on `-O2` non-size mode before entry so `-O0`/`-O1`/`-Os` pay zero call overhead.
 (def- xa-air-h2l-insts-loop (insts i n valtbl blocks st)
   (if (fx>= i n)
     st
     (let* ((ins0 (vec-ref insts i))
            (op0 (if (vecp ins0) (vec-ref ins0 2) (xa-air-inst-op ins0)))
-           (ins (if (or (equal op0 "call.rt") (eq op0 'call.rt))
-                  (xa-air-h2l-maybe-fxuse-inst ins0 insts i n valtbl blocks st)
-                  ins0)))
-      (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (xa-air-h2l-inst ins valtbl blocks st)))))
+           (crt (or (equal op0 "call.rt") (eq op0 'call.rt)))
+           (ft (if (and crt (xa-air-h2l-st-o2-p st) (not (xa-air-h2l-st-sz-p st)))
+                 (xa-air-h2l-ftrim-try ins0 insts i n valtbl blocks st) nil)))
+      (if (and (not (null ft)) (car ft))
+        (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (cdr ft))
+        (let* ((st1 (if (null ft) st (cdr ft)))
+               (ins (if crt (xa-air-h2l-maybe-fxuse-inst ins0 insts i n valtbl blocks st1) ins0)))
+          (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (xa-air-h2l-inst ins valtbl blocks st1)))))))
 ;; Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 ;; registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 ;; exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
