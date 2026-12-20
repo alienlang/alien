@@ -1,0 +1,187 @@
+;;; examples/alien_os/unified_a64/a64_os_virtio_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; leaves for CAPSTONE-A64-V1 VirtIO-MMIO v2 split virtqueue setup, descriptor submission & polling,
+;;; AOSH1-A64 topology verification, and SYS_BLK_IO routing/admission.
+;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
+;;; Layout constants match virtio_mmio_a64.c / unified_a64.h (guarded by _Static_assert):
+;;;   sizeof(a64_virtio_slot_t)=48, sizeof(a64_kblk_ring_t)=24 (ready@0, handed_off@4, avail_idx@8,
+;;;   last_used@10, kernel_dma_pa@16).
+
+;; Initializes VirtIO-MMIO v2 split virtqueue 0 (FLUSH+VERSION_1, zero 8 KiB DMA, DRIVER_OK);
+;; returns 0 on success, -3 features unsupported, -4 FEATURES_OK rejected, -5 queue_max < 8.
+(def aos_a64_vio_v2_queue_init ((mmio (slice u8 mut)) (dma (slice u8 mut)) (ring (slice u8 mut))) -> i64
+  (if (or (< (len mmio) 176) (< (len dma) 8192) (< (len ring) 24)) (return -1))
+  ;; STATUS = ACK | DRIVER (3)
+  (mmio-put-u32! mmio 112 3)
+  (fence-seq)
+  ;; Negotiate VIRTIO_BLK_F_FLUSH (word 0 bit 9 = 512) and VIRTIO_F_VERSION_1 (word 1 bit 0 = 1).
+  (mmio-put-u32! mmio 20 0)
+  (fence-seq)
+  (let ((f0 i64 (mmio-load-u32 mmio 16)))
+    (mmio-put-u32! mmio 20 1)
+    (fence-seq)
+    (let ((f1 i64 (mmio-load-u32 mmio 16)))
+      (if (or (= (bit-and f0 512) 0) (= (bit-and f1 1) 0)) (return -3))))
+  (mmio-put-u32! mmio 36 0)
+  (fence-seq)
+  (mmio-put-u32! mmio 32 512)
+  (fence-seq)
+  (mmio-put-u32! mmio 36 1)
+  (fence-seq)
+  (mmio-put-u32! mmio 32 1)
+  (fence-seq)
+  ;; STATUS = ACK | DRIVER | FEATURES_OK (11), verify FEATURES_OK readback.
+  (mmio-put-u32! mmio 112 11)
+  (fence-seq)
+  (if (= (bit-and (mmio-load-u32 mmio 112) 8) 0) (return -4))
+  (mmio-put-u32! mmio 48 0)
+  (fence-seq)
+  (if (< (mmio-load-u32 mmio 52) 8) (return -5))
+  (let ((i i64 0))
+    (while (< i 8192)
+      (put-u64! dma i 0)
+      (set! i (+ i 8))))
+  (let* ((dma_pa i64 (load-u64 ring 16))
+         (avail_pa i64 (+ dma_pa 256))
+         (used_pa i64 (+ dma_pa 512)))
+    (mmio-put-u32! mmio 56 8)
+    (fence-seq)
+    (mmio-put-u32! mmio 128 (bit-and dma_pa 4294967295))
+    (mmio-put-u32! mmio 132 (bit-and (shr dma_pa 32) 4294967295))
+    (mmio-put-u32! mmio 144 (bit-and avail_pa 4294967295))
+    (mmio-put-u32! mmio 148 (bit-and (shr avail_pa 32) 4294967295))
+    (mmio-put-u32! mmio 160 (bit-and used_pa 4294967295))
+    (mmio-put-u32! mmio 164 (bit-and (shr used_pa 32) 4294967295))
+    (fence-seq)
+    (mmio-put-u32! mmio 68 1)
+    (fence-seq)
+    ;; STATUS = ACK | DRIVER | FEATURES_OK | DRIVER_OK (15).
+    (mmio-put-u32! mmio 112 15)
+    (fence-seq))
+  (put-u16! ring 8 0)
+  (put-u16! ring 10 0)
+  (put-u32! ring 0 1)
+  (return 0))
+
+;; Executes one VirtIO-Blk v2 request (IN/OUT/FLUSH) using trusted ring.kernel_dma_pa (never device
+;; DMA memory for descriptor addresses), polling used->idx; returns 0 ok, -3 timeout/bad id, -4 err.
+(def aos_a64_vio_v2_xfer ((mmio (slice u8 mut)) (dma (slice u8 mut)) (ring (slice u8 mut))) -> i64
+  (if (or (< (len mmio) 176) (< (len dma) 8192) (< (len ring) 24)) (return -1))
+  (let ((rtype i64 (load-u32 dma 768))
+        (rlen i64 (load-u32 dma 772))
+        (rsec i64 (load-u64 dma 776))
+        (dma_pa i64 (load-u64 ring 16)))
+    ;; Write VirtIO-Blk request header at dma[0x300..0x30f] and status sentinel 0xff at dma[0x340].
+    (put-u32! dma 768 rtype)
+    (put-u32! dma 772 0)
+    (put-u64! dma 776 (if (= rtype 4) 0 rsec))
+    (put! dma 832 255)
+    ;; Descriptor 0: request header (16 B, NEXT -> 1).
+    (put-u64! dma 0 (+ dma_pa 768))
+    (put-u32! dma 8 16)
+    (put-u16! dma 12 1)
+    (put-u16! dma 14 1)
+    (if (= rtype 4)
+      (progn
+        ;; FLUSH: descriptor 1 is 1-byte device-writable status.
+        (put-u64! dma 16 (+ dma_pa 832))
+        (put-u32! dma 24 1)
+        (put-u16! dma 28 2)
+        (put-u16! dma 30 0))
+      (progn
+        ;; IN/OUT: descriptor 1 is data page at dma+0x1000, descriptor 2 is 1-byte status.
+        (put-u64! dma 16 (+ dma_pa 4096))
+        (put-u32! dma 24 rlen)
+        (put-u16! dma 28 (if (= rtype 0) 3 1))
+        (put-u16! dma 30 2)
+        (put-u64! dma 32 (+ dma_pa 832))
+        (put-u32! dma 40 1)
+        (put-u16! dma 44 2)
+        (put-u16! dma 46 0)))
+    (fence-seq)
+    (let ((aidx i64 (load-u16 ring 8)))
+      (put-u16! dma (+ 260 (* (bit-and aidx 7) 2)) 0)
+      (set! aidx (bit-and (+ aidx 1) 65535))
+      (put-u16! ring 8 aidx)
+      (fence-seq)
+      (put-u16! dma 258 aidx)
+      (fence-seq)
+      (mmio-put-u32! mmio 80 0)
+      (fence-seq))
+    (let ((last_u i64 (load-u16 ring 10))
+          (spin i64 0))
+      (while (< spin 2000000)
+        (fence-seq)
+        (let ((cur_u i64 (load-u16 dma 514)))
+          (if (!= cur_u last_u)
+            (let ((delta i64 (bit-and (- cur_u last_u) 65535))
+                  (uid i64 (load-u32 dma (+ 516 (* (bit-and last_u 7) 8))))
+                  (isr i64 (mmio-load-u32 mmio 96)))
+              (put-u16! ring 10 cur_u)
+              (if (!= isr 0)
+                (progn
+                  (mmio-put-u32! mmio 100 isr)
+                  (fence-seq)))
+              (if (or (!= delta 1) (!= uid 0)) (return -3))
+              (if (!= (at dma 832) 0) (return -4))
+              (return 0))))
+        (set! spin (+ spin 1)))
+      (return -3))))
+
+;; Verifies bound VirtIO-MMIO slots match signed AOSH1-A64 topology & pinned INTIDs (48/49/50).
+;; Returns 1 iff valid, 0 otherwise.
+(def aos_a64_vio_check_topology ((vslots (slice u8))) -> i64
+  (if (< (len vslots) 144) (return 0))
+  (if (or (!= (load-u64 vslots 0) 167772160)
+          (!= (load-u32 vslots 8) 48)
+          (!= (load-u64 vslots 48) 167772672)
+          (!= (load-u32 vslots 56) 49)
+          (!= (load-u64 vslots 96) 167773184)
+          (!= (load-u32 vslots 104) 50))
+    (return 0))
+  (return 1))
+
+;; Validates kernel block xfer arguments and quarantine/handoff state; args[64] = 8 x u64:
+;; (slot_idx, type, len, topo_ok, mmio_base, slot_quar, s1_quar, handed_off). Returns 0 or negative errno.
+(def aos_a64_vio_blk_xfer_admit ((args (slice u8))) -> i64
+  (if (< (len args) 64) (return -1))
+  (let ((slot i64 (load-u64 args 0))
+        (rtype i64 (load-u64 args 8))
+        (rlen i64 (load-u64 args 16)))
+    (if (and (!= slot 0) (!= slot 2)) (return -1))
+    (if (or (< rlen 0) (> rlen 8192)
+            (and (!= rtype 4) (or (= rlen 0) (!= (bit-and rlen 511) 0))))
+      (return -1))
+    (if (or (= (load-u64 args 24) 0) (= (load-u64 args 32) 0) (!= (load-u64 args 40) 0))
+      (return -116))
+    (if (and (= slot 0) (!= (load-u64 args 48) 0)) (return -116))
+    (if (and (= slot 0) (!= (load-u64 args 56) 0)) (return -1))
+    (return 0)))
+
+;; Routes SYS_BLK_IO op (1..5 -> blk/40, 7..8 -> net/46) and validates caller_slot/dom_id/gen.
+;; Returns packed (vslot_idx | (want_dom_id << 8)) on pass, or negative AOS_* errno.
+(def aos_a64_vio_sys_route_op ((cslot i64) (cdom i64) (cgen i64) (op i64)) -> i64
+  (let ((idx i64 -1)
+        (wdom i64 0))
+    (if (and (>= op 1) (<= op 5))
+      (progn
+        (set! idx 0)
+        (set! wdom 40)))
+    (if (or (= op 7) (= op 8))
+      (progn
+        (set! idx 1)
+        (set! wdom 46)))
+    (if (< idx 0) (return -22))
+    (if (or (< cslot 0) (>= cslot 16) (= cgen 0) (!= cdom wdom)) (return -1))
+    (return (bit-or idx (shl wdom 8)))))
+
+;; Validates Region-3 4 KiB-aligned sector bounds and optional EL0 heap page VA on SYS_BLK_IO READ/WRITE.
+;; Returns 0 (AOS_OK), -22 (AOS_EINVAL), -1 (AOS_EPERM), or -14 (AOS_EFAULT).
+(def aos_a64_vio_sys_check_io_args ((op i64) (a1 i64) (a2 i64)) -> i64
+  (if (and (!= op 2) (!= op 3)) (return 0))
+  (if (!= (bit-and a1 7) 0) (return -22))
+  (if (or (< a1 8208) (>= a1 16384)) (return -1))
+  (if (!= a2 0)
+    (progn
+      (if (!= (bit-and a2 4095) 0) (return -22))
+      (if (or (< a2 5242880) (>= a2 6287360)) (return -14))))
+  (return 0))

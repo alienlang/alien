@@ -148,8 +148,108 @@
     (if (fx= (at r 0) 0) 0
       (progn (print-err (cat "FAIL clang " src ":\n" (at r 2))) 1))))
 
+;; Extracts raw `.text` section bytes from ELF64 object bytes b (returns "" if absent).
+(def- elf-text-bytes ((b str)) -> str
+  (let* ((shoff (rd-i64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60))
+         (shstr (rd-u16 b 62))
+         (ss-sh (fx+ shoff (fx* shstr shent)))
+         (ss-off (rd-i64 b (fx+ ss-sh 24)))
+         (ss-sz (rd-i64 b (fx+ ss-sh 32)))
+         (shstrtab (sub b ss-off (fx+ ss-off ss-sz))))
+    (elf-text-bytes-loop b shoff shent shnum shstrtab 0)))
+
+;; Iterates section headers to locate `.text` and return its file slice.
+(def- elf-text-bytes-loop ((b str) (shoff i64) (shent i64) (shnum i64) (shstrtab str) (i i64)) -> str
+  (if (fx>= i shnum) ""
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (nm-off (rd-u32 b sh)))
+      (if (and (fx<= (fx+ nm-off 6) (len shstrtab))
+               (equal (sub shstrtab nm-off (fx+ nm-off 6)) (cat ".text" (bytes-byte 0))))
+        (let ((off (rd-i64 b (fx+ sh 24)))
+              (sz (rd-i64 b (fx+ sh 32))))
+          (sub b off (fx+ off sz)))
+        (elf-text-bytes-loop b shoff shent shnum shstrtab (fx+ i 1))))))
+
+;; Audits that the exact compiled RX `.text` bytes of leaf-o appear verbatim inside a PF_X PT_LOAD of elf-path.
+(def- audit-linked-leaf-rx ((elf-path str) (leaf-o str) (name str)) -> i64 (!fs-ro !io)
+  (let* ((eb (read-file elf-path))
+         (lb (elf-text-bytes (read-file leaf-o)))
+         (phoff (rd-i64 eb 32))
+         (phnum (rd-u16 eb 56)))
+    (cond
+      ((fx<= (len lb) 0)
+       (progn (print-err (cat "FAIL " name ": empty a64_os_user_leaves.o .text")) 1))
+      ((find-rx-bytes-in-phdrs eb phoff phnum lb 0) 0)
+      (t
+       (progn (print-err (cat "FAIL " name ": linked PF_X segment missing exact a64_os_user_leaves.o RX bytes")) 1)))))
+
+;; Scans PF_X PT_LOAD segments of eb for an exact byte-for-byte match of needle.
+(def- find-rx-bytes-in-phdrs ((eb str) (phoff i64) (phnum i64) (needle str) (i i64)) -> bool
+  (if (fx>= i phnum) nil
+    (let* ((poff (fx+ phoff (fx* i 56)))
+           (ptype (rd-u32 eb poff))
+           (pflags (rd-u32 eb (fx+ poff 4)))
+           (foff (rd-i64 eb (fx+ poff 8)))
+           (filesz (rd-i64 eb (fx+ poff 32))))
+      (if (and (fx= ptype 1) (not (fx= (fxand pflags 1) 0)) (fx>= filesz (len needle))
+               (fx>= (string-find (sub eb foff (fx+ foff filesz)) needle 0) 0))
+        t
+        (find-rx-bytes-in-phdrs eb phoff phnum needle (fx+ i 1))))))
+
+;; Counts occurrences of substring needle inside hay starting at pos.
+(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Always freshly compiles a64_os_user_leaves.aln for aarch64-none + x86-64-none into a temp object,
+;; verifies --strict-unpriv MIR on both + 0 FP/SIMD, and atomically publishes obj only on full PASS.
+(def- ensure-user-leaves-obj ((out-dir str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((obj (cat out-dir "/a64_os_user_leaves.o"))
+         (obj-tmp (cat out-dir "/a64_os_user_leaves.o.tmp"))
+         (x64-o (cat out-dir "/x64_os_user_leaves.o"))
+         (a-mir (cat out-dir "/a64_os_user_leaves.a64.mir"))
+         (x-mir (cat out-dir "/a64_os_user_leaves.x64.mir"))
+         (src "examples/alien_os/unified_a64/a64_os_user_leaves.aln")
+         (_rm (sh/exec-timeout 15 nil (list "rm" "-f" obj obj-tmp x64-o a-mir x-mir) ""))
+         (ra (sh/exec-timeout 120 nil
+               (list "./build/alien" "--target" "aarch64-none" "--file" src
+                     "--out-obj" obj-tmp "--emit-mir" a-mir) ""))
+         (rx (if (fx= (at ra 0) 0)
+               (sh/exec-timeout 120 nil
+                 (list "./build/alien" "--target" "x86-64-none" "--file" src
+                       "--out-obj" x64-o "--emit-mir" x-mir) "")
+               (vec 1 "" (cat "aarch64-none compile failed: " (at ra 2)))))
+         (va (if (fx= (at rx 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "./build/alien-ir-verify" "--air-file" a-mir "--strict-unpriv") "")
+               (vec 1 "" (cat "x86-64-none compile failed: " (at rx 2)))))
+         (vx (if (fx= (at va 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "./build/alien-ir-verify" "--air-file" x-mir "--strict-unpriv") "")
+               (vec 1 "" (cat "AArch64 --strict-unpriv failed: " (at va 1) (at va 2)))))
+         (n-leaves (count-substr (read-file src) "(def aos_a64_" 0 0))
+         (fp-cnt (if (fx= (at vx 0) 0) (elf-count-fp (read-file obj-tmp)) 1)))
+    (if (and (fx= (at vx 0) 0) (fx= fp-cnt 0) (fx> n-leaves 0))
+      (let ((mv (sh/exec-timeout 15 nil (list "mv" "-f" obj-tmp obj) "")))
+        (if (fx= (at mv 0) 0)
+          (progn
+            (print (cat "PASS EL0-AUX-GATE a64_os_user_leaves.aln: "
+                        (str n-leaves) "/" (str n-leaves)
+                        " leaves --strict-unpriv (AArch64+x86-64), 0 FP/SIMD"))
+            obj)
+          (progn
+            (sh/exec-timeout 15 nil (list "rm" "-f" obj obj-tmp) "")
+            (print-err (cat "FAIL publish a64_os_user_leaves.o: " (at mv 2)))
+            "")))
+      (progn
+        (sh/exec-timeout 15 nil (list "rm" "-f" obj obj-tmp) "")
+        (print-err (cat "FAIL ensure-user-leaves-obj (fp=" (str fp-cnt) "):\n" (at vx 1) (at vx 2)))
+        ""))))
+
 ;; Builds and audits all 4 freestanding EL0 services into out-dir.
-(def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str)) -> i64 (!fs-ro !fs !io !exec)
+(def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (if (null svcs) 0
     (let* ((svc (car svcs))
            (src (cat "examples/alien_os/unified_a64/user_a64_" svc ".c"))
@@ -161,12 +261,14 @@
         (let ((r-ld (sh/exec-timeout 60 nil
                       (list "./build/alien-run" "--lib-dir" "lib"
                             "examples/alien_os/unified_a64/a64_elf_linker.aln"
-                            "--mode" "el0" "-o" elf start-o obj) "")))
+                            "--mode" "el0" "-o" elf start-o obj uleaf-o) "")))
           (if (not (fx= (at r-ld 0) 0))
             (progn (print-err (cat "FAIL link cap_" svc "_a64.elf:\n" (at r-ld 2))) 1)
             (let ((rc-a (audit-el0-elf elf (cat "cap_" svc "_a64.elf"))))
-              (if (not (fx= rc-a 0)) rc-a
-                (build-el0-services clang out-dir (cdr svcs) start-o)))))))))
+              (if (or (not (fx= rc-a 0))
+                      (not (fx= (audit-linked-leaf-rx elf uleaf-o (cat "cap_" svc "_a64.elf")) 0)))
+                1
+                (build-el0-services clang out-dir (cdr svcs) start-o uleaf-o)))))))))
 
 ;; Audits the Pure-Alien a64_elf_linker.aln-linked EM_AARCH64 unit ELF (strict W^X, [0x400000,0x500000),
 ;; <= 64 pages, PF_X entry) and verifies 0 FP/SIMD instructions in user_a64_unit_shim.c.o.
@@ -298,7 +400,7 @@
       (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs) extra)))))
 
 ;; Links via Pure-Alien a64_elf_linker.aln (--mode el0), audits, and runs under qemu-aarch64.
-(def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str)) -> i64 (!fs-ro !fs !io !exec)
+(def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
          (shim-o (cat u-dir "/user_a64_unit_shim.c.o"))
          (r-ld (sh/exec-timeout 60 nil
@@ -310,12 +412,13 @@
                        (cat u-dir "/user_a64_blk.c.o")
                        (cat u-dir "/user_a64_files.c.o")
                        (cat u-dir "/user_a64_nic.c.o")
-                       pq-o) "")))
+                       uleaf-o pq-o) "")))
     (if (not (fx= (at r-ld 0) 0))
       (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
       (let ((rc-a (audit-unit-elf u-elf shim-o "user_a64_unit_test.elf")))
-        (if (not (fx= rc-a 0))
-          rc-a
+        (if (or (not (fx= rc-a 0))
+                (not (fx= (audit-linked-leaf-rx u-elf uleaf-o "user_a64_unit_test.elf") 0)))
+          1
           (let ((q (find-qemu-user)))
             (if (null q)
               (progn (print "[SKIP] qemu-aarch64 EL0 + C-PQ1 unit test: qemu-aarch64 not found") 0)
@@ -327,10 +430,12 @@
                                          (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))
 
 ;; Compiles, links (via a64_elf_linker.aln with mldsa65-leaf.a64.S), audits, and runs under qemu-aarch64.
-(def- run-el0-unit-test ((clang str) (out-dir str) (pq-dir-arg str) (disk-arg str)) -> i64 (!fs-ro !fs !io !exec)
+;; If verified-uleaf-o is non-empty (already verified in this process), reuses it; else freshly builds+verifies.
+(def- run-el0-unit-test ((clang str) (out-dir str) (pq-dir-arg str) (disk-arg str) (verified-uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((u-dir (cat out-dir "/el0_unit"))
          (_ (sh/mkdir-p u-dir))
-         (pq-dir (ensure-pq-a64-dir out-dir pq-dir-arg))
+         (uleaf-o (if (not (equal verified-uleaf-o "")) verified-uleaf-o (ensure-user-leaves-obj out-dir)))
+         (pq-dir (if (equal uleaf-o "") "" (ensure-pq-a64-dir out-dir pq-dir-arg)))
          (disk (if (equal pq-dir "") "" (ensure-a64-disk out-dir u-dir disk-arg)))
          (fix-h (cat u-dir "/pq_a64_fixture.h"))
          (rc-fix (if (equal disk "") 1 (emit-pq-fixture-header disk fix-h)))
@@ -355,7 +460,7 @@
                  (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
             (if (not (fx= rc-cc 0))
               rc-cc
-              (link-and-run-unit u-dir aln-o pq-o))))))))
+              (link-and-run-unit u-dir aln-o pq-o uleaf-o))))))))
 
 ;; Parses CLI flags into (out-dir do-unit unit-only pq-dir disk-path err).
 (def- parse-cli ((args (list str)) (out-dir str) (do-unit bool) (unit-only bool)
@@ -394,14 +499,15 @@
       ((null clang)
        (progn (print-err "FAIL build_a64_user: clang not found") 1))
       (unit-only
-       (run-el0-unit-test clang out-dir pq-dir disk))
+       (run-el0-unit-test clang out-dir pq-dir disk ""))
       (t
        (let* ((_ (sh/mkdir-p out-dir))
               (start-o (cat out-dir "/user_a64_start.S.o"))
-              (rc-s (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S" start-o nil)))
-         (if (not (fx= rc-s 0))
-           rc-s
-           (let ((rc-b (build-el0-services clang out-dir (list "init" "blk" "files" "nic") start-o)))
+              (rc-s (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S" start-o nil))
+              (uleaf-o (if (fx= rc-s 0) (ensure-user-leaves-obj out-dir) "")))
+         (if (or (not (fx= rc-s 0)) (equal uleaf-o ""))
+           1
+           (let ((rc-b (build-el0-services clang out-dir (list "init" "blk" "files" "nic") start-o uleaf-o)))
              (if (or (not (fx= rc-b 0)) (not do-unit))
                rc-b
-               (run-el0-unit-test clang out-dir pq-dir disk)))))))))
+               (run-el0-unit-test clang out-dir pq-dir disk uleaf-o)))))))))
