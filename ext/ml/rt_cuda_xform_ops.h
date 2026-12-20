@@ -23890,6 +23890,14 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
     if (kind == 1 && r.present && !rb.present && w.present && !inv.present && r.dt == x.dt &&
         w.dt == x.dt && y.dt == x.dt && (!xs.present || xs.dt == x.dt) && (unsigned)D % pack == 0 &&
         width <= 1024u && ((x.ptr | r.ptr | w.ptr | y.ptr | rt_xf_p(&xs)) & 15u) == 0) {
+        if (x.dt == DT_BF16) {
+            bool cap_fail = false;
+            int hrc = rt_hopper_soc_res_rmsnorm_bf16(st, x.ptr, r.ptr, w.ptr, rt_xf_p(&xs), y.ptr,
+                                                     M, D, (float)eps, rt_cuda_capture_state(st) != 0,
+                                                     &cap_fail, errcode, errbuf, errsz);
+            if (cap_fail) rt_cgraph_mark_failed(st);
+            if (hrc != 0) return hrc > 0;
+        }
         unsigned mode = x.dt == DT_BF16 ? XF_FAST_NORM_BF16 : XF_FAST_NORM_F32;
         return rt_xf_fast(st, x.ptr, r.ptr, w.ptr, y.ptr, rt_xf_p(&xs), width, 0, 0,
                            (float)eps, 1.0f / (float)D, mode, (unsigned)M, 1u, (width + 31u) & ~31u,

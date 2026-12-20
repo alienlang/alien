@@ -103107,7 +103107,7 @@ static void rt_flash_sm90a_free_cb(void *vp_st, void *vp_ctx) {
 }
 
 static void rt_flash_sm90a_prepare(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || st->cu.is_capturing) return;
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || rt_cuda_capture_state(st) != 0) return;
     if (st->cu.sm90a_wgmma != NULL || st->cu.sm90a_tried) return;
     st->cu.sm90a_tried = true;
     if (strcmp(st->sm_arch, "sm_90") != 0) return;
