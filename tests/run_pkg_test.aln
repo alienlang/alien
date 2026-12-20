@@ -6190,6 +6190,9 @@
     (run-modes repo-dir alien "smt edge regressions and corpus"
       "tests/smt_edge_test.aln" (list "--strict-types" "--caps" "none") "SMT_EDGE_OK trials=50000"
       (all-modes))
+    (run-modes repo-dir alien "smt EUF shared-forest proof explanation O(n) guard"
+      "tests/smt_euf_proof_time.aln" (list "--strict-types" "--caps" "io") "SMT_EUF_PROOF_TIME_OK"
+      (list 'o1 'o2))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "smt 50000 malformed/edge inputs"
       "tests/smt_edge_test.aln" (list "--strict-types" "--caps" "none") (list "fuzz-main") "SMT_EDGE_OK trials=50000"
       (vec 524288 536870912 0 30) (list 'o2 'o2gc))))
