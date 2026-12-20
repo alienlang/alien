@@ -6279,6 +6279,8 @@
     (cp-oracle-parity repo-dir alien tmp-dir)
     (run-modes-call repo-dir alien "cp order-four magic square count" "tests/cp_test.aln"
       (list "--strict-types" "--caps" "none") "magic-four" nil "CP_MAGIC4_OK solutions=7040" (list 'o2))
+    (run-modes-call repo-dir alien "cp qc-solve dynamic queue growth" "tests/cp_edge_test.aln"
+      (list "--strict-types" "--caps" "none") "qc-growth-check" nil "CP_QC_GROWTH_OK cases=9" (list 'o2 'o2gc))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "cp 50000 malformed/edge models"
       "tests/cp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "CP_EDGE_OK trials=50000"
       (vec 524288 100663296 0 30) (list 'o2 'o2gc))))
