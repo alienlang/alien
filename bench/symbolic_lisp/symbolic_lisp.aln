@@ -1,0 +1,1385 @@
+;;; bench/symbolic_lisp/symbolic_lisp.aln -- Pure untyped symbolic Lisp benchmark suite
+;;; Benchmarks untyped Lisp compilation (-O1 vs -O2) and execution across 4 deterministic
+;;; symbolic kernels: unify-lgg, horn-fixpoint, ast-eval-synth, and sexp-roundtrip.
+
+(export xa-cli-main)
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Pure Core Utilities, Hashing, List & Character Helpers
+;; ---------------------------------------------------------------------------
+
+;; Return the 60-bit non-negative fixnum bitmask used to bound deterministic checksums.
+(def- chk-mask ()
+  1152921504606846975)
+
+;; Mix one integer value into an accumulator while staying in 61-bit fixnum range.
+(def- chk-mix (acc v)
+  (fxand (fx+ (fx* acc 1315423911) (fx+ (fxand v (chk-mask)) 2654435761)) (chk-mask)))
+
+;; Compute a 60-bit FNV-style hash over string bytes from index i to n.
+(def- hash-str-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (hash-str-loop s (fx+ i 1) n (chk-mix acc (byte s i)))))
+
+;; Compute a deterministic 60-bit hash of a string.
+(def- hash-str (s)
+  (hash-str-loop s 0 (len s) 1469598103))
+
+;; Push all map entries in canonical map-keys order onto the hash worklist stack.
+(def- hash-map-keys (ks m stack)
+  (if (null ks)
+    stack
+    (let ((k (car ks)))
+      (hash-map-keys (cdr ks) m (cons k (cons (get m k) stack))))))
+
+;; Push elements of a flat vector onto the hash worklist stack from index i.
+(def- hash-vec-loop (v i n stack)
+  (if (fx>= i n)
+    stack
+    (hash-vec-loop v (fx+ i 1) n (cons (at v i) stack))))
+
+;; Continue deterministic structural hashing from the explicit worklist stack.
+(def- hash-next (acc stack)
+  (if (null stack)
+    acc
+    (hash-sexp-step (car stack) acc (cdr stack))))
+
+;; Hash an arbitrary S-expression deterministically using a tail-recursive worklist.
+(def- hash-sexp-step (x acc stack)
+  (cond
+    ((null x) (hash-next (chk-mix acc 17) stack))
+    ((eq x t) (hash-next (chk-mix acc 31) stack))
+    ((integerp x) (hash-next (chk-mix (chk-mix acc 43) x) stack))
+    ((symbolp x) (hash-next (chk-mix (chk-mix acc 59) (hash-str (str x))) stack))
+    ((stringp x) (hash-next (chk-mix (chk-mix acc 73) (hash-str x)) stack))
+    ((pairp x) (hash-sexp-step (car x) (chk-mix acc 97) (cons (cdr x) stack)))
+    ((mapp x)
+     (let ((ks (map-keys x)))
+       (hash-next (chk-mix (chk-mix acc 113) (len ks)) (hash-map-keys ks x stack))))
+    ((vecp x)
+     (let ((n (vec-len x)))
+       (hash-next (chk-mix (chk-mix acc 131) n) (hash-vec-loop x 0 n stack))))
+    (t (hash-next (chk-mix acc 149) stack))))
+
+;; Return a canonical 60-bit structural hash for any S-expression value.
+(def- hash-sexp (x)
+  (hash-sexp-step x 5381 nil))
+
+;; Reverse a proper list tail-recursively into acc.
+(def- rev-acc (xs acc)
+  (if (null xs) acc (rev-acc (cdr xs) (cons (car xs) acc))))
+
+;; Prepend elements of reversed list rxs onto ys.
+(def- append-rev-onto (rxs ys)
+  (if (null rxs) ys (append-rev-onto (cdr rxs) (cons (car rxs) ys))))
+
+;; Compute the length of a proper list tail-recursively.
+(def- list-len-acc (xs acc)
+  (if (null xs) acc (list-len-acc (cdr xs) (fx+ acc 1))))
+
+;; Return the 0-based i-th element of list xs, or nil when out of bounds.
+(def- list-nth (xs i)
+  (cond
+    ((null xs) nil)
+    ((fx<= i 0) (car xs))
+    (t (list-nth (cdr xs) (fx- i 1)))))
+
+;; Test whether item appears in xs using eq equality.
+(def- list-memq (item xs)
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) item) t)
+    (t (list-memq item (cdr xs)))))
+
+;; Return true if byte c is ASCII whitespace (space, tab, LF, CR).
+(def- ws-byte-p (c)
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Return true if byte c is an ASCII decimal digit '0'..'9'.
+(def- digit-byte-p (c)
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; Return true if slice s[i..n) consists solely of ASCII decimal digits.
+(def- all-digits-p (s i n)
+  (cond
+    ((fx>= i n) t)
+    ((digit-byte-p (byte s i)) (all-digits-p s (fx+ i 1) n))
+    (t nil)))
+
+;; Accumulate an unsigned decimal integer from s[i..n).
+(def- parse-u-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (parse-u-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Parse a signed decimal integer string, returning nil if s is not a valid integer token.
+(def- parse-int-str (s)
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (byte s 0) 45)
+       (if (and (fx> n 1) (all-digits-p s 1 n))
+         (fx- 0 (parse-u-loop s 1 n 0))
+         nil))
+      ((all-digits-p s 0 n) (parse-u-loop s 0 n 0))
+      (t nil))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Kernel 1 (unify-lgg) - First-Order Unification, LGG & CYK Chart
+;; ---------------------------------------------------------------------------
+
+;; Construct a first-order logic variable node tagged with 'var.
+(def- mk-var (name)
+  (cons 'var name))
+
+;; Return true when x represents a logic variable node.
+(def- var-p (x)
+  (and (pairp x) (eq (car x) 'var)))
+
+;; Extract the symbol name of a logic variable node.
+(def- var-name (v)
+  (cdr v))
+
+;; Chase variable bindings in persistent substitution map sub until reaching a non-var or unbound var.
+(def- term-walk (t0 sub)
+  (if (and (var-p t0) (has sub (var-name t0)))
+    (term-walk (get sub (var-name t0)) sub)
+    t0))
+
+;; Tail-recursive occurs check over worklist under substitution map sub.
+(def- occurs-loop (vname work sub)
+  (if (null work)
+    nil
+    (let ((cur (term-walk (car work) sub))
+          (rest (cdr work)))
+      (cond
+        ((var-p cur)
+         (if (eq (var-name cur) vname) t (occurs-loop vname rest sub)))
+        ((pairp cur)
+         (occurs-loop vname (cons (car cur) (cons (cdr cur) rest)) sub))
+        (t (occurs-loop vname rest sub))))))
+
+;; Return true if logic variable vname occurs anywhere inside term under sub.
+(def- occurs-in-p (vname term sub)
+  (occurs-loop vname (list term) sub))
+
+;; Bind logic variable v to term in sub after identity and occurs checks; returns (ok . sub) or 'fail.
+(def- bind-var (v term sub)
+  (let ((vn (var-name v))
+        (tw (term-walk term sub)))
+    (cond
+      ((and (var-p tw) (eq (var-name tw) vn)) (cons 'ok sub))
+      ((occurs-in-p vn tw sub) 'fail)
+      (t (cons 'ok (put sub vn tw))))))
+
+;; Zip two equal-length argument lists onto an existing unification equation worklist.
+(def- zip-eqs-loop (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) 'arity-fail)
+    (t (zip-eqs-loop (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) acc)))))
+
+;; Solve unification equations on worklist using Martelli-Montanari reduction.
+(def- unify-work (work sub)
+  (if (null work)
+    (cons 'ok sub)
+    (let* ((eq0 (car work))
+           (rest (cdr work))
+           (t1 (term-walk (car eq0) sub))
+           (t2 (term-walk (cdr eq0) sub)))
+      (cond
+        ((equal t1 t2) (unify-work rest sub))
+        ((var-p t1)
+         (let ((res (bind-var t1 t2 sub)))
+           (if (eq res 'fail) 'fail (unify-work rest (cdr res)))))
+        ((var-p t2)
+         (let ((res (bind-var t2 t1 sub)))
+           (if (eq res 'fail) 'fail (unify-work rest (cdr res)))))
+        ((and (pairp t1) (pairp t2) (eq (car t1) (car t2)))
+         (let ((next (zip-eqs-loop (cdr t1) (cdr t2) rest)))
+           (if (eq next 'arity-fail) 'fail (unify-work next sub))))
+        (t 'fail)))))
+
+;; Compute Robinson MGU of terms t1 and t2 starting from substitution sub.
+(def- unify-terms (t1 t2 sub)
+  (unify-work (list (cons t1 t2)) sub))
+
+;; Apply substitution sub to each element of xs tail-recursively.
+(def- apply-subst-list (xs sub acc)
+  (if (null xs)
+    (rev-acc acc nil)
+    (apply-subst-list (cdr xs) sub (cons (apply-subst (car xs) sub) acc))))
+
+;; Recursively substitute all bound variables in a term using substitution map sub.
+(def- apply-subst (term sub)
+  (let ((tw (term-walk term sub)))
+    (cond
+      ((var-p tw) tw)
+      ((pairp tw) (cons (car tw) (apply-subst-list (cdr tw) sub nil)))
+      (t tw))))
+
+;; Compose two substitutions s1 and s2 over canonical map-keys of s1.
+(def- compose-subst-loop (ks s1 s2 acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (compose-subst-loop (cdr ks) s1 s2 (put acc k (apply-subst (get s1 k) s2))))))
+
+;; Return the composed substitution (s2 after s1) including bindings unique to s2.
+(def- compose-subst (s1 s2)
+  (compose-subst-loop (map-keys s1) s1 s2 s2))
+
+;; Create an empty Plotkin anti-unification state holding memo map and fresh variable counter.
+(def- lgg-state-new ()
+  (list (map) 0))
+
+;; Allocate a fresh generalization variable and advance the LGG counter.
+(def- lgg-fresh-var (memo n)
+  (let ((v (mk-var (sym (cat "g" (str n))))))
+    (cons v (list memo (fx+ n 1)))))
+
+;; Compute Plotkin anti-unification across two equal-length argument lists left-to-right.
+(def- lgg-list-loop (xs ys st acc)
+  (if (null xs)
+    (cons (rev-acc acc nil) st)
+    (let ((res (lgg-terms (car xs) (car ys) st)))
+      (lgg-list-loop (cdr xs) (cdr ys) (cdr res) (cons (car res) acc)))))
+
+;; Compute the least general generalization (Plotkin anti-unification) of t1 and t2.
+(def- lgg-terms (t1 t2 st)
+  (cond
+    ((equal t1 t2) (cons t1 st))
+    ((and (pairp t1) (pairp t2) (not (var-p t1)) (not (var-p t2))
+          (eq (car t1) (car t2))
+          (fx= (list-len-acc (cdr t1) 0) (list-len-acc (cdr t2) 0)))
+     (let ((res (lgg-list-loop (cdr t1) (cdr t2) st nil)))
+       (cons (cons (car t1) (car res)) (cdr res))))
+    (t
+     (let ((memo (car st))
+           (cnt (cadr st))
+           (key (list t1 t2)))
+       (if (has memo key)
+         (cons (get memo key) st)
+         (let* ((fv (lgg-fresh-var memo cnt))
+                (v (car fv))
+                (next-st (cdr fv))
+                (new-memo (put (car next-st) key v)))
+           (cons v (list new-memo (cadr next-st)))))))))
+
+;; Run one-way pattern matching on worklist to test if pattern subsumes target term.
+(def- match-work (work sub)
+  (if (null work)
+    (cons 'ok sub)
+    (let* ((eq0 (car work))
+           (rest (cdr work))
+           (pat (car eq0))
+           (tgt (cdr eq0)))
+      (cond
+        ((var-p pat)
+         (let ((vn (var-name pat)))
+           (if (has sub vn)
+             (if (equal (get sub vn) tgt) (match-work rest sub) 'fail)
+             (match-work rest (put sub vn tgt)))))
+        ((equal pat tgt) (match-work rest sub))
+        ((and (pairp pat) (pairp tgt) (eq (car pat) (car tgt)))
+         (let ((next (zip-eqs-loop (cdr pat) (cdr tgt) rest)))
+           (if (eq next 'arity-fail) 'fail (match-work next sub))))
+        (t 'fail)))))
+
+;; Return true if generalized pattern pat subsumes concrete term tgt.
+(def- subsumes-p (pat tgt)
+  (not (eq (match-work (list (cons pat tgt)) (map)) 'fail)))
+
+;; Record derived nonterminal nt over span [i, j) in the persistent HAMT chart.
+(def- chart-add-span (chart i j nt)
+  (let* ((key (list i j))
+         (cur (if (has chart key) (get chart key) nil)))
+    (if (list-memq nt cur)
+      chart
+      (put chart key (cons nt cur)))))
+
+;; Return true if nonterminal nt was derived for span [i, j) in chart.
+(def- chart-has-span (chart i j nt)
+  (let ((key (list i j)))
+    (and (has chart key) (list-memq nt (get chart key)))))
+
+;; Apply all matching unary terminal rules for token tok at span [pos, pos+1).
+(def- chart-seed-rules (tok pos rules chart)
+  (if (null rules)
+    chart
+    (let* ((r (car rules))
+           (lhs (car r))
+           (rhs (cadr r))
+           (next-chart
+             (if (and (fx= (list-len-acc rhs 0) 1) (eq (car rhs) tok))
+               (chart-add-span chart pos (fx+ pos 1) lhs)
+               chart)))
+      (chart-seed-rules tok pos (cdr rules) next-chart))))
+
+;; Seed all unit token spans across token sequence toks.
+(def- chart-seed-toks (toks pos rules chart)
+  (if (null toks)
+    chart
+    (chart-seed-toks (cdr toks) (fx+ pos 1) rules (chart-seed-rules (car toks) pos rules chart))))
+
+;; Check whether binary rule lhs -> rhs0 rhs1 fires at split k for span [i, j).
+(def- chart-try-split (chart i k j lhs rhs0 rhs1)
+  (if (and (chart-has-span chart i k rhs0) (chart-has-span chart k j rhs1))
+    (chart-add-span chart i j lhs)
+    chart))
+
+;; Scan all split points k in [i+1, j-1] for one binary rule on span [i, j).
+(def- chart-scan-k (chart i j k lhs rhs0 rhs1)
+  (if (fx>= k j)
+    chart
+    (chart-scan-k (chart-try-split chart i k j lhs rhs0 rhs1) i j (fx+ k 1) lhs rhs0 rhs1)))
+
+;; Apply all binary grammar rules to span [i, j).
+(def- chart-apply-binary-rules (chart i j rules)
+  (if (null rules)
+    chart
+    (let* ((r (car rules))
+           (lhs (car r))
+           (rhs (cadr r))
+           (next-chart
+             (if (fx= (list-len-acc rhs 0) 2)
+               (chart-scan-k chart i j (fx+ i 1) lhs (car rhs) (cadr rhs))
+               chart)))
+      (chart-apply-binary-rules next-chart i j (cdr rules)))))
+
+;; Fill all spans of length span starting at index i up to n - span.
+(def- chart-fill-i (chart i span n rules)
+  (if (fx> (fx+ i span) n)
+    chart
+    (chart-fill-i (chart-apply-binary-rules chart i (fx+ i span) rules) (fx+ i 1) span n rules)))
+
+;; Run bottom-up CYK-style chart closure across spans 2..n.
+(def- chart-fill-spans (chart span n rules)
+  (if (fx> span n)
+    chart
+    (chart-fill-spans (chart-fill-i chart 0 span n rules) (fx+ span 1) n rules)))
+
+;; Parse token list toks against symbolic CFG rules and return the final chart map.
+(def- chart-parse-expr (toks rules)
+  (let* ((n (list-len-acc toks 0))
+         (seeded (chart-seed-toks toks 0 rules (map))))
+    (chart-fill-spans seeded 2 n rules)))
+
+;; Build the symbolic grammar used to benchmark chart pattern matching.
+(def- unify-grammar-rules ()
+  (list
+    (list 'expr (list 'id))
+    (list 'expr (list 'num))
+    (list 'op (list 'plus))
+    (list 'op (list 'times))
+    (list 'lp (list 'lparen))
+    (list 'rp (list 'rparen))
+    (list 'expr (list 'expr 'opexpr))
+    (list 'opexpr (list 'op 'expr))
+    (list 'pexpr (list 'lp 'expr))
+    (list 'expr (list 'pexpr 'rp))))
+
+;; Build a batch of pairs of symbolic terms for unification and anti-unification tests.
+(def- unify-term-pairs (seed)
+  (let ((vx (mk-var 'x))
+        (vy (mk-var 'y))
+        (vz (mk-var 'z))
+        (vw (mk-var 'w))
+        (k1 (fxmod seed 97)))
+    (list
+      (cons (list 'fn vx (list 'pair vy (list 'add vz k1)))
+            (list 'fn (list 'mul 'a 2) (list 'pair (list 'sub vw 3) (list 'add (list 'inc 'b) k1))))
+      (cons (list 'node (list 'leaf vx) (list 'node vy vx))
+            (list 'node (list 'leaf (list 'tag 'p)) (list 'node (list 'leaf 'q) (list 'tag 'p))))
+      (cons (list 'eq (list 'app 'f vx vy) (list 'app 'g vy vz))
+            (list 'eq (list 'app 'f (list 'c 1) vw) (list 'app 'g (list 'c 2) (list 'c 3))))
+      (cons (list 'bad vx (list 'wrap vx))
+            (list 'bad (list 'wrap vy) vy))
+      (cons (list 'nested (list 'a vx vy) (list 'b vy vz) (list 'c vz vw))
+            (list 'nested (list 'a 10 20) (list 'b 20 30) (list 'c 30 (list 'end 40)))))))
+
+;; Execute one unification and LGG test pair, verifying invariants and returning a hash.
+(def- unify-run-pair (p idx acc)
+  (let* ((t1 (car p))
+         (t2 (cdr p))
+         (mgu (unify-terms t1 t2 (map)))
+         (lgg-res (lgg-terms t1 t2 (lgg-state-new)))
+         (gen (car lgg-res))
+         (sub1-ok (subsumes-p gen t1))
+         (sub2-ok (subsumes-p gen t2))
+         (mgu-chk
+           (if (eq mgu 'fail)
+             (if (fx= idx 3) 991 (error "unexpected unify failure"))
+             (let* ((s (cdr mgu))
+                    (u1 (apply-subst t1 s))
+                    (u2 (apply-subst t2 s))
+                    (cs (compose-subst s (put (map) 'extra 7))))
+               (if (not (equal u1 u2))
+                 (error "unify post-check mismatch")
+                 (fx+ (hash-sexp u1) (map-len cs)))))))
+    (if (and sub1-ok sub2-ok)
+      (chk-mix (chk-mix acc mgu-chk) (hash-sexp gen))
+      (error "lgg subsumption invariant failed"))))
+
+;; Run all unification and LGG pairs sequentially from index idx.
+(def- unify-pairs-loop (ps idx acc)
+  (if (null ps)
+    acc
+    (unify-pairs-loop (cdr ps) (fx+ idx 1) (unify-run-pair (car ps) idx acc))))
+
+;; Run chart matching across several symbolic token sentences and verify acceptance.
+(def- unify-chart-loop (reps rules acc)
+  (if (fx<= reps 0)
+    acc
+    (let* ((s1 (list 'id 'plus 'lparen 'num 'times 'id 'rparen 'plus 'num))
+           (s2 (list 'lparen 'id 'plus 'num 'rparen 'times 'lparen 'id 'plus 'id 'rparen))
+           (c1 (chart-parse-expr s1 rules))
+           (c2 (chart-parse-expr s2 rules))
+           (ok1 (chart-has-span c1 0 9 'expr))
+           (ok2 (chart-has-span c2 0 11 'expr)))
+      (if (and ok1 ok2)
+        (unify-chart-loop (fx- reps 1) rules (chk-mix (chk-mix acc (map-len c1)) (map-len c2)))
+        (error "chart parse failed")))))
+
+;; Run the full unify-lgg kernel batch and return its deterministic 60-bit checksum.
+(def- unify-lgg-suite (seed)
+  (let* ((pairs (unify-term-pairs seed))
+         (rules (unify-grammar-rules))
+         (u-acc (unify-lgg-repeat pairs 160 17))
+         (c-acc (unify-chart-loop 35 rules u-acc)))
+    c-acc))
+
+;; Repeat the unification and LGG pair suite n times to calibrate kernel work.
+(def- unify-lgg-repeat (pairs n acc)
+  (if (fx<= n 0)
+    acc
+    (unify-lgg-repeat pairs (fx- n 1) (unify-pairs-loop pairs 0 acc))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Kernel 2 (horn-fixpoint) - Stratified Datalog / Horn Fixpoint
+;; ---------------------------------------------------------------------------
+
+;; Create an empty predicate-indexed Horn database map.
+(def- horn-db-empty ()
+  (map))
+
+;; Retrieve the relation map (tuple -> provenance) for predicate pred.
+(def- horn-rel-get (db pred)
+  (if (has db pred) (get db pred) (map)))
+
+;; Insert ground fact tuple into predicate pred if absent, returning (changed-p . new-db).
+(def- horn-add-fact (db pred tup prov)
+  (let ((rel (horn-rel-get db pred)))
+    (if (has rel tup)
+      (cons nil db)
+      (cons t (put db pred (put rel tup prov))))))
+
+;; Return true if term x is a Horn rule variable tagged with 'hvar.
+(def- horn-var-p (x)
+  (and (pairp x) (eq (car x) 'hvar)))
+
+;; Ground a list of Horn literal arguments under binding map env.
+(def- horn-subst-atom (args env acc)
+  (if (null args)
+    (rev-acc acc nil)
+    (let ((a (car args)))
+      (if (horn-var-p a)
+        (let ((vn (cdr a)))
+          (if (has env vn)
+            (horn-subst-atom (cdr args) env (cons (get env vn) acc))
+            (error "unground Horn variable")))
+        (horn-subst-atom (cdr args) env (cons a acc))))))
+
+;; Unify pattern argument list pats against ground tuple vals extending env, or return 'fail.
+(def- horn-unify-args (pats vals env)
+  (cond
+    ((and (null pats) (null vals)) env)
+    ((or (null pats) (null vals)) 'fail)
+    (t
+     (let ((p (car pats))
+           (v (car vals)))
+       (cond
+         ((horn-var-p p)
+          (let ((vn (cdr p)))
+            (if (has env vn)
+              (if (equal (get env vn) v)
+                (horn-unify-args (cdr pats) (cdr vals) env)
+                'fail)
+              (horn-unify-args (cdr pats) (cdr vals) (put env vn v)))))
+         ((equal p v) (horn-unify-args (cdr pats) (cdr vals) env))
+         (t 'fail))))))
+
+;; Join pattern pats against every candidate tuple in tups for one environment env.
+(def- horn-join-tuples (pats tups env acc)
+  (if (null tups)
+    acc
+    (let ((ext (horn-unify-args pats (car tups) env)))
+      (horn-join-tuples pats (cdr tups) env (if (eq ext 'fail) acc (cons ext acc))))))
+
+;; Evaluate one positive literal against db across all active binding environments.
+(def- horn-eval-pos (pats tups envs acc)
+  (if (null envs)
+    acc
+    (horn-eval-pos pats tups (cdr envs) (horn-join-tuples pats tups (car envs) acc))))
+
+;; Filter binding environments by a stratified negative literal against rel.
+(def- horn-eval-neg-loop (pats rel envs acc)
+  (if (null envs)
+    acc
+    (let* ((env (car envs))
+           (tup (horn-subst-atom pats env nil))
+           (keep (not (has rel tup))))
+      (horn-eval-neg-loop pats rel (cdr envs) (if keep (cons env acc) acc)))))
+
+;; Evaluate all positive and negative body literals left-to-right starting from envs.
+(def- horn-eval-body (lits db envs)
+  (cond
+    ((null envs) nil)
+    ((null lits) envs)
+    (t
+     (let* ((lit (car lits))
+            (kind (car lit))
+            (pred (cadr lit))
+            (pats (car (cddr lit)))
+            (rel (horn-rel-get db pred)))
+       (if (eq kind 'pos)
+         (horn-eval-body (cdr lits) db (horn-eval-pos pats (map-keys rel) envs nil))
+         (horn-eval-body (cdr lits) db (horn-eval-neg-loop pats rel envs nil)))))))
+
+;; Emit derived head tuples with provenance metadata into db for each surviving env.
+(def- horn-fire-envs (envs hpred hargs rid round db changed)
+  (if (null envs)
+    (cons changed db)
+    (let* ((env (car envs))
+           (tup (horn-subst-atom hargs env nil))
+           (prov (list rid round (hash-sexp env)))
+           (res (horn-add-fact db hpred tup prov)))
+      (horn-fire-envs (cdr envs) hpred hargs rid round (cdr res) (or changed (car res))))))
+
+;; Apply every rule in one stratum once against db, tracking whether any new tuple was added.
+(def- horn-step-rules (rules round db changed)
+  (if (null rules)
+    (cons changed db)
+    (let* ((r (car rules))
+           (rid (nth 0 r))
+           (hpred (nth 1 r))
+           (hargs (nth 2 r))
+           (body (nth 3 r))
+           (envs (horn-eval-body body db (list (map))))
+           (res (horn-fire-envs envs hpred hargs rid round db changed)))
+      (horn-step-rules (cdr rules) round (cdr res) (car res)))))
+
+;; Iterate a single Horn stratum to fixpoint, bounded by max-rounds for cycle safety.
+(def- horn-fixpoint-stratum (rules db round max-rounds)
+  (if (fx>= round max-rounds)
+    db
+    (let ((res (horn-step-rules rules round db nil)))
+      (if (car res)
+        (horn-fixpoint-stratum rules (cdr res) (fx+ round 1) max-rounds)
+        (cdr res)))))
+
+;; Evaluate a list of stratified Horn rule sets sequentially to fixpoint.
+(def- horn-run-strata (strata db)
+  (if (null strata)
+    db
+    (horn-run-strata (cdr strata) (horn-fixpoint-stratum (car strata) db 1 64))))
+
+;; Build a Horn variable helper node.
+(def- hv (name)
+  (cons 'hvar name))
+
+;; Generate nodes, cyclic edges, and root EDB facts for a directed graph of size n.
+(def- horn-build-graph-db (n i db)
+  (if (fx>= i n)
+    (let* ((d1 (cdr (horn-add-fact db 'root (list 0) '(edb 0 0))))
+           (d2 (cdr (horn-add-fact d1 'edge (list 9 2) '(edb 0 0)))))
+      (cdr (horn-add-fact d2 'edge (list 10 11) '(edb 0 0))))
+    (let* ((nxt (fx+ i 1))
+           (jmp (fx+ i 3))
+           (d1 (cdr (horn-add-fact db 'node (list i) '(edb 0 0))))
+           (d2 (if (fx< nxt (fx- n 2))
+                 (cdr (horn-add-fact d1 'edge (list i nxt) '(edb 0 0)))
+                 d1))
+           (d3 (if (and (fx< jmp (fx- n 2)) (fx= (fxmod i 2) 0))
+                 (cdr (horn-add-fact d2 'edge (list i jmp) '(edb 0 0)))
+                 d2)))
+      (horn-build-graph-db n (fx+ i 1) d3))))
+
+;; Build stratified graph reachability, cycle-safe transitive closure, and negation rules.
+(def- horn-graph-strata ()
+  (let ((x (hv 'x))
+        (y (hv 'y))
+        (z (hv 'z)))
+    (list
+      (list
+        (list 'r1 'path (list x y) (list (list 'pos 'edge (list x y))))
+        (list 'r2 'path (list x z) (list (list 'pos 'path (list x y)) (list 'pos 'edge (list y z))))
+        (list 'r3 'reach (list x) (list (list 'pos 'root (list x))))
+        (list 'r4 'reach (list y) (list (list 'pos 'reach (list x)) (list 'pos 'edge (list x y)))))
+      (list
+        (list 'r5 'unreach (list x) (list (list 'pos 'node (list x)) (list 'neg 'reach (list x))))
+        (list 'r6 'direct-only (list x y)
+              (list (list 'pos 'edge (list x y)) (list 'neg 'unreach (list x))))))))
+
+;; Populate pointer-analysis EDB facts (alloc, assign, load, store) into a fresh database.
+(def- horn-build-pts-db (n i db)
+  (if (fx>= i n)
+    db
+    (let* ((d1 (cdr (horn-add-fact db 'alloc (list (fx* i 2) (fx+ 100 i)) '(edb 0 0))))
+           (d2 (cdr (horn-add-fact d1 'assign (list (fx+ (fx* i 2) 1) (fx* i 2)) '(edb 0 0))))
+           (d3 (if (fx< (fx+ i 1) n)
+                 (let* ((p (fx+ 200 i))
+                        (da (cdr (horn-add-fact d2 'alloc (list p (fx* i 2)) '(edb 0 0))))
+                        (dl (cdr (horn-add-fact da 'load (list (fx* (fx+ i 1) 2) p) '(edb 0 0)))))
+                   (cdr (horn-add-fact dl 'store (list p (fx+ (fx* (fx+ i 1) 2) 1)) '(edb 0 0))))
+                 d2)))
+      (horn-build-pts-db n (fx+ i 1) d3))))
+
+;; Build Andersen-style points-to inclusion rules.
+(def- horn-pts-strata ()
+  (let ((x (hv 'x))
+        (y (hv 'y))
+        (z (hv 'z))
+        (h (hv 'h)))
+    (list
+      (list
+        (list 'p1 'pts (list x h) (list (list 'pos 'alloc (list x h))))
+        (list 'p2 'pts (list x h) (list (list 'pos 'assign (list x y)) (list 'pos 'pts (list y h))))
+        (list 'p3 'assign (list x z) (list (list 'pos 'load (list x y)) (list 'pos 'pts (list y z))))
+        (list 'p4 'assign (list z y) (list (list 'pos 'store (list x y)) (list 'pos 'pts (list x z))))))))
+
+;; Compute a canonical checksum over one relation's sorted tuples and provenances.
+(def- horn-rel-entries-hash (ks rel acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (prov (get rel k)))
+      (horn-rel-entries-hash (cdr ks) rel (chk-mix (chk-mix acc (hash-sexp k)) (hash-sexp prov))))))
+
+;; Hash a list of predicate names inside a Horn database deterministically.
+(def- horn-preds-checksum (db preds acc)
+  (if (null preds)
+    acc
+    (let ((rel (horn-rel-get db (car preds))))
+      (horn-preds-checksum db (cdr preds)
+        (horn-rel-entries-hash (map-keys rel) rel (chk-mix acc (map-len rel)))))))
+
+;; Execute both Horn suites and verify exact expected relation cardinalities.
+(def- horn-run-once (seed)
+  (let* ((n-nodes 12)
+         (gdb0 (horn-build-graph-db n-nodes 0 (horn-db-empty)))
+         (gdb1 (horn-run-strata (horn-graph-strata) gdb0))
+         (pdb0 (horn-build-pts-db 7 0 (horn-db-empty)))
+         (pdb1 (horn-run-strata (horn-pts-strata) pdb0))
+         (c-path (map-len (horn-rel-get gdb1 'path)))
+         (c-reach (map-len (horn-rel-get gdb1 'reach)))
+         (c-unreach (map-len (horn-rel-get gdb1 'unreach)))
+         (c-pts (map-len (horn-rel-get pdb1 'pts))))
+    (if (and (fx= c-reach 10) (fx= c-unreach 2) (fx> c-path 30) (fx> c-pts 10))
+      (horn-preds-checksum pdb1 '(pts assign)
+        (horn-preds-checksum gdb1 '(path reach unreach direct-only) 19))
+      (error "horn fixpoint invariant failed"))))
+
+;; Repeat the Horn fixpoint suite reps times to calibrate kernel work.
+(def- horn-bench-loop (reps seed acc)
+  (if (fx<= reps 0)
+    acc
+    (horn-bench-loop (fx- reps 1) seed (chk-mix acc (horn-run-once seed)))))
+
+;; Run the horn-fixpoint kernel and return its deterministic 60-bit checksum.
+(def- horn-fixpoint-suite (seed)
+  (horn-bench-loop 6 seed 29))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Kernel 3 (ast-eval-synth) - AST Interpreter, Enumerator & Rewriter
+;; ---------------------------------------------------------------------------
+
+;; Bind parallel parameter names and argument values into environment map env.
+(def- ast-bind-params (params args env)
+  (cond
+    ((and (null params) (null args)) env)
+    ((or (null params) (null args)) 'arity-err)
+    (t (ast-bind-params (cdr params) (cdr args) (put env (car params) (car args))))))
+
+;; Execute a binary primitive arithmetic or comparison operation on exact integers.
+(def- ast-apply-binop (op a b)
+  (cond
+    ((eq op 'add) (fx+ a b))
+    ((eq op 'sub) (fx- a b))
+    ((eq op 'mul) (fx* a b))
+    ((eq op 'div) (if (fx= b 0) 0 (fx/ a b)))
+    ((eq op 'mod) (if (fx= b 0) 0 (fxmod a b)))
+    ((eq op 'eq) (if (fx= a b) 1 0))
+    ((eq op 'lt) (if (fx< a b) 1 0))
+    (t (error "unknown ast binop"))))
+
+;; Return true if symbol op is a supported binary AST operator.
+(def- ast-binop-p (op)
+  (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div) (eq op 'mod) (eq op 'eq) (eq op 'lt)))
+
+;; Evaluate a list of AST argument expressions left-to-right threading remaining step fuel.
+(def- ast-eval-args (exprs env fuel acc)
+  (if (null exprs)
+    (list 'ok (rev-acc acc nil) fuel)
+    (let ((r (ast-eval (car exprs) env fuel)))
+      (if (eq (car r) 'ok)
+        (ast-eval-args (cdr exprs) env (car (cddr r)) (cons (cadr r) acc))
+        r))))
+
+;; Apply an evaluated closure or recursive fix closure to evaluated argument values.
+(def- ast-apply-closure (fnval argvals fuel)
+  (cond
+    ((fx<= fuel 0) (list 'halt 'fuel 0))
+    ((and (pairp fnval) (eq (car fnval) 'clos))
+     (let* ((params (nth 1 fnval))
+            (body (nth 2 fnval))
+            (cenv (nth 3 fnval))
+            (benv (ast-bind-params params argvals cenv)))
+       (if (eq benv 'arity-err)
+         (list 'err 'arity fuel)
+         (ast-eval body benv (fx- fuel 1)))))
+    ((and (pairp fnval) (eq (car fnval) 'rec))
+     (let* ((fname (nth 1 fnval))
+            (params (nth 2 fnval))
+            (body (nth 3 fnval))
+            (cenv (nth 4 fnval))
+            (benv (ast-bind-params params argvals (put cenv fname fnval))))
+       (if (eq benv 'arity-err)
+         (list 'err 'arity fuel)
+         (ast-eval body benv (fx- fuel 1)))))
+    (t (list 'err 'not-fn fuel))))
+
+;; Evaluate an AST expression in environment env with step budget fuel.
+(def- ast-eval (expr env fuel)
+  (cond
+    ((fx<= fuel 0) (list 'halt 'fuel 0))
+    ((integerp expr) (list 'ok expr (fx- fuel 1)))
+    ((symbolp expr)
+     (if (has env expr)
+       (list 'ok (get env expr) (fx- fuel 1))
+       (list 'err expr (fx- fuel 1))))
+    ((pairp expr)
+     (let ((tag (car expr)))
+       (cond
+         ((eq tag 'lit) (list 'ok (cadr expr) (fx- fuel 1)))
+         ((ast-binop-p tag)
+          (let ((r1 (ast-eval (nth 1 expr) env (fx- fuel 1))))
+            (if (not (eq (car r1) 'ok))
+              r1
+              (let ((r2 (ast-eval (nth 2 expr) env (nth 2 r1))))
+                (if (not (eq (car r2) 'ok))
+                  r2
+                  (list 'ok (ast-apply-binop tag (cadr r1) (cadr r2)) (nth 2 r2)))))))
+         ((eq tag 'if)
+          (let ((rc (ast-eval (nth 1 expr) env (fx- fuel 1))))
+            (if (not (eq (car rc) 'ok))
+              rc
+              (ast-eval (if (fx= (cadr rc) 0) (nth 3 expr) (nth 2 expr)) env (nth 2 rc)))))
+         ((eq tag 'let1)
+          (let ((rv (ast-eval (nth 2 expr) env (fx- fuel 1))))
+            (if (not (eq (car rv) 'ok))
+              rv
+              (ast-eval (nth 3 expr) (put env (nth 1 expr) (cadr rv)) (nth 2 rv)))))
+         ((eq tag 'lam)
+          (list 'ok (list 'clos (nth 1 expr) (nth 2 expr) env) (fx- fuel 1)))
+         ((eq tag 'fix)
+          (list 'ok (list 'rec (nth 1 expr) (nth 2 expr) (nth 3 expr) env) (fx- fuel 1)))
+         ((eq tag 'app)
+          (let ((rf (ast-eval (nth 1 expr) env (fx- fuel 1))))
+            (if (not (eq (car rf) 'ok))
+              rf
+              (let ((ra (ast-eval-args (cddr expr) env (nth 2 rf) nil)))
+                (if (not (eq (car ra) 'ok))
+                  ra
+                  (ast-apply-closure (cadr rf) (cadr ra) (nth 2 ra)))))))
+         (t (list 'err 'bad-ast fuel)))))
+    (t (list 'err 'bad-val fuel))))
+
+;; Build a recursive factorial AST program in the object language.
+(def- ast-prog-fact ()
+  '(let1 fact (fix f (n) (if (lt n 2) 1 (mul n (app f (sub n 1)))))
+     (app fact 7)))
+
+;; Build a recursive Fibonacci AST program in the object language.
+(def- ast-prog-fib ()
+  '(let1 fib (fix f (n) (if (lt n 2) n (add (app f (sub n 1)) (app f (sub n 2)))))
+     (app fib 9)))
+
+;; Build a recursive Euclidean GCD AST program in the object language.
+(def- ast-prog-gcd ()
+  '(let1 gcd (fix g (a b) (if (eq b 0) a (app g b (mod a b))))
+     (app gcd 1071 462)))
+
+;; Build a higher-order closure composition AST program in the object language.
+(def- ast-prog-hof ()
+  '(let1 comp (lam (f g) (lam (x) (app f (app g x))))
+     (let1 dbl (lam (n) (mul n 2))
+       (let1 inc3 (lam (n) (add n 3))
+         (app (app comp dbl inc3) 14)))))
+
+;; Build a non-terminating loop AST to test step-budgeted halting.
+(def- ast-prog-loop ()
+  '(let1 spin (fix s (n) (app s (add n 1)))
+     (app spin 0)))
+
+;; Execute the AST evaluator benchmark suite and verify all exact outputs and fuel halting.
+(def- ast-eval-suite-once ()
+  (let* ((e0 (map))
+         (r1 (ast-eval (ast-prog-fact) e0 2000))
+         (r2 (ast-eval (ast-prog-fib) e0 4000))
+         (r3 (ast-eval (ast-prog-gcd) e0 2000))
+         (r4 (ast-eval (ast-prog-hof) e0 2000))
+         (r5 (ast-eval (ast-prog-loop) e0 80)))
+    (if (and (eq (car r1) 'ok) (fx= (cadr r1) 5040)
+             (eq (car r2) 'ok) (fx= (cadr r2) 34)
+             (eq (car r3) 'ok) (fx= (cadr r3) 21)
+             (eq (car r4) 'ok) (fx= (cadr r4) 34)
+             (eq (car r5) 'halt))
+      (chk-mix (chk-mix (cadr r1) (cadr r2)) (chk-mix (cadr r3) (cadr r4)))
+      (error "ast evaluator suite check failed"))))
+
+;; Evaluate a candidate expression AST across all input-output example environments.
+(def- oe-eval-examples (ast exs acc)
+  (if (null exs)
+    (rev-acc acc nil)
+    (let ((r (ast-eval ast (car exs) 64)))
+      (if (eq (car r) 'ok)
+        (oe-eval-examples ast (cdr exs) (cons (cadr r) acc))
+        nil))))
+
+;; Try inserting candidate AST into the enumerator map if its output vector is novel.
+(def- oe-try-add (ast exs cur-list seen)
+  (let ((iov (oe-eval-examples ast exs nil)))
+    (cond
+      ((null iov) (list cur-list seen))
+      ((has seen iov) (list cur-list seen))
+      (t (list (cons ast cur-list) (put seen iov ast))))))
+
+;; Combine every expression a in a-list with every expression b in b-list under binary op.
+(def- oe-pair-b (op a bs exs cur-list seen)
+  (if (null bs)
+    (list cur-list seen)
+    (let* ((cand (list op a (car bs)))
+           (st (oe-try-add cand exs cur-list seen)))
+      (oe-pair-b op a (cdr bs) exs (car st) (cadr st)))))
+
+;; Loop over a-list pairing each term with all terms in b-list under binary op.
+(def- oe-pair-a (op as bs exs cur-list seen)
+  (if (null as)
+    (list cur-list seen)
+    (let ((st (oe-pair-b op (car as) bs exs cur-list seen)))
+      (oe-pair-a op (cdr as) bs exs (car st) (cadr st)))))
+
+;; Apply all binary operators in ops across term lists a-list and b-list.
+(def- oe-ops-loop (ops as bs exs cur-list seen)
+  (if (null ops)
+    (list cur-list seen)
+    (let ((st (oe-pair-a (car ops) as bs exs cur-list seen)))
+      (oe-ops-loop (cdr ops) as bs exs (car st) (cadr st)))))
+
+;; Enumerate cost partitions c1 + c2 = cost - 1 to generate novel expressions at cost.
+(def- oe-split-loop (c1 max-c1 cost ops by-cost exs cur-list seen)
+  (if (fx> c1 max-c1)
+    (list cur-list seen)
+    (let* ((c2 (fx- (fx- cost 1) c1))
+           (as (get by-cost c1))
+           (bs (get by-cost c2))
+           (st (oe-ops-loop ops as bs exs cur-list seen)))
+      (oe-split-loop (fx+ c1 1) max-c1 cost ops by-cost exs (car st) (cadr st)))))
+
+;; Seed cost-1 atomic expressions into the bottom-up enumerator list and seen map.
+(def- oe-seed-atoms (atoms exs cur-list seen)
+  (if (null atoms)
+    (list cur-list seen)
+    (let ((st (oe-try-add (car atoms) exs cur-list seen)))
+      (oe-seed-atoms (cdr atoms) exs (car st) (cadr st)))))
+
+;; Grow expression levels iteratively from cost 2 up to max-cost until target is reached.
+(def- oe-grow-loop (cost max-cost ops by-cost exs target seen)
+  (cond
+    ((has seen target) (cons (get seen target) (map-len seen)))
+    ((fx> cost max-cost) (cons nil (map-len seen)))
+    (t
+     (let* ((st (oe-split-loop 1 (fx- cost 2) cost ops by-cost exs nil seen))
+            (new-list (car st))
+            (new-seen (cadr st)))
+       (oe-grow-loop (fx+ cost 1) max-cost ops (put by-cost cost new-list) exs target new-seen)))))
+
+;; Enumerate an arithmetic AST matching input-output examples with output-vector deduplication.
+(def- oe-synthesize (atoms ops exs target max-cost)
+  (let* ((st0 (oe-seed-atoms atoms exs nil (map)))
+         (by-cost (put (map) 1 (car st0)))
+         (seen0 (cadr st0)))
+    (oe-grow-loop 2 max-cost ops by-cost exs target seen0)))
+
+;; Verify that an enumerated AST reproduces every expected target output on exs.
+(def- oe-verify-ast (ast exs target)
+  (and (not (null ast)) (equal (oe-eval-examples ast exs nil) target)))
+
+;; Build standard input-output example environments over variables x and y.
+(def- oe-make-exs ()
+  (list
+    (put (put (map) 'x 1) 'y 2)
+    (put (put (map) 'x 2) 'y 5)
+    (put (put (map) 'x 3) 'y 1)
+    (put (put (map) 'x 4) 'y 3)
+    (put (put (map) 'x 5) 'y 4)))
+
+;; Run a suite of bottom-up expression enumeration tasks and check exact solutions.
+(def- oe-synth-suite-once ()
+  (let* ((exs (oe-make-exs))
+         (atoms '(x y 0 1 2))
+         (ops '(add sub mul))
+         (t1 '(4 9 7 11 14))
+         (t2 '(3 9 10 19 29))
+         (t3 '(3 5 7 9 11))
+         (r1 (oe-synthesize atoms ops exs t1 5))
+         (r2 (oe-synthesize atoms ops exs t2 5))
+         (r3 (oe-synthesize atoms ops exs t3 5)))
+    (if (and (oe-verify-ast (car r1) exs t1)
+             (oe-verify-ast (car r2) exs t2)
+             (oe-verify-ast (car r3) exs t3))
+      (chk-mix (chk-mix (cdr r1) (cdr r2)) (cdr r3))
+      (error "oe synthesis verification failed"))))
+
+;; Simplify a binary arithmetic expression via constant folding and algebraic identities.
+(def- simp-fold-bin (op a b)
+  (cond
+    ((and (integerp a) (integerp b)) (ast-apply-binop op a b))
+    ((eq op 'add)
+     (cond
+       ((equal a 0) b)
+       ((equal b 0) a)
+       ((equal a b) (list 'mul 2 a))
+       (t (list 'add a b))))
+    ((eq op 'sub)
+     (cond
+       ((equal b 0) a)
+       ((equal a b) 0)
+       (t (list 'sub a b))))
+    ((eq op 'mul)
+     (cond
+       ((or (equal a 0) (equal b 0)) 0)
+       ((equal a 1) b)
+       ((equal b 1) a)
+       (t (list 'mul a b))))
+    (t (list op a b))))
+
+;; Simplify an expression list elementwise using simp-once.
+(def- simp-list-loop (xs acc)
+  (if (null xs)
+    (rev-acc acc nil)
+    (simp-list-loop (cdr xs) (cons (simp-once (car xs)) acc))))
+
+;; Perform one bottom-up algebraic simplification pass over AST expression e.
+(def- simp-once (e)
+  (if (not (pairp e))
+    e
+    (let ((tag (car e)))
+      (cond
+        ((ast-binop-p tag)
+         (simp-fold-bin tag (simp-once (nth 1 e)) (simp-once (nth 2 e))))
+        ((eq tag 'if)
+         (let ((c (simp-once (nth 1 e)))
+               (tbr (simp-once (nth 2 e)))
+               (fbr (simp-once (nth 3 e))))
+           (cond
+             ((integerp c) (if (fx= c 0) fbr tbr))
+             ((equal tbr fbr) tbr)
+             (t (list 'if c tbr fbr)))))
+        ((eq tag 'let1)
+         (list 'let1 (nth 1 e) (simp-once (nth 2 e)) (simp-once (nth 3 e))))
+        (t (cons tag (simp-list-loop (cdr e) nil)))))))
+
+;; Iterate algebraic simplification until reaching a structural fixpoint.
+(def- simp-fixpoint (e steps)
+  (if (fx<= steps 0)
+    e
+    (let ((next (simp-once e)))
+      (if (equal next e) e (simp-fixpoint next (fx- steps 1))))))
+
+;; Verify semantic equivalence of e1 and e2 across all test environments.
+(def- simp-equiv-p (e1 e2 exs)
+  (if (null exs)
+    t
+    (let ((r1 (ast-eval e1 (car exs) 128))
+          (r2 (ast-eval e2 (car exs) 128)))
+      (if (and (eq (car r1) 'ok) (eq (car r2) 'ok) (equal (cadr r1) (cadr r2)))
+        (simp-equiv-p e1 e2 (cdr exs))
+        nil))))
+
+;; Build unsimplified algebraic AST expressions for simplifier benchmarking.
+(def- simp-build-exprs ()
+  (list
+    '(add (mul x (sub 3 2)) (mul (sub y y) 99))
+    '(if (eq 2 2) (add (add x 0) (sub y 0)) (mul x y))
+    '(let1 z (add 4 5) (mul (add x (sub z z)) 1))
+    '(add (mul 0 (add x y)) (add (add x x) (sub y y)))))
+
+;; Simplify and semantically verify all expressions in xs across exs.
+(def- simp-loop (xs exs acc)
+  (if (null xs)
+    acc
+    (let* ((orig (car xs))
+           (simp (simp-fixpoint orig 16)))
+      (if (simp-equiv-p orig simp exs)
+        (simp-loop (cdr xs) exs (chk-mix acc (hash-sexp simp)))
+        (error "algebraic simplifier equivalence failed")))))
+
+;; Repeat interpreter, enumerator, and term rewriter rounds to calibrate Kernel 3.
+(def- ast-bench-repeat (reps exs exprs acc)
+  (if (fx<= reps 0)
+    acc
+    (let* ((c1 (ast-eval-suite-once))
+           (c2 (if (fx= (fxmod reps 5) 0) (oe-synth-suite-once) 7))
+           (c3 (simp-loop exprs exs 13)))
+      (ast-bench-repeat (fx- reps 1) exs exprs (chk-mix (chk-mix acc c1) (chk-mix c2 c3))))))
+
+;; Run the ast-eval-synth kernel and return its deterministic 60-bit checksum.
+(def- ast-eval-synth-suite (seed)
+  (let ((exs (oe-make-exs))
+        (exprs (simp-build-exprs)))
+    (ast-bench-repeat 30 exs exprs 41)))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Kernel 4 (sexp-roundtrip) - Explicit-Stack Printer & Parser
+;; ---------------------------------------------------------------------------
+
+;; Escape string bytes from s[i..n) into string builder sb.
+(def- pp-escaped-loop (s i n sb)
+  (if (fx>= i n)
+    sb
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (pp-escaped-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (pp-escaped-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (pp-escaped-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 9) (pp-escaped-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        (t (pp-escaped-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Push a quoted string literal onto strbuf sb.
+(def- pp-str-lit (s sb)
+  (let ((s1 (pp-escaped-loop s 0 (len s) (strbuf-push-byte! sb 34))))
+    (strbuf-push-byte! s1 34)))
+
+;; Print one S-expression atom or list step using an explicit stack into sb.
+(def- pp-step (stack sb)
+  (if (null stack)
+    sb
+    (let* ((op (car stack))
+           (rest (cdr stack))
+           (kind (car op)))
+      (cond
+        ((eq kind 'sp) (pp-step rest (strbuf-push-byte! sb 32)))
+        ((eq kind 'close) (pp-step rest (strbuf-push-byte! sb 41)))
+        ((eq kind 'dot) (pp-step rest (strbuf-push-str! sb " . ")))
+        ((eq kind 'tail)
+         (let ((tl (cdr op)))
+           (cond
+             ((null tl) (pp-step rest (strbuf-push-byte! sb 41)))
+             ((pairp tl)
+              (pp-step (cons '(sp) (cons (cons 'val (car tl)) (cons (cons 'tail (cdr tl)) rest))) sb))
+             (t (pp-step (cons '(dot) (cons (cons 'val tl) (cons '(close) rest))) sb)))))
+        ((eq kind 'val)
+         (let ((x (cdr op)))
+           (cond
+             ((null x) (pp-step rest (strbuf-push-str! sb "nil")))
+             ((eq x t) (pp-step rest (strbuf-push-str! sb "t")))
+             ((integerp x) (pp-step rest (strbuf-push-i64! sb x)))
+             ((symbolp x) (pp-step rest (strbuf-push-str! sb (str x))))
+             ((stringp x) (pp-step rest (pp-str-lit x sb)))
+             ((pairp x)
+              (let ((s1 (strbuf-push-byte! sb 40)))
+                (pp-step (cons (cons 'val (car x)) (cons (cons 'tail (cdr x)) rest)) s1)))
+             (t (error "unsupported value in sexp-to-str")))))
+        (t (error "unknown pp op"))))))
+
+;; Serialize an S-expression value into a flat token-round-trippable string.
+(def- sexp-to-str (x)
+  (strbuf-to-str (pp-step (list (cons 'val x)) (strbuf-new 256))))
+
+;; Skip a ';' line comment up to the next newline or end of string.
+(def- lex-skip-comment (s i n)
+  (if (or (fx>= i n) (fx= (byte s i) 10))
+    i
+    (lex-skip-comment s (fx+ i 1) n)))
+
+;; Skip ASCII whitespace and ';' comments starting at index i.
+(def- lex-skip-ws (s i n)
+  (cond
+    ((fx>= i n) i)
+    ((ws-byte-p (byte s i)) (lex-skip-ws s (fx+ i 1) n))
+    ((fx= (byte s i) 59) (lex-skip-ws s (lex-skip-comment s (fx+ i 1) n) n))
+    (t i)))
+
+;; Read an escaped string literal body after the opening '"' up to the closing '"'.
+(def- lex-read-str-loop (s i n sb)
+  (if (fx>= i n)
+    (error "unterminated string literal")
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           (error "dangling escape in string")
+           (let ((e (byte s (fx+ i 1))))
+             (cond
+               ((fx= e 110) (lex-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+               ((fx= e 116) (lex-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+               ((fx= e 34) (lex-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+               ((fx= e 92) (lex-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+               (t (lex-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb e)))))))
+        (t (lex-read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Return true if byte b terminates an atom token.
+(def- atom-delim-p (b)
+  (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+;; Scan forward to the end of an integer or symbol atom token.
+(def- lex-read-atom-end (s i n)
+  (if (or (fx>= i n) (atom-delim-p (byte s i)))
+    i
+    (lex-read-atom-end s (fx+ i 1) n)))
+
+;; Classify a scanned atom string as '.', 'nil', 't', integer, or symbol token.
+(def- lex-classify-atom (tok)
+  (cond
+    ((equal tok ".") '(dot))
+    ((equal tok "nil") '(nil))
+    ((equal tok "t") '(true))
+    (t
+     (let ((iv (parse-int-str tok)))
+       (if (null iv) (cons 'sym (sym tok)) (cons 'int iv))))))
+
+;; Tokenize string s from index i into reversed token list acc.
+(def- lex-loop (s i n acc)
+  (let ((j (lex-skip-ws s i n)))
+    (if (fx>= j n)
+      (rev-acc acc nil)
+      (let ((b (byte s j)))
+        (cond
+          ((fx= b 40) (lex-loop s (fx+ j 1) n (cons '(lparen) acc)))
+          ((fx= b 41) (lex-loop s (fx+ j 1) n (cons '(rparen) acc)))
+          ((fx= b 34)
+           (let ((sr (lex-read-str-loop s (fx+ j 1) n (strbuf-new 32))))
+             (lex-loop s (cdr sr) n (cons (cons 'str (car sr)) acc))))
+          (t
+           (let* ((end (lex-read-atom-end s j n))
+                  (tok (sub s j end)))
+             (lex-loop s end n (cons (lex-classify-atom tok) acc)))))))))
+
+;; Tokenize an S-expression source string into a list of lexical tokens.
+(def- sexp-tokenize (s)
+  (lex-loop s 0 (len s) nil))
+
+;; Build a proper list or dotted pair from reversed elements in a closed parser frame.
+(def- parse-finish-frame (frame)
+  (let ((mode (car frame))
+        (items (cdr frame)))
+    (cond
+      ((eq mode 'dot0) (error "malformed dotted list"))
+      ((eq mode 'dot1)
+       (if (or (null items) (null (cdr items)))
+         (error "malformed dotted list")
+         (append-rev-onto (cdr items) (car items))))
+      (t (rev-acc items nil)))))
+
+;; Push a completed S-expression item onto either the top open frame or top-level output.
+(def- parse-push-item (item stack top-forms)
+  (if (null stack)
+    (cons nil (cons item top-forms))
+    (let* ((top (car stack))
+           (mode (car top)))
+      (cond
+        ((eq mode 'dot1) (error "malformed dotted list"))
+        ((eq mode 'dot0)
+         (cons (cons (cons 'dot1 (cons item (cdr top))) (cdr stack)) top-forms))
+        (t
+         (cons (cons (cons 'list (cons item (cdr top))) (cdr stack)) top-forms))))))
+
+;; Parse token stream toks using an explicit frame stack for tail-recursive O(N) parsing.
+(def- parse-step (toks stack top-forms)
+  (if (null toks)
+    (if (null stack)
+      (rev-acc top-forms nil)
+      (error "unclosed '(' in sexp-parse"))
+    (let* ((tk (car toks))
+           (rest (cdr toks))
+           (tag (car tk)))
+      (cond
+        ((eq tag 'lparen)
+         (parse-step rest (cons (cons 'list nil) stack) top-forms))
+        ((eq tag 'rparen)
+         (if (null stack)
+           (error "unexpected ')' in sexp-parse")
+           (let* ((val (parse-finish-frame (car stack)))
+                  (res (parse-push-item val (cdr stack) top-forms)))
+             (parse-step rest (car res) (cdr res)))))
+        ((eq tag 'dot)
+         (if (null stack)
+           (error "unexpected '.' at top level")
+           (let ((top (car stack)))
+             (if (or (not (eq (car top) 'list)) (null (cdr top)))
+               (error "invalid '.' position")
+               (parse-step rest (cons (cons 'dot0 (cdr top)) (cdr stack)) top-forms)))))
+        (t
+         (let* ((atom
+                  (cond
+                    ((eq tag 'nil) nil)
+                    ((eq tag 'true) t)
+                    (t (cdr tk))))
+                (res (parse-push-item atom stack top-forms)))
+           (parse-step rest (car res) (cdr res))))))))
+
+;; Parse a string into a list of S-expressions using the explicit-stack parser.
+(def- sexp-parse-all (s)
+  (parse-step (sexp-tokenize s) nil nil))
+
+;; Build a diverse batch of nested ASTs, dotted alists, and escaped strings for round-trip tests.
+(def- rt-make-ast-batch (seed)
+  (let ((k (fxmod seed 100)))
+    (list
+      (ast-prog-fact)
+      (ast-prog-fib)
+      (ast-prog-gcd)
+      (ast-prog-hof)
+      (list 'rules (unify-grammar-rules) (list 'seed k -42 0 1337))
+      (list 'alist (cons 'alpha "hello\nworld") (cons 'beta "quote \"here\" \\slash") (cons 'gamma nil))
+      (list 'deep (list (list 'a (list 'b (list 'c (cons 'x 'y)))) (cons 'p (cons 'q 'r)) (list t nil -999 "ok")))
+      (list 'clause (list 'path 'x 'z) '<- (list 'path 'x 'y) (list 'edge 'y 'z) (list 'not 'blocked 'z)))))
+
+;; Print, tokenize, parse, and verify exact structural round-trip equality for one AST.
+(def- rt-verify-one (x)
+  (let* ((txt (sexp-to-str x))
+         (parsed (sexp-parse-all txt)))
+    (if (and (pairp parsed) (null (cdr parsed)) (equal (car parsed) x))
+      (chk-mix (hash-str txt) (hash-sexp (car parsed)))
+      (error "sexp roundtrip structural mismatch"))))
+
+;; Round-trip every AST in xs and accumulate the deterministic hash.
+(def- rt-batch-loop (xs acc)
+  (if (null xs)
+    acc
+    (rt-batch-loop (cdr xs) (chk-mix acc (rt-verify-one (car xs))))))
+
+;; Repeat the S-expression round-trip batch reps times to calibrate GC and cons churn.
+(def- rt-repeat-loop (batch reps acc)
+  (if (fx<= reps 0)
+    acc
+    (rt-repeat-loop batch (fx- reps 1) (rt-batch-loop batch acc))))
+
+;; Run the sexp-roundtrip kernel and return its deterministic 60-bit checksum.
+(def- sexp-roundtrip-suite (seed)
+  (let ((batch (rt-make-ast-batch seed)))
+    (rt-repeat-loop batch 240 53)))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Benchmark Dispatch, Timing Harness & CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Dispatch one iteration of the requested symbolic kernel and return its 60-bit checksum.
+(def- run-kernel-by-name (kname seed)
+  (cond
+    ((equal kname "unify") (unify-lgg-suite seed))
+    ((equal kname "horn") (horn-fixpoint-suite seed))
+    ((equal kname "eval") (ast-eval-synth-suite seed))
+    ((equal kname "roundtrip") (sexp-roundtrip-suite seed))
+    ((equal kname "all")
+     (let* ((c1 (unify-lgg-suite seed))
+            (c2 (horn-fixpoint-suite seed))
+            (c3 (ast-eval-synth-suite seed))
+            (c4 (sexp-roundtrip-suite seed)))
+       (chk-mix (chk-mix c1 c2) (chk-mix c3 c4))))
+    (t (error (cat "unknown kernel: " kname)))))
+
+;; Split list xs into alternating halves (a . b) tail-recursively.
+(def- sort-split (xs a b)
+  (if (null xs)
+    (cons a b)
+    (sort-split (cdr xs) b (cons (car xs) a))))
+
+;; Merge two ascending lists xs and ys into ascending order using accumulator acc.
+(def- sort-merge (xs ys acc)
+  (cond
+    ((null xs) (append-rev-onto acc ys))
+    ((null ys) (append-rev-onto acc xs))
+    ((fx<= (car xs) (car ys)) (sort-merge (cdr xs) ys (cons (car xs) acc)))
+    (t (sort-merge xs (cdr ys) (cons (car ys) acc)))))
+
+;; Sort a list of nanosecond timings in ascending order via O(n log n) merge sort.
+(def- sort-list (xs)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((sp (sort-split xs nil nil)))
+      (sort-merge (sort-list (car sp)) (sort-list (cdr sp)) nil))))
+
+;; Compute the median microsecond duration from a non-empty list of nanosecond samples.
+(def- median-us-from-ns (times)
+  (let* ((sorted (sort-list times))
+         (n (list-len-acc sorted 0))
+         (mid-ns (list-nth sorted (fx/ n 2))))
+    (fx/ mid-ns 1000)))
+
+;; Time one kernel execution in nanoseconds using monotonic sys-time-ns, returning (ns . checksum).
+(def- time-one-iter (kname seed)
+  !io
+  (let* ((t0 (sys-time-ns))
+         (chk (run-kernel-by-name kname seed))
+         (t1 (sys-time-ns))
+         (dt (fx- t1 t0)))
+    (cons (if (fx> dt 0) dt 1) chk)))
+
+;; Run iters timed iterations, asserting exact checksum match against warmup baseline expected-chk.
+(def- bench-timed-loop (kname seed rem expected-chk times)
+  !io
+  (if (fx<= rem 0)
+    (cons (median-us-from-ns times) expected-chk)
+    (let* ((res (time-one-iter kname seed))
+           (dt (car res))
+           (chk (cdr res)))
+      (if (fx= chk expected-chk)
+        (bench-timed-loop kname seed (fx- rem 1) expected-chk (cons dt times))
+        (error "checksum mismatch across benchmark iterations")))))
+
+;; Return true if k is a supported --kernel selector name.
+(def- valid-kernel-p (k)
+  (or (equal k "all") (equal k "unify") (equal k "horn") (equal k "eval") (equal k "roundtrip")))
+
+;; Parse CLI arguments for --iters and --kernel while skipping runtime GC flags.
+(def- parse-cli-args (args iters kern)
+  (if (null args)
+    (cons iters kern)
+    (let ((flag (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal flag "--") (parse-cli-args rest iters kern))
+        ((or (equal flag "--gc-size") (equal flag "--gc-thresh") (equal flag "-s"))
+         (if (null rest) (error "missing value for gc flag") (parse-cli-args (cdr rest) iters kern)))
+        ((equal flag "--iters")
+         (if (null rest)
+           (error "missing value for --iters")
+           (let ((n (parse-int-str (car rest))))
+             (if (and (not (null n)) (fx> n 0))
+               (parse-cli-args (cdr rest) n kern)
+               (error "invalid --iters value")))))
+        ((equal flag "--kernel")
+         (cond
+           ((null rest) (error "missing value for --kernel"))
+           ((valid-kernel-p (car rest))
+            (parse-cli-args (cdr rest) iters (car rest)))
+           (t (error (cat "invalid --kernel: " (car rest))))))
+        (t (error (cat "unknown option: " flag)))))))
+
+;; Benchmark CLI entry point: runs warmup plus N timed iterations and verifies checksums.
+(def xa-cli-main ()
+  !io
+  (let* ((cfg (parse-cli-args (cdr (sys-argv)) 3 "all"))
+         (iters (car cfg))
+         (kname (cdr cfg))
+         (seed 104729)
+         (warm (time-one-iter kname seed))
+         (res (bench-timed-loop kname seed iters (cdr warm) nil)))
+    (print (cat "RESULT symbolic_lisp median_us=" (str (car res))
+                " checksum=" (str (cdr res)) " verify=OK"))
+    0))
