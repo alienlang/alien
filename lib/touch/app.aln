@@ -12,6 +12,7 @@
   (import result :as res)
   (export TURN-IDLE TURN-MEASURE-PENDING TURN-PATCH-PENDING
           AppSpec make-appspec appspec-p
+          appspec-init-fn appspec-update-fn appspec-view-fn appspec-render-row-fn appspec-measure-fn
           PatchEnvelope make-patchenvelope patchenvelope-p
           patchenvelope-pending-token patchenvelope-code-epoch
           patchenvelope-measure-env-gen patchenvelope-patch-bytes
