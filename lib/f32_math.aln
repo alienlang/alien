@@ -141,8 +141,8 @@
                  4602979059147804945 4603837222993949359 4602939357994065040 4603911971964477122 4602900307678911035 4603986105710165691 4602861892328231079 4604059634275670960 4602824096579981444 4604132567461643691 4602786905563703804 4604204914832569241 4602750304881017872 4604276685724294957 4602714280587035656 4604347889251260022))
   ;; 14 24-bit chunks of 2/pi (336 bits, preceded by 2 zero words) for exact f32 Payne-Hanek.
   (defmacro two-o-pi-tab ()
-    `(pack-words 0 0 10680707 7228996 1387004 2578385 16069853 12639074 9804092 4427842
-                 10070534 2561471 13675042 10605852 6361441 4762812))
+    `(pack-words 0 0 10680707 7228996 1387004 2578385 16069853 12639074 9804092 4427841
+                 16666979 11263675 12935607 2387514 4345298 14681673))
   ;; Cody-Waite 3-part pi/2 reduction for |x| < 32768 (bit-exact in f64 across all f32 inputs).
   (defmacro cw-pio2 (x q r body)
     `(let* ((t0# (f64+ (f64* ,x 0.6366197723675814) 6755399441055744.0))
@@ -282,13 +282,17 @@
         (dd-log1p-u-loop u2h u2l nh nl uh ul (fx+ k 2)))))
   ;; Exact table-free DD ln(xh + xl) for positive finite DD input via m in [sqrt(2)/2, sqrt(2)].
   (def- dd-log ((xh f64) (xl f64)) -> (values f64 f64)
-    (let* ((bx (f64->bits xh)) (e0 (fx- (u64->fx (u64-and (u64-shr bx 52) 2047)) 1023))
-           (e (if (u64> (u64-and bx 4503599627370495) 1865456338624512) (fx+ e0 1) e0))
-           (sc (pow2-f64 (fx- 0 e))) (mh (f64* xh sc)) (ml (f64* xl sc)))
+    (let* ((bx0 (f64->bits xh))
+           (adj (cond ((u64< bx0 4503599627370496) -64) ((u64>= bx0 9209861237972664320) 64) (t 0)))
+           (psc (pow2-f64 (fx- 0 adj))) (nh (f64* xh psc)) (nl (f64* xl psc))
+           (bx (f64->bits nh)) (e0 (fx- (u64->fx (u64-and (u64-shr bx 52) 2047)) 1023))
+           (hi-m (u64> (u64-and bx 4503599627370495) 1865456338624512))
+           (e (if hi-m (fx+ e0 1) e0))
+           (sc (pow2-f64 (fx- 0 e))) (mh (f64* nh sc)) (ml (f64* nl sc)))
       (dd-let ((numh numl (dd-sub mh ml 1.0 0.0)) (denh denl (dd-add mh ml 1.0 0.0))
                (uh ul (dd-div numh numl denh denl)) (u2h u2l (dd-mul uh ul uh ul))
                (ah al (dd-log1p-u-loop u2h u2l uh ul uh ul 3))
-               (eh el (dd-mul (f64 e) 0.0 0.6931471805599453 2.3190468138462996e-17)))
+               (eh el (dd-mul (f64 (fx+ e adj)) 0.0 0.6931471805599453 2.3190468138462996e-17)))
         (dd-add eh el (f64* 2.0 ah) (f64* 2.0 al)))))
   ;; Bounds-safe 24-bit chunk read from the 2/pi Payne-Hanek table.
   (def- ph-chunk ((tab str) (i i64)) -> i64
@@ -750,7 +754,7 @@
   (def- f64-odd-int? ((y f64)) -> bool
     (let ((ay (f64-abs y)))
       (and (f64-finite? ay) (f64= ay (f64-trunc ay))
-           (f64< ay 4503599627370496.0) (fx= (fxand (f64->int ay) 1) 1))))
+           (f64< ay 9007199254740992.0) (fx= (fxand (f64->int ay) 1) 1))))
   ;; Exact DD binary exponentiation (bh, bl)^n for small positive integer n (resolves exact ties).
   (def- dd-powi-loop ((bh f64) (bl f64) (ah f64) (al f64) (n i64)) -> (values f64 f64)
     (cond

@@ -511,12 +511,58 @@
                (verify-batch-eq 4 vh rt 0 n))))
     (if (check-int "batch-mpfr-golden" ck 118283699) ck -1)))
 
+;; Verify Payne-Hanek trig reduction (exact window below 2^239; correctly rounded for all binary32 inputs
+;; and 24-bit-significand f64 inputs strictly below 2^280, plus tab[9..15] pins), full-range dd-log
+;; (subnormal + >= 2^1022), and 2^53..2^60 odd-int powf.
+(def- test-wide-f64-and-ph () -> bool
+  (and (check-bits "sinf(2^170)" (m/sinf (bits->f64 5372794355453001728)) 4607147990342172672)
+       (check-bits "cosf(2^176)" (m/cosf (bits->f64 5399815953217224704)) 4605146908170649600)
+       (check-bits "cosf(f32-2130828802)" (m/cosf (bits->f64 5179205268369571840)) 4594995111405813760)
+       (check-bits "sinf(2^180)" (m/sinf (bits->f64 5417830351726706688)) 4607179534192607232)
+       (check-bits "cosf(2^180)" (m/cosf (bits->f64 5417830351726706688)) 13806323060845838336)
+       (check-bits "tanf(2^180)" (m/tanf (bits->f64 5417830351726706688)) 13854128618998857728)
+       (check-bits "sinf(2^188)" (m/sinf (bits->f64 5453859148745670656)) 4596174093887209472)
+       (check-bits "cosf(2^188)" (m/cosf (bits->f64 5453859148745670656)) 4607010479447998464)
+       (check-bits "sinf(2^200)" (m/sinf (bits->f64 5507902344274116608)) 13825670712767021056)
+       (check-bits "sinf(2^224)" (m/sinf (bits->f64 5615988735331008512)) 13819843321004032000)
+       (check-bits "sinf(2^248)" (m/sinf (bits->f64 5724075126387900416)) 4605611346606686208)
+       (check-bits "sinf(2^272)" (m/sinf (bits->f64 5832161517444792320)) 4603813267675021312)
+       ;; Table-tail bit pins above 2^280 (oracle-checked values pinning tab[14..15] tail bits through bit 335;
+       ;; general 24-bit-significand f64 correct rounding holds strictly below 2^280).
+       (check-bits "sinf(2^290)" (m/sinf (bits->f64 5913226310737461248)) 4607168020995899392)
+       (check-bits "sinf(2^296)-tab-tail" (m/sinf (bits->f64 5940247908501684224)) 13825322685124575232)
+       (check-bits "cosf(2^313)-tab-tail" (m/cosf (bits->f64 6016809102166982656)) 13829869861490130944)
+       (check-bits "cosf(2^314)-tab-tail" (m/cosf (bits->f64 6021312701794353152)) 4604548108125208576)
+       (check-bits "logf(hi-m-2^1022)" (m/logf (bits->f64 9211726694311288833)) 4649445385008316416)
+       (check-bits "logf(1.5*2^1022)" (m/logf (bits->f64 9212113037786349568)) 4649445903088746496)
+       (check-bits "logf(2^1023)" (m/logf (bits->f64 9214364837600034816)) 4649448433361354752)
+       (check-bits "logf(1.5e308)" (m/logf (bits->f64 9217376869322697968)) 4649452938245177344)
+       (check-bits "log2f(1.5e308)" (m/log2f (bits->f64 9217376869322697968)) 4652216117803089920)
+       (check-bits "logf(DBL_MAX)" (m/logf (bits->f64 9218868437227405311)) 4649454530604302336)
+       (check-bits "log2f(DBL_MAX)" (m/log2f (bits->f64 9218868437227405311)) 4652218415073722368)
+       (check-bits "log1pf(mid-1.355e308)" (m/log1pf (bits->f64 9216650496934782149)) 4649452043818237952)
+       (check-bits "logf(DBL_TRUE_MIN)" (m/logf (bits->f64 1)) 13873131416721555456)
+       (check-bits "log2f(DBL_TRUE_MIN)" (m/log2f (bits->f64 1)) 13875810354254053376)
+       (check-bits "logf(1e-320)" (m/logf (bits->f64 2024)) 13873064453886443520)
+       (check-bits "logf(2^-1062)" (m/logf (bits->f64 4096)) 13873058253027409920)
+       (check-bits "logf(2^-1027)" (m/logf (bits->f64 140737488355328)) 13872844858651049984)
+       (check-bits "logf(subnorm-2^49)" (m/logf (bits->f64 562984020466116)) 13872832664165154816)
+       (check-bits "powf(1.5e308,0.1)" (m/powf (bits->f64 9217376869322697968) 0.1) 5067881901121863680)
+       (check-bits "powf(DBL_MAX,0.1)" (m/powf (bits->f64 9218868437227405311) 0.1) 5067988516705665024)
+       (check-bits "powf(DBL_TRUE_MIN,-0.1)" (m/powf (bits->f64 1) -0.1) 5090506514842517504)
+       (check-bits "powf(-1,2^52+1)" (m/powf -1.0 4503599627370497.0) 13830554455654793216)
+       (check-bits "powf(-0,2^52+1)" (m/powf -0.0 4503599627370497.0) 9223372036854775808)
+       (check-bits "powf(-1,2^53-1)" (m/powf -1.0 9007199254740991.0) 13830554455654793216)
+       (check-bits "powf(-1,2^53)" (m/powf -1.0 9007199254740992.0) 4607182418800017408)
+       (check-bits "powf(-1,2^60)" (m/powf -1.0 1152921504606846976.0) 4607182418800017408)
+       (check-bits "powf(-0,-1e300)" (m/powf -0.0 -1e300) 9218868437227405312)))
+
 ;; Run full pure test suite and return deterministic MPFR-verified status marker for -O1 == -O2 == GC64K parity.
 (def main () -> str
   (if (and (test-ziv-primitives) (test-specials) (test-binary-specials)
            (test-audit-counterexamples) (test-nan-variants) (test-invtrig-splits)
            (test-branchless-boundaries) (test-boundaries) (test-tmd-points)
-           (test-mpfr-golden-checksums) (test-batch-edge-cases)
+           (test-wide-f64-and-ph) (test-mpfr-golden-checksums) (test-batch-edge-cases)
            (fx= (test-batch-parity) 118283699))
     "F32_MATH_OK 118283699 ALL_TESTS_PASSED"
     "FAIL f32_math"))
