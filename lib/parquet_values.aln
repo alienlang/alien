@@ -184,18 +184,23 @@
     (if (fx>= k cnt) out
       (u8-to-i64-tail b (i64-vec-set out (fx+ base k) (u8-i64-at b (fxshl k 3))) base (fx+ k 1) cnt)))
 
-  ;; 4x-unrolled INT64 fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero alloc!).
-  (def- u8-to-i64-loop ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !i64-vec
-    (if (fx>= k cnt4) (u8-to-i64-tail b out base k cnt)
+  ;; 8x-unrolled INT64 fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero alloc, high-offset-first BCE).
+  (def- u8-to-i64-loop ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt8) (u8-to-i64-tail b out base k cnt)
       (let* ((p (fxshl k 3)) (o (fx+ base k))
-             ((v0 !i64-vec) (i64-vec-set out o (u8-i64-at b p)))
+             (x7 (u8-i64-at b (fx+ p 56)))
+             ((v7 !i64-vec) (i64-vec-set out (fx+ o 7) x7))
+             ((v0 !i64-vec) (i64-vec-set v7 o (u8-i64-at b p)))
              ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u8-i64-at b (fx+ p 8))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u8-i64-at b (fx+ p 16)))))
-        (u8-to-i64-loop b (i64-vec-set v2 (fx+ o 3) (u8-i64-at b (fx+ p 24))) base (fx+ k 4) cnt4 cnt))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u8-i64-at b (fx+ p 16))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u8-i64-at b (fx+ p 24))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u8-i64-at b (fx+ p 32))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u8-i64-at b (fx+ p 40)))))
+        (u8-to-i64-loop b (i64-vec-set v5 (fx+ o 6) (u8-i64-at b (fx+ p 48))) base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian INT64 values from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt).
   (def u8-to-i64-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
-    (u8-to-i64-loop b out base 0 (fx- cnt 3) cnt))
+    (u8-to-i64-loop b out base 0 (fx- cnt 7) cnt))
 
   ;; Loads one IEEE-754 DOUBLE directly from borrowed &u8-vec b at offset p without temporary vector allocation.
   (defmacro u8-f64-at (b p)
@@ -206,16 +211,23 @@
     (if (fx>= k cnt) out
       (u8-to-f64-tail b (put out (fx+ base k) (u8-f64-at b (fxshl k 3))) base (fx+ k 1) cnt)))
 
-  ;; 2x-unrolled DOUBLE fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero temp alloc!).
-  (def- u8-to-f64-loop ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt2 i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt2) (u8-to-f64-tail b out base k cnt)
+  ;; 8x-unrolled DOUBLE fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero alloc, high-offset-first BCE).
+  (def- u8-to-f64-loop ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt8) (u8-to-f64-tail b out base k cnt)
       (let* ((p (fxshl k 3)) (o (fx+ base k))
-             ((v0 !f64-vec) (put out o (u8-f64-at b p))))
-        (u8-to-f64-loop b (put v0 (fx+ o 1) (u8-f64-at b (fx+ p 8))) base (fx+ k 2) cnt2 cnt))))
+             (x7 (u8-f64-at b (fx+ p 56)))
+             ((v7 !f64-vec) (put out (fx+ o 7) x7))
+             ((v0 !f64-vec) (put v7 o (u8-f64-at b p)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (u8-f64-at b (fx+ p 8))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (u8-f64-at b (fx+ p 16))))
+             ((v3 !f64-vec) (put v2 (fx+ o 3) (u8-f64-at b (fx+ p 24))))
+             ((v4 !f64-vec) (put v3 (fx+ o 4) (u8-f64-at b (fx+ p 32))))
+             ((v5 !f64-vec) (put v4 (fx+ o 5) (u8-f64-at b (fx+ p 40)))))
+        (u8-to-f64-loop b (put v5 (fx+ o 6) (u8-f64-at b (fx+ p 48))) base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian DOUBLE values directly from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
   (def u8-to-f64-into! ((b &u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
-    (u8-to-f64-loop b out base 0 (fx- cnt 1) cnt))
+    (u8-to-f64-loop b out base 0 (fx- cnt 7) cnt))
 
   ;; Fills cnt dense INT64 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
   (def str-to-i64-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
