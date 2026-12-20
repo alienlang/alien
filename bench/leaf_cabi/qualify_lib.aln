@@ -30,8 +30,9 @@
           q-orphan-loop q-rec-owns q-coff-sec q-coff-sec-loop q-pdata q-pdata-loop q-pd-rel q-pd-rel-ok-p q-xdata
           q-xdata-loop q-codes q-predict-unw q-code-off q-flatten-codes q-pro-codes q-alloc-code q-reg-num
           q-check-pdata q-pdata-recs q-pdata-ranges q-pd-hits q-pd-one-ok q-manifest q-mf-loc q-mf-glob q-mf-ext
-          q-mf-rel q-mf-pads q-mf-pad-map q-macho-stream-bad q-macho-ntype-bad q-a64-term-p q-a64-tgt q-roots
-          q-roots-ex q-cands-set q-any-unaligned q-spans q-min q-max q-merge-spans q-merge-span-runs q-sort-span-runs
+          q-mf-rel q-mf-pads q-mf-pad-map q-mf-drels q-mf-sect-al q-mf-alpts q-mf-allow q-mf-roots
+          q-macho-stream-bad q-macho-ntype-bad q-a64-term-p q-a64-tgt q-roots
+          q-roots-ex q-roots-full q-cands-set q-any-unaligned q-spans q-min q-max q-merge-spans q-merge-span-runs q-sort-span-runs
           q-sort-spans q-adv-spans q-sweep-roots q-floor q-predict-macho q-text-offs q-relo-map q-gpos q-ord q-anchors
           q-sec-has
           q-anc-prim q-anc-offsym q-slot-of q-root-p q-pred-locals q-pred-globals q-pred-exts q-uniq-strs q-sort-strs
@@ -269,18 +270,28 @@
 
   (def q-elf (b)
     (let* ((shs (q-elf-shdrs b))
-           (ti (q-sec-idx shs ".text" 0)) (si (q-sec-idx shs ".symtab" 0)) (ri (q-sec-idx shs ".rela.text" 0))
+           (ti (q-sec-idx shs ".text" 0))
+           (si (q-sec-idx shs ".symtab" 0))
+           (ri (q-sec-idx shs ".rela.text" 0))
            (ni (q-sec-idx shs ".note.alien.leaf" 0)))
       (if (or (fx< ti 0) (fx< si 0))
         nil
-        (let* ((th (nth ti shs)) (sh (nth si shs)) (strh (nth (vec-ref sh 4) shs))
+        (let* ((th (nth ti shs))
+               (sh (nth si shs))
+               (strh (nth (vec-ref sh 4) shs))
                (sub (q-elf-scan-subsecs b shs 0 0 0 (map) (map) (map) nil nil nil))
-               (tmap (vec-ref sub 1)) (dmap (vec-ref sub 2)) (multi-p (fx> (map-len tmap) 0)))
+               (tmap (vec-ref sub 1))
+               (dmap (vec-ref sub 2))
+               (multi-p (fx> (map-len tmap) 0)))
           (if (or (and multi-p (fx> (vec-ref th 3) 0)) (vec-ref sub 5))
             nil
             (let* ((syms (q-elf-syms b (vec-ref sh 2) (/ (vec-ref sh 3) 24) (vec-ref strh 2) ti (apply vec shs) tmap dmap 0 nil))
-                   (rels (if multi-p (q-elf-sub-rels b shs tmap nil)
-                           (if (fx< ri 0) nil (q-elf-rels b (vec-ref (nth ri shs) 2) (/ (vec-ref (nth ri shs) 3) 24) 0 nil))))
+                   (rels
+                     (cond
+                       (multi-p (q-elf-sub-rels b shs tmap nil))
+                       ((fx< ri 0) nil)
+                       (t
+                        (q-elf-rels b (vec-ref (nth ri shs) 2) (/ (vec-ref (nth ri shs) 3) 24) 0 nil))))
                    (meta (cond ((fx> (q-sec-count shs ".note.alien.leaf" 0) 1) 'dup)
                                ((fx< ni 0) nil)
                                (t (q-elf-note-desc b (nth ni shs))))))
@@ -717,20 +728,21 @@
     (if (null rows)
       m
       (let ((ln (car rows)))
-        (if (and (not (null nmap)) (s/starts-with ln "Disassembly of section ") (s/ends-with ln ":"))
-          (let* ((sn (sub ln 23 (fx- (len ln) 1)))
-                 (b1 (if (has nmap sn) (get nmap sn) -1)))
-            (q-dis-rows (cdr rows) nmap b1 m))
-          (if (fx< base 0)
-            (q-dis-rows (cdr rows) nmap base m)
-            (let ((i (q-dis-row ln)))
-              (if (null i)
-                (q-dis-rows (cdr rows) nmap base m)
-                (let* ((a (fx+ base (vec-ref i 0)))
-                       (tg0 (vec-ref i 4))
-                       (tg (if (fx>= tg0 0) (fx+ base tg0) tg0))
-                       (i1 (if (fx= base 0) i (vec a (vec-ref i 1) (vec-ref i 2) (vec-ref i 3) tg (vec-ref i 5)))))
-                  (q-dis-rows (cdr rows) nmap base (put m a i1))))))))))
+        (cond
+          ((and (not (null nmap)) (s/starts-with ln "Disassembly of section ") (s/ends-with ln ":"))
+           (let* ((sn (sub ln 23 (fx- (len ln) 1)))
+                  (b1 (if (has nmap sn) (get nmap sn) -1)))
+             (q-dis-rows (cdr rows) nmap b1 m)))
+          ((fx< base 0) (q-dis-rows (cdr rows) nmap base m))
+          (t
+           (let ((i (q-dis-row ln)))
+             (if (null i)
+               (q-dis-rows (cdr rows) nmap base m)
+               (let* ((a (fx+ base (vec-ref i 0)))
+                      (tg0 (vec-ref i 4))
+                      (tg (if (fx>= tg0 0) (fx+ base tg0) tg0))
+                      (i1 (if (fx= base 0) i (vec a (vec-ref i 1) (vec-ref i 2) (vec-ref i 3) tg (vec-ref i 5)))))
+                 (q-dis-rows (cdr rows) nmap base (put m a i1))))))))))
 
   ;; Parse one instruction row, or nil for headers, blanks, and relocation rows.
   (def q-dis-row (row)
@@ -1419,19 +1431,50 @@
   ;; 9. Mach-O: relocation stream, raw symbol fields, twin, manifest, inventory, atom roles
   ;; ===============================================================================================================
 
-  ;; Manifest `#(locals globals exts trelocs pad-ends)` parsed from `--leaf-twin-manifest` output, or nil.
+  ;; Manifest `#(locals globals exts trelocs pad-ends drelocs sect-al alpts allow-m)` parsed from `--leaf-twin-manifest`, or nil.
   (def q-manifest (path) (!fs-ro)
     (let ((f (car (parse-lisp (read-file path)))))
       (if (and (pairp f) (equal (str (car f)) "alien-leaf-manifest") (equal (nth 1 f) 1))
-        (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f))
-          (q-mf-pad-map (if (and (fx> (len f) 6) (pairp (nth 6 f)) (equal (str (car (nth 6 f))) "pad-ends")) (cdr (nth 6 f)) nil) (map)))
+        (let ((ex (q-mf-extras (q-mf-drop f 6) (map) nil 16 nil nil)))
+          (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f))
+               (vec-ref ex 0) (vec-ref ex 1) (vec-ref ex 2) (vec-ref ex 3) (vec-ref ex 4)))
         nil)))
+  ;; Drop the first k elements of xs in O(k).
+  (def q-mf-drop (xs k) (if (or (fx<= k 0) (null xs)) xs (q-mf-drop (cdr xs) (fx- k 1))))
+  ;; Parse optional trailing tagged manifest sections (`pad-ends`, `drelocs`, `text-align`, `allow-roots`) in any order.
+  (def q-mf-extras (xs pads drels sal alpts allow)
+    (if (null xs)
+      (vec pads drels sal alpts allow)
+      (let* ((it (car xs)) (tag (if (pairp it) (str (car it)) "")))
+        (cond
+          ((equal tag "pad-ends") (q-mf-extras (cdr xs) (q-mf-pad-map (cdr it) pads) drels sal alpts allow))
+          ((equal tag "drelocs") (q-mf-extras (cdr xs) pads (cdr it) sal alpts allow))
+          ((and (equal tag "text-align") (pairp (cdr it)) (numberp (cadr it)))
+           (q-mf-extras (cdr xs) pads drels (cadr it) (q-mf-alpts-parse (cddr it) nil) allow))
+          ((equal tag "allow-roots") (q-mf-extras (cdr xs) pads drels sal alpts (q-mf-allow-map (cdr it) (map))))
+          (t (q-mf-extras (cdr xs) pads drels sal alpts allow))))))
+  ;; Populate `{entry_off -> pad_bytes}` map from `(pad-ends ...)` entries.
   (def q-mf-pad-map (ps m) (if (null ps) m (q-mf-pad-map (cdr ps) (put m (nth 0 (car ps)) (nth 1 (car ps))))))
+  ;; Convert ascending `(pos req)` list from `(text-align ...)` into `(pos . req)` pairs preserving ascending order.
+  (def q-mf-alpts-parse (xs acc)
+    (if (null xs) (reverse acc) (q-mf-alpts-parse (cdr xs) (cons (cons (nth 0 (car xs)) (nth 1 (car xs))) acc))))
+  ;; Build `{off -> t}` map from `(allow-roots ...)` offsets, or nil when empty.
+  (def q-mf-allow-map (xs m)
+    (cond ((null xs) (if (fx> (map-len m) 0) m nil))
+          (t (q-mf-allow-map (cdr xs) (put m (car xs) t)))))
   (def q-mf-loc (mf) (vec-ref mf 0))
   (def q-mf-glob (mf) (vec-ref mf 1))
   (def q-mf-ext (mf) (vec-ref mf 2))
   (def q-mf-rel (mf) (vec-ref mf 3))
   (def q-mf-pads (mf) (if (fx> (vec-len mf) 4) (vec-ref mf 4) (map)))
+  ;; Non-zero-addend `.data -> .text` relocations of manifest mf, or nil for legacy manifests.
+  (def q-mf-drels (mf) (if (fx> (vec-len mf) 5) (vec-ref mf 5) nil))
+  ;; Mach-O `__TEXT,__text` section alignment in bytes (default 16 for legacy manifests).
+  (def q-mf-sect-al (mf) (if (fx> (vec-len mf) 6) (vec-ref mf 6) 16))
+  ;; Ascending `(pos . req)` interior alignment points of manifest mf, or nil for legacy manifests.
+  (def q-mf-alpts (mf) (if (fx> (vec-len mf) 7) (vec-ref mf 7) nil))
+  ;; Optional `{off -> t}` equivalence-class allow-list of manifest mf, or nil (no restriction) when absent.
+  (def q-mf-allow (mf) (if (fx> (vec-len mf) 8) (vec-ref mf 8) nil))
 
   ;; Relocation stream rules: every r_address 4-aligned inside `__text`, at most one non-ADDEND relocation per address,
   ;; and each ADDEND nonzero and directly before a PAGE21 / PAGEOFF12 at its address. Reason or nil.
@@ -1480,16 +1523,166 @@
 
   ;; Build an O(1) lookup set from candidate text offsets.
   (def q-cands-set (xs m) (if (null xs) m (q-cands-set (cdr xs) (put m (car xs) t))))
-  ;; Roots of the twin text with optional compiler-proven `pad-ends` map: `#(roots cands)` (sorted lists).
-  ;; Fail-closed alignment: only root 0. Strictly conservative on every NOP when `pads` is nil or absent.
-  (def q-roots-ex (text cands relo pads)
+  ;; Populate `{pad_word_off -> nc}` for every 4-byte word in verified dead alignment NOP slide `[lo, nc)`.
+  (def q-put-pad-words (lo nc m) (if (fx>= lo nc) m (q-put-pad-words (fx+ lo 4) nc (put m lo nc))))
+  ;; Pre-index every verified dead alignment NOP slide `[nc - pn, nc)` into O(1) `{word_off -> nc}` (mirrors `xa-macho-build-pad-hit-m`).
+  (def q-build-pad-hit-m (text cands prev-c pads m)
+    (if (null cands)
+      m
+      (let* ((nc (car cands))
+             (pn (get pads nc))
+             (ok (and (numberp pn) (fx> pn 0) (fx= (fxand pn 3) 0)
+                      (fx> (fx- nc pn) prev-c) (fx>= nc (fx+ pn 4))
+                      (q-a64-term-p (q-u text (fx- nc (fx+ pn 4)) 4))
+                      (q-nopw-p text (fx- nc pn) nc))))
+        (q-build-pad-hit-m text (cdr cands) nc pads (if ok (q-put-pad-words (fx- nc pn) nc m) m)))))
+  ;; O(1) pad-slide extension: if `tgt` lands inside a verified dead alignment NOP slide `[nc - pn, nc)`, return `nc`; else `tgt`.
+  (def q-pad-slide-hi (tgt pad-hit-m)
+    (if (null pad-hit-m) tgt
+      (let ((nc (get pad-hit-m (fxand tgt -4)))) (if (numberp nc) nc tgt))))
+  ;; Index all manifest `'text` symbol definitions `{name -> off}` in O(S) for non-zero-addend relocation span checks.
+  (def q-index-text-syms (ss m)
+    (if (null ss) m
+      (let ((s (car ss)))
+        (q-index-text-syms (cdr ss) (if (equal (str (nth 1 s)) "text") (put m (nth 0 s) (nth 2 s)) m)))))
+  ;; Record `(lo . hi)` into `{ (lo & -4) -> max_hi }` in O(1); since every candidate `c` is 4-aligned, `(lo & -4) < c <=> lo < c`.
+  (def q-hi-put (hi-m lo hi)
+    (if (fx>= lo hi)
+      hi-m
+      (let* ((k (fxand lo -4)) (prev (get hi-m k)))
+        (if (and (numberp prev) (fx>= prev hi)) hi-m (put hi-m k hi)))))
+  ;; True when any manifest relocation targeting `'text` (`is-text` -> skind 2, addend 4; else skind 1, addend 3) has non-zero addend.
+  (def q-any-nz-addend-p (rs is-text)
+    (cond
+      ((null rs) nil)
+      ((let ((r (car rs)))
+         (and (equal (str (nth (if is-text 2 1) r)) "text") (not (= (nth (if is-text 4 3) r) 0))))
+       t)
+      (t (q-any-nz-addend-p (cdr rs) is-text))))
+  ;; Deduplicated `{ (lo & -4) -> max_hi }` relocation addend span map for `'text`-targeting relocations (exact mirror of
+  ;; `xa-macho-reloc-hi-map`, bignum-safe on 64-bit addends).
+  (def q-reloc-hi-map (rs is-text tsym-m pad-hit-m tsz hi-m)
+    (if (null rs)
+      hi-m
+      (let* ((r (car rs))
+             (skind (str (nth (if is-text 2 1) r)))
+             (addend (nth (if is-text 4 3) r)))
+        (if (or (= addend 0) (not (equal skind "text")))
+          (q-reloc-hi-map (cdr rs) is-text tsym-m pad-hit-m tsz hi-m)
+          (let* ((sname (nth (if is-text 3 2) r)) (soff (get tsym-m sname)))
+            (if (not (numberp soff))
+              (q-reloc-hi-map (cdr rs) is-text tsym-m pad-hit-m tsz hi-m)
+              (let* ((tgt0 (+ soff addend))
+                     (tgt (cond ((< tgt0 0) 0) ((> tgt0 tsz) tsz) (t tgt0)))
+                     (shi (q-pad-slide-hi tgt pad-hit-m))
+                     (lo (q-min soff tgt))
+                     (hi (q-max soff shi)))
+                (q-reloc-hi-map (cdr rs) is-text tsym-m pad-hit-m tsz (q-hi-put hi-m lo hi)))))))))
+  ;; Single-pass O(T) text scanner populating `{ (lo & -4) -> max_hi }` for fallthrough and non-relocated branch spans.
+  (def q-spans-him (text pc tsz cset relo pads pad-hit-m cur-start hi-m)
+    (if (fx> (fx+ pc 4) tsz)
+      hi-m
+      (let* ((w (q-u text pc 4))
+             (hit (and (fx> pc 0) (has cset pc)))
+             (pad-n (if (and hit (not (null pads))) (get pads pc) nil))
+             (pad-ok (and (numberp pad-n) (fx> pad-n 0) (fx= (fxand pad-n 3) 0)
+                          (fx> (fx- pc pad-n) cur-start) (fx>= pc (fx+ pad-n 4))
+                          (q-a64-term-p (q-u text (fx- pc (fx+ pad-n 4)) 4))
+                          (q-nopw-p text (fx- pc pad-n) pc)))
+             (hm1 (if (and hit (not (q-a64-term-p (q-u text (fx- pc 4) 4))) (not pad-ok)) (q-hi-put hi-m (fx- pc 4) pc) hi-m))
+             (cur1 (if hit pc cur-start))
+             (bt (if (has relo pc) nil (q-a64-tgt w pc)))
+             (hm2 (cond
+                    ((null bt) hm1)
+                    ((or (fx< (cdr bt) 0) (fx>= (cdr bt) tsz)) hm1)
+                    ((and (eq (car bt) 'b) (has cset (cdr bt))) hm1)
+                    (t (let* ((tgt (cdr bt)) (shi (q-pad-slide-hi tgt pad-hit-m)))
+                         (q-hi-put hm1 (q-min pc tgt) (q-max pc shi)))))))
+        (q-spans-him text (fx+ pc 4) tsz cset relo pads pad-hit-m cur1 hm2))))
+  ;; Monotone O(T + C) sweep over 4-aligned words `[0, tsz)`: consumes any out-of-range head `c < pc` without stalling,
+  ;; tests candidate `c == pc` against prior `max-hi` (strict `lo < c`), then advances `max-hi` with `hi-m[pc]`.
+  (def q-sweep-him (pc tsz cs hi-m max-hi acc)
+    (cond
+      ((null cs) (reverse acc))
+      ((fx< (car cs) pc)
+       (let ((c (car cs)))
+         (q-sweep-him pc tsz (cdr cs) hi-m max-hi (if (or (fx= c 0) (fx> c max-hi)) (cons c acc) acc))))
+      ((fx>= pc tsz)
+       (let ((c (car cs)))
+         (q-sweep-him pc tsz (cdr cs) hi-m max-hi (if (or (fx= c 0) (fx> c max-hi)) (cons c acc) acc))))
+      (t
+       (let* ((hit (fx= (car cs) pc))
+              (c (if hit (car cs) -1))
+              (cs1 (if hit (cdr cs) cs))
+              (acc1 (if (and hit (or (fx= c 0) (fx> c max-hi))) (cons c acc) acc))
+              (h (get hi-m pc))
+              (mh1 (if (and (numberp h) (fx> h max-hi)) h max-hi)))
+         (q-sweep-him (fx+ pc 4) tsz cs1 hi-m mh1 acc1)))))
+  ;; Filter ascending Mach-O `__text` roots by optional equivalence-class map `allow-m` (always keeping 0).
+  (def q-filter-roots (roots allow-m acc)
+    (if (null roots)
+      (reverse acc)
+      (let ((r (car roots)))
+        (q-filter-roots (cdr roots) allow-m (if (or (fx= r 0) (has allow-m r)) (cons r acc) acc)))))
+  ;; True when Mach-O atom start offset `r` preserves interior alignment `req` under section alignment `sect-al`.
+  (def q-cut-align-ok-p (r req sect-al)
+    (or (fx= r 0) (fx<= req 4) (and (fx<= req sect-al) (fx= (fxand r (fx- req 1)) 0))))
+  ;; Consume ascending `(pos . req)` entries with `pos < lim` (or all remaining on `last-p`) and return `(rest . max-req)`.
+  (def q-align-slice-max (alpts lim last-p cur)
+    (if (null alpts)
+      (cons nil cur)
+      (let* ((e (car alpts)) (pos (car e)))
+        (if (and (not last-p) (fx>= pos lim))
+          (cons alpts cur)
+          (let ((a (cdr e))) (q-align-slice-max (cdr alpts) lim last-p (if (fx> a cur) a cur)))))))
+  ;; Fold `(r . req)` downward into surviving atom stack `stk` until `r` satisfies `q-cut-align-ok-p` (amortized O(K)).
+  (def q-align-push (r req sect-al stk)
+    (if (or (null stk) (q-cut-align-ok-p r req sect-al))
+      (cons (cons r req) stk)
+      (let* ((top (car stk)) (tr (car top)) (ta (cdr top)) (na (if (fx> req ta) req ta)))
+        (q-align-push tr na sect-al (cdr stk)))))
+  ;; Extract surviving atom start offsets in ascending order from stack `stk`.
+  (def q-align-stk-starts (stk acc) (if (null stk) acc (q-align-stk-starts (cdr stk) (cons (car (car stk)) acc))))
+  ;; Single-pass O(K + |alpts|) interior `align*` preservation pass requiring `alpts` sorted ascending by position.
+  (def q-filter-aligned-roots (roots alpts sect-al stk)
+    (if (null roots)
+      (q-align-stk-starts stk nil)
+      (let* ((r (car roots)) (rst (cdr roots)) (last-p (null rst)) (lim (if last-p 0 (car rst)))
+             (sr (q-align-slice-max alpts lim last-p 1))
+             (stk1 (q-align-push r (cdr sr) sect-al stk)))
+        (q-filter-aligned-roots rst (car sr) sect-al stk1))))
+  ;; Exact mirror of `xa-macho-analyze-text-core`: returns `#(roots cands)` (sorted lists).
+  ;; Strictly linear O(T + S + R + C + |alpts|) when `cands` is already sorted ascending (O(C log C) if unsorted).
+  (def q-roots-full (text cands relo pads locs globs trels drels allow-m alpts sect-al)
     (let ((tsz (len text)))
       (if (or (not (fx= (fxand tsz 3) 0)) (q-any-unaligned cands))
         (vec (list 0) cands)
         (let* ((cs (if (q-sorted-asc-p cands) cands (q-sort-uniq cands)))
-               (spans (q-sort-spans (q-spans text 0 tsz (q-cands-set cs (map)) relo pads 0 nil))))
-          (vec (q-sweep-roots cs spans -1 nil) cs)))))
+               (pad-hit-m (if (or (null pads) (fx= (map-len pads) 0))
+                            nil
+                            (let ((pm (q-build-pad-hit-m text (cdr cs) 0 pads (map))))
+                              (if (fx> (map-len pm) 0) pm nil))))
+               (hm0 (q-spans-him text 0 tsz (q-cands-set cs (map)) relo pads pad-hit-m 0 (map)))
+               (has-nz (or (q-any-nz-addend-p trels t) (q-any-nz-addend-p drels nil)))
+               (hm1 (if (not has-nz)
+                      hm0
+                      (let* ((tsym-m (q-index-text-syms locs (q-index-text-syms globs (map))))
+                             (hm-t (q-reloc-hi-map trels t tsym-m pad-hit-m tsz hm0)))
+                        (q-reloc-hi-map drels nil tsym-m pad-hit-m tsz hm-t))))
+               (roots0 (q-sweep-him 0 tsz cs hm1 -1 nil))
+               (roots1 (if (null allow-m) roots0 (q-filter-roots roots0 allow-m nil)))
+               (roots (if (null alpts) roots1 (q-filter-aligned-roots roots1 alpts sect-al nil))))
+          (vec roots cs)))))
+  ;; Roots of the twin text with optional compiler-proven `pad-ends` map: `#(roots cands)` (sorted lists).
+  ;; Fail-closed alignment: only root 0. Strictly conservative on every NOP when `pads` is nil or absent.
+  (def q-roots-ex (text cands relo pads) (q-roots-full text cands relo pads nil nil nil nil nil nil 16))
   (def q-roots (text cands relo) (q-roots-ex text cands relo nil))
+  ;; Compute `#(roots cands)` for manifest `mf` and twin text `text` (O(C log C) candidate sort + linear `q-roots-full`).
+  (def q-mf-roots (mf text)
+    (let* ((locs (q-mf-loc mf)) (globs (q-mf-glob mf)) (trels (q-mf-rel mf))
+           (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append locs globs) (len text) nil)))))
+      (q-roots-full text cands (q-relo-map trels (map)) (q-mf-pads mf) locs globs trels
+        (q-mf-drels mf) (q-mf-allow mf) (q-mf-alpts mf) (q-mf-sect-al mf))))
   (def q-any-unaligned (xs) (cond ((null xs) nil) ((not (fx= (fxand (car xs) 3) 0)) t) (t (q-any-unaligned (cdr xs)))))
   (def q-spans (text pc tsz cset relo pads cur-start acc)
     (if (fx> (fx+ pc 4) tsz)
@@ -1550,9 +1743,8 @@
   ;; bases = (0 data-addr bss-addr); renames = map slot -> `_<N>` spelling for a `-g` object (else empty).
   (def q-predict-macho (mf text secsz bases renames)
     (let* ((locs (q-mf-loc mf)) (globs (q-mf-glob mf))
-           (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append locs globs) (len text) nil))))
            (relo (q-relo-map (q-mf-rel mf) (map)))
-           (rr (q-roots-ex text cands relo (q-mf-pads mf))) (roots (vec-ref rr 0))
+           (rr (q-mf-roots mf text)) (roots (vec-ref rr 0)) (cands (vec-ref rr 1))
            (need-b26 (fx> (len roots) 1))
            (gpos (q-gpos globs (map)))
            (anc (q-anchors 1 secsz bases (q-append locs globs) 0 nil))

@@ -9187,15 +9187,16 @@
         (if (eq (xa-obj-sym-sec d) 'text) (put m (xa-obj-sym-name d) (xa-obj-sym-off d)) m)))))
 
 ;; Scan relocated references (`text-relocs` when `is-text`, else `data-relocs`) in O(R): for any non-zero addend
-;; targeting a `'text` symbol `sname` (`tgt = soff + addend`), extend `tgt` across any verified NOP slide via O(1)
-;; `xa-macho-pad-slide-hi` and deduplicate `{lo -> max_hi}` in `hi-m` (exact integer arithmetic handles 64-bit
-;; bignum addends cleanly without fixnum errors; repeated data pointers never cause O(R log R) sort work).
+;; targeting a `'text` symbol `sname` (`skind == 'text`, `tgt = soff + addend`), extend `tgt` across any verified
+;; NOP slide via O(1) `xa-macho-pad-slide-hi` and deduplicate `{lo -> max_hi}` in `hi-m` (exact integer arithmetic
+;; handles 64-bit bignum addends cleanly without fixnum errors; repeated data pointers never cause O(R log R) sort work).
 (def- xa-macho-reloc-hi-map (rels is-text tsym-m pad-hit-m text-sz hi-m)
   (if (null rels)
     hi-m
     (let* ((r (car rels))
-           (addend (if is-text (xa-obj-tr-addend r) (xa-obj-dr-addend r))))
-      (if (= addend 0)
+           (addend (if is-text (xa-obj-tr-addend r) (xa-obj-dr-addend r)))
+           (skind (if is-text (xa-obj-tr-skind r) (xa-obj-dr-skind r))))
+      (if (or (= addend 0) (not (eq skind 'text)))
         (xa-macho-reloc-hi-map (cdr rels) is-text tsym-m pad-hit-m text-sz hi-m)
         (let* ((sname (if is-text (xa-obj-tr-sname r) (xa-obj-dr-sname r)))
                (soff (get tsym-m sname)))
@@ -246228,11 +246229,27 @@ GJ U2 ^ !GJ0 xA8w
   (and (stringp b) (fx>= (string-length b) 4)
        (or (equal (substring b 0 4) (xa-dwc-bytes (list 70 76 69 127))) (equal (substring b 0 4) "(ali"))))
 
-;; Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
-;; each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
-;; dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
+;; Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) ...)`,
+;; each symbol `("name" sec off kind)`, each text relocation `(off kind skind "name" addend)`, plus optional
+;; trailing metadata mirrored by `bench/leaf_cabi/qualify_lib.aln` whenever present: `(pad-ends (off bytes) ...)`,
+;; non-zero-addend `(drelocs (off skind "name" addend) ...)`, `(text-align sect-al (pos req) ...)`, and
+;; `(allow-roots off ...)`.
 (def xa-obj-leaf-manifest (b)
-  (let ((pe (xa-obj-b-pad-ends b)))
+  (let* ((pe (xa-obj-b-pad-ends b))
+         (dr-s (xa-obj-leaf-mf-drels (xa-obj-b-drelocs b) nil))
+         (gr0 (xa-obj-b-gc-roots b))
+         (mgc-p (and (pairp gr0) (eq (car gr0) 'macho-gc)))
+         (mal-p (and (pairp gr0) (eq (car gr0) 'macho-al)))
+         (al-raw (cond ((and (or mgc-p mal-p) (pairp (cdr gr0)) (numberp (cadr gr0))) (cadr gr0))
+                       ((and mgc-p (numberp (cdr gr0))) (cdr gr0))
+                       (t 4)))
+         (text-al (cond ((and mgc-p (fx>= al-raw 2) (fx<= al-raw 5)) al-raw)
+                        ((and mal-p (fx>= al-raw 4) (fx<= al-raw 5)) al-raw)
+                        (t 4)))
+         (sect-al (fxshl 1 text-al))
+         (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
+         (alv-n (if (null text-alv) 0 (i64-vec-len text-alv)))
+         (cr0 (if (and mgc-p (fx> (xa-list-len b) 21)) (nth 21 b) nil)))
     (bytes-concat
       (list "(alien-leaf-manifest 1\n (locals" (xa-obj-leaf-mf-syms (xa-obj-b-locals b) nil) ")\n (globals"
             (xa-obj-leaf-mf-syms (xa-obj-b-globals b) nil) ")\n (exts" (xa-obj-leaf-mf-strs (xa-obj-b-exts b) nil) ")\n (trelocs"
@@ -246240,11 +246257,40 @@ GJ U2 ^ !GJ0 xA8w
             (if (or (null pe) (fx= (map-len pe) 0))
               ""
               (cat "\n (pad-ends" (xa-obj-leaf-mf-pads (xa-macho-sort-ints-asc (map-keys pe)) pe nil) ")"))
+            (if (fx= (len dr-s) 0) "" (cat "\n (drelocs" dr-s ")"))
+            (if (and (fx= alv-n 0) (fx= sect-al 16))
+              ""
+              (cat "\n (text-align " (str sect-al) (xa-obj-leaf-mf-alv text-alv 0 alv-n nil) ")"))
+            (if (not (pairp cr0))
+              ""
+              (cat "\n (allow-roots" (xa-obj-leaf-mf-ints (xa-macho-sort-ints-asc cr0) nil) ")"))
             ")\n"))))
+;; Serialize `(entry_off pad_bytes)` pairs for verified dead inter-function alignment padding.
 (def- xa-obj-leaf-mf-pads (ks pe acc)
   (if (null ks)
     (bytes-concat (reverse acc))
     (xa-obj-leaf-mf-pads (cdr ks) pe (cons (cat "\n  (" (str (car ks)) " " (str (get pe (car ks))) ")") acc))))
+;; Serialize non-zero-addend `.data -> .text` relocations `(off skind "name" addend)` (exact `=` for bignum addends).
+(def- xa-obj-leaf-mf-drels (rs acc)
+  (if (null rs)
+    (bytes-concat (reverse acc))
+    (let* ((r (car rs)) (addend (xa-obj-dr-addend r)) (skind (xa-obj-dr-skind r)))
+      (xa-obj-leaf-mf-drels (cdr rs)
+        (if (or (= addend 0) (not (eq skind 'text)))
+          acc
+          (cons (cat "\n  (" (str (xa-obj-dr-off r)) " " (str skind) " "
+                     (xa-obj-leaf-mf-q (xa-obj-lbl-name (xa-obj-dr-sname r))) " " (str addend) ")")
+                acc))))))
+;; Decode ascending `i64-vec` alignment points (`pos * 128 + req`) into `(pos req)` manifest entries.
+(def- xa-obj-leaf-mf-alv (v i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((e (i64-vec-ref v i)))
+      (xa-obj-leaf-mf-alv v (fx+ i 1) n
+        (cons (cat "\n  (" (str (fxshr e 7)) " " (str (fxand e 127)) ")") acc)))))
+;; Serialize ascending integer offsets for `(allow-roots ...)`.
+(def- xa-obj-leaf-mf-ints (xs acc)
+  (if (null xs) (bytes-concat (reverse acc)) (xa-obj-leaf-mf-ints (cdr xs) (cons (cat " " (str (car xs))) acc))))
 (def- xa-obj-leaf-mf-q (s) (cat "\"" (str s) "\""))
 (def- xa-obj-leaf-mf-syms (ss acc)
   (if (null ss)
