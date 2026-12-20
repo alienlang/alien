@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 import { AlienVaultBridge } from '../../examples/alien_os/desktop/web/desktop_vault_bridge.mjs';
@@ -802,6 +803,80 @@ await test('11. Track R3+R438 hardening (prod KDF, Wasm consent, binary TOTP, li
     await vPostRot.onLockFence();
   } finally {
     globalThis.localStorage = prevLS;
+  }
+});
+
+// 12. Real MessageChannel regression gate against desktop_vault_worker.mjs directly:
+//     (a) EXPORT_PORTABLE_CSV & IMPORT_ENTRY MUST fail closed with ERR_NOSYS on the Worker wire;
+//     (b) _testAdvanceMs MUST be ignored inside the Worker so main-thread cannot warp/freeze Worker clock;
+//     (c) oversized v2 lab input MUST return ERR_SIZE (NOT ERR_TRAP) and MUST NOT lock/wipe live v1 vault!
+await test('12. desktop_vault_worker.mjs MessageChannel allowlist, clock-freeze & v2-lab isolation', async () => {
+  const v1Bytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm')));
+  const v2Bytes = new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm')));
+  const v2Cid = crypto.createHash('sha256').update(v2Bytes).digest('hex');
+  const prevSelf = globalThis.self;
+  const fakeSelf = { onmessage: null };
+  globalThis.self = fakeSelf;
+  const { port1, port2 } = new MessageChannel();
+  try {
+    await import(pathToFileURL(path.join(DIST_DIR, 'desktop_vault_worker.mjs')).href + `?w=${Date.now()}`);
+    assert.equal(typeof fakeSelf.onmessage, 'function', 'worker must register self.onmessage');
+    const pending = new Map();
+    let seq = 1;
+    port1.onmessage = (ev) => {
+      const m = ev.data;
+      if (m && m.type) { const fn = pending.get('init'); pending.delete('init'); if (fn) fn(m); return; }
+      const fn = pending.get(m.reqId);
+      if (fn) { pending.delete(m.reqId); fn(m); }
+    };
+    const initP = new Promise((r) => pending.set('init', r));
+    await fakeSelf.onmessage({
+      data: { type: 'INIT_VAULT_WORKER', port: port2, wasmBytes: v1Bytes, bootId: 7, workerInc: 1, authEpoch: 1, lockEpoch: 1, v2Cid },
+    });
+    const initRes = await initP;
+    assert.equal(initRes.type, 'INIT_OK', `worker init failed: ${initRes.error}`);
+    const callW = (op, extra = {}) => new Promise((r) => {
+      const reqId = seq++;
+      pending.set(reqId, r);
+      port1.postMessage({ ...extra, reqId, op, bootId: 7, workerInc: 1, authEpoch: 1, lockEpoch: 1 });
+    });
+
+    const initDemo = await callW('INIT_DEMO', { pass: 'WorkerIsoPass#2026!', prodKdf: false });
+    assert.equal(initDemo.ok, true, `INIT_DEMO failed: ${initDemo.error}`);
+
+    // (a) C1: plaintext direct ops MUST be rejected with ERR_NOSYS
+    const csvRes = await callW('EXPORT_PORTABLE_CSV');
+    assert.equal(csvRes.ok, false, 'EXPORT_PORTABLE_CSV MUST fail closed over Worker port');
+    assert.match(String(csvRes.error), /ERR_NOSYS/);
+    assert.equal(csvRes.csv, undefined, 'no CSV plaintext may leak over Worker port');
+    const impRes = await callW('IMPORT_ENTRY', { label: 'X', url: 'https://x.test', secretHex: '6162' });
+    assert.equal(impRes.ok, false, 'IMPORT_ENTRY MUST fail closed over Worker port');
+    assert.match(String(impRes.error), /ERR_NOSYS/);
+
+    // (b) H1: _testAdvanceMs MUST NOT warp or freeze the Worker monotonic clock
+    const c1 = await callW('BEGIN_CONSENT', { entryId: 3, actMask: 1, agentDom: 13, authMode: 1, maxTier: 1, _testAdvanceMs: 2 ** 64 });
+    assert.equal(c1.ok, true, `BEGIN_CONSENT failed: ${c1.error}`);
+    await new Promise((r) => setTimeout(r, 25));
+    const c2 = await callW('BEGIN_CONSENT', { entryId: 3, actMask: 1, agentDom: 13, authMode: 1, maxTier: 1 });
+    assert.equal(c2.ok, true);
+    assert.ok(Number(c2.armed_at_ms) > Number(c1.armed_at_ms), 'Worker clock must keep advancing even after hostile _testAdvanceMs');
+    assert.ok(Math.abs(Number(c1.armed_at_ms) - Date.now()) < 60000, 'Worker clock must stay anchored to wall clock');
+
+    // (c) M1: oversized v2 lab input MUST return ERR_SIZE (not ERR_TRAP) and keep live vault alive
+    const bigLab = await callW('RUN_V2_LAB', {
+      v2WasmBytes: v2Bytes, demoKind: 'import_user', importFormat: 'csv', importText: 'A'.repeat(1024 * 1024 + 16),
+    });
+    assert.equal(bigLab.ok, false);
+    assert.match(String(bigLab.error), /^ERR_SIZE:/, `expected ERR_SIZE without ERR_TRAP prefix, got: ${bigLab.error}`);
+    const aud = await callW('HEALTH_AUDIT');
+    assert.equal(aud.ok, true, 'live v1 vault MUST stay alive after disposable v2 lab error');
+
+    const wipe = await callW('WIPE_AND_ACK', { lockEpoch: 2 });
+    assert.equal(wipe.ok, true);
+  } finally {
+    port1.close();
+    port2.close();
+    globalThis.self = prevSelf;
   }
 });
 

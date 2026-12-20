@@ -5,82 +5,15 @@
 // lock/framed/quarantine state, and any observed kernel lock, watchdog gap, or in-session quarantine bumps the fence synchronously), the
 // fixture OpfsPhotoStore, view qualification helpers, and the EV-R PresentationGate write-cut gate.
 
+import { isSafeInt, detectFramedRo, qualifyView, InputNormalizer } from './desktop_wm_input.mjs';
+import { OpfsPhotoStore, DecoderPoolController } from './desktop_media_bridge.mjs';
+export { isSafeInt, detectFramedRo, qualifyView, InputNormalizer, OpfsPhotoStore, DecoderPoolController };
+
 const TE = new TextEncoder();
 const TD = new TextDecoder();
 const FENCE_HOST_OPS = new Set(['host_fs_revoke_slot', 'host_fs_revoke_space', 'host_fs_mount', 'host_fs_mark_persist_uncertain', 'host_framed_latch',
   'host_fs_mark_quarantined_persisted']);
 const VALID_FRAME_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']);
-const MAX_EVENT_RING = 256;
-const MOUSE_BIT_TO_DOM_BUTTON = [0, 2, 1, 3, 4];
-
-const SEEDED_PHOTOS = [
-  { id: 1, name: 'sunrise.png', tag: 'warm', rgba: 0xe87e38ff },
-  { id: 2, name: 'coastline.png', tag: 'ocean', rgba: 0x2698b8ff },
-  { id: 7, name: 'beach.png', tag: 'sand', rgba: 0xd8b65cff },
-  { id: 9, name: 'mountains.png', tag: 'alpine', rgba: 0x6e7ec6ff },
-];
-
-export function isSafeInt(v) { return typeof v === 'number' && Number.isSafeInteger(v); }
-
-// Compute sticky framed_ro check per Section 10.1 item 4 (fails closed if any check throws).
-export function detectFramedRo(win) {
-  if (!win) return false;
-  try { return win.self !== win.top || (win.opener !== null && win.opener !== undefined); } catch (_) { return true; }
-}
-
-// Strict 1:1 device-pixel view qualification (Sol M2/M10): exact 0-px DPR match and stage/viewport containment.
-export function qualifyView(view) {
-  if (!view || typeof view !== 'object') return false;
-  const dpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 1;
-  const backingW = view.backingW !== undefined ? view.backingW : view.w;
-  const backingH = view.backingH !== undefined ? view.backingH : view.h;
-  const cssW = view.cssW !== undefined ? view.cssW : (backingW / dpr);
-  const cssH = view.cssH !== undefined ? view.cssH : (backingH / dpr);
-  const dprExact = Number.isFinite(backingW) && Number.isFinite(backingH) && backingW > 0 && backingH > 0 &&
-    Number.isFinite(cssW) && Number.isFinite(cssH) && cssW > 0 && cssH > 0 &&
-    Math.round(cssW * dpr) === backingW && Math.round(cssH * dpr) === backingH;
-  return Boolean(view.visible && view.top && !view.opener && view.inViewport && view.inStage !== false && view.identityTransform && view.panelOccluded !== true && dprExact);
-}
-
-// OPFS persistence adapter for AlienFiles with graceful in-memory fallback and strict framed_ro fencing.
-export class OpfsPhotoStore {
-  constructor(opts = {}) {
-    this.readOnly = Boolean(opts.readOnly);
-    this.backend = this.readOnly ? 'fenced-ro' : 'memory';
-    this.items = SEEDED_PHOTOS.map((p) => ({ ...p }));
-    this._dir = null;
-  }
-  setReadOnly(flag) { if (flag) { this.readOnly = true; this._dir = null; this.backend = 'fenced-ro'; } }
-  async init() {
-    if (this.readOnly) { this._dir = null; return (this.backend = 'fenced-ro'); }
-    try {
-      if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return (this.backend = 'memory');
-      this._dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('alienos-desktop', { create: true });
-      try {
-        const parsed = JSON.parse(await (await (await this._dir.getFileHandle('files_index.json', { create: false })).getFile()).text());
-        if (Array.isArray(parsed) && parsed.length > 0) this.items = parsed.slice(0, 12);
-      } catch (_) { await this._flush(); }
-      this.backend = 'opfs';
-    } catch (_) { this._dir = null; this.backend = 'memory'; }
-    return this.backend;
-  }
-  async _flush() {
-    if (this.readOnly || !this._dir) return;
-    try {
-      const w = await (await this._dir.getFileHandle('files_index.json', { create: true })).createWritable();
-      await w.write(JSON.stringify(this.items));
-      await w.close();
-    } catch (_) { this.backend = 'memory'; this._dir = null; }
-  }
-  list() { return this.items.slice(); }
-  async addItem(name, tag = 'saved', rgba = 0x58a6ffff) {
-    if (this.readOnly) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro refuses OPFS writes' };
-    const clean = String(name || 'note.png').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
-    this.items.push({ id: 20 + this.items.length, name: clean, tag: String(tag).slice(0, 10), rgba });
-    await this._flush();
-    return this.items[this.items.length - 1];
-  }
-}
 
 // Read-only afs_* ops permitted by the kernel in degraded_ro (mirrors desktop_wasm.aln afs-mutating-op-p).
 const RO_AFS_OPS = new Set(['afs_query', 'afs_read', 'afs_inspect_caps', 'afs_telemetry']);
@@ -373,92 +306,6 @@ export class PresentationGate {
       }
     }
     return { settledNow: true, qualified, written: rec.written };
-  }
-}
-
-// Falsifiable W6 Decoder Pool Controller (Section 11.3 W6).
-export class DecoderPoolController {
-  constructor(maxRetiring = 2) { this.maxRetiring = maxRetiring; this.retiringSlots = 0; this.activeJobId = 0; this.completedCount = 0; this.abortedCount = 0; }
-  canAdmit() { return this.activeJobId === 0 && this.retiringSlots < this.maxRetiring; }
-  startJob(jobId) { if (!this.canAdmit()) return false; this.activeJobId = jobId; return true; }
-  completeJob(jobId) { if (this.activeJobId !== jobId) return false; this.activeJobId = 0; this.completedCount++; return true; }
-  abortJob(jobId) { if (this.activeJobId !== jobId) return false; this.activeJobId = 0; this.retiringSlots++; this.abortedCount++; return true; }
-  onRetiringSettled() { if (this.retiringSlots <= 0) return false; this.retiringSlots--; return true; }
-}
-
-// Section 10.1 item 1 input normalizer with canvas-local device-pixel mapping, isTrusted filter, SAK chords & 256 ring.
-export class InputNormalizer {
-  constructor() {
-    this.viewEpoch = 1; this.lastViewSig = ''; this.lastButtons = 0;
-    this.heldKeys = new Set(); this.activeContacts = new Set();
-    this.composing = false; this.droppedUntrusted = 0; this.events = [];
-  }
-  _pushEvent(rec) { this.events.push(rec); if (this.events.length > MAX_EVENT_RING) this.events.splice(0, this.events.length - MAX_EVENT_RING); }
-  measureView(view) {
-    const bw = view.backingW !== undefined ? view.backingW : view.w, bh = view.backingH !== undefined ? view.backingH : view.h;
-    const cw = view.cssW !== undefined ? view.cssW : bw, ch = view.cssH !== undefined ? view.cssH : bh;
-    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}|${view.panelOccluded ? 1 : 0}`;
-    if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++;
-    this.lastViewSig = sig;
-    return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(view) };
-  }
-  onPointerEvent(ev, view, allowTestInject = false) {
-    if (!allowTestInject && ev.isTrusted !== true) { this.droppedUntrusted++; return []; }
-    const vm = this.measureView(view), out = [];
-    const t = typeof ev.timeStamp === 'number' && Number.isFinite(ev.timeStamp) ? ev.timeStamp : 0;
-    const ptype = ev.pointerType || 'mouse', pid = isSafeInt(ev.pointerId) ? ev.pointerId : 1;
-    const dpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 1;
-    const ox = typeof view.ox === 'number' && Number.isFinite(view.ox) ? view.ox : 0;
-    const oy = typeof view.oy === 'number' && Number.isFinite(view.oy) ? view.oy : 0;
-    const rawX = typeof ev.clientX === 'number' && Number.isFinite(ev.clientX) ? ev.clientX : 0;
-    const rawY = typeof ev.clientY === 'number' && Number.isFinite(ev.clientY) ? ev.clientY : 0;
-    const localX = Math.floor((rawX - ox) * dpr), localY = Math.floor((rawY - oy) * dpr);
-    if (ev.type === 'pointercancel' || ev.type === 'lostpointercapture') {
-      this.activeContacts.delete(pid); if (ptype === 'mouse') this.lastButtons = 0;
-      const rec = { kind: 'PTR-RETIRE', pointerType: ptype, pointerId: pid, viewEpoch: vm.viewEpoch, t };
-      this._pushEvent(rec); return [rec];
-    }
-    if (ptype === 'mouse' && typeof ev.buttons === 'number') {
-      const prev = this.lastButtons, cur = ev.buttons & 0x1f, diff = prev ^ cur;
-      for (let bit = 0; bit < 5; bit++) {
-        if ((diff & (1 << bit)) !== 0) {
-          out.push({ kind: (cur & (1 << bit)) !== 0 ? 'PTR-DOWN' : 'PTR-UP', pointerType: ptype, pointerId: pid, button: MOUSE_BIT_TO_DOM_BUTTON[bit], x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
-        }
-      }
-      this.lastButtons = cur;
-      if (diff === 0 && ev.type === 'pointermove') out.push({ kind: 'PTR-MOVE', pointerType: ptype, pointerId: pid, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
-    } else {
-      const kind = ev.type === 'pointerdown' ? 'PTR-DOWN' : ev.type === 'pointerup' ? 'PTR-UP' : 'PTR-MOVE';
-      if (kind === 'PTR-DOWN') this.activeContacts.add(pid);
-      if (kind === 'PTR-UP') this.activeContacts.delete(pid);
-      out.push({ kind, pointerType: ptype, pointerId: pid, button: ev.button || 0, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
-    }
-    for (const r of out) this._pushEvent(r);
-    return out;
-  }
-  onKeyEvent(ev, view, allowTestInject = false) {
-    if (!allowTestInject && ev.isTrusted !== true) { this.droppedUntrusted++; return null; }
-    const vm = this.measureView(view);
-    const ime = ev.isComposing || this.composing || ev.keyCode === 229 ? 'ime_owned' : 'ordinary';
-    const sakChord = Boolean(ev.ctrlKey && ev.altKey && (ev.code === 'KeyL' || ev.key === 'l' || ev.key === 'L' || ev.code === 'Delete' || ev.key === 'Delete' || (ev.shiftKey && (ev.code === 'Escape' || ev.key === 'Escape'))));
-    const sakMenuChord = Boolean(ev.ctrlKey && ev.altKey && !ev.shiftKey && (ev.code === 'KeyS' || ev.key === 's' || ev.key === 'S'));
-    const isSak = ev.type === 'keydown' && !ev.repeat && sakChord, isSakMenu = ev.type === 'keydown' && !ev.repeat && sakMenuChord;
-    if ((isSak || isSakMenu) && typeof ev.preventDefault === 'function') ev.preventDefault();
-    if (ev.type === 'keydown') this.heldKeys.add(ev.code || ev.key);
-    if (ev.type === 'keyup') this.heldKeys.delete(ev.code || ev.key);
-    const rec = { kind: isSak ? 'SAK' : (ev.type === 'keydown' ? 'KEY-DOWN' : 'KEY-UP'), sakMenu: isSakMenu, code: ev.code || '', key: ev.key || '', altKey: Boolean(ev.altKey), ctrlKey: Boolean(ev.ctrlKey), shiftKey: Boolean(ev.shiftKey), repeat: Boolean(ev.repeat), ime, viewEpoch: vm.viewEpoch, t: typeof ev.timeStamp === 'number' ? ev.timeStamp : 0 };
-    this._pushEvent(rec); return rec;
-  }
-  onBlur(view) {
-    const vm = this.measureView(view);
-    this.heldKeys.clear(); this.activeContacts.clear(); this.lastButtons = 0; this.composing = false;
-    const rec = { kind: 'PTR-RETIRE', reason: 'blur', viewEpoch: vm.viewEpoch };
-    this._pushEvent(rec); return rec;
-  }
-  onFocusRegain(view, buttons = 0) {
-    const vm = this.measureView(view); this.lastButtons = buttons & 0x1f;
-    const rec = { kind: 'REGAIN', heldButtons: this.lastButtons, viewEpoch: vm.viewEpoch };
-    this._pushEvent(rec); return rec;
   }
 }
 
