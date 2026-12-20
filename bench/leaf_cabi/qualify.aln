@@ -5,7 +5,7 @@
 ;;;   alien-run bench/leaf_cabi/qualify.aln               every target, Section 6.1 & Wave 4A-3 kernels, then self-tests
 ;;;   alien-run bench/leaf_cabi/qualify.aln --self-test   only the per-format gate self-tests (Test #12)
 ;;;   alien-run bench/leaf_cabi/qualify.aln --records <obj>   print the decoded metadata records of one object
-;;;   alien-run bench/leaf_cabi/qualify.aln --obj <obj> <name=tier,...> [<twin.o> <manifest>]   gate one ELF/COFF/Mach-O object
+;;;   alien-run bench/leaf_cabi/qualify.aln --obj [--[no-]function-sections] <obj> <name=tier,...> [<twin.o> <manifest>]   gate one ELF/COFF/Mach-O object (mode flags are mutually exclusive)
 ;;;   alien-run bench/leaf_cabi/qualify.aln --target-src <src> <target> <name=tier,...>   gate one source file & target (-O2/-O2 -g + Apple twin/manifest)
 ;;;
 ;;; The gate trusts no metadata field. It reads the leaf metadata section by name (ELF `.note.alien.leaf`, COFF
@@ -38,6 +38,9 @@
 
 ;; Gate one object against the expected `(name tier)` list. tw / mf: Mach-O twin object and manifest (nil elsewhere).
 (def- q-gate-obj (st tag od dd path want tw mf) (!io !fs-ro !exec)
+  (q-gate-obj-ex st tag od dd path want tw mf 'auto))
+;; Gate one object with explicit Mach-O `--function-sections` mode (`'off` / `'on` / `'auto`).
+(def- q-gate-obj-ex (st tag od dd path want tw mf fs-mode) (!io !fs-ro !exec)
   (let ((o (q-read path)))
     (if (null o)
       (q-chk st (cat tag ": object parses") nil)
@@ -63,7 +66,7 @@
                        (q-check-records s3 tag o nm text dis recs owners (q-globals o) recs)))
                  (s5 (if (and (eq (q-o-fmt o) 'coff) (not (null dis))) (q-check-pdata s4 tag o text dis recs owners) s4)))
             (if (eq (q-o-fmt o) 'macho)
-              (if (or (null tw) (null mf)) (q-chk s5 (cat tag ": Mach-O twin and manifest available") nil) (q-check-macho s5 tag o tw mf dd path recs))
+              (if (or (null tw) (null mf)) (q-chk s5 (cat tag ": Mach-O twin and manifest available") nil) (q-check-macho-ex s5 tag o tw mf dd path recs fs-mode))
               s5)))))))
 (def- q-check-records (st tag o nm text dis recs owners globals todo) (!io)
   (if (null todo) st (q-check-records (q-check-record st tag o nm text dis recs owners globals (car todo)) tag o nm text dis recs owners globals (cdr todo))))
@@ -119,8 +122,8 @@
          (if (not tok)
            s2
            (let* ((tw2 (q-read t2)) (mf2 (q-manifest m2)) (twg (q-read tg)) (mfg (q-manifest mg))
-                  (s3 (q-gate-obj s2 (cat target " -O2") od dd o2 want tw2 mf2))
-                  (s4 (q-gate-obj s3 (cat target " -O2 -g") od dd og want twg mfg)))
+                  (s3 (q-gate-obj-ex s2 (cat target " -O2") od dd o2 want tw2 mf2 'off))
+                  (s4 (q-gate-obj-ex s3 (cat target " -O2 -g") od dd og want twg mfg 'off)))
              (q-cross s4 target o2 og tw2 twg mf2 mfg)))))
       (t
        (let* ((s2 (q-gate-obj s1 (cat target " -O2") od dd o2 want nil nil))
@@ -137,8 +140,9 @@
                (and (not (null a)) (not (null b)) (equal (q-tuples a) (q-tuples b))))))
     (if (null mf2)
       s2
-      (q-chk s2 (cat target ": -O2 vs -O2 -g manifest relocation identities and atom partitions identical")
-        (and (equal (q-mf-rel mf2) (q-mf-rel mfg)) (equal (q-partition mf2 (q-o-text tw2)) (q-partition mfg (q-o-text twg))))))))
+      (q-chk s2 (cat target ": -O2 vs -O2 -g manifest relocation identities, data-roots, and atom partitions identical")
+        (and (equal (q-mf-rel mf2) (q-mf-rel mfg)) (equal (q-mf-droots-list mf2) (q-mf-droots-list mfg))
+             (equal (q-partition mf2 (q-o-text tw2)) (q-partition mfg (q-o-text twg))))))))
 ;; Canonical relocation tuples of an object: sorted `off:class:target` strings (BRANCH26 / CALL26 / JUMP26 / PC32 on a
 ;; control instruction are control edges; everything else data).
 (def- q-tuples (o) (s/sort-strings (q-tuples-loop o (q-o-text o) (q-o-rels o) nil)))
@@ -192,9 +196,19 @@
     (cond
       ((and (pairp args) (equal (car args) "--records") (pairp (cdr args))) (q-print-records (nth 1 args)))
       ((and (pairp args) (equal (car args) "--obj") (fx>= (len args) 3) (not (null od)) (not (null dd)))
-       (let* ((tw (if (fx>= (len args) 5) (q-read (nth 3 args)) nil))
-              (mf (if (fx>= (len args) 5) (q-manifest (nth 4 args)) nil))
-              (st (q-gate-obj (list 0 0) (nth 1 args) od dd (nth 1 args) (q-parse-want (nth 2 args)) tw mf)))
+       (let* ((fs-on (q-in "--function-sections" args))
+              (fs-off (q-in "--no-function-sections" args))
+              (pargs (q-drop-fs-flags (cdr args) nil))
+              (st (cond
+                    ((and fs-on fs-off)
+                     (q-chk (list 0 0) "--obj: conflicting --function-sections and --no-function-sections flags" nil))
+                    ((fx< (len pargs) 2)
+                     (q-chk (list 0 0) "--obj requires <obj> <name=tier,...>" nil))
+                    (t
+                     (let ((fs-mode (cond (fs-on 'on) (fs-off 'off) (t 'auto)))
+                           (tw (if (fx>= (len pargs) 4) (q-read (nth 2 pargs)) nil))
+                           (mf (if (fx>= (len pargs) 4) (q-manifest (nth 3 pargs)) nil)))
+                       (q-gate-obj-ex (list 0 0) (nth 0 pargs) od dd (nth 0 pargs) (q-parse-want (nth 1 pargs)) tw mf fs-mode))))))
          (progn (print (cat "=== qualify --obj: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " ===")) (if (fx= (nth 1 st) 0) 0 1))))
       ((and (pairp args) (equal (car args) "--target-src") (fx>= (len args) 4) (not (null od)) (not (null dd)) (sh/file-p comp))
        (let* ((dir (sh/mktemp-dir "leaf-qualify-ts"))
@@ -592,6 +606,13 @@
                 (list "write_i32" 0) (list "u64_mix" 1) (list "noop_alloc" 0))
           nil nil)))))
 
+;; Filter optional `--function-sections` / `--no-function-sections` flags out of `--obj` positional args.
+(def- q-drop-fs-flags (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((or (equal (car xs) "--function-sections") (equal (car xs) "--no-function-sections")) (q-drop-fs-flags (cdr xs) acc))
+    (t (q-drop-fs-flags (cdr xs) (cons (car xs) acc)))))
+
 ;; Parse `name=tier,name=tier` into `((name tier) ...)`.
 (def- q-parse-want (w) (q-parse-want-loop (s/split-char w ",") nil))
 (def- q-parse-want-loop (xs acc)
@@ -904,7 +925,8 @@
              (s16 (q-coff-g-positive s15 comp dd dir src))
              (s17 (q-apple-short-catch s16 comp st-comp od dd dir))
              (s18 (q-fill-tests s17 st-comp oe de od dd dir wl))
-             (s19 (q-w4a3-path-tests s18 comp st-comp od dd dir)))
+             (s18b (q-macho-manifest-ext-tests s18 comp st-comp od dd dir))
+             (s19 (q-w4a3-path-tests s18b comp st-comp od dd dir)))
         (q-frames-positives s19 comp od dd dir src)))))
 
 ;; Self-test regressions for Sol-R2-L2 and Sol-R3-L1: default script-relative anchoring via `ALIEN_SCRIPT_PATH`
@@ -1118,6 +1140,611 @@
                (equal (vec-ref (q-mf-roots rt-mf al-txt) 0) '(0 16))
                (not (null rt-mf2))
                (equal (vec-ref (q-mf-roots rt-mf2 al-txt) 0) '(0 32))))))))
+
+;; Encode an AArch64 `bl` instruction at byte offset `pc` targeting byte offset `tgt` (4-byte LE string).
+(def- q-a64-bl-word (pc tgt) (q-le (fxor 2483027968 (fxand (fxshr (fx- tgt pc) 2) 67108863)) 4))
+;; Format a list of integers as `" n1 n2 ..."` for `(data-roots ...)`.
+(def- q-ints-str (xs acc) (if (null xs) (bytes-concat (reverse acc)) (q-ints-str (cdr xs) (cons (cat " " (str (car xs))) acc))))
+;; Rewrite or append `(data-roots <ns...>)` in manifest text `txt`.
+(def- q-mf-set-droots-txt (txt ns)
+  (let* ((pos (string-find txt "\n (data-roots " 0))
+         (tail (cat "\n (data-roots" (q-ints-str ns nil) "))\n")))
+    (if (fx>= pos 0)
+      (cat (sub txt 0 pos) tail)
+      (let ((e (fx- (len txt) 2)))
+        (cat (sub txt 0 e) tail)))))
+;; Return index of local named `nm` inside manifest local list `ls`, or -1.
+(def- q-mf-loc-idx (ls nm i)
+  (cond ((null ls) -1) ((equal (nth 0 (car ls)) nm) i) (t (q-mf-loc-idx (cdr ls) nm (fx+ i 1)))))
+;; Return the first twin `.data` local symbol named `nm` (exact), or nil.
+(def- q-twin-data-sym (ys nm)
+  (cond ((null ys) nil) ((and (eq (q-s-sec (car ys)) 'data) (equal (q-s-name (car ys)) nm)) (car ys)) (t (q-twin-data-sym (cdr ys) nm))))
+;; Return the first twin `.data` local symbol whose name starts with `pfx` and has `st_size > 0`, or nil.
+(def- q-twin-data-pfx (ys pfx)
+  (cond ((null ys) nil)
+        ((and (eq (q-s-sec (car ys)) 'data) (eq (q-s-bind (car ys)) 'local) (s/starts-with (q-s-name (car ys)) pfx) (fx> (q-s-size (car ys)) 0)) (car ys))
+        (t (q-twin-data-pfx (cdr ys) pfx))))
+;; Patch `n_desc` (uint16) of Mach-O symbol table slot `slot` in raw object bytes.
+(def- q-macho-patch-ndesc (o slot val)
+  (q-patch (q-o-bytes o) (fx+ (fx+ (vec-ref (q-o-extra o) 2) (fx* slot 16)) 6) val 2))
+;; Number of offset-0 anchor symbols synthesized before manifest locals for Mach-O object `o` and manifest `mf`.
+(def- q-macho-n-anc (o mf)
+  (let* ((secs (vec-ref (q-o-extra o) 1)) (ri (q-sec-idx secs "__TEXT,__const" 0))
+         (rsec (if (fx>= ri 0) (nth ri secs) nil))
+         (dsec (nth (q-sec-idx secs "__DATA,__data" 0) secs)) (bsec (nth (q-sec-idx secs "__DATA,__bss" 0) secs))
+         (secsz (if rsec (list (q-o-tsz o) (vec-ref rsec 2) (vec-ref dsec 2) (vec-ref bsec 2)) (list (q-o-tsz o) (vec-ref dsec 2) (vec-ref bsec 2))))
+         (bases (if rsec (list 0 (vec-ref rsec 1) (vec-ref dsec 1) (vec-ref bsec 1)) (list 0 (vec-ref dsec 1) (vec-ref bsec 1)))))
+    (len (q-anchors 1 secsz bases (q-append (q-mf-loc mf) (q-mf-glob mf)) 0 nil))))
+;; Build a copy of parsed manifest `mf` with `(data-roots ...)` replaced by `(droot-map, droot-list)` for unit `q-droots-bad` checks.
+(def- q-mf-with-droots (mf dl)
+  (vec (vec-ref mf 0) (vec-ref mf 1) (vec-ref mf 2) (vec-ref mf 3)
+       (q-mf-pads mf) (q-mf-drels mf) (q-mf-sect-al mf) (q-mf-alpts mf) (q-mf-allow mf)
+       (q-cands-set dl (map)) dl))
+;; True when writing manifest body `extra` produces nil from `q-manifest`.
+(def- q-mf-rejects-p (dir tag extra) (!fs !fs-ro)
+  (let ((p (cat dir "/bad_mf_" tag ".manifest")))
+    (progn
+      (write-file p (cat "(alien-leaf-manifest 1\n (locals (\"f0\" text 0 func) (\"f16\" text 16 func) (\"d0\" data 0 none))\n (globals)\n (exts)\n (trelocs)\n " extra ")\n"))
+      (null (q-manifest p)))))
+
+;; Encode exact non-negative unsigned 64-bit integer `v` as 8 little-endian bytes (supports values >= 2^60).
+(def- q-le-u64 (v)
+  (let* ((hi (/ v 4294967296)) (lo (- v (* hi 4294967296))))
+    (cat (q-le lo 4) (q-le hi 4))))
+;; Encode Mach-O relocation flags word from `(sym pcrel rlen ext ty)`.
+(def- q-mrel-w1 (sym pcrel rlen ext ty)
+  (fxor sym (fxor (fxshl pcrel 24) (fxor (fxshl rlen 25) (fxor (fxshl ext 27) (fxshl ty 28))))))
+;; Return the predicted symbol vector named `nm` inside `ps`, or nil.
+(def- q-pred-sym (ps nm)
+  (cond ((null ps) nil) ((equal (vec-ref (car ps) 0) nm) (car ps)) (t (q-pred-sym (cdr ps) nm))))
+;; Collect all local `.data` 40-byte `xclo_*` symbols from ELF twin symbol list `ys`.
+(def- q-twin-xclo-syms (ys acc)
+  (cond
+    ((null ys) (reverse acc))
+    ((and (eq (q-s-sec (car ys)) 'data) (eq (q-s-bind (car ys)) 'local)
+          (s/starts-with (q-s-name (car ys)) "xclo_") (= (q-s-size (car ys)) 40))
+     (q-twin-xclo-syms (cdr ys) (cons (car ys) acc)))
+    (t (q-twin-xclo-syms (cdr ys) acc))))
+;; Independently derive exact expected `(data-roots ...)` cut list from ELF twin `tw` alone (never using manifest).
+(def- q-twin-expected-droots (tw)
+  (let* ((shs (q-o-extra tw)) (di (q-sec-idx shs ".data" 0))
+         (dsz (if (fx>= di 0) (vec-ref (nth di shs) 3) 0)))
+    (if (<= dsz 0) nil (q-sort-uniq (q-twin-exp-dr-loop (q-o-syms tw) dsz '(0))))))
+;; Accumulate expected start/end cut offsets for local 8-aligned sized `xclo_*` (40 B) and `xjtbl_*` (> 0 B) symbols.
+(def- q-twin-exp-dr-loop (ys dsz acc)
+  (if (null ys)
+    acc
+    (let* ((y (car ys)) (nm (q-s-name y)) (off (q-s-off y)) (sz (q-s-size y))
+           (ok (and (eq (q-s-sec y) 'data) (eq (q-s-bind y) 'local) (not (fx= (q-s-type y) 3))
+                    (>= off 0) (>= sz 0) (<= (+ off sz) dsz) (fx= (fxand off 7) 0)
+                    (or (and (s/starts-with nm "xclo_") (= sz 40))
+                        (and (s/starts-with nm "xjtbl_") (> sz 0))))))
+      (if ok
+        (let* ((e (fx+ off sz))
+               (a1 (if (fx> off 0) (cons off acc) acc))
+               (a2 (if (fx< e dsz) (cons e a1) a1)))
+          (q-twin-exp-dr-loop (cdr ys) dsz a2))
+        (q-twin-exp-dr-loop (cdr ys) dsz acc)))))
+;; True when Mach-O object `o`'s `__DATA,__data` symbols have primary (`n_desc == 0`) at EVERY offset in `exp-droots`
+;; (exactly one primary per expected root) and `N_ALT_ENTRY` (`512`) everywhere else.
+(def- q-macho-data-roles-ok-p (o exp-droots)
+  (let* ((exp-m (q-cands-set exp-droots (map)))
+         (seen (q-macho-data-roles-loop (q-o-syms o) exp-m (map))))
+    (and (not (null seen)) (fx= (map-len seen) (len exp-droots)))))
+;; Tail-recursive walker verifying raw Mach-O `__DATA,__data` `n_desc` values against expected primary map `exp-m`.
+(def- q-macho-data-roles-loop (ys exp-m seen)
+  (if (null ys)
+    seen
+    (let ((y (car ys)))
+      (if (not (eq (q-s-sec y) 'data))
+        (q-macho-data-roles-loop (cdr ys) exp-m seen)
+        (let ((nd (q-s-ndesc y)) (off (q-s-off y)))
+          (cond
+            ((fx= nd 0)
+             (if (and (has exp-m off) (not (has seen off)))
+               (q-macho-data-roles-loop (cdr ys) exp-m (put seen off t))
+               nil))
+            ((fx= nd 512) (q-macho-data-roles-loop (cdr ys) exp-m seen))
+            (t nil)))))))
+;; Return raw `n_desc` of manifest local `nm` in Mach-O object `o`, or -1 if absent.
+(def- q-macho-loc-ndesc (o mf nm)
+  (let ((idx (q-mf-loc-idx (q-mf-loc mf) nm 0)))
+    (if (fx< idx 0)
+      -1
+      (let ((y (q-sym-at o (fx+ (q-macho-n-anc o mf) idx))))
+        (if (null y) -1 (q-s-ndesc y))))))
+;; True when every symbol in `xs` has raw `n_desc == want` in Mach-O object `o` via manifest `mf`.
+(def- q-macho-syms-ndesc-p (o mf xs want)
+  (or (null xs)
+      (and (fx= (q-macho-loc-ndesc o mf (q-s-name (car xs))) want)
+           (q-macho-syms-ndesc-p o mf (cdr xs) want))))
+;; Patch high 32-bit word of ELF twin `.rela.data` entry `idx`'s `r_offset` to `hi-u32` and re-parse with `q-elf`.
+(def- q-twin-patch-tdrel-hi (tw idx hi-u32)
+  (let* ((shs (q-o-extra tw)) (ri (q-sec-idx shs ".rela.data" 0)))
+    (if (fx< ri 0)
+      nil
+      (let ((off (fx+ (fx+ (vec-ref (nth ri shs) 2) (fx* idx 24)) 4)))
+        (q-elf (q-patch (q-o-bytes tw) off hi-u32 4))))))
+
+;; Build flexible synthetic `(o tw mf)` for independently pinning every `q-droots-bad` sub-checker and boundary.
+(def- q-syn-droots-check-ex (dl extra-tsyms tdsz md-ra md-w1 md-ad td-ra trel-ty trel-w trel-soff trel-ad)
+  (let* ((dsz 128) (tbytes (cat (q-le trel-w 4) (q-le 3596550144 4)))
+         (dbytes0 (q-bytes (q-zeros-list dsz nil)))
+         (dbytes (if (fx>= md-ra 0) (q-patch dbytes0 md-ra md-ad 8) dbytes0))
+         (has-md (fx>= md-ra 0))
+         (has-td (>= td-ra 0))
+         (md-rel (if has-md (cat (q-le md-ra 4) (q-le md-w1 4)) ""))
+         (mbytes (cat dbytes md-rel))
+         (mdsec (vec "__DATA,__data" 0 dsz 0 4 dsz (if has-md 1 0) 0 0 0 0))
+         (msyms (list (vec "l_xa_0" 'local 'data 0 0 -1 0 14 0)
+                      (vec "l_xa_1" 'local 'data trel-soff trel-soff -1 512 14 1)))
+         (mtrels (if (fx> trel-ty 0) (list (vec 0 trel-ty 1 trel-ad (q-mrel-w1 1 0 2 1 trel-ty))) nil))
+         (o (vec 'macho "aarch64" mbytes 0 8 msyms nil mtrels (vec 8192 (list mdsec) 0 2 0 0 0) tbytes))
+         (td-rel (if has-td (cat (q-le-u64 td-ra) (q-le 257 8) (q-le 0 8)) ""))
+         (tshs (if has-td
+                 (list (vec ".data" 1 0 tdsz 0 0 0 0 0 16) (vec ".rela.data" 4 0 24 0 0 0 0 0 8))
+                 (list (vec ".data" 1 0 tdsz 0 0 0 0 0 16))))
+         (tsyms (q-append (list (vec "d0" 'local 'data 0 8 1 -1 -1 1)
+                                (vec "xclo_1" 'local 'data 64 40 1 -1 -1 2))
+                  extra-tsyms))
+         (tw (vec 'elf "aarch64" td-rel 0 8 tsyms nil nil tshs tbytes))
+         (mf (vec nil nil nil nil (map) nil 16 nil nil (q-cands-set dl (map)) dl)))
+    (q-droots-bad o tw mf '(0 4) 'on)))
+;; Run `q-syn-droots-check-ex` with 128-byte twin `.data` and valid UNSIGNED data-reloc flags on cut list `dl`.
+(def- q-syn-droots-check-dl (dl extra-tsyms md-ra md-ad td-ra trel-ty trel-w trel-soff trel-ad)
+  (q-syn-droots-check-ex dl extra-tsyms 128 md-ra (q-mrel-w1 0 0 3 1 0) md-ad (if (fx>= md-ra 0) td-ra -1) trel-ty trel-w trel-soff trel-ad))
+;; Run `q-syn-droots-check-dl` on default cuts `(0 64 104)` (`xclo_1` at 64..104).
+(def- q-syn-droots-check (extra-tsyms md-ra md-ad td-ra trel-ty trel-w trel-soff trel-ad)
+  (q-syn-droots-check-dl '(0 64 104) extra-tsyms md-ra md-ad td-ra trel-ty trel-w trel-soff trel-ad))
+;; Build a list of `n` zero bytes onto accumulator `acc`.
+(def- q-zeros-list (n acc) (if (fx<= n 0) acc (q-zeros-list (fx- n 1) (cons 0 acc))))
+
+;; Unit tests for `(data-roots ...)` role prediction, BSS isolation, name filters, `q-pred-b26`, `q-manifest`
+;; fail-closed parsing, and synthetic `q-droots-bad` sub-checkers.
+(def- q-macho-manifest-unit-tests (st dir) (!io !fs !fs-ro)
+  (let* ((rw (cat (bytes-byte 192) (bytes-byte 3) (bytes-byte 95) (bytes-byte 214)))
+         (al-txt (cat rw rw rw rw rw rw rw rw rw))
+         (dmf-p (cat dir "/mf_droots.manifest"))
+         (_wd (write-file dmf-p
+                (cat "(alien-leaf-manifest 1\n"
+                     " (locals (\"f0\" text 0 func) (\"f16\" text 16 func) (\"d0\" data 0 none) (\"d8\" data 8 none) (\"xclo_1\" data 32 none) (\"d40\" data 40 none) (\"xclo_2\" data 64 none) (\"b0\" bss 0 none) (\"b32\" bss 32 none))\n"
+                     " (globals)\n (exts)\n (trelocs)\n"
+                     " (data-roots 0 32 64))\n")))
+         (dmf (q-manifest dmf-p))
+         (dmf1-p (cat dir "/mf_droots_1root.manifest"))
+         (_wd1 (write-file dmf1-p
+                 (cat "(alien-leaf-manifest 1\n"
+                      " (locals (\"f0\" text 0 func) (\"d0\" data 0 none) (\"xclo_1\" data 32 none))\n"
+                      " (globals)\n (exts)\n (trelocs)\n"
+                      " (data-roots 0 32))\n")))
+         (dmf1 (q-manifest dmf1-p))
+         ;; Missing `(data-roots ...)` tag with > 1 text roots and data local at offset 0.
+         (nodr-p (cat dir "/mf_nodroots.manifest"))
+         (_wnodr (write-file nodr-p
+                   (cat "(alien-leaf-manifest 1\n"
+                        " (locals (\"f0\" text 0 func) (\"f16\" text 16 func) (\"d0\" data 0 none) (\"d8\" data 8 none))\n"
+                        " (globals)\n (exts)\n (trelocs))\n")))
+         (nodr (q-manifest nodr-p))
+         (p-noro (vec-ref (q-predict-macho dmf al-txt '(36 96 64) '(0 48 144) (map)) 0))
+         (p-ro (vec-ref (q-predict-macho dmf al-txt '(36 16 96 64) '(0 48 64 160) (map)) 0))
+         (p-1r (vec-ref (q-predict-macho dmf1 al-txt '(36 96 0) '(0 48 144) (map)) 0))
+         (p-nodr-noro (vec-ref (q-predict-macho nodr al-txt '(36 32 0) '(0 48 80) (map)) 0))
+         (p-nodr-ro (vec-ref (q-predict-macho nodr al-txt '(36 16 32 0) '(0 48 64 96) (map)) 0))
+         (lmf-p (cat dir "/mf_lglob.manifest"))
+         (_wl (write-file lmf-p
+                (cat "(alien-leaf-manifest 1\n"
+                     " (locals (\"f0\" text 0 func) (\"Lr0\" text 4 func) (\"xa_lf_fast_a\" text 8 func) (\"__xa_exp_eh_a\" text 12 func) (\"L_loc\" text 16 func) (\"Lr_loc\" text 20 func))\n"
+                     " (globals (\"L_my_fn\" text 24 func) (\"Lr_my_fn\" text 28 func) (\"Lr0_fn\" text 32 func))\n"
+                     " (exts)\n (trelocs))\n")))
+         (lmf (q-manifest lmf-p))
+         ;; Linear O(T + R) `q-pred-b26` unit test over 3 atoms [0,16), [16,32), [32,48) checking every boundary.
+         (b26-txt (bytes-concat
+                    (list (q-a64-bl-word 0 4) (q-a64-bl-word 4 16) (q-a64-bl-word 8 32) (q-a64-bl-word 12 0)
+                          (q-a64-bl-word 16 12) (q-a64-bl-word 20 16) (q-a64-bl-word 24 28) (q-a64-bl-word 28 0)
+                          (q-a64-bl-word 32 0) (q-a64-bl-word 36 40) rw rw)))
+         (b26-cands (q-cands-set '(0 4 12 16 28 32) (map)))
+         (b26-os (put (put (put (put (put (put (map) 0 100) 4 104) 12 103) 16 101) 28 105) 32 102))
+         (b26-got (q-pred-b26 b26-txt 0 48 (put (map) 28 t) '(0 16 32) b26-cands b26-os nil))
+         (s0 (q-chk st "self-test macho ext: (data-roots ...) mirrors ord-2/ord-3 data roots (never BSS), missing-tag offset-0, exact name filters, and O(T+R) q-pred-b26"
+               (and (not (null dmf)) (not (null (q-mf-droots dmf))) (equal (q-mf-droots-list dmf) '(0 32 64))
+                    ;; Without rodata (ord 2): data roots 0, 32, 64 primary; non-roots N_ALT_ENTRY; BSS 32 stays N_ALT_ENTRY.
+                    (not (q-pred-alt-p p-noro "l_xa_2")) (q-pred-alt-p p-noro "l_xa_3")
+                    (not (q-pred-alt-p p-noro "l_xa_4")) (q-pred-alt-p p-noro "l_xa_5")
+                    (not (q-pred-alt-p p-noro "l_xa_6"))
+                    (not (q-pred-alt-p p-noro "l_xa_7")) (q-pred-alt-p p-noro "l_xa_8")
+                    ;; With rodata (ord 3): data roots 0, 32, 64 primary; BSS offset 32 stays N_ALT_ENTRY.
+                    (not (q-pred-alt-p p-ro "l_xa_2")) (q-pred-alt-p p-ro "l_xa_3")
+                    (not (q-pred-alt-p p-ro "l_xa_4")) (q-pred-alt-p p-ro "l_xa_5")
+                    (not (q-pred-alt-p p-ro "l_xa_6"))
+                    (not (q-pred-alt-p p-ro "l_xa_7")) (q-pred-alt-p p-ro "l_xa_8")
+                    ;; Single text root suppresses data splitting.
+                    (not (q-pred-alt-p p-1r "l_xa_1")) (q-pred-alt-p p-1r "l_xa_2")
+                    ;; Missing `(data-roots ...)` keeps data offset 0 primary and nonzero offsets N_ALT_ENTRY.
+                    (not (null nodr)) (null (q-mf-droots nodr)) (null (q-mf-droots-list nodr))
+                    (not (q-pred-alt-p p-nodr-noro "l_xa_2")) (q-pred-alt-p p-nodr-noro "l_xa_3")
+                    (not (q-pred-alt-p p-nodr-ro "l_xa_2")) (q-pred-alt-p p-nodr-ro "l_xa_3")
+                    ;; Global and local candidate name filter boundaries (`Lr9`, `Lr9foo`, `xjtb_`, `xjtd_`, empty name).
+                    (q-glob-root-p "L_my_fn") (q-glob-root-p "Lr_my_fn") (q-glob-root-p "Lr0_fn") (q-glob-root-p "xa_lf_x")
+                    (not (q-glob-root-p "")) (not (q-glob-root-p ".L0")) (not (q-glob-root-p "xjta_0"))
+                    (not (q-glob-root-p "xjtb_0")) (not (q-glob-root-p "xjtd_0")) (not (q-glob-root-p "xdbg_0"))
+                    (q-loc-root-p "L_loc") (q-loc-root-p "Lr_loc") (q-loc-root-p "Lr") (q-loc-root-p "Lr/") (q-loc-root-p "Lr:")
+                    (not (q-loc-root-p "")) (not (q-loc-root-p "Lr0")) (not (q-loc-root-p "Lr12"))
+                    (not (q-loc-root-p "Lr9")) (not (q-loc-root-p "Lr9foo"))
+                    (not (q-loc-root-p "xjtb_0")) (not (q-loc-root-p "xjtd_0"))
+                    (not (q-loc-root-p "xa_lf_fast_a")) (not (q-loc-root-p "__xa_exp_eh_a"))
+                    (equal (vec-ref (q-mf-roots lmf al-txt) 0) '(0 16 20 24 28 32))
+                    (equal b26-got '((4 . 101) (8 . 102) (16 . 103) (32 . 100))))))
+         ;; Fail-closed parse-time rejection of malformed / duplicate / unordered / missing-0 `(data-roots ...)`.
+         (s0b (q-chk s0 "self-test macho ext: q-manifest fails closed on duplicate, empty, singleton, missing-0, unordered, duplicate-offset, negative, unaligned, and nonnumeric (data-roots ...)"
+                (and (q-mf-rejects-p dir "dup" "(data-roots 0 32) (data-roots 0 32)")
+                     (q-mf-rejects-p dir "empty" "(data-roots)")
+                     (q-mf-rejects-p dir "single" "(data-roots 0)")
+                     (q-mf-rejects-p dir "nozero" "(data-roots 32 64)")
+                     (q-mf-rejects-p dir "unord" "(data-roots 0 64 32)")
+                     (q-mf-rejects-p dir "dupoff" "(data-roots 0 32 32)")
+                     (q-mf-rejects-p dir "neg1" "(data-roots -8 0 32)")
+                     (q-mf-rejects-p dir "neg2" "(data-roots 0 -8 32)")
+                     (q-mf-rejects-p dir "unal4" "(data-roots 0 4 32)")
+                     (q-mf-rejects-p dir "unal33" "(data-roots 0 33)")
+                     (q-mf-rejects-p dir "str" "(data-roots 0 \"32\")")
+                     (q-mf-rejects-p dir "sym" "(data-roots 0 foo)")
+                     (q-mf-rejects-p dir "flt" "(data-roots 0 32.0)")))))
+    (q-chk s0b "self-test macho ext: q-droots-bad sub-checkers independently catch non-perm cuts, global data, protected ranges, symbol overlap/unsized, data relocs+addends, twin .rela.data, and text->data access/SIMD spans"
+      (and ;; Clean synthetic baseline passes.
+           (null (q-syn-droots-check nil -1 0 0 0 3596550144 0 0))
+           ;; Non-permitted cut 32 in clean gap `[8, 64)` rejects via `q-droots-perm-bad`.
+           (not (null (q-syn-droots-check-dl '(0 32 64 104) nil -1 0 0 0 3596550144 0 0)))
+           ;; Global `.data` symbol at 112 forbids data splitting.
+           (not (null (q-syn-droots-check (list (vec "g_dat" 'global 'data 112 8 1 -1 -1 3)) -1 0 0 0 3596550144 0 0)))
+           ;; Protected range `(24, 64]` rejects permitted cut 64.
+           (not (null (q-syn-droots-check
+                        (list (vec "rt_static_roots_start" 'local 'data 24 0 0 -1 -1 3)
+                              (vec "rt_static_roots_end" 'local 'data 64 0 0 -1 -1 4))
+                        -1 0 0 0 3596550144 0 0)))
+           ;; Sized symbol overlap `[56, 72)` rejects permitted cut 64.
+           (not (null (q-syn-droots-check (list (vec "big_tbl" 'local 'data 56 16 1 -1 -1 3)) -1 0 0 0 3596550144 0 0)))
+           ;; Unsized non-marker symbol at 56 rejects permitted cut 64.
+           (not (null (q-syn-droots-check (list (vec "unk_dat" 'local 'data 56 0 0 -1 -1 3)) -1 0 0 0 3596550144 0 0)))
+           ;; Mach-O `__DATA,__data` 8-byte reloc field `[60, 67]` rejects permitted cut 64.
+           (not (null (q-syn-droots-check nil 60 0 0 0 3596550144 0 0)))
+           ;; Mach-O `__DATA,__data` inline addend `0 + 64` crosses permitted cut 64.
+           (not (null (q-syn-droots-check nil 0 64 0 0 3596550144 0 0)))
+           ;; ELF twin `.rela.data` 8-byte field `[60, 67]` rejects permitted cut 64.
+           (not (null (q-syn-droots-check nil 0 0 60 0 3596550144 0 0)))
+           ;; Mach-O text `PAGEOFF12` 8-byte `ldr x0, [x0]` at 60 (`60..67`) straddles permitted cut 64.
+           (not (null (q-syn-droots-check nil -1 0 0 4 4181721088 60 0)))
+           ;; Mach-O text `PAGE21` `adrp` at 0 with `ADDEND +64` crosses permitted cut 64.
+           (not (null (q-syn-droots-check nil -1 0 0 3 2415919104 0 64)))
+           ;; Mach-O text `PAGEOFF12` 16-byte SIMD `ldr q0, [x0]` at 56 (`56..71`) straddles permitted cut 64.
+           (not (null (q-syn-droots-check nil -1 0 0 4 1035993088 56 0)))))))
+
+;; Live common-mode protected-range cut negative (both manifest and Mach-O `n_desc` forged together) plus both
+;; one-sided controls and upper-endpoint, interior-closure, out-of-bounds, and single-root `q-droots-bad` negatives.
+(def- q-macho-cm-tests (st od dd dir fs-o fs-obj fs-tw fs-mf fs-want) (!io !fs !fs-ro !exec)
+  (if (not (and fs-obj fs-tw fs-mf))
+    (q-chk st "self-test macho ext: common-mode protected-range cut and one-sided controls" nil)
+    (let* ((ffi-sym (q-twin-data-sym (q-o-syms fs-tw) "rt_ffi_state_root"))
+           (end-sym (q-twin-data-sym (q-o-syms fs-tw) "rt_static_roots_end"))
+           (xclo-sym (q-twin-data-pfx (q-o-syms fs-tw) "xclo_"))
+           (ffi-off (if (null ffi-sym) -1 (q-s-off ffi-sym)))
+           (end-off (if (null end-sym) -1 (q-s-off end-sym)))
+           (xclo-off (if (null xclo-sym) -1 (q-s-off xclo-sym)))
+           (loc-idx (q-mf-loc-idx (q-mf-loc fs-mf) "rt_ffi_state_root" 0))
+           (ffi-slot (if (fx>= loc-idx 0) (fx+ (q-macho-n-anc fs-obj fs-mf) loc-idx) -1))
+           (ffi-msym (if (fx>= ffi-slot 0) (q-sym-at fs-obj ffi-slot) nil))
+           (cm-o-p (cat dir "/mac_fs_cm.o"))
+           (_wcm-o (if (fx>= ffi-slot 0) (write-file cm-o-p (q-macho-patch-ndesc fs-obj ffi-slot 0)) nil))
+           (cm-mf-p (cat dir "/mac_fs_cm.manifest"))
+           (cm-dl (q-sort-uniq (cons ffi-off (q-mf-droots-list fs-mf))))
+           (_wcm-mf (if (fx> ffi-off 0) (write-file cm-mf-p (q-mf-set-droots-txt (read-file (cat fs-o ".manifest")) cm-dl)) nil))
+           (cm-mf (if (fx> ffi-off 0) (q-manifest cm-mf-p) nil))
+           (cm-fails (if (and (fx>= ffi-slot 0) (not (null cm-mf)))
+                       (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "cm-both" od dd cm-o-p fs-want fs-tw cm-mf 'on)))
+                       nil))
+           (obj-only-fails (if (fx>= ffi-slot 0)
+                             (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "cm-obj-only" od dd cm-o-p fs-want fs-tw fs-mf 'on)))
+                             nil))
+           (mf-only-fails (if (not (null cm-mf))
+                            (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "cm-mf-only" od dd fs-o fs-want fs-tw cm-mf 'on)))
+                            nil))
+           (troots (vec-ref (q-mf-roots fs-mf (q-o-text fs-tw)) 0))
+           (dsec (nth (q-sec-idx (vec-ref (q-o-extra fs-obj) 1) "__DATA,__data" 0) (vec-ref (q-o-extra fs-obj) 1)))
+           (dsz (vec-ref dsec 2))
+           (bad-end (if (fx> end-off 0) (q-droots-bad fs-obj fs-tw (q-mf-with-droots fs-mf (q-sort-uniq (cons end-off (q-mf-droots-list fs-mf)))) troots 'on) nil))
+           (bad-mid (if (fx>= xclo-off 0) (q-droots-bad fs-obj fs-tw (q-mf-with-droots fs-mf (q-sort-uniq (cons (fx+ xclo-off 8) (q-mf-droots-list fs-mf)))) troots 'on) nil))
+           (bad-oob (q-droots-bad fs-obj fs-tw (q-mf-with-droots fs-mf (q-sort-uniq (cons (q-up dsz 8) (q-mf-droots-list fs-mf)))) troots 'on))
+           (bad-1tr (q-droots-bad fs-obj fs-tw fs-mf '(0) 'on)))
+      (q-chk st "self-test macho ext: common-mode cut inside rt_static_roots_start..end, both one-sided controls, upper endpoint, interior xclo, OOB, and 1-root all rejected"
+        (and (fx> ffi-off 0) (fx> end-off ffi-off) (fx>= xclo-off 0) (not (null ffi-msym))
+             (eq (q-s-sec ffi-msym) 'data) (fx= (q-s-off ffi-msym) ffi-off) (fx= (q-s-ndesc ffi-msym) 512)
+             (not (null cm-mf)) (has (q-mf-droots cm-mf) ffi-off)
+             (pairp cm-fails) (pairp obj-only-fails) (pairp mf-only-fails)
+             (not (null bad-end)) (not (null bad-mid)) (not (null bad-oob)) (not (null bad-1tr)))))))
+
+;; Pin synthetic boundary conditions in `q-droots-bad`: protected-range start/end & 8-byte markers, single-cut lists,
+;; inverted protected ranges, unknown-width text accesses, symbol edges, `xclo_*` size, twin `.data`/`.rela.data`
+;; mismatches, Mach-O data relocation flags (`ty=0, pcrel=0, rlen=3, ext=1`), and signed 64-bit inline addend bounds.
+(def- q-droots-pin-check1 (st) (!io)
+  (let* ((rw 3596550144) (ldp-w 2839544832) (ok-w1 (q-mrel-w1 0 0 3 1 0))
+         (sz-prot (list (vec "rt_static_roots_start" 'local 'data 24 8 1 -1 -1 3)
+                        (vec "rt_static_roots_end" 'local 'data 64 8 1 -1 -1 4))))
+    (q-chk st "self-test macho pin: q-droots-bad boundary pins (sized/start/inverted protected ranges, single-cut list, unknown-width ldp, symbol/xclo/twin edges, and reloc flags/signed addends)"
+      (and (null (q-syn-droots-check-ex '(0 64 104) nil 128 -1 ok-w1 0 -1 0 rw 0 0))
+           ;; Protected range start boundary (markers at 56 and 64 with cut 64).
+           (not (null (q-syn-droots-check
+                        (list (vec "rt_static_roots_start" 'local 'data 56 0 0 -1 -1 3)
+                              (vec "rt_static_roots_end" 'local 'data 64 0 0 -1 -1 4))
+                        -1 0 -1 0 rw 0 0)))
+           ;; 8-byte sized markers require `d-off-m` lookup (not masked by unsized rule), on 2-cut and single-cut `(0 64)` lists.
+           (not (null (q-syn-droots-check sz-prot -1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check-dl '(0 64) sz-prot -1 0 -1 0 rw 0 0)))
+           ;; Inverted sized protected range (start 112 > end 24).
+           (not (null (q-syn-droots-check
+                        (list (vec "rt_static_roots_start" 'local 'data 112 8 1 -1 -1 3)
+                              (vec "rt_static_roots_end" 'local 'data 24 8 1 -1 -1 4))
+                        -1 0 -1 0 rw 0 0)))
+           ;; Unknown-width `PAGEOFF12` and `PAGE21` on `ldp x0, x1, [x0]` targeting data offset 8.
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldp-w 8 0)))
+           (not (null (q-syn-droots-check nil -1 0 -1 3 ldp-w 8 0)))
+           ;; Symbol edges: 2-byte symbol at 63, 9-byte symbol at 56, unsized symbol at cut 104, and OOB extent at 120+16.
+           (not (null (q-syn-droots-check (list (vec "s2" 'local 'data 63 2 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check (list (vec "s9" 'local 'data 56 9 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check (list (vec "u104" 'local 'data 104 0 0 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check (list (vec "oob" 'local 'data 120 16 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           ;; Non-40-byte `xclo_9` (size 16 at 16) must not become a permitted cut.
+           (not (null (q-syn-droots-check-dl '(0 16 64 104) (list (vec "xclo_9" 'local 'data 16 16 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           ;; Twin `.data` size mismatch (136 vs 128) and missing twin `.rela.data` entry.
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 136 -1 ok-w1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 -1 ok-w1 0 0 0 rw 0 0)))
+           ;; Misaligned 8-byte relocation field boundary (57..64) on Mach-O and twin `.rela.data`.
+           (not (null (q-syn-droots-check nil 57 0 0 0 rw 0 0)))
+           (not (null (q-syn-droots-check nil 0 0 57 0 rw 0 0)))
+           ;; Mach-O data relocation flag checks (`ty=0, pcrel=0, rlen=3, ext=1`).
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 0 0 3 1 1) 0 0 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 0 1 3 1 0) 0 0 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 0 0 2 1 0) 0 0 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 0 0 3 0 0) 0 0 0 rw 0 0)))
+           ;; Signed 64-bit inline addends: negative OOB (`0 + -8`), positive OOB (`120 + 16`), and valid in-atom `-8` (`120 + -8 = 112`).
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 -8 0 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 1 0 3 1 0) 16 0 0 rw 120 0)))
+           (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 (q-mrel-w1 1 0 3 1 0) -8 0 0 rw 120 0))))))
+
+;; Pin exact 64-bit unsigned ELF `.rela.data` / symbol / section extent decoding (no 2^61 fixnum wraparound),
+;; exact 64-bit negative `q-patch` encoding (< -2^32), and paired positive/negative address-only (`adrp`/`add`)
+;; vs memory-access (`ldrb`/`strb`/`ldr bN`/`ldrh`) one-past-end `.data` bounds.
+(def- q-droots-pin-check2 (st) (!io)
+  (let* ((rw 3596550144) (ok-w1 (q-mrel-w1 0 0 3 1 0))
+         (adrp-w 2415919104) (add-w 2432696320)
+         (ldrb-w 960495616) (strb-w 956301312) (ldrb-fp-w 1027604480) (ldrh-w 2034237440)
+         (p61 2305843009213693952) (p62 4611686018427387904) (p63 9223372036854775808)
+         (neg-big -4294967297) (z8 (q-bytes '(0 0 0 0 0 0 0 0))))
+    (q-chk st "self-test macho pin: exact 64-bit ELF .rela.data/extent bounds (no 2^61 wrap), exact q-patch < -2^32, and adrp/add vs ldrb/strb/ldrh end-of-data bounds"
+      (and ;; Exact 64-bit helpers: `q-u64` preserves high bits 61..63 and `q-patch ... 8` + `q-s64` round-trips < -2^32.
+           (= (q-u64 (q-le-u64 (+ p61 8)) 0) (+ p61 8))
+           (= (q-u64 (q-le-u64 (+ p63 8)) 0) (+ p63 8))
+           (= (q-u64 (q-le-u64 18446744073709551615) 0) 18446744073709551615)
+           (= (q-s64 (q-patch z8 0 neg-big 8) 0) neg-big)
+           (= (q-s64 (q-patch z8 0 4294967304 8) 0) 4294967304)
+           ;; Paired positive/negative ELF64 `.rela.data` offsets (in-bounds 8 & 120 pass; 121, 2^32+8, 2^61+8, 2^62+8, 2^63+8, 2^64-8 fail).
+           (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 8 0 rw 0 0))
+           (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 120 0 rw 0 0))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 121 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 4294967304 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 (+ p61 8) 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 (+ p62 8) 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 (+ p63 8) 0 rw 0 0)))
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil 128 0 ok-w1 0 18446744073709551608 0 rw 0 0)))
+           ;; Forged 64-bit twin `.data` section size and symbol value/size with bit 61 set must not wrap.
+           (not (null (q-syn-droots-check-ex '(0 64 104) nil (+ p61 128) -1 ok-w1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check (list (vec "wrap_v" 'local 'data (+ p61 8) 8 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           (not (null (q-syn-droots-check (list (vec "wrap_s" 'local 'data 8 (+ p61 8) 1 -1 -1 3)) -1 0 -1 0 rw 0 0)))
+           ;; Paired positive/negative address-only (`adrp`/`add`): interior (8) and one-past-end (128) valid, 129 or unknown ty=2 rejected.
+           (null (q-syn-droots-check nil -1 0 -1 3 adrp-w 8 0))
+           (null (q-syn-droots-check nil -1 0 -1 4 add-w 8 0))
+           (null (q-syn-droots-check nil -1 0 -1 3 adrp-w 128 0))
+           (null (q-syn-droots-check nil -1 0 -1 4 add-w 128 0))
+           (not (null (q-syn-droots-check nil -1 0 -1 3 adrp-w 128 1)))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 add-w 128 1)))
+           (not (null (q-syn-droots-check nil -1 0 -1 2 adrp-w 8 0)))
+           ;; Paired positive/negative 1-byte loads/stores (`ldrb`/`strb`/`ldr b0`): last byte (127) valid, end (128) rejected.
+           (null (q-syn-droots-check nil -1 0 -1 4 ldrb-w 127 0))
+           (null (q-syn-droots-check nil -1 0 -1 4 strb-w 127 0))
+           (null (q-syn-droots-check nil -1 0 -1 4 ldrb-fp-w 127 0))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldrb-w 128 0)))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 strb-w 128 0)))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldrb-fp-w 128 0)))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldrb-w 104 24)))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldrb-w 63 1)))
+           ;; Paired positive/negative 2-byte load (`ldrh`): 126..127 valid, 127..128 rejected.
+           (null (q-syn-droots-check nil -1 0 -1 4 ldrh-w 126 0))
+           (not (null (q-syn-droots-check nil -1 0 -1 4 ldrh-w 127 0)))))))
+
+;; Pin parser/predictor boundaries (dotted `(data-roots ...)` tail, last-atom `tsz` bound in `q-pred-b26`,
+;; `q-loc-root-p` byte checks `Ls0`/`Lq9`, and `has-ro` ordinal/value for data globals) and live `--obj` /
+;; conflicting mode-flag / `q-check-macho` / live `.rela.data` wraparound / closure-free producer invariants.
+(def- q-droots-pin-tests (st comp st-comp od dd dir fs-o fs-obj fs-tw fs-mf fs-want nfs-o nfs-tw fm) (!io !fs !fs-ro !exec)
+  (let* ((s1a (q-droots-pin-check1 st))
+         (s1 (q-droots-pin-check2 s1a))
+         (rw (cat (bytes-byte 192) (bytes-byte 3) (bytes-byte 95) (bytes-byte 214)))
+         (al-txt (cat rw rw rw rw rw rw rw rw rw))
+         (b05-txt (bytes-concat (list rw (q-a64-bl-word 4 12) rw rw)))
+         (b05-cands (q-cands-set '(0 4 12) (map)))
+         (b05-os (put (put (put (map) 0 10) 4 11) 12 12))
+         (r06-p (cat dir "/mf_r06.manifest"))
+         (_wr06 (write-file r06-p
+                  (cat "(alien-leaf-manifest 1\n"
+                       " (locals (\"f0\" text 0 func) (\"f16\" text 16 func) (\"d0\" data 0 none))\n"
+                       " (globals (\"g_dat\" data 8 none) (\"g_dat32\" data 32 none))\n"
+                       " (exts)\n (trelocs)\n (data-roots 0 32))\n")))
+         (r06-mf (q-manifest r06-p))
+         (r06-ps (if (null r06-mf) nil (vec-ref (q-predict-macho r06-mf al-txt '(36 16 64 0) '(0 48 64 128) (map)) 0)))
+         (r06-g8 (q-pred-sym r06-ps "_g_dat"))
+         (r06-g32 (q-pred-sym r06-ps "_g_dat32"))
+         (s2 (q-chk s1 "self-test macho pin: dotted data-roots tail rejected, last-atom b26 bound uses tsz, q-loc-root-p accepts Ls0/Lq9, and has-ro data globals predict ord 3"
+               (and (q-mf-rejects-p dir "dot" "(data-roots 0 32 . 64)")
+                    (q-mf-rejects-p dir "dot0" "(data-roots 0 . 32)")
+                    (null (q-pred-b26 b05-txt 0 16 (map) '(0 4) b05-cands b05-os nil))
+                    (null (q-pred-b26 b05-txt 0 16 (map) '(0) b05-cands b05-os nil))
+                    (q-loc-root-p "Ls0") (q-loc-root-p "Lq9") (q-loc-root-p "Kr0") (q-loc-root-p "Mr0")
+                    (not (null r06-g8)) (fx= (vec-ref r06-g8 2) 3) (fx= (vec-ref r06-g8 3) 512) (fx= (vec-ref r06-g8 4) 72)
+                    (not (null r06-g32)) (fx= (vec-ref r06-g32 2) 3) (fx= (vec-ref r06-g32 3) 0) (fx= (vec-ref r06-g32 4) 96))))
+         (k02-fails (if (and (not (null nfs-tw)) (not (null fm)))
+                      (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "k02-mf-only" od dd nfs-o fs-want nfs-tw fm 'off)))
+                      nil))
+         (k03-res (if (and fs-obj fs-tw fs-mf)
+                    (q-check-macho (list 0 0 'quiet) "k03-auto" fs-obj fs-tw fs-mf dd fs-o (car (q-meta-decode-obj fs-obj)))
+                    (list 0 1)))
+         ;; Live end-to-end ELF twin `.rela.data` bit-61/63 and `e_shoff` bit-61 wraparound forgeries.
+         (tw-b61 (if (not (null fs-tw)) (q-twin-patch-tdrel-hi fs-tw 0 536870912) nil))
+         (tw-b63 (if (not (null fs-tw)) (q-twin-patch-tdrel-hi fs-tw 0 2147483648) nil))
+         (tw-shoff-b61 (if (not (null fs-tw)) (q-elf (q-patch (q-o-bytes fs-tw) 44 536870912 4)) 'bad))
+         (b61-fails (if (and fs-obj tw-b61 fs-mf)
+                      (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "live-tdrel-b61" od dd fs-o fs-want tw-b61 fs-mf 'on)))
+                      nil))
+         (b63-fails (if (and fs-obj tw-b63 fs-mf)
+                      (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "live-tdrel-b63" od dd fs-o fs-want tw-b63 fs-mf 'on)))
+                      nil))
+         (arun0 (cat (sh/dirname comp) "/alien-run"))
+         (arun1 (cat (sh/dirname st-comp) "/alien-run"))
+         (arun (cond ((sh/file-p arun0) arun0) ((sh/file-p arun1) arun1) (t (q-tool "ALIEN_RUN" '("alien-run") nil))))
+         (abs-q (sh/abs-path (q-script-path)))
+         (cli-ok (and (not (null fs-obj)) (stringp arun) (sh/file-p arun) (sh/file-p abs-q)))
+         (cli-off (if cli-ok
+                    (q-run (list arun abs-q "--obj" fs-o "use_clo=0,leaf_add=2" (cat fs-o ".twin.o") (cat fs-o ".manifest") "--no-function-sections"))
+                    (vec 0 "" "")))
+         (cli-on (if cli-ok
+                   (q-run (list arun abs-q "--obj" fs-o "use_clo=0,leaf_add=2" (cat fs-o ".twin.o") (cat fs-o ".manifest") "--function-sections"))
+                   (vec 1 "" "")))
+         (cli-both-1 (if cli-ok
+                       (q-run (list arun abs-q "--obj" fs-o "use_clo=0,leaf_add=2" (cat fs-o ".twin.o") (cat fs-o ".manifest")
+                                    "--function-sections" "--no-function-sections"))
+                       (vec 0 "" "")))
+         (cli-both-2 (if cli-ok
+                       (q-run (list arun abs-q "--obj" fs-o "use_clo=0,leaf_add=2" (cat fs-o ".twin.o") (cat fs-o ".manifest")
+                                    "--no-function-sections" "--function-sections"))
+                       (vec 0 "" "")))
+         (nc-src (cat dir "/mac_fs_noclo.aln"))
+         (_wnc (write-file nc-src
+                 (cat "(def leaf-a ((x i64)) -> i64 (fx+ x 1))\n"
+                      "(def leaf-b ((x i64)) -> i64 (fx+ x 2))\n"
+                      "(export-c \"leaf_a\" leaf-a ((x i32)) -> i32)\n"
+                      "(export-c \"leaf_b\" leaf-b ((x i32)) -> i32)\n")))
+         (nc-o (cat dir "/mac_fs_noclo.o"))
+         (nc-ok (and (q-build-via comp "xa-compile-air-obj-cli" nc-src "aarch64-apple-darwin" nc-o (list "--function-sections"))
+                     (q-build-via comp "xa-compile-air-obj-cli" nc-src "aarch64-apple-darwin" (cat nc-o ".twin.o") (list "--function-sections" "--leaf-twin-elf"))
+                     (q-build-via comp "xa-compile-air-obj-cli" nc-src "aarch64-apple-darwin" (cat nc-o ".manifest") (list "--function-sections" "--leaf-twin-manifest"))))
+         (nc-tw (if nc-ok (q-read (cat nc-o ".twin.o")) nil))
+         (nc-mf (if nc-ok (q-manifest (cat nc-o ".manifest")) nil))
+         (nc-fails (if (and nc-ok nc-tw nc-mf)
+                     (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "macho fs noclo" od dd nc-o (list (list "leaf_a" 2) (list "leaf_b" 2)) nc-tw nc-mf 'on)))
+                     (list "build failed"))))
+    (q-chk s2 "self-test macho pin: manifest-only non-fs forgery, live .rela.data bit-61/63 wrap, conflicting --obj mode flags (both orders), q-check-macho, and closure-free fs build"
+      (and (pairp k02-fails) (fx= (nth 1 k03-res) 0)
+           (pairp b61-fails) (pairp b63-fails) (null tw-shoff-b61)
+           (fx= (at cli-off 0) 1) (fx= (at cli-on 0) 0)
+           (fx= (at cli-both-1 0) 1) (s/contains (at cli-both-1 1) "conflicting") (s/contains (at cli-both-1 1) "PASS=0 FAIL=1")
+           (fx= (at cli-both-2 0) 1) (s/contains (at cli-both-2 1) "conflicting") (s/contains (at cli-both-2 1) "PASS=0 FAIL=1")
+           nc-ok (not (null nc-tw)) (not (null nc-mf))
+           (fx> (len (vec-ref (q-mf-roots nc-mf (q-o-text nc-tw)) 0)) 1)
+           (null (q-mf-droots nc-mf)) (null (q-mf-droots-list nc-mf)) (null nc-fails)))))
+
+;; Live end-to-end Mach-O `--function-sections`, non-fs, common-mode, `L_`/`Lr_` global-export, and boundary pin tests.
+(def- q-macho-manifest-live-tests (st comp st-comp od dd dir) (!io !fs !fs-ro !exec)
+  (let* (;; Live end-to-end Mach-O `--function-sections` and non-fs builds with 3 closures (`xclo_*`).
+         (fs-src (cat dir "/mac_fs_droots.aln"))
+         (_wfs (write-file fs-src
+                 (cat "(def- h1 ((x i64)) -> i64 (fx+ x 1))\n"
+                      "(def- h2 ((x i64)) -> i64 (fx+ x 2))\n"
+                      "(def- h3 ((x i64)) -> i64 (fx+ x 3))\n"
+                      "(def- ap ((f (fn (i64) i64)) (x i64)) -> i64 (funcall f x))\n"
+                      "(def use-clo ((c i64) (x i64)) -> i64 (ap (cond ((fx= c 0) h1) ((fx= c 1) h2) (t h3)) x))\n"
+                      "(def leaf-add ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+                      "(export-c \"use_clo\" use-clo ((c i32) (x i32)) -> i32)\n"
+                      "(export-c \"leaf_add\" leaf-add ((x i32) (y i32)) -> i32)\n")))
+         (fs-want (list (list "use_clo" 0) (list "leaf_add" 2)))
+         (fs-o (cat dir "/mac_fs_droots.o"))
+         (fs-ok (and (q-build-via comp "xa-compile-air-obj-cli" fs-src "aarch64-apple-darwin" fs-o (list "--function-sections"))
+                     (q-build-via comp "xa-compile-air-obj-cli" fs-src "aarch64-apple-darwin" (cat fs-o ".twin.o") (list "--function-sections" "--leaf-twin-elf"))
+                     (q-build-via comp "xa-compile-air-obj-cli" fs-src "aarch64-apple-darwin" (cat fs-o ".manifest") (list "--function-sections" "--leaf-twin-manifest"))))
+         (fs-obj (if fs-ok (q-read fs-o) nil))
+         (fs-tw (if fs-ok (q-read (cat fs-o ".twin.o")) nil))
+         (fs-mf (if fs-ok (q-manifest (cat fs-o ".manifest")) nil))
+         (fs-fails (if fs-ok (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "macho fs droots" od dd fs-o fs-want fs-tw fs-mf 'on))) (list "build failed")))
+         (fs-off-fails (if fs-ok (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "macho fs off" od dd fs-o fs-want fs-tw fs-mf 'off))) nil))
+         ;; Independently derive exact expected data roots from the ELF twin so a shared-emitter regression dropping cuts dies.
+         (fs-xclos (if fs-tw (q-twin-xclo-syms (q-o-syms fs-tw) nil) nil))
+         (fs-exp-dr (if fs-tw (q-twin-expected-droots fs-tw) nil))
+         (s1 (q-chk st "self-test macho ext: live aarch64-apple-darwin --function-sections with xclo_* emits exact expected (data-roots ...) and primary/N_ALT_ENTRY roles, passes fs='on, fails fs='off"
+               (and fs-ok (not (null fs-obj)) (not (null fs-tw)) (not (null fs-mf))
+                    (not (null (q-mf-droots fs-mf)))
+                    (fx= (len fs-xclos) 3) (fx= (len fs-exp-dr) 5)
+                    (fx= (nth 0 fs-exp-dr) 0) (fx> (nth 1 fs-exp-dr) 0)
+                    (fx= (nth 2 fs-exp-dr) (fx+ (nth 1 fs-exp-dr) 40))
+                    (fx= (nth 3 fs-exp-dr) (fx+ (nth 2 fs-exp-dr) 40))
+                    (fx= (nth 4 fs-exp-dr) (fx+ (nth 3 fs-exp-dr) 40))
+                    (equal (q-mf-droots-list fs-mf) fs-exp-dr)
+                    (q-macho-data-roles-ok-p fs-obj fs-exp-dr)
+                    (q-macho-syms-ndesc-p fs-obj fs-mf fs-xclos 0)
+                    (fx= (q-macho-loc-ndesc fs-obj fs-mf "xa_exports_table") 0)
+                    (fx= (q-macho-loc-ndesc fs-obj fs-mf "rt_ffi_state_root") 512)
+                    (fx= (q-macho-loc-ndesc fs-obj fs-mf "rt_static_roots_start") 512)
+                    (fx= (q-macho-loc-ndesc fs-obj fs-mf "rt_static_roots_end") 512)
+                    (null fs-fails) (pairp fs-off-fails))))
+         ;; Common-mode protected-range negative (both manifest and Mach-O n_desc forged together) + both one-sided controls.
+         (s2 (q-macho-cm-tests s1 od dd dir fs-o fs-obj fs-tw fs-mf fs-want))
+         ;; Live non-`--function-sections` build of the same 3-closure source: must emit no `(data-roots ...)`,
+         ;; keep only offset 0 primary (all xclo_* and xa_exports_table N_ALT_ENTRY), and reject a forged matching pair.
+         (nfs-o (cat dir "/mac_nonfs_droots.o"))
+         (nfs-ok (q-build3 comp "xa-compile-air-obj-cli" fs-src nfs-o))
+         (nfs-obj (if nfs-ok (q-read nfs-o) nil))
+         (nfs-tw (if nfs-ok (q-read (cat nfs-o ".twin.o")) nil))
+         (nfs-mf (if nfs-ok (q-manifest (cat nfs-o ".manifest")) nil))
+         (nfs-xclos (if nfs-tw (q-twin-xclo-syms (q-o-syms nfs-tw) nil) nil))
+         (nfs-fails (if nfs-ok (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "macho nonfs" od dd nfs-o fs-want nfs-tw nfs-mf 'off))) (list "build failed")))
+         (xsym (if (and nfs-ok nfs-tw) (q-twin-data-pfx (q-o-syms nfs-tw) "xclo_") nil))
+         (xoff (if (null xsym) -1 (q-s-off xsym)))
+         (xnm (if (null xsym) "" (q-s-name xsym)))
+         (xidx (if (and nfs-ok nfs-mf (fx> xoff 0)) (q-mf-loc-idx (q-mf-loc nfs-mf) xnm 0) -1))
+         (xslot (if (and nfs-obj nfs-mf (fx>= xidx 0)) (fx+ (q-macho-n-anc nfs-obj nfs-mf) xidx) -1))
+         (fo-p (cat dir "/mac_nonfs_forged.o"))
+         (_wfo (if (fx>= xslot 0) (write-file fo-p (q-macho-patch-ndesc nfs-obj xslot 0)) nil))
+         (fm-p (cat dir "/mac_nonfs_forged.manifest"))
+         (_wfm (if (fx> xoff 0) (write-file fm-p (q-mf-set-droots-txt (read-file (cat nfs-o ".manifest")) (list 0 xoff))) nil))
+         (fm (if (fx> xoff 0) (q-manifest fm-p) nil))
+         (forge-fails (if (and (fx>= xslot 0) (not (null fm)))
+                        (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "nonfs-forged" od dd fo-p fs-want nfs-tw fm 'off)))
+                        nil))
+         (s3 (q-chk s2 "self-test macho ext: non-fs closure build omits (data-roots ...), keeps only offset 0 primary, and rejects forged matching pair under fs='off"
+               (and nfs-ok (not (null nfs-obj)) (not (null nfs-tw)) (not (null nfs-mf))
+                    (fx= (len nfs-xclos) 3) (q-macho-data-roles-ok-p nfs-obj '(0))
+                    (q-macho-syms-ndesc-p nfs-obj nfs-mf nfs-xclos 512)
+                    (fx= (q-macho-loc-ndesc nfs-obj nfs-mf "xa_exports_table") 512)
+                    (null (q-mf-droots nfs-mf)) (null nfs-fails) (fx> xoff 0) (fx>= xslot 0) (not (null fm)) (pairp forge-fails))))
+         ;; Live end-to-end Mach-O build exporting `L_my_fn` and `Lr_my_fn` globals.
+         (lg-src (cat dir "/mac_lglob.aln"))
+         (_wlg (write-file lg-src
+                 (cat "(def f1 ((x i64)) -> i64 (fx+ x 1))\n"
+                      "(def f2 ((x i64)) -> i64 (fx+ x 2))\n"
+                      "(export-c \"L_my_fn\" f1 ((x i32)) -> i32)\n"
+                      "(export-c \"Lr_my_fn\" f2 ((x i32)) -> i32)\n")))
+         (lg-o (cat dir "/mac_lglob.o"))
+         (lg-ok (q-build3 comp "xa-compile-air-obj-cli" lg-src lg-o))
+         (lg-fails (if lg-ok (cdr (cddr (q-gate-obj-ex (list 0 0 'quiet) "macho L_my_fn" od dd lg-o (list (list "L_my_fn" 2) (list "Lr_my_fn" 2))
+                                          (q-read (cat lg-o ".twin.o")) (q-manifest (cat lg-o ".manifest")) 'off)))
+                     (list "build failed")))
+         (s4 (q-chk s3 "self-test macho ext: live aarch64-apple-darwin exporting L_my_fn & Lr_my_fn passes full Mach-O gate with primary roles"
+               (and lg-ok (null lg-fails)
+                    (q-ndesc-alt-p (q-read lg-o) "_L_my_fn" nil)
+                    (q-ndesc-alt-p (q-read lg-o) "_Lr_my_fn" nil)))))
+    (q-droots-pin-tests s4 comp st-comp od dd dir fs-o fs-obj fs-tw fs-mf fs-want nfs-o nfs-tw fm)))
+
+;; Self-test regressions for Mach-O `--function-sections` `(data-roots ...)` independent validation, exact local vs
+;; global candidate root filters (`q-loc-root-p` / `q-glob-root-p`), linear `O(T + R)` `q-pred-b26`, BSS isolation,
+;; live common-mode/one-sided controls, and boundary pin checks.
+(def- q-macho-manifest-ext-tests (st comp st-comp od dd dir) (!io !fs !fs-ro !exec)
+  (let ((s1 (q-macho-manifest-unit-tests st dir)))
+    (q-macho-manifest-live-tests s1 comp st-comp od dd dir)))
 
 ;; ---- Two-export Apple negative control re-emitted from the alternate catch-depth branch (Test #12, Sol R9-1, R2-M4) ----
 

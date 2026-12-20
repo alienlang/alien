@@ -8,7 +8,7 @@
 (module qualify_lib
   (import sh :as sh)
   (import str :as s)
-  (export q-chk q-run q-tool q-tool-scan q-u q-u-loop q-sx q-cstr q-nul q-bytes q-bytes-loop q-le q-le-list q-patch
+  (export q-chk q-run q-tool q-tool-scan q-u q-u-loop q-u64 q-s64 q-sx q-cstr q-nul q-bytes q-bytes-loop q-le q-le-list q-patch
           q-insert q-hex q-hex-loop q-x q-x-loop q-in q-nth-or q-up q-o-fmt q-o-isa q-o-bytes q-o-toff q-o-tsz q-o-foff q-o-foff-span q-o-subsec-bounds
           q-o-syms q-o-meta q-o-rels q-o-extra q-o-text q-s-name q-s-bind q-s-sec q-s-off q-s-size q-s-type q-s-ndesc
           q-s-ntype q-s-idx q-read q-elf-shdrs q-elf-sh-loop q-elf-sh-names q-sec-idx q-sec-count q-elf
@@ -30,14 +30,14 @@
           q-orphan-loop q-rec-owns q-coff-sec q-coff-sec-loop q-pdata q-pdata-loop q-pd-rel q-pd-rel-ok-p q-xdata
           q-xdata-loop q-codes q-predict-unw q-code-off q-flatten-codes q-pro-codes q-alloc-code q-reg-num
           q-check-pdata q-pdata-recs q-pdata-ranges q-pd-hits q-pd-one-ok q-manifest q-mf-loc q-mf-glob q-mf-ext
-          q-mf-rel q-mf-pads q-mf-pad-map q-mf-drels q-mf-sect-al q-mf-alpts q-mf-allow q-mf-roots
+          q-mf-rel q-mf-pads q-mf-pad-map q-mf-drels q-mf-sect-al q-mf-alpts q-mf-allow q-mf-droots q-mf-droots-list q-mf-roots
           q-macho-stream-bad q-macho-ntype-bad q-a64-term-p q-a64-tgt q-roots
           q-roots-ex q-roots-full q-cands-set q-any-unaligned q-spans q-min q-max q-merge-spans q-merge-span-runs q-sort-span-runs
-          q-sort-spans q-adv-spans q-sweep-roots q-floor q-predict-macho q-text-offs q-relo-map q-gpos q-ord q-anchors
+          q-sort-spans q-adv-spans q-sweep-roots q-floor q-predict-macho q-text-offs q-glob-text-offs q-glob-root-p q-loc-root-p q-relo-map q-gpos q-ord q-anchors
           q-sec-has
           q-anc-prim q-anc-offsym q-slot-of q-root-p q-pred-locals q-pred-globals q-pred-exts q-uniq-strs q-sort-strs
           q-ssort q-sins q-str-cmp q-str-cmp-rev q-pred-b26 q-g-renames q-dw-subprograms q-paren-hex q-quoted
-          q-proj-names q-gl-spell q-loc-spell q-g-ren-loop q-sub-at q-check-macho q-all-macho-fields-ok
+          q-proj-names q-gl-spell q-loc-spell q-g-ren-loop q-sub-at q-droots-bad q-check-macho q-check-macho-ex q-all-macho-fields-ok
           q-twin-text-bad q-rel-by-off q-twin-words q-unrel-target q-field-mask q-macho-inv-bad q-macho-rels-bad
           q-first-diff q-sort-rel-keys q-mf-kind-type q-mf-slot q-mf-slot-loop q-mf-rel-keys q-mf-rel-keys-loop
           q-b26-keys q-macho-rel-keys q-rel-key q-twin-inv-bad q-mf-names q-fixed4-ok-p q-secsym-p q-elf-private-p
@@ -72,10 +72,24 @@
       ((sh/file-p (car fbs)) (car fbs))
       (t (q-tool-scan nil (cdr fbs)))))
 
-  ;; Little-endian unsigned n-byte value of string b at off.
+  ;; Little-endian unsigned n-byte value of string b at off (fast fixnum path for 1..4 byte fields).
   (def q-u (b off n) (q-u-loop b off (fx- n 1) 0))
   (def q-u-loop (b off i acc)
     (if (fx< i 0) acc (q-u-loop b off (fx- i 1) (fxor (fxshl acc 8) (byte b (fx+ off i))))))
+
+  ;; Exact little-endian unsigned 64-bit integer at byte offset `off` of `b` (no 61-bit fixnum wrapping).
+  (def q-u64 (b off)
+    (let ((lo (q-u b off 4)) (hi (q-u b (fx+ off 4) 4)))
+      (if (fx= hi 0) lo (+ (* hi 4294967296) lo))))
+
+  ;; Exact little-endian signed 64-bit integer at byte offset `off` of `b` (no fixnum overflow).
+  (def q-s64 (b off)
+    (let ((lo (q-u b off 4))
+          (hi (q-u b (fx+ off 4) 4)))
+      (cond
+        ((fx>= hi 2147483648) (+ (* (fx- hi 4294967296) 4294967296) lo))
+        ((fx= hi 0) lo)
+        (t (+ (* hi 4294967296) lo)))))
 
   ;; Sign-extend an n-bit value.
   (def q-sx (v bits) (if (or (fx>= bits 64) (fx< v (fxshl 1 (fx- bits 1)))) v (fx- v (fxshl 1 bits))))
@@ -194,17 +208,21 @@
 
   ;; Section headers: list of #(name type off size link info entsize flags addr addralign).
   (def q-elf-shdrs (b)
-    (let* ((shoff (q-u b 40 8)) (shn (q-u b 60 2)) (stri (q-u b 62 2))
-           (raw (q-elf-sh-loop b shoff shn 0 nil))
-           (stroff (vec-ref (nth stri raw) 2)))
-      (q-elf-sh-names b raw stroff nil)))
+    (let* ((shoff (q-u64 b 40)) (shn (q-u b 60 2)) (stri (q-u b 62 2)))
+      (if (or (> (+ shoff (* shn 64)) (len b)) (fx>= stri shn))
+        nil
+        (let* ((raw (q-elf-sh-loop b shoff shn 0 nil))
+               (stroff (vec-ref (nth stri raw) 2)))
+          (if (>= stroff (len b))
+            nil
+            (q-elf-sh-names b raw stroff nil))))))
   (def q-elf-sh-loop (b shoff n i acc)
     (if (fx>= i n)
       (reverse acc)
       (let ((p (fx+ shoff (fx* i 64))))
         (q-elf-sh-loop b shoff n (fx+ i 1)
-          (cons (vec (q-u b p 4) (q-u b (fx+ p 4) 4) (q-u b (fx+ p 24) 8) (q-u b (fx+ p 32) 8) (q-u b (fx+ p 40) 4)
-                  (q-u b (fx+ p 44) 4) (q-u b (fx+ p 56) 8) (q-u b (fx+ p 8) 8) (q-u b (fx+ p 16) 8) (q-u b (fx+ p 48) 8))
+          (cons (vec (q-u b p 4) (q-u b (fx+ p 4) 4) (q-u64 b (fx+ p 24)) (q-u64 b (fx+ p 32)) (q-u b (fx+ p 40) 4)
+                  (q-u b (fx+ p 44) 4) (q-u64 b (fx+ p 56)) (q-u64 b (fx+ p 8)) (q-u64 b (fx+ p 16)) (q-u64 b (fx+ p 48)))
                 acc)))))
   (def q-elf-sh-names (b raw stroff acc)
     (if (null raw)
@@ -266,7 +284,7 @@
     (if (fx>= i n) acc
       (let ((p (fx+ off (fx* i 24))))
         (q-elf-rels-shifted b off n base (fx+ i 1)
-          (cons (vec (fx+ base (q-u b p 8)) (fxand (q-u b (fx+ p 8) 8) 4294967295) (q-u b (fx+ p 12) 4) (q-u b (fx+ p 16) 8) 0) acc)))))
+          (cons (vec (+ base (q-u64 b p)) (q-u b (fx+ p 8) 4) (q-u b (fx+ p 12) 4) (q-s64 b (fx+ p 16)) 0) acc)))))
 
   (def q-elf (b)
     (let* ((shs (q-elf-shdrs b))
@@ -331,14 +349,14 @@
              (base (cond ((has tmap shn) (get tmap shn)) ((has dmap shn) (get dmap shn)) (t 0))))
         (q-elf-syms b off n stroff ti shs tmap dmap (fx+ i 1)
           (cons (vec (q-cstr b (fx+ stroff (q-u b p 4))) (cond ((fx= shn 0) 'undef) ((fx= bind 0) 'local) (t 'global))
-                  (q-elf-seckind shs shn ti tmap dmap) (fx+ base (q-u b (fx+ p 8) 8)) (q-u b (fx+ p 16) 8) (fxand info 15) shn -1 i)
+                  (q-elf-seckind shs shn ti tmap dmap) (+ base (q-u64 b (fx+ p 8))) (q-u64 b (fx+ p 16)) (fxand info 15) shn -1 i)
                 acc)))))
   (def q-elf-rels (b off n i acc)
     (if (fx>= i n)
       (reverse acc)
       (let ((p (fx+ off (fx* i 24))))
         (q-elf-rels b off n (fx+ i 1)
-          (cons (vec (q-u b p 8) (fxand (q-u b (fx+ p 8) 8) 4294967295) (q-u b (fx+ p 12) 4) (q-u b (fx+ p 16) 8) 0) acc)))))
+          (cons (vec (q-u64 b p) (q-u b (fx+ p 8) 4) (q-u b (fx+ p 12) 4) (q-s64 b (fx+ p 16)) 0) acc)))))
 
   ;; ---- COFF ----
 
@@ -415,20 +433,20 @@
       (reverse acc)
       (let ((q (fx+ p (fx* i 80))))
         (q-macho-secs b p n (fx+ i 1)
-          (cons (vec (cat (q-cstr (sub b (fx+ q 16) (fx+ q 32)) 0) "," (q-cstr (sub b q (fx+ q 16)) 0)) (q-u b (fx+ q 32) 8) (q-u b (fx+ q 40) 8)
+          (cons (vec (cat (q-cstr (sub b (fx+ q 16) (fx+ q 32)) 0) "," (q-cstr (sub b q (fx+ q 16)) 0)) (q-u64 b (fx+ q 32)) (q-u64 b (fx+ q 40))
                   (q-u b (fx+ q 48) 4) (q-u b (fx+ q 52) 4) (q-u b (fx+ q 56) 4) (q-u b (fx+ q 60) 4) (q-u b (fx+ q 64) 4)
                   (q-u b (fx+ q 68) 4) (q-u b (fx+ q 72) 4) (q-u b (fx+ q 76) 4))
                 acc)))))
   (def q-macho-syms (b off n stroff secs i acc)
     (if (fx>= i n)
       (reverse acc)
-      (let* ((q (fx+ off (fx* i 16))) (ty (byte b (fx+ q 4))) (sect (byte b (fx+ q 5))) (val (q-u b (fx+ q 8) 8))
+      (let* ((q (fx+ off (fx* i 16))) (ty (byte b (fx+ q 4))) (sect (byte b (fx+ q 5))) (val (q-u64 b (fx+ q 8)))
              (sh (if (and (fx> sect 0) (fx<= sect (len secs))) (nth (fx- sect 1) secs) nil))
              (sn (if (null sh) "" (vec-ref sh 0))))
         (q-macho-syms b off n stroff secs (fx+ i 1)
           (cons (vec (q-cstr b (fx+ stroff (q-u b q 4))) (cond ((fx= (fxand ty 14) 0) 'undef) ((fx= (fxand ty 1) 1) 'global) (t 'local))
                   (cond ((null sh) nil) ((equal sn "__TEXT,__text") 'text) ((equal sn "__TEXT,__const") 'rodata) ((equal sn "__DATA,__data") 'data) ((equal sn "__DATA,__bss") 'bss) (t 'other))
-                  (if (null sh) val (fx- val (vec-ref sh 1))) val -1 (q-u b (fx+ q 6) 2) ty i)
+                  (if (null sh) val (- val (vec-ref sh 1))) val -1 (q-u b (fx+ q 6) 2) ty i)
                 acc)))))
   ;; Relocations: #(r_address type symnum addend word1), ADDEND payloads folded into the following PAGE21/PAGEOFF12.
   (def q-macho-rels (b off n i pend acc)
@@ -831,7 +849,7 @@
       ((null y) "bad")
       ((eq (q-s-bind y) 'undef) (cat "ext:" (q-cname o y) "+" (str d)))
       ((null (q-s-sec y)) "bad")
-      (t (cat (str (q-s-sec y)) "+" (str (fx+ (q-s-off y) d))))))
+      (t (cat (str (q-s-sec y)) "+" (str (+ (q-s-off y) d))))))
 
   ;; Canonical target and validity of relocation r on instruction i: `(target . ok)`, with the format-exact field rules
   ;; (x86-64 field inside the instruction ending at or before next_pc; COFF `next_pc - P == 4 + k`; Mach-O fields).
@@ -840,8 +858,8 @@
       (cond
         ((eq fmt 'elf)
          (if (equal (q-o-isa o) "x86-64")
-           (cons (q-canon o y (fx+ (q-sx (vec-ref r 3) 64) (fx- nx p))) (and (q-in ty '(2 4)) (fx> p a) (fx<= (fx+ p 4) nx)))
-           (cons (q-canon o y (q-sx (vec-ref r 3) 64)) (and (fx= p a) (q-a64-elf-field-ok-p ty (q-u text a 4))))))
+           (cons (q-canon o y (+ (q-sx (vec-ref r 3) 64) (fx- nx p))) (and (q-in ty '(2 4)) (> p a) (<= (+ p 4) nx)))
+           (cons (q-canon o y (q-sx (vec-ref r 3) 64)) (and (= p a) (q-a64-elf-field-ok-p ty (q-u text a 4))))))
         ((eq fmt 'coff)
          (cons (q-canon o y (vec-ref r 3)) (and (fx>= ty 4) (fx<= ty 9) (fx= (fx- nx p) (fx+ 4 (fx- ty 4))) (fx> p a))))
         (t (q-macho-rel-target o text i r y)))))
@@ -1431,28 +1449,52 @@
   ;; 9. Mach-O: relocation stream, raw symbol fields, twin, manifest, inventory, atom roles
   ;; ===============================================================================================================
 
-  ;; Manifest `#(locals globals exts trelocs pad-ends drelocs sect-al alpts allow-m)` parsed from `--leaf-twin-manifest`, or nil.
+  ;; Manifest `#(locals globals exts trelocs pad-ends drelocs sect-al alpts allow-m droot-m droot-list)` parsed from
+  ;; `--leaf-twin-manifest`, or nil if malformed (including duplicate or invalid `(data-roots ...)` tags).
   (def q-manifest (path) (!fs-ro)
     (let ((f (car (parse-lisp (read-file path)))))
       (if (and (pairp f) (equal (str (car f)) "alien-leaf-manifest") (equal (nth 1 f) 1))
-        (let ((ex (q-mf-extras (q-mf-drop f 6) (map) nil 16 nil nil)))
-          (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f))
-               (vec-ref ex 0) (vec-ref ex 1) (vec-ref ex 2) (vec-ref ex 3) (vec-ref ex 4)))
+        (let ((ex (q-mf-extras (q-mf-drop f 6) (map) nil 16 nil nil 'none)))
+          (if (null ex)
+            nil
+            (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f))
+                 (vec-ref ex 0) (vec-ref ex 1) (vec-ref ex 2) (vec-ref ex 3) (vec-ref ex 4) (vec-ref ex 5) (vec-ref ex 6))))
         nil)))
   ;; Drop the first k elements of xs in O(k).
   (def q-mf-drop (xs k) (if (or (fx<= k 0) (null xs)) xs (q-mf-drop (cdr xs) (fx- k 1))))
-  ;; Parse optional trailing tagged manifest sections (`pad-ends`, `drelocs`, `text-align`, `allow-roots`) in any order.
-  (def q-mf-extras (xs pads drels sal alpts allow)
+  ;; Parse and validate canonical `(data-roots 0 r1 r2 ...)`: strictly ascending 8-aligned integers < 2 GiB
+  ;; starting at 0 with >= 2 entries. Returns `(droot-map . droot-list)` or `'bad`.
+  (def- q-mf-parse-droots (xs)
+    (if (and (pairp xs) (numberp (car xs)) (= (car xs) 0) (pairp (cdr xs)))
+      (q-mf-parse-droots-loop (cdr xs) 0 (put (map) 0 t) (list 0))
+      'bad))
+  ;; Tail-recursive parser for remaining `(data-roots ...)` offsets strictly above `prev`, returning `(map . list)` or `'bad`.
+  (def- q-mf-parse-droots-loop (xs prev m acc)
+    (cond
+      ((null xs) (cons m (reverse acc)))
+      ((not (pairp xs)) 'bad)
+      (t (let ((x (car xs)))
+           (if (and (numberp x) (> x prev) (< x 2147483648) (fx= (fxand x 7) 0))
+             (q-mf-parse-droots-loop (cdr xs) x (put m x t) (cons x acc))
+             'bad)))))
+  ;; Parse optional trailing tagged manifest sections (`pad-ends`, `drelocs`, `text-align`, `allow-roots`, `data-roots`)
+  ;; in any order; fails closed (returns nil) on duplicate or malformed `(data-roots ...)`.
+  (def q-mf-extras (xs pads drels sal alpts allow droots)
     (if (null xs)
-      (vec pads drels sal alpts allow)
+      (vec pads drels sal alpts allow (if (pairp droots) (car droots) nil) (if (pairp droots) (cdr droots) nil))
       (let* ((it (car xs)) (tag (if (pairp it) (str (car it)) "")))
         (cond
-          ((equal tag "pad-ends") (q-mf-extras (cdr xs) (q-mf-pad-map (cdr it) pads) drels sal alpts allow))
-          ((equal tag "drelocs") (q-mf-extras (cdr xs) pads (cdr it) sal alpts allow))
+          ((equal tag "pad-ends") (q-mf-extras (cdr xs) (q-mf-pad-map (cdr it) pads) drels sal alpts allow droots))
+          ((equal tag "drelocs") (q-mf-extras (cdr xs) pads (cdr it) sal alpts allow droots))
           ((and (equal tag "text-align") (pairp (cdr it)) (numberp (cadr it)))
-           (q-mf-extras (cdr xs) pads drels (cadr it) (q-mf-alpts-parse (cddr it) nil) allow))
-          ((equal tag "allow-roots") (q-mf-extras (cdr xs) pads drels sal alpts (q-mf-allow-map (cdr it) (map))))
-          (t (q-mf-extras (cdr xs) pads drels sal alpts allow))))))
+           (q-mf-extras (cdr xs) pads drels (cadr it) (q-mf-alpts-parse (cddr it) nil) allow droots))
+          ((equal tag "allow-roots") (q-mf-extras (cdr xs) pads drels sal alpts (q-mf-allow-map (cdr it) (map)) droots))
+          ((equal tag "data-roots")
+           (if (not (eq droots 'none))
+             nil
+             (let ((dr (q-mf-parse-droots (cdr it))))
+               (if (eq dr 'bad) nil (q-mf-extras (cdr xs) pads drels sal alpts allow dr)))))
+          (t (q-mf-extras (cdr xs) pads drels sal alpts allow droots))))))
   ;; Populate `{entry_off -> pad_bytes}` map from `(pad-ends ...)` entries.
   (def q-mf-pad-map (ps m) (if (null ps) m (q-mf-pad-map (cdr ps) (put m (nth 0 (car ps)) (nth 1 (car ps))))))
   ;; Convert ascending `(pos req)` list from `(text-align ...)` into `(pos . req)` pairs preserving ascending order.
@@ -1475,6 +1517,10 @@
   (def q-mf-alpts (mf) (if (fx> (vec-len mf) 7) (vec-ref mf 7) nil))
   ;; Optional `{off -> t}` equivalence-class allow-list of manifest mf, or nil (no restriction) when absent.
   (def q-mf-allow (mf) (if (fx> (vec-len mf) 8) (vec-ref mf 8) nil))
+  ;; Optional `{off -> t}` splittable `__DATA,__data` atom roots of manifest mf (under `--function-sections`), or nil.
+  (def q-mf-droots (mf) (if (fx> (vec-len mf) 9) (vec-ref mf 9) nil))
+  ;; Optional strictly ascending `(0 r1 ...)` list of `__DATA,__data` atom roots of manifest mf, or nil.
+  (def q-mf-droots-list (mf) (if (fx> (vec-len mf) 10) (vec-ref mf 10) nil))
 
   ;; Relocation stream rules: every r_address 4-aligned inside `__text`, at most one non-ADDEND relocation per address,
   ;; and each ADDEND nonzero and directly before a PAGE21 / PAGEOFF12 at its address. Reason or nil.
@@ -1680,7 +1726,7 @@
   ;; Compute `#(roots cands)` for manifest `mf` and twin text `text` (O(C log C) candidate sort + linear `q-roots-full`).
   (def q-mf-roots (mf text)
     (let* ((locs (q-mf-loc mf)) (globs (q-mf-glob mf)) (trels (q-mf-rel mf))
-           (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append locs globs) (len text) nil)))))
+           (cands (q-sort-uniq (q-append (list 0) (q-text-offs locs (len text) (q-glob-text-offs globs (len text) nil))))))
       (q-roots-full text cands (q-relo-map trels (map)) (q-mf-pads mf) locs globs trels
         (q-mf-drels mf) (q-mf-allow mf) (q-mf-alpts mf) (q-mf-sect-al mf))))
   (def q-any-unaligned (xs) (cond ((null xs) nil) ((not (fx= (fxand (car xs) 3) 0)) t) (t (q-any-unaligned (cdr xs)))))
@@ -1742,31 +1788,49 @@
   ;; in slot order, plus the predicted synthesized BRANCH26 relocations `(pc . slot)`. secsz = (text data bss) sizes,
   ;; bases = (0 data-addr bss-addr); renames = map slot -> `_<N>` spelling for a `-g` object (else empty).
   (def q-predict-macho (mf text secsz bases renames)
+    (q-predict-macho-rr mf text secsz bases renames (q-mf-roots mf text)))
+  ;; Core implementation of `q-predict-macho` reusing precomputed `#(roots cands)` `rr` to avoid recomputing `q-mf-roots`.
+  (def- q-predict-macho-rr (mf text secsz bases renames rr)
     (let* ((locs (q-mf-loc mf)) (globs (q-mf-glob mf))
            (relo (q-relo-map (q-mf-rel mf) (map)))
-           (rr (q-mf-roots mf text)) (roots (vec-ref rr 0)) (cands (vec-ref rr 1))
+           (roots (vec-ref rr 0)) (cands (vec-ref rr 1))
            (need-b26 (fx> (len roots) 1))
+           (troot-m (q-cands-set roots (map)))
+           (droot-m (if need-b26 (q-mf-droots mf) nil))
            (gpos (q-gpos globs (map)))
            (anc (q-anchors 1 secsz bases (q-append locs globs) 0 nil))
            (n-anc (len anc))
            (st0 (vec (q-anc-prim anc (map)) (q-anc-offsym anc need-b26 (map))))
-           (lr (q-pred-locals locs n-anc bases roots secsz gpos st0 renames nil))
-           (gr (q-pred-globals globs (fx+ n-anc (len locs)) bases roots secsz (car lr) nil))
+           (lr (q-pred-locals locs n-anc bases troot-m droot-m secsz gpos st0 renames nil))
+           (gr (q-pred-globals globs (fx+ n-anc (len locs)) bases troot-m droot-m secsz (car lr) nil))
            (exts (q-sort-strs (q-uniq-strs (q-mf-ext mf) nil)))
            (er (q-pred-exts exts (fx+ (fx+ n-anc (len locs)) (len globs)) nil))
            (syms (q-append anc (q-append (cdr lr) (q-append (cdr gr) er))))
            (offsym (vec-ref (car gr) 1)))
-      (vec syms (if need-b26 (q-pred-b26 text 0 (len text) relo roots cands offsym nil) nil) roots)))
-  ;; Atom candidate offsets: text symbols that name a top-level function (not `.L*`/debug `xdbg_*` labels, exact
-  ;; switch arms `xjta_`/`xjtb_`/`xjtd_`, leaf `xa_lf_*`, EH `__xa_exp_eh_*`, or `Lr*`/`L_*` assembler locals).
+      (vec syms (if need-b26 (q-pred-b26 text 0 (len text) relo roots (q-cands-set cands (map)) offsym nil) nil) roots)))
+  ;; Collect local `'text` candidate atom offsets in `[0, tsz)` matching `xa-macho-collect-text-cands` (`q-loc-root-p`).
   (def q-text-offs (ss tsz acc)
     (cond ((null ss) acc)
-          ((and (equal (str (nth 1 (car ss))) "text") (fx>= (nth 2 (car ss)) 0) (fx< (nth 2 (car ss)) tsz) (q-fn-root-p (str (nth 0 (car ss)))))
+          ((and (equal (str (nth 1 (car ss))) "text") (fx>= (nth 2 (car ss)) 0) (fx< (nth 2 (car ss)) tsz) (q-loc-root-p (str (nth 0 (car ss)))))
            (q-text-offs (cdr ss) tsz (cons (nth 2 (car ss)) acc)))
           (t (q-text-offs (cdr ss) tsz acc))))
-  (def q-fn-root-p (nm)
-    (not (or (fx= (len nm) 0) (s/starts-with nm ".") (s/starts-with nm "xjta_") (s/starts-with nm "xjtb_") (s/starts-with nm "xjtd_")
-             (s/starts-with nm "xdbg_") (s/starts-with nm "xa_lf_") (s/starts-with nm "__xa_exp_eh_") (s/starts-with nm "Lr") (s/starts-with nm "L_"))))
+  ;; Collect global `'text` candidate atom offsets in `[0, tsz)` matching `xa-macho-collect-glob-text-cands` (`q-glob-root-p`).
+  (def q-glob-text-offs (ss tsz acc)
+    (cond ((null ss) acc)
+          ((and (equal (str (nth 1 (car ss))) "text") (fx>= (nth 2 (car ss)) 0) (fx< (nth 2 (car ss)) tsz) (q-glob-root-p (str (nth 0 (car ss)))))
+           (q-glob-text-offs (cdr ss) tsz (cons (nth 2 (car ss)) acc)))
+          (t (q-glob-text-offs (cdr ss) tsz acc))))
+  ;; Exact mirror of `xa-dw-fn-label-p` (for global text candidates).
+  (def q-glob-root-p (nm)
+    (not (or (fx= (len nm) 0) (s/starts-with nm ".") (s/starts-with nm "xjta_") (s/starts-with nm "xjtb_")
+             (s/starts-with nm "xjtd_") (s/starts-with nm "xdbg_"))))
+  ;; Exact mirror of `xa-be-a64-fn-root-lbl-p` (for local text candidates: excludes `xa_lf_*`, `__xa_exp_eh_*`, `Lr[0-9]*`).
+  (def q-loc-root-p (nm)
+    (and (q-glob-root-p nm)
+         (not (s/starts-with nm "xa_lf_"))
+         (not (s/starts-with nm "__xa_exp_eh_"))
+         (not (and (fx>= (len nm) 3) (fx= (byte nm 0) 76) (fx= (byte nm 1) 114)
+                   (let ((c (byte nm 2))) (and (fx>= c 48) (fx<= c 57)))))))
   (def q-relo-map (rs m) (if (null rs) m (q-relo-map (cdr rs) (put m (nth 0 (car rs)) t))))
   (def q-gpos (gs m) (if (null gs) m (q-gpos (cdr gs) (put m (cat (str (nth 1 (car gs))) ":" (str (nth 2 (car gs)))) t))))
   (def q-ord (sec has-ro)
@@ -1799,25 +1863,36 @@
   (def q-anc-offsym (anc need m)
     (cond ((null anc) m) ((and need (fx= (vec-ref (car anc) 2) 1)) (put m 0 (q-slot-of (vec-ref (car anc) 0)))) (t (q-anc-offsym (cdr anc) need m))))
   (def q-slot-of (sp) (string-to-number (sub sp 5 (len sp))))
-  (def q-root-p (ord off roots tsz) (if (fx= ord 1) (if (fx= tsz 0) (fx= off 0) (q-in off roots)) (fx= off 0)))
+  ;; Exact mirror of `xa-macho-atom-root-p` (O(1) via `troot-m` and optional `--function-sections` `droot-m`).
+  (def q-root-p (ord off troot-m droot-m has-ro tsz dsz)
+    (cond
+      ((fx= ord 1) (if (fx= tsz 0) (fx= off 0) (has troot-m off)))
+      ((and (not (null droot-m)) (fx= ord (if has-ro 3 2)))
+       (if (fx= dsz 0) (fx= off 0) (has droot-m off)))
+      (t (fx= off 0))))
   ;; Locals: state #(prim-used offsym); entries `#(spelling 14 ord ndesc value name kind slot)`.
-  (def q-pred-locals (ls idx bases roots secsz gpos st renames acc)
+  (def q-pred-locals (ls idx bases troot-m droot-m secsz gpos st renames acc)
     (if (null ls)
       (cons st (reverse acc))
-      (let* ((l (car ls)) (ord (q-ord (nth 1 l) (fx= (len secsz) 4))) (off (nth 2 l)) (pk (cat (str ord) ":" (str off)))
-             (prim (and (fx> ord 0) (q-root-p ord off roots (nth 0 secsz)) (not (has gpos (cat (str (nth 1 l)) ":" (str off)))) (not (has (vec-ref st 0) pk))))
+      (let* ((has-ro (fx= (len secsz) 4)) (l (car ls)) (ord (q-ord (nth 1 l) has-ro)) (off (nth 2 l))
+             (pk (cat (str ord) ":" (str off)))
+             (prim (and (fx> ord 0) (q-root-p ord off troot-m droot-m has-ro (nth 0 secsz) (nth (if has-ro 2 1) secsz))
+                        (not (has gpos (cat (str (nth 1 l)) ":" (str off)))) (not (has (vec-ref st 0) pk))))
              (os (vec-ref st 1))
              (os1 (if (and (fx= ord 1) (not (has os off))) (put os off idx) os))
              (sp (if (has renames idx) (get renames idx) (cat "l_xa_" (str idx)))))
-        (q-pred-locals (cdr ls) (fx+ idx 1) bases roots secsz gpos (vec (if prim (put (vec-ref st 0) pk t) (vec-ref st 0)) os1) renames
+        (q-pred-locals (cdr ls) (fx+ idx 1) bases troot-m droot-m secsz gpos (vec (if prim (put (vec-ref st 0) pk t) (vec-ref st 0)) os1) renames
           (cons (vec sp 14 ord (if prim 0 512) (if (fx> ord 0) (fx+ (nth (fx- ord 1) bases) off) -1) (nth 0 l) (str (nth 3 l)) idx) acc)))))
-  (def q-pred-globals (gs idx bases roots secsz st acc)
+  ;; Globals: state #(prim-used offsym); entries `#(spelling 15 ord ndesc value name kind slot)`.
+  (def q-pred-globals (gs idx bases troot-m droot-m secsz st acc)
     (if (null gs)
       (cons st (reverse acc))
-      (let* ((g (car gs)) (ord (q-ord (nth 1 g) (fx= (len secsz) 4))) (off (nth 2 g)) (pk (cat (str ord) ":" (str off)))
-             (prim (and (fx> ord 0) (q-root-p ord off roots (nth 0 secsz)) (not (has (vec-ref st 0) pk))))
+      (let* ((has-ro (fx= (len secsz) 4)) (g (car gs)) (ord (q-ord (nth 1 g) has-ro)) (off (nth 2 g))
+             (pk (cat (str ord) ":" (str off)))
+             (prim (and (fx> ord 0) (q-root-p ord off troot-m droot-m has-ro (nth 0 secsz) (nth (if has-ro 2 1) secsz))
+                        (not (has (vec-ref st 0) pk))))
              (os (vec-ref st 1)) (os1 (if (and (fx= ord 1) (or prim (not (has os off)))) (put os off idx) os)))
-        (q-pred-globals (cdr gs) (fx+ idx 1) bases roots secsz (vec (if prim (put (vec-ref st 0) pk t) (vec-ref st 0)) os1)
+        (q-pred-globals (cdr gs) (fx+ idx 1) bases troot-m droot-m secsz (vec (if prim (put (vec-ref st 0) pk t) (vec-ref st 0)) os1)
           (cons (vec (cat "_" (nth 0 g)) 15 ord (if prim 0 512) (if (fx> ord 0) (fx+ (nth (fx- ord 1) bases) off) -1) (nth 0 g) (str (nth 3 g)) idx) acc)))))
   (def q-pred-exts (es idx acc) (if (null es) (reverse acc) (q-pred-exts (cdr es) (fx+ idx 1) (cons (vec (cat "_" (car es)) 1 0 0 0 (car es) "ext" idx) acc))))
   (def q-uniq-strs (xs acc) (cond ((null xs) (reverse acc)) ((q-in (car xs) acc) (q-uniq-strs (cdr xs) acc)) (t (q-uniq-strs (cdr xs) (cons (car xs) acc)))))
@@ -1829,14 +1904,33 @@
     (cond ((equal a b) 0) ((fx< (len a) (len b)) -1) ((fx> (len a) (len b)) 1) (t (q-str-cmp-rev a b (fx- (len a) 1)))))
   (def q-str-cmp-rev (a b i)
     (cond ((fx< i 0) 0) ((fx< (byte a i) (byte b i)) -1) ((fx> (byte a i) (byte b i)) 1) (t (q-str-cmp-rev a b (fx- i 1)))))
-  ;; Synthesized BRANCH26: every unrelocated b/bl to a candidate in another atom, `(pc . slot)` ascending.
+  ;; O(log R) floor query on strictly ascending `i64-vec` `rv`, returning largest element `<= x` or `-1`.
+  (def- q-i64v-floor (rv x lo hi best)
+    (if (fx> lo hi) best
+      (let* ((m (fxshr (fx+ lo hi) 1)) (v (i64-vec-ref rv m)))
+        (if (fx<= v x) (q-i64v-floor rv x (fx+ m 1) hi v) (q-i64v-floor rv x lo (fx- m 1) best)))))
+  ;; Linear O(T + R) suffix walk over ascending text roots `[cur, nxt)` with remaining suffix `tail`: a validated
+  ;; candidate branch target `tg` lies in another atom iff `tg < cur` or `tg >= nxt` (using `tsz` as final bound).
+  (def- q-pred-b26-loop (text pc tsz relo cur nxt tail cands offsym acc)
+    (cond
+      ((fx> (fx+ pc 4) tsz) (reverse acc))
+      ((and (pairp tail) (fx>= pc nxt))
+       (let ((t1 (cdr tail)))
+         (q-pred-b26-loop text pc tsz relo nxt (if (pairp t1) (car t1) tsz) t1 cands offsym acc)))
+      (t
+       (let* ((w (q-u text pc 4)) (bt (if (has relo pc) nil (q-a64-tgt w pc)))
+              (hit (and (not (null bt)) (eq (car bt) 'b)
+                        (let ((tg (cdr bt)))
+                          (and (fx>= tg 0) (fx< tg tsz) (has cands tg) (or (fx< tg cur) (fx>= tg nxt)))))))
+         (q-pred-b26-loop text (fx+ pc 4) tsz relo cur nxt tail cands offsym
+           (if hit (cons (cons pc (get offsym (cdr bt))) acc) acc))))))
+  ;; Synthesized BRANCH26: every unrelocated b/bl to a candidate in another atom, `(pc . slot)` ascending (O(T + R)).
+  ;; `roots` is the strictly ascending root list starting at 0; `cands` is the `{off -> t}` candidate map.
   (def q-pred-b26 (text pc tsz relo roots cands offsym acc)
-    (if (fx> (fx+ pc 4) tsz)
+    (if (null roots)
       (reverse acc)
-      (let* ((w (q-u text pc 4)) (bt (if (has relo pc) nil (q-a64-tgt w pc)))
-             (hit (and (not (null bt)) (eq (car bt) 'b) (fx>= (cdr bt) 0) (fx< (cdr bt) tsz) (q-in (cdr bt) cands)
-                       (not (fx= (q-floor roots pc -1) (q-floor roots (cdr bt) -1))))))
-        (q-pred-b26 text (fx+ pc 4) tsz relo roots cands offsym (if hit (cons (cons pc (get offsym (cdr bt))) acc) acc)))))
+      (let ((tail (cdr roots)))
+        (q-pred-b26-loop text pc tsz relo (car roots) (if (pairp tail) (car tail) tsz) tail cands offsym acc))))
 
   ;; The `-g` rename map (slot -> `_<N>`) of a Mach-O `-g` object: a text local named `xfn*` at offset x whose user
   ;; DWARF `DW_TAG_subprogram` has `DW_AT_low_pc` x and `DW_AT_name` N, when `_<N>` collides with no projected spelling
@@ -1879,8 +1973,278 @@
            (bases (if rsec (list 0 (vec-ref rsec 1) (vec-ref dsec 1) (vec-ref bsec 1)) (list 0 (vec-ref dsec 1) (vec-ref bsec 1)))))
       (vec-ref (q-predict-macho mf (q-o-text tw) secsz bases (map)) 0)))
 
-  ;; Mach-O object checks against its twin and manifest. Returns the counters.
+  ;; ---- Independent `(data-roots ...)` validation (never trust a common producer) ----
+
+  ;; Return the violating nonzero cut offset `r` in strictly ascending `i64-vec` `dv` satisfying `lo < r <= hi`, or -1. O(log D).
+  (def- q-dv-cut-in (dv n lo hi)
+    (if (or (fx>= lo hi) (fx<= n 1))
+      -1
+      (let ((f (q-i64v-floor dv hi 0 (fx- n 1) -1)))
+        (if (and (fx> f lo) (fx> f 0)) f -1))))
+
+  ;; Re-verify canonical `dl` `(0 r1 ...)` and its map `dm` against `[0, dsz)`. Reason string or nil. O(D).
+  (def- q-droots-canon-bad (dl dm dsz)
+    (cond
+      ((or (not (pairp dl)) (not (numberp (car dl))) (not (= (car dl) 0)) (not (pairp (cdr dl))))
+       "malformed data-roots list (must start with 0 and contain >= 2 offsets)")
+      ((or (not (mapp dm)) (not (has dm 0))) "data-roots map missing 0")
+      (t (q-droots-canon-loop (cdr dl) 0 1 dm dsz))))
+  ;; Tail-recursive validator for canonical `(data-roots ...)` offsets in `(prev, dsz)` and map/list cardinality.
+  (def- q-droots-canon-loop (xs prev cnt dm dsz)
+    (cond
+      ((null xs) (if (fx= (map-len dm) cnt) nil "data-roots map/list cardinality mismatch"))
+      ((not (pairp xs)) "improper data-roots list")
+      (t (let ((x (car xs)))
+           (cond
+             ((not (numberp x)) "non-integer data-roots offset")
+             ((<= x prev) (cat "unordered or duplicate data-roots offset " (str x)))
+             ((or (>= x dsz) (>= x 2147483648)) (cat "out-of-range data-roots offset " (str x)))
+             ((not (fx= (fxand x 7) 0)) (cat "unaligned data-roots offset " (str x)))
+             ((not (has dm x)) (cat "data-roots map missing offset " (str x)))
+             (t (q-droots-canon-loop (cdr xs) x (fx+ cnt 1) dm dsz)))))))
+
+  ;; Scan ELF twin `.symtab` `.data` symbols in O(S) into `#(has-glob perm-m d-off-m d-syms)`:
+  ;; `perm-m` maps every independently permitted nonzero cut (start `off` and in-bounds end `off + sz < dsz` of local
+  ;; 8-aligned sized `xclo_*` [40 B] or `xjtbl_*` [> 0 B]) to `t`, `d-off-m` maps local `.data` name -> offset.
+  (def- q-twin-data-scan (ys dsz has-glob perm-m d-off-m d-syms)
+    (if (null ys)
+      (vec has-glob perm-m d-off-m d-syms)
+      (let* ((y (car ys)) (sec (q-s-sec y)) (ty (q-s-type y)))
+        (if (or (not (eq sec 'data)) (fx= ty 3))
+          (q-twin-data-scan (cdr ys) dsz has-glob perm-m d-off-m d-syms)
+          (let* ((bind (q-s-bind y)) (nm (q-s-name y)) (off (q-s-off y)) (sz (q-s-size y))
+                 (hg1 (or has-glob (eq bind 'global)))
+                 (om1 (if (eq bind 'local) (put d-off-m nm off) d-off-m))
+                 (ok (and (eq bind 'local) (>= off 0) (>= sz 0) (<= (+ off sz) dsz) (fx= (fxand off 7) 0)
+                          (or (and (s/starts-with nm "xclo_") (= sz 40))
+                              (and (s/starts-with nm "xjtbl_") (> sz 0)))))
+                 (pm1 (if ok
+                        (let* ((e (fx+ off sz))
+                               (p1 (if (fx> off 0) (put perm-m off t) perm-m)))
+                          (if (fx< e dsz) (put p1 e t) p1))
+                        perm-m)))
+            (q-twin-data-scan (cdr ys) dsz hg1 pm1 om1 (cons y d-syms)))))))
+
+  ;; Verify every nonzero cut in `xs` is an independently permitted boundary in `perm-m`. O(D).
+  (def- q-droots-perm-bad (xs perm-m)
+    (cond
+      ((null xs) nil)
+      ((not (has perm-m (car xs)))
+       (cat "data-roots cut " (str (car xs)) " is not a permitted ELF-twin xclo_*/xjtbl_* boundary"))
+      (t (q-droots-perm-bad (cdr xs) perm-m))))
+
+  ;; True when `nm` is a compiler `.data` boundary marker whose paired `_start`/`_end` both reside in `d-off-m` with `start <= end`.
+  (def- q-twin-bound-sym-p (nm d-off-m)
+    (let* ((pr (assoc nm '(("xa_user_globals_start" . "xa_user_globals_end") ("xa_user_globals_end" . "xa_user_globals_start")
+                           ("xa_const_globals_start" . "xa_const_globals_end") ("xa_const_globals_end" . "xa_const_globals_start")
+                           ("xa_mut_globals_start" . "xa_mut_globals_end") ("xa_mut_globals_end" . "xa_mut_globals_start")
+                           ("rt_static_roots_start" . "rt_static_roots_end") ("rt_static_roots_end" . "rt_static_roots_start")
+                           ("a64_static_roots_start" . "rt_static_roots_end"))))
+           (a (if (pairp pr) (get d-off-m nm) nil))
+           (b (if (pairp pr) (get d-off-m (cdr pr)) nil)))
+      (and (numberp a) (numberp b)
+           (if (s/ends-with nm "_end") (<= b a) (<= a b)))))
+
+  ;; Verify no cut in `dv` splits any sized twin `.data` symbol (`off < r < off + sz`) or sits at/after any non-marker
+  ;; zero-size twin `.data` symbol (`r >= off`). O(S_d log D).
+  (def- q-droots-syms-bad (dsyms d-off-m dv dn dsz)
+    (if (null dsyms)
+      nil
+      (let* ((y (car dsyms)) (nm (q-s-name y)) (off (q-s-off y)) (sz (q-s-size y)))
+        (cond
+          ((or (< off 0) (< sz 0) (> (+ off sz) dsz))
+           (cat "twin .data symbol " nm " extent out of bounds"))
+          ((fx>= sz 2)
+           (let ((bad (q-dv-cut-in dv dn off (fx+ off (fx- sz 1)))))
+             (if (fx> bad 0)
+               (cat "data-roots cut " (str bad) " splits twin .data symbol " nm " (" (str off) ".." (str (fx+ off sz)) ")")
+               (q-droots-syms-bad (cdr dsyms) d-off-m dv dn dsz))))
+          ((and (fx= sz 0) (fx< off dsz) (not (q-twin-bound-sym-p nm d-off-m)))
+           (let ((bad (q-dv-cut-in dv dn (if (fx> off 0) (fx- off 1) 0) dsz)))
+             (if (fx> bad 0)
+               (cat "data-roots cut " (str bad) " at/after unsized twin .data symbol " nm " at " (str off))
+               (q-droots-syms-bad (cdr dsyms) d-off-m dv dn dsz))))
+          (t (q-droots-syms-bad (cdr dsyms) d-off-m dv dn dsz))))))
+
+  ;; Verify no cut in `dv` splits any protected contiguous runtime range `(start, end]` (`src/xa_obj_elf.aln:1308-1325`).
+  (def- q-droots-prot-bad (pairs d-off-m dv dn)
+    (if (null pairs)
+      nil
+      (let* ((p (car pairs)) (sa (car p)) (sb (cdr p)) (a (get d-off-m sa)) (b (get d-off-m sb)))
+        (cond
+          ((and (numberp a) (numberp b) (fx> a b))
+           (cat "inverted protected range " sa " (" (str a) ") > " sb " (" (str b) ")"))
+          ((and (numberp a) (numberp b) (fx> b a))
+           (let ((bad (q-dv-cut-in dv dn a b)))
+             (if (fx> bad 0)
+               (cat "data-roots cut " (str bad) " inside protected range " sa ".." sb " (" (str a) ".." (str b) ")")
+               (q-droots-prot-bad (cdr pairs) d-off-m dv dn))))
+          (t (q-droots-prot-bad (cdr pairs) d-off-m dv dn))))))
+
+  ;; Verify every Mach-O `__DATA,__data` relocation is a valid 8-byte `ARM64_RELOC_UNSIGNED` whose 8-byte field and
+  ;; (for `'data` targets) inline 64-bit addend span stay inside one atom in `dv`. O(R_d log D).
+  (def- q-droots-mdrels-bad (b dfoff dreloff n i dsz symv nsym dv dn)
+    (if (fx>= i n)
+      nil
+      (let* ((q (fx+ dreloff (fx* i 8))) (ra (q-u b q 4)) (w1 (q-u b (fx+ q 4) 4))
+             (sym (fxand w1 16777215)) (pcrel (fxand (fxshr w1 24) 1))
+             (rlen (fxand (fxshr w1 25) 3)) (ext (fxand (fxshr w1 27) 1)) (ty (fxshr w1 28)))
+        (cond
+          ((or (not (fx= ty 0)) (not (fx= pcrel 0)) (not (fx= rlen 3)) (not (fx= ext 1))
+               (< ra 0) (> (+ ra 8) dsz) (fx< sym 0) (fx>= sym nsym))
+           (cat "invalid Mach-O __DATA,__data relocation entry " (str i) " at " (str ra)))
+          ((fx> (q-dv-cut-in dv dn ra (fx+ ra 7)) 0)
+           (cat "data-roots cut " (str (q-dv-cut-in dv dn ra (fx+ ra 7))) " splits Mach-O __DATA,__data relocation field at " (str ra)))
+          (t
+           (let ((y (vec-ref symv sym)))
+             (if (not (eq (q-s-sec y) 'data))
+               (q-droots-mdrels-bad b dfoff dreloff n (fx+ i 1) dsz symv nsym dv dn)
+               (let* ((soff (q-s-off y)) (ad (q-s64 b (fx+ dfoff ra))) (tgt (+ soff ad)))
+                 (cond
+                   ((or (< soff 0) (> soff dsz) (< tgt 0) (> tgt dsz))
+                    (cat "Mach-O __DATA,__data relocation at " (str ra) " targets out-of-bounds offset " (str tgt)))
+                   ((not (= ad 0))
+                    (let* ((lo (if (fx< soff tgt) soff tgt)) (hi (if (fx> soff tgt) soff tgt))
+                           (bad (q-dv-cut-in dv dn lo hi)))
+                      (if (fx> bad 0)
+                        (cat "data-roots cut " (str bad) " crosses Mach-O data->data relocation span " (str lo) ".." (str hi))
+                        (q-droots-mdrels-bad b dfoff dreloff n (fx+ i 1) dsz symv nsym dv dn))))
+                   (t (q-droots-mdrels-bad b dfoff dreloff n (fx+ i 1) dsz symv nsym dv dn)))))))))))
+
+  ;; Verify every ELF twin `.rela.data` 8-byte relocation field `[off, off + 7]` stays inside one atom in `dv`. O(R_d log D).
+  (def- q-droots-tdrels-bad (tb roff n i dsz dv dn)
+    (if (fx>= i n)
+      nil
+      (let ((off (q-u64 tb (fx+ roff (fx* i 24)))))
+        (cond
+          ((> (+ off 8) dsz)
+           (cat "ELF twin .rela.data entry " (str i) " out of .data bounds"))
+          ((fx> (q-dv-cut-in dv dn off (fx+ off 7)) 0)
+           (cat "data-roots cut " (str (q-dv-cut-in dv dn off (fx+ off 7))) " splits twin .rela.data field at " (str off)))
+          (t (q-droots-tdrels-bad tb roff n (fx+ i 1) dsz dv dn))))))
+
+  ;; Byte access width of AArch64 Mach-O text relocation (`ty` on word `w`):
+  ;; `0` for address-only (`adrp` / unshifted 64-bit `add`), `1`/`2`/`4`/`8`/`16` for unsigned-offset load/store
+  ;; (including byte `ldrb`/`strb`/`ldr bN` and 128-bit SIMD `ldr/str qN`), `-1` fail-closed for any unknown form.
+  (def- q-a64-data-access-w (ty w)
+    (cond
+      ((fx= ty 3) (if (fx= (fxand w 2667577344) 2415919104) 0 -1))
+      ((fx= ty 4)
+       (cond
+         ((fx= (fxand w 4290772992) 2432696320) 0)
+         ((fx= (fxand w 989855744) 956301312)
+          (if (and (fx= (fxand (fxshr w 26) 1) 1) (fx= (fxshr w 30) 0) (fx>= (fxand (fxshr w 22) 3) 2))
+            16
+            (q-ldst-size w)))
+         (t -1)))
+      (t -1)))
+
+  ;; Verify every Mach-O `__TEXT,__text` relocation targeting `'data` keeps `[soff, tgt + aw)` in bounds and inside one atom. O(R_t log D).
+  (def- q-droots-trels-bad (rels text tsz symv nsym dsz dv dn)
+    (if (null rels)
+      nil
+      (let* ((r (car rels)) (ty (vec-ref r 1)))
+        (if (fx= ty 10)
+          (q-droots-trels-bad (cdr rels) text tsz symv nsym dsz dv dn)
+          (let* ((pc (vec-ref r 0)) (sym (vec-ref r 2)) (ext (fxand (fxshr (vec-ref r 4) 27) 1)))
+            (cond
+              ((not (fx= ext 1)) (cat "non-extern Mach-O text relocation at " (q-x pc)))
+              ((or (fx< sym 0) (fx>= sym nsym)) (cat "out-of-range Mach-O text relocation symbol index at " (q-x pc)))
+              (t
+               (let ((y (vec-ref symv sym)))
+                 (if (not (eq (q-s-sec y) 'data))
+                   (q-droots-trels-bad (cdr rels) text tsz symv nsym dsz dv dn)
+                   (let* ((ad (vec-ref r 3)) (soff (q-s-off y)) (tgt (+ soff ad))
+                          (aw (if (and (fx>= pc 0) (fx<= (fx+ pc 4) tsz) (fx= (fxand pc 3) 0))
+                                (q-a64-data-access-w ty (q-u text pc 4)) -1)))
+                     (cond
+                       ((or (< soff 0) (> soff dsz) (< tgt 0) (> tgt dsz))
+                        (cat "text->data relocation at " (q-x pc) " targets out-of-bounds offset " (str tgt)))
+                       ((fx< aw 0)
+                        (let* ((lo (if (fx< soff tgt) soff tgt)) (bad (q-dv-cut-in dv dn lo dsz)))
+                          (if (fx> bad 0)
+                            (cat "data-roots cut " (str bad) " forbidden by unknown-width text->data relocation at " (q-x pc))
+                            (q-droots-trels-bad (cdr rels) text tsz symv nsym dsz dv dn))))
+                       ((and (fx>= aw 1) (> (+ tgt aw) dsz))
+                        (cat "text->data " (str aw) "B access at " (q-x pc) " exceeds __DATA,__data size"))
+                       (t
+                        (let* ((lo (if (fx< soff tgt) soff tgt))
+                               (hi0 (if (fx> soff tgt) soff tgt))
+                               (hi1 (if (fx>= aw 2) (let ((h (fx+ tgt (fx- aw 1)))) (if (fx> h hi0) h hi0)) hi0))
+                               (hi (if (fx> hi1 dsz) dsz hi1))
+                               (bad (q-dv-cut-in dv dn lo hi)))
+                          (if (fx> bad 0)
+                            (cat "data-roots cut " (str bad) " crosses text->data access span at " (q-x pc) " (" (str lo) ".." (str hi) ")")
+                            (q-droots-trels-bad (cdr rels) text tsz symv nsym dsz dv dn)))))))))))))))
+
+  ;; Independently validate manifest `(data-roots ...)` BEFORE role prediction without trusting the common producer:
+  ;; checks canonical list/map structure, build-mode binding (`fs-mode`: 'off / 'on / 'auto), ELF twin `.data` boundaries
+  ;; (`xclo_*` / `xjtbl_*`), twin `.data` symbol spans and unsized-symbol guards, protected contiguous runtime ranges,
+  ;; Mach-O `__DATA,__data` relocations + inline 64-bit addends, twin `.rela.data`, and Mach-O text->data access spans.
+  ;; Returns failure reason string or nil when valid (or absent).
+  (def q-droots-bad (o tw mf troots fs-mode)
+    (let ((dm (q-mf-droots mf)) (dl (q-mf-droots-list mf)))
+      (cond
+        ((and (null dm) (null dl)) nil)
+        ((or (null dm) (null dl)) "inconsistent data-roots map/list")
+        ((eq fs-mode 'off) "(data-roots ...) forbidden when --function-sections is off")
+        ((fx<= (len troots) 1) "(data-roots ...) present with <= 1 text root")
+        (t
+         (let* ((b (q-o-bytes o)) (secs (vec-ref (q-o-extra o) 1)) (di (q-sec-idx secs "__DATA,__data" 0))
+                (dsec (if (fx>= di 0) (nth di secs) nil))
+                (dsz (if (null dsec) 0 (vec-ref dsec 2)))
+                (dfoff (if (null dsec) 0 (vec-ref dsec 3)))
+                (dreloff (if (null dsec) 0 (vec-ref dsec 5)))
+                (dnrel (if (null dsec) 0 (vec-ref dsec 6)))
+                (tshs (q-o-extra tw)) (tdi (q-sec-idx tshs ".data" 0))
+                (tdsz (if (fx>= tdi 0) (vec-ref (nth tdi tshs) 3) -1))
+                (trdi (q-sec-idx tshs ".rela.data" 0))
+                (trh (if (fx>= trdi 0) (nth trdi tshs) nil))
+                (troff (if (null trh) 0 (vec-ref trh 2)))
+                (trsz (if (null trh) 0 (vec-ref trh 3)))
+                (cb (if (or (<= dsz 0) (>= dsz 2147483648)) "(data-roots ...) present with empty or oversized __DATA,__data" (q-droots-canon-bad dl dm dsz))))
+           (cond
+             ((null dsec) "missing __DATA,__data section")
+             ((not (null cb)) cb)
+             ((not (= tdsz dsz)) (cat "ELF twin .data size (" (str tdsz) ") differs from Mach-O __DATA,__data (" (str dsz) ")"))
+             ((or (< dfoff 0) (> (+ dfoff dsz) (len b)) (and (fx> dnrel 0) (or (< dreloff 0) (> (+ dreloff (* dnrel 8)) (len b)))))
+              "Mach-O __DATA,__data or its relocations extend past EOF")
+             ((and (not (null trh)) (or (< troff 0) (< trsz 0) (not (= (* (/ trsz 24) 24) trsz)) (> (+ troff trsz) (len (q-o-bytes tw)))))
+              "ELF twin .rela.data malformed or extends past EOF")
+             ((and (fx> dnrel 0) (or (null trh) (not (= (/ trsz 24) dnrel))))
+              "Mach-O __DATA,__data relocation count differs from ELF twin .rela.data")
+             ((and (fx= dnrel 0) (not (null trh)) (> trsz 0))
+              "ELF twin .rela.data non-empty while Mach-O __DATA,__data has 0 relocations")
+             (t
+              (let* ((ts (q-twin-data-scan (q-o-syms tw) dsz nil (map) (map) nil))
+                     (dv (i64-vec-from-list dl)) (dn (i64-vec-len dv))
+                     (symv (apply vec (q-o-syms o))) (nsym (vec-len symv))
+                     (pb (if (vec-ref ts 0) "global .data symbol forbids data splitting" (q-droots-perm-bad (cdr dl) (vec-ref ts 1))))
+                     (sb (if (null pb) (q-droots-syms-bad (vec-ref ts 3) (vec-ref ts 2) dv dn dsz) pb))
+                     (rb (if (null sb)
+                           (q-droots-prot-bad '(("rt_static_roots_start" . "rt_static_roots_end")
+                                                ("a64_static_roots_start" . "rt_static_roots_end")
+                                                ("xa_user_globals_start" . "xa_user_globals_end")
+                                                ("xa_const_globals_start" . "xa_const_globals_end")
+                                                ("xa_mut_globals_start" . "xa_mut_globals_end")
+                                                ("rt_cli_argc" . "rt_peer_lock")
+                                                ("rt_cli_argc" . "rt_semi_size"))
+                             (vec-ref ts 2) dv dn)
+                           sb))
+                     (mdb (if (null rb) (q-droots-mdrels-bad b dfoff dreloff dnrel 0 dsz symv nsym dv dn) rb))
+                     (tdb (if (and (null mdb) (not (null trh)) (fx> trsz 0))
+                            (q-droots-tdrels-bad (q-o-bytes tw) troff (/ trsz 24) 0 dsz dv dn)
+                            mdb)))
+                (if (null tdb)
+                  (q-droots-trels-bad (q-o-rels o) (q-o-text o) (q-o-tsz o) symv nsym dsz dv dn)
+                  tdb)))))))))
+
+  ;; Mach-O object checks against its twin and manifest (with `'auto` function-sections mode). Returns the counters.
   (def q-check-macho (st tag o tw mf dd path recs) (!io !fs-ro !exec)
+    (q-check-macho-ex st tag o tw mf dd path recs 'auto))
+
+  ;; Mach-O object checks against its twin and manifest with explicit `--function-sections` mode (`'off` / `'on` / `'auto`).
+  (def q-check-macho-ex (st tag o tw mf dd path recs fs-mode) (!io !fs-ro !exec)
     (let* ((b (q-o-bytes o)) (ex (q-o-extra o)) (secs (vec-ref ex 1))
            (ri (q-sec-idx secs "__TEXT,__const" 0))
            (rsec (if (fx>= ri 0) (nth ri secs) nil))
@@ -1890,8 +2254,15 @@
            (g-p (fx>= (q-sec-idx secs "__DWARF,__debug_info" 0) 0))
            (n-anc (len (q-anchors 1 secsz bases (q-append (q-mf-loc mf) (q-mf-glob mf)) 0 nil)))
            (ren (if g-p (q-g-renames dd path mf n-anc) (map)))
-           (pr (q-predict-macho mf (q-o-text tw) secsz bases ren)) (psyms (vec-ref pr 0)) (pb26 (vec-ref pr 1))
-           (s1 (q-chk st (cat tag ": Mach-O header flags exactly MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)") (fx= (vec-ref ex 0) 8192)))
+           (rr0 (q-mf-roots mf (q-o-text tw)))
+           (db (q-droots-bad o tw mf (vec-ref rr0 0) fs-mode))
+           (s0 (q-chk st (cat tag ": (data-roots ...) validated independently against twin data spans, protected ranges, and relocations"
+                           (if (null db) "" (cat " (" db ")")))
+                 (null db)))
+           (mf-use (if (null db) mf (vec (vec-ref mf 0) (vec-ref mf 1) (vec-ref mf 2) (vec-ref mf 3)
+                                         (q-mf-pads mf) (q-mf-drels mf) (q-mf-sect-al mf) (q-mf-alpts mf) (q-mf-allow mf) nil nil)))
+           (pr (q-predict-macho-rr mf-use (q-o-text tw) secsz bases ren rr0)) (psyms (vec-ref pr 0)) (pb26 (vec-ref pr 1))
+           (s1 (q-chk s0 (cat tag ": Mach-O header flags exactly MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)") (fx= (vec-ref ex 0) 8192)))
            (sb (q-macho-stream-bad (q-o-rels o) (q-o-tsz o) nil (map)))
            (s2 (q-chk s1 (cat tag ": relocation stream (alignment, one per address, nonzero paired ADDEND)" (if (null sb) "" (cat " (" sb ")"))) (null sb)))
            (s3 (q-chk s2 (cat tag ": every text relocation passes the format field rules") (q-all-macho-fields-ok o (q-o-rels o))))
@@ -1962,7 +2333,7 @@
       ((let ((y (car ys)) (p (car ps)))
          (not (and (equal (q-s-name y) (vec-ref p 0)) (fx= (q-s-ntype y) (vec-ref p 1))
                    (eq (q-s-sec y) (q-ord-sec (vec-ref p 2) has-ro))
-                   (fx= (q-s-ndesc y) (vec-ref p 3)) (fx= (q-s-size y) (vec-ref p 4)))))
+                   (fx= (q-s-ndesc y) (vec-ref p 3)) (= (q-s-size y) (vec-ref p 4)))))
        (cat "slot " (str (q-s-idx (car ys))) " " (q-s-name (car ys)) " sec " (str (q-s-sec (car ys))) " n_desc " (str (q-s-ndesc (car ys)))
             " vs predicted " (vec-ref (car ps) 0) " ord " (str (vec-ref (car ps) 2)) " n_desc " (str (vec-ref (car ps) 3))))
       (t (q-macho-inv-bad (cdr ys) (cdr ps) has-ro))))
@@ -2014,8 +2385,8 @@
   (def q-mf-names (ss acc) (if (null ss) acc (q-mf-names (cdr ss) (cons (nth 0 (car ss)) acc))))
   (def q-fixed4-ok-p (ys)
     (let ((y0 (nth 0 ys)) (y1 (nth 1 ys)) (y2 (nth 2 ys)) (y3 (nth 3 ys)))
-      (and (equal (q-s-name y0) "") (fx= (q-s-off y0) 0) (q-secsym-p y1 'text) (q-secsym-p y2 'data) (q-secsym-p y3 'bss))))
-  (def q-secsym-p (y sec) (and (equal (q-s-name y) "") (eq (q-s-bind y) 'local) (fx= (q-s-type y) 3) (eq (q-s-sec y) sec) (fx= (q-s-off y) 0)))
+      (and (equal (q-s-name y0) "") (= (q-s-off y0) 0) (q-secsym-p y1 'text) (q-secsym-p y2 'data) (q-secsym-p y3 'bss))))
+  (def q-secsym-p (y sec) (and (equal (q-s-name y) "") (eq (q-s-bind y) 'local) (fx= (q-s-type y) 3) (eq (q-s-sec y) sec) (= (q-s-off y) 0)))
   (def q-elf-private-p (nm) (and (s/starts-with nm ".L") (not (s/starts-with nm ".Lxa_blk_"))))
   (def q-twin-locals (ls gnames acc)
     (cond
@@ -2033,7 +2404,7 @@
       ((or (null ys) (null ps)) "symbol counts differ")
       ((let ((y (car ys)) (p (car ps)))
          (and (equal (q-s-name y) (nth 0 p)) (eq (q-s-bind y) (nth 1 p))
-              (or (eq (nth 1 p) 'undef) (and (equal (str (q-s-sec y)) (str (nth 2 p))) (fx= (q-s-off y) (nth 3 p)) (fx= (q-s-type y) (nth 4 p))))))
+              (or (eq (nth 1 p) 'undef) (and (equal (str (q-s-sec y)) (str (nth 2 p))) (= (q-s-off y) (nth 3 p)) (fx= (q-s-type y) (nth 4 p))))))
        (q-twin-pred-cmp (cdr ys) (cdr ps)))
       (t (cat "twin symbol " (q-s-name (car ys)) " vs manifest " (str (nth 0 (car ps)))))))
 
