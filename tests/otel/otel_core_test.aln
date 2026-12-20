@@ -1035,6 +1035,111 @@
       (chk "batch-cache-all4-static-forced-slow-oracle" (equal w2-slow-both w2-fast-plus-tail))
       (chk "batch-cache-unmasked-ts-hi32-parity" (fast-matches-slow-span-p sp-unmask)))))
 
+;; Allocate a fresh heap copy of string s to exercise unshared-pointer fresh-copy hot paths.
+(def- fresh-str-copy ((s str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-new (fx+ (len s) 1)) s)))
+
+;; Build n spans with 8 long attributes to cross the 16384-byte varint boundary and trigger !u8-vec buffer growth.
+(def- build-wide-spans ((i i64) (n i64) (sp pw/OtelRawSpan) (dst (!vec pw/OtelRawSpan))) -> (vec pw/OtelRawSpan)
+  (if (fx>= i n) dst (build-wide-spans (fx+ i 1) n sp (put dst i sp))))
+
+;; Verify single-buffer !u8-vec fresh-copy parity, hi32 timestamp rollover, dirty limb masking, varint shift, and grow.
+(def- test-single-buf-fresh-and-rollover () -> bool
+  (let* ((tid16 "0123456789abcdef")
+         (sid8 "01234567")
+         (pid0 (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0)
+                    (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))))
+         (pid1 "ABCDEFGH")
+         (u1 (pw/make-otelu64 395812094 908722176))
+         (u2 (pw/make-otelu64 395812094 908972176))
+         (u-roll-s (pw/make-otelu64 395812095 100))
+         (u-roll-e (pw/make-otelu64 395812096 200))
+         (u-dirty-s (pw/make-otelu64 (fx+ 4294967296 395812094) (fx+ 4294967296 12345)))
+         (u-dirty-e (pw/make-otelu64 (fx+ 4294967296 395812095) (fx+ 4294967296 67890)))
+         (res0 (pw/make-otelresource (vec (pw/make-otelattr "service.name" (pw/OVStr "svc"))) 0))
+         (sc0 (pw/make-otelscope "sc" "1.0" (vec) 0))
+         (schema "https://opentelemetry.io/schemas/1.26.0")
+         (env (pw/otel-pb-trace-env-new res0 sc0 schema))
+         (mk-shared
+           (lambda ((p str) (st pw/OtelU64) (en pw/OtelU64) (port i64))
+             (pw/make-otelrawspan tid16 sid8 p 1 t t 2 1 "" "congo=t61rcWkgMzE" "GET /api/v1/orders" st en 0 0 0
+               (vec (pw/make-otelattr "http.request.method" (pw/OVStr "GET"))
+                    (pw/make-otelattr "url.path" (pw/OVStr "/api/v1/orders"))
+                    (pw/make-otelattr "http.response.status_code" (pw/OVInt64 (pw/make-otelu64 0 200)))
+                    (pw/make-otelattr "net.peer.port" (pw/OVInt64 (pw/make-otelu64 0 port))))
+               (vec) (vec))))
+         (mk-fresh
+           (lambda ((p str) (st pw/OtelU64) (en pw/OtelU64) (port i64))
+             (pw/make-otelrawspan (fresh-str-copy tid16) (fresh-str-copy sid8) (fresh-str-copy p) 1 t t 2 1 ""
+               (fresh-str-copy "congo=t61rcWkgMzE") (fresh-str-copy "GET /api/v1/orders") st en 0 0 0
+               (vec (pw/make-otelattr (fresh-str-copy "http.request.method") (pw/OVStr (fresh-str-copy "GET")))
+                    (pw/make-otelattr (fresh-str-copy "url.path") (pw/OVStr (fresh-str-copy "/api/v1/orders")))
+                    (pw/make-otelattr (fresh-str-copy "http.response.status_code") (pw/OVInt64 (pw/make-otelu64 0 200)))
+                    (pw/make-otelattr (fresh-str-copy "net.peer.port") (pw/OVInt64 (pw/make-otelu64 0 port))))
+               (vec) (vec))))
+         (b-shared (vec (mk-shared pid0 u1 u2 443) (mk-shared pid1 u1 u2 444)
+                        (mk-shared pid1 u-roll-s u-roll-e 445) (mk-shared pid1 u-dirty-s u-dirty-e 446)))
+         (b-fresh (vec (mk-fresh pid0 u1 u2 443) (mk-fresh pid1 u1 u2 444)
+                       (mk-fresh pid1 u-roll-s u-roll-e 445) (mk-fresh pid1 u-dirty-s u-dirty-e 446)))
+         (w-shared (pw/otel-pb-encode-trace-request res0 sc0 b-shared schema))
+         (w-fresh (pw/otel-pb-encode-trace-request res0 sc0 b-fresh schema))
+         (w-ref (pw/otel-pb-trace-env-wrap env
+                  (cat (pw/otel-pb-encode-span-field (at b-shared 0))
+                    (cat (pw/otel-pb-encode-span-field (at b-shared 1))
+                      (cat (pw/otel-pb-encode-span-field (at b-shared 2))
+                           (pw/otel-pb-encode-span-field (at b-shared 3)))))))
+         ;; Forced-slow oracle for rollover + dirty upper-bit limbs on fresh-copy path.
+         (sp-slow-tail (pw/make-otelrawspan tid16 sid8 pid0 1 nil nil 1 0 "" "" "tail" u1 u2 1 0 0 (vec) (vec) (vec)))
+         (w-fresh-oracle (pw/otel-pb-encode-trace-request res0 sc0
+                           (vec (at b-fresh 0) (at b-fresh 1) (at b-fresh 2) (at b-fresh 3) sp-slow-tail) schema))
+         (w-ref-tail (pw/otel-pb-trace-env-wrap env
+                       (cat (pw/otel-pb-encode-span-field (at b-shared 0))
+                         (cat (pw/otel-pb-encode-span-field (at b-shared 1))
+                           (cat (pw/otel-pb-encode-span-field (at b-shared 2))
+                             (cat (pw/otel-pb-encode-span-field (at b-shared 3))
+                                  (pw/otel-pb-encode-span-field sp-slow-tail)))))))
+         ;; Wide batch: 30 spans x 8 long attrs (~24 KiB > 16384 varint boundary, initial est ~7.2 KiB -> forces grow + varint shift).
+         (v50 "01234567890123456789012345678901234567890123456789")
+         (sp-wide (pw/make-otelrawspan tid16 sid8 pid1 1 t t 2 1 "" "congo=t61rcWkgMzE" "GET /wide" u1 u2 0 0 0
+                    (vec (pw/make-otelattr "k1-long-key-aaaaaaaaaa" (pw/OVStr v50))
+                         (pw/make-otelattr "k2-long-key-bbbbbbbbbb" (pw/OVStr v50))
+                         (pw/make-otelattr "k3-long-key-cccccccccc" (pw/OVStr v50))
+                         (pw/make-otelattr "k4-long-key-dddddddddd" (pw/OVStr v50))
+                         (pw/make-otelattr "k5-long-key-eeeeeeeeee" (pw/OVStr v50))
+                         (pw/make-otelattr "k6-long-key-ffffffffff" (pw/OVStr v50))
+                         (pw/make-otelattr "k7-long-key-gggggggggg" (pw/OVStr v50))
+                         (pw/make-otelattr "k8-long-key-hhhhhhhhhh" (pw/OVStr v50)))
+                    (vec) (vec)))
+         (wide-vec (build-wide-spans 0 30 sp-wide (vec-make 30 sp-wide)))
+         (w-wide (pw/otel-pb-encode-trace-request res0 sc0 wide-vec schema))
+         (sp-wide-field (pw/otel-pb-encode-span-field sp-wide))
+         (w-wide-ref
+           (let* (((sb0 !strbuf) (strbuf-new (fx* 30 (len sp-wide-field))))
+                  ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 sp-wide-field) sp-wide-field) sp-wide-field) sp-wide-field) sp-wide-field))
+                  (f5 (strbuf-to-str sb1))
+                  ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx* 6 (len f5))) f5) f5) f5) f5) f5) f5)))
+             (pw/otel-pb-trace-env-wrap env (strbuf-to-str sb2))))
+         ;; Invalid UTF-8 and duplicate-key fallback on fresh-copy 4-attr batches.
+         (sp-bad-utf8 (pw/make-otelrawspan tid16 sid8 pid1 1 t t 2 1 "" "congo=t61rcWkgMzE" (cat "bad" (bytes-byte 255)) u1 u2 0 0 0
+                        (vec (pw/make-otelattr "http.request.method" (pw/OVStr "GET"))
+                             (pw/make-otelattr "url.path" (pw/OVStr "/api/v1/orders"))
+                             (pw/make-otelattr "http.response.status_code" (pw/OVInt64 (pw/make-otelu64 0 200)))
+                             (pw/make-otelattr "net.peer.port" (pw/OVInt64 (pw/make-otelu64 0 443))))
+                        (vec) (vec)))
+         (sp-dup-key (pw/make-otelrawspan tid16 sid8 pid1 1 t t 2 1 "" "congo=t61rcWkgMzE" "GET /api/v1/orders" u1 u2 0 0 0
+                       (vec (pw/make-otelattr "dup" (pw/OVStr "first"))
+                            (pw/make-otelattr "url.path" (pw/OVStr "/api/v1/orders"))
+                            (pw/make-otelattr "dup" (pw/OVStr "second"))
+                            (pw/make-otelattr "net.peer.port" (pw/OVInt64 (pw/make-otelu64 0 443))))
+                       (vec) (vec))))
+    (and
+      (chk "single-buf-shared-vs-ref-parity" (equal w-shared w-ref))
+      (chk "single-buf-fresh-vs-shared-parity" (equal w-fresh w-shared))
+      (chk "single-buf-fresh-rollover-dirty-oracle" (equal w-fresh-oracle w-ref-tail))
+      (chk "single-buf-grow-and-varint-shift-parity" (equal w-wide w-wide-ref))
+      (chk "single-buf-bad-utf8-4attr-parity" (fast-matches-slow-span-p sp-bad-utf8))
+      (chk "single-buf-dup-key-4attr-parity" (fast-matches-slow-span-p sp-dup-key)))))
+
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64
   (if (and (test-context-traceparent)
@@ -1047,6 +1152,7 @@
            (test-audit-regressions)
            (test-perf-audit-regressions)
            (test-round2-audit-regressions)
-           (test-batch-cache-parity))
+           (test-batch-cache-parity)
+           (test-single-buf-fresh-and-rollover))
     0
     1))
