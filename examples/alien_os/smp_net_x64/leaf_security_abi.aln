@@ -35,7 +35,12 @@
   (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-call-raw "lsec_call_raw"
     ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
-  (extern-c c-trap-fork "lsec_trap_fork" ((impl i32)) -> i32)
+  (extern-c c-arm-ill "lsec_arm_ill" ((impl i32)) -> void)
+  (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-prctl "prctl" ((opt i32) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i32)
+  (extern-c c-alarm "alarm" ((sec u32)) -> u32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opt i32)) -> i32)
   (extern-c c-exit "_exit" ((code i32)) -> void)
   (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c c-pte-encode "pte_encode" ((a0 i64) (a1 i64) (a2 i64)) -> i64)
@@ -276,13 +281,30 @@
 
   ;; Fork and verify that one leaf call traps on ud2 (SIGILL) inside impl's own code range.
   (def trap-probe ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> i64 !ffi
-    (let ((rc (c-trap-fork impl)))
-      (if (fx= rc 0)
-        (progn
-          (call-leaf impl lid a0 a1 a2 a3 a4 a5)
-          (c-exit 0)
-          0)
-        rc)))
+    (if (or (fx< impl 0) (fx> impl 1)) -1
+      (progn
+        (c-fflush 0)
+        (let ((pid (c-fork)))
+          (cond
+            ((fx= pid 0)
+             (c-prctl 4 0 0 0 0)
+             (c-arm-ill impl)
+             (c-alarm 10)
+             (call-leaf impl lid a0 a1 a2 a3 a4 a5)
+             (c-exit 0)
+             0)
+            ((fx< pid 0) -2)
+            (t
+             (let ((stb (ffi-alloc-buf 8)))
+               (if (= stb 0) -2
+                 (let* ((_ (ffi-write-i32 stb 0 0))
+                        (wp (c-waitpid pid stb 0))
+                        (st (ffi-read-i32 stb 0))
+                        (_ (ffi-free-buf stb 8)))
+                   (cond
+                     ((not (fx= wp pid)) -2)
+                     ((and (fx= (fxand st 127) 0) (fx= (fxand (fxshr st 8) 255) 42)) 1)
+                     (t (fx- (fx- 0 (fxand st 2147483647)) 10))))))))))))
 
   ;; Return true when n bytes at a and b differ.
   (def mem-diff? ((a int) (b int) (n i64)) -> bool !ffi

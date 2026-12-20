@@ -1,0 +1,314 @@
+;;; Pure-Alien Linux /dev/kvm VMM orchestration: VM/vCPU lifecycle, CPUID+CR4 hardening,
+;;; 64-bit long-mode sregs/regs setup, interactive SIGALRM/ITIMER_REAL/signal-mask setup,
+;;; and KVM_RUN exit dispatch (KVM_EXIT_IO, KVM_EXIT_MMIO, KVM_EXIT_INTR, EINTR).
+
+(module desktop_hw_vmm_kvm
+  (import desktop_hw_vmm_posix :as posix)
+  (import desktop_hw_vmm_snap :as snap)
+  (export ctx-new vmm-open-kvm vmm-ram-ptr vmm-ss-ptr vmm-mmio-reply
+          vmm-start vmm-step vmm-finish-and-free)
+
+  (extern-c c-ioctl "dhw_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+  (extern-c c-install-sigalrm "dhw_install_sigalrm_noop" ((alrm-set c-ptr)) -> i32)
+  (extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
+  (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+  (extern-c c-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+  (extern-c c-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c c-sigdelset "sigdelset" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c c-sigmask "pthread_sigmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-sigtimedwait "sigtimedwait" ((set c-ptr) (info c-ptr) (ts c-ptr)) -> i32)
+  (extern-c c-setitimer "setitimer" ((which i32) (new-val c-ptr) (old-val c-ptr)) -> i32)
+  (extern-c c-memset "memset" ((dst c-ptr) (c i32) (n u64)) -> c-ptr)
+
+  ;; DhwVmmCtx raw layout (424B):
+  ;;   0=kvm_fd, 8=vm_fd, 16=vcpu_fd, 24=run_sz, 32=interactive, 40=run_ptr, 48=ram_ptr,
+  ;;   56..183=alrm_set(sigset_t 128B), 184..423=SnapState(240B).
+
+  ;; Narrow a fixnum-safe int to i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+
+  ;; True when mmap returned MAP_FAILED ((void*)-1) or NULL.
+  (def- map-failed? ((p int)) -> bool (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+  ;; Allocate and initialize a fresh Pure-Alien KVM context (ignoring SIGPIPE).
+  (def ctx-new () -> int !ffi
+    (c-signal 13 1)
+    (let ((ctx (ffi-alloc-buf 424)))
+      (ffi-write-i64 ctx 0 -1)
+      (ffi-write-i64 ctx 8 -1)
+      (ffi-write-i64 ctx 16 -1)
+      (ffi-write-i64 ctx 24 0)
+      (ffi-write-i64 ctx 32 0)
+      (ffi-write-i64 ctx 40 -1)
+      (ffi-write-i64 ctx 48 -1)
+      (ffi-write-i32 (ffi-ptr-add ctx 184) 40 -1)
+      ctx))
+
+  ;; Return guest RAM base pointer.
+  (def vmm-ram-ptr ((ctx int)) -> int !ffi (if (= ctx 0) 0 (ffi-read-u64 ctx 48)))
+
+  ;; Return SnapState pointer inside ctx.
+  (def vmm-ss-ptr ((ctx int)) -> int !ffi (if (= ctx 0) 0 (ffi-ptr-add ctx 184)))
+
+  ;; Write the 32-bit read reply into kvm_run->mmio.data (offset 40).
+  (def vmm-mmio-reply ((ctx int) (val i64)) -> bool !ffi
+    (if (not (= ctx 0))
+      (let ((run (ffi-read-u64 ctx 40)))
+        (if (not (map-failed? run)) (ffi-write-i32 run 40 val) nil))
+      nil)
+    t)
+
+  ;; Open /dev/kvm (or custom device), create VM + IRQCHIP, and map 32 MiB guest RAM (0, 77, or 1).
+  (def vmm-open-kvm ((ctx int) (kvm-dev str)) -> i64 (!io !ffi)
+    (let* ((dev (if (fx> (len kvm-dev) 0) kvm-dev "/dev/kvm"))
+           (or-res (posix/open-kvm-dev dev))
+           (kfd (car or-res)))
+      (if (fx< kfd 0)
+        (progn
+          (print-err (cat "desktop_hw_vmm: cannot open " dev ": " (posix/err-str (cdr or-res))))
+          77)
+        (progn
+          (ffi-write-i64 ctx 0 kfd)
+          (if (not (fx= (c-ioctl kfd 44544 0) 12))
+            77
+            (let ((vmfd (c-ioctl kfd 44545 0)))
+              (ffi-write-i64 ctx 8 vmfd)
+              (if (or (fx< vmfd 0) (not (fx= (c-ioctl vmfd 44640 0) 0)))
+                1
+                (let ((ram (c-mmap 0 33554432 3 34 -1 0)))
+                  (ffi-write-u64 ctx 48 ram)
+                  (if (map-failed? ram) 1 0)))))))))
+
+  ;; Scan supported CPUID entries for leaf 7 subleaf 0 SMEP/SMAP/UMIP bits and compute CR4 mask.
+  (def- scan-cpuid-cr4 ((buf int) (i i64) (nent i64) (mask i64)) -> i64 !ffi
+    (if (fx>= i nent)
+      mask
+      (let* ((off (fx+ 8 (fx* i 40)))
+             (fn (ffi-read-u32 buf off))
+             (idx (ffi-read-u32 buf (fx+ off 4)))
+             (nm
+               (if (and (fx= fn 7) (fx= idx 0))
+                 (let* ((ebx (ffi-read-u32 buf (fx+ off 16)))
+                        (ecx (ffi-read-u32 buf (fx+ off 20)))
+                        (m1 (if (not (fx= (fxand ebx 128) 0)) (fxor mask 1048576) mask))
+                        (m2 (if (not (fx= (fxand ebx 1048576) 0)) (fxor m1 2097152) m1)))
+                   (if (not (fx= (fxand ecx 4) 0)) (fxor m2 2048) m2))
+                 mask)))
+        (scan-cpuid-cr4 buf (fx+ i 1) nent nm))))
+
+  ;; Write one flat 64-bit kvm_segment descriptor (24B) at sregs+off (is-cs=t for 0x08 code, nil for 0x10 data).
+  (def- write-kvm-seg! ((sregs int) (off i64) (is-cs bool)) -> bool !ffi
+    (ffi-write-u64 sregs off 0)
+    (ffi-write-i32 sregs (fx+ off 8) -1)
+    (ffi-write-u16 sregs (fx+ off 12) (if is-cs 8 16))
+    (ffi-write-u8 sregs (fx+ off 14) (if is-cs 11 3))
+    (ffi-write-u8 sregs (fx+ off 15) 1)
+    (ffi-write-u8 sregs (fx+ off 16) 0)
+    (ffi-write-u8 sregs (fx+ off 17) (if is-cs 0 1))
+    (ffi-write-u8 sregs (fx+ off 18) 1)
+    (ffi-write-u8 sregs (fx+ off 19) (if is-cs 1 0))
+    (ffi-write-u8 sregs (fx+ off 20) 1)
+    (ffi-write-u8 sregs (fx+ off 21) 0)
+    (ffi-write-u8 sregs (fx+ off 22) 0)
+    (ffi-write-u8 sregs (fx+ off 23) 0)
+    t)
+
+  ;; Configure vCPU CPUID2, SMEP/SMAP/UMIP CR4 hardening, 64-bit long-mode sregs, and entry regs.
+  (def- setup-long-mode ((kfd i64) (vfd i64) (entry-rip int)) -> i64 !ffi
+    (let* ((csz 10248)
+           (cpuid (ffi-alloc-buf csz))
+           (_ (ffi-write-i32 cpuid 0 256))
+           (cr4-res
+             (if (fx= (c-ioctl kfd 3221794309 cpuid) 0)
+               (if (not (fx= (c-ioctl vfd 1074310800 cpuid) 0))
+                 -1
+                 (let* ((raw-n (ffi-read-u32 cpuid 0))
+                        (nent (if (fx< raw-n 256) raw-n 256)))
+                   (scan-cpuid-cr4 cpuid 0 nent 0)))
+               0)))
+      (ffi-free-buf cpuid csz)
+      (if (fx< cr4-res 0)
+        -1
+        (let* ((sregs (ffi-alloc-buf 312))
+               (gok (fx= (c-ioctl vfd 2167975555 sregs) 0)))
+          (if (not gok)
+            (progn (ffi-free-buf sregs 312) -1)
+            (progn
+              (ffi-write-u64 sregs 240 65536)
+              (ffi-write-u64 sregs 248 (fxor 32 cr4-res))
+              (ffi-write-u64 sregs 224 2147483683)
+              (ffi-write-u64 sregs 264 3328)
+              (write-kvm-seg! sregs 0 t)
+              (write-kvm-seg! sregs 24 nil)
+              (write-kvm-seg! sregs 48 nil)
+              (write-kvm-seg! sregs 72 nil)
+              (write-kvm-seg! sregs 96 nil)
+              (write-kvm-seg! sregs 120 nil)
+              (let ((sok (fx= (c-ioctl vfd 1094233732 sregs) 0)))
+                (ffi-free-buf sregs 312)
+                (if (not sok)
+                  -1
+                  (let ((regs (ffi-alloc-buf 144)))
+                    (ffi-write-u64 regs 128 entry-rip)
+                    (ffi-write-u64 regs 48 524288)
+                    (ffi-write-u64 regs 136 2)
+                    (let ((rc (c-ioctl vfd 1083223682 regs)))
+                      (ffi-free-buf regs 144)
+                      rc))))))))))
+
+  ;; Configure interactive SIGALRM preemption mask, SNAP writer thread, and 10ms ITIMER_REAL.
+  (def- setup-interactive-vcpu ((ctx int) (kfd i64) (vfd i64) (snap-dir str)) -> i64 (!io !ffi)
+    (cond
+      ((fx<= (c-ioctl kfd 44547 136) 0)
+       (progn (print-err "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported") -1))
+      ((not (fx= (c-install-sigalrm (ffi-ptr-add ctx 56)) 0)) -1)
+      (t
+       (let* ((cmask (ffi-alloc-buf 128))
+              (kbuf (ffi-alloc-buf 16))
+              (mok (and (fx= (c-sigemptyset cmask) 0)
+                        (fx= (c-sigmask 2 0 cmask) 0)
+                        (fx= (c-sigdelset cmask 14) 0))))
+         (ffi-write-i32 kbuf 0 8)
+         (ffi-write-u64 kbuf 4 (ffi-read-u64 cmask 0))
+         (ffi-free-buf cmask 128)
+         (let ((krc (if mok (c-ioctl vfd 1074048651 kbuf) -1)))
+           (ffi-free-buf kbuf 16)
+           (cond
+             ((not (fx= krc 0))
+              (progn
+                (print-err (cat "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: " (posix/err-str (posix/get-errno))))
+                -1))
+             ((not (fx= (snap/snap-init! (vmm-ss-ptr ctx) snap-dir) 0)) -1)
+             (t
+              (let ((it (ffi-alloc-buf 32)))
+                (ffi-write-i64 it 0 0)
+                (ffi-write-i64 it 8 10000)
+                (ffi-write-i64 it 16 0)
+                (ffi-write-i64 it 24 10000)
+                (let ((trc (c-setitimer 0 it 0)))
+                  (ffi-free-buf it 32)
+                  (if (fx= trc 0) 0 -1))))))))))
+
+  ;; Bind guest RAM, create/mmap vCPU, initialize long mode, and optionally start interactive mode.
+  (def vmm-start ((ctx int) (entry-rip int) (inter bool) (snap-dir str)) -> i64 (!io !ffi)
+    (let* ((kfd (as-fx (ffi-read-i64 ctx 0)))
+           (vmfd (as-fx (ffi-read-i64 ctx 8)))
+           (ram (ffi-read-u64 ctx 48))
+           (mem (ffi-alloc-buf 32)))
+      (ffi-write-i32 mem 0 0)
+      (ffi-write-i32 mem 4 0)
+      (ffi-write-u64 mem 8 0)
+      (ffi-write-u64 mem 16 33554432)
+      (ffi-write-u64 mem 24 ram)
+      (let ((mrc (c-ioctl vmfd 1075883590 mem)))
+        (ffi-free-buf mem 32)
+        (if (not (fx= mrc 0))
+          -1
+          (let ((vfd (c-ioctl vmfd 44609 0)))
+            (ffi-write-i64 ctx 16 vfd)
+            (if (fx< vfd 0)
+              -1
+              (let ((rsz (c-ioctl kfd 44548 0)))
+                (ffi-write-i64 ctx 24 rsz)
+                (if (fx< rsz 2352)
+                  -1
+                  (let ((run (c-mmap 0 rsz 3 1 vfd 0)))
+                    (ffi-write-u64 ctx 40 run)
+                    (if (or (map-failed? run) (not (fx= (setup-long-mode kfd vfd entry-rip) 0)))
+                      -1
+                      (let ((aset (ffi-ptr-add ctx 56)))
+                        (if (or (not (fx= (c-sigemptyset aset) 0)) (not (fx= (c-sigaddset aset 14) 0)))
+                          -1
+                          (progn
+                            (ffi-write-i64 ctx 32 (if inter 1 0))
+                            (if inter (setup-interactive-vcpu ctx kfd vfd snap-dir) 0))))))))))))))
+
+  ;; Drain pending SIGALRM signals with zero timeout and clear kvm_run->immediate_exit.
+  (def- drain-sigalrm-loop ((aset int) (zts int)) -> bool !ffi
+    (if (fx> (c-sigtimedwait aset 0 zts) 0) (drain-sigalrm-loop aset zts) t))
+
+  ;; Drain SIGALRM and clear kvm_run->immediate_exit when interactive mode is active.
+  (def- drain-interactive-alrm! ((ctx int) (run int)) -> bool !ffi
+    (if (not (fx= (as-fx (ffi-read-i64 ctx 32)) 0))
+      (let ((zts (ffi-alloc-buf 16)))
+        (drain-sigalrm-loop (ffi-ptr-add ctx 56) zts)
+        (ffi-free-buf zts 16)
+        (ffi-write-u8 run 1 0))
+      nil)
+    t)
+
+  ;; Handle one KVM_EXIT_IO exit (COM1 serial OUT, ACPI 0x604 shutdown OUT, or zero-fill IN).
+  (def- handle-io-exit ((ctx int) (run int)) -> i64 !ffi
+    (let* ((rsz (as-fx (ffi-read-i64 ctx 24)))
+           (dir (ffi-read-u8 run 32))
+           (sz (ffi-read-u8 run 33))
+           (port (ffi-read-u16 run 34))
+           (cnt (ffi-read-u32 run 36))
+           (doff (ffi-read-u64 run 40))
+           (ibytes (* sz cnt)))
+      (if (or (>= doff rsz) (> ibytes (- rsz doff)))
+        -1
+        (let ((p (ffi-ptr-add run (as-fx doff))))
+          (cond
+            ((and (fx= dir 1) (fx= port 1016) (fx= sz 1))
+             (if (fx= (as-fx (ffi-read-i64 ctx 32)) 0)
+               (posix/write-stdout-raw p cnt)
+               t)
+             0)
+            ((and (fx= dir 1) (fx= port 1540) (fx= sz 2) (fx>= cnt 1))
+             (if (fx= (ffi-read-u16 p 0) 8192) 1 0))
+            ((fx= dir 0) (c-memset p 0 ibytes) 0)
+            (t 0))))))
+
+  ;; Run one KVM_RUN iteration (0=continue, 1=shutdown, 2=eintr, 4=mmio in mmio-out[0..24), -1=error).
+  (def vmm-step ((ctx int) (mmio-out int)) -> i64 (!io !ffi)
+    (let* ((vfd (as-fx (ffi-read-i64 ctx 16)))
+           (run (ffi-read-u64 ctx 40))
+           (rrc (c-ioctl vfd 44672 0)))
+      (if (not (fx= rrc 0))
+        (let ((e (posix/get-errno)))
+          (if (fx= e 4)
+            (progn (drain-interactive-alrm! ctx run) 2)
+            (progn (print-err (cat "desktop_hw_vmm: KVM_RUN failed: " (posix/err-str e))) -1)))
+        (let ((reason (ffi-read-u32 run 8)))
+          (cond
+            ((fx= reason 10) (drain-interactive-alrm! ctx run) 0)
+            ((fx= reason 2) (handle-io-exit ctx run))
+            ((fx= reason 6)
+             (if (not (fx= (ffi-read-u32 run 48) 4))
+               -1
+               (let* ((is-wr (ffi-read-u8 run 52))
+                      (val (if (not (fx= is-wr 0)) (ffi-read-u32 run 40) 0)))
+                 (ffi-write-u64 mmio-out 0 (ffi-read-u64 run 32))
+                 (ffi-write-u64 mmio-out 8 is-wr)
+                 (ffi-write-u64 mmio-out 16 val)
+                 4)))
+            (t
+             (print-err (cat "desktop_hw_vmm: unexpected KVM exit_reason=" (str reason)))
+             -1))))))
+
+  ;; Stop timers/SNAP thread, unmap KVM regions, close fds, free ctx, and return rc.
+  (def vmm-finish-and-free ((ctx int) (rc i64)) -> i64 !ffi
+    (if (= ctx 0)
+      rc
+      (progn
+        (if (not (fx= (as-fx (ffi-read-i64 ctx 32)) 0))
+          (let ((off-it (ffi-alloc-buf 32)))
+            (c-setitimer 0 off-it 0)
+            (ffi-free-buf off-it 32)
+            (snap/snap-cleanup! (vmm-ss-ptr ctx)))
+          nil)
+        (let ((run (ffi-read-u64 ctx 40))
+              (rsz (as-fx (ffi-read-i64 ctx 24)))
+              (vfd (as-fx (ffi-read-i64 ctx 16)))
+              (ram (ffi-read-u64 ctx 48))
+              (vmfd (as-fx (ffi-read-i64 ctx 8)))
+              (kfd (as-fx (ffi-read-i64 ctx 0))))
+          (if (and (not (map-failed? run)) (fx> rsz 0)) (c-munmap run rsz) 0)
+          (posix/close-fd vfd)
+          (if (not (map-failed? ram)) (c-munmap ram 33554432) 0)
+          (posix/close-fd vmfd)
+          (posix/close-fd kfd)
+          (ffi-free-buf ctx 424)
+          rc)))))

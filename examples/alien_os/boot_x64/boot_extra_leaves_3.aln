@@ -1,0 +1,650 @@
+;;; examples/alien_os/boot_x64/boot_extra_leaves_3.aln -- Unified AlienFS volume state leaves
+;;; (backed by canonical kernel-leaves.o VirtIO-Blk I/O), guest IDT/debug-gate/probe/warm-canary
+;;; leaves, and explicit-op const-correct user-domain leaves (all --strict-unpriv MIR verified).
+
+;; Unified AlienFS volume helpers operating over struct afs_vol (39504 B: st[0..2096), req[2096..2416), entries[2416..39500)).
+(def xa-boot-afs-vol-src ()
+  '(;; Return 1 iff buf[off..off+512) holds a valid AlienFS v1 superblock.
+    (def afs_vol_valid_super_at ((buf (slice u8)) (off i64)) -> i64
+      (if (or (< off 0) (> (+ off 512) (len buf))) (return 0))
+      (if (or (!= (at buf off) 65) (!= (at buf (+ off 1)) 76) (!= (at buf (+ off 2)) 73)
+              (!= (at buf (+ off 3)) 69) (!= (at buf (+ off 4)) 78) (!= (at buf (+ off 5)) 70)
+              (!= (at buf (+ off 6)) 83) (!= (at buf (+ off 7)) 0)
+              (!= (load-u32 buf (+ off 8)) 1) (!= (load-u32 buf (+ off 12)) 128)
+              (!= (load-u32 buf (+ off 16)) 128))
+        (return 0))
+      (return (call-leaf afs_aln_zero_bytes buf (+ off 20) 488)))
+
+    ;; Find or allocate key slot in vol.entries[2416..) for key at buf[koff..koff+klen).
+    (def afs_vol_find_entry ((vol (slice u8)) (buf (slice u8)) (koff i64) (meta i64)) -> i64
+      (let* ((klen i64 (bit-and meta 255))
+             (hi i64 (bit-and (shr meta 8) 255))
+             (ins i64 (bit-and (shr meta 16) 1)))
+        (if (or (< (len vol) 39500) (< koff 0) (> (+ koff klen) (len buf))
+                (> hi 127) (<= klen 0) (> klen 32))
+          (return -1))
+        (let* ((tag i64 (call-leaf afs_aln_key_tag buf koff klen))
+               (free_idx i64 -1)
+               (i i64 0))
+          (while (< i hi)
+            (let* ((base i64 (+ 2416 (* i 292)))
+                   (eklen i64 (at vol (+ base 290))))
+              (if (= eklen 0)
+                (if (< free_idx 0) (set! free_idx i))
+                (if (and (= eklen klen) (= (at vol (+ base 291)) tag))
+                  (let* ((j i64 0)
+                         (same i64 1))
+                    (while (< j klen)
+                      (if (!= (at vol (+ base j)) (at buf (+ koff j)))
+                        (progn (set! same 0) (break)))
+                      (set! j (+ j 1)))
+                    (if (= same 1) (return i))))))
+            (set! i (+ i 1)))
+          (if (= ins 0) (return -1))
+          (if (>= free_idx 0) (return free_idx))
+          (if (< hi 127) (return hi) (return -1)))))
+
+    ;; Apply a validated PUT/DEL record at buf[off..off+512) to vol.entries[idx].
+    (def afs_vol_apply_rec ((vol (slice u8 mut)) (buf (slice u8)) (off i64) (idx i64)) -> i64
+      (if (or (< (len vol) 39500) (< off 0) (> (+ off 512) (len buf)) (< idx 0) (>= idx 127))
+        (return -1))
+      (let* ((base i64 (+ 2416 (* idx 292)))
+             (op i64 (at buf (+ off 8)))
+             (i i64 0))
+        (if (= op 2)
+          (progn
+            (while (< i 292) (put-u32! vol (+ base i) 0) (set! i (+ i 4)))
+            (return 0)))
+        (let* ((klen i64 (at buf (+ off 9)))
+               (vlen i64 (bit-or (at buf (+ off 10)) (shl (at buf (+ off 11)) 8))))
+          (if (or (> klen 32) (> vlen 256)) (return -1))
+          (put! vol (+ base 290) klen)
+          (put! vol (+ base 291) (call-leaf afs_aln_key_tag buf (+ off 12) klen))
+          (put! vol (+ base 288) (bit-and vlen 255))
+          (put! vol (+ base 289) (bit-and (shr vlen 8) 255))
+          (set! i 0)
+          (while (< i klen) (put! vol (+ base i) (at buf (+ (+ off 12) i))) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i vlen) (put! vol (+ (+ base 32) i) (at buf (+ (+ (+ off 12) klen) i))) (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Clear active vol.entries[0..high_slot) and reset volume metadata (preserving CRC table flag).
+    (def afs_vol_reset ((vol (slice u8 mut))) -> i64
+      (if (< (len vol) 39500) (return -1))
+      (let* ((hi i64 (load-u64 vol 0))
+             (end i64 (* (if (> hi 127) 127 hi) 292))
+             (i i64 0))
+        (while (< i end) (put-u32! vol (+ 2416 i) 0) (set! i (+ i 4)))
+        (put-u64! vol 0 0)
+        (put-u64! vol 8 256)
+        (put-u64! vol 16 (bit-and (load-u64 vol 16) 4))
+        (put-u64! vol 24 0)
+        (return 0)))
+
+    ;; Replay one 16-sector (8 KiB) DMA batch[0..8192) starting at base = vol.st.op_meta.
+    (def afs_vol_replay_chunk ((vol (slice u8 mut)) (batch (slice u8))) -> i64
+      (if (or (< (len vol) 39500) (< (len batch) 8192)) (return -5))
+      (if (!= (call-leaf afs_aln_ensure_tab vol) 0) (return -5))
+      (let* ((base i64 (load-u64 vol 32))
+             (hi i64 (load-u64 vol 0))
+             (tail i64 (load-u64 vol 8))
+             (fl i64 (load-u64 vol 16))
+             (blank i64 (bit-and fl 1))
+             (torn i64 (bit-and (shr fl 1) 1))
+             (slot i64 0))
+        (if (or (< base 128) (>= base 256) (!= (bit-and base 15) 0)) (return -5))
+        (if (= base 128)
+          (progn
+            (set! blank (call-leaf afs_aln_zero_bytes batch 0 512))
+            (if (= blank 0)
+              (let* ((crc i64 (call-leaf afs_aln_crc32_at batch vol 0 508)))
+                (set! torn (if (!= (load-u32 batch 508) crc) 1 0))
+                (if (= torn 1)
+                  (let* ((rc i64 (call-leaf afs_aln_fill_super_in vol))
+                         (j i64 0))
+                    (if (!= rc 0) (return -5))
+                    (while (< j 512)
+                      (let* ((b i64 (at batch j)))
+                        (if (and (!= b 0) (!= b (at vol (+ 1072 j)))) (return -5)))
+                      (set! j (+ j 1)))
+                    (set! blank 1))
+                  (if (= (call-leaf afs_vol_valid_super_at batch 0) 0) (return -5)))))
+            (set! slot 1)))
+        (while (< slot 16)
+          (let* ((sector i64 (+ base slot))
+                 (off i64 (shl slot 9))
+                 (empty i64 (call-leaf afs_aln_zero_bytes batch off 512)))
+            (if (or (!= blank 0) (!= tail 256))
+              (if (= empty 0) (return -5))
+              (if (or (!= empty 0)
+                      (!= (load-u32 batch (+ off 508)) (call-leaf afs_aln_crc32_at batch vol off 508)))
+                (progn (set! tail sector) (set! torn (if (= empty 0) 1 0)))
+                (progn
+                  (if (= (call-leaf afs_aln_valid_record_at batch off sector) 0) (return -5))
+                  (let* ((klen i64 (at batch (+ off 9)))
+                         (ins i64 (if (= (at batch (+ off 8)) 1) 1 0))
+                         (idx i64 (call-leaf afs_vol_find_entry vol batch (+ off 12)
+                                    (bit-or klen (bit-or (shl hi 8) (shl ins 16))))))
+                    (if (< idx 0) (return -5))
+                    (let* ((arc i64 (call-leaf afs_vol_apply_rec vol batch off idx)))
+                      (if (< arc 0) (return -5))
+                      (if (and (= arc 1) (>= idx hi))
+                        (progn (set! hi (+ idx 1)) (put-u64! vol 0 hi)))))))))
+          (set! slot (+ slot 1)))
+        (put-u64! vol 0 hi)
+        (put-u64! vol 8 tail)
+        (let* ((nfl i64 (bit-or (bit-and fl (bit-not 3)) (bit-or blank (shl torn 1)))))
+          (if (= base 240)
+            (let* ((rec i64 (if (!= torn 0) (if (!= blank 0) 2 1) 0))
+                   (fst i64 (if (!= blank 0) 1 2)))
+              (set! nfl (bit-or (bit-and nfl 255) (bit-or (shl fst 8) (shl rec 16))))
+              (put-u64! vol 24 (if (!= blank 0) 129 tail))))
+          (put-u64! vol 16 nfl))
+        (return 0)))))
+
+;; Unified AlienFS volume request-state leaves (PUT/DEL prepare + private-buffer commit, GET, LIST, op dispatch).
+(def xa-boot-afs-vol-ops-src ()
+  '(;; Update fs_state byte in vol.st.flags bits 8..15.
+    (def afs_vol_set_state ((vol (slice u8 mut)) (fst i64)) -> i64
+      (put-u64! vol 16 (bit-or (bit-and (load-u64 vol 16) (bit-not 65280)) (shl fst 8)))
+      (return 0))
+
+    ;; Validate PUT(1)/DEL(2) in vol.req, allocate slot in vol.st.op_meta, prepare superblock in vol.st.scratch
+    ;; if blank, and encode CRC-32 record into private vol.st.rbuf[1584..2096). Returns 1=fmt+rec, 0=rec, or -errno.
+    (def afs_vol_prep_mutate ((vol (slice u8 mut)) (rec_op i64)) -> i64
+      (let* ((klen i64 (load-u64 vol 2096))
+             (vlen i64 (if (= rec_op 1) (load-u64 vol 2104) 0))
+             (fst i64 (bit-and (shr (load-u64 vol 16) 8) 255))
+             (hi i64 (load-u64 vol 0))
+             (next i64 (load-u64 vol 24)))
+        (if (or (u> vlen 256) (= (call-leaf afs_aln_valid_key vol 2128 klen) 0)) (return -22))
+        (if (= fst 0) (return -19))
+        (if (= fst 3) (return -5))
+        (if (!= (call-leaf afs_aln_ensure_tab vol) 0) (return -5))
+        (let* ((ins i64 (if (= rec_op 1) 1 0))
+               (idx i64 (call-leaf afs_vol_find_entry vol vol 2128
+                          (bit-or klen (bit-or (shl hi 8) (shl ins 16))))))
+          (if (< idx 0) (return (if (= rec_op 1) -28 -2)))
+          (if (= next 256) (return -28))
+          (if (or (< next 129) (> next 256)) (return -5))
+          (let* ((need_fmt i64 0))
+            (if (= fst 1)
+              (progn
+                (if (or (!= next 129) (!= (call-leaf afs_aln_fill_super_in vol) 0)) (return -5))
+                (set! need_fmt 1)))
+            (let* ((seq i64 (- next 128))
+                   (i i64 0))
+              (while (< i 512) (put-u64! vol (+ 1584 i) 0) (set! i (+ i 8)))
+              (put! vol 1584 65) (put! vol 1585 70) (put! vol 1586 82) (put! vol 1587 49)
+              (put-u32! vol 1588 seq) (put! vol 1592 rec_op) (put! vol 1593 klen)
+              (put! vol 1594 (bit-and vlen 255)) (put! vol 1595 (bit-and (shr vlen 8) 255))
+              (set! i 0)
+              (while (< i klen) (put! vol (+ 1596 i) (at vol (+ 2128 i))) (set! i (+ i 1)))
+              (set! i 0)
+              (while (< i vlen) (put! vol (+ (+ 1596 klen) i) (at vol (+ 2160 i))) (set! i (+ i 1)))
+              (put-u32! vol 2092 (call-leaf afs_aln_crc32_in vol 1584 508)))
+            (put-u64! vol 32 idx)
+            (return need_fmt)))))
+
+    ;; Commit the already-written record strictly from private vol.st.rbuf[1584..2096) (never DMA memory).
+    (def afs_vol_commit_mutate ((vol (slice u8 mut))) -> i64
+      (let* ((idx i64 (load-u64 vol 32))
+             (hi i64 (load-u64 vol 0))
+             (next i64 (load-u64 vol 24)))
+        (put-u64! vol 24 (+ next 1))
+        (if (or (< idx 0) (>= idx 127)) (return -5))
+        (let* ((base i64 (+ 2416 (* idx 292)))
+               (op i64 (at vol 1592))
+               (i i64 0))
+          (if (= op 2)
+            (progn
+              (while (< i 292) (put-u32! vol (+ base i) 0) (set! i (+ i 4)))
+              (return 0)))
+          (let* ((klen i64 (at vol 1593))
+                 (vlen i64 (bit-or (at vol 1594) (shl (at vol 1595) 8))))
+            (if (or (> klen 32) (> vlen 256)) (return -5))
+            (put! vol (+ base 290) klen)
+            (put! vol (+ base 291) (call-leaf afs_aln_key_tag vol 1596 klen))
+            (put! vol (+ base 288) (bit-and vlen 255))
+            (put! vol (+ base 289) (bit-and (shr vlen 8) 255))
+            (set! i 0)
+            (while (< i klen) (put! vol (+ base i) (at vol (+ 1596 i))) (set! i (+ i 1)))
+            (set! i 0)
+            (while (< i vlen) (put! vol (+ (+ base 32) i) (at vol (+ (+ 1596 klen) i))) (set! i (+ i 1)))
+            (if (>= idx hi) (put-u64! vol 0 (+ idx 1)))
+            (return 0)))))
+
+    ;; Look up vol.req.key in vol.entries and copy value into vol.req.value; returns vlen or -errno.
+    (def afs_vol_get ((vol (slice u8 mut))) -> i64
+      (let* ((klen i64 (load-u64 vol 2096))
+             (hi0 i64 (load-u64 vol 0))
+             (hi i64 (if (> hi0 127) 127 hi0)))
+        (if (= (call-leaf afs_aln_valid_key vol 2128 klen) 0) (return -22))
+        (if (= (bit-and (shr (load-u64 vol 16) 8) 255) 0) (return -19))
+        (let* ((idx i64 (call-leaf afs_vol_find_entry vol vol 2128 (bit-or klen (shl hi 8)))))
+          (if (< idx 0) (return -2))
+          (let* ((base i64 (+ 2416 (* idx 292)))
+                 (vlen i64 (load-u16 vol (+ base 288)))
+                 (i i64 0))
+            (if (> vlen 256) (return -28))
+            (while (< i vlen) (put! vol (+ 2160 i) (at vol (+ (+ base 32) i))) (set! i (+ i 1)))
+            (return vlen)))))
+
+    ;; List live keys from vol.req.cursor into vol.req.value[0..256), updating vol.req.cursor.
+    (def afs_vol_list ((vol (slice u8 mut))) -> i64
+      (let* ((cur i64 (load-u64 vol 2112))
+             (hi0 i64 (load-u64 vol 0))
+             (hi i64 (if (> hi0 127) 127 hi0)))
+        (put-u64! vol 2112 0)
+        (if (u>= cur 127) (return -22))
+        (if (= (bit-and (shr (load-u64 vol 16) 8) 255) 0) (return -19))
+        (let* ((pos i64 0)
+               (next i64 0)
+               (i i64 cur))
+          (while (< i hi)
+            (let* ((base i64 (+ 2416 (* i 292)))
+                   (ek i64 (at vol (+ base 290))))
+              (if (> ek 0)
+                (if (> (+ ek 1) (- 256 pos))
+                  (if (= pos 0) (return -28) (progn (set! next i) (break)))
+                  (let* ((j i64 0))
+                    (while (< j ek) (put! vol (+ (+ 2160 pos) j) (at vol (+ base j))) (set! j (+ j 1)))
+                    (put! vol (+ (+ 2160 pos) ek) 10)
+                    (set! pos (+ pos (+ ek 1)))))))
+            (set! i (+ i 1)))
+          (put-u64! vol 2112 next)
+          (return pos))))
+
+    ;; Explicit-op AlienFS volume dispatcher (zero length-sniffing; batch is const):
+    ;; op: 0=reset, 1=replay_chunk(batch[8192]), 2=kat_ok, 7=prep_put, 8=get, 9=list,
+    ;;     12=prep_del, 13=mark_write_failed, 14=mark_ready, 15=commit_mutate.
+    (def afs_vol_op ((vol (slice u8 mut)) (batch (slice u8)) (op i64)) -> i64
+      (if (< (len vol) 39500) (return -5))
+      (if (= op 0) (return (call-leaf afs_vol_reset vol)))
+      (if (= op 1) (return (call-leaf afs_vol_replay_chunk vol batch)))
+      (if (= op 2) (return (call-leaf afs_aln_kat_ok vol)))
+      (if (= op 7) (return (call-leaf afs_vol_prep_mutate vol 1)))
+      (if (= op 8) (return (call-leaf afs_vol_get vol)))
+      (if (= op 9) (return (call-leaf afs_vol_list vol)))
+      (if (= op 12) (return (call-leaf afs_vol_prep_mutate vol 2)))
+      (if (= op 13) (return (call-leaf afs_vol_set_state vol 3)))
+      (if (= op 14) (return (call-leaf afs_vol_set_state vol 2)))
+      (if (= op 15) (return (call-leaf afs_vol_commit_mutate vol)))
+      (return -1))))
+
+;; Guest IDT/IST, debug-gate self-check, and Ring-3 probe preparation leaves.
+(def xa-boot-guest3-src ()
+  (list
+    ;; Return dedicated IST slot (1..5) for architectural vectors 14, 8, 1, 2, 18, else 0.
+    '(def guest_aln_ist_for_vec ((v i64)) -> i64
+       (if (= v 14) (return 1))
+       (if (= v 8) (return 2))
+       (if (= v 1) (return 3))
+       (if (= v 2) (return 4))
+       (if (= v 18) (return 5))
+       (return 0))
+
+    ;; Populate 256-entry IDT from const boot_exception_vectors[32] and isr_bad using internal IST table.
+    '(def guest_aln_init_idt_v2 ((idt (slice u8 mut)) (vecs (slice u8)) (bad i64)) -> i64
+       (if (or (< (len idt) 4096) (< (len vecs) 256)) (return -1))
+       (let* ((v i64 0))
+         (while (< v 256)
+           (let* ((addr i64 (if (< v 32) (load-u64 vecs (shl v 3)) bad))
+                  (ist i64 (call-leaf guest_aln_ist_for_vec v))
+                  (off i64 (shl v 4))
+                  (lo i64 (bit-or (bit-and addr 65535)
+                                  (bit-or (shl 24 16)
+                                          (bit-or (shl ist 32)
+                                                  (bit-or (shl 142 40)
+                                                          (shl (bit-and (shr addr 16) 65535) 48)))))))
+             (put-u64! idt off lo)
+             (put-u64! idt (+ off 8) (bit-and (shr addr 32) 4294967295)))
+           (set! v (+ v 1)))
+         (return 0)))
+
+    ;; Verify all 32 architectural exception IDT gates against const vecs[0..32) and internal IST slots.
+    ;; Fixed constant bound n = 32 architectural x86-64 exception vectors.
+    '(def guest_aln_exc_gates_v2 ((idt (slice u8)) (vecs (slice u8))) -> i64
+       (if (or (< (len idt) 512) (< (len vecs) 256)) (return 0))
+       (let* ((i i64 0))
+         (while (< i 32)
+           (let* ((off i64 (shl i 4))
+                  (lo i64 (load-u64 idt off))
+                  (hi i64 (load-u64 idt (+ off 8)))
+                  (addr i64 (bit-or (bit-and lo 65535)
+                                    (bit-or (shl (bit-and (shr lo 48) 65535) 16)
+                                            (shl (bit-and hi 4294967295) 32))))
+                  (sel i64 (bit-and (shr lo 16) 65535))
+                  (ist i64 (bit-and (shr lo 32) 255))
+                  (typ i64 (bit-and (shr lo 40) 255))
+                  (res i64 (shr hi 32))
+                  (want i64 (load-u64 vecs (shl i 3))))
+             (if (or (!= addr want) (!= ist (call-leaf guest_aln_ist_for_vec i))
+                     (!= sel 24) (!= typ 142) (!= res 0))
+               (return 0))
+             (let* ((j i64 0))
+               (while (< j i)
+                 (if (= (load-u64 vecs (shl j 3)) want) (return 0))
+                 (set! j (+ j 1)))))
+           (set! i (+ i 1)))
+         (return 1)))
+
+    ;; Verify IST gates, TR==0x38, PVH cmdline parser self-test, and CPL0/Ring-0 fault classification.
+    ;; tmp[64]: input {tops[0..6], os_syscall_entry, tr}; reused as scratch for self-checks.
+    (list 'def 'guest_aln_debug_gate_ok '((idt (slice u8)) (tss (slice u8)) (tmp (slice u8 mut))) '-> 'i64
+      '(if (or (< (len idt) 512) (< (len tss) 104) (< (len tmp) 64)) (return 0))
+      '(if (!= (load-u64 tmp 56) 56) (return 0))
+      '(if (!= (call-leaf guest_aln_ist_gates_ok idt tss tmp) 1) (return 0))
+      (list 'let* '((se i64 (load-u64 tmp 48)) (pos i64 0))
+        (xa-s-put-str-at-acc 'tmp 0 'pos "alienfs.defer" 0 nil)
+        '(put! tmp pos 0)
+        '(if (!= (call-leaf guest_aln_check_pvh_cmd_at tmp 0 14) 8) (return 0))
+        '(set! pos 0)
+        (xa-s-put-str-at-acc 'tmp 0 'pos "alienfs.defer alienos.packed-com1" 0 nil)
+        '(put! tmp pos 0)
+        '(if (!= (call-leaf guest_aln_check_pvh_cmd_at tmp 0 34) 10) (return 0))
+        '(put-u64! tmp 0 1) '(put-u64! tmp 8 0) '(put-u64! tmp 16 24) '(put-u64! tmp 24 0)
+        '(put-u64! tmp 32 se) '(put-u64! tmp 40 se) '(put-u64! tmp 48 0)
+        '(if (!= (call-leaf guest_aln_fault_classify idt tmp) 2) (return 0))
+        '(put-u64! tmp 32 (+ se 1))
+        '(if (!= (call-leaf guest_aln_fault_classify idt tmp) 1) (return 0))
+        '(put-u64! tmp 0 14) '(put-u64! tmp 32 se)
+        '(if (!= (call-leaf guest_aln_fault_classify idt tmp) 1) (return 0))
+        '(return 1)))
+
+    ;; Select probe_pf/gp/ud sub-span in probes, zero frame[4096], copy probe code, and check bounds.
+    ;; meta = off_gp | (off_ud << 16) | (vector << 32). Returns 0 on ok or -1 on invalid length.
+    '(def guest_aln_prep_probe ((frame (slice u8 mut)) (probes (slice u8)) (meta i64)) -> i64
+       (let* ((ogp i64 (bit-and meta 65535))
+              (oud i64 (bit-and (shr meta 16) 65535))
+              (vec i64 (shr meta 32))
+              (plen i64 (len probes))
+              (beg i64 (if (= vec 14) 0 (if (= vec 13) ogp oud)))
+              (end i64 (if (= vec 14) ogp (if (= vec 13) oud plen)))
+              (n i64 (- end beg))
+              (i i64 0))
+         (if (or (< (len frame) 4096) (<= n 0) (> n 4096) (< beg 0) (> end plen)) (return -1))
+         (while (< i 4096) (put-u64! frame i 0) (set! i (+ i 8)))
+         (set! i 0)
+         (while (< i n) (put! frame i (at probes (+ beg i))) (set! i (+ i 1)))
+         (return 0)))))
+
+;; Guest warm canary probe, IPC formatter, and explicit-op IO dispatcher.
+(def xa-boot-guest3-b-src ()
+  (list
+    ;; Write both KVM dirty-logged warm witness canaries (0x7000 and 0x7fe000) over ram[0x1000..0x800000)
+    ;; using checked volatile mmio-put-u64! and format "warm-dirty-probe ok\n" into ctx.out (+384).
+    (list 'def 'guest_aln_warm_probe '((ram (slice u8 mut)) (ctx (slice u8 mut))) '-> 'i64
+      '(if (or (< (len ram) 8384512) (< (len ctx) 4736)) (return -1))
+      '(mmio-put-u64! ram 24576 1393753992385309920)
+      '(mmio-put-u64! ram 8376320 (bit-not 1393753992385309920))
+      (list 'let* '((pos i64 0))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "warm-dirty-probe ok\n" 0 nil)
+        '(return pos)))
+
+    ;; Format complete IPC message line ("ipc S -> D: <payload>\n") into ctx.out (+384); returns length.
+    (list 'def 'guest_aln_fmt_ipc_full '((frame (slice u8)) (ctx (slice u8 mut)) (src_dst i64) (mlen i64)) '-> 'i64
+      '(if (or (< (len ctx) 4736) (< mlen 0) (> mlen (len frame)) (> mlen 4096)) (return -1))
+      (list 'let* '((pos i64 0) (i i64 0))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "ipc " 0 nil)
+        '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) (bit-and src_dst 255)) 384))
+        (xa-s-put-str-at-acc 'ctx 384 'pos " -> " 0 nil)
+        '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) (bit-and (shr src_dst 8) 255)) 384))
+        (xa-s-put-str-at-acc 'ctx 384 'pos ": " 0 nil)
+        '(while (< i mlen) (put! ctx (+ (+ 384 pos) i) (at frame i)) (set! i (+ i 1)))
+        '(set! pos (+ pos mlen))
+        '(put! ctx (+ 384 pos) 10)
+        '(return (+ pos 1))))
+
+    ;; Explicit-op guest I/O, probe, warm-canary, and IPC dispatcher via ctx.act[7] (buf2 is const):
+    ;; 5=blk_prep_write, 6=blk_finish, 7=prep_probe, 11=warm_probe, 12=fmt_ipc_full.
+    '(def guest_aln_io_op ((buf1 (slice u8 mut)) (buf2 (slice u8)) (ctx (slice u8 mut))) -> i64
+       (if (< (len ctx) 4736) (return -1))
+       (let* ((op i64 (load-u64 ctx 56)))
+         (if (= op 5) (return (call-leaf guest_aln_blk_prep_write buf1 buf2 (load-u64 ctx 16) (load-u64 ctx 0))))
+         (if (= op 6) (return (call-leaf guest_aln_blk_finish buf1 ctx (load-u64 ctx 40) (load-u64 ctx 24))))
+         (if (= op 7) (return (call-leaf guest_aln_prep_probe buf1 buf2 (load-u64 ctx 40))))
+         (if (= op 11) (return (call-leaf guest_aln_warm_probe buf1 ctx)))
+         (if (= op 12) (return (call-leaf guest_aln_fmt_ipc_full buf1 ctx (load-u64 ctx 0) (load-u64 ctx 40))))
+         (return -1)))))
+
+;; User-domain arch-check v2 and combined per-process 4-level table + ELF PT_LOAD frame allocator.
+(def xa-boot-ud3-src ()
+  (list
+    ;; Extended elf-arch verifier handling witness failure diagnostics (flags_ok/umip_ok/gate_ok at args[264..288))
+    ;; and deriving smep/smap/umip flags directly from cr4_protection at args[120].
+    (list 'def 'ud_aln_arch_check_fmt_v2 '((kpt (slice u8)) (args (slice u8 mut)) (out (slice u8 mut))) '-> 'i64
+      '(if (< (len args) 288) (return -1))
+      (list 'let* '((pos i64 0) (c4p i64 (load-u64 args 120)))
+        (list 'if '(= (load-u64 args 264) 0)
+          (list 'progn
+            (xa-s-put-str 'out 'pos "elf-arch: AC/DF flag-leak witness failed\nerror: invalid ELF arch state\n")
+            '(return pos)))
+        (list 'if '(= (load-u64 args 272) 0)
+          (list 'progn
+            (xa-s-put-str 'out 'pos "elf-arch: UMIP did not trap sgdt\nerror: invalid ELF arch state\n")
+            '(return pos)))
+        (list 'if '(= (load-u64 args 280) 0)
+          (list 'progn
+            (xa-s-put-str 'out 'pos "elf-arch: unexpected TSS or IDT\nerror: invalid ELF arch state\n")
+            '(return pos)))
+        '(put-u64! args 224 (if (!= (bit-and c4p 1048576) 0) 1 0))
+        '(put-u64! args 232 (if (!= (bit-and c4p 2097152) 0) 1 0))
+        '(put-u64! args 240 (if (!= (bit-and c4p 2048) 0) 1 0))
+        '(return (call-leaf ud_aln_arch_check_fmt kpt args out))))
+
+    ;; Combined per-process 4-level table init + ELF PT_LOAD/stack frame allocation in one leaf.
+    ;; tbl[16384]=table[pid]; pbuf[960..1016): {pages_pa, pid+1, _, _, t_pa, pd_low_pa, pd_mmio_pa}.
+    ;; Writes pbuf[976]=entry, pbuf[984]=nd, pbuf[1024..)=descriptors; returns nd >= 0 or -1.
+    '(def ud_aln_load_tables_alloc ((tbl (slice u8 mut)) (owners (slice u8 mut)) (pbuf (slice u8 mut))) -> i64
+       (if (or (< (len tbl) 16384) (< (len owners) 64) (< (len pbuf) 2048)) (return -1))
+       (let* ((tpa i64 (load-u64 pbuf 992))
+              (pdl i64 (load-u64 pbuf 1000))
+              (pdm i64 (load-u64 pbuf 1008))
+              (nx i64 (shl 1 63))
+              (i i64 0))
+         (while (< i 16384) (put-u64! tbl i 0) (set! i (+ i 8)))
+         (put-u64! tbl 0 (bit-or (+ tpa 4096) 7))
+         (put-u64! tbl 4096 (bit-or pdl 3))
+         (put-u64! tbl 4104 (bit-or (+ tpa 8192) 7))
+         (put-u64! tbl 4120 (bit-or (bit-or pdm 3) nx))
+         (put-u64! tbl 8192 (bit-or (+ tpa 12288) 7)))
+       (let* ((ent i64 (load-u64 pbuf 24))
+              (phnum i64 (bit-or (at pbuf 56) (shl (at pbuf 57) 8)))
+              (ppa i64 (load-u64 pbuf 960))
+              (own i64 (load-u64 pbuf 968))
+              (nx i64 (shl 1 63))
+              (nd i64 0)
+              (k i64 0))
+         (while (< k phnum)
+           (let* ((po i64 (+ 64 (* k 56)))
+                  (pf i64 (load-u32 pbuf (+ po 4)))
+                  (soff i64 (load-u64 pbuf (+ po 8)))
+                  (sva i64 (load-u64 pbuf (+ po 16)))
+                  (sfsz i64 (load-u64 pbuf (+ po 32)))
+                  (smsz i64 (load-u64 pbuf (+ po 40))))
+             (if (!= smsz 0)
+               (let* ((copied i64 0)
+                      (base i64 (bit-and sva (bit-not 4095)))
+                      (off i64 (bit-and sva 4095))
+                      (end i64 (+ sva smsz))
+                      (fl i64 (bit-or (if (!= (bit-and pf 2) 0) 2 0) nx))
+                      (is_rx i64 (if (!= (bit-and pf 1) 0) 1 0)))
+                 (while (u< base end)
+                   (let* ((fi i64 -1)
+                          (j i64 0))
+                     (while (< j 64)
+                       (if (= (at owners j) 0) (progn (set! fi j) (break)))
+                       (set! j (+ j 1)))
+                     (if (or (< fi 0) (>= nd 32)) (return -1))
+                     (put! owners fi own)
+                     (let* ((ix i64 (shr (- base 1073741824) 12))
+                            (rem i64 (- sfsz copied))
+                            (room i64 (- 4096 off))
+                            (take i64 (if (u> rem room) room rem))
+                            (doff i64 (+ 1024 (* nd 24)))
+                            (pk i64 (bit-or fi (bit-or (shl off 8) (bit-or (shl take 24) (shl is_rx 40))))))
+                       (put-u64! tbl (+ 12288 (shl ix 3)) (bit-or (bit-or (+ ppa (shl fi 12)) 5) fl))
+                       (put-u64! pbuf doff pk)
+                       (put-u64! pbuf (+ doff 8) (+ soff copied))
+                       (put-u64! pbuf (+ doff 16) base)
+                       (set! nd (+ nd 1))
+                       (set! copied (+ copied take))
+                       (set! base (+ base 4096))
+                       (set! off 0)))))))
+           (set! k (+ k 1)))
+         (let* ((sfi i64 -1)
+                (j i64 0))
+           (while (< j 64)
+             (if (= (at owners j) 0) (progn (set! sfi j) (break)))
+             (set! j (+ j 1)))
+           (if (< sfi 0) (return -1))
+           (put! owners sfi own)
+           (put-u64! tbl (+ 12288 (shl 31 3)) (bit-or (bit-or (+ ppa (shl sfi 12)) 7) nx))
+           (let* ((doff i64 (+ 1024 (* nd 24))))
+             (put-u64! pbuf doff sfi)
+             (put-u64! pbuf (+ doff 8) 0)
+             (put-u64! pbuf (+ doff 16) 1073868800)
+             (set! nd (+ nd 1))
+             (put-u64! pbuf 976 ent)
+             (put-u64! pbuf 984 nd)
+             (return nd)))))))
+
+;; Combined user-domain trap retirement+formatter leaf.
+(def xa-boot-ud3-b-src ()
+  (list
+    ;; Combined user trap retirement and diagnostic formatting: out[0..32) enters with {pid, vec, err, addr};
+    ;; retires procs[pid] and if non-quiet formats "elf fault <name> ...\n" into out[0..128), returning len (0 if quiet).
+    (list 'def 'ud_aln_retire_trap_fmt '((procs (slice u8 mut)) (tables (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (< (len out) 128) (return 0))
+      (list 'let* '((pid i64 (load-u64 out 0)) (pos i64 0))
+        '(if (!= (call-leaf ud_aln_retire_trap procs tables out) 1) (return 0))
+        '(let* ((vec i64 (load-u64 out 0))
+                (err i64 (load-u64 out 8))
+                (addr i64 (load-u64 out 16))
+                (moved i64 (load-u64 out 24)))
+           (put-u64! out 0 0)
+           (put-u64! out 8 0)
+           (put-u64! out 16 0)
+           (put-u64! out 24 0)
+           (let* ((p i64 0))
+             (set! p 0)
+             (put! out 0 101) (put! out 1 108) (put! out 2 102) (put! out 3 32)
+             (put! out 4 102) (put! out 5 97) (put! out 6 117) (put! out 7 108)
+             (put! out 8 116) (put! out 9 32)
+             (set! p 10)
+             (if (= pid 0)
+               (progn (put! out 10 107) (put! out 11 118) (put! out 12 45)
+                      (put! out 13 115) (put! out 14 118) (put! out 15 99) (set! p 16))
+               (if (< pid 3)
+                 (progn (put! out 10 109) (put! out 11 111) (put! out 12 118) (put! out 13 101)
+                        (put! out 14 114) (put! out 15 45) (put! out 16 119) (put! out 17 111)
+                        (put! out 18 114) (put! out 19 107) (put! out 20 101) (put! out 21 114) (set! p 22))
+                 (progn (put! out 10 114) (put! out 11 111) (put! out 12 103) (put! out 13 117)
+                        (put! out 14 101) (put! out 15 45) (put! out 16 102) (put! out 17 97)
+                        (put! out 18 117) (put! out 19 108) (put! out 20 116) (set! p 21))))
+             (if (= vec 14)
+               (progn
+                 (put! out p 32) (put! out (+ p 1) 35) (put! out (+ p 2) 80) (put! out (+ p 3) 70)
+                 (set! p (+ p 4))
+                 (if (!= moved 0)
+                   (progn
+                     (put! out p 32) (put! out (+ p 1) 69) (put! out (+ p 2) 82) (put! out (+ p 3) 82)
+                     (put! out (+ p 4) 95) (put! out (+ p 5) 77) (put! out (+ p 6) 79) (put! out (+ p 7) 86)
+                     (put! out (+ p 8) 69) (put! out (+ p 9) 68) (set! p (+ p 10))))
+                 (put! out p 32) (put! out (+ p 1) 101) (put! out (+ p 2) 114) (put! out (+ p 3) 114)
+                 (put! out (+ p 4) 111) (put! out (+ p 5) 114) (put! out (+ p 6) 61)
+                 (set! p (call-leaf boot_aln_fmt_u64 out (+ p 7) err))
+                 (put! out p 32) (put! out (+ p 1) 97) (put! out (+ p 2) 100) (put! out (+ p 3) 100)
+                 (put! out (+ p 4) 114) (put! out (+ p 5) 61)
+                 (set! p (call-leaf boot_aln_fmt_u64 out (+ p 6) addr)))
+               (progn
+                 (put! out p 32) (put! out (+ p 1) 118) (put! out (+ p 2) 101) (put! out (+ p 3) 99)
+                 (put! out (+ p 4) 116) (put! out (+ p 5) 111) (put! out (+ p 6) 114) (put! out (+ p 7) 61)
+                 (set! p (call-leaf boot_aln_fmt_u64 out (+ p 8) vec))))
+             (put! out p 10)
+             (return (+ p 1))))))))
+
+;; Explicit-op user-domain subsystem dispatchers (zero length-sniffing, const-correct slices).
+(def xa-boot-ud3-c-src ()
+  (list
+    ;; Explicit-op per-process PT & owners dispatcher (exact 48B args):
+    ;; args[40]: 0=user_span, 1=alloc_page, 2=service_clean, 3=verify_rx_guards.
+    '(def ud_aln_pt_op ((pt (slice u8 mut)) (owners (slice u8 mut)) (args (slice u8 mut))) -> i64
+       (if (or (!= (len args) 48) (< (len pt) 4096) (< (len owners) 64)) (return -1))
+       (let* ((op i64 (load-u64 args 40)))
+         (if (= op 0) (return (call-leaf ud_aln_user_span pt owners args)))
+         (if (= op 1) (return (call-leaf ud_aln_alloc_page pt owners args)))
+         (if (= op 2) (return (call-leaf ud_aln_service_clean pt owners)))
+         (if (= op 3) (return (call-leaf ud_aln_verify_rx_guards pt owners args)))
+         (return -1)))
+
+    ;; Explicit-op cross-process page-table move dispatcher (exact 48B args, 64 KiB tables):
+    ;; args[40]: 0=move_page, 1=verify_move_bounds.
+    '(def ud_aln_tbl_op ((tables (slice u8 mut)) (owners (slice u8 mut)) (args (slice u8 mut))) -> i64
+       (if (or (!= (len args) 48) (< (len tables) 65536) (< (len owners) 64)) (return -1))
+       (let* ((op i64 (load-u64 args 40)))
+         (if (= op 0) (return (call-leaf ud_aln_move_page tables owners args)))
+         (if (= op 1) (return (call-leaf ud_aln_verify_move_bounds tables owners args)))
+         (return -1)))
+
+    ;; Explicit-op process-table dispatcher: meta = op | (a1 << 8) | (a2 << 16).
+    ;; op: 0=enqueue(a1=tgt,a2=val), 1=grant_peer(a1=pid,a2=peer), 2=perform(a1=pid),
+    ;;     3=init_proc(a1=pid, buf=pbuf with {ksp,roles,arg,name} at 0..32 and entry at 976),
+    ;;     4=pair_ok(a1=left,a2=demo), 5=seg_witness_ok, 6=kv_budget_exited_ok.
+    '(def ud_aln_proc_op ((procs (slice u8 mut)) (buf (slice u8 mut)) (meta i64)) -> i64
+       (let* ((op i64 (bit-and meta 255))
+              (a1 i64 (bit-and (shr meta 8) 255))
+              (a2 i64 (shr meta 16)))
+         (if (= op 0) (return (call-leaf ud_aln_enqueue procs a1 a2)))
+         (if (= op 1) (return (call-leaf ud_aln_grant_peer procs a1 a2)))
+         (if (= op 2) (return (call-leaf ud_aln_perform procs buf a1)))
+         (if (= op 3)
+           (progn
+             (if (< (len buf) 984) (return -1))
+             (put-u64! buf 32 (load-u64 buf 24))
+             (put-u64! buf 24 (load-u64 buf 16))
+             (put-u64! buf 16 (load-u64 buf 976))
+             (return (call-leaf ud_aln_init_proc procs buf a1))))
+         (if (= op 4) (return (call-leaf ud_aln_pair_ok procs a1 a2)))
+         (if (= op 5)
+           (if (< (len procs) 1920) (return 0)
+             (return (if (and (= (load-u64 procs (+ 480 440)) 3)
+                              (= (load-u64 procs (+ 960 440)) 3)
+                              (= (load-u64 procs (+ 480 448)) 0)
+                              (= (load-u64 procs (+ 960 448)) 0)
+                              (= (load-u64 procs (+ 480 424)) 1)) 1 0))))
+         (if (= op 6)
+           (if (< (len procs) 480) (return 0)
+             (return (if (and (= (load-u64 procs 440) 3) (= (load-u64 procs 424) 264)) 1 0))))
+         (return -1)))
+
+    ;; Explicit-op user-command & KV-reply dispatcher (in is const): meta = op | (arg << 8).
+    ;; op: 0=classify_cmd(arg=has_args), 1=rogue_plan(arg=rmeta), 2=ucmd_msg(arg=idc|(ok<<8)),
+    ;;     3=kv_reply_ok(arg=kv_op).
+    '(def ud_aln_cmd_op ((in (slice u8)) (out (slice u8 mut)) (meta i64)) -> i64
+       (let* ((op i64 (bit-and meta 255))
+              (arg i64 (shr meta 8)))
+         (if (= op 0) (return (call-leaf ud_aln_classify_cmd in arg)))
+         (if (= op 1) (return (call-leaf ud_aln_rogue_plan in out arg)))
+         (if (= op 2) (return (call-leaf ud_aln_ucmd_msg out (bit-and arg 255) (shr arg 8))))
+         (if (= op 3) (return (call-leaf ud_aln_kv_reply_ok in out arg)))
+         (return -1)))))
+
+;; Combined extra3 leaf source list.
+(def xa-boot-extra3-src ()
+  (append (xa-boot-afs-vol-src)
+          (append (xa-boot-afs-vol-ops-src)
+                  (append (xa-boot-guest3-src)
+                          (append (xa-boot-guest3-b-src)
+                                  (append (xa-boot-ud3-src)
+                                          (append (xa-boot-ud3-b-src)
+                                                  (xa-boot-ud3-c-src))))))))
+
+;; Public exported ABI symbols contributed by boot_extra_leaves_3.aln.
+(def xa-boot-extra3-exports ()
+  '("afs_vol_op"
+    "guest_aln_init_idt_v2" "guest_aln_exc_gates_v2" "guest_aln_debug_gate_ok"
+    "guest_aln_io_op"
+    "ud_aln_arch_check_fmt_v2" "ud_aln_load_tables_alloc" "ud_aln_retire_trap_fmt"
+    "ud_aln_pt_op" "ud_aln_tbl_op" "ud_aln_proc_op" "ud_aln_cmd_op"))

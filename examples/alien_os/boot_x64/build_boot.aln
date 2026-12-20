@@ -22,6 +22,7 @@
   (list "emitter.aln" "emitter" "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S"
         "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S"
         "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump" "boot-isa.o"
+        "boot-hal-isa.elf" "boot-hal-isa.elf.map" "boot-hal-isa.S" "boot-hal-isa.x64.airdump" "boot-hal-isa.o"
         "boot-extra-leaves.elf" "boot-extra-leaves.elf.map" "boot-extra-leaves.S"
         "boot-extra-leaves.x64.airdump" "boot-extra-leaves.o"
         "user-extra-leaves.elf" "user-extra-leaves.elf.map" "user-extra-leaves.S"
@@ -282,6 +283,8 @@
          (mua (cat work "/user-leaves-a64.mir"))
          (args (str (list elf asm mkx mka (cat work "/user-leaves.elf") (cat work "/user-leaves.S") mux mua)))
          (iargs (str (list (cat work "/boot-isa.elf") (cat work "/boot-isa.S") (cat work "/boot-isa.x64.airdump"))))
+         (hargs (str (list (cat work "/boot-hal-isa.elf") (cat work "/boot-hal-isa.S")
+                           (cat work "/boot-hal-isa.x64.airdump"))))
          (eargs (str (list (cat work "/boot-extra-leaves.elf") (cat work "/boot-extra-leaves.S")
                            (cat work "/boot-extra-leaves.x64.airdump"))))
          (uargs (str (list (cat work "/user-extra-leaves.elf") (cat work "/user-extra-leaves.S")
@@ -291,8 +294,10 @@
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file (cat (boot-src) "kernel_emit.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_hal_isa.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves_2.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_extra_leaves_3.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_user_extra.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe) 600)
@@ -302,6 +307,9 @@
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-isa" "--args" iargs) "")))
            (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
              (progn (print-err (cat "FAIL: boot ISA leaf emission: " (at r 1) (at r 2))) nil)))
+         (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-hal-isa" "--args" hargs) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot HAL ISA leaf emission: " (at r 1) (at r 2))) nil)))
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-extra" "--args" eargs) "")))
            (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
              (progn (print-err (cat "FAIL: boot extra leaf emission: " (at r 1) (at r 2))) nil)))
@@ -329,7 +337,7 @@
 
 ;; Build all three real freestanding ELF images before the kernel embeds them verbatim.
 (def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !io !exec)
-  (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 4 "user-extra x86-64")
+  (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 6 "user-extra x86-64")
        (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-extra-leaves.o") (cat work "/user-extra-leaves.S")) 120)
@@ -344,9 +352,12 @@
          (entry (cat work "/boot_entry.o"))
          (leaves (cat work "/kernel-leaves.o"))
          (isa (cat work "/boot-isa.o"))
+         (hal (cat work "/boot-hal-isa.o"))
          (extra (cat work "/boot-extra-leaves.o"))
          (out (cat work "/alienos-x64.elf")))
-    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 99 "extra x86-64")
+    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 104 "extra x86-64")
+         (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
+         (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
          (boot-cc cc "guest.c" guest nil)
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
          (boot-cc cc "alienfs.c" (cat work "/alienfs.o") nil)
@@ -355,9 +366,10 @@
          (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
+         (boot-command (list as "--64" "-I" work "-o" hal (cat work "/boot-hal-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" extra (cat work "/boot-extra-leaves.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa extra
+                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa hal extra
                              (cat work "/user-entry.o") (cat work "/user-images.o")
                              (cat work "/user-domain.o") (cat work "/alienfs.o"))
                        120))))

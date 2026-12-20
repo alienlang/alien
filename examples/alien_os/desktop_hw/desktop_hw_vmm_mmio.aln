@@ -3,6 +3,7 @@
 
 (module desktop_hw_vmm_mmio
   (import desktop_hw_vmm_posix :as posix)
+  (import desktop_hw_vmm_snap :as snap)
   (import desktop_hw_vmm_blk :as blk)
   (import desktop_hw_vmm_tpm_nv :as tnv)
   (import desktop_hw_vmm_tpm :as tpm)
@@ -12,9 +13,6 @@
           mmio-check-watchdog! mmio-send-reply!
           mmio-gpu-get mmio-gpu-have-scanout mmio-gpu-sak-gen mmio-gpu-scanout-rgb
           mmio-dispatch! mmio-save-ppms!)
-
-  (extern-c c-sak-inc "dhw_sak_inc" ((ss c-ptr)) -> u32)
-  (extern-c c-snap-stat "dhw_snap_stat" ((ss c-ptr) (field i32)) -> u64)
 
   ;; Pure-Alien MMIO device bank state + single-threaded interactive FIFO/claimed/watchdog/socket state.
   ;; regs layout (224B, 28 i64 slots):
@@ -135,7 +133,7 @@
                (idx (mod (fx+ (mmio-is-get m 0) flen) 64))
                (off (fx* idx 24))
                (fb (MmioSt-fifo-buf m))
-               (sgen (as-fx (c-snap-stat is 0))))
+               (sgen (snap/snap-stat is 0)))
           (ffi-write-i32 fb off ty)
           (ffi-write-i32 fb (fx+ off 4) (fxand code 4294967295))
           (ffi-write-i32 fb (fx+ off 8) (fxand val 4294967295))
@@ -172,7 +170,7 @@
 
   ;; Advance atomic active_sak_gen, flush FIFO/claimed/timer state, and arm 500ms lock watchdog.
   (def mmio-trigger-sak! ((m MmioSt) (is int)) -> i64 !ffi
-    (let ((gen (c-sak-inc is)))
+    (let ((gen (snap/sak-inc! is)))
       (mmio-is-set! m 0 0)
       (mmio-is-set! m 8 0)
       (mmio-is-set! m 24 0)
@@ -277,7 +275,7 @@
       (if (and (not (fx= tag 4)) (not (fx= sseq 0))) (mset m 32 sseq) nil)
       (mset m 8 fl)
       (if is-en
-        (let ((cur-gen (as-fx (c-snap-stat is 0))))
+        (let ((cur-gen (snap/snap-stat is 0)))
           (mset m 64 cur-gen)
           (if (and (fx= tag 4) (fx= lgen cur-gen))
             (progn (mmio-is-set! m 88 cur-gen) (mmio-is-set! m 96 0))
@@ -311,7 +309,7 @@
       (cond
         ((or (fx= fgpa 0) (fx> (fx+ fgpa 4096000) 33554432)) -1)
         (is-en
-         (let ((cur-gen (as-fx (c-snap-stat is 0)))
+         (let ((cur-gen (snap/snap-stat is 0))
                (lp (not (fx= (mmio-is-get m 96) 0))))
            (cond
              ((not (fx= tag 4))
@@ -376,7 +374,7 @@
            (cons 0 0)))
         ((fx= off 56)
          (if (fx= (mmio-is-get m 128) 4) (progn (mmio-is-set! m 128 0) (mmio-trigger-sak! m is)) nil)
-         (let ((cur-gen (as-fx (c-snap-stat is 0)))
+         (let ((cur-gen (snap/snap-stat is 0))
                (lp (not (fx= (mmio-is-get m 96) 0))))
            ;; Unconditionally reject ROUTE_COMMIT while lock_pending != 0 (Sol H1).
            (if (and (not lp) (fx= val cur-gen))
@@ -392,7 +390,7 @@
           ((fx= off 8) (cons 0 18))
           ((fx= off 16)
            (cons 0 (fxor (if (fx> (mmio-is-get m 8) 0) 1 0) (if cv 4 0))))
-          ((fx= off 40) (cons 0 (as-fx (c-snap-stat is 0))))
+          ((fx= off 40) (cons 0 (snap/snap-stat is 0)))
           ((fx= off 20) (cons 0 (if cv (mmio-is-get m 32) 0)))
           ((fx= off 24) (cons 0 (if cv (mmio-is-get m 40) 0)))
           ((fx= off 28) (cons 0 (if cv (mmio-is-get m 48) 0)))

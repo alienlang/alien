@@ -21,7 +21,6 @@ static inline int os_bootstrap_flags_ok(void) {
 /* Platform adapters. The exception stack is reset after every scheduling turn. */
 void os_print(const char *s);
 void os_write(const char *s, size_t n);
-void os_number(uint64_t n);
 _Noreturn void os_panic(const char *s);
 void os_rsp0(uintptr_t sp);
 void os_rsp0_reset(void);

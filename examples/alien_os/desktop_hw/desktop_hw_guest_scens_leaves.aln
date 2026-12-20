@@ -157,6 +157,21 @@
                   (xa-dhw-s-fmt-case 2 3 '("DESKTOP_HW_SCEN_H_BUMP ok=" (u64 0) " tpm_wctr_before=" (u64 1) " tpm_wctr_after=" (u64 2) "\n"))
                   (xa-dhw-s-fmt-case 3 6 '("DESKTOP_HW_SCEN_H_VERIFY ok=1 mounted=1 err=NONE nv_epoch=" (u64 0) " tpm_epoch=" (u64 1) " payload_len=" (u64 2) " r3_commits=" (u64 3) " strip_fnv=" (u64 4) " full_fnv=" (u64 5) "\n"))
                   (xa-dhw-s-fmt-case 4 3 (list "DESKTOP_HW_BLK_ERR code=" (list 'raw blk-err-raw) " nv_epoch=" '(u64 1) " tpm_epoch=" '(u64 2) "\nDESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=" (list 'raw blk-err-raw) " nv_epoch=" '(u64 1) " tpm_epoch=" '(u64 2) "\n"))
+                  '(return -1)))
+      (list 'def 'dhw_aln_fmt_msg '((buf (slice u8 mut)) (vals (slice u8)) (bank_kind i64)) '-> 'i64
+            '(if (< (len buf) 768) (return -1))
+            (list 'let* '((bank i64 (shr bank_kind 8))
+                          (kind i64 (bit-and bank_kind 255))
+                          (pos i64 0))
+                  '(if (= bank 0) (return (call-leaf dhw_aln_fmt_core buf vals kind)))
+                  '(if (= bank 1) (return (call-leaf dhw_aln_fmt_ef buf vals kind)))
+                  '(if (= bank 2) (return (call-leaf dhw_aln_fmt_gh buf vals kind)))
+                  '(if (!= bank 3) (return -1))
+                  (xa-dhw-s-fmt-case 0 0 '("DESKTOP_HW_ERR bad_bootinfo_magic\n"))
+                  (xa-dhw-s-fmt-case 1 0 '("DESKTOP_HW_ERR device_probe_failed\n"))
+                  (xa-dhw-s-fmt-case 2 0 '("DESKTOP_HW_ERR unknown_scenario\n"))
+                  (xa-dhw-s-fmt-case 3 0 '("DESKTOP_HW_ERR strip_verify_failed_pre_flush\n"))
+                  (xa-dhw-s-fmt-case 4 0 '("DESKTOP_HW_OK\n"))
                   '(return -1))))))
 
 ;; Freestanding Typed Alien-S Scenarios B and D event/passphrase state-machine leaves.
