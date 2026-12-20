@@ -205,69 +205,6 @@ static inline void *u_memset(void *dst, int c, size_t n) {
   return dst;
 }
 
-static inline int u_memcmp(const void *a, const void *b, size_t n) {
-  const uint8_t *x = (const uint8_t *)a;
-  const uint8_t *y = (const uint8_t *)b;
-  for (size_t i = 0U; i < n; i++) {
-    if (x[i] != y[i]) {
-      return (x[i] < y[i]) ? -1 : 1;
-    }
-  }
-  return 0;
-}
-
-static inline int u_memeq(const void *a, const void *b, size_t n) {
-  const uint8_t *x = (const uint8_t *)a;
-  const uint8_t *y = (const uint8_t *)b;
-  uint8_t diff = 0U;
-  for (size_t i = 0U; i < n; i++) {
-    diff |= (uint8_t)(x[i] ^ y[i]);
-  }
-  return diff == 0U;
-}
-
-static inline uint16_t u_rd16_le(const uint8_t *p, size_t off) {
-  return (uint16_t)((uint16_t)p[off] | ((uint16_t)p[off + 1U] << 8));
-}
-
-static inline uint32_t u_rd32_le(const uint8_t *p, size_t off) {
-  return (uint32_t)p[off] | ((uint32_t)p[off + 1U] << 8) |
-         ((uint32_t)p[off + 2U] << 16) | ((uint32_t)p[off + 3U] << 24);
-}
-
-static inline uint64_t u_rd64_le(const uint8_t *p, size_t off) {
-  return (uint64_t)u_rd32_le(p, off) | ((uint64_t)u_rd32_le(p, off + 4U) << 32);
-}
-
-static inline void u_wr16_le(uint8_t *p, size_t off, uint16_t v) {
-  p[off] = (uint8_t)(v & 0xffU);
-  p[off + 1U] = (uint8_t)((v >> 8) & 0xffU);
-}
-
-static inline void u_wr32_le(uint8_t *p, size_t off, uint32_t v) {
-  p[off] = (uint8_t)(v & 0xffU);
-  p[off + 1U] = (uint8_t)((v >> 8) & 0xffU);
-  p[off + 2U] = (uint8_t)((v >> 16) & 0xffU);
-  p[off + 3U] = (uint8_t)((v >> 24) & 0xffU);
-}
-
-static inline void u_wr64_le(uint8_t *p, size_t off, uint64_t v) {
-  u_wr32_le(p, off, (uint32_t)(v & 0xffffffffULL));
-  u_wr32_le(p, off + 4U, (uint32_t)(v >> 32));
-}
-
-static inline void u_wr16_be(uint8_t *p, size_t off, uint16_t v) {
-  p[off] = (uint8_t)((v >> 8) & 0xffU);
-  p[off + 1U] = (uint8_t)(v & 0xffU);
-}
-
-static inline void u_wr32_be(uint8_t *p, size_t off, uint32_t v) {
-  p[off] = (uint8_t)((v >> 24) & 0xffU);
-  p[off + 1U] = (uint8_t)((v >> 16) & 0xffU);
-  p[off + 2U] = (uint8_t)((v >> 8) & 0xffU);
-  p[off + 3U] = (uint8_t)(v & 0xffU);
-}
-
 /* ---- Raw EL0 AArch64 SVC #0 syscall primitive ---- */
 #ifdef A64_USER_UNIT_TEST
 extern int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,

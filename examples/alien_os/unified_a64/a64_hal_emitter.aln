@@ -36,9 +36,9 @@
            (lbl (nth 1 (car insts))))
       (xa-hal-x64-mir-fns (cdr irs) names (cons (list lbl 0 0 t insts nil) acc)))))
 
-;; Serializes x86-64 MIR dump for alien-ir-verify.
-(def xa-hal-x64-mir-dump (irs routines)
-  (cat "(xa-air-mir-dump \"alien-s-x64-hal-a64\" nil nil\n"
+;; Serializes x86-64 freestanding Typed Alien-S MIR dump for alien-ir-verify.
+(def xa-hal-x64-aux-mir-dump (irs routines)
+  (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
        (str (xa-hal-x64-mir-fns irs (xa-hal-name-set routines (map)) nil)) ")\n"))
 
 ;; Converts raw bytes to lowercase hex string (Stage-0 compliant).
@@ -210,8 +210,8 @@
         (xa-hal-x64-asm-syms (cdr names) sym labels base size
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
-;; Emits AArch64 `.globl` / `.type %function` / `.set` / `.size` aliases into `a64_hal_leaves` for Tier-2 linking.
-(def xa-hal-a64-asm-syms (names lbls oob-va end-va acc)
+;; Emits AArch64 `.globl` / `.type %function` / `.set` / `.size` aliases into `base-sym` for Tier-2 linking.
+(def xa-hal-a64-asm-syms (names base-sym lbls oob-va end-va acc)
   (if (null names) acc
     (let* ((name (car names))
            (next-name (if (null (cdr names)) nil (cadr names)))
@@ -219,8 +219,8 @@
            (next-va (if (null next-name) end-va (xa-be-a64-lookup-lbl next-name lbls t)))
            (rel (- va oob-va))
            (fn-len (- next-va va)))
-      (xa-hal-a64-asm-syms (cdr names) lbls oob-va end-va
-        (cat acc ".globl " name "\n.type " name ", %function\n.set " name ", a64_hal_leaves+" (str rel)
+      (xa-hal-a64-asm-syms (cdr names) base-sym lbls oob-va end-va
+        (cat acc ".globl " name "\n.type " name ", %function\n.set " name ", " base-sym "+" (str rel)
              "\n.size " name ", " (str fn-len) "\n")))))
 
 ;; Dumps each privileged D4a leaf individually to `<work>/hal_priv_<name>.a64.airdump` for per-leaf policy checks.
@@ -262,8 +262,154 @@
       (xa-hal-sym-offs-loop (cdr names) lbls total-sz vbase
         (cat acc name " " (str off) " " (str (- end off)) "\n")))))
 
+;; Reads and parses top-level Typed Alien-S forms from the 4 unified_a64 OS auxiliary leaf modules.
+(def xa-hal-load-os-aux-src () !fs-ro
+  (let* ((p "examples/alien_os/unified_a64/")
+         (s (cat (read-file (cat p "a64_os_user_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_stage1_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_ipc_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_virtio_leaves.aln")) "\n")))
+    (parse-lisp s)))
+
+;; Runs build/alien-ir-verify --strict-unpriv on dump-path; fails closed with error on non-zero exit.
+(def xa-hal-verify-strict-unpriv (dump-path tag) !exec
+  (let ((ex (sys-exec (list "./build/alien-ir-verify" "--air-file" dump-path "--strict-unpriv") "")))
+    (if (not (= (car ex) 0))
+      (error (cat "OS aux MIR --strict-unpriv failed (" tag "): " (str (car ex)) " " (nth 1 ex) " " (nth 2 ex)))
+      t)))
+
+;; Single-pass AArch64 compile+dump loop over AIR-L funcs: returns (ir-lists-rev . (mir-entries-rev . mir-map)).
+;; Guarantees the --strict-unpriv MIR dump and the encoded .text bytes come from the exact same ir-list.
+(def xa-hal-a64-aux-compile-loop (funcs fn-lbl-map data-map cmod target ir-acc mir-acc mir-m)
+  (if (null funcs)
+    (list (xa-be-a64-neon-cat-irs (reverse ir-acc) nil)
+          (xa-join-rev (cons ")" mir-acc))
+          mir-m)
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target nil nil)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (meta (nth 2 payload))
+               (n-gc-slots (nth 1 meta))
+               (tot-bytes (nth 2 meta))
+               (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
+               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
+               (entry (xa-cat5
+                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str n-gc-slots) " ")
+                        (str tot-bytes)
+                        (if noguard-p " t\n" " nil\n")
+                        (xa-dump-air-a64-insts ir-list)
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
+                          (xa-be-a64-mir-dump-ev-data afn ir-list (xa-cmod-xcmdata new-cmod)) ")\n"))))
+          (xa-hal-a64-aux-compile-loop (cdr funcs) fn-lbl-map data-map new-cmod target
+            (cons ir-list ir-acc) (cons entry mir-acc) (put mir-m flbl entry)))))))
+
+;; Scans encoded AArch64 .text bytes [off, end) for forbidden svc #0 or FP/SIMD instructions; fails closed.
+(def xa-hal-a64-audit-encoded-words (b off end)
+  (if (>= off end) t
+    (let* ((b0 (byte b off))
+           (b1 (byte b (+ off 1)))
+           (b2 (byte b (+ off 2)))
+           (b3 (byte b (+ off 3)))
+           (op0 (fxand (/ b3 2) 15))
+           (is-svc (and (= b0 1) (= b1 0) (= b2 0) (= b3 212)))
+           (is-fp (or (= op0 7) (= op0 15)
+                      (and (or (= op0 4) (= op0 6) (= op0 12) (= op0 14))
+                           (not (= (fxand (/ b3 4) 1) 0))))))
+      (cond
+        (is-svc (error (cat "OS aux encoded A64 contains forbidden svc #0 at off=" (str off))))
+        (is-fp (error (cat "OS aux encoded A64 contains forbidden FP/SIMD word at off=" (str off))))
+        (t (xa-hal-a64-audit-encoded-words b (+ off 4) end))))))
+
+;; Formats per-symbol AArch64 provenance rows using each symbol's own MIR entry SHA-256 and shifted ref ELF.
+(def xa-hal-aux-prov-loop (names tgt-b tgt-lbls ref-b ref-lbls mir-m vbase acc)
+  (if (null names) acc
+    (let* ((name (car names))
+           (next-name (if (null (cdr names)) nil (cadr names)))
+           (t-off (- (xa-be-a64-lookup-lbl name tgt-lbls t) vbase))
+           (t-end (if (null next-name) (len tgt-b) (- (xa-be-a64-lookup-lbl next-name tgt-lbls t) vbase)))
+           (r-off (- (xa-be-a64-lookup-lbl name ref-lbls t) vbase))
+           (r-end (if (null next-name) (len ref-b) (- (xa-be-a64-lookup-lbl next-name ref-lbls t) vbase)))
+           (t-slice (sub tgt-b t-off t-end))
+           (r-slice (sub ref-b r-off r-end))
+           (fn-mir (get mir-m name))
+           (mir-hex (if (stringp fn-mir) (xa-hal-to-hex (sha256 fn-mir)) (error (cat "missing MIR entry for " name))))
+           (ref-hex (xa-hal-to-hex (sha256 r-slice)))
+           (tgt-hex (xa-hal-to-hex (sha256 t-slice))))
+      (if (not (equal t-slice r-slice))
+        (error (cat "OS aux A64 provenance mismatch on symbol: " name))
+        (xa-hal-aux-prov-loop (cdr names) tgt-b tgt-lbls ref-b ref-lbls mir-m vbase
+          (cat acc name " " mir-hex " " ref-hex " " tgt-hex " BYTE_EQ=1\n"))))))
+
+;; Compiles all 73 unpriv unified_a64 OS auxiliary leaves on AArch64 + x86-64 in one bound pass per arch,
+;; runs --strict-unpriv MIR verification on the exact encoded IRs, audits 0 svc/FP words, checks
+;; per-symbol MIR + shifted-ELF SHA-256 provenance, and returns `(a64-asm-fragment . x64-asm-fragment)`.
+(def xa-a64-os-aux-emit (work) (!fs-rw !exec)
+  (let* ((src (xa-hal-load-os-aux-src))
+         (rt (xa-air-rt-s-expand-mod src))
+         (names (xa-hal-names rt nil))
+         (a-lm (xa-os-s-lower-and-verify rt "aarch64"))
+         (a-opt (xa-air-opt-l-mod a-lm))
+         (a-m (if (xa-air-err-p a-opt) (error (cdr a-opt)) (cdr a-opt)))
+         (a-vr (xa-air-verify-mod-opts a-m t))
+         (_avr (if (null (car a-vr)) (error (xa-air-drv-join-errs (nth 1 a-vr) "")) t))
+         (a-lbls (xa-os-s-build-labels rt (map)))
+         (a-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data a-m) (map)))
+         (a-compiled (xa-hal-a64-aux-compile-loop (xa-air-mod-funcs a-m) a-lbls a-dm (xa-cmod-new)
+                       (xa-air-ra-target-a64) nil (cons "(\n" nil) (map)))
+         (a-irs (nth 0 a-compiled))
+         (a-mir-text (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil a-m) (nth 1 a-compiled) ")\n"))
+         (a-mir-map (nth 2 a-compiled))
+         (oob-el1 (xa-hal-oob-freestanding-forms))
+         (t2-elf (xa-hal-emit-2seg-elf (xa-append-fast '((lbl "_start") (ret) (ret) (ret) (ret))
+                                                       (xa-append-fast oob-el1 a-irs))))
+         (ref-elf (xa-hal-emit-2seg-elf
+                    (xa-append-fast
+                      '((lbl "_start") (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop)
+                        (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (ret))
+                      (xa-append-fast oob-el1 a-irs))))
+         (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
+         (oob-off (- oob-va 4194304))
+         (t2-sz (nth 2 t2-elf))
+         (x-m0 (xa-os-s-lower-and-verify rt "x86-64"))
+         (x-opt (xa-air-opt-l-mod x-m0))
+         (x-lm (if (xa-air-err-p x-opt) (error (cdr x-opt)) (cdr x-opt)))
+         (x-res (xa-be-x64-compile-mod-opts x-lm (xa-os-s-build-labels rt (map)) (xa-cmod-new) nil t))
+         (x-irs (if (xa-air-err-p x-res) (error (cdr x-res)) (nth 0 (cdr x-res))))
+         (x-ir (xa-os-s-flatten x-irs nil))
+         (x-trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (x-core (xa-emit-elf-core (append '((0 "_start")) x-ir x-trap) nil 0))
+         (x-tbl (nth 4 x-core))
+         (x-base (xa-lbl-get-val "_start" x-tbl))
+         (x-sz (nth 2 x-core))
+         (a-dump (cat work "/os_aux.a64.airdump"))
+         (x-dump (cat work "/os_aux.x64.airdump")))
+    (write-file a-dump a-mir-text)
+    (write-file x-dump (xa-hal-x64-aux-mir-dump x-irs rt))
+    (xa-hal-verify-strict-unpriv a-dump "aarch64")
+    (xa-hal-verify-strict-unpriv x-dump "x86-64")
+    (xa-write-elf-raw (cat work "/a64_os_aux_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
+    (xa-write-elf-raw (cat work "/a64_os_aux_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
+    (xa-write-elf-raw (cat work "/x64_os_aux_leaves.elf") (cons (nth 1 x-core) (car x-core)))
+    (let* ((t2-b (read-file (cat work "/a64_os_aux_leaves.elf")))
+           (ref-b (read-file (cat work "/a64_os_aux_ref.elf")))
+           (_aud (xa-hal-a64-audit-encoded-words t2-b oob-off t2-sz))
+           (prov (xa-hal-aux-prov-loop names t2-b (nth 1 t2-elf) ref-b (nth 1 ref-elf) a-mir-map 4194304 "")))
+      (write-file (cat work "/a64_os_aux_provenance.txt") prov))
+    (cons (cat ".balign 4\na64_os_aux_leaves:\n"
+               ".incbin \"a64_os_aux_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
+               (xa-hal-a64-asm-syms names "a64_os_aux_leaves" (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) ""))
+          (xa-hal-x64-asm-syms names "x64_os_aux_leaves" x-tbl x-base x-sz
+            (cat ".balign 16\nx64_os_aux_leaves:\n"
+                 ".incbin \"x64_os_aux_leaves.elf\"," (str (- x-base 4194304)) "," (str x-sz) "\n")))))
+
 ;; Compiles the 8 unpriv leaves for x86-64 and emits x64_hal_leaves.elf, x64_hal_leaves.S, and MIR dump.
-(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names) !fs-rw
+(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm) !fs-rw
   (let* ((x64-m0 (xa-os-s-lower-and-verify unpriv-routines "x86-64"))
          (x64-opt (xa-air-opt-l-mod x64-m0))
          (x64-lm (if (xa-air-err-p x64-opt) (error (cdr x64-opt)) (cdr x64-opt)))
@@ -276,17 +422,20 @@
          (x64-tbl (nth 4 x64-core))
          (x64-base (xa-lbl-get-val "_start" x64-tbl))
          (x64-size (nth 2 x64-core)))
-    (write-file (cat work "/hal_unpriv.x64.airdump") (xa-hal-x64-mir-dump x64-irs unpriv-routines))
+    (write-file (cat work "/hal_unpriv.x64.airdump")
+      (cat "(xa-air-mir-dump \"alien-s-x64-hal-a64\" nil nil\n"
+           (str (xa-hal-x64-mir-fns x64-irs (xa-hal-name-set unpriv-routines (map)) nil)) ")\n"))
     (xa-write-elf-raw (cat work "/x64_hal_leaves.elf") (cons (nth 1 x64-core) (car x64-core)))
     (write-file (cat work "/x64_hal_leaves.S")
-      (xa-hal-x64-asm-syms unpriv-names "x64_hal_leaves" x64-tbl x64-base x64-size
-        (cat ".section .text,\"ax\",@progbits\nx64_hal_leaves:\n"
-             ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"
-             ".section .note.GNU-stack,\"\",@progbits\n")))))
+      (cat (xa-hal-x64-asm-syms unpriv-names "x64_hal_leaves" x64-tbl x64-base x64-size
+             (cat ".section .text,\"ax\",@progbits\nx64_hal_leaves:\n"
+                  ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"))
+           x64-aux-asm
+           ".section .note.GNU-stack,\"\",@progbits\n"))))
 
-;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv), dumps MIRs, builds a64_hal_runner,
-;; x64_hal_leaves.S, and Tier-2 a64_hal_leaves.S, and verifies per-symbol byte-for-byte provenance.
-(def xa-a64-hal-emit-all (work) !fs-rw
+;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv) plus 73 OS auxiliary leaves, dumps MIRs,
+;; builds a64_hal_runner, x64_hal_leaves.S, and Tier-2 a64_hal_leaves.S, and checks byte provenance.
+(def xa-a64-hal-emit-all (work) (!fs-rw !exec)
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
          (priv-src (xa-a64-hal-priv-src))
          (all-src (xa-a64-hal-all-src))
@@ -312,12 +461,13 @@
          (ref-elf (xa-hal-emit-2seg-elf (xa-append-fast '((lbl "_start") (nop) (ret)) (xa-append-fast oob-el1 a-irs))))
          (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
          (oob-off (- oob-va 4194304))
-         (t2-sz (nth 2 t2-elf)))
+         (t2-sz (nth 2 t2-elf))
+         (aux-asm (xa-a64-os-aux-emit work)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
     (xa-hal-dump-priv-each work priv-src)
     (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
-    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names)
+    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm))
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
@@ -328,7 +478,8 @@
     (write-file (cat work "/a64_hal_leaves.S")
       (cat ".section .text,\"ax\",@progbits\n.balign 4\na64_hal_leaves:\n"
            ".incbin \"a64_hal_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
-           (xa-hal-a64-asm-syms all-names (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
+           (xa-hal-a64-asm-syms all-names "a64_hal_leaves" (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
+           (car aux-asm)
            ".section .note.GNU-stack,\"\",@progbits\n"))
     (let* ((t2-b (read-file (cat work "/a64_hal_leaves.elf")))
            (ref-b (read-file (cat work "/a64_hal_ref.elf")))
