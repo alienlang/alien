@@ -10,9 +10,7 @@
     com1-handle-io com1-cur-ex-done-p)
 
   (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
-  (extern-c c-write-stdout "kb_write_stdout" ((buf c-ptr) (len u64)) -> i32)
   (extern-c c-poll-stdin "kb_poll_stdin" ((timeout-ms i32) (buf c-ptr) (cap u64)) -> i64)
-  (extern-c c-set-com1-flags "kb_vm_set_com1_flags" ((vm c-ptr) (packed-tx i32) (lcr u32)) -> void)
 
   ;; One step in a benchmark or warm-audit serial exchange plan.
   (struct ExchangeStep
@@ -43,9 +41,10 @@
       (make-Com1 mode 0 0 0 0 0 0 0 script 0 "" 0 eof 0 0
         packed-tx hold-after-ps 0 nil (vec) 0 0 0 0 0 "")))
 
-  ;; Push packed_tx and LCR to C Vm so boot_io_allowed sees exact UART flags.
+  ;; Push packed_tx (Vm+76) and LCR (Vm+80) to C Vm so boot_io_allowed sees exact UART flags.
   (def com1-sync-c-flags ((vm int) (u Com1)) -> bool !ffi
-    (c-set-com1-flags vm (if (Com1-packed-tx u) 1 0) (Com1-lcr u))
+    (ffi-write-i32 vm 76 (if (Com1-packed-tx u) 1 0))
+    (ffi-write-u8 vm 80 (fxand (Com1-lcr u) 255))
     t)
 
   ;; Clear LSR poll counters (called after any KVM_EXIT_MMIO exit).
@@ -299,7 +298,7 @@
 
   ;; Apply one register-level OUT byte to COM1 (non-THR or DLAB write).
   (def- out-reg-loop ((vm int) (u Com1) (reg i64) (size i64) (i i64) (count i64) (data int)
-                      (sample-buf int)) -> (pair i64 Com1) !ffi
+                      (sample-buf int)) -> (pair i64 Com1) (!io !ffi)
     (if (fx>= i count)
       (cons 0 u)
       (let* ((val (ffi-read-u8 data (fx* i size)))
@@ -320,7 +319,7 @@
               (let ((r (bench-tx-byte u val sample-buf)))
                 (if (not (fx= (car r) 0)) r
                   (out-reg-loop vm (cdr r) reg size (fx+ i 1) count data sample-buf))))
-             ((not (fx= (c-write-stdout (ffi-ptr-add data (fx* i size)) 1) 0))
+             ((not (fx= (sys-fd-write-ptr 1 (ffi-ptr-add data (fx* i size)) 1) 1))
               (cons 3 u))
              (t (out-reg-loop vm u reg size (fx+ i 1) count data sample-buf))))
           ((fx= reg 1)
@@ -342,7 +341,8 @@
                (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
              reg size (fx+ i 1) count data sample-buf))
           ((fx= reg 3)
-           (c-set-com1-flags vm (if (Com1-packed-tx u) 1 0) val)
+           (ffi-write-i32 vm 76 (if (Com1-packed-tx u) 1 0))
+           (ffi-write-u8 vm 80 (fxand val 255))
            (out-reg-loop vm
              (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
                val (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
@@ -454,7 +454,7 @@
 
   ;; Handle one validated COM1 KVM_EXIT_IO event; returns (Com1Result . updated-Com1).
   (def com1-handle-io ((vm int) (u Com1) (port i64) (dir i64) (size i64) (count i64)
-                       (data int) (sample-buf int) (poll-buf int)) -> (pair i64 Com1) !ffi
+                       (data int) (sample-buf int) (poll-buf int)) -> (pair i64 Com1) (!io !ffi)
     (let ((reg (fx- port 1016))
           (dlab (not (fx= (fxand (Com1-lcr u) 128) 0))))
       (if (fx= dir 1)
@@ -464,6 +464,6 @@
             (let ((n (fx* count size)))
               (if (fx= (Com1-mode u0) 2)
                 (bench-tx-span u0 data 0 n sample-buf)
-                (cons (if (fx= (c-write-stdout data n) 0) 0 3) u0)))
+                (cons (if (fx= (sys-fd-write-ptr 1 data n) n) 0 3) u0)))
             (out-reg-loop vm u0 reg size 0 count data sample-buf)))
         (in-loop u reg size 0 count data poll-buf)))))
