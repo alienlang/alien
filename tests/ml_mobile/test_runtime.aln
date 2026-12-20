@@ -34,6 +34,7 @@
   (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
         (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-unit" (list "tests/ml_mobile/rt_kernel_unit.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "a64-main" (list "tests/ml_mobile/runtime_a64_test.c"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
@@ -1007,42 +1008,91 @@
         (compile-rt-objs cc flags (cdr srcs) dir (cons o acc))
         (progn (print-err (cat "[FAIL] runtime object compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
 
-;; Compile pure-Alien rt_ffi_e2e.aln for the host target and link it directly via `cc` with the runtime objects (no ar);
-;; returns (status . path) where status is 0 on ok, 1 on failure, or a skip mark on unsupported host target.
-(def- build-rt-ffi-bin ((cc str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+;; Compile and link one pure-Alien native binary against precompiled runtime objects; returns binary path or "".
+(def- build-one-alien-bin ((label str) (cc str) (tgt str) (caps str) (src str) (obj str) (bin str)
+                           (objs (list str)) (aux (list str))) -> str (!io !fs-ro !exec)
+  (let* ((a (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
+                               "--target" tgt "--file" src "--out-obj" obj) ""))
+         (l (if (fx= (at a 0) 0)
+              (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin)))) "")
+              a)))
+    (if (fx= (at l 0) 0)
+      bin
+      (progn (print-err (cat "[FAIL] " (cat label (cat " native build: " (cat (at l 1) (at l 2)))))) ""))))
+
+;; Run one negative probe expecting exact exit status and stderr prefix; returns 0 on pass, 1 on fail.
+(def- check-neg-cmd ((label str) (want-rc i64) (want-err str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (and (fx= (at r 0) want-rc) (or (fx= (len want-err) 0) (s/starts-with (s/trim (at r 2)) want-err)))
+      0
+      (progn
+        (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat " err=" (cat (at r 2) ")")))))))
+        1))))
+
+;; Verify rt_kernel_unit fails closed on missing files, malformed float tokens (0.0;garbage, >48 chars), and bad arity.
+(def- check-unit-negatives ((ubin str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((bad-semi (cat dir "/bad_samp_semi.txt"))
+         (bad-long (cat dir "/bad_samp_long.txt"))
+         (d65 "99999999999999999999999999999999999999999999999999999999999999999")
+         (_w1 (write-file bad-semi "COUNT 1\nCASE 1 0 0 0.0;garbage 0 1.0 0.0 1.0 0 0 0 0 0 0\n00000000\n"))
+         (_w2 (write-file bad-long (cat "COUNT 1\nCASE 1 0 0 " (cat d65 " 0 1.0 0.0 1.0 0 0 0 0 0 0\n00000000\n")))))
+    (fx+ (check-neg-cmd "rt_kernel_unit missing file" 1 "[FAIL] sampler cannot open "
+                        (list ubin "--sample" (cat dir "/does_not_exist.txt")))
+         (fx+ (check-neg-cmd "rt_kernel_unit 0.0;garbage" 1 "[FAIL] sampler bad header"
+                             (list ubin "--sample" bad-semi))
+              (fx+ (check-neg-cmd "rt_kernel_unit >48-char float" 1 "[FAIL] sampler bad header"
+                                  (list ubin "--sample" bad-long))
+                   (check-neg-cmd "rt_kernel_unit bad arity" 2 "usage: rt_kernel_unit"
+                                  (list ubin "--layout1" "extra")))))))
+
+;; Build and run pure-Alien --w2-oracles, --runtime-negatives, --sample, --layout1, and --l2-pad independently;
+;; returns failure count + skip marks.
+(def- run-rt-ffi-checks ((cc str) (dir str) (nv i64) (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)
+                         (btok-p str) (btail-p str) (novf-p str) (govf-p str) (bwkey-p str)
+                         (samp-p str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((tgt (tc/host-alien-target)))
     (if (equal tgt "")
-      (cons (tc/skip "w2-oracles: unsupported host target for Alien native object link") "")
-      (let* ((obj (cat dir "/rt_ffi_e2e.o"))
-             (bin (cat dir "/rt_ffi_rt"))
-             (flags (append (tc/prod-flags) (tc/host-isa nil)))
-             (al (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
-                                    "--target" tgt "--file" (input-of "rt-e2e") "--out-obj" obj) ""))
-             (objs (if (fx= (at al 0) 0) (compile-rt-objs cc flags (runtime-c-units) dir nil) nil))
-             (aux (list (cat dir "/dp_clang_o2.o") (cat dir "/i8_clang_o2.o") (cat dir "/fenv_clang_o2.o")))
-             (l (cond
-                  ((not (fx= (at al 0) 0)) al)
-                  ((null objs) (vec 1 "" "compile failed"))
-                  (t (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin)))) "")))))
-        (if (and (fx= (at l 0) 0) (fx> (len (input-of "rt-mod")) 0))
-          (cons 0 bin)
-          (progn (print-err (cat "[FAIL] runtime alien rt_ffi_e2e build: " (cat (at l 1) (at l 2)))) (cons 1 "")))))))
-
-;; Build and run pure-Alien --w2-oracles and --runtime-negatives against `cc`; returns failure count + skip marks.
-(def- run-rt-ffi-checks ((cc str) (dir str) (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)
-                         (btok-p str) (btail-p str) (novf-p str) (govf-p str) (bwkey-p str)) -> i64 (!io !fs-ro !exec)
-  (let ((b (build-rt-ffi-bin cc dir)))
-    (if (not (fx= (car b) 0))
-      (if (fx> (tc/skips-of (car b)) 0)
-        (fx+ (car b) (tc/skip "runtime negatives: unsupported host target for Alien native object link"))
-        (car b))
-      (let* ((rw (run-expect-marker "w2-oracles" "[PASS] w2-oracles"
-                                    (list (cdr b) "--w2-oracles" q4e-p q6e-p p0-p p2-p)))
-             (rn (run-expect-marker "runtime negatives" "[PASS] runtime negatives"
-                                    (list (cdr b) "--runtime-negatives" btok-p btail-p novf-p govf-p bwkey-p))))
-        (if (car rw) (print (cdr rw)) nil)
-        (if (car rn) (print (cdr rn)) nil)
-        (fx+ (if (car rw) 0 1) (if (car rn) 0 1))))))
+      (fx+ (fx+ (tc/skip "w2-oracles: unsupported host target for Alien native object link")
+                (tc/skip "runtime negatives: unsupported host target for Alien native object link"))
+           (fx+ (tc/skip "sampler oracle: unsupported host target for Alien native object link")
+                (fx+ (tc/skip "layout1 parity: unsupported host target for Alien native object link")
+                     (tc/skip "l2-pad: unsupported host target for Alien native object link"))))
+      (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
+             (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
+             (aux (list (cat dir "/dp_clang_o2.o") (cat dir "/i8_clang_o2.o") (cat dir "/fenv_clang_o2.o"))))
+        (if (or (null objs) (fx= (len (input-of "rt-mod")) 0))
+          (progn (print-err "[FAIL] runtime shared C object build failed") 1)
+          (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt "ffi,io" (input-of "rt-e2e")
+                                            (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") objs aux))
+                 (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt "ffi,io,fs-ro" (input-of "rt-unit")
+                                            (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin") objs aux))
+                 (f1
+                   (if (equal fbin "")
+                     1
+                     (let* ((rw (run-expect-marker "w2-oracles" "[PASS] w2-oracles:"
+                                                   (list fbin "--w2-oracles" q4e-p q6e-p p0-p p2-p)))
+                            (rn (run-expect-marker "runtime negatives" "[PASS] runtime negatives:"
+                                                   (list fbin "--runtime-negatives" btok-p btail-p novf-p govf-p bwkey-p))))
+                       (if (car rw) (print (cdr rw)) nil)
+                       (if (car rn) (print (cdr rn)) nil)
+                       (count-failed-runs (list rw rn) 0))))
+                 (f2
+                   (if (equal ubin "")
+                     1
+                     (let* ((samp-want (cat "[PASS] sampler oracle: " (cat (str nv) " vectors bit-exact with ref_sample.aln")))
+                            (rs (run-expect-marker "sampler oracle" samp-want (list ubin "--sample" samp-p)))
+                            (rl1 (run-expect-marker "layout1 parity"
+                                                    "[PASS] layout1 parity: 104 Q4_0 and Q8_0 rows bit-exact with layout0"
+                                                    (list ubin "--layout1")))
+                            (rl2 (run-expect-marker "l2-pad"
+                                                    "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
+                                                    (list ubin "--l2-pad")))
+                            (fneg (check-unit-negatives ubin dir)))
+                       (if (car rs) (print (cdr rs)) nil)
+                       (if (car rl1) (print (cdr rl1)) nil)
+                       (if (car rl2) (print (cdr rl2)) nil)
+                       (fx+ (count-failed-runs (list rs rl1 rl2) 0) fneg)))))
+            (fx+ f1 f2)))))))
 
 ;; Count nil `car` entries in a list of `(ok . out)` check results.
 (def- count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64
@@ -1057,11 +1107,12 @@
              (sp (string-find rest " stack=" 0)))
         (s/trim (if (fx> sp 0) (sub rest 0 sp) rest))))))
 
-;; Run one command and verify exit 0 + exact expected `[PASS]` marker with zero `[FAIL]`; returns (ok . stdout).
+;; Run one command and verify exit 0 + stdout line starting with `marker` and zero `[FAIL]`; returns (ok . stdout).
 (def- run-expect-marker ((label str) (marker str) (argv (list str))) -> (pair bool str) (!io !exec)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) marker) (not (s/contains (at r 1) "[FAIL]")))
-      (cons t (s/trim (at r 1)))
+  (let* ((r (sh/exec-cmd argv ""))
+         (out (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (s/starts-with out marker) (not (s/contains out "[FAIL]")))
+      (cons t out)
       (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
              (cons nil "")))))
 
@@ -1293,10 +1344,7 @@
            1
            (let* ((bin (cdr b-cl))
                   (ubin (cdr b-ub))
-                  (r-samp (run-expect-pass "sampler oracle" (list bin "sample" samp-p)))
-                  (r-l1 (run-expect-pass "layout1 parity" (list bin "layout1")))
-                  (r-l2p (run-expect-pass "l2-pad" (list bin "l2-pad")))
-                  (fw2 (run-rt-ffi-checks cl dir q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p))
+                  (fw2 (run-rt-ffi-checks cl dir nv q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
                   (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
                   (r-adm (run-expect-pass "admission" (list bin "admission" llama-p)))
@@ -1305,9 +1353,6 @@
                   (r-ev (run-expect-pass "evidence" (list bin "evidence" llama-p)))
                   (r-pa (run-expect-pass "pool-audit" (list bin "pool-audit")))
                   (r-pa-ub (run-expect-pass "pool-audit ubsan" (list ubin "pool-audit")))
-                  (_p1 (if (car r-samp) (print (cdr r-samp)) nil))
-                  (_p2 (if (car r-l1) (print (cdr r-l1)) nil))
-                  (_p2a (if (car r-l2p) (print (cdr r-l2p)) nil))
                   (_p3 (if (car r-st) (print (cdr r-st)) nil))
                   (_p4 (if (car r-adm) (print (cdr r-adm)) nil))
                   (_p5 (if (and is-linux (car r-hot)) (print (cdr r-hot)) nil))
@@ -1374,7 +1419,7 @@
                   (base-fails
                     (fx+ (car rg5)
                          (count-failed-runs
-                           (list r-samp r-l1 r-l2p r-st r-adm r-hot r-ev r-pa r-pa-ub r-ea r-eb r-ek) 0)))
+                           (list r-st r-adm r-hot r-ev r-pa r-pa-ub r-ea r-eb r-ek) 0)))
                   (tot-f (fx+ (fx+ base-fails f-tail)
                               (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
                   (tot-s (fx+ (tc/skips-of fw2)
