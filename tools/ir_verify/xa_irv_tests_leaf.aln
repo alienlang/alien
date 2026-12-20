@@ -1862,33 +1862,54 @@
 (def- xav-a64-pos-tag0-pro-cases-d () -> list
   (let ((g0 '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (ret) (lbl ".Ls") (movz 0 7 0) (ret)))
         (st '((movz 5 7 0) (str-x 5 0 0))))
-    (list
-      (list "a64-pos-sa-tag0-ind-tc-only-hi-clear" t (xav-a64-tag0-wrap4-dump 'tc-only-pos))
-      (list "a64-pos-sa-tag0-staged-strb-clean" t
-        (xav-a64-tag0-wrap-custom-dump t st
-          '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-            (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
-            (stur-x 1 29 -16) (stur-b 31 29 -24) (movz 1 1 0)
-            (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0)
-            (sub-i 2 29 16) (bl "rt_call_clo")
-            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 19 -1 g0 1 t))
-      (list "a64-pos-sa-tag0-staged-strb-sp-clean" t
-        (xav-a64-tag0-wrap-custom-dump t st
-          '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-            (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
-            (stur-x 1 29 -16) (str-b 31 31 8) (movz 1 1 0) (sub-i 2 29 16) (bl "rt_call_clo")
-            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t))
-      (list "a64-pos-sa-tag0-staged-strb-sinkfree" t
-        (xav-a64-tag0-wrap-custom-dump t nil
-          '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-            (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
-            (stur-x 1 29 -16) (stur-b 31 29 -16) (movz 1 1 0) (sub-i 2 29 16) (bl "rt_call_clo")
-            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t))
-      (list "a64-pos-sa-tag0-nt0-blr-cbz" t (xav-a64-tag0-nt0-blr-pos-dump 'cbz))
-      (list "a64-pos-sa-tag0-nt0-blr-tstbm" t (xav-a64-tag0-nt0-blr-pos-dump 'tstbm))
-      (list "a64-pos-sa-tag0-zeroarg-stin" t (xav-a64-tag0-nt0-blr-pos-dump 'zeroarg-stin))
-      (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr))
-      (list "a64-pos-sa-tag0-ic-slot-overwrite-arity" t (xav-a64-tag0-ic-slot-clear-dump)))))
+    (append
+      (list
+        (list "a64-pos-sa-tag0-ind-tc-only-hi-clear" t (xav-a64-tag0-wrap4-dump 'tc-only-pos))
+        (list "a64-pos-sa-tag0-staged-strb-clean" t
+          (xav-a64-tag0-wrap-custom-dump t st
+            '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+              (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
+              (stur-x 1 29 -16) (stur-b 31 29 -24) (movz 1 1 0)
+              (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0) (movz 3 7 0)
+              (sub-i 2 29 16) (bl "rt_call_clo")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 19 -1 g0 1 t))
+        (list "a64-pos-sa-tag0-staged-strb-sp-clean" t
+          (xav-a64-tag0-wrap-custom-dump t st
+            '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+              (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
+              (stur-x 1 29 -16) (str-b 31 31 8) (movz 1 1 0) (sub-i 2 29 16) (bl "rt_call_clo")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t))
+        (list "a64-pos-sa-tag0-staged-strb-sinkfree" t
+          (xav-a64-tag0-wrap-custom-dump t nil
+            '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+              (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
+              (stur-x 1 29 -16) (stur-b 31 29 -16) (movz 1 1 0) (sub-i 2 29 16) (bl "rt_call_clo")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t))
+        (list "a64-pos-sa-tag0-nt0-blr-cbz" t (xav-a64-tag0-nt0-blr-pos-dump 'cbz))
+        (list "a64-pos-sa-tag0-nt0-blr-tstbm" t (xav-a64-tag0-nt0-blr-pos-dump 'tstbm))
+        (list "a64-pos-sa-tag0-zeroarg-stin" t (xav-a64-tag0-nt0-blr-pos-dump 'zeroarg-stin))
+        (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr))
+        (list "a64-pos-sa-tag0-ic-slot-overwrite-arity" t (xav-a64-tag0-ic-slot-clear-dump))
+        (list "a64-pos-sa-tag0-ind-cs-blr-sinkfree" t (xav-a64-tag0-ind-cs-dump 'blr nil))
+        (list "a64-pos-sa-tag0-ind-cs-blr-cond-sinkfree" t (xav-a64-tag0-ind-cs-dump 'blr-cond nil))
+        (list "a64-pos-sa-tag0-ind-cs-callclo-sinkfree" t (xav-a64-tag0-ind-cs-dump 'callclo nil))
+        (list "a64-pos-sa-tag0-sum-nt5-cs-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'cs nil))
+        (list "a64-pos-sa-tag0-sum-nt5-tail-tg-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'tail-tg-oc nil))
+        (list "a64-pos-sa-tag0-sum-nt5-x1-rsh-sinkfree" t (xav-a64-tag0-sum-nt5-x1-dump 'rsh nil))
+        (list "a64-pos-sa-tag0-bl-tailguard-nt5" t (xav-a64-tag0-ind-cs-dump 'tailguard-nt5 t))
+        (list "a64-pos-sa-tag0-ind-mv-x1-sinkfree" t (xav-a64-tag0-ind-mv-x1-dump nil))
+        (list "a64-pos-sa-tag0-call-oc-keep-x1-sinkfree" t (xav-a64-tag0-sum-nt5-x1-dump 'oc-keep-x1 nil))
+        (list "a64-pos-sa-tag0-ind-tail-clogen-t5-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'tail-br-t5 nil))
+        (list "a64-pos-sa-tag0-hof-map-fold-sinkfree" t (xav-a64-tag0-hof-dump 'map-fold nil))
+        (list "a64-pos-sa-tag0-hof-map-fold-clean" t (xav-a64-tag0-hof-dump 'map-fold-clean t))
+        (list "a64-pos-sa-tag0-hof-map-fold-hi-t5" t (xav-a64-tag0-hof-dump 'map-fold-hi-t5 t))
+        (list "a64-pos-sa-tag0-hof-xa-try-sinkfree" nil (xav-a64-tag0-xtry-dump 'direct nil))
+        (list "a64-pos-sa-tag0-hof-xa-try-clean" nil (xav-a64-tag0-xtry-dump 'clean t))
+        (list "a64-pos-sa-tag0-hof-pfold-sinkfree" nil (xav-a64-tag0-hof-dump 'pfold nil))
+        (list "a64-pos-sa-tag0-hof-pfold-clean" nil (xav-a64-tag0-hof-dump 'pfold-clean t))
+        (list "a64-pos-sa-tag0-hof-acr-pfold-sinkfree" nil (xav-a64-tag0-hof-dump 'acr-pfold nil))
+        (list "a64-pos-sa-tag0-hof-acr-pfold-clean" nil (xav-a64-tag0-hof-dump 'acr-pfold-clean t)))
+      (append (xav-a64-pos-tag0-pro-cases-e) (append (xav-a64-pos-tag0-pro-cases-f) (xav-a64-pos-tag0-pro-cases-g))))))
 
 ;; Build compact positive controls for `nt0` `cbz`/`tst-bm` `blr` filtering (`filter-nt0-am`) and zero-arg
 ;; `rt_call_clo` `staged-prov` isolation (`'cbz`, `'tstbm`, `'zeroarg-stin`).
@@ -2290,7 +2311,8 @@
   (let ((g0 '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (ret) (lbl ".Ls") (movz 0 7 0) (ret)))
         (st '((movz 5 7 0) (str-x 5 0 0)))
         (err "forbidden store through static code/data label address x0"))
-    (list
+    (append
+      (list
       (list "a64-neg-sa-tag0-ind-wrap-vdup-gpr-rn" t
         (xav-a64-tag0-wrap-custom-dump nil '((mov-rr 10 0) (fmov-xd 0 0) (movz 5 7 0) (str-x 5 0 0))
           '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
@@ -2425,7 +2447,8 @@
           '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 1024)
             (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
             (sub-i 2 29 1000) (str-x 1 2 0) (str-b 31 2 0) (movz 1 1 0) (bl "rt_call_clo")
-            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t) err))))
+            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t) err))
+      (xav-a64-neg-tag0-pro-cases-i))))
 
 ;; Targeted `-v2` negative fixtures (part 1): `'tc-sh-epi`, `'oc-ld-ataken`, `'oc-ld-str`, `'fp-lane7`, `'oc-rsh`.
 (def- xav-a64-tag0-extra-pin-dump ((kind sym)) -> list

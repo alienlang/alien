@@ -2831,7 +2831,8 @@
        (let ((tg (case op ((bl b b-far) a1) ((tbz tbz-far tbnz tbnz-far) a3) (else a2))))
          (cond
            ((not (stringp tg)) nil)
-           ((or (equal tg "rt_call_clo") (equal tg "rt_b_funcall") (equal tg "rt_b_apply") (equal tg "rt_tail_guard"))
+           ((or (equal tg "rt_call_clo") (equal tg "rt_b_funcall") (equal tg "rt_b_apply") (equal tg "rt_tail_guard")
+                (xav-a64-sa-hof-rt-p tg))
             (not (fx= clo-cs 0)))
            (t (let ((sv (get-or sums tg nil)))
                 (and (vecp sv) (fx>= (vec-len sv) 10) (not (fx= (at sv 9) 0))))))))
@@ -2914,13 +2915,13 @@
                (mvh1 (or mvh (and in-st mv-p))))
           (xav-a64-sa-call-cs-loop (fx+ k 1) cs9 p3 p4 p5 sp-off no-oc bwr1 bret1 ns1 nv1 osh1 mvh1))))))
 
-;; Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`.
+;; Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh cs-gn)`.
 (def xav-a64-sa-call-cs ((sv (? vec)) (p3 i64) (p4 i64) (p5 i64) (sp-off (? xai-int-int-map))
                          (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (ntc (? (pair xai-int-int-map i64)))
                          (no-oc bool) (acc vec))
-  -> (values i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec i64)
+  -> (values i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec i64 bool)
   (if (or (null sv) (fx< (vec-len sv) 10) (fx= (at sv 9) 0) (and (fx= p3 0) (fx= p4 0) (fx= p5 0)))
-    (values np0 np1 nfp0 nfp1 ntc acc 0)
+    (values np0 np1 nfp0 nfp1 ntc acc 0 nil)
     (let ((cs9 (at sv 9)))
       (bind (bwr bret ns nv osh mvh) (xav-a64-sa-call-cs-loop 0 cs9 p3 p4 p5 sp-off no-oc 0 0 0 0 0 nil)
         (let* ((p5w (if (fx= bret 0) 0 (fxor bret (fxor (fxshl bret 12) (fxor (fxshl bret 24) (fxor (fxshl bret 36) (fxshl bret 48)))))))
@@ -2934,7 +2935,7 @@
                (acc0b (if mvh (put acc0 7 (fxor (at acc0 7) 4294967296)) acc0))
                (noc (if no-oc 0 (fxor ns (fxshl nv 10))))
                (acc1 (if (fx= noc 0) acc0b (put acc0b 8 (fxor (at acc0b 8) noc)))))
-          (values t0 t1 tfp0 tfp1 ttc acc1 osh))))))
+          (values t0 t1 tfp0 tfp1 ttc acc1 osh (not (fx= (fxand bret 1024) 0))))))))
 
 ;; Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`.
 (def- xav-a64-sa-cs-oc-bad-loop ((k i64) (sa-cs i64) (oc-s i64) (oc-v i64) (consts xai-int-int-map) (bad i64)) -> i64
