@@ -316,7 +316,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML ([`lib/ml/`](lib/ml/), 328 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML ([`lib/ml/`](lib/ml/), 330 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
   - **Single-GPU A100:**
