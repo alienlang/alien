@@ -1849,14 +1849,29 @@
          (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
     (cons mod2 (xa-append-fast (cdr ipr) (xa-be-a64-qs-routines-ir)))))
+;; Collect label names of `global-defs` entries (string, `(hidden . name)`, `(cname . lname)`, or sym tuple) into a map.
+(def xa-be-a64-gdef-lbl-set (gdefs m)
+  (if (null gdefs) m
+    (let ((g (car gdefs)))
+      (xa-be-a64-gdef-lbl-set (cdr gdefs)
+        (cond
+          ((stringp g) (put m g t))
+          ((and (pairp g) (eq (car g) 'hidden) (stringp (cdr g))) (put m (cdr g) t))
+          ((and (pairp g) (fx>= (xa-list-len g) 5) (stringp (xa-obj-sym-name g)))
+           (let ((o (xa-obj-sym-off g))) (put m (if (stringp o) o (xa-obj-sym-name g)) t)))
+          ((and (pairp g) (stringp (cdr g))) (put m (cdr g) t))
+          (t m))))))
 ;; True when code label `nm` starts a new top-level function atom (excludes dot/debug, jump-table `xjta_`/`xjtb_`/`xjtd_`,
-;; leaf `xa_lf_*`, EH `__xa_exp_eh_*`, and `Lr*`/`L_*` local assembler labels).
+;; leaf `xa_lf_*`, EH `__xa_exp_eh_*`, and internal `Lr[0-9]*` media-leaf local assembler labels).
 (def xa-be-a64-fn-root-lbl-p (nm)
   (and (xa-dw-fn-label-p nm)
        (not (and (fx>= (len nm) 6) (string-eq-at nm 0 "xa_lf_")))
        (not (and (fx>= (len nm) 12) (string-eq-at nm 0 "__xa_exp_eh_")))
-       (not (and (fx>= (len nm) 2) (fx= (char-code-at nm 0) 76)
-                 (let ((c (char-code-at nm 1))) (or (fx= c 114) (fx= c 95)))))))
+       (not (and (fx>= (len nm) 3) (fx= (char-code-at nm 0) 76) (fx= (char-code-at nm 1) 114)
+                 (let ((c (char-code-at nm 2))) (and (fx>= c 48) (fx<= c 57)))))))
+;; True when code label `nm` starts a top-level function atom, treating any non-dot/non-debug global in `gset` as a root.
+(def xa-be-a64-fn-root-lbl-g-p (nm gset)
+  (if (and (mapp gset) (has gset nm)) (xa-dw-fn-label-p nm) (xa-be-a64-fn-root-lbl-p nm)))
 (def- xa-be-a64-zero-sz-form-p (f)
   (and (pairp f)
        (let ((op (car f)))
@@ -1868,30 +1883,33 @@
 ;; Pass 1 of cross-function branch widening: map every code label to its owning top-level function slice id,
 ;; grouping consecutive labels across alignment/zero-size forms (matching `xa-be-a64-layout-loop`) so an alias
 ;; label immediately before a function root receives the root's slice id.
-(def- xa-be-a64-index-fn-lbls (forms cur-sid pend has-root m)
+(def- xa-be-a64-index-fn-lbls (forms cur-sid pend has-root gset m)
   (if (null forms)
     (if (null pend) m (xa-be-a64-put-pending pend (if has-root (fx+ cur-sid 1) cur-sid) m))
     (let ((f (car forms)))
       (cond
         ((and (pairp f) (eq (car f) 'lbl))
          (let ((nm (nth 1 f)))
-           (xa-be-a64-index-fn-lbls (cdr forms) cur-sid (cons nm pend) (or has-root (xa-be-a64-fn-root-lbl-p nm)) m)))
-        ((xa-be-a64-zero-sz-form-p f) (xa-be-a64-index-fn-lbls (cdr forms) cur-sid pend has-root m))
+           (xa-be-a64-index-fn-lbls (cdr forms) cur-sid (cons nm pend)
+             (or has-root (xa-be-a64-fn-root-lbl-g-p nm gset)) gset m)))
+        ((xa-be-a64-zero-sz-form-p f)
+         (xa-be-a64-index-fn-lbls (cdr forms) cur-sid pend has-root gset m))
         (t
          (let* ((sid1 (if has-root (fx+ cur-sid 1) cur-sid))
                 (m1 (if (null pend) m (xa-be-a64-put-pending pend sid1 m))))
-           (xa-be-a64-index-fn-lbls (cdr forms) sid1 nil nil m1)))))))
+           (xa-be-a64-index-fn-lbls (cdr forms) sid1 nil nil gset m1)))))))
 ;; Pass 2: widen cross-function conditional branches (`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) to `*-far` (`b.<inv> +8; b tgt`)
 ;; so Mach-O64 `MH_SUBSECTIONS_VIA_SYMBOLS` and ELF64 `--gc-sections` split every function into an independent atom.
-(def- xa-be-a64-widen-cross-br-loop (forms cur-sid has-root lbl-sid acc)
+(def- xa-be-a64-widen-cross-br-loop (forms cur-sid has-root gset lbl-sid acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms)) (op (if (pairp f) (car f) nil)))
       (cond
         ((eq op 'lbl)
-         (xa-be-a64-widen-cross-br-loop (cdr forms) cur-sid (or has-root (xa-be-a64-fn-root-lbl-p (nth 1 f))) lbl-sid (cons f acc)))
+         (xa-be-a64-widen-cross-br-loop (cdr forms) cur-sid
+           (or has-root (xa-be-a64-fn-root-lbl-g-p (nth 1 f) gset)) gset lbl-sid (cons f acc)))
         ((xa-be-a64-zero-sz-form-p f)
-         (xa-be-a64-widen-cross-br-loop (cdr forms) cur-sid has-root lbl-sid (cons f acc)))
+         (xa-be-a64-widen-cross-br-loop (cdr forms) cur-sid has-root gset lbl-sid (cons f acc)))
         (t
          (let ((sid1 (if has-root (fx+ cur-sid 1) cur-sid)))
            (cond
@@ -1900,14 +1918,14 @@
                      (nf (if (and (numberp ts) (not (fx= ts sid1)))
                            (list (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far)) (nth 1 f) (nth 2 f))
                            f)))
-                (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil lbl-sid (cons nf acc))))
+                (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil gset lbl-sid (cons nf acc))))
              ((or (eq op 'tbz) (eq op 'tbnz))
               (let* ((ts (get lbl-sid (nth 3 f)))
                      (nf (if (and (numberp ts) (not (fx= ts sid1)))
                            (list (if (eq op 'tbz) 'tbz-far 'tbnz-far) (nth 1 f) (nth 2 f) (nth 3 f))
                            f)))
-                (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil lbl-sid (cons nf acc))))
-             (t (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil lbl-sid (cons f acc))))))))))
+                (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil gset lbl-sid (cons nf acc))))
+             (t (xa-be-a64-widen-cross-br-loop (cdr forms) sid1 nil gset lbl-sid (cons f acc))))))))))
 ;; Collect sorted unique final byte offsets of all top-level function roots (`wcode` labels + `resolved-globals`).
 (def- xa-be-a64-collect-root-offs-w (forms text-lbls acc)
   (if (null forms) acc
@@ -1920,7 +1938,7 @@
   (if (null gdefs) acc
     (let ((d (car gdefs)))
       (xa-be-a64-collect-root-offs-g (cdr gdefs)
-        (if (and (eq (xa-obj-sym-sec d) 'text) (xa-be-a64-fn-root-lbl-p (xa-obj-sym-name d)))
+        (if (and (eq (xa-obj-sym-sec d) 'text) (xa-dw-fn-label-p (xa-obj-sym-name d)))
           (cons (xa-obj-sym-off d) acc) acc)))))
 (def- xa-be-a64-seed-root-aligns (rv i n acc)
   (if (fx>= i n) acc
@@ -1953,10 +1971,10 @@
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (lib-p (xa-be-a64-obj-opt opts 'lib-p nil))
          (gc-sec-p (and lib-p (xa-tgt-gc-sec-p tgt-desc)))
-         (lbl-sid0 (if (and gc-sec-p (not (xa-obj-leaf-short-catch-p tgt-desc)))
-                     (xa-be-a64-index-fn-lbls code-forms1 0 nil nil (map)) nil))
+         (gset0 (if (and gc-sec-p (not (xa-obj-leaf-short-catch-p tgt-desc))) (xa-be-a64-gdef-lbl-set global-defs (map)) nil))
+         (lbl-sid0 (if (not (null gset0)) (xa-be-a64-index-fn-lbls code-forms1 0 nil nil gset0 (map)) nil))
          (code-forms (if (not (null lbl-sid0))
-                       (xa-be-a64-widen-cross-br-loop code-forms1 0 nil lbl-sid0 nil)
+                       (xa-be-a64-widen-cross-br-loop code-forms1 0 nil gset0 lbl-sid0 nil)
                        code-forms1))
          (cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
          (text-lbls (nth 1 cinfo))
