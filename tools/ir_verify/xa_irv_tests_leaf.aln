@@ -716,7 +716,7 @@
         (xav-a64-csp-pro-bridge-dump "xfn_pro_p1" 'ok))
       (list "a64-csp-pos-shared-pro-bridge-depth4" nil
         (xav-a64-csp-pro-bridge-dump "xfn_pro_p2" 'depth4)))
-      (append (xav-a64-otel-pos-cases) (xav-a64-pos-tag0-pro-cases-b)))))
+      (append (xav-a64-otel-pos-cases) (append (xav-a64-fxv-rx-pos-cases) (xav-a64-pos-tag0-pro-cases-b))))))
 
 ;; Build an AIR-backed 2-function `-v2` indirect `blr` closure dump (`static-p` selects `xclo_lam_t_9901 + 4` vs
 ;; `rt_alloc_clo` of `xfn_t0_g`) passing a raw 8-aligned code/data label (`xfn_t0_g` or `xba_dfk_0`) to `blr 16` while
@@ -862,7 +862,7 @@
         (xav-a64-tag0-oc-dump t c-tc 6
           '((lbl "xfn_t0_g") (ldr-x 1 28 512) (and-bm 2 1 0 2) (cbnz 2 ".Ls") (movz 5 7 0) (str-x 5 1 0) (lbl ".Ls") (movz 0 7 0) (ret)))
         "forbidden static code/data label address passed in tc to xfn_t0_g (stores through parameter)"))
-      (append (xav-a64-otel-neg-cases) (xav-a64-neg-tag0-pro-cases-b)))))
+      (append (xav-a64-otel-neg-cases) (append (xav-a64-fxv-rx-neg-cases) (xav-a64-neg-tag0-pro-cases-b))))))
 
 ;; Negative AArch64 forgery fixtures (part 2) pinning `[x28 + 216]` mv-count provenance preservation, self-fallthrough
 ;; conditional branch soundness, opcode/depth live guards, indirect `blr`/`sclo` raw labels, and shared prologue bridges.
