@@ -120,6 +120,14 @@
                                  (diag-row-3d c wx wy wz nx xy lo hi out))))
            (diag-rows nx ny nz xy c wx wy wz (fx+ y 1) z o1)))))
 
+  ;; Fast check for uniform positive diffusion and nonnegative reaction; bails to coeff-scan on mismatch.
+  (def- coeff-unif ((a f64-vec) (c f64-vec) (a0 f64) (c0 f64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) 2)
+      ((and (f64= (f64-vec-ref a i) a0) (f64= (f64-vec-ref c i) c0))
+       (coeff-unif a c a0 c0 (fx+ i 1) n))
+      (t (coeff-scan a c a0 c0 nil i n))))
+
   ;; Validates positivity of a and nonnegativity of c in one pass, returning 0 invalid, 1 variable, 2 uniform.
   (def- coeff-scan ((a f64-vec) (c f64-vec) (a0 f64) (c0 f64) (unif bool) (i i64) (n i64)) -> i64
     (if (fx>= i n) (if unif 2 1)
@@ -169,26 +177,7 @@
           ((fx= kind 1) (f64- (f64-vec-ref b i) (f64-vec-ref u i)))
           (t (f64-vec-ref b i))))
 
-  ;; Uniform 2D interior residual row: 5 GPRs + 3 XMMs, zero stack spills, half the loads of variable-coeff.
-  (def- res-row-2d-c ((cwx f64) (cwy f64) (cdiag f64) (u &f64-vec) (b f64-vec)
-                      (nx i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
-             (au (f64- (f64* cdiag (f64-vec-ref u i)) (f64+ ax ay))))
-        (res-row-2d-c cwx cwy cdiag u b nx (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
-
-  ;; Uniform 3D interior residual row: 6 GPRs + 4 XMMs, zero face/diag array loads.
-  (def- res-row-3d-c ((cwx f64) (cwy f64) (cwz f64) (cdiag f64) (u &f64-vec) (b f64-vec)
-                      (nx i64) (xy i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
-             (az (f64* cwz (f64+ (f64-vec-ref u (fx- i xy)) (f64-vec-ref u (fx+ i xy)))))
-             (au (f64- (f64* cdiag (f64-vec-ref u i)) (f64+ (f64+ ax ay) az))))
-        (res-row-3d-c cwx cwy cwz cdiag u b nx xy (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
-
-  ;; Uniform interior row for kind 0 (Au) or kind 2 (damped Jacobi).
+  ;; Uniform interior row for kind 0 (Au), kind 1 (b - Au), or kind 2 (damped Jacobi).
   (def- field-row-gen-c ((cwx f64) (cwy f64) (cwz f64) (cdiag f64) (u &f64-vec) (b f64-vec)
                          (nx i64) (xy i64) (nz i64) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
@@ -197,10 +186,12 @@
              (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
              (az (if (fx= nz 1) 0.0 (f64* cwz (f64+ (f64-vec-ref u (fx- i xy)) (f64-vec-ref u (fx+ i xy))))))
              (au (f64- (f64* cdiag ui) (f64+ (f64+ ax ay) az)))
-             (v (if (fx= kind 0) au (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) cdiag))))))
+             (v (cond ((fx= kind 0) au)
+                      ((fx= kind 1) (f64- (f64-vec-ref b i) au))
+                      (t (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) cdiag)))))))
         (field-row-gen-c cwx cwy cwz cdiag u b nx xy nz kind (fx+ i 1) end (f64-vec-set out i v)))))
 
-  ;; Walks y-rows of one z-plane on a uniform grid, dispatching boundary endpoints and zero-spill row kernels.
+  ;; Walks y-rows of one z-plane on a uniform grid, dispatching boundary endpoints and interior row kernel.
   (def- field-plane-c ((g Grid) (u &f64-vec) (b f64-vec) (nx i64) (ny i64) (nz i64) (xy i64)
                        (kind i64) (zbase i64) (y i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= y ny) out
@@ -209,13 +200,8 @@
           (field-plane-c g u b nx ny nz xy kind zbase (fx+ y 1) (edge-seg u b kind base (fx+ base nx) out))
           (let* ((lo (fx+ base 1)) (hi (fx+ base (fx- nx 1)))
                  ((o1 !f64-vec) (f64-vec-set out base (edge-val u b kind base)))
-                 ((o2 !f64-vec)
-                  (cond
-                    ((and (fx= kind 1) (fx= nz 1))
-                     (res-row-2d-c (grid-cwx g) (grid-cwy g) (grid-cdiag g) u b nx lo hi o1))
-                    ((fx= kind 1)
-                     (res-row-3d-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g) u b nx xy lo hi o1))
-                    (t (field-row-gen-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g) u b nx xy nz kind lo hi o1))))
+                 ((o2 !f64-vec) (field-row-gen-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g)
+                                  u b nx xy nz kind lo hi o1))
                  ((o3 !f64-vec) (f64-vec-set o2 hi (edge-val u b kind hi))))
             (field-plane-c g u b nx ny nz xy kind zbase (fx+ y 1) o3))))))
 
@@ -228,31 +214,7 @@
           (field-planes-c g u b nx ny nz xy kind (fx+ z 1) (edge-seg u b kind zbase (fx+ zbase xy) out))
           (field-planes-c g u b nx ny nz xy kind (fx+ z 1) (field-plane-c g u b nx ny nz xy kind zbase 0 out))))))
 
-  ;; Fast 2D variable-coefficient interior residual row.
-  (def- res-row-2d ((wx f64-vec) (wy f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
-                    (nx i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
-                       (f64* (f64-vec-ref wx i) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64+ (f64* (f64-vec-ref wy (fx- i nx)) (f64-vec-ref u (fx- i nx)))
-                       (f64* (f64-vec-ref wy i) (f64-vec-ref u (fx+ i nx)))))
-             (au (f64- (f64* (f64-vec-ref d i) (f64-vec-ref u i)) (f64+ (f64+ ax ay) 0.0))))
-        (res-row-2d wx wy d u b nx (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
-
-  ;; Fast 3D variable-coefficient interior residual row.
-  (def- res-row-3d ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
-                    (nx i64) (xy i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
-                       (f64* (f64-vec-ref wx i) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64+ (f64* (f64-vec-ref wy (fx- i nx)) (f64-vec-ref u (fx- i nx)))
-                       (f64* (f64-vec-ref wy i) (f64-vec-ref u (fx+ i nx)))))
-             (az (f64+ (f64* (f64-vec-ref wz (fx- i xy)) (f64-vec-ref u (fx- i xy)))
-                       (f64* (f64-vec-ref wz i) (f64-vec-ref u (fx+ i xy)))))
-             (au (f64- (f64* (f64-vec-ref d i) (f64-vec-ref u i)) (f64+ (f64+ ax ay) az))))
-        (res-row-3d wx wy wz d u b nx xy (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
-
-  ;; General interior row for kind 0 (Au) or kind 2 (damped Jacobi), bit-exact, hoisted vectors.
+  ;; General variable-coefficient interior row for kind 0 (Au), kind 1 (b-Au), or kind 2 (damped Jacobi).
   (def- field-row-gen ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                        (nx i64) (xy i64) (nz i64) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
@@ -265,11 +227,12 @@
                    (f64+ (f64* (f64-vec-ref wz (fx- i xy)) (f64-vec-ref u (fx- i xy)))
                          (f64* (f64-vec-ref wz i) (f64-vec-ref u (fx+ i xy))))))
              (au (f64- (f64* di ui) (f64+ (f64+ ax ay) az)))
-             (v (if (fx= kind 0) au
-                  (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) di))))))
+             (v (cond ((fx= kind 0) au)
+                      ((fx= kind 1) (f64- (f64-vec-ref b i) au))
+                      (t (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) di)))))))
         (field-row-gen wx wy wz d u b nx xy nz kind (fx+ i 1) end (f64-vec-set out i v)))))
 
-  ;; Walks y-rows of one z-plane, dispatching boundary endpoints and fast interior row kernels without division.
+  ;; Walks y-rows of one z-plane, dispatching boundary endpoints and interior row kernels without division.
   (def- field-plane ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                      (nx i64) (ny i64) (nz i64) (xy i64) (kind i64) (zbase i64) (y i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= y ny) out
@@ -279,10 +242,7 @@
             (edge-seg u b kind base (fx+ base nx) out))
           (let* ((lo (fx+ base 1)) (hi (fx+ base (fx- nx 1)))
                  ((o1 !f64-vec) (f64-vec-set out base (edge-val u b kind base)))
-                 ((o2 !f64-vec) (cond
-                                  ((and (fx= kind 1) (fx= nz 1)) (res-row-2d wx wy d u b nx lo hi o1))
-                                  ((fx= kind 1) (res-row-3d wx wy wz d u b nx xy lo hi o1))
-                                  (t (field-row-gen wx wy wz d u b nx xy nz kind lo hi o1))))
+                 ((o2 !f64-vec) (field-row-gen wx wy wz d u b nx xy nz kind lo hi o1))
                  ((o3 !f64-vec) (f64-vec-set o2 hi (edge-val u b kind hi))))
             (field-plane wx wy wz d u b nx ny nz xy kind zbase (fx+ y 1) o3))))))
 
@@ -303,103 +263,58 @@
         (field-planes-c g u b nx ny nz (fx* nx ny) kind 0 out)
         (field-planes (grid-wx g) (grid-wy g) (grid-wz g) (grid-diag g) u b nx ny nz (fx* nx ny) kind 0 out))))
 
-  ;; Zero-spill 5-GPR uniform 2D red-black GS inner row using guarded reciprocal multiply (zero divsd, #505 BCE).
-  (def- color-row-2d-cmul ((cwx f64) (cwy f64) (invd f64) (b f64-vec) (nx i64)
-                           (i i64) (end i64) (u !f64-vec)) -> !f64-vec
+  ;; Fallback uniform red-black GS inner row loop (used only for non-nested grids and FMG).
+  (def- color-row-c ((cwx f64) (cwy f64) (cwz f64) (invd f64) (b f64-vec) (nx i64) (xy i64) (nz i64)
+                     (i i64) (end i64) (u !f64-vec)) -> !f64-vec
     (if (fx>= i end) u
       (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
              (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
-             (v (f64* (f64+ (f64-vec-ref b i) (f64+ ax ay)) invd)))
-        (color-row-2d-cmul cwx cwy invd b nx (fx+ i 2) end (f64-vec-set u i v)))))
-
-  ;; Zero-spill 6-GPR uniform 3D red-black GS inner row using guarded reciprocal multiply (zero divsd, #505 BCE).
-  (def- color-row-3d-cmul ((cwx f64) (cwy f64) (cwz f64) (invd f64) (b f64-vec) (nx i64) (xy i64)
-                           (i i64) (end i64) (u !f64-vec)) -> !f64-vec
-    (if (fx>= i end) u
-      (let* ((ax (f64* cwx (f64+ (f64-vec-ref u (fx- i 1)) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64* cwy (f64+ (f64-vec-ref u (fx- i nx)) (f64-vec-ref u (fx+ i nx)))))
-             (az (f64* cwz (f64+ (f64-vec-ref u (fx- i xy)) (f64-vec-ref u (fx+ i xy)))))
+             (az (if (fx= nz 1) 0.0 (f64* cwz (f64+ (f64-vec-ref u (fx- i xy)) (f64-vec-ref u (fx+ i xy))))))
              (v (f64* (f64+ (f64-vec-ref b i) (f64+ (f64+ ax ay) az)) invd)))
-        (color-row-3d-cmul cwx cwy cwz invd b nx xy (fx+ i 2) end (f64-vec-set u i v)))))
+        (color-row-c cwx cwy cwz invd b nx xy nz (fx+ i 2) end (f64-vec-set u i v)))))
 
-  ;; Visits interior 2D checkerboard rows on a uniform grid.
-  (def- color-rows-2d-c ((cwx f64) (cwy f64) (invd f64) (b f64-vec) (color i64)
-                         (y i64) (nx i64) (ny1 i64) (u !f64-vec)) -> !f64-vec
-    (if (fx>= y ny1) u
-      (let* ((x (fx+ 1 (fxand (fx+ (fx+ y color) 1) 1))) (base (fx* y nx)))
-        (color-rows-2d-c cwx cwy invd b color (fx+ y 1) nx ny1
-          (color-row-2d-cmul cwx cwy invd b nx (fx+ base x) (fx+ base (fx- nx 1)) u)))))
-
-  ;; Visits interior 3D checkerboard rows on a uniform grid.
-  (def- color-rows-3d-c ((cwx f64) (cwy f64) (cwz f64) (invd f64) (b f64-vec) (color i64)
-                         (y i64) (z i64) (nx i64) (ny1 i64) (nz1 i64) (xy i64) (u !f64-vec)) -> !f64-vec
+  ;; Visits interior 2D/3D checkerboard rows on a uniform grid (fallback path).
+  (def- color-rows-c ((cwx f64) (cwy f64) (cwz f64) (invd f64) (b f64-vec) (color i64)
+                      (y i64) (z i64) (nx i64) (ny1 i64) (nz i64) (xy i64) (u !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= z nz1) u)
-      ((fx>= y ny1) (color-rows-3d-c cwx cwy cwz invd b color 1 (fx+ z 1) nx ny1 nz1 xy u))
+      ((and (fx> nz 1) (fx>= z (fx- nz 1))) u)
+      ((fx>= y ny1) (if (fx= nz 1) u (color-rows-c cwx cwy cwz invd b color 1 (fx+ z 1) nx ny1 nz xy u)))
       (t (let* ((x (fx+ 1 (fxand (fx+ (fx+ (fx+ y z) color) 1) 1)))
                 (base (fx+ (fx* y nx) (fx* z xy))))
-           (color-rows-3d-c cwx cwy cwz invd b color (fx+ y 1) z nx ny1 nz1 xy
-             (color-row-3d-cmul cwx cwy cwz invd b nx xy (fx+ base x) (fx+ base (fx- nx 1)) u))))))
+           (color-rows-c cwx cwy cwz invd b color (fx+ y 1) z nx ny1 nz xy
+             (color-row-c cwx cwy cwz invd b nx xy nz (fx+ base x) (fx+ base (fx- nx 1)) u))))))
 
-  ;; Fast 2D variable-coefficient red-black GS inner row loop.
-  (def- color-row-2d ((wx f64-vec) (wy f64-vec) (d f64-vec) (b f64-vec) (nx i64)
-                      (i i64) (end i64) (u !f64-vec)) -> !f64-vec
+  ;; Variable-coefficient 2D/3D red-black GS inner row loop.
+  (def- color-row-v ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (b f64-vec) (nx i64) (xy i64) (nz i64)
+                     (i i64) (end i64) (u !f64-vec)) -> !f64-vec
     (if (fx>= i end) u
       (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
                        (f64* (f64-vec-ref wx i) (f64-vec-ref u (fx+ i 1)))))
              (ay (f64+ (f64* (f64-vec-ref wy (fx- i nx)) (f64-vec-ref u (fx- i nx)))
                        (f64* (f64-vec-ref wy i) (f64-vec-ref u (fx+ i nx)))))
-             (v (f64/ (f64+ (f64-vec-ref b i) (f64+ (f64+ ax ay) 0.0)) (f64-vec-ref d i))))
-        (color-row-2d wx wy d b nx (fx+ i 2) end (f64-vec-set u i v)))))
-
-  ;; Fast 3D variable-coefficient red-black GS inner row loop.
-  (def- color-row-3d ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (b f64-vec) (nx i64) (xy i64)
-                      (i i64) (end i64) (u !f64-vec)) -> !f64-vec
-    (if (fx>= i end) u
-      (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
-                       (f64* (f64-vec-ref wx i) (f64-vec-ref u (fx+ i 1)))))
-             (ay (f64+ (f64* (f64-vec-ref wy (fx- i nx)) (f64-vec-ref u (fx- i nx)))
-                       (f64* (f64-vec-ref wy i) (f64-vec-ref u (fx+ i nx)))))
-             (az (f64+ (f64* (f64-vec-ref wz (fx- i xy)) (f64-vec-ref u (fx- i xy)))
-                       (f64* (f64-vec-ref wz i) (f64-vec-ref u (fx+ i xy)))))
+             (az (if (fx= nz 1) 0.0
+                   (f64+ (f64* (f64-vec-ref wz (fx- i xy)) (f64-vec-ref u (fx- i xy)))
+                         (f64* (f64-vec-ref wz i) (f64-vec-ref u (fx+ i xy))))))
              (v (f64/ (f64+ (f64-vec-ref b i) (f64+ (f64+ ax ay) az)) (f64-vec-ref d i))))
-        (color-row-3d wx wy wz d b nx xy (fx+ i 2) end (f64-vec-set u i v)))))
+        (color-row-v wx wy wz d b nx xy nz (fx+ i 2) end (f64-vec-set u i v)))))
 
-  ;; Visits interior 2D variable-coefficient checkerboard lanes directly with hoisted grid vectors.
-  (def- color-rows-2d ((wx f64-vec) (wy f64-vec) (d f64-vec) (b f64-vec) (color i64)
-                       (y i64) (nx i64) (ny1 i64) (u !f64-vec)) -> !f64-vec
-    (if (fx>= y ny1) u
-      (let* ((x (fx+ 1 (fxand (fx+ (fx+ y color) 1) 1))) (base (fx* y nx)))
-        (color-rows-2d wx wy d b color (fx+ y 1) nx ny1
-          (color-row-2d wx wy d b nx (fx+ base x) (fx+ base (fx- nx 1)) u)))))
-
-  ;; Visits interior 3D variable-coefficient checkerboard lanes directly with hoisted grid vectors.
-  (def- color-rows-3d ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (b f64-vec) (color i64)
-                       (y i64) (z i64) (nx i64) (ny1 i64) (nz1 i64) (xy i64) (u !f64-vec)) -> !f64-vec
+  ;; Visits interior 2D/3D variable-coefficient checkerboard rows directly with hoisted grid vectors.
+  (def- color-rows-v ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (b f64-vec) (color i64)
+                      (y i64) (z i64) (nx i64) (ny1 i64) (nz i64) (xy i64) (u !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= z nz1) u)
-      ((fx>= y ny1) (color-rows-3d wx wy wz d b color 1 (fx+ z 1) nx ny1 nz1 xy u))
+      ((and (fx> nz 1) (fx>= z (fx- nz 1))) u)
+      ((fx>= y ny1) (if (fx= nz 1) u (color-rows-v wx wy wz d b color 1 (fx+ z 1) nx ny1 nz xy u)))
       (t (let* ((x (fx+ 1 (fxand (fx+ (fx+ (fx+ y z) color) 1) 1)))
                 (base (fx+ (fx* y nx) (fx* z xy))))
-           (color-rows-3d wx wy wz d b color (fx+ y 1) z nx ny1 nz1 xy
-             (color-row-3d wx wy wz d b nx xy (fx+ base x) (fx+ base (fx- nx 1)) u))))))
+           (color-rows-v wx wy wz d b color (fx+ y 1) z nx ny1 nz xy
+             (color-row-v wx wy wz d b nx xy nz (fx+ base x) (fx+ base (fx- nx 1)) u))))))
 
   ;; Seeds a color pass at the first interior row of the first interior plane.
   (def- color-sweep ((g Grid) (b f64-vec) (u !f64-vec) (color i64)) -> !f64-vec
-    (let ((nx (grid-nx g))
-          (ny (grid-ny g))
-          (nz (grid-nz g)))
-      (cond
-        ((grid-uniform g)
-         (if (fx= nz 1)
-           (color-rows-2d-c (grid-cwx g) (grid-cwy g) (grid-invd g) b color 1 nx (fx- ny 1) u)
-           (color-rows-3d-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-invd g) b color 1 1
-             nx (fx- ny 1) (fx- nz 1) (fx* nx ny) u)))
-        ((fx= nz 1)
-         (color-rows-2d (grid-wx g) (grid-wy g) (grid-diag g) b color 1 nx (fx- ny 1) u))
-        (t
-         (color-rows-3d (grid-wx g) (grid-wy g) (grid-wz g) (grid-diag g) b color 1 1
-           nx (fx- ny 1) (fx- nz 1) (fx* nx ny) u)))))
+    (let ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)) (z0 (if (fx= (grid-nz g) 1) 0 1)))
+      (if (grid-uniform g)
+        (color-rows-c (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-invd g) b color 1 z0 nx (fx- ny 1) nz (fx* nx ny) u)
+        (color-rows-v (grid-wx g) (grid-wy g) (grid-wz g) (grid-diag g) b color 1 z0 nx (fx- ny 1) nz (fx* nx ny) u))))
 
   ;; Performs two red-black GS sweeps in place on u (reversing red/black order on post-smoothing).
   (def- smooth-rbgs ((g Grid) (b f64-vec) (u !f64-vec) (first i64)) -> !f64-vec
@@ -433,111 +348,23 @@
   (def- axis ((src i64) (dst i64)) -> Axis
     (axis-fill src dst 0 (i32-vec-make src 0) (f64-vec-make src 0.0)))
 
-  ;; Nested 2:1 prolongation even row interior (cx = 0..cnx1-1); final column written by caller to keep BCE tiny.
-  (def- interp-n2d-even ((u f64-vec) (crow i64) (frow i64) (cx i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= cx cnx1) out
-      (let* ((c0 (f64-vec-ref u (fx+ crow cx))) (c1 (f64-vec-ref u (fx+ (fx+ crow cx) 1)))
-             (fi (fx+ frow (fxshl cx 1))) (fi1 (fx+ fi 1))
-             ((o1 !f64-vec) (f64-vec-set out fi (f64+ (f64-vec-ref out fi) c0))))
-        (interp-n2d-even u crow frow (fx+ cx 1) cnx1
-          (f64-vec-set o1 fi1 (f64+ (f64-vec-ref o1 fi1) (f64* 0.5 (f64+ c0 c1))))))))
+  ;; Resolves an axis table, building it lazily when the fallback transfer path is entered on a nested grid.
+  (def- resolve-axis ((ax Axis) (src i64) (dst i64)) -> Axis
+    (if (fx> (i32-vec-len (axis-lo ax)) 0) ax (axis src dst)))
 
-  ;; Nested 2:1 prolongation odd row interior (cx = 0..cnx1-1); final column written by caller to keep BCE tiny.
-  (def- interp-n2d-odd ((u f64-vec) (crow0 i64) (crow1 i64) (frow i64) (cx i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= cx cnx1) out
-      (let* ((i0 (fx+ crow0 cx)) (i1 (fx+ crow1 cx))
-             (a0 (f64-vec-ref u i0)) (a1 (f64-vec-ref u (fx+ i0 1)))
-             (b0 (f64-vec-ref u i1)) (b1 (f64-vec-ref u (fx+ i1 1)))
-             (fi (fx+ frow (fxshl cx 1))) (fi1 (fx+ fi 1))
-             ((o1 !f64-vec) (f64-vec-set out fi (f64+ (f64-vec-ref out fi) (f64* 0.5 (f64+ a0 b0))))))
-        (interp-n2d-odd u crow0 crow1 frow (fx+ cx 1) cnx1
-          (f64-vec-set o1 fi1 (f64+ (f64-vec-ref o1 fi1) (f64* 0.25 (f64+ (f64+ a0 a1) (f64+ b0 b1)))))))))
-
-  ;; Completes an even nested row including its trailing boundary column.
-  (def- interp-n2d-even-full ((u f64-vec) (crow i64) (frow i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (let* (((o1 !f64-vec) (interp-n2d-even u crow frow 0 cnx1 out))
-           (fi (fx+ frow (fxshl cnx1 1))))
-      (f64-vec-set o1 fi (f64+ (f64-vec-ref o1 fi) (f64-vec-ref u (fx+ crow cnx1))))))
-
-  ;; Completes an odd nested row including its trailing boundary column.
-  (def- interp-n2d-odd-full ((u f64-vec) (r0 i64) (r1 i64) (frow i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (let* (((o1 !f64-vec) (interp-n2d-odd u r0 r1 frow 0 cnx1 out))
-           (fi (fx+ frow (fxshl cnx1 1)))
-           (v (f64* 0.5 (f64+ (f64-vec-ref u (fx+ r0 cnx1)) (f64-vec-ref u (fx+ r1 cnx1))))))
-      (f64-vec-set o1 fi (f64+ (f64-vec-ref o1 fi) v))))
-
-  ;; Walks coarse y-rows for one 2D/even-z nested 2:1 prolongation plane.
-  (def- interp-n2d-plane ((u f64-vec) (cbase i64) (fbase i64) (fnx i64) (cnx i64) (cny1 i64) (cy i64) (out !f64-vec)) -> !f64-vec
-    (let ((crow0 (fx+ cbase (fx* cy cnx))) (frow0 (fx+ fbase (fx* (fxshl cy 1) fnx))) (cnx1 (fx- cnx 1)))
-      (if (fx>= cy cny1)
-        (interp-n2d-even-full u crow0 frow0 cnx1 out)
-        (let* (((o1 !f64-vec) (interp-n2d-even-full u crow0 frow0 cnx1 out))
-               ((o2 !f64-vec) (interp-n2d-odd-full u crow0 (fx+ crow0 cnx) (fx+ frow0 fnx) cnx1 o1)))
-          (interp-n2d-plane u cbase fbase fnx cnx cny1 (fx+ cy 1) o2)))))
-
-  ;; Nested 2:1 3D odd-z odd-y row interior (cx = 0..cnx1-1); final column written by caller.
-  (def- interp-n3d-odd-odd ((u f64-vec) (r00 i64) (r10 i64) (r01 i64) (r11 i64) (frow i64)
-                            (cx i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= cx cnx1) out
-      (let* ((s0 (f64+ (f64+ (f64-vec-ref u (fx+ r00 cx)) (f64-vec-ref u (fx+ r10 cx)))
-                       (f64+ (f64-vec-ref u (fx+ r01 cx)) (f64-vec-ref u (fx+ r11 cx)))))
-             (cx1 (fx+ cx 1))
-             (s1 (f64+ (f64+ (f64-vec-ref u (fx+ r00 cx1)) (f64-vec-ref u (fx+ r10 cx1)))
-                       (f64+ (f64-vec-ref u (fx+ r01 cx1)) (f64-vec-ref u (fx+ r11 cx1)))))
-             (fi (fx+ frow (fxshl cx 1))) (fi1 (fx+ fi 1))
-             ((o1 !f64-vec) (f64-vec-set out fi (f64+ (f64-vec-ref out fi) (f64* 0.25 s0)))))
-        (interp-n3d-odd-odd u r00 r10 r01 r11 frow cx1 cnx1
-          (f64-vec-set o1 fi1 (f64+ (f64-vec-ref o1 fi1) (f64* 0.125 (f64+ s0 s1))))))))
-
-  ;; Walks coarse y-rows for one odd-z plane in nested 2:1 3D prolongation.
-  (def- interp-n3d-odd-plane ((u f64-vec) (cbase0 i64) (cbase1 i64) (fbase i64) (fnx i64) (cnx i64)
-                              (cny1 i64) (cy i64) (out !f64-vec)) -> !f64-vec
-    (let ((r00 (fx+ cbase0 (fx* cy cnx))) (r01 (fx+ cbase1 (fx* cy cnx)))
-          (frow0 (fx+ fbase (fx* (fxshl cy 1) fnx))) (cnx1 (fx- cnx 1)))
-      (if (fx>= cy cny1)
-        (interp-n2d-odd-full u r00 r01 frow0 cnx1 out)
-        (let* (((o1 !f64-vec) (interp-n2d-odd-full u r00 r01 frow0 cnx1 out))
-               (r10 (fx+ r00 cnx)) (r11 (fx+ r01 cnx)) (fr1 (fx+ frow0 fnx))
-               ((o2 !f64-vec) (interp-n3d-odd-odd u r00 r10 r01 r11 fr1 0 cnx1 o1))
-               (fi (fx+ fr1 (fxshl cnx1 1)))
-               (vt (f64* 0.25 (f64+ (f64+ (f64-vec-ref u (fx+ r00 cnx1)) (f64-vec-ref u (fx+ r10 cnx1)))
-                                    (f64+ (f64-vec-ref u (fx+ r01 cnx1)) (f64-vec-ref u (fx+ r11 cnx1))))))
-               ((o3 !f64-vec) (f64-vec-set o2 fi (f64+ (f64-vec-ref o2 fi) vt))))
-          (interp-n3d-odd-plane u cbase0 cbase1 fbase fnx cnx cny1 (fx+ cy 1) o3)))))
-
-  ;; Walks coarse z-planes for nested 2:1 3D prolongation.
-  (def- interp-n3d-planes ((u f64-vec) (fnx i64) (fxy i64) (cnx i64) (cny1 i64) (cxy i64) (cnz1 i64)
-                           (cz i64) (out !f64-vec)) -> !f64-vec
-    (let ((cbase0 (fx* cz cxy)) (fbase0 (fx* (fxshl cz 1) fxy)))
-      (if (fx>= cz cnz1)
-        (interp-n2d-plane u cbase0 fbase0 fnx cnx cny1 0 out)
-        (let* (((o1 !f64-vec) (interp-n2d-plane u cbase0 fbase0 fnx cnx cny1 0 out))
-               ((o2 !f64-vec) (interp-n3d-odd-plane u cbase0 (fx+ cbase0 cxy) (fx+ fbase0 fxy) fnx cnx cny1 0 o1)))
-          (interp-n3d-planes u fnx fxy cnx cny1 cxy cnz1 (fx+ cz 1) o2)))))
-
-  ;; General 2D/even-z-plane prolongation row for non-nested rectangular grids.
-  (def- interp-row-2d ((wy f64) (u f64-vec) (lx i32-vec) (fx f64-vec) (r0 i64) (r1 i64)
-                       (base i64) (x i64) (nx i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= x nx) out
-      (let* ((x0 (i32-vec-ref lx x)) (wx (f64-vec-ref fx x)) (x1 (if (f64= wx 0.0) x0 (fx+ x0 1)))
-             (a (lerp-in (f64-vec-ref u (fx+ r0 x0)) (f64-vec-ref u (fx+ r0 x1)) wx))
-             (b (lerp-in (f64-vec-ref u (fx+ r1 x0)) (f64-vec-ref u (fx+ r1 x1)) wx))
-             (idx (fx+ base x)))
-        (interp-row-2d wy u lx fx r0 r1 base (fx+ x 1) nx
-          (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (lerp-in a b wy)))))))
-
-  ;; General 3D odd-z-plane prolongation row for non-nested rectangular grids.
+  ;; General 2D/3D prolongation row for fallback grids (skips hi plane when wz == 0.0).
   (def- interp-row-3d ((wy f64) (wz f64) (u f64-vec) (lx i32-vec) (fx f64-vec)
                        (r00 i64) (r10 i64) (r01 i64) (r11 i64) (base i64) (x i64) (nx i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= x nx) out
       (let* ((x0 (i32-vec-ref lx x)) (wx (f64-vec-ref fx x)) (x1 (if (f64= wx 0.0) x0 (fx+ x0 1)))
              (lo (lerp-in (lerp-in (f64-vec-ref u (fx+ r00 x0)) (f64-vec-ref u (fx+ r00 x1)) wx)
                           (lerp-in (f64-vec-ref u (fx+ r10 x0)) (f64-vec-ref u (fx+ r10 x1)) wx) wy))
-             (hi (lerp-in (lerp-in (f64-vec-ref u (fx+ r01 x0)) (f64-vec-ref u (fx+ r01 x1)) wx)
-                          (lerp-in (f64-vec-ref u (fx+ r11 x0)) (f64-vec-ref u (fx+ r11 x1)) wx) wy))
+             (v (if (f64= wz 0.0) lo
+                  (lerp-in lo (lerp-in (lerp-in (f64-vec-ref u (fx+ r01 x0)) (f64-vec-ref u (fx+ r01 x1)) wx)
+                                       (lerp-in (f64-vec-ref u (fx+ r11 x0)) (f64-vec-ref u (fx+ r11 x1)) wx) wy) wz)))
              (idx (fx+ base x)))
         (interp-row-3d wy wz u lx fx r00 r10 r01 r11 base (fx+ x 1) nx
-          (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (lerp-in lo hi wz)))))))
+          (f64-vec-set out idx (f64+ (f64-vec-ref out idx) v))))))
 
   ;; Walks y-rows of one z-plane during general prolongation.
   (def- interp-plane ((wz f64) (u f64-vec) (lx i32-vec) (fx f64-vec) (ly i32-vec) (fy f64-vec)
@@ -545,11 +372,8 @@
     (if (fx>= y ny) out
       (let* ((y0 (fx* sx (i32-vec-ref ly y))) (wy (f64-vec-ref fy y))
              (y1 (if (f64= wy 0.0) y0 (fx+ y0 sx))) (base (fx+ zbase (fx* y nx))))
-        (if (f64= wz 0.0)
-          (interp-plane wz u lx fx ly fy nx ny sx z0 z1 zbase (fx+ y 1)
-            (interp-row-2d wy u lx fx (fx+ y0 z0) (fx+ y1 z0) base 0 nx out))
-          (interp-plane wz u lx fx ly fy nx ny sx z0 z1 zbase (fx+ y 1)
-            (interp-row-3d wy wz u lx fx (fx+ y0 z0) (fx+ y1 z0) (fx+ y0 z1) (fx+ y1 z1) base 0 nx out))))))
+        (interp-plane wz u lx fx ly fy nx ny sx z0 z1 zbase (fx+ y 1)
+          (interp-row-3d wy wz u lx fx (fx+ y0 z0) (fx+ y1 z0) (fx+ y0 z1) (fx+ y1 z1) base 0 nx out)))))
 
   ;; Walks z-planes during general prolongation.
   (def- interp-planes ((u f64-vec) (lx i32-vec) (fx f64-vec) (ly i32-vec) (fy f64-vec) (lz i32-vec) (fz f64-vec)
@@ -560,72 +384,18 @@
         (interp-planes u lx fx ly fy lz fz nx ny nz sx sxy (fx+ z 1)
           (interp-plane wz u lx fx ly fy nx ny sx z0 z1 zbase 0 out)))))
 
-  ;; Adds interpolated coarse values to fine nodes, using the zero-table nested 2:1 fast path when applicable.
+  ;; Adds interpolated coarse values to fine nodes on fallback paths (nested uniform RBGS uses the subgrid solver).
   (def- interpolate ((p Transfer) (u f64-vec) (out !f64-vec) (nx i64) (ny i64) (nz i64) (sx i64) (sy i64) (sz i64)) -> !f64-vec
-    (if (transfer-nested p)
-      (if (fx= nz 1)
-        (interp-n2d-plane u 0 0 nx sx (fx- sy 1) 0 out)
-        (interp-n3d-planes u nx (fx* nx ny) sx (fx- sy 1) (fx* sx sy) (fx- sz 1) 0 out))
-      (let ((ax (transfer-x p)) (ay (transfer-y p)) (az (transfer-z p)))
-        (interp-planes u (axis-lo ax) (axis-frac ax) (axis-lo ay) (axis-frac ay) (axis-lo az) (axis-frac az)
-          nx ny nz sx (fx* sx sy) 0 out))))
+    (let ((ax (resolve-axis (transfer-x p) nx sx)) (ay (resolve-axis (transfer-y p) ny sy)) (az (resolve-axis (transfer-z p) nz sz)))
+      (interp-planes u (axis-lo ax) (axis-frac ax) (axis-lo ay) (axis-frac ay) (axis-lo az) (axis-frac az)
+        nx ny nz sx (fx* sx sy) 0 out)))
 
-  ;; Nested 2:1 2D full-weighting gather row: 1 write per coarse node instead of 16 RMWs (#505 BCE, 6 GPRs).
-  (def- rest-n2d-row ((r &f64-vec) (f0 i64) (f1 i64) (f2 i64) (cbase i64) (cx i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= cx cnx1) out
-      (let* ((fx (fxshl cx 1)) (i0 (fx+ f0 fx)) (i1 (fx+ f1 fx)) (i2 (fx+ f2 fx))
-             (ctr (f64-vec-ref r i1))
-             (edge (f64+ (f64+ (f64-vec-ref r (fx- i1 1)) (f64-vec-ref r (fx+ i1 1)))
-                         (f64+ (f64-vec-ref r i0) (f64-vec-ref r i2))))
-             (corn (f64+ (f64+ (f64-vec-ref r (fx- i0 1)) (f64-vec-ref r (fx+ i0 1)))
-                         (f64+ (f64-vec-ref r (fx- i2 1)) (f64-vec-ref r (fx+ i2 1)))))
-             (v (f64+ (f64* 0.25 ctr) (f64+ (f64* 0.125 edge) (f64* 0.0625 corn)))))
-        (rest-n2d-row r f0 f1 f2 cbase (fx+ cx 1) cnx1 (f64-vec-set out (fx+ cbase cx) v)))))
+  ;; Deposits one interior coarse lane contribution for general fallback restriction (compact helper).
+  (def- dep-x ((out !f64-vec) (row i64) (cx i64) (cnx1 i64) (val f64)) -> !f64-vec
+    (if (or (f64= val 0.0) (fx<= cx 0) (fx>= cx cnx1)) out
+      (let ((j (fx+ row cx))) (f64-vec-set out j (f64+ (f64-vec-ref out j) val)))))
 
-  ;; Walks interior coarse y-rows for nested 2:1 2D full-weighting gather restriction.
-  (def- rest-n2d-rows ((r &f64-vec) (fnx i64) (cnx i64) (cny1 i64) (cy i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= cy cny1) out
-      (let ((f1 (fx* (fxshl cy 1) fnx)))
-        (rest-n2d-rows r fnx cnx cny1 (fx+ cy 1)
-          (rest-n2d-row r (fx- f1 fnx) f1 (fx+ f1 fnx) (fx* cy cnx) 1 (fx- cnx 1) out)))))
-
-  ;; Evaluates the unscaled 9-point 2D plane stencil centered at fine index i1 with row stride fnx (unboxed f64 return).
-  (def- plane9 ((r &f64-vec) (i1 i64) (fnx i64)) -> f64
-    (let* ((i0 (fx- i1 fnx)) (i2 (fx+ i1 fnx))
-           (edge (f64+ (f64+ (f64-vec-ref r (fx- i1 1)) (f64-vec-ref r (fx+ i1 1)))
-                       (f64+ (f64-vec-ref r i0) (f64-vec-ref r i2))))
-           (corn (f64+ (f64+ (f64-vec-ref r (fx- i0 1)) (f64-vec-ref r (fx+ i0 1)))
-                       (f64+ (f64-vec-ref r (fx- i2 1)) (f64-vec-ref r (fx+ i2 1))))))
-      (f64+ (f64-vec-ref r i1) (f64+ (f64* 0.5 edge) (f64* 0.25 corn)))))
-
-  ;; Nested 2:1 3D full-weighting gather row: 1 write per coarse node instead of 64 RMWs (compact via plane9).
-  (def- rest-n3d-row ((r &f64-vec) (f1 i64) (fnx i64) (fxy i64) (cbase i64) (cx i64) (cnx1 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= cx cnx1) out
-      (let* ((mid (fx+ f1 (fxshl cx 1)))
-             (pm (plane9 r mid fnx))
-             (pl (plane9 r (fx- mid fxy) fnx))
-             (ph (plane9 r (fx+ mid fxy) fnx))
-             (v (f64* 0.125 (f64+ pm (f64* 0.5 (f64+ pl ph))))))
-        (rest-n3d-row r f1 fnx fxy cbase (fx+ cx 1) cnx1 (f64-vec-set out (fx+ cbase cx) v)))))
-
-  ;; Walks interior coarse (y, z) rows for nested 2:1 3D full-weighting gather restriction.
-  (def- rest-n3d-rows ((r &f64-vec) (fnx i64) (fxy i64) (cnx i64) (cny1 i64) (cnz1 i64) (cxy i64)
-                       (cy i64) (cz i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= cz cnz1) out)
-      ((fx>= cy cny1) (rest-n3d-rows r fnx fxy cnx cny1 cnz1 cxy 1 (fx+ cz 1) out))
-      (t (let ((f1 (fx+ (fx* (fxshl cz 1) fxy) (fx* (fxshl cy 1) fnx)))
-               (cbase (fx+ (fx* cz cxy) (fx* cy cnx))))
-           (rest-n3d-rows r fnx fxy cnx cny1 cnz1 cxy (fx+ cy 1) cz
-             (rest-n3d-row r f1 fnx fxy cbase 1 (fx- cnx 1) out))))))
-
-  ;; Inline bit-exact deposit into one interior coarse lane for general non-nested restriction (zero call overhead at -O1).
-  (defmacro dep-x (out row cx cnx1 val)
-    `(let ((_v ,val) (_x ,cx))
-       (if (or (f64= _v 0.0) (fx<= _x 0) (fx>= _x ,cnx1)) ,out
-         (let ((_j (fx+ ,row _x))) (f64-vec-set ,out _j (f64+ (f64-vec-ref ,out _j) _v))))))
-
-  ;; Scatters one fine x-row into a single valid interior coarse plane for non-nested grids.
+  ;; Scatters one fine x-row into a single valid interior coarse plane for fallback grids.
   (def- rest-row-plane ((scale f64) (wlo f64) (wy f64) (r &f64-vec) (lx i32-vec) (fx f64-vec)
                         (r0 i64) (r1 i64) (y0-in bool) (y1-in bool) (cnx1 i64)
                         (base i64) (x i64) (fnx i64) (out !f64-vec)) -> !f64-vec
@@ -641,7 +411,7 @@
                  ((o4 !f64-vec) (if y1-in (dep-x o3 r1 (fx+ cx 1) cnx1 (f64* h wx)) o3)))
             (rest-row-plane scale wlo wy r lx fx r0 r1 y0-in y1-in cnx1 base (fx+ x 1) fnx o4))))))
 
-  ;; Walks y-rows of one fine z-plane for general non-nested restriction.
+  ;; Walks y-rows of one fine z-plane for fallback restriction.
   (def- rest-plane ((scale f64) (wz f64) (r &f64-vec) (lx i32-vec) (fx f64-vec) (ly i32-vec) (fy f64-vec)
                     (fnx i64) (fny i64) (cnx i64) (cny1 i64) (z0-in bool) (z1-in bool)
                     (cz0-off i64) (cz1-off i64) (zbase i64) (y i64) (out !f64-vec)) -> !f64-vec
@@ -661,7 +431,7 @@
                               o1)))
         (rest-plane scale wz r lx fx ly fy fnx fny cnx cny1 z0-in z1-in cz0-off cz1-off zbase (fx+ y 1) o2))))
 
-  ;; Walks fine z-planes during general non-nested restriction.
+  ;; Walks fine z-planes during fallback restriction.
   (def- rest-planes ((scale f64) (r &f64-vec) (lx i32-vec) (fx f64-vec) (ly i32-vec) (fy f64-vec)
                      (lz i32-vec) (fz f64-vec) (fnx i64) (fny i64) (fnz i64)
                      (cnx i64) (cny i64) (cnz i64) (z i64) (out !f64-vec)) -> f64-vec
@@ -676,17 +446,14 @@
               (fx* cz cxy) (fx* (fx+ cz 1) cxy) zbase 0 out)
             out)))))
 
-  ;; Full weighting is the volume-scaled transpose of prolongation, using direct gather on 2:1 nested grids.
+  ;; Full weighting is the volume-scaled transpose of prolongation on fallback paths.
   (def- restrict-field ((p Transfer) (f Grid) (g Grid) (r &f64-vec) (out !f64-vec)) -> f64-vec
-    (let ((fnx (grid-nx f)) (fny (grid-ny f)) (fnz (grid-nz f))
-          (cnx (grid-nx g)) (cny (grid-ny g)) (cnz (grid-nz g)))
-      (if (transfer-nested p)
-        (if (fx= fnz 1)
-          (rest-n2d-rows r fnx cnx (fx- cny 1) 1 out)
-          (rest-n3d-rows r fnx (fx* fnx fny) cnx (fx- cny 1) (fx- cnz 1) (fx* cnx cny) 1 1 out))
-        (let ((ax (transfer-x p)) (ay (transfer-y p)) (az (transfer-z p)))
-          (rest-planes (transfer-scale p) r (axis-lo ax) (axis-frac ax) (axis-lo ay) (axis-frac ay)
-            (axis-lo az) (axis-frac az) fnx fny fnz cnx cny cnz 0 out)))))
+    (let* ((fnx (grid-nx f)) (fny (grid-ny f)) (fnz (grid-nz f))
+           (cnx (grid-nx g)) (cny (grid-ny g)) (cnz (grid-nz g))
+           (ax (resolve-axis (transfer-x p) fnx cnx)) (ay (resolve-axis (transfer-y p) fny cny))
+           (az (resolve-axis (transfer-z p) fnz cnz)))
+      (rest-planes (transfer-scale p) r (axis-lo ax) (axis-frac ax) (axis-lo ay) (axis-frac ay)
+        (axis-lo az) (axis-frac az) fnx fny fnz cnx cny cnz 0 out)))
 
   ;; Scales the transpose by the physical volume ratio, exactly 1/2 per nested axis.
   (def- ratio ((c i64) (f i64)) -> f64
@@ -858,12 +625,429 @@
       ((res/Ok n)
        (if (and (fx= (f64-vec-len a) n) (fx= (f64-vec-len c) n) (fx= (f64-vec-len v) n) (sc/vec-finite-p v))
          (let* ((a0 (f64-vec-ref a 0)) (c0 (f64-vec-ref c 0))
-                (ck (coeff-scan a c a0 c0 t 0 n)))
+                (ck (if (and (sc/finite-p a0) (f64> a0 0.0) (sc/finite-p c0) (not (f64< c0 0.0)))
+                      (coeff-unif a c a0 c0 1 n)
+                      0)))
            (cond
              ((fx= ck 2) (build-uniform-grid (narrow nx) (narrow ny) (narrow nz) a0 c0 a c))
              ((fx= ck 1) (grid-var (narrow nx) (narrow ny) (narrow nz) a c))
              (t (res/Err "multigrid: invalid geometric coefficients or vector"))))
          (res/Err "multigrid: invalid geometric coefficients or vector")))))
+
+  ;; === Single-Pool 8-Wide SIMD Red-Black Split Hierarchy for Nested Uniform RBGS ===
+
+  ;; True when every grid in gs is uniform and every transfer in ts is exact 2:1 nested (at least 2 levels).
+  (def- all-sub-ok? ((gs (list Grid)) (ts (list Transfer))) -> bool
+    (cond
+      ((null gs) nil)
+      ((not (grid-uniform (car gs))) nil)
+      ((null ts) t)
+      ((not (transfer-nested (car ts))) nil)
+      (t (all-sub-ok? (cdr gs) (cdr ts)))))
+
+  ;; Computes total coarse flat buffer size etot across all non-terminal levels (tot = nsub * etot).
+  (def- sub-etot ((gs (list Grid)) (ts (list Transfer)) (acc i64)) -> i64
+    (if (null ts) acc
+      (let* ((h (car (cdr gs))) (m (fx* (fx* (grid-nx h) (grid-ny h)) (grid-nz h))))
+        (sub-etot (cdr gs) (cdr ts) (fx+ acc m)))))
+
+  ;; Zeroes contiguous slice p[j..end) in an 8-wide SIMD loop.
+  (def- zero-seg ((j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p (zero-seg (fx+ j 1) end (f64-vec-set p j 0.0))))
+
+  ;; Copies src[so+j..so+n) into dst[do+j..do+n) in an 8-wide SIMD loop.
+  (def- copy-slice ((src &f64-vec) (so i64) (do i64) (j i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j n) dst (copy-slice src so do (fx+ j 1) n (f64-vec-set dst (fx+ do j) (f64-vec-ref src (fx+ so j))))))
+
+  ;; Copies pool[off+j..off+n) + bc[j..n) into out[j..n) in an 8-wide SIMD loop.
+  (def- copy-add-pool ((p &f64-vec) (off i64) (bc f64-vec) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (copy-add-pool p off bc (fx+ j 1) n (f64-vec-set out j (f64+ (f64-vec-ref p (fx+ off j)) (f64-vec-ref bc j))))))
+
+  ;; Zeroes left (when left?) and right columns across rows consecutive rows of stride sx starting at base.
+  (def- zero-cols-2d ((base i64) (sx i64) (rows i64) (left? bool) (p !f64-vec)) -> !f64-vec
+    (if (fx<= rows 0) p
+      (let (((p1 !f64-vec) (if left? (f64-vec-set p base 0.0) p)))
+        (zero-cols-2d (fx+ base sx) sx (fx- rows 1) left? (f64-vec-set p1 (fx+ base (fx- sx 1)) 0.0)))))
+
+  ;; Zeroes boundary/pad y-rows and x-columns across interior z-planes of one 3D subgrid.
+  (def- zero-bdy-3d ((od i64) (sx i64) (sy i64) (sxy i64) (kz i64) (sz1 i64)
+                     (px i64) (py i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= kz sz1) p
+      (let* ((pl (fx+ od (fx* kz sxy))) (y0 (if (fx= py 0) 1 0))
+             ((p1 !f64-vec) (if (fx= py 0) (zero-seg pl (fx+ pl sx) p) p))
+             ((p2 !f64-vec) (zero-seg (fx+ pl (fx* (fx- sy 1) sx)) (fx+ pl sxy) p1))
+             ((p3 !f64-vec) (zero-cols-2d (fx+ pl (fx* y0 sx)) sx (fx- (fx- sy 1) y0) (fx= px 0) p2)))
+        (zero-bdy-3d od sx sy sxy (fx+ kz 1) sz1 px py p3))))
+
+  ;; Zero-spill 7-GPR flat 8-wide SIMD 2D RBGS subgrid sweep (p[j] updated from neighbors at dx, dx+1, dy0, dy1).
+  (def- rb2d-p ((cwx f64) (cwy f64) (invd f64) (db i64) (dx i64) (dy0 i64) (dy1 i64)
+                (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((jx (fx+ j dx))
+             (ax (f64* cwx (f64+ (f64-vec-ref p jx) (f64-vec-ref p (fx+ jx 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref p (fx+ j dy0)) (f64-vec-ref p (fx+ j dy1)))))
+             (v (f64* (f64+ (f64-vec-ref p (fx+ j db)) (f64+ ax ay)) invd)))
+        (rb2d-p cwx cwy invd db dx dy0 dy1 (fx+ j 1) end (f64-vec-set p j v)))))
+
+  ;; Zero-spill 9-GPR flat 8-wide SIMD 3D RBGS subgrid sweep.
+  (def- rb3d-p ((cwx f64) (cwy f64) (cwz f64) (invd f64) (db i64) (dx i64) (dy0 i64) (dy1 i64)
+                (dz0 i64) (dz1 i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((jx (fx+ j dx))
+             (ax (f64* cwx (f64+ (f64-vec-ref p jx) (f64-vec-ref p (fx+ jx 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref p (fx+ j dy0)) (f64-vec-ref p (fx+ j dy1)))))
+             (az (f64* cwz (f64+ (f64-vec-ref p (fx+ j dz0)) (f64-vec-ref p (fx+ j dz1)))))
+             (v (f64* (f64+ (f64-vec-ref p (fx+ j db)) (f64+ (f64+ ax ay) az)) invd)))
+        (rb3d-p cwx cwy cwz invd db dx dy0 dy1 dz0 dz1 (fx+ j 1) end (f64-vec-set p j v)))))
+
+  ;; Zero-spill 8-GPR flat 8-wide SIMD 2D residual subgrid kernel p[j] = b - A*u.
+  (def- res2d-p ((cwx f64) (cwy f64) (cdiag f64) (du i64) (db i64) (dx i64) (dy0 i64) (dy1 i64)
+                 (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((jx (fx+ j dx))
+             (ax (f64* cwx (f64+ (f64-vec-ref p jx) (f64-vec-ref p (fx+ jx 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref p (fx+ j dy0)) (f64-vec-ref p (fx+ j dy1)))))
+             (au (f64- (f64* cdiag (f64-vec-ref p (fx+ j du))) (f64+ ax ay))))
+        (res2d-p cwx cwy cdiag du db dx dy0 dy1 (fx+ j 1) end (f64-vec-set p j (f64- (f64-vec-ref p (fx+ j db)) au))))))
+
+  ;; Zero-spill 10-GPR flat 8-wide SIMD 3D residual subgrid kernel p[j] = b - A*u.
+  (def- res3d-p ((cwx f64) (cwy f64) (cwz f64) (cdiag f64) (du i64) (db i64) (dx i64) (dy0 i64) (dy1 i64)
+                 (dz0 i64) (dz1 i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((jx (fx+ j dx))
+             (ax (f64* cwx (f64+ (f64-vec-ref p jx) (f64-vec-ref p (fx+ jx 1)))))
+             (ay (f64* cwy (f64+ (f64-vec-ref p (fx+ j dy0)) (f64-vec-ref p (fx+ j dy1)))))
+             (az (f64* cwz (f64+ (f64-vec-ref p (fx+ j dz0)) (f64-vec-ref p (fx+ j dz1)))))
+             (au (f64- (f64* cdiag (f64-vec-ref p (fx+ j du))) (f64+ (f64+ ax ay) az))))
+        (res3d-p cwx cwy cwz cdiag du db dx dy0 dy1 dz0 dz1 (fx+ j 1) end
+          (f64-vec-set p j (f64- (f64-vec-ref p (fx+ j db)) au))))))
+
+  ;; Flat 8-wide SIMD scaled copy p[j] = wt * p[j + ds] (center term of Red-only restriction).
+  (def- scale-copy-p ((wt f64) (ds i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p (scale-copy-p wt ds (fx+ j 1) end (f64-vec-set p j (f64* wt (f64-vec-ref p (fx+ j ds)))))))
+
+  ;; Flat 8-wide SIMD 4-neighbor restriction accumulation p[j] += wt * (4 shifted corners/edges at dr).
+  (def- rest-e-p ((wt f64) (dr i64) (s1 i64) (s2 i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((k (fx+ j dr)) (k2 (fx- k s2))
+             (s (f64+ (f64+ (f64-vec-ref p (fx- k2 s1)) (f64-vec-ref p k2))
+                      (f64+ (f64-vec-ref p (fx- k s1)) (f64-vec-ref p k)))))
+        (rest-e-p wt dr s1 s2 (fx+ j 1) end (f64-vec-set p j (f64+ (f64-vec-ref p j) (f64* wt s)))))))
+
+  ;; Flat 8-wide SIMD prolongation injection p[j] += p[j + de].
+  (def- prol0-p ((de i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p (prol0-p de (fx+ j 1) end (f64-vec-set p j (f64+ (f64-vec-ref p j) (f64-vec-ref p (fx+ j de)))))))
+
+  ;; Flat 8-wide SIMD 1-axis prolongation p[j] += 0.5*(p[j+de] + p[j+de+st]).
+  (def- prol1-p ((de i64) (st i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((k (fx+ j de)) (v (f64* 0.5 (f64+ (f64-vec-ref p k) (f64-vec-ref p (fx+ k st))))))
+        (prol1-p de st (fx+ j 1) end (f64-vec-set p j (f64+ (f64-vec-ref p j) v))))))
+
+  ;; Flat 8-wide SIMD 2-axis prolongation p[j] += wt*(4-corner sum at strides s1, s2).
+  (def- prol2-p ((wt f64) (de i64) (s1 i64) (s2 i64) (j i64) (end i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= j end) p
+      (let* ((k (fx+ j de)) (k2 (fx+ k s2))
+             (v (f64* wt (f64+ (f64+ (f64-vec-ref p k) (f64-vec-ref p (fx+ k s1)))
+                               (f64+ (f64-vec-ref p k2) (f64-vec-ref p (fx+ k2 s1)))))))
+        (prol2-p wt de s1 s2 (fx+ j 1) end (f64-vec-set p j (f64+ (f64-vec-ref p j) v))))))
+
+  ;; Packs one flat row [fi..fi+2*sx-1) inside pool into even/odd subgrid rows oa/ob.
+  (def- pack-row-p ((fi i64) (oa i64) (ob i64) (rem i64) (p !f64-vec)) -> !f64-vec
+    (if (fx<= rem 0) (f64-vec-set p oa (f64-vec-ref p fi))
+      (let (((p1 !f64-vec) (f64-vec-set p oa (f64-vec-ref p fi))))
+        (pack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set p1 ob (f64-vec-ref p1 (fx+ fi 1)))))))
+
+  ;; Packs one flat 2D plane [fbase..) inside pool into 4 subgrid planes at offsets (o00, o10, o01, o11).
+  (def- pack-2d-p ((fbase i64) (fnx i64) (o00 i64) (o10 i64) (o01 i64) (o11 i64)
+                   (sx i64) (sy1 i64) (ky i64) (p !f64-vec)) -> !f64-vec
+    (let* ((frow (fx+ fbase (fx* (fxshl ky 1) fnx))) (off (fx* ky sx)) (sx1 (fx- sx 1))
+           ((p1 !f64-vec) (pack-row-p frow (fx+ o00 off) (fx+ o10 off) sx1 p)))
+      (if (fx>= ky sy1) p1
+        (pack-2d-p fbase fnx o00 o10 o01 o11 sx sy1 (fx+ ky 1)
+          (pack-row-p (fx+ frow fnx) (fx+ o01 off) (fx+ o11 off) sx1 p1)))))
+
+  ;; Packs a flat 3D volume [fbase..) inside pool into 8 subgrids at base bo with stride m.
+  (def- pack-3d-p ((fbase i64) (fnx i64) (fxy i64) (bo i64) (sx i64) (sy1 i64) (sxy i64)
+                   (sz1 i64) (m i64) (kz i64) (p !f64-vec)) -> !f64-vec
+    (let* ((fp (fx+ fbase (fx* (fxshl kz 1) fxy))) (po (fx+ bo (fx* kz sxy)))
+           ((p1 !f64-vec) (pack-2d-p fp fnx po (fx+ po m) (fx+ po (fx* 2 m)) (fx+ po (fx* 3 m)) sx sy1 0 p)))
+      (if (fx>= kz sz1) p1
+        (let ((q (fx+ po (fx* 4 m))))
+          (pack-3d-p fbase fnx fxy bo sx sy1 sxy sz1 m (fx+ kz 1)
+            (pack-2d-p (fx+ fp fxy) fnx q (fx+ q m) (fx+ q (fx* 2 m)) (fx+ q (fx* 3 m)) sx sy1 0 p1))))))
+
+  ;; Unpacks even/odd subgrid rows oa/ob inside pool into one flat row [fi..fi+2*sx-1).
+  (def- unpack-row-p ((fi i64) (oa i64) (ob i64) (rem i64) (p !f64-vec)) -> !f64-vec
+    (if (fx<= rem 0) (f64-vec-set p fi (f64-vec-ref p oa))
+      (let (((p1 !f64-vec) (f64-vec-set p fi (f64-vec-ref p oa))))
+        (unpack-row-p (fx+ fi 2) (fx+ oa 1) (fx+ ob 1) (fx- rem 1) (f64-vec-set p1 (fx+ fi 1) (f64-vec-ref p1 ob))))))
+
+  ;; Unpacks 4 subgrid planes at (o00, o10, o01, o11) inside pool into flat 2D plane [fbase..).
+  (def- unpack-2d-p ((fbase i64) (fnx i64) (o00 i64) (o10 i64) (o01 i64) (o11 i64)
+                     (sx i64) (sy1 i64) (ky i64) (p !f64-vec)) -> !f64-vec
+    (let* ((frow (fx+ fbase (fx* (fxshl ky 1) fnx))) (off (fx* ky sx)) (sx1 (fx- sx 1))
+           ((p1 !f64-vec) (unpack-row-p frow (fx+ o00 off) (fx+ o10 off) sx1 p)))
+      (if (fx>= ky sy1) p1
+        (unpack-2d-p fbase fnx o00 o10 o01 o11 sx sy1 (fx+ ky 1)
+          (unpack-row-p (fx+ frow fnx) (fx+ o01 off) (fx+ o11 off) sx1 p1)))))
+
+  ;; Unpacks 8 subgrids at base uo (stride m) inside pool into flat 3D volume [fbase..).
+  (def- unpack-3d-p ((fbase i64) (fnx i64) (fxy i64) (uo i64) (sx i64) (sy1 i64) (sxy i64)
+                     (sz1 i64) (m i64) (kz i64) (p !f64-vec)) -> !f64-vec
+    (let* ((fp (fx+ fbase (fx* (fxshl kz 1) fxy))) (po (fx+ uo (fx* kz sxy)))
+           ((p1 !f64-vec) (unpack-2d-p fp fnx po (fx+ po m) (fx+ po (fx* 2 m)) (fx+ po (fx* 3 m)) sx sy1 0 p)))
+      (if (fx>= kz sz1) p1
+        (let ((q (fx+ po (fx* 4 m))))
+          (unpack-3d-p fbase fnx fxy uo sx sy1 sxy sz1 m (fx+ kz 1)
+            (unpack-2d-p (fx+ fp fxy) fnx q (fx+ q m) (fx+ q (fx* 2 m)) (fx+ q (fx* 3 m)) sx sy1 0 p1))))))
+
+  ;; Runs one color sweep (color 0 = red, 1 = black) on a 2D 4-subgrid level inside pool (db = tot).
+  (def- sweep-sub2 ((g Grid) (uo i64) (tot i64) (sx i64) (sy i64) (m i64) (color i64) (p !f64-vec)) -> !f64-vec
+    (let ((cwx (grid-cwx g)) (cwy (grid-cwy g)) (invd (grid-invd g))
+          (o00 uo) (o10 (fx+ uo m)) (o01 (fx+ uo (fx* 2 m))) (o11 (fx+ uo (fx* 3 m)))
+          (hi (fx- (fx- m sx) 1)))
+      (if (fx= color 0)
+        (let* (((p1 !f64-vec) (rb2d-p cwx cwy invd tot (fx- m 1) (fx- (fx* 2 m) sx) (fx* 2 m)
+                                (fx+ o00 (fx+ sx 1)) (fx+ o00 hi) p))
+               ((p2 !f64-vec) (zero-cols-2d (fx+ o00 sx) sx (fx- sy 2) t p1))
+               ((p3 !f64-vec) (rb2d-p cwx cwy invd tot (fx- 0 m) (fx- 0 (fx* 2 m)) (fx- sx (fx* 2 m))
+                                o11 (fx+ o11 hi) p2)))
+          (zero-cols-2d o11 sx (fx- sy 1) nil p3))
+        (let* (((p1 !f64-vec) (rb2d-p cwx cwy invd tot (fx- 0 m) (fx- (fx* 2 m) sx) (fx* 2 m)
+                                (fx+ o10 sx) (fx+ o10 hi) p))
+               ((p2 !f64-vec) (zero-cols-2d (fx+ o10 sx) sx (fx- sy 2) nil p1))
+               ((p3 !f64-vec) (rb2d-p cwx cwy invd tot (fx- m 1) (fx- 0 (fx* 2 m)) (fx- sx (fx* 2 m))
+                                (fx+ o01 1) (fx+ o01 hi) p2)))
+          (zero-cols-2d o01 sx (fx- sy 1) t p3)))))
+
+  ;; Runs one 3D subgrid (id = px + 2*py + 4*pz) RBGS sweep and zeroes its boundary/pad frame.
+  (def- sweep-one-3d ((g Grid) (uo i64) (tot i64) (sx i64) (sy i64) (sz i64) (sxy i64) (m i64)
+                      (px i64) (py i64) (pz i64) (p !f64-vec)) -> !f64-vec
+    (let* ((id (fx+ px (fx+ (fxshl py 1) (fxshl pz 2)))) (od (fx+ uo (fx* id m)))
+           (dx0 (fx- (fx* (fxxor id 1) m) (fx* id m))) (dx (if (fx= px 0) (fx- dx0 1) dx0))
+           (dyb (fx- (fx* (fxxor id 2) m) (fx* id m)))
+           (dy0 (if (fx= py 0) (fx- dyb sx) dyb)) (dy1 (if (fx= py 0) dyb (fx+ dyb sx)))
+           (dzb (fx- (fx* (fxxor id 4) m) (fx* id m)))
+           (dz0 (if (fx= pz 0) (fx- dzb sxy) dzb)) (dz1 (if (fx= pz 0) dzb (fx+ dzb sxy)))
+           (lo (fx+ (if (fx= pz 0) sxy 0) (fx+ (if (fx= py 0) sx 0) (if (fx= px 0) 1 0))))
+           (hi (fx- (fx- (fx- m sxy) sx) 1))
+           ((p1 !f64-vec) (rb3d-p (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-invd g) tot dx dy0 dy1 dz0 dz1
+                            (fx+ od lo) (fx+ od hi) p)))
+      (zero-bdy-3d od sx sy sxy (if (fx= pz 0) 1 0) (fx- sz 1) px py p1)))
+
+  ;; Runs one color sweep (color 0 = red, 1 = black) on a 3D 8-subgrid level inside pool.
+  (def- sweep-sub3 ((g Grid) (uo i64) (tot i64) (sx i64) (sy i64) (sz i64) (sxy i64) (m i64) (color i64) (p !f64-vec)) -> !f64-vec
+    (if (fx= color 0)
+      (sweep-one-3d g uo tot sx sy sz sxy m 0 1 1
+        (sweep-one-3d g uo tot sx sy sz sxy m 1 0 1
+          (sweep-one-3d g uo tot sx sy sz sxy m 1 1 0
+            (sweep-one-3d g uo tot sx sy sz sxy m 0 0 0 p))))
+      (sweep-one-3d g uo tot sx sy sz sxy m 1 1 1
+        (sweep-one-3d g uo tot sx sy sz sxy m 0 0 1
+          (sweep-one-3d g uo tot sx sy sz sxy m 0 1 0
+            (sweep-one-3d g uo tot sx sy sz sxy m 1 0 0 p))))))
+
+  ;; Runs two RBGS sweeps on a 2D or 3D subgrid level inside pool.
+  (def- smooth-sub-p ((g Grid) (uo i64) (tot i64) (sx i64) (sy i64) (sz i64) (m i64) (first i64) (p !f64-vec)) -> !f64-vec
+    (let ((sec (fx- 1 first)))
+      (if (fx= sz 1)
+        (sweep-sub2 g uo tot sx sy m sec
+          (sweep-sub2 g uo tot sx sy m first
+            (sweep-sub2 g uo tot sx sy m sec
+              (sweep-sub2 g uo tot sx sy m first p))))
+        (let ((sxy (fx* sx sy)))
+          (sweep-sub3 g uo tot sx sy sz sxy m sec
+            (sweep-sub3 g uo tot sx sy sz sxy m first
+              (sweep-sub3 g uo tot sx sy sz sxy m sec
+                (sweep-sub3 g uo tot sx sy sz sxy m first p))))))))
+
+  ;; Computes half-grid 2D residual (color 0 = red r00,r11 after black sweep; color 1 = black r10,r01 after red sweep).
+  ;; Swept-color residual is approximated as zero (O(eps) in f64), so only 2*m slots at ro are computed.
+  (def- res-half2 ((g Grid) (uo i64) (bo i64) (ro i64) (sx i64) (sy i64) (m i64) (color i64) (p !f64-vec)) -> !f64-vec
+    (let ((cwx (grid-cwx g)) (cwy (grid-cwy g)) (cd (grid-cdiag g))
+          (o00 uo) (o10 (fx+ uo m)) (o01 (fx+ uo (fx* 2 m))) (o11 (fx+ uo (fx* 3 m)))
+          (ro1 (fx+ ro m)) (hi (fx- (fx- m sx) 1)))
+      (if (fx= color 0)
+        (let* (((p1 !f64-vec) (res2d-p cwx cwy cd (fx- o00 ro) (fx- bo ro) (fx- (fx- o10 1) ro)
+                                (fx- (fx- o01 sx) ro) (fx- o01 ro) (fx+ ro (fx+ sx 1)) (fx+ ro hi) p))
+               ((p2 !f64-vec) (zero-cols-2d (fx+ ro sx) sx (fx- sy 2) t p1))
+               ((p3 !f64-vec) (res2d-p cwx cwy cd (fx- o11 ro1) (fx- (fx+ bo (fx* 3 m)) ro1) (fx- o01 ro1)
+                                (fx- o10 ro1) (fx- (fx+ o10 sx) ro1) ro1 (fx+ ro1 hi) p2)))
+          (zero-cols-2d ro1 sx (fx- sy 1) nil p3))
+        (let* (((p1 !f64-vec) (res2d-p cwx cwy cd (fx- o10 ro) (fx- (fx+ bo m) ro) (fx- o00 ro)
+                                (fx- (fx- o11 sx) ro) (fx- o11 ro) (fx+ ro sx) (fx+ ro hi) p))
+               ((p2 !f64-vec) (zero-cols-2d (fx+ ro sx) sx (fx- sy 2) nil p1))
+               ((p3 !f64-vec) (res2d-p cwx cwy cd (fx- o01 ro1) (fx- (fx+ bo (fx* 2 m)) ro1) (fx- (fx- o11 1) ro1)
+                                (fx- o00 ro1) (fx- (fx+ o00 sx) ro1) (fx+ ro1 1) (fx+ ro1 hi) p2)))
+          (zero-cols-2d ro1 sx (fx- sy 1) t p3)))))
+
+  ;; Computes one 3D subgrid residual into slot rd (out of 4*m half-grid slots) and zeroes its boundary/pad frame.
+  (def- res-one-3d ((g Grid) (uo i64) (bo i64) (rd i64) (sx i64) (sy i64) (sz i64) (sxy i64) (m i64)
+                    (px i64) (py i64) (pz i64) (p !f64-vec)) -> !f64-vec
+    (let* ((id (fx+ px (fx+ (fxshl py 1) (fxshl pz 2)))) (off (fx* id m))
+           (ou (fx+ uo off)) (ob (fx+ bo off))
+           (oxb (fx+ uo (fx* (fxxor id 1) m))) (oyb (fx+ uo (fx* (fxxor id 2) m))) (ozb (fx+ uo (fx* (fxxor id 4) m)))
+           (dx (fx- (if (fx= px 0) (fx- oxb 1) oxb) rd))
+           (dy0 (fx- (if (fx= py 0) (fx- oyb sx) oyb) rd)) (dy1 (fx- (if (fx= py 0) oyb (fx+ oyb sx)) rd))
+           (dz0 (fx- (if (fx= pz 0) (fx- ozb sxy) ozb) rd)) (dz1 (fx- (if (fx= pz 0) ozb (fx+ ozb sxy)) rd))
+           (lo (fx+ (if (fx= pz 0) sxy 0) (fx+ (if (fx= py 0) sx 0) (if (fx= px 0) 1 0))))
+           (hi (fx- (fx- (fx- m sxy) sx) 1))
+           ((p1 !f64-vec) (res3d-p (grid-cwx g) (grid-cwy g) (grid-cwz g) (grid-cdiag g)
+                            (fx- ou rd) (fx- ob rd) dx dy0 dy1 dz0 dz1 (fx+ rd lo) (fx+ rd hi) p)))
+      (zero-bdy-3d rd sx sy sxy (if (fx= pz 0) 1 0) (fx- sz 1) px py p1)))
+
+  ;; Computes half-grid 3D residual (color 0 = red 000,110,101,011; color 1 = black 100,010,001,111) into 4*m slots at ro.
+  (def- res-half3 ((g Grid) (uo i64) (bo i64) (ro i64) (sx i64) (sy i64) (sz i64) (sxy i64) (m i64)
+                   (color i64) (p !f64-vec)) -> !f64-vec
+    (if (fx= color 0)
+      (res-one-3d g uo bo (fx+ ro (fx* 3 m)) sx sy sz sxy m 0 1 1
+        (res-one-3d g uo bo (fx+ ro (fx* 2 m)) sx sy sz sxy m 1 0 1
+          (res-one-3d g uo bo (fx+ ro m) sx sy sz sxy m 1 1 0
+            (res-one-3d g uo bo ro sx sy sz sxy m 0 0 0 p))))
+      (res-one-3d g uo bo (fx+ ro (fx* 3 m)) sx sy sz sxy m 1 1 1
+        (res-one-3d g uo bo (fx+ ro (fx* 2 m)) sx sy sz sxy m 0 0 1
+          (res-one-3d g uo bo (fx+ ro m) sx sy sz sxy m 0 1 0
+            (res-one-3d g uo bo ro sx sy sz sxy m 1 0 0 p))))))
+
+  ;; Red-only full-weighting restriction after Black pre-smooth (approximates swept Black residuals as O(eps) ~ 0.0).
+  (def- rest-red-p ((ro i64) (eo i64) (sx i64) (sy i64) (sz i64) (m i64) (p !f64-vec)) -> !f64-vec
+    (if (fx= sz 1)
+      (let* ((lo (fx+ eo (fx+ sx 1))) (hi (fx+ eo (fx- (fx- m sx) 1)))
+             ((p1 !f64-vec) (scale-copy-p 0.25 (fx- ro eo) lo hi p))
+             ((p2 !f64-vec) (rest-e-p 0.0625 (fx- (fx+ ro m) eo) 1 sx lo hi p1)))
+        (zero-cols-2d (fx+ eo sx) sx (fx- sy 2) t p2))
+      (let* ((sxy (fx* sx sy)) (lo (fx+ eo (fx+ sxy (fx+ sx 1)))) (hi (fx+ eo (fx- (fx- (fx- m sxy) sx) 1)))
+             ((p1 !f64-vec) (scale-copy-p 0.125 (fx- ro eo) lo hi p))
+             ((p2 !f64-vec) (rest-e-p 0.03125 (fx- (fx+ ro m) eo) 1 sx lo hi p1))
+             ((p3 !f64-vec) (rest-e-p 0.03125 (fx- (fx+ ro (fx* 2 m)) eo) 1 sxy lo hi p2))
+             ((p4 !f64-vec) (rest-e-p 0.03125 (fx- (fx+ ro (fx* 3 m)) eo) sx sxy lo hi p3)))
+        (zero-bdy-3d eo sx sy sxy 1 (fx- sz 1) 0 0 p4))))
+
+  ;; Prolongs flat coarse correction eo into fine subgrids at uo (boundary values of eo are already 0.0).
+  (def- prol-sub-p ((eo i64) (uo i64) (sx i64) (sy i64) (sz i64) (m i64) (p !f64-vec)) -> !f64-vec
+    (if (fx= sz 1)
+      (let* ((hi (fx- (fx- m sx) 1))
+             (u10 (fx+ uo m)) (u01 (fx+ uo (fx* 2 m))) (u11 (fx+ uo (fx* 3 m)))
+             ((p1 !f64-vec) (prol0-p (fx- eo uo) uo (fx+ uo m) p))
+             ((p2 !f64-vec) (prol1-p (fx- eo u10) 1 (fx+ u10 sx) (fx+ u10 hi) p1))
+             ((p3 !f64-vec) (prol1-p (fx- eo u01) sx (fx+ u01 1) (fx+ u01 hi) p2)))
+        (prol2-p 0.25 (fx- eo u11) 1 sx u11 (fx+ u11 hi) p3))
+      (let* ((sxy (fx* sx sy)) (hi (fx- (fx- (fx- m sxy) sx) 1))
+             (u1 (fx+ uo m)) (u2 (fx+ uo (fx* 2 m))) (u3 (fx+ uo (fx* 3 m)))
+             (u4 (fx+ uo (fx* 4 m))) (u5 (fx+ uo (fx* 5 m))) (u6 (fx+ uo (fx* 6 m))) (u7 (fx+ uo (fx* 7 m)))
+             ((p1 !f64-vec) (prol0-p (fx- eo uo) uo (fx+ uo m) p))
+             ((p2 !f64-vec) (prol1-p (fx- eo u1) 1 (fx+ u1 (fx+ sxy sx)) (fx+ u1 hi) p1))
+             ((p3 !f64-vec) (prol1-p (fx- eo u2) sx (fx+ u2 (fx+ sxy 1)) (fx+ u2 hi) p2))
+             ((p4 !f64-vec) (prol1-p (fx- eo u4) sxy (fx+ u4 (fx+ sx 1)) (fx+ u4 hi) p3))
+             ((p5 !f64-vec) (prol2-p 0.25 (fx- eo u3) 1 sx (fx+ u3 sxy) (fx+ u3 hi) p4))
+             ((p6 !f64-vec) (prol2-p 0.25 (fx- eo u5) 1 sxy (fx+ u5 sx) (fx+ u5 hi) p5))
+             ((p7 !f64-vec) (prol2-p 0.25 (fx- eo u6) sx sxy (fx+ u6 1) (fx+ u6 hi) p6))
+             ((p8 !f64-vec) (prol2-p 0.125 (fx- eo u7) 1 sx u7 (fx+ u7 hi) p7)))
+        (prol2-p 0.125 (fx- (fx+ eo sxy) u7) 1 sx u7 (fx+ u7 hi) p8))))
+
+  ;; Packs flat buffer fbase into subgrids at sbase for grid h.
+  (def- pack-grid-p ((h Grid) (fbase i64) (sbase i64) (p !f64-vec)) -> !f64-vec
+    (let* ((nx (grid-nx h)) (ny (grid-ny h)) (nz (grid-nz h))
+           (sx (coarse-dim nx)) (sy (coarse-dim ny)) (sz (coarse-dim nz)) (m (fx* (fx* sx sy) sz)))
+      (if (fx= nz 1)
+        (pack-2d-p fbase nx sbase (fx+ sbase m) (fx+ sbase (fx* 2 m)) (fx+ sbase (fx* 3 m)) sx (fx- sy 1) 0 p)
+        (pack-3d-p fbase nx (fx* nx ny) sbase sx (fx- sy 1) (fx* sx sy) (fx- sz 1) m 0 p))))
+
+  ;; Unpacks subgrids at sbase into flat buffer fbase for grid h.
+  (def- unpack-grid-p ((h Grid) (fbase i64) (sbase i64) (p !f64-vec)) -> !f64-vec
+    (let* ((nx (grid-nx h)) (ny (grid-ny h)) (nz (grid-nz h))
+           (sx (coarse-dim nx)) (sy (coarse-dim ny)) (sz (coarse-dim nz)) (m (fx* (fx* sx sy) sz)))
+      (if (fx= nz 1)
+        (unpack-2d-p fbase nx sbase (fx+ sbase m) (fx+ sbase (fx* 2 m)) (fx+ sbase (fx* 3 m)) sx (fx- sy 1) 0 p)
+        (unpack-3d-p fbase nx (fx* nx ny) sbase sx (fx- sy 1) (fx* sx sy) (fx- sz 1) m 0 p))))
+
+  ;; Zero-alloc recursive V(2,2) or W(2,2) traversal over the shared subgrid pool (half-grid residual at rbase).
+  (def- cycle-sub-p ((gs (list Grid)) (ts (list Transfer)) (off i64) (eoff i64) (tot i64) (rbase i64)
+                     (kind sym) (p !f64-vec)) -> !f64-vec
+    (let* ((g (car gs)) (h (car (cdr gs))) (sx (grid-nx h)) (sy (grid-ny h)) (sz (grid-nz h))
+           (m (fx* (fx* sx sy) sz)) (nsub (if (fx= sz 1) 4 8))
+           (uo off) (bo (fx+ tot off)) (ro (fx+ rbase (fxshr off 1))) (eo (fx+ (fx+ rbase (fxshr tot 1)) eoff))
+           ((p1 !f64-vec) (smooth-sub-p g uo tot sx sy sz m 0 p))
+           ((p2 !f64-vec) (if (fx= sz 1)
+                            (res-half2 g uo bo ro sx sy m 0 p1)
+                            (res-half3 g uo bo ro sx sy sz (fx* sx sy) m 0 p1)))
+           ((p3 !f64-vec) (rest-red-p ro eo sx sy sz m p2))
+           ((p4 !f64-vec)
+            (if (null (cdr ts))
+              (let ((mid (fx+ eo (fx/ m 2))))
+                (f64-vec-set p3 mid (f64* (f64-vec-ref p3 mid) (grid-invd h))))
+              (let* ((h2 (car (cdr (cdr gs)))) (m1 (fx* (fx* (grid-nx h2) (grid-ny h2)) (grid-nz h2)))
+                     (off1 (fx+ off (fx* nsub m))) (eoff1 (fx+ eoff m))
+                     ((q1 !f64-vec) (pack-grid-p h eo (fx+ tot off1) p3))
+                     ((q2 !f64-vec) (zero-seg off1 (fx+ off1 (fx* nsub m1)) q1))
+                     ((q3 !f64-vec) (cycle-sub-p (cdr gs) (cdr ts) off1 eoff1 tot rbase kind q2))
+                     ((q4 !f64-vec) (if (eq kind 'w) (cycle-sub-p (cdr gs) (cdr ts) off1 eoff1 tot rbase kind q3) q3)))
+                (unpack-grid-p h eo off1 q4))))
+           ((p5 !f64-vec) (prol-sub-p eo uo sx sy sz m p4)))
+      (smooth-sub-p g uo tot sx sy sz m 1 p5)))
+
+  ;; 4-accumulator squared Euclidean norm over pool slice p[j..end).
+  (def- dot4-seg ((p &f64-vec) (j i64) (end i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64
+    (cond
+      ((fx<= (fx+ j 4) end)
+       (let ((v0 (f64-vec-ref p j)) (v1 (f64-vec-ref p (fx+ j 1)))
+             (v2 (f64-vec-ref p (fx+ j 2))) (v3 (f64-vec-ref p (fx+ j 3))))
+         (dot4-seg p (fx+ j 4) end (f64+ a0 (f64* v0 v0)) (f64+ a1 (f64* v1 v1))
+           (f64+ a2 (f64* v2 v2)) (f64+ a3 (f64* v3 v3)))))
+      ((fx< j end)
+       (let ((v (f64-vec-ref p j))) (dot4-seg p (fx+ j 1) end (f64+ a0 (f64* v v)) a1 a2 a3)))
+      (t (f64+ (f64+ a0 a1) (f64+ a2 a3)))))
+
+  ;; Scale-safe Euclidean norm of pool slice p[lo..hi), matching sc/vec-norm2 on extreme scales.
+  (def- norm2-seg ((p &f64-vec) (lo i64) (hi i64)) -> f64
+    (let ((ss (dot4-seg p lo hi 0.0 0.0 0.0 0.0)))
+      (if (and (sc/finite-p ss) (f64> ss 1.0e-280)) (f64sqrt ss)
+        (let ((n (fx- hi lo)))
+          (sc/vec-norm2 (copy-slice p lo 0 0 n (f64-vec-make n 0.0)))))))
+
+  ;; Outer RB-split iteration loop reusing one pre-allocated pool with exact Black-only residual norm and final check.
+  (def- iterate-sub-p ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (bc f64-vec) (pool !f64-vec)
+                       (tot i64) (s0 i64) (kind sym) (tol f64) (cap i64) (i i64) (den f64) (prev f64)
+                       (complexity f64)) -> (res/Result GmgResult str)
+    (let* ((g (car gs)) (h (car (cdr gs))) (sx (grid-nx h)) (sy (grid-ny h)) (sz (grid-nz h))
+           (m (fx* (fx* sx sy) sz)) (rhalf (fx* (if (fx= sz 1) 2 4) m)) (ro (fx* 2 tot))
+           ((p1 !f64-vec) (if (fx= sz 1)
+                            (res-half2 g 0 tot ro sx sy m 1 pool)
+                            (res-half3 g 0 tot ro sx sy sz (fx* sx sy) m 1 pool)))
+           (rel-u (f64/ (norm2-seg p1 ro (fx+ ro rhalf)) den))
+           (check-exp (or (fx>= i (fx- cap 1)) (not (sc/finite-p rel-u)) (not (f64> rel-u (f64* 25.0 tol))))))
+      (cond
+        ((not (sc/finite-p rel-u)) (res/Err "multigrid: non-finite geometric iterate"))
+        (check-exp
+         (let* ((n (f64-vec-len b))
+                ((p2 !f64-vec) (unpack-grid-p g s0 0 p1))
+                ((x !f64-vec) (copy-add-pool p2 s0 bc 0 n (f64-vec-make n 0.0)))
+                ((r !f64-vec) (field g x b (f64-vec-make n 0.0) 1))
+                (rel (f64/ (norm2-borrow r) den)))
+           (cond
+             ((or (not (sc/finite-p rel)) (not (finite-borrow-p x)))
+              (res/Err "multigrid: non-finite geometric iterate"))
+             ((or (not (f64> rel tol)) (fx= i cap))
+              (let ((factor (if (or (fx= i 0) (f64= prev 0.0)) 0.0 (f64/ rel prev))))
+                (if (sc/finite-p factor) (res/Ok (make-gmgresult x i rel factor complexity (not (f64> rel tol))))
+                  (res/Err "multigrid: non-finite convergence factor"))))
+             (t (iterate-sub-p gs ts b bc (cycle-sub-p gs ts 0 0 tot ro kind p2) tot s0 kind tol cap (fx+ i 1) den rel complexity)))))
+        (t (iterate-sub-p gs ts b bc (cycle-sub-p gs ts 0 0 tot ro kind p1) tot s0 kind tol cap (fx+ i 1) den rel-u complexity)))))
+
+  ;; Launches the zero-alloc 8-wide SIMD RB-split solver for uniform nested RBGS hierarchies.
+  (def- start-sub ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (rhs f64-vec) (bc f64-vec)
+                   (kind sym) (tol f64) (cap i64) (den f64) (rn0 f64) (cx f64)) -> (res/Result GmgResult str)
+    (let* ((g (car gs)) (n (f64-vec-len b)) (rel0 (f64/ rn0 den))
+           (nsub (if (fx= (grid-nz g) 1) 4 8)) (etot (sub-etot gs ts 0)) (tot (fx* nsub etot))
+           (ro (fx* 2 tot)) (s0 (fx+ (fx+ ro (fxshr tot 1)) etot)))
+      (if (not (f64> rel0 tol))
+        (res/Ok (make-gmgresult bc 0 rel0 0.0 cx t))
+        (let* (((p0 !f64-vec) (copy-slice rhs 0 s0 0 n (f64-vec-make (fx+ s0 n) 0.0)))
+               ((p1 !f64-vec) (pack-grid-p g s0 tot p0))
+               ((p2 !f64-vec) (cycle-sub-p gs ts 0 0 tot ro kind p1)))
+          (iterate-sub-p gs ts b bc p2 tot s0 kind tol cap 1 den rel0 cx)))))
 
   ;; Applies the exact finest-grid operator. Boundary rows are identity.
   (def mg-gmg-apply ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (u f64-vec) (lim MultigridLimits)) -> (res/Result f64-vec str)
@@ -891,11 +1075,17 @@
        (let* ((gs (pyramid-grids ht)) (ts (pyramid-transfers ht)) (n (f64-vec-len b))
               (bc (lift g b (f64-vec-make n 0.0)))
               (r (field g bc b (f64-vec-make n 0.0) 1)) (rn0 (sc/vec-norm2 r))
-              (den (if (f64= rn0 0.0) 1.0 rn0)))
-         (if (or (not (sc/finite-p rn0)) (not (sc/vec-finite-p r))) (res/Err "multigrid: right-hand side overflow")
-           (let (((x !f64-vec) (if fmg (nested gs ts r method) (f64-vec-make n 0.0))))
-             (iterate gs ts b r bc x (f64-vec-make n 0.0) (f64-vec-make n 0.0) kind method tol cap (if fmg 1 0) den (f64/ rn0 den)
-               (f64/ (f64 (stencil-total gs 0)) (f64 (stencil-entries g))))))))))
+              (den (if (f64= rn0 0.0) 1.0 rn0))
+              (cx (f64/ (f64 (stencil-total gs 0)) (f64 (stencil-entries g)))))
+         (cond
+           ((or (not (sc/finite-p rn0)) (not (sc/vec-finite-p r))) (res/Err "multigrid: right-hand side overflow"))
+           ((and (not fmg) (eq method 'rbgs) (not (null ts)) (all-sub-ok? gs ts)
+                 (let* ((nsub (if (fx= (grid-nz g) 1) 4 8)) (etot (sub-etot gs ts 0)) (tot (fx* nsub etot)))
+                   (fx<= (fx+ (fx+ (fx+ (fx* 2 tot) (fxshr tot 1)) etot) n) 33554432)))
+            (start-sub gs ts b r bc kind tol cap den rn0 cx))
+           (t
+            (let (((x !f64-vec) (if fmg (nested gs ts r method) (f64-vec-make n 0.0))))
+              (iterate gs ts b r bc x (f64-vec-make n 0.0) (f64-vec-make n 0.0) kind method tol cap (if fmg 1 0) den (f64/ rn0 den) cx))))))))
 
   ;; Solves a unit-square or unit-cube problem by V or W cycles. The RHS supplies Dirichlet values at endpoints.
   (def mg-gmg-solve ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (b f64-vec) (kind sym) (method sym)
