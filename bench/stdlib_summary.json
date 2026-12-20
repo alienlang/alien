@@ -1,7 +1,7 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 2.147,
+      "suite_geomean": 2.148,
       "suite_median": 1.949,
       "suites": 143,
       "suites_faster": 138,
@@ -10,7 +10,7 @@
       "workload_p25": 1.219,
       "workload_p75": 3.021,
       "workloads": 498,
-      "workloads_faster": 453
+      "workloads_faster": 454
     },
     "c": {
       "suite_geomean": 2.286,
@@ -22,14 +22,14 @@
       "workload_p25": 1.305,
       "workload_p75": 3.287,
       "workloads": 485,
-      "workloads_faster": 451
+      "workloads_faster": 452
     },
     "go": {
-      "suite_geomean": 3.773,
-      "suite_median": 3.7,
+      "suite_geomean": 3.772,
+      "suite_median": 3.673,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.729,
+      "workload_geomean": 3.728,
       "workload_median": 3.326,
       "workload_p25": 2.065,
       "workload_p75": 5.878,
@@ -37,11 +37,11 @@
       "workloads_faster": 473
     },
     "node": {
-      "suite_geomean": 7.801,
+      "suite_geomean": 7.802,
       "suite_median": 7.854,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 7.953,
+      "workload_geomean": 7.954,
       "workload_median": 7.387,
       "workload_p25": 4.147,
       "workload_p75": 13.977,
@@ -49,14 +49,14 @@
       "workloads_faster": 459
     },
     "python": {
-      "suite_geomean": 36.054,
+      "suite_geomean": 35.971,
       "suite_median": 35.893,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 30.381,
+      "workload_geomean": 30.321,
       "workload_median": 37.859,
       "workload_p25": 7.951,
-      "workload_p75": 105.662,
+      "workload_p75": 105.263,
       "workloads": 494,
       "workloads_faster": 482
     },
@@ -549,12 +549,12 @@
       "workloads": 10
     },
     "h2_ws": {
-      "best_native": 1.024,
-      "c": 1.024,
-      "go": 1.322,
-      "node": 4.267,
-      "python": 9.703,
-      "rust": 1.081,
+      "best_native": 1.02,
+      "c": 1.023,
+      "go": 1.323,
+      "node": 4.23,
+      "python": 9.551,
+      "rust": 1.073,
       "workloads": 3
     },
     "hash_sketch": {
@@ -576,11 +576,11 @@
       "workloads": 3
     },
     "html5": {
-      "best_native": 1.78,
-      "c": 1.78,
-      "go": 3.813,
-      "node": 10.363,
-      "python": 152.407,
+      "best_native": 1.805,
+      "c": 1.805,
+      "go": 3.626,
+      "node": 10.675,
+      "python": 111.414,
       "workloads": 3
     },
     "hull3d": {
