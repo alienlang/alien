@@ -820,10 +820,7 @@
               (xat-cmd-call-ok comp "--jit-aln" lp fn exp (cat "P19 JIT " fn))))
           (xat-p19-run-calls comp bp1 bp2 lp (cdr calls))))))
 
-;; Names of every builtin in the compiler's builtin tables (xa-builtin-info*), plus the public stdlib functions that
-;; ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
-;; since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
-;; must all accept it: a builtin that is missing from one of them fails this test.
+;; Probe every permitted builtin per tier. Trusted modes also exercise lexical OTel operations.
 ;; Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
 (def- xat-p19-tbl-entries (tbl pos acc)
   (let ((sp (string-find tbl " " pos)))
@@ -885,6 +882,12 @@
     (reverse acc)
     (let* ((nm (car names))
            (form (cond
+                   ;; These three builtins require a lexical sync token and reject first-class use.
+                   ((or (equal nm "otel-ring-drain-op") (equal nm "otel-ack-export-op")
+                        (equal nm "otel-finish-shutdown-op"))
+                    (cat "(def pb" (str i) " () " caps
+                         " (if (fx= (len \"a\") 0) (otel-with-sync-op (tok nil) (" nm
+                         (if (equal nm "otel-finish-shutdown-op") " tok t 0" " tok 0") ")) 1))"))
                    ((equal nm "pmap")
                     (cat "(def pb" (str i) " () " caps " (if (fx= (len \"a\") 0) (pmap (lambda (x) x) nil) 1))"))
                    ((equal nm "pmap-vec")
@@ -913,12 +916,14 @@
     (cat "(def pb-all () " caps " " (xat-p19-chunk-sum (reverse acc) nil 0 nil) ")")
     (xat-p19-builtin-sum n caps (fx+ i 1) (cons (cat "(pb" (str i) ")") acc))))
 
-;; Filter out `xa-jit-*` names for the Tier-1 sandbox parity check (since sandboxes can never hold `!jit`).
-(def xat-p19-drop-jit (names acc)
+;; Tier-1 cannot hold !jit or !trace. Keep both builtin families in the AOT and trusted JIT probes.
+(def xat-p19-sandbox-names (names acc)
   (if (null names)
     (reverse acc)
-    (xat-p19-drop-jit (cdr names)
-      (if (and (fx>= (len (car names)) 6) (equal (sub (car names) 0 6) "xa-jit")) acc (cons (car names) acc)))))
+    (xat-p19-sandbox-names (cdr names)
+      (if (or (string-eq-at (car names) 0 "xa-jit-") (string-eq-at (car names) 0 "otel-")
+              (member (car names) (list "trace-event" "trace-attr" "trace-link")))
+        acc (cons (car names) acc)))))
 
 ;; Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
 ;; plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
@@ -948,10 +953,10 @@
                     (append (xat-p19-collect-tbls anal a z nil) std-names))
                   nil))
          (n (len names))
-         ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
-         (sbnames (xat-p19-drop-jit names nil))
+         ;; Exercise denied trace forms separately in the sandbox rejection checks.
+         (sbnames (xat-p19-sandbox-names names nil))
          (nsb (len sbnames))
-         (caps-all "(!io !fs !net !exec !actors !jit !try !dyn)")
+         (caps-all "(!io !fs !net !exec !actors !jit !try !dyn !trace)")
          (caps-sb "(!io !fs !net !exec !actors !try !dyn)")
          (lp (xat-path-join td "p19_builtins.aln"))
          (lps (xat-path-join td "p19_builtins_sb.aln"))
@@ -1047,6 +1052,10 @@
          (bp2 (xat-path-join td "p19_a_o2"))
          (jp1 (xat-put-file td "p19_jitrej1.aln" (xat-p19-jit-reject-src 1)))
          (jp2 (xat-put-file td "p19_jitrej2.aln" (xat-p19-jit-reject-src 2)))
+         (trace (xat-put-file td "p19_trace.aln" "(def f () (!trace) (otel-ctx-get))"))
+         (legal (xat-put-file td "p19_legal.aln" "(def f () (!trace !io) (otel-with-sync-op (tok nil) (otel-ring-drain-op tok 0)) 1)"))
+         (forged (xat-put-file td "p19_forged.aln" "(def f () (!trace !io) (otel-ring-drain-op nil 0))"))
+         (escape (xat-put-file td "p19_escape.aln" "(def f () (!trace !io !dyn) otel-ring-drain-op)"))
          (jp3 (xat-put-file td "p19_jitrej3.aln" (xat-p19-jit-reject-src 3))))
     (or (xat-first-err
           (list (xat-compile-elf comp "xa-compile-air-m4b-elf-packed" lp bp1 "Phase19 -O1")
@@ -1056,6 +1065,10 @@
           (xat-cmd-call-ok comp "--jit-aln" sbp "p19-sb" (xat-p19-exp-sb) "Phase19 sandbox (vector literal/pvec/f64/tail apply/malformed forms)")
           (:exact (comp "--gc-size" "65536" "--jit-aln" sbp "--call" "p19-sb") (xat-p19-exp-sb) "Phase19 sandbox GC64K")
           (xat-p19-builtin-parity cfg cli-bin comp td)
+          (:fail (cli-bin "--compiler" comp "--jit-aln" trace "--sandbox" "--run" "f") ("declared !trace not allowed") "Phase19 sandbox trace")
+          (xat-cmd-call-ok comp "--jit-aln" legal "f" "1" "Phase19 JIT lexical sync token")
+          (:fail (comp "--jit-aln" forged "--call" "f") ("OtelSyncOpTok" "forged") "Phase19 JIT forged sync token")
+          (:fail (comp "--jit-aln" escape "--call" "f") ("OtelSyncOpTok" "first-class") "Phase19 JIT sync op escape")
           (:fail (comp "--jit-aln" jp1 "--call" "p19-bad-if") ("Malformed if") "Phase19 JIT rej if")
           (:fail (comp "--jit-aln" jp2 "--call" "p19-bad-quote") ("quote expects 1 arg") "Phase19 JIT rej quote")
           (:fail (comp "--jit-aln" jp3 "--call" "p19-bad-setq") ("setq target must be symbol: 1") "Phase19 JIT rej setq")
