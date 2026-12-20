@@ -833,18 +833,76 @@
                      (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk))))))
            (fx+ nblk 1) done)))))
 
-;; Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
-;; 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
-(def- xa-macho-build-header (plat minos sdk text-sz text-al ro data-addr data-sz data-off bss-addr bss-sz
+;; Build an O(1) lookup map from a list of alignment-required data label names, returning `'raw` if unlabeled align is present.
+(def- xa-macho-al-lbls-map (xs m)
+  (if (null xs)
+    m
+    (let ((x (car xs)))
+      (if (eq x 'raw) 'raw (xa-macho-al-lbls-map (cdr xs) (put m x t))))))
+
+;; Return true when any `'data` symbol in `defs` appears in label map `m`.
+(def- xa-macho-defs-hit-data-p (defs m)
+  (cond
+    ((null defs) nil)
+    ((and (eq (xa-obj-sym-sec (car defs)) 'data) (has m (xa-obj-sym-name (car defs)))) t)
+    (t (xa-macho-defs-hit-data-p (cdr defs) m))))
+
+;; Return true when alignment label list `lbls` (from `data-forms` `align16`/`align32`) still applies to `__DATA,__data`.
+(def- xa-macho-al-hits-data-p (lbls locals globals)
+  (if (null lbls)
+    nil
+    (let ((m (xa-macho-al-lbls-map lbls (map))))
+      (or (eq m 'raw)
+          (xa-macho-defs-hit-data-p locals m)
+          (xa-macho-defs-hit-data-p globals m)))))
+
+;; Compute exact Mach-O `__DATA,__data` log2 section alignment: `5` (32 B) whenever an `align32` datum remains in
+;; `__DATA,__data`, `3` (8 B) under `--function-sections` when `xclo_*`/`xjtbl_*` atoms split with no remaining
+;; `align16`/`align32` datum in `__DATA,__data`, else `4` (16 B).
+(def- xa-macho-pick-data-al (mgc-p droot-m dal-info locals globals)
+  (cond
+    ((and (pairp dal-info) (xa-macho-al-hits-data-p (cdr dal-info) locals globals)) 5)
+    ((and mgc-p (not (null droot-m)) (pairp dal-info)
+          (not (xa-macho-al-hits-data-p (car dal-info) locals globals)))
+     3)
+    (t 4)))
+
+;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to 32 B when `__text` or
+;; `__data` requires `2^5` alignment so both `section_64.addr` and `section_64.offset` stay `0 mod 32`.
+(def- xa-macho-hdr-fileoff (nsects text-al data-al)
+  (let ((fo0 (fx+ 240 (fx* nsects 80))))
+    (if (or (fx>= text-al 5) (fx>= data-al 5)) (xa-macho-align-up fo0 32) fo0)))
+
+;; Parse optional Mach-O `--function-sections` / text-alignment metadata from `bundle` into `#(mgc-p text-al text-alv dal-info allow-m)`.
+(def- xa-macho-gc-meta (bundle)
+  (let* ((gr0 (xa-obj-b-gc-roots bundle))
+         (mgc-p (and (pairp gr0) (eq (car gr0) 'macho-gc)))
+         (mal-p (and (pairp gr0) (eq (car gr0) 'macho-al)))
+         (al-raw (cond ((and (or mgc-p mal-p) (pairp (cdr gr0)) (numberp (cadr gr0))) (cadr gr0))
+                       ((and mgc-p (numberp (cdr gr0))) (cdr gr0))
+                       (t 4)))
+         (text-al (cond ((and mgc-p (fx>= al-raw 2) (fx<= al-raw 5)) al-raw)
+                        ((and mal-p (fx>= al-raw 4) (fx<= al-raw 5)) al-raw)
+                        (t 4)))
+         (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
+         (dal-info (if (and (or mgc-p mal-p) (fx> (xa-list-len gr0) 3)) (nth 3 gr0) nil))
+         (cr0 (if (and mgc-p (fx> (xa-list-len bundle) 21)) (nth 21 bundle) nil)))
+    (vec mgc-p text-al text-alv dal-info (if (pairp cr0) (xa-macho-list-to-map cr0 (map)) nil))))
+
+;; Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and alignment pad:
+;; 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`),
+;; rounded up to 32 B when `text-al >= 5` or `data-al >= 5`.
+(def- xa-macho-build-header (plat minos sdk text-sz text-al ro data-addr data-sz data-off data-al bss-addr bss-sz
                             vmsize filesize trel-off n-trel drel-off n-drel
                             sym-off nsyms str-off str-sz n-loc n-extdef after-glob n-undef leaf)
-  (let* ((sects (xa-be-leaf-drop-nils
-                  (list (vec "__text" "__TEXT" 0 text-sz (fx+ 240 (fx* (fx+ (fx+ 3 (if (null ro) 0 1)) (if (null leaf) 0 1)) 80)) text-al trel-off n-trel 2147484672)
+  (let* ((nsects (fx+ 3 (fx+ (if (null ro) 0 1) (if (null leaf) 0 1))))
+         (fo (xa-macho-hdr-fileoff nsects text-al data-al))
+         (sects (xa-be-leaf-drop-nils
+                  (list (vec "__text" "__TEXT" 0 text-sz fo text-al trel-off n-trel 2147484672)
                         (if (null ro) nil (vec "__const" "__TEXT" (at ro 0) (at ro 1) (at ro 2) 4 0 0 0))
-                        (vec "__data" "__DATA" data-addr data-sz data-off 4 drel-off n-drel 0)
+                        (vec "__data" "__DATA" data-addr data-sz data-off data-al drel-off n-drel 0)
                         (vec "__bss" "__DATA" bss-addr bss-sz 0 4 0 0 1)
                         (if (null leaf) nil (vec "__leaf" "__ALIEN" (at leaf 0) (at leaf 1) (at leaf 2) 2 0 0 33554432))) nil))
-         (fo (fx+ 240 (fx* (xa-list-len sects) 80)))
          (bver (bytes-concat (list (bytes-u32 50) (bytes-u32 24) (bytes-u32 plat) (bytes-u32 minos) (bytes-u32 sdk) (bytes-u32 0))))
          (dysym (bytes-concat (list (bytes-u32 11) (bytes-u32 80) (bytes-u32 0) (bytes-u32 n-loc) (bytes-u32 n-loc)
                                     (bytes-u32 n-extdef) (bytes-u32 after-glob) (bytes-u32 n-undef) (xa-obj-elf-zeros-str 48)))))
@@ -881,39 +939,14 @@
                   (error "xa-obj-macho-emit: section size out of 32-bit Mach-O range")
                   t))
          (bss-sz bss-raw)
-         ;; Layout offsets: 480 base + 80 per optional section (`__TEXT,__const`, `__ALIEN,__leaf`); `__bss` last.
-         (fileoff (fx+ (fx+ 480 (if has-ro 80 0)) (if (null leaf-str) 0 80)))
-         (ro-addr (xa-macho-align-up text-sz 16))
-         (text-pad (fx- ro-addr text-sz))
-         (ro-off (fx+ fileoff ro-addr))
-         (data-addr (if has-ro (xa-macho-align-up (fx+ ro-addr ro-sz) 16) ro-addr))
-         (ro-pad (if has-ro (fx- data-addr (fx+ ro-addr ro-sz)) 0))
-         (data-off (fx+ fileoff data-addr))
-         (leaf-addr (xa-macho-align-up (fx+ data-addr data-sz) 4))
-         (leaf-pad (if (null leaf-str) 0 (fx- leaf-addr (fx+ data-addr data-sz))))
-         (bss-addr (xa-macho-align-up (fx+ (if (null leaf-str) (fx+ data-addr data-sz) leaf-addr) leaf-sz) 16))
-         (vmsize (fx+ bss-addr bss-sz))
-         (filesize (fx- (fx+ (fx+ data-off data-sz) (fx+ leaf-pad leaf-sz)) fileoff))
          ;; Analyze __TEXT,__text atom boundaries (with optional Mach-O `--function-sections` align + equivalence-class roots)
-         ;; and `__DATA,__data` splittable `xclo_*`/`xjtbl_*` roots for MH_SUBSECTIONS_VIA_SYMBOLS.
-         (gr0 (xa-obj-b-gc-roots bundle))
-         (mgc-p (and (pairp gr0) (eq (car gr0) 'macho-gc)))
-         (mal-p (and (pairp gr0) (eq (car gr0) 'macho-al)))
-         (al-raw (cond ((and (or mgc-p mal-p) (pairp (cdr gr0)) (numberp (cadr gr0))) (cadr gr0))
-                       ((and mgc-p (numberp (cdr gr0))) (cdr gr0))
-                       (t 4)))
-         (text-al (cond ((and mgc-p (fx>= al-raw 2) (fx<= al-raw 5)) al-raw)
-                        ((and mal-p (fx>= al-raw 4) (fx<= al-raw 5)) al-raw)
-                        (t 4)))
-         (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
-         (cr0 (if (and mgc-p (fx> (xa-list-len bundle) 21)) (nth 21 bundle) nil))
-         (allow-m (if (pairp cr0) (xa-macho-list-to-map cr0 (map)) nil))
+         ;; and `__DATA,__data` splittable `xclo_*`/`xjtbl_*` roots + exact section alignment for MH_SUBSECTIONS_VIA_SYMBOLS.
+         (gm (xa-macho-gc-meta bundle))
+         (mgc-p (at gm 0)) (text-al (at gm 1)) (text-alv (at gm 2)) (dal-info (at gm 3)) (allow-m (at gm 4))
          (locals-in (xa-obj-b-locals bundle))
          (globals-in (xa-obj-b-globals bundle))
          (trelocs-in (xa-obj-b-trelocs bundle))
          (drelocs-in (xa-obj-b-drelocs bundle))
-         (sec-addrs (if has-ro (vec 0 ro-addr data-addr bss-addr) (vec 0 data-addr bss-addr)))
-         (sec-szs (if has-ro (vec text-sz ro-sz data-sz bss-sz) (vec text-sz data-sz bss-sz)))
          (t-ana (xa-macho-analyze-text-core text-str text-sz locals-in globals-in trelocs-in drelocs-in (xa-obj-b-pad-ends bundle) nil allow-m text-alv (fxshl 1 text-al)))
          (roots-vec (car t-ana))
          (cands-vec (cdr t-ana))
@@ -924,6 +957,23 @@
                      (xa-macho-gc-data-roots-of need-b26 locals-in globals-in trelocs-in drelocs-in text-str data-sz ro-ok-p)
                      nil))
          (droot-m (if (null droots-v) nil (xa-macho-i64v-to-map droots-v 0 (i64-vec-len droots-v) (map))))
+         (data-al (xa-macho-pick-data-al mgc-p droot-m dal-info locals-in globals-in))
+         ;; Layout offsets: 480 base + 80 per optional section (`__TEXT,__const`, `__ALIEN,__leaf`), aligned to 32 B when `al >= 5`.
+         (fileoff (xa-macho-hdr-fileoff (fx+ 3 (fx+ (if has-ro 1 0) (if (null leaf-str) 0 1))) text-al data-al))
+         (ro-addr (xa-macho-align-up text-sz 16))
+         (text-pad (fx- ro-addr text-sz))
+         (ro-off (fx+ fileoff ro-addr))
+         (d-align (if (fx> data-al 4) 32 16))
+         (data-addr (if has-ro (xa-macho-align-up (fx+ ro-addr ro-sz) d-align) (xa-macho-align-up text-sz d-align)))
+         (ro-pad (if has-ro (fx- data-addr (fx+ ro-addr ro-sz)) (fx- data-addr ro-addr)))
+         (data-off (fx+ fileoff data-addr))
+         (leaf-addr (xa-macho-align-up (fx+ data-addr data-sz) 4))
+         (leaf-pad (if (null leaf-str) 0 (fx- leaf-addr (fx+ data-addr data-sz))))
+         (bss-addr (xa-macho-align-up (fx+ (if (null leaf-str) (fx+ data-addr data-sz) leaf-addr) leaf-sz) 16))
+         (vmsize (fx+ bss-addr bss-sz))
+         (filesize (fx- (fx+ (fx+ data-off data-sz) (fx+ leaf-pad leaf-sz)) fileoff))
+         (sec-addrs (if has-ro (vec 0 ro-addr data-addr bss-addr) (vec 0 data-addr bss-addr)))
+         (sec-szs (if has-ro (vec text-sz ro-sz data-sz bss-sz) (vec text-sz data-sz bss-sz)))
          (si0 (xa-macho-scan-sym-defs globals-in t has-ro (map) (map) (map)))
          (si1 (xa-macho-scan-sym-defs locals-in nil has-ro (nth 0 si0) (nth 1 si0) (nth 2 si0)))
          (gpos (nth 0 si1))
@@ -980,7 +1030,7 @@
          (nlists (nth 2 st-res))
          (hdr-str (xa-macho-build-header plat minos sdk text-sz text-al
                     (if has-ro (vec ro-addr ro-sz ro-off) nil)
-                    data-addr data-sz data-off bss-addr bss-sz
+                    data-addr data-sz data-off data-al bss-addr bss-sz
                     vmsize filesize trel-off n-trel drel-off n-drel
                     sym-off nsyms str-off str-sz n-loc n-extdef after-glob n-undef
                     (if (null leaf-str) nil (vec leaf-addr leaf-sz (fx+ fileoff leaf-addr))))))
