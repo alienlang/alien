@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: r3wg byte-scaled f64-vec/i64-vec adjacent-pair coalescing (including loop-header,
+;; negative wraparound, and boundary OOB traps) plus plain (l.sub len K) hoist-and-CSE for u8-vec u32 loops.
+
+;; Sum adjacent f64 pairs along a stride-2 index walk in a loop-header function (exercises r3wg span=8 on len<<3).
+(def- sum-f64-pairs ((v &f64-vec) (idx &i32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((k (i32-vec-ref idx i))
+           (a (f64-vec-ref v k))
+           (b (f64-vec-ref v (fx+ k 1))))
+      (sum-f64-pairs v idx (fx+ i 1) n (f64+ acc (f64+ a b))))))
+
+;; Copy u32 words across a u8-vec loop exercising hoisted (l.sub len 3) bounds checks.
+(def- copy-u32-loop ((buf !u8-vec) (src i64) (dst i64) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt)
+    buf
+    (let* ((o (fxshl i 2))
+           (w (u8-vec-u32-at buf (fx+ src o))))
+      (copy-u32-loop (u8-vec-set-u32 buf (fx+ dst o) w) src dst (fx+ i 1) cnt))))
+
+;; Sum `cnt` u32 words starting at byte offset `off` inside `buf`.
+(def- sum-u32-loop ((buf &u8-vec) (off i64) (i i64) (cnt i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (sum-u32-loop buf off (fx+ i 1) cnt (fx+ acc (u8-vec-u32-at buf (fx+ off (fxshl i 2)))))))
+
+;; Build a 6-element f64-vec `(1.0 2.0 3.0 4.0 5.0 6.0)`.
+(def- make-f6 () -> f64-vec
+  (let* (((v0 !f64-vec) (f64-vec-make 6 0.0))
+         ((v1 !f64-vec) (f64-vec-set v0 0 1.0))
+         ((v2 !f64-vec) (f64-vec-set v1 1 2.0))
+         ((v3 !f64-vec) (f64-vec-set v2 2 3.0))
+         ((v4 !f64-vec) (f64-vec-set v3 3 4.0))
+         ((v5 !f64-vec) (f64-vec-set v4 4 5.0)))
+    (f64-vec-set v5 5 6.0)))
+
+;; Verify normal pairs, negative wraparound, boundary OOB traps, and hoisted u32 loop checks.
+(def main () -> any !try
+  (let* ((fv (make-f6))
+         ((ix0 !i32-vec) (i32-vec-make 3 0))
+         ((ix1 !i32-vec) (i32-vec-set ix0 0 0))
+         ((ix2 !i32-vec) (i32-vec-set ix1 1 2))
+         (ix-ok (i32-vec-set ix2 2 -2))
+         (r-ok (sum-f64-pairs fv ix-ok 0 3 0.0))
+         (ib0 (i32-vec-make 1 5))
+         (r-oob1 (at (xa-try (lambda () (sum-f64-pairs fv ib0 0 1 0.0))) 0))
+         (f1 (f64-vec-make 1 9.0))
+         (ib1 (i32-vec-make 1 0))
+         (r-oob2 (at (xa-try (lambda () (sum-f64-pairs f1 ib1 0 1 0.0))) 0))
+         ((b0 !u8-vec) (u8-vec-make 32 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 100))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 200))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 300))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 400))
+         (b5 (copy-u32-loop b4 0 16 0 4))
+         (u-sum (sum-u32-loop b5 16 0 4 0))
+         (u-oob1 (at (xa-try (lambda () (sum-u32-loop (u8-vec-make 3 0) 0 0 1 0))) 0))
+         (u-oob2 (at (xa-try (lambda () (sum-u32-loop b5 29 0 1 0))) 0)))
+    (list r-ok r-oob1 r-oob2 u-sum u-oob1 u-oob2)))

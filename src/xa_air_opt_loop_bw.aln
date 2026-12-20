@@ -2897,3 +2897,29 @@
   (if (fx>= b nb) fn
     (let ((r (xa-air-r3ci-try-blk fn blocks b nb bi vt preds-m inst-tgts ub-m frefs)))
       (if (not (null r)) r (xa-air-r3ci-scan fn blocks (fx+ b 1) nb bi vt preds-m inst-tgts ub-m frefs)))))
+
+;; Scan instructions of block `b`, adding byte-scaled length defs `(l.shl x (i 1..3))` where `x` is in `len-m`.
+(def- xa-air-r3wg-ext-len-iv ((iv vec) (i i64) (n i64) (b i64) len-m)
+  (if (fx>= i n)
+    len-m
+    (let* ((ins (vec-ref iv i))
+           (o (xa-air-inst-op ins))
+           (shl-p (or (eq o 'l.shl) (and (stringp o) (equal o "l.shl"))))
+           (ds (if shl-p (xa-air-inst-dsts ins) nil))
+           (as (if (and shl-p (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))
+                 (xa-air-inst-args ins)
+                 nil))
+           (hit (and (fx= (xa-list-len as) 2)
+                     (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                     (has len-m (xa-air-v-op-arg1 (nth 0 as)))
+                     (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
+                     (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
+                     (fx>= (xa-air-v-op-arg1 (nth 1 as)) 1)
+                     (fx<= (xa-air-v-op-arg1 (nth 1 as)) 3))))
+      (xa-air-r3wg-ext-len-iv iv (fx+ i 1) n b (if hit (put len-m (xa-air-v-dst-name (car ds)) b) len-m)))))
+
+;; Extend object-length map `len-m` with byte-scaled lengths `(l.shl len (i 1..3))` (still strictly `< 2^56`).
+(def xa-air-r3wg-ext-len-m ((blocks vec) (b i64) (nb i64) len-m)
+  (cond ((or (fx= (map-len len-m) 0) (fx>= b nb)) len-m)
+        (t (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+             (xa-air-r3wg-ext-len-m blocks (fx+ b 1) nb (xa-air-r3wg-ext-len-iv iv 0 (vec-len iv) b len-m))))))

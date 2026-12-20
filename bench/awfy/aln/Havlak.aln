@@ -390,11 +390,10 @@
         (let ((nw1 (i32-vec-ref f (fx+ nw 5))))
           (if (fx= nw1 0)
             (identify-edges (i32-vec-set f (fx+ nw 2) 5) cfg nw 0 0 eo)
-            (let* (((f1 !i32-vec) (i32-vec-set f (fx+ nw 2) 1))
-                   (ioff (fx+ 7 nw1))
+            (let* ((ioff (fx+ 7 nw1))
                    (e0 (hi15 (i32-vec-ref cfg ioff)))
                    (e1 (hi15 (i32-vec-ref cfg (fx+ ioff 1)))))
-              (identify-edges f1 cfg nw e0 e1 eo))))))
+              (identify-edges f cfg nw e0 e1 eo))))))
     (let* ((node-v (hi15 (i32-vec-ref cfg ei)))
            (v (i32-vec-ref f (fx+ 16 (fxshl node-v 3)))))
       (if (fx= v 0)
@@ -411,13 +410,11 @@
              (identify-edges f cfg w (fx+ ei 1) e-end eo))
             (t
              (let* ((nbh (i32-vec-ref f (fx+ w 7)))
-                    (tw2 (fx+ (i32-vec-ref f (fx+ w 2)) 8))
                     ((f1 !i32-vec) (i32-vec-set f (fx+ v 1) w))
                     ((f2 !i32-vec) (i32-vec-set f1 eo v))
                     ((f3 !i32-vec) (i32-vec-set f2 (fx+ eo 1) nbh))
-                    ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 7) eo))
-                    ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 2) tw2)))
-               (identify-edges f5 cfg w (fx+ ei 1) e-end (fx+ eo 2))))))))))
+                    ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 7) eo)))
+               (identify-edges f4 cfg w (fx+ ei 1) e-end (fx+ eo 2))))))))))
 
 ;; Chase Union-Find parent pointers using stride-8 DFS offsets directly (zero shifts).
 (def- uf-root ((f &i32-vec) (x i64)) -> i64
@@ -445,8 +442,7 @@
     (let ((v (i32-vec-ref f eo))
           (nxt (i32-vec-ref f (fx+ eo 1))))
       (if (fx= v w)
-        (let ((tw (i32-vec-ref f (fx+ w 2))))
-          (step-d-walk (i32-vec-set f (fx+ w 2) (fxor (fxand tw -8) 3)) w nxt pl-end pe))
+        (step-d-walk (i32-vec-set f (fx+ w 2) 3) w nxt pl-end pe)
         (let* ((pv (i32-vec-ref f (fx+ v 4)))
                ((f1 !i32-vec) (if (fx= pv v) f (uf-find-slow f v pv)))
                (r (if (fx= pv v) v (i32-vec-ref f1 3))))
@@ -462,11 +458,8 @@
     (if (fx>= wlh pl-end)
       (i32-vec-set f 2 pl-end)
       (let* ((x (i32-vec-ref f wlh))
-             (nbs (fxshr (i32-vec-ref f (fx+ x 2)) 3)))
-        (if (fx> nbs 32768)
-          (i32-vec-set f 4 1)
-          (let ((e0 (i32-vec-ref f (fx+ x 7))))
-            (step-e-drain f w last-w (fx+ wlh 1) e0 pl-end)))))
+             (e0 (i32-vec-ref f (fx+ x 7))))
+        (step-e-drain f w last-w (fx+ wlh 1) e0 pl-end)))
     (let* ((iter (i32-vec-ref f eo))
            (nxt (i32-vec-ref f (fx+ eo 1)))
            (pi (i32-vec-ref f (fx+ iter 4)))
@@ -492,9 +485,8 @@
   (if (fx>= pi pl-end)
     (i32-vec-set f (fx+ w 6) loop1)
     (let* ((nd (i32-vec-ref f pi))
-           ((f1 !i32-vec) (i32-vec-set f (fx+ nd 1) w))
-           ((f2 !i32-vec) (i32-vec-set f1 (fx+ nd 4) w)))
-      (set-loop-attrs-f f2 w (fx+ pi 1) pl-end loop1))))
+           ((f1 !i32-vec) (i32-vec-set f (fx+ nd 4) w)))
+      (set-loop-attrs-f f1 w (fx+ pi 1) pl-end loop1))))
 
 ;; Link nested child loops or append body BasicBlocks into packed u16 `lsg` (6-arg __pwf).
 (def- set-loop-attrs-lsg ((f &i32-vec) (lsg !i32-vec) (loop1 i64) (pi i64) (pl-end i64) (bi i64)) -> !i32-vec
@@ -516,8 +508,7 @@
 (def- find-next-bph ((f &i32-vec) (w i64)) -> i64
   (cond
     ((fx< w 16) 0)
-    ((and (not (fx= (i32-vec-ref f (fx+ w 6)) 0))
-          (not (fx= (i32-vec-ref f (fx+ w 5)) 0)))
+    ((not (fx= (i32-vec-ref f (fx+ w 6)) 0))
      w)
     (t (find-next-bph f (fx- w 8)))))
 
@@ -535,8 +526,7 @@
              (pl-end0 (i32-vec-ref fd 2))
              ((fe !i32-vec)
               (if (fx> pl-end0 b-pl)
-                (let ((tw0 (i32-vec-ref fd (fx+ nw 2))))
-                  (i32-vec-set fd (fx+ nw 2) (fxor (fxand tw0 -8) 2)))
+                (i32-vec-set fd (fx+ nw 2) 2)
                 fd))
              (last-w (i32-vec-ref fe (fx+ nw 3)))
              ((f1 !i32-vec) (step-e-drain fe nw last-w b-pl 0 pl-end0))
@@ -546,7 +536,7 @@
           ((not (fx= st 0)) lsg)
           (t
            (let ((pl-end (i32-vec-ref f1 2))
-                 (tw (fxand (i32-vec-ref f1 (fx+ nw 2)) 7)))
+                 (tw (i32-vec-ref f1 (fx+ nw 2))))
              (if (or (fx> pl-end b-pl) (fx= tw 3))
                (let* ((lid (i32-vec-ref lsg 0))
                       (bi0 (i32-vec-ref lsg 2))
@@ -686,8 +676,8 @@
 (def- repeat-find-loops ((cfg &i32-vec) (rem i64) (acc i64)) -> i64
   (if (fx<= rem 0)
     acc
-    (let (((tmp !i32-vec) (find-loops cfg (lsg-make 1608 6000))))
-      (repeat-find-loops cfg (fx- rem 1) (fx+ acc (i32-vec-ref tmp 0))))))
+    (let ((res (with-arena (i32-vec-ref (find-loops cfg (lsg-make 1608 6000)) 0))))
+      (repeat-find-loops cfg (fx- rem 1) (fx+ acc res)))))
 
 ;; Verify Havlak loop and CFG node counts against canonical Stefan Marr AWFY expectations.
 (def- verify-havlak ((num-loops i64) (num-nodes i64) (inner i64)) -> bool
