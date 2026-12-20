@@ -1057,6 +1057,15 @@
                   (call-leaf aos_a64_files_req_post st io_sec sdom (if (= rr 0) 1 0))))))
     (return (call-leaf aos_a64_el0_set_exit cmd 1))))
 
+;; Zeroes one 4 KiB EL0 buffer in 8-byte words without C runtime memset.
+(def aos_a64_zero_page ((buf (slice u8 mut))) -> i64
+  (if (< (len buf) 4096) (return -1))
+  (let ((i i64 0))
+    (while (< i 4096)
+      (put-u64! buf i 0)
+      (set! i (+ i 8))))
+  (return 0))
+
 ;; Drives freestanding EL0 files(3) main startup (ping + 2 region-3 reads + epoch + ready) & IPC loop.
 (def aos_a64_el0_files_main_step ((st (slice u8 mut)) (io_sec (slice u8 mut)) (cmd (slice u8 mut))) -> i64
   (if (or (< (len st) 2424) (< (len io_sec) 4096) (< (len cmd) 192))
