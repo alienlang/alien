@@ -14,6 +14,9 @@ tests/ml_mobile/kernels_harness.c kernels,size
 tests/ml_mobile/fenv_test.c builds,size
 tests/ml_mobile/dispatch_test.c builds,size
 tests/ml_mobile/guard_test.c builds,size
+tests/ml_mobile/rt_guard_common.aln builds,fmt,size
+tests/ml_mobile/rt_guard_rg.aln builds,fmt,size
+tests/ml_mobile/rt_guard_test.aln builds,fmt,size
 tests/ml_mobile/fenv_hostile.h kernels,builds,w7_kernels,size
 tests/ml_mobile/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
 tests/ml_mobile/mlm_a64_slab.h runtime,speech,vision,size

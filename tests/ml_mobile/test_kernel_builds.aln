@@ -65,6 +65,7 @@
         (cons "dispatch-main" (list "tests/ml_mobile/dispatch_test.c"))
         (cons "guard-hosted" (list "tests/ml_mobile/guard_test.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "guard-main" (list "tests/ml_mobile/guard_test.c"))
+        (cons "guard-aln" (list "tests/ml_mobile/rt_guard_test.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
@@ -1425,12 +1426,13 @@
         (progn (print-err (cat "[FAIL] guard canary " (cat label (cat ": no armed guard fault (exit " (cat (str rc) (cat ") " (at r 2)))))))
                1)))))
 
-;; One guard_test run per tier (argv prefix pre, the tier appended).
+;; One guard_test run per tier (argv prefix pre, the tier appended); requires stdout to name the requested tier.
 (def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !exec)
   (if (null tiers)
     0
-    (fx+ (fenv-report (cat label (cat " " (car tiers))) c (append pre (list (car tiers))))
-         (guard-tiers label c pre (cdr tiers)))))
+    (let* ((tier (car tiers))
+           (r (fenv-report-want (cat label (cat " " tier)) c (append pre (list tier)) (cat "(tier " (cat tier ")")))))
+      (fx+ r (guard-tiers label c pre (cdr tiers))))))
 
 ;; One native fenv_test run per tier.
 (def- fenv-native-tiers ((name str) (c (vec any)) (bin str) (tiers (list str))) -> i64 (!io !exec)
@@ -1449,45 +1451,43 @@
       ((fx= dp 0) "neon")
       (t ""))))
 
-;; Build and run fenv_test natively with every available compiler at -O2; returns the failure count.
+;; Build and run fenv_test, dispatch_test, and Pure-Alien guard_test natively with every available compiler at -O2.
 (def- run-fenv-native ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (fx+ (fenv-native-cc "clang" dir) (fenv-native-cc "gcc" dir)))
+  (let* ((gobj (cat dir "/rt-guard-native.o"))
+         (tgt (tc/host-alien-target))
+         (gac (if (equal tgt "") (vec 1 "" "unsupported host alien target")
+                (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                   "--target" tgt "--file" (input-of "guard-aln") "--out-obj" gobj) ""))))
+    (fx+ (fenv-native-cc "clang" dir gobj gac) (fenv-native-cc "gcc" dir gobj gac))))
 
-;; One native fenv_test build and run, or a SKIP line.
-(def- fenv-native-cc ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; One native fenv_test, dispatch_test, and guard_test build and run, or a SKIP line.
+(def- fenv-native-cc ((name str) (dir str) (gobj str) (gac (vec any))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/sys-which name)))
     (cond
       ((null cc) (skip (cat "FP environment, dispatch and guard tests " (cat name (cat ": " (cat name " not found"))))))
       ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
        (skip "native tests with gcc: gcc is clang here (Apple), already covered by the clang runs"))
       (t
-      (let* ((obj (cat dir (cat "/fenv-" (cat name ".o"))))
-             (bin (cat dir (cat "/fenv-test-" name)))
-             (dp (cat dir (cat "/dotprod-" (cat name ".o"))))
-             (i8 (cat dir (cat "/i8mm-" (cat name ".o"))))
+      (let* ((obj (cat dir (cat "/fenv-" (cat name ".o")))) (bin (cat dir (cat "/fenv-test-" name)))
+             (dp (cat dir (cat "/dotprod-" (cat name ".o")))) (i8 (cat dir (cat "/i8mm-" (cat name ".o"))))
              (base (append (base-flags) (cons "-O2" (host-isa nil))))
              (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
              (c1 (if (fx= (at c0 0) 0)
-                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "dotprod") (list "-c"
-                                                 "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
+                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
                    c0))
              (c1b (if (fx= (at c1 0) 0)
-                    (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "i8mm") (list "-c"
-                                                  "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
+                    (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
                     c1))
              (c2 (if (fx= (at c1b 0) 0)
-                   (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "fenv-hosted") (list dp i8 obj "-o" bin))))) "")
+                   (sh/exec-cmd (cons cc (append base (append (native-units) (append (inputs-of "fenv-hosted") (list dp i8 obj "-o" bin))))) "")
                    c1b))
              (gbin (cat dir (cat "/guard-test-" name)))
-             (c4 (if (fx= (at c1b 0) 0)
-                   (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "guard-hosted") (list dp i8 obj "-o" gbin))))) "")
-                   c1b))
+             (glink (append (list dp i8 obj gobj) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
+             (c4 (cond ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
+                   (t (sh/exec-cmd (cons cc (append base (cons "-DAMPK_HOSTED_NO_MAIN" (append (native-units) (append (inputs-of "guard-hosted") glink))))) ""))))
              (dbin (cat dir (cat "/dispatch-test-" name)))
              (c3 (if (fx= (at c1b 0) 0)
-                   (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "dispatch-hosted") (list dp i8 obj "-o" dbin))))) "")
+                   (sh/exec-cmd (cons cc (append base (append (native-units) (append (inputs-of "dispatch-hosted") (list dp i8 obj "-o" dbin))))) "")
                    c1b)))
         (fx+ (fx+ (fx+ (fenv-native-tiers name c2 bin (native-tiers))
                        (fx+ (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)) (guard-canary name c4 (list gbin))))
@@ -1503,49 +1503,41 @@
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
         "ext/ml_mobile/ampk_cpu.c"))
 
-;; Run a built test program (argv) and report it under label: it passes only with exit 0, its success marker
-;; ("[PASS] fenv" or "[PASS] dispatch") on stdout and no [FAIL] line on either stream. 0 on success.
-(def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !fs-ro !exec)
+;; Run a built test program and require exit 0, its [PASS] marker, optional extra substring, and zero [FAIL] lines.
+(def- fenv-report-want ((label str) (c (vec any)) (argv (list str)) (extra str)) -> i64 (!io !fs-ro !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
     (let* ((r (sh/exec-cmd argv ""))
            (want (cond ((s/contains label "dispatch") "[PASS] dispatch") ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) want) (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) want) (or (equal extra "") (s/contains (at r 1) extra))
+               (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))
         (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) 0)
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)))))
+
+;; Run a built test program (argv) and report it under label; 0 on success.
+(def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !fs-ro !exec)
+  (fenv-report-want label c argv ""))
 
 ;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
 (def- find-lld () -> (? str) (!fs-ro !exec) (tc/find-lld))
 
-;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags.
-(def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
+;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and optional Alien .o.
+(def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (aln-o str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector") extra))
-         (fenv (cat bin "-fenv.o"))
-         (dp (cat bin "-dotprod.o"))
-         (i8 (cat bin "-i8mm.o"))
-         (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
-                                           "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
-         (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
-                                             "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
-                                             "-o" dp))))) "")
-               c1))
-         (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
-                                             "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
-                                             "-o" i8))))) "")
-               c2)))
-    (if (not (fx= (at c3 0) 0))
-      c3
-      (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld)
+         (fenv (cat bin "-fenv.o")) (dp (cat bin "-dotprod.o")) (i8 (cat bin "-i8mm.o"))
+         (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
+         (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "") c1))
+         (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))
+         (tail (if (equal aln-o "") (list (input-of "nolibc") dp i8 fenv "-o" bin)
+                 (list "-DAMPK_NOLIBC_ALIEN_MAIN" (input-of "nolibc") aln-o dp i8 fenv "-o" bin))))
+    (if (not (fx= (at c3 0) 0)) c3
+      (sh/exec-cmd (cons cl (append (base-flags) (append tgt (append (list "-nostdlib" "-static" (cat "--ld-path=" lld)
                                     "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
-                                    "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src
-                                    (input-of "nolibc") dp i8 fenv "-o" bin))))
-                   ""))))
+                                    "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src) tail)))) ""))))
 
 ;; Link one freestanding AArch64 test program at -O2.
-(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !fs-ro !exec)
-  (build-a64-test-flags cl lld main-src (list "-O2") bin))
+(def- build-a64-test ((cl str) (lld str) (main-src str) (aln-o str) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (build-a64-test-flags cl lld main-src (list "-O2") aln-o bin))
 
 ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
 (def- run-a64-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1554,15 +1546,15 @@
       ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
       ((null lld) (skip "FP environment, dispatch and guard tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
       ((null qemu) (skip "FP environment, dispatch and guard tests AArch64: qemu-aarch64 not found"))
-      (t (let* ((fbin (cat dir "/fenv-test-a64"))
-                (fc (build-a64-test cl lld (input-of "fenv-main") fbin))
-                (dbin (cat dir "/dispatch-test-a64"))
-                (dc (build-a64-test cl lld (input-of "dispatch-main") dbin))
-                (gbin (cat dir "/guard-test-a64"))
-                (gc (build-a64-test cl lld (input-of "guard-main") gbin))
+      (t (let* ((fbin (cat dir "/fenv-test-a64")) (fc (build-a64-test cl lld (input-of "fenv-main") "" fbin))
+                (dbin (cat dir "/dispatch-test-a64")) (dc (build-a64-test cl lld (input-of "dispatch-main") "" dbin))
+                (ga64 (cat dir "/rt-guard-a64.o"))
+                (gac (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                        "--target" "aarch64-linux" "--file" (input-of "guard-aln") "--out-obj" ga64) ""))
+                (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld (input-of "guard-main") ga64 gbin) gac))
                 (gubin (cat dir "/guard-test-a64-ubsan"))
-                (guc (build-a64-test-flags cl lld (input-of "guard-main")
-                                           (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") gubin)))
+                (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld (input-of "guard-main")
+                                             (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") ga64 gubin) gac)))
            (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod" "i8mm"))
                                (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar" "neon" "dotprod" "i8mm")))
                           (fx+ (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin))
