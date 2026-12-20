@@ -1,0 +1,511 @@
+;;; tests/ml_mobile/w7_pack.aln -- Pure-Alien Wave 7 fixture inventory validator and binary packer.
+;;; Reads dq8_vectors.txt and w7_wasm_extra.txt in O(N) linear time, enforces exact unique record
+;;; identity across all 307 canonical DQ8, 13 edge ROW, 49 sweep ROW, 4 NAN, 4 GEMV, 1 GUARD
+;;; (nb=480), and 1 BENCH (64x64) records, and writes compact binary pack `W7P1` consumed by
+;;; w7_harness.c. Record header: (kind:u8, flags:u8=0, m:u16, nb:u16, rec_id:u16).
+
+(module w7_pack
+  (export pack-w7-fixtures self-test-w7-pack emit-bad-w7-packs)
+
+  ;; Binary pack record tags pinned to w7_harness.c.
+  (def- tag-canon () -> i64 1)
+  ;; Extra ROW record tag (rec_id 0..12 = edge rows, 13..61 = sweep rows; flags always 0).
+  (def- tag-row () -> i64 2)
+  ;; Extra NAN record tag (rec_id 0..3).
+  (def- tag-nan () -> i64 3)
+  ;; Extra GEMV record tag (rec_id 0..3).
+  (def- tag-gemv () -> i64 4)
+  ;; Extra GUARD (nb=480) record tag (rec_id 0).
+  (def- tag-guard () -> i64 5)
+  ;; Extra BENCH (64x64) expected-bits record tag (rec_id 0).
+  (def- tag-bench () -> i64 6)
+  ;; Pinned canonical DQ8 vector corpus count (tests/ml_mobile/test_w7_kernels.aln + w7_harness.c).
+  (def- want-canon-count () -> i64 307)
+
+  ;; True when ASCII byte c is whitespace (space, LF, CR, or TAB).
+  (def- space-b? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)))
+
+  ;; Advance past whitespace starting at pos in buf of length n.
+  (def- skip-ws ((buf str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (space-b? (byte buf pos)))
+      (skip-ws buf (fx+ pos 1) n)
+      pos))
+
+  ;; Scan end index of current non-whitespace token starting at pos in buf of length n.
+  (def- scan-tok ((buf str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (not (space-b? (byte buf pos))))
+      (scan-tok buf (fx+ pos 1) n)
+      pos))
+
+  ;; Read next whitespace-delimited token; returns (cons tok next-pos), or (cons "" -1) at EOF.
+  (def- next-tok ((buf str) (pos i64) (n i64)) -> (pair str i64)
+    (if (fx< pos 0)
+      (cons "" -1)
+      (let ((p0 (skip-ws buf pos n)))
+        (if (fx>= p0 n)
+          (cons "" -1)
+          (let ((p1 (scan-tok buf p0 n)))
+            (cons (sub buf p0 p1) p1))))))
+
+  ;; Decode one hex nibble byte to 0..15, or -1 if invalid.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Parse decimal unsigned integer token (1..9 ASCII digits); returns -1 on error.
+  (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse decimal token s into non-negative i64 or -1 if malformed.
+  (def- parse-dec ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 9)) -1 (parse-dec-loop s 0 n 0))))
+
+  ;; Parse exact 8-char hex u32 token into non-negative i64 or -1 on error.
+  (def- parse-hex32-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 8)
+      acc
+      (let ((d (hex-val (byte s i))))
+        (if (fx< d 0) -1 (parse-hex32-loop s (fx+ i 1) (fx+ (fxshl acc 4) d))))))
+
+  ;; Parse exact 8-char hex u32 token s or return -1.
+  (def- parse-hex32 ((s str)) -> i64
+    (if (not (fx= (len s) 8)) -1 (parse-hex32-loop s 0 0)))
+
+  ;; Encode u16 little-endian as a 2-byte binary string.
+  (def- le16 ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+  ;; Encode u32 little-endian as a 4-byte binary string.
+  (def- le32 ((v i64)) -> str
+    (bytes-concat
+      (list (bytes-byte (fxand v 255))
+            (bytes-byte (fxand (fxshr v 8) 255))
+            (bytes-byte (fxand (fxshr v 16) 255))
+            (bytes-byte (fxand (fxshr v 24) 255)))))
+
+  ;; Read little-endian u16 from binary string b at byte offset off.
+  (def- rd-u16 ((b str) (off i64)) -> i64
+    (fx+ (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  ;; Encode 8-byte record header: (kind:u8 flags:u8 m:u16 nb:u16 rec_id:u16).
+  (def- rec-hdr ((kind i64) (flags i64) (m i64) (nb i64) (rec-id i64)) -> str
+    (bytes-concat (list (bytes-byte kind) (bytes-byte flags) (le16 m) (le16 nb) (le16 rec-id))))
+
+  ;; Decode exact 2*n hex bytes from s into a binary string in O(n) via reversed byte list + bytes-concat.
+  (def- hex->bin-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((hi (hex-val (byte s (fx* i 2))))
+            (lo (hex-val (byte s (fx+ (fx* i 2) 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          ""
+          (hex->bin-loop s (fx+ i 1) n (cons (bytes-byte (fx+ (fxshl hi 4) lo)) acc))))))
+
+  ;; Decode hex string s of exact expected byte length nbytes (> 0), or "" if invalid.
+  (def- hex->bin ((s str) (nbytes i64)) -> str
+    (if (or (fx<= nbytes 0) (not (fx= (len s) (fx* nbytes 2))))
+      ""
+      (hex->bin-loop s 0 nbytes nil)))
+
+  ;; Decode CSV of exact want-m 8-char hex u32 values into 4*want-m little-endian bytes, or "" on error.
+  (def- csv-u32->bin-loop ((s str) (r i64) (want-m i64) (acc (list str))) -> str
+    (cond
+      ((fx>= r want-m) (bytes-concat (reverse acc)))
+      ((and (fx> r 0) (not (fx= (byte s (fx- (fx* r 9) 1)) 44))) "")
+      (t
+       (let ((v (parse-hex32 (sub s (fx* r 9) (fx+ (fx* r 9) 8)))))
+         (if (fx< v 0) "" (csv-u32->bin-loop s (fx+ r 1) want-m (cons (le32 v) acc)))))))
+
+  ;; Decode exact want-m comma-separated 8-hex-digit u32 words into little-endian bytes, or "".
+  (def- csv-u32->bin ((s str) (want-m i64)) -> str
+    (if (or (fx<= want-m 0) (not (fx= (len s) (fx- (fx* want-m 9) 1))))
+      ""
+      (csv-u32->bin-loop s 0 want-m nil)))
+
+  ;; Map exact expected edge ROW (label . nb) to bit index 0..12, or -1 if no match.
+  (def- match-edge-row ((lbl str) (nb i64)) -> i64
+    (cond
+      ((and (equal lbl "edge_zero_nb1") (fx= nb 1)) 0)
+      ((and (equal lbl "edge_zero_nb2") (fx= nb 2)) 1)
+      ((and (equal lbl "edge_zero_nb3") (fx= nb 3)) 2)
+      ((and (equal lbl "edge_sat_neg128_pos127_maxf16") (fx= nb 1)) 3)
+      ((and (equal lbl "edge_sat_neg128_neg128_negmaxf16") (fx= nb 1)) 4)
+      ((and (equal lbl "edge_subnormal_min") (fx= nb 1)) 5)
+      ((and (equal lbl "edge_subnormal_max_neg") (fx= nb 1)) 6)
+      ((and (equal lbl "edge_two_acc_parity_cancel") (fx= nb 4)) 7)
+      ((and (equal lbl "edge_tie_even_lsb") (fx= nb 3)) 8)
+      ((and (equal lbl "edge_tie_odd_lsb") (fx= nb 5)) 9)
+      ((and (equal lbl "edge_inf_pos") (fx= nb 1)) 10)
+      ((and (equal lbl "edge_inf_neg") (fx= nb 1)) 11)
+      ((and (equal lbl "edge_inf_double_neg") (fx= nb 1)) 12)
+      (t -1)))
+
+  ;; Return bucket index 0..6 for sweep nb in {1,2,3,4,32,64,128}, or -1.
+  (def- sweep-bucket ((nb i64)) -> i64
+    (cond
+      ((fx= nb 1) 0) ((fx= nb 2) 1) ((fx= nb 3) 2) ((fx= nb 4) 3)
+      ((fx= nb 32) 4) ((fx= nb 64) 5) ((fx= nb 128) 6) (t -1)))
+
+  ;; Match exact sweep_nb<nb>_<rep> label; returns unique sweep slot 0..48 or -1.
+  (def- match-sweep-row ((lbl str) (nb i64)) -> i64
+    (let ((b (sweep-bucket nb)))
+      (if (fx< b 0)
+        -1
+        (let* ((pfx (cat "sweep_nb" (cat (str nb) "_")))
+               (pl (len pfx))
+               (reps (if (fx< b 4) 10 3)))
+          (if (and (fx= (len lbl) (fx+ pl 1)) (equal (sub lbl 0 pl) pfx))
+            (let ((d (fx- (byte lbl pl) 48)))
+              (if (and (fx>= d 0) (fx< d reps))
+                (fx+ (if (fx< b 4) (fx* b 10) (fx+ 40 (fx* (fx- b 4) 3))) d)
+                -1))
+            -1)))))
+
+  ;; Return true when sweep slot s in 0..48 belongs to the unbracketed hostile-FP subset (b>=4 or rep<4).
+  (def- sweep-hostile? ((slot i64)) -> bool
+    (or (fx>= slot 40) (fx< (mod slot 10) 4)))
+
+  ;; Match exact expected NAN label and nb=1; returns index 0..3 or -1.
+  (def- match-nan ((lbl str) (nb i64)) -> i64
+    (cond
+      ((not (fx= nb 1)) -1)
+      ((equal lbl "edge_nan_scale_0") 0)
+      ((equal lbl "edge_nan_scale_1") 1)
+      ((equal lbl "edge_nan_scale_2") 2)
+      ((equal lbl "edge_nan_scale_3") 3)
+      (t -1)))
+
+  ;; Match exact expected GEMV label and (m, nb) shape; returns index 0..3 or -1.
+  (def- match-gemv ((lbl str) (m i64) (nb i64)) -> i64
+    (cond
+      ((and (equal lbl "gemv_1x32") (fx= m 1) (fx= nb 1)) 0)
+      ((and (equal lbl "gemv_7x128") (fx= m 7) (fx= nb 4)) 1)
+      ((and (equal lbl "gemv_16x1024") (fx= m 16) (fx= nb 32)) 2)
+      ((and (equal lbl "gemv_64x2048") (fx= m 64) (fx= nb 64)) 3)
+      (t -1)))
+
+  ;; Parse canonical DQ8 file buffer into (cons count rev-chunks), or (cons -1 (list err-msg)).
+  (def- parse-canon-loop ((buf str) (pos i64) (n i64) (seen i64) (acc (list str))) -> (pair i64 (list str))
+    (let ((tk (next-tok buf pos n)))
+      (cond
+        ((fx< (cdr tk) 0) (cons seen acc))
+        ((not (equal (car tk) "DQ8"))
+         (cons -1 (list "canonical DQ8 vectors: expected DQ8 tag")))
+        (t
+         (let* ((t-nb (next-tok buf (cdr tk) n))
+                (t-w (next-tok buf (cdr t-nb) n))
+                (t-a (next-tok buf (cdr t-w) n))
+                (t-wb (next-tok buf (cdr t-a) n)))
+           (if (fx< (cdr t-wb) 0)
+             (cons -1 (list "canonical DQ8 vectors: truncated DQ8 record"))
+             (let* ((nb (parse-dec (car t-nb)))
+                    (wb (parse-hex32 (car t-wb)))
+                    (wbin (if (and (fx> nb 0) (fx<= nb 128)) (hex->bin (car t-w) (fx* nb 34)) ""))
+                    (abin (if (fx> (len wbin) 0) (hex->bin (car t-a) (fx* nb 36)) "")))
+               (if (or (fx< wb 0) (fx= (len wbin) 0) (fx= (len abin) 0))
+                 (cons -1 (list "canonical DQ8 vectors: invalid DQ8 payload"))
+                 (let ((rec (bytes-concat (list (rec-hdr (tag-canon) 0 1 nb seen) wbin abin (le32 wb)))))
+                   (parse-canon-loop buf (cdr t-wb) n (fx+ seen 1) (cons rec acc)))))))))))
+
+  ;; Parse COUNT header (pinned to 307) and all DQ8 records from canonical vector text.
+  (def- parse-canon-text ((buf str)) -> (pair i64 (list str))
+    (let* ((n (len buf))
+           (t0 (next-tok buf 0 n))
+           (t1 (next-tok buf (cdr t0) n)))
+      (if (or (fx< (cdr t1) 0) (not (equal (car t0) "COUNT")))
+        (cons -1 (list "canonical DQ8 vectors: malformed COUNT header"))
+        (let ((want (parse-dec (car t1))))
+          (if (not (fx= want (want-canon-count)))
+            (cons -1 (list "canonical DQ8 vectors: unexpected COUNT (expected 307)"))
+            (let ((res (parse-canon-loop buf (cdr t1) n 0 nil)))
+              (cond
+                ((fx< (car res) 0) res)
+                ((not (fx= (car res) want)) (cons -1 (list "canonical DQ8 vectors: record count mismatch")))
+                (t res))))))))
+
+  ;; Parse one extra ROW record starting at pos; writes rec_id 0..12 (edge) or 13..61 (sweep), flags=0.
+  (def- parse-extra-row ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let* ((t-lbl (next-tok buf pos n))
+           (t-nb (next-tok buf (cdr t-lbl) n))
+           (t-w (next-tok buf (cdr t-nb) n))
+           (t-a (next-tok buf (cdr t-w) n))
+           (t-wb (next-tok buf (cdr t-a) n)))
+      (if (fx< (cdr t-wb) 0)
+        (cons -1 (list "w7_extra: malformed ROW record"))
+        (let* ((lbl (car t-lbl))
+               (nb (parse-dec (car t-nb)))
+               (wb (parse-hex32 (car t-wb)))
+               (eidx (match-edge-row lbl nb))
+               (sidx (if (fx>= eidx 0) -1 (match-sweep-row lbl nb))))
+          (cond
+            ((or (fx<= nb 0) (fx> nb 128) (fx< wb 0)) (cons -1 (list "w7_extra: invalid ROW header")))
+            ((and (fx< eidx 0) (fx< sidx 0)) (cons -1 (list (cat "w7_extra: unexpected ROW label " lbl))))
+            ((and (fx>= eidx 0) (not (fx= (fxand (at st 0) (fxshl 1 eidx)) 0)))
+             (cons -1 (list (cat "w7_extra: duplicate edge ROW " lbl))))
+            ((and (fx>= sidx 0) (not (fx= (fxand (at st 1) (fxshl 1 sidx)) 0)))
+             (cons -1 (list (cat "w7_extra: duplicate sweep ROW " lbl))))
+            (t
+             (let* ((wbin (hex->bin (car t-w) (fx* nb 34)))
+                    (abin (if (fx> (len wbin) 0) (hex->bin (car t-a) (fx* nb 36)) "")))
+               (if (or (fx= (len wbin) 0) (fx= (len abin) 0))
+                 (cons -1 (list (cat "w7_extra: invalid ROW payload " lbl)))
+                 (let* ((hostile (or (fx>= eidx 0) (sweep-hostile? sidx)))
+                        (rec-id (if (fx>= eidx 0) eidx (fx+ 13 sidx)))
+                        (rec (bytes-concat (list (rec-hdr (tag-row) 0 1 nb rec-id) wbin abin (le32 wb))))
+                        (nst (vec (if (fx>= eidx 0) (fx+ (at st 0) (fxshl 1 eidx)) (at st 0))
+                                  (if (fx>= sidx 0) (fx+ (at st 1) (fxshl 1 sidx)) (at st 1))
+                                  (at st 2) (at st 3) (at st 4) (at st 5)
+                                  (if hostile (fx+ (at st 6) 1) (at st 6)))))
+                   (parse-extra-loop buf (cdr t-wb) n nst (cons rec acc)))))))))))
+
+  ;; Parse one extra NAN record starting at pos; writes rec_id 0..3, flags=0.
+  (def- parse-extra-nan ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let* ((t-lbl (next-tok buf pos n))
+           (t-nb (next-tok buf (cdr t-lbl) n))
+           (t-w (next-tok buf (cdr t-nb) n))
+           (t-a (next-tok buf (cdr t-w) n)))
+      (if (fx< (cdr t-a) 0)
+        (cons -1 (list "w7_extra: malformed NAN record"))
+        (let* ((nb (parse-dec (car t-nb)))
+               (nidx (match-nan (car t-lbl) nb)))
+          (if (or (fx< nidx 0) (not (fx= (fxand (at st 2) (fxshl 1 nidx)) 0)))
+            (cons -1 (list "w7_extra: invalid or duplicate NAN record"))
+            (let* ((wbin (hex->bin (car t-w) 34))
+                   (abin (if (fx> (len wbin) 0) (hex->bin (car t-a) 36) "")))
+              (if (or (fx= (len wbin) 0) (fx= (len abin) 0))
+                (cons -1 (list "w7_extra: invalid NAN payload"))
+                (let ((rec (bytes-concat (list (rec-hdr (tag-nan) 0 1 1 nidx) wbin abin)))
+                      (nst (vec (at st 0) (at st 1) (fx+ (at st 2) (fxshl 1 nidx))
+                                (at st 3) (at st 4) (at st 5) (at st 6))))
+                  (parse-extra-loop buf (cdr t-a) n nst (cons rec acc))))))))))
+
+  ;; Parse one extra GEMV record starting at pos; writes rec_id 0..3, flags=0.
+  (def- parse-extra-gemv ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let* ((t-lbl (next-tok buf pos n))
+           (t-m (next-tok buf (cdr t-lbl) n))
+           (t-nb (next-tok buf (cdr t-m) n))
+           (t-w (next-tok buf (cdr t-nb) n))
+           (t-a (next-tok buf (cdr t-w) n))
+           (t-ws (next-tok buf (cdr t-a) n)))
+      (if (fx< (cdr t-ws) 0)
+        (cons -1 (list "w7_extra: malformed GEMV record"))
+        (let* ((m (parse-dec (car t-m)))
+               (nb (parse-dec (car t-nb)))
+               (gidx (match-gemv (car t-lbl) m nb)))
+          (if (or (fx< gidx 0) (not (fx= (fxand (at st 3) (fxshl 1 gidx)) 0)))
+            (cons -1 (list "w7_extra: invalid or duplicate GEMV record"))
+            (let* ((wbin (hex->bin (car t-w) (fx* (fx* m nb) 34)))
+                   (abin (if (fx> (len wbin) 0) (hex->bin (car t-a) (fx* nb 36)) ""))
+                   (wsbin (if (fx> (len abin) 0) (csv-u32->bin (car t-ws) m) "")))
+              (if (or (fx= (len wbin) 0) (fx= (len abin) 0) (fx= (len wsbin) 0))
+                (cons -1 (list "w7_extra: invalid GEMV payload"))
+                (let ((rec (bytes-concat (list (rec-hdr (tag-gemv) 0 m nb gidx) wbin abin wsbin)))
+                      (nst (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) (fxshl 1 gidx))
+                                (at st 4) (at st 5) (at st 6))))
+                  (parse-extra-loop buf (cdr t-ws) n nst (cons rec acc))))))))))
+
+  ;; Parse one extra GUARD (nb=480) record starting at pos; rejects duplicates.
+  (def- parse-extra-guard ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let* ((t-nb (next-tok buf pos n))
+           (t-w (next-tok buf (cdr t-nb) n))
+           (t-a (next-tok buf (cdr t-w) n))
+           (t-wb (next-tok buf (cdr t-a) n)))
+      (cond
+        ((fx< (cdr t-wb) 0)
+         (cons -1 (list "w7_extra: malformed GUARD record")))
+        ((not (fx= (at st 4) 0))
+         (cons -1 (list "w7_extra: duplicate GUARD record")))
+        (t
+         (let* ((nb (parse-dec (car t-nb)))
+                (wb (parse-hex32 (car t-wb)))
+                (wbin (if (fx= nb 480) (hex->bin (car t-w) (fx* 480 34)) ""))
+                (abin (if (fx> (len wbin) 0) (hex->bin (car t-a) (fx* 480 36)) "")))
+           (if (or (fx< wb 0) (fx= (len wbin) 0) (fx= (len abin) 0))
+             (cons -1 (list "w7_extra: invalid GUARD payload"))
+             (let ((rec (bytes-concat (list (rec-hdr (tag-guard) 0 1 480 0) wbin abin (le32 wb))))
+                   (nst (vec (at st 0) (at st 1) (at st 2) (at st 3)
+                             (fx+ (at st 4) 1) (at st 5) (at st 6))))
+               (parse-extra-loop buf (cdr t-wb) n nst (cons rec acc)))))))))
+
+  ;; Parse one extra BENCH (64 4 64) record starting at pos; rejects duplicates.
+  (def- parse-extra-bench ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let* ((t-m (next-tok buf pos n))
+           (t-mi (next-tok buf (cdr t-m) n))
+           (t-nb (next-tok buf (cdr t-mi) n))
+           (t-ws (next-tok buf (cdr t-nb) n)))
+      (cond
+        ((fx< (cdr t-ws) 0)
+         (cons -1 (list "w7_extra: malformed BENCH record")))
+        ((not (fx= (at st 5) 0))
+         (cons -1 (list "w7_extra: duplicate BENCH record")))
+        (t
+         (let* ((bm (parse-dec (car t-m)))
+                (bmi (parse-dec (car t-mi)))
+                (bnb (parse-dec (car t-nb)))
+                (wsbin (if (and (fx= bm 64) (fx= bmi 4) (fx= bnb 64)) (csv-u32->bin (car t-ws) 64) "")))
+           (if (fx= (len wsbin) 0)
+             (cons -1 (list "w7_extra: invalid BENCH payload"))
+             (let ((rec (bytes-concat (list (rec-hdr (tag-bench) 0 64 64 0) wsbin)))
+                   (nst (vec (at st 0) (at st 1) (at st 2) (at st 3)
+                             (at st 4) (fx+ (at st 5) 1) (at st 6))))
+               (parse-extra-loop buf (cdr t-ws) n nst (cons rec acc)))))))))
+
+  ;; Walk all records in w7_wasm_extra.txt; verifies exact 13 edge + 49 sweep + 4 NAN + 4 GEMV + 1 GUARD + 1 BENCH.
+  (def- parse-extra-loop ((buf str) (pos i64) (n i64) (st (vec i64)) (acc (list str))) -> (pair i64 (list str))
+    (let ((tk (next-tok buf pos n)))
+      (if (fx< (cdr tk) 0)
+        (if (and (fx= (at st 0) 8191)
+                 (fx= (at st 1) 562949953421311)
+                 (fx= (at st 2) 15)
+                 (fx= (at st 3) 15)
+                 (fx= (at st 4) 1)
+                 (fx= (at st 5) 1)
+                 (fx= (at st 6) 38))
+          (cons (at st 6) acc)
+          (cons -1 (list "w7_extra: incomplete or duplicate record inventory")))
+        (let ((kind (car tk))
+              (p1 (cdr tk)))
+          (cond
+            ((equal kind "ROW") (parse-extra-row buf p1 n st acc))
+            ((equal kind "NAN") (parse-extra-nan buf p1 n st acc))
+            ((equal kind "GEMV") (parse-extra-gemv buf p1 n st acc))
+            ((equal kind "GUARD") (parse-extra-guard buf p1 n st acc))
+            ((equal kind "BENCH") (parse-extra-bench buf p1 n st acc))
+            (t (cons -1 (list (cat "w7_extra: unknown record kind " kind)))))))))
+
+  ;; Build W7P1 binary pack from canonical DQ8 and extra text strings; returns (cons 0 bin) or (cons -1 err).
+  (def- build-w7-pack ((canon-txt str) (extra-txt str)) -> (pair i64 str)
+    (let ((cr (parse-canon-text canon-txt)))
+      (if (fx< (car cr) 0)
+        (cons -1 (car (cdr cr)))
+        (let ((er (parse-extra-loop extra-txt 0 (len extra-txt) (vec 0 0 0 0 0 0 0) nil)))
+          (if (fx< (car er) 0)
+            (cons -1 (car (cdr er)))
+            (let ((hdr (bytes-concat
+                         (list "W7P1" (le32 (car cr)) (le32 62) (le32 4) (le32 4) (le32 (car er))))))
+              (cons 0 (bytes-concat (cons hdr (append (reverse (cdr cr)) (reverse (cdr er))))))))))))
+
+  ;; Pack vec-path and extra-path into binary W7P1 fixture out-path; returns 0 on success.
+  (def pack-w7-fixtures ((vec-path str) (extra-path str) (out-path str)) -> i64 (!io !fs !fs-ro)
+    (let ((res (build-w7-pack (read-file vec-path) (read-file extra-path))))
+      (if (fx< (car res) 0)
+        (progn (print-err (cat "[FAIL] w7_pack: " (cdr res))) 1)
+        (progn (write-file out-path (cdr res)) 0))))
+
+  ;; Return byte size of one W7P1 record starting at pos in b, or -1 if malformed.
+  (def- rec-size ((b str) (pos i64)) -> i64
+    (let ((kind (byte b pos))
+          (m (rd-u16 b (fx+ pos 2)))
+          (nb (rd-u16 b (fx+ pos 4))))
+      (cond
+        ((or (fx= kind (tag-canon)) (fx= kind (tag-row)) (fx= kind (tag-guard)))
+         (fx+ 8 (fx+ (fx* nb 70) 4)))
+        ((fx= kind (tag-nan)) (fx+ 8 70))
+        ((fx= kind (tag-gemv)) (fx+ 8 (fx+ (fx* (fx* m nb) 34) (fx+ (fx* nb 36) (fx* m 4)))))
+        ((fx= kind (tag-bench)) (fx+ 8 (fx* m 4)))
+        (t -1))))
+
+  ;; Locate byte offset of the first record matching want-kind and want-id (or -1 if want-id < 0 matches any).
+  (def- find-rec-off ((b str) (pos i64) (n i64) (want-kind i64) (want-id i64)) -> i64
+    (if (fx>= pos n)
+      -1
+      (let ((k (byte b pos))
+            (rid (rd-u16 b (fx+ pos 6)))
+            (sz (rec-size b pos)))
+        (cond
+          ((and (fx= k want-kind) (or (fx< want-id 0) (fx= rid want-id))) pos)
+          ((fx<= sz 0) -1)
+          (t (find-rec-off b (fx+ pos sz) n want-kind want-id))))))
+
+  ;; Replace byte range [off, off + len(patch)) in b with patch.
+  (def- splice-bytes ((b str) (off i64) (patch str)) -> str
+    (bytes-concat (list (sub b 0 off) patch (sub b (fx+ off (len patch)) (len b)))))
+
+  ;; Emit 8 targeted corrupted W7P1 packs from good-pack-path for fail-closed C decoder regression testing.
+  ;; Returns (list (cons pack-path expected-stderr-needle)).
+  (def emit-bad-w7-packs ((good-pack-path str) (out-dir str)) -> (list (pair str str)) (!fs !fs-ro)
+    (let* ((b (read-file good-pack-path))
+           (n (len b))
+           (row3 (find-rec-off b 24 n (tag-row) 3))
+           (row4 (find-rec-off b 24 n (tag-row) 4))
+           (ahp (find-rec-off b 24 n (tag-row) 10))
+           (gemv0 (find-rec-off b 24 n (tag-gemv) 0))
+           (p-magic (cat out-dir "/bad_magic.bin"))
+           (p-cnt (cat out-dir "/bad_cnt.bin"))
+           (p-trunc (cat out-dir "/bad_trunc.bin"))
+           (p-tag (cat out-dir "/bad_tag.bin"))
+           (p-flg (cat out-dir "/bad_flags.bin"))
+           (p-gemv (cat out-dir "/bad_gemv_nb.bin"))
+           (p-dup (cat out-dir "/bad_dup_row.bin"))
+           (p-ahp (cat out-dir "/bad_ahp_want.bin")))
+      (write-file p-magic (splice-bytes b 0 "X"))
+      (write-file p-cnt (splice-bytes b 4 (le32 306)))
+      (write-file p-trunc (sub b 0 (fx- n 5)))
+      (write-file p-tag (splice-bytes b 24 (bytes-byte 99)))
+      (write-file p-flg (splice-bytes b 25 (bytes-byte 2)))
+      ;; H1 regression: GEMV record with m=1, nb=600 (> W7_GUARD_NB=480) would underflow W7_A_CAP without shape/bounds check.
+      (write-file p-gemv (if (fx>= gemv0 0) (splice-bytes b (fx+ gemv0 2) (bytes-concat (list (le16 1) (le16 600)))) b))
+      ;; M1 regression: same-shape (nb=1) duplicate ROW rec_id (replace row4 rec_id=4 with rec_id=3).
+      (write-file p-dup (if (and (fx>= row3 0) (fx>= row4 0)) (splice-bytes b (fx+ row4 6) (le16 3)) b))
+      ;; AHP regression: corrupt edge_inf_pos (rec_id=10) want_bits from +Inf (0x7F800000) to 0.
+      (write-file p-ahp (if (fx>= ahp 0) (splice-bytes b (fx+ ahp 78) (le32 0)) b))
+      (list (cons p-magic "invalid W7P1 magic")
+            (cons p-cnt "unexpected W7P1 header counts")
+            (cons p-trunc "bad bench record")
+            (cons p-tag "unknown W7P1 tag")
+            (cons p-flg "bad canon record")
+            (cons p-gemv "bad gemv record")
+            (cons p-dup "duplicate row record")
+            (cons p-ahp "bad ahp record"))))
+
+  ;; Repeat string s n times in O(n) via list + bytes-concat.
+  (def- rep-str ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+  ;; Return 0 iff result r failed with error message containing needle.
+  (def- expect-err ((r (pair i64 (list str))) (needle str)) -> i64
+    (if (and (fx< (car r) 0) (not (null (cdr r))) (not (fx< (string-find (car (cdr r)) needle 0) 0))) 0 1))
+
+  ;; Self-test pure-Alien W7P1 packer negative rejections checking exact error causes.
+  (def self-test-w7-pack () -> i64 !io
+    (let* ((w1 (rep-str "00" 34 nil))
+           (a1 (rep-str "00" 36 nil))
+           (one-dq8 (cat "COUNT 307\nDQ8 1 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (one-row (cat "ROW edge_zero_nb1 1 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (bad-row (cat "ROW unknown_lbl 1 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (dup-row (cat one-row one-row))
+           (sw-row (cat "ROW sweep_nb1_0 1 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (nan-row (cat "NAN edge_nan_scale_0 1 " (cat w1 (cat " " (cat a1 "\n")))))
+           (gemv-row (cat "GEMV gemv_1x32 1 1 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (bad-g (cat "GUARD 479 " (cat w1 (cat " " (cat a1 " 00000000\n")))))
+           (bad-b "BENCH 64 4 32 00000000\n")
+           (zst (vec 0 0 0 0 0 0 0))
+           (f1 (expect-err (parse-canon-text "BOGUS 307") "malformed COUNT"))
+           (f2 (expect-err (parse-canon-text "COUNT 306\n") "unexpected COUNT"))
+           (f3 (expect-err (parse-canon-text one-dq8) "record count mismatch"))
+           (f4 (expect-err (parse-extra-loop "BOGUS x\n" 0 8 zst nil) "unknown record kind"))
+           (f5 (expect-err (parse-extra-loop bad-row 0 (len bad-row) zst nil) "unexpected ROW label"))
+           (f6 (expect-err (parse-extra-loop dup-row 0 (len dup-row) zst nil) "duplicate edge ROW"))
+           (f7 (expect-err (parse-extra-loop (cat sw-row sw-row) 0 (fx* (len sw-row) 2) zst nil) "duplicate sweep ROW"))
+           (f8 (expect-err (parse-extra-loop (cat nan-row nan-row) 0 (fx* (len nan-row) 2) zst nil) "duplicate NAN"))
+           (f9 (expect-err (parse-extra-loop (cat gemv-row gemv-row) 0 (fx* (len gemv-row) 2) zst nil) "duplicate GEMV"))
+           (f10 (expect-err (parse-extra-loop bad-g 0 (len bad-g) zst nil) "invalid GUARD"))
+           (f11 (expect-err (parse-extra-loop bad-b 0 (len bad-b) zst nil) "invalid BENCH"))
+           (f12 (expect-err (parse-extra-loop "" 0 0 zst nil) "incomplete or duplicate"))
+           (f13 (if (fx= (len (hex->bin "00zz" 2)) 0) 0 1))
+           (f14 (if (fx= (len (csv-u32->bin "00000000;11111111" 2)) 0) 0 1))
+           (tot (+ (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ f7 f8)))
+                   (+ (+ (+ f9 f10) (+ f11 f12)) (+ f13 f14)))))
+      (if (fx= tot 0)
+        (progn (print "[PASS] w7_pack self-test: 14 negative header/count/inventory/dup/shape/hex canaries rejected") 0)
+        (progn (print-err "[FAIL] w7_pack self-test failed") 1)))))

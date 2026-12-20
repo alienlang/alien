@@ -83,6 +83,7 @@ tests/ml_mobile/test_w7_kernels.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_lib_entry.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_compiler_gaps.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_harness.c w7_kernels,size
+tests/ml_mobile/w7_pack.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_audit.aln wasm,w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_test.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_shim.mjs w7_kernels
