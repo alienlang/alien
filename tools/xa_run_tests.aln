@@ -2136,6 +2136,8 @@
     (xrt-cmd-job "otel-wave4-grpc" ""
       (xrt-aln-script repo "tests/otel/otlp_grpc_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
+    (xrt-cmd-job "test_lean_extraction_gate" ""
+      (xrt-aln-script repo "tests/test_lean_extraction_gate.aln" nil) env-s wd nil)
     (xrt-cmd-job "render_iteration_gif --check" ""
       (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)

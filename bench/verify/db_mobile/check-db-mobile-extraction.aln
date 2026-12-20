@@ -153,15 +153,15 @@
           (t 0))))))
 
 ;; Run `--check`: provenance header + byte-exact extraction freshness + static contract/audit check (zero-lean).
-(def- run-check ((runner str) (rv-path str) (proofs str)) -> i64 (!io !fs-ro !exec)
+(def- run-check ((runner str) (lib-dir str) (rv-path str) (proofs str)) -> i64 (!io !fs-ro !exec)
   (let* ((raw (read-file proofs))
          (p-rc (check-provenance raw proofs)))
     (if (not (fx= p-rc 0))
       p-rc
-      (let ((r1 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "DbMobileExtracted") "")))
+      (let ((r1 (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--check-crypto-extraction" "DbMobileExtracted") "")))
         (if (not (fx= (at r1 0) 0))
           (forward-result r1)
-          (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs) "")))
+          (let ((r2 (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--audit-lean-file" proofs) "")))
             (if (not (fx= (at r2 0) 0))
               (forward-result r2)
               (progn
@@ -169,8 +169,8 @@
                 0))))))))
 
 ;; Run positive control + 8 real-gate negative regression controls inside `sh/with-temp-dir` without invoking Lean.
-(def- run-self-test ((runner str) (rv-path str) (extracted str) (proofs str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((chk-rc (run-check runner rv-path proofs)))
+(def- run-self-test ((runner str) (lib-dir str) (rv-path str) (extracted str) (proofs str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((chk-rc (run-check runner lib-dir rv-path proofs)))
     (if (not (fx= chk-rc 0))
       chk-rc
       (let ((raw (read-file proofs))
@@ -179,7 +179,7 @@
           (lambda ((tmp str))
             (let* ((copy-p (cat tmp "/DbMobileExtractedProof.lean"))
                    (_ (write-file copy-p raw))
-                   (pos-r (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" copy-p) ""))
+                   (pos-r (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--audit-lean-file" copy-p) ""))
                    (f0 (if (fx= (at pos-r 0) 0)
                          0
                          (progn
@@ -222,7 +222,9 @@
   (let* ((args (cdr (sys-argv)))
          (runner (sh/abs-path "build/alien-run"))
          (lean-ext (sh/abs-path "build/alien-lean"))
-         (rv-path "bench/verify/run_verify.aln")
+         (tr-dir (sh/getenv-or "ALIEN_TRUSTED_SCRIPTS_DIR" ""))
+         (lib-dir (if (fx> (len tr-dir) 0) (cat tr-dir "/lib") "lib"))
+         (rv-path (if (fx> (len tr-dir) 0) (cat tr-dir "/bench/verify/run_verify.aln") "bench/verify/run_verify.aln"))
          (extracted "bench/verify/db_mobile/DbMobileExtracted.lean")
          (proofs "bench/verify/db_mobile/DbMobileExtractedProof.lean")
          (contract "bench/verify/db_mobile/DbMobileExtractedContract.txt")
@@ -231,12 +233,12 @@
       ((not (and (sh/exec-p runner) (sh/exec-p lean-ext)))
        (progn (print-err "[FAIL] db-mobile extraction: build/alien-run or build/alien-lean not found") 1))
       ((equal args (list "--update"))
-       (forward-result (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--db-mobile-extract") "")))
+       (forward-result (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--db-mobile-extract") "")))
       ((not (and (sh/file-p extracted) (sh/file-p proofs) (sh/file-p contract) (sh/file-p prelude)))
        (progn (print-err "[FAIL] db-mobile extraction: missing Lean verification files or DbMobileExtractedContract.txt") 1))
       ((equal args (list "--self-test"))
-       (run-self-test runner rv-path extracted proofs))
+       (run-self-test runner lib-dir rv-path extracted proofs))
       ((or (null args) (equal args (list "--check")))
-       (run-check runner rv-path proofs))
+       (run-check runner lib-dir rv-path proofs))
       (t
        (progn (print-err "usage: check-db-mobile-extraction.aln [--check | --update | --self-test]") 2)))))
