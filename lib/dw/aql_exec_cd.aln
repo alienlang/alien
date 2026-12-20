@@ -43,9 +43,9 @@
     (p-vals i64-vec)
     (p-used u8-vec))
 
-  ;; Mix a (group-key, distinct-value) pair into a power-of-two hash table slot.
-  (def- hash-pair ((a i64) (b i64) (mask i64)) -> i64
-    (au/dw-hash-i64-slot (fxxor a (fx* b 2654435761)) mask))
+  ;; Inline 61-bit hash for a (group-key, distinct-value) pair.
+  (defmacro hash-pair-fast (a b)
+    `(au/dw-swiss-hash-i64 (fxxor ,a (fx* ,b 2654435761))))
 
   ;; Map a packed group key to a partition in [0..nparts) using high hash bits orthogonal to low table masks.
   (def- cd-gk-part ((gk i64) (nparts i64)) -> i64
@@ -298,14 +298,7 @@
   (def- sum-flat-pcnt ((sts (list DwCdRaw)) (acc i64)) -> i64
     (if (null sts) acc (sum-flat-pcnt (cdr sts) (fx+ acc (dwcdraw-p-cnt (car sts))))))
 
-  ;; Find matching or empty slot in borrowed pair hash table (self-tail leaf).
-  (def- probe-p-slot ((pgks &i64-vec) (pvs &i64-vec) (pus &u8-vec) (gk i64) (v i64) (sl i64) (pmask i64)) -> i64
-    (cond
-      ((fx= (u8-vec-ref pus sl) 0) sl)
-      ((and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v)) sl)
-      (t (probe-p-slot pgks pvs pus gk v (fxand (fx+ sl 1) pmask) pmask))))
-
-  ;; Deduplicate flat-buffer pairs belonging to partition part (or all pairs when nparts <= 1) into L2-resident tables.
+  ;; Deduplicate flat-buffer pairs belonging to partition part (or all pairs when nparts <= 1) via SIMD16 SwissTable.
   (def- dedup-flat-lp ((gks !i64-vec) (gus !u8-vec) (gcds !i64-vec) (gmask i64) (gcnt i64)
                        (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64)
                        (sts (list DwCdRaw)) (sgks i64-vec) (svs i64-vec) (si i64) (scnt i64)
@@ -324,27 +317,21 @@
            (dedup-flat-lp gks gus gcds gmask gcnt pgks pvs pus pmask pcnt
                           sts sgks svs (fx+ si 1) scnt part nparts)
            (let* ((v (i64-vec-ref svs si))
-                  (psl0 (hash-pair gk v pmask))
-                  (pu0 (u8-vec-ref pus psl0))
-                  (psl (cond
-                         ((fx= pu0 0) psl0)
-                         ((and (fx= (i64-vec-ref pgks psl0) gk) (fx= (i64-vec-ref pvs psl0) v)) -1)
-                         (t (let ((p1 (probe-p-slot pgks pvs pus gk v (fxand (fx+ psl0 1) pmask) pmask)))
-                              (if (fx= (u8-vec-ref pus p1) 0) p1 -1))))))
-             (if (fx< psl 0)
+                  (ph (hash-pair-fast gk v))
+                  (ph2 (au/dw-swiss-h2-fast ph))
+                  (psl (au/dw-swiss-probe-pair-fast pgks pvs pus gk v ph ph2 pmask)))
+             (if (not (fx= (u8-vec-ref pus psl) 0))
                (dedup-flat-lp gks gus gcds gmask gcnt pgks pvs pus pmask pcnt
                               sts sgks svs (fx+ si 1) scnt part nparts)
-               (let* ((gsl0 (au/dw-hash-i64-slot gk gmask))
-                      (gu0 (u8-vec-ref gus gsl0))
-                      (gsl (if (or (fx= gu0 0) (fx= (i64-vec-ref gks gsl0) gk))
-                             gsl0
-                             (_cu/grp-hash-probe-i64 gks gus gk (fxand (fx+ gsl0 1) gmask) gmask)))
+               (let* ((gh (au/dw-swiss-hash-i64 gk))
+                      (gh2 (au/dw-swiss-h2-fast gh))
+                      (gsl (au/dw-swiss-probe-i64-fast gks gus gk gh gh2 gmask))
                       (is-new (fx= (u8-vec-ref gus gsl) 0)))
                  (dedup-flat-lp (if is-new (i64-vec-set gks gsl gk) gks)
-                                (if is-new (u8-vec-set gus gsl 1) gus)
+                                (if is-new (u8-vec-set gus gsl gh2) gus)
                                 (i64-vec-set gcds gsl (if is-new 1 (fx+ (i64-vec-ref gcds gsl) 1)))
                                 gmask (if is-new (fx+ gcnt 1) gcnt)
-                                (i64-vec-set pgks psl gk) (i64-vec-set pvs psl v) (u8-vec-set pus psl 1)
+                                (i64-vec-set pgks psl gk) (i64-vec-set pvs psl v) (u8-vec-set pus psl ph2)
                                 pmask (fx+ pcnt 1)
                                 sts sgks svs (fx+ si 1) scnt part nparts)))))))))
 
@@ -431,7 +418,7 @@
                          (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (cond
       ((fx< i 0) acc)
-      ((fx= (u8-vec-ref gus i) 1)
+      ((not (fx= (u8-vec-ref gus i) 0))
        (let* ((gk (i64-vec-ref gks i))
               (k2 (fx+ (fxmod gk s2) mn2)) (q0 (fx/ gk s2))
               (k1 (fx+ (fxmod q0 s1) mn1)) (k0 (fx+ (fx/ q0 s1) mn0))
@@ -449,7 +436,7 @@
                         (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (cond
       ((fx< i 0) acc)
-      ((fx= (u8-vec-ref gus i) 1)
+      ((not (fx= (u8-vec-ref gus i) 0))
        (let ((cs (if has-case (i64-vec-ref gcss i) 0)))
          (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case gks gus gcds gcss (fx- i 1)
                          (cons (unpack-cd-row ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
@@ -486,7 +473,7 @@
                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (cond
       ((fx< i 0) (res/Ok acc))
-      ((fx= (u8-vec-ref gus i) 1)
+      ((not (fx= (u8-vec-ref gus i) 0))
        (let* ((cs (if has-case (i64-vec-ref gcss i) 0))
               (row (unpack-cd-row ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
                                   (i64-vec-ref gks i) (i64-vec-ref gcds i) cs)))
@@ -550,19 +537,17 @@
   (def- cd-topn-last ((xs (list (pair i64 i64)))) -> (pair i64 i64)
     (if (null (cdr xs)) (car xs) (cd-topn-last (cdr xs))))
 
-  ;; Scan one deduplicated partition table keeping only Top-kcap unboxed (cd . gk) pairs.
+  ;; Scan one deduplicated partition table keeping only Top-kcap unboxed (cd . gk) pairs (SIMD16 msb16 skip).
   (def- cd-topn-scan-lp ((gks i64-vec) (gus u8-vec) (gcds i64-vec) (i i64) (cap i64)
                          (kcap i64) (cnt i64) (best (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (cond
-      ((fx>= i cap) best)
-      ((fx= (u8-vec-ref gus i) 1)
-       (let ((cd (i64-vec-ref gcds i)) (gk (i64-vec-ref gks i)))
-         (if (or (fx< cnt kcap)
-                 (let ((w (cd-topn-last best))) (cd-topn-better-p cd gk (car w) (cdr w))))
-           (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
-                            (cd-topn-ins cd gk best kcap))
-           (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap cnt best))))
-      (t (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap cnt best))))
+    (let ((j (au/dw-swiss-next-occ gus i cap)))
+      (if (fx>= j cap) best
+        (let ((cd (i64-vec-ref gcds j)) (gk (i64-vec-ref gks j)))
+          (if (or (fx< cnt kcap)
+                  (let ((w (cd-topn-last best))) (cd-topn-better-p cd gk (car w) (cdr w))))
+            (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
+                             (cd-topn-ins cd gk best kcap))
+            (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap cnt best))))))
 
   ;; Box only the <= kcap surviving Top-K (cd . gk) pairs into 4-column DwVal rows.
   (def- cd-topn-box-lp ((xs (list (pair i64 i64))) (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
