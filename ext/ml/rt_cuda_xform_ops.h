@@ -23440,15 +23440,14 @@ static const char *const RT_XF_FN_NAMES[XF_FN_COUNT] = {
 
 typedef char rt_xf_fn_table_fits[(XF_FN_COUNT <= RT_XFORM_MAX_FNS) ? 1 : -1];
 
-/* Vectorized training kernels of XF_HOT_PTX. The fixed xform_fn table has no free slots, so their handles
- * live here, filled whenever rt_cuda_ensure_xform_mod loads the module (one RtState per daemon process). */
+/* Vectorized training kernels of XF_HOT_PTX stored per-session in st->cu.xform_hot_fn. */
 enum { XF_HOT_ROPE, XF_HOT_SWIGLU_BWD, XF_HOT_SWIGLU_FWD, XF_HOT_RMS_DX, XF_HOT_RMS_DW, XF_HOT_NORM_FWD,
        XF_HOT_NORM_FWD_V8, XF_HOT_RMS_DX_V8, XF_HOT_RMS_DW_V8, XF_HOT_COUNT };
+typedef char rt_xf_hot_fn_table_fits[(XF_HOT_COUNT <= 9) ? 1 : -1];
 static const char *const RT_XF_HOT_NAMES[XF_HOT_COUNT] = {
     "alien_xf_rope_v4", "alien_xf_swiglu_bwd_v4", "alien_xf_swiglu_fwd_v4", "alien_xf_rmsnorm_dx_v4",
     "alien_xf_rmsnorm_dw_v4", "alien_xf_norm_fwd_v4",
     "alien_xf_norm_fwd_v8", "alien_xf_rmsnorm_dx_v8", "alien_xf_rmsnorm_dw_v8"};
-static struct { CUmodule mod; CUfunction fn[XF_HOT_COUNT]; } rt_xf_hot_cache;
 
 /* Upper bound for every int shape argument: kernels use 32-bit counters advanced by grid strides,
  * so dims stay <= 2^30 to keep `i + stride` from wrapping (element counts are int64). */
@@ -23499,15 +23498,14 @@ static bool rt_cuda_ensure_xform_mod(RtState *st, char *errcode, char *errbuf, s
             return false;
         }
     }
-    rt_xf_hot_cache.mod = NULL;
     for (int i = 0; i < XF_HOT_COUNT; ++i) {
-        if (st->cu.cuModuleGetFunction(&rt_xf_hot_cache.fn[i], mod, RT_XF_HOT_NAMES[i]) != CUDA_SUCCESS) {
+        if (st->cu.cuModuleGetFunction(&st->cu.xform_hot_fn[i], mod, RT_XF_HOT_NAMES[i]) != CUDA_SUCCESS) {
+            memset(st->cu.xform_hot_fn, 0, sizeof(st->cu.xform_hot_fn));
             st->cu.cuModuleUnload(mod);
             XF_ERR("ERR_CUDA", "cuModuleGetFunction(%s) failed", RT_XF_HOT_NAMES[i]);
             return false;
         }
     }
-    rt_xf_hot_cache.mod = mod;
     int sms = 0;
     /* 16 == CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */
     if (!st->cu.cuDeviceGetAttribute || st->cu.cuDeviceGetAttribute(&sms, 16, st->cu.dev) != CUDA_SUCCESS ||
@@ -23705,7 +23703,7 @@ static bool rt_xf_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
 static bool rt_xf_launch_hot(RtState *st, int hot, unsigned gx, unsigned gy, unsigned bx,
                              unsigned by, void **params, const char *verb,
                              char *errcode, char *errbuf, size_t errsz) {
-    CUfunction fn = rt_xf_hot_cache.mod == st->cu.xform_mod ? rt_xf_hot_cache.fn[hot] : NULL;
+    CUfunction fn = (st->cu.xform_mod && hot >= 0 && hot < XF_HOT_COUNT) ? st->cu.xform_hot_fn[hot] : NULL;
     if (!fn) {
         rt_cgraph_mark_failed(st);
         XF_ERR("ERR_CUDA", "%s: vectorized kernel %s not loaded", verb, RT_XF_HOT_NAMES[hot]);

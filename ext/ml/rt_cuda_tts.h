@@ -31476,13 +31476,29 @@ static const char *const k_rt_tts_names[RT_TTS_FN_COUNT] = {
     "tts_gemv_bf16_m1", "tts_gemv1_bf16", "tts_frame_mega"
 };
 
+#define RT_TTS_MEGA_MAX 640
+#define RT_TTS_MEGA_REGS 8
+typedef struct {
+    uint64_t tab;
+    int n;
+    uint64_t h[RT_TTS_MEGA_MAX];
+    CUdeviceptr p[RT_TTS_MEGA_MAX];
+} RtTtsMegaReg;
+
 typedef struct {
     CUcontext owner_ctx;
     CUmodule mod;
     CUfunction fn[RT_TTS_FN_COUNT];
+    RtTtsMegaReg mega[RT_TTS_MEGA_REGS];
 } RtTtsState;
 
-static RtTtsState g_rt_tts_state = {0};
+static RtTtsState *rt_tts_state(RtState *st, bool create) {
+    RtTtsState *ts = st ? (RtTtsState *)st->tts_state : NULL;
+    if (ts || !create || !st) return ts;
+    ts = (RtTtsState *)calloc(1, sizeof(*ts));
+    if (ts) st->tts_state = ts;
+    return ts;
+}
 
 /* Parsed device slot operand (s == NULL for an optional handle 0). */
 typedef struct {
@@ -31509,27 +31525,37 @@ static bool rt_tts_ensure_module(RtState *st, char *errcode, char *errbuf, size_
         rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "TTS kernels require a physical CUDA backend");
         return false;
     }
-    if (g_rt_tts_state.mod && g_rt_tts_state.owner_ctx == st->cu.ctx) return true;
+    RtTtsState *ts = rt_tts_state(st, false);
+    if (ts && ts->mod && ts->owner_ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call TTS_PREPARE before CUDA Graph capture");
         return false;
     }
-    memset(&g_rt_tts_state, 0, sizeof(g_rt_tts_state));
-    CUresult r = st->cu.cuModuleLoadDataEx(&g_rt_tts_state.mod, RT_TTS_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !g_rt_tts_state.mod) {
+    ts = rt_tts_state(st, true);
+    if (!ts) {
+        rt_tts_err(errcode, "ERR_OOM", errbuf, errsz, "TTS state allocation failed");
+        return false;
+    }
+    if (ts->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(ts->mod);
+    ts->mod = NULL;
+    ts->owner_ctx = NULL;
+    memset(ts->fn, 0, sizeof(ts->fn));
+    CUresult r = st->cu.cuModuleLoadDataEx(&ts->mod, RT_TTS_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !ts->mod) {
         rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(tts) failed: %d", (int)r);
         return false;
     }
     for (int i = 0; i < RT_TTS_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&g_rt_tts_state.fn[i], g_rt_tts_state.mod, k_rt_tts_names[i]);
-        if (r != CUDA_SUCCESS || !g_rt_tts_state.fn[i]) {
-            st->cu.cuModuleUnload(g_rt_tts_state.mod);
-            memset(&g_rt_tts_state, 0, sizeof(g_rt_tts_state));
+        r = st->cu.cuModuleGetFunction(&ts->fn[i], ts->mod, k_rt_tts_names[i]);
+        if (r != CUDA_SUCCESS || !ts->fn[i]) {
+            st->cu.cuModuleUnload(ts->mod);
+            ts->mod = NULL;
+            memset(ts->fn, 0, sizeof(ts->fn));
             rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_rt_tts_names[i], (int)r);
             return false;
         }
     }
-    g_rt_tts_state.owner_ctx = st->cu.ctx;
+    ts->owner_ctx = st->cu.ctx;
     return true;
 }
 
@@ -31586,7 +31612,8 @@ static int rt_tts_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
     for (int i = 0; i < nops; ++i) hs[i] = ops[i]->h;
     if (gx == 0 || gy == 0 || gy > 65535u) return RT_TTS_BAD("tts kernel %d: empty or oversized grid", fn);
     if (nops > 0 && !rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    CUresult r = st->cu.cuLaunchKernel(g_rt_tts_state.fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtTtsState *ts = rt_tts_state(st, false);
+    CUresult r = st->cu.cuLaunchKernel(ts->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts kernel %s launch failed: %d",
                                              k_rt_tts_names[fn], (int)r);
     st->cuda_launches++;
@@ -32260,21 +32287,13 @@ enum {
     RT_TTS_MT_CNORM, RT_TTS_MT_CHEAD, RT_TTS_MT_FIXED = RT_TTS_MT_CHEAD + 15
 };
 
-#define RT_TTS_MEGA_MAX 640
-#define RT_TTS_MEGA_REGS 8
-typedef struct {
-    uint64_t tab;
-    int n;
-    uint64_t h[RT_TTS_MEGA_MAX];
-    CUdeviceptr p[RT_TTS_MEGA_MAX];
-} RtTtsMegaReg;
-static RtTtsMegaReg g_rt_tts_mega[RT_TTS_MEGA_REGS];
-
 /* Registry for table slot `tab` (reusing entries whose table slot is gone); NULL when full. */
 static RtTtsMegaReg *rt_tts_mega_reg(RtState *st, uint64_t tab, bool create) {
+    RtTtsState *ts = rt_tts_state(st, create);
+    if (!ts) return NULL;
     RtTtsMegaReg *free_e = NULL;
     for (int i = 0; i < RT_TTS_MEGA_REGS; ++i) {
-        RtTtsMegaReg *r = &g_rt_tts_mega[i];
+        RtTtsMegaReg *r = &ts->mega[i];
         if (r->tab == tab && rt_lookup_handle(st, tab)) return r;
         if (!free_e && (r->tab == 0 || !rt_lookup_handle(st, r->tab))) free_e = r;
     }
@@ -32400,7 +32419,8 @@ static int rt_tts_mega(RtState *st, char **a, char *errcode, char *errbuf, size_
     }
     if (c > 0 && !rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz)) return -1;
     void *params[] = {&tab.p, &A};
-    CUresult cr = st->cu.cuLaunchKernel(g_rt_tts_state.fn[RT_TTS_FN_MEGA], (unsigned)nsm, 1u, 1u, 512u, 1u, 1u, 0u,
+    RtTtsState *ts = rt_tts_state(st, false);
+    CUresult cr = st->cu.cuLaunchKernel(ts->fn[RT_TTS_FN_MEGA], (unsigned)nsm, 1u, 1u, 512u, 1u, 1u, 0u,
                                         st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts_frame_mega launch failed: %d", (int)cr);
     st->cuda_launches++;
@@ -32514,14 +32534,16 @@ static int rt_cuda_tts_try_dispatch(RtState *st, const char *verb, char **toks, 
 
 /* Session teardown: unloads the TTS PTX module and clears mega-table registry. */
 static void rt_tts_shutdown(RtState *st) {
-    if (g_rt_tts_state.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtTtsState *ts = st ? (RtTtsState *)st->tts_state : NULL;
+    if (!ts) return;
+    if (ts->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_rt_tts_state.mod);
-    } else if (g_rt_tts_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_rt_tts_state.mod);
+        (void)st->cu.cuModuleUnload(ts->mod);
+    } else if (ts->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)ts->mod);
     }
-    memset(&g_rt_tts_state, 0, sizeof(g_rt_tts_state));
-    memset(g_rt_tts_mega, 0, sizeof(g_rt_tts_mega));
+    free(ts);
+    st->tts_state = NULL;
 }
 
 #undef RT_TTS_BAD

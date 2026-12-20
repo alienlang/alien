@@ -3756,6 +3756,8 @@ typedef struct {
     double a2a_ms;
     uint64_t a2a_bytes;
     uint64_t a2a_calls;
+    const RtState *owner;
+    CUcontext ctx;
 } RtEp8tState;
 
 static RtEp8tState g_ep8t;
@@ -3893,6 +3895,7 @@ static void rt_ep8t_release_idle_comm_caches(RtState *st) {
 }
 
 static void rt_ep8t_shutdown(RtState *st) {
+    if (g_ep8t.owner && g_ep8t.owner != st) return;
     bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     bool cu_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
     if (cu_ok) {
@@ -3918,7 +3921,11 @@ static void rt_ep8t_shutdown(RtState *st) {
 }
 
 static bool rt_ep8t_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_ep8t.mod) return true;
+    if (g_ep8t.mod) {
+        if ((!g_ep8t.owner || g_ep8t.owner == st) && (!g_ep8t.ctx || g_ep8t.ctx == st->cu.ctx)) return true;
+        RT_EP8T_ERR("ERR_BUSY", "EP8T module is currently owned by another live session");
+        return false;
+    }
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || !rt_l3_supported(st)) {
         RT_EP8T_ERR("ERR_UNSUPPORTED", "EP8T kernels require an sm_80+ CUDA device");
         return false;
@@ -3950,6 +3957,8 @@ static bool rt_ep8t_ensure_module(RtState *st, char *errcode, char *errbuf, size
         }
     }
     g_ep8t.mod = mod;
+    g_ep8t.owner = st;
+    g_ep8t.ctx = st->cu.ctx;
     return true;
 }
 
@@ -5385,6 +5394,10 @@ static int rt_cuda_ep8t_try_dispatch(RtState *st, const char *verb, char **toks,
     }
     if (ntoks != 3 + verbs[vi].nargs) {
         RT_EP8T_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
+        return -1;
+    }
+    if (g_ep8t.owner && g_ep8t.owner != st) {
+        RT_EP8T_ERR("ERR_BUSY", "EP8T module is currently owned by another live session");
         return -1;
     }
     if (vi == 1) {

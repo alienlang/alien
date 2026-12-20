@@ -54,6 +54,7 @@ typedef struct {
                                    CUstream, void **, void **);
     } cu;
 } RtState;
+#define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1
 static inline bool rt_cublas_defer_stuck_handle(void *h) { (void)h; return true; }
 static inline int rt_cuda_capture_state(const RtState *st) {
     return (st && (st->cu.is_capturing || st->cu.capture_stuck)) ? 1 : 0;
@@ -884,17 +885,21 @@ static void run_mock_arch_scenario(const char *mock_cuda_path, const char *cc_ma
         CHECK(alien_ml_ffi_free(st, dcu) == RT_FFI_OK);
     }
 
-    /* 6. Capture-query fault poisons session (never misreported as ERR_CAPTURE). */
-    setenv("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY", "1", 1);
-    CHECK(alien_ml_ffi_wgmma_jagged_attn_fwd(st, &ad) == RT_FFI_E_POISONED);
-    CHECK(strstr(alien_ml_ffi_last_error(), "ERR_SESSION_POISONED") != NULL);
-    unsetenv("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY");
-
     uint64_t all_h[] = { hq, hk, hv, ho, hlse, hcu, hx, hw, hgo, hbias, halpha };
     for (size_t i = 0; i < sizeof(all_h) / sizeof(all_h[0]); ++i) {
-        (void)alien_ml_ffi_free(st, all_h[i]);
+        CHECK(alien_ml_ffi_free(st, all_h[i]) == RT_FFI_OK);
     }
+    /* Tear down the healthy session first so loaded mock WGMMA modules unload cleanly (0 LSan leaks). */
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
+
+    /* 6. Capture-query fault poisons session (never misreported as ERR_CAPTURE). */
+    RtFfiState *st_p = alien_ml_ffi_gpu_create("cuda", 0, 2);
+    CHECK(st_p != NULL && alien_ml_ffi_gpu_is_cuda(st_p) == 1);
+    setenv("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY", "1", 1);
+    CHECK(alien_ml_ffi_wgmma_jagged_attn_fwd(st_p, &ad) == RT_FFI_E_POISONED);
+    CHECK(strstr(alien_ml_ffi_last_error(), "ERR_SESSION_POISONED") != NULL);
+    unsetenv("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY");
+    CHECK(alien_ml_ffi_destroy(st_p) == RT_FFI_OK);
     unlink(cu_log);
     unsetenv("ALIEN_ML_MOCK_CC_MAJOR");
     unsetenv("ALIEN_ML_MOCK_CC_MINOR");

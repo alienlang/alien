@@ -13912,16 +13912,17 @@ typedef struct {
     CUfunction fn[RT_OT_FN_COUNT];
 } RtOtState;
 
-static RtOtState g_rt_ot_state = {0};
-
 static void rt_ot_shutdown(RtState *st) {
-    if (g_rt_ot_state.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+    RtOtState *ot = st ? (RtOtState *)st->ot_state : NULL;
+    if (!ot) return;
+    if (ot->mod && st->is_cuda && st->cu.loaded && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(g_rt_ot_state.mod);
-    } else if (g_rt_ot_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_rt_ot_state.mod);
+        (void)st->cu.cuModuleUnload(ot->mod);
+    } else if (ot->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)ot->mod);
     }
-    memset(&g_rt_ot_state, 0, sizeof(g_rt_ot_state));
+    free(ot);
+    st->ot_state = NULL;
 }
 
 #define RT_OT_BAD(...) rt_tts_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, __VA_ARGS__)
@@ -13935,27 +13936,37 @@ static bool rt_ot_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
         rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OT kernels require a physical CUDA backend");
         return false;
     }
-    if (g_rt_ot_state.mod && g_rt_ot_state.owner_ctx == st->cu.ctx) return true;
+    RtOtState *ot = (RtOtState *)st->ot_state;
+    if (ot && ot->mod && ot->owner_ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call OT_PREPARE before CUDA Graph capture");
         return false;
     }
-    memset(&g_rt_ot_state, 0, sizeof(g_rt_ot_state));
-    CUresult r = st->cu.cuModuleLoadDataEx(&g_rt_ot_state.mod, RT_OT_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !g_rt_ot_state.mod) {
+    if (!ot) {
+        ot = (RtOtState *)calloc(1, sizeof(*ot));
+        if (!ot) {
+            rt_tts_err(errcode, "ERR_OOM", errbuf, errsz, "OT state allocation failed");
+            return false;
+        }
+        st->ot_state = ot;
+    }
+    if (ot->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(ot->mod);
+    memset(ot, 0, sizeof(*ot));
+    CUresult r = st->cu.cuModuleLoadDataEx(&ot->mod, RT_OT_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !ot->mod) {
         rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(omni talker) failed: %d", (int)r);
         return false;
     }
     for (int i = 0; i < RT_OT_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&g_rt_ot_state.fn[i], g_rt_ot_state.mod, k_rt_ot_names[i]);
-        if (r != CUDA_SUCCESS || !g_rt_ot_state.fn[i]) {
-            st->cu.cuModuleUnload(g_rt_ot_state.mod);
-            memset(&g_rt_ot_state, 0, sizeof(g_rt_ot_state));
+        r = st->cu.cuModuleGetFunction(&ot->fn[i], ot->mod, k_rt_ot_names[i]);
+        if (r != CUDA_SUCCESS || !ot->fn[i]) {
+            st->cu.cuModuleUnload(ot->mod);
+            memset(ot, 0, sizeof(*ot));
             rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_rt_ot_names[i], (int)r);
             return false;
         }
     }
-    g_rt_ot_state.owner_ctx = st->cu.ctx;
+    ot->owner_ctx = st->cu.ctx;
     return true;
 }
 
@@ -13966,7 +13977,8 @@ static int rt_ot_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned 
     for (int i = 0; i < nops; ++i) hs[i] = ops[i]->h;
     if (gx == 0 || gx > 0x7fffffffu || gy == 0 || gy > 65535u) return RT_OT_BAD("%s: empty or oversized grid", k_rt_ot_names[fn]);
     if (nops > 0 && !rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    CUresult r = st->cu.cuLaunchKernel(g_rt_ot_state.fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtOtState *ot = (RtOtState *)st->ot_state;
+    CUresult r = st->cu.cuLaunchKernel(ot->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS)
         return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "omni talker kernel %s launch failed: %d", k_rt_ot_names[fn], (int)r);
     st->cuda_launches++;

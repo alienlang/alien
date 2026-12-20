@@ -1559,6 +1559,7 @@ static void rt_cuda_shutdown(RtState *st) {
         st->cu.bcopy_probe_state = 0;
         rt_cuda_unload_mod_safe(st, &st->cu.recsys_v2_mod);
         rt_cuda_unload_mod_safe(st, &st->cu.xform_mod);
+        memset(st->cu.xform_hot_fn, 0, sizeof(st->cu.xform_hot_fn));
         if (st->cu.xform_det_mod) {
             rt_cuda_unload_mod_safe(st, &st->cu.xform_det_mod);
             st->cu.xform_det_fn = NULL;
@@ -1605,6 +1606,20 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cuda_unload_mod_safe(st, &st->cu.q3_bf16_mod);
         rt_cuda_unload_mod_safe(st, &st->cu.l3am_mod);
         st->cu.l3am_tried = false;
+        {
+            CUdeviceptr awq_ptrs[4] = {
+                st->cu.awq_qw_buf, st->cu.awq_qz_buf, st->cu.awq_sc_buf, st->cu.awq_xperm_buf
+            };
+            bool awq_cap = st->cu.is_capturing || st->cu.capture_stuck;
+            for (int ai = 0; ai < 4; ++ai) {
+                if (!awq_ptrs[ai]) continue;
+                if (dev_free_ok && !st->poisoned) (void)st->cu.cuMemFree_v2(awq_ptrs[ai]);
+                else if (awq_cap) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)awq_ptrs[ai]);
+            }
+            st->cu.awq_qw_buf = st->cu.awq_qz_buf = st->cu.awq_sc_buf = st->cu.awq_xperm_buf = 0;
+            st->cu.awq_qw_alloc = st->cu.awq_qz_alloc = st->cu.awq_sc_alloc = st->cu.awq_xperm_alloc = 0;
+            st->cu.awq_pbuf = 0;
+        }
         rt_cuda_unload_mod_safe(st, &st->cu.awq_mod);
         if (!st->cu.is_capturing && !st->cu.capture_stuck &&
             st->cu.nvfp4_aux_stream && st->cu.cuStreamSynchronize) {
