@@ -92,9 +92,6 @@
 #define A64_MAX_SNAPS        4U
 #define A64_MAX_ELF_BYTES    262144U
 #define A64_PG_SZ            4096ULL
-#define A64_TRUST_EPOCH      1U
-#define A64_DEVICE_CLASS     0x43415031U
-#define A64_TIER             6U
 #define A64_THR_RELEASE      1U
 
 #define A64_FLOOR_SLOT_IDX    2U
@@ -108,27 +105,16 @@
 #define A64_OUTCOME_ISSUED_INDETERMINATE 3ULL
 
 #define A64_PTE_F_W          1LL
-#define A64_PTE_F_X          2LL
 #define A64_PTE_F_USER       4LL
-#define A64_PTE_F_DEV        8LL
 
 #define A64_IPC_F_MOVE_PAGE  1ULL
 #define A64_IPC_F_REPLY      2ULL
 #define A64_IPC_Q_CAP        8U
-#define A64_IPC_NO_MOVE_SLOT 0xffU
 
-/* Per-domain capability table (seeded strictly into init(2) at boot for Floor/Spawn). */
+/* Per-domain capability table sizing (seeded in a64_os_ipc_leaves.aln). */
 #define A64_CAP_SLOTS        16U
 #define A64_CAP_FLOOR_SLOT   0U
 #define A64_CAP_SPAWN_SLOT   1U
-
-#define A64_OBJ_NONE         0U
-#define A64_OBJ_FLOOR        1U
-#define A64_OBJ_SPAWN        2U
-
-#define A64_PERM_READ        (1U << 0)
-#define A64_PERM_ADVANCE     (1U << 1)
-#define A64_PERM_SPAWN       (1U << 2)
 
 /* Syscall numbering (exact parity with examples/alien_os/unified_x64/unified_abi.h) */
 #define SYS_IPC_SEND_MOVE     6U
@@ -160,13 +146,11 @@
 
 /* C-PQ1 FIPS 204 ML-DSA-65 Stage-1 verification constants (Section 2.5) */
 #define A64_MLDSA65_PK_BYTES       1952ULL
-#define A64_MLDSA65_SIG_BYTES      3309ULL
 #define A64_MLDSA65_SCRATCH_MIN    16384ULL
 #define A64_MLDSA65_SCRATCH_BYTES  65536ULL
 
 #define ST_ND                16U
 #define A64_MAX_CPUS         4U
-#define A64_EL1_STACK_SIZE   16384ULL
 #define A64_MAX_DOM_GEN      ((1ULL << 52) - 1ULL)
 
 #define G_A64_BOOT_INFO_FLAG_CAPSTONE (1ULL << 0)
@@ -181,12 +165,6 @@
 #define HEALTH_DEGRADED      2U
 #define HEALTH_ADVANCING     3U
 #define HEALTH_COMMITTED     4U
-
-#define MOVE_SLOT_FREE       0U
-#define MOVE_SLOT_RESERVED   1U
-#define MOVE_SLOT_PUBLISHED  2U
-
-#define A64_PTE_TOMBSTONE    (1ULL << 55)
 
 typedef struct {
   uint8_t  magic[8]; /* "AOSBI1\0\0" */
@@ -483,5 +461,8 @@ extern uint32_t g_kernel_snapshot_valid;
 extern uint32_t g_stage1_dma_quarantined;
 extern uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES];
 extern a64_el1_fault_info_t g_el1_fatal_fault;
+extern const uint8_t CAP_A64_AOST1_ML_PK[1952];
+extern const uint8_t CAP_A64_AOST1_ED_PK[32];
+extern const uint8_t CAP_A64_AOST1_KEY_ID[32];
 
 #endif /* ALIEN_OS_UNIFIED_A64_H */

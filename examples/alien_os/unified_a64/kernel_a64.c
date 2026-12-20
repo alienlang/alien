@@ -8,7 +8,6 @@
  *     rejection (-EEXIST), and real Cut-2 slot reclamation (a64_domain_reap_cut2)
  *   - Syscall 0..26 dispatch (9/18/21/22 disabled), Cut-1/Cut-2 quiescence, and zero FP/SIMD EL1. */
 #include "unified_a64.h"
-#include "capstone_a64_mlpk.h"
 #include "capstone_a64_sigblk.h"
 
 #ifdef A64_HOST_TEST
@@ -22,6 +21,10 @@ extern int64_t aos_a64_floor_select_dual(const uint8_t *sec0, uint64_t l0,
                                          const uint8_t *sec8, uint64_t l8,
                                          uint8_t *out, uint64_t olen);
 extern int64_t aos_a64_floor_build_sec(uint8_t *sec, uint64_t slen, int64_t seq, int64_t floor_ver);
+extern int64_t aos_a64_floor_plan_adv(const uint8_t *flr, uint64_t flen, const uint8_t *doms, uint64_t dlen,
+                                      uint8_t *out, uint64_t olen);
+extern int64_t aos_a64_floor_commit_state(uint8_t *flr, uint64_t flen, const uint8_t *doms, uint64_t dlen,
+                                          const uint8_t *plan, uint64_t plen);
 extern int64_t aos_a64_boot_info_check(const uint8_t *bi, uint64_t blen);
 extern int64_t aos_a64_aosc_select(const uint8_t *aosc8k, uint64_t alen, int64_t v0, int64_t v1);
 extern int64_t aos_a64_aosu1_check_and_pack(const uint8_t *u, uint64_t ulen,
@@ -39,27 +42,12 @@ extern int64_t aos_a64_aosu1_check_tail(const uint8_t *u, uint64_t ulen, int64_t
 extern int64_t aos_a64_slot_copy_chunk(uint8_t *dst, uint64_t dlen,
                                        const uint8_t *chunk, uint64_t clen,
                                        uint8_t *meta, uint64_t mlen);
-extern int64_t aos_a64_elf_seg_plan(const uint8_t *elf, uint64_t elen, int64_t seg_idx,
-                                    uint8_t *out, uint64_t olen);
-extern int64_t aos_a64_elf_copy_page(uint8_t *dst_pg, uint64_t dlen,
-                                     const uint8_t *elf, uint64_t elen,
-                                     const uint8_t *meta, uint64_t mlen);
 extern int64_t aos_a64_dom_id_allowed(int64_t dom_id);
-extern int64_t aos_a64_ipc_route_allowed(int64_t src_dom, int64_t dst_dom, int64_t is_reply);
 extern int64_t aos_a64_all_crit_ready(const uint8_t *doms, uint64_t dlen);
 extern int64_t aos_a64_cap_permit_check(const uint8_t *dom, uint64_t dlen,
                                         int64_t expected_gen, int64_t cap_handle, int64_t req_packed);
 extern int64_t aos_a64_dom_find_spawn_slot(const uint8_t *doms, uint64_t dlen, int64_t dom_id);
 extern int64_t aos_a64_dom_init_record(uint8_t *dom, uint64_t dlen, const uint8_t *args, uint64_t alen);
-extern int64_t aos_a64_ipc_check_send_args(int64_t dst_dom_id, int64_t msg, int64_t page_va, int64_t flags);
-extern int64_t aos_a64_check_el0_rw_pte(int64_t pte, int64_t pte_cls, int64_t expect_pa);
-extern int64_t aos_a64_ipc_find_dst(const uint8_t *doms, uint64_t dlen,
-                                    int64_t caller_slot, int64_t dst_dom_id, int64_t flags);
-extern int64_t aos_a64_ipc_find_free_ms(const uint8_t *dom, uint64_t dlen);
-extern int64_t aos_a64_ipc_deliver_locked(uint8_t *dst, uint64_t dlen,
-                                          const uint8_t *ent, uint64_t elen, int64_t src_slot);
-extern int64_t aos_a64_ipc_dequeue(uint8_t *caller, uint64_t clen,
-                                   int64_t want_reply_dom, uint8_t *out_ent, uint64_t olen);
 extern int64_t aos_a64_reap_purge_peer(uint8_t *peer, uint64_t plen,
                                        int64_t dead_slot, int64_t dead_sw,
                                        uint8_t *scrub_out, uint64_t slen);
@@ -69,23 +57,37 @@ extern int64_t aos_a64_reap_scrub_pool_slots(uint8_t *peer, uint64_t plen,
 extern int64_t aos_a64_sched_pick_runnable(uint8_t *doms, uint64_t dlen, int64_t cpu,
                                            uint8_t *out, uint64_t olen);
 extern int64_t aos_a64_caller_auth_check(const uint8_t *dom, uint64_t dlen, int64_t loaded_gen);
-extern int64_t aos_a64_svc_ready_bump(uint8_t *dom, uint64_t dlen, int64_t loaded_gen);
 extern int64_t aos_a64_ipc_check_recv_args(int64_t caller_slot, int64_t want_reply_dom, int64_t rx_va_hint);
-extern int64_t aos_a64_ipc_claim_rx_move(uint8_t *caller, uint64_t clen, int64_t ms,
+extern int64_t aos_a64_buf_is_zero(const uint8_t *buf, uint64_t len);
+extern int64_t aos_a64_memzero_u64(uint8_t *buf, uint64_t len);
+extern int64_t aos_a64_reset_percpu(uint8_t *pc, uint64_t plen);
+extern int64_t aos_a64_el0_fault_detach(uint8_t *doms, uint64_t dlen, uint8_t *pc, uint64_t plen,
+                                        int64_t cpu, int64_t cslot);
+extern int64_t aos_a64_ipc_send_pre(uint8_t *doms, uint64_t dlen, const uint8_t *l3, uint64_t llen,
+                                    uint8_t *args, uint64_t alen);
+extern int64_t aos_a64_ipc_send_post(uint8_t *doms, uint64_t dlen, const uint8_t *meta, uint64_t mlen);
+extern int64_t aos_a64_ipc_pick_rx_va(const uint8_t *l3, uint64_t llen, int64_t hint_va, int64_t orig_va);
+extern int64_t aos_a64_ipc_recv_step(uint8_t *caller, uint64_t clen, int64_t loaded_gen,
+                                     int64_t want_rep, uint8_t *out, uint64_t olen);
+extern int64_t aos_a64_reap_begin(const uint8_t *dom, uint64_t dlen, uint8_t *scrub_out, uint64_t slen,
+                                  uint8_t *meta, uint64_t mlen);
+extern int64_t aos_a64_reap_scan_l3_heap(const uint8_t *l3, uint64_t llen, int64_t pool_lo, int64_t pool_hi,
                                          uint8_t *out, uint64_t olen);
-
-/* ---- Arch-pinned CAPSTONE-A64-V1 release anchor (os_capstone_pack.aln --arch aarch64) ---- */
-static const uint8_t CAP_A64_AOST1_ED_PK[32] = {
-  0x93, 0xd7, 0x50, 0x01, 0x8a, 0x09, 0xa7, 0xb2, 0x3e, 0x93, 0x09, 0x1e,
-  0xd7, 0x8e, 0xe2, 0x59, 0x04, 0x07, 0xd6, 0x49, 0xcc, 0x26, 0x20, 0x14,
-  0x31, 0xeb, 0x1d, 0x98, 0x29, 0xca, 0x7a, 0xfd
-};
-
-static const uint8_t CAP_A64_AOST1_KEY_ID[32] = {
-  0xe7, 0xc1, 0x65, 0x4a, 0x94, 0x08, 0x60, 0x86, 0xa7, 0xa4, 0x81, 0x5b,
-  0x80, 0xd1, 0xb0, 0x76, 0x3b, 0xde, 0x39, 0xac, 0xcc, 0xde, 0x91, 0x78,
-  0x34, 0xb6, 0x93, 0xaf, 0x04, 0xdb, 0x3b, 0x2e
-};
+extern int64_t aos_a64_svc_auth_plan(uint8_t *dom, uint64_t dlen, int64_t loaded_gen,
+                                     const uint8_t *args, uint64_t alen);
+extern int64_t aos_a64_slot_read_plan(int64_t slot_cap, int64_t rel_off, int64_t rlen,
+                                      uint8_t *out, uint64_t olen);
+extern int64_t aos_a64_slot_frame20_step(uint8_t *f20, uint64_t flen, const uint8_t *src, uint64_t slen,
+                                         int64_t step, int64_t off);
+extern int64_t aos_a64_aosa1_check_dup(int64_t dom_rc, int64_t aosa1_len, int64_t ent_sz, int64_t blen,
+                                       uint8_t *meta, uint64_t mlen);
+extern int64_t aos_a64_sigblk_prep_entry(const uint8_t *sig, uint64_t slen, const uint8_t *keys, uint64_t klen,
+                                         uint8_t *io, uint64_t ilen);
+extern int64_t aos_a64_snap_store(uint8_t *snaps, uint64_t slen, int64_t dom_id,
+                                  const uint8_t *img, uint64_t ilen);
+extern int64_t aos_a64_snap_find(const uint8_t *snaps, uint64_t slen, int64_t dom_id);
+extern int64_t aos_a64_spawn_prep_pages(const uint8_t *elf, uint64_t elen, uint8_t *pool, uint64_t plen,
+                                        uint8_t *plan, uint64_t plan_len);
 
 /* Compile-time layout invariants: address map and shared C/Alien-S struct layouts. */
 _Static_assert((A64_BOOT_INFO_GPA & (A64_PG_SZ - 1ULL)) == 0ULL &&
@@ -134,11 +136,29 @@ typedef struct {
   uint8_t  elf[A64_MAX_ELF_BYTES];
 } a64_snapshot_t;
 
+_Static_assert(sizeof(a64_snapshot_t) == 262160U &&
+                 offsetof(a64_snapshot_t, valid) == 0U &&
+                 offsetof(a64_snapshot_t, dom_id) == 4U &&
+                 offsetof(a64_snapshot_t, len) == 8U &&
+                 offsetof(a64_snapshot_t, elf) == 16U &&
+                 offsetof(a64_dom_t, critical) == 12U &&
+                 offsetof(a64_dom_t, move_inflight_cnt) == 24U &&
+                 offsetof(a64_dom_t, loaded_cpu_mask) == 56U &&
+                 offsetof(a64_dom_t, l3_pt) == 88U &&
+                 offsetof(a64_dom_t, move_slot_owner_gen) == 128U &&
+                 offsetof(a64_dom_t, move_slot_va) == 256U &&
+                 A64_MAX_CPUS == 4U && sizeof(a64_percpu_t) == 24U &&
+                 offsetof(a64_percpu_t, loaded_slot) == 0U &&
+                 offsetof(a64_percpu_t, cur_dom_dying) == 4U &&
+                 offsetof(a64_percpu_t, loaded_gen) == 8U &&
+                 offsetof(a64_percpu_t, in_dom_syscall) == 16U,
+               "Snapshot, domain, and per-CPU offsets must match a64_os_{stage1,ipc}_leaves.aln");
+
 static a64_snapshot_t g_snaps[A64_MAX_SNAPS];
 static uint8_t g_stage1_verify_buf[A64_MAX_ELF_BYTES + 4100U];
 static uint8_t g_stage1_aosu1_buf[65540U];
 static uint8_t g_stage1_sig_buf[55296U];
-static uint8_t g_stage1_pq_msg_sig[4U + 40U + A64_MLDSA65_SIG_BYTES];
+static uint8_t g_stage1_sig_io[3508U];
 uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES] __attribute__((aligned(4096)));
 static uint8_t g_stage1_scratch[8192U];
 static uint8_t g_stage1_aosc_buf[8192U];
@@ -168,17 +188,12 @@ void a64_host_set_floor_pre_write_hook(a64_host_hook_fn_t hook) {
 }
 
 void a64_host_reset_kernel_state(void) {
-  memset(g_doms, 0, sizeof(g_doms));
-  for (uint32_t c = 0U; c < A64_MAX_CPUS; c++) {
-    g_percpu[c].loaded_slot = ST_ND;
-    g_percpu[c].cur_dom_dying = 0U;
-    g_percpu[c].loaded_gen = 0ULL;
-    g_percpu[c].in_dom_syscall = 0U;
-  }
-  memset(g_snaps, 0, sizeof(g_snaps));
-  memset(g_dom_ram_pool, 0, sizeof(g_dom_ram_pool));
-  memset(a64_pq_scratch, 0, sizeof(a64_pq_scratch));
-  memset(g_host_tlbi_asid_cnt, 0, sizeof(g_host_tlbi_asid_cnt));
+  (void)aos_a64_memzero_u64((uint8_t *)g_doms, sizeof(g_doms));
+  (void)aos_a64_reset_percpu((uint8_t *)g_percpu, sizeof(g_percpu));
+  (void)aos_a64_memzero_u64((uint8_t *)g_snaps, sizeof(g_snaps));
+  (void)aos_a64_memzero_u64((uint8_t *)g_dom_ram_pool, sizeof(g_dom_ram_pool));
+  (void)aos_a64_memzero_u64(a64_pq_scratch, sizeof(a64_pq_scratch));
+  (void)aos_a64_memzero_u64((uint8_t *)g_host_tlbi_asid_cnt, sizeof(g_host_tlbi_asid_cnt));
   g_host_ipc_wait_blocked_cnt = 0U;
   memset(&g_el1_fatal_fault, 0, sizeof(g_el1_fatal_fault));
   g_health_state = HEALTH_LIVE;
@@ -191,10 +206,7 @@ void a64_host_reset_kernel_state(void) {
   g_frame_lock.locked = 0U;
   g_floor_advance_busy = 0U;
   g_floor_seq = 0ULL;
-  g_floor_state.valid = 0U;
-  g_floor_state.active_mirror = 0U;
-  g_floor_state.seq = 0ULL;
-  g_floor_state.floor_ver = 1ULL;
+  g_floor_state = (a64_floor_state_t){0U, 0U, 0ULL, 1ULL};
   g_aosu1_svn = 0U;
   g_host_cpu_id = 0U;
   g_host_floor_pre_write_hook = NULL;
@@ -204,26 +216,21 @@ int a64_host_dom_ram_is_zero(uint32_t snap_idx) {
   if (snap_idx >= A64_MAX_SNAPS) {
     return 0;
   }
-  uint8_t acc = 0U;
-  for (uint32_t i = 0U; i < A64_DOM_MAX_PAGES * (uint32_t)A64_PG_SZ; i++) {
-    acc |= g_dom_ram_pool[snap_idx][i];
-  }
-  return acc == 0U;
+  return (int)aos_a64_buf_is_zero(g_dom_ram_pool[snap_idx], A64_DOM_MAX_PAGES * A64_PG_SZ);
 }
 
 int a64_host_get_snapshot(uint32_t dom_id, const uint8_t **out_elf, uint64_t *out_len) {
-  for (uint32_t i = 0U; i < A64_MAX_SNAPS; i++) {
-    if (g_snaps[i].valid && g_snaps[i].dom_id == dom_id) {
-      if (out_elf != NULL) {
-        *out_elf = g_snaps[i].elf;
-      }
-      if (out_len != NULL) {
-        *out_len = g_snaps[i].len;
-      }
-      return 1;
-    }
+  int64_t idx = aos_a64_snap_find((const uint8_t *)g_snaps, sizeof(g_snaps), (int64_t)dom_id);
+  if (idx < 0LL) {
+    return 0;
   }
-  return 0;
+  if (out_elf != NULL) {
+    *out_elf = g_snaps[idx].elf;
+  }
+  if (out_len != NULL) {
+    *out_len = g_snaps[idx].len;
+  }
+  return 1;
 }
 
 static const a64_boot_info_t *a64_get_boot_info(void) {
@@ -254,22 +261,6 @@ static const a64_boot_info_t *a64_get_boot_info(void) {
 }
 #endif
 
-static uint32_t rd_u32_le(const uint8_t *p, uint64_t off) {
-  return (uint32_t)p[off] | ((uint32_t)p[off + 1ULL] << 8) |
-         ((uint32_t)p[off + 2ULL] << 16) | ((uint32_t)p[off + 3ULL] << 24);
-}
-
-static uint64_t rd_u64_le(const uint8_t *p, uint64_t off) {
-  return (uint64_t)rd_u32_le(p, off) | ((uint64_t)rd_u32_le(p, off + 4ULL) << 32);
-}
-
-static void wr_u32_le(uint8_t *p, uint64_t off, uint32_t v) {
-  p[off] = (uint8_t)(v & 0xffU);
-  p[off + 1ULL] = (uint8_t)((v >> 8) & 0xffU);
-  p[off + 2ULL] = (uint8_t)((v >> 16) & 0xffU);
-  p[off + 3ULL] = (uint8_t)((v >> 24) & 0xffU);
-}
-
 static inline uint64_t a64_kva_to_pa(const void *p) {
   uint64_t va = (uint64_t)(uintptr_t)p;
   if (va >= A64_KERNEL_VA_BASE) {
@@ -278,34 +269,22 @@ static inline uint64_t a64_kva_to_pa(const void *p) {
   return va & 0x0000fffffffff000ULL;
 }
 
-static int a64_dom_state_is_live(uint32_t st) {
-  return (st == DS_RUNNABLE || st == DS_RUNNING || st == DS_BLOCKED) ? 1 : 0;
-}
-
 static int a64_all_crit_services_ready_locked(void) {
   return (int)aos_a64_all_crit_ready((const uint8_t *)g_doms, sizeof(g_doms));
 }
 
 /* Generation-pinned capability check under PermitLock delegating to aos_a64_cap_permit_check. */
-static int a64_cap_permit_for_gen(const a64_dom_t *caller, uint64_t expected_gen, uint64_t cap_handle,
-                                  uint32_t req_obj, uint32_t req_perm) {
-  if (caller == NULL || expected_gen == 0ULL) {
-    return 0;
-  }
-  a64_spin_lock(&g_permit_lock);
-  int64_t req_packed = (int64_t)((uint64_t)req_obj | ((uint64_t)req_perm << 32));
-  int ok = (int)aos_a64_cap_permit_check((const uint8_t *)caller, sizeof(*caller),
-                                         (int64_t)expected_gen, (int64_t)cap_handle, req_packed);
-  a64_spin_unlock(&g_permit_lock);
-  return ok;
-}
-
 int a64_cap_permit(const a64_dom_t *caller, uint64_t cap_handle,
                    uint32_t req_obj, uint32_t req_perm) {
   if (caller == NULL || caller->dom_gen == 0ULL) {
     return 0;
   }
-  return a64_cap_permit_for_gen(caller, caller->dom_gen, cap_handle, req_obj, req_perm);
+  a64_spin_lock(&g_permit_lock);
+  int64_t req_packed = (int64_t)((uint64_t)req_obj | ((uint64_t)req_perm << 32));
+  int ok = (int)aos_a64_cap_permit_check((const uint8_t *)caller, sizeof(*caller),
+                                         (int64_t)caller->dom_gen, (int64_t)cap_handle, req_packed);
+  a64_spin_unlock(&g_permit_lock);
+  return ok;
 }
 
 /* Validates per-CPU caller slot liveness and exact loaded_gen match under SchedLock,
@@ -339,19 +318,15 @@ static int a64_slot_read_bytes(uint64_t slot_base_sector, uint64_t slot_cap,
   if (len == 0ULL) {
     return 1;
   }
-  if (rel_off > slot_cap || len > slot_cap - rel_off) {
-    return 0;
-  }
-  uint64_t end_rel = rel_off + len;
-  uint64_t sec_lo = rel_off / 512ULL;
-  uint64_t sec_hi = (end_rel + 511ULL) / 512ULL;
-  if (sec_hi * 512ULL > slot_cap) {
+  uint64_t secs[2] = {0ULL, 0ULL};
+  if (aos_a64_slot_read_plan((int64_t)slot_cap, (int64_t)rel_off, (int64_t)len,
+                             (uint8_t *)secs, sizeof(secs)) != 1LL) {
     return 0;
   }
   uint8_t chunk[4096];
-  uint64_t meta[5] = { 0ULL, 0ULL, rel_off, end_rel, 0ULL };
-  for (uint64_t cur_sec = sec_lo; cur_sec < sec_hi; ) {
-    uint64_t take_secs = (sec_hi - cur_sec > 8ULL) ? 8ULL : (sec_hi - cur_sec);
+  uint64_t meta[5] = { 0ULL, 0ULL, rel_off, rel_off + len, 0ULL };
+  for (uint64_t cur_sec = secs[0]; cur_sec < secs[1]; ) {
+    uint64_t take_secs = (secs[1] - cur_sec > 8ULL) ? 8ULL : (secs[1] - cur_sec);
     if (a64_virtio_blk_read(A64_VSLOT_RELEASE, slot_base_sector + cur_sec,
                             chunk, (uint32_t)(take_secs * 512ULL)) != 0) {
       return 0;
@@ -402,24 +377,22 @@ int64_t a64_floor_advance_commit(uint64_t *outcome_out) {
   if (__atomic_exchange_n(&g_floor_advance_busy, 1U, __ATOMIC_ACQ_REL) != 0U) {
     return AOS_EBUSY;
   }
+  /* Linearization point under PermitLock -> SchedLock (4-state atomic CAS protocol mirroring
+   * x86-64 kcapstone.c: HEALTH_LIVE -> HEALTH_ADVANCING -> HEALTH_COMMITTED / HEALTH_DEGRADED).
+   * NEG-3d: never overshoot g_aosu1_svn; report CLEAN_NONE without issuing any mirror write. */
   a64_spin_lock(&g_permit_lock);
   a64_spin_lock(&g_sched_lock);
-  /* Linearization point under PermitLock -> SchedLock (4-state atomic CAS protocol mirroring
-   * x86-64 kcapstone.c: HEALTH_LIVE -> HEALTH_ADVANCING -> HEALTH_COMMITTED / HEALTH_DEGRADED). */
-  if (!g_floor_state.valid || !a64_all_crit_services_ready_locked()) {
-    a64_spin_unlock(&g_sched_lock);
-    a64_spin_unlock(&g_permit_lock);
-    __atomic_store_n(&g_floor_advance_busy, 0U, __ATOMIC_RELEASE);
-    return AOS_EPERM;
-  }
+  uint64_t fplan[3] = { (uint64_t)g_aosu1_svn, 0ULL, 0ULL };
+  int64_t fpr = aos_a64_floor_plan_adv((const uint8_t *)&g_floor_state, sizeof(g_floor_state),
+                                       (const uint8_t *)g_doms, sizeof(g_doms),
+                                       (uint8_t *)fplan, sizeof(fplan));
   uint32_t cur_h = __atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
-  /* NEG-3d: never overshoot g_aosu1_svn; report CLEAN_NONE without issuing any mirror write. */
-  if ((uint64_t)g_aosu1_svn <= g_floor_state.floor_ver) {
-    uint64_t cur_ver = g_floor_state.floor_ver;
+  if (fpr != 1LL) {
     a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_permit_lock);
     __atomic_store_n(&g_floor_advance_busy, 0U, __ATOMIC_RELEASE);
-    return (cur_h == HEALTH_LIVE || cur_h == HEALTH_COMMITTED) ? (int64_t)cur_ver : AOS_EPERM;
+    return (fpr == 2LL && (cur_h == HEALTH_LIVE || cur_h == HEALTH_COMMITTED))
+             ? (int64_t)fplan[2] : AOS_EPERM;
   }
   __atomic_store_n(&g_health_dirty, 0U, __ATOMIC_SEQ_CST);
   uint32_t exp_h = HEALTH_LIVE;
@@ -430,9 +403,9 @@ int64_t a64_floor_advance_commit(uint64_t *outcome_out) {
     __atomic_store_n(&g_floor_advance_busy, 0U, __ATOMIC_RELEASE);
     return AOS_EPERM;
   }
-  uint32_t target_mirror = g_floor_state.active_mirror ^ 1U;
-  uint64_t next_seq = g_floor_state.seq + 1ULL;
-  uint64_t next_ver = (uint64_t)g_aosu1_svn;
+  uint32_t target_mirror = (uint32_t)fplan[0];
+  uint64_t next_seq = fplan[1];
+  uint64_t next_ver = fplan[2];
   a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_permit_lock);
 
@@ -444,7 +417,8 @@ int64_t a64_floor_advance_commit(uint64_t *outcome_out) {
     __atomic_store_n(&g_floor_advance_busy, 0U, __ATOMIC_RELEASE);
     return AOS_EINVAL;
   }
-  wr_u32_le(sec, 24ULL, (uint32_t)crc);
+  uint32_t crc32 = (uint32_t)crc;
+  memcpy(sec + 24U, &crc32, 4U);
 
 #ifdef A64_HOST_TEST
   if (g_host_floor_pre_write_hook != NULL) {
@@ -487,19 +461,15 @@ int64_t a64_floor_advance_commit(uint64_t *outcome_out) {
 
   a64_spin_lock(&g_permit_lock);
   a64_spin_lock(&g_sched_lock);
-  g_floor_state.active_mirror = target_mirror;
-  g_floor_state.seq = next_seq;
-  g_floor_state.floor_ver = next_ver;
+  int64_t crit_ok = aos_a64_floor_commit_state((uint8_t *)&g_floor_state, sizeof(g_floor_state),
+                                               (const uint8_t *)g_doms, sizeof(g_doms),
+                                               (const uint8_t *)fplan, sizeof(fplan));
   __atomic_store_n(&g_floor_seq, next_seq, __ATOMIC_RELEASE);
-  if (__atomic_load_n(&g_health_dirty, __ATOMIC_SEQ_CST) != 0U ||
-      !a64_all_crit_services_ready_locked()) {
+  uint32_t adv_h = HEALTH_ADVANCING;
+  if (__atomic_load_n(&g_health_dirty, __ATOMIC_SEQ_CST) != 0U || crit_ok == 0LL ||
+      !__atomic_compare_exchange_n(&g_health_state, &adv_h, HEALTH_COMMITTED, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
     __atomic_store_n(&g_health_state, HEALTH_DEGRADED, __ATOMIC_SEQ_CST);
-  } else {
-    uint32_t adv_h = HEALTH_ADVANCING;
-    if (!__atomic_compare_exchange_n(&g_health_state, &adv_h, HEALTH_COMMITTED, 0,
-                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-      __atomic_store_n(&g_health_state, HEALTH_DEGRADED, __ATOMIC_SEQ_CST);
-    }
   }
   a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_permit_lock);
@@ -535,31 +505,7 @@ static int a64_aosb1_merkle_cid(const uint8_t *buf, uint64_t len, uint8_t out[32
 }
 
 static int a64_store_snapshot(uint32_t dom_id, const uint8_t *img, uint64_t len) {
-  if (len == 0ULL || len > A64_MAX_ELF_BYTES) {
-    return 0;
-  }
-  for (uint32_t i = 0U; i < A64_MAX_SNAPS; i++) {
-    if (!g_snaps[i].valid) {
-      g_snaps[i].dom_id = dom_id;
-      g_snaps[i].len = len;
-      memcpy(g_snaps[i].elf, img, (size_t)len);
-      g_snaps[i].valid = 1U;
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static const a64_snapshot_t *a64_find_snapshot(uint32_t dom_id, uint32_t *out_idx) {
-  for (uint32_t i = 0U; i < A64_MAX_SNAPS; i++) {
-    if (g_snaps[i].valid && g_snaps[i].dom_id == dom_id) {
-      if (out_idx != NULL) {
-        *out_idx = i;
-      }
-      return &g_snaps[i];
-    }
-  }
-  return NULL;
+  return (int)aos_a64_snap_store((uint8_t *)g_snaps, sizeof(g_snaps), (int64_t)dom_id, img, len);
 }
 
 /* ---- Certified EL0 domain bootstrap (init=2, files=3, blk_drv=40, nic_drv=46) & Cut-2 reap ---- */
@@ -568,11 +514,12 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id) {
       !__atomic_load_n(&g_kernel_snapshot_valid, __ATOMIC_ACQUIRE)) {
     return AOS_EPERM;
   }
-  uint32_t snap_idx = 0U;
-  const a64_snapshot_t *sn = a64_find_snapshot(dom_id, &snap_idx);
-  if (sn == NULL || elf_hdr_check_a64(sn->elf, sn->len) < 1LL) {
+  int64_t sidx = aos_a64_snap_find((const uint8_t *)g_snaps, sizeof(g_snaps), (int64_t)dom_id);
+  if (sidx < 0LL || elf_hdr_check_a64(g_snaps[sidx].elf, g_snaps[sidx].len) < 1LL) {
     return AOS_EINVAL;
   }
+  uint32_t snap_idx = (uint32_t)sidx;
+  const a64_snapshot_t *sn = &g_snaps[snap_idx];
 
   a64_spin_lock(&g_sched_lock);
   /* H2: Reject duplicate dom_id (-EEXIST) or select first DS_FREE slot via aos_a64_dom_find_spawn_slot. */
@@ -594,56 +541,21 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id) {
     a64_spin_unlock(&g_sched_lock);
     return AOS_ENOMEM;
   }
-
-  /* Map verified EM_AARCH64 PT_LOAD segments in [A64_U_LO, A64_U_ELF_HI) via aos_a64_elf_seg_plan. */
-  uint64_t entry_va = rd_u64_le(sn->elf, 24ULL);
-  uint16_t phnum = (uint16_t)((uint16_t)sn->elf[56] | ((uint16_t)sn->elf[57] << 8));
-  if (entry_va < A64_USER_VA_LO || entry_va >= A64_U_ELF_HI) {
+  uint64_t plan[8U + A64_DOM_MAX_PAGES * 3U];
+  int64_t tot_pages = aos_a64_spawn_prep_pages(sn->elf, sn->len, g_dom_ram_pool[snap_idx],
+                                               A64_DOM_MAX_PAGES * A64_PG_SZ,
+                                               (uint8_t *)plan, sizeof(plan));
+  if (tot_pages < 0LL) {
     a64_mmu_clear_dom_tables(slot);
     a64_spin_unlock(&g_sched_lock);
-    return AOS_EINVAL;
+    return tot_pages;
   }
-  uint32_t page_cursor = 0U;
-  for (uint16_t i = 0U; i < phnum; i++) {
-    uint64_t seg[6] = {0};
-    int64_t prc = aos_a64_elf_seg_plan(sn->elf, sn->len, (int64_t)i, (uint8_t *)seg, sizeof(seg));
-    if (prc < 0LL) {
-      a64_mmu_clear_dom_tables(slot);
-      a64_spin_unlock(&g_sched_lock);
-      return AOS_EINVAL;
-    }
-    if (prc == 0LL) {
-      continue;
-    }
-    for (uint64_t pg = seg[3]; pg < seg[4]; pg += A64_PG_SZ) {
-      if (page_cursor >= A64_DOM_ELF_MAX_PAGES) {
-        a64_mmu_clear_dom_tables(slot);
-        a64_spin_unlock(&g_sched_lock);
-        return AOS_ENOMEM;
-      }
-      uint8_t *dst_pg = &g_dom_ram_pool[snap_idx][page_cursor * A64_PG_SZ];
-      uint64_t cmeta[4] = { seg[1], seg[0], seg[2], pg };
-      if (aos_a64_elf_copy_page(dst_pg, A64_PG_SZ, sn->elf, sn->len,
-                                (const uint8_t *)cmeta, sizeof(cmeta)) != 0LL ||
-          a64_mmu_map_page(l3_pt, pg, asid, a64_kva_to_pa(dst_pg), (int64_t)seg[5]) != AOS_OK) {
-        a64_mmu_clear_dom_tables(slot);
-        a64_spin_unlock(&g_sched_lock);
-        return AOS_EINVAL;
-      }
-      page_cursor++;
-    }
-  }
-
-  /* Map dedicated RW non-exec EL0 heap pages + top stack page. */
-  for (uint32_t h = 0U; h <= A64_DOM_HEAP_PAGES; h++) {
-    uint64_t pg_va = (h < A64_DOM_HEAP_PAGES)
-                       ? (A64_U_HEAP_LO + (uint64_t)h * A64_PG_SZ) : A64_U_STACK_PG_VA;
-    uint32_t pool_pg = (h < A64_DOM_HEAP_PAGES)
-                         ? (A64_DOM_ELF_MAX_PAGES + h) : (A64_DOM_MAX_PAGES - 1U);
-    uint8_t *pg_ptr = &g_dom_ram_pool[snap_idx][pool_pg * A64_PG_SZ];
-    memset(pg_ptr, 0, A64_PG_SZ);
-    if (a64_mmu_map_page(l3_pt, pg_va, asid, a64_kva_to_pa(pg_ptr),
-                         A64_PTE_F_USER | A64_PTE_F_W) != AOS_OK) {
+  for (int64_t p = 0LL; p < tot_pages; p++) {
+    uint64_t pva = plan[8LL + p * 3LL];
+    uint64_t poff = plan[9LL + p * 3LL];
+    int64_t pflags = (int64_t)plan[10LL + p * 3LL];
+    if (a64_mmu_map_page(l3_pt, pva, asid, a64_kva_to_pa(&g_dom_ram_pool[snap_idx][poff]),
+                         pflags) != AOS_OK) {
       a64_mmu_clear_dom_tables(slot);
       a64_spin_unlock(&g_sched_lock);
       return AOS_EINVAL;
@@ -655,10 +567,10 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id) {
     (uint64_t)((dom_id == A64_DOM_BLK || dom_id == A64_DOM_FILES) ? 1U : 0U),
     (uint64_t)snap_idx,
     (uint64_t)asid,
-    (uint64_t)(page_cursor + A64_DOM_HEAP_PAGES + 1U),
+    (uint64_t)tot_pages,
     (uint64_t)gen,
     l0_pa,
-    entry_va,
+    plan[0],
     A64_U_HI - 16ULL,
     (uint64_t)(uintptr_t)l3_pt
   };
@@ -693,21 +605,20 @@ int a64_domain_reap_cut2(uint32_t slot) {
   a64_spin_lock(&g_permit_lock);
   a64_spin_lock(&g_sched_lock);
   a64_dom_t *d = &g_doms[slot];
-  if (!d->used || d->d_state != DS_DYING) {
+  uint64_t scrub_buf[256];
+  uint64_t rmeta[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+  int64_t ms_sc = aos_a64_reap_begin((const uint8_t *)d, sizeof(*d),
+                                     (uint8_t *)scrub_buf, sizeof(scrub_buf),
+                                     (uint8_t *)rmeta, sizeof(rmeta));
+  if (ms_sc < 0LL) {
     a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_permit_lock);
     a64_spin_unlock(&g_frame_lock);
-    return (int)AOS_EINVAL;
+    return (int)ms_sc;
   }
-  if (d->loaded_cpu_mask != 0ULL || d->move_inflight_cnt != 0U) {
-    a64_spin_unlock(&g_sched_lock);
-    a64_spin_unlock(&g_permit_lock);
-    a64_spin_unlock(&g_frame_lock);
-    return (int)AOS_EBUSY;
-  }
-  uint32_t snap_idx = d->snap_idx;
-  uint32_t old_dom_id = d->dom_id;
-  uint64_t old_dom_gen = d->dom_gen;
+  uint32_t snap_idx = (uint32_t)rmeta[0];
+  uint32_t old_dom_id = (uint32_t)rmeta[1];
+  uint64_t dead_sw = rmeta[3];
   uint32_t cur_cpu = a64_cpu_id();
   uint64_t tlb_sgi_mask = 0ULL;
   if (old_dom_id == A64_DOM_BLK) {
@@ -715,34 +626,24 @@ int a64_domain_reap_cut2(uint32_t slot) {
   } else if (old_dom_id == A64_DOM_NIC) {
     a64_virtio_bind_owner(A64_VSLOT_NET, A64_OWNER_NONE, 0ULL);
   }
-  for (uint32_t m = 0U; m < 8U; m++) {
-    if (d->move_slot_state[m] != MOVE_SLOT_FREE && d->move_slot_pa[m] != 0ULL) {
-      memset((void *)(uintptr_t)A64_PA_TO_KVA(d->move_slot_pa[m]), 0, A64_PG_SZ);
-    }
-  }
+  a64_scrub_pa_list(scrub_buf, ms_sc);
   if (d->l3_pt != NULL) {
-    for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
-      uint64_t pte = __atomic_load_n(&d->l3_pt[(uint32_t)((va - A64_U_LO) >> 12)], __ATOMIC_ACQUIRE);
-      if (a64_pte_classify((int64_t)pte) == 1LL && (pte & 0x0000fffffffff000ULL) != 0ULL) {
-        memset((void *)(uintptr_t)A64_PA_TO_KVA(pte & 0x0000fffffffff000ULL), 0, A64_PG_SZ);
-      }
-    }
+    int64_t hsc = aos_a64_reap_scan_l3_heap((const uint8_t *)d->l3_pt, A64_PG_SZ, 0LL, 0LL,
+                                            (uint8_t *)scrub_buf, sizeof(scrub_buf));
+    a64_scrub_pa_list(scrub_buf, hsc);
   }
   a64_mmu_clear_dom_tables(slot);
   a64_tlbi_asid(slot);
 
   /* Purge stale replies (preventing stale-gen reply hijacking after slot reuse) and compact
    * queued ghost requests from this reaped domain across all peer domains. */
-  uint64_t dead_sw = (old_dom_id != 0U && old_dom_gen != 0ULL)
-                       ? A64_IPC_SRC_PACK(old_dom_id, old_dom_gen) : 0ULL;
-  uint64_t scrub_buf[40];
   for (uint32_t j = 0U; j < ST_ND; j++) {
     if (j == slot || !g_doms[j].used) {
       continue;
     }
     int64_t sc = aos_a64_reap_purge_peer((uint8_t *)&g_doms[j], sizeof(g_doms[j]),
                                          (int64_t)slot, (int64_t)dead_sw,
-                                         (uint8_t *)scrub_buf, sizeof(scrub_buf));
+                                         (uint8_t *)scrub_buf, 320ULL);
     a64_scrub_pa_list(scrub_buf, sc);
   }
 
@@ -753,16 +654,13 @@ int a64_domain_reap_cut2(uint32_t slot) {
     uint64_t pool_hi = pool_lo + (uint64_t)A64_DOM_MAX_PAGES * A64_PG_SZ;
     for (uint32_t j = 0U; j < ST_ND; j++) {
       if (j != slot && g_doms[j].used && g_doms[j].l3_pt != NULL) {
-        int unmapped_any = 0;
-        for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
-          uint64_t pte = __atomic_load_n(&g_doms[j].l3_pt[(uint32_t)((va - A64_U_LO) >> 12)], __ATOMIC_ACQUIRE);
-          uint64_t pa = pte & 0x0000fffffffff000ULL;
-          if (a64_pte_classify((int64_t)pte) == 1LL && pa >= pool_lo && pa < pool_hi) {
-            (void)a64_mmu_tombstone_page(g_doms[j].l3_pt, va, g_doms[j].asid);
-            unmapped_any = 1;
-          }
+        int64_t nva = aos_a64_reap_scan_l3_heap((const uint8_t *)g_doms[j].l3_pt, A64_PG_SZ,
+                                                (int64_t)pool_lo, (int64_t)pool_hi,
+                                                (uint8_t *)scrub_buf, sizeof(scrub_buf));
+        for (int64_t k = 0LL; k < nva; k++) {
+          (void)a64_mmu_tombstone_page(g_doms[j].l3_pt, scrub_buf[k], g_doms[j].asid);
         }
-        if (unmapped_any) {
+        if (nva > 0LL) {
           tlb_sgi_mask |= (g_doms[j].loaded_cpu_mask & ~(1ULL << cur_cpu));
         }
       }
@@ -771,10 +669,10 @@ int a64_domain_reap_cut2(uint32_t slot) {
                                                   (uint8_t *)scrub_buf, 64ULL);
       a64_scrub_pa_list(scrub_buf, psc);
     }
-    memset(g_dom_ram_pool[snap_idx], 0, A64_DOM_MAX_PAGES * A64_PG_SZ);
+    (void)aos_a64_memzero_u64(g_dom_ram_pool[snap_idx], A64_DOM_MAX_PAGES * A64_PG_SZ);
   }
   int64_t next_gen = a64_alloc_dom_gen();
-  memset(d, 0, sizeof(*d));
+  (void)aos_a64_memzero_u64((uint8_t *)d, sizeof(*d));
   d->d_state = DS_FREE;
   a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_permit_lock);
@@ -801,65 +699,66 @@ int64_t a64_stage1_verify_hybrid_pq(const uint8_t aosu1_hash[32],
   if (out_n_valid != NULL) {
     *out_n_valid = 0ULL;
   }
-  if (aosu1_hash == NULL) {
+  if (aosu1_hash == NULL || sig_buf == NULL) {
     return A64_SIGBLK_ERR_FRAME;
   }
-  int64_t f_rc = a64_sigblk_check_framing_and_order(sig_buf, sig_buf_len);
+  int64_t f_rc = aos_a64_sigblk_check_order(sig_buf, sig_buf_len);
   if (f_rc != A64_SIGBLK_OK) {
     return f_rc;
   }
   uint8_t sig_cnt = sig_buf[0];
-  uint8_t stmt[A64_SIGBLK_STMT_BYTES];
-  a64_sigblk_build_stmt(aosu1_hash, stmt);
+  (void)aos_a64_sigblk_build_stmt(aosu1_hash, 32ULL, g_stage1_sig_io + 16U, A64_SIGBLK_STMT_BYTES);
+  uint8_t keys96[96];
+  memcpy(keys96, CAP_A64_AOST1_ED_PK, 32U);
+  memcpy(keys96 + 32U, CAP_A64_AOST1_KEY_ID, 32U);
+  memcpy(keys96 + 64U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
 
   uint64_t h_args[3U + A64_SIGBLK_MAX_ENTRIES * 5U];
-  memset(h_args, 0, sizeof(h_args));
+  (void)aos_a64_memzero_u64((uint8_t *)h_args, sizeof(h_args));
   h_args[0] = 1ULL;
   h_args[1] = (uint64_t)sig_cnt;
   h_args[2] = (uint64_t)A64_THR_RELEASE;
 
   uint64_t n_valid = 0ULL;
   uint64_t prev_ord = 0ULL;
-  int saw_ed_fail = 0;
-  int saw_pq_fail = 0;
+  int64_t saw_ed_fail = 0LL;
+  int64_t saw_pq_fail = 0LL;
   for (uint32_t i = 0U; i < (uint32_t)sig_cnt; i++) {
-    const uint8_t *ent = sig_buf + 1U + (uint64_t)i * A64_SIGBLK_ENTRY_BYTES;
-    uint64_t ord_id = a64_sigblk_next_ordinal(sig_buf, i, prev_ord);
-    prev_ord = ord_id;
-    uint64_t is_known = 0ULL;
-    uint64_t is_rel = 0ULL;
+    uint64_t meta_in[2] = { (uint64_t)i, prev_ord };
+    memcpy(g_stage1_sig_io, meta_in, 16U);
+    int64_t cls = aos_a64_sigblk_prep_entry(sig_buf, sig_buf_len, keys96, 96ULL,
+                                            g_stage1_sig_io, sizeof(g_stage1_sig_io));
+    if (cls < 0LL) {
+      return A64_SIGBLK_ERR_FRAME;
+    }
+    memcpy(meta_in, g_stage1_sig_io, 16U);
+    prev_ord = meta_in[0];
     int64_t ed_ok = 0LL;
     int64_t pq_ok = 0LL;
-    a64_sigblk_classify_key(ent, CAP_A64_AOST1_KEY_ID, CAP_A64_AOST1_PLAT_KEY_ID,
-                            &is_known, &is_rel);
-    if (is_known == 1ULL && is_rel == 1ULL) {
-      uint8_t pksig[96];
-      memcpy(pksig, CAP_A64_AOST1_ED_PK, 32U);
-      memcpy(pksig + 32U, ent + 32U, 64U);
-      if (cap_ed25519_verify(pksig, 96ULL, stmt, A64_SIGBLK_STMT_BYTES,
-                             g_stage1_scratch, sizeof(g_stage1_scratch)) == 1LL) {
+    if (cls == 3LL) {
+      if (cap_ed25519_verify(g_stage1_sig_io + 56U, 96ULL, g_stage1_sig_io + 16U,
+                             A64_SIGBLK_STMT_BYTES, g_stage1_scratch, sizeof(g_stage1_scratch)) == 1LL) {
         ed_ok = 1LL;
       } else {
-        saw_ed_fail = 1;
+        saw_ed_fail = 1LL;
       }
-      a64_sigblk_build_pq_input(stmt, ent + 96U, g_stage1_pq_msg_sig);
       if (cap_mldsa65_verify(CAP_A64_AOST1_ML_PK, A64_MLDSA65_PK_BYTES,
-                             g_stage1_pq_msg_sig, sizeof(g_stage1_pq_msg_sig),
+                             g_stage1_sig_io + 152U, A64_SIGBLK_PQ_INPUT_BYTES,
                              a64_pq_scratch, sizeof(a64_pq_scratch)) == 0LL) {
         pq_ok = 1LL;
       } else {
-        saw_pq_fail = 1;
+        saw_pq_fail = 1LL;
       }
       if (ed_ok != 0LL && pq_ok != 0LL) {
         n_valid++;
       }
     }
-    int64_t rflags = (int64_t)is_known | ((int64_t)is_rel << 1) | (ed_ok << 2) | (pq_ok << 3);
-    (void)aos_a64_sigblk_pack_row((uint8_t *)h_args, sizeof(h_args), (int64_t)i, (int64_t)ord_id, rflags);
+    int64_t rflags = cls | (ed_ok << 2) | (pq_ok << 3);
+    (void)aos_a64_sigblk_pack_row((uint8_t *)h_args, sizeof(h_args), (int64_t)i, (int64_t)prev_ord, rflags);
   }
 
   int64_t admit = cap_hybrid_sig_count((const uint8_t *)h_args, 24ULL + (uint64_t)sig_cnt * 40ULL);
-  int64_t rc = a64_sigblk_finalize_rc(admit, saw_pq_fail, saw_ed_fail);
+  int64_t rc = aos_a64_sigblk_finalize_rc(admit, saw_pq_fail, saw_ed_fail);
   if (rc == A64_SIGBLK_OK && out_n_valid != NULL) {
     *out_n_valid = n_valid;
   }
@@ -904,16 +803,12 @@ int a64_capstone_stage1_verify(void) {
 
   /* 3. Incremental pre-auth AOSSLOT1 frame check via cap_aosslot1_frame_check. */
   uint8_t sec0[512];
+  uint8_t frame20[20];
   if (a64_virtio_blk_read(A64_VSLOT_RELEASE, slot_base_sec, sec0, 512U) != 0) {
     return -7;
   }
-  uint32_t n1 = rd_u32_le(sec0, 8ULL);
-  uint8_t frame20[20];
-  memcpy(frame20, sec0, 8U);
-  wr_u32_le(frame20, 8ULL, n1);
-  wr_u32_le(frame20, 12ULL, 0U);
-  wr_u32_le(frame20, 16ULL, 0U);
-  if (cap_aosslot1_frame_check(frame20, 20ULL, (int64_t)slot_cap) < 0LL || n1 == 0U || n1 > 65536U) {
+  int64_t n1 = aos_a64_slot_frame20_step(frame20, 20ULL, sec0, 512ULL, 1LL, 0LL);
+  if (n1 <= 0LL || cap_aosslot1_frame_check(frame20, 20ULL, (int64_t)slot_cap) < 0LL) {
     return -8;
   }
   uint64_t want1 = (uint64_t)n1 + 4ULL;
@@ -924,19 +819,17 @@ int a64_capstone_stage1_verify(void) {
                            want1 - from_sec0, g_stage1_aosu1_buf + from_sec0)) {
     return -9;
   }
-  uint32_t n2 = rd_u32_le(g_stage1_aosu1_buf, (uint64_t)n1);
-  wr_u32_le(frame20, 12ULL, n2);
-  if (cap_aosslot1_frame_check(frame20, 20ULL, (int64_t)slot_cap) < 0LL || n2 == 0U || n2 > 54481U) {
+  int64_t n2 = aos_a64_slot_frame20_step(frame20, 20ULL, g_stage1_aosu1_buf, sizeof(g_stage1_aosu1_buf), 2LL, n1);
+  if (n2 <= 0LL || cap_aosslot1_frame_check(frame20, 20ULL, (int64_t)slot_cap) < 0LL) {
     return -10;
   }
   if (!a64_slot_read_bytes(slot_base_sec, slot_cap, 16ULL + (uint64_t)n1,
                            (uint64_t)n2 + 4ULL, g_stage1_sig_buf)) {
     return -11;
   }
-  uint32_t n3 = rd_u32_le(g_stage1_sig_buf, (uint64_t)n2);
-  wr_u32_le(frame20, 16ULL, n3);
+  int64_t n3_ok = aos_a64_slot_frame20_step(frame20, 20ULL, g_stage1_sig_buf, sizeof(g_stage1_sig_buf), 3LL, n2);
   int64_t payload_base = cap_aosslot1_frame_check(frame20, 20ULL, (int64_t)slot_cap);
-  if (payload_base < 0LL || n3 != 0U) {
+  if (payload_base < 0LL || n3_ok != 0LL) {
     return -12;
   }
 
@@ -1018,7 +911,8 @@ int a64_capstone_stage1_verify(void) {
                              blen, g_stage1_verify_buf)) {
       return -32;
     }
-    uint32_t aosa1_len = rd_u32_le(g_stage1_verify_buf, 0ULL);
+    uint32_t aosa1_len = 0U;
+    memcpy(&aosa1_len, g_stage1_verify_buf, 4U);
     if (aosa1_len == 0U || aosa1_len > 4096U || 4ULL + (uint64_t)aosa1_len > blen) {
       return -33;
     }
@@ -1034,14 +928,13 @@ int a64_capstone_stage1_verify(void) {
     if (dom_rc == -35LL) {
       return -35;
     }
-    uint64_t ent_sz = rd_u64_le(ent_out, 32ULL);
-    if (4ULL + (uint64_t)aosa1_len + ent_sz != blen) {
-      return -35;
+    uint64_t ent_sz = 0ULL;
+    memcpy(&ent_sz, ent_out + 32U, 8U);
+    int64_t dup_rc = aos_a64_aosa1_check_dup(dom_rc, (int64_t)aosa1_len, (int64_t)ent_sz,
+                                             (int64_t)blen, (uint8_t *)&seen_mask, sizeof(seen_mask));
+    if (dup_rc != 0LL) {
+      return (int)dup_rc;
     }
-    if (dom_rc < 0LL || dom_rc >= 64LL || (seen_mask & (1ULL << (uint64_t)dom_rc)) != 0ULL) {
-      return -36;
-    }
-    seen_mask |= (1ULL << (uint64_t)dom_rc);
     const uint8_t *ent_elf = g_stage1_verify_buf + 4U + aosa1_len;
     if (!a64_aosb1_merkle_cid(ent_elf, ent_sz, got_cid) ||
         aos_a64_memeq32(got_cid, 32ULL, ent_out, 32ULL) != 1LL ||
@@ -1114,12 +1007,8 @@ void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   uint64_t caller_gen = g_percpu[cpu].loaded_gen;
   a64_spin_lock(&g_sched_lock);
   (void)cut1_end_locked(caller_slot, caller_gen);
-  if (caller_slot < ST_ND) {
-    g_doms[caller_slot].loaded_cpu_mask &= ~(1ULL << cpu);
-  }
-  g_percpu[cpu].cur_dom_dying = 1U;
-  g_percpu[cpu].loaded_slot = ST_ND;
-  g_percpu[cpu].loaded_gen = 0ULL;
+  (void)aos_a64_el0_fault_detach((uint8_t *)g_doms, sizeof(g_doms), (uint8_t *)g_percpu,
+                                 sizeof(g_percpu), (int64_t)cpu, (int64_t)caller_slot);
   a64_spin_unlock(&g_sched_lock);
   a64_mmu_switch_ttbr0_idle();
   if (caller_slot < ST_ND) {
@@ -1154,143 +1043,45 @@ void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr) {
 static int64_t a64_ipc_send(uint32_t cpu, uint32_t caller_slot, uint64_t dst_dom_id,
                             uint64_t msg, uint64_t page_va, uint64_t flags) {
   int is_move = ((flags & A64_IPC_F_MOVE_PAGE) != 0ULL) ? 1 : 0;
-  int is_reply = ((flags & A64_IPC_F_REPLY) != 0ULL) ? 1 : 0;
-  if (caller_slot >= ST_ND) {
-    return is_move ? AOS_EFAULT : AOS_EPERM;
-  }
-  int64_t chk = aos_a64_ipc_check_send_args((int64_t)dst_dom_id, (int64_t)msg,
-                                            (int64_t)page_va, (int64_t)flags);
-  if (chk != AOS_OK) {
-    return chk;
-  }
-
+  static const uint8_t dummy_l3[1] = {0U};
   a64_spin_lock(&g_frame_lock);
   a64_spin_lock(&g_sched_lock);
-  a64_dom_t *caller = &g_doms[caller_slot];
-  if (!caller->used || !a64_dom_state_is_live(caller->d_state) || caller->ipc_closed != 0U ||
-      (is_move && caller->l3_pt == NULL) ||
-      caller->dom_id == 0U || caller->dom_id > A64_IPC_SRC_DOM_MASK ||
-      caller->dom_gen == 0ULL || caller->dom_gen > A64_MAX_DOM_GEN ||
-      g_percpu[cpu].loaded_gen == 0ULL || g_percpu[cpu].loaded_gen != caller->dom_gen) {
-    int64_t err = (is_move && caller->l3_pt == NULL && caller->used &&
-                   a64_dom_state_is_live(caller->d_state) && caller->ipc_closed == 0U &&
-                   caller->dom_id != 0U && caller->dom_id <= A64_IPC_SRC_DOM_MASK &&
-                   caller->dom_gen != 0ULL && caller->dom_gen <= A64_MAX_DOM_GEN &&
-                   g_percpu[cpu].loaded_gen != 0ULL && g_percpu[cpu].loaded_gen == caller->dom_gen)
-                    ? AOS_EFAULT : AOS_ESTALE;
+  const uint8_t *l3p = (caller_slot < ST_ND && g_doms[caller_slot].l3_pt != NULL)
+                         ? (const uint8_t *)g_doms[caller_slot].l3_pt : dummy_l3;
+  uint64_t l3len = (caller_slot < ST_ND && g_doms[caller_slot].l3_pt != NULL) ? A64_PG_SZ : 0ULL;
+  uint64_t args[8] = {
+    (uint64_t)caller_slot, g_percpu[cpu].loaded_gen, dst_dom_id, msg, page_va, flags, (uint64_t)cpu, 0ULL
+  };
+  int64_t rc = aos_a64_ipc_send_pre((uint8_t *)g_doms, sizeof(g_doms), l3p, l3len,
+                                    (uint8_t *)args, sizeof(args));
+  if (rc != AOS_OK) {
     a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
-    return err;
+    return rc;
   }
-
-  uint64_t moved_pa = 0ULL;
-  if (is_move) {
-    uint64_t cur_pte = __atomic_load_n(&caller->l3_pt[(uint32_t)((page_va - A64_U_LO) >> 12)],
-                                       __ATOMIC_ACQUIRE);
-    int64_t prc = aos_a64_check_el0_rw_pte((int64_t)cur_pte, a64_pte_classify((int64_t)cur_pte), 0LL);
-    if (prc != AOS_OK) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return prc;
-    }
-    moved_pa = cur_pte & 0x0000fffffffff000ULL;
+  int64_t trc = is_move ? a64_mmu_tombstone_page(g_doms[caller_slot].l3_pt, page_va, g_doms[caller_slot].asid)
+                        : AOS_OK;
+  if (is_move && trc == AOS_OK && (args[0] >= ST_ND || args[1] >= 8ULL)) {
+    /* Unaddressed move: scrub and release immediately so the page is never silently leaked. */
+    (void)aos_a64_memzero_u64((uint8_t *)(uintptr_t)A64_PA_TO_KVA(args[3]), A64_PG_SZ);
   }
-
-  uint32_t dst_slot = ST_ND;
-  uint32_t dst_ms = A64_IPC_NO_MOVE_SLOT;
-  if (dst_dom_id != 0ULL) {
-    if (aos_a64_ipc_route_allowed((int64_t)caller->dom_id, (int64_t)dst_dom_id, (int64_t)is_reply) != 1LL) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return AOS_EPERM;
-    }
-    int64_t dres = aos_a64_ipc_find_dst((const uint8_t *)g_doms, sizeof(g_doms),
-                                        (int64_t)caller_slot, (int64_t)dst_dom_id, (int64_t)flags);
-    if (dres < 0LL) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return dres;
-    }
-    dst_slot = (uint32_t)(dres & 0xffLL);
-    dst_ms = (uint32_t)((dres >> 8) & 0xffLL);
-  }
-
-  uint64_t others = 0ULL;
-  if (is_move) {
-    int64_t src_ms = aos_a64_ipc_find_free_ms((const uint8_t *)caller, sizeof(*caller));
-    if (src_ms < 0LL) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return src_ms;
-    }
-    caller->move_slot_state[src_ms] = MOVE_SLOT_RESERVED;
-    caller->move_slot_owner_gen[src_ms] = caller->dom_gen;
-    caller->move_slot_pa[src_ms] = moved_pa;
-    caller->move_slot_va[src_ms] = page_va;
-    caller->move_inflight_cnt++;
-    int64_t trc = a64_mmu_tombstone_page(caller->l3_pt, page_va, caller->asid);
-    caller->move_slot_state[src_ms] = MOVE_SLOT_FREE;
-    caller->move_slot_owner_gen[src_ms] = 0ULL;
-    caller->move_slot_pa[src_ms] = 0ULL;
-    caller->move_slot_va[src_ms] = 0ULL;
-    caller->move_inflight_cnt--;
-    if (trc != AOS_OK) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return trc;
-    }
-    if (dst_slot < ST_ND && dst_ms < 8U) {
-      a64_dom_t *dst = &g_doms[dst_slot];
-      dst->move_slot_state[dst_ms] = MOVE_SLOT_PUBLISHED;
-      dst->move_slot_owner_gen[dst_ms] = dst->dom_gen;
-      dst->move_slot_pa[dst_ms] = moved_pa;
-      dst->move_slot_va[dst_ms] = page_va;
-    } else {
-      /* Unaddressed move: scrub and release immediately so the page is never silently leaked. */
-      memset((void *)(uintptr_t)A64_PA_TO_KVA(moved_pa), 0, A64_PG_SZ);
-    }
-    others = caller->loaded_cpu_mask & ~(1ULL << cpu);
-  }
-
-  int64_t rc = AOS_OK;
-  if (dst_slot < ST_ND) {
-    a64_ipc_entry_t ent = { msg, A64_IPC_SRC_PACK(caller->dom_id, caller->dom_gen), (uint8_t)dst_ms, {0} };
-    rc = aos_a64_ipc_deliver_locked((uint8_t *)&g_doms[dst_slot], sizeof(g_doms[dst_slot]),
-                                    (const uint8_t *)&ent, sizeof(ent),
-                                    is_reply ? (int64_t)caller_slot : -1LL);
+  uint64_t post[8] = {
+    (uint64_t)caller_slot, args[0], args[1], args[2], msg, args[3], page_va,
+    flags | ((trc != AOS_OK) ? 4ULL : 0ULL)
+  };
+  rc = aos_a64_ipc_send_post((uint8_t *)g_doms, sizeof(g_doms), (const uint8_t *)post, sizeof(post));
+  if (trc != AOS_OK) {
+    rc = trc;
   }
   a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_frame_lock);
-  if (others != 0ULL) {
-    a64_gicv3_send_sgi0(others);
+  if (args[4] != 0ULL && trc == AOS_OK) {
+    a64_gicv3_send_sgi0(args[4]);
   }
   if (rc == AOS_OK) {
     a64_cpu_sev();
   }
   return rc;
-}
-
-static uint64_t a64_ipc_pick_rx_va_locked(const a64_dom_t *caller, uint64_t hint_va, uint64_t orig_va) {
-  if (caller == NULL || caller->l3_pt == NULL) {
-    return 0ULL;
-  }
-  uint64_t cands[2] = { hint_va, orig_va };
-  for (uint32_t i = 0U; i < 2U; i++) {
-    uint64_t v = cands[i];
-    if (v >= A64_U_HEAP_LO && v < A64_U_HEAP_HI && (v & (A64_PG_SZ - 1ULL)) == 0ULL) {
-      int64_t cls = a64_mmu_classify_page(caller->l3_pt, v);
-      if (cls == 0LL || cls == -2LL) {
-        return v;
-      }
-    }
-  }
-  for (uint64_t va = A64_U_HEAP_LO; va < A64_U_HEAP_HI; va += A64_PG_SZ) {
-    int64_t cls = a64_mmu_classify_page(caller->l3_pt, va);
-    if (cls == 0LL || cls == -2LL) {
-      return va;
-    }
-  }
-  return 0ULL;
 }
 
 /* Lock-protected IPC receive (blocking=0 for SYS_IPC_RECV, blocking=1 for SYS_IPC_WAIT):
@@ -1319,52 +1110,39 @@ static int64_t a64_ipc_recv_msg(uint32_t cpu, uint32_t caller_slot,
     a64_spin_lock(&g_frame_lock);
     a64_spin_lock(&g_sched_lock);
     a64_dom_t *caller = &g_doms[caller_slot];
-    if (!caller->used || !a64_dom_state_is_live(caller->d_state) ||
-        caller->ipc_closed != 0U || g_percpu[cpu].loaded_gen == 0ULL ||
-        g_percpu[cpu].loaded_gen != caller->dom_gen) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return AOS_ESTALE;
-    }
-    if (want_reply_dom != 0ULL && want_reply_dom == (uint64_t)caller->dom_id) {
-      a64_spin_unlock(&g_sched_lock);
-      a64_spin_unlock(&g_frame_lock);
-      return AOS_EINVAL;
-    }
-    a64_ipc_entry_t ent;
-    if (aos_a64_ipc_dequeue((uint8_t *)caller, sizeof(*caller), (int64_t)want_reply_dom,
-                            (uint8_t *)&ent, sizeof(ent)) == 1LL) {
+    uint64_t ro[5] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    int64_t st = aos_a64_ipc_recv_step((uint8_t *)caller, sizeof(*caller),
+                                       (int64_t)g_percpu[cpu].loaded_gen,
+                                       (int64_t)want_reply_dom, (uint8_t *)ro, sizeof(ro));
+    if (st == 1LL) {
       uint64_t mapped_va = 0ULL;
-      uint64_t mv[2] = {0};
-      if (aos_a64_ipc_claim_rx_move((uint8_t *)caller, sizeof(*caller),
-                                    (int64_t)ent.move_slot_idx, (uint8_t *)mv, sizeof(mv)) == 1LL) {
-        uint64_t dst_va = a64_ipc_pick_rx_va_locked(caller, rx_va_hint, mv[1]);
+      if (ro[2] != 0ULL) {
+        uint64_t dst_va = (caller->l3_pt != NULL)
+                            ? (uint64_t)aos_a64_ipc_pick_rx_va((const uint8_t *)caller->l3_pt,
+                                                               A64_PG_SZ, (int64_t)rx_va_hint, (int64_t)ro[4])
+                            : 0ULL;
         if (dst_va != 0ULL &&
-            a64_mmu_map_page(caller->l3_pt, dst_va, caller->asid, mv[0],
+            a64_mmu_map_page(caller->l3_pt, dst_va, caller->asid, ro[3],
                              A64_PTE_F_USER | A64_PTE_F_W) == AOS_OK) {
           mapped_va = dst_va;
         } else {
-          memset((void *)(uintptr_t)A64_PA_TO_KVA(mv[0]), 0, A64_PG_SZ);
+          (void)aos_a64_memzero_u64((uint8_t *)(uintptr_t)A64_PA_TO_KVA(ro[3]), A64_PG_SZ);
         }
-      }
-      if (caller->d_state == DS_BLOCKED) {
-        caller->d_state = DS_RUNNING;
       }
       a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       if (out_x1 != NULL) {
-        *out_x1 = ent.src_word;
+        *out_x1 = ro[1];
       }
       if (out_x2 != NULL) {
         *out_x2 = mapped_va;
       }
-      return (int64_t)ent.msg;
+      return (int64_t)ro[0];
     }
-
-    if (!blocking) {
+    if (st != AOS_EBUSY || !blocking) {
       a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
-      return AOS_EBUSY;
+      return st;
     }
     caller->d_state = DS_BLOCKED;
 #ifdef A64_HOST_TEST
@@ -1401,78 +1179,42 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
   if (nr < SYS_COUNT) {
     uint32_t cpu = a64_cpu_id();
     uint32_t caller_slot = g_percpu[cpu].loaded_slot;
-    a64_dom_t *caller = (caller_slot < ST_ND) ? &g_doms[caller_slot] : NULL;
     uint64_t caller_gen = 0ULL;
     uint32_t caller_dom_id = 0U;
-    switch (nr) {
-      case SYS_IPC_SEND_MOVE:
-        ret = ((a3 & ~(A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY)) != 0ULL)
-                ? AOS_EINVAL : a64_ipc_send(cpu, caller_slot, a0, a1, a2, a3);
-        break;
-      case SYS_IPC_RECV:
-        ret = a64_ipc_recv_msg(cpu, caller_slot, a0, a1, 0, &out_x1, &out_x2);
-        break;
-      case SYS_IPC_WAIT:
-        ret = a64_ipc_recv_msg(cpu, caller_slot, a0, a1, 1, &out_x1, &out_x2);
-        break;
-      case SYS_BLK_IO:
-        ret = a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id)
-                ? a64_virtio_sys_blk_io(caller_slot, caller_dom_id, caller_gen, a1, a2, a3)
-                : AOS_EPERM;
-        break;
-      case SYS_CAP32_OP:
-        /* Only SpaceEpoch subops (0..2) for live generation-matched files(3); others return AOS_ENOSYS. */
-        ret = (a1 <= 2ULL && a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) &&
-               caller_dom_id == A64_DOM_FILES) ? AOS_OK : AOS_ENOSYS;
-        break;
-      case SYS_FLOOR_OP:
-        /* H1: Require live generation-matched init(2) AND explicit capability authorization. */
-        if (a1 != A64_FLOOR_OP_READ && a1 != A64_FLOOR_OP_ADVANCE) {
-          ret = AOS_EINVAL;
-        } else if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) ||
-                   caller_dom_id != A64_DOM_INIT ||
-                   !a64_cap_permit_for_gen(caller, caller_gen, a0, A64_OBJ_FLOOR,
-                                           (a1 == A64_FLOOR_OP_READ) ? A64_PERM_READ : A64_PERM_ADVANCE)) {
-          ret = AOS_EPERM;
-        } else if (a1 == A64_FLOOR_OP_READ) {
-          a64_spin_lock(&g_permit_lock);
-          a64_spin_lock(&g_sched_lock);
-          ret = g_floor_state.valid ? (int64_t)g_floor_state.floor_ver : AOS_EPERM;
-          a64_spin_unlock(&g_sched_lock);
-          a64_spin_unlock(&g_permit_lock);
-          out_x1 = A64_OUTCOME_CLEAN_NONE;
-        } else {
+    if (nr == SYS_IPC_SEND_MOVE) {
+      ret = ((a3 & ~(A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY)) != 0ULL)
+              ? AOS_EINVAL : a64_ipc_send(cpu, caller_slot, a0, a1, a2, a3);
+    } else if (nr == SYS_IPC_RECV || nr == SYS_IPC_WAIT) {
+      ret = a64_ipc_recv_msg(cpu, caller_slot, a0, a1, (nr == SYS_IPC_WAIT) ? 1 : 0, &out_x1, &out_x2);
+    } else if (nr == SYS_BLK_IO) {
+      ret = a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id)
+              ? a64_virtio_sys_blk_io(caller_slot, caller_dom_id, caller_gen, a1, a2, a3)
+              : AOS_EPERM;
+    } else if (nr == SYS_CAP32_OP || nr == SYS_DOM_IDENT || nr == SYS_FLOOR_OP ||
+               nr == SYS_DOMAIN_SPAWN_CERT || nr == SYS_SVC_READY) {
+      if (nr == SYS_FLOOR_OP && a1 != A64_FLOOR_OP_READ && a1 != A64_FLOOR_OP_ADVANCE) {
+        ret = AOS_EINVAL;
+      } else if (caller_slot >= ST_ND) {
+        ret = (nr == SYS_CAP32_OP) ? AOS_ENOSYS : AOS_EPERM;
+      } else {
+        /* H1: Authorize SpaceEpoch (files=3), FLOOR_OP, and SPAWN_CERT (init=2 + capability) under lock. */
+        a64_spin_lock(&g_permit_lock);
+        a64_spin_lock(&g_sched_lock);
+        uint64_t sargs[4] = {
+          nr, a0, a1, g_floor_state.valid ? g_floor_state.floor_ver : (uint64_t)(-1LL)
+        };
+        ret = aos_a64_svc_auth_plan((uint8_t *)&g_doms[caller_slot], sizeof(g_doms[caller_slot]),
+                                    (int64_t)g_percpu[cpu].loaded_gen, (const uint8_t *)sargs, sizeof(sargs));
+        a64_spin_unlock(&g_sched_lock);
+        a64_spin_unlock(&g_permit_lock);
+        if (ret == -1000LL) {
           ret = a64_floor_advance_commit(&out_x1);
-        }
-        break;
-      case SYS_DOMAIN_SPAWN_CERT:
-        /* H1: Require live generation-matched init(2), SPAWN capability, and un-truncated dom_id. */
-        if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) ||
-            caller_dom_id != A64_DOM_INIT ||
-            !a64_cap_permit_for_gen(caller, caller_gen, a0, A64_OBJ_SPAWN, A64_PERM_SPAWN) ||
-            a1 > 0xffffffffULL || aos_a64_dom_id_allowed((int64_t)a1) != 1LL) {
-          ret = AOS_EPERM;
-        } else {
+        } else if (ret == -1001LL) {
           ret = a64_spawn_certified_domain((uint32_t)a1);
+        } else if (nr == SYS_FLOOR_OP && a1 == A64_FLOOR_OP_READ && ret >= 0LL) {
+          out_x1 = A64_OUTCOME_CLEAN_NONE;
         }
-        break;
-      case SYS_DOM_IDENT:
-        ret = a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id)
-                ? (int64_t)caller_dom_id : AOS_EPERM;
-        break;
-      case SYS_SVC_READY:
-        if (caller_slot < ST_ND) {
-          a64_spin_lock(&g_sched_lock);
-          ret = aos_a64_svc_ready_bump((uint8_t *)&g_doms[caller_slot],
-                                       sizeof(g_doms[caller_slot]), (int64_t)g_percpu[cpu].loaded_gen);
-          a64_spin_unlock(&g_sched_lock);
-        } else {
-          ret = AOS_EPERM;
-        }
-        break;
-      default:
-        ret = AOS_ENOSYS;
-        break;
+      }
     }
   }
   tf->x[0] = (uint64_t)ret;

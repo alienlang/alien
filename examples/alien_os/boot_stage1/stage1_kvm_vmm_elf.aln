@@ -2,7 +2,7 @@
 ;;; and BootMedia population at guest physical address 0x200000 for stage1_kvm_vmm.
 
 (module stage1_kvm_vmm_elf
-  (export read-guest-file load-guest-elf build-aosc-ex build-aosc xor-byte-at populate-boot-media)
+  (export read-guest-file load-guest-elf init-long-mode-pt build-aosc-ex build-aosc xor-byte-at populate-boot-media)
 
   ;; Narrow a bounded exact integer to fixnum i64.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
@@ -128,6 +128,17 @@
             ((>= entry 4194304) -1)
             ((not (load-phdrs img img-len ram (as-fx phoff) phentsz 0 phnum)) -1)
             (t (as-fx entry)))))))
+
+  ;; Initialize 4-level x86-64 long-mode identity page tables in guest RAM (0x2000..0x5FFF) incl. CRB MMIO.
+  (def init-long-mode-pt ((ram int)) -> bool !ffi
+    (ffi-memset (ffi-ptr-add ram 8192) 0 16384)
+    (ffi-write-u64 (ffi-ptr-add ram 8192) 0 12291)
+    (ffi-write-u64 (ffi-ptr-add ram 12288) 0 16387)
+    (ffi-write-u64 (ffi-ptr-add ram 12288) 24 20483)
+    (ffi-write-u64 (ffi-ptr-add ram 16384) 0 131)
+    (ffi-write-u64 (ffi-ptr-add ram 16384) 8 2097283)
+    (ffi-write-u64 (ffi-ptr-add ram 20480) 4016 4273995931)
+    t)
 
   ;; Write the 18-entry BootMedia admission vector at bm + 256 (poisoning floor_svn to 0).
   (def- write-admit-vec ((bm int) (m5-mode i64) (use-rel i64)) -> bool !ffi
