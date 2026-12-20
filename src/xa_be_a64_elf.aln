@@ -1735,7 +1735,7 @@
            (ir2d (xa-be-a64-peep-strip-dead-blks ir2))
            ;; Flag-dead labels of the forward pass's output: that pass drops a label's compare when every incoming edge
            ;; already computed it (`cmp-sig`), so `info`'s flag map would call those labels' live flags dead.
-           (flag-m2 (nth 1 (xa-be-a64-peep-label-info-ex ir2d (map) (map) (map) (map) (map))))
+           (flag-m2 (xa-be-a64-peep-flag-info ir2d))
            (ir3 (xa-be-a64-peep-dce-retarget-ex ir2d flag-m2 call-use-m raw-mv-p)))
       (xa-be-a64-peep-mvclr-opt ir3 sv-m))))
 
@@ -2381,20 +2381,22 @@
   (let ((sp (xa-be-a64-link-split-data rt-data user-data)))
     (xa-be-a64-par-merge-packed-parts code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
 
-;; Count `(cons all-refs uncond-b-refs)` per label across an AArch64 IR list (including inline data label refs).
-(def- xa-be-a64-rot-count-refs (xs all-m b-m)
+;; Count `(list all-refs uncond-b-refs uncond-b-pos)` per label across an AArch64 IR list (including inline data refs).
+(def- xa-be-a64-rot-count-refs (xs (pos i64) all-m b-m b-pos)
   (if (null xs)
-    (cons all-m b-m)
+    (list all-m b-m b-pos)
     (let* ((ins (car xs))
            (op (car ins))
            (tgt (case op
                   ((b b-far bl u64-lbl addr) (cadr ins))
                   ((bcond bcond-far cbz cbz-far cbnz cbnz-far adr-lbl adr-lbl-add adr-ldr-x) (nth 2 ins))
                   ((tbz tbz-far tbnz tbnz-far adr-str-x) (nth 3 ins))
-                  (else nil))))
-      (xa-be-a64-rot-count-refs (cdr xs)
+                  (else nil)))
+           (is-b (and (eq op 'b) (not (null tgt)))))
+      (xa-be-a64-rot-count-refs (cdr xs) (fx+ pos 1)
         (if (null tgt) all-m (put all-m tgt (fx+ (if (has all-m tgt) (get all-m tgt) 0) 1)))
-        (if (and (eq op 'b) (not (null tgt))) (put b-m tgt (fx+ (if (has b-m tgt) (get b-m tgt) 0) 1)) b-m)))))
+        (if is-b (put b-m tgt (fx+ (if (has b-m tgt) (get b-m tgt) 0) 1)) b-m)
+        (if is-b (put b-pos tgt pos) b-pos)))))
 
 ;; True when `ins` is a side-effect-free single-instruction flag setter safe to rotate to a loop back-edge.
 (def- xa-be-a64-rot-cmp-p (ins)
@@ -2409,13 +2411,6 @@
 ;; True when `op` is an unconditional terminator so the next `(lbl ...)` is NOT entered by fallthrough.
 (def- xa-be-a64-rot-uncond-term-p (op) (case op ((b b-far br ret brk) t) (else nil)))
 
-;; True when `xs` contains `(b tgt)` later in the IR list (ensures `tgt` is a genuine loop back-edge).
-(def- xa-be-a64-rot-has-b-after-p (xs tgt)
-  (cond
-    ((null xs) nil)
-    ((and (eq (car (car xs)) 'b) (equal (cadr (car xs)) tgt)) t)
-    (t (xa-be-a64-rot-has-b-after-p (cdr xs) tgt))))
-
 ;; True when `lh` is a single-pred local loop header referenced solely by one unconditional `(b lh)` back-edge.
 (def- xa-be-a64-rot-hdr-ok-p (lh all-refs b-refs)
   (and (xa-be-x64-peep-local-lbl-p lh) (has all-refs lh) (fx= (get all-refs lh) 1) (has b-refs lh)
@@ -2423,7 +2418,7 @@
 
 ;; Rotate single-pred top-tested loops into bottom-tested form: handles both `CMP + bcond` and 1-insn
 ;; `cbz`/`cbnz`/`tbz`/`tbnz` headers in shrink-wrapped `(b Lb) (lbl Lh) ... (lbl Lb)` and fallthrough forms.
-(def- xa-be-a64-rot-collect (xs all-refs b-refs rot-m acc)
+(def- xa-be-a64-rot-collect (xs (pos i64) all-refs b-refs b-pos rot-m acc)
   (if (null xs)
     (cons (reverse acc) rot-m)
     (let ((ins (car xs)) (r1 (cdr xs)))
@@ -2440,7 +2435,7 @@
                 (lb (cadr ins))
                 (inv-cc (xa-be-a64-invert-cc (nth 1 br-ins)))
                 (lx (nth 2 br-ins)))
-           (xa-be-a64-rot-collect (cdr (cddr r1)) all-refs b-refs
+           (xa-be-a64-rot-collect (cdr (cddr r1)) (fx+ pos 4) all-refs b-refs b-pos
              (put rot-m lh (list cmp-ins (list 'bcond inv-cc lb) (list 'b lx))) acc)))
         ((and (eq (car ins) 'b) (pairp r1) (eq (car (car r1)) 'lbl)
               (xa-be-a64-rot-hdr-ok-p (cadr (car r1)) all-refs b-refs) (pairp (cdr r1))
@@ -2453,20 +2448,20 @@
                 (lb (cadr ins))
                 (inv (xa-be-a64-peep-invert-br br-ins lb))
                 (lx (xa-be-a64-peep-br-tgt br-ins)))
-           (xa-be-a64-rot-collect (cddr r1) all-refs b-refs (put rot-m lh (list inv (list 'b lx))) acc)))
+           (xa-be-a64-rot-collect (cddr r1) (fx+ pos 3) all-refs b-refs b-pos (put rot-m lh (list inv (list 'b lx))) acc)))
         ((and (eq (car ins) 'lbl) (pairp acc) (not (xa-be-a64-rot-uncond-term-p (car (car acc))))
               (xa-be-a64-rot-hdr-ok-p (cadr ins) all-refs b-refs)
               (pairp r1) (xa-be-a64-rot-cmp-p (car r1))
               (pairp (cdr r1)) (eq (car (cadr r1)) 'bcond)
               (let ((cc (nth 1 (cadr r1))) (lh (cadr ins)))
                 (and (not (equal cc "al")) (not (equal cc "nv")) (not (equal lh (nth 2 (cadr r1))))
-                     (xa-be-a64-rot-has-b-after-p (cddr r1) lh))))
+                     (fx> (get b-pos lh) (fx+ pos 2)))))
          (let* ((lh (cadr ins))
                 (cmp-ins (car r1))
                 (br-ins (cadr r1))
                 (inv-cc (xa-be-a64-invert-cc (nth 1 br-ins)))
                 (lx (nth 2 br-ins)))
-           (xa-be-a64-rot-collect (cddr r1) all-refs b-refs
+           (xa-be-a64-rot-collect (cddr r1) (fx+ pos 3) all-refs b-refs b-pos
              (put rot-m lh (list cmp-ins (list 'bcond inv-cc lh) (list 'b lx)))
              (cons ins (cons br-ins (cons cmp-ins acc))))))
         ((and (eq (car ins) 'lbl) (pairp acc) (not (xa-be-a64-rot-uncond-term-p (car (car acc))))
@@ -2474,15 +2469,15 @@
               (pairp r1) (xa-be-a64-rot-br1-p (car r1))
               (let ((lh (cadr ins)) (br-ins (car r1)))
                 (and (not (equal lh (xa-be-a64-peep-br-tgt br-ins))) (not (null (xa-be-a64-peep-invert-br br-ins lh)))
-                     (xa-be-a64-rot-has-b-after-p (cdr r1) lh))))
+                     (fx> (get b-pos lh) (fx+ pos 1)))))
          (let* ((lh (cadr ins))
                 (br-ins (car r1))
                 (inv (xa-be-a64-peep-invert-br br-ins lh))
                 (lx (xa-be-a64-peep-br-tgt br-ins)))
-           (xa-be-a64-rot-collect (cdr r1) all-refs b-refs
+           (xa-be-a64-rot-collect (cdr r1) (fx+ pos 2) all-refs b-refs b-pos
              (put rot-m lh (list inv (list 'b lx)))
              (cons ins (cons br-ins acc)))))
-        (t (xa-be-a64-rot-collect r1 all-refs b-refs rot-m (cons ins acc)))))))
+        (t (xa-be-a64-rot-collect r1 (fx+ pos 1) all-refs b-refs b-pos rot-m (cons ins acc)))))))
 
 ;; Substitute rotated `(b Lh)` back-edges using `rot-m` from `xa-be-a64-rot-collect`.
 (def- xa-be-a64-rot-apply (xs rot-m acc)
@@ -2493,11 +2488,20 @@
         (xa-be-a64-rot-apply (cdr xs) rot-m (xa-rev-prepend (get rot-m (cadr ins)) acc))
         (xa-be-a64-rot-apply (cdr xs) rot-m (cons ins acc))))))
 
+;; Zero-alloc gate checking whether `xs` has any unconditional `(b L)` to a local label (required for loop rotation).
+(def- xa-be-a64-rot-has-local-b-p (xs)
+  (cond
+    ((null xs) nil)
+    ((and (eq (car (car xs)) 'b) (xa-be-x64-peep-local-lbl-p (cadr (car xs)))) t)
+    (t (xa-be-a64-rot-has-local-b-p (cdr xs)))))
+
 ;; Rotate eligible single-pred top-tested loops in `ir` into bottom-tested form.
 (def xa-be-a64-rot-run (ir)
-  (let* ((refs (xa-be-a64-rot-count-refs ir (map) (map)))
-         (rc (xa-be-a64-rot-collect ir (car refs) (cdr refs) (map) nil)))
-    (if (fx= (map-len (cdr rc)) 0) ir (xa-be-a64-rot-apply (car rc) (cdr rc) nil))))
+  (if (not (xa-be-a64-rot-has-local-b-p ir))
+    ir
+    (let* ((refs (xa-be-a64-rot-count-refs ir 0 (map) (map) (map)))
+           (rc (xa-be-a64-rot-collect ir 0 (nth 0 refs) (nth 1 refs) (nth 2 refs) (map) nil)))
+      (if (fx= (map-len (cdr rc)) 0) ir (xa-be-a64-rot-apply (car rc) (cdr rc) nil)))))
 
 ;; True when ARMv8 condition `cc` depends only on Z and/or N flags (exact for `tst` vs `and + cmp #0`).
 (def xa-be-a64-pp-zn-cc-p (cc) (or (equal cc "eq") (equal cc "e") (equal cc "ne") (equal cc "mi") (equal cc "pl")))

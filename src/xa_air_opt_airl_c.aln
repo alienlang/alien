@@ -319,7 +319,8 @@
              (t0r (xa-air-opt-l-dm-tag0-blks b1 0 nb lzm-final nil nil)))
         (if (and (null (cdr er)) (null (cdr t0r)))
           fn
-          (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn (car t0r) bi)))))))
+          (let ((dr (xa-air-opt-dce-with-rpo (car t0r) bi nil)))
+            (xa-air-opt-rebuild-fn-bi fn (car dr) bi)))))))
 
 ;;; ============================================================================
 ;;; Post-If-Conversion Pure Straight-Line AIR-L Inliner
@@ -1805,7 +1806,8 @@
         (if (null (cdr r))
           fn
           (let* ((nblks (xa-air-opt-h-merge-blks blocks 0 nb (car r) nil))
-                 (fn1 (xa-air-opt-l-fn-core (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn-bi fn nblks blkidx)))))
+                 (pr (xa-air-opt-prune-unreachable-core nblks blkidx))
+                 (fn1 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn-bi fn (nth 0 pr) (nth 1 pr)))))
             (xa-air-opt-l-ifconv-iter fn1 (fx- left 1))))))))
 
 ;; Public AIR-L pass: convert small pure-ALU diamonds, triangles, and 2-ret diamonds into branchless `l.select`.
@@ -1841,18 +1843,15 @@
       (xa-air-opt-l-af-fresh pfx (fx+ k 1) valtbl used)
       (list nm (fx+ k 1) (put used nm t)))))
 
-;; Build function-wide single-dst SSA definition map `var-name -> inst` across blocks `b..nb-1`.
-(def- xa-air-opt-l-af-fdef-insts (insts i n m)
-  (if (fx>= i n)
-    m
-    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins)))
-      (xa-air-opt-l-af-fdef-insts insts (fx+ i 1) n
-        (if (and (pairp dsts) (null (cdr dsts))) (put m (xa-air-v-dst-name (car dsts)) ins) m)))))
-
-(def xa-air-opt-l-af-fdef-blks (blks b nb m)
-  (if (fx>= b nb)
-    m
-    (let ((insts (xa-air-blk-insts (vec-ref blks b))))
+;; Build function-wide single-dst SSA definition map `var-name -> inst` across blocks `b..nb-1` in place (`!map`).
+(def- xa-air-opt-l-af-fdef-insts ((insts vec) (i i64) (n i64) (m !map)) -> !map
+  (if (fx>= i n) m
+    (let* ((ins (vec-ref insts i)) (dsts (vec-ref ins 1)))
+      (xa-air-opt-l-af-fdef-insts insts (fx+ i 1) n (if (and (pairp dsts) (null (cdr dsts))) (put m (car (car dsts)) ins) m)))))
+;; Build function-wide single-dst SSA definition map `var-name -> inst` across blocks `b..nb-1` in place (`!map`).
+(def xa-air-opt-l-af-fdef-blks ((blks vec) (b i64) (nb i64) (m !map)) -> !map
+  (if (fx>= b nb) m
+    (let ((insts (vec-ref (vec-ref blks b) 4)))
       (xa-air-opt-l-af-fdef-blks blks (fx+ b 1) nb (xa-air-opt-l-af-fdef-insts insts 0 (vec-len insts) m)))))
 
 ;; Match `(var, imm-i)` in either order of binary `args`; returns `(cons var-name imm-val)` or nil.
@@ -2373,35 +2372,30 @@
                    blk)))
       (xa-air-opt-l-af-inst-blks blks (fx+ b 1) nb (nth 1 r) valtbl (nth 2 r) (nth 3 r) (cons nblk acc) (or chg (nth 4 r))))))
 
-;; Count references to SSA var names inside operand list `ops` (strictly tail-recursive over `blk-ref`/`sw-arm`).
-(def- xa-air-opt-l-af-add-op-uses (ops bid m)
-  (if (null ops)
-    m
-    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
-      (cond
-        ((eq tg 'var)
-         (let* ((vn (xa-air-v-op-arg1 o)) (old (get m vn)))
-           (xa-air-opt-l-af-add-op-uses (cdr ops) bid
-             (put m vn (cond ((null old) bid) ((fx= old bid) bid) (t -1))))))
-        ((eq tg 'blk-ref) (xa-air-opt-l-af-add-op-uses (xa-append-fast (nth 2 o) (cdr ops)) bid m))
-        ((and (eq tg 'sw-arm) (pairp (nth 2 o)) (eq (car (nth 2 o)) 'blk-ref))
-         (xa-air-opt-l-af-add-op-uses (xa-append-fast (nth 2 (nth 2 o)) (cdr ops)) bid m))
-        (t (xa-air-opt-l-af-add-op-uses (cdr ops) bid m))))))
+;; Count references to SSA var names inside operand list `ops` in place (`!map`), skipping no-op puts.
+(def- xa-air-opt-l-af-add-op-uses (ops (bid i64) (m !map)) -> !map
+  (if (null ops) m
+    (let ((o (car ops)) (rem (cdr ops)))
+      (if (not (pairp o)) (xa-air-opt-l-af-add-op-uses rem bid m)
+        (let ((tg (car o)))
+          (cond
+            ((eq tg 'var)
+             (let* ((vn (cadr o)) (old (get m vn)))
+               (xa-air-opt-l-af-add-op-uses rem bid
+                 (cond ((null old) (put m vn bid)) ((or (fx= old bid) (fx= old -1)) m) (t (put m vn -1))))))
+            ((or (eq tg 'blk-ref) (and (eq tg 'sw-arm) (pairp (car (cddr o))) (eq (car (car (cddr o))) 'blk-ref)))
+             (let ((a (car (cddr (if (eq tg 'blk-ref) o (car (cddr o)))))))
+               (xa-air-opt-l-af-add-op-uses (cond ((null a) rem) ((null rem) a) (t (xa-append-fast a rem))) bid m)))
+            (t (xa-air-opt-l-af-add-op-uses rem bid m))))))))
 
-(def- xa-air-opt-l-af-blk-uses-i (insts i n bid m)
-  (if (fx>= i n)
-    m
-    (xa-air-opt-l-af-blk-uses-i insts (fx+ i 1) n bid
-      (xa-air-opt-l-af-add-op-uses (xa-air-inst-args (vec-ref insts i)) bid m))))
-
-;; Map each used var to its sole using block index, or `-1` if used in multiple blocks.
-(def xa-air-opt-l-af-var-ublk (blks b nb m)
-  (if (fx>= b nb)
-    m
-    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (m1 (xa-air-opt-l-af-blk-uses-i insts 0 (vec-len insts) b m))
-           (m2 (if (null tm) m1 (xa-air-opt-l-af-add-op-uses (xa-air-term-args tm) b m1))))
-      (xa-air-opt-l-af-var-ublk blks (fx+ b 1) nb m2))))
+;; Accumulates per-block SSA variable uses across `insts[i..n)` into in-place `!map` `m`.
+(def- xa-air-opt-l-af-blk-uses-i ((insts vec) (i i64) (n i64) (bid i64) (m !map)) -> !map
+  (if (fx>= i n) m (xa-air-opt-l-af-blk-uses-i insts (fx+ i 1) n bid (xa-air-opt-l-af-add-op-uses (vec-ref (vec-ref insts i) 3) bid m))))
+;; Map each used var to its sole using block index, or `-1` if used in multiple blocks (in-place `!map`).
+(def xa-air-opt-l-af-var-ublk ((blks vec) (b i64) (nb i64) (m !map)) -> !map
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blks b)) (insts (vec-ref blk 4)) (tm (vec-ref blk 5)) ((m1 !map) (xa-air-opt-l-af-blk-uses-i insts 0 (vec-len insts) b m)))
+      (xa-air-opt-l-af-var-ublk blks (fx+ b 1) nb (if (null tm) m1 (xa-air-opt-l-af-add-op-uses (vec-ref tm 2) b m1))))))
 
 ;; Verify all instructions in block `bid` are pure bit-test ops whose defs are never used outside `bid`.
 (def- xa-air-opt-l-af-pure-local-p (insts i n bid ublk)
@@ -2572,7 +2566,9 @@
         (if (null (cdr r))
           (list fn fdef ic ub)
           (let* ((nblks (xa-air-opt-h-merge-blks blks 0 nb (car r) nil))
-                 (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn-bi fn nblks bi)))))
+                 (pr (xa-air-opt-prune-unreachable-with-rpo nblks bi nil))
+                 (dr (xa-air-opt-dce-after-prune pr nil))
+                 (fn1 (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr))))
             (xa-air-opt-l-af-btbr-iter fn1 (fx- left 1) nil)))))))
 
 ;; Match a block's final `br` as `(list scrut-var key-imm arm-ref next-ref cond-name)` for 4A.5, or nil.
@@ -2745,7 +2741,10 @@
                  (all-b (if (null (nth 2 bt))
                           base
                           (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-l-small-vec-push base 0 (vec-len base) nil)) (reverse (nth 2 bt))))))
-                 (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn all-b)))))
+                 (rb (xa-air-opt-rb-renum-blks all-b 0 (vec-len all-b) nil (map) nil))
+                 (pr (xa-air-opt-prune-unreachable-with-rpo (car rb) (cdr rb) nil))
+                 (dr (xa-air-opt-dce-after-prune pr nil))
+                 (fn1 (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr))))
             (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1) nil nil nil)))))))
 
 ;; Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
@@ -2800,7 +2799,8 @@
              (vt (xa-air-fn-valtbl fn))
              (r1 (xa-air-opt-l-af-inst-blks blks 0 nb fdef vt 0 (map) nil nil))
              (fn1 (if (nth 1 r1)
-                    (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn (nth 0 r1) (xa-air-fn-blkidx fn)))
+                    (let ((dr (xa-air-opt-dce-with-rpo (nth 0 r1) (xa-air-fn-blkidx fn) nil)))
+                      (xa-air-opt-rebuild-fn-bi fn (car dr) (xa-air-fn-blkidx fn)))
                     fn))
              (br (xa-air-opt-l-af-btbr-iter fn1 4 (if (eq fn1 fn) fdef nil)))
              (fn2 (nth 0 br))

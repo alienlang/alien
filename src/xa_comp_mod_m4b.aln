@@ -1706,6 +1706,13 @@
              (on-p (xa-on-cmod-on-p cmodp))
              (rh1 (cond
                     (inline-p (xa-on-ret (xa-air-opt-h-known-clo-local hfuncs0) nil on-p))
+                    ((and (not (null o1-ctx)) (eq (nth 3 o1-ctx) 'jit))
+                     (let* ((room (fx/ (fx* 60 (fx+ (xa-air-m4b-fns-insts hfuncs0 0) 200)) 1000))
+                            (p1 (xa-air-m4b-thin-pass-on hfuncs0 (nth 0 o1-ctx) (nth 1 o1-ctx) t room nil nil (map) 'o1-ch on-p nil))
+                            (mic (nth 4 o1-ctx))
+                            (p2 (if (fx= (map-len mic) 0) p1
+                                  (xa-air-m4b-thin-pass-on (nth 0 p1) mic (nth 5 o1-ctx) nil (fx/ room 3) (nth 2 p1) nil (map) 'o1-ch on-p (nth 3 p1)))))
+                       (xa-on-ret (nth 0 p2) (if (and on-p (nth 2 p2)) (nth 3 p2) nil) on-p)))
                     ((not (null o1-ctx)) (xa-air-m4b-o1-chunk-opt-on hfuncs0 o1-ctx data-kinds on-p))
                     (t (xa-on-ret hfuncs0 nil on-p))))
              (hfuncs1 (xa-on-v rh1 on-p))
@@ -2238,18 +2245,20 @@
 ;;; -O1 Tiny Trap-Free Closed-World Leaf Inliner & Parallel Fused Chunk Helpers
 ;;; ----------------------------------------------------------------------------
 
-;; Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
-;; in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
-;; <= 12 AST nodes) -> -1.
-(def- xa-air-m4b-o1-leaf-ast-loop (names funs utbl privs acc)
+;; Fast AST screen for `-O1` tiny leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit in
+;; <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
+;; <= 12 AST nodes, or <= 16 when `jit-p`) -> -1.
+(def- xa-air-m4b-o1-leaf-ast-loop (names funs utbl privs jit-p acc)
   (if (null names) acc
     (let* ((name (car names)) (priv-p (xa-sb-has-p name privs)) (rec (xa-sb-get-val name funs)) (body (nth 3 rec))
-           (max-ar (if priv-p 6 4)) (max-nd (if priv-p 20 12))
-           (cost (if (and (numberp (nth 1 rec)) (fx<= (nth 1 rec) max-ar) (pairp body) (null (cdr body))
-                          (fx<= (xa-air-expr-weight-loop body 0 (fx+ max-nd 1)) max-nd)
-                          (not (xa-uq-fn-has-uparam-p name utbl)))
+           (max-ar (cond (jit-p 1) (priv-p 6) (t 4))) (max-nd (cond (jit-p 16) (priv-p 20) (t 12)))
+           (max-w (if jit-p 26 max-nd))
+           (cost (if (and (numberp (nth 1 rec)) (if jit-p (fx= (nth 1 rec) 1) (fx<= (nth 1 rec) max-ar)) (pairp body) (null (cdr body))
+                          (fx<= (xa-air-expr-weight-loop body 0 (fx+ max-w 1)) max-w)
+                          (not (xa-uq-fn-has-uparam-p name utbl))
+                          (or (not jit-p) (and (not (xa-air-rt-jit-fn-name-p name)) (not (xa-fp-std-hook-p name)))))
                    (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
-      (xa-air-m4b-o1-leaf-ast-loop (cdr names) funs utbl privs
+      (xa-air-m4b-o1-leaf-ast-loop (cdr names) funs utbl privs jit-p
         (if (and cost (fx= (nth 1 cost) 0) (fx= (nth 2 cost) 0) (fx<= (car cost) max-nd))
           (put acc name (if priv-p 0 -1)) acc)))))
 
@@ -2257,7 +2266,7 @@
 (def xa-air-m4b-o1-inline-plan (cmod)
   (let* ((names (xa-cmod-xcmfunord cmod)) (exports (xa-air-l-rcc-name-set (xa-cmod-xcmexports cmod) nil))
          (privs (xa-air-l-rcc-name-set (xa-air-m4b-inline-private names (xa-cmod-xcmlocals cmod) exports nil) nil)))
-    (if (null names) (map) (xa-air-m4b-o1-leaf-ast-loop names (xa-cmod-xcmfuns cmod) (xa-cmod-utbl cmod) privs (map)))))
+    (if (null names) (map) (xa-air-m4b-o1-leaf-ast-loop names (xa-cmod-xcmfuns cmod) (xa-cmod-utbl cmod) privs nil (map)))))
 
 ;; Return the first operand of `ve`'s defining instruction in `blocks`, or nil for params/phis/empty/out-of-bounds.
 (def- xa-air-m4b-o1-def-a0 (ve blocks)
@@ -2481,11 +2490,49 @@
       (xa-air-m4b-rmv-allow-omap (cdr keys) omap rmv-excl
         (if (and (stringp w) (not (has rmv-excl w))) (put acc k w) acc)))))
 
-;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
-;; and optionally (`do-rmv-p`) co-locate each independent `_rmv` connected component across balanced LPT buckets.
+;; True when no operand in `ops` (recursing into `blk-ref`/`sw-arm`) carries a static data/string/symbol/f64 label.
+(def- xa-air-m4b-jit-nodata-p (ops)
+  (if (null ops) t
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
+      (cond
+        ((or (eq tg 'imm-data) (eq tg 'imm-str) (eq tg 'imm-sym) (eq tg 'imm-quote) (eq tg 'imm-f)) nil)
+        ((eq tg 'blk-ref) (xa-air-m4b-jit-nodata-p (xa-append-fast (nth 2 o) (cdr ops))))
+        ((eq tg 'sw-arm) (xa-air-m4b-jit-nodata-p (cons (nth 2 o) (cdr ops))))
+        (t (xa-air-m4b-jit-nodata-p (cdr ops)))))))
+
+;; True when every instruction in `insts` is a pure 0-call, 0-safepoint, data-free accessor/predicate/fixnum op.
+(def- xa-air-m4b-jit-leaf-insts-p (insts i n)
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+      (and (xa-set-has op " h.const h.is h.refine h.null? h.truthy? h.not h.eq h.pair? h.vec? h.num? h.fix? h.sym? h.str? h.map? h.bool? h.f64? h.i64-vec? h.f64-vec? h.i32-vec? h.f32-vec? h.u8-vec? h.clo? h.car h.cdr h.vec.len h.str.len h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq ")
+           (xa-air-m4b-jit-nodata-p args) (xa-air-m4b-jit-leaf-insts-p insts (fx+ i 1) n)))))
+
+;; True when every block of `fn` passes `xa-air-m4b-jit-leaf-insts-p` with non-trapping data-free terminators.
+(def- xa-air-m4b-jit-leaf-blks-p (blocks b nb)
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term)))))
+      (and (or (equal top "ret") (equal top "jump") (equal top "br") (equal top "switch"))
+           (xa-air-m4b-jit-nodata-p (xa-air-term-args term)) (xa-air-m4b-jit-leaf-insts-p iv 0 (vec-len iv))
+           (xa-air-m4b-jit-leaf-blks-p blocks (fx+ b 1) nb)))))
+
+;; Filter normalized AIR-H candidates into `(all . micro)` for `pre-jit-p` self-inlining (0-call `nb<=5,ni<=8`; micro `nb<=3,ni<=4`).
+(def- xa-air-m4b-jit-leaf-cands (names cands all micro)
+  (if (null names) (cons all micro)
+    (let* ((nm (car names)) (fn (get cands nm)) (bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (ni (xa-air-opt-h-inline-count-insts-blks bs 0 nb 0))
+           (ok (and (fx<= nb 5) (fx<= ni 8) (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
+                    (xa-air-m4b-o1-trapfree-params-p (xa-air-fn-params fn)) (xa-air-m4b-jit-leaf-blks-p bs 0 nb)))
+           (mic-p (and ok (fx<= nb 3) (fx<= ni 4))))
+      (xa-air-m4b-jit-leaf-cands (cdr names) cands (if ok (put all nm fn) all) (if mic-p (put micro nm fn) micro)))))
+
+;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny leaf defs (with `base-did = 0`) and
+;; optionally (`do-rmv-p` = `t`) co-locate `_rmv` components; `do-rmv-p` = `'jit` selects data-free pure accessor leaves.
 ;; Returns `(list u-chunks has-rmv-chunks o1-leaves o1-micro leaf-data u-allows)`.
 (def xa-air-m4b-o1-par-prep-opts (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks do-rmv-p)
-  (let* ((plan0 (xa-air-m4b-o1-inline-plan cmod0))
+  (let* ((jit-p (eq do-rmv-p 'jit))
+         (rmv-p (and (not jit-p) (not (null do-rmv-p))))
+         (plan0 (if jit-p
+                  (xa-air-m4b-o1-leaf-ast-loop (xa-cmod-xcmfunord cmod0) (xa-cmod-xcmfuns cmod0) (xa-cmod-utbl cmod0) nil t (map))
+                  (xa-air-m4b-o1-inline-plan cmod0)))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) fn-sigs plan0)))
          (ldefs (if (fx= (map-len plan) 0) nil (xa-air-m4b-filter-defs defs plan nil)))
          (lres (if (null ldefs) (list (map) (map) nil)
@@ -2494,10 +2541,11 @@
                      (let* ((lfns (car (cdr lr))) (ldata (cdr (cdr lr)))
                             (ldk (xa-air-opt-h-inline-build-data-kinds ldata (map)))
                             (c0 (xa-air-m4b-inline-air-candidates lfns plan fn-sigs ldk (xa-air-l-build-fn-map lfns (map)) (map)))
-                            (cp (if (fx= (map-len c0) 0) (cons (map) (map))
-                                  (xa-air-m4b-o1-leaf-cands (map-keys c0) c0 plan (map) (map)))))
-                       (list (car cp) (cdr cp) (if (fx= (map-len (car cp)) 0) nil ldata)))))))
-         (rmv-w (if do-rmv-p (xa-air-m4b-rmv-def-workers defs (map)) (map)))
+                            (cp (cond ((fx= (map-len c0) 0) (cons (map) (map)))
+                                      (jit-p (xa-air-m4b-jit-leaf-cands (map-keys c0) c0 (map) (map)))
+                                      (t (xa-air-m4b-o1-leaf-cands (map-keys c0) c0 plan (map) (map))))))
+                       (list (car cp) (cdr cp) (if (or jit-p (fx= (map-len (car cp)) 0)) nil ldata)))))))
+         (rmv-w (if rmv-p (xa-air-m4b-rmv-def-workers defs (map)) (map)))
          (omap (if (fx= (map-len rmv-w) 0) (map) (xa-air-m4b-rmv-owner-map (map-keys fn-sigs) fn-sigs rmv-w (map))))
          (rmv-excl (if (fx= (map-len omap) 0) (map) (xa-air-m4b-top-rmv-excl top-defs omap (map))))
          (omap-ok (cond ((fx= (map-len omap) 0) (map)) ((fx= (map-len rmv-excl) 0) omap)

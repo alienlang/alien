@@ -920,17 +920,21 @@
                (call "rt_w2s_qs_pf_kick") (mov-rr 4 3) (pop 0) (mov-gsr 224 0) (lea-rip 3 "xa_qs_state")
                (label ".Lxa_qs_retry0") (mov-ri 8 0)
                (label ".Lxa_qs_retry") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_out")
+               (mov-rm 0 3 8) (test-rr 0 0) (jcc "ne" ".Lxa_qs_spin")
                (mov-ri 0 0) (mov-ri 1 1) (lock-cmpxchg-mr 3 8 1) (jcc "ne" ".Lxa_qs_spin")
                (label ".Lxa_qs_have") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_unlock")
                (call "xa_qs_fix") (mov-ri 0 1) (mov-mr 3 0 0)
                (label ".Lxa_qs_unlock") (mov-ri 0 0) (mov-mr 3 8 0) (jmp ".Lxa_qs_out")
                (label ".Lxa_qs_spin") (cmp-ri 0 2) (jcc "ne" ".Lxa_qs_pause")
-               (add-ri 8 1) (cmp-ri 8 256) (jcc "b" ".Lxa_qs_pause") (mov-ri 8 0)
-               (mov-rm 7 3 16) (mov-rr 9 7) (and-ri 9 3) (cmp-ri 9 3) (jcc "ne" ".Lxa_qs_yield")
-               (shr-ri 7 2) (test-rr 7 7) (jcc "le" ".Lxa_qs_yield")
+               (add-ri 8 1) (cmp-ri 8 512) (jcc "b" ".Lxa_qs_pause") (mov-ri 8 0)
+               (mov-rm 7 3 16) (mov-rr 9 7) (and-ri 9 3) (cmp-ri 9 3) (jcc "ne" ".Lxa_qs_wait")
+               (shr-ri 7 2) (test-rr 7 7) (jcc "le" ".Lxa_qs_wait")
                (mov-ri 6 0) (mov-ri 2 2147483649) (mov-ri 10 0) (mov-ri 0 61) (syscall)
                (cmp-ri 0 0) (jcc "g" ".Lxa_qs_reclaim") (cmp-ri 0 -10) (jcc "e" ".Lxa_qs_reclaim")
-               (label ".Lxa_qs_yield") (mov-ri 0 24) (syscall) (jmp ".Lxa_qs_retry")
+               (label ".Lxa_qs_wait")
+               (sub-ri 4 16) (mov-ri 0 0) (mov-mr 4 0 0) (mov-ri 0 5000000) (mov-mr 4 8 0)
+               (mov-rr 7 3) (mov-ri 6 128) (mov-ri 2 0) (mov-rr 10 4) (mov-ri 8 0) (mov-ri 9 0) (mov-ri 0 202) (syscall)
+               (add-ri 4 16) (mov-ri 8 0) (jmp ".Lxa_qs_retry")
                (label ".Lxa_qs_reclaim") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_out")
                (mov-ri 0 2) (mov-ri 1 1) (lock-cmpxchg-mr 3 8 1) (jcc "e" ".Lxa_qs_have") (jmp ".Lxa_qs_retry")
                (label ".Lxa_qs_pause") (pause) (jmp ".Lxa_qs_retry")
@@ -939,10 +943,11 @@
     (xa-qs-fix-ir-opts a0 t)))
 
 ;; Background `xa_qs_fix` launcher for large unified-JIT hosts (`ncells >= 65536`): after `rt_freeze_const_globals`,
-;; on `--out-elf`/`--out-elf-hex` compile runs, pre-acquires `[xa_qs_state+8]=2`, allocates a 64 KiB-aligned stack,
-;; spawns one `CLONE_VM` child, and publishes `(pid << 2) | 3` into `[xa_qs_state+16]` so `xa_qs_chk` can detect
-;; owner death (`SIGKILL`/fault) via `wait4` and reclaim. Child mirrors `rt_w1s_helper_main` FD/signal/fault hygiene
-;; and unpacks `xa_qs_cells` directly via `xa_qs_fix` (never touching `%gs:` TC) before exiting via `rt_w1s_helper_exit`.
+;; on `--out-elf`/`--out-elf-hex` compile runs, pre-acquires `[xa_qs_state+8]=2`, allocates a 16 KiB stack (zero
+;; alignment-trim `munmap`s), spawns one `CLONE_VM` child, and publishes `(pid << 2) | 3` into `[xa_qs_state+16]` so
+;; `xa_qs_chk` can detect owner death (`SIGKILL`/fault) via `wait4` and reclaim. Child hints `MADV_HUGEPAGE` on the
+;; 2 MiB-aligned interior of `xa_qs_cells`, unpacks via `xa_qs_fix` (preserving `%r13`), wakes waiters via `futex`,
+;; and unmaps its 16 KiB stack (`SYS_munmap(%r13, 16384)`) before `SYS_exit(0)` on both normal and fault exit.
 (def xa-qs-bg-kick-ir (active-p acc)
   (if (not active-p)
     (xa-asm acc (label "xa_qs_bg_kick") (ret))
@@ -956,17 +961,12 @@
       (lea-rip 3 "xa_qs_state") (mov-ri 0 1) (mov-ri 1 2)
       (lock-cmpxchg-mr 3 16 1) (jcc "ne" ".Lxa_qs_bg_done")
       (mov-ri 0 0) (mov-ri 1 2) (lock-cmpxchg-mr 3 8 1) (jcc "ne" ".Lxa_qs_bg_fail_pf")
-      (mov-ri 7 0) (mov-ri 6 131072) (mov-ri 2 3) (mov-ri 10 34) (mov-ri 8 -1) (mov-ri 9 0) (mov-ri 0 9) (syscall)
+      (mov-ri 7 0) (mov-ri 6 16384) (mov-ri 2 3) (mov-ri 10 34) (mov-ri 8 -1) (mov-ri 9 0) (mov-ri 0 9) (syscall)
       (cmp-ri 0 0) (jcc "le" ".Lxa_qs_bg_fail_lk")
-      (mov-rr 12 0) (mov-rr 13 0) (add-ri 13 65535) (and-ri 13 -65536)
-      (cmp-rr 13 12) (jcc "be" ".Lxa_qs_bg_nh")
-      (mov-rr 7 12) (mov-rr 6 13) (sub-rr 6 12) (mov-ri 0 11) (syscall)
-      (label ".Lxa_qs_bg_nh") (mov-rr 7 13) (add-ri 7 65536) (mov-rr 6 12) (add-ri 6 131072) (sub-rr 6 7)
-      (cmp-ri 6 0) (jcc "le" ".Lxa_qs_bg_nt") (mov-ri 0 11) (syscall)
-      (label ".Lxa_qs_bg_nt") (mov-rr 6 13) (add-ri 6 65520) (mov-mr 6 0 13)
+      (mov-rr 13 0) (mov-rr 6 13) (add-ri 6 16368)
       (mov-ri 7 256) (mov-ri 2 0) (mov-ri 10 0) (mov-ri 8 0) (mov-ri 0 56) (syscall)
       (cmp-ri 0 0) (jcc "e" ".Lxa_qs_bg_child") (jcc "g" ".Lxa_qs_bg_par")
-      (mov-rr 7 13) (mov-ri 6 65536) (mov-ri 0 11) (syscall)
+      (mov-rr 7 13) (mov-ri 6 16384) (mov-ri 0 11) (syscall)
       (label ".Lxa_qs_bg_fail_lk") (mov-ri 0 0) (mov-mr 3 8 0)
       (label ".Lxa_qs_bg_fail_pf") (mov-ri 0 1) (mov-mr 3 16 0) (jmp ".Lxa_qs_bg_done")
       (label ".Lxa_qs_bg_par") (shl-ri 0 2) (or-ri 0 3) (mov-mr 3 16 0)
@@ -985,11 +985,20 @@
       (cmp-ri 12 11) (jcc "e" ".Lxa_qs_bg_sn") (cmp-ri 12 19) (jcc "e" ".Lxa_qs_bg_sn")
       (mov-rr 7 12) (mov-rr 6 4) (mov-ri 2 0) (mov-ri 10 8) (mov-ri 0 13) (syscall)
       (label ".Lxa_qs_bg_sn") (add-ri 12 1) (cmp-ri 12 31) (jcc "le" ".Lxa_qs_bg_sl")
-      (lea-rip 0 "rt_w1s_helper_fault") (mov-mr 4 0 0) (mov-mr 4 16 0) (mov-ri 0 67108864) (mov-mr 4 8 0)
+      (lea-rip 0 ".Lxa_qs_bg_exit") (mov-mr 4 0 0) (mov-mr 4 16 0) (mov-ri 0 67108864) (mov-mr 4 8 0)
       (mov-ri 7 11) (mov-rr 6 4) (mov-ri 2 0) (mov-ri 10 8) (mov-ri 0 13) (syscall)
       (mov-ri 7 7) (mov-rr 6 4) (mov-ri 2 0) (mov-ri 10 8) (mov-ri 0 13) (syscall)
-      (add-ri 4 32) (call "xa_qs_fix") (mov-ri 0 1) (mov-mr 3 0 0) (mov-ri 0 0) (mov-mr 3 8 0)
-      (mov-rr 7 13) (jmp "rt_w1s_helper_exit"))))
+      (add-ri 4 32)
+      (lea-rip 7 "xa_qs_cells") (mov-rm 6 3 40) (add-rr 6 7)
+      (add-ri 7 2097151) (and-ri 7 -2097152) (and-ri 6 -2097152)
+      (sub-rr 6 7) (cmp-ri 6 0) (jcc "le" ".Lxa_qs_bg_nomadv")
+      (mov-ri 2 14) (mov-ri 0 28) (syscall)
+      (label ".Lxa_qs_bg_nomadv")
+      (call "xa_qs_fix") (mov-ri 0 1) (mov-mr 3 0 0) (mov-ri 0 0) (mov-mr 3 8 0)
+      (mov-rr 7 3) (mov-ri 6 129) (mov-ri 2 2147483647) (mov-ri 10 0) (mov-ri 8 0) (mov-ri 9 0) (mov-ri 0 202) (syscall)
+      (label ".Lxa_qs_bg_exit")
+      (mov-rr 7 13) (mov-ri 6 16384) (mov-ri 0 11) (syscall)
+      (xor-rr 7 7) (mov-ri 0 60) (syscall))))
 
 ;;; ============================================================================
 ;;; x86-64 BMI1/BMI2 Hardware-Accelerated LEB128 / ZigZag Varint Leaves (W12A)
