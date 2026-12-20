@@ -715,22 +715,47 @@
              ((o1 !f64-vec) (store-blk4 o0 x b 4)))
         (store-blk4 o1 x b 0))))
 
-  ;; Direct nogc 10-lane drift (inlined into hmc-sample-10! with direct finiteness branch , zero cmovne/eq overhead!).
-  (def- drift-10! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64)) -> f64-vec
-    (let* ((_q (f64-vec-ref q 9))
-           (q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref xq 9)))
-           (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref xq 8)))
-           ((q0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8)))
-      (drift-blk4 q0 xq v eps 4 (f64+ q8 q9) q1 a1
-        (drift-blk4 q1 xq v eps 0 a1 q2 a2 (if (fin-p a2) q2 xq)))))
+  ;; Out-of-line frameless nogc PTW 10-lane drift (1 wr check instead of 10, zero rt_fbip_f64_vec_set in hmc-sample-10!).
+  ;; Returns the drifted q vector when all 10 lanes are finite, or xq as sentinel to trigger drift-check-cold!.
+  (def- drift-10-pwf! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64) (flag i64)) -> f64-vec
+    (if (fx< flag 0) (drift-10-pwf! q xq v eps 0)
+      (let* ((_q (f64-vec-ref q 9)) (_v (f64-vec-ref v 9)) (_x (f64-vec-ref xq 9))
+             (q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref xq 9)))
+             (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref xq 8)))
+             ((o0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8))
+             (a89 (f64+ q8 q9))
+             (q7 (f64+ (f64* (f64-vec-ref v 7) eps) (f64-vec-ref xq 7)))
+             (q6 (f64+ (f64* (f64-vec-ref v 6) eps) (f64-vec-ref xq 6)))
+             (q5 (f64+ (f64* (f64-vec-ref v 5) eps) (f64-vec-ref xq 5)))
+             (q4 (f64+ (f64* (f64-vec-ref v 4) eps) (f64-vec-ref xq 4)))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o0 7 q7) 6 q6) 5 q5) 4 q4))
+             (a47 (f64+ (f64+ q4 q5) (f64+ q6 q7)))
+             (q3 (f64+ (f64* (f64-vec-ref v 3) eps) (f64-vec-ref xq 3)))
+             (q2 (f64+ (f64* (f64-vec-ref v 2) eps) (f64-vec-ref xq 2)))
+             (q1 (f64+ (f64* (f64-vec-ref v 1) eps) (f64-vec-ref xq 1)))
+             (q0v (f64+ (f64* (f64-vec-ref v 0) eps) (f64-vec-ref xq 0)))
+             ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 3 q3) 2 q2) 1 q1) 0 q0v))
+             (a03 (f64+ (f64+ q0v q1) (f64+ q2 q3)))
+             (s (f64+ (f64+ a89 a47) a03)))
+        (if (f64< (f64- s s) 1.0) o2 xq))))
 
-  ;; Direct nogc 10-lane interior kick (inlined cleanly into hmc-sample-10! -> 1 wr check, 1 BCE/vec!).
+  ;; Out-of-line frameless nogc PTW 10-lane interior kick (1 wr check instead of 10, zero rt_fbip_f64_vec_set!).
+  (def- kick-10-pwf! ((v !f64-vec) (ng f64-vec) (eps f64) (flag i64)) -> !f64-vec
+    (if (fx< flag 0) (kick-10-pwf! v ng eps 0)
+      (let* ((_v (f64-vec-ref v 9)) (_g (f64-vec-ref ng 9))
+             (u9 (f64+ (f64* (f64-vec-ref ng 9) eps) (f64-vec-ref v 9)))
+             (u8 (f64+ (f64* (f64-vec-ref ng 8) eps) (f64-vec-ref v 8)))
+             ((v0 !f64-vec) (f64-vec-set (f64-vec-set v 9 u9) 8 u8))
+             ((v1 !f64-vec) (kick-blk4 v0 ng eps 4)))
+        (kick-blk4 v1 ng eps 0))))
+
+  ;; Direct nogc 10-lane drift wrapper delegating to PTW drift-10-pwf!.
+  (def- drift-10! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64)) -> f64-vec
+    (drift-10-pwf! q xq v eps 0))
+
+  ;; Direct nogc 10-lane interior kick wrapper delegating to PTW kick-10-pwf!.
   (def- kick-10! ((v !f64-vec) (ng f64-vec) (eps f64)) -> !f64-vec
-    (let* ((u9 (f64+ (f64* (f64-vec-ref ng 9) eps) (f64-vec-ref v 9)))
-           (u8 (f64+ (f64* (f64-vec-ref ng 8) eps) (f64-vec-ref v 8)))
-           ((v0 !f64-vec) (f64-vec-set (f64-vec-set v 9 u9) 8 u8))
-           ((v1 !f64-vec) (kick-blk4 v0 ng eps 4)))
-      (kick-blk4 v1 ng eps 0)))
+    (kick-10-pwf! v ng eps 0))
 
   ;; Direct 10-lane final kick + kinetic energy (exact left-to-right sum, single * 0.5!).
   (def- kk-10 ((v &f64-vec) (g f64-vec) (heps f64)) -> f64
@@ -835,30 +860,13 @@
                 (hmc-warm-gen! cfg nq nl ng1 nh nl0 j (cdr up) (car up)))
               (hmc-warm-gen! cfg nq nl ng1 nh nl0 j eps state)))))))
 
-  ;; Inline 10-lane drift macro: evaluates body with (q qok) without cmovne/eq detour and balanced finiteness tree!
+  ;; Compact 10-lane drift macro calling out-of-line PTW drift-10-pwf! (1 wr check instead of 10, 4x smaller hmc-sample-10!).
   (defmacro drift-10-inline (xq v eps q-out ok-out body)
-    `(let* (((q0# !f64-vec) (f64-vec-make 10 0.0))
-            (_q# (f64-vec-ref q0# 9)) (_v# (f64-vec-ref ,v 9)) (_x# (f64-vec-ref ,xq 9))
-            (q9# (f64+ (f64* (f64-vec-ref ,v 9) ,eps) (f64-vec-ref ,xq 9)))
-            (q8# (f64+ (f64* (f64-vec-ref ,v 8) ,eps) (f64-vec-ref ,xq 8)))
-            ((o0# !f64-vec) (f64-vec-set (f64-vec-set q0# 9 q9#) 8 q8#))
-            (a89# (f64+ q8# q9#))
-            (q7# (f64+ (f64* (f64-vec-ref ,v 7) ,eps) (f64-vec-ref ,xq 7)))
-            (q6# (f64+ (f64* (f64-vec-ref ,v 6) ,eps) (f64-vec-ref ,xq 6)))
-            (q5# (f64+ (f64* (f64-vec-ref ,v 5) ,eps) (f64-vec-ref ,xq 5)))
-            (q4# (f64+ (f64* (f64-vec-ref ,v 4) ,eps) (f64-vec-ref ,xq 4)))
-            ((o1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o0# 7 q7#) 6 q6#) 5 q5#) 4 q4#))
-            (a47# (f64+ (f64+ q4# q5#) (f64+ q6# q7#)))
-            (q3# (f64+ (f64* (f64-vec-ref ,v 3) ,eps) (f64-vec-ref ,xq 3)))
-            (q2# (f64+ (f64* (f64-vec-ref ,v 2) ,eps) (f64-vec-ref ,xq 2)))
-            (q1# (f64+ (f64* (f64-vec-ref ,v 1) ,eps) (f64-vec-ref ,xq 1)))
-            (q0v# (f64+ (f64* (f64-vec-ref ,v 0) ,eps) (f64-vec-ref ,xq 0)))
-            ((o2# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1# 3 q3#) 2 q2#) 1 q1#) 0 q0v#))
-            (a03# (f64+ (f64+ q0v# q1#) (f64+ q2# q3#))))
+    `(let ((q0# (drift-10-pwf! (f64-vec-make 10 0.0) ,xq ,v ,eps 0)))
        (bind (,q-out ,ok-out)
-         (let ((s# (f64+ (f64+ a89# a47#) a03#))) (if (f64< (f64- s# s#) 1.0)
-           (values o2# t)
-           (drift-check-cold! (f64-vec-make 10 0.0) ,xq ,v 0 10 ,eps)))
+         (if (not (eq q0# ,xq))
+           (values q0# t)
+           (drift-check-cold! (f64-vec-make 10 0.0) ,xq ,v 0 10 ,eps))
          ,body)))
 
   ;; Compact unboxed-f64 14-param v-reusing 10D HMC sampler (out-of-line store-10!/rk-kick-from-batch!, inlined drift/kick/kk!).
@@ -877,7 +885,7 @@
               (let ((nlp (car ev)) (ng (cdr ev)))
                 (if (and (f64p nlp) (f64-vecp ng) (fin-p nlp) (fx= 10 (f64-vec-len ng)))
                   (if (fx> left 1)
-                    (hmc-sample-10! (kick-10! v ng eps) out eps clp (fx- ol 1) q target cq cg byb scr zb h l)
+                    (hmc-sample-10! (kick-10-pwf! v ng eps 0) out eps clp (fx- ol 1) q target cq cg byb scr zb h l)
                     (let* ((heps (f64* 0.5 eps))
                            (ke1 (kk-10 v ng heps))
                            (ratio (f64+ (f64- nlp clp) (f64- (f64-vec-ref v 10) ke1)))
