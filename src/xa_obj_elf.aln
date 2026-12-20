@@ -798,10 +798,17 @@
 (def- xa-obj-ro-adv-droffs (droffs off)
   (if (and (pairp droffs) (fx<= (fx+ (car droffs) 8) off)) (xa-obj-ro-adv-droffs (cdr droffs) off) droffs))
 
-;; Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment.
-(def- xa-obj-ro-partition (spans data-str droffs pins pin-hi mod16-m ro-pos da-pos ro-ch da-ch moved-m kept-m kept-ivs end-p data-sz)
+;; True when Mach-O bundle `b` carries 32-byte `.data` alignment provenance (`align32` labels or `'raw`),
+;; requiring mod-32 congruence for kept `.data` spans during rodata splitting.
+(def- xa-obj-ro-data-a32-p (b)
+  (let ((gr (xa-obj-b-gc-roots b)))
+    (and (pairp gr) (or (eq (car gr) 'macho-gc) (eq (car gr) 'macho-al)) (fx> (xa-list-len gr) 3)
+         (let ((di (nth 3 gr))) (and (pairp di) (pairp (cdr di)))))))
+
+;; Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-`dmask+1` congruence & alignment.
+(def- xa-obj-ro-partition (spans data-str droffs pins pin-hi mod16-m ro-pos da-pos ro-ch da-ch moved-m kept-m kept-ivs end-p data-sz dmask)
   (if (null spans)
-    (let* ((end-pad (if end-p (fxand (fx+ (fx- (fxand data-sz 15) (fxand da-pos 15)) 16) 15) 0))
+    (let* ((end-pad (if end-p (fxand (fx+ (fx- (fxand data-sz dmask) (fxand da-pos dmask)) (fx+ dmask 1)) dmask) 0))
            (da-ch1 (if (fx> end-pad 0) (cons (xa-obj-elf-zeros-str end-pad) da-ch) da-ch)))
       (list (if (null ro-ch) "" (bytes-concat (reverse ro-ch))) (if (null da-ch1) "" (bytes-concat (reverse da-ch1)))
             (fx+ da-pos end-pad) moved-m kept-m (apply vec (reverse kept-ivs))))
@@ -813,10 +820,10 @@
         (let* ((ro-al (if (has mod16-m off) (fx+ ro-pos (fxand (fx+ (fx- (fxand off 15) (fxand ro-pos 15)) 16) 15))
                         (xa-obj-elf-align ro-pos (xa-obj-ro-span-align nms off 1))))
                (pad (fx- ro-al ro-pos)) (ch1 (if (fx> pad 0) (cons slice (cons (xa-obj-elf-zeros-str pad) ro-ch)) (cons slice ro-ch))))
-          (xa-obj-ro-partition (cdr spans) data-str dr1 pins1 pin-hi1 mod16-m (fx+ ro-al slen) da-pos ch1 da-ch (put moved-m off ro-al) kept-m kept-ivs end-p data-sz))
-        (let* ((pad (fxand (fx+ (fx- (fxand off 15) (fxand da-pos 15)) 16) 15)) (da-al (fx+ da-pos pad))
+          (xa-obj-ro-partition (cdr spans) data-str dr1 pins1 pin-hi1 mod16-m (fx+ ro-al slen) da-pos ch1 da-ch (put moved-m off ro-al) kept-m kept-ivs end-p data-sz dmask))
+        (let* ((pad (fxand (fx+ (fx- (fxand off dmask) (fxand da-pos dmask)) (fx+ dmask 1)) dmask)) (da-al (fx+ da-pos pad))
                (ch1 (if (fx> pad 0) (cons slice (cons (xa-obj-elf-zeros-str pad) da-ch)) (cons slice da-ch))))
-          (xa-obj-ro-partition (cdr spans) data-str dr1 pins1 pin-hi1 mod16-m ro-pos (fx+ da-al slen) ro-ch ch1 moved-m (put kept-m off da-al) (cons (vec off nxt da-al) kept-ivs) end-p data-sz))))))
+          (xa-obj-ro-partition (cdr spans) data-str dr1 pins1 pin-hi1 mod16-m ro-pos (fx+ da-al slen) ro-ch ch1 moved-m (put kept-m off da-al) (cons (vec off nxt da-al) kept-ivs) end-p data-sz dmask))))))
 ;; Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names.
 (def- xa-obj-ro-remap-syms (defs data-sz da-sz moved-m kept-m ro-set acc)
   (if (null defs) (cons (reverse acc) ro-set)
@@ -876,7 +883,7 @@
                          (pins (if (and (pairp sr) (not (xa-obj-ro-symrun-ok-p spans (car sr) (cdr sr) droffs pins0 0 (cdr r2) t)))
                                  (xa-obj-ro-sort-pins (xa-obj-elf-singletons (cons sr (car r2)) nil))
                                  pins0))
-                         (pr (xa-obj-ro-partition spans data-str droffs pins 0 (cdr r2) 0 0 nil nil (map) (map) nil (nth 2 gc) data-sz))
+                         (pr (xa-obj-ro-partition spans data-str droffs pins 0 (cdr r2) 0 0 nil nil (map) (map) nil (nth 2 gc) data-sz (if (xa-obj-ro-data-a32-p bundle) 31 15)))
                          (ro-str (nth 0 pr)) (da-str (nth 1 pr)))
                     (if (fx= (len ro-str) 0) (cons "" bundle)
                       (let* ((da-sz (nth 2 pr)) (moved-m (nth 3 pr)) (kept-m (nth 4 pr)) (kept-ivs (nth 5 pr))
