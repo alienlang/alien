@@ -387,7 +387,9 @@
   ;; Update one row r of flat Bareiss matrix across columns [j..m) in place: (mat[ro+j]*p0 - r0*mat[po+j]) / prev.
   (def- bareiss-row-flat ((mat (!vec int)) (po i64) (ro i64) (p0 int) (r0 int) (prev int) (j i64) (m i64)) -> (!vec int)
     (if (fx>= j m) mat
-      (let ((v (/ (- (* (vec-ref mat (fx+ ro j)) p0) (* r0 (vec-ref mat (fx+ po j)))) prev)))
+      (let* ((a (vec-ref mat (fx+ ro j)))
+             (num (if (= r0 0) (* a p0) (- (* a p0) (* r0 (vec-ref mat (fx+ po j))))))
+             (v (if (and (fixnump prev) (fx= prev 1)) num (/ num prev))))
         (bareiss-row-flat (put mat (fx+ ro j) v) po ro p0 r0 prev (fx+ j 1) m))))
 
   ;; Update all rows r in [r..nr) below pivot row s in place.
@@ -432,11 +434,14 @@
                          (let ((last (vec-ref (car b) (fx- sz 1))))
                            (q/rat-make (* (cdr b) last) sprod))))))))))))))
 
-  ;; Subtract sum_{j=i+1..n-1} mat[ro+j] * x[j] from acc for flat back substitution.
+  ;; Subtract sum_{j=i+1..n-1} mat[ro+j] * x[j] from acc for flat back substitution, fast-pathing integer x[j].
   (def- back-sub-dot ((mat (vec int)) (ro i64) (j i64) (n i64) (xs (list q/Rat)) (acc q/Rat)) -> q/Rat
     (if (fx>= j n) acc
-      (back-sub-dot mat ro (fx+ j 1) n (cdr xs)
-        (q/rat-sub acc (q/rat-mul (q/rat-from-int (vec-ref mat (fx+ ro j))) (car xs))))))
+      (let* ((xj (car xs)) (mj (vec-ref mat (fx+ ro j)))
+             (acc1 (if (and (q/rat-is-int acc) (q/rat-is-int xj))
+                     (q/rat-from-int (- (q/rat-num acc) (* mj (q/rat-num xj))))
+                     (q/rat-sub acc (q/rat-mul (q/rat-from-int mj) xj)))))
+        (back-sub-dot mat ro (fx+ j 1) n (cdr xs) acc1))))
 
   ;; Back substitution over upper-triangular flat Bareiss matrix [A | B] for right-hand column c (0-based past n).
   (def- back-sub-flat ((mat (vec int)) (n i64) (m i64) (c i64) (i i64) (xs (list q/Rat))) -> (r/Result (list q/Rat) str)
@@ -444,8 +449,11 @@
       (let* ((ro (fx* i m)) (head (vec-ref mat (fx+ ro i)))
              (rhs (vec-ref mat (fx+ ro (fx+ n c))))
              (acc (back-sub-dot mat ro (fx+ i 1) n xs (q/rat-from-int rhs))))
-        (ok-let ((xi (q/rat-div acc (q/rat-from-int head))))
-          (back-sub-flat mat n m c (fx- i 1) (cons xi xs))))))
+        (if (q/rat-is-int acc)
+          (ok-let ((xi (q/rat-make (q/rat-num acc) head)))
+            (back-sub-flat mat n m c (fx- i 1) (cons xi xs)))
+          (ok-let ((xi (q/rat-div acc (q/rat-from-int head))))
+            (back-sub-flat mat n m c (fx- i 1) (cons xi xs)))))))
 
   ;; Store solved column c into column c of flat n x n result cells.
   (def- store-col ((xs (list q/Rat)) (n i64) (c i64) (i i64) (out (!vec q/Rat))) -> (!vec q/Rat)
