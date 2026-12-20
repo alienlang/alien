@@ -190,6 +190,14 @@
              "--out-obj" (sh/path-join wd "mlm_rt_runtime_state.o"))
        nil nil 300))
 
+;; Compile job for the pure-Alien ml_mobile rt_vision_e2e.o (shared across sanitizer tiers).
+(def- mlm-rt-vision-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_vision_e2e.o build"
+       (list "build/alien" "--target" (dbm-host-target) "-O2" "--strict-types" "--caps" "ffi,io"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_vision_e2e.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_vision_e2e.o"))
+       nil nil 300))
+
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
@@ -245,21 +253,22 @@
                                  (cat sdir "/vad_ovf.ampk") "200" "0") (san-env) nil 120)
                       "[PASS] vad-e2e"))))
 
-;; The run checks of one tier's vision harness (diff-ops, SigLIP and CLIP E2E with argument errors, NaN fault).
+;; The run checks of one tier's vision harnesses (white-box diff-ops + pure-Alien SigLIP/CLIP E2E & NaN fault).
 (def- mlm-vision-checks ((wd str) (t0 Tier)) -> (list Check)
   (let ((vh (art wd t0 "ampk_vision_harness"))
+        (ve (art wd t0 "ampk_rt_vision_e2e"))
         (vdir (cat wd "/mlm-vision")))
     (list (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (diff-ops)")
                            (list vh "diff-ops" (cat vdir "/vision_diff.txt")) (san-env) nil 120)
                       "[PASS] vision diff-ops")
-          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (siglip f16 2t)")
-                           (list vh "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk")) (san-env) nil 120)
+          (make-check (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e (siglip f16 2t)")
+                           (list ve "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk")) (san-env) nil 120)
                       "[PASS] vision-e2e")
-          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (clip q8_0 l2 4t)")
-                           (list vh "vision-e2e" (cat vdir "/vis_clip_q8l2.ampk") "4") (san-env) nil 120)
+          (make-check (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e (clip q8_0 l2 4t)")
+                           (list ve "vision-e2e" (cat vdir "/vis_clip_q8l2.ampk") "4") (san-env) nil 120)
                       "[PASS] vision-e2e")
-          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (fault)")
-                           (list vh "vision-fault" (cat vdir "/vis_sig_fault.ampk") (cat vdir "/vis_sig_q8l1.ampk")) (san-env) nil 120)
+          (make-check (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e (fault)")
+                           (list ve "vision-fault" (cat vdir "/vis_sig_fault.ampk") (cat vdir "/vis_sig_q8l1.ampk")) (san-env) nil 120)
                       "[PASS] vision-fault"))))
 
 ;; The run checks of one tier's format, runtime, tokenizer, speech and vision harnesses.
@@ -452,11 +461,22 @@
                                  "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
                            nil nil 300)
                       (smoke-want "tests/stage0_t15_smoke.aln" ""))
-          (make-check (vec "Valgrind ml_mobile vision_harness (siglip q8_0 l1 1t)"
+          (make-check (vec "Valgrind ml_mobile rt_vision_e2e (siglip q8_0 l1 1t)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
-                                 (art wd trap "ampk_vision_harness") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1")
+                                 (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1")
                            nil nil 600)
                       "[PASS] vision-e2e")
+          (make-check (vec "Valgrind ml_mobile rt_vision_e2e (clip q8_0 l2 4t)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_clip_q8l2.ampk") "4")
+                           nil nil 600)
+                      "[PASS] vision-e2e")
+          (make-check (vec "Valgrind ml_mobile rt_vision_e2e (fault)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_vision_e2e") "vision-fault" (cat wd "/mlm-vision/vis_sig_fault.ampk")
+                                 (cat wd "/mlm-vision/vis_sig_q8l1.ampk"))
+                           nil nil 300)
+                      "[PASS] vision-fault")
           (make-check (vec "Valgrind ml_mobile rt_kernel_unit (layout1)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_kernel_unit") "--layout1")
@@ -595,13 +615,17 @@
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-vision-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_vision_harness"))))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile rt_vision_e2e build")
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (cons "-DAMPK_VISION_WB_BRIDGE" (append (mlm-isa "") (append (mlm-vision-srcs)
+                                      (list (sh/path-join wd "mlm_rt_vision_e2e.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_vision_e2e")))))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -614,7 +638,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (tier-jobs wd tiers 'compile nil)))))))))
+  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (cons (mlm-rt-vision-spec wd) (tier-jobs wd tiers 'compile nil))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
