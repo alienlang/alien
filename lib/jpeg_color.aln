@@ -10,7 +10,7 @@
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
           decode-420-scaled-r5-direct decode-444-scaled-r5-direct
           prog-idct-r5-hw-ok? prog-ac-r5-scan prog-dc-r5-scan prog-dc-scatter-r5!
-          prog-render-420-r5 prog-render-420-r5-into! prog-render-420-scaled-r5
+          prog-render-420-r5 prog-render-420-r5-i32 prog-render-420-r5-into! prog-render-420-scaled-r5
           prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?)
 
   (import result :as res)
@@ -185,24 +185,31 @@
           (row-3comp-sb (push-ycc1 sb c0 c1 c2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))
                         planes geom ybases tabs nil w y (fx+ x 1))))))
 
-  ;; Converts one 4-component (CMYK or YCCK) scanline y matching Pillow's CMYK output convention byte-for-byte.
+  ;; Converts one 4-component scanline y: mode 5 = Adobe inverted CMYK, mode 6 = Adobe YCCK, mode 8 = raw non-Adobe CMYK.
   (def- row-4comp-sb ((sb !strbuf) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
-                      (tabs YccTabs) (is-ycck bool) (w i64) (y i64) (x i64)) -> !strbuf
+                      (tabs YccTabs) (mode i64) (w i64) (y i64) (x i64)) -> !strbuf
     (if (fx>= x w)
       sb
       (let* ((s0 (upsample-comp planes geom ybases 0 x y))
              (s1 (upsample-comp planes geom ybases 1 x y))
              (s2 (upsample-comp planes geom ybases 2 x y))
-             (k (fx- 255 (upsample-comp planes geom ybases 3 x y))))
-        (if is-ycck
-          (let (((b3 !strbuf) (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))))
-            (row-4comp-sb (strbuf-push-byte! b3 k) planes geom ybases tabs t w y (fx+ x 1)))
-          (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx- 255 s0)))
-                 ((b2 !strbuf) (strbuf-push-byte! b1 (fx- 255 s1)))
-                 ((b3 !strbuf) (strbuf-push-byte! b2 (fx- 255 s2))))
-            (row-4comp-sb (strbuf-push-byte! b3 k) planes geom ybases tabs nil w y (fx+ x 1)))))))
+             (s3 (upsample-comp planes geom ybases 3 x y)))
+        (cond
+          ((fx= mode 6)
+           (let (((b3 !strbuf) (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))))
+             (row-4comp-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 6 w y (fx+ x 1))))
+          ((fx= mode 5)
+           (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx- 255 s0)))
+                  ((b2 !strbuf) (strbuf-push-byte! b1 (fx- 255 s1)))
+                  ((b3 !strbuf) (strbuf-push-byte! b2 (fx- 255 s2))))
+             (row-4comp-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 5 w y (fx+ x 1))))
+          (t
+           (let* (((b1 !strbuf) (strbuf-push-byte! sb s0))
+                  ((b2 !strbuf) (strbuf-push-byte! b1 s1))
+                  ((b3 !strbuf) (strbuf-push-byte! b2 s2)))
+             (row-4comp-sb (strbuf-push-byte! b3 s3) planes geom ybases tabs 8 w y (fx+ x 1))))))))
 
-  ;; Renders fallback/general color modes (scalar YCbCr 1/2/3/7, RGB 4, CMYK 5, YCCK 6) into affine strbuf.
+  ;; Renders fallback/general color modes (scalar YCbCr 1/2/3/7, RGB 4, Adobe CMYK 5, Adobe YCCK 6, raw CMYK 8) into affine strbuf.
   (def- render-slow-sb-loop ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                              (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (if (fx>= y ye)
@@ -210,8 +217,7 @@
       (let (((s1 !strbuf)
              (cond
                ((fx= mode 4) (row-3comp-sb sb planes geom ybases tabs t w y 0))
-               ((fx= mode 5) (row-4comp-sb sb planes geom ybases tabs nil w y 0))
-               ((fx= mode 6) (row-4comp-sb sb planes geom ybases tabs t w y 0))
+               ((or (fx= mode 5) (fx= mode 6) (fx= mode 8)) (row-4comp-sb sb planes geom ybases tabs mode w y 0))
                (t (row-3comp-sb sb planes geom ybases tabs nil w y 0)))))
         (render-slow-sb-loop planes geom ybases tabs mode w (fx+ y 1) ye s1))))
 
@@ -392,7 +398,7 @@
                         geom ybases mode w drow y0 y1 (u8-vec-make nb 0))))
 
   ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates Gray8/R5 SIMD modes to u8-vec kernels).
-  ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk, 6=ycck, 7=ycc422.
+  ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk-adobe, 6=ycck, 7=ycc422, 8=cmyk-raw.
   (def render-color-strip-window ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                                   (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (if (fx>= y ye)
@@ -430,8 +436,9 @@
     (cond
       ((fx= ncomp 1) 0)
       ((eq cs 'rgb) 4)
-      ((eq cs 'cmyk) 5)
+      ((eq cs 'cmyk-adobe) 5)
       ((eq cs 'ycck) 6)
+      ((eq cs 'cmyk) 8)
       (t (let ((h0 (i64-vec-ref geom 3)) (v0 (i64-vec-ref geom 4))
                (h1 (i64-vec-ref geom 8)) (v1 (i64-vec-ref geom 9))
                (h2 (i64-vec-ref geom 13)) (v2 (i64-vec-ref geom 14)))
@@ -579,17 +586,17 @@
             (apply-flt10-strip! d1 (fx+ y0 1) w cur-s 1 rend 0 pw prev-seam cw))
           (apply-flt10-strip! dst y0 w cur-s r rend hprev pw prev-seam cw)))))
 
-  ;; Packs deferred seam row 15 chroma into reusable affine cpack (zero per-row allocation!).
-  (def- pack-seam-cpack! ((cpack !u8-vec) (pw i64) (cw i64) (prev-seam &u8-vec) (cur-s &u8-vec)) -> !u8-vec
+  ;; Packs deferred seam row 15 chroma (cw-img = (w+1)>>1 samples) into reusable affine cpack (zero per-row allocation!).
+  (def- pack-seam-cpack! ((cpack !u8-vec) (pw i64) (cw i64) (cw-img i64) (prev-seam &u8-vec) (cur-s &u8-vec)) -> !u8-vec
     (let* ((cb-base (fxshl pw 4))
            (cr-base (fx+ cb-base (fxshl cw 3))))
-      (pack-420-cpack! cpack cw prev-seam pw cur-s cb-base prev-seam (fx+ pw cw) cur-s cr-base)))
+      (pack-420-cpack! cpack cw-img prev-seam pw cur-s cb-base prev-seam (fx+ pw cw) cur-s cr-base)))
 
-  ;; Packs row 0 (with prev-seam) chroma into reusable affine cpack (zero per-row allocation!).
-  (def- pack-cur0-cpack! ((cpack !u8-vec) (pw i64) (cw i64) (prev-seam &u8-vec) (cur-s &u8-vec)) -> !u8-vec
+  ;; Packs row 0 (with prev-seam) chroma (cw-img = (w+1)>>1 samples) into reusable affine cpack (zero per-row allocation!).
+  (def- pack-cur0-cpack! ((cpack !u8-vec) (pw i64) (cw i64) (cw-img i64) (prev-seam &u8-vec) (cur-s &u8-vec)) -> !u8-vec
     (let* ((cb-base (fxshl pw 4))
            (cr-base (fx+ cb-base (fxshl cw 3))))
-      (pack-420-cpack! cpack cw cur-s cb-base prev-seam pw cur-s cr-base prev-seam (fx+ pw cw))))
+      (pack-420-cpack! cpack cw-img cur-s cb-base prev-seam pw cur-s cr-base prev-seam (fx+ pw cw))))
 
   ;; Copies row 15 of Y and row 7 of Cb/Cr from cur-s into reusable prev-seam [Y15(pw) | Cb7(cw) | Cr7(cw)].
   (def- save-420-seam! ((prev-seam !u8-vec) (cur-s &u8-vec) (pw i64) (cw i64)) -> !u8-vec
@@ -665,11 +672,12 @@
           (if (or (not (fx= done mc)) (not (fx= stat 0)))
             (jc-err "")
             (let* (((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* (fx* w h) 3) 0) dst))
-                   ((cp1 !u8-vec) (if (fx> my 0) (pack-seam-cpack! cpack pw cw prev-seam s6) cpack))
+                   (cw-img (fxshr (fx+ w 1) 1))
+                   ((cp1 !u8-vec) (if (fx> my 0) (pack-seam-cpack! cpack pw cw cw-img prev-seam s6) cpack))
                    ((d1 !u8-vec) (if (fx> my 0) (apply-flt10-row! d0 (fx- (fxshl my 4) 1) w prev-seam 0 cp1) d0))
                    (rem-y (fx- h (fxshl my 4)))
                    (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
-                   ((cp2 !u8-vec) (if (and (fx> my 0) (fx> rend 1)) (pack-cur0-cpack! cp1 pw cw prev-seam s6) cp1))
+                   ((cp2 !u8-vec) (if (and (fx> my 0) (fx> rend 1)) (pack-cur0-cpack! cp1 pw cw cw-img prev-seam s6) cp1))
                    ((d2 !u8-vec) (render-420-cur-rows! d1 prev-seam s6 my 0 rend w h pw cw ch cp2))
                    ((ps1 !u8-vec) (if (fx< (fx+ my 1) mrows) (save-420-seam! prev-seam s6 pw cw) prev-seam)))
               (jdec-420-r5-rows cfg (fx+ my 1) ps1 s6 cp2 d2)))))))
@@ -704,7 +712,7 @@
              (cw (fxshr pw 1))
              (ch (fxshr (fx+ h 1) 1))
              (st-off (fx* pw 24)))
-        (if (or (not (fx= cw (fxshr (fx+ w 1) 1)))
+        (if (or (fx< cw (fxshr (fx+ w 1) 1))
                 (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes)))
           (jc-err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
@@ -819,7 +827,7 @@
              (st-off (fx* pw 16))
              (out-b (fx* (fx* w h) 3))
              (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-        (if (or (not (fx= cw (fxshr (fx+ w 1) 1))) (fx> out-b lim-b))
+        (if (or (fx< cw (fxshr (fx+ w 1) 1)) (fx> out-b lim-b))
           (jc-err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
                  (cfg (make-jdecr5cfg data end w h pw cw h mc mrows st-off tab))
@@ -983,11 +991,11 @@
     (let (((t0 !u8-vec) (pack-q-i16! qt 0 0 (u8-vec-make 192 0))))
       (ops/freeze-u8-local (pack-zz-bytes! 0 128 t0))))
 
-  ;; L2-hot 1-MCU-row (96 KiB) direct progressive 4:2:0 renderer: flt=19 mode=2 IDCT into cur-s + flt=10 bpp=11 direct strip!
-  (def- prog-render-420-direct! ((dst !u8-vec) (w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
-                                 (q0 u8-vec) (q1 u8-vec) (q2 u8-vec)
-                                 (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64) (my i64) (mrows i64)
-                                 (prev-seam !u8-vec) (cur-s !u8-vec) (cpack !u8-vec)) -> !u8-vec
+  ;; L2-hot 1-MCU-row (96 KiB) direct progressive 4:2:0 renderer (polymorphic over u8-vec and i32-vec coef planes).
+  (def- (prog-render-420-direct! a) ((dst !u8-vec) (w i64) (h i64) (c0 a) (c1 a) (c2 a)
+                                     (q0 u8-vec) (q1 u8-vec) (q2 u8-vec)
+                                     (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64) (my i64) (mrows i64)
+                                     (prev-seam !u8-vec) (cur-s !u8-vec) (cpack !u8-vec)) -> !u8-vec
     (if (fx>= my mrows)
       dst
       (let* ((pw (fxshl bw0 3)) (cw (fxshl bw1 3)) (ch (fxshr (fx+ h 1) 1))
@@ -996,19 +1004,20 @@
              ((s1 !u8-vec) (u8-vec-png-unfilter-row 19 2 cur-s bw0 c0 yby0 q0 0 ny))
              ((s2 !u8-vec) (u8-vec-png-unfilter-row 19 2 s1 bw1 c1 my q1 cb-base 1))
              ((s3 !u8-vec) (u8-vec-png-unfilter-row 19 2 s2 bw1 c2 my q2 cr-base 1))
-             ((cp1 !u8-vec) (if (fx> my 0) (pack-seam-cpack! cpack pw cw prev-seam s3) cpack))
+             (cw-img (fxshr (fx+ w 1) 1))
+             ((cp1 !u8-vec) (if (fx> my 0) (pack-seam-cpack! cpack pw cw cw-img prev-seam s3) cpack))
              ((d1 !u8-vec) (if (fx> my 0) (apply-flt10-row! dst (fx- (fxshl my 4) 1) w prev-seam 0 cp1) dst))
              (rem-y (fx- h (fxshl my 4)))
              (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
-             ((cp2 !u8-vec) (if (and (fx> my 0) (fx> rend 1)) (pack-cur0-cpack! cp1 pw cw prev-seam s3) cp1))
+             ((cp2 !u8-vec) (if (and (fx> my 0) (fx> rend 1)) (pack-cur0-cpack! cp1 pw cw cw-img prev-seam s3) cp1))
              ((d2 !u8-vec) (render-420-cur-rows! d1 prev-seam s3 my 0 rend w h pw cw ch cp2))
              ((ps1 !u8-vec) (if (fx< (fx+ my 1) mrows) (save-420-seam! prev-seam s3 pw cw) prev-seam)))
         (prog-render-420-direct! d2 w h c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 bh1 (fx+ my 1) mrows ps1 s3 cp2))))
 
-  ;; Shared internal runner for L2-resident 96 KiB progressive 4:2:0 RGB24 streaming into dst.
-  (def- prog-render-420-r5-core! ((dst !u8-vec) (w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
-                                  (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
-                                  (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+  ;; Shared internal runner for L2-resident 96 KiB progressive 4:2:0 RGB24 streaming into dst (u8-vec or i32-vec coefs).
+  (def- (prog-render-420-r5-core! a) ((dst !u8-vec) (w i64) (h i64) (c0 a) (c1 a) (c2 a)
+                                      (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                                      (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
     (let* ((q0 (build-prog-qzz-u8 qt0)) (q1 (build-prog-qzz-u8 qt1)) (q2 (build-prog-qzz-u8 qt2))
            (pw (fxshl bw0 3)) (cw (fxshl bw1 3))
            (mrows (fxshr (fx+ h 15) 4))
@@ -1022,7 +1031,7 @@
   (def prog-render-420-r5-into! ((dst !u8-vec) (w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                                  (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
                                  (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
-    (if (or (not (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))
+    (if (or (fx< w 5) (fx< (fxshl bw1 3) (fxshr (fx+ w 1) 1))
             (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
             (fx< (u8-vec-len dst) (fx* (fx* w h) 3)))
       (u8-vec-make 0 0)
@@ -1321,10 +1330,10 @@
   (def prog-render-420-r5 ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                            (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
                            (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
-    (if (or (fx< w 1) (fx< h 1)
+    (if (or (fx< w 5) (fx< h 1)
             (fx> w (fxshl bw0 3)) (fx> h (fxshl bh0 3))
             (fx> (fxshr (fx+ h 1) 1) (fxshl bh1 3))
-            (not (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))
+            (fx< (fxshl bw1 3) (fxshr (fx+ w 1) 1))
             (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes))
             (not (prog-420-planes-ok? c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1 nil))
             (not (prog-idct-r5-hw-ok?))
@@ -1332,4 +1341,44 @@
             (not (prog-plane-safe-r5? c1 qt1 (fx* bw1 bh1)))
             (not (prog-plane-safe-r5? c2 qt2 (fx* bw1 bh1))))
       (u8-vec-make 0 0)
-      (prog-render-420-r5-core! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))))
+      (prog-render-420-r5-core! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1)))
+
+  ;; Checks AC words 1..31 of one i32-vec progressive block; if any AC is nonzero, enforces [-1024, 1023] on all coeffs.
+  (def- prog-blk-i32-safe? ((c i32-vec) (qt i64-vec) (b32 i64) (wi i64) (has-ac bool)) -> bool
+    (if (fx>= wi 32)
+      (if has-ac (prog-coef-ok? (fxand (i32-vec-ref c b32) 65535) (i64-vec-ref qt 0)) t)
+      (let ((w (i32-vec-ref c (fx+ b32 wi))))
+        (cond
+          ((fx= w 0) (prog-blk-i32-safe? c qt b32 (fx+ wi 1) has-ac))
+          ((and (prog-coef-ok? (fxand w 65535) (i64-vec-ref qt (fxshl wi 1)))
+                (prog-coef-ok? (fxand (fxshr w 16) 65535) (i64-vec-ref qt (fx+ (fxshl wi 1) 1))))
+           (prog-blk-i32-safe? c qt b32 (fx+ wi 1) t))
+          (t nil)))))
+
+  ;; Checks all nblks blocks in an i32-vec progressive coefficient plane for exact 16-bit AVX2/NEON IDCT safety.
+  (def- prog-plane-safe-i32? ((c i32-vec) (qt i64-vec) (bi i64) (nblks i64)) -> bool
+    (if (fx>= bi nblks) t
+      (let* ((b32 (fxshl bi 5)) (ac1 (fxand (fxshr (i32-vec-ref c b32) 16) 65535)))
+        (if (and (or (fx= ac1 0) (prog-coef-ok? ac1 (i64-vec-ref qt 1)))
+                 (prog-blk-i32-safe? c qt b32 1 (not (fx= ac1 0))))
+          (prog-plane-safe-i32? c qt (fx+ bi 1) nblks)
+          nil))))
+
+  ;; Renders full 4:2:0 progressive YCbCr image directly from i32-vec coef planes (e.g. DRI>0 progressive) via R5 flt=19+10!
+  (def prog-render-420-r5-i32 ((w i64) (h i64) (c0 i32-vec) (c1 i32-vec) (c2 i32-vec)
+                               (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                               (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+    (let ((n0 (fx* bw0 bh0)) (n1 (fx* bw1 bh1)))
+      (if (or (fx< w 32) (fx< h 16) (fx> bw0 4096) (fx> bh0 4096) (fx> bw1 4096) (fx> bh1 4096)
+              (fx> w (fxshl bw0 3)) (fx> h (fxshl bh0 3))
+              (fx< (fxshl bw1 3) (fxshr (fx+ w 1) 1)) (fx> (fxshr (fx+ h 1) 1) (fxshl bh1 3))
+              (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes))
+              (fx< (i32-vec-len c0) (fxshl n0 5)) (fx< (i32-vec-len c1) (fxshl n1 5)) (fx< (i32-vec-len c2) (fxshl n1 5))
+              (fx< (i64-vec-len qt0) 64) (fx< (i64-vec-len qt1) 64) (fx< (i64-vec-len qt2) 64)
+              (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
+              (not (prog-idct-r5-hw-ok?))
+              (not (prog-plane-safe-i32? c0 qt0 0 n0))
+              (not (prog-plane-safe-i32? c1 qt1 0 n1))
+              (not (prog-plane-safe-i32? c2 qt2 0 n1)))
+        (u8-vec-make 0 0)
+        (prog-render-420-r5-core! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1)))))

@@ -135,12 +135,9 @@
   (def- copy-canvas ((src u8-vec) (n i64)) -> !u8-vec
     (if (fx<= n 0) (u8-vec-make 0 0) (u8-vec-copy (u8-vec-make n 0) 0 src 0 n)))
 
-  ;; Writes a packed 32-bit RGBA sample into affine u8-vec out at byte offset pos.
+  ;; Writes a packed 32-bit RGBA sample into affine u8-vec out at byte offset pos via one u32 store.
   (def- put-px ((out !u8-vec) (pos i64) (value i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out pos (fxand value 255))
-                                        (fx+ pos 1) (fxand (fxshr value 8) 255))
-                            (fx+ pos 2) (fxand (fxshr value 16) 255))
-                (fx+ pos 3) (fxand (fxshr value 24) 255)))
+    (u8-vec-set-u32 out pos value))
 
   ;; Doubles a filled RGBA prefix inside out[base..base+n) via native u8-vec-copy (O(log n) calls).
   (def- fill-rgba-span ((out !u8-vec) (base i64) (filled i64) (n i64)) -> !u8-vec
@@ -158,16 +155,16 @@
         (fill-rgba-span (put-px out 0 color) 0 4 n))))
 
   ;; Paints opaque sub-rectangle rows directly into out via R5 flt=8 SIMD RGBA32 LUT expand (zero scratch alloc).
-  (def- paint-opaque-rows ((raw str) (i i64) (tw i64) (rem-rows i64) (d i64) (stride i64)
+  (def- paint-opaque-rows ((raw &u8-vec) (i i64) (tw i64) (rem-rows i64) (d i64) (stride i64)
                            (ptab u8-vec) (out !u8-vec)) -> !u8-vec
     (if (fx<= rem-rows 0)
       out
       (paint-opaque-rows raw (fx+ i tw) tw (fx- rem-rows 1) (fx+ d stride) stride ptab
                          (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 tw))))
 
-  ;; Self-tail-recursive tile painter for interlaced GIF frames using verified P22 interlace row geometry.
-  (def- paint-tile ((raw str) (i i64) (x i64) (tw i64) (th i64) (pass i64) (py i64) (nrows i64)
-                    (d i64) (sw i64) (tleft i64) (ttop i64) (pal i64-vec) (trans i64)
+  ;; Self-tail-recursive tile painter for interlaced GIF frames using verified P22 interlace row geometry (u32 stores).
+  (def- paint-tile ((raw &u8-vec) (i i64) (x i64) (tw i64) (th i64) (pass i64) (py i64) (nrows i64)
+                    (d i64) (sw i64) (tleft i64) (ttop i64) (ptab u8-vec) (trans i64)
                     (out !u8-vec)) -> u8-vec
     (cond
       ((fx>= pass 4) (freeze-u8 out))
@@ -177,34 +174,70 @@
            (freeze-u8 out)
            (let* ((nr (gg/gif-interlace-pass-rows th np))
                   (nd (if (fx> nr 0) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y np 0)) 0)))
-             (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop pal trans out)))))
+             (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop ptab trans out)))))
+      ((and (fx= x 0) (fx< trans 0) (fx> tw 0))
+       (let* ((npy (fx+ py 1))
+              (nd (if (fx< npy nrows) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy)) 0)))
+         (paint-tile raw (fx+ i tw) 0 tw th pass npy nrows nd sw tleft ttop ptab trans
+                     (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 tw))))
       ((fx= x tw)
        (let* ((npy (fx+ py 1))
               (nd (if (fx< npy nrows) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy)) 0)))
-         (paint-tile raw i 0 tw th pass npy nrows nd sw tleft ttop pal trans out)))
-      (t (let ((ix (byte raw i)))
-           (paint-tile raw (fx+ i 1) (fx+ x 1) tw th pass py nrows (fx+ d 4) sw tleft ttop pal trans
-                       (if (fx= ix trans) out (put-px out d (i64-vec-ref pal ix))))))))
+         (paint-tile raw i 0 tw th pass npy nrows nd sw tleft ttop ptab trans out)))
+      (t (let ((ix (u8-vec-ref raw i)))
+           (paint-tile raw (fx+ i 1) (fx+ x 1) tw th pass py nrows (fx+ d 4) sw tleft ttop ptab trans
+                       (if (fx= ix trans) out (u8-vec-set-u32 out d (u8-vec-u32-at ptab (fxshl ix 2)))))))))
 
-  ;; Paints non-interlaced transparent rows, skipping 7-pixel or 4-pixel transparent runs in one word load.
-  (def- paint-trans ((raw str) (i i64) (x i64) (tw i64) (rem-rows i64) (d i64) (row-gap i64)
-                     (pal i64-vec) (trans i64) (tw4 i64) (tw7 i64) (out !u8-vec)) -> u8-vec
+  ;; Scatters only the opaque pixels (bitmask om) of a 16-pixel mixed chunk via hardware i64-ctz (2x unrolled u32 stores).
+  (def- paint-trans-mask! ((raw &u8-vec) (i i64) (d i64) (ptab u8-vec) (om i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= om 0) out
+      (let* ((b0 (i64-ctz om)) (om1 (fxand om (fx- om 1)))
+             ((o1 !u8-vec) (u8-vec-set-u32 out (fx+ d (fxshl b0 2)) (u8-vec-u32-at ptab (fxshl (u8-vec-ref raw (fx+ i b0)) 2)))))
+        (if (fx= om1 0) o1
+          (let ((b1 (i64-ctz om1)))
+            (paint-trans-mask! raw i d ptab (fxand om1 (fx- om1 1))
+                               (u8-vec-set-u32 o1 (fx+ d (fxshl b1 2)) (u8-vec-u32-at ptab (fxshl (u8-vec-ref raw (fx+ i b1)) 2)))))))))
+
+  ;; Extends a contiguous all-opaque 16-pixel run in raw[i..] so one R5 flt=8 SIMD LUT expand paints the whole run.
+  (def- scan-opaque16 ((raw &u8-vec) (i i64) (x i64) (tw i64) (trans i64)) -> i64
+    (if (and (fx<= (fx+ x 16) tw) (fx= (u8-vec-eq16-mask raw i trans) 0))
+      (scan-opaque16 raw (fx+ i 16) (fx+ x 16) tw trans)
+      x))
+
+  ;; Skips a contiguous all-transparent 16-pixel run in raw[i..] at 16 pixels per SIMD instruction.
+  (def- skip-trans16 ((raw &u8-vec) (i i64) (x i64) (tw i64) (trans i64)) -> i64
+    (if (and (fx<= (fx+ x 16) tw) (fx= (u8-vec-eq16-mask raw i trans) 65535))
+      (skip-trans16 raw (fx+ i 16) (fx+ x 16) tw trans)
+      x))
+
+  ;; SIMD 16-px/step transparent row painter: skips all-trans runs, batches opaque runs to flt=8, ctz-scatters mixed chunks.
+  (def- paint-trans ((raw &u8-vec) (i i64) (x i64) (tw i64) (rem-rows i64) (d i64) (row-gap i64)
+                     (ptab u8-vec) (trans i64) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx= x tw)
+      ((fx>= x tw)
        (if (fx= rem-rows 1) (freeze-u8 out)
-         (paint-trans raw i 0 tw (fx- rem-rows 1) (fx+ d row-gap) row-gap pal trans tw4 tw7 out)))
-      (t (let* ((ix (byte raw i))
-                (is-tr (fx= ix trans))
-                (skip (cond
-                        ((not is-tr) 1)
-                        ((and (fx<= (fx+ x 7) tw) (fx= (bytes-u56-at raw i) tw7)) 7)
-                        ((and (fx<= (fx+ x 4) tw) (fx= (bytes-u32-at raw i) tw4)) 4)
-                        (t 1))))
-           (paint-trans raw (fx+ i skip) (fx+ x skip) tw rem-rows (fx+ d (fxshl skip 2)) row-gap pal trans tw4 tw7
-                        (if is-tr out (put-px out d (i64-vec-ref pal ix))))))))
+         (paint-trans raw i 0 tw (fx- rem-rows 1) (fx+ d row-gap) row-gap ptab trans out)))
+      ((fx<= (fx+ x 16) tw)
+       (let ((m (u8-vec-eq16-mask raw i trans)))
+         (cond
+           ((fx= m 65535)
+            (let* ((nx (skip-trans16 raw (fx+ i 16) (fx+ x 16) tw trans))
+                   (cnt (fx- nx x)))
+              (paint-trans raw (fx+ i cnt) nx tw rem-rows (fx+ d (fxshl cnt 2)) row-gap ptab trans out)))
+           ((fx= m 0)
+            (let* ((nx (scan-opaque16 raw (fx+ i 16) (fx+ x 16) tw trans))
+                   (cnt (fx- nx x)))
+              (paint-trans raw (fx+ i cnt) nx tw rem-rows (fx+ d (fxshl cnt 2)) row-gap ptab trans
+                           (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 cnt))))
+           (t
+            (paint-trans raw (fx+ i 16) (fx+ x 16) tw rem-rows (fx+ d 64) row-gap ptab trans
+                         (paint-trans-mask! raw i d ptab (fxxor m 65535) out))))))
+      (t (let ((ix (u8-vec-ref raw i)))
+           (paint-trans raw (fx+ i 1) (fx+ x 1) tw rem-rows (fx+ d 4) row-gap ptab trans
+                        (if (fx= ix trans) out (u8-vec-set-u32 out d (u8-vec-u32-at ptab (fxshl ix 2)))))))))
 
-  ;; Dispatches validated opaque tiles to R5 flt=8 SIMD LUT expand, transparent to paint-trans, interlaced to paint-tile.
-  (def- paint-rows ((raw str) (out !u8-vec) (pal i64-vec) (ptab u8-vec) (trans i64) (interlace bool)
+  ;; Dispatches validated opaque tiles to R5 flt=8 SIMD LUT expand, transparent to SIMD paint-trans, interlaced to paint-tile.
+  (def- paint-rows ((raw &u8-vec) (out !u8-vec) (ptab u8-vec) (trans i64) (interlace bool)
                     (tile Tile) (stride i64)) -> u8-vec
     (let* ((tw (tile-width tile)) (th (tile-height tile))
            (sw (fxshr stride 2))
@@ -217,10 +250,10 @@
                       (u8-vec-png-unfilter-row 8 4 out d0 raw 0 ptab 0 (fx* tw th))
                       (paint-opaque-rows raw 0 tw th d0 stride ptab out))))
         ((not interlace)
-         (paint-trans raw 0 0 tw th d0 row-gap pal trans (fx* trans 16843009) (fx* trans 282578800148737) out))
+         (paint-trans raw 0 0 tw th d0 row-gap ptab trans out))
         (t (let* ((r0 (gg/gif-interlace-pass-rows th 0))
                   (d-i0 (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y 0 0))))
-             (paint-tile raw 0 0 tw th 0 0 r0 d-i0 sw tleft ttop pal trans out))))))
+             (paint-tile raw 0 0 tw th 0 0 r0 d-i0 sw tleft ttop ptab trans out))))))
 
   ;; Clears rows of a disposal-2 sub-rectangle via native SIMD fill (src-off < 0) or row-0 copy (src-off >= 0).
   (def- clear-rows ((out !u8-vec) (src-off i64) (row-off i64) (row-bytes i64) (stride i64) (rem i64)) -> !u8-vec
@@ -279,29 +312,29 @@
                (t (StepCont p budget (make-control 0 0 -1) (fx+ count 1) loop-count (res/Some after) (res/None) next)))))))))
 
   ;; Fast 7-byte SWAR validation for power-of-2 palettes (< 256) when trans < pn (all valid bytes have (b & (256-pn)) == 0).
-  (def- raw-indices-pow2-ok? ((raw str) (i i64) (n i64) (m1 i64) (m7 i64)) -> bool
+  (def- raw-indices-pow2-ok? ((raw &u8-vec) (i i64) (n i64) (m1 i64) (m7 i64)) -> bool
     (cond
       ((fx<= (fx+ i 7) n)
-       (if (fx= (fxand (bytes-u56-at raw i) m7) 0)
+       (if (fx= (fxand (u8-vec-u56-at raw i) m7) 0)
          (raw-indices-pow2-ok? raw (fx+ i 7) n m1 m7)
          nil))
       ((fx< i n)
-       (if (fx= (fxand (byte raw i) m1) 0)
+       (if (fx= (fxand (u8-vec-ref raw i) m1) 0)
          (raw-indices-pow2-ok? raw (fx+ i 1) n m1 m7)
          nil))
       (t t)))
 
   ;; Byte-by-byte palette index validator used only when trans >= pn (rare out-of-palette transparent index).
-  (def- raw-indices-byte-ok? ((raw str) (i i64) (n i64) (pn i64) (trans i64)) -> bool
+  (def- raw-indices-byte-ok? ((raw &u8-vec) (i i64) (n i64) (pn i64) (trans i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((ix (byte raw i)))
+      (let ((ix (u8-vec-ref raw i)))
         (if (or (fx< ix pn) (fx= ix trans))
           (raw-indices-byte-ok? raw (fx+ i 1) n pn trans)
           nil))))
 
   ;; Pre-validates decoded LZW palette indices before allocating or cloning the full canvas buffer.
-  (def- raw-indices-ok? ((raw str) (n i64) (pn i64) (trans i64)) -> bool
+  (def- raw-indices-ok? ((raw &u8-vec) (n i64) (pn i64) (trans i64)) -> bool
     (cond
       ((fx>= pn 256) t)
       ((fx< trans pn)
@@ -326,23 +359,28 @@
   ;; Lazily initializes or clones the working canvas, applies deferred disposal-2 clears in place, and paints.
   (def- (paint-and-accept a) ((h Header) (q i64) (rem-budget i64) (ctl Control) (count i64) (loop-count i64)
                               (base (res/Option u8-vec)) (pending (res/Option PendingClear))
-                              (uni-bg (res/Option i64)) (raw str)
-                              (pal i64-vec) (ptab u8-vec) (pn i64) (tile Tile) (interlace bool) (keep i64) (acc a)
+                              (uni-bg (res/Option i64)) (raw &u8-vec) (n i64)
+                              (ptab u8-vec) (pn i64) (tile Tile) (interlace bool) (keep i64) (acc a)
                               (fold (fn (a GifFrame) a))) -> (Step a)
     (let* ((stride (fxshl (header-width h) 2)) (bytes (header-bytes h))
-           (trans (control-trans ctl))
+           (trans0 (control-trans ctl))
+           (has-ptab (fx= (u8-vec-len ptab) 1024))
+           (trans (if (and (fx>= trans0 0) has-ptab)
+                    (let ((ft (u8-vec-find raw trans0 0)))
+                      (if (or (fx< ft 0) (fx>= ft n)) -1 trans0))
+                    trans0))
            (full-tile (and (fx= (tile-width tile) (header-width h)) (fx= (tile-height tile) (header-height h))))
            (full-opaque (and (fx< trans 0) full-tile)))
-      (if (not (raw-indices-ok? raw (len raw) pn trans))
+      (if (not (raw-indices-ok? raw n pn trans0))
         (StepErr "gif: palette index out of range")
         (match uni-bg
           ((res/Some clr)
-           (let* ((fast-t (and (not interlace) (fx>= trans 0) (fx= (u8-vec-len ptab) 1024)))
+           (let* ((fast-t (and (not interlace) (fx>= trans 0) has-ptab))
                   (eff-ptab (if fast-t (freeze-u8 (put-px (copy-canvas ptab 1024) (fxshl trans 2) clr)) ptab))
                   (eff-trans (if fast-t -1 trans))
                   (skip-init (or full-opaque (and fast-t full-tile)))
                   ((out !u8-vec) (if skip-init (u8-vec-make bytes 0) (fresh-bg bytes clr)))
-                  (after (paint-rows raw out pal eff-ptab eff-trans interlace tile stride))
+                  (after (paint-rows raw out eff-ptab eff-trans interlace tile stride))
                   (before (if (and (fx= (control-disposal ctl) 3) (not (fx= keep 1)))
                             (res/Some (freeze-u8 (fresh-bg bytes clr)))
                             base)))
@@ -354,18 +392,18 @@
               (match pending
                 ((res/None)
                  (let* (((out !u8-vec) (if full-opaque (u8-vec-make bytes 0) (copy-canvas prev bytes)))
-                        (after (paint-rows raw out pal ptab trans interlace tile stride)))
+                        (after (paint-rows raw out ptab trans interlace tile stride)))
                    (accept-frame h q rem-budget ctl count loop-count base after tile keep acc fold)))
                 ((res/Some pc)
                  (let ((old-tile (pendingclear-tile pc)) (clr (pendingclear-color pc)))
                    (if (fx= (control-disposal ctl) 3)
                      (let* ((cleared (freeze-u8 (clear-tile (copy-canvas prev bytes) old-tile stride clr)))
                             ((out !u8-vec) (if full-opaque (u8-vec-make bytes 0) (copy-canvas cleared bytes)))
-                            (after (paint-rows raw out pal ptab trans interlace tile stride)))
+                            (after (paint-rows raw out ptab trans interlace tile stride)))
                        (accept-frame h q rem-budget ctl count loop-count (res/Some cleared) after tile keep acc fold))
                      (let* (((out !u8-vec) (if full-opaque (u8-vec-make bytes 0)
                                              (clear-tile (copy-canvas prev bytes) old-tile stride clr)))
-                            (after (paint-rows raw out pal ptab trans interlace tile stride)))
+                            (after (paint-rows raw out ptab trans interlace tile stride)))
                        (accept-frame h q rem-budget ctl count loop-count base after tile keep acc fold)))))))))))))
 
   ;; Reads and validates a frame rectangle, optional local palette, and bounded LZW sub-block stream.
@@ -393,26 +431,17 @@
             ((not (gg/gif-lzw-min-bits-ok? (byte s lit)))
              (StepErr "gif: invalid LZW parameters"))
             (t
-             (let* ((start (fx+ lit 1)) (span (blocks s start end budget)) (q (car span)))
+             (let* ((start (fx+ lit 1)) (span (blocks s start end budget)) (q (car span)) (n (fx* w hh)))
                (if (fx< q 0) (StepErr "gif: truncated or oversized data blocks")
-                 (match (lzw/lzw-decode-bytes s start q (fx* w hh) (byte s lit))
+                 (match (lzw/lzw-decode-u8 s start q n (byte s lit))
                    ((res/Err e) (StepErr e))
                    ((res/Ok raw)
                     (let* ((interlace (not (fx= (fxand flags 64) 0)))
                            (uni-bg (uniform-canvas-bg h base pending (control-trans ctl)))
-                           (has-uni (match uni-bg ((res/Some _) t) ((res/None) nil)))
-                           (use-ptab (and (not interlace) (or (fx< (control-trans ctl) 0) has-uni)))
                            (eff-pn (if (fx= pn 0) (i64-vec-len (header-palette h)) pn))
-                           (pal (cond
-                                  ((fx= pn 0) (header-palette h))
-                                  (use-ptab (header-palette h))
-                                  (t (read-palette s table 0 pn (i64-vec-make pn 0)))))
-                           (ptab (cond
-                                   ((fx= pn 0) (header-ptab h))
-                                   (use-ptab (read-palette-u8 s table pn))
-                                   (t (header-ptab h))))
+                           (ptab (if (fx= pn 0) (header-ptab h) (read-palette-u8 s table pn)))
                            (tile (make-tile left top w hh interlace)))
-                      (paint-and-accept h q (cdr span) ctl count loop-count base pending uni-bg raw pal ptab eff-pn
+                      (paint-and-accept h q (cdr span) ctl count loop-count base pending uni-bg raw n ptab eff-pn
                                         tile interlace keep acc fold))))))))))))
 
   ;; Parses GCE strictly. Plain text consumes a pending GCE; other skipped extensions do not.

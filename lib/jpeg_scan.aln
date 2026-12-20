@@ -914,13 +914,13 @@
                         (rawv (fxand (fxshr b3 c4) (fx- (fxshl 1 sz) 1))))
                    (values 3 nk (fxshl (jext rawv sz) al) p3 b3 c4 m3)))))))))
 
-  ;; Strictly self-tail-recursive single-block progressive AC first-scan loop (O(1) stack under --wasm-no-tail-call).
+  ;; Strictly self-tail-recursive single-block progressive AC first-scan loop (inline bc>=16 check skips refill call).
   (def- pac-first-dir ((data str) (end i64) (ac-tab i64-vec) (bidx32 i64) (k i64) (se i64) (al i64)
                        (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
     (if (fx> k se)
       (pac-save! coef pos bb bc mk 0 0)
       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-        (jrefill-lt data end pos bb bc mk 16)
+        (if (fx>= bc 16) (values pos bb bc mk) (jrefill-lt data end pos bb bc mk 16))
         (if (fx<= c1 0)
           (pac-save! coef p1 b1 c1 m1 0 1)
           (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
@@ -949,77 +949,52 @@
                           ((fx= kind 1) (pac-save! coef p2 b2 c2 m2 v 0))
                           (t (pac-save! coef p2 b2 c2 m2 0 v))))))))))))))
 
-  ;; Strictly self-tail-recursive EOBRUN tail refinement for one block; saves updated state + next-eb into trailer.
-  (def- pac-ref-tail-blk ((data str) (end i64) (bidx32 i64) (k i64) (se i64) (p1v i64)
-                          (pos i64) (bb i64) (bc i64) (mk i64) (next-eb i64) (coef !i32-vec)) -> !i32-vec
-    (if (fx> k se)
-      (pac-save! coef pos bb bc mk next-eb 0)
-      (let* ((wi (fx+ bidx32 (fxshr k 1)))
-             (w (i32-vec-ref coef wi)))
-        (if (fx= w 0)
-          (pac-ref-tail-blk data end bidx32 (if (fx= (fxand k 1) 0) (fx+ k 2) (fx+ k 1)) se p1v pos bb bc mk next-eb coef)
-          (let* ((even (fx= (fxand k 1) 0))
-                 (c (if even
-                      (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
-                      (fxshr w 16))))
-            (if (fx= c 0)
-              (pac-ref-tail-blk data end bidx32 (fx+ k 1) se p1v pos bb bc mk next-eb coef)
-              (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-                    (jrefill-lt data end pos bb bc mk 1)
-                (if (fx< c1 1)
-                  (pac-save! coef p1 b1 c1 m1 0 1)
-                  (let* ((c2 (fx- c1 1))
-                         (bit (fxand (fxshr b1 c2) 1))
-                         ((cf1 !i32-vec)
-                          (if (fx= bit 1)
-                            (let ((nv (if (fx> c 0) (fx+ c p1v) (fx- c p1v))))
-                              (if even
-                                (i32-vec-set coef wi (fxor (fxand w -65536) (fxand nv 65535)))
-                                (let* ((u (fxand nv 65535))
-                                       (s (if (fx>= u 32768) (fx- u 65536) u)))
-                                  (i32-vec-set coef wi (fxor (fxshl s 16) (fxand w 65535))))))
-                            coef)))
-                    (pac-ref-tail-blk data end bidx32 (fx+ k 1) se p1v p1 b1 c2 m1 next-eb cf1))))))))))
+  ;; Updates one 16-bit lane of packed word w at coef[wi] in-register with refined signed value nv (avoids re-reading coef[wi]).
+  (def- set-lane16! ((coef !i32-vec) (wi i64) (w i64) (even bool) (nv i64)) -> !i32-vec
+    (if even
+      (i32-vec-set coef wi (fxor (fxand w -65536) (fxand nv 65535)))
+      (let* ((u (fxand nv 65535))
+             (s (if (fx>= u 32768) (fx- u 65536) u)))
+        (i32-vec-set coef wi (fxor (fxshl s 16) (fxand w 65535))))))
 
-  ;; Strictly self-tail-recursive zero-skip + non-zero refine for one AC refinement symbol; returns next-k in trailer aux.
-  (def- pac-ref-skip-blk ((data str) (end i64) (bidx32 i64) (k i64) (se i64) (r i64) (val i64) (p1v i64)
-                          (pos i64) (bb i64) (bc i64) (mk i64) (coef !i32-vec)) -> !i32-vec
-    (if (fx> k se)
-      (pac-save! coef pos bb bc mk k (if (not (fx= val 0)) 2 0))
-      (let* ((wi (fx+ bidx32 (fxshr k 1)))
-             (w (i32-vec-ref coef wi)))
-        (if (and (fx= w 0) (fx= (fxand k 1) 0) (fx>= r 2) (fx< k se))
-          (pac-ref-skip-blk data end bidx32 (fx+ k 2) se (fx- r 2) val p1v pos bb bc mk coef)
-          (let ((c (if (fx= (fxand k 1) 0)
-                     (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
-                     (fxshr w 16))))
-            (cond
-              ((not (fx= c 0))
-               (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-                     (jrefill-lt data end pos bb bc mk 1)
-                 (if (fx< c1 1)
-                   (pac-save! coef p1 b1 c1 m1 0 1)
-                   (let* ((c2 (fx- c1 1))
-                          (bit (fxand (fxshr b1 c2) 1))
-                          ((cf1 !i32-vec)
-                           (if (fx= bit 1)
-                             (coef16-set coef bidx32 k (if (fx> c 0) (fx+ c p1v) (fx- c p1v)))
-                             coef)))
-                     (pac-ref-skip-blk data end bidx32 (fx+ k 1) se r val p1v p1 b1 c2 m1 cf1)))))
-              ((fx= r 0)
-               (let (((cf1 !i32-vec) (if (not (fx= val 0)) (coef16-set coef bidx32 k val) coef)))
-                 (pac-save! cf1 pos bb bc mk (fx+ k 1) 0)))
-              (t (pac-ref-skip-blk data end bidx32 (fx+ k 1) se (fx- r 1) val p1v pos bb bc mk coef))))))))
-
-  ;; Strictly self-tail-recursive single-block progressive AC refinement loop (Annex G.1.2.3, O(1) Wasm stack).
+  ;; Unified strictly self-tail-recursive single-block progressive AC refinement loop (Annex G.1.2.3).
+  ;; Merges symbol decode (r < 0), zero-skip+refine (0 <= r <= 15), and EOBRUN tail-refine (r >= 64) into one self-loop:
+  ;; zero mutual tail-calls, zero per-symbol TLS spills, zero per-symbol pac-save! (O(1) Wasm stack).
   (def- pac-ref-blk ((data str) (end i64) (ac-tab i64-vec) (bidx32 i64) (k i64) (se i64) (p1v i64)
-                     (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
+                     (r i64) (val i64) (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
     (cond
-      ((fx> eb 0) (pac-ref-tail-blk data end bidx32 k se p1v pos bb bc mk (fx- eb 1) coef))
+      ((fx>= r 0)
+       (if (fx> k se)
+         (pac-save! coef pos bb bc mk (if (fx>= r 64) eb 0) (if (not (fx= val 0)) 2 0))
+         (let* ((wi (fx+ bidx32 (fxshr k 1))) (w (i32-vec-ref coef wi)) (even (fx= (fxand k 1) 0)))
+           (cond
+             ((and (fx= w 0) even (fx>= r 2) (fx< k se))
+              (pac-ref-blk data end ac-tab bidx32 (fx+ k 2) se p1v (if (fx>= r 64) 64 (fx- r 2)) val pos bb bc mk eb coef))
+             ((and (fx= w 0) (fx>= r 64))
+              (pac-ref-blk data end ac-tab bidx32 (fx+ k 1) se p1v 64 0 pos bb bc mk eb coef))
+             (t
+              (let ((c (if even (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u)) (fxshr w 16))))
+                (cond
+                  ((not (fx= c 0))
+                   (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+                         (if (fx>= bc 1) (values pos bb bc mk) (jrefill-lt data end pos bb bc mk 1))
+                     (if (fx< c1 1)
+                       (pac-save! coef p1 b1 c1 m1 0 1)
+                       (let* ((c2 (fx- c1 1))
+                              ((cf1 !i32-vec)
+                               (if (fx= (fxand (fxshr b1 c2) 1) 1)
+                                 (set-lane16! coef wi w even (if (fx> c 0) (fx+ c p1v) (fx- c p1v)))
+                                 coef)))
+                         (pac-ref-blk data end ac-tab bidx32 (fx+ k 1) se p1v r val p1 b1 c2 m1 eb cf1)))))
+                  ((fx= r 0)
+                   (let (((cf1 !i32-vec) (if (not (fx= val 0)) (set-lane16! coef wi w even val) coef)))
+                     (pac-ref-blk data end ac-tab bidx32 (fx+ k 1) se p1v -1 0 pos bb bc mk 0 cf1)))
+                  (t (pac-ref-blk data end ac-tab bidx32 (fx+ k 1) se p1v (if (fx>= r 64) 64 (fx- r 1)) val pos bb bc mk eb coef)))))))))
+      ((fx> eb 0) (pac-ref-blk data end ac-tab bidx32 k se p1v 64 0 pos bb bc mk (fx- eb 1) coef))
       ((fx> k se) (pac-save! coef pos bb bc mk 0 0))
       (t
        (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-         (jrefill-lt data end pos bb bc mk 16)
+         (if (fx>= bc 16) (values pos bb bc mk) (jrefill-lt data end pos bb bc mk 16))
          (if (fx<= c1 0)
            (pac-save! coef p1 b1 c1 m1 0 1)
            (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
@@ -1030,46 +1005,25 @@
                (let ((l (fxand e2 31)))
                  (if (fx> l c1)
                    (pac-save! coef p1 b1 c1 m1 0 1)
-                   (let* ((rs (fxshr e2 5))
-                          (r (fxshr rs 4))
-                          (sz (fxand rs 15))
-                          (c2 (fx- c1 l)))
+                   (let* ((rs (fxshr e2 5)) (rr (fxshr rs 4)) (sz (fxand rs 15)) (c2 (fx- c1 l)))
                      (cond
-                       ((or (fx= sz 1) (and (fx= sz 0) (fx= r 15)))
+                       ((or (fx= sz 1) (and (fx= sz 0) (fx= rr 15)))
                         (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                          (if (fx= sz 1) (jrefill-lt data end p1 b1 c2 m1 1) (values p1 b1 c2 m1))
+                          (if (and (fx= sz 1) (fx< c2 1)) (jrefill-lt data end p1 b1 c2 m1 1) (values p1 b1 c2 m1))
                           (if (and (fx= sz 1) (fx< c3 1))
                             (pac-save! coef p3 b3 c3 m3 0 1)
                             (let* ((c4 (if (fx= sz 1) (fx- c3 1) c3))
-                                   (val
-                                     (cond
-                                       ((fx= sz 0) 0)
-                                       ((fx= (fxand (fxshr b3 c4) 1) 1) p1v)
-                                       (t (fx- 0 p1v))))
-                                   ((cf1 !i32-vec) (pac-ref-skip-blk data end bidx32 k se r val p1v p3 b3 c4 m3 coef))
-                                   (tl (fx- (i32-vec-len cf1) 4))
-                                   (w0 (i32-vec-ref cf1 tl))
-                                   (err (fxshr w0 27)))
-                              (if (not (fx= err 0))
-                                cf1
-                                (let* ((w3 (i32-vec-ref cf1 (fx+ tl 3)))
-                                       (nk (fxand w3 32767))
-                                       (np (fxand w0 134217727))
-                                       (nbb (fxor (i32-vec-ref cf1 (fx+ tl 1)) (fxshl (i32-vec-ref cf1 (fx+ tl 2)) 30)))
-                                       (nmk (fx- (fxand (fxshr w3 15) 511) 1))
-                                       (nbc (fxshr w3 24)))
-                                  (if (fx> nk se)
-                                    (pac-save! cf1 np nbb nbc nmk 0 0)
-                                    (pac-ref-blk data end ac-tab bidx32 nk se p1v np nbb nbc nmk 0 cf1))))))))
+                                   (nv (cond ((fx= sz 0) 0) ((fx= (fxand (fxshr b3 c4) 1) 1) p1v) (t (fx- 0 p1v)))))
+                              (pac-ref-blk data end ac-tab bidx32 k se p1v rr nv p3 b3 c4 m3 0 coef)))))
                        ((fx= sz 0)
                         (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                              (jrefill-lt data end p1 b1 c2 m1 r)
-                          (if (fx< c3 r)
+                              (if (fx>= c2 rr) (values p1 b1 c2 m1) (jrefill-lt data end p1 b1 c2 m1 rr))
+                          (if (fx< c3 rr)
                             (pac-save! coef p3 b3 c3 m3 0 1)
-                            (let* ((c4 (fx- c3 r))
-                                   (rawv (if (fx= r 0) 0 (fxand (fxshr b3 c4) (fx- (fxshl 1 r) 1))))
-                                   (neb (fx- (fx+ (fxshl 1 r) rawv) 1)))
-                              (pac-ref-tail-blk data end bidx32 k se p1v p3 b3 c4 m3 neb coef)))))
+                            (let* ((c4 (fx- c3 rr))
+                                   (rawv (if (fx= rr 0) 0 (fxand (fxshr b3 c4) (fx- (fxshl 1 rr) 1))))
+                                   (neb (fx- (fx+ (fxshl 1 rr) rawv) 1)))
+                              (pac-ref-blk data end ac-tab bidx32 k se p1v 64 0 p3 b3 c4 m3 neb coef)))))
                        (t (pac-save! coef p1 b1 c1 m1 0 4)))))))))))))
 
   ;; Strictly self-tail-recursive progressive AC block loop across blk = 0..tot-1 (O(1) stack under --wasm-no-tail-call).
@@ -1085,7 +1039,7 @@
            ((cf1 !i32-vec)
             (cond
               (skip-eb coef)
-              ((fx> ah 0) (pac-ref-blk data end ac-tab bidx32 ss se (fxshl 1 al) pos bb bc mk eb coef))
+              ((fx> ah 0) (pac-ref-blk data end ac-tab bidx32 ss se (fxshl 1 al) -1 0 pos bb bc mk eb coef))
               (t (pac-first-dir data end ac-tab bidx32 ss se al pos bb bc mk coef))))
            (tl (fx- (i32-vec-len cf1) 4))
            (w0 (if skip-eb 0 (i32-vec-ref cf1 tl)))
@@ -1237,28 +1191,32 @@
            (sl (fxand qz 255)))
       (i64-vec-set (i64-vec-set st sl (fx* v (fxshr qz 8))) (fx+ 144 nw) sl)))
 
-  ;; Sparse 16-bit dequantizer using packed i32-vec qzz: reads 2 packed i16 coeffs/i32 (skipping zero words in 1 check!).
+  ;; Sparse 16-bit dequantizer (2x unrolled: skips 4 zero coeffs via (w0|w1)==0 in one check!).
   (def- dequant16-sparse ((coef i32-vec) (qzz i32-vec) (bidx32 i64) (wi i64)
                           (max-k i64) (nw i64) (st !i64-vec)) -> !i64-vec
-    (if (fx>= wi 32)
-      (i64-vec-set (i64-vec-set st 12 max-k) 13 nw)
-      (let ((w (i32-vec-ref coef (fx+ bidx32 wi))))
-        (if (fx= w 0)
-          (dequant16-sparse coef qzz bidx32 (fx+ wi 1) max-k nw st)
-          (let* ((k0 (fxshl wi 1))
-                 (u0 (fxand w 65535))
-                 (v0 (if (fx>= u0 32768) (fx- u0 65536) u0))
-                 (v1 (fxshr w 16))
-                 (nz0 (not (fx= v0 0)))
-                 (nz1 (not (fx= v1 0)))
-                 ((s1 !i64-vec) (if nz0 (dequant-slot! st qzz k0 v0 nw) st))
-                 (nw1 (if nz0 (fx+ nw 1) nw))
-                 (mk1 (if nz0 k0 max-k))
-                 (k1 (fx+ k0 1))
-                 ((s2 !i64-vec) (if nz1 (dequant-slot! s1 qzz k1 v1 nw1) s1)))
-            (dequant16-sparse coef qzz bidx32 (fx+ wi 1) (if nz1 k1 mk1) (if nz1 (fx+ nw1 1) nw1) s2))))))
+    (cond
+      ((fx>= wi 32) (i64-vec-set (i64-vec-set st 12 max-k) 13 nw))
+      ((and (fx<= (fx+ wi 2) 32)
+            (fx= (fxor (i32-vec-ref coef (fx+ bidx32 wi)) (i32-vec-ref coef (fx+ bidx32 (fx+ wi 1)))) 0))
+       (dequant16-sparse coef qzz bidx32 (fx+ wi 2) max-k nw st))
+      (t
+       (let ((w (i32-vec-ref coef (fx+ bidx32 wi))))
+         (if (fx= w 0)
+           (dequant16-sparse coef qzz bidx32 (fx+ wi 1) max-k nw st)
+           (let* ((k0 (fxshl wi 1))
+                  (u0 (fxand w 65535))
+                  (v0 (if (fx>= u0 32768) (fx- u0 65536) u0))
+                  (v1 (fxshr w 16))
+                  (nz0 (not (fx= v0 0)))
+                  (nz1 (not (fx= v1 0)))
+                  ((s1 !i64-vec) (if nz0 (dequant-slot! st qzz k0 v0 nw) st))
+                  (nw1 (if nz0 (fx+ nw 1) nw))
+                  (mk1 (if nz0 k0 max-k))
+                  (k1 (fx+ k0 1))
+                  ((s2 !i64-vec) (if nz1 (dequant-slot! s1 qzz k1 v1 nw1) s1)))
+             (dequant16-sparse coef qzz bidx32 (fx+ wi 1) (if nz1 k1 mk1) (if nz1 (fx+ nw1 1) nw1) s2)))))))
 
-  ;; Runs 16-bit sparse dequant + IDCT for block rows [by .. bye) into a local 4-px-per-i32 strip plane.
+  ;; Runs 16-bit sparse dequant + IDCT (DC-only, 4x4 sparse mk<=9, or full 8x8) for block rows [by .. bye).
   (def- idct-prog-strip-loop ((coef i32-vec) (qzz i32-vec) (bw i64) (by0 i64) (bx i64)
                               (by i64) (bye i64) (st !i64-vec) (dst !i32-vec)) -> i32-vec
     (cond
@@ -1278,11 +1236,17 @@
               ((s0b !i64-vec) (if (fx= ac1 0) s0a (dequant-slot! s0a qzz 1 ac1 0)))
               ((s1 !i64-vec) (dequant16-sparse coef qzz bidx32 1 (if (fx= ac1 0) 0 1) (if (fx= ac1 0) 0 1) s0b))
               (mk (i64-vec-ref s1 12)))
-         (if (fx= mk 0)
-           (let (((d1 !i32-vec) (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref s1 16))))
-             (idct-prog-strip-loop coef qzz bw by0 (fx+ bx 1) by bye s1 d1))
-           (let (((d1 !i32-vec) (idct/idct-full-8x8-i32! s1 dst base4 stride4)))
-             (idct-prog-strip-loop coef qzz bw by0 (fx+ bx 1) by bye s1 d1)))))))
+         (cond
+           ((fx= mk 0)
+            (let (((d1 !i32-vec) (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref s1 16))))
+              (idct-prog-strip-loop coef qzz bw by0 (fx+ bx 1) by bye s1 d1)))
+           ((fx<= mk 9)
+            (let* (((s2 !i64-vec) (idct/idct-st-pass1-4 s1 0))
+                   ((d1 !i32-vec) (idct/idct-pass2-st-4-i32 s2 dst base4 stride4 0)))
+              (idct-prog-strip-loop coef qzz bw by0 (fx+ bx 1) by bye s2 d1)))
+           (t
+            (let (((d1 !i32-vec) (idct/idct-full-8x8-i32! s1 dst base4 stride4)))
+              (idct-prog-strip-loop coef qzz bw by0 (fx+ bx 1) by bye s1 d1))))))))
 
   ;; Renders one component's padded progressive IDCT strip for MCU rows [my0 .. my1), returning (plane . ybase).
   (def- mk-prog-comp-strip ((ci i64) (nf i64) (coefs (vec i32-vec)) (qts (vec i64-vec))
@@ -1335,22 +1299,28 @@
                              (cons uv acc)))))
 
   ;; Fused progressive IDCT + upsampling + color conversion returning (tuple bytes chunks chunk-rows).
-  ;; Runs sequentially without internal pmap-vec to avoid mobile pthread/pool oversubscription and coefs IPC copies.
+  ;; Uses R5 flt=19+10 AVX2/NEON 96 KiB streaming directly on i32-vec 4:2:0 YCbCr coefs (incl. DRI>0) when eligible.
   (def assemble-prog-image ((w i64) (h i64) (nf i64) (cs sym) (coefs (vec i32-vec)) (qts (vec i64-vec))
                             (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
                             (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
     (let* ((drow (fx* w nf))
            (tot (fx* h drow))
            (mode (jcol/pick-color-mode nf cs geom))
-           (tabs (jcol/make-ycc-tabs))
-           (zz (make-zz-slots))
-           (mcu-h (fxshl max-v 3)))
-      (if (fx<= tot (ops/max-u8-vec-bytes))
-        (vec (render-prog-strip w nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode 0 h drow) (vec) 0)
-        (let ((crows (imax mcu-h (fx* (imax 1 (fx/ (fx/ 33554432 drow) mcu-h)) mcu-h))))
-          (vec (u8-vec-make 0 0)
-               (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows 0 nil)
-               crows)))))
+           (r5 (if (and (fx= nf 3) (fx= mode 2) (fx<= tot (ops/max-u8-vec-bytes)))
+                 (jcol/prog-render-420-r5-i32 w h (vec-ref coefs 0) (vec-ref coefs 1) (vec-ref coefs 2)
+                                              (vec-ref qts 0) (vec-ref qts 1) (vec-ref qts 2)
+                                              (i64-vec-ref comp-bw 0) (i64-vec-ref comp-bh 0)
+                                              (i64-vec-ref comp-bw 1) (i64-vec-ref comp-bh 1))
+                 (u8-vec-make 0 0))))
+      (if (fx> (u8-vec-len r5) 0)
+        (vec r5 (vec) 0)
+        (let ((tabs (jcol/make-ycc-tabs)) (zz (make-zz-slots)) (mcu-h (fxshl max-v 3)))
+          (if (fx<= tot (ops/max-u8-vec-bytes))
+            (vec (render-prog-strip w nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode 0 h drow) (vec) 0)
+            (let ((crows (imax mcu-h (fx* (imax 1 (fx/ (fx/ 33554432 drow) mcu-h)) mcu-h))))
+              (vec (u8-vec-make 0 0)
+                   (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows 0 nil)
+                   crows)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Resumable work-budgeted baseline MCU-row decoder (reuses base-decode-blk-lim & consume-rst-st)
