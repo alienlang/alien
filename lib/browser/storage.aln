@@ -85,19 +85,19 @@
   ;; Check for NUL or ASCII control characters (< 32 or 127).
   (def- has-ctl? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx< b 32) (fx= b 127)) t (has-ctl? s (fx+ i 1) n)))))
 
   (def- has-nul? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
+      ((fx= (lim/lim-b-at s i) 0) t)
       (t (has-nul? s (fx+ i 1) n))))
 
   (def- has-pipe? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((fx= (byte s i) 124) t)
+      ((fx= (lim/lim-b-at s i) 124) t)
       (t (has-pipe? s (fx+ i 1) n))))
 
   (def- clamp-quota ((q i64)) -> i64
@@ -141,17 +141,17 @@
   (def- rfind-byte ((s str) (i i64) (ch i64)) -> i64
     (cond
       ((fx< i 0) -1)
-      ((fx= (byte s i) ch) i)
+      ((fx= (lim/lim-b-at s i) ch) i)
       (t (rfind-byte s (fx- i 1) ch))))
 
   ;; True if host string is an IPv4 dotted-quad or bracketed IPv6 literal.
   (def- is-ipv4-or-v6-host? ((h str) (i i64) (n i64)) -> bool
     (cond
       ((fx= n 0) t)
-      ((fx= (byte h 0) 91) t)
+      ((fx= (lim/lim-b-at h 0) 91) t)
       ((fx>= i n) t)
       (t
-       (let ((b (byte h i)))
+       (let ((b (lim/lim-b-at h i)))
          (if (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46))
            (is-ipv4-or-v6-host? h (fx+ i 1) n)
            nil)))))
@@ -166,7 +166,7 @@
   ;; Strip optional trailing DNS root dot so `a.evil.example.` and `a.evil.example` map to the same site.
   (def- strip-trail-dot ((h str)) -> str
     (let ((n (len h)))
-      (if (and (fx> n 0) (fx= (byte h (fx- n 1)) 46)) (sub h 0 (fx- n 1)) h)))
+      (if (and (fx> n 0) (fx= (lim/lim-b-at h (fx- n 1)) 46)) (sub h 0 (fx- n 1)) h)))
 
   ;; Extract registrable host (last 2 labels, or last 3 labels for multi-label public suffixes; IP literals unchanged).
   (def- registrable-host ((h0 str)) -> str
@@ -189,7 +189,7 @@
   ;; Strip optional `:port` from host:port (handles both IPv4/DNS `host:443` and bracketed IPv6 `[::1]:443`).
   (def- strip-host-port ((hp str)) -> str
     (let ((n (len hp)))
-      (if (and (fx> n 0) (fx= (byte hp 0) 91))
+      (if (and (fx> n 0) (fx= (lim/lim-b-at hp 0) 91))
         (let ((rb (rfind-byte hp (fx- n 1) 93)))
           (if (fx> rb 0) (sub hp 0 (fx+ rb 1)) hp))
         (let ((colon (rfind-byte hp (fx- n 1) 58)))
@@ -367,7 +367,7 @@
   (def- sanitize-label-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx< b 32) (fx= b 127))
           (sanitize-label-go s (fx+ i 1) n sb)
           (sanitize-label-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
@@ -476,7 +476,7 @@
   (def- ci-match-at? ((h str) (off i64) (q str) (j i64) (qn i64)) -> bool
     (cond
       ((fx>= j qn) t)
-      ((fx= (ascii-lo (byte h (fx+ off j))) (ascii-lo (byte q j)))
+      ((fx= (ascii-lo (lim/lim-b-at h (fx+ off j))) (ascii-lo (lim/lim-b-at q j)))
        (ci-match-at? h off q (fx+ j 1) qn))
       (t nil)))
 
@@ -685,7 +685,7 @@
   (def- find-pipe-pos ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((fx= (byte s i) 124) i)
+      ((fx= (lim/lim-b-at s i) 124) i)
       (t (find-pipe-pos s (fx+ i 1) n))))
 
   (def- valid-part-key? ((pk str)) -> bool
@@ -871,7 +871,7 @@
          (let ((s1 (car p1)) (fp (cdr p1)))
            (if (fx>= fp end)
              (res/Err "ERR_STORAGE_SNAP: truncated cookie flags")
-             (let ((flags (byte raw fp)))
+             (let ((flags (lim/lim-b-at raw fp)))
                (if (not (fx= (fxand flags 252) 0))
                  (res/Err "ERR_STORAGE_SNAP: nonzero reserved cookie flag bits")
                  (match (dec-lstr raw (fx+ fp 1) end 32)
@@ -1092,7 +1092,7 @@
   ;; Strict single-segment `[A-Za-z0-9_-]+.alst` check confining profile snapshots strictly under `/browser/profiles/`.
   (def- vfs-alst-name-ok? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (and (or (and (fx>= b 48) (fx<= b 57))
                  (and (fx>= b 65) (fx<= b 90))
                  (and (fx>= b 97) (fx<= b 122))

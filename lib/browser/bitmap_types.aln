@@ -6,6 +6,7 @@
   (export BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy!)
 
   (import raster_scan :as sc)
+  (import browser.limits :as lim)
 
   ;; Verified decoded RGBA bitmap asset (re-exported identically by browser.paint).
   (struct BitmapAsset
@@ -88,7 +89,7 @@
                       (src u8-vec) (sw i64) (src-y i64)) -> !u8-vec
     (if (fx>= x x1)
       buf
-      (let* ((sx (if (fx<= rw 0) 0 (fx/ (fx* (fx- x rx0) sw) rw)))
+      (let* ((sx (if (fx<= rw 0) 0 (lim/lim-fxd (fx* (fx- x rx0) sw) rw)))
              (sxc (cond ((fx< sx 0) 0) ((fx>= sx sw) (fx- sw 1)) (t sx)))
              (soff (fxshl (fx+ (fx* src-y sw) sxc) 2))
              (sa (u8-vec-ref src (fx+ soff 3))))
@@ -114,7 +115,7 @@
                        (rx0 i64) (ry0 i64) (rw i64) (rh i64) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
     (if (fx>= y y1)
       buf
-      (let* ((sy (if (fx<= rh 0) 0 (fx/ (fx* (fx- y ry0) sh) rh)))
+      (let* ((sy (if (fx<= rh 0) 0 (lim/lim-fxd (fx* (fx- y ry0) sh) rh)))
              (syc (cond ((fx< sy 0) 0) ((fx>= sy sh) (fx- sh 1)) (t sy)))
              ((b1 !u8-vec) (blit-row-xy! buf w y x0 x1 rx0 rw src sw syc)))
         (blit-rows-xy! b1 w (fx+ y 1) y1 x0 x1 rx0 ry0 rw rh src sw sh))))

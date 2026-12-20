@@ -13,7 +13,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
-  (import browser.web_v16_sel :as w16)
+  (import browser.web_v16_sc :as w16)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -44,7 +44,7 @@
   ;; True when s is a non-empty valid ASCII identifier of length <= 32.
   (def- ident-ok-go ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
-          ((ident-byte? (byte s i)) (ident-ok-go s (fx+ i 1) n))
+          ((ident-byte? (lim/lim-b-at s i)) (ident-ok-go s (fx+ i 1) n))
           (t nil)))
 
   ;; Sanitize an element tag name for HTML5 serialization (defaults to "div").
@@ -63,7 +63,7 @@
   (def- esc-attr-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 38) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
           ((fx= b 34) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
@@ -86,7 +86,7 @@
       (let* ((k (bytes-ascii-downcase (car ks))) (kn (len k)))
         (if (or (fx= kn 0) (fx> kn 32) (not (ident-ok-go k 0 kn))
                 (equal k "data-jsid")
-                (and (fx>= kn 2) (fx= (byte k 0) 111) (fx= (byte k 1) 110)))
+                (and (fx>= kn 2) (fx= (lim/lim-b-at k 0) 111) (fx= (lim/lim-b-at k 1) 110)))
           (push-attrs attrs (cdr ks) cap sb)
           (push-attrs attrs (cdr ks) cap (push-attr sb k (get attrs (car ks))))))))
 
@@ -114,7 +114,7 @@
              (tg (safe-tag (domentry-tag nd)))
              (attrs (domentry-attrs nd))
              (need-id (and (not (has attrs "id"))
-                           (not (and (fx>= (len id) 2) (fx= (byte id 0) 95) (fx= (byte id 1) 95)))))
+                           (not (and (fx>= (len id) 2) (fx= (lim/lim-b-at id 0) 95) (fx= (lim/lim-b-at id 1) 95)))))
              (rem (fx- cap cur-len))
              ((s1 !strbuf) (strbuf-push-byte! (strbuf-new 64) 60))
              ((s2 !strbuf) (strbuf-push-str! s1 tg))
@@ -170,16 +170,18 @@
   ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)` so the JS VM charges fuel
   ;; proportional to total bytes serialized and parsed (prevents large-attribute querySelector CPU DoS).
   (def dom-query-css-metered ((entries (map str DomEntry)) (sel str) (all? bool)) -> (pair (list str) i64)
-    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (not (w16/v16-selector-valid? sel)))
+    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (null (w16/v16-compile-selector sel)))
       (cons nil 0)
       (let* ((html (serialize-dom-html entries))
              (hlen (len html)))
         (match (h5/html-parse-opts html (h5/html-default-limits))
           ((res/Err _) (cons nil hlen))
           ((res/Ok doc)
-           (match (w16/h5-query-all doc sel t)
-             ((res/Err _) (cons nil hlen))
-             ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) hlen))))))))
+           (let* ((qr (w16/h5-query-all-metered doc sel t 16000000))
+                  (cost (fx+ hlen (cdr qr))))
+             (match (car qr)
+               ((res/Err _) (cons nil cost))
+               ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) cost)))))))))
 
   ;; Query live mediated DOM entries using `lib/css_selector.aln` (supports `#id`, `.class`, `tag`, `tag.class`,
   ;; descendant `a b`, child `a > b`, `[attr=val]`, comma lists, etc.). Returns matching IDs in document order.

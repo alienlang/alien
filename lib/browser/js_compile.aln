@@ -505,7 +505,7 @@
 
   ;; One JSON value at i0 (nesting depth d <= 16): (value . end).
   (def- jp-value ((s str) (i0 i64) (n i64) (d i64)) -> (res/Result (pair js/JsVal i64) str)
-    (let* ((i (bi/jp-ws s i0 n)) (b (if (fx< i n) (byte s i) 0)))
+    (let* ((i (bi/jp-ws s i0 n)) (b (if (fx< i n) (lim/lim-b-at s i) 0)))
       (cond
         ((and (fx>= d 16) (or (fx= b 91) (fx= b 123))) (res/Err "ERR_LIMIT: JSON nesting exceeds depth 16"))
         ((fx>= i n) (res/Err "SyntaxError: unexpected end of JSON input"))
@@ -527,7 +527,7 @@
   (def- jp-arr ((s str) (i0 i64) (n i64) (d i64) (acc (list js/JsVal)) (cnt i64)) -> (res/Result (pair js/JsVal i64) str)
     (let ((i (bi/jp-ws s i0 n)))
       (cond
-        ((and (fx= cnt 0) (fx< i n) (fx= (byte s i) 93)) (res/Ok (cons (js/JArr (vec)) (fx+ i 1))))
+        ((and (fx= cnt 0) (fx< i n) (fx= (lim/lim-b-at s i) 93)) (res/Ok (cons (js/JArr (vec)) (fx+ i 1))))
         ((fx>= cnt 4096) (res/Err "ERR_LIMIT: JSON array exceeds 4096 elements"))
         (t
          (match (jp-value s i n (fx+ d 1))
@@ -535,33 +535,33 @@
            ((res/Ok pv)
             (let ((j (bi/jp-ws s (cdr pv) n)) (acc2 (cons (car pv) acc)))
               (cond
-                ((and (fx< j n) (fx= (byte s j) 44)) (jp-arr s (fx+ j 1) n d acc2 (fx+ cnt 1)))
-                ((and (fx< j n) (fx= (byte s j) 93)) (res/Ok (cons (js/JArr (apply vec (reverse acc2))) (fx+ j 1))))
+                ((and (fx< j n) (fx= (lim/lim-b-at s j) 44)) (jp-arr s (fx+ j 1) n d acc2 (fx+ cnt 1)))
+                ((and (fx< j n) (fx= (lim/lim-b-at s j) 93)) (res/Ok (cons (js/JArr (apply vec (reverse acc2))) (fx+ j 1))))
                 (t (res/Err "SyntaxError: expected ',' or ']' in JSON"))))))))))
 
   ;; JSON object members (prototype-pollution keys and keys starting with a control byte are dropped).
   (def- jp-obj ((s str) (i0 i64) (n i64) (d i64) (acc (map str js/JsVal)) (cnt i64)) -> (res/Result (pair js/JsVal i64) str)
     (let ((i (bi/jp-ws s i0 n)))
       (cond
-        ((and (fx= cnt 0) (fx< i n) (fx= (byte s i) 125)) (res/Ok (cons (js/JObj acc) (fx+ i 1))))
+        ((and (fx= cnt 0) (fx< i n) (fx= (lim/lim-b-at s i) 125)) (res/Ok (cons (js/JObj acc) (fx+ i 1))))
         ((fx>= cnt 4096) (res/Err "ERR_LIMIT: JSON object exceeds 4096 members"))
-        ((not (and (fx< i n) (fx= (byte s i) 34))) (res/Err "SyntaxError: expected a string key in JSON"))
+        ((not (and (fx< i n) (fx= (lim/lim-b-at s i) 34))) (res/Err "SyntaxError: expected a string key in JSON"))
         (t
          (let* ((kp (bi/jp-str s (fx+ i 1) n (strbuf-new 16)))
                 (c (bi/jp-ws s (if (fx< (cdr kp) 0) n (cdr kp)) n))
                 (k (car kp)))
-           (if (not (and (fx< c n) (fx= (byte s c) 58)))
+           (if (not (and (fx< c n) (fx= (lim/lim-b-at s c) 58)))
              (res/Err "SyntaxError: expected ':' in JSON")
              (match (jp-value s (fx+ c 1) n (fx+ d 1))
                ((res/Err e) (res/Err e))
                ((res/Ok pv)
                 (let ((m2 (if (or (bi/js-prop-forbidden? k)
-                                  (and (fx> (len k) 0) (fx<= (byte k 0) 32)))
+                                  (and (fx> (len k) 0) (fx<= (lim/lim-b-at k 0) 32)))
                             acc (put acc k (car pv))))
                       (j (bi/jp-ws s (cdr pv) n)))
                   (cond
-                    ((and (fx< j n) (fx= (byte s j) 44)) (jp-obj s (fx+ j 1) n d m2 (fx+ cnt 1)))
-                    ((and (fx< j n) (fx= (byte s j) 125)) (res/Ok (cons (js/JObj m2) (fx+ j 1))))
+                    ((and (fx< j n) (fx= (lim/lim-b-at s j) 44)) (jp-obj s (fx+ j 1) n d m2 (fx+ cnt 1)))
+                    ((and (fx< j n) (fx= (lim/lim-b-at s j) 125)) (res/Ok (cons (js/JObj m2) (fx+ j 1))))
                     (t (res/Err "SyntaxError: expected ',' or '}' in JSON"))))))))))))
 
   ;; Bounded JSON.parse: text <= 64 KiB, nesting depth <= 16, arrays and objects <= 4096 entries.
@@ -630,7 +630,7 @@
   ;; Count quoted bytes using the same escapes as quote-go, stopping as soon as space runs out.
   (def- json-quote-room ((s str) (i i64) (n i64) (left i64)) -> i64
     (if (or (fx< left 0) (fx>= i n)) left
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (json-quote-room s (fx+ i 1) n
           (fx- left (cond ((or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9)) 2) ((fx< b 32) 6) (t 1)))))))
 
@@ -785,11 +785,11 @@
 
   ;; End of the identifier word from i.
   (def- word-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (id-byte? (byte s i))) (word-end s (fx+ i 1) n) i))
+    (if (and (fx< i n) (id-byte? (lim/lim-b-at s i))) (word-end s (fx+ i 1) n) i))
 
   ;; Index past the string literal whose quote q opened before i (an unescaped newline ends a bad string).
   (def- str-end ((s str) (i i64) (n i64) (q i64)) -> i64
-    (cond ((fx>= i n) n) ((fx= (byte s i) 92) (str-end s (fx+ i 2) n q)) ((fx= (byte s i) q) (fx+ i 1)) ((fx= (byte s i) 10) i)
+    (cond ((fx>= i n) n) ((fx= (lim/lim-b-at s i) 92) (str-end s (fx+ i 2) n q)) ((fx= (lim/lim-b-at s i) q) (fx+ i 1)) ((fx= (lim/lim-b-at s i) 10) i)
           (t (str-end s (fx+ i 1) n q))))
 
   ;; Skip a complete template without rewriting it; let the strict lexer diagnose a malformed tail.
@@ -800,7 +800,7 @@
   (def- re-end ((s str) (i i64) (n i64) (cls bool)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond ((fx= b 92) (re-end s (fx+ i 2) n cls))
               ((fx= b 10) i)
               ((fx= b 91) (re-end s (fx+ i 1) n t))
@@ -810,18 +810,18 @@
 
   ;; Index of the line break ending a line comment.
   (def- line-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte s i) 10)) i (line-end s (fx+ i 1) n)))
+    (if (or (fx>= i n) (fx= (lim/lim-b-at s i) 10)) i (line-end s (fx+ i 1) n)))
 
   ;; Index past the `*/` closing a block comment.
   (def- cmt-end ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= (fx+ i 1) n) n) ((and (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2)) (t (cmt-end s (fx+ i 1) n))))
+    (cond ((fx>= (fx+ i 1) n) n) ((and (fx= (lim/lim-b-at s i) 42) (fx= (lim/lim-b-at s (fx+ i 1)) 47)) (fx+ i 2)) (t (cmt-end s (fx+ i 1) n))))
 
   ;; Index of the next significant byte from i (whitespace and comments skipped).
   (def- skip-wsc ((s str) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) n)
-          ((bi/fg-ws? (byte s i)) (skip-wsc s (fx+ i 1) n))
-          ((and (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47)) (skip-wsc s (line-end s i n) n))
-          ((and (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42)) (skip-wsc s (cmt-end s (fx+ i 2) n) n))
+          ((bi/fg-ws? (lim/lim-b-at s i)) (skip-wsc s (fx+ i 1) n))
+          ((and (fx= (lim/lim-b-at s i) 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47)) (skip-wsc s (line-end s i n) n))
+          ((and (fx= (lim/lim-b-at s i) 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 42)) (skip-wsc s (cmt-end s (fx+ i 2) n) n))
           (t i)))
 
   ;; True for keywords after which an expression must follow (no automatic semicolon after them).
@@ -833,8 +833,8 @@
     (let ((j (skip-wsc s i n)))
       (cond
         ((fx>= j n) t)
-        ((id-byte? (byte s j)) (let ((w (sub s j (word-end s j n)))) (not (or (se? w "else") (se? w "catch") (se? w "finally")))))
-        (t (let ((b (byte s j))) (or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 123) (fx= b 125) (fx= b 33)))))))
+        ((id-byte? (lim/lim-b-at s j)) (let ((w (sub s j (word-end s j n)))) (not (or (se? w "else") (se? w "catch") (se? w "finally")))))
+        (t (let ((b (lim/lim-b-at s j))) (or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 123) (fx= b 125) (fx= b 33)))))))
 
   ;; True when the next significant word from i is `else` (an if statement continues past its `;`).
   (def- next-else? ((s str) (i i64) (n i64)) -> bool
@@ -854,11 +854,11 @@
   (def- split-go ((s str) (i i64) (n i64) (st i64) (d i64) (lastc i64) (hdr bool) (acc (list str))) -> (list str)
     (if (fx>= i n)
       (reverse (push-stmt s st n acc))
-      (let ((b (byte s i)) (b2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (let ((b (lim/lim-b-at s i)) (b2 (if (fx< (fx+ i 1) n) (lim/lim-b-at s (fx+ i 1)) 0)))
         (cond
           ((and (fx= b 10) (fx= d 0) (fx= lastc 1))
            (let ((j (skip-wsc s (fx+ i 1) n)))
-             (if (and (fx< j n) (let ((c (byte s j))) (or (id-byte? c) (fx= c 34) (fx= c 39) (fx= c 96))))
+             (if (and (fx< j n) (let ((c (lim/lim-b-at s j))) (or (id-byte? c) (fx= c 34) (fx= c 39) (fx= c 96))))
                (split-go s j n (fx+ i 1) 0 0 nil (push-stmt s st i acc))
                (split-go s j n st d lastc hdr acc))))
           ((bi/fg-ws? b) (split-go s (fx+ i 1) n st d lastc hdr acc))
@@ -895,10 +895,10 @@
   ;; generators, switch, do-while, decorators and destructuring declarations.
   (def- unsupported-stmt? ((s str)) -> bool
     (let* ((n (len s)) (i (skip-wsc s 0 n)) (e (word-end s i n))
-           (w (sub s i e)) (j (skip-wsc s e n)) (c (if (fx< j n) (byte s j) 0)))
+           (w (sub s i e)) (j (skip-wsc s e n)) (c (if (fx< j n) (lim/lim-b-at s j) 0)))
       (or (se? w "import") (se? w "export") (se? w "class") (se? w "async") (se? w "await") (se? w "yield")
           (se? w "enum") (se? w "interface") (se? w "switch") (se? w "do") (se? w "type")
-          (and (fx< i n) (fx= (byte s i) 64))
+          (and (fx< i n) (fx= (lim/lim-b-at s i) 64))
           (and (or (se? w "let") (se? w "const") (se? w "var")) (or (fx= c 123) (fx= c 91)))
           (and (se? w "function") (fx= c 42)))))
 
@@ -906,7 +906,7 @@
   ;; Object.keys(e)) binding x first in the body: `(vec header next-i fail-scan-bytes)`, next-i -1 when not that form.
   (def- forof-head ((s str) (i i64) (n i64) (k i64) (dp i64)) -> (tuple str i64 i64)
     (let ((j (skip-wsc s i n)))
-      (if (or (fx>= j n) (not (fx= (byte s j) 40)))
+      (if (or (fx>= j n) (not (fx= (lim/lim-b-at s j) 40)))
         (vec "" -1 0)
         (let* ((j2 (skip-wsc s (fx+ j 1) n))
                (w1 (sub s j2 (word-end s j2 n)))
@@ -920,7 +920,7 @@
             (let* ((e0 (fx+ j4 2))
                    (pe (subst-end-paren s e0 n 0 dp))
                    (bi (if (fx< pe 0) n (skip-wsc s (fx+ pe 1) n))))
-              (if (or (fx< pe e0) (fx>= bi n) (not (fx= (byte s bi) 123)))
+              (if (or (fx< pe e0) (fx>= bi n) (not (fx= (lim/lim-b-at s bi) 123)))
                 (vec "" -1 (if (fx< pe 0) (fx- n e0) (fx- pe e0)))
                 (let* ((ks (str k)) (iv (cat "__i" ks)) (av (cat "__a" ks))
                        (ex (rw-src (sub s e0 pe) (fx+ dp 1)))
@@ -932,7 +932,7 @@
   (def- subst-end-paren ((s str) (i i64) (n i64) (d i64) (dp i64)) -> i64
     (if (fx>= i n)
       -1
-      (let ((b (byte s i)) (b2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (let ((b (lim/lim-b-at s i)) (b2 (if (fx< (fx+ i 1) n) (lim/lim-b-at s (fx+ i 1)) 0)))
         (cond ((or (fx= b 34) (fx= b 39)) (subst-end-paren s (str-end s (fx+ i 1) n b) n d dp))
               ((and (fx= b 47) (fx= b2 47)) (subst-end-paren s (line-end s i n) n d dp))
               ((and (fx= b 47) (fx= b2 42)) (subst-end-paren s (cmt-end s (fx+ i 2) n) n d dp))
@@ -946,7 +946,7 @@
   (def- rw-go ((s str) (i i64) (n i64) (st i64) (sb !strbuf) (dp i64) (bud i64)) -> !strbuf
     (if (or (fx>= i n) (fx<= bud 0))
       (strbuf-push-slice! sb s st n)
-      (let ((b (byte s i)) (b2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (let ((b (lim/lim-b-at s i)) (b2 (if (fx< (fx+ i 1) n) (lim/lim-b-at s (fx+ i 1)) 0)))
         (cond
           ((or (fx= b 34) (fx= b 39)) (rw-go s (str-end s (fx+ i 1) n b) n st sb dp bud))
           ((and (fx= b 47) (fx= b2 47)) (rw-go s (line-end s i n) n st sb dp bud))
@@ -954,7 +954,7 @@
           ((fx= b 96) (rw-go s (tpl-end s (fx+ i 1) n dp) n st sb dp bud))
           ((id-byte? b)
            (let* ((e (word-end s i n))
-                  (fh (if (and (fx= (fx- e i) 3) (se? (sub s i e) "for") (or (fx= i 0) (not (id-byte? (byte s (fx- i 1))))))
+                  (fh (if (and (fx= (fx- e i) 3) (se? (sub s i e) "for") (or (fx= i 0) (not (id-byte? (lim/lim-b-at s (fx- i 1))))))
                         (forof-head s e n i dp) (vec "" -1 0))))
              (if (fx< (at fh 1) 0)
                (rw-go s e n st sb dp (fx- bud (at fh 2)))
@@ -1137,7 +1137,7 @@
              (match v
                ((js/JObj om) (snap-ws-bucket k om (map-keys om) acc))
                (_ acc))))
-          ((or (fx<= rem 0) (fx= (len k) 0) (fx= (byte k 0) 32) (builtin-ns? k))
+          ((or (fx<= rem 0) (fx= (len k) 0) (fx= (lim/lim-b-at k 0) 32) (builtin-ns? k))
            (snap-vars vars (cdr ks) orig rem acc))
           (t
            (let ((pr (val-has-native? v 0 rem)))
@@ -1170,7 +1170,7 @@
   (def- parse-uint-strict ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (>= i n)
       acc
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (bi/fg-dig? b)
           (let ((nxt (+ (* acc 10) (- b 48))))
             (parse-uint-strict s (+ i 1) n (if (> nxt 1000000) 1000000 nxt)))
@@ -1202,7 +1202,7 @@
           ((and (fx> (len k) 2) (se? (sub k 0 2) "v:"))
            (let ((vn (sub k 2 (len k))))
              (if (or (fx= (len vn) 0)
-                     (fx<= (byte vn 0) 32)
+                     (fx<= (lim/lim-b-at vn 0) 32)
                      (se? vn "__proto__") (se? vn "constructor") (se? vn "prototype"))
                (restore-go snap (cdr ks) r ls lims)
                (match (js/js-exec-source (cat (cat "(" src) ")") r lims)

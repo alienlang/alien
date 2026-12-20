@@ -114,7 +114,7 @@ Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.
   - **Multi-Tab Isolation & Storage:** Pure multi-tab `BrowserShell` with chrome, BM25 Omnibox, and isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln`, `ADML` v1 WAL + 4-peer Merkle sync, and `ALST1` CRC-32 snapshots over `os_vfs`.
   - **HTTP Cache & Live Transports:** Origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, and 20-domain AlienOS isolation.
 
-All 97 pure browser modules in `lib/browser/` (100 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln`, [`net_svc.aln`](../lib/browser/net_svc.aln), and [`net_ws_sse.aln`](../lib/browser/net_ws_sse.aln) (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
+All 102 pure browser modules in `lib/browser/` (105 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln`, [`net_svc.aln`](../lib/browser/net_svc.aln), and [`net_ws_sse.aln`](../lib/browser/net_ws_sse.aln) (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
 
 ---
 

@@ -13,7 +13,8 @@
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import browser.sec_url :as u)
-  (import browser.web_v15 :as w15)
+  (import browser.web_v15f :as w15)
+  (import browser.js_dom_v14 :as d14)
   (import browser.js_builtins :as bi) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V15-MAX-TURN-ID () -> i64 1073741823)
@@ -723,17 +724,9 @@
   ;; ---------------------------------------------------------------------------
   ;; Precomputed Event Bubbling Path (Visited-Set Guarded, Depth <= 32, Verified Guard!)
   ;; ---------------------------------------------------------------------------
-  (def- bubble-go ((parents (map str str)) (cur str) (depth i64) (seen (map str bool)) (acc (list str))) -> (list str)
-    (cond
-      ((or (fx= (len cur) 0) (has seen cur)) (reverse acc))
-      ((not (fx= (vs/sec-event-bubble-ok (clampi depth 0 1000) 0 1 0) 1)) (reverse acc))
-      (t
-       (let ((p (get-or parents cur "")))
-         (bubble-go parents p (fx+ depth 1) (put seen cur t) (cons cur acc))))))
-
   ;; Precompute propagation path [target, parent, ..., root] ONCE before invoking listeners!
   (def v15-build-bubble-path ((parents (map str str)) (target-id str)) -> (list str)
-    (bubble-go parents target-id 0 (map) nil))
+    (d14/v15-build-bubble-path parents target-id))
 
   ;; ---------------------------------------------------------------------------
   ;; Combinator querySelectorAll (`A B`, `A > B`, live sibling index charged to 4,096 probes)
@@ -850,18 +843,6 @@
       ((fx> (fx* (len s) cnt) (V15-MAX-STR-OUT)) (res/Err "RangeError: String.repeat exceeds 65536 bytes"))
       (t (res/Ok (repeat-go s cnt (strbuf-new (fx* (len s) cnt)))))))
 
-  (def- build-pad-go ((pad str) (need i64) (sb !strbuf)) -> str
-    (if (fx<= need 0) (strbuf-to-str sb)
-      (let ((pl (len pad)))
-        (if (fx>= need pl)
-          (build-pad-go pad (fx- need pl) (strbuf-push-str! sb pad))
-          (strbuf-to-str (strbuf-push-str! sb (sub pad 0 need)))))))
-
+  ;; Bounded `String.prototype.padStart` / `padEnd` delegated to `browser.js_dom_v14`.
   (def v15-str-pad ((s str) (target-len i64) (pad-str str) (at-start? bool)) -> (res/Result str str)
-    (let ((sn (len s)))
-      (cond
-        ((fx> target-len (V15-MAX-STR-OUT)) (res/Err "RangeError: String.pad exceeds 65536 bytes"))
-        ((or (fx<= target-len sn) (fx= (len pad-str) 0)) (res/Ok s))
-        (t
-         (let ((fill (build-pad-go pad-str (fx- target-len sn) (strbuf-new (fx- target-len sn)))))
-           (res/Ok (if at-start? (cat fill s) (cat s fill)))))))))
+    (d14/v15-str-pad s target-len pad-str at-start?)))

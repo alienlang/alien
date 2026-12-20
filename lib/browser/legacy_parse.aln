@@ -563,14 +563,6 @@
                  (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
                  (reverse (walkacc-ext-urls acc)) hdoc))))))))
 
-  (def- join-strs-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (let* (((b1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
-             ((b2 !strbuf) (strbuf-push-str! b1 (car xs))))
-        (join-strs-go (cdr xs) sep nil b2))))
-
-  (def- join-strs ((xs (list str)) (sep str)) -> str (join-strs-go xs sep t (strbuf-new 64)))
-
   ;; Explicit heap frame for O(1)-stack pre-order unique dom-id assignment on Wasm32.
   (struct UniqFrame
     (tag str)
