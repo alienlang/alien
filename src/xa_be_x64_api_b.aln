@@ -1499,8 +1499,8 @@
                 (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                 (xa-air-fn-attrs fn)))))))))
 ;; Single RA (+ optional remat) pass returning `(list air-fn mir ra)`.
-(def- xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m)
-  (let* ((mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
+(def- xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+  (let* ((mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns fn-lbl-map) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
@@ -1508,7 +1508,7 @@
          (fn1 (if (null fn1a) nil (xa-air-l-r1w-fn fn1a))))
     (if (null fn1)
       (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc fn1 target nogc-fns) fn1 ipra-m))
+      (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn1 target nogc-fns fn-lbl-map) fn1 ipra-m))
              (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 ;; Bounded post-RA fixpoint applying `xa-be-x64-r1w-param-ra-fn` until verified clean; fails closed by stripping all
@@ -1521,24 +1521,23 @@
        (let ((ffn (xa-be-x64-r1w-strip-all-fn air-fn)))
          (if (null ffn)
            (list air-fn mir ra)
-           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m))))
+           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))))
       (t
-       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m)))
+       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
            (fx- rem 1)))))))
 ;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
 ;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
 ;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((bmi2-ok (and (not fast-ra-p) (not (null fn-lbl-map)) (not (has fn-lbl-map 'xa-no-bmi2))
-                       (or (has fn-lbl-map 'xa-fpx-preconditions) (has fn-lbl-map 'xa-fpx-runtime-preconditions))))
-         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-fn air-fn00) air-fn00))
+  (let* ((bmi2-ok (and (not fast-ra-p) (xa-be-x64-bmi2-enabled-p fn-lbl-map)))
+         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-ext-fn (xa-be-x64-bmi2-ver-fn air-fn00) target) air-fn00))
          (air-fn00b (if fast-ra-p air-fn00a (xa-be-x64-r1w-hoist-extra-fix-fn air-fn00a)))
          (air-fn0a (xa-be-x64-vsib-fold-fn air-fn00b))
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
-         (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m)))
+         (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 ;; Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 ;; `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
@@ -1550,9 +1549,7 @@
     (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
 ;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 (def- xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn00 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((fn-lbl-map (if (and (not (null td)) (xa-tgt-freestanding-p td) (not (null fn-lbl-map)))
-                       (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map))
-         (mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
+  (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
          (air-l-fn0 (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn00 mv-m) air-l-fn00))
          (rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
          (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))
@@ -1674,8 +1671,10 @@
 ;; Shared post-legalization backend; runtime callers apply their trusted whole-module context first. A call-free
 ;; `tc-r15` function may borrow `r15` (xa-be-x64-r15b-cand-p), recompiled with it pinned if its IR fails the check.
 (def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (xa-be-x64-compile-fn-legalized-b air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m
-    (not fast-ra-p)))
+  (let ((flm (if (and (not (null td)) (xa-tgt-freestanding-p td) (mapp fn-lbl-map) (not (has fn-lbl-map 'xa-no-bmi2)))
+               (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map)))
+    (xa-be-x64-compile-fn-legalized-b air-l-fn0 flm data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m
+      (not fast-ra-p))))
 ;; xa-be-x64-compile-fn-legalized with `r15` borrowing allowed only when `r15b-ok`.
 (def- xa-be-x64-compile-fn-legalized-b (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-ok)
   (cond

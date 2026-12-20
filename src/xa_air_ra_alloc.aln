@@ -2852,8 +2852,7 @@
 ;; allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
 ;; unchanged when neither applies.
 (def xa-air-ra-remat-presplit (air-fn0 target)
-  (let* ((air-fn0b (xa-be-x64-bmi2-ver-ext-fn air-fn0 target))
-         (air-fn (xa-air-ra-xc-mark-exit-calls air-fn0b target))
+  (let* ((air-fn (xa-air-ra-xc-mark-exit-calls air-fn0 target))
          (blocks (xa-air-fn-blocks air-fn))
          (nb (vec-len blocks))
          (sc (if (fx= nb 0)
