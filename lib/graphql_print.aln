@@ -588,11 +588,11 @@
            ((o5 !strbuf) (match (ast/gvardef-default v)
                            ((res/Some dv) (e-val dv 0 cap (strbuf-push-str! o4 " = ")))
                            ((res/None) o4))))
-      (e-dirs-sp (ast/gvardef-dirs v) 0 cap o5)))
+      (if (over? o5 cap) o5 (e-dirs-sp (ast/gvardef-dirs v) 0 cap o5))))
 
   ;; Appends variable definitions joined by ", ".
   (def- e-vardefs ((vs (list ast/GVarDef)) (k i64) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null vs) (fx> (strbuf-len out) cap))
+    (if (or (null vs) (over? out cap))
       out
       (e-vardefs (cdr vs) (fx+ k 1) cap (e-vardef (car vs) cap (if (fx> k 0) (strbuf-push-str! out ", ") out)))))
 
@@ -928,10 +928,11 @@
                                    (c-word out pw name)))
                    ((o2 !strbuf) (if (null args) o1 (c-paren-args args cap o1)))
                    ((o3 !strbuf) (if (null dirs) o2 (c-dirs dirs cap o2))))
-              (if (null sub)
-                (c-sel-work tl (sel-word? hd) stk cap o3)
-                (let ((s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
-                  (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o3 123))))))
+              (cond
+                ((over? o3 cap) o3)
+                ((null sub) (c-sel-work tl (sel-word? hd) stk cap o3))
+                (t (let ((s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
+                     (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o3 123)))))))
            ((ast/SSpread name dirs)
             (let* (((o1 !strbuf) (c-space out pw))
                    ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
@@ -940,9 +941,11 @@
             (let* (((o1 !strbuf) (c-space out pw))
                    ((o2 !strbuf) (strbuf-push-str! o1 "..."))
                    ((o3 !strbuf) (if (fx> (len on) 0) (strbuf-push-str! (strbuf-push-str! o2 "on ") on) o2))
-                   ((o4 !strbuf) (if (null dirs) o3 (c-dirs dirs cap o3)))
-                   (s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
-              (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o4 123)))))))))
+                   ((o4 !strbuf) (if (null dirs) o3 (c-dirs dirs cap o3))))
+              (if (over? o4 cap)
+                o4
+                (let ((s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
+                  (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o4 123)))))))))))
 
   ;; Appends a compact selection set in O(1) call stack.
   (def- c-selset ((sels (list ast/GSel)) (cap i64) (out !strbuf)) -> !strbuf
@@ -960,46 +963,55 @@
 
   ;; Appends compact input value definitions.
   (def- c-inputs ((as (list ast/GInputVal)) (pw bool) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null as) (fx> (strbuf-len out) cap))
+    (if (or (null as) (over? out cap))
       out
-      (let* ((a (car as))
-             ((o1 !strbuf) (c-desc (ast/ginputval-desc a) pw cap out))
-             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (ast/ginputval-desc a))) (ast/ginputval-name a)))
-             ((o3 !strbuf) (strbuf-push-byte! o2 58))
-             ((o4 !strbuf) (c-type (ast/ginputval-type a) nil o3))
-             ((o5 !strbuf) (match (ast/ginputval-default a)
-                             ((res/Some dv) (c-val dv nil cap (strbuf-push-byte! o4 61)))
-                             ((res/None) o4)))
-             ((o6 !strbuf) (c-dirs (ast/ginputval-dirs a) cap o5)))
-        (c-inputs (cdr as) (input-word? a) cap o6))))
+      (let* ((a (car as)) (desc (ast/ginputval-desc a))
+             ((o1 !strbuf) (c-desc desc pw cap out)))
+        (if (and (has-desc? desc) (over? o1 cap))
+          o1
+          (let* (((o2 !strbuf) (c-word o1 (or pw (has-desc? desc)) (ast/ginputval-name a)))
+                 ((o3 !strbuf) (strbuf-push-byte! o2 58))
+                 ((o4 !strbuf) (c-type (ast/ginputval-type a) nil o3))
+                 ((o5 !strbuf) (match (ast/ginputval-default a)
+                                 ((res/Some dv) (c-val dv nil cap (strbuf-push-byte! o4 61)))
+                                 ((res/None) o4)))
+                 ((o6 !strbuf) (c-dirs (ast/ginputval-dirs a) cap o5)))
+            (c-inputs (cdr as) (input-word? a) cap o6))))))
 
   ;; Appends a compact bracketed input definition list when non-empty.
   (def- c-input-block ((as (list ast/GInputVal)) (open i64) (close i64) (cap i64) (out !strbuf)) -> !strbuf
     (if (null as) out
-      (let* (((o1 !strbuf) (strbuf-push-byte! out open)) ((o2 !strbuf) (c-inputs as nil cap o1))) (strbuf-push-byte! o2 close))))
+      (let* (((o1 !strbuf) (strbuf-push-byte! out open)) ((o2 !strbuf) (c-inputs as nil cap o1)))
+        (if (over? o2 cap) o2 (strbuf-push-byte! o2 close)))))
 
   ;; Appends compact field definitions.
   (def- c-fielddefs ((fs (list ast/GFieldDef)) (pw bool) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null fs) (fx> (strbuf-len out) cap))
+    (if (or (null fs) (over? out cap))
       out
-      (let* ((f (car fs))
-             ((o1 !strbuf) (c-desc (ast/gfielddef-desc f) pw cap out))
-             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (ast/gfielddef-desc f))) (ast/gfielddef-name f)))
-             ((o3 !strbuf) (c-input-block (ast/gfielddef-args f) 40 41 cap o2))
-             ((o4 !strbuf) (strbuf-push-byte! o3 58))
-             ((o5 !strbuf) (c-type (ast/gfielddef-type f) nil o4))
-             ((o6 !strbuf) (c-dirs (ast/gfielddef-dirs f) cap o5)))
-        (c-fielddefs (cdr fs) (dirs-word? (ast/gfielddef-dirs f) (type-word? (ast/gfielddef-type f))) cap o6))))
+      (let* ((f (car fs)) (desc (ast/gfielddef-desc f))
+             ((o1 !strbuf) (c-desc desc pw cap out)))
+        (if (and (has-desc? desc) (over? o1 cap))
+          o1
+          (let* (((o2 !strbuf) (c-word o1 (or pw (has-desc? desc)) (ast/gfielddef-name f)))
+                 ((o3 !strbuf) (c-input-block (ast/gfielddef-args f) 40 41 cap o2)))
+            (if (over? o3 cap)
+              o3
+              (let* (((o4 !strbuf) (strbuf-push-byte! o3 58))
+                     ((o5 !strbuf) (c-type (ast/gfielddef-type f) nil o4))
+                     ((o6 !strbuf) (c-dirs (ast/gfielddef-dirs f) cap o5)))
+                (c-fielddefs (cdr fs) (dirs-word? (ast/gfielddef-dirs f) (type-word? (ast/gfielddef-type f))) cap o6))))))))
 
   ;; Appends compact enum value definitions.
   (def- c-enumvals ((es (list ast/GEnumVal)) (pw bool) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null es) (fx> (strbuf-len out) cap))
+    (if (or (null es) (over? out cap))
       out
-      (let* ((e (car es))
-             ((o1 !strbuf) (c-desc (ast/genumval-desc e) pw cap out))
-             ((o2 !strbuf) (c-word o1 (or pw (has-desc? (ast/genumval-desc e))) (ast/genumval-name e)))
-             ((o3 !strbuf) (c-dirs (ast/genumval-dirs e) cap o2)))
-        (c-enumvals (cdr es) (dirs-word? (ast/genumval-dirs e) t) cap o3))))
+      (let* ((e (car es)) (desc (ast/genumval-desc e))
+             ((o1 !strbuf) (c-desc desc pw cap out)))
+        (if (and (has-desc? desc) (over? o1 cap))
+          o1
+          (let* (((o2 !strbuf) (c-word o1 (or pw (has-desc? desc)) (ast/genumval-name e)))
+                 ((o3 !strbuf) (c-dirs (ast/genumval-dirs e) cap o2)))
+            (c-enumvals (cdr es) (dirs-word? (ast/genumval-dirs e) t) cap o3))))))
 
   ;; Appends compact root operation types.
   (def- c-optypes ((os (list ast/GOpType)) (pw bool) (cap i64) (out !strbuf)) -> !strbuf
@@ -1026,43 +1038,53 @@
          (c-selset sel cap out)
          (let* (((o1 !strbuf) (c-word out pw (op-word kind)))
                 ((o2 !strbuf) (if (fx> (len name) 0) (c-word o1 t name) o1))
-                ((o3 !strbuf) (if (null vars) o2 (strbuf-push-byte! (c-vardefs vars cap (strbuf-push-byte! o2 40)) 41))))
-           (c-selset sel cap (c-dirs dirs cap o3)))))
+                ((o3 !strbuf) (if (null vars) o2
+                                (let (((p3 !strbuf) (c-vardefs vars cap (strbuf-push-byte! o2 40))))
+                                  (if (over? p3 cap) p3 (strbuf-push-byte! p3 41)))))
+                ((o4 !strbuf) (c-dirs dirs cap o3)))
+           (if (over? o4 cap) o4 (c-selset sel cap o4)))))
       ((ast/DFrag name on dirs sel)
        (let* (((o1 !strbuf) (c-word out pw "fragment")) ((o2 !strbuf) (c-word o1 t name)) ((o3 !strbuf) (c-word o2 t "on"))
               ((o4 !strbuf) (c-word o3 t on)) ((o5 !strbuf) (c-dirs dirs cap o4)))
-         (c-selset sel cap o5)))
+         (if (over? o5 cap) o5 (c-selset sel cap o5))))
       ((ast/DSchema ext desc dirs ops)
        (let* (((o1 !strbuf) (c-head desc ext "schema" "" pw cap out)) ((o2 !strbuf) (c-dirs dirs cap o1)))
-         (if (null ops) o2
-           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-optypes ops nil cap o3))) (strbuf-push-byte! o4 125)))))
-      ((ast/DScalar ext desc name dirs) (let* (((o1 !strbuf) (c-head desc ext "scalar" name pw cap out))) (c-dirs dirs cap o1)))
+         (if (or (null ops) (over? o2 cap)) o2
+           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-optypes ops nil cap o3)))
+             (if (over? o4 cap) o4 (strbuf-push-byte! o4 125))))))
+      ((ast/DScalar ext desc name dirs) (let (((o1 !strbuf) (c-head desc ext "scalar" name pw cap out))) (c-dirs dirs cap o1)))
       ((ast/DObject ext iface desc name ifs dirs fields)
-       (let* (((o1 !strbuf) (c-head desc ext (if iface "interface" "type") name pw cap out))
-              ((o2 !strbuf) (if (null ifs) o1 (c-names ifs 38 t cap (c-word o1 t "implements"))))
-              ((o3 !strbuf) (c-dirs dirs cap o2)))
-         (if (null fields) o3
-           (let* (((o4 !strbuf) (strbuf-push-byte! o3 123)) ((o5 !strbuf) (c-fielddefs fields nil cap o4))) (strbuf-push-byte! o5 125)))))
+       (let (((o1 !strbuf) (c-head desc ext (if iface "interface" "type") name pw cap out)))
+         (if (over? o1 cap) o1
+           (let* (((o2 !strbuf) (if (null ifs) o1 (c-names ifs 38 t cap (c-word o1 t "implements"))))
+                  ((o3 !strbuf) (c-dirs dirs cap o2)))
+             (if (or (null fields) (over? o3 cap)) o3
+               (let* (((o4 !strbuf) (strbuf-push-byte! o3 123)) ((o5 !strbuf) (c-fielddefs fields nil cap o4)))
+                 (if (over? o5 cap) o5 (strbuf-push-byte! o5 125))))))))
       ((ast/DUnion ext desc name dirs types)
        (let* (((o1 !strbuf) (c-head desc ext "union" name pw cap out)) ((o2 !strbuf) (c-dirs dirs cap o1)))
-         (if (null types) o2 (c-names types 124 nil cap (strbuf-push-byte! o2 61)))))
+         (if (or (null types) (over? o2 cap)) o2 (c-names types 124 nil cap (strbuf-push-byte! o2 61)))))
       ((ast/DEnum ext desc name dirs vals)
        (let* (((o1 !strbuf) (c-head desc ext "enum" name pw cap out)) ((o2 !strbuf) (c-dirs dirs cap o1)))
-         (if (null vals) o2
-           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-enumvals vals nil cap o3))) (strbuf-push-byte! o4 125)))))
+         (if (or (null vals) (over? o2 cap)) o2
+           (let* (((o3 !strbuf) (strbuf-push-byte! o2 123)) ((o4 !strbuf) (c-enumvals vals nil cap o3)))
+             (if (over? o4 cap) o4 (strbuf-push-byte! o4 125))))))
       ((ast/DInput ext desc name dirs fields)
        (let* (((o1 !strbuf) (c-head desc ext "input" name pw cap out)) ((o2 !strbuf) (c-dirs dirs cap o1)))
-         (c-input-block fields 123 125 cap o2)))
+         (if (over? o2 cap) o2 (c-input-block fields 123 125 cap o2))))
       ((ast/DDirective desc name args rep locs)
-       (let* (((o1 !strbuf) (c-head desc nil "directive" "" pw cap out)) ((o2 !strbuf) (strbuf-push-byte! o1 64))
-              ((o3 !strbuf) (strbuf-push-str! o2 name)) ((o4 !strbuf) (c-input-block args 40 41 cap o3))
-              (pw4 (null args))
-              ((o6 !strbuf) (c-word (if rep (c-word o4 pw4 "repeatable") o4) (or pw4 rep) "on")))
-         (c-names locs 124 t cap o6)))))
+       (let (((o1 !strbuf) (c-head desc nil "directive" "" pw cap out)))
+         (if (over? o1 cap) o1
+           (let* (((o2 !strbuf) (strbuf-push-byte! o1 64))
+                  ((o3 !strbuf) (strbuf-push-str! o2 name)) ((o4 !strbuf) (c-input-block args 40 41 cap o3)))
+             (if (over? o4 cap) o4
+               (let* ((pw4 (null args))
+                      ((o6 !strbuf) (c-word (if rep (c-word o4 pw4 "repeatable") o4) (or pw4 rep) "on")))
+                 (c-names locs 124 t cap o6)))))))))
 
   ;; Appends compact variable definitions.
   (def- c-vardefs ((vs (list ast/GVarDef)) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null vs) (fx> (strbuf-len out) cap))
+    (if (or (null vs) (over? out cap))
       out
       (let* ((v (car vs))
              ((o1 !strbuf) (strbuf-push-byte! out 36)) ((o2 !strbuf) (strbuf-push-str! o1 (ast/gvardef-name v)))

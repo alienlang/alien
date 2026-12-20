@@ -4,6 +4,7 @@
 
 (import graphql :as g)
 (import graphql_ast :as ast)
+(import graphql_print :as gp)
 (import result :as res)
 
 ;; Doubles s up to k copies.
@@ -333,24 +334,80 @@
     (pc "scalar S query { a }" "scalar S\n\n{\n  a\n}" "scalar S{a}")
     (pc "enum E query { a } { b }" "enum E\n\nquery {\n  a\n}\n\n{\n  b\n}" "enum E query{a}{b}")))
 
-;; Exact output size pass: a print cap equal to the size succeeds, one byte less fails cleanly.
-(def- print-cap-tests () -> bool
-  (match (g/gql-parse "query Q($v: Int) { a(x: \"\"\"\n  b\n  c\n\"\"\") { d } }")
+;; True when printing src under max-bytes cap fails cleanly (never erases zero-byte cap sentinel into Ok).
+(def- print-cap-rejects? ((src str) (cap i64)) -> bool
+  (match (g/gql-parse src)
     ((res/Err _) nil)
     ((res/Ok doc)
-     (match (g/gql-print doc)
-       ((res/Err _) nil)
-       ((res/Ok p)
-        (let ((n (len p)) (d (g/gql-default-opts)))
-          (and (match (g/gql-print-opts doc (g/gqlopts-with-max-bytes d n)) ((res/Ok q) (equal q p)) ((res/Err _) nil))
-            (match (g/gql-print-opts doc (g/gqlopts-with-max-bytes d (fx- n 1)))
-              ((res/Err e) (equal e (cat "graphql: output exceeds max-bytes (" (str (fx- n 1)) ")"))) ((res/Ok _) nil))
-            (match (g/gql-parse-opts (cat "{" (rep "a{" 120) "b(x: \"\"\"" (rep "x\n" 300000) "\"\"\")" (rep "}" 121))
-                     (g/gqlopts-with-max-depth d 200))
-              ((res/Err _) nil)
-              ((res/Ok big)
-               (and (match (g/gql-print big) ((res/Err e) (equal e "graphql: output exceeds max-bytes (67108864)")) ((res/Ok _) nil))
-                 (match (g/gql-print-compact big) ((res/Ok c) (fx< (len c) 1000000)) ((res/Err _) nil))))))))))))
+     (let ((o (g/gqlopts-with-max-bytes (g/gql-default-opts) cap)))
+       (match (g/gql-print-opts doc o)
+         ((res/Err e) (equal e (cat "graphql: output exceeds max-bytes (" (str cap) ")")))
+         ((res/Ok _) nil))))))
+
+;; True when compact printer gp/c-defs aborts cleanly (len == 0 or len > cap) on cap overflow.
+(def- compact-cap-aborts? ((src str) (cap i64)) -> bool
+  (match (g/gql-parse src)
+    ((res/Err _) nil)
+    ((res/Ok doc)
+     (let* (((sb !strbuf) (gp/c-defs (g/gql-defs doc) nil nil cap (strbuf-new (fx+ cap 1))))
+            (n (strbuf-len sb)))
+       (or (fx= n 0) (fx> n cap))))))
+
+;; True when compact printer gp/c-defs aborts cleanly for every cap in [lo, hi].
+(def- compact-cap-aborts-range? ((src str) (lo i64) (hi i64)) -> bool
+  (if (fx> lo hi) t
+    (and (compact-cap-aborts? src lo) (compact-cap-aborts-range? src (fx+ lo 1) hi))))
+
+;; Verifies canonical and compact cap-abort sentinel propagation across all AST forms (vardefs, dirs, descriptions, names).
+(def- print-cap-sentinel-tests () -> bool
+  (and
+    (print-cap-rejects? "query($a: String = \"01234567890123456789\", $b: Int) { x }" 30)
+    (print-cap-rejects? "query($a: String = \"01234567890123456789\" @d) { x }" 30)
+    (print-cap-rejects? "type T implements LongInterfaceName0123456789 & Other { f: Int }" 40)
+    (compact-cap-aborts? "query($a: String = \"01234567890123456789\", $b: Int) { x }" 24)
+    (compact-cap-aborts? "query($a: String = \"01234567890123456789\" @d) { x }" 24)
+    (compact-cap-aborts? "fragment F on T @d(a: \"01234567890123456789\") { x }" 30)
+    (compact-cap-aborts? "{ f(a: \"01234567890123456789\") @d { x } }" 20)
+    (compact-cap-aborts? "{ ... on T @d(a: \"01234567890123456789\") { x } }" 24)
+    (compact-cap-aborts? "\"01234567890123456789\" schema { query: Q }" 16)
+    (compact-cap-aborts? "\"01234567890123456789\" scalar S @d" 16)
+    (compact-cap-aborts? "\"01234567890123456789\" type T implements A" 19)
+    (compact-cap-aborts? "type T { \"01234567890123456789\" f: Int, g: Int }" 20)
+    (compact-cap-aborts? "type T { f(a: String = \"01234567890123456789\", b: Int): Int, g: Int }" 26)
+    (compact-cap-aborts-range? "type T { f: Int @d(a: \"01234567890123456789\") g: Int }" 17 38)
+    (compact-cap-aborts-range? "type T @d(a: \"01234567890123456789\") { f: Int }" 12 33)
+    (compact-cap-aborts? "\"01234567890123456789\" union U = A | B" 16)
+    (compact-cap-aborts? "union U = LongTypeName0123456789 | B" 24)
+    (compact-cap-aborts? "enum E { \"01234567890123456789\" A, B }" 20)
+    (compact-cap-aborts-range? "enum E { A @d(a: \"01234567890123456789\") B }" 14 35)
+    (compact-cap-aborts? "\"01234567890123456789\" enum E { A }" 16)
+    (compact-cap-aborts? "input I { \"01234567890123456789\" a: Int, b: Int }" 20)
+    (compact-cap-aborts? "input I { a: String = \"01234567890123456789\" @d, b: Int }" 26)
+    (compact-cap-aborts? "\"01234567890123456789\" input I { a: Int }" 16)
+    (compact-cap-aborts? "\"01234567890123456789\" directive @d on FIELD" 19)
+    (compact-cap-aborts? "directive @d(a: String = \"01234567890123456789\") repeatable on FIELD | OBJECT" 30)
+    (compact-cap-aborts? "schema { query: LongQueryTypeName0123456789 mutation: M }" 28)))
+
+;; Exact output size pass: a print cap equal to the size succeeds, one byte less fails cleanly.
+(def- print-cap-tests () -> bool
+  (and
+    (print-cap-sentinel-tests)
+    (match (g/gql-parse "query Q($v: Int) { a(x: \"\"\"\n  b\n  c\n\"\"\") { d } }")
+      ((res/Err _) nil)
+      ((res/Ok doc)
+       (match (g/gql-print doc)
+         ((res/Err _) nil)
+         ((res/Ok p)
+          (let ((n (len p)) (d (g/gql-default-opts)))
+            (and (match (g/gql-print-opts doc (g/gqlopts-with-max-bytes d n)) ((res/Ok q) (equal q p)) ((res/Err _) nil))
+              (match (g/gql-print-opts doc (g/gqlopts-with-max-bytes d (fx- n 1)))
+                ((res/Err e) (equal e (cat "graphql: output exceeds max-bytes (" (str (fx- n 1)) ")"))) ((res/Ok _) nil))
+              (match (g/gql-parse-opts (cat "{" (rep "a{" 120) "b(x: \"\"\"" (rep "x\n" 300000) "\"\"\")" (rep "}" 121))
+                       (g/gqlopts-with-max-depth d 200))
+                ((res/Err _) nil)
+                ((res/Ok big)
+                 (and (match (g/gql-print big) ((res/Err e) (equal e "graphql: output exceeds max-bytes (67108864)")) ((res/Ok _) nil))
+                   (match (g/gql-print-compact big) ((res/Ok c) (fx< (len c) 1000000)) ((res/Err _) nil)))))))))))))
 
 ;; graphql-js 16 per-rule error counts for every schema-free rule.
 (def- validation-tests () -> bool
