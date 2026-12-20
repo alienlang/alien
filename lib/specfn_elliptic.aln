@@ -753,7 +753,7 @@
     (let* ((s2 (f64* sr sr)) (c2 (f64* cr cr))
            (y (if (f64> p 0.0) (f64+ c2 (f64* (f64- 1.0 p) s2)) (f64- 1.0 (f64* p s2)))))
       (cond
-        ((fx= kind 0) (f64* sr (rf-dup-fast c2 y 1.0 64)))
+        ((fx= kind 0) (f64* sr (if (f64< y 1.0e306) (rf-dup-fast c2 y 1.0 64) (rf c2 y 1.0))))
         ((and (f64< p 0.0) (f64> y 1e18))
          (f64* sr (f64/ (f64* (fabs sr) (f64sqrt (f64- 0.0 p))) (f64+ 1.0 (fabs cr)))))
         ((and (f64> y 0.01) (f64< y 100.0))
