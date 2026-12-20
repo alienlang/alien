@@ -1,0 +1,184 @@
+;;; tests/asn1_checked_test.aln -- Compact table-driven conformance, hostile-DER, fail-closed API,
+;;; and encoder-roundtrip suite for lib/asn1_checked.aln (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import asn1_checked :as ac)
+(import result :as res)
+
+;; Build `u8-vec` from a list of byte integers.
+(def- u8-fill ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-fill (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Construct a `u8-vec` from a list of byte values.
+(def- bv ((xs (list i64))) -> u8-vec
+  (u8-fill (u8-vec-make (length xs) 0) xs 0))
+
+;; Convert an ASCII/byte string into `u8-vec`.
+(def- sbv ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Check a list of `(bytes . expected-valid)` vectors against `asn1-valid?`.
+(def- check-der-cases ((xs (list (pair (list i64) bool))) (strict-set bool)) -> bool
+  (if (null xs)
+    t
+    (let* ((b (bv (car (car xs))))
+           (got (ac/asn1-valid? b 0 (u8-vec-len b) 32 256 strict-set)))
+      (if (eq got (cdr (car xs))) (check-der-cases (cdr xs) strict-set) nil))))
+
+;; Test 1: Tag scanning (low/high minimal, leading 0x80, >4B, truncated, universal P/C rules).
+(def- test-tags () -> bool
+  (let* ((t1 (ac/asn1-scan-tag (bv (list 2)) 0 1))
+         (t2 (ac/asn1-scan-tag (bv (list 48)) 0 1))
+         (t3 (ac/asn1-scan-tag (bv (list 159 31)) 0 2))
+         (t4 (ac/asn1-scan-tag (bv (list 159 129 0)) 0 3))
+         (t5 (ac/asn1-scan-tag (bv (list 159 255 255 255 127)) 0 5))
+         (e-eoc (ac/asn1-scan-tag (bv (list 0)) 0 1))
+         (e-pc1 (ac/asn1-scan-tag (bv (list 34)) 0 1))
+         (e-pc2 (ac/asn1-scan-tag (bv (list 16)) 0 1))
+         (e-pc3 (ac/asn1-scan-tag (bv (list 17)) 0 1))
+         (e-nm (ac/asn1-scan-tag (bv (list 159 30)) 0 2))
+         (e-lz (ac/asn1-scan-tag (bv (list 159 128 31)) 0 3))
+         (e-ov (ac/asn1-scan-tag (bv (list 159 129 128 128 128 0)) 0 6))
+         (e-tr (ac/asn1-scan-tag (bv (list 159 129)) 0 2)))
+    (and (fx= (ac/asn1tagres-err t1) 0) (fx= (ac/asn1tagres-tag t1) 2) (not (ac/asn1tagres-constructed t1))
+         (fx= (ac/asn1tagres-err t2) 0) (fx= (ac/asn1tagres-tag t2) 16) (ac/asn1tagres-constructed t2)
+         (fx= (ac/asn1tagres-err t3) 0) (fx= (ac/asn1tagres-tag t3) 31) (fx= (ac/asn1tagres-next t3) 2)
+         (fx= (ac/asn1tagres-err t4) 0) (fx= (ac/asn1tagres-tag t4) 128) (fx= (ac/asn1tagres-next t4) 3)
+         (fx= (ac/asn1tagres-err t5) 0) (fx= (ac/asn1tagres-tag t5) 268435455) (fx= (ac/asn1tagres-next t5) 5)
+         (fx= (ac/asn1tagres-err e-eoc) -4) (fx= (ac/asn1tagres-err e-pc1) -4)
+         (fx= (ac/asn1tagres-err e-pc2) -4) (fx= (ac/asn1tagres-err e-pc3) -4)
+         (fx= (ac/asn1tagres-err e-nm) -4) (fx= (ac/asn1tagres-err e-lz) -4)
+         (fx= (ac/asn1tagres-err e-ov) -4) (fx= (ac/asn1tagres-err e-tr) -2))))
+
+;; Test 2: Definite minimal length scanning (short, long 1..4B, indefinite, 0xFF, non-minimal, len>rem).
+(def- test-lens () -> bool
+  (let* ((buf (u8-vec-make 300 0))
+         (b-l1 (u8-vec-set (u8-vec-set buf 0 129) 1 128))
+         (b-l2 (u8-vec-set (u8-vec-set (u8-vec-set buf 0 130) 1 1) 2 0))
+         (r0 (ac/asn1-scan-len (bv (list 0)) 0 1))
+         (r1 (ac/asn1-scan-len b-l1 0 130))
+         (r2 (ac/asn1-scan-len b-l2 0 259))
+         (e-indef (ac/asn1-scan-len (bv (list 128)) 0 1))
+         (e-ff (ac/asn1-scan-len (bv (list 255 1)) 0 2))
+         (e-5b (ac/asn1-scan-len (bv (list 133 1 0 0 0 0)) 0 6))
+         (e-nm (ac/asn1-scan-len (bv (list 129 127)) 0 2))
+         (e-lz (ac/asn1-scan-len (bv (list 130 0 128)) 0 3))
+         (e-rem (ac/asn1-scan-len (bv (list 5 1 2 3)) 0 4))
+         (e-tr (ac/asn1-scan-len (bv (list 130 1)) 0 2)))
+    (and (fx= (ac/asn1lenres-err r0) 0) (fx= (ac/asn1lenres-length r0) 0)
+         (fx= (ac/asn1lenres-err r1) 0) (fx= (ac/asn1lenres-length r1) 128) (fx= (ac/asn1lenres-next r1) 2)
+         (fx= (ac/asn1lenres-err r2) 0) (fx= (ac/asn1lenres-length r2) 256) (fx= (ac/asn1lenres-next r2) 3)
+         (fx= (ac/asn1lenres-err e-indef) -5) (fx= (ac/asn1lenres-err e-ff) -5)
+         (fx= (ac/asn1lenres-err e-5b) -5) (fx= (ac/asn1lenres-err e-nm) -5)
+         (fx= (ac/asn1lenres-err e-lz) -5) (fx= (ac/asn1lenres-err e-rem) -3)
+         (fx= (ac/asn1lenres-err e-tr) -2))))
+
+;; Test 3: Universal primitive content validators (BOOL, INT, BIT STRING, NULL, OID, UTF8, Printable, IA5, Times).
+(def- test-primitives () -> bool
+  (and (check-der-cases
+         (list (cons (list 1 1 0) t) (cons (list 1 1 255) t) (cons (list 1 1 1) nil) (cons (list 1 0) nil)
+               (cons (list 2 1 0) t) (cons (list 2 2 0 128) t) (cons (list 2 2 255 127) t)
+               (cons (list 2 0) nil) (cons (list 2 2 0 127) nil) (cons (list 2 2 255 128) nil)
+               (cons (list 3 1 0) t) (cons (list 3 2 3 248) t) (cons (list 3 1 1) nil)
+               (cons (list 3 2 8 0) nil) (cons (list 3 2 3 249) nil)
+               (cons (list 5 0) t) (cons (list 5 1 0) nil)
+               (cons (list 6 3 42 134 72) t) (cons (list 6 2 128 1) nil) (cons (list 6 2 42 129) nil)
+               (cons (list 6 10 129 128 128 128 128 128 128 128 128 1) nil)
+               (cons (list 10 1 1) t) (cons (list 10 0) nil) (cons (list 10 2 0 1) nil)
+               (cons (list 42 0) nil) (cons (list 15 0) nil) (cons (list 8 0) nil)
+               (cons (list 11 0) nil) (cons (list 41 0) nil) (cons (list 45 0) nil)
+               (cons (list 50 0) nil) (cons (list 58 3 26 1 65) nil) (cons (list 62 4 30 2 0 65) nil)
+               (cons (list 13 2 1 2) t) (cons (list 13 2 128 1) nil) (cons (list 31 31 0) nil)
+               (cons (list 12 4 240 159 152 128) t) (cons (list 12 3 237 160 128) nil)
+               (cons (list 19 4 65 97 48 63) t) (cons (list 19 1 64) nil)
+               (cons (list 22 2 0 127) t) (cons (list 22 1 128) nil))
+         t)
+       (ac/asn1-utctime-valid? (sbv "000229235959Z") 0 13)
+       (not (ac/asn1-utctime-valid? (sbv "990229235959Z") 0 13))
+       (not (ac/asn1-utctime-valid? (sbv "261301000000Z") 0 13))
+       (not (ac/asn1-utctime-valid? (sbv "260101240000Z") 0 13))
+       (not (ac/asn1-utctime-valid? (sbv "2601010000XXZ") 0 13))
+       (ac/asn1-gentime-valid? (sbv "20000229123045Z") 0 15)
+       (ac/asn1-gentime-valid? (sbv "20261220115314.125Z") 0 19)
+       (not (ac/asn1-gentime-valid? (sbv "19000229123045Z") 0 15))
+       (not (ac/asn1-gentime-valid? (sbv "20261220115314.Z") 0 16))
+       (not (ac/asn1-gentime-valid? (sbv "20261220115314.50Z") 0 18))))
+
+;; Test 4: Container nesting, parent overrun, depth/item caps, SET ordering, and fail-closed API edges.
+(def- test-containers-and-failclosed () -> bool
+  (let* ((seq-ok (bv (list 48 5 2 1 7 5 0)))
+         (seq-over (bv (list 48 3 4 5 1 2 3 4 5)))
+         (set-sorted (bv (list 49 6 2 1 1 2 1 2)))
+         (set-unsorted (bv (list 49 6 2 1 2 2 1 1)))
+         (set-nested-bad (bv (list 49 8 49 6 2 1 2 2 1 1)))
+         (set-nested-ok (bv (list 49 8 49 6 2 1 1 2 1 2)))
+         (nested2 (bv (list 48 4 48 2 5 0))))
+    (and (ac/asn1-valid? seq-ok 0 7 32 64 t)
+         (not (ac/asn1-valid? seq-ok 0 6 32 64 t))
+         (fx= (ac/asn1-validate seq-over 0 9 32 64 t) -3)
+         (ac/asn1-valid? set-sorted 0 8 32 64 t)
+         (not (ac/asn1-valid? set-unsorted 0 8 32 64 t))
+         (ac/asn1-valid? set-unsorted 0 8 32 64 nil)
+         (not (ac/asn1-valid? set-nested-bad 0 10 32 64 t))
+         (fx= (ac/asn1-validate set-nested-bad 0 10 32 64 t) -7)
+         (ac/asn1-valid? set-nested-ok 0 10 32 64 t)
+         (ac/asn1-valid? nested2 0 6 2 64 t)
+         (fx= (ac/asn1-validate nested2 0 6 1 64 t) -9)
+         (fx= (ac/asn1-validate seq-ok 0 7 32 2 t) -6)
+         ;; Fail-closed API invariants: negative bounds, huge max-depth, empty/undersized stack.
+         (not (ac/asn1-valid? seq-ok 0 -1 32 64 t))
+         (not (ac/asn1-valid? seq-ok -1 0 32 64 t))
+         (not (ac/asn1-valid? seq-ok 0 0 32 64 t))
+         (fx= (ac/asn1-stack-len 0) -1)
+         (fx= (ac/asn1-stack-len 129) -1)
+         (fx= (ac/asn1-stack-len 1000000000000) -1)
+         (fx= (ac/asn1-validate seq-ok 0 7 0 64 t) -1)
+         (fx= (ac/asn1-validate seq-ok 0 7 1000000000000 64 t) -1)
+         (fx= (ac/asn1-validate-with-stack seq-ok 0 7 32 64 t (i64-vec-make 0 0)) -1)
+         (fx= (ac/asn1-validate-with-stack seq-ok 0 7 1 64 t (i64-vec-make 4 0)) -1))))
+
+;; Test 5: Canonical encoder-validator roundtrip across BOOLEAN, NULL, TLV hdr, and signed 61-bit INTEGERs.
+(def- check-i64-list ((xs (list i64))) -> bool
+  (if (null xs)
+    t
+    (let* ((v (car xs))
+           (sz (ac/asn1-i64-wire-size v))
+           (buf (ac/asn1-encode-i64 (u8-vec-make 16 0) 2 v)))
+      (if (and (ac/asn1-valid? buf 2 sz 8 8 t) (fx= (ac/asn1-validate buf 2 sz 8 8 t) (fx+ 2 sz)))
+        (check-i64-list (cdr xs))
+        nil))))
+
+;; Run encoder roundtrip and checked Result-wrapper checks.
+(def- test-encoders () -> bool
+  (let* ((b0 (ac/asn1-encode-bool (u8-vec-make 8 0) 1 nil))
+         (b1 (ac/asn1-encode-bool (u8-vec-make 8 0) 1 t))
+         (nu (ac/asn1-encode-null (u8-vec-make 8 0) 1))
+         (hd (ac/asn1-encode-tlv-hdr (u8-vec-make 300 0) 0 4 200))
+         (lr (ac/asn1-scan-len hd 1 300))
+         (cb (ac/asn1-encode-bool-checked t))
+         (cn (ac/asn1-encode-null-checked))
+         (ci (ac/asn1-encode-i64-checked -32769))
+         (cl-ok (ac/asn1-encode-len-checked 300))
+         (cl-bad (ac/asn1-encode-len-checked -1))
+         (ch-ok (ac/asn1-encode-tlv-hdr-checked 4 10))
+         (ch-bad (ac/asn1-encode-tlv-hdr-checked 16 10))
+         (ch-bad-enum (ac/asn1-encode-tlv-hdr-checked 42 0)))
+    (and (ac/asn1-valid? b0 1 3 8 8 t) (ac/asn1-valid? b1 1 3 8 8 t) (ac/asn1-valid? nu 1 2 8 8 t)
+         (fx= (ac/asn1lenres-err lr) 0) (fx= (ac/asn1lenres-length lr) 200)
+         (ac/asn1-valid? hd 0 203 8 8 t)
+         (res/ok-p cb) (res/ok-p cn) (res/ok-p ci) (res/ok-p cl-ok) (res/err-p cl-bad)
+         (res/ok-p ch-ok) (res/err-p ch-bad) (res/err-p ch-bad-enum)
+         (ac/asn1-valid? (res/result-unwrap-or ci (u8-vec-make 0 0)) 0 5 8 8 t)
+         (check-i64-list (list 0 1 -1 127 128 -128 -129 32767 32768 -32768 -32769
+                               2147483647 -2147483648 1152921504606846975 -1152921504606846976)))))
+
+;; Entry point returning the pass marker under `--caps none`.
+(def main () -> str
+  (cond
+    ((not (test-tags)) (error "asn1_checked_test: tags failed"))
+    ((not (test-lens)) (error "asn1_checked_test: lens failed"))
+    ((not (test-primitives)) (error "asn1_checked_test: primitives failed"))
+    ((not (test-containers-and-failclosed)) (error "asn1_checked_test: containers/failclosed failed"))
+    ((not (test-encoders)) (error "asn1_checked_test: encoders failed"))
+    (t "ASN1_CHECKED_OK ALL_TESTS_PASSED")))
