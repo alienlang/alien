@@ -11,7 +11,8 @@
           files-get-dom-hwm files-get-dom-eff-sinks files-get-dom-last-sinks
           files-io-sec-buf files-get-io-sec-mapped files-get-store-fenced
           files-get-mounted files-handle-req
-          nic-admit-ipc nic-ipv4-checksum nic-build-udp-frame
+          nic-admit-ipc nic-ipv4-checksum nic-build-udp-frame nic-build-tag-udp
+          el0-init-step el0-blk-step el0-nic-step el0-files-main-step
           mldsa65-verify
           sigblk-check sigblk-next-ord sigblk-build-stmt sigblk-build-pq
           sigblk-classify sigblk-finalize
@@ -41,6 +42,15 @@
   (extern-c c-nic-cksum "aos_a64_nic_ipv4_checksum" ((hdr c-ptr) (hlen u64)) -> i64)
   (extern-c c-nic-udp "aos_a64_nic_build_udp_frame"
     ((out c-ptr) (cap u64) (pay c-ptr) (plen u64) (ips i64) (ports i64)) -> i64)
+  (extern-c c-nic-tag-udp "aos_a64_nic_build_tag_udp"
+    ((txf c-ptr) (tlen u64) (tag c-ptr) (taglen u64) (plen i64) (dport i64)) -> i64)
+  (extern-c c-el0-init "aos_a64_el0_init_step" ((cmd c-ptr) (clen u64)) -> i64)
+  (extern-c c-el0-blk "aos_a64_el0_blk_step"
+    ((work c-ptr) (wlen u64) (cmd c-ptr) (clen u64)) -> i64)
+  (extern-c c-el0-nic "aos_a64_el0_nic_step"
+    ((txf c-ptr) (tlen u64) (plan c-ptr) (plen u64) (cmd c-ptr) (clen u64)) -> i64)
+  (extern-c c-el0-files-main "aos_a64_el0_files_main_step"
+    ((st c-ptr) (slen u64) (io c-ptr) (ilen u64) (cmd c-ptr) (clen u64)) -> i64)
   (extern-c c-mldsa "cap_mldsa65_verify"
     ((pk c-ptr) (pklen u64) (ms c-ptr) (mslen u64) (scr c-ptr) (slen u64)) -> i64)
   (extern-c c-sb-check "aos_a64_sigblk_check_order" ((sb c-ptr) (n u64)) -> i64)
@@ -51,10 +61,7 @@
   (extern-c c-sb-cls "aos_a64_sigblk_classify_key"
     ((e c-ptr) (el u64) (rk c-ptr) (rl u64) (pk c-ptr) (pl u64)) -> i64)
   (extern-c c-sb-fin "aos_a64_sigblk_finalize_rc" ((admit i64) (pqf i64) (edf i64)) -> i64)
-  (extern-c c-shim-ctl "u_shim_ctl_ptr" () -> u64)
-  (extern-c c-shim-scratch "u_shim_scratch_ptr" () -> u64)
-  (extern-c c-shim-fix-ptr "u_shim_fix_ptr" ((id i32)) -> u64)
-  (extern-c c-shim-fix-len "u_shim_fix_len" ((id i32)) -> u64)
+  (extern-c c-shim-info "u_shim_info" ((id i32)) -> u64)
   (extern-c c-shim-exit "u_shim_exit" ((code i32)) -> void)
 
   ;; Narrow an exact integer known to fit in a fixnum to i64.
@@ -230,6 +237,18 @@
     (if (or (= out 0) (= pay 0)) 0
       (c-nic-udp out cap pay plen (fxor (fxshl sip 32) (fxand dip 4294967295))
                  (fxor (fxshl sport 16) (fxand dport 65535)))))
+  ;; Encode fixed-tag AOSN1A64 UDP frame (plen 1..8) into txf[1536] via aos_a64_nic_build_tag_udp.
+  (def nic-build-tag-udp ((txf int) (tag int) (taglen i64) (plen i64) (dport i64)) -> i64 !ffi
+    (c-nic-tag-udp txf 1536 tag taglen plen dport))
+  ;; Step freestanding EL0 init(2) SVC state machine leaf directly.
+  (def el0-init-step ((cmd int)) -> i64 !ffi (c-el0-init cmd 192))
+  ;; Step freestanding EL0 blk_drv(40) SVC state machine leaf directly.
+  (def el0-blk-step ((work int) (cmd int)) -> i64 !ffi (c-el0-blk work 64 cmd 192))
+  ;; Step freestanding EL0 nic_drv(46) SVC state machine leaf directly.
+  (def el0-nic-step ((txf int) (plan int) (cmd int)) -> i64 !ffi (c-el0-nic txf 1536 plan 64 cmd 192))
+  ;; Step freestanding EL0 files(3) main SVC state machine leaf directly.
+  (def el0-files-main-step ((st int) (io int) (cmd int)) -> i64 !ffi
+    (c-el0-files-main st 2424 io 4096 cmd 192))
   ;; Verify an ML-DSA-65 signature via AArch64 mldsa65-leaf.a64.o.
   (def mldsa65-verify ((pk int) (pklen i64) (ms int) (mslen i64)
                        (scr int) (slen i64)) -> i64 !ffi
@@ -253,22 +272,29 @@
 
   ;; Configure mock blk_drv reply sector pointer and status code in g_ctl.
   (def shim-set-blk-reply ((sec int) (err i64)) -> bool !ffi
-    (let ((p (c-shim-ctl)))
+    (let ((p (c-shim-info 0)))
       (wr64 p 16 sec)
       (wr32 p 4 err)))
   ;; Configure transient EBUSY reply count in g_ctl.
-  (def shim-set-ebusy ((n i64)) -> bool !ffi (wr32 (c-shim-ctl) 8 n))
+  (def shim-set-ebusy ((n i64)) -> bool !ffi (wr32 (c-shim-info 0) 8 n))
   ;; Return remaining transient EBUSY replies in g_ctl.
-  (def shim-get-ebusy-left () -> i64 !ffi (rd32 (c-shim-ctl) 8))
+  (def shim-get-ebusy-left () -> i64 !ffi (rd32 (c-shim-info 0) 8))
   ;; Configure bad-reply injection mode (0..4) in g_ctl.
-  (def shim-set-bad-reply ((mode i64)) -> bool !ffi (wr32 (c-shim-ctl) 12 mode))
+  (def shim-set-bad-reply ((mode i64)) -> bool !ffi (wr32 (c-shim-info 0) 12 mode))
   ;; Return total SVC hook invocations from g_ctl.
-  (def shim-get-svc-calls () -> i64 !ffi (rd32 (c-shim-ctl) 0))
+  (def shim-get-svc-calls () -> i64 !ffi (rd32 (c-shim-info 0) 0))
   ;; Return pointer to page-aligned 64 KiB ML-DSA-65 scratch buffer.
-  (def shim-scratch-ptr () -> int !ffi (c-shim-scratch))
+  (def shim-scratch-ptr () -> int !ffi (c-shim-info 1))
   ;; Return pointer to fixture buffer id (0..6).
-  (def shim-fix-ptr ((id i64)) -> int !ffi (c-shim-fix-ptr id))
-  ;; Return byte length of fixture buffer id (0..6).
-  (def shim-fix-len ((id i64)) -> i64 !ffi (as-i64 (c-shim-fix-len id)))
+  (def shim-fix-ptr ((id i64)) -> int !ffi (c-shim-info (fx+ 2 id)))
+  ;; Return byte length of fixture buffer id (0..6); fixed protocol sizes live in Pure Alien.
+  (def shim-fix-len ((id i64)) -> i64 !ffi
+    (cond
+      ((fx= id 0) 1952)
+      ((or (fx= id 1) (fx= id 2) (fx= id 6)) 32)
+      ((fx= id 3) (as-i64 (c-shim-info 9)))
+      ((fx= id 4) (as-i64 (c-shim-info 10)))
+      ((fx= id 5) 3309)
+      (t 0)))
   ;; Terminate immediately via Linux exit_group(code).
   (def shim-exit ((code i64)) -> bool !ffi (c-shim-exit code) t))

@@ -248,14 +248,22 @@
         (print-err (cat "FAIL ensure-user-leaves-obj (fp=" (str fp-cnt) "):\n" (at vx 1) (at vx 2)))
         ""))))
 
-;; Builds and audits all 4 freestanding EL0 services into out-dir.
+;; Returns the EL0 service numeric ID (init=0, blk=1, files=2, nic=3) for user_a64_files.c.
+(def- el0-svc-id ((svc str)) -> str
+  (cond
+    ((equal svc "init") "0")
+    ((equal svc "blk") "1")
+    ((equal svc "nic") "3")
+    (t "2")))
+
+;; Builds and audits all 4 freestanding EL0 services into out-dir from shared user_a64_files.c shell.
 (def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (if (null svcs) 0
     (let* ((svc (car svcs))
-           (src (cat "examples/alien_os/unified_a64/user_a64_" svc ".c"))
+           (src "examples/alien_os/unified_a64/user_a64_files.c")
            (obj (cat out-dir "/user_a64_" svc ".c.o"))
            (elf (cat out-dir "/cap_" svc "_a64.elf"))
-           (rc-cc (compile-a64-obj clang src obj nil)))
+           (rc-cc (compile-a64-obj clang src obj (list (cat "-DA64_EL0_SVC_ID=" (el0-svc-id svc))))))
       (if (not (fx= rc-cc 0))
         rc-cc
         (let ((r-ld (sh/exec-timeout 60 nil
@@ -342,6 +350,32 @@
         img
         (progn (print-err (cat "FAIL pack standalone CAPSTONE-A64-V1 disk:\n" (at r 1) (at r 2))) "")))))
 
+;; Decodes hex nibble ASCII byte to 0..15.
+(def- hex-nib ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t (fx- b 55))))
+
+;; Decodes hex string hs into raw bytes.
+(def- hex-to-bytes-loop ((hs str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (fx+ (fxshl (hex-nib (byte hs i)) 4) (hex-nib (byte hs (fx+ i 1))))))
+      (hex-to-bytes-loop hs (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+;; Reads CAP_A64_AOST1_PLAT_KEY_ID from a64_os_keys_rodata.aln as 32 raw bytes.
+(def- load-plat-key-id () -> str !fs-ro
+  (let* ((entries (car (parse-lisp (read-file "examples/alien_os/unified_a64/a64_os_keys_rodata.aln"))))
+         (hex (find-key-hex entries "CAP_A64_AOST1_PLAT_KEY_ID")))
+    (hex-to-bytes-loop hex 0 (len hex) (strbuf-new 32))))
+
+;; Finds named entry in a64_os_keys_rodata.aln and returns its hex string.
+(def- find-key-hex ((entries (list any)) (name str)) -> str
+  (cond
+    ((null entries) "")
+    ((equal (car (car entries)) name) (cadr (car entries)))
+    (t (find-key-hex (cdr entries) name))))
+
 ;; Extracts real AOSU1_wire + SigBlock from a packed CAPSTONE-A64-V1 disk, derives the deterministic
 ;; release ML-DSA-65 public key, signs a wrong-context ("AOSTS2") NEG-13 vector, and writes pq_a64_fixture.h.
 (def- emit-pq-fixture-header ((disk-path str) (out-h str)) -> i64 (!fs-ro !fs !io)
@@ -373,8 +407,9 @@
            (let* ((ed-pk (res/ok-val r-ed))
                   (ml-pk (mldsa/keypair-pk (res/ok-val r-ml)))
                   (kid (bc/bpk-key-id ed-pk ml-pk))
+                  (plat-kid (load-plat-key-id))
                   (sig-wctx (res/ok-val r-wctx)))
-             (if (or (fx< n2 3406) (not (equal (sub sigblk 1 33) kid)))
+             (if (or (fx< n2 3406) (not (equal (sub sigblk 1 33) kid)) (not (fx= (len plat-kid) 32)))
                (progn (print-err "FAIL emit-pq-fixture-header: SigBlock key_id != deterministic release key_id") 1)
                (let ((hdr (cat "/* Auto-generated from real packed CAPSTONE-A64-V1 disk + deterministic release ML-DSA-65 key. */\n"
                                "#ifndef PQ_A64_FIXTURE_H\n#define PQ_A64_FIXTURE_H\n#include <stdint.h>\n"
@@ -386,6 +421,7 @@
                                (c-u8-array "PQ_FIX_AOSU1_WIRE" aosu1-wire)
                                (c-u8-array "PQ_FIX_SIGBLOCK" sigblk)
                                (c-u8-array "PQ_FIX_SIG_WRONG_CTX" sig-wctx)
+                               (c-u8-array "PQ_FIX_PLAT_KEY_ID" plat-kid)
                                "#endif\n")))
                  (write-file out-h hdr)
                  0)))))))))
@@ -399,8 +435,35 @@
                                 (cons "-DA64_USER_UNIT_TEST" extra))))
       (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs) extra)))))
 
+;; Compiles and verifies a64_mock_leaves.aln (unit-test-only mock hook, --strict-unpriv A64+x64, 0 FP/SIMD).
+(def- ensure-mock-leaves-obj ((u-dir str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((obj (cat u-dir "/a64_mock_leaves.o"))
+         (x64-o (cat u-dir "/x64_mock_leaves.o"))
+         (a-mir (cat u-dir "/a64_mock_leaves.a64.mir"))
+         (x-mir (cat u-dir "/a64_mock_leaves.x64.mir"))
+         (src "examples/alien_os/unified_a64/a64_mock_leaves.aln")
+         (ra (sh/exec-timeout 60 nil
+               (list "./build/alien" "--target" "aarch64-none" "--file" src
+                     "--out-obj" obj "--emit-mir" a-mir) ""))
+         (rx (if (fx= (at ra 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "./build/alien" "--target" "x86-64-none" "--file" src
+                       "--out-obj" x64-o "--emit-mir" x-mir) "")
+               (vec 1 "" (at ra 2))))
+         (va (if (fx= (at rx 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "./build/alien-ir-verify" "--air-file" a-mir "--strict-unpriv") "")
+               (vec 1 "" (at rx 2))))
+         (vx (if (fx= (at va 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "./build/alien-ir-verify" "--air-file" x-mir "--strict-unpriv") "")
+               (vec 1 "" (cat (at va 1) (at va 2)))))
+         (fp (if (fx= (at vx 0) 0) (elf-count-fp (read-file obj)) 1)))
+    (if (and (fx= (at vx 0) 0) (fx= fp 0)) obj
+      (progn (print-err (cat "FAIL ensure-mock-leaves-obj:\n" (at vx 1) (at vx 2))) ""))))
+
 ;; Links via Pure-Alien a64_elf_linker.aln (--mode el0), audits, and runs under qemu-aarch64.
-(def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
+(def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str) (uleaf-o str) (mleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
          (shim-o (cat u-dir "/user_a64_unit_shim.c.o"))
          (r-ld (sh/exec-timeout 60 nil
@@ -409,7 +472,7 @@
                        "--mode" "el0" "-o" u-elf
                        shim-o aln-o
                        (cat u-dir "/user_a64_files.c.o")
-                       uleaf-o pq-o) "")))
+                       uleaf-o mleaf-o pq-o) "")))
     (if (not (fx= (at r-ld 0) 0))
       (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
       (let ((rc-a (audit-unit-elf u-elf shim-o "user_a64_unit_test.elf")))
@@ -432,7 +495,8 @@
   (let* ((u-dir (cat out-dir "/el0_unit"))
          (_ (sh/mkdir-p u-dir))
          (uleaf-o (if (not (equal verified-uleaf-o "")) verified-uleaf-o (ensure-user-leaves-obj out-dir)))
-         (pq-dir (if (equal uleaf-o "") "" (ensure-pq-a64-dir out-dir pq-dir-arg)))
+         (mleaf-o (if (equal uleaf-o "") "" (ensure-mock-leaves-obj u-dir)))
+         (pq-dir (if (equal mleaf-o "") "" (ensure-pq-a64-dir out-dir pq-dir-arg)))
          (disk (if (equal pq-dir "") "" (ensure-a64-disk out-dir u-dir disk-arg)))
          (fix-h (cat u-dir "/pq_a64_fixture.h"))
          (rc-fix (if (equal disk "") 1 (emit-pq-fixture-header disk fix-h)))
@@ -456,7 +520,7 @@
                  (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
             (if (not (fx= rc-cc 0))
               rc-cc
-              (link-and-run-unit u-dir aln-o pq-o uleaf-o))))))))
+              (link-and-run-unit u-dir aln-o pq-o uleaf-o mleaf-o))))))))
 
 ;; Parses CLI flags into (out-dir do-unit unit-only pq-dir disk-path err).
 (def- parse-cli ((args (list str)) (out-dir str) (do-unit bool) (unit-only bool)

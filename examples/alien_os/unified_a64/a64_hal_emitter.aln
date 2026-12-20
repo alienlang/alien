@@ -448,13 +448,41 @@
          (a64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" t))
          (x64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" nil))
          (bin (car a64-r))
-         (head (cat ".section .rodata,\"a\",@progbits\n.balign 8\na64_os_keys_rodata:\n"
+         (head (cat ".section .rodata,\"a\",@progbits\n.balign 16\na64_os_keys_rodata:\n"
                     ".incbin \"a64_os_keys.bin\",0," (str (len bin)) "\n")))
     (write-file (cat work "/a64_os_keys.bin") bin)
     (cons (cat head (cdr a64-r)) (cat head (cdr x64-r)))))
 
+;; Compiles host/unit mock leaves (a64_mock_leaves.aln) for x86-64 ONLY (never linked into Tier-2 AArch64 EL1),
+;; verifying --strict-unpriv MIR on BOTH AArch64 and x86-64 before returning x86-64 assembly directives.
+(def xa-a64-mock-x64-emit (work) (!fs-rw !exec)
+  (let* ((src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.aln")))
+         (rt (xa-air-rt-s-expand-mod src))
+         (names (xa-hal-names rt nil))
+         (a-dump (cat work "/os_mock.a64.airdump"))
+         (x-dump (cat work "/os_mock.x64.airdump"))
+         (x-m0 (xa-os-s-lower-and-verify rt "x86-64"))
+         (x-opt (xa-air-opt-l-mod x-m0))
+         (x-lm (if (xa-air-err-p x-opt) (error (cdr x-opt)) (cdr x-opt)))
+         (x-res (xa-be-x64-compile-mod-opts x-lm (xa-os-s-build-labels rt (map)) (xa-cmod-new) nil t))
+         (x-irs (if (xa-air-err-p x-res) (error (cdr x-res)) (nth 0 (cdr x-res))))
+         (x-ir (xa-os-s-flatten x-irs nil))
+         (x-trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (x-core (xa-emit-elf-core (append '((0 "_start")) x-ir x-trap) nil 0))
+         (x-tbl (nth 4 x-core))
+         (x-base (xa-lbl-get-val "_start" x-tbl))
+         (x-sz (nth 2 x-core)))
+    (xa-dump-air-a64-s-mir-to src a-dump)
+    (write-file x-dump (xa-hal-x64-aux-mir-dump x-irs rt))
+    (xa-hal-verify-strict-unpriv a-dump "mock-aarch64")
+    (xa-hal-verify-strict-unpriv x-dump "mock-x86-64")
+    (xa-write-elf-raw (cat work "/x64_os_mock_leaves.elf") (cons (nth 1 x-core) (car x-core)))
+    (xa-hal-x64-asm-syms names "x64_os_mock_leaves" x-tbl x-base x-sz
+      (cat ".balign 16\nx64_os_mock_leaves:\n"
+           ".incbin \"x64_os_mock_leaves.elf\"," (str (- x-base 4194304)) "," (str x-sz) "\n"))))
+
 ;; Compiles the 8 unpriv leaves for x86-64 and emits x64_hal_leaves.elf, x64_hal_leaves.S, and MIR dump.
-(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-keys-asm) !fs-rw
+(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-mock-asm x64-keys-asm) !fs-rw
   (let* ((x64-m0 (xa-os-s-lower-and-verify unpriv-routines "x86-64"))
          (x64-opt (xa-air-opt-l-mod x64-m0))
          (x64-lm (if (xa-air-err-p x64-opt) (error (cdr x64-opt)) (cdr x64-opt)))
@@ -476,6 +504,7 @@
              (cat ".section .text,\"ax\",@progbits\nx64_hal_leaves:\n"
                   ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"))
            x64-aux-asm
+           x64-mock-asm
            x64-keys-asm
            ".section .note.GNU-stack,\"\",@progbits\n"))))
 
@@ -509,12 +538,13 @@
          (oob-off (- oob-va 4194304))
          (t2-sz (nth 2 t2-elf))
          (aux-asm (xa-a64-os-aux-emit work))
+         (mock-x64-asm (xa-a64-mock-x64-emit work))
          (keys-asm (xa-hal-emit-keys-rodata work)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
     (xa-hal-dump-priv-each work priv-src)
     (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
-    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) (cdr keys-asm))
+    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) mock-x64-asm (cdr keys-asm))
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
