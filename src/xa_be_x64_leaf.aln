@@ -880,6 +880,7 @@
     ((and (fx>= bg 0) (fx>= og 0)) (cond ((not (fx= og 4)) 'sib) ((and (fx= sc 0) (not (fx= bg 4))) 'sib-swap) (t nil)))
     ((and (fx>= og 0) b-var) (cond ((not (fx= og 4)) 'b11) ((fx= sc 0) 'b11-swap) (t nil)))
     ((fx>= bg 0) 'o11)
+    ((and b-var (eq otag 'var) (fx>= sc 0) (fx<= sc 3)) 'bo11)
     (t nil)))
 
 ;; Address `base + off*(1<<sc) + disp` of a register-resident v.load / v.store (`ext`: nil, `((imm-i disp))`, or
@@ -899,6 +900,15 @@
       ((eq form 'sib-swap) (list og bg d0 0 st))
       ((eq form 'b11) (list 11 og d0 sc (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
       ((eq form 'b11-swap) (list og 11 d0 0 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
+      ((eq form 'bo11)
+       (let* ((t0 (xa-be-x64-fr-tmp0 fr))
+              (s1 (->> st
+                    (xa-be-x64-emit (list 3 5 t0 0))
+                    (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil)
+                    (xa-be-x64-load-op-gpr op-off 0 loc-map vmap fr nil nil)))
+              (s2 (if (fx> sc 0) (xa-be-x64-emit (list 34 0 sc) s1) s1))
+              (s3 (->> s2 (xa-be-x64-emit (list 23 11 0)) (xa-be-x64-emit (list 2 0 5 t0)))))
+         (list 11 -1 d0 0 s3)))
       (t (list bg 11 d0 sc (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil nil st))))))
 
 ;; GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a

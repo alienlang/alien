@@ -25,9 +25,12 @@
      - Canonical counting-sort placement (`rank-starts` / `fill-canonical`) assigns disjoint
        contiguous intervals of width `2^(depth - width)` partitioning `[0, 2^depth)` (prefix-free,
        complete, valid entries).
-     - `build-tab2` 2-symbol packed 11-bit lookup table (`packTab2Slot`) is exact with respect to
-       1- or 2-step single-symbol decoding, has zero field overlap, and packs pairs of lookups into
-       one little-endian 32-bit word (`quad4-x2`) byte-for-byte identically to sequential decoding.
+     - `build-tab2` 2-symbol split 11-bit lookup tables (`tab2` packed `u16` pairs + `meta2` byte
+       metadata) are exact with respect to 1- or 2-step single-symbol decoding across all 3 arms
+       (including width-11 single-symbol entries), have zero field overlap, and emit 5 sequential
+       little-endian 16-bit writes (`quad4-x2` / `u8-x2-one-loop`) byte-for-byte identically to
+       sequential decoding (with `c <= ap57` matching the active loop-guard refill iterations before
+       signed handoff rebiasing by `+57`).
 -/
 
 import AlienPrelude
@@ -1189,29 +1192,19 @@ theorem disjoint_slots_implies_prefix_free (depth p1 len1 p2 len2 : Nat)
     rw [Nat.add_mul, Nat.one_mul] at this
     omega
 
-/-- Production bridge for `pack-tab2-entry` (`lib/zstd_huff.aln`): the extracted function
-    `zstd_huff_pack_tab2_entry_typed s1 w1 s2 w2` on valid 1-symbol decodes (`s1, s2 < 256`,
-    `1 <= w1, w2 <= 11`):
-    1. returns a non-negative value strictly inside signed 32-bit `[0, 2^31)` (`i32-vec` safe),
-    2. when `w1 + w2 <= 11`, packs `(sym1 = s1, sym2 = s2, total_bits = w1 + w2, shift = 16)`,
-       matching two consecutive single-symbol Huffman decodes byte-for-byte and bit-for-bit,
-    3. when `w1 + w2 > 11`, packs `(sym1 = s1, total_bits = w1, shift = 8)`,
-       matching one single-symbol Huffman decode byte-for-byte and bit-for-bit. -/
-theorem extracted_pack_tab2_entry_sound (s1 w1 s2 w2 : Nat)
-    (hs1 : s1 < 256) (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
-    (hs2 : s2 < 256) (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
-    let raw := zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int)
-    let v := raw.toNat
-    0 ≤ raw ∧ v < 2 ^ 31 ∧
-    (w1 + w2 ≤ 11 →
-      (v &&& 255) = s1 ∧ ((v >>> 8) &&& 255) = s2 ∧
-      (v &&& 65535) = s1 + 256 * s2 ∧
-      ((v >>> 16) &&& 15) = w1 + w2 ∧
-      (v >>> 24) = 16) ∧
-    (w1 + w2 > 11 →
-      (v &&& 255) = s1 ∧ (v &&& 65535) = s1 ∧
-      ((v >>> 16) &&& 15) = w1 ∧
-      (v >>> 24) = 8) := by
+/-- Production bridge for `pack-tab2-meta` (`lib/zstd_huff.aln:146`): the extracted function
+    `zstd_huff_pack_tab2_meta_typed w1 w2` on valid 1-symbol widths (`1 <= w1, w2 <= 11`):
+    1. returns a non-negative byte strictly inside `[0, 256)` (`u8-vec` safe),
+    2. when `w1 + w2 <= 11`, packs `total_bits = w1 + w2` in bits `[5..0]` and `nbBytes = 2` in bits `[7..6]`,
+    3. when `w1 + w2 > 11`, packs `total_bits = w1` in bits `[5..0]` and `nbBytes = 1` in bits `[7..6]`. -/
+theorem extracted_pack_tab2_meta_sound (w1 w2 : Nat)
+    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
+    (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
+    let raw := zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)
+    let m := raw.toNat
+    0 ≤ raw ∧ m < 256 ∧
+    (w1 + w2 ≤ 11 → (m &&& 63) = w1 + w2 ∧ (m >>> 6) = 2) ∧
+    (w1 + w2 > 11 → (m &&& 63) = w1 ∧ (m >>> 6) = 1) := by
   have hadd : aFxAddInt (w1 : Int) (w2 : Int) = ((w1 + w2 : Nat) : Int) := by
     unfold aFxAddInt
     rw [aFxWrap_eq_self (w1 : Int) (by omega) (by omega),
@@ -1223,121 +1216,54 @@ theorem extracted_pack_tab2_entry_sound (s1 w1 s2 w2 : Nat)
   have hw11 : aFxWrap 11 = 11 := aFxWrap_eq_self 11 (by omega) (by omega)
   by_cases htot : w1 + w2 ≤ 11
   · have hcond : ((w1 + w2 : Nat) : Int) ≤ (11 : Int) := by omega
-    have hsh8  : aFxShlInt (s2 : Int) ((8 : Nat) : Int) = ((s2 <<< 8 : Nat) : Int) :=
-      aFxShlInt_nat s2 8 (by omega) (by omega) (by omega)
-    have hsh16 : aFxShlInt ((w1 + w2 : Nat) : Int) ((16 : Nat) : Int) = (((w1 + w2) <<< 16 : Nat) : Int) :=
-      aFxShlInt_nat (w1 + w2) 16 (by omega) (by omega) (by omega)
-    have hs2_lt : s2 <<< 8 < 2 ^ 60 := by rw [Nat.shiftLeft_eq]; omega
-    have ht_lt : (w1 + w2) <<< 16 < 2 ^ 60 := by rw [Nat.shiftLeft_eq]; omega
-    have ho1 : ((w1 + w2) <<< 16) ||| 268435456 = (w1 + w2) * 65536 + 16 * 16777216 := by
-      have h268 : (268435456 : Nat) = 16 <<< 24 := by rw [Nat.shiftLeft_eq]
-      rw [h268, pack_or_add _ 16 24 (by rw [Nat.shiftLeft_eq]; omega), Nat.shiftLeft_eq]
-    have ho1_lt : ((w1 + w2) <<< 16) ||| 268435456 < 2 ^ 60 := by rw [ho1]; omega
-    have ho2 : (s2 <<< 8) ||| (((w1 + w2) <<< 16) ||| 268435456) =
-        s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 := by
-      have hfac : (w1 + w2) * 65536 + 16 * 16777216 = ((w1 + w2) + 16 * 256) <<< 16 := by
-        rw [Nat.shiftLeft_eq]; omega
-      have hsh16_lt : s2 <<< 8 < 2 ^ 16 := by rw [Nat.shiftLeft_eq]; omega
-      have h16 : (2 : Nat) ^ 16 = 65536 := rfl
-      have h8  : (2 : Nat) ^ 8  = 256   := rfl
-      have hmul : 16 * 256 * 65536 = 16 * 16777216 := rfl
-      calc (s2 <<< 8) ||| (((w1 + w2) <<< 16) ||| 268435456)
-          = (s2 <<< 8) ||| ((w1 + w2) * 65536 + 16 * 16777216) := by rw [ho1]
-        _ = (s2 <<< 8) ||| (((w1 + w2) + 16 * 256) <<< 16) := by rw [hfac]
-        _ = (s2 <<< 8) + ((w1 + w2) + 16 * 256) * 2 ^ 16 := pack_or_add _ _ 16 hsh16_lt
-        _ = s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 := by
-              rw [Nat.shiftLeft_eq, h8, h16, Nat.add_mul, hmul, Nat.add_assoc]
-    have ho2_lt : (s2 <<< 8) ||| (((w1 + w2) <<< 16) ||| 268435456) < 2 ^ 60 := by rw [ho2]; omega
-    have ho3 : s1 ||| ((s2 <<< 8) ||| (((w1 + w2) <<< 16) ||| 268435456)) =
-        s1 + s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 := by
-      have hfac : s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 =
-          (s2 + (w1 + w2) * 256 + 16 * 65536) <<< 8 := by rw [Nat.shiftLeft_eq]; omega
-      have h8 : (2 : Nat) ^ 8 = 256 := rfl
-      have hm1 : 256 * 256 = 65536 := rfl
-      have hm2 : 16 * 65536 * 256 = 16 * 16777216 := rfl
-      calc s1 ||| ((s2 <<< 8) ||| (((w1 + w2) <<< 16) ||| 268435456))
-          = s1 ||| (s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216) := by rw [ho2]
-        _ = s1 ||| ((s2 + (w1 + w2) * 256 + 16 * 65536) <<< 8) := by rw [hfac]
-        _ = s1 + (s2 + (w1 + w2) * 256 + 16 * 65536) * 2 ^ 8 := pack_or_add _ _ 8 (by omega)
-        _ = s1 + s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 := by
-              rw [h8, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, hm1, hm2, ← Nat.add_assoc, ← Nat.add_assoc]
-    have hraw : zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int) =
-        ((s1 + s2 * 256 + (w1 + w2) * 65536 + 16 * 16777216 : Nat) : Int) := by
-      unfold zstd_huff_pack_tab2_entry_typed
+    have hm : (w1 + w2) ||| 128 = (w1 + w2) + 128 := by
+      have h := pack_or_add (w1 + w2) 2 6 (by omega); simpa using h
+    have hraw : zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int) = ((w1 + w2 + 128 : Nat) : Int) := by
+      unfold zstd_huff_pack_tab2_meta_typed
       dsimp only
       rw [hadd, hwtot, hw11]
       simp only [hcond, ↓reduceDIte]
-      change aFxOrInt (s1 : Int)
-               (aFxOrInt (aFxShlInt (s2 : Int) ((8 : Nat) : Int))
-                 (aFxOrInt (aFxShlInt ((w1 + w2 : Nat) : Int) ((16 : Nat) : Int))
-                   ((268435456 : Nat) : Int))) = _
-      rw [hsh8, hsh16,
-          aFxOrInt_nat _ _ ht_lt (by omega),
-          aFxOrInt_nat _ _ hs2_lt ho1_lt,
-          aFxOrInt_nat _ _ (by omega) ho2_lt,
-          ho3]
+      change aFxOrInt ((w1 + w2 : Nat) : Int) ((128 : Nat) : Int) = _
+      rw [aFxOrInt_nat _ _ (by omega) (by omega), hm]
     dsimp only
     rw [hraw, Int.toNat_natCast]
-    have hm8  : ∀ x, x &&& 255 = x % 2 ^ 8 := fun x => Nat.and_two_pow_sub_one_eq_mod x 8
-    have hm16 : ∀ x, x &&& 65535 = x % 2 ^ 16 := fun x => Nat.and_two_pow_sub_one_eq_mod x 16
-    have hm4  : ∀ x, x &&& 15 = x % 2 ^ 4 := fun x => Nat.and_two_pow_sub_one_eq_mod x 4
+    have hm6 : ∀ x, x &&& 63 = x % 2 ^ 6 := fun x => Nat.and_two_pow_sub_one_eq_mod x 6
     refine ⟨by omega, by omega, fun _ => ?_, fun h => by omega⟩
-    rw [hm8, hm8, hm16, hm4, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
-    refine ⟨by omega, by omega, by omega, by omega, by omega⟩
+    rw [hm6, Nat.shiftRight_eq_div_pow]
+    exact ⟨by omega, by omega⟩
   · have hcond : ¬(((w1 + w2 : Nat) : Int) ≤ (11 : Int)) := by omega
-    have hsh16 : aFxShlInt (w1 : Int) ((16 : Nat) : Int) = ((w1 <<< 16 : Nat) : Int) :=
-      aFxShlInt_nat w1 16 (by omega) (by omega) (by omega)
-    have hw1_lt : w1 <<< 16 < 2 ^ 60 := by rw [Nat.shiftLeft_eq]; omega
-    have ho1 : (w1 <<< 16) ||| 134217728 = w1 * 65536 + 8 * 16777216 := by
-      have h134 : (134217728 : Nat) = 8 <<< 24 := by rw [Nat.shiftLeft_eq]
-      rw [h134, pack_or_add _ 8 24 (by rw [Nat.shiftLeft_eq]; omega), Nat.shiftLeft_eq]
-    have ho1_lt : (w1 <<< 16) ||| 134217728 < 2 ^ 60 := by rw [ho1]; omega
-    have ho2 : s1 ||| ((w1 <<< 16) ||| 134217728) = s1 + w1 * 65536 + 8 * 16777216 := by
-      have hfac : w1 * 65536 + 8 * 16777216 = (w1 + 8 * 256) <<< 16 := by rw [Nat.shiftLeft_eq]; omega
-      have h16 : (2 : Nat) ^ 16 = 65536 := rfl
-      have hmul : 8 * 256 * 65536 = 8 * 16777216 := rfl
-      calc s1 ||| ((w1 <<< 16) ||| 134217728)
-          = s1 ||| (w1 * 65536 + 8 * 16777216) := by rw [ho1]
-        _ = s1 ||| ((w1 + 8 * 256) <<< 16) := by rw [hfac]
-        _ = s1 + (w1 + 8 * 256) * 2 ^ 16 := pack_or_add _ _ 16 (by omega)
-        _ = s1 + w1 * 65536 + 8 * 16777216 := by rw [h16, Nat.add_mul, hmul, ← Nat.add_assoc]
-    have hraw : zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int) =
-        ((s1 + w1 * 65536 + 8 * 16777216 : Nat) : Int) := by
-      unfold zstd_huff_pack_tab2_entry_typed
+    have hm : w1 ||| 64 = w1 + 64 := by
+      have h := pack_or_add w1 1 6 (by omega); simpa using h
+    have hraw : zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int) = ((w1 + 64 : Nat) : Int) := by
+      unfold zstd_huff_pack_tab2_meta_typed
       dsimp only
       rw [hadd, hwtot, hw11]
       simp only [hcond, ↓reduceDIte]
-      change aFxOrInt (s1 : Int)
-               (aFxOrInt (aFxShlInt (w1 : Int) ((16 : Nat) : Int))
-                 ((134217728 : Nat) : Int)) = _
-      rw [hsh16,
-          aFxOrInt_nat _ _ hw1_lt (by omega),
-          aFxOrInt_nat _ _ (by omega) ho1_lt,
-          ho2]
+      change aFxOrInt (w1 : Int) ((64 : Nat) : Int) = _
+      rw [aFxOrInt_nat _ _ (by omega) (by omega), hm]
     dsimp only
     rw [hraw, Int.toNat_natCast]
-    have hm8  : ∀ x, x &&& 255 = x % 2 ^ 8 := fun x => Nat.and_two_pow_sub_one_eq_mod x 8
-    have hm16 : ∀ x, x &&& 65535 = x % 2 ^ 16 := fun x => Nat.and_two_pow_sub_one_eq_mod x 16
-    have hm4  : ∀ x, x &&& 15 = x % 2 ^ 4 := fun x => Nat.and_two_pow_sub_one_eq_mod x 4
+    have hm6 : ∀ x, x &&& 63 = x % 2 ^ 6 := fun x => Nat.and_two_pow_sub_one_eq_mod x 6
     refine ⟨by omega, by omega, fun h => by omega, fun _ => ?_⟩
-    rw [hm8, hm16, hm4, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
-    refine ⟨by omega, by omega, by omega, by omega⟩
+    rw [hm6, Nat.shiftRight_eq_div_pow]
+    exact ⟨by omega, by omega⟩
 
-/-- Exact specification of `pack-tab2-slot` in `lib/zstd_huff.aln`: builds one packed 32-bit
-    2-symbol lookup entry for 11-bit prefix `k < 2048` from a single-symbol table `tab` of depth
-    `1 <= depth <= 11` (`sh = 11 - depth`), bridged directly to `zstd_huff_pack_tab2_entry_typed`. -/
-def packTab2Slot (tab : Nat → Nat) (sh k : Nat) : Nat :=
+/-- Exact specification of the split `(tab2, meta2)` 2-symbol lookup slot built by `build-tab2-loop`
+    (`lib/zstd_huff.aln:151-184`) for 11-bit prefix `k < 2048` from a single-symbol table `tab` of
+    depth `1 <= depth <= 11` (`sh = 11 - depth`), bridged directly to `zstd_huff_pack_tab2_meta_typed`. -/
+def packTab2Slot (tab : Nat → Nat) (sh k : Nat) : Nat × Nat :=
   let e1 := tab (k >>> sh)
   let w1 := e1 &&& 15
   let s1 := e1 >>> 4
   let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
   let w2 := e2 &&& 15
   let s2 := e2 >>> 4
-  (zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int)).toNat
+  (s1 ||| (s2 <<< 8), (zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)).toNat)
 
 /-- Unpacked 1- or 2-symbol decode semantics of `packTab2Slot` on any 11-bit prefix `k < 2048`
     over a valid depth-`1..11` single-symbol Huffman table `tab`: both table lookups stay strictly
-    in bounds `< 2^depth` and the resulting entry matches `extracted_pack_tab2_entry_sound`. -/
+    in bounds `< 2^depth`, `tab2` holds exact little-endian `(s1, s2)` `< 65536`, and `meta2` matches
+    `extracted_pack_tab2_meta_sound`. -/
 theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
     (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11) (hk : k < 2048)
     (hvalid : ∀ idx < 2 ^ depth,
@@ -1350,17 +1276,12 @@ theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
     let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
     let w2 := e2 &&& 15
     let s2 := e2 >>> 4
-    let v := packTab2Slot tab sh k
-    v < 2 ^ 31 ∧
-    (w1 + w2 ≤ 11 →
-      (v &&& 65535) = s1 + 256 * s2 ∧
-      ((v >>> 16) &&& 15) = w1 + w2 ∧
-      (v >>> 24) = 16) ∧
-    (w1 + w2 > 11 →
-      (v &&& 65535) = s1 ∧
-      ((v >>> 16) &&& 15) = w1 ∧
-      (v >>> 24) = 8) := by
-  intro sh e1 w1 s1 e2 w2 s2 v
+    let slot := packTab2Slot tab sh k
+    slot.1 < 65536 ∧ slot.1 % 256 = s1 ∧ (slot.1 / 256) % 256 = s2 ∧
+    slot.2 < 256 ∧
+    (w1 + w2 ≤ 11 → (slot.2 &&& 63) = w1 + w2 ∧ (slot.2 >>> 6) = 2) ∧
+    (w1 + w2 > 11 → (slot.2 &&& 63) = w1 ∧ (slot.2 >>> 6) = 1) := by
+  intro sh e1 w1 s1 e2 w2 s2 slot
   have hsh_pow : 2 ^ sh * 2 ^ depth = 2048 := by
     rw [← Nat.pow_add]; have : sh + depth = 11 := by omega
     rw [this]
@@ -1377,17 +1298,195 @@ theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
     exact Nat.div_lt_of_lt_mul (by rw [hsh_pow]; exact hlt2048)
   have ⟨hs1, hw1_lo, hw1_hi⟩ := hvalid _ hidx1
   have ⟨hs2, hw2_lo, hw2_hi⟩ := hvalid _ hidx2
-  have hmain := extracted_pack_tab2_entry_sound s1 w1 s2 w2 hs1 hw1_lo (Nat.le_trans hw1_hi hd11)
-                  hs2 hw2_lo (Nat.le_trans hw2_hi hd11)
-  refine ⟨hmain.2.1, fun hle => ?_, fun hgt => ?_⟩
-  · have h2 := hmain.2.2.1 hle
-    exact ⟨h2.2.2.1, h2.2.2.2.1, h2.2.2.2.2⟩
-  · have h1 := hmain.2.2.2 hgt
-    exact ⟨h1.2.1, h1.2.2.1, h1.2.2.2⟩
+  have hv : s1 ||| (s2 <<< 8) = s1 + s2 * 256 := pack_or_add s1 s2 8 hs1
+  have hmain := extracted_pack_tab2_meta_sound w1 w2 hw1_lo (Nat.le_trans hw1_hi hd11)
+                  hw2_lo (Nat.le_trans hw2_hi hd11)
+  change (s1 ||| (s2 <<< 8)) < 65536 ∧ (s1 ||| (s2 <<< 8)) % 256 = s1 ∧ ((s1 ||| (s2 <<< 8)) / 256) % 256 = s2 ∧ _
+  rw [hv]
+  exact ⟨by omega, by omega, by omega, hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
 
-/-- Pairing two `tab2` lookups `(v1, v2)` into one little-endian 32-bit word via
-    `(v1 &&& 65535) ||| ((v2 &&& 65535) <<< (v1 >>> 24))` (the exact `quad4-x2` store formula in
-    `lib/zstd_huff.aln`) places all 2, 3, or 4 output bytes in their exact sequential byte lanes. -/
+/-- Arithmetic model lemma (distinct from extracted-function proofs above) for Wave 15's pre-biased
+    Huffman cursor `ap57 = ap - 57`, entry bound `ap57 <= (sLen - 8) * 8`, live pre-shift sentinel
+    `b0 = ((w ||| 1) <<< sh) &&& (2^64 - 1)` with cursor recovery `(ap57 ||| 7) - (sh + c) = ap57 - c`,
+    and live five-`u16` store sequence in `decode-quad-x2-4p` / `decode-lane-x2-5` (`lib/zstd_huff.aln:217-250`):
+    1. For every `ap >= 57` with `ap - 57 <= (sLen - 8) * 8` (`8 <= sLen`), `pA = (ap - 57) / 8`
+       satisfies `pA + 8 <= sLen` (8-byte `bytes-u64-at` load stays strictly in bounds),
+       `sh = ((ap - 57) ^^^ 7) &&& 7 = 7 - ((ap - 57) % 8)` aligns top unread bit
+       `ap - 1 = 8 * pA + 56 + r` to MSB bit `63`, and all 56 unread bits `[63..8]` (strictly
+       covering the 55 bits peeked by 5 x 11-bit lookups) are preserved identically by `w ||| 1`.
+    2. After shifting `b0` left by `c <= 55` consumed bits (`sh + c <= 62 < 64`), bit `sh + c` is `1`
+       and every lower bit `< sh + c` is `0` (so `i64-ctz` recovers exact `sh + c`), and
+       `(ap57 ||| 7) - (sh + c) = ap57 - c` recovers the exact updated pre-biased cursor.
+    3. Five successive `u8-vec-set-u16` stores with per-step symbol counts `n0..n4 in {1, 2}`
+       starting at `op` with `op + 10 <= oend` keep every 2-byte store in bounds (`p0+2..p4+2 <= oend`)
+       and advance the stream output cursor to `p5 = op + n0 + n1 + n2 + n3 + n4 <= oend`. -/
+theorem huff_shifted_cursor_and_sentinel_exact
+    (ap sLen w c op oend n0 n1 n2 n3 n4 : Nat)
+    (hsLen : 8 ≤ sLen) (hap : 57 ≤ ap) (hap_ub : ap - 57 ≤ (sLen - 8) * 8)
+    (hc : c ≤ 55) (hc_ap : c ≤ ap - 57) (hop : op + 10 ≤ oend)
+    (hn0 : 1 ≤ n0 ∧ n0 ≤ 2) (hn1 : 1 ≤ n1 ∧ n1 ≤ 2) (hn2 : 1 ≤ n2 ∧ n2 ≤ 2)
+    (hn3 : 1 ≤ n3 ∧ n3 ≤ 2) (hn4 : 1 ≤ n4 ∧ n4 ≤ 2) :
+    let ap57 := ap - 57
+    let pA := ap57 / 8
+    let r := ap57 % 8
+    let sh := (ap57 ^^^ 7) &&& 7
+    let b0 := ((w ||| 1) <<< sh) &&& (2 ^ 64 - 1)
+    let b5 := (b0 <<< c) &&& (2 ^ 64 - 1)
+    let p1 := op + n0
+    let p2 := p1 + n1
+    let p3 := p2 + n2
+    let p4 := p3 + n3
+    let p5 := p4 + n4
+    pA + 8 ≤ sLen ∧
+    sh = 7 - r ∧
+    8 * pA + 56 + r = ap - 1 ∧
+    (56 + r) + sh = 63 ∧
+    sh + c < 64 ∧
+    (∀ k, k < 56 → b0.testBit (63 - k) = w.testBit (56 + r - k)) ∧
+    b5.testBit (sh + c) = true ∧
+    (∀ j, j < sh + c → b5.testBit j = false) ∧
+    (ap57 ||| 7) - (sh + c) = ap57 - c ∧
+    op + 2 ≤ oend ∧ p1 + 2 ≤ oend ∧ p2 + 2 ≤ oend ∧ p3 + 2 ≤ oend ∧ p4 + 2 ≤ oend ∧
+    p5 ≤ oend := by
+  dsimp only
+  have hsh : ((ap - 57) ^^^ 7) &&& 7 = 7 - (ap - 57) % 8 := by
+    have hmod : (((ap - 57) ^^^ 7) &&& 7) = ((ap - 57) % 8) ^^^ 7 := by
+      apply Nat.eq_of_testBit_eq; intro i
+      have h7 : ∀ x, (x &&& 7) = x % 2 ^ 3 := fun x => by
+        have := Nat.and_two_pow_sub_one_eq_mod x 3; simpa using this
+      have h8 : (8 : Nat) = 2 ^ 3 := rfl
+      rw [h7, h8, Nat.testBit_mod_two_pow, Nat.testBit_xor, Nat.testBit_xor, Nat.testBit_mod_two_pow]
+      by_cases hi : i < 3 <;> simp [hi]
+      have : (7 : Nat).testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 7 < 2 ^ 3) (Nat.pow_le_pow_right (by decide) (Nat.le_of_not_lt hi)))
+      simp [this]
+    rw [hmod]
+    have hr : (ap - 57) % 8 < 8 := Nat.mod_lt _ (by decide)
+    generalize (ap - 57) % 8 = r at hr ⊢
+    rcases (by omega : r = 0 ∨ r = 1 ∨ r = 2 ∨ r = 3 ∨ r = 4 ∨ r = 5 ∨ r = 6 ∨ r = 7) with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  have hr_lt : (ap - 57) % 8 < 8 := Nat.mod_lt _ (by decide)
+  have hm64 : ∀ x, x &&& (2 ^ 64 - 1) = x % 2 ^ 64 := fun x => Nat.and_two_pow_sub_one_eq_mod x 64
+  have hor7 : ((ap - 57) ||| 7) = (ap - 57) + (7 - (ap - 57) % 8) := by
+    have hdiv : (ap - 57) + (7 - (ap - 57) % 8) = ((ap - 57) / 8) * 8 + 7 := by omega
+    rw [hdiv]
+    have hmul : ∀ q t, t < 8 → ((q * 8 + t) ||| 7) = q * 8 + 7 := by
+      intro q t ht
+      apply Nat.eq_of_testBit_eq; intro i
+      have hq : q * 8 = q <<< 3 := by rw [Nat.shiftLeft_eq]
+      have hqt : q * 8 + t = t ||| (q <<< 3) := by
+        rw [pack_or_add t q 3 ht, hq]; omega
+      have hq7 : q * 8 + 7 = 7 ||| (q <<< 3) := by
+        rw [pack_or_add 7 q 3 (by decide), hq]; omega
+      rw [hqt, hq7, Nat.testBit_or, Nat.testBit_or, Nat.testBit_or]
+      by_cases hi : i < 3
+      · have h7t : (7 : Nat).testBit i = true := by
+          rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl <;> decide
+        simp [h7t]
+      · have h2p : 2 ^ 3 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+        have h7f : (7 : Nat).testBit i = false := Nat.testBit_lt_two_pow (by omega)
+        have htf : t.testBit i = false := Nat.testBit_lt_two_pow (by omega)
+        simp [h7f, htf]
+    have hstep := hmul ((ap - 57) / 8) ((ap - 57) % 8) hr_lt
+    have hsplit : ((ap - 57) / 8) * 8 + (ap - 57) % 8 = ap - 57 := by omega
+    rw [hsplit] at hstep
+    exact hstep
+  refine ⟨by omega, hsh, by omega, by omega, by omega, ?_, ?_, ?_, ?_, by omega, by omega, by omega, by omega, by omega, by omega⟩
+  · intro k hk
+    rw [hsh, hm64, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+    have hlt64 : 63 - k < 64 := by omega
+    have hge : 7 - (ap - 57) % 8 ≤ 63 - k := by omega
+    have heq : 63 - k - (7 - (ap - 57) % 8) = 56 + (ap - 57) % 8 - k := by omega
+    simp only [hlt64, decide_true, Bool.true_and, hge, heq, Nat.testBit_or]
+    have h1 : (1 : Nat).testBit (56 + (ap - 57) % 8 - k) = false := by
+      cases h : 56 + (ap - 57) % 8 - k with
+      | zero => omega
+      | succ n => simp [Nat.testBit_succ]
+    simp [h1]
+  · rw [hsh, hm64, hm64, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+    have hlt64 : 7 - (ap - 57) % 8 + c < 64 := by omega
+    have hge : c ≤ 7 - (ap - 57) % 8 + c := by omega
+    have hsub : 7 - (ap - 57) % 8 + c - c = 7 - (ap - 57) % 8 := by omega
+    simp only [hlt64, decide_true, Bool.true_and, hge, hsub, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+    have hlt64s : 7 - (ap - 57) % 8 < 64 := by omega
+    have hself : 7 - (ap - 57) % 8 - (7 - (ap - 57) % 8) = 0 := Nat.sub_self _
+    simp [hlt64s, hself]
+  · intro j hj
+    rw [hsh] at hj ⊢
+    rw [hm64, hm64, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+    have hlt64 : j < 64 := by omega
+    by_cases hcj : c ≤ j
+    · simp only [hlt64, decide_true, Bool.true_and, hcj, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+      have hlt2 : j - c < 64 := by omega
+      have hns : ¬ (7 - (ap - 57) % 8 ≤ j - c) := by omega
+      simp [hlt2, hns]
+    · simp [hlt64, hcj]
+  · rw [hsh, hor7]; omega
+
+/-- Arithmetic model lemma for Wave 15's single-pass split `tab2` (`(i32-vec 2048)`) + `meta2`
+    (`(u8-vec 2048)`) packing across all three arms of `pack-tab2-meta` and `build-tab2-loop`
+    (`lib/zstd_huff.aln:146-184`):
+    1. When `w1 < 11` and `w1 + w2 <= 11`, `tab2` stores `s1 ||| (s2 <<< 8)` (`< 65536`, exact
+       little-endian pair `(s1, s2)`) and `meta2` stores `(w1 + w2) ||| 128` (`bits = w1 + w2`, `cnt = 2`).
+    2. When `w1 < 11` and `w1 + w2 > 11`, `tab2` stores `s1 ||| (s2 <<< 8)` (low byte `s1` kept) and
+       `meta2` stores `w1 ||| 64` (`bits = w1`, `cnt = 1`).
+    3. When `w1 = 11` (the width-11 single-symbol arm at `lib/zstd_huff.aln:174-179`), `tab2` stores
+       `s1` alone (`< 65536`, low byte `s1`) and `meta2` stores `11 ||| 64` (`bits = 11`, `cnt = 1`). -/
+theorem huff_split_tab2_meta2_pack_exact (s1 s2 w1 w2 : Nat)
+    (hs1 : s1 < 256) (hs2 : s2 < 256)
+    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11) (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
+    let val := if w1 = 11 then s1 else s1 ||| (s2 <<< 8)
+    let md := if w1 < 11 ∧ w1 + w2 ≤ 11 then (w1 + w2) ||| 128 else w1 ||| 64
+    val < 65536 ∧
+    val % 256 = s1 ∧
+    md < 256 ∧
+    (w1 < 11 ∧ w1 + w2 ≤ 11 → (val / 256) % 256 = s2 ∧ (md &&& 63) = w1 + w2 ∧ (md >>> 6) = 2) ∧
+    (w1 < 11 ∧ w1 + w2 > 11 → (md &&& 63) = w1 ∧ (md >>> 6) = 1) ∧
+    (w1 = 11 → val = s1 ∧ (md &&& 63) = 11 ∧ (md >>> 6) = 1) := by
+  have hv : s1 ||| (s2 <<< 8) = s1 + s2 * 256 := pack_or_add s1 s2 8 hs1
+  dsimp only
+  by_cases hw11 : w1 = 11
+  · subst hw11
+    have h1 : (if (11 : Nat) = 11 then s1 else s1 ||| (s2 <<< 8)) = s1 := by split <;> omega
+    have h2 : (if 11 < 11 ∧ 11 + w2 ≤ 11 then (11 + w2) ||| 128 else 11 ||| 64) = 75 := by
+      split
+      · omega
+      · decide
+    rw [h1, h2]
+    refine ⟨by omega, by omega, by omega, fun h => by omega, fun h => by omega, fun _ => ⟨rfl, by decide, by decide⟩⟩
+  · have hlt11 : w1 < 11 := by omega
+    have h1 : (if w1 = 11 then s1 else s1 ||| (s2 <<< 8)) = s1 + s2 * 256 := by
+      split
+      · contradiction
+      · exact hv
+    rw [h1]
+    by_cases hle : w1 + w2 ≤ 11
+    · have h2 : (if w1 < 11 ∧ w1 + w2 ≤ 11 then (w1 + w2) ||| 128 else w1 ||| 64) = (w1 + w2) + 128 := by
+        split
+        · have h := pack_or_add (w1 + w2) 2 6 (by omega); simpa using h
+        · omega
+      rw [h2]
+      have hand : ((w1 + w2 + 128) &&& 63) = (w1 + w2 + 128) % 64 := by
+        have := Nat.and_two_pow_sub_one_eq_mod (w1 + w2 + 128) 6; simpa using this
+      have hsr : (w1 + w2 + 128) >>> 6 = (w1 + w2 + 128) / 64 := Nat.shiftRight_eq_div_pow _ 6
+      rw [hand, hsr]
+      exact ⟨by omega, by omega, by omega, fun _ => ⟨by omega, by omega, by omega⟩, fun h => by omega, fun h => False.elim (hw11 h)⟩
+    · have h2 : (if w1 < 11 ∧ w1 + w2 ≤ 11 then (w1 + w2) ||| 128 else w1 ||| 64) = w1 + 64 := by
+        split
+        · omega
+        · have h := pack_or_add w1 1 6 (by omega); simpa using h
+      rw [h2]
+      have hand : ((w1 + 64) &&& 63) = (w1 + 64) % 64 := by
+        have := Nat.and_two_pow_sub_one_eq_mod (w1 + 64) 6; simpa using this
+      have hsr : (w1 + 64) >>> 6 = (w1 + 64) / 64 := Nat.shiftRight_eq_div_pow _ 6
+      rw [hand, hsr]
+      exact ⟨by omega, by omega, by omega, fun h => by omega, fun _ => ⟨by omega, by omega⟩, fun h => False.elim (hw11 h)⟩
+
+/-- Arithmetic model lemma (distinct from extracted-function proofs above): pairing two `tab2`
+    lookups `(v1, v2)` into one little-endian 32-bit word via
+    `(v1 &&& 65535) ||| ((v2 &&& 65535) <<< (v1 >>> 24))` (model of the former packed-`u32`
+    `quad4-x2` store layout; the current `decode-quad-x2-4p` hot path at `lib/zstd_huff.aln:217`
+    emits five successive `u16` stores modeled in `huff_shifted_cursor_and_sentinel_exact`) places
+    all 2, 3, or 4 output bytes in their exact sequential byte lanes. -/
 theorem quad4_u32_pair_exact (b0 b1 b2 b3 : Nat) (n1 n2 : Bool)
     (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
     let lo1 := if n1 then b0 + 256 * b1 else b0

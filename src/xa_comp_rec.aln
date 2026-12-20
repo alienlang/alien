@@ -2854,7 +2854,8 @@
                     (or (has span-m (cat x "@ge0")) (has span-m (cat "sr|" x)) (xa-air-dsb-sar-ge0-extra-p x def-m span-m)
                         (let ((dx (get def-m x)))
                           (and (pairp dx)
-                               (or (and (equal (car dx) "l.and") (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
+                               (or (equal (car dx) "l.zext")
+                                   (and (equal (car dx) "l.and") (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
                                         (let ((m (xa-air-v-op-arg1 (nth 2 dx)))) (and (xa-air-s3-fixnum-p m) (>= m 0))))
                                    (and (equal (car dx) "l.add") (fx= (xa-list-len (cdr dx)) 2)
                                         (eq (xa-air-v-op-tag (nth 1 dx)) 'var) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
@@ -2866,7 +2867,7 @@
                ((and (equal op "l.sub") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
                 (let* ((b (xa-air-v-op-arg1 (car as))) (c (xa-air-v-op-arg1 (cadr as))) (lb (get span-m (cat "lb|" b))))
                   (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (numberp lb) (fx>= lb c)
-                       (or (has fit-m b) (has span-m (cat "f57|" b))))))
+                       (or (has fit-m b) (has span-m (cat "f57|" b)) (has span-m (cat "f57u|" b))))))
                (t nil))))))))
 
 ;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len-key . W)` or nil.

@@ -27,18 +27,21 @@ structure ZstdHuffHuff where
   depth : Int
   tab : List Int
   tab2 : AVal
+  meta2 : AVal
   deriving Repr, DecidableEq
 
-@[simp] def zstd_huff_make_huff (__xal_var_depth : AVal) (__xal_var_tab : AVal) (__xal_var_tab2 : AVal) : AVal := (aGuard (aIn61 __xal_var_depth) (aGuardTy (aIsI32Vec __xal_var_tab) __xal_var_tab (aGuardTy (aIsOpt (aIsI32VecLen 2048) __xal_var_tab2) __xal_var_tab2 (AVal.vec [AVal.sym "__struct_zstd_huff/huff", __xal_var_depth, __xal_var_tab, __xal_var_tab2]))))
+@[simp] def zstd_huff_make_huff (__xal_var_depth : AVal) (__xal_var_tab : AVal) (__xal_var_tab2 : AVal) (__xal_var_meta2 : AVal) : AVal := (aGuard (aIn61 __xal_var_depth) (aGuardTy (aIsI32Vec __xal_var_tab) __xal_var_tab (aGuardTy (aIsOpt (aIsI32VecLen 2048) __xal_var_tab2) __xal_var_tab2 (aGuardTy (aIsOpt (aIsU8VecLen 2048) __xal_var_meta2) __xal_var_meta2 (AVal.vec [AVal.sym "__struct_zstd_huff/huff", __xal_var_depth, __xal_var_tab, __xal_var_tab2, __xal_var_meta2])))))
 @[simp] def zstd_huff_huff_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_zstd_huff/huff", _, _, _] => aTrue
+  | AVal.vec [AVal.sym "__struct_zstd_huff/huff", _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def zstd_huff_huff_depth (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (aRet61 (aVecRef v (AVal.int 1)))
-@[simp] def zstd_huff_huff_with_depth (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def zstd_huff_huff_tab (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsI32Vec __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_huff_huff_with_tab (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (aGuardTy (aIsI32Vec nv) nv (aVecSet v (AVal.int 2) nv))
-@[simp] def zstd_huff_huff_tab2 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy (aIsOpt (aIsI32VecLen 2048) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_huff_huff_with_tab2 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 3) v) v (aGuardTy (aIsOpt (aIsI32VecLen 2048) nv) nv (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_huff_huff_depth (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aRet61 (aVecRef v (AVal.int 1)))
+@[simp] def zstd_huff_huff_with_depth (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
+@[simp] def zstd_huff_huff_tab (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsI32Vec __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_huff_huff_with_tab (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aGuardTy (aIsI32Vec nv) nv (aVecSet v (AVal.int 2) nv))
+@[simp] def zstd_huff_huff_tab2 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy (aIsOpt (aIsI32VecLen 2048) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_huff_huff_with_tab2 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aGuardTy (aIsOpt (aIsI32VecLen 2048) nv) nv (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_huff_huff_meta2 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsOpt (aIsU8VecLen 2048) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_huff_huff_with_meta2 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aGuardTy (aIsOpt (aIsU8VecLen 2048) nv) nv (aVecSet v (AVal.int 4) nv))
 
 structure ZstdHuffQuadend where
   a : Int
@@ -201,15 +204,15 @@ def zstd_huff_huff_gap_valid_p (__xal_var_rank1 : AVal) (__xal_var_gap : AVal) :
 @[simp] def zstd_huff_huff_gap_valid_p_typed (__xal_var_rank1 : Int) (__xal_var_gap : Int) : Bool :=
   ((((decide ((aFxWrap __xal_var_rank1) >= (aFxWrap 2))) && (decide ((aFxWrap (aFxAndInt __xal_var_rank1 1)) = (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_gap) > (aFxWrap 0)))) && (decide ((aFxWrap (aFxAndInt __xal_var_gap (aFxSubInt __xal_var_gap 1))) = (aFxWrap 0))))
 
-/-- Alien type: (s1 : Int) -> (w1 : Int) -> (s2 : Int) -> (w2 : Int) -> Int -/
-def zstd_huff_pack_tab2_entry (__xal_var_s1 : AVal) (__xal_var_w1 : AVal) (__xal_var_s2 : AVal) (__xal_var_w2 : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_s1) (aGuard (aIn61 __xal_var_w1) (aGuard (aIn61 __xal_var_s2) (aGuard (aIn61 __xal_var_w2) (aRet61 (let __xal_var_tot := (aFxAdd __xal_var_w1 __xal_var_w2); (if aTruth (aFxLe __xal_var_tot (AVal.int 11)) then (aFxOr __xal_var_s1 (aFxOr (aFxShl __xal_var_s2 (AVal.int 8)) (aFxOr (aFxShl __xal_var_tot (AVal.int 16)) (AVal.int 268435456)))) else (aFxOr __xal_var_s1 (aFxOr (aFxShl __xal_var_w1 (AVal.int 16)) (AVal.int 134217728))))))))))
+/-- Alien type: (w1 : Int) -> (w2 : Int) -> Int -/
+def zstd_huff_pack_tab2_meta (__xal_var_w1 : AVal) (__xal_var_w2 : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w1) (aGuard (aIn61 __xal_var_w2) (aRet61 (let __xal_var_tot := (aFxAdd __xal_var_w1 __xal_var_w2); (if aTruth (aFxLe __xal_var_tot (AVal.int 11)) then (aFxOr __xal_var_tot (AVal.int 128)) else (aFxOr __xal_var_w1 (AVal.int 64)))))))
 
-def zstd_huff_pack_tab2_entry_int (__xal_var_s1 : Int) (__xal_var_w1 : Int) (__xal_var_s2 : Int) (__xal_var_w2 : Int) : Int :=
-  (let __xal_var_tot := (aFxAddInt __xal_var_w1 __xal_var_w2); (if (aFxWrap __xal_var_tot) <= (aFxWrap 11) then (aFxOrInt __xal_var_s1 (aFxOrInt (aFxShlInt __xal_var_s2 8) (aFxOrInt (aFxShlInt __xal_var_tot 16) 268435456))) else (aFxOrInt __xal_var_s1 (aFxOrInt (aFxShlInt __xal_var_w1 16) 134217728))))
+def zstd_huff_pack_tab2_meta_int (__xal_var_w1 : Int) (__xal_var_w2 : Int) : Int :=
+  (let __xal_var_tot := (aFxAddInt __xal_var_w1 __xal_var_w2); (if (aFxWrap __xal_var_tot) <= (aFxWrap 11) then (aFxOrInt __xal_var_tot 128) else (aFxOrInt __xal_var_w1 64)))
 
-@[simp] def zstd_huff_pack_tab2_entry_typed (__xal_var_s1 : Int) (__xal_var_w1 : Int) (__xal_var_s2 : Int) (__xal_var_w2 : Int) : Int :=
-  (let __xal_var_tot := (aFxAddInt __xal_var_w1 __xal_var_w2); (if _h : (aFxWrap __xal_var_tot) <= (aFxWrap 11) then (aFxOrInt __xal_var_s1 (aFxOrInt (aFxShlInt __xal_var_s2 8) (aFxOrInt (aFxShlInt __xal_var_tot 16) 268435456))) else (aFxOrInt __xal_var_s1 (aFxOrInt (aFxShlInt __xal_var_w1 16) 134217728))))
+@[simp] def zstd_huff_pack_tab2_meta_typed (__xal_var_w1 : Int) (__xal_var_w2 : Int) : Int :=
+  (let __xal_var_tot := (aFxAddInt __xal_var_w1 __xal_var_w2); (if _h : (aFxWrap __xal_var_tot) <= (aFxWrap 11) then (aFxOrInt __xal_var_tot 128) else (aFxOrInt __xal_var_w1 64)))
 
 mutual
 /-- Alien type: (s : List UInt8) -> (p : Int) -> (n : Int) -> (sh : Int) -> (acc : Int) -> Int -/

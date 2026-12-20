@@ -166,21 +166,14 @@ theorem disjoint_slots_implies_prefix_free (depth p1 len1 p2 len2 : Nat)
              (p2 + 1) * 2 ^ (depth - len2) ≤ p1 * 2 ^ (depth - len1)) :
     p2 / 2 ^ (len2 - len1) ≠ p1
 
-theorem extracted_pack_tab2_entry_sound (s1 w1 s2 w2 : Nat)
-    (hs1 : s1 < 256) (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
-    (hs2 : s2 < 256) (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
-    let raw := zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int)
-    let v := raw.toNat
-    0 ≤ raw ∧ v < 2 ^ 31 ∧
-    (w1 + w2 ≤ 11 →
-      (v &&& 255) = s1 ∧ ((v >>> 8) &&& 255) = s2 ∧
-      (v &&& 65535) = s1 + 256 * s2 ∧
-      ((v >>> 16) &&& 15) = w1 + w2 ∧
-      (v >>> 24) = 16) ∧
-    (w1 + w2 > 11 →
-      (v &&& 255) = s1 ∧ (v &&& 65535) = s1 ∧
-      ((v >>> 16) &&& 15) = w1 ∧
-      (v >>> 24) = 8)
+theorem extracted_pack_tab2_meta_sound (w1 w2 : Nat)
+    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
+    (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
+    let raw := zstd_huff_pack_tab2_meta_typed (w1 : Int) (w2 : Int)
+    let m := raw.toNat
+    0 ≤ raw ∧ m < 256 ∧
+    (w1 + w2 ≤ 11 → (m &&& 63) = w1 + w2 ∧ (m >>> 6) = 2) ∧
+    (w1 + w2 > 11 → (m &&& 63) = w1 ∧ (m >>> 6) = 1)
 
 theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
     (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11) (hk : k < 2048)
@@ -194,16 +187,11 @@ theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
     let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
     let w2 := e2 &&& 15
     let s2 := e2 >>> 4
-    let v := packTab2Slot tab sh k
-    v < 2 ^ 31 ∧
-    (w1 + w2 ≤ 11 →
-      (v &&& 65535) = s1 + 256 * s2 ∧
-      ((v >>> 16) &&& 15) = w1 + w2 ∧
-      (v >>> 24) = 16) ∧
-    (w1 + w2 > 11 →
-      (v &&& 65535) = s1 ∧
-      ((v >>> 16) &&& 15) = w1 ∧
-      (v >>> 24) = 8)
+    let slot := packTab2Slot tab sh k
+    slot.1 < 65536 ∧ slot.1 % 256 = s1 ∧ (slot.1 / 256) % 256 = s2 ∧
+    slot.2 < 256 ∧
+    (w1 + w2 ≤ 11 → (slot.2 &&& 63) = w1 + w2 ∧ (slot.2 >>> 6) = 2) ∧
+    (w1 + w2 > 11 → (slot.2 &&& 63) = w1 ∧ (slot.2 >>> 6) = 1)
 
 theorem quad4_u32_pair_exact (b0 b1 b2 b3 : Nat) (n1 n2 : Bool)
     (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
@@ -275,3 +263,44 @@ theorem extracted_decorate_entry_1280_exact :
     zstd_fse_decorate_entry_1280 (AVal.int 36) (AVal.int 0) = AVal.int 0 ∧
     zstd_fse_decorate_entry_1280 (AVal.int 32) (AVal.int 1) = AVal.int 0 ∧
     zstd_fse_decorate_entry_1280 (AVal.int 53) (AVal.int 2) = AVal.int 0
+
+theorem huff_shifted_cursor_and_sentinel_exact
+    (ap sLen w c op oend n0 n1 n2 n3 n4 : Nat)
+    (hsLen : 8 ≤ sLen) (hap : 57 ≤ ap) (hap_ub : ap - 57 ≤ (sLen - 8) * 8)
+    (hc : c ≤ 55) (hc_ap : c ≤ ap - 57) (hop : op + 10 ≤ oend)
+    (hn0 : 1 ≤ n0 ∧ n0 ≤ 2) (hn1 : 1 ≤ n1 ∧ n1 ≤ 2) (hn2 : 1 ≤ n2 ∧ n2 ≤ 2)
+    (hn3 : 1 ≤ n3 ∧ n3 ≤ 2) (hn4 : 1 ≤ n4 ∧ n4 ≤ 2) :
+    let ap57 := ap - 57
+    let pA := ap57 / 8
+    let r := ap57 % 8
+    let sh := (ap57 ^^^ 7) &&& 7
+    let b0 := ((w ||| 1) <<< sh) &&& (2 ^ 64 - 1)
+    let b5 := (b0 <<< c) &&& (2 ^ 64 - 1)
+    let p1 := op + n0
+    let p2 := p1 + n1
+    let p3 := p2 + n2
+    let p4 := p3 + n3
+    let p5 := p4 + n4
+    pA + 8 ≤ sLen ∧
+    sh = 7 - r ∧
+    8 * pA + 56 + r = ap - 1 ∧
+    (56 + r) + sh = 63 ∧
+    sh + c < 64 ∧
+    (∀ k, k < 56 → b0.testBit (63 - k) = w.testBit (56 + r - k)) ∧
+    b5.testBit (sh + c) = true ∧
+    (∀ j, j < sh + c → b5.testBit j = false) ∧
+    (ap57 ||| 7) - (sh + c) = ap57 - c ∧
+    op + 2 ≤ oend ∧ p1 + 2 ≤ oend ∧ p2 + 2 ≤ oend ∧ p3 + 2 ≤ oend ∧ p4 + 2 ≤ oend ∧
+    p5 ≤ oend
+
+theorem huff_split_tab2_meta2_pack_exact (s1 s2 w1 w2 : Nat)
+    (hs1 : s1 < 256) (hs2 : s2 < 256)
+    (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11) (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
+    let val := if w1 = 11 then s1 else s1 ||| (s2 <<< 8)
+    let md := if w1 < 11 ∧ w1 + w2 ≤ 11 then (w1 + w2) ||| 128 else w1 ||| 64
+    val < 65536 ∧
+    val % 256 = s1 ∧
+    md < 256 ∧
+    (w1 < 11 ∧ w1 + w2 ≤ 11 → (val / 256) % 256 = s2 ∧ (md &&& 63) = w1 + w2 ∧ (md >>> 6) = 2) ∧
+    (w1 < 11 ∧ w1 + w2 > 11 → (md &&& 63) = w1 ∧ (md >>> 6) = 1) ∧
+    (w1 = 11 → val = s1 ∧ (md &&& 63) = 11 ∧ (md >>> 6) = 1)

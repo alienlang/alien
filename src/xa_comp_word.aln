@@ -1226,7 +1226,7 @@
          (s1 (if kd s0 (xa-air-h2l-emit-subtag-guard dv 248 fail src s0)))
          (s2 (xa-air-h2l-word-owner-guard dv fail src s1))
          (s3 (if ks s2 (xa-air-h2l-emit-subtag-guard sv 248 fail src s2)))
-         (inline-c (and (not (null ccnt)) (or (fx= ccnt 4) (fx= ccnt 8) (fx= ccnt 16) (fx= ccnt 32))))
+         (inline-c (and (not (null ccnt)) (or (fx= ccnt 4) (fx= ccnt 8) (fx= ccnt 16) (fx= ccnt 32) (fx= ccnt 64))))
          (trb (xa-air-h2l-ensure-type-trap-blk "bounds" src s3))
          (tb (car trb))
          (s6 (if inline-c

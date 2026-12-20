@@ -2565,14 +2565,15 @@
 ;; an XMM register, and never store through a frame or thread-context base or index.
 (def- xav-air-neg-group-50 () -> list
   (list
-    ;; 1021..1026. an rsp index (load and store), a kind outside 0..3, a scale log2 outside 0..3, a missing operand and
-    ;;      a fractional kind
+    ;; 1021..1026. rsp index, out-of-range/unguarded kind, scale outside 0..3, missing operand, fractional kind
     (xav-amir-neg "air-mir-neg-sibvec-rsp-index" "xfn_sibvec_1021" 0 t
       (list 0 "xfn_sibvec_1021") (list 1 0 7) (list 210 0 7 4 0 0 0) (list 21))
     (xav-amir-neg "air-mir-neg-sibvec-st-rsp-index" "xfn_sibvec_1022" 0 t
       (list 0 "xfn_sibvec_1022") (list 1 0 7) (list 211 7 4 0 0 0 1) (list 21))
     (xav-amir-neg "air-mir-neg-sibvec-kind" "xfn_sibvec_1023" 0 t
-      (list 0 "xfn_sibvec_1023") (list 1 0 7) (list 210 0 7 6 0 0 8) (list 21))
+      (list 0 "xfn_sibvec_1023") (list 1 0 7) (list 210 0 7 6 0 0 9) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-vex128-unguarded" "xfn_sibvec_1023b" 0 t
+      (list 0 "xfn_sibvec_1023b") (list 1 0 7) (list 210 0 7 6 0 0 8) (list 21))
     (xav-amir-neg "air-mir-neg-sibvec-scale" "xfn_sibvec_1024" 0 t
       (list 0 "xfn_sibvec_1024") (list 1 0 7) (list 211 7 6 0 0 4 0) (list 21))
     (xav-amir-neg "air-mir-neg-sibvec-arity" "xfn_sibvec_1025" 0 t

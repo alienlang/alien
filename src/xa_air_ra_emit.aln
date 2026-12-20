@@ -1358,11 +1358,13 @@
 (def xa-air-ra-compute-weights-impl-dv (order blks vregs target dv0)
   (let ((dv (if (null dv0) (xa-air-ra-loop-depths order blks) dv0))
         (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
-    (if (fx< n 0) (xa-air-ra-w-blks order blks dv (map))
+    (if (fx< n 0)
+      (xa-air-ra-w-blks order blks dv (map))
       (let* ((x64-p (and (not (null target)) (equal (xa-air-ra-tgt-name target) "x86-64")))
-             (sp (if (or (not x64-p) (null dv) (fx< (vec-len blks) 12) (fx< n 20)) nil (xa-air-ra-loop-spine order blks))))
-        (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs)
-          (xa-air-ra-wv-blks-c order blks dv sp x64-p nil 0 0 0 (i64-vec-make n 0) nil))))))
+             (sp (if (or (not x64-p) (null dv) (fx< (vec-len blks) 12) (fx< n 20)) nil (xa-air-ra-loop-spine order blks)))
+             ((w0 !i64-vec) (xa-air-ra-wv-blks-c order blks dv sp x64-p nil 0 0 0 (i64-vec-make n 0) nil))
+             ((w1 !i64-vec) (if (not (null sp)) (xa-air-ra-wv-chain-blks order blks dv sp w0) w0)))
+        (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs) w1)))))
 ;; Computes target-aware loop-depth spill weights (computes loop depths internally via `xa-air-ra-compute-weights-impl-dv`).
 (def xa-air-ra-compute-weights-impl (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))
 
