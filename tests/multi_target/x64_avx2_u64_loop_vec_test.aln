@@ -875,6 +875,57 @@
                 (ck ok-mr "x86-64 rotated Mode 4 pipe64 disassembly fired (vmovdqu 0xe/0x2e/0x4e, add $0x200, sub $0x100, vzeroupper)"
                     (if ok-mr "ok" "MISS")))))))
 
+;; Return start index of the line containing offset `i` in `s`.
+(def- line-start ((s str) (i i64)) -> i64
+  (if (or (fx<= i 0) (fx= (byte s i) 10)) i (line-start s (fx- i 1))))
+
+;; IR-unit tests for peephole BigInt constant-branch folding, unsigned non-neg check,
+;; GS-cmp r10 deadness proof (taken & fallthrough counterexamples), and r11 read preservation.
+(def- check-gs-peep-ir-units ((comp str)) -> i64 (!io !exec)
+  (let* ((p-big (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-try-r2" "--args"
+                  "((4 7 9223372036854775808) ((28 7 7) (5 \"e\" \".L1\") (21)) nil t)") ""))
+         (p-z (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-try-r2" "--args"
+                "((4 7 0) ((28 7 7) (5 \"ne\" \".L1\") (21)) nil t)") ""))
+         (p-un (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-try-r2" "--args"
+                 "((10 7 65536) ((5 \"ae\" \".L1\") (28 7 7) (5 \"s\" \".L2\") (21)) nil t)") ""))
+         (asm-sz (lambda ((ir str) (fp str)) -> i64
+                   (let ((r (sh/exec-cmd (list comp "--call" "xa-stream-add-fn-ir-norm" "--args"
+                              (cat "(" (cat ir (cat " 0 4194304 nil nil " (cat fp ")"))))) "")))
+                     (if (fx= (at r 0) 0)
+                       (let* ((s (s/trim (at r 1))) (sp (string-find s " " 1))
+                              (n (if (fx> sp 1) (s/parse-int-strict (sub s 1 sp)) nil)))
+                         (if (numberp n) n -1))
+                       -1))))
+         (ir-dead "((0 \"xfn_t\") (70 10 16) (22 7 10) (5 \"b\" \".L1\") (70 10 65488) (22 7 10) (5 \"b\" \".L1\") (22 7 13) (5 \"ae\" \".L1\") (21) (0 \".L1\") (4 0 1) (21))")
+         (ir-tkn "((0 \"xfn_t\") (70 10 16) (22 7 10) (5 \"b\" \".L1\") (70 10 65488) (22 7 10) (5 \"b\" \".L2\") (22 7 13) (21) (0 \".L1\") (1 0 10) (21) (0 \".L2\") (21))")
+         (ir-ft "((0 \"xfn_t\") (70 10 65488) (22 7 10) (5 \"b\" \".L1\") (22 7 13) (1 0 10) (21) (0 \".L1\") (21))")
+         (ir-r11 "((0 \"xfn_t\") (16 11 \".Lk\") (22 7 11) (70 10 16) (22 11 10) (5 \"b\" \".L1\") (70 10 65488) (4 11 1) (21) (0 \".L1\") (4 11 1) (21) (0 \".Lk\"))")
+         (n-dead (asm-sz ir-dead "nil"))
+         (u-dead (asm-sz ir-dead "user"))
+         (n-tkn (asm-sz ir-tkn "nil"))
+         (u-tkn (asm-sz ir-tkn "user"))
+         (n-ft (asm-sz ir-ft "nil"))
+         (u-ft (asm-sz ir-ft "user"))
+         (n-r11 (asm-sz ir-r11 "nil"))
+         (u-r11 (asm-sz ir-r11 "user"))
+         (d-dead (fx- n-dead u-dead))
+         (d-tkn (fx- n-tkn u-tkn))
+         (d-ft (fx- n-ft u-ft))
+         (d-r11 (fx- n-r11 u-r11))
+         (r11-rd (sh/exec-cmd (list comp "--call" "xa-stream-r11-dead-after-p" "--args"
+                   "(((70 10 16) (22 11 10) (5 \"b\" \".L1\") (70 10 65488) (4 11 0) (21) (0 \".L1\") (4 11 0) (21)) nil t t 64)") ""))
+         (ok-peep (and (fx= (at p-big 0) 0) (equal (s/trim (at p-big 1)) "(nil (21))")
+                       (fx= (at p-z 0) 0) (equal (s/trim (at p-z 1)) "(nil (21))")
+                       (fx= (at p-un 0) 0) (equal (s/trim (at p-un 1)) "(((5 \"ae\" \".L1\") (10 7 65536)) (21))")))
+         (ok-gs (and (fx> n-dead 0) (fx> u-dead 0) (fx> n-tkn 0) (fx> u-tkn 0)
+                     (fx> n-ft 0) (fx> u-ft 0) (fx> n-r11 0) (fx> u-r11 0)
+                     (fx= d-dead 6) (fx= d-tkn 3) (fx= d-ft 0) (fx= d-r11 3)
+                     (fx= (at r11-rd 0) 0) (equal (s/trim (at r11-rd 1)) "nil"))))
+    (fx+ (ck ok-peep "IR-unit: peephole folds 64-bit BigInt/zero test+jcc and drops redundant unsigned non-neg js"
+             (cat (s/trim (at p-big 1)) (cat "/" (cat (s/trim (at p-z 1)) (cat "/" (s/trim (at p-un 1)))))))
+         (ck ok-gs "IR-unit: gs-cmp-reg proves r10 dead on taken+fallthrough edges and r11-dead-after keeps gr=11 reads"
+             (cat "dead=" (cat (str d-dead) (cat " tkn=" (cat (str d-tkn) (cat " ft=" (cat (str d-ft) (cat " r11=" (cat (str d-r11) (cat " rd=" (s/trim (at r11-rd 1)))))))))))))))
+
 ;; Verifies `rt_x64_u8_copy_fast` explicitly exercises its 32-byte AVX2 path (`ALIEN_NO_AVX512=1`) and SSE2 fallback
 ;; (`ALIEN_NO_AVX2=1`) on AVX-512 hosts, across all 32 dst alignment residues and -O1/-O2/GC64K modes.
 (def- check-u8-copy-avx2 ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -892,15 +943,43 @@
          (od (sh/which "objdump"))
          (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
          (cf (fn-chunk fns "rt_x64_u8_copy_fast"))
-         (ok-dis (and (s/contains cf "vmovdqu") (s/contains cf "vzeroupper"))))
+         (dt (fn-chunk fns "dual-tvec-step!.lambda0"))
+         (ok-dis (and (s/contains cf "vmovdqu") (s/contains cf "vzeroupper")))
+         (gs10-off (string-find dt "%gs:0x10" 0))
+         (gsff-off (string-find dt "%gs:0xffd0" 0))
+         (has-cmp10 (and (fx>= gs10-off 0)
+                         (let ((ln-s (line-start dt gs10-off)))
+                           (s/contains (sub dt ln-s gs10-off) "cmp"))))
+         (has-cmpff (and (fx>= gsff-off 0)
+                         (let ((ln-s (line-start dt gsff-off)))
+                           (s/contains (sub dt ln-s gsff-off) "cmp"))))
+         (r13-pos (if (fx>= gsff-off 0) (string-find dt "%r13" gsff-off) -1))
+         (jb-pos (if (fx>= r13-pos 0) (string-find dt "\tjb" r13-pos) -1))
+         (jb-end (if (fx>= jb-pos 0) (string-find dt "\n" jb-pos) -1))
+         (hot-addr (if (and (fx>= jb-pos 0) (fx> jb-end jb-pos))
+                     (let* ((ln (s/trim (sub dt (fx+ jb-pos 3) jb-end)))
+                            (sp2 (string-find ln " " 0)))
+                       (if (fx> sp2 0) (sub ln 0 sp2) ln))
+                     ""))
+         (hot-pos (if (fx> (len hot-addr) 0) (string-find dt (cat hot-addr ":") jb-end) -1))
+         (ret-pos (if (fx>= hot-pos 0) (string-find dt "\tret" hot-pos) -1))
+         (hot-seg (if (and (fx>= hot-pos 0) (fx> ret-pos hot-pos)) (sub dt hot-pos ret-pos) ""))
+         (pre-seg (if (fx> jb-pos 0) (sub dt 0 jb-pos) ""))
+         (ok-zcw (and (fx> (len dt) 0) has-cmp10 has-cmpff (fx> jb-pos gsff-off) (fx> ret-pos hot-pos)
+                      (not (s/contains pre-seg "push")) (not (s/contains pre-seg "call"))
+                      (not (s/contains hot-seg "push")) (not (s/contains hot-seg "call"))
+                      (not (s/contains hot-seg "\tj")))))
     (fx+ (ck (and (car r1a) (equal (cdr r1a) want) (car r2d) (equal (cdr r2d) want)
                   (car r2a) (equal (cdr r2a) want) (car r2ag) (equal (cdr r2ag) want)
                   (car r2s) (equal (cdr r2s) want))
              "x86-64 rt_x64_u8_copy_fast: -O1/-O2 ALIEN_NO_AVX512=1 (AVX2), GC64K, default, and ALIEN_NO_AVX2=1 (SSE2) parity"
              (cat (cdr r1a) (cat " / " (cat (cdr r2a) (cat " / " (cdr r2s))))))
-         (if (null fns) (progn (print "[SKIP] rt_x64_u8_copy_fast AVX2 disassembly: objdump not found") 0)
-           (ck ok-dis "x86-64 rt_x64_u8_copy_fast disassembly includes AVX2 vmovdqu + vzeroupper path"
-               (if ok-dis "ok" "MISS"))))))
+         (fx+ (check-gs-peep-ir-units comp)
+              (if (null fns) (progn (print "[SKIP] rt_x64_u8_copy_fast AVX2 disassembly: objdump not found") 0)
+                (fx+ (ck ok-dis "x86-64 rt_x64_u8_copy_fast disassembly includes AVX2 vmovdqu + vzeroupper path"
+                         (if ok-dis "ok" "MISS"))
+                     (ck ok-zcw "x86-64 dual-tvec-step! hot path is zero-CS frameless (entry..ret zero push/call) with fused cmp %gs:0x10/%gs:0xffd0"
+                         (if ok-zcw "ok" (cat (cat "hot=" hot-addr) (cat " ret=" (str ret-pos)))))))))))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)

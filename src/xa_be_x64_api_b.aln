@@ -2871,11 +2871,15 @@
                  (cons '(1 4 5))
                  (cons '(19 5))
                  (xa-be-x64-zcw-rw (nth 3 m) t))))))
+        ((and (fx= op 9) (pairp (cdr xs)) (equal (cadr xs) '(75)) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+         (xa-be-x64-zcw-rw (cddr xs) t
+           (cons '(75) (cons ins (cons '(12 4 8) (cons '(20 0) (cons '(1 5 4) (cons '(18 5) acc))))))))
         ((fx= op 9)
          (xa-be-x64-zcw-rw (cdr xs) t
            (cons '(19 5) (cons '(1 4 5) (cons ins (cons '(12 4 8) (cons '(20 0) (cons '(1 5 4) (cons '(18 5) acc)))))))))
         ((or (fx= op 21) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 59) (fx= op 60)
-             (fx= op 70) (fx= op 71) (fx= op 75) (fx= op 103) (fx= op 104) (fx= op 186))
+             (and (fx= op 70) (or (fx= (nth 2 ins) 224) (fx= (nth 2 ins) 504)))
+             (fx= op 71) (fx= op 75) (fx= op 103) (fx= op 104) (fx= op 186))
          nil)
         (t
          (let ((gm (xa-be-x64-ccw-ins-gpr-mask ins)))
