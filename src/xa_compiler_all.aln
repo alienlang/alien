@@ -136496,7 +136496,7 @@ GJ U2 ^ !GJ0 xA8w
 (def xa-air-ipa-lr-set-rt-p (rtn)
   (or (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set") (xa-air-opt-dp-len-pres-rt-p rtn)))
 ;; Meet two exact-length lattice values (`'top`, `(len . K)`, `'bot`).
-(def- xa-air-ipa-lr-len-meet (a b)
+(def xa-air-ipa-lr-len-meet (a b)
   (cond
     ((or (null a) (eq a 'top)) b)
     ((or (null b) (eq b 'top)) a)
@@ -137082,17 +137082,8 @@ GJ U2 ^ !GJ0 xA8w
 (def xa-air-ipa-lr-narrow-inter-fold (m-old m-new)
   (map-fold (lambda (out k ov)
               (if (null out) nil
-                (let ((nv (get m-new k)))
-                  (cond ((or (null ov) (eq ov 'bot)) out)
-                        ((or (null nv) (eq nv 'bot) (eq nv 'top)) (put out k ov))
-                        ((eq ov 'top) (put out k nv))
-                        ((and (pairp ov) (pairp nv))
-                         (let* ((lo (cond ((null (car ov)) (car nv)) ((null (car nv)) (car ov))
-                                          ((> (car nv) (car ov)) (car nv)) (t (car ov))))
-                                (hi (cond ((null (cdr ov)) (cdr nv)) ((null (cdr nv)) (cdr ov))
-                                          ((< (cdr nv) (cdr ov)) (cdr nv)) (t (cdr ov)))))
-                           (if (xa-air-ipa-lr-rng-ok-p lo hi) (put out k (cons lo hi)) nil)))
-                        (t nil)))))
+                (let ((nv (xa-air-ipa-lr-narrow-one ov (get m-new k))))
+                  (cond ((eq nv 'drop) out) ((eq nv 'fail) nil) (t (put out k nv))))))
     (map) m-old))
 ;; Sound Cousot narrowing loop (`rem` steps) `X_{k+1} = X_k ∩ F(X_k)` from verified post-fixpoint `X_0`.
 (def xa-air-ipa-lr-narrow (fns pris cands lpres plen rlen blen prng brng rrng (rem i64))
@@ -137104,15 +137095,21 @@ GJ U2 ^ !GJ0 xA8w
       (cond ((or (null pr1) (null br1) (null rr1)) (list plen rlen blen (map) (map) (map)))
             ((and (equal pr1 prng) (equal br1 brng) (equal rr1 rrng)) (list plen rlen blen pr1 br1 rr1))
             (t (xa-air-ipa-lr-narrow fns pris cands lpres plen rlen blen pr1 br1 rr1 (fx- rem 1)))))))
-;; Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..35, then 8 Cousot narrowing steps).
+;; Iterate AIR-L IPA fixpoint (incremental dirty-set for empty-seeded colon-free >= 8 fns, full-round fallback otherwise).
+;; Incremental dirty-set drivers & helpers live in `src/xa_air_ra_live.aln` and `src/xa_air_ra.aln`.
 (def- xa-air-ipa-lr-fixpoint (fns pris cands lpres plen rlen blen prng brng rrng (rnd i64))
-  (if (fx>= rnd 36)
-    nil
-    (let* ((widen-p (fx>= rnd 12))
-           (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen prng brng rrng plen rlen blen prng brng rrng widen-p nil)))
-      (if (nth 6 r)
-        (xa-air-ipa-lr-fixpoint fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
-        (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8)))))
+  (cond
+    ((and (fx= rnd 0) (fx= (map-len blen) 0) (fx= (map-len brng) 0)
+          (fx>= (xa-list-len fns) 8) (xa-air-ipa-lr-no-colon-fns-p fns))
+     (xa-air-ipa-lr-fixpoint-inc fns pris cands lpres plen rlen (map) prng (map) rrng
+       (xa-air-ipa-lr-cg-fns fns cands (map) (map) (map) (map) 0) nil 0))
+    ((fx>= rnd 36) nil)
+    (t
+     (let* ((widen-p (fx>= rnd 12))
+            (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen prng brng rrng plen rlen blen prng brng rrng widen-p nil)))
+       (if (nth 6 r)
+         (xa-air-ipa-lr-fixpoint fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
+         (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8))))))
 ;; Check whether length maps `(plen rlen blen)` stabilized between two rounds.
 (def- xa-air-ipa-lr-len-only-fp (fns pris cands lpres plen rlen blen (rnd i64))
   (if (fx>= rnd 18) nil
@@ -138295,9 +138292,12 @@ GJ U2 ^ !GJ0 xA8w
             (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "summary_unsafe" (xa-air-blk-name (vec-ref blocks h)) "" nil))
             gs)
           (let* ((dd (xa-air-opt-licm-dedupe kept (map) (map) (map) nil))
-                 (nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
-                 (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
-            (xa-air-opt-licm-commit pre (nth 1 li) dd (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1) bm cx
+                 (opt (if (eq tcfg 'wasm)
+                        (map)
+                        (let* ((nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
+                               (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
+                          (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1)))))
+            (xa-air-opt-licm-commit pre (nth 1 li) dd opt bm cx
               gs (xa-air-blk-name (vec-ref blocks h)))))))))
 ;; Removes immutable vector/string length loads and disjoint-subtag packed-vec loads from `late` in call-free `sv-nomv` loops.
 (def- xa-air-opt-licm-drop-vl-late (insts late valtbl cx)
@@ -172952,6 +172952,140 @@ GJ U2 ^ !GJ0 xA8w
                 (r (if (not (null sr)) sr (xa-air-opt-le2 ms "lv_vr" vty vop va vb fx))))
            (xa-air-opt-lv-i32t-eval (cdr ops) mdst msrcs vscs off iv-v mul-id sc-imm w vty (cdr r) (put env id (car r)) (car r) fx)))))))
 
+;; Extract function-name prefix before first `:` in string key `k`, or nil.
+(def xa-air-ipa-lr-key-fn (k)
+  (let* ((s (if (stringp k) k (str k))) (p (string-find s ":" 0)))
+    (if (fx< p 0) nil (sub s 0 p))))
+
+;; Insert every name in list `xs` into dirty-set map `d`.
+(def xa-air-ipa-lr-put-dirty (xs d)
+  (if (null xs) d (xa-air-ipa-lr-put-dirty (cdr xs) (put d (car xs) t))))
+
+;; Record one candidate call edge `caller -> tgt` (and any W13-C partner) into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-edge (tgt caller cands st)
+  (let* ((pt (xa-air-wproof-partner tgt))
+         (st1 (if (and (has cands tgt) (not (has (nth 0 st) tgt)))
+                (list (put (nth 0 st) tgt t) (cons tgt (nth 1 st)) (put (nth 2 st) tgt (cons caller (get (nth 2 st) tgt))))
+                st)))
+    (if (and (not (null pt)) (has cands pt) (not (has (nth 0 st1) pt)))
+      (list (put (nth 0 st1) pt t) (cons pt (nth 1 st1)) (put (nth 2 st1) pt (cons caller (get (nth 2 st1) pt))))
+      st1)))
+
+;; Scan direct calls in `insts[i..n)` of `caller` into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-insts (insts (i i64) (n i64) caller cands st)
+  (if (fx>= i n) st
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins))
+           (st1 (if (and (fx> (len op) 0) (fx= (char-code-at op 0) 99) (or (equal op "call") (equal op "call.u"))
+                         (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                  (xa-air-ipa-lr-cg-edge (str (xa-air-v-op-arg1 (car args))) caller cands st) st)))
+      (xa-air-ipa-lr-cg-insts insts (fx+ i 1) n caller cands st1))))
+
+;; Scan all blocks of `caller` (direct calls + tailcalls) into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-blks (blks (b i64) (nb i64) caller cands st)
+  (if (fx>= b nb) st
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (st1 (xa-air-ipa-lr-cg-insts is 0 (vec-len is) caller cands st))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm)))
+           (st2 (if (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp ta) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
+                  (xa-air-ipa-lr-cg-edge (str (xa-air-v-op-arg1 (car ta))) caller cands st1) st1)))
+      (xa-air-ipa-lr-cg-blks blks (fx+ b 1) nb caller cands st2))))
+
+;; Build `(list fwd rev fnp fn-idx nf)` over `fns`: forward callees, reverse callers, entry arities, `nm -> (ord . fn)`, and `|fns|`.
+(def xa-air-ipa-lr-cg-fns (fns cands fwd rev fnp fn-idx (ord i64))
+  (if (null fns) (list fwd rev fnp fn-idx ord)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+           (np1 (xa-list-len (xa-air-fn-params fn))) (np2 (if (fx> nb 0) (xa-list-len (xa-air-blk-params (vec-ref blks 0))) 0))
+           (st (xa-air-ipa-lr-cg-blks blks 0 nb nm cands (list (map) nil rev))))
+      (xa-air-ipa-lr-cg-fns (cdr fns) cands (put fwd nm (nth 1 st)) (nth 2 st)
+        (put fnp nm (if (fx> np1 np2) np1 np2)) (put fn-idx nm (cons ord fn)) (fx+ ord 1)))))
+
+;; Dense O(|F|) module-order filter of `fns` by dirty-set map `dirty`.
+(def- xa-air-ipa-lr-dirty-scan (fns dirty acc)
+  (if (null fns) (reverse acc)
+    (xa-air-ipa-lr-dirty-scan (cdr fns) dirty (if (has dirty (str (xa-air-fn-name (car fns)))) (cons (car fns) acc) acc))))
+
+;; Project `cdr` out of sorted `(ord . fn)` pairs in O(|ps|).
+(def- xa-air-ipa-lr-cdrs (ps acc)
+  (if (null ps) (reverse acc) (xa-air-ipa-lr-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; Extract dirty functions in O(|dirty|) unordered / O(|dirty| log |dirty|) module-ordered when sparse, or O(|F|) when dense.
+(def xa-air-ipa-lr-dirty-fns (fns dirty fn-idx (nf i64) ord-p)
+  (cond
+    ((fx>= (fx* (map-len dirty) 4) nf) (xa-air-ipa-lr-dirty-scan fns dirty nil))
+    (ord-p
+     (xa-air-ipa-lr-cdrs
+       (xa-air-ra-sort-car
+         (map-fold (lambda (acc nm _v) (let ((e (get fn-idx nm))) (if (null e) acc (cons e acc)))) nil dirty))
+       nil))
+    (t (map-fold (lambda (acc nm _v) (let ((e (get fn-idx nm))) (if (null e) acc (cons (cdr e) acc)))) nil dirty))))
+
+;; Flatten per-function map `nm -> submap` into one flat map once at fixpoint completion.
+(def xa-air-ipa-lr-flat-by (by)
+  (map-fold (lambda (acc _nm sub) (map-fold (lambda (a k v) (put a k v)) acc sub)) (map) by))
+
+;; Merge delta length map `dm` into `acc`, marking changed key prefixes in `dirty`.
+(def xa-air-ipa-lr-merge-len-d (dm acc dirty)
+  (map-fold (lambda (st k v)
+              (let* ((m (car st)) (old (get m k)) (nv (xa-air-ipa-lr-len-meet old v)))
+                (if (equal old nv) st (let ((fnm (xa-air-ipa-lr-key-fn k)))
+                                        (cons (put m k nv) (if (null fnm) (cdr st) (put (cdr st) fnm t)))))))
+    (cons acc dirty) dm))
+
+;; Merge delta range map `dm` into `acc`, marking changed key prefixes in `dirty`.
+(def xa-air-ipa-lr-merge-rng-d (dm acc dirty)
+  (map-fold (lambda (st k v)
+              (let* ((m (car st)) (old (get m k)) (nv (xa-air-ipa-lr-rng-join old v nil)))
+                (if (equal old nv) st (let ((fnm (xa-air-ipa-lr-key-fn k)))
+                                        (cons (put m k nv) (if (null fnm) (cdr st) (put (cdr st) fnm t)))))))
+    (cons acc dirty) dm))
+
+;; Mark `tgt` dirty if any of its `0..np-1` entry param keys changed between `old` and `new` maps.
+(def- xa-air-ipa-lr-chk-pdiff (tgt (i i64) (np i64) ol nl or0 nr0 dirty)
+  (cond ((or (fx>= i np) (has dirty tgt)) dirty)
+        ((let ((k (cat tgt ":" (str i)))) (or (not (equal (get ol k) (get nl k))) (not (equal (get or0 k) (get nr0 k)))))
+         (put dirty tgt t))
+        (t (xa-air-ipa-lr-chk-pdiff tgt (fx+ i 1) np ol nl or0 nr0 dirty))))
+
+;; Mark every function in `tgts` whose entry param lengths or ranges changed between `old` and `new` maps.
+(def xa-air-ipa-lr-chk-tgts (tgts fnp ol nl or0 nr0 dirty)
+  (if (null tgts) dirty
+    (let* ((t1 (car tgts)) (np (get fnp t1)))
+      (xa-air-ipa-lr-chk-tgts (cdr tgts) fnp ol nl or0 nr0
+        (if (numberp np) (xa-air-ipa-lr-chk-pdiff t1 0 np ol nl or0 nr0 dirty) dirty)))))
+
+;; Add function-name prefixes of all keys in map `dm` to `acc`.
+(def xa-air-ipa-lr-add-key-fns (dm acc)
+  (if (or (null dm) (fx= (map-len dm) 0)) acc
+    (map-fold (lambda (a k _v) (let ((fnm (xa-air-ipa-lr-key-fn k))) (if (null fnm) a (put a fnm t)))) acc dm)))
+
+;; Single-key Cousot narrowing intersection of `ov` with `nv`: returns `'drop`, `'fail`, or narrowed interval.
+(def xa-air-ipa-lr-narrow-one (ov nv)
+  (cond ((or (null ov) (eq ov 'bot)) 'drop)
+        ((or (null nv) (eq nv 'bot) (eq nv 'top)) ov)
+        ((eq ov 'top) nv)
+        ((and (pairp ov) (pairp nv))
+         (let* ((lo (cond ((null (car ov)) (car nv)) ((null (car nv)) (car ov)) ((> (car nv) (car ov)) (car nv)) (t (car ov))))
+                (hi (cond ((null (cdr ov)) (cdr nv)) ((null (cdr nv)) (cdr ov)) ((< (cdr nv) (cdr ov)) (cdr nv)) (t (cdr ov)))))
+           (if (xa-air-ipa-lr-rng-ok-p lo hi) (cons lo hi) 'fail)))
+        (t 'fail)))
+
+;; Join key `k` across writer list `ws` in `pr-cache` (exact `rng-join(_, _, nil)`).
+(def- xa-air-ipa-lr-join-writers (ws pr-cache k acc)
+  (if (null ws) acc
+    (let* ((m (get pr-cache (car ws))) (v (if (null m) nil (get m k))))
+      (xa-air-ipa-lr-join-writers (cdr ws) pr-cache k (if (null v) acc (xa-air-ipa-lr-rng-join acc v nil))))))
+
+;; Narrow entry params `0..np-1` of `tgt` using `pr-cache` and `rev`; returns `(cons prng1 dirty1)` or nil on empty intersection.
+(def xa-air-ipa-lr-narrow-tgt (tgt (i i64) (np i64) ws pr-cache prng dirty)
+  (if (fx>= i np) (cons prng dirty)
+    (let* ((k (cat tgt ":" (str i))) (ov (get prng k)))
+      (if (or (null ov) (eq ov 'bot))
+        (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty)
+        (let ((nv (xa-air-ipa-lr-narrow-one ov (xa-air-ipa-lr-join-writers ws pr-cache k nil))))
+          (cond ((eq nv 'fail) nil)
+                ((equal nv ov) (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty))
+                (t (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache (put prng k nv) (put dirty tgt t)))))))))
+
 ;;; src/xa_air_ra_live.aln -- AIR RA Liveness, Arena Regions, Must-Spill & Live Interval Builder (sections 4-5)
 ;;; Shard of the shared AIR MIR register allocator (src/xa_air_ra.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-air-ra- namespace.
@@ -175776,6 +175910,123 @@ GJ U2 ^ !GJ0 xA8w
 ;; Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
 (def xa-air-ra-lx-refill-rest (pairs rem)
   (if (null pairs) rem (xa-air-ra-lx-refill-rest (cdr pairs) (cons (cdr (car pairs)) rem))))
+
+;; Parallel worker for one function using per-function `bl-by`/`br-by` slices (`narrow-p` leaves `nbrng` empty).
+(def- xa-air-ipa-lr-inc-one (t0)
+  (let* ((fn (nth 0 t0)) (sh (nth 1 t0)) (nm (str (xa-air-fn-name fn))) (pi (get (nth 0 sh) nm)))
+    (if (null pi) nil
+      (let ((bl0 (let ((m (get (nth 5 sh) nm))) (if (null m) (map) m)))
+            (br0 (let ((m (get (nth 7 sh) nm))) (if (null m) (map) m))))
+        (cons nm (xa-air-ipa-lr-fn-rpo fn (nth 0 pi) pi (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) bl0 (nth 6 sh) br0 (nth 8 sh)
+                   (map) (map) (map) (map) bl0 (map) (if (nth 9 sh) (map) br0) (map) nil nil))))))
+;; Merge parallel fixpoint worker results `rv[i..n)` into `(list plen rlen bl-by prng br-by rrng dirty chg)`.
+(def- xa-air-ipa-lr-fp-par-merge ((rv vec) (i i64) (n i64) plen rlen bl-by prng br-by rrng rev dirty chg)
+  (if (fx>= i n) (list plen rlen bl-by prng br-by rrng dirty chg)
+    (let ((e (vec-ref rv i)))
+      (if (null e)
+        (xa-air-ipa-lr-fp-par-merge rv (fx+ i 1) n plen rlen bl-by prng br-by rrng rev dirty chg)
+        (let* ((nm (car e)) (r (cdr e))
+               (p1 (xa-air-ipa-lr-merge-len-d (nth 0 r) plen dirty)) (p4 (xa-air-ipa-lr-merge-rng-d (nth 3 r) prng (cdr p1)))
+               (bl0 (let ((m (get bl-by nm))) (if (null m) (map) m))) (br0 (let ((m (get br-by nm))) (if (null m) (map) m)))
+               (bl-c (not (equal (nth 2 r) bl0))) (br-c (not (equal (nth 4 r) br0)))
+               (orl (get rlen nm)) (nrl (if (has (nth 1 r) nm) (xa-air-ipa-lr-len-meet orl (get (nth 1 r) nm)) orl)) (rl-c (not (equal orl nrl)))
+               (orr (get rrng nm)) (nrr (xa-air-ipa-lr-rng-join orr (get (nth 5 r) nm) nil)) (rr-c (not (equal orr nrr)))
+               (d1 (if (or bl-c br-c) (put (cdr p4) nm t) (cdr p4)))
+               (d2 (if (or rl-c rr-c) (xa-air-ipa-lr-put-dirty (get rev nm) d1) d1)))
+          (xa-air-ipa-lr-fp-par-merge rv (fx+ i 1) n (car p1) (if rl-c (put rlen nm nrl) rlen)
+            (if bl-c (put bl-by nm (nth 2 r)) bl-by) (car p4) (if br-c (put br-by nm (nth 4 r)) br-by)
+            (if rr-c (put rrng nm nrr) rrng) rev d2 (or chg bl-c br-c rl-c rr-c (not (eq (car p1) plen)) (not (eq (car p4) prng)))))))))
+;; Sequential dirty-set IPA round (exact parity for widening rounds and small dirty sets, O(|dfns|)).
+(def- xa-air-ipa-lr-fp-seq (dfns pris cands lpres plen rlen bl-by prng br-by rrng nplen nrlen nprng nrrng fwd rev fnp widen-p dirty chg)
+  (if (null dfns) (list nplen nrlen bl-by nprng br-by nrrng dirty chg)
+    (let* ((fn (car dfns)) (nm (str (xa-air-fn-name fn))) (pi (get pris nm)))
+      (if (null pi)
+        (xa-air-ipa-lr-fp-seq (cdr dfns) pris cands lpres plen rlen bl-by prng br-by rrng nplen nrlen nprng nrrng fwd rev fnp widen-p dirty chg)
+        (let* ((bl0 (let ((m (get bl-by nm))) (if (null m) (map) m))) (br0 (let ((m (get br-by nm))) (if (null m) (map) m)))
+               (r (xa-air-ipa-lr-fn-rpo fn (nth 0 pi) pi cands lpres plen rlen bl0 prng br0 rrng (map) (map)
+                    nplen nrlen bl0 nprng br0 nrrng widen-p nil))
+               (np1 (nth 0 r)) (nrl1 (nth 1 r)) (bl1 (nth 2 r)) (npr1 (nth 3 r)) (br1 (nth 4 r)) (nrr1 (nth 5 r))
+               (bl-c (not (equal bl1 bl0))) (br-c (not (equal br1 br0)))
+               (r-c (or (not (equal (get nrl1 nm) (get nrlen nm))) (not (equal (get nrr1 nm) (get nrrng nm)))))
+               (p-c (or (not (eq np1 nplen)) (not (eq npr1 nprng))))
+               (d1 (if (or bl-c br-c (and widen-p (nth 6 r))) (put dirty nm t) dirty))
+               (d2 (if r-c (xa-air-ipa-lr-put-dirty (get rev nm) d1) d1))
+               (d3 (if p-c (xa-air-ipa-lr-chk-tgts (cons nm (get fwd nm)) fnp nplen np1 nprng npr1 d2) d2)))
+          (xa-air-ipa-lr-fp-seq (cdr dfns) pris cands lpres plen rlen (if bl-c (put bl-by nm bl1) bl-by)
+            prng (if br-c (put br-by nm br1) br-by) rrng np1 nrl1 npr1 nrr1 fwd rev fnp widen-p d3
+            (or chg (if widen-p (nth 6 r) (or bl-c br-c r-c p-c)))))))))
+;; Sequential fallback for `xa-air-ipa-lr-inc-one` when dirty batch has `< 8` functions.
+(def- xa-air-ipa-lr-inc-seq (dfns sh acc)
+  (if (null dfns) (xa-air-list-to-vec (reverse acc))
+    (xa-air-ipa-lr-inc-seq (cdr dfns) sh (cons (xa-air-ipa-lr-inc-one (list (car dfns) sh)) acc))))
+;; Merge one incremental narrowing batch `rv[i..n)` into `(list pr-cache br-by rrng nr-prng aff dirty)` (or nil on empty).
+(def- xa-air-ipa-lr-nrw-merge ((rv vec) (i i64) (n i64) pr-cache br-by rrng nr-prng aff rev dirty init-p)
+  (if (fx>= i n) (list pr-cache br-by rrng nr-prng aff dirty)
+    (let ((e (vec-ref rv i)))
+      (if (null e)
+        (xa-air-ipa-lr-nrw-merge rv (fx+ i 1) n pr-cache br-by rrng nr-prng aff rev dirty init-p)
+        (let* ((nm (car e)) (r (cdr e)) (dp (nth 3 r)) (odp (if init-p nil (get pr-cache nm)))
+               (br0 (let ((m (get br-by nm))) (if (null m) (map) m)))
+               (br1 (if (fx= (map-len br0) 0) br0 (xa-air-ipa-lr-narrow-inter-fold br0 (nth 4 r))))
+               (orr (get rrng nm)) (nrr (if (null orr) 'drop (xa-air-ipa-lr-narrow-one orr (get (nth 5 r) nm)))))
+          (if (or (null br1) (eq nrr 'fail)) nil
+            (let* ((pc1 (cond ((fx> (map-len dp) 0) (put pr-cache nm dp)) ((null odp) pr-cache) (t (del pr-cache nm))))
+                   (np1 (if (and init-p (fx> (map-len dp) 0)) (car (xa-air-ipa-lr-merge-rng-d dp nr-prng (map))) nr-prng))
+                   (af1 (if (or init-p (equal odp dp)) aff (xa-air-ipa-lr-add-key-fns dp (xa-air-ipa-lr-add-key-fns odp aff))))
+                   (br-c (not (equal br1 br0)))
+                   (rr1 (cond ((eq nrr 'drop) (if (null orr) rrng (del rrng nm))) ((equal nrr orr) rrng) (t (put rrng nm nrr))))
+                   (d1 (if br-c (put dirty nm t) dirty))
+                   (d2 (if (eq rr1 rrng) d1 (xa-air-ipa-lr-put-dirty (get rev nm) d1))))
+              (xa-air-ipa-lr-nrw-merge rv (fx+ i 1) n pc1 (if br-c (put br-by nm br1) br-by) rr1 np1 af1 rev d2 init-p))))))))
+;; Incremental dirty-set Cousot narrowing (O(|dirty|) sparse / O(|F|) dense + O(deg) affected incoming edges).
+(def- xa-air-ipa-lr-narrow-inc (fns pris cands lpres plen rlen bl-by prng br-by rrng cg pr-cache dirty (rem i64))
+  (cond
+    ((or (fx<= rem 0) (and (not (null pr-cache)) (fx= (map-len dirty) 0)))
+     (list plen rlen (xa-air-ipa-lr-flat-by bl-by) prng (xa-air-ipa-lr-flat-by br-by) rrng))
+    (t
+     (let* ((init-p (null pr-cache)) (rev (nth 1 cg)) (fnp (nth 2 cg))
+            (dfns (if init-p fns (xa-air-ipa-lr-dirty-fns fns dirty (nth 3 cg) (nth 4 cg) nil)))
+            (sh (list pris cands lpres plen rlen bl-by prng br-by rrng t))
+            (rv (if (fx>= (xa-list-len dfns) 8)
+                  (pmap-vec xa-air-ipa-lr-inc-one (xa-air-ipa-lr-round-mk dfns sh nil))
+                  (xa-air-ipa-lr-inc-seq dfns sh nil)))
+            (mg (xa-air-ipa-lr-nrw-merge rv 0 (vec-len rv) (if init-p (map) pr-cache) br-by rrng (map) (map) rev (map) init-p)))
+       (if (null mg) (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (map) (map) (map))
+         (let* ((pc1 (nth 0 mg)) (br1 (nth 1 mg)) (rr1 (nth 2 mg)) (d0 (nth 5 mg))
+                (pr-res (if init-p
+                          (let ((p1 (xa-air-ipa-lr-narrow-inter-fold prng (nth 3 mg))))
+                            (if (null p1) nil
+                              (cons p1 (map-fold (lambda (d k ov)
+                                                   (if (equal ov (get p1 k)) d
+                                                     (let ((fnm (xa-air-ipa-lr-key-fn k))) (if (null fnm) d (put d fnm t)))))
+                                         d0 prng))))
+                          (map-fold (lambda (st tgt _v)
+                                      (if (null st) nil
+                                        (let ((np (get fnp tgt)))
+                                          (if (numberp np)
+                                            (xa-air-ipa-lr-narrow-tgt tgt 0 np (cons tgt (get rev tgt)) pc1 (car st) (cdr st))
+                                            st))))
+                            (cons prng d0) (nth 4 mg)))))
+           (cond ((null pr-res) (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (map) (map) (map)))
+                 ((fx= (map-len (cdr pr-res)) 0)
+                  (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (car pr-res) (xa-air-ipa-lr-flat-by br1) rr1))
+                 (t (xa-air-ipa-lr-narrow-inc fns pris cands lpres plen rlen bl-by (car pr-res) br1 rr1 cg pc1 (cdr pr-res) (fx- rem 1))))))))))
+;; Iterate incremental dirty-set AIR-L IPA fixpoint (O(|dirty|) / O(|dirty| log |dirty|) sparse, O(|F|) dense).
+(def- xa-air-ipa-lr-fixpoint-inc (fns pris cands lpres plen rlen bl-by prng br-by rrng cg dirty (rnd i64))
+  (if (fx>= rnd 36) nil
+    (let* ((widen-p (fx>= rnd 12))
+           (dfns (if (or (null dirty) (fx= rnd 12)) fns (xa-air-ipa-lr-dirty-fns fns dirty (nth 3 cg) (nth 4 cg) widen-p)))
+           (r (if (and (not widen-p) (fx>= (xa-list-len dfns) 32))
+                (let* ((sh (list pris cands lpres plen rlen bl-by prng br-by rrng nil))
+                       (rv (pmap-vec xa-air-ipa-lr-inc-one (xa-air-ipa-lr-round-mk dfns sh nil))))
+                  (xa-air-ipa-lr-fp-par-merge rv 0 (vec-len rv) plen rlen bl-by prng br-by rrng (nth 1 cg) (map) nil))
+                (xa-air-ipa-lr-fp-seq dfns pris cands lpres plen rlen bl-by prng br-by rrng plen rlen prng rrng
+                  (nth 0 cg) (nth 1 cg) (nth 2 cg) widen-p (map) nil))))
+      (cond
+        ((and (nth 7 r) (fx= rnd 35)) nil)
+        ((and (nth 7 r) (or (fx= rnd 11) (fx> (map-len (nth 6 r)) 0)))
+         (xa-air-ipa-lr-fixpoint-inc fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) cg (nth 6 r) (fx+ rnd 1)))
+        (t (xa-air-ipa-lr-narrow-inc fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) cg nil nil 8))))))
 
 ;;; src/xa_air_ra_alloc.aln -- AIR RA Parallel-Copy Resolver, Frame Layout, Constraint Lowering & Linear Scan (sections 6-7)
 ;;; Shard of the shared AIR MIR register allocator (src/xa_air_ra.aln holds the module overview and shard list);

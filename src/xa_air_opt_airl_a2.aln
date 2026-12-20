@@ -1786,7 +1786,7 @@
 (def xa-air-ipa-lr-set-rt-p (rtn)
   (or (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set") (xa-air-opt-dp-len-pres-rt-p rtn)))
 ;; Meet two exact-length lattice values (`'top`, `(len . K)`, `'bot`).
-(def- xa-air-ipa-lr-len-meet (a b)
+(def xa-air-ipa-lr-len-meet (a b)
   (cond
     ((or (null a) (eq a 'top)) b)
     ((or (null b) (eq b 'top)) a)
@@ -2372,17 +2372,8 @@
 (def xa-air-ipa-lr-narrow-inter-fold (m-old m-new)
   (map-fold (lambda (out k ov)
               (if (null out) nil
-                (let ((nv (get m-new k)))
-                  (cond ((or (null ov) (eq ov 'bot)) out)
-                        ((or (null nv) (eq nv 'bot) (eq nv 'top)) (put out k ov))
-                        ((eq ov 'top) (put out k nv))
-                        ((and (pairp ov) (pairp nv))
-                         (let* ((lo (cond ((null (car ov)) (car nv)) ((null (car nv)) (car ov))
-                                          ((> (car nv) (car ov)) (car nv)) (t (car ov))))
-                                (hi (cond ((null (cdr ov)) (cdr nv)) ((null (cdr nv)) (cdr ov))
-                                          ((< (cdr nv) (cdr ov)) (cdr nv)) (t (cdr ov)))))
-                           (if (xa-air-ipa-lr-rng-ok-p lo hi) (put out k (cons lo hi)) nil)))
-                        (t nil)))))
+                (let ((nv (xa-air-ipa-lr-narrow-one ov (get m-new k))))
+                  (cond ((eq nv 'drop) out) ((eq nv 'fail) nil) (t (put out k nv))))))
     (map) m-old))
 ;; Sound Cousot narrowing loop (`rem` steps) `X_{k+1} = X_k ∩ F(X_k)` from verified post-fixpoint `X_0`.
 (def xa-air-ipa-lr-narrow (fns pris cands lpres plen rlen blen prng brng rrng (rem i64))
@@ -2394,15 +2385,21 @@
       (cond ((or (null pr1) (null br1) (null rr1)) (list plen rlen blen (map) (map) (map)))
             ((and (equal pr1 prng) (equal br1 brng) (equal rr1 rrng)) (list plen rlen blen pr1 br1 rr1))
             (t (xa-air-ipa-lr-narrow fns pris cands lpres plen rlen blen pr1 br1 rr1 (fx- rem 1)))))))
-;; Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..35, then 8 Cousot narrowing steps).
+;; Iterate AIR-L IPA fixpoint (incremental dirty-set for empty-seeded colon-free >= 8 fns, full-round fallback otherwise).
+;; Incremental dirty-set drivers & helpers live in `src/xa_air_ra_live.aln` and `src/xa_air_ra.aln`.
 (def- xa-air-ipa-lr-fixpoint (fns pris cands lpres plen rlen blen prng brng rrng (rnd i64))
-  (if (fx>= rnd 36)
-    nil
-    (let* ((widen-p (fx>= rnd 12))
-           (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen prng brng rrng plen rlen blen prng brng rrng widen-p nil)))
-      (if (nth 6 r)
-        (xa-air-ipa-lr-fixpoint fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
-        (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8)))))
+  (cond
+    ((and (fx= rnd 0) (fx= (map-len blen) 0) (fx= (map-len brng) 0)
+          (fx>= (xa-list-len fns) 8) (xa-air-ipa-lr-no-colon-fns-p fns))
+     (xa-air-ipa-lr-fixpoint-inc fns pris cands lpres plen rlen (map) prng (map) rrng
+       (xa-air-ipa-lr-cg-fns fns cands (map) (map) (map) (map) 0) nil 0))
+    ((fx>= rnd 36) nil)
+    (t
+     (let* ((widen-p (fx>= rnd 12))
+            (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen prng brng rrng plen rlen blen prng brng rrng widen-p nil)))
+       (if (nth 6 r)
+         (xa-air-ipa-lr-fixpoint fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
+         (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8))))))
 ;; Check whether length maps `(plen rlen blen)` stabilized between two rounds.
 (def- xa-air-ipa-lr-len-only-fp (fns pris cands lpres plen rlen blen (rnd i64))
   (if (fx>= rnd 18) nil
