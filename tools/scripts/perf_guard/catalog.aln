@@ -568,8 +568,10 @@
 
   ;; Seven non-lib repo component anti-bloat budget ids (ext/ml single-TU bytes, ext/*, tools/, tests/).
   (def ext-component-ids () -> (list str)
-    (list "size.ext_ml.tu_bytes" "size.ext_touch.loc" "size.ext_db_mobile.loc"
-          "size.ext_ml_mobile.loc" "size.ext_other.loc" "size.tools.loc" "size.tests.loc"))
+    (list "size.ext_ml.tu_bytes" "size.ext_ml_h.loc" "size.ext_ml_cu.loc" "size.ext_ml_c.loc"
+          "size.ext_touch.loc" "size.ext_db_mobile.loc"
+          "size.ext_ml_mobile.loc" "size.ext_other.loc"
+          "size.tools.loc" "size.tools_non_aln.loc" "size.tests.loc"))
 
   ;; All 19 repo-wide component anti-bloat size budget ids registered in Perf-Guard.
   (def repo-bloat-size-ids () -> (list str)

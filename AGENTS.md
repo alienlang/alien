@@ -200,8 +200,19 @@ Keep test and formal-verification coverage comprehensive, fast, and free of sile
 ## Native Alien-ML Only Rule (No PyTorch Interop) (2026-12-09)
 
 - **No PyTorch / `torch.compile` Interop in Alien-ML**: Do NOT build, expand, or optimize PyTorch runtime interoperability bridges (such as `torch.compile(..., backend="alien")`, Python/ATen dispatch wrappers, or PyTorch host-runtime bindings). Interoperating with PyTorch and Python reintroduces dispatch, GIL, graph-break, and memory-ownership overhead that hurts end-to-end performance.
-- **Pure Native Alien-ML Execution**: Always execute Alien-ML training, serving, distributed collectives, and GPU kernel pipelines natively in compiled Alien (`.aln`) + C11/CUDA runtime (`ext/ml/`).
+- **Pure Native Alien-ML Execution**: Always execute Alien-ML training, serving, distributed collectives, and GPU kernel pipelines natively in compiled Alien (`.aln`) + thin native runtime shims (`ext/ml/`).
 - **PyTorch Role (Benchmarks & Parity Only)**: PyTorch (along with vLLM, SGLang, Triton, and other OSS stacks) is strictly an external comparison baseline and numerical parity reference in `bench/ml/` and `tests/ml/`, never an execution host or interop target for Alien-ML.
+
+## Pure-Alien Repo-Wide Dogfooding & Conversion Rule (2026-12-19)
+
+- **Convert All Convertible Non-`.aln` Code to `.aln`**: Every convertible non-`.aln` file across the entire repository (GPU kernels, ML infrastructure, PTX generators, tools, harnesses, runtime logic, tests, and examples) should be written in or converted to compiled Alien (`.aln`) rather than C/C++/CUDA/Python/JS/shell.
+- **No New Hand-Written CUDA or PTX Dumps**: Do NOT add new hand-written CUDA C++ (`.cu` / `.cuh`), new checked-in generated PTX `.h` string dumps, or avoidable host-side C/Python ML glue when `.aln` can express it. Whenever a GPU kernel needs an ISA feature not yet lowered by Alien's native `.aln -> PTX` / GPU compiler (such as `sm_80` `mma.sync` / `cp.async`, `sm_90a` `wgmma` / TMA / `mbarrier` / FP8, or ROCm / Metal intrinsics), upgrade Alien's `.aln -> GPU` backend first so the kernel lives natively in `.aln` instead of expanding `ext/ml/*.{cu,cuh,h}`.
+- **Allowed Long-Term Non-`.aln` Exceptions (Strict Narrow List)**:
+  1. External benchmark rival baselines (`bench/*.{c,rs,go,js,py}` and multi-language comparison implementations).
+  2. Lean 4 formal proofs (`bench/verify/**/*.lean`).
+  3. Minimal C-ABI `--lib` interop caller tests (`tests/` C/Swift/Kotlin/JS hosts verifying foreign ABI boundaries).
+  4. Razor-thin OS, hardware, and browser boundary shims: cold bootstrap (`tools/bootstrap/stage0_vm.c`, `tools/scripts/setup-deps.sh`, `Makefile`), native iOS UIKit/SwiftUI/Metal and Android JNI/Material3 host shells, browser DOM/Canvas glue, and thin `< 1,500`-line driver FFI shims (`libcuda.so` / `libamdhip64.so` / Metal), plus explicitly ticketed temporary ISA fallbacks paired with a retirement plan back into `.aln`.
+- **Enforced Anti-Bloat Freeze & Downward Ratchet**: `make check-perf-guard-quick` freezes convertible non-`.aln` footprints at zero net growth (`abs_limit_bytes = 1`) on `size.ext_ml_h.loc` (`ext/ml/**/*.h`/`.hpp` checked-in PTX dumps), `size.ext_ml_cu.loc` (`ext/ml/**/*.{cu,cuh}` hand-written CUDA), `size.ext_ml_c.loc` (`ext/ml/**/*.{c,cpp,cc}`), and `size.tools_non_aln.loc` (`tools/**/*.{py,sh,c,h,js,mjs}`), alongside downward-only budgets on `size.ext_ml.tu_bytes`, `size.ext_touch.loc`, `size.ext_db_mobile.loc`, `size.ext_ml_mobile.loc`, and `size.ext_other.loc`. Ratchet these strictly downward with `--ratchet` as legacy non-`.aln` files retire to `.aln`.
 
 ## Benchmark #1 Rule (Be #1 on Every Benchmark or Hit the Ceiling Trying) (2026-12-09, amended 2026-12-11)
 
