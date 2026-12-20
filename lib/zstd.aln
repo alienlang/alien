@@ -390,10 +390,10 @@
       (t (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
            (frames-start s end start cap win (b/limit-message cap) dict 4194304)))))
 
-  ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + output buffer parity) with 128B wildcopy slack.
+  ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + output buffer parity) with 256B wildcopy slack.
   (def make-dctx ((cap-hint i64)) -> !u8-vec
     (let ((c (if (fx< cap-hint 64) 64 (b/min-size cap-hint 67108864))))
-      (u8-vec-make (fx+ c 128) 0)))
+      (u8-vec-make (fx+ c 256) 0)))
 
   ;; Stamps `(no, err-code, cap-flag)` into `dst`'s trailer (`[u-12..u)`), growing tiny buffers to >= 128B first.
   (def- dctx-stamp ((dst !u8-vec) (no i64) (err i64) (cap-flag i64)) -> !u8-vec
@@ -484,9 +484,9 @@
          (if (fx= m 0)
            (dctx-stamp dst no 0 cap-flag)
            (let* (((d0 !u8-vec)
-                   (if (fx<= (fx+ tot 128) (u8-vec-len dst))
+                   (if (fx<= (fx+ tot 256) (u8-vec-len dst))
                      dst
-                     (u8-vec-copy (u8-vec-make (fx+ tot 128) 0) 0 dst 0 no)))
+                     (u8-vec-copy (u8-vec-make (fx+ tot 256) 0) 0 dst 0 no)))
                   ((d1 !u8-vec) (u8-vec-copy-str d0 no tail)))
              (dctx-stamp d1 tot 0 cap-flag)))))))
 

@@ -11697,8 +11697,9 @@
              "extracted_max_log_for_kind_sound" "fse_spread_step_odd" "fse_spread_step_coprime"
              "extracted_fse_spread_step_coprime" "step_to_returns_in_bounds" "fse_transition_state_in_bounds"
              "extracted_huff_gap_valid_kraft_complete" "canonical_ranks_disjoint" "disjoint_slots_implies_prefix_free"
-             "extracted_pack_tab2_entry_sound" "pack_tab2_slot_exact" "quad4_u32_pair_exact"
-             "extracted_bits_at_zero_returns_zero")))
+             "extracted_pack_tab2_meta_sound" "pack_tab2_slot_exact"
+             "huff_shifted_cursor_and_sentinel_exact" "huff_split_tab2_meta2_pack_exact"
+             "quad4_u32_pair_exact" "extracted_bits_at_zero_returns_zero")))
     ((equal label "ZstdSeqFrameProof.lean")
      (rv-prefix-names "ZstdSeqFrameProof."
        (list "window_size_exact_and_bounds" "window_size_monotone" "window_size_aval_bridge"
@@ -11708,7 +11709,9 @@
              "extracted_repeat_step_matches_rfc8878" "extracted_can_enter_leaf_guarantees_packed_cd_sound"
              "extracted_repeat_offset_zero_case_caught" "copy_match_preserves_outside" "copy_match_periodic_exact"
              "copy_chunk_doubling_equiv" "wild_rle_u32_broadcast_matches_bytewise"
-             "seq_leaf_bounds_and_40b_trailer_disjoint" "extracted_seq_err_never_succeeds")))
+             "wild_rle_dist3_matches_bytewise" "seq_bit57_refill_bounds_exact"
+             "seq_leaf_bounds_and_40b_trailer_disjoint" "seq_leaf_w15_256b_slack_and_wide_copy_disjoint"
+             "seq_err5_pack_roundtrip" "extracted_seq_err_never_succeeds")))
     ((equal label "PlaygroundGuardProofs.lean")
      (rv-prefix-names "PlaygroundGuardProofs."
        (list "wh_guard_sound_rows" "wh_guard_sound_cols" "wh_guard_sound_joins"

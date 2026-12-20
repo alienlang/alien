@@ -154,6 +154,61 @@ theorem seq_leaf_bounds_and_40b_trailer_disjoint
     dst - dist + m ≤ total ∧
     dist ≤ win
 
+theorem seq_leaf_w15_256b_slack_and_wide_copy_disjoint
+    (base cap outLen litLen win dn lend o lp l m dist : Nat)
+    (hout_min : 256 ≤ outLen)
+    (hlit_slack : lend + 128 ≤ litLen)
+    (hlend_le : lend - lp ≤ base + cap)
+    (g_lit : lp + l ≤ lend)
+    (g_cap : o + l + m ≤ Nat.min ((base + cap) - (lend - lp)) (outLen - 256))
+    (g_dist_pos : 1 ≤ dist)
+    (g_dist_win : dist ≤ o + l → dist ≤ win)
+    (g_dict : dist > o + l → dist - (o + l) ≤ dn ∧ m ≤ dist - (o + l) ∧ m ≤ 64) :
+    let dst := o + l
+    let total := dst + m
+    total + (lend - (lp + l)) ≤ base + cap ∧
+    total ≤ outLen - 256 ∧
+    lp + 128 ≤ litLen ∧
+    o + 128 < outLen - 40 ∧
+    dst + 64 < outLen - 40 ∧
+    total + 64 < outLen - 40 ∧
+    (dist ≤ dst → dst - dist + m ≤ total ∧ dist ≤ win) ∧
+    (dist > dst →
+      let past := dist - dst
+      let soff := dn - past
+      soff + m ≤ dn ∧ soff + 64 < dn + 64)
+
+theorem seq_err5_pack_roundtrip (l m : Nat)
+    (hl : l < 256) (hm : m < 2 ^ 20) :
+    let errWord := 5 ||| ((l <<< 4) ||| (m <<< 12))
+    errWord < 2 ^ 32 ∧
+    (errWord &&& 7) = 5 ∧
+    ((errWord >>> 4) &&& 255) = l ∧
+    (errWord >>> 12) = m
+
+theorem wild_rle_dist3_matches_bytewise (b0 b1 b2 : Nat)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) :
+    let t3 := b0 + 256 * b1 + 65536 * b2
+    let r0 := t3 ||| ((t3 &&& 255) <<< 24)
+    let r1 := (t3 >>> 8) ||| ((t3 &&& 65535) <<< 16)
+    let r2 := (t3 >>> 16) ||| (t3 <<< 8)
+    (r0 % 256 = b0 ∧ (r0 / 256) % 256 = b1 ∧ (r0 / 65536) % 256 = b2 ∧ (r0 / 16777216) % 256 = b0) ∧
+    (r1 % 256 = b1 ∧ (r1 / 256) % 256 = b2 ∧ (r1 / 65536) % 256 = b0 ∧ (r1 / 16777216) % 256 = b1) ∧
+    (r2 % 256 = b2 ∧ (r2 / 256) % 256 = b0 ∧ (r2 / 65536) % 256 = b1 ∧ (r2 / 16777216) % 256 = b2)
+
+theorem seq_bit57_refill_bounds_exact (bit sLen w : Nat)
+    (hsLen : 8 ≤ sLen) (hbit : 57 ≤ bit) (hub : bit - 57 ≤ (sLen - 8) * 8) :
+    let bit57 := bit - 57
+    let p := bit57 / 8
+    let r := bit57 % 8
+    p + 8 ≤ sLen ∧
+    8 * p + 56 + r = bit - 1 ∧
+    (∀ need, 1 ≤ need → need ≤ 57 →
+      let sh1 := 57 + r - need
+      sh1 < 64 ∧
+      (∀ j, j < need → ((w >>> sh1) &&& (2 ^ need - 1)).testBit j = w.testBit (sh1 + j))) ∧
+    ((w >>> ((57 + r) % 64)) &&& (2 ^ 0 - 1) = 0)
+
 theorem extracted_seq_err_never_succeeds (code : Int) (sb : AVal)
     (hc : code = 1 ∨ code = 2 ∨ code = 3 ∨ code = 4 ∨ code = 5)
     (hsb : sb = AVal.nil ∨

@@ -659,12 +659,33 @@
 ;; compile.
 ;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`): records exact Design §4.8
 ;; wide-SIMD codes (`x64_wide_fast_ra_stripped`, `x64_wide_vec_unallocated`, `x64_wide_inst_unlowered`) when `on-p` is truthy.
+;; Single-pass 2-bit block-attribute check (`bit 0 = lv-avx512`, `bit 1 = lv-avx2`), skipping nil-attr blocks in O(1).
+(def- xa-be-x64-lv-dual-bits ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
+  (if (or (fx>= b nb) (fx= m 3)) m
+    (let ((at (xa-air-blk-attrs (vec-ref blocks b))))
+      (if (null at)
+        (xa-be-x64-lv-dual-bits blocks (fx+ b 1) nb m)
+        (let* ((m1 (if (and (fx= (fxand m 1) 0) (xa-air-opt-licm-tag-p at "lv-avx512")) (fxor m 1) m))
+               (m2 (if (and (fx= (fxand m1 2) 0) (xa-air-opt-licm-tag-p at "lv-avx2")) (fxor m1 2) m1)))
+          (xa-be-x64-lv-dual-bits blocks (fx+ b 1) nb m2))))))
+
 (def xa-be-x64-ra-remat-ipra-on (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p)
-  (let* ((a512 (xa-air-opt-lv-avx512-p air-fn00))
-         (a256 (xa-air-opt-lv-avx2-p air-fn00))
-         (dual (or a512 a256))
-         (r0 (if (and dual fast-ra-p) nil
-               (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+  (let* ((blks00 (xa-air-fn-blocks air-fn00))
+         (dmask (if (vecp blks00) (xa-be-x64-lv-dual-bits blks00 0 (vec-len blks00) 0) 0))
+         (a512 (not (fx= (fxand dmask 1) 0)))
+         (a256 (not (fx= (fxand dmask 2) 0)))
+         (dual (not (fx= dmask 0)))
+         (r0a (if (and dual fast-ra-p) nil
+                (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+         (wc-bid0 (if (or dual (null r0a) (not (xa-air-opt-loop-enabled-p air-fn00))
+                          (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))
+                    nil (xa-be-x64-wc-guard-ent-bid air-fn00 (nth 0 r0a))))
+         (wc-bad (and (numberp wc-bid0)
+                      (xa-be-x64-wide-unlowered-p (nth 0 r0a) (nth 1 (nth 1 r0a)) (xa-air-ra-res-loc-map (nth 2 r0a)))))
+         (flm-nwc (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-no-wc t))
+         (r0 (if wc-bad
+               (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
+               r0a))
          (rsn0
            (if (and dual (not (null r0)))
              (cond
@@ -676,7 +697,7 @@
              nil))
          (bad0 (and dual (or (null r0) (not (null rsn0)))))
          (r1 (if (and bad0 a512 (not fast-ra-p))
-               (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+               (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
                r0))
          (rsn1
            (if (and bad0 (not (null r1)))
@@ -689,7 +710,7 @@
              nil))
          (bad1 (and bad0 (or (null r1) (not (null rsn1)))))
          (res (if bad1
-                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
                 r1)))
     (if (not on-p)
       res
@@ -1530,8 +1551,9 @@
 ;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
 ;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((bmi2-ok (and (not fast-ra-p) (xa-be-x64-bmi2-enabled-p fn-lbl-map)))
-         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-ext-fn (xa-be-x64-bmi2-ver-fn air-fn00) target) air-fn00))
+  (let* ((bmi2-ok (and (not fast-ra-p) (xa-air-opt-loop-enabled-p air-fn00) (xa-be-x64-bmi2-enabled-p fn-lbl-map)))
+         (allow-wc (not (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc))))
+         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-ext-fn-ex (xa-be-x64-bmi2-ver-fn-ex air-fn00 allow-wc) target allow-wc) air-fn00))
          (air-fn00b (if fast-ra-p air-fn00a (xa-be-x64-r1w-hoist-extra-fix-fn air-fn00a)))
          (air-fn0a (xa-be-x64-vsib-fold-fn air-fn00b))
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
@@ -1743,13 +1765,23 @@
              (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0) nil))
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))
              (fr0 (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m fmode0) target) xcands))
-             (res0 (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr0 fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td))
+             (wc-bid (if (or (not (xa-air-opt-loop-enabled-p air-l-fn0a))
+                             (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))
+                       nil (xa-be-x64-wc-guard-ent-bid air-l-fn0a air-l-fn)))
+             (flm-emit
+               (cond
+                 ((numberp wc-bid)
+                  (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-wc-ent-bid wc-bid))
+                 ((and (mapp fn-lbl-map) (has fn-lbl-map 'xa-wc-ent-bid))
+                  (put fn-lbl-map 'xa-wc-ent-bid nil))
+                 (t fn-lbl-map)))
+             (res0 (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr0 flm-emit data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td))
              (need-retry (and (xa-be-x64-fr-frameless-p fr0) (xa-be-x64-ir-uses-neg-rbp-p (car res0))))
              (fr (if need-retry
                    (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m 'force-frame) target) xcands)
                    fr0))
              (res1 (if need-retry
-                     (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
+                     (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr flm-emit data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
                      res0))
              (ir-list (if (and r15b-p (xa-be-x64-r15b-has-mv-reset-p (car res1)))
                         (xa-be-x64-r15b-move-mv-reset (car res1) t nil)
@@ -1767,6 +1799,9 @@
                     (xa-be-x64-check-ir-full ir-list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard)
                     (cons t nil))))
         (cond
+          ((and (numberp wc-bid) (not (xa-be-x64-wc-vzu-ok-p ir-list wc-bid blk-lbl-map)))
+           (xa-be-x64-compile-fn-legalized-b air-l-fn0 (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-no-wc t)
+             data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-p))
           ((and r15b-p (or (not (xa-be-x64-r15b-ir-ok-p ir-list t (xa-be-x64-r15b-lbls ir-list (map)) nil nil))
                            (and (xa-be-x64-r15b-uses-r15-p ir-list) (not (xa-be-x64-r15b-frame-ok-p ir-list)))
                            (not (eq (xa-cmod-xcmquos new-cmod) (xa-cmod-xcmquos cmod)))))
@@ -2365,8 +2400,14 @@
         ((and (not (null cur)) (xa-be-x64-lea11-safe-op-p op))
          (xa-be-x64-dedup-lea11-loop (cdr xs) cur (cons ins acc)))
         (t (xa-be-x64-dedup-lea11-loop (cdr xs) nil (cons ins acc)))))))
+;; Zero-alloc precheck: true iff `xs` contains any `(148 11 ...)` (`lea r11, [base+idx*sc+disp]`).
+(def- xa-be-x64-has-lea11-p (xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((ins (car xs))) (and (fx= (car ins) 148) (fx= (nth 1 ins) 11))) t)
+    (t (xa-be-x64-has-lea11-p (cdr xs)))))
 ;; Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
-(def xa-be-x64-dedup-lea-r11 (ir) (if (pairp ir) (xa-be-x64-dedup-lea11-loop ir nil nil) ir))
+(def xa-be-x64-dedup-lea-r11 (ir) (if (and (pairp ir) (xa-be-x64-has-lea11-p ir)) (xa-be-x64-dedup-lea11-loop ir nil nil) ir))
 ;; Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
 (def- xa-be-x64-lbl-tail-map (xs m)
   (if (null xs) m
