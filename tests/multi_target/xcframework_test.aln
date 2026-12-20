@@ -3,6 +3,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import fs_safe :as fs)
 
 ;; Record an assertion and print captured subprocess diagnostics only on failure.
 (def- xcf-check ((ok bool) (label str) (r vec)) -> i64 !io
@@ -93,7 +94,7 @@
     ((not darwin) (progn (print "[SKIP] SwiftPM lifecycle execution: Apple Silicon macOS required") 0))
     ((null swift) (progn (print "[SKIP] SwiftPM lifecycle execution: swift not found") 0))
     (t (let ((r (sh/exec-env (list (cons "ALIEN_XCTEST_SHUTDOWN" "1"))
-                  (list swift "test" "--package-path" pkg "--filter" "testRuntimeLifecycle") "")))
+                  (list swift "test" "--disable-sandbox" "--package-path" pkg "--filter" "testRuntimeLifecycle") "")))
          (xcf-check (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "Executed 1 test"))
            "SwiftPM ACR init, detach and process-final shutdown" r)))))
 
@@ -103,6 +104,8 @@
     (progn (print "[SKIP] ACR XCFramework worker lifecycle: clang not found") 0)
     (let* ((main (cat tmp "/worker.c")) (bin (cat tmp "/worker"))
            (slice (cat out "/slices/macos-arm64"))
+           (sdk (sh/getenv "SDKROOT"))
+           (sdk-args (if (and (stringp sdk) (fx> (len sdk) 0)) (list "-isysroot" sdk) nil))
            (_w (write-file main (cat "#include <unistd.h>\n#include \"Kit.h\"\n"
                        "int main(void) {\n  alarm(20);\n"
                        "  if (kit_alien_lib_init() || kit_alien_last_error()) return 1;\n"
@@ -110,8 +113,9 @@
                        "  if (kit_alien_lib_thread_detach() || kit_alien_last_error()) return 3;\n"
                        "  if (kit_alien_lib_shutdown() || kit_alien_last_error()) return 4;\n"
                        "  return 0;\n}\n")))
-           (build (sh/exec-cmd (list cc "-arch" "arm64" "-mmacosx-version-min=14.0"
-                                 "-I" (cat slice "/Headers") main (cat slice "/libKit.a") "-o" bin) ""))
+           (build (sh/exec-cmd (append (list cc "-arch" "arm64" "-mmacosx-version-min=14.0")
+                                 sdk-args (list "-I" (cat slice "/Headers") main (cat slice "/libKit.a")
+                                            "-lpthread" "-lm" "-o" bin)) ""))
            (r (if (fx= (at build 0) 0) (sh/exec-cmd (list bin) "") build)))
       (xcf-check (fx= (at r 0) 0) "ACR static archive runs a green actor, detaches and shuts down" r))))
 
@@ -147,10 +151,10 @@
         (cond ((not ok) fail)
           ((and darwin (null xc)) (progn (print "[SKIP] SwiftPM lifecycle execution: xcodebuild not found") fail))
           (t (fx+ (xcf-live pkg darwin (if darwin (sh/which "swift") nil))
-               (if darwin (xcf-live-worker tmp out (sh/which "clang")) 0))))))))
+               (if darwin (xcf-live-worker tmp out (if (sh/exec-p "/usr/bin/clang") "/usr/bin/clang" (sh/which "clang"))) 0))))))))
 
 ;; Verify nested SwiftPM/preview and default-out symlinked directories are refused without writing through them.
-(def- xcf-symlink-checks ((argv (list str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+(def- xcf-symlink-checks ((argv (list str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pkg (cat tmp "/sym-pkg"))
          (esc (cat tmp "/sym-esc"))
          (out (cat tmp "/sym-out"))
@@ -178,8 +182,70 @@
          (_ln3 (sh/exec-cmd (list "/bin/ln" "-s" esc3 (cat out3 "/slices")) ""))
          (r3 (sh/exec-cmd (append argv (list "--out" out3 "--slices" "macos-arm64")) ""))
          (c3 (xcf-check (and (fx= (at r3 0) 1) (not (sh/exists-p (cat esc3 "/macos-arm64"))))
-               "refuses symlinked <out>/slices without creating slice dirs in target" r3)))
-    (fx+ (fx+ c1 c2) c3)))
+               "refuses symlinked <out>/slices without creating slice dirs in target" r3))
+         ;; Pure policy + live repeated-separator / Darwin-alias boundary regressions.
+         (pol-ok (and (fs/apple-sys-link-policy-p t "/tmp" t "private/tmp" t t)
+                      (fs/apple-sys-link-policy-p t "/tmp" t "/private/tmp" t t)
+                      (fs/apple-sys-link-policy-p t "/var" t "private/var" t t)
+                      (fs/apple-sys-link-policy-p t "/var" t "/private/var" t t)
+                      (not (fs/apple-sys-link-policy-p nil "/tmp" t "private/tmp" t t))
+                      (not (fs/apple-sys-link-policy-p nil "/var" t "private/var" t t))
+                      (not (fs/apple-sys-link-policy-p t "/tmp" nil "private/tmp" t t))
+                      (not (fs/apple-sys-link-policy-p t "/var" nil "private/var" t t))
+                      (not (fs/apple-sys-link-policy-p t "//tmp" t "private/tmp" t t))
+                      (not (fs/apple-sys-link-policy-p t "/etc" t "private/etc" t t))
+                      (not (fs/apple-sys-link-policy-p t "/tmp" t "/attacker" t t))
+                      (not (fs/apple-sys-link-policy-p t "/tmp" t "private/tmp" nil t))
+                      (not (fs/apple-sys-link-policy-p t "/tmp" t "private/tmp" t nil))
+                      (not (fs/has-descendant-after-p "/tmp" 4 4))
+                      (not (fs/has-descendant-after-p "/tmp/" 4 5))
+                      (not (fs/has-descendant-after-p "/tmp///" 4 7))
+                      (not (fs/has-descendant-after-p "/tmp/." 4 6))
+                      (not (fs/has-descendant-after-p "/var//./." 4 9))
+                      (not (fs/has-descendant-after-p "/tmp/.." 4 7))
+                      (not (fs/has-descendant-after-p "/tmp/../child" 4 13))
+                      (fs/has-descendant-after-p "/tmp//a" 4 7)
+                      (fs/has-descendant-after-p "/tmp/./sub" 4 10)
+                      (fs/has-descendant-after-p "/tmp/.hidden" 4 12)))
+         (c4 (xcf-check pol-ok "apple-sys-link policy gates Darwin /tmp,/var substantive descendants and rejects off-Darwin/leaf/dot/bad targets"
+               (vec 0 "" "")))
+         (esc4 (cat tmp "/sym-nested-esc"))
+         (sym4 (cat tmp "/sym-nested"))
+         (slashes "////////////////////////////////////////////////////////////////")
+         (_m7 (sh/mkdir-p esc4))
+         (ln4 (sh/exec-cmd (list "/bin/ln" "-s" esc4 sym4) ""))
+         (r4 (sh/exec-cmd (append argv (list "--plan-only" "--out" (cat sym4 slashes "sub"))) ""))
+         (c5 (xcf-check (and (fx= (at ln4 0) 0) (sh/symlink-p sym4) (fx= (at r4 0) 2)
+                             (s/contains (at r4 2) "symlink") (not (sh/exists-p (cat esc4 "/sub"))))
+               "refuses nested user symlink with 64 repeated separators beneath temp dir without writing through it" r4))
+         (r5 (sh/exec-cmd (append argv (list "--plan-only" "--out" (cat tmp slashes "sep-ok"))) ""))
+         (c6 (xcf-check (and (fx= (at r5 0) 0) (sh/file-p (cat tmp "/sep-ok/xcframework-plan.json")))
+               "accepts 64 repeated separators on clean path beneath temp dir" r5))
+         (darwin (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+         (regf (cat tmp "/reg-file"))
+         (_wf (write-file regf "x"))
+         (enotdir-ok (and (fs/symlink-ancestor-p (cat regf "/.") darwin)
+                          (fs/symlink-ancestor-p (cat regf "/") darwin)
+                          (not (fs/symlink-ancestor-p regf darwin))
+                          (not (fs/symlink-ancestor-p (cat tmp "/.") darwin))))
+         (c6b (xcf-check enotdir-ok "symlink-ancestor-p fails closed on regular-file/. and regular-file/ while accepting dir/."
+                (vec 0 "" "")))
+         (c7 (if (not darwin)
+               (progn (print "[SKIP] Darwin bare /tmp, /tmp/., /var, /var//./. --out leaf rejection: Darwin host required") 0)
+               (let ((rt1 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/tmp")) ""))
+                     (rt2 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/tmp/")) ""))
+                     (rt3 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/tmp/.")) ""))
+                     (rv1 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/var")) ""))
+                     (rv2 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/var/")) ""))
+                     (rv3 (sh/exec-cmd (append argv (list "--plan-only" "--out" "/var//./.")) "")))
+                 (xcf-check (and (fx= (at rt1 0) 2) (s/contains (at rt1 2) "symlink")
+                                 (fx= (at rt2 0) 2) (s/contains (at rt2 2) "symlink")
+                                 (fx= (at rt3 0) 2) (s/contains (at rt3 2) "symlink")
+                                 (fx= (at rv1 0) 2) (s/contains (at rv1 2) "symlink")
+                                 (fx= (at rv2 0) 2) (s/contains (at rv2 2) "symlink")
+                                 (fx= (at rv3 0) 2) (s/contains (at rv3 2) "symlink"))
+                   "Darwin refuses bare /tmp, /tmp/, /tmp/., /var, /var/, and /var//./. as --out leaf" rt1)))))
+    (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 (fx+ c6 c6b)) c7))))
 
 ;; Create a tiny prefixed library and run every independent check before deleting scratch files.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
