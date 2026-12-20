@@ -21,7 +21,7 @@
     genesis-payload-encode genesis-payload-decode
     open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext-v2
     verify-segments-ext-v2-views verify-segments-ext-v2-views-vc verify-sealed-outer-ext replay-log-chain build-open-end-manifest
-    split-replaced-segs append-seg-end split-logs-at-cut append-str-lists find-seg-by-name filter-obs-keep-rows
+    split-replaced-segs append-seg-end split-logs-at-cut split-logs-for-ckpt append-str-lists find-seg-by-name filter-obs-keep-rows
     sum-replaceable-segs sum-closed-logs last-log-matches-p salt-in-logs-p close-and-append-log last-log-first-lsn)
 
   (import result :as res)
@@ -720,6 +720,29 @@
          (if (fx<= (fx- (sg/logentry-first-lsn nxt) 1) cut)
            (split-logs-at-cut (cdr logs) cut lsz keep (cons (sg/logentry-name c) obs) (fx+ obs-b sz) ret-b new-lsz)
            (split-logs-at-cut (cdr logs) cut lsz (cons c keep) obs obs-b (fx+ ret-b sz) (put new-lsz sq sz)))))))
+
+  ;; Collect every log in logs into (obsolete-names, total-bytes) when checkpoint cuts over to a fresh active log.
+  (def- drop-all-logs-loop ((logs (list sg/LogEntry)) (lsz (map i64 i64)) (obs (list str)) (obs-b i64))
+      -> (values (list str) i64)
+    (if (null logs)
+      (values (reverse obs) obs-b)
+      (let* ((e (car logs)) (sq (sg/logentry-seq e)) (sz (if (has lsz sq) (get lsz sq) 0)))
+        (drop-all-logs-loop (cdr logs) lsz (cons (sg/logentry-name e) obs) (fx+ obs-b sz)))))
+
+  ;; Partition logs at cut, or (when rot-seq > 0) drop all covered logs and emit fresh single active log rot-seq.
+  (def split-logs-for-ckpt ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (rot-seq i64) (rot-salt str))
+      -> (values (list sg/LogEntry) (list str) i64 i64 (map i64 i64) str str)
+    (if (fx<= rot-seq 0)
+      (bind (nl ol olb ret nlsz) (split-logs-at-cut logs cut lsz nil nil 0 0 (map))
+        (values nl ol olb ret nlsz "" ""))
+      (let* ((lname (sl/dbm-cat3 "log-" (u60-to-dec rot-seq) ".adml"))
+             (first-lsn (fx+ cut 1))
+             (le (sg/make-logentry rot-seq lname rot-salt first-lsn 0)))
+        (match (lg/adml-header-encode rot-seq rot-salt first-lsn)
+          ((res/Err _) (values nil nil 0 0 (map) "" ""))
+          ((res/Ok lhdr)
+           (bind (ol olb) (drop-all-logs-loop logs lsz nil 0)
+             (values (list le) ol olb 0 (put (map) rot-seq (lg/ADML-HEADER-BYTES)) lname lhdr)))))))
 
   ;; Concatenate two string lists (100% tail-recursive).
   (def append-str-lists ((a (list str)) (b (list str))) -> (list str) (_cu/rev-prepend (reverse a) b))

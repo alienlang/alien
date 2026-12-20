@@ -811,13 +811,12 @@
         (fx= code (sc/STATUS-DURABILITY-UNAVAILABLE))))
 
   ;; Verify section 6.8/6.11 open mandatory storage reserve & fence checkpoint heap peak BEFORE emitting files.
-  (def- (check-open-reserve r m) ((st (ss/CoreState r m)) (eng-w en/Engine) (need-fence bool)) -> i64
+  (def- (check-open-reserve r m) ((st (ss/CoreState r m)) (eng-w en/Engine) (need-fence bool) (free-b i64)) -> i64
     (let* ((sl (en/engine-storage-ledger eng-w))
            (post-ckpt (ad/storageledger-max-recoverable-ckpt sl))
-           (free-b (ss/corestate-open-free-bytes st))
            (fence-w (if need-fence (cd/add-u60 post-ckpt (ad/ADMIT-MANIFEST-SLOT-BYTES)) 0))
            (mand-w (if (fx< fence-w 0) -1 (cd/add-u60 (ad/ADMIT-ROTATION-OVERHEAD) fence-w))))
-      (if (fx< mand-w 0)
+      (if (or (fx< free-b 0) (fx< mand-w 0))
         (sc/status-from-eng (en/EngAdmitStorageFull))
         (match (ad/admit-open-mandatory-peak sl free-b mand-w post-ckpt)
           ((res/Err _) (sc/status-from-eng (en/EngAdmitStorageFull)))
@@ -828,22 +827,60 @@
                ((res/Ok _) 0)
                ((res/Err ee) (sc/status-from-eng ee)))))))))
 
-  ;; OP-OPEN-END body: [new-log-seq, new-log-salt].
-  ;; Writable opens enforce reserve admission, latch fence-required, patch manifest structs, finalize streamed sync
-  ;; state, and enter PHASE-OPEN-FINISHING (refusing data ops until OP-MANIFEST-PUBLISHED confirms the new gen).
+  ;; OP-OPEN-END body: [new-log-seq, new-log-salt, defer-bool-or-free-bytes?].
+  ;; In PHASE-OPEN-LOADING, 3rd arg is optional defer-bool (enters PHASE-READY-DEFERRED when eligible, else fails closed).
+  ;; In PHASE-READY-DEFERRED, optional 3rd arg is fresh live free-bytes (i64 >= 0) re-checked before emitting files.
   (def (handle-open-end r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((eng (ss/corestate-eng st)) (m0 (ss/corestate-sel-manifest st))
+    (let* ((ph (ss/corestate-phase st)) (eng0 (ss/corestate-eng st)) (m0 (ss/corestate-sel-manifest st))
            (ls (ss/r2extstate-log-stream (ss/corestate-r2 st))))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-OPEN-LOADING))) (null eng) (null m0)
-              (not (ss/corestate-load-verified st)) (null ls))
+      (if (or (and (not (fx= ph (ss/PHASE-OPEN-LOADING))) (not (fx= ph (ss/PHASE-READY-DEFERRED))))
+              (null eng0) (null m0) (not (ss/corestate-load-verified st)) (null ls))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 2)))
+          (if (or (null xs) (and (not (fx= (vec-len xs) 2)) (not (fx= (vec-len xs) 3))))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((nseq (sc/mv-as-int (vec-ref xs 0))) (nsalt (sc/mv-as-bytes (vec-ref xs 1))))
+            (let* ((eng (en/eng-with-vcache eng0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
+                   (nseq (sc/mv-as-int (vec-ref xs 0))) (nsalt (sc/mv-as-bytes (vec-ref xs 1)))
+                   (is-def (fx= ph (ss/PHASE-READY-DEFERRED)))
+                   (has3 (fx= (vec-len xs) 3))
+                   (def-tag (if (and has3 (not is-def)) (sc/mv-as-bool-tag (vec-ref xs 2)) 0))
+                   (fresh-fb (if (and has3 is-def) (sc/mv-as-int (vec-ref xs 2)) (ss/corestate-open-free-bytes st))))
               (cond
-                ((or (null nseq) (null nsalt)) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
+                ((or (null nseq) (null nsalt) (fx< def-tag 0) (null fresh-fb) (fx< fresh-fb 0))
+                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
+                ((and is-def (ss/core-state-quarantined-p st))
+                 (ss/core-fail-code st (sc/STATUS-CORRUPT)))
                 ((ss/corestate-read-only-req st) (finish-ro-open st m0 eng (ss/corestate-dur-degraded st)))
+                ((fx= def-tag 1)
+                 ;; Fail closed when defer-bool == true is ineligible so a real WAL log is NEVER created from a defer probe!
+                 (if (and (not (en/engine-rebuild-fence-pending eng))
+                          (not (ss/core-state-quarantined-p st))
+                          (fx< (sg/manifest-generation m0) (dbt/DB-U60-MAX))
+                          (fx< (sg/manifest-cut-lsn m0) (dbt/DB-U60-MAX))
+                          (fx= (sg/manifest-durable-frontier m0) (sg/manifest-cut-lsn m0))
+                          (fx> nseq (ss/corestate-max-seen-log-seq st))
+                          (fx> nseq (sg/manifest-active-log-seq m0))
+                          (dbt/db-u60-valid-p nseq)
+                          (fx= (len (sg/manifest-logs m0)) 1)
+                          (fx= (vec-ref (cdr (cdr ls)) 1) (sg/manifest-cut-lsn m0))
+                          (fx= (fxand (vec-ref (cdr (cdr ls)) 2) 1) 0)
+                          (fx= (check-open-reserve st eng nil fresh-fb) 0))
+                   (let* ((srep (ss/corestate-staged-sync-rep st))
+                          (st1 (ss/cs-make-open st (fx+ (ss/corestate-handle-id st) 0) (ss/PHASE-READY-DEFERRED) eng
+                                                srep srep (fx+ (ss/corestate-sel-slot st) 0) m0
+                                                (ss/corestate-require-writable st) nil nil
+                                                (fx+ (ss/corestate-open-free-bytes st) 0)
+                                                (fx+ (ss/corestate-gc-headroom st) 0)
+                                                (fx+ (ss/corestate-max-seen-log-seq st) 0)
+                                                (fx+ (ss/corestate-max-seen-ckpt-id st) 0)
+                                                (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
+                                                nil (map) (map) 0 t (map) 0
+                                                (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
+                                                (map) (ss/corestate-r2 st)))
+                          (resp (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt -1) (pr/MvBytes "")
+                                                (pr/MvStr "") (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil)))))
+                     (ss/core-ok-out st1 resp))
+                   (ss/core-fail-code st (sc/status-from-eng (en/EngInvalidState)))))
                 (t
                  (let* ((iv (cdr (cdr ls)))
                         (rep-res (rc/make-replayresult nil (vec-ref iv 1) (reverse (cdr (car ls)))
@@ -857,9 +894,9 @@
                         ((res/Ok eng-w)
                          (let* ((need-fence (or (rc/openendplan-fence-required plan)
                                                 (en/engine-rebuild-fence-pending eng-w)))
-                                (rsv-code (check-open-reserve st eng-w need-fence)))
+                                (rsv-code (check-open-reserve st eng-w need-fence fresh-fb)))
                            (if (not (fx= rsv-code 0))
-                             (if (or (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
+                             (if (or is-def (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
                                (ss/core-fail-code st rsv-code)
                                (finish-ro-open st m0 eng t))
                              (match (ss/patch-manifest-ckpt (rc/openendplan-manifest-bytes plan)
