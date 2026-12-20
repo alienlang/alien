@@ -9,8 +9,9 @@
   ;; coff[u] is 0 (leaf), -1-byte (singleton child u+1), or ((deg-1)<<23)|edge-off for deg>=2.
   (struct Preorder (shape i32-vec) (coff i32-vec) (edges i32-vec) (max-depth i64))
 
-  ;; Payloads stay in sorted key order; the trie only holds integer offsets.
-  (struct (Fst a) (tree Preorder) (entries (vec (pair str a))) (limits lim/AutomataLimits))
+  ;; Payloads stay in sorted key order; rev-order and rev-ends accelerate bidirectional fuzzy lookup.
+  (struct (Fst a) (tree Preorder) (entries (vec (pair str a))) (rev-order i32-vec) (rev-ends i32-vec)
+    (limits lim/AutomataLimits))
 
   ;; Fuzzy hits carry the exact byte edit distance, not the requested maximum.
   (struct (FstHit a) (key str) (value a) (distance i64))
@@ -78,23 +79,121 @@
              ((s2 !i32-vec) (extend-shape s1 i key shared m u1 next)))
         (build-next xs (fx+ i 1) key u2 next2 max2 s2))))
 
+  ;; Compares reversed suffixes a[0..la) vs b[0..lb) from offset t up to lim; ties return 0 (used by rev-bsearch).
+  (def- rev-cmp-bytes ((a str) (la i64) (b str) (lb i64) (t i64) (lim i64)) -> i64
+    (if (fx>= t lim) 0
+      (let ((ca (byte a (fx- (fx- la 1) t))) (cb (byte b (fx- (fx- lb 1) t))))
+        (if (fx= ca cb) (rev-cmp-bytes a la b lb (fx+ t 1) lim) (fx- ca cb)))))
+
+  ;; Returns reversed-key bucket byte at depth d (0 = key ended at/before d; 1..256 = byte + 1).
+  (def- rev-byte-at ((s str) (d i64)) -> i64
+    (let ((l (len s))) (if (fx<= l d) 0 (fx+ (byte s (fx- (fx- l 1) d)) 1))))
+
+  ;; Returns shared byte in 0..256 if all keys in ord[i..hi) agree at depth d, else -1 (O(hi - lo) shared-suffix skip).
+  (def- (msd-same a) ((ord &i32-vec) (xs (vec (pair str a))) (i i64) (hi i64) (d i64) (b0 i64)) -> i64
+    (cond
+      ((fx>= i hi) b0)
+      ((fx= (rev-byte-at (car (at xs (i32-vec-ref ord i))) d) b0) (msd-same ord xs (fx+ i 1) hi d b0))
+      (t -1)))
+
+  ;; Counts occurrences of rev-byte-at in ord[i..hi) at depth d into cnt[0..256].
+  (def- (msd-count a) ((ord &i32-vec) (xs (vec (pair str a))) (i i64) (hi i64) (d i64) (cnt !i32-vec)) -> !i32-vec
+    (if (fx>= i hi) cnt
+      (let ((c (rev-byte-at (car (at xs (i32-vec-ref ord i))) d)))
+        (msd-count ord xs (fx+ i 1) hi d (i32-vec-set cnt c (fx+ (i32-vec-ref cnt c) 1))))))
+
+  ;; Prefix-sums cnt[i..257) starting at acc, storing total end in cnt[257] so sub-bucket ranges are cnt[b]..cnt[b+1].
+  (def- msd-prefix ((cnt !i32-vec) (i i64) (acc i64)) -> !i32-vec
+    (if (fx>= i 257) (i32-vec-set cnt 257 acc)
+      (let ((c (i32-vec-ref cnt i)))
+        (msd-prefix (i32-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
+
+  ;; Pushes all non-trivial sub-buckets (b in 1..256 with cnt[b+1] - cnt[b] > 1) onto worklist stk.
+  (def- msd-push ((cnt &i32-vec) (b i64) (d1 i64) (stk (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= b 257) stk
+      (let ((lo (i32-vec-ref cnt b)) (hi (i32-vec-ref cnt (fx+ b 1))))
+        (msd-push cnt (fx+ b 1) d1 (if (fx> (fx- hi lo) 1) (cons (cons (fxor (fxshl lo 24) hi) d1) stk) stk)))))
+
+  ;; Scatters ord[i..hi) into tmp[0..hi-lo) using cnt[0..256] (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- (msd-scatter a) ((ord &i32-vec) (xs (vec (pair str a))) (lo i64) (i i64) (hi i64) (d i64)
+                         (cnt !i32-vec) (tmp !i32-vec)) -> !i32-vec
+    (if (fx>= i hi) tmp
+      (let* ((id (i32-vec-ref ord i)) (c (rev-byte-at (car (at xs id)) d)) (p (i32-vec-ref cnt c)))
+        (msd-scatter ord xs lo (fx+ i 1) hi d (i32-vec-set cnt c (fx+ p 1)) (i32-vec-set tmp (fx- p lo) id)))))
+
+  ;; Copies tmp[0..hi-lo) back into ord[lo..hi) (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- msd-copy ((ord !i32-vec) (tmp &i32-vec) (lo i64) (i i64) (hi i64)) -> !i32-vec
+    (if (fx>= i hi) ord (msd-copy (i32-vec-set ord i (i32-vec-ref tmp (fx- i lo))) tmp lo (fx+ i 1) hi)))
+
+  ;; Iterative explicit-stack 257-way MSD radix sort on reversed keys: strict O(total bytes) worst-case, O(1) Wasm32 stack.
+  (def- (msd-loop a) ((ord !i32-vec) (xs (vec (pair str a))) (stk (list (pair i64 i64)))) -> !i32-vec
+    (if (null stk) ord
+      (let* ((it (car stk)) (lohi (car it)) (lo (fxshr lohi 24)) (hi (fxand lohi 16777215)) (d (cdr it)) (rst (cdr stk)))
+        (if (fx<= (fx- hi lo) 1)
+          (msd-loop ord xs rst)
+          (let* ((b0 (rev-byte-at (car (at xs (i32-vec-ref ord lo))) d))
+                 (same (msd-same ord xs (fx+ lo 1) hi d b0)))
+            (cond
+              ((fx= same 0) (msd-loop ord xs rst))
+              ((fx> same 0) (msd-loop ord xs (cons (cons lohi (fx+ d 1)) rst)))
+              (t (let* (((c2 !i32-vec) (msd-prefix (msd-count ord xs lo hi d (i32-vec-make 258 0)) 0 lo))
+                        (stk2 (msd-push c2 1 (fx+ d 1) rst))
+                        (tmp (msd-scatter ord xs lo lo hi d c2 (i32-vec-make (fx- hi lo) 0))))
+                   (msd-loop (msd-copy ord tmp lo lo hi) xs stk2)))))))))
+
+  ;; Computes monotone 2-byte reversed-key bucket index in 0..65792 (0=empty, 1+257*b0=len1, 2+257*b0+b1=len>=2).
+  (def- rev-bkt2 ((s str)) -> i64
+    (let ((l (len s)))
+      (cond ((fx= l 0) 0)
+            ((fx= l 1) (fx+ 1 (fx* (byte s 0) 257)))
+            (t (fx+ (fx+ 2 (fx* (byte s (fx- l 1)) 257)) (byte s (fx- l 2)))))))
+
+  ;; Histograms keys into 65793 reversed 2-byte buckets.
+  (def- (rev-hist a) ((xs (vec (pair str a))) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
+    (if (fx>= i n) cnt
+      (let ((b (rev-bkt2 (car (at xs i)))))
+        (rev-hist xs (fx+ i 1) n (i32-vec-set cnt b (fx+ (i32-vec-ref cnt b) 1))))))
+
+  ;; Prefix-sums bucket counts in place.
+  (def- rev-prefix ((cnt !i32-vec) (i i64) (sum i64)) -> !i32-vec
+    (if (fx>= i 65793) cnt
+      (let ((c (i32-vec-ref cnt i)))
+        (rev-prefix (i32-vec-set cnt i sum) (fx+ i 1) (fx+ sum c)))))
+
+  ;; Collects all non-trivial 2-byte buckets into explicit MSD worklist starting at depth 2.
+  (def- rev-collect-bkts ((ends &i32-vec) (b i64) (lo i64) (stk (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= b 65793) stk
+      (let ((hi (i32-vec-ref ends b)))
+        (rev-collect-bkts ends (fx+ b 1) hi
+          (if (fx> (fx- hi lo) 1) (cons (cons (fxor (fxshl lo 24) hi) 2) stk) stk)))))
+
+  ;; Scatters entry indices into reversed 2-byte buckets, refines non-trivial buckets via O(total bytes) MSD radix sort.
+  (def- (rev-scatter a) ((xs (vec (pair str a))) (i i64) (n i64) (cur !i32-vec) (ord !i32-vec)) -> (values i32-vec i32-vec)
+    (if (fx>= i n)
+      (values (msd-loop ord xs (rev-collect-bkts cur 0 0 nil)) cur)
+      (let* ((b (rev-bkt2 (car (at xs i)))) (p (i32-vec-ref cur b)))
+        (rev-scatter xs (fx+ i 1) n (i32-vec-set cur b (fx+ p 1)) (i32-vec-set ord p i)))))
+
+  ;; Builds (rev-order, rev-ends) in strict O(total bytes) when 1024 <= N < 2^24 and remaining lane/byte limits permit.
+  (def- (build-rev-order a) ((xs (vec (pair str a))) (used-nodes i64) (limits lim/AutomataLimits)) -> (values i32-vec i32-vec)
+    (let* ((n (len xs)) (lanes (lim/automatalimits-lanes limits)) (bytes (lim/automatalimits-bytes limits))
+           (rem-lanes (fx- lanes (fx* used-nodes 5))))
+      (if (and (fx>= n 1024) (fx< n 16777216) (fx<= (fx+ (fxshl n 1) 65793) rem-lanes) (fx<= (fxshl (fx+ n 65793) 2) bytes))
+        (let (((cur0 !i32-vec) (rev-prefix (rev-hist xs 0 n (i32-vec-make 65793 0)) 0 0)))
+          (rev-scatter xs 0 n cur0 (i32-vec-make n 0)))
+        (values (i32-vec-make 0 0) (i32-vec-make 0 0)))))
+
   ;; Validates all keys under the five-lane admission budget before allocating shape (3n) and directory (<2n).
   (def (fst-build-with-limits a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result (Fst a) str)
     (match (tr/preflight-count xs limits)
       ((res/Err e) (res/Err e))
-      ((res/Ok n) (res/Ok (make-fst (build-next xs 0 "" 0 1 0 (i32-vec-make (fx* n 3) 0)) xs limits)))))
+      ((res/Ok n)
+       (bind (rord rends) (build-rev-order xs n limits)
+         (res/Ok (make-fst (build-next xs 0 "" 0 1 0 (i32-vec-make (fx* n 3) 0)) xs rord rends limits))))))
 
   ;; Builds a trie from strictly increasing, distinct byte keys with any typed payload.
   (def (fst-build a) ((xs (vec (pair str a)))) -> (res/Result (Fst a) str)
     (fst-build-with-limits xs (lim/default-automata-limits)))
-
-  ;; Lower-bound binary search in sorted packed edges[lo..hi) for the first byte >= b.
-  (def- edge-lower ((edges i32-vec) (lo i64) (hi i64) (b i64)) -> i64
-    (if (fx= lo hi) lo
-      (let ((m (fxshr (fx+ lo hi) 1)))
-        (if (fx< (fxshr (i32-vec-ref edges m) 23) b)
-          (edge-lower edges (fx+ m 1) hi b)
-          (edge-lower edges lo m b)))))
 
   ;; Binary searches a node's sorted edge slice for byte b, returning child node ID or -1.
   (def- child-id ((edges i32-vec) (lo i64) (hi i64) (b i64)) -> i64
@@ -115,19 +214,19 @@
                   (fxand (i32-vec-ref edges# (fx+ lo# (fx- b# minb#))) 8388607))
                  (t (child-id edges# lo# hi# b#)))))))
 
-  ;; Walks exact bytes of key[i..len) from node u using inline singleton and O(1)/O(log deg) lookup.
-  (def- walk-from ((coff i32-vec) (edges i32-vec) (u i64) (key str) (i i64)) -> i64
-    (if (fx= i (len key)) u
+  ;; Walks exact bytes of key[i..end) from node u using inline singleton and O(1)/O(log deg) lookup.
+  (def- walk-range ((coff i32-vec) (edges i32-vec) (u i64) (key str) (i i64) (end i64)) -> i64
+    (if (fx>= i end) u
       (let ((c (i32-vec-ref coff u)) (b (byte key i)))
-        (cond ((fx= c (fx- -1 b)) (walk-from coff edges (fx+ u 1) key (fx+ i 1)))
+        (cond ((fx= c (fx- -1 b)) (walk-range coff edges (fx+ u 1) key (fx+ i 1) end))
               ((fx<= c 0) -1)
               (t (let* ((lo (fxand c 8388607)) (hi (fx+ lo (fx+ (fxshr c 23) 1)))
                         (next (child-multi edges lo hi b)))
-                   (if (fx< next 0) -1 (walk-from coff edges next key (fx+ i 1)))))))))
+                   (if (fx< next 0) -1 (walk-range coff edges next key (fx+ i 1) end))))))))
 
   ;; Point lookup preserves the distinction between a present nil payload and absence.
   (def (fst-get a) ((m (Fst a)) (key str)) -> (res/Option a)
-    (let* ((tree (fst-tree m)) (u (walk-from (preorder-coff tree) (preorder-edges tree) 0 key 0))
+    (let* ((tree (fst-tree m)) (u (walk-range (preorder-coff tree) (preorder-edges tree) 0 key 0 (len key)))
            (id (if (fx< u 0) 0 (i32-vec-ref (preorder-shape tree) (fx+ (fx* u 3) 2)))))
       (if (fx>= id 0) (res/None) (res/Some (cdr (at (fst-entries m) (fx- -1 id)))))))
 
@@ -142,7 +241,7 @@
   ;; The first prefix after a subtree starts exactly where its contiguous dictionary range ends.
   (def (fst-prefix a) ((m (Fst a)) (key str)) -> (res/Result (list (pair str a)) str)
     (let* ((tree (fst-tree m)) (coff (preorder-coff tree))
-           (u (walk-from coff (preorder-edges tree) 0 key 0)))
+           (u (walk-range coff (preorder-edges tree) 0 key 0 (len key))))
       (if (fx< u 0) (res/Ok nil)
         (let* ((shape (preorder-shape tree)) (end (i32-vec-ref shape (fx* u 3)))
                (n (len coff)) (xs (fst-entries m))
@@ -256,212 +355,189 @@
                 (equal-masks q 0 (i32-vec-make 256 0)) mask (fx- n 1) k last)))
       (bit-visit s 0 (i64-vec-set (i64-vec-make (fx+ last 1) 0) 0 (fxor (fxshl n 52) mask)) cap nil)))
 
-  ;; Duplicate each match bit at the three ten-bit budgets, indexed by the incoming trie byte.
-  (def- reach-masks ((text str) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len text)) out
-      (let* ((b (byte text i)) (bit (fxshl 1 (fx+ i 1))) (all (fx* bit 1049601)))
-        (reach-masks text (fx+ i 1) (i32-vec-set out b (fxor (i32-vec-ref out b) all))))))
+  ;; Binary searches rev-order[lo..hi) for lower (upper=nil) or upper (upper=t) bound of suffix q[qend-rlen..qend).
+  (def- (rev-bound a) ((rev i32-vec) (xs (vec (pair str a))) (q str) (qend i64) (rlen i64)
+                       (lo i64) (hi i64) (upper bool)) -> i64
+    (if (fx= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (w (car (at xs (i32-vec-ref rev mid)))) (lw (len w))
+             (lim (if (fx< lw rlen) lw rlen))
+             (c0 (rev-cmp-bytes w lw q qend 0 lim))
+             (c (if (and (fx= c0 0) (fx< lw rlen)) -1 c0)))
+        (if (or (fx< c 0) (and upper (fx= c 0)))
+          (rev-bound rev xs q qend rlen (fx+ mid 1) hi upper)
+          (rev-bound rev xs q qend rlen lo mid upper)))))
 
-  ;; Shifts sorted query entries right by one slot to insert a new unique byte entry.
-  (def- shift-qents ((qents !i32-vec) (pos i64) (j i64) (val i64)) -> !i32-vec
-    (if (fx= j pos) (i32-vec-set qents pos val)
-      (let ((prev (i32-vec-ref qents (fx- j 1))))
-        (shift-qents (i32-vec-set qents j prev) pos (fx- j 1) val))))
+  ;; Borrow-free 4-byte SWAR equality bitmask (bits 0..3) comparing packed q4 against broadcast b4 = b * 0x01010101.
+  (defmacro swar4-eq (q4 b4)
+    `(let* ((x# (fxxor ,q4 ,b4))
+            (z# (fxand (fxxor (fxor (fx+ (fxand x# 2139062143) 2139062143) x#) -1) 2155905152)))
+       (fxand (fxshr (fx* z# 2113665) 28) 15)))
 
-  ;; Finds the insertion or merge index for byte b in sorted qents[pos..u).
-  (def- find-qent ((qents &i32-vec) (pos i64) (u i64) (b i64)) -> i64
-    (if (or (fx= pos u) (fx>= (fxshr (i32-vec-ref qents pos) 10) b)) pos
-      (find-qent qents (fx+ pos 1) u b)))
+  ;; Packs bytes q[off..min(off+4,n)) into a 32-bit little-endian word for zero-alloc SWAR Myers (n <= 8).
+  (def- pack-q4 ((q str) (off i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ off 4) n) (bytes-u32-at q off))
+      ((fx>= off n) 0)
+      (t (let* ((b0 (byte q off))
+                (b1 (if (fx< (fx+ off 1) n) (byte q (fx+ off 1)) 0))
+                (b2 (if (fx< (fx+ off 2) n) (byte q (fx+ off 2)) 0)))
+           (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16)))))))
 
-  ;; Collects distinct query bytes in ascending order as (byte<<10)|pos-mask, returning (count, qents).
-  (def- build-qents ((text str) (i i64) (n i64) (u i64) (qents !i32-vec)) -> (values i64 i32-vec)
-    (if (fx= i n) (values u qents)
-      (let* ((b (byte text i)) (bit (fxshl 1 i)) (pos (find-qent qents 0 u b))
-             (same (and (fx< pos u) (fx= (fxshr (i32-vec-ref qents pos) 10) b))))
-        (if same
-          (let ((ent (i32-vec-ref qents pos)))
-            (build-qents text (fx+ i 1) n u (i32-vec-set qents pos (fxor ent bit))))
-          (build-qents text (fx+ i 1) n (fx+ u 1) (shift-qents qents pos u (fxor (fxshl b 10) bit)))))))
+  ;; Holds loop-invariant query and trie metadata for bidirectional split-half fuzzy search (n <= 8).
+  (struct (SplitCtx a) (shape i32-vec) (coff i32-vec) (edges i32-vec) (xs (vec (pair str a)))
+    (q str) (q0 i64) (q1 i64) (n i64) (m i64) (k i64) (cap i64))
 
-  ;; Shift across budgets for delete/substitute, then close under up to two insertions.
-  ;; Clear prefix-zero bits after shifts that advance a column, so nothing spills between lanes.
-  (def- reach-row ((old i64) (e i64) (mask i64)) -> i64
-    (let* ((nonzero 1072692222) (shift (fxshl old 1))
-           (x (fxor (fxand shift e) (fxshl (fxor (fxand shift nonzero) old) 10)))
-           (y (fxor x (fxand (fxshl x 11) nonzero))))
-      (fxand mask (fxor y (fxand (fxshl y 11) nonzero)))))
+  ;; Shifts sorted hit slots st[pos..end) right by one and writes packed entry val at pos.
+  (def- st-shift ((st !i32-vec) (pos i64) (j i64) (val i64)) -> !i32-vec
+    (if (fx<= j pos) (i32-vec-set st pos val)
+      (let ((prev (i32-vec-ref st (fx- j 1))))
+        (st-shift (i32-vec-set st j prev) pos (fx- j 1) val))))
 
-  ;; Holds loop-invariant query and trie metadata so recursive radius-two visits fit in registers.
-  (struct (ReachCtx a) (shape i32-vec) (coff i32-vec) (edges i32-vec) (eq i32-vec) (qents i32-vec)
-    (qlen i64) (text str) (xs (vec (pair str a))) (n i64) (valid i64) (mask i64) (target i64)
-    (shift-base i64) (last i64))
+  ;; Inserts packed (id<<2)|d into ascending deduplicated st[2..2+hcnt); sets st[0]=-2 on cap overflow, -1 if >29 hits.
+  (def- st-ins ((st !i32-vec) (id i64) (d i64) (j i64) (end i64) (cap i64)) -> !i32-vec
+    (cond
+      ((fx>= j end)
+       (let ((hcnt (fx- end 2)))
+         (cond
+           ((fx>= hcnt cap) (i32-vec-set st 0 -2))
+           ((fx>= hcnt 29) (i32-vec-set st 0 -1))
+           (t (i32-vec-set (i32-vec-set st end (fxor (fxshl id 2) d)) 1 (fx+ hcnt 1))))))
+      (t (let ((ej (fxshr (i32-vec-ref st j) 2)))
+           (cond
+             ((fx= ej id) st)
+             ((fx> ej id)
+              (let ((hcnt (fx- end 2)))
+                (cond
+                  ((fx>= hcnt cap) (i32-vec-set st 0 -2))
+                  ((fx>= hcnt 29) (i32-vec-set st 0 -1))
+                  (t (i32-vec-set (st-shift st j end (fxor (fxshl id 2) d)) 1 (fx+ hcnt 1))))))
+             (t (st-ins st id d (fx+ j 1) end cap)))))))
 
-  ;; Emits a terminal hit if node u is a completed key; returns left=-1 on result-limit exhaustion.
-  (def- (emit-hit a) ((ctx (ReachCtx a)) (u i64) (d i64) (left i64) (hits (list (FstHit a)))) -> (values i64 (list (FstHit a)))
-    (let ((id (i32-vec-ref (reachctx-shape ctx) (fx+ (fx* u 3) 2))))
+  ;; Zero-alloc Myers bit-parallel Levenshtein distance for query length 1..8 via borrow-free SWAR.
+  (def- myers-swar8 ((w str) (i i64) (lw i64) (q0 i64) (q1 i64) (mask i64) (top i64) (row i64)) -> i64
+    (if (fx>= i lw) (fxshr row 52)
+      (let* ((b4 (fx* (byte w i) 16843009))
+             (e (fxand mask (fxor (swar4-eq q0 b4) (fxshl (swar4-eq q1 b4) 4)))))
+        (myers-swar8 w (fx+ i 1) lw q0 q1 mask top (bit-row row e mask top)))))
+
+  ;; Verifies entry id against query and updates st ([0]=budget, [1]=hcnt, [2..]=hits); sets st[0]=-2 on cap overflow.
+  (def- (test-id a) ((ctx (SplitCtx a)) (id i64) (st !i32-vec)) -> !i32-vec
+    (let* ((w (car (at (splitctx-xs ctx) id))) (lw (len w)) (n (splitctx-n ctx)) (k (splitctx-k ctx))
+           (diff (fx- lw n)))
+      (if (or (fx< diff (fx- 0 k)) (fx> diff k)) st
+        (let* ((mask (fx- (fxshl 1 n) 1))
+               (d (myers-swar8 w 0 lw (splitctx-q0 ctx) (splitctx-q1 ctx) mask (fx- n 1) (fxor (fxshl n 52) mask))))
+          (if (fx> d k) st
+            (let ((end (fx+ 2 (i32-vec-ref st 1))))
+              (st-ins st id d 2 end (splitctx-cap ctx))))))))
+
+  ;; Tests entries [i..hi) either directly (rev nil) or indirectly via rev-order[i].
+  (def- (test-span a) ((ctx (SplitCtx a)) (rev (? i32-vec)) (i i64) (hi i64) (st !i32-vec)) -> !i32-vec
+    (if (or (fx>= i hi) (fx< (i32-vec-ref st 0) 0)) st
+      (test-span ctx rev (fx+ i 1) hi (test-id ctx (if (null rev) i (i32-vec-ref rev i)) st))))
+
+  ;; Tests all keys in trie subtree rooted at u within remaining budget st[0]; sets st[0]=-1 to fall back.
+  (def- (test-subtree a) ((ctx (SplitCtx a)) (u i64) (st !i32-vec)) -> !i32-vec
+    (let ((b (i32-vec-ref st 0)))
+      (if (or (fx< u 0) (fx< b 0)) st
+        (let* ((shape (splitctx-shape ctx)) (end (i32-vec-ref shape (fx* u 3)))
+               (nodes (len (splitctx-coff ctx))) (xs (splitctx-xs ctx))
+               (lo (lower shape u)) (hi (if (fx= end nodes) (len xs) (lower shape end)))
+               (cnt (fx- hi lo)))
+          (if (fx> cnt b) (i32-vec-set st 0 -1)
+            (test-span ctx nil lo hi (i32-vec-set st 0 (fx- b cnt))))))))
+
+  ;; Iterates branching children edges[k..hi) at prefix depth i with single coff[cid] load; spine child in st[31].
+  (def- (branch-k2 a) ((ctx (SplitCtx a)) (i i64) (qb i64) (qn i64) (k i64) (hi i64) (st !i32-vec)) -> !i32-vec
+    (if (or (fx>= k hi) (fx< (i32-vec-ref st 0) 0)) st
+      (let* ((coff (splitctx-coff ctx)) (edges (splitctx-edges ctx)) (q (splitctx-q ctx)) (m (splitctx-m ctx))
+             (ent (i32-vec-ref edges k)) (cb (fxshr ent 23)) (cid (fxand ent 8388607)))
+        (if (fx= cb qb)
+          (branch-k2 ctx i qb qn (fx+ k 1) hi
+            (i32-vec-set (test-subtree ctx (walk-range coff edges cid q i m) st) 31 cid))
+          (let* ((c (i32-vec-ref coff cid)) (ip1 (fx+ i 1))
+                 ((s1 !i32-vec)
+                  (cond
+                    ((fx= c 0) (if (fx>= ip1 m) (test-subtree ctx cid st) st))
+                    ((fx< c 0)
+                     (let* ((cc (fx- -1 c)) (nx (fx+ cid 1))
+                            (vs (cond ((fx>= ip1 m) cid) ((fx= cc qn) (walk-range coff edges nx q (fx+ i 2) m)) (t -1)))
+                            (vd (if (fx= cc qb) (walk-range coff edges nx q ip1 m) -1)))
+                       (test-subtree ctx vd (test-subtree ctx vs st))))
+                    (t (let* ((lo (fxand c 8388607)) (h2 (fx+ lo (fx+ (fxshr c 23) 1)))
+                              (vs (if (fx>= ip1 m) cid
+                                    (let ((u1 (child-multi edges lo h2 qn)))
+                                      (if (fx< u1 0) -1 (walk-range coff edges u1 q (fx+ i 2) m)))))
+                              (u2 (child-multi edges lo h2 qb))
+                              (vd (if (fx< u2 0) -1 (walk-range coff edges u2 q ip1 m))))
+                         (test-subtree ctx vd (test-subtree ctx vs st)))))))
+            (branch-k2 ctx i qb qn (fx+ k 1) hi s1))))))
+
+  ;; Walks the exact prefix spine q[0..m) collecting all keys whose prefix lies within edit distance <= 1 of q_L.
+  (def- (spine-k2 a) ((ctx (SplitCtx a)) (u i64) (i i64) (st !i32-vec)) -> !i32-vec
+    (let ((m (splitctx-m ctx)))
       (cond
-        ((fx>= id 0) (values left hits))
-        ((fx= left 0) (values -1 nil))
-        (t
-         (let ((p (at (reachctx-xs ctx) (fx- -1 id))))
-           (values (fx- left 1) (cons (make-fsthit (car p) (cdr p) d) hits)))))))
+        ((or (fx< u 0) (fx< (i32-vec-ref st 0) 0)) st)
+        ((fx= i m) (test-subtree ctx u st))
+        (t (let* ((coff (splitctx-coff ctx)) (edges (splitctx-edges ctx)) (q (splitctx-q ctx))
+                  ((s1 !i32-vec) (test-subtree ctx (walk-range coff edges u q (fx+ i 1) m) st)))
+             (if (fx< (i32-vec-ref s1 0) 0) s1
+               (let ((c (i32-vec-ref coff u)) (qb (byte q i)))
+                 (cond
+                   ((fx= c 0) s1)
+                   ((fx< c 0)
+                    (let* ((cid (fx+ u 1)) (cb (fx- -1 c))
+                           ((s2 !i32-vec) (test-subtree ctx (walk-range coff edges cid q i m) s1)))
+                      (if (fx= cb qb)
+                        (spine-k2 ctx cid (fx+ i 1) s2)
+                        (test-subtree ctx (walk-range coff edges cid q (fx+ i 1) m) s2))))
+                   (t (let* ((lo (fxand c 8388607)) (qn (if (fx< (fx+ i 1) m) (byte q (fx+ i 1)) 0))
+                             ((s2 !i32-vec) (branch-k2 ctx i qb qn lo (fx+ lo (fx+ (fxshr c 23) 1)) (i32-vec-set s1 31 -1))))
+                        (spine-k2 ctx (i32-vec-ref s2 31) (fx+ i 1) s2)))))))))))
 
-  ;; Visits every child edge when a mismatch leaves zero edits and one exact suffix position wj.
-  (def- (reach-all-exact a) ((ctx (ReachCtx a)) (coff i32-vec) (edges i32-vec) (eq i32-vec) (row i64)
-                             (b01 i64) (meta i64) (k i64) (hi i64) (left i64) (hits (list (FstHit a))))
-    -> (values i64 (list (FstHit a)))
-    (if (fx= k hi) (values left hits)
-      (let* ((ent (i32-vec-ref edges k)) (cid (fxand ent 8388607)) (e (i32-vec-ref eq (fxshr ent 23))))
-        (bind (left2 hits2)
-          (if (fx= e 0)
-            (let* ((c0 (i32-vec-ref coff cid)) (b0 (fxand b01 255))
-                   (next-u (cond ((fx= c0 (fx- -1 b0)) (fx+ cid 1))
-                                 ((fx<= c0 0) -1)
-                                 (t (let ((lo0 (fxand c0 8388607)))
-                                      (child-multi edges lo0 (fx+ lo0 (fx+ (fxshr c0 23) 1)) b0))))))
-              (if (fx< next-u 0) (values left hits)
-                (let* ((b1 (fxshr b01 8)) (wj (fxand meta 255))
-                       (end-u (if (fx= b1 256) next-u
-                                (let ((c1 (i32-vec-ref coff next-u)))
-                                  (cond ((fx= c1 (fx- -1 b1))
-                                         (walk-from coff edges (fx+ next-u 1) (reachctx-text ctx) (fx+ wj 2)))
-                                        ((fx<= c1 0) -1)
-                                        (t (walk-from coff edges next-u (reachctx-text ctx) (fx+ wj 1))))))))
-                  (if (fx< end-u 0) (values left hits) (emit-hit ctx end-u 2 left hits)))))
-            (reach-node ctx cid (fxshr meta 8) (reach-row row e (reachctx-mask ctx)) left hits))
-          (if (fx< left2 0) (values -1 nil)
-            (reach-all-exact ctx coff edges eq row b01 meta (fx+ k 1) hi left2 hits2))))))
+  ;; Materializes ascending packed hits st[2..2+hcnt) backwards into an ascending FstHit list in O(1) stack.
+  (def- (materialize-st a) ((xs (vec (pair str a))) (st &i32-vec) (j i64) (out (list (FstHit a)))) -> (list (FstHit a))
+    (if (fx< j 2) out
+      (let* ((e (i32-vec-ref st j)) (p (at xs (fxshr e 2))))
+        (materialize-st xs st (fx- j 1) (cons (make-fsthit (car p) (cdr p) (fxand e 3)) out)))))
 
-  ;; Visits every child edge of a node whose mismatch transition remains viable, reusing wild on miss bytes.
-  (def- (reach-all a) ((ctx (ReachCtx a)) (edges i32-vec) (eq i32-vec) (row i64) (wild i64) (mask i64)
-                       (depth i64) (k i64) (hi i64) (left i64) (hits (list (FstHit a))))
-    -> (values i64 (list (FstHit a)))
-    (if (fx= k hi) (values left hits)
-      (let* ((ent (i32-vec-ref edges k))
-             (e (i32-vec-ref eq (fxshr ent 23)))
-             (crow (if (fx= e 0) wild (reach-row row e mask))))
-        (bind (left2 hits2) (reach-node ctx (fxand ent 8388607) depth crow left hits)
-          (if (fx< left2 0) (values -1 nil)
-            (reach-all ctx edges eq row wild mask depth (fx+ k 1) hi left2 hits2))))))
+  ;; Bidirectional split-half exact search for k=1 (2<=n<=8) and k=2 (4<=n<=8): forward d(w_L,q_L)<=k-1 + reverse w_R==q_R.
+  (def- (search-split a) ((m (Fst a)) (q str) (n i64) (k i64) (cap i64)) -> (res/Result (list (FstHit a)) str)
+    (let* ((mid (fxshr n 1)) (rlen (fx- n mid)) (rev (fst-rev-order m)) (rends (fst-rev-ends m))
+           (xs (fst-entries m)) (rn (len rev))
+           (has-bkt (and (fx= (len rends) 65793) (fx>= rlen 2)))
+           (bkt (if has-bkt (fx+ (fx+ 2 (fx* (byte q (fx- n 1)) 257)) (byte q (fx- n 2))) 0))
+           (wlo (if has-bkt (i32-vec-ref rends (fx- bkt 1)) 0))
+           (whi (if has-bkt (i32-vec-ref rends bkt) rn))
+           (rlo (if (fx= wlo whi) wlo (rev-bound rev xs q n rlen wlo whi nil)))
+           (rhi (if (fx= rlo whi) rlo (rev-bound rev xs q n rlen rlo whi t)))
+           (rcnt (fx- rhi rlo)))
+      (if (fx> rcnt 512)
+        (search-bits m q n k cap)
+        (let* ((tree (fst-tree m))
+               (ctx (make-splitctx (preorder-shape tree) (preorder-coff tree) (preorder-edges tree) xs
+                      q (pack-q4 q 0 n) (pack-q4 q 4 n) n mid k cap))
+               ((st0 !i32-vec) (i32-vec-set (i32-vec-make 32 0) 0 (fx- 512 rcnt)))
+               ((st1 !i32-vec) (test-span ctx rev rlo rhi st0))
+               ((st2 !i32-vec)
+                (cond ((fx< (i32-vec-ref st1 0) 0) st1)
+                      ((fx= k 1) (test-subtree ctx (walk-range (preorder-coff tree) (preorder-edges tree) 0 q 0 mid) st1))
+                      (t (spine-k2 ctx 0 0 st1))))
+               (b (i32-vec-ref st2 0)))
+          (cond
+            ((fx= b -2) (res/Err "fst: result limit"))
+            ((fx< b 0) (search-bits m q n k cap))
+            (t (res/Ok (materialize-st xs st2 (fx+ 1 (i32-vec-ref st2 1)) nil))))))))
 
-  ;; Visits only child edges matching viable query bytes in ascending byte order via O(1)/lower-bound lookup.
-  (def- (reach-sparse a) ((ctx (ReachCtx a)) (edges i32-vec) (qents i32-vec) (row i64) (cand i64)
-                          (next-depth i64) (next-min i64) (t i64) (lo i64) (hi i64) (left i64)
-                          (hits (list (FstHit a)))) -> (values i64 (list (FstHit a)))
-    (if (or (fx= t (reachctx-qlen ctx)) (fx= lo hi)) (values left hits)
-      (let ((qent (i32-vec-ref qents t)))
-        (if (fx= (fxand qent cand) 0)
-          (reach-sparse ctx edges qents row cand next-depth next-min (fx+ t 1) lo hi left hits)
-          (let* ((b (fxshr qent 10)) (minb (fxshr (i32-vec-ref edges lo) 23))
-                 (last (fx- hi 1)) (maxb (fxshr (i32-vec-ref edges last) 23)))
-            (cond ((fx< b minb)
-                   (reach-sparse ctx edges qents row cand next-depth next-min (fx+ t 1) lo hi left hits))
-                  ((fx> b maxb) (values left hits))
-                  (t (let* ((idx (if (fx= (fx- maxb minb) (fx- last lo))
-                                   (fx+ lo (fx- b minb))
-                                   (edge-lower edges lo hi b)))
-                            (ent (i32-vec-ref edges idx)))
-                       (if (not (fx= (fxshr ent 23) b))
-                         (reach-sparse ctx edges qents row cand next-depth next-min (fx+ t 1) idx hi left hits)
-                         (let ((crow (reach-row row (i32-vec-ref (reachctx-eq ctx) b) (reachctx-mask ctx))))
-                           (if (fx< crow next-min)
-                             (reach-sparse ctx edges qents row cand next-depth next-min (fx+ t 1) (fx+ idx 1) hi left hits)
-                             (bind (left2 hits2) (reach-node ctx (fxand ent 8388607) next-depth crow left hits)
-                               (if (fx< left2 0) (values -1 nil)
-                                 (reach-sparse ctx edges qents row cand next-depth next-min (fx+ t 1) (fx+ idx 1) hi
-                                   left2 hits2))))))))))))))
-
-  ;; Handles a branching node with zero edit budget left via an exact-suffix walk or sparse probe.
-  (def- (reach-exact-lane a) ((ctx (ReachCtx a)) (coff i32-vec) (u i64) (depth i64) (row i64) (lo i64) (hi i64)
-                              (left i64) (hits (list (FstHit a)))) -> (values i64 (list (FstHit a)))
-    (let* ((need (fx- (reachctx-n ctx) (fx- (reachctx-last ctx) depth)))
-           (min-j (if (fx> need 0) need 0))
-           (live (fxand (fxand (fxshr row 20) (reachctx-valid ctx)) (fxshl 1023 min-j))))
-      (cond ((fx= live 0) (values left hits))
-            ((fx= (fxand live (fx- live 1)) 0)
-             (let ((end-u (walk-from coff (reachctx-edges ctx) u (reachctx-text ctx) (i64-ctz live))))
-               (if (fx< end-u 0) (values left hits) (emit-hit ctx end-u 2 left hits))))
-            (t (let* ((nd (fx+ depth 1)) (next-min (fxshl 1 (fx+ (reachctx-shift-base ctx) nd))))
-                 (reach-sparse ctx (reachctx-edges ctx) (reachctx-qents ctx) row live nd next-min 0 lo hi
-                   left hits))))))
-
-  ;; Dispatches children of a live branching node with remaining edit budget into full or sparse recursion.
-  (def- (reach-children a) ((ctx (ReachCtx a)) (depth i64) (row i64) (lo i64) (hi i64)
-                            (left i64) (hits (list (FstHit a)))) -> (values i64 (list (FstHit a)))
-    (let* ((mask (reachctx-mask ctx)) (nd (fx+ depth 1)) (last (reachctx-last ctx))
-           (next-min (fxshl 1 (fx+ (reachctx-shift-base ctx) nd)))
-           (wild (reach-row row 0 mask)))
-      (if (fx>= wild next-min)
-        (if (and (fx< nd last) (fx< wild (reachctx-target ctx)) (fx= (fxand wild 1048575) 0))
-          (let* ((n (reachctx-n ctx)) (need (fx- n (fx- last nd)))
-                 (min-j (if (fx> need 0) need 0))
-                 (wlive (fxand (fxand (fxshr wild 20) (reachctx-valid ctx)) (fxshl 1023 min-j))))
-            (if (and (not (fx= wlive 0)) (fx= (fxand wlive (fx- wlive 1)) 0))
-              (let* ((wj (i64-ctz wlive)) (text (reachctx-text ctx))
-                     (b0 (byte text wj))
-                     (b1 (if (fx< (fx+ wj 1) n) (byte text (fx+ wj 1)) 256)))
-                (reach-all-exact ctx (reachctx-coff ctx) (reachctx-edges ctx) (reachctx-eq ctx) row
-                  (fxor (fxshl b1 8) b0) (fxor (fxshl nd 8) wj) lo hi left hits))
-              (reach-all ctx (reachctx-edges ctx) (reachctx-eq ctx) row wild mask nd lo hi left hits)))
-          (reach-all ctx (reachctx-edges ctx) (reachctx-eq ctx) row wild mask nd lo hi left hits))
-        (let* ((req (fx- (fx+ (reachctx-shift-base ctx) nd) 20))
-               (r2 (if (fx> (fx- req 1) 0) (fx- req 1) 0))
-               (r1 (if (fx> (fx- req 2) 0) (fx- req 2) 0))
-               (r0 (if (fx> (fx- req 3) 0) (fx- req 3) 0))
-               (cand (fxand (reachctx-valid ctx)
-                       (fxor (fxand (fxshr row 20) (fxshl 1023 r2))
-                         (fxor (fxand (fxshr row 10) (fxshl 1023 r1)) (fxand row (fxshl 1023 r0)))))))
-          (if (fx= cand 0) (values left hits)
-            (reach-sparse ctx (reachctx-edges ctx) (reachctx-qents ctx) row cand nd next-min 0 lo hi
-              left hits))))))
-
-  ;; Visits one viable radius-two trie node (depth <= 11), emitting hits in exact preorder.
-  (def- (reach-node a) ((ctx (ReachCtx a)) (u i64) (depth i64) (row i64) (left i64) (hits (list (FstHit a))))
-    -> (values i64 (list (FstHit a)))
-    (let ((target (reachctx-target ctx)))
-      (bind (left1 hits1)
-        (if (fx< row target) (values left hits)
-          (let ((d (cond ((not (fx= (fxand row (fxshr target 20)) 0)) 0)
-                         ((not (fx= (fxand row (fxshr target 10)) 0)) 1) (t 2))))
-            (emit-hit ctx u d left hits)))
-        (cond ((fx< left1 0) (values -1 nil))
-              ((fx= depth (reachctx-last ctx)) (values left1 hits1))
-              (t (let* ((coff (reachctx-coff ctx)) (c (i32-vec-ref coff u)))
-                   (cond ((fx= c 0) (values left1 hits1))
-                         ((fx< c 0)
-                          (let* ((nd (fx+ depth 1))
-                                 (crow (reach-row row (i32-vec-ref (reachctx-eq ctx) (fx- -1 c)) (reachctx-mask ctx))))
-                            (if (fx< crow (fxshl 1 (fx+ (reachctx-shift-base ctx) nd)))
-                              (values left1 hits1)
-                              (reach-node ctx (fx+ u 1) nd crow left1 hits1))))
-                         ((fx= (fxand row 1048575) 0)
-                          (let ((lo (fxand c 8388607)))
-                            (reach-exact-lane ctx coff u depth row lo (fx+ lo (fx+ (fxshr c 23) 1)) left1 hits1)))
-                         (t (let ((lo (fxand c 8388607)))
-                              (reach-children ctx depth row lo (fx+ lo (fx+ (fxshr c 23) 1)) left1 hits1))))))))))
-
-  ;; Short radius-two queries cheaply prune dead edit budgets and skip non-viable child branches.
-  (def- (search-reach a) ((m (Fst a)) (text str) (n i64) (cap i64)) -> (res/Result (list (FstHit a)) str)
-    (let* ((tree (fst-tree m)) (bound (fx+ n 2)) (max (preorder-max-depth tree))
-           (last (if (fx< max bound) max bound))
-           (lane (fx- (fxshl 2 n) 1)) (mask (fx* lane 1049601))
-           (target (fxshl 1 (fx+ 20 n))) (shift-base (fx- (fx+ 20 n) last))
-           (root (fxand mask (fxor 1 (fxor (fxshl 3 10) (fxshl 7 20))))))
-      (if (fx< root (fxshl 1 shift-base)) (res/Ok nil)
-        (bind (qlen qents) (build-qents text 0 n 0 (i32-vec-make n 0))
-          (let ((ctx (make-reachctx (preorder-shape tree) (preorder-coff tree) (preorder-edges tree)
-                       (reach-masks text 0 (i32-vec-make 256 0)) qents qlen
-                       text (fst-entries m) n (fx- (fxshl 1 n) 1) mask target shift-base last)))
-            (bind (left hits) (reach-node ctx 0 0 root cap nil)
-              (if (fx< left 0) (res/Err "fst: result limit") (res/Ok (reverse hits)))))))))
-
-  ;; Dispatches checked radii to the exact lookup, short bit-parallel, or long banded engine.
+  ;; Dispatches checked radii to exact lookup, bidirectional split-half, Myers bit-parallel, or banded DP.
   (def- (fuzzy-with-radius a) ((m (Fst a)) (text str) (k i64)) -> (res/Result (list (FstHit a)) str)
     (let* ((n (len text)) (limits (fst-limits m)) (cap (lim/automatalimits-results limits)))
       (cond ((or (fx< k 0) (fx> k 2)) (res/Err "fst: radius must be 0..2"))
             ((fx> n (lim/automatalimits-text limits)) (res/Err "fst: query byte limit"))
             ((fx= k 0) (fuzzy-exact m text cap))
-            ((and (fx= k 2) (fx<= n 9)) (search-reach m text n cap))
+            ((and (fx> (len (fst-rev-order m)) 0) (fx<= n 8)
+                  (or (and (fx= k 2) (fx>= n 4)) (and (fx= k 1) (fx>= n 2))))
+             (search-split m text n k cap))
             ((and (fx> n 0) (fx<= n 26)) (search-bits m text n k cap))
             (t (let* ((tree (fst-tree m)) (max (preorder-max-depth tree)) (bound (fx+ n k))
                       (last (if (fx< max bound) max bound)) (q (make-query text n k (fxshl k 1) (fx+ k 1)))
