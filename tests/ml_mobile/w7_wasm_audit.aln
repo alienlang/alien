@@ -564,13 +564,13 @@
         (progn (print "[PASS] w7 wasm32 binary auditor self-test: 18 positive/malformed Wasm canaries verified") 0)
         (progn (print-err "[FAIL] w7 wasm32 binary auditor self-test failed") 1))))
 
-  ;; Deterministic xorshift32 step matching w7_harness.c (seed 0x57415637).
+  ;; Deterministic xorshift32 step for Wave 7 test-vector generation (seed 0x57415637).
   (def- xs32 ((s i64)) -> i64
     (let* ((x1 (fxand (fxxor s (fxshl s 13)) 4294967295))
            (x2 (fxand (fxxor x1 (fxshr x1 17)) 4294967295)))
       (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
 
-  ;; Edge f16 scale table matching w7_harness.c.
+  ;; Edge f16 scale table covering +/-0, subnormals, normals, and +/-max f16.
   (def- edge-scales () -> (vec i64)
     (vec 0 32768 1 32769 1023 33791 1024 15360 48128 31743 64511 13653))
 
