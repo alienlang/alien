@@ -1,0 +1,20 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/fsm/emit_fsm_ptx.aln -- CLI emitter for Pure-Alien AlienFSM sm_80 PTX 7.0 kernels.
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib ext/ml/fsm/emit_fsm_ptx.aln --emit-ptx <out-dir>
+
+(import ml.cuda_fsm_mask :as fsm)
+(import sh :as sh)
+
+;; Entrypoint: writes alien_fsm_mask.ptx into the requested output directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((args (sys-argv)))
+    (if (and (fx>= (len args) 3) (equal (at args 1) "--emit-ptx"))
+      (let* ((dir (at args 2))
+             (out (sh/path-join dir "alien_fsm_mask.ptx")))
+        (write-file out (fsm/fsm-all-ptx))
+        0)
+      (progn
+        (print "Usage: emit_fsm_ptx.aln --emit-ptx <out-dir>")
+        2))))

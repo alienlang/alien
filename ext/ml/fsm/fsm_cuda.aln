@@ -1,0 +1,105 @@
+;;; ext/ml/fsm/fsm_cuda.aln -- Pure-Alien CUDA host C-ABI for AlienFSM logit-mask & argmax kernels.
+;;;
+;;; Retires ext/ml/fsm/cuda/alien_fsm_mask.cu with +0 C/H LOC by reusing the shared zero-header
+;;; CUlibrary driver shim (ext/ml/hopper/h100_cu_driver.c, -DALIEN_H100_DRV_ONLY) and pure
+;;; --caps none PTX 7.0 sm_80 emitter lib/ml/cuda_fsm_mask.aln.
+;;; Exports:
+;;;   * alien_fsm_cuda_apply_mask_fp32
+;;;   * alien_fsm_cuda_apply_mask_fp16
+;;;   * alien_fsm_cuda_apply_mask_bf16
+;;;   * alien_fsm_cuda_argmax_fp16
+
+;;; Note on CUDA Graph capture: the PTX 7.0 CUlibrary is loaded and cached once per process
+;;; on the first call to any export; callers capturing a CUDA Graph must warm up at least
+;;; one non-captured call beforehand so cuLibraryLoadData never runs during stream capture.
+
+(import ml.cuda_fsm_mask :as fptx)
+
+(extern-c cu-pin-mod "h100_cu_pin_mod" ((mod-id i32) (ptx c-str) (stream c-ptr)) -> i64)
+(extern-c cu-launch "h100_cu_launch"
+  ((tok i64) (name c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32)
+   (stream c-ptr) (params c-ptr)) -> i32)
+
+;; Maps internal driver shim return code (0 or -CUresult) to cudaError_t (0 or positive CUresult).
+(def- map-rc ((rc i64)) -> i64
+  (if (fx>= rc 0) 0 (fx- 0 rc)))
+
+;; Maps failed module acquisition token (<= 0) to a non-zero cudaError_t (never 0).
+(def- map-tok-err ((tok i64)) -> i64
+  (if (fx= tok 0) 999 (map-rc tok)))
+
+;; Pins the AlienFSM PTX 7.0 module once per process (emitting PTX only on cold miss).
+(def- acquire-fsm-mod ((stream int)) -> i64 !ffi
+  (let ((t0 (cu-pin-mod 1 "" stream)))
+    (if (not (fx= t0 0))
+      t0
+      (cu-pin-mod 1 (fptx/fsm-all-ptx) stream))))
+
+;; Shared fail-closed validator and launcher for fp32 (vec=4, align=4), fp16/bf16 (vec=8, align=2).
+(def- apply-mask-common ((kname str) (vec-w i64) (elem-align i64) (d-logits int) (d-bitmasks int)
+                         (batch-size i64) (vocab-size i64) (stream int)) -> i64 !ffi
+  (if (or (= d-logits 0) (= d-bitmasks 0)
+          (not (= (mod d-logits elem-align) 0))
+          (not (= (mod d-bitmasks 8) 0))
+          (fx<= batch-size 0) (fx> batch-size 65535)
+          (fx<= vocab-size 0) (fx> vocab-size 262144))
+    1
+    (let ((tok (acquire-fsm-mod stream)))
+      (if (fx<= tok 0)
+        (map-tok-err tok)
+        (let* ((mw (fx/ (fx+ vocab-size 63) 64))
+               (n-vec (fx/ (fx+ vocab-size (fx- vec-w 1)) vec-w))
+               (gx (fx/ (fx+ n-vec 255) 256))
+               (kb (ffi-alloc-buf 80)))
+          (ffi-write-u64 kb 40 d-logits)
+          (ffi-write-u64 kb 48 d-bitmasks)
+          (ffi-write-i32 kb 56 batch-size)
+          (ffi-write-i32 kb 60 vocab-size)
+          (ffi-write-i32 kb 64 mw)
+          (ffi-write-u64 kb 0 (+ kb 40))
+          (ffi-write-u64 kb 8 (+ kb 48))
+          (ffi-write-u64 kb 16 (+ kb 56))
+          (ffi-write-u64 kb 24 (+ kb 60))
+          (ffi-write-u64 kb 32 (+ kb 64))
+          (let ((rc (cu-launch tok kname gx batch-size 1 256 1 1 0 stream kb)))
+            (ffi-free-buf kb 80)
+            (map-rc rc)))))))
+
+;; Applies packed uint64 AlienFSM token bitmasks to FP32 logits in place (IEEE -Inf).
+(export-c "alien_fsm_cuda_apply_mask_fp32" fsm-apply-mask-fp32
+  ((d-logits c-ptr) (d-bitmasks c-ptr) (batch-size i32) (vocab-size i32) (stream c-ptr)) -> i32 :on-error 1)
+(def fsm-apply-mask-fp32 ((d-logits int) (d-bitmasks int) (batch-size i64) (vocab-size i64) (stream int)) -> i64 !ffi
+  (apply-mask-common "alien_fsm_apply_mask_fp32_kernel" 4 4 d-logits d-bitmasks batch-size vocab-size stream))
+
+;; Applies packed uint64 AlienFSM token bitmasks to FP16 logits in place (IEEE -Inf 0xFC00).
+(export-c "alien_fsm_cuda_apply_mask_fp16" fsm-apply-mask-fp16
+  ((d-logits c-ptr) (d-bitmasks c-ptr) (batch-size i32) (vocab-size i32) (stream c-ptr)) -> i32 :on-error 1)
+(def fsm-apply-mask-fp16 ((d-logits int) (d-bitmasks int) (batch-size i64) (vocab-size i64) (stream int)) -> i64 !ffi
+  (apply-mask-common "alien_fsm_apply_mask_fp16_kernel" 8 2 d-logits d-bitmasks batch-size vocab-size stream))
+
+;; Applies packed uint64 AlienFSM token bitmasks to BF16 logits in place (IEEE -Inf 0xFF80).
+(export-c "alien_fsm_cuda_apply_mask_bf16" fsm-apply-mask-bf16
+  ((d-logits c-ptr) (d-bitmasks c-ptr) (batch-size i32) (vocab-size i32) (stream c-ptr)) -> i32 :on-error 1)
+(def fsm-apply-mask-bf16 ((d-logits int) (d-bitmasks int) (batch-size i64) (vocab-size i64) (stream int)) -> i64 !ffi
+  (apply-mask-common "alien_fsm_apply_mask_bf16_kernel" 8 2 d-logits d-bitmasks batch-size vocab-size stream))
+
+;; Computes single-block 256-thread FP16 argmax over d_logits[0..vocab_size-1] into *d_out.
+(export-c "alien_fsm_cuda_argmax_fp16" fsm-argmax-fp16
+  ((d-logits c-ptr) (vocab-size i32) (d-out c-ptr) (stream c-ptr)) -> i32 :on-error 1)
+(def fsm-argmax-fp16 ((d-logits int) (vocab-size i64) (d-out int) (stream int)) -> i64 !ffi
+  (if (or (= d-logits 0) (= d-out 0) (not (= (mod d-logits 2) 0)) (not (= (mod d-out 4) 0))
+          (fx<= vocab-size 0) (fx> vocab-size 262144))
+    1
+    (let ((tok (acquire-fsm-mod stream)))
+      (if (fx<= tok 0)
+        (map-tok-err tok)
+        (let ((kb (ffi-alloc-buf 64)))
+          (ffi-write-u64 kb 32 d-logits)
+          (ffi-write-i32 kb 40 vocab-size)
+          (ffi-write-u64 kb 48 d-out)
+          (ffi-write-u64 kb 0 (+ kb 32))
+          (ffi-write-u64 kb 8 (+ kb 40))
+          (ffi-write-u64 kb 16 (+ kb 48))
+          (let ((rc (cu-launch tok "alien_fsm_argmax_fp16_kernel" 1 1 1 256 1 1 0 stream kb)))
+            (ffi-free-buf kb 64)
+            (map-rc rc)))))))
