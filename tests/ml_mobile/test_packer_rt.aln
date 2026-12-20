@@ -872,7 +872,7 @@
 
 ;; Check Wave 2 multi-architecture pack + E2E parity + real BPE tokenize (incl. Llama 3 ignore_merges)
 ;; + F16 vs Q8_0 KV pair + mixed-QKV activation quantization + live bias/QK-norm numerical oracles.
-(def- test-w2-multi-arch ((dir str) (hbin str) (llama-gpath str) (llama-p0 str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-w2-multi-arch ((dir str) (hbin str) (rt-bin str) (llama-gpath str) (llama-p0 str)) -> i64 (!io !fs !fs-ro !exec)
   (let* (;; 1) Llama 3.2 Layout 2 (R=8, C=8) parity against Layout 0
          (p2-ll (cat dir "/llama3_l2.ampk"))
          (r-l2 (pio/pack-gguf-file-ex llama-gpath p2-ll 2 1 8 2 80))
@@ -880,9 +880,9 @@
                  (progn (print-err (cat "[FAIL] Llama 3.2 L2 pack: " (cdr r-l2))) 1)
                  (check-e2e-pair hbin "Llama 3.2 L0 == L2 (R=8,C=8)" llama-p0 p2-ll)))
          ;; 2) Llama 3.2 Q4_K_M: Layout 0 == Layout 3 + real BPE + ignore_merges (" jeho" -> 266 whole piece!)
-         (f-a1 (check-arch-e2e dir hbin 1 "Llama 3.2 Q4_K_M L0 == L3" 1 1 "hello hi 1234'S jeho<|eot_id|>" "260,261,32,262,51,52,263,266,268"))
+         (f-a1 (check-arch-e2e dir hbin rt-bin 1 "Llama 3.2 Q4_K_M L0 == L3" 1 1 "hello hi 1234'S jeho<|eot_id|>" "260,261,32,262,51,52,263,266,268"))
          ;; 3) Qwen2.5: untied vocab=269 (%8=5) + Q/K/V biases + NeoX RoPE + L0==L2 + Fam 2 (" jeho" -> 264,265,111!) + Q8_0 KV pair
-         (f-a2 (check-arch-e2e dir hbin 2 "Qwen2.5 (biases+NeoX) L0 == L2" 2 1 "hello hi 1234'S jeho<|im_end|>" "260,261,32,49,50,51,52,263,264,265,111,268"))
+         (f-a2 (check-arch-e2e dir hbin rt-bin 2 "Qwen2.5 (biases+NeoX) L0 == L2" 2 1 "hello hi 1234'S jeho<|im_end|>" "260,261,32,49,50,51,52,263,264,265,111,268"))
          (q2-g (cat dir "/arch_2.gguf"))
          (q2-f16 (cat dir "/arch_2_m2.ampk"))
          (q2-q8 (cat dir "/arch_2_q8kv.ampk"))
@@ -892,18 +892,18 @@
                  (progn (print (s/trim (at kv-r 1))) 0)
                  (progn (print-err (cat "[FAIL] Qwen2.5 F16 vs Q8_0 kv-pair: " (at kv-r 2))) 1)))
          ;; 4) Qwen3 Q4_K_M: qdim=512!=emb=256 + Q/K HEAD_RMSNORM + NeoX RoPE + L0==L3 + Fam 2 tokenize
-         (f-a3 (check-arch-e2e dir hbin 3 "Qwen3 Q4_K_M (QK-norm+NeoX) L0 == L3" 1 8 "hello hi 12<|im_end|>" "260,261,32,49,50,268"))
+         (f-a3 (check-arch-e2e dir hbin rt-bin 3 "Qwen3 Q4_K_M (QK-norm+NeoX) L0 == L3" 1 8 "hello hi 12<|im_end|>" "260,261,32,49,50,268"))
          ;; 5) SmolLM2: Layout 0 == Layout 2 + Fam 3 tokenize (single-digit + case-sensitive `'S` stays unmerged `'`,`S`!)
-         (f-a4 (check-arch-e2e dir hbin 4 "SmolLM2 (Fam3 BPE) L0 == L2" 2 1 "hello hi 12 hi'S<|im_end|>" "260,261,32,49,50,261,39,83,268"))
+         (f-a4 (check-arch-e2e dir hbin rt-bin 4 "SmolLM2 (Fam3 BPE) L0 == L2" 2 1 "hello hi 12 hi'S<|im_end|>" "260,261,32,49,50,261,39,83,268"))
          ;; 6) Mixed Q/K/V activation representations (Q=Q4_K, K=Q4_K, V=Q8_0): Layout 0 == Layout 1/3 bit-exact!
-         (f-a5 (check-arch-e2e dir hbin 5 "Mixed-QKV (Q4_K+Q8_0) L0 == L1/3" 1 1 " jeho<|eot_id|>" "266,268"))
+         (f-a5 (check-arch-e2e dir hbin rt-bin 5 "Mixed-QKV (Q4_K+Q8_0) L0 == L1/3" 1 1 " jeho<|eot_id|>" "266,268"))
          ;; 7) Live sensitivity oracles (bias & Q/K-norm) + strict decode-only open_ok=1 tok_rc=4 check
-         (f-sens (test-live-oracles-and-deconly dir hbin)))
+         (f-sens (test-live-oracles-and-deconly dir hbin rt-bin)))
     (fx+ (fx+ f-l2 f-a1) (fx+ (fx+ f-a2 f-kv) (fx+ (fx+ f-a3 f-a4) (fx+ f-a5 f-sens))))))
 
 ;; Verify Qwen2.5 attn_k.bias & Qwen3 attn_q_norm actually change logits (not dropped), and decode-only
 ;; multi-byte vocab opens cleanly (open_ok=1) and returns exact AMPK_ERR_UNSUPPORTED (tok_rc=4).
-(def- test-live-oracles-and-deconly ((dir str) (hbin str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-live-oracles-and-deconly ((dir str) (hbin str) (rt-bin str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((q2-p (cat dir "/arch_2_m0.ampk"))
          (q2-pg (cat dir "/q2_pert.gguf")) (q2-pa (cat dir "/q2_pert.ampk"))
          (_1 (write-file q2-pg (build-w2-arch-gguf 2 t)))
@@ -921,16 +921,16 @@
          (a3a (extract-field (at e3a 1) "after=")) (a3b (extract-field (at e3b 1) "after="))
          ;; Qwen3 USER_DEFINED "<think>" (ID 269) MUST match even when flags=0 (PARSE_SPECIAL off),
          ;; while CONTROL "<|im_end|>" (ID 268) is BPE-split when flags=0 and atomic when flags=1!
-         (q3-t0 (sh/exec-cmd (list hbin "tok-open" q3-p "<think>hi<|im_end|>" "0") ""))
-         (q3-t1 (sh/exec-cmd (list hbin "tok-open" q3-p "<think>hi<|im_end|>" "1") ""))
+         (q3-t0 (sh/exec-cmd (list rt-bin "--tok-open" q3-p "<think>hi<|im_end|>" "0") ""))
+         (q3-t1 (sh/exec-cmd (list rt-bin "--tok-open" q3-p "<think>hi<|im_end|>" "1") ""))
          (ids-q0 (extract-field (at q3-t0 1) "ids="))
          (ids-q1 (extract-field (at q3-t1 1) "ids="))
          (ok-ud (and (fx= (at q3-t0 0) 0) (fx= (at q3-t1 0) 0)
                      (equal ids-q0 "269,256,60,124,105,109,95,101,110,100,124,62")
                      (equal ids-q1 "269,256,268")))
          (dec-a (cat dir "/deconly.ampk"))
-         (r-dec (sh/exec-cmd (list hbin "tok-open" dec-a "hello" "0") ""))
-         (ok-dec (and (fx= (at r-dec 0) 1) (s/contains (at r-dec 1) "open_ok=1") (s/contains (at r-dec 1) "tok_rc=4"))))
+         (r-dec (sh/exec-cmd (list rt-bin "--tok-open" dec-a "hello" "0") ""))
+         (ok-dec (and (fx= (at r-dec 0) 1) (equal (s/trim (at r-dec 1)) "open_ok=1 tok_rc=4"))))
     (cond
       ((or (not (car r1)) (not (fx= (at e2b 0) 0)) (equal k2a k2b) (equal a2a a2b))
        (print-err (cat "[FAIL] Qwen2.5 bias live-sensitivity oracle failed: k2="
@@ -1146,7 +1146,7 @@
 
 ;; Pack one Wave 2 architecture in mode 0 and `opt-mode`, verify stream == in-memory, L0 == opt-mode E2E parity,
 ;; and real BPE ampk_tokenize output matches expected IDs.
-(def- check-arch-e2e ((dir str) (hbin str) (ak i64) (label str) (opt-mode i64) (kv-fmt i64)
+(def- check-arch-e2e ((dir str) (hbin str) (rt-bin str) (ak i64) (label str) (opt-mode i64) (kv-fmt i64)
                       (tok-txt str) (want-ids str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((gguf (build-w2-arch-gguf ak nil))
          (gp (cat dir (cat "/arch_" (cat (str ak) ".gguf"))))
@@ -1166,7 +1166,7 @@
       ((not (equal sbytes (cdr mem-m)))
        (print-err (cat "[FAIL] " (cat label " stream != in-memory bytes"))) 1)
       (t (let* ((f-e2e (check-e2e-pair hbin label p0 pm))
-                (tr (sh/exec-cmd (list hbin "tok-open" pm tok-txt "1") ""))
+                (tr (sh/exec-cmd (list rt-bin "--tok-open" pm tok-txt "1") ""))
                 (got-ids (extract-field (at tr 1) "ids=")))
            (if (or (not (fx= (at tr 0) 0)) (not (equal got-ids want-ids)))
              (progn (print-err (cat "[FAIL] " (cat label (cat " ampk_tokenize got=" (cat got-ids (cat " want=" want-ids)))))) 1)
@@ -1199,7 +1199,6 @@
                 (eb0 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p0 "2" "0" "path") "") (vec 1 "" "cc fail")))
                 (eb1 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p1 "2" "0" "path") "") (vec 1 "" "cc fail")))
                 (ffir (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "ffi" p1) "") (vec 1 "" "cc fail")))
-                (flong (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "ffi-long" plong) "") (vec 1 "" "cc fail")))
                 (h0 (extract-field (at eb0 1) "hash=")) (h1 (extract-field (at eb1 1) "hash="))
                 (k0 (extract-field (at eb0 1) "kv=")) (k1 (extract-field (at eb1 1) "kv="))
                 (d0 (extract-field (at eb0 1) "dec=")) (d1 (extract-field (at eb1 1) "dec="))
@@ -1211,10 +1210,11 @@
                                          "--link-lib" "ampk" "--link-dir" arch-dir "--link-lib" "pthread") "")
                       (vec 1 "" "missing lib/ml_mobile/rt.aln")))
                 (ar (if (fx= (at al 0) 0) (sh/exec-cmd (list rt-bin p1) "") (vec 1 "" (at al 2))))
+                (flong (if (fx= (at al 0) 0) (sh/exec-cmd (list rt-bin "--ffi-long" plong) "") (vec 1 "" (at al 2))))
                 (ah (extract-field (at ar 1) "hash="))
                 (ad (extract-field (at ar 1) "dec="))
                 (aa (extract-field (at ar 1) "after="))
-                (f-w2 (if (fx= (at hc 0) 0) (test-w2-multi-arch dir hbin gpath p0) 1)))
+                (f-w2 (if (and (fx= (at hc 0) 0) (fx= (at al 0) 0)) (test-w2-multi-arch dir hbin rt-bin gpath p0) 1)))
            (cond
              ((not (fx= (at mkr 0) 0)) (print-err (cat "[FAIL] make ml-mobile-runtime: " (at mkr 2))) (cons 1 0))
              ((not (fx= (at hc 0) 0)) (print-err (cat "[FAIL] harness link: " (at hc 2))) (cons 1 0))
@@ -1222,10 +1222,10 @@
                   (not (equal h0 h1)) (not (equal k0 k1)) (not (equal d0 d1)) (not (equal a0 a1)))
               (print-err (cat "[FAIL] layout0 vs layout1 parity failed: e0=" (cat (at eb0 2) (cat " e1=" (cat (at eb1 2) (cat " o0=" (cat (at eb0 1) (at eb1 1)))))))) (cons 1 0))
              ((not (fx= (at ffir 0) 0)) (print-err (cat "[FAIL] C harness ffi check: " (at ffir 2))) (cons 1 0))
-             ((not (fx= (at flong 0) 0)) (print-err (cat "[FAIL] C harness ffi-long check: " (at flong 2))) (cons 1 0))
              ((or (not (fx= (at al 0) 0)) (not (fx= (at ar 0) 0))
                   (not (equal ah h1)) (not (equal ad d1)) (not (equal aa a1)))
               (print-err (cat "[FAIL] ml_mobile.rt Alien FFI E2E mismatch vs C: " (cat (at ar 1) (at ar 2)))) (cons 1 0))
+             ((not (fx= (at flong 0) 0)) (print-err (cat "[FAIL] ml_mobile.rt ffi-long check: " (at flong 2))) (cons 1 0))
              ((fx> f-w2 0) (cons f-w2 0))
              (t (print (cat "[PASS] real-layout Llama 3.2 layout0 == layout1 parity: hash=" (cat h0
                             (cat " kv=" (cat k0 (cat " dec=" (cat d0 (cat " after=" a0))))))))
