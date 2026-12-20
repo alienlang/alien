@@ -374,12 +374,14 @@ typedef struct {
     /* Telemetry counters */
     uint64_t xfer_count;
     uint64_t total_bytes;
+    const RtState *owner;
 } RtKvXferState;
 
 static RtKvXferState g_kvx;
 
 static void rt_kvx_release_staging(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded) return;
+    if (g_kvx.owner && g_kvx.owner != st) return;
     if (g_kvx.kv_stream && g_kvx.async_pending) {
         if (!st->poisoned) (void)st->cu.cuStreamSynchronize(g_kvx.kv_stream);
         g_kvx.async_pending = false;
@@ -393,6 +395,7 @@ static void rt_kvx_release_staging(RtState *st) {
 
 static void rt_kvx_cleanup(RtState *st) {
     if (!g_kvx.ready && !g_kvx.mod && !g_kvx.stage_buf && !g_kvx.kv_stream) return;
+    if (g_kvx.owner && g_kvx.owner != st) return;
     bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     if (st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked) {
         if (g_kvx.kv_stream) (void)st->cu.cuStreamSynchronize(g_kvx.kv_stream);
@@ -414,8 +417,18 @@ static void rt_kvx_cleanup(RtState *st) {
     memset(&g_kvx, 0, sizeof(g_kvx));
 }
 
+static inline bool rt_kvx_check_owner(const RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (g_kvx.owner && g_kvx.owner != st) {
+        strcpy(errcode, "ERR_BUSY");
+        snprintf(errbuf, errsz, "KV transfer engine is currently owned by another live session");
+        return false;
+    }
+    return true;
+}
+
 static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_kvx.ready && g_kvx.ctx == st->cu.ctx) return true;
+    if (g_kvx.ready && (!g_kvx.owner || g_kvx.owner == st) && g_kvx.ctx == st->cu.ctx) return true;
+    if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (g_kvx.ready) rt_kvx_cleanup(st);
     if (!st || !st->is_cuda || !st->cu.loaded) {
         strcpy(errcode, "ERR_UNSUPPORTED");
@@ -460,6 +473,7 @@ static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t 
         snprintf(errbuf, errsz, "KV transfer PTX module load failed: %d", (int)cr);
         return false;
     }
+    g_kvx.owner = st;
     if (st->cu.cuModuleGetFunction(&g_kvx.fn_copy_segs, g_kvx.mod, "alien_kvx_copy_segs") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&g_kvx.fn_bf16_to_fp8, g_kvx.mod, "alien_kvx_bf16_to_fp8") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&g_kvx.fn_fp8_to_bf16, g_kvx.mod, "alien_kvx_fp8_to_bf16") != CUDA_SUCCESS) {
@@ -1146,6 +1160,7 @@ static bool rt_kvx_recv_async(RtState *st, RtLlama3Model *m, char **args, char *
 }
 
 static bool rt_kvx_recv_poll(RtState *st, char *reply, size_t rsz, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (!g_kvx.async_pending) {
         snprintf(reply, rsz, "0");
         return true;
@@ -1168,6 +1183,7 @@ static bool rt_kvx_recv_poll(RtState *st, char *reply, size_t rsz, char *errcode
 
 static bool rt_kvx_recv_commit(RtState *st, RtLlama3Model *m, char **args, char *reply, size_t rsz,
                                char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (!g_kvx.async_pending) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "no pending async KV receive to commit");
@@ -1579,6 +1595,7 @@ static int rt_kvx_try_dispatch(RtState *st, const char *verb, char **toks, int n
     char **args = toks + 3;
     int argc = ntoks - 3;
     if (strcmp(verb, "LLAMA3_KV_INFO") == 0 && argc == 0) {
+        if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return -1;
         snprintf(reply, rsz, "%" PRIu64 " %" PRIu64 " %zu %d",
                  g_kvx.xfer_count, g_kvx.total_bytes, g_kvx.stage_cap, g_kvx.async_pending ? 1 : 0);
         return 1;

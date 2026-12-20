@@ -8011,17 +8011,18 @@ typedef struct {
     CUfunction fn[RT_WH_FN_COUNT];
 } RtWhisperState;
 
-static RtWhisperState g_rt_whisper_state = {0};
-
 static void rt_wh_shutdown(RtState *st) {
-    if (g_rt_whisper_state.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+    RtWhisperState *ws = st ? (RtWhisperState *)st->wh_state : NULL;
+    if (!ws) return;
+    if (ws->mod && st->is_cuda && st->cu.loaded && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck &&
-        st->cu.cuModuleUnload && g_rt_whisper_state.owner_ctx == st->cu.ctx) {
-        (void)st->cu.cuModuleUnload(g_rt_whisper_state.mod);
-    } else if (g_rt_whisper_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_rt_whisper_state.mod);
+        st->cu.cuModuleUnload && ws->owner_ctx == st->cu.ctx) {
+        (void)st->cu.cuModuleUnload(ws->mod);
+    } else if (ws->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)ws->mod);
     }
-    memset(&g_rt_whisper_state, 0, sizeof(g_rt_whisper_state));
+    free(ws);
+    st->wh_state = NULL;
 }
 
 static bool rt_wh_mul2(uint64_t a, uint64_t b, uint64_t *out) {
@@ -8065,14 +8066,24 @@ static bool rt_wh_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
         rt_wh_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "Whisper kernels require a physical CUDA backend");
         return false;
     }
-    if (g_rt_whisper_state.mod && g_rt_whisper_state.owner_ctx == st->cu.ctx) return true;
+    RtWhisperState *ws = (RtWhisperState *)st->wh_state;
+    if (ws && ws->mod && ws->owner_ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         rt_wh_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call WHISPER_PREPARE before CUDA Graph capture");
         return false;
     }
-    memset(&g_rt_whisper_state, 0, sizeof(g_rt_whisper_state));
-    CUresult r = st->cu.cuModuleLoadDataEx(&g_rt_whisper_state.mod, RT_WHISPER_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !g_rt_whisper_state.mod) {
+    if (!ws) {
+        ws = (RtWhisperState *)calloc(1, sizeof(*ws));
+        if (!ws) {
+            rt_wh_err(errcode, "ERR_OOM", errbuf, errsz, "Whisper state allocation failed");
+            return false;
+        }
+        st->wh_state = ws;
+    }
+    if (ws->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(ws->mod);
+    memset(ws, 0, sizeof(*ws));
+    CUresult r = st->cu.cuModuleLoadDataEx(&ws->mod, RT_WHISPER_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !ws->mod) {
         rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(whisper) failed: %d", (int)r);
         return false;
     }
@@ -8103,15 +8114,15 @@ static bool rt_wh_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
         "whisper_pos_advance"
     };
     for (int i = 0; i < RT_WH_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&g_rt_whisper_state.fn[i], g_rt_whisper_state.mod, k_names[i]);
-        if (r != CUDA_SUCCESS || !g_rt_whisper_state.fn[i]) {
-            st->cu.cuModuleUnload(g_rt_whisper_state.mod);
-            memset(&g_rt_whisper_state, 0, sizeof(g_rt_whisper_state));
+        r = st->cu.cuModuleGetFunction(&ws->fn[i], ws->mod, k_names[i]);
+        if (r != CUDA_SUCCESS || !ws->fn[i]) {
+            st->cu.cuModuleUnload(ws->mod);
+            memset(ws, 0, sizeof(*ws));
             rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_names[i], (int)r);
             return false;
         }
     }
-    g_rt_whisper_state.owner_ctx = st->cu.ctx;
+    ws->owner_ctx = st->cu.ctx;
     return true;
 }
 
@@ -8134,7 +8145,8 @@ static int rt_wh_launch(RtState *st, int fn_id, unsigned gx, unsigned gy, unsign
                         void **params, const uint64_t *hs, int nh,
                         char *errcode, char *errbuf, size_t errsz) {
     if (nh > 0 && !rt_cuda_flash_capture_slots(st, hs, nh, errcode, errbuf, errsz)) return -1;
-    CUresult r = st->cu.cuLaunchKernel(g_rt_whisper_state.fn[fn_id], gx, gy, 1u, bx, 1u, 1u,
+    RtWhisperState *ws = (RtWhisperState *)st->wh_state;
+    CUresult r = st->cu.cuLaunchKernel(ws->fn[fn_id], gx, gy, 1u, bx, 1u, 1u,
                                        0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         return rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "whisper kernel %d launch failed: %d", fn_id, (int)r);

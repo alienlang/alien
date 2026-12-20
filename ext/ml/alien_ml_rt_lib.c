@@ -443,13 +443,9 @@ static void ffi_atfork_child(void) {
         memcpy(&g_rt_pg_sess_mu, &fresh, sizeof(fresh));
         g_ffi_fork_state = FFI_FORK_UNUSABLE;
     }
-    if (g_ackpt.mu_init) {
-        if (pthread_mutex_trylock(&g_ackpt.mu) == 0) {
-            bool busy = g_ackpt.writer_busy;
-            pthread_mutex_unlock(&g_ackpt.mu);
-            if (busy) g_ffi_fork_state = FFI_FORK_UNUSABLE;
-        } else {
-            memcpy(&g_ackpt.mu, &fresh, sizeof(fresh));
+    for (int i = 0; i < RT_FFI_MAX_CONTEXTS; ++i) {
+        if (g_ffi_ctxs[i].in_use && g_ffi_ctxs[i].st != NULL &&
+            rt_async_ckpt_fork_check_busy(g_ffi_ctxs[i].st, &fresh)) {
             g_ffi_fork_state = FFI_FORK_UNUSABLE;
         }
     }
@@ -879,6 +875,8 @@ static void ffi_fork_drop_abandoned_ctxs(void) {
             rt_host_pool_drain(st);
             rt_batch_scratch_free(st);
             rt_session_scratch_free(st);
+            rt_async_ckpt_fork_drop(st);
+            rt_session_ext_states_free_host(st);
             free(st->ext_defers);
             free(st->pool.core);
             if (st->dir_fd >= 0) close(st->dir_fd);
@@ -909,7 +907,6 @@ static void ffi_fork_drop_inherited(void) {
     rt_dyn_emb_release_all();
     rt_safetensors_fork_drop_all();
     rt_pg_fork_drop_all();
-    rt_async_ckpt_fork_drop_all();
     ffi_fork_drop_abandoned_ctxs();
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
@@ -18851,6 +18848,894 @@ static void st_w32b_cg_patch_bigo(void) {
     free(b_ok);
 }
 
+typedef struct {
+    int tid;
+    int errs;
+} StAckptMtArg;
+
+static void *st_ackpt_mt_worker(void *varg) {
+    StAckptMtArg *a = (StAckptMtArg *)varg;
+    for (int it = 0; it < 3; ++it) {
+        RtFfiState *st = alien_ml_ffi_gpu_create("cpu", 0, 1);
+        if (!st) { a->errs++; return NULL; }
+        float vals[16];
+        for (int i = 0; i < 16; ++i) vals[i] = (float)(a->tid * 100 + it * 10 + i);
+        uint64_t h = 0;
+        if (alien_ml_ffi_upload_f32(st, vals, 16, &h) != RT_FFI_OK) {
+            a->errs++;
+            (void)alien_ml_ffi_destroy(st);
+            return NULL;
+        }
+        char out[512], cmd[256];
+        uint64_t n = 0;
+        unsigned long long jid = 0;
+        int lid = -1;
+        bool ok = st_rpc(st, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+                  strncmp(out, "OK 1 4096 ", 10) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 2 CKPT_ASYNC_BEGIN mt_%d_%d.ackpt %d 0 1 0 0", a->tid, it, it + 1);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && sscanf(out, "OK 2 %llu", &jid) == 1;
+        snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", jid, (unsigned long long)h);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 4 CKPT_ASYNC_COMMIT %llu", jid);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 4", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 5 CKPT_ASYNC_WAIT %llu", jid);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 5", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 6 CKPT_LOAD_OPEN mt_%d_%d.ackpt", a->tid, it);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && sscanf(out, "OK 6 %d", &lid) == 1 && lid >= 0;
+        snprintf(cmd, sizeof(cmd), "V1 7 CKPT_LOAD_VERIFY %d", lid);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && strstr(out, "verified") != NULL;
+        snprintf(cmd, sizeof(cmd), "V1 8 CKPT_LOAD_CLOSE %d", lid);
+        ok = ok && st_rpc(st, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 8", 4) == 0;
+        if (!ok) a->errs++;
+        if (alien_ml_ffi_destroy(st) != RT_FFI_OK) a->errs++;
+    }
+    return NULL;
+}
+
+static unsigned long long st_proc_vmsize_kb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0ULL;
+    char line[256];
+    unsigned long long kb = 0ULL;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmSize:", 7) == 0) {
+            (void)sscanf(line + 7, "%llu", &kb);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+typedef struct {
+    pthread_mutex_t *mu;
+    _Atomic bool locked;
+    _Atomic bool release;
+} StHoldMutexArg;
+
+static void *st_hold_mutex_worker(void *varg) {
+    StHoldMutexArg *a = (StHoldMutexArg *)varg;
+    pthread_mutex_lock(a->mu);
+    atomic_store_explicit(&a->locked, true, memory_order_release);
+    while (!atomic_load_explicit(&a->release, memory_order_acquire)) {
+        struct timespec sl = { 0, 1000000L }; /* 1 ms */
+        nanosleep(&sl, NULL);
+    }
+    pthread_mutex_unlock(a->mu);
+    return NULL;
+}
+
+typedef struct {
+    RtAsyncCkptState *ackpt;
+    bool cleared;
+} StAckptIdleReleaseArg;
+
+static void *st_ackpt_idle_release_worker(void *varg) {
+    StAckptIdleReleaseArg *a = (StAckptIdleReleaseArg *)varg;
+    struct timespec sl = { 0, 15000000L }; /* 15 ms */
+    nanosleep(&sl, NULL);
+    pthread_mutex_lock(&a->ackpt->mu);
+    a->ackpt->writer_busy = false;
+    a->cleared = true;
+    pthread_cond_broadcast(&a->ackpt->cv_done);
+    pthread_mutex_unlock(&a->ackpt->mu);
+    return NULL;
+}
+
+static void st_multi_session_ext_ownership_cpu(void) {
+    /* 0. Fork-safety pins BEFORE spawning threads: verify rt_async_ckpt_fork_check_busy
+     *    (both writer_busy and locked-mutex trylock arms) and fork-child host cleanup
+     *    (rt_async_ckpt_fork_drop + rt_session_ext_states_free_host, LSan-checked in child). */
+    RtFfiState *sf = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    st_check(sf != NULL, "ext-own cpu fork: create sf");
+    if (sf) {
+        char out[512];
+        uint64_t n = 0;
+        bool prep_ok = st_rpc(sf, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+                       strncmp(out, "OK 1 4096 ", 10) == 0;
+        ffi_lock();
+        RtState *rf = st_w31d_find_rt(sf);
+        RtAsyncCkptState *af = rf ? (RtAsyncCkptState *)rf->ackpt_state : NULL;
+        RtMigState *mgf = rf ? rt_mig_state(rf, true) : NULL;
+        prep_ok = prep_ok && rf != NULL && af != NULL && af->mu_init && mgf != NULL;
+        if (prep_ok) af->writer_busy = true;
+        ffi_unlock();
+
+        /* 0a. Busy writer arm: fork child must mark FFI_FORK_UNUSABLE and refuse create. */
+        bool busy_fork_ok = false;
+        if (prep_ok) {
+            fflush(stdout); fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                alarm(10);
+                RtFfiState *c = alien_ml_ffi_gpu_create("cpu", 0, 1);
+                _exit((c == NULL && strstr(alien_ml_ffi_last_error(), "forked") != NULL) ? 0 : 1);
+            }
+            if (pid > 0) {
+                int w = st_wait_child(pid);
+                busy_fork_ok = WIFEXITED(w) && WEXITSTATUS(w) == 0;
+            }
+            ffi_lock();
+            af->writer_busy = false;
+            ffi_unlock();
+        }
+        st_check(busy_fork_ok, "ext-own cpu fork: writer_busy triggers FFI_FORK_UNUSABLE");
+
+        /* 0b. Idle fork child drops inherited ackpt_state & ext states without leaking (exit(0) runs LSan). */
+        bool drop_fork_ok = false;
+        if (prep_ok) {
+            fflush(stdout); fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                alarm(10);
+                RtFfiState *c = alien_ml_ffi_gpu_create("cpu", 0, 1);
+                int rc = (c != NULL && alien_ml_ffi_destroy(c) == RT_FFI_OK) ? 0 : 1;
+                exit(rc);
+            }
+            if (pid > 0) {
+                int w = st_wait_child(pid);
+                drop_fork_ok = WIFEXITED(w) && WEXITSTATUS(w) == 0;
+            }
+        }
+        st_check(drop_fork_ok, "ext-own cpu fork: idle child drops inherited ackpt & ext states with 0 leaks");
+
+        /* 0c. Locked-mutex trylock arm: another thread holds A->mu across fork() (matching the writer thread);
+         *     fork child must reset A->mu and mark FFI_FORK_UNUSABLE without inverting g_ffi_mu -> A->mu. */
+        bool lock_fork_ok = false;
+        if (prep_ok) {
+            StHoldMutexArg hm = { &af->mu, false, false };
+            pthread_t hth;
+            if (pthread_create(&hth, NULL, st_hold_mutex_worker, &hm) == 0) {
+                while (!atomic_load_explicit(&hm.locked, memory_order_acquire)) {
+                    struct timespec sl = { 0, 1000000L };
+                    nanosleep(&sl, NULL);
+                }
+                fflush(stdout); fflush(stderr);
+                pid_t pid = fork();
+                if (pid == 0) {
+                    alarm(10);
+                    RtFfiState *c = alien_ml_ffi_gpu_create("cpu", 0, 1);
+                    _exit((c == NULL && strstr(alien_ml_ffi_last_error(), "forked") != NULL) ? 0 : 1);
+                }
+                atomic_store_explicit(&hm.release, true, memory_order_release);
+                pthread_join(hth, NULL);
+                if (pid > 0) {
+                    int w = st_wait_child(pid);
+                    lock_fork_ok = WIFEXITED(w) && WEXITSTATUS(w) == 0;
+                }
+            }
+        }
+        st_check(lock_fork_ok, "ext-own cpu fork: locked ackpt mutex resets & triggers FFI_FORK_UNUSABLE");
+        st_check(alien_ml_ffi_destroy(sf) == RT_FFI_OK, "ext-own cpu fork: destroy sf cleanly");
+    }
+
+    /* Direct host-free helper check over all 13 lazy extension state slots. */
+    {
+        RtState *tmp_st = (RtState *)calloc(1, sizeof(*tmp_st));
+        bool cleared = (tmp_st != NULL);
+        if (tmp_st) {
+            void **slots[13] = {
+                &tmp_st->scale8_state, &tmp_st->q3ep_state, &tmp_st->q3vl_state, &tmp_st->ds_state,
+                &tmp_st->km_state, &tmp_st->l4_state, &tmp_st->mx_state, &tmp_st->mw_state,
+                &tmp_st->wh_state, &tmp_st->tts_state, &tmp_st->omni_state, &tmp_st->ot_state,
+                &tmp_st->mig_state
+            };
+            for (int i = 0; i < 13; ++i) {
+                *slots[i] = calloc(1, 16);
+                if (!*slots[i]) cleared = false;
+            }
+            rt_session_ext_states_free_host(tmp_st);
+            for (int i = 0; i < 13; ++i) {
+                if (*slots[i] != NULL) cleared = false;
+            }
+            free(tmp_st);
+        }
+        st_check(cleared, "ext-own cpu: rt_session_ext_states_free_host clears all 13 ext slots");
+    }
+
+    /* 1. Interleaved CPU multi-session CKPT_ASYNC isolation + process-wide tmp-tag monotonicity:
+     *    destroying S2 while S1 is mid-staging must preserve S1's pinned buffer, staging state,
+     *    and readers without leaking, while g_ackpt_tmp_seq advances across sessions. */
+    RtFfiState *s1 = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    RtFfiState *s2 = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    st_check(s1 != NULL && s2 != NULL, "ext-own cpu: create s1 and s2");
+    if (s1 && s2) {
+        float v1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        float v2[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+        uint64_t h1 = 0, h2 = 0;
+        char out[512], cmd[256];
+        uint64_t n = 0;
+        unsigned long long j1 = 0, j2 = 0;
+        int lid1 = -1, lid2 = -1;
+        unsigned long long seq0 = atomic_load_explicit(&g_ackpt_tmp_seq, memory_order_relaxed);
+        bool ok = alien_ml_ffi_upload_f32(s1, v1, 8, &h1) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(s2, v2, 8, &h2) == RT_FFI_OK;
+        ok = ok && st_rpc(s1, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+             strncmp(out, "OK 1 4096 ", 10) == 0;
+        ok = ok && st_rpc(s1, "V1 2 CKPT_ASYNC_BEGIN s1_iso.ackpt 1 0 1 0 0", out, sizeof(out), &n) == RT_FFI_OK &&
+             sscanf(out, "OK 2 %llu", &j1) == 1;
+        snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", j1, (unsigned long long)h1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+        /* S2 runs its own full async checkpoint cycle + reader while S1 is mid-staging, then destroys. */
+        ok = ok && st_rpc(s2, "V1 1 CKPT_ASYNC_INIT 8192", out, sizeof(out), &n) == RT_FFI_OK &&
+             strncmp(out, "OK 1 8192 ", 10) == 0;
+        ok = ok && st_rpc(s2, "V1 2 CKPT_ASYNC_BEGIN s2_iso.ackpt 2 0 1 0 0", out, sizeof(out), &n) == RT_FFI_OK &&
+             sscanf(out, "OK 2 %llu", &j2) == 1;
+        snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", j2, (unsigned long long)h2);
+        ok = ok && st_rpc(s2, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 4 CKPT_ASYNC_COMMIT %llu", j2);
+        ok = ok && st_rpc(s2, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 4", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 5 CKPT_ASYNC_WAIT %llu", j2);
+        ok = ok && st_rpc(s2, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 5", 4) == 0;
+        unsigned long long seq1 = atomic_load_explicit(&g_ackpt_tmp_seq, memory_order_relaxed);
+        ok = ok && (seq1 == seq0 + 1ULL);
+        ok = ok && st_rpc(s2, "V1 6 CKPT_LOAD_OPEN s2_iso.ackpt", out, sizeof(out), &n) == RT_FFI_OK &&
+             sscanf(out, "OK 6 %d", &lid2) == 1 && lid2 >= 0;
+        ok = ok && alien_ml_ffi_destroy(s2) == RT_FFI_OK;
+        s2 = NULL;
+        /* S1 must still hold pinned_cap==4096 and complete its mid-flight staging job cleanly. */
+        ok = ok && st_rpc(s1, "V1 10 CKPT_ASYNC_STAT", out, sizeof(out), &n) == RT_FFI_OK &&
+             strncmp(out, "OK 10 4096 ", 11) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 11 CKPT_ASYNC_COMMIT %llu", j1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 11", 5) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 12 CKPT_ASYNC_WAIT %llu", j1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 12", 5) == 0;
+        unsigned long long seq2 = atomic_load_explicit(&g_ackpt_tmp_seq, memory_order_relaxed);
+        ok = ok && (seq2 == seq0 + 2ULL);
+        /* Also verify the synchronous commit path (sync_mode=1) advances g_ackpt_tmp_seq. */
+        unsigned long long j3 = 0;
+        ok = ok && st_rpc(s1, "V1 16 CKPT_ASYNC_BEGIN s1_sync.ackpt 3 0 1 1 0", out, sizeof(out), &n) == RT_FFI_OK &&
+             sscanf(out, "OK 16 %llu", &j3) == 1;
+        snprintf(cmd, sizeof(cmd), "V1 17 CKPT_ASYNC_ADD %llu w %llu", j3, (unsigned long long)h1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 17", 5) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 18 CKPT_ASYNC_COMMIT %llu", j3);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 18", 5) == 0;
+        unsigned long long seq3 = atomic_load_explicit(&g_ackpt_tmp_seq, memory_order_relaxed);
+        ok = ok && (seq3 == seq0 + 3ULL);
+        ok = ok && st_rpc(s1, "V1 13 CKPT_LOAD_OPEN s1_iso.ackpt", out, sizeof(out), &n) == RT_FFI_OK &&
+             sscanf(out, "OK 13 %d", &lid1) == 1 && lid1 >= 0;
+        snprintf(cmd, sizeof(cmd), "V1 14 CKPT_LOAD_VERIFY %d", lid1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strstr(out, "verified") != NULL;
+        snprintf(cmd, sizeof(cmd), "V1 15 CKPT_LOAD_CLOSE %d", lid1);
+        ok = ok && st_rpc(s1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 15", 5) == 0;
+        st_check(ok, "ext-own cpu: S2 CKPT_ASYNC cycle + destroy leaves S1 intact & g_ackpt_tmp_seq monotonic");
+    }
+    if (s2) (void)alien_ml_ffi_destroy(s2);
+    if (s1) (void)alien_ml_ffi_destroy(s1);
+
+    /* 2. Wait-for-idle-writer before pinned realloc (rt_ackpt_alloc_pinned must block until writer_busy clears). */
+    RtFfiState *sw = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    st_check(sw != NULL, "ext-own cpu: create sw for pinned realloc wait check");
+    if (sw) {
+        char out[512], ec[64] = {0}, eb[256] = {0};
+        uint64_t n = 0;
+        bool ok = st_rpc(sw, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+                  strncmp(out, "OK 1 4096 ", 10) == 0;
+        ffi_lock();
+        RtState *rw = st_w31d_find_rt(sw);
+        RtAsyncCkptState *aw = rw ? (RtAsyncCkptState *)rw->ackpt_state : NULL;
+        if (ok && aw && aw->mu_init) {
+            pthread_mutex_lock(&aw->mu);
+            aw->writer_busy = true;
+            pthread_mutex_unlock(&aw->mu);
+            StAckptIdleReleaseArg rel = { aw, false };
+            pthread_t rel_th;
+            if (pthread_create(&rel_th, NULL, st_ackpt_idle_release_worker, &rel) == 0) {
+                bool alloc_ok = rt_ackpt_alloc_pinned(rw, aw, 8192u, ec, eb, sizeof(eb));
+                pthread_mutex_lock(&aw->mu);
+                bool idle_now = !aw->writer_busy && rel.cleared;
+                pthread_mutex_unlock(&aw->mu);
+                pthread_join(rel_th, NULL);
+                ok = alloc_ok && idle_now && aw->pinned_cap == 8192u;
+            } else {
+                pthread_mutex_lock(&aw->mu);
+                aw->writer_busy = false;
+                pthread_mutex_unlock(&aw->mu);
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        ffi_unlock();
+        st_check(ok, "ext-own cpu: rt_ackpt_alloc_pinned waits for active writer to go idle before realloc");
+        st_check(alien_ml_ffi_destroy(sw) == RT_FFI_OK, "ext-own cpu: destroy sw cleanly");
+    }
+
+    /* 3. Writer-thread join pin: destroy sessions immediately after CKPT_ASYNC_COMMIT (without WAIT)
+     *    so rt_async_ckpt_shutdown must wait + join its per-session writer before destroying mu/cv and freeing A.
+     *    Unjoined joinable pthreads permanently leak their 8 MiB mmap stacks in VmSize across cycles. */
+    {
+        bool join_ok = true;
+        unsigned long long vm0 = 0ULL;
+        for (int it = 0; it < 17 && join_ok; ++it) {
+            if (it == 1) vm0 = st_proc_vmsize_kb();
+            RtFfiState *sj = alien_ml_ffi_gpu_create("cpu", 0, 1);
+            if (!sj) { join_ok = false; break; }
+            float vals[64];
+            for (int i = 0; i < 64; ++i) vals[i] = (float)(it + i);
+            uint64_t h = 0, n = 0;
+            unsigned long long jid = 0;
+            char out[512], cmd[256];
+            join_ok = alien_ml_ffi_upload_f32(sj, vals, 64, &h) == RT_FFI_OK &&
+                      st_rpc(sj, "V1 1 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+                      strncmp(out, "OK 1 4096 ", 10) == 0;
+            snprintf(cmd, sizeof(cmd), "V1 2 CKPT_ASYNC_BEGIN join_%d.ackpt %d 0 1 0 0", it, it + 1);
+            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && sscanf(out, "OK 2 %llu", &jid) == 1;
+            snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", jid, (unsigned long long)h);
+            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+            snprintf(cmd, sizeof(cmd), "V1 4 CKPT_ASYNC_COMMIT %llu", jid);
+            join_ok = join_ok && st_rpc(sj, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 4", 4) == 0;
+            if (alien_ml_ffi_destroy(sj) != RT_FFI_OK) join_ok = false;
+        }
+        unsigned long long vm1 = st_proc_vmsize_kb();
+        if (vm0 > 0ULL && vm1 > 0ULL && vm1 > vm0 + 32768ULL) join_ok = false;
+        st_check(join_ok, "ext-own cpu: destroy joins active per-session CKPT_ASYNC writer cleanly");
+    }
+
+    /* 4. Multi-threaded per-session CKPT_ASYNC isolation across two client threads and independent writers. */
+    pthread_t th[2];
+    StAckptMtArg args[2] = {{0, 0}, {1, 0}};
+    bool th_ok = pthread_create(&th[0], NULL, st_ackpt_mt_worker, &args[0]) == 0 &&
+                 pthread_create(&th[1], NULL, st_ackpt_mt_worker, &args[1]) == 0;
+    if (th_ok) {
+        pthread_join(th[0], NULL);
+        pthread_join(th[1], NULL);
+    }
+    st_check(th_ok && args[0].errs == 0 && args[1].errs == 0,
+             "ext-own cpu: multi-threaded CKPT_ASYNC across 2 sessions completes cleanly");
+}
+
+static CUresult (*g_st_ext_orig_mod_load)(CUmodule *, const void *, unsigned int, CUjit_option *, void **) = NULL;
+static CUresult (*g_st_ext_orig_mod_unload)(CUmodule) = NULL;
+static CUresult (*g_st_ext_orig_mem_free)(CUdeviceptr) = NULL;
+static int g_st_ext_mod_loads = 0;
+static int g_st_ext_mod_unloads = 0;
+static int g_st_ext_mem_frees = 0;
+static CUmodule g_st_ext_poison_mods[16];
+static int g_st_ext_poison_nmods = 0;
+static CUdeviceptr g_st_ext_poison_awq[4];
+static int g_st_ext_poison_nawq = 0;
+static int g_st_ext_poison_hits = 0;
+
+static CUresult st_ext_count_mod_load(CUmodule *m, const void *img, unsigned int nopt,
+                                      CUjit_option *opts, void **vals) {
+    g_st_ext_mod_loads++;
+    return g_st_ext_orig_mod_load ? g_st_ext_orig_mod_load(m, img, nopt, opts, vals) : CUDA_SUCCESS;
+}
+
+static CUresult st_ext_count_mod_unload(CUmodule m) {
+    g_st_ext_mod_unloads++;
+    return g_st_ext_orig_mod_unload ? g_st_ext_orig_mod_unload(m) : CUDA_SUCCESS;
+}
+
+static CUresult st_ext_count_mem_free(CUdeviceptr p) {
+    g_st_ext_mem_frees++;
+    return g_st_ext_orig_mem_free ? g_st_ext_orig_mem_free(p) : CUDA_SUCCESS;
+}
+
+static CUresult st_ext_fail_event_create(CUevent *ev, unsigned int flags) {
+    (void)ev; (void)flags;
+    return (CUresult)1;
+}
+
+static CUresult st_ext_track_poison_unload(CUmodule m) {
+    for (int i = 0; i < g_st_ext_poison_nmods; ++i) {
+        if (g_st_ext_poison_mods[i] == m) {
+            g_st_ext_poison_hits++;
+            return CUDA_SUCCESS;
+        }
+    }
+    return g_st_ext_orig_mod_unload ? g_st_ext_orig_mod_unload(m) : CUDA_SUCCESS;
+}
+
+static CUresult st_ext_track_poison_free(CUdeviceptr p) {
+    for (int i = 0; i < g_st_ext_poison_nawq; ++i) {
+        if (g_st_ext_poison_awq[i] == p) {
+            g_st_ext_poison_hits++;
+            return CUDA_SUCCESS;
+        }
+    }
+    return g_st_ext_orig_mem_free ? g_st_ext_orig_mem_free(p) : CUDA_SUCCESS;
+}
+
+static void st_multi_session_ext_ownership_cuda(void) {
+    /* 1. Multi-session XFORM_SWIGLU_FWD (rt_xf_hot_cache -> per-session st->cu.xform_hot_fn). */
+    RtFfiState *x1 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    RtFfiState *x2 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    st_check(x1 != NULL && x2 != NULL, "ext-own cuda: create xform sessions x1 and x2");
+    if (x1 && x2) {
+        float buf[16];
+        for (int i = 0; i < 16; ++i) buf[i] = (float)(i + 1);
+        uint64_t g1 = 0, u1 = 0, y1 = 0, g2 = 0, u2 = 0, y2 = 0;
+        char cmd[256], out[512];
+        uint64_t n = 0;
+        bool ok = alien_ml_ffi_upload_f32(x1, buf, 16, &g1) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(x1, buf, 16, &u1) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(x1, buf, 16, &y1) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(x2, buf, 16, &g2) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(x2, buf, 16, &u2) == RT_FFI_OK &&
+                  alien_ml_ffi_upload_f32(x2, buf, 16, &y2) == RT_FFI_OK;
+        snprintf(cmd, sizeof(cmd), "V1 1 XFORM_SWIGLU_FWD %llu %llu %llu 1 16 16",
+                 (unsigned long long)g1, (unsigned long long)u1, (unsigned long long)y1);
+        ok = ok && st_rpc(x1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 1", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "V1 2 XFORM_SWIGLU_FWD %llu %llu %llu 1 16 16",
+                 (unsigned long long)g2, (unsigned long long)u2, (unsigned long long)y2);
+        ok = ok && st_rpc(x2, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 2", 4) == 0;
+        /* S1 must still launch vectorized alien_xf_swiglu_fwd_v4 after S2 loaded its own xform_mod. */
+        snprintf(cmd, sizeof(cmd), "V1 3 XFORM_SWIGLU_FWD %llu %llu %llu 1 16 16",
+                 (unsigned long long)g1, (unsigned long long)u1, (unsigned long long)y1);
+        ok = ok && st_rpc(x1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+        ok = ok && alien_ml_ffi_destroy(x2) == RT_FFI_OK;
+        x2 = NULL;
+        /* And S1 must still launch cleanly after S2 has been destroyed. */
+        snprintf(cmd, sizeof(cmd), "V1 4 XFORM_SWIGLU_FWD %llu %llu %llu 1 16 16",
+                 (unsigned long long)g1, (unsigned long long)u1, (unsigned long long)y1);
+        ok = ok && st_rpc(x1, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 4", 4) == 0;
+        st_check(ok, "ext-own cuda: XFORM_SWIGLU_FWD hot kernels isolated across concurrent sessions & destroy");
+    }
+    if (x2) (void)alien_ml_ffi_destroy(x2);
+    if (x1) (void)alien_ml_ffi_destroy(x1);
+
+    /* 2. Multi-session SCALE8_PREPARE + CKPT_ASYNC_INIT surviving unrelated CPU & CUDA session teardown. */
+    RtFfiState *s1 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    st_check(s1 != NULL, "ext-own cuda: create scale8/ackpt session s1");
+    if (s1) {
+        char out[512];
+        uint64_t n = 0;
+        bool ok = st_rpc(s1, "V1 1 SCALE8_PREPARE", out, sizeof(out), &n) == RT_FFI_OK &&
+                  strncmp(out, "OK 1", 4) == 0 &&
+                  st_rpc(s1, "V1 2 CKPT_ASYNC_INIT 4096", out, sizeof(out), &n) == RT_FFI_OK &&
+                  strncmp(out, "OK 2 4096 ", 10) == 0;
+        RtFfiState *scpu = alien_ml_ffi_gpu_create("cpu", -1, 1);
+        ok = ok && scpu != NULL && alien_ml_ffi_destroy(scpu) == RT_FFI_OK;
+        RtFfiState *s2 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+        ok = ok && s2 != NULL &&
+             st_rpc(s2, "V1 1 SCALE8_PREPARE", out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 1", 4) == 0 &&
+             st_rpc(s2, "V1 2 CKPT_ASYNC_INIT 8192", out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 2 8192 ", 10) == 0 &&
+             alien_ml_ffi_destroy(s2) == RT_FFI_OK;
+        ffi_lock();
+        RtState *r1 = st_w31d_find_rt(s1);
+        RtScale8Mod *m1 = r1 ? (RtScale8Mod *)r1->scale8_state : NULL;
+        RtAsyncCkptState *a1 = r1 ? (RtAsyncCkptState *)r1->ackpt_state : NULL;
+        ok = ok && m1 != NULL && m1->mod != NULL && m1->ctx == r1->cu.ctx &&
+             a1 != NULL && a1->cuda_ready && a1->copy_stream != NULL && a1->pinned_cap == 4096u;
+        ffi_unlock();
+        ok = ok && st_rpc(s1, "V1 3 CKPT_ASYNC_STAT", out, sizeof(out), &n) == RT_FFI_OK &&
+             strncmp(out, "OK 3 4096 ", 10) == 0;
+        st_check(ok, "ext-own cuda: SCALE8_PREPARE & CKPT_ASYNC_INIT survive unrelated CPU/CUDA destroy with 0 leaks");
+        st_check(alien_ml_ffi_destroy(s1) == RT_FFI_OK, "ext-own cuda: destroy s1 cleanly");
+    }
+
+    /* 3. White-box per-session module, ensure fast-path, SV_W4_MODE polarity, AWQ scratch,
+     *    poisoned teardown quarantine, and real production-lifecycle singleton owner guards. */
+    RtFfiState *m1 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    RtFfiState *m2 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    st_check(m1 != NULL && m2 != NULL, "ext-own cuda wb: create m1 and m2");
+    if (m1 && m2) {
+        char ec[64] = {0}, eb[256] = {0}, pay[256] = {0};
+        ffi_lock();
+        RtState *r1 = st_w31d_find_rt(m1);
+        RtState *r2 = st_w31d_find_rt(m2);
+        bool wb_ok = (r1 != NULL && r2 != NULL);
+        if (wb_ok) {
+            bool saved_m1 = r1->cu.is_mock, saved_m2 = r2->cu.is_mock;
+            char saved_arch1[16], saved_arch2[16];
+            memcpy(saved_arch1, r1->sm_arch, sizeof(saved_arch1));
+            memcpy(saved_arch2, r2->sm_arch, sizeof(saved_arch2));
+            r1->cu.is_mock = false;
+            r2->cu.is_mock = false;
+            snprintf(r1->sm_arch, sizeof(r1->sm_arch), "sm_80");
+            snprintf(r2->sm_arch, sizeof(r2->sm_arch), "sm_80");
+
+            /* Bind each session's CUDA context before invoking driver APIs directly in white-box checks. */
+            if (r1->cu.cuCtxSetCurrent && r1->cu.ctx) (void)r1->cu.cuCtxSetCurrent(r1->cu.ctx);
+            bool sv1 = rt_sv_ensure_module(r1, ec, eb, sizeof(eb));
+            bool sc1 = rt_scale8_ensure_mod(r1, ec, eb, sizeof(eb));
+            bool awq1 = rt_awq_ensure_buf(r1, &r1->cu.awq_qw_buf, &r1->cu.awq_qw_alloc, 256u) &&
+                        rt_awq_ensure_buf(r1, &r1->cu.awq_xperm_buf, &r1->cu.awq_xperm_alloc, 256u);
+            bool eng1 = rt_q3ep_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_q3vl_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_ds_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_km_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_l4_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_mx_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_mw_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_wh_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_tts_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_omni_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                        rt_ot_ensure_module(r1, ec, eb, sizeof(eb));
+
+            /* Second ensure call on all 13 loaded modules must hit fast path with 0 extra module loads. */
+            g_st_ext_orig_mod_load = r1->cu.cuModuleLoadDataEx;
+            g_st_ext_mod_loads = 0;
+            r1->cu.cuModuleLoadDataEx = st_ext_count_mod_load;
+            bool fast_ok = rt_sv_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_scale8_ensure_mod(r1, ec, eb, sizeof(eb)) &&
+                           rt_q3ep_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_q3vl_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_ds_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_km_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_l4_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_mx_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_mw_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_wh_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_tts_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_omni_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           rt_ot_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                           g_st_ext_mod_loads == 0;
+            r1->cu.cuModuleLoadDataEx = g_st_ext_orig_mod_load;
+
+            if (r2->cu.cuCtxSetCurrent && r2->cu.ctx) (void)r2->cu.cuCtxSetCurrent(r2->cu.ctx);
+            bool sv2 = rt_sv_ensure_module(r2, ec, eb, sizeof(eb));
+            bool sc2 = rt_scale8_ensure_mod(r2, ec, eb, sizeof(eb));
+            bool awq2 = rt_awq_ensure_buf(r2, &r2->cu.awq_qw_buf, &r2->cu.awq_qw_alloc, 256u) &&
+                        rt_awq_ensure_buf(r2, &r2->cu.awq_xperm_buf, &r2->cu.awq_xperm_alloc, 256u);
+            bool eng2 = rt_q3ep_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_q3vl_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_ds_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_km_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_l4_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_mx_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_mw_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_wh_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_tts_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_omni_ensure_module(r2, ec, eb, sizeof(eb)) &&
+                        rt_ot_ensure_module(r2, ec, eb, sizeof(eb));
+
+            /* Serve ext: per-session sv_mod + real SV_W4_MODE polarity across all 5 modes. */
+            bool sv_ok = sv1 && sv2 && sc1 && sc2 &&
+                         r1->cu.sv_mod != NULL && r2->cu.sv_mod != NULL && r1->cu.sv_mod != r2->cu.sv_mod &&
+                         !r1->cu.sv_gemv_off && !r1->cu.sv_tc_off && !r1->cu.sv_tc_all &&
+                         rt_sv_w4_use_tc(r1, 256u, 4096u, 4u) && !rt_sv_w4_use_tc(r1, 64u, 4096u, 4u);
+            {
+                char *t_l3[4]    = { (char *)"V1", (char *)"1", (char *)"SV_W4_MODE", (char *)"l3" };
+                char *t_gemv[4]  = { (char *)"V1", (char *)"2", (char *)"SV_W4_MODE", (char *)"gemv" };
+                char *t_slice[4] = { (char *)"V1", (char *)"3", (char *)"SV_W4_MODE", (char *)"slice" };
+                char *t_tcall[4] = { (char *)"V1", (char *)"4", (char *)"SV_W4_MODE", (char *)"tcall" };
+                char *t_tc[4]    = { (char *)"V1", (char *)"5", (char *)"SV_W4_MODE", (char *)"tc" };
+                sv_ok = sv_ok && rt_cuda_serve_try_dispatch(r1, "SV_W4_MODE", t_l3, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                        r1->cu.sv_gemv_off && !r2->cu.sv_gemv_off;
+                sv_ok = sv_ok && rt_cuda_serve_try_dispatch(r1, "SV_W4_MODE", t_gemv, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                        !r1->cu.sv_gemv_off;
+                sv_ok = sv_ok && rt_cuda_serve_try_dispatch(r1, "SV_W4_MODE", t_slice, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                        r1->cu.sv_tc_off && !r1->cu.sv_tc_all &&
+                        !rt_sv_w4_use_tc(r1, 256u, 4096u, 4u) && rt_sv_w4_use_tc(r2, 256u, 4096u, 4u);
+                sv_ok = sv_ok && rt_cuda_serve_try_dispatch(r1, "SV_W4_MODE", t_tcall, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                        r1->cu.sv_tc_all &&
+                        rt_sv_w4_use_tc(r1, 64u, 4096u, 4u) && !rt_sv_w4_use_tc(r2, 64u, 4096u, 4u);
+                sv_ok = sv_ok && rt_cuda_serve_try_dispatch(r1, "SV_W4_MODE", t_tc, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                        !r1->cu.sv_tc_off && !r1->cu.sv_tc_all &&
+                        rt_sv_w4_use_tc(r1, 256u, 4096u, 4u) && !rt_sv_w4_use_tc(r1, 64u, 4096u, 4u);
+            }
+
+            /* AWQ scratch: per-session device pointers freed on rt_cuda_shutdown. */
+            bool awq_ok = awq1 && awq2 &&
+                          r1->cu.awq_qw_buf != r2->cu.awq_qw_buf && r1->cu.awq_xperm_buf != r2->cu.awq_xperm_buf;
+
+            /* All 11 per-session model module engines + scale8 + mig_state. */
+            bool eng_ok = eng1 && eng2 &&
+                          r1->scale8_state != r2->scale8_state &&
+                          r1->q3ep_state != r2->q3ep_state && r1->q3vl_state != r2->q3vl_state &&
+                          r1->ds_state   != r2->ds_state   && r1->km_state   != r2->km_state &&
+                          r1->l4_state   != r2->l4_state   && r1->mx_state   != r2->mx_state &&
+                          r1->mw_state   != r2->mw_state   && r1->wh_state   != r2->wh_state &&
+                          r1->tts_state  != r2->tts_state  && r1->omni_state != r2->omni_state &&
+                          r1->ot_state   != r2->ot_state;
+            RtMigState *mg1 = rt_mig_state(r1, true);
+            if (mg1) mg1->pages_reclaimed = 42u;
+            eng_ok = eng_ok && mg1 != NULL && r2->mig_state == NULL;
+
+            g_st_ext_orig_mod_unload = r1->cu.cuModuleUnload;
+            g_st_ext_orig_mem_free = r1->cu.cuMemFree_v2;
+            g_st_ext_mod_unloads = 0;
+            g_st_ext_mem_frees = 0;
+            r1->cu.cuModuleUnload = st_ext_count_mod_unload;
+            r2->cu.cuModuleUnload = st_ext_count_mod_unload;
+            r1->cu.cuMemFree_v2 = st_ext_count_mem_free;
+            r2->cu.cuMemFree_v2 = st_ext_count_mem_free;
+
+            /* Owner-guarded singletons: g_ep8t and g_nccl_pack through REAL production init/ensure/dispatch/shutdown
+             * paths; g_kvx through unowned and seeded-owner dispatch/guard paths. */
+            RtKvXferState sv_kvx = g_kvx;
+            RtEp8tState sv_ep8t = g_ep8t;
+            RtNcclPackState sv_pk = g_nccl_pack;
+            memset(&g_kvx, 0, sizeof(g_kvx));
+            memset(&g_ep8t, 0, sizeof(g_ep8t));
+            memset(&g_nccl_pack, 0, sizeof(g_nccl_pack));
+
+            /* A. Real g_ep8t production lifecycle and unowned/owner/foreign dispatch and teardown checks. */
+            char *t_ep_cs[4]   = { (char *)"V1", (char *)"1", (char *)"EP8T_COMM_STATS", (char *)"1" };
+            char *t_ep_cs0[4]  = { (char *)"V1", (char *)"1", (char *)"EP8T_COMM_STATS", (char *)"0" };
+            char *t_ep_prep[3] = { (char *)"V1", (char *)"2", (char *)"EP8T_PREPARE" };
+            char *t_ep_rel[3]  = { (char *)"V1", (char *)"3", (char *)"EP8T_RELEASE_CACHES" };
+            /* Unowned g_ep8t must allow EP8T_COMM_STATS from r2 (not return ERR_BUSY). */
+            ec[0] = '\0';
+            pay[0] = '\0';
+            bool ep8t_ok = rt_cuda_ep8t_try_dispatch(r2, "EP8T_COMM_STATS", t_ep_cs0, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                           ec[0] == '\0' && strcmp(pay, "0.000000 0 0") == 0 && g_ep8t.owner == NULL;
+            if (r1->cu.cuCtxSetCurrent && r1->cu.ctx) (void)r1->cu.cuCtxSetCurrent(r1->cu.ctx);
+            ep8t_ok = ep8t_ok && rt_ep8t_ensure_module(r1, ec, eb, sizeof(eb)) &&
+                      g_ep8t.owner == r1 && g_ep8t.mod != NULL;
+            g_st_ext_mod_loads = 0;
+            r1->cu.cuModuleLoadDataEx = st_ext_count_mod_load;
+            ep8t_ok = ep8t_ok && rt_ep8t_ensure_module(r1, ec, eb, sizeof(eb)) && g_st_ext_mod_loads == 0;
+            r1->cu.cuModuleLoadDataEx = g_st_ext_orig_mod_load;
+            CUdeviceptr p_lx = 0, p_rc = 0;
+            g_ep8t.plans[0].valid = true;
+            g_ep8t.plans[0].has_cache = true;
+            g_ep8t.plans[0].has_comm_cache = false; /* idle comm cache released by EP8T_PREPARE */
+            ep8t_ok = ep8t_ok &&
+                      rt_ep8t_buf_ensure(r1, &g_ep8t.plans[0].c_local_x, 256u, &p_lx) &&
+                      rt_ep8t_buf_ensure(r1, &g_ep8t.plans[0].c_recv, 256u, &p_rc);
+            g_ep8t.a2a_ms = 5.5;
+            g_ep8t.a2a_bytes = 1234u;
+            g_ep8t.a2a_calls = 7u;
+            ec[0] = '\0';
+            pay[0] = '\0';
+            ep8t_ok = ep8t_ok &&
+                      rt_cuda_ep8t_try_dispatch(r1, "EP8T_COMM_STATS", t_ep_cs0, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                      ec[0] == '\0' && strcmp(pay, "5.500000 1234 7") == 0;
+
+            if (r2->cu.cuCtxSetCurrent && r2->cu.ctx) (void)r2->cu.cuCtxSetCurrent(r2->cu.ctx);
+            int r2_pool_before = r2->cu_pool_len;
+            ec[0] = '\0';
+            ep8t_ok = ep8t_ok &&
+                      rt_cuda_ep8t_try_dispatch(r2, "EP8T_COMM_STATS", t_ep_cs, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 &&
+                      strcmp(ec, "ERR_BUSY") == 0 && g_ep8t.a2a_calls == 7u && g_ep8t.a2a_bytes == 1234u;
+            ec[0] = '\0';
+            ep8t_ok = ep8t_ok &&
+                      rt_cuda_ep8t_try_dispatch(r2, "EP8T_PREPARE", t_ep_prep, 3, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 &&
+                      strcmp(ec, "ERR_BUSY") == 0 && g_ep8t.plans[0].c_recv.ptr == p_rc && r2->cu_pool_len == r2_pool_before;
+            ec[0] = '\0';
+            ep8t_ok = ep8t_ok &&
+                      rt_cuda_ep8t_try_dispatch(r2, "EP8T_RELEASE_CACHES", t_ep_rel, 3, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 &&
+                      strcmp(ec, "ERR_BUSY") == 0 && g_ep8t.plans[0].c_local_x.ptr == p_lx && r2->cu_pool_len == r2_pool_before;
+            ec[0] = '\0';
+            ep8t_ok = ep8t_ok && !rt_ep8t_ensure_module(r2, ec, eb, sizeof(eb)) && strcmp(ec, "ERR_BUSY") == 0;
+            int u_ep_before = g_st_ext_mod_unloads;
+            rt_ep8t_shutdown(r2);
+            ep8t_ok = ep8t_ok && g_st_ext_mod_unloads == u_ep_before && g_ep8t.owner == r1 && g_ep8t.mod != NULL;
+            if (r1->cu.cuCtxSetCurrent && r1->cu.ctx) (void)r1->cu.cuCtxSetCurrent(r1->cu.ctx);
+            rt_ep8t_shutdown(r1);
+            ep8t_ok = ep8t_ok && g_st_ext_mod_unloads == u_ep_before + 1 && g_ep8t.mod == NULL && g_ep8t.owner == NULL;
+
+            /* B. Real g_nccl_pack production lifecycle (both success path and event-create failure path)
+             *    plus rt_nccl_pack_upload_cap owner check. */
+            if (r1->cu.cuCtxSetCurrent && r1->cu.ctx) (void)r1->cu.cuCtxSetCurrent(r1->cu.ctx);
+            rt_nccl_pack_init(r1);
+            bool pk_ok = g_nccl_pack.tried && g_nccl_pack.usable && g_nccl_pack.owner == r1 && g_nccl_pack.mod != NULL;
+            pk_ok = pk_ok && rt_nccl_pack_ensure(r1) && rt_nccl_pack_capture_ready(r1);
+            uint64_t up_word = 0x12345678ULL;
+            pk_ok = pk_ok && rt_nccl_pack_upload_cap(r1, g_nccl_pack.dev_desc, &up_word, sizeof(up_word)) == 1;
+            if (r2->cu.cuCtxSetCurrent && r2->cu.ctx) (void)r2->cu.cuCtxSetCurrent(r2->cu.ctx);
+            pk_ok = pk_ok && !rt_nccl_pack_ensure(r2) && !rt_nccl_pack_capture_ready(r2) &&
+                    rt_nccl_pack_upload_cap(r2, g_nccl_pack.dev_desc, &up_word, sizeof(up_word)) == 0;
+            int u_pk_before = g_st_ext_mod_unloads;
+            rt_nccl_opt_shutdown(r2);
+            pk_ok = pk_ok && g_st_ext_mod_unloads == u_pk_before && g_nccl_pack.owner == r1 && g_nccl_pack.mod != NULL;
+            if (r1->cu.cuCtxSetCurrent && r1->cu.ctx) (void)r1->cu.cuCtxSetCurrent(r1->cu.ctx);
+            rt_nccl_opt_shutdown(r1);
+            pk_ok = pk_ok && g_st_ext_mod_unloads == u_pk_before + 1 && g_nccl_pack.mod == NULL && g_nccl_pack.owner == NULL;
+
+            /* Failure path inside rt_nccl_pack_init must still assign pk->owner = st so foreign shutdown cannot reset tried. */
+            CUresult (*orig_ev_create)(CUevent *, unsigned int) = r1->cu.cuEventCreate;
+            r1->cu.cuEventCreate = st_ext_fail_event_create;
+            rt_nccl_pack_init(r1);
+            r1->cu.cuEventCreate = orig_ev_create;
+            pk_ok = pk_ok && g_nccl_pack.tried && !g_nccl_pack.usable && g_nccl_pack.owner == r1;
+            rt_nccl_opt_shutdown(r2);
+            pk_ok = pk_ok && g_nccl_pack.tried && g_nccl_pack.owner == r1;
+            rt_nccl_opt_shutdown(r1);
+            pk_ok = pk_ok && !g_nccl_pack.tried && g_nccl_pack.owner == NULL;
+
+            /* C. g_kvx unowned and foreign-owner checks across cleanup, ensure_init, release_staging,
+             *    recv_poll, recv_commit, mig_recv_commit, and LLAMA3_KV_INFO dispatch. */
+            char *kv_args[2] = { (char *)"0", (char *)"0" };
+            char *t_kv_info[3] = { (char *)"V1", (char *)"4", (char *)"LLAMA3_KV_INFO" };
+            /* Unowned g_kvx must allow LLAMA3_KV_INFO with the all-zero reply (not return ERR_BUSY). */
+            ec[0] = '\0';
+            pay[0] = '\0';
+            bool kvx_ok = rt_kvx_try_dispatch(r2, "LLAMA3_KV_INFO", t_kv_info, 3, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1 &&
+                          ec[0] == '\0' && strcmp(pay, "0 0 0 0") == 0;
+            g_kvx.ready = true;
+            g_kvx.owner = r1;
+            g_kvx.ctx = r1->cu.ctx;
+            g_kvx.mod = (CUmodule)(uintptr_t)0xA001u;
+            g_kvx.stage_buf = (CUdeviceptr)0xA005u;
+            g_kvx.stage_cap = 256u;
+            g_kvx.async_pending = true;
+            int u_kvx_before = g_st_ext_mod_unloads;
+            int f_kvx_before = g_st_ext_mem_frees;
+            rt_kvx_cleanup(r2);
+            rt_kvx_release_staging(r2);
+            kvx_ok = kvx_ok && (g_st_ext_mod_unloads == u_kvx_before && g_st_ext_mem_frees == f_kvx_before &&
+                                g_kvx.owner == r1 && g_kvx.mod != NULL &&
+                                g_kvx.stage_buf == (CUdeviceptr)0xA005u && g_kvx.async_pending);
+            ec[0] = '\0';
+            kvx_ok = kvx_ok && !rt_kvx_ensure_init(r2, ec, eb, sizeof(eb)) && strcmp(ec, "ERR_BUSY") == 0;
+            ec[0] = '\0';
+            kvx_ok = kvx_ok && !rt_kvx_recv_poll(r2, pay, sizeof(pay), ec, eb, sizeof(eb)) &&
+                     strcmp(ec, "ERR_BUSY") == 0 && g_kvx.async_pending;
+            ec[0] = '\0';
+            kvx_ok = kvx_ok && !rt_kvx_recv_commit(r2, NULL, kv_args, pay, sizeof(pay), ec, eb, sizeof(eb)) &&
+                     strcmp(ec, "ERR_BUSY") == 0 && g_kvx.async_pending;
+            ec[0] = '\0';
+            kvx_ok = kvx_ok && !rt_mig_recv_commit(r2, NULL, kv_args, pay, sizeof(pay), ec, eb, sizeof(eb)) &&
+                     strcmp(ec, "ERR_BUSY") == 0 && g_kvx.async_pending;
+            ec[0] = '\0';
+            kvx_ok = kvx_ok && rt_kvx_try_dispatch(r2, "LLAMA3_KV_INFO", t_kv_info, 3, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 &&
+                     strcmp(ec, "ERR_BUSY") == 0;
+
+            g_kvx = sv_kvx;
+            g_ep8t = sv_ep8t;
+            g_nccl_pack = sv_pk;
+
+            /* 13 extension modules loaded above (sv + scale8 + 11 model engines) + 1 rt_cuda_cast = 14 per session. */
+            int exp_m1_u = 14;
+            int exp_m2_u = 14;
+            if (r1->cu.cuCtxSetCurrent) (void)r1->cu.cuCtxSetCurrent(NULL);
+            r1->cu.is_mock = saved_m1;
+            r2->cu.is_mock = saved_m2;
+            memcpy(r1->sm_arch, saved_arch1, sizeof(saved_arch1));
+            memcpy(r2->sm_arch, saved_arch2, sizeof(saved_arch2));
+            ffi_unlock();
+
+            /* D. Poisoned-session teardown quarantine pin: while m1 keeps mock_libcuda.so mapped,
+             *    verify poisoned destroy does NOT unload any of the 13 engine/sv modules or free any of the
+             *    4 AWQ scratch buffers, then reclaim those mock handles cleanly (0 LSan leaks). */
+            bool poison_ok = false;
+            RtFfiState *mp = alien_ml_ffi_gpu_create("cuda", 0, 1);
+            if (mp) {
+                ffi_lock();
+                RtState *rp = st_w31d_find_rt(mp);
+                if (rp) {
+                    bool saved_mp = rp->cu.is_mock;
+                    rp->cu.is_mock = false;
+                    if (rp->cu.cuCtxSetCurrent && rp->cu.ctx) (void)rp->cu.cuCtxSetCurrent(rp->cu.ctx);
+                    bool pl = rt_sv_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_scale8_ensure_mod(rp, ec, eb, sizeof(eb)) &&
+                              rt_q3ep_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_q3vl_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_ds_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_km_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_l4_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_mx_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_mw_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_wh_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_tts_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_omni_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_ot_ensure_module(rp, ec, eb, sizeof(eb)) &&
+                              rt_awq_ensure_buf(rp, &rp->cu.awq_qw_buf, &rp->cu.awq_qw_alloc, 64u) &&
+                              rt_awq_ensure_buf(rp, &rp->cu.awq_qz_buf, &rp->cu.awq_qz_alloc, 64u) &&
+                              rt_awq_ensure_buf(rp, &rp->cu.awq_sc_buf, &rp->cu.awq_sc_alloc, 64u) &&
+                              rt_awq_ensure_buf(rp, &rp->cu.awq_xperm_buf, &rp->cu.awq_xperm_alloc, 64u);
+                    g_st_ext_poison_nmods = 0;
+                    g_st_ext_poison_nawq = 0;
+                    g_st_ext_poison_hits = 0;
+                    if (pl) {
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = rp->cu.sv_mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtScale8Mod *)rp->scale8_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtQ3EpState *)rp->q3ep_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtQ3VlState *)rp->q3vl_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtDsState *)rp->ds_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtKimiState *)rp->km_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtL4State *)rp->l4_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtMlaState *)rp->mx_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtMwState *)rp->mw_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtWhisperState *)rp->wh_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtTtsState *)rp->tts_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtOmniState *)rp->omni_state)->mod;
+                        g_st_ext_poison_mods[g_st_ext_poison_nmods++] = ((RtOtState *)rp->ot_state)->mod;
+                        g_st_ext_poison_awq[g_st_ext_poison_nawq++] = rp->cu.awq_qw_buf;
+                        g_st_ext_poison_awq[g_st_ext_poison_nawq++] = rp->cu.awq_qz_buf;
+                        g_st_ext_poison_awq[g_st_ext_poison_nawq++] = rp->cu.awq_sc_buf;
+                        g_st_ext_poison_awq[g_st_ext_poison_nawq++] = rp->cu.awq_xperm_buf;
+                        rp->cu.cuModuleUnload = st_ext_track_poison_unload;
+                        rp->cu.cuMemFree_v2 = st_ext_track_poison_free;
+                        rp->poisoned = true;
+                    }
+                    if (rp->cu.cuCtxSetCurrent) (void)rp->cu.cuCtxSetCurrent(NULL);
+                    rp->cu.is_mock = saved_mp;
+                    ffi_unlock();
+                    bool mp_dest = alien_ml_ffi_destroy(mp) == RT_FFI_OK;
+                    mp = NULL;
+                    poison_ok = pl && mp_dest && g_st_ext_poison_nmods == 13 &&
+                                g_st_ext_poison_nawq == 4 && g_st_ext_poison_hits == 0;
+                    /* Reclaim quarantined mock handles while m1 keeps mock_libcuda.so mapped. */
+                    ffi_lock();
+                    RtState *r1_ctx = st_w31d_find_rt(m1);
+                    if (r1_ctx && r1_ctx->cu.cuCtxSetCurrent && r1_ctx->cu.ctx)
+                        (void)r1_ctx->cu.cuCtxSetCurrent(r1_ctx->cu.ctx);
+                    for (int i = 0; i < g_st_ext_poison_nmods; ++i)
+                        if (g_st_ext_poison_mods[i] && g_st_ext_orig_mod_unload)
+                            (void)g_st_ext_orig_mod_unload(g_st_ext_poison_mods[i]);
+                    for (int i = 0; i < g_st_ext_poison_nawq; ++i)
+                        if (g_st_ext_poison_awq[i] && g_st_ext_orig_mem_free)
+                            (void)g_st_ext_orig_mem_free(g_st_ext_poison_awq[i]);
+                    if (r1_ctx && r1_ctx->cu.cuCtxSetCurrent) (void)r1_ctx->cu.cuCtxSetCurrent(NULL);
+                    ffi_unlock();
+                } else {
+                    ffi_unlock();
+                    (void)alien_ml_ffi_destroy(mp);
+                }
+            }
+
+            /* Unrelated CPU session destroy must unload 0 CUDA modules and leave r1/r2 intact. */
+            int u_cpu_before = g_st_ext_mod_unloads;
+            RtFfiState *scpu = alien_ml_ffi_gpu_create("cpu", -1, 1);
+            bool cpu_ok = scpu != NULL && alien_ml_ffi_destroy(scpu) == RT_FFI_OK && g_st_ext_mod_unloads == u_cpu_before;
+
+            /* Destroying m2 must unload m2's 13 extension modules (+ cast mod) and free m2's 2 AWQ device bufs,
+             * leaving all 13 of m1's modules, m1's 2 AWQ bufs, and m1's mig_state intact. */
+            int unloads_before_m2 = g_st_ext_mod_unloads;
+            int frees_before_m2 = g_st_ext_mem_frees;
+            bool m2_ok = alien_ml_ffi_destroy(m2) == RT_FFI_OK;
+            m2 = NULL;
+            int m2_unloads = g_st_ext_mod_unloads - unloads_before_m2;
+            int m2_frees = g_st_ext_mem_frees - frees_before_m2;
+
+            ffi_lock();
+            RtState *r1_live = st_w31d_find_rt(m1);
+            RtMigState *mg1_live = r1_live ? (RtMigState *)r1_live->mig_state : NULL;
+            bool m1_intact = r1_live != NULL && r1_live->cu.sv_mod != NULL &&
+                             r1_live->scale8_state != NULL &&
+                             r1_live->cu.awq_qw_buf != 0 && r1_live->cu.awq_xperm_buf != 0 &&
+                             r1_live->q3ep_state != NULL && r1_live->q3vl_state != NULL &&
+                             r1_live->ds_state != NULL && r1_live->km_state != NULL &&
+                             r1_live->l4_state != NULL && r1_live->mx_state != NULL &&
+                             r1_live->mw_state != NULL && r1_live->wh_state != NULL &&
+                             r1_live->tts_state != NULL && r1_live->omni_state != NULL &&
+                             r1_live->ot_state != NULL && mg1_live != NULL && mg1_live->pages_reclaimed == 42u;
+            ffi_unlock();
+
+            /* Destroying m1 must unload m1's 13 extension modules (+ cast mod) and free m1's 2 AWQ device bufs. */
+            int unloads_before_m1 = g_st_ext_mod_unloads;
+            int frees_before_m1 = g_st_ext_mem_frees;
+            bool m1_ok = alien_ml_ffi_destroy(m1) == RT_FFI_OK;
+            m1 = NULL;
+            int m1_unloads = g_st_ext_mod_unloads - unloads_before_m1;
+            int m1_frees = g_st_ext_mem_frees - frees_before_m1;
+
+            st_check(fast_ok, "ext-own cuda wb: second ensure on all 13 modules hits fast path (0 reloads)");
+            st_check(sv_ok, "ext-own cuda wb: rt_sv_ensure_module per-session sv_mod & SV_W4_MODE polarity");
+            st_check(awq_ok, "ext-own cuda wb: AWQ scratch per-session device buffers");
+            st_check(eng_ok, "ext-own cuda wb: all 11 model modules, scale8 & mig_state per-session");
+            st_check(ep8t_ok, "ext-own cuda wb: real g_ep8t owner lifecycle & foreign dispatch/teardown blocked");
+            st_check(pk_ok, "ext-own cuda wb: real g_nccl_pack owner lifecycle (ok/fail) & upload_cap blocked");
+            st_check(kvx_ok, "ext-own cuda wb: g_kvx foreign cleanup/staging/poll/commit/info blocked");
+            st_check(poison_ok, "ext-own cuda wb: poisoned teardown quarantines all 13 engine modules & 4 AWQ bufs");
+            st_check(cpu_ok && m2_ok && m1_intact && m1_ok &&
+                     m2_unloads == exp_m2_u && m1_unloads == exp_m1_u && m2_frees == 2 && m1_frees >= 2,
+                     "ext-own cuda wb: exact per-session unload and AWQ free counts with 0 leaks");
+        } else {
+            ffi_unlock();
+            st_check(false, "ext-own cuda wb: failed to resolve r1/r2");
+        }
+    }
+    if (m2) (void)alien_ml_ffi_destroy(m2);
+    if (m1) (void)alien_ml_ffi_destroy(m1);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--dlopen-plan-clean") == 0) return st_dlclose_plan_clean(argv[2]);
@@ -18915,10 +19800,12 @@ int main(int argc, char **argv) {
     st_w32b_crc32_parity();
     st_w32b_dlpack_overlap_bigo();
     st_w32b_cg_patch_bigo();
+    st_multi_session_ext_ownership_cpu();
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {
         st_cuda_mock();
         st_cuda_mock_poison_and_guards();
+        st_multi_session_ext_ownership_cuda();
     } else {
         printf("[SKIP] CUDA mock checks: ALIEN_ML_FFI_SELFTEST_CUDA not set\n");
     }

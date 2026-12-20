@@ -1518,37 +1518,45 @@ typedef struct {
     CUfunction fn[RT_KM_FN_COUNT];
 } RtKimiState;
 
-static RtKimiState g_km;
-
 #define RT_KM_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 #define RT_KM_MAX_E 512
 
-/* Loads the module once (never during a capture). */
+/* Loads the module once per session (never during a capture). */
 static bool rt_km_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_km.mod) return true;
+    RtKimiState *km = (RtKimiState *)st->km_state;
+    if (km && km->mod) return true;
     if (st->cu.is_capturing) {
         RT_KM_ERR("ERR_CAPTURE", "run KIMI_PREPARE before CUDA Graph capture");
         return false;
+    }
+    if (!km) {
+        km = (RtKimiState *)calloc(1, sizeof(*km));
+        if (!km) {
+            RT_KM_ERR("ERR_OOM", "Kimi FP8 state allocation failed");
+            return false;
+        }
+        st->km_state = km;
     }
     static const char *const names[RT_KM_FN_COUNT] = {"ds_fp8_to_bf16", "ds_fp8_to_w4", "kimi_route", "kimi_moe_group",
                                                       "kimi_embed_vp"};
     CUmodule mod = NULL;
     bool ok = st->cu.cuModuleLoadDataEx(&mod, RT_KIMI_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mod;
     for (int i = 0; ok && i < RT_KM_FN_COUNT; ++i)
-        ok = st->cu.cuModuleGetFunction(&g_km.fn[i], mod, names[i]) == CUDA_SUCCESS;
+        ok = st->cu.cuModuleGetFunction(&km->fn[i], mod, names[i]) == CUDA_SUCCESS;
     if (!ok) {
         if (mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-        memset(&g_km, 0, sizeof(g_km));
+        memset(km, 0, sizeof(*km));
         RT_KM_ERR("ERR_CUDA", "Kimi FP8 module load failed");
         return false;
     }
-    g_km.mod = mod;
+    km->mod = mod;
     return true;
 }
 
 static int rt_km_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params, char *errcode,
                         char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(g_km.fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtKimiState *km = (RtKimiState *)st->km_state;
+    CUresult r = st->cu.cuLaunchKernel(km->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_KM_ERR("ERR_CUDA", "Kimi kernel %d launch failed: %d", fn, (int)r);
         return -1;
@@ -2191,13 +2199,16 @@ static int rt_cuda_kimi_try_dispatch(RtState *st, const char *verb, char **toks,
 
 /* Session teardown: unloads the module. */
 static void rt_km_cleanup(RtState *st) {
-    if (g_km.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtKimiState *km = st ? (RtKimiState *)st->km_state : NULL;
+    if (!km) return;
+    if (km->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_km.mod);
-    } else if (g_km.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_km.mod);
+        (void)st->cu.cuModuleUnload(km->mod);
+    } else if (km->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)km->mod);
     }
-    memset(&g_km, 0, sizeof(g_km));
+    free(km);
+    st->km_state = NULL;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_KIMI_FP8_H */
