@@ -25,6 +25,8 @@
         (cons "rt-jni" (list "tests/ml_mobile/rt_jni_test.aln"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
         (cons "bench-drv" (list "bench/ml_mobile/ampk_bench_driver.c"))
+        (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
+        (cons "bench-aln" (list "bench/ml_mobile/ampk_bench_driver.aln"))
         (cons "apple-m" (list "ext/ml_mobile/ampk_apple.m"))
         (cons "apple-gate" (list "bench/ml_mobile/apple_footprint_gate.c"))
         (cons "apple-host" (list "examples/ml_mobile/ios/AmpkTimingHost.m"))
@@ -376,7 +378,34 @@
                                                 (cat " | r3=" (cat (str (at r3 0)) (cat " " (at r3 2)))))))))))))))))
                            (cons 1 sk)))))))))))
 
-;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace, chunks & token invariants.
+;; Verify every pass record in ps has sequential pos (1..N), exact interval label, and monotonic start_ns <= end_ns.
+(def- check-passes-trace ((ps (vec any)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((rec (at ps i))
+           (pos (sj/jget-int rec "pos" -1))
+           (iv (sj/jget-str rec "interval" ""))
+           (st (sj/jget-int rec "start_ns" -1))
+           (en (sj/jget-int rec "end_ns" -1))
+           (want-iv (cond ((fx= i 0) "ttft") ((fx= i 1) "bridge") (t "decode"))))
+      (and (fx= pos (fx+ i 1)) (equal iv want-iv) (>= st 0) (>= en st)
+           (check-passes-trace ps (fx+ i 1) n)))))
+
+;; True iff txt contains "prefill_tok_s":<digits>.<2digits>, (matching warm-mode %.2f output).
+(def- warm-pre-2dec-p ((txt str)) -> bool
+  (let* ((key "\"prefill_tok_s\":")
+         (kpos (string-find txt key 0)))
+    (if (fx< kpos 0)
+      nil
+      (let* ((s0 (fx+ kpos (len key)))
+             (cpos (string-find txt "," s0)))
+        (if (fx<= cpos s0)
+          nil
+          (let* ((num (sub txt s0 cpos))
+                 (dpos (string-find num "." 0)))
+            (and (fx> dpos 0) (fx= (fx- (len num) dpos) 3))))))))
+
+;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace, paging, chunks & token invariants.
 (def- check-bench-json ((txt str) (want-mode str) (want-sched str) (want-gen i64) (want-reset i64)
                         (want-chunks i64) (check-eos bool) (check-diff-fixed bool) (want-app0 i64)) -> bool
   (let ((pr (sj/decode (s/trim txt))))
@@ -393,74 +422,179 @@
              (ap (sj/jget-vec o "appended" nil))
              (ps (sj/jget-vec o "passes" nil))
              (eos-s (sj/jget-bool o "eos_sampled" nil))
-             (cold-pre-null (if (equal want-mode "cold") (s/contains txt "\"prefill_tok_s\":null") t)))
-        (and (equal md want-mode) (equal sc want-sched) cold-pre-null
+             (fep (sj/jget-int o "first_eos_pos" -99))
+             (pre-ok (if (equal want-mode "cold") (s/contains txt "\"prefill_tok_s\":null") (warm-pre-2dec-p txt))))
+        (and (equal md want-mode) (equal sc want-sched) pre-ok
              (fx= cp (fx- want-gen 2))
              (fx= pc want-chunks)
              (fx= rv want-reset)
              (s/contains txt "\"metal_profile\":")
-             (s/contains txt "\"prefill\":{")
+             (s/contains txt "\"prefill\":{\"minflt\":")
+             (s/contains txt "\"ttft\":{\"minflt\":")
+             (s/contains txt "\"bridge\":{\"minflt\":")
+             (s/contains txt "\"decode\":{\"minflt\":")
              (not (null sp)) (not (null dl)) (not (null ap)) (not (null ps))
              (fx= (len sp) want-gen) (fx= (len dl) want-gen)
              (fx= (len ap) (fx- want-gen 1)) (fx= (len ps) want-gen)
-             (if check-eos (eq eos-s t) t)
+             (check-passes-trace ps 0 want-gen)
+             (if check-eos (and (eq eos-s t) (fx= fep 0)) (fx= fep -1))
              (if check-diff-fixed (and (not (equal (at sp 0) (at dl 0))) (equal (at ap 0) want-app0)) t))))))
 
-;; Verify ampk_bench_driver cleans up its Linux sampler thread on prefill failure and never hangs on a FIFO.
-(def- check-timing-err-cleanup ((dir str) (drv str) (model-path str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+;; Verify ampk_bench_driver cleans up its Linux sampler thread on failure, never hangs on a FIFO,
+;; and passes Valgrind Memcheck across engine-free adapter-only, warm success, and OOB prefill failure.
+;; Returns (cons ok skip-count) so absent optional tools are reported via [SKIP] instead of silently passing.
+(def- check-timing-err-cleanup ((dir str) (drv-ao str) (drv str) (model-path str) (is-mac bool)) -> (pair bool i64) (!io !fs-ro !exec)
   (let* ((r-oob (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") ""))
          (ok-oob (fx= (at r-oob 0) 1))
          (vg (if is-mac nil (sh/sys-which "valgrind")))
+         (vg-flags (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"))
+         (sk-vg (cond
+                  (is-mac (print "[SKIP] mobile timing adapter valgrind: skipped on macOS") 1)
+                  ((null vg) (print "[SKIP] mobile timing adapter valgrind: valgrind not found") 1)
+                  (t 0)))
          (ok-vg (if (null vg)
                   t
-                  (let ((rv (sh/exec-cmd (list vg "-q" "--leak-check=full"
-                                               "--errors-for-leak-kinds=definite,indirect,possible"
-                                               "--error-exitcode=99"
-                                               drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") "")))
-                    (fx= (at rv 0) 1))))
+                  (let ((rv-ao (sh/exec-cmd (cons vg (append vg-flags (list drv-ao))) ""))
+                        (rv-ok (sh/exec-cmd (cons vg (append vg-flags (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4"))) ""))
+                        (rv-er (sh/exec-cmd (cons vg (append vg-flags (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4"))) "")))
+                    (and (fx= (at rv-ao 0) 0) (fx= (at rv-ok 0) 0) (fx= (at rv-er 0) 1)))))
          (mkf (sh/sys-which "mkfifo"))
          (tmo (sh/sys-which "timeout"))
          (fp (cat dir "/bad_model.fifo"))
+         (sk-fifo (if (or (null mkf) (null tmo))
+                    (progn (print "[SKIP] mobile timing adapter fifo: mkfifo/timeout not found") 1)
+                    0))
          (ok-fifo (if (or (null mkf) (null tmo))
                     t
-                    (let* ((_ (sh/exec-cmd (list mkf fp) ""))
-                           (rf (sh/exec-cmd (list tmo "3" drv "--model" fp "--mode" "cold" "--gen" "4") "")))
-                      (fx= (at rf 0) 1)))))
-    (and ok-oob ok-vg ok-fifo)))
+                    (let* ((_rm (sh/rm-rf fp))
+                           (rmkf (sh/exec-cmd (list mkf fp) ""))
+                           (rf (if (fx= (at rmkf 0) 0)
+                                 (sh/exec-cmd (list tmo "3" drv "--model" fp "--mode" "cold" "--gen" "4") "")
+                                 (vec 99 "" "mkfifo failed")))
+                           (_rm2 (sh/rm-rf fp)))
+                      (and (fx= (at rmkf 0) 0) (fx= (at rf 0) 1))))))
+    (cons (and ok-oob ok-vg ok-fifo) (fx+ sk-vg sk-fifo))))
 
-;; Build and run bench/ml_mobile/ampk_bench_driver.c (including true engine-free -DAMPK_ADAPTER_ONLY,
-;; cold, warm free-running with EOS non-stop, UBSan fixed-continuation pinned != greedy, and GCC run).
+;; Verify the iOS library-mode C bridge compiles cleanly against Alien's --emit-header ABI and runs end-to-end.
+(def- check-timing-lib-bridge ((dir str) (cl str) (liba str) (model-path str) (plat-link (list str))) -> bool (!exec)
+  (let* ((ao-o (cat dir "/ao_lib.o"))
+         (ao-h (cat dir "/ao_lib.h"))
+         (drv-o (cat dir "/drv_lib.o"))
+         (drv-h (cat dir "/drv_lib.h"))
+         (ao-bin (cat dir "/ao_lib_bin"))
+         (drv-bin (cat dir "/drv_lib_bin"))
+         (b1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                "--caps" "ffi,io" "--lib" "--file" (input-of "bench-ao")
+                                "--out-obj" ao-o "--emit-header" ao-h) ""))
+         (b2 (if (fx= (at b1 0) 0)
+               (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                  "--caps" "ffi,io" "--lib" "--file" (input-of "bench-aln")
+                                  "--out-obj" drv-o "--emit-header" drv-h) "")
+               b1))
+         (c1 (if (fx= (at b2 0) 0)
+               (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_ADAPTER_ONLY"
+                                                   "-DAMPK_BENCH_LIB_MAIN" "-include" ao-h "-Wall" "-Wextra" "-Werror"
+                                                   "-Wmissing-prototypes" "-Wstrict-prototypes"
+                                                   ao-o (input-of "bench-drv") "-o" ao-bin)
+                                             plat-link)) "")
+               b2))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_BENCH_LIB_MAIN"
+                                                   "-include" drv-h "-Wall" "-Wextra" "-Werror"
+                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile"
+                                                   drv-o (input-of "bench-drv") liba "-o" drv-bin)
+                                             plat-link)) "")
+               c1)))
+    (if (not (fx= (at c2 0) 0))
+      nil
+      (let ((r1 (sh/exec-cmd (list ao-bin) ""))
+            (r2 (sh/exec-cmd (list drv-bin "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4") ""))
+            (r3 (sh/exec-cmd (list drv-bin) "")))
+        (and (fx= (at r1 0) 0) (s/contains (at r1 1) "\"engine_linked\":false")
+             (fx= (at r2 0) 0) (check-bench-json (at r2 1) "warm" "free" 4 1 1 nil nil -1)
+             (fx= (at r3 0) 2))))))
+
+;; Verify CLI argument validation, engine-linked --adapter-only, --weights map, and full uint64 --ceiling boundaries.
+(def- check-timing-cli-edges ((drv str) (model-path str) (is-mac bool)) -> bool (!exec)
+  (let* ((r-ao-e (sh/exec-cmd (list drv "--adapter-only") ""))
+         (r-u64 (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--weights" "map"
+                                   "--threads" "1" "--ceiling" "18446744073709551615"
+                                   "--prompt" "1" "--gen" "4" "--eos" "0") ""))
+         (r-u64-ov (sh/exec-cmd (list drv "--model" model-path "--ceiling" "18446744073709551616") ""))
+         (r-c0 (sh/exec-cmd (list drv "--model" model-path "--ceiling" "0") ""))
+         (r-t0 (sh/exec-cmd (list drv "--model" model-path "--threads" "0") ""))
+         (r-t65 (sh/exec-cmd (list drv "--model" model-path "--threads" "65") ""))
+         (r-nom (sh/exec-cmd (list drv "--mode" "warm") ""))
+         (r-empm (sh/exec-cmd (list drv "--model" "") ""))
+         (r-dng (sh/exec-cmd (list drv "--model") ""))
+         (r-unk (sh/exec-cmd (list drv "--model" model-path "--bogus") ""))
+         (rbad (sh/exec-cmd (list drv "--model" model-path "--mode" "bogus") ""))
+         (rbad-b (sh/exec-cmd (list drv "--model" model-path "--backend" "bogus") ""))
+         (rbad-p (sh/exec-cmd (list drv "--model" model-path "--metal-policy" "bogus") ""))
+         (rbad-t (sh/exec-cmd (list drv "--model" model-path "--force-tier" "bogus") ""))
+         (rbad-g (sh/exec-cmd (list drv "--model" model-path "--gen" "2") ""))
+         (rbad-pr (sh/exec-cmd (list drv "--model" model-path "--prompt" "1,2,") ""))
+         (rbad-fx (sh/exec-cmd (list drv "--model" model-path "--gen" "4" "--fixed" "1,2") ""))
+         (r-cpu (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--backend" "cpu"
+                                   "--metal-policy" "strict" "--force-tier" "scalar"
+                                   "--prompt" "1,2,3,4" "--gen" "6") ""))
+         (r-mreq (if is-mac (vec 1 "" "")
+                   (sh/exec-cmd (list drv "--model" model-path "--backend" "metal-required"
+                                      "--prompt" "1,2,3,4" "--gen" "6") ""))))
+    (and (fx= (at r-ao-e 0) 0) (s/contains (at r-ao-e 1) "\"engine_linked\":true")
+         (fx= (at r-u64 0) 0) (s/contains (at r-u64 1) "\"weights\":\"map\"")
+         (fx= (at r-u64-ov 0) 2) (fx= (at r-c0 0) 2) (fx= (at r-t0 0) 2) (fx= (at r-t65 0) 2)
+         (fx= (at r-nom 0) 2) (fx= (at r-empm 0) 1) (fx= (at r-dng 0) 2) (fx= (at r-unk 0) 2)
+         (fx= (at rbad 0) 2) (fx= (at rbad-b 0) 2) (fx= (at rbad-p 0) 2)
+         (fx= (at rbad-t 0) 2) (s/contains (at rbad-t 2) "--force-tier")
+         (fx= (at rbad-g 0) 2) (fx= (at rbad-pr 0) 2) (fx= (at rbad-fx 0) 2)
+         (fx= (at r-cpu 0) 0)
+         (s/contains (at r-cpu 1) "\"req_backend\":\"cpu\"")
+         (s/contains (at r-cpu 1) "\"req_metal_policy\":\"strict\"")
+         (s/contains (at r-cpu 1) "\"req_force_tier\":\"scalar\"")
+         (or is-mac (fx= (at r-mreq 0) 1)))))
+
+;; Build and run pure-Alien bench/ml_mobile/ampk_bench_driver.aln (+ ampk_adapter_only.aln) linked with
+;; the minimal platform shim in ampk_bench_driver.c across Clang -O2, UBSan-trap, GCC -O2, and Valgrind.
 (def- check-timing-adapter ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (is-mac (host-darwin-p)))
     (cond
       ((null cl) (print "[SKIP] mobile timing adapter: clang not found") (cons 0 1))
-      (t (let* ((ap-o (cat dir "/drv_apple.o"))
-                (ca (if is-mac
-                      (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-fno-objc-arc" "-Wall" "-Wextra" "-Werror"
-                                         "-c" (input-of "apple-m") "-o" ap-o) "")
-                      (vec 0 "" "")))
-                (plat-link (if is-mac (list ap-o "-framework" "Foundation") (list "-pthread")))
+      (t (let* ((ao-obj (cat dir "/ampk_adapter_only.o"))
+                (drv-obj (cat dir "/ampk_bench_driver.o"))
+                (c-aao (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                          "--caps" "ffi,io" "--file" (input-of "bench-ao") "--out-obj" ao-obj) ""))
+                (c-adrv (if (fx= (at c-aao 0) 0)
+                          (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                             "--caps" "ffi,io" "--file" (input-of "bench-aln") "--out-obj" drv-obj) "")
+                          c-aao))
+                (ap-o (cat dir "/drv_apple.o"))
+                (ca (cond ((not (fx= (at c-adrv 0) 0)) c-adrv)
+                          (is-mac (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-fno-objc-arc" "-Wall" "-Wextra" "-Werror"
+                                                     "-c" (input-of "apple-m") "-o" ap-o) ""))
+                          (t (vec 0 "" ""))))
+                (plat-link (if is-mac (list ap-o "-framework" "Foundation") (list "-pthread" "-lm")))
                 (drv-ao (cat dir "/ampk_adapter_only"))
                 (drv (cat dir "/ampk_bench_driver"))
                 (drv-ub (cat dir "/ampk_bench_driver_ub"))
                 (drv-gc (cat dir "/ampk_bench_driver_gcc"))
                 (c-ao (if (fx= (at ca 0) 0)
                         (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-DAMPK_ADAPTER_ONLY"
-                                                            "-Wall" "-Wextra" "-Werror" (input-of "bench-drv") "-o" drv-ao)
+                                                            "-Wall" "-Wextra" "-Werror" ao-obj (input-of "bench-drv") "-o" drv-ao)
                                                       plat-link)) "")
                         ca))
                 (c1 (if (fx= (at c-ao 0) 0)
                       (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                                          (input-of "bench-drv") liba "-o" drv) plat-link)) "")
+                                                          drv-obj (input-of "bench-drv") liba "-o" drv) plat-link)) "")
                       c-ao))
                 (c2 (if (fx= (at c1 0) 0)
                       (sh/exec-cmd (cons cl (append (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                                           "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                                          (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
+                                                          drv-obj (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
                       c1))
                 (c3 (if (or (null gc) is-mac) (vec 0 "" "")
                       (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                         (input-of "bench-drv") liba "-pthread" "-o" drv-gc) "")))
+                                         drv-obj (input-of "bench-drv") liba "-pthread" "-lm" "-o" drv-gc) "")))
                 (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
                 ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
                 (rw (if (fx= (at c1 0) 0)
@@ -470,27 +604,6 @@
                           ((fx= (at c3 0) 0)
                            (sh/exec-cmd (list drv-gc "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6") ""))
                           (t (vec 1 "" (at c3 2)))))
-                (rbad (if (fx= (at c1 0) 0)
-                        (sh/exec-cmd (list drv "--model" model-path "--mode" "bogus") "")
-                        (vec 0 "" "")))
-                (rbad-b (if (fx= (at c1 0) 0)
-                          (sh/exec-cmd (list drv "--model" model-path "--backend" "bogus") "")
-                          (vec 0 "" "")))
-                (rbad-p (if (fx= (at c1 0) 0)
-                          (sh/exec-cmd (list drv "--model" model-path "--metal-policy" "bogus") "")
-                          (vec 0 "" "")))
-                (rbad-t (if (fx= (at c1 0) 0)
-                          (sh/exec-cmd (list drv "--model" model-path "--force-tier" "bogus") "")
-                          (vec 0 "" "")))
-                (r-cpu (if (fx= (at c1 0) 0)
-                         (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--backend" "cpu"
-                                            "--metal-policy" "strict" "--force-tier" "scalar"
-                                            "--prompt" "1,2,3,4" "--gen" "6") "")
-                         (vec 1 "" (at c1 2))))
-                (r-mreq (if (and (fx= (at c1 0) 0) (not is-mac))
-                          (sh/exec-cmd (list drv "--model" model-path "--backend" "metal-required"
-                                             "--prompt" "1,2,3,4" "--gen" "6") "")
-                          (vec 1 "" "")))
                 (pr-w (if (fx= (at rw 0) 0) (sj/decode (s/trim (at rw 1))) (cons 'err nil)))
                 (sp-w (if (eq (car pr-w) 'ok) (sj/jget-vec (cdr pr-w) "sampled" nil) nil))
                 (g0 (if (and (not (null sp-w)) (fx> (len sp-w) 0)) (at sp-w 0) 1))
@@ -504,29 +617,42 @@
                       (sh/exec-cmd (list drv-ub "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--fixed" fx-csv) "")
                       (vec 1 "" (at c2 2))))
-                (ok-a (and (fx= (at ra 0) 0) (s/contains (at ra 1) "\"engine_linked\":false")))
+                (nm-bin (sh/sys-which "nm"))
+                (sk-nm (if (null nm-bin)
+                         (progn (print "[SKIP] mobile timing adapter nm: nm not found") 1)
+                         0))
+                (ok-no-eng (if (or (null nm-bin) (not (fx= (at c-ao 0) 0)))
+                             t
+                             (let ((rnm (sh/exec-cmd (list nm-bin drv-ao) "")))
+                               (and (fx= (at rnm 0) 0)
+                                    (not (s/contains (at rnm 1) "ampk_open_path"))
+                                    (not (s/contains (at rnm 1) "ampk_prefill"))))))
+                (ok-a (and (fx= (at ra 0) 0) (s/contains (at ra 1) "\"engine_linked\":false") ok-no-eng))
                 (ok-w (and (fx= (at rw 0) 0) (check-bench-json (at rw 1) "warm" "free" 6 1 2 nil nil -1)
                            (or is-mac (s/contains (at rw 1) "\"sampled_10ms\""))))
                 (ok-g (or (null gc) is-mac (and (fx= (at rg 0) 0) (check-bench-json (at rg 1) "warm" "free" 6 1 1 nil nil -1))))
                 (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 2 t nil -1)))
                 (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 2 nil t alt0)))
-                (ok-bad (and (fx= (at rbad 0) 2) (fx= (at rbad-b 0) 2) (fx= (at rbad-p 0) 2)
-                             (fx= (at rbad-t 0) 2) (s/contains (at rbad-t 2) "--force-tier")
-                             (fx= (at r-cpu 0) 0)
-                             (s/contains (at r-cpu 1) "\"req_backend\":\"cpu\"")
-                             (s/contains (at r-cpu 1) "\"req_metal_policy\":\"strict\"")
-                             (s/contains (at r-cpu 1) "\"req_force_tier\":\"scalar\"")
-                             (or is-mac (fx= (at r-mreq 0) 1))))
-                (ok-err (and (fx= (at c1 0) 0) (check-timing-err-cleanup dir drv model-path is-mac)))
-                (sk (if (and (null gc) (not is-mac)) (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1) 0)))
-           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad ok-err)
-             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, 2-chunk prefill+10ms sampler, cold (EOS="
+                (ok-bad (and (fx= (at c1 0) 0) (check-timing-cli-edges drv model-path is-mac)))
+                (ok-lib (and (fx= (at c1 0) 0) (check-timing-lib-bridge dir cl liba model-path plat-link)))
+                (err-res (if (fx= (at c1 0) 0)
+                           (check-timing-err-cleanup dir drv-ao drv model-path is-mac)
+                           (cons nil 0)))
+                (ok-err (car err-res))
+                (sk-gc (if (and (null gc) (not is-mac))
+                         (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1)
+                         0))
+                (sk (fx+ sk-gc (fx+ sk-nm (cdr err-res)))))
+           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad ok-lib ok-err)
+             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, --lib header bridge, 2-chunk prefill+10ms sampler, cold (EOS="
                                 (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, UBSan fixed (pinned "
                                      (cat (str alt0) (cat " != greedy " (cat (str g0) "), bad-arg refused")))))))
                     (cons 0 sk))
              (progn (print-err (cat "[FAIL] mobile timing adapter: a=" (cat (str ok-a)
                                     (cat " w=" (cat (str ok-w) (cat " g=" (cat (str ok-g)
-                                         (cat " c=" (cat (str ok-c) (cat " f=" (cat (str ok-f) (cat " e=" (at rf 2)))))))))))))
+                                         (cat " c=" (cat (str ok-c) (cat " f=" (cat (str ok-f)
+                                              (cat " b=" (cat (str ok-bad) (cat " l=" (cat (str ok-lib)
+                                                   (cat " e=" (cat (str ok-err) (cat " err=" (at rf 2)))))))))))))))))))
                     (cons 1 sk))))))))
 
 ;; Optional macOS Swift modulemap compilation & Apple host charged-bound check; [SKIP] off macOS.
