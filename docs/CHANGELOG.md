@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **Hopper `sm_90a` P0-SOC 100% Pure `.aln -> PTX` (`8b378f261e`) & [Tier P1-B Batch 1](ALIEN-P1B-PURE-ALN-DESIGN.md) (`a430563622`):** Retired **`-56,800` non-`.aln` C LOC** from `ext/ml/rt_cuda_hopper_soc_ptx.c` (`+4,385 / -58,883` across 36 files) into 100% Pure `.aln -> PTX`, and landed Pure-Alien `.aln -> PTX` Tier P1-B Batch 1 (`0` `.cu` growth, `size.lib_ml.loc -0.31%`, H100 **`53/54 (98.1%) WIN + 1 TIE + 0 WIP`**, **`30/30` RecSys WIN**, A100 **`51/54 (94.4%) WIN`**; [`A100`](../bench/ml/results_a100_p1b_pure_aln.json), [`H100`](../bench/ml/results_h100_pr1_ops.json)).
+- **CI Mach-O `leaf_cabi` Fix & Pure-`.aln` Conversions (`eb1f7018a3`, `c3ff48efb0`, `f2f6b5edd2`):** Fixed Mach-O `leaf_cabi` CI and converted 5 `.mjs` suites (Quality Wave 2B-1) and `ml_mobile` Wave D3 C `vision-ffi`/`w2-oracles` to pure `.aln`.
 - **[AlienTouch](TOUCH.md) Wave 2B Pure-`.aln` Conversion (`71a8d2dd5f`):** Retired `-541` net non-`.aln` LOC across `ext/touch/{core,web}/`, passing `-10,287` cumulative non-`.aln` LOC retired across Mobile.
 - **Zero-GC `c-ptr` Leaf `--lib` & Closed-World Dead-Runtime Shaking (`9f559bb076`):** Shrank Wasm32 `leaf_cptr.wasm` to `8,748 B` and hit `1.39-1.69 ns/call` on x86-64 across Wasm32, x86-64, and AArch64.
 - **728th Verified Perf Merge (`#1074`, `5f8011d9ec`) & Web E2E Pure-`.aln` Conversion (`1d461e4860`):** Swept `21/21 #1` across `sysid` (`sindy 37.3x` Clang), `survival` (`km 15.6x` GCC), `queue_rely` (`design 7.87x` Clang), `mvg` (`lo_ransac 19.8x` GCC), `fmm_levelset` (`fmm 1.39x #1` vs GCC), and `regcsv` (`6/6 #1`), and converted `tests/web/*.mjs` E2E suites to pure `.aln`.
