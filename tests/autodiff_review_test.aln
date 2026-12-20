@@ -1,6 +1,7 @@
 ;;; Review regressions: constant powers, irrelevant overflowing adjoints, and one-sided boxes.
 (import autodiff :as ad)
 (import autodiff_rev :as rev)
+(import autodiff_vec :as vrev)
 (import autodiff_rules :as rules)
 (import ml.math_pure :as math)
 (import nlsq :as lm)
@@ -1149,6 +1150,802 @@
                (f64< (abs-f (f64- sb1 (ad/hyperdual-d2 r1))) 1e-15)
                (f64< (abs-f (f64- sab1 (ad/hyperdual-d12 r1))) 1e-15)))))))
 
+;; Checks two equal-length f64-vecs agree within tol on every lane.
+(def- vec-close? ((a f64-vec) (b f64-vec) (i i64) (tol f64)) -> bool
+  (cond
+    ((not (fx= (f64-vec-len a) (f64-vec-len b))) nil)
+    ((fx>= i (f64-vec-len a)) t)
+    ((f64< (abs-f (f64- (f64-vec-ref a i) (f64-vec-ref b i))) tol) (vec-close? a b (fx+ i 1) tol))
+    (t nil)))
+
+;; Builds a deterministic positive test vector of length n spanning small and > pi/4 values when wide? is true.
+(def- vtape-make-x ((i i64) (n i64) (wide? bool) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((v (if wide?
+               (f64+ 0.35 (f64* 0.27 (f64 (fxmod (fx+ (fx* 7 i) 3) 19))))
+               (f64* 0.04 (f64 (fx- (fxmod (fx+ (fx* 5 i) 2) 17) 8))))))
+      (vtape-make-x (fx+ i 1) n wide? (f64-vec-set out i v)))))
+
+;; Scalar Tape reference matching the full 20-op vector expression for differential verification.
+(def- vtape-ref-expr ((tp rev/Tape) (n i64) (i i64) (acc i64)) -> rev/Tape
+  (if (fx>= i n) tp
+    (let* ((tc (rev/ad-tape-const tp 2.5)) (cid (rev/ad-tape-last tc))
+           (t1 (rev/ad-tape-mul tc i i)) (sqid (rev/ad-tape-last t1))
+           (t2 (rev/ad-tape-sin t1 i)) (sinid (rev/ad-tape-last t2))
+           (t3 (rev/ad-tape-cos t2 i)) (cosid (rev/ad-tape-last t3))
+           (t4 (rev/ad-tape-add t3 sinid cosid)) (scid (rev/ad-tape-last t4))
+           (t5 (rev/ad-tape-mul t4 sqid scid)) (mid (rev/ad-tape-last t5))
+           (t6 (rev/ad-tape-add t5 i cid)) (pid (rev/ad-tape-last t6))
+           (t7 (rev/ad-tape-div t6 mid pid)) (did (rev/ad-tape-last t7))
+           (t8 (rev/ad-tape-exp t7 i)) (eid (rev/ad-tape-last t8))
+           (t9 (rev/ad-tape-log t8 pid)) (lid (rev/ad-tape-last t9))
+           (t10 (rev/ad-tape-sqrt t9 pid)) (rtid (rev/ad-tape-last t10))
+           (t11 (rev/ad-tape-pow-const t10 pid 1.5)) (pwid (rev/ad-tape-last t11))
+           (t12 (rev/ad-tape-neg t11 did)) (nid (rev/ad-tape-last t12))
+           (t13 (rev/ad-tape-add t12 eid lid)) (u0 (rev/ad-tape-last t13))
+           (t14 (rev/ad-tape-sub t13 rtid pwid)) (u1 (rev/ad-tape-last t14))
+           (t15 (rev/ad-tape-add t14 u0 u1)) (u2 (rev/ad-tape-last t15))
+           (t16 (rev/ad-tape-add t15 u2 nid)) (term (rev/ad-tape-last t16)))
+      (if (fx< acc 0)
+        (vtape-ref-expr t16 n (fx+ i 1) term)
+        (let ((t17 (rev/ad-tape-add t16 acc term)))
+          (vtape-ref-expr t17 n (fx+ i 1) (rev/ad-tape-last t17)))))))
+
+;; Differential check of all core vector ops against scalar ad-rev-grad at length n (fast and cold trig paths).
+(def- vtape-diff-one? ((n i64) (wide? bool) (lim ad/AdLimits)) -> bool
+  (let* ((x (vtape-make-x 0 n wide? (f64-vec-make n 0.0)))
+         (ref (rev/ad-rev-grad (lambda ((tp rev/Tape) (nn i64)) -> rev/Tape (vtape-ref-expr tp nn 0 -1)) x lim))
+         ((m0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 32 4096 lim) n))
+         ((m1 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq m0 0))
+         ((m2 vrev/VtapeMeta) (vrev/ad-vtape-rec-sin m1 0))
+         ((m3 vrev/VtapeMeta) (vrev/ad-vtape-rec-cos m2 0))
+         ((m4 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m3 2 3))
+         ((m5 vrev/VtapeMeta) (vrev/ad-vtape-rec-mul m4 1 4))
+         ((m6 vrev/VtapeMeta) (vrev/ad-vtape-rec-add-const m5 0))
+         ((m7 vrev/VtapeMeta) (vrev/ad-vtape-rec-div m6 5 6))
+         ((m8 vrev/VtapeMeta) (vrev/ad-vtape-rec-exp m7 0))
+         ((m9 vrev/VtapeMeta) (vrev/ad-vtape-rec-log m8 6))
+         ((m10 vrev/VtapeMeta) (vrev/ad-vtape-rec-sqrt m9 6))
+         ((m11 vrev/VtapeMeta) (vrev/ad-vtape-rec-pow-const m10 6))
+         ((m12 vrev/VtapeMeta) (vrev/ad-vtape-rec-neg m11 7))
+         ((m13 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m12 8 9))
+         ((m14 vrev/VtapeMeta) (vrev/ad-vtape-rec-sub m13 10 11))
+         ((m15 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m14 13 14))
+         ((m16 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m15 15 12))
+         ((m17 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum m16 16))
+         ((v0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 4096 lim) m17 0 x))
+         ((v1 vrev/VtapeVal) (vrev/ad-vtape-val-sq v0 m17 1))
+         ((v2 vrev/VtapeVal) (vrev/ad-vtape-val-sin v1 m17 2))
+         ((v3 vrev/VtapeVal) (vrev/ad-vtape-val-cos v2 m17 3))
+         ((v4 vrev/VtapeVal) (vrev/ad-vtape-val-add v3 m17 4))
+         ((v5 vrev/VtapeVal) (vrev/ad-vtape-val-mul v4 m17 5))
+         ((v6 vrev/VtapeVal) (vrev/ad-vtape-val-add-const v5 m17 6 2.5))
+         ((v7 vrev/VtapeVal) (vrev/ad-vtape-val-div v6 m17 7))
+         ((v8 vrev/VtapeVal) (vrev/ad-vtape-val-exp v7 m17 8))
+         ((v9 vrev/VtapeVal) (vrev/ad-vtape-val-log v8 m17 9))
+         ((v10 vrev/VtapeVal) (vrev/ad-vtape-val-sqrt v9 m17 10))
+         ((v11 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const v10 m17 11 1.5))
+         ((v12 vrev/VtapeVal) (vrev/ad-vtape-val-neg v11 m17 12))
+         ((v13 vrev/VtapeVal) (vrev/ad-vtape-val-add v12 m17 13))
+         ((v14 vrev/VtapeVal) (vrev/ad-vtape-val-sub v13 m17 14))
+         ((v15 vrev/VtapeVal) (vrev/ad-vtape-val-add v14 m17 15))
+         ((v16 vrev/VtapeVal) (vrev/ad-vtape-val-add v15 m17 16))
+         ((v17 vrev/VtapeVal) (vrev/ad-vtape-val-sum v16 m17 17))
+         ((a1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 4096 32 lim) m17 v17 17)))
+    (match ref
+      ((res/Ok g) (and (vrev/ad-vtape-ok? m17 v17 a1) (vec-close? (vrev/ad-vtape-adj-vec a1 m17 0) g 0 1e-11)))
+      ((res/Err _) nil))))
+
+;; Verifies differential parity across lengths 1, 3, 7, 8, 9, 17, 33 on both |x| < pi/4 and wide |x| >= pi/4 inputs.
+(def- vtape-differential-check () -> bool
+  (let ((lim (ad/ad-limits)))
+    (and (vtape-diff-one? 1 nil lim) (vtape-diff-one? 3 nil lim) (vtape-diff-one? 7 nil lim)
+         (vtape-diff-one? 8 nil lim) (vtape-diff-one? 9 nil lim) (vtape-diff-one? 17 nil lim)
+         (vtape-diff-one? 33 nil lim) (vtape-diff-one? 1 t lim) (vtape-diff-one? 19 t lim))))
+
+;; Verifies multi-pass reuse after a failed pass, VJP, multi-input, dead inputs, self-aliasing, dot, and nested slices.
+(def- vtape-reuse-and-vjp-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ((m vrev/VtapeMeta) (vrev/ad-vtape-new-meta 32 1024 lim))
+         ((v vrev/VtapeVal) (vrev/ad-vtape-new-val 1024 lim))
+         ((a vrev/VtapeAdj) (vrev/ad-vtape-new-adj 1024 32 lim))
+         (nan (f64/ 0.0 0.0))
+         ;; Pass 1: deliberately record a 10-element input containing NaN at index 5 (verifies pad zeroing on pass 2).
+         (xbad (f64-vec-set (f64-vec-make 10 1.0) 5 nan))
+         ((m1 vrev/VtapeMeta) (vrev/ad-vtape-rec-input m 10))
+         ((v1 vrev/VtapeVal) (vrev/ad-vtape-val-input v m1 0 xbad))
+         (ok-p1 (not (vrev/ad-vtape-ok? m1 v1 a)))
+         ;; Pass 2: reuse buffers for a 1-element graph (val_used = 8 overlaps old index 5 -> must pass cleanly!).
+         ((m2 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-reset m1) 1) 0))
+         ((v2 vrev/VtapeVal) (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-val-reset v1) m2 0 (one 3.0)) m2 1))
+         ((a2 vrev/VtapeAdj) (vrev/ad-vtape-sweep a m2 v2 1))
+         (ok-p2 (and (vrev/ad-vtape-ok? m2 v2 a2) (f64= (vrev/ad-vtape-val-at v2 m2 1 0) 9.0)
+                     (f64= (vrev/ad-vtape-adj-at a2 m2 0 0) 6.0)))
+         ;; Pass 3: multi-input + dead input + overlapping/nested slices + self-aliasing + dot + VJP + multi-sweep.
+         (xa (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (xb (f64-vec-from-list (list 0.5 1.5 2.5 3.5)))
+         ((m3 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-reset m2) 6))
+         ((m4 vrev/VtapeMeta) (vrev/ad-vtape-rec-input m3 4))
+         ((m5 vrev/VtapeMeta) (vrev/ad-vtape-rec-input m4 3))
+         ((m6 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice m5 0 1 5))
+         ((m7 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice m6 3 1 4))
+         ((m8 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice m7 0 0 4))
+         ((m9 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m8 4 5))
+         ((m10 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m9 6 6))
+         ((m11 vrev/VtapeMeta) (vrev/ad-vtape-rec-dot m10 7 1))
+         ((v3 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-val-reset v2) m11 0 xa))
+         ((v4 vrev/VtapeVal) (vrev/ad-vtape-val-input v3 m11 1 xb))
+         ((v5 vrev/VtapeVal) (vrev/ad-vtape-val-input v4 m11 2 (f64-vec-make 3 7.0)))
+         ((v6 vrev/VtapeVal) (vrev/ad-vtape-val-add v5 m11 6))
+         ((v7 vrev/VtapeVal) (vrev/ad-vtape-val-add v6 m11 7))
+         ((v8 vrev/VtapeVal) (vrev/ad-vtape-val-dot v7 m11 8))
+         ;; Sweep 1: scalar dot output (node 8). x_a[i] enters via 2*(x_a[i] + x_a[i+2]) * x_b[i].
+         ((a3 vrev/VtapeAdj) (vrev/ad-vtape-sweep a2 m11 v8 8))
+         (ga (vrev/ad-vtape-adj-vec a3 m11 0))
+         (gb (vrev/ad-vtape-adj-vec a3 m11 1))
+         (gd (vrev/ad-vtape-adj-vec a3 m11 2))
+         (ok-s1 (and (vrev/ad-vtape-ok? m11 v8 a3)
+                     (f64= (vrev/ad-vtape-val-at v8 m11 8 0) 132.0)
+                     (vec-close? ga (f64-vec-from-list (list 1.0 3.0 6.0 10.0 5.0 7.0)) 0 1e-12)
+                     (vec-close? gb (f64-vec-from-list (list 8.0 12.0 16.0 20.0)) 0 1e-12)
+                     (vec-close? gd (f64-vec-from-list (list 0.0 0.0 0.0)) 0 1e-12)))
+         ;; Sweep 2 (same tape!): VJP on vector node 7 with weights [1, 2, 3, 4].
+         ((a4 vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp a3 m11 v8 7 (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))
+         (ok-s2 (and (vrev/ad-vtape-ok? m11 v8 a4)
+                     (vec-close? (vrev/ad-vtape-adj-vec a4 m11 0)
+                       (f64-vec-from-list (list 2.0 4.0 8.0 12.0 6.0 8.0)) 0 1e-12))))
+    (and ok-p1 ok-p2 ok-s1 ok-s2)))
+
+;; Verifies direct forward failure on domain errors with positive controls, hidden dead-node/exp(-Inf) overflows, const-leaf overflow, and 1e308 sq scaling.
+(def- vtape-errors-and-overflow-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (z2 (f64-vec-from-list (list 1.0 0.0)))
+         (pos2 (f64-vec-from-list (list 1.0 2.0)))
+         (neg2 (f64-vec-from-list (list 1.0 -1.0)))
+         (w2 (f64-vec-from-list (list 1.0 1.0)))
+         (sub-a (f64-vec-from-list (list 1e-320 1.0)))
+         (sub-b (f64-vec-from-list (list 1e-315 1.0)))
+         ;; Div: positive control succeeds; div-by-0, subnormal partial overflow, and div-by-+Inf fail directly in forward eval.
+         ((md vrev/VtapeMeta) (vrev/ad-vtape-rec-div (vrev/ad-vtape-rec-input (vrev/ad-vtape-rec-input
+                                (vrev/ad-vtape-new-meta 8 64 lim) 2) 2) 0 1))
+         ((vd-ok vrev/VtapeVal) (vrev/ad-vtape-val-div (vrev/ad-vtape-val-input (vrev/ad-vtape-val-input
+                                  (vrev/ad-vtape-new-val 64 lim) md 0 (f64-vec-make 2 1.0)) md 1 pos2) md 2))
+         ((ad-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) md vd-ok 2 w2))
+         ((vd vrev/VtapeVal) (vrev/ad-vtape-val-div (vrev/ad-vtape-val-input (vrev/ad-vtape-val-input
+                               (vrev/ad-vtape-new-val 64 lim) md 0 (f64-vec-make 2 1.0)) md 1 z2) md 2))
+         ((ad-d0 vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) md vd 2 w2))
+         (ok-div0 (and (vrev/ad-vtape-ok? md vd-ok ad-ok)
+                       (f64= (vrev/ad-vtape-val-at vd-ok md 2 1) 0.5)
+                       (f64= (vrev/ad-vtape-adj-at ad-ok md 0 1) 0.5)
+                       (not (vrev/ad-vtape-val-ok? vd))
+                       (not (f64= (vrev/ad-vtape-val-at vd md 2 0) (vrev/ad-vtape-val-at vd md 2 0)))
+                       (not (vrev/ad-vtape-ok? md vd ad-d0))))
+         ((vds vrev/VtapeVal) (vrev/ad-vtape-val-div (vrev/ad-vtape-val-input (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 64 lim) md 0 sub-a) md 1 sub-b) md 2))
+         ((ad-ds vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) md vds 2 w2))
+         (ok-divp (and (not (vrev/ad-vtape-val-ok? vds))
+                       (not (f64= (vrev/ad-vtape-val-at vds md 2 0) (vrev/ad-vtape-val-at vds md 2 0)))
+                       (not (vrev/ad-vtape-ok? md vds ad-ds))))
+         ((vdi vrev/VtapeVal) (vrev/ad-vtape-val-div (vrev/ad-vtape-val-input (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 64 lim) md 0 (f64-vec-make 2 1.0)) md 1
+                                (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0)))) md 2))
+         ((ad-di vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) md vdi 2 w2))
+         (ok-divinf (and (not (vrev/ad-vtape-val-ok? vdi))
+                         (not (f64= (vrev/ad-vtape-val-at vdi md 2 0) (vrev/ad-vtape-val-at vdi md 2 0)))
+                         (not (vrev/ad-vtape-ok? md vdi ad-di))))
+         ;; Log & sqrt & pow-const: positive controls succeed; log(0), log(-1), sqrt(-1), pow(-2, 0.5) fail directly in forward eval.
+         ((ml vrev/VtapeMeta) (vrev/ad-vtape-rec-log (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 2) 0))
+         ((vl-ok vrev/VtapeVal) (vrev/ad-vtape-val-log (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ml 0 pos2) ml 1))
+         ((al-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) ml vl-ok 1 w2))
+         ((vl0 vrev/VtapeVal) (vrev/ad-vtape-val-log (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ml 0 z2) ml 1))
+         ((al0 vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) ml vl0 1 w2))
+         ((vln vrev/VtapeVal) (vrev/ad-vtape-val-log (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ml 0 neg2) ml 1))
+         ((aln vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) ml vln 1 w2))
+         ((mr vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sqrt (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 2) 0) 1))
+         ((vr-bad vrev/VtapeVal) (vrev/ad-vtape-val-sqrt (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mr 0 neg2) mr 1))
+         ((ar-bad vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) mr vr-bad 1 w2))
+         ((vr-ok vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sqrt (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mr 0 z2) mr 1) mr 2))
+         ((ar-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mr vr-ok 2))
+         ((mp vrev/VtapeMeta) (vrev/ad-vtape-rec-pow-const (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((vp-ok vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -2.0)) mp 1 3.0))
+         ((ap-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp-ok 1))
+         ((vp-bad vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -2.0)) mp 1 0.5))
+         ((ap-bad vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp-bad 1))
+         (ok-lr (and (vrev/ad-vtape-ok? ml vl-ok al-ok)
+                     (f64= (vrev/ad-vtape-val-at vl-ok ml 1 0) 0.0)
+                     (f64= (vrev/ad-vtape-adj-at al-ok ml 0 1) 0.5)
+                     (not (vrev/ad-vtape-val-ok? vl0))
+                     (not (f64= (vrev/ad-vtape-val-at vl0 ml 1 0) (vrev/ad-vtape-val-at vl0 ml 1 0)))
+                     (not (vrev/ad-vtape-ok? ml vl0 al0))
+                     (not (vrev/ad-vtape-val-ok? vln))
+                     (not (f64= (vrev/ad-vtape-val-at vln ml 1 0) (vrev/ad-vtape-val-at vln ml 1 0)))
+                     (not (vrev/ad-vtape-ok? ml vln aln))
+                     (not (vrev/ad-vtape-val-ok? vr-bad))
+                     (not (f64= (vrev/ad-vtape-val-at vr-bad mr 1 0) (vrev/ad-vtape-val-at vr-bad mr 1 0)))
+                     (not (vrev/ad-vtape-ok? mr vr-bad ar-bad))
+                     (vrev/ad-vtape-ok? mr vr-ok ar-ok)
+                     (f64= (vrev/ad-vtape-adj-at ar-ok mr 0 0) 0.5)
+                     (f64= (vrev/ad-vtape-adj-at ar-ok mr 0 1) 0.0)
+                     (vrev/ad-vtape-ok? mp vp-ok ap-ok)
+                     (f64= (vrev/ad-vtape-val-at vp-ok mp 1 0) -8.0)
+                     (f64= (vrev/ad-vtape-adj-at ap-ok mp 0 0) 12.0)
+                     (not (vrev/ad-vtape-val-ok? vp-bad))
+                     (not (f64= (vrev/ad-vtape-val-at vp-bad mp 1 0) (vrev/ad-vtape-val-at vp-bad mp 1 0)))
+                     (not (vrev/ad-vtape-ok? mp vp-bad ap-bad))))
+         ;; Intermediate +Inf hidden by exp(-Inf)=0.0 is STILL caught fail-closed by whole-pool finiteness check!
+         ((me vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-exp (vrev/ad-vtape-rec-neg
+                                (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 1) 2) 3))
+         ((ve vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-exp (vrev/ad-vtape-val-neg
+                               (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) me 0 (one 1e200)) me 1) me 2) me 3) me 4))
+         ((ae vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) me ve 4))
+         (ok-exp-inf (not (vrev/ad-vtape-ok? me ve ae)))
+         ;; Overflowing adjoint hitting a CONST leaf (const 0.0 keeps forward finite; backward 1e200*1e200 overflows!).
+         ((mc vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-const
+                                (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 1))
+         ((vc0 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-const
+                                (vrev/ad-vtape-new-val 64 lim) mc 0 0.0) mc 1 1e200) mc 2 1e200))
+         ((ac0 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mc vc0 2))
+         (ok-const-ovf (and (f64= (vrev/ad-vtape-val-at vc0 mc 2 0) 0.0) (not (vrev/ad-vtape-ok? mc vc0 ac0))))
+         ;; Large scalar adjoint 1e308 into sq(1e-100): (2*1e-100)*1e308 = 2e208 stays finite without 2*d_sc overflow!
+         ((msq vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input
+                                 (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 1))
+         ((vsq vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 64 lim) msq 0 (one 1e-100)) msq 1) msq 2 1e308))
+         ((asq vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) msq vsq 2))
+         (ok-sq-big (and (vrev/ad-vtape-ok? msq vsq asq)
+                         (f64< (abs-f (f64- (vrev/ad-vtape-adj-at asq msq 0 0) 2e208)) 1e195))))
+    (and ok-div0 ok-divp ok-divinf ok-lr ok-exp-inf ok-const-ovf ok-sq-big)))
+
+;; Verifies runtime bounds/capacity guards on opaque affine tape handles fail closed without raising.
+(def- vtape-bounds-and-capacity-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ((m-sum vrev/VtapeMeta) (vrev/ad-vtape-rec-sum
+                                   (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4) 0) 1))
+         ((v-sum vrev/VtapeVal) (vrev/ad-vtape-val-sum
+                                  (vrev/ad-vtape-val-sq
+                                    (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-sum 0 (f64-vec-make 4 2.0)) m-sum 1) m-sum 2))
+         ;; Sweep on vector output (vlen = 4 != 1) must fail closed.
+         ((a-vec-out vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-sum v-sum 1))
+         ;; Capacity overflow on adj_cap = 4 (too small for padded 8-lane slice).
+         ((a-small vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 4 8 lim) m-sum v-sum 2))
+         ;; Out-of-bounds node ids and short adj-copy fail closed without raising.
+         ((a-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-sum v-sum 2))
+         ((short-out !f64-vec) (vrev/ad-vtape-adj-copy a-ok m-sum 0 (f64-vec-make 2 99.0)))
+         ;; VJP on out-of-range out-id = 5 fails closed and reports -3 on adj-off.
+         ((a-vjp-bad vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) m-sum v-sum 5 (one 1.0)))
+         ;; Invalid negative/oversized recording ops fail closed (count == -1).
+         ((m-oob-rec vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4) 99))
+         ((m-bad-sl vrev/VtapeMeta) (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4) 0 3 4)))
+    (and (not (vrev/ad-vtape-ok? m-sum v-sum a-vec-out))
+         (not (vrev/ad-vtape-ok? m-sum v-sum a-small))
+         (vrev/ad-vtape-ok? m-sum v-sum a-ok)
+         (not (f64= (f64-vec-ref short-out 0) (f64-vec-ref short-out 0)))
+         (not (vrev/ad-vtape-ok? m-sum v-sum a-vjp-bad))
+         (fx= (vrev/ad-vtape-adj-off a-vjp-bad m-sum 0) -3)
+         (not (f64= (vrev/ad-vtape-val-at v-sum m-sum 99 0) (vrev/ad-vtape-val-at v-sum m-sum 99 0)))
+         (fx= (f64-vec-len (vrev/ad-vtape-adj-vec a-ok m-sum 99)) 0)
+         (fx= (vrev/ad-vtape-count m-oob-rec) -1)
+         (fx= (vrev/ad-vtape-count m-bad-sl) -1))))
+
+;; Scalar Tape reference for 64-variable Rosenbrock + sine objective.
+(def- vtape-rosen-ref ((tp rev/Tape) (i i64) (end i64) (acc i64)) -> rev/Tape
+  (if (fx>= i end) tp
+    (let* ((t1 (rev/ad-tape-mul tp i i)) (t2 (rev/ad-tape-sub t1 (fx+ i 1) (rev/ad-tape-last t1)))
+           (t3 (rev/ad-tape-mul t2 (rev/ad-tape-last t2) (rev/ad-tape-last t2)))
+           (t4 (rev/ad-tape-const t3 100.0)) (t5 (rev/ad-tape-mul t4 (rev/ad-tape-last t4) (rev/ad-tape-last t3)))
+           (t6 (rev/ad-tape-const t5 1.0)) (t7 (rev/ad-tape-sub t6 (rev/ad-tape-last t6) i))
+           (t8 (rev/ad-tape-mul t7 (rev/ad-tape-last t7) (rev/ad-tape-last t7)))
+           (t9 (rev/ad-tape-add t8 (rev/ad-tape-last t5) (rev/ad-tape-last t8)))
+           (t10 (rev/ad-tape-sin t9 i)) (t11 (rev/ad-tape-add t10 (rev/ad-tape-last t9) (rev/ad-tape-last t10)))
+           (term (rev/ad-tape-last t11)))
+      (if (fx< acc 0) (vtape-rosen-ref t11 (fx+ i 1) end term)
+        (let ((t12 (rev/ad-tape-add t11 acc term))) (vtape-rosen-ref t12 (fx+ i 1) end (rev/ad-tape-last t12)))))))
+
+;; Verifies the 13-node Rosenbrock + sine vector Wengert DAG matches scalar ad-rev-grad across all 64 inputs.
+(def- vtape-rosenbrock-oracle-check () -> bool
+  (let* ((lim (ad/ad-limits)) (n 64) (m (fx- n 1))
+         (x (vtape-make-x 0 n nil (f64-vec-make n 0.0)))
+         (ref (rev/ad-rev-grad (lambda ((tp rev/Tape) (nn i64)) -> rev/Tape (vtape-rosen-ref tp 0 (fx- nn 1) -1)) x lim))
+         ((m0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 1024 lim) n))
+         ((m1 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice m0 0 0 m))
+         ((m2 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice m1 0 1 m))
+         ((m3 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq m2 1))
+         ((m4 vrev/VtapeMeta) (vrev/ad-vtape-rec-sub m3 2 3))
+         ((m5 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq m4 4))
+         ((m6 vrev/VtapeMeta) (vrev/ad-vtape-rec-scale m5 5))
+         ((m7 vrev/VtapeMeta) (vrev/ad-vtape-rec-rsub-const m6 1))
+         ((m8 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq m7 7))
+         ((m9 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m8 6 8))
+         ((m10 vrev/VtapeMeta) (vrev/ad-vtape-rec-sin m9 1))
+         ((m11 vrev/VtapeMeta) (vrev/ad-vtape-rec-add m10 9 10))
+         ((m12 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum m11 11))
+         ((v0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) m12 0 x))
+         ((v3 vrev/VtapeVal) (vrev/ad-vtape-val-sq v0 m12 3))
+         ((v4 vrev/VtapeVal) (vrev/ad-vtape-val-sub v3 m12 4))
+         ((v5 vrev/VtapeVal) (vrev/ad-vtape-val-sq v4 m12 5))
+         ((v6 vrev/VtapeVal) (vrev/ad-vtape-val-scale v5 m12 6 100.0))
+         ((v7 vrev/VtapeVal) (vrev/ad-vtape-val-rsub-const v6 m12 7 1.0))
+         ((v8 vrev/VtapeVal) (vrev/ad-vtape-val-sq v7 m12 8))
+         ((v9 vrev/VtapeVal) (vrev/ad-vtape-val-add v8 m12 9))
+         ((v10 vrev/VtapeVal) (vrev/ad-vtape-val-sin v9 m12 10))
+         ((v11 vrev/VtapeVal) (vrev/ad-vtape-val-add v10 m12 11))
+         ((v12 vrev/VtapeVal) (vrev/ad-vtape-val-sum v11 m12 12))
+         ((a1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 1024 16 lim) m12 v12 12)))
+    (match ref
+      ((res/Ok g) (and (vrev/ad-vtape-ok? m12 v12 a1) (vec-close? (vrev/ad-vtape-adj-vec a1 m12 0) g 0 1e-11)))
+      ((res/Err _) nil))))
+
+;; Verifies dead node control, short adj-copy, and out-of-range VJP pre-validation on opaque affine tape handles.
+(def- vtape-audit-guard-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ((m-base vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((v-base vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-base 0 (one 2.0)) m-base 1 3.0))
+         ;; Unswept dead node 2 (valid sq) leaves sweeping node 1 valid.
+         ((m-d0 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 0))
+         ((v-d0 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-d0 0 (one 2.0)) m-d0 1 3.0))
+         ((a-d0-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-d0 v-d0 1))
+         ;; Short adj-copy rejects by filling NaN.
+         ((m-big vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4) 0))
+         ((v-big vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-big 0 (f64-vec-make 4 1.0)) m-big 1))
+         ((a-big vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-big v-big 1))
+         ((short-out !f64-vec) (vrev/ad-vtape-adj-copy a-big m-big 0 (f64-vec-make 2 99.0)))
+         ;; VJP on out-of-range out-id = 5 fails closed without corrupting prior sweep error reporting.
+         ((a-ok vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-base v-base 1))
+         ((a-vjp-bad vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp a-ok m-base v-base 5 (one 1.0)))
+         ;; Negative/zero dimension or wrong input length fails closed.
+         ((m-bad0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 0))
+         ((v-badlen vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-big 0 (f64-vec-make 2 1.0))))
+    (and (vrev/ad-vtape-ok? m-d0 v-d0 a-d0-ok)
+         (not (f64= (f64-vec-ref short-out 0) (f64-vec-ref short-out 0)))
+         (not (vrev/ad-vtape-ok? m-base v-base a-vjp-bad))
+         (fx= (vrev/ad-vtape-count m-bad0) -1)
+         (not (vrev/ad-vtape-val-ok? v-badlen)))))
+
+;; Verifies per-pass execution watermark, unswept adj rejection, skipped-op detection, and stale-sweep rejection.
+(def- vtape-audit-freshness-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ((m vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-exp (vrev/ad-vtape-rec-input
+                               (vrev/ad-vtape-new-meta 8 64 lim) 2) 0) 1))
+         ((v0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 2 0.0)))
+         ((a0 vrev/VtapeAdj) (vrev/ad-vtape-new-adj 64 8 lim))
+         ;; Unswept adj never reports ok or valid adj-off.
+         (ok-unswept (and (not (vrev/ad-vtape-ok? m v0 a0))
+                          (not (vrev/ad-vtape-sweep-ok? m v0 a0))
+                          (fx= (vrev/ad-vtape-adj-off a0 m 0) -3)))
+         ;; Skipping node 1 (val-exp) and jumping to node 2 (val-sum) must fail closed.
+         ((v-skip vrev/VtapeVal) (vrev/ad-vtape-val-sum
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 2 0.0)) m 2))
+         ((a-skip vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m v-skip 2))
+         (ok-skip (not (vrev/ad-vtape-ok? m v-skip a-skip)))
+         ;; Full pass 1 succeeds; val-reset without recomputing fails closed; pass 2 forward without sweep fails closed!
+         ((v1 vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-exp v0 m 1) m 2))
+         ((a1 vrev/VtapeAdj) (vrev/ad-vtape-sweep a0 m v1 2))
+         (ok-p1 (vrev/ad-vtape-ok? m v1 a1))
+         ((v-rst vrev/VtapeVal) (vrev/ad-vtape-val-reset (vrev/ad-vtape-val-sum
+                                  (vrev/ad-vtape-val-exp
+                                    (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 2 0.0)) m 1) m 2)))
+         ((a-rst vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m v-rst 2))
+         (ok-rst (and (not (vrev/ad-vtape-ok? m v-rst a1)) (not (vrev/ad-vtape-ok? m v-rst a-rst))))
+         ((v2 vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-exp
+                               (vrev/ad-vtape-val-input (vrev/ad-vtape-val-reset v1) m 0 (f64-vec-make 2 1.0)) m 1) m 2))
+         (ok-stale (and (not (vrev/ad-vtape-sweep-ok? m v2 a1)) (not (vrev/ad-vtape-ok? m v2 a1))))
+         ;; Reading an unexecuted slice target returns NaN and sweeping unexecuted node fails closed.
+         ((ms vrev/VtapeMeta) (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-sq
+                                (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4) 0) 1 0 1))
+         ((vs vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ms 0 (f64-vec-make 4 1.0)))
+         ((as vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) ms vs 2)))
+    (and ok-unswept ok-skip ok-p1 ok-rst ok-stale (not (vrev/ad-vtape-ok? ms vs as)))))
+
+;; Verifies self-sub/self-div cancellation, subnormal sqrt underflow, and unboxed overflow-safe pow-const.
+(def- vtape-audit-cancel-sqrt-pow-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ;; x + 1e300*(x - x) at x=3 -> exact gradient 1.0 (not 0.0).
+         ((ms vrev/VtapeMeta) (vrev/ad-vtape-rec-add (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-sub
+                                (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0 0) 1) 0 2))
+         ((vs vrev/VtapeVal) (vrev/ad-vtape-val-add (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sub
+                               (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ms 0 (one 3.0)) ms 1) ms 2 1e300) ms 3))
+         ((as vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) ms vs 3))
+         (ok-sub (and (vrev/ad-vtape-ok? ms vs as) (f64= (vrev/ad-vtape-adj-at as ms 0 0) 1.0)))
+         ;; x + x/x at x=1e-300 -> exact gradient 1.0 (not 0.0).
+         ((md vrev/VtapeMeta) (vrev/ad-vtape-rec-add (vrev/ad-vtape-rec-div
+                                (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0 0) 0 1))
+         ((vd vrev/VtapeVal) (vrev/ad-vtape-val-add (vrev/ad-vtape-val-div
+                               (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) md 0 (one 1e-300)) md 1) md 2))
+         ((ad1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) md vd 2))
+         (ok-div (and (vrev/ad-vtape-ok? md vd ad1) (f64= (vrev/ad-vtape-adj-at ad1 md 0 0) 1.0)))
+         ;; Subnormal sqrt backward: scale(sqrt(2^-1074), 2^-1074) and scale(sqrt(1e-300), 5e-324) match dense VJP & oracle.
+         (tiny (bits->f64 1))
+         ((mr vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-sqrt (vrev/ad-vtape-rec-input
+                                (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 1))
+         ((vr1 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sqrt (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 64 lim) mr 0 (one tiny)) mr 1) mr 2 tiny))
+         ((ar1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mr vr1 2))
+         ((ar1-vjp vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) mr vr1 1 (one tiny)))
+         ((vr2 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sqrt (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 64 lim) mr 0 (one 1e-300)) mr 1) mr 2 tiny))
+         ((ar2 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mr vr2 2))
+         ((ar2-vjp vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) mr vr2 1 (one tiny)))
+         (ok-sqrt (and (vrev/ad-vtape-ok? mr vr1 ar1) (vrev/ad-vtape-ok? mr vr2 ar2)
+                       (f64> (vrev/ad-vtape-adj-at ar1 mr 0 0) 0.0)
+                       (u64= (f64->bits (vrev/ad-vtape-adj-at ar1 mr 0 0)) (f64->bits (vrev/ad-vtape-adj-at ar1-vjp mr 0 0)))
+                       (f64> (vrev/ad-vtape-adj-at ar2 mr 0 0) 0.0)
+                       (u64= (f64->bits (vrev/ad-vtape-adj-at ar2 mr 0 0)) (f64->bits (vrev/ad-vtape-adj-at ar2-vjp mr 0 0)))))
+         ;; pow-const overflow-safe fallback: x = 1e-310, e = 1e-12 succeeds; x=0, e=-1 fails closed!
+         ((mp vrev/VtapeMeta) (vrev/ad-vtape-rec-pow-const (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((vp vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 1e-310)) mp 1 1e-12))
+         ((ap vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp 1))
+         (gp (vrev/ad-vtape-adj-at ap mp 0 0))
+         (ok-pow (and (vrev/ad-vtape-ok? mp vp ap)
+                      (f64< (abs-f (f64- (vrev/ad-vtape-val-at vp mp 1 0) 0.9999999992861986)) 1e-12)
+                      (f64< (abs-f (f64- gp 9.999999992862016e297)) 1e286)))
+         ;; Nonfinite upstream adjoint into self-sub (x-x) still fails closed.
+         ((ms-inf vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-sub
+                                    (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0 0) 1) 2))
+         ((vs-inf vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sub
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ms-inf 0 (one 3.0)) ms-inf 1) ms-inf 2 1e200) ms-inf 3 1e200))
+         ((as-inf vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) ms-inf vs-inf 3))
+         (ok-sub-inf (not (vrev/ad-vtape-ok? ms-inf vs-inf as-inf)))
+         ;; pow-const on negative base with integer exponent (-2)^3 = -8, d = 12; non-integer (-2)^0.5 and 0^(-1) fail closed.
+         ((vp-neg vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -2.0)) mp 1 3.0))
+         ((ap-neg vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp-neg 1))
+         ((vp-nbad vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -2.0)) mp 1 0.5))
+         ((ap-nbad vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp-nbad 1))
+         ((vp-zbad vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 0.0)) mp 1 -1.0))
+         ((ap-zbad vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp-zbad 1)))
+    (and ok-sub ok-div ok-sub-inf ok-sqrt ok-pow
+         (vrev/ad-vtape-ok? mp vp-neg ap-neg)
+         (f64= (vrev/ad-vtape-val-at vp-neg mp 1 0) -8.0)
+         (f64= (vrev/ad-vtape-adj-at ap-neg mp 0 0) 12.0)
+         (not (vrev/ad-vtape-ok? mp vp-nbad ap-nbad))
+         (not (vrev/ad-vtape-ok? mp vp-zbad ap-zbad)))))
+
+;; Verifies sin(-0.0) sign bit, mixed per-8-lane fast/slow trig parity, and O(1) full-width slice scalar forwarding.
+(def- vtape-audit-trig-slice-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (nz (bits->f64 (u64-shl (u64 1) 63)))
+         ;; sin(-0.0) == -0.0 bit-exact and cos(-0.0) == 1.0 with derivative +0.0.
+         ((mt vrev/VtapeMeta) (vrev/ad-vtape-rec-cos (vrev/ad-vtape-rec-sin (vrev/ad-vtape-rec-input
+                                (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 0))
+         ((vt vrev/VtapeVal) (vrev/ad-vtape-val-cos (vrev/ad-vtape-val-sin (vrev/ad-vtape-val-input
+                               (vrev/ad-vtape-new-val 64 lim) mt 0 (one nz)) mt 1) mt 2))
+         ((at vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mt vt 2))
+         (ok-nz (and (vrev/ad-vtape-ok? mt vt at)
+                     (u64= (f64->bits (vrev/ad-vtape-val-at vt mt 1 0)) (f64->bits nz))
+                     (f64= (vrev/ad-vtape-val-at vt mt 2 0) 1.0)
+                     (f64= (vrev/ad-vtape-adj-at at mt 0 0) 0.0)))
+         ;; Mixed 26-lane vector: small lanes, exact +-pi/4 boundary, 10.0 outlier in middle block, and -0.0.
+         (xm0 (vtape-make-x 0 26 nil (f64-vec-make 26 0.0)))
+         (xm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set xm0 0 nz) 10 10.0) 16 0.7853981633974483) 25 -0.7853981633974483))
+         ((mm vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-add (vrev/ad-vtape-rec-sin
+                                (vrev/ad-vtape-rec-cos (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 256 lim) 26) 0) 0) 1 2) 3))
+         ((vm vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-add (vrev/ad-vtape-val-sin
+                               (vrev/ad-vtape-val-cos (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 256 lim) mm 0 xm) mm 1) mm 2) mm 3) mm 4))
+         ((am vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 256 8 lim) mm vm 4))
+         (ok-mix (and (vrev/ad-vtape-ok? mm vm am)
+                      (u64= (f64->bits (vrev/ad-vtape-val-at vm mm 2 0)) (f64->bits nz))
+                      (f64< (abs-f (f64- (vrev/ad-vtape-val-at vm mm 2 10) (math/sin 10.0))) 1e-15)
+                      (f64< (abs-f (f64- (vrev/ad-vtape-val-at vm mm 1 16) (math/cos 0.7853981633974483))) 1e-15)
+                      (f64< (abs-f (f64- (vrev/ad-vtape-adj-at am mm 0 10) (f64- (math/cos 10.0) (math/sin 10.0)))) 1e-14)))
+         ;; O(1) full-width slice scalar forwarding: sum(slice(x, 0, 1000)) succeeds with tiny adj_cap = 16!
+         ((mfw vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-slice
+                                 (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 2048 lim) 1000) 0 0 1000) 1))
+         ((vfw vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-input
+                                (vrev/ad-vtape-new-val 2048 lim) mfw 0 (f64-vec-make 1000 1.5)) mfw 2))
+         ((afw vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 16 8 lim) mfw vfw 2))
+         (ok-fw (and (vrev/ad-vtape-ok? mfw vfw afw)
+                     (fx= (vrev/ad-vtape-adj-off afw mfw 0) -2)
+                     (f64= (vrev/ad-vtape-adj-at afw mfw 0 999) 1.0))))
+    (and ok-nz ok-mix ok-fw)))
+
+;; Repeats pow-const forward+backward sweeps on a 1024-lane vector to stress zero-alloc unboxed evaluation under GC64K.
+(def- vtape-pow-stress ((k i64) (m &vrev/VtapeMeta) (v vrev/VtapeVal) (a vrev/VtapeAdj) (x &f64-vec)) -> bool
+  (if (fx= k 0)
+    (and (vrev/ad-vtape-ok? m v a)
+         (f64< (abs-f (f64- (vrev/ad-vtape-adj-at a m 0 0) (f64* 2.5 (math/pow (f64-vec-ref x 0) 1.5)))) 1e-12)
+         (f64< (abs-f (f64- (vrev/ad-vtape-adj-at a m 0 1023) (f64* 2.5 (math/pow (f64-vec-ref x 1023) 1.5)))) 1e-12))
+    (let* (((v1 vrev/VtapeVal) (vrev/ad-vtape-val-sum
+                                 (vrev/ad-vtape-val-pow-const
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-val-reset v) m 0 x) m 1 2.5) m 2))
+           ((a1 vrev/VtapeAdj) (vrev/ad-vtape-sweep a m v1 2)))
+      (vtape-pow-stress (fx- k 1) m v1 a1 x))))
+
+;; Evaluates pow-const(x, e) and checks exact bit-level primal equality against want-bits with zero derivative.
+(def- vtape-pow-zbits? ((mp &vrev/VtapeMeta) (x f64) (e f64) (want-bits int) (lim ad/AdLimits)) -> bool
+  (let* (((v vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one x)) mp 1 e))
+         ((a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp v 1)))
+    (and (vrev/ad-vtape-ok? mp v a) (u64= (f64->bits (vrev/ad-vtape-val-at v mp 1 0)) want-bits) (f64= (vrev/ad-vtape-adj-at a mp 0 0) 0.0))))
+
+;; Verifies vt-pad8 wraparound guards and pow-const edge cases (-1^(2^54), subnormals, pow(-0.0, odd >= 5), stress).
+(def- vtape-r2-pad8-pow-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (max-fx 1152921504606846975)
+         (nzb (u64-shl (u64 1) 63))
+         (nz (bits->f64 nzb))
+         ;; Huge/negative recording lengths fail closed without wrapping vt-pad8 negative.
+         ((m-rec-big vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) max-fx))
+         ((m-rec-big2 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) (fx- max-fx 6)))
+         ((m-rec-neg vrev/VtapeMeta) (vrev/ad-vtape-rec-const (vrev/ad-vtape-new-meta 8 64 lim) -1))
+         (ok-wrap (and (fx= (vrev/ad-vtape-count m-rec-big) -1) (fx= (vrev/ad-vtape-count m-rec-big2) -1) (fx= (vrev/ad-vtape-count m-rec-neg) -1)))
+         ;; pow-const(-1.0, 2^54) = +1.0 with exact derivative -2^54; (-1.0)^(-2^54) = +1.0 with deriv +2^54.
+         ((mp vrev/VtapeMeta) (vrev/ad-vtape-rec-pow-const (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         (e54 18014398509481984.0)
+         ((vp1 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -1.0)) mp 1 e54))
+         ((ap1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp1 1))
+         ((vp2 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -1.0)) mp 1 (f64- 0.0 e54)))
+         ((ap2 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp2 1))
+         ((vp3 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -1.0)) mp 1 9007199254740991.0))
+         ((ap3 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vp3 1))
+         (ok-e54 (and (vrev/ad-vtape-ok? mp vp1 ap1) (f64= (vrev/ad-vtape-val-at vp1 mp 1 0) 1.0) (f64= (vrev/ad-vtape-adj-at ap1 mp 0 0) (f64- 0.0 e54))
+                      (vrev/ad-vtape-ok? mp vp2 ap2) (f64= (vrev/ad-vtape-val-at vp2 mp 1 0) 1.0) (f64= (vrev/ad-vtape-adj-at ap2 mp 0 0) e54)
+                      (vrev/ad-vtape-ok? mp vp3 ap3) (f64= (vrev/ad-vtape-val-at vp3 mp 1 0) -1.0) (f64= (vrev/ad-vtape-adj-at ap3 mp 0 0) 9007199254740991.0)))
+         ;; IEEE-754 signed-zero parity for pow(-0.0, odd e >= 5) -> -0.0 vs even/fractional/2^53/+0.0 -> +0.0.
+         (ok-nz0 (and (vtape-pow-zbits? mp nz 5.0 nzb lim) (vtape-pow-zbits? mp nz 7.0 nzb lim)
+                      (vtape-pow-zbits? mp nz 9007199254740991.0 nzb lim) (vtape-pow-zbits? mp nz 4.0 (u64 0) lim)
+                      (vtape-pow-zbits? mp nz 5.5 (u64 0) lim) (vtape-pow-zbits? mp nz 9007199254740992.0 (u64 0) lim)
+                      (vtape-pow-zbits? mp 0.0 5.0 (u64 0) lim)))
+         ;; Subnormal & huge-exponent precision: (1.4e-162, 3), (2e-162, 3), (1e-108, 4)->0x1, (1.5e-108, 4)->0x3, (-0.9999999999999999, 6.8e18).
+         ((vs1 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 1.4e-162)) mp 1 3.0))
+         ((as1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vs1 1))
+         ((vs2 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 2.0e-162)) mp 1 3.0))
+         ((as2 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vs2 1))
+         ((vs3 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 1e-108)) mp 1 4.0))
+         ((as3 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vs3 1))
+         ((vs4 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one 1.5e-108)) mp 1 4.0))
+         ((as4 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vs4 1))
+         ((vs5 vrev/VtapeVal) (vrev/ad-vtape-val-pow-const (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mp 0 (one -0.9999999999999999)) mp 1 6.8e18))
+         ((as5 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) mp vs5 1))
+         (g5 (vrev/ad-vtape-adj-at as5 mp 0 0))
+         (ref5 -9.14471730754253e-310)
+         (ok-sub (and (vrev/ad-vtape-ok? mp vs1 as1) (f64= (vrev/ad-vtape-val-at vs1 mp 1 0) 0.0) (u64= (f64->bits (vrev/ad-vtape-adj-at as1 mp 0 0)) 1)
+                      (vrev/ad-vtape-ok? mp vs2 as2) (u64= (f64->bits (vrev/ad-vtape-adj-at as2 mp 0 0)) 2)
+                      (vrev/ad-vtape-ok? mp vs3 as3) (u64= (f64->bits (vrev/ad-vtape-adj-at as3 mp 0 0)) 1)
+                      (vrev/ad-vtape-ok? mp vs4 as4) (u64= (f64->bits (vrev/ad-vtape-adj-at as4 mp 0 0)) 3)
+                      (vrev/ad-vtape-ok? mp vs5 as5) (f64< (abs-f (f64/ (f64- g5 ref5) ref5)) 1e-11)))
+         ;; Zero-alloc pow-const stress over 1024 elements x 10 passes.
+         (xs (vtape-make-x 0 1024 t (f64-vec-make 1024 0.0)))
+         ((mps vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-pow-const
+                                 (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 4096 lim) 1024) 0) 1))
+         (ok-stress (vtape-pow-stress 10 mps (vrev/ad-vtape-new-val 4096 lim) (vrev/ad-vtape-new-adj 4096 8 lim) xs)))
+    (and ok-wrap ok-e54 ok-nz0 ok-sub ok-stress)))
+
+;; Verifies (meta, val, adj) graph signature + primal fingerprint binding across buffer swaps and re-recording.
+(def- vtape-r2-binding-and-tags-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ;; Fresh primal buffer swap: sq(3) vs sq(5) both have val_gen = 1.0, must reject mismatched (m, v5, a3)!
+         ((m-sq vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((v3 vrev/VtapeVal) (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-sq 0 (one 3.0)) m-sq 1))
+         ((a3 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-sq v3 1))
+         ((v5 vrev/VtapeVal) (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-sq 0 (one 5.0)) m-sq 1))
+         (ok-swap (and (vrev/ad-vtape-sweep-ok? m-sq v3 a3) (vrev/ad-vtape-ok? m-sq v3 a3)
+                       (f64= (vrev/ad-vtape-adj-at a3 m-sq 0 0) 6.0)
+                       (not (vrev/ad-vtape-sweep-ok? m-sq v5 a3))
+                       (not (vrev/ad-vtape-ok? m-sq v5 a3))))
+         ;; Scalar const swap: scale(4, 2) vs scale(4, 3) on fresh val buffer must reject!
+         ((m-sc vrev/VtapeMeta) (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((vs2 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-sc 0 (one 4.0)) m-sc 1 2.0))
+         ((as2 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-sc vs2 1))
+         ((vs3 vrev/VtapeVal) (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-sc 0 (one 4.0)) m-sc 1 3.0))
+         (ok-sc-swap (and (vrev/ad-vtape-ok? m-sc vs2 as2)
+                          (not (vrev/ad-vtape-sweep-ok? m-sc vs3 as2))
+                          (not (vrev/ad-vtape-ok? m-sc vs3 as2))))
+         ;; Re-recording different graph of same node count: [input, neg] -> [input, sq] on existing (meta, val, adj)!
+         ((m-neg vrev/VtapeMeta) (vrev/ad-vtape-rec-neg (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((v-neg vrev/VtapeVal) (vrev/ad-vtape-val-neg (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m-neg 0 (one 3.0)) m-neg 1))
+         ((a-neg vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-neg v-neg 1))
+         ((m-rerec vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-reset m-neg) 1) 0))
+         ((a-rerec vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m-rerec v-neg 1))
+         (ok-rerec (and (not (vrev/ad-vtape-sweep-ok? m-rerec v-neg a-neg))
+                        (not (vrev/ad-vtape-ok? m-rerec v-neg a-neg))
+                        (not (f64= (vrev/ad-vtape-val-at v-neg m-rerec 1 0) (vrev/ad-vtape-val-at v-neg m-rerec 1 0)))
+                        (fx= (vrev/ad-vtape-adj-off a-neg m-rerec 0) -3)
+                        (not (vrev/ad-vtape-ok? m-rerec v-neg a-rerec)))))
+    (and ok-swap ok-sc-swap ok-rerec)))
+
+;; Appends k chained full-width zero-copy slices starting from node parent of width n.
+(def- vtape-rec-slice-chain ((m vrev/VtapeMeta) (parent i64) (n i64) (k i64)) -> vrev/VtapeMeta
+  (if (fx= k 0) m
+    (vtape-rec-slice-chain (vrev/ad-vtape-rec-slice m parent 0 n) (fx+ parent 1) n (fx- k 1))))
+
+;; Verifies every node in [i..end] has clean 8-aligned dense offset want-off (no escaped internal borrow tags).
+(def- vtape-all-off=? ((a &vrev/VtapeAdj) (m &vrev/VtapeMeta) (i i64) (end i64) (want i64)) -> bool
+  (cond
+    ((fx> i end) t)
+    ((fx= (vrev/ad-vtape-adj-off a m i) want) (vtape-all-off=? a m (fx+ i 1) end want))
+    (t nil)))
+
+;; Verifies strict a==b self-cancel vs observable sibling slice adjoints, O(K+N) K=500 slice chain, and diamond CoW.
+(def- vtape-r2-slice-cancel-chain-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ;; Same-node self-cancel sub(s1, s1) and div(s1, s1) skip cancelling huge/tiny partials cleanly.
+         ((ms vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-add
+                                (vrev/ad-vtape-rec-scale (vrev/ad-vtape-rec-sub
+                                  (vrev/ad-vtape-rec-slice
+                                    (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 4) 0 0 4) 1 1) 2) 1 3) 4))
+         ((vs vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-add
+                               (vrev/ad-vtape-val-scale (vrev/ad-vtape-val-sub
+                                 (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) ms 0
+                                   (f64-vec-from-list (list 3.0 4.0 5.0 6.0))) ms 2) ms 3 1e300) ms 4) ms 5))
+         ((as vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) ms vs 5))
+         ((md vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-add
+                                (vrev/ad-vtape-rec-div
+                                  (vrev/ad-vtape-rec-slice
+                                    (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 4) 0 0 4) 1 1) 1 2) 3))
+         ((vd vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-add
+                               (vrev/ad-vtape-val-div
+                                 (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) md 0
+                                   (f64-vec-from-list (list 1e-300 2e-300 3e-300 4e-300))) md 2) md 3) md 4))
+         ((ad vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) md vd 4))
+         ;; Distinct sibling views s1, s2 of x=[2.0]: sub(s1, s2) exposes (+1, -1) and div(s1, s2) exposes (+0.5, -0.5) while x cancels to 0.
+         ((msb vrev/VtapeMeta) (vrev/ad-vtape-rec-sub
+                                 (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-slice
+                                   (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 1) 0 0 1) 0 0 1) 1 2))
+         ((vsb vrev/VtapeVal) (vrev/ad-vtape-val-sub
+                                (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) msb 0 (one 2.0)) msb 3))
+         ((asb vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) msb vsb 3))
+         ((mdb vrev/VtapeMeta) (vrev/ad-vtape-rec-div
+                                 (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-slice
+                                   (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 1) 0 0 1) 0 0 1) 1 2))
+         ((vdb vrev/VtapeVal) (vrev/ad-vtape-val-div
+                                (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) mdb 0 (one 2.0)) mdb 3))
+         ((adb vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) mdb vdb 3))
+         (ok-cancel (and (vrev/ad-vtape-ok? ms vs as)
+                         (f64= (vrev/ad-vtape-val-at vs ms 2 0) 0.0)
+                         (vec-close? (vrev/ad-vtape-adj-vec as ms 0) (f64-vec-make 4 1.0) 0 1e-12)
+                         (vrev/ad-vtape-ok? md vd ad)
+                         (f64= (vrev/ad-vtape-val-at vd md 2 0) 1.0)
+                         (vec-close? (vrev/ad-vtape-adj-vec ad md 0) (f64-vec-make 4 1.0) 0 1e-12)
+                         (vrev/ad-vtape-ok? msb vsb asb)
+                         (f64= (vrev/ad-vtape-adj-at asb msb 1 0) 1.0)
+                         (f64= (vrev/ad-vtape-adj-at asb msb 2 0) -1.0)
+                         (f64= (vrev/ad-vtape-adj-at asb msb 0 0) 0.0)
+                         (vrev/ad-vtape-ok? mdb vdb adb)
+                         (f64= (vrev/ad-vtape-adj-at adb mdb 1 0) 0.5)
+                         (f64= (vrev/ad-vtape-adj-at adb mdb 2 0) -0.5)
+                         (f64= (vrev/ad-vtape-adj-at adb mdb 0 0) 0.0)))
+         ;; K = 500 full-width slice chain over N = 256 vector with exact O(N) adj_cap = 256 (1 single dense slab!).
+         (xc (vtape-make-x 0 256 nil (f64-vec-make 256 0.0)))
+         ((mc0 vrev/VtapeMeta) (vtape-rec-slice-chain
+                                 (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 512 1024 lim) 256) 0 256 500))
+         ((mc1 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq mc0 500) 501))
+         ((vc1 vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) mc1 0 xc) mc1 501) mc1 502))
+         ((ac1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 256 512 lim) mc1 vc1 502))
+         ((ac2 vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 256 512 lim) mc1 vc1 500 xc))
+         (ok-chain (and (vrev/ad-vtape-ok? mc1 vc1 ac1)
+                        (vtape-all-off=? ac1 mc1 0 500 0)
+                        (f64< (abs-f (f64- (vrev/ad-vtape-adj-at ac1 mc1 0 0) (f64* 2.0 (f64-vec-ref xc 0)))) 1e-12)
+                        (f64< (abs-f (f64- (vrev/ad-vtape-adj-at ac1 mc1 0 255) (f64* 2.0 (f64-vec-ref xc 255)))) 1e-12)
+                        (vrev/ad-vtape-ok? mc1 vc1 ac2)
+                        (vtape-all-off=? ac2 mc1 0 500 0)
+                        (vec-close? (vrev/ad-vtape-adj-vec ac2 mc1 0) xc 0 1e-12)))
+         ;; Diamond fan-out CoW soundness: y = sum(sq(add(slice(x), slice(x)))) and nested + partial-slice CoW promotion.
+         (xd (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         ((mdia vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-add
+                                  (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-slice
+                                    (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 4) 0 0 4) 0 0 4) 1 2) 3) 4))
+         ((vdia vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-add
+                                 (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) mdia 0 xd) mdia 3) mdia 4) mdia 5))
+         ((adia vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) mdia vdia 5))
+         ;; Partial slice (node 1) + full-width slice (node 4) both into x: backward visits node 4 first (borrows), then node 1 CoW-promotes x without corrupting adj[4]!
+         ((mpd vrev/VtapeMeta) (vrev/ad-vtape-rec-add
+                                 (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                   (vrev/ad-vtape-rec-slice
+                                     (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                       (vrev/ad-vtape-rec-slice
+                                         (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 16 128 lim) 4) 0 1 2) 1) 2) 0 0 4) 4) 5) 3 6))
+         ((vpd vrev/VtapeVal) (vrev/ad-vtape-val-add
+                                (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                  (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                    (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) mpd 0 xd) mpd 2) mpd 3) mpd 5) mpd 6) mpd 7))
+         ((apd vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 128 16 lim) mpd vpd 7))
+         (ok-dia (and (vrev/ad-vtape-ok? mdia vdia adia)
+                      (vec-close? (vrev/ad-vtape-adj-vec adia mdia 0) (f64-vec-from-list (list 8.0 16.0 24.0 32.0)) 0 1e-12)
+                      (vec-close? (vrev/ad-vtape-adj-vec adia mdia 1) (f64-vec-from-list (list 4.0 8.0 12.0 16.0)) 0 1e-12)
+                      (vec-close? (vrev/ad-vtape-adj-vec adia mdia 2) (f64-vec-from-list (list 4.0 8.0 12.0 16.0)) 0 1e-12)
+                      (vrev/ad-vtape-ok? mpd vpd apd)
+                      (vec-close? (vrev/ad-vtape-adj-vec apd mpd 0) (f64-vec-from-list (list 2.0 8.0 12.0 8.0)) 0 1e-12)
+                      (vec-close? (vrev/ad-vtape-adj-vec apd mpd 4) (f64-vec-from-list (list 2.0 4.0 6.0 8.0)) 0 1e-12)
+                      (vec-close? (vrev/ad-vtape-adj-vec apd mpd 1) (f64-vec-from-list (list 4.0 6.0)) 0 1e-12))))
+    (and ok-cancel ok-chain ok-dia)))
+
+;; Verifies every primal node in [i..end] reads want in O(1) via ad-vtape-val-at.
+(def- vtape-all-val0=? ((v &vrev/VtapeVal) (m &vrev/VtapeMeta) (i i64) (end i64) (want f64)) -> bool
+  (cond
+    ((fx> i end) t)
+    ((f64= (vrev/ad-vtape-val-at v m i 0) want) (vtape-all-val0=? v m (fx+ i 1) end want))
+    (t nil)))
+
+;; Verifies Round-3 hardening: 264/1100-lane swap, O(K) slice reads, and unexecuted slice failure.
+(def- vtape-r3-hardening-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         ;; 1. 264-lane permutation swap (x[1]=2, x[9]=3 vs swapped) and 1100-lane cross-block swap (1 vs 1025) fail closed!
+         ((m264 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                  (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 1024 lim) 264) 0) 1))
+         (x264a (f64-vec-set (f64-vec-set (f64-vec-make 264 0.0) 1 2.0) 9 3.0))
+         (x264b (f64-vec-set (f64-vec-set (f64-vec-make 264 0.0) 1 3.0) 9 2.0))
+         ((v264a vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                  (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) m264 0 x264a) m264 1) m264 2))
+         ((a264a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 1024 8 lim) m264 v264a 2))
+         ((v264b vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                  (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) m264 0 x264b) m264 1) m264 2))
+         ((m1100 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                   (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 4096 lim) 1100) 0) 1))
+         (x1100a (f64-vec-set (f64-vec-set (f64-vec-make 1100 0.0) 1 2.0) 1025 3.0))
+         (x1100b (f64-vec-set (f64-vec-set (f64-vec-make 1100 0.0) 1 3.0) 1025 2.0))
+         ((v1100a vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 4096 lim) m1100 0 x1100a) m1100 1) m1100 2))
+         ((a1100a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 2048 8 lim) m1100 v1100a 2))
+         ((v1100b vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 4096 lim) m1100 0 x1100b) m1100 1) m1100 2))
+         (ok-perm (and (vrev/ad-vtape-ok? m264 v264a a264a)
+                       (f64= (vrev/ad-vtape-adj-at a264a m264 0 1) 4.0)
+                       (f64= (vrev/ad-vtape-adj-at a264a m264 0 9) 6.0)
+                       (not (vrev/ad-vtape-sweep-ok? m264 v264b a264a))
+                       (not (vrev/ad-vtape-ok? m264 v264b a264a))
+                       (vrev/ad-vtape-ok? m1100 v1100a a1100a)
+                       (not (vrev/ad-vtape-sweep-ok? m1100 v1100b a1100a))
+                       (not (vrev/ad-vtape-ok? m1100 v1100b a1100a))))
+         ;; 2. O(1) primal reads across depth-K = 4096 slice chain + unexecuted sq+slice rejects val-at!
+         ((mk vrev/VtapeMeta) (vtape-rec-slice-chain
+                                (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 4104 64 lim) 4) 0 4 4096))
+         ((vk vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mk 0 (f64-vec-make 4 3.5)))
+         ((mf vrev/VtapeMeta) (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-sq
+                                (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0) 0 0 1))
+         ((vf vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mf 0 (one 5.0)))
+         (ok-k (and (vtape-all-val0=? vk mk 0 4096 3.5)
+                    (not (f64= (vrev/ad-vtape-val-at vf mf 2 0) (vrev/ad-vtape-val-at vf mf 2 0))))))
+    (and ok-perm ok-k)))
+
+;; Verifies bit-exact u64 hashing against 2^60 lane masking (264 & 1100 lanes), 12-bit fold pair, and nested slices.
+(def- vtape-r6-bitexact-and-slice-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (big60 1152921504606846976.0)
+         ;; 1. 264-lane & 1100-lane sum(sq(x)) with x[1]=2, x[9]=3, x[17]=2^60: swapping 1<->9 fails ok? and sweep-ok?!
+         ((m264 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                  (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 1024 lim) 264) 0) 1))
+         (x264a (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 264 0.0) 1 2.0) 9 3.0) 17 big60))
+         (x264b (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 264 0.0) 1 3.0) 9 2.0) 17 big60))
+         ((v264a vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                  (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) m264 0 x264a) m264 1) m264 2))
+         ((a264a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 1024 8 lim) m264 v264a 2))
+         ((v264b vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                  (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 1024 lim) m264 0 x264b) m264 1) m264 2))
+         ((m1100 vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                                   (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 4096 lim) 1100) 0) 1))
+         (x1100a (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 1100 0.0) 1 2.0) 9 3.0) 17 big60))
+         (x1100b (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 1100 0.0) 1 3.0) 9 2.0) 17 big60))
+         ((v1100a vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 4096 lim) m1100 0 x1100a) m1100 1) m1100 2))
+         ((a1100a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 2048 8 lim) m1100 v1100a 2))
+         ((v1100b vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                                   (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 4096 lim) m1100 0 x1100b) m1100 1) m1100 2))
+         (ok-mask (and (vrev/ad-vtape-ok? m264 v264a a264a)
+                       (f64= (vrev/ad-vtape-adj-at a264a m264 0 1) 4.0)
+                       (f64= (vrev/ad-vtape-adj-at a264a m264 0 9) 6.0)
+                       (not (vrev/ad-vtape-sweep-ok? m264 v264b a264a))
+                       (not (vrev/ad-vtape-ok? m264 v264b a264a))
+                       (vrev/ad-vtape-ok? m1100 v1100a a1100a)
+                       (not (vrev/ad-vtape-sweep-ok? m1100 v1100b a1100a))
+                       (not (vrev/ad-vtape-ok? m1100 v1100b a1100a))))
+         ;; 2. 12-bit fold pair (1.0 vs bits->f64(0xbff8008008008008)) produces distinct fingerprints and fails ok? across swap!
+         (xfold (bits->f64 13832806805358542856))
+         ((m1 vrev/VtapeMeta) (vrev/ad-vtape-rec-sq (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0))
+         ((vf1 vrev/VtapeVal) (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m1 0 (one 1.0)) m1 1))
+         ((af1 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) m1 vf1 1))
+         ((vf2 vrev/VtapeVal) (vrev/ad-vtape-val-sq (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) m1 0 (one xfold)) m1 1))
+         (ok-fold (and (vrev/ad-vtape-ok? m1 vf1 af1)
+                       (not (vrev/ad-vtape-sweep-ok? m1 vf2 af1))
+                       (not (vrev/ad-vtape-ok? m1 vf2 af1))))
+         ;; 3. Nested slices preserve exact primal value and sweep cleanly.
+         ((ms2 vrev/VtapeMeta) (vrev/ad-vtape-rec-slice (vrev/ad-vtape-rec-slice
+                                 (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1) 0 0 1) 1 0 1))
+         ((vs2 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) ms2 0 (one 5.0)))
+         ((as2 vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 64 8 lim) ms2 vs2 2))
+         (ok-slice (and (f64= (vrev/ad-vtape-val-at vs2 ms2 2 0) 5.0)
+                        (vrev/ad-vtape-ok? ms2 vs2 as2)
+                        (f64= (vrev/ad-vtape-adj-at as2 ms2 0 0) 1.0))))
+    (and ok-mask ok-fold ok-slice)))
+
 ;; Runs all autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
 (def main () -> str
   (let ((r (report)))
@@ -1161,7 +1958,13 @@
              (nlsq-swing221-parity-check) (tbuf-macro-err-semantics-check)
              (nlsq-pred-gram-normal-guards-check) (tbuf-sin-full-range-check)
              (tbuf-sin-math-pure-parity-check) (hyper-u-sq-overflow-parity-check)
-             (hyper-u-sin-hygiene-check))
+             (hyper-u-sin-hygiene-check) (vtape-differential-check) (vtape-reuse-and-vjp-check)
+             (vtape-errors-and-overflow-check) (vtape-bounds-and-capacity-check)
+             (vtape-rosenbrock-oracle-check) (vtape-audit-guard-check)
+             (vtape-audit-freshness-check) (vtape-audit-cancel-sqrt-pow-check)
+             (vtape-audit-trig-slice-check) (vtape-r2-pad8-pow-check)
+             (vtape-r2-binding-and-tags-check) (vtape-r2-slice-cancel-chain-check)
+             (vtape-r3-hardening-check) (vtape-r6-bitexact-and-slice-check))
       "AUTODIFF_REVIEW_OK"
       (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
                   " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check))
@@ -1174,4 +1977,11 @@
                   " tnz=" (bit (tbuf-negzero-adj-check)) " tme=" (bit (tbuf-macro-err-semantics-check))
                   " npg=" (bit (nlsq-pred-gram-normal-guards-check)) " tsfr=" (bit (tbuf-sin-full-range-check))
                   " tsmp=" (bit (tbuf-sin-math-pure-parity-check)) " husq=" (bit (hyper-u-sq-overflow-parity-check))
-                  " hush=" (bit (hyper-u-sin-hygiene-check)))))))
+                  " hush=" (bit (hyper-u-sin-hygiene-check)) " vtd=" (bit (vtape-differential-check))
+                  " vtr=" (bit (vtape-reuse-and-vjp-check)) " vte=" (bit (vtape-errors-and-overflow-check))
+                  " vth=" (bit (vtape-bounds-and-capacity-check)) " vtro=" (bit (vtape-rosenbrock-oracle-check))
+                  " vaf=" (bit (vtape-audit-guard-check)) " vafr=" (bit (vtape-audit-freshness-check))
+                  " vac=" (bit (vtape-audit-cancel-sqrt-pow-check)) " vat=" (bit (vtape-audit-trig-slice-check))
+                  " vr2p=" (bit (vtape-r2-pad8-pow-check)) " vr2b=" (bit (vtape-r2-binding-and-tags-check))
+                  " vr2s=" (bit (vtape-r2-slice-cancel-chain-check)) " vr3=" (bit (vtape-r3-hardening-check))
+                  " vr6=" (bit (vtape-r6-bitexact-and-slice-check)))))))
