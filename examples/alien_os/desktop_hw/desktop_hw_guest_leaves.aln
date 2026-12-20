@@ -211,7 +211,7 @@
         (return (+ p 5))))
 
     ;; Build TPM 2.0 wire command into cmd[0..512): kind_meta = kind | (nt_or_len << 8).
-    ;; kind: 0=StartupClear, 1=NV_ReadPublic, 2=NV_DefineSpace, 3=NV_Increment, 4=NV_Read, 5=NV_Write.
+    ;; kind: 0=StartupClear, 1=NV_ReadPublic, 2=NV_DefineSpace, 3=NV_Increment, 4=NV_Read, 5=NV_Write, 6=NV_Write_u64_be.
     (def dhw_aln_tpm_build_cmd ((cmd (slice u8 mut)) (data (slice u8)) (kind_meta i64) (handle i64)) -> i64
       (if (< (len cmd) 512) (return -1))
       (let* ((kind i64 (bit-and kind_meta 255))
@@ -258,8 +258,8 @@
             (set! p (call-leaf dhw_aln_tpm_pwap cmd p))
             (put! cmd p (bit-and (shr meta 8) 255)) (put! cmd (+ p 1) (bit-and meta 255))
             (put! cmd (+ p 2) 0) (put! cmd (+ p 3) 0) (set! p (+ p 4))))
-        (if (= kind 5)
-          (let* ((dlen i64 meta)
+        (if (or (= kind 5) (= kind 6))
+          (let* ((dlen i64 (if (= kind 6) 8 meta))
                  (i i64 0))
             (if (or (< dlen 0) (> dlen (len data)) (> (+ 35 dlen) 512)) (return -1))
             (set! cc 311)
@@ -268,14 +268,40 @@
             (set! p (call-leaf dhw_aln_tpm_pwap cmd p))
             (put! cmd p (bit-and (shr dlen 8) 255)) (put! cmd (+ p 1) (bit-and dlen 255))
             (set! p (+ p 2))
-            (while (< i dlen) (put! cmd (+ p i) (at data i)) (set! i (+ i 1)))
+            (if (= kind 6)
+              (while (< i 8) (put! cmd (+ p i) (at data (- 7 i))) (set! i (+ i 1)))
+              (while (< i dlen) (put! cmd (+ p i) (at data i)) (set! i (+ i 1))))
             (set! p (+ p dlen))
             (put! cmd p 0) (put! cmd (+ p 1) 0) (set! p (+ p 2))))
         (if (= cc 0) (return -1))
         (put! cmd 0 (bit-and (shr tag 8) 255)) (put! cmd 1 (bit-and tag 255))
         (let* ((dmy i64 (call-leaf dhw_aln_be32_put cmd 2 p)))
           (set! dmy (call-leaf dhw_aln_be32_put cmd 6 cc))
+          (if (<= (+ p 3) 512) (progn (put! cmd p 0) (put! cmd (+ p 1) 0) (put! cmd (+ p 2) 0)))
           (return p))))
+
+    ;; Parse 12-byte TPM CRB response header into info[0..16): {rlen, rc}; returns 0 if valid else -1.
+    (def dhw_aln_tpm_rsp_hdr ((hdr (slice u8)) (info (slice u8 mut))) -> i64
+      (if (or (< (len hdr) 12) (< (len info) 16)) (return -1))
+      (let* ((rlen i64 (bit-or (bit-or (shl (at hdr 2) 24) (shl (at hdr 3) 16))
+                               (bit-or (shl (at hdr 4) 8) (at hdr 5))))
+             (rc i64 (bit-or (bit-or (shl (at hdr 6) 24) (shl (at hdr 7) 16))
+                             (bit-or (shl (at hdr 8) 8) (at hdr 9)))))
+        (put-u64! info 0 rlen)
+        (put-u64! info 8 rc)
+        (if (or (< rlen 10) (> rlen 512)) (return -1) (return 0))))
+
+    ;; Parse TPM2_NV_Read response and decode big-endian u64 into out_val[0..8) little-endian; returns TPM RC.
+    (def dhw_aln_tpm_parse_read_u64 ((rsp (slice u8)) (out_val (slice u8 mut)) (rlen i64)) -> i64
+      (if (< (len out_val) 8) (return 257))
+      (let* ((rc i64 (call-leaf dhw_aln_tpm_parse_read rsp out_val rlen 8)))
+        (if (!= rc 0) (return rc))
+        (let* ((hi i64 (bit-or (bit-or (shl (at out_val 0) 24) (shl (at out_val 1) 16))
+                               (bit-or (shl (at out_val 2) 8) (at out_val 3))))
+               (lo i64 (bit-or (bit-or (shl (at out_val 4) 24) (shl (at out_val 5) 16))
+                               (bit-or (shl (at out_val 6) 8) (at out_val 7)))))
+          (put-u64! out_val 0 (bit-or (shl hi 32) lo))
+          (return 0))))
 
     ;; Parse TPM2_NV_Read response in rsp[0..rlen), copy want_len bytes into out, and return TPM RC.
     (def dhw_aln_tpm_parse_read ((rsp (slice u8)) (out (slice u8 mut)) (rlen i64) (want_len i64)) -> i64
@@ -541,6 +567,332 @@
           (return 0)
           (return 1))))))
 
+;; Freestanding Typed Alien-S Ring-0 VirtIO-Blk payload verify, P8 lock barrier, R3 ctx, UI commit, and probe leaves.
+(def xa-dhw-guest-r0-src ()
+  '(;; Verify 1024-byte VirtIO-Blk still payload SHA-256 and deterministic pattern in constant time.
+    (def dhw_aln_blk_verify_payload ((read_buf (slice u8)) (man_pay_sha (slice u8)) (scr (slice u8 mut))) -> i64
+      (if (or (< (len read_buf) 1024) (< (len man_pay_sha) 32) (< (len scr) 640)) (return 2))
+      (let* ((dmy i64 (call-leaf dhw_aln_sha256_span read_buf scr 0 1024))
+             (diff1 i64 0)
+             (diff2 i64 0)
+             (i i64 0))
+        (while (< i 32)
+          (set! diff1 (bit-or diff1 (bit-xor (at scr i) (at man_pay_sha i))))
+          (set! i (+ i 1)))
+        (if (!= diff1 0) (return 2))
+        (set! i 0)
+        (while (< i 1024)
+          (let* ((exp i64 (bit-and (bit-xor (+ (* i 37) 90) (shr i 3)) 255)))
+            (set! diff2 (bit-or diff2 (bit-xor (at read_buf i) exp))))
+          (set! i (+ i 1)))
+        (if (!= diff2 0) (return 2) (return 0))))
+
+    ;; P8 lock-barrier helper: mode 0 populates 104B burn args; mode 1 checks all 10 lock-barrier invariants.
+    (def dhw_aln_lock_barrier_eval ((args (slice u8)) (bargs (slice u8 mut))) -> i64
+      (if (< (len args) 88) (return 0))
+      (let* ((mode i64 (load-u64 args 0)))
+        (if (= mode 0)
+          (progn
+            (if (< (len bargs) 104) (return -1))
+            (put-u64! bargs 0 1) (put-u64! bargs 8 1) (put-u64! bargs 16 1) (put-u64! bargs 24 1)
+            (put-u64! bargs 32 1) (put-u64! bargs 40 1) (put-u64! bargs 48 100) (put-u64! bargs 56 5000)
+            (put-u64! bargs 64 1) (put-u64! bargs 72 0) (put-u64! bargs 80 0) (put-u64! bargs 88 2)
+            (put-u64! bargs 96 2)
+            (return 0)))
+        (let* ((tpm_ok i64 (load-u64 args 8))
+               (wr_rej i64 (load-u64 args 16))
+               (st_eq i64 (load-u64 args 24))
+               (st_lt i64 (load-u64 args 32))
+               (st_ok i64 (load-u64 args 40))
+               (w0 i64 (load-u64 args 48))
+               (w1 i64 (load-u64 args 56))
+               (rb i64 (load-u64 args 64))
+               (blanked i64 (load-u64 args 72))
+               (nonblack i64 (load-u64 args 80)))
+          (if (and (!= tpm_ok 0) (!= wr_rej 0) (= st_eq 1) (= st_lt 1) (= st_ok 0)
+                   (= w1 (+ w0 1)) (>= rb 2) (= blanked 972800) (= nonblack 0))
+            (return 1)
+            (return 0)))))
+
+    ;; Initialize DhwRing3Ctx (184B) for domain entry from args[0..32): {dom_id, u_pml4_0, u_pml4_1, commit_blocked}.
+    ;; Returns slot (0 or 1) on valid domain or -1 on invalid domain.
+    (def dhw_aln_init_r3_ctx ((ctx (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len ctx) 184) (< (len args) 32)) (return -1))
+      (let* ((dom i64 (load-u64 args 0))
+             (slot i64 (if (= dom 6) 0 (if (= dom 4) 1 -1))))
+        (if (< slot 0) (return -1))
+        (put-u64! ctx 72 (if (= slot 0) (load-u64 args 8) (load-u64 args 16)))
+        (put-u64! ctx 80 (if (= slot 0) 6291456 11534336))
+        (put-u64! ctx 88 (if (= slot 0) 5242880 10551296))
+        (put-u32! ctx 96 (if (= slot 0) 80 600))
+        (put-u32! ctx 100 (if (= slot 0) 120 158))
+        (put-u32! ctx 104 (if (= slot 0) 460 580))
+        (put-u32! ctx 108 (if (= slot 0) 320 460))
+        (put-u32! ctx 112 (if (!= (load-u64 args 24) 0) 1 0))
+        (put-u32! ctx 116 dom)
+        (put-u32! ctx 120 slot)
+        (put-u32! ctx 124 0) (put-u32! ctx 128 0) (put-u32! ctx 132 0)
+        (put-u64! ctx 136 0) (put-u64! ctx 144 0) (put-u64! ctx 152 0)
+        (put-u32! ctx 160 0) (put-u32! ctx 164 0) (put-u32! ctx 168 0) (put-u32! ctx 172 0)
+        (return slot)))
+
+    ;; Prepare Root 6 cargs[29] (out[0..232)), blit bargs[9] (out[232..304)), and next_seq (out[304..312))
+    ;; for SYS_UI_COMMIT, enforcing clip-rect and slice-disjointness guards. bargs_pa passed at out[0..8).
+    (def dhw_aln_prep_ui_commit ((ctx (slice u8)) (tf (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len ctx) 184) (< (len tf) 160) (< (len out) 312)) (return 0))
+      (let* ((bargs_pa i64 (load-u64 out 0))
+             (dx i64 (load-u64 tf 72))
+             (dy i64 (load-u64 tf 80))
+             (w i64 (load-u64 tf 88))
+             (h i64 (load-u64 tf 40))
+             (sgpa i64 (load-u64 ctx 80))
+             (cx i64 (load-u32 ctx 96))
+             (cy i64 (load-u32 ctx 100))
+             (cw i64 (load-u32 ctx 104))
+             (ch i64 (load-u32 ctx 108))
+             (cblk i64 (load-u32 ctx 112))
+             (adom i64 (load-u32 ctx 116))
+             (fseq i64 (load-u64 ctx 176))
+             (nseq i64 (+ fseq 1))
+             (fb i64 (if (and (u<= w 1280) (u<= h 800)) (shl (* w h) 2) 0)))
+        (if (or (= sgpa 0) (= cw 0) (= ch 0) (= w 0) (= h 0)
+                (u> w 1280) (u> h 800) (u< dy 40)
+                (u< dx cx) (u< dy cy) (u> w cw) (u> h ch)
+                (u> (- dx cx) (- cw w)) (u> (- dy cy) (- ch h))
+                (u> dx (- 1280 w)) (u> dy (- 800 h)) (u> fb 4194304)
+                (!= (call-leaf dhw_aln_slices_disjoint 16777216 4096000 sgpa 4194304) 1)
+                (!= (call-leaf dhw_aln_slices_disjoint 16777216 4096000 bargs_pa 72) 1)
+                (!= (call-leaf dhw_aln_slices_disjoint sgpa 4194304 bargs_pa 72) 1))
+          (return 0))
+        (put-u64! out 0 1) (put-u64! out 8 0) (put-u64! out 16 1)
+        (put-u64! out 24 1) (put-u64! out 32 1)
+        (put-u64! out 40 adom) (put-u64! out 48 adom)
+        (put-u64! out 56 1) (put-u64! out 64 1) (put-u64! out 72 1)
+        (put-u64! out 80 1) (put-u64! out 88 1) (put-u64! out 96 1)
+        (put-u64! out 104 1) (put-u64! out 112 1)
+        (put-u64! out 120 0) (put-u64! out 128 1) (put-u64! out 136 3)
+        (put-u64! out 144 nseq) (put-u64! out 152 fseq)
+        (put-u64! out 160 fb) (put-u64! out 168 4194304)
+        (put-u64! out 176 2) (put-u64! out 184 0) (put-u64! out 192 0) (put-u64! out 200 2)
+        (put-u64! out 208 cblk) (put-u64! out 216 1) (put-u64! out 224 0)
+        (put-u64! out 232 dx) (put-u64! out 240 dy) (put-u64! out 248 w) (put-u64! out 256 h)
+        (put-u64! out 264 (shl w 2))
+        (put-u64! out 272 cx) (put-u64! out 280 cy)
+        (put-u64! out 288 (+ cx cw)) (put-u64! out 296 (+ cy ch))
+        (put-u64! out 304 nseq)
+        (return 1)))
+
+    ;; Validate all 8 hardware MMIO device probe registers read at guest boot (32B u32 array).
+    (def dhw_aln_check_dev_probe ((probe (slice u8))) -> i64
+      (if (< (len probe) 32) (return 0))
+      (if (and (= (load-u32 probe 0) 1953655158) (= (load-u32 probe 4) 16)
+               (= (load-u32 probe 8) 1953655158) (= (load-u32 probe 12) 18)
+               (= (load-u32 probe 16) 1953655158) (= (load-u32 probe 20) 2)
+               (= (load-u32 probe 24) 1397444417) (= (bit-and (load-u32 probe 28) 129) 129))
+        (return 1)
+        (return 0)))))
+
+;; Pack four ASCII/u8 bytes into a little-endian 32-bit integer (always fits in fixnum).
+(def xa-dhw-le32 (b0 b1 b2 b3)
+  (+ b0 (+ (* b1 256) (+ (* b2 65536) (* b3 16777216)))))
+
+;; Pack RGBA8 pixel with alpha=255 into little-endian u32.
+(def xa-dhw-rgba (r g b)
+  (+ r (+ (* g 256) (+ (* b 65536) 4278190080))))
+
+;; Emit Typed Alien-S writes copying string s into buf at constant offset off (4B chunks + tail).
+(def xa-dhw-s-str-writes (buf off s i n acc)
+  (cond
+    ((>= i n) (reverse acc))
+    ((<= (+ i 4) n)
+     (let* ((w (xa-dhw-le32 (byte s i) (byte s (+ i 1)) (byte s (+ i 2)) (byte s (+ i 3)))))
+       (xa-dhw-s-str-writes buf off s (+ i 4) n (cons (list 'put-u32! buf (+ off i) w) acc))))
+    (t
+     (xa-dhw-s-str-writes buf off s (+ i 1) n (cons (list 'put! buf (+ off i) (byte s i)) acc)))))
+
+;; Emit Typed Alien-S u64 table writes into buf starting at off.
+(def xa-dhw-s-u64-tbl (buf off xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-dhw-s-u64-tbl buf (+ off 8) (cdr xs) (cons (list 'put-u64! buf off (car xs)) acc))))
+
+;; Emit one 80-byte FILL_RECT draw op into ops at constant offset pos.
+(def xa-dhw-s-rect-op (ops pos x y w h px cx0 cy0 cx1 cy1)
+  (list (list 'put-u64! ops pos 1)
+        (list 'put-u64! ops (+ pos 8) x) (list 'put-u64! ops (+ pos 16) y)
+        (list 'put-u64! ops (+ pos 24) w) (list 'put-u64! ops (+ pos 32) h)
+        (list 'put-u64! ops (+ pos 40) px)
+        (list 'put-u64! ops (+ pos 48) cx0) (list 'put-u64! ops (+ pos 56) cy0)
+        (list 'put-u64! ops (+ pos 64) cx1) (list 'put-u64! ops (+ pos 72) cy1)))
+
+;; Emit four 80-byte FILL_RECT draw ops forming a stroke rectangle of width sw at pos (320 bytes).
+(def xa-dhw-s-stroke-op (ops pos x y w h sw px cx0 cy0 cx1 cy1)
+  (append (xa-dhw-s-rect-op ops pos x y w sw px cx0 cy0 cx1 cy1)
+          (append (xa-dhw-s-rect-op ops (+ pos 80) x (- (+ y h) sw) w sw px cx0 cy0 cx1 cy1)
+                  (append (xa-dhw-s-rect-op ops (+ pos 160) x y sw h px cx0 cy0 cx1 cy1)
+                          (xa-dhw-s-rect-op ops (+ pos 240) (- (+ x w) sw) y sw h px cx0 cy0 cx1 cy1)))))
+
+;; Emit one 136-byte DRAW_TEXT draw op into ops at constant offset pos.
+(def xa-dhw-s-text-op (ops pos x y s px cx0 cy0 cx1 cy1)
+  (append (list (list 'put-u64! ops pos 2)
+                (list 'put-u64! ops (+ pos 8) x) (list 'put-u64! ops (+ pos 16) y)
+                (list 'put-u64! ops (+ pos 24) px)
+                (list 'put-u64! ops (+ pos 32) cx0) (list 'put-u64! ops (+ pos 40) cy0)
+                (list 'put-u64! ops (+ pos 48) cx1) (list 'put-u64! ops (+ pos 56) cy1)
+                (list 'put-u64! ops (+ pos 64) (len s)))
+          (xa-dhw-s-str-writes ops (+ pos 72) s 0 (len s) nil)))
+
+;; Emit a packed 512-byte TCB strip preset conditional branch inside dhw_aln_pack_strip_preset.
+(def xa-dhw-s-strip-case (id sec amask r1 r2 clk s0 s1 s2)
+  (list 'if (list '= 'preset id)
+        (cons 'progn
+              (append
+                (list (list 'put-u64! 'state 0 sec) (list 'put-u64! 'state 8 amask)
+                      (list 'put-u64! 'state 16 (len r1)) (list 'put-u64! 'state 24 (len r2))
+                      (list 'put-u64! 'state 32 (len clk))
+                      (list 'put-u64! 'state 40 (len s0)) (list 'put-u64! 'state 48 (len s1))
+                      (list 'put-u64! 'state 56 (len s2)))
+                (append (xa-dhw-s-str-writes 'state 64 r1 0 (len r1) nil)
+                        (append (xa-dhw-s-str-writes 'state 128 r2 0 (len r2) nil)
+                                (append (xa-dhw-s-str-writes 'state 192 clk 0 (len clk) nil)
+                                        (append (xa-dhw-s-str-writes 'state 208 s0 0 (len s0) nil)
+                                                (append (xa-dhw-s-str-writes 'state 232 s1 0 (len s1) nil)
+                                                        (append (xa-dhw-s-str-writes 'state 256 s2 0 (len s2) nil)
+                                                                '((return 0))))))))))))
+
+;; Exact 95-glyph 5x8 bitmap table verbatim from lib/os_ui_font.aln for ASCII 0x20..0x7e.
+(def xa-dhw-font-glyphs ()
+  '(0 141872464000 354334801920 377229770048 154231044224 887049440352
+    432068479392 141733920768 73291534400 279242150144 5014982656 4461826048
+    4232 32505856 128 36578796032 499950339520 150462403008 499325740000
+    1031914162112 75517364288 1083339490752 215317267904 1066297204992
+    499875628480 499876137344 134221824 134221960 73299923008 1041203200
+    279241101568 499325730944 500084490720 499893454368 1049648220096
+    499844138432 981988854656 1082900628448 1082900627968 499851511264
+    602972669472 485469852096 242734942592 604139833888 567489872864
+    613833819680 611684238880 499878774208 1049648185856 499878906272
+    1049648319008 533127530432 1069585404032 602957989312 602957981824
+    602962318656 602709247520 602709037184 1066297213920 489903366592
+    558618445856 483253094848 148746797056 992 279172874240 471320032
+    567960717248 520634848 35955197408 488620512 216120172800 521714734
+    567960716832 137845936576 68922968652 567561441856 416750375360 895145632
+    1025033760 488162752 1025047056 521714721 764953088 520554432 284416025792
+    588828064 588818560 588961088 581052960 588823598 1042424800 107533701216
+    141872468096 829066187520 324599808))
+
+;; Freestanding Typed Alien-S font initializer, constant-time passphrase verifier, and custody leaves.
+(def xa-dhw-guest-ui-base-src ()
+  (list
+    (append '(def dhw_aln_init_font ((font (slice u8 mut))) -> i64
+               (if (< (len font) 760) (return -1)))
+            (append (xa-dhw-s-u64-tbl 'font 0 (xa-dhw-font-glyphs) nil)
+                    '((return 0))))
+    (list 'def 'dhw_aln_passphrase_match '((buf (slice u8)) (scr (slice u8 mut))) '-> 'i64
+          '(if (< (len scr) 640) (return 0))
+          (list 'let*
+                (list (list 'rc 'i64 '(call-leaf dhw_aln_sha256_span buf scr 0 (len buf)))
+                      (list 'd 'i64
+                            (list 'bit-or
+                                  (list 'bit-or
+                                        (list 'bit-or (list 'bit-xor '(load-u32 scr 0) (xa-dhw-le32 255 27 1 154))
+                                              (list 'bit-xor '(load-u32 scr 4) (xa-dhw-le32 151 203 189 154)))
+                                        (list 'bit-or (list 'bit-xor '(load-u32 scr 8) (xa-dhw-le32 80 22 139 170))
+                                              (list 'bit-xor '(load-u32 scr 12) (xa-dhw-le32 101 69 163 149))))
+                                  (list 'bit-or
+                                        (list 'bit-or (list 'bit-xor '(load-u32 scr 16) (xa-dhw-le32 157 21 141 212))
+                                              (list 'bit-xor '(load-u32 scr 20) (xa-dhw-le32 215 110 244 24)))
+                                        (list 'bit-or (list 'bit-xor '(load-u32 scr 24) (xa-dhw-le32 81 10 59 15))
+                                              (list 'bit-xor '(load-u32 scr 28) (xa-dhw-le32 143 71 192 201))))))
+                      '(i i64 0))
+                '(while (< i 640) (put-u64! scr i 0) (set! i (+ i 8)))
+                '(if (and (= rc 0) (= d 0)) (return 1) (return 0))))
+    '(def dhw_aln_test_custody_disjoint ((st_pa i64)) -> i64
+       (if (!= (call-leaf dhw_aln_slices_disjoint st_pa 5632 (+ st_pa 512) 5120) 0) (return 0))
+       (if (!= (call-leaf dhw_aln_slices_disjoint 16777216 4096000 16781312 5632) 0) (return 0))
+       (if (!= (call-leaf dhw_aln_slices_disjoint 33554416 32 16777216 4096000) 0) (return 0))
+       (return 1))))
+
+;; Freestanding Typed Alien-S TCB strip preset state packer (presets 0..10).
+(def xa-dhw-guest-strip-preset-src ()
+  (list
+    (list 'def 'dhw_aln_pack_strip_preset '((state (slice u8 mut)) (preset i64)) '-> 'i64
+          '(if (< (len state) 512) (return -1))
+          '(let* ((i i64 0)) (while (< i 512) (put-u64! state i 0) (set! i (+ i 8))))
+          (xa-dhw-s-strip-case 0 0 0 "Keys: AlienPic" "app" "12:00" "" "" "")
+          (xa-dhw-s-strip-case 1 0 0 "Keys: AlienPic" "app" "12:02" "" "" "")
+          (xa-dhw-s-strip-case 2 0 0 "Keys: AlienFiles" "app" "12:00" "" "" "")
+          (xa-dhw-s-strip-case 3 0 0 "Keys: AlienFiles" "app" "12:02" "" "" "")
+          (xa-dhw-s-strip-case 4 0 0 "Launcher: AlienOS" "launcher" "12:00" "" "" "")
+          (xa-dhw-s-strip-case 5 0 0 "Keys: AlienPic" "launcher" "12:02" "" "" "")
+          (xa-dhw-s-strip-case 6 0 0 "Keys: AlienFiles" "launcher" "12:02" "" "" "")
+          (xa-dhw-s-strip-case 7 1 0 "Secure: Photo Picker" "AlienFiles for AlienPic" "12:00" "" "" "")
+          (xa-dhw-s-strip-case 8 1 0 "Secure: Unlock" "AlienOS Display for AlienOS Display" "12:01" "" "" "")
+          (xa-dhw-s-strip-case 9 0 1 "Keys: AlienPic" "app" "12:00" "AlienPic" "" "")
+          (xa-dhw-s-strip-case 10 0 7 "Keys: AlienPic" "app" "12:00" "AlienPic" "AlienFiles" "AlienTerm")
+          '(return -1))))
+
+;; Emit part 0 of the unlocked 1280x800 desktop draw-op list (backdrop + AlienPic chrome).
+(def xa-dhw-desktop-part0-ops ()
+  (let* ((wfg (xa-dhw-rgba 244 247 252)))
+    (append (xa-dhw-s-rect-op 'ops 0 0 40 1280 760 (xa-dhw-rgba 24 36 52) 0 40 1280 800)
+            (append (xa-dhw-s-rect-op 'ops 80 80 92 460 28 (xa-dhw-rgba 38 78 134) 0 40 1280 800)
+                    (append (xa-dhw-s-text-op 'ops 160 88 98 "A AlienPic" wfg 80 92 540 120)
+                            (append (xa-dhw-s-rect-op 'ops 296 456 94 24 24 (xa-dhw-rgba 76 86 102) 0 40 1280 800)
+                                    (append (xa-dhw-s-text-op 'ops 376 464 98 "_" wfg 0 40 1280 800)
+                                            (append (xa-dhw-s-rect-op 'ops 512 484 94 24 24 (xa-dhw-rgba 76 86 102) 0 40 1280 800)
+                                                    (append (xa-dhw-s-text-op 'ops 592 492 98 "#" wfg 0 40 1280 800)
+                                                            (append (xa-dhw-s-rect-op 'ops 728 512 94 24 24 (xa-dhw-rgba 180 56 64) 0 40 1280 800)
+                                                                    (append (xa-dhw-s-text-op 'ops 808 520 98 "X" wfg 0 40 1280 800)
+                                                                            (append (xa-dhw-s-rect-op 'ops 944 80 120 460 320 (xa-dhw-rgba 18 28 40) 0 40 1280 800)
+                                                                                    (append (xa-dhw-s-stroke-op 'ops 1024 80 120 460 320 2 (xa-dhw-rgba 58 112 184) 0 40 1280 800)
+                                                                                            '((put-u64! ops 1344 0) (return 1352)))))))))))))))
+
+;; Emit part 1/2 of the unlocked 1280x800 desktop draw-op list (post-Ring3 label + AlienFiles window).
+(def xa-dhw-desktop-post-ops (lbl)
+  (append (xa-dhw-s-text-op 'ops 0 132 370 lbl (xa-dhw-rgba 226 234 246) 80 120 540 440)
+          (append (xa-dhw-s-rect-op 'ops 136 600 130 580 28 (xa-dhw-rgba 58 64 76) 0 40 1280 800)
+                  (append (xa-dhw-s-text-op 'ops 216 608 136 "S AlienFiles" (xa-dhw-rgba 244 247 252) 600 130 1180 158)
+                          (append (xa-dhw-s-rect-op 'ops 352 600 158 580 460 (xa-dhw-rgba 22 30 42) 0 40 1280 800)
+                                  (append (xa-dhw-s-stroke-op 'ops 432 600 158 580 460 2 (xa-dhw-rgba 74 86 106) 0 40 1280 800)
+                                          (append (xa-dhw-s-text-op 'ops 752 620 178 "/photos/sunset.ppm      3072 KB" (xa-dhw-rgba 232 238 248) 600 158 1180 618)
+                                                  (append (xa-dhw-s-text-op 'ops 888 620 206 "/docs/manifest.sexp        2 KB" (xa-dhw-rgba 186 202 224) 600 158 1180 618)
+                                                          (append (xa-dhw-s-text-op 'ops 1024 620 234 "/keystore/tpm_nv.bin      12 B " (xa-dhw-rgba 186 202 224) 600 158 1180 618)
+                                                                  (append (xa-dhw-s-rect-op 'ops 1160 620 280 540 2 (xa-dhw-rgba 48 64 86) 0 40 1280 800)
+                                                                          (append (xa-dhw-s-text-op 'ops 1240 620 300 "Bare-Metal KVM Ring-3 + TPM2 CRB" (xa-dhw-rgba 118 214 162) 600 158 1180 618)
+                                                                                  '((put-u64! ops 1376 0) (return 1384)))))))))))))
+
+;; Emit consent overlay draw-op list for granted=0 or granted=1.
+(def xa-dhw-consent-ops (granted)
+  (let* ((wht (xa-dhw-rgba 255 255 255))
+         (msg (if (= granted 1) "Consent COMMITTED (EV-L quiet window OK)" "Hardware-latched consent (EV-L 400ms quiet)"))
+         (mcol (if (= granted 1) (xa-dhw-rgba 120 240 164) (xa-dhw-rgba 232 238 248)))
+         (bcol (if (= granted 1) (xa-dhw-rgba 32 184 96) (xa-dhw-rgba 48 134 78)))
+         (blbl (if (= granted 1) "GRANTED" "ALLOW")))
+    (append (xa-dhw-s-rect-op 'ops 0 360 220 560 200 (xa-dhw-rgba 28 34 46) 0 40 1280 800)
+            (append (xa-dhw-s-stroke-op 'ops 80 360 220 560 200 2 (xa-dhw-rgba 224 166 56) 0 40 1280 800)
+                    (append (xa-dhw-s-rect-op 'ops 400 360 220 560 30 (xa-dhw-rgba 154 62 34) 0 40 1280 800)
+                            (append (xa-dhw-s-text-op 'ops 480 372 227 "EXPORT sunset.ppm -> 10.42.0.1:4242 UDP" wht 0 40 1280 800)
+                                    (append (xa-dhw-s-text-op 'ops 616 372 264 msg mcol 0 40 1280 800)
+                                            (append (xa-dhw-s-rect-op 'ops 752 376 380 120 28 bcol 0 40 1280 800)
+                                                    (append (xa-dhw-s-text-op 'ops 832 388 386 blbl wht 0 40 1280 800)
+                                                            (append (xa-dhw-s-rect-op 'ops 968 784 380 120 28 (xa-dhw-rgba 96 102 114) 0 40 1280 800)
+                                                                    (append (xa-dhw-s-text-op 'ops 1048 796 386 "DENY" wht 0 40 1280 800)
+                                                                            '((put-u64! ops 1184 0) (return 1192)))))))))))))
+
+;; Freestanding Typed Alien-S desktop and consent overlay scene draw-op generator leaves.
+(def xa-dhw-guest-scene-src ()
+  (list
+    (list 'def 'dhw_aln_emit_desktop_ops '((ops (slice u8 mut)) (part i64)) '-> 'i64
+          '(if (< (len ops) 1536) (return -1))
+          (list 'if '(= part 0) (cons 'progn (xa-dhw-desktop-part0-ops)))
+          (list 'if '(= part 1) (cons 'progn (xa-dhw-desktop-post-ops "sunset.ppm  1280x800  EV-L KVM")))
+          (list 'if '(= part 2) (cons 'progn (xa-dhw-desktop-post-ops "sunset.ppm  1280x800  EV-F KVM fixture")))
+          '(return -1))
+    (list 'def 'dhw_aln_emit_consent_ops '((ops (slice u8 mut)) (granted i64)) '-> 'i64
+          '(if (< (len ops) 1280) (return -1))
+          (list 'if '(= granted 0) (cons 'progn (xa-dhw-consent-ops 0))
+                (cons 'progn (xa-dhw-consent-ops 1))))))
+
 ;; Combined freestanding desktop_hw guest auxiliary leaf source list.
 (def xa-dhw-guest-leaves-src ()
   (append (xa-dhw-guest-sha-k-src)
@@ -550,7 +902,12 @@
                                   (append (xa-dhw-guest-tpm-src)
                                           (append (xa-dhw-guest-blk-scen-src)
                                                   (append (xa-dhw-guest-pt-src)
-                                                          (xa-dhw-guest-hw-src)))))))))
+                                                          (append (xa-dhw-guest-hw-src)
+                                                                  (append (xa-dhw-guest-r0-src)
+                                                                          (append (xa-dhw-guest-ui-base-src)
+                                                                                  (append (xa-dhw-guest-strip-preset-src)
+                                                                                          (append (xa-dhw-guest-scene-src)
+                                                                                                  (xa-dhw-guest-scens-leaves-src))))))))))))))
 
 ;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw guest auxiliary leaves.
 (def xa-dhw-guest-leaves-emit (raw wrapper dump) !fs-rw
