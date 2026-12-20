@@ -61,10 +61,17 @@
 
 ;; Extracts and writes the embedded PTX to out-path; returns true on success.
 (def- extract-ptx! ((cc str) (tmpdir str) (out-path str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmpdir "ptx_extract.c"))
-         (bin (sh/path-join tmpdir "ptx_extract"))
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath tmpdir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" pdir "--only" "plan-ops") ""))
+         (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
+         (src (sh/path-join pdir "ptx_extract.c"))
+         (bin (sh/path-join pdir "ptx_extract"))
          (_ws (sh/write-atomic src (ptx-extractor-src) 384))
-         (build (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+         (build (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                   (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
          (_bb (check (cat "compile PTX extractor: " (at build 2)) (fx= 0 (at build 0))))
          (run (sh/exec-cmd (list bin) ""))
          (_rb (check (cat "run PTX extractor: rc=" (str (at run 0))) (fx= 0 (at run 0))))

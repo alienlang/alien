@@ -1,0 +1,1081 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/diffusion/gen_unicode_tables.aln -- Generate ext/ml/diffusion/diff_unicode_tables.aln from lib/unicode.aln (UCD 16.0.0)
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib ext/ml/diffusion/gen_unicode_tables.aln [--out <path>] [--check] [--allow-unicode-version]
+;;;
+;;; Reuses Alien's pure UCD 16.0.0 tables (`lib/unicode.aln` and its `unicode_data_*` shards)
+;;; across all 1,114,112 scalar values (U+0000..U+10FFFF) to emit sorted binary-searched tables for:
+;;;   - Unicode General Categories: \p{L}, \p{N}, and exact Unicode White_Space (\s)
+;;;   - Full UAX #29 Extended Grapheme Cluster Boundary Machine (GB3-GB13, official UCD 16.0.0)
+;;;   - Full Unicode lowercase (.lower())
+;;;   - Full UAX #15 NFC/NFKC normalization (NFD/NFKD decompositions, CCC, primary composites)
+
+(import result :as res)
+(import unicode :as uc)
+(import unicode_utf8 :as uu)
+(import unicode_data_prop :as pd)
+(import unicode_data_seg :as sd)
+(import unicode_data_case :as cd)
+(import unicode_data_norm :as nd)
+(import unicode_norm :as nm)
+(import unicode_case :as cs)
+(import sh :as sh)
+
+;; Expected pinned Unicode Character Database version.
+(def- expected-unicode-version () -> str "16.0.0")
+
+;; True iff path exists as a non-symlink entry (safe-lstat returns (ok . stat) with non-nil stat).
+(def- path-exists-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (safe-lstat p)))
+    (and (eq (car st) 'ok) (not (null (cdr st))))))
+
+;; Default output path: prefers diff_unicode_tables.aln beside ALIEN_SCRIPT_PATH (works from any cwd),
+;; then beside argv[0] or in cwd (when run inside ext/ml/diffusion), falling back to repo-root relative path.
+(def- default-out-path () -> str (!io !fs-ro !exec !try)
+  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (sp-dir (if (and (not (null sp)) (fx> (len (str sp)) 0)) (sh/dirname (str sp)) ""))
+         (sp-beside (if (and (fx> (len sp-dir) 0) (not (equal sp-dir ".")))
+                      (sh/path-join sp-dir "diff_unicode_tables.aln")
+                      ""))
+         (a0 (if (pairp (sys-argv)) (car (sys-argv)) ""))
+         (sdir (if (fx> (len a0) 0) (sh/dirname a0) ""))
+         (beside (if (and (fx> (len sdir) 0) (not (equal sdir ".")))
+                   (sh/path-join sdir "diff_unicode_tables.aln")
+                   "diff_unicode_tables.aln")))
+    (cond
+      ((and (fx> (len sp-beside) 0) (path-exists-p sp-beside))
+       sp-beside)
+      ((and (path-exists-p beside) (not (equal beside "ext/ml/diffusion/diff_unicode_tables.aln")))
+       beside)
+      ((path-exists-p "ext/ml/diffusion/diff_unicode_tables.aln")
+       "ext/ml/diffusion/diff_unicode_tables.aln")
+      ((path-exists-p "diff_unicode_tables.aln")
+       "diff_unicode_tables.aln")
+      ((fx> (len sp-beside) 0) sp-beside)
+      (t "ext/ml/diffusion/diff_unicode_tables.aln"))))
+
+;; Lowercase hex digit byte for nibble n in 0..15.
+(def- hex-digit ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Appends 2 lowercase hex digits of byte b (0..255) to sb.
+(def- push-hex2! ((sb !strbuf) (b i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte! sb (hex-digit (fxand (fxshr b 4) 15)))
+    (hex-digit (fxand b 15))))
+
+;; Appends 6 lowercase hex digits of 24-bit integer v to sb.
+(def- push-hex6! ((sb !strbuf) (v i64)) -> !strbuf
+  (push-hex2!
+    (push-hex2!
+      (push-hex2! sb (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 8) 255))
+    (fxand v 255)))
+
+;; Appends every byte of s as 2 lowercase hex digits to sb.
+(def- push-bytes-hex! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (push-bytes-hex! (push-hex2! sb (byte s i)) s (fx+ i 1) n)))
+
+;; Exact Unicode 16.0 White_Space property (PropList.txt; excludes U+001C..U+001F).
+(def- white-space? ((cp i64)) -> bool
+  (cond
+    ((and (fx>= cp 9) (fx<= cp 13)) t)
+    ((fx= cp 32) t)
+    ((or (fx= cp 133) (fx= cp 160) (fx= cp 5760)) t)
+    ((and (fx>= cp 8192) (fx<= cp 8202)) t)
+    ((or (fx= cp 8232) (fx= cp 8233) (fx= cp 8239) (fx= cp 8287) (fx= cp 12288)) t)
+    (t nil)))
+
+;; Dispatches range predicate kind across all 1,114,112 code points.
+;; Kinds: 0=L, 1=N, 2=White_Space, 3=GCB Extend, 4=GCB SpacingMark, 5=GCB Prepend,
+;; 6=GCB Control, 7=ExtPict, 8=InCB Consonant, 9=InCB Extend, 10=InCB Linker.
+(def- range-pred ((kind i64) (cp i64)) -> bool
+  (case kind
+    (0 (let ((g (pd/gc-of cp))) (and (fx>= g 5) (fx<= g 9))))
+    (1 (let ((g (pd/gc-of cp))) (and (fx>= g 13) (fx<= g 15))))
+    (2 (white-space? cp))
+    (3 (fx= (sd/seg-gcb (sd/seg-class cp)) 4))
+    (4 (fx= (sd/seg-gcb (sd/seg-class cp)) 8))
+    (5 (fx= (sd/seg-gcb (sd/seg-class cp)) 7))
+    (6 (fx= (sd/seg-gcb (sd/seg-class cp)) 3))
+    (7 (fx= (fxand (sd/seg-x (sd/seg-class cp)) 1) 1))
+    (8 (fx= (fxshr (sd/seg-x (sd/seg-class cp)) 1) 1))
+    (9 (fx= (fxshr (sd/seg-x (sd/seg-class cp)) 1) 2))
+    (else (fx= (fxshr (sd/seg-x (sd/seg-class cp)) 1) 3))))
+
+;; Scans 0..0x10FFFF to collect contiguous inclusive ranges matching predicate kind.
+;; Returns (count . hex-string) where each range is packed as 12 hex digits (lo6 + hi6).
+(def- build-ranges-loop ((kind i64) (cp i64) (start i64) (cnt i64) (sb !strbuf)) -> (pair i64 str)
+  (if (fx>= cp 1114112)
+    (if (fx>= start 0)
+      (cons (fx+ cnt 1) (strbuf-to-str (push-hex6! (push-hex6! sb start) 1114111)))
+      (cons cnt (strbuf-to-str sb)))
+    (let ((ok (range-pred kind cp)))
+      (cond
+        ((and ok (fx< start 0)) (build-ranges-loop kind (fx+ cp 1) cp cnt sb))
+        ((and (not ok) (fx>= start 0))
+         (build-ranges-loop kind (fx+ cp 1) -1 (fx+ cnt 1) (push-hex6! (push-hex6! sb start) (fx- cp 1))))
+        (t (build-ranges-loop kind (fx+ cp 1) start cnt sb))))))
+
+;; Builds packed hex range table for predicate kind.
+(def- build-ranges ((kind i64)) -> (pair i64 str)
+  (build-ranges-loop kind 0 -1 0 (strbuf-new 2048)))
+
+;; Encodes scalar cp to a UTF-8 string.
+(def- encode-cp ((cp i64)) -> str
+  (strbuf-to-str (uu/push-cp (strbuf-new 4) cp)))
+
+;; Scans 0..0x10FFFF for all code points whose Unicode full lowercase differs from itself.
+;; Returns (count . (idx-hex . blob-hex)).
+(def- build-lower-loop ((cp i64) (cnt i64) (boff i64) (idx !strbuf) (blob !strbuf)) -> (pair i64 (pair str str))
+  (cond
+    ((fx>= cp 1114112) (cons cnt (cons (strbuf-to-str idx) (strbuf-to-str blob))))
+    ((and (fx>= cp 55296) (fx<= cp 57343)) (build-lower-loop 57344 cnt boff idx blob))
+    ((fx= (cd/case-rec cp) 0) (build-lower-loop (fx+ cp 1) cnt boff idx blob))
+    (t
+     (let ((s (encode-cp cp)))
+       (match (cs/map-case s 0 nil)
+         ((res/Ok lo)
+          (if (equal lo s)
+            (build-lower-loop (fx+ cp 1) cnt boff idx blob)
+            (let ((blen (len lo)))
+              (build-lower-loop
+                (fx+ cp 1)
+                (fx+ cnt 1)
+                (fx+ boff blen)
+                (push-hex2! (push-hex6! (push-hex6! idx cp) boff) blen)
+                (push-bytes-hex! blob lo 0 blen)))))
+         ((res/Err e) (error (cat "gen_unicode_tables: case mapping failed at U+" (str cp) ": " (str e)))))))))
+
+;; Scans 0..0x10FFFF for all code points with Canonical_Combining_Class > 0.
+;; Returns (count . hex-string) packed as 8 hex digits (cp6 + ccc2) per entry.
+(def- build-ccc-loop ((cp i64) (cnt i64) (sb !strbuf)) -> (pair i64 str)
+  (cond
+    ((fx>= cp 1114112) (cons cnt (strbuf-to-str sb)))
+    ((and (fx>= cp 55296) (fx<= cp 57343)) (build-ccc-loop 57344 cnt sb))
+    (t
+     (let ((cc (nm/ccc-of cp)))
+       (if (fx> cc 0)
+         (build-ccc-loop (fx+ cp 1) (fx+ cnt 1) (push-hex2! (push-hex6! sb cp) cc))
+         (build-ccc-loop (fx+ cp 1) cnt sb))))))
+
+;; Counts UTF-8 scalar values in well-formed string s[i..n).
+(def- count-utf8-cps ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (uu/dec s i n)))
+      (count-utf8-cps s (fx+ i (fxand d 7)) n (fx+ acc 1)))))
+
+;; Decodes all UTF-8 code points in s[i..n) and appends each as 6 hex digits to seq.
+(def- push-utf8-cps-hex! ((s str) (i i64) (n i64) (seq !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    seq
+    (let ((d (uu/dec s i n)))
+      (push-utf8-cps-hex! s (fx+ i (fxand d 7)) n (push-hex6! seq (fxshr d 3))))))
+
+;; Scans 0..0x10FFFF (excluding Hangul AC00..D7A3 and surrogates) for NFD (compat nil) or NFKD (compat t).
+;; Returns (count . (idx-hex . seq-hex)).
+(def- build-decomp-loop ((compat bool) (form i64) (cp i64) (cnt i64) (off i64) (idx !strbuf) (seq !strbuf)) -> (pair i64 (pair str str))
+  (cond
+    ((fx>= cp 1114112) (cons cnt (cons (strbuf-to-str idx) (strbuf-to-str seq))))
+    ((and (fx>= cp 44032) (fx<= cp 55203)) (build-decomp-loop compat form 55204 cnt off idx seq))
+    ((and (fx>= cp 55296) (fx<= cp 57343)) (build-decomp-loop compat form 57344 cnt off idx seq))
+    (t
+     (let* ((o (nd/aux-of cp))
+            (m (if (fx> o 0) (nd/decomp-len o compat) 0)))
+       (if (fx= m 0)
+         (build-decomp-loop compat form (fx+ cp 1) cnt off idx seq)
+         (let ((s (encode-cp cp)))
+           (match (nm/normalize s form)
+             ((res/Ok d)
+              (if (equal d s)
+                (build-decomp-loop compat form (fx+ cp 1) cnt off idx seq)
+                (let ((ncps (count-utf8-cps d 0 (len d) 0)))
+                  (build-decomp-loop
+                    compat form (fx+ cp 1) (fx+ cnt 1) (fx+ off ncps)
+                    (push-hex2! (push-hex6! (push-hex6! idx cp) off) ncps)
+                    (push-utf8-cps-hex! d 0 (len d) seq)))))
+             ((res/Err e) (error (cat "gen_unicode_tables: normalization failed at U+" (str cp) ": " (str e)))))))))))
+
+;; Canonical primary composition triple (starter a, combining b, composite comp).
+(struct CompPair (a i64) (b i64) (comp i64))
+
+;; Collects all composition pairs for first starter a from aux record o.
+(def- collect-aux-comp-for ((a i64) (o i64) (j i64) (m i64) (acc (list CompPair))) -> (list CompPair)
+  (if (fx>= j m)
+    acc
+    (collect-aux-comp-for
+      a o (fx+ j 1) m
+      (cons (make-comppair a (nd/comp-second o j) (nd/comp-composite o j)) acc))))
+
+;; Scans 0..0x10FFFF for supplementary/aux primary composite pairs from unicode_data_norm aux records.
+(def- collect-aux-comp ((a i64) (acc (list CompPair))) -> (list CompPair)
+  (cond
+    ((fx>= a 1114112) acc)
+    ((and (fx>= a 55296) (fx<= a 57343)) (collect-aux-comp 57344 acc))
+    (t
+     (let* ((o (nd/aux-of a))
+            (m (if (fx> o 0) (nd/comp-count o) 0)))
+       (if (fx= m 0)
+         (collect-aux-comp (fx+ a 1) acc)
+         (collect-aux-comp (fx+ a 1) (collect-aux-comp-for a o 0 m acc)))))))
+
+;; Decodes all non-empty BMP primary composite slots from unicode_data_norm's 2048-slot comp-tbl.
+(def- collect-bmp-comp ((tbl str) (h i64) (acc (list CompPair))) -> (list CompPair)
+  (cond
+    ((and (fx= h 0) (not (fx= (len tbl) 16384)))
+     (error (cat "gen_unicode_tables: unexpected comp-tbl length " (str (len tbl)) " (expected 16384)")))
+    ((fx>= h 2048) acc)
+    (t
+     (let* ((off (fxshl h 3))
+            (b0 (fx- (byte tbl off) 48))
+            (b1 (fx- (byte tbl (fx+ off 1)) 48))
+            (b2 (fx- (byte tbl (fx+ off 2)) 48))
+            (b3 (fx- (byte tbl (fx+ off 3)) 48))
+            (b4 (fx- (byte tbl (fx+ off 4)) 48)))
+       (if (and (fx= b0 0) (fx= b1 0) (fx= b2 0) (fx= b3 0) (fx= b4 0))
+         (collect-bmp-comp tbl (fx+ h 1) acc)
+         (let* ((a (fxor b0 (fxor (fxshl b1 6) (fxshl (fxand b2 3) 12))))
+                (b (fxor (fxshr b2 2) (fxor (fxshl b3 4) (fxshl b4 10))))
+                (d (uu/dec tbl (fx+ off 5) (fx+ off 8)))
+                (dlen (fxand d 7))
+                (comp (fxshr d 3)))
+           (if (or (fx<= dlen 0) (fx> dlen 3) (fx< comp 0) (fx>= comp 1114112))
+             (error (cat "gen_unicode_tables: invalid BMP composite at slot " (str h)))
+             (collect-bmp-comp tbl (fx+ h 1) (cons (make-comppair a b comp) acc)))))))))
+
+;; Compares two composition triples lexicographically by (a, b).
+(def- comp-le? ((x CompPair) (y CompPair)) -> bool
+  (let ((ax (comppair-a x)) (ay (comppair-a y)))
+    (or (fx< ax ay) (and (fx= ax ay) (fx<= (comppair-b x) (comppair-b y))))))
+
+;; Splits list xs into first k elements and remainder.
+(def- comp-split ((xs (list CompPair)) (k i64) (acc (list CompPair))) -> (pair (list CompPair) (list CompPair))
+  (if (or (fx<= k 0) (null xs))
+    (cons (reverse acc) xs)
+    (comp-split (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Merges two sorted lists of composition triples.
+(def- comp-merge ((a (list CompPair)) (b (list CompPair)) (acc (list CompPair))) -> (list CompPair)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((comp-le? (car a) (car b)) (comp-merge (cdr a) b (cons (car a) acc)))
+    (t (comp-merge a (cdr b) (cons (car b) acc)))))
+
+;; Merge-sorts n composition triples by (a, b).
+(def- comp-msort ((xs (list CompPair)) (n i64)) -> (list CompPair)
+  (if (fx<= n 1)
+    xs
+    (let* ((half (fxshr n 1))
+           (sp (comp-split xs half nil)))
+      (comp-merge (comp-msort (car sp) half) (comp-msort (cdr sp) (fx- n half)) nil))))
+
+;; Emits sorted composition triples into sb as 18-hex-digit (a6 + b6 + comp6) entries.
+(def- pack-comp-list! ((xs (list CompPair)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let ((x (car xs)))
+      (pack-comp-list! (cdr xs) (push-hex6! (push-hex6! (push-hex6! sb (comppair-a x)) (comppair-b x)) (comppair-comp x))))))
+
+;; Builds all canonical primary composite pairs (excluding Hangul) sorted by (a, b).
+(def- build-comp () -> (pair i64 str)
+  (let* ((xs0 (collect-bmp-comp (nd/comp-tbl) 0 nil))
+         (xs1 (collect-aux-comp 0 xs0))
+         (n (len xs1))
+         (sorted (comp-msort xs1 n)))
+    (cons n (pack-comp-list! sorted (strbuf-new (fx* n 18))))))
+
+;; Appends a single line followed by LF to sb.
+(def- push-line! ((sb !strbuf) (line str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! sb line) 10))
+
+;; Appends a list of lines (each terminated by LF) to sb.
+(def- push-lines! ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) sb (push-lines! (push-line! sb (car xs)) (cdr xs))))
+
+;; Appends a `(def- <name> () -> str "<val>")` and `(def- <name>-n () -> i64 <n>)` pair to sb.
+(def- push-range-def! ((sb !strbuf) (name str) (r (pair i64 str))) -> !strbuf
+  (strbuf-push-str!
+    (strbuf-push-str!
+      (strbuf-push-str!
+        (strbuf-push-str!
+          (strbuf-push-str!
+            (strbuf-push-str!
+              (strbuf-push-str!
+                (strbuf-push-str! sb "  (def- ")
+                name)
+              " () -> str \"")
+            (cdr r))
+          "\")\n  (def- ")
+        name)
+      "-n () -> i64 ")
+    (cat (str (car r)) ")\n")))
+
+;; Appends a `(def- <name> () -> str "<val>")` definition to sb.
+(def- push-str-def! ((sb !strbuf) (name str) (val str)) -> !strbuf
+  (strbuf-push-str!
+    (strbuf-push-str!
+      (strbuf-push-str!
+        (strbuf-push-str! sb "  (def- ")
+        name)
+      " () -> str \"")
+    (cat val "\")\n")))
+
+;; Appends a `(def- <name> () -> i64 <val>)` definition to sb.
+(def- push-i64-def! ((sb !strbuf) (name str) (val i64)) -> !strbuf
+  (strbuf-push-str!
+    (strbuf-push-str!
+      (strbuf-push-str! sb "  (def- ")
+      name)
+    (cat " () -> i64 " (str val) ")\n")))
+
+;; Emits Part 1 of the generated runtime body: hex helpers, UTF-8 decoding, and range/GCB predicates.
+(def- emit-rt-part1! ((sb !strbuf)) -> !strbuf
+  (push-lines! sb
+    (list
+      "  (def- hex-nib ((c i64)) -> i64"
+      "    (cond"
+      "      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))"
+      "      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))"
+      "      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))"
+      "      (t 0)))"
+      ""
+      "  (def- hex2 ((s str) (off i64)) -> i64"
+      "    (fx+ (fx* (hex-nib (byte s off)) 16) (hex-nib (byte s (fx+ off 1)))))"
+      ""
+      "  (def- hex6 ((s str) (off i64)) -> i64"
+      "    (fx+ (fx* (hex2 s off) 65536)"
+      "         (fx+ (fx* (hex2 s (fx+ off 2)) 256)"
+      "              (hex2 s (fx+ off 4)))))"
+      ""
+      "  (def- is-cont ((b i64)) -> bool"
+      "    (fx= (fxand b 192) 128))"
+      ""
+      "  (def uni-utf8-len ((b i64)) -> i64"
+      "    (cond"
+      "      ((fx< b 128) 1)"
+      "      ((fx< b 194) 1)"
+      "      ((fx< b 224) 2)"
+      "      ((fx< b 240) 3)"
+      "      ((fx< b 245) 4)"
+      "      (t 1)))"
+      ""
+      "  (def- utf8-valid-len ((s str) (i i64) (n i64)) -> i64"
+      "    (if (fx>= i n) 0"
+      "      (let ((b0 (byte s i)))"
+      "        (cond"
+      "          ((fx< b0 128) 1)"
+      "          ((fx< b0 194) 0)"
+      "          ((fx< b0 224)"
+      "            (if (and (fx< (fx+ i 1) n) (is-cont (byte s (fx+ i 1)))) 2 0))"
+      "          ((fx< b0 240)"
+      "            (if (fx< (fx+ i 2) n)"
+      "              (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))"
+      "                (if (and (is-cont b1) (is-cont b2)"
+      "                         (or (not (fx= b0 224)) (fx>= b1 160))"
+      "                         (or (not (fx= b0 237)) (fx<= b1 159)))"
+      "                  3 0))"
+      "              0))"
+      "          ((fx< b0 245)"
+      "            (if (fx< (fx+ i 3) n)"
+      "              (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))"
+      "                (if (and (is-cont b1) (is-cont b2) (is-cont b3)"
+      "                         (or (not (fx= b0 240)) (fx>= b1 144))"
+      "                         (or (not (fx= b0 244)) (fx<= b1 143)))"
+      "                  4 0))"
+      "              0))"
+      "          (t 0)))))"
+      ""
+      "  (def uni-utf8-next ((s str) (i i64) (n i64)) -> i64"
+      "    (if (fx>= i n) n"
+      "      (let ((vl (utf8-valid-len s i n)))"
+      "        (fx+ i (if (fx> vl 0) vl 1)))))"
+      ""
+      "  (def uni-utf8-cp ((s str) (i i64) (n i64)) -> i64"
+      "    (if (fx>= i n) 65533"
+      "      (let ((vl (utf8-valid-len s i n))"
+      "            (b0 (byte s i)))"
+      "        (cond"
+      "          ((fx= vl 1) b0)"
+      "          ((fx= vl 2)"
+      "            (fx+ (fx* (fxand b0 31) 64) (fxand (byte s (fx+ i 1)) 63)))"
+      "          ((fx= vl 3)"
+      "            (fx+ (fx* (fxand b0 15) 4096)"
+      "                 (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 64)"
+      "                      (fxand (byte s (fx+ i 2)) 63))))"
+      "          ((fx= vl 4)"
+      "            (fx+ (fx* (fxand b0 7) 262144)"
+      "                 (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 4096)"
+      "                      (fx+ (fx* (fxand (byte s (fx+ i 2)) 63) 64)"
+      "                           (fxand (byte s (fx+ i 3)) 63)))))"
+      "          (t 65533)))))"
+      ""
+      "  (def- in-ranges-go ((tbl str) (cp i64) (lo i64) (hi i64)) -> bool"
+      "    (if (fx> lo hi) nil"
+      "      (let* ((mid (fx/ (fx+ lo hi) 2))"
+      "             (base (fx* mid 12))"
+      "             (rlo (hex6 tbl base))"
+      "             (rhi (hex6 tbl (fx+ base 6))))"
+      "        (cond"
+      "          ((fx< cp rlo) (in-ranges-go tbl cp lo (fx- mid 1)))"
+      "          ((fx> cp rhi) (in-ranges-go tbl cp (fx+ mid 1) hi))"
+      "          (t t)))))"
+      ""
+      "  (def uni-is-letter ((cp i64)) -> bool"
+      "    (in-ranges-go (tbl-L) cp 0 (fx- (tbl-L-n) 1)))"
+      ""
+      "  (def uni-is-number ((cp i64)) -> bool"
+      "    (in-ranges-go (tbl-N) cp 0 (fx- (tbl-N-n) 1)))"
+      ""
+      "  (def uni-is-space ((cp i64)) -> bool"
+      "    (in-ranges-go (tbl-S) cp 0 (fx- (tbl-S-n) 1)))")))
+
+;; Emits Part 2 of the generated runtime body: UAX #29 grapheme cluster machine, CCC, and lowercase.
+(def- emit-rt-part2! ((sb !strbuf)) -> !strbuf
+  (push-lines! sb
+    (list
+      ""
+      "  ;; Complete Official Unicode 16.0.0 UAX #29 Extended Grapheme Cluster Boundary Machine (GB3-GB13, GB999)"
+      "  (def- gcb-cat ((cp i64)) -> i64"
+      "    (cond"
+      "      ((fx= cp 13) 1)"
+      "      ((fx= cp 10) 2)"
+      "      ((fx= cp 8205) 5)"
+      "      ((and (fx>= cp 127462) (fx<= cp 127487)) 6)"
+      "      ((or (and (fx>= cp 4352) (fx<= cp 4447)) (and (fx>= cp 43360) (fx<= cp 43388))) 9)"
+      "      ((or (and (fx>= cp 4448) (fx<= cp 4519))"
+      "           (and (fx>= cp 55216) (fx<= cp 55238))"
+      "           (fx= cp 93539)"
+      "           (and (fx>= cp 93543) (fx<= cp 93546))) 10)"
+      "      ((or (and (fx>= cp 4520) (fx<= cp 4607)) (and (fx>= cp 55243) (fx<= cp 55291))) 11)"
+      "      ((and (fx>= cp 44032) (fx<= cp 55203))"
+      "        (if (fx= (fxmod (fx- cp 44032) 28) 0) 12 13))"
+      "      ((in-ranges-go (tbl-C) cp 0 (fx- (tbl-C-n) 1)) 3)"
+      "      ((in-ranges-go (tbl-E) cp 0 (fx- (tbl-E-n) 1)) 4)"
+      "      ((in-ranges-go (tbl-SM) cp 0 (fx- (tbl-SM-n) 1)) 8)"
+      "      ((in-ranges-go (tbl-P) cp 0 (fx- (tbl-P-n) 1)) 7)"
+      "      (t 0)))"
+      ""
+      "  (def- is-ext-pict ((cp i64)) -> bool (in-ranges-go (tbl-EP) cp 0 (fx- (tbl-EP-n) 1)))"
+      "  (def- is-incb-c ((cp i64)) -> bool (in-ranges-go (tbl-IC) cp 0 (fx- (tbl-IC-n) 1)))"
+      "  (def- is-incb-e ((cp i64)) -> bool (in-ranges-go (tbl-IE) cp 0 (fx- (tbl-IE-n) 1)))"
+      "  (def- is-incb-l ((cp i64)) -> bool (in-ranges-go (tbl-IL) cp 0 (fx- (tbl-IL-n) 1)))"
+      ""
+      "  (def- ep-step ((st i64) (cp i64) (cat i64)) -> i64"
+      "    (cond"
+      "      ((is-ext-pict cp) 1)"
+      "      ((and (fx= st 1) (fx= cat 4)) 1)"
+      "      ((and (fx= st 1) (fx= cat 5)) 2)"
+      "      (t 0)))"
+      ""
+      "  (def- incb-step ((st i64) (cp i64)) -> i64"
+      "    (cond"
+      "      ((is-incb-c cp) 1)"
+      "      ((and (fx>= st 1) (is-incb-l cp)) 2)"
+      "      ((and (fx>= st 1) (is-incb-e cp)) st)"
+      "      (t 0)))"
+      ""
+      "  (def- gcb-join-p ((pcat i64) (ccat i64) (ep i64) (incb i64) (ri-odd bool) (ccp i64)) -> bool"
+      "    (cond"
+      "      ((and (fx= pcat 1) (fx= ccat 2)) t)                                        ;; GB3: CR x LF"
+      "      ((or (fx= pcat 1) (fx= pcat 2) (fx= pcat 3)) nil)                          ;; GB4: (Ctrl|CR|LF) break"
+      "      ((or (fx= ccat 1) (fx= ccat 2) (fx= ccat 3)) nil)                          ;; GB5: break (Ctrl|CR|LF)"
+      "      ((and (fx= pcat 9) (or (fx= ccat 9) (fx= ccat 10) (fx= ccat 12) (fx= ccat 13))) t) ;; GB6"
+      "      ((and (or (fx= pcat 12) (fx= pcat 10)) (or (fx= ccat 10) (fx= ccat 11))) t)        ;; GB7"
+      "      ((and (or (fx= pcat 13) (fx= pcat 11)) (fx= ccat 11)) t)                           ;; GB8"
+      "      ((or (fx= ccat 4) (fx= ccat 5)) t)                                         ;; GB9: x (Extend|ZWJ)"
+      "      ((fx= ccat 8) t)                                                           ;; GB9a: x SpacingMark"
+      "      ((fx= pcat 7) t)                                                           ;; GB9b: Prepend x"
+      "      ((and (fx= incb 2) (is-incb-c ccp)) t)                                     ;; GB9c: Indic Conjunct"
+      "      ((and (fx= ep 2) (is-ext-pict ccp)) t)                                     ;; GB11: ExtPict Extend* ZWJ x ExtPict"
+      "      ((and (fx= pcat 6) (fx= ccat 6) ri-odd) t)                                 ;; GB12/13: RI pairs"
+      "      (t nil)))"
+      ""
+      "  (def- next-grapheme-go ((s str) (j i64) (n i64) (pcat i64) (ep i64) (incb i64) (ri-odd bool)) -> i64"
+      "    (if (fx>= j n) n"
+      "      (let* ((cp (uni-utf8-cp s j n))"
+      "             (nxt (uni-utf8-next s j n))"
+      "             (ccat (gcb-cat cp)))"
+      "        (if (not (gcb-join-p pcat ccat ep incb ri-odd cp))"
+      "          j"
+      "          (let ((ri2 (if (fx= ccat 6) (not ri-odd) nil)))"
+      "            (next-grapheme-go s nxt n ccat (ep-step ep cp ccat) (incb-step incb cp) ri2))))))"
+      ""
+      "  (def uni-next-grapheme ((s str) (i i64) (n i64)) -> i64"
+      "    (if (fx>= i n) n"
+      "      (let* ((cp (uni-utf8-cp s i n))"
+      "             (nxt (uni-utf8-next s i n))"
+      "             (cat (gcb-cat cp)))"
+      "        (next-grapheme-go s nxt n cat (ep-step 0 cp cat) (incb-step 0 cp) (fx= cat 6)))))"
+      ""
+      "  (def- ccc-find-go ((cp i64) (lo i64) (hi i64)) -> i64"
+      "    (if (fx> lo hi) 0"
+      "      (let* ((mid (fx/ (fx+ lo hi) 2))"
+      "             (base (fx* mid 8))"
+      "             (k (hex6 (tbl-ccc) base)))"
+      "        (cond"
+      "          ((fx< cp k) (ccc-find-go cp lo (fx- mid 1)))"
+      "          ((fx> cp k) (ccc-find-go cp (fx+ mid 1) hi))"
+      "          (t (hex2 (tbl-ccc) (fx+ base 6)))))))"
+      ""
+      "  (def uni-ccc ((cp i64)) -> i64"
+      "    (if (fx< cp 768) 0"
+      "      (ccc-find-go cp 0 (fx- (tbl-ccc-n) 1))))"
+      ""
+      "  (def- map-find-go ((idx str) (cp i64) (lo i64) (hi i64)) -> i64"
+      "    (if (fx> lo hi) -1"
+      "      (let* ((mid (fx/ (fx+ lo hi) 2))"
+      "             (k (hex6 idx (fx* mid 14))))"
+      "        (cond"
+      "          ((fx< cp k) (map-find-go idx cp lo (fx- mid 1)))"
+      "          ((fx> cp k) (map-find-go idx cp (fx+ mid 1) hi))"
+      "          (t mid)))))"
+      ""
+      "  (def- push-hex-blob-go ((sb strbuf) (blob str) (off i64) (ln i64) (j i64)) -> strbuf"
+      "    (if (fx>= j ln) sb"
+      "      (push-hex-blob-go (strbuf-push-byte! sb (hex2 blob (fx* (fx+ off j) 2))) blob off ln (fx+ j 1))))"
+      ""
+      "  (def- push-slice-go ((sb strbuf) (s str) (i i64) (end i64)) -> strbuf"
+      "    (if (fx>= i end) sb"
+      "      (push-slice-go (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end)))"
+      ""
+      "  (def uni-push-cp! ((sb strbuf) (cp i64)) -> strbuf"
+      "    (let ((c (if (or (fx< cp 0) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343))) 65533 cp)))"
+      "      (cond"
+      "        ((fx< c 128) (strbuf-push-byte! sb c))"
+      "        ((fx< c 2048)"
+      "          (let* ((sb1 (strbuf-push-byte! sb (fx+ 192 (fx/ c 64))))"
+      "                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand c 63)))))"
+      "            sb2))"
+      "        ((fx< c 65536)"
+      "          (let* ((sb1 (strbuf-push-byte! sb (fx+ 224 (fx/ c 4096))))"
+      "                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ c 64) 63))))"
+      "                 (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand c 63)))))"
+      "            sb3))"
+      "        (t"
+      "          (let* ((sb1 (strbuf-push-byte! sb (fx+ 240 (fx/ c 262144))))"
+      "                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ c 4096) 63))))"
+      "                 (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand (fx/ c 64) 63))))"
+      "                 (sb4 (strbuf-push-byte! sb3 (fx+ 128 (fxand c 63)))))"
+      "            sb4)))))"
+      ""
+      "  (def uni-push-lower! ((sb strbuf) (cp i64) (s str) (i i64) (end i64)) -> strbuf"
+      "    (let ((hit (map-find-go (tbl-lo-idx) cp 0 (fx- (tbl-lo-n) 1))))"
+      "      (if (fx< hit 0)"
+      "        (push-slice-go sb s i end)"
+      "        (let* ((base (fx* hit 14))"
+      "               (off (hex6 (tbl-lo-idx) (fx+ base 6)))"
+      "               (ln  (hex2 (tbl-lo-idx) (fx+ base 12))))"
+      "          (push-hex-blob-go sb (tbl-lo-blob) off ln 0)))))")))
+
+;; Emits Part 3 of the generated runtime body: composition, decomposition, canonical ordering, and normalize-uax15.
+(def- emit-rt-part3! ((sb !strbuf)) -> !strbuf
+  (push-lines! sb
+    (list
+      ""
+      "  (def- comp-find-go ((a i64) (b i64) (lo i64) (hi i64)) -> i64"
+      "    (if (fx> lo hi) -1"
+      "      (let* ((mid (fx/ (fx+ lo hi) 2))"
+      "             (base (fx* mid 18))"
+      "             (ka (hex6 (tbl-comp-idx) base))"
+      "             (kb (hex6 (tbl-comp-idx) (fx+ base 6))))"
+      "        (cond"
+      "          ((or (fx< a ka) (and (fx= a ka) (fx< b kb))) (comp-find-go a b lo (fx- mid 1)))"
+      "          ((or (fx> a ka) (and (fx= a ka) (fx> b kb))) (comp-find-go a b (fx+ mid 1) hi))"
+      "          (t (hex6 (tbl-comp-idx) (fx+ base 12)))))))"
+      ""
+      "  ;; Primary composite including algorithmic Hangul L+V->LV and LV+T->LVT (UAX #15)"
+      "  (def uni-compose-pair ((a i64) (b i64)) -> i64"
+      "    (cond"
+      "      ;; Hangul L (0x1100..0x1112) + V (0x1161..0x1175) -> LV syllable"
+      "      ((and (fx>= a 4352) (fx<= a 4370) (fx>= b 4449) (fx<= b 4469))"
+      "        (fx+ 44032 (fx+ (fx* (fx- a 4352) 588) (fx* (fx- b 4449) 28))))"
+      "      ;; Hangul LV (0xAC00 + 28*k) + T (0x11A8..0x11C2) -> LVT syllable"
+      "      ((and (fx>= a 44032) (fx<= a 55203) (fx= (fxmod (fx- a 44032) 28) 0)"
+      "            (fx>= b 4520) (fx<= b 4546))"
+      "        (fx+ a (fx- b 4519)))"
+      "      (t (comp-find-go a b 0 (fx- (tbl-comp-n) 1)))))"
+      ""
+      "  ;; Push decomposed codepoints for one scalar value into pvec (with algorithmic Hangul NFD)"
+      "  (def- push-seq-go ((seq str) (off i64) (ln i64) (j i64) (acc (pvec i64))) -> (pvec i64)"
+      "    (if (fx>= j ln) acc"
+      "      (push-seq-go seq off ln (fx+ j 1) (pvec-push acc (hex6 seq (fx* (fx+ off j) 6))))))"
+      ""
+      "  (def- push-decomp-cp ((cp i64) (compat bool) (acc (pvec i64))) -> (pvec i64)"
+      "    (if (and (fx>= cp 44032) (fx<= cp 55203))"
+      "      (let* ((sidx (fx- cp 44032))"
+      "             (l (fx+ 4352 (fx/ sidx 588)))"
+      "             (v (fx+ 4449 (fx/ (fxmod sidx 588) 28)))"
+      "             (tidx (fxmod sidx 28))"
+      "             (a1 (pvec-push (pvec-push acc l) v)))"
+      "        (if (fx> tidx 0) (pvec-push a1 (fx+ 4519 tidx)) a1))"
+      "      (let* ((idx (if compat (tbl-nfkd-idx) (tbl-nfd-idx)))"
+      "             (n   (if compat (tbl-nfkd-n)   (tbl-nfd-n)))"
+      "             (seq (if compat (tbl-nfkd-seq) (tbl-nfd-seq)))"
+      "             (hit (map-find-go idx cp 0 (fx- n 1))))"
+      "        (if (fx< hit 0)"
+      "          (pvec-push acc cp)"
+      "          (let* ((base (fx* hit 14))"
+      "                 (off (hex6 idx (fx+ base 6)))"
+      "                 (ln  (hex2 idx (fx+ base 12))))"
+      "            (push-seq-go seq off ln 0 acc))))))"
+      ""
+      "  (def- decomp-str-go ((s str) (i i64) (n i64) (compat bool) (acc (pvec i64))) -> (pvec i64)"
+      "    (if (fx>= i n) acc"
+      "      (let* ((cp (uni-utf8-cp s i n))"
+      "             (nxt (uni-utf8-next s i n)))"
+      "        (decomp-str-go s nxt n compat (push-decomp-cp cp compat acc)))))"
+      ""
+      "  ;; UAX #15 Canonical Ordering: O(n + k log k) stable merge sort over contiguous ccc > 0 runs"
+      "  (def- ccc-rev-go ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))"
+      "    (if (null xs) acc (ccc-rev-go (cdr xs) (cons (car xs) acc))))"
+      ""
+      "  (def- ccc-split-go ((xs (list (pair i64 i64))) (k i64) (acc (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))"
+      "    (if (or (fx<= k 0) (null xs)) (cons (ccc-rev-go acc '()) xs)"
+      "      (ccc-split-go (cdr xs) (fx- k 1) (cons (car xs) acc))))"
+      ""
+      "  (def- ccc-merge-go ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))"
+      "    (cond"
+      "      ((null a) (ccc-rev-go acc b))"
+      "      ((null b) (ccc-rev-go acc a))"
+      "      ((fx<= (cdr (car a)) (cdr (car b))) (ccc-merge-go (cdr a) b (cons (car a) acc)))"
+      "      (t (ccc-merge-go a (cdr b) (cons (car b) acc)))))"
+      ""
+      "  (def- ccc-msort ((xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))"
+      "    (if (fx<= n 1) xs"
+      "      (let* ((half (fx/ n 2))"
+      "             (sp (ccc-split-go xs half '()))"
+      "             (ls (ccc-msort (car sp) half))"
+      "             (rs (ccc-msort (cdr sp) (fx- n half))))"
+      "        (ccc-merge-go ls rs '()))))"
+      ""
+      "  (def- ccc-scan-run-end ((v (pvec i64)) (i i64) (n i64)) -> i64"
+      "    (cond"
+      "      ((fx>= i n) i)"
+      "      ((fx> (uni-ccc (pvec-ref v i)) 0) (ccc-scan-run-end v (fx+ i 1) n))"
+      "      (t i)))"
+      ""
+      "  (def- ccc-collect-run ((v (pvec i64)) (i i64) (end i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))"
+      "    (if (fx>= i end) (ccc-rev-go acc '())"
+      "      (let ((cp (pvec-ref v i)))"
+      "        (ccc-collect-run v (fx+ i 1) end (cons (cons cp (uni-ccc cp)) acc)))))"
+      ""
+      "  (def- ccc-push-sorted ((xs (list (pair i64 i64))) (out (pvec i64))) -> (pvec i64)"
+      "    (if (null xs) out"
+      "      (ccc-push-sorted (cdr xs) (pvec-push out (car (car xs))))))"
+      ""
+      "  (def- reorder-ccc-go ((v (pvec i64)) (i i64) (n i64) (out (pvec i64))) -> (pvec i64)"
+      "    (if (fx>= i n) out"
+      "      (let* ((cp (pvec-ref v i))"
+      "             (cc (uni-ccc cp)))"
+      "        (if (fx= cc 0)"
+      "          (reorder-ccc-go v (fx+ i 1) n (pvec-push out cp))"
+      "          (let* ((end (ccc-scan-run-end v (fx+ i 1) n))"
+      "                 (rlen (fx- end i)))"
+      "            (if (fx= rlen 1)"
+      "              (reorder-ccc-go v end n (pvec-push out cp))"
+      "              (let* ((run (ccc-collect-run v i end '()))"
+      "                     (srt (ccc-msort run rlen)))"
+      "                (reorder-ccc-go v end n (ccc-push-sorted srt out)))))))))"
+      ""
+      "  ;; UAX #15 Canonical Composition (blocked-starter rule D117)"
+      "  (def- compose-go ((src (pvec i64)) (i i64) (n i64) (out (pvec i64))"
+      "                    (starter-idx i64) (last-ccc i64)) -> (pvec i64)"
+      "    (if (fx>= i n) out"
+      "      (let* ((ch (pvec-ref src i))"
+      "             (cc (uni-ccc ch))"
+      "             (unblocked (and (fx>= starter-idx 0)"
+      "                             (or (fx< last-ccc 0) (fx< last-ccc cc))))"
+      "             (comp (if unblocked (uni-compose-pair (pvec-ref out starter-idx) ch) -1)))"
+      "        (if (fx>= comp 0)"
+      "          (compose-go src (fx+ i 1) n (pvec-set out starter-idx comp) starter-idx last-ccc)"
+      "          (let ((new-idx (pvec-len out))"
+      "                (out1 (pvec-push out ch)))"
+      "            (if (fx= cc 0)"
+      "              (compose-go src (fx+ i 1) n out1 new-idx -1)"
+      "              (compose-go src (fx+ i 1) n out1 starter-idx cc)))))))"
+      ""
+      "  (def- encode-cps-go ((v (pvec i64)) (i i64) (n i64) (sb strbuf)) -> str"
+      "    (if (fx>= i n) (strbuf-to-str sb)"
+      "      (encode-cps-go v (fx+ i 1) n (uni-push-cp! sb (pvec-ref v i)))))"
+      ""
+      "  (def- normalize-uax15 ((s str) (compat bool)) -> str"
+      "    (let* ((dec (decomp-str-go s 0 (len s) compat (pvec-empty)))"
+      "           (ord (reorder-ccc-go dec 0 (pvec-len dec) (pvec-empty)))"
+      "           (cmp (compose-go ord 0 (pvec-len ord) (pvec-empty) -1 -1)))"
+      "      (encode-cps-go cmp 0 (pvec-len cmp) (strbuf-new (fx+ (len s) 16)))))")))
+
+;; Emits Part 4 of the generated runtime body: offset-preserving NFC/NFKC and public exports.
+(def- emit-rt-part4! ((sb !strbuf)) -> !strbuf
+  (push-lines! sb
+    (list
+      ""
+      "  ;; Exact HuggingFace tokenizers (normalizer.rs:345 + unicode-normalization-alignments) offset-preserving NFC/NFKC:"
+      "  ;;   1. Decompose each input char into (cp, change): change=0 for first decomposed cp, change=+1 for expansions."
+      "  ;;   2. Stable-sort contiguous ccc > 0 runs by ccc(cp), keeping (cp, change) pairs intact."
+      "  ;;   3. Recompose starter (k.cp, k.chg) + (ch, chg) -> (comp, k.chg + chg - 1)."
+      "  ;;   4. Apply transform_range to per-character original alignment slots."
+      "  (def- chg-rev-go ((xs (list (pair (pair i64 i64) i64))) (acc (list (pair (pair i64 i64) i64)))) -> (list (pair (pair i64 i64) i64))"
+      "    (if (null xs) acc (chg-rev-go (cdr xs) (cons (car xs) acc))))"
+      ""
+      "  (def- chg-split-go ((xs (list (pair (pair i64 i64) i64))) (k i64) (acc (list (pair (pair i64 i64) i64)))) -> (pair (list (pair (pair i64 i64) i64)) (list (pair (pair i64 i64) i64)))"
+      "    (if (or (fx<= k 0) (null xs)) (cons (chg-rev-go acc '()) xs)"
+      "      (chg-split-go (cdr xs) (fx- k 1) (cons (car xs) acc))))"
+      ""
+      "  (def- chg-merge-go ((a (list (pair (pair i64 i64) i64))) (b (list (pair (pair i64 i64) i64))) (acc (list (pair (pair i64 i64) i64)))) -> (list (pair (pair i64 i64) i64))"
+      "    (cond"
+      "      ((null a) (chg-rev-go acc b))"
+      "      ((null b) (chg-rev-go acc a))"
+      "      ((fx<= (cdr (car a)) (cdr (car b))) (chg-merge-go (cdr a) b (cons (car a) acc)))"
+      "      (t (chg-merge-go a (cdr b) (cons (car b) acc)))))"
+      ""
+      "  (def- chg-msort ((xs (list (pair (pair i64 i64) i64))) (n i64)) -> (list (pair (pair i64 i64) i64))"
+      "    (if (fx<= n 1) xs"
+      "      (let* ((half (fx/ n 2))"
+      "             (sp (chg-split-go xs half '()))"
+      "             (ls (chg-msort (car sp) half))"
+      "             (rs (chg-msort (cdr sp) (fx- n half))))"
+      "        (chg-merge-go ls rs '()))))"
+      ""
+      "  (def- push-seq-chg-go ((seq str) (off i64) (ln i64) (j i64)"
+      "                         (acc (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))"
+      "    (if (fx>= j ln) acc"
+      "      (push-seq-chg-go seq off ln (fx+ j 1)"
+      "                       (pvec-push acc (cons (hex6 seq (fx* (fx+ off j) 6)) (if (fx= j 0) 0 1))))))"
+      ""
+      "  (def- push-decomp-cp-chg ((cp i64) (compat bool)"
+      "                            (acc (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))"
+      "    (if (and (fx>= cp 44032) (fx<= cp 55203))"
+      "      (let* ((sidx (fx- cp 44032))"
+      "             (l (fx+ 4352 (fx/ sidx 588)))"
+      "             (v (fx+ 4449 (fx/ (fxmod sidx 588) 28)))"
+      "             (tidx (fxmod sidx 28))"
+      "             (a1 (pvec-push (pvec-push acc (cons l 0)) (cons v 1))))"
+      "        (if (fx> tidx 0) (pvec-push a1 (cons (fx+ 4519 tidx) 1)) a1))"
+      "      (let* ((idx (if compat (tbl-nfkd-idx) (tbl-nfd-idx)))"
+      "             (n   (if compat (tbl-nfkd-n)   (tbl-nfd-n)))"
+      "             (seq (if compat (tbl-nfkd-seq) (tbl-nfd-seq)))"
+      "             (hit (map-find-go idx cp 0 (fx- n 1))))"
+      "        (if (fx< hit 0)"
+      "          (pvec-push acc (cons cp 0))"
+      "          (let* ((base (fx* hit 14))"
+      "                 (off (hex6 idx (fx+ base 6)))"
+      "                 (ln  (hex2 idx (fx+ base 12))))"
+      "            (push-seq-chg-go seq off ln 0 acc))))))"
+      ""
+      "  (def- collect-char-offs-go ((s str) (offs (pvec i64)) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)"
+      "    (if (fx>= i n) acc"
+      "      (let ((nxt (uni-utf8-next s i n)))"
+      "        (collect-char-offs-go s offs nxt n (pvec-push acc (pvec-ref offs i))))))"
+      ""
+      "  (def- decomp-str-chg-go ((s str) (i i64) (n i64) (compat bool)"
+      "                           (acc (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))"
+      "    (if (fx>= i n) acc"
+      "      (let* ((cp (uni-utf8-cp s i n))"
+      "             (nxt (uni-utf8-next s i n)))"
+      "        (decomp-str-chg-go s nxt n compat (push-decomp-cp-chg cp compat acc)))))"
+      ""
+      "  (def- chg-scan-run-end ((v (pvec (pair i64 i64))) (i i64) (n i64)) -> i64"
+      "    (cond"
+      "      ((fx>= i n) i)"
+      "      ((fx> (uni-ccc (car (pvec-ref v i))) 0)"
+      "       (chg-scan-run-end v (fx+ i 1) n))"
+      "      (t i)))"
+      ""
+      "  (def- chg-collect-run ((v (pvec (pair i64 i64))) (i i64) (end i64)"
+      "                         (acc (list (pair (pair i64 i64) i64)))) -> (list (pair (pair i64 i64) i64))"
+      "    (if (fx>= i end) (chg-rev-go acc '())"
+      "      (let ((item (pvec-ref v i)))"
+      "        (chg-collect-run v (fx+ i 1) end (cons (cons item (uni-ccc (car item))) acc)))))"
+      ""
+      "  (def- chg-push-sorted ((xs (list (pair (pair i64 i64) i64)))"
+      "                         (out (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))"
+      "    (if (null xs) out"
+      "      (chg-push-sorted (cdr xs) (pvec-push out (car (car xs))))))")))
+
+;; Emits Part 5 of the generated runtime body: offset-preserving CCC reorder/compose and public exports.
+(def- emit-rt-part5! ((sb !strbuf)) -> !strbuf
+  (push-lines! sb
+    (list
+      ""
+      "  (def- reorder-ccc-chg-go ((v (pvec (pair i64 i64))) (i i64) (n i64)"
+      "                            (out (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))"
+      "    (if (fx>= i n) out"
+      "      (let* ((item (pvec-ref v i))"
+      "             (cc (uni-ccc (car item))))"
+      "        (if (fx= cc 0)"
+      "          (reorder-ccc-chg-go v (fx+ i 1) n (pvec-push out item))"
+      "          (let* ((end (chg-scan-run-end v (fx+ i 1) n))"
+      "                 (rlen (fx- end i)))"
+      "            (if (fx= rlen 1)"
+      "              (reorder-ccc-chg-go v end n (pvec-push out item))"
+      "              (let* ((run (chg-collect-run v i end '()))"
+      "                     (srt (chg-msort run rlen)))"
+      "                (reorder-ccc-chg-go v end n (chg-push-sorted srt out)))))))))"
+      ""
+      "  (def- compose-chg-go ((src (pvec (pair i64 i64))) (i i64) (n i64)"
+      "                        (out (pvec (pair i64 i64))) (starter-idx i64) (last-ccc i64)) -> (pvec (pair i64 i64))"
+      "    (if (fx>= i n) out"
+      "      (let* ((item (pvec-ref src i))"
+      "             (ch (car item))"
+      "             (chg (cdr item))"
+      "             (cc (uni-ccc ch))"
+      "             (unblocked (and (fx>= starter-idx 0)"
+      "                             (or (fx< last-ccc 0) (fx< last-ccc cc))))"
+      "             (st-item (if unblocked (pvec-ref out starter-idx) (cons 0 0)))"
+      "             (comp (if unblocked (uni-compose-pair (car st-item) ch) -1)))"
+      "        (if (fx>= comp 0)"
+      "          (compose-chg-go src (fx+ i 1) n"
+      "                          (pvec-set out starter-idx (cons comp (fx- (fx+ (cdr st-item) chg) 1)))"
+      "                          starter-idx last-ccc)"
+      "          (let ((new-idx (pvec-len out))"
+      "                (out1 (pvec-push out item)))"
+      "            (if (fx= cc 0)"
+      "              (compose-chg-go src (fx+ i 1) n out1 new-idx -1)"
+      "              (compose-chg-go src (fx+ i 1) n out1 starter-idx cc)))))))"
+      ""
+      "  (def- cp-utf8-len ((cp i64)) -> i64"
+      "    (cond"
+      "      ((or (fx< cp 0) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))"
+      "       3)"
+      "      ((fx< cp 128) 1)"
+      "      ((fx< cp 2048) 2)"
+      "      ((fx< cp 65536) 3)"
+      "      (t 4)))"
+      ""
+      "  (def- push-n-offs ((v i64) (k i64) (acc (pvec i64))) -> (pvec i64)"
+      "    (if (fx<= k 0) acc (push-n-offs v (fx- k 1) (pvec-push acc v))))"
+      ""
+      "  (def- apply-chg-offs-go ((v (pvec (pair i64 i64))) (i i64) (n i64)"
+      "                           (coffs (pvec i64)) (nc i64) (cidx i64)"
+      "                           (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))"
+      "    (if (fx>= i n)"
+      "      (cons (strbuf-to-str sb) oacc)"
+      "      (let* ((item (pvec-ref v i))"
+      "             (cp (car item))"
+      "             (chg (cdr item))"
+      "             (align"
+      "               (cond"
+      "                 ((fx> chg 0)"
+      "                  (if (fx< cidx 1) 0 (pvec-ref coffs (fx- cidx 1))))"
+      "                 ((fx< cidx nc) (pvec-ref coffs cidx))"
+      "                 (t 0)))"
+      "             (nxt-cidx (if (fx> chg 0) cidx (fx- (fx+ cidx 1) chg))))"
+      "        (apply-chg-offs-go v (fx+ i 1) n coffs nc nxt-cidx"
+      "                           (uni-push-cp! sb cp)"
+      "                           (push-n-offs align (cp-utf8-len cp) oacc)))))"
+      ""
+      "  (def- normalize-uax15-offs ((s str) (offs (pvec i64)) (compat bool)) -> (pair str (pvec i64))"
+      "    (let* ((n (len s))"
+      "           (coffs (collect-char-offs-go s offs 0 n (pvec-empty)))"
+      "           (dec (decomp-str-chg-go s 0 n compat (pvec-empty)))"
+      "           (ord (reorder-ccc-chg-go dec 0 (pvec-len dec) (pvec-empty)))"
+      "           (cmp (compose-chg-go ord 0 (pvec-len ord) (pvec-empty) -1 -1)))"
+      "      (apply-chg-offs-go cmp 0 (pvec-len cmp) coffs (pvec-len coffs) 0"
+      "                         (strbuf-new (fx+ n 16)) (pvec-empty))))"
+      ""
+      "  (def uni-nfc-with-offs ((s str) (offs (pvec i64))) -> (pair str (pvec i64))"
+      "    (normalize-uax15-offs s offs nil))"
+      ""
+      "  (def uni-nfkc-with-offs ((s str) (offs (pvec i64))) -> (pair str (pvec i64))"
+      "    (normalize-uax15-offs s offs t))"
+      ""
+      "  (def uni-nfc-str ((s str)) -> str"
+      "    (normalize-uax15 s nil))"
+      ""
+      "  (def uni-nfkc-str ((s str)) -> str"
+      "    (normalize-uax15 s t)))")))
+
+;; Generates the complete diff_unicode_tables.aln source string and summary counts.
+(def- generate-tables () -> (pair str str)
+  (let* ((ver (uc/unicode-version))
+         (r-L (build-ranges 0))
+         (r-N (build-ranges 1))
+         (r-S (build-ranges 2))
+         (r-E (build-ranges 3))
+         (r-SM (build-ranges 4))
+         (r-P (build-ranges 5))
+         (r-C (build-ranges 6))
+         (r-EP (build-ranges 7))
+         (r-IC (build-ranges 8))
+         (r-IE (build-ranges 9))
+         (r-IL (build-ranges 10))
+         (lo (build-lower-loop 0 0 0 (strbuf-new 24576) (strbuf-new 16384)))
+         (ccc (build-ccc-loop 0 0 (strbuf-new 8192)))
+         (nfd (build-decomp-loop nil 1 0 0 0 (strbuf-new 32768) (strbuf-new 32768)))
+         (nfkd (build-decomp-loop t 3 0 0 0 (strbuf-new 98304) (strbuf-new 98304)))
+         (comp (build-comp))
+         (content
+           (strbuf-to-str
+             (emit-rt-part5!
+               (emit-rt-part4!
+                 (emit-rt-part3!
+                   (emit-rt-part2!
+                     (emit-rt-part1!
+                       (strbuf-push-byte!
+                         (push-i64-def!
+                           (push-str-def!
+                             (push-str-def!
+                               (push-i64-def!
+                                 (push-str-def!
+                                   (push-str-def!
+                                     (push-i64-def!
+                                       (push-str-def!
+                                         (push-i64-def!
+                                           (push-str-def!
+                                             (push-str-def!
+                                               (push-i64-def!
+                                                 (push-str-def!
+                                                   (push-range-def!
+                                                     (push-range-def!
+                                                       (push-range-def!
+                                                         (push-range-def!
+                                                           (push-range-def!
+                                                             (push-range-def!
+                                                               (push-range-def!
+                                                                 (push-range-def!
+                                                                   (push-range-def!
+                                                                     (push-range-def!
+                                                                       (push-range-def!
+                                                                         (push-lines! (strbuf-new 300000)
+                                                                           (list
+                                                                             (cat ";; Generated by ext/ml/diffusion/gen_unicode_tables.aln (Unicode " ver ")")
+                                                                             ";; Complete UAX #15 NFC/NFKC + General Categories (\\p{L}, \\p{N}, \\s) + .lower()"
+                                                                             ";; covering all 1,114,112 scalar values U+0000..U+10FFFF with zero approximations."
+                                                                             "(module diff_unicode_tables"
+                                                                             "  (export uni-utf8-len uni-utf8-next uni-utf8-cp uni-is-letter uni-is-number uni-is-space"
+                                                                             "          uni-next-grapheme uni-ccc uni-push-cp! uni-push-lower! uni-compose-pair"
+                                                                             "          uni-nfc-str uni-nfkc-str uni-nfc-with-offs uni-nfkc-with-offs)"
+                                                                             ""))
+                                                                         "tbl-L" r-L)
+                                                                       "tbl-N" r-N)
+                                                                     "tbl-S" r-S)
+                                                                   "tbl-E" r-E)
+                                                                 "tbl-SM" r-SM)
+                                                               "tbl-P" r-P)
+                                                             "tbl-C" r-C)
+                                                           "tbl-EP" r-EP)
+                                                         "tbl-IC" r-IC)
+                                                       "tbl-IE" r-IE)
+                                                     "tbl-IL" r-IL)
+                                                   "tbl-lo-idx" (car (cdr lo)))
+                                                 "tbl-lo-n" (car lo))
+                                               "tbl-lo-blob" (cdr (cdr lo)))
+                                             "tbl-ccc" (cdr ccc))
+                                           "tbl-ccc-n" (car ccc))
+                                         "tbl-nfd-idx" (car (cdr nfd)))
+                                       "tbl-nfd-n" (car nfd))
+                                     "tbl-nfd-seq" (cdr (cdr nfd)))
+                                   "tbl-nfkd-idx" (car (cdr nfkd)))
+                                 "tbl-nfkd-n" (car nfkd))
+                               "tbl-nfkd-seq" (cdr (cdr nfkd)))
+                             "tbl-comp-idx" (cdr comp))
+                           "tbl-comp-n" (car comp))
+                         10))))))))
+         (summary (cat "L=" (str (car r-L)) " N=" (str (car r-N)) " S=" (str (car r-S))
+                       " lo=" (str (car lo)) " ccc=" (str (car ccc))
+                       " nfd=" (str (car nfd)) " nfkd=" (str (car nfkd)) " comp=" (str (car comp)))))
+    (cons content summary)))
+
+;; Calls sys-lstat safely, returning (cons 'ok stat-or-nil) or (cons 'err msg).
+(def- safe-lstat ((p str)) -> (pair sym any) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-lstat p)))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+;; True when sys-lstat record denotes a regular file (mode bits S_IFREG = 0100000).
+(def- reg-stat-p ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; True when sys-lstat record denotes a directory (mode bits S_IFDIR = 0040000).
+(def- dir-stat-p ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+;; Verifies every existing ancestor directory of path is a real directory (not a symlink).
+(def- check-ancestors-safe ((dir str)) -> bool (!fs-ro !try)
+  (if (or (fx= (len dir) 0) (equal dir ".") (equal dir "/"))
+    t
+    (let ((ls (safe-lstat dir)))
+      (cond
+        ((not (eq (car ls) 'ok)) nil)
+        ((null (cdr ls)) nil)
+        ((not (dir-stat-p (cdr ls))) nil)
+        (t
+         (let ((par (sh/dirname dir)))
+           (if (equal par dir) t (check-ancestors-safe par))))))))
+
+;; Validates that out-path is non-empty, NUL-free, free of symlinks on ancestors/target, and regular if present.
+(def- validate-out-path ((out-path str)) -> (? str) (!fs-ro !try)
+  (cond
+    ((or (fx= (len out-path) 0) (fx>= (bytes-find-byte out-path 0 0) 0))
+     "invalid empty or NUL-containing output path")
+    ((not (check-ancestors-safe (sh/dirname out-path)))
+     "output parent directory is missing or symlinked")
+    (t
+     (let ((ls (safe-lstat out-path)))
+       (cond
+         ((not (eq (car ls) 'ok)) (cat "cannot stat output path: " (str (cdr ls))))
+         ((null (cdr ls)) nil)
+         ((not (reg-stat-p (cdr ls))) "refusing symlink or non-regular output target")
+         (t nil))))))
+
+;; Parses CLI flags (--out <path>, --check, --allow-unicode-version, --help).
+(def- parse-args ((args (list str)) (out-path str) (check-p bool) (allow-ver bool)) -> (list any)
+  (if (null args)
+    (list t nil out-path check-p allow-ver "")
+    (let ((a (car args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (list t t out-path check-p allow-ver ""))
+        ((equal a "--check") (parse-args (cdr args) out-path t allow-ver))
+        ((equal a "--allow-unicode-version") (parse-args (cdr args) out-path check-p t))
+        ((equal a "--out")
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0) (fx= (byte (cadr args) 0) 45))
+           (list nil nil out-path check-p allow-ver "missing or flag-like path argument after --out")
+           (parse-args (cdr (cdr args)) (cadr args) check-p allow-ver)))
+        (t (list nil nil out-path check-p allow-ver (cat "unknown argument '" a "'")))))))
+
+;; CLI entry point: generates diff_unicode_tables.aln from lib/unicode.aln (UCD 16.0.0) and writes or verifies it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((parsed (parse-args (cdr (sys-argv)) (default-out-path) nil nil))
+         (ok (nth 0 parsed))
+         (help-p (nth 1 parsed))
+         (out-path (nth 2 parsed))
+         (check-p (nth 3 parsed))
+         (allow-ver (nth 4 parsed))
+         (err-msg (nth 5 parsed))
+         (usage "usage: ext/ml/diffusion/gen_unicode_tables.aln [--out <path>] [--check] [--allow-unicode-version] [--help]")
+         (ver (uc/unicode-version)))
+    (cond
+      ((not ok) (progn (print-err (cat "gen_unicode_tables: " err-msg)) (print-err usage) 2))
+      (help-p (progn (print usage) 0))
+      ((and (not allow-ver) (not (equal ver (expected-unicode-version))))
+       (progn
+         (print-err (cat "Refusing to regenerate diff_unicode_tables.aln: expected Unicode "
+                         (expected-unicode-version) ", got " ver " (pass --allow-unicode-version to override)"))
+         1))
+      (t
+       (let ((perr (validate-out-path out-path)))
+         (if (stringp perr)
+           (progn (print-err (cat "[FAIL] " out-path ": " perr)) 1)
+           (let* ((gen (generate-tables))
+                  (content (car gen))
+                  (summary (cdr gen)))
+             (if check-p
+               (let ((disk (xa-try (lambda () -> str (read-file out-path)))))
+                 (cond
+                   ((not (and (vecp disk) (eq (at disk 0) 'ok)))
+                    (progn (print-err (cat "[FAIL] Cannot read " out-path)) 1))
+                   ((equal (at disk 1) content)
+                    (progn (print (cat "[OK] " out-path " is up to date (" (str (len content)) " bytes): " summary)) 0))
+                   (t (progn (print-err (cat "[FAIL] " out-path " differs from generated output")) 1))))
+               (let ((wr (xa-try (lambda () -> any (sh/write-atomic out-path content 420)))))
+                 (if (and (vecp wr) (eq (at wr 0) 'ok) (at wr 1))
+                   (progn
+                     (print (cat "[OK] Generated " out-path " (" (str (len content)) " bytes): " summary))
+                     0)
+                   (progn
+                     (print-err (cat "[FAIL] Atomic write failed for " out-path))
+                     1)))))))))))

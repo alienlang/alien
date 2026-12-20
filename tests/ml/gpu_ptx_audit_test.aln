@@ -286,15 +286,23 @@
         (print "  [SKIP] Gate 1 ptxas audit (ptxas not on PATH)"))
       (let ((cat-list (build-generated-ptx-catalog)))
         (audit-ptx-catalog-loop! ptxas-bin nvdisasm-bin tmpdir cat-list)
-        ;; Also audit built-in PTX modules from ext/ml/rt_cuda_kernels.h and ext/ml/rt_cuda_recsys.h
-        (if (sh/file-p "ext/ml/rt_cuda_kernels.h")
-          (let ((half-ptx (extract-c-ptx-ordered "ext/ml/rt_cuda_kernels.h" "RT_CUDA_HALF_PTX")))
-            (audit-ptx-file! ptxas-bin nvdisasm-bin tmpdir "builtin_rt_cuda_half" half-ptx))
-          nil)
-        (if (sh/file-p "ext/ml/rt_cuda_recsys.h")
-          (let ((rec-ptx (extract-c-ptx-ordered "ext/ml/rt_cuda_recsys.h" "RT_CUDA_RECSYS_PTX")))
-            (audit-ptx-file! ptxas-bin nvdisasm-bin tmpdir "builtin_rt_cuda_recsys" rec-ptx))
-          nil)
+        ;; Also audit built-in PTX modules from Pure-Alien overlays
+        (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+               (pdir (sh/realpath tmpdir))
+               (ov1 (sh/exec-env (list (cons "TMPDIR" pdir))
+                                 (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                       "--out-dir" pdir "--only" "cuda-kernels") ""))
+               (ov2 (sh/exec-env (list (cons "TMPDIR" pdir))
+                                 (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                       "--out-dir" pdir "--only" "recsys") "")))
+          (if (not (fx= (at ov1 0) 0))
+            (error (cat "emit cuda-kernels PTX overlay failed: " (at ov1 2)))
+            (let ((half-ptx (extract-c-ptx-ordered (sh/path-join pdir "rt_cuda_kernels_ptx.h") "RT_CUDA_HALF_PTX")))
+              (audit-ptx-file! ptxas-bin nvdisasm-bin tmpdir "builtin_rt_cuda_half" half-ptx)))
+          (if (not (fx= (at ov2 0) 0))
+            (error (cat "emit recsys PTX overlay failed: " (at ov2 2)))
+            (let ((rec-ptx (extract-c-ptx-ordered (sh/path-join pdir "rt_cuda_recsys_ptx.h") "RT_CUDA_RECSYS_PTX")))
+              (audit-ptx-file! ptxas-bin nvdisasm-bin tmpdir "builtin_rt_cuda_recsys" rec-ptx))))
         (print (cat "  [PASS] Gate 1: ptxas sm_80/sm_90 + nvdisasm SASS audit ("
                     (str (fx+ (len cat-list) 2)) " modules, 0 spills, all regs <= 64)"))))))
 

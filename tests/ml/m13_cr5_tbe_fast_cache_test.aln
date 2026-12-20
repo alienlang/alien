@@ -135,10 +135,16 @@
 
 ;; Builds one harness variant, runs it on the mock driver and, when live, on the real driver.
 (def- variant! ((label str) (cc str) (flags (list str)) (env (list str)) (dir str) (mock str) (live bool)) -> bool
-  (!io !exec !try)
-  (let* ((bin (sh/path-join dir (cat "tfc_" label)))
-         (b (build! cc (append flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))
-                    (sh/path-join dir "tbe_fast_cache.c") bin)))
+  (!io !fs-ro !exec !try)
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+         (_ov (check (cat "emit PTX overlays (" label "): " (at ov 2)) (fx= 0 (at ov 0))))
+         (bin (sh/path-join pdir (cat "tfc_" label)))
+         (b (build! cc (append flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"))
+                    (sh/path-join pdir "tbe_fast_cache.c") bin)))
     (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
     (run-case! (cat label ": mock CUDA, 18 sessions, ALIEN_ML_TBE_FAST=2 (C1 eviction, C2 context, C3 shutdown)") bin env mock)
     (if live
