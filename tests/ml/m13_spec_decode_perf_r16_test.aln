@@ -717,8 +717,8 @@
 (def- make-rt-wrap! ((dir str) (name str) (rt-bin str) (nt i64)) -> str (!fs !exec)
   (make-rt-wrap-ex! dir name rt-bin nt nil))
 
-;; Builds a trapping (-ffp-contract=fast + feenableexcept) daemon with cc to cover MEDIUM-2 and MEDIUM-3.
-(def- build-trap-fast-daemon! ((dir str) (cc str) (tag str)) -> str (!fs !fs-ro !exec)
+;; Builds a trapping (-ffp-contract=fast + feenableexcept) daemon with cc and opt to cover FP-trap parity.
+(def- build-trap-fast-daemon! ((dir str) (cc str) (opt str) (tag str)) -> str (!fs !fs-ro !exec)
   (let* ((src (sh/path-join dir (cat "trap_fast_" tag ".c")))
          (out (sh/path-join dir (cat "rt_trap_fast_" tag)))
          (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
@@ -726,10 +726,114 @@
                                   "int main(int argc, char **argv) {\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
+         (rc (sh/exec-cmd (list cc "-std=c11" opt "-march=native" "-ffp-contract=fast" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml")
                                 src "-o" out "-pthread" "-ldl" "-lm") "")))
     (if (fx= (at rc 0) 0) out (error (cat "trap-fast daemon build failed (" tag "): " (at rc 2))))))
+
+;; Builds M=4 x K=64 near-cancellation activations: each row starts with 1.001e37f followed by 63 x 1e37f.
+(def- make-near-cancel-a4-loop ((v !f32-vec) (i i64)) -> !f32-vec
+  (if (fx>= i 256) v
+    (let (((v2 !f32-vec) (put v i (if (fx= (fxmod i 64) 0) 1.001e37 1.0e37))))
+      (make-near-cancel-a4-loop v2 (fx+ i 1)))))
+
+;; Checks M=4, N=1, K=64 near-cancellation ([1.001e37f, 1e37f x 63], qw=0xff, sc=[+1,-1]) unpacked and packed.
+(def- check-wpq4-near-cancel! ((ts rt/RtSession) (tag str) (do-pack bool)) -> bool (!io !fs !net !try)
+  (let* ((a4 (let (((v !f32-vec) (f32-vec-make 256 0.0))) (make-near-cancel-a4-loop v 0)))
+         (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
+         (qw (u8-vec-make 32 255))
+         (ha4 (assert-ok "nc ha4" (rt/rt-upload-f32 ts a4)))
+         (hqw (assert-ok "nc hqw" (rt/rt-upload-bytes ts 'u8 32 qw)))
+         (hsc (assert-ok "nc hsc" (rt/rt-upload-f32 ts sc)))
+         (op4 (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 1 64"))
+         (ru4 (car (assert-ok "nc ru4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+         (vu4 (assert-ok "nc vu4" (rt/rt-download-f32 ts ru4)))
+         (u0 (at vu4 0)))
+    (assert-true (cat tag " near-cancel unpacked ~7e34") (and (f64= u0 u0) (f64> u0 6.9e34) (f64< u0 7.1e34)))
+    (if do-pack
+      (let* ((wp (car (assert-ok "nc wp" (rt/rt-batch-run ts nil '(0)
+                        (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
+             (rp4 (car (assert-ok "nc rp4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+             (vp4 (assert-ok "nc vp4" (rt/rt-download-f32 ts rp4)))
+             (p0 (at vp4 0)) (p3 (at vp4 3))
+             (rel (f64/ (f32-max-diff vu4 vp4 0 0.0) u0)))
+        (assert-true (cat tag " near-cancel packed row0 ~7e34") (and (f64= p0 p0) (f64> p0 6.9e34) (f64< p0 7.1e34)))
+        (assert-true (cat tag " near-cancel packed row3 ~7e34") (and (f64= p3 p3) (f64> p3 6.9e34) (f64< p3 7.1e34)))
+        (assert-true (cat tag " near-cancel packed==unpacked rel=" (str rel)) (f64< rel 1.0e-4))
+        (free-all-hs! ts (list rp4 wp)))
+      t)
+    (free-all-hs! ts (list ru4 hsc hqw ha4))
+    t))
+
+;; Checks one M=4, N=1, K=32 q4_g32 extreme-scale case under live FP traps (both unpacked and packed).
+(def- check-fpe-wpq4-k32! ((ts rt/RtSession) (tag str) (aval f64) (sval f64) (qbyte i64)
+                           (want-lo f64) (want-hi f64) (exact-zero bool) (do-pack bool)) -> bool (!io !fs !net !try)
+  (let* ((a4 (f32-vec-make 128 aval))
+         (sc (f32-vec-make 1 sval))
+         (qw (u8-vec-make 16 qbyte))
+         (ha4 (assert-ok "fpeq ha4" (rt/rt-upload-f32 ts a4)))
+         (hqw (assert-ok "fpeq hqw" (rt/rt-upload-bytes ts 'u8 16 qw)))
+         (hsc (assert-ok "fpeq hsc" (rt/rt-upload-f32 ts sc)))
+         (op4 (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 1 32"))
+         (ru4 (car (assert-ok "fpeq ru4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+         (bu4 (assert-ok "fpeq bu4" (rt/rt-download-bytes ts ru4)))
+         (vu4 (assert-ok "fpeq vu4" (rt/rt-download-f32 ts ru4)))
+         (u0 (at vu4 0)))
+    (if exact-zero
+      (assert-eq (cat tag " unpacked exact +0.0f") 0 (bc/f32-to-bits u0))
+      (assert-true (cat tag " unpacked in range") (and (f64= u0 u0) (f64> u0 want-lo) (f64< u0 want-hi))))
+    (if do-pack
+      (let* ((wp (car (assert-ok "fpeq wp" (rt/rt-batch-run ts nil '(0)
+                        (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 32"))))))
+             (rp4 (car (assert-ok "fpeq rp4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+             (bp4 (assert-ok "fpeq bp4" (rt/rt-download-bytes ts rp4)))
+             (vp4 (assert-ok "fpeq vp4" (rt/rt-download-f32 ts rp4)))
+             (p0 (at vp4 0)) (p3 (at vp4 3)))
+        (if exact-zero
+          (progn
+            (assert-eq (cat tag " packed row0 exact +0.0f") 0 (bc/f32-to-bits p0))
+            (assert-eq (cat tag " packed row3 exact +0.0f") 0 (bc/f32-to-bits p3))
+            (assert-eq (cat tag " packed==unpacked bytes") bu4 bp4))
+          (let ((rel (f64/ (f32-max-diff vu4 vp4 0 0.0) u0)))
+            (assert-true (cat tag " packed row0 in range") (and (f64= p0 p0) (f64> p0 want-lo) (f64< p0 want-hi)))
+            (assert-true (cat tag " packed row3 in range") (and (f64= p3 p3) (f64> p3 want-lo) (f64< p3 want-hi)))
+            (assert-true (cat tag " packed==unpacked rel=" (str rel)) (f64< rel 1.0e-5))))
+        (free-all-hs! ts (list rp4 wp)))
+      t)
+    (free-all-hs! ts (list ru4 hsc hqw ha4))
+    t))
+
+;; Exercises unpacked and packed q4_g32 extreme scales and near-cancellation under live FP traps.
+(def- check-fpe-wpq4-cases! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !net !try)
+  (let ((do-pack (probe-wpack-supported! ts "q4_g32")))
+    ;; M=4, N=1, K=32, a=1e37f, qw=0x88 (weight 0), sc=1e5f -> exact +0.0f, zero SIGFPE.
+    (check-fpe-wpq4-k32! ts (cat tag " 0*1e37*1e5") 1.0e37 1.0e5 136 0.0 0.0 t do-pack)
+    ;; M=4, N=1, K=32, a=1e-39f, qw=0xff (weight 7), sc=1e37f -> ~2.24f, zero SIGFPE.
+    (check-fpe-wpq4-k32! ts (cat tag " 1e-39*1e37") 1.0e-39 1.0e37 255 2.2 2.3 nil do-pack)
+    ;; M=4, N=1, K=64, a=[1.001e37f, 1e37f x 63], qw=0xff, sc=[+1,-1] -> ~6.99946e34f, zero SIGFPE.
+    (check-wpq4-near-cancel! ts tag do-pack)
+    ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
+    (let* ((a4 (f32-vec-make 256 1.0e37))
+           (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
+           (qw (u8-vec-make 32 255))
+           (ha4 (assert-ok "fpx ha4" (rt/rt-upload-f32 ts a4)))
+           (hqw (assert-ok "fpx hqw" (rt/rt-upload-bytes ts 'u8 32 qw)))
+           (hsc (assert-ok "fpx hsc" (rt/rt-upload-f32 ts sc)))
+           (op4 (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 1 64"))
+           (ru4 (car (assert-ok "fpx ru4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+           (bu4 (assert-ok "fpx bu4" (rt/rt-download-bytes ts ru4))))
+      (if do-pack
+        (let* ((wp (car (assert-ok "fpx wp" (rt/rt-batch-run ts nil '(0)
+                          (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
+               (rp4 (car (assert-ok "fpx rp4" (rt/rt-batch-run ts nil '(0) (list op4)))))
+               (bp4 (assert-ok "fpx bp4" (rt/rt-download-bytes ts rp4)))
+               (vp4 (assert-ok "fpx vp4" (rt/rt-download-f32 ts rp4))))
+          (assert-eq (cat tag " exact-cancel row0 +0.0f") 0 (bc/f32-to-bits (at vp4 0)))
+          (assert-eq (cat tag " exact-cancel packed==unpacked") bu4 bp4)
+          (free-all-hs! ts (list rp4 wp)))
+        t)
+      (free-all-hs! ts (list ru4 hsc hqw ha4)))
+    t))
 
 ;; Runs GEMM (tb=1, tb=0), GEMM_EPI, and GEMV_ROWS with +-Inf in A and 1.0 in B on trapping daemon ts.
 (def- check-fpe-shape! ((ts rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !net !try)
@@ -769,9 +873,9 @@
 (def- fpe-sweep-m! ((ts rt/RtSession) (m i64) (m-end i64) (ns (list i64)) (ks (list i64))) -> bool (!io !fs !net !try)
   (if (fx> m m-end) t (progn (fpe-sweep-n! ts m ns ks) (fpe-sweep-m! ts (fx+ m 1) m-end ns ks))))
 
-;; Verifies MEDIUM-2 (zero padding-lane SIGFPE) and MEDIUM-3 (-ffp-contract=fast GEMV_ROWS parity) for cc.
-(def- test-trap-and-contract-cc! ((tmp str) (cc str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (build-trap-fast-daemon! tmp cc tag))
+;; Verifies padding-lane FPE safety, -ffp-contract=fast GEMV_ROWS parity, and wpq4 FP-trap safety for (cc, opt).
+(def- test-trap-and-contract-cc! ((tmp str) (cc str) (opt str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (build-trap-fast-daemon! tmp cc opt tag))
          (ts (assert-ok "start trap-fast" (rt/rt-start bin "cpu"))))
     ;; MEDIUM-3: bit-exact GEMV_ROWS == M x M=1 GEMV even under -ffp-contract=fast.
     (check-gemv-rows-shape! ts ts 2 1 32 71)
@@ -780,6 +884,8 @@
     (check-gemv-rows-shape! ts ts 5 37 67 74)
     ;; MEDIUM-2: zero spurious FE_INVALID on padding lanes across M=1..9, odd N in {1..65}, K in {1,7,17,33}.
     (fpe-sweep-m! ts 1 9 '(1 3 5 7 15 17 31 33 63 65) '(1 7 17 33))
+    ;; R5 wpq4 extreme-scale + near-cancellation FP-trap safety (unpacked + packed).
+    (check-fpe-wpq4-cases! ts tag)
     (assert-handles! (cat "trap-fast " tag) ts 0)
     ;; Control: sqrt(-1) must kill the trapping daemon, proving FE_INVALID traps were live.
     (let* ((sdir (rt/rtsession-dir ts))
@@ -789,19 +895,22 @@
            (_rm (xa-try (lambda () (sh/rm-rf sdir)))))
       (assert-true (cat "control sqrt(-1) traps (" tag ")")
                    (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
-    (print (cat "  [OK] Section 5 (" tag "): M=1..9 odd-N FPE trap-free + -ffp-contract=fast GEMV_ROWS bit-exact"))
+    (print (cat "  [OK] Section 5 (" tag "): M=1..9 odd-N + wpq4 extreme-scale FPE trap-free + GEMV_ROWS bit-exact"))
     t))
 
-;; Runs Section 5 on GCC and (when present) Clang.
+;; Runs Section 5 on GCC (-O2, -O3) and (when present) Clang (-O2, overridable via ALIEN_ML_TRAP_CLANG).
 (def- test-trap-and-contract! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((gcc (sh/sys-which "gcc"))
-        (clang (sh/sys-which "clang")))
+  (let* ((gcc (sh/sys-which "gcc"))
+         (env-cl (sh/getenv "ALIEN_ML_TRAP_CLANG"))
+         (clang (if (and (stringp env-cl) (fx> (len env-cl) 0)) env-cl (sh/sys-which "clang"))))
     (if (null gcc)
       (print "  [SKIP] Section 5 (gcc): gcc not found")
-      (test-trap-and-contract-cc! tmp gcc "gcc"))
+      (progn
+        (test-trap-and-contract-cc! tmp gcc "-O2" "gcc-O2")
+        (test-trap-and-contract-cc! tmp gcc "-O3" "gcc-O3")))
     (if (null clang)
       (print "  [SKIP] Section 5 (clang): clang not found")
-      (test-trap-and-contract-cc! tmp clang "clang"))
+      (test-trap-and-contract-cc! tmp clang "-O2" "clang-O2"))
     t))
 
 ;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
@@ -1382,7 +1491,9 @@
     (assert-eq "xg qgemm row3 exact +0.0f" 0 (bc/f32-to-bits (at vp4 3)))
     (assert-eq "xg qgemm packed==unpacked bytes" bu4 bp4)
     (free-all-hs! s8 (list rp4 wp ru4 hsc hqw ha4)))
-  ;; Same cross-group cancellation inside CPU_LLAMA_SPEC_RUN M=4 prefill (rt_ls_wpq4_panel_compact).
+  ;; Near-cancellation regression: [1.001e37f, 1e37f x 63] must keep original FP32 activations (~6.99946e34f, not +0.0f).
+  (check-wpq4-near-cancel! s8 "r5" t)
+  ;; Same exact and near cross-group cancellation inside CPU_LLAMA_SPEC_RUN M=4 prefill (rt_ls_wpq4_panel_compact).
   (let* ((cfg (mdl/make-infermodelconfig 'llama 2 2 2 64 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
          (p0 (llama/llama-init-params (llama/make-llamaconfig 8 64 32 2 2 2 16 1.0e-5 10000.0 nil) 68))
          (o64 (ten/tensor-full '(64) 'f32 1.0))
@@ -1391,11 +1502,21 @@
                            "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(64 64) 'f32 0.0))
                       "model.layers.1.input_layernorm.weight" o64))
          (p-xg (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(64) 'f32 1.0e37)))
+         (nc-w (patch-tensor-range (ten/tensor-full '(64) 'f32 1.0e37) 0 1 1.001e37))
+         (p-nc (put p-base "model.layers.0.post_attention_layernorm.weight" nc-w))
          (gsc (let (((v !f32-vec) (f32-vec-make 64 0.0))) (alt-f32-loop v 0 64 1.0 -1.0)))
+         (dsc-nc (put (f32-vec-make 64 0.0) 0 1.0e-37))
          (ku (run-compact-extreme-kv! s8 cfg p-xg p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 (f32-vec-make 64 1.0) nil))
          (kp (run-compact-extreme-kv! s8 cfg p-xg p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 (f32-vec-make 64 1.0) t))
-         (diff (f32-max-diff ku kp 0 0.0)))
+         (nc-u (run-compact-extreme-kv! s8 cfg p-nc p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 dsc-nc nil))
+         (nc-p (run-compact-extreme-kv! s8 cfg p-nc p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 dsc-nc t))
+         (nc-z (run-compact-extreme-kv! s8 cfg p-xg p0 '(1 2 3 4) 255 gsc 255 (f32-vec-make 64 1.0e-37) 255 dsc-nc t))
+         (diff (f32-max-diff ku kp 0 0.0))
+         (d-nc (f32-max-diff nc-u nc-p 0 0.0))
+         (d-nz (f32-max-diff nc-p nc-z 0 0.0)))
     (assert-true (cat "xg compact K=64 packed==unpacked diff=" (str diff)) (and (f64= diff diff) (f64< diff 1.0e-4)))
+    (assert-true (cat "nc compact K=64 packed==unpacked diff=" (str d-nc)) (and (f64= d-nc d-nc) (f64< d-nc 1.0e-2)))
+    (assert-true (cat "nc compact K=64 nonzero vs exact-cancel diff=" (str d-nz)) (f64> d-nz 1.0e-2))
     t))
 
 ;; Regresses per-row and per-lane bit-invariance in packed QGEMM q4_g32 (M=4 vs M=5, extreme sibling rows/lanes).
@@ -1435,8 +1556,8 @@
          (vm (assert-ok "rl vm" (rt/rt-download-f32 s8 rm))))
     ;; Rows 0..1 (256 bytes) must be bit-identical whether sibling rows 2..3 are ordinary or 1e-30f/1e-39f.
     (assert-eq "rl rows0..1 M=4 ord == M=4 with 1e-30f/1e-39f siblings" (sub b4 0 256) (sub be 0 256))
-    ;; Row 0 must be bit-identical across MR=4 (M=4) and MR=3 (M=5) strips.
-    (assert-eq "rl row0 M=4 (MR=4) == M=5 (MR=3)" (sub b4 0 128) (sub b5 0 128))
+    ;; Row 0 must be bit-identical across MR=4 (M=4) and MR=2 (M=5, r0=0..2) strips.
+    (assert-eq "rl row0 M=4 (MR=4) == M=5 (MR=2)" (sub b4 0 128) (sub b5 0 128))
     (assert-lane-bits-eq v4 vm 0 128 32 1 17)
     (free-all-hs! s8 (list rm wpm r5 re r4 wp hsm hsc hqw ha5 hae ha4))
     t))

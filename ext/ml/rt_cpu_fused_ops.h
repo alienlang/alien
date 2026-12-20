@@ -1800,20 +1800,20 @@ static void rt_wpq8_task(void *ctx, int tid, int nt) {
     free(tile);
 }
 
-/* True when |x| == 0 or |x| in [2^-60, 2^60], so FP32 (as * sc) cannot overflow or underflow. */
+/* True when |x| == 0 or |x| in [2^-48, 2^48], so FP32 (as * sc) and <= 65536 groups cannot overflow. */
 static inline bool rt_wpq4_scale_f32_safe(float x) {
     uint32_t u;
     memcpy(&u, &x, sizeof(u));
     u &= 0x7FFFFFFFu;
-    return u == 0u || (u >= 0x21800000u && u <= 0x5D800000u);
+    return u == 0u || (u >= 0x27800000u && u <= 0x57800000u);
 }
 
-/* Lane mask of sc entries that are nonzero and outside [2^-60, 2^60] (pure AVX-512F integer/mask ops, zero FPE). */
+/* Lane mask of sc entries that are nonzero and outside [2^-48, 2^48] (pure AVX-512F integer/mask ops, zero FPE). */
 static inline __mmask16 rt_wpq4_scale_vec_unsafe_mask(__m512 sc) {
     const __m512i u = _mm512_and_si512(_mm512_castps_si512(sc), _mm512_set1_epi32(0x7FFFFFFF));
     const __mmask16 nz = _mm512_test_epi32_mask(u, u);
-    return _mm512_mask_cmpgt_epu32_mask(nz, _mm512_sub_epi32(u, _mm512_set1_epi32(0x21800000)),
-                                        _mm512_set1_epi32(0x5D800000 - 0x21800000));
+    return _mm512_mask_cmpgt_epu32_mask(nz, _mm512_sub_epi32(u, _mm512_set1_epi32(0x27800000)),
+                                        _mm512_set1_epi32(0x57800000 - 0x27800000));
 }
 
 /* Lane mask of non-finite (+-Inf or NaN) FP32 entries (pure AVX-512F integer/mask ops, zero FPE). */
@@ -1823,40 +1823,38 @@ static inline __mmask16 rt_wpq4_vec_nonfinite_mask(__m512 v) {
 }
 
 /* Cold exact wide-FP64 recompute for flagged lanes of one 16-column packed q4_g32 half.
- * Accumulates across all K/32 groups in FP64 without per-group narrowing so extreme-scale
- * subnormals, 0 * (large * large) -> +0.0f, and cross-group cancellation match unpacked Q4
- * while keeping every safe (row, lane) bit-independent of sibling rows and lanes. */
+ * Uses the original FP32 activation row (not quantized int8 as8) in ascending element order,
+ * matching unpacked rt_dot_q4_group_f64 / rt_q4_finish_f32 across extreme scales, subnormals,
+ * 0 * Inf / NaN, and near-cancellation while keeping every safe (row, lane) bit-independent. */
 static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
-    const uint8_t *w, const float *s, const int8_t *as8_r, const int32_t *gsum_r,
-    float asr, int64_t ngrp, __mmask16 mask, float *dst) {
+    const uint8_t *w, const float *s, const float *a_row,
+    int64_t ngrp, __mmask16 mask, float *dst) {
     uint32_t m = (uint32_t)mask;
-    const double da = (double)asr;
     while (m) {
         int l = __builtin_ctz(m);
         m &= m - 1u;
-        double sum = 0.0;
+        double acc = 0.0;
         for (int64_t gi = 0; gi < ngrp; ++gi) {
-            int32_t dot = -gsum_r[gi];
+            double gdot = 0.0;
             for (int st = 0; st < 4; ++st) {
-                int64_t step = gi * 4 + st;
-                const int8_t *ar = as8_r + 8 * step;
+                const int64_t step = gi * 4 + st;
+                const float *ar = a_row + 8 * step;
                 const uint8_t *wb = w + step * 64 + l * 4;
-                for (int b = 0; b < 4; ++b) {
-                    uint8_t byte = wb[b];
-                    dot += (int32_t)(byte & 0x0Fu) * (int32_t)ar[b] +
-                           (int32_t)(byte >> 4) * (int32_t)ar[4 + b];
-                }
+                for (int b = 0; b < 4; ++b)
+                    gdot += (double)ar[b] * (double)((int)(wb[b] & 0x0Fu) - 8);
+                for (int b = 0; b < 4; ++b)
+                    gdot += (double)ar[4 + b] * (double)((int)(wb[b] >> 4) - 8);
             }
-            const double ds = (double)s[gi * 16 + l];
-            sum += (double)dot * (da * ds);
+            acc += gdot * (double)s[gi * 16 + l];
         }
-        dst[l] = (float)sum;
+        dst[l] = (float)acc;
     }
 }
 
 /* Explicit-register q4 MR x 32 microkernel core over all K/32 groups of one 32-column panel.
  * Uses scalar ZMM accumulators (zero indexed vector arrays, zero hot-loop spills) and
- * branchless per-lane unsafe-scale masks so safe lanes never depend on sibling rows/lanes. */
+ * branchless per-lane unsafe-scale zero-masking so hot loops never trap under FP exceptions
+ * and safe lanes never depend on sibling rows or lanes. */
 #define RT_WPQ4_FOR_1(OP) OP(0)
 #define RT_WPQ4_FOR_2(OP) OP(0); OP(1)
 #define RT_WPQ4_FOR_3(OP) OP(0); OP(1); OP(2)
@@ -1864,9 +1862,9 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
 
 #define RT_WPQ4_DECL_ROW(R)                                                                      \
     const float asr_##R = azero[r0 + (R)] ? 0.0f : ascale[r0 + (R)];                             \
-    const bool rbad_##R = !rt_wpq4_scale_f32_safe(asr_##R);                                      \
+    const bool rbad_##R = !rt_wpq4_scale_f32_safe(asr_##R) || (ngrp > 65536);                    \
     __m512 f0_##R = _mm512_setzero_ps(), f1_##R = _mm512_setzero_ps();                           \
-    const __m512 as_##R = _mm512_set1_ps(asr_##R)
+    const __m512 as_##R = rbad_##R ? _mm512_setzero_ps() : _mm512_set1_ps(asr_##R)
 
 #define RT_WPQ4_INIT_I(R)                                                                        \
     __m512i i0_##R = _mm512_set1_epi32(-gsum[(r0 + (R)) * ngrp + gi]);                           \
@@ -1902,13 +1900,11 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
 #define RT_WPQ4_FIX_ROW(R)                                                                       \
     do {                                                                                         \
         if ((uint32_t)(fix0_##R | fix1_##R) != 0u) {                                             \
-            const int8_t *ar = as8 + (r0 + (R)) * ka;                                            \
-            const int32_t *gr = gsum + (r0 + (R)) * ngrp;                                        \
+            const float *af = a_f32 + (r0 + (R)) * K;                                            \
             if (fix0_##R)                                                                        \
-                rt_wpq4_recompute_half_f64(w0, s0, ar, gr, asr_##R, ngrp, fix0_##R, crow_##R);   \
+                rt_wpq4_recompute_half_f64(w0, s0, af, ngrp, fix0_##R, crow_##R);                \
             if (fix1_##R)                                                                        \
-                rt_wpq4_recompute_half_f64(w1, s1, ar, gr, asr_##R, ngrp, fix1_##R,              \
-                                           crow_##R + 16);                                       \
+                rt_wpq4_recompute_half_f64(w1, s1, af, ngrp, fix1_##R, crow_##R + 16);           \
         }                                                                                        \
     } while (0)
 
@@ -1916,7 +1912,7 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
     static __attribute__((noinline)) void rt_wpq4_core_##MR(                                     \
         const uint8_t *wp, const int8_t *as8, const int32_t *gsum, const float *ascale,          \
         const uint8_t *azero, int64_t r0, int64_t cg, int nv, int64_t N, int64_t K, int64_t ka,  \
-        float *dst, int64_t dst_ld) {                                                            \
+        float *dst, int64_t dst_ld, const float *a_f32) {                                        \
         const int64_t k8 = K / 8, ngrp = K / 32;                                                 \
         const int64_t ng16 = rt_wp_ceil(N, 16);                                                  \
         const uint8_t *w0 = wp + (size_t)cg * (size_t)k8 * 64u;                                  \
@@ -1944,9 +1940,13 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
                 RT_WPQ4_FOR_##MR(RT_WPQ4_DP_ROW);                                                \
             }                                                                                    \
             __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);     \
+            const __mmask16 bm0 = rt_wpq4_scale_vec_unsafe_mask(sc0);                            \
+            const __mmask16 bm1 = rt_wpq4_scale_vec_unsafe_mask(sc1);                            \
+            sc_bad0 |= bm0;                                                                      \
+            sc_bad1 |= bm1;                                                                      \
+            sc0 = _mm512_maskz_mov_ps((__mmask16)~bm0, sc0);                                     \
+            sc1 = _mm512_maskz_mov_ps((__mmask16)~bm1, sc1);                                     \
             RT_WPQ4_FOR_##MR(RT_WPQ4_FMA_ROW);                                                   \
-            sc_bad0 |= rt_wpq4_scale_vec_unsafe_mask(sc0);                                       \
-            sc_bad1 |= rt_wpq4_scale_vec_unsafe_mask(sc1);                                       \
         }                                                                                        \
         int64_t c0 = cg * 16;                                                                    \
         int64_t nc = N - c0 < 16 * nv ? N - c0 : 16 * nv;                                        \
@@ -1969,7 +1969,7 @@ RT_WPQ4_CORE(4)
 #define RT_WPQ4_UKR(MR)                                                                          \
     static void rt_wpq4_ukr_##MR(const RtWpqGemm *g, int64_t r0, int64_t cg, int nv) {           \
         rt_wpq4_core_##MR(g->wp, g->as8, g->gsum, g->ascale, g->azero, r0, cg, nv, g->n, g->k,   \
-                          g->ka, g->c + r0 * g->n + cg * 16, g->n);                              \
+                          g->ka, g->c + r0 * g->n + cg * 16, g->n, g->a);                        \
     }
 RT_WPQ4_UKR(1)
 RT_WPQ4_UKR(2)
@@ -4283,15 +4283,15 @@ static inline bool rt_ls_wpq4_quant_row(const float *a_base, int64_t r, int64_t 
 
 /* Computes 32-col panel u (cg = 2*u) for M rows using resident CPU_WPACK q4_g32 microkernels.
  * When res != NULL, adds res[(r0+r)*N + c0..c0+nc) into dst in place. */
-static inline void rt_ls_wpq4_panel(const uint8_t *wp, const int8_t *as8, const int32_t *gsum,
-                                    const float *ascale, const uint8_t *azero,
+static inline void rt_ls_wpq4_panel(const uint8_t *wp, const float *a_f32, const int8_t *as8,
+                                    const int32_t *gsum, const float *ascale, const uint8_t *azero,
                                     int64_t r_start, int64_t mr, int64_t N, int64_t K, int64_t u,
                                     float *dst, const float *res) {
     int64_t ng16 = rt_wp_ceil(N, 16), cg = 2 * u;
     int nv = cg + 1 < ng16 ? 2 : 1;
     RtWpqGemm g;
     memset(&g, 0, sizeof(g));
-    g.as8 = (int8_t *)as8; g.gsum = (int32_t *)gsum; g.ascale = (float *)ascale;
+    g.a = a_f32; g.as8 = (int8_t *)as8; g.gsum = (int32_t *)gsum; g.ascale = (float *)ascale;
     g.azero = (uint8_t *)azero; g.wp = wp; g.c = dst;
     g.m = r_start + mr; g.n = N; g.k = K; g.ka = K; g.q4 = true;
     for (int64_t r0 = r_start; r0 < r_start + mr; r0 += 4) {
@@ -4310,8 +4310,8 @@ static inline void rt_ls_wpq4_panel(const uint8_t *wp, const int8_t *as8, const 
 
 /* Computes 32-col panel u of packed q4_g32 into a compact [mr, 32] staging buffer out32.
  * Dispatches 4/3/2/1-row strips to specialized register-resident rt_wpq4_core_1..4 kernels. */
-static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const int8_t *as8, const int32_t *gsum,
-                                            const float *ascale, const uint8_t *azero,
+static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const float *a_f32, const int8_t *as8,
+                                            const int32_t *gsum, const float *ascale, const uint8_t *azero,
                                             int64_t r_start, int64_t mr, int64_t N, int64_t K, int64_t u,
                                             float *out32) {
     int64_t ng16 = rt_wp_ceil(N, 16), cg = 2 * u;
@@ -4320,10 +4320,10 @@ static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const int8_t *as8
         int64_t rc = mr - ri < 4 ? mr - ri : 4;
         float *dst = out32 + ri * 32;
         switch (rc) {
-            case 4: rt_wpq4_core_4(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
-            case 3: rt_wpq4_core_3(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
-            case 2: rt_wpq4_core_2(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
-            default: rt_wpq4_core_1(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32); break;
+            case 4: rt_wpq4_core_4(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            case 3: rt_wpq4_core_3(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            case 2: rt_wpq4_core_2(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            default: rt_wpq4_core_1(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
         }
     }
 }
@@ -4442,11 +4442,11 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     }
                     for (int64_t u = u0; u < u1; ++u) {
                         if (u < pq)
-                            rt_ls_wpq4_panel(L->wp_q, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->q, NULL);
+                            rt_ls_wpq4_panel(L->wp_q, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->q, NULL);
                         else if (u < pq + pk)
-                            rt_ls_wpq4_panel(L->wp_k, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq, c->k, NULL);
+                            rt_ls_wpq4_panel(L->wp_k, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq, c->k, NULL);
                         else
-                            rt_ls_wpq4_panel(L->wp_v, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq - pk, c->v, NULL);
+                            rt_ls_wpq4_panel(L->wp_v, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq - pk, c->v, NULL);
                     }
                 }
             } else if (c->q4_vnni_d && use_dyn) {
@@ -4604,7 +4604,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                         st_done = true; u0 = st_u0; u1 = st_u1;
                     }
                     for (int64_t u = u0; u < u1; ++u)
-                        rt_ls_wpq4_panel(L->wp_o, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->r, c->x);
+                        rt_ls_wpq4_panel(L->wp_o, c->att, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->r, c->x);
                 }
             } else if (c->q4_vnni_d && use_dyn) {
                 for (;;) {
@@ -4682,8 +4682,8 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     }
                     for (int64_t u = u0; u < u1; ++u) {
                         int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                        rt_ls_wpq4_panel_compact(L->wp_g, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, gbuf);
-                        rt_ls_wpq4_panel_compact(L->wp_u, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, ubuf);
+                        rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, gbuf);
+                        rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, ubuf);
                         int64_t j = 0;
                         for (; j + 16 <= nc; j += 16)
                             _mm512_storeu_ps(c->mlp + c0 + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
@@ -4804,7 +4804,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                         st_done = true; u0 = st_u0; u1 = st_u1;
                     }
                     for (int64_t u = u0; u < u1; ++u)
-                        rt_ls_wpq4_panel(L->wp_d, c->qa_ff, c->corr_ff, c->sc_ff, c->az_ff, 0, 1, d, ff, u, c->x, c->r);
+                        rt_ls_wpq4_panel(L->wp_d, c->mlp, c->qa_ff, c->corr_ff, c->sc_ff, c->az_ff, 0, 1, d, ff, u, c->x, c->r);
                 }
             } else if (c->q4_vnni_ff && use_dyn) {
                 for (;;) {
@@ -5317,7 +5317,7 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
     if (ds->mode == 3) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
         if (wp && q4_vnni) {
-            rt_ls_wpq4_panel(wp, qa, corr, wsc, waz, 0, M, N, K, u, dst, res);
+            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, 0, M, N, K, u, dst, res);
             return;
         }
 #else
@@ -5334,7 +5334,7 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
             }
             if (strip_ok) {
                 if (wp) {
-                    rt_ls_wpq4_panel(wp, qa, corr, wsc, waz, r0, mr, N, K, u, dst, res);
+                    rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, r0, mr, N, K, u, dst, res);
                     continue;
                 }
                 rt_ls_q4g32_vnni_m_preq_range(qa + r0 * hk, qa + (M + r0) * hk, da + r0 * nb, corr + r0 * nb,
@@ -5344,7 +5344,7 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
                     for (int64_t ri = 0; ri < mr; ++ri) {
                         int64_t r = r0 + ri;
                         if (row_ok[r]) {
-                            rt_ls_wpq4_panel(wp, qa, corr, wsc, waz, r, 1, N, K, u, dst, res);
+                            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, r, 1, N, K, u, dst, res);
                         } else {
                             rt_ls_q4g32_f32_row(in_f32 + r * K, qw + c0 * hk, (const float *)sc + c0 * nb, tmp, K, nc);
                             float *dr = dst + r * ldc + c0;
@@ -5675,8 +5675,8 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                                 if (!rok_d[r0 + ri]) { strip_ok = false; break; }
                         }
                         if (q4_use_wp && strip_ok) {
-                            rt_ls_wpq4_panel_compact(L->wp_g, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, gbuf);
-                            rt_ls_wpq4_panel_compact(L->wp_u, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, ubuf);
+                            rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, gbuf);
+                            rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, ubuf);
                         } else if (strip_ok) {
                             rt_ls_q4g32_vnni_m_preq_range(c->qa_d + r0 * (d / 2), c->qa_d + (M + r0) * (d / 2),
                                                           c->da_d + r0 * nb_d, c->corr_d + r0 * nb_d,
@@ -5690,8 +5690,8 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                             for (int64_t ri = 0; ri < mr; ++ri) {
                                 int64_t r = r0 + ri;
                                 if (rok_d[r] && q4_use_wp) {
-                                    rt_ls_wpq4_panel_compact(L->wp_g, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, gbuf + ri * 32);
-                                    rt_ls_wpq4_panel_compact(L->wp_u, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, ubuf + ri * 32);
+                                    rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, gbuf + ri * 32);
+                                    rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, ubuf + ri * 32);
                                 } else if (rok_d[r]) {
                                     rt_ls_q4g32_vnni_m_preq_range(c->qa_d + r * (d / 2), c->qa_d + (M + r) * (d / 2),
                                                                   c->da_d + r * nb_d, c->corr_d + r * nb_d,
