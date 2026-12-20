@@ -273,6 +273,25 @@ static u64 run(u64 fn, u64 in, u64 n, u64 o, u64 tg, u64 dec, u64 alen, u64 flag
   return call(fn, ctx);
 }
 
+static int dump_tags = 0;
+
+static int streq(const char *a, const char *b) {
+  while (*a && *a == *b) { a++; b++; }
+  return *a == 0 && *b == 0;
+}
+
+static void outhex(const u8 *p, u64 n) {
+  static const char hx[] = "0123456789abcdef";
+  char b[64];
+  u64 j = 0;
+  for (u64 i = 0; i < n; i++) {
+    b[j++] = hx[p[i] >> 4];
+    b[j++] = hx[p[i] & 15];
+    if (j == sizeof b) { sys6(SYS_WRITE, 1, (long)b, (long)j, 0, 0, 0); j = 0; }
+  }
+  if (j) sys6(SYS_WRITE, 1, (long)b, (long)j, 0, 0, 0);
+}
+
 /* All checks for one (leaf, flags, n, alen). Returns the number of leaf calls. */
 static u64 one(u64 fn, const char *leaf, u64 flags, u64 n, u64 alen) {
   for (u64 i = 0; i < 32; i++) key[i] = rnd();
@@ -284,6 +303,11 @@ static u64 one(u64 fn, const char *leaf, u64 flags, u64 n, u64 alen) {
   memset(buf, 0xA5, CAP); memset(tag, 0, 16);
   if (run(fn, (u64)pt, n, (u64)buf, (u64)tag, 0, alen, flags) != 1 || !same(buf, ct, n) || !same(tag, rtag, 16) ||
       !all(buf + n, 0xA5, 64)) die("seal", leaf, flags, n, alen);
+  if (dump_tags) {
+    out("OSSL_CHK "); out(leaf); out(" "); outn(flags); out(" "); outn(n); out(" "); outn(alen); out(" ");
+    if (n) outhex(buf, n); else out("-");
+    out(" "); outhex(tag, 16); out("\n");
+  }
   memset(buf, 0xA5, CAP); memcpy(buf, pt, n); memset(tag, 0, 16);
   if (run(fn, (u64)buf, n, (u64)buf, (u64)tag, 0, alen, flags) != 1 || !same(buf, ct, n) || !same(tag, rtag, 16) ||
       !all(buf + n, 0xA5, 64)) die("seal in place", leaf, flags, n, alen);
@@ -321,7 +345,7 @@ static u64 one(u64 fn, const char *leaf, u64 flags, u64 n, u64 alen) {
 }
 
 static const u64 lens[] = {0, 1, 15, 16, 63, 64, 65, 191, 192, 193, 255, 256, 447, 448, 449, 511, 512, 513, 959, 960,
-                           961, 1023, 1024, 1025, 1536, 2047, 2048, 2049, 4113, 8191, 16383, 16384};
+                           961, 1023, 1024, 1025, 1536, 2047, 2048, 2049, 4095, 4096, 4097, 4113, 8191, 16383, 16384};
 
 static u64 level(u64 fn, const char *leaf, u64 flags, const char *what) {
   u64 calls = 0;
@@ -340,7 +364,7 @@ static u64 level(u64 fn, const char *leaf, u64 flags, const char *what) {
   return calls;
 }
 __attribute__((unused)) static void skip(const char *leaf, u64 flags, const char *why) {
-  out("SKIP ");
+  out("[SKIP] chacha_leaf_probe ");
   out(leaf);
   out(" flags=");
   outn(flags);
@@ -361,9 +385,15 @@ static int probe_main(const char *path) {
   key = map(4096, 3); nonce = key + 64; aad = key + 128; rtag = key + 512; tag = key + 576; tag2 = key + 640;
   pt = map(CAP, 3); ct = map(CAP, 3); buf = map(CAP, 3);
   u64 a2 = sym(im.img, "rt_aead_chacha20_avx2"), total = 0;
+  if (!a2) die("missing required leaf symbol", "rt_aead_chacha20_avx2", 0, 0, 0);
+  if (a2 < im.vaddr || a2 >= im.vaddr + im.size)
+    die("leaf outside mapped segment", "rt_aead_chacha20_avx2", 0, 0, 0);
   u64 f2 = (u64)im.code + a2 - im.vaddr;
 #if defined(__x86_64__)
   u64 a5 = sym(im.img, "rt_aead_chacha20_avx512");
+  if (!a5) die("missing required leaf symbol", "rt_aead_chacha20_avx512", 0, 0, 0);
+  if (a5 < im.vaddr || a5 >= im.vaddr + im.size)
+    die("leaf outside mapped segment", "rt_aead_chacha20_avx512", 0, 0, 0);
   u64 f5 = (u64)im.code + a5 - im.vaddr;
   u32 r1[4], r7[4], xlo = 0, xhi = 0;
   cpuid(1, 0, r1);
@@ -375,11 +405,10 @@ static int probe_main(const char *path) {
   if (avx2) total += level(f2, "rt_aead_chacha20_avx2", 5, "AVX2"); else skip("rt_aead_chacha20_avx2", 5, "no AVX2");
   if (wide) total += level(f2, "rt_aead_chacha20_avx2", 21, "AVX-512VL rotates + BMI2");
   else skip("rt_aead_chacha20_avx2", 21, "no AVX-512F/VL + BMI2");
-  if (!a5) skip("rt_aead_chacha20_avx512", 21, "symbol absent");
-  else if (wide) total += level(f5, "rt_aead_chacha20_avx512", 21, "AVX-512 vpmuludq Poly1305");
+  if (wide) total += level(f5, "rt_aead_chacha20_avx512", 21, "AVX-512 vpmuludq Poly1305");
   else skip("rt_aead_chacha20_avx512", 21, "no AVX-512F/VL + BMI2");
-  if (a5 && ifma) total += level(f5, "rt_aead_chacha20_avx512", 149, "AVX-512 IFMA Poly1305");
-  else skip("rt_aead_chacha20_avx512", 149, a5 ? "no AVX-512IFMA" : "symbol absent");
+  if (ifma) total += level(f5, "rt_aead_chacha20_avx512", 149, "AVX-512 IFMA Poly1305");
+  else skip("rt_aead_chacha20_avx512", 149, "no AVX-512IFMA");
 #else
   total += level(f2, "rt_aead_chacha20_avx2", 64, "AArch64 NEON");
 #endif
@@ -393,9 +422,10 @@ __attribute__((used)) static void cmain(long *sp) {
   long argc = sp[0];
   char **argv = (char **)(sp + 1);
   if (argc < 2) {
-    out("usage: chacha_leaf_probe <alien binary>\n");
+    out("usage: chacha_leaf_probe <alien binary> [--dump-tags]\n");
     sys6(SYS_EXIT, 2, 0, 0, 0, 0, 0);
   }
+  if (argc >= 3 && streq(argv[2], "--dump-tags")) dump_tags = 1;
   sys6(SYS_EXIT, probe_main(argv[1]), 0, 0, 0, 0, 0);
 }
 

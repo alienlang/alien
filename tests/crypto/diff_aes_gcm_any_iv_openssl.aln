@@ -1,0 +1,128 @@
+;;; tests/crypto/diff_aes_gcm_any_iv_openssl.aln -- Pure-Alien OpenSSL 3.5+ oracle for NIST SP 800-38D any-IV AES-GCM.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_aes_gcm_any_iv_openssl.aln --link-exe /tmp/diff_anyiv --link-lib crypto && /tmp/diff_anyiv
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; IV lengths matching tests/crypto/aes_gcm_any_iv_test.aln (16 lengths).
+(def- iv-lens () -> (list i64) (list 1 7 8 11 12 13 15 16 17 20 31 32 48 60 64 128))
+
+;; Plaintext lengths matching tests/crypto/aes_gcm_any_iv_test.aln (9 lengths).
+(def- pt-lens () -> (list i64) (list 0 1 15 16 17 32 64 100 1024))
+
+;; AAD lengths matching tests/crypto/aes_gcm_any_iv_test.aln (4 lengths; 16*9*4 = 576 pairs = 1,152 cells).
+(def- aad-lens () -> (list i64) (list 0 1 16 33))
+
+;; Chain SHA-256 over all (aadl) for one (ivl, ptl) pair via live OpenSSL EVP_aes_{128,256}_gcm.
+(def- chain-aad ((ivl i64) (ptl i64) (aads (list i64)) (acc128 str) (acc256 str)) -> (pair str str) (!ffi !actors)
+  (if (null aads)
+    (cons acc128 acc256)
+    (let* ((aadl (car aads))
+           (seed (fx+ (fx+ (fx* ivl 17) (fx* ptl 3)) aadl))
+           (k128 (u/pat-gcm 16 (fx+ seed 1)))
+           (k256 (u/pat-gcm 32 (fx+ seed 2)))
+           (iv (u/pat-gcm ivl (fx+ seed 3)))
+           (aad (u/pat-gcm aadl (fx+ seed 4)))
+           (pt (u/pat-gcm ptl (fx+ seed 5)))
+           (c128 (o/ossl-aead-seal "aes-128-gcm" k128 iv aad pt))
+           (c256 (o/ossl-aead-seal "aes-256-gcm" k256 iv aad pt))
+           (_ (u/check! (and (not (null c128)) (not (null c256))) "OpenSSL GCM seal failed"))
+           (n128 (o/ossl-digest "sha256" (cat acc128 (if (null c128) "" c128))))
+           (n256 (o/ossl-digest "sha256" (cat acc256 (if (null c256) "" c256)))))
+      (chain-aad ivl ptl (cdr aads) n128 n256))))
+
+;; Chain SHA-256 over all (ptl, aadl) for one ivl.
+(def- chain-pt ((ivl i64) (pts (list i64)) (acc128 str) (acc256 str)) -> (pair str str) (!ffi !actors)
+  (if (null pts)
+    (cons acc128 acc256)
+    (let ((p (chain-aad ivl (car pts) (aad-lens) acc128 acc256)))
+      (chain-pt ivl (cdr pts) (car p) (cdr p)))))
+
+;; Compute expected "ivl:hex128:hex256" oracle rows across all 16 IV lengths.
+(def- compute-oracle-rows ((ivs (list i64)) (acc (list str))) -> (list str) (!ffi !actors)
+  (if (null ivs)
+    (reverse acc)
+    (let* ((ivl (car ivs))
+           (p (chain-pt ivl (pt-lens) "" ""))
+           (row (cat (str ivl) ":" (u/hex-encode (car p)) ":" (u/hex-encode (cdr p)))))
+      (compute-oracle-rows (cdr ivs) (cons row acc)))))
+
+;; Compare two lists of digest rows and fail with the first mismatch.
+(def- compare-rows ((label str) (want (list str)) (got (list str))) -> bool
+  (cond
+    ((and (null want) (null got)) t)
+    ((or (null want) (null got)) (error (cat label ": row count mismatch")))
+    ((not (equal (car want) (car got)))
+     (error (cat label ": mismatch:\n  want: " (car want) "\n  got : " (car got))))
+    (t (compare-rows label (cdr want) (cdr got)))))
+
+;; Execute argv via pinned emulator handle (if exe is non-nil) or direct compiled binary, returning stdout.
+(def- run-bin ((exe (? (pair str i64))) (argv (list str)) (env (list (pair str (? str)))) (label str)) -> str (!fs-ro !ffi !exec !actors)
+  (cond
+    ((not (null exe))
+     (let ((r (o/ossl-exec-exe exe argv "" env)))
+       (if (fx= (at r 0) 0)
+         (at r 1)
+         (error (cat "FAIL: " label " (exit=" (str (at r 0)) ") stderr=" (at r 2) " stdout=" (at r 1))))))
+    ((null env) (u/must-exec argv "" label))
+    (t (u/must-exec-env argv env "" label))))
+
+;; Execute both `--call main` and `--call matrix-digest` under optional env overrides and compare vs OpenSSL.
+(def- run-check ((label str) (exe (? (pair str i64))) (base-argv (list str)) (expected (list str))
+                 (env (list (pair str (? str))))) -> nil (!io !fs-ro !ffi !exec !actors)
+  (let* ((m-out (run-bin exe (append base-argv (list "--call" "main")) env (cat label " main")))
+         (_m (u/check! (s/contains m-out "ALL_TESTS_PASSED") (cat label " main missing ALL_TESTS_PASSED")))
+         (d-raw (run-bin exe (append base-argv (list "--call" "matrix-digest")) env (cat label " matrix-digest")))
+         (got (s/split-lines (u/strip-alien-quotes d-raw))))
+    (compare-rows label expected got)
+    (print (cat "[PASS] " label " (main + 1152 OpenSSL cells)"))
+    nil))
+
+;; Verify fail-closed rejection on empty IVs and non-12-byte strict-API IVs.
+(def- run-fatal-loop ((bin str) (fns (list str))) -> nil (!fs-ro !ffi !exec !actors)
+  (if (null fns)
+    nil
+    (let* ((f (car fns))
+           (r (u/exec-timeout 120 nil (list bin "--call" f) ""))
+           (ok (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "AEAD: invalid nonce length"))))
+      (u/check! ok (cat "fatal check " f ": rc=" (str (at r 0)) " err=" (at r 2)))
+      (run-fatal-loop bin (cdr fns)))))
+
+;; Entry point: verify NIST SP 800-38D any-IV AES-128/256-GCM across all HW/SW/GC/AArch64 paths.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((_noargs (if (null (cdr (sys-argv))) t (error (cat "diff_aes_gcm_any_iv_openssl: unknown argument: " (cadr (sys-argv))))))
+         (root (sh/cwd))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "tests/crypto/aes_gcm_any_iv_test.aln"))
+         (_ (u/check! (sh/exec-p alien) (cat "missing " alien)))
+         (expected (compute-oracle-rows (iv-lens) nil)))
+    (sh/with-temp-dir "diff_aesgcm_iv"
+      (lambda (td)
+        (let* ((bin-o2 (sh/path-join td "gcm_iv_o2"))
+               (bin-o1 (sh/path-join td "gcm_iv_o1"))
+               (bin-a64 (sh/path-join td "gcm_iv_a64"))
+               (_c2 (u/must-exec (list alien "--strict-types" "--caps" "none" "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-o2) "" "compile -O2"))
+               (_c1 (u/must-exec (list alien "--strict-types" "--caps" "none" "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-o1) "" "compile -O1"))
+               (fatals (list "fatal-empty-iv-128-seal" "fatal-empty-iv-128-open" "fatal-empty-iv-256-seal"
+                             "fatal-empty-iv-256-open" "fatal-strict12-128" "fatal-strict12-256"))
+               (qemu (o/ossl-open-qemu)))
+          (run-check "x86-64 -O2 HW (default)" nil (list bin-o2) expected nil)
+          (run-check "x86-64 -O2 HW (ALIEN_NO_HW_AEAD=3 VAES-256)" nil (list bin-o2) expected (list (cons "ALIEN_NO_HW_AEAD" "3")))
+          (run-check "x86-64 -O2 HW (ALIEN_NO_HW_AEAD=2 4-blk)" nil (list bin-o2) expected (list (cons "ALIEN_NO_HW_AEAD" "2")))
+          (run-check "x86-64 -O2 SW (ALIEN_NO_HW_AEAD=1)" nil (list bin-o2) expected (list (cons "ALIEN_NO_HW_AEAD" "1")))
+          (run-check "x86-64 -O1 HW" nil (list bin-o1) expected nil)
+          (run-check "x86-64 -O2 GC64K HW" nil (list bin-o2 "--gc-size" "65536") expected nil)
+          (run-fatal-loop bin-o2 fatals)
+          (print (cat "[PASS] fatal nonce-length checks (" (str (len fatals)) " negative cases)"))
+          (if (null qemu)
+            (print "[SKIP] diff_aes_gcm_any_iv_openssl aarch64: qemu-aarch64 not found")
+            (progn
+              (u/must-exec (list alien "--strict-types" "--caps" "none" "--lib-dir" "lib" "-O2" "--target" "aarch64-linux" "--file" src "--bin" bin-a64)
+                           "" "compile aarch64-linux")
+              (run-check "aarch64 -O2 HW (qemu -cpu max)" qemu (list "-cpu" "max" bin-a64) expected nil)
+              (run-check "aarch64 -O2 SW (ALIEN_NO_HW_AEAD=1)" qemu (list "-cpu" "max" bin-a64) expected (list (cons "ALIEN_NO_HW_AEAD" "1")))
+              (o/ossl-close-exe qemu)))
+          (print "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
+          0)))))

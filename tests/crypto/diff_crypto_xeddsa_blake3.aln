@@ -1,0 +1,445 @@
+;;; tests/crypto/diff_crypto_xeddsa_blake3.aln -- Pure-Alien differential oracle for XEdDSA & BLAKE3.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_crypto_xeddsa_blake3.aln --link-exe /tmp/diff_xb3 --link-lib crypto && /tmp/diff_xb3
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; ===========================================================================
+;; 1. Independent Signal XEdDSA (rev. 2016-10-20) BigInt oracle + OpenSSL cross-check
+;; ===========================================================================
+
+;; Field prime p = 2^255 - 19 for Ed25519 / Curve25519.
+(def- ed-p () -> int 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+
+;; Prime subgroup order l = 2^252 + 27742317777372353535851937790883648493.
+(def- ed-l () -> int 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+
+;; Twisted-Edwards curve parameter d = -121665 / 121666 mod p.
+(def- ed-d () -> int 37095705934669439343138083508754565189542113879843219016388785533085940283555)
+
+;; Ed25519 base point X coordinate.
+(def- ed-bx () -> int 15112221349535400772501151409588531511454012693041857206046113283949847762202)
+
+;; Ed25519 base point Y coordinate.
+(def- ed-by () -> int 46316835694926478169428394003475163141307993866256225615783033603165251855960)
+
+;; Extended twisted-Edwards point (X, Y, Z, T).
+(struct EdPt (x int) (y int) (z int) (t int))
+
+;; Canonical positive residue x mod m.
+(def- pmod ((x int) (m int)) -> int
+  (let ((r (mod x m))) (if (< r 0) (+ r m) r)))
+
+;; Unified extended Edwards point addition over GF(2^255 - 19).
+(def- ed-add ((p1 EdPt) (p2 EdPt)) -> EdPt
+  (let* ((p (ed-p))
+         (x1 (edpt-x p1)) (y1 (edpt-y p1)) (z1 (edpt-z p1)) (t1 (edpt-t p1))
+         (x2 (edpt-x p2)) (y2 (edpt-y p2)) (z2 (edpt-z p2)) (t2 (edpt-t p2))
+         (a (pmod (* (- y1 x1) (- y2 x2)) p))
+         (b (pmod (* (+ y1 x1) (+ y2 x2)) p))
+         (c (pmod (* (* (* 2 (ed-d)) t1) t2) p))
+         (d2 (pmod (* (* 2 z1) z2) p))
+         (e (pmod (- b a) p))
+         (f (pmod (- d2 c) p))
+         (g (pmod (+ d2 c) p))
+         (h (pmod (+ b a) p)))
+    (make-edpt (pmod (* e f) p) (pmod (* g h) p) (pmod (* f g) p) (pmod (* e h) p))))
+
+;; Tail-recursive double-and-add scalar multiplication s*B.
+(def- ed-mul-loop ((s int) (acc EdPt) (cur EdPt)) -> EdPt
+  (if (= s 0)
+    acc
+    (ed-mul-loop (/ s 2) (if (= (mod s 2) 1) (ed-add acc cur) acc) (ed-add cur cur))))
+
+;; Compute s * B on Ed25519.
+(def- ed-mul ((s int)) -> EdPt
+  (ed-mul-loop s (make-edpt 0 1 1 0) (make-edpt (ed-bx) (ed-by) 1 (pmod (* (ed-bx) (ed-by)) (ed-p)))))
+
+;; Encode an extended Ed25519 point to 32 little-endian bytes.
+(def- ed-encode ((pt EdPt)) -> str
+  (let* ((p (ed-p))
+         (zi (u/mod-inv (edpt-z pt) p))
+         (xp (pmod (* (edpt-x pt) zi) p))
+         (yp (pmod (* (edpt-y pt) zi) p))
+         (raw (u/int-to-le yp 32)))
+    (if (= (mod xp 2) 1) (u/bytes-flip-byte raw 31 128) raw)))
+
+;; Clamp a 32-byte X25519 scalar per RFC 7748.
+(def- clamp-scalar ((priv32 str)) -> int
+  (let* ((b0 (fxand (byte priv32 0) 248))
+         (b31 (fxor (fxand (byte priv32 31) 127) 64))
+         (clamped (cat (u/bytes-from-list (list b0)) (sub priv32 1 31) (u/bytes-from-list (list b31)))))
+    (u/int-from-le clamped)))
+
+;; Compute independent Signal XEdDSA (u, a_pub, sig, sbit) and cross-check against OpenSSL X25519 + Ed25519.
+(def- xeddsa-ref ((priv32 str) (msg str) (z64 str)) -> (tuple str str str i64) !ffi
+  (let* ((p (ed-p)) (l (ed-l))
+         (k (clamp-scalar priv32))
+         (e (ed-encode (ed-mul k)))
+         (sbit (fxand (fxshr (byte e 31) 7) 1))
+         (a-pub (cat (sub e 0 31) (u/bytes-from-list (list (fxand (byte e 31) 127)))))
+         (a-sc (if (fx= sbit 1) (pmod (- 0 k) l) (pmod k l)))
+         (a-bytes (u/int-to-le a-sc 32))
+         (pfx1 (cat (u/bytes-from-list (list 254)) (u/bytes-fill 31 255)))
+         (r (pmod (u/int-from-le (o/ossl-digest "sha512" (cat pfx1 a-bytes msg z64))) l))
+         (r-enc (ed-encode (ed-mul r)))
+         (h (pmod (u/int-from-le (o/ossl-digest "sha512" (cat r-enc a-pub msg))) l))
+         (s-val (pmod (+ r (* h a-sc)) l))
+         (sig (cat r-enc (u/int-to-le s-val 32)))
+         (y-int (u/int-from-le a-pub))
+         (u-int (pmod (* (+ 1 y-int) (u/mod-inv (pmod (- 1 y-int) p) p)) p))
+         (u-b (u/int-to-le u-int 32)))
+    (u/check! (equal u-b (o/ossl-x25519-pub priv32)) "birational u != OpenSSL X25519")
+    (u/check! (o/ossl-ed25519-verify a-pub msg sig) "OpenSSL Ed25519 verify cross-check failed")
+    (vec u-b a-pub sig sbit)))
+
+;; Compute genuine valid 64-byte XEdDSA signature over nzeros zero bytes via streaming OpenSSL SHA-512.
+(def- xeddsa-ref-zero-msg ((priv32 str) (nzeros i64) (z64 str)) -> str !ffi
+  (let* ((l (ed-l))
+         (k (clamp-scalar priv32))
+         (e (ed-encode (ed-mul k)))
+         (sbit (fxand (fxshr (byte e 31) 7) 1))
+         (a-pub (cat (sub e 0 31) (u/bytes-from-list (list (fxand (byte e 31) 127)))))
+         (a-sc (if (fx= sbit 1) (pmod (- 0 k) l) (pmod k l)))
+         (a-bytes (u/int-to-le a-sc 32))
+         (pfx1 (cat (u/bytes-from-list (list 254)) (u/bytes-fill 31 255)))
+         (r (pmod (u/int-from-le (o/ossl-sha512-zeros (cat pfx1 a-bytes) nzeros z64)) l))
+         (r-enc (ed-encode (ed-mul r)))
+         (h (pmod (u/int-from-le (o/ossl-sha512-zeros (cat r-enc a-pub) nzeros "")) l))
+         (s-val (pmod (+ r (* h a-sc)) l)))
+    (cat r-enc (u/int-to-le s-val 32))))
+
+;; ===========================================================================
+;; 2. Independent top-down recursive Merkle-tree BLAKE3 oracle (Spec Sec. 2.1)
+;; ===========================================================================
+
+;; BLAKE3 initial chaining value IV[0..7] (SHA-256 fractional square roots of first 8 primes).
+(def- b3-iv () -> (vec i64)
+  (vec 1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225))
+
+;; 32-bit unsigned right rotate.
+(def- rotr32 ((x i64) (n i64)) -> i64
+  (fxand (fxor (fxshr (fxand x 4294967295) n) (fxshl (fxand x 4294967295) (fx- 32 n))) 4294967295))
+
+;; One BLAKE3 quarter-round G on state vector st (returns updated state).
+(def- b3-g ((st (vec i64)) (a i64) (b i64) (c i64) (d i64) (mx i64) (my i64)) -> (vec i64)
+  (let* ((va (fxand (fx+ (fx+ (at st a) (at st b)) mx) 4294967295))
+         (vd (rotr32 (fxxor (at st d) va) 16))
+         (vc (fxand (fx+ (at st c) vd) 4294967295))
+         (vb (rotr32 (fxxor (at st b) vc) 12))
+         (va2 (fxand (fx+ (fx+ va vb) my) 4294967295))
+         (vd2 (rotr32 (fxxor vd va2) 8))
+         (vc2 (fxand (fx+ vc vd2) 4294967295))
+         (vb2 (rotr32 (fxxor vb vc2) 7)))
+    (put (put (put (put st a va2) b vb2) c vc2) d vd2)))
+
+;; Apply all 8 G calls for one BLAKE3 round.
+(def- b3-round ((st (vec i64)) (m (vec i64))) -> (vec i64)
+  (let* ((s1 (b3-g st 0 4 8 12 (at m 0) (at m 1)))
+         (s2 (b3-g s1 1 5 9 13 (at m 2) (at m 3)))
+         (s3 (b3-g s2 2 6 10 14 (at m 4) (at m 5)))
+         (s4 (b3-g s3 3 7 11 15 (at m 6) (at m 7)))
+         (s5 (b3-g s4 0 5 10 15 (at m 8) (at m 9)))
+         (s6 (b3-g s5 1 6 11 12 (at m 10) (at m 11)))
+         (s7 (b3-g s6 2 7 8 13 (at m 12) (at m 13))))
+    (b3-g s7 3 4 9 14 (at m 14) (at m 15))))
+
+;; Permute 16 message words per BLAKE3 message schedule.
+(def- b3-perm ((m (vec i64))) -> (vec i64)
+  (vec (at m 2) (at m 6) (at m 3) (at m 10) (at m 7) (at m 0) (at m 4) (at m 13)
+       (at m 1) (at m 11) (at m 12) (at m 5) (at m 9) (at m 14) (at m 15) (at m 8)))
+
+;; 7-round BLAKE3 compression loop.
+(def- b3-rounds ((r i64) (st (vec i64)) (m (vec i64))) -> (vec i64)
+  (if (fx>= r 7)
+    st
+    (let ((s1 (b3-round st m)))
+      (b3-rounds (fx+ r 1) s1 (if (fx< r 6) (b3-perm m) m)))))
+
+;; Full 16-word BLAKE3 compression output.
+(def- b3-compress ((cv (vec i64)) (bw (vec i64)) (ctr i64) (blen i64) (flags i64)) -> (vec i64)
+  (let* ((iv (b3-iv))
+         (st0 (vec (at cv 0) (at cv 1) (at cv 2) (at cv 3) (at cv 4) (at cv 5) (at cv 6) (at cv 7)
+                   (at iv 0) (at iv 1) (at iv 2) (at iv 3)
+                   (fxand ctr 4294967295) (fxand (fxshr ctr 32) 4294967295) blen flags))
+         (st (b3-rounds 0 st0 bw)))
+    (vec (fxxor (at st 0) (at st 8)) (fxxor (at st 1) (at st 9)) (fxxor (at st 2) (at st 10)) (fxxor (at st 3) (at st 11))
+         (fxxor (at st 4) (at st 12)) (fxxor (at st 5) (at st 13)) (fxxor (at st 6) (at st 14)) (fxxor (at st 7) (at st 15))
+         (fxxor (at st 8) (at cv 0)) (fxxor (at st 9) (at cv 1)) (fxxor (at st 10) (at cv 2)) (fxxor (at st 11) (at cv 3))
+         (fxxor (at st 12) (at cv 4)) (fxxor (at st 13) (at cv 5)) (fxxor (at st 14) (at cv 6)) (fxxor (at st 15) (at cv 7)))))
+
+;; First 8 words of a 16-word compression output.
+(def- b3-cv8 ((w16 (vec i64))) -> (vec i64)
+  (vec (at w16 0) (at w16 1) (at w16 2) (at w16 3) (at w16 4) (at w16 5) (at w16 6) (at w16 7)))
+
+;; Concatenate two 8-word CVs into a 16-word parent block.
+(def- b3-cat8 ((a (vec i64)) (b (vec i64))) -> (vec i64)
+  (vec (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)
+       (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (at b 5) (at b 6) (at b 7)))
+
+;; Unpack 32 bytes into 8 little-endian u32 words.
+(def- b3-words8 ((s str)) -> (vec i64)
+  (vec (u/u32-le-at s 0) (u/u32-le-at s 4) (u/u32-le-at s 8) (u/u32-le-at s 12)
+       (u/u32-le-at s 16) (u/u32-le-at s 20) (u/u32-le-at s 24) (u/u32-le-at s 28)))
+
+;; Unpack up to 64 bytes (zero-padded) into 16 little-endian u32 words.
+(def- b3-words16 ((blk str)) -> (vec i64)
+  (let ((p (if (fx< (len blk) 64) (cat blk (u/bytes-fill (fx- 64 (len blk)) 0)) blk)))
+    (vec (u/u32-le-at p 0) (u/u32-le-at p 4) (u/u32-le-at p 8) (u/u32-le-at p 12)
+         (u/u32-le-at p 16) (u/u32-le-at p 20) (u/u32-le-at p 24) (u/u32-le-at p 28)
+         (u/u32-le-at p 32) (u/u32-le-at p 36) (u/u32-le-at p 40) (u/u32-le-at p 44)
+         (u/u32-le-at p 48) (u/u32-le-at p 52) (u/u32-le-at p 56) (u/u32-le-at p 60))))
+
+;; Pack 16 u32 words into a 64-byte little-endian string.
+(def- b3-pack16 ((w (vec i64)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 16)
+    (strbuf-to-str sb)
+    (b3-pack16 w (fx+ i 1) (strbuf-push-str! sb (u/u32-le-bytes (at w i))))))
+
+;; Root compression node for XOF output.
+(struct B3Node (cv (vec i64)) (bw (vec i64)) (ctr i64) (blen i64) (fl i64))
+
+;; Compress all blocks of one <= 1024-byte chunk, returning its final B3Node.
+(def- b3-chunk-blocks ((chunk str) (b i64) (nblks i64) (ctr i64) (cv (vec i64)) (flags i64)) -> B3Node
+  (let* ((lo (fx* b 64))
+         (hi (let ((h (fx+ lo 64))) (if (fx> h (len chunk)) (len chunk) h)))
+         (blk (sub chunk lo hi))
+         (blen (fx- hi lo))
+         (bw (b3-words16 blk))
+         (fl (fxor flags (fxor (if (fx= b 0) 1 0) (if (fx= b (fx- nblks 1)) 2 0)))))
+    (if (fx= b (fx- nblks 1))
+      (make-b3node cv bw ctr blen fl)
+      (b3-chunk-blocks chunk (fx+ b 1) nblks ctr (b3-cv8 (b3-compress cv bw ctr 64 fl)) flags))))
+
+;; Build B3Node for a single chunk (0..1024 bytes).
+(def- b3-chunk-node ((chunk str) (ctr i64) (kw (vec i64)) (flags i64)) -> B3Node
+  (if (fx= (len chunk) 0)
+    (make-b3node kw (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) ctr 0 (fxor flags 3))
+    (b3-chunk-blocks chunk 0 (fxshr (fx+ (len chunk) 63) 6) ctr kw flags)))
+
+;; Largest power of 2 strictly less than cnt (cnt >= 2).
+(def- left-pow2 ((cnt i64) (p i64)) -> i64
+  (if (fx< (fxshl p 1) cnt) (left-pow2 cnt (fxshl p 1)) p))
+
+;; Extract chunk c from data.
+(def- data-chunk ((data str) (c i64)) -> str
+  (let* ((lo (fx* c 1024))
+         (hi (let ((h (fx+ lo 1024))) (if (fx> h (len data)) (len data) h))))
+    (sub data lo hi)))
+
+;; Top-down recursive Merkle-tree CV builder for chunk range [lo, hi).
+(def- b3-build-cv ((data str) (lo i64) (hi i64) (kw (vec i64)) (flags i64)) -> (vec i64)
+  (let ((cnt (fx- hi lo)))
+    (if (fx= cnt 1)
+      (let ((nd (b3-chunk-node (data-chunk data lo) lo kw flags)))
+        (b3-cv8 (b3-compress (b3node-cv nd) (b3node-bw nd) (b3node-ctr nd) (b3node-blen nd) (b3node-fl nd))))
+      (let* ((left (left-pow2 cnt 1))
+             (lcv (b3-build-cv data lo (fx+ lo left) kw flags))
+             (rcv (b3-build-cv data (fx+ lo left) hi kw flags)))
+        (b3-cv8 (b3-compress kw (b3-cat8 lcv rcv) 0 64 (fxor flags 4)))))))
+
+;; Top-down recursive BLAKE3 root node (Spec Sec. 2.1).
+(def- b3-tree-root ((data str) (kw (vec i64)) (flags i64)) -> B3Node
+  (let ((nchunks (if (fx= (len data) 0) 1 (fxshr (fx+ (len data) 1023) 10))))
+    (if (fx= nchunks 1)
+      (b3-chunk-node data 0 kw flags)
+      (let* ((left (left-pow2 nchunks 1))
+             (lcv (b3-build-cv data 0 left kw flags))
+             (rcv (b3-build-cv data left nchunks kw flags)))
+        (make-b3node kw (b3-cat8 lcv rcv) 0 64 (fxor flags 4))))))
+
+;; Stream XOF bytes from a B3Node starting at byte offset.
+(def- b3-xof-loop ((nd B3Node) (ctr i64) (skip i64) (rem i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str sb)
+    (let* ((blk (b3-pack16 (b3-compress (b3node-cv nd) (b3node-bw nd) ctr (b3node-blen nd) (fxor (b3node-fl nd) 8)) 0 (strbuf-new 64)))
+           (avail (fx- 64 skip))
+           (take (if (fx< avail rem) avail rem)))
+      (b3-xof-loop nd (fx+ ctr 1) 0 (fx- rem take) (strbuf-push-str! sb (sub blk skip (fx+ skip take)))))))
+
+;; Compute BLAKE3 XOF bytes at arbitrary 61-bit seek offset.
+(def- b3-xof-seek-ref ((data str) (kw (vec i64)) (flags i64) (offset i64) (outlen i64)) -> str
+  (let ((nd (b3-tree-root data kw flags)))
+    (b3-xof-loop nd (fxshr offset 6) (fxand offset 63) outlen (strbuf-new outlen))))
+
+;; Compute BLAKE3 derive_key output.
+(def- b3-derive-key-ref ((ctx str) (km str) (outlen i64)) -> str
+  (let ((ck (b3-words8 (b3-xof-seek-ref ctx (b3-iv) 32 0 32))))
+    (b3-xof-seek-ref km ck 64 0 outlen)))
+
+;; Generate official test_vectors.json input bytes (i % 251).
+(def- b3-vec-input ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (b3-vec-input (fx+ i 1) n (strbuf-push-byte! sb (fxmod i 251)))))
+
+;; Anchor the independent BLAKE3 oracle to official 131-byte test_vectors.json outputs (0, 1025, 2049 B).
+(def- verify-blake3-oracle () -> bool
+  (let* ((kw (b3-words8 "whats the Elvish word for friend"))
+         (ctx "BLAKE3 2019-12-27 16:29:52 test vectors context")
+         (m0 (b3-vec-input 0 0 (strbuf-new 0)))
+         (m1 (b3-vec-input 0 1025 (strbuf-new 1025)))
+         (m2 (b3-vec-input 0 2049 (strbuf-new 2049))))
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m0 (b3-iv) 0 0 131))
+                     "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d")
+              "oracle hash131 len=0")
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m0 kw 16 0 131))
+                     "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d3b73cbf97b797d5e59948c7ef788f54372df45e45e4293c7dc18c1d41144a9758be58960856be1eabbe22c2653190de560ca3b2ac4aa692a9210694254c371e851bc8f")
+              "oracle keyed131 len=0")
+    (u/check! (equal (u/hex-encode (b3-derive-key-ref ctx m0 131))
+                     "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4a3f746752c6b0ce6a83b0da81d59649257cdf8eb3e9f7d4998e41021fac119deefb896224ac99f860011f73609e6e0e4540f93b273e56547dfd3aa1a035ba6689d89a0")
+              "oracle derive131 len=0")
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m1 (b3-iv) 0 0 131))
+                     "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bfe332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e5627be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a")
+              "oracle hash131 len=1025")
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m1 kw 16 0 131))
+                     "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69362396b77fdc0d2634a552970843722066c3c15902ae5097e00ff53f1e116f1cd5352720113a837ab2452cafbde4d54085d9cf5d21ca613071551b25d52e69d6c81123872b6f19cd3bc1333edf0c52b94de23ba772cf82636cff4542540a7738d5b930")
+              "oracle keyed131 len=1025")
+    (u/check! (equal (u/hex-encode (b3-derive-key-ref ctx m1 131))
+                     "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb5d31013a167509e9066273ab6e2123bc835b408b067d88f96addb550d96b6852dad38e320b9d940f86db74d398c770f462118b35d2724efa13da97194491d96dd37c3c09cbef665953f2ee85ec83d88b88d11547a6f911c8217cca46defa2751e7f3ad")
+              "oracle derive131 len=1025")
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m2 (b3-iv) 0 0 131))
+                     "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b687952256303096de31d71d74103403822a2e0bc1eb193e7aecc9643a76b7bbc0c9f9c52e8783aae98764ca468962b5c2ec92f0c74eb5448d519713e09413719431c802f948dd5d90425a4ecdadece9eb178d80f26efccae630734dff63340285adec2aed3b51073ad3")
+              "oracle hash131 len=2049")
+    (u/check! (equal (u/hex-encode (b3-xof-seek-ref m2 kw 16 0 131))
+                     "9f29700902f7c86e514ddc4df1e3049f258b2472b6dd5267f61bf13983b78dd5f9a88abfefdfa1e00b418971f2b39c64ca621e8eb37fceac57fd0c8fc8e117d43b81447be22d5d8186f8f5919ba6bcc6846bd7d50726c06d245672c2ad4f61702c646499ee1173daa061ffe15bf45a631e2946d616a4c345822f1151284712f76b2b0e")
+              "oracle keyed131 len=2049")
+    (u/check! (equal (u/hex-encode (b3-derive-key-ref ctx m2 131))
+                     "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf27316d8e9e79081a80b046b60f6a263616f33ca464bd78d79fa18200d06c7fc9bffd808cc4755277a7d5e09da0f29ed150f6537ea9bed946227ff184cc66a72a5f8c1e4bd8b04e81cf40fe6dc4427ad5678311a61f4ffc39d195589bdbc670f63ae70f4b6")
+              "oracle derive131 len=2049")))
+
+;; Standalone Alien batch driver source compiled at -O2 against lib/crypto_{xeddsa,blake3}.aln.
+(def- driver-src () -> str
+  (cat
+    "(import crypto :as c)\n(import crypto_xeddsa :as x)\n(import crypto_blake3 :as b3)\n(import result :as res)\n"
+    "(def- hd ((h str)) -> str (match (c/hex-decode h) ((res/Ok v) v) ((res/Err e) (error e))))\n"
+    "(def- uw ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+    "(def- is-err ((r (res/Result str str))) -> str (match r ((res/Ok _) \"0\") ((res/Err _) \"1\")))\n"
+    "(def- dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))\n"
+    "(def- dec->int ((s str)) -> i64 (dec-loop s 0 (len s) 0))\n"
+    "(def- split-loop ((s str) (sep str) (pos i64) (n i64) (acc (list str))) -> (list str)\n"
+    "  (let ((idx (string-find s sep pos)))\n"
+    "    (if (fx< idx 0) (reverse (cons (sub s pos n) acc))\n"
+    "      (split-loop s sep (fx+ idx 1) n (cons (sub s pos idx) acc)))))\n"
+    "(def- split-ch ((s str) (sep str)) -> (list str) (split-loop s sep 0 (len s) nil))\n"
+    "(def- handle-line ((ln str)) -> str (!io !fs-ro)\n"
+    "  (let* ((ps (split-ch ln \"|\")) (op (car ps)))\n"
+    "    (cond\n"
+    "      ((equal op \"X\")\n"
+    "       (let* ((k (hd (nth 1 ps))) (z (hd (nth 2 ps))) (m (hd (nth 3 ps)))\n"
+    "              (u (uw (x/xeddsa-public-key k))) (a (uw (x/xeddsa-edwards-public-key k)))\n"
+    "              (sig (uw (x/xeddsa-sign k m z))) (ok (if (x/xeddsa-verify u m sig) \"1\" \"0\"))\n"
+    "              (bad (if (x/xeddsa-verify u (cat m \"!\") sig) \"1\" \"0\")))\n"
+    "         (cat (c/hex-encode u) \"|\" (c/hex-encode a) \"|\" (c/hex-encode sig) \"|\" ok \"|\" bad)))\n"
+    "      ((equal op \"XL\")\n"
+    "       (let* ((k (hd (nth 1 ps))) (z (hd (nth 2 ps))) (valid-big-sig (hd (nth 3 ps)))\n"
+    "              (big-msg (mmap-file (nth 4 ps))) (u (uw (x/xeddsa-public-key k)))\n"
+    "              (sk (match (x/xed25519-sign-key k) ((res/Ok v) v) ((res/Err e) (error e))))\n"
+    "              (vk (x/xed25519-verify-key-of sk)) (t0 (sys-time-ns))\n"
+    "              (r1 (is-err (x/xeddsa-sign k big-msg z))) (r2 (is-err (x/xed25519-sign sk big-msg z)))\n"
+    "              (r3 (if (x/xeddsa-verify u big-msg valid-big-sig) \"0\" \"1\"))\n"
+    "              (r4 (if (x/xed25519-verify vk big-msg valid-big-sig) \"0\" \"1\"))\n"
+    "              (fast (if (fx< (fx- (sys-time-ns) t0) 100000000) \"1\" \"0\")))\n"
+    "         (cat r1 \"|\" r2 \"|\" r3 \"|\" r4 \"|\" fast)))\n"
+    "      ((equal op \"B\")\n"
+    "       (let* ((m (hd (nth 1 ps))) (k (hd (nth 2 ps))) (ctx (hd (nth 3 ps)))\n"
+    "              (off (dec->int (nth 4 ps))) (olen (dec->int (nth 5 ps)))\n"
+    "              (h (b3/blake3 m)) (km (uw (b3/blake3-keyed k m))) (kx (uw (b3/blake3-keyed-xof k m 48)))\n"
+    "              (dk32 (uw (b3/blake3-derive-key ctx m 32))) (dk48 (uw (b3/blake3-derive-key ctx m 48)))\n"
+    "              (st (b3/blake3-update (b3/blake3-init) m)) (xs (uw (b3/blake3-finalize-xof-seek st off olen)))\n"
+    "              (kv (if (b3/blake3-keyed-verify k m km) \"1\" \"0\")))\n"
+    "         (cat (c/hex-encode h) \"|\" (c/hex-encode km) \"|\" (c/hex-encode kx) \"|\"\n"
+    "              (c/hex-encode dk32) \"|\" (c/hex-encode dk48) \"|\" (c/hex-encode xs) \"|\" kv)))\n"
+    "      (t (error (cat \"unknown op: \" op))))))\n"
+    "(def- loop-lines ((lns (list str))) -> i64 (!io !fs-ro)\n"
+    "  (if (null lns) 0 (progn (if (fx> (len (car lns)) 0) (print (handle-line (car lns))) nil) (loop-lines (cdr lns)))))\n"
+    "(def main () (!io !fs-ro)\n"
+    "  (let* ((args (cdr (sys-argv)))\n"
+    "         (path (if (and (not (null args)) (equal (car args) \"--\")) (car (cdr args)) (car args))))\n"
+    "    (loop-lines (split-ch (read-file path) \"\\n\"))))\n(main)\n"))
+
+;; Build 60 XEdDSA request/expected lines, returning (tuple reqs exps next-rng sbit-mask).
+(def- build-xeddsa-trials ((i i64) (r u/Rng) (reqs (list str)) (exps (list str)) (smask i64))
+                          -> (tuple (list str) (list str) u/Rng i64) !ffi
+  (if (fx>= i 60)
+    (vec reqs exps r smask)
+    (let* ((xlens (list 0 1 15 16 31 32 63 64 65 128 257 1024 4112))
+           (p1 (u/rng-bytes r 32)) (priv (car p1))
+           (p2 (u/rng-bytes (cdr p1) 64)) (z64 (car p2))
+           (p3 (if (fx< i (len xlens)) (cons (nth i xlens) (cdr p2)) (u/rng-randint (cdr p2) 0 2048)))
+           (p4 (u/rng-bytes (cdr p3) (car p3))) (msg (car p4))
+           (xr (xeddsa-ref priv msg z64))
+           (req (cat "X|" (u/hex-encode priv) "|" (u/hex-encode z64) "|" (u/hex-encode msg)))
+           (exp (cat (u/hex-encode (at xr 0)) "|" (u/hex-encode (at xr 1)) "|" (u/hex-encode (at xr 2)) "|1|0")))
+      (build-xeddsa-trials (fx+ i 1) (cdr p4) (cons req reqs) (cons exp exps) (fxor smask (fxshl 1 (at xr 3)))))))
+
+;; Build 60 BLAKE3 request/expected lines across all chunk/block/tree & 61-bit seek boundaries.
+(def- build-blake3-trials ((i i64) (r u/Rng) (reqs (list str)) (exps (list str))) -> (pair (list str) (list str))
+  (if (fx>= i 60)
+    (cons (reverse reqs) (reverse exps))
+    (let* ((blens (list 0 1 2 3 63 64 65 127 128 129 1023 1024 1025
+                        2047 2048 2049 3071 3072 3073 4096 5120 6144 7168 8192 8193 16384 16500))
+           (poffs (list 0 1 63 64 274877906917 1099511627793 1152921504606846911 1152921504606846975))
+           (roffs (list 0 1 31 63 64 65 127 255 512 274877906917 1152921504606846975))
+           (olens (list 1 16 32 48 64 65 129 192))
+           (p1 (if (fx< i (len blens)) (cons (nth i blens) r) (u/rng-randint r 0 12000)))
+           (p2 (u/rng-bytes (cdr p1) (car p1))) (msg (car p2))
+           (p3 (u/rng-bytes (cdr p2) 32)) (key (car p3))
+           (p4 (if (or (fx= i 5) (fx= i 15) (fx= i 25)) (cons 2500 (cdr p3)) (u/rng-randint (cdr p3) 0 140)))
+           (p5 (u/rng-bytes (cdr p4) (car p4))) (ctx (car p5))
+           (p6 (if (fx< i (len poffs)) (cons (nth i poffs) (cdr p5)) (u/rng-choice (cdr p5) roffs))) (off (car p6))
+           (p7 (u/rng-choice (cdr p6) olens)) (olen (car p7))
+           (kw (b3-words8 key))
+           (h (b3-xof-seek-ref msg (b3-iv) 0 0 32))
+           (km (b3-xof-seek-ref msg kw 16 0 32))
+           (kx (b3-xof-seek-ref msg kw 16 0 48))
+           (dk32 (b3-derive-key-ref ctx msg 32))
+           (dk48 (b3-derive-key-ref ctx msg 48))
+           (xs (b3-xof-seek-ref msg (b3-iv) 0 off olen))
+           (req (cat "B|" (u/hex-encode msg) "|" (u/hex-encode key) "|" (u/hex-encode ctx) "|" (str off) "|" (str olen)))
+           (exp (cat (u/hex-encode h) "|" (u/hex-encode km) "|" (u/hex-encode kx) "|"
+                     (u/hex-encode dk32) "|" (u/hex-encode dk48) "|" (u/hex-encode xs) "|1")))
+      (build-blake3-trials (fx+ i 1) (cdr p7) (cons req reqs) (cons exp exps)))))
+
+;; Compare expected vs actual driver output lines.
+(def- verify-lines ((exps (list str)) (gots (list str)) (idx i64)) -> i64
+  (cond
+    ((and (null exps) (null gots)) 0)
+    ((or (null exps) (null gots)) (error "line count mismatch"))
+    ((not (equal (car exps) (car gots)))
+     (error (cat "MISMATCH #" (str idx) ":\n  exp=" (car exps) "\n  got=" (car gots))))
+    (t (verify-lines (cdr exps) (cdr gots) (fx+ idx 1)))))
+
+;; Entry point: verify 724 independent XEdDSA + BLAKE3 checks (incl. 268,435,329 B sparse mmap-file O(1) guard).
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !try)
+  (let* ((_noargs (if (null (cdr (sys-argv))) t (error (cat "diff_crypto_xeddsa_blake3: unknown argument: " (cadr (sys-argv))))))
+         (env-bin (o/c-getenv-str "ALIEN_BIN"))
+         (alien (if (and (not (null env-bin)) (not (equal env-bin ""))) env-bin (sh/path-join (sh/cwd) "build/alien"))))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[SKIP] diff_crypto_xeddsa_blake3: " alien " not found")) 0)
+      (let ((_o (verify-blake3-oracle)))
+        (sh/with-temp-dir "diff_xb3"
+          (lambda (td)
+            (let* ((drv-src (sh/path-join td "drv.aln"))
+                   (drv-bin (sh/path-join td "drv_bin"))
+                   (req-f (sh/path-join td "reqs.txt"))
+                   (big-f (sh/path-join td "xeddsa_over_max_msg.bin"))
+                   (_wd (write-file drv-src (driver-src)))
+                   (_c (u/must-exec (list alien "-O2" "--lib-dir" "lib" "--file" drv-src "--bin" drv-bin) "" "compile xb3 drv"))
+                   (_wf (write-file big-f ""))
+                   (_tr (u/check! (fx= (o/c-truncate-file big-f 268435329) 0) "truncate sparse 256MiB file failed"))
+                   (xr (build-xeddsa-trials 0 (u/rng-new 20261218) nil nil 0))
+                   (_sb (u/check! (fx= (at xr 3) 3) "expected both Edwards sign bits 0 and 1"))
+                   (bp1 (u/rng-bytes (at xr 2) 32)) (bpriv (car bp1))
+                   (bp2 (u/rng-bytes (cdr bp1) 64)) (bz64 (car bp2))
+                   (bsig (xeddsa-ref-zero-msg bpriv 268435329 bz64))
+                   (xl-req (cat "XL|" (u/hex-encode bpriv) "|" (u/hex-encode bz64) "|" (u/hex-encode bsig) "|" big-f))
+                   (br (build-blake3-trials 0 (cdr bp2) (cons xl-req (at xr 0)) (cons "1|1|1|1|1" (at xr 1))))
+                   (_wr (write-file req-f (cat (u/join-sep (car br) "\n") "\n")))
+                   (out-raw (u/must-exec (list drv-bin "--" req-f) "" "run xb3 drv"))
+                   (gots (s/split-lines (s/trim out-raw))))
+              (verify-lines (cdr br) gots 0)
+              (print "724 checks across 60 XEdDSA trials + 4 oversized-message (268,435,329 B) O(1) bounds checks (OpenSSL X25519+Ed25519, sign bits [0, 1]) + 60 BLAKE3 trials (official-anchored recursive Merkle oracle, 0..16500 B, keyed/keyed-XOF/derive_key/high-offset seek up to 2^60-1), 0 mismatches")
+              (print "CRYPTO_XEDDSA_BLAKE3_DIFF_OK")
+              0)))))))
