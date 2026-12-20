@@ -1,4 +1,4 @@
-// tests/db_mobile/web_sdk_shim.mjs -- Thin Node/Bun V8/JSC OPFS/WebLocks/Worker/Wasm32 host shim for tests/db_mobile/web_sdk_test.aln.
+// tests/db_mobile/web_sdk_shim.mjs -- Thin Node/Bun V8/JSC OPFS/WebLocks/Worker/Wasm32 host shim for tests/db_mobile/web_sdk_suite.aln.
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel } from "node:worker_threads";
