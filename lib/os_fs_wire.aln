@@ -91,13 +91,13 @@
     os-fs-encode-checkpoint os-fs-decode-checkpoint os-fs-encode-superblock os-fs-encode-superblock-padded
     os-fs-decode-superblock os-fs-decode-superblock-at os-fs-check-sb-slot-at os-fs-encode-keyslot
     os-fs-encode-keytable os-fs-decode-keytable os-fs-encode-record os-fs-decode-record os-fs-encode-blob-payload
-    os-fs-decode-blob-payload os-fs-encode-commit-payload os-fs-encode-commit-single-inline
+    os-fs-decode-blob-payload os-fs-encode-commit-payload os-fs-encode-commit-single-inline os-fs-encode-commit-inline-prefix
     os-fs-decode-commit-payload os-fs-encode-fence-payload
     os-fs-decode-fence-payload os-fs-encode-ckpt-part-payload os-fs-decode-ckpt-part-payload
     os-fs-encode-space-create-payload os-fs-decode-space-create-payload os-fs-encode-snap-op-payload os-fs-encode-snap-op-raw
     os-fs-decode-snap-op-payload os-fs-slot-stride os-fs-slots-per-block os-fs-backend-geom-ok-p os-fs-plan-pad-sizes
     os-fs-plan-wrap-pad-sizes os-fs-planned-aligned-size os-fs-emergency-sec-reserve os-fs-encode-pad-frames
-    os-fs-plan-records-bytes os-fs-plan-single-rec-bytes os-fs-plan-snap-create-bytes os-fs-space-ordinary-bytes os-fs-space-ordinary-bytes-with
+    os-fs-plan-records-bytes os-fs-plan-single-rec-bytes os-fs-plan-snap-create-bytes os-fs-plan-commit-inline-bytes os-fs-space-ordinary-bytes os-fs-space-ordinary-bytes-with
     os-fs-snap-delta-bytes os-fs-check-snap-budgets
     os-fs-check-live-pub-budgets-fast os-fs-sort-i64 os-fs-sort-str os-fs-rebuild-labels os-fs-encode-plain-space-body
     os-fs-sp-with os-fs-sb-with os-fs-sb-geom-eq-p os-fs-nonempty-err)
@@ -325,9 +325,10 @@
            (hi (fxor (fxshl (at h 4) 32) (fxor (fxshl (at h 5) 40) (fxshl (fxand (at h 6) 15) 48))))
            (v (fxor lo hi)))
       (if (fx= v 0) 1 v)))
-  ;; Strict RFC 3629 UTF-8 validator with 4-byte SWAR ASCII fast-path (0x80808080).
+  ;; Strict RFC 3629 UTF-8 validator with 7-byte/4-byte SWAR ASCII fast-path.
   (def- valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((and (fx<= (fx+ i 7) n) (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0)) (valid-utf8-loop s (fx+ i 7) n))
       ((and (fx<= (fx+ i 4) n) (fx= (fxand (rd-u32-le s i) 2155905152) 0)) (valid-utf8-loop s (fx+ i 4) n))
       ((fx>= i n) t)
       (t
@@ -347,7 +348,7 @@
                        (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx< b1 144)))
                 (valid-utf8-loop s (fx+ i 4) n) nil)))
            (t nil))))))
-  (def os-fs-valid-utf8-p ((s str)) -> bool (valid-utf8-loop s 0 (len s)))
+  (def os-fs-valid-utf8-p ((s str)) -> bool (valid-utf8-loop s 0 (string-length s)))
   (def- lbl-ascii-ok ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
@@ -664,13 +665,17 @@
   (def- push-obj-meta ((sb !strbuf) (om ObjectMeta)) -> !strbuf
     (let* ((raw-tags (objectmeta-tags om))
            (tags (if (or (null raw-tags) (null (cdr raw-tags))) raw-tags (os-fs-sort-str raw-tags)))
-           (am (objectmeta-attrs om)) (na (len am))
-           (lbl (objectmeta-label om)) (nl (len lbl))
-           ((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! sb (objectmeta-obj-id om)) (objectmeta-cid om)) (objectmeta-type-bit om)) (fxand (objectmeta-conf-cls om) 255)) (fxand (objectmeta-sealed om) 255)) (fxand (objectmeta-allowed-sinks om) 255)) (fxand (objectmeta-origin-foreign om) 255)) (objectmeta-policy-epoch om)) (objectmeta-owner-dom om)) (objectmeta-size om)) (objectmeta-created-ms om)) (objectmeta-updated-ms om)) (objectmeta-rev om)))
-           ((sb !strbuf) (strbuf-push-u16! sb nl))
-           ((sb !strbuf) (if (fx= nl 0) sb (strbuf-push-str! sb lbl)))
-           ((sb !strbuf) (if (null tags) (strbuf-push-u16! sb 0) (push-tags (strbuf-push-u16! sb (len tags)) tags))))
-      (if (fx= na 0) (strbuf-push-u16! sb 0) (push-attrs (strbuf-push-u16! sb na) (map-keys am) am))))
+           (am (objectmeta-attrs om)) (na (map-len am))
+           (lbl (objectmeta-label om)) (nl (string-length lbl))
+           (tb (fxand (objectmeta-type-bit om) 65535))
+           (w4 (fxor tb (fxor (fxshl (fxand (objectmeta-conf-cls om) 255) 16) (fxshl (fxand (objectmeta-sealed om) 255) 24))))
+           (w2 (fxor (fxand (objectmeta-allowed-sinks om) 255) (fxshl (fxand (objectmeta-origin-foreign om) 255) 8)))
+           ((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u64! sb (objectmeta-obj-id om)) (objectmeta-cid om)) w4) w2) (objectmeta-policy-epoch om)) (objectmeta-owner-dom om)) (objectmeta-size om)) (objectmeta-created-ms om)) (objectmeta-updated-ms om)) (objectmeta-rev om))))
+      (if (and (fx= nl 0) (null tags) (fx= na 0))
+        (strbuf-push-u16! (strbuf-push-u32! sb 0) 0)
+        (let* (((sb !strbuf) (if (fx= nl 0) (strbuf-push-u16! sb 0) (strbuf-push-str! (strbuf-push-u16! sb nl) lbl)))
+               ((sb !strbuf) (if (null tags) (strbuf-push-u16! sb 0) (push-tags (strbuf-push-u16! sb (len tags)) tags))))
+          (if (fx= na 0) (strbuf-push-u16! sb 0) (push-attrs (strbuf-push-u16! sb na) (map-keys am) am))))))
   ;; Encode canon_ObjectMeta (Appendix A.2), skipping sort/map-keys on empty tags or attrs.
   (def os-fs-encode-obj-meta ((om ObjectMeta)) -> str (strbuf-to-str (push-obj-meta (strbuf-new 160) om)))
   ;; Decode strictly ascending unique tag list of length cnt into (values tags next-off err).
@@ -1089,7 +1094,7 @@
     (cond ((fx>= rem 8) (push-ff-pad (strbuf-push-u64! sb -1) (fx- rem 8))) ((fx>= rem 4) (push-ff-pad (strbuf-push-u32! sb 4294967295) (fx- rem 4))) ((fx> rem 0) (push-ff-pad (strbuf-push-byte! sb 255) (fx- rem 1))) (t sb)))
   ;; Encode 100-byte AOSB Superblock padded with 0xFF to stride bytes using packed u64 strbuf pushes (non-acyclic).
   (def os-fs-encode-superblock-padded ((sb Superblock) (stride i64)) -> str
-    (if (fx< (len (superblock-store-uuid sb)) 0) (os-fs-encode-superblock-padded sb stride)
+    (if (fx< (string-length (superblock-store-uuid sb)) 0) (os-fs-encode-superblock-padded sb stride)
       (let* ((ver (superblock-version sb)) (fl (superblock-flags sb))
              (eb (superblock-erase-block-size sb)) (ke (superblock-key-epoch sb))
              (mpl (superblock-max-rec-payload sb)) (pu (superblock-prog-unit sb))
@@ -1109,7 +1114,7 @@
                               (strbuf-push-u64! sb0 (fxor (fxand mpl 4294967295) (fxshl pu 32)))
                               (strbuf-push-u32! (strbuf-push-u32! sb0 mpl) pu)))
              (body (strbuf-to-str sb0))
-             (bl (len body)) (blen (fx+ bl 4)) (crc (crc32c-str 0 body 0 bl)))
+             (bl (string-length body)) (blen (fx+ bl 4)) (crc (crc32c-str 0 body 0 bl)))
         (cond ((and (fx= stride 112) (fx= blen 100))
                (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 112) body) crc) -1) 4294967295)))
               ((or (fx<= stride 100) (fx<= stride blen))
@@ -1309,14 +1314,23 @@
         (push-sync-deltas
           (push-pair-list (push-u32-le (push-pair-list (push-u32-le (push-u64-list (push-u32-le (push-u64-le (push-u64-le (push-u64-le sb (syncdelta-peer-id d)) (syncdelta-remote-space-id d)) (syncdelta-last-remote-seq d)) (len (syncdelta-map-removes d))) (syncdelta-map-removes d)) (len (syncdelta-map-adds d))) (syncdelta-map-adds d)) (len (syncdelta-erased-adds d))) (syncdelta-erased-adds d))
           (cdr ds)))))
+  ;; Encode 2:COMMIT single-inline prefix before inline bytes (omits payload copy and trailing 8B zero counts; non-acyclic).
+  (def os-fs-encode-commit-inline-prefix ((sg i64) (prev-root str) (root-cid str) (next-oid i64)
+                                          (obj-ep i64) (min-cls i64) (sync-en i64) (last-soq i64)
+                                          (om-pref str) (il i64)) -> str
+    (if (fx< (string-length om-pref) 0) (os-fs-encode-commit-inline-prefix sg prev-root root-cid next-oid obj-ep min-cls sync-en last-soq om-pref il)
+      (let* ((om-end (string-length om-pref))
+             ((sb !strbuf) (strbuf-new (fx+ 100 om-end)))
+             ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! sb sg) prev-root) root-cid) next-oid) obj-ep) (fxor (fxand min-cls 255) (fxshl (fxand sync-en 255) 8))) last-soq) 1)))
+        (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte! (if (fx>= om-end 6) (strbuf-push-slice! (strbuf-push-byte! sb 1) om-pref 6 om-end) (strbuf-push-byte! sb 1)) 1) il)))))
   ;; Single-pass 2:COMMIT encoder for one inline PUT op reusing pre-encoded `"AOSM1\x04" || canon_ObjectMeta` (non-acyclic).
   (def os-fs-encode-commit-single-inline ((sg i64) (prev-root str) (root-cid str) (next-oid i64)
                                           (obj-ep i64) (min-cls i64) (sync-en i64) (last-soq i64)
                                           (om-pref str) (inl str)) -> str
-    (if (fx< (len om-pref) 0) (os-fs-encode-commit-single-inline sg prev-root root-cid next-oid obj-ep min-cls sync-en last-soq om-pref inl)
-      (let* ((om-end (len om-pref)) (il (len inl))
+    (if (fx< (string-length om-pref) 0) (os-fs-encode-commit-single-inline sg prev-root root-cid next-oid obj-ep min-cls sync-en last-soq om-pref inl)
+      (let* ((om-end (string-length om-pref)) (il (string-length inl))
              ((sb !strbuf) (strbuf-new (fx+ 108 (fx+ om-end il))))
-             ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! sb sg) prev-root) root-cid) next-oid) obj-ep) (fxand min-cls 255)) (fxand sync-en 255)) last-soq) 1)))
+             ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! sb sg) prev-root) root-cid) next-oid) obj-ep) (fxor (fxand min-cls 255) (fxshl (fxand sync-en 255) 8))) last-soq) 1)))
         (strbuf-to-str (strbuf-push-u64! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-byte! (if (fx>= om-end 6) (strbuf-push-slice! (strbuf-push-byte! sb 1) om-pref 6 om-end) (strbuf-push-byte! sb 1)) 1) il) inl) 0)))))
   (def os-fs-encode-commit-payload ((cp CommitPayload)) -> str
     (let* ((ops (commitpayload-ops cp)) (cap0 (if (and (not (null ops)) (null (cdr ops))) (fx+ 256 (len (commitop-inline-bytes (car ops)))) 256)))
@@ -1588,10 +1602,32 @@
       (cond ((fx= pad-pl -1) (let ((e0 (fx+ cur-off rl0))) (cons (if (fx= e0 log-end) log-start e0) fr0)))
             ((fx>= pad-pl 0) (let ((e1 (fx+ cur-off (fx+ rl0 (fx+ 32 pad-pl))))) (cons (if (fx= e1 log-end) log-start e1) (append-pad0-fast fr0 pad-pl))))
             (t (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64))))))
+  ;; Fused 2:COMMIT single-inline encoder + incremental CRC-32C + 0:PAD planner avoiding intermediate payload copies (non-acyclic).
+  (def os-fs-plan-commit-inline-bytes ((seq i64) (sid i64) (pre str) (inl str) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (values i64 str)
+    (if (fx< (string-length pre) 0) (os-fs-plan-commit-inline-bytes seq sid pre inl cur-off log-start log-end prog-unit max-pad)
+      (let* ((pl0 (string-length pre)) (il (string-length inl)) (n (fx+ pl0 (fx+ il 8)))
+             (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
+        (if (fx< pad-pl -1)
+          (let* ((full (strbuf-to-str (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-new n) pre) inl) 0)))
+                 (pr (os-fs-plan-records-bytes (list (os-fs-encode-record (make-logrecord 2 0 seq sid full))) cur-off log-start log-end prog-unit max-pad)))
+            (values (car pr) (cdr pr)))
+          (let* ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 28) 2204598751041) seq) sid) n)))
+                 (crc (crc32c-str (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 28) pre 0 pl0) inl 0 il) (os-fs-zero-cid) 0 8))
+                 (tot (if (fx< pad-pl 0) rlen (fx+ rlen (fx+ 32 pad-pl))))
+                 (nxt0 (fx+ cur-off tot)) (nxt (if (fx= nxt0 log-end) log-start nxt0))
+                 ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new tot) hdr) pre) inl) 0) crc)))
+            (if (fx< pad-pl 0)
+              (values nxt (strbuf-to-str sb))
+              (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb 5575495489) 0) 0) pad-pl))
+                     ((sb !strbuf) (if (fx>= pad-pl 8) (strbuf-push-u64! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 4) 0)) (strbuf-push-u32! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 2) 0)) (strbuf-push-u16! sb 0) sb))
+                     ((sb !strbuf) (if (not (fx= (fxand pad-pl 1) 0)) (strbuf-push-byte! sb 0) sb)))
+                (values nxt (strbuf-to-str (strbuf-push-u32! sb (pad0-crc pad-pl)))))))))))
   ;; Fused 6:SNAP_OP create encoder + prog_unit 0:PAD planner using packed u64 strbuf pushes (non-acyclic).
   (def os-fs-plan-snap-create-bytes ((seq i64) (sid i64) (soq i64) (sg i64) (rcid str) (nm str) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (values i64 str)
-    (if (fx< (len nm) 0) (os-fs-plan-snap-create-bytes seq sid soq sg rcid nm cur-off log-start log-end prog-unit max-pad)
-      (let* ((nl (len nm)) (n (fx+ (fx+ 27 (len rcid)) nl)) (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
+    (if (fx< (string-length nm) 0) (os-fs-plan-snap-create-bytes seq sid soq sg rcid nm cur-off log-start log-end prog-unit max-pad)
+      (let* ((nl (string-length nm)) (n (fx+ (fx+ 27 (string-length rcid)) nl)) (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
         (if (fx< pad-pl -1)
           (let ((pr (os-fs-plan-records-bytes (list (os-fs-encode-record (make-logrecord 6 0 seq sid (os-fs-encode-snap-op-raw 1 soq soq sg rcid nm)))) cur-off log-start log-end prog-unit max-pad))) (values (car pr) (cdr pr)))
           (let* ((hlen (fx+ 28 n))
@@ -1683,11 +1719,11 @@
   (def os-fs-snap-cache-on-snap-create ((sc (? SnapCache)) (old-snps (map i64 SnapshotRecord)) (new-snps (map i64 SnapshotRecord))
                                         (live (map i64 ObjectMeta)) (snap-name str) (live-el i64)) -> SnapCache
     (if (fx< live-el -1) (os-fs-snap-cache-on-snap-create sc old-snps new-snps live snap-name 0)
-      (let ((sr-wl (fx+ 54 (fx+ (len snap-name) live-el))))
+      (let ((sr-wl (fx+ 54 (fx+ (string-length snap-name) live-el))))
         (cond
           ((and (not (null sc)) (eq (snapcache-snps sc) old-snps) (eq (snapcache-live sc) live))
            (make-snapcache new-snps live (fx+ (snapcache-meta-len sc) sr-wl) (snapcache-divs sc) (snapcache-delta sc)))
-          ((fx= (len old-snps) 0) (make-snapcache new-snps live sr-wl (map) 0))
+          ((fx= (map-len old-snps) 0) (make-snapcache new-snps live sr-wl (map) 0))
           (t (os-fs-snap-cache-build new-snps live))))))
   ;; Apply SnapCache delta updates for unique touched oids across all snapshots in O(|oids| * S).
   (def- snap-step-oids ((oids (list i64)) (cur-sids (list i64)) (all-sids (list i64)) (snps (map i64 SnapshotRecord))
