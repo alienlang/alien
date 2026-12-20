@@ -224,7 +224,7 @@
                 "(def xa-air-m4b-cmod-set-id (m _id) m)\n(def xa-comp-tmpl-link-fast (_idx _st id m pos acc sd) (list id m pos acc sd nil))\n"
                 "(def xa-dwc-decode (_s _i _e) 0)\n(def xa-dwc-pk-arg (_pk) 0)\n(def xa-dwc-pk-kind (_pk) 0)\n"
                 "(def xa-dwc-pk-len (_pk) 1)\n(def xa-dwc-x64-riprel (_s _p _n) nil)\n"
-                "(def xa-macho-analyze-text-elf (_ts _sz _l _g _tr _pe) (vec nil nil))\n"
+                "(def xa-macho-analyze-text-elf (_ts _sz _l _g _tr _dr _pe) (vec nil nil))\n"
                 "(def xa-macho-i64v-floor (_v _x) 0)\n(def xa-macho-sort-ints-asc (xs) xs)\n"
                 "(def xa-macho-sort-spans-asc (xs) xs)\n(def xa-macho-sweep-roots (cs _sp _mh _acc) cs)\n"
                 "(def xa-tgt-gc-sec-p (_td) nil)\n"
