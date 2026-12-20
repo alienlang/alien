@@ -181,27 +181,24 @@ _Static_assert(sizeof(struct reply_ticket) == 208 && offsetof(struct reply_ticke
 _Static_assert(sizeof(struct dom_ident_out) == 136 && offsetof(struct dom_ident_out, deps) == 40 &&
                    sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8,
                "dom_ident_out/svc_ready_obs ABI mismatch with capstone_kcap_leaves.aln");
-_Static_assert(CONSENT_TICKET_CAP == 16, "CONSENT_TICKET_CAP ABI mismatch with capstone_boot_leaves.aln");
+_Static_assert(CONSENT_TICKET_CAP == 16 && CAP_ERR_DEV_FAULT == 24u && CAP_ERR_DEV_TIMEOUT == 25u &&
+                   OUTCOME_COMMITTED == 1u && OUTCOME_ISSUED_INDETERMINATE == 3u && FLOOR_STATUS_OK == 0u &&
+                   CAP32_OP_TICKET_CREATE == 0u && CAP32_OP_MINT == 1u && CAP32_OP_REVOKE == 2u &&
+                   CAP32_OP_SNAPSHOT_EGRESS == 3u && CAP32_OP_SPACE_MUT_BEGIN == 4u && CAP32_OP_SPACE_MUT_PLAN == 11u,
+               "Consent/error/floor constants ABI mismatch with capstone_boot_leaves.aln / capstone_kcap2_leaves.aln");
 _Static_assert(U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull &&
                    G_BOOT_INFO_FLAG_CAPSTONE == 1u && G_BOOT_INFO_FLAG_TPM == 4u,
                "Boot/heap constants ABI mismatch with capstone_boot_leaves.aln");
 
 /* Freestanding Typed Alien-S Stage-1 Boot & Cap32 leaves (capstone_boot_leaves.aln). */
 extern i64 kcap_leaf_cticket_req_ok(const u8 *req, i64 rlen, i64 confirm_ms);
-extern i64 kcap_leaf_cticket_alloc(u8 *tbl, i64 tlen, i64 confirm_ms);
 extern i64 kcap_leaf_cticket_fill(u8 *tk, i64 tlen, const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
 extern i64 kcap_leaf_cap32_find_free(const u8 *tbl, i64 tlen, const u8 *binds, i64 blen, i64 now_ms);
 extern i64 kcap_leaf_fill_consent_bind(u8 *cb, i64 clen, const u8 *tk, i64 tlen);
 extern i64 kcap_leaf_fill_egress_snap(u8 *snap, i64 slen, i64 eg_ep, i64 ev_m);
-extern i64 kcap_leaf_build_mint_args(const u8 *tk, i64 tlen, const u8 *req, i64 rlen, u8 *out, i64 olen);
 extern i64 kcap_leaf_select_aosc(const u8 *buf, i64 blen, i64 v0, i64 v1);
-extern i64 kcap_leaf_check_sigblock(const u8 *sig, i64 slen, i64 n2);
-extern i64 kcap_leaf_parse_aosu1_hdr(const u8 *buf, i64 blen, i64 n1, u8 *out, i64 olen);
 extern i64 kcap_leaf_precheck_bundles(const u8 *buf, i64 blen, const u8 *p, i64 plen);
-extern i64 kcap_leaf_build_ba_args(const u8 *uh, i64 ulen, const u8 *p, i64 plen, u8 *out, i64 olen);
-extern i64 kcap_leaf_match_policy_mode(const u8 *a, i64 alen, const u8 *d, i64 dlen);
 extern i64 kcap_leaf_check_boot_info(const u8 *bi, i64 blen, i64 req_tpm);
-extern i64 kcap_leaf_check_gpu_commit(i64 band, i64 xy, i64 wh, i64 buf_va);
 extern i64 kcap_leaf_calc_b1_us(const u8 *ns, i64 nlen, u8 *out, i64 olen);
 extern i64 kcap_leaf_slot_prefetch_plan(const u8 *sec0, i64 slen, const u8 *caps, i64 clen, u8 *out, i64 olen);
 extern i64 kcap_leaf_sig_classify(const u8 *sbuf, i64 slen, const u8 *keys, i64 klen, u8 *out, i64 olen);
@@ -210,53 +207,71 @@ extern i64 kcap_leaf_ct_mem_eq(const u8 *a, i64 alen, const u8 *b, i64 blen, i64
 extern i64 kcap_leaf_slot_read_step(i64 rel_off, i64 ln, i64 cur_sec, u8 *out, i64 olen);
 extern i64 kcap_leaf_elf_budget_pages(const u8 *img, i64 ilen, i64 ph);
 extern i64 kcap_leaf_boot_bundle_parse(const u8 *bbuf, i64 blen, i64 n, u8 *out, i64 olen);
-extern i64 kcap_leaf_cticket_find(const u8 *tbl, i64 tlen, i64 tid);
-extern i64 kcap_leaf_cticket_create_check(const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
-extern i64 kcap_leaf_mint_err_classify(const u8 *tk, i64 tlen, const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
 extern i64 kcap_leaf_cap32_revoke_check(const u8 *tbl, i64 tlen, i64 arg, i64 caller_id);
-extern i64 kcap_leaf_slot_sig_plan(u8 *frame20, i64 flen, const u8 *aosu1, i64 alen, u8 *out, i64 olen);
-extern i64 kcap_leaf_sig_step_pack(u8 *ent5x, i64 elen, const u8 *sc_io, i64 slen, i64 idx, i64 flags);
 
-/* Freestanding Typed Alien-S Capstone IPC, Reaper & Service leaves (capstone_kcap_leaves.aln). */
+/* Freestanding Typed Alien-S Capstone IPC, Reaper & Service leaves (capstone_kcap_leaves.aln + capstone_kcap2_leaves.aln). */
 extern i64 kcap_leaf_ticket_ttl_ns(i64 dst_dom_id, i64 opcode);
 extern i64 kcap_leaf_ipc_send_precheck(i64 msg, i64 va, i64 cap, i64 rtok);
-extern i64 kcap_leaf_ticket_find_reply(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, const u8 *meta, i64 mlen);
-extern i64 kcap_leaf_ticket_quota_alloc(const u8 *tickets, i64 tlen, i64 dom_id, i64 dom_gen, i64 need_slot);
-extern i64 kcap_leaf_ipc_reserve_dst(u8 *mstates, i64 mlen, u8 *mgens, i64 glen, i64 dst_gen, i64 ring_va);
-extern i64 kcap_leaf_build_egress_args(u8 *out, i64 olen, const u8 *doms, i64 dlen, const u8 *tk, i64 tlen);
-extern i64 kcap_leaf_ticket_init(u8 *nt, i64 nlen, const u8 *meta, i64 mlen);
 extern i64 kcap_leaf_ipc_commit_desc(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *desc, i64 dslen);
 extern i64 kcap_leaf_ticket_take_expired(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, u8 *meta, i64 mlen);
 extern i64 kcap_leaf_ipc_fill_recv_regs(u8 *f, i64 flen, const u8 *out, i64 olen, i64 move_va, i64 is_syn);
 extern i64 kcap_leaf_reaper_q_op(u8 *q, i64 qlen, u8 *meta, i64 mlen, i64 op);
 extern i64 kcap_leaf_timer_scan_tickets(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, u8 *out, i64 olen);
-extern i64 kcap_leaf_reaper_expire_callee(u8 *tickets, i64 tlen, i64 dying_id, i64 dying_gen, u8 *out, i64 olen);
 extern i64 kcap_leaf_reaper_revoke_consent(u8 *ctickets, i64 clen, u8 *cbinds, i64 blen, i64 dying_id, i64 dying_gen);
-extern i64 kcap_leaf_reaper_retire_moves(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *out, i64 outlen);
 extern i64 kcap_leaf_reaper_detach_own_moves(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *out, i64 outlen);
 extern i64 kcap_leaf_slot_on_cpu_mask(const u8 *st, i64 slen, const u8 *percpu, i64 plen, i64 slot, i64 dying_cr3);
 extern i64 kcap_leaf_dep_bfs_apply(u8 *doms, i64 dlen, const u8 *svct, i64 slen, i64 dying_id);
 extern i64 kcap_leaf_transitive_ready(const u8 *doms, i64 dlen, const u8 *svct, i64 slen, i64 dom_id, i64 live_mask);
-extern i64 kcap_leaf_dom_ident_pack(u8 *out, i64 olen, const u8 *doms, i64 dlen, const u8 *st, i64 slen);
-extern i64 kcap_leaf_svc_ready_check(const u8 *doms, i64 dlen, const u8 *obs, i64 olen, i64 live_mask, i64 sd_pk);
 extern i64 kcap_leaf_dom_init_spawn(u8 *doms, i64 dlen, const u8 *hdr, i64 hlen, const u8 *meta, i64 mlen);
 extern i64 kcap_leaf_spawn_abort_caps(u8 *caps, i64 clen, i64 slot, i64 parent, i64 ep_slot);
 extern i64 kcap_leaf_cap32_mint_pre(const u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *out, i64 olen);
-extern i64 kcap_leaf_spawn_cap_plan(i64 dom_id, i64 sd_mask, i64 modes, i64 want_nb);
 extern i64 kcap_leaf_blk_cap_check(i64 op, i64 dom_id, i64 arg, i64 tpm_mode);
 extern i64 kcap_leaf_blk_probe_patch(u8 *page, i64 plen, i64 tpm_mode);
 extern i64 kcap_leaf_mem_cap_check(const u8 *mstates, i64 mlen, i64 nr, i64 va, i64 n);
 extern i64 kcap_leaf_dom_elf_seg_plan(const u8 *hdr, i64 hlen, i64 idx, u8 *out, i64 olen);
 extern i64 kcap_leaf_floor_inp_check(i64 kind, i64 dom_id, i64 oid, i64 arg);
-extern i64 kcap_leaf_ipc_release_resv(u8 *doms, i64 dlen, i64 dst_slot, i64 dst_gen, i64 move_k);
 extern i64 kcap_leaf_pool_trans(u8 *owners, i64 olen, i64 pa, i64 dn);
 extern i64 kcap_leaf_inp_expired_mask(const u8 *doms, i64 dlen, i64 now_ns);
 extern i64 kcap_leaf_spawn_mint_plan(const u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *out, i64 olen);
 extern i64 kcap_leaf_blk_dma_owned(const u8 *owners, i64 olen, i64 pa, i64 d);
 extern i64 kcap_leaf_snap_find(const u8 *snaps, i64 slen, i64 op, i64 arg);
-extern i64 kcap_leaf_policy_lookup(const u8 *tbl, i64 tlen, i64 op, i64 dom_id, i64 neg);
 extern i64 kcap_leaf_prov_merge(u8 *doms, i64 dlen, i64 slot, i64 hf, i64 sinks);
 extern i64 kcap_leaf_cut1_begin(u8 *doms, i64 dlen, u8 *st, i64 slen, i64 d, i64 wc);
+extern i64 kcap2_fmt_log(u8 *out, i64 olen);
+extern i64 kcap2_stage1_sig_prep(const u8 *sig_buf, i64 slen, const u8 *keys_stmt, i64 klen, u8 *out, i64 olen);
+extern i64 kcap2_stage1_bundle_match(const u8 *binfo, i64 blen, const u8 *hd, i64 hlen, const u8 *aid, i64 alen);
+extern i64 kcap2_spawn_plan_all(const u8 *svct, i64 slen, const u8 *c5, i64 c5len, u8 *out, i64 olen);
+extern i64 kcap2_snap_copy_page(const u8 *src, i64 slen, u8 *dst, i64 dlen, const u8 *plan, i64 plen);
+extern i64 kcap2_cut1_classify(const u8 *doms, i64 dlen, const u8 *svct, i64 slen, u8 *meta, i64 mlen);
+extern i64 kcap2_timer_apply_expired(u8 *tickets, i64 tlen, const u8 *doms, i64 dlen, const u8 *scan, i64 slen);
+extern i64 kcap2_reaper_step1_tickets(u8 *doms, i64 dlen, const u8 *tickets, i64 tlen, u8 *out, i64 olen);
+extern i64 kcap2_reaper_expire_callee_mask(u8 *tickets, i64 tlen, const u8 *doms, i64 dlen, const u8 *meta, i64 mlen);
+extern i64 kcap2_ticket_pending_prov(const u8 *t, i64 tlen, u8 *out, i64 olen);
+extern i64 kcap2_ipc_step1_reserve(u8 *doms, i64 dlen, u8 *tickets, i64 tlen, u8 *meta, i64 mlen);
+extern i64 kcap2_ipc_recv_slot_op(u8 *doms, i64 dlen, u8 *owners, i64 olen, i64 op_d_k, i64 pa);
+extern i64 kcap2_dom_ident_all(u8 *out, i64 olen, const u8 *doms, i64 dlen, const u8 *svct, i64 slen);
+extern i64 kcap2_cap32_create_pre(u8 *ctk, i64 clen, const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
+extern i64 kcap2_inp_recv_state(u8 *doms, i64 dlen, i64 d, i64 op, i64 now_ns);
+extern i64 kcap2_svc_ready_all(const u8 *doms, i64 dlen, const u8 *svct, i64 slen, const u8 *om, i64 olen);
+extern i64 kcap2_stage1_reset_tables(u8 *c32, i64 clen, u8 *binds, i64 blen, u8 *ctk, i64 klen);
+extern i64 kcap2_sys_misc_op(const u8 *caps, i64 clen, u8 *f, i64 flen, i64 op_a, i64 b);
+extern i64 kcap2_ipc_step3_prep(const u8 *doms, i64 dlen, const u8 *tickets, i64 tlen, u8 *eg, i64 elen);
+extern i64 kcap2_ipc_step3_ticket(const u8 *doms, i64 dlen, u8 *tickets, i64 tlen, const u8 *meta, i64 mlen);
+extern i64 kcap2_stage1_ba_policy(const u8 *a, i64 alen, const u8 *d, i64 dlen, u8 *out, i64 olen);
+extern i64 kcap2_blk_probe_op(u8 *bst, i64 blen, const u8 *doms, i64 dlen, i64 op_a0, i64 a1);
+extern i64 kcap2_reaper_retire_pack(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *out, i64 outlen);
+extern i64 kcap2_cap32_op_pre(const u8 *doms, i64 dlen, i64 d, i64 op, i64 arg);
+extern i64 kcap2_cap32_mint_step(const u8 *ctk, i64 clen, const u8 *req, i64 rlen, u8 *out, i64 olen);
+extern i64 kcap2_slot_state_op(u8 *doms, i64 dlen, u8 *st, i64 slen, i64 slot_op);
+extern i64 kcap2_stage1_slot_copy(const u8 *sec0, i64 slen, u8 *vbuf, i64 vlen, u8 *aosu1, i64 alen);
+extern i64 kcap2_ipc_abort_resv(u8 *doms, i64 dlen, u8 *owners, i64 olen, const u8 *meta, i64 mlen);
+extern i64 kcap2_snap_op(u8 *sn, i64 slen, const u8 *out, i64 olen, i64 op_i, i64 a0);
+extern i64 kcap2_sys_check_op(const u8 *doms, i64 dlen, const u8 *st, i64 slen, i64 op_d, i64 arg);
+extern i64 kcap2_stage1_payload_plan(u8 *out, i64 olen);
+extern i64 kcap2_reaper_phase_flags(u8 *doms, i64 dlen, i64 slot, i64 bi_flags_q);
+extern i64 kcap2_gpu_commit_prep(u8 *out, i64 olen, i64 xy, i64 wh);
+extern i64 kcap2_ipc_recv_move_op(u8 *doms, i64 dlen, u8 *tickets, i64 tlen, u8 *out, i64 olen);
+extern i64 kcap2_stage1_sig_op(const u8 *sig, i64 slen, u8 *ent5x, i64 elen, const u8 *sc_io, i64 sclen);
 
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
 extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
@@ -287,6 +302,15 @@ int cap_health_begin_advance(void);
 void cap_health_finish_advance(int ok);
 
 #ifdef CAPSTONE_W1_TESTS
+extern i64 kcap_test_leaf_reg_tag_id(const u8 *tag, i64 tlen);
+extern i64 kcap_test_leaf_route_mode(i64 mode);
+extern i64 kcap_test_leaf_cal_pf_ns(i64 pf_cyc, i64 off_cyc, i64 boot_tsc, i64 tsc_khz);
+extern i64 kcap_test_leaf_ctx_pf_setup(u8 *st, i64 slen, i64 slot);
+extern i64 kcap_test_leaf_sys_hook(u8 *st, i64 slen, const u8 *f, i64 flen, i64 dom_id, i64 kind);
+extern i64 kcap_test_leaf_v21_loop_step(const u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *vt, i64 vlen);
+extern i64 kcap_test_leaf_v21_setup(u8 *doms, i64 dlen, u8 *buf, i64 blen, i64 op_a0, i64 a1);
+extern i64 kcap_test_leaf_v21_fmt(u8 *out, i64 olen);
+extern i64 kcap_test_leaf_v21_post_fsm(u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *ctx, i64 clen);
 u32 cap_test_set_health_state(u32 state);
 extern volatile int g_lifecycle_lock_owner;
 /* Wave-3 NetBroker test-only inspection & fault-injection helpers (defined in knetbroker.c

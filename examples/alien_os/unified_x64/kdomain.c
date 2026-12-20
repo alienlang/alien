@@ -52,13 +52,15 @@ void frame_free_locked(u64 pa) {
                            (i64)((pa - G_POOL) / PG)) != 0)
         panic("phys_free_frame");
 }
-void frame_free(u64 pa) {
-    if (pa < G_POOL || pa >= G_POOL + G_POOL_FRAMES * PG) panic("frame_free outside the pool");
+static void pool_free_pa(u64 pa, int is_dma) {
+    if (!is_dma && (pa < G_POOL || pa >= G_POOL + G_POOL_FRAMES * PG)) panic("frame_free outside the pool");
     memset(pa_ptr(pa), 0, PG);
     u64 rf = spin_lock_irqsave(&frame_lock);
-    frame_free_locked(pa);
+    if (is_dma) dma_free_locked(pa);
+    else frame_free_locked(pa);
     spin_unlock_irqrestore(&frame_lock, rf);
 }
+void frame_free(u64 pa) { pool_free_pa(pa, 0); }
 static int pool_owned_pa(u8 *meta, size_t mlen, u8 *owners, size_t nf, u64 base, u64 pa, unsigned d) {
     if (pa < base || pa >= base + nf * PG) return 0;
     return kcore_leaf_pool_op(meta, (i64)mlen, owners, (i64)nf, 2, (i64)(((u64)d << 32) | ((pa - base) / PG))) == 1;
@@ -75,12 +77,7 @@ static int dma_owned(u64 pa, unsigned d) {
 void dma_free_locked(u64 pa) {
     (void)kcore_leaf_pool_op(dma_meta, sizeof dma_meta, dma_owner, sizeof dma_owner, 1, (i64)((pa - G_DMA_USER) / PG));
 }
-void dma_free(u64 pa) {
-    memset(pa_ptr(pa), 0, PG);
-    u64 rf = spin_lock_irqsave(&frame_lock);
-    dma_free_locked(pa);
-    spin_unlock_irqrestore(&frame_lock, rf);
-}
+void dma_free(u64 pa) { pool_free_pa(pa, 1); }
 
 /* ---- Address spaces: PML4 -> PDPT {[0] kernel (supervisor), [1] user PD, [3] MMIO (supervisor)} -> PT ---- */
 int dom_as_create(unsigned d) {
@@ -150,13 +147,13 @@ i64 dom_elf_map(unsigned d, const u8 *img, u64 n) {
     for (i64 i = 0; i < ph; ++i) {
         if (elf_phdr_check(img, (i64)n, i) != 0 || kcore_leaf_elf_seg_info(img, (i64)n, i, (u8 *)seg, sizeof seg) != 0)
             continue;
-        u64 fo = seg[0], va = seg[1], fsz = seg[2], msz = seg[3];
+        u64 va = seg[1], msz = seg[3], fl = seg[4];
         for (u64 pg = va & ~(PG - 1); pg < va + msz; pg += PG) {
             u64 pa = frame_alloc((u8)(d + 1));
             if (!pa) return -13;
-            u64 lo = pg > va ? pg : va, hi = pg + PG < va + fsz ? pg + PG : va + fsz;
-            if (hi > lo) memcpy(pa_ptr(pa) + (lo - pg), img + fo + (lo - va), hi - lo);
-            if (upt_map(dom_pt(d), PG, (i64)pg, (i64)pa, (i64)seg[4]) != 0) {
+            seg[4] = pg;
+            (void)kc2_elf_page_copy(img, (i64)n, pa_ptr(pa), PG, (const u8 *)seg, sizeof seg);
+            if (upt_map(dom_pt(d), PG, (i64)pg, (i64)pa, (i64)fl) != 0) {
                 frame_free(pa);
                 return -2;
             }
@@ -165,26 +162,15 @@ i64 dom_elf_map(unsigned d, const u8 *img, u64 n) {
     }
     return 0;
 }
-const char *spawn_reason(i64 rc) {
-    static const char *const tbl[20] = {
-        "unknown",          "bad-elf-identity", "w+x-segment",     "filesz>memsz",
-        "truncated-image",  "segment-outside-user-window", "misaligned-segment", "bad-segment-flags",
-        "unknown",          "not-et-exec",      "forbidden-segment-type", "overlapping-pt-load",
-        "entry-not-executable", "out-of-frames", "no-free-domain", "image-too-large",
-        "disk-read-failed", "no-pt-load",       "permission-denied", "staging-busy",
-    };
-    return (rc < 0 && -rc < 20) ? tbl[-rc] : "unknown";
-}
 
 static int dom_copy_user(unsigned d, u64 va, u8 *buf, u64 len, int to_user) {
     if (va < U_LO || va >= U_HI || len > U_HI - va) return 0;
     for (u64 i = 0; i < len;) {
-        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), to_user);
-        if (pa < 0) return 0;
-        u64 o = (va + i) & (PG - 1), take = PG - o < len - i ? PG - o : len - i;
-        if (to_user) memcpy(pa_ptr((u64)pa + o), buf + i, take);
-        else memcpy(buf + i, pa_ptr((u64)pa + o), take);
-        i += take;
+        u64 stp[3] = {va + i, len - i, (u64)to_user};
+        if (!kc2_dom_copy_step(dom_pt(d), PG, (u8 *)stp, sizeof stp)) return 0;
+        if (to_user) memcpy(pa_ptr(stp[0]), buf + i, stp[1]);
+        else memcpy(buf + i, pa_ptr(stp[0]), stp[1]);
+        i += stp[1];
     }
     return 1;
 }
@@ -234,6 +220,9 @@ _Static_assert(sizeof(struct dom) == 1256 && offsetof(struct dom, entry) == 40 &
                    offsetof(struct dom, move_slot_state) == 1112 && offsetof(struct dom, move_slot_owner_gen) == 1128 &&
                    offsetof(struct percpu, cr3) == 40,
                "struct dom/percpu ABI mismatch with capstone_kcore_leaves.aln / capstone_kcap_leaves.aln");
+_Static_assert(D_STATE == 0 && D_AFF == 4 && D_RUNS == 16 && D_PREEMPT == 24 && D_MIGR == 32 &&
+                   D_CR3 == 40 && D_FVEC == 48 && D_FCR2 == 56 && D_FRIP == 64 && D_FERR == 72 && D_CTX == 80,
+               "ST_DOM offsets ABI mismatch with capstone_kcore2_leaves.aln");
 static int dom_alive_locked(unsigned t) {
     return kcore_leaf_dom_table_op((u8 *)doms, sizeof doms, st, ST_LEN, 3, (i64)t) == 1;
 }
@@ -251,8 +240,6 @@ i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u6
     if (rc == 0) rc = dom_elf_map((unsigned)d, img, len);
     for (u64 va = U_STACK_LO; rc == 0 && va < U_STACK_TOP; va += PG) rc = dom_map_fresh((unsigned)d, va, 1);
     if (rc == 0) {
-        u64 ia[4] = {g64(img, 24), arg[0], arg[1], arg[2]};
-        (void)kcore_leaf_dom_init_legacy((u8 *)doms, sizeof doms, (const u8 *)ia, sizeof ia, d, parent);
         fpu_scrub((unsigned)d);
         u32 all = (1u << ncpu) - 1;
         spin_lock(&sched_lock);
@@ -263,8 +250,10 @@ i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u6
         } else {
             dom_caps((unsigned)d, parent, capmask, peer);
             u32 eff_aff = (aff & all) ? (aff & all) : all;
-            (void)kcore_leaf_dom_publish_st(st, ST_LEN, d, (i64)((u64)eff_aff | ((u64)DS_RUNNABLE << 32)), (i64)m->cr3);
-            dom_ctx_reset((unsigned)d);
+            u64 hw = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
+            u64 ia[6] = {g64(img, 24), arg[0], arg[1], arg[2], (u64)d | ((u64)(u32)parent << 32),
+                         (u64)eff_aff | (hw << 32)};
+            (void)kc2_dom_spawn_finish((u8 *)doms, sizeof doms, st, ST_LEN, (const u8 *)ia, sizeof ia);
             spin_unlock(&sched_lock);
             return d;
         }
@@ -284,60 +273,33 @@ int dom_map_shared(unsigned d, u64 phys) {
 }
 /* Ends domain `d` (exit, kill or guard), revoking every capability that names its endpoint; caller holds sched_lock. */
 static void dom_end_locked(unsigned d, int why, int code) {
-    if (!dom_alive_locked(d)) return;
-    doms[d].end = why;
-    doms[d].exit_code = code;
-    sched_set(st, ST_LEN, d, DS_DEAD);
-    obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(d));
+    if (kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(0u | (d << 8)),
+                        (i64)((u64)(u32)why | ((u64)(u32)code << 32))))
+        obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(d));
 }
 void dom_irq_wake(int owner, unsigned which) {
     if (owner < 0 || owner >= ST_ND) return;
     spin_lock(&sched_lock);
-    if (doms[owner].irq_wait == (int)which + 1 && g32(st, ST_DOM(owner) + D_STATE) == DS_BLOCKED) {
-        doms[owner].irq_wait = 0;
+    if (kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(1u | ((unsigned)owner << 8)), (i64)which))
         sched_wake(st, ST_LEN, owner);
-    }
     spin_unlock(&sched_lock);
 }
 void dom_reap_all(void) {
     for (unsigned d = 0; d < ST_ND; ++d) {
-        if (!doms[d].used) continue;
+        i64 rc = kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(3u | (d << 8)), 0);
+        if (rc == 0) continue;
         dev_release(d);
         as_destroy(d);
-        if (obj_get_epoch(objs, OBJS_LEN, OBJ_DOM(d)) > 0 && g32(st, ST_DOM(d) + D_STATE) != DS_DEAD)
-            obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(d));
+        if (rc == 1 && obj_get_epoch(objs, OBJS_LEN, OBJ_DOM(d)) > 0) obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(d));
         memset(caps_of(d), 0, CAPS_DOM);
-        memset(&doms[d], 0, sizeof doms[d]);
+        (void)kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(4u | (d << 8)), 0);
     }
 }
 void dom_report(unsigned d) {
-    const u8 *e = st + ST_DOM(d);
-    u32 s = g32(e, D_STATE);
-    struct dom *m = &doms[d];
-    print("dom=");
-    num(d);
-    if (m->end == END_EXIT) {
-        print(" state=exited exit=");
-        snum(m->exit_code);
-    } else if (s == DS_FAULTED) {
-        print(" state=faulted");
-        kv("vec", g32(e, D_FVEC));
-        kv("err", g64(e, D_FERR));
-        print(" cr2=");
-        hex(g64(e, D_FCR2));
-        print(" rip=");
-        hex(g64(e, D_FRIP));
-        kv("moved", (u64)m->moved);
-    } else if (m->end == END_GUARD) print(" state=guard reason=invalid-syscall-return");
-    else if (m->end == END_KILLED) print(" state=killed");
-    else print(" state=timeout");
-    static const char *const rk[3] = {"runs", "preempts", "migr"};
-    u64 rv[3] = {g64(e, D_RUNS), g64(e, D_PREEMPT), g64(e, D_MIGR)};
-    for (unsigned i = 0; i < 3; ++i) kv(rk[i], rv[i]);
-    print(" cpus=");
-    hex(m->cpu_mask);
-    kv("pages", m->pages);
-    print("\n");
+    u8 buf[384];
+    p64(buf, 0, d);
+    i64 n = kc2_fmt_dom_report((const u8 *)doms, sizeof doms, st, ST_LEN, buf, sizeof buf);
+    if (n > 0) uart_write((const char *)buf, (size_t)n);
 }
 
 /* Ring-3 exception: record a moved-page tombstone hit as ERR_MOVED, then let sched_fault retire the domain. */
@@ -351,8 +313,8 @@ void domain_fault(u64 *f, u64 vec) {
     spin_lock(&sched_lock);
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
     if (d >= 0) {
-        doms[d].end = END_FAULT;
-        doms[d].moved = vec == 14 && upt_lookup(dom_pt((unsigned)d), PG, (i64)(cr2 & ~(PG - 1)), 0) == -2;
+        u64 fm[4] = {(u64)d, vec, cr2, f[F_RIP]};
+        (void)kc2_dom_fault_record((u8 *)doms, sizeof doms, dom_pt((unsigned)d), PG, (const u8 *)fm, sizeof fm);
         obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(d));
     }
     fault_resched_locked(f, c, vec);
@@ -390,23 +352,17 @@ static i64 sys_mem(unsigned d, u64 nr, u64 va, u64 n) {
         return (i64)n;
     }
     u8 *pt = dom_pt(d);
-    u64 freed[32], nf = 0;
+    u64 freed[32] = {va | ((u64)d << 4), n};
     spin_lock(&sched_lock);
     if (kcore_leaf_mem_check((i64)nr, (i64)va, (i64)n, (i64)doms[d].move_pending) < 0) {
         spin_unlock(&sched_lock);
         return AOS_EBUSY;
     }
-    for (u64 i = 0; i < n; ++i, va += PG) {
-        i64 pa = upt_lookup(pt, PG, (i64)va, 0);
-        if (pa == -2) p64(pt, ((va >> 12) & 511) * 8, 0); /* clear a moved-page tombstone */
-        if (pa < 0) continue;
-        tlb_unmap(pt, PG, (i64)va);
-        invlpg(va); /* the caller's CR3 is live on this CPU only */
-        if (frame_owned((u64)pa, d)) {
-            freed[nf++] = (u64)pa;
-            __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
-        }
-    }
+    i64 wres = kc2_mem_unmap_walk(pt, PG, frame_owner, sizeof frame_owner, (u8 *)freed, sizeof freed);
+    u64 nf = (u64)(wres & 0xff), um = (u64)wres >> 8;
+    for (u64 i = 0; i < n; ++i)
+        if (um & (1ull << i)) invlpg(va + i * PG);
+    if (nf > 0) __atomic_sub_fetch(&doms[d].pages, nf, __ATOMIC_RELAXED);
     doms[d].move_slots &= ~(u32)bits;
     spin_unlock(&sched_lock);
     for (u64 i = 0; i < nf; ++i) frame_free(freed[i]);
@@ -475,14 +431,11 @@ static i64 send_locked(unsigned d, u64 slot, u64 msg, u64 va) {
         __atomic_add_fetch(&doms[t].pages, 1, __ATOMIC_RELAXED);
     }
     if (ipc_ring_push(r->ring, IPC_RING_LEN, (i64)msg, d, t, slotk) != 0) panic("ipc ring");
-    if (r->ipc_wait && g32(st, ST_DOM(t) + D_STATE) == DS_BLOCKED) {
-        r->ipc_wait = 0;
-        sched_wake(st, ST_LEN, t);
-    }
+    if (kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(2u | (t << 8)), 0)) sched_wake(st, ST_LEN, t);
     return 0;
 }
-static int dom_block_restart_locked(unsigned d, unsigned c, u64 *f) {
-    sched_set(st, ST_LEN, d, DS_BLOCKED);
+static int dom_block_restart_locked(unsigned d, unsigned c, u64 *f, u64 kind) {
+    (void)kc2_dom_misc_op((u8 *)doms, sizeof doms, st, ST_LEN, (i64)(5u | (d << 8)), (i64)kind);
     f[F_RIP] -= 2; /* re-execute SYSCALL (0f 05) on wake-up */
     return switch_away(f, c) + 1;
 }
@@ -495,13 +448,10 @@ static int sys_recv(unsigned d, unsigned c, u64 *f, int wait) {
         f[F_RAX] = (u64)AOS_EPERM;
         return 0;
     }
-    u8 out[24];
-    if (ipc_take(doms[d].ring, IPC_RING_LEN, out, sizeof out) == 0) {
-        u32 k = g32(out, 20);
-        if (k) doms[d].move_pending &= ~(1u << (k - 1));
-        f[F_RAX] = g64(out, 0);
-        f[F_RDX] = g32(out, 8);
-        f[F_R8] = k ? U_MOVE + (k - 1) * PG : 0;
+    u8 out[32];
+    if (ipc_take(doms[d].ring, IPC_RING_LEN, out, 24) == 0) {
+        p64(out, 24, d);
+        (void)kc2_dom_legacy_recv((u8 *)doms, sizeof doms, (u8 *)f, CTX_BYTES, out, sizeof out);
         spin_unlock(&sched_lock);
         return 0;
     }
@@ -510,8 +460,7 @@ static int sys_recv(unsigned d, unsigned c, u64 *f, int wait) {
         f[F_RAX] = (u64)AOS_EAGAIN;
         return 0;
     }
-    doms[d].ipc_wait = 1;
-    return dom_block_restart_locked(d, c, f);
+    return dom_block_restart_locked(d, c, f, 0);
 }
 static int sys_irq_wait(unsigned d, unsigned c, u64 *f) {
     spin_lock(&sched_lock);
@@ -529,8 +478,7 @@ static int sys_irq_wait(unsigned d, unsigned c, u64 *f) {
         f[F_RAX] = (u64)n;
         return 0;
     }
-    doms[d].irq_wait = (int)which + 1;
-    return dom_block_restart_locked(d, c, f);
+    return dom_block_restart_locked(d, c, f, which + 1);
 }
 static i64 sys_console(unsigned d, u64 slot, u64 va, u64 n) {
     char buf[256];

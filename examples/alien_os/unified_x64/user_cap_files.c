@@ -89,27 +89,24 @@ static int rebuild_sp3_index(void) {
 
 /* Effective object policy: ObjectMeta tightened by the retained PolicyFloor (also for historical entries). */
 _Static_assert(OM_OID == 0u && OM_CID == 8u && OM_TYPE == 40u && OM_CLS == 42u && OM_SEALED == 43u &&
-                   OM_SINKS == 44u && OM_FOREIGN == 45u && OM_PEP == 46u && OM_OWNER == 54u && OM_SIZE == 62u,
-               "ObjectMeta offsets ABI mismatch with capstone_uapp_leaves.aln");
+                   OM_SINKS == 44u && OM_FOREIGN == 45u && OM_PEP == 46u && OM_OWNER == 54u && OM_SIZE == 62u &&
+                   offsetof(struct afs_core, floors) == 120064 && sizeof(struct afs_floor) == 24 &&
+                   offsetof(struct afs_floor, sid) == 1 && offsetof(struct afs_floor, cls) == 2 &&
+                   offsetof(struct afs_floor, sinks) == 3 && offsetof(struct afs_floor, foreign) == 4 &&
+                   offsetof(struct afs_floor, oid) == 8 && offsetof(struct afs_floor, pep) == 16,
+               "ObjectMeta/afs_floor offsets ABI mismatch with capstone_uapp_leaves.aln");
 static i64 eval_eff_policy(u64 sid, const u8 *meta, u32 caller, const struct cap_fs_grant_row *g, u64 req, u64 mode,
-                           u64 out[13]) {
-    struct afs_floor *f = floor_get(sid, u_g64(meta, OM_OID));
-    u64 fp[13] = {
-        f ? 1ull : 0ull, f ? f->cls : 0ull, f ? f->sinks : 0ull, f ? f->foreign : 0ull, f ? f->pep : 0ull,
-        caller, g ? g->op_mask : 0ull, req, g ? g->sink_mask : 0ull, g ? g->type_mask : 0ull,
-        g ? g->max_cls : 0ull, g ? g->flags : 0ull, mode
-    };
-    return uapp_leaf_files_eff_policy(meta, 88, (const u8 *)fp, sizeof fp, (u8 *)out, 104);
+                           u64 io[13]) {
+    io[0] = sid; io[1] = caller; io[2] = g ? g->op_mask : 0ull; io[3] = req;
+    io[4] = g ? g->sink_mask : 0ull; io[5] = g ? g->type_mask : 0ull;
+    io[6] = g ? g->max_cls : 0ull; io[7] = g ? g->flags : 0ull; io[8] = mode;
+    return uapp_leaf_files_eval_obj((const u8 *)S, sizeof *S, meta, 88, (u8 *)io, 104);
 }
 _Static_assert(AFS_CKPT_MAX == 32768u, "AFS_CKPT_MAX ABI mismatch with capstone_uapp_leaves.aln");
 static void eff_policy(u64 sid, const u8 *meta, u64 *cls, u64 *sinks, u64 *fgn, u64 *pep) {
-    u64 out[13];
-    u_memset(out, 0, sizeof out);
-    if (eval_eff_policy(sid, meta, 0, 0, 0, 2, out) >= 0) {
-        *cls = out[0];
-        *sinks = out[1];
-        *fgn = out[2];
-        *pep = out[3];
+    u64 io[13] = {0};
+    if (eval_eff_policy(sid, meta, 0, 0, 0, 2, io) >= 0) {
+        *cls = io[0]; *sinks = io[1]; *fgn = io[2]; *pep = io[3];
     } else {
         *cls = *sinks = *fgn = *pep = 0;
     }
@@ -292,9 +289,8 @@ static void reply_err(const struct req *r, u16 err, u64 outcome) {
  * before mapping; the ticket then retires with a clean CAP_ERR_STALE envelope carrying nothing. */
 static void reply_ok(const struct req *r, u64 outcome, u16 plen, const u8 *pl, u64 diag, u64 desc) {
     i64 sr = send_env_reply(r->rtok, r->op, CAP_ERR_OK, outcome, r->op_id, plen, pl, diag, desc);
-    if (sr == AOS_ESTALE || sr == AOS_EAGAIN || sr == AOS_EINVAL || sr == AOS_EPERM)
-        reply_err(r, outcome == OUTCOME_COMMITTED ? CAP_ERR_DEV_FAULT : CAP_ERR_STALE,
-                  outcome == OUTCOME_COMMITTED ? OUTCOME_ISSUED_INDETERMINATE : OUTCOME_CLEAN_NONE);
+    i64 em = uapp_leaf_err_map(0, sr, (i64)outcome);
+    if (em >= 0) reply_err(r, (u16)(em >> 32), (u64)(em & 0xffffffffu));
 }
 
 static const struct cap_fs_grant_row *grant_for(u32 dom, u64 sid) { return cap_fs_grant(dom, sid); }
@@ -320,11 +316,9 @@ static void fold_init(struct fold *f, const struct cap_fs_grant_row *g) {
 }
 
 static void fold_add(struct fold *f, u64 sid, const u8 *meta) {
-    u64 cls, sinks, fgn, pep;
-    eff_policy(sid, meta, &cls, &sinks, &fgn, &pep);
-    if (cls > f->cls) f->cls = cls;
-    if (fgn) f->fgn = 1;
-    f->sinks &= sinks;
+    u64 io[13] = {f->cls, f->fgn, f->sinks, sid, 0, 0, 0, 0, 3};
+    (void)uapp_leaf_files_eval_obj((const u8 *)S, sizeof *S, meta, 88, (u8 *)io, 104);
+    f->cls = io[0]; f->fgn = io[1]; f->sinks = io[2];
 }
 
 static u64 fold_desc(const struct fold *f, u16 op) { return afs_desc(op, (u32)f->cls, (u32)f->fgn, (u32)f->sinks); }
@@ -420,10 +414,7 @@ static void run_publication(const struct req *r, struct pubop *op, const u8 *blo
     u64 boff = 0;
     if (!sp3_quota_ok()) return refuse_clean(r, CAP_ERR_QUOTA);
     i64 b = reserve_plan(r, pmeta, rlen, rep);
-    if (b < 0)
-        return refuse_clean(r, (b == AOS_ESTALE || b == AOS_EREVOKED) ? CAP_ERR_STALE
-                               : b == AOS_EPERM                        ? CAP_ERR_RIGHTS
-                                                                       : CAP_ERR_STATE);
+    if (b < 0) return refuse_clean(r, (u16)uapp_leaf_err_map(1, b, 0));
     u16 e;
     if (g_v21_mode) {
         const u8 *new_cids[2] = {0, 0}, *new_data[2] = {0, 0};

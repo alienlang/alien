@@ -1,5 +1,5 @@
 ;;; AlienOS Unified Host VMM freestanding Typed Alien-S leaves (kvm_unified_vmm_leaves.aln).
-;;; Emitted into .text.alien_vmm and linked into kvm_unified (shared by kvm_unified.c and vmm_tpm.h);
+;;; Emitted into .text.alien_vmm and linked into kvm_unified (called by kvm_unified.c and Pure-Alien VMM modules);
 ;;; pure reentrant Typed Alien-S (no heap, no GC/TLS, no FP/SIMD/x87, <= 6 flattened ABI words,
 ;;; empty constant pool) verified --strict-unpriv on both x86-64 and AArch64.
 
@@ -161,9 +161,15 @@
               (return 0))))))
 
     ;; Device lifecycle on VdevRegs vr[0..160): op_kind<4 initializes device kind 0=blk,1=net,2=gpu,3=inp
-    ;; with DMA bounds/MAC/config; op_kind==4 clears queue/selector state on reset (arg=timed_out).
+    ;; with DMA bounds/MAC/config; op_kind==4 clears queue/selector state on reset (arg=timed_out);
+    ;; op_kind==5 marks Capstone quarantine + NEEDS_RESET on fault.
     (def vmm_vd_lifecycle ((vr (slice u8 mut)) (op_kind i64) (capstone i64) (arg i64)) -> i64
       (if (< (len vr) 160) (return -1))
+      (if (= op_kind 5)
+        (progn
+          (put-u32! vr 28 (bit-and (bit-or (load-u32 vr 28) 8) (bit-xor 1 -1)))
+          (put-u32! vr 8 (bit-or (load-u32 vr 8) 64))
+          (return 0)))
       (if (= op_kind 4)
         (progn
           (put-u32! vr 12 0) (put-u32! vr 16 0) (put-u32! vr 20 0) (put-u64! vr 40 0)
@@ -209,7 +215,7 @@
     ;; (off@0, len@4, is_write@8, cur_start@12, cur_pend@16, new_start@20, new_pend@24, pad@28, data[8]@32).
     ;; Returns action mask: 1=store ctrl_start, 2=store req_pending, 4=zero req_buf, 8=copy req_buf, 16=wake, 32=bad.
     (def vmm_vtpm_mmio_ctrl ((st (slice u8 mut)) (dbuf (slice u8 mut)) (args (slice u8 mut))) -> i64
-      (if (or (< (len st) 48) (< (len dbuf) 3968) (< (len args) 40)) (return 32))
+      (if (or (< (len st) 48) (< (len dbuf) 7936) (< (len args) 40)) (return 32))
       (let* ((off i64 (load-u32 args 0)) (dlen i64 (load-u32 args 4))
              (wr i64 (load-u32 args 8)) (cstart i64 (load-u32 args 12))
              (cpend i64 (load-u32 args 16)) (val i64 (load-u32 args 32))
@@ -247,6 +253,7 @@
                       (if (= (load-u32 st 20) 0)
                         (progn
                           (put-u32! args 24 0) (set! act (bit-or act 6))
+                          (let ((rz i64 3968)) (while (< rz 7936) (put-u64! dbuf rz 0) (set! rz (+ rz 8))))
                           (put-u32! st 12 1) (put-u32! st 16 0))
                         (set! act (bit-or act 16)))))))
               (if (= off 68)
@@ -279,6 +286,8 @@
                                 (progn
                                   (put-u32! st 28 wlen)
                                   (put-u64! st 40 (load-u64 st 32))
+                                  (let ((ci i64 0))
+                                    (while (< ci wlen) (put! dbuf (+ 3968 ci) (at dbuf ci)) (set! ci (+ ci 1))))
                                   (put-u32! args 20 1) (put-u32! args 24 1)
                                   (set! act (bit-or act 27))))))))))
                   (if (or (= off 88) (= off 100))
