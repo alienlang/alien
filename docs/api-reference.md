@@ -481,7 +481,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L774)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L784)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1232,11 +1232,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L462):**
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L463):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L470):**
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L471):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -1540,6 +1540,10 @@ Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32
   - **Signature:** `(ffi-crc32 ptr n seed)`
   - **Cap:** `!ffi`
   - **Description:** Zero-copy hardware-accelerated IEEE 802.3 CRC-32 (`0xEDB88320`) over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, caller must provide readable native memory for the span) with low-32-bit `seed`, returning unsigned 32-bit `i64` matching `(crc32-ieee-str seed (ffi-read-str ptr n) 0 n)` (PCLMULQDQ/VPCLMULQDQ on x86-64, PMULL/PMULL2 on AArch64, slice-by-8 scalar fallback on Wasm32/Windows/short buffers; TC-free leaf `rt_lib_ffi_crc32` in `--lib` builds).
+- **`ffi-crc32c-update`:**
+  - **Signature:** `(ffi-crc32c-update seed ptr n)`
+  - **Cap:** `!ffi`
+  - **Description:** Seeded zero-copy hardware-accelerated Castagnoli CRC-32C (`0x82F63B78`, pre- and post-inverted, `seed = 0` matches `ffi-crc32c`) over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, caller must provide readable native memory for the span; `ptr == 0` traps, `n == 0` returns `(mod seed 4294967296)`), returning unsigned 32-bit `i64` matching `(crc32c-str (mod seed 4294967296) (ffi-read-str ptr n) 0 n)` (accepts both fixnum and BigInt integer seeds normalized modulo `2^32`; inline SSE4.2 `crc32q/l/w/b` on x86-64 and ARMv8 `crc32cx/w/h/b` on AArch64 for `<= 64 B`, scalar hardware `crc32q/l/w/b` for `65..127 B` and PCLMULQDQ/VPCLMULQDQ folding for `>= 128 B` on x86-64, portable slice-by-4 fallback on Wasm32 or when hardware CRC32 is disabled; zero-GC TC-free leaf support in `--lib` builds).
 - **`adler32-update`:**
   - **Signature:** `(adler32-update adler s off len)`
   - **Cap:** `pure`

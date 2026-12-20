@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_a64_hof.aln -- AArch64 HOF, CFG Closure Specialization, xa_try, and nt5 Helpers
+;;; tools/ir_verify/xa_irv_a64_hof.aln -- AArch64 HOF/CFG Closure/CRC32C Guards, x86-64 MIR Feature Guards, and Patricia Spill-Map/Min-Heap Helpers
 ;;; Concatenated right after tools/ir_verify/xa_irv_a64_frame_b.aln in Makefile IR_VERIFY_MODULES.
 
 ;; Return the unmasked arity-scoped word from `(clo, amap)` for call-site arity `ar` (`< 0`: fail-closed union `clo`,
@@ -1080,3 +1080,899 @@
                              (fxor pk 17592186044416) pk)))
                  (if (and (not (fx= (fxand (at sv 0) 70368744177664) 0)) (not (fx= (fxand pk1 4398046511104) 0)))
                    (fxor pk1 35184372088832) pk1))))))))))
+
+;; True when AArch64 opcode `op` is one of the 4 optional ARMv8.0 FEAT_CRC32 instructions (`crc32cb/h/w/x`).
+(def xav-a64-crc32-op-p (op) -> bool
+  (or (eq op 'crc32cb) (eq op 'crc32ch) (eq op 'crc32cw) (eq op 'crc32cx)))
+
+;; Scan `imap[i..n)` for any `crc32cb/h/w/x` instruction (fast O(N) skip for non-CRC32 functions).
+(def- xav-a64-has-crc32-p ((imap vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (at imap i))) (and (pairp ins) (xav-a64-crc32-op-p (car ins)))) t)
+    (t (xav-a64-has-crc32-p imap (fx+ i 1) n))))
+
+;; True when AArch64 opcode `op` leaves NZCV flags unmodified (strict allowlist for CRC32C guard dataflow).
+(def- xav-a64-crc-keep-flags-p (op) -> bool
+  (case op
+    ((lbl nop align32 mov-rr movz movn movk neg-r mvn-r clz rbit rev rev32
+      add-i sub-i add-i12 sub-i12 add-r sub-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+      and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 and-r bic-r orr-r orn-r eor-r
+      and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+      ubfm sbfm lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 mul smulh umulh madd msub sdiv udiv udiv32
+      crc32cb crc32ch crc32cw crc32cx adr-lbl adr-lbl-add adr-ldr-x adr-str-x
+      ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
+      ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx ldp-off ldp-post
+      str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-rx str-rw str-rh str-rb stp-off stp-pre
+      ldr-d ldr-s ldur-d ldur-s str-d str-s stur-d stur-s ldr-rd ldr-rs str-rd str-rs
+      b b-far bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far ret) t)
+    (else nil)))
+
+;; Clear every GPR in `wmask` (bits `0..30`) from CRC32C register-tag map `rm`.
+(def- xav-a64-crc-rm-clr ((rm map) (wmask i64) (r i64)) -> map
+  (cond
+    ((or (fx>= r 31) (fx= (map-len rm) 0) (fx= wmask 0)) rm)
+    ((not (fx= (fxand wmask (xav-bit r)) 0)) (xav-a64-crc-rm-clr (del rm r) wmask (fx+ r 1)))
+    (t (xav-a64-crc-rm-clr rm wmask (fx+ r 1)))))
+
+;; Meet two AArch64 CRC32C guard states `#(gm rm cc)`: intersection of proven guard bits, matching reg tags, and cc.
+(def- xav-a64-crc-rm-meet ((ks list) (a map) (b map) (acc map)) -> map
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (va (get-or a k 0)) (vb (get-or b k 0)))
+      (xav-a64-crc-rm-meet (cdr ks) a b (if (and (fx> va 0) (fx= va vb)) (put acc k va) acc)))))
+
+;; Propagate CRC32C guard state `st` to node `dst` (`0..nb-1` real blocks, `nb..ntot-1` jump-table hubs) in mutable `states`.
+(def- xav-a64-crc-prop ((dst i64) (st vec) (states (!vec any)) (ntot i64)) -> (!vec any)
+  (if (or (fx< dst 0) (fx>= dst ntot))
+    states
+    (let* ((slot (fx+ dst 1))
+           (qslot (fx+ ntot slot))
+           (cur (at states slot)))
+      (if (null cur)
+        (let* ((wl (at states 0))
+               (inq (at states qslot))
+               ((s1 (!vec any)) (put states slot st)))
+          (if inq
+            s1
+            (let (((s2 (!vec any)) (put s1 qslot t)))
+              (put s2 0 (cons dst wl)))))
+        (let* ((gm (fxand (at cur 0) (at st 0)))
+               (ca (at cur 1)) (cb (at st 1))
+               (rm (if (or (fx= (map-len ca) 0) (fx= (map-len cb) 0)) (map)
+                     (xav-a64-crc-rm-meet (map-keys ca) ca cb (map))))
+               (cc (if (fx= (at cur 2) (at st 2)) (at cur 2) 0))
+               (jn (vec gm rm cc)))
+          (if (equal jn cur)
+            states
+            (let* ((wl (at states 0))
+                   (inq (at states qslot))
+                   ((s1 (!vec any)) (put states slot jn)))
+              (if inq
+                s1
+                (let (((s2 (!vec any)) (put s1 qslot t)))
+                  (put s2 0 (cons dst wl)))))))))))
+
+;; Propagate CRC32C guard state `st` to every pre-deduplicated target block index in `bis`.
+(def- xav-a64-crc-prop-bis ((bis list) (st vec) (states (!vec any)) (ntot i64)) -> (!vec any)
+  (if (null bis)
+    states
+    (let (((s1 (!vec any)) (xav-a64-crc-prop (car bis) st states ntot)))
+      (xav-a64-crc-prop-bis (cdr bis) st s1 ntot))))
+
+;; Resolve and deduplicate one jump table's slot labels into distinct local block indices in O(slots).
+(def- xav-a64-crc-dedup-slots ((slots list) (l2b map) (nb i64) (seen map) (acc list)) -> list
+  (if (null slots)
+    (reverse acc)
+    (let ((bi (get-or l2b (xav-lbl-key (car slots)) -1)))
+      (if (and (fx>= bi 0) (fx< bi nb) (not (has seen bi)))
+        (xav-a64-crc-dedup-slots (cdr slots) l2b nb (put seen bi t) (cons bi acc))
+        (xav-a64-crc-dedup-slots (cdr slots) l2b nb seen acc)))))
+
+;; Pre-index all jump tables in `jtbl-m` once into `(values jt-id-map jt-tgts-vec)` for O(N) shared jump-table merges.
+(def- xav-a64-crc-build-jtbls ((ks list) (jtbl-m map) (l2b map) (nb i64) (ji i64) (idm map) (tv (!vec any))) -> (values map vec)
+  (if (null ks)
+    (values idm tv)
+    (let* ((tlbl (car ks))
+           (slots (get-or jtbl-m tlbl nil))
+           (bis (if (pairp slots) (xav-a64-crc-dedup-slots slots l2b nb (map) nil) nil))
+           ((tv1 (!vec any)) (put tv ji bis)))
+      (xav-a64-crc-build-jtbls (cdr ks) jtbl-m l2b nb (fx+ ji 1) (put idm tlbl ji) tv1))))
+
+;; Step CRC32C guard state `#(gm rm cc)` across instructions `imap[i..end)` of one block, checking every `crc32cb/h/w/x`.
+(def- xav-a64-crc-step-blk ((fn-name str) (imap vec) (i i64) (end i64) (st vec)) -> (values bool str vec)
+  (if (fx>= i end)
+    (values t "OK" st)
+    (let* ((ins (at imap i)) (op (car ins)) (gm (at st 0)) (rm (at st 1)) (cc (at st 2)))
+      (cond
+        ((and (xav-a64-crc32-op-p op) (not (fx= gm 1)))
+         (values nil (cat fn-name "@" (str i) ": AArch64 " (str op) " requires proven (rt_has_sse42 & 1) != 0 guard") st))
+        ((eq op 'adr-ldr-x)
+         (let* ((rd (xav-i1 ins)) (lbl (xav-i2 ins))
+                (rm1 (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31))
+                       (if (equal lbl "rt_has_sse42") (put rm rd 1) (del rm rd)) rm)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm1 cc))))
+        ((eq op 'mov-rr)
+         (let* ((rd (xav-i1 ins)) (rs (xav-i2 ins)) (v (if (fixnump rs) (get-or rm rs 0) 0))
+                (rm1 (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31))
+                       (if (fx> v 0) (put rm rd v) (del rm rd)) rm)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm1 cc))))
+        ((eq op 'and-bm)
+         (let* ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (ir (xav-i3 ins)) (is (xav-i4 ins))
+                (v (if (fixnump rn) (get-or rm rn 0) 0))
+                (hit (and (equal ir 0) (equal is 0) (fx>= v 1)))
+                (rm1 (if (and (fixnump rd) (fx>= rd 0) (fx< rd 31))
+                       (if hit (put rm rd 2) (del rm rd)) rm)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm1 cc))))
+        ((eq op 'tst-bm)
+         (let* ((rn (xav-i1 ins)) (ir (xav-i2 ins)) (is (xav-i3 ins))
+                (v (if (fixnump rn) (get-or rm rn 0) 0))
+                (cc1 (if (and (equal ir 0) (equal is 0) (fx>= v 1)) 1 0)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm cc1))))
+        ((eq op 'cmp-i)
+         (let* ((rn (xav-i1 ins)) (imm (xav-i2 ins))
+                (cc1 (if (and (equal imm 0) (fixnump rn) (fx= (get-or rm rn 0) 2)) 1 0)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm cc1))))
+        ((or (eq op 'bl) (eq op 'blr))
+         (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm (xav-a64-crc-rm-clr rm (fxor 524287 (xav-bit 30)) 0) 0)))
+        (t
+         (let ((rm1 (xav-a64-crc-rm-clr rm (xav-a64-gpr-write-mask ins) 0))
+               (cc1 (if (xav-a64-crc-keep-flags-p op) cc 0)))
+           (xav-a64-crc-step-blk fn-name imap (fx+ i 1) end (vec gm rm1 cc1))))))))
+
+;; Reject any unreachable block (`(null (at states (fx+ bi 1)))`) that contains a `crc32cb/h/w/x` instruction (fail closed).
+(def- xav-a64-crc-chk-unreach ((fn-name str) (imap vec) (bmap vec) (states (!vec any)) (bi i64) (nb i64)) -> (values bool str)
+  (cond
+    ((fx>= bi nb) (values t "OK"))
+    ((and (null (at states (fx+ bi 1))) (xav-a64-has-crc32-p imap (car (at bmap bi)) (cdr (at bmap bi))))
+     (values nil (cat fn-name "@" (str (car (at bmap bi))) ": unreachable AArch64 crc32c instruction lacks proven (rt_has_sse42 & 1) != 0 guard")))
+    (t (xav-a64-crc-chk-unreach fn-name imap bmap states (fx+ bi 1) nb))))
+
+;; Worklist driver for AArch64 `(rt_has_sse42 & 1) != 0` CRC32C guard dataflow across blocks `0..nb-1` and virtual jump-table hubs `nb..ntot-1`.
+(def- xav-a64-crc-wl ((fn-name str) (imap vec) (bmap vec) (nb i64) (ntot i64) (l2b map) (jt-idm map) (jt-tgts vec) (states (!vec any))) -> (values bool str)
+  (let ((wl (at states 0)))
+    (if (null wl)
+      (xav-a64-crc-chk-unreach fn-name imap bmap states 0 nb)
+      (let* ((bi (car wl))
+             (slot (fx+ bi 1))
+             (st0 (at states slot))
+             ((sts0a (!vec any)) (put states 0 (cdr wl)))
+             ((sts0 (!vec any)) (put sts0a (fx+ ntot slot) nil)))
+        (if (fx>= bi nb)
+          (let (((sts1 (!vec any)) (xav-a64-crc-prop-bis (at jt-tgts (fx- bi nb)) st0 sts0 ntot)))
+            (xav-a64-crc-wl fn-name imap bmap nb ntot l2b jt-idm jt-tgts sts1))
+          (let* ((blk (at bmap bi)) (s (car blk)) (e (cdr blk)))
+            (bind (ok msg st1) (xav-a64-crc-step-blk fn-name imap s e st0)
+              (if (not ok)
+                (values nil msg)
+                (let* ((last (if (fx> e s) (at imap (fx- e 1)) nil))
+                       (op (if (pairp last) (car last) nil))
+                       (rm (at st1 1)) (cc (at st1 2))
+                       (fall (if (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'br) (eq op 'brk) (fx>= (fx+ bi 1) nb)) -1 (fx+ bi 1)))
+                       (tgt (case op
+                              ((b b-far) (get-or l2b (xav-lbl-key (xav-i1 last)) -1))
+                              ((bcond bcond-far cbz cbnz cbz-far cbnz-far) (get-or l2b (xav-lbl-key (xav-i2 last)) -1))
+                              ((tbz tbnz tbz-far tbnz-far) (get-or l2b (xav-lbl-key (xav-i3 last)) -1))
+                              (else -1)))
+                       (un-t (or (and (or (eq op 'cbnz) (eq op 'cbnz-far)) (fixnump (xav-i1 last)) (fx= (get-or rm (xav-i1 last) 0) 2))
+                                 (and (or (eq op 'tbnz) (eq op 'tbnz-far)) (equal (xav-i2 last) 0) (fixnump (xav-i1 last)) (fx>= (get-or rm (xav-i1 last) 0) 1))
+                                 (and (or (eq op 'bcond) (eq op 'bcond-far)) (fx= cc 1) (equal (xav-i1 last) "ne"))))
+                       (un-f (or (and (or (eq op 'cbz) (eq op 'cbz-far)) (fixnump (xav-i1 last)) (fx= (get-or rm (xav-i1 last) 0) 2))
+                                 (and (or (eq op 'tbz) (eq op 'tbz-far)) (equal (xav-i2 last) 0) (fixnump (xav-i1 last)) (fx>= (get-or rm (xav-i1 last) 0) 1))
+                                 (and (or (eq op 'bcond) (eq op 'bcond-far)) (fx= cc 1) (or (equal (xav-i1 last) "eq") (equal (xav-i1 last) "e")))))
+                       (st-t (if un-t (vec 1 rm cc) st1))
+                       (st-f (if un-f (vec 1 rm cc) st1))
+                       ((sts1 (!vec any)) (if (fx>= fall 0) (xav-a64-crc-prop fall st-f sts0 ntot) sts0))
+                       ((sts2 (!vec any))
+                        (cond
+                          ((fx>= tgt 0) (xav-a64-crc-prop tgt st-t sts1 ntot))
+                          ((eq op 'br)
+                           (let ((r (xav-i1 last)))
+                             (if (fixnump r)
+                               (bind (is-jt tlbl _ir) (xav-a64-match-jtbl-br imap s (fx- e 1) r)
+                                 (let ((ji (if is-jt (get-or jt-idm tlbl -1) -1)))
+                                   (if (fx>= ji 0) (xav-a64-crc-prop (fx+ nb ji) st1 sts1 ntot) sts1)))
+                               sts1)))
+                          (t sts1))))
+                  (xav-a64-crc-wl fn-name imap bmap nb ntot l2b jt-idm jt-tgts sts2))))))))))
+
+;; Seed address-taken local labels (`adr-lbl` / `adr-lbl-add` targeting `l2b`, e.g. catch handlers) with unguarded entry state.
+(def- xav-a64-crc-seed-addr ((imap vec) (i i64) (n i64) (l2b map) (nb i64) (ntot i64) (states (!vec any))) -> (!vec any)
+  (if (fx>= i n)
+    states
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (if (or (eq op 'adr-lbl) (eq op 'adr-lbl-add))
+        (let ((bi (get-or l2b (xav-lbl-key (xav-i2 ins)) -1)))
+          (if (and (fx>= bi 0) (fx< bi nb) (null (at states (fx+ bi 1))))
+            (let (((s1 (!vec any)) (xav-a64-crc-prop bi (vec 0 (map) 0) states ntot)))
+              (xav-a64-crc-seed-addr imap (fx+ i 1) n l2b nb ntot s1))
+            (xav-a64-crc-seed-addr imap (fx+ i 1) n l2b nb ntot states)))
+        (xav-a64-crc-seed-addr imap (fx+ i 1) n l2b nb ntot states)))))
+
+;; Enforce `(rt_has_sse42 & 1) != 0` guard on every AArch64 `crc32cb/h/w/x` instruction in function `fn-name`
+;; (invoked only when the AArch64 precheck recorded at least one `crc32c*` opcode in `imap`).
+(def xav-a64-crc32-guard-fn ((fn-name str) (imap vec) (bmap vec) (l2b map) (jtbl-m map)) -> (values bool str)
+  (let ((nb (vec-len bmap)))
+    (if (fx<= nb 0)
+      (values t "OK")
+      (let* ((njt (if (mapp jtbl-m) (map-len jtbl-m) 0))
+             (ntot (fx+ nb njt)))
+        (bind (jt-idm jt-tgts)
+          (if (fx> njt 0)
+            (xav-a64-crc-build-jtbls (map-keys jtbl-m) jtbl-m l2b nb 0 (map) (vec-make njt nil))
+            (values (map) (vec)))
+          (let* (((sts0 (!vec any)) (vec-make (fx+ (fx* ntot 2) 1) nil))
+                 ((sts1 (!vec any)) (xav-a64-crc-prop 0 (vec 0 (map) 0) sts0 ntot))
+                 ((sts2 (!vec any)) (xav-a64-crc-seed-addr imap 0 (vec-len imap) l2b nb ntot sts1)))
+            (xav-a64-crc-wl fn-name imap bmap nb ntot l2b jt-idm jt-tgts sts2)))))))
+
+;; Parse one decimal version component of `<major>[.<minor>[.<patch>]]`, returning `(val . next-idx)` or nil.
+(def- xav-parse-ver-comp ((s str) (i i64) (n i64) (acc i64) (nd i64) (lim i64)) -> (? (pair i64 i64))
+  (cond
+    ((and (fx< i n) (let ((c (at s i))) (and (fx>= c 48) (fx<= c 57))))
+     (let ((v (fx+ (fx* acc 10) (fx- (at s i) 48))))
+       (if (fx> v lim) nil (xav-parse-ver-comp s (fx+ i 1) n v (fx+ nd 1) lim))))
+    ((fx= nd 0) nil)
+    (t (cons acc i))))
+
+;; Validate Apple `--minos` `<major>[.<minor>[.<patch>]]` string and return `major` (`1..999`), or `-1` if malformed.
+(def xav-parse-minos-major ((s any)) -> i64
+  (if (not (and (stringp s) (fx> (len s) 0)))
+    -1
+    (let* ((n (len s))
+           (c0 (xav-parse-ver-comp s 0 n 0 0 999)))
+      (cond
+        ((or (null c0) (fx< (car c0) 1)) -1)
+        ((fx= (cdr c0) n) (car c0))
+        ((not (fx= (at s (cdr c0)) 46)) -1)
+        (t
+         (let ((c1 (xav-parse-ver-comp s (fx+ (cdr c0) 1) n 0 0 255)))
+           (cond
+             ((null c1) -1)
+             ((fx= (cdr c1) n) (car c0))
+             ((not (fx= (at s (cdr c1)) 46)) -1)
+             (t
+              (let ((c2 (xav-parse-ver-comp s (fx+ (cdr c1) 1) n 0 0 255)))
+                (if (and (not (null c2)) (fx= (cdr c2) n)) (car c0) -1))))))))))
+
+;; Canonicalize a supported AArch64 target triple alias (or return nil if `tv` is not an AArch64 triple).
+(def xav-canon-a64-target ((tv any)) -> (? str)
+  (cond
+    ((not (stringp tv)) nil)
+    ((equal tv "aarch64-linux") "aarch64-linux")
+    ((equal tv "aarch64-linux-android") "aarch64-linux-android")
+    ((or (equal tv "aarch64-apple-darwin") (equal tv "arm64-apple-darwin")) "aarch64-apple-darwin")
+    ((or (equal tv "aarch64-apple-ios") (equal tv "arm64-apple-ios")) "aarch64-apple-ios")
+    ((or (equal tv "aarch64-apple-ios-sim") (equal tv "arm64-apple-ios-sim")) "aarch64-apple-ios-sim")
+    ((or (equal tv "aarch64-none") (equal tv "arm64-none")
+         (equal tv "aarch64-unknown-none") (equal tv "aarch64-none-elf"))
+     "aarch64-none")
+    (t nil)))
+
+;; True when `tv` is an Apple AArch64 target (`darwin`, `ios`, or `ios-sim`).
+(def xav-target-apple-a64-p ((tv any)) -> bool
+  (let ((ct (xav-canon-a64-target tv)))
+    (or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios") (equal ct "aarch64-apple-ios-sim"))))
+
+;; Validate the optional 6th element `(a64-target <triple> <minos-or-empty>)` of an `xa-air-a64-mir-dump-v2` root.
+(def xav-a64-dump-target-elem-p (el) -> bool
+  (and (pairp el) (fx= (xav-list-len el) 3)
+       (equal (xav-air-id (nth 0 el)) "a64-target")
+       (not (null (xav-canon-a64-target (nth 1 el))))
+       (stringp (nth 2 el))
+       (or (fx= (len (nth 2 el)) 0)
+           (and (xav-target-apple-a64-p (nth 1 el)) (fx>= (xav-parse-minos-major (nth 2 el)) 1)))))
+
+;; Extract `(canon-triple . minos-str)` from an `xa-air-a64-mir-dump-v2` root carrying `(a64-target ...)`, or nil.
+(def xav-a64-dump-target-of (form) -> (? (pair str str))
+  (if (and (pairp form) (fx= (xav-list-len form) 6) (xav-a64-dump-target-elem-p (nth 5 form)))
+    (let* ((el (nth 5 form))
+           (ct (xav-canon-a64-target (nth 1 el)))
+           (ms (nth 2 el)))
+      (if (and (stringp ct) (stringp ms)) (cons ct ms) nil))
+    nil))
+
+;; Bind dump `(a64-target <dt> <dm>)` against caller `--target`/`--minos` in `rt-tbls`, returning `(values ok msg static-crc32)`.
+;; Static Apple ARMv8.1 CRC32 exemption is enabled ONLY when BOTH dump metadata AND caller target/minos match and guarantee CRC32.
+(def xav-a64-bind-target-crc32 (form (rt-tbls list)) -> (values bool str bool)
+  (let ((dt (xav-a64-dump-target-of form))
+        (ct (xav-rt-a64-target rt-tbls)))
+    (cond
+      ((and (not (null dt)) (not (null ct)))
+       (cond
+         ((not (equal (car dt) (car ct)))
+          (values nil (cat "AArch64 dump target " (car dt) " does not match requested --target " (car ct)) nil))
+         ((and (fx> (len (cdr ct)) 0) (not (equal (cdr dt) (cdr ct))))
+          (values nil (cat "AArch64 dump minos " (if (fx= (len (cdr dt)) 0) "(default)" (cdr dt))
+                           " does not match requested --minos " (cdr ct)) nil))
+         (t
+          (values t "OK"
+            (and (xav-target-static-a64-crc32-p (car dt) (cdr dt))
+                 (xav-target-static-a64-crc32-p (car ct) (cdr ct)))))))
+      (t (values t "OK" nil)))))
+
+;; True when signed displacement `disp` fits safely inside the 58-bit biased Patricia-trie key space (`[-2^57+72, 2^57-72]`).
+(def- xav-pt-disp-ok-p ((disp i64)) -> bool
+  (and (fx>= disp -144115188075855800) (fx<= disp 144115188075855800)))
+
+;; Bias signed displacement `disp` into unsigned `[0, 2^58 - 1]` for big-endian Patricia-trie keys.
+(def- xav-pt-key ((disp i64)) -> i64
+  (fx+ disp 144115188075855872))
+
+;; Clear bit `m` and all lower bits of key `k` (`m` is a power-of-2 bit mask in `[1, 2^57]`).
+(def- xav-pt-mask ((k i64) (m i64)) -> i64
+  (fxand k (fx- 0 (fxshl m 1))))
+
+;; Highest differing single-bit mask between distinct keys `a` and `b` in `[0, 2^58 - 1]`.
+(def- xav-pt-branch-bit ((a i64) (b i64)) -> i64
+  (fxshl 1 (fx- 63 (i64-clz (fxxor a b)))))
+
+;; Return exact O(1) entry count of Patricia-trie spill map `tr` (`nil` = 0, `#(k v id)` = 1, `#(cnt p m lo hi id)` = `cnt`).
+(def xav-pt-len ((tr any)) -> i64
+  (cond
+    ((null tr) 0)
+    ((fx= (vec-len tr) 3) 1)
+    (t (at tr 0))))
+
+;; Return the canonical node ID (`>= 1`) of interned Patricia-trie node `tr`, or `0` if empty/uninterned.
+(def- xav-pt-id ((tr any)) -> i64
+  (cond
+    ((null tr) 0)
+    ((fx= (vec-len tr) 3) (at tr 2))
+    (t (at tr 5))))
+
+;; Materialize a fresh per-function Patricia-trie hash-cons/memo table `#(next-id leaf-v br-m meet-m drop-m)` when `hc` is `'init`.
+(def- xav-pt-hc-ensure ((hc any)) -> any
+  (if (eq hc 'init)
+    (vec 1 (vec (map) (map) (map) (map) (map) (map) (map) (map)) (map) (map) (map))
+    hc))
+
+;; Pack two positive node IDs `< 2^29` into one positive 58-bit fixnum key, or `0` if uninterned or out of range.
+(def- xav-pt-pair-key ((id1 i64) (id2 i64)) -> i64
+  (if (and (fx> id1 0) (fx> id2 0) (fx< id1 536870912) (fx< id2 536870912))
+    (fxor (fxshl id1 29) id2)
+    0))
+
+;; Hash-cons a Patricia-trie leaf `#(k v id)` inside per-function table `hc` (or allocate uninterned when `hc` is nil).
+(def- xav-pt-mk-leaf ((k i64) (v i64) (hc any)) -> (values any any)
+  (let ((hc0 (xav-pt-hc-ensure hc)))
+    (if (not (and (vecp hc0) (fx>= v 1) (fx<= v 7)))
+      (values (vec k v 0) hc0)
+      (let* ((lv (at hc0 1))
+             (lm (at lv v)))
+        (if (has lm k)
+          (values (get lm k) hc0)
+          (let* ((nid (at hc0 0))
+                 (id (if (fx< nid 536870912) nid 0))
+                 (nd (vec k v id)))
+            (if (fx= id 0)
+              (values nd hc0)
+              (values nd (vec (fx+ nid 1) (vec-set lv v (put lm k nd)) (at hc0 2) (at hc0 3) (at hc0 4))))))))))
+
+;; Hash-cons a canonical non-empty Patricia branch `#(cnt p m lo hi id)` in `hc` (collapsing single-child branches).
+(def- xav-pt-mk ((p i64) (m i64) (lo any) (hi any) (hc any)) -> (values any any)
+  (cond
+    ((null lo) (values hi hc))
+    ((null hi) (values lo hc))
+    (t
+     (let* ((cnt (fx+ (xav-pt-len lo) (xav-pt-len hi)))
+            (hc0 (xav-pt-hc-ensure hc))
+            (bk (if (vecp hc0) (xav-pt-pair-key (xav-pt-id lo) (xav-pt-id hi)) 0)))
+       (if (fx= bk 0)
+         (values (vec cnt p m lo hi 0) hc0)
+         (let ((bm (at hc0 2)))
+           (if (has bm bk)
+             (values (get bm bk) hc0)
+             (let* ((nid (at hc0 0))
+                    (id (if (fx< nid 536870912) nid 0))
+                    (nd (vec cnt p m lo hi id)))
+               (if (fx= id 0)
+                 (values nd hc0)
+                 (values nd (vec (fx+ nid 1) (at hc0 1) (put bm bk nd) (at hc0 3) (at hc0 4))))))))))))
+
+;; Join two non-empty disjoint Patricia subtrees `t0` (prefix `p0`) and `t1` (prefix `p1 != p0`) under `hc`.
+(def- xav-pt-join ((p0 i64) (t0 any) (p1 i64) (t1 any) (hc any)) -> (values any any)
+  (let* ((m (xav-pt-branch-bit p0 p1))
+         (p (xav-pt-mask p0 m)))
+    (if (fx= (fxand p0 m) 0)
+      (xav-pt-mk p m t0 t1 hc)
+      (xav-pt-mk p m t1 t0 hc))))
+
+;; Look up biased key `k` in Patricia-trie spill map `tr`, returning flag-id `> 0` or `0` on miss.
+(def- xav-pt-get ((tr any) (k i64)) -> i64
+  (cond
+    ((null tr) 0)
+    ((fx= (vec-len tr) 3) (if (fx= (at tr 0) k) (at tr 1) 0))
+    ((not (fx= (xav-pt-mask k (at tr 2)) (at tr 1))) 0)
+    ((fx= (fxand k (at tr 2)) 0) (xav-pt-get (at tr 3) k))
+    (t (xav-pt-get (at tr 4) k))))
+
+;; Look up signed `[rbp+disp]` spill slot in Patricia-trie `tr`, returning flag-id `> 0` or `0` on miss.
+(def xav-pt-get-disp ((tr any) (disp i64)) -> i64
+  (if (or (null tr) (not (xav-pt-disp-ok-p disp))) 0 (xav-pt-get tr (xav-pt-key disp))))
+
+;; Insert `(k -> v)` (`v > 0`) into hash-consed Patricia-trie `tr` in O(log N), preserving pointer identity on identical tries.
+(def- xav-pt-put ((tr any) (k i64) (v i64) (hc any)) -> (values any any)
+  (cond
+    ((null tr) (xav-pt-mk-leaf k v hc))
+    ((fx= (vec-len tr) 3)
+     (let ((tk (at tr 0)))
+       (if (fx= tk k)
+         (if (fx= (at tr 1) v) (values tr hc) (xav-pt-mk-leaf k v hc))
+         (bind (lf hc1) (xav-pt-mk-leaf k v hc)
+           (xav-pt-join k lf tk tr hc1)))))
+    (t
+     (let ((p (at tr 1)) (m (at tr 2)))
+       (cond
+         ((not (fx= (xav-pt-mask k m) p))
+          (bind (lf hc1) (xav-pt-mk-leaf k v hc)
+            (xav-pt-join k lf p tr hc1)))
+         ((fx= (fxand k m) 0)
+          (let ((lo0 (at tr 3)))
+            (bind (lo1 hc1) (xav-pt-put lo0 k v hc)
+              (if (eq lo1 lo0) (values tr hc1) (xav-pt-mk p m lo1 (at tr 4) hc1)))))
+         (t
+          (let ((hi0 (at tr 4)))
+            (bind (hi1 hc1) (xav-pt-put hi0 k v hc)
+              (if (eq hi1 hi0) (values tr hc1) (xav-pt-mk p m (at tr 3) hi1 hc1))))))))))
+
+;; Insert signed `[rbp+disp] -> v` (`v > 0`) into hash-consed Patricia-trie `tr` (no-op if `disp` is out of range).
+(def xav-pt-put-disp ((tr any) (disp i64) (v i64) (hc any)) -> (values any any)
+  (if (xav-pt-disp-ok-p disp) (xav-pt-put tr (xav-pt-key disp) v hc) (values tr hc)))
+
+;; Delete every key `k` in `[lo, hi]` from hash-consed Patricia-trie `tr` in O(log N), skipping disjoint subtrees in O(1).
+(def- xav-pt-kill-range ((tr any) (lo i64) (hi i64) (hc any)) -> (values any any)
+  (cond
+    ((null tr) (values nil hc))
+    ((fx= (vec-len tr) 3)
+     (let ((k (at tr 0))) (values (if (and (fx>= k lo) (fx<= k hi)) nil tr) hc)))
+    (t
+     (let* ((p (at tr 1)) (m (at tr 2))
+            (sub-hi (fxor p (fx- (fxshl m 1) 1))))
+       (cond
+         ((or (fx> p hi) (fx< sub-hi lo)) (values tr hc))
+         ((and (fx>= p lo) (fx<= sub-hi hi)) (values nil hc))
+         (t
+          (let ((lo0 (at tr 3)) (hi0 (at tr 4)))
+            (bind (lo1 hc1) (xav-pt-kill-range lo0 lo hi hc)
+              (bind (hi1 hc2) (xav-pt-kill-range hi0 lo hi hc1)
+                (if (and (eq lo1 lo0) (eq hi1 hi0)) (values tr hc2) (xav-pt-mk p m lo1 hi1 hc2)))))))))))
+
+;; Drop every 8-byte `[rbp+d]` spill slot in `tr` overlapping `[wdisp, wdisp + wsz)` in O(log N) (fail closed on bad span).
+(def xav-pt-kill-span ((tr any) (wdisp i64) (wsz i64) (hc any)) -> (values any any)
+  (cond
+    ((null tr) (values nil hc))
+    ((or (not (xav-pt-disp-ok-p wdisp)) (fx<= wsz 0) (fx> wsz 64)) (values nil hc))
+    (t (let ((wk (xav-pt-key wdisp))) (xav-pt-kill-range tr (fx- wk 7) (fx+ wk (fx- wsz 1)) hc)))))
+
+;; Compute unordered commutative memo key for `(a, b)` under `hc`, or `0` if either node is uninterned.
+(def- xav-pt-meet-key ((hc any) (a any) (b any)) -> i64
+  (if (not (vecp hc))
+    0
+    (let ((ia (xav-pt-id a)) (ib (xav-pt-id b)))
+      (if (fx<= ia ib) (xav-pt-pair-key ia ib) (xav-pt-pair-key ib ia)))))
+
+;; Branch-branch core of `xav-pt-meet`, threading per-function interner/memo table `hc`.
+(def- xav-pt-meet-br ((a any) (b any) (hc any)) -> (values any any)
+  (let ((pa (at a 1)) (ma (at a 2)) (pb (at b 1)) (mb (at b 2)))
+    (cond
+      ((fx= ma mb)
+       (if (not (fx= pa pb))
+         (values nil hc)
+         (let ((la (at a 3)) (ha (at a 4)) (lb (at b 3)) (hb (at b 4)))
+           (bind (l1 hc1) (xav-pt-meet la lb hc)
+             (bind (h1 hc2) (xav-pt-meet ha hb hc1)
+               (cond
+                 ((and (eq l1 la) (eq h1 ha)) (values a hc2))
+                 ((and (eq l1 lb) (eq h1 hb)) (values b hc2))
+                 (t (xav-pt-mk pa ma l1 h1 hc2))))))))
+      ((fx> ma mb)
+       (if (not (fx= (xav-pt-mask pb ma) pa))
+         (values nil hc)
+         (xav-pt-meet (if (fx= (fxand pb ma) 0) (at a 3) (at a 4)) b hc)))
+      (t
+       (if (not (fx= (xav-pt-mask pa mb) pb))
+         (values nil hc)
+         (xav-pt-meet a (if (fx= (fxand pa mb) 0) (at b 3) (at b 4)) hc))))))
+
+;; Exact zero-eviction intersection of two Patricia-trie spill maps with O(1) `(eq a b)` + per-function `(id_a, id_b)` memoization.
+(def xav-pt-meet ((a any) (b any) (hc any)) -> (values any any)
+  (cond
+    ((eq a b) (values a hc))
+    ((or (null a) (null b)) (values nil hc))
+    ((fx= (vec-len a) 3) (values (if (fx= (xav-pt-get b (at a 0)) (at a 1)) a nil) hc))
+    ((fx= (vec-len b) 3) (values (if (fx= (xav-pt-get a (at b 0)) (at b 1)) b nil) hc))
+    (t
+     (let* ((mk (xav-pt-meet-key hc a b))
+            (mm (if (fx> mk 0) (at hc 3) nil)))
+       (if (and (fx> mk 0) (has mm mk))
+         (values (get mm mk) hc)
+         (bind (res hc1) (xav-pt-meet-br a b hc)
+           (values res (if (and (fx> mk 0) (vecp hc1))
+                         (vec (at hc1 0) (at hc1 1) (at hc1 2) (put (at hc1 3) mk res) (at hc1 4))
+                         hc1))))))))
+
+;; Branch-branch core of `xav-pt-diff` (`a \ b`, dropping every key present in `b` while preserving `a`'s values), threading `hc`.
+(def- xav-pt-diff-br ((a any) (b any) (hc any)) -> (values any any)
+  (let ((pa (at a 1))
+        (ma (at a 2))
+        (pb (at b 1))
+        (mb (at b 2)))
+    (cond
+      ((fx= ma mb)
+       (if (not (fx= pa pb))
+         (values a hc)
+         (let ((la (at a 3)) (ha (at a 4)) (lb (at b 3)) (hb (at b 4)))
+           (bind (l1 hc1) (xav-pt-diff la lb hc)
+             (bind (h1 hc2) (xav-pt-diff ha hb hc1)
+               (if (and (eq l1 la) (eq h1 ha)) (values a hc2) (xav-pt-mk pa ma l1 h1 hc2)))))))
+      ((fx> ma mb)
+       (cond
+         ((not (fx= (xav-pt-mask pb ma) pa)) (values a hc))
+         ((fx= (fxand pb ma) 0)
+          (let ((la (at a 3)))
+            (bind (l1 hc1) (xav-pt-diff la b hc)
+              (if (eq l1 la) (values a hc1) (xav-pt-mk pa ma l1 (at a 4) hc1)))))
+         (t
+          (let ((ha (at a 4)))
+            (bind (h1 hc1) (xav-pt-diff ha b hc)
+              (if (eq h1 ha) (values a hc1) (xav-pt-mk pa ma (at a 3) h1 hc1)))))))
+      (t
+       (if (not (fx= (xav-pt-mask pa mb) pb))
+         (values a hc)
+         (xav-pt-diff a (if (fx= (fxand pa mb) 0) (at b 3) (at b 4)) hc))))))
+
+;; Key-set difference `a \ b` on hash-consed Patricia-trie spill maps, skipping disjoint subtrees in O(1) with per-fn memoization.
+(def xav-pt-diff ((a any) (b any) (hc any)) -> (values any any)
+  (cond
+    ((or (null a) (eq a b)) (values nil hc))
+    ((null b) (values a hc))
+    ((fx= (vec-len a) 3) (values (if (fx> (xav-pt-get b (at a 0)) 0) nil a) hc))
+    ((fx= (vec-len b) 3) (let ((kb (at b 0))) (xav-pt-kill-range a kb kb hc)))
+    (t
+     (let* ((dk (if (vecp hc) (xav-pt-pair-key (xav-pt-id a) (xav-pt-id b)) 0))
+            (dm (if (fx> dk 0) (at hc 4) nil)))
+       (if (and (fx> dk 0) (has dm dk))
+         (values (get dm dk) hc)
+         (bind (res hc1) (xav-pt-diff-br a b hc)
+           (values res (if (and (fx> dk 0) (vecp hc1))
+                         (vec (at hc1 0) (at hc1 1) (at hc1 2) (at hc1 3) (put (at hc1 4) dk res))
+                         hc1))))))))
+
+;; Record one write to signed `[rbp+disp]` in `(seen, mw, hc)`: 1st write marks `seen`, 2nd inserts key into `mw`.
+(def- xav-pt-mark-wr-disp ((disp i64) (seen map) (mw any) (hc any)) -> (values map any any)
+  (if (not (xav-pt-disp-ok-p disp))
+    (values seen mw hc)
+    (let* ((k (xav-pt-key disp))
+           (c (get-or seen k 0)))
+      (cond
+        ((fx= c 0) (values (put seen k 1) mw hc))
+        ((fx= c 1) (bind (mw1 hc1) (xav-pt-put mw k 1 hc) (values (put seen k 2) mw1 hc1)))
+        (t (values seen mw hc))))))
+
+;; Loop helper marking each 8-byte aligned slot `d < end` in `[d0, end)` as written once more.
+(def- xav-pt-mark-wr-span-loop ((d i64) (end i64) (seen map) (mw any) (hc any)) -> (values map any any)
+  (if (fx>= d end)
+    (values seen mw hc)
+    (bind (s1 m1 h1) (xav-pt-mark-wr-disp d seen mw hc)
+      (xav-pt-mark-wr-span-loop (fx+ d 8) end s1 m1 h1))))
+
+;; Record a `[rbp+wd .. rbp+wd+ws)` store span into `(seen, mw, hc)` covering all overlapping 8-byte aligned slots (plus `wd`).
+(def- xav-pt-mark-wr-span ((wd i64) (ws i64) (seen map) (mw any) (hc any)) -> (values map any any)
+  (if (or (not (xav-pt-disp-ok-p wd)) (fx<= ws 0) (fx> ws 64))
+    (values seen mw hc)
+    (let ((d0 (fxand wd -8))
+          (end (fx+ wd ws)))
+      (bind (s1 m1 h1) (if (fx= d0 wd) (values seen mw hc) (xav-pt-mark-wr-disp wd seen mw hc))
+        (xav-pt-mark-wr-span-loop d0 end s1 m1 h1)))))
+
+;; Loop helper inserting each 8-byte aligned slot `d < end` in `[d0, end)` directly into multi-write trie `mw`.
+(def- xav-pt-mw-add-loop ((d i64) (end i64) (mw any) (hc any)) -> (values any any)
+  (if (fx>= d end)
+    (values mw hc)
+    (bind (mw1 hc1) (xav-pt-put-disp mw d 1 hc)
+      (xav-pt-mw-add-loop (fx+ d 8) end mw1 hc1))))
+
+;; Dynamically insert every overlapping 8-byte slot (plus `wd`) of `[rbp+wd .. rbp+wd+ws)` into multi-write trie `mw` in `states`.
+(def xav-fpx-mark-mw ((states (!vec any)) (ntot i64) (wd i64) (ws i64)) -> (!vec any)
+  (if (or (not (xav-pt-disp-ok-p wd)) (fx<= ws 0) (fx> ws 64))
+    states
+    (let* ((hc-slot (fx+ (fx* ntot 3) 1))
+           (mw-slot (fx+ (fx* ntot 4) 2))
+           (hc0 (at states hc-slot))
+           (mw0 (at states mw-slot))
+           (d0 (fxand wd -8))
+           (end (fx+ wd ws)))
+      (bind (mw1 hc1) (if (fx= d0 wd) (values mw0 hc0) (xav-pt-put-disp mw0 wd 1 hc0))
+        (bind (mw2 hc2) (xav-pt-mw-add-loop d0 end mw1 hc1)
+          (let (((s1 (!vec any)) (if (eq hc2 hc0) states (put states hc-slot hc2))))
+            (if (eq mw2 mw0) s1 (put s1 mw-slot mw2))))))))
+
+;; Linear O(I) pre-pass over FPRE decoded instructions building Patricia trie `mw` of `[rbp+disp]` spill slots written >= 2 times.
+(def xav-fp-multi-wr ((insts vec) (i i64) (n i64) (seen map) (mw any) (hc any)) -> (values any any)
+  (if (fx>= i n)
+    (values mw hc)
+    (let ((rop (at (at insts i) 9)))
+      (cond
+        ((and (pairp rop) (eq (car rop) 'spill))
+         (bind (s1 m1 h1) (xav-pt-mark-wr-span (nth 1 rop) 8 seen mw hc)
+           (xav-fp-multi-wr insts (fx+ i 1) n s1 m1 h1)))
+        ((and (pairp rop) (eq (car rop) 'kill-slot))
+         (bind (s1 m1 h1) (xav-pt-mark-wr-span (nth 1 rop) (nth 2 rop) seen mw hc)
+           (xav-fp-multi-wr insts (fx+ i 1) n s1 m1 h1)))
+        (t (xav-fp-multi-wr insts (fx+ i 1) n seen mw hc))))))
+
+;; Linear O(I) pre-pass over x86-64 MIR instructions building Patricia trie `mw` of `[rbp+disp]` spill slots written >= 2 times.
+(def- xav-amir-fpx-multi-wr ((iv vec) (i i64) (n i64) (seen map) (mw any) (hc any)) -> (values any any)
+  (if (fx>= i n)
+    (values mw hc)
+    (let* ((ins (at iv i)) (op (car ins)))
+      (if (and (fx= op 3) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+        (bind (s1 m1 h1) (xav-pt-mark-wr-span (xav-i2 ins) 8 seen mw hc)
+          (xav-amir-fpx-multi-wr iv (fx+ i 1) n s1 m1 h1))
+        (xav-amir-fpx-multi-wr iv (fx+ i 1) n seen mw hc)))))
+
+;; Allocate affine worklist state vector (`4*ntot + 4`): states, heap size, in-queue flags, min-heap, `hc`, visit counts, `mw`, and pop count.
+(def xav-fpx-init-states ((ntot i64) (mw any) (hc any)) -> (!vec any)
+  (let* (((s0 (!vec any)) (vec-make (fx+ (fx* ntot 4) 4) nil))
+         ((s1 (!vec any)) (put s0 ntot 0))
+         ((s2 (!vec any)) (put s1 (fx+ (fx* ntot 3) 1) hc))
+         ((s3 (!vec any)) (put s2 (fx+ (fx* ntot 4) 2) mw)))
+    (put s3 (fx+ (fx* ntot 4) 3) 0)))
+
+;; Shared 8-byte `[rbp+disp]` spill transfer step for MIR and FPRE, threading hash-cons table `hc`.
+(def xav-pt-spill-step ((st vec) (disp i64) (v i64) (hc any)) -> (values vec any)
+  (let ((gm (at st 0)) (rm (at st 1)) (sm (at st 2)) (cc (at st 3)) (sh (at st 4)))
+    (bind (sm0 hc1) (if (and (not (null sm)) (fx<= disp -1)) (xav-pt-kill-span sm disp 8 hc) (values sm hc))
+      (bind (sh0 hc2) (if (and (not (null sh)) (fx>= disp -14)) (xav-pt-kill-span sh disp 8 hc1) (values sh hc1))
+        (bind (sm1 hc3) (if (and (fx> v 0) (fx<= disp -8)) (xav-pt-put-disp sm0 disp v hc2) (values sm0 hc2))
+          (bind (sh1 hc4) (if (and (fx> v 0) (fx> disp -8)) (xav-pt-put-disp sh0 disp v hc3) (values sh0 hc3))
+            (values (if (and (eq sm1 sm) (eq sh1 sh)) st (vec gm rm sm1 cc sh1)) hc4)))))))
+
+;; Shared `[rbp+wd .. rbp+wd+ws)` partial-width spill-kill transfer step for FPRE, threading hash-cons table `hc`.
+(def xav-pt-kill-step ((st vec) (wd i64) (ws i64) (keep-f bool) (hc any)) -> (values vec any)
+  (let ((gm (at st 0)) (rm (at st 1)) (sm (at st 2)) (cc (at st 3)) (sh (at st 4)))
+    (bind (sm1 hc1) (if (and (not (null sm)) (fx<= wd -1)) (xav-pt-kill-span sm wd ws hc) (values sm hc))
+      (bind (sh1 hc2) (if (and (not (null sh)) (fx>= (fx+ wd ws) -6)) (xav-pt-kill-span sh wd ws hc1) (values sh hc1))
+        (let ((cc1 (if keep-f cc 0)))
+          (values (if (and (eq sm1 sm) (eq sh1 sh) (fx= cc1 cc)) st (vec gm rm sm1 cc1 sh1)) hc2))))))
+
+;; Sift element `v` up from `pos` in the inline binary min-heap stored at `s[hbase..hbase+hsz)`.
+(def- xav-vheap-sift-up ((s (!vec any)) (hbase i64) (pos i64) (v i64)) -> (!vec any)
+  (if (fx<= pos 0)
+    (put s hbase v)
+    (let* ((par (fxshr (fx- pos 1) 1))
+           (pv (at s (fx+ hbase par))))
+      (if (fx< v pv)
+        (let (((s1 (!vec any)) (put s (fx+ hbase pos) pv)))
+          (xav-vheap-sift-up s1 hbase par v))
+        (put s (fx+ hbase pos) v)))))
+
+;; Sift element `v` down from `pos` in the inline binary min-heap stored at `s[hbase..hbase+hsz)`.
+(def- xav-vheap-sift-down ((s (!vec any)) (hbase i64) (hsz i64) (pos i64) (v i64)) -> (!vec any)
+  (let ((l (fx+ (fxshl pos 1) 1)))
+    (if (fx>= l hsz)
+      (put s (fx+ hbase pos) v)
+      (let* ((lv (at s (fx+ hbase l)))
+             (r (fx+ l 1))
+             (use-r (and (fx< r hsz) (fx< (at s (fx+ hbase r)) lv)))
+             (c (if use-r r l))
+             (cv (if use-r (at s (fx+ hbase r)) lv)))
+        (if (fx< cv v)
+          (let (((s1 (!vec any)) (put s (fx+ hbase pos) cv)))
+            (xav-vheap-sift-down s1 hbase hsz c v))
+          (put s (fx+ hbase pos) v))))))
+
+;; Push worklist index `dst` (`0 <= dst < ntot`) onto the inline min-heap in `s` (`s[ntot]=hsz`, `inq` at `ntot+1`, `heap` at `2*ntot+1`).
+(def xav-vheap-push ((s (!vec any)) (ntot i64) (dst i64)) -> (!vec any)
+  (let ((qslot (fx+ (fx+ ntot 1) dst)))
+    (if (at s qslot)
+      s
+      (let* ((hsz (at s ntot))
+             ((s1 (!vec any)) (put s qslot t))
+             ((s2 (!vec any)) (put s1 ntot (fx+ hsz 1))))
+        (xav-vheap-sift-up s2 (fx+ (fx* ntot 2) 1) hsz dst)))))
+
+;; Pop the minimum index from the non-empty inline min-heap in `s`, clear its `inq` flag, and bump its pop count (low 16 bits of `vslot`).
+(def xav-vheap-drop ((s (!vec any)) (ntot i64)) -> (!vec any)
+  (let* ((hbase (fx+ (fx* ntot 2) 1))
+         (top (at s hbase))
+         (hsz1 (fx- (at s ntot) 1))
+         (vslot (fx+ (fx+ (fx* ntot 3) 2) top))
+         (vc0 (at s vslot))
+         (raw (if (null vc0) 0 vc0))
+         (raw1 (if (fx< (fxand raw 65535) 65535) (fx+ raw 1) raw))
+         (pslot (fx+ (fx* ntot 4) 3))
+         ((s0 (!vec any)) (put s vslot raw1))
+         ((s0p (!vec any)) (put s0 pslot (fx+ (at s0 pslot) 1)))
+         ((s1 (!vec any)) (put s0p (fx+ (fx+ ntot 1) top) nil))
+         ((s2 (!vec any)) (put s1 ntot hsz1)))
+    (if (fx= hsz1 0)
+      s2
+      (let ((last (at s2 (fx+ hbase hsz1))))
+        (xav-vheap-sift-down s2 hbase hsz1 0 last)))))
+
+;; Three-step sound widening of shrunk spill map `s0` by spill-shrink count `sc` and static/dynamic multi-write trie `mw`:
+;; `sc == 0`: exact `s0`; `sc == 1`: `s0 \ mw`; `sc == 2`: `s0 \ mw` if it drops >=1 slot else `nil`; `sc >= 3`: `nil`.
+(def- xav-fpx-widen-sm ((s0 any) (shrank bool) (sc i64) (mw any) (hc any)) -> (values any any)
+  (cond
+    ((or (not shrank) (null s0) (fx<= sc 0)) (values s0 hc))
+    ((fx= sc 1) (xav-pt-diff s0 mw hc))
+    ((fx= sc 2)
+     (bind (s1 hc1) (xav-pt-diff s0 mw hc)
+       (values (if (eq s1 s0) nil s1) hc1)))
+    (t (values nil hc))))
+
+;; Propagate feature-guard state `#(gm rm sm-lo cc sm-hi)` to node `dst` in affine `states` + min-heap + per-fn `hc` + widening.
+(def xav-fpx-prop ((dst i64) (st vec) (states (!vec any)) (ntot i64)) -> (!vec any)
+  (if (or (fx< dst 0) (fx>= dst ntot))
+    states
+    (let ((cur (at states dst)))
+      (if (null cur)
+        (let (((s1 (!vec any)) (put states dst st)))
+          (xav-vheap-push s1 ntot dst))
+        (let* ((hc-slot (fx+ (fx* ntot 3) 1))
+               (hc0 (at states hc-slot))
+               (vslot (fx+ (fx+ (fx* ntot 3) 2) dst))
+               (raw0 (at states vslot))
+               (raw (if (null raw0) 0 raw0))
+               (sc (fxshr raw 16))
+               (mw (at states (fx+ (fx* ntot 4) 2)))
+               (gm (fxand (at cur 0) (at st 0)))
+               (rm (xav-fpx-rm-meet (at cur 1) (at st 1) 0 0))
+               (cc (if (fx= (at cur 3) (at st 3)) (at cur 3) 0)))
+          (bind (sm0 hc1) (xav-pt-meet (at cur 2) (at st 2) hc0)
+            (bind (sh0 hc2) (xav-pt-meet (at cur 4) (at st 4) hc1)
+              (let ((sm-shrank (fx< (xav-pt-len sm0) (xav-pt-len (at cur 2))))
+                    (sh-shrank (fx< (xav-pt-len sh0) (xav-pt-len (at cur 4)))))
+                (bind (sm hc3) (xav-fpx-widen-sm sm0 sm-shrank sc mw hc2)
+                  (bind (sh hc4) (xav-fpx-widen-sm sh0 sh-shrank sc mw hc3)
+                    (let (((s0 (!vec any)) (if (eq hc4 hc0) states (put states hc-slot hc4))))
+                      (if (and (fx= gm (at cur 0)) (fx= rm (at cur 1)) (fx= cc (at cur 3))
+                               (not sm-shrank) (not sh-shrank))
+                        s0
+                        (let* (((s0v (!vec any))
+                                (if (and (or sm-shrank sh-shrank) (fx< sc 4))
+                                  (put s0 vslot (fx+ raw 65536))
+                                  s0))
+                               ((s1 (!vec any)) (put s0v dst (vec gm rm sm cc sh))))
+                          (xav-vheap-push s1 ntot dst))))))))))))))
+
+;; Propagate `st` across target index list `tgts` in mutable state vector `states`.
+(def- xav-amir-fpx-prop-list ((tgts list) (st vec) (states (!vec any)) (ntot i64)) -> (!vec any)
+  (if (null tgts)
+    states
+    (let (((s1 (!vec any)) (xav-fpx-prop (car tgts) st states ntot)))
+      (xav-amir-fpx-prop-list (cdr tgts) st s1 ntot))))
+
+;; Collect deduplicated instruction indices of all jump-table targets listed in `jtbls` once.
+(def- xav-amir-fpx-jtbl-idxs (jtbls (l2i map) (seen map) (acc list)) -> list
+  (if (not (pairp jtbls))
+    acc
+    (let ((jt (car jtbls)))
+      (if (pairp jt)
+        (bind (s1 a1) (xav-amir-fpx-jtbl-lbls (cdr jt) l2i seen acc)
+          (xav-amir-fpx-jtbl-idxs (cdr jtbls) l2i s1 a1))
+        (xav-amir-fpx-jtbl-idxs (cdr jtbls) l2i seen acc)))))
+
+;; Append deduplicated resolved local indices for one jump table's target label list `lbls`.
+(def- xav-amir-fpx-jtbl-lbls (lbls (l2i map) (seen map) (acc list)) -> (values map list)
+  (if (not (pairp lbls))
+    (values seen acc)
+    (let* ((k (xav-lbl-key (car lbls)))
+           (idx (if (has l2i k) (get l2i k) -1)))
+      (if (and (fx>= idx 0) (not (has seen idx)))
+        (xav-amir-fpx-jtbl-lbls (cdr lbls) l2i (put seen idx t) (cons idx acc))
+        (xav-amir-fpx-jtbl-lbls (cdr lbls) l2i seen acc)))))
+
+;; Build label->index map `l2i` over instruction vector `iv[i..n)`.
+(def- xav-amir-fpx-index-lbls ((iv vec) (i i64) (n i64) (l2i map)) -> map
+  (if (fx>= i n)
+    l2i
+    (let ((ins (at iv i)))
+      (xav-amir-fpx-index-lbls iv (fx+ i 1) n
+        (if (fx= (car ins) 0) (put l2i (xav-lbl-key (xav-i1 ins)) i) l2i)))))
+
+;; Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+(def- xav-amir-fpx-extra-entries ((iv vec) (i i64) (n i64) (l2i map) (acc list)) -> list
+  (if (fx>= i n)
+    acc
+    (let ((ins (at iv i)))
+      (if (fx= (car ins) 15)
+        (let ((k (xav-lbl-key (xav-i2 ins))))
+          (xav-amir-fpx-extra-entries iv (fx+ i 1) n l2i (if (has l2i k) (cons (get l2i k) acc) acc)))
+        (xav-amir-fpx-extra-entries iv (fx+ i 1) n l2i acc)))))
+
+;; Step straight-line x86-64 MIR instructions starting at `i` without per-instruction vector writes until a branch or next label.
+(def- xav-amir-fpx-run-seq ((i i64) (st vec) (iv vec) (n i64) (ntot i64) (l2i map) (states (!vec any)) (revisit bool)) -> (!vec any)
+  (let* ((ins (at iv i)) (op (car ins)) (cc0 (at st 3))
+         (hc-slot (fx+ (fx* ntot 3) 1))
+         (hc0 (at states hc-slot)))
+    (bind (st1 hc1) (xav-amir-fpx-step-hc st ins hc0)
+      (let* (((s0a (!vec any)) (if (eq hc1 hc0) states (put states hc-slot hc1)))
+             ((states (!vec any))
+              (if (and revisit (fx= op 3) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+                (xav-fpx-mark-mw s0a ntot (xav-i2 ins) 8)
+                s0a)))
+        (cond
+          ((fx= op 21) states)
+          ((or (fx= op 7) (fx= op 8))
+           (let ((k (xav-lbl-key (xav-i1 ins))))
+             (if (has l2i k) (xav-fpx-prop (get l2i k) st1 states ntot) states)))
+          ((fx= op 60) (xav-fpx-prop n st1 states ntot))
+          ((or (fx= op 5) (fx= op 6))
+           (let* ((ccs (xav-i1 ins)) (k (xav-lbl-key (xav-i2 ins)))
+                  (gbit (cond ((fx= cc0 4) 9) ((fx= cc0 7) 32) ((and (fx> cc0 0) (fx<= cc0 5)) (fxshl 1 (fx- cc0 1))) (t 0)))
+                  (st-t (if (and (equal ccs "ne") (fx> gbit 0))
+                          (vec (fxor (at st1 0) gbit) (at st1 1) (at st1 2) 0 (at st1 4)) st1))
+                  (st-f (if (and (equal ccs "e") (fx> gbit 0))
+                          (vec (fxor (at st1 0) gbit) (at st1 1) (at st1 2) 0 (at st1 4)) st1))
+                  (nx (fx+ i 1))
+                  ((s1 (!vec any)) (if (fx< nx n) (xav-fpx-prop nx st-f states ntot) states)))
+             (if (has l2i k) (xav-fpx-prop (get l2i k) st-t s1 ntot) s1)))
+          ((and (fx= op 9) (xav-trap-label-p (xav-i1 ins))) states)
+          (t
+           (let ((nx (fx+ i 1)))
+             (cond
+               ((fx>= nx n) states)
+               ((fx= (car (at iv nx)) 0) (xav-fpx-prop nx st1 states ntot))
+               (t (xav-amir-fpx-run-seq nx st1 iv n ntot l2i states revisit))))))))))
+
+;; Quasi-linear O(N log N) fixed-point min-heap worklist for x86-64 MIR CPU-feature guards over block headers and virtual jump-table hub `n`.
+(def- xav-amir-fpx-wl ((iv vec) (n i64) (ntot i64) (l2i map) (jt-idxs list) (states (!vec any))) -> (!vec any)
+  (if (fx= (at states ntot) 0)
+    (let (((s0 (!vec any)) (put states (fx+ (fx* ntot 3) 1) nil)))
+      (put s0 (fx+ (fx* ntot 4) 2) nil))
+    (let* ((i (at states (fx+ (fx* ntot 2) 1)))
+           (st (at states i))
+           ((s0 (!vec any)) (xav-vheap-drop states ntot))
+           (rev (fx>= (fxand (at s0 (fx+ (fx+ (fx* ntot 3) 2) i)) 65535) 2))
+           ((s1 (!vec any))
+            (if (fx= i n)
+              (xav-amir-fpx-prop-list jt-idxs st s0 ntot)
+              (xav-amir-fpx-run-seq i st iv n ntot l2i s0 rev))))
+      (xav-amir-fpx-wl iv n ntot l2i jt-idxs s1))))
+
+;; Single linear verification pass over `iv[0..n)` checking every guarded SIMD/CRC opcode against converged block-header states.
+(def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) st (hdr-p bool) (fn-name str)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at iv i)) (op (car ins))
+           (st0 (if (or hdr-p (fx= op 0)) (at states i) st))
+           (need (xav-amir-fpx-need ins)))
+      (if (and (not (fx= need 0)) (or (null st0) (fx= (fxand (at st0 0) need) 0)))
+        (cat fn-name "@" (str i) ": numeric SIMD opcode " (str op) " requires proven "
+             (cond ((fx= need 1) "rt_has_avx2_fma") ((fx= need 2) "rt_has_f16c") ((fx= need 4) "rt_has_sse41")
+                   ((fx= need 8) "rt_has_avx512vl_dq") ((fx= need 32) "rt_has_sse42") (t "rt_has_bmi2"))
+             " guard or byte-grounded CPU feature evidence")
+        (let ((is-term (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
+                           (and (fx= op 9) (xav-trap-label-p (xav-i1 ins))))))
+          (xav-amir-fpx-check-sites iv states (fx+ i 1) n
+            (if is-term nil st0)
+            is-term fn-name))))))
+
+;; Fill vector `v` from list `xs` starting at index `i`.
+(def xav-amir-fpx-l2v ((xs list) (v (!vec any)) (i i64)) -> vec
+  (if (null xs) v (xav-amir-fpx-l2v (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Run MIR-level CPU feature guard verification and return `(values err pops ntot)` via three-step Patricia widening + min-heap worklist.
+(def xav-amir-fpx-guard-run ((insts list) (fn-name str) jtbls) -> (values (? str) i64 i64)
+  (if (not (xav-amir-has-fpx-op-p insts))
+    (values nil 0 0)
+    (let* ((n (xav-list-len insts))
+           (ntot (fx+ n 1))
+           (iv (xav-amir-fpx-l2v insts (vec-make n nil) 0))
+           (l2i (xav-amir-fpx-index-lbls iv 0 n (map)))
+           (jt-idxs (xav-amir-fpx-jtbl-idxs jtbls l2i (map) nil))
+           (seeds (cons 0 (xav-amir-fpx-extra-entries iv 0 n l2i nil))))
+      (bind (mw hc0) (xav-amir-fpx-multi-wr iv 0 n (map) nil 'init)
+        (let* (((sts0 (!vec any)) (xav-fpx-init-states ntot mw hc0))
+               ((sts1 (!vec any)) (xav-amir-fpx-prop-list seeds (vec 0 0 nil 0 nil) sts0 ntot))
+               (states (xav-amir-fpx-wl iv n ntot l2i jt-idxs sts1))
+               (pops (at states (fx+ (fx* ntot 4) 3))))
+          (values (xav-amir-fpx-check-sites iv states 0 n nil t fn-name) pops ntot))))))
+
+;; Verify MIR-level CPU feature guards for FMA3/AVX2/F16C/SSE4.1/AVX-512/BMI2/SSE4.2 ops via hash-consed Patricia spill maps + min-heap worklist.
+(def xav-amir-fpx-guard-err ((insts list) (fn-name str) jtbls) -> (? str)
+  (bind (err _pops _ntot) (xav-amir-fpx-guard-run insts fn-name jtbls) err))

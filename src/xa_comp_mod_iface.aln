@@ -1895,6 +1895,9 @@
       (140 (xa-lean-push-regreg 140 (nth 2 ins) (nth 2 ins) acc))
       (141 (xa-lean-push-regreg 141 (nth 1 ins) (nth 1 ins) acc))
       (150 (xa-lean-push-memimm 150 0 (nth 1 ins) (nth 2 ins) acc))
+      (405 (if (or (fx= (nth 3 ins) 1) (fx= (nth 3 ins) 2) (fx= (nth 3 ins) 4) (fx= (nth 3 ins) 8))
+             (xa-lean-push-regreg 405 (nth 1 ins) (nth 2 ins) acc)
+             (xa-lean-push-invalid 405 acc)))
       (else (xa-lean-push-invalid op acc)))))
 ;; Walk relaxed IR instructions tracking byte offsets to accumulate Lean 4 `RawEncCheck` items.
 (def xa-lean-collect-ir-raw (insts pos vbase tbl acc)

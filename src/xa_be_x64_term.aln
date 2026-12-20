@@ -2333,8 +2333,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 404) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..404 at #" (str idx)) errs))
+        ((or (< op 0) (> op 405) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..405 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2509,6 +2509,10 @@
                      errs (cons (cat "invalid vextract operand at #" (str idx)) errs)))
     (76 (if (and (xa-be-x64-chk-cc-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
           errs (cons (cat "invalid cmovcc at #" (str idx)) errs)))
+    (405 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))
+                  (not (f64p (nth 3 ins)))
+                  (or (fx= (nth 3 ins) 1) (fx= (nth 3 ins) 2) (fx= (nth 3 ins) 4) (fx= (nth 3 ins) 8)))
+           errs (cons (cat "invalid crc32c operand at #" (str idx)) errs)))
     (else errs)))
 
 ;; Detect an instruction addressing `[rbp - k]` (k > 0); used for frameless retry and post-emission frame checks, so
@@ -2566,7 +2570,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 404)) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 405)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))
@@ -2651,7 +2655,7 @@
         ((and (fx= op 14) (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 5)) (not (fx= (nth 2 x) 4)))
          (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1)))
         ((case op
-           ((1 4 15 16 56 70 163 11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 78 137 138 139 141 183 189 207)
+           ((1 4 15 16 56 70 163 11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 78 137 138 139 141 183 189 207 405)
             (and (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5))))
            ((40 42 44 120 148 187)
             (and (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 4)) (not (fx= (nth 2 x) 5))
@@ -2684,7 +2688,7 @@
 (def- xa-be-x64-up-safe-def (ins op)
   (case op
     ((5 6 10 13 22 28 263 50 51 191 267 150 388) -1)
-    ((1 2 4 11 12 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 56 61 62 69 70 77 78 135 137 138 139 141 143 163 183 189 207 245 261)
+    ((1 2 4 11 12 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 56 61 62 69 70 77 78 135 137 138 139 141 143 163 183 189 207 245 261 405)
      (let ((d (nth 1 ins))) (if (fx= d 5) -2 d)))
     (14 (let ((d (nth 1 ins))) (if (or (fx= d 5) (fx= (nth 2 ins) 5)) -2 d)))
     ((40 42 44 120 148 187) (let ((d (nth 1 ins))) (if (or (fx= d 5) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) -2 d)))
@@ -2985,5 +2989,5 @@
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78) t)
       (else nil))
     (case op
-      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391 392 396 397) t)
+      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391 392 396 397 405) t)
       (else nil))))

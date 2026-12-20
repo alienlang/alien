@@ -1678,6 +1678,7 @@
               ((or (equal op "l.not") (equal op "l.neg")) 1)
               (t 0)))
           (98 (cond ((not x64-p) (xa-air-ra-a64-hint-kind op c)) ((equal op "l.bswap") 1) (t 0)))
+          (99 (cond ((not x64-p) (xa-air-ra-a64-hint-kind op c)) ((equal op "l.crc32c") 1) (t 0)))
           (else (if (not x64-p) (xa-air-ra-a64-hint-kind op c) 0)))))))
 
 ;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).

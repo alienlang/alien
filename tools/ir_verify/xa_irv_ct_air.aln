@@ -2554,6 +2554,7 @@
       ((xct-binop-p op) (if (fx> (xav-list-len dsts) 1) (xct-eval-multi c op dsts args) (xct-eval-binop c op dst args)))
       ((xct-cmp-op-p op) (xct-eval-cmp c op dst args))
       ((xct-unop-p op) (xct-eval-unop c op dst args (nth 3 ins)))
+      ((equal op "l.crc32c") (xct-def c dst (xct-zext (xct-data (list (xct-opnd c (nth 1 args)) (xct-opnd c (nth 2 args)))) 32)))
       ((equal op "l.select") (xct-eval-select c dst args))
       ((or (equal op "l.alloc") (equal op "l.alloc.fill")) (xct-eval-alloc c op dst args))
       ((equal op "l.alloca") (xct-eval-alloca c dst args))

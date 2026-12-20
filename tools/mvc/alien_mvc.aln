@@ -754,7 +754,7 @@
     "ffi-aes256-gcm-ctx-init" "ffi-aes256-gcm-ctx-open" "ffi-aes256-gcm-ctx-open-noclobb" "ffi-aes256-gcm-ctx-seal" "ffi-aes256-gcm-ctx-wipe"
     "ffi-aes256-gcm-open" "ffi-aes256-gcm-open-noclobb" "ffi-aes256-gcm-seal" "ffi-alloc-buf"
     "ffi-chacha20-block" "ffi-chacha20-hp-mask" "ffi-chacha20-poly1305-open" "ffi-chacha20-poly1305-open-noclobb" "ffi-chacha20-poly1305-seal" "ffi-chacha20-xor"
-    "ffi-copy-at" "ffi-crc32" "ffi-crc32c" "ffi-ext-bytes-wrap" "ffi-f64-dot-norm-ptr" "ffi-f64-dot-ptr"
+    "ffi-copy-at" "ffi-crc32" "ffi-crc32c" "ffi-crc32c-update" "ffi-ext-bytes-wrap" "ffi-f64-dot-norm-ptr" "ffi-f64-dot-ptr"
     "ffi-find-byte" "ffi-find-json-special" "ffi-free-buf"
     "ffi-handle-free" "ffi-handle-get" "ffi-handle-new" "ffi-handle-poison" "ffi-handle-put" "ffi-handle-set"
     "ffi-handle-take" "ffi-handle-valid-p"
