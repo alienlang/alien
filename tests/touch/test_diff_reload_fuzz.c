@@ -819,6 +819,20 @@ static void test_amdp_malformed_and_scale(const uint8_t *base, size_t l_base,
         CHECK_EQ(am_bc_apply_delta(cb, cbl, cd, cdl, out, AM_BC_MAX_BYTES, &ol), AM_ERR_INVALID);
         free(cb);
     }
+
+    /* Mixed-error AMDP precedence: bad UTF-8 > bad const, OOM > bad const, and bad const leaves out untouched */
+    uint8_t mix[AM_AMDP_HDR_SIZE + 17U];
+    memset(mix, 0, sizeof(mix)); amdp_hdr_init(mix, base, l_base, base, l_base, 0);
+    am_wr_u32(mix + 72, 1U); am_wr_u32(mix + 76, 1U); mix[AM_AMDP_HDR_SIZE] = 99U;
+    am_wr_u32(mix + AM_AMDP_HDR_SIZE + 12U, 1U); mix[AM_AMDP_HDR_SIZE + 16U] = 0xFFU;
+    memset(out, 0x5A, 64);
+    CHECK_EQ(am_bc_apply_delta(base, l_base, mix, sizeof(mix), out, AM_BC_MAX_BYTES, &ol), AM_ERR_UTF8);
+    CHECK_EQ(out[0], 0x5A);
+    mix[AM_AMDP_HDR_SIZE + 16U] = 'a';
+    CHECK_EQ(am_bc_apply_delta(base, l_base, mix, sizeof(mix), out, 0U, &ol), AM_ERR_OOM);
+    CHECK_EQ(out[0], 0x5A);
+    CHECK_EQ(am_bc_apply_delta(base, l_base, mix, sizeof(mix), out, AM_BC_MAX_BYTES, &ol), AM_ERR_INVALID);
+    CHECK_EQ(out[0], 0x5A);
 }
 
 static void test_amdp_apply_delta(void) {
