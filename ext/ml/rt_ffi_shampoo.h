@@ -76,9 +76,13 @@ typedef struct {
     rt_cuda_shampoo_state_t *state;
 } FfiShampooStateEntry;
 
-static FfiShampooCuEntry *g_ffi_shampoo_cus = NULL;
-static size_t g_ffi_shampoo_cus_len = 0;
-static size_t g_ffi_shampoo_cus_cap = 0;
+typedef struct {
+    void *data;
+    size_t len;
+    size_t cap;
+} FfiSidTable;
+
+static FfiSidTable g_ffi_shampoo_cus = { NULL, 0, 0 };
 
 static FfiShampooStateEntry *g_ffi_shampoo_states = NULL;
 static size_t g_ffi_shampoo_states_cap = 0;
@@ -112,11 +116,47 @@ static int32_t ffi_shampoo_map_status(rt_shampoo_status_t status, const char *op
 }
 
 /* Looks up the borrowed-context rt_cuda_shampoo_t for session sid (caller holds g_ffi_mu). */
-static rt_cuda_shampoo_t *ffi_shampoo_cu_find(uint64_t sid) {
-    for (size_t i = 0; i < g_ffi_shampoo_cus_len; ++i) {
-        if (g_ffi_shampoo_cus[i].sid == sid) return g_ffi_shampoo_cus[i].cu;
+/* Shared linear session-keyed registry helpers (every entry struct begins with uint64_t sid). */
+static void *ffi_sid_table_find(const FfiSidTable *t, size_t stride, uint64_t sid) {
+    uint8_t *p = (uint8_t *)t->data;
+    for (size_t i = 0; i < t->len; ++i) {
+        uint64_t cur;
+        memcpy(&cur, p + i * stride, sizeof(cur));
+        if (cur == sid) return p + i * stride;
     }
     return NULL;
+}
+
+static void *ffi_sid_table_get_or_alloc(FfiSidTable *t, size_t stride, uint64_t sid) {
+    void *ex = ffi_sid_table_find(t, stride, sid);
+    if (ex != NULL) return ex;
+    if (t->len == t->cap) {
+        size_t nc = t->cap ? t->cap * 2u : 4u;
+        if (nc < t->cap || nc > SIZE_MAX / stride) return NULL;
+        void *grown = realloc(t->data, nc * stride);
+        if (grown == NULL) return NULL;
+        t->data = grown;
+        t->cap = nc;
+    }
+    uint8_t *slot = (uint8_t *)t->data + (t->len++) * stride;
+    memset(slot, 0, stride);
+    memcpy(slot, &sid, sizeof(sid));
+    return slot;
+}
+
+static void ffi_sid_table_free_if_empty(FfiSidTable *t) {
+    if (t->len == 0 && t->data != NULL) { free(t->data); t->data = NULL; t->cap = 0; }
+}
+
+static inline int32_t ffi_common_check_cu_launch_apis(const RtState *st, const char *op) {
+    if (!st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction || !st->cu.cuLaunchKernel)
+        return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_CUDA %s requires CUDA driver module/launch APIs", op);
+    return RT_FFI_OK;
+}
+
+static rt_cuda_shampoo_t *ffi_shampoo_cu_find(uint64_t sid) {
+    FfiShampooCuEntry *e = (FfiShampooCuEntry *)ffi_sid_table_find(&g_ffi_shampoo_cus, sizeof(*e), sid);
+    return e ? e->cu : NULL;
 }
 
 /* Closes a single borrowed-context rt_cuda_shampoo_t without closing st->cu's context, stream, or dl handle. */
@@ -161,15 +201,6 @@ static int32_t ffi_shampoo_cu_ensure(RtState *st, uint64_t sid, rt_cuda_shampoo_
         return ffi_fail(RT_FFI_E_UNSUPPORTED,
                         "ERR_UNSUPPORTED_BACKEND shampoo CUDA kernels require sm_80+ (got sm_%d0)", major);
     }
-    if (g_ffi_shampoo_cus_len == g_ffi_shampoo_cus_cap) {
-        size_t ncap = g_ffi_shampoo_cus_cap ? g_ffi_shampoo_cus_cap * 2u : 8u;
-        FfiShampooCuEntry *nb = (FfiShampooCuEntry *)realloc(g_ffi_shampoo_cus, ncap * sizeof(*nb));
-        if (nb == NULL) {
-            return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to grow shampoo CUDA context registry");
-        }
-        g_ffi_shampoo_cus = nb;
-        g_ffi_shampoo_cus_cap = ncap;
-    }
     rt_cuda_shampoo_t *cu = (rt_cuda_shampoo_t *)calloc(1, sizeof(*cu));
     if (cu == NULL) {
         return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate shampoo CUDA context");
@@ -209,19 +240,20 @@ static int32_t ffi_shampoo_cu_ensure(RtState *st, uint64_t sid, rt_cuda_shampoo_
     static const char *const k_names[RT_SH_NKERNELS] = { RT_SH_KERNEL_NAMES };
     for (unsigned i = 0; i < RT_SH_NKERNELS; ++i) {
         if (cu->cuModuleGetFunction(&cu->fn[i], cu->module, k_names[i]) != CUDA_SUCCESS) {
-            cu->cuModuleUnload(cu->module);
-            free(cu);
+            cu->cuModuleUnload(cu->module); free(cu);
             return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA failed to resolve shampoo kernel %s", k_names[i]);
         }
     }
     if (cu->cuMemAlloc_v2(&cu->reduce, (RT_SHAMPOO_REDUCTION_BLOCKS + 2u) * sizeof(double)) != CUDA_SUCCESS) {
-        cu->cuModuleUnload(cu->module);
-        free(cu);
+        cu->cuModuleUnload(cu->module); free(cu);
         return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate shampoo reduction scratch");
     }
-    g_ffi_shampoo_cus[g_ffi_shampoo_cus_len].sid = sid;
-    g_ffi_shampoo_cus[g_ffi_shampoo_cus_len].cu = cu;
-    g_ffi_shampoo_cus_len++;
+    FfiShampooCuEntry *ent = (FfiShampooCuEntry *)ffi_sid_table_get_or_alloc(&g_ffi_shampoo_cus, sizeof(*ent), sid);
+    if (ent == NULL) {
+        (void)cu->cuMemFree_v2(cu->reduce); cu->cuModuleUnload(cu->module); free(cu);
+        return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to grow shampoo CUDA context registry");
+    }
+    ent->cu = cu;
     *out_cu = cu;
     return RT_FFI_OK;
 }
@@ -251,31 +283,28 @@ static void ffi_shampoo_cleanup_session(RtState *st, uint64_t sid, bool cuda_aba
         g_ffi_shampoo_states_cap = 0;
     }
     /* Then release the session's lazy CUDA shampoo context, if any. */
+    FfiShampooCuEntry *cus = (FfiShampooCuEntry *)g_ffi_shampoo_cus.data;
     size_t keep = 0;
-    for (size_t i = 0; i < g_ffi_shampoo_cus_len; ++i) {
-        if (g_ffi_shampoo_cus[i].sid == sid) {
-            rt_cuda_shampoo_t *cu = g_ffi_shampoo_cus[i].cu;
+    for (size_t i = 0; i < g_ffi_shampoo_cus.len; ++i) {
+        if (cus[i].sid == sid) {
+            rt_cuda_shampoo_t *cu = cus[i].cu;
             if (!cuda_abandoned && cu != NULL && st != NULL && st->is_cuda) {
                 cu->stream = st->cu.stream;
             }
             ffi_shampoo_cu_close_one(cu, cuda_abandoned);
             continue;
         }
-        g_ffi_shampoo_cus[keep++] = g_ffi_shampoo_cus[i];
+        cus[keep++] = cus[i];
     }
-    g_ffi_shampoo_cus_len = keep;
-    if (g_ffi_shampoo_cus_len == 0 && g_ffi_shampoo_cus != NULL) {
-        free(g_ffi_shampoo_cus);
-        g_ffi_shampoo_cus = NULL;
-        g_ffi_shampoo_cus_cap = 0;
-    }
+    g_ffi_shampoo_cus.len = keep;
+    ffi_sid_table_free_if_empty(&g_ffi_shampoo_cus);
 }
 
 /* Drops inherited Shampoo state pointers in a fork() child (called from ffi_atfork_child). */
 static void ffi_shampoo_fork_reset(void) {
-    g_ffi_shampoo_cus = NULL;
-    g_ffi_shampoo_cus_len = 0;
-    g_ffi_shampoo_cus_cap = 0;
+    g_ffi_shampoo_cus.data = NULL;
+    g_ffi_shampoo_cus.len = 0;
+    g_ffi_shampoo_cus.cap = 0;
     g_ffi_shampoo_states = NULL;
     g_ffi_shampoo_states_cap = 0;
     g_ffi_shampoo_states_live = 0;
@@ -343,6 +372,36 @@ static int32_t ffi_shampoo_check_session(RtState *st, const char *op) {
     return RT_FFI_OK;
 }
 
+/* Shared slot backing validator and overlap helper used by rt_ffi_{shampoo,dist,swish_ln,sm90a_wgmma,fp8_lt}.h. */
+static int32_t ffi_common_validate_backing(const RtSlot *s, const char *pfx, const char *name) {
+    size_t eb = rt_dtype_size(s->dtype);
+    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
+        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s has malformed tensor backing", pfx, name);
+    }
+    if (s->nbytes > 0) {
+        if (s->is_cuda) {
+            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 || s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
+                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s misaligned or null CUDA buffer", pfx, name);
+            }
+        } else {
+            uintptr_t p = (uintptr_t)s->host_ptr;
+            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
+                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s misaligned or null host buffer", pfx, name);
+            }
+        }
+    }
+    return RT_FFI_OK;
+}
+
+static inline bool ffi_common_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b || a->nbytes == 0 || b->nbytes == 0 || a->is_cuda != b->is_cuda) return false;
+    uint64_t a0 = a->is_cuda ? (uint64_t)a->dev_ptr : (uint64_t)(uintptr_t)a->host_ptr;
+    uint64_t b0 = b->is_cuda ? (uint64_t)b->dev_ptr : (uint64_t)(uintptr_t)b->host_ptr;
+    if (a0 == 0 || b0 == 0) return false;
+    return (a0 <= b0) ? (b0 - a0 < (uint64_t)a->nbytes) : (a0 - b0 < (uint64_t)b->nbytes);
+}
+
 /* Resolves and validates one tensor handle on st (no mmap, no kv_pool, no Metal, backend match, aligned). */
 static int32_t ffi_shampoo_lookup_tensor(RtState *st, uint64_t h, const char *role, bool mutable_slot,
                                          RtSlot **out_slot) {
@@ -366,32 +425,18 @@ static int32_t ffi_shampoo_lookup_tensor(RtState *st, uint64_t h, const char *ro
     if (mutable_slot && rt_slot_is_readonly(s)) {
         return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG %s: tensor is read-only", role);
     }
-    size_t elem = rt_dtype_size(s->dtype);
-    if (elem == 0) {
+    if (rt_dtype_size(s->dtype) == 0) {
         return ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: unknown tensor dtype", role);
     }
-    if (s->nbytes > 0) {
-        uint64_t addr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
-        if (addr == 0) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: tensor has NULL backing storage", role);
-        }
-        if (elem > 1 && (addr % (uint64_t)elem) != 0) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: misaligned tensor storage", role);
-        }
-    }
+    int32_t brc = ffi_common_validate_backing(s, "shampoo", role);
+    if (brc != RT_FFI_OK) return brc;
     *out_slot = s;
     return RT_FFI_OK;
 }
 
 /* Returns true when two live tensor handles identify the same handle or overlapping byte ranges. */
-static bool ffi_shampoo_slots_alias(uint64_t ha, const RtSlot *sa, uint64_t hb, const RtSlot *sb) {
-    if (ha == hb) return true;
-    if (sa == NULL || sb == NULL || sa->nbytes == 0 || sb->nbytes == 0) return false;
-    if (sa->is_cuda != sb->is_cuda) return false;
-    uint64_t a = sa->is_cuda ? (uint64_t)sa->dev_ptr : (uint64_t)(uintptr_t)sa->host_ptr;
-    uint64_t b = sb->is_cuda ? (uint64_t)sb->dev_ptr : (uint64_t)(uintptr_t)sb->host_ptr;
-    if (a == 0 || b == 0) return false;
-    return (a <= b) ? (b - a < (uint64_t)sa->nbytes) : (a - b < (uint64_t)sb->nbytes);
+static inline bool ffi_shampoo_slots_alias(uint64_t ha, const RtSlot *sa, uint64_t hb, const RtSlot *sb) {
+    return ha == hb || ffi_common_slots_overlap(sa, sb);
 }
 
 /* Verifies that all n active handles/slots are pairwise distinct and non-overlapping. */
@@ -1535,7 +1580,7 @@ static int rt_ffi_shampoo_selftest(void) {
     }
 
     sh_st_chk(g_ffi_shampoo_states_live == 0 && g_ffi_shampoo_states == NULL &&
-                  g_ffi_shampoo_cus_len == 0 && g_ffi_shampoo_cus == NULL,
+                  g_ffi_shampoo_cus.len == 0 && g_ffi_shampoo_cus.data == NULL,
               "all shampoo registries empty and freed");
     if (g_sh_st_fail == 0) {
         printf("[PASS] rt_ffi_shampoo selftest\n");

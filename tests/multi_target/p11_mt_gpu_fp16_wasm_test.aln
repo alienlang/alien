@@ -776,10 +776,17 @@
            (_wc (write-file csrc (cat (p11-vk-harness-part1) (p11-vk-harness-part2) (p11-vk-harness-part3))))
            (exe (cat tmp "/p11_vk_harness"))
            (spv-dir (cat tmp "/spv15"))
+           (gen-dir (cat tmp "/vk_gen"))
            (_md (sh/mkdir-p spv-dir))
+           (_gd (sh/mkdir-p gen-dir))
+           (em (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                              "--only" "vulkan-spirv" "--out-dir" gen-dir)))
+           (s-em (p11-check st "Emit Pure-Alien SPIR-V overlay (rt_vulkan_spirv_gen.h)"
+                   (fx= (nth 0 em) 0) (s/trunc (nth 2 em) 400 "...")))
            (b (p11-run (list cc "-std=c99" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                             "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir)
                              "-Iext/ml" csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" "-o" exe "-ldl" "-lm")))
-           (s0 (p11-check st "Vulkan C99 -Wall -Wextra -Werror harness build (rt_vulkan_ops.c + rt_vulkan_dispatch.c)"
+           (s0 (p11-check s-em "Vulkan C99 -Wall -Wextra -Werror harness build (rt_vulkan_ops.c + rt_vulkan_dispatch.c)"
                  (fx= (nth 0 b) 0) (s/trunc (nth 2 b) 400 "..."))))
       (if (not (fx= (nth 0 b) 0))
         s0

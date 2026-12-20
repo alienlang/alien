@@ -72,74 +72,37 @@ typedef struct {
     RtSm90WgmmaState cu;
 } FfiWgmmaEntry;
 
-static FfiWgmmaEntry *g_ffi_wgmma = NULL;
-static size_t g_ffi_wgmma_len = 0;
-static size_t g_ffi_wgmma_cap = 0;
+static FfiSidTable g_ffi_wgmma = { NULL, 0, 0 };
 
 static FfiWgmmaEntry *ffi_wgmma_find(uint64_t sid) {
-    for (size_t i = 0; i < g_ffi_wgmma_len; ++i) {
-        if (g_ffi_wgmma[i].sid == sid) return &g_ffi_wgmma[i];
-    }
-    return NULL;
+    return (FfiWgmmaEntry *)ffi_sid_table_find(&g_ffi_wgmma, sizeof(FfiWgmmaEntry), sid);
 }
 
 static FfiWgmmaEntry *ffi_wgmma_get_or_alloc(uint64_t sid) {
-    FfiWgmmaEntry *e = ffi_wgmma_find(sid);
-    if (e != NULL) return e;
-    if (g_ffi_wgmma_len == g_ffi_wgmma_cap) {
-        size_t new_cap = g_ffi_wgmma_cap ? g_ffi_wgmma_cap * 2u : 4u;
-        if (new_cap < g_ffi_wgmma_cap || new_cap > SIZE_MAX / sizeof(*g_ffi_wgmma)) return NULL;
-        FfiWgmmaEntry *grown = realloc(g_ffi_wgmma, new_cap * sizeof(*grown));
-        if (grown == NULL) return NULL;
-        g_ffi_wgmma = grown;
-        g_ffi_wgmma_cap = new_cap;
-    }
-    e = &g_ffi_wgmma[g_ffi_wgmma_len++];
-    memset(e, 0, sizeof(*e));
-    e->sid = sid;
-    return e;
+    return (FfiWgmmaEntry *)ffi_sid_table_get_or_alloc(&g_ffi_wgmma, sizeof(FfiWgmmaEntry), sid);
 }
 
 /* Releases session-owned WGMMA CUDA modules (caller holds g_ffi_mu). */
 static void ffi_wgmma_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned) {
-    if (g_ffi_wgmma_len == 0) {
-        if (g_ffi_wgmma != NULL) {
-            free(g_ffi_wgmma);
-            g_ffi_wgmma = NULL;
-            g_ffi_wgmma_cap = 0;
-        }
-        return;
-    }
+    if (g_ffi_wgmma.len == 0) { ffi_sid_table_free_if_empty(&g_ffi_wgmma); return; }
+    FfiWgmmaEntry *ents = (FfiWgmmaEntry *)g_ffi_wgmma.data;
     size_t keep = 0;
-    for (size_t i = 0; i < g_ffi_wgmma_len; ++i) {
-        FfiWgmmaEntry *e = &g_ffi_wgmma[i];
-        if (e->sid != sid) {
-            if (keep != i) g_ffi_wgmma[keep] = *e;
-            keep++;
-            continue;
-        }
+    for (size_t i = 0; i < g_ffi_wgmma.len; ++i) {
+        FfiWgmmaEntry *e = &ents[i];
+        if (e->sid != sid) { if (keep != i) ents[keep] = *e; keep++; continue; }
         if (!cuda_abandoned && st != NULL && st->is_cuda && st->cu.loaded) {
-            if (e->cu.initialized) {
-                rt_cuda_sm90a_wgmma_free(st, &e->cu);
-            }
-        } else if (e->cu.cu_lib != NULL) {
-            dlclose(e->cu.cu_lib);
-            e->cu.cu_lib = NULL;
-        }
+            if (e->cu.initialized) rt_cuda_sm90a_wgmma_free(st, &e->cu);
+        } else if (e->cu.cu_lib != NULL) { dlclose(e->cu.cu_lib); e->cu.cu_lib = NULL; }
     }
-    g_ffi_wgmma_len = keep;
-    if (g_ffi_wgmma_len == 0) {
-        free(g_ffi_wgmma);
-        g_ffi_wgmma = NULL;
-        g_ffi_wgmma_cap = 0;
-    }
+    g_ffi_wgmma.len = keep;
+    ffi_sid_table_free_if_empty(&g_ffi_wgmma);
 }
 
 /* Resets registry pointers in a fork() child without touching parent memory or CUDA handles. */
 static void ffi_wgmma_fork_reset(void) {
-    g_ffi_wgmma = NULL;
-    g_ffi_wgmma_len = 0;
-    g_ffi_wgmma_cap = 0;
+    g_ffi_wgmma.data = NULL;
+    g_ffi_wgmma.len = 0;
+    g_ffi_wgmma.cap = 0;
 }
 
 /* Ensures CUDA PTX modules are loaded for session sid; never loads during capture, and once
@@ -155,10 +118,8 @@ static int32_t ffi_wgmma_ensure_cu(RtState *st, uint64_t sid, bool capturing,
         return ffi_fail(RT_FFI_E_UNSUPPORTED,
                         "ERR_CAPTURE wgmma PTX modules not loaded; call alien_ml_ffi_wgmma_prepare before capture");
     }
-    if (!st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction ||
-        !st->cu.cuLaunchKernel) {
-        return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_CUDA wgmma requires CUDA driver module/launch APIs");
-    }
+    int32_t arc = ffi_common_check_cu_launch_apis(st, "wgmma");
+    if (arc != RT_FFI_OK) return arc;
     e = ffi_wgmma_get_or_alloc(sid);
     if (e == NULL) {
         return ffi_fail(RT_FFI_E_OOM, "ERR_OOM wgmma failed to allocate session entry");
@@ -175,95 +136,26 @@ static int32_t ffi_wgmma_ensure_cu(RtState *st, uint64_t sid, bool capturing,
  * Bit-exact OFP8 E4M3FN codecs & scalar math helpers for CPU references
  * ------------------------------------------------------------------------- */
 
-/* Bit-exact match to _sw_e4m3_to_f32 in ptx_sm90a_wgmma.py and Hopper/Ada HW E4M3FN decode. */
-static inline float ffi_wgmma_e4m3_to_f32(uint8_t b) {
-    uint32_t sign = ((uint32_t)(b & 0x80u)) << 24;
-    uint32_t e = ((uint32_t)(b & 0x78u)) >> 3;
-    uint32_t m = (uint32_t)(b & 0x07u);
-    uint32_t bits;
-    if (e == 15u && m == 7u) {
-        bits = 0x7fc00000u; /* canonical qNaN */
-    } else if (e > 0u) {
-        bits = sign | ((e + 120u) << 23) | (m << 20);
-    } else if (m == 0u) {
-        bits = sign;
-    } else {
-        /* Subnormal m in 1..7: value = m * 2^-9 */
-        uint32_t shift = (m >= 4u) ? 1u : ((m >= 2u) ? 2u : 3u);
-        uint32_t ef = 121u - shift;
-        uint32_t mf = (m << shift) & 0x07u;
-        bits = sign | (ef << 23) | (mf << 20);
-    }
-    float out;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
-/* Bit-exact match to _sw_f32_to_e4m3 in ptx_sm90a_wgmma.py and sm_89/sm_90a cvt.rn.satfinite.e4m3x2.f32. */
-static inline uint8_t ffi_wgmma_f32_to_e4m3(float src) {
-    uint32_t t0;
-    memcpy(&t0, &src, sizeof(t0));
-    uint32_t sign = (t0 & 0x80000000u) >> 24;
-    uint32_t mag = t0 & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0x7fu; /* canonical NaN */
-    uint32_t exp = mag >> 23;
-    uint32_t frac = mag & 0x007fffffu;
-    uint32_t dst;
-    if (mag < 0x3c800000u) {
-        if (exp < 117u) {
-            dst = 0u;
-        } else {
-            uint32_t sig = frac | 0x00800000u;
-            uint32_t shift = 141u - exp; /* 21..24 */
-            dst = sig >> shift;
-            uint32_t rem = sig << (32u - shift);
-            if (rem > 0x80000000u || (rem == 0x80000000u && (dst & 1u))) dst++;
-        }
-    } else if (exp >= 136u) {
-        dst = 0x7eu;
-    } else {
-        dst = ((exp - 120u) << 3) | (frac >> 20);
-        uint32_t tail = (frac & 0x000fffffu) + (dst & 1u);
-        if (tail > 0x00080000u) dst++;
-    }
-    if (dst > 0x7eu) dst = 0x7eu;
-    return (uint8_t)(dst | sign);
-}
-
 static inline double ffi_wgmma_load_val(const void *ptr, int64_t idx, RtSm90Dtype dt) {
-    if (dt == RT_SM90_DT_E4M3) return (double)ffi_wgmma_e4m3_to_f32(((const uint8_t *)ptr)[idx]);
+    if (dt == RT_SM90_DT_E4M3) return (double)ffi_ofp8_e4m3_to_f32(((const uint8_t *)ptr)[idx]);
     if (dt == RT_SM90_DT_F32) return (double)((const float *)ptr)[idx];
     return (double)rt_bf16_to_f32(((const uint16_t *)ptr)[idx]);
 }
 
 static inline void ffi_wgmma_store_val(void *ptr, int64_t idx, double v, RtSm90Dtype dt) {
     float fv = (float)v;
-    if (dt == RT_SM90_DT_E4M3) {
-        ((uint8_t *)ptr)[idx] = ffi_wgmma_f32_to_e4m3(fv);
-    } else if (dt == RT_SM90_DT_F32) {
-        ((float *)ptr)[idx] = fv;
-    } else {
-        ((uint16_t *)ptr)[idx] = rt_f32_to_bf16(fv);
-    }
-}
-
-static inline double ffi_wgmma_sigmoid_d(double x) {
-    if (isnan(x)) return x;
-    if (x < -88.0) return 0.0;
-    if (x >= 0.0) return 1.0 / (1.0 + exp(-x));
-    double e = exp(x);
-    return e / (1.0 + e);
+    if (dt == RT_SM90_DT_E4M3) ((uint8_t *)ptr)[idx] = ffi_swish_ln_f32_to_e4m3(fv);
+    else if (dt == RT_SM90_DT_F32) ((float *)ptr)[idx] = fv;
+    else ((uint16_t *)ptr)[idx] = rt_f32_to_bf16(fv);
 }
 
 static inline double ffi_wgmma_apply_epilogue(double y, uint32_t ep) {
     if (ep == RT_FFI_WGMMA_EP_NONE) return y;
     /* NaN-propagating like the GPU epilogue's max.NaN.f32 (sm_90a / sm_89 / sm_80), so CPU and CUDA sessions agree. */
     if (ep == RT_FFI_WGMMA_EP_RELU) return (y > 0.0 || isnan(y)) ? y : 0.0;
-    if (ep == RT_FFI_WGMMA_EP_SILU) return y * ffi_wgmma_sigmoid_d(y);
+    if (ep == RT_FFI_WGMMA_EP_SILU) return y * ffi_common_sigmoid_d(y);
     /* Tanh-approx GELU: x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 * x^3)) */
-    const double k_two_sqrt_2_over_pi = 1.5957691216057308;
-    double inner = k_two_sqrt_2_over_pi * (y + 0.044715 * y * y * y);
-    return y * ffi_wgmma_sigmoid_d(inner);
+    return y * ffi_common_sigmoid_d(1.5957691216057308 * (y + 0.044715 * y * y * y));
 }
 
 static inline void ffi_wgmma_clamp_range(const int32_t *offs, int64_t idx, int64_t total,
@@ -284,90 +176,7 @@ static inline void ffi_wgmma_clamp_range(const int32_t *offs, int64_t idx, int64
  * Slot validation, disjointness, and cache invalidation helpers
  * ------------------------------------------------------------------------- */
 
-static int32_t ffi_wgmma_lookup_slot(RtState *st, uint64_t h, bool required,
-                                     const char *name, RtSlot **out_slot) {
-    *out_slot = NULL;
-    if (h == 0) {
-        if (required) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma missing required %s handle", name);
-        }
-        return RT_FFI_OK;
-    }
-    RtSlot *s = rt_lookup_handle(st, h);
-    if (s == NULL) {
-        return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE wgmma stale %s handle", name);
-    }
-    if (s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool || s->is_metal) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma %s rejects mmap, kv_pool, or Metal tensors", name);
-    }
-    if (s->is_cuda != st->is_cuda) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma %s backend mismatch", name);
-    }
-    size_t eb = rt_dtype_size(s->dtype);
-    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
-        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma %s has malformed tensor backing", name);
-    }
-    if (s->nbytes > 0) {
-        if (s->is_cuda) {
-            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 || s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma %s misaligned or null CUDA buffer", name);
-            }
-        } else {
-            uintptr_t p = (uintptr_t)s->host_ptr;
-            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma %s misaligned or null host buffer", name);
-            }
-        }
-    }
-    *out_slot = s;
-    return RT_FFI_OK;
-}
-
-static bool ffi_wgmma_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b || a->nbytes == 0 || b->nbytes == 0) return false;
-    if (a->is_cuda) {
-        uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + a->nbytes;
-        uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + b->nbytes;
-        return a0 < b1 && b0 < a1;
-    }
-    uintptr_t a0 = (uintptr_t)a->host_ptr, a1 = a0 + a->nbytes;
-    uintptr_t b0 = (uintptr_t)b->host_ptr, b1 = b0 + b->nbytes;
-    return a0 < b1 && b0 < a1;
-}
-
-/* Rejects any non-empty writable output overlapping any other non-empty input or output. */
-static int32_t ffi_wgmma_check_disjoint(RtSlot *const *slots, const uint64_t *handles,
-                                        unsigned count, uint32_t write_mask, const char *op) {
-    for (unsigned i = 0; i < count; ++i) {
-        if (!slots[i] || slots[i]->nbytes == 0) continue;
-        for (unsigned j = i + 1; j < count; ++j) {
-            if (!slots[j] || slots[j]->nbytes == 0) continue;
-            if ((write_mask & ((1u << i) | (1u << j))) == 0u) continue;
-            if (handles[i] == handles[j] || ffi_wgmma_slots_overlap(slots[i], slots[j])) {
-                return ffi_fail(RT_FFI_E_INVAL,
-                                "ERR_INVALID_ARG %s writable output overlaps another operand", op);
-            }
-        }
-    }
-    return RT_FFI_OK;
-}
-
-static void ffi_wgmma_invalidate_writes(RtState *st, RtSlot *const *slots, const uint64_t *handles,
-                                        unsigned count, uint32_t write_mask) {
-    bool any_written = false;
-    bool any_external_cpu = false;
-    for (unsigned i = 0; i < count; ++i) {
-        if ((write_mask & (1u << i)) == 0u || !slots[i] || slots[i]->nbytes == 0) continue;
-        any_written = true;
-        if (!st->is_cuda) {
-            rt_wpack_invalidate_slot(st, handles[i], slots[i]->host_ptr);
-            if (slots[i]->is_external) any_external_cpu = true;
-        }
-    }
-    if (any_written) ht_dense_invalidate(st);
-    if (any_external_cpu) rt_wpack_release_state(st);
-}
+/* Reuses ffi_swish_ln_check_disjoint / ffi_swish_ln_invalidate_writes from rt_ffi_swish_ln.h. */
 
 /* -------------------------------------------------------------------------
  * Double-precision CPU Reference Implementations (P1 Jagged Attn & P1.5 Grouped GEMM)
@@ -457,7 +266,7 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
                                    ffi_wgmma_load_val(sk->host_ptr, kv_off + d, in_dt);
                         }
                         double s = dot * d_eff;
-                        double p = s * ffi_wgmma_sigmoid_d(s);
+                        double p = s * ffi_common_sigmoid_d(s);
                         for (int64_t d = 0; d < D; ++d) {
                             acc[d] += p * ffi_wgmma_load_val(sv->host_ptr, kv_off + d, in_dt);
                         }
@@ -677,7 +486,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
 
     RtSlot *slots[A_COUNT] = {0};
     for (unsigned i = 0; i < A_COUNT; ++i) {
-        rc = ffi_wgmma_lookup_slot(st, handles[i], i != A_LSE, names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], i != A_LSE, "wgmma", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
     }
 
@@ -726,7 +535,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd lse numel != H*total_q"));
     }
 
-    rc = ffi_wgmma_check_disjoint(slots, handles, A_COUNT, write_mask, "wgmma_jagged_attn_fwd");
+    rc = ffi_swish_ln_check_disjoint(slots, handles, A_COUNT, write_mask, "wgmma_jagged_attn_fwd");
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 
     if (desc->B == 0 || desc->total_q == 0 || desc->max_q == 0) {
@@ -743,7 +552,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
             desc->H, desc->H_kv, (int)desc->head_dim,
             desc->eff_scale, desc->out_scale, desc->mode);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
-        ffi_wgmma_invalidate_writes(st, slots, handles, A_COUNT, write_mask);
+        ffi_swish_ln_invalidate_writes(st, slots, handles, A_COUNT, write_mask);
         return ffi_leave(RT_FFI_OK);
     }
 
@@ -766,7 +575,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
         return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
                                   "ERR_CUDA wgmma_jagged_attn_fwd launch failed (%d)", (int)cr));
     }
-    ffi_wgmma_invalidate_writes(st, slots, handles, A_COUNT, write_mask);
+    ffi_swish_ln_invalidate_writes(st, slots, handles, A_COUNT, write_mask);
     return ffi_leave(RT_FFI_OK);
 }
 
@@ -840,7 +649,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
     RtSlot *slots[G_COUNT] = {0};
     for (unsigned i = 0; i < G_COUNT; ++i) {
         bool req = (i != G_BIAS && i != G_ALPHA);
-        rc = ffi_wgmma_lookup_slot(st, handles[i], req, names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], req, "wgmma", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
     }
 
@@ -901,7 +710,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm out numel != total_M*N"));
     }
 
-    rc = ffi_wgmma_check_disjoint(slots, handles, G_COUNT, write_mask, "wgmma_grouped_gemm");
+    rc = ffi_swish_ln_check_disjoint(slots, handles, G_COUNT, write_mask, "wgmma_grouped_gemm");
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 
     if (desc->G == 0 || desc->total_M == 0 || desc->N == 0) {
@@ -918,7 +727,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
             desc->G, desc->total_M, desc->K, desc->N,
             desc->ab_scale, desc->out_inv_scale, desc->epilogue);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
-        ffi_wgmma_invalidate_writes(st, slots, handles, G_COUNT, write_mask);
+        ffi_swish_ln_invalidate_writes(st, slots, handles, G_COUNT, write_mask);
         return ffi_leave(RT_FFI_OK);
     }
 
@@ -942,7 +751,7 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
         return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
                                   "ERR_CUDA wgmma_grouped_gemm launch failed (%d)", (int)cr));
     }
-    ffi_wgmma_invalidate_writes(st, slots, handles, G_COUNT, write_mask);
+    ffi_swish_ln_invalidate_writes(st, slots, handles, G_COUNT, write_mask);
     return ffi_leave(RT_FFI_OK);
 }
 

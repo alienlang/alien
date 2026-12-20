@@ -132,8 +132,10 @@
          (bad (p10-forbidden-hit (p10-vk-files)))
          (s0 (p10-check st "Vulkan sources: zero Vulkan SDK / NDK / shaderc / glslang headers, no -lvulkan"
                (fx= (len bad) 0) bad))
+         (spv-aln (read-file "ext/ml/kernels/emit_vulkan_spirv.aln"))
          (need-spv (list "#define RT_SPV_KERNEL_COUNT 15" "\"alien_vk_embed_f32\"" "\"alien_vk_q4_g32_gemv\""
-                         "\"alien_vk_sdpa_f32\"" "rt_spv_body_embed(b)" "rt_spv_body_q4(b)" "rt_spv_body_sdpa(b)"))
+                         "\"alien_vk_sdpa_f32\""))
+         (need-spv-aln (list "body-embed" "body-q4" "body-sdpa"))
          (need-api (list "#define RT_VULKAN_KERNEL_COUNT 15" "rt_vulkan_embed_f32(" "rt_vulkan_q4_g32_gemv("
                          "rt_vulkan_sdpa_f32(" "RT_VULKAN_ID_I64 = 2" "Exact parity with rt_metal_ops.h"))
          (need-imp (list "rt_vulkan_embed_ids_ok(si->map" "RT_SPV_K_EMBED" "RT_SPV_K_Q4_G32_GEMV" "RT_SPV_K_SDPA"
@@ -143,10 +145,11 @@
                            "RtVulkanIdKind must mirror RtMetalIdKind"))
          (need-mtl (list "rt_metal_embed_f32(" "rt_metal_q4_g32_gemv(" "rt_metal_sdpa_strided_f32(")))
     (p10-check s0 "kernel registry, host API, run_job and --device vulkan daemon wiring of embed / q4_g32 / sdpa"
-      (and (p10-all-in spv need-spv) (p10-all-in hdr need-api) (p10-all-in imp need-imp)
+      (and (p10-all-in spv need-spv) (p10-all-in spv-aln need-spv-aln) (p10-all-in hdr need-api) (p10-all-in imp need-imp)
            (p10-all-in disp need-disp) (p10-all-in mdisp need-mdisp) (p10-all-in mtl need-mtl))
-      (cat (p10-first-missing spv need-spv) (p10-first-missing hdr need-api) (p10-first-missing imp need-imp)
-           (p10-first-missing disp need-disp) (p10-first-missing mdisp need-mdisp) (p10-first-missing mtl need-mtl)))))
+      (cat (p10-first-missing spv need-spv) (p10-first-missing spv-aln need-spv-aln) (p10-first-missing hdr need-api)
+           (p10-first-missing imp need-imp) (p10-first-missing disp need-disp) (p10-first-missing mdisp need-mdisp)
+           (p10-first-missing mtl need-mtl)))))
 
 ;; Strict -c compile of one Vulkan source; returns "" on success or the diagnostic.
 (def- p10-cc-one ((cc str) (std str) (extra (list str)) (src str) (obj str)) -> str !exec
@@ -154,14 +157,32 @@
     (if (fx= (nth 0 r) 0) "" (cat cc " " std " " src ": " (s/trunc (nth 2 r) 400 "...")))))
 
 ;; Compile rt_vulkan_ops.c + rt_vulkan_dispatch.c with -std=c99 / -std=c11, plain and -D__ANDROID__.
-(def- p10-cc-matrix ((cc str) (tmp str) (tag str)) -> str !exec
-  (let* ((o (cat tmp "/" tag))
-         (e1 (p10-cc-one cc "-std=c99" nil "ext/ml/rt_vulkan_ops.c" (cat o "_ops99.o")))
-         (e2 (p10-cc-one cc "-std=c99" nil "ext/ml/rt_vulkan_dispatch.c" (cat o "_disp99.o")))
-         (e3 (p10-cc-one cc "-std=c99" (list "-D__ANDROID__") "ext/ml/rt_vulkan_ops.c" (cat o "_ops_and.o")))
-         (e4 (p10-cc-one cc "-std=c99" (list "-D__ANDROID__") "ext/ml/rt_vulkan_dispatch.c" (cat o "_disp_and.o")))
-         (e5 (p10-cc-one cc "-std=c11" (list "-D__ANDROID__") "ext/ml/rt_vulkan_ops.c" (cat o "_ops11_and.o"))))
-    (cat e1 e2 e3 e4 e5)))
+;; Emit the Pure-Alien Vulkan SPIR-V overlay once into tmp/spv_gen; returns "" on success or error text.
+(def- p10-ensure-spirv-gen ((tmp str)) -> str (!fs !exec)
+  (let* ((gen-dir (cat tmp "/spv_gen"))
+         (hdr (cat gen-dir "/rt_vulkan_spirv_gen.h")))
+    (if (sh/file-p hdr)
+      ""
+      (let* ((_mk (sh/mkdir-p gen-dir))
+             (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
+                       ((fx> (len (p10-tool "alien-run")) 0) (p10-tool "alien-run"))
+                       (t "alien-run")))
+             (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" gen-dir "--only" "vulkan-spirv"))))
+        (if (fx= (nth 0 gr) 0) "" (cat (nth 1 gr) (nth 2 gr)))))))
+
+(def- p10-cc-matrix ((cc str) (tmp str) (tag str)) -> str (!fs !exec)
+  (let ((ge (p10-ensure-spirv-gen tmp)))
+    (if (fx> (len ge) 0)
+      ge
+      (let* ((o (cat tmp "/" tag))
+             (spv (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" tmp "/spv_gen")))
+             (e1 (p10-cc-one cc "-std=c99" spv "ext/ml/rt_vulkan_ops.c" (cat o "_ops99.o")))
+             (e2 (p10-cc-one cc "-std=c99" spv "ext/ml/rt_vulkan_dispatch.c" (cat o "_disp99.o")))
+             (e3 (p10-cc-one cc "-std=c99" (cons "-D__ANDROID__" spv) "ext/ml/rt_vulkan_ops.c" (cat o "_ops_and.o")))
+             (e4 (p10-cc-one cc "-std=c99" (cons "-D__ANDROID__" spv) "ext/ml/rt_vulkan_dispatch.c" (cat o "_disp_and.o")))
+             (e5 (p10-cc-one cc "-std=c11" (cons "-D__ANDROID__" spv) "ext/ml/rt_vulkan_ops.c" (cat o "_ops11_and.o"))))
+        (cat e1 e2 e3 e4 e5)))))
 
 ;; Check the -D__ANDROID__ object probes "libvulkan.so" (NUL-terminated) and never "libvulkan.so.1".
 (def- p10-android-probe ((st any) (obj str)) -> any (!io !fs-ro !try)
@@ -173,7 +194,7 @@
       (and has (not dsk) (fx< (string-find b "libMoltenVK" 0) 0)) (cat "has=" (str has) " so.1=" (str dsk)))))
 
 ;; Strict C99 / Android compile matrix for each available C compiler.
-(def- p10-test-c-builds ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs-ro !exec !try)
+(def- p10-test-c-builds ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (if (null ccs)
     (p10-record st "SKIP" "Vulkan C99 / -D__ANDROID__ builds: no C compiler (clang / gcc / cc) found")
     (let* ((cc (car ccs))
@@ -189,18 +210,32 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Build the C driver: driver TU in C11, backend + dispatch TUs in strict C99; returns "" or the diagnostic.
-(def- p10-build-driver ((cc str) (tmp str) (exe str)) -> str !exec
-  (let* ((fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"))
-         (d (p10-run (append (list cc "-std=c11") fl (list "-c" "tests/multi_target/fixtures/p10_vulkan_llm_driver.c"
-                                                           "-o" (cat tmp "/p10drv.o")))))
-         (o (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/p10ops.o")))))
-         (p (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o")))))
+(def- p10-build-driver ((cc str) (tmp str) (exe str)) -> str (!fs !exec)
+  (let* ((gen-dir (cat tmp "/spv_gen"))
+         (_mk (sh/mkdir-p gen-dir))
+         (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
+                   ((fx> (len (p10-tool "alien-run")) 0) (p10-tool "alien-run"))
+                   (t "alien-run")))
+         (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                            "--out-dir" gen-dir "--only" "vulkan-spirv")))
+         (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                   "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir) "-I." "-Iext/ml"))
+         (d (if (fx= (nth 0 gr) 0)
+              (p10-run (append (list cc "-std=c11") fl (list "-c" "tests/multi_target/fixtures/p10_vulkan_llm_driver.c"
+                                                             "-o" (cat tmp "/p10drv.o"))))
+              gr))
+         (o (if (fx= (nth 0 gr) 0)
+              (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/p10ops.o"))))
+              gr))
+         (p (if (fx= (nth 0 gr) 0)
+              (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o"))))
+              gr))
          (l (if (and (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
               (p10-run (list cc (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") "-o" exe "-ldl" "-lm"))
               (list 1 "" ""))))
     (if (fx= (nth 0 l) 0)
       ""
-      (s/trunc (cat (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
+      (s/trunc (cat (nth 2 gr) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
 
 ;; Lines of out that start with prefix (after leading blanks).
 (def- p10-lines-with ((lines (list str)) (prefix str) (acc (list str))) -> (list str)

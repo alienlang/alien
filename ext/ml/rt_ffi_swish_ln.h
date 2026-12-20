@@ -66,82 +66,44 @@ typedef struct {
     size_t retired_cap;
 } FfiSwishLnEntry;
 
-static FfiSwishLnEntry *g_ffi_swish_ln = NULL;
-static size_t g_ffi_swish_ln_len = 0;
-static size_t g_ffi_swish_ln_cap = 0;
+static FfiSidTable g_ffi_swish_ln = { NULL, 0, 0 };
 
 static FfiSwishLnEntry *ffi_swish_ln_find(uint64_t sid) {
-    for (size_t i = 0; i < g_ffi_swish_ln_len; ++i) {
-        if (g_ffi_swish_ln[i].sid == sid) return &g_ffi_swish_ln[i];
-    }
-    return NULL;
+    return (FfiSwishLnEntry *)ffi_sid_table_find(&g_ffi_swish_ln, sizeof(FfiSwishLnEntry), sid);
 }
 
 static FfiSwishLnEntry *ffi_swish_ln_get_or_alloc(uint64_t sid) {
-    FfiSwishLnEntry *e = ffi_swish_ln_find(sid);
-    if (e != NULL) return e;
-    if (g_ffi_swish_ln_len == g_ffi_swish_ln_cap) {
-        size_t new_cap = g_ffi_swish_ln_cap ? g_ffi_swish_ln_cap * 2u : 4u;
-        if (new_cap < g_ffi_swish_ln_cap || new_cap > SIZE_MAX / sizeof(*g_ffi_swish_ln)) return NULL;
-        FfiSwishLnEntry *grown = realloc(g_ffi_swish_ln, new_cap * sizeof(*grown));
-        if (grown == NULL) return NULL;
-        g_ffi_swish_ln = grown;
-        g_ffi_swish_ln_cap = new_cap;
-    }
-    e = &g_ffi_swish_ln[g_ffi_swish_ln_len++];
-    memset(e, 0, sizeof(*e));
-    e->sid = sid;
-    return e;
+    return (FfiSwishLnEntry *)ffi_sid_table_get_or_alloc(&g_ffi_swish_ln, sizeof(FfiSwishLnEntry), sid);
 }
 
 /* Releases session-owned SwishLN CUDA modules and dwdb scratch (caller holds g_ffi_mu). */
 static void ffi_swish_ln_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned) {
-    if (g_ffi_swish_ln_len == 0) {
-        if (g_ffi_swish_ln != NULL) {
-            free(g_ffi_swish_ln);
-            g_ffi_swish_ln = NULL;
-            g_ffi_swish_ln_cap = 0;
-        }
-        return;
-    }
+    if (g_ffi_swish_ln.len == 0) { ffi_sid_table_free_if_empty(&g_ffi_swish_ln); return; }
+    FfiSwishLnEntry *ents = (FfiSwishLnEntry *)g_ffi_swish_ln.data;
     size_t keep = 0;
-    for (size_t i = 0; i < g_ffi_swish_ln_len; ++i) {
-        FfiSwishLnEntry *e = &g_ffi_swish_ln[i];
-        if (e->sid != sid) {
-            if (keep != i) g_ffi_swish_ln[keep] = *e;
-            keep++;
-            continue;
-        }
+    for (size_t i = 0; i < g_ffi_swish_ln.len; ++i) {
+        FfiSwishLnEntry *e = &ents[i];
+        if (e->sid != sid) { if (keep != i) ents[keep] = *e; keep++; continue; }
         if (!cuda_abandoned && st != NULL && st->is_cuda && st->cu.loaded) {
             if (st->cu.cuMemFree_v2 != NULL) {
                 if (e->part_dg) (void)st->cu.cuMemFree_v2(e->part_dg);
                 if (e->part_db) (void)st->cu.cuMemFree_v2(e->part_db);
-                for (size_t r = 0; r < e->retired_len; ++r) {
+                for (size_t r = 0; r < e->retired_len; ++r)
                     if (e->retired_scratch[r]) (void)st->cu.cuMemFree_v2(e->retired_scratch[r]);
-                }
             }
-            if (e->cu.initialized) {
-                rt_cuda_swish_ln_free(st, &e->cu);
-            }
+            if (e->cu.initialized) rt_cuda_swish_ln_free(st, &e->cu);
         }
         free(e->retired_scratch);
-        e->retired_scratch = NULL;
-        e->retired_len = 0;
-        e->retired_cap = 0;
     }
-    g_ffi_swish_ln_len = keep;
-    if (g_ffi_swish_ln_len == 0) {
-        free(g_ffi_swish_ln);
-        g_ffi_swish_ln = NULL;
-        g_ffi_swish_ln_cap = 0;
-    }
+    g_ffi_swish_ln.len = keep;
+    ffi_sid_table_free_if_empty(&g_ffi_swish_ln);
 }
 
 /* Resets registry pointers in a fork() child without touching parent memory or CUDA handles. */
 static void ffi_swish_ln_fork_reset(void) {
-    g_ffi_swish_ln = NULL;
-    g_ffi_swish_ln_len = 0;
-    g_ffi_swish_ln_cap = 0;
+    g_ffi_swish_ln.data = NULL;
+    g_ffi_swish_ln.len = 0;
+    g_ffi_swish_ln.cap = 0;
 }
 
 /* Ensures CUDA PTX modules are loaded for session sid; never loads during capture. */
@@ -156,10 +118,8 @@ static int32_t ffi_swish_ln_ensure_cu(RtState *st, uint64_t sid, bool capturing,
         return ffi_fail(RT_FFI_E_UNSUPPORTED,
                         "ERR_CAPTURE swish_ln PTX modules not loaded; call alien_ml_ffi_swish_ln_prepare before capture");
     }
-    if (!st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction ||
-        !st->cu.cuLaunchKernel) {
-        return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_CUDA swish_ln requires CUDA driver module/launch APIs");
-    }
+    int32_t arc = ffi_common_check_cu_launch_apis(st, "swish_ln");
+    if (arc != RT_FFI_OK) return arc;
     e = ffi_swish_ln_get_or_alloc(sid);
     if (e == NULL) {
         return ffi_fail(RT_FFI_E_OOM, "ERR_OOM swish_ln failed to allocate session entry");
@@ -264,7 +224,30 @@ static int32_t ffi_swish_ln_ensure_scratch(RtState *st, FfiSwishLnEntry *e,
  * Bit-exact OFP8 (E4M3FN & E5M2) and scalar math helpers for CPU reference
  * ------------------------------------------------------------------------- */
 
-/* Bit-exact match to sm_80 _sw_f32_to_e4m3 and sm_89 cvt.rn.satfinite.e4m3x2.f32. */
+/* Shared bit-exact OFP8 E4M3FN decode used by rt_ffi_swish_ln.h, rt_ffi_sm90a_wgmma.h, and rt_ffi_fp8_lt.h. */
+static inline float ffi_ofp8_e4m3_to_f32(uint8_t b) {
+    uint32_t sign = ((uint32_t)(b & 0x80u)) << 24;
+    uint32_t e = ((uint32_t)(b & 0x78u)) >> 3;
+    uint32_t m = (uint32_t)(b & 0x07u);
+    uint32_t bits;
+    if (e == 15u && m == 7u) {
+        bits = 0x7fc00000u; /* canonical qNaN */
+    } else if (e > 0u) {
+        bits = sign | ((e + 120u) << 23) | (m << 20);
+    } else if (m == 0u) {
+        bits = sign;
+    } else {
+        uint32_t shift = (m >= 4u) ? 1u : ((m >= 2u) ? 2u : 3u);
+        uint32_t ef = 121u - shift;
+        uint32_t mf = (m << shift) & 0x07u;
+        bits = sign | (ef << 23) | (mf << 20);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/* Bit-exact match to sm_80 _sw_f32_to_e4m3 and sm_89+ cvt.rn.satfinite.e4m3x2.f32. */
 static inline uint8_t ffi_swish_ln_f32_to_e4m3(float src) {
     uint32_t t0;
     memcpy(&t0, &src, sizeof(t0));
@@ -343,13 +326,16 @@ static inline void ffi_swish_ln_row_scale_from_amax(uint32_t amax_u32, float fp8
     *out_q_inv = 1.0f / rsc;
 }
 
-static inline float ffi_swish_ln_sigmoid(float h) {
+/* Shared sigmoid helper used by rt_ffi_swish_ln.h, rt_ffi_sm90a_wgmma.h, and rt_ffi_fp8_lt.h. */
+static inline double ffi_common_sigmoid_d(double h) {
     if (isnan(h)) return h;
-    if (h < -88.0f) return 0.0f;
-    if (h >= 0.0f) return (float)(1.0 / (1.0 + exp(-(double)h)));
-    double e = exp((double)h);
-    return (float)(e / (1.0 + e));
+    if (h < -88.0) return 0.0;
+    if (h >= 0.0) return 1.0 / (1.0 + exp(-h));
+    double e = exp(h);
+    return e / (1.0 + e);
 }
+
+static inline float ffi_swish_ln_sigmoid(float h) { return (float)ffi_common_sigmoid_d((double)h); }
 
 static inline float ffi_swish_ln_load(const void *ptr, int64_t idx, bool is_f32) {
     if (is_f32) return ((const float *)ptr)[idx];
@@ -365,56 +351,23 @@ static inline void ffi_swish_ln_store(void *ptr, int64_t idx, float val, bool is
  * Slot validation, disjointness, and cache invalidation helpers
  * ------------------------------------------------------------------------- */
 
-static int32_t ffi_swish_ln_lookup_slot(RtState *st, uint64_t h, bool required,
-                                        const char *name, RtSlot **out_slot) {
+static int32_t ffi_common_lookup_slot(RtState *st, uint64_t h, bool required,
+                                      const char *pfx, const char *name, RtSlot **out_slot) {
     *out_slot = NULL;
     if (h == 0) {
-        if (required) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln missing required %s handle", name);
-        }
+        if (required) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s missing required %s handle", pfx, name);
         return RT_FFI_OK;
     }
     RtSlot *s = rt_lookup_handle(st, h);
-    if (s == NULL) {
-        return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE swish_ln stale %s handle", name);
-    }
-    if (s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool || s->is_metal) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln %s rejects mmap, kv_pool, or Metal tensors", name);
-    }
-    if (s->is_cuda != st->is_cuda) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln %s backend mismatch", name);
-    }
-    size_t eb = rt_dtype_size(s->dtype);
-    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
-        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln %s has malformed tensor backing", name);
-    }
-    if (s->nbytes > 0) {
-        if (s->is_cuda) {
-            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 || s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln %s misaligned or null CUDA buffer", name);
-            }
-        } else {
-            uintptr_t p = (uintptr_t)s->host_ptr;
-            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln %s misaligned or null host buffer", name);
-            }
-        }
-    }
+    if (s == NULL) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE %s stale %s handle", pfx, name);
+    if (s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool || s->is_metal)
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s rejects mmap, kv_pool, or Metal tensors", pfx, name);
+    if (s->is_cuda != st->is_cuda)
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s %s backend mismatch", pfx, name);
+    int32_t rc = ffi_common_validate_backing(s, pfx, name);
+    if (rc != RT_FFI_OK) return rc;
     *out_slot = s;
     return RT_FFI_OK;
-}
-
-static bool ffi_swish_ln_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b || a->nbytes == 0 || b->nbytes == 0) return false;
-    if (a->is_cuda) {
-        uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + a->nbytes;
-        uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + b->nbytes;
-        return a0 < b1 && b0 < a1;
-    }
-    uintptr_t a0 = (uintptr_t)a->host_ptr, a1 = a0 + a->nbytes;
-    uintptr_t b0 = (uintptr_t)b->host_ptr, b1 = b0 + b->nbytes;
-    return a0 < b1 && b0 < a1;
 }
 
 /* Rejects any non-empty writable output overlapping any other non-empty input or output. */
@@ -425,7 +378,7 @@ static int32_t ffi_swish_ln_check_disjoint(RtSlot *const *slots, const uint64_t 
         for (unsigned j = i + 1; j < count; ++j) {
             if (!slots[j] || slots[j]->nbytes == 0) continue;
             if ((write_mask & ((1u << i) | (1u << j))) == 0u) continue;
-            if (handles[i] == handles[j] || ffi_swish_ln_slots_overlap(slots[i], slots[j])) {
+            if (handles[i] == handles[j] || ffi_common_slots_overlap(slots[i], slots[j])) {
                 return ffi_fail(RT_FFI_E_INVAL,
                                 "ERR_INVALID_ARG %s writable output overlaps another operand", op);
             }
@@ -815,7 +768,7 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *handle, const RtFfiSwis
 
     RtSlot *slots[F_COUNT] = {0};
     for (unsigned i = 0; i < F_COUNT; ++i) {
-        rc = ffi_swish_ln_lookup_slot(st, handles[i], i == F_X, names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], i == F_X, "swish_ln", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
     }
 
@@ -1016,7 +969,7 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *handle, const RtFfiSwis
     RtSlot *slots[B_COUNT] = {0};
     for (unsigned i = 0; i < B_COUNT; ++i) {
         bool req = (i == B_DY || i == B_XIN || i == B_RSTD || (!is_rms && i == B_MEAN));
-        rc = ffi_swish_ln_lookup_slot(st, handles[i], req, names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], req, "swish_ln", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
     }
 
