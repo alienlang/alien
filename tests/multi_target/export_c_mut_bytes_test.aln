@@ -751,13 +751,14 @@
     "static void put_s(const char*s){size_t n=0;while(s[n])n++;write(1,s,n);}\n"
     "static void put_x(u64 v){char b[17];const char*h=\"0123456789abcdef\";for(int i=15;i>=0;i--){b[i]=h[v&15];v>>=4;}b[16]=0;put_s(b);}\n"
     "int main(void){\n"
-    " if(alien_lib_init()!=0)return 1; u64 agg=14695981039346656037ULL;\n"
+    " if(alien_lib_init()!=0)return 1; u64 agg=14695981039346656037ULL, agg0=14695981039346656037ULL;\n"
     " for(int w=1;w<=65;w++){int h=(w%5)+1,cw=(w+1)/2,ch=(h+1)/2,yst=w+(w%7),uvst=2*cw+(w%5),dstst=w*4+(w%3)*4;\n"
     "  int doff=(w%4)*3,yoff=w%5,uoff=w%6;\n"
     "  size_t yl=(size_t)yoff+(size_t)(h-1)*yst+w, ul=(size_t)uoff+(size_t)(ch-1)*uvst+2*cw, dl=(size_t)doff+(size_t)(h-1)*dstst+w*4+32;\n"
-    "  uint8_t*ny=abuf(yl),*nu=abuf(ul),*nd=abuf(dl);\n"
+    "  uint8_t*ny=abuf(yl),*nu=abuf(ul),*nv=abuf(ul+8),*nd=abuf(dl);\n"
     "  for(size_t i=0;i<yl;i++)ny[i]=(uint8_t)((i*37+w*13+7)&255);\n"
     "  for(size_t i=0;i<ul;i++)nu[i]=(uint8_t)((i*53+w*29+19)&255);\n"
+    "  for(size_t i=0;i<ul+8;i++)nv[i]=(uint8_t)((i*71+w*41+113)&255);\n"
     "  for(int mode=3;mode<=6;mode++){\n"
     "   memset(nd,0xA5,dl);\n"
     "   if(mb_nv12_direct(ny,yl,nu,ul,nd,dl,doff,yoff,yst,uoff,uvst,dstst,w,h,mode)!=(int)dl)return 2;\n"
@@ -765,8 +766,16 @@
     "   for(size_t i=(size_t)doff+(size_t)(h-1)*dstst+w*4;i<dl;i++)if(nd[i]!=0xA5)return 4;\n"
     "   agg=(agg^hbuf(nd,dl))*1099511628211ULL;\n"
     "  }\n"
-    "  fbuf(ny,yl);fbuf(nu,ul);fbuf(nd,dl);}\n"
-    " put_s(\"A64_NV12_OK nv12_h=\"); put_x(agg); put_s(\"\\n\"); alien_lib_shutdown(); return 0;}\n"))
+    "  for(int mode=0;mode<=2;mode++){\n"
+    "   int dbpp=(mode==1)?3:4, pst=cw+(w%5), dstp=w*dbpp+(w%3)*4, voff=(w+2)%6;\n"
+    "   size_t pl=(size_t)uoff+(size_t)(ch-1)*pst+cw, vl=(size_t)voff+(size_t)(ch-1)*pst+cw, dpl=(size_t)(h-1)*dstp+w*dbpp+32;\n"
+    "   memset(nd,0xA5,dpl);\n"
+    "   if(mb_i420_direct(ny,yl,nu,pl,nv,vl,nd,dpl,yoff,yst,uoff,pst,voff,dstp,w,h,mode)!=(int)dpl)return 5;\n"
+    "   for(size_t i=(size_t)(h-1)*dstp+w*dbpp;i<dpl;i++)if(nd[i]!=0xA5)return 6;\n"
+    "   agg0=(agg0^hbuf(nd,dpl))*1099511628211ULL;\n"
+    "  }\n"
+    "  fbuf(ny,yl);fbuf(nu,ul);fbuf(nv,ul+8);fbuf(nd,dl);}\n"
+    " put_s(\"A64_NV12_OK i420_h=\"); put_x(agg0); put_s(\" nv12_h=\"); put_x(agg); put_s(\"\\n\"); alien_lib_shutdown(); return 0;}\n"))
 
 ;; Compile/link and execute live AArch64 NEON `ld2` HW vs SW parity test under qemu-aarch64 (skips cleanly if tools absent).
 (def- mb-check-a64-nv12-live ((dir str) (obj-a64 str) (x64-hash str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -792,9 +801,10 @@
                 (osw (s/trim (mb-run-env1 "ALIEN_NO_HW_MEDIA=1" (list qemu ax))))
                 (hhw (if (s/contains ohw "nv12_h=") (nth 1 (s/split-str ohw "nv12_h=")) ""))
                 (hsw (if (s/contains osw "nv12_h=") (nth 1 (s/split-str osw "nv12_h=")) "")))
-           (mb-check (cat "AArch64 NEON ld2 live NV12/NV21 HW == SW == x86-64 (" ohw ")")
+           (mb-check (cat "AArch64 NEON ld2 live I420+NV12/NV21 HW == SW == x86-64 (" ohw ")")
              (and (s/contains ohw "A64_NV12_OK")
                   (s/contains osw "A64_NV12_OK")
+                  (equal ohw osw)
                   (equal hhw hsw)
                   (or (equal x64-hash "") (equal hhw x64-hash))))))))))
 
@@ -833,9 +843,13 @@
                 (write-file csrc (mb-c-host-src))
                 (mb-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-I" dir csrc obj-o2 "-lm" "-pthread" "-o" e1))
                 (let* ((out1 (s/trim (mb-run (list e1))))
+                       (out1-a2 (s/trim (mb-run-env1 "ALIEN_NO_HW_MEDIA=3" (list e1))))
                        (out1-sw (s/trim (mb-run-env1 "ALIEN_NO_HW_MEDIA=1" (list e1))))
                        (h1 (if (s/contains out1 "nv12_h=") (car (s/split-str (nth 1 (s/split-str out1 "nv12_h=")) " ")) "")))
                   (mb-check (cat "x86-64 -O2 --lib live C host HW (" out1 ")") (s/contains out1 "MB_X64_ALL_OK"))
+                  (mb-check (cat "x86-64 -O2 --lib live C host AVX2 == HW (" out1-a2 ")")
+                    (and (s/contains out1-a2 "MB_X64_ALL_OK")
+                         (equal (nth 1 (s/split-str out1 "nv12_h=")) (nth 1 (s/split-str out1-a2 "nv12_h=")))))
                   (mb-check (cat "x86-64 -O2 --lib live C host SW == HW (" out1-sw ")")
                     (and (s/contains out1-sw "MB_X64_ALL_OK")
                          (equal (nth 1 (s/split-str out1 "nv12_h=")) (nth 1 (s/split-str out1-sw "nv12_h=")))))
