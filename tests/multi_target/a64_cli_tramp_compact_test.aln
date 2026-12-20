@@ -240,6 +240,18 @@
         (and (fx> nw 500) (fx>= n-lrx 40) (fx>= n-lrb 1) (fx>= n-cbz 40)))
       (chk (cat "_start has zero redundant cmp #0 ; b.eq/b.ne pairs (got " (str n-cmp0) ")")
         (fx= n-cmp0 0)))
+    (let* ((comp "build/alien-compiler")
+           (u1 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93440 4194304 21600)") ""))
+           (u2 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93120 4194304 21600)") ""))
+           (u3 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(243040 4194304 39936)") ""))
+           (u4 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93120 4194304 20736)") ""))
+           (u5 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(7168 4194304 21600)") "")))
+      (chk "xa-be-a64-data-seg-layout-pg 5-regime unit check (0.78% tier, <=2 KiB 1.56% tier, >2 KiB cap, non-straddling, >1.56% relative cap)"
+        (and (fx= (at u1 0) 0) (equal (s/trim (at u1 1)) "(94208 . 4354048)")
+             (fx= (at u2 0) 0) (equal (s/trim (at u2 1)) "(94208 . 4354048)")
+             (fx= (at u3 0) 0) (equal (s/trim (at u3 1)) "(243040 . 4502880)")
+             (fx= (at u4 0) 0) (equal (s/trim (at u4 1)) "(93120 . 4352960)")
+             (fx= (at u5 0) 0) (equal (s/trim (at u5 1)) "(7168 . 4267008)"))))
     (if (null qemu)
       (progn (print "  [SKIP] qemu-aarch64 live CLI/trampoline checks (no qemu-aarch64)") t)
       (let* ((r-echo (sh/exec-cmd (list qemu bin "--gc-size" "65536" "--call" "echo-cli"

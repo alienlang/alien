@@ -50,8 +50,8 @@
 
 ;; Check the 2-PT_LOAD AArch64 ELF layout: the RW segment follows the code at the exact `xa-be-a64-data-seg-layout-pg`
 ;; file offset (16-byte aligned, or promoted by < 4 KiB to the next 4 KiB boundary strictly when eliminating a straddling
-;; writable RAM page at <= 0.78% image-size cost, never padded to 64 KiB), keeps p_offset congruent to p_vaddr modulo
-;; p_align, and starts past the code's last 64 KiB page.
+;; writable RAM page at <= 0.78% of `code-sz + data-memsz` or <= 1.56% when pad <= 2048 B, never padded to 64 KiB), keeps
+;; p_offset congruent to p_vaddr modulo p_align, and starts past the code's last 64 KiB page.
 (def- check-a64-elf-layout ((label str) (path str)) -> bool (!fs-ro)
   (let* ((img (read-file path))
          (phoff (le-uint img 32 8))
@@ -68,9 +68,11 @@
          (off0 (fx* (fx/ (fx+ code-sz 15) 16) 16))
          (r (fxand off0 4095))
          (pad (if (fx= r 0) 0 (fx- 4096 r)))
+         (sz (fx+ code-sz data-memsz))
          (align-p (and (fx> data-memsz 0) (fx> pad 0)
                        (fx>= (fx+ r (fxand (fx- data-memsz 1) 4095)) 4096)
-                       (fx<= pad (fxshr (fx+ code-sz data-memsz) 7))))
+                       (or (fx<= pad (fxshr sz 7))
+                           (and (fx<= pad 2048) (fx<= pad (fxshr sz 6))))))
          (want-off (if align-p (fx+ off0 pad) off0)))
     (assert-ok (cat label " has 2 PT_LOAD headers") (and (fx= phnum 2) (fx= (le-uint img c0 4) 1) (fx= (le-uint img d0 4) 1)))
     (assert-ok (cat label " data segment matches page-aware unpadded layout (off=" (str data-off) " want=" (str want-off) " code=" (str code-sz) ")")
