@@ -95,7 +95,8 @@
                      "alien_aes128_gcm_ctx_seal" "alien_aes128_gcm_ctx_open"
                      "alien_aes256_gcm_ctx_seal" "alien_aes256_gcm_ctx_open"
                      "alien_hkdf_sha256_expand_label"
-                     "g_hkdf_expand_label_t2" "g_aes_seal" "g_aes_open" "g_ctx_seal" "g_ctx_open" "g_big_bound_seal")))))
+                     "g_hkdf_expand_label_t2" "g_aes_seal" "g_aes_open" "g_ctx_seal" "g_ctx_open" "g_big_bound_seal"
+                     "g_r8fr_zero" "g_r8fr_neg" "g_r8fr_eq")))))
 
 ;; Extract the disassembly block for `<fname>:` from `dis`.
 (def- fn-dis ((dis str) (fname str)) -> str
@@ -1516,6 +1517,9 @@
     "extern i64 g_aes_open(const u8*,const u8*,const u8*,i64,const u8*,i64,const u8*,u8*);\n"
     "extern i64 g_big_bound_seal(const u8*,const u8*,const u8*,i64,const u8*,i64,u8*,u8*);\n"
     "extern i64 g_bail_trap(i64,const u8*,i64,const u8*,const u8*,i64,const u8*,i64,u8*,i64,u8*,i64*);\n"
+    "extern i64 g_r8fr_zero(const u8*,i64,u8*);\n"
+    "extern i64 g_r8fr_neg(i64,const u8*,u8*);\n"
+    "extern i64 g_r8fr_eq(i64,const u8*,u8*);\n"
     "static void wr(const char *s){u64 n=0;while(s[n])n++;register u64 x0 __asm__(\"x0\")=1,x1 __asm__(\"x1\")=(u64)s,x2 __asm__(\"x2\")=n,x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
     "static int meq(const u8 *a,const u8 *b,u64 n){for(u64 i=0;i<n;i++)if(a[i]!=b[i])return 0;return 1;}\n"
     "#define C(x) do{if(!(x)){wr(\"GZ_A64_FAIL\\n\");return 1;}}while(0)\n"
@@ -1534,6 +1538,11 @@
     "  C(g_big_bound_seal(k,iv,a,13,pt,144115188075855873LL,ct,tg)==-1152921504606846976LL);\n"
     "  C(g_big_bound_seal(k,iv,a,13,pt,-144115188075855874LL,ct,tg)==-1152921504606846976LL);\n"
     "  C(g_big_bound_seal(k,iv,a,4294967297LL,pt,64,ct,tg)==-1152921504606846976LL);\n"
+    "  C(g_r8fr_zero(s,-1,o1)==-11 && g_r8fr_zero(s,0,o1)==32 && g_r8fr_zero(s,32,o1)==32 && g_r8fr_zero(s,33,o1)==-11);\n"
+    "  C(g_r8fr_zero(s,(-9223372036854775807LL-1LL),o1)==-11 && g_r8fr_zero(s,9223372036854775807LL,o1)==-11);\n"
+    "  C(g_r8fr_neg(-11,s,o1)==-12 && g_r8fr_neg(-10,s,o1)==32 && g_r8fr_neg(0,s,o1)==32 && g_r8fr_neg(10,s,o1)==32 && g_r8fr_neg(11,s,o1)==-12);\n"
+    "  C(g_r8fr_neg(-1152921504606846976LL,s,o1)==-12 && g_r8fr_neg(1152921504606846975LL,s,o1)==-12 && g_r8fr_neg((-9223372036854775807LL-1LL),s,o1)==-12);\n"
+    "  C(g_r8fr_eq(6,s,o1)==-13 && g_r8fr_eq(7,s,o1)==32 && g_r8fr_eq(8,s,o1)==-13 && g_r8fr_eq(-7,s,o1)==-13);\n"
     "  ol=0; C(g_bail_trap(4865,k,16,iv,a,13,pt,64,ct,16,tg,&ol)==-2 && ol==64);\n"
     "  C(g_bail_trap(4865,k,16,iv,a,13,pt,64,ct,64,tg,&ol)==64);\n"
     "  C(gz_alien_lib_thread_detach()==0 && gz_alien_lib_shutdown()==0); wr(\"GZ_A64_OK\\n\"); return 0;\n}\n"))
@@ -1553,6 +1562,9 @@
        "extern int64_t g_ctx256_seal(const uint8_t*,const uint8_t*,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,uint8_t*);\n"
        "extern int64_t g_big_bound_seal(const uint8_t*,const uint8_t*,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,uint8_t*);\n"
        "extern int64_t g_bail_trap(int64_t,const uint8_t*,int64_t,const uint8_t*,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t*);\n"
+       "extern int64_t g_r8fr_zero(const uint8_t*,int64_t,uint8_t*);\n"
+       "extern int64_t g_r8fr_neg(int64_t,const uint8_t*,uint8_t*);\n"
+       "extern int64_t g_r8fr_eq(int64_t,const uint8_t*,uint8_t*);\n"
        "#define C(x) do{if(!(x)){fprintf(stderr,\"FAIL %d\\n\",__LINE__);return 1;}}while(0)\n"
        "int main(void){\n"
        "  C(gz_alien_lib_init()==0);\n"
@@ -1575,6 +1587,11 @@
        "  C(g_big_bound_seal(k,iv,a,13,pt,144115188075855873LL,ct,tg)==-1152921504606846976LL);\n"
        "  C(g_big_bound_seal(k,iv,a,13,pt,-144115188075855874LL,ct,tg)==-1152921504606846976LL);\n"
        "  C(g_big_bound_seal(k,iv,a,4294967297LL,pt,64,ct,tg)==-1152921504606846976LL);\n"
+       "  C(g_r8fr_zero(s,-1,o1)==-11 && g_r8fr_zero(s,0,o1)==32 && g_r8fr_zero(s,32,o1)==32 && g_r8fr_zero(s,33,o1)==-11);\n"
+       "  C(g_r8fr_zero(s,INT64_MIN,o1)==-11 && g_r8fr_zero(s,INT64_MAX,o1)==-11);\n"
+       "  C(g_r8fr_neg(-11,s,o1)==-12 && g_r8fr_neg(-10,s,o1)==32 && g_r8fr_neg(0,s,o1)==32 && g_r8fr_neg(10,s,o1)==32 && g_r8fr_neg(11,s,o1)==-12);\n"
+       "  C(g_r8fr_neg(-1152921504606846976LL,s,o1)==-12 && g_r8fr_neg(1152921504606846975LL,s,o1)==-12 && g_r8fr_neg(INT64_MIN,s,o1)==-12);\n"
+       "  C(g_r8fr_eq(6,s,o1)==-13 && g_r8fr_eq(7,s,o1)==32 && g_r8fr_eq(8,s,o1)==-13 && g_r8fr_eq(-7,s,o1)==-13);\n"
        "  const int ls[]={0,1,32,63,64,127,128,129,255,256,512,1024,1535,1536,1537,2048,4096};\n"
        "  for(size_t i=0;i<sizeof(ls)/sizeof(ls[0]);i++){\n"
        "    int n=ls[i]; C(g_aes_seal(k,iv,a,13,pt,n,ct,tg)==n);\n"
@@ -1828,6 +1845,15 @@
                     "(export-c \"g_hkdf_5\" g-hkdf-5 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64)) -> int :on-error -99)\n"
                     "(export-c \"g_hkdf_6\" g-hkdf-6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n"
                     "(export-c \"g_hkdf_7\" g-hkdf-7 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64) (x7 i64)) -> int :on-error -99)\n"
+                    "(def g-r8fr-zero ((sp int) (sl int) (op int)) -> int !ffi\n"
+                    "  (if (and (fixnump sl) (fx>= sl 0) (fx<= sl 32)) (ffi-sha256 sp sl op 32) -11))\n"
+                    "(def g-r8fr-neg ((tag int) (sp int) (op int)) -> int !ffi\n"
+                    "  (if (and (fixnump tag) (fx>= tag -10) (fx<= tag 10)) (ffi-sha256 sp 32 op 32) -12))\n"
+                    "(def g-r8fr-eq ((tag int) (sp int) (op int)) -> int !ffi\n"
+                    "  (if (and (fixnump tag) (fx>= tag 7) (fx<= tag 7)) (ffi-sha256 sp 32 op 32) -13))\n"
+                    "(export-c \"g_r8fr_zero\" g-r8fr-zero ((sp c-ptr) (sl int) (op c-ptr)) -> int :on-error -11)\n"
+                    "(export-c \"g_r8fr_neg\" g-r8fr-neg ((tag int) (sp c-ptr) (op c-ptr)) -> int :on-error -12)\n"
+                    "(export-c \"g_r8fr_eq\" g-r8fr-eq ((tag int) (sp c-ptr) (op c-ptr)) -> int :on-error -13)\n"
                     "(export-c \"g_big_bound_seal\" g-big-bound ((kp c-ptr) (np c-ptr) (ap c-ptr) (al int) (pp c-ptr) (pl int) (op c-ptr) (tp c-ptr)) -> int :on-error -1)\n"
                     "(export-c \"g_bail_trap\" g-bail-trap ((cipher int) (kp c-ptr) (klen int) (np c-ptr) (ap c-ptr) (al int) (pp c-ptr) (pl int) (op c-ptr) (ocap int) (tp c-ptr) (olp c-ptr)) -> int :on-error -1)\n")))
          (_bx (must-run (list "./build/alien" "-O2" "-g" "--lib" "--lib-prefix" "gz_" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" ox) "gz x64"))
@@ -1843,11 +1869,13 @@
                                     (has-sub s "xa_lf_fast_g_aes_seal") (has-sub s "xa_lf_fast_g_aes_open")
                                     (has-sub s "xa_lf_fast_g_ctx_seal") (has-sub s "xa_lf_fast_g_ctx_open")
                                     (has-sub s "xa_lf_fast_g_big_bound_seal")
+                                    (has-sub s "xa_lf_fast_g_r8fr_zero") (has-sub s "xa_lf_fast_g_r8fr_neg") (has-sub s "xa_lf_fast_g_r8fr_eq")
                                     (has-sub s " g_bail_trap\n") (not (has-sub s "xa_lf_fast_g_bail_trap"))))))
                  (chk st (and (ok-fn nx) (ok-fn na))
                    "guarded/reordered + >=2^57 ZC exports promote on x86-64 & AArch64; bail-only trap rejected"
                    (cat nx "\n---\n" na)))))
-         (gsyms (list "g_hkdf_expand_label_t2" "g_aes_seal" "g_aes_open" "g_ctx_seal" "g_ctx_open" "g_big_bound_seal"))
+         (gsyms (list "g_hkdf_expand_label_t2" "g_aes_seal" "g_aes_open" "g_ctx_seal" "g_ctx_open" "g_big_bound_seal"
+                      "g_r8fr_zero" "g_r8fr_neg" "g_r8fr_eq"))
          (s2 (if (null odx)
                (progn (print "[SKIP] x86-64 guarded ZC disasm check: objdump not found") s1)
                (let ((dx (x64-disasm-ok (must-run (list odx "-d" ox) "od gz x64") gsyms)))

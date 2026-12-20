@@ -253498,29 +253498,73 @@ zI U2 ^ !zI0 xA8w
      (let ((ch1 (if (get fset pk) chks (cons (list 'fix pk (equal (get ptypes pk) "c-ptr") err) chks))))
        (xa-be-leaf-zc-add-fix mask (fx+ pk 1) ptypes err (put fset pk t) ch1)))))
 
-;; Try to match a scalar fixnum-tag or signed constant-comparison guard block at `i..n`; returns
-;; `(list ok-nm ptags fset chks)` or nil.
+;; Append signed range `'cmp-imm` checks equivalent to `(uint64)(pbits - lo) <=u span` on fixnum-verified parameter `pk`.
+(def- xa-be-leaf-zc-range-chks (pk lo span err-ret chks)
+  (if (not (and (numberp lo) (numberp span) (= (mod lo 8) 0) (= (mod span 8) 0) (>= span 0)))
+    nil
+    (let* ((u-lo (/ lo 8))
+           (u-span (/ span 8))
+           (u-hi (+ u-lo u-span)))
+      (cond
+        ((not (and (numberp u-lo) (numberp u-span) (numberp u-hi)
+                   (<= u-span 1152921504606846975)
+                   (>= u-lo -1152921504606846976) (<= u-lo 1152921504606846975)
+                   (>= u-hi -1152921504606846976) (<= u-hi 1152921504606846975)))
+         nil)
+        ((= u-span 0) (cons (list 'cmp-imm "l.eq" pk u-lo err-ret) chks))
+        (t
+         (cons (list 'cmp-imm "l.le" pk u-hi err-ret)
+           (cons (list 'cmp-imm "l.ge" pk u-lo err-ret) chks)))))))
+
+;; Try to match a 2-instruction fused range check `(= d0 (l.sub pbits lo))` + `(= d1 (l.ule d0 span))` at `is[j..j+1]`.
+(def- xa-be-leaf-zc-guard-r8fr (is j pbits fset ok-nm pt1 err-ret targs chks)
+  (let* ((i0 (xa-air-v-inst-at is j)) (i1 (xa-air-v-inst-at is (fx+ j 1)))
+         (d0 (xa-be-leaf-zc-dst1 i0)) (d1 (xa-be-leaf-zc-dst1 i1))
+         (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1)))
+    (if (not (and (not (null d0)) (not (null d1)) (not (equal d0 d1))
+                  (equal (str (xa-air-inst-op i0)) "l.sub") (fx= (xa-list-len a0) 2)
+                  (equal (str (xa-air-inst-op i1)) "l.ule") (fx= (xa-list-len a1) 2)
+                  (equal (xa-be-leaf-zc-var (nth 0 a1) (map)) d0)
+                  (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d1)))
+      nil
+      (let* ((v0 (xa-be-leaf-zc-var (nth 0 a0) (map))) (lo (xa-be-leaf-zc-immi (nth 1 a0)))
+             (span (xa-be-leaf-zc-immi (nth 1 a1))) (pk (if (null v0) nil (get pbits v0)))
+             (ch1 (if (and (not (null pk)) (get fset pk))
+                    (xa-be-leaf-zc-range-chks pk lo span err-ret chks) nil)))
+        (if (null ch1) nil (list ok-nm pt1 fset ch1))))))
+
+;; Try to match a scalar fixnum-tag, signed constant-comparison, or fused unsigned range guard block at `i..n`;
+;; returns `(list ok-nm ptags fset chks)` or nil.
 (def- xa-be-leaf-zc-guard-next (bmap blk i n pbits ptags ptypes fset chks)
   (let* ((is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (targs (xa-air-term-args tm))
-         (or1 (xa-be-leaf-zc-or-tags is i n ptags)) (j (vec-ref or1 0)) (pt1 (vec-ref or1 1)))
-    (if (not (and (fx= (fx- n j) 1) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len targs) 3))) nil
-      (let* ((ins (xa-air-v-inst-at is j)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-             (d (xa-be-leaf-zc-dst1 ins)) (ok-nm (xa-be-leaf-zc-bref (nth 1 targs)))
+         (or1 (xa-be-leaf-zc-or-tags is i n ptags)) (j (vec-ref or1 0)) (pt1 (vec-ref or1 1))
+         (rem (fx- n j)))
+    (if (not (and (or (fx= rem 1) (fx= rem 2)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len targs) 3)))
+      nil
+      (let* ((ok-nm (xa-be-leaf-zc-bref (nth 1 targs)))
              (err-ret (xa-be-leaf-zc-const-ret bmap (xa-be-leaf-zc-bref (nth 2 targs)))))
-        (if (not (and (not (null d)) (fx= (xa-list-len as) 2) (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d)
-                      (not (null ok-nm)) (not (null err-ret))))
-          nil
-          (let* ((v0 (xa-be-leaf-zc-var (nth 0 as) (map))) (k (xa-be-leaf-zc-immi (nth 1 as)))
-                 (tmask (if (null v0) nil (get pt1 v0))) (pk (if (null v0) nil (get pbits v0))))
-            (cond
-              ((and (equal op "l.eq") (equal k 0) (numberp tmask) (not (fx= tmask 0)))
-               (let ((r (xa-be-leaf-zc-add-fix tmask 0 ptypes err-ret fset chks))) (list ok-nm pt1 (car r) (cdr r))))
-              ((and (not (null pk)) (get fset pk) (not (null k)) (= (mod k 8) 0)
-                    (xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge "))
-               (let ((u (/ k 8)))
-                 (if (and (numberp u) (>= u -1152921504606846976) (<= u 1152921504606846975))
-                   (list ok-nm pt1 fset (cons (list 'cmp-imm op pk u err-ret) chks)) nil)))
-              (t nil))))))))
+        (cond
+          ((or (null ok-nm) (null err-ret)) nil)
+          ((fx= rem 2) (xa-be-leaf-zc-guard-r8fr is j pbits fset ok-nm pt1 err-ret targs chks))
+          (t
+           (let* ((ins (xa-air-v-inst-at is j)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+                  (d (xa-be-leaf-zc-dst1 ins)))
+             (if (not (and (not (null d)) (fx= (xa-list-len as) 2) (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d)))
+               nil
+               (let* ((v0 (xa-be-leaf-zc-var (nth 0 as) (map))) (k (xa-be-leaf-zc-immi (nth 1 as)))
+                      (tmask (if (null v0) nil (get pt1 v0))) (pk (if (null v0) nil (get pbits v0))))
+                 (cond
+                   ((and (equal op "l.eq") (equal k 0) (numberp tmask) (not (fx= tmask 0)))
+                    (let ((r (xa-be-leaf-zc-add-fix tmask 0 ptypes err-ret fset chks))) (list ok-nm pt1 (car r) (cdr r))))
+                   ((and (not (null pk)) (get fset pk) (equal op "l.ule"))
+                    (let ((ch1 (xa-be-leaf-zc-range-chks pk 0 k err-ret chks)))
+                      (if (null ch1) nil (list ok-nm pt1 fset ch1))))
+                   ((and (not (null pk)) (get fset pk) (not (null k)) (= (mod k 8) 0)
+                         (xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge "))
+                    (let ((u (/ k 8)))
+                      (if (and (numberp u) (>= u -1152921504606846976) (<= u 1152921504606846975))
+                        (list ok-nm pt1 fset (cons (list 'cmp-imm op pk u err-ret) chks)) nil)))
+                   (t nil)))))))))))
 
 ;; Format a clean local label suffix for integer error constant `ev` (no `-` sign in symbol names).
 (def xa-be-leaf-zc-err-lbl (c-sym ev)
@@ -459069,13 +459113,13 @@ zI U2 ^ !zI0 xA8w
          (mod1c1 (if (null dinfo)
                    mod1c0
                    (xa-cmod-set-utbl mod1c0 (xa-sb-put " ?dead_tychk" dinfo (xa-cmod-utbl mod1c0)))))
-         (mod1c (if (null shk)
+         (mod1c (if (or (null shk) (eq shk 'keep-mod))
                   (xa-cmod-set-utbl mod1c1 (xa-sb-put " ?no_shake" t (xa-cmod-utbl mod1c1)))
                   mod1c1))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (vec mod1c mres0)))
 
-;; True when `cmod` was prepared with `--no-shake` (`shk = nil`).
+;; True when `cmod` was prepared with `--no-shake` (`shk = nil`) or `'keep-mod` (AArch64 MIR dump retention).
 (def xa-cmod-no-shake-p (cmod)
   (not (null (xa-sb-get-val " ?no_shake" (xa-cmod-utbl cmod)))))
 
