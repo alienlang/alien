@@ -465,15 +465,11 @@
     (if (not (null chosen))
       (if (and (sh/file-p chosen) (sh/exec-p chosen)) chosen
         (error (cat "specified runtime binary is missing or not executable: " chosen)))
-      (let* ((gcc-bin (sh/sys-which "gcc"))
-             (b-path (sh/path-join tmpdir "rt_daemon")))
-        (if (null gcc-bin) (error "gcc not found")
-          (let ((rc (sh/exec-cmd
-                      (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off"
-                            "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                            "ext/ml/alien_ml_rt.c" "-o" b-path "-pthread" "-ldl" "-lm") "")))
-            (if (fx= (at rc 0) 0) b-path
-              (error (cat "gcc build failed: " (at rc 2))))))))))
+      (let* ((b-path (sh/path-join tmpdir "rt_daemon"))
+             (br (rt/rt-build-daemon b-path nil)))
+        (if (eq (car br) 'ok)
+          (str (cdr br))
+          (error (cat "rt-build-daemon failed: " (str (cdr br)))))))))
 
 ;; Parses a strict decimal integer string with a fallback default.
 (def- parse-int-or ((raw str) (fallback i64)) -> i64

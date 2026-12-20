@@ -1,0 +1,41 @@
+;;; ext/ml/kernels/emit_ptx_common.aln -- Shared zero-copy O(N) C string-array PTX formatter.
+;;;
+;;; 100% pure (--caps none, zero effects, zero !dyn). Shared by all Pure-Alien PTX emitters
+;;; in ext/ml/kernels/ so C string escaping lives in one single canonical place.
+
+(module emit_ptx_common
+  (export push-c-ptx-array! push-c-ptx-array-no-nl! c-escape-ptx)
+
+  ;; Streams C-escaped PTX string-literal lines with 4-space indent into sb in O(N).
+  ;; When trail-nl is true, ends the final line with ";\n", otherwise with ";".
+  (def- c-esc-loop! ((ptx str) (i i64) (n i64) (in-line bool) (trail-nl bool) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if in-line
+        (strbuf-push-str! sb (if trail-nl "\\n\";\n" "\\n\";"))
+        sb)
+      (let* (((sb0 !strbuf) (if in-line sb (strbuf-push-str! sb "    \"")))
+             (b (byte ptx i)))
+        (cond
+          ((fx= b 10)
+           (let ((last (fx>= (fx+ i 1) n)))
+             (c-esc-loop! ptx (fx+ i 1) n nil trail-nl
+                          (strbuf-push-str! sb0 (if last (if trail-nl "\\n\";\n" "\\n\";") "\\n\"\n")))))
+          ((or (fx= b 34) (fx= b 92))
+           (c-esc-loop! ptx (fx+ i 1) n t trail-nl (strbuf-push-byte! (strbuf-push-byte! sb0 92) b)))
+          (t
+           (c-esc-loop! ptx (fx+ i 1) n t trail-nl (strbuf-push-byte! sb0 b)))))))
+
+  ;; Appends "static const char <sym>[] =\n    \"...\\n\"...;\n" directly into sb in O(N).
+  (def push-c-ptx-array! ((sb !strbuf) (sym str) (ptx str)) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb (cat "static const char " sym "[] =\n"))))
+      (c-esc-loop! ptx 0 (len ptx) nil t sb1)))
+
+  ;; Appends "static const char <sym>[] =\n    \"...\\n\"...;" (without trailing LF) into sb in O(N).
+  (def push-c-ptx-array-no-nl! ((sb !strbuf) (sym str) (ptx str)) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb (cat "static const char " sym "[] =\n"))))
+      (c-esc-loop! ptx 0 (len ptx) nil nil sb1)))
+
+  ;; Formats a PTX source string as a static const char C array named sym.
+  (def c-escape-ptx ((ptx str) (sym str)) -> str
+    (let (((sb !strbuf) (strbuf-new (fx+ (len ptx) 1024))))
+      (strbuf-to-str (push-c-ptx-array! sb sym ptx)))))

@@ -1,0 +1,314 @@
+;;; ext/ml/kernels/emit_swish_ln_util.aln -- Shared pure PTX and C-escaping helpers for SwishLN emitters.
+;;;
+;;; Provides zero-effect (--caps none) !strbuf primitives for warp/CTA reductions,
+;;; software and hardware OFP8 codecs, element load/store sequences, and C string arrays.
+
+(module emit_swish_ln_util
+  (import emit_ptx_common :as pc)
+  (export push-ln! push-lines! push-blanks! inv-d-hex
+          push-entry-head! push-ld-nonneg-i64! push-sw-fp8-funcs!
+          push-pack4-fp8! push-sigmoid-f32! push-warp-red-sum!
+          push-warp-red-max-u32! push-cta-red-sum! push-cta-red-max-u32!
+          push-abs-u32-upd! push-row-scale-from-amax!
+          push-ld-elem! push-st-elem! push-f32-to-fp8-scalar!
+          push-reg-list! push-c-string-array!)
+
+  ;; Appends s followed by an LF byte to sb.
+  (def push-ln! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+
+  ;; Appends each string in lines followed by LF to sb in O(N).
+  (def push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
+    (if (null lines)
+      sb
+      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+
+  ;; Appends n empty LF lines to sb.
+  (def push-blanks! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (push-blanks! (strbuf-push-byte! sb 10) (fx- n 1))))
+
+  ;; Returns the exact IEEE-754 F32 hex literal for 1 / width across fast widths.
+  (def inv-d-hex ((width i64)) -> str
+    (cond
+      ((fx= width 256) "0f3B800000")
+      ((fx= width 384) "0f3B2AAAAB")
+      ((fx= width 512) "0f3B000000")
+      ((fx= width 1024) "0f3A800000")
+      ((fx= width 2048) "0f3A000000")
+      ((fx= width 4096) "0f39800000")
+      (t (error (cat "emit_swish_ln: unsupported width " (str width))))))
+
+  ;; Appends raw .param lines separated by commas inside an entry header.
+  (def- push-params-loop! ((sb !strbuf) (ps (list str)) (pfx str) (first bool)) -> !strbuf
+    (if (null ps)
+      sb
+      (let* (((sb1 !strbuf) (if first
+                              (strbuf-push-str! sb "  \n  ")
+                              (strbuf-push-str! sb ",\n  ")))
+             ((sb2 !strbuf) (if (fx> (len pfx) 0) (strbuf-push-str! sb1 pfx) sb1))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (car ps))))
+        (push-params-loop! sb3 (cdr ps) pfx nil))))
+
+  ;; Appends a .visible .entry header with raw-ABI .u64 pointer parameters and scalar parameters.
+  (def push-entry-head! ((sb !strbuf) (name str) (ptr-names (list str)) (extra-params (list str))) -> !strbuf
+    (let* (((sb1 !strbuf) (push-ln! sb (cat ".visible .entry " name "(")))
+           ((sb2 !strbuf) (push-params-loop! sb1 ptr-names ".param .u64 p_" t))
+           ((sb3 !strbuf) (push-params-loop! sb2 extra-params "" (null ptr-names))))
+      (push-ln! sb3 "\n) {")))
+
+  ;; Appends a signed .s64 parameter load clamped to >= 0 into dst-u64.
+  (def push-ld-nonneg-i64! ((sb !strbuf) (dst-u64 str) (param-name str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  ld.param.s64 %rds_t, [" param-name "];")
+            "  max.s64 %rds_t, %rds_t, 0;"
+            (cat "  mov.b64 " dst-u64 ", %rds_t;"))))
+
+  ;; Appends bit-exact sm_80 software OFP8 E4M3FN and E5M2 PTX .func helpers.
+  (def push-sw-fp8-funcs! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb
+      '(""
+        ".func (.reg .u32 dst) _sw_f32_to_e4m3(.reg .f32 src) {"
+        "  .reg .u32 t0, t1, t2, t3, t4;"
+        "  .reg .pred p0, p1;"
+        "  mov.b32 t0, src;"
+        "  and.b32 t1, t0, 0x80000000;"
+        "  shr.u32 t1, t1, 24;"
+        "  and.b32 t2, t0, 0x7fffffff;"
+        "  shr.u32 t3, t2, 23;"
+        "  and.b32 t4, t2, 0x007fffff;"
+        "  sub.u32 dst, t3, 120;"
+        "  shl.b32 dst, dst, 3;"
+        "  shr.u32 t0, t4, 20;"
+        "  or.b32 dst, dst, t0;"
+        "  and.b32 t0, t4, 0x000fffff;"
+        "  and.b32 t3, dst, 1;"
+        "  add.u32 t0, t0, t3;"
+        "  setp.gt.u32 p0, t0, 0x00080000;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "  setp.lt.u32 p0, t2, 0x3c800000;"
+        "  @!p0 bra L_E4_SAT;"
+        "  shr.u32 t3, t2, 23;"
+        "  setp.lt.u32 p0, t3, 117;"
+        "  @p0 mov.u32 dst, 0;"
+        "  @p0 bra L_E4_SAT;"
+        "  or.b32 t4, t4, 0x00800000;"
+        "  sub.u32 t3, 141, t3;"
+        "  shr.u32 dst, t4, t3;"
+        "  sub.u32 t0, 32, t3;"
+        "  shl.b32 t4, t4, t0;"
+        "  and.b32 t3, dst, 1;"
+        "  setp.gt.u32 p0, t4, 0x80000000;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "  setp.eq.u32 p0, t4, 0x80000000;"
+        "  setp.ne.u32 p1, t3, 0;"
+        "  and.pred p0, p0, p1;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "L_E4_SAT:"
+        "  min.u32 dst, dst, 0x7e;"
+        "  or.b32 dst, dst, t1;"
+        "  setp.gt.u32 p0, t2, 0x7f800000;"
+        "  @p0 mov.u32 dst, 0x7f;"
+        "  ret;"
+        "}"
+        ""
+        ".func (.reg .u32 dst) _sw_f32_to_e5m2(.reg .f32 src) {"
+        "  .reg .u32 t0, t1, t2, t3, t4;"
+        "  .reg .pred p0, p1;"
+        "  mov.b32 t0, src;"
+        "  and.b32 t1, t0, 0x80000000;"
+        "  shr.u32 t1, t1, 24;"
+        "  and.b32 t2, t0, 0x7fffffff;"
+        "  shr.u32 t3, t2, 23;"
+        "  and.b32 t4, t2, 0x007fffff;"
+        "  sub.u32 dst, t3, 112;"
+        "  shl.b32 dst, dst, 2;"
+        "  shr.u32 t0, t4, 21;"
+        "  or.b32 dst, dst, t0;"
+        "  and.b32 t0, t4, 0x001fffff;"
+        "  and.b32 t3, dst, 1;"
+        "  add.u32 t0, t0, t3;"
+        "  setp.gt.u32 p0, t0, 0x00100000;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "  setp.lt.u32 p0, t2, 0x38800000;"
+        "  @!p0 bra L_E5_SAT;"
+        "  shr.u32 t3, t2, 23;"
+        "  setp.lt.u32 p0, t3, 110;"
+        "  @p0 mov.u32 dst, 0;"
+        "  @p0 bra L_E5_SAT;"
+        "  or.b32 t4, t4, 0x00800000;"
+        "  sub.u32 t3, 134, t3;"
+        "  shr.u32 dst, t4, t3;"
+        "  sub.u32 t0, 32, t3;"
+        "  shl.b32 t4, t4, t0;"
+        "  and.b32 t3, dst, 1;"
+        "  setp.gt.u32 p0, t4, 0x80000000;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "  setp.eq.u32 p0, t4, 0x80000000;"
+        "  setp.ne.u32 p1, t3, 0;"
+        "  and.pred p0, p0, p1;"
+        "  @p0 add.u32 dst, dst, 1;"
+        "L_E5_SAT:"
+        "  min.u32 dst, dst, 0x7b;"
+        "  or.b32 dst, dst, t1;"
+        "  setp.gt.u32 p0, t2, 0x7f800000;"
+        "  @p0 mov.u32 dst, 0x7f;"
+        "  ret;"
+        "}")))
+
+  ;; Scales 4 F32 registers by q-inv and packs them into 4 FP8 bytes in dst-b32.
+  (def push-pack4-fp8! ((sb !strbuf) (dst-b32 str) (f0 str) (f1 str) (f2 str) (f3 str)
+                        (is-e4m3 bool) (is-sm89 bool) (q-inv str)) -> !strbuf
+    (let (((sb1 !strbuf)
+           (push-lines! sb
+             (list (cat "  mul.f32 %fq0, " f0 ", " q-inv ";")
+                   (cat "  mul.f32 %fq1, " f1 ", " q-inv ";")
+                   (cat "  mul.f32 %fq2, " f2 ", " q-inv ";")
+                   (cat "  mul.f32 %fq3, " f3 ", " q-inv ";")))))
+      (if is-sm89
+        (let ((op (if is-e4m3 "e4m3x2" "e5m2x2")))
+          (push-lines! sb1
+            (list (cat "  cvt.rn.satfinite." op ".f32 %h0, %fq1, %fq0;")
+                  (cat "  cvt.rn.satfinite." op ".f32 %h1, %fq3, %fq2;")
+                  (cat "  mov.b32 " dst-b32 ", {%h0, %h1};"))))
+        (let ((fn (if is-e4m3 "_sw_f32_to_e4m3" "_sw_f32_to_e5m2")))
+          (push-lines! sb1
+            (list (cat "  call (%r_b), " fn ", (%fq0); mov.b32 " dst-b32 ", %r_b;")
+                  (cat "  call (%r_b), " fn ", (%fq1); shl.b32 %r_b, %r_b, 8;  or.b32 " dst-b32 ", " dst-b32 ", %r_b;")
+                  (cat "  call (%r_b), " fn ", (%fq2); shl.b32 %r_b, %r_b, 16; or.b32 " dst-b32 ", " dst-b32 ", %r_b;")
+                  (cat "  call (%r_b), " fn ", (%fq3); shl.b32 %r_b, %r_b, 24; or.b32 " dst-b32 ", " dst-b32 ", %r_b;")))))))
+
+  ;; Appends IEEE-safe, NaN-preserving F32 sigmoid(src-h) -> dst-sig.
+  (def push-sigmoid-f32! ((sb !strbuf) (dst-sig str) (src-h str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  mul.f32 %ft0, " src-h ", 0fBFB8AA3B;")
+            "  min.f32 %ft0, %ft0, 0f42FC0000;"
+            "  max.f32 %ft0, %ft0, 0fC2FC0000;"
+            "  ex2.approx.ftz.f32 %ft0, %ft0;"
+            "  add.f32 %ft0, %ft0, 0f3F800000;"
+            (cat "  rcp.approx.ftz.f32 " dst-sig ", %ft0;")
+            (cat "  setp.lt.f32 %p_t0, " src-h ", 0fC2B00000;")
+            (cat "  @%p_t0 mov.f32 " dst-sig ", 0f00000000;")
+            (cat "  setp.neu.f32 %p_t0, " src-h ", " src-h ";")
+            (cat "  @%p_t0 mov.f32 " dst-sig ", " src-h ";"))))
+
+  ;; Appends 32-lane butterfly F32 sum reduction on reg.
+  (def push-warp-red-sum! ((sb !strbuf) (reg str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 16, 31, 0xffffffff; add.f32 " reg ", " reg ", %ft0;")
+            (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 8, 31, 0xffffffff;  add.f32 " reg ", " reg ", %ft0;")
+            (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 4, 31, 0xffffffff;  add.f32 " reg ", " reg ", %ft0;")
+            (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 2, 31, 0xffffffff;  add.f32 " reg ", " reg ", %ft0;")
+            (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 1, 31, 0xffffffff;  add.f32 " reg ", " reg ", %ft0;"))))
+
+  ;; Appends 32-lane butterfly U32 max reduction on reg.
+  (def push-warp-red-max-u32! ((sb !strbuf) (reg str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  shfl.sync.bfly.b32 %r_t0, " reg ", 16, 31, 0xffffffff; max.u32 " reg ", " reg ", %r_t0;")
+            (cat "  shfl.sync.bfly.b32 %r_t0, " reg ", 8, 31, 0xffffffff;  max.u32 " reg ", " reg ", %r_t0;")
+            (cat "  shfl.sync.bfly.b32 %r_t0, " reg ", 4, 31, 0xffffffff;  max.u32 " reg ", " reg ", %r_t0;")
+            (cat "  shfl.sync.bfly.b32 %r_t0, " reg ", 2, 31, 0xffffffff;  max.u32 " reg ", " reg ", %r_t0;")
+            (cat "  shfl.sync.bfly.b32 %r_t0, " reg ", 1, 31, 0xffffffff;  max.u32 " reg ", " reg ", %r_t0;"))))
+
+  ;; Appends shared-memory warp reduction combine loop for warps w..7.
+  (def- push-smem-combine! ((sb !strbuf) (w i64) (is-sum bool) (reg str)) -> !strbuf
+    (if (fx>= w 8)
+      sb
+      (let* ((off (str (fx* w 4)))
+             (ln (if is-sum
+                   (cat "  ld.shared.f32 %ft0, [%r_t1+" off "]; add.f32 " reg ", " reg ", %ft0;")
+                   (cat "  ld.shared.u32 %r_t0, [%r_t1+" off "]; max.u32 " reg ", " reg ", %r_t0;"))))
+        (push-smem-combine! (push-ln! sb ln) (fx+ w 1) is-sum reg))))
+
+  ;; Appends 256-thread CTA F32 sum reduction using 32-byte smem-sym and broadcasts to all threads.
+  (def push-cta-red-sum! ((sb !strbuf) (reg str) (smem-sym str)) -> !strbuf
+    (let* (((sb1 !strbuf) (push-warp-red-sum! sb reg))
+           ((sb2 !strbuf)
+            (push-lines! sb1
+              (list "  setp.eq.u32 %p_t0, %r_lane, 0;"
+                    "  shl.b32 %r_t0, %r_wid, 2;"
+                    (cat "  mov.u32 %r_t1, " smem-sym ";")
+                    "  add.u32 %r_t0, %r_t1, %r_t0;"
+                    (cat "  @%p_t0 st.shared.f32 [%r_t0], " reg ";")
+                    "  bar.sync 0;"
+                    (cat "  ld.shared.f32 " reg ", [%r_t1];"))))
+           ((sb3 !strbuf) (push-smem-combine! sb2 1 t reg)))
+      (push-ln! sb3 "  bar.sync 0;")))
+
+  ;; Appends 256-thread CTA U32 max reduction using 32-byte smem-sym and broadcasts to all threads.
+  (def push-cta-red-max-u32! ((sb !strbuf) (reg str) (smem-sym str)) -> !strbuf
+    (let* (((sb1 !strbuf) (push-warp-red-max-u32! sb reg))
+           ((sb2 !strbuf)
+            (push-lines! sb1
+              (list "  setp.eq.u32 %p_t0, %r_lane, 0;"
+                    "  shl.b32 %r_t0, %r_wid, 2;"
+                    (cat "  mov.u32 %r_t1, " smem-sym ";")
+                    "  add.u32 %r_t0, %r_t1, %r_t0;"
+                    (cat "  @%p_t0 st.shared.u32 [%r_t0], " reg ";")
+                    "  bar.sync 0;"
+                    (cat "  ld.shared.u32 " reg ", [%r_t1];"))))
+           ((sb3 !strbuf) (push-smem-combine! sb2 1 nil reg)))
+      (push-ln! sb3 "  bar.sync 0;")))
+
+  ;; Appends ordered-magnitude U32 amax update from f-reg into amax-u32.
+  (def push-abs-u32-upd! ((sb !strbuf) (amax-u32 str) (f-reg str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  mov.b32 %r_t0, " f-reg ";")
+            "  and.b32 %r_t0, %r_t0, 0x7fffffff;"
+            (cat "  max.u32 " amax-u32 ", " amax-u32 ", %r_t0;"))))
+
+  ;; Appends dynamic per-row scale and inverse-scale calculation from ordered-magnitude amax-u32.
+  (def push-row-scale-from-amax! ((sb !strbuf) (q-inv str) (row-sc str) (amax-u32 str) (fp8-max-hex str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  min.u32 %r_t0, " amax-u32 ", 0x7f7fffff;")
+            "  mov.b32 %ft0, %r_t0;"
+            (cat "  div.rn.f32 " row-sc ", %ft0, " fp8-max-hex ";")
+            (cat "  max.f32 " row-sc ", " row-sc ", 0f2B8CBCCC;")
+            (cat "  rcp.rn.f32 " q-inv ", " row-sc ";"))))
+
+  ;; Appends a scalar BF16 or F32 global element load into dst-f.
+  (def push-ld-elem! ((sb !strbuf) (dst-f str) (base-u64 str) (idx-u64 str) (is-f32 bool)) -> !strbuf
+    (if is-f32
+      (push-ln! sb (cat "  shl.b64 %rd_t0, " idx-u64 ", 2; add.u64 %rd_t0, " base-u64 ", %rd_t0; ld.global.f32 " dst-f ", [%rd_t0];"))
+      (push-lines! sb
+        (list (cat "  shl.b64 %rd_t0, " idx-u64 ", 1; add.u64 %rd_t0, " base-u64 ", %rd_t0;")
+              (cat "  ld.global.u16 %h0, [%rd_t0]; cvt.u32.u16 %r_t0, %h0; shl.b32 %r_t0, %r_t0, 16; mov.b32 " dst-f ", %r_t0;")))))
+
+  ;; Appends a scalar BF16 or F32 global element store from src-f.
+  (def push-st-elem! ((sb !strbuf) (src-f str) (base-u64 str) (idx-u64 str) (is-f32 bool)) -> !strbuf
+    (if is-f32
+      (push-ln! sb (cat "  shl.b64 %rd_t0, " idx-u64 ", 2; add.u64 %rd_t0, " base-u64 ", %rd_t0; st.global.f32 [%rd_t0], " src-f ";"))
+      (push-lines! sb
+        (list (cat "  shl.b64 %rd_t0, " idx-u64 ", 1; add.u64 %rd_t0, " base-u64 ", %rd_t0;")
+              (cat "  cvt.rn.bf16.f32 %h0, " src-f "; st.global.u16 [%rd_t0], %h0;")))))
+
+  ;; Appends scalar F32 -> FP8 byte conversion (sm_89 HW cvt or sm_80 SW .func call).
+  (def push-f32-to-fp8-scalar! ((sb !strbuf) (dst-u32 str) (src-f str) (is-e4m3 bool) (is-sm89 bool)) -> !strbuf
+    (if is-sm89
+      (let ((op (if is-e4m3 "e4m3x2" "e5m2x2")))
+        (push-lines! sb
+          (list "  mov.f32 %ft0, 0f00000000;"
+                (cat "  cvt.rn.satfinite." op ".f32 %h0, %ft0, " src-f ";")
+                (cat "  cvt.u32.u16 " dst-u32 ", %h0; and.b32 " dst-u32 ", " dst-u32 ", 0xff;"))))
+      (let ((fn (if is-e4m3 "_sw_f32_to_e4m3" "_sw_f32_to_e5m2")))
+        (push-ln! sb (cat "  call (" dst-u32 "), " fn ", (" src-f ");")))))
+
+  ;; Appends a comma-separated register declaration list "<pfx>0, <pfx>1, ..., <pfx>(n-1)".
+  (def- push-reg-list-loop! ((sb !strbuf) (pfx str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* (((sb1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 pfx))
+             ((sb3 !strbuf) (strbuf-push-i64! sb2 i)))
+        (push-reg-list-loop! sb3 pfx (fx+ i 1) n))))
+
+  ;; Appends "  .reg .f32 <pfx>0, ..., <pfx>(n-1);\n" to sb.
+  (def push-reg-list! ((sb !strbuf) (pfx str) (n i64)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "  .reg .f32 "))
+           ((sb2 !strbuf) (push-reg-list-loop! sb1 pfx 0 n)))
+      (push-ln! sb2 ";")))
+
+  ;; Appends "static const char <sym>[] =\n    \"...\\n\"...;" (without trailing newline) to sb.
+  (def push-c-string-array! ((sb !strbuf) (sym str) (ptx str)) -> !strbuf
+    (pc/push-c-ptx-array-no-nl! sb sym ptx)))

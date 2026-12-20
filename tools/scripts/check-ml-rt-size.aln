@@ -21,10 +21,10 @@
 ;; maintenance: raise an entry only with a reviewed reason in the same commit; FA4 sm_100 and cuBLASLt FP4 carry
 ;; extra headroom for in-flight Blackwell kernels.
 (def- header-budgets () -> (list (pair str i64))
-  (list (cons "rt_cuda_sm90a_wgmma.h" 6815744)
+  (list (cons "rt_cuda_sm90a_wgmma.h" 65536)
         (cons "rt_cuda_jagged_attn.h" 5898240)
         (cons "rt_cuda_flash_attn.h" 4849664)
-        (cons "rt_cuda_jagged_bmm_attn.h" 2818048)
+        (cons "rt_cuda_jagged_bmm_attn.h" 65536)
         (cons "rt_cuda_conv1d_direct.h" 2686976)
         (cons "rt_cuda_nvfp4.h" 2555904)
         (cons "rt_cuda_serve_ext.h" 1769472)
@@ -32,14 +32,14 @@
         (cons "rt_cuda_flash_fa4_cg2_sm100.h" 524288)
         (cons "rt_cuda_mxfp4.h" 1310720)
         (cons "rt_cublaslt_fp4.h" 524288)
-        (cons "rt_cublaslt_fp8.h" 196608)
+        (cons "rt_cublaslt_fp8.h" 131072)
         (cons "rt_cuda_flash_det.h" 1048576)))
 
 ;; Aggregate budget for all ext/ml/*.h headers.
-(def- all-headers-budget () -> i64 67108864)
+(def- all-headers-budget () -> i64 57671680)
 
 ;; Aggregate budget for headers that embed PTX images.
-(def- ptx-headers-budget () -> i64 62914560)
+(def- ptx-headers-budget () -> i64 52428800)
 
 ;; Budget for a packed-PTX alien-ml-rt or libalien_ml_rt.so (default -O2 `make ml-runtime`, measured 10,235,896 and
 ;; 10,572,104 B; about 19% headroom).

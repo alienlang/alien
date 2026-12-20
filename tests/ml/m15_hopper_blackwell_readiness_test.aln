@@ -12,6 +12,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import fs_safe :as fs-safe)
 
 ;; Asserts cond-p is true or aborts with message msg.
 (def- assert! ((cond-p bool) (msg str)) -> nil !try
@@ -156,12 +157,20 @@
       (print "[SKIP] Gate 2 ptxas-13.0 audit: ptxas >= 13.0 not found")
       (progn
         (print (cat "  [RUN] Gate 2: Offline ptxas 13.0 zero-spill audit (" ptxas ")"))
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM90A_WGMMA_PTX"
-                           "sm_90a" "" "" "" 17)
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM89_WGMMA_FB_PTX"
-                           "sm_89" "" "" "" 17)
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM80_WGMMA_FB_PTX"
-                           "sm_80" "" "" "" 17)
+        (let* ((cr (fs-safe/realpath-m tmp))
+               (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
+               (ptx-dir (sh/path-join canon-tmp "ptx"))
+               (gen (sh/exec-env (list (cons "TMPDIR" canon-tmp))
+                                 (list "build/alien-run" "--lib-dir" "lib"
+                                       "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir "--only" "sm90a") ""))
+               (sm90-hdr (sh/path-join ptx-dir "rt_cuda_sm90a_wgmma_ptx.h")))
+          (assert! (fx= (at gen 0) 0) (cat "emit_ml_ptx.aln --only sm90a failed: " (at gen 2)))
+          (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM90A_WGMMA_PTX"
+                             "sm_90a" "" "" "" 17)
+          (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM89_WGMMA_FB_PTX"
+                             "sm_89" "" "" "" 17)
+          (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM80_WGMMA_FB_PTX"
+                             "sm_80" "" "" "" 17))
         (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
                            "sm_80" "" "" "" 35)
         (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
@@ -551,17 +560,36 @@
                  (sh/file-p (sh/path-join env-dir "libalien_ml_rt.so"))
                  (sh/file-p (sh/path-join env-dir "alien-ml-rt")))
           env-dir
-          (let* ((rt-dir (sh/path-join tmp "rt"))
-                 (_mk (sh/exec-cmd (list "mkdir" "-p" rt-dir) ""))
+          (let* ((cr (fs-safe/realpath-m tmp))
+                 (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
+                 (rt-dir (sh/path-join canon-tmp "rt"))
+                 (ptx-dir (sh/path-join canon-tmp "rt_ptx"))
+                 (_mk (sh/exec-cmd (list "mkdir" "-p" rt-dir ptx-dir) ""))
+                 (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+                 (r-p1 (sh/exec-env (list (cons "TMPDIR" canon-tmp))
+                                    (list runner "--lib-dir" "lib"
+                                          "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) ""))
+                 (_okp1 (assert! (fx= (at r-p1 0) 0) (cat "emit_ml_ptx.aln failed: " (at r-p1 2))))
+                 (r-p2 (sh/exec-env (list (cons "TMPDIR" canon-tmp))
+                                    (list runner "--lib-dir" "lib"
+                                          "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
+                                          (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c")) ""))
+                 (_okp2 (assert! (fx= (at r-p2 0) 0) (cat "emit_hopper_soc_ptx.aln failed: " (at r-p2 2))))
                  (so-path (sh/path-join rt-dir "libalien_ml_rt.so"))
                  (bin-path (sh/path-join rt-dir "alien-ml-rt"))
                  (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-fPIC" "-shared"
-                                          "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                          "-Wall" "-Wextra" "-Werror"
+                                          "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                          "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                          "-fPIC" "-shared" "-fvisibility=hidden"
+                                          "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_cuda_hopper_soc.c"
                                           "-o" so-path "-pthread" "-ldl" "-lm") ""))
                  (_ok1 (assert! (fx= (at r-so 0) 0) (cat "fresh libalien_ml_rt.so build failed: " (at r-so 2))))
                  (r-bin (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                           "-Wall" "-Wextra" "-Werror" "-Iext/ml" "ext/ml/alien_ml_rt.c"
+                                           "-Wall" "-Wextra" "-Werror"
+                                           "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                           "ext/ml/alien_ml_rt.c" "ext/ml/rt_cuda_hopper_soc.c"
                                            "-o" bin-path "-pthread" "-ldl" "-lm") ""))
                  (_ok2 (assert! (fx= (at r-bin 0) 0) (cat "fresh alien-ml-rt build failed: " (at r-bin 2)))))
             rt-dir))))))
