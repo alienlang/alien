@@ -69,31 +69,31 @@
   (def- skip-line ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (byte s i) 10) (fx+ i 1))
+      ((fx= (lim/lim-b-at s i) 10) (fx+ i 1))
       (t (skip-line s (fx+ i 1) n))))
 
   ;; Skip whitespace and // line comments in one self-tail-recursive loop.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
-      ((ws? (byte s i)) (skip-ws s (fx+ i 1) n))
-      ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 47))
+      ((ws? (lim/lim-b-at s i)) (skip-ws s (fx+ i 1) n))
+      ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s i) 47) (fx= (lim/lim-b-at s (fx+ i 1)) 47))
        (skip-ws s (skip-line s (fx+ i 2) n) n))
       (t i)))
 
   ;; Scan identifier end index.
   (def- scan-id ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (id1? (byte s i))) (scan-id s (fx+ i 1) n) i))
+    (if (and (fx< i n) (id1? (lim/lim-b-at s i))) (scan-id s (fx+ i 1) n) i))
 
   ;; Scan non-negative integer digits; returns -1 on float/decimal or overflow.
   (def- scan-int ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
     (cond
-      ((and (fx< i n) (dig? (byte s i)))
-       (let ((nxt (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      ((and (fx< i n) (dig? (lim/lim-b-at s i)))
+       (let ((nxt (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48))))
          (if (fx> nxt 4503599627370495)
            (cons -1 0)
            (scan-int s (fx+ i 1) n nxt))))
-      ((and (fx< i n) (or (fx= (byte s i) 46) (fx= (byte s i) 101) (fx= (byte s i) 69)))
+      ((and (fx< i n) (or (fx= (lim/lim-b-at s i) 46) (fx= (lim/lim-b-at s i) 101) (fx= (lim/lim-b-at s i) 69)))
        (cons -1 0))
       (t (cons i acc))))
 
@@ -101,8 +101,8 @@
   (def- scan-str ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((or (fx= (byte s i) 92) (fx= (byte s i) 10) (fx= (byte s i) 13)) -1)
-      ((fx= (byte s i) q) i)
+      ((or (fx= (lim/lim-b-at s i) 92) (fx= (lim/lim-b-at s i) 10) (fx= (lim/lim-b-at s i) 13)) -1)
+      ((fx= (lim/lim-b-at s i) q) i)
       (t (scan-str s (fx+ i 1) n q))))
 
   ;; Lex source into a vector of JTok, returning nil on unsupported syntax (triggers js_vm fallback).
@@ -110,7 +110,7 @@
     (let ((i (skip-ws s i0 n)))
       (if (fx>= i n)
         (apply vec (reverse (cons (make-jtok (TK-EOF) "" 0) acc)))
-        (let ((c (byte s i)))
+        (let ((c (lim/lim-b-at s i)))
           (cond
             ((id0? c)
              (let* ((e (scan-id s (fx+ i 1) n))
@@ -126,7 +126,7 @@
                  nil
                  (lex-loop s e n (cons (make-jtok (TK-ID) nm 0) acc)))))
             ((dig? c)
-             (if (and (fx= c 48) (fx< (fx+ i 1) n) (dig? (byte s (fx+ i 1))))
+             (if (and (fx= c 48) (fx< (fx+ i 1) n) (dig? (lim/lim-b-at s (fx+ i 1))))
                nil
                (let ((pr (scan-int s i n 0)))
                  (if (fx< (car pr) 0)
@@ -138,10 +138,10 @@
                  nil
                  (lex-loop s (fx+ e 1) n (cons (make-jtok (TK-STR) (sub s (fx+ i 1) e) 0) acc)))))
             ((and (fx< (fx+ i 1) n)
-                  (let ((c2 (byte s (fx+ i 1))))
+                  (let ((c2 (lim/lim-b-at s (fx+ i 1))))
                     (or (and (fx= c 61) (fx= c2 61)) (and (fx= c 33) (fx= c2 61))
                         (and (fx= c 60) (fx= c2 61)) (and (fx= c 62) (fx= c2 61)))))
-             (let ((has3 (and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 61) (or (fx= c 61) (fx= c 33)))))
+             (let ((has3 (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) 61) (or (fx= c 61) (fx= c 33)))))
                (lex-loop s (fx+ i (if has3 3 2)) n
                  (cons (make-jtok (TK-SYM) (sub s i (fx+ i (if has3 3 2))) 0) acc))))
             ((or (fx= c 43) (fx= c 45) (fx= c 42) (fx= c 60) (fx= c 62) (fx= c 61)
