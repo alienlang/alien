@@ -83,20 +83,8 @@
 ;; Split loop header name `hn` into `(base-hdr . ver-kind)` separating `_lf<digits>` BCE fast clones from checked loops.
 (def xa-on-loop-ver-key (hn) (let ((i (string-find hn "_lf" 0)))
     (if (and (fx> i 0) (xa-str-digits-from-p hn (fx+ i 3) (len hn))) (cons (substring hn 0 i) "bce_fast") (cons hn "checked"))))
-;; True when `op` is any direct call/tailcall opcode (`call`, `tailcall`, `h.mv.*`, `*.u`).
-(def- xa-on-direct-call-op-p (op)
-  (or (equal op "call") (equal op "tailcall") (equal op "h.mv.call") (equal op "h.mv.tailcall") (equal op "call.u") (equal op "tailcall.u")))
 ;; Extract list of AIR function names from list of AIR functions `fns`.
 (def xa-on-fn-names (fns acc) (if (null fns) (reverse acc) (xa-on-fn-names (cdr fns) (cons (xa-air-fn-name (car fns)) acc))))
-;; True when `fn` contains a direct call/tailcall to any key in map `pc` (used for `inline_size_guard_1pct` affected callers).
-(def- xa-on-calls-any-insts-p (is (i i64) (n i64) pc) (cond ((fx>= i n) nil) ((let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-                (cn (if (and (xa-on-direct-call-op-p op) (pairp as)) (xa-air-v-callee-name as) nil))) (and (stringp cn) (has pc cn))) t)
-        (t (xa-on-calls-any-insts-p is (fx+ i 1) n pc))))
-;; True when any block in `blks[b..nb)` calls any key in `pc`.
-(def- xa-on-calls-any-blks-p (blks (b i64) (nb i64) pc) (if (fx>= b nb) nil (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
-           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (tas (if (null tm) nil (xa-air-term-args tm)))
-           (cn (if (and (xa-on-direct-call-op-p top) (pairp tas)) (xa-air-v-callee-name tas) nil)))
-      (if (or (and (stringp cn) (has pc cn)) (xa-on-calls-any-insts-p is 0 (vec-len is) pc)) t (xa-on-calls-any-blks-p blks (fx+ b 1) nb pc)))))
 ;; Emit `#('I-from a caller snap)` for each transitive callee in `xs`.
 (def- xa-on-emit-prov-list (xs caller snap ev)
   (if (null xs) ev (xa-on-emit-prov-list (cdr xs) caller snap (if (equal (car xs) caller) ev (cons (xa-on-ev-ifrom (car xs) caller snap) ev)))))
@@ -377,11 +365,14 @@
         (xa-on-ret funcs nil on-p) (xa-air-opt-h-inline-pass-loop-on funcs dk rets-map cand-map 2 on-p nil)))))
 ;; Shared single-implementation AIR-H inline/IPA pipeline for both `xa-air-opt-h-inline-mod-on` (`m4b-p = nil`) and
 ;; `xa-air-opt-h-inline-m4b-fns-on` (`m4b-p = t`, running `xa-air-opt-h-known-clo-local` first).
-(def- xa-air-opt-h-inline-fns-core (funcs dk m4b-p on-p)
+(def- xa-air-opt-h-inline-fns-core (funcs dk m4b-p priv-mode on-p)
   (let* ((f0 (if m4b-p (xa-air-opt-h-known-clo-local funcs) funcs))
          (r1 (xa-air-sroa-clo-fns-on f0 dk on-p)) (r2 (xa-air-ipa-spec-hof-on (xa-on-v r1 on-p) dk on-p))
-         (f3 (xa-air-pcall-opt-fns (xa-on-v r2 on-p) dk)) (r4 (xa-air-opt-h-inline-local-fns-on f3 dk on-p))
-         (f4 (xa-on-v r4 on-p)) (ev4 (xa-on-cat (xa-on-cat (xa-on-e r1 on-p) (xa-on-e r2 on-p)) (xa-on-e r4 on-p)))
+         (f3 (xa-air-pcall-opt-fns (xa-on-v r2 on-p) dk))
+         (r3p (if priv-mode (xa-air-opt-h-inline-priv-fns-on f3 dk priv-mode on-p) (xa-on-ret f3 nil on-p)))
+         (f3p (xa-on-v r3p on-p)) (ev3p (xa-on-cat (xa-on-cat (xa-on-e r1 on-p) (xa-on-e r2 on-p)) (xa-on-e r3p on-p)))
+         (r4 (xa-air-opt-h-inline-local-fns-on f3p dk on-p))
+         (f4 (xa-on-v r4 on-p)) (ev4 (xa-on-cat ev3p (xa-on-e r4 on-p)))
          (r5 (xa-air-ipa-spec-fixnum-on f4 on-p)) (r6 (xa-air-opt-h-inline-leaf-loops-fns-on (xa-on-v r5 on-p) dk on-p))
          (f6 (xa-on-v r6 on-p)) (ev6 (xa-on-cat (xa-on-cat ev4 (xa-on-e r5 on-p)) (xa-on-e r6 on-p)))
          (r7 (xa-air-ipa-ret-sroa-on f6 dk on-p)) (r8 (xa-air-opt-h-inline-mv-post-fns-on (xa-on-v r7 on-p) dk on-p))
@@ -390,17 +381,28 @@
     (xa-on-ret nfuns ev8 on-p)))
 ;; Single implementation of `xa-air-opt-h-inline-m4b-fns` with optional opt-notes (`on-p`).
 (def xa-air-opt-h-inline-m4b-fns-on (funcs data-kinds on-p)
-  (xa-air-opt-h-inline-fns-core funcs data-kinds t on-p))
-;; Single implementation of `xa-air-opt-h-inline-mod` (relocated from `xa_air_opt_airh.aln`, preserving `keep-frames` and `wasm-compact`).
-(def xa-air-opt-h-inline-mod-on (hmod on-p) (if (not (and (pairp hmod) (eq (car hmod) 'air-mod))) (xa-on-ret hmod nil on-p)
-    (let* ((funcs (xa-air-mod-funcs hmod)) (compact-p (xa-air-opt-h-any-compact-p funcs))
+  (xa-air-opt-h-inline-fns-core funcs data-kinds t nil on-p))
+;; Module AIR-H inline core with explicit `allow-priv-p` control (round 2 of `xa-air-opt-h-mod-opts` passes `nil`).
+(def xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p on-p) (if (not (and (pairp hmod) (eq (car hmod) 'air-mod))) (xa-on-ret hmod nil on-p)
+    (let* ((funcs (xa-air-mod-funcs hmod)) (mattrs (xa-air-mod-attrs hmod)) (compact-p (xa-air-opt-h-any-compact-p funcs))
            (dk (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))) (if compact-p
         (let* ((sr (xa-air-sroa-clo-fns-on funcs dk on-p)) (nfuns (xa-air-opt-h-mv-stamp-fns-dk (xa-on-v sr on-p) dk))
-               (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod)))))
+               (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (if on-p (xa-on-cat (xa-on-e sr on-p) (xa-on-wasm-compact-ipa-notes funcs nil)) nil) on-p))
-        (let* ((rc (xa-air-opt-h-inline-fns-core funcs dk nil on-p)) (nfuns (xa-on-v rc on-p))
-               (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod)))))
+        (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact"))
+               (os-p (or (xa-air-v-has-attr-p mattrs "opt-size") (xa-air-opt-h-any-opt-size-p funcs)))
+               (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
+               (can-shk (not (xa-air-v-has-attr-p mattrs "no-shake")))
+               (priv-mode (cond
+                            ((or (not allow-priv-p) wc-p (and os-p wasm-p) (not (xa-air-opt-par-any-loop-opt-p funcs))) nil)
+                            (os-p (if can-shk 'os nil))
+                            (can-shk 'o2-shk)
+                            (t 'o2-noshk)))
+               (rc (xa-air-opt-h-inline-fns-core funcs dk nil priv-mode on-p)) (nfuns (xa-on-v rc on-p))
+               (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (xa-on-e rc on-p) on-p))))))
+;; Single implementation of `xa-air-opt-h-inline-mod` (relocated from `xa_air_opt_airh.aln`, honoring `keep-frames`, `-Os`, `--no-shake`, and `wasm-compact`).
+(def xa-air-opt-h-inline-mod-on (hmod on-p) (xa-air-opt-h-inline-mod-opts-on hmod t on-p))
 ;; Single implementation of per-chunk `-O1` leaf inlining + `_rmv` unboxing (relocated from `src/xa_comp_mod_m4b.aln`).
 (def xa-air-m4b-o1-chunk-opt-on (hfuncs o1-ctx data-kinds on-p)
   (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))
@@ -432,9 +434,10 @@
          (lr (xa-obj-lower-cmod-par cmod0 top-fn)) (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td)
-                  (if (eq o2-real t)
-                    (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 64000 2500))
-                    (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
+                  (let ((hm (if (eq o2-real t)
+                              (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 64000 2500))
+                              (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))))
+                    (xa-air-mk-mod (xa-air-mod-name hm) (xa-air-mod-data hm) (xa-air-mod-funcs hm) (cons "wasm-compact" (xa-air-mod-attrs hm))))
                   hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm")) ((xa-tgt-a64-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-a64")) (t hmod2)))
          (hmod2c (if (and (pairp exps) (not (xa-tgt-wasm-p td))) (xa-obj-add-fn-attr-mod hmod2b "ffi-lib") hmod2b))
@@ -447,13 +450,17 @@
                     (xa-air-mod-attrs hmod3a))
                   hmod3a))
          (hmod4 (if o0-p (xa-air-mk-mod (xa-air-mod-name hmod3) (xa-air-mod-data hmod3) (xa-air-mod-funcs hmod3) (cons "opt-o0" (xa-air-mod-attrs hmod3))) hmod3))
-         (hmod (if fs-p (xa-air-mk-mod (xa-air-mod-name hmod4) (xa-air-mod-data hmod4) (xa-air-mod-funcs hmod4) (cons "freestanding" (xa-air-mod-attrs hmod4))) hmod4))
+         (hmod5 (if fs-p (xa-air-mk-mod (xa-air-mod-name hmod4) (xa-air-mod-data hmod4) (xa-air-mod-funcs hmod4) (cons "freestanding" (xa-air-mod-attrs hmod4))) hmod4))
+         (hmod (if (null shk)
+                 (xa-air-mk-mod (xa-air-mod-name hmod5) (xa-air-mod-data hmod5) (xa-air-mod-funcs hmod5) (cons "no-shake" (xa-air-mod-attrs hmod5)))
+                 (xa-air-hmod-apply-no-shake hmod5 cmod0)))
          (mod-data (xa-air-mod-data hmod)) (data-map (xa-air-build-data-map-loop mod-data (map)))
          (or-res (xa-air-opt-compile-hmod-cw-on o0-p hmod nil nil on-p)) (lmod0 (xa-on-v or-res on-p))
          (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0)) (lfuncs (xa-air-mod-funcs lmod))
+         (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0)) (fn-lbl-map (if on-p (put fn-lbl-map1 '__on-p t) fn-lbl-map1))
-         (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
-         (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) (xa-cmod-upd cmod0 :data lam-dacc))))
+         (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0s) (xa-cmod-xcmdata cmod0s)))
+         (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) (xa-cmod-upd cmod0s :data lam-dacc))))
     (if on-p
       (let* ((fo (xa-cmod-xcmfunord cmod0))
              (ps-ev (if (null fo) nil (list (vec 'PS fo)))))
@@ -1108,17 +1115,14 @@
 ;; Replace slot 8 (`ev`) of LICM state vector `gs` when `len > 7`.
 (def xa-on-licm-gs-set-ev (gs ev)
   (if (fx<= (vec-len gs) 7) gs (vec (vec-ref gs 0) (vec-ref gs 1) (vec-ref gs 2) (vec-ref gs 3) (vec-ref gs 4) (vec-ref gs 5) (vec-ref gs 6) (vec-ref gs 7) ev)))
-;; Emit `#('A "inline_size_guard_1pct" owner)` for each candidate & actual calling function blocked by the 1% size guard.
-(def- xa-on-private-guard-callers (fns pc seen ev) (if (null fns) ev (let* ((f (car fns)) (nm (xa-air-fn-name f)) (blks (xa-air-fn-blocks f))
-           (hit (and (vecp blks) (xa-on-calls-any-blks-p blks 0 (vec-len blks) pc)))) (xa-on-private-guard-callers (cdr fns) pc (if hit (put seen nm t) seen)
-        (if (and hit (not (has seen nm))) (cons (xa-on-ev-a "inline_size_guard_1pct" nm) ev) ev)))))
-;; Emit `#('A "inline_size_guard_1pct" owner)` for candidate keys `ks`.
+;; Emit `#('A "inline_size_guard_1pct" owner)` for keys `ks` absent from `seen`.
 (def- xa-on-private-guard-ks (ks seen ev)
   (if (null ks) ev (xa-on-private-guard-ks (cdr ks) (put seen (car ks) t) (if (has seen (car ks)) ev (cons (xa-on-ev-a "inline_size_guard_1pct" (car ks)) ev)))))
-;; Emit module-level `inline_size_guard_1pct` info note plus exact concrete `#('A ...)` edges for blocked callers and candidates.
-(def xa-on-private-guard-ev (fns pc delta limit ev)
-  (let ((e0 (cons (xa-on-ev-n 'module-note "ipa" "info" "inline_size_guard_1pct" "module" (cat "delta=" (str delta) "/limit=" (str limit)) nil) ev)))
-    (xa-on-private-guard-callers fns pc (map) (xa-on-private-guard-ks (map-keys pc) (map) e0))))
+;; Emit module-level `inline_size_guard_1pct` info note plus exact concrete `#('A ...)` edges for budget-blocked candidates and eligible non-tail callers.
+(def xa-on-private-guard-ev (pc delta limit skip-c ev)
+  (let* ((e0 (cons (xa-on-ev-n 'module-note "ipa" "info" "inline_size_guard_1pct" "module" (cat "delta=" (str delta) "/limit=" (str limit)) nil) ev))
+         (e1 (xa-on-private-guard-ks (map-keys pc) (map) e0)))
+    (if (mapp skip-c) (xa-on-private-guard-ks (map-keys skip-c) pc e1) e1)))
 ;; Check whether any newly added block in `blks[b..nb)` carries `attr` (per-loop width retention!).
 (def xa-on-new-blks-has-attr-p (blks (b i64) (nb i64) attr)
   (cond ((fx>= b nb) nil) ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks b)) attr) t) (t (xa-on-new-blks-has-attr-p blks (fx+ b 1) nb attr))))
