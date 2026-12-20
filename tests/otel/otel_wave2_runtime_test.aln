@@ -37,12 +37,17 @@
     (progn (print (cat "[PASS] " name)) fails)
     (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
 
-(def- compile-bin ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
+;; Compile an Alien source string with explicit flags (no implicit --otel) into dir/tag.bin.
+(def- compile-bin-raw ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
   (let* ((sp (cat dir "/" tag ".aln"))
          (bp (cat dir "/" tag ".bin"))
          (_w (write-file sp src))
-         (argv (append (list "build/alien" "--lib-dir" "lib" "--file" sp "--otel" "--out-elf" bp) extra)))
+         (argv (append (list "build/alien" "--lib-dir" "lib" "--file" sp "--out-elf" bp) extra)))
     (cons bp (run-cmd argv))))
+
+;; Compile an Alien source string with --otel into dir/tag.bin.
+(def- compile-bin ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
+  (compile-bin-raw dir tag src (cons "--otel" extra)))
 
 ;; Core E2E suite source part 1: imports, decoders, strict tracestate/kv/baggage, sampler, deep/dynamic/MV/arena unwind.
 (def- core-e2e-src-a () -> str
@@ -1190,6 +1195,85 @@
       (and (fx= (nth 1 c1) 0) (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
       (cat (nth 1 r2) (nth 3 r2)) f1)))
 
+;; Verify detached sidecar_delete OOM unwind, otel-spawn-child hygiene/depth255 parity, and >64 MiB OTLP fallback.
+(def- test-w6-oom-hygiene-and-pb-big ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((oom-src
+           (cat
+             "(def count-err ((v any) (i i64) (n i64) (acc i64)) -> i64\n"
+             "  (if (fx>= i n) acc\n"
+             "    (let* ((s (at v i)) (fl (bytes-u32-at s 4)) (sc (fxand (fxshr fl 19) 3)))\n"
+             "      (count-err v (fx+ i 1) n (if (fx= sc 2) (fx+ acc 1) acc)))))\n"
+             "(def drain-all ((cap any) (cnt i64) (ec i64)) -> (pair i64 i64) (!trace !io)\n"
+             "  (let* ((v (cdr (otel-ring-drain cap 128))) (n (len v)))\n"
+             "    (if (fx= n 0) (cons cnt ec) (drain-all cap (fx+ cnt n) (fx+ ec (count-err v 0 n 0))))))\n"
+             "(def wait-n ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wait-n (fx- n 1)))))\n"
+             "(def bcast ((ps (list any)) (msg any)) -> i64 !actors\n"
+             "  (if (null ps) 0 (progn (send (car ps) msg) (bcast (cdr ps) msg))))\n"
+             "(def victim ((p any) (idx i64)) -> i64 (!trace !actors)\n"
+             "  (with-span \"w6.oom.outer\" (list (otel-kv-i64 \"o\" idx))\n"
+             "    (with-span \"w6.oom.inner\" (list (otel-kv-i64 \"i\" idx))\n"
+             "      (send p 'r) (recv) 0)))\n"
+             "(def sp-v ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx>= i n) acc\n"
+             "    (let* ((p (otel-spawn-child victim (list me i))) (_m (monitor p)))\n"
+             "      (sp-v (fx+ i 1) n me (cons p acc)))))\n"
+             "(def main () -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 65536 16777216)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+             "         (ps (with-span \"w6.oom.root\" nil (sp-v 0 24 me nil)))\n"
+             "         (_r (wait-n 24)) (_b (bcast ps 'go)) (_d (wait-n 24))\n"
+             "         (_bs (otel-provider-begin-shutdown cap))\n"
+             "         (dr (drain-all cap 0 0)) (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc)) (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= (car dr) 49) (fx> (cdr dr) 0)\n"
+             "             (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0) (car fs)) 0 1)))\n"))
+         (c-oom (compile-bin dir "w6_sidecar_oom" oom-src '("--acr" "-O2")))
+         (r-oom (if (fx= (nth 1 c-oom) 0)
+                  (run-cmd (list "env" "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1"
+                                 (car c-oom) "--call" "main" "--args" "()"))
+                  '(-1 "" "" "")))
+         (f1 (check "wave6-sidecar-delete-detached-oom-unwind"
+               (and (fx= (nth 1 c-oom) 0) (fx= (nth 0 r-oom) 0) (exact-out-p (nth 1 r-oom) "0"))
+               (cat (nth 4 c-oom) (nth 1 r-oom) (nth 3 r-oom)) fails))
+         (hyg-src
+           (cat
+             "(def child-v ((p any) (x any)) -> i64 (!trace !actors) (progn (send p (if (vecp x) 99 x)) 0))\n"
+             "(def mk-nested ((d i64) (v any)) -> any (if (fx<= d 0) v (mk-nested (fx- d 1) (vec v))))\n"
+             "(def test-shadow () -> i64 (!trace !actors)\n"
+             "  (let* ((me (self)) (a1 (list me 11)) (list 7) (apply 8) (spawn 9) (otel-ctx-get 10))\n"
+             "    (otel-spawn-child child-v a1)\n"
+             "    (fx+ (fx+ list apply) (fx+ (fx+ spawn otel-ctx-get) (recv)))))\n"
+             "(def test-inline-lam () -> i64 (!trace !actors)\n"
+             "  (let ((me (self))) (otel-spawn-child (lambda ((p any)) (send p 33) 0) (list me)) (recv)))\n"
+             "(def test-depth255 () -> i64 (!trace !actors)\n"
+             "  (let* ((me (self)) (v255 (mk-nested 255 1)) (va (list me v255)))\n"
+             "    (otel-spawn-child child-v (list me v255))\n"
+             "    (let ((r1 (recv))) (otel-spawn-child child-v va) (fx+ r1 (recv)))))\n"
+             "(def main () -> i64 (!trace !actors !io)\n"
+             "  (if (and (fx= (test-shadow) 45) (fx= (test-inline-lam) 33) (fx= (test-depth255) 198)) 0 1))\n"))
+         (c-hyg-on (compile-bin dir "w6_hyg_on" hyg-src '("--acr" "--caps" "trace,actors,io" "-O2")))
+         (r-hyg-on (if (fx= (nth 1 c-hyg-on) 0) (run-cmd (list (car c-hyg-on) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (c-hyg-off (compile-bin-raw dir "w6_hyg_off" hyg-src '("--no-otel" "--acr" "--caps" "trace,actors,io" "-O2")))
+         (r-hyg-off (if (fx= (nth 1 c-hyg-off) 0) (run-cmd (list (car c-hyg-off) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f2 (check "wave6-spawn-hygiene-inline-lam-and-depth255-otel-vs-no-otel"
+               (and (fx= (nth 1 c-hyg-on) 0) (fx= (nth 0 r-hyg-on) 0) (exact-out-p (nth 1 r-hyg-on) "0")
+                    (fx= (nth 1 c-hyg-off) 0) (fx= (nth 0 r-hyg-off) 0) (exact-out-p (nth 1 r-hyg-off) "0"))
+               (cat (nth 4 c-hyg-on) (nth 1 r-hyg-on) (nth 4 c-hyg-off) (nth 1 r-hyg-off)) f1))
+         (big-src
+           (cat
+             "(import otel.proto_wire :as pw)\n"
+             "(def mk-s ((s str) (k i64)) -> str (if (fx<= k 0) s (mk-s (cat s s) (fx- k 1))))\n"
+             "(def main () -> i64 !io\n"
+             "  (let* ((s34 (sub (mk-s \"0123456789abcdef\" 22) 0 34000000))\n"
+             "         (w (pw/otel-pb-encode-trace-request (pw/make-otelresource (vec) 0) (pw/make-otelscope \"\" \"\" (vec) 0) (vec) s34)))\n"
+             "    (if (fx= (len w) 68000024) 0 1)))\n"))
+         (c-big (compile-bin-raw dir "w6_pb_big" big-src '("-O2")))
+         (r-big (if (fx= (nth 1 c-big) 0) (run-cmd (list (car c-big) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
+    (check "wave6-pb-large-68mb-request-fallback"
+      (and (fx= (nth 1 c-big) 0) (fx= (nth 0 r-big) 0) (exact-out-p (nth 1 r-big) "0"))
+      (cat (nth 4 c-big) (nth 1 r-big) (nth 3 r-big)) f2)))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -1207,7 +1291,8 @@
          (f11 (test-w4-acr-try-and-catch-regress dir f10))
          (f12 (test-w4-par-jit-and-a64-jit-otel dir f11))
          (f13 (test-w6-detached-spans-and-spawn-hygiene dir f12))
+         (f14 (test-w6-oom-hygiene-and-pb-big dir f13))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f13 0)
+    (if (fx= f14 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f13) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f14) " ===")) (error "otel_wave2_runtime_test failed")))))
