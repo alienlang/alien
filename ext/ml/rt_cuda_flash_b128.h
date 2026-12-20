@@ -19487,6 +19487,8 @@ static inline bool rt_flash_b128_overlap(const RtSlot *a, const RtSlot *b) {
     return a0 < b1 && b0 < a1;
 }
 
+static void rt_flash_sm90a_prepare(RtState *st);
+
 static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, char *errcode, char *errbuf, size_t errsz) {
     /* q k v o lse B Hq Hkv Sq Sk D qk_scale v_scale causal [vt_pretransposed|0] */
     uint64_t hq_s = 0, hk_s = 0, hv_s = 0, ho_s = 0, hl_s = 0, hvt = 0;
@@ -19497,7 +19499,7 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
         !rt_parse_int(a[5], &B) || !rt_parse_int(a[6], &Hq) || !rt_parse_int(a[7], &Hkv) ||
         !rt_parse_int(a[8], &Sq) || !rt_parse_int(a[9], &Sk) || !rt_parse_int(a[10], &D) ||
         !rt_parse_f64_str(a[11], &qks) || !rt_parse_f64_str(a[12], &vs) || !rt_parse_int(a[13], &causal) ||
-        (narg == 15 && !rt_parse_u64(a[14], &hvt)) ||
+        (narg == 15 && strcmp(a[14], "bshd") != 0 && !rt_parse_u64(a[14], &hvt)) ||
         B < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 || Sq < 1 || Sk < 16 || (Sk & 15) != 0 || D != 128 ||
         (causal & ~1) || !isfinite(qks) || !isfinite(vs) ||
         !isfinite((float)qks) || !((float)qks > 0.0f) ||
@@ -19518,6 +19520,60 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
         __builtin_mul_overflow(kn, 128ULL, &kn)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: shape overflow");
+        return -1;
+    }
+    bool is_bshd = (narg == 15 && strcmp(a[14], "bshd") == 0);
+    if (is_bshd) {
+        RtSlot *sq_s = rt_lookup_handle(st, hq_s), *sk_s = rt_lookup_handle(st, hk_s), *sv_s = rt_lookup_handle(st, hv_s);
+        RtSlot *so_s = rt_lookup_handle(st, ho_s), *sl_s = hl_s ? rt_lookup_handle(st, hl_s) : NULL;
+        if (!sq_s || !sk_s || !sv_s || !so_s || (hl_s && !sl_s) ||
+            !sq_s->is_cuda || !sk_s->is_cuda || !sv_s->is_cuda || !so_s->is_cuda || (sl_s && !sl_s->is_cuda) ||
+            sq_s->dtype != DT_U8 || sk_s->dtype != DT_U8 || sv_s->dtype != DT_U8 ||
+            so_s->dtype != DT_BF16 || (sl_s && sl_s->dtype != DT_F32) ||
+            (uint64_t)sq_s->numel < qn || (uint64_t)sk_s->numel < kn || (uint64_t)sv_s->numel < kn ||
+            (uint64_t)so_s->numel < qn || (sl_s && (uint64_t)sl_s->numel < ln) ||
+            ((uint64_t)sq_s->dev_ptr & 15ULL) || ((uint64_t)sk_s->dev_ptr & 15ULL) ||
+            ((uint64_t)sv_s->dev_ptr & 15ULL) || ((uint64_t)so_s->dev_ptr & 1ULL) ||
+            (sl_s && ((uint64_t)sl_s->dev_ptr & 3ULL)) ||
+            rt_flash_b128_overlap(so_s, sq_s) || rt_flash_b128_overlap(so_s, sk_s) ||
+            rt_flash_b128_overlap(so_s, sv_s) || (sl_s && rt_flash_b128_overlap(so_s, sl_s)) ||
+            (sl_s && (rt_flash_b128_overlap(sl_s, sq_s) || rt_flash_b128_overlap(sl_s, sk_s) ||
+                      rt_flash_b128_overlap(sl_s, sv_s)))) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): bad slot dtype, size, alignment or alias");
+            return -1;
+        }
+        if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock ||
+            strcmp(st->sm_arch, "sm_90") != 0 || Sq < 128 || Sk < 128 || (causal && Sq != Sk)) {
+            strcpy(errcode, "ERR_UNSUPPORTED");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128");
+            return -1;
+        }
+        if (!st->cu.sm90a_wgmma) {
+            if (rt_cuda_capture_state(st) != 0) {
+                if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+                strcpy(errcode, "ERR_CAPTURE");
+                snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): call FLASH_ATTN_PREPARE before capture");
+                return -1;
+            }
+            rt_flash_sm90a_prepare(st);
+        }
+        const RtSm90WgmmaState *ws8 = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
+        if (!ws8 || !ws8->initialized || !ws8->has_sm90a) {
+            strcpy(errcode, "ERR_UNSUPPORTED");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 unavailable");
+            return -1;
+        }
+        CUresult r8 = rt_cuda_sm90a_dense_bshd_attn_fp8_fwd(
+            st, ws8, sq_s->dev_ptr, sk_s->dev_ptr, sv_s->dev_ptr, so_s->dev_ptr, sl_s ? sl_s->dev_ptr : 0,
+            B, Sq, Sk, Hq, Hkv, (float)qks, (float)vs, causal != 0);
+        if (r8 == CUDA_SUCCESS) {
+            st->cuda_launches++;
+            return 1;
+        }
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 launch failed (%d)", (int)r8);
         return -1;
     }
     if (!rt_flash_b128_ensure_fp8(st, errcode, errbuf, errsz)) return -1;

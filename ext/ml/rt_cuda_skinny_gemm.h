@@ -14930,6 +14930,136 @@ static uint64_t rt_sk_tune_budget_ns(void) {
     return (uint64_t)ms * UINT64_C(1000000);
 }
 
+/* Times n_rep consecutive launches with NO L2 flush (for A-B-B-A head-to-head on large compute-bound GEMMs). */
+static float rt_sk_time_burst(RtState *st, RtSkinnyCtx *cx, const RtSkLtDesc *d, CUdeviceptr x, CUdeviceptr w,
+                              CUdeviceptr y, const RtLtAlgo *algo, size_t bytes, const RtSkPlan *p,
+                              uint64_t deadline, int n_rep) {
+    if (!rt_lt_budget_left(deadline)) return INFINITY;
+    if (st->cu.cuEventRecord(cx->ev0, st->cu.stream) != CUDA_SUCCESS) { st->poisoned = true; return INFINITY; }
+    for (int i = 0; i < n_rep; ++i) {
+        cublasStatus_t s = rt_sk_launch_cand(st, d, x, w, y, algo, bytes, p, 0);
+        if (s != CUBLAS_STATUS_SUCCESS) {
+            if (s != (cublasStatus_t)15) st->poisoned = true;
+            return INFINITY;
+        }
+    }
+    if (st->cu.cuEventRecord(cx->ev1, st->cu.stream) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return INFINITY;
+    }
+    if (!rt_lt_wait_event(st, cx->ev1, deadline))
+        return INFINITY;
+    float ms = 0.0f;
+    if (st->cu.cuEventElapsedTime(&ms, cx->ev0, cx->ev1) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return INFINITY;
+    }
+    if (!(ms > 0.0f) || !isfinite(ms))
+        return INFINITY;
+    return ms / (float)n_rep;
+}
+
+static bool rt_sk_tune_bf16_abba(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
+                                 RtSkPlan *plan, uint64_t deadline) {
+    struct RtCublasLt *lt = st->cublaslt;
+    RtSkLtDesc d_col, d_inc;
+    bool has_inc_desc = false;
+    bool confirmed = false;
+    if (!rt_sk_lt_desc(st, cx, plan, SK_PLAN_LT_COL, x, w, &d_col)) return false;
+    if (plan->kind == SK_PLAN_LT_COL || plan->kind == SK_PLAN_LT_ROW) {
+        if (!rt_sk_lt_desc(st, cx, plan, plan->kind, x, w, &d_inc)) {
+            rt_sk_lt_desc_free(lt, &d_col);
+            return false;
+        }
+        has_inc_desc = true;
+    }
+    const RtSkLtDesc *inc_d = has_inc_desc ? &d_inc : NULL;
+    const RtLtAlgo *inc_algo = has_inc_desc ? &plan->algo : NULL;
+    size_t inc_ws = has_inc_desc ? plan->ws : 0;
+
+    RtLtHeuristic cand[16];
+    int count = 0;
+    RtLtPreference pref = (lt->pref16 && !rt_gemm_fp32_reduction()) ? lt->pref16 : lt->pref;
+    if (lt->heuristic(lt->handle, d_col.op, d_col.a, d_col.b, d_col.c, d_col.c, pref, 16, cand, &count) != CUBLAS_STATUS_SUCCESS ||
+        count <= 0) {
+        if (pref == lt->pref ||
+            lt->heuristic(lt->handle, d_col.op, d_col.a, d_col.b, d_col.c, d_col.c, lt->pref, 16, cand, &count) != CUBLAS_STATUS_SUCCESS ||
+            count <= 0) {
+            if (has_inc_desc) rt_sk_lt_desc_free(lt, &d_inc);
+            rt_sk_lt_desc_free(lt, &d_col);
+            return false;
+        }
+    }
+    double flops = 2.0 * (double)plan->m * (double)plan->n * (double)plan->k;
+    int n_rep = (flops > 1.5e12) ? 3 : ((flops > 3.0e11) ? 5 : 10);
+    int lim = count > 8 ? 8 : count;
+    float bw = rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_algo, inc_ws, plan, deadline, 2);
+    if (!isfinite(bw) || st->poisoned) {
+        if (has_inc_desc) rt_sk_lt_desc_free(lt, &d_inc);
+        rt_sk_lt_desc_free(lt, &d_col);
+        return false;
+    }
+    int win_i = -1;
+    float best_gain = 1.0f;
+    for (int i = 0; i < lim && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
+        if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
+        float tw = rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, deadline, 1);
+        if (!isfinite(tw)) continue;
+        float ra[6], rb[6];
+        bool ok = true;
+        for (int r = 0; ok && r < 3; ++r) {
+            ra[r * 2] = rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_algo, inc_ws, plan, deadline, n_rep);
+            if (!isfinite(ra[r * 2]) || st->poisoned) { ok = false; break; }
+            rb[r * 2] = rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, deadline, n_rep);
+            if (!isfinite(rb[r * 2]) || st->poisoned) { ok = false; break; }
+            rb[r * 2 + 1] = rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, deadline, n_rep);
+            if (!isfinite(rb[r * 2 + 1]) || st->poisoned) { ok = false; break; }
+            ra[r * 2 + 1] = rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_algo, inc_ws, plan, deadline, n_rep);
+            if (!isfinite(ra[r * 2 + 1]) || st->poisoned) { ok = false; break; }
+        }
+        if (st->poisoned) { win_i = -1; break; }
+        if (!ok) continue;
+        for (int a = 0; a < 6; ++a) for (int b = a + 1; b < 6; ++b) {
+            if (ra[a] > ra[b]) { float t = ra[a]; ra[a] = ra[b]; ra[b] = t; }
+            if (rb[a] > rb[b]) { float t = rb[a]; rb[a] = rb[b]; rb[b] = t; }
+        }
+        float gain = (ra[2] + ra[3]) / (rb[2] + rb[3]);
+        if (gain > 1.012f && gain > best_gain) {
+            best_gain = gain;
+            win_i = i;
+        }
+    }
+    if (win_i >= 0 && !st->poisoned && rt_lt_budget_left(deadline)) {
+        float ca[6], cb[6];
+        bool okc = true;
+        for (int r = 0; okc && r < 3; ++r) {
+            ca[r * 2] = rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_algo, inc_ws, plan, deadline, n_rep);
+            if (!isfinite(ca[r * 2]) || st->poisoned) { okc = false; break; }
+            cb[r * 2] = rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[win_i].algo, cand[win_i].workspace_size, plan, deadline, n_rep);
+            if (!isfinite(cb[r * 2]) || st->poisoned) { okc = false; break; }
+            cb[r * 2 + 1] = rt_sk_time_burst(st, cx, &d_col, x, w, y, &cand[win_i].algo, cand[win_i].workspace_size, plan, deadline, n_rep);
+            if (!isfinite(cb[r * 2 + 1]) || st->poisoned) { okc = false; break; }
+            ca[r * 2 + 1] = rt_sk_time_burst(st, cx, inc_d, x, w, y, inc_algo, inc_ws, plan, deadline, n_rep);
+            if (!isfinite(ca[r * 2 + 1]) || st->poisoned) { okc = false; break; }
+        }
+        if (okc && !st->poisoned) {
+            for (int a = 0; a < 6; ++a) for (int b = a + 1; b < 6; ++b) {
+                if (ca[a] > ca[b]) { float t = ca[a]; ca[a] = ca[b]; ca[b] = t; }
+                if (cb[a] > cb[b]) { float t = cb[a]; cb[a] = cb[b]; cb[b] = t; }
+            }
+            if ((ca[2] + ca[3]) / (cb[2] + cb[3]) > 1.010f) {
+                plan->kind = SK_PLAN_LT_COL;
+                plan->algo = cand[win_i].algo;
+                plan->ws = cand[win_i].workspace_size;
+                confirmed = true;
+            }
+        }
+    }
+    if (has_inc_desc) rt_sk_lt_desc_free(lt, &d_inc);
+    rt_sk_lt_desc_free(lt, &d_col);
+    return confirmed;
+}
+
 static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, RtSkPlan *plan,
                        int wslot) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -14988,6 +15118,12 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
     rt_sk_tune_kind(st, cx, SK_PLAN_LT_COL, x, w, y, plan, &best, deadline);
     if (!force_inplace || plan->kind == SK_PLAN_CLASSIC)
         rt_sk_tune_kind(st, cx, SK_PLAN_LT_ROW, x, w, y, plan, &best, deadline);
+    bool abba_confirmed = false;
+    if (plan->dt == DT_BF16 && strcmp(st->sm_arch, "sm_90") == 0 &&
+        (double)plan->m * (double)plan->n * (double)plan->k >= 3.2e10 &&
+        !st->poisoned && rt_lt_budget_left(deadline)) {
+        abba_confirmed = rt_sk_tune_bf16_abba(st, cx, x, w, y, plan, deadline);
+    }
     RtSkKmajor *km = NULL;
     bool built = false;
     if (plan->tb && wslot > 0 && cx->static_weights && plan->dt == DT_F32 && !st->poisoned &&
@@ -15014,7 +15150,7 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
         }
         return;
     }
-    if (!force_inplace) {
+    if (!force_inplace && !abba_confirmed) {
         RtSkLtDesc d;
         float again = INFINITY;
         uint64_t confirm_ns = (budget_ns > SK_TUNE_BUDGET_NS) ? budget_ns : (budget_ns / 4u);
