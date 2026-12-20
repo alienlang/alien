@@ -5,7 +5,12 @@
   (import prop :as rng)
   (import result :as r)
   (export HmcOptions make-HmcOptions MhOptions make-MhOptions McmcChain mcmcchain-draws mcmcchain-accepted
-    mcmcchain-divergent mcmcchain-step-size hmc-dim-ok? hmc hmc-chains mh)
+    mcmcchain-divergent mcmcchain-step-size hmc-dim-ok? hmc hmc-chains hmc-chains-map hmc-chains-with
+    hmc-chains-map-with mh HmcIpCfg hmcipcfg-n hmcipcfg-warm hmcipcfg-draws hmcipcfg-leaps hmcipcfg-adapt
+    Adapt hmc-ip-check hmc-ip-init-state hmc-ip-copy! hmc-ip-grad-ok? hmc-ip-batch-draws hmc-ip-gather!
+    hmc-ip-bm! hmc-ip-kick-zb! hmc-ip-kick-direct! hmc-ip-drift-from! hmc-ip-drift-self! hmc-ip-kick!
+    hmc-ip-decide hmc-ip-warm-adapt hmc-ip-store! hmc-ip-skip hmc-ip-adapt hmc-ip-make-chain
+    hmc-ip-make-chain-yb all-finite?)
 
   ;; Adaptation uses a target acceptance probability of 0.8 and ends with warmup.
   (struct HmcOptions (warmup i64) (draws i64) (step-size f64) (leapfrog-steps i64) (adapt bool))
@@ -22,7 +27,10 @@
   (struct Adapt (mu f64) (hbar f64) (log-average f64))
   ;; Explicit work item makes the chain seed independent of scheduling.
   (struct Job (start f64-vec) (id i64))
+  ;; Loop-invariant configuration for zero-allocation in-place HMC kernels.
+  (struct HmcIpCfg (n i64) (warm i64) (draws i64) (leaps i64) (adapt bool))
   (type Target (fn (f64-vec) (pair f64 f64-vec)))
+  (type ChainRunner (fn (f64-vec HmcOptions i64 i64 p/ProbLimits) (r/Result McmcChain str)))
   (type Density (fn (f64-vec) f64))
 
   ;; Body-only inline finiteness check avoiding cross-module call overhead.
@@ -294,15 +302,34 @@
   (def- step-vector ((x f64-vec) (d f64-vec) (eps f64) (n i64)) -> f64-vec
     (step-vector! (f64-vec-make n 0.0) x d eps 0 n))
 
-  ;; Checks finiteness of an f64-vec with zero cross-module overhead, four lanes per step: x - x is 0.0 for a finite
-  ;; lane and NaN otherwise, and NaN survives the sum, so one comparison decides each group exactly.
-  (def- all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
+  ;; Inner 8-lane finiteness loop on pre-checked [i, n) range (inline rem==2, zero overflow).
+  (def- all-finite-loop? ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))) (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
-         (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0) (all-finite? v (fx+ i 4) n) nil)))
+      ((fx<= (fx+ i 8) n)
+       (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1)))
+              (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3)))
+              (e (f64-vec-ref v (fx+ i 4))) (f (f64-vec-ref v (fx+ i 5)))
+              (g (f64-vec-ref v (fx+ i 6))) (h (f64-vec-ref v (fx+ i 7)))
+              (s0 (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))))
+              (s1 (f64+ (f64+ (f64- e e) (f64- f f)) (f64+ (f64- g g) (f64- h h)))))
+         (if (f64= (f64+ s0 s1) 0.0) (all-finite-loop? v (fx+ i 8) n) nil)))
       ((fx>= i n) t)
-      (t (if (fin-p (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n) nil))))
+      ((fx= (fx- n i) 2)
+       (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))))
+         (f64= (f64+ (f64- a a) (f64- b b)) 0.0)))
+      ((fx<= (fx+ i 4) n)
+       (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1)))
+             (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
+         (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0)
+           (all-finite-loop? v (fx+ i 4) n) nil)))
+      (t (if (fin-p (f64-vec-ref v i)) (all-finite-loop? v (fx+ i 1) n) nil))))
+
+  ;; Checks finiteness of v[i..n-1] with O(1) bounds guard, returning nil on invalid [i, n) slice.
+  (def all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((or (fx< i 0) (fx< n 0) (fx> i n) (fx> n (f64-vec-len v))) nil)
+      ((fx= i n) t)
+      (t (all-finite-loop? v i n))))
 
   ;; Validates user callbacks before using their output as a momentum increment.
   (def- evaluate ((target Target) (q f64-vec) (n i64)) -> (r/Option Point)
@@ -347,13 +374,13 @@
       (store! (f64-vec-set out (fx+ base i) (f64-vec-ref x i)) x base (fx+ i 1) n)))
 
   ;; PTW-chained 1x tail for per-draw stores (step=1 param keeps loop-opt without lv_ow_lv0 -> chains store-draw-8x!.lambda in M4b!).
-  (def- store-draw-1x! ((out !f64-vec) (i i64) (x f64-vec) (base i64) (n i64) (step i64)) -> !f64-vec
+  (def- store-draw-1x! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64) (step i64)) -> !f64-vec
     (if (fx>= i n)
       (if (fx= n 2147483647) (f64-vec-set out 0 0.0) out)
       (store-draw-1x! (f64-vec-set out (fx+ base i) (f64-vec-ref x i)) (fx+ i step) x base n step)))
 
   ;; PTW-chained 8x-unrolled per-draw store with split 4+4 registers, inline rem==0/2/4 & sandwich BCE (zero XMM spills).
-  (def- store-draw-8x! ((out !f64-vec) (i i64) (x f64-vec) (base i64) (n i64)) -> !f64-vec
+  (def- store-draw-8x! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64)) -> !f64-vec
     (let ((i7 (fx+ i 7)))
       (if (fx>= i7 n)
         (let ((rem (fx- n i)))
@@ -395,13 +422,13 @@
             (store! out (point-q next) (fx* (fx- i warm) n) 0 n))))))
 
   ;; 1x tail for fused final half-step momentum kick + exact left-to-right kinetic energy.
-  (def- kick-kinetic-1x ((v &f64-vec) (g f64-vec) (heps f64) (i i64) (n i64) (acc f64)) -> f64
+  (def- kick-kinetic-1x ((v &f64-vec) (g &f64-vec) (heps f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let ((x (f64+ (f64* (f64-vec-ref g i) heps) (f64-vec-ref v i))))
         (kick-kinetic-1x v g heps (fx+ i 1) n (f64+ acc (f64* (f64* 0.5 x) x))))))
 
   ;; 8x-unrolled fused final half-step momentum kick + exact left-to-right kinetic energy (sandwich BCE, inline rem==0/2).
-  (def- kick-kinetic ((v &f64-vec) (g f64-vec) (heps f64) (i i64) (n i64) (acc f64)) -> f64
+  (def- kick-kinetic ((v &f64-vec) (g &f64-vec) (heps f64) (i i64) (n i64) (acc f64)) -> f64
     (let ((i7 (fx+ i 7)))
       (if (fx>= i7 n)
         (let ((rem (fx- n i)))
@@ -500,13 +527,13 @@
           (drift-8x! qn (fx+ i 8) xq v n eps (f64+ (f64+ acc (f64+ (f64+ q0 q1) (f64+ q2 q3))) s1))))))
 
   ;; PTW-chained 1x tail for interior momentum kick (step=1 param keeps loop-opt without lv_ow_lv0 -> chains kick-8x!.lambda in M4b!).
-  (def- kick-1x! ((v !f64-vec) (i i64) (ng f64-vec) (n i64) (step i64) (eps f64)) -> !f64-vec
+  (def- kick-1x! ((v !f64-vec) (i i64) (ng &f64-vec) (n i64) (step i64) (eps f64)) -> !f64-vec
     (if (fx>= i n)
       (if (fx= n 2147483647) (f64-vec-set v 0 0.0) v)
       (kick-1x! (f64-vec-set v i (f64+ (f64* (f64-vec-ref ng i) eps) (f64-vec-ref v i))) (fx+ i step) ng n step eps)))
 
   ;; PTW-chained 8x-unrolled interior momentum kick (split 4+4 regs: zero XMM spills, single sandwich BCE per 8 lanes, inline rem==0/2).
-  (def- kick-8x! ((v !f64-vec) (i i64) (ng f64-vec) (n i64) (eps f64)) -> !f64-vec
+  (def- kick-8x! ((v !f64-vec) (i i64) (ng &f64-vec) (n i64) (eps f64)) -> !f64-vec
     (let ((i7 (fx+ i 7)))
       (if (fx>= i7 n)
         (let ((rem (fx- n i)))
@@ -544,7 +571,7 @@
           (kick-8x! vn (fx+ i 8) ng n eps)))))
 
   ;; PTW-chained 1x tail for Box-Muller + exact left-to-right k0 + initial half-step kick (i64 i at param 1, stores k0 in v[n]).
-  (def- refresh-kick-1x! ((v !f64-vec) (i i64) (cg f64-vec) (h i64) (l i64) (n i64) (heps f64) (acc f64)) -> !f64-vec
+  (def- refresh-kick-1x! ((v !f64-vec) (i i64) (cg &f64-vec) (h i64) (l i64) (n i64) (heps f64) (acc f64)) -> !f64-vec
     (if (fx>= i n)
       (f64-vec-set v n (f64* 0.5 acc))
       (let* ((tab (hmc-mtab-lit))
@@ -558,7 +585,7 @@
 
   ;; PTW-chained 2x-unrolled Box-Muller + exact left-to-right k0 + initial half-step kick:
   ;; issues both sqrtsd back-to-back BEFORE both cos-2pi-sm64 so 15-cycle sqrt latency hides under cos ALU/FP work!
-  (def- refresh-kick-2x! ((v !f64-vec) (i i64) (cg f64-vec) (h i64) (l i64) (n i64) (heps f64) (acc f64)) -> !f64-vec
+  (def- refresh-kick-2x! ((v !f64-vec) (i i64) (cg &f64-vec) (h i64) (l i64) (n i64) (heps f64) (acc f64)) -> !f64-vec
     (let ((i1 (fx+ i 1)))
       (if (fx>= i1 n)
         (if (fx>= i n) (f64-vec-set v n (f64* 0.5 acc)) (refresh-kick-1x! v i cg h l n heps acc))
@@ -611,7 +638,6 @@
             (x1# (f64-vec-ref ,x (fx+ ,off 1))) (x0# (f64-vec-ref ,x ,off)))
        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,out (fx+ ,base (fx+ ,off 3)) x3#)
          (fx+ ,base (fx+ ,off 2)) x2#) (fx+ ,base (fx+ ,off 1)) x1#) (fx+ ,base ,off) x0#)))
-
 
   ;; Extracts upper 32 bits of u64 state s into an unboxed fixnum.
   (defmacro u64-hi32 (s) `(u64->fx (u64-shr ,s 32)))
@@ -757,24 +783,24 @@
   (def- kick-10! ((v !f64-vec) (ng f64-vec) (eps f64)) -> !f64-vec
     (kick-10-pwf! v ng eps 0))
 
-  ;; Direct 10-lane final kick + kinetic energy (exact left-to-right sum, single * 0.5!).
+  ;; Direct 10-lane final kick + kinetic energy using overflow-resistant (0.5 * x) * x matching kick-kinetic.
   (def- kk-10 ((v &f64-vec) (g f64-vec) (heps f64)) -> f64
     (let* ((_a (f64-vec-ref g 9)) (_b (f64-vec-ref v 9))
            (x0 (f64+ (f64* (f64-vec-ref g 0) heps) (f64-vec-ref v 0)))
            (x1 (f64+ (f64* (f64-vec-ref g 1) heps) (f64-vec-ref v 1)))
-           (a1 (f64+ (f64* x0 x0) (f64* x1 x1)))
+           (a1 (f64+ (f64* (f64* 0.5 x0) x0) (f64* (f64* 0.5 x1) x1)))
            (x2 (f64+ (f64* (f64-vec-ref g 2) heps) (f64-vec-ref v 2)))
            (x3 (f64+ (f64* (f64-vec-ref g 3) heps) (f64-vec-ref v 3)))
-           (a2 (f64+ (f64+ a1 (f64* x2 x2)) (f64* x3 x3)))
+           (a2 (f64+ (f64+ a1 (f64* (f64* 0.5 x2) x2)) (f64* (f64* 0.5 x3) x3)))
            (x4 (f64+ (f64* (f64-vec-ref g 4) heps) (f64-vec-ref v 4)))
            (x5 (f64+ (f64* (f64-vec-ref g 5) heps) (f64-vec-ref v 5)))
-           (a3 (f64+ (f64+ a2 (f64* x4 x4)) (f64* x5 x5)))
+           (a3 (f64+ (f64+ a2 (f64* (f64* 0.5 x4) x4)) (f64* (f64* 0.5 x5) x5)))
            (x6 (f64+ (f64* (f64-vec-ref g 6) heps) (f64-vec-ref v 6)))
            (x7 (f64+ (f64* (f64-vec-ref g 7) heps) (f64-vec-ref v 7)))
-           (a4 (f64+ (f64+ a3 (f64* x6 x6)) (f64* x7 x7)))
+           (a4 (f64+ (f64+ a3 (f64* (f64* 0.5 x6) x6)) (f64* (f64* 0.5 x7) x7)))
            (x8 (f64+ (f64* (f64-vec-ref g 8) heps) (f64-vec-ref v 8)))
            (x9 (f64+ (f64* (f64-vec-ref g 9) heps) (f64-vec-ref v 9))))
-      (f64* 0.5 (f64+ (f64+ a4 (f64* x8 x8)) (f64* x9 x9)))))
+      (f64+ (f64+ a4 (f64* (f64* 0.5 x8) x8)) (f64* (f64* 0.5 x9) x9))))
 
   ;; Zero-boxing leapfrog integrator for warmup & general dimensions: returns (values ke1 nlp q ng).
   (def- hmc-leap! ((v !f64-vec) (target Target) (xq f64-vec) (eps f64) (heps f64) (n i64) (left i64))
@@ -1021,6 +1047,257 @@
                (results (if parallel (pmap-vec work js) (serial! work js 0 k (vec-make k empty))))
                (init (make-McmcChain (f64-vec-make 0 0.0) 0 0 0.0)))
           (collect! results 0 k (vec-make k init))))))
+
+  ;; --- General-purpose zero-allocation in-place HMC primitives (arbitrary dimension n) ---
+
+  ;; Validates single-chain HMC options, ProbLimits, dimension, and chain ID (matching mcmc-hmc preflight).
+  (def hmc-ip-check ((x f64-vec) (o HmcOptions) (id i64) (l p/ProbLimits)) -> bool
+    (let ((n (f64-vec-len x)))
+      (and (fx>= id 0) (fx< id 33554432) (hmc-dim-ok? n) (step? (hmcoptions-step-size o))
+           (bounds? n 1 (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l))))
+
+  ;; Builds loop-invariant config, initial dual-averaging state, and chain-local SplitMix64 words.
+  (def hmc-ip-init-state ((x f64-vec) (o HmcOptions) (seed i64) (id i64)) -> (values HmcIpCfg Adapt i64 i64 f64)
+    (let* ((n (f64-vec-len x)) (warm (hmcoptions-warmup o)) (draws (hmcoptions-draws o))
+           (eps0 (hmcoptions-step-size o)) (eps (if (step? eps0) eps0 1.0))
+           (leaps (hmcoptions-leapfrog-steps o)) (log-eps (m/log eps))
+           (init (make-Adapt (f64+ 2.302585092994046 log-eps) 0.0 (clamp-log log-eps)))
+           (cfg (make-HmcIpCfg n warm draws leaps (hmcoptions-adapt o)))
+           (st (rng/rng-fold (rng/rng-from-seed seed) id)))
+      (values cfg init (rng/proprng-hi st) (rng/proprng-lo st) eps)))
+
+  ;; Validates that an in-place gradient buffer has length n+1 and finite density and gradient lanes.
+  (def hmc-ip-grad-ok? ((g &f64-vec) (n i64)) -> bool
+    (and (hmc-dim-ok? n) (fx= (f64-vec-len g) (fx+ n 1)) (fin-p (f64-vec-ref g n)) (all-finite-loop? g 0 n)))
+
+  ;; Inner step-1 AVX-512/AVX2 auto-vectorized copy src[i..n-1] -> dst[i..n-1].
+  (def- ip-copy-loop! ((dst !f64-vec) (i i64) (src &f64-vec) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (ip-copy-loop! (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) src n)))
+
+  ;; Copies src[i..n-1] into dst[i..n-1] in place after O(1) bounds validation.
+  (def hmc-ip-copy! ((dst !f64-vec) (i i64) (src &f64-vec) (n i64)) -> !f64-vec
+    (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len dst)) (fx> n (f64-vec-len src))) dst
+      (ip-copy-loop! dst i src n)))
+
+  ;; Selects how many whole draws fit in the 160-lane L1 Box-Muller batch (0 for invalid/direct n > 160).
+  (def hmc-ip-batch-draws ((rem i64) (n i64)) -> i64
+    (if (or (fx<= rem 0) (fx<= n 0) (fx> n 160)) 0
+      (let* ((m0 (fx/ 160 n)) (m1 (if (fx> m0 31) 31 m0)))
+        (if (fx> rem m1) m1 rem))))
+
+  ;; Single PWF loop gathering bd*n normal lanes into scr[0..959], skipping 1 SplitMix state after each draw of n lanes.
+  (def- ip-gather-loop! ((scr !f64-vec) (off i64) (end i64) (lane i64) (n i64) (h i64) (l i64)
+                         (c243 f64) (cscale f64) (c1 f64)) -> !f64-vec
+    (if (fx>= off end) scr
+      (let ((ltab (hmc-log-tab)) (ttab (hmc-trig-tab)) (s0 (pack-u64 h l)))
+        (if (fx<= (fx+ lane 4) n)
+          (rk-g-step scr ltab ttab s0 off c243 cscale c1 s2 a0
+            (rk-g-step a0 ltab ttab s2 (fx+ off 1) c243 cscale c1 s4 a1
+              (rk-g-step a1 ltab ttab s4 (fx+ off 2) c243 cscale c1 s6 a2
+                (rk-g-step a2 ltab ttab s6 (fx+ off 3) c243 cscale c1 s8 a3
+                  (let* ((nl (fx+ lane 4)) (done (fx= nl n)) (sn (if done (sm64-next s8) s8)))
+                    (ip-gather-loop! a3 (fx+ off 4) end (if done 0 nl) n (u64-hi32 sn) (u64-lo32 sn) c243 cscale c1))))))
+          (rk-g-step scr ltab ttab s0 off c243 cscale c1 s2 a0
+            (let* ((nl (fx+ lane 1)) (done (fx= nl n)) (sn (if done (sm64-next s2) s2)))
+              (ip-gather-loop! a0 (fx+ off 1) end (if done 0 nl) n (u64-hi32 sn) (u64-lo32 sn) c243 cscale c1)))))))
+
+  ;; Gathers bd whole draws of Box-Muller inputs for arbitrary dimension n <= 160 into scr[0..959] (O(1) guarded).
+  (def hmc-ip-gather! ((scr !f64-vec) (bd i64) (n i64) (h i64) (l i64)) -> !f64-vec
+    (if (or (fx<= bd 0) (fx<= n 0) (fx> n 160) (fx> bd 31) (fx> (fx* bd n) 160) (fx< (f64-vec-len scr) 960)) scr
+      (ip-gather-loop! scr 0 (fx* bd n) 0 n h l 8796093022208.0 6.975736996017264e-16 1.0)))
+
+  ;; Evaluates contiguous unit-stride SIMD Box-Muller over bc lanes from scr into zb (O(1) guarded).
+  (def hmc-ip-bm! ((zb !f64-vec) (bc i64) (scr &f64-vec)) -> !f64-vec
+    (if (or (fx<= bc 0) (fx> bc 160) (fx< (f64-vec-len zb) bc) (fx< (f64-vec-len scr) 960)) zb
+      (rk-bm-simd! zb 0 bc scr)))
+
+  ;; Exact left-to-right sum of squares of zb[boff..boff+n-1] for initial kinetic energy k0 = 0.5*sum(z^2).
+  (def- ip-zb-sumsq ((zb &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((z0 (f64-vec-ref zb i)) (z1 (f64-vec-ref zb (fx+ i 1)))
+              (z2 (f64-vec-ref zb (fx+ i 2))) (z3 (f64-vec-ref zb (fx+ i 3))))
+         (ip-zb-sumsq zb (fx+ i 4) end
+           (f64+ (f64+ (f64+ (f64+ acc (f64* z0 z0)) (f64* z1 z1)) (f64* z2 z2)) (f64* z3 z3)))))
+      ((fx>= i end) acc)
+      (t
+       (let ((z (f64-vec-ref zb i))) (ip-zb-sumsq zb (fx+ i 1) end (f64+ acc (f64* z z)))))))
+
+  ;; Step-1 AVX-512/AVX2 auto-vectorized initial half-step kick v[i] = zb[boff+i] + heps*cg[i].
+  (def- ip-zb-vec! ((v !f64-vec) (i i64) (zb &f64-vec) (cg &f64-vec) (boff i64) (n i64) (heps f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (ip-zb-vec! (f64-vec-set v i (f64+ (f64-vec-ref zb (fx+ boff i)) (f64* (f64-vec-ref cg i) heps)))
+        (fx+ i 1) zb cg boff n heps)))
+
+  ;; Initializes momentum v[0..n-1] via AVX-512/AVX2 vector kick and stores exact k0 at v[n] (O(1) guarded).
+  (def hmc-ip-kick-zb! ((v !f64-vec) (zb &f64-vec) (cg &f64-vec) (boff i64) (n i64) (heps f64)) -> !f64-vec
+    (if (or (fx<= n 0) (fx< boff 0) (fx>= n (f64-vec-len v)) (fx> n (f64-vec-len cg))
+            (fx> n (fx- (f64-vec-len zb) boff))) v
+      (let* ((k0 (f64* 0.5 (ip-zb-sumsq zb boff (fx+ boff n) 0.0)))
+             ((v0 !f64-vec) (f64-vec-set v n k0)))
+        (ip-zb-vec! v0 0 zb cg boff n heps))))
+
+  ;; Direct Box-Muller momentum refresh + initial half-step kick for high dimensions n > 160 (O(1) guarded).
+  (def hmc-ip-kick-direct! ((v !f64-vec) (cg &f64-vec) (h i64) (l i64) (n i64) (heps f64)) -> !f64-vec
+    (if (or (fx<= n 0) (fx>= n (f64-vec-len v)) (fx> n (f64-vec-len cg))) v
+      (refresh-kick-2x! v 0 cg h l n heps 0.0)))
+
+  ;; Inner step-1 AVX-512/AVX2 auto-vectorized drift q[i] = src[i] + eps*v[i].
+  (def- ip-drift-from-loop! ((q !f64-vec) (i i64) (src &f64-vec) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (fx>= i n) q
+      (ip-drift-from-loop! (f64-vec-set q i (f64+ (f64* (f64-vec-ref v i) eps) (f64-vec-ref src i)))
+        (fx+ i 1) src v n eps)))
+
+  ;; Writes q[i..n-1] = src + eps*v in place after O(1) bounds validation.
+  (def hmc-ip-drift-from! ((q !f64-vec) (i i64) (src &f64-vec) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len src)) (fx> n (f64-vec-len v))) q
+      (ip-drift-from-loop! q i src v n eps)))
+
+  ;; Inner step-1 AVX-512/AVX2 auto-vectorized self-drift q[i] += eps*v[i].
+  (def- ip-drift-self-loop! ((q !f64-vec) (i i64) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (fx>= i n) q
+      (ip-drift-self-loop! (f64-vec-set q i (f64+ (f64* (f64-vec-ref v i) eps) (f64-vec-ref q i)))
+        (fx+ i 1) v n eps)))
+
+  ;; Updates q[i..n-1] += eps*v in place after O(1) bounds validation.
+  (def hmc-ip-drift-self! ((q !f64-vec) (i i64) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len v))) q
+      (ip-drift-self-loop! q i v n eps)))
+
+  ;; Inner step-1 AVX-512/AVX2 auto-vectorized interior momentum kick v[i] += eps*g[i].
+  (def- ip-kick-loop! ((v !f64-vec) (i i64) (g &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (ip-kick-loop! (f64-vec-set v i (f64+ (f64* (f64-vec-ref g i) eps) (f64-vec-ref v i)))
+        (fx+ i 1) g n eps)))
+
+  ;; Updates interior momentum v[i..n-1] += eps*g in place after O(1) bounds validation.
+  (def hmc-ip-kick! ((v !f64-vec) (i i64) (g &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len v)) (fx> n (f64-vec-len g))) v
+      (ip-kick-loop! v i g n eps)))
+
+  ;; Inner step-1 AVX-512/AVX2 auto-vectorized draw store out[base+i] = x[i].
+  (def- ip-store-loop! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (ip-store-loop! (f64-vec-set out (fx+ base i) (f64-vec-ref x i)) (fx+ i 1) x base n)))
+
+  ;; Copies retained draw x[i..n-1] into out[base+i..base+n-1] in place after O(1) bounds validation.
+  (def hmc-ip-store! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64)) -> !f64-vec
+    (if (or (fx< i 0) (fx< base 0) (fx< n i) (fx> n (f64-vec-len x)) (fx> n (fx- (f64-vec-len out) base))) out
+      (ip-store-loop! out i x base n)))
+
+  ;; Fuses final half-step kinetic energy, log-acceptance ratio, and exact Metropolis decision into one unboxed i64
+  ;; return (-1 divergent/non-finite/invalid, 0 rejected, 1 accepted), eliminating cross-module f64 boxing completely.
+  (def hmc-ip-decide ((v &f64-vec) (g &f64-vec) (cg &f64-vec) (n i64) (h i64) (l i64)
+                      (steps i64) (heps f64)) -> i64
+    (if (or (fx<= n 0) (fx>= n (f64-vec-len v)) (fx>= n (f64-vec-len g)) (fx>= n (f64-vec-len cg))) -1
+      (let* ((ke1 (kick-kinetic v g heps 0 n 0.0))
+             (ratio (f64+ (f64- (f64-vec-ref g n) (f64-vec-ref cg n)) (f64- (f64-vec-ref v n) ke1))))
+        (cond
+          ((not (fin-p ratio)) -1)
+          ((not (f64< ratio 0.0)) 1)
+          ((f64< (log-u01-sm64 (sm64-skip (pack-u64 h l) steps) (hmc-log-tab)) ratio) 1)
+          (t 0)))))
+
+  ;; Fused warmup Metropolis decision + optional Nesterov dual-averaging update (O(1) guarded).
+  (def hmc-ip-warm-adapt ((v &f64-vec) (g &f64-vec) (cg &f64-vec) (n i64) (h i64) (l i64)
+                          (steps i64) (eps f64) (st Adapt) (j i64) (last bool)) -> (values i64 Adapt f64)
+    (if (or (fx<= n 0) (fx<= j 0) (fx>= n (f64-vec-len v)) (fx>= n (f64-vec-len g)) (fx>= n (f64-vec-len cg)))
+      (values 0 st eps)
+      (let* ((heps (f64* 0.5 eps))
+             (ke1 (kick-kinetic v g heps 0 n 0.0))
+             (ratio (f64+ (f64- (f64-vec-ref g n) (f64-vec-ref cg n)) (f64- (f64-vec-ref v n) ke1))))
+        (if (not (fin-p ratio))
+          (let ((up (adapt-step st 0.0 j last))) (values 0 (car up) (cdr up)))
+          (let* ((good (not (f64< ratio 0.0)))
+                 (acc (if (or good (f64< (log-u01-sm64 (sm64-skip (pack-u64 h l) steps) (hmc-log-tab)) ratio)) 1 0))
+                 (up (adapt-step st (if good 1.0 (m/exp ratio)) j last)))
+            (values acc (car up) (cdr up)))))))
+
+  ;; Advances SplitMix64 (h, l) by steps golden-gamma increments, returning updated (hi, lo).
+  (def hmc-ip-skip ((h i64) (l i64) (steps i64)) -> (values i64 i64)
+    (if (fx= steps 0) (values h l)
+      (let ((ns (sm64-skip (pack-u64 h l) steps))) (values (u64-hi32 ns) (u64-lo32 ns)))))
+
+  ;; Runs one Nesterov dual-averaging warmup step from log acceptance ratio (O(1) guarded on i <= 0).
+  (def hmc-ip-adapt ((a Adapt) (ratio f64) (i i64) (last bool)) -> (pair Adapt f64)
+    (if (fx<= i 0) (cons a (m/exp (clamp-log (adapt-log-average a))))
+      (let ((alpha (cond ((not (fin-p ratio)) 0.0) ((not (f64< ratio 0.0)) 1.0) (t (m/exp ratio)))))
+        (adapt-step a alpha i last))))
+
+  ;; Packages completed draws and counters into an McmcChain record.
+  (def hmc-ip-make-chain ((out f64-vec) (yes i64) (bad i64) (eps f64)) -> McmcChain
+    (make-McmcChain out yes bad eps))
+
+  ;; Unpacks 26-bit accepted/divergent counters yb = (bad << 26) | yes (exact up to max-cells = 33554432).
+  (def hmc-ip-make-chain-yb ((out f64-vec) (yb i64) (eps f64)) -> McmcChain
+    (make-McmcChain out (fxand yb 67108863) (fxshr yb 26) eps))
+
+  ;; Collects generic per-chain outcomes in chain order, returning the lowest-index error on failure.
+  (def- (collect-any! a) ((rs (vec (r/Result a str))) (i i64) (n i64) (out (!vec a))) -> (r/Result (vec a) str)
+    (if (fx= i n) (r/Ok out)
+      (match (at rs i)
+        ((r/Err s) (r/Err s))
+        ((r/Ok x) (collect-any! rs (fx+ i 1) n (put out i x))))))
+
+  ;; Allocates the typed output vector from the first succeeded chain result and collects remaining items.
+  (def- (collect-results a) ((rs (vec (r/Result a str))) (n i64)) -> (r/Result (vec a) str)
+    (match (at rs 0)
+      ((r/Err s) (r/Err s))
+      ((r/Ok x0) (collect-any! rs 1 n (vec-make n x0)))))
+
+  ;; Evaluates generic worker jobs sequentially through the identical Job schedule as pmap-vec.
+  (def- (serial-any! a) ((work (fn (Job) (r/Result a str))) (js (vec Job)) (i i64) (n i64)
+                         (out (!vec (r/Result a str)))) -> (vec (r/Result a str))
+    (if (fx= i n) out
+      (serial-any! work js (fx+ i 1) n (put out i (funcall work (at js i))))))
+
+  ;; Dispatches chains with a pure target and summarizes each McmcChain on its worker before returning.
+  (def (hmc-chains-map a) ((target Target) (summarize (fn (McmcChain) a)) (xs (vec f64-vec)) (o HmcOptions)
+                           (seed i64) (l p/ProbLimits) (parallel bool)) -> (r/Result (vec a) str)
+    (let* ((k (len xs)) (n (if (fx= k 0) 0 (f64-vec-len (at xs 0)))))
+      (if (or (not (hmc-dim-ok? n)) (not (step? (hmcoptions-step-size o)))
+              (not (bounds? n k (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l))
+              (not (dimensions? xs 0 k n)))
+        (r/Err "mcmc: invalid chain dimensions, options, or work limit exceeded")
+        (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
+               (work (lambda ((j Job)) -> (r/Result a str)
+                       (match (run-hmc target (job-start j) o seed (job-id j))
+                         ((r/Err s) (r/Err s)) ((r/Ok ch) (r/Ok (funcall summarize ch))))))
+               ((empty (r/Result a str)) (r/Err "mcmc: missing worker result"))
+               (results (if parallel (pmap-vec work js) (serial-any! work js 0 k (vec-make k empty)))))
+          (collect-results results k)))))
+
+  ;; Dispatches chains with a custom single-chain runner (e.g. from def-mcmc-hmc-kernel).
+  (def hmc-chains-with ((runner ChainRunner) (xs (vec f64-vec)) (o HmcOptions) (seed i64) (l p/ProbLimits)
+                        (parallel bool)) -> (r/Result (vec McmcChain) str)
+    (let* ((k (len xs)) (n (if (fx= k 0) 0 (f64-vec-len (at xs 0)))))
+      (if (or (not (hmc-dim-ok? n)) (not (step? (hmcoptions-step-size o)))
+              (not (bounds? n k (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l))
+              (not (dimensions? xs 0 k n)))
+        (r/Err "mcmc: invalid chain dimensions, options, or work limit exceeded")
+        (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
+               (work (lambda ((j Job)) -> (r/Result McmcChain str) (funcall runner (job-start j) o seed (job-id j) l)))
+               ((empty (r/Result McmcChain str)) (r/Err "mcmc: missing worker result"))
+               (results (if parallel (pmap-vec work js) (serial! work js 0 k (vec-make k empty))))
+               (init (make-McmcChain (f64-vec-make 0 0.0) 0 0 0.0)))
+          (collect! results 0 k (vec-make k init))))))
+
+  ;; Dispatches chains with a custom single-chain runner and summarizes each McmcChain on its worker.
+  (def (hmc-chains-map-with a) ((runner ChainRunner) (summarize (fn (McmcChain) a)) (xs (vec f64-vec))
+                                (o HmcOptions) (seed i64) (l p/ProbLimits) (parallel bool)) -> (r/Result (vec a) str)
+    (let* ((k (len xs)) (n (if (fx= k 0) 0 (f64-vec-len (at xs 0)))))
+      (if (or (not (hmc-dim-ok? n)) (not (step? (hmcoptions-step-size o)))
+              (not (bounds? n k (hmcoptions-warmup o) (hmcoptions-draws o) (hmcoptions-leapfrog-steps o) l))
+              (not (dimensions? xs 0 k n)))
+        (r/Err "mcmc: invalid chain dimensions, options, or work limit exceeded")
+        (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
+               (work (lambda ((j Job)) -> (r/Result a str)
+                       (match (funcall runner (job-start j) o seed (job-id j) l)
+                         ((r/Err s) (r/Err s)) ((r/Ok ch) (r/Ok (funcall summarize ch))))))
+               ((empty (r/Result a str)) (r/Err "mcmc: missing worker result"))
+               (results (if parallel (pmap-vec work js) (serial-any! work js 0 k (vec-make k empty)))))
+          (collect-results results k)))))
 
   ;; Runs random-walk Metropolis-Hastings with finite initial log density.
   (def mh ((density Density) (x f64-vec) (o MhOptions) (seed i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
