@@ -192,7 +192,7 @@
     "reqOp('rot-var-loop','i64.rotl',137); reqOp('rot-var-loop','i64.rotr',138);\n"
     "reqOp('bitops-k-loop','i64.clz',121); reqOp('bitops-k-loop','i64.ctz',122); reqOp('bitops-k-loop','i64.popcnt',123);\n"
     "reqOp('f32-roundtrip-bits','f32.demote_f64',182); reqOp('f32-roundtrip-bits','f64.promote_f32',187);\n"
-    "reqOp('f32-roundtrip-bits','i32.reinterpret_f32',188); reqOp('f32-roundtrip-bits','f32.reinterpret_i32',190);\n"
+    "reqOp('f32-roundtrip-bits','i32.reinterpret_f32',188); reqOp('f32-bits-loop','f32.reinterpret_i32',190);\n"
     "reqSimd('u8-min-map','i8x16.min_u',119); reqSimd('u8-max-map','i8x16.max_u',121);\n"
     "reqSimd('u8-red-sum','i8x16.min_u',119); reqSimd('u8-red-sum','i8x16.max_u',121);\n"
     "reqSimd('i32-sar-map','i32x4.shr_s',172);\n"
