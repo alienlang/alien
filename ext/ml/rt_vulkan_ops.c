@@ -411,57 +411,52 @@ static RtVulkanStatus rt_vk_create_submit_objects(RtVulkanCtx *ctx) {
 /* Emits, verifies and compiles kernel `k` into its descriptor layout, pipeline layout and pipeline. */
 static RtVulkanStatus rt_vk_build_kernel(RtVulkanCtx *ctx, int k) {
     const RtSpvKernelInfo *ki = rt_spv_kernel_info(k);
-    VkDescriptorSetLayoutBinding binds[4];
-    memset(binds, 0, sizeof(binds));
-    for (uint32_t i = 0; i < ki->nbind; ++i) {
-        binds[i].binding = i;
-        binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binds[i].descriptorCount = 1;
-        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo li;
-    memset(&li, 0, sizeof(li));
-    li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = ki->nbind;
-    li.pBindings = binds;
+    VkDescriptorSetLayoutBinding binds[4] = {0};
+    for (uint32_t i = 0; i < ki->nbind; ++i)
+        binds[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+        };
+    VkDescriptorSetLayoutCreateInfo li = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = ki->nbind, .pBindings = binds
+    };
     VkResult vr = ctx->fn.vkCreateDescriptorSetLayout(ctx->device, &li, NULL, &ctx->dsl[k]);
     if (vr != VK_SUCCESS) { ctx->dsl[k] = VK_NULL_HANDLE; rt_vk_set_err(ctx, "vkCreateDescriptorSetLayout failed", vr); return RT_VULKAN_ERR_COMPILE; }
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0u, ki->pc_words * 4u };
-    VkPipelineLayoutCreateInfo pli;
-    memset(&pli, 0, sizeof(pli));
-    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &ctx->dsl[k];
-    pli.pushConstantRangeCount = 1;
-    pli.pPushConstantRanges = &pcr;
+    VkPipelineLayoutCreateInfo pli = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &ctx->dsl[k],
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr
+    };
     vr = ctx->fn.vkCreatePipelineLayout(ctx->device, &pli, NULL, &ctx->layout[k]);
     if (vr != VK_SUCCESS) { ctx->layout[k] = VK_NULL_HANDLE; rt_vk_set_err(ctx, "vkCreatePipelineLayout failed", vr); return RT_VULKAN_ERR_COMPILE; }
     RtSpvModule m;
     char verr[160];
+#ifndef RT_SPV_HAVE_GENERATED
+    rt_vk_set_err(ctx, "Vulkan runtime built without generated SPIR-V overlay", VK_SUCCESS);
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
     if (!rt_spv_emit_kernel(k, &m)) { rt_vk_set_err(ctx, "SPIR-V emission out of memory", VK_SUCCESS); return RT_VULKAN_ERR_OOM; }
     if (rt_spv_verify(m.words, m.nwords, verr, sizeof(verr)) != 0) {
         rt_spv_module_free(&m);
         rt_vk_set_err(ctx, verr, VK_SUCCESS);
         return RT_VULKAN_ERR_COMPILE;
     }
-    VkShaderModuleCreateInfo smi;
-    memset(&smi, 0, sizeof(smi));
-    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smi.codeSize = m.nwords * sizeof(uint32_t);
-    smi.pCode = m.words;
+    VkShaderModuleCreateInfo smi = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = m.nwords * sizeof(uint32_t), .pCode = m.words
+    };
     VkShaderModule sm = VK_NULL_HANDLE;
     vr = ctx->fn.vkCreateShaderModule(ctx->device, &smi, NULL, &sm);
     rt_spv_module_free(&m);
     if (vr != VK_SUCCESS) { rt_vk_set_err(ctx, "vkCreateShaderModule failed", vr); return RT_VULKAN_ERR_COMPILE; }
-    VkComputePipelineCreateInfo cpi;
-    memset(&cpi, 0, sizeof(cpi));
-    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpi.stage.module = sm;
-    cpi.stage.pName = "main";
-    cpi.layout = ctx->layout[k];
-    cpi.basePipelineIndex = -1;
+    VkComputePipelineCreateInfo cpi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+        .layout = ctx->layout[k], .basePipelineIndex = -1
+    };
     vr = ctx->fn.vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cpi, NULL, &ctx->pipe[k]);
     ctx->fn.vkDestroyShaderModule(ctx->device, sm, NULL);
     if (vr != VK_SUCCESS) { ctx->pipe[k] = VK_NULL_HANDLE; rt_vk_set_err(ctx, "vkCreateComputePipelines failed", vr); return RT_VULKAN_ERR_COMPILE; }
@@ -624,6 +619,11 @@ static void rt_vk_teardown(RtVulkanCtx *ctx) {
 }
 
 static RtVulkanStatus rt_vk_init_steps(RtVulkanCtx *ctx, const char *loader_path) {
+#ifndef RT_SPV_HAVE_GENERATED
+    (void)loader_path;
+    rt_vk_set_err(ctx, "Vulkan runtime built without generated SPIR-V overlay", VK_SUCCESS);
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
     RtVulkanStatus st = rt_vk_open_loader(ctx, loader_path);
     if (st == RT_VULKAN_OK) st = rt_vk_create_instance(ctx);
     if (st == RT_VULKAN_OK) st = rt_vk_pick_device(ctx);

@@ -3,9 +3,8 @@
 `alien-recsys-e2e` is a standalone C11 training and inference benchmark. It uses the CUDA driver, cuBLASLt, and (for multi-GPU training) NCCL through `dlopen`. Building and running the CPU tests does not require a CUDA SDK or a GPU.
 
 ```sh
-gcc -O3 -std=c11 -Wall -Wextra -Werror -pthread \
-  ext/ml/alien_recsys_e2e.c -lm -ldl -o /tmp/alien-recsys-e2e
-/tmp/alien-recsys-e2e --self-test-cpu
+make ext/ml/build/alien-recsys-e2e
+./ext/ml/build/alien-recsys-e2e --self-test-cpu
 ```
 
 ## Model and input
@@ -29,9 +28,9 @@ Without `--shard`, a background thread generates deterministic synthetic batches
 - `--out-json` writes telemetry to a new file; omit it to print JSON to stdout. Step time includes input wait, device work, and transfers but not CPU metric aggregation. `peak_hbm_gb` is the sum of reserved arenas, not a measurement of driver or library allocations. Metrics aggregate task-weighted totals over measured steps. NE divides loss by the best constant predictor's loss under the same weights, including the click negative-class weight. Calibration is predicted positives divided by observed positives. For softmax, CTR and calibration refer to class zero. Undefined ratios are `null`.
 
 ```sh
-/tmp/alien-recsys-e2e --mode=train --gpus=0 --batch=16 --steps=30 --warmup=5 \
+./ext/ml/build/alien-recsys-e2e --mode=train --gpus=0 --batch=16 --steps=30 --warmup=5 \
   --dtype=bf16 --cuda-graph=1 --ckpt-save=run.alnckpt --out-json=run.json
-/tmp/alien-recsys-e2e --mode=serve --gpus=0 --batch=16 --steps=30 \
+./ext/ml/build/alien-recsys-e2e --mode=serve --gpus=0 --batch=16 --steps=30 \
   --dtype=fp8 --cuda-graph=1 --ckpt-load=run.alnckpt
 ```
 

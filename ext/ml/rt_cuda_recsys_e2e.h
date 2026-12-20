@@ -60,96 +60,29 @@ typedef struct {
     bool fp8, failed;
 } RsEngine;
 
-/* Leave room for launch padding so indexing cannot wrap at the last CTA. */
-static bool rs_count(uint32_t x, uint32_t y, uint32_t *out) {
-    uint64_t n = (uint64_t)x * y;
-    if (!n || n > UINT32_MAX - RS_BLOCK) return false;
-    *out = (uint32_t)n;
-    return true;
-}
+/* Freestanding Typed Alien-S arena planner, PRNG, BF16 RNE, and state validators (rt_recsys_e2e_leaves.aln). */
+extern int64_t rs_as_random(int64_t x);
+extern int64_t rs_as_bf16(int64_t bits);
+extern int64_t rs_as_plan(const uint8_t *cw, int64_t cw_len, uint8_t *plan, int64_t plen);
+extern int64_t rs_as_state_check_emb(const uint8_t *emb, int64_t elen, const uint8_t *full, int64_t flen);
+extern int64_t rs_as_state_check_f32(const uint8_t *buf, int64_t blen, int64_t mode);
+extern int64_t rs_as_state_check_layer(const uint8_t *w, int64_t wl, const uint8_t *v, int64_t vl,
+                                       const uint8_t *vm, int64_t vml);
 
-static size_t rs_reserve(RsPlan *p, size_t bytes) {
-    size_t at = p->bytes;
-    p->bytes += (bytes + (RS_ALIGN - 1)) & ~(size_t)(RS_ALIGN - 1);
-    return at;
-}
+_Static_assert(sizeof(RsLayer) == 104u && offsetof(RsLayer, k) == 0u && offsetof(RsLayer, nw) == 20u &&
+               offsetof(RsLayer, w) == 24u && offsetof(RsLayer, packed) == 56u && offsetof(RsLayer, dy) == 96u, "RsLayer ABI pin");
+_Static_assert(sizeof(RsPlan) == 536u && offsetof(RsPlan, input_width) == 312u && offsetof(RsPlan, dense_words) == 340u &&
+               offsetof(RsPlan, bytes) == 344u && offsetof(RsPlan, workspace) == 392u && offsetof(RsPlan, emb) == 400u &&
+               offsetof(RsPlan, links) == 480u && offsetof(RsPlan, grads) == 488u && offsetof(RsPlan, fp8_b) == 528u, "RsPlan ABI pin");
 
-static uint32_t rs_align16(uint32_t n) { return (n + 15) & ~UINT32_C(15); }
-static uint32_t rs_max(uint32_t a, uint32_t b) { return a > b ? a : b; }
-
-static bool rs_plan(RsPlan *p, const RsConfig *c) {
-    uint32_t sparse, raw_count, task_count;
+static inline bool rs_plan(RsPlan *p, const RsConfig *c) {
     float inv = 1.0f / c->dense_std;
-    if (!c->gpu_count || c->gpu_count > RS_MAX_GPU || !c->steps || c->steps > 1000000 ||
-        c->warmup > 1000000 || c->hidden > INT_MAX - 15 || c->features > INT_MAX - 15 ||
-        !isfinite(inv) || inv <= 0 || !isfinite(c->dense_mean) ||
-        !rs_count(c->tables, c->dim, &sparse) || (uint64_t)c->dense + sparse > INT_MAX - 15 ||
-        !rs_count(c->batch, c->dense, &raw_count) || !rs_count(c->batch, RS_TASKS, &task_count) ||
-        !rs_count(c->tables, c->batch, &p->bags) || !rs_count(p->bags, c->pool, &p->ids) ||
-        !rs_count(c->tables, c->rows, &p->rows) || p->rows > INT_MAX ||
-        !rs_count(p->rows, c->dim, &p->embeddings)) return false;
-    p->input_width = c->dense + sparse;
-    const uint32_t widths[] = {p->input_width, c->hidden, c->features, RS_OUTPUTS};
-    for (unsigned i = 0; i < RS_LAYERS; ++i) {
-        RsLayer *l = &p->layers[i];
-        l->k = rs_align16(widths[i]); l->n = rs_align16(widths[i + 1]); l->width = widths[i + 1];
-        if (!rs_count(c->batch, l->k, &l->nx) || !rs_count(c->batch, l->n, &l->ny) ||
-            !rs_count(l->k, l->n, &l->nw)) return false;
-        p->max_act = rs_max(p->max_act, rs_max(l->nx, l->ny));
-        p->max_weight = rs_max(p->max_weight, l->nw);
-    }
-    p->id_offset = ((size_t)raw_count * 4 + 7) & ~(size_t)7;
-    p->labels = p->id_offset + (size_t)p->ids * 8;
-    p->weights = p->labels + (size_t)task_count * 4;
-    p->batch_bytes = p->weights + (size_t)task_count * 4;
-    /* Cap the total page-locked host input before opening any CUDA context. */
-    if (p->batch_bytes * RS_RING * c->gpu_count > (UINT64_C(4) << 30)) return false;
-    /* Each count fits 32 bits and the driver ABI requires a 64-bit host.
-     * Weight/optimizer pool first; then fixed activation lifetimes/scratch. */
-    p->emb = rs_reserve(p, (size_t)p->embeddings * 2);
-    p->emb_fp32 = rs_reserve(p, (size_t)p->embeddings * 4);
-    p->emb_var = rs_reserve(p, (size_t)p->rows * 4);
-    p->power = rs_reserve(p, 8);
-    size_t weight_start = p->bytes;
-    for (unsigned j = 0; j < RS_WEIGHT_FIELDS; ++j) for (unsigned i = 0; i < RS_LAYERS; ++i) {
-        RsLayer *l = &p->layers[i];
-        l->w[j] = rs_reserve(p, (size_t)l->nw * 4);
-    }
-    size_t words = (p->layers[0].w[RS_MOMENT] - weight_start) / 4;
-    if (words > UINT32_MAX - RS_BLOCK) return false;
-    p->dense_words = (uint32_t)words;
-    for (unsigned i = 0; i < RS_LAYERS; ++i)
-        p->layers[i].packed = rs_reserve(p, (size_t)p->layers[i].nw * 2);
-    p->raw = rs_reserve(p, p->batch_bytes);
-    p->buckets = rs_reserve(p, (size_t)p->ids * 4);
-    p->input = rs_reserve(p, (size_t)p->layers[0].nx * 2);
-    p->workspace = rs_reserve(p, RS_WORKSPACE);
-    for (unsigned i = 0; i < RS_LAYERS; ++i) {
-        RsLayer *l = &p->layers[i];
-        l->pre = rs_reserve(p, (size_t)l->ny * 4);
-        if (i + 1 < RS_LAYERS) {
-            l->act = rs_reserve(p, (size_t)l->ny * 2);
-            l->stats = rs_reserve(p, (size_t)c->batch * 8);
-        }
-    }
-    if (c->train) {
-        p->update_error = rs_reserve(p, 4);
-        p->dx = rs_reserve(p, (size_t)p->max_act * 4);
-        p->head = rs_reserve(p, (size_t)p->rows * 4);
-        p->links = rs_reserve(p, (size_t)p->ids * 8);
-        for (unsigned i = 0; i < RS_LAYERS; ++i) p->layers[i].dy = rs_reserve(p, (size_t)p->layers[i].ny * 2);
-        p->grads = p->bytes;
-        for (unsigned i = 0; i < RS_LAYERS; ++i) p->layers[i].g = rs_reserve(p, (size_t)p->layers[i].nw * 4);
-        p->emb_grad = rs_reserve(p, (size_t)p->embeddings * 4);
-        p->grad_words = (p->bytes - p->grads) / 4;
-    }
-    if (c->fp8) {
-        p->amax_a = rs_reserve(p, 4);
-        p->amax_b = rs_reserve(p, 4);
-        p->fp8_a = rs_reserve(p, p->max_act);
-        p->fp8_b = rs_reserve(p, p->max_weight);
-    }
-    return true;
+    uint32_t cw[16] = {
+        c->dense, c->hidden, c->features, c->tables, c->rows, c->dim, c->pool, c->batch,
+        c->steps, c->warmup, c->gpu_count, (uint32_t)c->train, (uint32_t)c->fp8,
+        (uint32_t)(isfinite(inv) && inv > 0.0f), (uint32_t)isfinite(c->dense_mean), (uint32_t)RS_WORKSPACE
+    };
+    return rs_as_plan((const uint8_t *)cw, (int64_t)sizeof(cw), (uint8_t *)p, (int64_t)sizeof(*p)) != 0;
 }
 
 static CUdeviceptr rs_at(const RsRank *r, size_t offset) { return r->arena + offset; }
@@ -213,19 +146,12 @@ static bool rs_rank_prepare(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan
     return true;
 }
 
-static uint32_t rs_random(uint32_t x) {
-    x ^= x >> 16; x *= UINT32_C(0x7feb352d);
-    x ^= x >> 15; x *= UINT32_C(0x846ca68b);
-    return x ^ (x >> 16);
-}
-
-static float rs_uniform(uint32_t i) { return (float)(rs_random(i) >> 8) * (1.0f / 16777216.0f); }
-
-static uint16_t rs_bf16(float x) {
+static inline uint32_t rs_random(uint32_t x) { return (uint32_t)rs_as_random((int64_t)x); }
+static inline float rs_uniform(uint32_t i) { return (float)(rs_random(i) >> 8) * (1.0f / 16777216.0f); }
+static inline uint16_t rs_bf16(float x) {
     uint32_t bits;
     memcpy(&bits, &x, sizeof(bits));
-    if ((bits & UINT32_C(0x7fffffff)) > UINT32_C(0x7f800000)) return UINT16_C(0x7fff);
-    return (uint16_t)((bits + UINT32_C(0x7fff) + ((bits >> 16) & 1)) >> 16);
+    return (uint16_t)rs_as_bf16((int64_t)bits);
 }
 
 enum { RS_CK_EMBED, RS_CK_EMBED_FP32, RS_CK_EMBED_VAR, RS_CK_POWER, RS_CK_DENSE };
@@ -274,22 +200,20 @@ static void rs_initialize(RsTensor *t, const RsConfig *c, const RsPlan *p) {
 }
 
 /* Numeric invariants are separate from the checkpoint checksum. */
-static bool rs_state_valid(const RsTensor *t) {
-    const uint16_t *emb = t[RS_CK_EMBED].data;
-    const float *full = t[RS_CK_EMBED_FP32].data;
-    for (size_t i = 0; i < t[RS_CK_EMBED].bytes / 2; ++i)
-        if ((emb[i] & 0x7f80u) == 0x7f80u || !isfinite(full[i]) || rs_bf16(full[i]) != emb[i]) return false;
+static inline bool rs_state_valid(const RsTensor *t) {
+    if (!rs_as_state_check_emb((const uint8_t *)t[RS_CK_EMBED].data, (int64_t)t[RS_CK_EMBED].bytes,
+                               (const uint8_t *)t[RS_CK_EMBED_FP32].data, (int64_t)t[RS_CK_EMBED_FP32].bytes))
+        return false;
     for (unsigned k = RS_CK_EMBED_VAR; k < RS_CHECKPOINT_TENSORS; ++k) {
-        const float *x = t[k].data;
-        for (size_t i = 0; i < t[k].bytes / 4; ++i)
-            if (!isfinite(x[i]) || (k == RS_CK_EMBED_VAR && x[i] < 0) ||
-                (k == RS_CK_POWER && (x[i] < 0 || x[i] > 1))) return false;
+        int64_t mode = (k == RS_CK_EMBED_VAR) ? 1 : (k == RS_CK_POWER ? 2 : 0);
+        if (!rs_as_state_check_f32((const uint8_t *)t[k].data, (int64_t)t[k].bytes, mode)) return false;
     }
     for (unsigned l = 0; l < RS_LAYERS; ++l) {
         const RsTensor *base = t + RS_CK_DENSE + l * RS_WEIGHT_FIELDS;
-        const float *w = base[RS_WEIGHT].data, *v = base[RS_VAR].data, *vmax = base[RS_MAXVAR].data;
-        for (size_t i = 0; i < base[RS_VAR].bytes / 4; ++i)
-            if (v[i] < 0 || vmax[i] < v[i] || (rs_bf16(w[i]) & 0x7f80u) == 0x7f80u) return false;
+        if (!rs_as_state_check_layer((const uint8_t *)base[RS_WEIGHT].data, (int64_t)base[RS_WEIGHT].bytes,
+                                     (const uint8_t *)base[RS_VAR].data, (int64_t)base[RS_VAR].bytes,
+                                     (const uint8_t *)base[RS_MAXVAR].data, (int64_t)base[RS_MAXVAR].bytes))
+            return false;
     }
     return true;
 }
