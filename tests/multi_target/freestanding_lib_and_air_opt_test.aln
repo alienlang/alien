@@ -3575,6 +3575,57 @@
                         ") med=(" (str m-m2) "," (str p-m2) "," (s/trim (at xm2 1)) ")"))
         1))))
 
+;; Regression test for adaptive small-start soft nursery & >=1 MiB virgin old-gen evacuation:
+;; (1) A one-time 2.8 MiB live fixture followed by 32 MiB of transient dead churn (< 10% cumulative survival) must NOT
+;;     jump straight to a 32 MiB nursery (MINOR >= 8, MAJOR == 0) and must preserve bit-exact fixture data across the
+;;     >=1 MiB minor-GC copy path on x86-64 (-O1/-O2/GC64K) and AArch64.
+(def- run-soft-nursery-small-start-regress-tests ((work string)) -> i64 (!io !fs !exec)
+  (let* ((f-fx (cat work "/nursery_small_fix.aln"))
+         (b-o1 (cat work "/nursery_small_fix_o1"))
+         (b-o2 (cat work "/nursery_small_fix_o2"))
+         (b-a64 (cat work "/nursery_small_fix_a64"))
+         (src (cat
+                "(def- fill ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+                "  (if (fx>= i n) v (fill (f64-vec-set v i (f64 (fxmod i 127))) (fx+ i 1) n)))\n"
+                "(def- churn ((i i64) (n i64) (acc i64)) -> i64\n"
+                "  (if (fx>= i n) acc\n"
+                "    (let ((t0 (u8-vec-make 131072 (fxand i 255))))\n"
+                "      (churn (fx+ i 1) n (fx+ acc (u8-vec-ref t0 131071))))))\n"
+                "(def xa-cli-main () -> i64 !io\n"
+                "  (let* ((fix (fill (f64-vec-make 350000 0.0) 0 350000))\n"
+                "         (c (churn 0 256 0))\n"
+                "         (s (fx+ (fx+ (int (f64-vec-ref fix 0)) (int (f64-vec-ref fix 175000)))\n"
+                "                 (fx+ (int (f64-vec-ref fix 349999)) c))))\n"
+                "    (print (str s)) 0))\n"))
+         (_ (write-file f-fx src))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" f-fx "--out-elf" b-o1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-fx "--out-elf" b-o2) ""))
+         (ca (sh/exec-cmd (list "build/alien" "-O2" "--target" "aarch64" "--verify-ir" "--file" f-fx "--out-elf" b-a64) ""))
+         (x1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-o1) "") c1))
+         (x2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b-o2) "") c2))
+         (x6 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-o2 "--gc-size" "65536") "") c2))
+         (qa64 (sh/which "qemu-aarch64"))
+         (a64-ran (not (null qa64)))
+         (_ (if (not a64-ran) (print "[SKIP] soft-nursery small-start AArch64 run: qemu-aarch64 not found") nil))
+         (xa (if (and a64-ran (fx= (at ca 0) 0)) (sh/exec-cmd (list qa64 b-a64) "") (list 0 "" "")))
+         (m2 (parse-gc-stat (at x2 2) "MINOR="))
+         (j2 (parse-gc-stat (at x2 2) "MAJOR="))
+         (want (s/trim (at x2 1)))
+         (a64-ok (if a64-ran (and (fx= (at xa 0) 0) (equal (s/trim (at xa 1)) want)) t))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0)
+                  (fx= (at x1 0) 0) (fx= (at x2 0) 0) (fx= (at x6 0) 0)
+                  (equal (s/trim (at x1 1)) want) (equal (s/trim (at x6 1)) want)
+                  (equal want "32875") a64-ok (fx>= m2 8) (fx= j2 0))))
+    (if ok
+      (progn
+        (print (cat "[PASS] soft-nursery small-start fixture & >=1MiB copy regression: MINOR=" (str m2)
+                    " MAJOR=" (str j2) (if a64-ran " (+a64)" " (+a64-build-only)")))
+        0)
+      (progn
+        (print-err (cat "[FAIL] soft-nursery small-start regression: out=" want " MINOR=" (str m2)
+                        " MAJOR=" (str j2)))
+        1))))
+
 ;; Regression test for ALIEN_MAX_HEAP clamping in rt_w1s_nursery_soft0 and rt_w1s_nursery_unsoft:
 ;; (1) ALIEN_MAX_HEAP in (1 MiB, nursery-size) keeps the 1 MiB soft nursery (matching unlimited MINOR) instead of
 ;;     expanding to mcap, while ALIEN_MAX_HEAP=512 KiB clamps below 1 MiB (x86-64 -O1/-O2 and AArch64 parity);
@@ -7301,6 +7352,7 @@
          (raw26 (run-awfy-r16-redteam-tests work))
          (raw27 (run-awfy-r18-soundness-tests work))
          (rsng (run-soft-nursery-growth-regress-tests work))
+         (rsns (run-soft-nursery-small-start-regress-tests work))
          (rsmh (run-soft-nursery-max-heap-regress-tests work))
          (raw28 (run-awfy-r19-soundness-tests work))
          (raw29 (run-awfy-r20-soundness-tests work))
@@ -7328,6 +7380,6 @@
          (rr3a (run-r3-audit-air-tests))
          (rr5a (run-r5-audit-air-tests))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
