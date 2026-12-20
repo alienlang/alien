@@ -1,0 +1,388 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked DNS Wire Codec Lean 4.36.0 proof suite.
+;;; Reads bench/verify/dns_checked/dns_roots.txt, positive-control checks unmutated
+;;; DnsCheckedProof.lean first, then injects 43 strictly non-equivalent planted faults directly
+;;; into temp copies of lib/dns_checked.aln, re-extracts DnsCheckedExtracted via build/alien +
+;;; build/alien-lean, verifies every mutated extraction compiles cleanly, and asserts Lean
+;;; rejects the SPECIFIC pinned target theorem in bench/verify/dns_checked/DnsCheckedProof.lean
+;;; with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/dns_checked/dns_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Parse optional `--jobs <N>` CLI argument (default 8, clamped to 1..16).
+(def- parse-jobs-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 8)
+    ((and (equal (car args) "--jobs") (pairp (cdr args)))
+     (let ((j (int (cadr args)))) (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated DnsCheckedExtracted.olean and verify DnsCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "DnsCheckedExtracted.olean")
+                                  "bench/verify/dns_checked/DnsCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated DnsCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog: 43 strictly non-equivalent planted faults across lib/dns_checked.aln.
+(def- dns-mutants () -> (list (list str))
+  (list
+    (list "D01_dns_tag_64" "dns_checked.aln" "dns_label_tag_partition"
+          "(if (or (< b 0) (> b 255)) -1 (/ b 64))"
+          "(if (or (< b 0) (> b 255)) -1 (/ b 128))")
+    (list "D02_dns_hdr_u16_cap" "dns_checked.aln" "dns_header_roundtrip"
+          "(not (ce/check-lit-span (u8-vec-len out) wp 12))"
+          "(not (ce/check-lit-span (u8-vec-len out) wp 14))")
+    (list "D03_dns_hdr_read_12" "dns_checked.aln" "dns_header_truncation_fail_closed"
+          "(if (or (< end 0) (> end n) (not (ce/check-lit-span end pos 12)))"
+          "(if (or (< end 0) (> end n) (not (ce/check-lit-span end pos 10)))")
+    (list "D04_dns_hdr_max_bytes" "dns_checked.aln" "dns_header_truncation_fail_closed"
+          "((> (- end pos) max-bytes)"
+          "((> (- end pos) (+ max-bytes 1))")
+    (list "D05_dns_hdr_strict_z" "dns_checked.aln" "dns_header_checked_guards"
+          "((and strict-z (= (mod (/ fl 64) 2) 1))\n              (DnsHdrRes id fl qd an ns ar -3))"
+          "((and strict-z (= (mod (/ fl 128) 2) 1))\n              (DnsHdrRes id fl qd an ns ar -3))")
+    (list "D06_dns_hdr_min_len" "dns_checked.aln" "dns_header_checked_guards"
+          "(> (+ 12 (+ (* 5 qd) (* 11 tot-rr))) mlen)"
+          "(> (+ 12 (+ (* 4 qd) (* 11 tot-rr))) mlen)")
+    (list "D07_dns_name_res_tag" "dns_checked.aln" "dns_name_reserved_tag_rejected"
+          "(dns-read-name-table-loop buf ptr limit msg-len t nret wlen (+ hops 1)\n                                                   max-hops allow-ptr allow-fwd v3 (- rem 1)))))))))\n             (t (DnsNameRes 0 -1 hops -2))))))))"
+          "(dns-read-name-table-loop buf ptr limit msg-len t nret wlen (+ hops 1)\n                                                   max-hops allow-ptr allow-fwd v3 (- rem 1)))))))))\n             (t (DnsNameRes 0 -1 hops 0))))))))")
+    (list "D08_dns_ptr_forbid" "dns_checked.aln" "dns_name_ptr_guards"
+          "(p0 i64) (p1 i64)) -> i64\n    (cond\n      ((not allow-ptr) -3)"
+          "(p0 i64) (p1 i64)) -> i64\n    (cond\n      ((not allow-ptr) -1)")
+    (list "D09_dns_ptr_hdr_12" "dns_checked.aln" "dns_name_ptr_guards"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 8) -4)")
+    (list "D10_dns_ptr_oob_msg" "dns_checked.aln" "dns_name_ptr_guards"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((> ptr msg-len) -4)")
+    (list "D11_dns_ptr_fwd" "dns_checked.aln" "dns_name_ptr_guards"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and nil (>= ptr cur)) -5)")
+    (list "D12_dns_ptr_hops" "dns_checked.aln" "dns_name_ptr_guards"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)\n           ((> nhops max-hops) -6)"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)\n           ((> nhops (+ max-hops 1)) -6)")
+    (list "D13_dns_name_max_255" "dns_checked.aln" "dns_name_bounds_and_monotonicity"
+          "((> nw 254) (DnsNameRes 0 -1 hops -7))\n                  (t (dns-read-name-fast-loop"
+          "((> nw 255) (DnsNameRes 0 -1 hops -7))\n                  (t (dns-read-name-fast-loop")
+    (list "D14_dns_ptr_self_loop" "dns_checked.aln" "dns_name_ptr_guards"
+          "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)"
+          "((or nil (= ptr p0) (= ptr p1)) -5)")
+    (list "D15_dns_q_span_4" "dns_checked.aln" "dns_question_bounds_and_truncation"
+          "((not (ce/check-lit-span end p1 4)) (DnsQuestionRes 0 0 0 -1 -1))"
+          "((not (ce/check-lit-span end p1 2)) (DnsQuestionRes 0 0 0 -1 -1))")
+    (list "D16_dns_rr_rdlen_overread" "dns_checked.aln" "dns_rr_hdr_rdlen_non_overread"
+          "(if (not (ce/check-lit-span end rpos rdlen))"
+          "(if (not (ce/check-lit-span end rpos 0))")
+    (list "D17_dns_opt_section" "dns_checked.aln" "dns_opt_rr_rfc6891_sound"
+          "((not allow-opt) (DnsOptRes 0 0 0 nil 0 0 -1 -10))"
+          "((not allow-opt) (DnsOptRes 0 0 0 nil 0 0 -1 0))")
+    (list "D18_dns_opt_dup" "dns_checked.aln" "dns_opt_rr_rfc6891_sound"
+          "(opt-seen (DnsOptRes 0 0 0 nil 0 0 -1 -11))"
+          "(opt-seen (DnsOptRes 0 0 0 nil 0 0 -1 0))")
+    (list "D19_dns_opt_root" "dns_checked.aln" "dns_opt_rr_rfc6891_sound"
+          "((not (= name-len 1)) (DnsOptRes 0 0 0 nil 0 0 -1 -12))"
+          "((not (= name-len 2)) (DnsOptRes 0 0 0 nil 0 0 -1 -12))")
+    (list "D20_dns_rdata_a_len" "dns_checked.aln" "dns_rdata_exact_lengths"
+          "((= rtype 1) (if (= rdlen 4) 0 -15))"
+          "((= rtype 1) (if (= rdlen 6) 0 -15))")
+    (list "D21_dns_msg_trailing" "dns_checked.aln" "dns_message_scan_sound"
+          "((and (not allow-trailing) (not (= p4 n)))"
+          "((and (not allow-trailing) (> p4 n))")
+    (list "D22_dns_opt_tlv_olen_off" "dns_checked.aln" "dns_opt_tlvs_tiling_exact"
+          "(olen (get-u16be buf (+ pos 2)))"
+          "(olen (get-u16be buf pos))")
+    (list "D23_dns_opt_tlv_adv_zero" "dns_checked.aln" "dns_opt_tlvs_tiling_exact"
+          "(dns-opt-tlvs-loop buf (+ dstart olen) rend (+ cnt 1) (- rem 1))"
+          "(dns-opt-tlvs-loop buf (+ dstart 0) rend (+ cnt 1) (- rem 1))")
+    (list "D24_dns_rdata_exact_trail" "dns_checked.aln" "dns_rdata_rules_sound"
+          "((not (= nx rend)) -15)"
+          "((> nx rend) -15)")
+    (list "D25_dns_mx_pref_off" "dns_checked.aln" "dns_rdata_rules_sound"
+          "(validate-exact-rdata-name buf (+ rstart 2) rend msg-len max-hops t allow-fwd)"
+          "(validate-exact-rdata-name buf (+ rstart 1) rend msg-len max-hops t allow-fwd)")
+    (list "D26_dns_txt_tiling" "dns_checked.aln" "dns_rdata_rules_sound"
+          "(if (not (ce/check-lit-span rend dstart slen))\n           nil\n           (dns-txt-loop"
+          "(if (not (ce/check-lit-span rend dstart 0))\n           nil\n           (dns-txt-loop")
+    (list "D27_dns_soa_20_tail" "dns_checked.aln" "dns_rdata_rules_sound"
+          "((not (= (- rend p2) tail-bytes)) -15)"
+          "((< (- rend p2) tail-bytes) -15)")
+    (list "D28_dns_srv_allow_ptr" "dns_checked.aln" "dns_rdata_rules_sound"
+          "(validate-exact-rdata-name buf (+ rstart 6) rend msg-len max-hops nil nil)"
+          "(validate-exact-rdata-name buf (+ rstart 6) rend msg-len max-hops t nil)")
+    (list "D29_dns_rrsig_allow_ptr" "dns_checked.aln" "dns_rdata_rules_sound"
+          "(match (dns-read-name buf (+ rstart 18) rend msg-len max-hops nil nil)"
+          "(match (dns-read-name buf (+ rstart 18) rend msg-len max-hops t nil)")
+    (list "D30_dns_opt_rdlen_u16" "dns_checked.aln" "dns_opt_rr_rfc6891_sound"
+          "((or (< rdlen 0) (> rdlen 65535) (not (ce/check-lit-span (u8-vec-len buf) rdata-pos rdlen)))"
+          "((or (< rdlen 0) (not (ce/check-lit-span (u8-vec-len buf) rdata-pos rdlen)))")
+    (list "D31_dns_opt_literal_zero" "dns_checked.aln" "dns_rfc_wire_rejections"
+          "((not (and (= nl 1) (= (get-u8 buf pos) 0) (= p1 (+ pos 1)))) (st-ret-rdata st 0 -12))"
+          "((not (= nl 1)) (st-ret-rdata st 0 -12))")
+    (list "D32_dns_ptr_non_boundary" "dns_checked.aln" "dns_rfc_wire_rejections"
+          "((and (not allow-fwd) (or (>= ptr cur) (>= pcell 0))) -5)"
+          "((and (not allow-fwd) (>= ptr cur)) -5)")
+    (list "D33_dns_msg_srv_ptr" "dns_checked.aln" "dns_rfc_wire_rejections"
+          "(scan-exact-rdata-name-msg buf (+ rstart 6) rend msg-len max-hops nil nil t st)"
+          "(scan-exact-rdata-name-msg buf (+ rstart 6) rend msg-len max-hops t nil t st)")
+    (list "D34_dns_emit_hdr_u16" "dns_checked.aln" "dns_emit_header_checked_sound"
+          "(if (or (< id 0) (> id 65535) (< flags 0) (> flags 65535)\n            (< qd 0) (> qd 65535) (< an 0) (> an 65535)\n            (< ns 0) (> ns 65535) (< ar 0) (> ar 65535))\n      (res/Err"
+          "(if (or (< id 0) (> id 65536) (< flags 0) (> flags 65535)\n            (< qd 0) (> qd 65535) (< an 0) (> an 65535)\n            (< ns 0) (> ns 65535) (< ar 0) (> ar 65535))\n      (res/Err")
+    (list "D35_dns_3cycle_vis" "dns_checked.aln" "dns_name_three_cycle_rejected"
+          "((or (= ptr cur) (vis-u8-has? vis cur) (vis-u8-has? vis ptr)) -5)"
+          "((or (= ptr cur) (vis-u8-has? vis cur)) -5)")
+    (list "D36_dns_msg_reject_all_txt" "dns_checked.aln" "dns_scan_rdata_msg_txt_opt_a_aaaa_iff"
+          "((= rtype 16) (st-ret-rdata st 0 (if (dns-validate-txt-rdata buf rstart rend) 0 -15)))"
+          "((= rtype 16) (st-ret-rdata st 0 -15))")
+    (list "D37_dns_msg_srv_unmark_lbl" "dns_checked.aln" "dns_scan_rdata_msg_names_and_labels"
+          "(scan-exact-rdata-name-msg buf (+ rstart 6) rend msg-len max-hops nil nil t st)"
+          "(scan-exact-rdata-name-msg buf (+ rstart 6) rend msg-len max-hops nil nil nil st)")
+    (list "D38_dns_msg_dname_unmark_lbl" "dns_checked.aln" "dns_scan_rdata_msg_names_and_labels"
+          "((= rtype 39)\n             (scan-exact-rdata-name-msg buf rstart rend msg-len max-hops nil nil t st))"
+          "((= rtype 39)\n             (scan-exact-rdata-name-msg buf rstart rend msg-len max-hops nil nil nil st))")
+    (list "D39_dns_ptr_msg_hdr_12" "dns_checked.aln" "dns_rfc_wire_rejections"
+          "((or (< ptr 12) (>= ptr msg-len)) -4)"
+          "((or (< ptr 8) (>= ptr msg-len)) -4)")
+    (list "D40_dns_nsec_allow_empty_bitmap" "dns_checked.aln" "dns_nsec_bitmaps_iff_rfc4034"
+          "((= cur rdend) (if (> count 0) 0 -15))"
+          "((= cur rdend) (if (>= count 0) 0 -15))")
+    (list "D41_dns_https_no_mark_lbl" "dns_checked.aln" "dns_scan_rdata_msg_names_and_labels"
+          "(scan-prefix-rdata-name-msg buf (+ rstart 2) rend msg-len max-hops t st)"
+          "(scan-prefix-rdata-name-msg buf (+ rstart 2) rend msg-len max-hops nil st)")
+    (list "D42_dns_nsec_allow_trailing_zero" "dns_checked.aln" "dns_nsec_bitmaps_iff_rfc4034"
+          "((= (u8-vec-ref buf last-i) 0) -15)"
+          "((= (u8-vec-ref buf last-i) 0) 0)")
+    (list "D43_dns_https_min_rdlen" "dns_checked.aln" "dns_scan_rdata_msg_names_and_labels"
+          "((or (= rtype 64) (= rtype 65))\n             (if (< rdlen 3)\n               (st-ret-rdata st 0 -15)"
+          "((or (= rtype 64) (= rtype 65))\n             (if (< rdlen 2)\n               (st-ret-rdata st 0 -15)")))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "result.aln" "codec_emit.aln" "dns_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "dns_checked.aln"))
+           (expanded (sh/path-join mdir "DnsCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "DnsCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "DnsCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "DnsCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (dns-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "dns-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated DnsCheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/dns_checked/dns_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "DnsCheckedExtracted") ""))
+         (proof-file "bench/verify/dns_checked/DnsCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] dns mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] dns mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] dns mutants: missing DnsCheckedExtracted in dns_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] dns mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (dns-mutants))) "/" (str (length (dns-mutants)))
+                              " target-pinned real-production DNS mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))
