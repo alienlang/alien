@@ -123,10 +123,6 @@
   (def- ht-dups-p ((nxt i32-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((fx> (i32-vec-ref nxt i) 0) t) (t (ht-dups-p nxt (fx+ i 1) n))))
 
-  ;; True iff any entry in 0-based next-chain `nxt[i..n)` is >= 0 (Dw2KeyHT duplicate build key; sentinel is -1).
-  (def- ht-dups-0based-p ((nxt i32-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((fx>= (i32-vec-ref nxt i) 0) t) (t (ht-dups-0based-p nxt (fx+ i 1) n))))
-
   ;; Sound max-steps bound matching dw.exec_join: nonpositive ms delegates non-empty joins to dw.exec_join;
   ;; unique right -> pairs <= ltot; duplicate right -> pairs <= ltot * rtot (overflow-safe).
   (def- join-step-ok-p ((cfg s/DwExecConfig) (ltot i64) (rtot i64) (unique-r bool)) -> bool
@@ -1623,7 +1619,7 @@
                               (b2 (if (null ht) nil (sj/dw-mp-build r2tbl lk2 rk2))))
                          (if (or (null rng) (null ht) (null b2)
                                  (not (join-step-ok-p cfg (c/dwtable-total-rows ltbl) (c/dwtable-total-rows r1tbl)
-                                                      (not (ht-dups-0based-p (fj/dw2keyht-next ht) 0 (fj/dw2keyht-nrows ht))))))
+                                                      (not (fj/dw2keyht-has-dups ht)))))
                            (res/Ok (cons nil nil))
                            (let* ((work (sv/dw-vec-collect-stripe-work ltbl nil)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                                   (faggs (pvec-push (pvec-empty) (fj/FaSumF64Profit (vec-ref pl 0) (vec-ref pl 1) (vec-ref pl 2) (vec-ref pl 3))))

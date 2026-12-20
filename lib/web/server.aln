@@ -297,15 +297,6 @@
            (fx= (fxand (fx+ w one) high) 0)
            (fx= (fxand (fx- (fxxor w 10455415605503269) one) high) 0))))
 
-  ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37) or '?' (63).
-  (def- target-word-noq-p ((w i64)) -> bool
-    (let ((high 36170086419038336) (one 282578800148737))
-      (and (fx= (fxand w high) 0)
-           (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
-           (fx= (fxand (fx+ w one) high) 0)
-           (fx= (fxand (fx- (fxxor w 10455415605503269) one) high) 0)
-           (fx= (fxand (fx- (fxxor w 17802464409370431) one) high) 0))))
-
   ;; Verify request target bytes s[i..end) are visible ASCII (33..126) with well-formed percent-encoding (every "%"
   ;; followed by two hex digits inside the range), rejecting CR, LF, NUL, spaces, and controls. Seven bytes per step
   ;; via bytes-u56-at (with a safe overlapping tail check bounded by start), falling back bytewise on flagged blocks.
@@ -342,32 +333,37 @@
           ((and (fx>= b 33) (fx<= b 126)) (valid-target-split-slow s (fx+ i 1) end qpos))
           (t -2)))))
 
+  ;; Return SWAR zero-byte mask for '?' (63) in visible-ASCII 7-byte word w (0 if none; lowest set bit = 8*k+7 for first '?').
+  (def- swar-qmark-mask ((w i64)) -> i64
+    (let ((x (fxxor w 17802464409370431)))
+      (fxand (fxand (fx- x 282578800148737) (fxxor x 72057594037927935)) 36170086419038336)))
+
   ;; Single-pass 7-byte SWAR target validator and query-delimiter finder over s[start..end):
   ;; returns -2 if invalid, -1 if valid with no '?', or the index of the first '?' if valid with a query string.
   (def- valid-target-split ((s str) (start i64) (i i64) (end i64)) -> i64
     (cond
       ((fx<= (fx+ i 7) end)
        (let ((w (bytes-u56-at s i)))
-         (cond
-           ((target-word-noq-p w) (valid-target-split s start (fx+ i 7) end))
-           ((target-word-ok-p w)
-            (let ((q (bytes-find-byte-in s i (fx+ i 7) 63)) (nxt (fx+ i 7)))
-              (cond
-                ((fx< q i) -2)
-                ((fx>= nxt end) q)
-                ((and (fx<= (fx- end nxt) 7) (fx>= (fx- end 7) start)
-                      (target-word-ok-p (bytes-u56-at s (fx- end 7))))
-                 q)
-                ((valid-target-loop s start nxt end 0) q)
-                (t -2))))
-           (t (valid-target-split-slow s i end -1)))))
+         (if (target-word-ok-p w)
+           (let ((qm (swar-qmark-mask w)))
+             (if (fx= qm 0)
+               (valid-target-split s start (fx+ i 7) end)
+               (let ((q (fx+ i (fxshr (i64-ctz qm) 3))) (nxt (fx+ i 7)))
+                 (cond
+                   ((fx>= nxt end) q)
+                   ((and (fx<= (fx- end nxt) 7) (fx>= (fx- end 7) start)
+                         (target-word-ok-p (bytes-u56-at s (fx- end 7))))
+                    q)
+                   ((valid-target-loop s start nxt end 0) q)
+                   (t -2)))))
+           (valid-target-split-slow s i end -1))))
       ((fx>= i end) -1)
       ((fx>= (fx- end 7) start)
-       (let ((w (bytes-u56-at s (fx- end 7))))
-         (cond
-           ((target-word-noq-p w) -1)
-           ((target-word-ok-p w) (bytes-find-byte-in s i end 63))
-           (t (valid-target-split-slow s i end -1)))))
+       (let* ((t0 (fx- end 7)) (w (bytes-u56-at s t0)))
+         (if (target-word-ok-p w)
+           (let ((qm (swar-qmark-mask w)))
+             (if (fx= qm 0) -1 (fx+ t0 (fxshr (i64-ctz qm) 3))))
+           (valid-target-split-slow s i end -1))))
       (t (valid-target-split-slow s i end -1))))
 
   ;; Read exact target-len bytes into chunks linearly (O(N) via bytes-concat) under absolute deadline-ns.

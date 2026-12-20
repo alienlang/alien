@@ -417,43 +417,30 @@
             (vec ctx1 ntsv ts-bm nuid uid-bm namt amt-bm (c/dwchunk-rows ch)
                  (and atg1 aui1 (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))))))))
 
-  ;; Interior non-null PerfectHashJoin probe loop (self-tail across chunks & stripes -> O(1) Wasm32 stack!).
-  (def- q4-dense-probe-in0 ((ctx Q4DenseCtx) (lut i32-vec) (uidv i64-vec) (amtv f64-vec)
-                            (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
-    (if (fx>= i n)
-      (let ((nx (q4-dense-advance-chunk (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
-                                        (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx) t t
-                                        (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx)
-                                        (q4densectx-t0 ctx) (q4densectx-base ctx) (q4densectx-span ctx) (q4densectx-tnm ctx))))
-        (cond
-          ((null nx) (ej-pair cnts sums (q4densectx-tnm ctx)))
-          ((vec-ref nx 8)
-           (q4-dense-probe-in0 (vec-ref nx 0) lut (vec-ref nx 3) (vec-ref nx 5) 0 (vec-ref nx 7) cnts sums))
-          (t
-           (q4-dense-probe-gen (vec-ref nx 0) lut (vec-ref nx 1) (vec-ref nx 2)
-                               (vec-ref nx 3) (vec-ref nx 4) (vec-ref nx 6) 0 (vec-ref nx 7) cnts sums))))
-      (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
-        (if (fx>= seg 0)
-          (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
-                 ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
-            (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n c1 s1))
-          (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n cnts sums)))))
-
-  ;; General PerfectHashJoin probe loop (self-tail across all remaining chunks & stripes -> O(1) Wasm32 stack!).
-  (def- q4-dense-probe-gen ((ctx Q4DenseCtx) (lut i32-vec) (tsv i64-vec) (ts-bm (? i64-vec))
-                            (uidv i64-vec) (uid-bm (? i64-vec)) (amt-bm (? i64-vec))
-                            (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+  ;; Unified self-tail PerfectHashJoin probe loop across all chunks and stripes (strict O(1) Wasm32 --wasm-no-tail-call stack;
+  ;; switches cleanly between fast dense-interior mode and general mode on every stripe/chunk transition without mutual recursion).
+  (def- q4-dense-probe ((ctx Q4DenseCtx) (lut i32-vec) (tsv i64-vec) (ts-bm (? i64-vec))
+                        (uidv i64-vec) (uid-bm (? i64-vec)) (amtv f64-vec) (amt-bm (? i64-vec))
+                        (fast bool) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
       ((fx>= i n)
        (let ((nx (q4-dense-advance-chunk (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
                                          (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx)
-                                         (q4densectx-all-ts-ge ctx) nil
+                                         (q4densectx-all-ts-ge ctx) fast
                                          (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx)
                                          (q4densectx-t0 ctx) (q4densectx-base ctx) (q4densectx-span ctx) (q4densectx-tnm ctx))))
          (if (null nx)
            (ej-pair cnts sums (q4densectx-tnm ctx))
-           (q4-dense-probe-gen (vec-ref nx 0) lut (vec-ref nx 1) (vec-ref nx 2)
-                               (vec-ref nx 3) (vec-ref nx 4) (vec-ref nx 6) 0 (vec-ref nx 7) cnts sums))))
+           (q4-dense-probe (vec-ref nx 0) lut (vec-ref nx 1) (vec-ref nx 2)
+                           (vec-ref nx 3) (vec-ref nx 4) (vec-ref nx 5) (vec-ref nx 6)
+                           (vec-ref nx 8) 0 (vec-ref nx 7) cnts sums))))
+      (fast
+       (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
+         (if (fx>= seg 0)
+           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                  ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
+             (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm t (fx+ i 1) n c1 s1))
+           (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm t (fx+ i 1) n cnts sums))))
       ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i)
             (or (q4densectx-all-ts-ge ctx) (fx>= (i64-vec-ref tsv i) (q4densectx-t0 ctx))))
        (let* ((uid (i64-vec-ref uidv i))
@@ -463,13 +450,13 @@
            (let ((seg (i32-vec-ref lut (- uid base))))
              (if (fx>= seg 0)
                (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
-                      (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref (q4densectx-amtv ctx) i) 0.0))
+                      (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref amtv i) 0.0))
                       ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) a-add))))
-                 (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n c1 s1))
-               (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums)))
-           (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
+                 (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm nil (fx+ i 1) n c1 s1))
+               (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm nil (fx+ i 1) n cnts sums)))
+           (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm nil (fx+ i 1) n cnts sums))))
       (t
-       (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
+       (q4-dense-probe ctx lut tsv ts-bm uidv uid-bm amtv amt-bm nil (fx+ i 1) n cnts sums))))
 
   ;; Private worker for Q4 star-schema hash join (avoids __fx and __ipa_ret clones of public multi-i64 API).
   (def- q4-star-join-impl ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
@@ -492,10 +479,11 @@
                    (lut (q4-dense-build-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap
                                                (i32-vec-make span -1)))
                    (nx (q4-dense-advance-chunk est 0 (pvec-len est) (pvec-empty) 0 0 nil nil e-ts e-uid e-amt t0 base span tnm)))
-              (cond ((null nx) (ej-pair tc ts tnm))
-                    ((vec-ref nx 8) (q4-dense-probe-in0 (vec-ref nx 0) lut (vec-ref nx 3) (vec-ref nx 5) 0 (vec-ref nx 7) tc ts))
-                    (t (q4-dense-probe-gen (vec-ref nx 0) lut (vec-ref nx 1) (vec-ref nx 2)
-                                           (vec-ref nx 3) (vec-ref nx 4) (vec-ref nx 6) 0 (vec-ref nx 7) tc ts))))
+              (if (null nx)
+                (ej-pair tc ts tnm)
+                (q4-dense-probe (vec-ref nx 0) lut (vec-ref nx 1) (vec-ref nx 2)
+                                (vec-ref nx 3) (vec-ref nx 4) (vec-ref nx 5) (vec-ref nx 6)
+                                (vec-ref nx 8) 0 (vec-ref nx 7) tc ts)))
             (let* ((ht-sz (ht-size-for n-qual))
                    (mask (fx- ht-sz 1))
                    (seed (s/dwexecconfig-hash-seed cfg))
@@ -1674,7 +1662,7 @@
     (base-ts i64)
     (lbl-name str))
 
-  ;; Per-chunk pair context (allocated only on chunk transitions, <= 540 times per 1M rows) so inner loops stay <= 9 params!
+  ;; Per-chunk pair context (allocated only on chunk transitions, <= 540 times per 1M rows; q6-run32 pins event cols in params).
   (struct Q6ChunkCtx
     (sc Q6StreamCols)
     (lci i64)
@@ -1781,29 +1769,32 @@
                              (pvec-ref (q6streamcols-e-tss sc) n-eci)
                              (pvec-ref (q6streamcols-e-uids sc) n-eci) prev-et)))))
 
-  ;; Unified self-tail-recursive ASOF-join streaming loop for compact i32-ts path (mode: 0=label, 1=events, 2=emit; O(1) stack).
-  (def- q6-run32 ((ctx Q6ChunkCtx) (mode i64) (li i64) (prev-lt i64) (ei i64) (prev-et i64) (matched i64)
+  ;; Unified self-tail-recursive ASOF-join streaming loop for compact i32-ts path (event chunk cols pinned in params; O(1) stack).
+  (def- q6-run32 ((ctx Q6ChunkCtx) (ets i64-vec) (en i64) (base-ts i64) (euid i64-vec) (eamt f64-vec) (eprc f64-vec)
+                  (eqty i32-vec) (mode i64) (li i64) (prev-lt i64) (ei i64) (prev-et i64) (matched i64)
                   (last-ts !i32-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
     (cond
       ((fx= mode 1)
-       (if (fx>= ei (q6chunkctx-en ctx))
+       (if (fx>= ei en)
          (let* ((sc (q6chunkctx-sc ctx)) (n-eci (fx+ (q6chunkctx-eci ctx) 1)))
            (if (fx< n-eci (q6streamcols-enc sc))
-             (q6-run32 (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) n-eci)
-                       1 li prev-lt 0 prev-et matched last-ts last-feat out)
-             (q6-run32 (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) (q6streamcols-enc sc))
-                       2 li prev-lt 0 prev-et matched last-ts last-feat out)))
-         (let ((et (i64-vec-ref (q6chunkctx-ets ctx) ei)))
+             (let ((nc (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) n-eci)))
+               (q6-run32 nc (q6chunkctx-ets nc) (q6chunkctx-en nc) base-ts (q6chunkctx-euid nc)
+                         (q6chunkctx-eamt nc) (q6chunkctx-eprc nc) (q6chunkctx-eqty nc)
+                         1 li prev-lt 0 prev-et matched last-ts last-feat out))
+             (let ((nc (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) (q6streamcols-enc sc))))
+               (q6-run32 nc ets 0 base-ts euid eamt eprc eqty 2 li prev-lt 0 prev-et matched last-ts last-feat out))))
+         (let ((et (i64-vec-ref ets ei)))
            (cond
              ((fx< et prev-et) (ej-tup3 out matched -2 (q6streamcols-lbl-name (q6chunkctx-sc ctx))))
              ((fx<= et prev-lt)
-              (let* ((eu (i64-vec-ref (q6chunkctx-euid ctx) ei)) (fb (fx+ eu (fxshl eu 1)))
-                     ((lt1 !i32-vec) (i32-vec-set last-ts eu (fx- et (q6chunkctx-base-ts ctx))))
-                     ((lf1 !f32-vec) (f32-vec-set last-feat fb (f64-vec-ref (q6chunkctx-eamt ctx) ei)))
-                     ((lf2 !f32-vec) (f32-vec-set lf1 (fx+ fb 1) (f64-vec-ref (q6chunkctx-eprc ctx) ei)))
-                     ((lf3 !f32-vec) (f32-vec-set lf2 (fx+ fb 2) (f64 (i32-vec-ref (q6chunkctx-eqty ctx) ei)))))
-                (q6-run32 ctx 1 li prev-lt (fx+ ei 1) (fx+ et 0) matched lt1 lf3 out)))
-             (t (q6-run32 ctx 2 li prev-lt ei prev-et matched last-ts last-feat out))))))
+              (let* ((eu (i64-vec-ref euid ei)) (fb (fx+ eu (fxshl eu 1)))
+                     ((lt1 !i32-vec) (i32-vec-set last-ts eu (fx- et base-ts)))
+                     ((lf1 !f32-vec) (f32-vec-set last-feat fb (f64-vec-ref eamt ei)))
+                     ((lf2 !f32-vec) (f32-vec-set lf1 (fx+ fb 1) (f64-vec-ref eprc ei)))
+                     ((lf3 !f32-vec) (f32-vec-set lf2 (fx+ fb 2) (f64 (i32-vec-ref eqty ei)))))
+                (q6-run32 ctx ets en base-ts euid eamt eprc eqty 1 li prev-lt (fx+ ei 1) (fx+ et 0) matched lt1 lf3 out)))
+             (t (q6-run32 ctx ets en base-ts euid eamt eprc eqty 2 li prev-lt ei prev-et matched last-ts last-feat out))))))
       ((fx= mode 2)
        (let* ((lu (i64-vec-ref (q6chunkctx-luid ctx) li)) (rts-u (i32-vec-ref last-ts lu)))
          (if (fx>= rts-u 0)
@@ -1812,26 +1803,26 @@
                   ((o2 !f32-vec) (f32-vec-set o1 (fx+ ob 1) (f32-vec-ref last-feat (fx+ fb 1))))
                   ((o3 !f32-vec) (f32-vec-set o2 (fx+ ob 2) (f32-vec-ref last-feat (fx+ fb 2))))
                   ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3)
-                                              (f64* (f64 (- prev-lt (+ (q6chunkctx-base-ts ctx) rts-u))) 1e-6))))
-             (q6-run32 ctx 0 (fx+ li 1) prev-lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
-           (q6-run32 ctx 0 (fx+ li 1) prev-lt ei prev-et matched last-ts last-feat out))))
+                                              (f64* (f64 (- prev-lt (+ base-ts rts-u))) 1e-6))))
+             (q6-run32 ctx ets en base-ts euid eamt eprc eqty 0 (fx+ li 1) prev-lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
+           (q6-run32 ctx ets en base-ts euid eamt eprc eqty 0 (fx+ li 1) prev-lt ei prev-et matched last-ts last-feat out))))
       ((fx>= li (q6chunkctx-ln ctx))
        (let* ((sc (q6chunkctx-sc ctx)) (n-lci (fx+ (q6chunkctx-lci ctx) 1)))
          (if (fx>= n-lci (q6streamcols-lnc sc))
            (let ((st (if (fx< (q6chunkctx-eci ctx) (q6streamcols-enc sc))
                        (q6-stream-drain-ev sc (q6chunkctx-eci ctx) (q6streamcols-enc sc)
-                                           ei (fx+ (q6chunkctx-en ctx) 0) (q6chunkctx-ets ctx) (q6chunkctx-euid ctx) prev-et)
+                                           ei (fx+ en 0) ets euid prev-et)
                        1)))
              (ej-tup3 out matched st (q6streamcols-lbl-name sc)))
            (q6-run32 (q6-make-cctx sc n-lci (fx+ (q6chunkctx-lbase ctx) (q6chunkctx-ln ctx)) (q6chunkctx-eci ctx))
-                     0 0 prev-lt ei prev-et matched last-ts last-feat out))))
+                     ets en base-ts euid eamt eprc eqty 0 0 prev-lt ei prev-et matched last-ts last-feat out))))
       (t
        (let ((lt (i64-vec-ref (q6chunkctx-lts ctx) li)))
          (cond
            ((fx< lt prev-lt) (ej-tup3 out matched -2 (q6streamcols-lbl-name (q6chunkctx-sc ctx))))
            ((fx< (q6chunkctx-eci ctx) (q6streamcols-enc (q6chunkctx-sc ctx)))
-            (q6-run32 ctx 1 li (fx+ lt 0) ei prev-et matched last-ts last-feat out))
-           (t (q6-run32 ctx 2 li (fx+ lt 0) ei prev-et matched last-ts last-feat out)))))))
+            (q6-run32 ctx ets en base-ts euid eamt eprc eqty 1 li (fx+ lt 0) ei prev-et matched last-ts last-feat out))
+           (t (q6-run32 ctx ets en base-ts euid eamt eprc eqty 2 li (fx+ lt 0) ei prev-et matched last-ts last-feat out)))))))
 
   ;; Unified self-tail-recursive ASOF-join streaming loop for wide 64-bit timestamp path (mode: 0=label, 1=events, 2=emit; O(1) stack).
   (def- q6-run64 ((ctx Q6ChunkCtx) (mode i64) (li i64) (prev-lt i64) (ei i64) (prev-et i64) (matched i64)
@@ -1960,7 +1951,9 @@
                     (cctx0 (q6-make-cctx sc 0 0 0))
                     (feat-sz (fx+ user-cap (fxshl user-cap 1)))
                     (r (if (<= (- e-mx e-mn) 2147483647)
-                         (q6-run32 cctx0 0 0 -1152921504606846975 0 -1152921504606846975 0
+                         (q6-run32 cctx0 (q6chunkctx-ets cctx0) (q6chunkctx-en cctx0) (q6chunkctx-base-ts cctx0)
+                                   (q6chunkctx-euid cctx0) (q6chunkctx-eamt cctx0) (q6chunkctx-eprc cctx0)
+                                   (q6chunkctx-eqty cctx0) 0 0 -1152921504606846975 0 -1152921504606846975 0
                                    (i32-vec-make user-cap -1)
                                    (f32-vec-make feat-sz 0.0)
                                    (f32-vec-make (fxshl tot-l 2) 0.0))
