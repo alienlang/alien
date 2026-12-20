@@ -4,6 +4,7 @@
 (module sql_lex
   (export Tok tok-end tok-kind tok-num tok-pos tok-text tok-code lex lex-stmt reserved-p)
   (import result :as res)
+  (import json_scan :as scan)
   (import sql_num)
   (import sql_text)
 
@@ -33,18 +34,39 @@
   (def- ident-char-p ((c i64)) -> bool
     (or (let ((u (fxand c 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36) (fx>= c 128)))
 
-  ;; Scans an identifier from i, returning (values end has-uppercase?).
+  ;; Scans an identifier from i using strictly bounded 8-byte u64 SWAR over ASCII [A-Za-z0-9_$], returning
+  ;; (values end has-uppercase?). All lane range/eq masks are borrow/carry-free across all 256 byte values; only
+  ;; the lowest flagged lane (via i64-ctz) is used to stop or hand off non-ASCII (>= 128) continuations.
+  ;; Strictly self-tail-recursive (O(1) stack under Wasm32 --wasm-no-tail-call).
   (def- skip-ident-case ((s str) (i i64) (n i64) (up bool)) -> (values i64 bool)
-    (if (fx>= i n)
-      (values i up)
-      (let ((c (byte s i)))
-        (if (ident-char-p c)
-          (skip-ident-case s (fx+ i 1) n (or up (and (fx>= c 65) (fx<= c 90))))
-          (values i up)))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (nw (u64-not w))
+              (wl (u64-or w (scan/swar8-u64 32)))
+              (alpha (u64-and (scan/swar8-range wl 97 122) nw))
+              (ok (u64-or (u64-or alpha (scan/swar8-range w 48 57))
+                          (u64-or (scan/swar8-eq w 95) (scan/swar8-eq w 36))))
+              (bad (u64-xor ok (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0))
+           (skip-ident-case s (fx+ i 8) n
+             (or up (not (u64= (u64-and (u64-shr alpha 2) nw) (u64 0)))))
+           (let* ((k (scan/swar8-hit bad))
+                  (pre (u64- (u64-and bad (u64- (u64 0) bad)) (u64 1)))
+                  (up2 (or up (not (u64= (u64-and (u64-shr (u64-and alpha pre) 2) nw) (u64 0)))))
+                  (j (fx+ i k)))
+             (if (fx>= (byte s j) 128)
+               (skip-ident-case s (fx+ j 1) n up2)
+               (values j up2))))))
+      ((fx>= i n) (values i up))
+      (t (let ((c (byte s i)))
+           (if (ident-char-p c)
+             (skip-ident-case s (fx+ i 1) n (or up (and (fx>= c 65) (fx<= c 90))))
+             (values i up))))))
 
-  ;; Offset after the identifier bytes starting at i.
+  ;; Offset after the identifier bytes starting at i (delegates to skip-ident-case to avoid duplicating SWAR logic).
   (def- skip-ident ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-char-p (byte s i))) (skip-ident s (fx+ i 1) n) i))
+    (bind ((j i64) (_ bool)) (skip-ident-case s i n nil) j))
 
   ;; Offset just after the closing quote q of a quoted token whose body starts at i (doubled q escapes), or -1.
   ;; Uses SIMD bytes-find-byte and tracks whether any doubled quote was seen.

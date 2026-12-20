@@ -6,6 +6,7 @@
 ;;; trips, nesting limits and BigInt-sized caps.
 
 (import jsonpath :as jp)
+(import jsonpath_lex :as jplex)
 (import jsonpath_text :as jptxt)
 (import json_scan :as jscan)
 (import result :as res)
@@ -914,6 +915,64 @@
                  (q (jptxt/qtok tok)))
             (and (jscan/valid-utf8-p q) (fx< (string-find q "\\u00c3" 0) 0)))))))
 
+;; Repeats single ASCII byte b k times.
+(def- jp-rep-byte ((b i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (jp-rep-byte b (fx- k 1) (strbuf-push-byte! sb b))))
+
+;; Loops k = 0..33 verifying jsonpath_lex 8B SWAR boundaries: member names (ASCII + UTF-8), string literals
+;; (plain, escaped, control-char rejected, invalid-UTF-8 rejected), digits, and utf8-count (length()).
+(def- jp-swar-loop ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((p (jp-rep-byte 97 k (strbuf-new (fx+ k 1))))
+           (u2 (cat (bytes-byte 195) (bytes-byte 169)))
+           (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (bad-u8 (bytes-byte 255))
+           (nm (cat "k" p u2 "9"))
+           (doc-s (cat "{\"" nm "\":\"" p u2 u4 "\"}"))
+           (doc (res/ok-val (jp/jval-parse doc-s)))
+           (ok-nm (match (jp/jpath-query (cat "$." nm) doc)
+                    ((res/Ok xs) (and (fx= (length xs) 1) (equal (car xs) (jp/JStr (cat p u2 u4)))))
+                    (_ nil)))
+           (ok-str (match (jp/jpath-query (cat "$[?length('" p u2 u4 "') == " (str (fx+ k 2)) "]") doc)
+                     ((res/Ok xs) (fx= (length xs) 1))
+                     (_ nil)))
+           (ok-esc (match (jp/jpath-query (cat "$[?length('" p "\\n" p "') == " (str (fx+ (fx* k 2) 1)) "]") doc)
+                     ((res/Ok xs) (fx= (length xs) 1))
+                     (_ nil)))
+           (ok-ctl (res/err-p (jp/jpath-compile (cat "$['" p (bytes-byte 1) "']"))))
+           (ok-bu8 (res/err-p (jp/jpath-compile (cat "$['" p bad-u8 "']"))))
+           (ok-dig (match (jp/jpath-compile (cat "$[0:" (jp-rep-byte 49 (if (fx> k 14) 14 (fx+ k 1)) (strbuf-new 16)) "]"))
+                     ((res/Ok _) t) (_ nil))))
+      (if (and ok-nm ok-str ok-esc ok-ctl ok-bu8 ok-dig) (jp-swar-loop (fx+ k 1)) nil))))
+
+;; Verifies parse-string handles a non-ASCII quote byte (>= 0x80) identically across 8-byte SWAR and scalar tail.
+(def- jp-hi-quote-loop ((k i64)) -> bool
+  (if (fx> k 17) t
+    (let* ((q (bytes-byte 195))
+           (body (jp-rep-byte 97 k (strbuf-new (fx+ k 1))))
+           (s (cat q body q "tail"))
+           (ok-k (match (jplex/parse-string s 0 (len s))
+                   ((jplex/POk out nxt) (and (equal out body) (fx= nxt (fx+ k 2))))
+                   ((jplex/PFail _ _) nil))))
+      (if ok-k (jp-hi-quote-loop (fx+ k 1)) nil))))
+
+;; Verifies the exact 10-byte high-byte quote sequence "\xc3\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3" matches scalar tail.
+(def- jp-hi-quote-test () -> bool
+  (let* ((q (bytes-byte 195))
+         (e (cat (bytes-byte 195) (bytes-byte 169)))
+         (s (cat q e e e e q)))
+    (and (fx= (len s) 10)
+         (match (jplex/parse-string s 0 10)
+           ((jplex/POk out nxt) (and (equal out "") (fx= nxt 2)))
+           ((jplex/PFail _ _) nil))
+         (jp-hi-quote-loop 0))))
+
+;; Runs 0..33B SWAR boundary & hostile UTF-8 tests for jsonpath_lex.
+(def- t-swar-bounds ((tl Tally)) -> Tally
+  (->> tl
+    (ck "jsonpath_lex 0..33B SWAR name/string/escape/UTF-8/utf8-count/digit bounds" (jp-swar-loop 0))
+    (ck "jsonpath_lex parse-string high-byte quote (>= 0x80) SWAR/tail parity" (jp-hi-quote-test))))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -930,7 +989,8 @@
               (t-caps)
               (t-review)
               (t-nested-filter-o1-stack)
-              (t-codec-fast))))
+              (t-codec-fast)
+              (t-swar-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
