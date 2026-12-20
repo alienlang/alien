@@ -181,10 +181,14 @@ int32_t alien_moe_create(const AlienMoeConfig *cfg, void *external_workspace_or_
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 55296) != cudaSuccess ||
         cudaFuncSetAttribute(amoe_sm80_bf16_gate_up_kernel<16, 1>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 55296) != cudaSuccess ||
+        cudaFuncSetAttribute(amoe_sm80_bf16_gate_up_kernel<16, 1>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess ||
         cudaFuncSetAttribute(amoe_sm80_bf16_down_kernel<16, 0>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, 55296) != cudaSuccess ||
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, 30720) != cudaSuccess ||
         cudaFuncSetAttribute(amoe_sm80_bf16_down_kernel<16, 1>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, 55296) != cudaSuccess ||
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, 30720) != cudaSuccess ||
+        cudaFuncSetAttribute(amoe_sm80_bf16_down_kernel<16, 1>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess ||
         cudaFuncSetAttribute(amoe_sm80_bf16_gate_up_prefill64_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 73728) != cudaSuccess ||
         cudaFuncSetAttribute(amoe_sm80_bf16_down_prefill64_kernel,

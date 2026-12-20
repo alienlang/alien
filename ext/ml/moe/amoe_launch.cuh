@@ -64,7 +64,7 @@ static inline cudaError_t amoe_launch_routed_gemms(
     }
 
     int32_t bn_gu = (c.dtype == AMOE_DTYPE_BF16) ? 64 : 128;
-    int32_t bn_dn = (c.dtype == AMOE_DTYPE_BF16) ? 128 : 64;
+    int32_t bn_dn = (c.dtype == AMOE_DTYPE_BF16 && !(is_decode || TM == 16)) ? 128 : 64;
     int32_t sk_gu = amoe_select_split_k(B, c.top_k, c.num_experts, c.moe_inter_dim, bn_gu, c.hidden_dim, eng->num_sms);
     int32_t sk_dn = amoe_select_split_k(B, c.top_k, c.num_experts, c.hidden_dim, bn_dn, c.moe_inter_dim, eng->num_sms);
     int use_b1_gemv = (B == 1 && !pre_routed && c.hidden_dim <= 16384 && c.moe_inter_dim <= 16384);
@@ -80,12 +80,12 @@ static inline cudaError_t amoe_launch_routed_gemms(
             counts, offsets, poff, toff, tmap, inter_bf16, inter_fp8, s_inter, sk_buf,
             c.num_experts, c.hidden_dim, c.moe_inter_dim, sk_gu, M, c.dtype, c.fp8_scale_mode);
     } else if (c.dtype == AMOE_DTYPE_BF16) {
-        size_t sm16 = 3u * (16u + 128u) * 64u * 2u;  /* 55,296 B -> 2 CTAs/SM * 256 th = 16 warps/SM */
+        size_t sm16 = 3u * (16u + 128u) * 64u * 2u;  /* 55,296 B -> 2 CTAs/SM on A100 (+1KB/CTA reserve), 4 on H100 */
         int32_t mt16 = (M + c.num_experts * 15) / 16;
         if (M < mt16) mt16 = M;
         int32_t g16_gu = mt16 * (c.moe_inter_dim >> 6) * (is_decode ? sk_gu : 1);
         if (is_decode || TM == 16) {
-            amoe_sm80_bf16_gate_up_kernel<16, 1><<<g16_gu, 256, sm16, stream>>>(
+            amoe_sm80_bf16_gate_up_kernel<16, 1><<<g16_gu, 128, sm16, stream>>>(
                 static_cast<const uint16_t *>(x_for_gu), static_cast<const uint16_t *>(eng->w.w_gate_up),
                 counts, offsets, poff, toff, tmap, inv, inter_bf16, sk_buf,
                 c.num_experts, c.hidden_dim, c.moe_inter_dim, is_decode ? sk_gu : 1, M);
@@ -170,20 +170,15 @@ static inline cudaError_t amoe_launch_routed_gemms(
             counts, offsets, poff, toff, tmap, y_perm, sk_buf,
             c.num_experts, c.hidden_dim, c.moe_inter_dim, sk_dn, M, c.dtype, c.fp8_scale_mode);
     } else if (c.dtype == AMOE_DTYPE_BF16) {
-        size_t sm16 = 3u * (16u + 128u) * 64u * 2u;  /* 55,296 B -> 2 CTAs/SM on A100 */
+        size_t sm16_dn = 3u * (16u + 64u) * 64u * 2u;  /* 30,720 B -> 5 CTAs/SM on A100, 7 on H100 */
         int32_t mt16 = (M + c.num_experts * 15) / 16;
         if (M < mt16) mt16 = M;
-        int32_t g16_dn = mt16 * (c.hidden_dim >> 7) * (is_decode ? sk_dn : 1);
-        if (is_decode) {
-            amoe_sm80_bf16_down_kernel<16, 1><<<g16_dn, 256, sm16, stream>>>(
+        int32_t g16_dn = mt16 * (c.hidden_dim >> 6) * (is_decode ? sk_dn : 1);
+        if (is_decode || TM == 16) {
+            amoe_sm80_bf16_down_kernel<16, 1><<<g16_dn, 128, sm16_dn, stream>>>(
                 inter_bf16, static_cast<const uint16_t *>(eng->w.w_down),
                 counts, offsets, poff, toff, tmap, y_perm, sk_buf,
-                c.num_experts, c.hidden_dim, c.moe_inter_dim, sk_dn, M);
-        } else if (TM == 16) {
-            amoe_sm80_bf16_down_kernel<16, 0><<<g16_dn, 256, sm16, stream>>>(
-                inter_bf16, static_cast<const uint16_t *>(eng->w.w_down),
-                counts, offsets, poff, toff, tmap, y_perm, sk_buf,
-                c.num_experts, c.hidden_dim, c.moe_inter_dim, 1, M);
+                c.num_experts, c.hidden_dim, c.moe_inter_dim, is_decode ? sk_dn : 1, M);
         } else if (eng->arch_major >= 9 && eng->tma_act_ready && eng->tma_w_ready) {
             eng->last_dispatch_flags |= AMOE_DISPATCH_SM90_DOWN;
             int32_t max_tiles = (M + c.num_experts * 63) / 64;

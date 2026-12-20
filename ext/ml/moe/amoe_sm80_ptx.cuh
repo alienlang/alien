@@ -16,6 +16,21 @@ __device__ __forceinline__ void amoe_cp_async_16(void *smem_ptr, const void *gme
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
 }
 
+__device__ __forceinline__ void amoe_cp_async_16_l2_256(void *smem_ptr, const void *gmem_ptr) {
+    uint32_t sm = amoe_smem_u32(smem_ptr);
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void amoe_cp_async_16_ca(void *smem_ptr, const void *gmem_ptr) {
+    uint32_t sm = amoe_smem_u32(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void amoe_cp_async_16_ca_zfill(void *smem_ptr, const void *gmem_ptr, int src_bytes) {
+    uint32_t sm = amoe_smem_u32(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm), "l"(gmem_ptr), "r"(src_bytes));
+}
+
 __device__ __forceinline__ void amoe_cp_async_16_zfill(void *smem_ptr, const void *gmem_ptr, int src_bytes) {
     uint32_t sm = amoe_smem_u32(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm), "l"(gmem_ptr), "r"(src_bytes));
