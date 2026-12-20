@@ -2496,3 +2496,140 @@
 ;; Speculative 2-load window fusion entry point for `-O2` AIR-L optimization.
 (def xa-air-opt-r1-load2-win-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r1-l2-loop fn 3)))
+
+;;; ============================================================================
+;;; Post-BCE Shift-Mask-Shift Peephole (`(sar|shr (and (shl|sar|shr x k1) m) k2)`)
+;;; ============================================================================
+
+;; Fast zero-alloc block screen: true iff `iv` has an immediate `l.and` and an `l.sar`/`l.shr` with `k in 1..62`.
+(def- xa-air-sms-blk-has-p ((iv vec) (i i64) (n i64) (mask i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (m1 (cond
+                 ((and (equal op "l.and") (pairp as) (pairp (cdr as))
+                       (or (eq (xa-air-v-op-tag (car as)) 'imm-i) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))) (fxor mask 1))
+                 ((and (or (equal op "l.sar") (equal op "l.shr")) (pairp as) (pairp (cdr as))
+                       (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
+                       (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (numberp k) (not (f64p k)) (>= k 1) (<= k 62)))) (fxor mask 2))
+                 (t mask))))
+      (if (fx= m1 3) t (xa-air-sms-blk-has-p iv (fx+ i 1) n m1)))))
+
+;; Fast zero-alloc function screen for shift-mask-shift candidates across `blocks[b..nb)`.
+(def- xa-air-sms-any-blk-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-sms-blk-has-p iv 0 (vec-len iv) 0) t (xa-air-sms-any-blk-p blocks (fx+ b 1) nb)))))
+
+;; Increment function-wide use counts in `um` for every variable in `vs`.
+(def- xa-air-sms-bump-vs (vs um)
+  (if (null vs) um
+    (let* ((v (car vs)) (c (get um v)))
+      (xa-air-sms-bump-vs (cdr vs) (put um v (if (null c) 1 (fx+ c 1)))))))
+
+;; Count SSA variable uses across `iv[i..n)`.
+(def- xa-air-sms-use-iv ((iv vec) (i i64) (n i64) um)
+  (if (fx>= i n) um (xa-air-sms-use-iv iv (fx+ i 1) n (xa-air-sms-bump-vs (xa-air-v-inst-vars (vec-ref iv i)) um))))
+
+;; Count function-wide SSA variable uses across `blocks[b..nb)`.
+(def- xa-air-sms-use-blks ((blocks vec) (b i64) (nb i64) um)
+  (if (fx>= b nb) um
+    (let* ((bk (vec-ref blocks b)) (iv (xa-air-blk-insts bk)))
+      (xa-air-sms-use-blks blocks (fx+ b 1) nb
+        (xa-air-sms-bump-vs (xa-air-v-term-vars (xa-air-blk-term bk)) (xa-air-sms-use-iv iv 0 (vec-len iv) um))))))
+
+;; Match `(l.and (var s) (imm-i m))` in either order -> `(cons s m)` or nil.
+(def- xa-air-sms-match-and (as)
+  (if (not (and (pairp as) (pairp (cdr as)) (null (cddr as)))) nil
+    (let ((a0 (car as)) (a1 (cadr as)))
+      (cond
+        ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)
+              (numberp (xa-air-v-op-arg1 a1)) (not (f64p (xa-air-v-op-arg1 a1))))
+         (cons (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))
+        ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)
+              (numberp (xa-air-v-op-arg1 a0)) (not (f64p (xa-air-v-op-arg1 a0))))
+         (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0)))
+        (t nil)))))
+
+;; Try folding single-use `(l.sar|l.shr (l.and (l.shl|l.sar|l.shr x k1) m) k2)` into 1 or 2 ops.
+(def- xa-air-sms-try-fold (ins bdefs um valtbl (tmp i64))
+  (let* ((op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+    (if (not (and (or (equal op "l.sar") (equal op "l.shr")) (pairp ds) (null (cdr ds))
+                  (equal (str (xa-air-v-param-type (car ds))) "i64") (null (xa-air-inst-facts ins))
+                  (null (xa-air-inst-attrs ins)) (not (xa-air-r1-pinned-inst-p ins)) (pairp as) (pairp (cdr as))
+                  (null (cddr as)) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))) nil
+      (let ((a (xa-air-v-op-arg1 (car as))) (k2 (xa-air-v-op-arg1 (cadr as))))
+        (if (not (and (numberp k2) (not (f64p k2)) (>= k2 1) (<= k2 62) (equal (get um a) 1))) nil
+          (let ((ad (get bdefs a)))
+            (if (or (null ad) (not (eq (car ad) 'and))) nil
+              (let* ((s (nth 1 ad)) (m (xa-air-opt-kb-wrap (nth 2 ad))) (sd (get bdefs s)))
+                (if (or (null sd) (eq (car sd) 'and)) nil
+                  (let* ((sop (car sd)) (x (nth 1 sd)) (k1 (nth 2 sd)) (su1 (equal (get um s) 1))
+                         (m2 (xa-air-opt-kb-shr m k2)) (isrc (xa-air-inst-src ins))
+                         (m2-ok (and (xa-air-l-fixnum-fits m2)
+                                     (or (xa-air-opt-kb-imm32-p m2) (not (xa-air-opt-kb-imm32-p m))))))
+                    (cond
+                      ((not m2-ok) nil)
+                      ((and (eq sop 'shl) (fx<= k2 k1) (fx< k1 64) (or (equal op "l.shr") (>= m 0)))
+                       (cond
+                         ((fx= k1 k2)
+                          (cons (list (xa-air-mk-inst ds "l.and" (list (xa-air-vop x) (xa-air-iop m2)) nil isrc nil)) tmp))
+                         ((not su1) nil)
+                         (t (let* ((fr (xa-air-opt-fresh-var "sms_" tmp valtbl))
+                                   (t1 (xa-air-mk-inst (list (list (car fr) "i64")) "l.shl"
+                                         (list (xa-air-vop x) (xa-air-iop (fx- k1 k2))) nil isrc nil))
+                                   (t2 (xa-air-mk-inst ds "l.and" (list (xa-air-vop (car fr)) (xa-air-iop m2)) nil isrc nil)))
+                              (cons (list t2 t1) (cdr fr))))))
+                      ((and (or (eq sop 'sar) (eq sop 'shr)) su1 (fx>= k1 0) (fx<= (fx+ k1 k2) 63) (>= m 0))
+                       (let* ((fr (xa-air-opt-fresh-var "sms_" tmp valtbl))
+                              (t1 (xa-air-mk-inst (list (list (car fr) "i64")) (if (eq sop 'sar) "l.sar" "l.shr")
+                                    (list (xa-air-vop x) (xa-air-iop (fx+ k1 k2))) nil isrc nil))
+                              (t2 (xa-air-mk-inst ds "l.and" (list (xa-air-vop (car fr)) (xa-air-iop m2)) nil isrc nil)))
+                         (cons (list t2 t1) (cdr fr))))
+                      (t nil))))))))))))
+
+;; Record local `l.and`/`l.shl`/`l.sar`/`l.shr` single-dst `i64` definitions in `bdefs`.
+(def- xa-air-sms-rec-def (ins bdefs valtbl)
+  (let ((ds (xa-air-inst-dsts ins)))
+    (if (not (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                  (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins)))) bdefs
+      (let ((dn (xa-air-v-dst-name (car ds))) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+        (cond
+          ((equal op "l.and")
+           (let ((pr (xa-air-sms-match-and as))) (if (null pr) bdefs (put bdefs dn (list 'and (car pr) (cdr pr))))))
+          ((and (or (equal op "l.shl") (equal op "l.sar") (equal op "l.shr"))
+                (pairp as) (pairp (cdr as)) (null (cddr as))
+                (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
+                (equal (str (xa-air-v-op-type (car as) valtbl)) "i64"))
+           (let ((k1 (xa-air-v-op-arg1 (cadr as))))
+             (if (and (numberp k1) (not (f64p k1)) (>= k1 0) (<= k1 63))
+               (put bdefs dn (list (cond ((equal op "l.shl") 'shl) ((equal op "l.sar") 'sar) (t 'shr))
+                                   (xa-air-v-op-arg1 (car as)) k1)) bdefs)))
+          (t bdefs))))))
+
+;; Rewrite one block's instructions for shift-mask-shift folding, returning `(list insts tmp chg)`.
+(def- xa-air-sms-rw-iv ((iv vec) (i i64) (n i64) bdefs um valtbl (tmp i64) acc chg)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) tmp chg)
+    (let* ((ins (vec-ref iv i)) (hit (xa-air-sms-try-fold ins bdefs um valtbl tmp))
+           (bd1 (if (null hit) (xa-air-sms-rec-def ins bdefs valtbl) bdefs)))
+      (if (null hit)
+        (xa-air-sms-rw-iv iv (fx+ i 1) n bd1 um valtbl tmp (if chg (cons ins acc) acc) chg)
+        (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))))
+          (xa-air-sms-rw-iv iv (fx+ i 1) n bd1 um valtbl (cdr hit) (xa-append-fast (car hit) acc0) t))))))
+
+;; Rewrite all blocks `b..nb-1` for post-BCE shift-mask-shift folding.
+(def- xa-air-sms-rw-blks ((blocks vec) (b i64) (nb i64) um valtbl (tmp i64) acc chg)
+  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
+    (let* ((bk (vec-ref blocks b)) (iv (xa-air-blk-insts bk))
+           (r (xa-air-sms-rw-iv iv 0 (vec-len iv) (map) um valtbl tmp nil nil))
+           (nbk (if (nth 2 r) (xa-air-mk-blk b (xa-air-blk-name bk) (xa-air-blk-params bk)
+                                (nth 0 r) (xa-air-blk-term bk) (xa-air-blk-attrs bk)) bk)))
+      (xa-air-sms-rw-blks blocks (fx+ b 1) nb um valtbl (nth 1 r) (cons nbk acc) (or chg (nth 2 r))))))
+
+;; Post-BCE `-O2` shift-mask-shift folder: collapses dead shift/mask/shift triples
+;; `(l.sar|l.shr (l.and (l.shl|l.sar|l.shr x k1) m) k2)` into 1 or 2 ops across all backends.
+(def xa-air-opt-kb-sms-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
+    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-sms-any-blk-p blocks 0 nb))) fn
+      (let* ((valtbl (xa-air-fn-valtbl fn)) (um (xa-air-sms-use-blks blocks 0 nb (map)))
+             (r (xa-air-sms-rw-blks blocks 0 nb um valtbl 0 nil nil)))
+        (if (not (cdr r)) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car r))))))))

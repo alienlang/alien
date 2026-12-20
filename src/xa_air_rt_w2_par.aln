@@ -704,7 +704,7 @@
   hp))(set! midx(shr(- obj ns)3))($x15(and(!= os 0)(u>= obj os)(u< obj ob))midx(+(shr n_used 3)(shr(- obj os
   )3))))(if(< midx 0)(progn($x14(and(== tg 5)(==(and($x6 obj 0)248)40))-1)(if(or(== tg 2)(== tg 5))(let((hdr
   i64($x6 obj 0)))(if(or(!=(and hdr 4)0)(==(and hdr 248)144))($x14(==(call\"rt_w2p_sbin_register_tc\"dst_tc(
-  - obj 16))0)-3))))(if(and(== tg 5)(==(and($x6 obj 0)248)176))(let((pend i64(load-acq i64(i64->ptr obj)16))
+  and obj -4096))0)-3))))(if(and(== tg 5)(==(and($x6 obj 0)248)176))(let((pend i64(load-acq i64(i64->ptr obj)16))
   )(if(and(!= pend 0)(!= pend 1)(!= pend 2))($x48(+ pend 64)0 1))))(ret vw)))(let*((mp ptr(i64->ptr(+
   memo_base(shl midx 3))))(cached i64(load i64 mp 0)))($x14(!= cached 0)cached)($x8(hdr($x6 obj 0)sub(and
   hdr 248)totb(shr hdr 8))($x14(and(== tg 5)(== sub 40))-1)(if(and(== tg 5)(== sub 176))(let((pend i64(
