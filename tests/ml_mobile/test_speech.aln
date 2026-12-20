@@ -972,7 +972,7 @@
          (n-f (car (parse-std-vocab-ov 51865 50257 nil 50256 "<|endoftext|>")))
          (n-h (car (parse-std-vocab-ov 51864 50256 nil 50255 "<|endoftext|>")))
          (n-j (car (parse-std-vocab-ov 51864 50257 t 100 "<|startoflm|>")))
-         (n-cdup (car (gm/ggml-parse-whisper (dup-eot-custom-whisper))))
+         (n-cdup (car (gm/ggml-parse-whisper (custom-whisper-256 t 194))))
          (n-msolm (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 5 "<|startoflm|>"))))))
          (n-ptr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>"))))))
          (n-dtr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>") (cons 195 "<|transcribe|>"))))))
@@ -981,7 +981,7 @@
          (tok-48m (ps/build-whisper-tokenizer (rep-tok-list 262144 (ad/zeros 256) nil)))
          (n-t48m (or (car tok-48m) (not (s/contains (cdr tok-48m) "48 MiB"))))
          (n-tcap (car (gm/ggml-parse-vad (many-vad-tensors-ggml 16385))))
-         (few (car (gm/ggml-parse-whisper (few-ts-whisper)))))
+         (few (car (gm/ggml-parse-whisper (custom-whisper-256 nil 220)))))
     (cond
       ((not (null e-en)) (print-err (cat "[FAIL] speech English-only standard vocab (50256): " e-en)) 1)
       ((not (null e-en-eot)) (print-err (cat "[FAIL] speech English-only standard vocab (50257+eot): " e-en-eot)) 1)
@@ -1351,23 +1351,23 @@
            (rec (bytes-concat (list (ad/le32 0) (ad/le32 (len nm)) (ad/le32 0) nm (ad/zeros 4)))))
       (many-vad-tens-loop (fx+ i 1) n (cons rec acc)))))
 
-;; A full 256-token custom Whisper vocabulary with duplicate <|endoftext|> at ids 180 and 190.
-(def- dup-eot-custom-whisper () -> str
+;; A 256-token custom Whisper ggml with optional duplicate <|endoftext|> at 180 and timestamps starting at ts0.
+(def- custom-whisper-256 ((dup-eot bool) (ts0 i64)) -> str
   (let ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 1))
-        (toks (cons " " (dup-eot-toks 1 256 nil))))
+        (toks (cons " " (custom-256-toks 1 256 dup-eot ts0 nil))))
     (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) toks
                            (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
 
-;; Tokens 1 .. 255 of dup-eot-custom-whisper (duplicate <|endoftext|> at 180 and 190, 62 timestamps).
-(def- dup-eot-toks ((i i64) (n i64) (acc (list str))) -> (list str)
+;; Tokens 1 .. 255 of custom-whisper-256.
+(def- custom-256-toks ((i i64) (n i64) (dup-eot bool) (ts0 i64) (acc (list str))) -> (list str)
   (if (fx>= i n)
     (reverse acc)
-    (dup-eot-toks (fx+ i 1) n
-                  (cons (cond ((or (fx= i 180) (fx= i 190)) "<|endoftext|>")
-                              ((fx= i 191) "<|startoftranscript|>")
-                              ((fx= i 192) "<|startofprev|>") ((fx= i 193) "<|notimestamps|>")
-                              ((fx= i 194) "<|0.00|>") (t (cat "t" (str i))))
-                        acc))))
+    (custom-256-toks (fx+ i 1) n dup-eot ts0
+                     (cons (cond ((or (fx= i 190) (and dup-eot (fx= i 180))) "<|endoftext|>")
+                                 ((fx= i 191) "<|startoftranscript|>") ((fx= i 192) "<|startofprev|>")
+                                 ((fx= i 193) "<|notimestamps|>") ((fx= i ts0) "<|0.00|>")
+                                 (t (cat "t" (str i))))
+                           acc))))
 
 ;; A one-token standard-vocab file whose stored n_tokens field is patched to ntok (the parser must refuse it
 ;; before reading tokens).
@@ -1376,23 +1376,6 @@
          (raw (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) (list " ")
                                      (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
     (gm/ggml-parse-whisper (bytes-patch-u32 raw (fx+ 56 (fx* 8 804)) ntok))))
-
-;; A full 256-token custom Whisper vocabulary whose timestamps start at 220 (only 36 of them).
-(def- few-ts-whisper () -> str
-  (let ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 1))
-        (toks (cons " " (few-ts-toks 1 256 nil))))
-    (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) toks
-                           (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
-
-;; Tokens 1 .. 255 of few-ts-whisper.
-(def- few-ts-toks ((i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n)
-    (reverse acc)
-    (few-ts-toks (fx+ i 1) n
-                 (cons (cond ((fx= i 190) "<|endoftext|>") ((fx= i 191) "<|startoftranscript|>")
-                             ((fx= i 192) "<|startofprev|>") ((fx= i 193) "<|notimestamps|>")
-                             ((fx= i 220) "<|0.00|>") (t (cat "t" (str i))))
-                       acc))))
 
 ;; Pack Whisper write records ws (re-serialized with the parsed model's header, mels and vocabulary).
 (def- pack-whisper-ws ((m gm/GgmlWhisperModel) (ws (list gm/GgmlWriteTensor))) -> (pair bool str)
