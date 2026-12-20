@@ -307,7 +307,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
 - **[`reverse`](../src/xa_air_rt_core.aln#L723):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
-  - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L154) in `-O2`).
+  - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L157) in `-O2`).
 - **[`length`](../src/xa_air_rt_core.aln#L684):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
@@ -2397,19 +2397,19 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Cap:** `!exec`
   - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
   - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
-- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L251):**
+- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L254):**
   - **Signature:** `(proc-spawn argv-list)`
   - **Cap:** `!exec`
   - **Description:** Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`), no-embedded-NUL validation and `argv-list` limits as `sys-exec`.
-- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L291):**
+- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L294):**
   - **Signature:** `(proc-write handle data)`
   - **Cap:** `!exec`
   - **Description:** Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`).
-- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L305):**
+- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L308):**
   - **Signature:** `(proc-read-line handle)`
   - **Cap:** `!exec`
   - **Description:** Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line.
-- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L321):**
+- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L324):**
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).

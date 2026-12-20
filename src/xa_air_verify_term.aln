@@ -1887,7 +1887,6 @@
 ;; Public entry: sinks pure `(l.shl x (i 3))` / `(l.fix.word x)` defs out of loops into dominated branch/exit blocks.
 (def xa-air-hgh-sink-lh-shl-fn (fn) (xa-air-lhshl-rounds fn 12))
 
-
 ;; R4 TCO Back-Edge Dispatch, D3 Enum-Leaf Inlining, i32-Range Hoist, Depth-2 Leaf Peel & Threshold Spec.
 (def xa-air-r4-fresh-n ((pfx str) (i i64) (n i64) tbl seen acc)
   (if (fx>= i n)
@@ -2520,9 +2519,13 @@
                  (if (fx>= pi 0)
                    (if (equal (str (xa-air-v-param-type (nth pi ps0))) "i64") (list pi 0 t) nil)
                    (xa-air-r4rl2-find-vb-blks blocks 0 nb ps0 vb)))))
-           (sub (if (null vbi) nil (xa-air-r4d2-find-sub-k iv 0 (vec-len iv) vb))))
-      (if (or (null sub) (fx= (cdr sub) 0) (not (equal (get preds-m sid) (list b)))
-              (pairp (xa-air-blk-params (vec-ref blocks sid))) (has it (str (xa-air-blk-name (vec-ref blocks sid)))))
+           (sid-ok (and (not (null vbi)) (equal (get preds-m sid) (list b))
+                        (null (xa-air-blk-params (vec-ref blocks sid)))
+                        (not (has it (str (xa-air-blk-name (vec-ref blocks sid)))))))
+           (siv (if sid-ok (xa-air-blk-insts (vec-ref blocks sid)) nil))
+           (sub0 (if sid-ok (xa-air-r4d2-find-sub-k iv 0 (vec-len iv) vb) nil))
+           (sub (if (and sid-ok (null sub0)) (xa-air-r4d2-find-sub-k siv 0 (vec-len siv) vb) sub0)))
+      (if (or (null sub) (fx= (cdr sub) 0))
         (xa-air-r4rl2-scan blocks (fx+ b 1) nb bi preds-m it fname ps0 np)
         (let* ((pidx (nth 0 vbi))
                (vb-bid (nth 1 vbi))
@@ -2530,7 +2533,13 @@
                (lsub (car sub))
                (step (cdr sub))
                (k2 (+ k1 step))
-               (argk (if vb-pp lsub (xa-air-r4rl2-find-fw iv 0 (vec-len iv) lsub)))
+               (tag-ok (or vb-pp (fx= (fxand k1 7) 0)))
+               (argk0
+                 (cond
+                   (vb-pp lsub)
+                   (tag-ok (xa-air-r4rl2-find-fw iv 0 (vec-len iv) lsub))
+                   (t nil)))
+               (argk (if (and (null argk0) tag-ok) (xa-air-r4rl2-find-fw siv 0 (vec-len siv) lsub) argk0))
                (fset
                  (if (or (null argk) (not (xa-air-s3-fixnum-p k2)))
                    nil
@@ -2681,10 +2690,13 @@
             (if (null fk1)
               fn
               (let* ((sfx (xa-air-r2-pick-sfx "_rl2" (map-keys (car db)) (map-keys (cdr db)) vt bi 0))
+                     (vren (xa-air-r2u-build-vren (map-keys (car db)) sfx (map)))
+                     (lsub2 (if (has vren lsub) (get vren lsub) lsub))
+                     (argk2 (if (has vren argk) (get vren argk) argk))
                      (cl
                        (xa-air-r4d3-clone-sub (xa-air-r4rl2-pick-blks sbids blocks nil) 0 (xa-list-len sbids)
-                         (xa-air-r2u-build-vren (map-keys (car db)) sfx (map)) (cdr db) sfx
-                         (put (put (map) vb (xa-air-iop k2)) lsub (xa-air-iop k1)) nil nil nil))
+                         vren (cdr db) sfx
+                         (put (put (map) vb (xa-air-iop k2)) lsub2 (xa-air-iop k1)) nil nil nil))
                      (sblk (vec-ref blocks sid))
                      (c2nm (xa-air-opt-loop-fresh-blk "_rl2e_" "" 0 vt (map)))
                      (s-orig (xa-air-opt-loop-fresh-blk "rl2_sl_" "" 0 bi (map)))
@@ -2702,7 +2714,7 @@
                          (xa-air-opt-rebuild-fn fn
                            (xa-air-opt-l-append-blks (xa-air-r2-apply-edits blocks 0 nb (put (map) sid nsid) nil) 0 nb
                              (cons bs-orig cl) nil))
-                         fk1 fname (xa-air-r4rl2-blk-names cl (map)) pidx vb-pp k1 argk 0 6)))
+                         fk1 fname (xa-air-r4rl2-blk-names cl (map)) pidx vb-pp k1 argk2 0 6)))
                 (xa-air-opt-r4-hoist-i32-rng-fn
                   (xa-air-opt-r2-memfwd-fn
                     (xa-air-opt-l-fn-core (xa-air-r2j-loop (xa-air-r2u-rounds (xa-air-opt-l-fn-core f2) 8) 64))))))))))))

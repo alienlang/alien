@@ -5,6 +5,9 @@
 
 (import sh :as sh)
 (import str :as s)
+(import binfmt_wire :as bf)
+(import result :as r)
+(import testkit :as tk)
 
 ;; Build and execute a `--wasm-embedded` workload under Node/V8 and enforce its linear-memory page ceiling.
 (def- run-peak-case ((name str) (src str) (max-pages i64) (has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
@@ -773,6 +776,308 @@
          (e2 (run-audit-case "lo_ffi_mono_o1" "-O1" lo-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") lo-js has-node)))
     (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
 
+;; Verify positive and hostile-negative fail-closed cases of `xa-be-wasm-patch-nat` (`'ssp` and `'pro-in`).
+(def- run-wave10-patch-nat-audit () -> i64 (!io !fs-ro !exec !try)
+  (let* ((comp "./build/alien-compiler")
+         (chk (lambda (nm expr want)
+                (let* ((r (sh/exec-cmd (list comp "--call" "xa-be-wasm-patch-nat" "--args" expr) ""))
+                       (out (s/trim (at r 1))))
+                  (if (and (fx= (at r 0) 0) (equal out want))
+                    0
+                    (progn (print (cat "FAIL: patch_nat " nm " rc=" (str (at r 0)) " got=" out " want=" want)) 1)))))
+         ;; `np=0, nloc=0` -> `exact-nat = 128` (SLEB128 i32/i64 = `128 1`); `old-nat = 256` (`128 2`).
+         ;; Positive `'ssp`: 1 inline prologue + 2 inline epilogues -> all 3 patched `256 -> 128`.
+         (ssp-ok "((3 36 124 2 128 66 3 35 3 36 124 2 128 66 3 35 (loc 34 0) 125 2 128 66 3 35) 0 0 (ssp 256 0 0 nil nil nil))")
+         (ssp-ok-w "(3 36 124 1 128 66 3 35 3 36 124 1 128 66 3 35 (loc 34 0) 125 1 128 66 3 35)")
+         ;; Hostile `'ssp`: second epilogue has unrecognized constant `272` (`144 2`) -> MUST preserve original untouched.
+         (ssp-bad-e "((3 36 124 2 144 66 3 35 3 36 124 2 128 66 3 35 (loc 34 0) 125 2 128 66 3 35) 0 0 (ssp 256 0 0 nil nil nil))")
+         (ssp-bad-ew "(3 36 124 2 144 66 3 35 3 36 124 2 128 66 3 35 (loc 34 0) 125 2 128 66 3 35)")
+         ;; Hostile `'ssp`: outlined epilogue `(call 16 9)` without matching `i32.const 256` -> MUST preserve original untouched.
+         (ssp-bad-c "(((call 16 9) 2 144 65 (call 16 8) 2 128 65) 0 0 (ssp 256 0 0 8 9 nil))")
+         (ssp-bad-cw "((call 16 9) 2 144 65 (call 16 8) 2 128 65)")
+         ;; Hostile `'ssp`: `(gget 3) (lset 1)` reload-and-add epilogue -> MUST fail closed and preserve original untouched.
+         (ssp-bad-ls "((3 36 124 2 128 66 (loc 32 1) (loc 33 1) 3 35 (loc 34 0) 125 2 128 66 3 35) 0 0 (ssp 256 0 0 nil nil nil))")
+         (ssp-bad-lsw "(3 36 124 2 128 66 (loc 32 1) (loc 33 1) 3 35 (loc 34 0) 125 2 128 66 3 35)")
+         ;; Positive `'pro-in` (post-o3 `i32.wrap_i64; i32.const orb; i32.add`): `fb=16, rb0=0, old=256 -> exact=128` (`ot=272 -> nt=144`, `orb=256 -> nrb=128`).
+         (pi-ok "((106 2 128 65 167 (loc 32 2) (loc 34 2) 125 2 144 66 3 35) 0 0 (pro-in 256 16 0 nil nil nil))")
+         (pi-ok-w "(106 1 128 65 167 (loc 32 2) (loc 34 2) 125 1 144 66 3 35)")
+         ;; Hostile `'pro-in`: first `(loc 32 2)` fails `orb`, later coincidental `(loc 32 2) 167 65 128 2 106` MUST NOT match.
+         (pi-bad1 "((106 2 128 65 167 (loc 32 2) 106 2 144 65 167 (loc 32 2) (loc 34 2) 125 2 144 66 3 35) 0 0 (pro-in 256 16 0 nil nil nil))")
+         (pi-bad1-w "(106 2 128 65 167 (loc 32 2) 106 2 144 65 167 (loc 32 2) (loc 34 2) 125 2 144 66 3 35)")
+         ;; Hostile `'pro-in`: `(loc 33 2)` redefines `ta` before `a0` -> MUST fail closed and preserve original.
+         (pi-bad2 "((106 2 128 65 167 (loc 32 2) (loc 33 2) 0 66 (loc 34 2) 125 2 144 66 3 35) 0 0 (pro-in 256 16 0 nil nil nil))")
+         (pi-bad2-w "(106 2 128 65 167 (loc 32 2) (loc 33 2) 0 66 (loc 34 2) 125 2 144 66 3 35)")
+         (e1 (chk "ssp_ok" ssp-ok ssp-ok-w))
+         (e2 (chk "ssp_bad_epi" ssp-bad-e ssp-bad-ew))
+         (e3 (chk "ssp_bad_call" ssp-bad-c ssp-bad-cw))
+         (e4 (chk "ssp_bad_lset" ssp-bad-ls ssp-bad-lsw))
+         (e5 (chk "pro_in_ok" pi-ok pi-ok-w))
+         (e6 (chk "pro_in_bad_skip" pi-bad1 pi-bad1-w))
+         (e7 (chk "pro_in_bad_redef" pi-bad2 pi-bad2-w)))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0) (fx= e5 0) (fx= e6 0) (fx= e7 0))
+      (progn (print "PASS: wave10_patch_nat_fail_closed") 0)
+      1)))
+
+;; Pure-Alien bounded LEB128 helpers over `lib/binfmt_wire.aln` for instruction-aware Wasm body inspection.
+(def- w10-u32 ((b str) (p i64) (end i64)) -> (pair i64 i64) (!try)
+  (match (bf/read-uleb128-u32 b p end)
+    ((r/Ok pr) pr)
+    ((r/Err e) (error (cat "w10-wasm u32: " e)))))
+
+(def- w10-s64 ((b str) (p i64) (end i64)) -> (pair int i64) (!try)
+  (match (bf/read-sleb128 b p end)
+    ((r/Ok pr) pr)
+    ((r/Err e) (error (cat "w10-wasm s64: " e)))))
+
+;; Skip `rem` import entries in Wasm section 2, counting function imports (`kind == 0`).
+(def- w10-wasm-count-imps ((b str) (p i64) (end i64) (rem i64) (acc i64)) -> i64 (!try)
+  (if (fx<= rem 0) acc
+    (let* ((m (w10-u32 b p end)) (p1 (fx+ (cdr m) (car m)))
+           (f (w10-u32 b p1 end)) (k (fx+ (cdr f) (car f)))
+           (kind (byte b k))
+           (nx (cond ((fx= kind 0) (cdr (w10-u32 b (fx+ k 1) end)))
+                     ((fx= kind 1) (let* ((fl (byte b (fx+ k 2))) (q1 (cdr (w10-u32 b (fx+ k 3) end))))
+                                     (if (fx= (fxand fl 1) 1) (cdr (w10-u32 b q1 end)) q1)))
+                     ((fx= kind 2) (let* ((fl (byte b (fx+ k 1))) (q1 (cdr (w10-u32 b (fx+ k 2) end))))
+                                     (if (fx= (fxand fl 1) 1) (cdr (w10-u32 b q1 end)) q1)))
+                     ((fx= kind 3) (fx+ k 3))
+                     (t (error (cat "w10-wasm: unknown import kind " (str kind)))))))
+      (w10-wasm-count-imps b nx end (fx- rem 1) (if (fx= kind 0) (fx+ acc 1) acc)))))
+
+;; Read `rem` function body `(start . end)` byte spans from Wasm section 10 in index order.
+(def- w10-wasm-read-bodies ((b str) (p i64) (end i64) (rem i64) acc) -> any (!try)
+  (if (fx<= rem 0) (reverse acc)
+    (let* ((sp (w10-u32 b p end)) (sz (car sp)) (p0 (cdr sp)) (p1 (fx+ p0 sz)))
+      (if (fx> p1 end) (error "w10-wasm: body overruns code section")
+        (w10-wasm-read-bodies b p1 end (fx- rem 1) (cons (cons p0 p1) acc))))))
+
+;; Parse `rem` `(fidx . name)` pairs from Wasm `name` subsection 1 into map `m`.
+(def- w10-wasm-read-fn-names ((b str) (p i64) (end i64) (rem i64) m) -> any (!try)
+  (if (fx<= rem 0) m
+    (let* ((ip (w10-u32 b p end)) (np (w10-u32 b (cdr ip) end)) (n0 (cdr np)) (n1 (fx+ n0 (car np))))
+      (if (fx> n1 end) (error "w10-wasm: name overruns subsection")
+        (w10-wasm-read-fn-names b n1 end (fx- rem 1) (put m (car ip) (str (slice b n0 n1))))))))
+
+;; Scan Wasm `name` custom section for subsection 1 (function names).
+(def- w10-wasm-read-name-sec ((b str) (p i64) (end i64) m) -> any (!try)
+  (if (fx>= p end)
+    m
+    (let* ((sid (byte b p))
+           (sp (w10-u32 b (fx+ p 1) end))
+           (s0 (cdr sp))
+           (s1 (fx+ s0 (car sp))))
+      (cond
+        ((fx> s1 end) (error "w10-wasm: name subsection overrun"))
+        ((fx= sid 1)
+         (let ((cp (w10-u32 b s0 s1))) (w10-wasm-read-fn-names b (cdr cp) s1 (car cp) m)))
+        (t (w10-wasm-read-name-sec b s1 end m))))))
+
+;; Scan Wasm top-level sections, returning `(list bodies-list names-map n-fn-imports)`.
+(def- w10-wasm-scan-secs ((b str) (p i64) (n i64) bodies names (nimp i64)) -> (list any) (!try)
+  (if (fx>= p n)
+    (list bodies names nimp)
+    (let* ((id (byte b p))
+           (sp (w10-u32 b (fx+ p 1) n))
+           (s0 (cdr sp))
+           (s1 (fx+ s0 (car sp))))
+      (cond
+        ((fx> s1 n) (error "w10-wasm: section overrun"))
+        ((fx= id 2) (let ((cp (w10-u32 b s0 s1)))
+                      (w10-wasm-scan-secs b s1 n bodies names (w10-wasm-count-imps b (cdr cp) s1 (car cp) 0))))
+        ((fx= id 10) (let ((cp (w10-u32 b s0 s1)))
+                       (w10-wasm-scan-secs b s1 n (w10-wasm-read-bodies b (cdr cp) s1 (car cp) nil) names nimp)))
+        ((fx= id 0) (let* ((np (w10-u32 b s0 s1)) (n0 (cdr np)) (n1 (fx+ n0 (car np)))
+                           (nm (str (slice b n0 n1)))
+                           (nms (if (equal nm "name") (w10-wasm-read-name-sec b n1 s1 names) names)))
+                      (w10-wasm-scan-secs b s1 n bodies nms nimp)))
+        (t (w10-wasm-scan-secs b s1 n bodies names nimp))))))
+
+;; Skip `rem` local declaration groups `(count, valtype)` at `p`.
+(def- w10-wasm-skip-locals ((b str) (p i64) (end i64) (rem i64)) -> i64 (!try)
+  (if (fx<= rem 0) p (w10-wasm-skip-locals b (fx+ (cdr (w10-u32 b p end)) 1) end (fx- rem 1))))
+
+;; Skip `rem` ULEB128 labels of a `br_table` immediate.
+(def- w10-wasm-skip-u32s ((b str) (p i64) (end i64) (rem i64)) -> i64 (!try)
+  (if (fx<= rem 0) p (w10-wasm-skip-u32s b (cdr (w10-u32 b p end)) end (fx- rem 1))))
+
+;; Decode every instruction in Wasm body `[p, end)`, counting exact `i64.const 16` ops (fail-closed on unknown op/overrun).
+(def- w10-wasm-count-c16 ((b str) (p i64) (end i64) (acc i64)) -> i64 (!try)
+  (cond ((fx= p end) acc)
+        ((fx> p end) (error "w10-wasm: instruction overruns body"))
+        (t (let ((op (byte b p)) (q (fx+ p 1)))
+             (cond
+               ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (and (fx>= op 69) (fx<= op 196)))
+                (w10-wasm-count-c16 b q end acc))
+               ((and (fx>= op 2) (fx<= op 4))
+                (let ((bt (byte b q)))
+                  (w10-wasm-count-c16 b (if (or (fx= bt 64) (and (fx>= bt 123) (fx<= bt 127))) (fx+ q 1) (cdr (w10-s64 b q end))) end acc)))
+               ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)))
+                (w10-wasm-count-c16 b (cdr (w10-u32 b q end)) end acc))
+               ((fx= op 65) (w10-wasm-count-c16 b (cdr (w10-s64 b q end)) end acc))
+               ((fx= op 66)
+                (let ((sp (w10-s64 b q end)))
+                  (w10-wasm-count-c16 b (cdr sp) end (if (equal (car sp) 16) (fx+ acc 1) acc))))
+               ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62)))
+                (w10-wasm-count-c16 b (cdr (w10-u32 b (cdr (w10-u32 b q end)) end)) end acc))
+               ((fx= op 14)
+                (let ((cp (w10-u32 b q end)))
+                  (w10-wasm-count-c16 b (w10-wasm-skip-u32s b (cdr cp) end (fx+ (car cp) 1)) end acc)))
+               ((or (fx= op 63) (fx= op 64)) (w10-wasm-count-c16 b (fx+ q 1) end acc))
+               ((fx= op 67) (w10-wasm-count-c16 b (fx+ q 4) end acc))
+               ((fx= op 68) (w10-wasm-count-c16 b (fx+ q 8) end acc))
+               ((fx= op 252)
+                (let* ((sp (w10-u32 b q end)) (sub (car sp)) (q1 (cdr sp))
+                       (nx (cond ((or (fx= sub 8) (fx= sub 10)) (cdr (w10-u32 b (cdr (w10-u32 b q1 end)) end)))
+                                 ((or (fx= sub 9) (fx= sub 11)) (cdr (w10-u32 b q1 end)))
+                                 ((fx<= sub 7) q1)
+                                 (t (error (cat "w10-wasm: unknown 0xfc subop " (str sub)))))))
+                  (w10-wasm-count-c16 b nx end acc)))
+               (t (error (cat "w10-wasm: unknown opcode " (str op)))))))))
+
+;; Locate named function `target` in Wasm binary `path` and return its exact decoded `i64.const 16` instruction count.
+(def- w10-wasm-fn-c16-find (bodies names (idx i64) (target str) (b str)) -> i64 (!try)
+  (cond
+    ((null bodies) (error (cat "w10-wasm: missing function " target)))
+    ((equal (get names idx) target)
+     (let* ((sp (car bodies)) (s0 (car sp)) (s1 (cdr sp)) (lp (w10-u32 b s0 s1))
+            (p0 (w10-wasm-skip-locals b (cdr lp) s1 (car lp))))
+       (w10-wasm-count-c16 b p0 s1 0)))
+    (t (w10-wasm-fn-c16-find (cdr bodies) names (fx+ idx 1) target b))))
+
+(def- w10-wasm-fn-c16 ((path str) (target str)) -> i64 (!fs-ro !try)
+  (let* ((b (read-file path))
+         (sc (w10-wasm-scan-secs b 8 (len b) nil (map) 0)))
+    (w10-wasm-fn-c16-find (nth 0 sc) (nth 1 sc) (nth 2 sc) target b)))
+
+;; Wave 10 depth-2 `r4rl2` peeling audit: AIR-L tag-mask selftest (`k1=7` reject vs `k1=8`/raw-i64 peel),
+;; Pure-Alien instruction-aware Wasm `i64.const 16` counts (`o1=0, o2=1, awfy=1`), plus Wasm32 and native parity (`8660`).
+(def- run-wave10-perm-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((pm-src
+           (string-join
+             (list "(def sw (v i j) (let* ((t (i32-vec-ref v i)) (v1 (i32-vec-set v i (i32-vec-ref v j)))) (i32-vec-set v1 j t)))"
+                   "(def pl (v n1 i) (if (fx< i 0) v (let* ((v1 (sw v n1 i)) (v2 (pr v1 n1)) (v3 (sw v2 n1 i))) (pl v3 n1 (fx- i 1)))))"
+                   "(def pr (v n) (let ((v1 (i32-vec-set v 6 (fx+ (i32-vec-ref v 6) 1)))) (if (fx= n 0) v1 (let* ((n1 (fx- n 1)) (v2 (pr v1 n1))) (pl v2 n1 n1)))))"
+                   "(def- run-pm () -> i64 (i32-vec-ref (pr (i32-vec-make 7 0) 6) 6))"
+                   "(export-c \"run_pm\" run-pm () -> i64)") "\n"))
+         (pm-nat-body
+           (string-join
+             (list "(def sw (v i j) (let* ((t (i32-vec-ref v i)) (v1 (i32-vec-set v i (i32-vec-ref v j)))) (i32-vec-set v1 j t)))"
+                   "(def pl (v n1 i) (if (fx< i 0) v (let* ((v1 (sw v n1 i)) (v2 (pr v1 n1)) (v3 (sw v2 n1 i))) (pl v3 n1 (fx- i 1)))))"
+                   "(def pr (v n) (let ((v1 (i32-vec-set v 6 (fx+ (i32-vec-ref v 6) 1)))) (if (fx= n 0) v1 (let* ((n1 (fx- n 1)) (v2 (pr v1 n1))) (pl v2 n1 n1)))))"
+                   "(def xa-cli-main () -> i64 (!io) (progn (print (str (i32-vec-ref (pr (i32-vec-make 7 0) 6) 6))) 0))") "\n"))
+         (pm-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const ex=new WebAssembly.Instance(mod,{}).exports;ex.alien_lib_init();\n"
+                "if(ex.run_pm()!==8660n){console.error('BAD_PM');process.exit(1);}\n"
+                "console.log('PERM_RL2_OK');\n"))
+         (rst (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-air-r4rl2-tag-selftest") ""))
+         (e-st (if (and (fx= (at rst 0) 0) (equal (s/trim (at rst 1)) "t"))
+                 (progn (print "[PASS] r4rl2_airl_tag_mask_selftest: t") 0)
+                 (progn (print (cat "FAIL: r4rl2_airl_tag_mask_selftest got=" (at rst 1) " err=" (at rst 2))) 1)))
+         (e-nat
+           (sh/with-temp-dir "alien-w10-perm."
+             (lambda (dir)
+               (let* ((pm-aln (cat dir "/pm.aln")) (pm-o1w (cat dir "/pm_o1.wasm")) (pm-o2w (cat dir "/pm_o2.wasm"))
+                      (aw-o2w (cat dir "/awfy_perm_o2.wasm")) (pm-nat-aln (cat dir "/pm_nat.aln")) (pm-nat-bin (cat dir "/pm_nat"))
+                      (_ (progn (write-file pm-aln pm-src) (write-file pm-nat-aln pm-nat-body)))
+                      (cw1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32-unknown-unknown" "--lib"
+                                              "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1"
+                                              "--file" pm-aln "--out-obj" pm-o1w) ""))
+                      (cw2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-unknown-unknown" "--lib"
+                                              "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1"
+                                              "--file" pm-aln "--out-obj" pm-o2w) ""))
+                      (caw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-wasi"
+                                              "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1"
+                                              "--file" "bench/awfy/aln/Permute.aln" "--out-obj" aw-o2w) ""))
+                      (e-rl2
+                        (if (or (not (fx= (at cw1 0) 0)) (not (fx= (at cw2 0) 0)) (not (fx= (at caw 0) 0)))
+                          (progn (print "FAIL: perm_rec_leaf2_named_oracle compile failed") 1)
+                          (let ((c1 (w10-wasm-fn-c16 pm-o1w "pr")) (c2 (w10-wasm-fn-c16 pm-o2w "pr")) (ca (w10-wasm-fn-c16 aw-o2w "permute-rec__pwf")))
+                            (if (and (fx= c1 0) (fx= c2 1) (fx= ca 1))
+                              (progn (print (cat "[PASS] perm_rec_leaf2_named_oracle: o1=" (str c1) " o2=" (str c2) " awfy=" (str ca))) 0)
+                              (progn (print (cat "FAIL: perm_rec_leaf2_named_oracle o1=" (str c1) " o2=" (str c2) " awfy=" (str ca))) 1)))))
+                      (cn-pm (sh/exec-cmd (list "./build/alien" "-O2" "--file" pm-nat-aln "--bin" pm-nat-bin) ""))
+                      (rn-pm (if (fx= (at cn-pm 0) 0) (sh/exec-cmd (list pm-nat-bin) "") (vec 1 "" (at cn-pm 2))))
+                      (e-npm (if (and (fx= (at rn-pm 0) 0) (equal (s/trim (at rn-pm 1)) "8660"))
+                               (progn (print "[PASS] perm_rec_leaf2_native: 8660") 0)
+                               (progn (print (cat "FAIL: perm_rec_leaf2_native got=" (at rn-pm 1) " err=" (at rn-pm 2))) 1))))
+                 (if (and (fx= e-rl2 0) (fx= e-npm 0)) 0 1)))))
+         (e-w (run-audit-case "perm_rec_leaf2_o2" "-O2" pm-src (list "--lib" "--wasm-embedded") pm-js has-node)))
+    (if (and (fx= e-st 0) (fx= e-nat 0) (fx= e-w 0)) 0 1)))
+
+;; Wave 10 reverse-copy + pocket-relocation audit: O(1)-stack `rt_w1s_rev_copy_slow` (order-sensitive checksum, strict
+;; `isOom`, tight-cap monotonicity, native parity) and low-pocket FFI relocation (disjoint buffers, 4 bit-packed canaries,
+;; live graph checksum, GC pressure `20 <= mn <= 600`, `nsz >= 16 KiB`).
+(def- run-wave10-rev-pocket-perm-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((rev-src
+           (string-join
+             (list "(def- syn-mk ((q0 i64) (uu any)) -> any (if (fx= q0 0) uu (syn-mk (fx- q0 1) (cons q0 uu))))"
+                   "(def- syn-bump ((qq any) (uu any)) -> any (if (null qq) (reverse uu) (syn-bump (cdr qq) (cons (fx+ (car qq) 1) uu))))"
+                   "(def- syn-chk ((qq any) (h i64)) -> i64 (if (null qq) h (syn-chk (cdr qq) (fxand (fx+ (fx* h 31) (car qq)) 268435455))))"
+                   "(def- syn-copy ((q0 i64)) -> i64 (syn-chk (syn-bump (syn-mk q0 nil) nil) 0))"
+                   "(def- syn-deep ((q1 i64) (q0 i64)) -> i64 (if (fx= q1 0) (syn-copy q0) (fx+ 1 (syn-deep (fx- q1 1) q0))))"
+                   "(def- syn-entry ((q1 i64) (q0 i64)) -> i64 (!ffi) (progn (ffi-state-set nil) (syn-deep q1 q0)))"
+                   "(export-c \"repro\" syn-entry ((q1 i32) (q0 i32)) -> i64)") "\n"))
+         (rv-nat-body
+           (string-join
+             (list "(def- syn-mk ((q0 i64) (uu any)) -> any (if (fx= q0 0) uu (syn-mk (fx- q0 1) (cons q0 uu))))"
+                   "(def- syn-bump ((qq any) (uu any)) -> any (if (null qq) (reverse uu) (syn-bump (cdr qq) (cons (fx+ (car qq) 1) uu))))"
+                   "(def- syn-chk ((qq any) (h i64)) -> i64 (if (null qq) h (syn-chk (cdr qq) (fxand (fx+ (fx* h 31) (car qq)) 268435455))))"
+                   "(def- syn-copy ((q0 i64)) -> i64 (syn-chk (syn-bump (syn-mk q0 nil) nil) 0))"
+                   "(def- syn-deep ((q1 i64) (q0 i64)) -> i64 (if (fx= q1 0) (syn-copy q0) (fx+ 1 (syn-deep (fx- q1 1) q0))))"
+                   "(def xa-cli-main () -> i64 (!io) (progn (print (str (syn-deep 186 1720))) 0))") "\n"))
+         (rev-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function want(q1,q0){let h=0;for(let i=1;i<=q0;i++)h=(Math.imul(h,31)+(i+1))&0xfffffff;return BigInt(q1)+BigInt(h);}\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "function mk(cap){const mem=new WebAssembly.Memory({initial:Math.min(6,cap),maximum:cap});const ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;ex.alien_lib_init();ex.alien_wasm_alloc(4096);ex.alien_wasm_alloc(256);return{ex,mem};}\n"
+                "for(const [q1,q0] of [[0,1300],[0,1380],[186,1300],[0,1550],[0,1720],[0,2000],[0,5000]]){\n"
+                "  const w=want(q1,q0),{ex}=mk(4096),r=ex.repro(q1,q0);if(r!==w){console.error('BAD_REV',{q1,q0,r,w});process.exit(1);}}\n"
+                "for(let q0=1350;q0<=1750;q0+=10){const w=want(0,q0),{ex}=mk(4096),r=ex.repro(0,q0);if(r!==w){console.error('BAD_REV_SWEEP',q0);process.exit(1);}}\n"
+                "for(const q0 of [1380,1720,5000]){let fp=null;const w=want(0,q0);\n"
+                "  for(let cap=7;cap<=16;cap++){const {ex,mem}=mk(cap);let ok=false;\n"
+                "    try{const r=ex.repro(0,q0);if(r!==w){console.error('BAD_CAP_VAL',{cap,q0,r,w});process.exit(1);}ok=true;}\n"
+                "    catch(e){if(!isOom(e,ex,mem)){console.error('NON_OOM_REV',{cap,q0,e:String(e)});process.exit(1);}}\n"
+                "    if(ok){if(fp===null)fp=cap;}else if(fp!==null){console.error('NON_MONO_REV',{q0,cap,fp});process.exit(1);}}\n"
+                "  if(fp===null){console.error('REV_NEVER_PASS',q0);process.exit(1);}}\n"
+                "console.log('MAZE_REV_OK');\n"))
+         (pk-src
+           (string-join
+             (list "(def- mk-st ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-st (fx- n 1) (cons (vec-make 6 n) acc))))"
+                   "(def- chk-st ((xs any) (h i64)) -> i64 (if (null xs) h (chk-st (cdr xs) (fxand (fx+ (fx* h 17) (vec-ref (car xs) 0)) 268435455))))"
+                   "(def- ch ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (let* ((v (vec-make 8 n)) (p (cons v (cons n nil)))) (ch (fx- n 1) (fx+ acc (fxand (fx+ (vec-ref (car p) 0) (car (cdr p))) 7))))))"
+                   "(def- fr ((f i64) (st any) (b1 i64) (b2 i64) (acc i64)) -> i64 (!ffi) (if (fx<= f 0) (if (or (fx<= (fx+ b1 131072) b2) (fx<= (fx+ b2 131072) b1)) (fx+ (fx+ acc (chk-st st 0)) (fxshl (fxor (fxor (ffi-read-u8 b1 0) (fxshl (ffi-read-u8 b1 131071) 8)) (fxor (fxshl (ffi-read-u8 b2 0) 16) (fxshl (ffi-read-u8 b2 131071) 24))) 29)) -1) (fr (fx- f 1) st b1 b2 (fx+ acc (ch 300 0)))))"
+                   "(def run-pk () -> i64 (!ffi) (let* ((st (mk-st 400 nil)) (b1 (ffi-alloc-buf 131072)) (b2 (ffi-alloc-buf 131072))) (ffi-write-u8 b1 0 90) (ffi-write-u8 b1 131071 165) (ffi-write-u8 b2 0 119) (ffi-write-u8 b2 131071 103) (fr 400 st b1 b2 0)))"
+                   "(export-c \"run_pk\" run-pk () -> i64)") "\n"))
+         (pk-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "let wSt=0;for(let i=1;i<=400;i++)wSt=(Math.imul(wSt,17)+i)&0xfffffff;\n"
+                "let wCh=0;for(let n=300;n>=1;n--)wCh+=((n+n)&7);\n"
+                "const can=BigInt((90|(165<<8)|(119<<16)|(103<<24))>>>0),want=BigInt(wCh*400+wSt)+(can<<29n);\n"
+                "const ex=new WebAssembly.Instance(mod,{}).exports;ex.alien_lib_init();const got=ex.run_pk();\n"
+                "if(got!==want){console.error('BAD_POCKET_VAL',{got,want});process.exit(1);}\n"
+                "const dv=new DataView(ex.memory.buffer),nsz=Number(dv.getBigUint64(4096+24,true)-dv.getBigUint64(4096+16,true)),mn=Number(dv.getBigUint64(4096+144,true));\n"
+                "const pg=ex.memory.buffer.byteLength>>>16;\n"
+                "if(nsz<16384||mn<20||mn>600||pg>10){console.error('BAD_POCKET',{nsz,mn,pg});process.exit(1);}\n"
+                "console.log('POCKET_RELOC_OK nsz='+nsz+' mn='+mn+' pg='+pg);\n"))
+         (e-nrv
+           (sh/with-temp-dir "alien-w10-rev."
+             (lambda (dir)
+               (let* ((rv-nat-aln (cat dir "/rv_nat.aln")) (rv-nat-bin (cat dir "/rv_nat"))
+                      (_ (write-file rv-nat-aln rv-nat-body))
+                      (cn-rv (sh/exec-cmd (list "./build/alien" "-O2" "--file" rv-nat-aln "--bin" rv-nat-bin) ""))
+                      (rn-rv (if (fx= (at cn-rv 0) 0) (sh/exec-cmd (list rv-nat-bin) "") (vec 1 "" (at cn-rv 2)))))
+                 (if (and (fx= (at rn-rv 0) 0) (equal (s/trim (at rn-rv 1)) "140288790"))
+                   (progn (print "[PASS] maze_rev_copy_native: 140288790") 0)
+                   (progn (print (cat "FAIL: maze_rev_copy_native got=" (at rn-rv 1) " err=" (at rn-rv 2))) 1))))))
+         (e1 (run-audit-case "maze_rev_copy_o2" "-O2" rev-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") rev-js has-node))
+         (e2 (run-audit-case "maze_rev_copy_o1" "-O1" rev-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") rev-js has-node))
+         (e3 (run-audit-case "pocket_reloc_o2" "-O2" pk-src (list "--lib" "--wasm-embedded") pk-js has-node))
+         (e4 (run-audit-case "pocket_reloc_o1" "-O1" pk-src (list "--lib" "--wasm-embedded") pk-js has-node))
+         (e5 (run-wave10-perm-audit has-node))
+         (e6 (run-wave10-patch-nat-audit)))
+    (if (and (fx= e-nrv 0) (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0) (fx= e5 0) (fx= e6 0)) 0 1)))
+
 ;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
@@ -788,7 +1093,8 @@
          (r10 (run-noheap-ffi-audit has-node))
          (r11 (run-ffibuf-peak-audit has-node))
          (r12 (run-ffibuf-spill-ring-audit has-node))
-         (r13 (run-lo-mono-audit has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0))
+         (r13 (run-lo-mono-audit has-node))
+         (r14 (run-wave10-rev-pocket-perm-audit has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0) (fx= r14 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))
