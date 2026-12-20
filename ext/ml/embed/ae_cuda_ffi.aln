@@ -1,0 +1,505 @@
+;;; ext/ml/embed/ae_cuda_ffi.aln -- Pure-Alien CUDA Driver, cuBLASLt, POSIX & IEEE-BF16 FFI for AlienEmbed.
+;;;
+;;; Zero CUDA headers, zero nvcc. Reuses the shared CUlibrary shim (../hopper/h100_cu_driver.c,
+;;; -DALIEN_H100_DRV_ONLY) for once-per-process PTX 7.0 loading and >48KB dynamic SMEM opt-in.
+
+(module ae_cuda_ffi
+  (import ml.ae_ptx_all :as aep)
+  (export AE_ABI_VERSION AE_NUM_SLOTS AE_NUM_LM_BUCKETS AE_NUM_IMG_BUCKETS AE_ERR_MSG_BYTES
+          AE_OK AE_ERR_INVALID_ARG AE_ERR_ABI_MISMATCH AE_ERR_OOM AE_ERR_CUDA AE_ERR_NOT_READY
+          AE_ERR_NO_FREE_SLOT AE_ERR_INVALID_LEASE AE_ERR_SLOT_BUSY AE_ERR_ENGINE_POISONED
+          AE_ERR_EMPTY_SEQ AE_ERR_INVALID_TOKEN_ID AE_ERR_INVALID_POS AE_ERR_INVALID_DIM
+          AE_ERR_INVALID_VIS_INDEX AE_ERR_ORPHAN_IMAGE_TOKEN AE_ERR_ORPHAN_VISION_MARKER
+          AE_ERR_UNSUPPORTED_MODALITY AE_ERR_UNSUPPORTED_GEOMETRY AE_ERR_PAD_TOKEN_IN_RAGGED
+          AE_ERR_CHECKPOINT_IO AE_ERR_DUP_TENSOR AE_ERR_UNEXPECTED_TENSOR AE_ERR_SCHEMA_MISMATCH
+          AE_ERR_NONFINITE AE_ERR_CAPTURE_FAILED
+          AE_ITEM_OK AE_ITEM_ERR_NONFINITE AE_ITEM_WARN_ZERO_NORM
+          AE_PROFILE_QWEN3_EMBED AE_PROFILE_ROBERTA_EMBED AE_PROFILE_SIGLIP2_VIT AE_PROFILE_QWEN3_VL_EMBED
+          AE_POOL_LAST AE_POOL_MEAN AE_POOL_CLS AE_POOL_SIGLIP_MAP
+          AE_PREC_BF16 AE_PREC_W8A8
+          AE_OPT_NO_GRAPH AE_OPT_SKIP_WARMUP_GRAPHS
+          AE_BATCH_HAS_POS3D AE_BATCH_HAS_IMAGES AE_BATCH_FORCE_EAGER
+          AE_SLOT_FREE AE_SLOT_FILLING AE_SLOT_SUBMITTED AE_SLOT_DONE AE_SLOT_FAILED
+          AE_STAGE_H2D AE_STAGE_COMPUTE AE_STAGE_D2H
+          ae-set-err ae-align256 ae-f32-bits->bf16-u16 ae-f16-u16->bf16-u16
+          ae-bf16-u16->f64 ae-bf16-u16->f64-buf ae-f32-to-u32 ae-f32-to-u32-buf ae-u32-to-f32
+          ae-f32-finite-bits? ae-read-f32-bits ae-write-f32-bits
+          c-calloc c-free c-memcpy c-memset c-open c-close c-fstat c-mmap c-munmap
+          c-mu-init c-mu-destroy c-mu-lock c-mu-unlock
+          c-cos c-sin c-pow c-sqrt
+          cu-prim-retain cu-prim-release cu-ctx-push cu-ctx-pop
+          cu-alloc cu-free cu-alloc-host cu-free-host
+          cu-htod cu-dtoh cu-htod-async cu-dtoh-async cu-memset cu-memset-async cu-mem-info
+          cu-stream-new cu-stream-del cu-stream-sync cu-default-stream-sync cu-stream-wait
+          cu-stream-capturing-state cu-stream-capturing?
+          cu-graph-begin cu-graph-end cu-graph-inst cu-graph-launch cu-graph-exec-del cu-graph-del
+          cu-ev-new cu-ev-del cu-ev-rec cu-ev-query cu-ev-sync cu-ev-ms
+          ae-pin-ptx ae-launch-k
+          c-lt-create c-lt-destroy c-lt-desc-new c-lt-desc-del c-lt-desc-set
+          c-lt-lay-new c-lt-lay-del c-lt-pref-new c-lt-pref-del c-lt-pref-set
+          c-lt-heur c-lt-matmul)
+
+  (def AE_ABI_VERSION () -> i64 1)
+  (def AE_NUM_SLOTS () -> i64 3)
+  (def AE_NUM_LM_BUCKETS () -> i64 16)
+  (def AE_NUM_IMG_BUCKETS () -> i64 6)
+  (def AE_ERR_MSG_BYTES () -> i64 256)
+
+  (def AE_OK () -> i64 0)
+  (def AE_ERR_INVALID_ARG () -> i64 -1)
+  (def AE_ERR_ABI_MISMATCH () -> i64 -2)
+  (def AE_ERR_OOM () -> i64 -3)
+  (def AE_ERR_CUDA () -> i64 -4)
+  (def AE_ERR_NOT_READY () -> i64 -5)
+  (def AE_ERR_NO_FREE_SLOT () -> i64 -6)
+  (def AE_ERR_INVALID_LEASE () -> i64 -7)
+  (def AE_ERR_SLOT_BUSY () -> i64 -8)
+  (def AE_ERR_ENGINE_POISONED () -> i64 -9)
+  (def AE_ERR_EMPTY_SEQ () -> i64 -10)
+  (def AE_ERR_INVALID_TOKEN_ID () -> i64 -11)
+  (def AE_ERR_INVALID_POS () -> i64 -12)
+  (def AE_ERR_INVALID_DIM () -> i64 -13)
+  (def AE_ERR_INVALID_VIS_INDEX () -> i64 -14)
+  (def AE_ERR_ORPHAN_IMAGE_TOKEN () -> i64 -15)
+  (def AE_ERR_ORPHAN_VISION_MARKER () -> i64 -16)
+  (def AE_ERR_UNSUPPORTED_MODALITY () -> i64 -17)
+  (def AE_ERR_UNSUPPORTED_GEOMETRY () -> i64 -18)
+  (def AE_ERR_PAD_TOKEN_IN_RAGGED () -> i64 -19)
+  (def AE_ERR_CHECKPOINT_IO () -> i64 -20)
+  (def AE_ERR_DUP_TENSOR () -> i64 -21)
+  (def AE_ERR_UNEXPECTED_TENSOR () -> i64 -22)
+  (def AE_ERR_SCHEMA_MISMATCH () -> i64 -23)
+  (def AE_ERR_NONFINITE () -> i64 -24)
+  (def AE_ERR_CAPTURE_FAILED () -> i64 -25)
+
+  (def AE_ITEM_OK () -> i64 0)
+  (def AE_ITEM_ERR_NONFINITE () -> i64 1)
+  (def AE_ITEM_WARN_ZERO_NORM () -> i64 2)
+
+  (def AE_PROFILE_QWEN3_EMBED () -> i64 1)
+  (def AE_PROFILE_ROBERTA_EMBED () -> i64 2)
+  (def AE_PROFILE_SIGLIP2_VIT () -> i64 3)
+  (def AE_PROFILE_QWEN3_VL_EMBED () -> i64 4)
+
+  (def AE_POOL_LAST () -> i64 0)
+  (def AE_POOL_MEAN () -> i64 1)
+  (def AE_POOL_CLS () -> i64 2)
+  (def AE_POOL_SIGLIP_MAP () -> i64 3)
+
+  (def AE_PREC_BF16 () -> i64 0)
+  (def AE_PREC_W8A8 () -> i64 1)
+
+  (def AE_OPT_NO_GRAPH () -> i64 1)
+  (def AE_OPT_SKIP_WARMUP_GRAPHS () -> i64 2)
+
+  (def AE_BATCH_HAS_POS3D () -> i64 1)
+  (def AE_BATCH_HAS_IMAGES () -> i64 2)
+  (def AE_BATCH_FORCE_EAGER () -> i64 4)
+
+  (def AE_SLOT_FREE () -> i64 0)
+  (def AE_SLOT_FILLING () -> i64 1)
+  (def AE_SLOT_SUBMITTED () -> i64 2)
+  (def AE_SLOT_DONE () -> i64 3)
+  (def AE_SLOT_FAILED () -> i64 4)
+
+  (def AE_STAGE_H2D () -> i64 1)
+  (def AE_STAGE_COMPUTE () -> i64 2)
+  (def AE_STAGE_D2H () -> i64 4)
+
+  ;; POSIX & C standard library (private extern-c bindings wrapped by exported def functions)
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c x-close "close" ((fd i32)) -> i32)
+  (extern-c x-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c x-mu-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+  (extern-c x-mu-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c x-cos "cos" ((x f64)) -> f64)
+  (extern-c x-sin "sin" ((x f64)) -> f64)
+  (extern-c x-pow "pow" ((x f64) (y f64)) -> f64)
+  (extern-c x-sqrt "sqrt" ((x f64)) -> f64)
+
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  (def c-free ((p int)) -> i64 !ffi (progn (x-free p) 0))
+  (def c-memcpy ((dst int) (src int) (n i64)) -> int !ffi (x-memcpy dst src n))
+  (def c-memset ((dst int) (v i64) (n i64)) -> int !ffi (x-memset dst v n))
+  (def c-open ((path str) (flags i64)) -> i64 !ffi (x-open path flags))
+  (def c-close ((fd i64)) -> i64 !ffi (x-close fd))
+  (def c-fstat ((fd i64) (st int)) -> i64 !ffi (x-fstat fd st))
+  (def c-mmap ((addr int) (n i64) (prot i64) (flags i64) (fd i64) (off i64)) -> int !ffi (x-mmap addr n prot flags fd off))
+  (def c-munmap ((addr int) (n i64)) -> i64 !ffi (x-munmap addr n))
+  (def c-mu-init ((mu int) (attr int)) -> i64 !ffi (x-mu-init mu attr))
+  (def c-mu-destroy ((mu int)) -> i64 !ffi (x-mu-destroy mu))
+  (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
+  (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
+  (def c-cos ((x f64)) -> f64 !ffi (x-cos x))
+  (def c-sin ((x f64)) -> f64 !ffi (x-sin x))
+  (def c-pow ((x f64) (y f64)) -> f64 !ffi (x-pow x y))
+  (def c-sqrt ((x f64)) -> f64 !ffi (x-sqrt x))
+
+  ;; Shared zero-header CUlibrary driver shim (../hopper/h100_cu_driver.c, -DALIEN_H100_DRV_ONLY)
+  (extern-c c-pin-mod "h100_cu_pin_mod" ((mod-id i32) (ptx c-str) (stream c-ptr)) -> i64)
+  (extern-c c-launch "h100_cu_launch"
+    ((tok i64) (name c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+     (smem u32) (stream c-ptr) (params c-ptr)) -> i32)
+
+  ;; CUDA Driver API (libcuda.so.1)
+  (extern-c c-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c c-cu-dev-get "cuDeviceGet" ((pdev c-ptr) (ord i32)) -> i32)
+  (extern-c c-cu-prim-ret "cuDevicePrimaryCtxRetain" ((pctx c-ptr) (dev i32)) -> i32)
+  (extern-c c-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c c-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+  (extern-c c-cu-ctx-pop "cuCtxPopCurrent_v2" ((pctx c-ptr)) -> i32)
+  (extern-c c-cu-alloc "cuMemAlloc_v2" ((pdptr c-ptr) (nb u64)) -> i32)
+  (extern-c c-cu-free "cuMemFree_v2" ((dptr u64)) -> i32)
+  (extern-c c-cu-alloc-h "cuMemAllocHost_v2" ((pp c-ptr) (nb u64)) -> i32)
+  (extern-c c-cu-free-h "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c c-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (nb u64)) -> i32)
+  (extern-c c-cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (nb u64)) -> i32)
+  (extern-c c-cu-htod-a "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (nb u64) (st c-ptr)) -> i32)
+  (extern-c c-cu-dtoh-a "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (nb u64) (st c-ptr)) -> i32)
+  (extern-c c-cu-memset "cuMemsetD8_v2" ((dst u64) (uc u32) (nb u64)) -> i32)
+  (extern-c c-cu-memset-a "cuMemsetD8Async" ((dst u64) (uc u32) (nb u64) (st c-ptr)) -> i32)
+  (extern-c c-cu-mem-info "cuMemGetInfo_v2" ((pfree c-ptr) (ptot c-ptr)) -> i32)
+  (extern-c c-cu-st-new "cuStreamCreate" ((pst c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c c-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c c-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-st-cap "cuStreamIsCapturing" ((st c-ptr) (pst c-ptr)) -> i32)
+  (extern-c c-cu-gbeg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
+  (extern-c c-cu-gend "cuStreamEndCapture" ((st c-ptr) (pg c-ptr)) -> i32)
+  (extern-c c-cu-ginst "cuGraphInstantiateWithFlags" ((pge c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c c-cu-grun "cuGraphLaunch" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c c-cu-gedel "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+  (extern-c c-cu-gdel "cuGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c c-cu-ev-new "cuEventCreate" ((pev c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c c-cu-ev-qry "cuEventQuery" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-ms "cuEventElapsedTime" ((pms c-ptr) (e0 c-ptr) (e1 c-ptr)) -> i32)
+
+  ;; cuBLASLt API (libcublasLt.so; cublasLtMatmul has exactly 16 params!)
+  (extern-c x-lt-create "cublasLtCreate" ((ph c-ptr)) -> i32)
+  (extern-c x-lt-destroy "cublasLtDestroy" ((h c-ptr)) -> i32)
+  (extern-c x-lt-desc-new "cublasLtMatmulDescCreate" ((pd c-ptr) (ct i32) (st i32)) -> i32)
+  (extern-c x-lt-desc-del "cublasLtMatmulDescDestroy" ((d c-ptr)) -> i32)
+  (extern-c x-lt-desc-set "cublasLtMatmulDescSetAttribute" ((d c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-lay-new "cublasLtMatrixLayoutCreate" ((pl c-ptr) (dt i32) (rows u64) (cols u64) (ld i64)) -> i32)
+  (extern-c x-lt-lay-del "cublasLtMatrixLayoutDestroy" ((l c-ptr)) -> i32)
+  (extern-c x-lt-pref-new "cublasLtMatmulPreferenceCreate" ((pp c-ptr)) -> i32)
+  (extern-c x-lt-pref-del "cublasLtMatmulPreferenceDestroy" ((p c-ptr)) -> i32)
+  (extern-c x-lt-pref-set "cublasLtMatmulPreferenceSetAttribute" ((p c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+    ((h c-ptr) (op c-ptr) (ad c-ptr) (bd c-ptr) (cd c-ptr) (dd c-ptr)
+     (pref c-ptr) (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+  (extern-c x-lt-matmul "cublasLtMatmul"
+    ((h c-ptr) (op c-ptr) (alpha c-ptr) (a c-ptr) (ad c-ptr) (b c-ptr) (bd c-ptr)
+     (beta c-ptr) (c c-ptr) (cd c-ptr) (d c-ptr) (dd c-ptr) (algo c-ptr)
+     (ws c-ptr) (wsb u64) (st c-ptr)) -> i32)
+
+  (def c-lt-create ((ph int)) -> i64 !ffi (x-lt-create ph))
+  (def c-lt-destroy ((h int)) -> i64 !ffi (x-lt-destroy h))
+  (def c-lt-desc-new ((pd int) (ct i64) (st i64)) -> i64 !ffi (x-lt-desc-new pd ct st))
+  (def c-lt-desc-del ((d int)) -> i64 !ffi (x-lt-desc-del d))
+  (def c-lt-desc-set ((d int) (attr i64) (buf int) (sz i64)) -> i64 !ffi (x-lt-desc-set d attr buf sz))
+  (def c-lt-lay-new ((pl int) (dt i64) (rows i64) (cols i64) (ld i64)) -> i64 !ffi (x-lt-lay-new pl dt rows cols ld))
+  (def c-lt-lay-del ((l int)) -> i64 !ffi (x-lt-lay-del l))
+  (def c-lt-pref-new ((pp int)) -> i64 !ffi (x-lt-pref-new pp))
+  (def c-lt-pref-del ((p int)) -> i64 !ffi (x-lt-pref-del p))
+  (def c-lt-pref-set ((p int) (attr i64) (buf int) (sz i64)) -> i64 !ffi (x-lt-pref-set p attr buf sz))
+  (def c-lt-heur ((h int) (op int) (ad int) (bd int) (cd int) (dd int) (pref int) (req i64) (res int) (ret int)) -> i64 !ffi
+    (x-lt-heur h op ad bd cd dd pref req res ret))
+  (def c-lt-matmul ((h int) (op int) (alpha int) (a int) (ad int) (b int) (bd int)
+                    (beta int) (c int) (cd int) (d int) (dd int) (algo int) (ws int) (wsb int) (st int)) -> i64 !ffi
+    (x-lt-matmul h op alpha a ad b bd beta c cd d dd algo ws wsb st))
+
+  ;; Rounds n up to a multiple of 256 bytes.
+  (def ae-align256 ((n i64)) -> i64
+    (fxand (fx+ n 255) -256))
+
+  ;; Writes ASCII string into dst[off..off+max-n-1] with NUL terminator.
+  (def- write-cstr-loop ((dst int) (off i64) (s str) (i i64) (lim i64)) -> i64 !ffi
+    (if (fx>= i lim)
+      (progn (ffi-write-u8 dst (fx+ off lim) 0) 0)
+      (progn
+        (ffi-write-u8 dst (fx+ off i) (byte s i))
+        (write-cstr-loop dst off s (fx+ i 1) lim))))
+
+  ;; Populates AeError struct (size=272, abi=1, code at +8, msg[256] at +16) when err != 0.
+  (def ae-set-err ((err int) (code i64) (msg str)) -> i64 !ffi
+    (if (= err 0)
+      0
+      (let* ((ml (len msg))
+             (lim (if (fx< ml 255) ml 255)))
+        (ffi-write-i32 err 0 272)
+        (ffi-write-i32 err 4 (AE_ABI_VERSION))
+        (ffi-write-i32 err 8 code)
+        (ffi-write-i32 err 12 0)
+        (write-cstr-loop err 16 msg 0 lim))))
+
+  ;; IEEE-754 binary32 raw u32 bits -> binary16 BF16 u16 with round-to-nearest-even (exact NaN quietening via OR).
+  (def ae-f32-bits->bf16-u16 ((bits i64)) -> i64
+    (let* ((u (fxand bits 4294967295))
+           (exp (fxand u 2139095040))
+           (mant (fxand u 8388607)))
+      (if (and (fx= exp 2139095040) (not (fx= mant 0)))
+        (fxand (fxor (fxshr u 16) 64) 65535)
+        (let* ((lsb (fxand (fxshr u 16) 1))
+               (rb (fx+ 32767 lsb)))
+          (fxand (fxshr (fx+ u rb) 16) 65535)))))
+
+  ;; IEEE-754 binary16 (FP16) u16 -> binary32 u32 bits (exact handling of normal, subnormal, zero, Inf, NaN).
+  (def- f16-subnorm-loop ((m i64) (e i64)) -> (pair i64 i64)
+    (if (not (fx= (fxand m 1024) 0))
+      (cons (fxand m 1023) e)
+      (f16-subnorm-loop (fxshl m 1) (fx- e 1))))
+
+  ;; Converts IEEE-754 FP16 u16 -> BF16 u16 via exact FP32 bit expansion + RNE rounding.
+  (def ae-f16-u16->bf16-u16 ((h i64)) -> i64
+    (let* ((u (fxand h 65535))
+           (sgn (fxshl (fxand (fxshr u 15) 1) 31))
+           (exp (fxand (fxshr u 10) 31))
+           (mant (fxand u 1023))
+           (f32b (cond
+                   ((fx= exp 0)
+                    (if (fx= mant 0)
+                      sgn
+                      (let ((p (f16-subnorm-loop (fxshl mant 1) 112)))
+                        (fxor sgn (fxor (fxshl (cdr p) 23) (fxshl (car p) 13))))))
+                   ((fx= exp 31)
+                    (fxor sgn (fxor 2139095040 (fxshl mant 13))))
+                   (t (fxor sgn (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+      (ae-f32-bits->bf16-u16 f32b)))
+
+  ;; Converts float64 to IEEE-754 float32 raw u32 bits using caller-provided 4-byte scratch buf4.
+  (def ae-f32-to-u32-buf ((x f64) (buf4 int)) -> i64 !ffi
+    (progn (ffi-write-f32 buf4 0 x) (ffi-read-u32 buf4 0)))
+
+  ;; Converts float64 to IEEE-754 float32 raw u32 bits via a 4-byte FFI scratch slot.
+  (def ae-f32-to-u32 ((x f64)) -> i64 !ffi
+    (let* ((b (ffi-alloc-buf 4))
+           (u (ae-f32-to-u32-buf x b)))
+      (ffi-free-buf b 4)
+      u))
+
+  ;; Converts IEEE-754 float32 raw u32 bits to float64 via a 4-byte FFI scratch slot.
+  (def ae-u32-to-f32 ((u i64)) -> f64 !ffi
+    (let ((b (ffi-alloc-buf 4)))
+      (ffi-write-i32 b 0 u)
+      (let ((x (ffi-read-f32 b 0)))
+        (ffi-free-buf b 4)
+        x)))
+
+  ;; Converts BF16 u16 bit pattern to float64 using caller-provided 4-byte scratch buf4 (zero allocation).
+  (def ae-bf16-u16->f64-buf ((h i64) (buf4 int)) -> f64 !ffi
+    (progn (ffi-write-i32 buf4 0 (fxshl (fxand h 65535) 16)) (ffi-read-f32 buf4 0)))
+
+  ;; Converts BF16 u16 bit pattern to float64.
+  (def ae-bf16-u16->f64 ((h i64)) -> f64 !ffi
+    (ae-u32-to-f32 (fxshl (fxand h 65535) 16)))
+
+  ;; True iff raw u32 bits represent a finite IEEE-754 float32.
+  (def ae-f32-finite-bits? ((u i64)) -> bool
+    (not (fx= (fxand u 2139095040) 2139095040)))
+
+  ;; Reads raw u32 float32 bits from ptr+off.
+  (def ae-read-f32-bits ((ptr int) (off i64)) -> i64 !ffi
+    (ffi-read-u32 ptr off))
+
+  ;; Writes float64 as IEEE-754 float32 at ptr+off.
+  (def ae-write-f32-bits ((ptr int) (off i64) (x f64)) -> i64 !ffi
+    (progn (ffi-write-f32 ptr off x) 0))
+
+  ;; Retains the CUDA primary context for device dev-id once; returns #(rc cu-dev ctx).
+  (def cu-prim-retain ((dev-id i64)) -> (vec any) !ffi
+    (let ((r0 (c-cu-init 0)))
+      (if (not (fx= r0 0))
+        (vec r0 0 0)
+        (let* ((b (ffi-alloc-buf 16))
+               (r1 (c-cu-dev-get b dev-id)))
+          (if (not (fx= r1 0))
+            (progn (ffi-free-buf b 16) (vec r1 0 0))
+            (let* ((dev (ffi-read-i32 b 0))
+                   (r2 (c-cu-prim-ret (+ b 8) dev))
+                   (ctx (if (fx= r2 0) (ffi-read-u64 b 8) 0)))
+              (ffi-free-buf b 16)
+              (vec r2 dev ctx)))))))
+
+  ;; Releases a primary context previously retained for cu-dev.
+  (def cu-prim-release ((cu-dev i64)) -> i64 !ffi
+    (c-cu-prim-rel cu-dev))
+
+  ;; Pushes ctx onto the calling thread's CUDA context stack.
+  (def cu-ctx-push ((ctx int)) -> i64 !ffi
+    (if (= ctx 0) 1 (c-cu-ctx-push ctx)))
+
+  ;; Pops the top CUDA context from the calling thread's stack, restoring caller's previous context.
+  (def cu-ctx-pop () -> i64 !ffi
+    (let* ((b (ffi-alloc-buf 8))
+           (rc (c-cu-ctx-pop b)))
+      (ffi-free-buf b 8)
+      rc))
+
+  ;; Allocates nb bytes of device memory; returns device pointer or 0 on failure.
+  (def cu-alloc ((nb int)) -> int !ffi
+    (if (< nb 0)
+      0
+      (let ((b (ffi-alloc-buf 8)))
+        (ffi-write-u64 b 0 0)
+        (let* ((rc (c-cu-alloc b (if (> nb 0) nb 1)))
+               (p (if (fx= rc 0) (ffi-read-u64 b 0) 0)))
+          (ffi-free-buf b 8)
+          p))))
+
+  ;; Frees device memory if non-zero.
+  (def cu-free ((dptr int)) -> i64 !ffi
+    (if (= dptr 0) 0 (c-cu-free dptr)))
+
+  ;; Allocates nb bytes of pinned host memory; returns host pointer or 0 on failure.
+  (def cu-alloc-host ((nb int)) -> int !ffi
+    (if (< nb 0)
+      0
+      (let ((b (ffi-alloc-buf 8)))
+        (ffi-write-u64 b 0 0)
+        (let* ((rc (c-cu-alloc-h b (if (> nb 0) nb 1)))
+               (p (if (fx= rc 0) (ffi-read-u64 b 0) 0)))
+          (ffi-free-buf b 8)
+          p))))
+
+  ;; Frees pinned host memory if non-zero.
+  (def cu-free-host ((hptr int)) -> i64 !ffi
+    (if (= hptr 0) 0 (c-cu-free-h hptr)))
+
+  ;; Synchronous and async H2D / D2H / memset wrappers (reject negative byte counts explicitly).
+  (def cu-htod ((dst int) (src int) (nb int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-htod dst src nb))))
+  (def cu-dtoh ((dst int) (src int) (nb int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-dtoh dst src nb))))
+  (def cu-htod-async ((dst int) (src int) (nb int) (st int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-htod-a dst src nb st))))
+  (def cu-dtoh-async ((dst int) (src int) (nb int) (st int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-dtoh-a dst src nb st))))
+  (def cu-memset ((dst int) (uc i64) (nb int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-memset dst uc nb))))
+  (def cu-memset-async ((dst int) (uc i64) (nb int) (st int)) -> i64 !ffi
+    (cond
+      ((< nb 0) 1)
+      ((= nb 0) 0)
+      (t (c-cu-memset-a dst uc nb st))))
+
+  ;; Queries free & total device memory (bytes) as (free . total).
+  (def cu-mem-info () -> (pair int int) !ffi
+    (let ((b (ffi-alloc-buf 16)))
+      (ffi-write-u64 b 0 0)
+      (ffi-write-u64 b 8 0)
+      (c-cu-mem-info b (+ b 8))
+      (let ((fr (ffi-read-u64 b 0))
+            (to (ffi-read-u64 b 8)))
+        (ffi-free-buf b 16)
+        (cons fr to))))
+
+  ;; Creates non-blocking CUDA stream (flags=1); returns handle or 0.
+  (def cu-stream-new () -> int !ffi
+    (let ((b (ffi-alloc-buf 8)))
+      (ffi-write-u64 b 0 0)
+      (let* ((rc (c-cu-st-new b 1))
+             (st (if (fx= rc 0) (ffi-read-u64 b 0) 0)))
+        (ffi-free-buf b 8)
+        st)))
+
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (c-cu-st-del st)))
+  (def cu-stream-sync ((st int)) -> i64 !ffi (if (= st 0) 0 (c-cu-st-sync st)))
+  ;; Explicitly synchronizes CUDA default stream (stream 0) to fence synchronous H2D/memset against non-blocking streams.
+  (def cu-default-stream-sync () -> i64 !ffi (c-cu-st-sync 0))
+  (def cu-stream-wait ((st int) (ev int)) -> i64 !ffi (c-cu-st-wait st ev 0))
+
+  ;; Queries stream capture status: 1=capturing, 0=not capturing, -1=driver error.
+  (def cu-stream-capturing-state ((st int)) -> i64 !ffi
+    (let ((b (ffi-alloc-buf 4)))
+      (ffi-write-i32 b 0 0)
+      (let* ((rc (c-cu-st-cap st b))
+             (v (ffi-read-i32 b 0)))
+        (ffi-free-buf b 4)
+        (cond
+          ((not (fx= rc 0)) -1)
+          ((fx= v 0) 0)
+          (t 1)))))
+
+  ;; Returns true iff stream st is currently capturing a CUDA Graph.
+  (def cu-stream-capturing? ((st int)) -> bool !ffi
+    (fx= (cu-stream-capturing-state st) 1))
+
+  ;; Stream capture & CUDA Graph lifecycle wrappers.
+  (def cu-graph-begin ((st int)) -> i64 !ffi (c-cu-gbeg st 2))
+  (def cu-graph-end ((st int)) -> (pair i64 int) !ffi
+    (let ((b (ffi-alloc-buf 8)))
+      (ffi-write-u64 b 0 0)
+      (let* ((rc (c-cu-gend st b))
+             (g (ffi-read-u64 b 0)))
+        (ffi-free-buf b 8)
+        (cons rc g))))
+  (def cu-graph-inst ((g int)) -> (pair i64 int) !ffi
+    (let ((b (ffi-alloc-buf 8)))
+      (ffi-write-u64 b 0 0)
+      (let* ((rc (c-cu-ginst b g 0))
+             (ge (ffi-read-u64 b 0)))
+        (ffi-free-buf b 8)
+        (cons rc ge))))
+  (def cu-graph-launch ((ge int) (st int)) -> i64 !ffi (c-cu-grun ge st))
+  (def cu-graph-exec-del ((ge int)) -> i64 !ffi (if (= ge 0) 0 (c-cu-gedel ge)))
+  (def cu-graph-del ((g int)) -> i64 !ffi (if (= g 0) 0 (c-cu-gdel g)))
+
+  ;; Event lifecycle wrappers.
+  (def cu-ev-new () -> int !ffi
+    (let ((b (ffi-alloc-buf 8)))
+      (ffi-write-u64 b 0 0)
+      (let* ((rc (c-cu-ev-new b 0))
+             (ev (if (fx= rc 0) (ffi-read-u64 b 0) 0)))
+        (ffi-free-buf b 8)
+        ev)))
+  (def cu-ev-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (c-cu-ev-del ev)))
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (c-cu-ev-rec ev st))
+  (def cu-ev-query ((ev int)) -> i64 !ffi (c-cu-ev-qry ev))
+  (def cu-ev-sync ((ev int)) -> i64 !ffi (c-cu-ev-sync ev))
+  ;; Returns (rc . elapsed-ms) between events e0 and e1 (caller must check rc == 0).
+  (def cu-ev-ms ((e0 int) (e1 int)) -> (pair i64 f64) !ffi
+    (let ((b (ffi-alloc-buf 4)))
+      (ffi-write-f32 b 0 0.0)
+      (let* ((rc (c-cu-ev-ms b e0 e1))
+             (ms (if (fx= rc 0) (ffi-read-f32 b 0) 1.0e30)))
+        (ffi-free-buf b 4)
+        (cons rc ms))))
+
+  ;; Pins the 32-kernel AlienEmbed PTX 7.0 CUlibrary once per process (emits PTX only on cold miss).
+  (def ae-pin-ptx ((st int)) -> i64 !ffi
+    (let ((t0 (c-pin-mod 1 "" st)))
+      (if (not (fx= t0 0)) t0 (c-pin-mod 1 (aep/embed-all-ptx) st))))
+
+  ;; Launches kernel name from pinned AlienEmbed PTX library; returns 0 on success or non-zero on error.
+  (def ae-launch-k ((name str) (gx i64) (gy i64) (bx i64) (smem i64) (st int) (kb int)) -> i64 !ffi
+    (let ((tok (ae-pin-ptx st)))
+      (if (fx<= tok 0)
+        (if (fx= tok 0) -999 tok)
+        (c-launch tok name gx gy 1 bx 1 1 smem st kb)))))

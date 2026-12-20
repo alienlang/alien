@@ -1,0 +1,37 @@
+{
+  global:
+    ae_config_init_qwen3_embed_0_6b;
+    ae_config_init_qwen3_embed_4b;
+    ae_config_init_roberta_large;
+    ae_config_init_siglip2_so400m_384;
+    ae_config_init_qwen3_vl_8b;
+    ae_runtime_opts_default;
+    ae_engine_create;
+    ae_engine_load_safetensors;
+    ae_engine_load_synthetic_test_only;
+    ae_engine_warmup_graphs;
+    ae_engine_acquire_slot;
+    ae_engine_abort_slot;
+    ae_engine_submit_slot;
+    ae_engine_query_slot;
+    ae_engine_wait_slot;
+    ae_engine_release_slot;
+    ae_engine_get_hbm_stats;
+    ae_engine_destroy;
+    ae_pick_lm_bucket;
+    ae_ffi_create_preset;
+    ae_ffi_load_safetensors;
+    ae_ffi_load_synthetic;
+    ae_ffi_warmup;
+    ae_ffi_acquire_slot;
+    ae_ffi_abort_slot;
+    ae_ffi_submit_slot;
+    ae_ffi_query_slot;
+    ae_ffi_wait_slot;
+    ae_ffi_wait_slot_stats;
+    ae_ffi_release_slot;
+    ae_ffi_get_hbm_stats;
+    ae_ffi_destroy;
+  local:
+    *;
+};

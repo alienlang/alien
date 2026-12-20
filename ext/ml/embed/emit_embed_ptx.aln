@@ -1,0 +1,15 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/embed/emit_embed_ptx.aln -- CLI emitter for all 32 Pure-Alien AlienEmbed PTX 7.0 kernels.
+
+(import ml.ae_ptx_all :as aep)
+
+;; CLI entrypoint: --emit-ptx <out_path> writes ae_all_kernels.ptx (or prints to stdout).
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((args (sys-argv))
+         (ptx (aep/embed-all-ptx)))
+    (if (and (fx>= (len args) 3) (equal (at args 1) "--emit-ptx"))
+      (progn
+        (write-file (at args 2) ptx)
+        (print (cat "EMITTED " (at args 2) " (" (str (len ptx)) " B, 32 entries)")))
+      (print ptx))
+    0))

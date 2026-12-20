@@ -1,0 +1,423 @@
+;;; ext/ml/embed/ae_gemm.aln -- Pure-Alien empirically autotuned cuBLASLt GEMM engine (BF16 & W8A8 INT8).
+;;;
+;;; Retires ext/ml/embed/ae_engine_gemm.cuh (286 LOC). Computes row-major C[M, N] = A[M, K] @ B[N, K]^T (+ bias[N])
+;;; via col-major C^T[N, M] = B[N, K] @ A^T[K, M] with pinned per-shape cuBLASLt algorithms (CUDA Graph safe).
+
+(module ae_gemm
+  (import ae_cuda_ffi :as cu)
+  (export BLAS_STRUCT_BYTES BLAS_OFF_WS_BYTES BLAS_OFF_PLANS
+          ae-blas-init ae-blas-destroy ae-blas-gemm-bf16 ae-blas-gemm-i8-i32
+          ae-quantize-bf16-weight-to-i8-gpu)
+
+  ;; AeBlasEngine raw layout (64 bytes):
+  ;;   +0: lt handle (u64)
+  ;;   +8: workspace device ptr (u64)
+  ;;  +16: workspace_bytes (u64, 32 MiB)
+  ;;  +24: plans array ptr (u64, cap * 128 B)
+  ;;  +32: n_plans (i64)
+  ;;  +40: cap_plans (i64)
+  (def BLAS_STRUCT_BYTES () -> i64 64)
+  (def BLAS_OFF_LT () -> i64 0)
+  (def BLAS_OFF_WS () -> i64 8)
+  (def BLAS_OFF_WS_BYTES () -> i64 16)
+  (def BLAS_OFF_PLANS () -> i64 24)
+  (def BLAS_OFF_NPLANS () -> i64 32)
+  (def BLAS_OFF_CAP () -> i64 40)
+
+  ;; AeGemmPlan raw layout (128 bytes):
+  ;;   +0: M (i32)  +4: N (i32)  +8: K (i32)  +12: dtype (i32)  +16: has_bias (i32)  +20: has_algo (i32)
+  ;;  +24: op_desc  +32: a_desc  +40: b_desc  +48: c_desc  +56: algo[64] (cublasLtMatmulAlgo_t)
+  (def PLAN_BYTES () -> i64 128)
+  (def PLAN_CAP_INIT () -> i64 256)
+  (def WS_BYTES () -> i64 33554432)
+
+  ;; cuBLASLt enum constants (verified against cuda_13.3.0 cublasLt.h)
+  (def CUBLAS_OP_N () -> i64 0)
+  (def CUBLAS_OP_T () -> i64 1)
+  (def COMPUTE_32F () -> i64 68)
+  (def COMPUTE_32I () -> i64 72)
+  (def CUDA_R_32F () -> i64 0)
+  (def CUDA_R_16BF () -> i64 14)
+  (def CUDA_R_8I () -> i64 3)
+  (def CUDA_R_32I () -> i64 10)
+  (def DESC_TRANSA () -> i64 3)
+  (def DESC_TRANSB () -> i64 4)
+  (def DESC_EPILOGUE () -> i64 7)
+  (def DESC_BIAS_PTR () -> i64 8)
+  (def DESC_BIAS_DT () -> i64 26)
+  (def EPI_BIAS () -> i64 4)
+  (def PREF_MAX_WS () -> i64 1)
+
+  ;; Initializes AeBlasEngine at raw ptr blas; returns AE_OK, AE_ERR_CUDA, or AE_ERR_OOM.
+  (def ae-blas-init ((blas int)) -> i64 !ffi
+    (let ((b (ffi-alloc-buf 8)))
+      (ffi-write-u64 b 0 0)
+      (let ((rc (cu/c-lt-create b))
+            (lt (ffi-read-u64 b 0)))
+        (ffi-free-buf b 8)
+        (if (or (not (fx= rc 0)) (= lt 0))
+          (cu/AE_ERR_CUDA)
+          (let ((ws (cu/cu-alloc (WS_BYTES))))
+            (if (= ws 0)
+              (progn (cu/c-lt-destroy lt) (cu/AE_ERR_OOM))
+              (let ((arr (cu/c-calloc (PLAN_CAP_INIT) (PLAN_BYTES))))
+                (if (= arr 0)
+                  (progn (cu/cu-free ws) (cu/c-lt-destroy lt) (cu/AE_ERR_OOM))
+                  (progn
+                    (ffi-write-u64 blas (BLAS_OFF_LT) lt)
+                    (ffi-write-u64 blas (BLAS_OFF_WS) ws)
+                    (ffi-write-u64 blas (BLAS_OFF_WS_BYTES) (WS_BYTES))
+                    (ffi-write-u64 blas (BLAS_OFF_PLANS) arr)
+                    (ffi-write-i64 blas (BLAS_OFF_NPLANS) 0)
+                    (ffi-write-i64 blas (BLAS_OFF_CAP) (PLAN_CAP_INIT))
+                    (cu/AE_OK))))))))))
+
+  ;; Destroys cached descriptors across all occupied slots in hash table arr[0..cap-1].
+  (def- destroy-plans-loop ((arr int) (i i64) (cap i64)) -> i64 !ffi
+    (if (fx>= i cap)
+      0
+      (let* ((p (+ arr (fx* i (PLAN_BYTES))))
+             (st (ffi-read-i32 p 20)))
+        (if (not (fx= st 0))
+          (let ((op (ffi-read-u64 p 24))
+                (ad (ffi-read-u64 p 32))
+                (bd (ffi-read-u64 p 40))
+                (cd (ffi-read-u64 p 48)))
+            (if (not (= op 0)) (cu/c-lt-desc-del op))
+            (if (not (= ad 0)) (cu/c-lt-lay-del ad))
+            (if (not (= bd 0)) (cu/c-lt-lay-del bd))
+            (if (not (= cd 0)) (cu/c-lt-lay-del cd))))
+        (destroy-plans-loop arr (fx+ i 1) cap))))
+
+  ;; Destroys AeBlasEngine and frees workspace + plan hash table.
+  (def ae-blas-destroy ((blas int)) -> i64 !ffi
+    (let ((arr (ffi-read-u64 blas (BLAS_OFF_PLANS)))
+          (cap (ffi-read-i64 blas (BLAS_OFF_CAP)))
+          (ws (ffi-read-u64 blas (BLAS_OFF_WS)))
+          (lt (ffi-read-u64 blas (BLAS_OFF_LT))))
+      (if (not (= arr 0))
+        (progn
+          (destroy-plans-loop arr 0 cap)
+          (cu/c-free arr)
+          (ffi-write-u64 blas (BLAS_OFF_PLANS) 0)
+          (ffi-write-i64 blas (BLAS_OFF_NPLANS) 0)
+          (ffi-write-i64 blas (BLAS_OFF_CAP) 0)))
+      (if (not (= ws 0)) (progn (cu/cu-free ws) (ffi-write-u64 blas (BLAS_OFF_WS) 0)))
+      (if (not (= lt 0)) (progn (cu/c-lt-destroy lt) (ffi-write-u64 blas (BLAS_OFF_LT) 0)))
+      0))
+
+  ;; Computes a 31-bit mix hash for GEMM plan key (m, nv, k, dt, hb).
+  (def- plan-hash ((m i64) (nv i64) (k i64) (dt i64) (hb i64)) -> i64
+    (let* ((h0 (fxxor (fx* m 2654435761) (fx* nv 2246822519)))
+           (h1 (fxxor h0 (fx* k 3266489917)))
+           (h2 (fxxor h1 (fx+ (fxshl dt 4) hb))))
+      (fxand (fxxor h2 (fxshr h2 16)) 2147483647)))
+
+  ;; Probes open-addressed hash table arr[0..cap-1] for (m, nv, k, dt, hb); returns slot ptr (occupied or empty).
+  (def- probe-plan ((arr int) (mask i64) (idx i64) (m i64) (nv i64) (k i64) (dt i64) (hb i64)) -> int !ffi
+    (let* ((p (+ arr (fx* idx (PLAN_BYTES))))
+           (st (ffi-read-i32 p 20)))
+      (if (or (fx= st 0)
+              (and (fx= (ffi-read-i32 p 0) m) (fx= (ffi-read-i32 p 4) nv) (fx= (ffi-read-i32 p 8) k)
+                   (fx= (ffi-read-i32 p 12) dt) (fx= (ffi-read-i32 p 16) hb)))
+        p
+        (probe-plan arr mask (fxand (fx+ idx 1) mask) m nv k dt hb))))
+
+  ;; Rehashes all occupied entries from old-arr[0..old-cap-1] into new-arr[0..new-cap-1].
+  (def- rehash-plans-loop ((old-arr int) (i i64) (old-cap i64) (new-arr int) (new-mask i64)) -> i64 !ffi
+    (if (fx>= i old-cap)
+      0
+      (let* ((p (+ old-arr (fx* i (PLAN_BYTES))))
+             (st (ffi-read-i32 p 20)))
+        (if (not (fx= st 0))
+          (let* ((m (ffi-read-i32 p 0))
+                 (nv (ffi-read-i32 p 4))
+                 (k (ffi-read-i32 p 8))
+                 (dt (ffi-read-i32 p 12))
+                 (hb (ffi-read-i32 p 16))
+                 (dst (probe-plan new-arr new-mask (fxand (plan-hash m nv k dt hb) new-mask) m nv k dt hb)))
+            (cu/c-memcpy dst p (PLAN_BYTES))))
+        (rehash-plans-loop old-arr (fx+ i 1) old-cap new-arr new-mask))))
+
+  ;; Ensures plan hash table has load factor <= 0.5; returns active table ptr or 0 on OOM.
+  (def- ensure-plan-cap ((blas int)) -> int !ffi
+    (let ((arr (ffi-read-u64 blas (BLAS_OFF_PLANS)))
+          (n (ffi-read-i64 blas (BLAS_OFF_NPLANS)))
+          (cap (ffi-read-i64 blas (BLAS_OFF_CAP))))
+      (if (fx< (fx* (fx+ n 1) 2) cap)
+        arr
+        (let* ((ncap (fx* cap 2))
+               (narr (cu/c-calloc ncap (PLAN_BYTES))))
+          (if (= narr 0)
+            0
+            (progn
+              (rehash-plans-loop arr 0 cap narr (fx- ncap 1))
+              (cu/c-free arr)
+              (ffi-write-u64 blas (BLAS_OFF_PLANS) narr)
+              (ffi-write-i64 blas (BLAS_OFF_CAP) ncap)
+              narr))))))
+
+  ;; Empirically benchmarks up to 12 heuristic algorithms outside CUDA Graph capture; returns 1 iff >=1 succeeded.
+  (def- autotune-loop ((lt int) (op int) (ad int) (bd int) (cd int) (al int) (be int)
+                       (sb int) (sa int) (sc int) (ws int) (wsb int) (st int)
+                       (heur int) (ev0 int) (ev1 int) (i i64) (ntry i64) (best-ms f64) (found i64) (p-algo int)) -> i64 !ffi
+    (if (fx>= i ntry)
+      found
+      (let* ((h-ent (+ heur (fx* i 96)))
+             (h-st (ffi-read-i32 h-ent 72)))
+        (if (not (fx= h-st 0))
+          (autotune-loop lt op ad bd cd al be sb sa sc ws wsb st heur ev0 ev1 (fx+ i 1) ntry best-ms found p-algo)
+          (let ((r0 (cu/c-lt-matmul lt op al sb ad sa bd be sc cd sc cd h-ent ws wsb st)))
+            (if (not (fx= r0 0))
+              (autotune-loop lt op ad bd cd al be sb sa sc ws wsb st heur ev0 ev1 (fx+ i 1) ntry best-ms found p-algo)
+              (let* ((e0 (cu/cu-ev-rec ev0 st))
+                     (r1 (if (fx= e0 0) (cu/c-lt-matmul lt op al sb ad sa bd be sc cd sc cd h-ent ws wsb st) e0))
+                     (r2 (if (fx= r1 0) (cu/c-lt-matmul lt op al sb ad sa bd be sc cd sc cd h-ent ws wsb st) r1))
+                     (e1 (if (fx= r2 0) (cu/cu-ev-rec ev1 st) r2))
+                     (sr (if (fx= e1 0) (cu/cu-ev-sync ev1) e1))
+                     (mp (if (fx= sr 0) (cu/cu-ev-ms ev0 ev1) (cons 1 1.0e30)))
+                     (ok (and (fx= sr 0) (fx= (car mp) 0)))
+                     (ms (cdr mp))
+                     (better (and ok (or (fx= found 0) (f64< ms best-ms)))))
+                (if better (cu/c-memcpy p-algo h-ent 64))
+                (autotune-loop lt op ad bd cd al be sb sa sc ws wsb st heur ev0 ev1
+                               (fx+ i 1) ntry (if better ms best-ms) (if ok 1 found) p-algo))))))))
+
+  ;; Helper: sets up cuBLASLt descriptors & layouts, returning 0 iff every descriptor call succeeded.
+  (def- init-plan-descs ((tmp int) (m i64) (nv i64) (k i64) (dt i64) (hb i64)) -> i64 !ffi
+    (if (fx= dt 0)
+      (let* ((s0 (cu/c-lt-desc-new (+ tmp 24) (COMPUTE_32F) (CUDA_R_32F)))
+             (op (ffi-read-u64 tmp 24))
+             (s1 (if (and (fx= s0 0) (not (= op 0))) (cu/c-lt-desc-set op (DESC_TRANSA) tmp 4) 1))
+             (s2 (if (fx= s1 0) (cu/c-lt-desc-set op (DESC_TRANSB) (+ tmp 4) 4) s1))
+             (s3 (if (and (fx= s2 0) (not (fx= hb 0))) (cu/c-lt-desc-set op (DESC_EPILOGUE) (+ tmp 8) 4) s2))
+             (s4 (if (and (fx= s3 0) (not (fx= hb 0))) (cu/c-lt-desc-set op (DESC_BIAS_DT) (+ tmp 12) 4) s3))
+             (s5 (if (fx= s4 0) (cu/c-lt-lay-new (+ tmp 32) (CUDA_R_16BF) k nv k) s4))
+             (s6 (if (fx= s5 0) (cu/c-lt-lay-new (+ tmp 40) (CUDA_R_16BF) k m k) s5))
+             (s7 (if (fx= s6 0) (cu/c-lt-lay-new (+ tmp 48) (CUDA_R_16BF) nv m nv) s6)))
+        s7)
+      (let* ((s0 (cu/c-lt-desc-new (+ tmp 24) (COMPUTE_32I) (CUDA_R_32I)))
+             (op (ffi-read-u64 tmp 24))
+             (s1 (if (and (fx= s0 0) (not (= op 0))) (cu/c-lt-desc-set op (DESC_TRANSA) tmp 4) 1))
+             (s2 (if (fx= s1 0) (cu/c-lt-desc-set op (DESC_TRANSB) (+ tmp 4) 4) s1))
+             (s3 (if (fx= s2 0) (cu/c-lt-lay-new (+ tmp 32) (CUDA_R_8I) k nv k) s2))
+             (s4 (if (fx= s3 0) (cu/c-lt-lay-new (+ tmp 40) (CUDA_R_8I) k m k) s3))
+             (s5 (if (fx= s4 0) (cu/c-lt-lay-new (+ tmp 48) (CUDA_R_32I) nv m nv) s4)))
+        s5)))
+
+  ;; Creates, heuristically populates, autotunes, and publishes a plan in O(1) hash table only after verification.
+  (def- get-or-create-plan ((blas int) (m i64) (nv i64) (k i64) (dt i64) (hb i64)
+                            (sb int) (sa int) (sbias int) (sc int) (st int)) -> int !ffi
+    (let* ((arr (ffi-read-u64 blas (BLAS_OFF_PLANS)))
+           (cap (ffi-read-i64 blas (BLAS_OFF_CAP)))
+           (mask (fx- cap 1))
+           (slot0 (probe-plan arr mask (fxand (plan-hash m nv k dt hb) mask) m nv k dt hb)))
+      (if (not (fx= (ffi-read-i32 slot0 20) 0))
+        slot0
+        (let ((arr1 (ensure-plan-cap blas)))
+          (if (= arr1 0)
+            0
+            (let* ((cap1 (ffi-read-i64 blas (BLAS_OFF_CAP)))
+                   (mask1 (fx- cap1 1))
+                   (p (probe-plan arr1 mask1 (fxand (plan-hash m nv k dt hb) mask1) m nv k dt hb))
+                   (lt (ffi-read-u64 blas (BLAS_OFF_LT)))
+                   (ws (ffi-read-u64 blas (BLAS_OFF_WS)))
+                   (wsb (ffi-read-u64 blas (BLAS_OFF_WS_BYTES)))
+                   (tmp (ffi-alloc-buf 64))
+                   (heur (ffi-alloc-buf (fx* 16 96))))
+              (ffi-write-i32 p 0 m) (ffi-write-i32 p 4 nv) (ffi-write-i32 p 8 k)
+              (ffi-write-i32 p 12 dt) (ffi-write-i32 p 16 hb) (ffi-write-i32 p 20 2)
+              (ffi-write-i32 tmp 0 (CUBLAS_OP_T)) (ffi-write-i32 tmp 4 (CUBLAS_OP_N))
+              (ffi-write-i32 tmp 8 (EPI_BIAS)) (ffi-write-i32 tmp 12 (CUDA_R_16BF))
+              (ffi-write-u64 tmp 16 wsb) (ffi-write-u64 tmp 24 0) (ffi-write-u64 tmp 32 0)
+              (ffi-write-u64 tmp 40 0) (ffi-write-u64 tmp 48 0) (ffi-write-u64 tmp 56 0)
+              (let* ((drc (init-plan-descs tmp m nv k dt hb))
+                     (op (ffi-read-u64 tmp 24)) (ad (ffi-read-u64 tmp 32))
+                     (bd (ffi-read-u64 tmp 40)) (cd (ffi-read-u64 tmp 48)))
+                (ffi-write-u64 p 24 op) (ffi-write-u64 p 32 ad) (ffi-write-u64 p 40 bd) (ffi-write-u64 p 48 cd)
+                (if (and (fx= drc 0) (not (= op 0)) (not (= ad 0)) (not (= bd 0)) (not (= cd 0)))
+                  (let* ((prc (cu/c-lt-pref-new (+ tmp 56)))
+                         (pref (ffi-read-u64 tmp 56))
+                         (ret-b (ffi-alloc-buf 16)))
+                    (ffi-write-i32 ret-b 0 0)
+                    (if (and (fx= prc 0) (not (= pref 0)))
+                      (let* ((psr (cu/c-lt-pref-set pref (PREF_MAX_WS) (+ tmp 16) 8))
+                             (hst (if (fx= psr 0) (cu/c-lt-heur lt op ad bd cd cd pref 16 heur ret-b) psr))
+                             (nret (ffi-read-i32 ret-b 0))
+                             (cap-st (cu/cu-stream-capturing-state st)))
+                        (cu/c-lt-pref-del pref)
+                        (if (and (fx= hst 0) (fx> nret 0) (fx>= cap-st 0))
+                          (if (and (fx= cap-st 0) (not (= sa 0)) (not (= sb 0)) (not (= sc 0)))
+                            (let* ((ev0 (cu/cu-ev-new))
+                                   (ev1 (cu/cu-ev-new))
+                                   (brc (if (and (fx= dt 0) (not (fx= hb 0)) (not (= sbias 0)))
+                                          (progn (ffi-write-u64 ret-b 8 sbias)
+                                                 (cu/c-lt-desc-set op (DESC_BIAS_PTR) (+ ret-b 8) 8))
+                                          0)))
+                              (if (fx= dt 0)
+                                (progn (ffi-write-f32 ret-b 0 1.0) (ffi-write-f32 ret-b 4 0.0))
+                                (progn (ffi-write-i32 ret-b 0 1) (ffi-write-i32 ret-b 4 0)))
+                              (if (and (fx= brc 0) (not (= ev0 0)) (not (= ev1 0)))
+                                (let ((found (autotune-loop lt op ad bd cd ret-b (+ ret-b 4) sb sa sc ws wsb st heur ev0 ev1
+                                                            0 (if (fx< nret 12) nret 12) 1.0e30 0 (+ p 56))))
+                                  (if (not (fx= found 0)) (ffi-write-i32 p 20 1))))
+                              (cu/cu-ev-del ev0)
+                              (cu/cu-ev-del ev1))
+                            (if (fx= (ffi-read-i32 heur 72) 0)
+                              (progn (cu/c-memcpy (+ p 56) heur 64) (ffi-write-i32 p 20 1)))))))
+                    (ffi-free-buf ret-b 16))))
+              (ffi-free-buf heur (fx* 16 96))
+              (ffi-free-buf tmp 64)
+              (if (fx= (ffi-read-i32 p 20) 1)
+                (progn
+                  (ffi-write-i64 blas (BLAS_OFF_NPLANS) (fx+ (ffi-read-i64 blas (BLAS_OFF_NPLANS)) 1))
+                  p)
+                (let ((op0 (ffi-read-u64 p 24))
+                      (ad0 (ffi-read-u64 p 32))
+                      (bd0 (ffi-read-u64 p 40))
+                      (cd0 (ffi-read-u64 p 48)))
+                  (if (not (= op0 0)) (cu/c-lt-desc-del op0))
+                  (if (not (= ad0 0)) (cu/c-lt-lay-del ad0))
+                  (if (not (= bd0 0)) (cu/c-lt-lay-del bd0))
+                  (if (not (= cd0 0)) (cu/c-lt-lay-del cd0))
+                  (cu/c-memset p 0 (PLAN_BYTES))
+                  0))))))))
+
+  ;; Executes BF16->BF16 GEMM: C[m, nv] = A[m, k] @ B[nv, k]^T (+ bias[nv]); returns 0 on success.
+  (def ae-blas-gemm-bf16 ((blas int) (a int) (b int) (bias int) (c int)
+                          (m i64) (nv i64) (k i64) (st int)) -> i64 !ffi
+    (let* ((hb (if (= bias 0) 0 1))
+           (p (get-or-create-plan blas m nv k 0 hb b a bias c st)))
+      (if (or (= p 0) (not (fx= (ffi-read-i32 p 20) 1)))
+        1
+        (let ((sb (ffi-alloc-buf 16))
+              (lt (ffi-read-u64 blas (BLAS_OFF_LT)))
+              (ws (ffi-read-u64 blas (BLAS_OFF_WS)))
+              (wsb (ffi-read-u64 blas (BLAS_OFF_WS_BYTES)))
+              (op (ffi-read-u64 p 24))
+              (ad (ffi-read-u64 p 32))
+              (bd (ffi-read-u64 p 40))
+              (cd (ffi-read-u64 p 48)))
+          (let ((brc (if (not (fx= hb 0))
+                       (progn
+                         (ffi-write-u64 sb 8 bias)
+                         (cu/c-lt-desc-set op (DESC_BIAS_PTR) (+ sb 8) 8))
+                       0)))
+            (if (not (fx= brc 0))
+              (progn (ffi-free-buf sb 16) brc)
+              (progn
+                (ffi-write-f32 sb 0 1.0)
+                (ffi-write-f32 sb 4 0.0)
+                (let ((rc (cu/c-lt-matmul lt op sb b ad a bd (+ sb 4) c cd c cd (+ p 56) ws wsb st)))
+                  (ffi-free-buf sb 16)
+                  rc))))))))
+
+  ;; Executes W8A8 INT8->INT32 GEMM: C[m, nv] = A[m, k] @ B[nv, k]^T; returns 0 on success.
+  (def ae-blas-gemm-i8-i32 ((blas int) (a int) (b int) (c int)
+                            (m i64) (nv i64) (k i64) (st int)) -> i64 !ffi
+    (let ((p (get-or-create-plan blas m nv k 1 0 b a 0 c st)))
+      (if (or (= p 0) (not (fx= (ffi-read-i32 p 20) 1)))
+        1
+        (let ((sb (ffi-alloc-buf 8))
+              (lt (ffi-read-u64 blas (BLAS_OFF_LT)))
+              (ws (ffi-read-u64 blas (BLAS_OFF_WS)))
+              (wsb (ffi-read-u64 blas (BLAS_OFF_WS_BYTES)))
+              (op (ffi-read-u64 p 24))
+              (ad (ffi-read-u64 p 32))
+              (bd (ffi-read-u64 p 40))
+              (cd (ffi-read-u64 p 48)))
+          (ffi-write-i32 sb 0 1)
+          (ffi-write-i32 sb 4 0)
+          (let ((rc (cu/c-lt-matmul lt op sb b ad a bd (+ sb 4) c cd c cd (+ p 56) ws wsb st)))
+            (ffi-free-buf sb 8)
+            rc)))))
+
+  ;; Scans max(|bf16|) across row[0..k-1] using hoisted 4B scratch; returns -1.0 sentinel on any NaN/Inf.
+  (def- row-amax-bf16 ((row int) (j i64) (k i64) (am f64) (buf4 int)) -> f64 !ffi
+    (if (fx>= j k)
+      am
+      (let ((u (ffi-read-u16 row (fx* j 2))))
+        (if (fx= (fxand u 32640) 32640)
+          -1.0
+          (let* ((f (cu/ae-bf16-u16->f64-buf u buf4))
+                 (af (if (f64< f 0.0) (f64- 0.0 f) f)))
+            (row-amax-bf16 row (fx+ j 1) k (if (f64> af am) af am) buf4))))))
+
+  ;; Quantizes one BF16 row into symmetric int8 [-127, 127] using hoisted 4-byte scratch buf4.
+  (def- quant-row-i8 ((row int) (qrow int) (inv-sc f64) (j i64) (k i64) (buf4 int)) -> i64 !ffi
+    (if (fx>= j k)
+      0
+      (let* ((f (f64* (cu/ae-bf16-u16->f64-buf (ffi-read-u16 row (fx* j 2)) buf4) inv-sc))
+             (q0 (f64->int (if (f64< f 0.0) (f64- f 0.5) (f64+ f 0.5))))
+             (q1
+               (cond
+                 ((fx> q0 127) 127)
+                 ((fx< q0 -127) -127)
+                 (t q0))))
+        (ffi-write-u8 qrow j (fxand q1 255))
+        (quant-row-i8 row qrow inv-sc (fx+ j 1) k buf4))))
+
+  ;; Quantizes all N rows of host BF16 buffer into host int8 + f32 scale buffers; returns AE_ERR_NONFINITE on NaN/Inf.
+  (def- quant-all-rows ((hbf int) (hq int) (hs int) (n i64) (nv i64) (k i64) (buf4 int)) -> i64 !ffi
+    (if (fx>= n nv)
+      0
+      (let* ((row (+ hbf (fx* (fx* n k) 2)))
+             (qrow (+ hq (fx* n k)))
+             (am (row-amax-bf16 row 0 k 0.0 buf4)))
+        (if (f64< am 0.0)
+          (cu/AE_ERR_NONFINITE)
+          (let ((sc (if (f64> am 0.0) (f64/ am 127.0) 1.0))
+                (isc (if (f64> am 0.0) (f64/ 127.0 am) 0.0)))
+            (ffi-write-f32 hs (fx* n 4) sc)
+            (quant-row-i8 row qrow isc 0 k buf4)
+            (quant-all-rows hbf hq hs (fx+ n 1) nv k buf4))))))
+
+  ;; Quantizes matrix rows in bounded <=16 MiB chunks so arbitrarily large (>1 GiB) weights never OOM/trap.
+  (def- quant-chunks-loop ((d-w int) (dq int) (ds int) (row i64) (nv i64) (k i64)
+                           (chunk-rows i64) (hbf int) (hq int) (hs int) (buf4 int)) -> i64 !ffi
+    (if (fx>= row nv)
+      0
+      (let* ((rem (fx- nv row))
+             (nr (if (fx< rem chunk-rows) rem chunk-rows))
+             (nel (fx* nr k))
+             (src-off (* (* row k) 2))
+             (dst-off (* row k))
+             (sc-off (* row 4))
+             (r0 (cu/cu-dtoh hbf (+ d-w src-off) (fx* nel 2))))
+        (if (not (fx= r0 0))
+          (cu/AE_ERR_CUDA)
+          (let ((qrc (quant-all-rows hbf hq hs 0 nr k buf4)))
+            (if (not (fx= qrc 0))
+              qrc
+              (let ((r1 (cu/cu-htod (+ dq dst-off) hq nel))
+                    (r2 (cu/cu-htod (+ ds sc-off) hs (fx* nr 4))))
+                (if (or (not (fx= r1 0)) (not (fx= r2 0)))
+                  (cu/AE_ERR_CUDA)
+                  (quant-chunks-loop d-w dq ds (fx+ row nr) nv k chunk-rows hbf hq hs buf4)))))))))
+
+  ;; Per-output-channel symmetric INT8 weight quantization on host (BF16 GPU -> INT8 + f32 w_scale GPU).
+  ;; Enforces strict <= 16 MiB BF16 staging ceiling and rejects nonfinite weights cleanly; returns #(rc d_wq d_ws).
+  (def ae-quantize-bf16-weight-to-i8-gpu ((d-w int) (nv i64) (k i64)) -> (vec any) !ffi
+    (if (or (fx<= nv 0) (fx<= k 0) (fx> k 8388608))
+      (vec (cu/AE_ERR_OOM) 0 0)
+      (let* ((nk (* nv k))
+             (dq (cu/cu-alloc nk))
+             (ds (cu/cu-alloc (* nv 4))))
+        (if (or (= dq 0) (= ds 0))
+          (progn (cu/cu-free dq) (cu/cu-free ds) (vec (cu/AE_ERR_OOM) 0 0))
+          (let* ((max-r (fx/ 8388608 k))
+                 (cr0 (if (fx< max-r 1) 1 max-r))
+                 (cr (if (fx< nv cr0) nv cr0))
+                 (cn (fx* cr k))
+                 (hbf (ffi-alloc-buf (fx* cn 2)))
+                 (hq (ffi-alloc-buf cn))
+                 (hs (ffi-alloc-buf (fx* cr 4)))
+                 (buf4 (ffi-alloc-buf 4))
+                 (rc (quant-chunks-loop d-w dq ds 0 nv k cr hbf hq hs buf4)))
+            (ffi-free-buf buf4 4)
+            (ffi-free-buf hbf (fx* cn 2))
+            (ffi-free-buf hq cn)
+            (ffi-free-buf hs (fx* cr 4))
+            (if (not (fx= rc 0))
+              (progn (cu/cu-free dq) (cu/cu-free ds) (vec rc 0 0))
+              (vec (cu/AE_OK) dq ds))))))))

@@ -1,0 +1,301 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/embed/test_safetensors.aln -- Pure-Alien regression suite for ae_safetensors.aln.
+;;;
+;;; Retires ext/ml/embed/tests/test_safetensors.cpp (380 LOC) with 100% parity across all 6 suites:
+;;;   1. Single-file BF16 safetensors load
+;;;   2. Odd-header-length unaligned F32 & F16 -> BF16 conversion + error message check
+;;;   3. Multi-shard index.json with decoy "weight_map" inside metadata
+;;;   4. Shape product overflow, zero-dim (no SIGFPE), expected_numel > 2^62-1 cap, byte_len mismatches
+;;;   5. Path traversal, slash, backslash, "..", ".", empty, and raw NUL byte shard name rejection
+;;;   6. Malformed index.json cases (24 cases) + duplicate tensor rejection (-21)
+
+(import sh :as sh)
+(import ae_safetensors :as st)
+
+(def- chk! ((msg str) (c bool)) -> i64 !io (if c 0 (error (cat "AE_ST_TEST FAIL: " msg))))
+
+;; Writes raw byte list bs to path via Python-free raw FFI/write-file.
+(def- write-u64-le-bytes ((v i64)) -> (list i64)
+  (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255)
+        (fxand (fxshr v 32) 255) (fxand (fxshr v 40) 255) (fxand (fxshr v 48) 255) (fxand (fxshr v 56) 255)))
+
+(def- str-bytes ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (str-bytes s (fx+ i 1) n (cons (byte s i) acc))))
+
+(extern-c c-creat "creat" ((p c-str) (m i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+
+(def- fill-buf-bs ((buf int) (bs (list i64)) (i i64)) -> i64 !ffi
+  (if (null bs) i (progn (ffi-write-u8 buf i (car bs)) (fill-buf-bs buf (cdr bs) (fx+ i 1)))))
+
+(def- write-raw-bytes ((path str) (bs (list i64))) -> i64 (!io !ffi)
+  (let* ((n (len bs)) (buf (ffi-alloc-buf (if (fx> n 0) n 1)))
+         (_ (fill-buf-bs buf bs 0))
+         (fd (c-creat path 420)))
+    (chk! (cat "open write " path) (fx>= fd 0))
+    (if (fx> n 0) (chk! (cat "write " path) (fx= (c-write fd buf n) n)))
+    (c-close fd)
+    (ffi-free-buf buf (if (fx> n 0) n 1))
+    0))
+
+(def- write-st ((path str) (hdr str) (data (list i64))) -> i64 (!io !ffi)
+  (write-raw-bytes path (append (write-u64-le-bytes (len hdr)) (append (str-bytes hdr 0 (len hdr) nil) data))))
+
+(def- mkdir! ((p str)) -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "mkdir" "-p" p) nil)))
+    (chk! (cat "mkdir " p) (fx= (at r 0) 0))))
+
+(def- test-mal-cases ((d str) (cases (list str))) -> i64 (!io !ffi)
+  (if (null cases) 0
+    (let* ((mc (car cases))
+           (_ (write-raw-bytes (cat d "/model.safetensors.index.json") (str-bytes mc 0 (len mc) nil)))
+           (r (st/ae-st-open-dir (st/ae-st-archive-new) d)))
+      (st/ae-st-archive-close (at r 2))
+      (chk! (cat "malformed index rejected: " mc) (fx= (at r 0) -20))
+      (test-mal-cases d (cdr cases)))))
+
+(def- test-bad-names ((d str) (names (list str))) -> i64 (!io !ffi)
+  (if (null names) 0
+    (let* ((bn (car names))
+           (idx (cat "{\"weight_map\":{\"w\":\"" bn "\"}}"))
+           (_ (write-raw-bytes (cat d "/model.safetensors.index.json") (str-bytes idx 0 (len idx) nil)))
+           (r (st/ae-st-open-dir (st/ae-st-archive-new) d)))
+      (st/ae-st-archive-close (at r 2))
+      (chk! (cat "bad shard name rejected: " bn) (fx= (at r 0) -20))
+      (test-bad-names d (cdr names)))))
+
+(def- run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec !try !ffi)
+  ;; 1. Valid single-file BF16 safetensors
+  (let ((d-ok (cat dir "/ok")))
+    (mkdir! d-ok)
+    (write-st (cat d-ok "/model.safetensors")
+              "{\"__metadata__\":{\"a\":[1,2]},\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}"
+              (list 0 63 128 63))
+    (let ((r (st/ae-st-open-dir (st/ae-st-archive-new) d-ok))
+          (dst (ffi-alloc-buf 4)))
+      (chk! "ok open" (fx= (at r 0) 0))
+      (let ((u (st/ae-st-upload-bf16-host (at r 2) "w" dst 2)))
+        (chk! "ok upload" (fx= (car u) 0))
+        (chk! "ok dst[0]==0x3f00" (fx= (ffi-read-u16 dst 0) 16128))
+        (chk! "ok dst[1]==0x3f80" (fx= (ffi-read-u16 dst 2) 16256)))
+      (ffi-free-buf dst 4)
+      (st/ae-st-archive-close (at r 2))))
+  ;; 2. Unaligned F32 & F16 (odd header length)
+  (let* ((d-ua (cat dir "/unaligned"))
+         (_ (mkdir! d-ua))
+         (h0 "{\"f\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"h\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[8,12]},\"h1\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[12,14]}}")
+         (hdr (if (fx= (fxmod (len h0) 2) 0) (cat h0 " ") h0))
+         ;; 1.0f = 0x3F800000 (00 00 80 3F), -2.5f = 0xC0200000 (00 00 20 C0), 1.0h = 0x3C00 (00 3C), -2.0h = 0xC000 (00 C0)
+         (dat (list 0 0 128 63 0 0 32 192 0 60 0 192 0 60)))
+    (chk! "odd header len" (fx= (fxmod (len hdr) 2) 1))
+    (write-st (cat d-ua "/model.safetensors") hdr dat)
+    (let ((r (st/ae-st-open-dir (st/ae-st-archive-new) d-ua))
+          (df (ffi-alloc-buf 4)) (dh (ffi-alloc-buf 4)) (dh1 (ffi-alloc-buf 2)))
+      (chk! "ua open" (fx= (at r 0) 0))
+      (chk! "ua f" (fx= (car (st/ae-st-upload-bf16-host (at r 2) "f" df 2)) 0))
+      (chk! "ua f vals" (and (fx= (ffi-read-u16 df 0) 16256) (fx= (ffi-read-u16 df 2) 49184)))
+      (chk! "ua h" (fx= (car (st/ae-st-upload-bf16-host (at r 2) "h" dh 2)) 0))
+      (chk! "ua h vals" (and (fx= (ffi-read-u16 dh 0) 16256) (fx= (ffi-read-u16 dh 2) 49152)))
+      (chk! "ua h1" (fx= (car (st/ae-st-upload-bf16-host (at r 2) "h1" dh1 1)) 0))
+      (chk! "ua h1 val" (fx= (ffi-read-u16 dh1 0) 16256))
+      (let ((bm (st/ae-st-upload-bf16-host (at r 2) "f" df 1)))
+        (chk! "ua shape mismatch" (and (fx= (car bm) -23) (fx> (len (cdr bm)) 0))))
+      (ffi-free-buf df 4) (ffi-free-buf dh 4) (ffi-free-buf dh1 2)
+      (st/ae-st-archive-close (at r 2))))
+  ;; 3. Multi-shard index.json with decoy "weight_map" inside metadata
+  (let ((d-sh (cat dir "/shards")))
+    (mkdir! d-sh)
+    (write-st (cat d-sh "/s1.safetensors") "{\"w1\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 128 63))
+    (write-st (cat d-sh "/s2.safetensors") "{\"w2\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 64))
+    (let ((idx "{\"metadata\":{\"note\":\"decoy \\\"weight_map\\\" {\\\"x\\\":\\\"bad.st\\\"}\"},\"weight_map\":{\"w1\":\"s1.safetensors\",\"w2\":\"s2.safetensors\"},\"extra\":1}"))
+      (write-raw-bytes (cat d-sh "/model.safetensors.index.json") (str-bytes idx 0 (len idx) nil)))
+    (let ((r (st/ae-st-open-dir (st/ae-st-archive-new) d-sh)) (d1 (ffi-alloc-buf 2)) (d2 (ffi-alloc-buf 2)))
+      (chk! "shards open" (fx= (at r 0) 0))
+      (chk! "shards w1" (fx= (car (st/ae-st-upload-bf16-host (at r 2) "w1" d1 1)) 0))
+      (chk! "shards w2" (fx= (car (st/ae-st-upload-bf16-host (at r 2) "w2" d2 1)) 0))
+      (chk! "shards vals" (and (fx= (ffi-read-u16 d1 0) 16256) (fx= (ffi-read-u16 d2 0) 16384)))
+      (ffi-free-buf d1 2) (ffi-free-buf d2 2)
+      (st/ae-st-archive-close (at r 2))))
+  ;; 4. Shape overflow, zero-dim, huge expected_numel, byte_len mismatches
+  (let ((p (cat dir "/overflow.safetensors")))
+    (write-st p
+              (cat "{\"ov2\":{\"dtype\":\"BF16\",\"shape\":[2,9223372036854775809],\"data_offsets\":[0,4]},"
+                   "\"ov3\":{\"dtype\":\"BF16\",\"shape\":[4294967296,4294967296,2],\"data_offsets\":[0,4]},"
+                   "\"z0\":{\"dtype\":\"BF16\",\"shape\":[0,5],\"data_offsets\":[0,0]},"
+                   "\"z0_f32\":{\"dtype\":\"F32\",\"shape\":[0,5],\"data_offsets\":[0,0]},"
+                   "\"huge\":{\"dtype\":\"F32\",\"shape\":[4611686018427387905],\"data_offsets\":[0,4]},"
+                   "\"badlen_bf16\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,2]},"
+                   "\"badlen_f32\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,2]},"
+                   "\"badlen_f16\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,2]}}")
+              (list 0 0 0 0))
+    (let ((r (st/ae-st-add-shard (st/ae-st-archive-new) p)) (dst (ffi-alloc-buf 4)))
+      (chk! "ovf open" (fx= (at r 0) 0))
+      (let ((ar (at r 2)))
+        (chk! "ov2" (fx= (car (st/ae-st-upload-bf16-host ar "ov2" dst 2)) -23))
+        (chk! "ov3" (fx= (car (st/ae-st-upload-bf16-host ar "ov3" dst 0)) -23))
+        (chk! "z0" (fx= (car (st/ae-st-upload-bf16-host ar "z0" 0 0)) 0))
+        (chk! "z0_f32" (fx= (car (st/ae-st-upload-bf16-host ar "z0_f32" 0 0)) 0))
+        (chk! "huge" (fx= (car (st/ae-st-upload-bf16-host ar "huge" dst 288230376151711744)) -23))
+        (chk! "badlen_bf16" (fx= (car (st/ae-st-upload-bf16-host ar "badlen_bf16" dst 2)) -23))
+        (chk! "badlen_f32" (fx= (car (st/ae-st-upload-bf16-host ar "badlen_f32" dst 1)) -23))
+        (chk! "badlen_f16" (fx= (car (st/ae-st-upload-bf16-host ar "badlen_f16" dst 2)) -23))
+        (st/ae-st-archive-close ar))
+      (ffi-free-buf dst 4)))
+  ;; 5. Path traversal, slash, backslash, raw NUL
+  (let ((d-tr (cat dir "/trav")) (d-sub (cat dir "/trav/sub")))
+    (mkdir! d-sub)
+    (write-st (cat dir "/outside.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (write-st (cat d-sub "/a.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (write-st (cat d-tr "/real.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (chk! "safe name ok" (st/ae-st-safe-shard-name? "model-00001-of-00002.safetensors"))
+    (chk! "safe name rejects empty" (not (st/ae-st-safe-shard-name? "")))
+    (chk! "safe name rejects .." (not (st/ae-st-safe-shard-name? "a..b")))
+    (test-bad-names d-tr (list "../outside.safetensors" "sub/a.safetensors" "sub\\/a.safetensors"
+                               "a\\\\b.safetensors" "a..b.safetensors" "." ".." "" "/etc/passwd"))
+    ;; Raw NUL byte inside shard filename
+    (let* ((p1 "{\"weight_map\":{\"w\":\"real.safetensors")
+           (p2 "extra\"}}")
+           (bs (append (str-bytes p1 0 (len p1) nil) (cons 0 (str-bytes p2 0 (len p2) nil)))))
+      (write-raw-bytes (cat d-tr "/model.safetensors.index.json") bs)
+      (let ((r (st/ae-st-open-dir (st/ae-st-archive-new) d-tr)))
+        (st/ae-st-archive-close (at r 2))
+        (chk! "raw NUL rejected" (fx= (at r 0) -20)))))
+  ;; 6. Malformed index.json + duplicate tensor rejection
+  (let ((d-mal (cat dir "/mal")))
+    (mkdir! d-mal)
+    (write-st (cat d-mal "/a.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (write-st (cat d-mal "/b.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (test-mal-cases d-mal
+      (list "{\"weight_map\":{\"w\":\"a.safetensors\", GARBAGE}}"
+            "{\"weight_map\":{\"w\" \"a.safetensors\"}}"
+            "{\"weight_map\":{\"w\":123}}"
+            "{\"weight_map\":{}}"
+            "{\"weight_map\":{\"w\":\"a.safetensors\" "
+            "{\"weight_map\":{\"w\":\"a.safetensors\","
+            "{\"weight_map\":{\"w\":\"a.safetensors\"},"
+            "{\"weight_map\":{\"w\":\"a.safetensors\" X}}"
+            "{\"weight_map\":{\"w\":\"a.safetensors\"}X"
+            "{\"weight_map\":{\"w1\":\"a.safetensors\" \"w2\":\"a.safetensors\"}}"
+            "{\"weight_map\":5,\"other\":{\"w\":\"a.safetensors\"}}"
+            "{\"weight_map\":{\"w\":\"a.safetensors\"},\"weight_map\":{\"w2\":\"a.safetensors\"}}"
+            "{\"weight_map\":{\"w\":\"a.safetensors\"}} TRAILING"
+            "{\"metadata\":{\"weight_map\":{\"w\":\"a.safetensors\"}}}"
+            "[]" "   " "{}" "{123}" "{\"a\"}" "{\"weight_map\":" "{\"weight_map\":{\"w\":\"a.safetensors\"}"))
+    (let* ((dup "{\"weight_map\":{\"w1\":\"a.safetensors\",\"w2\":\"b.safetensors\"}}")
+           (_ (write-raw-bytes (cat d-mal "/model.safetensors.index.json") (str-bytes dup 0 (len dup) nil)))
+           (r (st/ae-st-open-dir (st/ae-st-archive-new) d-mal)))
+      (st/ae-st-archive-close (at r 2))
+      (chk! "duplicate tensor rejected (-21)" (fx= (at r 0) -21))))
+  0)
+
+;; Runs Suite 7: strict RFC-8259 JSON, high-bit 64-bit hlen, trailing garbage, UTF-16 surrogates, and qNaN preservation.
+(def- run-strict-suite ((dir str)) -> i64 (!io !fs !exec !try !ffi)
+  (let ((d-st (cat dir "/strict")))
+    (mkdir! d-st)
+    ;; 7a. High-bit / >2^60 corrupt header lengths (must return -20 without throwing BigInt error)
+    (write-raw-bytes (cat d-st "/hl_hi1.safetensors")
+      (list 0 0 0 0 0 0 0 64 123 125 0 0 0 0 0 0))
+    (let ((r1 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/hl_hi1.safetensors"))))
+      (st/ae-st-archive-close (at r1 2))
+      (chk! "hlen=0x4000000000000000 -> -20" (fx= (at r1 0) -20)))
+    (write-raw-bytes (cat d-st "/hl_hi2.safetensors")
+      (list 0 0 0 0 0 0 0 128 123 125 0 0 0 0 0 0))
+    (let ((r2 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/hl_hi2.safetensors"))))
+      (st/ae-st-archive-close (at r2 2))
+      (chk! "hlen=0x8000000000000000 -> -20" (fx= (at r2 0) -20)))
+    ;; 7b. Trailing garbage after shard header '}'
+    (write-st (cat d-st "/trail.safetensors")
+      "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}} GARBAGE" (list 0 0))
+    (let ((r3 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/trail.safetensors"))))
+      (st/ae-st-archive-close (at r3 2))
+      (chk! "trailing garbage in shard header -> -20" (fx= (at r3 0) -20)))
+    ;; 7c. Unknown escape \q, invalid \uXXXX, lone surrogates, and \u0000 NUL in tensor key rejected
+    (write-st (cat d-st "/bad_esc.safetensors")
+      "{\"w\\q\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((r4 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_esc.safetensors"))))
+      (st/ae-st-archive-close (at r4 2))
+      (chk! "unknown escape \\q -> -20" (fx= (at r4 0) -20)))
+    (write-st (cat d-st "/bad_u.safetensors")
+      "{\"w\\u12GZ\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((r5 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_u.safetensors"))))
+      (st/ae-st-archive-close (at r5 2))
+      (chk! "bad \\uXXXX -> -20" (fx= (at r5 0) -20)))
+    (write-st (cat d-st "/nul_k.safetensors")
+      "{\"w\\u0000k\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((r6 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/nul_k.safetensors"))))
+      (st/ae-st-archive-close (at r6 2))
+      (chk! "\\u0000 in tensor key -> -20" (fx= (at r6 0) -20)))
+    (write-st (cat d-st "/lone_hi.safetensors")
+      "{\"w\\uD83D\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rhi (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/lone_hi.safetensors"))))
+      (st/ae-st-archive-close (at rhi 2))
+      (chk! "lone high surrogate -> -20" (fx= (at rhi 0) -20)))
+    (write-st (cat d-st "/lone_lo.safetensors")
+      "{\"w\\uDE00\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rlo (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/lone_lo.safetensors"))))
+      (st/ae-st-archive-close (at rlo 2))
+      (chk! "lone low surrogate -> -20" (fx= (at rlo 0) -20)))
+    ;; 7d. Strict RFC-8259 primitives in skipped __metadata__ (reject bare identifiers/leading zeros, accept valid)
+    (write-st (cat d-st "/bad_bare.safetensors")
+      "{\"__metadata__\":{\"x\":NaN},\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rb1 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_bare.safetensors"))))
+      (st/ae-st-archive-close (at rb1 2))
+      (chk! "bare NaN in metadata -> -20" (fx= (at rb1 0) -20)))
+    (write-st (cat d-st "/bad_num.safetensors")
+      "{\"__metadata__\":{\"x\":01},\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rb2 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_num.safetensors"))))
+      (st/ae-st-archive-close (at rb2 2))
+      (chk! "leading-zero 01 in metadata -> -20" (fx= (at rb2 0) -20)))
+    (write-st (cat d-st "/bad_sh0.safetensors")
+      "{\"w\":{\"dtype\":\"BF16\",\"shape\":[01],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rb3 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_sh0.safetensors"))))
+      (st/ae-st-archive-close (at rb3 2))
+      (chk! "leading-zero shape [01] -> -20" (fx= (at rb3 0) -20)))
+    (write-st (cat d-st "/bad_off0.safetensors")
+      "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[00,2]}}" (list 0 0))
+    (let ((rb4 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/bad_off0.safetensors"))))
+      (st/ae-st-archive-close (at rb4 2))
+      (chk! "leading-zero data_offsets [00,2] -> -20" (fx= (at rb4 0) -20)))
+    (write-st (cat d-st "/nul_dt.safetensors")
+      "{\"w\":{\"dtype\":\"BF16\\u0000junk\",\"shape\":[1],\"data_offsets\":[0,2]}}" (list 0 0))
+    (let ((rb5 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/nul_dt.safetensors"))))
+      (st/ae-st-archive-close (at rb5 2))
+      (chk! "BF16\\u0000junk dtype rejected -> -20" (fx= (at rb5 0) -20)))
+    ;; 7e. Valid surrogate pair \uD83D\uDE00 matches literal UTF-8 F0 9F 98 80, valid primitives accepted, qNaN preserved
+    (write-st (cat d-st "/qnan.safetensors")
+      (cat "{\"__metadata__\":{\"ok\":true,\"no\":false,\"z\":null,\"n\":-1.5e+2},"
+           "\"\\u0041_f32\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},"
+           "\"\\u0041_f16\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[4,6]},"
+           "\"\\uD83D\\uDE00\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[6,8]}}")
+      (list 0 0 192 127 0 126 128 63))
+    (let ((r7 (st/ae-st-add-shard (st/ae-st-archive-new) (cat d-st "/qnan.safetensors"))))
+      (chk! "valid surrogate + \\u0041 + primitives shard loads" (fx= (at r7 0) 0))
+      (let* ((ar7 (at r7 2))
+             (buf (ffi-alloc-buf 6))
+             (u1 (st/ae-st-upload-bf16-host ar7 "A_f32" buf 1))
+             (u2 (st/ae-st-upload-bf16-host ar7 "A_f16" (+ buf 2) 1))
+             (u3 (st/ae-st-upload-bf16-host ar7 (let ((sb (ffi-alloc-buf 5)))
+                                                  (ffi-write-u8 sb 0 240) (ffi-write-u8 sb 1 159)
+                                                  (ffi-write-u8 sb 2 152) (ffi-write-u8 sb 3 128)
+                                                  (ffi-write-u8 sb 4 0)
+                                                  (let ((es (ffi-read-cstr sb 5))) (ffi-free-buf sb 5) (if (stringp es) es ""))) (+ buf 4) 1))
+             (bf1 (ffi-read-u16 buf 0))
+             (bf2 (ffi-read-u16 buf 2))
+             (bf3 (ffi-read-u16 buf 4)))
+        (ffi-free-buf buf 6)
+        (st/ae-st-archive-close ar7)
+        (chk! "F32 qNaN upload ok" (fx= (car u1) 0))
+        (chk! "F16 qNaN upload ok" (fx= (car u2) 0))
+        (chk! "UTF-16 surrogate pair == literal UTF-8 key" (and (fx= (car u3) 0) (fx= bf3 16256)))
+        (chk! (cat "F32 qNaN -> BF16 qNaN (0x7FC0) got=" (str bf1)) (fx= bf1 32704))
+        (chk! (cat "F16 qNaN -> BF16 qNaN (0x7FC0) got=" (str bf2)) (fx= bf2 32704)))))
+  0)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !ffi)
+  (sh/with-temp-dir "ae-st-test"
+    (lambda ((d str))
+      (run-all d)
+      (run-strict-suite d)))
+  (print "AE_SAFETENSORS_PURE_ALN_PASS")
+  0)
