@@ -196,8 +196,448 @@
                        r2))
                  (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3))
                  (r5 (if (fx= r4 0) (run-r2-whitebox root wd cc hc-obj) r4))
-                 (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5)))
-            r6))))))
+                 (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5))
+                 (r7 (if (fx= r6 0) (run-wave5a-fence-check root wd cc hc-obj) r6))
+                 (r8 (if (fx= r7 0) (run-wave5a-wipe-check root wd cc hc-obj) r7)))
+            r8))))))
+
+;; Build Pure-Alien C-ABI driver source verifying adm_store_destroy_name no-valid-slot durability gating.
+(def- wave5a-store-drv-src () -> str
+  (cat "(extern-c c-init \"adm_store_init\" ((st c-ptr) (root c-ptr) (cont c-ptr)) -> i32)\n"
+       "(extern-c c-fini \"adm_store_destroy\" ((st c-ptr)) -> void)\n"
+       "(extern-c c-rst \"adm_store_reset_faults\" ((st c-ptr)) -> void)\n"
+       "(extern-c c-create \"adm_store_create_edition\"\n"
+       "  ((st c-ptr) (nm c-ptr) (dm u32) (dc u32) (hb u64) (cf c-ptr) (oid c-ptr) (ocap u64)) -> i32)\n"
+       "(extern-c c-destroy \"adm_store_destroy_name\" ((st c-ptr) (nm c-ptr)) -> i32)\n"
+       "(extern-c c-enc \"adm_encode_name\" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)\n"
+       "(extern-c c-crc \"adm_crc32c\" ((p c-ptr) (n u64)) -> u32)\n"
+       "(extern-c c-admd \"adm_admd_decode\" ((b c-ptr) (n u64) (eid c-ptr) (enm c-ptr) (out c-ptr)) -> i32)\n"
+       "(extern-c c-unlink \"unlink\" ((p c-ptr)) -> i32)\n"
+       "(def- wr-bytes ((p int) (off i64) (s str) (i i64)) -> i64 !ffi\n"
+       "  (if (fx>= i (len s)) (progn (ffi-write-u8 p (fx+ off i) 0) (len s))\n"
+       "    (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (wr-bytes p off s (fx+ i 1)))))\n"
+       "(def- mk-cstr ((s str)) -> int !ffi\n"
+       "  (let ((p (ffi-alloc-buf (fx+ (len s) 1)))) (wr-bytes p 0 s 0) p))\n"
+       "(def- rd-cstr-loop ((p int) (i i64) (sb !strbuf)) -> str !ffi\n"
+       "  (let ((b (ffi-read-u8 p i)))\n"
+       "    (if (fx= b 0) (strbuf-to-str sb) (rd-cstr-loop p (fx+ i 1) (strbuf-push-byte! sb b)))))\n"
+       "(def- find-flt ((p int) (off i64)) -> i64 !ffi\n"
+       "  (cond ((fx>= off 131000) -1)\n"
+       "        ((and (fx= (ffi-read-i32 p off) -1) (fx= (ffi-read-i64 p (fx+ off 8)) -1)) off)\n"
+       "        (t (find-flt p (fx+ off 4)))))\n"
+       "(def- make-ed ((st int) (flt i64) (root str) (nm str)) -> str (!io !fs !ffi)\n"
+       "  (let* ((gen (ffi-alloc-buf 84)) (lg (ffi-alloc-buf 36)) (m0 (ffi-alloc-buf 65536))\n"
+       "         (cf (ffi-alloc-buf 48)) (eid (ffi-alloc-buf 32)) (enm (ffi-alloc-buf 256))\n"
+       "         (pnm (mk-cstr nm)))\n"
+       "    (wr-bytes gen 0 \"ADMS\" 0) (wr-bytes lg 0 \"ADML\" 0) (wr-bytes m0 0 \"ADMN\" 0)\n"
+       "    (ffi-write-i32 m0 4 1) (ffi-write-i64 m0 8 1) (ffi-write-u8 m0 16 2) (ffi-write-u8 m0 17 1)\n"
+       "    (ffi-write-i64 m0 24 1048576) (ffi-write-i32 m0 65532 (c-crc m0 65532))\n"
+       "    (ffi-write-i64 cf 0 gen) (ffi-write-i64 cf 8 84) (ffi-write-i64 cf 16 lg)\n"
+       "    (ffi-write-i64 cf 24 36) (ffi-write-i64 cf 32 m0) (ffi-write-i64 cf 40 65536)\n"
+       "    (ffi-write-i32 st flt 2)\n"
+       "    (let* ((rc (c-create st pnm 2 1 1048576 cf eid 32)) (_e (c-enc pnm enm 256))\n"
+       "           (eds (rd-cstr-loop eid 0 (strbuf-new 24))) (ens (rd-cstr-loop enm 0 (strbuf-new 64)))\n"
+       "           (dir (cat root \"/\" ens \"/ed-\" eds))\n"
+       "           (pm0 (mk-cstr (cat dir \"/manifest.0\"))) (pm1 (mk-cstr (cat dir \"/manifest.1\"))))\n"
+       "      (c-unlink pm0) (c-unlink pm1)\n"
+       "      (ffi-free-buf pm0 (fx+ (len (cat dir \"/manifest.0\")) 1))\n"
+       "      (ffi-free-buf pm1 (fx+ (len (cat dir \"/manifest.1\")) 1))\n"
+       "      (ffi-free-buf gen 84) (ffi-free-buf lg 36) (ffi-free-buf m0 65536)\n"
+       "      (ffi-free-buf cf 48) (ffi-free-buf eid 32) (ffi-free-buf enm 256)\n"
+       "      (ffi-free-buf pnm (fx+ (len nm) 1))\n"
+       "      (if (fx= rc 0) (cat ens \"|\" eds) \"\"))))\n"
+       "(def main () -> i64 (!io !fs !fs-ro !ffi)\n"
+       "  (let* ((args (cdr (sys-argv))) (root (car args))\n"
+       "         (st (ffi-alloc-buf 131072)) (pr (mk-cstr root))\n"
+       "         (_r (c-rst st)) (flt (find-flt st 0))\n"
+       "         (rc0 (c-init st pr pr)))\n"
+       "    (if (or (fx< flt 0) (not (fx= rc0 0)))\n"
+       "      (progn (print-err \"[FAIL] wave5a_store_drv init\") (ffi-free-buf st 131072) (ffi-free-buf pr (fx+ (len root) 1)) 1)\n"
+       "      (let* ((i1 (make-ed st flt root \"ns_none\")) (i2 (make-ed st flt root \"ns_term\"))\n"
+       "             (sep (string-find i1 \"|\" 0)) (en1 (sub i1 0 sep)) (ed1 (sub i1 (fx+ sep 1) (len i1)))\n"
+       "             (dpath (cat root \"/\" en1 \"/ed-\" ed1 \"/.destroying\"))\n"
+       "             (_wt (write-file dpath \"TORN\"))\n"
+       "             (pn1 (mk-cstr \"ns_none\")) (pn2 (mk-cstr \"ns_term\")) (pm (mk-cstr \".created\"))\n"
+       "             (_s0 (ffi-write-i32 st flt 0)) (rc-none (c-destroy st pn1))\n"
+       "             (torn-ok (equal (read-file dpath) \"TORN\"))\n"
+       "             (_s1 (ffi-write-i32 st flt 1)) (rc-term (c-destroy st pn2))\n"
+       "             (_s2 (ffi-write-i32 st flt 2))\n"
+       "             (_f0 (ffi-write-i32 st (fx+ flt 160) 7)) (_f1 (ffi-write-i64 st (fx+ flt 168) pm))\n"
+       "             (_f2 (ffi-write-u8 st (fx+ flt 184) 1)) (rc-pow-stop (c-destroy st pn1))\n"
+       "             (dbytes (read-file dpath)) (dbuf (ffi-alloc-buf (fx+ (len dbytes) 1)))\n"
+       "             (_wd (wr-bytes dbuf 0 dbytes 0)) (peid (mk-cstr ed1)) (penm (mk-cstr en1))\n"
+       "             (drec (ffi-alloc-buf 300)) (rc-dec (c-admd dbuf (len dbytes) peid penm drec))\n"
+       "             (dmode (ffi-read-u8 drec 0)) (dcls (ffi-read-u8 drec 1))\n"
+       "             (_rst (c-rst st)) (_s3 (ffi-write-i32 st flt 2)) (rc-fin (c-destroy st pn1))\n"
+       "             (ok (and (fx= rc-none -8) torn-ok (fx= rc-term 0) (fx= rc-pow-stop -7)\n"
+       "                      (fx= rc-dec 0) (fx= dmode 2) (fx= dcls 2) (fx= rc-fin 0))))\n"
+       "        (c-fini st) (ffi-free-buf st 131072) (ffi-free-buf pr (fx+ (len root) 1))\n"
+       "        (ffi-free-buf pn1 8) (ffi-free-buf pn2 8) (ffi-free-buf pm 9)\n"
+       "        (ffi-free-buf dbuf (fx+ (len dbytes) 1)) (ffi-free-buf peid (fx+ (len ed1) 1))\n"
+       "        (ffi-free-buf penm (fx+ (len en1) 1)) (ffi-free-buf drec 300)\n"
+       "        (if ok (progn (print \"[PASS] wave5a_store_drv\") 0)\n"
+       "          (progn (print-err (cat \"[FAIL] wave5a_store_drv \" (str rc-none) \":\" (str rc-term) \":\" (str dcls))) 1))))))\n"))
+
+;; Compile and run Pure-Alien C-ABI regression driver for adm_store_destroy_name no-valid-slot gating.
+(def- run-wave5a-store-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (drv-aln (sh/path-join wd "wave5a_store_drv.aln"))
+         (drv-obj (sh/path-join wd "wave5a_store_drv.o"))
+         (drv-exe (sh/path-join wd "wave5a_store_drv"))
+         (sroot (sh/path-join wd "wave5a_store_root"))
+         (_mk (sh/mkdir-p sroot))
+         (_w (write-file drv-aln (wave5a-store-drv-src)))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2"
+                                 "--out-obj" drv-obj "--file" drv-aln) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] wave5a_store_drv compile: " (at rc1 2))) 1)
+      (let* ((asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+             (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+             (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+             (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         drv-obj hc-obj))
+             (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
+             (rc2 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] wave5a_store_drv link: " (at rc2 2))) 1)
+          (let* ((env (if (eq (car p-asan) 'ok)
+                        (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                              (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                        nil))
+                 (rr (sh/exec-env env (list drv-exe sroot) nil)))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_store_drv"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] wave5a_store_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
+;; Build Pure-Alien C-ABI driver source verifying open_teardown_db frees scratch_buf & pending_pump_resp under ASan/LSan.
+(def- wave5a-fence-drv-src () -> str
+  (cat "(extern-c c-sh-new \"adm_shell_create\" ((cfg c-ptr) (out c-ptr)) -> i32)\n"
+       "(extern-c c-sh-del \"adm_shell_destroy\" ((sh c-ptr)) -> i32)\n"
+       "(extern-c c-sh-st \"adm_shell_store\" ((sh c-ptr)) -> c-ptr)\n"
+       "(extern-c c-rst \"adm_store_reset_faults\" ((st c-ptr)) -> void)\n"
+       "(extern-c c-create \"adm_db_create\"\n"
+       "  ((sh c-ptr) (nm c-ptr) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)\n"
+       "(extern-c c-open \"adm_db_open\"\n"
+       "  ((sh c-ptr) (nm c-ptr) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)\n"
+       "(extern-c c-write \"adm_db_write_raw\"\n"
+       "  ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)\n"
+       "(extern-c c-close \"adm_db_close\" ((db c-ptr)) -> i32)\n"
+       "(extern-c c-destroy \"adm_db_destroy\" ((sh c-ptr) (nm c-ptr)) -> i32)\n"
+       "(extern-c c-crc \"adm_crc32c\" ((p c-ptr) (n u64)) -> u32)\n"
+       "(extern-c c-mi2 \"mallinfo2\" ((out c-ptr)) -> c-ptr)\n"
+       "(def- uordblks ((mi int)) -> i64 !ffi (c-mi2 mi) (ffi-read-i64 mi 56))\n"
+       "(def- wr-cstr ((p int) (off i64) (s str) (i i64)) -> i64 !ffi\n"
+       "  (if (fx>= i (len s)) (progn (ffi-write-u8 p (fx+ off i) 0) (len s))\n"
+       "    (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (wr-cstr p off s (fx+ i 1)))))\n"
+       "(def- mk-cstr ((s str)) -> int !ffi\n"
+       "  (let ((p (ffi-alloc-buf (fx+ (len s) 1)))) (wr-cstr p 0 s 0) p))\n"
+       "(def- put-u8 ((b int) (n i64) (v i64)) -> i64 !ffi (ffi-write-u8 b n v) (fx+ n 1))\n"
+       "(def- put-u32 ((b int) (n i64) (v i64)) -> i64 !ffi (ffi-write-i32 b n v) (fx+ n 4))\n"
+       "(def- put-i64 ((b int) (n i64) (v i64)) -> i64 !ffi (ffi-write-i64 b n v) (fx+ n 8))\n"
+       "(def- mv-list ((b int) (n i64) (c i64)) -> i64 !ffi (put-u32 b (put-u8 b n 7) c))\n"
+       "(def- mv-bool ((b int) (n i64) (v bool)) -> i64 !ffi (put-u8 b n (if v 2 1)))\n"
+       "(def- mv-int ((b int) (n i64) (v i64)) -> i64 !ffi (put-i64 b (put-u8 b n 3) v))\n"
+       "(def- mv-str-lp ((b int) (n i64) (s str) (i i64)) -> i64 !ffi\n"
+       "  (if (fx>= i (len s)) n (mv-str-lp b (put-u8 b n (byte s i)) s (fx+ i 1))))\n"
+       "(def- mv-str ((b int) (n i64) (s str)) -> i64 !ffi (mv-str-lp b (put-u32 b (put-u8 b n 5) (len s)) s 0))\n"
+       "(def- mv-col ((b int) (n i64) (cid i64) (nm str) (ty i64)) -> i64 !ffi\n"
+       "  (let* ((n (mv-list b n 9)) (n (mv-int b n cid)) (n (mv-str b n nm)) (n (mv-int b n ty))\n"
+       "         (n (mv-bool b n nil)) (n (mv-bool b n nil)) (n (mv-int b n 0))\n"
+       "         (n (mv-bool b n nil)) (n (mv-int b n 0))) (mv-int b n 0)))\n"
+       "(def- finish-admq ((b int) (op i64) (end i64)) -> i64 !ffi\n"
+       "  (let ((tot (fx+ end 4)))\n"
+       "    (ffi-write-u8 b 0 65) (ffi-write-u8 b 1 68) (ffi-write-u8 b 2 77) (ffi-write-u8 b 3 81)\n"
+       "    (ffi-write-i32 b 4 1) (ffi-write-i32 b 8 tot) (ffi-write-i32 b 12 op)\n"
+       "    (ffi-write-i32 b end (c-crc b end)) tot))\n"
+       "(def- build-create ((b int)) -> i64 !ffi\n"
+       "  (let* ((n (mv-list b 16 9)) (n (mv-list b n 1)) (n (mv-list b n 7)) (n (mv-int b n 1))\n"
+       "         (n (mv-str b n \"items\")) (n (mv-int b n 1)) (n (mv-str b n \"id\"))\n"
+       "         (n (mv-int b n 0)) (n (mv-int b n 0)) (n (mv-list b n 3))\n"
+       "         (n (mv-col b n 1 \"id\" 0)) (n (mv-col b n 2 \"title\" 3)) (n (mv-col b n 3 \"rank\" 0))\n"
+       "         (n (mv-int b n 1)) (n (mv-int b n 2)) (n (mv-int b n 2)) (n (mv-int b n 8388608))\n"
+       "         (n (mv-int b n 0)) (n (mv-int b n 1)) (n (put-u32 b (put-u8 b n 6) 8))\n"
+       "         (n (put-i64 b n 578437695752307201)) (n (mv-int b n 1)))\n"
+       "    (finish-admq b 1 n)))\n"
+       "(def- build-write ((b int) (pk i64)) -> i64 !ffi\n"
+       "  (let* ((n (mv-list b 16 2)) (n (mv-list b n 1)) (n (mv-list b n 3)) (n (mv-int b n 1))\n"
+       "         (n (mv-int b n 1)) (n (mv-list b n 2)) (n (mv-int b n pk)) (n (mv-list b n 3))\n"
+       "         (n (mv-int b n pk)) (n (mv-str b n \"hello\")) (n (mv-int b n (fx* pk 10)))\n"
+       "         (n (mv-int b n 104857600)))\n"
+       "    (finish-admq b 16 n)))\n"
+       "(def- find-flt ((p int) (off i64)) -> i64 !ffi\n"
+       "  (cond ((fx>= off 131000) -1)\n"
+       "        ((and (fx= (ffi-read-i32 p off) -1) (fx= (ffi-read-i64 p (fx+ off 8)) -1)) off)\n"
+       "        (t (find-flt p (fx+ off 4)))))\n"
+       "(def- write-12 ((sh int) (pnm int) (req int) (resp int) (rlen int) (odb int) (ow int) (od int) (i i64) (lim i64) (small bool)) -> i64 !ffi\n"
+       "  (if (fx> i lim) 0\n"
+       "    (let* ((rco (c-open sh pnm 1 odb ow od)) (db (ffi-read-i64 odb 0)))\n"
+       "      (if (not (fx= rco 0)) rco\n"
+       "        (let* ((ql (build-write req i)) (cap (if small 4 65536))\n"
+       "               (rcw (c-write db req ql 0 resp cap rlen))\n"
+       "               (w-ok (if small (fx= rcw -11) (and (fx= rcw 0) (fx= (ffi-read-i32 resp 12) 0))))\n"
+       "               (rcc (c-close db)))\n"
+       "          (if (and w-ok (fx= rcc 0)) (write-12 sh pnm req resp rlen odb ow od (fx+ i 1) lim small) -99))))))\n"
+       "(def- fence-loop ((sh int) (st int) (flt i64) (pnm int) (pseg int) (odb int) (ow int) (od int) (n i64)) -> i64 !ffi\n"
+       "  (if (fx<= n 0) 0\n"
+       "    (progn\n"
+       "      (ffi-write-i32 st (fx+ flt 160) 1) (ffi-write-i64 st (fx+ flt 168) pseg)\n"
+       "      (ffi-write-i32 st (fx+ flt 176) 28) (ffi-write-u8 st (fx+ flt 184) 1)\n"
+       "      (ffi-write-i64 odb 0 0)\n"
+       "      (let ((rc (c-open sh pnm 1 odb ow od)) (db (ffi-read-i64 odb 0)))\n"
+       "        (if (and (fx= rc -10) (fx= db 0)) (fence-loop sh st flt pnm pseg odb ow od (fx- n 1)) rc)))))\n"
+       "(def main () -> i64 (!io !ffi)\n"
+       "  (let* ((args (cdr (sys-argv))) (root (car args)) (use-mi2 (equal (cadr args) \"0\"))\n"
+       "         (pr (mk-cstr root)) (pnm (mk-cstr \"fence_leak\")) (pnm2 (mk-cstr \"pend_leak\")) (pseg (mk-cstr \"seg-\"))\n"
+       "         (probe (ffi-alloc-buf 131072)) (_rp (c-rst probe)) (flt (find-flt probe 0))\n"
+       "         (cfg (ffi-alloc-buf 32)) (osh (ffi-alloc-buf 8)) (odb (ffi-alloc-buf 8))\n"
+       "         (ow (ffi-alloc-buf 4)) (od (ffi-alloc-buf 4)) (rlen (ffi-alloc-buf 8)) (mi (ffi-alloc-buf 128))\n"
+       "         (req (ffi-alloc-buf 4096)) (resp (ffi-alloc-buf 262144)))\n"
+       "    (ffi-free-buf probe 131072)\n"
+       "    (ffi-write-i64 cfg 0 pr) (ffi-write-i64 cfg 8 pr)\n"
+       "    (let* ((rc-sh (c-sh-new cfg osh)) (sh (ffi-read-i64 osh 0)) (st (c-sh-st sh)))\n"
+       "      (ffi-write-i32 st flt 2)\n"
+       "      (let* ((ql (build-create req))\n"
+       "             (rc-c1 (if (fx= rc-sh 0) (c-create sh pnm 2 8388608 req ql resp 262144 rlen) rc-sh))\n"
+       "             (rc-c2 (if (fx= rc-c1 0) (c-create sh pnm2 2 8388608 req ql resp 262144 rlen) rc-c1))\n"
+       "             (rc-12 (if (fx= rc-c2 0) (write-12 sh pnm req resp rlen odb ow od 1 12 nil) rc-c2))\n"
+       "             (rc-f0 (if (fx= rc-12 0) (fence-loop sh st flt pnm pseg odb ow od 1) rc-12))\n"
+       "             (u0 (if use-mi2 (uordblks mi) 0))\n"
+       "             (rc-f1 (if (fx= rc-f0 0) (fence-loop sh st flt pnm pseg odb ow od 4) rc-f0))\n"
+       "             (u1 (if use-mi2 (uordblks mi) 0))\n"
+       "             (_r1 (c-rst st)) (_s1 (ffi-write-i32 st flt 2))\n"
+       "             (rc-p0 (if (fx= rc-f1 0) (write-12 sh pnm2 req resp rlen odb ow od 1 1 t) rc-f1))\n"
+       "             (p0 (if use-mi2 (uordblks mi) 0))\n"
+       "             (rc-p1 (if (fx= rc-p0 0) (write-12 sh pnm2 req resp rlen odb ow od 2 9 t) rc-p0))\n"
+       "             (p1 (if use-mi2 (uordblks mi) 0))\n"
+       "             (df (fx- u1 u0)) (dp (fx- p1 p0)))\n"
+       "        (c-rst st) (ffi-write-i32 st flt 2)\n"
+       "        (c-destroy sh pnm) (c-destroy sh pnm2) (c-sh-del sh)\n"
+       "        (ffi-free-buf pr (fx+ (len root) 1)) (ffi-free-buf pnm 11) (ffi-free-buf pnm2 10) (ffi-free-buf pseg 5)\n"
+       "        (ffi-free-buf cfg 32) (ffi-free-buf osh 8) (ffi-free-buf odb 8)\n"
+       "        (ffi-free-buf ow 4) (ffi-free-buf od 4) (ffi-free-buf rlen 8) (ffi-free-buf mi 128)\n"
+       "        (ffi-free-buf req 4096) (ffi-free-buf resp 262144)\n"
+       "        (if (and (fx= rc-sh 0) (fx= rc-p1 0) (or (not use-mi2) (and (fx<= df 16384) (fx<= dp 64))))\n"
+       "          (progn (print \"[PASS] wave5a_fence_drv\") 0)\n"
+       "          (progn (print-err (cat \"[FAIL] wave5a_fence_drv rc=\" (str rc-p1) \" df=\" (str df) \" dp=\" (str dp))) 1))))))\n"))
+
+;; Compile and run Pure-Alien C-ABI regression driver for open_teardown_db scratch_buf/pending_pump_resp cleanup.
+(def- run-wave5a-fence-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (core-obj (sh/path-join wd "profile_core_native.o"))
+         (drv-aln (sh/path-join wd "wave5a_fence_drv.aln"))
+         (drv-obj (sh/path-join wd "wave5a_fence_drv.o"))
+         (drv-exe (sh/path-join wd "wave5a_fence_drv"))
+         (froot (sh/path-join wd "wave5a_fence_root"))
+         (_mk (sh/mkdir-p froot))
+         (_w (write-file drv-aln (wave5a-fence-drv-src)))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2"
+                                 "--out-obj" drv-obj "--file" drv-aln) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] wave5a_fence_drv compile: " (at rc1 2))) 1)
+      (let* ((asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+             (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+             (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+             (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                         drv-obj core-obj hc-obj))
+             (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
+             (rc2 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] wave5a_fence_drv link: " (at rc2 2))) 1)
+          (let* ((env (if (eq (car p-asan) 'ok)
+                        (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                              (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                        nil))
+                 (asan-arg (if (eq (car p-asan) 'ok) "1" "0"))
+                 (rr (sh/exec-env env (list drv-exe froot asan-arg) nil)))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_fence_drv"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] wave5a_fence_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
+;; Emit C white-box probe header hooking malloc/calloc/realloc/free around adm_core.c to verify plaintext wipes.
+(def- wave5a-wipe-probe-hdr () -> str
+  (cat "#if !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif\n"
+       "#include <errno.h>\n#include <pthread.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+       "#include \"adm_core.h\"\n"
+       "static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+       "static const void *g_wp_ptr = NULL;\n"
+       "static size_t g_wp_len = 0u;\n"
+       "static bool g_wp_freed = false, g_wp_wiped = false;\n"
+       "static void wp_watch(const void *p, size_t n) {\n"
+       "    pthread_mutex_lock(&g_wp_mu);\n"
+       "    g_wp_ptr = p; g_wp_len = n; g_wp_freed = false; g_wp_wiped = false;\n"
+       "    pthread_mutex_unlock(&g_wp_mu);\n}\n"
+       "static bool wp_check_result(void) {\n"
+       "    pthread_mutex_lock(&g_wp_mu);\n"
+       "    bool ok = g_wp_freed && g_wp_wiped;\n"
+       "    g_wp_ptr = NULL; g_wp_len = 0u;\n"
+       "    pthread_mutex_unlock(&g_wp_mu);\n"
+       "    return ok;\n}\n"
+       "static void *wp_malloc(size_t sz) { return malloc(sz); }\n"
+       "static void *wp_calloc(size_t n, size_t sz) { return calloc(n, sz); }\n"
+       "static void *wp_realloc(void *p, size_t sz) { return realloc(p, sz); }\n"
+       "static void wp_free(void *p) {\n"
+       "    if (p == NULL) return;\n"
+       "    pthread_mutex_lock(&g_wp_mu);\n"
+       "    if (g_wp_ptr != NULL && p == g_wp_ptr && g_wp_len > 0u) {\n"
+       "        const uint8_t *bp = (const uint8_t *)p;\n"
+       "        bool ok = true;\n"
+       "        for (size_t j = 0u; j < g_wp_len; j++) { if (bp[j] != 0u) { ok = false; break; } }\n"
+       "        g_wp_freed = true; g_wp_wiped = ok; g_wp_ptr = NULL; g_wp_len = 0u;\n"
+       "    }\n"
+       "    pthread_mutex_unlock(&g_wp_mu);\n"
+       "    free(p);\n}\n"
+       "#define malloc wp_malloc\n#define calloc wp_calloc\n#define realloc wp_realloc\n#define free wp_free\n"
+       "#include \"adm_core.c\"\n"
+       "#undef free\n#undef realloc\n#undef calloc\n#undef malloc\n"
+       "#include \"adm_test_helpers.h\"\n"
+       "typedef struct WpFenceCtx { AdmShell *sh; bool armed; size_t cap; } WpFenceCtx;\n"
+       "static void wp_fence_hook(AdmDbHandle *h, const char *seg_name, void *ctx) {\n"
+       "    (void)seg_name;\n"
+       "    WpFenceCtx *fc = (WpFenceCtx *)ctx;\n"
+       "    if (fc == NULL || fc->armed) return;\n"
+       "    fc->armed = true;\n"
+       "    if (h != NULL && h->scratch_buf != NULL && h->scratch_cap > 0u) {\n"
+       "        fc->cap = h->scratch_cap;\n"
+       "        h->scratch_buf[h->scratch_cap - 1u] = 0xA5u;\n"
+       "        wp_watch(h->scratch_buf, h->scratch_cap);\n"
+       "    }\n"
+       "    AdmFaultHooks *f = &adm_shell_store(fc->sh)->faults;\n"
+       "    f->fail_op = ADM_FAULT_FILE_WRITE; f->fail_match_name = NULL;\n"
+       "    f->fail_errno = ENOSPC; f->fail_countdown = 0; f->fail_once = true;\n}\n"
+       "static int32_t wp_write_row(AdmDbHandle *db, int64_t pk, uint8_t *resp, size_t rcap, size_t *rlen) {\n"
+       "    AdmTestBuf body, msg; adm_buf_init(&body, 256u); adm_buf_init(&msg, 256u);\n"
+       "    adm_mv_list(&body, 2u); adm_mv_list(&body, 1u); adm_mv_list(&body, 3u);\n"
+       "    adm_mv_int(&body, 1); adm_mv_int(&body, 1); adm_mv_list(&body, 2u); adm_mv_int(&body, pk);\n"
+       "    adm_mv_list(&body, 3u); adm_mv_int(&body, pk); adm_mv_str(&body, \"secret-pt\"); adm_mv_int(&body, pk * 10);\n"
+       "    adm_mv_int(&body, INT64_C(104857600));\n"
+       "    adm_finish_admq(&msg, 16u, &body);\n"
+       "    int32_t st = adm_db_write_raw(db, msg.data, msg.len, 0, resp, rcap, rlen);\n"
+       "    adm_buf_free(&body); adm_buf_free(&msg);\n"
+       "    return st;\n}\n"))
+
+;; Emit C white-box probe main testing T1..T5 sealed plaintext wipes before free across close/clear/drain/teardown.
+(def- wave5a-wipe-probe-main () -> str
+  (cat "int main(void) {\n"
+       "    char tmpdir[] = \"/tmp/adm_wipe_wb_XXXXXX\", root[512];\n"
+       "    CHECK(mkdtemp(tmpdir) != NULL, \"mkdtemp\");\n"
+       "    snprintf(root, sizeof(root), \"%s/AlienDB-Mobile-v1\", tmpdir);\n"
+       "    AdmConfig cfg = { .root_dir = root, .container_dir = tmpdir };\n"
+       "    AdmShell *sh = NULL;\n"
+       "    CHECK(adm_shell_create(&cfg, &sh) == ADM_OK && sh != NULL, \"shell_create\");\n"
+       "    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;\n"
+       "    uint8_t k_did[32], k_ar[32], k_sy[32], salt[8] = {1,2,3,4,5,6,7,8};\n"
+       "    for (int i = 0; i < 32; i++) { k_did[i] = (uint8_t)(16 + i); k_ar[i] = (uint8_t)(48 + i); k_sy[i] = (uint8_t)(80 + i); }\n"
+       "    AdmSealKeyConfig scfg = { .db_id = k_did, .db_id_len = 32u, .dek_atrest = k_ar, .dek_atrest_len = 32u,\n"
+       "                              .group_id = 1u, .dek_sync = k_sy, .dek_sync_len = 32u };\n"
+       "    uint8_t *resp = (uint8_t *)malloc(262144u); size_t rlen = 0u;\n"
+       "    AdmTestBuf cmsg; adm_buf_init(&cmsg, 1024u); adm_build_create_3col_table(&cmsg, \"items\", salt);\n"
+       "    CHECK(adm_db_create_sealed(sh, \"wipe_t1\", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u, &scfg,\n"
+       "                               cmsg.data, cmsg.len, resp, 262144u, &rlen) == ADM_OK, \"T1: create\");\n"
+       "    AdmDbHandle *db = NULL; int32_t sw = 0, sd = 0;\n"
+       "    CHECK(adm_db_open_sealed(sh, \"wipe_t1\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T1: open\");\n"
+       "    CHECK(wp_write_row(db, 1, resp, 262144u, &rlen) == ADM_OK, \"T1: write\");\n"
+       "    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK, \"T1: ckpt\");\n"
+       "    CHECK(db->scratch_buf != NULL && db->scratch_cap > 0u && db->scratch_sensitive, \"T1: scratch live\");\n"
+       "    if (db->scratch_buf != NULL && db->scratch_cap > 0u) {\n"
+       "        memset(db->scratch_buf, 0xA5, db->scratch_cap);\n"
+       "        wp_watch(db->scratch_buf, db->scratch_cap);\n"
+       "    }\n"
+       "    CHECK(adm_db_close(db) == ADM_OK, \"T1: close\"); db = NULL;\n"
+       "    CHECK(wp_check_result(), \"T1: sealed close wiped full scratch_buf before free\");\n"
+       "    CHECK(adm_db_open_sealed(sh, \"wipe_t1\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T2: open\");\n"
+       "    CHECK(wp_write_row(db, 2, resp, 4u, &rlen) == ADM_ERR_CAPACITY_EXCEEDED, \"T2: stash pending\");\n"
+       "    CHECK(db->pending_pump_resp != NULL && db->pending_pump_len > 0u, \"T2: pending live\");\n"
+       "    if (db->pending_pump_resp != NULL && db->pending_pump_len > 0u) {\n"
+       "        db->pending_pump_resp[0] |= 0x5Au; db->pending_pump_resp[db->pending_pump_len - 1u] |= 0x5Au;\n"
+       "        wp_watch(db->pending_pump_resp, db->pending_pump_len);\n"
+       "    }\n"
+       "    CHECK(adm_db_close(db) == ADM_OK, \"T2: close\"); db = NULL;\n"
+       "    CHECK(wp_check_result(), \"T2: sealed close wiped full pending_pump_resp before free\");\n"
+       "    CHECK(adm_db_open_sealed(sh, \"wipe_t1\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T3: open\");\n"
+       "    CHECK(wp_write_row(db, 3, resp, 4u, &rlen) == ADM_ERR_CAPACITY_EXCEEDED, \"T3: stash pending\");\n"
+       "    CHECK(db->pending_pump_resp != NULL && db->pending_pump_len > 0u, \"T3: pending live\");\n"
+       "    if (db->pending_pump_resp != NULL && db->pending_pump_len > 0u) {\n"
+       "        db->pending_pump_resp[0] |= 0x5Au; db->pending_pump_resp[db->pending_pump_len - 1u] |= 0x5Au;\n"
+       "        wp_watch(db->pending_pump_resp, db->pending_pump_len);\n"
+       "    }\n"
+       "    CHECK(wp_write_row(db, 4, resp, 262144u, &rlen) == ADM_OK, \"T3: next write\");\n"
+       "    CHECK(wp_check_result(), \"T3: clear_pending_pump_resp wiped full pending_pump_resp before free\");\n"
+       "    CHECK(wp_write_row(db, 5, resp, 4u, &rlen) == ADM_ERR_CAPACITY_EXCEEDED, \"T5: stash pending\");\n"
+       "    CHECK(db->pending_pump_resp != NULL && db->pending_pump_len > 0u, \"T5: pending live\");\n"
+       "    size_t exp_len = db->pending_pump_len; uint8_t exp_last = 0u;\n"
+       "    if (db->pending_pump_resp != NULL && exp_len > 0u) {\n"
+       "        db->pending_pump_resp[exp_len - 1u] |= 0x5Au;\n"
+       "        exp_last = db->pending_pump_resp[exp_len - 1u];\n"
+       "        wp_watch(db->pending_pump_resp, exp_len);\n"
+       "    }\n"
+       "    size_t got_len = 0u;\n"
+       "    CHECK(adm_db_read_response(db, resp, 262144u, &got_len) == ADM_OK && got_len == exp_len && resp[exp_len - 1u] == exp_last, \"T5: drain\");\n"
+       "    CHECK(wp_check_result(), \"T5: db_read_response_locked wiped full pending_pump_resp before free\");\n"
+       "    CHECK(adm_db_close(db) == ADM_OK, \"T5: close\"); db = NULL;\n"
+       "    CHECK(adm_db_create_sealed(sh, \"wipe_t4\", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u, &scfg,\n"
+       "                               cmsg.data, cmsg.len, resp, 262144u, &rlen) == ADM_OK, \"T4: create\");\n"
+       "    for (int i = 1; i <= 12; i++) {\n"
+       "        CHECK(adm_db_open_sealed(sh, \"wipe_t4\", 1, &scfg, &db, &sw, &sd) == ADM_OK && db != NULL, \"T4: prep open\");\n"
+       "        CHECK(wp_write_row(db, i, resp, 262144u, &rlen) == ADM_OK, \"T4: prep write\");\n"
+       "        CHECK(adm_db_close(db) == ADM_OK, \"T4: prep close\"); db = NULL;\n"
+       "    }\n"
+       "    WpFenceCtx fc = { .sh = sh, .armed = false, .cap = 0u };\n"
+       "    adm_test_set_ckpt_post_flush_hook(wp_fence_hook, &fc);\n"
+       "    int32_t st_f = adm_db_open_sealed(sh, \"wipe_t4\", 1, &scfg, &db, &sw, &sd);\n"
+       "    adm_test_set_ckpt_post_flush_hook(NULL, NULL);\n"
+       "    CHECK(st_f == ADM_ERR_QUOTA_FULL && db == NULL, \"T4: 13th open fence fails ENOSPC\");\n"
+       "    CHECK(fc.armed && fc.cap > 0u, \"T4: fence hook watched live scratch_buf\");\n"
+       "    CHECK(wp_check_result(), \"T4: open_teardown_db wiped full scratch_buf before free\");\n"
+       "    adm_store_reset_faults(adm_shell_store(sh));\n"
+       "    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;\n"
+       "    CHECK(adm_db_destroy(sh, \"wipe_t1\") == ADM_OK, \"destroy wipe_t1\");\n"
+       "    CHECK(adm_db_destroy(sh, \"wipe_t4\") == ADM_OK, \"destroy wipe_t4\");\n"
+       "    CHECK(adm_shell_destroy(sh) == ADM_OK, \"shell_destroy\");\n"
+       "    free(resp); adm_buf_free(&cmsg); adm_test_rm_rf(tmpdir);\n"
+       "    if (g_fails != 0) { fprintf(stderr, \"[FAIL] wave5a_wipe_probe: %d/%d failed\\n\", g_fails, g_checks); return 1; }\n"
+       "    printf(\"[PASS] wave5a_wipe_probe (%d checks, 0 failures)\\n\", g_checks);\n"
+       "    return 0;\n}\n"))
+
+;; Compile and run the embedded white-box sealed plaintext wipe probe under best available sanitizer.
+(def- run-wave5a-wipe-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((full-obj (sh/path-join wd "profile_full_native.o"))
+         (seal-obj (sh/path-join wd "profile_seal_native.o"))
+         (probe-c (sh/path-join wd "wave5a_wipe_probe.c"))
+         (probe-exe (sh/path-join wd "wave5a_wipe_probe"))
+         (_w (write-file probe-c (cat (wave5a-wipe-probe-hdr) (wave5a-wipe-probe-main))))
+         (asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+         (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+         (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
+                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                     probe-c full-obj seal-obj hc-obj))
+         (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                            "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
+                            (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+                            (cat "-I" (sh/path-join root "tests/db_mobile")))
+                      (append san-fl (append srcs (list "-pthread" "-lm" "-o" probe-exe)))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] wave5a_wipe_probe link: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list probe-exe) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_wipe_probe"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] wave5a_wipe_probe run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
 ;; Compile and execute a Pure-Alien C-ABI regression driver verifying adm_hc_verify_adrs_step mode 2/3 bounds.
 (def- run-hc-adrs-step-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -255,10 +695,11 @@
                  (r3 (if (null hc-obj)
                        1
                        (let* ((r0 (run-hc-adrs-step-check root wd cc hc-obj))
-                              (r1 (if (fx= r0 0)
+                              (r0b (if (fx= r0 0) (run-wave5a-store-check root wd cc hc-obj) r0))
+                              (r1 (if (fx= r0b 0)
                                     (run-c-unit root wd cc hc-obj "c_store_conformance_test"
                                                 "tests/db_mobile/c_store_conformance_test.c" nil nil)
-                                    r0))
+                                    r0b))
                               (r1w (cond
                                      ((not (fx= r1 0)) r1)
                                      ((equal os-name "Linux")

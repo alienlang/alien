@@ -1126,6 +1126,12 @@ static bool obs_set_add(AdmObsSet *s, const char *name, size_t nlen) {
 
 static void db_free_dyn_tables(AdmDbHandle *db) {
     if (db == NULL) return;
+    if (db->scratch_sensitive) {
+        if (db->scratch_buf != NULL && db->scratch_cap > 0u) adm_seal_wipe_bytes(db->scratch_buf, db->scratch_cap);
+        if (db->pending_pump_resp != NULL && db->pending_pump_len > 0u) adm_seal_wipe_bytes(db->pending_pump_resp, db->pending_pump_len);
+    }
+    free(db->scratch_buf); db->scratch_buf = NULL; db->scratch_cap = 0u;
+    free(db->pending_pump_resp); db->pending_pump_resp = NULL; db->pending_pump_len = 0u;
     free(db->seal_segs);
     db->seal_segs = NULL;
     db->seal_seg_count = 0u;
@@ -3673,7 +3679,7 @@ static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t
         if (h->pending_pump_len > resp_cap) return ADM_ERR_CAPACITY_EXCEEDED;
         if (resp_buf == NULL && h->pending_pump_len > 0u) return ADM_ERR_BAD_ARG;
         if (h->pending_pump_len > 0u) memcpy(resp_buf, h->pending_pump_resp, h->pending_pump_len);
-        free(h->pending_pump_resp); h->pending_pump_resp = NULL; h->pending_pump_len = 0u;
+        clear_pending_pump_resp(h);
         return ADM_OK;
     }
     size_t eff_cap = (resp_cap > ADM_ADMR_MAX_BYTES) ? ADM_ADMR_MAX_BYTES : resp_cap;
@@ -3868,6 +3874,9 @@ static int32_t db_check_live(AdmDbHandle *h) {
 }
 
 static void clear_pending_pump_resp(AdmDbHandle *h) {
+    if (h->scratch_sensitive && h->pending_pump_resp != NULL && h->pending_pump_len > 0u) {
+        adm_seal_wipe_bytes(h->pending_pump_resp, h->pending_pump_len);
+    }
     free(h->pending_pump_resp);
     h->pending_pump_resp = NULL;
     h->pending_pump_len = 0u;
@@ -5657,13 +5666,8 @@ int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t 
             h->slot_reserved = false; h->reserved_bytes = 0u;
         }
     }
-    bool was_sealed = h->sealed || h->scratch_sensitive;
     int32_t seal_err = seal_cleanup_db_handle(h);
     if (close_err == ADM_OK && seal_err != ADM_OK) close_err = seal_err;
-    if (was_sealed && h->scratch_buf != NULL && h->scratch_cap > 0u) adm_seal_wipe_bytes(h->scratch_buf, h->scratch_cap);
-    free(h->scratch_buf); h->scratch_buf = NULL; h->scratch_cap = 0u;
-    if (was_sealed && h->pending_pump_resp != NULL && h->pending_pump_len > 0u) adm_seal_wipe_bytes(h->pending_pump_resp, h->pending_pump_len);
-    free(h->pending_pump_resp); h->pending_pump_resp = NULL; h->pending_pump_len = 0u;
     atomic_store_explicit(&h->state, (int32_t)ADM_DB_CLOSED, memory_order_release);
     pthread_mutex_unlock(&h->op_mu);
 
