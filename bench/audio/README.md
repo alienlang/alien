@@ -8,8 +8,12 @@ Compares pure-Alien FLAC decode and encode (`lib/flac_dec.aln`, `lib/flac_enc.al
 PATH="$PWD/build:$PATH" ./bench/audio/run.aln --out-json bench/audio/results.json
 ```
 
-## Verified Results & Active WIP (`results.json`, 3 Rounds)
+## Verified Results & Active WIP (`results.json`, CPU 144 / 144-159, 5 Rounds x 5 Reps, `soundfile 0.14.0` / `libsndfile 1.2.2` / bundled `libFLAC`, all 11 arms `med/min <= 1.014`, `flac` CLI omitted on this host)
 
-- **1-core decode (`Active WIP` vs `libFLAC`):** Alien `115.76 ms` (MD5 verified) / `76.12 ms` (no MD5) vs `soundfile`/`libFLAC` `49.44 ms` and `flac` CLI `64.09 ms`. Disassembly of `lpc8` and `res-loop` confirms two concrete compiler ceilings on the 42.3 MB LOS `out` `!i64-vec`: every `i64-vec-set` executes a 20-instruction `%gs:0x140` + nursery/old-gen writability check that falls through to the LOS slow path (`rt_w1s_los_try_promote`), and every `i64-vec-ref` emits an `imul $8; jo` 61-bit fixnum tag-overflow guard.
-- **1-core encode (`Active WIP` vs `libFLAC`):** Alien level 5 `301.69 ms` / level 8 `334.02 ms` vs `soundfile`/`libFLAC` `71.89 ms` / `191.82 ms` and `flac` CLI `74.06 ms` / `197.33 ms` (recorded in [`results.json`](results.json); `lib/flac_enc.aln` now splits `fixed-sums` into zero-spill `fixed-sums-012`/`fixed-sums-34`, order-specializes `fixed-res0..4`, and caches `res` in `emit-rice-loop`, pending a full refresh on a host with `soundfile` and `flac` CLI installed).
-- **16-core multicore throughput (Alien parallel `pmap-vec`; baselines are single-core):** Alien 16-core decode `69.80 ms` (MD5 verified) / `38.81 ms` (no MD5) and 16-core encode `48.49 ms` (level 5) / `48.56 ms` (level 8). Single-core Rice residual decoding, LOS PWF hoisting, and LPC autocorrelation auto-vectorization remain `Active WIP (optimization in progress)`.
+Exact SHA-256 PCM parity (`b24551ddd4e84ff944f08de4893d60ba163925acab7b11f906c18a52d97266c5`) and Alien-encoded stream decode round-trip verified by `soundfile`:
+
+- **1-core encode (`2/2 #1` vs `soundfile`/`libFLAC`):**
+  - **Level 5 (`#1`):** Alien **`81.08 ms`** (`4,132,203 B`; **`1.02x`** faster than `soundfile`/`libFLAC` `82.65 ms`, `4,131,867 B`).
+  - **Level 8 (`#1`):** Alien **`112.38 ms`** (`4,098,683 B`; **`1.94x`** faster than `soundfile`/`libFLAC` `217.66 ms`, `4,070,768 B`).
+- **1-core decode (`#1` no-MD5; MD5-verified `Active WIP` vs `soundfile`/`libFLAC`):** Alien **`53.99 ms`** (no MD5, **`1.20x`** faster than `soundfile`/`libFLAC` `64.72 ms`) and `71.70 ms` (MD5 verified, `+10.8%` vs `soundfile`/`libFLAC` `64.72 ms`, `Active WIP`).
+- **16-core multicore throughput (Alien parallel `pmap-vec`; `soundfile` baseline is single-core):** Alien 16-core decode **`23.08 ms`** (no MD5) / **`39.47 ms`** (MD5 verified) and 16-core encode **`22.07 ms`** (level 5) / **`22.40 ms`** (level 8). Single-core MD5-verified decode (`71.70` vs `64.72 ms`) remains `Active WIP (optimization in progress)`.
