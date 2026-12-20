@@ -135,10 +135,10 @@
         (mf-offsets! (f64-vec-set ws (fx+ voff i) v) sd eoff voff (fx+ i 1) n))))
 
   ;; Single-function 4x-unrolled __pwf full-rank Cholesky reparam ws[voff+i] = sd[i]*eps[i] + sum_{j<i} L_ij*eps[j].
-  ;; Zero per-row calls, zero per-row preheaders, bit-exact left-to-right sum! ij = (i << 16) | j.
-  (def- chol-flat! ((ws !f64-vec) (x &f64-vec) (sd &f64-vec) (ij i64) (rb i64) (acc f64)) -> !f64-vec
-    (let* ((n (f64-vec-len sd)) (eoff (fx- (fx- (f64-vec-len ws) (fxshl n 1)) 4))
-           (voff (fx+ eoff n)) (i (fxshr ij 16)) (j (fxand ij 65535)))
+  ;; Hoists eoff into 25+25-bit rbe = (eoff << 25) | rb (matches layout-fits? cell-cap <= 2^25 -> 0 overflow); ij = (i << 16) | j.
+  (def- chol-flat! ((ws !f64-vec) (x &f64-vec) (sd &f64-vec) (ij i64) (rbe i64) (acc f64)) -> !f64-vec
+    (let* ((eoff (fxshr rbe 25)) (rb (fxand rbe 33554431))
+           (i (fxshr ij 16)) (j (fxand ij 65535)))
       (cond
         ((fx<= (fx+ j 4) i)
          (let* ((jb (fxand (fx+ rb j) 33554431)) (eb (fxand (fx+ eoff j) 33554431))
@@ -146,16 +146,17 @@
                 (a0 (f64+ acc (f64* (f64-vec-ref x jb) (f64-vec-ref ws eb))))
                 (a1 (f64+ a0 (f64* (f64-vec-ref x (fx+ jb 1)) (f64-vec-ref ws (fx+ eb 1)))))
                 (a2 (f64+ a1 (f64* (f64-vec-ref x (fx+ jb 2)) (f64-vec-ref ws (fx+ eb 2))))))
-           (chol-flat! ws x sd (fx+ ij 4) rb (f64+ a2 (f64* x3 e3)))))
+           (chol-flat! ws x sd (fx+ ij 4) rbe (f64+ a2 (f64* x3 e3)))))
         ((fx< j i)
          (let ((a1 (f64+ acc (f64* (f64-vec-ref x (fx+ rb j)) (f64-vec-ref ws (fx+ eoff j))))))
-           (chol-flat! ws x sd (fx+ ij 1) rb a1)))
+           (chol-flat! ws x sd (fx+ ij 1) rbe a1)))
         (t
-         (let* (((w1 !f64-vec) (f64-vec-set ws (fx+ voff i) acc))
+         (let* ((n (f64-vec-len sd))
+                ((w1 !f64-vec) (f64-vec-set ws (fx+ (fx+ eoff n) i) acc))
                 (i1 (fx+ i 1)))
            (if (fx>= i1 n) w1
              (let ((a1 (f64* (f64-vec-ref sd i1) (f64-vec-ref w1 (fx+ eoff i1)))))
-               (chol-flat! w1 x sd (fxshl i1 16) (fx+ rb i1) a1))))))))
+               (chol-flat! w1 x sd (fxshl i1 16) (fx+ rbe i1) a1))))))))
 
   ;; Entry wrapper for single-function full-rank Cholesky reparameterization inside flat ws[voff..voff+n).
   (def- chol-rows! ((ws !f64-vec) (x &f64-vec) (sd &f64-vec) (p i64)) -> !f64-vec
@@ -164,7 +165,7 @@
            ((w0 !f64-vec) (f64-vec-set ws voff d0)))
       (if (fx<= n 1) w0
         (let ((d1 (f64* (f64-vec-ref sd 1) (f64-vec-ref w0 (fx+ p 1)))))
-          (chol-flat! w0 x sd 65536 (fx+ n 1) d1)))))
+          (chol-flat! w0 x sd 65536 (fxor (fxshl p 25) (fx+ n 1)) d1)))))
 
   ;; Pure __pwf 4x-unrolled draw out[i] = x[i] + sign * ws[voff+i] with fused finiteness sum (beats AVX-512 on n=16!).
   (def- reparam-rows! ((out !f64-vec) (x &f64-vec) (ws &f64-vec) (voff i64) (i i64) (n i64)
@@ -186,15 +187,15 @@
       ((fin-vec? out 0 n) out)
       (t (f64-vec-set out 0 (f64/ 0.0 0.0)))))
 
-  ;; Single-function 4x-unrolled __pwf fused antithetic-pair full-rank chain rule (0 per-row grad-row-j! calls!).
+  ;; Single-function 4x-unrolled __pwf fused antithetic-pair full-rank chain rule (25+25-bit gbe = (eoff << 25) | gb, matches layout-fits? <= 2^25!).
   ;; ij = (i << 16) | j; j == 65535 signals row-head entry for row i.
-  (def- grad-pair-flat! ((ws !f64-vec) (gp f64-vec) (gm f64-vec) (sd &f64-vec) (ij i64) (gb i64)
+  (def- grad-pair-flat! ((ws !f64-vec) (gp f64-vec) (gm f64-vec) (sd &f64-vec) (ij i64) (gbe i64)
                          (weight f64) (z f64)) -> !f64-vec
-    (let* ((n (f64-vec-len sd)) (eoff (fx- (fx- (f64-vec-len ws) (fxshl n 1)) 4))
+    (let* ((eoff (fxshr gbe 25)) (gb (fxand gbe 33554431))
            (i (fxshr ij 16)) (j (fxand ij 65535)))
       (cond
         ((fx= j 65535)
-         (if (fx>= i n) ws
+         (if (fx>= i (f64-vec-len sd)) ws
            (let* ((ap (f64* weight (f64-vec-ref gp i))) (am (f64* weight (f64-vec-ref gm i)))
                   (zi (f64- ap am)) (d (fx+ gb i))
                   (v (f64* (f64* zi (f64-vec-ref ws (fx+ eoff i))) (f64-vec-ref sd i)))
@@ -202,8 +203,8 @@
                   (gd-new (f64+ (f64-vec-ref ws d) v))
                   ((g2 !f64-vec) (f64-vec-set (f64-vec-set ws i gi-new) d gd-new)))
              (if (fx> i 0)
-               (grad-pair-flat! g2 gp gm sd (fxshl i 16) gb weight zi)
-               (grad-pair-flat! g2 gp gm sd (fxor (fxshl 1 16) 65535) (fx+ gb 1) weight 0.0)))))
+               (grad-pair-flat! g2 gp gm sd (fxshl i 16) gbe weight zi)
+               (grad-pair-flat! g2 gp gm sd (fxor (fxshl 1 16) 65535) (fx+ gbe 1) weight 0.0)))))
         ((fx<= (fx+ j 4) i)
          (let* ((kb (fxand (fx+ gb j) 33554431)) (eb (fxand (fx+ eoff j) 33554431))
                 (v3 (f64+ (f64-vec-ref ws (fx+ kb 3)) (f64* z (f64-vec-ref ws (fx+ eb 3)))))
@@ -212,19 +213,21 @@
                 (v2 (f64+ (f64-vec-ref ws (fx+ kb 2)) (f64* z (f64-vec-ref ws (fx+ eb 2)))))
                 ((g1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ kb 3) v3) kb v0)
                                               (fx+ kb 1) v1) (fx+ kb 2) v2)))
-           (grad-pair-flat! g1 gp gm sd (fx+ ij 4) gb weight z)))
+           (grad-pair-flat! g1 gp gm sd (fx+ ij 4) gbe weight z)))
         ((fx< j i)
          (let* ((k (fx+ gb j))
                 (vk (f64+ (f64-vec-ref ws k) (f64* z (f64-vec-ref ws (fx+ eoff j))))))
-           (grad-pair-flat! (f64-vec-set ws k vk) gp gm sd (fx+ ij 1) gb weight z)))
+           (grad-pair-flat! (f64-vec-set ws k vk) gp gm sd (fx+ ij 1) gbe weight z)))
         (t
          (let ((i1 (fx+ i 1)))
-           (if (fx>= i1 n) ws
-             (grad-pair-flat! ws gp gm sd (fxor (fxshl i1 16) 65535) (fx+ gb i1) weight 0.0)))))))
+           (if (fx>= i1 (f64-vec-len sd)) ws
+             (grad-pair-flat! ws gp gm sd (fxor (fxshl i1 16) 65535) (fx+ gbe i1) weight 0.0)))))))
 
   ;; Entry wrapper for fused antithetic-pair full-rank chain rule inside flat ws[0..p) (eps at ws[p..p+n)).
   (def- grad-pair-rows! ((ws !f64-vec) (gp f64-vec) (gm f64-vec) (sd &f64-vec) (weight f64)) -> !f64-vec
-    (grad-pair-flat! ws gp gm sd 65535 (f64-vec-len sd) weight 0.0))
+    (let* ((n (f64-vec-len sd))
+           (eoff (fx- (fx- (f64-vec-len ws) (fxshl n 1)) 4)))
+      (grad-pair-flat! ws gp gm sd 65535 (fxor (fxshl eoff 25) n) weight 0.0)))
 
   ;; Fused antithetic pair mean-field chain rule in place inside ws[0..2n) (eps at ws[eoff..eoff+n)).
   (def- grad-pair-mf! ((ws !f64-vec) (gp f64-vec) (gm f64-vec) (sd &f64-vec)
@@ -383,7 +386,7 @@
           (let* ((elbo (f64-vec-ref ws1 tb))
                  (elbo-f (entropy-sum x full 0 n n (f64+ elbo (f64* 1.4189385332046727 (f64 n)))))
                  ((g1 !f64-vec) (entropy-grad! ws1 full 0 n n)))
-            (if (not (and (fin? elbo-f) (fin-vec? g1 0 p)))
+            (if (not (and (fin? elbo-f) (fin-fast? g1 p)))
               (r/Err "advi: nonfinite ELBO or pathwise gradient")
               (let* ((c1 (f64* 0.9 b1)) (c2 (f64* 0.999 b2))
                      (d1 (f64- 1.0 c1)) (d2 (f64- 1.0 c2)) (sd2 (f64sqrt d2))
