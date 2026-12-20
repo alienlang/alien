@@ -172,7 +172,7 @@
            (v (fx- (fxand (fxshr s1 16) 1023) 512)))
       (det-pcm-bits (fx- n 1) s1 (cons (rn/f32-bits (rn/r32 (f64* (f64 v) (rn/r32 0.00125)))) acc)))))
 
-;; Run VAD steps i .. n - 1 (seed 0x9E3779B9 + 7919 i, as speech_harness.c run_vad_seq), collecting the raw
+;; Run VAD steps i .. n - 1 (seed 0x9E3779B9 + 7919 i, matching rt_speech_e2e.aln run-vad-stream), collecting raw
 ;; probability bit patterns; nil on any failed step.
 (def- vad-steps ((h i64) (i i64) (n i64) (acc (list i64))) -> (? (list i64)) !ffi
   (if (fx>= i n)
@@ -180,7 +180,7 @@
     (let ((p (rt/rt-vad-step h (det-pcm-bits 512 (fxand (fx+ 2654435769 (fx* i 7919)) 4294967295) nil))))
       (if (fx< p 0) nil (vad-steps h (fx+ i 1) n (cons p acc))))))
 
-;; 16-hex-digit XXH64 of a list of u32 words serialized little-endian (speech_harness.c v100).
+;; 16-hex-digit XXH64 of a list of u32 words serialized little-endian (rt_speech_e2e.aln v100).
 (def- u32s-xxh64-hex ((ws (list i64))) -> str
   (let* ((bs (bytes-concat (map-u32-bytes ws nil)))
          (d (bytes-xxh64 bs 0 (len bs) 0))
