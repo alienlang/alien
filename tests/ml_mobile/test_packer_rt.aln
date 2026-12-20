@@ -18,10 +18,10 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-al" (list "tests/ml_mobile/rt_runtime_alien.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "size-report" (list "bench/ml_mobile/size_report.aln"))
-        (cons "models-json" (list "bench/ml_mobile/models.json"))
-        (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))))
+        (cons "models-json" (list "bench/ml_mobile/models.json"))))
 
 ;; Extract suite input path by key.
 (def- input-of ((k str)) -> str (car (cdr (assoc k (suite-inputs)))))
@@ -939,16 +939,16 @@
          (q2-pg (cat dir "/q2_pert.gguf")) (q2-pa (cat dir "/q2_pert.ampk"))
          (_1 (write-file q2-pg (build-w2-arch-gguf 2 t)))
          (r1 (pio/pack-gguf-file-ex q2-pg q2-pa 0 1 8 2 80))
-         (e2a (sh/exec-cmd (list hbin "e2e" q2-p "2" "0" "path") ""))
-         (e2b (if (car r1) (sh/exec-cmd (list hbin "e2e" q2-pa "2" "0" "path") "") (vec 1 "" "")))
+         (e2a (sh/exec-cmd (list hbin "--e2e" q2-p "2" "0" "path") ""))
+         (e2b (if (car r1) (sh/exec-cmd (list hbin "--e2e" q2-pa "2" "0" "path") "") (vec 1 "" "")))
          (k2a (extract-field (at e2a 1) "kv=")) (k2b (extract-field (at e2b 1) "kv="))
          (a2a (extract-field (at e2a 1) "after=")) (a2b (extract-field (at e2b 1) "after="))
          (q3-p (cat dir "/arch_3_m0.ampk"))
          (q3-pg (cat dir "/q3_pert.gguf")) (q3-pa (cat dir "/q3_pert.ampk"))
          (_2 (write-file q3-pg (build-w2-arch-gguf 3 t)))
          (r2 (pio/pack-gguf-file-ex q3-pg q3-pa 0 8 8 2 80))
-         (e3a (sh/exec-cmd (list hbin "e2e" q3-p "2" "0" "path") ""))
-         (e3b (if (car r2) (sh/exec-cmd (list hbin "e2e" q3-pa "2" "0" "path") "") (vec 1 "" "")))
+         (e3a (sh/exec-cmd (list hbin "--e2e" q3-p "2" "0" "path") ""))
+         (e3b (if (car r2) (sh/exec-cmd (list hbin "--e2e" q3-pa "2" "0" "path") "") (vec 1 "" "")))
          (a3a (extract-field (at e3a 1) "after=")) (a3b (extract-field (at e3b 1) "after="))
          ;; Qwen3 USER_DEFINED "<think>" (ID 269) MUST match even when flags=0 (PARSE_SPECIAL off),
          ;; while CONTROL "<|im_end|>" (ID 268) is BPE-split when flags=0 and atomic when flags=1!
@@ -1203,10 +1203,10 @@
              (progn (print-err (cat "[FAIL] " (cat label (cat " ampk_tokenize got=" (cat got-ids (cat " want=" want-ids)))))) 1)
              (progn (print (cat "[PASS] " (cat label (cat " BPE tokenize ids=" got-ids)))) f-e2e)))))))
 
-;; Run `runtime_harness e2e` on two AMPK packages and verify hash, kv, dec, and after match bit-for-bit.
+;; Run pure-Alien `rt_runtime_alien --e2e` on two AMPK packages and verify hash, kv, dec, and after match bit-for-bit.
 (def- check-e2e-pair ((hbin str) (label str) (pa str) (pb str)) -> i64 (!io !exec)
-  (let* ((ea (sh/exec-cmd (list hbin "e2e" pa "2" "0" "path") ""))
-         (eb (sh/exec-cmd (list hbin "e2e" pb "2" "0" "path") ""))
+  (let* ((ea (sh/exec-cmd (list hbin "--e2e" pa "2" "0" "path") ""))
+         (eb (sh/exec-cmd (list hbin "--e2e" pb "2" "0" "path") ""))
          (ha (extract-field (at ea 1) "hash=")) (hb (extract-field (at eb 1) "hash="))
          (ka (extract-field (at ea 1) "kv=")) (kb (extract-field (at eb 1) "kv="))
          (da (extract-field (at ea 1) "dec=")) (db (extract-field (at eb 1) "dec="))
@@ -1216,20 +1216,28 @@
       (progn (print-err (cat "[FAIL] " (cat label (cat ": ea=" (cat (at ea 2) (cat " eb=" (at eb 2))))))) 1)
       (progn (print (cat "[PASS] " (cat label (cat ": hash=" (cat ha (cat " kv=" (cat ka (cat " dec=" da)))))))) 0))))
 
-;; Build isolated libampk.a + runtime_harness + native Alien rt_ffi_e2e and verify full bit-exact parity.
+;; Build isolated libampk.a + pure-Alien rt_runtime_alien + native Alien rt_ffi_e2e and verify full bit-exact parity.
 (def- test-e2e-native ((dir str) (gpath str) (p0 str) (p1 str) (plong str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((mk (sh/sys-which "make")) (cc (sh/sys-which "cc")))
+  (let ((mk (sh/sys-which "make")) (cc (sh/sys-which "cc")) (tgt (tc/host-alien-target)))
     (cond
       ((null mk) (print "[SKIP] packer native E2E: make not found") (cons 0 1))
       ((null cc) (print "[SKIP] packer native E2E: cc not found") (cons 0 1))
+      ((equal tgt "") (print "[SKIP] packer native E2E: unsupported host target for Alien native object link") (cons 0 1))
       (t (let* ((arch-dir (cat dir "/archive"))
                 (mkr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch-dir) "ml-mobile-runtime") ""))
+                (hobj (cat dir "/rt_runtime_alien.o"))
                 (hbin (cat dir "/rt_harness"))
-                (hc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Iext/ml_mobile" (input-of "harness")
-                                       (cat arch-dir "/libampk.a") "-pthread" "-o" hbin) ""))
-                (eb0 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p0 "2" "0" "path") "") (vec 1 "" "cc fail")))
-                (eb1 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p1 "2" "0" "path") "") (vec 1 "" "cc fail")))
-                (ffir (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "ffi" p1) "") (vec 1 "" "cc fail")))
+                (ha (if (fx= (at mkr 0) 0)
+                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro,actors"
+                                         "--target" tgt "--file" (input-of "rt-al") "--out-obj" hobj) "")
+                      mkr))
+                (hc (if (fx= (at ha 0) 0)
+                      (sh/exec-cmd (cons cc (append (list hobj (cat arch-dir "/libampk.a"))
+                                                    (append (tc/host-link-libs) (list "-o" hbin)))) "")
+                      ha))
+                (eb0 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "--e2e" p0 "2" "0" "path") "") (vec 1 "" "link fail")))
+                (eb1 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "--e2e" p1 "2" "0" "path") "") (vec 1 "" "link fail")))
+                (ffir (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "--ffi" p1) "") (vec 1 "" "link fail")))
                 (h0 (extract-field (at eb0 1) "hash=")) (h1 (extract-field (at eb1 1) "hash="))
                 (k0 (extract-field (at eb0 1) "kv=")) (k1 (extract-field (at eb1 1) "kv="))
                 (d0 (extract-field (at eb0 1) "dec=")) (d1 (extract-field (at eb1 1) "dec="))
@@ -1248,11 +1256,12 @@
                 (f-w2 (if (and (fx= (at hc 0) 0) (fx= (at al 0) 0)) (test-w2-multi-arch dir hbin rt-bin gpath p0) 1)))
            (cond
              ((not (fx= (at mkr 0) 0)) (print-err (cat "[FAIL] make ml-mobile-runtime: " (at mkr 2))) (cons 1 0))
-             ((not (fx= (at hc 0) 0)) (print-err (cat "[FAIL] harness link: " (at hc 2))) (cons 1 0))
+             ((not (fx= (at hc 0) 0)) (print-err (cat "[FAIL] harness link: " (cat (at hc 1) (at hc 2)))) (cons 1 0))
              ((or (not (fx= (at eb0 0) 0)) (not (fx= (at eb1 0) 0)) (fx= (len h0) 0)
                   (not (equal h0 h1)) (not (equal k0 k1)) (not (equal d0 d1)) (not (equal a0 a1)))
               (print-err (cat "[FAIL] layout0 vs layout1 parity failed: e0=" (cat (at eb0 2) (cat " e1=" (cat (at eb1 2) (cat " o0=" (cat (at eb0 1) (at eb1 1)))))))) (cons 1 0))
-             ((not (fx= (at ffir 0) 0)) (print-err (cat "[FAIL] C harness ffi check: " (at ffir 2))) (cons 1 0))
+             ((or (not (fx= (at ffir 0) 0)) (not (s/starts-with (s/trim (at ffir 1)) "[PASS] ffi handle-table")))
+              (print-err (cat "[FAIL] rt_runtime_alien ffi check: " (cat (at ffir 1) (at ffir 2)))) (cons 1 0))
              ((or (not (fx= (at al 0) 0)) (not (fx= (at ar 0) 0))
                   (not (equal ah h1)) (not (equal ad d1)) (not (equal aa a1)))
               (print-err (cat "[FAIL] ml_mobile.rt Alien FFI E2E mismatch vs C: " (cat (at ar 1) (at ar 2)))) (cons 1 0))
