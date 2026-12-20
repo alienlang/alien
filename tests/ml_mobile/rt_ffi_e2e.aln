@@ -28,7 +28,7 @@
     (bytes-concat (reverse acc))
     (hex8 u (fx- sh 4) (cons (hx (fxand (fxshr u sh) 15)) acc))))
 
-;; Build prompt tokens matching runtime_harness.c: (i * 17 + 3) % vocab for i in [lo, hi).
+;; Build prompt tokens matching rt_runtime_alien.aln: (i * 17 + 3) % vocab for i in [lo, hi).
 (def- make-prompt ((i i64) (hi i64) (vocab i64) (acc (list i64))) -> (list i64)
   (if (fx>= i hi)
     (reverse acc)
@@ -41,7 +41,7 @@
     (let ((b (rt/rt-logit-bits h i)))
       (if (fx< b 0) nil (gather-logits h (fx+ i 1) v (cons (bytes-u32 b) acc))))))
 
-;; Compute 16-hex-digit XXH64 of the active logits matching runtime_harness.c hash_f32_bits.
+;; Compute 16-hex-digit XXH64 of the active logits matching rt_runtime_alien.aln logits-hash-checked.
 (def- logits-xxh64-hex ((h i64) (v i64)) -> (? str) !ffi
   (let ((bs (gather-logits h 0 v nil)))
     (if (null bs)
@@ -113,7 +113,7 @@
                 ;; 0.75=0x3f400000, 0.875=0x3f600000, 0.0625=0x3d800000, 1.25=0x3fa00000.
                 (sb-exact (rt/rt-sample-bits h 1061158912 40 1063256064 1031798784 1067450368 7 0))
                 (sf-exact (rt/rt-sample h 0.75 40 0.875 0.0625 1.25 7 0))
-                ;; Match runtime_harness.c cmd_e2e sampling params: {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0}.
+                ;; Match rt_runtime_alien.aln --e2e sampling params: {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0}.
                 (d0 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
                 (d1 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
                 (d2 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
