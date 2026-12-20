@@ -1934,7 +1934,7 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 ## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
 
-Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full tables and baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
+Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1944,31 +1944,31 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 </p>
 
 - **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
-  - **AlienBrowser (`-O2`):** **98 us** (`10,204 FPS`; fresh+tiles `223 us`)
-  - **C11 (`-O3`):** 222 us | **Rust (`-O3`):** 279 us | **Bun (JSC):** 1,322 us | **Node.js (V8):** 1,623 us
-  - **Result:** **#1** (**2.27x** C11, **2.85x** Rust, **13.5x** Bun, **16.6x** Node)
+  - **AlienBrowser (`-O2`):** **126 us** (`7,937 FPS`; fresh+tiles `226 us`)
+  - **C11 (`-O3`):** 226 us | **Rust (`-O3`):** 276 us | **Bun (JSC):** 1,298 us | **Node.js (V8):** 1,602 us
+  - **Result:** **#1** (**1.79x** C11, **2.19x** Rust, **10.3x** Bun, **12.7x** Node)
 - **Dirty-Tile Repaint** (1/15 tile, full fidelity):
-  - **AlienBrowser (`-O2`):** **9 us** (`111,111 FPS`)
-  - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
-  - **Result:** **#1** (**3.33x** C11, **3.89x** Rust, **11.8x** Bun, **23.7x** Node; **1.22x** faster than flat `11 us`)
+  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
+  - **C11 (`-O3`):** 29 us (`11 us` flat) | **Rust (`-O3`):** 34 us (`11 us` flat) | **Bun (JSC):** 104 us | **Node.js (V8):** 200 us
+  - **Result:** **#1** (**3.63x** C11, **4.25x** Rust, **13.0x** Bun, **25.0x** Node; **1.38x** faster than flat `11 us`)
 - **20-Domain Tab Recycle** (AlienOS `os_ref` reference-model `DRAIN_SLOT` vs OS proc/VM ctx):
-  - **AlienBrowser (`-O2`):** **7 us** idle-slot `os_ref` recycle (0 queued frames) | **91 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`, `2.02x` faster via cap-table identity reuse & empty-queue short-circuiting while exercising full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
-  - **Reference OS process / VM context baselines:** Bun (JSC) `124 us` (`vm`) | C11 (`-O3`) `125 us` (`fork`) | Rust (`-O3`) `378 us` (`Command`) | Node.js (V8) `509 us` (`vm`)
+  - **AlienBrowser (`-O2`):** **8 us** idle-slot `os_ref` recycle (0 queued frames) | **77 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`, improved from `184 -> 91 -> 77 us` while exercising full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
+  - **Reference OS process / VM context baselines:** Bun (JSC) `117 us` (`vm`) | C11 (`-O3`) `118 us` (`fork`) | Node.js (V8) `482 us` (`vm`) | Rust (`-O3`) `486 us` (`Command`)
   - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **57 ns** (`AMLV1`) / **70 ns** (`JBC`, compile+run `2 us`)
-  - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
-  - **Result:** **#1 vs VMs** (`AMLV1` **5.21x** V8 & **8.42x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC; **3,000x** over `210 us` AST)
+  - **AlienBrowser (`-O2`):** **53 ns** (`AMLV1`) / **68 ns** (`JBC`, compile+run `4 us`)
+  - **C11 (`-O3`):** 41 ns (unsandboxed) | **Rust (`-O3`):** 32 ns (unsandboxed) | **Node.js (V8):** 272 ns | **Bun (JSC):** 430 ns
+  - **Result:** **#1 vs VMs** (`AMLV1` **5.13x** V8 & **8.11x** JSC; `JBC` **4.00x** V8 & **6.32x** JSC; **3,265x** over `222 us` AST)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **191 us** (`35 us` parse, `27 us` layout, `98 us` paint) vs Legacy `323 us` (`125 us` parse, `19 us` layout, `81 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView` by **21.1x-23.2x** cold TTFR and **1.80x-2.24x** warm TTFR (`4.55-5.14 ms` vs `8.60-10.53 ms`, **72/72** cold + **72/72** warm paired wins across all 6 V18 pages; earlier V16 3-page macOS 27.0 shootout: **3.27x-3.34x** cold `65.6-68.3 ms` vs `215.7-223.4 ms`, **1.91x-2.13x** warm `3.99-4.20 ms` vs `7.79-8.96 ms`, **72/72** paired wins)
-  - **Result:** **1.69x faster** cold frame & **3.57x faster** parse vs Legacy (after **4.14x** Legacy parse & **2.26x** Legacy E2E acceleration); **21.1x-23.2x** cold / **1.80x-2.24x** warm TTFR vs Apple `WKWebView` on M4 Pro (**0.369-0.930 ms** 720p render on physical Galaxy S23)
+  - **AlienBrowser (`-O2`):** **207 us** (`50 us` parse, `36 us` layout, `126 us` paint) vs Legacy `246 us` (`102 us` parse, `26 us` layout, `98 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView` by **21.1x-23.2x** cold TTFR and **1.80x-2.24x** warm TTFR (`4.55-5.14 ms` vs `8.60-10.53 ms`, **72/72** cold + **72/72** warm paired wins across all 6 V18 pages; earlier V16 3-page macOS 27.0 shootout: **3.27x-3.34x** cold `65.6-68.3 ms` vs `215.7-223.4 ms`, **1.91x-2.13x** warm `3.99-4.20 ms` vs `7.79-8.96 ms`, **72/72** paired wins)
+  - **Result:** **`.amlb` v2 is 1.19x faster** cold frame & **2.04x faster** parse vs Legacy (with chunked SIMD Legacy HTML5+CSS4 parse at `102 us`); **21.1x-23.2x** cold / **1.80x-2.24x** warm TTFR vs Apple `WKWebView` on M4 Pro (**0.369-0.930 ms** 720p render on physical Galaxy S23)
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
-  - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`)
+  - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`, H3 loopback snapshot)
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
-  - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
+  - **AlienBrowser (`-O2`):** **1 us** layout / **9 us** E2E (**111,111 live DOM+pixel updates/sec**)
 - **7 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
-  - **Wasm32 Sizes (`gzip -9 -n`, `0` imports each):** **754.1 KiB** (**`308.3 KiB`** gz9, `0` polymorphic runtime fns, `-70.3%` cold gz / `-72.1%` raw vs Full, `0/52` banned cold modules, 0 cold ImgDec/JS/Media/AI/Full Wasm fetches & 0 HTTP errors verified live on iPhone 17 Pro iOS 26.5 Simulator Mobile Safari `?v=18.1` with exact-byte HTTP-200 Wasm & cold `aml://home` boot + deep-link `?url=aml://html-js-demo` lazy `alien_browser_js.wasm` boot with JS-executed `.ready` RGB pixel diff) Lean Web (+**676.4 KiB** / `274.0 KiB` gz9 dedicated 64 MiB `alien_browser_imgdec.wasm` sandbox + **755.4 KiB** / `293.5 KiB` gz9 Lazy JS + **1.32 MiB** / `510.8 KiB` gz9 Lazy Media & Tools) / **2.64 MiB** (`1.01 MiB` gz9, 66 Wasm fn exports (+ memory): 50 `browser_*` C-ABI + 16 runtime functions, plus memory) Full / **354.2 KiB** (`144.4 KiB` gz9) Slim / **187.3 KiB** (`76.3 KiB` gz9) Core
+  - **Wasm32 Sizes (`gzip -9 -n`, `0` imports each):** **751.2 KiB** (**`307.2 KiB`** gz9, `0` polymorphic runtime fns, `-70.8%` cold gz / `-72.4%` raw vs Full, `0/52` banned cold modules, 0 cold ImgDec/JS/Media/AI/Full Wasm fetches & 0 HTTP errors verified live on iPhone 17 Pro iOS 26.5 Simulator Mobile Safari `?v=18.1` with exact-byte HTTP-200 Wasm & cold `aml://home` boot + deep-link `?url=aml://html-js-demo` lazy `alien_browser_js.wasm` boot with JS-executed `.ready` RGB pixel diff) Lean Web (+**681.0 KiB** / `275.9 KiB` gz9 dedicated 64 MiB `alien_browser_imgdec.wasm` sandbox + **754.7 KiB** / `292.5 KiB` gz9 Lazy JS + **1.44 MiB** / `562.4 KiB` gz9 Lazy Media & Tools) / **2.66 MiB** (`1.03 MiB` gz9, 66 Wasm fn exports (+ memory): 50 `browser_*` C-ABI + 16 runtime functions, plus memory) Full / **356.1 KiB** (`144.9 KiB` gz9) Slim / **180.7 KiB** (`73.2 KiB` gz9) Core
   - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **14,386 B** (`6,306 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
   - **Runtime:** `0` Wasm imports (`66` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `689.0 ms` hosted cold Wasm32 FCP in Apple M4 Pro `WKWebView`; `0.00 MB` soak drift, `49.25 MB` peak)
 
