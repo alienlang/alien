@@ -1284,6 +1284,35 @@
           ((res/Ok (http/Complete _)) t)
           (_ nil))))))
 
+;; Verifies 0..33B SWAR16 VCHAR/printable/obs-text boundaries with exact request/header assertions and control/DEL rejections.
+(def- swar16-h1-len-ok? ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((pad (rep "a" k))
+           (obs (cat (bytes-byte 128) (bytes-byte 255) "\t"))
+           (obs-want (if (fx= k 0) (cat (bytes-byte 128) (bytes-byte 255)) (cat pad obs pad)))
+           (req-ok (cat "GET /" pad " HTTP/1.1\r\nHost: ex.com\r\nX-A: " pad "\r\nX-Obs: " pad obs pad "\r\n\r\n"))
+           (req-ctl (cat "GET /a HTTP/1.1\r\nHost: ex.com\r\nX-A: " pad (bytes-byte 1) "z\r\n\r\n"))
+           (req-nul (cat "GET /a HTTP/1.1\r\nHost: ex.com\r\nX-A: " pad (bytes-byte 0) "z\r\n\r\n"))
+           (req-del (cat "GET /a HTTP/1.1\r\nHost: ex.com\r\nX-A: " pad (bytes-byte 127) "z\r\n\r\n"))
+           (req-vdel (cat "GET /" pad (bytes-byte 127) " HTTP/1.1\r\nHost: ex.com\r\n\r\n"))
+           (req-obsdel (cat "GET /a HTTP/1.1\r\nHost: ex.com\r\nX-A: " (bytes-byte 128) pad (bytes-byte 127) "z\r\n\r\n")))
+      (and (match (http/http-parse-request req-ok)
+             ((res/Ok (http/Complete req))
+              (and (equal (http/httprequest-method req) "GET")
+                   (equal (http/httprequest-target req) (cat "/" pad))
+                   (equal (http/httprequest-version req) "HTTP/1.1")
+                   (equal (http/httprequest-body req) "")
+                   (fx= (http/httprequest-consumed-bytes req) (len req-ok))
+                   (hdrs-eq? (http/httprequest-headers req)
+                     (list (cons "Host" "ex.com") (cons "X-A" pad) (cons "X-Obs" obs-want)))))
+             (_ nil))
+           (match (http/http-parse-request req-ctl) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
+           (match (http/http-parse-request req-nul) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
+           (match (http/http-parse-request req-del) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
+           (match (http/http-parse-request req-vdel) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
+           (match (http/http-parse-request req-obsdel) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
+           (swar16-h1-len-ok? (fx+ k 1))))))
+
 ;; Runs the complete pure HTTP/1.1 test suite and returns ALL_TESTS_PASSED or raises with failure details.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1299,7 +1328,8 @@
               (t-ip-literal-host)
               (t-smuggle-cl-overflow-and-fmt)
               (t-fastpath-lex-and-format-regressions)
-              (t-stack-and-cap-regressions))))
+              (t-stack-and-cap-regressions)
+              (ck "SWAR16 0..33B VCHAR/ASCII/obs-text & control/DEL boundary regressions" (swar16-h1-len-ok? 0)))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "http1_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

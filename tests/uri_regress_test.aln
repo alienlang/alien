@@ -147,10 +147,46 @@
        (err? (u/idna-to-unicode "xn---a"))
        (err? (u/idna-to-unicode "xn---"))))
 
+;; Repeats string s count times for URI SWAR8 length sweeps.
+(def- rep-u ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-u s (fx- n 1) (cat acc s))))
+
+;; Verifies 0..33B strict-slice URI span resolution and full uri-parse component content, controls, %00, and colon rules.
+(def- swar8-rel-slice-ok? ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((pad (rep-u "a" k ""))
+           (base "https://example.test:8443/p/1/src/idx")
+           (bwrap (cat "XX" base "<>" (bytes-byte 0) (bytes-byte 127)))
+           (ref (cat "../" pad "/./x?k=" pad "#f" pad))
+           (rwrap (cat "YY" ref "<" (bytes-byte 0) (bytes-byte 127) (bytes-byte 255) "?#:."))
+           (want (cat "https://example.test:8443/p/1/" pad "/x?k=" pad "#f" pad))
+           (got (strbuf-to-str (u/uri-resolve-span-into! bwrap 2 (fx+ 2 (len base)) rwrap 2 (fx+ 2 (len ref)) (strbuf-new 128))))
+           (bad-ctl (cat "../" pad (bytes-byte 1) "/x"))
+           (bad-del (cat "../" pad "?k=" pad (bytes-byte 127)))
+           (bad-p00 (cat "../" pad "?k=" pad "%00")))
+      (and (equal got want)
+           (match (u/uri-parse want)
+             ((r/Ok parsed)
+              (and (equal (u/uri-scheme parsed) "https")
+                   (equal (u/uri-host parsed) "example.test")
+                   (equal (u/uri-port parsed) 8443)
+                   (equal (u/uri-path parsed) (cat "/p/1/" pad "/x"))
+                   (equal (u/uri-query parsed) (cat "k=" pad))
+                   (equal (u/uri-fragment parsed) (cat "f" pad))))
+             ((r/Err _) nil))
+           (err? (u/uri-resolve base bad-ctl))
+           (err? (u/uri-resolve base bad-del))
+           (err? (u/uri-resolve base bad-p00))
+           (match (u/uri-resolve base (cat pad "x/y:z"))
+             ((r/Ok s) (equal s (cat "https://example.test:8443/p/1/src/" pad "x/y:z")))
+             ((r/Err _) nil))
+           (swar8-rel-slice-ok? (fx+ k 1))))))
+
 ;; One marker only when every regression check passed.
 (def main () -> str
   (let ((failures (->> (tests)
                     (check "SWAR8 span resolution and single-/./ edge cases" (swar8-span-tests))
+                    (check "SWAR8 0..33B strict-slice & control/pct00 regressions" (swar8-rel-slice-ok? 0))
                     (check "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri))
                     (check "RFC 3492 leading-delimiter Punycode decoding" (punycode-leading-delimiter-tests)))))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))

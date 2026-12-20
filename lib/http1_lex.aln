@@ -144,28 +144,28 @@
   (def- scan-vchars ((s str) (i i64) (end i64)) -> i64
     (scan-vchars-8 s i (fx- end 8) end))
 
-  ;; Skips seven non-CTL, non-DEL lanes (0x20..0x7E and 0x80..0xFF obs-text/UTF-8) per step; lands directly on the
-  ;; first byte in {0x00..0x1F, 0x7F} via i64-ctz (only the lowest flagged lane is exact, so ctz is required).
+  ;; Skips eight non-CTL, non-DEL lanes (0x20..0x7E and 0x80..0xFF obs-text/UTF-8) per single u64 load; lands directly
+  ;; on the first byte in {0x00..0x1F, 0x7F} via i64-ctz (only lowest flagged lane exact; zero loads >= end).
   (def- skip-field-words ((s str) (i i64) (end i64)) -> i64
-    (if (fx> (fx+ i 7) end) i
-      (let* ((x (bytes-u56-at s i))
-             (l7 282578800148737)
-             (m7 36170086419038336)
-             (a (fxand x 63297651233317088))
-             (d (fxxor x 35887507618889599))
-             (hit (fxand (fxor (fxand (fx- a l7) (fxxor -1 a))
-                               (fxand (fx- d l7) (fxxor -1 d))) m7)))
-        (if (fx= hit 0)
-          (skip-field-words s (fx+ i 7) end)
+    (if (fx> (fx+ i 8) end) i
+      (let* ((x (bytes-u64-at s i))
+             (c01 (u64 (h1-u64-splat 1)))
+             (a (u64-and x (u64 (h1-u64-splat 224))))
+             (d (u64-xor x (u64 (h1-u64-splat 127))))
+             (hit (u64-and (u64-or (u64-and (u64- a c01) (u64-not a))
+                                   (u64-and (u64- d c01) (u64-not d)))
+                           (u64 (h1-u64-splat 128)))))
+        (if (u64= hit (u64 0))
+          (skip-field-words s (fx+ i 8) end)
           (fx+ i (fxshr (i64-ctz hit) 3))))))
 
-  ;; Skips contiguous HTAB (0x09) bytes so runs of tabs never bounce back into 7-byte word scans.
+  ;; Skips contiguous HTAB (0x09) bytes so runs of tabs never bounce back into 8-byte word scans.
   (def- skip-htabs ((s str) (i i64) (end i64)) -> i64
     (if (and (fx< i end) (fx= (byte s i) 9)) (skip-htabs s (fx+ i 1) end) i))
 
   ;; Field-byte validator continuation (HEAD~1 loop) for values holding HTAB or obs-text past the ASCII prefix.
   (def- all-field-bytes-go ((s str) (i i64) (end i64) (swar bool)) -> bool
-    (let ((p (if (and swar (fx>= (fx- end i) 7)) (skip-field-words s i end) i)))
+    (let ((p (if (and swar (fx>= (fx- end i) 8)) (skip-field-words s i end) i)))
       (if (fx>= p end)
         t
         (let ((b (byte s p)))
@@ -174,11 +174,15 @@
             ((fx= b 9) (all-field-bytes-go s (skip-htabs s (fx+ p 1) end) end t))
             (t nil))))))
 
-  ;; Unboxed 8-byte (64-bit) SWAR loop for VCHAR (0x21..0x7E).
+  ;; Unboxed 16-byte/8-byte (u64) SWAR loop for VCHAR (0x21..0x7E), zero loads past lim+8.
   (def- all-vchar-8 ((s str) (i i64) (lim i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) lim)
+       (if (u64= (u64-or (vchar8-bad (bytes-u64-at s i)) (vchar8-bad (bytes-u64-at s (fx+ i 8)))) (u64 0))
+         (all-vchar-8 s (fx+ i 16) lim)
+         nil))
       ((fx> i lim) t)
-      ((u64= (vchar8-bad (bytes-u64-at s i)) (u64 0)) (all-vchar-8 s (fx+ i 8) lim))
+      ((u64= (vchar8-bad (bytes-u64-at s i)) (u64 0)) t)
       (t nil)))
 
   ;; Returns t when every byte in s[i .. end) is VCHAR (0x21..0x7E) (overlapping-end 8-byte u64 SWAR + 4B u32 fast path).
@@ -191,11 +195,15 @@
         ((u64= (vchar8-bad (bytes-u64-at s (fx- end 8))) (u64 0)) (all-vchar-8 s i (fx- end 8)))
         (t nil))))
 
-  ;; Unboxed 8-byte (64-bit) SWAR loop for printable ASCII (0x20..0x7E), falling back on HTAB/obs-text.
+  ;; Unboxed 16-byte/8-byte (u64) SWAR loop for printable ASCII (0x20..0x7E), falling back on HTAB/obs-text.
   (def- all-ascii-8 ((s str) (i i64) (lim i64) (end i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) lim)
+       (if (u64= (u64-or (ascii8-bad (bytes-u64-at s i)) (ascii8-bad (bytes-u64-at s (fx+ i 8)))) (u64 0))
+         (all-ascii-8 s (fx+ i 16) lim end)
+         (all-field-bytes-go s i end t)))
       ((fx> i lim) t)
-      ((u64= (ascii8-bad (bytes-u64-at s i)) (u64 0)) (all-ascii-8 s (fx+ i 8) lim end))
+      ((u64= (ascii8-bad (bytes-u64-at s i)) (u64 0)) t)
       (t (all-field-bytes-go s i end t))))
 
   ;; Returns t when every byte in s[i .. end) satisfies field-byte? (fast 2-word u64 check for <= 16B, u32 for 4..7B).
@@ -722,11 +730,11 @@
            ((res/Ok pr) (values (car pr) (cdr pr) nil))
            ((res/Err m) (values nil nil m))))))
 
-  ;; Cold continuation of scan-line after HTAB or obs-text (HEAD~1 scan-line-loop): skips 7-byte field words
+  ;; Cold continuation of scan-line after HTAB or obs-text (HEAD~1 scan-line-loop): skips 8-byte field words
   ;; (printable + obs-text), re-entering word scans only after HTAB runs.
   (def- scan-line-slow ((raw str) (start i64) (scan-hi i64) (n i64) (i i64)
                         (max-line i64) (hdr-limit i64) (line-le-hdr bool) (swar bool)) -> (values i64 i64 i64 str)
-    (let ((p (if (and swar (fx>= (fx- scan-hi start) 7)) (skip-field-words raw start scan-hi) start)))
+    (let ((p (if (and swar (fx>= (fx- scan-hi start) 8)) (skip-field-words raw start scan-hi) start)))
       (if (fx>= p scan-hi)
         (cond
           ((fx< scan-hi n)
