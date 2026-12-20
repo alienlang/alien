@@ -951,8 +951,12 @@
                ((s0 !f64-vec) (f64-vec-set (f64-vec-set z0 0 (f64+ a0r a0i)) m2 (f64- a0r a0i)))
                ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set z1 0 (f64+ b0r b0i)) 1 0.0)
                                                         m2 (f64- b0r b0i)) (fx+ m2 1) 0.0))
-               (hm (fxshr m 1)))
-          (res/Ok (cons (unpack-r3-z0 s0 w 1 m hm) (unpack-r3-z1 s1 w 1 m hm)))))))
+               (hm (fxshr m 1))
+               (r0 (unpack-r3-z0 s0 w 1 m hm))
+               (r1 (unpack-r3-z1 s1 w 1 m hm)))
+          (if (and (lanes-finite? r0 (fx+ m2 1)) (lanes-finite? r1 (fx+ m2 2)))
+            (res/Ok (cons r0 r1))
+            (res/Err "cheb: nonfinite radix-3 DCT output"))))))
 
   ;; Converts Lobatto samples ordered from b to a to a full Chebyshev interpolant.
   (def cheb-from-values ((v f64-vec) (a f64) (b f64) (limits ChebLimits)) -> (res/Result ChebFun str)

@@ -470,6 +470,24 @@
            (step (choose-ring-cw w slots)))
       (gauss-cols-f64 src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0))))
 
+  ;; Fast SIMD finiteness check: a finite sum proves every lane finite; falls back to exact scan on sum overflow.
+  (def- fbuf-all-finite? ((v f64-vec) (n i64)) -> bool
+    (or (c/f64-finite? (f64-vec-sum v)) (all-finite-f64? v 0 n)))
+
+  ;; Normalizes -0.0 to +0.0 in place across v[i..end) via IEEE-754 (v + 0.0) so f64 blur never emits -0.0.
+  (def- norm-f64-pos0 ((v !f64-vec) (i i64) (end i64)) -> f64-vec
+    (if (fx>= i end) v (norm-f64-pos0 (f64-vec-set v i (f64+ (f64-vec-ref v i) 0.0)) (fx+ i 1) end)))
+
+  ;; Exact power-of-two post-scaling (* 8.0) with finite DBL_MAX clamp against 1-ULP sum(kh) overshoot at DBL_MAX.
+  (def- unscale-f64-8 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (let* ((v (f64* (f64-vec-ref src i) 8.0))
+             (fv (cond
+                   ((c/f64-finite? v) v)
+                   ((f64> v 0.0) 1.7976931348623157e308)
+                   (t -1.7976931348623157e308))))
+        (unscale-f64-8 src (f64-vec-set dst i fv) (fx+ i 1) n))))
+
   ;; Streaming ring-buffer Gaussian blur (f64 -> f64) for column span [x0, x0+cw) and rows [y0, y1) directly into dst.
   (def- gauss-ring-fbuf-go ((src f64-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (y1 i64) (ybase i64)
                             (sy i64) (sy-pre i64) (all-fit bool) (slots i64) (zoff i64) (kh f64-vec) (r i64)
@@ -490,7 +508,7 @@
 
   ;; Column-block loop for f64 -> f64 Gaussian strip [y0, y1) writing directly into dst (zero nested arenas).
   (def- gauss-cols-fbuf ((src f64-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (slots i64)
-                         (all-fit bool) (kh f64-vec) (r i64) (border BorderMode) (dst !f64-vec)) -> f64-vec
+                         (all-fit bool) (kh f64-vec) (r i64) (border BorderMode) (dst !f64-vec)) -> !f64-vec
     (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
              (zoff (fx* slots cw))
@@ -501,13 +519,15 @@
                               (f64-vec-make (fx+ cw (fxshl r 1)) 0.0) (f64-vec-make hcap 0.0) dst)))
         (gauss-cols-fbuf src w h y0 y1 (fx+ x0 cw) step slots all-fit kh r border d1))))
 
-  ;; Computes one strip [y0, y1) of symmetric Gaussian blur from f64 src into an f64 strip.
+  ;; Computes one strip [y0, y1) of symmetric Gaussian blur from f64 src into an f64 strip with +0.0 output normalization.
   (def- gauss-strip-f64-buf ((src f64-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                              (border BorderMode)) -> f64-vec
     (let* ((all-fit (and (fx> r 0) (fx>= r h)))
            (slots (if all-fit h (fx+ (fxshl r 1) 1)))
-           (step (choose-ring-cw w slots)))
-      (gauss-cols-fbuf src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0))))
+           (step (choose-ring-cw w slots))
+           (n (fx* (fx- y1 y0) w))
+           ((d !f64-vec) (gauss-cols-fbuf src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make n 0.0))))
+      (norm-f64-pos0 d 0 n)))
 
   ;; Shared validated Gaussian blur implementation (par-p selects single-fork pmap-vec parallelism).
   (def- gaussian-blur-u8-impl ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
@@ -578,7 +598,18 @@
   (def vision-gaussian-blur-f64-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
     (gaussian-blur-f64-impl g sigma 0 border (c/vision-default-limits) t))
 
-  ;; Separable Gaussian blur operating directly on a validated w x h f64-vec buffer (used by Harris).
+  ;; Executes sequential or single-fork pmap-vec separable Gaussian blur over an f64-vec plane.
+  (def- blur-f64-buf-run ((src f64-vec) (w i64) (h i64) (kh f64-vec) (r i64)
+                           (border BorderMode) (px i64) (par-p bool)) -> f64-vec
+    (if (and par-p (fx>= h 32) (fx>= px 32768))
+      (let* ((ranges (c/make-strip-ranges h 16))
+             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
+                                 (gauss-strip-f64-buf src w h (car rg) (cdr rg) kh r border))
+                               ranges)))
+        (c/concat-f64-strips strips px))
+      (gauss-strip-f64-buf src w h 0 h kh r border)))
+
+  ;; Separable Gaussian blur operating directly on a validated w x h f64-vec buffer (lazy overflow fallback up to DBL_MAX).
   (def- gaussian-blur-f64-buf-impl ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode)
                                     (lim VisionLimits) (par-p bool)) -> (res/Result f64-vec str)
     (match (c/vision-check-gray-dims w h lim)
@@ -586,18 +617,16 @@
       ((res/Ok px)
        (cond
          ((not (fx= (f64-vec-len buf) px)) (res/Err "vision: f64 buffer length mismatch"))
-         ((not (all-finite-f64? buf 0 px)) (res/Err "vision: f64 buffer contains non-finite value"))
+         ((not (fbuf-all-finite? buf px)) (res/Err "vision: f64 buffer contains non-finite value"))
          (t (match (build-gauss-half sigma 0 lim)
               ((res/Err e) (res/Err e))
               ((res/Ok kh)
-               (let ((r (fx- (f64-vec-len kh) 1)))
-                 (if (and par-p (fx>= h 32) (fx>= px 32768))
-                   (let* ((ranges (c/make-strip-ranges h 16))
-                          (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
-                                              (gauss-strip-f64-buf buf w h (car rg) (cdr rg) kh r border))
-                                            ranges)))
-                     (res/Ok (c/concat-f64-strips strips px)))
-                   (res/Ok (gauss-strip-f64-buf buf w h 0 h kh r border)))))))))))
+               (let* ((r (fx- (f64-vec-len kh) 1))
+                      (raw (blur-f64-buf-run buf w h kh r border px par-p)))
+                 (if (fbuf-all-finite? raw px)
+                   (res/Ok raw)
+                   (let ((scaled (blur-f64-buf-run (f64-vec-scale buf 0.125) w h kh r border px par-p)))
+                     (res/Ok (unscale-f64-8 scaled (f64-vec-make px 0.0) 0 px))))))))))))
 
   ;; Sequential separable Gaussian blur over an f64-vec plane under explicit limits.
   (def vision-gaussian-blur-f64-buf-opts ((buf f64-vec) (w i64) (h i64) (sigma f64)

@@ -6142,6 +6142,24 @@
        (print (cat "[FAIL] vision_oracle live NumPy/SciPy differential -O2: " out))
        (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Builds tests/vision_regress_test.aln at -O2 and bounds crash + peak RSS on large column-tiled Harris workloads.
+(def- vision-harris-mem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((b (sh/path-join tmp-dir "vision_harris_mem")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "vision_regress Harris tiling build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/vision_regress_test.aln" "--bin" b) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" b) (list b)))
+         (b2m (vec 33554432 268435456 (if tm 57344 0) 30))
+         (bresp (vec 33554432 536870912 (if tm 102400 0) 30))
+         (b33m (vec 67108864 2147483648 (if tm 169984 0) 60)))
+    (if tm nil (print "[SKIP] vision Harris tiling RSS: GNU time not found"))
+    (if (sh/file-p b)
+      (->> built
+        (run-peak-live-case cmd "vision_regress Harris 2M threshold tiling RSS -O2" "check-harris-2m-mem" "HARRIS_2M_MEM_OK" b2m)
+        (run-peak-live-case cmd "vision_regress Harris 8.37M response tiling RSS -O2" "check-harris-resp-mem" "HARRIS_RESP_MEM_OK" bresp)
+        (run-peak-live-case cmd "vision_regress Harris 33.59M ring crash+RSS -O2" "check-harris-33m" "HARRIS_33M_OK" b33m))
+      built)))
+
 ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
 ;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
 (def run-vision ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -6154,6 +6172,7 @@
       (run-modes repo-dir alien "vision_regress review regressions (H1, M1-M3, LOWs)" "tests/vision_regress_test.aln"
         (list "--strict-types" "--caps" "none") "VISION_REGRESS_OK ALL_TESTS_PASSED" (all-modes))
       (run-pure-a64 repo-dir alien tmp-dir "vision_regress" "tests/vision_regress_test.aln")
+      (vision-harris-mem repo-dir alien tmp-dir)
       (run-vision-oracle repo-dir alien)
       (run-modes repo-dir alien "vision_hostile crafted + 4k mutants --strict-types --caps io,try"
         "tests/vision_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
