@@ -1382,6 +1382,7 @@ static bool rt_op_ew_chain(RtState *st, const RtSlot *in, const RtEwChainSpec *s
 
 #define RT_WPACK_Q4_MIN_M 4
 #define RT_WPACK_Q8_MIN_M 2
+#define RT_WPACK_Q8_VNNI_MIN_M 1
 #define RT_WPACK_Q8_KC 2048
 
 /* Bytes of a q8_vnni pack. */
@@ -1495,6 +1496,8 @@ typedef struct {
     int64_t m, n, k, ka;
     bool q4;
     bool bad;         /* set by any worker that meets a nonfinite activation */
+    _Atomic int64_t next;
+    int64_t chunk;
 } RtWpqGemm;
 
 /* Quantizes rows [r0, r1) exactly like rt_op_qgemm's q8_vnni activation path. */
@@ -1516,29 +1519,31 @@ static void rt_wpq_quant_rows(RtWpqGemm *g, int64_t r0, int64_t r1) {
             memset(q, 0, (size_t)g->ka);
         } else {
             const __m512 vasc = _mm512_set1_ps(asc);
-            int64_t j = 0;
-            for (; j + 16 <= g->k; j += 16) {
-                __m512i qi = rt_quant_round16_avx512(_mm512_loadu_ps(arow + j), vasc, vmin, vmax);
-                rsum += (int64_t)_mm512_reduce_add_epi32(qi);
-                _mm_storeu_si128((__m128i *)(void *)(q + j), _mm512_cvtsepi32_epi8(qi));
+            for (int64_t k0 = 0; k0 < g->k; k0 += 16384) {
+                int64_t k1 = g->k - k0 < 16384 ? g->k : k0 + 16384, j = k0;
+                __m512i vsum = _mm512_setzero_si512();
+                for (; j + 16 <= k1; j += 16) {
+                    __m512i qi = rt_quant_round16_avx512(_mm512_loadu_ps(arow + j), vasc, vmin, vmax);
+                    vsum = _mm512_add_epi32(vsum, qi);
+                    _mm_storeu_si128((__m128i *)(void *)(q + j), _mm512_cvtsepi32_epi8(qi));
+                }
+                if (j < k1) {
+                    int64_t rem = k1 - j;
+                    __mmask16 mk = (__mmask16)((1u << (unsigned)rem) - 1u);
+                    __m512i qi = rt_quant_round16_mask_avx512(mk, _mm512_maskz_loadu_ps(mk, arow + j), vasc, vmin, vmax);
+                    vsum = _mm512_add_epi32(vsum, qi);
+                    int8_t tmp[16]; _mm_storeu_si128((__m128i *)(void *)tmp, _mm512_cvtsepi32_epi8(qi));
+                    memcpy(q + j, tmp, (size_t)rem);
+                }
+                rsum += (int64_t)rt_avx512_hsum_epi32(vsum);
             }
-            for (; j < g->k; ++j) {
-                float x = arow[j];
-                if (x == 0.0f) x = 0.0f;
-                int32_t v = rt_rne_i32(x / asc);
-                if (v < -127) v = -127;
-                if (v > 127) v = 127;
-                q[j] = (int8_t)v;
-                rsum += v;
-            }
-            for (; j < g->ka; ++j) q[j] = 0;
+            for (int64_t j = g->k; j < g->ka; ++j) q[j] = 0;
         }
         g->asum[r] = rsum;
         if (g->q4) {
             int64_t ngrp = g->k / 32;
             for (int64_t gi = 0; gi < ngrp; ++gi) {
-                int32_t s = 0;
-                for (int64_t j = 0; j < 32; ++j) s += q[gi * 32 + j];
+                int32_t s = 0; for (int64_t j = 0; j < 32; ++j) s += q[gi * 32 + j];
                 g->gsum[r * ngrp + gi] = 8 * s;
             }
         }
@@ -1550,75 +1555,127 @@ static void rt_wpq_quant_task(void *ctx, int tid, int nt) {
     rt_wpq_quant_rows(g, g->m * tid / nt, g->m * (tid + 1) / nt);
 }
 
-/* q8 MR x (16 * NV) int32 block over kq 4-byte steps, resuming partial dots kept in C. */
-#define RT_WPQ8_UKR(MR, NV)                                                                      \
-    static void rt_wpq8_ukr_##MR##_##NV(const int8_t *a, int64_t lda, const uint8_t *w,        \
-                                        int64_t wstride, int32_t *c, int64_t ldc, int64_t kq,  \
-                                        bool first) {                                          \
-        __m512i acc[MR][NV];                                                                   \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r)                                   \
-            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v)                               \
-                acc[r][v] = first ? _mm512_setzero_si512()                                     \
-                                  : _mm512_loadu_si512((const void *)(c + r * ldc + 16 * v));  \
-        for (int64_t s = 0; s < kq; ++s) {                                                     \
-            __m512i wv[NV];                                                                    \
-            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v)                               \
-                wv[v] = _mm512_loadu_si512((const void *)(w + v * wstride + s * 64));          \
-            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                             \
-                int32_t pr;                                                                    \
-                memcpy(&pr, a + r * lda + 4 * s, sizeof(pr));                                  \
-                __m512i av = _mm512_set1_epi32(pr);                                            \
-                _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v)                           \
-                    acc[r][v] = _mm512_dpbusd_epi32(acc[r][v], wv[v], av);                     \
-            }                                                                                  \
-        }                                                                                      \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r)                                   \
-            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v)                               \
-                _mm512_storeu_si512((void *)(c + r * ldc + 16 * v), acc[r][v]);                \
+#define RT_WPQ8_UKR(MR, NV) \
+    static void rt_wpq8_ukr_##MR##_##NV(const int8_t *a, int64_t lda, const uint8_t *w, int64_t wstride, \
+                                        int32_t *c, int64_t ldc, int64_t kq, bool first) { \
+        __m512i acc[MR][NV]; \
+        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) \
+            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v) \
+                acc[r][v] = first ? _mm512_setzero_si512() : _mm512_loadu_si512((const void *)(c + r * ldc + 16 * v)); \
+        for (int64_t s = 0; s < kq; ++s) { \
+            __m512i wv[NV]; \
+            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v) wv[v] = _mm512_loadu_si512((const void *)(w + v * wstride + s * 64)); \
+            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
+                int32_t pr; memcpy(&pr, a + r * lda + 4 * s, sizeof(pr)); \
+                __m512i av = _mm512_set1_epi32(pr); \
+                _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v) acc[r][v] = _mm512_dpbusd_epi32(acc[r][v], wv[v], av); \
+            } \
+        } \
+        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) \
+            _Pragma("GCC unroll 3") for (int v = 0; v < NV; ++v) _mm512_storeu_si512((void *)(c + r * ldc + 16 * v), acc[r][v]); \
     }
-#define RT_WPQ8_UKR_ROWS(NV) \
-    RT_WPQ8_UKR(1, NV) RT_WPQ8_UKR(2, NV) RT_WPQ8_UKR(3, NV) RT_WPQ8_UKR(4, NV) \
+#define RT_WPQ8_UKR_ROWS(NV) RT_WPQ8_UKR(1, NV) RT_WPQ8_UKR(2, NV) RT_WPQ8_UKR(3, NV) RT_WPQ8_UKR(4, NV) \
     RT_WPQ8_UKR(5, NV) RT_WPQ8_UKR(6, NV) RT_WPQ8_UKR(7, NV) RT_WPQ8_UKR(8, NV)
-RT_WPQ8_UKR_ROWS(1)
-RT_WPQ8_UKR_ROWS(2)
-RT_WPQ8_UKR_ROWS(3)
+RT_WPQ8_UKR_ROWS(1) RT_WPQ8_UKR_ROWS(2) RT_WPQ8_UKR_ROWS(3)
 #undef RT_WPQ8_UKR_ROWS
 #undef RT_WPQ8_UKR
-
 typedef void (*RtWpq8Ukr)(const int8_t *, int64_t, const uint8_t *, int64_t, int32_t *, int64_t, int64_t, bool);
 static const RtWpq8Ukr rt_wpq8_ukrs[9][4] = {
     { NULL, NULL, NULL, NULL },
-    { NULL, rt_wpq8_ukr_1_1, rt_wpq8_ukr_1_2, rt_wpq8_ukr_1_3 },
-    { NULL, rt_wpq8_ukr_2_1, rt_wpq8_ukr_2_2, rt_wpq8_ukr_2_3 },
-    { NULL, rt_wpq8_ukr_3_1, rt_wpq8_ukr_3_2, rt_wpq8_ukr_3_3 },
-    { NULL, rt_wpq8_ukr_4_1, rt_wpq8_ukr_4_2, rt_wpq8_ukr_4_3 },
-    { NULL, rt_wpq8_ukr_5_1, rt_wpq8_ukr_5_2, rt_wpq8_ukr_5_3 },
-    { NULL, rt_wpq8_ukr_6_1, rt_wpq8_ukr_6_2, rt_wpq8_ukr_6_3 },
-    { NULL, rt_wpq8_ukr_7_1, rt_wpq8_ukr_7_2, rt_wpq8_ukr_7_3 },
-    { NULL, rt_wpq8_ukr_8_1, rt_wpq8_ukr_8_2, rt_wpq8_ukr_8_3 },
+    { NULL, rt_wpq8_ukr_1_1, rt_wpq8_ukr_1_2, rt_wpq8_ukr_1_3 }, { NULL, rt_wpq8_ukr_2_1, rt_wpq8_ukr_2_2, rt_wpq8_ukr_2_3 },
+    { NULL, rt_wpq8_ukr_3_1, rt_wpq8_ukr_3_2, rt_wpq8_ukr_3_3 }, { NULL, rt_wpq8_ukr_4_1, rt_wpq8_ukr_4_2, rt_wpq8_ukr_4_3 },
+    { NULL, rt_wpq8_ukr_5_1, rt_wpq8_ukr_5_2, rt_wpq8_ukr_5_3 }, { NULL, rt_wpq8_ukr_6_1, rt_wpq8_ukr_6_2, rt_wpq8_ukr_6_3 },
+    { NULL, rt_wpq8_ukr_7_1, rt_wpq8_ukr_7_2, rt_wpq8_ukr_7_3 }, { NULL, rt_wpq8_ukr_8_1, rt_wpq8_ukr_8_2, rt_wpq8_ukr_8_3 },
 };
 
-/* Converts the finished int32 dots of columns [c0, c0 + nc) to f32 in place. */
+static inline void rt_wpq8_store16_f64(__m512i vdot, int64_t b128, __m512d vas,
+                                       const float *sw, float *dst, int64_t nc) {
+    if (nc <= 0) return;
+    if (__builtin_expect(nc >= 16, 1)) {
+        __m512i vd = _mm512_sub_epi32(vdot, _mm512_set1_epi32((int32_t)b128));
+        __m512d d0 = _mm512_cvtepi32_pd(_mm512_castsi512_si256(vd));
+        __m512d d1 = _mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(vd, 1));
+        __m512d p0 = _mm512_mul_pd(_mm512_mul_pd(d0, vas), _mm512_cvtps_pd(_mm256_loadu_ps(sw)));
+        __m512d p1 = _mm512_mul_pd(_mm512_mul_pd(d1, vas), _mm512_cvtps_pd(_mm256_loadu_ps(sw + 8)));
+        _mm256_storeu_ps(dst, _mm512_cvtpd_ps(p0));
+        _mm256_storeu_ps(dst + 8, _mm512_cvtpd_ps(p1));
+        return;
+    }
+    int32_t tmp[16];
+    _mm512_storeu_si512((void *)tmp, vdot);
+    double as = _mm_cvtsd_f64(_mm512_castpd512_pd128(vas));
+    for (int64_t j = 0; j < nc; ++j) dst[j] = (float)((double)((int64_t)tmp[j] - b128) * as * (double)sw[j]);
+}
+
 static void rt_wpq8_epilogue(const RtWpqGemm *g, int64_t c0, int64_t nc) {
     for (int64_t r = 0; r < g->m; ++r) {
         float *crow = g->c + r * g->n + c0;
-        if (g->azero[r]) {
-            for (int64_t j = 0; j < nc; ++j) crow[j] = 0.0f;
-            continue;
-        }
-        const int32_t *irow = (const int32_t *)(const void *)crow;
+        if (g->azero[r]) { memset(crow, 0, (size_t)nc * 4u); continue; }
         double as = (double)g->ascale[r];
         int64_t b128 = 128LL * g->asum[r];
-        for (int64_t j = 0; j < nc; ++j) {
-            int32_t dot;
-            memcpy(&dot, irow + j, sizeof(dot));
+        __m512d vas = _mm512_set1_pd(as);
+        int64_t j = 0;
+        for (; j + 16 <= nc; j += 16)
+            rt_wpq8_store16_f64(_mm512_loadu_si512((const void *)(crow + j)), b128, vas, g->sw + c0 + j, crow + j, 16);
+        for (; j < nc; ++j) {
+            int32_t dot; memcpy(&dot, crow + j, sizeof(dot));
             crow[j] = (float)((double)((int64_t)dot - b128) * as * (double)g->sw[c0 + j]);
         }
     }
 }
 
-/* Int32 tile staging for a column panel narrower than 48 (or a ragged N): the microkernels
- * always write whole 16-lane vectors, so ragged panels go through this stack tile. */
+static void rt_wpq8_m1_groups(const RtWpqGemm *g, int64_t g0, int64_t g1) {
+    if (g->azero[0]) {
+        int64_t c0 = g0 * 16, c1 = g1 * 16;
+        if (c1 > g->n) c1 = g->n;
+        if (c0 < c1) memset(g->c + c0, 0, (size_t)(c1 - c0) * 4u);
+        return;
+    }
+    const int64_t kq = g->ka / 4, ws = kq * 64, b128 = 128LL * g->asum[0];
+    const __m512d vas = _mm512_set1_pd((double)g->ascale[0]);
+    int64_t cg = g0;
+    for (; cg + 4 <= g1; cg += 4) {
+        const uint8_t *w0 = g->wp + (size_t)cg * (size_t)ws, *w1 = w0 + ws, *w2 = w1 + ws, *w3 = w2 + ws;
+        __m512i c0 = _mm512_setzero_si512(), c1 = c0, c2 = c0, c3 = c0;
+        int64_t s = 0;
+        for (; s + 4 <= kq; s += 4) {
+            if (s + 8 < kq) {
+                int64_t pf = (s + 8) * 64;
+                _mm_prefetch((const char *)(w0 + pf), _MM_HINT_T0); _mm_prefetch((const char *)(w1 + pf), _MM_HINT_T0);
+                _mm_prefetch((const char *)(w2 + pf), _MM_HINT_T0); _mm_prefetch((const char *)(w3 + pf), _MM_HINT_T0);
+            }
+            _Pragma("GCC unroll 4") for (int u = 0; u < 4; ++u) {
+                int32_t pr; memcpy(&pr, g->as8 + 4 * (s + u), sizeof(pr));
+                __m512i av = _mm512_set1_epi32(pr);
+                int64_t off = (s + u) * 64;
+                c0 = _mm512_dpbusd_epi32(c0, _mm512_loadu_si512((const void *)(w0 + off)), av);
+                c1 = _mm512_dpbusd_epi32(c1, _mm512_loadu_si512((const void *)(w1 + off)), av);
+                c2 = _mm512_dpbusd_epi32(c2, _mm512_loadu_si512((const void *)(w2 + off)), av);
+                c3 = _mm512_dpbusd_epi32(c3, _mm512_loadu_si512((const void *)(w3 + off)), av);
+            }
+        }
+        for (; s < kq; ++s) {
+            int32_t pr; memcpy(&pr, g->as8 + 4 * s, sizeof(pr));
+            __m512i av = _mm512_set1_epi32(pr);
+            c0 = _mm512_dpbusd_epi32(c0, _mm512_loadu_si512((const void *)(w0 + s * 64)), av);
+            c1 = _mm512_dpbusd_epi32(c1, _mm512_loadu_si512((const void *)(w1 + s * 64)), av);
+            c2 = _mm512_dpbusd_epi32(c2, _mm512_loadu_si512((const void *)(w2 + s * 64)), av);
+            c3 = _mm512_dpbusd_epi32(c3, _mm512_loadu_si512((const void *)(w3 + s * 64)), av);
+        }
+        int64_t c = cg * 16;
+        rt_wpq8_store16_f64(c0, b128, vas, g->sw + c,      g->c + c,      g->n - c);
+        rt_wpq8_store16_f64(c1, b128, vas, g->sw + c + 16, g->c + c + 16, g->n - (c + 16));
+        rt_wpq8_store16_f64(c2, b128, vas, g->sw + c + 32, g->c + c + 32, g->n - (c + 32));
+        rt_wpq8_store16_f64(c3, b128, vas, g->sw + c + 48, g->c + c + 48, g->n - (c + 48));
+    }
+    for (; cg < g1; ++cg) {
+        const uint8_t *w0 = g->wp + (size_t)cg * (size_t)ws;
+        __m512i acc = _mm512_setzero_si512();
+        for (int64_t s = 0; s < kq; ++s) { int32_t pr; memcpy(&pr, g->as8 + 4 * s, 4); acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512((const void *)(w0 + s * 64)), _mm512_set1_epi32(pr)); }
+        rt_wpq8_store16_f64(acc, b128, vas, g->sw + cg * 16, g->c + cg * 16, g->n - cg * 16);
+    }
+}
+
 static void rt_wpq8_panel(const RtWpqGemm *g, int64_t cg, int64_t nv, int64_t k0, int64_t kq,
                           int32_t *tile, int64_t ldt) {
     int64_t strips = (g->m + 7) / 8;
@@ -1630,30 +1687,50 @@ static void rt_wpq8_panel(const RtWpqGemm *g, int64_t cg, int64_t nv, int64_t k0
     }
 }
 
-/* One worker's column groups: 48-column panels, K blocked for M > 8. */
 static void rt_wpq8_task(void *ctx, int tid, int nt) {
-    const RtWpqGemm *g = (const RtWpqGemm *)ctx;
+    RtWpqGemm *g = (RtWpqGemm *)ctx;
     int64_t ng16 = rt_wp_ceil(g->n, 16);
-    int64_t g0 = ng16 * tid / nt, g1 = ng16 * (tid + 1) / nt;
+    if (g->m == 1) {
+        if (nt > 1 && g->chunk > 0) {
+            for (;;) {
+                int64_t g0 = atomic_fetch_add_explicit(&g->next, g->chunk, memory_order_relaxed);
+                if (g0 >= ng16) return;
+                int64_t g1 = g0 + g->chunk < ng16 ? g0 + g->chunk : ng16;
+                rt_wpq8_m1_groups(g, g0, g1);
+            }
+        }
+        rt_wpq8_m1_groups(g, ng16 * tid / nt, ng16 * (tid + 1) / nt);
+        return;
+    }
     int64_t kcb = g->m <= 8 ? g->ka : RT_WPACK_Q8_KC;
     bool direct = (g->n % 16) == 0;
     int32_t *tile = NULL;
     if (!direct) {
         tile = (int32_t *)malloc((size_t)g->m * 48u * sizeof(int32_t));
-        if (!tile) { __atomic_store_n((bool *)&g->bad, true, __ATOMIC_RELAXED); return; }
+        if (!tile) { __atomic_store_n(&g->bad, true, __ATOMIC_RELAXED); return; }
     }
-    for (int64_t cg = g0; cg < g1; cg += 3) {
-        int64_t nv = g1 - cg < 3 ? g1 - cg : 3;
-        int64_t c0 = cg * 16;
-        int64_t nc = g->n - c0 < nv * 16 ? g->n - c0 : nv * 16;
-        for (int64_t k0 = 0; k0 < g->ka; k0 += kcb) {
-            int64_t kc = g->ka - k0 < kcb ? g->ka - k0 : kcb;
-            if (direct) rt_wpq8_panel(g, cg, nv, k0, kc / 4, (int32_t *)(void *)(g->c + c0), g->n);
-            else rt_wpq8_panel(g, cg, nv, k0, kc / 4, tile, 48);
+    for (int iter = 0;; ++iter) {
+        int64_t g0, g1;
+        if (nt > 1 && g->chunk > 0) {
+            g0 = atomic_fetch_add_explicit(&g->next, g->chunk, memory_order_relaxed);
+            if (g0 >= ng16) break;
+            g1 = g0 + g->chunk < ng16 ? g0 + g->chunk : ng16;
+        } else {
+            if (iter > 0) break;
+            g0 = ng16 * tid / nt; g1 = ng16 * (tid + 1) / nt;
         }
-        if (!direct)
-            for (int64_t r = 0; r < g->m; ++r) memcpy(g->c + r * g->n + c0, tile + r * 48, (size_t)nc * 4u);
-        rt_wpq8_epilogue(g, c0, nc);
+        for (int64_t cg = g0; cg < g1; cg += 3) {
+            int64_t nv = g1 - cg < 3 ? g1 - cg : 3, c0 = cg * 16;
+            int64_t nc = g->n - c0 < nv * 16 ? g->n - c0 : nv * 16;
+            for (int64_t k0 = 0; k0 < g->ka; k0 += kcb) {
+                int64_t kc = g->ka - k0 < kcb ? g->ka - k0 : kcb;
+                if (direct) rt_wpq8_panel(g, cg, nv, k0, kc / 4, (int32_t *)(void *)(g->c + c0), g->n);
+                else rt_wpq8_panel(g, cg, nv, k0, kc / 4, tile, 48);
+            }
+            if (!direct)
+                for (int64_t r = 0; r < g->m; ++r) memcpy(g->c + r * g->n + c0, tile + r * 48, (size_t)nc * 4u);
+            rt_wpq8_epilogue(g, c0, nc);
+        }
     }
     free(tile);
 }
@@ -1725,13 +1802,10 @@ RT_WPQ4_UKR(4)
 typedef void (*RtWpq4Ukr)(const RtWpqGemm *, int64_t, int64_t, int);
 static const RtWpq4Ukr rt_wpq4_ukrs[5] = { NULL, rt_wpq4_ukr_1, rt_wpq4_ukr_2, rt_wpq4_ukr_3, rt_wpq4_ukr_4 };
 
-/* One worker's 32-column q4 panels, every 4-row strip of A per panel. */
 static void rt_wpq4_task(void *ctx, int tid, int nt) {
     const RtWpqGemm *g = (const RtWpqGemm *)ctx;
-    int64_t ng16 = rt_wp_ceil(g->n, 16);
-    int64_t np = (ng16 + 1) / 2;
+    int64_t ng16 = rt_wp_ceil(g->n, 16), np = (ng16 + 1) / 2, strips = (g->m + 3) / 4;
     int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
-    int64_t strips = (g->m + 3) / 4;
     for (int64_t p = p0; p < p1; ++p) {
         int64_t cg = 2 * p;
         int nv = cg + 1 < ng16 ? 2 : 1;
@@ -1743,8 +1817,6 @@ static void rt_wpq4_task(void *ctx, int tid, int nt) {
 }
 #endif
 
-/* Runs a packed q8_vnni / q4_g32 product into the fresh f32 slot c; false on a nonfinite
- * activation (no partial output escapes: the caller frees the slot). */
 static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const float *sw, float *c,
                         int64_t m, int64_t n, int64_t k, bool q4) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
@@ -1772,6 +1844,13 @@ static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const fl
         double work = (double)m * (double)n * (double)k;
         double wbytes = q4 ? 0.5 * (double)n * (double)k : (double)n * (double)k;
         int gt = work < 524288.0 ? 1 : rt_wp_decode_cap(units < nt ? (int)units : nt, m, wbytes);
+        if (!q4 && gt > 1 && units >= (int64_t)gt * 2) {
+            int64_t ch = units / ((int64_t)gt * 4);
+            int64_t align = m == 1 ? 4 : 3;
+            ch = ((ch + align - 1) / align) * align;
+            g.chunk = ch < align ? align : ch > align * 8 ? align * 8 : ch;
+            atomic_init(&g.next, 0);
+        }
         RtPoolTaskFn fn = q4 ? rt_wpq4_task : rt_wpq8_task;
         if (gt > 1) rt_pool_run(&st->pool, gt, fn, &g);
         else fn(&g, 0, 1);
@@ -1783,35 +1862,18 @@ static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const fl
 #endif
 }
 
-/* -------------------------------------------------------------------------
- * Packed q8_0 (f32 activations x int8 weights) prefill GEMM over CPU_WPACK q8_0 packs.
- *
- * Layout: ceil(N / 32) panels of [k][32] int8 weights (zero-padded columns). The MR x 32
- * microkernel widens each 32-byte weight row to two f32 vectors once (vpmovsxbd + vcvtdq2ps,
- * exact) and reuses them across up to 12 rows of A, so every output is one fp32 FMA chain over
- * ascending k followed by rt_ops.h's q8_0 epilogue (dot * scale, with the same f64 recompute
- * when that product is not finite). The dot runs in a different (sequential) order from the
- * unpacked 16-lane kernel, so packed prefill rows agree with it to f32 rounding rather than bit
- * for bit; M < RT_WPACK_Q8_MIN_M (decode) keeps the unpacked kernel.
- * ------------------------------------------------------------------------- */
-
-/* Bytes of a q8_0 prefill pack: panels x K x 32. */
+/* Packed q8_0 prefill GEMM: ceil(N / 32) panels of [k][32] int8 weights (MR x 32, KC=1024). */
 static bool rt_wpack_q80_bytes(int64_t n, int64_t k, int64_t *out) {
     int64_t p = rt_wp_ceil(n, 32), t = 0;
     return n > 0 && k > 0 && !__builtin_mul_overflow(p * 32, k, &t) && (*out = t, true);
 }
 
 #if defined(__AVX512F__)
-typedef struct {
-    const int8_t *qw;
-    int8_t *dst;
-    int64_t n, k;
-} RtWpq0PackJob;
+typedef struct { const int8_t *qw; int8_t *dst; int64_t n, k; } RtWpq0PackJob;
 
 static void rt_wpq0_pack_task(void *ctx, int tid, int nt) {
     const RtWpq0PackJob *j = (const RtWpq0PackJob *)ctx;
-    int64_t np = rt_wp_ceil(j->n, 32);
-    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
+    int64_t np = rt_wp_ceil(j->n, 32), p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
     for (int64_t p = p0; p < p1; ++p) {
         int8_t *d = j->dst + (size_t)p * (size_t)j->k * 32u;
         for (int64_t r = 0; r < 32; ++r) {
@@ -1821,10 +1883,8 @@ static void rt_wpq0_pack_task(void *ctx, int tid, int nt) {
         }
     }
 }
-
 #endif
 
-/* Builds a q8_0 prefill pack; false without AVX-512F. */
 static bool rt_wpack_build_q80(RtState *st, const uint8_t *qw, uint8_t *dst, int64_t n, int64_t k) {
 #if defined(__AVX512F__)
     RtWpq0PackJob j = { (const int8_t *)qw, (int8_t *)dst, n, k };
@@ -1840,13 +1900,6 @@ static bool rt_wpack_build_q80(RtState *st, const uint8_t *qw, uint8_t *dst, int
 }
 
 #if defined(__AVX512F__)
-/* Software prefetch distance (bytes) along the packed weight stream: one 64-byte line covers two
- * k steps, so the 2x-unrolled loop issues one unconditional prefetch per 64-byte line. Double-buffered
- * 16-byte loads feed vpmovsxbd directly (avoiding 32-byte loads + cross-lane vextracti64x2) and hide
- * conversion latency across the 2x unrolled FMA body. MR <= 8 keeps all 8 row pointers and 16
- * accumulators in registers with zero GPR/ZMM spills. On full 32-column panels (nc == 32), the final
- * KC pass applies the per-column scale vector in AVX-512 directly into C, with a pure AVX-512F
- * finite-mask check falling back to rt_scale_q8_dot only on non-finite products. */
 #define RT_WPQ0_PFD 1024u
 #define RT_WPQ0_UKR(MR)                                                                          \
     static bool rt_wpq0_ukr_##MR(const float * __restrict__ a, int64_t lda,                      \
@@ -1854,156 +1907,144 @@ static bool rt_wpack_build_q80(RtState *st, const uint8_t *qw, uint8_t *dst, int
                                  float * __restrict__ c, int64_t ldc, int64_t kc,                \
                                  bool first, bool scale_out) {                                   \
         __m512 acc0[MR], acc1[MR];                                                               \
-        const float *ap[MR];                                                                     \
         _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                                   \
-            ap[r] = a + r * lda;                                                                 \
             acc0[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc);                \
             acc1[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc + 16);           \
         }                                                                                        \
-        int64_t kk = 0;                                                                          \
+        const float *a0 = a, *a4 = (MR > 4) ? (a + 4 * lda) : a;                                 \
+        int64_t s1 = lda, s2 = 2 * lda, s3 = 3 * lda, kk = 0;                                    \
         for (; kk + 2 <= kc; kk += 2) {                                                          \
-            const int8_t *wu0 = w + kk * 32;                                                     \
-            const int8_t *wu1 = wu0 + 32;                                                        \
-            _mm_prefetch((const char *)(uintptr_t)((uintptr_t)wu0 + RT_WPQ0_PFD), _MM_HINT_T0);  \
+            const int8_t *wu0 = w + kk * 32, *wu1 = wu0 + 32;                                    \
+            if (kk + 32 < kc) _mm_prefetch((const char *)(wu0 + RT_WPQ0_PFD), _MM_HINT_T0);       \
             __m512 w0a = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)wu0))); \
             __m512 w1a = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(wu0 + 16)))); \
             __m512 w0b = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)wu1))); \
             __m512 w1b = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(wu1 + 16)))); \
             _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                               \
-                __m512 av = _mm512_set1_ps(ap[r][kk]);                                           \
-                acc0[r] = _mm512_fmadd_ps(av, w0a, acc0[r]);                                     \
-                acc1[r] = _mm512_fmadd_ps(av, w1a, acc1[r]);                                     \
+                const float *ar = (r < 4 ? a0 : a4) + ((r & 3) == 0 ? 0 : (r & 3) == 1 ? s1 : (r & 3) == 2 ? s2 : s3); \
+                __m512 av = _mm512_set1_ps(ar[kk]);                                              \
+                acc0[r] = _mm512_fmadd_ps(av, w0a, acc0[r]); acc1[r] = _mm512_fmadd_ps(av, w1a, acc1[r]); \
             }                                                                                    \
             _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                               \
-                __m512 av = _mm512_set1_ps(ap[r][kk + 1]);                                       \
-                acc0[r] = _mm512_fmadd_ps(av, w0b, acc0[r]);                                     \
-                acc1[r] = _mm512_fmadd_ps(av, w1b, acc1[r]);                                     \
+                const float *ar = (r < 4 ? a0 : a4) + ((r & 3) == 0 ? 0 : (r & 3) == 1 ? s1 : (r & 3) == 2 ? s2 : s3); \
+                __m512 av = _mm512_set1_ps(ar[kk + 1]);                                          \
+                acc0[r] = _mm512_fmadd_ps(av, w0b, acc0[r]); acc1[r] = _mm512_fmadd_ps(av, w1b, acc1[r]); \
             }                                                                                    \
         }                                                                                        \
-        for (; kk < kc; ++kk) {                                                                  \
+        if (kk < kc) {                                                                           \
             const int8_t *wu = w + kk * 32;                                                      \
             __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)wu))); \
             __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(wu + 16)))); \
             _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                               \
-                __m512 av = _mm512_set1_ps(ap[r][kk]);                                           \
-                acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]);                                      \
-                acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]);                                      \
+                const float *ar = (r < 4 ? a0 : a4) + ((r & 3) == 0 ? 0 : (r & 3) == 1 ? s1 : (r & 3) == 2 ? s2 : s3); \
+                __m512 av = _mm512_set1_ps(ar[kk]);                                              \
+                acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]); acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]); \
             }                                                                                    \
         }                                                                                        \
         if (scale_out) {                                                                         \
-            __m512 s0 = _mm512_loadu_ps(sw), s1 = _mm512_loadu_ps(sw + 16);                      \
-            const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);                              \
-            const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);                              \
+            __m512 s0 = _mm512_loadu_ps(sw), s1v = _mm512_loadu_ps(sw + 16);                     \
+            const __m512i am = _mm512_set1_epi32(0x7FFFFFFF), ib = _mm512_set1_epi32(0x7F800000); \
             __mmask16 bad_m = 0;                                                                 \
             _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                               \
-                __m512 y0 = _mm512_mul_ps(acc0[r], s0);                                          \
-                __m512 y1 = _mm512_mul_ps(acc1[r], s1);                                          \
-                _mm512_storeu_ps(c + r * ldc, y0);                                               \
-                _mm512_storeu_ps(c + r * ldc + 16, y1);                                          \
-                bad_m |= _mm512_cmpge_epi32_mask(_mm512_and_si512(_mm512_castps_si512(y0), abs_mask), inf_bits); \
-                bad_m |= _mm512_cmpge_epi32_mask(_mm512_and_si512(_mm512_castps_si512(y1), abs_mask), inf_bits); \
+                __m512 y0 = _mm512_mul_ps(acc0[r], s0), y1 = _mm512_mul_ps(acc1[r], s1v);        \
+                _mm512_storeu_ps(c + r * ldc, y0); _mm512_storeu_ps(c + r * ldc + 16, y1);       \
+                bad_m |= _mm512_cmpge_epi32_mask(_mm512_and_si512(_mm512_castps_si512(y0), am), ib); \
+                bad_m |= _mm512_cmpge_epi32_mask(_mm512_and_si512(_mm512_castps_si512(y1), am), ib); \
             }                                                                                    \
             return bad_m != 0;                                                                   \
         }                                                                                        \
         _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                                   \
-            _mm512_storeu_ps(c + r * ldc, acc0[r]);                                              \
-            _mm512_storeu_ps(c + r * ldc + 16, acc1[r]);                                         \
+            _mm512_storeu_ps(c + r * ldc, acc0[r]); _mm512_storeu_ps(c + r * ldc + 16, acc1[r]); \
         }                                                                                        \
         return false;                                                                            \
     }
-RT_WPQ0_UKR(1)
-RT_WPQ0_UKR(2)
-RT_WPQ0_UKR(3)
-RT_WPQ0_UKR(4)
-RT_WPQ0_UKR(5)
-RT_WPQ0_UKR(6)
-RT_WPQ0_UKR(7)
-RT_WPQ0_UKR(8)
+RT_WPQ0_UKR(1) RT_WPQ0_UKR(2) RT_WPQ0_UKR(3) RT_WPQ0_UKR(4)
+RT_WPQ0_UKR(5) RT_WPQ0_UKR(6) RT_WPQ0_UKR(7) RT_WPQ0_UKR(8)
 #undef RT_WPQ0_UKR
 
 typedef bool (*RtWpq0Ukr)(const float *, int64_t, const int8_t *, const float *, float *, int64_t, int64_t, bool, bool);
 static const RtWpq0Ukr rt_wpq0_ukrs[9] = {
-    NULL, rt_wpq0_ukr_1, rt_wpq0_ukr_2, rt_wpq0_ukr_3, rt_wpq0_ukr_4, rt_wpq0_ukr_5, rt_wpq0_ukr_6,
-    rt_wpq0_ukr_7, rt_wpq0_ukr_8
+    NULL, rt_wpq0_ukr_1, rt_wpq0_ukr_2, rt_wpq0_ukr_3, rt_wpq0_ukr_4, rt_wpq0_ukr_5, rt_wpq0_ukr_6, rt_wpq0_ukr_7, rt_wpq0_ukr_8
 };
 
 typedef struct {
-    const float *a;
-    const int8_t *wp, *qw;
-    const float *sw;
-    float *c;
-    int64_t m, n, k;
-    bool bad;
+    const float *a; const int8_t *wp, *qw; const float *sw; float *c;
+    int64_t m, n, k, chunk; bool bad; _Atomic int64_t next;
 } RtWpq0Gemm;
 
-/* One worker's panels: full 32-column panels accumulate directly in C with KC=1024 (32 KiB L1d fit)
- * and apply the vectorized AVX-512 scale epilogue on the final K chunk; ragged tail panels (< 32
- * cols) stage through per-thread scratch and run the exact scalar epilogue. */
 static void rt_wpq0_task(void *ctx, int tid, int nt) {
-    const RtWpq0Gemm *g = (const RtWpq0Gemm *)ctx;
-    int64_t np = rt_wp_ceil(g->n, 32);
-    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
-    int64_t strips = (g->m + 7) / 8;
+    RtWpq0Gemm *g = (RtWpq0Gemm *)ctx;
+    int64_t np = rt_wp_ceil(g->n, 32), strips = (g->m + 7) / 8;
     enum { KC = 1024 };
-    if (p0 >= p1) return;
     float *tile = NULL;
-    for (int64_t p = p0; p < p1; ++p) {
-        int64_t c0 = p * 32, nc = g->n - c0 < 32 ? g->n - c0 : 32;
-        if (nc == 32) {
-            for (int64_t k0 = 0; k0 < g->k; k0 += KC) {
-                int64_t kc = g->k - k0 < KC ? g->k - k0 : KC;
-                bool last = (k0 + kc >= g->k);
-                const int8_t *wp = g->wp + ((size_t)p * (size_t)g->k + (size_t)k0) * 32u;
-                for (int64_t s = 0; s < strips; ++s) {
-                    int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
-                    bool nf = rt_wpq0_ukrs[r1 - r0](g->a + r0 * g->k + k0, g->k, wp, g->sw + c0,
-                                                    g->c + r0 * g->n + c0, g->n, kc, k0 == 0, last);
-                    if (__builtin_expect(nf, 0)) {
-                        for (int64_t r = r0; r < r1; ++r) {
-                            float *cr = g->c + r * g->n + c0;
-                            for (int64_t j = 0; j < 32; ++j)
-                                if (!isfinite(cr[j]))
-                                    cr[j] = rt_scale_q8_dot((float)NAN, g->sw[c0 + j], g->a + r * g->k,
-                                                            g->qw + (c0 + j) * g->k, g->k);
+    for (int iter = 0;; ++iter) {
+        int64_t p0, p1;
+        if (nt > 1 && g->chunk > 0) {
+            p0 = atomic_fetch_add_explicit(&g->next, g->chunk, memory_order_relaxed);
+            if (p0 >= np) break;
+            p1 = p0 + g->chunk < np ? p0 + g->chunk : np;
+        } else {
+            if (iter > 0) break;
+            p0 = np * tid / nt; p1 = np * (tid + 1) / nt;
+        }
+        for (int64_t p = p0; p < p1; ++p) {
+            int64_t c0 = p * 32, nc = g->n - c0 < 32 ? g->n - c0 : 32;
+            if (nc == 32) {
+                for (int64_t k0 = 0; k0 < g->k; k0 += KC) {
+                    int64_t kc = g->k - k0 < KC ? g->k - k0 : KC;
+                    bool last = (k0 + kc >= g->k);
+                    const int8_t *wp = g->wp + ((size_t)p * (size_t)g->k + (size_t)k0) * 32u;
+                    for (int64_t s = 0; s < strips; ++s) {
+                        int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
+                        bool nf = rt_wpq0_ukrs[r1 - r0](g->a + r0 * g->k + k0, g->k, wp, g->sw + c0,
+                                                        g->c + r0 * g->n + c0, g->n, kc, k0 == 0, last);
+                        if (__builtin_expect(nf, 0)) {
+                            for (int64_t r = r0; r < r1; ++r) {
+                                float *cr = g->c + r * g->n + c0;
+                                for (int64_t j = 0; j < 32; ++j)
+                                    if (!isfinite(cr[j]))
+                                        cr[j] = rt_scale_q8_dot((float)NAN, g->sw[c0 + j], g->a + r * g->k,
+                                                                g->qw + (c0 + j) * g->k, g->k);
+                            }
                         }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        if (!tile) {
-            tile = (float *)rt_wp_scratch((size_t)g->m * 32u * sizeof(float));
             if (!tile) {
-                __atomic_store_n((bool *)&g->bad, true, __ATOMIC_RELAXED);
-                return;
+                tile = (float *)rt_wp_scratch((size_t)g->m * 32u * sizeof(float));
+                if (!tile) { __atomic_store_n(&g->bad, true, __ATOMIC_RELAXED); return; }
             }
-        }
-        for (int64_t k0 = 0; k0 < g->k; k0 += KC) {
-            int64_t kc = g->k - k0 < KC ? g->k - k0 : KC;
-            const int8_t *wp = g->wp + ((size_t)p * (size_t)g->k + (size_t)k0) * 32u;
-            for (int64_t s = 0; s < strips; ++s) {
-                int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
-                rt_wpq0_ukrs[r1 - r0](g->a + r0 * g->k + k0, g->k, wp, NULL,
-                                      tile + r0 * 32, 32, kc, k0 == 0, false);
+            for (int64_t k0 = 0; k0 < g->k; k0 += KC) {
+                int64_t kc = g->k - k0 < KC ? g->k - k0 : KC;
+                const int8_t *wp = g->wp + ((size_t)p * (size_t)g->k + (size_t)k0) * 32u;
+                for (int64_t s = 0; s < strips; ++s) {
+                    int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
+                    rt_wpq0_ukrs[r1 - r0](g->a + r0 * g->k + k0, g->k, wp, NULL, tile + r0 * 32, 32, kc, k0 == 0, false);
+                }
             }
+            for (int64_t r = 0; r < g->m; ++r)
+                for (int64_t j = 0; j < nc; ++j)
+                    g->c[r * g->n + c0 + j] = rt_scale_q8_dot(tile[r * 32 + j], g->sw[c0 + j], g->a + r * g->k,
+                                                              g->qw + (c0 + j) * g->k, g->k);
         }
-        for (int64_t r = 0; r < g->m; ++r)
-            for (int64_t j = 0; j < nc; ++j)
-                g->c[r * g->n + c0 + j] = rt_scale_q8_dot(tile[r * 32 + j], g->sw[c0 + j], g->a + r * g->k,
-                                                          g->qw + (c0 + j) * g->k, g->k);
     }
 }
 #endif
 
-/* Runs a packed q8_0 product into c; false when unavailable (the caller frees c's slot). */
 static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const uint8_t *qw, const float *sw,
                          float *c, int64_t m, int64_t n, int64_t k) {
 #if defined(__AVX512F__)
-    RtWpq0Gemm g = { a, (const int8_t *)wp, (const int8_t *)qw, sw, c, m, n, k, false };
+    RtWpq0Gemm g = { a, (const int8_t *)wp, (const int8_t *)qw, sw, c, m, n, k, 0, false, 0 };
     rt_pool_init(&st->pool);
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
     int64_t np = rt_wp_ceil(n, 32);
     int gt = (double)m * (double)n * (double)k < 524288.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, (double)n * (double)k);
+    if (gt > 1 && np >= (int64_t)gt * 2) {
+        int64_t ch = np / ((int64_t)gt * 4);
+        g.chunk = ch < 1 ? 1 : ch > 8 ? 8 : ch;
+        atomic_init(&g.next, 0);
+    }
     if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpq0_task, &g);
     else rt_wpq0_task(&g, 0, 1);
     return !g.bad;
@@ -2013,17 +2054,15 @@ static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const u
 #endif
 }
 
-/* QGEMM interposer: q8_vnni / q8_0 (M >= RT_WPACK_Q8_MIN_M) and q4_g32 (M >= RT_WPACK_Q4_MIN_M) on a weight with
- * a live CPU_WPACK pack run the packed kernels; everything else, and every validation failure,
- * runs rt_op_qgemm unchanged (the parenthesized name bypasses the macro below). */
 static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, const RtSlot *qw,
                            const RtSlot *sc, int64_t m, int64_t n, int64_t k,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    bool q8 = mode_str && strcmp(mode_str, "q8_vnni") == 0 && m >= RT_WPACK_Q8_MIN_M;
+    bool q8 = mode_str && strcmp(mode_str, "q8_vnni") == 0 && m >= RT_WPACK_Q8_VNNI_MIN_M;
     bool q4 = mode_str && strcmp(mode_str, "q4_g32") == 0 && m >= RT_WPACK_Q4_MIN_M;
     bool q0 = mode_str && strcmp(mode_str, "q8_0") == 0 && m >= RT_WPACK_Q8_MIN_M;
     int64_t mk = 0, nk = 0, mn = 0;
-    if ((q8 || q4 || q0) && !st->is_cuda && a && qw && sc && !a->is_cuda && !qw->is_cuda && !sc->is_cuda &&
+    if ((q8 || q4 || q0) && !st->is_cuda && rt_qgemm_select_impl() == RT_QGEMM_IMPL_AVX512 &&
+        a && qw && sc && !a->is_cuda && !qw->is_cuda && !sc->is_cuda &&
         a->dtype == DT_F32 && qw->dtype == DT_U8 && sc->dtype == DT_F32 && m >= 1 && n >= 1 && k >= 1 &&
         k <= 65536 && !__builtin_mul_overflow(m, k, &mk) && !__builtin_mul_overflow(n, k, &nk) &&
         !__builtin_mul_overflow(m, n, &mn) && a->numel == mk &&
@@ -2031,7 +2070,16 @@ static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, c
         const uint8_t *wp = rt_wpack_lookup(st, qw, q8 ? RT_WPACK_Q8 : q4 ? RT_WPACK_Q4 : RT_WPACK_Q80, n, k,
                                             sc, NULL);
         bool scales_ok = wp != NULL;
-        for (int64_t i = 0; scales_ok && q8 && i < n; ++i) scales_ok = isfinite(((const float *)sc->host_ptr)[i]);
+        if (scales_ok && q8) {
+            const float *swp = (const float *)sc->host_ptr;
+            int64_t i = 0;
+#if defined(__AVX512F__)
+            const __m512i am = _mm512_set1_epi32(0x7FFFFFFF), ib = _mm512_set1_epi32(0x7F800000);
+            for (; i + 16 <= n && scales_ok; i += 16)
+                scales_ok = _mm512_cmplt_epi32_mask(_mm512_and_si512(_mm512_loadu_si512((const void *)(swp + i)), am), ib) == (__mmask16)0xFFFFu;
+#endif
+            for (; i < n && scales_ok; ++i) scales_ok = isfinite(swp[i]);
+        }
         if (scales_ok) {
             int slot = rt_alloc_slot_ex(st, DT_F32, mn, false, out_h, errbuf, errsz);
             if (slot < 0) return rt_op_err(errcode, NULL, 0, "OOM", "");
