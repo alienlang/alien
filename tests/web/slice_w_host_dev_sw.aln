@@ -1,0 +1,751 @@
+;;; tests/web/slice_w_host_dev_sw.aln -- Sections 7-9 of Slice W Part 2 browser-host suite:
+;;; ModalHistory (7 tests), Scroll/Sheet/Animations/Measure (11 tests), DevClient + keyed AMDV v2
+;;; HMAC-SHA256 hub + gesture tape replay (12 tests), and sw.js multi-generation state machine (12 tests).
+
+(module slice_w_host_dev_sw
+  (export run-modal-tests run-scroll-anim-measure-tests run-dev-client-tests run-sw-tests)
+
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Count occurrences of string needle in JSON string vector xs.
+  (def- jvec-count ((xs (vec any)) (needle str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len xs)) acc (jvec-count xs needle (fx+ i 1) (if (equal (str (at xs i)) needle) (fx+ acc 1) acc))))
+
+  ;; Return true when JSON string vector xs contains exact string needle.
+  (def- jvec-has ((xs (vec any)) (needle str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has xs needle (fx+ i 1)))))
+
+  ;; Return true when any string in JSON string vector xs contains substring sub-s.
+  (def- jvec-any-sub ((xs (vec any)) (sub-s str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((s/contains (str (at xs i)) sub-s) t) (t (jvec-any-sub xs sub-s (fx+ i 1)))))
+
+  ;; Return true when every char in s[i..end) is lowercase hex [0-9a-f].
+  (def- lower-hex-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+          (lower-hex-p s (fx+ i 1) end)
+          nil))))
+
+  ;; Assert JSON string vector xs matches exact list wants.
+  (def- chk-svec ((xs (vec any)) (wants (list str)) (i i64) (label str)) -> bool
+    (cond
+      ((null wants) (w/chk-eq-i i (len xs) (cat label " len")))
+      ((fx>= i (len xs)) (w/chk nil (cat label " short at " (str i))))
+      (t (w/chk-eq-s (str (at xs i)) (car wants) (cat label "[" (str i) "]"))
+         (chk-svec xs (cdr wants) (fx+ i 1) label))))
+
+  ;; Assert s matches ^alienpic-rel-<gen>-[0-9a-f]{16}$.
+  (def- chk-gen-cache-name ((nm str) (g str) (label str)) -> bool
+    (let ((pfx (cat "alienpic-rel-" (cat g "-"))))
+      (w/chk (and (s/starts-with nm pfx) (fx= (len nm) (fx+ (len pfx) 16))
+                  (lower-hex-p nm (len pfx) (len nm)))
+             (cat label " gen_cache name format: " nm))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Section 7A: ModalHistory (7 tests)
+  ;; -------------------------------------------------------------------------
+
+  ;; Run all 7 ModalHistory tests via slice_w_host_shim.mjs and return dynamic pass count.
+  (def run-modal-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin
+                (list
+                  ;; 1. open pushes marker on tagged base; app close -> single back
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"set\",\"n\":0}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"settle\"}]}"
+                  ;; 2. Back-driven close emits NAV_POP once, no double-Back
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                  ;; 3. declined pop re-pushes; stacked 2 -> 1 re-pushes
+                  "{\"op\":\"mh_new\",\"declines\":true}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":2},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                  ;; 4. open->close->open->close within one popstate latency leaves zero dead marker
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"settle\"}]}"
+                  ;; 5. racing traversal lands on stale marker while modal reopened -> reclaim in place
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"set\",\"n\":1},{\"k\":\"pop\",\"i\":1}]}"
+                  ;; 6. Forward onto dead marker with modalCount 0 -> back, no NAV_POP
+                  "{\"op\":\"mh_new\"}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"settle\"},{\"k\":\"pop\",\"i\":1}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"settle\"}]}"
+                  ;; 7. pageshow/init reconciliation (a: count 0 clears, b: count>0 reclaims, c: count>0 pushes)
+                  "{\"op\":\"mh_new\",\"entries\":[{\"amModal\":true,\"hostId\":\"OLD\",\"markerSeq\":4}],\"cleanup\":true}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}"
+                  "{\"op\":\"mh_new\",\"count\":1,\"i\":1,\"entries\":[{\"amBase\":true,\"hostId\":\"OLD\"},{\"amModal\":true,\"hostId\":\"OLD\",\"markerSeq\":9}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                  "{\"op\":\"mh_new\",\"count\":1,\"entries\":[{\"app\":1}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"back\"},{\"k\":\"settle\"}]}")))
+           (m1a (at r 1))
+           (m1b (at r 2))
+           (m1c (at r 3))
+           (m2 (at r 5))
+           (m3d (at r 7))
+           (m3s (at r 9))
+           (m4 (at r 11))
+           (m5 (at r 13))
+           (m6a (at r 15))
+           (m6b (at r 16))
+           (m7a (at r 18))
+           (m7b1 (at r 20))
+           (m7b2 (at r 21))
+           (m7c1 (at r 23))
+           (m7c2 (at r 24)))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk-eq-i (len (j/jget-vec m1a "entries" (vec))) 2 "mh1 entries")
+            (let ((e0 (at (j/jget-vec m1a "entries" (vec)) 0)) (st1 (j/jget-map m1a "state" (map))))
+              (w/chk (and (j/jget-bool e0 "amBase" nil) (equal (j/jget-str e0 "hostId" "") "H1")
+                          (j/jget-bool st1 "amModal" nil) (not (j/jget-bool st1 "amBase" t))
+                          (equal (j/jget-str st1 "hostId" "") "H1") (fx= (j/jget-int st1 "markerSeq" 0) 1))
+                     "mh1 base+marker exact state"))
+            (w/chk (and (fx= (jvec-count (j/jget-vec m1b "log" (vec)) "back" 0 0) 1) (j/jget-bool m1b "cleanup" nil)) "mh1 app close back")
+            (w/chk (and (not (j/jget-bool m1c "cleanup" t)) (fx= (j/jget-int m1c "active" -1) 0) (fx= (j/jget-int m1c "pops" -1) 0)) "mh1 settled") 1)
+          (progn
+            (w/chk (and (fx= (j/jget-int m2 "pops" 0) 1) (fx= (j/jget-int m2 "count" -1) 0)
+                        (fx= (jvec-count (j/jget-vec m2 "log" (vec)) "back" 0 0) 1) (fx= (j/jget-int m2 "active" -1) 0))
+                   "mh2 Back-driven close") 1)
+          (progn
+            (w/chk (and (fx= (j/jget-int m3d "pops" 0) 1) (fx> (j/jget-int m3d "active" 0) 0)
+                        (j/jget-bool (j/jget-map m3d "state" (map)) "amModal" nil)) "mh3 declined pop")
+            (w/chk (and (fx= (j/jget-int m3s "count" 0) 1) (fx> (j/jget-int m3s "active" 0) 0)
+                        (j/jget-bool (j/jget-map m3s "state" (map)) "amModal" nil)) "mh3 stacked 2->1") 1)
+          (progn
+            (w/chk (and (fx= (j/jget-int m4 "i" -1) 0) (j/jget-bool (j/jget-map m4 "state" (map)) "amBase" nil)
+                        (fx= (jvec-count (j/jget-vec m4 "log" (vec)) "push" 0 0) 1)
+                        (fx= (j/jget-int m4 "active" -1) 0) (not (j/jget-bool m4 "cleanup" t))) "mh4 rapid toggle") 1)
+          (progn
+            (w/chk (and (fx= (len (j/jget-vec m5 "entries" (vec))) 2) (fx> (j/jget-int m5 "active" 0) 1)
+                        (fx= (j/jget-int (j/jget-map m5 "state" (map)) "markerSeq" 0) (j/jget-int m5 "active" -1))) "mh5 reclaim in place") 1)
+          (progn
+            (let ((l6 (j/jget-vec m6a "log" (vec))))
+              (w/chk (and (fx> (len l6) 0) (equal (str (at l6 (fx- (len l6) 1))) "back")
+                          (fx= (j/jget-int m6a "pops" -1) 0) (j/jget-bool m6a "cleanup" nil) (not (j/jget-bool m6b "cleanup" t)))
+                     "mh6 forward dead marker")) 1)
+          (progn
+            (let ((st7a (j/jget-map m7a "state" (map))) (st7b (j/jget-map m7b1 "state" (map))) (e7c0 (at (j/jget-vec m7c1 "entries" (vec)) 0)))
+              (w/chk (and (not (j/jget-bool m7a "cleanup" t)) (not (j/jget-bool st7a "amModal" t))
+                          (fx= (j/jget-int st7a "markerSeq" -1) 0) (fx= (len (j/jget-vec m7a "entries" (vec))) 1)) "mh7a count 0 clears")
+              (w/chk (and (fx= (len (j/jget-vec m7b1 "entries" (vec))) 2) (equal (j/jget-str st7b "hostId" "") "H1")
+                          (fx= (j/jget-int st7b "markerSeq" 0) (j/jget-int m7b1 "active" -1))
+                          (fx= (j/jget-int m7b2 "pops" 0) 1)) "mh7b reclaim")
+              (w/chk (and (fx= (len (j/jget-vec m7c1 "entries" (vec))) 2)
+                          (fx= (j/jget-int e7c0 "app" 0) 1) (j/jget-bool e7c0 "amBase" nil)
+                          (fx= (j/jget-int m7c2 "pops" 0) 1)) "mh7c push")) 1))
+        0)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Section 7B: Scroll, LazyList, Sheet, WAAPI Animations, Measure (10 + 1 probe)
+  ;; -------------------------------------------------------------------------
+
+  ;; Assert scroll/sheet math and TextMeasurer wrap/pin/watch results and return dynamic pass count.
+  (def- verify-scroll-and-measure ((ss any) (ms any)) -> i64
+    (let ((ml (j/jget-int ss "ml" 0)) (mp (j/jget-int ss "mp" 0)) (hi (j/jget-map ms "hi" (map))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk-eq-i (j/jget-int ss "s10k" 0) 3400000 "sentinel 10k")
+            (w/chk-eq-i (j/jget-int ss "sMax" 0) (j/jget-int ss "maxC" -1) "sentinel clamped to max")
+            (w/chk-eq-i (j/jget-int ss "f0" -1) 0 "fwdScroll(0)")
+            (w/chk-eq-i (j/jget-int ss "fm" -1) mp "fwdScroll(ml)")
+            (w/chk-eq-i (j/jget-int ss "fz" -1) 0 "fwdScroll(5,0)")
+            (w/chk-eq-i (j/jget-int ss "ibVal" -1) ml "invScroll bottom")
+            (w/chk-eq-i (j/jget-int ss "i0" -1) 0 "invScroll(0)")
+            (w/chk-eq-i (j/jget-int ss "imidVal" -1) (fx/ ml 2) "invScroll mid")
+            (w/chk-eq-i (j/jget-int ss "iz" -1) 0 "invScroll zero") 1)
+          (progn
+            (w/chk-eq-i (fx- 800 (j/jget-int ss "g0h" 0)) 101 "sheet large top margin")
+            (w/chk-eq-i (j/jget-int ss "g0l" 0) 699 "sheet large height")
+            (w/chk-eq-i (j/jget-int ss "g1h" 0) 350 "sheet medium height")
+            (w/chk (and (s/starts-with (j/jget-str ss "sp" "") "linear(0, ") (s/ends-with (j/jget-str ss "sp" "") ", 1)")) "spring easing") 1)
+          (progn
+            (chk-svec (j/jget-vec ms "w1" (vec)) (list "hello" "world") 0 "wrap w1")
+            (chk-svec (j/jget-vec ms "w2" (vec)) (list "abcd" "efgh" "ij") 0 "wrap w2")
+            (w/chk (j/jget-bool ms "zwj" nil) "wrap ZWJ grapheme")
+            (chk-svec (j/jget-vec ms "nw0" (vec)) (list "a b c") 0 "wrap nw0")
+            (chk-svec (j/jget-vec ms "nwm" (vec)) (list "a b c") 0 "wrap nwm")
+            (chk-svec (j/jget-vec ms "nl" (vec)) (list "a" "" "b") 0 "wrap nl")
+            (w/chk-eq-i (j/jget-int ms "ml" 0) 2 "wrap maxLines=2")
+            (w/chk-eq-i (j/jget-int hi "wQ4" 0) 256 "wrap hi wQ4")
+            (w/chk-eq-i (j/jget-int hi "hQ4" 0) 280 "wrap hi hQ4")
+            (w/chk-eq-i (j/jget-int ms "lh224" 0) 280 "lineHQ4(224)")
+            (w/chk-eq-i (j/jget-int ms "lh300" 0) 375 "lineHQ4(300)")
+            (w/chk (s/starts-with (j/jget-str ms "fcss" "") "700 14px -apple-system") "fontCss")
+            (w/chk (and (j/jget-bool ms "pinSame" nil) (equal (j/jget-str ms "pinLine0" "") "hello world")) "planFor pinned reuse")
+            (chk-svec (j/jget-vec ms "frLines" (vec)) (list "hello" "world") 0 "planFor frame wrap")
+            (w/chk-eq-i (j/jget-int ms "frMax" 0) 768 "planFor frMax")
+            (w/chk (not (j/jget-bool ms "has10" t)) "unpin removes node 10")
+            (w/chk-eq-s (j/jget-str ms "mq1" "") "(resolution: 2dppx)" "watchMeasureEnv mq1")
+            (w/chk-eq-i (len (j/jget-vec ms "why" (vec))) 3 "watchMeasureEnv 3 events") 1))
+        0)))
+
+  ;; Run scroll math, LazyList, scaled LazyList, sheet, 3 WAAPI animation tests, and 3+1 measure tests.
+  ;; Returns dynamic (passed . skipped) pair.
+  (def run-scroll-anim-measure-tests ((node-bin str) (root str)) -> (pair i64 i64) (!io !exec)
+    (let* ((ll-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-create 2 0) (w/op-root 1) (w/op-insert 1 2 0)
+                                        (w/op-frame 1 0 0 6400 12800) (w/op-frame 2 0 0 6400 5440)
+                                        (w/op-list 1 7 10000 0 10 5440 0 0 0))))
+           (sc-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-root 1) (w/op-frame 1 0 0 6400 12800)
+                                        (w/op-list 1 3 16000000 0 10 256 0 0 0))))
+           (sh-tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 5 1) (w/op-root 1)
+                                        (w/op-present (list (vec 0 5 2 "Photo"))) (w/op-i32 5 29 1)
+                                        (w/op-frame 1 0 0 6400 12800) (w/op-frame 5 0 0 6400 10000))))
+           (rp-tree (w/base-tree 1 (list (w/op-create 4 0) (w/op-insert 1 4 2) (w/op-frame 4 0 0 3200 3200))))
+           (p-scroll-to (w/ambp 0 1 2 (list (w/op-scroll-to 1 32000 1))))
+           (p-anim1 (w/ambp 0 1 2 (list (w/op-i32 2 23 512) (w/op-i32 2 27 260) (w/op-i32 2 28 2))))
+           (p-anim-op (w/ambp 0 1 2 (list (w/op-i32 2 23 512) (w/op-i32 2 27 260) (w/op-i32 2 1 128))))
+           (p-anim0 (w/ambp 0 1 3 (list (w/op-i32 2 27 0) (w/op-i32 2 23 256))))
+           (p-repar (w/ambp 0 1 3 (list (w/op-remove 1 2) (w/op-insert 4 2 0) (w/op-i32 2 23 256) (w/op-i32 2 1 200))))
+           (r (w/run-shim node-bin
+                (list
+                  "{\"op\":\"misc\",\"kind\":\"scroll_sheet\"}"
+                  (cat "{\"op\":\"misc\",\"kind\":\"meas\",\"ammqHex\":" (j/encode (w/ammq 1 1 1536 "hello world")) "}")
+                  ;; LazyList track/window/restore/echo
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode ll-tree) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"clientH\":800,\"scrollTop\":1000},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-scroll-to) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  ;; Scaled LazyList
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode sc-tree) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"clientH\":800,\"scrollH\":4194304,\"scrollTop\":4193503.5},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"scrollTop\":1000},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  ;; Sheet layer
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode sh-tree) "}")
+                  "{\"op\":\"h_snap\"}"
+                  ;; WAAPI one-shot + ANIM_DURATION_MS=0 cancel
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-anim1) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-anim-op) "},{\"patch\":" (j/encode p-anim0) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  ;; Reparenting cancels animations
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode rp-tree) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-anim-op) "},{\"patch\":" (j/encode p-repar) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  ;; Measure envGen VIEWPORT aux_seq
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"vp\",\"incEnv\":true},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}")))
+           (ss (at r 0))
+           (ms (at r 1))
+           (ll1 (at r 4))
+           (ll2 (at r 7))
+           (sc1 (at r 10))
+           (sc2 (at r 12))
+           (shs (at r 14))
+           (an1 (at r 18))
+           (an0 (at r 22))
+           (arp (at r 26))
+           (mvp (at r 29))
+           (n0 (verify-scroll-and-measure ss ms))
+           (n1 (w/t-sum
+                 (list
+                   (let* ((e1 (j/jget-map (j/jget-map ll1 "els" (map)) "1" (map)))
+                          (b1 (j/jget-vec ll1 "batches" (vec)))
+                          (rec1 (at (j/jget-vec (at b1 (fx- (len b1) 1)) "recs" (vec)) 0)))
+                     (w/chk-eq-s (j/jget-str (j/jget-map e1 "attrs" (map)) "role" "") "list" "LazyList role")
+                     (w/chk-eq-s (j/jget-str e1 "trackH" "") "3400000px" "LazyList track height")
+                     (w/chk-eq-i (j/jget-int rec1 "arg0" 0) 16000 "LazyList SCROLL arg0")
+                     (w/chk-eq-i (len (j/jget-vec ll2 "batches" (vec))) (fx+ (len b1) 1) "programmatic scroll echo suppressed") 1)
+                   (let* ((sb1 (j/jget-vec sc1 "batches" (vec)))
+                          (srec (at (j/jget-vec (at sb1 (fx- (len sb1) 1)) "recs" (vec)) 0))
+                          (tx1 (j/jget-str (j/jget-map (j/jget-map sc1 "els" (map)) "1" (map)) "winTx" ""))
+                          (tx2 (j/jget-str (j/jget-map (j/jget-map sc2 "els" (map)) "1" (map)) "winTx" "")))
+                     (w/chk-eq-i (j/jget-int srec "arg0" 0) (fx- (fx* 16000000 256) 12800) "scaled bottom maps to maxLogQ4")
+                     (w/chk (and (s/starts-with tx1 "translate3d(0, ") (not (equal tx1 tx2))) "scaled window transform updates live") 1)
+                   (let ((lay0 (at (j/jget-vec shs "layers" (vec)) 0)))
+                     (w/chk (and (equal (j/jget-str lay0 "role" "") "dialog") (equal (j/jget-str lay0 "ovY" "") "auto")
+                                 (equal (j/jget-str lay0 "bot" "") "0")) "sheet dialog layer") 1)
+                   (let ((e2a (j/jget-map (j/jget-map an1 "els" (map)) "2" (map))))
+                     (w/chk-eq-s (j/jget-str (j/jget-map e2a "style" (map)) "transform" "") "translate3d(0px, 0px, 0) rotate(0deg) scale(2)" "WAAPI transform") 1)
+                   (let ((e20 (j/jget-map (j/jget-map an0 "els" (map)) "2" (map))))
+                     (w/chk (and (fx= (len (j/jget-vec e20 "anims" (vec))) 2) (j/jget-bool e20 "animNull" nil)
+                                 (equal (j/jget-str (at (j/jget-vec e20 "anims" (vec)) 0) "ps" "") "idle")) "duration=0 cancels both") 1)
+                   (let ((e2r (j/jget-map (j/jget-map arp "els" (map)) "2" (map)))
+                         (e4r (j/jget-map (j/jget-map arp "els" (map)) "4" (map))))
+                     (w/chk (and (fx= (len (j/jget-vec e2r "anims" (vec))) 2) (equal (j/jget-str (at (j/jget-vec e2r "anims" (vec)) 0) "ps" "") "idle")
+                                 (fx= (at (j/jget-vec e4r "boxKids" (vec)) 0) 2)) "reparenting cancels both") 1)
+                   (let ((vp-b (at (j/jget-vec mvp "batches" (vec)) 1)))
+                     (w/chk-eq-i (j/jget-int (at (j/jget-vec vp-b "recs" (vec)) 0) "aux" 0) 2 "VIEWPORT aux_seq == 2") 1))
+                 n0))
+           ;; Real Intl.Segmenter child-process probe (reports honest [SKIP] on small-ICU Node builds)
+           (code (cat "import(" (j/encode (sh/path-join root "ext/touch/web/am_web_measure.mjs"))
+                      ").then((M)=>{const m=new M.TextMeasurer({ctx:{measureText:(s)=>({width:[...s].length*8})}});"
+                      "const f=\"\\u{1F468}\\u200D\\u{1F469}\";process.stdout.write(JSON.stringify(m.wrap(\"ab\"+f+\"cd\",224,400,384).lines));})"))
+           (pr (sh/exec-cmd (list node-bin "-e" code) "")))
+      (if (fx= (at pr 0) 0)
+        (progn (w/chk (s/contains (at pr 1) (w/bytes-of (list 240 159 145 168 226 128 141 240 159 145 169))) "Intl.Segmenter ZWJ")
+               (w/t-pass (cons n1 0)))
+        (w/t-skip (cons n1 0) "Intl.Segmenter grapheme wrap" (cat "node probe exited " (str (at pr 0)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Section 8: DevClient + keyed AMDV v2 HMAC-SHA256 hub + tape replay (12 tests)
+  ;; -------------------------------------------------------------------------
+
+  ;; Run first 9 DevClient tests and return dynamic pass count.
+  (def- run-dev-part-a ((node-bin str)) -> i64 !exec
+    (let* ((k1 (s/repeat "A" 32))
+           (k1-hex (s/bytes-to-hex k1))
+           (sid1 "12345678")
+           (nh1 (s/repeat "N" 32))
+           (nh2 (s/repeat "M" 32))
+           (nh3 (s/repeat "P" 32))
+           (sid2 "87654321")
+           (k-bad (s/repeat "B" 32))
+           ;; 1-3: gates, legacy catch-up, hotReload through Dev core
+           (r1 (w/run-shim node-bin
+                 (list
+                   "{\"op\":\"dev_new\",\"hostname\":\"example.com\"}"
+                   "{\"op\":\"dev_new\",\"search\":\"\"}"
+                   "{\"op\":\"dev_new\",\"cfg\":null}"
+                   "{\"op\":\"dev_new\",\"cfg\":{\"path\":\"//evil/ws\"}}"
+                   "{\"op\":\"dev_new\",\"cfg\":{\"path\":\"ws://x\"}}"
+                   "{\"op\":\"dev_new\",\"noHr\":true}"
+                   "{\"op\":\"dev_new\"}"
+                   (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"a1\",\"app\":\"alienpic\",\"rev\":2}},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 2 10)) "},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 2 11)) "},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 1 12)) "},"
+                        "{\"k\":\"busy\",\"v\":true},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 3 13)) "},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 4 14)) "},"
+                        "{\"k\":\"busy\",\"v\":false},{\"k\":\"adv\",\"ms\":1},"
+                        "{\"k\":\"json\",\"v\":{\"type\":\"error\",\"rev\":5}},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 5 15)) "},"
+                        "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"b2\",\"rev\":1}},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 1 16)) "},"
+                        "{\"k\":\"close_sock\"},{\"k\":\"adv\",\"ms\":250},"
+                        "{\"k\":\"bin\",\"si\":0,\"hex\":" (j/encode (w/amdv-legacy-frame 9 17)) "},{\"k\":\"close_cl\"}]}")
+                   (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                   (cat "{\"op\":\"h_cfg\",\"attachHotReload\":" (j/encode (w/base-tree 5 nil)) "}")
+                   "{\"op\":\"h_act\",\"acts\":[{\"k\":\"hr\",\"n\":16},{\"k\":\"busy\",\"v\":true},{\"k\":\"hr\",\"n\":1},{\"k\":\"busy\",\"v\":false}]}"
+                   "{\"op\":\"h_snap\"}"
+                   ;; 4a: bad key, legacy hello ignored, HELLO -> AUTH returned for Pure-Alien HMAC check
+                   "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":\"zz\"}"
+                   (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) "}")
+                   (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"x\"}},"
+                        "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "}]}"))))
+           (n3 (w/t-sum
+                 (list
+                   (progn
+                     (w/chk (and (not (j/jget-bool (at r1 0) "connected" t)) (not (j/jget-bool (at r1 1) "connected" t))
+                                 (not (j/jget-bool (at r1 2) "connected" t)) (not (j/jget-bool (at r1 3) "connected" t))
+                                 (not (j/jget-bool (at r1 4) "connected" t)) (not (j/jget-bool (at r1 5) "connected" t))
+                                 (j/jget-bool (at r1 6) "connected" nil)) "dev gates") 1)
+                   (let ((d7 (at r1 7)))
+                     (w/chk-eq-i (len (j/jget-vec d7 "applied" (vec))) 3 "legacy catch-up applied 3")
+                     (w/chk (and (fx= (at (j/jget-vec d7 "applied" (vec)) 0) 10)
+                                 (fx= (at (j/jget-vec d7 "applied" (vec)) 1) 14)
+                                 (fx= (at (j/jget-vec d7 "applied" (vec)) 2) 16)) "legacy latest-wins + session reset")
+                     (w/chk (j/jget-bool (at (j/jget-vec d7 "socks" (vec)) 1) "closed" nil) "close_cl closed reconnect socket") 1)
+                   (progn
+                     (w/chk (and (fx= (at (j/jget-vec (at r1 10) "rets" (vec)) 0) 2)
+                                 (fx= (at (j/jget-vec (at r1 10) "rets" (vec)) 1) -21)
+                                 (fx= (at (j/jget-vec (at r1 11) "applied" (vec)) 0) 5)) "hotReload full tx") 1))
+                 0))
+           (_ (w/chk (not (j/jget-bool (at r1 12) "connected" t)) "malformed amdvKey fails closed"))
+           ;; Pure-Alien verifies real random-nonce AUTH and checks v1 HELLO / legacy rev rejections.
+           (a1-hex (str (at (j/jget-vec (at (j/jget-vec (at r1 14) "socks" (vec)) 0) "sent" (vec)) 0)))
+           (au1 (w/amdv-auth-kc k1 nh1 a1-hex))
+           (_ (w/chk (and (at au1 0) (fx= (at au1 1) 0) (equal (at au1 2) "0000000000000000")) "Pure-Alien HMAC verified AUTH"))
+           (_ (w/chk (not (at (w/amdv-auth-kc k-bad nh1 a1-hex) 0)) "wrong key cannot verify AUTH"))
+           (r2 (w/run-shim node-bin
+                 (list
+                   (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) "}")
+                   (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 1)) "}]}")
+                   (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) "}")
+                   (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-legacy-frame 1 4)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "}]}")))))
+      (w/chk (and (j/jget-bool (at (j/jget-vec (at r2 1) "socks" (vec)) 0) "closed" nil)
+                  (fx= (len (j/jget-vec (at (j/jget-vec (at r2 1) "socks" (vec)) 0) "sent" (vec))) 0)) "v1 HELLO refused")
+      (w/chk (and (j/jget-bool (at (j/jget-vec (at r2 3) "socks" (vec)) 0) "closed" nil)
+                  (fx= (len (j/jget-vec (at (j/jget-vec (at r2 3) "socks" (vec)) 0) "sent" (vec))) 0)) "legacy rev kills keyed socket")
+      (fx+ n3 (run-dev-keyed-live node-bin k1 k1-hex sid1 sid2 nh1 nh2 nh3))))
+
+  ;; Run keyed AMDV v2 live-session tests (replay/forged/reconnect/busy-queue/unauth-hello/diag-err/backoff) using Pure-Alien HMAC.
+  (def- run-dev-keyed-live ((node-bin str) (k1 str) (k1-hex str) (sid1 str) (sid2 str)
+                            (nh1 str) (nh2 str) (nh3 str)) -> i64 !exec
+    ;; Seed a deterministic 32-byte client nonce in test dev_new so Pure-Alien precomputes exact HMAC-SHA256 frame tags.
+    (let* ((nc1 (s/repeat "C" 32))
+           (kc1 (hmac-sha256 k1 (cat "AMDV2 conn" (cat nh1 nc1))))
+           (kc2 (hmac-sha256 k1 (cat "AMDV2 conn" (cat nh2 nc1))))
+           (kc3 (hmac-sha256 k1 (cat "AMDV2 conn" (cat nh3 nc1))))
+           (kc-bad (s/repeat "Z" 32))
+           (r (w/run-shim node-bin
+                (list
+                  ;; Test 4: tagged frames + replay closes + forged closes
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1 2 3)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 1 5 0 "" nil)) "},"
+                       "{\"k\":\"dlen\",\"v\":2},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 2 2 1 (w/bytes-of (list 9 9)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 2 2 1 (w/bytes-of (list 9 9)) nil)) "}]}")
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 5)) t)) "}]}")
+                  ;; Test 5: keyed reconnect resumes seq + new hub session starts fresh
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil)) "},"
+                       "{\"k\":\"dlen\",\"v\":1},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil)) "},"
+                       "{\"k\":\"close_sock\"},{\"k\":\"adv\",\"ms\":250},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh2 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc2 0 2 2 (w/bytes-of (list 3)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc2 1 5 2 "" nil)) "},"
+                       "{\"k\":\"close_sock\"},{\"k\":\"adv\",\"ms\":500},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh3 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc3 0 1 0 (w/bytes-of (list 7 7)) nil)) "}]}")
+                  ;; Test 6: AMDV deltas queued behind busy host + DIAG_ERR waits its turn
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil)) "},"
+                       "{\"k\":\"busy\",\"v\":true},{\"k\":\"dlen\",\"v\":1},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 2 2 2 (w/bytes-of (list 3)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 3 3 3 "boom" nil)) "},"
+                       "{\"k\":\"busy\",\"v\":false},{\"k\":\"adv\",\"ms\":1}]}")
+                  ;; Test 7: unauthenticated HELLO keeps resume state + queued deltas; failed socket reads nothing more
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil)) "},"
+                       "{\"k\":\"busy\",\"v\":true},{\"k\":\"dlen\",\"v\":1},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil)) "},"
+                       "{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 9 (w/bytes-of (list 6)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},"
+                       "{\"k\":\"reconn\"},{\"k\":\"busy\",\"v\":false},{\"k\":\"adv\",\"ms\":1},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh3 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc3 0 2 2 (w/bytes-of (list 3)) nil)) "}]}")
+                  ;; Test 8: keyed DIAG_ERR is a resume point
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 1 3 1 "boom" nil)) "},"
+                       "{\"k\":\"close_sock\"},{\"k\":\"adv\",\"ms\":250},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh2 2)) "},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc2 0 5 1 "" nil)) "}]}")
+                  ;; Test 9: backoff until verified + 5s auth timeout
+                  (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k1-hex) ",\"ncHex\":" (j/encode (s/bytes-to-hex nc1)) "}")
+                  (cat "{\"op\":\"dev_act\",\"acts\":["
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh1 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc1 0 5 0 "" nil)) "},{\"k\":\"close_sock\"},{\"k\":\"reconn\"},"
+                       "{\"k\":\"open\"},{\"k\":\"adv\",\"ms\":5000},{\"k\":\"reconn\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid2 nh2 2)) "},{\"k\":\"adv\",\"ms\":5000},{\"k\":\"reconn\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-hello sid1 nh3 2)) "},{\"k\":\"bin\",\"hex\":" (j/encode (w/amdv-frame kc3 0 5 0 "" nil)) "},{\"k\":\"adv\",\"ms\":60000},{\"k\":\"close_cl\"}]}"))))
+           (d4a (at r 1))
+           (d4b (at r 3))
+           (d5 (at r 5))
+           (d6 (at r 7))
+           (d7 (at r 9))
+           (d8 (at r 11))
+           (d9 (at r 13)))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk (and (fx= (len (j/jget-vec d4a "calls" (vec))) 3)
+                        (equal (str (at (j/jget-vec d4a "calls" (vec)) 0)) "hot_reload:3")
+                        (equal (str (at (j/jget-vec d4a "calls" (vec)) 1)) "delta:1.2.3")
+                        (j/jget-bool (at (j/jget-vec d4a "socks" (vec)) 0) "closed" nil)) "keyed tagged + replay close")
+            (w/chk (and (j/jget-bool (at (j/jget-vec d4b "socks" (vec)) 0) "closed" nil)
+                        (fx= (len (j/jget-vec d4b "calls" (vec))) 0)) "forged tag rejected") 1)
+          (let* ((s5-1 (str (at (j/jget-vec (at (j/jget-vec d5 "socks" (vec)) 1) "sent" (vec)) 0)))
+                 (s5-2 (str (at (j/jget-vec (at (j/jget-vec d5 "socks" (vec)) 2) "sent" (vec)) 0)))
+                 (a5-1 (w/amdv-auth-kc k1 nh2 s5-1))
+                 (a5-2 (w/amdv-auth-kc k1 nh3 s5-2)))
+            (w/chk (and (at a5-1 0) (fx= (at a5-1 1) 1) (equal (at a5-1 2) (s/bytes-to-hex sid1))) "reconnect resume=1 same sid")
+            (w/chk (and (at a5-2 0) (fx= (at a5-2 1) 2) (equal (at a5-2 2) (s/bytes-to-hex sid1))) "new hub echoes old sid")
+            (w/chk-eq-s (j/jget-str (j/jget-map d5 "st" (map)) "lastSeq" "") "0n" "new session resets seq to 0n") 1)
+          (progn
+            (w/chk (and (fx= (len (j/jget-vec d6 "calls" (vec))) 5)
+                        (equal (j/jget-str (j/jget-map d6 "st" (map)) "diag" "") "boom")) "busy queue + DIAG_ERR") 1)
+          (progn
+            (w/chk (and (fx= (at (j/jget-vec d7 "rets" (vec)) 1) 500)
+                        (equal (j/jget-str (j/jget-map d7 "st" (map)) "lastSeq" "") "2n")) "unauth HELLO keeps state & resumes") 1)
+          (progn
+            (w/chk (and (fx= (len (j/jget-vec d8 "errs" (vec))) 1) (fx= (at (j/jget-vec d8 "errs" (vec)) 0) 1)
+                        (equal (j/jget-str (j/jget-map d8 "st" (map)) "diag" "") "boom")) "DIAG_ERR is resume point") 1)
+          (let ((rs (j/jget-vec d9 "rets" (vec))))
+            (w/chk (and (fx= (at rs 0) 250) (fx= (at rs 1) 500) (fx= (at rs 2) 1000) (fx= (at rs 3) 2000)
+                        (fx= (at rs 4) 4000) (fx= (at rs 5) 4000) (fx= (at rs 6) 250) (fx= (at rs 7) 500)
+                        (fx= (at rs 8) 1000) (fx= (j/jget-int d9 "timersLen" -1) 0)) "backoff + 5s auth timeout") 1))
+        0)))
+
+  ;; Run remaining 4 DevClient tests and return dynamic pass count.
+  (def- run-dev-part-b ((node-bin str)) -> i64 !exec
+    (let* ((mk-amdv (lambda ((k i64) (sq i64) (n i64)) (s/bytes-to-hex (cat (w/amdv-hdr k sq n) (s/repeat (bytes-byte 0) n)))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; 10. REPLAY_AMBC / DELTA_AMDP
+                  "{\"op\":\"dev_new\",\"mode\":\"replay\",\"bcHex\":\"0102\"}"
+                  (cat "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"h_fn\",\"fn\":\"startGestureTape\"},{\"k\":\"h_fn\",\"fn\":\"gestureTapeCount\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (funcall mk-amdv 4 1 5)) "},{\"k\":\"drain_calls\"},"
+                       "{\"k\":\"set_st\",\"v\":{\"tape\":2}},{\"k\":\"bin\",\"hex\":" (j/encode (funcall mk-amdv 4 2 6)) "},{\"k\":\"drain_calls\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (funcall mk-amdv 1 3 4)) "},{\"k\":\"drain_calls\"},"
+                       "{\"k\":\"bin\",\"hex\":" (j/encode (funcall mk-amdv 2 4 3)) "},{\"k\":\"drain_calls\"},"
+                       "{\"k\":\"set_st\",\"v\":{\"rc\":-3,\"meta1\":2}},{\"k\":\"set_mem\"},{\"k\":\"bin\",\"hex\":" (j/encode (funcall mk-amdv 4 5 2)) "},"
+                       "{\"k\":\"h_fn\",\"fn\":\"stopGestureTape\"},{\"k\":\"busy\",\"v\":true},"
+                       "{\"k\":\"h_fn\",\"fn\":\"gestureTapeCount\"},{\"k\":\"h_fn\",\"fn\":\"delta\"}]}")
+                  "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"close_cl\"}]}"
+                  ;; 11. refusal before any turn ran never reports earlier trap
+                  "{\"op\":\"dev_new\",\"mode\":\"refusal\"}"
+                  "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"set_st\",\"v\":{\"tape\":1,\"rc\":-3,\"meta1\":3,\"write\":true}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":0,\"rc\":-1}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":3,\"rc\":-3}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":0,\"write\":false}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"write\":true,\"meta1\":3,\"rc\":-3}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":0,\"tape\":0,\"rc\":-7}},{\"k\":\"disp_replay\"}]}"
+                  ;; 12. failed turn from export alone, never host refusal or later phase
+                  "{\"op\":\"dev_new\",\"mode\":\"refusal\",\"pumpRefuse\":true}"
+                  "{\"op\":\"dev_act\",\"acts\":[{\"k\":\"set_st\",\"v\":{\"rc\":-3,\"meta1\":3,\"queued\":null}},{\"k\":\"replay\"},{\"k\":\"busy\",\"v\":true},{\"k\":\"replay\"},{\"k\":\"busy\",\"v\":false},{\"k\":\"state\",\"v\":\"FAULTED\"},{\"k\":\"replay\"},{\"k\":\"state\",\"v\":\"READY\"},{\"k\":\"no_x\"},{\"k\":\"replay\"},{\"k\":\"restore_x\"},{\"k\":\"set_st\",\"v\":{\"queued\":0}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":null,\"rc\":-1,\"queued\":2}},{\"k\":\"replay\"},{\"k\":\"set_st\",\"v\":{\"meta1\":1,\"rc\":1,\"queued\":null}},{\"k\":\"replay\"}]}"
+                  ;; 13. queued turn real host drains after replay keeps trapped turn
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  (cat "{\"op\":\"h_cfg\",\"attachReplayTrap\":true,\"responses\":[{\"patch\":" (j/encode (w/base-tree 2 nil)) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"vp\"},{\"k\":\"replay\"}]}"
+                  "{\"op\":\"h_snap\"}"))))
+      (let ((d10 (at r 1)) (d11 (j/jget-vec (at r 4) "rets" (vec))) (d12 (j/jget-vec (at r 6) "rets" (vec)))
+            (d13r (at (j/jget-vec (at r 9) "rets" (vec)) 0)) (d13s (at r 10)))
+        (w/t-sum
+          (list
+            (progn
+              (w/chk (and (jvec-has (j/jget-vec d10 "hostFns" (vec)) "startGestureTape" 0)
+                          (jvec-has (j/jget-vec d10 "hostFns" (vec)) "applyDeltaAmdp" 0)
+                          (fx= (j/jget-int d10 "devReplayFailedTurn" -1) 1)
+                          (equal (j/jget-str (j/jget-map d10 "st" (map)) "diag" "") "gesture replay trapped at turn 1 (rc=-3)")) "REPLAY_AMBC/DELTA_AMDP") 1)
+            (progn
+              (w/chk (and (fx= (j/jget-int (at d11 0) "ft" -1) 2) (fx= (j/jget-int (at d11 1) "ft" 0) -1)
+                          (fx= (j/jget-int (at d11 3) "ft" 0) -1) (fx= (j/jget-int (at d11 5) "ft" 0) -1)) "refusal clears failedTurn") 1)
+            (progn
+              (w/chk (and (fx= (j/jget-int (at d12 0) "ft" -1) 2) (fx= (j/jget-int (at d12 1) "ft" 0) -1)
+                          (fx= (j/jget-int (at d12 2) "ft" 0) -1) (fx= (j/jget-int (at d12 3) "ft" 0) -1)
+                          (fx= (j/jget-int (at d12 4) "ft" -1) 2) (fx= (j/jget-int (at d12 5) "ft" 0) -1)
+                          (fx= (j/jget-int (at d12 6) "ft" 0) -1)) "failed turn from export alone") 1)
+            (progn
+              (w/chk (and (fx= (j/jget-int d13r "rc" 0) -3) (fx= (j/jget-int d13r "failTurn" -1) 2)
+                          (fx= (j/jget-int d13r "meta1" -1) 0) (fx= (at (j/jget-vec d13s "applied" (vec)) 0) 2)) "real host drain keeps trapped turn") 1))
+          0))))
+
+  ;; Run all 13 DevClient tests and return dynamic pass count.
+  (def run-dev-client-tests ((node-bin str)) -> i64 !exec
+    (fx+ (run-dev-part-a node-bin) (run-dev-part-b node-bin)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Section 9: sw.js multi-generation state machine (12 tests, Pure-Alien SHA-256 manifests!)
+  ;; -------------------------------------------------------------------------
+
+  ;; Build release files JSON object and Pure-Alien SHA-256 manifest JSON object for generation g.
+  (def- sw-rel-json ((g str)) -> (pair str str)
+    (let* ((idx (cat "<html><meta name=\"alien-gen\" content=\"" g "\"><body>" g "</body></html>"))
+           (app (cat "export default \"" g "\";"))
+           (ak (cat "./v/" g "/app.mjs"))
+           (files (cat "{\"./index.html\":" (j/encode idx) "," (j/encode ak) ":" (j/encode app) "}"))
+           (man (cat "{\"gen\":" (j/encode g) ",\"files\":{\"./index.html\":"
+                     (j/encode (s/bytes-to-hex (sha256 idx))) "," (j/encode ak) ":"
+                     (j/encode (s/bytes-to-hex (sha256 app))) "}}")))
+      (cons files man)))
+
+  ;; Build sw deploy action JSON for id, gen, and optional prev id.
+  (def- sw-dep ((id str) (g str) (prev str)) -> str
+    (let ((p (sw-rel-json g)))
+      (cat "{\"k\":\"deploy\",\"id\":" (j/encode id) ",\"gen\":" (j/encode g)
+           (if (fx> (len prev) 0) (cat ",\"prev\":" (j/encode prev)) "")
+           ",\"files\":" (car p) ",\"manifest\":" (cdr p) "}")))
+
+  ;; Build sw worker mk action JSON.
+  (def- sw-mk ((id str) (g str)) -> str
+    (let ((p (sw-rel-json g)))
+      (cat "{\"k\":\"mk\",\"id\":" (j/encode id) ",\"gen\":" (j/encode g) ",\"manifest\":" (cdr p) "}")))
+
+  ;; Build sw publish action JSON.
+  (def- sw-pub ((g str)) -> str
+    (cat "{\"k\":\"pub\",\"files\":" (car (sw-rel-json g)) "}"))
+
+  ;; Run first 6 sw.js tests and return dynamic pass count.
+  (def- run-sw-part-a ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1")
+           (g2 "bbbbbbbbbbb2")
+           (g3 "ccccccccccc3")
+           (r (w/run-shim node-bin
+                (list
+                  ;; 1. install + activate
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-pub g1) "," (sw-mk "a" g1)
+                       ",{\"k\":\"reg\",\"id\":\"a\",\"inst\":true},{\"k\":\"inst\",\"id\":\"a\"},{\"k\":\"snap\"},"
+                       "{\"k\":\"reg\",\"id\":\"a\",\"inst\":false},{\"k\":\"act\",\"id\":\"a\"},{\"k\":\"snap\"}]}")
+                  ;; 2. reinstall offline
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"offline\",\"v\":true},"
+                       (sw-mk "b" g1) ",{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"b\"},{\"k\":\"snap\"}]}")
+                  ;; 3. nav + pin + cross-gen/bogus 503
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"offline\",\"v\":true},"
+                       "{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"tab1\"},{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/" g1 "/app.mjs\",\"cid\":\"tab1\"},{\"k\":\"snap\"},"
+                       "{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"tab1\"},"
+                       "{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/NOTAGEN/app.mjs\",\"cid\":\"tab1\"},"
+                       "{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/ABCDEFabcdef/x\",\"cid\":\"tab1\"},{\"k\":\"snap\"}]}")
+                  ;; 4. concurrent CAS race
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"keep\",\"t\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"keep\"},"
+                       (sw-dep "b" g2 "a") ",{\"k\":\"get2\",\"id\":\"b\",\"rel1\":\"./v/" g1 "/app.mjs\",\"rel2\":\"./v/" g2 "/app.mjs\",\"cid\":\"t\"},{\"k\":\"snap\"}]}")
+                  ;; 5. tab pinned to N survives N+1 and N+2
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"tab1\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"tab1\"},"
+                       (sw-dep "b" g2 "a") "," (sw-dep "c" g3 "b") ",{\"k\":\"offline\",\"v\":true},"
+                       "{\"k\":\"get\",\"id\":\"c\",\"rel\":\"./v/" g1 "/app.mjs\",\"cid\":\"tab1\"},{\"k\":\"snap\"}]}")
+                  ;; 6. ALIEN_PIN_GEN while N+1 waits + skipWaiting + boot-first pin never overwrites passthrough
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-pub g2) "," (sw-mk "b" g2)
+                       ",{\"k\":\"reg\",\"id\":\"a\",\"wait\":true},{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"b\"},"
+                       "{\"k\":\"reg\",\"id\":\"b\",\"inst\":false,\"wait\":true},{\"k\":\"clients\",\"v\":[\"x\",\"y\",\"z\"]},"
+                       "{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"x\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g1 "\"}},"
+                       "{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"y\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g1 "\"}},"
+                       "{\"k\":\"pin_pt\",\"cid\":\"z\",\"gen\":\"" g2 "\"},"
+                       "{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"z\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g1 "\"}},"
+                       "{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"x\",\"data\":{\"type\":\"ALIEN_ACTIVATE_UPDATE\"}},{\"k\":\"snap\",\"id\":\"a\"}]}"))))
+           (s1 (j/jget-vec (at r 1) "rets" (vec)))
+           (s1a-snap (at s1 1)) (s1b-snap (at s1 2))
+           (s1a (j/jget-map s1a-snap "st" (map))) (s1b (j/jget-map s1b-snap "st" (map)))
+           (s2 (j/jget-map (at (j/jget-vec (at r 3) "rets" (vec)) 1) "st" (map)))
+           (s3 (j/jget-vec (at r 5) "rets" (vec)))
+           (s4 (j/jget-vec (at r 7) "rets" (vec)))
+           (s5 (j/jget-vec (at r 9) "rets" (vec)))
+           (s6 (at (j/jget-vec (at r 11) "rets" (vec)) 1)))
+      (w/t-sum
+        (list
+          (let* ((pg1 (j/jget-map (j/jget-map s1a "pending_gen" (map)) g1 (map)))
+                 (stg (j/jget-str pg1 "stageName" ""))
+                 (gc1 (j/jget-str (j/jget-map s1b "gen_cache" (map)) g1 ""))
+                 (ce1 (j/jget-map (j/jget-map s1b-snap "cacheEntries" (map)) gc1 (map))))
+            (w/chk (and (j/jget-bool pg1 "ready" nil) (not (has s1a "ready"))) "sw1 pending ready")
+            (chk-gen-cache-name stg g1 "sw1 stageName")
+            (w/chk-eq-s gc1 stg "sw1 gen_cache == stageName")
+            (w/chk (equal (s/sort-strings (map-keys s1b)) (list "activated_gens" "client_pin" "gen_cache" "pending_gen")) "sw1 exact state keys")
+            (w/chk (jvec-has (j/jget-vec s1b "activated_gens" (vec)) g1 0) "sw1 activated_gens")
+            (w/chk-eq-s (j/jget-str ce1 "index.html" "") (cat "<html><meta name=\"alien-gen\" content=\"" g1 "\"><body>" g1 "</body></html>") "sw1 cached index.html")
+            (w/chk-eq-s (j/jget-str ce1 (cat "v/" g1 "/app.mjs") "") (cat "export default \"" g1 "\";") "sw1 cached app.mjs") 1)
+          (progn
+            (w/chk (and (j/jget-bool (j/jget-map (j/jget-map s2 "pending_gen" (map)) g1 (map)) "ready" nil)
+                        (j/jget-bool (j/jget-map (j/jget-map s2 "pending_gen" (map)) g1 (map)) "wasActive" nil)) "sw2 reinstall offline") 1)
+          (let* ((pin3a (j/jget-map (j/jget-map (j/jget-map (at s3 2) "st" (map)) "client_pin" (map)) "tab1" (map)))
+                 (pin3b (j/jget-map (j/jget-map (j/jget-map (at s3 6) "st" (map)) "client_pin" (map)) "tab1" (map))))
+            (w/chk (and (fx= (at (at s3 0) 0) 200) (fx= (at (at s3 1) 0) 200) (fx= (at (at s3 3) 0) 503)
+                        (fx= (at (at s3 4) 0) 503) (fx= (at (at s3 5) 0) 503)
+                        (fx= (len (j/jget-vec (at s3 2) "stores" (vec))) (len (j/jget-vec (at s3 6) "stores" (vec))))) "sw3 nav+503")
+            (w/chk (and (equal (j/jget-str pin3a "gen" "") g1) (fx> (j/jget-int pin3a "ts" 0) 0)
+                        (equal (j/jget-str pin3a "mode" "") "cached")
+                        (equal (j/jget-str pin3b "gen" "") g1) (fx= (j/jget-int pin3b "ts" -1) (j/jget-int pin3a "ts" -2))
+                        (equal (j/jget-str pin3b "mode" "") "cached")) "sw3 client_pin exact + not overwritten") 1)
+          (let ((pair4 (at s4 1)))
+            (w/chk (or (and (fx= (at pair4 0) 200) (fx= (at pair4 1) 503))
+                       (and (fx= (at pair4 0) 503) (fx= (at pair4 1) 200))) "sw4 CAS winner") 1)
+          (progn
+            (w/chk (and (fx= (at (at s5 1) 0) 200) (has (j/jget-map (j/jget-map (at s5 2) "st" (map)) "gen_cache" (map)) g1)
+                        (not (has (j/jget-map (j/jget-map (at s5 2) "st" (map)) "gen_cache" (map)) g2))) "sw5 pinned N kept, N+1 pruned") 1)
+          (let* ((st6 (j/jget-map s6 "st" (map)))
+                 (pins6 (j/jget-map st6 "client_pin" (map)))
+                 (pin-x (j/jget-map pins6 "x" (map)))
+                 (pin-z (j/jget-map pins6 "z" (map))))
+            (w/chk (and (j/jget-bool s6 "skipped" nil)
+                        (j/jget-bool (j/jget-map (j/jget-map st6 "pending_gen" (map)) g2 (map)) "ready" nil)
+                        (has (j/jget-map st6 "gen_cache" (map)) g2)) "sw6 waiting release kept + skipWaiting")
+            (w/chk (and (equal (j/jget-str pin-x "gen" "") g1) (equal (j/jget-str pin-x "mode" "") "cached")
+                        (equal (j/jget-str pin-z "gen" "") g2) (equal (j/jget-str pin-z "mode" "") "passthrough"))
+                   "sw6 boot-first pin never overwrites passthrough") 1))
+        0)))
+
+  ;; Run remaining 7 sw.js tests and return dynamic pass count.
+  (def- run-sw-part-b ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1") (g2 "bbbbbbbbbbb2") (g3 "ccccccccccc3")
+           (r (w/run-shim node-bin
+                (list
+                  ;; 7. rollback waiting > 24h survives prune
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-dep "b" g2 "a") "," (sw-pub g1) "," (sw-mk "bk" g1)
+                       ",{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"bk\"},{\"k\":\"reg\",\"id\":\"b\",\"inst\":false,\"wait\":true},"
+                       "{\"k\":\"adv\",\"ms\":172800000},{\"k\":\"clients\",\"v\":[]},{\"k\":\"msg\",\"id\":\"b\",\"cid\":\"p\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g2 "\"}},"
+                       "{\"k\":\"offline\",\"v\":true},{\"k\":\"reg\",\"id\":\"bk\",\"inst\":false},{\"k\":\"reg\",\"id\":\"b\",\"wait\":false},{\"k\":\"act\",\"id\":\"bk\"},"
+                       "{\"k\":\"nav\",\"id\":\"bk\",\"cid\":\"n\"},{\"k\":\"snap\"}]}")
+                  ;; 8. failed reinstall deletes only its stage
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"del_key\",\"gen\":\"" g1 "\",\"rel\":\"index.html\"},"
+                       "{\"k\":\"net\",\"rel\":\"v/" g1 "/app.mjs\",\"body\":\"tampered\"}," (sw-mk "re" g1) ",{\"k\":\"inst\",\"id\":\"re\"},{\"k\":\"snap\"}]}")
+                  ;; 9. paused install reservation lost
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-pub g2) "," (sw-mk "b" g2)
+                       ",{\"k\":\"pause_net\",\"at\":2},{\"k\":\"inst_bg\",\"id\":\"b\"},{\"k\":\"adv\",\"ms\":86400001},{\"k\":\"clients\",\"v\":[]},"
+                       "{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"q\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g1 "\"}},"
+                       "{\"k\":\"rel_net\"},{\"k\":\"inst_await\"},{\"k\":\"snap\"}]}")
+                  ;; 10. eviction -> passthrough -> update -> tamper 503 -> upgrade to cached
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"del_cache\",\"gen\":\"" g1 "\"}," (sw-pub g2)
+                       ",{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"t2\"},{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"t2\"},{\"k\":\"snap\"},"
+                       (sw-mk "b" g2) ",{\"k\":\"inst\",\"id\":\"b\"},{\"k\":\"del_cache\",\"gen\":\"" g2 "\"},"
+                       "{\"k\":\"get\",\"id\":\"a\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"t2\"},{\"k\":\"act\",\"id\":\"b\"},"
+                       "{\"k\":\"net\",\"rel\":\"v/" g2 "/app.mjs\",\"body\":\"tampered\"},{\"k\":\"get\",\"id\":\"b\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"t2\"},"
+                       (sw-pub g2) "," (sw-mk "fr" g2) ",{\"k\":\"inst\",\"id\":\"fr\"},{\"k\":\"act\",\"id\":\"fr\"},{\"k\":\"offline\",\"v\":true},"
+                       "{\"k\":\"get\",\"id\":\"fr\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"t2\"},{\"k\":\"snap\"}]}")
+                  ;; 11. empty clientId + missing pointer scoped lookup guard
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-dep "b" g2 "a") ",{\"k\":\"offline\",\"v\":true},"
+                       "{\"k\":\"get\",\"id\":\"b\",\"rel\":\"./v/" g2 "/app.mjs\",\"cid\":\"\"},"
+                       "{\"k\":\"get\",\"id\":\"b\",\"rel\":\"./v/" g1 "/app.mjs\",\"cid\":\"\"},"
+                       "{\"k\":\"put_stage\",\"name\":\"alienpic-rel-" g3 "-1111111111111111\",\"rel\":\"v/" g3 "/app.mjs\",\"body\":\"leak\"},"
+                       "{\"k\":\"clr_match\"},{\"k\":\"get\",\"id\":\"b\",\"rel\":\"./v/" g3 "/app.mjs\",\"cid\":\"t9\"},{\"k\":\"snap\"}]}")
+                  ;; 12. re-hydration + write-before-delete + 30s grace
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"keep\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"keep\"},"
+                       (sw-dep "b" g2 "a") ",{\"k\":\"clients\",\"v\":[\"stranger\"]},{\"k\":\"adv\",\"ms\":31000},{\"k\":\"clr_del\"},"
+                       "{\"k\":\"msg\",\"id\":\"b\",\"cid\":\"other\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g2 "\"}},{\"k\":\"snap\"},"
+                       "{\"k\":\"watch_del\",\"gen\":\"" g1 "\"},{\"k\":\"msg\",\"id\":\"b\",\"cid\":\"stranger\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g2 "\"}},{\"k\":\"snap\"}]}")
+                  "{\"op\":\"sw_world\"}"
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"nav1\"},{\"k\":\"clients\",\"v\":[]},"
+                       (sw-dep "b" g2 "a") ",{\"k\":\"snap\"},{\"k\":\"adv\",\"ms\":30001},"
+                       "{\"k\":\"msg\",\"id\":\"b\",\"cid\":\"late\",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":\"" g2 "\"}},{\"k\":\"snap\"}]}")))))
+      (let ((s7 (j/jget-vec (at r 1) "rets" (vec)))
+            (s8 (j/jget-vec (at r 3) "rets" (vec)))
+            (s9 (j/jget-vec (at r 5) "rets" (vec)))
+            (s10 (j/jget-vec (at r 7) "rets" (vec)))
+            (s11 (j/jget-vec (at r 9) "rets" (vec)))
+            (s12a (j/jget-vec (at r 11) "rets" (vec)))
+            (s12b (j/jget-vec (at r 13) "rets" (vec))))
+        (w/t-sum
+          (list
+            (progn (w/chk-eq-i (at (at s7 1) 0) 200 "sw7 offline rollback launch") 1)
+            (progn (w/chk (and (s/starts-with (str (at s8 0)) "err:")
+                               (jvec-has (j/jget-vec (j/jget-map (at s8 1) "st" (map)) "activated_gens" (vec)) g1 0)) "sw8 failed reinstall restores live") 1)
+            (progn (w/chk (and (equal (str (at s9 0)) "reservation lost")
+                               (not (has (j/jget-map (j/jget-map (at s9 1) "st" (map)) "gen_cache" (map)) g2))) "sw9 paused reservation lost") 1)
+            (progn (w/chk (and (fx= (at (at s10 0) 0) 200) (fx= (j/jget-int (at s10 2) "updates" 0) 1)
+                               (fx= (at (at s10 5) 0) 503) (fx= (at (at s10 7) 0) 200)
+                               (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map (at s10 8) "st" (map)) "client_pin" (map)) "t2" (map)) "mode" "") "cached")) "sw10 passthrough->cached") 1)
+            (progn (w/chk (and (fx= (at (at s11 0) 0) 200) (fx= (at (at s11 1) 0) 503) (fx= (at (at s11 2) 0) 503)
+                               (not (jvec-any-sub (j/jget-vec (at s11 3) "matchCalls" (vec)) g3 0))) "sw11 empty clientId + scoped lookup guard") 1)
+            (progn (w/chk (and (fx= (len (j/jget-vec (at s12a 1) "deletes" (vec))) 0)
+                               (fx>= (len (j/jget-vec (at s12a 2) "delOrder" (vec))) 1)
+                               (j/json-null-p (at (j/jget-vec (at s12a 2) "delOrder" (vec)) 0))) "sw12 write-before-delete + unknown pin fail-closed") 1)
+            (progn (w/chk (and (has (j/jget-map (j/jget-map (at s12b 1) "st" (map)) "gen_cache" (map)) g1)
+                               (not (has (j/jget-map (j/jget-map (at s12b 2) "st" (map)) "gen_cache" (map)) g1))) "sw12b 30s grace") 1))
+          0))))
+
+  ;; Run all 13 sw.js state-machine tests and return dynamic pass count.
+  (def run-sw-tests ((node-bin str)) -> i64 !exec
+    (fx+ (run-sw-part-a node-bin) (run-sw-part-b node-bin))))
