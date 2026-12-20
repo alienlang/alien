@@ -1,47 +1,47 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.926,
+      "suite_geomean": 1.928,
       "suite_median": 1.862,
       "suites": 143,
       "suites_faster": 137,
-      "workload_geomean": 1.878,
+      "workload_geomean": 1.88,
       "workload_median": 1.619,
-      "workload_p25": 1.175,
+      "workload_p25": 1.185,
       "workload_p75": 2.629,
       "workloads": 498,
-      "workloads_faster": 443
+      "workloads_faster": 444
     },
     "c": {
-      "suite_geomean": 2.053,
+      "suite_geomean": 2.055,
       "suite_median": 1.985,
       "suites": 143,
       "suites_faster": 139,
-      "workload_geomean": 1.997,
+      "workload_geomean": 1.999,
       "workload_median": 1.711,
       "workload_p25": 1.25,
       "workload_p75": 2.861,
       "workloads": 485,
-      "workloads_faster": 445
+      "workloads_faster": 446
     },
     "go": {
-      "suite_geomean": 3.38,
+      "suite_geomean": 3.382,
       "suite_median": 3.294,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.361,
-      "workload_median": 3.117,
+      "workload_geomean": 3.363,
+      "workload_median": 3.118,
       "workload_p25": 2.008,
       "workload_p75": 5.296,
       "workloads": 477,
       "workloads_faster": 472
     },
     "node": {
-      "suite_geomean": 6.956,
+      "suite_geomean": 6.964,
       "suite_median": 6.747,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 7.115,
+      "workload_geomean": 7.122,
       "workload_median": 6.643,
       "workload_p25": 3.79,
       "workload_p75": 12.267,
@@ -49,13 +49,13 @@
       "workloads_faster": 459
     },
     "python": {
-      "suite_geomean": 32.494,
+      "suite_geomean": 32.578,
       "suite_median": 28.082,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 27.641,
+      "workload_geomean": 27.704,
       "workload_median": 31.341,
-      "workload_p25": 7.848,
+      "workload_p25": 7.971,
       "workload_p75": 94.228,
       "workloads": 494,
       "workloads_faster": 482
@@ -620,11 +620,11 @@
       "workloads": 9
     },
     "jsonschema": {
-      "best_native": 1.135,
-      "c": 1.135,
-      "go": 1.871,
-      "node": 3.658,
-      "python": 8.481,
+      "best_native": 1.326,
+      "c": 1.326,
+      "go": 2.1,
+      "node": 4.295,
+      "python": 12.3,
       "workloads": 3
     },
     "linalg_fft": {
