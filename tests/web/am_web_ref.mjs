@@ -1,4 +1,4 @@
-// Thin test-only AMEV wire decoder helper for slice_w_host_test.mjs FakeCore (pure Q16/TRS oracles moved to am_web_ref_test.aln).
+// Thin test-only AMEV wire decoder helper for slice_w_host_test.aln / slice_w_host_shim.mjs FakeCore (pure Q16/TRS oracles moved to am_web_ref_test.aln).
 import { AmInvalid, evAdmitted, reader, utf8Decode } from "../../ext/touch/web/am_web_codec.mjs";
 import { AM_Q4_COORD_MAX as Q4MAX, AM_Q4_COORD_MIN as Q4MIN } from "../../ext/touch/web/am_web_protocol.mjs";
 
