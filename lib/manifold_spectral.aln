@@ -136,15 +136,35 @@
   (def- copy-reflector ((a &f64-vec) (rk i64) (j i64) (n i64) (vbuf !f64-vec)) -> !f64-vec
     (if (fx>= j n) vbuf (copy-reflector a rk (fx+ j 1) n (f64-vec-set vbuf j (f64-vec-ref a (fx+ rk j))))))
 
+  ;; Dots 4 consecutive rows of a with vbuf[j..n) simultaneously (4x fewer vbuf loads, 4x ILP, bit-exact order).
+  (def- span-dot4 ((a &f64-vec) (vbuf &f64-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (j i64) (n i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64) (beta f64) (i i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j n)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w
+        i (f64* beta s0)) (fx+ i 1) (f64* beta s1)) (fx+ i 2) (f64* beta s2)) (fx+ i 3) (f64* beta s3))
+      (let ((vj (f64-vec-ref vbuf j)))
+        (span-dot4 a vbuf r0 r1 r2 r3 (fx+ j 1) n
+          (f64+ s0 (f64* (f64-vec-ref a (fx+ r0 j)) vj))
+          (f64+ s1 (f64* (f64-vec-ref a (fx+ r1 j)) vj))
+          (f64+ s2 (f64* (f64-vec-ref a (fx+ r2 j)) vj))
+          (f64+ s3 (f64* (f64-vec-ref a (fx+ r3 j)) vj))
+          beta i w))))
+
   ;; Dots row ri[j..n) of a with the copied reflector vbuf[j..n).
   (def- span-dot ((a &f64-vec) (vbuf &f64-vec) (ri i64) (j i64) (n i64) (s f64)) -> f64
     (if (fx>= j n) s
       (span-dot a vbuf ri (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (fx+ ri j)) (f64-vec-ref vbuf j))))))
 
-  ;; Forms p = beta * B v for the trailing block of rows/columns k + 1 .. n - 1 (v is copied into vbuf).
+  ;; Forms p = beta * B v for the trailing block of rows/columns k + 1 .. n - 1 using 4-row blocked dot products.
   (def- house-p ((a &f64-vec) (vbuf &f64-vec) (n i64) (k i64) (beta f64) (i i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= i n) w
-      (house-p a vbuf n k beta (fx+ i 1) (f64-vec-set w i (f64* beta (span-dot a vbuf (fx* i n) (fx+ k 1) n 0.0))))))
+    (cond
+      ((fx>= i n) w)
+      ((fx<= (fx+ i 4) n)
+       (let* ((r0 (fx* i n)) (r1 (fx+ r0 n)) (r2 (fx+ r1 n)) (r3 (fx+ r2 n)))
+         (house-p a vbuf n k beta (fx+ i 4)
+           (span-dot4 a vbuf r0 r1 r2 r3 (fx+ k 1) n 0.0 0.0 0.0 0.0 beta i w))))
+      (t (house-p a vbuf n k beta (fx+ i 1)
+           (f64-vec-set w i (f64* beta (span-dot a vbuf (fx* i n) (fx+ k 1) n 0.0)))))))
 
   ;; Turns p into w = p - (beta * p.v / 2) v over the trailing lanes (vectorizable 2-wide).
   (def- house-w ((vbuf &f64-vec) (h f64) (i i64) (n i64) (w !f64-vec)) -> !f64-vec
@@ -156,18 +176,33 @@
   (def- house-pv ((vbuf &f64-vec) (w &f64-vec) (i i64) (n i64) (s f64)) -> f64
     (if (fx>= i n) s (house-pv vbuf w (fx+ i 1) n (f64+ s (f64* (f64-vec-ref w i) (f64-vec-ref vbuf i))))))
 
-  ;; Applies the symmetric rank-2 update B -= v w^T + w v^T to one row using disjoint vbuf and w (triggers 2-wide SIMD).
+  ;; Applies the symmetric rank-2 update B -= v w^T + w v^T to 2 rows simultaneously (2 stores -> 8-wide %zmm, 2x less w/v load!).
+  (def- house-row2 ((w &f64-vec) (vbuf &f64-vec) (r0 i64) (r1 i64) (v0 f64) (w0 f64) (v1 f64) (w1 f64)
+                    (j i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((wj (f64-vec-ref w j)) (vj (f64-vec-ref vbuf j))
+             (p0 (fx+ r0 j)) (p1 (fx+ r1 j))
+             (x0 (f64- (f64-vec-ref a p0) (f64+ (f64* v0 wj) (f64* w0 vj))))
+             (x1 (f64- (f64-vec-ref a p1) (f64+ (f64* v1 wj) (f64* w1 vj)))))
+        (house-row2 w vbuf r0 r1 v0 w0 v1 w1 (fx+ j 1) n (f64-vec-set (f64-vec-set a p0 x0) p1 x1)))))
+
+  ;; Applies the symmetric rank-2 update B -= v w^T + w v^T to one row using disjoint vbuf and w (8-wide %zmm).
   (def- house-row ((w &f64-vec) (vbuf &f64-vec) (ri i64) (vi f64) (wi f64) (j i64) (n i64) (a !f64-vec)) -> !f64-vec
     (if (fx>= j n) a
       (let ((x (f64- (f64-vec-ref a (fx+ ri j))
                      (f64+ (f64* vi (f64-vec-ref w j)) (f64* wi (f64-vec-ref vbuf j))))))
         (house-row w vbuf ri vi wi (fx+ j 1) n (f64-vec-set a (fx+ ri j) x)))))
 
-  ;; Updates every row of the trailing block.
+  ;; Updates every row of the trailing block using 2-row 8-wide %zmm blocking.
   (def- house-rows ((w &f64-vec) (vbuf &f64-vec) (k i64) (i i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (if (fx>= i n) a
-      (let ((vi (f64-vec-ref vbuf i)) (wi (f64-vec-ref w i)))
-        (house-rows w vbuf k (fx+ i 1) n (house-row w vbuf (fx* i n) vi wi (fx+ k 1) n a)))))
+    (cond
+      ((fx>= i n) a)
+      ((fx<= (fx+ i 2) n)
+       (let* ((r0 (fx* i n)) (v0 (f64-vec-ref vbuf i)) (w0 (f64-vec-ref w i))
+              (v1 (f64-vec-ref vbuf (fx+ i 1))) (w1 (f64-vec-ref w (fx+ i 1))))
+         (house-rows w vbuf k (fx+ i 2) n (house-row2 w vbuf r0 (fx+ r0 n) v0 w0 v1 w1 (fx+ k 1) n a))))
+      (t (let ((vi (f64-vec-ref vbuf i)) (wi (f64-vec-ref w i)))
+           (house-rows w vbuf k (fx+ i 1) n (house-row w vbuf (fx* i n) vi wi (fx+ k 1) n a))))))
 
   ;; Householder tridiagonalization in place with LAPACK DLARFG reflectors (scaled tail norm, sign chosen against
   ;; cancellation, tail divided by x1 - e_k so its entries stay within 1, nothing squared unscaled): d_i stays on the
