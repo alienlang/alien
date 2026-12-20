@@ -1,0 +1,637 @@
+;;; tests/web/browser_e2e_test.aln -- Pure-Alien full-stack E2E suite for examples/web/alienweb_fullstack.aln.
+;;; Compiles alienweb_fullstack.aln and lib/web/wasm_rpc.aln, runs the live native server on 127.0.0.1:0,
+;;; and verifies SSR + XSS escaping, Profile A CSP, StaticBundle ETag/304, 105+ wasm32-web ALNR v1 RPCs,
+;;; live WebSocket + SSE fanout with Origin/Host/CSRF gating, optional --chromium checks, and SIGTERM teardown.
+;;; Usage:
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/browser_e2e_test.aln --run xa-cli-main
+;;;   ALIEN_E2E_CHROMIUM=1 build/alien --acr -O2 --lib-dir lib --file tests/web/browser_e2e_test.aln --run xa-cli-main
+
+(import acr_net :as net)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Parsed HTTP/1.1 response: status code, lowercased headers map, raw status line, and body bytes.
+(struct HttpResp
+  (status i64)
+  (headers (map str str))
+  (status-line str)
+  (body str))
+
+;; Mutable check counters: passed, failed, skipped.
+(struct CheckStats
+  (passed i64)
+  (failed i64)
+  (skipped i64))
+
+;; Running fullstack server handle: process handle, OS pid, bound port, and schema hash.
+(struct SrvHandle
+  (ph i64)
+  (pid i64)
+  (port i64)
+  (schema-hash str))
+
+;; ---------------------------------------------------------------------------
+;; 1. Raw HTTP/1.1 TCP client & parser (over acr_net)
+;; ---------------------------------------------------------------------------
+
+;; Read all bytes from fd until true EOF; returns (t . body) on EOF or (nil . "") on timeout/error.
+(def- tcp-read-all ((fd i64) (sb !strbuf)) -> (pair bool str) !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 5000)))
+    (cond
+      ((null chunk) (cons nil ""))
+      ((fx= (len chunk) 0) (cons t (strbuf-to-str sb)))
+      (t (tcp-read-all fd (strbuf-push-str! sb chunk))))))
+
+;; Write entire payload string to fd, returning t on full write.
+(def- tcp-write-all ((fd i64) (data str) (off i64)) -> bool !io
+  (if (fx>= off (len data))
+    t
+    (let ((n (net/acr-tcp-write-opt fd (sub data off (len data)) 5000)))
+      (if (or (null n) (fx<= n 0))
+        nil
+        (tcp-write-all fd data (fx+ off n))))))
+
+;; Send raw HTTP wire bytes to 127.0.0.1:port and read full response until true EOF (always closes fd).
+(def- raw-http-exchange ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd)
+      (error (cat "TCP connect failed on port " (str port)))
+      (let* ((wrote (tcp-write-all fd wire 0))
+             (rd (if wrote (tcp-read-all fd (strbuf-new 4096)) (cons nil ""))))
+        (net/acr-tcp-close fd)
+        (cond
+          ((not wrote) (error "TCP write failed"))
+          ((not (car rd)) (error "TCP read timed out or errored before EOF"))
+          (t (cdr rd)))))))
+
+;; Parse header lines into a lowercased header map.
+(def- parse-headers ((lines (list str)) (m (map str str))) -> (map str str)
+  (if (null lines)
+    m
+    (let* ((ln (car lines))
+           (colon (string-find ln ":" 0)))
+      (if (fx< colon 0)
+        (parse-headers (cdr lines) m)
+        (let ((k (string-downcase (s/trim (sub ln 0 colon))))
+              (v (s/trim (sub ln (fx+ colon 1) (len ln)))))
+          (parse-headers (cdr lines) (put m k v)))))))
+
+;; Extract HTTP status code from status line like "HTTP/1.1 200 OK".
+(def- parse-status ((line str)) -> i64
+  (let ((sp1 (string-find line " " 0)))
+    (if (fx< sp1 0)
+      0
+      (let* ((rest (sub line (fx+ sp1 1) (len line)))
+             (sp2 (string-find rest " " 0))
+             (tok (if (fx< sp2 0) rest (sub rest 0 sp2))))
+        (if (s/digits-p tok) (int tok) 0)))))
+
+;; Format extra header pairs into wire lines.
+(def- fmt-hdrs ((hs (list (pair str str))) (sb !strbuf)) -> str
+  (if (null hs)
+    (strbuf-to-str sb)
+    (let ((p (car hs)))
+      (fmt-hdrs (cdr hs) (strbuf-push-str! sb (cat (car p) ": " (cdr p) "\r\n"))))))
+
+;; Perform one HTTP/1.1 request with Connection: close and parse status, headers, and body.
+(def- http-req ((port i64) (method str) (path str) (hdrs (list (pair str str))) (body str)) -> HttpResp !io
+  (let* ((cl-hdr (if (or (fx> (len body) 0) (equal method "POST"))
+                   (cat "Content-Length: " (str (len body)) "\r\n")
+                   ""))
+         (wire (cat method " " path " HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" (str port) "\r\n"
+                    "Connection: close\r\n"
+                    cl-hdr
+                    (fmt-hdrs hdrs (strbuf-new 256))
+                    "\r\n"
+                    body))
+         (raw (raw-http-exchange port wire))
+         (sep (string-find raw "\r\n\r\n" 0)))
+    (if (fx< sep 0)
+      (make-httpresp 0 (map) raw "")
+      (let* ((head (sub raw 0 sep))
+             (b (sub raw (fx+ sep 4) (len raw)))
+             (lines (s/split-str head "\r\n"))
+             (st-ln (if (null lines) "" (car lines)))
+             (hmap (parse-headers (if (null lines) nil (cdr lines)) (map))))
+        (make-httpresp (parse-status st-ln) hmap st-ln b)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Assertion helpers & check runner
+;; ---------------------------------------------------------------------------
+
+;; Raise a descriptive error when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error msg)))
+
+;; Record one named xa-try result, logging [PASS]/[SKIP]/[FAIL] and updating CheckStats.
+(def- record-check ((stats CheckStats) (name str) (r any)) -> CheckStats !io
+  (if (eq (at r 0) 'ok)
+    (let ((res (str (at r 1))))
+      (if (s/starts-with res "SKIP:")
+        (progn
+          (print (cat "[SKIP] " name ": " (sub res 5 (len res))))
+          (make-checkstats (checkstats-passed stats) (checkstats-failed stats) (fx+ (checkstats-skipped stats) 1)))
+        (progn
+          (print (cat "[PASS] " name))
+          (make-checkstats (fx+ (checkstats-passed stats) 1) (checkstats-failed stats) (checkstats-skipped stats)))))
+    (progn
+      (print-err (cat "[FAIL] " name ": " (str (at r 1))))
+      (make-checkstats (checkstats-passed stats) (fx+ (checkstats-failed stats) 1) (checkstats-skipped stats)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Server lifecycle (spawn, READY parse, bounded SIGTERM teardown)
+;; ---------------------------------------------------------------------------
+
+;; Extract token value after prefix like "port=" up to next space or end of string.
+(def- extract-kv ((line str) (key str)) -> str
+  (let ((p (string-find line key 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((start (fx+ p (len key)))
+             (sp (string-find line " " start)))
+        (s/trim (sub line start (if (fx< sp 0) (len line) sp)))))))
+
+;; Read one stdout line from server in a helper actor within ms; returns (ok line), (eof nil), or (timeout nil).
+(def- read-line-bounded ((ph i64) (ms i64)) -> (vec any) (!io !exec !actors !try)
+  (let* ((me (self))
+         (ref (sys-time-ns)))
+    (spawn (lambda () -> i64
+             (let ((r (xa-try (lambda () -> any (proc-read-line ph)))))
+               (send me (if (eq (at r 0) 'ok)
+                          (if (null (at r 1)) (list 'rl ref 'eof nil) (list 'rl ref 'ok (at r 1)))
+                          (list 'rl ref 'err (str (at r 1)))))
+               0))
+           nil)
+    (recv-match
+      ((list 'rl r kind val) :when (fx= r ref) (vec kind val))
+      ((:after ms) (vec 'timeout nil)))))
+
+;; Force-kill a partially started server process on READY timeout or error.
+(def- kill-orphan-server ((ph i64) (pid i64) (msg str)) -> SrvHandle (!io !exec !actors !try)
+  (if (fx> pid 0)
+    (sh/exec-cmd (list "kill" "-KILL" (str pid)) "")
+    nil)
+  (wait-proc-bounded ph 1000)
+  (error msg))
+
+;; Read stdout lines from server until READY line appears within 10s wall-clock deadline and 64 lines.
+(def- wait-ready ((ph i64) (pid i64) (tries i64) (deadline-ns i64)) -> SrvHandle (!io !exec !actors !try)
+  (let ((rem-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+    (if (or (fx<= tries 0) (fx<= rem-ms 0))
+      (kill-orphan-server ph pid "Server READY timeout")
+      (let* ((res (read-line-bounded ph rem-ms))
+             (kind (at res 0)))
+        (cond
+          ((eq kind 'timeout) (kill-orphan-server ph pid "Server READY timeout"))
+          ((eq kind 'eof) (kill-orphan-server ph pid "Server exited before READY"))
+          ((eq kind 'err) (kill-orphan-server ph pid (cat "Server read error before READY: " (str (at res 1)))))
+          (t
+           (let ((ln (str (at res 1))))
+             (cond
+               ((s/starts-with ln "PID=")
+                (wait-ready ph (int (s/trim (sub ln 4 (len ln)))) (fx- tries 1) deadline-ns))
+               ((s/contains ln "READY port=")
+                (let ((port-s (extract-kv ln "port="))
+                      (hash-s (extract-kv ln "schema_hash=")))
+                  (if (and (s/digits-p port-s) (s/digits-p hash-s))
+                    (make-srvhandle ph pid (int port-s) hash-s)
+                    (kill-orphan-server ph pid (cat "Bad READY line: " ln)))))
+               (t (wait-ready ph pid (fx- tries 1) deadline-ns))))))))))
+
+;; Start the compiled fullstack server via /bin/sh exec so we capture its exact PID and READY banner.
+(def- start-server ((bin-path str) (wasm-path str) (bridge-path str)) -> SrvHandle (!io !exec !actors !try)
+  (let* ((cmd "echo PID=$$; exec \"$1\" --serve --port 0 --wasm-path \"$2\" --bridge-path \"$3\"")
+         (ph (proc-spawn (list "/bin/sh" "-c" cmd "srv" bin-path wasm-path bridge-path)))
+         (deadline (fx+ (sys-time-ns) 10000000000)))
+    (wait-ready ph 0 64 deadline)))
+
+;; Wait once for proc-wait on ph in a helper actor within ms; returns exit code or -999 on timeout.
+(def- wait-proc-bounded ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+  (let* ((me (self))
+         (ref (sys-time-ns)))
+    (spawn (lambda () -> i64
+             (let ((r (xa-try (lambda () -> i64 (proc-wait ph)))))
+               (send me (list 'pw ref (if (eq (at r 0) 'ok) (int (at r 1)) -998)))
+               0))
+           nil)
+    (recv-match
+      ((list 'pw r rc) :when (fx= r ref) rc)
+      ((:after ms) -999))))
+
+;; Verify server is actively serving HTTP, send SIGTERM, reap via a single proc-wait actor within 3000 ms, and verify port closed.
+(def- stop-server-clean ((srv SrvHandle)) -> i64 (!io !exec !actors !try)
+  (let* ((pid-s (str (srvhandle-pid srv)))
+         (port (srvhandle-port srv))
+         (me (self))
+         (ref (sys-time-ns))
+         (ph (srvhandle-ph srv)))
+    (spawn (lambda () -> i64
+             (let ((r (xa-try (lambda () -> i64 (proc-wait ph)))))
+               (send me (list 'pw ref (if (eq (at r 0) 'ok) (int (at r 1)) -998)))
+               0))
+           nil)
+    ;; Confirm live HTTP readiness and no premature exit before sending SIGTERM.
+    ;; Always send SIGTERM + reap even if the health probe throws or returns non-200.
+    (let ((early (recv-match
+                   ((list 'pw r c) :when (fx= r ref) c)
+                   ((:after 20) -999))))
+      (if (not (fx= early -999))
+        (error (cat "Server exited prematurely before SIGTERM with rc=" (str early)))
+        (let* ((probe-r (xa-try (lambda () -> i64 (httpresp-status (http-req port "GET" "/" nil "")))))
+               (probe-err (cond
+                            ((not (eq (at probe-r 0) 'ok)) (cat "Pre-SIGTERM HTTP probe failed: " (str (at probe-r 1))))
+                            ((not (fx= (int (at probe-r 1)) 200))
+                             (cat "Server not healthy before SIGTERM, status=" (str (at probe-r 1))))
+                            (t "")))
+               (kr (sh/exec-cmd (list "kill" "-TERM" pid-s) ""))
+               (rc (recv-match
+                     ((list 'pw r c) :when (fx= r ref) c)
+                     ((:after 3000) -999))))
+          (if (fx= rc -999)
+            (progn
+              (sh/exec-cmd (list "kill" "-KILL" pid-s) "")
+              (recv-match
+                ((list 'pw r c) :when (fx= r ref) c)
+                ((:after 1000) -999))
+              (error (if (fx> (len probe-err) 0)
+                       (cat probe-err "; server also ignored SIGTERM")
+                       "Server did not exit cleanly on SIGTERM within 3000 ms")))
+            (progn
+              (chk (fx= (at kr 0) 0) (cat "kill -TERM failed for pid " pid-s ": " (at kr 2)))
+              (let ((post-fd (net/acr-tcp-connect-opt "127.0.0.1" port 300)))
+                (cond
+                  ((not (null post-fd))
+                   (progn (net/acr-tcp-close post-fd) (error "Server port still listening after SIGTERM")))
+                  ((fx> (len probe-err) 0) (error probe-err))
+                  (t rc))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Node shim invocation & check implementations
+;; ---------------------------------------------------------------------------
+
+;; Invoke tests/web/browser_e2e_shim.mjs under a mandatory 45 s timeout bound and decode result vector.
+(def- run-shim ((node-bin str) (root str) (wasm-path str) (cmds-json str)) -> (vec any) (!fs-ro !exec)
+  (let* ((bridge (sh/path-join root "lib/web/wasm_bridge.mjs"))
+         (shim (sh/path-join root "tests/web/browser_e2e_shim.mjs"))
+         (to-bin (sh/which "timeout"))
+         (_ (chk (not (null to-bin)) "timeout utility required to bound browser_e2e_shim"))
+         (rr (sh/exec-cmd (list to-bin "-k" "5" "45" node-bin shim bridge wasm-path) cmds-json)))
+    (chk (fx= (at rr 0) 0) (cat "browser_e2e_shim exited " (str (at rr 0)) ": " (at rr 2)))
+    (let ((dec (j/decode (at rr 1))))
+      (chk (eq (car dec) 'ok) (cat "browser_e2e_shim bad JSON: " (str (cdr dec))))
+      (cdr dec))))
+
+;; Check 2: SSR + XSS auto-escaping + Profile A CSP + nosniff + /board SafeHtmlBuilder.
+(def- check-ssr-xss ((port i64)) -> str !io
+  (let* ((xss "<script>alert(1)</script><img onerror=x>")
+         (esc "&lt;script&gt;alert(1)&lt;/script&gt;&lt;img onerror=x&gt;")
+         (post-r (http-req port "POST" "/api/items"
+                   (list (cons "Content-Type" "application/json"))
+                   (j/encode (map "title" xss))))
+         (_ (chk (fx= (httpresp-status post-r) 201) (cat "POST /api/items expected 201, got " (str (httpresp-status post-r)))))
+         (dec (j/decode (httpresp-body post-r)))
+         (_ (chk (eq (car dec) 'ok) "POST /api/items invalid JSON"))
+         (obj (cdr dec))
+         (_ (chk (j/jget-bool obj "ok" nil) "POST /api/items ok=true"))
+         (_ (chk (equal (j/jget-str obj "title" "") xss) "POST /api/items echoed title"))
+         (ssr (http-req port "GET" "/" nil ""))
+         (_ (chk (fx= (httpresp-status ssr) 200) "GET / expected 200"))
+         (hdrs (httpresp-headers ssr))
+         (csp (get-or hdrs "content-security-policy" ""))
+         (_ (chk (s/contains csp "script-src 'self' 'wasm-unsafe-eval'") (cat "Profile A CSP script-src: " csp)))
+         (_ (chk (s/contains csp "default-src 'none'") (cat "Profile A CSP default-src: " csp)))
+         (_ (chk (and (not (s/contains csp "'unsafe-inline'")) (not (s/contains csp "'unsafe-eval'"))) "no unsafe CSP"))
+         (_ (chk (equal (get-or hdrs "x-content-type-options" "") "nosniff") "nosniff header"))
+         (_ (chk (equal (get-or hdrs "x-frame-options" "") "DENY") "X-Frame-Options DENY"))
+         (html (httpresp-body ssr))
+         (_ (chk (not (s/contains html "<script>alert(1)</script>")) "raw <script> never in /"))
+         (_ (chk (not (s/contains html "<img onerror=x>")) "raw <img> never in /"))
+         (_ (chk (s/contains html esc) "exact escaped XSS entities in /"))
+         (brd (http-req port "GET" "/board" nil ""))
+         (_ (chk (fx= (httpresp-status brd) 200) "GET /board expected 200"))
+         (bhtml (httpresp-body brd))
+         (_ (chk (not (s/contains bhtml "<script>alert(1)</script>")) "raw <script> never in /board"))
+         (_ (chk (s/contains bhtml esc) "exact escaped XSS entities in /board")))
+    "ok"))
+
+;; Check 3: StaticBundle /wasm_rpc.wasm, /wasm_bridge.mjs, /app.js MIME, CSP, nosniff, ETag/304, WebAssembly.validate.
+(def- check-static-wasm ((port i64) (node-bin str) (root str) (dl-wasm str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((wr (http-req port "GET" "/wasm_rpc.wasm" nil ""))
+         (wh (httpresp-headers wr))
+         (_ (chk (fx= (httpresp-status wr) 200) "GET /wasm_rpc.wasm 200"))
+         (_ (chk (equal (get-or wh "content-type" "") "application/wasm") "wasm MIME"))
+         (_ (chk (equal (get-or wh "x-content-type-options" "") "nosniff") "wasm nosniff"))
+         (_ (chk (s/contains (get-or wh "content-security-policy" "") "'wasm-unsafe-eval'") "wasm CSP"))
+         (wetag (get-or wh "etag" ""))
+         (_ (chk (fx> (len wetag) 0) "ETag present on /wasm_rpc.wasm"))
+         (_ (write-file dl-wasm (httpresp-body wr)))
+         (v-res (at (run-shim node-bin root dl-wasm "[{\"op\":\"validate\"}]") 0))
+         (_ (chk (and (j/jget-bool v-res "ok" nil) (j/jget-bool v-res "valid" nil)) "downloaded /wasm_rpc.wasm validates"))
+         (w304 (http-req port "GET" "/wasm_rpc.wasm" (list (cons "If-None-Match" wetag)) ""))
+         (_ (chk (fx= (httpresp-status w304) 304) "ETag 304 on /wasm_rpc.wasm"))
+         (_ (chk (fx= (len (httpresp-body w304)) 0) "304 body empty"))
+         (br (http-req port "GET" "/wasm_bridge.mjs" nil ""))
+         (bh (httpresp-headers br))
+         (_ (chk (fx= (httpresp-status br) 200) "GET /wasm_bridge.mjs 200"))
+         (_ (chk (s/starts-with (get-or bh "content-type" "") "text/javascript") "bridge MIME"))
+         (_ (chk (equal (get-or bh "x-content-type-options" "") "nosniff") "bridge nosniff"))
+         (betag (get-or bh "etag" ""))
+         (_ (chk (fx> (len betag) 0) "ETag present on /wasm_bridge.mjs"))
+         (b304 (http-req port "GET" "/wasm_bridge.mjs" (list (cons "If-None-Match" betag)) ""))
+         (_ (chk (fx= (httpresp-status b304) 304) "ETag 304 on /wasm_bridge.mjs"))
+         (ar (http-req port "GET" "/app.js" nil ""))
+         (ah (httpresp-headers ar))
+         (_ (chk (fx= (httpresp-status ar) 200) "GET /app.js 200"))
+         (_ (chk (s/starts-with (get-or ah "content-type" "") "text/javascript") "app.js MIME"))
+         (_ (chk (equal (get-or ah "x-content-type-options" "") "nosniff") "app.js nosniff")))
+    (j/jget-str v-res "oneHex" "")))
+
+;; Verify 100 sequential counter increments returned "1".."100".
+(def- check-inc-seq ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk (equal (str (at xs i)) (str (fx+ i 1))) (cat "counter increment #" (str (fx+ i 1))))
+      (check-inc-seq xs (fx+ i 1)))))
+
+;; Verify vector of strings matches expected vector element-by-element.
+(def- check-str-vec ((got (vec any)) (exps (vec str)) (i i64) (label str)) -> bool
+  (if (fx>= i (len exps))
+    t
+    (progn
+      (chk (equal (str (at got i)) (at exps i))
+           (cat label " idx=" (str i) " expected=" (at exps i) " got=" (str (at got i))))
+      (check-str-vec got exps (fx+ i 1) label))))
+
+;; Check 4: 105+ live ALNR v1 binary RPCs + 61-bit BigInt boundaries + HTTP 412/415/400/RangeError cases.
+(def- check-wasm-rpc ((port i64) (schema-hash str) (node-bin str) (root str) (dl-wasm str)) -> str (!io !fs-ro !exec)
+  (let* ((rpc-url (cat "http://127.0.0.1:" (str port) "/rpc"))
+         (cmd (cat "[{\"op\":\"rpc_suite\",\"url\":\"" rpc-url "\",\"hash\":\"" schema-hash "\","
+                   "\"count\":100,"
+                   "\"edges\":[\"0\",\"-1152921504606846976\",\"1152921504606846975\",\"123456789012345678\",\"-987654321098765432\"],"
+                   "\"oobHi\":\"1152921504606846976\",\"oobLo\":\"-1152921504606846977\"}]"))
+         (r (at (run-shim node-bin root dl-wasm cmd) 0))
+         (_ (chk (j/jget-bool r "ok" nil) (cat "rpc_suite shim error: " (j/jget-str r "err" ""))))
+         (incs (j/jget-vec r "incs" (vec)))
+         (_ (chk (fx= (len incs) 100) "expected 100 increments"))
+         (_ (check-inc-seq incs 0))
+         (edges (j/jget-vec r "edges" (vec)))
+         (_ (check-str-vec edges
+              (vec "100" "-1152921504606846976" "1152921504606846975" "123456789012345678" "-987654321098765432")
+              0 "61-bit edge"))
+         (bh (j/jget-map r "badHash" (map)))
+         (_ (chk (and (not (j/jget-bool bh "ok" t))
+                      (s/contains (j/jget-str bh "err" "") "HTTP 412")
+                      (s/contains (j/jget-str bh "err" "") "rpc-status=17"))
+                 "schema mismatch -> HTTP 412 + rpc-status=17"))
+         (nh (j/jget-map r "nullHash" (map)))
+         (_ (chk (and (not (j/jget-bool nh "ok" t))
+                      (s/contains (j/jget-str nh "err" "") "HTTP 412"))
+                 "missing schema hash -> HTTP 412"))
+         (ohi (j/jget-map r "oobHi" (map)))
+         (olo (j/jget-map r "oobLo" (map)))
+         (_ (chk (and (not (j/jget-bool ohi "ok" t)) (j/jget-bool ohi "isRangeError" nil)
+                      (equal (j/jget-str ohi "name" "") "RangeError"))
+                 "encodeI61(2^60) RangeError"))
+         (_ (chk (and (not (j/jget-bool olo "ok" t)) (j/jget-bool olo "isRangeError" nil)
+                      (equal (j/jget-str olo "name" "") "RangeError"))
+                 "encodeI61(-2^60-1) RangeError"))
+         (wct (http-req port "POST" "/rpc"
+                (list (cons "Content-Type" "application/json") (cons "X-Alien-Schema-Hash" schema-hash))
+                "{}"))
+         (_ (chk (fx= (httpresp-status wct) 415) "wrong content-type -> 415"))
+         (bad-abv (http-req port "POST" "/rpc"
+                    (list (cons "Content-Type" "application/x-alien-rpc") (cons "X-Alien-Schema-Hash" schema-hash))
+                    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 255) 0))))
+         (_ (chk (fx= (httpresp-status bad-abv) 400) "malformed ABV1 -> 400"))
+         (_ (chk (equal (get-or (httpresp-headers bad-abv) "x-alien-rpc-status" "") "3")
+                 "malformed ABV1 -> rpc-status=3")))
+    "ok"))
+
+;; Assert all 3 item deltas match across ws1, ws2, and sse.
+(def- check-fanout-items ((ws1 (vec any)) (ws2 (vec any)) (sse (vec any)) (titles (vec str)) (i i64)) -> bool
+  (if (fx>= i (len titles))
+    t
+    (let* ((m1 (at ws1 i))
+           (m2 (at ws2 i))
+           (se (at sse i))
+           (sd (j/jget-map se "data" (map)))
+           (want (at titles i)))
+      (chk (equal (j/jget-str m1 "type" "") "item") "ws1 delta type=item")
+      (chk (equal (j/jget-str m1 "title" "") want) (cat "ws1 delta title=" want))
+      (chk (equal (j/encode m2) (j/encode m1)) "ws2 matches ws1")
+      (chk (equal (j/jget-str se "event" "") "delta") "sse event=delta")
+      (chk (equal (j/encode sd) (j/encode m1)) "sse data matches ws1")
+      (check-fanout-items ws1 ws2 sse titles (fx+ i 1)))))
+
+;; Check 5: Evil/missing Origin 403 on /ws + 2 live WebSockets + 1 live SSE ordered fanout.
+(def- check-live-fanout ((port i64) (schema-hash str) (node-bin str) (root str) (dl-wasm str)) -> str (!io !fs-ro !exec)
+  (let* ((evil-ws (raw-http-exchange port
+                    (cat "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nOrigin: https://evil.example\r\n"
+                         "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n")))
+         (_ (chk (s/starts-with evil-ws "HTTP/1.1 403 Forbidden") (cat "evil Origin must be 403: " evil-ws)))
+         (no-orig-ws (raw-http-exchange port
+                       (cat "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                            "Sec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n")))
+         (_ (chk (s/starts-with no-orig-ws "HTTP/1.1 403 Forbidden") "missing Origin must be 403"))
+         (base-url (cat "http://127.0.0.1:" (str port)))
+         (ws-url (cat "ws://127.0.0.1:" (str port) "/ws"))
+         (cmd (cat "[{\"op\":\"fanout\",\"baseUrl\":\"" base-url "\",\"wsUrl\":\"" ws-url "\","
+                   "\"hash\":\"" schema-hash "\",\"delta\":\"5\",\"titles\":[\"Delta Alpha\",\"Delta Beta\",\"Delta Gamma\"]}]"))
+         (r (at (run-shim node-bin root dl-wasm cmd) 0))
+         (_ (chk (j/jget-bool r "ok" nil) (cat "fanout shim error: " (j/jget-str r "err" ""))))
+         (_ (chk (fx= (j/jget-int r "sseStatus" 0) 200) "SSE HTTP 200"))
+         (_ (chk (s/contains (j/jget-str r "sseCt" "") "text/event-stream") "SSE content-type"))
+         (psts (j/jget-vec r "postStatuses" (vec)))
+         (_ (chk (and (fx= (len psts) 3) (fx= (int (at psts 0)) 201) (fx= (int (at psts 1)) 201) (fx= (int (at psts 2)) 201))
+                 "all 3 fanout POSTs 201"))
+         (_ (chk (equal (j/jget-str r "rpcCount" "") "105") "fanout RPC count=105"))
+         (ws1 (j/jget-vec r "ws1" (vec)))
+         (ws2 (j/jget-vec r "ws2" (vec)))
+         (sse (j/jget-vec r "sse" (vec)))
+         (_ (chk (and (fx= (len ws1) 4) (fx= (len ws2) 4) (fx= (len sse) 4)) "4 fanout messages each"))
+         (_ (check-fanout-items ws1 ws2 sse (vec "Delta Alpha" "Delta Beta" "Delta Gamma") 0))
+         (c1 (at ws1 3))
+         (c2 (at ws2 3))
+         (cs (at sse 3))
+         (cd (j/jget-map cs "data" (map)))
+         (_ (chk (equal (j/jget-str c1 "type" "") "counter") "counter delta type"))
+         (_ (chk (fx= (j/jget-int c1 "counter" 0) 105) "counter=105"))
+         (_ (chk (fx= (j/jget-int c1 "delta" 0) 5) "delta=5"))
+         (_ (chk (equal (j/encode c2) (j/encode c1)) "ws2 counter delta matches ws1"))
+         (_ (chk (equal (j/jget-str cs "event" "") "delta") "sse counter event=delta"))
+         (_ (chk (equal (j/encode cd) (j/encode c1)) "sse counter delta matches ws1")))
+    "ok"))
+
+;; Check 6: Host rebinding 403, POST Origin 403 / Content-Type 415, SSE evil Origin 403.
+(def- check-security ((port i64) (schema-hash str) (one-hex str)) -> str !io
+  (let* ((ct-plain (http-req port "POST" "/api/items"
+                     (list (cons "Content-Type" "text/plain"))
+                     "{\"title\":\"csrf-plain\"}"))
+         (_ (chk (fx= (httpresp-status ct-plain) 415) "POST /api/items text/plain -> 415"))
+         (orig-json (http-req port "POST" "/api/items"
+                      (list (cons "Content-Type" "application/json") (cons "Origin" "https://evil.example"))
+                      "{\"title\":\"csrf-origin\"}"))
+         (_ (chk (fx= (httpresp-status orig-json) 403) "POST /api/items foreign Origin (json) -> 403"))
+         (orig-plain (http-req port "POST" "/api/items"
+                       (list (cons "Content-Type" "text/plain") (cons "Origin" "https://evil.example"))
+                       "{\"title\":\"csrf-origin-plain\"}"))
+         (_ (chk (fx= (httpresp-status orig-plain) 403) "POST /api/items foreign Origin (plain) -> 403"))
+         (one-raw (or (s/hex-to-bytes one-hex) ""))
+         (orig-rpc (http-req port "POST" "/rpc"
+                     (list (cons "Content-Type" "application/x-alien-rpc")
+                           (cons "X-Alien-Schema-Hash" schema-hash)
+                           (cons "Origin" "https://evil.example"))
+                     one-raw))
+         (_ (chk (fx= (httpresp-status orig-rpc) 403) "POST /rpc foreign Origin -> 403"))
+         (bad-host-api (raw-http-exchange port "GET /api/items HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"))
+         (_ (chk (s/starts-with bad-host-api "HTTP/1.1 403 Forbidden") "GET /api/items Host: evil.example -> 403"))
+         (bad-host-idx (raw-http-exchange port "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"))
+         (_ (chk (s/starts-with bad-host-idx "HTTP/1.1 403 Forbidden") "GET / Host: evil.example -> 403"))
+         (evil-sse (raw-http-exchange port
+                     (cat "GET /events HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nOrigin: https://evil.example\r\n"
+                          "Accept: text/event-stream\r\nConnection: close\r\n\r\n")))
+         (_ (chk (s/starts-with evil-sse "HTTP/1.1 403 Forbidden") "GET /events foreign Origin -> 403")))
+    "ok"))
+
+;; Optional Chromium checks via Playwright shim (never raises past server teardown).
+(def- run-chromium-checks ((stats CheckStats) (port i64) (node-bin str) (root str) (dl-wasm str)) -> CheckStats (!io !fs-ro !exec !try)
+  (let* ((base-url (cat "http://127.0.0.1:" (str port)))
+         (cmd (cat "[{\"op\":\"chromium\",\"baseUrl\":\"" base-url "\",\"port\":" (str port) "}]"))
+         (sr (xa-try (lambda () -> any (at (run-shim node-bin root dl-wasm cmd) 0)))))
+    (if (not (eq (at sr 0) 'ok))
+      (record-check stats "chromium: launch headless Playwright/Chromium"
+        (xa-try (lambda () -> str (error (str (at sr 1))))))
+      (let ((r (at sr 1)))
+        (cond
+          ((not (j/jget-bool r "ok" nil))
+           (record-check stats "chromium: launch headless Playwright/Chromium"
+             (xa-try (lambda () -> str (error (j/jget-str r "err" "chromium failed"))))))
+          ((j/jget-bool r "skipped" nil)
+           (record-check stats "chromium: launch headless Playwright/Chromium"
+             (xa-try (lambda () -> str (cat "SKIP:" (j/jget-str r "reason" "playwright/chromium not found"))))))
+          (t
+           (let* ((s1 (record-check stats "chromium: launch headless Playwright/Chromium" (xa-try (lambda () -> str "ok"))))
+                  (s2 (record-check s1 "chromium: page load, 0 CSP/console errors, Wasm+WS+SSE ready"
+                        (xa-try (lambda () -> str
+                                  (chk (fx= (j/jget-int r "status" 0) 200) "chromium GET / 200")
+                                  (chk (s/contains (j/jget-str r "itemsText" "") "<script>alert(1)</script>") "escaped XSS literal")
+                                  (chk (not (j/jget-bool r "xssRan" t)) "XSS never executed")
+                                  (chk (fx= (len (j/jget-vec r "loadCsp" (vec))) 0) "0 CSP violations")
+                                  (chk (fx= (len (j/jget-vec r "loadPageErrs" (vec))) 0) "0 page errors")
+                                  (chk (fx= (len (j/jget-vec r "loadConsErrs" (vec))) 0) "0 console errors")
+                                  "ok"))))
+                  (s3 (record-check s2 "chromium: live in-browser WebAssembly.instantiate ALNR v1 RPC"
+                        (xa-try (lambda () -> str
+                                  (chk (fx= (j/jget-int r "after" -1) (fx+ (j/jget-int r "before" 0) 1)) "counter incremented")
+                                  (chk (equal (j/jget-str r "bigMax" "") "1152921504606846975") "61-bit max in Chromium")
+                                  "ok"))))
+                  (s4 (record-check s3 "chromium: live browser WebSocket + EventSource DOM updates"
+                        (xa-try (lambda () -> str
+                                  (chk (fx= (len (j/jget-vec r "postCsp" (vec))) 0) "0 post-interaction CSP violations")
+                                  (chk (fx= (len (j/jget-vec r "postPageErrs" (vec))) 0) "0 post-interaction page errors")
+                                  (chk (fx= (len (j/jget-vec r "postConsErrs" (vec))) 0) "0 post-interaction console errors")
+                                  "ok")))))
+             s4)))))))
+
+;; Locate repo root containing examples/web/alienweb_fullstack.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir ".")) nil)
+    ((sh/file-p (sh/path-join dir "examples/web/alienweb_fullstack.aln")) dir)
+    ((equal dir (sh/dirname dir)) nil)
+    (t (find-root (sh/dirname dir)))))
+
+;; Run full suite inside a clean temporary directory and ensure server teardown in all paths.
+(def- run-suite ((root str) (node-bin str) (use-chromium bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "alienweb-browser-e2e"
+    (lambda ((wdir str)) -> i64
+      (let* ((srv-bin (sh/path-join wdir "alienweb_fullstack"))
+             (wasm-out (sh/path-join wdir "wasm_rpc.wasm"))
+             (dl-wasm (sh/path-join wdir "downloaded_wasm_rpc.wasm"))
+             (alien-bin (sh/path-join root "build/alien"))
+             (lib-dir (sh/path-join root "lib"))
+             (bridge (sh/path-join root "lib/web/wasm_bridge.mjs"))
+             (s0 (make-checkstats 0 0 0))
+             (s1 (record-check s0 "compile: alienweb_fullstack.aln (--acr --strict-types -O2) + wasm_rpc.aln (wasm32-web)"
+                   (xa-try (lambda () -> str
+                             (let* ((r1 (sh/exec-cmd (list alien-bin "--acr" "--strict-types" "-O2" "--lib-dir" lib-dir
+                                                           "--file" (sh/path-join root "examples/web/alienweb_fullstack.aln")
+                                                           "--bin" srv-bin) ""))
+                                    (_ (chk (fx= (at r1 0) 0) (cat "fullstack compile failed: " (at r1 2))))
+                                    (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib-dir" lib-dir
+                                                           "--file" (sh/path-join root "lib/web/wasm_rpc.aln")
+                                                           "--out-obj" wasm-out) ""))
+                                    (_ (chk (fx= (at r2 0) 0) (cat "wasm_rpc compile failed: " (at r2 2))))
+                                    (_ (chk (sh/file-p srv-bin) "server binary missing"))
+                                    (_ (chk (sh/file-p wasm-out) "wasm output missing")))
+                               "ok"))))))
+        (if (fx> (checkstats-failed s1) 0)
+          (progn
+            (print (cat "browser_e2e_test: " (str (checkstats-passed s1)) " passed, "
+                        (str (checkstats-failed s1)) " failed, " (str (checkstats-skipped s1))
+                        " skipped (mode=" (if use-chromium "node+chromium" "node") ")"))
+            1)
+          (let ((start-r (xa-try (lambda () -> SrvHandle (start-server srv-bin wasm-out bridge)))))
+            (if (not (eq (at start-r 0) 'ok))
+              (let ((sf (record-check s1 "server: start and emit READY banner"
+                          (xa-try (lambda () -> str (error (str (at start-r 1))))))))
+                (print (cat "browser_e2e_test: " (str (checkstats-passed sf)) " passed, "
+                            (str (checkstats-failed sf)) " failed, " (str (checkstats-skipped sf))
+                            " skipped (mode=" (if use-chromium "node+chromium" "node") ")"))
+                1)
+              (let* ((srv (at start-r 1))
+                     (port (srvhandle-port srv))
+                     (shash (srvhandle-schema-hash srv))
+                     (body-r (xa-try (lambda () -> CheckStats
+                                       (let* ((s2 (record-check s1 "ssr+xss: adversarial <script>/<img onerror> auto-escaped + Profile A CSP + nosniff"
+                                                    (xa-try (lambda () -> str (check-ssr-xss port)))))
+                                              (r3 (xa-try (lambda () -> str (check-static-wasm port node-bin root dl-wasm))))
+                                              (s3 (record-check s2 "static+wasm: /wasm_rpc.wasm & /wasm_bridge.mjs MIME, nosniff, Profile A CSP, ETag/304" r3))
+                                              (one-hex (if (eq (at r3 0) 'ok) (str (at r3 1)) ""))
+                                              (s4 (record-check s3 "wasm32-rpc: 105+ live ALNR v1 binary RPCs + 61-bit BigInt boundaries + error cases"
+                                                    (xa-try (lambda () -> str (check-wasm-rpc port shash node-bin root dl-wasm)))))
+                                              (s5 (record-check s4 "live-fanout: evil Origin 403 + 2 live WebSockets + 1 live SSE receive ordered deltas"
+                                                    (xa-try (lambda () -> str (check-live-fanout port shash node-bin root dl-wasm)))))
+                                              (s6 (record-check s5 "security: Host rebinding 403, POST Origin 403 / Content-Type 415, SSE evil Origin 403"
+                                                    (xa-try (lambda () -> str (check-security port shash one-hex))))))
+                                         (if use-chromium (run-chromium-checks s6 port node-bin root dl-wasm) s6)))))
+                     (s7 (if (eq (at body-r 0) 'ok)
+                           (at body-r 1)
+                           (record-check s1 "suite-body: unexpected exception"
+                             (xa-try (lambda () -> str (error (str (at body-r 1))))))))
+                     (s8 (record-check s7 "teardown: server exits cleanly on SIGTERM with 0 hanging sockets"
+                           (xa-try (lambda () -> str
+                                     (let ((rc (stop-server-clean srv)))
+                                       (chk (fx= rc 143)
+                                            (cat "SIGTERM termination (rc=143) expected, got rc=" (str rc)))
+                                       "ok"))))))
+                (print (cat "browser_e2e_test: " (str (checkstats-passed s8)) " passed, "
+                            (str (checkstats-failed s8)) " failed, " (str (checkstats-skipped s8))
+                            " skipped (mode=" (if use-chromium "node+chromium" "node") ")"))
+                (if (fx= (checkstats-failed s8) 0) 0 1)))))))))
+
+;; True when "--chromium" appears in CLI arguments.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; CLI entrypoint supporting ALIEN_E2E_CHROMIUM=1 (and --chromium when compiled standalone).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (use-chromium (or (has-flag args "--chromium") (equal (or (sh/getenv "ALIEN_E2E_CHROMIUM") "") "1")))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override))
+         (root (find-root (sh/cwd)))
+         (rc (cond
+               ((null root) (print-err "[FAIL] browser_e2e_test: run from Alien repo root") 1)
+               ((null node-bin) (print "[SKIP] browser_e2e_test: node not found") 0)
+               ((not (and (s/starts-with node-bin "/") (sh/file-p node-bin) (sh/exec-p node-bin)))
+                (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+               (t (run-suite root node-bin use-chromium)))))
+    (if (not (fx= rc 0))
+      (error "browser_e2e_test failed")
+      0)))
