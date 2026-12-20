@@ -2260,9 +2260,9 @@
           t1)))))
 
 ;; Section ml: ml.ckpt audit R59 regressions (all modes + AArch64), the checkpoint/u8-vec heap bounds (each
-;; tests/ml_mem_test.aln case in its own process; default caps, since ml.ckpt imports sh) and the pure
-;; ml.math_pure review regressions (all modes + AArch64).
-(def run-ml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+;; tests/ml_mem_test.aln case in its own process; default caps, since ml.ckpt imports sh), the pure
+;; ml.math_pure review regressions (all modes + AArch64), and f32_math (all modes + AArch64 + Wasm32).
+(def run-ml (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "ml_ckpt_r59" "tests/ml_ckpt_r59_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-ml-a64 repo-dir alien tmp-dir)
@@ -2276,6 +2276,7 @@
             "--file" "tests/f32_math_test.aln")
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "f32_math" "tests/f32_math_test.aln")
+    (run-pure-wasm32 repo-dir alien tmp-dir "f32_math" "tests/f32_math_test.aln")
     (run-peak-live-cases repo-dir alien tmp-dir "ml_mem" "tests/ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
       (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
