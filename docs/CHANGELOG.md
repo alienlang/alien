@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **726th Verified Perf Merge (`#1072`, `e86c60d3c6`):** Swept `21/21 #1` across `ot` (`9.35x` geomean, `sinkhorn 19.02x` GCC), `combopt` (`5.61x`), `tsa` (`4.14x`), `nlp_opt` (`2.35x`), `acoust_room` (`2.18x`, `duct` flipped `#1`), and `netarch` (`2.03x`).
 - **Pure-`.aln` Conversion Waves (`4e81fcc903`, `939202ad24`, `6a2a4244f6`, `97ea55cd0a`):** Retired `-1,560` C/H LOC (`-40.7%` `.text` across 4 C units) in `ext/touch/` Wave 1B, unified `ext/ml_mobile/` Wave D2 tests & oracles in pure `.aln`, and converted `tools/aln/test_aln_tools.sh`, `os_bpk_tpm_sim.c`, non-DOM `.mjs` tests, and C icon/asset generators to pure `.aln`.
 - **Pure-`.aln` Subsystem Conversions (`-3,173` Non-`.aln` LOC Retired: `446f08414f`, `832acbaec9`, `02e09efe4b`):** Retired `-1,386` C/H LOC from `ext/touch/` desktop host, `-1,103` C/shell LOC from `ext/db_mobile/` (`adm_crc32c.c` and scripts), and `-684` Python/JS/C LOC from `ext/ml_mobile/` (including the last Python script `gen_unicode_table.py`, Wasm parser/oracle JS, and C FFI tests) into pure `.aln`.
 - **725th Verified Perf Merge (`#1071`, `3c2a1e8233`):** Swept `18/18 #1` across `turbo_cycle` (`21.8x` Clang, `-9.4%` Wasm32), `astro_ephem` (`9.05x` GCC, `-20.1%` Wasm32), `tensor_decomp` (`10.1x` GCC), `bpe` (`1.17 GB/s` 8c = `9.09x` Clang), `ntheory` (`3.79x` Clang), and `jsonschema` (`3/3 #1`, `patch` flipped `#1`).
