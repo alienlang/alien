@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/web_sdk_test.aln -- Pure-Alien live Wasm32 + OPFS SDK conformance suite (34 suites).
+;;; tests/db_mobile/web_sdk_suite.aln -- Pure-Alien live Wasm32 + OPFS SDK conformance suite (34 suites).
 ;;; Verifies zero-import Wasm32 binary ABI for web_codec + all profiles, owns status/golden/trap vectors,
 ;;; invokes tests/db_mobile/web_sdk_shim.mjs under Node(V8) or Bun(JSC), and asserts all 34 suites in Pure Alien.
 ;;; Usage:
-;;;   build/alien-run --lib-dir lib tests/db_mobile/web_sdk_test.aln <wasm-dir> [--no-codec]
-;;;   NODE_BIN=/path/to/bun build/alien-run --lib-dir lib tests/db_mobile/web_sdk_test.aln <wasm-dir>
+;;;   build/alien-run --lib-dir lib tests/db_mobile/web_sdk_suite.aln <wasm-dir> [--no-codec]
+;;;   NODE_BIN=/path/to/bun build/alien-run --lib-dir lib tests/db_mobile/web_sdk_suite.aln <wasm-dir>
 
 (import base64 :as b64)
 (import sjson :as j)
@@ -441,9 +441,9 @@
   (let* ((ev (sh/getenv "NODE_BIN"))
          (bin (if (and (not (null ev)) (fx> (len ev) 0)) ev (sh/which "node"))))
     (cond
-      ((null bin) (error "web_sdk_test: node not found (set NODE_BIN)"))
+      ((null bin) (error "web_sdk_suite: node not found (set NODE_BIN)"))
       ((not (and (s/starts-with bin "/") (sh/file-p bin) (sh/exec-p bin)))
-       (error (cat "web_sdk_test: NODE_BIN must name an executable at an absolute path: " bin)))
+       (error (cat "web_sdk_suite: NODE_BIN must name an executable at an absolute path: " bin)))
       (t bin))))
 
 ;; Check whether argv list contains flag.
@@ -453,7 +453,7 @@
 ;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 34 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (_ (if (null args) (progn (print-err "Usage: web_sdk_test.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
+         (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
          (wasm-dir (car args))
          (disable-codec (or (has-flag (cdr args) "--no-codec") (equal (sh/getenv "DBM_DISABLE_WEB_CODEC") "1")))
          (script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -491,5 +491,5 @@
          (p5 (verify-suites-18-to-22 (at out 3) p4))
          (p6 (verify-suites-23-to-30 (at out 4) (at out 5) p5))
          (p7 (verify-suites-31-to-34 (at out 6) (at out 0) disable-codec p6)))
-    (print (cat "[PASS] web_sdk_test.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p7) " test suites passed"))
+    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p7) " test suites passed"))
     0))
