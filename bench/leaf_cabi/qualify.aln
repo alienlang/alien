@@ -153,8 +153,7 @@
 (def- q-inst-at-field (o text p) (if (equal (q-o-isa o) "x86-64") (vec (fx- p 1) 5 "" "" -1 nil) (vec p 4 "" "" -1 nil)))
 ;; Atom partition of a manifest: each defined text symbol's `(offset owning-root role name)`.
 (def- q-partition (mf text)
-  (let* ((cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append (q-mf-loc mf) (q-mf-glob mf)) (len text) nil))))
-         (roots (vec-ref (q-roots-ex text cands (q-relo-map (q-mf-rel mf) (map)) (q-mf-pads mf)) 0)))
+  (let ((roots (vec-ref (q-mf-roots mf text) 0)))
     (q-part-loop (q-append (q-mf-loc mf) (q-mf-glob mf)) roots nil)))
 (def- q-part-loop (ss roots acc)
   (cond
@@ -1050,16 +1049,75 @@
                          (vec (vec 0 0 16 16 0) (vec 16 16 48 16 16) (vec 64 64 16 64 64))))
              (s11c (q-chk s11b "self-test fill: q-o-fill-p checks exact original coordinates only (rejects Sol R8 [52,80) at orig=16; accepts [36,64) at orig=16)"
                      (and (not (q-o-fill-p sol-o-bad sol-txt "aarch64" 52 80 nil))
-                          (q-o-fill-p sol-o-ok sol-ok-txt "aarch64" 36 64 nil)))))
-        (q-chk s11c "self-test fill: Mach-O q-roots-ex honors verified pad-ends and stays conservative on unannotated or forged NOPs"
-          (and (equal (vec-ref (q-roots pt-ok '(0 16) (map)) 0) '(0))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 12)) 0) '(0 16))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 8)) 0) '(0))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 8 16) (map) (put (map) 16 12)) 0) '(0))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 4 16) (map) (put (map) 16 12)) 0) '(0 4))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 -4)) 0) '(0))
-               (equal (vec-ref (q-roots-ex pt-bad '(0 16) (map) (put (map) 16 12)) 0) '(0))
-               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 10)) 0) '(0))))))))
+                          (q-o-fill-p sol-o-ok sol-ok-txt "aarch64" 36 64 nil))))
+             (s11d (q-chk s11c "self-test fill: Mach-O q-roots-ex honors verified pad-ends and stays conservative on unannotated or forged NOPs"
+                     (and (equal (vec-ref (q-roots pt-ok '(0 16) (map)) 0) '(0))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 12)) 0) '(0 16))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 8)) 0) '(0))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 8 16) (map) (put (map) 16 12)) 0) '(0))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 4 16) (map) (put (map) 16 12)) 0) '(0 4))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 -4)) 0) '(0))
+                          (equal (vec-ref (q-roots-ex pt-bad '(0 16) (map) (put (map) 16 12)) 0) '(0))
+                          (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 10)) 0) '(0)))))
+             ;; Verify pad-hit-m (`b.eq +12` at 0 into NOP slide [8,16) merges 16), interior `text-align`,
+             ;; non-zero-addend `trelocs`/`drelocs` (incl. 64-bit bignum clamp), and `allow-roots` filtering.
+             (beq-to-12 (cat (bytes-byte 96) (bytes-byte 0) (bytes-byte 0) (bytes-byte 84)))
+             (slide-txt (cat beq-to-12 rw nw nw rw))
+             (slide-ok-txt (cat rw rw nw nw rw))
+             (al-txt (cat rw rw rw rw rw rw rw rw rw))
+             (nz-locs (list (list "f0" 'text 0 'func) (list "f16" 'text 16 'func)))
+             (nz-drel-pos (list (list 0 'text "f0" 16)))
+             (nz-drel-neg (list (list 0 'text "f16" -999)))
+             (nz-drel-big (list (list 0 'text "f0" 9223372036854775807)))
+             (nz-drel-data (list (list 0 'data "f0" 16)))
+             (nz-drel-ext (list (list 0 'ext "f0" 16)))
+             (nz-drel-unk (list (list 0 'text "missing_sym" 16)))
+             (nz-trel-neg (list (list 0 'a64-adrp 'text "f16" -12)))
+             (nz-trel-data (list (list 0 'a64-adrp 'data "f0" 16)))
+             (nz-trel-ext (list (list 0 'a64-adrp 'ext "f0" 16)))
+             (rt-mf-path (cat dir "/mf_roundtrip.manifest"))
+             (_wmf (write-file rt-mf-path
+                     (cat "(alien-leaf-manifest 1\n"
+                          " (locals (\"f0\" text 0 func) (\"f4\" text 4 func) (\"f16\" text 16 func) (\"f32\" text 32 func))\n"
+                          " (globals)\n (exts)\n (trelocs)\n"
+                          " (pad-ends (16 8))\n"
+                          " (drelocs (0 text \"f16\" 16))\n"
+                          " (text-align 16 (8 16))\n"
+                          " (allow-roots 0 4 16 32))\n")))
+             (rt-mf (q-manifest rt-mf-path))
+             (rt-mf2-path (cat dir "/mf_roundtrip_allow.manifest"))
+             (_wmf2 (write-file rt-mf2-path
+                      (cat "(alien-leaf-manifest 1\n"
+                           " (locals (\"f0\" text 0 func) (\"f16\" text 16 func) (\"f32\" text 32 func))\n"
+                           " (globals)\n (exts)\n (trelocs)\n"
+                           " (text-align 32 (32 32))\n"
+                           " (allow-roots 0 32))\n")))
+             (rt-mf2 (q-manifest rt-mf2-path))
+             ;; Later fallthrough span [20,24] & [24,28] must not suppress 16 even when a negative aligned candidate -4 precedes 0.
+             (neg-cand-txt (cat rw rw rw rw rw nw nw rw)))
+        (q-chk s11d "self-test fill: Mach-O q-roots-full mirrors pad-hit-m, text-align, nonzero-addend relocs (skind-gated), allow-roots, and manifest round-trip"
+          (and (equal (vec-ref (q-roots-full slide-ok-txt '(0 16) (map) (put (map) 16 8) nil nil nil nil nil nil 16) 0) '(0 16))
+               (equal (vec-ref (q-roots-full slide-txt '(0 16) (map) (put (map) 16 8) nil nil nil nil nil nil 16) 0) '(0))
+               (equal (vec-ref (q-roots-ex neg-cand-txt '(-4 0 16 20 24 28) (map) nil) 0) '(0 16 20))
+               (equal (vec-ref (q-roots-full al-txt '(0 4 16 32) (map) nil nil nil nil nil nil (list (cons 16 16)) 16) 0) '(0 4 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 4 16 32) (map) nil nil nil nil nil nil (list (cons 8 16)) 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 4 16 32) (map) nil nil nil nil nil nil (list (cons 32 32)) 16) 0) '(0))
+               (equal (vec-ref (q-roots-full al-txt '(0 4 16 32) (map) nil nil nil nil nil nil (list (cons 32 32)) 32) 0) '(0 4 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 4 16 32) (map) nil nil nil nil nil nil (list (cons 16 32)) 32) 0) '(0 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-pos nil nil 16) 0) '(0 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-neg nil nil 16) 0) '(0 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-big nil nil 16) 0) '(0))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-data nil nil 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-ext nil nil 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nil nz-drel-unk nil nil 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nz-trel-neg nil nil nil 16) 0) '(0 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nz-trel-data nil nil nil 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nz-locs nil nz-trel-ext nil nil nil 16) 0) '(0 16 32))
+               (equal (vec-ref (q-roots-full al-txt '(0 16 32) (map) nil nil nil nil nil (put (map) 32 t) nil 16) 0) '(0 32))
+               (not (null rt-mf))
+               (equal (vec-ref (q-mf-roots rt-mf al-txt) 0) '(0 16))
+               (not (null rt-mf2))
+               (equal (vec-ref (q-mf-roots rt-mf2 al-txt) 0) '(0 32))))))))
 
 ;; ---- Two-export Apple negative control re-emitted from the alternate catch-depth branch (Test #12, Sol R9-1, R2-M4) ----
 
@@ -1133,10 +1191,7 @@
 (def- q-hb-fails (h dd) (!io !fs-ro !exec)
   (nth 1 (q-check-macho (list 0 0 'quiet) "hb" (vec-ref h 0) (vec-ref h 1) (vec-ref h 2) dd (vec-ref h 3) nil)))
 ;; The gate predictor's text roots of a hand-built bundle.
-(def- q-hb-roots (h)
-  (let* ((mf (vec-ref h 2)) (text (q-o-text (vec-ref h 1)))
-         (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append (q-mf-loc mf) (q-mf-glob mf)) (len text) nil)))))
-    (vec-ref (q-roots-ex text cands (q-relo-map (q-mf-rel mf) (map)) (q-mf-pads mf)) 0)))
+(def- q-hb-roots (h) (vec-ref (q-mf-roots (vec-ref h 2) (q-o-text (vec-ref h 1))) 0))
 ;; n_desc of the Mach-O symbol at (sec, off) with binding bind, or -1.
 (def- q-hb-desc (o sec off bind) (q-hb-desc-loop (q-o-syms o) sec off bind))
 (def- q-hb-desc-loop (ys sec off bind)
