@@ -156,6 +156,70 @@
                                        (fx+ loc (pgf/count-lines raw 0 0)) (fx+ byt (len raw))))
                (vec nil -1 -1 (at rr 2)))))))))
 
+  ;; Reads enumerated ext/ml/ entries in one pass, tracking total LOC/bytes plus .h/.hpp, .cu/.cuh, and .c/.cpp/.cc LOC subtotals.
+  (def- scan-ext-ml-paths ((paths (list str)) (loc i64) (byt i64) (h-loc i64) (cu-loc i64) (c-loc i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (vec t loc byt h-loc cu-loc c-loc "")
+      (let* ((p (car paths))
+             (lr (lstat-raw p)))
+        (cond
+          ((not (eq (at lr 0) 'ok))
+           (vec nil -1 -1 -1 -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+          ((not (pgf/lstat-reg-p (at lr 1)))
+           (vec nil -1 -1 -1 -1 -1 (cat "not a regular file: " p)))
+          ((not (ext-source-p p))
+           (scan-ext-ml-paths (cdr paths) loc byt h-loc cu-loc c-loc))
+          (t
+           (let ((rr (read-verified-reg p (at lr 1))))
+             (if (at rr 0)
+               (let* ((raw (at rr 1))
+                      (nloc (pgf/count-lines raw 0 0))
+                      (is-h (or (s/ends-with p ".h") (s/ends-with p ".hpp")))
+                      (is-cu (or (s/ends-with p ".cu") (s/ends-with p ".cuh")))
+                      (is-c (or (s/ends-with p ".c") (s/ends-with p ".cpp") (s/ends-with p ".cc"))))
+                 (scan-ext-ml-paths (cdr paths) (fx+ loc nloc) (fx+ byt (len raw))
+                                    (if is-h (fx+ h-loc nloc) h-loc)
+                                    (if is-cu (fx+ cu-loc nloc) cu-loc)
+                                    (if is-c (fx+ c-loc nloc) c-loc)))
+               (vec nil -1 -1 -1 -1 -1 (at rr 2)))))))))
+
+  ;; Scans ext/ml/ in one pass returning #(ok_bool loc bytes h_loc cu_loc c_loc err_msg).
+  (def- scan-ext-ml-source-stats ((dir str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((fr (find-pruned-files dir nil)))
+      (if (at fr 0)
+        (scan-ext-ml-paths (at fr 1) 0 0 0 0 0)
+        (vec nil -1 -1 -1 -1 -1 (at fr 2)))))
+
+  ;; True when a tools/ file is a non-.aln source/script file tracked by size.tools_non_aln.loc.
+  (def- tools-non-aln-p ((path str)) -> bool
+    (has-any-sfx-p path (list ".py" ".sh" ".c" ".h" ".js" ".mjs")))
+
+  ;; Counts LOC of non-.aln source/script files under tools/; fails closed on symlinks/non-regular entries.
+  (def- scan-tools-non-aln-paths ((paths (list str)) (loc i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (vec t loc "")
+      (let* ((p (car paths))
+             (lr (lstat-raw p)))
+        (cond
+          ((not (eq (at lr 0) 'ok))
+           (vec nil -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+          ((not (pgf/lstat-reg-p (at lr 1)))
+           (vec nil -1 (cat "not a regular file: " p)))
+          ((not (tools-non-aln-p p))
+           (scan-tools-non-aln-paths (cdr paths) loc))
+          (t
+           (let ((rr (read-verified-reg p (at lr 1))))
+             (if (at rr 0)
+               (scan-tools-non-aln-paths (cdr paths) (fx+ loc (pgf/count-lines (at rr 1) 0 0)))
+               (vec nil -1 (at rr 2)))))))))
+
+  ;; Scans non-.aln source/script LOC under root/tools (pruning build/.git/__pycache__).
+  (def- scan-tools-non-aln-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((fr (find-pruned-files (cat root "/tools") nil)))
+      (if (at fr 0)
+        (scan-tools-non-aln-paths (at fr 1) 0)
+        (vec nil -1 (at fr 2)))))
+
   ;; Scans a source directory (pruning build/.git/__pycache__); returns #(ok_bool loc bytes err_msg).
   (def scan-dir-source-stats ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((fr (find-pruned-files dir aln-only)))
@@ -677,9 +741,12 @@
         (vec m0 (cons (cat "ext: directory missing, unreadable, or symlink: " ext-dir) e0))
         (let* ((rt-tu (scan-ext-ml-tu-bytes root))
                (r2 (record-pos-stat (at rt-tu 0) "size.ext_ml.tu_bytes" (at rt-tu 1) (at rt-tu 2) m0 e0))
-               (rt-ml (scan-dir-source-stats (cat ext-dir "/ml") nil))
-               (r3a (record-pos-stat (at rt-ml 0) "info.ext_ml.loc" (at rt-ml 1) (at rt-ml 3) (at r2 0) (at r2 1)))
-               (r3 (record-pos-stat (at rt-ml 0) "info.ext_ml.bytes" (at rt-ml 2) (at rt-ml 3) (at r3a 0) (at r3a 1)))
+               (rt-ml (scan-ext-ml-source-stats (cat ext-dir "/ml")))
+               (r3a (record-pos-stat (at rt-ml 0) "info.ext_ml.loc" (at rt-ml 1) (at rt-ml 6) (at r2 0) (at r2 1)))
+               (r3b (record-pos-stat (at rt-ml 0) "info.ext_ml.bytes" (at rt-ml 2) (at rt-ml 6) (at r3a 0) (at r3a 1)))
+               (r3c (record-pos-stat (at rt-ml 0) "size.ext_ml_h.loc" (at rt-ml 3) (at rt-ml 6) (at r3b 0) (at r3b 1)))
+               (r3d (record-pos-stat (at rt-ml 0) "size.ext_ml_cu.loc" (at rt-ml 4) (at rt-ml 6) (at r3c 0) (at r3c 1)))
+               (r3 (record-pos-stat (at rt-ml 0) "size.ext_ml_c.loc" (at rt-ml 5) (at rt-ml 6) (at r3d 0) (at r3d 1)))
                (rt-tch (sum-dirs-stats (list (cat ext-dir "/touch") (cat ext-dir "/touch_kit")) nil 0 0))
                (r4 (record-pos-stat (at rt-tch 0) "size.ext_touch.loc" (at rt-tch 1) (at rt-tch 3) (at r3 0) (at r3 1)))
                (rt-dbm (scan-dir-source-stats (cat ext-dir "/db_mobile") nil))
@@ -700,7 +767,9 @@
                       ((fx> tools-loc 0) (vec (put (at r-lib 0) "size.tools.loc" tools-loc) (at r-lib 1)))
                       ((fx< tools-loc 0) r-lib)
                       (t (vec (at r-lib 0) (cons "size.tools.loc: no tools/*.aln files found" (at r-lib 1))))))
+           (rt-tn (scan-tools-non-aln-loc root))
+           (r0 (record-pos-stat (at rt-tn 0) "size.tools_non_aln.loc" (at rt-tn 1) (at rt-tn 2) (at r-tools 0) (at r-tools 1)))
            (rt-tests (scan-tests-loc root))
-           (r1 (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 2) (at r-tools 0) (at r-tools 1)))
+           (r1 (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 2) (at r0 0) (at r0 1)))
            (r-ext (collect-ext-bloat root (at r1 0) (at r1 1))))
       (vec (at r-ext 0) (reverse (at r-ext 1))))))
