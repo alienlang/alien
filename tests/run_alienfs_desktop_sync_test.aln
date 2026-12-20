@@ -13,7 +13,7 @@
 ;;;   2/2c. Full 2-node sessions over PROFILE-T2 / BACKEND-HOST paired brokers on T2 (A) / T3 (B) stores: paired roles, Step-0,
 ;;;      reconnect freshness, per-frame deadline, persistence failures (incl. Ok false), journal-reconstructed receiver gate,
 ;;;      equivocation, retained-slot supervisor CAS, proposal clear, tombstones, peer reset, and frame-bound TX/RX release gates.
-;;;   3. Node >= 24 Wasm32 Desktop Persistence E2E (tests/web/desktop_fs_sync_e2e.mjs) incl. the optional real-browser gate
+;;;   3. Node >= 24 Wasm32 Desktop Persistence E2E (tests/web/desktop_fs_sync_e2e.aln) incl. the optional real-browser gate
 ;;;      (web_fs_persist.mjs --self-test runs in tests/run_alienfs_wasm_test.aln).
 
 (import result :as res)
@@ -929,29 +929,38 @@
   (cond ((null ks) 0) ((equal (objectmeta-label (get ents (car ks))) lbl) (car ks)) (t (find-label-oid (cdr ks) ents lbl))))
 ;; Group 3: Build alien_os_desktop.wasm + run Node v24 Wasm32 Desktop Persistence E2E & standalone web_fs_persist regression.
 (def- test-wasm-and-node ((root str) (req-node bool)) -> (pair bool i64) (!io !fs-ro !exec !try)
-  (let* ((node-bin (sh/which "node"))
+  (let* ((env-node (sh/getenv "NODE_BIN"))
+         (bad-override (and (not (null env-node))
+                            (not (and (s/starts-with env-node "/") (sh/file-p env-node) (sh/exec-p env-node)))))
+         (node-bin (cond (bad-override nil) ((not (null env-node)) env-node) (t (sh/which "node"))))
          (alien-bin (sh/path-join root "build/alien"))
          (ver (if (null node-bin) "" (s/trim (at (sh/exec-cmd (list node-bin "-p" "process.versions.node.split('.')[0]") "") 1))))
          (major (if (and (fx> (len ver) 0) (fx< (len ver) 4)) (int ver) 0)))
-    (if (or (null node-bin) (fx< major 22))
-      (if req-node
-        (progn (print-err (cat "[FAIL] alienfs_desktop_sync: Node >= 22 required (--require-node) but found '" ver "'")) (cons nil 0))
-        (progn (print (cat "[SKIP] Node Wasm32 desktop persistence E2E: node >= 22 not found ('" ver "')")) (cons t 1)))
-      (sh/with-temp-dir "alienfs-desktop-sync"
-        (lambda ((tdir str)) -> (pair bool i64)
-          (let* ((lib-dir (sh/path-join root "lib"))
-                 (wasm-out (sh/path-join tdir "alien_os_desktop.wasm"))
-                 (src (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln"))
-                 (rb (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                                        "--wasm-strip" "--gc-size" "1310720" "--wasm-min-pages" "128" "--wasm-max-pages" "4096"
-                                        "--lib-dir" lib-dir "--file" src "--out-obj" wasm-out) ""))
-                 (ok (chk (fx= (at rb 0) 0) (cat "desktop_wasm.aln compile failed: " (at rb 2)) t)))
-            (if (not ok) (cons nil 0)
-              (let* ((e2e-mjs (sh/path-join root "tests/web/desktop_fs_sync_e2e.mjs"))
-                     (re (sh/exec-cmd (list node-bin e2e-mjs wasm-out) ""))
-                     (ok (chk (fx= (at re 0) 0) (cat "desktop_fs_sync_e2e.mjs failed: " (at re 1) (at re 2)) ok))
-                     (_p (if ok (print (s/trim (at re 1))) nil)))
-                (cons ok (if (s/contains (at re 1) "[SKIP]") 1 0))))))))))
+    (cond
+      (bad-override
+       (print-err "[FAIL] alienfs_desktop_sync: NODE_BIN must name an executable at an absolute path")
+       (cons nil 0))
+      ((or (null node-bin) (fx< major 22))
+       (if req-node
+         (progn (print-err (cat "[FAIL] alienfs_desktop_sync: Node >= 22 required (--require-node) but found '" ver "'")) (cons nil 0))
+         (progn (print (cat "[SKIP] Node Wasm32 desktop persistence E2E: node >= 22 not found ('" ver "')")) (cons t 1))))
+      (t
+       (sh/with-temp-dir "alienfs-desktop-sync"
+         (lambda ((tdir str)) -> (pair bool i64)
+           (let* ((lib-dir (sh/path-join root "lib"))
+                  (wasm-out (sh/path-join tdir "alien_os_desktop.wasm"))
+                  (src (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln"))
+                  (rb (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                                         "--wasm-strip" "--gc-size" "1310720" "--wasm-min-pages" "128" "--wasm-max-pages" "4096"
+                                         "--lib-dir" lib-dir "--file" src "--out-obj" wasm-out) ""))
+                  (ok (chk (fx= (at rb 0) 0) (cat "desktop_wasm.aln compile failed: " (at rb 2)) t)))
+             (if (not ok) (cons nil 0)
+               (let* ((e2e-aln (sh/path-join root "tests/web/desktop_fs_sync_e2e.aln"))
+                      (runner (sh/path-join root "build/alien-run"))
+                      (re (sh/exec-cmd (list runner "--lib-dir" lib-dir e2e-aln "--node-bin" node-bin wasm-out) ""))
+                      (ok (chk (fx= (at re 0) 0) (cat "desktop_fs_sync_e2e.aln failed: " (at re 1) (at re 2)) ok))
+                      (_p (if ok (print (s/trim (at re 1))) nil)))
+                 (cons ok (if (s/contains (at re 1) "[SKIP]") 1 0)))))))))))
 
 ;; Typed-signature violations of a def/lambda tail (params -> ret ...): every param must be (name type) and `->` must follow.
 (def- typed-sig-viol ((rest any) (ctx str) (acc (list str))) -> (list str)
