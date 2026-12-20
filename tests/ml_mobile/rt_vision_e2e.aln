@@ -1,9 +1,10 @@
 ;;; tests/ml_mobile/rt_vision_e2e.aln -- Pure-Alien hosted vision E2E & NaN-fault test binary.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2` and linked against libampk
 ;;; plus the minimal white-box bridge (`-DAMPK_VISION_WB_BRIDGE` in vision_harness.c) and optional
-;;; `alloc_interpose.c`. Replaces hosted `vision-e2e` and `vision-fault` in vision_harness.c.
+;;; `alloc_interpose.c`. Replaces all hosted subcommands (`diff-ops`, `vision-e2e`, `vision-fault`).
 
 (import rt_ffi_common :as fc)
+(import rt_vision_diff :as vdiff)
 
 ;; C API declarations mirrored from ext/ml_mobile/ampk.h and vision_harness.c (-DAMPK_VISION_WB_BRIDGE).
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
@@ -387,11 +388,13 @@
     (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err)
     ret))
 
-;; Native binary entrypoint: `vision-e2e <pkg> <threads> [<other-pkg>]` or `vision-fault <nan-pkg> <good-pkg>`.
+;; Native binary entrypoint: `diff-ops <vectors.txt>`, `vision-e2e <pkg> <threads> [<other-pkg>]`, or `vision-fault <nan> <good>`.
 (def main () -> i64 (!io !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond
+      ((and (fx= ac 3) (equal (nth 1 av) "diff-ops"))
+       (vdiff/cmd-diff-ops (nth 2 av)))
       ((and (or (fx= ac 4) (fx= ac 5)) (equal (nth 1 av) "vision-e2e"))
        (let ((th (parse-pos-int (nth 3 av))))
          (if (fx<= th 0)
@@ -399,4 +402,4 @@
            (cmd-vision-e2e (nth 2 av) th (fx= ac 5) (if (fx= ac 5) (nth 4 av) "")))))
       ((and (fx= ac 4) (equal (nth 1 av) "vision-fault"))
        (cmd-vision-fault (nth 2 av) (nth 3 av)))
-      (t (progn (print-err "usage: rt_vision_e2e vision-e2e <pkg> <threads> [<other-pkg>] | vision-fault <nan> <good>") 2)))))
+      (t (progn (print-err "usage: rt_vision_e2e diff-ops <vec> | vision-e2e <pkg> <threads> [<other>] | vision-fault <nan> <good>") 2)))))

@@ -1,0 +1,358 @@
+;;; tests/ml_mobile/rt_mini_diff.aln -- Shared pure-Alien mini_env FFI builders, O(n) single-pass
+;;; whitespace/decimal/hex token reader, and bit-exact u32/u8 verifiers for speech and vision diff-ops.
+
+(module rt_mini_diff
+  (import rt_ffi_common :as fc)
+  (export k-view-tensor k-dt-f32 k-dt-f16 k-dt-q8-0 k-a8-32-bytes k-kind-vision
+          mini-new mini-free mini-init mini-meta32 mini-add-buf mini-add-ten mini-add-view mini-set-role
+          bview tview ok-p check-rc bad-bounds fill-bytes
+          slurp-seekable-fd tok-eof-p tok-next-word tok-next-u32 tok-next-i32 tok-next-hex32 tok-next-hex8
+          read-hex-u32s read-hex-u8s read-i32s read-u32s check-u32-bits check-u8-exact
+          write-u32-2 write-u32-3 write-u32-4 write-u32-6)
+
+  (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-mini-new "ampk_wb_mini_new" () -> c-ptr)
+  (extern-c c-mini-free "ampk_wb_mini_free" ((e c-ptr)) -> void)
+  (extern-c c-mini-init "ampk_wb_mini_init" ((e c-ptr)) -> void)
+  (extern-c c-mini-meta32 "ampk_wb_mini_meta32" ((e c-ptr) (off u32) (v u32)) -> i32)
+  (extern-c c-mini-add-buf "ampk_wb_mini_add_buf" ((e c-ptr) (bytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-mini-add-ten "ampk_wb_mini_add_ten" ((e c-ptr) (dt u32) (d0 u32) (rows u32) (bytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-mini-add-view "ampk_wb_mini_add_view" ((e c-ptr) (target u32) (rows u32) (stride u32) (rb u32)) -> i32)
+  (extern-c c-mini-set-role "ampk_wb_mini_set_role" ((e c-ptr) (role u32) (ptr c-ptr) (sz u64)) -> i32)
+
+  ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
+  (def k-view-tensor () -> i64 2147483648)
+  ;; AMPK_DT_F32 data type id (0) from ext/ml_mobile/ampk_format.h.
+  (def k-dt-f32 () -> i64 0)
+  ;; AMPK_DT_F16 data type id (1) from ext/ml_mobile/ampk_format.h.
+  (def k-dt-f16 () -> i64 1)
+  ;; AMPK_DT_Q8_0 data type id (8) from ext/ml_mobile/ampk_format.h.
+  (def k-dt-q8-0 () -> i64 8)
+  ;; AMPK_A8_32_BYTES row-block byte size (36) from ext/ml_mobile/ampk_numerics.h.
+  (def k-a8-32-bytes () -> i64 36)
+  ;; AMPK_KIND_VISION model kind (4) from ext/ml_mobile/ampk_format.h.
+  (def k-kind-vision () -> i64 4)
+
+  ;; Allocate a fresh zeroed white-box mini_env on the C heap.
+  (def mini-new () -> int (!ffi) (c-mini-new))
+
+  ;; Release a white-box mini_env allocated by mini-new.
+  (def mini-free ((e int)) -> i64 (!ffi) (if (= e 0) 0 (progn (c-mini-free e) 0)))
+
+  ;; Reset mini_env fields and wire internal pointers for a new single-op test case.
+  (def mini-init ((e int)) -> i64 (!ffi) (progn (c-mini-init e) 0))
+
+  ;; Write a little-endian u32 META field into mini_env; returns non-zero on success.
+  (def mini-meta32 ((e int) (off i64) (v i64)) -> i64 (!ffi) (c-mini-meta32 e off v))
+
+  ;; Allocate an aligned static-region buffer in mini_env; stores native data ptr at *out-ptr and returns bid or -1.
+  (def mini-add-buf ((e int) (bytes i64) (out-ptr int)) -> i64 (!ffi) (c-mini-add-buf e bytes out-ptr))
+
+  ;; Register an aligned tensor in mini_env weights; stores native data ptr at *out-ptr and returns tid or -1.
+  (def mini-add-ten ((e int) (dt i64) (d0 i64) (rows i64) (bytes i64) (out-ptr int)) -> i64 (!ffi)
+    (c-mini-add-ten e dt d0 rows bytes out-ptr))
+
+  ;; Append a plan view record in mini_env; returns vid or -1 on table overflow.
+  (def mini-add-view ((e int) (target i64) (rows i64) (stride i64) (rb i64)) -> i64 (!ffi)
+    (c-mini-add-view e target rows stride rb))
+
+  ;; Bind a role slot pointer and byte extent inside mini_env; returns non-zero on success.
+  (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 (!ffi)
+    (c-mini-set-role e role ptr sz))
+
+  ;; Read exactly want bytes from fd starting at off via pread(2); returns true iff all bytes were read.
+  (def- pread-all-loop ((fd i64) (buf int) (off i64) (rem i64)) -> bool (!ffi)
+    (if (fx<= rem 0)
+      t
+      (let ((n (c-pread fd (ffi-ptr-add buf off) rem off)))
+        (if (fx<= n 0) nil (pread-all-loop fd buf (fx+ off n) (fx- rem n))))))
+
+  ;; Add a buffer-backed view to mini_env with row stride equal to row bytes.
+  (def bview ((e int) (bid i64) (rows i64) (rb i64)) -> i64 (!ffi)
+    (c-mini-add-view e bid rows rb rb))
+
+  ;; Add a tensor-backed view to mini_env with row stride equal to row bytes.
+  (def tview ((e int) (tid i64) (rows i64) (rb i64)) -> i64 (!ffi)
+    (c-mini-add-view e (fxor tid (k-view-tensor)) rows rb rb))
+
+  ;; True when the last token-parse call stored a non-zero success flag at okp.
+  (def ok-p ((okp int)) -> bool (!ffi)
+    (not (fx= (ffi-read-i32 okp 0) 0)))
+
+  ;; Verify status code rc equals exp-rc, printing a failure diagnostic on mismatch.
+  (def check-rc ((tag str) (rc i64) (exp-rc i64)) -> bool (!io)
+    (if (fx= rc exp-rc)
+      t
+      (progn
+        (print-err (bytes-concat (list "[FAIL] " tag " rc=" (str rc) " want=" (str exp-rc))))
+        nil)))
+
+  ;; Print a guard-specific bounds-rejection diagnostic and return false.
+  (def bad-bounds ((tag str)) -> bool (!io)
+    (progn
+      (print-err (cat "[FAIL] " (cat tag " bounds rejected")))
+      nil))
+
+  ;; Fill n bytes at native buffer ptr with byte value v (0..255) via libc memset.
+  (def fill-bytes ((p int) (v i64) (n i64)) -> i64 (!ffi)
+    (if (or (= p 0) (fx<= n 0)) 0 (progn (c-memset p v n) 0)))
+
+  ;; Non-blocking read of a non-empty seekable file (1..64 MiB) via O_RDONLY|O_NONBLOCK, lseek, and pread,
+  ;; also probing EOF at the sampled size to reject concurrent appends; returns (buf . len) or (0 . -1).
+  (def slurp-seekable-fd ((path str)) -> (pair int i64) (!ffi)
+    (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
+      (if (fx< fd 0)
+        (cons 0 -1)
+        (let ((sz (c-lseek fd 0 2)))
+          (if (or (fx<= sz 0) (fx> sz 67108864))
+            (progn (fc/fd-close fd) (cons 0 -1))
+            (let ((buf (fc/xalloc (fx+ sz 1))))
+              (if (= buf 0)
+                (progn (fc/fd-close fd) (cons 0 -1))
+                (let* ((ok (pread-all-loop fd buf 0 sz))
+                       (eof-ok (and ok (fx= (c-pread fd (ffi-ptr-add buf sz) 1 sz) 0))))
+                  (ffi-write-u8 buf sz 0)
+                  (fc/fd-close fd)
+                  (if eof-ok
+                    (cons buf sz)
+                    (progn (fc/xfree buf) (cons 0 -1)))))))))))
+
+  ;; True when byte b is ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Advance pos past leading ASCII whitespace in buf[0..n).
+  (def- skip-ws-loop ((buf int) (n i64) (pos i64)) -> i64 (!ffi)
+    (if (and (fx< pos n) (ws-byte-p (ffi-read-u8 buf pos)))
+      (skip-ws-loop buf n (fx+ pos 1))
+      pos))
+
+  ;; Find end of non-whitespace token starting at pos in buf[0..n).
+  (def- scan-tok-end ((buf int) (n i64) (pos i64)) -> i64 (!ffi)
+    (if (and (fx< pos n) (not (ws-byte-p (ffi-read-u8 buf pos))))
+      (scan-tok-end buf n (fx+ pos 1))
+      pos))
+
+  ;; True when only ASCII whitespace remains from cur to n.
+  (def tok-eof-p ((buf int) (n i64) (cur int)) -> bool (!ffi)
+    (let ((p (skip-ws-loop buf n (ffi-read-i64 cur 0))))
+      (ffi-write-i64 cur 0 p)
+      (fx>= p n)))
+
+  ;; Read next whitespace-delimited word (1..31 ASCII bytes) into a string, advancing cur; returns "" on EOF or > 31 bytes.
+  (def tok-next-word ((buf int) (n i64) (cur int)) -> str (!ffi)
+    (let* ((st (skip-ws-loop buf n (ffi-read-i64 cur 0)))
+           (en (scan-tok-end buf n st))
+           (wl (fx- en st)))
+      (ffi-write-i64 cur 0 en)
+      (if (or (fx<= wl 0) (fx> wl 31))
+        ""
+        (let* ((saved (ffi-read-u8 buf en))
+               (_w (ffi-write-u8 buf en 0))
+               (s (ffi-read-cstr (ffi-ptr-add buf st) (fx+ wl 1)))
+               (_r (ffi-write-u8 buf en saved)))
+          (if (and (not (null s)) (fx= (len s) wl)) s "")))))
+
+  ;; Parse unsigned decimal digits in buf[i..en) accumulating into acc; returns -1 on non-digit or overflow > maxv.
+  (def- parse-dec-loop ((buf int) (i i64) (en i64) (acc i64) (maxv i64)) -> i64 (!ffi)
+    (if (fx>= i en)
+      acc
+      (let ((d (fx- (ffi-read-u8 buf i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (let ((nv (fx+ (fx* acc 10) d)))
+            (if (fx> nv maxv) -1 (parse-dec-loop buf (fx+ i 1) en nv maxv)))))))
+
+  ;; Parse next strict unsigned 32-bit decimal token; writes 1/0 to ok-ptr and returns parsed value (or 0 on error).
+  (def tok-next-u32 ((buf int) (n i64) (cur int) (ok-ptr int)) -> i64 (!ffi)
+    (let* ((st (skip-ws-loop buf n (ffi-read-i64 cur 0)))
+           (en (scan-tok-end buf n st)))
+      (ffi-write-i64 cur 0 en)
+      (if (fx>= st en)
+        (progn (ffi-write-i32 ok-ptr 0 0) 0)
+        (let ((v (parse-dec-loop buf st en 0 4294967295)))
+          (if (fx< v 0)
+            (progn (ffi-write-i32 ok-ptr 0 0) 0)
+            (progn (ffi-write-i32 ok-ptr 0 1) v))))))
+
+  ;; Parse next strict signed 32-bit decimal token; writes 1/0 to ok-ptr and returns parsed value (or 0 on error).
+  (def tok-next-i32 ((buf int) (n i64) (cur int) (ok-ptr int)) -> i64 (!ffi)
+    (let* ((st (skip-ws-loop buf n (ffi-read-i64 cur 0)))
+           (en (scan-tok-end buf n st)))
+      (ffi-write-i64 cur 0 en)
+      (if (fx>= st en)
+        (progn (ffi-write-i32 ok-ptr 0 0) 0)
+        (let* ((b0 (ffi-read-u8 buf st))
+               (neg (fx= b0 45))
+               (ds (if (or neg (fx= b0 43)) (fx+ st 1) st))
+               (lim (if neg 2147483648 2147483647)))
+          (if (fx>= ds en)
+            (progn (ffi-write-i32 ok-ptr 0 0) 0)
+            (let ((v (parse-dec-loop buf ds en 0 lim)))
+              (if (fx< v 0)
+                (progn (ffi-write-i32 ok-ptr 0 0) 0)
+                (progn (ffi-write-i32 ok-ptr 0 1) (if neg (fx- 0 v) v)))))))))
+
+  ;; Convert one ASCII hex digit byte to 0..15, or -1 if invalid.
+  (def- hex-nibble ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Parse hexadecimal digits in buf[i..en) into acc; returns -1 on non-hex byte.
+  (def- parse-hex-loop ((buf int) (i i64) (en i64) (acc i64)) -> i64 (!ffi)
+    (if (fx>= i en)
+      acc
+      (let ((d (hex-nibble (ffi-read-u8 buf i))))
+        (if (fx< d 0) -1 (parse-hex-loop buf (fx+ i 1) en (fx+ (fx* acc 16) d))))))
+
+  ;; Parse next strict hexadecimal token (1..max-digs hex digits); writes 1/0 to ok-ptr and returns parsed value.
+  (def- tok-next-hex-bounded ((buf int) (n i64) (cur int) (ok-ptr int) (max-digs i64)) -> i64 (!ffi)
+    (let* ((st (skip-ws-loop buf n (ffi-read-i64 cur 0)))
+           (en (scan-tok-end buf n st))
+           (wl (fx- en st)))
+      (ffi-write-i64 cur 0 en)
+      (if (or (fx<= wl 0) (fx> wl max-digs))
+        (progn (ffi-write-i32 ok-ptr 0 0) 0)
+        (let ((v (parse-hex-loop buf st en 0)))
+          (if (fx< v 0)
+            (progn (ffi-write-i32 ok-ptr 0 0) 0)
+            (progn (ffi-write-i32 ok-ptr 0 1) v))))))
+
+  ;; Parse next strict 32-bit hex token (1..8 hex digits); writes 1/0 to ok-ptr.
+  (def tok-next-hex32 ((buf int) (n i64) (cur int) (ok-ptr int)) -> i64 (!ffi)
+    (tok-next-hex-bounded buf n cur ok-ptr 8))
+
+  ;; Parse next strict 8-bit hex token (1..2 hex digits); writes 1/0 to ok-ptr.
+  (def tok-next-hex8 ((buf int) (n i64) (cur int) (ok-ptr int)) -> i64 (!ffi)
+    (tok-next-hex-bounded buf n cur ok-ptr 2))
+
+  ;; Read cnt hex u32 words into native buffer dst[0..cnt*4); returns true on success.
+  (def- read-hex-u32s-loop ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (i i64) (cnt i64)) -> bool (!ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((v (tok-next-hex32 buf n cur ok-ptr)))
+        (if (fx= (ffi-read-i32 ok-ptr 0) 0)
+          nil
+          (progn
+            (ffi-write-i32 dst (fx* i 4) v)
+            (read-hex-u32s-loop buf n cur ok-ptr dst (fx+ i 1) cnt))))))
+
+  ;; Read cnt hex u32 words into native buffer dst; returns true iff all tokens parsed cleanly.
+  (def read-hex-u32s ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (cnt i64)) -> bool (!ffi)
+    (read-hex-u32s-loop buf n cur ok-ptr dst 0 cnt))
+
+  ;; Read cnt hex u8 bytes into native buffer dst[0..cnt); returns true on success.
+  (def- read-hex-u8s-loop ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (i i64) (cnt i64)) -> bool (!ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((v (tok-next-hex8 buf n cur ok-ptr)))
+        (if (fx= (ffi-read-i32 ok-ptr 0) 0)
+          nil
+          (progn
+            (ffi-write-u8 dst i v)
+            (read-hex-u8s-loop buf n cur ok-ptr dst (fx+ i 1) cnt))))))
+
+  ;; Read cnt hex u8 bytes into native buffer dst; returns true iff all tokens parsed cleanly.
+  (def read-hex-u8s ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (cnt i64)) -> bool (!ffi)
+    (read-hex-u8s-loop buf n cur ok-ptr dst 0 cnt))
+
+  ;; Read cnt signed i32 decimal tokens into native buffer dst[0..cnt*4); returns true on success.
+  (def- read-i32s-loop ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (i i64) (cnt i64)) -> bool (!ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((v (tok-next-i32 buf n cur ok-ptr)))
+        (if (fx= (ffi-read-i32 ok-ptr 0) 0)
+          nil
+          (progn
+            (ffi-write-i32 dst (fx* i 4) v)
+            (read-i32s-loop buf n cur ok-ptr dst (fx+ i 1) cnt))))))
+
+  ;; Read cnt signed i32 decimal tokens into native buffer dst; returns true iff all tokens parsed cleanly.
+  (def read-i32s ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (cnt i64)) -> bool (!ffi)
+    (read-i32s-loop buf n cur ok-ptr dst 0 cnt))
+
+  ;; Read cnt unsigned u32 decimal tokens into native buffer dst[0..cnt*4); returns true on success.
+  (def- read-u32s-loop ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (i i64) (cnt i64)) -> bool (!ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((v (tok-next-u32 buf n cur ok-ptr)))
+        (if (fx= (ffi-read-i32 ok-ptr 0) 0)
+          nil
+          (progn
+            (ffi-write-i32 dst (fx* i 4) v)
+            (read-u32s-loop buf n cur ok-ptr dst (fx+ i 1) cnt))))))
+
+  ;; Read cnt unsigned u32 decimal tokens into native buffer dst; returns true iff all tokens parsed cleanly.
+  (def read-u32s ((buf int) (n i64) (cur int) (ok-ptr int) (dst int) (cnt i64)) -> bool (!ffi)
+    (read-u32s-loop buf n cur ok-ptr dst 0 cnt))
+
+  ;; Format one nibble 0..15 as lowercase hex character.
+  (def- hex-ch ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Format an unsigned 32-bit integer as 8-digit lowercase hex.
+  (def- hex8 ((u i64)) -> str
+    (bytes-concat
+      (list (hex-ch (fxand (fxshr u 28) 15)) (hex-ch (fxand (fxshr u 24) 15))
+            (hex-ch (fxand (fxshr u 20) 15)) (hex-ch (fxand (fxshr u 16) 15))
+            (hex-ch (fxand (fxshr u 12) 15)) (hex-ch (fxand (fxshr u 8) 15))
+            (hex-ch (fxand (fxshr u 4) 15)) (hex-ch (fxand u 15)))))
+
+  ;; Format an unsigned byte as 2-digit lowercase hex.
+  (def- hex2 ((u i64)) -> str
+    (cat (hex-ch (fxand (fxshr u 4) 15)) (hex-ch (fxand u 15))))
+
+  ;; Compare cnt u32 bit patterns at got vs want, printing exact index and hex bits on first mismatch.
+  (def- check-u32-loop ((tag str) (got int) (want int) (i i64) (cnt i64)) -> bool (!io !ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((g (ffi-read-u32 got (fx* i 4)))
+            (w (ffi-read-u32 want (fx* i 4))))
+        (if (fx= g w)
+          (check-u32-loop tag got want (fx+ i 1) cnt)
+          (progn
+            (print-err (bytes-concat (list "[FAIL] diff " tag "[" (str i) "]: got 0x" (hex8 g) " want 0x" (hex8 w))))
+            nil)))))
+
+  ;; Verify cnt binary32 words match bit-for-bit between native buffers got and want.
+  (def check-u32-bits ((tag str) (got int) (want int) (cnt i64)) -> bool (!io !ffi)
+    (check-u32-loop tag got want 0 cnt))
+
+  ;; Compare cnt bytes at got vs want, printing exact index and hex bytes on first mismatch.
+  (def- check-u8-loop ((tag str) (got int) (want int) (i i64) (cnt i64)) -> bool (!io !ffi)
+    (if (fx>= i cnt)
+      t
+      (let ((g (ffi-read-u8 got i))
+            (w (ffi-read-u8 want i)))
+        (if (fx= g w)
+          (check-u8-loop tag got want (fx+ i 1) cnt)
+          (progn
+            (print-err (bytes-concat (list "[FAIL] diff " tag "[" (str i) "]: got 0x" (hex2 g) " want 0x" (hex2 w))))
+            nil)))))
+
+  ;; Verify cnt bytes match exactly between native buffers got and want.
+  (def check-u8-exact ((tag str) (got int) (want int) (cnt i64)) -> bool (!io !ffi)
+    (check-u8-loop tag got want 0 cnt))
+
+  ;; Write two u32 view ids into native array dst[0..8).
+  (def write-u32-2 ((dst int) (v0 i64) (v1 i64)) -> i64 (!ffi)
+    (progn (ffi-write-i32 dst 0 v0) (ffi-write-i32 dst 4 v1) 0))
+
+  ;; Write three u32 view ids into native array dst[0..12).
+  (def write-u32-3 ((dst int) (v0 i64) (v1 i64) (v2 i64)) -> i64 (!ffi)
+    (progn (ffi-write-i32 dst 0 v0) (ffi-write-i32 dst 4 v1) (ffi-write-i32 dst 8 v2) 0))
+
+  ;; Write four u32 view ids into native array dst[0..16).
+  (def write-u32-4 ((dst int) (v0 i64) (v1 i64) (v2 i64) (v3 i64)) -> i64 (!ffi)
+    (progn (ffi-write-i32 dst 0 v0) (ffi-write-i32 dst 4 v1) (ffi-write-i32 dst 8 v2) (ffi-write-i32 dst 12 v3) 0))
+
+  ;; Write six u32 values (view ids or op-int arguments) into native array dst[0..24).
+  (def write-u32-6 ((dst int) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64)) -> i64 (!ffi)
+    (progn
+      (ffi-write-i32 dst 0 v0) (ffi-write-i32 dst 4 v1) (ffi-write-i32 dst 8 v2)
+      (ffi-write-i32 dst 12 v3) (ffi-write-i32 dst 16 v4) (ffi-write-i32 dst 20 v5) 0)))

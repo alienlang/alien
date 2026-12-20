@@ -1,9 +1,8 @@
-/* Wave 5 speech (Whisper + Silero VAD v5) single-op differential, white-box bridge, and AArch64 test harness
+/* Wave 5 speech (Whisper + Silero VAD v5) white-box bridge and AArch64 freestanding test harness
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1, 7.2, 9.2, 9.3 and 10.2).
- * Built in three modes:
- *   - Default hosted: single-op white-box `diff-ops` tester (using mlm_mini_env.h).
- *   - `-DAMPK_SPEECH_WB_BRIDGE`: minimal white-box getters + LP64 _Static_assert pins linked with
- *     pure-Alien `tests/ml_mobile/rt_speech_e2e.aln` (which owns hosted whisper-e2e, whisper-state, and vad-e2e).
+ * Built in two modes:
+ *   - `-DAMPK_SPEECH_WB_BRIDGE`: minimal white-box getters, mini_env op executors, and LP64 _Static_assert
+ *     pins linked with pure-Alien `tests/ml_mobile/rt_speech_e2e.aln` + `rt_speech_diff.aln`.
  *   - `-DAMPK_SPEECH_A64_FREESTANDING`: zero-libc AArch64 `hx_main` under qemu-aarch64. */
 #if defined(AMPK_SPEECH_WB_BRIDGE)
 #include <stddef.h>
@@ -11,13 +10,25 @@
 
 #include "ampk.h"
 #include "ampk_kernels.h"
+#include "ampk_math.h"
 #include "ampk_rt_internal.h"
+#include "mlm_mini_env.h"
 
-/* Compile-time LP64 ABI & enum pins verified against tests/ml_mobile/rt_speech_e2e.aln & rt_ffi_common.aln. */
+/* Compile-time LP64 ABI & enum pins verified against rt_speech_e2e.aln, rt_speech_diff.aln & rt_ffi_common.aln. */
 _Static_assert(AMPK_OK == 0 && AMPK_ERR_ARG == 1 && AMPK_ERR_FORMAT == 2 && AMPK_ERR_MEMORY == 3 &&
                AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_NONFINITE == 5, "ampk status enum ABI pin");
-_Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_ENC_NONE == 0u && sizeof(void *) == 8 && sizeof(size_t) == 8 &&
-               sizeof(ampk_xxh64_state) <= 128, "speech ABI, enc state, and xxh64_state pin");
+_Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_ENC_NONE == 0u && AMPK_WHISPER_MAX_LANGS == 128u &&
+               sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(ampk_xxh64_state) <= 128,
+               "speech ABI, enc state, max langs, and xxh64_state pin");
+_Static_assert(AMPK_OP_RELU == 12 && AMPK_OP_SIGMOID == 13 && AMPK_OP_COPY == 14 && AMPK_OP_CONCAT == 15 &&
+               AMPK_OP_REFLECT_PAD == 16 && AMPK_OP_ATTN == 20 && AMPK_OP_STFT_POWER == 23 &&
+               AMPK_OP_MEL_LOG == 24 && AMPK_OP_CONV1D == 25 && AMPK_OP_MAGNITUDE == 26 &&
+               AMPK_OP_CROSS_KV == 27 && AMPK_OP_LSTM == 29 && AMPK_OPF_BIAS == 4u &&
+               AMPK_OPF_CONV_PAD1 == 16u && AMPK_OPF_PAD_ZERO_R == 16u, "speech diff opcodes/flags ABI pin");
+_Static_assert(AMPK_M_HEADS == 52u && AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u && AMPK_M_VOCAB == 64u &&
+               AMPK_M_KV_FORMAT == 76u && AMPK_M_T_SRC == 88u && AMPK_M_MEL_BINS == 148u &&
+               AMPK_M_FFT_BINS == 152u && AMPK_ROLE_LOGITS_OUT == 4 && AMPK_ROLE_TOKEN_HISTORY == 7 &&
+               AMPK_ROLE_ENCODER_KV == 8 && AMPK_ROLE_LOGIT_MASK == 13, "speech META/role ABI pin");
 _Static_assert(sizeof(ampk_err) == 16 && offsetof(ampk_err, code) == 0 && offsetof(ampk_err, message) == 8,
                "ampk_err ABI");
 _Static_assert(sizeof(ampk_open_opts) == 64 && offsetof(ampk_open_opts, weights) == 0 &&
@@ -136,420 +147,67 @@ uint64_t ampk_wb_sp_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint
 #endif
 }
 
-#elif !defined(AMPK_SPEECH_A64_FREESTANDING)
-
-#define _DARWIN_C_SOURCE 1
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#include "ampk.h"
-#include "ampk_kernels.h"
-#include "ampk_math.h"
-#include "ampk_rt_internal.h"
-
-/* ---- Minimal in-memory ampk_model builder for single-op differential testing ---- */
-
-#include "mlm_mini_env.h"
-
-static void mini_init(mini_env *e) { mini_init_base(e); }
-static uint32_t mini_add_ten(mini_env *e, uint32_t dt, uint32_t d0, uint32_t rows,
-                             const void *src, uint64_t bytes) {
-    return mini_add_ten_raw(e, dt, d0, rows, src, bytes, NULL);
-}
-static uint32_t mini_add_bview(mini_env *e, uint32_t bid, uint32_t rows, uint32_t stride, uint32_t rb) {
-    return mini_add_view(e, bid, rows, stride, rb);
-}
-static uint32_t mini_add_tview(mini_env *e, uint32_t tid, uint32_t rows, uint32_t rb) {
-    return mini_add_view(e, tid | AMPK_VIEW_TENSOR, rows, rb, rb);
-}
-static void mini_set_op(mini_env *e, uint16_t op, uint16_t fl, uint8_t n_ops, const uint32_t *vs,
-                        const uint32_t *ints, float f0, int is_audio) {
-    mini_write_op(e, op, fl, n_ops, vs, ints, ampk_f32_bits(f0));
-    if (is_audio) { e->m.audio_first_op = 0u; e->m.audio_op_count = 1u; }
-    else { e->m.vad_first_op = 0u; e->m.vad_op_count = 1u; }
-}
-#define read_hex_f32s mini_read_f32s
-#define read_hex_u8s mini_read_u8s
-#define check_f32_bits mini_check_f32
-#define check_u8_exact mini_check_u8
-
-/* Differential op cases: REFLECT_PAD, RELU, SIGMOID, MAGNITUDE, CONCAT, COPY. */
-static int run_diff_elem(FILE *fp, const char *op, mini_env *e) {
-    if (strcmp(op, "REFLECT_PAD") == 0) {
-        uint32_t n = 0, pl = 0, pr = 0, zr = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %u %d", &n, &pl, &pr, &zr, &exp_rc) != 5) return 0;
-        uint32_t out_n = n + pl + pr;
-        mini_init(e);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * n, &p_in), b1 = mini_add_buf(e, 4u * out_n, &p_out);
-        if (!read_hex_f32s(fp, (float *)(void *)p_in, n)) return 0;
-        float want[1024];
-        if (exp_rc == 0 && !read_hex_f32s(fp, want, out_n)) return 0;
-        uint32_t vs[2] = {mini_add_bview(e, b0, 1u, 4u * n, 4u * n),
-                          mini_add_bview(e, b1, 1u, 4u * out_n, 4u * out_n)};
-        uint32_t ints[6] = {n, pl, pr, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_REFLECT_PAD, zr ? AMPK_OPF_PAD_ZERO_R : 0u, 2, vs, ints, 0.0f, 0);
-        int rc = ampk_exec_vad_step(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] REFLECT_PAD rc=%d want=%d\n", rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_f32_bits("REFLECT_PAD", (const float *)(const void *)p_out, want, out_n);
+int32_t ampk_wb_sp_exec_op(void *vp, uint32_t is_audio, uint32_t op, uint32_t fl, uint32_t n_ops,
+                           const uint32_t *vs, const uint32_t *ints, uint32_t f0_bits) {
+    mini_env *e = (mini_env *)vp;
+    if (op > AMPK_OP_MAX || fl > 0xFFFFu || n_ops > AMPK_OP_SLOTS ||
+        !mini_write_op(e, (uint16_t)op, (uint16_t)fl, (uint8_t)n_ops, vs, ints, f0_bits)) {
+        return AMPK_ERR_ARG;
     }
-    if (strcmp(op, "RELU") == 0 || strcmp(op, "SIGMOID") == 0) {
-        uint32_t n = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %d", &n, &exp_rc) != 2) return 0;
-        mini_init(e);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * n, &p_in), b1 = mini_add_buf(e, 4u * n, &p_out);
-        if (!read_hex_f32s(fp, (float *)(void *)p_in, n)) return 0;
-        float want[512];
-        if (exp_rc == 0 && !read_hex_f32s(fp, want, n)) return 0;
-        uint32_t vs[2] = {mini_add_bview(e, b0, 1u, 4u * n, 4u * n),
-                          mini_add_bview(e, b1, 1u, 4u * n, 4u * n)};
-        uint32_t ints[6] = {n, 0, 0, 0, 0, 0};
-        uint16_t opc = (op[0] == 'R') ? AMPK_OP_RELU : AMPK_OP_SIGMOID;
-        mini_set_op(e, opc, 0, 2, vs, ints, 0.0f, 0);
-        int rc = ampk_exec_vad_step(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] %s rc=%d want=%d\n", op, rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_f32_bits(op, (const float *)(const void *)p_out, want, n);
+    if (is_audio) {
+        e->m.audio_first_op = 0u; e->m.audio_op_count = 1u;
+        return ampk_exec_audio_encode(&e->m);
     }
-    if (strcmp(op, "MAGNITUDE") == 0) {
-        uint32_t bins = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %d", &bins, &exp_rc) != 2) return 0;
-        mini_init(e);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 8u * bins, &p_in), b1 = mini_add_buf(e, 4u * bins, &p_out);
-        if (!read_hex_f32s(fp, (float *)(void *)p_in, 2u * bins)) return 0;
-        float want[512];
-        if (exp_rc == 0 && !read_hex_f32s(fp, want, bins)) return 0;
-        uint32_t vs[2] = {mini_add_bview(e, b0, 1u, 8u * bins, 8u * bins),
-                          mini_add_bview(e, b1, 1u, 4u * bins, 4u * bins)};
-        uint32_t ints[6] = {bins, 0, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_MAGNITUDE, 0, 2, vs, ints, 0.0f, 0);
-        int rc = ampk_exec_vad_step(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] MAGNITUDE rc=%d want=%d\n", rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_f32_bits("MAGNITUDE", (const float *)(const void *)p_out, want, bins);
-    }
-    if (strcmp(op, "CONCAT") == 0) {
-        uint32_t na = 0, nb = 0;
-        if (fscanf(fp, "%u %u", &na, &nb) != 2) return 0;
-        mini_init(e);
-        uint8_t *pa = NULL, *pb = NULL, *po = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * na, &pa), b1 = mini_add_buf(e, 4u * nb, &pb);
-        uint32_t b2 = mini_add_buf(e, 4u * (na + nb), &po);
-        float want[512];
-        if (!read_hex_f32s(fp, (float *)(void *)pa, na) || !read_hex_f32s(fp, (float *)(void *)pb, nb) ||
-            !read_hex_f32s(fp, want, na + nb)) return 0;
-        uint32_t vs[3] = {mini_add_bview(e, b0, 1u, 4u * na, 4u * na),
-                          mini_add_bview(e, b1, 1u, 4u * nb, 4u * nb),
-                          mini_add_bview(e, b2, 1u, 4u * (na + nb), 4u * (na + nb))};
-        uint32_t ints[6] = {4u * na, 4u * nb, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_CONCAT, 0, 3, vs, ints, 0.0f, 0);
-        return ampk_exec_vad_step(&e->m) == AMPK_OK &&
-               check_f32_bits("CONCAT", (const float *)(const void *)po, want, na + nb);
-    }
-    if (strcmp(op, "COPY") == 0) {
-        uint32_t n = 0;
-        if (fscanf(fp, "%u", &n) != 1) return 0;
-        mini_init(e);
-        uint8_t *pa = NULL, *po = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * n, &pa), b1 = mini_add_buf(e, 4u * n, &po);
-        float want[512];
-        if (!read_hex_f32s(fp, (float *)(void *)pa, n) || !read_hex_f32s(fp, want, n)) return 0;
-        uint32_t vs[2] = {mini_add_bview(e, b0, 1u, 4u * n, 4u * n),
-                          mini_add_bview(e, b1, 1u, 4u * n, 4u * n)};
-        uint32_t ints[6] = {4u * n, 0, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_COPY, 0, 2, vs, ints, 0.0f, 0);
-        return ampk_exec_vad_step(&e->m) == AMPK_OK &&
-               check_f32_bits("COPY", (const float *)(const void *)po, want, n);
-    }
-    return 0;
+    e->m.vad_first_op = 0u; e->m.vad_op_count = 1u;
+    return ampk_exec_vad_step(&e->m);
 }
 
-/* Differential cases: STFT_POWER (n=3 static AND n=4 packed twiddles), MEL_LOG, CONV1D, LSTM. */
-static int run_diff_dsp(FILE *fp, const char *op, mini_env *e) {
-    if (strcmp(op, "STFT_POWER") == 0) {
-        uint32_t n_frames = 0, n_ops = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %d", &n_frames, &n_ops, &exp_rc) != 3) return 0;
-        uint32_t need = (n_frames - 1u) * 160u + 400u;
-        mini_init(e);
-        w_u32(e->meta + AMPK_M_FFT_BINS, 201u);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * need, &p_in);
-        uint32_t b1 = mini_add_buf(e, 4u * 201u * n_frames, &p_out);
-        float hann[400], tw[800], want[2048];
-        if (!read_hex_f32s(fp, (float *)(void *)p_in, need) || !read_hex_f32s(fp, hann, 400u)) return 0;
-        if (n_ops == 4u && !read_hex_f32s(fp, tw, 800u)) return 0;
-        if (exp_rc == 0 && !read_hex_f32s(fp, want, n_frames * 201u)) return 0;
-        uint32_t th = mini_add_ten(e, AMPK_DT_F32, 400u, 1u, hann, sizeof(hann));
-        uint32_t vs[4] = {mini_add_bview(e, b0, 1u, 4u * need, 4u * need),
-                          mini_add_tview(e, th, 1u, 4u * 400u),
-                          mini_add_bview(e, b1, n_frames, 4u * 201u, 4u * 201u), 0u};
-        if (n_ops == 4u) {
-            uint32_t ttw = mini_add_ten(e, AMPK_DT_F32, 400u, 2u, tw, sizeof(tw));
-            vs[3] = mini_add_tview(e, ttw, 2u, 4u * 400u);
-        }
-        uint32_t ints[6] = {n_frames, 0, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_STFT_POWER, 0, (uint8_t)n_ops, vs, ints, 0.0f, 1);
-        int rc = ampk_exec_audio_encode(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] STFT_POWER(n=%u) rc=%d want=%d\n", n_ops, rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_f32_bits("STFT_POWER", (const float *)(const void *)p_out, want, n_frames * 201u);
-    }
-    if (strcmp(op, "MEL_LOG") == 0) {
-        uint32_t nf = 0, fft = 0, mel = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %d", &nf, &fft, &mel, &exp_rc) != 4) return 0;
-        mini_init(e);
-        w_u32(e->meta + AMPK_M_FFT_BINS, fft);
-        w_u32(e->meta + AMPK_M_MEL_BINS, mel);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * nf * fft, &p_in), b1 = mini_add_buf(e, 4u * nf * mel, &p_out);
-        float *mw = (float *)malloc((size_t)fft * mel * 4u);
-        float *want = (float *)malloc((size_t)nf * mel * 4u);
-        if (!mw || !want) { free(mw); free(want); return 0; }
-        int rd_ok = read_hex_f32s(fp, (float *)(void *)p_in, nf * fft) && read_hex_f32s(fp, mw, fft * mel) &&
-                    (exp_rc != 0 || read_hex_f32s(fp, want, nf * mel));
-        uint32_t tm = mini_add_ten(e, AMPK_DT_F32, fft, mel, mw, 4ull * fft * mel);
-        uint32_t vs[3] = {mini_add_bview(e, b0, nf, 4u * fft, 4u * fft),
-                          mini_add_tview(e, tm, mel, 4u * fft),
-                          mini_add_bview(e, b1, nf, 4u * mel, 4u * mel)};
-        uint32_t ints[6] = {nf, 0, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_MEL_LOG, 0, 3, vs, ints, 0.0f, 1);
-        int rc = rd_ok ? ampk_exec_audio_encode(&e->m) : -1;
-        int ok = rd_ok && (rc == exp_rc) &&
-                 (exp_rc != 0 || check_f32_bits("MEL_LOG", (const float *)(const void *)p_out, want, nf * mel));
-        if (rd_ok && rc != exp_rc) fprintf(stderr, "[FAIL] MEL_LOG rc=%d want=%d\n", rc, exp_rc);
-        free(mw); free(want);
-        return ok;
-    }
-    if (strcmp(op, "CONV1D") == 0) {
-        uint32_t ci = 0, co = 0, kw = 0, st = 0, il = 0, ol = 0, has_b = 0, pad = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %u %u %u %u %u %d", &ci, &co, &kw, &st, &il, &ol, &has_b, &pad, &exp_rc) != 9) return 0;
-        mini_init(e);
-        uint8_t *p_in = NULL, *p_out = NULL;
-        uint32_t b0 = mini_add_buf(e, 4u * il * ci, &p_in), b1 = mini_add_buf(e, 4u * ol * co, &p_out);
-        float w[2048], bias[256], want[2048];
-        if (!read_hex_f32s(fp, (float *)(void *)p_in, il * ci) || !read_hex_f32s(fp, w, co * kw * ci)) return 0;
-        if (has_b && !read_hex_f32s(fp, bias, co)) return 0;
-        if (exp_rc == 0 && !read_hex_f32s(fp, want, ol * co)) return 0;
-        uint32_t tw = mini_add_ten(e, AMPK_DT_F32, ci * kw, co, w, 4ull * co * kw * ci);
-        uint32_t vs[4] = {mini_add_bview(e, b0, il, 4u * ci, 4u * ci),
-                          mini_add_tview(e, tw, co, 4u * ci * kw),
-                          mini_add_bview(e, b1, ol, 4u * co, 4u * co), 0u};
-        if (has_b) {
-            uint32_t tb = mini_add_ten(e, AMPK_DT_F32, co, 1u, bias, 4ull * co);
-            vs[3] = mini_add_tview(e, tb, 1u, 4u * co);
-        }
-        uint32_t ints[6] = {ci, co, kw, st, il, ol};
-        uint16_t cfl = (uint16_t)((has_b ? AMPK_OPF_BIAS : 0u) | (pad ? AMPK_OPF_CONV_PAD1 : 0u));
-        mini_set_op(e, AMPK_OP_CONV1D, cfl, has_b ? 4u : 3u, vs, ints, 0.0f, 0);
-        int rc = ampk_exec_vad_step(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] CONV1D rc=%d want=%d\n", rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_f32_bits("CONV1D", (const float *)(const void *)p_out, want, ol * co);
-    }
-    if (strcmp(op, "LSTM") == 0) {
-        uint32_t id = 0, hid = 0, has_b = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %d", &id, &hid, &has_b, &exp_rc) != 4) return 0;
-        mini_init(e);
-        uint8_t *px = NULL, *psi = NULL, *ph = NULL, *pso = NULL;
-        uint32_t bx = mini_add_buf(e, 4u * id, &px), bsi = mini_add_buf(e, 8u * hid, &psi);
-        uint32_t bh = mini_add_buf(e, 4u * hid, &ph), bso = mini_add_buf(e, 8u * hid, &pso);
-        float w[4096], bias[256], want_h[64], want_c[64];
-        if (!read_hex_f32s(fp, (float *)(void *)px, id) || !read_hex_f32s(fp, (float *)(void *)psi, 2u * hid) ||
-            !read_hex_f32s(fp, w, 4u * hid * (id + hid))) return 0;
-        if (has_b && !read_hex_f32s(fp, bias, 4u * hid)) return 0;
-        if (exp_rc == 0 && (!read_hex_f32s(fp, want_h, hid) || !read_hex_f32s(fp, want_c, hid))) return 0;
-        uint32_t tw = mini_add_ten(e, AMPK_DT_F32, id + hid, 4u * hid, w, 4ull * 4u * hid * (id + hid));
-        uint32_t vs[6] = {mini_add_bview(e, bx, 1u, 4u * id, 4u * id),
-                          mini_add_bview(e, bsi, 1u, 8u * hid, 8u * hid),
-                          mini_add_tview(e, tw, 4u * hid, 4u * (id + hid)),
-                          mini_add_bview(e, bh, 1u, 4u * hid, 4u * hid),
-                          mini_add_bview(e, bso, 1u, 8u * hid, 8u * hid), 0u};
-        if (has_b) {
-            uint32_t tb = mini_add_ten(e, AMPK_DT_F32, 4u * hid, 1u, bias, 4ull * 4u * hid);
-            vs[5] = mini_add_tview(e, tb, 1u, 4u * 4u * hid);
-        }
-        uint32_t ints[6] = {id, hid, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_LSTM, has_b ? AMPK_OPF_BIAS : 0u, has_b ? 6u : 5u, vs, ints, 0.0f, 0);
-        int rc = ampk_exec_vad_step(&e->m);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] LSTM rc=%d want=%d\n", rc, exp_rc); return 0; }
-        if (exp_rc != 0) return 1;
-        return check_f32_bits("LSTM.h", (const float *)(const void *)ph, want_h, hid) &&
-               check_f32_bits("LSTM.stage_h", (const float *)(const void *)pso, want_h, hid) &&
-               check_f32_bits("LSTM.stage_c", ((const float *)(const void *)pso) + hid, want_c, hid);
-    }
-    return 0;
+int32_t ampk_wb_sp_cross_attn(void *vp, uint32_t v0, uint32_t v1, uint32_t sc_bits, uint32_t nq) {
+    mini_env *e = (mini_env *)vp;
+    if (!e || v0 >= e->n_view || v1 >= e->n_view) return AMPK_ERR_ARG;
+    uint32_t vca[2] = {v0, v1};
+    return ampk_exec_cross_attn(&e->m, vca, 0u, ampk_bits_f32(sc_bits), nq);
 }
 
-/* Differential cases: FULL_ATTN, CROSS_KV_ATTN (F16 & Q8_0), LOGIT_RULES, GRAMMAR. */
-static int run_diff_attn_whisper(FILE *fp, const char *op, mini_env *e) {
-    if (strcmp(op, "FULL_ATTN") == 0) {
-        uint32_t tsrc = 0, heads = 0, kvh = 0, hd = 0; unsigned int sc_u = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %u %x %d", &tsrc, &heads, &kvh, &hd, &sc_u, &exp_rc) != 6) return 0;
-        mini_init(e);
-        w_u32(e->meta + AMPK_M_T_SRC, tsrc); w_u32(e->meta + AMPK_M_HEADS, heads);
-        w_u32(e->meta + AMPK_M_KV_HEADS, kvh); w_u32(e->meta + AMPK_M_HEAD_DIM, hd);
-        uint32_t qrb = 4u * heads * hd, kvrb = 4u * kvh * hd;
-        uint8_t *pq = NULL, *pk = NULL, *pv = NULL, *po = NULL;
-        uint32_t bq = mini_add_buf(e, tsrc * qrb, &pq), bk = mini_add_buf(e, tsrc * kvrb, &pk);
-        uint32_t bv = mini_add_buf(e, tsrc * kvrb, &pv), bo = mini_add_buf(e, tsrc * qrb, &po);
-        float *want = (float *)malloc((size_t)tsrc * qrb);
-        if (!want) return 0;
-        int ok = read_hex_f32s(fp, (float *)(void *)pq, tsrc * heads * hd) &&
-                 read_hex_f32s(fp, (float *)(void *)pk, tsrc * kvh * hd) &&
-                 read_hex_f32s(fp, (float *)(void *)pv, tsrc * kvh * hd) &&
-                 (exp_rc != 0 || read_hex_f32s(fp, want, tsrc * heads * hd));
-        uint32_t vs[4] = {mini_add_bview(e, bq, tsrc, qrb, qrb), mini_add_bview(e, bk, tsrc, kvrb, kvrb),
-                          mini_add_bview(e, bv, tsrc, kvrb, kvrb), mini_add_bview(e, bo, tsrc, qrb, qrb)};
-        uint32_t ints[6] = {0u, 1u, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_ATTN, 0, 4, vs, ints, ampk_bits_f32(sc_u), 1);
-        int rc = ok ? ampk_exec_audio_encode(&e->m) : -1;
-        if (ok && rc != exp_rc) fprintf(stderr, "[FAIL] FULL_ATTN rc=%d want=%d\n", rc, exp_rc);
-        ok = ok && rc == exp_rc &&
-             (exp_rc != 0 || check_f32_bits("FULL_ATTN", (const float *)(const void *)po, want, tsrc * heads * hd));
-        free(want);
-        return ok;
+int32_t ampk_wb_sp_set_wm(void *vp, const uint32_t *f14, const uint32_t *langs) {
+    mini_env *e = (mini_env *)vp;
+    if (!e || !f14 || f14[12] < 1u || f14[12] > 65536u || f14[13] > AMPK_WHISPER_MAX_LANGS ||
+        (f14[13] > 0u && !langs)) return 0;
+    uint32_t multi = f14[0], eot = f14[1], sot = f14[2], prev = f14[3], nots = f14[4], blank = f14[5];
+    uint32_t fts = f14[6], tr = f14[7], tl = f14[8], mit = f14[11], v = f14[12], nl = f14[13];
+    if (!(eot < fts && fts < v) || blank >= v || sot < eot || sot >= fts || prev < eot || prev >= fts ||
+        nots < eot || nots >= fts || (uint64_t)fts + (uint64_t)mit >= (uint64_t)v) return 0;
+    if (multi && (tr < eot || tr >= fts || tl < eot || tl >= fts)) return 0;
+    for (uint32_t i = 0u; i < nl; i++) {
+        if (langs[i] < eot || langs[i] >= fts) return 0;
     }
-    if (strcmp(op, "CROSS_KV_ATTN") == 0) {
-        uint32_t nq = 0, tsrc = 0, heads = 0, kvh = 0, hd = 0, kv_fmt = 0; unsigned int sc_u = 0;
-        if (fscanf(fp, "%u %u %u %u %u %u %x", &nq, &tsrc, &heads, &kvh, &hd, &kv_fmt, &sc_u) != 7) return 0;
-        mini_init(e);
-        w_u32(e->meta + AMPK_M_T_SRC, tsrc); w_u32(e->meta + AMPK_M_HEADS, heads);
-        w_u32(e->meta + AMPK_M_KV_HEADS, kvh); w_u32(e->meta + AMPK_M_HEAD_DIM, hd);
-        w_u32(e->meta + AMPK_M_KV_FORMAT, kv_fmt);
-        /* lay.kv_row_bytes stays 0: CROSS_ATTN must address ENCODER_KV with its own row stride. */
-        uint32_t row_b = (kv_fmt == AMPK_DT_F16) ? (2u * hd) : (34u * (hd / 32u));
-        uint32_t ekv_sz = 2u * kvh * tsrc * row_b;
-        uint32_t qrb = 4u * heads * hd, kvrb = 4u * kvh * hd;
-        uint8_t *pk = NULL, *pv = NULL, *pq = NULL, *po = NULL, *pekv = NULL;
-        uint32_t bk = mini_add_buf(e, tsrc * kvrb, &pk), bv = mini_add_buf(e, tsrc * kvrb, &pv);
-        uint32_t bq = mini_add_buf(e, nq * qrb, &pq), bo = mini_add_buf(e, nq * qrb, &po);
-        mini_add_buf(e, ekv_sz, &pekv);
-        e->m.role_ptr[AMPK_ROLE_ENCODER_KV] = pekv;
-        e->m.role_size[AMPK_ROLE_ENCODER_KV] = ekv_sz;
-        uint8_t *want_kv = (uint8_t *)malloc(ekv_sz);
-        float *want_o = (float *)malloc((size_t)nq * qrb);
-        if (!want_kv || !want_o) { free(want_kv); free(want_o); return 0; }
-        int ok = read_hex_f32s(fp, (float *)(void *)pk, tsrc * kvh * hd) &&
-                 read_hex_f32s(fp, (float *)(void *)pv, tsrc * kvh * hd) &&
-                 read_hex_f32s(fp, (float *)(void *)pq, nq * heads * hd) &&
-                 read_hex_u8s(fp, want_kv, ekv_sz) &&
-                 read_hex_f32s(fp, want_o, nq * heads * hd);
-        uint32_t vkv[2] = {mini_add_bview(e, bk, tsrc, kvrb, kvrb), mini_add_bview(e, bv, tsrc, kvrb, kvrb)};
-        uint32_t vca[2] = {mini_add_bview(e, bq, nq, qrb, qrb), mini_add_bview(e, bo, nq, qrb, qrb)};
-        uint32_t ints[6] = {0u, 0, 0, 0, 0, 0};
-        mini_set_op(e, AMPK_OP_CROSS_KV, 0, 2, vkv, ints, 0.0f, 1);
-        ok = ok && ampk_exec_audio_encode(&e->m) == AMPK_OK &&
-             check_u8_exact("CROSS_KV", pekv, want_kv, ekv_sz) &&
-             ampk_exec_cross_attn(&e->m, vca, 0u, ampk_bits_f32(sc_u), nq) == AMPK_OK &&
-             check_f32_bits("CROSS_ATTN", (const float *)(const void *)po, want_o, nq * heads * hd);
-        free(want_kv); free(want_o);
-        return ok;
-    }
-    if (strcmp(op, "LOGIT_RULES") == 0) {
-        uint32_t vocab = 0, multi = 0, eot = 0, sot = 0, prev = 0, nots = 0, blank = 0, fts = 0;
-        uint32_t tr = 0, tl = 0, sb = 0, sn = 0, mit = 0, nlang = 0, hlen = 0; int exp_rc = 0;
-        if (fscanf(fp, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %d",
-                   &vocab, &multi, &eot, &sot, &prev, &nots, &blank, &fts,
-                   &tr, &tl, &sb, &sn, &mit, &nlang, &hlen, &exp_rc) != 16) return 0;
-        mini_init(e);
-        w_u32(e->meta + AMPK_M_VOCAB, vocab);
-        ampk_whisper_meta *wm = &e->m.wm;
-        wm->valid = 1u; wm->multilingual = multi; wm->eot = eot; wm->sot = sot;
-        wm->prev = prev; wm->nots = nots; wm->blank = blank; wm->first_ts = fts;
-        wm->transcribe = tr; wm->translate = tl; wm->suppress_blank = sb;
-        wm->suppress_nst = sn; wm->max_init_ts_ticks = mit; wm->lang_count = nlang;
-        for (uint32_t i = 0u; i < nlang; i++) {
-            if (fscanf(fp, "%u", &wm->langs[i]) != 1) return 0;
-        }
-        float logits[512]; int32_t hist[64]; uint8_t mask[64], want[64];
-        for (uint32_t i = 0u; i < hlen; i++) {
-            if (fscanf(fp, "%d", &hist[i]) != 1) return 0;
-        }
-        if (!read_hex_f32s(fp, logits, vocab)) return 0;
-        uint32_t mb = (vocab + 7u) / 8u;
-        if (exp_rc == 0 && !read_hex_u8s(fp, want, mb)) return 0;
-        e->m.role_ptr[AMPK_ROLE_LOGITS_OUT] = (uint8_t *)(void *)logits;
-        e->m.role_ptr[AMPK_ROLE_TOKEN_HISTORY] = (uint8_t *)(void *)hist;
-        e->m.role_ptr[AMPK_ROLE_LOGIT_MASK] = mask;
-        int rc = ampk_exec_logit_rules(&e->m, hlen);
-        if (rc != exp_rc) { fprintf(stderr, "[FAIL] LOGIT_RULES rc=%d want=%d\n", rc, exp_rc); return 0; }
-        return exp_rc != 0 || check_u8_exact("LOGIT_RULES", mask, want, mb);
-    }
-    if (strcmp(op, "GRAMMAR") == 0) {
-        uint32_t vocab = 0, multi = 0, eot = 0, sot = 0, prev = 0, nots = 0, blank = 0, fts = 0;
-        uint32_t tr = 0, tl = 0, nlang = 0, hlen = 0; int exp_ok = 0, exp_st = 0, exp_nots = 0;
-        if (fscanf(fp, "%u %u %u %u %u %u %u %u %u %u %u %u %d %d %d",
-                   &vocab, &multi, &eot, &sot, &prev, &nots, &blank, &fts,
-                   &tr, &tl, &nlang, &hlen, &exp_ok, &exp_st, &exp_nots) != 15) return 0;
-        ampk_whisper_meta wm;
-        memset(&wm, 0, sizeof(wm));
-        wm.valid = 1u; wm.multilingual = multi; wm.eot = eot; wm.sot = sot;
-        wm.prev = prev; wm.nots = nots; wm.blank = blank; wm.first_ts = fts;
-        wm.transcribe = tr; wm.translate = tl; wm.lang_count = nlang;
-        for (uint32_t i = 0u; i < nlang; i++) {
-            if (fscanf(fp, "%u", &wm.langs[i]) != 1) return 0;
-        }
-        int32_t hist[64];
-        for (uint32_t i = 0u; i < hlen; i++) {
-            if (fscanf(fp, "%d", &hist[i]) != 1) return 0;
-        }
-        uint32_t hdr_len = 0u; int has_nots = 0;
-        uint32_t st = ampk_whisper_grammar_state(&wm, hist, hlen, &hdr_len, &has_nots);
-        int ok_got = (st != UINT32_MAX) ? 1 : 0;
-        int acc_got = ampk_whisper_grammar_accept(&wm, hist, 0u, hist, hlen);
-        if (ok_got != exp_ok || acc_got != exp_ok ||
-            (exp_ok && ((int)st != exp_st || has_nots != exp_nots))) {
-            fprintf(stderr, "[FAIL] GRAMMAR got ok=%d st=%u nots=%d want ok=%d st=%d nots=%d\n",
-                    ok_got, st, has_nots, exp_ok, exp_st, exp_nots);
-            return 0;
-        }
-        return 1;
-    }
-    return 0;
+    ampk_whisper_meta *wm = &e->m.wm;
+    memset(wm, 0, sizeof(*wm));
+    wm->valid = 1u; wm->multilingual = multi; wm->eot = eot; wm->sot = sot;
+    wm->prev = prev; wm->nots = nots; wm->blank = blank; wm->first_ts = fts;
+    wm->transcribe = tr; wm->translate = tl; wm->suppress_blank = f14[9];
+    wm->suppress_nst = f14[10]; wm->max_init_ts_ticks = mit; wm->vocab = v;
+    wm->lang_count = nl;
+    for (uint32_t i = 0u; i < nl; i++) wm->langs[i] = langs[i];
+    return 1;
 }
 
-static int cmd_diff_ops(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) { fprintf(stderr, "[FAIL] cannot open %s\n", path); return 1; }
-    int count = 0;
-    if (fscanf(fp, "COUNT %d", &count) != 1 || count <= 0) { fclose(fp); return 1; }
-    mini_env *env = (mini_env *)malloc(sizeof(mini_env));
-    if (!env) { fclose(fp); return 1; }
-    for (int i = 0; i < count; i++) {
-        char op[32];
-        if (fscanf(fp, "%31s", op) != 1) {
-            fprintf(stderr, "[FAIL] speech diff-ops truncated at case %d/%d\n", i, count);
-            free(env); fclose(fp);
-            return 1;
-        }
-        int ok = 0;
-        if (strcmp(op, "REFLECT_PAD") == 0 || strcmp(op, "RELU") == 0 || strcmp(op, "SIGMOID") == 0 ||
-            strcmp(op, "MAGNITUDE") == 0 || strcmp(op, "CONCAT") == 0 || strcmp(op, "COPY") == 0) {
-            ok = run_diff_elem(fp, op, env);
-        } else if (strcmp(op, "STFT_POWER") == 0 || strcmp(op, "MEL_LOG") == 0 ||
-                   strcmp(op, "CONV1D") == 0 || strcmp(op, "LSTM") == 0) {
-            ok = run_diff_dsp(fp, op, env);
-        } else {
-            ok = run_diff_attn_whisper(fp, op, env);
-        }
-        if (!ok) {
-            fprintf(stderr, "[FAIL] diff-ops failed at case %d (%s)\n", i, op);
-            free(env); fclose(fp);
-            return 1;
-        }
-    }
-    free(env); fclose(fp);
-    printf("[PASS] speech diff-ops: %d cases bit-exact with ref_speech.aln\n", count);
-    return 0;
+int32_t ampk_wb_sp_logit_rules(void *vp, uint32_t hlen) {
+    mini_env *e = (mini_env *)vp;
+    return e ? ampk_exec_logit_rules(&e->m, hlen) : AMPK_ERR_ARG;
 }
 
-int main(int argc, char **argv) {
-    if (argc == 3 && strcmp(argv[1], "diff-ops") == 0) return cmd_diff_ops(argv[2]);
-    fprintf(stderr, "usage: speech_harness diff-ops <vectors.txt>\n");
-    return 2;
+int32_t ampk_wb_sp_grammar(void *vp, const int32_t *hist, uint32_t hlen,
+                           uint32_t *out_st, int32_t *out_nots, int32_t *out_acc) {
+    mini_env *e = (mini_env *)vp;
+    if (!e || (hlen > 0u && !hist) || !out_st || !out_nots || !out_acc) return 0;
+    uint32_t hdr_len = 0u;
+    int has_nots = 0;
+    uint32_t st = ampk_whisper_grammar_state(&e->m.wm, hist, hlen, &hdr_len, &has_nots);
+    *out_st = st;
+    *out_nots = has_nots;
+    *out_acc = ampk_whisper_grammar_accept(&e->m.wm, hist, 0u, hist, hlen);
+    return (st != UINT32_MAX) ? 1 : 0;
 }
 
 #else /* AMPK_SPEECH_A64_FREESTANDING */

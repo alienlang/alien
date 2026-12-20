@@ -2,8 +2,8 @@
 ;;; imported by tests/ml_mobile/test_speech.aln for Wave 5 speech (Whisper + Silero VAD v5).
 
 (module test_speech_host
-  (export check-speech-header-constants build-rt-speech-obj build-speech-hosted-pair
-          build-speech-e2e-only build-speech-diff-only run-pass run-pass-ext extract-field
+  (export check-speech-header-constants build-rt-speech-obj build-speech-hosted
+          build-speech-e2e-only run-pass run-pass-ext extract-field
           check-field check-field-ext run-core-checks run-whisper-matrix run-native-no-alien-obj
           skip-all-native-speech sig-dec-part)
 
@@ -213,69 +213,31 @@
         (list dp i8 fenv)
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
-  ;; Compile hosted runtime C sources once into .o files; returns object list or nil.
-  (def- compile-c-objs ((cc str) (flags (list str)) (defs (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
-    -> (? (list str)) (!io !fs-ro !exec)
-    (if (null srcs)
-      (reverse acc)
-      (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
-             (c (sh/exec-cmd (cons cc (append flags (append defs (list "-c" (car srcs) "-o" o)))) "")))
-        (if (fx= (at c 0) 0)
-          (compile-c-objs cc flags defs (cdr srcs) dir tag (cons o acc))
-          (progn (print-err (cat "[FAIL] speech compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
-
-  ;; Build both pure-C speech_diff and pure-Alien rt_speech_e2e sharing compiled runtime objects: (ok . (diff-bin . e2e-bin)).
-  (def build-speech-hosted-pair ((cc str) (opt str) (extra (list str)) (with-wrap bool)
-                                 (harness str) (interpose str) (rt-obj str) (dir str) (tag str))
-    -> (pair bool (pair str str)) (!io !fs-ro !exec)
-    (let* ((dbin (cat dir (cat "/speech_diff_" tag)))
-           (ebin (cat dir (cat "/speech_e2e_" tag)))
+  ;; Build pure-Alien rt_speech_e2e binary (diff-ops + whisper-e2e + whisper-state + vad-e2e): (ok . path).
+  (def build-speech-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool)
+                            (harness str) (interpose str) (rt-obj str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((ebin (cat dir (cat "/speech_e2e_" tag)))
            (wb-o (cat dir (cat "/speech_wb_" (cat tag ".o"))))
            (aux (aux-objs cc opt extra dir tag))
            (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
            (defs (list "-DAMPK_SPEECH_STRONG=1"))
-           (objs (if (null aux) nil (compile-c-objs cc base defs (hosted-c-srcs) dir (cat "h_" tag) nil)))
-           (c-d (if (null objs) (vec 1 "" "runtime objects")
-                  (sh/exec-cmd (cons cc (append base (append defs (cons harness (append objs (append aux (list "-pthread" "-o" dbin))))))) "")))
            (wb-defs (append defs (cons "-DAMPK_SPEECH_WB_BRIDGE" (if with-wrap (list "-DAMPK_HAVE_INTERPOSE") nil))))
-           (c-w (if (fx= (at c-d 0) 0)
-                  (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" harness "-o" wb-o)))) "")
-                  c-d))
+           (c-w (if (null aux) (vec 1 "" "auxiliary objects")
+                  (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" harness "-o" wb-o)))) "")))
            (wsrc (if with-wrap (list interpose) nil))
            (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
            (c-e (if (fx= (at c-w 0) 0)
-                  (sh/exec-cmd (cons cc (append base (cons rt-obj (cons wb-o (append wsrc (append objs (append aux (append lflags (list "-o" ebin))))))))) "")
+                  (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append wsrc (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin)))))))))) "")
                   c-w)))
       (if (fx= (at c-e 0) 0)
-        (cons t (cons dbin ebin))
-        (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c-e 2))))) (cons nil (cons "" ""))))))
+        (cons t ebin)
+        (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
 
   ;; Build pure-Alien rt_speech_e2e binary alone (for --full opt-level parity): (ok . path).
   (def build-speech-e2e-only ((cc str) (opt str) (harness str) (rt-obj str) (dir str) (tag str))
     -> (pair bool str) (!io !fs-ro !exec)
-    (let* ((ebin (cat dir (cat "/speech_e2e_" tag)))
-           (wb-o (cat dir (cat "/speech_wb_" (cat tag ".o"))))
-           (aux (aux-objs cc opt nil dir tag))
-           (base (append (tc/base-flags) (cons opt (tc/host-isa nil))))
-           (defs (list "-DAMPK_SPEECH_STRONG=1"))
-           (c-w (if (null aux) (vec 1 "" "auxiliary objects")
-                  (sh/exec-cmd (cons cc (append base (append defs (list "-DAMPK_SPEECH_WB_BRIDGE" "-c" harness "-o" wb-o)))) "")))
-           (lflags (append (tc/host-link-libs) (list "-lm")))
-           (c-e (if (fx= (at c-w 0) 0)
-                  (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin))))))))) "")
-                  c-w)))
-      (if (fx= (at c-e 0) 0) (cons t ebin) (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
-
-  ;; Build pure-C speech_diff binary alone (independent of host Alien target): (ok . path).
-  (def build-speech-diff-only ((cc str) (opt str) (extra (list str)) (harness str) (dir str) (tag str))
-    -> (pair bool str) (!io !fs-ro !exec)
-    (let* ((dbin (cat dir (cat "/speech_diff_" tag)))
-           (aux (aux-objs cc opt extra dir (cat "d_" tag)))
-           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (defs (list "-DAMPK_SPEECH_STRONG=1"))
-           (c (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append base (append defs (cons harness (append (hosted-c-srcs) (append aux (list "-pthread" "-o" dbin))))))) ""))))
-      (if (fx= (at c 0) 0) (cons t dbin) (progn (print-err (cat "[FAIL] speech diff build " (cat tag (cat ": " (at c 2))))) (cons nil "")))))
+    (build-speech-hosted cc opt nil nil harness "" rt-obj dir tag))
 
   ;; Extract token after prefix key= from stdout line.
   (def extract-field ((txt str) (key str)) -> str
@@ -438,22 +400,114 @@
         nil)
       (cons tot (list s-en f-en s-mu f-mu))))
 
-  ;; Run diff-ops (plus COUNT 67 truncation regression), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
-  (def run-core-checks ((dir str) (dbin str) (dubin str) (dgbin str) (ebin str) (eubin str) (egbin str)
-                        (has-gcc bool) (is-linux bool)) -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
+  ;; Run one diff-ops negative case written to dir/<name>, requiring rc == 1 and stderr containing needle.
+  (def- check-diff-neg ((ebin str) (dir str) (name str) (body str) (needle str)) -> i64 (!io !fs !exec)
+    (let* ((p (cat dir (cat "/" name)))
+           (_ (write-file p body))
+           (r (sh/exec-cmd (list ebin "diff-ops" p) "")))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) needle))
+        0
+        (progn
+          (print-err (bytes-concat (list "[FAIL] speech diff-ops negative " name " rc=" (str (at r 0)) " err=" (at r 2))))
+          1))))
+
+  ;; Run diff-ops parser, FIFO, hostile op-bounds, and out-of-vocab GRAMMAR regressions against ebin (UBSan build).
+  (def- run-diff-negatives ((ebin str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((f0 (fx+ (check-diff-neg ebin dir "dv_trunc.txt" "COUNT 67\n" "truncated")
+                    (fx+ (check-diff-neg ebin dir "dv_trail.txt" "COUNT 1\nCOPY 1 3f800000 3f800000 EXTRA\n" "trailing tokens")
+                         (fx+ (check-diff-neg ebin dir "dv_badhex.txt" "COUNT 1\nCOPY 1 zzzzzzzz 3f800000\n" "failed at case 0")
+                              (check-diff-neg ebin dir "dv_empty.txt" "" "cannot open")))))
+           (f1 (fx+ (check-diff-neg ebin dir "dv_nul.txt" (cat "COUNT 1\nCO" (cat (bytes-byte 0) "PY 1 3f800000 3f800000\n")) "invalid op token")
+                    (fx+ (check-diff-neg ebin dir "dv_long.txt" "COUNT 1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" "invalid op token")
+                         (check-diff-neg ebin dir "dv_u32ovf.txt" "COUNT 1\nCOPY 4294967296\n" "failed at case 0"))))
+           (rmis (sh/exec-cmd (list ebin "diff-ops" (cat dir "/no_such_diff_vectors.txt")) ""))
+           (rdir (sh/exec-cmd (list ebin "diff-ops" dir) ""))
+           (f2 (if (and (fx= (at rmis 0) 1) (s/contains (at rmis 2) "cannot open")
+                        (fx= (at rdir 0) 1) (s/contains (at rdir 2) "cannot open"))
+                 0
+                 (progn (print-err "[FAIL] speech diff-ops missing/dir check") 1)))
+           (f3 (fx+ (check-diff-neg ebin dir "dv_rpad_oob.txt" "COUNT 1\nREFLECT_PAD 1 0 1 0 0\n3f800000\n3f800000 3f800000\n" "REFLECT_PAD bounds rejected")
+                    (fx+ (check-diff-neg ebin dir "dv_lstm_stk.txt" "COUNT 1\nLSTM 2048 1 0 0\n" "LSTM bounds rejected")
+                         (fx+ (check-diff-neg ebin dir "dv_lr_oob.txt"
+                                              "COUNT 1\nLOGIT_RULES 8 0 100 1 2 3 0 108 0 0 1 0 10 0 1 0\n1\n00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n00\n"
+                                              "LOGIT_RULES bounds rejected")
+                              (check-diff-neg ebin dir "dv_conv_r4.txt" "COUNT 1\nCONV1D 100 1 400 1 398 1 1 1 0\n" "CONV1D bounds rejected")))))
+           (f4 (fx+ (check-diff-neg ebin dir "dv_attn_gqa.txt" "COUNT 1\nFULL_ATTN 2 4 3 8 3f800000 0\n" "FULL_ATTN bounds rejected")
+                    (fx+ (check-diff-neg ebin dir "dv_attn_hd.txt" "COUNT 1\nFULL_ATTN 1 1 1 512 3f800000 0\n" "FULL_ATTN bounds rejected")
+                         (check-diff-neg ebin dir "dv_copy_big.txt" "COUNT 1\nCOPY 1000000000\n" "COPY bounds rejected"))))
+           (gpath (cat dir "/dv_gram_oov.txt"))
+           (_gw (write-file gpath "COUNT 1\nGRAMMAR 64 0 40 41 46 47 32 48 0 0 0 2 0 0 0\n41 99\n"))
+           (rg (sh/exec-cmd (list ebin "diff-ops" gpath) ""))
+           (fg (if (fx= (at rg 0) 0) 0 (progn (print-err (cat "[FAIL] speech diff-ops GRAMMAR OOV: " (at rg 2))) 1)))
+           (mkf (sh/sys-which "mkfifo"))
+           (tmo (sh/sys-which "timeout"))
+           (ff (cond
+                 ((or (null mkf) (null tmo))
+                  (tc/skip "speech diff-ops FIFO non-blocking check: mkfifo or timeout not found"))
+                 (t (let* ((fp (cat dir "/dv_fifo.pipe"))
+                           (_rm (sh/rm-rf fp))
+                           (rmk (sh/exec-cmd (list mkf fp) ""))
+                           (rf (if (fx= (at rmk 0) 0) (sh/exec-cmd (list tmo "5" ebin "diff-ops" fp) "") (vec 1 "" "mkfifo failed")))
+                           (_rm2 (sh/rm-rf fp)))
+                      (if (and (fx= (at rf 0) 1) (s/contains (at rf 2) "cannot open"))
+                        0
+                        (progn (print-err (cat "[FAIL] speech diff-ops FIFO probe rc=" (str (at rf 0)))) 1)))))))
+      (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 (fx+ f4 (fx+ fg ff)))))))
+
+  ;; Replace one source path with a scratch mutant copy inside srcs for a 0xA5 poison canary build.
+  (def- swap-src ((srcs (list str)) (orig str) (mut str)) -> (list str)
+    (if (null srcs)
+      nil
+      (cons (if (equal (car srcs) orig) mut (car srcs))
+            (swap-src (cdr srcs) orig mut))))
+
+  ;; Compile one 1-line mutant of orig-path replacing pat with repl at -O0 and confirm diff-ops fails with needle.
+  (def- check-one-poison-canary ((cl str) (harness str) (rt-obj str) (orig str) (pat str) (repl str)
+                                 (tag str) (needle str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (read-file orig))
+           (pos (string-find src pat 0)))
+      (if (fx< pos 0)
+        (progn (print-err (cat "[FAIL] speech 0xA5 poison canary " (cat tag ": pattern not found"))) 1)
+        (let* ((mut (cat dir (cat "/mut_" (cat tag ".c"))))
+               (body (bytes-concat (list (sub src 0 pos) repl (sub src (fx+ pos (len pat)) (len src)))))
+               (_w (write-file mut body))
+               (pbin (cat dir (cat "/speech_e2e_poison_" tag)))
+               (aux (aux-objs cl "-O0" nil dir (cat "p_" tag)))
+               (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
+               (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_SPEECH_WB_BRIDGE"))
+               (lflags (append (tc/host-link-libs) (list "-lm")))
+               (srcs (swap-src (hosted-c-srcs) orig mut))
+               (cb (if (null aux) (vec 1 "" "aux")
+                     (sh/exec-cmd (cons cl (append base (append defs (cons rt-obj (cons harness (append srcs (append aux (append lflags (list "-o" pbin))))))))) ""))))
+          (if (not (fx= (at cb 0) 0))
+            (progn (print-err (cat "[FAIL] speech 0xA5 poison canary build " (cat tag (cat ": " (at cb 2))))) 1)
+            (let ((rp (sh/exec-cmd (list pbin "diff-ops" (cat dir "/diff_vectors.txt")) "")))
+              (if (and (fx= (at rp 0) 1) (s/contains (at rp 2) needle))
+                0
+                (progn (print-err (cat "[FAIL] speech 0xA5 poison canary " (cat tag (cat " rc=" (cat (str (at rp 0)) (cat " err=" (at rp 2))))))) 1))))))))
+
+  ;; Verify both 0xA5 poisoning paths: LOGIT_RULES mask fill (ampk_whisper.c) and r2 arena fill (ampk_ops_speech.c RELU).
+  (def- run-poison-canaries ((cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (fx+ (check-one-poison-canary cl harness rt-obj whisper-c
+                                  "if (st != AMPK_WPG_HDR_DONE && st != AMPK_WPG_SAMPLED) {\n        AMPK_MEMSET(mask, 0, mask_bytes);\n        return AMPK_OK;\n    }"
+                                  "if (st != AMPK_WPG_HDR_DONE && st != AMPK_WPG_SAMPLED) { return AMPK_OK; }"
+                                  "mask" "got 0xa5 want 0x00" dir)
+         (check-one-poison-canary cl harness rt-obj ops-c
+                                  "y[j] = ampk_relu_f32(xv);"
+                                  "if (xv > 0.0f) y[j] = xv;"
+                                  "r2" "got 0xa5a5a5a5 want 0x00000000" dir)))
+
+  ;; Run diff-ops (plus negative/FIFO/hostile-bounds/0xA5-poison-canary checks), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
+  (def run-core-checks ((dir str) (ebin str) (eubin str) (egbin str)
+                        (has-gcc bool) (is-linux bool) (cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str))
+    -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
     (let* ((dv (cat dir "/diff_vectors.txt"))
-           (trunc (cat dir "/diff_vectors_trunc.txt"))
-           (_ (write-file trunc "COUNT 67\n"))
-           (rt (sh/exec-cmd (list dbin "diff-ops" trunc) ""))
-           (tok (if (and (fx= (at rt 0) 1) (s/contains (at rt 2) "truncated"))
-                  t
-                  (progn (print-err (cat "[FAIL] speech diff-ops truncated COUNT 67 expected rc=1 + diagnostic, got rc="
-                                         (cat (str (at rt 0)) (cat ": " (at rt 2)))))
-                         nil)))
-           (rd1 (run-pass "speech diff-ops clang" (list dbin "diff-ops" dv)))
-           (rd2 (run-pass "speech diff-ops ubsan" (list dubin "diff-ops" dv)))
-           (rd3 (if has-gcc (run-pass "speech diff-ops gcc" (list dgbin "diff-ops" dv)) (cons t "")))
-           (_p1 (if (and tok (car rd1) (car rd2) (car rd3)) (print (cdr rd1)) nil))
+           (fneg (run-diff-negatives eubin dir))
+           (fpoi (run-poison-canaries cl harness rt-obj whisper-c ops-c dir))
+           (rd1 (run-pass "speech diff-ops clang" (list ebin "diff-ops" dv)))
+           (rd2 (run-pass "speech diff-ops ubsan" (list eubin "diff-ops" dv)))
+           (rd3 (if has-gcc (run-pass "speech diff-ops gcc" (list egbin "diff-ops" dv)) (cons t "")))
+           (_p1 (if (and (fx= (tc/fails-of fneg) 0) (fx= fpoi 0) (car rd1) (car rd2) (car rd3)) (print (cdr rd1)) nil))
            (st-args (list "whisper-state" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/whisper_multi_q8kv.ampk")
                           (cat dir "/whisper_30s.ampk") (cat dir "/whisper_enc_fault.ampk")
                           (cat dir "/bad_wmeta_1.ampk") (cat dir "/bad_wmeta_2.ampk") (cat dir "/bad_wmeta_3.ampk")
@@ -472,7 +526,7 @@
            (fv2 (check-field "vad-e2e ubsan" (list eubin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig))
            (fv3 (if has-gcc (check-field "vad-e2e gcc" (list egbin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig) 0))
            (sk-alloc (if is-linux 0 (tc/skip "speech VAD zero-alloc: GNU ld --wrap unavailable on this OS")))
-           (fails (fx+ (fx+ (if tok 0 1) (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1))))
+           (fails (fx+ (fx+ (fx+ fneg fpoi) (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1))))
                        (fx+ (fx+ (if (car rs1) 0 1) (if (car rs2) 0 1))
                             (fx+ (fx+ (if (car rv1) 0 1) (if vhot-ok 0 1)) (fx+ fv2 fv3))))))
       (if (and (car rv1) vhot-ok (fx= fv2 0) (fx= fv3 0))
@@ -492,29 +546,11 @@
                                   (fx+ (tc/skip "speech wasm32 E2E: no C compiler")
                                        (tc/skip "speech alien ffi e2e: no C compiler")))))))))
 
-  ;; Fallback when host Alien native object link is unsupported: keep pure-C diff-ops (incl. COUNT 67 truncation)
-  ;; running and emit explicit [SKIP] lines only for hosted-Alien-dependent families (AArch64 and Wasm still run).
-  (def run-native-no-alien-obj ((cl str) (gcc-opt (? str)) (harness str) (dir str) (r-ao i64)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((d-cl (build-speech-diff-only cl "-O2" nil harness dir "clang"))
-           (d-ub (build-speech-diff-only cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") harness dir "ubsan"))
-           (d-gc (if (null gcc-opt) (cons nil "") (build-speech-diff-only gcc-opt "-O2" nil harness dir "gcc")))
-           (dv (cat dir "/diff_vectors.txt"))
-           (trunc (cat dir "/diff_vectors_trunc.txt"))
-           (_ (write-file trunc "COUNT 67\n"))
-           (fd (if (or (not (car d-cl)) (not (car d-ub)) (and (not (null gcc-opt)) (not (car d-gc))))
-                 1
-                 (let* ((rt (sh/exec-cmd (list (cdr d-cl) "diff-ops" trunc) ""))
-                        (tok (if (and (fx= (at rt 0) 1) (s/contains (at rt 2) "truncated"))
-                               t
-                               (progn (print-err (cat "[FAIL] speech diff-ops truncated COUNT 67 expected rc=1 + diagnostic, got rc="
-                                                      (cat (str (at rt 0)) (cat ": " (at rt 2)))))
-                                      nil)))
-                        (rd1 (run-pass "speech diff-ops clang" (list (cdr d-cl) "diff-ops" dv)))
-                        (rd2 (run-pass "speech diff-ops ubsan" (list (cdr d-ub) "diff-ops" dv)))
-                        (rd3 (if (null gcc-opt) (cons t "") (run-pass "speech diff-ops gcc" (list (cdr d-gc) "diff-ops" dv)))))
-                   (if (and tok (car rd1) (car rd2) (car rd3)) (progn (print (cdr rd1)) 0) 1))))
-           (sk-gcc (if (null gcc-opt) (tc/skip "speech GCC-O2 parity: gcc not found") 0))
-           (sk (fx+ (tc/skip "whisper-state: unsupported host target for Alien native object link")
-                    (fx+ (tc/skip "speech Silero VAD E2E: unsupported host target for Alien native object link")
-                         (tc/skip "speech alien ffi e2e: unsupported host target for Alien native object link")))))
-      (fx+ r-ao (fx+ fd (fx+ sk-gcc sk))))))
+  ;; Fallback when host Alien native object link is unsupported: emit explicit [SKIP] lines for hosted-Alien-dependent
+  ;; families while keeping AArch64 and Wasm checks running.
+  (def run-native-no-alien-obj ((r-ao i64)) -> i64 !io
+    (fx+ r-ao
+         (fx+ (tc/skip "speech diff-ops: unsupported host target for Alien native object link")
+              (fx+ (tc/skip "whisper-state: unsupported host target for Alien native object link")
+                   (fx+ (tc/skip "speech Silero VAD E2E: unsupported host target for Alien native object link")
+                        (tc/skip "speech alien ffi e2e: unsupported host target for Alien native object link")))))))
