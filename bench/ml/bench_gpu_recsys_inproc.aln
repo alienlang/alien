@@ -60,8 +60,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Spawns the reference worker and connects to its socket; returns (proc . fd).
-(def- pt-start! ((py str) (sock str)) -> (pair i64 i64) (!io !net !exec !try)
-  (let* ((ph (proc-spawn (list py "bench/ml/bench_gpu_recsys_ref_pt.py" "--worker" sock)))
+(def- pt-start! ((py str) (ref-pt str) (sock str)) -> (pair i64 i64) (!io !net !exec !try)
+  (let* ((ph (proc-spawn (list py ref-pt "--worker" sock)))
          (line (strx/trim (proc-read-line ph))))
     (if (not (strx/starts-with line "READY "))
       (error (cat "PyTorch worker failed READY handshake: " line))
@@ -991,6 +991,7 @@
   (let* ((argv (sys-argv))
          (env-py (sh/getenv "ALIEN_BENCH_PY"))
          (py (flag-or argv "--py" (if (stringp env-py) env-py "python3")))
+         (ref-pt (flag-or argv "--ref-pt" "bench/ml/bench_gpu_recsys_ref_pt.py"))
          (reps (flag-int argv "--reps" 5))
          (iters (flag-int argv "--iters" 50))
          (rows (flag-int argv "--rows" 20000))
@@ -999,7 +1000,7 @@
          (reps (if parity-only 0 reps))
          (tmpdir (sh/mktemp-dir "bench-gpu-recsys-inproc"))
          (ctx (must-ok "open cuda ffi" (g/ffi-gpu-open "cuda" 0 0)))
-         (pt (pt-start! py (sh/path-join tmpdir "pt.sock")))
+         (pt (pt-start! py ref-pt (sh/path-join tmpdir "pt.sock")))
          (r (xa-try
               (lambda ()
                 (print (cat "=== GPU RecSys PLAN_RUN in-process FFI benchmark (reps " (str reps)
