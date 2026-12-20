@@ -1,0 +1,555 @@
+;;; lib/ml/ptx_verify_o2.aln -- Oracle 2 lowered-PTX structural, zero-.local, feature-floor, & CFG verifier.
+;;;
+;;; 100% pure (--caps none). Owns the authoritative 11-target (min-ptx-isa, max-smem-optin, sm) table
+;;; matching bench/verify/ml/PureAlnGpuProofs.lean targetMinPtxIsa, plus the full Oracle 2 lowered-PTX
+;;; structural & worklist CFG verifier (always including the full ml.ptx_parse parse).
+
+(module ml.ptx_verify_o2
+  (import ml.ptx_parse :as pp)
+  (export target-info verify-lowered-ptx-structure)
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Adds every key of ks to set map m.
+  (def- keys-into ((ks (list any)) (m any)) -> any (if (null ks) m (keys-into (cdr ks) (put m (car ks) t))))
+  ;; Returns the value of key k in association list al, or nil.
+  (def- sym-assoc ((k any) (al (list any))) -> any (cond ((null al) nil) ((eq k (car (car al))) (cdr (car al))) (t (sym-assoc k (cdr al)))))
+  ;; Normalizes the empty-commit tail: it only matters while data groups are in flight, and >= 16 drains any wait.
+  (def- norm-tail ((in i64) (tl i64)) -> i64 (if (or (fx= in 0) (fx> tl 16)) 16 tl))
+  ;; Returns (min-ptx-isa max-smem-optin sm-number) for a recognized sm_80+ target symbol, or nil.
+  ;; Matches bench/verify/ml/PureAlnGpuProofs.lean targetMinPtxIsa exactly.
+  (def target-info ((target any)) -> any
+    (sym-assoc target '((sm_80 70 166912 80) (sm_86 71 101376 86) (sm_89 78 101376 89) (sm_90 78 232448 90)
+                        (sm_90a 80 232448 90) (sm_100 86 232448 100) (sm_100a 86 232448 100) (sm_103 88 232448 103)
+                        (sm_103a 88 232448 103) (sm_100f 90 232448 100) (sm_120 87 101376 120))))
+
+  ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
+  (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
+    (if (if (fx> step 0) (fx>= i lim) (fx<= i lim)) i
+      (let ((b (byte s (if (fx> step 0) i (fx- i 1)))))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i step) lim step) i))))
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-s ((s str)) -> str (let* ((n (len s)) (lo (skip-ws s 0 n 1)) (hi (skip-ws s n 0 -1))) (if (fx>= lo hi) "" (sub s lo hi))))
+  ;; Splits one comment-stripped PTX line on ';' so multi-statement lines ("a; b;") validate every statement.
+  (def- split-semi ((line str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n) acc
+      (let ((sc (string-find line ";" pos)))
+        (if (fx< sc 0)
+          (let ((tail (trim-s (sub line pos n)))) (if (fx> (len tail) 0) (cons tail acc) acc))
+          (let* ((part (trim-s (sub line pos sc)))
+                 (stmt (cat part ";")))
+            (split-semi line (fx+ sc 1) n (cons stmt acc)))))))
+  ;; Splits PTX source into trimmed non-empty //-comment-stripped, ';'-split statement lines.
+  (def- split-ptx-lines ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx> pos n) (reverse acc)
+      (let* ((nl (string-find s "\n" pos)) (seg (sub s pos (if (fx< nl 0) n nl))) (cm (string-find seg "//" 0))
+             (line (trim-s (if (fx< cm 0) seg (sub seg 0 cm))))
+             (acc1 (if (fx> (len line) 0) (split-semi line 0 (len line) acc) acc)))
+        (if (fx< nl 0) (reverse acc1) (split-ptx-lines s (fx+ nl 1) n acc1)))))
+  ;; Returns t iff NUL byte occurs anywhere in s[i..n-1].
+  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
+  ;; Parses a non-negative decimal integer string, returning -1 on invalid input.
+  (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx= n 0) -1 acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (fx> acc 1000000000)) -1 (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+  ;; Scans forward to the end of a whitespace/semicolon-delimited PTX token.
+  (def- tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59)) i (tok-end s (fx+ i 1) n)))))
+  ;; Scans backward to the start of the trailing whitespace/comma-delimited token.
+  (def- scan-rev-arg ((s str) (i i64)) -> i64
+    (if (fx<= i 0) i (let ((b (byte s (fx- i 1)))) (if (or (fx= b 32) (fx= b 9) (fx= b 44)) i (scan-rev-arg s (fx- i 1))))))
+  ;; Extracts the 3rd comma-separated int operand of cp.async (cp-mode=t) or trailing int operand (cp-mode=nil).
+  (def- extract-int-arg ((body str) (cp-mode bool)) -> i64
+    (let* ((bn0 (len body)) (clean (if (and (fx> bn0 0) (fx= (byte body (fx- bn0 1)) 59)) (trim-s (sub body 0 (fx- bn0 1))) body)))
+      (if cp-mode
+        (let* ((c1 (string-find clean "," 0)) (c2 (if (fx< c1 0) -1 (string-find clean "," (fx+ c1 1)))))
+          (if (fx< c2 0) -1
+            (let* ((rest (trim-s (sub clean (fx+ c2 1) (len clean)))) (c3 (string-find rest "," 0))
+                   (seg (if (fx< c3 0) rest (trim-s (sub rest 0 c3)))))
+              (parse-uint seg 0 (len seg) 0))))
+        (let* ((bn (len clean)) (st (scan-rev-arg clean bn))) (parse-uint (sub clean st bn) 0 (fx- bn st) 0)))))
+  ;; Returns t iff s starts with prefix pfx.
+  (def- pfx-p ((s str) (pfx str)) -> bool (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
+  ;; Returns t iff string s equals some element of xs.
+  (def- str-in-p ((s str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-p s (cdr xs)))))
+  ;; Strict opcode roots (the text before the first '.'); unknown or bogus roots fail closed.
+  (def- ptx-roots () -> (list str)
+    '("ld" "ldu" "st" "mov" "cvt" "cvta" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl"
+      "shr" "setp" "selp" "set" "bra" "ret" "exit" "bar" "barrier" "cp" "mma" "ldmatrix" "stmatrix" "wgmma" "fence" "membar"
+      "mbarrier" "atom" "red" "shfl" "vote" "redux" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
+      "lg2" "sin" "cos" "tanh" "prmt" "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap"))
+  ;; Exact allowlist of PTX opcode modifiers: types, state spaces, rounding, comparison and reduction
+  ;; operators, memory semantics and scopes, cache hints, vector widths, and the async/MMA qualifiers.
+  (def- ptx-mod-list () -> (list str)
+    '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128" "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32"
+      "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0" "pred" "global" "shared" "shared::cta"
+      "shared::cluster" "param" "const" "generic" "to" "wide" "lo" "hi" "cc" "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "ftz"
+      "ftu" "sat" "satfinite" "rn_satfinite" "relu" "approx" "full" "NaN" "xorsign" "abs" "eq" "ne" "lt" "le" "gt" "ge" "ls" "hs"
+      "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan" "and" "or" "xor" "not" "add" "inc" "dec" "min" "max" "exch" "cas" "popc" "uni"
+      "up" "down" "bfly" "idx" "all" "any" "ballot" "finite" "infinite" "number" "notanumber" "normal" "subnormal" "relaxed"
+      "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio" "cta" "gpu" "sys" "gl" "cluster" "nc" "ca" "cg" "cs" "lu" "cv"
+      "wb" "wt" "L1::no_allocate" "L1::evict_last" "L1::evict_first" "L1::evict_normal" "L1::evict_unchanged" "L2::evict_last"
+      "L2::evict_first" "L2::evict_normal" "L2::64B" "L2::128B" "L2::256B" "L2::cache_hint" "v2" "v4" "v8" "async" "bulk" "tensor"
+      "tile" "im2col" "bulk_group" "commit_group" "wait_group" "wait_all" "read" "sync" "aligned" "mma_async" "fence" "proxy"
+      "alias" "mbarrier_init" "mbarrier::complete_tx::bytes" "multicast::cluster" "init" "arrive" "arrive_drop" "wait" "try_wait"
+      "test_wait" "parity" "expect_tx" "complete_tx" "pending_count" "inval" "noinc" "red" "row" "col" "sp" "sp::ordered_metadata"
+      "kind::f8f6f4" "trans" "m8n8" "m16n16" "x1" "x2" "x4" "prefetch" "reduce" "f8f6f4"))
+  ;; Splits a PTX opcode string on '.' into (root mod1 mod2 ...).
+  (def- split-op ((op str) (i i64) (acc (list str))) -> (list str)
+    (let ((d (string-find op "." i)))
+      (if (fx< d 0) (reverse (cons (sub op i (len op)) acc))
+        (split-op op (fx+ d 1) (cons (sub op i d) acc)))))
+  ;; Returns t iff any modifier in mods is "shared" or begins with "shared::".
+  (def- has-shared-mod-p ((mods (list str))) -> bool
+    (cond ((null mods) nil) ((or (equal (car mods) "shared") (pfx-p (car mods) "shared::")) t) (t (has-shared-mod-p (cdr mods)))))
+  ;; Returns t iff any modifier in mods starts with prefix pfx.
+  (def- has-pfx-mod-p ((mods (list str)) (pfx str)) -> bool
+    (cond ((null mods) nil) ((pfx-p (car mods) pfx) t) (t (has-pfx-mod-p (cdr mods) pfx))))
+  ;; Returns t iff every byte of s[j..n) is an ASCII digit.
+  (def- digits-rest-p ((s str) (j i64) (n i64)) -> bool
+    (cond ((fx>= j n) t) ((and (fx>= (byte s j) 48) (fx<= (byte s j) 57)) (digits-rest-p s (fx+ j 1) n)) (t nil)))
+  ;; Returns t iff s[i..n) is a non-empty run of ASCII digits.
+  (def- digits-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (digits-rest-p s i n)))
+  ;; Returns t iff m is an MMA shape modifier m<digits>n<digits>k<digits> or a tensor rank 1d..5d.
+  (def- shape-mod-p ((m str)) -> bool
+    (let* ((n (len m)) (np (string-find m "n" 0)) (kp (string-find m "k" 0)))
+      (or (and (fx= n 2) (fx= (byte m 1) 100) (fx>= (byte m 0) 49) (fx<= (byte m 0) 53))
+          (and (fx> n 0) (fx= (byte m 0) 109) (fx> np 1) (fx> kp (fx+ np 1)) (digits-p m 1 np) (digits-p m (fx+ np 1) kp)
+               (digits-p m (fx+ kp 1) n)))))
+  ;; Returns t iff modifier m is a memory address space or memory ordering qualifier.
+  (def- mem-mod-p ((m str)) -> bool
+    (or (pfx-p m "shared::")
+        (str-in-p m '("shared" "global" "local" "param" "const" "generic" "relaxed" "acquire" "release" "acq_rel" "sc"
+                      "volatile" "weak" "mmio"))))
+  ;; Returns t iff modifier m is legal on a mov instruction (types and vector widths only).
+  (def- mov-mod-p ((m str)) -> bool
+    (str-in-p m '("b8" "b16" "b32" "b64" "b128" "u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64"
+                  "f16" "f32" "f64" "pred" "f16x2" "bf16x2" "v2" "v4")))
+  ;; Returns t iff modifier m is legal on a cvt instruction (numeric/fp8/pack types and rounding/sat only; never b*).
+  (def- cvt-mod-p ((m str)) -> bool
+    (str-in-p m '("u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64" "f16" "bf16" "f32" "f64" "tf32" "f16x2" "bf16x2"
+                  "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0"
+                  "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "sat" "satfinite" "finite" "ftz" "ftu" "rn_satfinite" "relu")))
+  ;; Returns t iff root is an arithmetic, bitwise, comparison, or control opcode that forbids memory qualifiers.
+  (def- arith-ctrl-root-p ((root str)) -> bool
+    (str-in-p root '("add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl" "shr"
+                     "setp" "selp" "set" "bra" "ret" "exit" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "prmt"
+                     "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap")))
+  ;; Classifies a PTX modifier token into its semantic category for multiplicity and ordering checks.
+  (def- ptx-mod-cat ((m str)) -> sym
+    (cond
+      ((str-in-p m '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128"
+                     "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32" "e4m3" "e5m2" "e4m3x2" "e5m2x2"
+                     "e2m1" "e2m1x2" "e2m3" "e3m2" "ue8m0" "pred")) 'ty)
+      ((or (pfx-p m "shared::") (str-in-p m '("global" "shared" "param" "const" "generic" "local"))) 'space)
+      ((str-in-p m '("relaxed" "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio")) 'order)
+      ((str-in-p m '("cta" "gpu" "sys" "gl" "cluster")) 'scope)
+      ((str-in-p m '("rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "rn_satfinite" "approx" "full")) 'rnd)
+      ((str-in-p m '("v2" "v4" "v8")) 'vec)
+      ((str-in-p m '("ca" "cg" "cs" "lu" "cv" "wb" "wt" "nc")) 'cache)
+      ((str-in-p m '("eq" "ne" "lt" "le" "gt" "ge" "ls" "hs" "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan")) 'cmp)
+      ((str-in-p m '("row" "col")) 'layout)
+      (t 'other)))
+  ;; Per-opcode modifier category bounds (min-ty max-ty max-sp max-ord max-sc max-rnd max-vec max-cac max-cmp).
+  (def- ptx-op-limits ((root str)) -> (list i64)
+    (cond
+      ((equal root "mov") '(1 1 0 0 0 0 1 0 0))
+      ((equal root "cvt") '(2 2 0 0 0 1 0 0 0))
+      ((str-in-p root '("ld" "ldu" "st")) '(1 1 1 1 1 0 1 1 0))
+      ((str-in-p root '("atom" "red")) '(1 1 1 1 1 0 0 1 0))
+      ((equal root "fence") '(0 0 1 1 1 0 0 0 0))
+      ((equal root "membar") '(0 0 0 0 1 0 0 0 0))
+      ((equal root "cp") '(0 0 2 0 0 0 0 1 0))
+      ((equal root "setp") '(1 1 0 0 0 0 0 0 1))
+      ((equal root "set") '(2 2 0 0 0 0 0 0 1))
+      ((str-in-p root '("mma" "wgmma")) '(0 4 0 0 0 0 0 0 0))
+      ((str-in-p root '("ldmatrix" "stmatrix" "cvta")) '(1 1 1 0 0 0 0 0 0))
+      ((str-in-p root '("shfl" "vote" "redux")) '(1 1 0 0 0 0 0 0 0))
+      ((str-in-p root '("bar" "barrier" "mbarrier" "elect" "activemask" "nanosleep" "mapa" "setmaxnreg")) '(0 1 1 1 1 0 0 0 0))
+      (t '(1 1 0 0 0 1 0 0 0))))
+  ;; Scans modifiers in one linear pass checking allowlist, opcode kind, duplicate tokens, category caps, and legal order.
+  (def- ptx-mods-scan ((mods (list str)) (root str) (mset any) (kind sym) (seen any)
+                       (c-ty i64) (c-sp i64) (c-ord i64) (c-sc i64) (c-rnd i64) (c-vec i64) (c-cac i64) (c-cmp i64)
+                       (lim (list i64))) -> bool
+    (if (null mods)
+      (fx>= c-ty (nth 0 lim))
+      (let* ((m (car mods)) (c (ptx-mod-cat m))
+             (allow (and (or (has mset m) (shape-mod-p m))
+                         (cond ((eq kind 'mov) (mov-mod-p m)) ((eq kind 'cvt) (cvt-mod-p m))
+                               ((eq kind 'no-mem) (not (mem-mod-p m))) (t t))))
+             (dup-bad (and (has seen m) (not (or (and (eq c 'ty) (fx> (nth 1 lim) 1))
+                                                 (and (eq c 'layout) (str-in-p root '("mma" "wgmma")))))))
+             (ord-bad (or (and (fx> c-ty 0) (not (eq c 'ty)))
+                          (and (eq c 'order) (or (fx> c-sc 0) (fx> c-sp 0) (fx> c-vec 0)))
+                          (and (eq c 'scope) (or (fx> c-sp 0) (fx> c-vec 0)))
+                          (and (or (eq c 'space) (eq c 'cache)) (fx> c-vec 0))))
+             (n-ty (if (eq c 'ty) (fx+ c-ty 1) c-ty)) (n-sp (if (eq c 'space) (fx+ c-sp 1) c-sp))
+             (n-ord (if (eq c 'order) (fx+ c-ord 1) c-ord)) (n-sc (if (eq c 'scope) (fx+ c-sc 1) c-sc))
+             (n-rnd (if (eq c 'rnd) (fx+ c-rnd 1) c-rnd)) (n-vec (if (eq c 'vec) (fx+ c-vec 1) c-vec))
+             (n-cac (if (eq c 'cache) (fx+ c-cac 1) c-cac)) (n-cmp (if (eq c 'cmp) (fx+ c-cmp 1) c-cmp)))
+        (and allow (not dup-bad) (not ord-bad)
+             (fx<= n-ty (nth 1 lim)) (fx<= n-sp (nth 2 lim)) (fx<= n-ord (nth 3 lim)) (fx<= n-sc (nth 4 lim))
+             (fx<= n-rnd (nth 5 lim)) (fx<= n-vec (nth 6 lim)) (fx<= n-cac (nth 7 lim)) (fx<= n-cmp (nth 8 lim))
+             (ptx-mods-scan (cdr mods) root mset kind (put seen m t)
+                            n-ty n-sp n-ord n-sc n-rnd n-vec n-cac n-cmp lim)))))
+  ;; Strict opcode + category-aware modifier check: rejects unknown roots/modifiers, duplicate categories,
+  ;; out-of-order modifiers, mov.release.*, cvt.*.b32, and memory qualifiers on arithmetic/control ops.
+  (def- ptx-op-parts-ok-p ((root str) (mods (list str)) (mset any)) -> bool
+    (and (str-in-p root (ptx-roots))
+         (cond ((equal root "bra") (or (null mods) (equal mods '("uni"))))
+               ((equal root "ret") (or (null mods) (equal mods '("uni"))))
+               ((str-in-p root '("exit" "trap")) (null mods))
+               (t (let ((kind (cond ((equal root "mov") 'mov) ((equal root "cvt") 'cvt)
+                                    ((arith-ctrl-root-p root) 'no-mem) (t 'any))))
+                    (ptx-mods-scan mods root mset kind (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root)))))))
+  ;; Feature floors from .version / .target: FP8 cvt (8.1, sm_89+), FP8 mma (8.4, sm_89+), stmatrix (7.8, sm_90+), wgmma (8.0, sm_90a).
+  (def- ptx-floor-err ((root str) (mods (list str)) (v i64) (tgt str) (sm i64)) -> any
+    (let ((fp8 (or (has-pfx-mod-p mods "e4m3") (has-pfx-mod-p mods "e5m2"))))
+      (cond ((and fp8 (equal root "cvt") (or (fx< v 81) (fx< sm 89))) "Oracle 2: FP8 cvt requires .version >= 8.1 and sm_89+")
+            ((and fp8 (equal root "mma") (or (fx< v 84) (fx< sm 89))) "Oracle 2: FP8 mma requires .version >= 8.4 and sm_89+")
+            ((and (equal root "stmatrix") (or (fx< v 78) (fx< sm 90)))
+             "Oracle 2: stmatrix requires .version >= 7.8 and sm_90+")
+            ((and (equal root "wgmma") (or (fx< v 80) (not (equal tgt "sm_90a"))))
+             "Oracle 2: wgmma requires .version >= 8.0 and .target sm_90a")
+            (t nil))))
+  ;; Returns t iff root/mods is an unmodeled cp.async variant (such as cp.async.bulk* or cp.async.mbarrier*).
+  (def- cp-unmodeled-p ((root str) (mods (list str))) -> bool
+    (and (equal root "cp") (str-in-p "async" mods)
+         (not (or (equal mods '("async" "commit_group")) (equal mods '("async" "wait_all")) (equal mods '("async" "wait_group"))
+                  (and (fx>= (length mods) 4) (equal (nth 0 mods) "async") (str-in-p (nth 1 mods) '("cg" "ca"))
+                       (has-shared-mod-p mods) (str-in-p "global" mods)
+                       (not (str-in-p "bulk" mods)) (not (has-pfx-mod-p mods "mbarrier")))))))
+
+  ;; Module header & per-entry body collector state for Oracle 2 Phase 1.
+  (struct PtxHdr (ver str) (vcode i64) (tgt str) (sm i64) (entry bool) (body bool) (depth i64)
+                 (reqntid any) (maxntid any) (cur (list any)) (entries (list any)))
+  ;; Immutable per-entry CFG context for Oracle 2 Phase 2 worklist fixpoint.
+  (struct PtxCfg (vcode i64) (tgt str) (sm i64) (mset any) (blks any) (lmap any) (nblks i64))
+  ;; Initial packed CFG dataflow state: (cp-u cp-in cp-tail wg-fenced proxy-ok wg-comm dirty-smem wg-pend mbar-dirty saw-wg).
+  (def- ptx-init-pack () -> (list any) (list 0 0 16 nil nil nil nil nil nil nil))
+  ;; Returns t iff packed state p has no uncommitted copies and no committed cp.async groups in flight.
+  (def- pack-drained-p ((p any)) -> bool (and (fx= (nth 0 p) 0) (fx= (nth 1 p) 0)))
+  ;; Replaces cp.async triple (u saturated to 0/1, in capped at 17, normalized tail) in packed state p.
+  (def- pack-cp ((p any) (u i64) (in i64) (tl i64)) -> (list any)
+    (let ((u1 (if (fx> u 0) 1 0)) (in1 (if (fx> in 16) 17 in)))
+      (cons u1 (cons in1 (cons (norm-tail in1 tl) (cdr (cdr (cdr p))))))))
+  ;; Replaces boolean flag at index idx (3..9) in packed state p.
+  (def- pack-set ((p any) (idx i64) (val bool)) -> (list any)
+    (if (fx= idx 0) (cons val (cdr p)) (cons (car p) (pack-set (cdr p) (fx- idx 1) val))))
+  ;; Joins two packed states: max counts, min tail, safe flags only when safe on both paths, unsafe flags on either.
+  (def- pack-join ((a any) (b any)) -> (list any)
+    (list (imax (nth 0 a) (nth 0 b)) (imax (nth 1 a) (nth 1 b)) (imin (nth 2 a) (nth 2 b)) (and (nth 3 a) (nth 3 b))
+          (and (nth 4 a) (nth 4 b)) (and (nth 5 a) (nth 5 b)) (or (nth 6 a) (nth 6 b)) (or (nth 7 a) (nth 7 b))
+          (or (nth 8 a) (nth 8 b)) (or (nth 9 a) (nth 9 b))))
+  ;; Returns t iff packed state p is covered by h (every count, tail, and flag <= h in the dataflow lattice).
+  (def- pack-le-p ((p any) (h any)) -> bool
+    (and (fx<= (nth 0 p) (nth 0 h)) (fx<= (nth 1 p) (nth 1 h)) (fx>= (nth 2 p) (nth 2 h)) (or (not (nth 3 h)) (nth 3 p))
+         (or (not (nth 4 h)) (nth 4 p)) (or (not (nth 5 h)) (nth 5 p)) (or (nth 6 h) (not (nth 6 p))) (or (nth 7 h) (not (nth 7 p)))
+         (or (nth 8 h) (not (nth 8 p))) (or (nth 9 h) (not (nth 9 p)))))
+  ;; Widens growing cp-in to 17 (top) and shrinking cp-tail to 0 after 3 visits so dynamic prologue loops converge.
+  (def- pack-widen ((old any) (j any) (vc i64)) -> (list any)
+    (if (fx< vc 3) j
+      (let ((in1 (if (fx> (nth 1 j) (nth 1 old)) 17 (nth 1 j)))
+            (tl1 (if (fx< (nth 2 j) (nth 2 old)) 0 (nth 2 j))))
+        (pack-cp j (nth 0 j) in1 tl1))))
+  ;; Applies cp.async issue / commit_group / wait_group N / wait_all to packed state p.
+  (def- ptx-cp-step ((op str) (mods (list str)) (body str) (p any)) -> (pair sym any)
+    (let ((u (nth 0 p)) (in (nth 1 p)) (tl (nth 2 p)) (wn (extract-int-arg body nil)) (w (extract-int-arg body t)))
+      (cond ((equal op "cp.async.commit_group") (cons 'ok (if (fx> u 0) (pack-cp p 0 (fx+ in 1) 0) (pack-cp p 0 in (fx+ tl 1)))))
+            ((equal op "cp.async.wait_all") (cons 'ok (pack-cp p 0 0 0)))
+            ((and (equal op "cp.async.wait_group") (or (fx< wn 0) (fx> wn 16)))
+             (cons 'err (cat "Oracle 2: malformed cp.async.wait_group: " body)))
+            ((equal op "cp.async.wait_group") (cons 'ok (pack-cp p u (if (or (fx= wn 0) (fx>= tl wn)) 0 (imin in (fx- wn tl))) tl)))
+            ((and (fx>= (length mods) 2) (str-in-p (nth 1 mods) '("cg" "ca")))
+             (if (if (equal (nth 1 mods) "cg") (fx= w 16) (or (fx= w 4) (fx= w 8) (fx= w 16)))
+               (cons 'ok (pack-cp p 1 in 0))
+               (cons 'err (cat "Oracle 2: invalid cp.async byte width: " body))))
+            (t (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op))))))
+  ;; Returns t iff fence.proxy.async modifiers cover shared-memory async proxy (bare, shared::cta, shared::cluster, or generic).
+  (def- async-smem-proxy-p ((mods (list str))) -> bool
+    (or (equal mods '("proxy" "async")) (str-in-p "shared::cta" mods)
+        (str-in-p "shared::cluster" mods) (str-in-p "generic" mods)))
+  ;; Checks proxy-fence, WGMMA fence/commit/wait, stmatrix/shared writes, and mbarrier-init/cluster ordering.
+  (def- ptx-order-step ((op str) (root str) (mods (list str)) (body str) (p any)) -> (pair sym any)
+    (cond
+      ((or (and (str-in-p root '("st" "atom" "red")) (has-shared-mod-p mods)) (equal root "stmatrix"))
+       (if (not (pack-drained-p p)) (cons 'err "Oracle 2: ordering violation: shared write/RMW before cp.async drain")
+         (cons 'ok (pack-set (pack-set p 6 t) 4 nil))))
+      ((and (pfx-p op "fence.proxy.async") (async-smem-proxy-p mods) (nth 9 p) (not (nth 6 p)) (or (nth 7 p) (not (nth 4 p))))
+       (cons 'err "Oracle 2: ordering violation: fence.proxy.async placed after wgmma.mma_async"))
+      ((and (pfx-p op "fence.proxy.async") (async-smem-proxy-p mods)) (cons 'ok (pack-set (pack-set p 6 nil) 4 t)))
+      ((pfx-p op "wgmma.fence.sync.aligned") (cons 'ok (pack-set p 3 t)))
+      ((and (pfx-p op "wgmma.mma_async") (not (nth 3 p)))
+       (cons 'err "Oracle 2: ordering violation: wgmma.fence.sync.aligned must precede wgmma.mma_async"))
+      ((and (pfx-p op "wgmma.mma_async") (nth 6 p))
+       (cons 'err "Oracle 2: ordering violation: fence.proxy.async must precede wgmma.mma_async after st.shared"))
+      ((pfx-p op "wgmma.mma_async") (cons 'ok (pack-set (pack-set (pack-set p 9 t) 7 t) 5 nil)))
+      ((pfx-p op "wgmma.commit_group") (cons 'ok (pack-set p 5 t)))
+      ((pfx-p op "wgmma.wait_group")
+       (cons 'ok (if (and (fx= (extract-int-arg body nil) 0) (nth 5 p)) (pack-set p 7 nil) p)))
+      ((pfx-p op "mbarrier.init") (cons 'ok (pack-set p 8 t)))
+      ((pfx-p op "fence.mbarrier_init.release.cluster") (cons 'ok (pack-set p 8 nil)))
+      ((and (or (pfx-p op "barrier.cluster.arrive") (pfx-p op "mapa.shared::cluster")) (nth 8 p))
+       (cons 'err "Oracle 2: ordering violation: fence.mbarrier_init.release.cluster must precede cluster barrier"))
+      (t (cons 'ok p))))
+  ;; Joins a predicated instruction outcome r with unexecuted state p (predicated issues stay pending; predicated drains clear nothing).
+  (def- ptx-pred-pack ((pred bool) (p any) (r any)) -> (pair sym any)
+    (if (and pred (eq (car r) 'ok)) (cons 'ok (pack-join p (cdr r))) r))
+  ;; Steps one parsed block instruction list (pred body op root mods) from state p, returning (ok p-out . succs) or (err msg).
+  (def- cfg-step-insns ((insns (list any)) (fall i64) (cfg PtxCfg) (p any)) -> (pair sym any)
+    (if (null insns)
+      (cons 'ok (cons p (list fall)))
+      (let* ((in (car insns)) (pred (nth 0 in)) (body (nth 1 in)) (op (nth 2 in)) (root (nth 3 in)) (mods (nth 4 in))
+             (drained (pack-drained-p p)))
+        (cond
+          ((equal root "bra")
+           (let* ((rest (trim-s (sub body (tok-end body 0 (len body)) (len body))))
+                  (lbl (sub rest 0 (tok-end rest 0 (len rest))))
+                  (tbid (get-or (ptxcfg-lmap cfg) lbl -1)))
+             (cond ((fx= (len lbl) 0) (cons 'err "Oracle 2: malformed bra"))
+                   ((fx< tbid 0) (cons 'err (cat "Oracle 2: undefined branch target: " lbl)))
+                   (t (cons 'ok (cons p (if pred (list tbid fall) (list tbid))))))))
+          ((str-in-p root '("ret" "exit"))
+           (cond ((not drained) (cons 'err (cat "Oracle 2: unbalanced cp.async before " root)))
+                 ((nth 7 p) (cons 'err (cat "Oracle 2: ordering violation: undrained wgmma before " root)))
+                 (t (cons 'ok (cons p (if pred (list fall) nil))))))
+          ((equal root "trap") (cons 'ok (cons p (if pred (list fall) nil))))
+          ((and (equal root "cp") (str-in-p "async" mods))
+           (let ((r (ptx-pred-pack pred p (ptx-cp-step op mods body p))))
+             (if (eq (car r) 'ok) (cfg-step-insns (cdr insns) fall cfg (cdr r)) r)))
+          ((and (or (and (str-in-p root '("ld" "ldu")) (has-shared-mod-p mods)) (equal root "ldmatrix")) (not drained))
+           (cons 'err "Oracle 2: ordering violation: shared load before cp.async drain"))
+          ((and (str-in-p root '("bar" "barrier")) (or (str-in-p "sync" mods) (str-in-p "red" mods)) (not drained))
+           (cons 'err "Oracle 2: ordering violation: undrained cp.async before barrier"))
+          (t (let ((r (ptx-pred-pack pred p (ptx-order-step op root mods body p))))
+               (if (eq (car r) 'ok) (cfg-step-insns (cdr insns) fall cfg (cdr r)) r)))))))
+  ;; Propagates p-out to successors succs, updating in-st/visits/worklist or failing on undrained exit fallthrough.
+  (def- cfg-prop ((succs (list i64)) (p-out any) (cfg PtxCfg) (in-st any) (vis any) (wl (list i64)) (in-wl any)) -> (pair sym any)
+    (if (null succs)
+      (cons 'ok (list in-st vis wl in-wl))
+      (let ((sb (car succs)))
+        (if (or (fx< sb 0) (not (has (ptxcfg-blks cfg) sb)))
+          (cond ((not (pack-drained-p p-out)) (cons 'err "Oracle 2: unbalanced cp.async at exit"))
+                ((nth 7 p-out) (cons 'err "Oracle 2: undrained wgmma at exit"))
+                (t (cfg-prop (cdr succs) p-out cfg in-st vis wl in-wl)))
+          (let ((old (get-or in-st sb nil)))
+            (cond
+              ((null old)
+               (cfg-prop (cdr succs) p-out cfg (put in-st sb p-out) vis (if (has in-wl sb) wl (cons sb wl)) (put in-wl sb t)))
+              (t (let ((j (pack-join old p-out)))
+                   (if (pack-le-p j old)
+                     (cfg-prop (cdr succs) p-out cfg in-st vis wl in-wl)
+                     (let* ((vc (fx+ (get-or vis sb 0) 1)) (jw (pack-widen old j vc)))
+                       (cfg-prop (cdr succs) p-out cfg (put in-st sb jw) (put vis sb vc)
+                                 (if (has in-wl sb) wl (cons sb wl)) (put in-wl sb t))))))))))))
+  ;; Bounded worklist CFG fixpoint over all reachable blocks of one .entry body.
+  (def- cfg-worklist ((cfg PtxCfg) (in-st any) (vis any) (wl (list i64)) (in-wl any) (fuel i64)) -> (pair sym any)
+    (cond ((null wl) (cons 'ok t))
+          ((fx<= fuel 0) (cons 'err "Oracle 2: CFG fixpoint did not converge"))
+          (t (let* ((b (car wl)) (blk (get (ptxcfg-blks cfg) b))
+                    (rs (cfg-step-insns (car blk) (cdr blk) cfg (get in-st b))))
+               (if (not (eq (car rs) 'ok)) rs
+                 (let ((rp (cfg-prop (cdr (cdr rs)) (car (cdr rs)) cfg in-st vis (cdr wl) (map-del in-wl b))))
+                   (if (not (eq (car rp) 'ok)) rp
+                     (let ((st (cdr rp)))
+                       (cfg-worklist cfg (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (fx- fuel 1))))))))))
+  ;; Counts top-level comma-separated non-empty operands in s[i..n) outside '{...}', returning -1 on malformed syntax.
+  (def- count-ops-go ((s str) (i i64) (n i64) (dep i64) (has-ch bool) (cnt i64)) -> i64
+    (if (fx>= i n) (if (or (not (fx= dep 0)) (not has-ch)) -1 (fx+ cnt 1))
+      (let ((b (byte s i)))
+        (cond ((fx= b 123) (count-ops-go s (fx+ i 1) n (fx+ dep 1) t cnt))
+              ((fx= b 125) (if (fx<= dep 0) -1 (count-ops-go s (fx+ i 1) n (fx- dep 1) t cnt)))
+              ((and (fx= b 44) (fx= dep 0)) (if (not has-ch) -1 (count-ops-go s (fx+ i 1) n 0 nil (fx+ cnt 1))))
+              ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (count-ops-go s (fx+ i 1) n dep has-ch cnt))
+              (t (count-ops-go s (fx+ i 1) n dep t cnt))))))
+  ;; Returns top-level operand count of semicolon-terminated instruction body after opcode end oe, or -1 if malformed.
+  (def- ptx-op-count ((body str) (oe i64)) -> i64
+    (let ((bn (len body)))
+      (if (or (fx<= bn 0) (not (fx= (byte body (fx- bn 1)) 59))) -1
+        (let ((rest (trim-s (sub body oe (fx- bn 1)))))
+          (if (fx= (len rest) 0) 0 (count-ops-go rest 0 (len rest) 0 nil 0))))))
+  ;; Minimum required operand count for a validated PTX opcode (rejects operandless ld/st/mov/add/bra/etc.).
+  (def- ptx-min-ops ((root str) (mods (list str)) (op str)) -> i64
+    (cond
+      ((str-in-p root '("ret" "exit" "trap" "fence" "membar")) 0)
+      ((equal root "cp")
+       (cond ((or (equal op "cp.async.commit_group") (equal op "cp.async.wait_all")) 0)
+             ((equal op "cp.async.wait_group") 1) (t 3)))
+      ((equal root "wgmma")
+       (cond ((or (pfx-p op "wgmma.fence.") (pfx-p op "wgmma.commit_group.")) 0)
+             ((pfx-p op "wgmma.wait_group.") 1) (t 3)))
+      ((equal root "barrier") (if (str-in-p "cluster" mods) 0 1))
+      ((str-in-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
+      ((str-in-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
+                        "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "popc" "clz" "brev" "testp" "mapa")) 2)
+      ((str-in-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
+                        "copysign" "setp" "set" "atom" "vote" "redux")) 3)
+      ((str-in-p root '("mad" "fma" "selp" "prmt" "bfe" "lop3" "mma")) 4)
+      ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
+      ((equal root "bfi") 5) (t 1)))
+  ;; Builds basic blocks and label map for one .entry body while validating ALL instructions' opcodes,
+  ;; category-specific modifiers, operand counts, feature floors, and unmodeled cp.async variants.
+  (def- build-cfg-blocks ((items (list any)) (v i64) (tgt str) (sm i64) (mset any) (bid i64)
+                         (cur (list any)) (blks any) (lmap any) (has-lbl bool)) -> (pair sym any)
+    (if (null items)
+      (let* ((need (or (not (null cur)) (fx= bid 0) has-lbl))
+             (blks1 (if need (put blks bid (cons (reverse cur) -1)) blks))
+             (nblks (if need (fx+ bid 1) bid)))
+        (cons 'ok (make-ptxcfg v tgt sm mset blks1 lmap nblks)))
+      (let ((it (car items)))
+        (if (eq (car it) 'lbl)
+          (let ((nm (cdr it)))
+            (cond ((has lmap nm) (cons 'err (cat "Oracle 2: duplicate label: " nm)))
+                  ((null cur) (build-cfg-blocks (cdr items) v tgt sm mset bid nil blks (put lmap nm bid) t))
+                  (t (build-cfg-blocks (cdr items) v tgt sm mset (fx+ bid 1) nil (put blks bid (cons (reverse cur) (fx+ bid 1)))
+                                       (put lmap nm (fx+ bid 1)) t))))
+          (let* ((line (cdr it)) (pred (fx= (byte line 0) 64))
+                 (body (if pred (trim-s (sub line (tok-end line 0 (len line)) (len line))) line))
+                 (oe (tok-end body 0 (len body))) (op (sub body 0 oe)) (parts (split-op op 0 nil))
+                 (root (car parts)) (mods (cdr parts)) (fe (ptx-floor-err root mods v tgt sm))
+                 (nop (ptx-op-count body oe)))
+            (cond ((not (ptx-op-parts-ok-p root mods mset)) (cons 'err (cat "Oracle 2: unknown PTX opcode or modifier: " op)))
+                  ((fx< nop (ptx-min-ops root mods op)) (cons 'err (cat "Oracle 2: too few or malformed operands: " body)))
+                  ((not (null fe)) (cons 'err fe))
+                  ((cp-unmodeled-p root mods) (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op)))
+                  (t (let ((cur1 (cons (list pred body op root mods) cur)))
+                       (if (str-in-p root '("bra" "ret" "exit" "trap"))
+                         (build-cfg-blocks (cdr items) v tgt sm mset (fx+ bid 1) nil
+                                           (put blks bid (cons (reverse cur1) (fx+ bid 1))) lmap nil)
+                         (build-cfg-blocks (cdr items) v tgt sm mset bid cur1 blks lmap nil))))))))))
+  ;; Runs CFG construction + worklist fixpoint verification across every .entry body in entries.
+  (def- verify-entries-cfg ((entries (list any)) (v i64) (tgt str) (sm i64) (mset any)) -> (pair sym any)
+    (if (null entries) (cons 'ok t)
+      (let ((rb (build-cfg-blocks (car entries) v tgt sm mset 0 nil (map) (map) nil)))
+        (if (not (eq (car rb) 'ok)) rb
+          (let* ((cfg (cdr rb)) (fuel (imin 4096 (fx* (imax (ptxcfg-nblks cfg) 1) 16)))
+                 (rw (cfg-worklist cfg (put (map) 0 (ptx-init-pack)) (map) (list 0) (put (map) 0 t) fuel)))
+            (if (eq (car rw) 'ok) (verify-entries-cfg (cdr entries) v tgt sm mset) rw))))))
+  ;; Parses a .version operand into its x10 code, or -1.
+  (def- version-code ((vs str)) -> i64
+    (let* ((dot (string-find vs "." 0)) (maj (if (fx> dot 0) (parse-uint (sub vs 0 dot) 0 dot 0) -1))
+           (ms (if (and (fx> dot 0) (fx< (fx+ dot 1) (len vs))) (sub vs (fx+ dot 1) (len vs)) "")) (mn (parse-uint ms 0 (len ms) 0)))
+      (if (or (fx< maj 0) (fx< mn 0) (fx>= mn 10)) -1 (fx+ (fx* maj 10) mn))))
+  ;; Returns t iff line matches directive name dir exactly or followed by ASCII space/tab.
+  (def- dir-match-p ((line str) (dir str)) -> bool
+    (let ((dl (len dir)) (ll (len line)))
+      (and (fx>= ll dl) (string-eq-at line 0 dir)
+           (or (fx= ll dl) (fx= (byte line dl) 32) (fx= (byte line dl) 9)))))
+  ;; Parses a comma-separated list of positive decimal integers strictly (rejects empty/zero/garbage); nil on error.
+  (def- parse-pos-ints-go ((s str) (pos i64) (n i64) (acc (list i64))) -> any
+    (let* ((c (string-find s "," pos)) (end (if (fx< c 0) n c))
+           (seg (trim-s (sub s pos end))) (v (parse-uint seg 0 (len seg) 0)))
+      (if (fx<= v 0) nil
+        (let ((acc1 (cons v acc)))
+          (if (fx< c 0) (reverse acc1) (parse-pos-ints-go s (fx+ c 1) n acc1))))))
+  ;; Parses non-empty comma-separated positive decimal integers from trimmed operand string s; nil on failure.
+  (def- parse-pos-ints ((s str)) -> any
+    (let ((t0 (trim-s s))) (if (fx= (len t0) 0) nil (parse-pos-ints-go t0 0 (len t0) nil))))
+  ;; Normalizes 1D/2D/3D positive .reqntid/.maxntid dims to (x y z) and enforces x<=1024, y<=1024, z<=64, x*y*z<=1024.
+  (def- ntid-dims ((ns any)) -> any
+    (if (or (null ns) (fx> (length ns) 3)) nil
+      (let ((x (nth 0 ns)) (y (if (fx>= (length ns) 2) (nth 1 ns) 1)) (z (if (fx= (length ns) 3) (nth 2 ns) 1)))
+        (if (and (fx> x 0) (fx<= x 1024) (fx> y 0) (fx<= y 1024) (fx> z 0) (fx<= z 64) (fx<= (fx* (fx* x y) z) 1024))
+          (list x y z) nil))))
+  ;; Returns t iff .reqntid dims req are componentwise and totally <= .maxntid dims mx (or either is absent).
+  (def- ntid-le-p ((req any) (mx any)) -> bool
+    (if (or (null req) (null mx)) t
+      (and (fx<= (nth 0 req) (nth 0 mx)) (fx<= (nth 1 req) (nth 1 mx)) (fx<= (nth 2 req) (nth 2 mx))
+           (fx<= (fx* (fx* (nth 0 req) (nth 1 req)) (nth 2 req)) (fx* (fx* (nth 0 mx) (nth 1 mx)) (nth 2 mx))))))
+  ;; Validates entry performance directives (.reqntid, .maxntid with CUDA bounds & cross-check, .maxnreg, etc.).
+  (def- ptx-entry-dir ((line str) (st PtxHdr)) -> any
+    (cond
+      ((dir-match-p line ".reqntid")
+       (let ((ds (ntid-dims (parse-pos-ints (sub line 8 (len line))))))
+         (if (and (ptxhdr-entry st) (null (ptxhdr-reqntid st)) (not (null ds)) (ntid-le-p ds (ptxhdr-maxntid st)))
+           (cons 'ok (ptxhdr-with-reqntid st ds)) (cons 'err (cat "Oracle 2: invalid or incompatible .reqntid: " line)))))
+      ((dir-match-p line ".maxntid")
+       (let ((ds (ntid-dims (parse-pos-ints (sub line 8 (len line))))))
+         (if (and (ptxhdr-entry st) (null (ptxhdr-maxntid st)) (not (null ds)) (ntid-le-p (ptxhdr-reqntid st) ds))
+           (cons 'ok (ptxhdr-with-maxntid st ds)) (cons 'err (cat "Oracle 2: invalid or incompatible .maxntid: " line)))))
+      ((or (dir-match-p line ".maxnreg") (dir-match-p line ".minnctapersm") (dir-match-p line ".maxclusterrank"))
+       (let* ((sp (tok-end line 0 (len line))) (ns (parse-pos-ints (sub line sp (len line)))))
+         (if (and (ptxhdr-entry st) (not (null ns)) (fx= (length ns) 1)) (cons 'ok st)
+           (cons 'err (cat "Oracle 2: invalid entry directive: " line)))))
+      (t nil)))
+  ;; Validates one module-scope header line (.extern .shared alignment, .version, .target, entry directives); nil when unrelated.
+  (def- ptx-header ((line str) (st PtxHdr)) -> any
+    (cond ((pfx-p line ".extern .shared")
+           (let* ((pos (string-find line ".align " 0)) (r (if (fx< pos 0) "" (trim-s (sub line (fx+ pos 7) (len line)))))
+                  (al (parse-uint (sub r 0 (tok-end r 0 (len r))) 0 (tok-end r 0 (len r)) 0)))
+             (if (or (fx= al 16) (fx= al 128) (fx= al 1024)) (cons 'ok st)
+               (cons 'err (cat "Oracle 2: .extern .shared .align must be 16, 128, or 1024: " line)))))
+          ((and (fx= (ptxhdr-depth st) 0) (pfx-p line ".version "))
+           (let* ((vs (trim-s (sub line 9 (len line)))) (vc (version-code vs)))
+             (if (fx< vc 70) (cons 'err (cat "Oracle 2: invalid .version (< 7.0): " vs))
+               (cons 'ok (ptxhdr-with-vcode (ptxhdr-with-ver st vs) vc)))))
+          ((and (fx= (ptxhdr-depth st) 0) (pfx-p line ".target "))
+           (let* ((ts (trim-s (sub line 8 (len line)))) (ti (target-info (sym ts))))
+             (if (null ti) (cons 'err (cat "Oracle 2: invalid .target: " ts))
+               (cons 'ok (ptxhdr-with-sm (ptxhdr-with-tgt st ts) (nth 2 ti))))))
+          ((fx= (ptxhdr-depth st) 0) (ptx-entry-dir line st))
+          (t nil)))
+  ;; Scans all stripped PTX lines to validate module headers, zero .local, braces, and collect per-.entry items.
+  (def- scan-ptx ((lines (list str)) (st PtxHdr)) -> (pair sym any)
+    (if (null lines) (cons 'ok st)
+      (let* ((line (car lines)) (d (ptxhdr-depth st)) (hr (ptx-header line st))
+             (r (cond ((fx>= (string-find line ".local" 0) 0) (cons 'err (cat "Oracle 2: PAG-1a .local is forbidden: " line)))
+                      ((not (null hr)) hr)
+                      ((and (fx= d 0) (or (pfx-p line ".visible .entry ") (pfx-p line ".entry ")))
+                       (let ((s0 (ptxhdr-with-maxntid (ptxhdr-with-reqntid (ptxhdr-with-entry st t) nil) nil)))
+                         (cons 'ok (if (fx= (byte line (fx- (len line) 1)) 123)
+                                     (ptxhdr-with-cur (ptxhdr-with-body (ptxhdr-with-depth s0 1) t) nil) s0))))
+                      ((equal line "{")
+                       (cons 'ok (let ((s1 (ptxhdr-with-body (ptxhdr-with-depth st (fx+ d 1)) t)))
+                                   (if (fx= d 0) (ptxhdr-with-cur s1 nil) s1))))
+                      ((equal line "}")
+                       (if (fx<= d 0) (cons 'err "Oracle 2: unmatched '}'")
+                         (let ((s1 (ptxhdr-with-depth st (fx- d 1))))
+                           (cons 'ok (if (fx= d 1)
+                                       (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (reverse (ptxhdr-cur s1)) (ptxhdr-entries s1))) nil)
+                                       s1)))))
+                      ((or (fx= d 0) (pfx-p line ".reg ") (pfx-p line ".shared ") (pfx-p line ".param ")
+                           (pfx-p line ".pragma ") (pfx-p line ".loc "))
+                       (cons 'ok st))
+                      ((fx= (byte line (fx- (len line) 1)) 58)
+                       (cons 'ok (ptxhdr-with-cur st (cons (cons 'lbl (trim-s (sub line 0 (fx- (len line) 1)))) (ptxhdr-cur st)))))
+                      (t (cons 'ok (ptxhdr-with-cur st (cons (cons 'ins line) (ptxhdr-cur st))))))))
+        (if (eq (car r) 'ok) (scan-ptx (cdr lines) (cdr r)) r))))
+  ;; Normalizes 1D/2D .maxntid/.reqntid directives to 3D for ml.ptx_parse and drops optional perf hints.
+  (def- ptx-parse-view ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((or (dir-match-p (car lines) ".minnctapersm") (dir-match-p (car lines) ".maxnreg")
+               (dir-match-p (car lines) ".maxclusterrank"))
+           (ptx-parse-view (cdr lines) acc))
+          ((or (dir-match-p (car lines) ".maxntid") (dir-match-p (car lines) ".reqntid"))
+           (let* ((ln (car lines)) (dir (sub ln 0 8)) (ns (parse-pos-ints (sub ln 8 (len ln))))
+                  (out (cond ((and (not (null ns)) (fx= (length ns) 1)) (cat dir " " (str (nth 0 ns)) ", 1, 1"))
+                             ((and (not (null ns)) (fx= (length ns) 2))
+                              (cat dir " " (str (nth 0 ns)) ", " (str (nth 1 ns)) ", 1"))
+                             (t ln))))
+             (ptx-parse-view (cdr lines) (cons out acc))))
+          (t (ptx-parse-view (cdr lines) (cons (car lines) acc)))))
+  ;; Oracle 2 structural PTX checker: zero .local, valid header/alignments/feature floors, category-aware
+  ;; opcode/modifier allowlist, worklist CFG fixpoint for cp.async drain and fence ordering (handling dynamic
+  ;; prologue loops while rejecting unsafe back-edges), and the full ml.ptx_parse validation on every module.
+  (def verify-lowered-ptx-structure ((ptx-text str)) -> (pair sym any)
+    (if (or (not (stringp ptx-text)) (fx= (len ptx-text) 0) (has-nul-p ptx-text 0 (len ptx-text)))
+      (cons 'err "Oracle 2: empty PTX text or embedded NUL byte")
+      (let* ((lines (split-ptx-lines ptx-text 0 (len ptx-text) nil))
+             (rs (scan-ptx lines (make-ptxhdr "" -1 "" 0 nil nil 0 nil nil nil nil)))
+             (st (cdr rs)))
+        (cond ((not (eq (car rs) 'ok)) rs)
+              ((or (fx< (ptxhdr-vcode st) 70) (fx= (len (ptxhdr-tgt st)) 0)) (cons 'err "Oracle 2: missing valid .version or .target"))
+              ((fx< (ptxhdr-vcode st) (car (target-info (sym (ptxhdr-tgt st)))))
+               (cons 'err (cat "Oracle 2: .version " (ptxhdr-ver st) " is below the PTX ISA floor of .target " (ptxhdr-tgt st))))
+              ((or (not (ptxhdr-entry st)) (not (ptxhdr-body st)) (not (fx= (ptxhdr-depth st) 0)))
+               (cons 'err "Oracle 2: missing .entry/body or unbalanced braces"))
+              (t (let ((rc (verify-entries-cfg (reverse (ptxhdr-entries st)) (ptxhdr-vcode st) (ptxhdr-tgt st)
+                                               (ptxhdr-sm st) (keys-into (ptx-mod-list) (map)))))
+                   (if (not (eq (car rc) 'ok)) rc
+                     (let ((pr (pp/ptx-parse (string-join (ptx-parse-view lines nil) "\n"))))
+                       (if (eq (car pr) 'ok) (cons 'ok (put (put (put (map) "version" (ptxhdr-ver st)) "target" (ptxhdr-tgt st)) "parsed" t))
+                         pr))))))))))
