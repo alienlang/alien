@@ -245,15 +245,16 @@ int main(void) {
     }
 
     run_p4_full_table_guard(sh);
+    /* P5: trapped-shell pre-map open failure preserves ADM_ERR_UNKNOWN_OUTCOME without quarantining edition. */
+    AdmDbHandle *d5 = NULL; int32_t w5 = 0;
+    sh->trapped = true;
+    CHECK(adm_db_open(sh, "r2_wb_db", 1, &d5, &w5, NULL) == ADM_ERR_UNKNOWN_OUTCOME && d5 == NULL, "P5 pre-map trap preserves error");
+    sh->trapped = false;
+    CHECK(adm_db_open(sh, "r2_wb_db", 1, &d5, &w5, NULL) == ADM_OK && d5 != NULL && w5 == 1 && adm_db_close(d5) == ADM_OK, "P5 edition not quarantined");
 
-    CHECK(adm_db_destroy(sh, "r2_wb_db") == ADM_OK, "destroy db");
-    CHECK(adm_shell_destroy(sh) == ADM_OK, "destroy shell");
-    rm_rf_tree(tmpdir);
-    free(g_resp);
-    if (g_fails == 0) {
-        printf("[PASS] r2_mmap_whitebox_test: %d checks passed\n", g_checks);
-        return 0;
-    }
+    CHECK(adm_db_destroy(sh, "r2_wb_db") == ADM_OK && adm_shell_destroy(sh) == ADM_OK, "destroy db & shell");
+    rm_rf_tree(tmpdir); free(g_resp);
+    if (g_fails == 0) { printf("[PASS] r2_mmap_whitebox_test: %d checks passed\n", g_checks); return 0; }
     fprintf(stderr, "[FAIL] r2_mmap_whitebox_test: %d of %d checks failed\n", g_fails, g_checks);
     return 1;
 }
