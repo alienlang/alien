@@ -149,7 +149,11 @@
   (let* (((v0 !i64-vec) (i64-vec-make 4 10))
          ((v1 !i64-vec) (dual-tvec-step! v0 5 7))
          ((v2 !i64-vec) (dual-tvec-step! v1 3 1))
-         (direct-ok (and (fx= (i64-vec-ref v2 1) 26) (fx= (dual-tvec-read v2 1 4) 30)))
+         (ch (gc-churn 0 0))
+         ((v3 !i64-vec) (dual-tvec-step! v2 2 2))
+         (bad-step (traps-p (lambda () (dual-tvec-step! (i64-vec-make 4 0) 1 -1))))
+         (bad-small (traps-p (lambda () (dual-tvec-step! (i64-vec-make 1 0) 1 1))))
+         (direct-ok (and (fx> ch 0) (fx= (i64-vec-ref v3 1) 30) (fx= (dual-tvec-read v3 1 4) 34) bad-step bad-small))
          (f (hide dual-tvec-read))
          (bad-v (traps-p (lambda () (funcall f (hide "not-vec") 1 2))))
          (bad-k (traps-p (lambda () (funcall f (i64-vec-make 4 0) (hide "bad") 2))))
@@ -161,15 +165,15 @@
          (time-ok (and (>= w0 0) (>= t0 0) (>= t1 t0))))
     (and direct-ok bad-v bad-k bad-d sw-ok time-ok)))
 
-;; Sweep all 32 `dst` alignment residues (`0..31`) on a single copy length to cover 32B AVX2 alignment edges.
+;; Sweep all 64 `dst` alignment residues (`0..63`) on a single copy length to cover 32B AVX2 & 64B AVX-512 edges.
 (def- test-nonov-res-one ((cnt i64) (d i64)) -> bool
   (cond
-    ((fx>= d 32) t)
-    ((test-nonov-one d (fxand (fx+ d 5) 31) cnt)
+    ((fx>= d 64) t)
+    ((test-nonov-one d (fxand (fx+ d 5) 63) cnt)
      (test-nonov-res-one cnt (fx+ d 1)))
     (t nil)))
 
-;; Sweep all 32 destination alignment residues across critical AVX2/AVX-512 copy boundary lengths.
+;; Sweep all 64 destination alignment residues across critical AVX2/AVX-512 copy boundary lengths.
 (def- test-nonov-residues ((xs (list i64))) -> bool
   (cond
     ((null xs) t)
@@ -179,7 +183,7 @@
 ;; Run all u8-vec-copy, arena/GC, shrink-wrap, dual-entry, and sys-time-ns regression checks.
 (def main () -> i64 (!try !io !actors)
   (let ((ok1 (and (test-nonov-sizes '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 48 63 64 65 96 127 128 129 192 255 256 257 287 288 289 384 511 512 513 575 576 577 1023 1024 1220 1537))
-                  (test-nonov-residues '(65 128 129 256 257 287 288 289 513))))
+                  (test-nonov-residues '(65 128 129 256 257 287 288 289 513 576 1220))))
         (ok2 (test-ov-sizes '(0 1 2 4 8 16 32 64 65 128 192 255 256 257 384 512 513 1024 1220)))
         (ok3 (test-zero-and-oob))
         (ok4 (test-arena-and-gc))

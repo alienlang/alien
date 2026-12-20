@@ -103,18 +103,18 @@
       "metrics": {
         "seg1220": {
           "iters": 20000,
-          "mib_per_sec": 50192.194,
+          "mib_per_sec": 56681.014,
           "ok_iters": 20000,
-          "ops_per_sec": 43139614.893,
-          "p50_us": 0.02,
-          "p95_us": 0.02,
-          "p99_us": 0.021
+          "ops_per_sec": 48716680.835,
+          "p50_us": 0.016,
+          "p95_us": 0.017,
+          "p99_us": 0.018
         },
         "seg64": {
           "iters": 20000,
-          "mib_per_sec": 4858.887,
+          "mib_per_sec": 5054.211,
           "ok_iters": 20000,
-          "ops_per_sec": 79608010.158,
+          "ops_per_sec": 82808191.386,
           "p50_us": 0.009,
           "p95_us": 0.009,
           "p99_us": 0.009
@@ -138,18 +138,18 @@
       "metrics": {
         "seg1220": {
           "iters": 20000,
-          "mib_per_sec": 54449.005,
+          "mib_per_sec": 53425.415,
           "ok_iters": 20000,
-          "ops_per_sec": 46798294.67,
+          "ops_per_sec": 45918531.342,
           "p50_us": 0.018,
           "p95_us": 0.019,
-          "p99_us": 0.019
+          "p99_us": 0.024
         },
         "seg64": {
           "iters": 20000,
-          "mib_per_sec": 5888.469,
+          "mib_per_sec": 5620.284,
           "ok_iters": 20000,
-          "ops_per_sec": 96476671.941,
+          "ops_per_sec": 92082727.122,
           "p50_us": 0.007,
           "p95_us": 0.007,
           "p99_us": 0.007
@@ -174,23 +174,23 @@
       "metrics": {
         "seg1220": {
           "iters": 20000,
-          "mib_per_sec": 53226.589,
+          "mib_per_sec": 52827.825,
           "ok_iters": 20000,
-          "ops_per_sec": 45747642.281,
+          "ops_per_sec": 45404909.633,
           "p50_us": 0.018,
           "p95_us": 0.018,
           "p99_us": 0.018
         },
         "seg64": {
           "iters": 20000,
-          "mib_per_sec": 4052.88,
+          "mib_per_sec": 4071.711,
           "ok_iters": 20000,
-          "ops_per_sec": 66402385.174,
+          "ops_per_sec": 66710918.242,
           "p50_us": 0.011,
           "p95_us": 0.012,
           "p99_us": 0.012
         },
-        "stripped_bytes": 377672
+        "stripped_bytes": 382392
       },
       "role": "ranked-loopback",
       "status": "ok"
