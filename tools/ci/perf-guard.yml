@@ -65,30 +65,9 @@ jobs:
           path: perf-guard-quick.json
           if-no-files-found: ignore
 
-  perf-guard-budget-diff:
-    name: Perf Guard v3 (budget tamper check)
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout with main history
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install host tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential
-
-      - name: Cold bootstrap and build runner
-        run: |
-          make bootstrap
-          NO_RENDER=1 make build/alien-run
-
-      - name: Verify budgets.json did not silently weaken against origin/main
-        run: ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --check-budget-diff origin/main
+  # Note: the base-controlled PR pre-push gate & budget tamper check lives in its own separate `pull_request_target`
+  # workflow template (`tools/ci/pre-push-gate.yml`) so GitHub always loads that workflow strictly from `main` and
+  # never mixes candidate code execution with trusted gate enforcement.
 
   perf-guard-full:
     name: Perf Guard v3 (full + heavy main/nightly gate)
