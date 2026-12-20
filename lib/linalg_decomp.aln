@@ -1120,13 +1120,13 @@
              (wy-wt-1row mp (vec-ref ycols p) wbuf (fx* p 260) rb rs rh jw))))
         (t wbuf))))
 
-  ;; Computes W = Y^T * M across all h rows in <= 256-row L2-resident chunks reusing one <= 532 KiB mp buffer.
+  ;; Computes W = Y^T * M across all h rows in <= 32-row L1/L2-resident chunks reusing one <= 66 KiB mp buffer (0 LOS mmap!).
   (def- wy-compute-yt-m ((m &f64-vec) (ycols (vec f64-vec)) (mp !f64-vec) (wbuf !f64-vec)
                          (rb i64) (nb i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
     (if (fx>= rb h)
       wbuf
       (let* ((rem (fx- h rb))
-             (rh (if (fx< rem 256) rem 256))
+             (rh (if (fx< rem 32) rem 32))
              ((mp1 !f64-vec) (wy-pack-strip m mp 0 rh (fx+ r0 rb) cs jw stride))
              ((w1 !f64-vec) (wy-ytm-chunk ycols mp1 wbuf 0 nb rb rh jw)))
         (wy-compute-yt-m m ycols mp1 w1 (fx+ rb rh) nb h r0 cs jw stride))))
@@ -1220,7 +1220,7 @@
          ycols zbuf (fx+ q 1) nb h r0 cs jw stride))
       (t m)))
 
-  ;; Strip-mines block reflector application across <= 256-col chunks reusing bounded (<= 532 KiB) mp/wbuf/zbuf scratch.
+  ;; Strip-mines block reflector application across <= 256-col chunks reusing bounded (<= 66 KiB) mp/wbuf/zbuf scratch.
   (def- wy-apply-strips ((m !f64-vec) (ycols (vec f64-vec)) (tmat f64-vec)
                          (wbuf !f64-vec) (zbuf !f64-vec) (mp-len i64)
                          (nb i64) (h i64) (r0 i64) (c0 i64) (s0 i64) (w i64) (stride i64) (trans-p bool)) -> !f64-vec
@@ -1238,12 +1238,12 @@
         (wy-apply-strips m1 ycols tmat w1 z1 mp-len nb h r0 c0 (fx+ s0 jw) w stride trans-p))))
 
   ;; Applies block reflector (I + Y * T^T * Y^T) if trans-p else (I + Y * T * Y^T) to flat M[r0..r0+h, c0..c0+w).
-  ;; Scratch is bounded by <= 532 KiB regardless of h so tall matrices up to 16M elements never overflow vector limits.
+  ;; Scratch is bounded by <= 66 KiB regardless of h so tall matrices stay L1/L2-resident with zero LOS page faults.
   (def- wy-apply-block ((m !f64-vec) (ycols (vec f64-vec)) (tmat f64-vec)
                         (nb i64) (h i64) (r0 i64) (c0 i64) (w i64) (stride i64) (trans-p bool)) -> !f64-vec
     (if (or (fx<= nb 0) (fx<= w 0) (fx<= h 0))
       m
-      (let* ((mp-rows (if (fx< h 256) h 256))
+      (let* ((mp-rows (if (fx< h 32) h 32))
              (mp-len (fx* mp-rows 260))
              (wz-len (fx* nb 260)))
         (wy-apply-strips m ycols tmat (f64-vec-make wz-len 0.0) (f64-vec-make wz-len 0.0)
