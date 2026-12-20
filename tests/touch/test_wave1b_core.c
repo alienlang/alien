@@ -2381,8 +2381,10 @@ static void test_measure(void) {
     CHECK_EQ(am_rd_i32(me.ammq_bytes + 24 + 12), AM_Q4_COORD_MAX);
     uint64_t tok = me.pending_token;
     AmMeasureEnvelope me1 = me;
-    /* wrong env gen -> AM_ERR_MEASURE_ENV, still pending */
+    /* wrong env gen -> AM_ERR_MEASURE_ENV, still pending (even when count also mismatches) */
     size_t n = build_ammr(&me1, 7, 0, 0);
+    CHECK_EQ(am_app_provide_measures(app, tok, g_ammr, n, &pe, &me), AM_ERR_MEASURE_ENV);
+    n = build_ammr(&me1, 7, 1, 0);
     CHECK_EQ(am_app_provide_measures(app, tok, g_ammr, n, &pe, &me), AM_ERR_MEASURE_ENV);
     CHECK_EQ(app->turn_state, AM_TURN_MEASURE);
     /* wrong token, missing req, wrong round */
