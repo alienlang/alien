@@ -32,7 +32,7 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` 
 - **`smp_entry.S`:** Xen PVH 32-bit entry, kernel page tables and long mode, real-mode AP trampoline at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and Ring-3 domain code.
 - **`smp_kernel.c`:** Freestanding glue for per-CPU GDT, TSS, and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler/shootdown orchestration, and the serial shell.
 - **`kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.aln`:** Rootless VMM with 64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, VirtIO 1.2 network device (`vmm_vnet.h` + `vnet_unit_test.aln`), and scripted wire client.
-- **`net_linux.c`, `leaf_bench.c`, `leaf_security_test.c`:** Linux socket baselines, direct-call leaf benchmark, and negative security parity probe across both twins.
+- **`net_linux.c`, `leaf_bench.c`, `leaf_security_test.aln`:** Linux socket baselines, direct-call leaf benchmark, and Pure-Alien negative security parity probe across both twins (with a thin C blob/trap shim [`leaf_security_shim.c`](../examples/alien_os/smp_net_x64/leaf_security_shim.c)).
 
 The guest links the exact same entry stubs and glue twice, once against the Alien-S blob (`smpnet-aos.elf`) and once against the C twin (`smpnet-c.elf`).
 
@@ -133,7 +133,7 @@ Its three-phase suite validates ARP edge cases, nine echo sizes (up to 1,472 B),
   - `sched 200 6 1000` passes on 1, 2, and 4 vCPUs (`dirty_traps == ticks - idle_ticks`, `flag_leaks = 0`), plus a 4-vCPU stress run of 16 domains at 200 us quantum interleaved with 192 TLB shootdowns (576 remote faults).
   - 24 back-to-back `shoot 1` and 12 `sched 1 2 50` runs on 4 vCPUs pinned to 2 host CPUs check fault publication, latched ticks, and AP stop handshakes; `shoot 32` passes on 2 and 4 vCPUs with `final_revoked=1`.
 - **Network & stdout atomicity:** Three-phase wire suite (405 checks) passes for both twins in `poll` and `notify` modes with identical reply digests, plus repeated `poll` (5x) and `notify` (3x) stability checks.
-- **Leaf edge & negative security parity (`leaf_security_test.c`):**
+- **Leaf edge & negative security parity (`leaf_security_test.aln`):**
   - Direct host probe checks `net_poll` with `budget <= 0`, strict CRLF `HTTP/1.0`/`HTTP/1.1` version parsing, malformed framed RPC `op == 1`, and the broadcast-MAC demux matrix across both twins for byte-identical net regions.
   - Hostile input matrix verifies retired-object non-resurrection, `INT64_MAX` saturation to `-1`, forged `cap_check` epochs (`-1`, `0`, `-5`, `INT64_MIN`), scaling overflow, short/negative lengths, corrupted used rings and 16-bit wraparound, bad device bring-up, `csum_fold` edges, corrupted scheduler state, and 22 inputs that must trap on `ud2` inside each twin's own code (`SIGILL` verified in child processes).
   - Seeded differential fuzzer executes 200,000 capability ops with table corruption and 50,000 mutated frame polls across both twins requiring byte-identical memory and results.

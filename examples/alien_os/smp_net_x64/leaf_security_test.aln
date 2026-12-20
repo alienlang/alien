@@ -1,0 +1,362 @@
+;;; Pure-Alien negative security parity probe and differential fuzzer comparing the
+;;; Typed Alien-S SMP+VirtIO-Net blob (smp-net-leaves.elf) against the C -O3 twin (net_c.o).
+
+(import leaf_security_abi :as a)
+(import leaf_security_groups :as g)
+
+;; Narrow an exact integer known to fit in a fixnum to i64.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
+
+;; Parse non-negative decimal integer from CLI string, defaulting to -1 on error or overflow.
+(def- parse-uint ((s str) (i i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i (len s))
+    (if any acc -1)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (if (fx> acc 100000000000000000)
+          -1
+          (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        -1))))
+
+;; Run one structured group on fresh memory for both implementations and verify byte-identical state.
+(def- run-group ((st int) (name str) (kind i64) (echo int) (elen i64)) -> bool (!io !ffi)
+  (let* ((f0 (a/state-fail st))
+         (b0 (a/bufs-new))
+         (b1 (a/bufs-new)))
+    (cond
+      ((fx= kind 0) (g/grp-objects st 0 b0) (g/grp-objects st 1 b1))
+      ((fx= kind 1) (g/grp-caps st 0 b0) (g/grp-caps st 1 b1))
+      ((fx= kind 2) (g/grp-pte st 0 b0) (g/grp-pte st 1 b1))
+      ((fx= kind 3) (g/grp-slices st 0 b0) (g/grp-slices st 1 b1))
+      ((fx= kind 4) (g/grp-rings st 0 b0 echo elen) (g/grp-rings st 1 b1 echo elen))
+      ((fx= kind 5) (g/grp-vnet st 0 b0) (g/grp-vnet st 1 b1))
+      ((fx= kind 6) (g/grp-sched st 0 b0) (g/grp-sched st 1 b1))
+      ((fx= kind 7) (g/grp-tlb st 0 b0) (g/grp-tlb st 1 b1))
+      (t            (g/grp-traps st 0 b0 echo elen) (g/grp-traps st 1 b1 echo elen)))
+    (let ((diff (a/bufs-diff b0 b1)))
+      (a/state-inc-checks st)
+      (if (fx> (len diff) 0)
+        (a/state-fail! st name 0 (cat "Alien-S and C differ in the " diff))
+        nil))
+    (a/bufs-free b0)
+    (a/bufs-free b1)
+    (if (fx= (a/state-fail st) f0)
+      (print (cat "SEC " name " ok"))
+      nil)
+    t))
+
+;; Pick a hot boundary i64 or small index matching pick_i64() in leaf_security_test.c.
+(def- pick-i64 ((st int) (hot (vec int))) -> int !ffi
+  (if (= (u64-and (a/rnd st) 1) 1)
+    (at hot (as-fx (u64-rem (a/rnd st) 15)))
+    (fx- (as-fx (u64-rem (a/rnd st) 12)) 2)))
+
+;; Execute one random S1 capability operation or raw table corruption on one implementation.
+(def- cap-op ((impl i64) (b (vec int)) (r int) (kind i64) (av int) (cv int)) -> int !ffi
+  (let ((objs (a/b-objs b)) (caps (a/b-caps b)))
+    (cond
+      ((fx= kind 0)
+       (a/call-leaf impl (a/lid-obj-init) objs 128 av
+         (u64-and (u64-shr r 32) 4294967295) (u64-and (u64-shr r 16) 65535) 0))
+      ((fx= kind 1)
+       (a/call-leaf impl (a/lid-obj-revoke-all) objs 128 av 0 0 0))
+      ((fx= kind 2)
+       (a/call-leaf impl (a/lid-cap-mint) caps 256 objs 128
+         (u64-or (u64-and (u64 av) 4294967295) (u64-shl (u64 cv) 32))
+         (u64-and (u64-shr r 32) 4294967295)))
+      ((fx= kind 3)
+       (a/call-leaf impl (a/lid-cap-check) caps 256 objs 128 av (u64-and (u64-shr r 40) 63)))
+      ((fx= kind 4)
+       (a/call-leaf impl (a/lid-cap-revoke-slot) caps 256 av 0 0 0))
+      ((fx= kind 5)
+       (a/p64 objs (fx* (as-fx (u64-rem (u64-shr r 8) 8)) 16) av) 0)
+      (t
+       (a/p64 caps (fx+ (fx* (as-fx (u64-rem (u64-shr r 8) 8)) 32)
+                        (fx* (as-fx (u64-and (u64-shr r 12) 1)) 8)) av) 0))))
+
+;; Verify no retired object epoch was revived across all 8 object slots.
+(def- check-no-revive ((st int) (impl i64) (b (vec int)) (before int) (k i64)) -> bool (!io !ffi)
+  (if (fx>= k 8) t
+    (let ((was (a/g64-s before (fx* k 16)))
+          (now (a/obj-ep b k)))
+      (if (and (< was 0) (not (= now -1)) (not (= now was)))
+        (a/state-fail! st "fuzz" impl "a retired object epoch was revived")
+        nil)
+      (check-no-revive st impl b before (fx+ k 1)))))
+
+;; Check S1 capability invariants after one fuzzed operation.
+(def- cap-invariants ((st int) (impl i64) (b (vec int)) (before int)
+                      (kind i64) (av int) (res int)) -> bool (!io !ffi)
+  (if (and (fx= kind 3) (= res 1))
+    (if (or (< av 0) (>= av 8))
+      (a/state-fail! st "fuzz" impl "cap_check granted an out-of-range slot")
+      (let* ((s (ffi-ptr-add (a/b-caps b) (fx* (as-fx av) 32)))
+             (oid (a/g64 s 0))
+             (cep (a/g64-s s 8)))
+        (if (or (<= cep 0) (>= oid 8)
+                (not (= (a/obj-ep b (as-fx oid)) cep))
+                (fx= (a/g16 s 26) 0))
+          (a/state-fail! st "fuzz" impl "cap_check granted without a live positive matching epoch")
+          nil)))
+    nil)
+  (if (fx<= kind 1)
+    (check-no-revive st impl b before 0)
+    nil)
+  t)
+
+;; Seeded differential fuzz over S1 capability operations (iters * 4 ops).
+(def- fuzz-caps ((st int) (hot (vec int)) (b0 (vec int)) (b1 (vec int)) (before0 int) (before1 int)
+                 (i i64) (iters i64)) -> bool (!io !ffi)
+  (if (fx>= i iters) t
+    (let* ((r (a/rnd st))
+           (kind (as-fx (u64-rem r 7)))
+           (av (pick-i64 st hot))
+           (cv (pick-i64 st hot)))
+      (ffi-memcpy before0 (a/b-objs b0) 128)
+      (ffi-memcpy before1 (a/b-objs b1) 128)
+      (let ((res0 (cap-op 0 b0 r kind av cv))
+            (res1 (cap-op 1 b1 r kind av cv)))
+        (cap-invariants st 0 b0 before0 kind av res0)
+        (cap-invariants st 1 b1 before1 kind av res1)
+        (a/state-inc-checks st)
+        (if (or (not (= res0 res1))
+                (a/mem-diff? (a/b-objs b0) (a/b-objs b1) 128)
+                (a/mem-diff? (a/b-caps b0) (a/b-caps b1) 256))
+          (progn
+            (a/state-fail! st "fuzz" 0
+              (cat "capability fuzz diverged at op " (str i) " (kind " (str kind) "): aos="
+                   (str res0) " c=" (str res1)))
+            nil)
+          (fuzz-caps st hot b0 b1 before0 before1 (fx+ i 1) iters))))))
+
+;; Fill scratch payload buffer pl[0..n) with pseudo-random bytes.
+(def- fill-rand-bytes ((st int) (pl int) (k i64) (n i64)) -> bool !ffi
+  (if (fx>= k n) t
+    (progn (a/p8 pl k (as-fx (u64-and (a/rnd st) 255)))
+           (fill-rand-bytes st pl (fx+ k 1) n))))
+
+;; Flip muts random bits in frame buffer f[0..flen+8).
+(def- mutate-frame-bits ((st int) (f int) (flen i64) (k i64) (muts i64)) -> bool !ffi
+  (if (fx>= k muts) t
+    (let* ((idx (as-fx (u64-rem (a/rnd st) (fx+ flen 8))))
+           (bit (fxshl 1 (as-fx (u64-rem (a/rnd st) 8)))))
+      (a/p8 f idx (fxxor (a/g8 f idx) bit))
+      (mutate-frame-bits st f flen (fx+ k 1) muts))))
+
+;; Repair IPv4 and UDP checksums on mutated frames when requested.
+(def- repair-frame-csums ((f int) (flen i64)) -> bool !ffi
+  (if (and (fx>= flen 34) (fx= (a/g8 f 12) 8) (fx= (a/g8 f 13) 0))
+    (let ((ihl (fx* (fxand (a/g8 f 14) 15) 4)))
+      (if (and (fx>= ihl 20) (fx<= (fx+ 14 ihl) flen))
+        (progn
+          (a/p8 f 24 0) (a/p8 f 25 0)
+          (let ((ip (ffi-ptr-add f 14)))
+            (a/w-be16 f 24 (fxand (fxxor (a/w-fold (a/w-sum ip ihl 0)) 65535) 65535))
+            (let ((ul (a/w-rd16 f (fx+ 14 (fx+ ihl 4)))))
+              (if (and (fx<= (fx+ 14 (fx+ ihl 8)) flen)
+                       (fx>= ul 8)
+                       (fx<= (fx+ 14 (fx+ ihl ul)) flen))
+                (progn
+                  (a/p8 f (fx+ 14 (fx+ ihl 6)) 0)
+                  (a/p8 f (fx+ 14 (fx+ ihl 7)) 0)
+                  (a/w-be16 f (fx+ 14 (fx+ ihl 6))
+                    (a/w-udp-csum ip (ffi-ptr-add ip ihl) ul)))
+                nil))))
+        nil))
+    nil)
+  t)
+
+;; Build one mutated ARP, UDP echo, HTTP, or RPC frame matching make_frame().
+(def- make-frame ((st int) (f int) (pl int) (rpc int) (reqs (vec str)) (ops (vec i64))) -> i64 !ffi
+  (let* ((n (as-fx (u64-rem (a/rnd st) 200)))
+         (_ (fill-rand-bytes st pl 0 n))
+         (sel (as-fx (u64-rem (a/rnd st) 6)))
+         (flen
+           (cond
+             ((fx= sel 0) (a/w-arp-frame f (not (= (u64-and (a/rnd st) 3) 0))))
+             ((fx= sel 1)
+              (let* ((r1 (as-fx (u64-and (a/rnd st) 255)))
+                     (r2 (as-fx (u64-and (a/rnd st) 255))))
+                (a/w-udp-frame st f 40000 7 pl n (fxand r1 r2))))
+             ((fx= sel 2)
+              (let* ((q (at reqs (as-fx (u64-rem (a/rnd st) 4))))
+                     (ql (len q)))
+                (ffi-write-bytes pl ql q)
+                (a/w-udp-frame st f 40000 80 pl ql 0)))
+             ((fx= sel 3)
+              (let* ((op (at ops (as-fx (u64-rem (a/rnd st) 8))))
+                     (rid (u64-and (a/rnd st) 4294967295))
+                     (ra (a/rnd st))
+                     (rb (a/rnd st))
+                     (rn (a/w-rpc rpc op rid ra rb pl (mod n 64))))
+                (a/w-udp-frame st f 40000 9000 rpc rn 0)))
+             ((fx= sel 4)
+              (let ((dp (if (not (= (u64-rem (a/rnd st) 3) 0)) 7 (as-fx (u64-and (a/rnd st) 65535)))))
+                (a/w-udp-frame st f 40000 dp pl n (a/wf-ip-opt))))
+             (t (a/w-udp-frame st f 40000 9000 pl n 0))))
+         (muts (as-fx (u64-rem (a/rnd st) 4)))
+         (_ (mutate-frame-bits st f flen 0 muts))
+         (flen (if (= (u64-rem (a/rnd st) 4) 0)
+                 (fx+ flen (fx- (as-fx (u64-rem (a/rnd st) 17)) 8))
+                 flen))
+         (flen (if (or (fx> flen (fx+ (a/net-frame-max) 4)) (fx< flen 0))
+                 (as-fx (u64-rem (a/rnd st) 64))
+                 flen)))
+    (if (and (fx> muts 0) (= (u64-and (a/rnd st) 1) 1))
+      (repair-frame-csums f flen)
+      nil)
+    flen))
+
+;; Apply occasional service capability churn identically to both implementations.
+(def- fuzz-cap-churn ((impl i64) (n int) (caprng int)) -> bool !ffi
+  (let* ((svc (as-fx (u64-rem (u64-shr caprng 8) 3)))
+         (sel (as-fx (u64-rem caprng 64)))
+         (objs (ffi-ptr-add n (a/net-objs)))
+         (caps (ffi-ptr-add n (a/net-caps))))
+    (if (fx= sel 1) (a/call-leaf impl (a/lid-obj-revoke-all) objs 128 svc 0 0 0) nil)
+    (if (fx= sel 2) (a/p64 n (fx+ (a/net-caps) (fx+ (fx* svc 32) 8)) -1) nil)
+    (if (fx= sel 3) (a/call-leaf impl (a/lid-obj-init) objs 128 svc (fx+ svc 1) 3 0) nil)
+    (if (fx= sel 4) (a/p16 n (fx+ (a/net-caps) (fx+ (fx* svc 32) 26)) 0) nil)
+    (if (fx>= sel 56)
+      (a/call-leaf impl (a/lid-cap-mint) caps 256 objs 128
+        (u64-or (u64 svc) (u64-shl (u64 svc) 32)) 3)
+      nil)
+    t))
+
+;; Stage a batch of mutated frames into both implementations' RX rings.
+(def- stage-frame-batch ((st int) (b0 (vec int)) (b1 (vec int)) (f int) (pl int) (rpc int)
+                         (reqs (vec str)) (ops (vec i64)) (frng int) (u0 i64) (k i64) (batch i64)) -> bool !ffi
+  (if (fx>= k batch) t
+    (progn
+      (a/rnd-set st (u64-or (u64+ frng (u64* (u64 k) 11400714819323198485)) 1))
+      (let* ((flen (make-frame st f pl rpc reqs ops))
+             (ln0 (u64 (fx+ (a/vnet-hdr-sz) flen)))
+             (ln1 (if (= (u64-rem (a/rnd st) 64) 0) (u64-and (a/rnd st) 4294967295) ln0))
+             (ln (if (or (u64> ln1 (a/net-rx-max)) (u64< ln1 (a/vnet-hdr-sz)))
+                   (u64 (fx+ (a/vnet-hdr-sz) (mod flen (a/net-frame-max))))
+                   ln1))
+             (pos (fxand (fx+ u0 k) 65535))
+             (slot (mod pos (a/net-q))))
+        (a/put-used (a/b-net b0) pos slot f flen ln)
+        (a/put-used (a/b-net b1) pos slot f flen ln)
+        (stage-frame-batch st b0 b1 f pl rpc reqs ops frng u0 (fx+ k 1) batch)))))
+
+;; Simulate device completion of all queued TX replies in order; returns updated tx_seen.
+(def- complete-tx-ring ((n int) (seen i64) (avail i64)) -> i64 !ffi
+  (if (fx= seen avail)
+    (progn (a/p16 n (fx+ (a/net-txu) 2) seen) seen)
+    (let ((slot (mod seen (a/net-q))))
+      (a/p32 n (fx+ (a/net-txu) (fx+ 4 (fx* 8 slot)))
+        (a/g16 n (fx+ (a/net-txa) (fx+ 4 (fx* 2 slot)))))
+      (complete-tx-ring n (fxand (fx+ seen 1) 65535) avail))))
+
+;; Seeded differential fuzz over mutated Ethernet/ARP/IPv4/UDP/HTTP/RPC frames.
+(def- fuzz-frames-loop ((st int) (b0 (vec int)) (b1 (vec int)) (f int) (pl int) (rpc int)
+                        (reqs (vec str)) (ops (vec i64))
+                        (used i64) (tx-seen i64) (i i64) (iters i64)) -> bool (!io !ffi)
+  (if (fx>= i iters) t
+    (progn
+      (ffi-memset f 0 (fx+ (a/net-frame-max) 64))
+      (let* ((batch (if (= (u64-rem (a/rnd st) 8) 0) (fx+ 1 (as-fx (u64-rem (a/rnd st) 8))) 1))
+             (caprng (a/rnd st))
+             (_ (fuzz-cap-churn 0 (a/b-net b0) caprng))
+             (_ (fuzz-cap-churn 1 (a/b-net b1) caprng))
+             (frng (a/rnd st))
+             (_ (stage-frame-batch st b0 b1 f pl rpc reqs ops frng used 0 batch))
+             (used2 (fxand (fx+ used batch) 65535))
+             (_ (a/rnd-set st (u64-or (u64-xor frng 1540483477) 1)))
+             (rx-fl (as-fx (u64-and (u64-shr frng 60) 1)))
+             (tx-fl (as-fx (u64-and (u64-shr frng 61) 1)))
+             (_ (a/p16 (a/b-net b0) (a/net-rxu) rx-fl)) (_ (a/p16 (a/b-net b0) (a/net-txu) tx-fl))
+             (_ (a/p16 (a/b-net b0) (fx+ (a/net-rxu) 2) used2))
+             (r0 (a/call-leaf 0 (a/lid-net-poll) (a/b-mmio b0) 512 (a/b-net b0) (a/net-len) 32 0))
+             (_ (complete-tx-ring (a/b-net b0) tx-seen (a/g16 (a/b-net b0) (fx+ (a/net-txa) 2))))
+             (_ (a/p16 (a/b-net b1) (a/net-rxu) rx-fl)) (_ (a/p16 (a/b-net b1) (a/net-txu) tx-fl))
+             (_ (a/p16 (a/b-net b1) (fx+ (a/net-rxu) 2) used2))
+             (r1 (a/call-leaf 1 (a/lid-net-poll) (a/b-mmio b1) 512 (a/b-net b1) (a/net-len) 32 0))
+             (tx-seen2 (complete-tx-ring (a/b-net b1) tx-seen (a/g16 (a/b-net b1) (fx+ (a/net-txa) 2)))))
+        (a/state-inc-checks st)
+        (if (or (not (= r0 r1)) (not (= r0 batch))
+                (a/mem-diff? (a/b-net b0) (a/b-net b1) (a/net-len))
+                (a/mem-diff? (a/b-mmio b0) (a/b-mmio b1) 4096))
+          (progn
+            (a/state-fail! st "fuzz" 0
+              (cat "frame fuzz diverged at iteration " (str i) ": aos=" (str r0)
+                   " c=" (str r1) " batch=" (str batch)))
+            nil)
+          (fuzz-frames-loop st b0 b1 f pl rpc reqs ops used2 tx-seen2 (fx+ i 1) iters))))))
+
+;; Initialize both fuzz Bufs just below the 16-bit wrap and launch the frame fuzzer.
+(def- run-fuzz ((st int) (iters i64)) -> bool (!io !ffi)
+  (let* ((b0 (a/bufs-new)) (b1 (a/bufs-new))
+         (bef0 (ffi-alloc-buf 128)) (bef1 (ffi-alloc-buf 128))
+         (fbuf (ffi-alloc-buf (fx+ (a/net-frame-max) 64)))
+         (pl (ffi-alloc-buf 256)) (rpc (ffi-alloc-buf 96))
+         (hot (vec 0 1 2 -1 -2 (a/i64-max) (- (a/i64-max) 1) (a/i64-min) (+ (a/i64-min) 1)
+                   7 8 4294967295 (u64-shl 1 32) (u64-shl 1 59) (u64-shl 1 60)))
+         (reqs (vec "GET /a HTTP/1.0\r\n" "GET /abc HTTP/1.1\r\n\r\n"
+                    "GET / HTTP/1.0\r\n" "POST /x HTTP/1.0\r\n"))
+         (ops (vec 0 1 2 3 4 5 (fx- (a/rpc-stop) 1) (a/rpc-stop))))
+    (a/rnd-set st 2685821657736338717)
+    (fuzz-caps st hot b0 b1 bef0 bef1 0 (fx* iters 4))
+    (a/net-setup st "fuzz" 0 b0)
+    (a/net-setup st "fuzz" 1 b1)
+    (let ((u 65280))
+      (a/p64 (a/b-net b0) (a/h-rxlast) u) (a/p64 (a/b-net b0) (a/h-rxav) (fx+ u (a/net-q)))
+      (a/p64 (a/b-net b0) (a/h-txav) u) (a/p16 (a/b-net b0) (fx+ (a/net-txu) 2) u)
+      (a/p16 (a/b-net b0) (fx+ (a/net-txa) 2) u) (a/p16 (a/b-net b0) (fx+ (a/net-rxa) 2) (fxand (fx+ u (a/net-q)) 65535))
+      (a/p64 (a/b-net b1) (a/h-rxlast) u) (a/p64 (a/b-net b1) (a/h-rxav) (fx+ u (a/net-q)))
+      (a/p64 (a/b-net b1) (a/h-txav) u) (a/p16 (a/b-net b1) (fx+ (a/net-txu) 2) u)
+      (a/p16 (a/b-net b1) (fx+ (a/net-txa) 2) u) (a/p16 (a/b-net b1) (fx+ (a/net-rxa) 2) (fxand (fx+ u (a/net-q)) 65535))
+      (fuzz-frames-loop st b0 b1 fbuf pl rpc reqs ops u u 0 iters))
+    (ffi-free-buf bef0 128) (ffi-free-buf bef1 128)
+    (ffi-free-buf fbuf (fx+ (a/net-frame-max) 64))
+    (ffi-free-buf pl 256) (ffi-free-buf rpc 96)
+    (a/bufs-free b0) (a/bufs-free b1)
+    t))
+
+;; CLI entry point: map Alien-S blob, run all 9 parity groups + seeded fuzz, and exit 0/1/2.
+(def main () -> i64 (!fs-ro !io !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (argc (len args)))
+    (if (and (not (fx= argc 2)) (not (fx= argc 3)))
+      (progn (print-err "usage: leaf_security_test LEAVES_ELF LEAVES_S [FUZZ_ITERS]") 2)
+      (let* ((elf (at args 0))
+             (wrap (at args 1))
+             (iters (if (fx= argc 3) (parse-uint (at args 2) 0 0 nil) 50000)))
+        (cond
+          ((fx< iters 0)
+           (progn (print-err "LEAF-SECURITY FAIL: invalid FUZZ_ITERS") 2))
+          ((not (a/map-aos-wrapper elf wrap))
+           (progn (print-err "LEAF-SECURITY FAIL: cannot map the Alien-S leaves") 1))
+          (t
+           (let* ((st (a/state-new))
+                  (echo (ffi-alloc-buf 128))
+                  (hello (ffi-alloc-buf 16))
+                  (_ (ffi-write-bytes hello 5 "hello"))
+                  (elen (a/w-udp-frame st echo 40000 7 hello 5 0)))
+             (run-group st "s1-object-epochs" 0 echo elen)
+             (run-group st "s1-capabilities" 1 echo elen)
+             (run-group st "pte-encode-csum-fold" 2 echo elen)
+             (run-group st "short-negative-slices" 3 echo elen)
+             (run-group st "corrupted-virtio-rings" 4 echo elen)
+             (run-group st "vnet-bringup" 5 echo elen)
+             (run-group st "scheduler-cursors" 6 echo elen)
+             (run-group st "tlb-shootdown" 7 echo elen)
+             (run-group st "trap-parity" 8 echo elen)
+             (run-fuzz st iters)
+             (let ((fails (a/state-fail st))
+                   (checks (a/state-checks st))
+                   (traps (a/state-traps st)))
+               (ffi-free-buf hello 16)
+               (ffi-free-buf echo 128)
+               (a/state-free st)
+               (if (fx> fails 0)
+                 (progn
+                   (print-err (cat "LEAF-SECURITY FAIL: " (str fails) " of " (str checks) " checks failed"))
+                   1)
+                 (progn
+                   (print "SEC fuzz ok")
+                   (print (cat "LEAF-SECURITY PASS checks=" (str checks)
+                               " traps=" (str traps) " fuzz=" (str (fx* iters 5))))
+                   0))))))))))
