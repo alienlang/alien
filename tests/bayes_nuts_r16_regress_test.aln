@@ -36,11 +36,15 @@
 (def main () -> str
   (let* ((s (rng/rng-from-seed 42))
          (ok (b/normal-vec s 5))
+         (ok16 (b/normal-vec s 16))
+         (ok17 (b/normal-vec s 17))
          (checks (list (empty-draw? (b/normal-vec s 33554433) s)
                        (empty-draw? (b/normal-vec s (wide)) s)
                        (empty-draw? (b/normal-vec s -4) s)
                        (empty-draw? (b/normal-vec s 0) s)
-                       (and (fx= (len (car ok)) 5) (draws? (car ok) s 0 5) (same-state? (cdr ok) (adv s 10))))))
+                       (and (fx= (len (car ok)) 5) (draws? (car ok) s 0 5) (same-state? (cdr ok) (adv s 10))
+                            (fx= (len (car ok16)) 16) (draws? (car ok16) s 0 16) (same-state? (cdr ok16) (adv s 32))
+                            (fx= (len (car ok17)) 17) (draws? (car ok17) s 0 17) (same-state? (cdr ok17) (adv s 34))))))
     (if (and (axpy-guard-ok?) (car checks) (car (cdr checks)) (car (cddr checks)) (car (cdr (cddr checks))) (car (cddr (cddr checks))))
       "BAYES_R16_OK checks=5 ALL_TESTS_PASSED"
       (cat "BAYES_R16_FAIL " (str checks)))))

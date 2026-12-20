@@ -142,11 +142,6 @@
        (copy-row! (f64-vec-set out (fx+ dst0 j) (f64-vec-ref src (fx+ at0 j))) src dst0 at0 (fx+ j 1) n))
       (t out)))
 
-  ;; Pure step-1 __pwf copy of k doubles src[soff..soff+k) -> dst[doff..doff+k) (auto-vectorizes to AVX-512 %zmm!).
-  (def- copy-slice! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (k i64)) -> !f64-vec
-    (if (fx>= i k) dst
-      (copy-slice! (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) k)))
-
   ;; Copies a contiguous prefix src[0..n) into a fresh f64-vec (out param-0 __pwf + AVX2).
   (def- slice-copy! ((out !f64-vec) (src &f64-vec) (j i64) (n i64)) -> f64-vec
     (if (fx>= j n) out
@@ -522,16 +517,16 @@
         ((fx= hst 0)
          (let* ((sz (fx* k n)) (tb (fx+ sz (fxshl k 1)))
                 (sc (make-RwStage (smccfg-prior cfg) (smccfg-like cfg) (smccfg-scale cfg) beta (smccfg-moves cfg) n k))
-                ((yq0a !f64-vec) (copy-slice! yq yp sz 0 0 k))
-                ((yq0b !f64-vec) (copy-slice! yq0a yl (fx+ sz k) 0 0 k))
+                ((yq0a !f64-vec) (b/copy-slice! yq yp sz 0 k))
+                ((yq0b !f64-vec) (b/copy-slice! yq0a yl (fx+ sz k) 0 k))
                 (cp0 (f64-vec-ref yq0b sz)) (cl0 (f64-vec-ref yq0b (fx+ sz k)))
                 ((yq1 !f64-vec) (rw-stage-go! yq0b sc dummy (fxshl (smccfg-moves cfg) 1) h l cp0 cl0))
                 (rc (f64->u32 (f64-vec-ref yq1 (fx+ tb 4))))
                 (h1 (f64->u32 (f64-vec-ref yq1 (fx+ tb 2))))
                 (l1 (f64->u32 (f64-vec-ref yq1 (fx+ tb 3)))))
            (if (fx> rc 0) (r/Err (rw-err-msg rc))
-             (let* (((yp1 !f64-vec) (copy-slice! yp yq1 0 sz 0 k))
-                    ((yl1 !f64-vec) (copy-slice! yl yq1 0 (fx+ sz k) 0 k)))
+             (let* (((yp1 !f64-vec) (b/copy-slice! yp yq1 0 sz k))
+                    ((yl1 !f64-vec) (b/copy-slice! yl yq1 0 (fx+ sz k) k)))
                (smc-loop! cfg -1 0 stage beta logz h1 l1 yq1 yp1 yl1 xq xp xl wts diffs idx path hist dummy)))))
         (t
          (let* ((off (fx* pidx n))
