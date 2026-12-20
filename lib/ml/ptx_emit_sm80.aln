@@ -1,0 +1,1363 @@
+;;; lib/ml/ptx_emit_sm80.aln -- GIR v2 sm_80/sm_89 PTX codegen, validators, and admission rules.
+;;;
+;;; 100% pure (--caps none). Verifies and optimizes GIR before lowering.
+;;; Implements exact per-form PTX matrix validation, minimum .version computation, fail-closed sm_80/sm_89
+;;; emitters with zero .local backing, offline CERTIFIED_PTXAS_TARGETS rules (PAG-1b), and runtime route
+;;; / PTX / CUBIN / P2P admission predicates (PAG-5).
+
+(module ml.ptx_emit_sm80
+  (import crypto :as sha256)
+  (import ml.gpu_ir :as ir)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.gpu_verify_v2 :as gv2)
+  (import ml.ptx_opt :as opt)
+  (export ptx-ident sanitize-kernel-name fmt-f32-hex fmt-f64-hex u64-to-dec i64-to-dec to-u64-val to-f64-val coord-sreg
+          mma-sync-legal-p cp-async-v2-legal-p redux-sync-legal-p extern-smem-align-legal-p
+          min-ptx-version-code ptx-version-str kernel-uses-v2-p
+          emit-mma-sync-line emit-ldmatrix-line emit-cp-async-v2-line emit-shfl-sync-line
+          emit-vote-sync-line emit-redux-sync-line emit-cvt-fp8x2-line emit-e2m1-decode4-lines
+          emit-ld-mem-line emit-st-mem-line emit-atom-mem-line emit-fence-mem-line
+          emit-extern-smem-decl emit-reg-array-decls emit-ptx-sm80-module
+          certified-ptxas-targets ptxas-target-toolkit-floor ptxas-target-admits-p
+          DeviceCaps make-devicecaps devicecaps-p devicecaps-backend-kind devicecaps-cc-major
+          devicecaps-cc-minor devicecaps-sm-count devicecaps-driver-version devicecaps-max-ptx-isa
+          devicecaps-max-smem-optin devicecaps-has-tma-api devicecaps-has-launch-ex
+          devicecaps-has-flash-b128 devicecaps-env-disable-sm90a devicecaps-env-disable-fa4
+          RouteMeta make-routemeta routemeta-p routemeta-route-kind routemeta-req-smem-bytes
+          routemeta-needs-launch-ex PtxBundleMeta make-ptxbundlemeta ptxbundlemeta-p
+          ptxbundlemeta-image-kind ptxbundlemeta-ptx-target ptxbundlemeta-min-ptx-isa
+          ptxbundlemeta-key-sha256 ptxbundlemeta-route-meta CubinMeta make-cubinmeta cubinmeta-p
+          cubinmeta-image-kind cubinmeta-cc-major cubinmeta-cc-minor cubinmeta-key-sha256
+          cubinmeta-route-meta route-may-use-p drv-make-auth-cache-record drv-auth-cache-record-valid-p
+          drv-ptx-may-load-p drv-cubin-may-load-p
+          p2p-sys-atomic-admitted-p)
+
+  ;; Sequences tagged (ok . val) / (err . msg) bindings left to right, short-circuiting on first err.
+  (defmacro with-ok (bindings body)
+    (let ((go (lambda (self xs next)
+                (if (null xs) next
+                  (let* ((b (car xs)) (v (car b)) (e (cadr b)))
+                    (self self (cdr xs)
+                          `(let ((r# ,e)) (if (eq (car r#) 'err) r# (let ((,v (cdr r#))) ,next)))))))))
+      (go go (reverse bindings) body)))
+
+  ;; Wraps val in an ok result pair.
+  (def- ok ((val any)) -> (pair sym any) (cons 'ok val))
+
+  ;; Wraps msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
+
+  ;; Looks up key k in a small constant association list of (k . v) pairs, returning dflt if absent.
+  (def- tbl-get ((k any) (xs (list any)) (dflt any)) -> any
+    (cond ((null xs) dflt) ((equal k (car (car xs))) (cdr (car xs))) (t (tbl-get k (cdr xs) dflt))))
+
+  ;; Returns t iff symbol k occurs in a small constant list xs (|xs| <= 16).
+  (def- mem-sym-p ((k sym) (xs (list sym))) -> bool
+    (cond ((null xs) nil) ((eq k (car xs)) t) (t (mem-sym-p k (cdr xs)))))
+
+  ;; Tail-recursively sanitizes bytes [i..n) of identifier s into PTX-safe characters.
+  (def- ptx-ident-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (string-join (reverse acc) "")
+      (let* ((c (byte s i))
+             (ok-c (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                       (and (fx>= c 97) (fx<= c 122)) (fx= c 95))))
+        (ptx-ident-go s (fx+ i 1) n (cons (if ok-c (string-ref s i) "_") acc)))))
+
+  ;; Converts an Alien identifier into a valid PTX identifier replacing non-ident bytes with '_'.
+  (def ptx-ident ((s str)) -> str (ptx-ident-go s 0 (len s) nil))
+
+  ;; Returns t iff s is a reserved PTX keyword or lone underscore unusable as a bare PTX symbol.
+  (def- ptx-reserved-kw-p ((s str)) -> bool
+    (tbl-get s '(("add" . t) ("sub" . t) ("mul" . t) ("div" . t) ("rem" . t)
+                 ("mov" . t) ("ret" . t) ("bra" . t) ("ld" . t) ("st" . t)
+                 ("cvt" . t) ("setp" . t) ("selp" . t) ("and" . t) ("or" . t) ("xor" . t)
+                 ("not" . t) ("shl" . t) ("shr" . t) ("abs" . t) ("neg" . t) ("min" . t)
+                 ("max" . t) ("bar" . t) ("shfl" . t) ("atom" . t) ("red" . t) ("fma" . t)
+                 ("cp" . t) ("mma" . t) ("_" . t)) nil))
+
+  ;; Returns t iff s is a non-empty legal PTX identifier (ASCII [A-Za-z_][A-Za-z0-9_]*, non-reserved).
+  (def- valid-ptx-sym-p ((s any)) -> bool
+    (and (stringp s) (fx> (len s) 0) (equal (ptx-ident s) s)
+         (let ((c0 (byte s 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
+         (not (ptx-reserved-kw-p s))))
+
+  ;; Keeps entry names usable by both the PTX assembler and the runtime lookup.
+  (def sanitize-kernel-name ((name str)) -> str
+    (let ((san (ptx-ident name)))
+      (if (or (fx= (len san) 0) (let ((c0 (byte san 0))) (and (fx>= c0 48) (fx<= c0 57)))
+              (ptx-reserved-kw-p san))
+        (cat "k_" san) san)))
+
+  ;; Returns the numeric SM level (80..120) for target arch symbol, or 0 if unsupported.
+  (def- arch-sm-num ((arch sym)) -> i64
+    (tbl-get arch '((sm_80 . 80) (sm_86 . 86) (sm_89 . 89) (sm_90 . 90) (sm_90a . 90) (sm_100 . 100)
+                    (sm_100a . 100) (sm_100f . 100) (sm_103 . 103) (sm_103a . 103) (sm_120 . 120)) 0))
+
+  ;; Returns the list of all certified offline ptxas target architectures (PAG-1b).
+  (def certified-ptxas-targets () -> (list sym)
+    '(sm_80 sm_86 sm_89 sm_90 sm_90a sm_100 sm_100a sm_103 sm_103a sm_120))
+
+  ;; Returns the minimum CUDA toolkit code (128=12.8, 129=12.9, 130=13.0) for arch, or 0 if unknown.
+  (def ptxas-target-toolkit-floor ((arch sym)) -> i64
+    (tbl-get arch '((sm_80 . 128) (sm_86 . 128) (sm_89 . 128) (sm_90 . 128) (sm_90a . 128)
+                    (sm_100 . 128) (sm_100a . 128) (sm_120 . 128) (sm_103 . 129)
+                    (sm_103a . 129) (sm_100f . 130)) 0))
+
+  ;; Evaluates the suffix-aware offline ptxas -arch admission matrix (PAG-1b).
+  (def ptxas-target-admits-p ((arch sym) (bundle-target sym)) -> bool
+    (cond
+      ((not (mem-sym-p arch (certified-ptxas-targets))) nil)
+      ((mem-sym-p bundle-target '(sm_90a sm_100a sm_103a)) (eq arch bundle-target))
+      ((eq bundle-target 'sm_100f) (or (eq arch 'sm_100a) (eq arch 'sm_103a)))
+      ((mem-sym-p bundle-target '(sm_80 sm_86 sm_89 sm_90 sm_100 sm_103 sm_120))
+       (fx>= (arch-sm-num arch) (arch-sm-num bundle-target)))
+      (t nil)))
+
+  ;; --- Runtime route, PTX JIT, CUBIN, and P2P admission structs and rules (PAG-5) ---
+
+  (struct DeviceCaps
+    (backend-kind sym) (cc-major i64) (cc-minor i64) (sm-count i64) (driver-version i64)
+    (max-ptx-isa i64) (max-smem-optin i64) (has-tma-api bool) (has-launch-ex bool)
+    (has-flash-b128 bool) (env-disable-sm90a bool) (env-disable-fa4 bool))
+
+  (struct RouteMeta (route-kind sym) (req-smem-bytes i64) (needs-launch-ex bool))
+  (struct PtxBundleMeta (image-kind sym) (ptx-target sym) (min-ptx-isa i64) (key-sha256 str) (route-meta RouteMeta))
+  (struct CubinMeta (image-kind sym) (cc-major i64) (cc-minor i64) (key-sha256 str) (route-meta RouteMeta))
+
+  ;; Evaluates authoritative request route eligibility against probed device capabilities (PAG-5 Step 1).
+  (def route-may-use-p ((caps DeviceCaps) (rm RouteMeta)) -> bool
+    (let ((bk (devicecaps-backend-kind caps)) (rk (routemeta-route-kind rm))
+          (req (routemeta-req-smem-bytes rm))
+          (maj (devicecaps-cc-major caps)) (min (devicecaps-cc-minor caps)))
+      (and (or (eq bk 'cuda) (eq bk 'drv-cuda)) (fx>= req 0) (fx<= req (devicecaps-max-smem-optin caps))
+           (or (not (routemeta-needs-launch-ex rm)) (devicecaps-has-launch-ex caps))
+           (cond
+             ((or (eq rk 'generic) (eq rk 'route-generic)) t)
+             ((or (eq rk 'flash-b128) (eq rk 'route-flash-b128)) (devicecaps-has-flash-b128 caps))
+             ((or (eq rk 'sm90a-wgmma) (eq rk 'route-sm90a-wgmma))
+              (and (fx= maj 9) (fx= min 0) (devicecaps-has-tma-api caps) (not (devicecaps-env-disable-sm90a caps))))
+             ((or (eq rk 'fa4-sm100) (eq rk 'route-fa4-sm100))
+              (and (fx= maj 10) (devicecaps-has-tma-api caps) (fx>= (devicecaps-max-smem-optin caps) 199680)
+                   (not (devicecaps-env-disable-fa4 caps))))
+             (t nil)))))
+
+  ;; Encodes one string field with an unambiguous byte-length prefix ("<len>:<val>;").
+  (def- lp-str ((s str)) -> str (cat (str (len s)) ":" s ";"))
+
+  ;; Encodes an optional symbol or fixnum metadata field unambiguously with type tag and length.
+  (def- lp-opt ((v any)) -> str
+    (cond ((null v) "N;") ((symbolp v) (cat "S:" (lp-str (str v))))
+          ((fixnump v) (cat "I:" (lp-str (str v)))) (t "X;")))
+
+  ;; Binds payload digest and all compatibility metadata using length-prefixed framing (not a MAC).
+  (def- drv-cache-auth-tag ((key str) (meta str) (kind sym) (size i64) (digest str)
+                            (ptx-target any) (min-ptx-isa any) (cc-major any) (cc-minor any)
+                            (cc-suffix any)) -> str
+    (sha256/sha256-hex
+      (cat "pag5-cache-v2;" (lp-str key) (lp-str meta) (lp-str (str kind)) (lp-str (str size))
+           (lp-str digest) (lp-opt ptx-target) (lp-opt min-ptx-isa)
+           (lp-opt cc-major) (lp-opt cc-minor) (lp-opt cc-suffix))))
+
+  ;; Builds a versioned cache record binding image bytes and all compatibility metadata.
+  (def drv-make-auth-cache-record ((key-sha256 str) (route-meta str) (image-kind sym) (payload str)
+                                   (ptx-target (? sym)) (min-ptx-isa (? i64))
+                                   (cc-major (? i64)) (cc-minor (? i64)) (cc-suffix (? sym))) -> any
+    (let ((size (len payload)) (digest (sha256/sha256-hex payload)))
+      (map "key-sha256" key-sha256 "route-meta" route-meta "image-kind" image-kind "payload" payload
+           "payload-len" size "payload-sha256" digest
+           "auth-tag" (drv-cache-auth-tag key-sha256 route-meta image-kind size digest
+                                          ptx-target min-ptx-isa cc-major cc-minor cc-suffix)
+           "ptx-target" ptx-target "min-ptx-isa" min-ptx-isa
+           "cc-major" cc-major "cc-minor" cc-minor "cc-suffix" cc-suffix)))
+
+  ;; Reads a little-endian unsigned 16-bit integer from payload s at byte offset off.
+  (def- le-u16 ((s str) (off i64)) -> i64
+    (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+  ;; Reads a little-endian unsigned 32-bit integer from payload s at byte offset off.
+  (def- le-u32 ((s str) (off i64)) -> i64
+    (fx+ (le-u16 s off) (fxshl (le-u16 s (fx+ off 2)) 16)))
+
+  ;; Reads an overflow-safe ELF64 little-endian 64-bit unsigned field (< 2^59), returning -1 on overflow.
+  (def- le-u64-safe ((s str) (off i64)) -> i64
+    (let ((lo (le-u32 s off)) (hi (le-u32 s (fx+ off 4))))
+      (if (fx< hi 134217728) (fx+ lo (fxshl hi 32)) -1)))
+
+  ;; Validates an ELF64 program or section header table fits inside payload of length n without overflow.
+  (def- elf64-table-bounds-p ((s str) (off-pos i64) (entsize i64) (num i64) (exp-ent i64) (n i64)) -> bool
+    (let ((off (le-u64-safe s off-pos)))
+      (and (fx= entsize exp-ent) (fx>= off 64) (fx<= (fx+ off (fx* num exp-ent)) n))))
+
+  ;; Walks all e_shnum ELF64 section headers, checking file-backed bounds and a nonempty executable PROGBITS section.
+  (def- elf64-sections-valid-p ((s str) (shoff i64) (i i64) (shnum i64) (n i64) (has-exec bool)) -> bool
+    (if (fx>= i shnum) has-exec
+      (let* ((pos (fx+ shoff (fx* i 64)))
+             (sh-type (le-u32 s (fx+ pos 4)))
+             (sh-flags-lo (le-u32 s (fx+ pos 8)))
+             (sh-off (le-u64-safe s (fx+ pos 24)))
+             (sh-sz (le-u64-safe s (fx+ pos 32)))
+             (backed (and (not (fx= sh-type 0)) (not (fx= sh-type 8)))))
+        (if (and backed (or (fx< sh-off 0) (fx< sh-sz 0) (fx> (fx+ sh-off sh-sz) n)))
+          nil
+          (let ((exec-now (and (fx= sh-type 1) (not (fx= (fxand sh-flags-lo 4) 0)) (fx> sh-sz 0))))
+            (elf64-sections-valid-p s shoff (fx+ i 1) shnum n (or has-exec exec-now)))))))
+
+  ;; Requires a valid non-stub ELF64 ET_EXEC EM_CUDA CUBIN with in-bounds sections and executable PROGBITS code.
+  (def- drv-cubin-header-p ((payload str) (cc-maj any) (cc-min any)) -> bool
+    (let ((n (len payload)))
+      (and (fx>= n 64) (fixnump cc-maj) (fixnump cc-min)
+           (fx> cc-maj 0) (fx>= cc-min 0) (fx<= cc-min 9)
+           (fx= (byte payload 0) 127) (fx= (byte payload 1) 69) (fx= (byte payload 2) 76)
+           (fx= (byte payload 3) 70) (fx= (byte payload 4) 2) (fx= (byte payload 5) 1)
+           (fx= (byte payload 6) 1)
+           (fx= (le-u16 payload 16) 2) (fx= (le-u16 payload 18) 190) (fx= (le-u32 payload 20) 1)
+           (fx= (fxand (le-u32 payload 48) 255) (fx+ (fx* cc-maj 10) cc-min))
+           (fx= (le-u16 payload 52) 64)
+           (let ((phnum (le-u16 payload 56)) (shnum (le-u16 payload 60)) (shoff (le-u64-safe payload 40)))
+             (and (or (fx= phnum 0) (elf64-table-bounds-p payload 32 (le-u16 payload 54) phnum 56 n))
+                  (fx> shnum 0) (fx<= shnum 4096) (fx>= shoff 64)
+                  (elf64-table-bounds-p payload 40 (le-u16 payload 58) shnum 64 n)
+                  (elf64-sections-valid-p payload shoff 0 shnum n nil))))))
+
+  ;; Uses the full PTX verifier, which rejects embedded NULs, missing bodies, and invalid opcodes.
+  (def- drv-ptx-image-p ((payload str) (target any) (isa any)) -> bool
+    (and (fx>= (string-find payload ".version " 0) 0) (fx>= (string-find payload ".target " 0) 0)
+         (fx>= (string-find payload ".entry " 0) 0)
+         (let ((vr (gv2/verify-lowered-ptx-structure payload)))
+           (and (eq (car vr) 'ok) (symbolp target) (fixnump isa)
+                (equal (get (cdr vr) "target") (str target))
+                (equal (get (cdr vr) "version") (ptx-version-str isa))))))
+
+  ;; Checks request match, digests, all bound compatibility metadata, and payload format before admission.
+  (def drv-auth-cache-record-valid-p ((rec any) (req-key str) (req-meta any)) -> bool
+    (and (mapp rec)
+         (let ((key (get-or rec "key-sha256" nil)) (meta (get-or rec "route-meta" nil))
+               (kind (get-or rec "image-kind" nil)) (payload (get-or rec "payload" nil))
+               (size (get-or rec "payload-len" nil)) (digest (get-or rec "payload-sha256" nil))
+               (tag (get-or rec "auth-tag" nil))
+               (ptx-target (get-or rec "ptx-target" nil)) (min-ptx-isa (get-or rec "min-ptx-isa" nil))
+               (cc-major (get-or rec "cc-major" nil)) (cc-minor (get-or rec "cc-minor" nil))
+               (cc-suffix (get-or rec "cc-suffix" nil)))
+           (and (stringp key) (fx> (len key) 0)
+                (stringp meta) (fx> (len meta) 0) (or (eq kind 'ptx) (eq kind 'cubin))
+                (stringp payload) (stringp digest) (stringp tag)
+                (fixnump size) (fx> size 0) (fx= (len payload) size)
+                (or (null ptx-target) (symbolp ptx-target))
+                (or (null min-ptx-isa) (fixnump min-ptx-isa))
+                (or (null cc-major) (fixnump cc-major))
+                (or (null cc-minor) (fixnump cc-minor))
+                (or (null cc-suffix) (symbolp cc-suffix))
+                (equal key req-key) (equal meta req-meta)
+                (equal (sha256/sha256-hex payload) digest)
+                (equal (drv-cache-auth-tag key meta kind size digest
+                                           ptx-target min-ptx-isa cc-major cc-minor cc-suffix) tag)
+                (if (eq kind 'ptx)
+                  (drv-ptx-image-p payload ptx-target min-ptx-isa)
+                  (drv-cubin-header-p payload cc-major cc-minor))))))
+
+  ;; Checks physical target eligibility without treating architecture suffixes as plain CC floors.
+  (def- physical-target-p ((target sym) (cc i64)) -> bool
+    (let ((floor (arch-sm-num target)))
+      (cond ((fx= floor 0) nil) ((mem-sym-p target '(sm_90a sm_100a sm_103a)) (fx= cc floor))
+            ((eq target 'sm_100f) (fx= (fx/ cc 10) 10)) (t (fx>= cc floor)))))
+
+  ;; Returns the newest PTX ISA supported by the CUDA driver API major/minor pair.
+  (def- driver-ptx-limit ((maj i64) (min i64)) -> i64
+    (cond ((fx< min 0) 0) ((fx>= maj 13) 90)
+          ((fx= maj 12) (cond ((fx>= min 9) 88) ((fx>= min 8) 87) ((fx>= min 6) 85) (t (fx+ 80 min))))
+          ((fx= maj 11) (fx+ 70 (if (fx> min 8) 8 min))) (t 0)))
+
+  ;; Checks authenticated PTX JIT records against the driver ISA ceiling and physical SM.
+  (def drv-ptx-may-load-p ((rec any) (req-key str) (req-meta any) (drv-maj i64) (drv-min i64) (dev-cc i64)) -> bool
+    (and (drv-auth-cache-record-valid-p rec req-key req-meta) (eq (get rec "image-kind") 'ptx)
+         (let ((isa (get rec "min-ptx-isa")) (target (get rec "ptx-target")))
+           (and (physical-target-p target dev-cc)
+                (fx>= isa (target-ptx-floor target)) (fx<= isa (driver-ptx-limit drv-maj drv-min))))))
+
+  ;; Checks authenticated CUBIN records for exact CC and compatible architecture suffix.
+  (def drv-cubin-may-load-p ((rec any) (req-key str) (req-meta any) (dev-cc i64)) -> bool
+    (and (drv-auth-cache-record-valid-p rec req-key req-meta) (eq (get rec "image-kind") 'cubin)
+         (let ((maj (get-or rec "cc-major" nil)) (min (get-or rec "cc-minor" nil)) (tgt (get-or rec "ptx-target" nil))
+               (suffix (get-or rec "cc-suffix" nil)))
+           (and (fixnump maj) (fixnump min) (fx> maj 0) (fx>= dev-cc 80)
+                (fx= maj (fx/ dev-cc 10)) (fx= min (fxmod dev-cc 10))
+                (cond ((null suffix) t)
+                      ((eq suffix 'a) (or (fx= dev-cc 90) (fx= dev-cc 100) (fx= dev-cc 103)))
+                      ((eq suffix 'f) (fx= maj 10)) (t nil))
+                (or (null tgt) (and (symbolp tgt) (physical-target-p tgt dev-cc)
+                                                    (fx= (arch-sm-num tgt) dev-cc)
+                                                    (or (null suffix) (equal tgt (sym (cat "sm_" (str dev-cc) (str suffix)))))))))))
+
+  ;; Indexes a proper participant list without coercing device IDs or accepting duplicates.
+  (def- p2p-devices ((xs any) (seen any)) -> any
+    (cond ((null xs) seen) ((and (pairp xs) (fixnump (car xs)) (not (has seen (car xs))))
+                          (p2p-devices (cdr xs) (put seen (car xs) t))) (t nil)))
+
+  ;; Validates every directed edge once and consumes the exact complete-graph edge budget.
+  (def- p2p-edges ((xs any) (devices any) (seen any) (left i64)) -> bool
+    (cond
+      ((null xs) (fx= left 0))
+      ((or (not (pairp xs)) (fx<= left 0)) nil)
+      (t (let ((p (car xs)))
+           (and (pairp p) (pairp (cdr p)) (equal (cddr p) '(1 1))
+                (fixnump (nth 2 p)) (fixnump (nth 3 p))
+                (let ((a (car p)) (b (cadr p)))
+                  (and (fixnump a) (fixnump b) (not (fx= a b)) (has devices a) (has devices b)
+                       (let ((dsts (get-or seen a (map))))
+                         (and (not (has dsts b)) (p2p-edges (cdr xs) devices (put seen a (put dsts b t)) (fx- left 1)))))))))))
+
+  ;; Requires P2P access and native atomic support in both directions for every participant pair.
+  (def p2p-sys-atomic-admitted-p ((participants any) (pair-probes any)) -> bool
+    (let ((devs (p2p-devices participants (map))))
+      (and (mapp devs) (let ((n (len devs))) (and (fx>= n 2) (p2p-edges pair-probes devs (map) (* n (- n 1))))))))
+
+  ;; --- Exact per-form PTX matrix validators and minimum .version calculator ---
+
+  ;; Validates exact sm_80/sm_89 dense and 2:4 sparse mma.sync shape/type/target legality.
+  (def mma-sync-legal-p ((shape sym) (a-ty sym) (b-ty sym) (c-ty sym) (d-ty sym)
+                         (sparse-p bool) (target sym)) -> bool
+    (let ((sm (arch-sm-num target)) (f16-ok (and (eq a-ty 'f16) (eq b-ty 'f16) (eq c-ty d-ty) (or (eq c-ty 'f32) (eq c-ty 'f16))))
+          (bf16-ok (and (eq a-ty 'bf16) (eq b-ty 'bf16) (eq c-ty 'f32) (eq d-ty 'f32)))
+          (i8-ok (and (or (eq a-ty 's8) (eq a-ty 'u8)) (or (eq b-ty 's8) (eq b-ty 'u8))
+                      (or (eq c-ty 's32) (eq c-ty 'i32)) (eq c-ty d-ty)))
+          (fp8-ok (and (or (eq a-ty 'e4m3) (eq a-ty 'e5m2)) (or (eq b-ty 'e4m3) (eq b-ty 'e5m2))
+                       (eq c-ty 'f32) (eq d-ty 'f32))))
+      (cond
+        ((fx< sm 80) nil)
+        (sparse-p (and (eq shape 'm16n8k32) (or f16-ok bf16-ok i8-ok)))
+        ((eq shape 'm16n8k16) (or f16-ok bf16-ok))
+        ((eq shape 'm16n8k8) (and (eq a-ty 'tf32) (eq b-ty 'tf32) (eq c-ty 'f32) (eq d-ty 'f32)))
+        ((eq shape 'm16n8k32) (or i8-ok (and (fx>= sm 89) fp8-ok)))
+        (t nil))))
+
+  ;; Validates cp.async cache-op and byte-width legality (ca: 4/8/16, cg: 16 only).
+  (def cp-async-v2-legal-p ((cache-op sym) (byte-width i64)) -> bool
+    (cond
+      ((eq cache-op 'ca) (or (fx= byte-width 4) (fx= byte-width 8) (fx= byte-width 16)))
+      ((eq cache-op 'cg) (fx= byte-width 16)) (t nil)))
+
+  ;; Validates redux.sync op/type legality ({add,min,max} with {i32,s32,u32}; {and,or,xor} with b32).
+  (def redux-sync-legal-p ((op sym) (ty sym)) -> bool
+    (cond
+      ((mem-sym-p op '(add min max)) (mem-sym-p ty '(i32 s32 u32)))
+      ((mem-sym-p op '(and or xor)) (eq ty 'b32)) (t nil)))
+
+  ;; Validates external shared-memory alignment (16, 128, or 1024 bytes only).
+  (def extern-smem-align-legal-p ((align i64)) -> bool
+    (or (fx= align 16) (fx= align 128) (fx= align 1024)))
+
+  ;; Merges a (min-ver . uses-v2) accumulator with an updated version floor and v2 flag.
+  (def- merge-scan ((acc (pair i64 bool)) (ver i64) (v2 bool)) -> (pair i64 bool)
+    (cons (if (fx>= (car acc) ver) (car acc) ver) (or (cdr acc) v2)))
+
+  ;; Returns t iff ty is a GIR v2 type outside the legacy v1 scalar set.
+  (def- v2-only-ty-p ((ty any)) -> bool (and (symbolp ty) (not (ir/scalar-ty-p ty))))
+
+  ;; Scans expression e into (min-ver . uses-v2) accumulator.
+  (def- scan-expr ((e any) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (not (pairp e)) acc
+      (let* ((tag (ir/expr-tag e)) (ty (ir/expr-ty e))
+             (a0 (if (v2-only-ty-p ty) (merge-scan acc 70 t) acc)))
+        (cond
+          ((eq tag 'e-cvt-fp8x2) (scan-exprs (list (nth 3 e) (nth 4 e)) (merge-scan a0 81 t)))
+          ((mem-sym-p tag '(e-e2m1-decode4 e-e2m1-decode4-lane)) (scan-expr (nth 2 e) (merge-scan a0 70 t)))
+          ((eq tag 'e-reg-array-get) (scan-expr (nth 3 e) (merge-scan a0 70 t)))
+          ((or (eq tag 'e-vote-sync) (eq tag 'e-redux-sync))
+           (scan-exprs (list (nth 3 e) (nth 4 e)) (merge-scan a0 70 t)))
+          ((eq tag 'e-shfl-sync) (scan-exprs (list (nth 3 e) (nth 4 e) (nth 5 e) (nth 6 e)) (merge-scan a0 70 t)))
+          ((eq tag 'e-ld-mem) (scan-expr (nth 5 e) (merge-scan a0 70 t)))
+          ((eq tag 'e-atom-mem) (scan-exprs (list (nth 6 e) (nth 7 e)) (merge-scan a0 70 t)))
+          ((eq tag 'e-cast) (scan-expr (nth 3 e) (if (v2-only-ty-p (nth 2 e)) (merge-scan a0 70 t) a0)))
+          ((mem-sym-p tag '(e-unop e-load-global e-load-shared)) (scan-expr (nth 3 e) a0))
+          ((or (eq tag 'e-binop) (eq tag 'e-atomic-add)) (scan-exprs (list (nth 3 e) (nth 4 e)) a0))
+          ((or (eq tag 'e-fma) (eq tag 'e-select)) (scan-exprs (list (nth 2 e) (nth 3 e) (nth 4 e)) a0))
+          ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor)) (scan-exprs (list (nth 2 e) (nth 3 e)) a0))
+          (t a0)))))
+
+  ;; Scans a list of expressions into (min-ver . uses-v2).
+  (def- scan-exprs ((es (list any)) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (null es) acc (scan-exprs (cdr es) (scan-expr (car es) acc))))
+
+  ;; Scans a list of statements into (min-ver . uses-v2).
+  (def- scan-stmts ((ss (list any)) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (null ss) acc
+      (let* ((s (car ss)) (tag (ir/stmt-tag s))
+             (a1 (cond
+                   ((eq tag 's-mma-sync)
+                    (let ((req (cond ((or (mem-sym-p (nth 2 s) '(e4m3 e5m2)) (mem-sym-p (nth 3 s) '(e4m3 e5m2))) 84)
+                                     ((nth 10 s) 71) (t 70))))
+                      (scan-expr (nth 11 s) (scan-exprs (append (nth 6 s) (append (nth 7 s) (nth 8 s))) (merge-scan acc req t)))))
+                   ((eq tag 's-ldmatrix) (scan-expr (nth 4 s) (merge-scan acc 70 t)))
+                   ((eq tag 's-e2m1-decode4) (scan-expr (nth 5 s) (merge-scan acc 70 t)))
+                   ((eq tag 's-cp-async-v2) (scan-exprs (list (nth 4 s) (nth 6 s)) (merge-scan acc 70 t)))
+                   ((mem-sym-p tag '(s-cp-async-wait-all s-reg-array s-extern-smem s-fence-mem)) (merge-scan acc 70 t))
+                   ((eq tag 's-reg-array-set) (scan-exprs (list (nth 3 s) (nth 4 s)) (merge-scan acc 70 t)))
+                   ((eq tag 's-st-mem) (scan-exprs (list (nth 5 s) (nth 6 s)) (merge-scan acc 70 t)))
+                   ((or (eq tag 's-let) (eq tag 's-set))
+                    (scan-expr (nth 3 s) (if (v2-only-ty-p (nth 2 s)) (merge-scan acc 70 t) acc)))
+                   ((mem-sym-p tag '(s-store-global s-store-shared s-atomic-add-void))
+                    (scan-exprs (list (nth 3 s) (nth 4 s)) (if (v2-only-ty-p (nth 2 s)) (merge-scan acc 70 t) acc)))
+                   ((eq tag 's-cp-async) (scan-exprs (list (nth 3 s) (nth 5 s)) acc))
+                   ((eq tag 's-mma-m16n8k16) (scan-exprs (append (nth 1 s) (append (nth 2 s) (nth 3 s))) acc))
+                   ((eq tag 's-if) (scan-stmts (nth 3 s) (scan-stmts (nth 2 s) (scan-expr (nth 1 s) acc))))
+                   ((eq tag 's-while) (scan-stmts (nth 2 s) (scan-expr (nth 1 s) acc))) (t acc))))
+        (scan-stmts (cdr ss) a1))))
+
+  ;; Returns t iff any kernel parameter uses a non-v1 GIR v2 element type (writable u16 slices are v1 packed bf16).
+  (def- params-use-v2-p ((ps (list ir/GirParam))) -> bool
+    (if (null ps) nil
+      (let* ((p (car ps)) (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))
+        (if (and (v2-only-ty-p ty) (not (and (eq k 'slice-mut) (eq ty 'u16))))
+          t (params-use-v2-p (cdr ps))))))
+
+  ;; Returns t iff any static shared-memory declaration uses a non-v1 GIR v2 element type.
+  (def- smems-use-v2-p ((ss (list ir/GirSmem))) -> bool
+    (cond ((null ss) nil) ((v2-only-ty-p (ir/girsmem-elem-ty (car ss))) t) (t (smems-use-v2-p (cdr ss)))))
+
+  ;; Delegates to gpu_verify_v2's single authoritative architecture PTX ISA floor table.
+  (def- target-ptx-floor ((target sym)) -> i64 (gv2/target-ptx-floor target))
+
+  ;; Returns the exact minimum integer PTX version code (70=7.0 .. 90=9.0) required by k and target.
+  (def min-ptx-version-code ((k ir/GirKernel) (target sym) (launch-abi bool)) -> i64
+    (let* ((b0 (target-ptx-floor target))
+           (base (if (and launch-abi (fx> b0 0) (fx< b0 78)) 78 b0)))
+      (if (fx= base 0) 0 (car (scan-stmts (ir/girkernel-body k) (cons base nil))))))
+
+  ;; Formats an integer PTX version code (e.g. 81, 84) into a PTX .version string ("8.1", "8.4").
+  (def ptx-version-str ((code i64)) -> str (cat (str (fx/ code 10)) "." (str (fxmod code 10))))
+
+  ;; Returns t iff kernel k contains any GIR v2 node or v2 parameter/shared-memory/expression type.
+  (def kernel-uses-v2-p ((k ir/GirKernel)) -> bool
+    (or (params-use-v2-p (ir/girkernel-params k))
+        (smems-use-v2-p (ir/girkernel-smem k))
+        (cdr (scan-stmts (ir/girkernel-body k) (cons 70 nil)))))
+
+  ;; --- Per-form fail-closed PTX line emitters ---
+
+  ;; Maps a GIR scalar/v2 type symbol to its canonical PTX type suffix string, or "" if invalid.
+  (def- v2-ptx-ty ((ty sym)) -> str
+    (tbl-get ty '((f32 . "f32") (f64 . "f64") (f16 . "f16") (bf16 . "bf16") (tf32 . "tf32")
+                  (e4m3 . "e4m3") (e5m2 . "e5m2") (i32 . "s32") (s32 . "s32") (u32 . "u32")
+                  (i64 . "s64") (u64 . "u64") (s8 . "s8") (u8 . "u8") (s16 . "s16") (u16 . "u16")
+                  (b8 . "b8") (b16 . "b16") (b32 . "b32") (b64 . "b64") (bool . "pred")
+                  (e4m3x2 . "b16") (e5m2x2 . "b16") (f16x2 . "b32") (bf16x2 . "b32")) ""))
+
+  ;; Emits a single validated dense or 2:4 sparse mma.sync instruction line.
+  (def emit-mma-sync-line ((shape sym) (a-ty sym) (b-ty sym) (c-ty sym) (d-ty sym)
+                           (d-regs (list str)) (a-regs (list str)) (b-regs (list str))
+                           (c-regs (list str)) (sparse-p bool) (sp-meta-reg (? str))
+                           (target sym)) -> (pair sym any)
+    (if (not (mma-sync-legal-p shape a-ty b-ty c-ty d-ty sparse-p target))
+      (err (cat "illegal mma.sync form for " (str target) ": " (str shape)))
+      (let* ((cd (if (eq c-ty 'f16) 2 4)) (i8p (or (eq a-ty 's8) (eq a-ty 'u8)))
+             (ac (if (and sparse-p i8p) 2 4)) (bc (if sparse-p (if i8p 2 4) 2))
+             (meta (if (stringp sp-meta-reg) sp-meta-reg "")))
+        (cond
+          ((not (and (fx= (length d-regs) cd) (fx= (length a-regs) ac)
+                     (fx= (length b-regs) bc) (fx= (length c-regs) cd)))
+           (err "mma.sync register operand count mismatch"))
+          ((and sparse-p (fx= (len meta) 0)) (err "sparse mma.sync requires metadata register"))
+          (t
+           (ok (list (cat (if sparse-p "mma.sp.sync.aligned." "mma.sync.aligned.")
+                          (str shape) ".row.col." (v2-ptx-ty d-ty) "." (v2-ptx-ty a-ty)
+                          "." (v2-ptx-ty b-ty) "." (v2-ptx-ty c-ty)
+                          " {" (string-join d-regs ", ") "}, {" (string-join a-regs ", ") "}, {"
+                          (string-join b-regs ", ") "}, {" (string-join c-regs ", ") "}"
+                          (if sparse-p (cat ", " meta ", 0x0;") ";")))))))))
+
+  ;; Emits a validated ldmatrix.sync.aligned.m8n8.{x1,x2,x4}{.trans}.shared.b16 line.
+  (def emit-ldmatrix-line ((width any) (trans-p bool) (dst-regs (list str)) (addr-reg str)) -> (pair sym any)
+    (let ((wi (tbl-get width '((x1 . ("x1" . 1)) (m8n8.x1 . ("x1" . 1)) (1 . ("x1" . 1))
+                               (x2 . ("x2" . 2)) (m8n8.x2 . ("x2" . 2)) (2 . ("x2" . 2))
+                               (x4 . ("x4" . 4)) (m8n8.x4 . ("x4" . 4)) (4 . ("x4" . 4))) nil)))
+      (cond
+        ((null wi) (err (cat "illegal ldmatrix width: " (str width))))
+        ((not (fx= (length dst-regs) (cdr wi))) (err (cat "ldmatrix dst count mismatch: " (car wi))))
+        ((fx= (len addr-reg) 0) (err "ldmatrix requires non-empty address register"))
+        (t (ok (list (cat "ldmatrix.sync.aligned.m8n8." (car wi) (if trans-p ".trans" "")
+                          ".shared.b16 {" (string-join dst-regs ", ") "}, [" addr-reg "];")))))))
+
+  ;; Emits a validated cp.async.{ca,cg}.shared.global instruction line.
+  (def emit-cp-async-v2-line ((cache-op sym) (byte-width i64) (smem-addr str) (gmem-addr str)) -> (pair sym any)
+    (cond
+      ((not (cp-async-v2-legal-p cache-op byte-width))
+       (err (cat "illegal cp.async form: " (str cache-op) " " (str byte-width) "B")))
+      ((or (fx= (len smem-addr) 0) (fx= (len gmem-addr) 0)) (err "cp.async requires non-empty addresses"))
+      (t (ok (list (cat "cp.async." (str cache-op) ".shared.global [" smem-addr "], ["
+                        gmem-addr "], " (str byte-width) ";"))))))
+
+  ;; Emits a validated shfl.sync.{bfly,down,up,idx}.b32 instruction line.
+  (def emit-shfl-sync-line ((mode sym) (dst-reg str) (src-reg str)
+                            (offset-op str) (clamp-op str) (mask-op str)) -> (pair sym any)
+    (if (not (mem-sym-p mode '(bfly down up idx))) (err (cat "illegal shfl.sync mode: " (str mode)))
+      (ok (list (cat "shfl.sync." (str mode) ".b32 " dst-reg ", " src-reg ", "
+                     offset-op ", " clamp-op ", " mask-op ";")))))
+
+  ;; Emits a validated vote.sync.{ballot,any,all} instruction line.
+  (def emit-vote-sync-line ((mode sym) (dst-reg str) (pred-reg str) (mask-op str)) -> (pair sym any)
+    (cond
+      ((eq mode 'ballot) (ok (list (cat "vote.sync.ballot.b32 " dst-reg ", " pred-reg ", " mask-op ";"))))
+      ((mem-sym-p mode '(any all))
+       (ok (list (cat "vote.sync." (str mode) ".pred " dst-reg ", " pred-reg ", " mask-op ";"))))
+      (t (err (cat "illegal vote.sync mode: " (str mode))))))
+
+  ;; Emits a validated redux.sync instruction line.
+  (def emit-redux-sync-line ((op sym) (ty sym) (dst-reg str) (src-reg str) (mask-op str)) -> (pair sym any)
+    (if (not (redux-sync-legal-p op ty)) (err (cat "illegal redux.sync pair: " (str op) " ." (str ty)))
+      (ok (list (cat "redux.sync." (str op) "." (v2-ptx-ty ty) " " dst-reg ", " src-reg ", " mask-op ";")))))
+
+  ;; Emits a validated sm_89+ packed FP8 conversion line (requires PTX ISA >= 8.1).
+  (def emit-cvt-fp8x2-line ((op sym) (dst-reg str) (a-reg str) (b-reg (? str)) (target sym)) -> (pair sym any)
+    (let ((info (tbl-get op '((e4m3x2-f32 . (t . "cvt.rn.satfinite.e4m3x2.f32 ")) (f32-to-e4m3x2 . (t . "cvt.rn.satfinite.e4m3x2.f32 "))
+                              (e5m2x2-f32 . (t . "cvt.rn.satfinite.e5m2x2.f32 ")) (f32-to-e5m2x2 . (t . "cvt.rn.satfinite.e5m2x2.f32 "))
+                              (f16x2-e4m3x2 . (nil . "cvt.rn.f16x2.e4m3x2 ")) (e4m3x2-to-f16x2 . (nil . "cvt.rn.f16x2.e4m3x2 "))
+                              (f16x2-e5m2x2 . (nil . "cvt.rn.f16x2.e5m2x2 ")) (e5m2x2-to-f16x2 . (nil . "cvt.rn.f16x2.e5m2x2 "))) nil))
+          (b-str (if (stringp b-reg) b-reg "")))
+      (cond
+        ((fx< (arch-sm-num target) 89) (err (cat "packed FP8 conversion requires sm_89+, got: " (str target))))
+        ((null info) (err (cat "illegal cvt-fp8x2 op: " (str op))))
+        ((and (car info) (fx= (len b-str) 0)) (err "cvt fp8x2.f32 requires 2 f32 source registers"))
+        ((car info) (ok (list (cat (cdr info) dst-reg ", " a-reg ", " b-str ";"))))
+        (t (ok (list (cat (cdr info) dst-reg ", " a-reg ";")))))))
+
+  ;; Looks up twice the E2M1 magnitude (0,1,2,3,4,6,8,12) and inserts the sign bit, even for zero.
+  (def- e2m1-lane-lines ((pk str) (out str) (t0 str) (t1 str) (t2 str) (lane i64)) -> (list str)
+    (list (cat "shr.u32 " t0 ", " pk ", " (str (fx* lane 4)) ";")
+          (cat "and.b32 " t1 ", " t0 ", 7;") (cat "shl.b32 " t1 ", " t1 ", 2;")
+          (cat "shr.u32 " t1 ", 0xC8643210, " t1 ";") (cat "and.b32 " t1 ", " t1 ", 15;")
+          (cat "cvt.rn.f32.u32 " out ", " t1 ";") (cat "mul.rn.f32 " out ", " out ", 0f3F000000;")
+          (cat "and.b32 " t2 ", " t0 ", 8;") (cat "shl.b32 " t2 ", " t2 ", 28;")
+          (cat "mov.b32 " t1 ", " out ";") (cat "or.b32 " t1 ", " t1 ", " t2 ";")
+          (cat "mov.b32 " out ", " t1 ";")))
+
+  ;; Emits at most four lanes with the same scratch registers.
+  (def- e2m1-lanes-loop ((pk str) (outs (list str)) (ts (list str)) (lane i64)) -> (list str)
+    (if (null outs) nil
+      (append (e2m1-lane-lines pk (car outs) (car ts) (cadr ts) (nth 2 ts) lane)
+              (e2m1-lanes-loop pk (cdr outs) ts (fx+ lane 1)))))
+
+  ;; Emits pure software e2m1 4-nibble decode from packed u32 without native sm_100f ops.
+  (def emit-e2m1-decode4-lines ((packed-reg str) (out-f32-regs (list str))
+                                (tmp-u32-regs (list str))) -> (pair sym any)
+    (cond
+      ((fx= (len packed-reg) 0) (err "e2m1-decode4 requires non-empty packed register"))
+      ((not (fx= (length out-f32-regs) 4)) (err "e2m1-decode4 requires 4 f32 output registers"))
+      ((fx< (length tmp-u32-regs) 3) (err "e2m1-decode4 requires at least 3 u32 temp registers"))
+      (t (ok (e2m1-lanes-loop packed-reg out-f32-regs tmp-u32-regs 0)))))
+
+  ;; Validates and emits a scoped global load or store line.
+  (def- emit-ldst-mem ((is-st bool) (order sym) (scope sym) (ty sym) (a str) (b str)) -> (pair sym any)
+    (cond
+      ((not (or (eq order 'relaxed) (eq order (if is-st 'release 'acquire))))
+       (err (cat "illegal mem order: " (str order))))
+      ((not (ir/mem-scope-p scope)) (err (cat "illegal mem scope: " (str scope))))
+      ((not (mem-sym-p ty '(u8 s8 b8 u16 s16 b16 i32 s32 u32 b32 f32 i64 s64 u64 b64 f64)))
+       (err (cat "illegal mem type: " (str ty))))
+      (is-st (ok (list (cat "st." (str order) "." (str scope) ".global." (v2-ptx-ty ty) " [" a "], " b ";"))))
+      (t (ok (list (cat "ld." (str order) "." (str scope) ".global." (v2-ptx-ty ty) " " a ", [" b "];"))))))
+
+  ;; Emits a validated scoped global load line: ld.{acquire,relaxed}.{cta,gpu,sys}.global.<ty>.
+  (def emit-ld-mem-line ((order sym) (scope sym) (ty sym) (dst-reg str) (addr-reg str)) -> (pair sym any)
+    (emit-ldst-mem nil order scope ty dst-reg addr-reg))
+
+  ;; Emits a validated scoped global store line: st.{release,relaxed}.{cta,gpu,sys}.global.<ty>.
+  (def emit-st-mem-line ((order sym) (scope sym) (ty sym) (addr-reg str) (val-reg str)) -> (pair sym any)
+    (emit-ldst-mem t order scope ty addr-reg val-reg))
+
+  ;; Emits a validated scoped global atomic line: atom.{sem}.{scope}.global.{op}.{ty}.
+  (def emit-atom-mem-line ((sem sym) (scope sym) (op sym) (ty sym)
+                           (dst-reg str) (addr-reg str) (val-reg str)) -> (pair sym any)
+    (let ((s-str (tbl-get sem '((relaxed . "relaxed") (acquire . "acquire")
+                                (release . "release") (acq-rel . "acq_rel")) ""))
+          (op-ok (cond
+                   ((eq op 'add) (mem-sym-p ty '(u32 s32 i32 u64 f32 f64)))
+                   ((mem-sym-p op '(min max)) (mem-sym-p ty '(u32 s32 i32 u64 i64)))
+                   ((mem-sym-p op '(and or xor exch)) (mem-sym-p ty '(b32 b64)))
+                   ((mem-sym-p op '(inc dec)) (eq ty 'u32)) (t nil))))
+      (cond
+        ((fx= (len s-str) 0) (err (cat "illegal atom semantics: " (str sem))))
+        ((not (ir/mem-scope-p scope)) (err (cat "illegal atom scope: " (str scope))))
+        ((not op-ok) (err (cat "illegal atom op/type: " (str op) " ." (str ty))))
+        (t (ok (list (cat "atom." s-str "." (str scope) ".global." (str op) "." (v2-ptx-ty ty)
+                          " " dst-reg ", [" addr-reg "], " val-reg ";")))))))
+
+  ;; Emits a validated memory fence line: fence.{acq_rel,sc}.{cta,gpu,sys};.
+  (def emit-fence-mem-line ((order sym) (scope sym)) -> (pair sym any)
+    (let ((o-str (tbl-get order '((acq-rel . "acq_rel") (sc . "sc")) "")))
+      (cond
+        ((fx= (len o-str) 0) (err (cat "illegal fence order: " (str order))))
+        ((not (ir/mem-scope-p scope)) (err (cat "illegal fence scope: " (str scope))))
+        (t (ok (list (cat "fence." o-str "." (str scope) ";")))))))
+
+  ;; Emits a validated .extern .shared .align {16,128,1024} .b8 <name>[]; declaration.
+  (def emit-extern-smem-decl ((align i64) (name str)) -> (pair sym any)
+    (cond
+      ((not (extern-smem-align-legal-p align)) (err (cat "illegal extern smem align: " (str align))))
+      ((not (valid-ptx-sym-p name)) (err (cat "invalid extern shared memory name: " (if (stringp name) name ""))))
+      (t (ok (list (cat ".extern .shared .align " (str align) " .b8 " name "[];"))))))
+
+  ;; Builds unrolled scalar .reg lines %ra_<id>_0..%ra_<id>_<cnt-1> (zero .local).
+  (def- reg-array-lines-loop ((id str) (pty str) (i i64) (cnt i64) (acc (list str))) -> (list str)
+    (if (fx>= i cnt) (reverse acc)
+      (reg-array-lines-loop id pty (fx+ i 1) cnt
+                            (cons (cat "    .reg ." pty " %ra_" id "_" (str i) ";") acc))))
+
+  ;; Emits unrolled scalar .reg declarations for a bounded register array (zero .local).
+  (def emit-reg-array-decls ((name str) (elem-ty sym) (count i64)) -> (pair sym any)
+    (let ((id (ptx-ident name))
+          (pty (if (mem-sym-p elem-ty '(f32 f64 i32 s32 u32 i64 u64 b32 b64 b16 u16 bool))
+                 (v2-ptx-ty elem-ty) "")))
+      (cond
+        ((fx= (len id) 0) (err "reg-array name must be non-empty"))
+        ((fx= (len pty) 0) (err (cat "illegal reg-array element type: " (str elem-ty))))
+        ((or (fx<= count 0) (fx> count 256)) (err (cat "reg-array count out of range: " (str count))))
+        (t (ok (reg-array-lines-loop id pty 0 count nil))))))
+
+  ;; --- Complete sm_80/sm_89 PTX module emitter (zero .local, exact min .version) ---
+
+  (struct Sm80State
+    (target sym) (warp-aligned bool) (regs any) (n-lbl i64) (vars any) (slices any)
+    (smems any) (smem-syms any) (reg-arrays any) (ra-decls (list str)) (ext-decls (list str)) (lines (list str))
+    (recycle any) (slots any))
+
+  ;; Appends one indented PTX instruction line to Sm80State.
+  (def- emit-ln ((st Sm80State) (ln str)) -> Sm80State
+    (sm80state-with-lines st (cons (cat "    " ln) (sm80state-lines st))))
+
+  ;; Appends a list of PTX instruction lines in order to Sm80State.
+  (def- emit-lns ((st Sm80State) (lns (list str))) -> Sm80State
+    (if (null lns) st (emit-lns (emit-ln st (car lns)) (cdr lns))))
+
+  ;; Allocates a fresh label L_<N> in Sm80State.
+  (def- fresh-lbl ((st Sm80State)) -> (pair str Sm80State)
+    (let ((n (sm80state-n-lbl st))) (cons (cat "L_" (str n)) (sm80state-with-n-lbl st (fx+ n 1)))))
+
+  ;; Maps a GIR scalar/v2 type to its Sm80State register class symbol.
+  (def- ty-reg-cls ((ty sym)) -> sym
+    (tbl-get ty '((bool . p) (i32 . r) (s32 . r) (u32 . ru) (i64 . rd) (u64 . rdu)
+                  (f32 . f) (f64 . fd) (b16 . rhb) (f16 . rhb) (bf16 . rhb)
+                  (e4m3x2 . rhb) (e5m2x2 . rhb) (u16 . rhu) (s16 . rhb)
+                  (u8 . ru) (s8 . r) (b8 . rb) (b64 . rdb)) 'rb))
+
+  ;; Uses legal move widths rather than scalar arithmetic suffixes for packed and narrow types.
+  (def- mov-ty ((ty sym)) -> str
+    (cond ((mem-sym-p ty '(f16 bf16 s16)) "b16") ((mem-sym-p ty '(tf32 b8 e4m3 e5m2)) "b32")
+          ((eq ty 'u8) "u32") ((eq ty 's8) "s32") (t (v2-ptx-ty ty))))
+
+  ;; Copies predicate locals with a legal predicate instruction, and scalar locals with mov.
+  (def- copy-line ((ty sym) (dst str) (src str)) -> str
+    (if (eq ty 'bool) (cat "or.pred " dst ", " src ", " src ";")
+      (cat "mov." (mov-ty ty) " " dst ", " src ";")))
+
+  ;; Allocates a fresh register in class cls, returning (reg . st2).
+  (def- fresh-reg ((st Sm80State) (cls sym)) -> (pair str Sm80State)
+    (let* ((rm (sm80state-regs st)) (n (map-get-or rm cls 0)))
+      (cons (cat "%" (str cls) (str n)) (sm80state-with-regs st (put rm cls (fx+ n 1))))))
+
+  ;; Returns the uppercase hexadecimal digit string for a 4-bit nibble in [0, 15].
+  (def- hex-nibble ((v i64)) -> str (string-ref "0123456789ABCDEF" v))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character uppercase hex string.
+  (def- u32-to-hex8 ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (cat (hex-nibble (fxand (fxshr u 28) 15)) (hex-nibble (fxand (fxshr u 24) 15))
+           (hex-nibble (fxand (fxshr u 20) 15)) (hex-nibble (fxand (fxshr u 16) 15))
+           (hex-nibble (fxand (fxshr u 12) 15)) (hex-nibble (fxand (fxshr u 8) 15))
+           (hex-nibble (fxand (fxshr u 4) 15)) (hex-nibble (fxand u 15)))))
+
+  ;; Formats an f64 value as a PTX 0fXXXXXXXX single-precision IEEE hex literal.
+  (def fmt-f32-hex ((x f64)) -> str (cat "0f" (u32-to-hex8 (bc/f32-to-bits x))))
+
+  ;; Formats an f64 value as a PTX 0dXXXXXXXXXXXXXXXX double-precision IEEE hex literal.
+  (def fmt-f64-hex ((x f64)) -> str
+    (let ((bits (bc/f64-to-bits x))) (cat "0d" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))
+
+  ;; Formats a non-zero U64 pair into a decimal digit string using u64-divmod.
+  (def- u64-dec-loop ((u (pair i64 i64)) (acc (list str))) -> str
+    (if (num/u64-eq u (cons 0 0)) (string-join acc "")
+      (let* ((qr (num/u64-divmod u (cons 10 0)))
+             (d (car (cdr qr))))
+        (u64-dec-loop (car qr) (cons (str d) acc)))))
+
+  ;; Formats an unsigned 64-bit limb pair as a decimal integer string.
+  (def u64-to-dec ((u (pair i64 i64))) -> str (if (num/u64-eq u (cons 0 0)) "0" (u64-dec-loop u nil)))
+
+  ;; Formats a signed 64-bit limb pair as a decimal integer string.
+  (def i64-to-dec ((u (pair i64 i64))) -> str
+    (cond
+      ((and (fx= (car u) 0) (fx= (cdr u) 2147483648)) "-9223372036854775808")
+      ((fx>= (cdr u) 2147483648) (cat "-" (u64-to-dec (num/u64-neg u)))) (t (u64-to-dec u))))
+
+  ;; Normalizes a raw integer or U64 limb pair into a canonical U64 limb pair.
+  (def to-u64-val ((v any)) -> (pair i64 i64)
+    (if (pairp v) (num/u64-make (car v) (cdr v)) (num/u64-from-fixnum v)))
+
+  ;; Converts an integer or float literal value to f64.
+  (def to-f64-val ((v any)) -> f64 (if (f64p v) v (f64 v)))
+
+  ;; Maps a non-warp-id SIMT coordinate symbol to its PTX special register name, or "".
+  (def coord-sreg ((which sym)) -> str
+    (cond
+      ((eq which 'tid-x) "%tid.x") ((eq which 'tid-y) "%tid.y") ((eq which 'tid-z) "%tid.z")
+      ((eq which 'bid-x) "%ctaid.x") ((eq which 'bid-y) "%ctaid.y") ((eq which 'bid-z) "%ctaid.z")
+      ((eq which 'bdim-x) "%ntid.x") ((eq which 'bdim-y) "%ntid.y") ((eq which 'bdim-z) "%ntid.z")
+      ((eq which 'gdim-x) "%nctaid.x") ((eq which 'gdim-y) "%nctaid.y") ((eq which 'gdim-z) "%nctaid.z")
+      ((eq which 'lane-id) "%laneid") (t "")))
+
+  ;; Returns t iff v is an exact non-float integer.
+  (def- int-p ((v any)) -> bool (and (numberp v) (not (f64p v))))
+
+  ;; Returns t iff v is an exact non-float integer within inclusive bounds [lo, hi].
+  (def- int-in-p ((v any) (lo any) (hi any)) -> bool (and (int-p v) (>= v lo) (<= v hi)))
+
+  ;; Returns t iff v is a canonical 2-limb (lo . hi) unsigned 32-bit pair.
+  (def- u64-pair-p ((v any)) -> bool
+    (and (pairp v) (int-in-p (car v) 0 4294967295) (int-in-p (cdr v) 0 4294967295)))
+
+  ;; Formats a validated scalar or narrow literal into PTX syntax, failing closed on invalid values.
+  (def- fmt-imm ((ty sym) (val any)) -> (pair sym any)
+    (cond
+      ((and (eq ty 'f32) (or (f64p val) (numberp val))) (ok (fmt-f32-hex (to-f64-val val))))
+      ((and (eq ty 'f64) (or (f64p val) (numberp val))) (ok (fmt-f64-hex (to-f64-val val))))
+      ((and (mem-sym-p ty '(i32 s32)) (int-in-p val -2147483648 2147483647)) (ok (str (num/u32-to-i32 val))))
+      ((and (mem-sym-p ty '(u32 b32 f16x2 bf16x2)) (int-in-p val -2147483648 4294967295))
+       (ok (str (num/u32-mask val))))
+      ((and (eq ty 'i64) (u64-pair-p val)) (ok (i64-to-dec (num/u64-make (car val) (cdr val)))))
+      ((and (eq ty 'i64) (int-in-p val -9223372036854775808 9223372036854775807))
+       (ok (if (fixnump val) (i64-to-dec (num/u64-from-fixnum val)) (str val))))
+      ((and (mem-sym-p ty '(u64 b64)) (u64-pair-p val)) (ok (u64-to-dec (num/u64-make (car val) (cdr val)))))
+      ((and (mem-sym-p ty '(u64 b64)) (int-in-p val 0 18446744073709551615))
+       (ok (if (fixnump val) (u64-to-dec (num/u64-from-fixnum val)) (str val))))
+      ((and (mem-sym-p ty '(b8 u8)) (int-in-p val 0 255)) (ok (str val)))
+      ((and (eq ty 's8) (int-in-p val -128 127)) (ok (str val)))
+      ((and (mem-sym-p ty '(b16 u16 f16 bf16 e4m3x2 e5m2x2)) (int-in-p val 0 65535)) (ok (str val)))
+      ((and (eq ty 's16) (int-in-p val -32768 32767)) (ok (str val)))
+      (t (err (cat "invalid literal value for type " (str ty))))))
+
+  ;; Resolves a constant-indexed register-array slot to (elem-ty . reg-name).
+  (def- resolve-ra-slot ((st Sm80State) (name str) (idx-e any)) -> (pair sym any)
+    (let ((info (map-get-or (sm80state-reg-arrays st) name nil))
+          (idx (gv2/static-reg-idx idx-e)))
+      (cond
+        ((null info) (err (cat "undeclared reg-array: " name)))
+        ((fx< idx 0) (err (cat "dynamic index into reg-array forbidden (PAG-1a): " name)))
+        ((fx>= idx (cdr info)) (err (cat "reg-array index out of bounds: " name)))
+        (t (ok (cons (car info) (cat "%ra_" (ptx-ident name) "_" (str idx))))))))
+
+  ;; Computes a global or shared byte address register from base, index expr, and element stride.
+  (def- sm80-addr ((st Sm80State) (is-global bool) (name str) (idx-e any)) -> (pair sym any)
+    (let ((info (map-get-or (if is-global (sm80state-slices st) (sm80state-smems st)) name nil)))
+      (if (null info) (err (cat (if is-global "unknown global slice: " "unknown shared array: ") name))
+        (with-ok ((ri (sm80-emit-expr st idx-e)))
+          (let* ((ity (ir/expr-ty idx-e)) (esz (if is-global (ir/ty-bytes (nth 0 info)) (nth 1 info)))
+                 (cls (if is-global 'rdu 'ru)) (uty (if is-global 'u64 'u32))
+                 (bty (if is-global "b64" "b32")) (aty (if is-global "u64" "u32"))
+                 (bp (if is-global (cons (nth 1 info) (cdr ri))
+                       (let ((b (fresh-reg (cdr ri) 'ru)))
+                         (cons (car b) (emit-ln (cdr b) (cat "mov.u32 " (car b) ", " (nth 0 info) ";"))))))
+                 (up (if (eq ity uty) (cons (car ri) (cdr bp))
+                       (let ((u (fresh-reg (cdr bp) cls)))
+                         (cons (car u) (emit-ln (cdr u) (cat "cvt." aty "." (v2-ptx-ty ity) " " (car u) ", " (car ri) ";"))))))
+                 (ap (fresh-reg (cdr up) cls)))
+            (if (fx<= esz 1)
+              (ok (cons (car ap) (emit-ln (cdr ap) (cat "add." aty " " (car ap) ", " (car bp) ", " (car up) ";"))))
+              (let* ((sh (cond ((fx= esz 2) "1") ((fx= esz 4) "2") (t "3"))) (op (fresh-reg (cdr ap) cls))
+                     (s1 (emit-ln (cdr op) (cat "shl." bty " " (car op) ", " (car up) ", " sh ";"))))
+                (ok (cons (car ap) (emit-ln s1 (cat "add." aty " " (car ap) ", " (car bp) ", " (car op) ";")))))))))))
+
+  ;; Evaluates an expression as an immediate string if non-bool e-lit, else emits into a register.
+  (def- sm80-imm-or-reg ((st Sm80State) (e any)) -> (pair sym any)
+    (if (and (pairp e) (eq (ir/expr-tag e) 'e-lit) (not (eq (ir/expr-ty e) 'bool)))
+      (with-ok ((imm (fmt-imm (ir/expr-ty e) (nth 2 e)))) (ok (cons imm st)))
+      (sm80-emit-expr st e)))
+
+  ;; Emits a list of expressions into registers, returning (ok (regs . st2)).
+  (def- sm80-emit-exprs ((st Sm80State) (es (list any)) (acc (list str))) -> (pair sym any)
+    (if (null es) (ok (cons (reverse acc) st))
+      (with-ok ((r (sm80-emit-expr st (car es)))) (sm80-emit-exprs (cdr r) (cdr es) (cons (car r) acc)))))
+
+  ;; Copies each register in regs into a fresh .b32 register for MMA A/B operands.
+  (def- sm80-to-b32 ((st Sm80State) (regs (list str)) (acc (list str))) -> (pair any Sm80State)
+    (cond ((null regs) (cons (reverse acc) st))
+          ((string-eq-at (car regs) 0 "%rb") (sm80-to-b32 st (cdr regs) (cons (car regs) acc)))
+          (t (let ((rb (fresh-reg st 'rb)))
+               (sm80-to-b32 (emit-ln (cdr rb) (cat "mov.b32 " (car rb) ", " (car regs) ";"))
+                            (cdr regs) (cons (car rb) acc))))))
+
+  ;; Uses .b32 for both packed half accumulators, staging u32 GIR destinations only if needed.
+  (def- mma-half-dests ((st Sm80State) (regs (list str)) (acc (list str))) -> (pair (list str) Sm80State)
+    (cond ((null regs) (cons (reverse acc) st))
+          ((string-eq-at (car regs) 0 "%rb") (mma-half-dests st (cdr regs) (cons (car regs) acc)))
+          (t (let ((r (fresh-reg st 'rb))) (mma-half-dests (cdr r) (cdr regs) (cons (car r) acc))))))
+
+  ;; Writes back staged packed accumulators without emitting redundant self-moves.
+  (def- mma-half-writeback ((st Sm80State) (regs (list str)) (staged (list str))) -> Sm80State
+    (if (null regs) st
+      (mma-half-writeback (if (equal (car regs) (car staged)) st
+                            (emit-ln st (cat "mov.b32 " (car regs) ", " (car staged) ";")))
+                          (cdr regs) (cdr staged))))
+
+  ;; Resolves declared destinations and checks their PTX register class.
+  (def- sm80-resolve-vars ((st Sm80State) (names (list str)) (cls sym) (acc (list str))) -> (pair sym any)
+    (if (null names) (ok (reverse acc))
+      (let ((vi (get-or (sm80state-vars st) (car names) nil)))
+        (if (or (null vi) (not (or (eq (ty-reg-cls (car vi)) cls) (and (eq cls 'rb) (eq (car vi) 'u32)))))
+          (err (cat "unbound or incorrectly typed destination: " (car names)))
+          (sm80-resolve-vars st (cdr names) cls (cons (cdr vi) acc))))))
+
+  ;; Gives a local its optimizer-assigned slot, otherwise allocating a fresh register.
+  (def- sm80-var-reg ((st Sm80State) (name str) (ty sym)) -> (pair str Sm80State)
+    (let* ((slot (get-or (sm80state-recycle st) name name)) (key (cat (str ty) ":" slot))
+           (reg (get-or (sm80state-slots st) key nil)))
+      (if (null reg)
+        (let ((r (fresh-reg st (ty-reg-cls ty))))
+          (cons (car r) (sm80state-with-slots (cdr r) (put (sm80state-slots st) key (car r)))))
+        (cons reg st))))
+
+  ;; Supplies the .b16 FP8 source, unpacking the low half only from a 32-bit carrier.
+  (def- sm80-fp8-source ((st Sm80State) (src str) (ty sym)) -> (pair sym any)
+    (cond
+      ((mem-sym-p ty '(b16 e4m3x2 e5m2x2)) (ok (cons src st)))
+      ((eq ty 'u16)
+       (let ((r (fresh-reg st 'rhb)))
+         (ok (cons (car r) (emit-ln (cdr r) (cat "mov.b16 " (car r) ", " src ";"))))))
+      ((mem-sym-p ty '(f16x2 bf16x2 b32 u32))
+       (let* ((lo (fresh-reg st 'rhb)) (hi (fresh-reg (cdr lo) 'rhb)))
+         (ok (cons (car lo) (emit-ln (cdr hi) (cat "mov.b32 {" (car lo) ", " (car hi) "}, " src ";"))))))
+      (t (err "cvt fp8x2 requires a 16-bit or 32-bit packed source"))))
+
+  ;; Emits packed sm_89+ FP8 conversion expression e-cvt-fp8x2.
+  (def- sm80-emit-cvt-fp8x2 ((st Sm80State) (ty sym) (e any)) -> (pair sym any)
+    (let* ((ae (nth 3 e)) (be (nth 4 e)) (op (nth 2 e)) (src-ty (ir/expr-ty ae))
+           (to-fp8 (mem-sym-p op '(e4m3x2-f32 f32-to-e4m3x2 e5m2x2-f32 f32-to-e5m2x2))))
+      (cond
+        ((and to-fp8 (not (and (eq src-ty 'f32) (not (null be)) (eq (ir/expr-ty be) 'f32))))
+         (err "cvt fp8x2.f32 requires two f32 sources"))
+        ((and (not to-fp8) (not (null be))) (err "cvt f16x2.fp8x2 requires one packed source"))
+        (t
+         (with-ok ((ra (sm80-emit-expr st ae))
+                   (rb (if to-fp8 (sm80-emit-expr (cdr ra) be) (ok (cons nil (cdr ra)))))
+                   (ap (if to-fp8 (ok (cons (car ra) (cdr rb))) (sm80-fp8-source (cdr rb) (car ra) src-ty))))
+           (let ((dst (fresh-reg (cdr ap) (if to-fp8 'rhb 'rb))))
+             (with-ok ((lns (emit-cvt-fp8x2-line op (car dst) (car ap) (car rb) (sm80state-target st))))
+               (let ((s1 (emit-lns (cdr dst) lns)))
+                 (if (and to-fp8 (or (eq ty 'u32) (eq ty 'b32)))
+                   (let* ((rhu (fresh-reg s1 'rhu)) (ru (fresh-reg (cdr rhu) 'ru))
+                          (s2 (emit-ln (cdr ru) (cat "mov.b16 " (car rhu) ", " (car dst) ";"))))
+                     (ok (cons (car ru) (emit-ln s2 (cat "cvt.u32.u16 " (car ru) ", " (car rhu) ";")))))
+                   (ok (cons (car dst) s1)))))))))))
+
+  ;; Appends validated instruction lines for fresh-reg result dst into Sm80State, returning (ok (reg . st2)).
+  (def- finish-reg-lns ((dst (pair str Sm80State)) (lns-res (pair sym any))) -> (pair sym any)
+    (with-ok ((lns lns-res)) (ok (cons (car dst) (emit-lns (cdr dst) lns)))))
+
+  ;; Decodes one or all four lanes after evaluating the packed source exactly once.
+  (def- sm80-e2m1 ((st Sm80State) (packed any) (outs (list str)) (lane i64)) -> (pair sym any)
+    (if (or (fx< lane 0) (fx> lane 3) (not (mem-sym-p (ir/expr-ty packed) '(u32 b32))))
+      (err "e2m1 decode requires u32/b32 source and lane in [0, 3]")
+      (with-ok ((pk (sm80-emit-expr st packed)))
+        (let* ((t0 (fresh-reg (cdr pk) 'ru)) (t1 (fresh-reg (cdr t0) 'ru)) (t2 (fresh-reg (cdr t1) 'ru)))
+          (ok (emit-lns (cdr t2) (if (null (cdr outs)) (e2m1-lane-lines (car pk) (car outs) (car t0) (car t1) (car t2) lane)
+                                  (e2m1-lanes-loop (car pk) outs (list (car t0) (car t1) (car t2)) 0))))))))
+
+  ;; Emits a GIR v2 expression node into a register, returning (ok (reg . st2)).
+  (def- sm80-emit-expr-v2 ((st Sm80State) (tag sym) (ty sym) (e any)) -> (pair sym any)
+    (cond
+      ((eq tag 'e-shfl-sync)
+       (if (not (sm80state-warp-aligned st)) (err "shfl.sync requires warp-aligned block size")
+         (with-ok ((rm (sm80-imm-or-reg st (nth 3 e))) (rv (sm80-emit-expr (cdr rm) (nth 4 e)))
+                   (ro (sm80-imm-or-reg (cdr rv) (nth 5 e))) (rc (sm80-imm-or-reg (cdr ro) (nth 6 e))))
+           (let* ((bs (fresh-reg (cdr rc) 'rb)) (bd (fresh-reg (cdr bs) 'rb))
+                  (dst (fresh-reg (cdr bd) (ty-reg-cls ty)))
+                  (s1 (emit-ln (cdr dst) (cat "mov.b32 " (car bs) ", " (car rv) ";"))))
+             (with-ok ((lns (emit-shfl-sync-line (nth 2 e) (car bd) (car bs) (car ro) (car rc) (car rm))))
+               (ok (cons (car dst) (emit-ln (emit-lns s1 lns) (cat "mov.b32 " (car dst) ", " (car bd) ";")))))))))
+      ((or (eq tag 'e-vote-sync) (eq tag 'e-redux-sync))
+       (if (not (sm80state-warp-aligned st)) (err (cat (str tag) " requires warp-aligned block size"))
+         (with-ok ((rm (sm80-imm-or-reg st (nth 3 e))) (rv (sm80-emit-expr (cdr rm) (nth 4 e))))
+           (let ((dst (fresh-reg (cdr rv) (ty-reg-cls ty))))
+             (finish-reg-lns dst
+               (if (eq tag 'e-vote-sync)
+                 (emit-vote-sync-line (nth 2 e) (car dst) (car rv) (car rm))
+                 (emit-redux-sync-line (nth 2 e) ty (car dst) (car rv) (car rm))))))))
+      ((eq tag 'e-reg-array-get)
+       (with-ok ((slot (resolve-ra-slot st (nth 2 e) (nth 3 e)))) (ok (cons (cdr slot) st))))
+      ((eq tag 'e-cvt-fp8x2) (sm80-emit-cvt-fp8x2 st ty e))
+      ((mem-sym-p tag '(e-e2m1-decode4 e-e2m1-decode4-lane))
+       (let ((r (fresh-reg st 'f)) (lane (if (eq tag 'e-e2m1-decode4) 0 (nth 3 e))))
+         (if (and (eq ty 'f32) (fixnump lane))
+           (with-ok ((s1 (sm80-e2m1 (cdr r) (nth 2 e) (list (car r)) lane))) (ok (cons (car r) s1)))
+           (err "e2m1 decode requires f32 result and constant integer lane"))))
+      ((eq tag 'e-ld-mem)
+       (with-ok ((ra (sm80-addr st t (nth 4 e) (nth 5 e))))
+         (let ((dst (fresh-reg (cdr ra) (ty-reg-cls ty))))
+           (finish-reg-lns dst (emit-ld-mem-line (nth 2 e) (nth 3 e) ty (car dst) (car ra))))))
+      ((eq tag 'e-atom-mem)
+       (with-ok ((ra (sm80-addr st t (nth 5 e) (nth 6 e))) (rv (sm80-emit-expr (cdr ra) (nth 7 e))))
+         (let ((dst (fresh-reg (cdr rv) (ty-reg-cls ty))))
+           (finish-reg-lns dst (emit-atom-mem-line (nth 2 e) (nth 3 e) (nth 4 e) ty (car dst) (car ra) (car rv))))))
+      (t (err (cat "unsupported sm80 expression tag: " (str tag))))))
+
+  ;; Lowers unary scalar and packing instructions onto their legal PTX register widths.
+  (def- sm80-unop ((st Sm80State) (ty sym) (op sym) (a str)) -> (pair sym any)
+    (let* ((d (fresh-reg st (ty-reg-cls ty))) (r (car d)) (pty (v2-ptx-ty ty))
+           (inst (tbl-get op '((not . "not.pred") (rsqrt-approx . "rsqrt.approx.f32")
+                               (exp2-approx . "ex2.approx.f32") (log2-approx . "lg2.approx.f32")) "")))
+      (cond
+        ((not (equal inst "")) (ok (cons r (emit-ln (cdr d) (cat inst " " r ", " a ";")))))
+        ((eq op 'neg) (ok (cons r (emit-ln (cdr d) (if (ir/unsigned-int-ty-p ty) (cat "sub." pty " " r ", 0, " a ";")
+                                                    (cat "neg." pty " " r ", " a ";"))))))
+        ((mem-sym-p op '(abs sqrt bit-not))
+         (ok (cons r (emit-ln (cdr d) (cat (cond ((eq op 'sqrt) (cat "sqrt.rn." pty))
+                                               ((eq op 'bit-not) (if (fx= (ir/ty-bytes ty) 8) "not.b64" "not.b32"))
+                                               ((ir/unsigned-int-ty-p ty) (cat "mov." pty)) (t (cat "abs." pty)))
+                                          " " r ", " a ";")))))
+        ((mem-sym-p op '(f32-to-bf16-u32 f32-to-f16-u32 f16-u32-to-f32))
+         (let* ((h (fresh-reg (cdr d) 'rhb)) (u (fresh-reg (cdr h) 'rhu)))
+           (ok (cons r (emit-lns (cdr u)
+              (if (eq op 'f16-u32-to-f32)
+                (list (cat "cvt.u16.u32 " (car u) ", " a ";") (cat "mov.b16 " (car h) ", " (car u) ";")
+                      (cat "cvt.f32.f16 " r ", " (car h) ";"))
+                (list (cat "cvt.rn." (if (eq op 'f32-to-f16-u32) "f16" "bf16") ".f32 " (car h) ", " a ";")
+                      (cat "mov.b16 " (car u) ", " (car h) ";") (cat "cvt.u32.u16 " r ", " (car u) ";"))))))))
+        ((eq op 'bf16-u32-to-f32)
+         (let ((b (fresh-reg (cdr d) 'rb)))
+           (ok (cons r (emit-lns (cdr b) (list (cat "shl.b32 " (car b) ", " a ", 16;") (cat "mov.b32 " r ", " (car b) ";")))))))
+        (t (err (cat "unsupported unary op: " (str op)))))))
+
+  ;; Lowers integer division, masked shifts and typed arithmetic without checked-kernel fault handling.
+  (def- sm80-binop ((st Sm80State) (ty sym) (src sym) (op sym) (a str) (b str)) -> (pair sym any)
+    (let* ((d (fresh-reg st (ty-reg-cls ty)))
+           (r (car d))
+           (pty (v2-ptx-ty ty))
+           (flt (ir/float-ty-p ty))
+           (bits
+             (cond
+               ((fx= (ir/ty-bytes ty) 8) "b64")
+               ((eq ty 'bool) "pred")
+               (t "b32")))
+           (bit-op (tbl-get op '((bit-and . "and") (bit-or . "or") (bit-xor . "xor")) "")))
+      (cond
+        ((and (eq src 'bool) (mem-sym-p op '(eq ne)))
+         (let ((s0 (emit-ln (cdr d) (cat "xor.pred " r ", " a ", " b ";"))))
+           (ok (cons r (if (eq op 'ne) s0 (emit-ln s0 (cat "not.pred " r ", " r ";")))))))
+        ((mem-sym-p op '(shl shr))
+         (let* ((u (fresh-reg (cdr d) 'ru)) (wide (equal bits "b64")) (v (car u))
+                (s0 (cond
+                      ((not wide) (cdr u))
+                      ((eq ty 'b64)
+                       (let ((u64t (fresh-reg (cdr u) 'rdu)))
+                         (emit-lns (cdr u64t) (list (cat "mov.b64 " (car u64t) ", " b ";")
+                                                    (cat "cvt.u32.u64 " v ", " (car u64t) ";")))))
+                      (t (emit-ln (cdr u) (cat "cvt.u32." pty " " v ", " b ";"))))))
+           (ok (cons r (emit-lns s0 (list (cat "and.b32 " v ", " (if wide v b) ", " (if wide "63" "31") ";")
+                                          (cat (if (eq op 'shl) (cat "shl." bits) (cat "shr." pty)) " " r ", " a ", " v ";")))))))
+        ((eq op 'div-ceil)
+         (let* ((p (fresh-reg (cdr d) 'p)) (tmp (fresh-reg (cdr p) (ty-reg-cls ty))) (v (car tmp))
+                (guard (cat "@!" (car p) " ")))
+           (ok (cons r (emit-lns (cdr tmp) (list (cat "mov." pty " " r ", 0;")
+               (cat "setp.eq." pty " " (car p) ", " a ", 0;") (cat guard "sub." pty " " v ", " a ", 1;")
+               (cat guard "div." pty " " v ", " v ", " b ";") (cat guard "add." pty " " r ", " v ", 1;")))))))
+        ((and (eq ty 'f64) (mem-sym-p op '(min max))) (sm80-f64-minmax (cdr d) r op a b))
+        (t (let ((inst (cond ((mem-sym-p op '(eq ne lt le gt ge))
+                              (cat "setp." (if (and (eq op 'ne) (ir/float-ty-p src)) "neu" (str op)) "." (v2-ptx-ty src)))
+                             ((not (equal bit-op "")) (cat bit-op "." bits))
+                             ((mem-sym-p op '(add sub mul div rem min max))
+                              (cat (str op) (cond ((and flt (mem-sym-p op '(min max))) ".NaN.") (flt ".rn.")
+                                                  ((eq op 'mul) ".lo.") (t ".")) pty)) (t ""))))
+             (if (equal inst "") (err (cat "unsupported binop: " (str op)))
+               (ok (cons r (emit-ln (cdr d) (cat inst " " r ", " a ", " b ";"))))))))))
+
+  ;; Selects f64 min/max with NaN propagation and IEEE signed-zero tie breaking.
+  (def- sm80-f64-minmax ((st Sm80State) (d str) (op sym) (a str) (b str)) -> (pair sym any)
+    (let* ((p (fresh-reg st 'p)) (bits (fresh-reg (cdr p) 'rdb)) (tie (fresh-reg (cdr bits) 'fd)) (v (car p)))
+      (ok (cons d (emit-lns (cdr tie) (list
+        (cat "setp." (if (eq op 'min) "lt" "gt") ".f64 " v ", " a ", " b ";") (cat "selp.f64 " d ", " a ", " b ", " v ";")
+        (cat (if (eq op 'min) "or.b64 " "and.b64 ") (car bits) ", " a ", " b ";") (cat "mov.b64 " (car tie) ", " (car bits) ";")
+        (cat "setp.eq.f64 " v ", " a ", " b ";") (cat "@" v " mov.f64 " d ", " (car tie) ";")
+        (cat "setp.nan.f64 " v ", " b ", " b ";") (cat "@" v " mov.f64 " d ", " b ";")
+        (cat "setp.nan.f64 " v ", " a ", " a ";") (cat "@" v " mov.f64 " d ", " a ";")))))))
+
+  ;; Uses exact element-width storage suffixes (never widening b8 to b32) for memory and parameter ops.
+  (def- storage-ty ((ty sym)) -> str
+    (cond ((mem-sym-p ty '(bool e4m3 e5m2)) "u8") ((eq ty 'b8) "b8") ((eq ty 's8) "s8") ((eq ty 'u8) "u8")
+          (t (mov-ty ty))))
+
+  ;; Returns t iff ty is a floating-point type supported by scalar PTX casts (f16, bf16, f32, f64).
+  (def- cast-float-ty-p ((ty sym)) -> bool (mem-sym-p ty '(f16 bf16 f32 f64)))
+
+  ;; Returns t iff ty is an integer type supported by scalar PTX casts.
+  (def- cast-int-ty-p ((ty sym)) -> bool (mem-sym-p ty '(u8 s8 u16 s16 i32 s32 u32 i64 u64)))
+
+  ;; Returns t iff ty is a bit/packed type restricted to same-width mov.b* reinterpret casts.
+  (def- cast-bit-ty-p ((ty sym)) -> bool (mem-sym-p ty '(b8 b16 b32 b64 f16x2 bf16x2 e4m3x2 e5m2x2)))
+
+  ;; Lowers bf16 (.b16 register) to f32 (.f32 register) via legal sm_80+ bit-shift expansion.
+  (def- sm80-bf16-to-f32 ((st Sm80State) (a str)) -> (pair str Sm80State)
+    (let* ((h (fresh-reg st 'rhu)) (u (fresh-reg (cdr h) 'ru))
+           (b (fresh-reg (cdr u) 'rb)) (f (fresh-reg (cdr b) 'f)))
+      (cons (car f)
+            (emit-lns (cdr f)
+                      (list (cat "mov.b16 " (car h) ", " a ";")
+                            (cat "cvt.u32.u16 " (car u) ", " (car h) ";")
+                            (cat "shl.b32 " (car b) ", " (car u) ", 16;")
+                            (cat "mov.b32 " (car f) ", " (car b) ";"))))))
+
+  ;; Lowers scalar casts using an explicit legal sm_80+ PTX conversion table, failing closed on illegal pairs.
+  (def- sm80-cast ((st Sm80State) (ty sym) (src sym) (a str)) -> (pair sym any)
+    (cond
+      ((or (mem-sym-p src '(e4m3 e5m2 tf32 e2m1)) (mem-sym-p ty '(e4m3 e5m2 tf32 e2m1)))
+       (err (cat "scalar cast unsupported for " (str src) " -> " (str ty) "; use e-cvt-fp8x2 for FP8")))
+      ((or (eq ty src) (and (mem-sym-p src '(i32 s32)) (mem-sym-p ty '(i32 s32)))) (ok (cons a st)))
+      ((or (cast-bit-ty-p src) (cast-bit-ty-p ty))
+       (let ((sb (ir/ty-bytes src)) (db (ir/ty-bytes ty)))
+         (if (or (not (fx= db sb)) (fx<= db 0) (eq src 'bool) (eq ty 'bool))
+           (err (cat "illegal cross-width bit cast: " (str src) " -> " (str ty)))
+           (let* ((d (fresh-reg st (ty-reg-cls ty)))
+                  (bty (cond ((fx= db 2) "b16") ((fx= db 8) "b64") (t "b32"))))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "mov." bty " " (car d) ", " a ";"))))))))
+      ((eq src 'bool)
+       (let* ((u (fresh-reg st 'ru)) (s0 (emit-ln (cdr u) (cat "selp.u32 " (car u) ", 1, 0, " a ";"))))
+         (sm80-cast s0 ty 'u32 (car u))))
+      ((eq ty 'bool)
+       (cond
+         ((eq src 'bf16) (let ((f (sm80-bf16-to-f32 st a))) (sm80-cast (cdr f) 'bool 'f32 (car f))))
+         ((eq src 'f16)
+          (let* ((f (fresh-reg st 'f)) (s0 (emit-ln (cdr f) (cat "cvt.f32.f16 " (car f) ", " a ";"))))
+            (sm80-cast s0 'bool 'f32 (car f))))
+         ((or (eq src 'f32) (eq src 'f64))
+          (let ((d (fresh-reg st 'p)))
+            (ok (cons (car d) (emit-ln (cdr d) (cat "setp.neu." (v2-ptx-ty src) " " (car d) ", " a ", "
+                                                    (if (eq src 'f32) "0f00000000" "0d0000000000000000") ";"))))))
+         ((cast-int-ty-p src)
+          (let ((d (fresh-reg st 'p)))
+            (ok (cons (car d) (emit-ln (cdr d) (cat "setp.ne." (mov-ty src) " " (car d) ", " a ", 0;"))))))
+         (t (err (cat "unsupported cast types: " (str src) " -> " (str ty))))))
+      ((eq src 'bf16)
+       (let ((f (sm80-bf16-to-f32 st a)))
+         (if (eq ty 'f32) (ok f) (sm80-cast (cdr f) ty 'f32 (car f)))))
+      ((eq ty 'bf16)
+       (if (eq src 'f32)
+         (let ((d (fresh-reg st 'rhb)))
+           (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn.bf16.f32 " (car d) ", " a ";")))))
+         (with-ok ((rf (sm80-cast st 'f32 src a)))
+           (let ((d (fresh-reg (cdr rf) 'rhb)))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn.bf16.f32 " (car d) ", " (car rf) ";"))))))))
+      ((and (cast-float-ty-p src) (cast-float-ty-p ty))
+       (let* ((d (fresh-reg st (ty-reg-cls ty)))
+              (widen (or (eq src 'f16) (and (eq src 'f32) (eq ty 'f64)))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt" (if widen "" ".rn") "." (v2-ptx-ty ty) "." (v2-ptx-ty src)
+                                                 " " (car d) ", " a ";"))))))
+      ((and (cast-int-ty-p src) (cast-float-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      ((and (cast-float-ty-p src) (cast-int-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rzi." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      ((and (cast-int-ty-p src) (cast-int-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      (t (err (cat "unsupported cast types: " (str src) " -> " (str ty))))))
+
+  ;; Loads or stores predicates using byte-backed storage, never a PTX .pred memory operation.
+  (def- sm80-mem ((st Sm80State) (op str) (ty sym) (r str) (addr str) (store bool)) -> Sm80State
+    (let* ((pred (eq ty 'bool)) (tmp (if pred (fresh-reg st 'ru) (cons r st))) (v (car tmp))
+           (mem (cat "[" addr "]")) (sfx (storage-ty ty))
+           (s0 (if (and pred store) (emit-ln (cdr tmp) (cat "selp.u32 " v ", 1, 0, " r ";")) (cdr tmp)))
+           (s1 (emit-ln s0 (cat op "." sfx " " (if store (cat mem ", " v) (cat v ", " mem)) ";"))))
+      (if (and pred (not store)) (emit-ln s1 (cat "setp.ne.u32 " r ", " v ", 0;")) s1)))
+
+  ;; Emits the legacy atomic add using the unsigned opcode for signed 64-bit modular addition.
+  (def- sm80-atomic-add ((st Sm80State) (ty sym) (name str) (idx any) (val any)) -> (pair sym any)
+    (with-ok ((a (sm80-addr st t name idx)) (v (sm80-emit-expr (cdr a) val)))
+      (let ((d (fresh-reg (cdr v) (ty-reg-cls ty))))
+        (ok (cons (car d) (emit-ln (cdr d) (cat "atom.global.add." (if (eq ty 'i64) "u64" (v2-ptx-ty ty))
+                                             " " (car d) ", [" (car a) "], " (car v) ";")))))))
+
+  ;; Lowers warp-id from the linear CTA thread index rather than the hardware scheduler's warp slot.
+  (def- sm80-warp-id ((st Sm80State)) -> (pair sym any)
+    (let* ((a (fresh-reg st 'ru)) (b (fresh-reg (cdr a) 'ru)) (d (fresh-reg (cdr b) 'r)) (x (car a)) (y (car b)))
+      (ok (cons (car d) (emit-lns (cdr d) (list (cat "mov.u32 " x ", %tid.z;") (cat "mov.u32 " y ", %ntid.y;")
+          (cat "mad.lo.u32 " x ", " x ", " y ", %tid.y;") (cat "mov.u32 " y ", %ntid.x;")
+          (cat "mad.lo.u32 " x ", " x ", " y ", %tid.x;") (cat "shr.u32 " x ", " x ", 5;")
+          (cat "cvt.s32.u32 " (car d) ", " x ";")))))))
+
+  ;; Emits a GIR v1 or v2 expression node into a register, returning (ok (reg . st2)).
+  (def- sm80-emit-expr ((st Sm80State) (e any)) -> (pair sym any)
+    (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)))
+      (cond
+        ((eq tag 'e-lit)
+         (let ((dst (fresh-reg st (ty-reg-cls ty))))
+           (if (eq ty 'bool)
+             (let* ((ru (fresh-reg (cdr dst) 'ru))
+                    (b (and (not (null (nth 2 e))) (or (not (numberp (nth 2 e))) (not (= (nth 2 e) 0))))))
+               (ok (cons (car dst) (emit-ln (emit-ln (cdr ru) (cat "mov.u32 " (car ru) ", " (if b "1" "0") ";"))
+                                            (cat "setp.ne.u32 " (car dst) ", " (car ru) ", 0;")))))
+             (with-ok ((imm (fmt-imm ty (nth 2 e))))
+               (ok (cons (car dst) (emit-ln (cdr dst) (cat "mov." (mov-ty ty) " " (car dst) ", " imm ";"))))))))
+        ((eq tag 'e-var)
+         (let ((vi (map-get-or (sm80state-vars st) (nth 2 e) nil)))
+           (if (null vi) (err (cat "unbound variable: " (nth 2 e))) (ok (cons (cdr vi) st)))))
+        ((eq tag 'e-coord)
+         (let ((which (nth 2 e)))
+           (if (eq which 'warp-id) (sm80-warp-id st)
+             (let ((sr (coord-sreg which)) (d (fresh-reg st 'r)))
+               (if (equal sr "") (err (cat "unsupported coord: " (str which)))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat "mov.b32 " (car d) ", " sr ";")))))))))
+        ((eq tag 'e-slice-len)
+         (let ((slice (get-or (sm80state-slices st) (nth 2 e) nil)))
+           (if (null slice) (err "unbound slice length")
+             (let ((rd (fresh-reg st 'rd)))
+               (ok (cons (car rd) (emit-ln (cdr rd) (cat "cvt.s64.u64 " (car rd) ", " (nth 2 slice) ";"))))))))
+        ((eq tag 'e-unop)
+         (with-ok ((a (sm80-emit-expr st (nth 3 e)))) (sm80-unop (cdr a) ty (nth 2 e) (car a))))
+        ((eq tag 'e-binop)
+         (with-ok ((a (sm80-emit-expr st (nth 3 e))) (b (sm80-emit-expr (cdr a) (nth 4 e))))
+           (sm80-binop (cdr b) ty (ir/expr-ty (nth 3 e)) (nth 2 e) (car a) (car b))))
+        ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
+         (sm80-emit-expr-v2 st 'e-shfl-sync ty (ir/e-shfl-sync ty (if (eq tag 'e-shfl-down) 'down 'bfly)
+                                                            (ir/e-lit 'u32 4294967295) (nth 2 e) (nth 3 e) (ir/e-lit 'u32 31))))
+        ((eq tag 'e-atomic-add) (sm80-atomic-add st ty (nth 2 e) (nth 3 e) (nth 4 e)))
+        ((eq tag 'e-fma)
+         (with-ok ((ra (sm80-emit-expr st (nth 2 e))) (rb (sm80-emit-expr (cdr ra) (nth 3 e))) (rc (sm80-emit-expr (cdr rb) (nth 4 e))))
+           (let ((dst (fresh-reg (cdr rc) (ty-reg-cls ty))))
+             (ok (cons (car dst) (emit-ln (cdr dst) (cat "fma.rn." (v2-ptx-ty ty) " " (car dst) ", " (car ra) ", " (car rb) ", " (car rc) ";")))))))
+        ((eq tag 'e-cast)
+         (with-ok ((r (sm80-emit-expr st (nth 3 e)))) (sm80-cast (cdr r) ty (nth 2 e) (car r))))
+        ((eq tag 'e-select)
+         (with-ok ((c (sm80-emit-expr st (nth 2 e))) (a (sm80-emit-expr (cdr c) (nth 3 e))) (b (sm80-emit-expr (cdr a) (nth 4 e))))
+           (let ((d (fresh-reg (cdr b) (ty-reg-cls ty))))
+             (if (eq ty 'bool)
+               (ok (cons (car d) (emit-lns (cdr d) (list (cat "@" (car c) " " (copy-line ty (car d) (car a)))
+                                                            (cat "@!" (car c) " " (copy-line ty (car d) (car b)))))))
+               (ok (cons (car d) (emit-ln (cdr d) (cat "selp." (mov-ty ty) " " (car d) ", " (car a) ", " (car b) ", " (car c) ";"))))))))
+        ((mem-sym-p tag '(e-load-global e-load-shared))
+         (let ((global (eq tag 'e-load-global)))
+           (with-ok ((ra (sm80-addr st global (nth 2 e) (nth 3 e))))
+             (let ((d (fresh-reg (cdr ra) (ty-reg-cls ty))))
+               (ok (cons (car d) (sm80-mem (cdr d) (if global "ld.global" "ld.shared") ty (car d) (car ra) nil)))))))
+        (t (sm80-emit-expr-v2 st tag ty e)))))
+
+  ;; Emits a single GIR v1/v2 statement node in sm80 module mode.
+  (def- sm80-emit-stmt ((st Sm80State) (s any)) -> (pair sym any)
+    (let ((tag (ir/stmt-tag s)))
+      (cond
+        ((or (eq tag 's-extern-smem) (eq tag 's-reg-array)) (ok st))
+        ((eq tag 's-let)
+         (with-ok ((rv (sm80-emit-expr st (nth 3 s))))
+           (let* ((ty (nth 2 s)) (vr (sm80-var-reg (cdr rv) (nth 1 s) ty))
+                  (s1 (emit-ln (cdr vr) (copy-line ty (car vr) (car rv)))))
+             (ok (sm80state-with-vars s1 (put (sm80state-vars s1) (nth 1 s) (cons ty (car vr))))))))
+        ((eq tag 's-set)
+         (let ((vi (map-get-or (sm80state-vars st) (nth 1 s) nil)))
+           (if (null vi) (err (cat "unbound variable in set: " (nth 1 s)))
+             (with-ok ((rv (sm80-emit-expr st (nth 3 s))))
+               (ok (emit-ln (cdr rv) (copy-line (nth 2 s) (cdr vi) (car rv))))))))
+        ((eq tag 's-e2m1-decode4)
+         (with-ok ((dr (sm80-resolve-vars st (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) 'f nil)))
+           (if (fx= (len (put (map (nth 0 dr) t (nth 1 dr) t (nth 2 dr) t) (nth 3 dr) t)) 4)
+             (sm80-e2m1 st (nth 5 s) dr 0) (err "e2m1 destinations must be distinct"))))
+        ((eq tag 's-reg-array-set)
+         (with-ok ((slot (resolve-ra-slot st (nth 1 s) (nth 3 s))) (rv (sm80-emit-expr st (nth 4 s))))
+           (ok (emit-ln (cdr rv) (copy-line (car slot) (cdr slot) (car rv))))))
+        ((or (eq tag 's-store-global) (eq tag 's-store-shared))
+         (let ((sp (if (eq tag 's-store-global) "global" "shared")))
+           (with-ok ((ra (sm80-addr st (eq tag 's-store-global) (nth 1 s) (nth 3 s)))
+                     (rv (sm80-emit-expr (cdr ra) (nth 4 s))))
+             (ok (sm80-mem (cdr rv) (cat "st." sp) (nth 2 s) (car rv) (car ra) t)))))
+        ((eq tag 's-atomic-add-void)
+         (with-ok ((r (sm80-atomic-add st (nth 2 s) (nth 1 s) (nth 3 s) (nth 4 s)))) (ok (cdr r))))
+        ((eq tag 's-cp-async)
+         (sm80-emit-stmt st (ir/s-cp-async-v2 'ca 4 (nth 1 s) (nth 3 s) (nth 4 s) (nth 5 s))))
+        ((eq tag 's-mma-m16n8k16)
+         (sm80-emit-stmt st (ir/s-mma-sync 'm16n8k16 'bf16 'bf16 'f32 'f32
+                                            (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) nil nil)))
+        ((eq tag 's-st-mem)
+         (with-ok ((ra (sm80-addr st t (nth 4 s) (nth 5 s))) (rv (sm80-emit-expr (cdr ra) (nth 6 s)))
+                   (lns (emit-st-mem-line (nth 1 s) (nth 2 s) (nth 3 s) (car ra) (car rv))))
+           (ok (emit-lns (cdr rv) lns))))
+        ((eq tag 's-fence-mem) (with-ok ((lns (emit-fence-mem-line (nth 1 s) (nth 2 s)))) (ok (emit-lns st lns))))
+        ((eq tag 's-cp-async-v2)
+         (with-ok ((sa (sm80-addr st nil (nth 3 s) (nth 4 s))) (ga (sm80-addr (cdr sa) t (nth 5 s) (nth 6 s)))
+                   (lns (emit-cp-async-v2-line (nth 1 s) (nth 2 s) (car sa) (car ga))))
+           (ok (emit-lns (cdr ga) lns))))
+        ((eq tag 's-cp-async-commit) (ok (emit-ln st "cp.async.commit_group;")))
+        ((eq tag 's-cp-async-wait) (ok (emit-ln st (cat "cp.async.wait_group " (str (nth 1 s)) ";"))))
+        ((eq tag 's-cp-async-wait-all) (ok (emit-ln st "cp.async.wait_all;")))
+        ((eq tag 's-ldmatrix)
+         (if (not (sm80state-warp-aligned st)) (err "ldmatrix requires warp-aligned block size")
+           (with-ok ((sa (sm80-addr st nil (nth 3 s) (nth 4 s)))
+                     (dr (sm80-resolve-vars (cdr sa) (nth 5 s) 'rb nil))
+                     (lns (emit-ldmatrix-line (nth 1 s) (nth 2 s) dr (car sa))))
+             (ok (emit-lns (cdr sa) lns)))))
+        ((eq tag 's-mma-sync)
+         (if (not (sm80state-warp-aligned st)) (err "mma.sync requires warp-aligned block size")
+           (with-ok ((dr (sm80-resolve-vars st (nth 9 s) (if (eq (nth 5 s) 'f16) 'rb (ty-reg-cls (nth 5 s))) nil)) (ra (sm80-emit-exprs st (nth 6 s) nil))
+                     (rb (sm80-emit-exprs (cdr ra) (nth 7 s) nil)) (rc (sm80-emit-exprs (cdr rb) (nth 8 s) nil))
+                     (rm (if (nth 10 s) (sm80-emit-expr (cdr rc) (nth 11 s)) (ok (cons nil (cdr rc))))))
+             (let* ((ba (sm80-to-b32 (cdr rm) (car ra) nil)) (bb (sm80-to-b32 (cdr ba) (car rb) nil))
+                    (bc (if (eq (nth 4 s) 'f16) (sm80-to-b32 (cdr bb) (car rc) nil) (cons (car rc) (cdr bb))))
+                    (bm (if (nth 10 s) (sm80-to-b32 (cdr bc) (list (car rm)) nil) (cons nil (cdr bc))))
+                    (bd (if (eq (nth 5 s) 'f16) (mma-half-dests (cdr bm) dr nil) (cons dr (cdr bm)))))
+               (with-ok ((lns (emit-mma-sync-line (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s)
+                                                  (car bd) (car ba) (car bb) (car bc)
+                                                  (nth 10 s) (if (nth 10 s) (car (car bm)) nil) (sm80state-target st))))
+                 (ok (mma-half-writeback (emit-lns (cdr bd) lns) dr (car bd))))))))
+        ((eq tag 's-sync) (ok (emit-ln st "bar.sync 0;")))
+        ((eq tag 's-return) (ok (emit-ln st "ret;")))
+        ((eq tag 's-if)
+         (with-ok ((rc (sm80-emit-expr st (nth 1 s))))
+           (let* ((saved (sm80state-vars st)) (e-ss (nth 3 s)) (l1 (fresh-lbl (cdr rc))))
+             (if (null e-ss)
+               (with-ok ((st2 (sm80-emit-stmts (emit-ln (cdr l1) (cat "@!" (car rc) " bra " (car l1) ";")) (nth 2 s))))
+                 (ok (sm80state-with-lines (sm80state-with-vars st2 saved) (cons (cat (car l1) ":") (sm80state-lines st2)))))
+               (let ((l2 (fresh-lbl (cdr l1))))
+                 (with-ok ((st2 (sm80-emit-stmts (emit-ln (cdr l2) (cat "@!" (car rc) " bra " (car l1) ";")) (nth 2 s)))
+                           (st3 (sm80-emit-stmts
+                                  (let ((s-el (emit-ln (sm80state-with-vars st2 saved) (cat "bra " (car l2) ";"))))
+                                    (sm80state-with-lines s-el (cons (cat (car l1) ":") (sm80state-lines s-el))))
+                                  e-ss)))
+                   (ok (sm80state-with-lines (sm80state-with-vars st3 saved) (cons (cat (car l2) ":") (sm80state-lines st3))))))))))
+        ((eq tag 's-while)
+         (let* ((saved (sm80state-vars st)) (lh (fresh-lbl st)) (le (fresh-lbl (cdr lh)))
+                (s0 (sm80state-with-lines (cdr le) (cons (cat (car lh) ":") (sm80state-lines (cdr le))))))
+           (with-ok ((rc (sm80-emit-expr s0 (nth 1 s)))
+                     (st2 (sm80-emit-stmts (emit-ln (cdr rc) (cat "@!" (car rc) " bra " (car le) ";")) (nth 2 s))))
+             (let ((s3 (emit-ln (sm80state-with-vars st2 saved) (cat "bra " (car lh) ";"))))
+               (ok (sm80state-with-lines s3 (cons (cat (car le) ":") (sm80state-lines s3))))))))
+        (t (err (cat "unsupported sm80 statement tag: " (str tag)))))))
+
+  ;; Emits a list of statements sequentially in sm80 module mode.
+  (def- sm80-emit-stmts ((st Sm80State) (ss (list any))) -> (pair sym any)
+    (if (null ss) (ok st) (with-ok ((st1 (sm80-emit-stmt st (car ss)))) (sm80-emit-stmts st1 (cdr ss)))))
+
+  ;; Pre-collects s-extern-smem and s-reg-array declarations across body statements.
+  (def- sm80-prescan-decls ((st Sm80State) (ss (list any))) -> (pair sym any)
+    (if (null ss) (ok st)
+      (let* ((s (car ss)) (tag (ir/stmt-tag s)))
+        (cond
+          ((eq tag 's-extern-smem)
+           (let ((nm (nth 2 s)))
+             (cond
+               ((not (valid-ptx-sym-p nm)) (err (cat "invalid extern shared memory name: " (if (stringp nm) nm ""))))
+               ((or (has (sm80state-smems st) nm) (has (sm80state-smem-syms st) nm))
+                (err (cat "duplicate shared memory symbol: " nm)))
+               (t
+                (with-ok ((dr (emit-extern-smem-decl (nth 1 s) nm)))
+                  (let* ((st1 (sm80state-with-smems st (put (sm80state-smems st) nm (list nm 1))))
+                         (st2 (sm80state-with-smem-syms st1 (put (sm80state-smem-syms st1) nm t)))
+                         (st3 (sm80state-with-ext-decls st2 (cons (car dr) (sm80state-ext-decls st2)))))
+                    (sm80-prescan-decls st3 (cdr ss))))))))
+          ((eq tag 's-reg-array)
+           (let* ((nm (nth 1 s)) (rk (cat "%ra_" (ptx-ident nm))))
+             (if (or (has (sm80state-reg-arrays st) nm) (has (sm80state-smem-syms st) rk))
+               (err (cat "duplicate reg-array name: " nm))
+               (with-ok ((dr (emit-reg-array-decls nm (nth 2 s) (nth 3 s))))
+                 (let* ((st1 (sm80state-with-reg-arrays st (put (sm80state-reg-arrays st) nm (cons (nth 2 s) (nth 3 s)))))
+                        (st2 (sm80state-with-smem-syms st1 (put (sm80state-smem-syms st1) rk t)))
+                        (st3 (sm80state-with-ra-decls st2 (append (reverse dr) (sm80state-ra-decls st2)))))
+                   (sm80-prescan-decls st3 (cdr ss)))))))
+          ((eq tag 's-if) (with-ok ((s1 (sm80-prescan-decls st (nth 2 s))) (s2 (sm80-prescan-decls s1 (nth 3 s)))) (sm80-prescan-decls s2 (cdr ss))))
+          ((eq tag 's-while) (with-ok ((s1 (sm80-prescan-decls st (nth 2 s)))) (sm80-prescan-decls s1 (cdr ss))))
+          (t (sm80-prescan-decls st (cdr ss)))))))
+
+  ;; Builds static .shared declarations and records emitted smem_<san> symbols for unified collision checks.
+  (def- sm80-static-smems ((ss (list ir/GirSmem)) (off i64) (m any) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null ss) (ok (list m seen (reverse acc)))
+      (let* ((s (car ss)) (nm (ir/girsmem-name s)) (cnt (ir/girsmem-count s))
+             (ty (ir/girsmem-elem-ty s)) (esz (ir/ty-bytes ty))
+             (id (ptx-ident nm)) (sn (cat "smem_" id)))
+        (if (or (fx= (len id) 0) (fx<= cnt 0) (fx> cnt 49152) (not (ir/v2-ty-p ty)) (fx<= esz 0) (has m nm) (has seen sn))
+          (err (cat "invalid or duplicate shared memory declaration: " nm))
+          (let* ((size (fx* cnt esz)) (al (if (fx>= size 128) 128 16))
+                 (end (fx+ (fxand (fx+ off (fx- al 1)) (fx- 0 al)) size)))
+            (if (fx> end 49152) (err "static shared memory exceeds 48 KiB; use extern shared memory")
+              (sm80-static-smems (cdr ss) end (put m nm (list sn esz)) (put seen sn t)
+                                 (cons (cat "    .shared .align " (str al) " .b8 " sn "[" (str size) "];") acc))))))))
+
+  ;; Formats .param declarations for sm80 entry header, rejecting empty or colliding emitted PTX symbols.
+  (def- sm80-param-decls ((ps (list ir/GirParam)) (len-ty str) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null ps) (ok (reverse acc))
+      (let* ((p (car ps)) (nm (ir/girparam-name p)) (id (ptx-ident nm))
+             (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)) (rk (cat "raw:" nm)))
+        (cond
+          ((fx= (len id) 0) (err "parameter name must be non-empty"))
+          ((not (and (ir/v2-ty-p ty) (fx> (ir/ty-bytes ty) 0)))
+           (err (cat "invalid parameter element type: " (str ty))))
+          ((has seen rk) (err (cat "duplicate parameter name: " nm)))
+          ((or (eq k 'slice-ro) (eq k 'slice-mut))
+           (let ((pptr (cat "p_" id "_ptr")) (plen (cat "p_" id "_len")))
+             (if (or (has seen pptr) (has seen plen))
+               (err (cat "duplicate PTX parameter symbol: " (if (has seen pptr) pptr plen)))
+               (sm80-param-decls (cdr ps) len-ty (put (put (put seen rk t) pptr t) plen t)
+                                 (cons (cat "    .param ." len-ty " " plen) (cons (cat "    .param .u64 " pptr) acc))))))
+          (t
+           (let ((psym (cat "p_" id)))
+             (if (has seen psym)
+               (err (cat "duplicate PTX parameter symbol: " psym))
+               (sm80-param-decls (cdr ps) len-ty (put (put seen rk t) psym t)
+                                 (cons (cat "    .param ." (cond ((eq ty 'bool) "u32") ((eq ty 's8) "b8") (t (storage-ty ty)))
+                                            " " psym) acc)))))))))
+
+  ;; Emits prologue parameter loads into Sm80State.
+  (def- sm80-prologue ((st Sm80State) (ps (list ir/GirParam))) -> Sm80State
+    (if (null ps) st
+      (let* ((p (car ps)) (nm (ir/girparam-name p)) (id (ptx-ident nm)) (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))
+        (if (or (eq k 'slice-ro) (eq k 'slice-mut))
+          (let* ((r0 (fresh-reg st 'rdu)) (rp (fresh-reg (cdr r0) 'rdu))
+                 (rl (fresh-reg (cdr rp) 'rdu))
+                 (s1 (emit-ln (cdr rl) (cat "ld.param.u64 " (car r0) ", [p_" id "_ptr];")))
+                 (s2 (emit-ln (emit-ln s1 (cat "cvta.to.global.u64 " (car rp) ", " (car r0) ";"))
+                              (cat "ld.param.u64 " (car rl) ", [p_" id "_len];"))))
+            (sm80-prologue (sm80state-with-slices s2 (put (sm80state-slices s2) nm (list ty (car rp) (car rl)))) (cdr ps)))
+          (let* ((rv (fresh-reg st (ty-reg-cls ty)))
+                 (s1 (if (eq ty 'bool)
+                       (let ((ru (fresh-reg (cdr rv) 'ru)))
+                         (emit-ln (emit-ln (cdr ru) (cat "ld.param.u32 " (car ru) ", [p_" id "];"))
+                                  (cat "setp.ne.u32 " (car rv) ", " (car ru) ", 0;")))
+                       (emit-ln (cdr rv) (cat "ld.param." (storage-ty ty) " " (car rv) ", [p_" id "];")))))
+            (sm80-prologue (sm80state-with-vars s1 (put (sm80state-vars s1) nm (cons ty (car rv)))) (cdr ps)))))))
+
+  ;; Formats all non-empty .reg declarations from the register counter map.
+  (def- sm80-reg-decls-loop ((rm any) (specs (list any)) (acc (list str))) -> (list str)
+    (if (null specs) (reverse acc)
+      (let ((sp (car specs)) (cnt (map-get-or rm (car (car specs)) 0)))
+        (sm80-reg-decls-loop rm (cdr specs)
+                             (if (fx> cnt 0) (cons (cat "    .reg ." (cdr sp) " %" (str (car sp)) "<" (str cnt) ">;") acc) acc)))))
+
+  ;; Emits a complete, syntactically valid PTX module for a GIR v2 sm_80/sm_89 kernel.
+  (def- sm80-emit-verified ((k ir/GirKernel) (target sym) (launch-abi bool) (vc i64) (recycle any)) -> (pair sym any)
+    (let ((bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k)))
+      (cond
+        ((or (not (ir/target-arch-p target)) (fx= vc 0)) (err (cat "unsupported PTX v2 target: " (str target))))
+        ((or (fx<= bx 0) (fx> bx 1024) (fx<= by 0) (fx> by 1024) (fx<= bz 0) (fx> bz 64) (fx> (fx* (fx* bx by) bz) 1024)) (err "invalid block dims"))
+        (t
+         (with-ok ((pl (sm80-param-decls (ir/girkernel-params k) (if launch-abi "s64" "u64") (map) nil))
+                   (sr (sm80-static-smems (ir/girkernel-smem k) 0 (map) (map) nil))
+                   (st0 (sm80-prescan-decls (make-sm80state target (fx= (fxand (fx* (fx* bx by) bz) 31) 0)
+                                                            (map) 0 (map) (map) (nth 0 sr) (nth 1 sr) (map) nil nil nil recycle (map))
+                                            (ir/girkernel-body k)))
+                   (st2 (sm80-emit-stmts (sm80-prologue st0 (ir/girkernel-params k)) (ir/girkernel-body k))))
+           (let* ((st-e (emit-ln st2 "ret;")) (ext (reverse (sm80state-ext-decls st-e)))
+                  (eh (cat ".version " (ptx-version-str vc) "\n.target " (str target) "\n.address_size 64"
+                           (if (null ext) "" (cat "\n" (string-join ext "\n"))) "\n\n.visible .entry "
+                           (sanitize-kernel-name (ir/girkernel-name k)) "("
+                           (if (null pl) "" (cat "\n" (string-join pl ",\n") "\n")) ")\n.reqntid "
+                           (str bx) ", " (str by) ", " (str bz) "\n{"))
+                  (rd (append (sm80-reg-decls-loop (sm80state-regs st-e)
+                                                   '((p . "pred") (r . "s32") (ru . "u32") (rd . "s64") (rdu . "u64")
+                                                     (f . "f32") (fd . "f64") (rb . "b32") (rhb . "b16") (rhu . "u16") (rdb . "b64")) nil)
+                              (reverse (sm80state-ra-decls st-e)))))
+             (ok (string-join (cons eh (append (nth 2 sr) (append rd (cons "" (reverse (cons "}" (sm80state-lines st-e))))))) "\n"))))))))
+
+  ;; Verifies GIR both before and after optimization; rejects checked kernels rather than changing their ABI.
+  (def emit-ptx-sm80-module ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (let ((max-ptx-isa 90))
+      (with-ok ((_ (gv2/verify-kernel-v2 k target max-ptx-isa)))
+        (if (ir/girkernel-checked k) (err "checked GIR v2 PTX is not supported")
+          (with-ok ((plan (opt/optimize-kernel k (opt/default-opt-config))))
+            (let ((opt-k (car plan)))
+              (with-ok ((_ (gv2/verify-kernel-v2 opt-k target max-ptx-isa)))
+                (sm80-emit-verified opt-k target launch-abi (min-ptx-version-code opt-k target launch-abi)
+                                    (opt/livenessreport-recycled-map (cadr plan)))))))))))
