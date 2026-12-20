@@ -2964,7 +2964,7 @@
     "(if (u< (- cur lo) (- hi lo)) (store i64 (i64->ptr prev) 0 nxt) (set! prev cur)) (set! cur nxt))))) "
     "(routine \"rt_wasm_rem_drop\" ((maj i64)) -> () (attrs noguard wasm-unchecked) "
     "(let ((rb i64 (tc-load remset-buf)) (rc i64 (tc-load remset-cap))) "
-    "(if (!= rb 0) (call-void \"rt_wasm_gc_trim_hi\" rb (+ rb (shl rc 3)) 0)) "
+    "(if (!= rb 0) (call-void \"rt_wasm_gc_trim_hi\" rb (+ rb (shl rc 4)) 0)) "
     "(tc-store remset-buf 0) (tc-store remset-cap 0) (tc-store remset-count 0) (if (!= maj 0) (tc-store is-major 1)))) "
     "(routine \"rt_wasm_fl_put\" ((head i64) (h i64) (end i64) (bc i64)) -> (i64) (attrs noguard wasm-unchecked) "
     "(let* ((pp i64 head) (p i64 head) (c i64 (load i64 (i64->ptr head) 0)) (a i64 h)) "

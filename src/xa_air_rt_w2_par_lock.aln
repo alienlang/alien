@@ -177,7 +177,7 @@
   cap_end))i64($x9(tc(sys mmap 0 131072 3 34 -1 0))($x14(or(<= tc 0)(u> tc -4096))0)($x9(ns 0 ne 0 os
   cap_base oe cap_end ob cap_bump rb 0 rcap 0)($x11(> nursery_sz 0)(set! ns(sys mmap 0 nursery_sz 3 34 -1 0)
   )($x11(or(<= ns 0)(u> ns -4096))(sys-void munmap tc 131072)(ret 0))(set! ne(+ ns nursery_sz))($x9(rbytes(
-  if(== kind 2)16384 4096))($x10 rcap(shr rbytes 3)rb(sys mmap 0 rbytes 3 34 -1 0))($x11(or(<= rb 0)(u> rb
+  if(== kind 2)32768 8192))($x10 rcap(shr rbytes 4)rb(sys mmap 0 rbytes 3 34 -1 0))($x11(or(<= rb 0)(u> rb
   -4096))(sys-void munmap ns nursery_sz)(sys-void munmap tc 131072)(ret 0))))(let((tp ptr(i64->ptr tc))(nid
   i64(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)))($x3 tp 0 tc 8(or(shl nid 32)(and local_id
   4294967295))16 ns 24 ne 32 nursery_sz 40 os 48 oe 56 ob 64 0 72 0)($x9(fb_nsz nursery_sz)(if(<= fb_nsz 0)(

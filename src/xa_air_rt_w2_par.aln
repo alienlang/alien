@@ -727,7 +727,8 @@
   sbeg 0 send 0)(if(== sub 8)(progn(set! sbeg(+ scan 8))(set! send(+ scan 24)))(if(or(== sub 24)(== sub 64)(
   == sub 120)(== sub 152)(== sub 176)(== sub 200))(progn(set! sbeg(+ scan 8))(set! send(+ scan 16)))(if(==
   sub 168)(progn(set! sbeg(+ scan 16))(set! send(+ scan 24)))(if(== sub 32)(progn(set! sbeg(+ scan 32))(set!
-  send(+ scan totb)))(if(or(== sub 104)(== sub 232))(progn(set! sbeg(+ scan 16))(set! send(+ scan totb))))))
+  send(+ scan totb)))(if(== sub 104)(progn(set! sbeg(+ scan 16))(set! send(+(+ scan 16)(shl($x6 scan 8)3))))
+  (if(== sub 232)(progn(set! sbeg(+ scan 16))(set! send(+ scan totb)))))))
   ))(let((p i64 sbeg))(while(u< p send)($x8(ov($x6 p 0)nv(call\"rt_w2p_cap_copy_one\"ov ns hp os ob n_used
   memo_base bump_slot dst_tc))($x11(or(== nv -1)(== nv -3))(sys-void munmap m tot_map)(ret(nil)nv 0 0))($x45
   p 0 nv))($x23 p 8)))($x23 scan totb))))($x8(final_bump($x6 bump_slot 0)keep_end(+ m(if(==(arch-id)1)(and(+
@@ -786,7 +787,7 @@
   old-bump 0)(tc-store old-alt-start 0)(tc-store old-alt-end 0)(tc-store remset-buf 0)(tc-store remset-count
   0)(tc-store remset-cap 0)(if(and(!= ns 0)(> nsz 0))(sys-void munmap ns nsz))(if(and(!= os 0)(u> oe os))(
   sys-void munmap os(- oe os)))(if(and(!= alt_s 0)(!= alt_s os)(!= alt_s ns)(u> alt_e alt_s))(sys-void
-  munmap alt_s(- alt_e alt_s)))(if(and(!= rb 0)(> rc 0))(sys-void munmap rb(shl rc 3)))))(call-void
+  munmap alt_s(- alt_e alt_s)))(if(and(!= rb 0)(> rc 0))(sys-void munmap rb(shl rc 4)))))(call-void
   \"rt_w2p_actor_exit_cleanup\"act is_err))))(impl(static(progn))(linux(call-void\"rt_ffi_cleanup_unwind\"0)
   (call-void\"rt_lib_thr_key_clear\"(tc-load base)))(apple(call-void\"rt_ffi_cleanup_unwind\"0))(android(
   call-void\"rt_ffi_cleanup_unwind\"0)))($x9(sb($x6 act 64)ssz($x6 act 72)tc(tc-load base)tid(call
@@ -809,7 +810,7 @@
                 ($x9
                     (ns0 (load i64 (i64->ptr tc) 16) rb0 (load i64 (i64->ptr tc) 120) rc0 (load i64 (i64->ptr tc) 136))
                     (if (!= ns0 0) (sys-void munmap ns0 nsz))
-                    (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
+                    (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
                 (sys-void munmap tc 131072) (call-void "rt_w2p_msg_free" amsg)
                 (if (== cap_b -3) (call-void "rt_gc_oom") (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
                 (ret (nil)))
@@ -831,7 +832,7 @@
                   ($x9
                       (ns0 (load i64 (i64->ptr tc) 16) rb0 (load i64 (i64->ptr tc) 120) rc0 (load i64 (i64->ptr tc) 136))
                       (if (!= ns0 0) (sys-void munmap ns0 nsz))
-                      (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
+                      (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
                   (sys-void munmap tc 131072) (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
                   (call-void "rt_w2p_msg_free" amsg)
                   (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
@@ -852,7 +853,7 @@
                   ($x9
                       (ns0 (load i64 (i64->ptr tc) 16) rb0 (load i64 (i64->ptr tc) 120) rc0 (load i64 (i64->ptr tc) 136))
                       (if (!= ns0 0) (sys-void munmap ns0 nsz))
-                      (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
+                      (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
                   (sys-void munmap tc 131072) (sys-void munmap stk 2097152)
                   (call-void "rt_w2p_msg_free" amsg)
                   (if (== cap_b -3) (call-void "rt_gc_oom") (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
@@ -875,7 +876,7 @@
                       ($x9
                         (ns0 (load i64 (i64->ptr tc) 16) rb0 (load i64 (i64->ptr tc) 120) rc0 (load i64 (i64->ptr tc) 136))
                         (if (!= ns0 0) (sys-void munmap ns0 nsz))
-                        (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
+                        (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
                       (sys-void munmap tc 131072)
                       (sys-void munmap stk 2097152)
                       (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
