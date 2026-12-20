@@ -93,16 +93,12 @@ typedef struct {
 
 typedef struct {
     int enabled;
+    int script_mode;
     int sock_dir_fd;
     int snap_dir_fd;
     int listen_fd;
     int client_fd;
     char sock_base[128];
-
-    /* Input script mode (when --input-script is given without socket). */
-    char **script_lines;
-    int script_count;
-    int script_idx;
 
     /* Polled 64-event interactive FIFO + atomic claimed_ev latch. */
     InpEvent fifo[DHW_INP_FIFO_CAP];
@@ -126,17 +122,6 @@ typedef struct {
     int timer_redraw_pending;
     uint32_t eintr_count;
 
-    /* Pending client wait state (nonblocking) + priority-scanned command queue. */
-    int wait_kind; /* 0=none, 1=flush, 2=lock, 3=route, 4=snap, 5=snap_post_load */
-    uint32_t wait_target;
-    uint32_t wait_flushes_base;
-    char client_rx[4096];
-    size_t client_rx_len;
-    int client_rx_discard;
-    char pending_lines[64][512];
-    int pending_head;
-    int pending_len;
-
     /* Off-loop snapshot writer thread (bounded single RAM slot). */
     pthread_t snap_thread;
     int snap_thread_started;
@@ -153,7 +138,6 @@ typedef struct {
     int snap_stall_pre_linkat_ms;
     int snap_stall_post_load_ms;
     _Atomic uint32_t snap_post_load_hits;
-    uint32_t snap_job_post_load_target;
 } InteractiveState;
 
 typedef struct {
@@ -246,13 +230,28 @@ int handle_inp_mmio(const VmmOpts *o, InteractiveState *is, int *ev_idx, uint64_
                     uint32_t *val, uint32_t *vmm_clock_ms);
 int handle_ks_mmio(KsState *ks, uint64_t off, int is_write, uint32_t *val);
 
-/* ---- Interactive Socket, Safe Directory Custody & Off-Loop SNAP (desktop_hw_vmm_interactive.c) ---- */
+/* ---- Interactive Socket, Safe Directory Custody & Off-Loop SNAP (desktop_hw_vmm_interactive_shim.c) ---- */
 int validate_safe_dir(const char *path);
 int interactive_init(InteractiveState *is, const VmmOpts *o);
 void interactive_cleanup(InteractiveState *is);
 void interactive_trigger_sak(InteractiveState *is);
-void interactive_poll(InteractiveState *is, GpuState *gpu);
 int interactive_check_watchdog(InteractiveState *is);
+int64_t dhw_read_reg_file_nofollow(const char *path, uint8_t *buf, uint64_t max_sz);
+const char *dhw_last_io_err(void);
+int dhw_send_reply(InteractiveState *is, const char *msg);
+void dhw_sock_close_client(InteractiveState *is);
+int dhw_sock_accept(InteractiveState *is);
+int64_t dhw_sock_read(InteractiveState *is, uint8_t *buf, uint64_t cap);
+int dhw_fifo_enqueue(InteractiveState *is, uint32_t type, uint32_t code, uint32_t val,
+                     uint32_t time_ms, uint32_t *seq_out);
+uint64_t dhw_is_get(const InteractiveState *is, int field);
+void dhw_is_set(InteractiveState *is, int field, uint64_t val);
+uint64_t dhw_gpu_get(const GpuState *gpu, int field);
+int dhw_snap_submit(InteractiveState *is, const GpuState *gpu, const char *name);
+int dhw_snap_poll_done(InteractiveState *is, uint32_t *out_gen, char *out_name, uint64_t name_cap);
+int dhw_snap_set_stall(InteractiveState *is, int kind, int ms);
+int dhw_snap_is_active(InteractiveState *is);
+void dhw_snap_unlink(InteractiveState *is, const char *name);
 
 /* ---- VirtIO-Blk MMIO Device (desktop_hw_vmm_blk.c) ---- */
 int blk_init(BlkState *blk, const char *image_path);

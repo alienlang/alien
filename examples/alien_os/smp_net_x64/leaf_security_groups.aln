@@ -1,0 +1,502 @@
+;;; Structured negative security parity test groups for leaf_security_test.aln:
+;;; S1 object epochs, S1 capabilities, PTE/csum-fold, short/negative slices,
+;;; corrupted VirtIO rings, vnet bring-up, scheduler cursors, TLB shootdown,
+;;; and all 22 fork/SIGILL ud2 trap-parity probes.
+
+(module leaf_security_groups
+  (import leaf_security_abi :as a)
+  (export grp-objects grp-caps grp-pte grp-slices grp-rings
+          grp-vnet grp-sched grp-tlb grp-traps)
+
+  ;; Record one assertion outcome and report failure details on mismatch.
+  (def- expect ((st int) (grp str) (impl i64) (ok bool) (msg str)) -> bool (!io !ffi)
+    (a/state-inc-checks st)
+    (if (not ok) (a/state-fail! st grp impl msg) nil)
+    ok)
+
+  ;; Invoke one leaf and record its return value in the implementation trace.
+  (def- rec-call ((b (vec int)) (impl i64) (lid i64)
+                  (x0 int) (x1 int) (x2 int) (x3 int) (x4 int) (x5 int)) -> int !ffi
+    (a/bufs-rec b (a/call-leaf impl lid x0 x1 x2 x3 x4 x5)))
+
+  ;; Test loop over invalid object IDs for obj_init and obj_revoke_all.
+  (def- check-bad-obj-ids ((st int) (grp str) (impl i64) (b (vec int)) (ids (list int))) -> bool (!io !ffi)
+    (if (null ids) t
+      (let ((id (car ids)) (objs (a/b-objs b)))
+        (expect st grp impl (= (rec-call b impl (a/lid-obj-init) objs 128 id 1 1 0) -1) "bad obj_init id")
+        (expect st grp impl (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 id 0 0 0) -1) "bad obj_revoke id")
+        (check-bad-obj-ids st grp impl b (cdr ids)))))
+
+  ;; Test loop over short or negative ObjectTable slice lengths.
+  (def- check-bad-obj-lens ((st int) (grp str) (impl i64) (b (vec int)) (lens (list int))) -> bool (!io !ffi)
+    (if (null lens) t
+      (let ((ln (car lens)) (objs (a/b-objs b)))
+        (expect st grp impl (= (rec-call b impl (a/lid-obj-init) objs ln 0 1 1 0) -1) "bad obj_init len")
+        (expect st grp impl (= (rec-call b impl (a/lid-obj-revoke-all) objs ln 0 0 0 0) -1) "bad obj_revoke len")
+        (check-bad-obj-lens st grp impl b (cdr lens)))))
+
+  ;; Group 1: S1 object epoch lifecycle, retirement, saturation, and bounds checks.
+  (def grp-objects ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "s1-object-epochs") (objs (a/b-objs b)) (snap (ffi-alloc-buf 128)))
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 0 10 2 0) 0)
+                             (= (a/obj-ep b 0) 1) (fx= (a/obj-state b 0) 1)) "obj0 init")
+      (expect st g impl (and (fx= (a/g32 objs 8) 10) (fx= (a/g16 objs 12) 2)) "obj0 fields")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 0 11 2 0) 0)
+                             (= (a/obj-ep b 0) 2)) "obj0 reinit advances")
+      (a/p64 objs 16 -1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 1 99 1 0) -2)
+                             (= (a/obj-ep b 1) -1) (fx= (a/obj-state b 1) 0)) "retired init denied")
+      (expect st g impl (and (fx= (a/g32 objs 24) 0)
+                             (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 1 0 0 0) -2)
+                             (= (a/obj-ep b 1) -1)) "retired revoke denied")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 1 99 1 0) -2)
+                             (= (a/obj-ep b 1) -1)) "retired stays retired")
+      (a/p64 objs 32 (a/i64-min)) (a/p16 objs 46 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 2 7 1 0) -2)
+                             (= (a/obj-ep b 2) -1) (fx= (a/obj-state b 2) 0)) "i64-min pinned")
+      (a/p64 objs 48 -5) (a/p16 objs 62 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 3 0 0 0) -2)
+                             (= (a/obj-ep b 3) -1) (fx= (a/obj-state b 3) 0)) "neg epoch pinned")
+      (a/p64 objs 64 (a/i64-max)) (a/p16 objs 78 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 4 7 1 0) -2)
+                             (= (a/obj-ep b 4) -1) (fx= (a/obj-state b 4) 0)) "i64-max init saturates")
+      (a/p64 objs 80 (a/i64-max)) (a/p16 objs 94 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 5 0 0 0) -2)
+                             (= (a/obj-ep b 5) -1) (fx= (a/obj-state b 5) 0)) "i64-max revoke saturates")
+      (a/p64 objs 96 (- (a/i64-max) 1)) (a/p16 objs 110 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 6 0 0 0) (a/i64-max))
+                             (= (a/obj-ep b 6) (a/i64-max)) (fx= (a/obj-state b 6) 1)) "i64-max-1 -> max")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 6 0 0 0) -2)
+                             (= (a/obj-ep b 6) -1) (fx= (a/obj-state b 6) 0)) "max -> retired")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 7 0 0 0) -2)
+                             (= (a/obj-ep b 7) -1)) "uninit revoke retires")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 7 1 1 0) -2)
+                             (= (a/obj-ep b 7) -1)) "retired7 stays retired")
+      (ffi-memcpy snap objs 128)
+      (check-bad-obj-ids st g impl b
+        (list 8 -1 (a/i64-min) (a/i64-max) (u64-shl 1 59) (u64-shl 1 60) (u64-shl 1 61)))
+      (check-bad-obj-lens st g impl b (list 15 0 -1 -16 (a/i64-min)))
+      (expect st g impl (not (a/mem-diff? snap objs 128)) "bad calls leave objs untouched")
+      (ffi-free-buf snap 128)
+      t))
+
+  ;; Forge a raw 32-byte CapSlot entry directly in memory for negative capability tests.
+  (def- forge-cap ((b (vec int)) (slot i64) (oid int) (ep int) (rights int) (flags i64)) -> bool !ffi
+    (let ((s (ffi-ptr-add (a/b-caps b) (fx* slot 32))))
+      (a/p64 s 0 oid) (a/p64 s 8 ep) (a/p32 s 16 rights)
+      (a/p32 s 20 1) (a/p16 s 24 1) (a/p16 s 26 flags)))
+
+  ;; Test invalid cap-table lengths across mint, check, and revoke-slot.
+  (def- check-bad-cap-lens ((st int) (g str) (impl i64) (b (vec int)) (lens (list int))) -> bool (!io !ffi)
+    (if (null lens) t
+      (let ((cn (car lens)) (caps (a/b-caps b)) (objs (a/b-objs b)))
+        (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps cn objs 128 0 3) -1) "bad cap_mint cn")
+        (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps cn objs 128 0 1) 0) "bad cap_check cn")
+        (expect st g impl (= (rec-call b impl (a/lid-cap-revoke-slot) caps cn 0 0 0 0) -1) "bad cap_revoke cn")
+        (check-bad-cap-lens st g impl b (cdr lens)))))
+
+  ;; Test wrapping/negative slot indices across cap_check and cap_revoke_slot.
+  (def- check-wrap-slots ((st int) (g str) (impl i64) (b (vec int)) (slots (list int))) -> bool (!io !ffi)
+    (if (null slots) t
+      (let ((sl (car slots)) (caps (a/b-caps b)) (objs (a/b-objs b)))
+        (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 sl 1) 0) "wrap cap_check")
+        (expect st g impl (= (rec-call b impl (a/lid-cap-revoke-slot) caps 256 sl 0 0 0) -1) "wrap cap_revoke")
+        (check-wrap-slots st g impl b (cdr slots)))))
+
+  ;; Check forged capability slots and re-init/revoke-all invalidation behavior.
+  (def- grp-caps-forged ((st int) (g str) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((caps (a/b-caps b)) (objs (a/b-objs b)))
+      (forge-cap b 2 999 -1 4294967295 1)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 2 1) 0) "forged -1")
+      (forge-cap b 3 3 0 4294967295 1)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 3 1) 0) "forged 0")
+      (a/p64 objs 64 (a/i64-min)) (a/p16 objs 78 1)
+      (forge-cap b 4 4 (a/i64-min) 4294967295 1)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 4 1) 0) "forged i64-min")
+      (a/p64 objs 80 -5) (a/p16 objs 94 1)
+      (forge-cap b 5 5 -5 4294967295 1)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 5 1) 0) "forged -5")
+      (forge-cap b 6 0 1 4294967295 0)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 6 1) 0) "forged dead")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-init) objs 128 0 1 2 0) 0)
+                             (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 1) 0)) "reinit revokes")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 0 1) 0) "remint ok")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 1) 1) "remint valid")
+      (expect st g impl (and (= (rec-call b impl (a/lid-obj-revoke-all) objs 128 0 0 0 0) 3)
+                             (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 1) 0)) "revoke-all")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 7 1) 0) "mint slot7")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 7 1) 1) "check slot7")
+      (check-wrap-slots st g impl b
+        (list -1 8 (u64-shl 1 59) (u64-or (u64-shl 1 58) 7) (a/i64-min) (a/i64-max)))
+      (expect st g impl (and (= (rec-call b impl (a/lid-cap-revoke-slot) caps 256 7 0 0 0) 0)
+                             (fx= (a/g16 caps (fx+ (fx* 7 32) 26)) 0)
+                             (fx= (a/g32 caps (fx+ (fx* 7 32) 20)) 2)) "revoke slot7")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 7 1) 0) "slot7 dead")
+      (a/p32 caps (fx+ (fx* 6 32) 20) 4294967295)
+      (expect st g impl (and (= (rec-call b impl (a/lid-cap-revoke-slot) caps 256 6 0 0 0) 0)
+                             (= (a/g32 caps (fx+ (fx* 6 32) 20)) 4294967295)) "slot6 epoch saturates")))
+
+  ;; Group 2: S1 capability minting, rights checks, bounds, and forged-slot rejection.
+  (def grp-caps ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "s1-capabilities") (caps (a/b-caps b)) (objs (a/b-objs b)) (zero (ffi-alloc-buf 32)))
+      (expect st g impl (= (rec-call b impl (a/lid-obj-init) objs 128 0 1 2 0) 0) "obj0 init")
+      (expect st g impl (and (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 0 3) 0)
+                             (= (a/g64 caps 8) 1)) "mint slot0")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 3) 1) "check rights 3")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 0) 1) "check rights 0")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 4) 0) "missing bit 2")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 (+ 4294967296 1)) 0) "hi rights")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-check) caps 256 objs 128 0 -1) 0) "neg rights")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 (+ 1 4294967296) 3) -1) "mint uninit")
+      (a/p64 objs 32 -1)
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 (+ 1 (* 2 4294967296)) 3) -1) "mint ret")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 (+ 1 (* 8 4294967296)) 3) -1) "mint oob")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128
+                             (u64-or 1 (u64-shl 4294967295 32)) 3) -1) "mint 0xffffffff")
+      (expect st g impl (not (a/mem-diff? (ffi-ptr-add caps 32) zero 32)) "slot1 stays clean")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 8 3) -1) "bad slot 8")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 4294967295 3) -1) "bad slot u32max")
+      (expect st g impl (= (rec-call b impl (a/lid-cap-mint) caps 256 objs 128 2147483648 3) -1) "bad slot 0x80000000")
+      (check-bad-cap-lens st g impl b (list 31 0 -1 -32 (a/i64-min)))
+      (ffi-free-buf zero 32)
+      (grp-caps-forged st g impl b)))
+
+  ;; Reference 64-bit checksum fold matching fold_ref() in leaf_security_test.c.
+  (def- fold-ref ((s int)) -> int
+    (let* ((u (u64 s))
+           (x (u64+ (u64-and u 4294967295) (u64-shr u 32)))
+           (x (u64+ (u64-and x 65535) (u64-shr x 16)))
+           (x (u64+ (u64-and x 65535) (u64-shr x 16))))
+      (u64+ (u64-and x 65535) (u64-shr x 16))))
+
+  ;; Check csum_fold across boundary 64-bit sums.
+  (def- check-csum-folds ((st int) (g str) (impl i64) (b (vec int)) (sums (list int))) -> bool (!io !ffi)
+    (if (null sums) t
+      (let ((sv (car sums)))
+        (expect st g impl (u64= (rec-call b impl (a/lid-csum-fold) sv 0 0 0 0 0) (fold-ref sv)) "csum_fold")
+        (check-csum-folds st g impl b (cdr sums)))))
+
+  ;; Check pte_encode across boundary frame addresses, flags, and NX inputs.
+  (def- check-pte-cases ((st int) (g str) (impl i64) (b (vec int)) (cases (list (vec int)))) -> bool (!io !ffi)
+    (if (null cases) t
+      (let* ((c (car cases))
+             (pa (at c 0)) (fl (at c 1)) (nx (at c 2))
+             (want (u64-or (u64-or (u64-and (u64 pa) 4503599627366400)
+                                   (u64-and (u64 fl) 4095))
+                           (if (not (= nx 0)) (u64-shl 1 63) 0))))
+        (expect st g impl (u64= (rec-call b impl (a/lid-pte-encode) pa fl nx 0 0 0) want) "pte_encode")
+        (check-pte-cases st g impl b (cdr cases)))))
+
+  ;; Group 3: PTE encoding and 64-bit checksum folding parity.
+  (def grp-pte ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "pte-encode-csum-fold"))
+      (check-csum-folds st g impl b
+        (list 0 1 65535 65536 4294967295 8589934591 (a/u64-max) (u64-shl 1 63) 9223653509683937281))
+      (check-pte-cases st g impl b
+        (list (vec -1 -1 0)
+              (vec -1 4095 1)
+              (vec (+ (u64-shl 1 52) 20480) 7 5)
+              (vec (a/i64-min) 0 -1)
+              (vec 19088743 4103 0)
+              (vec 0 0 (a/i64-min))))))
+
+  ;; Check vnet_init rejection across short/negative MMIO and net slices.
+  (def- check-bad-vnet-lens ((st int) (g str) (impl i64) (b (vec int))
+                             (ms (list int)) (ns (list int))) -> bool (!io !ffi)
+    (if (null ms) t
+      (progn
+        (expect st g impl (= (rec-call b impl (a/lid-vnet-init) (a/b-mmio b) (car ms) (a/b-net b) (a/net-len) 0 0) -1) "vnet bad mmio")
+        (expect st g impl (= (rec-call b impl (a/lid-vnet-init) (a/b-mmio b) 512 (a/b-net b) (car ns) 0 0) -1) "vnet bad net")
+        (check-bad-vnet-lens st g impl b (cdr ms) (cdr ns)))))
+
+  ;; Check sched_tick and sched_fault rejection on short or negative trap frames.
+  (def- check-bad-frame-lens ((st int) (g str) (impl i64) (b (vec int)) (lens (list int))) -> bool (!io !ffi)
+    (if (null lens) t
+      (let ((fn (car lens)))
+        (expect st g impl (= (rec-call b impl (a/lid-sched-tick) (a/b-st b) (a/st-len) (a/b-frame b) fn 0 0) -2) "tick bad fn")
+        (expect st g impl (= (rec-call b impl (a/lid-sched-fault) (a/b-st b) (a/st-len) (a/b-frame b) fn 0 14) -2) "fault bad fn")
+        (check-bad-frame-lens st g impl b (cdr lens)))))
+
+  ;; Check sched_tick and sched_fault rejection on short table lengths and invalid CPUs.
+  (def- check-bad-sched-args ((st int) (g str) (impl i64) (b (vec int))
+                              (sns (list int)) (cpus (list int))) -> bool (!io !ffi)
+    (if (null sns) t
+      (let ((sn (car sns)) (cpu (car cpus)))
+        (expect st g impl (= (rec-call b impl (a/lid-sched-tick) (a/b-st b) sn (a/b-frame b) (a/ctx-bytes) 0 0) -2) "tick bad sn")
+        (expect st g impl (= (rec-call b impl (a/lid-sched-tick) (a/b-st b) (a/st-len) (a/b-frame b) (a/ctx-bytes) cpu 0) -2) "tick bad cpu")
+        (expect st g impl (= (rec-call b impl (a/lid-sched-fault) (a/b-st b) sn (a/b-frame b) (a/ctx-bytes) 0 14) -2) "fault bad sn")
+        (expect st g impl (= (rec-call b impl (a/lid-sched-fault) (a/b-st b) (a/st-len) (a/b-frame b) (a/ctx-bytes) cpu 14) -2) "fault bad cpu")
+        (check-bad-sched-args st g impl b (cdr sns) (cdr cpus)))))
+
+  ;; Check TLB mailbox and page-table slice-length failures.
+  (def- check-bad-tlb-lens ((st int) (g str) (impl i64) (b (vec int))
+                            (mns (list int)) (pns (list int))) -> bool (!io !ffi)
+    (if (null mns) t
+      (let ((mn (car mns)) (pn (car pns)))
+        (expect st g impl (= (rec-call b impl (a/lid-tlb-shoot) (a/b-mbox b) mn (a/b-lapic b) 4096 2 4096) -1) "tlb_shoot mn")
+        (expect st g impl (= (rec-call b impl (a/lid-tlb-wait) (a/b-mbox b) mn 2 1 10 0) -1) "tlb_wait mn")
+        (expect st g impl (= (rec-call b impl (a/lid-tlb-ack) (a/b-mbox b) mn (a/b-lapic b) 4096 1 1) -1) "tlb_ack mn")
+        (expect st g impl (and (= (rec-call b impl (a/lid-tlb-map) (a/b-pt b) pn 4096 8195 0 0) -1)
+                               (= (rec-call b impl (a/lid-tlb-unmap) (a/b-pt b) pn 4096 0 0 0) -1)) "tlb map/unmap pn")
+        (check-bad-tlb-lens st g impl b (cdr mns) (cdr pns)))))
+
+  ;; Group 4: Short and negative slice lengths that fail closed without trapping.
+  (def grp-slices ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "short-negative-slices") (snap (ffi-alloc-buf (a/net-len))))
+      (a/net-setup st g impl b)
+      (ffi-memcpy snap (a/b-net b) (a/net-len))
+      (check-bad-vnet-lens st g impl b (list 511 0 -1 (a/i64-min)) (list (fx- (a/net-len) 1) 0 -1 (a/i64-min)))
+      (expect st g impl (= (rec-call b impl (a/lid-vnet-init) (a/b-mmio b) 512 (a/b-net b) (a/net-len) 0 0) -2) "no magic")
+      (expect st g impl (not (a/mem-diff? snap (a/b-net b) (a/net-len))) "net untouched on bad magic")
+      (ffi-free-buf snap (a/net-len))
+      (a/p64 (a/b-st b) (fx+ (a/st-cpu 0) (a/p-cur)) -1) (a/p64 (a/b-st b) (fx+ (a/st-cpu 0) (a/p-last)) -1)
+      (a/p64 (a/b-st b) (fx+ (a/st-cpu 1) (a/p-cur)) -1) (a/p64 (a/b-st b) (fx+ (a/st-cpu 1) (a/p-last)) -1)
+      (a/p64 (a/b-st b) (fx+ (a/st-cpu 2) (a/p-cur)) -1) (a/p64 (a/b-st b) (fx+ (a/st-cpu 2) (a/p-last)) -1)
+      (a/p64 (a/b-st b) (fx+ (a/st-cpu 3) (a/p-cur)) -1) (a/p64 (a/b-st b) (fx+ (a/st-cpu 3) (a/p-last)) -1)
+      (a/p32 (a/b-st b) (fx+ (a/st-dom 3) (a/d-state)) (a/ds-running))
+      (a/p64 (a/b-st b) (fx+ (a/st-cpu 0) (a/p-cur)) 3)
+      (check-bad-frame-lens st g impl b (list (fx- (a/ctx-bytes) 1) 0 -1 (fx- 0 (a/ctx-bytes)) (a/i64-min)))
+      (expect st g impl (and (= (a/g64 (a/b-st b) (fx+ (a/st-cpu 0) (a/p-ticks))) 5)
+                             (fx= (a/g32 (a/b-st b) (fx+ (a/st-dom 3) (a/d-state))) (a/ds-running))) "ticks after bad fn")
+      (check-bad-sched-args st g impl b
+        (list (fx- (a/st-len) 1) 0 -1 (a/i64-min))
+        (list 4 -1 (a/i64-min) (a/i64-max)))
+      (expect st g impl (= (a/g64 (a/b-st b) (fx+ (a/st-cpu 0) (a/p-ticks))) 5) "ticks unchanged")
+      (check-bad-tlb-lens st g impl b
+        (list (fx- (a/mbox-len) 1) 0 -1 (a/i64-min))
+        (list 4095 0 -1 (a/i64-min)))))
+
+  ;; Run the 5 corrupted used-ring element tests after one valid echo frame.
+  (def- check-bad-used-elems ((st int) (g str) (impl i64) (b (vec int)) (echo int) (elen i64)
+                              (ids (list int)) (lns (list int))) -> bool (!io !ffi)
+    (if (null ids) t
+      (let ((n (a/b-net b)))
+        (a/net-setup st g impl b)
+        (a/put-used n 0 0 echo elen (fx+ 12 elen))
+        (a/put-used n 1 (car ids) echo elen (car lns))
+        (a/p16 n (fx+ (a/net-rxu) 2) 2)
+        (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) -3)
+                               (= (a/g64 n (a/h-rxlast)) 0) (= (a/g64 n (a/h-txav)) 0)) "bad used elem")
+        (expect st g impl (= (a/g64 n (a/c-echo)) 1) "first frame echoed before -3")
+        (check-bad-used-elems st g impl b echo elen (cdr ids) (cdr lns)))))
+
+  ;; Group 5: Corrupted VirtIO used rings, 16-bit/64-bit wraparound, TX-full, and doorbells.
+  (def grp-rings ((st int) (impl i64) (b (vec int)) (echo int) (elen i64)) -> bool (!io !ffi)
+    (let ((g "corrupted-virtio-rings") (n (a/b-net b)) (snap (ffi-alloc-buf (a/net-len))))
+      (a/net-setup st g impl b)
+      (a/put-used n 0 0 echo elen (fx+ 12 elen))
+      (a/p16 n (fx+ (a/net-rxu) 2) (fx+ (a/net-q) 1))
+      (ffi-memcpy snap n (a/net-len))
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) -2)
+                             (not (a/mem-diff? snap n (a/net-len)))) "used > ring ahead")
+      (ffi-free-buf snap (a/net-len))
+      (check-bad-used-elems st g impl b echo elen
+        (list (a/net-q) 4294967295 0 0 0)
+        (list 60 60 11 (fx+ (a/net-rx-max) 1) 4294967295))
+      ;; 16-bit used-index wraparound across 0xfffe, 0xffff, 0x10000.
+      (a/net-setup st g impl b)
+      (a/p64 n (a/h-rxlast) 65534) (a/p64 n (a/h-rxav) 65598) (a/p64 n (a/h-txav) 65534)
+      (a/p16 n (fx+ (a/net-txu) 2) 65534)
+      (a/put-used n 65534 0 echo elen (fx+ 12 elen))
+      (a/put-used n 65535 1 echo elen (fx+ 12 elen))
+      (a/put-used n 65536 2 echo elen (fx+ 12 elen))
+      (a/p16 n (fx+ (a/net-rxu) 2) 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) 3)
+                             (= (a/g64 n (a/h-rxlast)) 1) (= (a/g64 n (a/c-tx)) 3)) "u16 wrap")
+      (expect st g impl (and (= (a/g64 n (a/h-txav)) 65537) (= (a/g64 n (a/h-rxav)) 65601)
+                             (fx= (a/g16 n (fx+ (a/net-txa) 2)) 1)) "u16 cursors")
+      ;; 64-bit cursors wrapping across INT64_MAX.
+      (a/net-setup st g impl b)
+      (a/p64 n (a/h-rxlast) (a/i64-max)) (a/p64 n (a/h-rxav) (a/i64-max)) (a/p64 n (a/h-txav) (a/i64-max))
+      (a/p16 n (fx+ (a/net-txu) 2) 65535)
+      (a/put-used n 63 5 echo elen (fx+ 12 elen))
+      (a/put-used n 0 6 echo elen (fx+ 12 elen))
+      (a/p16 n (fx+ (a/net-rxu) 2) 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) 2)
+                             (= (a/g64 n (a/h-rxlast)) 1) (= (a/g64 n (a/c-tx)) 2)) "i64-max wrap")
+      (expect st g impl (and (u64= (a/g64 n (a/h-txav)) (u64+ (a/i64-min) 1))
+                             (u64= (a/g64 n (a/h-rxav)) (u64+ (a/i64-min) 1))) "i64-max cursors")
+      ;; Full TX ring drops replies as TXFULL while reposting RX.
+      (a/net-setup st g impl b)
+      (a/p64 n (a/h-txav) (a/net-q))
+      (a/put-used n 0 0 echo elen (fx+ 12 elen)) (a/put-used n 1 1 echo elen (fx+ 12 elen))
+      (a/put-used n 2 2 echo elen (fx+ 12 elen)) (a/put-used n 3 3 echo elen (fx+ 12 elen))
+      (a/p16 n (fx+ (a/net-rxu) 2) 4)
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) 4)
+                             (= (a/g64 n (a/c-txfull)) 4) (= (a/g64 n (a/c-tx)) 0)) "txfull")
+      (expect st g impl (and (= (a/g64 n (a/h-rxav)) (fx+ (a/net-q) 4)) (= (a/g64 n (a/h-txav)) (a/net-q))) "txfull rxav")
+      ;; Doorbell kicks with notification suppression off vs on for TX.
+      (a/net-setup st g impl b)
+      (a/p16 n (a/net-rxu) 0) (a/p16 n (a/net-txu) 0)
+      (a/put-used n 0 0 echo elen (fx+ 12 elen)) (a/p16 n (fx+ (a/net-rxu) 2) 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) 1)
+                             (fx= (a/g32 (a/b-mmio b) (a/vm-qnotify)) 0)) "doorbell 0")
+      (expect st g impl (and (= (a/g64 n (a/c-kick)) 2) (= (a/g64 n (a/c-nokick)) 0)) "kick=2")
+      (a/net-setup st g impl b)
+      (a/p16 n (a/net-rxu) 0) (a/p16 n (a/net-txu) 1)
+      (a/put-used n 0 0 echo elen (fx+ 12 elen)) (a/p16 n (fx+ (a/net-rxu) 2) 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-net-poll) (a/b-mmio b) 512 n (a/net-len) 32 0) 1)
+                             (fx= (a/g32 (a/b-mmio b) (a/vm-qnotify)) 0)) "doorbell 1")
+      (expect st g impl (and (= (a/g64 n (a/c-kick)) 1) (= (a/g64 n (a/c-nokick)) 1)) "kick=1 nokick=1")))
+
+  ;; Execute one VirtIO-MMIO bring-up vector entry.
+  (def- check-vnet-cases ((st int) (g str) (impl i64) (b (vec int)) (cases (list (vec int)))) -> bool (!io !ffi)
+    (if (null cases) t
+      (let* ((c (car cases)) (m (a/b-mmio b))
+             (magic (at c 0)) (ver (at c 1)) (dev (at c 2)) (feat (at c 3))
+             (base (at c 4)) (want (at c 5)))
+        (a/net-setup st g impl b)
+        (ffi-memset m 0 4096)
+        (a/p32 m (a/vm-magic) magic) (a/p32 m (a/vm-version) ver)
+        (a/p32 m (a/vm-device-id) dev) (a/p32 m (a/vm-dev-feat) feat)
+        (a/p32 m (a/vm-qnum-max) 256)
+        (a/p64 (a/b-net b) (a/h-base) base)
+        (expect st g impl (= (rec-call b impl (a/lid-vnet-init) m 512 (a/b-net b) (a/net-len) 0 0) want) "vnet_init")
+        (if (= want -9)
+          (expect st g impl (and (= (a/g32 m (a/vm-qdesc)) (u64-and (u64+ base (a/net-rxd)) 4294967295))
+                                 (fx= (a/g32 m (a/vm-status)) 11)) "vnet qdesc/status")
+          nil)
+        (check-vnet-cases st g impl b (cdr cases)))))
+
+  ;; Group 6: VirtIO-MMIO device identity, feature, base alignment, and queue bring-up.
+  (def grp-vnet ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "vnet-bringup") (mg 1953655158))
+      (check-vnet-cases st g impl b
+        (list (vec mg 1 1 41 (a/g-net) -2)
+              (vec (fx- mg 1) 2 1 41 (a/g-net) -2)
+              (vec mg 2 2 41 (a/g-net) -2)
+              (vec mg 2 1 32 (a/g-net) -4)
+              (vec mg 2 1 9 (a/g-net) -4)
+              (vec mg 2 1 41 0 -6)
+              (vec mg 2 1 41 (fx+ (a/g-net) 8) -6)
+              (vec mg 2 1 41 (a/i64-min) -6)
+              (vec mg 2 1 41 (a/g-net) -9)
+              (vec mg 2 1 41 9223372036854771712 -9)))))
+
+  ;; Populate scheduler table and trap frame identically to sched_setup().
+  (def- fill-frame ((fr int) (k i64)) -> bool !ffi
+    (if (fx>= k (a/ctx-bytes)) t
+      (progn (a/p8 fr k (fxand (fx+ (fx* k 7) 3) 255)) (fill-frame fr (fx+ k 1)))))
+
+  ;; Reset per-CPU and domain slots in scheduler table.
+  (def- sched-setup ((b (vec int))) -> bool !ffi
+    (let ((st-b (a/b-st b)))
+      (ffi-memset st-b 0 (a/st-len))
+      (fill-frame (a/b-frame b) 0)
+      (a/p64 st-b (fx+ (a/st-cpu 0) (a/p-cur)) -1) (a/p64 st-b (fx+ (a/st-cpu 0) (a/p-last)) -1)
+      (a/p64 st-b (fx+ (a/st-cpu 1) (a/p-cur)) -1) (a/p64 st-b (fx+ (a/st-cpu 1) (a/p-last)) -1)
+      (a/p64 st-b (fx+ (a/st-cpu 2) (a/p-cur)) -1) (a/p64 st-b (fx+ (a/st-cpu 2) (a/p-last)) -1)
+      (a/p64 st-b (fx+ (a/st-cpu 3) (a/p-cur)) -1) (a/p64 st-b (fx+ (a/st-cpu 3) (a/p-last)) -1)
+      (a/p32 st-b (fx+ (a/st-dom 0) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 0) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 1) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 1) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 2) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 2) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 3) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 3) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 4) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 4) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 5) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 5) (a/d-aff)) 15)
+      (a/p32 st-b (fx+ (a/st-dom 6) (a/d-state)) (a/ds-runnable)) (a/p32 st-b (fx+ (a/st-dom 6) (a/d-aff)) 15)))
+
+  ;; Group 7: Scheduler round-robin wraparound, signed run counters, idle path, fault, and stop.
+  (def grp-sched ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "scheduler-cursors") (sb (a/b-st b)) (fr (a/b-frame b)))
+      (sched-setup b)
+      (a/p64 sb (fx+ (a/st-cpu 0) (a/p-last)) (a/i64-max))
+      (expect st g impl (and (= (rec-call b impl (a/lid-sched-tick) sb (a/st-len) fr (a/ctx-bytes) 0 0) 0)
+                             (= (a/g64 sb (fx+ (a/st-cpu 0) (a/p-cur))) 0)) "rr wrap")
+      (sched-setup b)
+      (a/p64 sb (fx+ (a/st-dom 0) (a/d-runs)) (u64-shl 1 63)) (a/p32 sb (fx+ (a/st-dom 0) (a/d-cpu)) 2)
+      (expect st g impl (and (= (rec-call b impl (a/lid-sched-tick) sb (a/st-len) fr (a/ctx-bytes) 0 0) 0)
+                             (= (a/g64 sb (fx+ (a/st-dom 0) (a/d-migr))) 0)) "bit63 runs no migr")
+      (a/p64 sb (fx+ (a/st-dom 1) (a/d-runs)) 1) (a/p32 sb (fx+ (a/st-dom 1) (a/d-cpu)) 2)
+      (expect st g impl (and (= (rec-call b impl (a/lid-sched-tick) sb (a/st-len) fr (a/ctx-bytes) 0 0) 1)
+                             (= (a/g64 sb (fx+ (a/st-dom 1) (a/d-migr))) 1)) "runs=1 migr=1")
+      (sched-setup b)
+      (a/p64 sb (fx+ (a/st-cpu 1) (a/p-cur)) (a/i64-min))
+      (expect st g impl (and (= (rec-call b impl (a/lid-sched-tick) sb (a/st-len) fr (a/ctx-bytes) 1 0) 0)
+                             (= (a/g64 sb (fx+ (a/st-cpu 1) (a/p-idle))) 1)) "neg cur idle")
+      (expect st g impl (= (rec-call b impl (a/lid-sched-fault) sb (a/st-len) fr (a/ctx-bytes) 2 14) -3) "fault idle")
+      (expect st g impl (= (rec-call b impl (a/lid-sched-fault) sb (a/st-len) fr (a/ctx-bytes) 1 270) 1) "fault dom0")
+      (expect st g impl (and (fx= (a/g32 sb (fx+ (a/st-dom 0) (a/d-state))) (a/ds-faulted))
+                             (fx= (a/g32 sb (fx+ (a/st-dom 0) (a/d-fvec))) 14)) "fault state/vec")
+      (a/p64 sb (a/st-stop) 1)
+      (expect st g impl (and (= (rec-call b impl (a/lid-sched-tick) sb (a/st-len) fr (a/ctx-bytes) 1 0) -1)
+                             (= (a/g64-s sb (fx+ (a/st-cpu 1) (a/p-cur))) -1)) "stop idles")))
+
+  ;; Group 8: TLB shootdown mailbox sequence wrap, IPI masks, wait bounds, and stuck ICR timeout.
+  (def grp-tlb ((st int) (impl i64) (b (vec int))) -> bool (!io !ffi)
+    (let ((g "tlb-shootdown") (pt (a/b-pt b)) (mb (a/b-mbox b)) (lp (a/b-lapic b)))
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-map) pt 4096 20480 36867 0 0) 0)
+                             (= (rec-call b impl (a/lid-tlb-map) pt 4096 20480 36867 0 0) -1)) "tlb map dup")
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-unmap) pt 4096 18442240474082201600 0 0 0) 0)
+                             (= (rec-call b impl (a/lid-tlb-unmap) pt 4096 20480 0 0 0) -1)) "tlb unmap dup")
+      (a/p64 mb (a/mb-seq) (a/u64-max)) (a/p64 mb (a/mb-others) (a/i64-min))
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-shoot) mb (a/mbox-len) lp 4096 (a/i64-min) 28672) 0)
+                             (fx= (a/g32 lp 768) 0)) "shoot i64-min")
+      (a/p64 mb (a/mb-others) 14)
+      (a/p8 mb (a/mb-apic) 0) (a/p8 mb (fx+ (a/mb-apic) 1) 1)
+      (a/p8 mb (fx+ (a/mb-apic) 2) 2) (a/p8 mb (fx+ (a/mb-apic) 3) 3)
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-shoot) mb (a/mbox-len) lp 4096 14 32768) 1)
+                             (fx= (a/g32 lp 768) 802880)) "shoot shorthand")
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-shoot) mb (a/mbox-len) lp 4096 4 36864) 2)
+                             (fx= (a/g32 lp 784) (fxshl 2 24))) "shoot directed")
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-wait) mb (a/mbox-len) 4 2 0 0) -1)
+                             (= (rec-call b impl (a/lid-tlb-wait) mb (a/mbox-len) 4 2 -5 0) -1)) "wait poll bounds")
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-ack) mb (a/mbox-len) lp 4096 2 2) 2)
+                             (= (rec-call b impl (a/lid-tlb-wait) mb (a/mbox-len) 4 2 10 0) 0)) "ack+wait")
+      (expect st g impl (and (= (rec-call b impl (a/lid-tlb-ack) mb (a/mbox-len) lp 4096 4 2) -1)
+                             (= (rec-call b impl (a/lid-tlb-ack) mb (a/mbox-len) lp 4096 -1 2) -1)) "ack bad cpu")
+      (a/p32 lp 768 4096)
+      (expect st g impl (= (rec-call b impl (a/lid-ipi-send) lp 4096 1 16448 0 0) -1) "stuck icr")))
+
+  ;; Execute one of the 22 must-trap cases via fork/SIGILL probe.
+  (def- run-trap-case ((impl i64) (b (vec int)) (k i64)) -> i64 !ffi
+    (let ((n (a/b-net b)) (m (a/b-mmio b)) (lp (a/b-lapic b))
+          (mb (a/b-mbox b)) (objs (a/b-objs b)) (caps (a/b-caps b)))
+      (cond
+        ((fx= k 0)  (a/trap-probe impl (a/lid-net-poll) m 512 n (fx- (a/net-len) 1) 32 0))
+        ((fx= k 1)  (a/trap-probe impl (a/lid-net-poll) m 512 n -1 32 0))
+        ((fx= k 2)  (a/trap-probe impl (a/lid-net-poll) m 512 n (a/i64-min) 0 0))
+        ((fx= k 3)  (a/trap-probe impl (a/lid-net-poll) m 512 (ffi-ptr-add n 1) (a/net-len) 32 0))
+        ((fx= k 4)  (a/trap-probe impl (a/lid-csum-add) n (a/net-len) (fx- (a/net-len) 4) 8 0 0))
+        ((fx= k 5)  (a/trap-probe impl (a/lid-csum-add) n (a/net-len) -2 2 0 0))
+        ((fx= k 6)  (a/trap-probe impl (a/lid-csum-add) n (a/net-len) 0 -1 0 0))
+        ((fx= k 7)  (a/trap-probe impl (a/lid-csum-add) n (a/net-len) 0 4097 0 0))
+        ((fx= k 8)  (a/trap-probe impl (a/lid-csum-add) n (fx- (a/net-len) 1) 0 2 0 0))
+        ((fx= k 9)  (a/trap-probe impl (a/lid-csum-add) n (a/net-len) (- (a/i64-max) 1) 4 0 0))
+        ((fx= k 10) (a/trap-probe impl (a/lid-vnet-reset) m 112 0 0 0 0))
+        ((fx= k 11) (a/trap-probe impl (a/lid-vnet-reset) (ffi-ptr-add m 2) 512 0 0 0 0))
+        ((fx= k 12) (a/trap-probe impl (a/lid-lapic-eoi) lp 176 0 0 0 0))
+        ((fx= k 13) (a/trap-probe impl (a/lid-lapic-timer) lp 4096 4294967296 1 0 0))
+        ((fx= k 14) (a/trap-probe impl (a/lid-lapic-timer) lp 4096 48 -1 0 0))
+        ((fx= k 15) (a/trap-probe impl (a/lid-ipi-send) (ffi-ptr-add lp 1) 4096 0 16448 0 0))
+        ((fx= k 16) (a/trap-probe impl (a/lid-obj-init) objs 128 0 4294967296 1 0))
+        ((fx= k 17) (a/trap-probe impl (a/lid-obj-init) objs 128 0 1 65536 0))
+        ((fx= k 18) (let ((saved (ffi-alloc-buf 128)))
+                      (ffi-memcpy saved objs 128)
+                      (a/call-leaf impl (a/lid-obj-init) objs 128 0 1 1 0)
+                      (let ((rc (a/trap-probe impl (a/lid-cap-mint) caps 256 objs 128 0 4294967296)))
+                        (ffi-memcpy objs saved 128)
+                        (ffi-free-buf saved 128)
+                        rc)))
+        ((fx= k 19) (a/trap-probe impl (a/lid-tlb-shoot) (ffi-ptr-add mb 4) (a/mbox-len) lp 4096 1 0))
+        ((fx= k 20) (a/trap-probe impl (a/lid-tlb-wait) (ffi-ptr-add mb 4) (a/mbox-len) 1 1 10 0))
+        (t          (a/trap-probe impl (a/lid-tlb-ack) mb (a/mbox-len) (ffi-ptr-add lp 2) 4096 0 1)))))
+
+  ;; Loop across trap cases 0..21 verifying ud2 inside impl's own code range.
+  (def- trap-loop ((st int) (g str) (impl i64) (b (vec int)) (k i64)) -> bool (!io !ffi)
+    (if (fx>= k 22) t
+      (let ((rc (run-trap-case impl b k)))
+        (a/state-inc-checks st)
+        (a/state-inc-traps st)
+        (if (not (fx= rc 1))
+          (a/state-fail! st g impl
+            (cat "trap case " (str k) " did not stop at a ud2 in its own code (rc " (str rc) ")"))
+          nil)
+        (trap-loop st g impl b (fx+ k 1)))))
+
+  ;; Group 9: All 22 must-trap cases verified in isolated child processes.
+  (def grp-traps ((st int) (impl i64) (b (vec int)) (echo int) (elen i64)) -> bool (!io !ffi)
+    (let ((g "trap-parity"))
+      (a/net-setup st g impl b)
+      (a/put-used (a/b-net b) 0 0 echo elen (fx+ 12 elen))
+      (a/p16 (a/b-net b) (fx+ (a/net-rxu) 2) 1)
+      (trap-loop st g impl b 0))))
