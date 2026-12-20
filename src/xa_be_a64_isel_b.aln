@@ -1079,6 +1079,38 @@
                (xa-be-a64-v-put d0-xloc rm fr))))
     (if borrow (->> s1 (xa-be-a64-e4 'ldr-q rm 31 0) (xa-be-a64-e4 'add-i 31 31 16)) s1)))
 
+;; Lower `v.select` `(v.select mask v_true v_false)` via NEON `BSL` (`vD = (mask & v_true) | (~mask & v_false)`),
+;; staging any spilled operands in v30/v31 (or a stack-saved caller-saved V temp if all three inputs are spilled).
+(def- xa-be-a64-emit-v-neon-select (d0-xloc d0-ty op-m op-t op-f loc-map vmap fr data-map st)
+  (let* ((vi (xa-be-x64-vec-info d0-ty))
+         (barr (if (fx> (nth 3 vi) 8) 'b16 'b8))
+         (dx (xa-be-a64-op-fpr-id d0-xloc))
+         (mx (xa-be-a64-op-fpr-reg op-m loc-map vmap fr))
+         (tx (xa-be-a64-op-fpr-reg op-t loc-map vmap fr))
+         (fx (xa-be-a64-op-fpr-reg op-f loc-map vmap fr))
+         (rt (if (fx>= tx 0) tx 30))
+         (s0 (if (fx>= tx 0) st (xa-be-a64-load-op-fpr op-t 30 loc-map vmap fr data-map st)))
+         (same-tf (and (fx< tx 0) (fx< fx 0) (equal op-t op-f)))
+         (rf (cond ((fx>= fx 0) fx) (same-tf 30) ((fx< tx 0) 31) (t 30)))
+         (s1 (if (or (fx>= fx 0) same-tf) s0 (xa-be-a64-load-op-fpr op-f rf loc-map vmap fr data-map s0)))
+         (in-dst (and (fx>= dx 0) (or (fx= dx mx) (and (not (fx= dx rt)) (not (fx= dx rf))))))
+         (free-sc (cond ((and (not (fx= rt 30)) (not (fx= rf 30))) 30)
+                        ((and (not (fx= rt 31)) (not (fx= rf 31))) 31)
+                        (t -1)))
+         (borrow (and (not in-dst) (fx< free-sc 0)))
+         (rm (cond (in-dst dx) ((fx>= free-sc 0) free-sc)
+                   (t (xa-be-a64-pick-fpr-temp (list dx mx rt rf 30 31)))))
+         (s2 (if borrow
+               (->> s1 (xa-be-a64-e4 'sub-i 31 31 16) (xa-be-a64-e4 'str-q rm 31 0))
+               s1))
+         (s3 (cond ((fx= mx rm) s2)
+                   ((fx>= mx 0) (xa-be-a64-e3 'v-mov rm mx s2))
+                   (t (xa-be-a64-load-op-fpr op-m rm loc-map vmap fr data-map s2))))
+         (s4 (->> s3
+               (xa-be-a64-e5 'v-bsl barr rm rt rf)
+               (xa-be-a64-v-put d0-xloc rm fr))))
+    (if borrow (->> s4 (xa-be-a64-e4 'ldr-q rm 31 0) (xa-be-a64-e4 'add-i 31 31 16)) s4)))
+
 ;; Lower unsigned byte `v.umin`/`v.umax` on `(vec i8 16)` to single-instruction NEON `UMIN`/`UMAX`.
 (def- xa-be-a64-emit-v-neon-uminmax (min-p d0-xloc op-a op-b loc-map vmap fr data-map st)
   (xa-be-a64-emit-v-neon-bin (if min-p 'v-umin 'v-umax) 'b16 d0-xloc op-a op-b loc-map vmap fr data-map st))
@@ -1715,6 +1747,8 @@
           (xa-be-a64-emit-v-i32-ext opstr d0-xloc d0-ty args loc-map vmap fr data-map st))
          ((equal opstr "v.f16.widen") (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map st))
          ((equal opstr "v.f16.narrow") (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map st))
+         ((equal opstr "v.select")
+          (xa-be-a64-emit-v-neon-select d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
          ((equal opstr "v.fma")
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
