@@ -187,7 +187,7 @@
                        (schema (str (rpc/rpcservice-schema-hash svc)))
                        (res-run (xa-try (lambda () (run-e2e node-bin wasm-path base-url schema)))))
                   (srv/web-server-stop ws)
-                  (if (at res-run 0) (at res-run 1)
+                  (if (eq (at res-run 0) 'ok) (at res-run 1)
                     (progn (print-err (cat "[FAIL] wasm_rpc_e2e exception: " (str (at res-run 1)))) 1))))))))))))
 
 ;; CLI entry point: supports either self-contained mode (0 args) or external server (<wasm> <url> <hash>).

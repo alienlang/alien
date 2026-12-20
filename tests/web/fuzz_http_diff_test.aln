@@ -87,10 +87,19 @@
     (reverse acc)
     (many-hdrs (fx+ i 1) n (cons (cat "X-" (str i) ": v") acc))))
 
-;; Parse positive integer option with fallback.
+;; Scan non-negative decimal digits in sv, returning fallback on empty, non-digit, or overflow input.
+(def- parse-dec-strict ((sv str) (i i64) (n i64) (acc i64) (fallback i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (fx- (byte sv i) 48)))
+      (if (and (fx>= d 0) (fx<= d 9) (fx<= acc 10000000000000000))
+        (parse-dec-strict sv (fx+ i 1) n (fx+ (fx* acc 10) d) fallback)
+        fallback))))
+
+;; Parse positive/non-negative integer option with fallback without throwing on malformed input.
 (def- parse-int-or ((sv str) (fallback i64)) -> i64
-  (let ((v (int sv)))
-    (if (fx>= v 0) v fallback)))
+  (let ((n (len sv)))
+    (if (fx= n 0) fallback (parse-dec-strict sv 0 n 0 fallback))))
 
 ;; Parse [--seed N] [--random N] [--verbose] CLI flags into (seed random verbose).
 (def- parse-flags ((args (list str)) (seed i64) (nrand i64) (verb bool)) -> (vec i64)
@@ -639,6 +648,8 @@
       (cond
         ((fx< total 500)
          (print (cat "[FAIL] only " (str total) " cases (need >= 500)")) 1)
+        ((fx= (at counts 0) 0)
+         (print "[FAIL] fuzz_http_diff: 0 agreed-accept cases (baseline echo server did not answer 2xx)") 1)
         ((not (null viols)) 1)
         (t
          (print (cat "[PASS] fuzz_http_diff: " (str total)
@@ -676,7 +687,7 @@
              (vec 0 "" ""))
            (srv/web-server-stop ws)
            (cond
-             ((not (at res-run 0))
+             ((not (eq (at res-run 0) 'ok))
               (print-err (cat "[FAIL] fuzz_http_diff exception: " (str (at res-run 1))))
               1)
              ((equal (at res-run 1) 0) 0)

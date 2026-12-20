@@ -48,8 +48,8 @@
   (app/make-appspec counter-init counter-update counter-view (res/None) lay/default-measure-text))
 
 ;; Unwrap a DesktopHost init Result or fail test.
-(def- must-init ((spec (app/AppSpec CounterState)) (cb (dh/DesktopCallbacks CounterState c))
-                 (ctx c) (msg str)) -> (dh/DesktopHost CounterState c)
+(def- (must-init c) ((spec (app/AppSpec CounterState)) (cb (dh/DesktopCallbacks CounterState c))
+                     (ctx c) (msg str)) -> (dh/DesktopHost CounterState c)
   (match (dh/desktop-host-init (fxor (p/AM-CAP-TIMER)
                                      (fxor (p/AM-CAP-LOG)
                                            (fxor (p/AM-CAP-HAPTIC) (p/AM-CAP-NATIVE))))
@@ -588,6 +588,115 @@
     (need-ppm-px ppm 11 4 3 3 16 32 48 "ppm (3,3) clear rgb")
     0))
 
+;; Structs intentionally named S and C to guard touch.desktop_host against undeclared type-var pollution.
+(struct S (n i64))
+(struct C (w i64) (mode i64))
+
+;; Initialize dynamic-measure test state at 0.
+(def- dyn-init () -> S (make-s 0))
+
+;; Increment dynamic-measure state on tap.
+(def- dyn-upd ((st S) (ev cod/AmevRecord)) -> (res/Result (pair S (list ui/Effect)) i64)
+  (res/Ok (cons (make-s (fx+ (s-n st) 1)) nil)))
+
+;; Build view with auto-sized text, narrow wrapped text, TEXT_FIELD placeholder, and tappable button.
+(def- dyn-view ((st S)) -> ui/ViewTree
+  (let* ((root-st (ui/style-with-align (ui/default-style) (p/AM-ALIGN-START)))
+         (lbl (ui/v-text 10 (ui/default-style) (cat "Dyn " (str (s-n st)))))
+         (wrap-lbl (ui/v-text 13 (ui/style-with-size (ui/default-style) 600 -1) "Wrap"))
+         (tf (ui/vnode-set-str (ui/v-text-field 12 (ui/default-style) 1 "" 0) (p/AM-PROP-PLACEHOLDER) "Enter email"))
+         (btn (ui/v-button 11 (ui/style-with-size (ui/default-style) 400 480) "Tap" 303)))
+    (ui/make-view-tree (res/Some (ui/v-vstack 1 root-st (list lbl wrap-lbl tf btn))) nil)))
+
+;; Dynamic measure callback: mode 0 uses live C.w; mode 1 fails on unconstrained mw>1000;
+;; mode 2 fails on placeholder; mode 3 fails on wrapped height pass mw==600;
+;; mode 4 fails on tap viewport-width wrap pass mw==5120; mode 5 fails on fixed-size "Tap" with mw>1000.
+(def- dyn-measure ((ctx C) (fs i64) (wt i64) (mw i64) (ml i64) (fid i64) (txt str))
+     -> (res/Result (tuple C i64 i64) i64)
+  (cond
+    ((and (= (c-mode ctx) 1) (> mw 1000)) (res/Err (p/AM-ERR-MEASURE-ENV)))
+    ((and (= (c-mode ctx) 2) (equal txt "Enter email")) (res/Err (p/AM-ERR-MEASURE-ENV)))
+    ((and (= (c-mode ctx) 3) (= mw 600)) (res/Err (p/AM-ERR-MEASURE-ENV)))
+    ((and (= (c-mode ctx) 4) (= mw 5120)) (res/Err (p/AM-ERR-MEASURE-ENV)))
+    ((and (= (c-mode ctx) 5) (equal txt "Tap") (> mw 1000)) (res/Err (p/AM-ERR-MEASURE-ENV)))
+    (t (res/Ok (vec ctx (c-w ctx) 336)))))
+
+;; Present callback advancing C.w to 1440 after first frame to verify live ctx propagation across turns.
+(def- dyn-present ((ctx C) (h (dh/DesktopHost S C)) (tr dh/DesktopTree)) -> (res/Result C i64)
+  (if (and (= (c-mode ctx) 0) (= (c-w ctx) 1280))
+    (res/Ok (make-c 1440 0))
+    (res/Ok ctx)))
+
+;; Read width of the first child of the committed root node.
+(def- first-child-w ((tr dh/DesktopTree)) -> i64
+  (match (dh/desktop-find-node tr (dh/desktoptree-root-id tr))
+    ((res/None) -1)
+    ((res/Some rn)
+     (let ((chs (dh/desktopnode-children rn)))
+       (if (null chs) -2
+         (match (dh/desktop-find-node tr (car chs))
+           ((res/None) -3)
+           ((res/Some ch) (dh/desktopnode-w-q4 ch))))))))
+
+;; Verify live cb-ctx refresh (set-cb-ctx + present-frame) and fail-closed mw/wrap/placeholder measure aborts.
+(def- test-live-ctx-and-measure-abort () -> i64
+  (let* ((spec (app/make-appspec dyn-init dyn-upd dyn-view (res/None) lay/default-measure-text))
+         (cb (dh/make-desktopcallbacks (res/Some dyn-measure) (res/Some dyn-present) (res/None)))
+         (h0 (match (dh/desktop-host-init (p/AM-CAP-NONE) spec cb (make-c 768 0))
+               ((res/Ok h) h) ((res/Err e) (error (cat "dyn init err=" (str e))))))
+         (r1 (dh/desktop-host-send-viewport h0 5120 3200 16))
+         (h1 (car r1))
+         (r2 (dh/desktop-host-send-viewport (dh/desktop-host-set-cb-ctx h1 (make-c 1280 0)) 5120 3200 16))
+         (h2 (car r2))
+         (ct2 (dh/desktophost-committed h2))
+         (tap (find-tappable-list ct2 (list (dh/desktoptree-root-id ct2))))
+         (r3 (dh/desktop-host-send-tap h2 (car tap) (cdr tap) (dh/desktoptree-view-epoch ct2) 10))
+         (h3 (car r3))
+         (ct3 (dh/desktophost-committed h3))
+         (pres3 (dh/desktophost-present-calls h3))
+         (sh-seq3 (dh/desktoptree-frame-seq (dh/desktophost-shadow h3)))
+         (rmw (dh/desktop-host-send-viewport (dh/desktop-host-set-cb-ctx h3 (make-c 900 1)) 5120 3200 16))
+         (rph (dh/desktop-host-send-viewport (dh/desktop-host-set-cb-ctx h3 (make-c 900 2)) 5120 3200 16))
+         (rwr (dh/desktop-host-send-tap (dh/desktop-host-set-cb-ctx h3 (make-c 1280 3))
+                                        (car tap) (cdr tap) (dh/desktoptree-view-epoch ct3) 20))
+         (rvp (dh/desktop-host-send-tap (dh/desktop-host-set-cb-ctx h3 (make-c 6000 4))
+                                        (car tap) (cdr tap) (dh/desktoptree-view-epoch ct3) 21))
+         (rfx (dh/desktop-host-send-tap (dh/desktop-host-set-cb-ctx h3 (make-c 900 5))
+                                        (car tap) (cdr tap) (dh/desktoptree-view-epoch ct3) 22)))
+    (need (and (= (cdr r1) (p/AM-OK)) (= (first-child-w (dh/desktophost-committed h1)) 768))
+          "initial cb-ctx width 768 applied")
+    (need (and (= (cdr r2) (p/AM-OK)) (= (first-child-w ct2) 1280))
+          "set-cb-ctx live width 1280 applied during layout")
+    (need (and (= (cdr r3) (p/AM-OK)) (= (first-child-w ct3) 1440))
+          "present-frame updated cb-ctx width 1440 applied on next turn")
+    (need (and (= (cdr rmw) (p/AM-ERR-MEASURE-ENV))
+               (= (first-child-w (dh/desktophost-committed (car rmw))) 1440)
+               (= (dh/desktophost-present-calls (car rmw)) pres3)
+               (= (dh/desktophost-health (car rmw)) (dh/AM-DESKTOP-OK)))
+          "mw>1000 measure error aborts with exact AM-ERR-MEASURE-ENV without committing w=0")
+    (need (and (= (cdr rph) (p/AM-ERR-MEASURE-ENV))
+               (= (first-child-w (dh/desktophost-committed (car rph))) 1440)
+               (= (dh/desktophost-present-calls (car rph)) pres3)
+               (= (dh/desktophost-health (car rph)) (dh/AM-DESKTOP-OK)))
+          "TEXT_FIELD placeholder measure error aborts with exact AM-ERR-MEASURE-ENV")
+    (need (and (= (cdr rwr) (p/AM-ERR-MEASURE-ENV))
+               (= (first-child-w (dh/desktophost-committed (car rwr))) 1440)
+               (= (dh/desktophost-present-calls (car rwr)) pres3)
+               (= (dh/desktophost-health (car rwr)) (dh/AM-DESKTOP-OK)))
+          "wrapped height-pass measure error on tap aborts with exact AM-ERR-MEASURE-ENV")
+    (need (and (= (cdr rvp) (p/AM-ERR-MEASURE-ENV))
+               (= (first-child-w (dh/desktophost-committed (car rvp))) 1440)
+               (= (dh/desktophost-present-calls (car rvp)) pres3)
+               (= (dh/desktophost-health (car rvp)) (dh/AM-DESKTOP-OK)))
+          "tap viewport-width wrap measure error recovers exact AM-ERR-MEASURE-ENV")
+    (need (and (= (cdr rfx) (p/AM-ERR-MEASURE-ENV))
+               (= (first-child-w (dh/desktophost-committed (car rfx))) 1440)
+               (= (dh/desktoptree-frame-seq (dh/desktophost-shadow (car rfx))) sh-seq3)
+               (= (dh/desktophost-present-calls (car rfx)) pres3)
+               (= (dh/desktophost-health (car rfx)) (dh/AM-DESKTOP-OK)))
+          "fixed-size shadow measure error aborts cleanly without tainting shadow tree")
+    0))
+
 ;; CLI entrypoint executing the complete pure-Alien desktop host verification gate.
 (def xa-cli-main () -> i64 !io
   (test-ammq-hardening)
@@ -596,5 +705,6 @@
   (test-wave26a-regressions)
   (test-caps-live-measure-and-rich-fixture)
   (test-rgba-ppm-goldens)
+  (test-live-ctx-and-measure-abort)
   (print "[PASS] test_desktop_host: AM_PROFILE_UI_V1, AMMQ/AMBP hardening, caps, live measure, RGBA/PPM goldens, recovery")
   0)
