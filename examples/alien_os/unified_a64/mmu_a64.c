@@ -3,6 +3,11 @@
  * 4-level EL0 tables, shared cut1_end_locked(slot, expected_gen), and monotonic g_next_dom_gen. */
 #include "unified_a64.h"
 
+/* Compiled MIR-verified --strict-unpriv Typed Alien-S MMU/Cut-1 leaves (a64_os_ipc_leaves.aln). */
+extern int64_t aos_a64_mmu_va_to_l3_idx(int64_t va);
+extern int64_t aos_a64_memzero_u64(uint8_t *buf, uint64_t len);
+extern int64_t aos_a64_cut1_transition(uint8_t *dom, uint64_t dlen, int64_t expected_gen);
+
 a64_dom_t g_doms[ST_ND];
 a64_percpu_t g_percpu[A64_MAX_CPUS];
 uint32_t g_health_state = HEALTH_LIVE;
@@ -30,14 +35,6 @@ static inline uint64_t a64_mmu_kva_to_pa(const void *p) {
     va -= (A64_KERNEL_VA_BASE - A64_RAM_PA_BASE);
   }
   return va & 0x0000fffffffff000ULL;
-}
-
-static inline int a64_va_to_l3_idx(uint64_t va, uint32_t *out_idx) {
-  if (va < A64_U_LO || va >= A64_U_HI || (va & (A64_PG_SZ - 1ULL)) != 0ULL) {
-    return 0;
-  }
-  *out_idx = (uint32_t)((va - A64_U_LO) >> 12);
-  return 1;
 }
 
 void a64_el1_init_cpu_id(void) {
@@ -162,29 +159,26 @@ void a64_tlbi_asid(uint32_t slot) {
  * strict Break-Before-Make. Enforces W^X and rejects invalid/out-of-window addresses. */
 int64_t a64_mmu_map_page(uint64_t *l3_pt, uint64_t va, uint16_t asid,
                          uint64_t phys, int64_t pte_flags) {
-  uint32_t idx = 0U;
-  if (l3_pt == NULL || asid == 0U || asid > ST_ND || !a64_va_to_l3_idx(va, &idx)) {
+  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
+  if (l3_pt == NULL || asid == 0U || asid > ST_ND || idx < 0LL) {
     return AOS_EINVAL;
   }
   int64_t pte = a64_pte_encode((int64_t)phys, pte_flags);
-  if (pte < 0LL) {
+  if (pte < 0LL || a64_pte_classify(pte) != 1LL) {
     return AOS_EINVAL;
   }
-  if (a64_pte_classify(pte) != 1LL) {
-    return AOS_EINVAL;
-  }
-  a64_bbm_update_pte(&l3_pt[idx], va, asid, (uint64_t)pte);
+  a64_bbm_update_pte(&l3_pt[(uint32_t)idx], va, asid, (uint64_t)pte);
   return AOS_OK;
 }
 
 /* Atomically replaces a live EL0 mapping with the canonical moved-page tombstone (1ULL << 55)
  * using a64_pte_classify + a64_pte_tombstone + strict Break-Before-Make. */
 int64_t a64_mmu_tombstone_page(uint64_t *l3_pt, uint64_t va, uint16_t asid) {
-  uint32_t idx = 0U;
-  if (l3_pt == NULL || asid == 0U || asid > ST_ND || !a64_va_to_l3_idx(va, &idx)) {
+  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
+  if (l3_pt == NULL || asid == 0U || asid > ST_ND || idx < 0LL) {
     return AOS_EINVAL;
   }
-  uint64_t cur = __atomic_load_n(&l3_pt[idx], __ATOMIC_ACQUIRE);
+  uint64_t cur = __atomic_load_n(&l3_pt[(uint32_t)idx], __ATOMIC_ACQUIRE);
   int64_t cur_cls = a64_pte_classify((int64_t)cur);
   if (cur_cls == -2LL) {
     return AOS_ESTALE;
@@ -196,17 +190,17 @@ int64_t a64_mmu_tombstone_page(uint64_t *l3_pt, uint64_t va, uint16_t asid) {
   if (a64_pte_classify(tomb) != -2LL) {
     return AOS_EINVAL;
   }
-  a64_bbm_update_pte(&l3_pt[idx], va, asid, (uint64_t)tomb);
+  a64_bbm_update_pte(&l3_pt[(uint32_t)idx], va, asid, (uint64_t)tomb);
   return AOS_OK;
 }
 
 /* Classifies an EL0 L3 PTE via the verified a64_pte_classify leaf (0=invalid, -2=tombstone, 1=valid). */
 int64_t a64_mmu_classify_page(const uint64_t *l3_pt, uint64_t va) {
-  uint32_t idx = 0U;
-  if (l3_pt == NULL || !a64_va_to_l3_idx(va, &idx)) {
+  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
+  if (l3_pt == NULL || idx < 0LL) {
     return -1LL;
   }
-  return a64_pte_classify((int64_t)__atomic_load_n(&l3_pt[idx], __ATOMIC_ACQUIRE));
+  return a64_pte_classify((int64_t)__atomic_load_n(&l3_pt[(uint32_t)idx], __ATOMIC_ACQUIRE));
 }
 
 /* Clears all 4 levels of TTBR0 page tables for domain slot (0..ST_ND-1). */
@@ -214,12 +208,10 @@ void a64_mmu_clear_dom_tables(uint32_t slot) {
   if (slot >= ST_ND) {
     return;
   }
-  for (uint32_t i = 0U; i < 512U; i++) {
-    g_dom_l0[slot][i] = 0ULL;
-    g_dom_l1[slot][i] = 0ULL;
-    g_dom_l2[slot][i] = 0ULL;
-    g_dom_l3[slot][i] = 0ULL;
-  }
+  (void)aos_a64_memzero_u64((uint8_t *)g_dom_l0[slot], sizeof(g_dom_l0[slot]));
+  (void)aos_a64_memzero_u64((uint8_t *)g_dom_l1[slot], sizeof(g_dom_l1[slot]));
+  (void)aos_a64_memzero_u64((uint8_t *)g_dom_l2[slot], sizeof(g_dom_l2[slot]));
+  (void)aos_a64_memzero_u64((uint8_t *)g_dom_l3[slot], sizeof(g_dom_l3[slot]));
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
@@ -231,12 +223,9 @@ int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l
   }
   a64_mmu_clear_dom_tables(slot);
   /* L0[0] -> L1, L1[0] (0..1 GiB) -> L2, L2[2] (2 MiB @ 0x00400000) -> L3 (table desc = 0b11). */
-  uint64_t l1_pa = a64_mmu_kva_to_pa(g_dom_l1[slot]);
-  uint64_t l2_pa = a64_mmu_kva_to_pa(g_dom_l2[slot]);
-  uint64_t l3_pa = a64_mmu_kva_to_pa(g_dom_l3[slot]);
-  g_dom_l0[slot][0] = l1_pa | 3ULL;
-  g_dom_l1[slot][0] = l2_pa | 3ULL;
-  g_dom_l2[slot][A64_U_LO >> 21] = l3_pa | 3ULL;
+  g_dom_l0[slot][0] = a64_mmu_kva_to_pa(g_dom_l1[slot]) | 3ULL;
+  g_dom_l1[slot][0] = a64_mmu_kva_to_pa(g_dom_l2[slot]) | 3ULL;
+  g_dom_l2[slot][A64_U_LO >> 21] = a64_mmu_kva_to_pa(g_dom_l3[slot]) | 3ULL;
 #ifdef A64_HOST_TEST
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #else
@@ -250,19 +239,15 @@ int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l
 /* Single-owner Cut-1 close primitive (A64-R9-01): must be called under SchedLock.
  * Returns 1 iff this call performed the unique transition to DS_DYING for (slot, expected_gen). */
 int cut1_end_locked(uint32_t slot, uint64_t expected_gen) {
-  if (slot >= ST_ND || expected_gen == 0ULL) {
+  if (slot >= ST_ND) {
     return 0;
   }
-  a64_dom_t *d = &g_doms[slot];
-  if (!d->used || d->dom_gen != expected_gen) {
+  int64_t tr = aos_a64_cut1_transition((uint8_t *)&g_doms[slot], sizeof(g_doms[slot]),
+                                       (int64_t)expected_gen);
+  if (tr == 0LL) {
     return 0;
   }
-  if (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) {
-    return 0;
-  }
-  d->d_state = DS_DYING;
-  d->ipc_closed = 1U;
-  if (d->critical) {
+  if (tr == 2LL) {
     uint32_t cur_h = __atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
     if (cur_h == HEALTH_ADVANCING) {
       __atomic_store_n(&g_health_dirty, 1U, __ATOMIC_SEQ_CST);

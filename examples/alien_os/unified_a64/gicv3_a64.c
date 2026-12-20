@@ -50,6 +50,14 @@ int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
   return 0;
 }
 
+static int a64_gicv3_init_cpu_local(void) {
+  int64_t aff32 = hal_a64_gic_mpidr_aff();
+  if (hal_a64_gic_redist_wake(a64_gicr_ptr(), a64_gicr_len(), aff32) != 0LL) {
+    return -1;
+  }
+  return (hal_a64_gic_cpu_init() == 0LL) ? 0 : -1;
+}
+
 /* Initializes the INTID owner table, enables GICD Group 1 NS via staged RWP-polled transitions,
  * wakes this CPU's GICR frame, and configures ICC_*. Fails closed (-1, g_gic_ready=0) on error. */
 int a64_gicv3_init(void) {
@@ -57,14 +65,8 @@ int a64_gicv3_init(void) {
   for (uint32_t i = 0; i < 96U; i++) {
     g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
-  if (hal_a64_gic_dist_enable(a64_gicd_ptr(), A64_GICD_MMIO_LEN) != 0LL) {
-    return -1;
-  }
-  int64_t aff32 = hal_a64_gic_mpidr_aff();
-  if (hal_a64_gic_redist_wake(a64_gicr_ptr(), a64_gicr_len(), aff32) != 0LL) {
-    return -1;
-  }
-  if (hal_a64_gic_cpu_init() != 0LL) {
+  if (hal_a64_gic_dist_enable(a64_gicd_ptr(), A64_GICD_MMIO_LEN) != 0LL ||
+      a64_gicv3_init_cpu_local() != 0) {
     return -1;
   }
   g_gic_ready = 1U;
@@ -73,17 +75,7 @@ int a64_gicv3_init(void) {
 
 /* Brings up a secondary CPU's GICv3 redistributor (SGI 0 enabled) and CPU interface. */
 int a64_gicv3_init_secondary(void) {
-  if (!g_gic_ready) {
-    return -1;
-  }
-  int64_t aff32 = hal_a64_gic_mpidr_aff();
-  if (hal_a64_gic_redist_wake(a64_gicr_ptr(), a64_gicr_len(), aff32) != 0LL) {
-    return -1;
-  }
-  if (hal_a64_gic_cpu_init() != 0LL) {
-    return -1;
-  }
-  return 0;
+  return g_gic_ready ? a64_gicv3_init_cpu_local() : -1;
 }
 
 /* Sends SGI 0 (TLB-sync kick) to target_mask via the privileged Typed Alien-S ICC_SGI1R_EL1 leaf. */
