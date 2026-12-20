@@ -1849,7 +1849,8 @@
 (def xa-air-bp-objlen-shl3-blks ((blocks vec) (b i64) (nb i64) m0 m)
   (xa-air-bp-objlen-shl3-u blocks b nb nil 0 0 m0 m))
 ;; Search direct non-cold `br` targets of `blk` for an `l.ult` whose `base` and `lim` both strictly dominate `b0`.
-(def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m idom (nb i64) def-m len-m)
+;; Scan child block `iv[i..n)` for an `l.ult` check with base/lim strictly dominating `b0` (O(1) Euler dominance).
+(def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref iv i))
@@ -1861,26 +1862,26 @@
                (xa-air-r2-ult-key (nth 1 as) len-m)
                nil)))
       (if (null lk)
-        (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m idom nb def-m len-m)
+        (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m)
         (let* ((base (car (xa-air-r3wg-base-off (xa-air-v-op-arg1 (nth 0 as)) def-m)))
                (lim (nth 1 as))
                (bp (get dpos-m base))
                (lp (if (eq (xa-air-v-op-tag lim) 'var) (get dpos-m (xa-air-v-op-arg1 lim)) nil)))
-          (if (and (or (null bp) (and (not (fx= (car bp) b0)) (xa-air-r1-dom-p (car bp) b0 idom nb)))
+          (if (and (or (null bp) (and (not (fx= (car bp) b0)) (xa-air-r3wg-dom-p (car bp) b0 tin tout)))
                    (or (not (eq (xa-air-v-op-tag lim) 'var)) (null lp)
-                       (and (not (fx= (car lp) b0)) (xa-air-r1-dom-p (car lp) b0 idom nb))))
+                       (and (not (fx= (car lp) b0)) (xa-air-r3wg-dom-p (car lp) b0 tin tout))))
             (list 0 base lim lk)
-            (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m idom nb def-m len-m)))))))
-;; Match a dominated child `l.ult` check suitable for R3WG window-guard combining.
-(def xa-air-r3wg-child-ult (blk (blocks vec) bi (b0 i64) dpos-m idom (nb i64) def-m len-m)
+            (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m)))))))
+;; Match a dominated child `l.ult` check suitable for R3WG window-guard combining (O(1) Euler dominance).
+(def xa-air-r3wg-child-ult (blk (blocks vec) bi (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
   (let ((br (xa-air-r20rf-br-info blk bi)))
     (if (null br)
       nil
       (let* ((t1 (nth 1 br))
              (t2 (nth 2 br))
              (ok-t
-               (and (not (fx= t1 b0)) (not (fx= t2 b0)) (not (fx= t1 t2)) (xa-air-r1-dom-p b0 t1 idom nb)
-                    (xa-air-r1-dom-p b0 t2 idom nb)))
+               (and (not (fx= t1 b0)) (not (fx= t2 b0)) (not (fx= t1 t2)) (xa-air-r3wg-dom-p b0 t1 tin tout)
+                    (xa-air-r3wg-dom-p b0 t2 tin tout)))
              (b1 (if ok-t (vec-ref blocks t1) nil))
              (b2 (if ok-t (vec-ref blocks t2) nil)))
         (if (not
@@ -1888,12 +1889,12 @@
                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs b2) "cold"))))
           nil
           (let* ((r1
-                   (xa-air-r3wg-child-iv (xa-air-blk-insts b1) 0 (vec-len (xa-air-blk-insts b1)) b0 dpos-m idom nb
+                   (xa-air-r3wg-child-iv (xa-air-blk-insts b1) 0 (vec-len (xa-air-blk-insts b1)) b0 dpos-m tin tout
                      def-m len-m))
                  (r
                    (if (not (null r1))
                      r1
-                     (xa-air-r3wg-child-iv (xa-air-blk-insts b2) 0 (vec-len (xa-air-blk-insts b2)) b0 dpos-m idom nb
+                     (xa-air-r3wg-child-iv (xa-air-blk-insts b2) 0 (vec-len (xa-air-blk-insts b2)) b0 dpos-m tin tout
                        def-m len-m))))
             (if (null r)
               nil

@@ -3,7 +3,6 @@
 ;;;   (2) R22-A3: 61-bit signed all-`l.sar-3` block-param unboxing.
 ;;;   (3) R22-A4: Alias-free constant-offset self-store DSE & 1-hop `l.store -> l.load` forwarding.
 ;;;   (4) R22-D: Chained branchless zero-and collapse (`l.zext + l.or`) on pure / proven-in-bounds loads.
-;; ============================================================================
 ;; R22-A: General-purpose AIR-L Dominated Equality Folding, `(sub x C) == 0 -> x == C`,
 ;;        61-Bit Fixnum All-`sar-3` Loop-Param Unbox, and Alias-Free Self-Store DSE / Forwarding
 ;; ============================================================================
@@ -294,21 +293,22 @@
                                 ((or (equal op0 "l.store") (equal op0 "l.storex")) (if (fx= (fxand fl 32) 0) (fxor fl 32) (fxor fl 64))) (t fl)))
                      (108 (if (or (equal op0 "l.load") (equal op0 "l.loadx")) (fxor fl 64) fl)) (else fl))) (t fl)))) (xa-air-r22-pre blks b nb iv (fx+ i 1) ni nf)))
     ((fx>= b nb) fl) (t (let ((niv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r22-pre blks (fx+ b 1) nb niv 0 (vec-len niv) fl)))))
-;; Public entry running R22 cleanups and zero-alloc branch simplifications on `fn`.
-(def xa-air-opt-r22-fn (fn)
+;; Public entry running R22 cleanups and zero-alloc branch simplifications on `fn` (reusing optional `(pri0 dm0)`).
+(def xa-air-opt-r22-fn-cx (fn pri0 dm0)
   (let* ((blks0 (if (xa-air-opt-loop-enabled-p fn) (xa-air-fn-blocks fn) nil)) (nb0 (if (null blks0) 0 (vec-len blks0)))
          (fl (if (fx= nb0 0) 0 (xa-air-r22-pre blks0 0 nb0 (vec) 0 0 0))) (need-sar (fx= (fxand fl 24) 24)) (need-st (fx= (fxand fl 96) 96))
-         (f1 (if (not (or (and (fx> nb0 1) (not (fx= (fxand fl 2) 0))) (fx= (fxand fl 5) 5) need-sar need-st)) fn
-               (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks0 bi)) (rpo (nth 1 pri)))
-                 (if (not (fx= (xa-list-len rpo) nb0)) fn
-                   (let* ((iref-m (if (or (fx= nb0 1) (not (xa-air-opt-has-handler-p blks0 0 nb0))) (map) (xa-air-r22-iref-blks blks0 0 nb0 (map))))
-                          (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m
-                                   (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
-                          (r (xa-air-r22-rpo rpo blks0 bi (nth 0 pri) (nth 2 pri) vt (xa-air-r4d3-all-defs blks0 0 nb0 (map))
-                               (if (not need-st) (map) (xa-air-r18-href-blks blks0 0 nb0 (map))) iref-m s61-m nb0 (map) (map) (map) nil)))
-                     (if (not (nth 2 r)) fn (->> (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 nb0 (nth 1 r) nil))
-                         (xa-air-opt-rebuild-fn fn) xa-air-opt-l-fn-core xa-air-opt-l-cfg-dce))))))))
-    (if (or (fx< nb0 3) (fx= (fxand fl 2) 0)) f1 (xa-air-r22-za-rounds f1 2))))
+         (do-rpo (or (and (fx> nb0 1) (not (fx= (fxand fl 2) 0))) (fx= (fxand fl 5) 5) need-sar need-st))
+         (pri1 (if (or (not do-rpo) (not (null pri0))) pri0 (xa-air-opt-blks-pri-iv blks0 (xa-air-fn-blkidx fn))))
+         (dm1 (if (or (not do-rpo) (not (null dm0)) (not (fx= (xa-list-len (nth 1 pri1)) nb0))) dm0 (xa-air-r4d3-all-defs blks0 0 nb0 (map))))
+         (f1 (if (or (not do-rpo) (not (fx= (xa-list-len (nth 1 pri1)) nb0))) fn
+               (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (rpo (nth 1 pri1))
+                      (iref-m (if (or (fx= nb0 1) (not (xa-air-opt-has-handler-p blks0 0 nb0))) (map) (xa-air-r22-iref-blks blks0 0 nb0 (map))))
+                      (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
+                      (r (xa-air-r22-rpo rpo blks0 bi (nth 0 pri1) (nth 2 pri1) vt dm1 (if (not need-st) (map) (xa-air-r18-href-blks blks0 0 nb0 (map))) iref-m s61-m nb0 (map) (map) (map) nil)))
+                 (if (not (nth 2 r)) fn (->> (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 nb0 (nth 1 r) nil)) (xa-air-opt-rebuild-fn fn) xa-air-opt-l-fn-core xa-air-opt-l-cfg-dce)))))
+         (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0)) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))
+;; Entry wrapper for R22 combined pass (`xa-air-opt-r22-fn-cx`) without shared context.
+(def xa-air-opt-r22-fn (fn) (nth 0 (xa-air-opt-r22-fn-cx fn nil nil)))
 ;; Tail-recursive worklist walk over `br` condition conjuncts (`l.ne _ 0`, `l.and`, `l.zext`), recording
 ;; `i64` `(l.gt (l.add y 8*m) y)` (`m >= 1`) and `(l.lt (l.sub z 8*d) z)` (`d >= 1`) overflow guards true at `tid` in `ovf-m`.
 (def- xa-air-r1-ovf-walk (wl (tid i64) def-m vt ovf-m)
