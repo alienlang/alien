@@ -990,45 +990,91 @@
         ((or (s/contains (car xs) "ampk_ops_speech") (s/contains (car xs) "ampk_whisper")) (vision-c-srcs (cdr xs)))
         (t (cons (car xs) (vision-c-srcs (cdr xs))))))
 
-;; Compile each source to an object with the production flags and -DAMPK_VISION_STRONG=1 alone: objects or nil.
-(def- vision-objs ((cc str) (srcs (list str)) (dir str) (tag str) (acc (list str))) -> (? (list str)) (!io !fs-ro !exec)
+;; Compile each source to an object with precomputed `flags` and -DAMPK_VISION_STRONG=1 alone: objects or nil.
+(def- vision-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str))) -> (? (list str)) (!io !fs-ro !exec)
   (if (null srcs)
     (reverse acc)
     (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
-           (c (sh/exec-cmd (cons cc (append (tc/base-flags) (cons "-O2" (append (tc/host-isa nil) (list "-DAMPK_VISION_STRONG=1" "-c" (car srcs) "-o" o))))) "")))
-      (if (fx= (at c 0) 0) (vision-objs cc (cdr srcs) dir tag (cons o acc)) (progn (print-err (cat "[FAIL] vision archive compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
+           (c (sh/exec-cmd (cons cc (append flags (list "-DAMPK_VISION_STRONG=1" "-c" (car srcs) "-o" o))) "")))
+      (if (fx= (at c 0) 0) (vision-objs cc flags (cdr srcs) dir tag (cons o acc)) (progn (print-err (cat "[FAIL] vision archive compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
 
 ;; Build vision_harness against a static archive whose ampk_run.o defines AMPK_VISION_STRONG=1 alone (no
 ;; AMPK_SPEECH_STRONG): the standalone vision archive (no speech or Whisper objects) or, with-speech, the whole runtime
 ;; archived, where only the absence of a weak ampk_full_attn lets archive extraction pull the shared attention: (ok . path).
-(def- build-vision-archive ((cc str) (dir str) (tag str) (with-speech bool)) -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((arb (sh/sys-which "ar")) (lib (cat dir (cat "/libampk_" (cat tag ".a")))) (bin (cat dir (cat "/vision_" tag)))
-         (objs (vision-objs cc (if with-speech (hosted-c-srcs) (vision-c-srcs (hosted-c-srcs))) dir tag nil))
-         (aux (aux-objs cc "-O2" nil dir tag))
-         (a (cond ((null arb) (vec 1 "" "ar not found")) ((or (null objs) (null aux)) (vec 1 "" "compile failed"))
-                  (t (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) ""))))
+(def- build-vision-archive ((cc str) (arb str) (dir str) (tag str) (with-speech bool)) -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((lib (cat dir (cat "/libampk_" (cat tag ".a")))) (bin (cat dir (cat "/vision_" tag)))
+         (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
+         (objs (vision-objs cc flags (if with-speech (hosted-c-srcs) (vision-c-srcs (hosted-c-srcs))) dir tag nil))
+         (aux (if (null objs) nil (aux-objs cc "-O2" nil dir tag)))
+         (a (if (or (null objs) (null aux))
+              (vec 1 "" "compile failed")
+              (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) "")))
          (l (if (fx= (at a 0) 0)
-              (sh/exec-cmd (cons cc (append (tc/base-flags) (cons "-O2" (append (tc/host-isa nil) (list (input-of "harness") lib "-pthread" "-o" bin))))) "")
+              (sh/exec-cmd (cons cc (append flags (list (input-of "harness") lib "-pthread" "-o" bin))) "")
               a)))
     (if (fx= (at l 0) 0) (cons t bin) (progn (print-err (cat "[FAIL] vision archive " (cat tag (cat ": " (at l 2))))) (cons nil "")))))
 
-;; The standalone vision profile on the host: the vision-only archive and the whole-runtime archive (both ampk_run.o
-;; with AMPK_VISION_STRONG=1 alone) embed SigLIP F16 and CLIP Q8_0 layout 1 bit-exact with the full build and pass
-;; the argument, statelessness and UNSUPPORTED checks; the FFI keeps a rejected request side-effect free.
-(def- run-vision-profile ((cc str) (dir str) (ssig str) (csig str) (full-bin str)) -> i64 (!io !fs-ro !exec)
-  (let ((bo (build-vision-archive cc dir "vonly" nil)) (ba (build-vision-archive cc dir "vall" t)))
-    (if (not (and (car bo) (car ba)))
-      1
-      (let ((f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx dir "sig_f16") "2" (fx dir "vad")) "sig=" ssig)
-                         (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx dir "clip_q8l1") "2") "sig=" csig))
-                    (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx dir "sig_f16") "2") "sig=" ssig)
-                              (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx dir "clip_q8l1") "2" (fx dir "vad")) "sig=" csig))
-                         (fx+ (if (car (run-pass "vision-ffi full" (list full-bin "vision-ffi" (fx dir "clip_q8l1") (fx dir "vad")))) 0 1)
-                              (if (car (run-pass "vision-ffi vision-only" (list (cdr bo) "vision-ffi" (fx dir "sig_f16") (fx dir "vad")))) 0 1))))))
-        (if (fx= f 0)
-          (print "[PASS] vision standalone profile: a vision-only archive (no speech objects) and a whole-runtime archive, both with AMPK_VISION_STRONG=1 alone, embed SigLIP and CLIP bit-exact with the full build; the FFI keeps the previous embedding on ARG and reports UNSUPPORTED first")
-          nil)
-        f))))
+;; Compile pure-Alien rt_ffi_e2e.aln once to a host relocatable object under `dir`; returns (status . obj-path)
+;; where status is 0 on ok, 1 on failure, or a skip mark on unsupported host target.
+(def- build-vision-ffi-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let ((tgt (tc/host-alien-target)))
+    (if (equal tgt "")
+      (cons (tc/skip "vision-ffi: unsupported host target for Alien native object link") "")
+      (let* ((obj (cat dir "/rt_ffi_e2e.o"))
+             (al (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                                    "--target" tgt "--file" (input-of "rt-e2e") "--out-obj" obj) "")))
+        (if (fx= (at al 0) 0)
+          (cons 0 obj)
+          (progn (print-err (cat "[FAIL] vision-ffi object build: " (cat (at al 1) (at al 2)))) (cons 1 "")))))))
+
+;; Link `obj` with C inputs/flags via the already-selected `cc`, then run `rt_ffi_e2e --vision-ffi` on `pkg` and `other`.
+(def- link-and-run-vffi ((cc str) (obj str) (inputs (list str)) (out str) (label str) (pkg str) (other str)) -> i64 (!io !fs-ro !exec)
+  (let ((l (sh/exec-cmd (cons cc (append (cons obj inputs) (append (tc/host-link-libs) (list "-o" out)))) "")))
+    (cond
+      ((not (fx= (at l 0) 0))
+       (progn (print-err (cat "[FAIL] " (cat label (cat " link: " (cat (at l 1) (at l 2)))))) 1))
+      ((car (run-pass label (list out "--vision-ffi" pkg other))) 0)
+      (t 1))))
+
+;; Run pure-Alien --vision-ffi against the make-independent both-strong runtime (AMPK_VISION_STRONG + AMPK_SPEECH_STRONG)
+;; and, when `ar` is present, against both the vision-only archive and the whole-runtime vision-strong archive.
+(def- run-vision-profile ((cc str) (dir str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+  (let* ((arb (sh/sys-which "ar"))
+         (ob (build-vision-ffi-obj dir))
+         (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
+         (aux-both (if (fx= (car ob) 0) (aux-objs cc "-O2" nil dir "vboth") nil))
+         (f-both (cond
+                   ((not (fx= (car ob) 0)) (car ob))
+                   ((null aux-both) 1)
+                   (t (link-and-run-vffi cc (cdr ob)
+                        (append flags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
+                                              (append (hosted-c-srcs) aux-both)))
+                        (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx dir "clip_q8l1") (fx dir "vad"))))))
+    (if (null arb)
+      (fx+ f-both (tc/skip "vision standalone profile: ar not found"))
+      (let ((bo (build-vision-archive cc arb dir "vonly" nil)) (ba (build-vision-archive cc arb dir "vall" t)))
+        (if (not (and (car bo) (car ba)))
+          (fx+ f-both 1)
+          (let* ((f-vo (if (fx= (car ob) 0)
+                         (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vonly.a"))
+                           (cat dir "/rt_ffi_vonly") "vision-ffi vision-only" (fx dir "sig_f16") (fx dir "vad"))
+                         0))
+                 (f-va (if (fx= (car ob) 0)
+                         (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vall.a"))
+                           (cat dir "/rt_ffi_vall") "vision-ffi vision-strong" (fx dir "clip_q8l1") (fx dir "vad"))
+                         0))
+                 (f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx dir "sig_f16") "2" (fx dir "vad")) "sig=" ssig)
+                              (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx dir "clip_q8l1") "2") "sig=" csig))
+                         (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx dir "sig_f16") "2") "sig=" ssig)
+                                   (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx dir "clip_q8l1") "2" (fx dir "vad")) "sig=" csig))
+                              (fx+ f-both (fx+ f-vo f-va))))))
+            (cond
+              ((fx= f 0)
+               (print "[PASS] vision standalone profile: vision-only archive (no speech), vision-strong archive, and both-strong runtime embed SigLIP and CLIP bit-exact; Alien FFI keeps the previous embedding on ARG and reports UNSUPPORTED first"))
+              ((fx= (tc/fails-of f) 0)
+               (print "[PASS] vision standalone profile: vision-only archive (no speech) and vision-strong archive embed SigLIP and CLIP bit-exact (Alien FFI skipped above)"))
+              (t nil))
+            f))))))
 
 ;; The token after key= in text ("" when absent).
 (def- field ((txt str) (key str)) -> str
@@ -1418,21 +1464,32 @@
          (progn (print (cat "[PASS] vision wasm32 E2E under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))) (report-js-lines name (cdr ls) acc)))
         (t (report-js-lines name (cdr ls) acc))))
 
-;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-image-embed: failures plus skip marks.
-(def- run-ffi ((dir str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
-  (let ((mk (sh/sys-which "make")))
-    (if (null mk)
-      (tc/skip "vision alien ffi e2e: make not found")
-      (let* ((arch (cat dir "/archive")) (mr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch) "ml-mobile-runtime") ""))
-             (bin (cat dir "/rt_ffi_vision"))
-             (al (if (fx= (at mr 0) 0)
-                   (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--file" (input-of "rt-e2e")
-                                      "--link-exe" bin "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
-                   mr))
-             (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx dir "clip_q8l1") (fx dir "vad")) "") al)))
-        (if (and (fx= (at rr 0) 0) (equal (field (at rr 1) "vision_xa=") clip-xa) (fx> (len (input-of "rt-mod")) 0))
-          (progn (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")"))) 0)
-          (progn (print-err (cat "[FAIL] vision alien ffi e2e: " (cat (at rr 1) (at rr 2)))) 1))))))
+;; Build libampk.a and link pure-Alien rt_ffi_e2e via `cc`, then drive --vision and --vision-ffi: failures plus skip marks.
+(def- run-ffi ((cc str) (dir str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
+  (let ((mk (sh/sys-which "make")) (tgt (tc/host-alien-target)))
+    (cond
+      ((null mk) (tc/skip "vision alien ffi e2e: make not found"))
+      ((equal tgt "") (tc/skip "vision alien ffi e2e: unsupported host target"))
+      (t
+       (let* ((arch (cat dir "/archive")) (mr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch) "ml-mobile-runtime") ""))
+              (obj (cat dir "/rt_ffi_e2e.o"))
+              (bin (cat dir "/rt_ffi_vision"))
+              (ob (if (and (fx= (at mr 0) 0) (not (sh/file-p obj))) (build-vision-ffi-obj dir) (cons 0 obj)))
+              (al (cond
+                    ((not (fx= (at mr 0) 0)) mr)
+                    ((not (fx= (car ob) 0)) (vec 1 "" "rt_ffi_e2e.o build failed"))
+                    (t (sh/exec-cmd (cons cc (append (list obj (cat arch "/libampk.a")) (append (tc/host-link-libs) (list "-o" bin)))) ""))))
+              (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx dir "clip_q8l1") (fx dir "vad")) "") al))
+              (vis-ok (and (fx= (at rr 0) 0) (equal (field (at rr 1) "vision_xa=") clip-xa) (fx> (len (input-of "rt-mod")) 0))))
+         (if (not vis-ok)
+           (progn (print-err (cat "[FAIL] vision alien ffi e2e (--vision): " (cat (at rr 1) (at rr 2)))) 1)
+           (let ((rf (run-pass "vision-ffi libampk" (list bin "--vision-ffi" (fx dir "clip_q8l1") (fx dir "vad")))))
+             (if (not (car rf))
+               1
+               (progn
+                 (print (cdr rf))
+                 (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")")))
+                 0)))))))))
 
 ;; ---- File-backed packing (ml_mobile.gguf_pack_io pack-safetensors-vision-file) ----
 
@@ -1654,8 +1711,8 @@
                  (ss (car (cdr me))) (cs (cdr (cdr me))))
             (if (or (null ss) (null cs))
               (fx+ 1 (fx+ fd (car me)))
-              (fx+ (fx+ (fx+ fd (fx+ sk-g sk-a)) (run-vision-profile cl dir (car ss) (car cs) (cdr b-cl)))
-                   (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs)) (fx+ (run-wasm dir ss cs) (run-ffi dir (at-s cs 1)))))))))))))
+              (fx+ (fx+ (fx+ fd (fx+ sk-g sk-a)) (run-vision-profile cl dir (car ss) (car cs)))
+                   (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs)) (fx+ (run-wasm dir ss cs) (run-ffi cl dir (at-s cs 1)))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
