@@ -1,6 +1,7 @@
 /* examples/alien_os/unified_a64/capstone_a64_sigblk.h -- Shared freestanding SIG-HYBRID-1
- * SigBlock framing, strict key_id ordering, monotonic ordinal mapping, and return-code helpers
- * shared by kernel_a64.c (EL1 Stage-1) and user_a64_unit_shim.c / user_a64_unit_pq.aln (live qemu-aarch64 suite). */
+ * SigBlock ABI and thin wrappers delegating framing, strict key_id ordering, monotonic ordinal
+ * mapping, statement/PQ-input encoding, and return-code classification to MIR-verified
+ * Typed Alien-S leaves (a64_os_user_leaves.aln). */
 #ifndef ALIEN_OS_CAPSTONE_A64_SIGBLK_H
 #define ALIEN_OS_CAPSTONE_A64_SIGBLK_H
 
@@ -28,122 +29,55 @@ static const uint8_t CAP_A64_AOST1_PLAT_KEY_ID[32] = {
   0x28, 0x3b, 0x0f, 0x8a, 0xac, 0x7d, 0x29, 0x39
 };
 
-static inline int a64_sigblk_mem_eq(const uint8_t *a, const uint8_t *b, uint64_t n) {
-  uint8_t diff = 0U;
-  for (uint64_t i = 0ULL; i < n; i++) {
-    diff |= (uint8_t)(a[i] ^ b[i]);
-  }
-  return diff == 0U;
-}
+/* Compiled MIR-verified --strict-unpriv Typed Alien-S SigBlock leaves (a64_os_user_leaves.aln). */
+extern int64_t aos_a64_sigblk_check_order(const uint8_t *sig, uint64_t len);
+extern int64_t aos_a64_sigblk_next_ord(const uint8_t *sig, uint64_t len, int64_t idx, int64_t prev_ord);
+extern int64_t aos_a64_sigblk_build_stmt(const uint8_t *hash, uint64_t hlen, uint8_t *out, uint64_t olen);
+extern int64_t aos_a64_sigblk_build_pq(const uint8_t *stmt, uint64_t slen,
+                                       const uint8_t *msig, uint64_t mlen,
+                                       uint8_t *out, uint64_t olen);
+extern int64_t aos_a64_sigblk_classify_key(const uint8_t *ent, uint64_t elen,
+                                           const uint8_t *rel_kid, uint64_t rlen,
+                                           const uint8_t *plat_kid, uint64_t plen);
+extern int64_t aos_a64_sigblk_finalize_rc(int64_t admit, int64_t saw_pq, int64_t saw_ed);
+extern int64_t aos_a64_sigblk_pack_row(uint8_t *h_args, uint64_t hlen,
+                                       int64_t idx, int64_t ord_id, int64_t flags);
 
-static inline int a64_sigblk_mem_lt(const uint8_t *a, const uint8_t *b, uint64_t n) {
-  for (uint64_t i = 0ULL; i < n; i++) {
-    if (a[i] < b[i]) {
-      return 1;
-    }
-    if (a[i] > b[i]) {
-      return 0;
-    }
-  }
-  return 0;
-}
-
-/* Validates SIG-HYBRID-1 SigBlock framing (1..16 entries, exact length) and strict ascending
- * 32-byte key_id uniqueness BEFORE any cryptographic verification runs. */
-static inline int64_t a64_sigblk_check_framing_and_order(const uint8_t *sig_buf,
-                                                         uint64_t sig_buf_len) {
-  if (sig_buf == NULL || sig_buf_len < 1ULL) {
+static inline int64_t a64_sigblk_check_framing_and_order(const uint8_t *sig_buf, uint64_t sig_buf_len) {
+  if (sig_buf == NULL) {
     return A64_SIGBLK_ERR_FRAME;
   }
-  uint8_t sig_cnt = sig_buf[0];
-  if (sig_cnt < 1U || sig_cnt > A64_SIGBLK_MAX_ENTRIES ||
-      sig_buf_len != 1ULL + A64_SIGBLK_ENTRY_BYTES * (uint64_t)sig_cnt) {
-    return A64_SIGBLK_ERR_FRAME;
-  }
-  for (uint32_t i = 1U; i < (uint32_t)sig_cnt; i++) {
-    const uint8_t *prev = sig_buf + 1U + (uint64_t)(i - 1U) * A64_SIGBLK_ENTRY_BYTES;
-    const uint8_t *cur = sig_buf + 1U + (uint64_t)i * A64_SIGBLK_ENTRY_BYTES;
-    if (!a64_sigblk_mem_lt(prev, cur, 32ULL)) {
-      return A64_SIGBLK_ERR_ORDER;
-    }
-  }
-  return A64_SIGBLK_OK;
+  return aos_a64_sigblk_check_order(sig_buf, sig_buf_len);
 }
 
-/* Order-preserving monotonic ordinal key_id mapping fed into MIR-verified cap_hybrid_sig_count:
- *   i == 0              -> 1
- *   prev < ent          -> prev_ord + 1 (strictly ascending)
- *   prev == ent         -> prev_ord     (preserves duplicate -> rejected by cap_hybrid_sig_count)
- *   prev > ent          -> 0            (preserves out-of-order -> rejected by cap_hybrid_sig_count) */
-static inline uint64_t a64_sigblk_next_ordinal(const uint8_t *sig_buf, uint32_t idx,
-                                               uint64_t prev_ord) {
-  if (idx == 0U) {
-    return 1ULL;
+static inline uint64_t a64_sigblk_next_ordinal(const uint8_t *sig_buf, uint32_t idx, uint64_t prev_ord) {
+  if (sig_buf == NULL) {
+    return 0ULL;
   }
-  const uint8_t *prev = sig_buf + 1U + (uint64_t)(idx - 1U) * A64_SIGBLK_ENTRY_BYTES;
-  const uint8_t *ent = sig_buf + 1U + (uint64_t)idx * A64_SIGBLK_ENTRY_BYTES;
-  if (a64_sigblk_mem_lt(prev, ent, 32ULL)) {
-    return prev_ord + 1ULL;
-  }
-  if (a64_sigblk_mem_eq(prev, ent, 32ULL)) {
-    return prev_ord;
-  }
-  return 0ULL;
+  uint64_t span = 1ULL + ((uint64_t)idx + 1ULL) * A64_SIGBLK_ENTRY_BYTES;
+  return (uint64_t)aos_a64_sigblk_next_ord(sig_buf, span, (int64_t)idx, (int64_t)prev_ord);
 }
 
-/* Builds exact Section 2.5 statement: "AOSTS1\0" || u8(2 = BPK_KIND_RELEASE) || aosu1_hash[32]. */
 static inline void a64_sigblk_build_stmt(const uint8_t aosu1_hash[32], uint8_t stmt_out[40]) {
-  stmt_out[0] = 'A'; stmt_out[1] = 'O'; stmt_out[2] = 'S'; stmt_out[3] = 'T';
-  stmt_out[4] = 'S'; stmt_out[5] = '1'; stmt_out[6] = 0U; stmt_out[7] = 2U;
-  for (uint32_t i = 0U; i < 32U; i++) {
-    stmt_out[8U + i] = aosu1_hash[i];
-  }
+  (void)aos_a64_sigblk_build_stmt(aosu1_hash, 32ULL, stmt_out, 40ULL);
 }
 
-/* Builds exact Section 2.5 ML-DSA-65 input: u32_le(40) || stmt[40] || mldsa65_sig[3309] (3,353 B). */
-static inline void a64_sigblk_build_pq_input(const uint8_t stmt[40],
-                                             const uint8_t mldsa_sig[3309],
+static inline void a64_sigblk_build_pq_input(const uint8_t stmt[40], const uint8_t mldsa_sig[3309],
                                              uint8_t out[A64_SIGBLK_PQ_INPUT_BYTES]) {
-  out[0] = 40U; out[1] = 0U; out[2] = 0U; out[3] = 0U;
-  for (uint32_t i = 0U; i < 40U; i++) {
-    out[4U + i] = stmt[i];
-  }
-  for (uint32_t i = 0U; i < A64_SIGBLK_MLDSA_SIG_BYTES; i++) {
-    out[44U + i] = mldsa_sig[i];
-  }
+  (void)aos_a64_sigblk_build_pq(stmt, 40ULL, mldsa_sig, A64_SIGBLK_MLDSA_SIG_BYTES,
+                                out, A64_SIGBLK_PQ_INPUT_BYTES);
 }
 
-/* Classifies an entry's 32-byte key_id into (is_known, is_rel) for cap_hybrid_sig_count. */
-static inline void a64_sigblk_classify_key(const uint8_t ent_kid[32],
-                                           const uint8_t rel_kid[32],
+static inline void a64_sigblk_classify_key(const uint8_t ent_kid[32], const uint8_t rel_kid[32],
                                            const uint8_t plat_kid[32],
-                                           uint64_t *out_is_known,
-                                           uint64_t *out_is_rel) {
-  if (a64_sigblk_mem_eq(ent_kid, rel_kid, 32ULL)) {
-    *out_is_known = 1ULL;
-    *out_is_rel = 1ULL;
-  } else if (a64_sigblk_mem_eq(ent_kid, plat_kid, 32ULL)) {
-    *out_is_known = 1ULL;
-    *out_is_rel = 0ULL;
-  } else {
-    *out_is_known = 0ULL;
-    *out_is_rel = 0ULL;
-  }
+                                           uint64_t *out_is_known, uint64_t *out_is_rel) {
+  int64_t cls = aos_a64_sigblk_classify_key(ent_kid, 32ULL, rel_kid, 32ULL, plat_kid, 32ULL);
+  *out_is_known = (uint64_t)(cls & 1LL);
+  *out_is_rel = (uint64_t)((cls >> 1) & 1LL);
 }
 
-/* Maps hybrid admission outcome and leg failure flags to canonical Stage-1 return codes. */
-static inline int64_t a64_sigblk_finalize_rc(int64_t hybrid_admitted,
-                                             int saw_pq_fail, int saw_ed_fail) {
-  if (hybrid_admitted == 1LL) {
-    return A64_SIGBLK_OK;
-  }
-  if (saw_pq_fail) {
-    return A64_SIGBLK_ERR_PQ;
-  }
-  if (saw_ed_fail) {
-    return A64_SIGBLK_ERR_ED;
-  }
-  return A64_SIGBLK_ERR_THR;
+static inline int64_t a64_sigblk_finalize_rc(int64_t hybrid_admitted, int saw_pq_fail, int saw_ed_fail) {
+  return aos_a64_sigblk_finalize_rc(hybrid_admitted, (int64_t)(saw_pq_fail != 0), (int64_t)(saw_ed_fail != 0));
 }
 
 #endif /* ALIEN_OS_CAPSTONE_A64_SIGBLK_H */
