@@ -1541,20 +1541,25 @@
     (probe-first bool)
     (hi i64))
 
-  ;; Rehash local (oks, ous, ovs) into 2x-larger arrays in pure FBIP -> tail-calls dr-rows-lp (O(log N) depth).
+  ;; Rehash local (oks, ous, ovs) into 2x-larger arrays in pure FBIP via register-carried SIMD16 msb16.
   (def- dr-rehash-lp ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
                       (ni i64) (n i64) (dir i32-vec) (bmin i64) (bmax i64)
-                      (oks i64-vec) (ous u8-vec) (ovs f64-vec) (oi i64) (ocap i64) (ncap i64) (ncnt i64) (nmask i64)
+                      (oks i64-vec) (ous u8-vec) (ovs f64-vec) (oi i64) (ofm i64) (ocap i64) (ncap i64) (ncnt i64) (nmask i64)
                       (nks !i64-vec) (nus !u8-vec) (nvs !f64-vec))
                      -> (res/Result (? (tuple i64-vec u8-vec f64-vec i64 i64)) s/DwErr)
     (cond
       ((fx>= oi ocap) (dr-rows-lp ctx lo kd ed dd idx ni n dir bmin bmax nks nus nvs ncap ncnt))
-      ((fx= (u8-vec-ref ous oi) 1)
-       (let* ((br (i64-vec-ref oks oi)) (v (f64-vec-ref ovs oi))
-              (sl (_cu/grp-hash-find-empty nus (au/dw-hash-i64-slot br nmask) nmask)))
-         (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 1) ocap ncap ncnt nmask
-                       (i64-vec-set nks sl br) (u8-vec-set nus sl 1) (f64-vec-set nvs sl v))))
-      (t (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 1) ocap ncap ncnt nmask nks nus nvs))))
+      ((fx= ofm 0)
+       (let ((m0 (au/dw-swiss-occ16-mask ous oi)))
+         (if (fx= m0 0)
+           (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (fx+ oi 16) 0 ocap ncap ncnt nmask nks nus nvs)
+           (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs oi m0 ocap ncap ncnt nmask nks nus nvs))))
+      (t
+       (let* ((o1 (fx+ oi (i64-ctz ofm))) (fm1 (fxand ofm (fx- ofm 1)))
+              (br (i64-vec-ref oks o1)) (v (f64-vec-ref ovs o1))
+              (sl (au/dw-swiss-find-empty-fast nus (au/dw-swiss-hash-i64 br) nmask)))
+         (dr-rehash-lp ctx lo kd ed dd idx ni n dir bmin bmax oks ous ovs (if (fx= fm1 0) (fx+ oi 16) oi) fm1 ocap ncap ncnt nmask
+                       (i64-vec-set nks sl br) (u8-vec-set nus sl (u8-vec-ref ous o1)) (f64-vec-set nvs sl v))))))
 
   ;; Unified self-tail chunk+row loop for disjoint-stripe local hash-agg (O(1) stack on Wasm32 --wasm-no-tail-call!).
   (def- dr-rows-lp ((ctx DisjRidCtx) (lo i64) (kd i64-vec) (ed f64-vec) (dd f64-vec) (idx (? i32-vec))
@@ -1587,16 +1592,17 @@
         (if (and (fx>= k bmin) (fx<= k bmax))
           (let ((br (fx- (i32-vec-ref dir (fx- k bmin)) 1)))
             (if (fx>= br 0)
-              (let* ((v (f64* (f64-vec-ref ed r) (f64- 1.0 (f64-vec-ref dd r)))) (mask (fx- cap 1))
-                     (sl (_cu/grp-hash-probe-i64 ks us br (au/dw-hash-i64-slot br mask) mask)))
+              (let* ((v (f64* (f64-vec-ref ed r) (f64- 1.0 (f64-vec-ref dd r))))
+                     (h (au/dw-swiss-hash-i64 br)) (h2 (au/dw-swiss-h2-fast h))
+                     (sl (au/dw-swiss-probe-i64-fast ks us br h h2 (fx- cap 1))))
                 (if (fx= (u8-vec-ref us sl) 0)
                   (let* ((ncnt (fx+ cnt 1))
                          ((ks1 !i64-vec) (i64-vec-set ks sl br))
-                         ((us1 !u8-vec) (u8-vec-set us sl 1))
+                         ((us1 !u8-vec) (u8-vec-set us sl h2))
                          ((vs1 !f64-vec) (f64-vec-set vs sl v)))
-                    (if (fx>= (fxshl ncnt 1) cap)
+                    (if (fx>= (fx* ncnt 4) (fx* cap 3))
                       (let ((ncap (fxshl cap 1)))
-                        (dr-rehash-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks1 us1 vs1 0 cap ncap ncnt (fx- ncap 1)
+                        (dr-rehash-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks1 us1 vs1 0 0 cap ncap ncnt (fx- ncap 1)
                                       (i64-vec-make ncap 0) (u8-vec-make ncap 0) (f64-vec-make ncap 0.0)))
                       (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks1 us1 vs1 cap ncnt)))
                   (dr-rows-lp ctx lo kd ed dd idx (fx+ i 1) n dir bmin bmax ks us
@@ -1611,26 +1617,24 @@
       (dr-rows-lp ctx lo (i64-vec-make 0 0) ef ef nil 0 0 (sj/dwuniqidx-dir uix)
                   (sj/dwuniqidx-bmin uix) (sj/dwuniqidx-bmax uix) ks us vs cap cnt)))
 
-  ;; Scan local worker hash table keeping only Top-kcap (br, sum, tie-val) candidates.
+  ;; Scan local worker hash table keeping only Top-kcap (br, sum, tie-val) candidates (SIMD16 msb16 skip).
   (def- dr-topk-lp ((ks i64-vec) (us u8-vec) (vs f64-vec) (tcol c/DwColChunk) (cap i64) (i i64)
                     (kcap i64) (desc0 bool) (desc1 bool) (cnt i64) (best (list (tuple i64 f64 i64)))) -> (? (list (tuple i64 f64 i64)))
-    (cond
-      ((fx>= i cap) best)
-      ((fx= (u8-vec-ref us i) 0) (dr-topk-lp ks us vs tcol cap (fx+ i 1) kcap desc0 desc1 cnt best))
-      (t
-       (let ((br (i64-vec-ref ks i)))
-         (if (not (c/dw-valid-get (c/dw-col-valid tcol) br))
-           nil
-           (let ((v (s/dw-f64-canon (f64-vec-ref vs i)))
-                 (tk (c/dw-col-i64-at tcol br)))
-             (cond
-               ((not (f64= v v)) nil)
-               ((or (fx< cnt kcap)
-                    (let ((w (topk-last best))) (topk-better-p v tk desc0 desc1 (vec-ref w 1) (vec-ref w 2))))
-                (dr-topk-lp ks us vs tcol cap (fx+ i 1) kcap desc0 desc1 (if (fx< cnt kcap) (fx+ cnt 1) kcap)
-                            (topk-ins br v tk desc0 desc1 best kcap)))
-               (t
-                (dr-topk-lp ks us vs tcol cap (fx+ i 1) kcap desc0 desc1 cnt best)))))))))
+    (let ((j (au/dw-swiss-next-occ us i cap)))
+      (if (fx>= j cap) best
+        (let ((br (i64-vec-ref ks j)))
+          (if (not (c/dw-valid-get (c/dw-col-valid tcol) br))
+            nil
+            (let ((v (s/dw-f64-canon (f64-vec-ref vs j)))
+                  (tk (c/dw-col-i64-at tcol br)))
+              (cond
+                ((not (f64= v v)) nil)
+                ((or (fx< cnt kcap)
+                     (let ((w (topk-last best))) (topk-better-p v tk desc0 desc1 (vec-ref w 1) (vec-ref w 2))))
+                 (dr-topk-lp ks us vs tcol cap (fx+ j 1) kcap desc0 desc1 (if (fx< cnt kcap) (fx+ cnt 1) kcap)
+                             (topk-ins br v tk desc0 desc1 best kcap)))
+                (t
+                 (dr-topk-lp ks us vs tcol cap (fx+ j 1) kcap desc0 desc1 cnt best)))))))))
 
   ;; Disjoint-stripe worker slice for RowID-FD single FaSumF64M1M Top-K: 0 old-gen allocs, returns <= kcap rows!
   (def dw-fj1-rowid-disjoint-topn-slice ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
