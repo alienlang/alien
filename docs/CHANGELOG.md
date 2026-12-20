@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **Lean 4.36.0 Checked Wasm32 & HPACK/HTTP/2 Wire Codecs (`1f3c84d1cf`):** Extended formally verified codec/wire-format kernels with Lean 4.36.0 proofs across Wasm32 and HPACK/HTTP/2 codecs. Clean-room design inspiration credit: [anthropics/rattle](https://github.com/anthropics/rattle) (Anthropic PBC, Apache-2.0); implemented 100% clean-room in pure Alien.
+- **JSON, UTF-8 & CSV Hot-Path SIMD/`u64` SWAR + `--opt-notes` Bailout Elimination (`9544d4d0c5`):** Accelerated core text/serialization kernels (`json`, `utf8`, `csv`) using inline SIMD/`u64` SWAR probes and cleared remaining `--opt-notes` bailouts.
+- **Compiler & Verifier Hardening (`61ef06c816`):** Hardened Wasm32 data-dedup alignment, SSA verifier invariants, switch unfold budgets, and select-flip lowering.
 - **AWFY 14/14 Round-4 Fairness Refresh (`65d157a08b`, `40b083d338`):** Flipped `Queens` (`4.045 ms`, `1.16x-1.37x #1` across all 4 C flags) and cut `Havlak` by `-34.8M` insns / `-17.6M` branches, pushing [`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json) to **`1.705x` Clang (`13/14 #1`, `11/11` classic `1.976x`)** and **`1.612x` GCC (`12/14 #1`)**.
 - **`SwissMapI64` 16-Byte SIMD Probe & `26/26` Lean Mutant Gate (`27c61163b1`):** Upgraded [`lib/swiss_map.aln`](../lib/swiss_map.aln) to inline 16-byte SIMD control probes with `26/26` Lean 4.36.0 mutant kills.
 - **Stdlib & SciComp Sweeps (`d4c1ed7a98` `#1065`, `64aa33d972` `sparse_direct`):** Landed `21/21 #1` across `bzip2_xz` (`bzip2_dec 2.76x` faster = `2.10x` CLI), `gnss_nav` (`10.3x` GCC), `pcloud` (`8.65x` Clang), `netflow` (`6.13x` GCC), `geo` (`hull 10.1x`, `delaunay #1`), and `interp_rbf` (`2.93x` Clang), plus `sparse_direct` optimizations.
