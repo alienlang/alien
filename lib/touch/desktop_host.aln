@@ -133,7 +133,7 @@
     (if (<= id 0) (res/None) (let ((n (get (desktoptree-nodes tree) id))) (if (null n) (res/None) (res/Some n)))))
 
   ;; Transition host to terminal FAULTED state, quarantining input and clearing trees/FIFO.
-  (def- enter-faulted ((h (DesktopHost s c))) -> (DesktopHost s c)
+  (def- (enter-faulted s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
     (let ((empty (empty-desktop-tree)))
       (upd host h health (AM-DESKTOP-FAULTED) input-quarantined t
            committed empty shadow empty effect-fifo "" effect-fifo-staged nil)))
@@ -177,6 +177,22 @@
       (let ((bit (eff-kind->cap-bit (cod/amefrecord-kind (car recs)))))
         (and (> bit 0) (not (= (fxand cap-mask bit) 0)) (amef-caps-allowed? (cdr recs) cap-mask)))))
 
+  ;; Build a layout measure-fn bound to live cb-ctx, returning (err-w . err-h) on Err and clamped (w . h) on Ok.
+  (def- (make-meas-fn c) ((mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
+                          (ctx c) (err-w i64) (err-h i64)) -> (fn (str i64 i64 i64 i64) (pair i64 i64))
+    (lambda ((txt str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+      (match (mf ctx fs fw mw 0 fid txt)
+        ((res/Err _) (cons err-w err-h))
+        ((res/Ok t3) (clamp-measure (at t3 1) (at t3 2) mw)))))
+
+  ;; Refresh AppRuntime's measure-fn with the host's current cb-ctx before stepping layout.
+  (def- (bind-live-measure s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
+    (match (desktopcallbacks-measure-text (desktophost-cb h))
+      ((res/None) h)
+      ((res/Some mf)
+       (upd host h app (app/app-with-measure-fn (desktophost-app h)
+                                                (make-meas-fn mf (desktophost-cb-ctx h) -2147483648 -2147483648))))))
+
   ;; Wrap AppSpec so disallowed capability bits fail before commit and live turns use cb.measure-text.
   (def- (adapt-spec s c) ((spec (app/AppSpec s)) (prof i64) (host-policy-mask i64)
                           (cb (DesktopCallbacks s c)) (cb-ctx c)) -> (app/AppSpec s)
@@ -189,11 +205,7 @@
                         (if (effs-caps-allowed? (cdr pr) eff-mask) (res/Ok pr) (res/Err (p/AM-ERR-CAP-DENIED)))))))
            (meas-fn (match (desktopcallbacks-measure-text cb)
                       ((res/None) (app/appspec-measure-fn spec))
-                      ((res/Some mf)
-                       (lambda ((txt str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
-                         (match (mf cb-ctx fs fw mw 0 fid txt)
-                           ((res/Err _) (cons 0 0))
-                           ((res/Ok t3) (clamp-measure (at t3 1) (at t3 2) mw))))))))
+                      ((res/Some mf) (make-meas-fn mf cb-ctx -2147483648 -2147483648)))))
       (app/make-appspec (app/appspec-init-fn spec) upd-fn (app/appspec-view-fn spec)
                         (app/appspec-render-row-fn spec) meas-fn)))
 
@@ -413,8 +425,8 @@
             (if (> h0 (p/AM-Q4-COORD-MAX)) (p/AM-Q4-COORD-MAX) h0))))
 
   ;; Evaluate all AMMQ text measurement records, invoking measure-text callback when installed.
-  (def- answer-ammq-reqs ((cb (DesktopCallbacks s c)) (ctx c) (reqs (list cod/AmmqReq))
-                          (acc (list cod/AmmrRes))) -> (res/Result (pair c (list cod/AmmrRes)) i64)
+  (def- (answer-ammq-reqs s c) ((cb (DesktopCallbacks s c)) (ctx c) (reqs (list cod/AmmqReq))
+                                (acc (list cod/AmmrRes))) -> (res/Result (pair c (list cod/AmmrRes)) i64)
     (if (null reqs) (res/Ok (cons ctx (reverse acc)))
       (let* ((rq (car reqs)) (fs (cod/ammqreq-font-size-q4 rq))
              (mw (cod/ammqreq-max-w-q4 rq)) (txt (cod/ammqreq-text rq)))
@@ -450,7 +462,7 @@
               ((res/Ok rbytes) (res/Ok (cons (upd host h cb-ctx (car pr)) rbytes))))))))))
 
   ;; Stage committed AMEF effects into the pre-reserved FIFO, checking cap-mask before ACK.
-  (def- phase2-intake-effects ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
+  (def- (phase2-intake-effects s c) ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
     (let ((ef (app/app-read-effects (desktophost-app h))))
       (cond
         (is-recovery (if (= (len ef) 0) (res/Ok h) (res/Err (p/AM-ERR-EFFECTS-PENDING))))
@@ -466,19 +478,122 @@
                 (res/Ok (upd host h app (app/app-ack-effects (desktophost-app h))
                              effect-fifo ef effect-fifo-staged t))))))))))
 
-  ;; Walk text-bearing nodes in shadow tree to thread live cb-ctx and catch measure-text errors pre-commit.
-  (def- live-measure-children ((tr DesktopTree) (chs (list i64)) (ctx c)
-                               (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
-                               (depth i64)) -> (res/Result c i64)
-    (if (null chs) (res/Ok ctx)
-      (match (live-measure-node tr (car chs) ctx mf depth)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ctx1) (live-measure-children tr (cdr chs) ctx1 mf depth)))))
+  ;; Walk a VNode list probing live cb.measure-text to recover the exact error code after a layout overflow abort.
+  (def- (probe-vnodes-measure-err c) ((ns (list ui/VNode)) (avail-w i64) (ctx c)
+                                      (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
+                                      (depth i64)) -> (res/Option i64)
+    (if (null ns) (res/None)
+      (match (probe-vnode-measure-err (car ns) avail-w ctx mf depth)
+        ((res/Some e) (res/Some e))
+        ((res/None) (probe-vnodes-measure-err (cdr ns) avail-w ctx mf depth)))))
 
-  ;; Invoke caller measure-text callback on text/button/text-field nodes and recurse into children.
-  (def- live-measure-node ((tr DesktopTree) (id i64) (ctx c)
-                           (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
-                           (depth i64)) -> (res/Result c i64)
+  ;; Probe one VNode using layout.aln's exact text-metrics arguments (including TEXT_FIELD placeholder and wrap pass).
+  (def- (probe-vnode-measure-err c) ((n ui/VNode) (avail-w i64) (ctx c)
+                                     (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
+                                     (depth i64)) -> (res/Option i64)
+    (if (> depth (p/AM-MAX-TREE-DEPTH)) (res/None)
+      (let* ((k (ui/vnode-kind n))
+             (st (ui/vnode-style n))
+             (sw (ui/style-w-q4 st))
+             (sh (ui/style-h-q4 st))
+             (bw (if (fx>= sw 0) sw avail-w))
+             (in0 (fx- bw (fx+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st))))
+             (inner (if (fx< in0 0) 0 in0))
+             (is-txt (or (= k (p/AM-VIEW-TEXT)) (= k (p/AM-VIEW-BUTTON)) (= k (p/AM-VIEW-TEXT-FIELD))))
+             (err0 (if (and is-txt (or (fx< sw 0) (fx< sh 0)))
+                     (let* ((t0 (ui/vnode-get-str n (p/AM-PROP-TEXT)))
+                            (txt (if (and (= k (p/AM-VIEW-TEXT-FIELD)) (equal t0 ""))
+                                   (ui/vnode-get-str n (p/AM-PROP-PLACEHOLDER)) t0))
+                            (fs (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)))
+                            (fw (ui/vnode-get-i32 n (p/AM-PROP-FONT-WEIGHT))))
+                       (match (mf ctx fs fw (p/AM-Q4-COORD-MAX) 0 0 txt)
+                         ((res/Err e) (res/Some e))
+                         ((res/Ok t3)
+                          (let ((tw (car (clamp-measure (at t3 1) (at t3 2) (p/AM-Q4-COORD-MAX)))))
+                            (if (and (fx< sh 0) (fx< inner tw))
+                              (match (mf ctx fs fw inner 0 0 txt) ((res/Err e) (res/Some e)) ((res/Ok _) (res/None)))
+                              (res/None))))))
+                     (res/None))))
+        (match err0
+          ((res/Some e) (res/Some e))
+          ((res/None) (probe-vnodes-measure-err (ui/vnode-children n) inner ctx mf (fx+ depth 1)))))))
+
+  ;; Probe presentation-stack VNode roots for a live cb.measure-text error.
+  (def- (probe-pres-measure-err c) ((ps (list ui/PresentEntry)) (avail-w i64) (ctx c)
+                                    (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64))))
+       -> (res/Option i64)
+    (if (null ps) (res/None)
+      (match (probe-vnode-measure-err (ui/presententry-root (car ps)) avail-w ctx mf 0)
+        ((res/Some e) (res/Some e))
+        ((res/None) (probe-pres-measure-err (cdr ps) avail-w ctx mf)))))
+
+  ;; Probe the view tree (root and presentation stack) to recover an exact cb.measure-text error code.
+  (def- (probe-view-measure-err s c) ((h (DesktopHost s c)) (rec cod/AmevRecord) (ctx c)
+                                      (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64))))
+       -> (res/Option i64)
+    (let* ((rt (desktophost-app h))
+           (spec (app/appruntime-spec rt))
+           (st0 (app/appruntime-state rt))
+           (st1-opt (if (= (cod/amevrecord-kind rec) (p/AM-EV-VIEWPORT))
+                      (res/Some st0)
+                      (match ((app/appspec-update-fn spec) st0 rec)
+                        ((res/Ok pr) (res/Some (car pr))) ((res/Err _) (res/None))))))
+      (match st1-opt
+        ((res/None) (res/None))
+        ((res/Some st1)
+         (let* ((vt ((app/appspec-view-fn spec) st1))
+                (vp-w (if (= (cod/amevrecord-kind rec) (p/AM-EV-VIEWPORT))
+                        (cod/amevrecord-arg1 rec)
+                        (match (desktop-find-node (desktophost-committed h) (desktoptree-root-id (desktophost-committed h)))
+                          ((res/Some rn) (desktopnode-w-q4 rn))
+                          ((res/None) (p/AM-Q4-COORD-MAX)))))
+                (e-root (match (ui/viewtree-root vt)
+                          ((res/None) (res/None))
+                          ((res/Some rn) (probe-vnode-measure-err rn vp-w ctx mf 0)))))
+           (match e-root
+             ((res/Some e) (res/Some e))
+             ((res/None) (probe-pres-measure-err (ui/viewtree-present-stack vt) vp-w ctx mf))))))))
+
+  ;; Replay app-step once on AM-ERR-OVERFLOW with Err mapped to (0, 0) to distinguish genuine step errors
+  ;; (returning the replay's error code) from sentinel aborts, then probe the view tree and replayed shadow tree.
+  (def- (recover-measure-err s c) ((h (DesktopHost s c)) (rec cod/AmevRecord) (ev-bytes str) (fallback i64)) -> i64
+    (if (not (= fallback (p/AM-ERR-OVERFLOW))) fallback
+      (match (desktopcallbacks-measure-text (desktophost-cb h))
+        ((res/None) fallback)
+        ((res/Some mf)
+         (let* ((ctx (desktophost-cb-ctx h))
+                (rt-sw (app/app-with-measure-fn (desktophost-app h) (make-meas-fn mf ctx 0 0))))
+           (match (app/app-step rt-sw ev-bytes)
+             ((res/Err e) e)
+             ((res/Ok pr)
+              (match (probe-view-measure-err h rec ctx mf)
+                ((res/Some e) e)
+                ((res/None)
+                 (match (desktop-validate-patch h (app/patchenvelope-patch-bytes (cdr pr)))
+                   ((res/Err _) fallback)
+                   ((res/Ok vpr)
+                    (let* ((sh (desktophost-shadow (car vpr))) (rid (desktoptree-root-id sh)))
+                      (if (= rid 0) fallback
+                        (match (live-measure-node sh rid ctx mf 1 0)
+                          ((res/Err e) e)
+                          ((res/Ok _)
+                           (match (live-measure-node sh rid ctx mf 2 0)
+                             ((res/Err e) e) ((res/Ok _) fallback)))))))))))))))))
+
+  ;; Walk text-bearing nodes in shadow tree to thread live cb-ctx and catch measure-text errors pre-commit.
+  (def- (live-measure-children c) ((tr DesktopTree) (chs (list i64)) (ctx c)
+                                   (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
+                                   (mode i64) (depth i64)) -> (res/Result c i64)
+    (if (null chs) (res/Ok ctx)
+      (match (live-measure-node tr (car chs) ctx mf mode depth)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ctx1) (live-measure-children tr (cdr chs) ctx1 mf mode depth)))))
+
+  ;; Invoke caller measure-text callback on text/button/text-field nodes (mode 0 = live frame width + max-lines;
+  ;; mode 1 = recovery frame width + ml=0; mode 2 = recovery unconstrained AM-Q4-COORD-MAX + ml=0).
+  (def- (live-measure-node c) ((tr DesktopTree) (id i64) (ctx c)
+                               (mf (fn (c i64 i64 i64 i64 i64 str) (res/Result (tuple c i64 i64) i64)))
+                               (mode i64) (depth i64)) -> (res/Result c i64)
     (if (> depth (p/AM-MAX-TREE-DEPTH)) (res/Ok ctx)
       (match (desktop-find-node tr id)
         ((res/None) (res/Ok ctx))
@@ -487,26 +602,28 @@
                 (is-txt (or (= k (p/AM-VIEW-TEXT)) (= k (p/AM-VIEW-BUTTON)) (= k (p/AM-VIEW-TEXT-FIELD))))
                 (mres (if is-txt
                         (mf ctx (desktopnode-font-size-q4 n) (node-prop-or n (p/AM-PROP-FONT-WEIGHT) 400)
-                            (desktopnode-w-q4 n) (node-prop-or n (p/AM-PROP-MAX-LINES) 0) 0 (desktopnode-text n))
+                            (if (= mode 2) (p/AM-Q4-COORD-MAX) (desktopnode-w-q4 n))
+                            (if (= mode 0) (node-prop-or n (p/AM-PROP-MAX-LINES) 0) 0)
+                            0 (desktopnode-text n))
                         (res/Ok (vec ctx 0 0)))))
            (match mres
              ((res/Err e) (res/Err e))
-             ((res/Ok t3) (live-measure-children tr (desktopnode-children n) (at t3 0) mf (fx+ depth 1)))))))))
+             ((res/Ok t3) (live-measure-children tr (desktopnode-children n) (at t3 0) mf mode (fx+ depth 1)))))))))
 
   ;; Execute live cb.measure-text pass over validated shadow tree before Phase-2 commit.
-  (def- live-measure-shadow ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
+  (def- (live-measure-shadow s c) ((h (DesktopHost s c)) (is-recovery bool)) -> (res/Result (DesktopHost s c) i64)
     (if is-recovery (res/Ok h)
       (match (desktopcallbacks-measure-text (desktophost-cb h))
         ((res/None) (res/Ok h))
         ((res/Some mf)
          (let* ((sh (desktophost-shadow h)) (rid (desktoptree-root-id sh)))
            (if (= rid 0) (res/Ok h)
-             (match (live-measure-node sh rid (desktophost-cb-ctx h) mf 0)
+             (match (live-measure-node sh rid (desktophost-cb-ctx h) mf 0 0)
                ((res/Err e) (res/Err e))
                ((res/Ok ctx1) (res/Ok (upd host h cb-ctx ctx1))))))))))
 
   ;; Dispatch decoded AMEF records one by one via handle-effect while host stays healthy.
-  (def- dispatch-effect-recs ((h (DesktopHost s c)) (recs (list cod/AmefRecord))) -> (DesktopHost s c)
+  (def- (dispatch-effect-recs s c) ((h (DesktopHost s c)) (recs (list cod/AmefRecord))) -> (DesktopHost s c)
     (if (or (null recs) (not (= (desktophost-health h) (AM-DESKTOP-OK)))) h
       (let* ((r (car recs))
              (ctx1 (match (desktopcallbacks-handle-effect (desktophost-cb h))
@@ -517,14 +634,14 @@
                               (cdr recs)))))
 
   ;; Phase 4: drain and dispatch staged FIFO at most once after clean publication.
-  (def- phase4-dispatch-effects ((h (DesktopHost s c))) -> (DesktopHost s c)
+  (def- (phase4-dispatch-effects s c) ((h (DesktopHost s c))) -> (DesktopHost s c)
     (if (or (not (desktophost-effect-fifo-staged h)) (= (len (desktophost-effect-fifo h)) 0)) h
       (let ((buf (desktophost-effect-fifo h)) (h0 (upd host h effect-fifo "" effect-fifo-staged nil)))
         (match (cod/decode-amef-profile (desktophost-profile h0) buf)
           ((res/Err _) h0) ((res/Ok pkt) (dispatch-effect-recs h0 (cod/amefpacket-effects pkt)))))))
 
   ;; Bounded recovery reset (at most 2 attempts); faults permanently on exhaustion.
-  (def- run-recovery ((h (DesktopHost s c)) (depth i64)) -> (pair (DesktopHost s c) i64)
+  (def- (run-recovery s c) ((h (DesktopHost s c)) (depth i64)) -> (pair (DesktopHost s c) i64)
     (if (or (not (desktophost-has-committed-frame h)) (>= depth 2))
       (cons (enter-faulted h) (p/AM-ERR-INVALID))
       (match (app/app-emit-recovery-reset (desktophost-app h))
@@ -534,7 +651,7 @@
                             (cdr pr) t (fx+ depth 1))))))
 
   ;; Execute Phase 3 (quarantine + shadow swap + present_frame) and Phase 4 effect dispatch.
-  (def- run-phase3-and-4 ((h (DesktopHost s c)) (depth i64)) -> (pair (DesktopHost s c) i64)
+  (def- (run-phase3-and-4 s c) ((h (DesktopHost s c)) (depth i64)) -> (pair (DesktopHost s c) i64)
     (let* ((fi (desktophost-fault-inject h))
            (fi-next (if (= fi (AM-DESKTOP-INJECT-PRESENT-FAIL-ONCE)) (AM-DESKTOP-INJECT-NONE) fi))
            (h1 (upd host h committed (desktophost-shadow h) has-committed-frame t input-quarantined t
@@ -550,14 +667,14 @@
               (cons (phase4-dispatch-effects (upd host h1 cb-ctx ctx1 input-quarantined nil)) (p/AM-OK)))))))))
 
   ;; Abort pending core turn when still uncommitted, preserving host state for bounded recovery.
-  (def- abort-and-recover ((h (DesktopHost s c)) (tok i64) (reason i64) (depth i64)) -> (pair (DesktopHost s c) i64)
+  (def- (abort-and-recover s c) ((h (DesktopHost s c)) (tok i64) (reason i64) (depth i64)) -> (pair (DesktopHost s c) i64)
     (let ((h1 (match (app/app-abort (desktophost-app h) tok reason)
                 ((res/Ok rt1) (upd host h app rt1)) ((res/Err _) h))))
       (run-recovery h1 depth)))
 
   ;; Full 4-phase transaction commit pipeline matching am_desktop_host.c semantics.
-  (def- run-4phase-commit ((h (DesktopHost s c)) (env app/PatchEnvelope)
-                           (is-recovery bool) (depth i64)) -> (pair (DesktopHost s c) i64)
+  (def- (run-4phase-commit s c) ((h (DesktopHost s c)) (env app/PatchEnvelope)
+                                 (is-recovery bool) (depth i64)) -> (pair (DesktopHost s c) i64)
     (let ((tok (app/patchenvelope-pending-token env)))
       (match (desktop-validate-patch h (app/patchenvelope-patch-bytes env))
         ((res/Err _) (abort-and-recover h tok (p/AM-ABORT-VALIDATION) depth))
@@ -565,8 +682,8 @@
          (match (live-measure-shadow (car vpr) is-recovery)
            ((res/Err e)
             (match (app/app-abort (desktophost-app (car vpr)) tok (p/AM-ABORT-VALIDATION))
-              ((res/Ok rt1) (cons (upd host (car vpr) app rt1) e))
-              ((res/Err _) (cons (enter-faulted (car vpr)) e))))
+              ((res/Ok rt1) (cons (upd host h app rt1) e))
+              ((res/Err _) (cons (enter-faulted h) e))))
            ((res/Ok h1)
             (let ((fi (desktophost-fault-inject h1)))
               (cond
@@ -591,7 +708,7 @@
                       ((res/Ok h3) (run-phase3-and-4 h3 depth))))))))))))))
 
   ;; Encode a single AMEV record and execute one guarded 4-phase desktop host turn.
-  (def- dispatch-single-event ((h (DesktopHost s c)) (rec cod/AmevRecord) (epoch i64)) -> (pair (DesktopHost s c) i64)
+  (def- (dispatch-single-event s c) ((h (DesktopHost s c)) (rec cod/AmevRecord) (epoch i64)) -> (pair (DesktopHost s c) i64)
     (cond
       ((not (= (desktophost-health h) (AM-DESKTOP-OK))) (cons h (p/AM-ERR-INVALID)))
       ((or (desktophost-input-quarantined h) (desktophost-in-turn h)) (cons h (p/AM-ERR-BUSY)))
@@ -600,9 +717,9 @@
                 (cod/make-amevpacket 0 epoch (app/appruntime-committed-frame-seq (desktophost-app h)) (list rec)))
          ((res/Err e) (cons h e))
          ((res/Ok ev-bytes)
-          (let ((h1 (upd host h in-turn t)))
+          (let ((h1 (upd host (bind-live-measure h) in-turn t)))
             (match (app/app-step (desktophost-app h1) ev-bytes)
-              ((res/Err e) (cons (upd host h1 in-turn nil) e))
+              ((res/Err e) (cons (upd host h1 in-turn nil) (recover-measure-err h1 rec ev-bytes e)))
               ((res/Ok pr)
                (let ((res (run-4phase-commit (upd host h1 app (car pr)) (cdr pr) nil 0)))
                  (cons (upd host (car res) in-turn nil) (cdr res)))))))))))

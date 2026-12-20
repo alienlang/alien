@@ -18,14 +18,14 @@
           patchenvelope-measure-env-gen patchenvelope-patch-bytes
           patchenvelope-patch-packet patchenvelope-consumed-async
           patchenvelope-committed-text-revs patchenvelope-committed-scroll-acks
-          AppRuntime appruntime-p appruntime-profile
+          AppRuntime appruntime-p appruntime-profile appruntime-spec
           appruntime-state appruntime-committed-view-epoch appruntime-next-view-epoch
           appruntime-committed-code-epoch appruntime-committed-frame-seq
           appruntime-committed-measure-env-gen appruntime-turn-state
           appruntime-pending-token appruntime-force-full-reset
           appruntime-unacked-effects appruntime-committed-snapshot
           appruntime-pending-async
-          app-init app-init-profile app-step app-commit app-abort
+          app-init app-init-profile app-with-measure-fn app-step app-commit app-abort
           app-read-effects app-ack-effects app-emit-recovery-reset)
 
   ;; Turn state constants matching IDLE / MEASURE_PENDING / PATCH_PENDING.
@@ -852,6 +852,12 @@
                        16 0 0 (zero-insets)
                        (TURN-IDLE) 0 t nil ""
                        nil nil nil 1 (res/None))))
+
+  ;; Replace the text measurer on AppRuntime spec without altering committed or staged state.
+  (def (app-with-measure-fn s) ((rt (AppRuntime s)) (mfn (fn (str i64 i64 i64 i64) (pair i64 i64)))) -> (AppRuntime s)
+    (let ((sp (appruntime-spec rt)))
+      (upd-rt rt spec (make-appspec (appspec-init-fn sp) (appspec-update-fn sp) (appspec-view-fn sp)
+                                    (appspec-render-row-fn sp) mfn))))
 
   ;; Execute non-executing transactional async quarantine (AM_EV_FLAG_QUARANTINE_ASYNC).
   (def- (step-quarantine-async s) ((rt (AppRuntime s)) (evs (list cod/AmevRecord))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
