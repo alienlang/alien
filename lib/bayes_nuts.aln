@@ -411,6 +411,7 @@
           (f64+ a3 (f64* z3 vlp)) (f64+ b3 (f64* z3 vrp))))))
 
   ;; Inner 6-GPR n=8 cascading __pwf merge loop keeping (rh, rl) in registers across levels (0 ws RNG roundtrips!).
+  ;; Defers n-fl, plp-n, and RNG mix/take-n until AFTER rho* -> eliminates 5+ stack spills across rho* and skips mix on U-turns!
   ;; mrb = (mb << 6) | (rem << 1) | back. Stores updated (rh, rl) to ws[gb+4..5] only once on exit.
   (def- merge-chain8-go! ((ws !f64-vec) (ob i64) (mo0 i64) (mrb i64) (rh i64) (rl i64)) -> !f64-vec
     (let ((rem (fxand (fxshr mrb 1) 31)))
@@ -418,42 +419,45 @@
         (let ((gb (fxand (fx- (f64-vec-len ws) 6) 65535)))
           (f64-vec-set (f64-vec-set ws (fx+ gb 5) (u32->f64 rl)) (fx+ gb 4) (u32->f64 rh)))
         (let* ((mo (fxand mo0 65535)) (mb (fxshr mrb 6)) (back (fxand mrb 1))
-               (n-fl (u64-fix (u64-and (f64->bits (f64-vec-ref ws (fx+ mo 11))) 4)))
                (z (f64-vec-ref ws (fx+ mo 6)))
                (a (f64-vec-ref ws mo))
-               (d-exp (exp-neg-strict (bits->f64 (u64-or (f64->bits (f64- z a)) 9223372036854775808))))
+               (dz (f64- z a))
+               (d-exp (exp-neg-strict (if (f64< dz 0.0) dz (f64- 0.0 dz))))
                (u0 (f64-vec-ref ws (fx+ mo 1)))
-               (w0 (f64-vec-ref ws (fx+ mo 7))))
-          (mv-let (peak u-eff w-eff)
-            (if (f64> a z) (values a u0 (f64* w0 d-exp)) (values z (f64* u0 d-exp) w0))
-            (let* ((mass (f64+ u-eff w-eff))
-                   (den (if (fx= mo mb) u-eff mass))
-                   (z1 (u64+ (u64-or (u64-shl rh 32) rl) 11400714819323198485))
-                   (nh (u64-fix (u64-shr z1 32)))
-                   (nl (u64-fix (u64-and z1 4294967295)))
-                   (take-n (if (or (not (f64< w-eff den)) (f64< (f64* (bits-unif-m (sm-mix60-u64 z1)) den) w-eff)) 1 0))
-                   (alpha (f64+ (f64-vec-ref ws (fx+ mo 2)) (f64-vec-ref ws (fx+ mo 8))))
-                   (steps (f64+ (f64-vec-ref ws (fx+ mo 4)) (f64-vec-ref ws (fx+ mo 10))))
-                   (o-fl (u64-fix (u64-and (f64->bits (f64-vec-ref ws (fx+ mo 5))) 4)))
-                   ((w0b !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws mo peak) (fx+ mo 1) mass) (fx+ mo 2) alpha))
-                   ((w0c !f64-vec) (f64-vec-set w0b (fx+ mo 4) steps))
-                   ((w1 !f64-vec)
-                    (cond
-                      ((fx= o-fl 4) (if (fx= back 1) (rho1-bwd8! w0c ob mo) (rho1-fwd8! w0c ob mo)))
-                      ((fx= back 1) (rho3-bwd8! w0c ob mo))
-                      (t (rho3-fwd8! w0c ob mo))))
-                   (plp-n (f64-vec-ref w1 (fx+ mo 9)))
-                   (ok (fxand (f64->u32 (f64-vec-ref w1 (fx+ mo 5))) 1))
-                   ((w2 !f64-vec)
-                    (if (and (fx= take-n 1) (or (fx= ok 1) (fx= mo mb)))
-                      (copy-ws16! (f64-vec-set w1 (fx+ mo 3) plp-n) (fx+ ob 24)
-                        (if (fx= n-fl 4) (fx- 48 (fxshl back 4)) (fx+ ob 64)) 0)
-                      w1)))
-              (if (fx= ok 0)
-                (let* ((gb (fxand (fx- (f64-vec-len w2) 6) 65535))
-                       ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 (fx+ gb 5) (u32->f64 nl)) (fx+ gb 4) (u32->f64 nh))))
-                  (if (fx= mo mb) w3 (reject-to-root! w3 mo mb 4503599627370496.0 0.0 0.0)))
-                (merge-chain8-go! w2 (fx- ob 40) (fx- mo 6) (fx- mrb 2) nh nl))))))))
+               (w0 (f64-vec-ref ws (fx+ mo 7)))
+               (a-gt (f64> a z))
+               (peak (if a-gt a z))
+               (u-eff (if a-gt u0 (f64* u0 d-exp)))
+               (w-eff (if a-gt (f64* w0 d-exp) w0))
+               (mass (f64+ u-eff w-eff))
+               (den (if (fx= mo mb) u-eff mass))
+               (alpha (f64+ (f64-vec-ref ws (fx+ mo 2)) (f64-vec-ref ws (fx+ mo 8))))
+               (steps (f64+ (f64-vec-ref ws (fx+ mo 4)) (f64-vec-ref ws (fx+ mo 10))))
+               (o-fl (u64-fix (u64-and (f64->bits (f64-vec-ref ws (fx+ mo 5))) 4)))
+               ((w0b !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws mo peak) (fx+ mo 1) mass) (fx+ mo 2) alpha))
+               ((w0c !f64-vec) (f64-vec-set w0b (fx+ mo 4) steps))
+               ((w1 !f64-vec)
+                (cond
+                  ((fx= o-fl 4) (if (fx= back 1) (rho1-bwd8! w0c ob mo) (rho1-fwd8! w0c ob mo)))
+                  ((fx= back 1) (rho3-bwd8! w0c ob mo))
+                  (t (rho3-fwd8! w0c ob mo))))
+               (z1 (u64+ (u64-or (u64-shl rh 32) rl) 11400714819323198485))
+               (nh (u64-fix (u64-shr z1 32)))
+               (nl (u64-fix (u64-and z1 4294967295)))
+               (ok (fxand (f64->u32 (f64-vec-ref w1 (fx+ mo 5))) 1))
+               ((w2 !f64-vec)
+                (if (and (or (fx= ok 1) (fx= mo mb))
+                         (or (not (f64< w-eff den)) (f64< (f64* (bits-unif-m (sm-mix60-u64 z1)) den) w-eff)))
+                  (let ((n-fl (u64-fix (u64-and (f64->bits (f64-vec-ref w1 (fx+ mo 11))) 4)))
+                        (plp-n (f64-vec-ref w1 (fx+ mo 9))))
+                    (copy-ws16! (f64-vec-set w1 (fx+ mo 3) plp-n) (fx+ ob 24)
+                      (if (fx= n-fl 4) (fx- 48 (fxshl back 4)) (fx+ ob 64)) 0))
+                  w1)))
+          (if (fx= ok 0)
+            (let* ((gb (fxand (fx- (f64-vec-len w2) 6) 65535))
+                   ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 (fx+ gb 5) (u32->f64 nl)) (fx+ gb 4) (u32->f64 nh))))
+              (if (fx= mo mb) w3 (reject-to-root! w3 mo mb 4503599627370496.0 0.0 0.0)))
+            (merge-chain8-go! w2 (fx- ob 40) (fx- mo 6) (fx- mrb 2) nh nl))))))
 
   ;; Entry wrapper unpacking RNG limbs once before entering register-resident merge-chain8-go!.
   (def- merge-chain8! ((ws !f64-vec) (ob i64) (mo0 i64) (mb i64) (rem i64) (back i64)) -> !f64-vec
@@ -581,6 +585,20 @@
             (,kv (f64+ ,kin (f64* (f64* wi# pi#) pi#))))
        ,body))
 
+  ;; Straight-line 16-lane copy from immutable qnext/g directly into ws[dst..dst+15] (0 STLF stalls vs ws[eq..eq+15]!).
+  (def- copy-qg16! ((ws !f64-vec) (dst0 i64) (q f64-vec) (g f64-vec) (dummy i64)) -> !f64-vec
+    (if (fx< dummy 0) (copy-qg16! ws dst0 q g 0)
+      (let* ((dst (fxand dst0 65535))
+             (_d (f64-vec-ref ws (fx+ dst 15)))
+             (q7 (f64-vec-ref q 7)) (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1)) (q2 (f64-vec-ref q 2))
+             (q3 (f64-vec-ref q 3)) (q4 (f64-vec-ref q 4)) (q5 (f64-vec-ref q 5)) (q6 (f64-vec-ref q 6))
+             (g7 (f64-vec-ref g 7)) (g0 (f64-vec-ref g 0)) (g1 (f64-vec-ref g 1)) (g2 (f64-vec-ref g 2))
+             (g3 (f64-vec-ref g 3)) (g4 (f64-vec-ref g 4)) (g5 (f64-vec-ref g 5)) (g6 (f64-vec-ref g 6))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst 15) g7) dst q0) (fx+ dst 1) q1) (fx+ dst 2) q2))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ dst 3) q3) (fx+ dst 4) q4) (fx+ dst 5) q5) (fx+ dst 6) q6) (fx+ dst 7) q7))
+             ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2 (fx+ dst 8) g0) (fx+ dst 9) g1) (fx+ dst 10) g2) (fx+ dst 11) g3)))
+        (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ dst 12) g4) (fx+ dst 13) g5) (fx+ dst 14) g6))))
+
   ;; Straight-line n=8 __pwf leaf finisher taking precomputed dst-p and src-p in r8/r9 (0 recompute, 0 cold clones!).
   ;; pk = (mb << 11) | (back << 10) | (mcnt << 5) | s.
   (def- leaf-fin8! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (dst-p0 i64) (src-p0 i64) (h f64) (lp f64)) -> !f64-vec
@@ -625,8 +643,11 @@
                                      (_m (f64-vec-ref ws6 (fx+ ms 5)))
                                      ((w1 !f64-vec) (write-meta! ws6 ms w 1.0 a lp 1.0 4503599627370501.0)))
                                 (if (fx= mcnt 0)
-                                  (copy-ws16! w1 (fx+ dst-p 24) eq 0)
-                                  (merge-chain8! w1 (fx- dst-p 40) (fx- ms 6) mb mcnt back)))))))))))))))))
+                                  (copy-qg16! w1 (fx+ dst-p 24) qnext g 0)
+                                  (let ((rl (f64->u32 (f64-vec-ref w1 (fx+ gb 5))))
+                                        (rh (f64->u32 (f64-vec-ref w1 (fx+ gb 4)))))
+                                    (merge-chain8-go! w1 (fx- dst-p 40) (fx- ms 6)
+                                      (fxor (fxshl mb 6) (fxor (fxshl mcnt 1) back)) rh rl))))))))))))))))))
 
   ;; General-n 5-GPR + 3-XMM __pwf step-1 leaf finisher (unboxed lp, 0 TLS spills).
   ;; pk = (mb << 12) | (src5 << 11) | (back << 10) | (mcnt << 5) | s.
