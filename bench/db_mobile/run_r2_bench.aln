@@ -374,7 +374,7 @@
                  o)))))))))
 
 ;; Compile native object + C benchmark binary for one profile (core or search).
-(def- build-r2-binary ((root str) (cc str) (prof-aln str) (obj str) (exe str)) -> bool (!io !exec)
+(def- build-r2-binary ((root str) (cc str) (hc-obj str) (prof-aln str) (obj str) (exe str)) -> bool (!io !exec)
   (let ((r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
                                "--strict-types" "--strict-c-abi" "-O2" "--lib"
                                "--lib-dir" (sh/path-join root "lib")
@@ -385,18 +385,19 @@
       (let ((r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                    "-DADM_ENABLE_TEST_HOOKS"
                                    (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                    (sh/path-join root "bench/db_mobile/bench_r2_reopen.c")
-                                   obj "-lsqlite3" "-pthread" "-lm" "-o" exe) "")))
+                                   obj hc-obj "-lsqlite3" "-pthread" "-lm" "-o" exe) "")))
         (if (not (fx= (at r2 0) 0))
           (progn (print-err (cat "[FAIL] compile " exe ": " (at r2 2))) nil)
           t)))))
 
 ;; Execute all 6 R2 benchmark scenarios (rows 10k/100k + search 100k, warm/evicted) inside wd.
 (def- run-r2-all ((root str) (cc str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((obj-core (sh/path-join wd "profile_core_native.o"))
+  (let* ((hc-obj (sh/path-join wd "host_codec_native.o"))
+         (obj-core (sh/path-join wd "profile_core_native.o"))
          (exe-core (sh/path-join wd "bench_r2_reopen"))
          (obj-srch (sh/path-join wd "profile_search_native.o"))
          (exe-srch (sh/path-join wd "bench_r2_search"))
@@ -405,9 +406,15 @@
          (dsrch (sh/path-join wd "dbsearch100k"))
          (_mk1 (sh/mkdir-p d10k))
          (_mk2 (sh/mkdir-p d100k))
-         (_mk3 (sh/mkdir-p dsrch)))
-    (if (or (not (build-r2-binary root cc "lib/db_mobile/profile_core_native.aln" obj-core exe-core))
-            (not (build-r2-binary root cc "lib/db_mobile/profile_search_native.aln" obj-srch exe-srch)))
+         (_mk3 (sh/mkdir-p dsrch))
+         (rhc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
+                                 "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                                 "--lib-dir" (sh/path-join root "lib")
+                                 "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                 "--out-obj" hc-obj) "")))
+    (if (or (not (fx= (at rhc 0) 0))
+            (not (build-r2-binary root cc hc-obj "lib/db_mobile/profile_core_native.aln" obj-core exe-core))
+            (not (build-r2-binary root cc hc-obj "lib/db_mobile/profile_search_native.aln" obj-srch exe-srch)))
       1
       (let* ((b1 (sh/exec-cmd (list exe-core "--mode" "build" "--dir" d10k "--rows" "10000") ""))
              (b2 (if (fx= (at b1 0) 0)

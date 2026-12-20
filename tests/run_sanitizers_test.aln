@@ -140,10 +140,29 @@
 (def- mlm-tok-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The db_mobile native C11 core & POSIX conformance suite sources (Wave 2B).
-(def- dbm-core-srcs () -> (list str)
-  (list "ext/db_mobile/core/adm_crc32c.c" "ext/db_mobile/core/adm_store_posix.c"
-        "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"))
+;; Resolve the Alien --target triple for the current host OS and architecture.
+(def- dbm-host-target () -> str !exec
+  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal os-name "Darwin") "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
+;; Compile job for the pure-Alien db_mobile host_codec_native.o (shared across sanitizer tiers).
+(def- dbm-host-codec-spec ((wd str)) -> any !exec
+  (vec "db_mobile host_codec_native.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--strict-c-abi"
+             "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" "lib"
+             "--file" "lib/db_mobile/host_codec_native.aln"
+             "--out-obj" (sh/path-join wd "host_codec_native.o"))
+       nil nil 300))
+
+;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
+(def- dbm-core-srcs ((wd str)) -> (list str)
+  (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
+        "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"
+        (sh/path-join wd "host_codec_native.o")))
 
 ;; Write the container, plan, runtime, tokenizer, speech and vision fixtures into
 ;; wd/mlm-{format,plan,runtime,tok,speech,vision};
@@ -452,7 +471,7 @@
                               (append (tier-base t0)
                                       (cons "-DADM_NO_NATIVE_ENGINE"
                                             (cons "-Iext/db_mobile/core"
-                                                  (append (dbm-core-srcs)
+                                                  (append (dbm-core-srcs wd)
                                                           (list "-pthread" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
@@ -492,7 +511,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (tier-jobs wd tiers 'compile nil))))
+  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (tier-jobs wd tiers 'compile nil)))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

@@ -1,0 +1,274 @@
+#!/usr/bin/env alien-run
+;;; ext/db_mobile/android/build_android_so.aln -- Build arm64-v8a libaliendb_mobile.so with 16 KiB ELF page alignment.
+;;; Prints [SKIP] and exits 0 when Android NDK is absent or adm_core.h is not yet present.
+;;; Usage: ./ext/db_mobile/android/build_android_so.aln [--profile local|core|search|full] [--with-seal] [--api 26..99] [--out path/libaliendb_mobile.so]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the Android arm64-v8a shared library builder.
+(def- build-options ()
+  (list (list "profile" 'str nil "core" "Profile to build (local|core|search|full)")
+        (list "api" 'str nil "26" "Android API level (26..99)")
+        (list "out" 'str nil nil "Output path ending in .so")
+        (list "with-seal" 'flag nil nil "Link opt-in ADME v1 sealing object (ADM_HAS_SEAL)")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; True iff an xa-try result vector succeeded (#(ok val)).
+(def- try-ok-p ((r any)) -> bool
+  (and (vecp r) (fx> (len r) 1) (eq (at r 0) 'ok)))
+
+;; True iff an xa-try result vector succeeded with a non-nil return payload.
+(def- try-ok-val-p ((r any)) -> bool
+  (and (try-ok-p r) (not (null (at r 1)))))
+
+;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Check whether s is a valid Android profile name.
+(def- valid-profile-p ((s0 str)) -> bool
+  (or (equal s0 "local") (equal s0 "core") (equal s0 "search") (equal s0 "full")))
+
+;; Parse an all-ASCII-digit non-empty string into a non-negative integer, or -1 on invalid syntax.
+(def- parse-uint-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (char-code-at s0 i)))
+      (if (or (fx< c 48) (fx> c 57) (fx> acc 1000000))
+        -1
+        (parse-uint-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+
+;; Validate Android API level string (digits in 26..99).
+(def- valid-api-p ((api str)) -> bool
+  (let ((n (len api)))
+    (if (fx= n 0)
+      nil
+      (let ((v (parse-uint-loop api 0 n 0)))
+        (and (fx>= v 26) (fx<= v 99))))))
+
+;; Validate --out path: non-empty, not "/", ".", "..", and ending with ".so".
+(def- valid-out-so-p ((out str)) -> bool
+  (and (not (equal out ""))
+       (not (equal out "/"))
+       (not (equal out "."))
+       (not (equal out ".."))
+       (s/ends-with out ".so")))
+
+;; Search prebuilt host directories inside one NDK root for the requested clang binary.
+(def- scan-ndk-hosts ((prebuilt str) (entries (list str)) (cc-name str)) -> (? str) !fs-ro
+  (if (null entries)
+    nil
+    (let* ((e (car entries))
+           (cand (sh/path-join (sh/path-join (sh/path-join prebuilt e) "bin") cc-name)))
+      (if (and (not (equal e ".")) (not (equal e "..")) (sh/exec-p cand))
+        cand
+        (scan-ndk-hosts prebuilt (cdr entries) cc-name)))))
+
+;; Probe candidate NDK environment variables for aarch64-linux-android<API>-clang.
+(def- scan-ndk-bases ((bases (list (? str))) (cc-name str)) -> (? str) (!fs-ro !try)
+  (if (null bases)
+    nil
+    (let ((b (car bases)))
+      (if (or (null b) (equal b ""))
+        (scan-ndk-bases (cdr bases) cc-name)
+        (let ((prebuilt (sh/path-join b "toolchains/llvm/prebuilt")))
+          (if (not (sh/dir-p prebuilt))
+            (scan-ndk-bases (cdr bases) cc-name)
+            (let* ((rd (xa-try (lambda () (sys-readdir prebuilt))))
+                   (hit (if (and (try-ok-p rd) (pairp (at rd 1)))
+                          (scan-ndk-hosts prebuilt (at rd 1) cc-name)
+                          nil)))
+              (if (null hit) (scan-ndk-bases (cdr bases) cc-name) hit))))))))
+
+;; Locate Android NDK clang for target API level via PATH or NDK environment roots.
+(def- find-ndk-clang ((api str)) -> (? str) (!fs-ro !exec !try)
+  (let* ((cc-name (cat "aarch64-linux-android" api "-clang"))
+         (on-path (sh/which cc-name)))
+    (if (not (null on-path))
+      on-path
+      (scan-ndk-bases (list (sh/getenv "ANDROID_NDK_HOME")
+                            (sh/getenv "ANDROID_NDK_ROOT")
+                            (sh/getenv "NDK_HOME"))
+                      cc-name))))
+
+;; Run a build command, printing stderr on failure and returning its exit status.
+(def- run-step ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn
+        (print-err (cat "[FAIL] build_android_so: " label ": " (cat (at r 1) (at r 2))))
+        1))))
+
+;; Link compiled objects into libaliendb_mobile.so with JNI-only symbol visibility and atomic rename.
+(def- link-android-so ((wd str) (ndk-clang str) (profile str) (api str) (with-seal bool)
+                       (out-so str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((out-parent (sh/dirname out-so))
+         (out-base (sh/basename out-so)))
+    (cond
+      ((not (s/ends-with out-base ".so"))
+       (print-err (cat "build_android_so: refusing --out path '" out-so "' (must end with .so)")) 1)
+      ((or (sh/symlink-p out-so) (and (sh/exists-p out-so) (not (sh/file-p out-so))))
+       (print-err (cat "build_android_so: refusing symlink or non-regular --out path '" out-so "'")) 1)
+      (t
+       (sh/mkdir-p out-parent)
+       (let* ((sym-map (sh/path-join wd "adm_jni.map"))
+              (_wm (write-file sym-map
+                               (cat "{\n  global:\n    Java_com_alien_dbmobile_*;\n"
+                                    "    JNI_OnLoad;\n    JNI_OnUnload;\n  local:\n    *;\n};\n")))
+              (tmp-so (sh/path-join out-parent (cat "." out-base ".tmp." (sh/rand-hex 6))))
+              (link-cmd (append (list ndk-clang "-shared" "-Wl,-soname,libaliendb_mobile.so"
+                                      (cat "-Wl,--version-script=" sym-map)
+                                      "-Wl,-z,max-page-size=16384" "-Wl,-z,noexecstack"
+                                      "-Wl,-z,relro" "-Wl,-z,now" "-o" tmp-so)
+                                (append objs (list "-lm" "-llog"))))
+              (rl (run-step "link libaliendb_mobile.so" link-cmd)))
+         (if (not (fx= rl 0))
+           (progn (sh/rm-rf tmp-so) rl)
+           (let ((rn (xa-try (lambda () (sys-rename tmp-so out-so)))))
+             (if (try-ok-val-p rn)
+               (progn
+                 (print (cat "[PASS] built " out-so " (profile=" profile ", seal="
+                             (if with-seal "1" "0") ", abi=arm64-v8a, api=" api
+                             ", max-page-size=16384)"))
+                 0)
+               (progn
+                 (sh/rm-rf tmp-so)
+                 (print-err (cat "[FAIL] build_android_so: rename failed for " out-so))
+                 1)))))))))
+
+;; Compile Alien objects, C core/SIMD/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
+(def- build-in-workdir ((root str) (wd str) (ndk-clang str) (profile str) (api str)
+                        (with-seal bool) (out-so str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (core-dir (sh/path-join root "ext/db_mobile/core"))
+         (android-dir (sh/path-join root "ext/db_mobile/android"))
+         (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+         (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
+         (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (eng-obj (sh/path-join wd "adm_engine.o"))
+         (hc-obj (sh/path-join wd "adm_host_codec.o"))
+         (seal-obj (sh/path-join wd "adm_seal.o"))
+         (crc-obj (sh/path-join wd "adm_crc32c_simd.o"))
+         (sp-obj (sh/path-join wd "adm_store_posix.o"))
+         (core-obj (sh/path-join wd "adm_core.o"))
+         (jni-obj (sh/path-join wd "adm_jni.o"))
+         (r1 (run-step "compile profile engine"
+               (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
+                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-dir" lib-dir
+                     "--file" entry-aln "--out-obj" eng-obj)))
+         (r2 (if (fx= r1 0)
+               (run-step "compile host_codec_native"
+                 (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
+                       "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                       "--lib-dir" lib-dir "--file" hc-aln "--out-obj" hc-obj))
+               r1))
+         (r3 (if (and (fx= r2 0) with-seal)
+               (if (not (sh/file-p seal-aln))
+                 (progn (print-err (cat "[FAIL] build_android_so: missing seal entry module " seal-aln)) 1)
+                 (run-step "compile profile_seal_native"
+                   (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
+                         "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_seal_"
+                         "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
+               r2))
+         (base-cf (list ndk-clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror"
+                        "-Wpedantic" "-fvisibility=hidden" (cat "-I" core-dir)))
+         (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
+         (r4 (if (fx= r3 0)
+               (run-step "compile adm_crc32c_simd.c"
+                 (append cflags (list "-c" (sh/path-join core-dir "adm_crc32c_simd.c") "-o" crc-obj)))
+               r3))
+         (r5 (if (fx= r4 0)
+               (run-step "compile adm_store_posix.c"
+                 (append cflags (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-obj)))
+               r4))
+         (r6 (if (fx= r5 0)
+               (run-step "compile adm_core.c"
+                 (append cflags (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core-obj)))
+               r5))
+         (r7 (if (fx= r6 0)
+               (run-step "compile adm_jni.c"
+                 (append cflags (list "-c" (sh/path-join android-dir "adm_jni.c") "-o" jni-obj)))
+               r6)))
+    (if (not (fx= r7 0))
+      r7
+      (let ((objs (append (list eng-obj hc-obj)
+                          (append (if with-seal (list seal-obj) nil)
+                                  (list crc-obj sp-obj core-obj jni-obj)))))
+        (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
+
+;; CLI entrypoint: validate flags, preflight Android NDK and repo tools, then build libaliendb_mobile.so.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (build-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cat "build_android_so: " (cdr parsed))) 2)
+      (let* ((opts (cdr parsed))
+             (pos (get opts "_pos"))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "build_android_so.aln"
+                                    "Build arm64-v8a libaliendb_mobile.so with 16 KiB ELF page alignment"
+                                    specs))
+           0)
+          ((not (null pos))
+           (print-err (cat "build_android_so: unexpected positional argument '" (car pos) "'"))
+           2)
+          ((null root)
+           (print-err "[FAIL] build_android_so: run from the Alien checkout") 1)
+          (t
+           (let* ((profile (or (get opts "profile") "core"))
+                  (api (or (get opts "api") "26"))
+                  (raw-out (get opts "out"))
+                  (out-so (if (null raw-out)
+                            (sh/path-join root "build/android/arm64-v8a/libaliendb_mobile.so")
+                            raw-out))
+                  (with-seal (not (null (get opts "with-seal")))))
+             (cond
+               ((not (valid-profile-p profile))
+                (print-err (cat "build_android_so: invalid --profile '" profile
+                                "' (expected local|core|search|full)"))
+                2)
+               ((not (valid-api-p api))
+                (print-err (cat "build_android_so: invalid --api '" api "' (expected integer 26..99)"))
+                2)
+               ((not (valid-out-so-p out-so))
+                (print-err (cat "build_android_so: invalid --out '" out-so "' (expected path ending in .so)"))
+                2)
+               (t
+                (let ((ndk-clang (find-ndk-clang api))
+                      (core-dir (sh/path-join root "ext/db_mobile/core"))
+                      (alien-bin (sh/path-join root "build/alien"))
+                      (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+                      (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln")))
+                  (cond
+                    ((null ndk-clang)
+                     (print (cat "[SKIP] build_android_so: Android NDK clang (aarch64-linux-android"
+                                 api "-clang) not found"))
+                     0)
+                    ((not (sh/file-p (sh/path-join core-dir "adm_core.h")))
+                     (print (cat "[SKIP] build_android_so: " core-dir "/adm_core.h not present yet"))
+                     0)
+                    ((not (sh/exec-p alien-bin))
+                     (print-err (cat "[FAIL] build_android_so: " alien-bin " not found (run make build first)"))
+                     1)
+                    ((not (sh/file-p entry-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing entry module " entry-aln))
+                     1)
+                    ((not (sh/file-p hc-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing host codec module " hc-aln))
+                     1)
+                    (t
+                     (sh/with-temp-dir "adm-android-so"
+                       (lambda ((wd str))
+                         (build-in-workdir root wd ndk-clang profile api with-seal out-so)))))))))))))))

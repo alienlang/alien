@@ -1,7 +1,7 @@
 /*
  * AlienDB Mobile Native C11 Core: POSIX Fault-Injection & SIGKILL Crash Suite.
  *
- * Directly tests ext/db_mobile/core/{adm_store_posix,adm_core,adm_crc32c}.c under:
+ * Directly tests ext/db_mobile/core/{adm_store_posix,adm_core,adm_crc32c_simd}.c + host_codec_native.o under:
  *   1. ENOSPC during log append and checkpoint segment write
  *   2. Short writes (recoverable partial pwrite loops, mid-frame partial + ENOSPC,
  *      and zero-byte pwrite -> EIO) via compile-time ADM_TEST_FAULT_INJECT hook

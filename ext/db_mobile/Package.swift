@@ -1,34 +1,13 @@
 // swift-tools-version: 5.9
-import Foundation
 import PackageDescription
 
-// Run `ext/db_mobile/ios/build_xcframework.sh` to build the combined core + compiled Alien engine
-// XCFramework at `ios/build/AlienDBMobileCore.xcframework`. When present, SwiftPM links the
-// self-contained binary target (including the compiled `profile_*_native.o` engine symbols).
-// Otherwise, the source C11 core target compiles with ADM_NO_NATIVE_ENGINE for contract/unit builds.
-let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-let prebuiltXcfRel = "ios/build/AlienDBMobileCore.xcframework"
-let hasPrebuiltXcf = FileManager.default.fileExists(atPath: packageDir + "/" + prebuiltXcfRel)
-
-let coreTarget: Target = hasPrebuiltXcf
-    ? .binaryTarget(
-        name: "AlienDBMobileCore",
-        path: prebuiltXcfRel
-    )
-    : .target(
-        name: "AlienDBMobileCore",
-        path: "core",
-        sources: [
-            "adm_crc32c.c",
-            "adm_store_posix.c",
-            "adm_core.c",
-            "adm_apple_hooks.m"
-        ],
-        publicHeadersPath: ".",
-        cSettings: [.define("ADM_NO_NATIVE_ENGINE")],
-        linkerSettings: [.linkedFramework("Foundation")]
-    )
-
+// Run `./ext/db_mobile/ios/build_xcframework.aln` on macOS first to produce
+// `ios/build/AlienDBMobileCore.xcframework` containing 3 arm64 Mach-O slices
+// (aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin) linking the
+// compiled Alien engine (`profile_*_native.o`), pure-Alien host codec
+// (`host_codec_native.o`), SIMD CRC32C leaf (`adm_crc32c_simd.c`), and C11/ObjC
+// POSIX core with headers `adm_types.h`, `adm_store.h`, `adm_core.h`, and
+// `module.modulemap`.
 let package = Package(
     name: "AlienDBMobile",
     platforms: [.iOS(.v17)],
@@ -37,7 +16,10 @@ let package = Package(
         .library(name: "AlienDBMobile", targets: ["AlienDBMobile"])
     ],
     targets: [
-        coreTarget,
+        .binaryTarget(
+            name: "AlienDBMobileCore",
+            path: "ios/build/AlienDBMobileCore.xcframework"
+        ),
         // SwiftPM enables -fobjc-arc for Clang targets on Darwin. Do not use
         // unsafeFlags: that would prevent downstream consumers from depending on the package.
         .target(

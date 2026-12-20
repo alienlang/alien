@@ -62,14 +62,14 @@
              (f1 (check-must-have rel txt req 0)))
         (check-must-not-have rel code ban f1)))))
 
-;; Validate structural contracts of Package.swift, all iOS Swift sources, and build_xcframework.sh.
+;; Validate structural contracts of Package.swift, all iOS Swift sources, and build_xcframework.aln.
 (def- check-ios-files ((root str)) -> i64 (!io !fs-ro !exec)
   (let* ((f1 (audit-file root "ext/db_mobile/Package.swift"
-               (list "swift-tools-version: 5.9" ".iOS(.v17)"
-                     "AlienDBMobileCore" "AlienDBMobile" "adm_crc32c.c"
-                     "adm_store_posix.c" "adm_core.c" "adm_apple_hooks.m"
+               (list "swift-tools-version: 5.9" ".iOS(.v17)" ".binaryTarget("
+                     "AlienDBMobileCore" "ios/build/AlienDBMobileCore.xcframework"
+                     "AlienDBMobile" "build_xcframework.aln"
                      "ios/Sources/AlienDBMobile" "cLanguageStandard: .c11")
-               (list "unsafeFlags:" "\"AlienTouchUIKit\"" ".macOS(")))
+               (list "unsafeFlags:" "\"AlienTouchUIKit\"" ".macOS(" "ADM_NO_NATIVE_ENGINE")))
          (f2 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift"
                (list "ADM_ERR_BAD_ARG" "ADM_ERR_BAD_RECORD" "ADM_ERR_NOT_FOUND" "ADM_ERR_EXISTS"
                      "ADM_ERR_LOCKED" "ADM_ERR_CORRUPT" "ADM_ERR_PERSIST_FAILED"
@@ -128,19 +128,23 @@
                (list "touch.bridge.db.v1" "maxStoreIdBytes = 64" "validateQueryTag"
                      "adm_bridge_validate_store_id" "adm_bridge_emit_hint" "AlienDBLiveHint")
                nil))
-         (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.sh"
+         (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.aln"
                (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"
-                     "xcodebuild -create-xcframework" "[SKIP]" "\"${CFLAGS[@]}\"")
+                     "xcodebuild" "-create-xcframework" "[SKIP]" "host_codec_native.aln" "adm_crc32c_simd.c")
                nil))
-         (xcf-sh (sh/path-join root "ext/db_mobile/ios/build_xcframework.sh"))
-         (sh-r (sh/exec-cmd (list "bash" "-n" xcf-sh) ""))
-         (f7 (if (fx= (at sh-r 0) 0)
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (xcf-aln (sh/path-join root "ext/db_mobile/ios/build_xcframework.aln"))
+         (fmt-r (sh/exec-cmd (list (sh/path-join root "build/alien-fmt") "--check" xcf-aln) ""))
+         (f7 (if (fx= (at fmt-r 0) 0)
                0
-               (progn (print-err (cat "[FAIL] build_xcframework.sh bash -n: " (at sh-r 2))) 1)))
-         (bad-out (sh/exec-cmd (list xcf-sh "--out" "/tmp/not-an-xcf") ""))
-         (f8 (if (fx= (at bad-out 0) 2)
+               (progn (print-err (cat "[FAIL] build_xcframework.aln alien-fmt --check: " (at fmt-r 2))) 1)))
+         (bad-out (sh/exec-cmd (list alien-run "--lib-dir" lib-dir xcf-aln "--out" "/tmp/not-an-xcf") ""))
+         (bad-empty (sh/exec-cmd (list alien-run "--lib-dir" lib-dir xcf-aln "--out" "") ""))
+         (bad-pos (sh/exec-cmd (list alien-run "--lib-dir" lib-dir xcf-aln "extra-pos") ""))
+         (f8 (if (and (fx= (at bad-out 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
                0
-               (progn (print-err "[FAIL] build_xcframework.sh did not reject non-.xcframework --out") 1))))
+               (progn (print-err "[FAIL] build_xcframework.aln did not reject bad/empty --out or positional arg with rc=2") 1))))
     (fx+ f4b (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8))))))
 
 ;; Validate structural contracts of Android JNI C glue, Kotlin wrapper, and .so build script.
@@ -196,19 +200,23 @@
                      "validateBridgeStoreId" "validateBridgeQueryTag" "nativeEmitLiveHint"
                      "MAX_LIVE_GENERATION_ENTRIES")
                (list ".getNoBackupFilesDir(" "MutableSharedFlow")))
-         (f3 (audit-file root "ext/db_mobile/android/build_android_so.sh"
-               (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384"
-                     "libaliendb_mobile.so" "[SKIP]" "\"${CFLAGS[@]}\"")
+         (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
+               (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
+                     "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln" "adm_crc32c_simd.c")
                nil))
-         (so-sh (sh/path-join root "ext/db_mobile/android/build_android_so.sh"))
-         (sh-r (sh/exec-cmd (list "bash" "-n" so-sh) ""))
-         (f4 (if (fx= (at sh-r 0) 0)
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (so-aln (sh/path-join root "ext/db_mobile/android/build_android_so.aln"))
+         (fmt-r (sh/exec-cmd (list (sh/path-join root "build/alien-fmt") "--check" so-aln) ""))
+         (f4 (if (fx= (at fmt-r 0) 0)
                0
-               (progn (print-err (cat "[FAIL] build_android_so.sh bash -n: " (at sh-r 2))) 1)))
-         (bad-api (sh/exec-cmd (list so-sh "--api" "notanumber") ""))
-         (f5 (if (fx= (at bad-api 0) 2)
+               (progn (print-err (cat "[FAIL] build_android_so.aln alien-fmt --check: " (at fmt-r 2))) 1)))
+         (bad-api (sh/exec-cmd (list alien-run "--lib-dir" lib-dir so-aln "--api" "notanumber") ""))
+         (bad-empty (sh/exec-cmd (list alien-run "--lib-dir" lib-dir so-aln "--out" "") ""))
+         (bad-pos (sh/exec-cmd (list alien-run "--lib-dir" lib-dir so-aln "extra-pos") ""))
+         (f5 (if (and (fx= (at bad-api 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
                0
-               (progn (print-err "[FAIL] build_android_so.sh did not reject non-numeric --api") 1))))
+               (progn (print-err "[FAIL] build_android_so.aln did not reject bad --api, empty --out, or positional arg with rc=2") 1))))
     (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) f5)))
 
 ;; Scratch minimal jni.h matching standard JNI function table slots used by adm_jni.c.
@@ -803,10 +811,14 @@
          (_ (if (null kotlinc)
               (print "[SKIP] packaged_consumer_smoke kotlinc: kotlinc not found")
               (print "[SKIP] packaged_consumer_smoke kotlinc: Android SDK / kotlinx-coroutines jars not configured")))
-         (r-xcf (sh/exec-cmd (list (sh/path-join root "ext/db_mobile/ios/build_xcframework.sh")) ""))
-         (f-xcf (emit-script-result "build_xcframework.sh" (at r-xcf 0) (at r-xcf 1) (at r-xcf 2)))
-         (r-so (sh/exec-cmd (list (sh/path-join root "ext/db_mobile/android/build_android_so.sh")) ""))
-         (f-so (emit-script-result "build_android_so.sh" (at r-so 0) (at r-so 1) (at r-so 2))))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (r-xcf (sh/exec-cmd (list alien-run "--lib-dir" lib-dir
+                                   (sh/path-join root "ext/db_mobile/ios/build_xcframework.aln")) ""))
+         (f-xcf (emit-script-result "build_xcframework.aln" (at r-xcf 0) (at r-xcf 1) (at r-xcf 2)))
+         (r-so (sh/exec-cmd (list alien-run "--lib-dir" lib-dir
+                                  (sh/path-join root "ext/db_mobile/android/build_android_so.aln")) ""))
+         (f-so (emit-script-result "build_android_so.aln" (at r-so 0) (at r-so 1) (at r-so 2))))
     (fx+ f-swift (fx+ f-xcf f-so))))
 
 ;; Verify byte-for-byte equality between golden OP-OPEN-DEFS bytes, lib/db_mobile/proto.aln, and Web admp_codec.mjs.
