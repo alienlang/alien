@@ -566,6 +566,14 @@
                       (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
                       (= (r i64) (v.reduce (type (vec i64 2)) v (i 999)))
                       (ret r))))")
+            (list "rev-w4b-vselect-noncanon-mask"
+               "(air-module w4b_nc
+                  (func f ((x val)) -> (val)
+                    (block entry ((x val))
+                      (= (m (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 2147483648)))
+                      (= (a (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 1)))
+                      (= (r (vec i32 4)) (v.select m a a))
+                      (ret x))))")
   ))
 
 ;; Negative R1 allocation and vector AIR cases.

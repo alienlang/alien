@@ -2681,7 +2681,7 @@
       (list 0 "xfn_avx2_5") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
       (list 4 0 8) (list 260 0 1) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
     (xav-amir-neg "air-mir-neg-avx2-op264-oob" "xfn_avx2_6" 0 t
-      (list 0 "xfn_avx2_6") (list 393 0 1) (list 21))
+      (list 0 "xfn_avx2_6") (list 405 0 1) (list 21))
     (xav-amir-neg "air-mir-neg-or32-rm-raw-root" "xfn_or32rm_1" 1 t
       (list 0 "xfn_or32rm_1") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
       (list 4 0 8) (list 391 0 7 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
@@ -2715,6 +2715,13 @@
            (block entry ((a f64) (b f64))
              (= (v (v f64 2)) (v.packh (type (v f64 2)) a b))
              (ret (i 7))))))
+    (cons "air-neg-vselect-noncanon-mask"
+      '(air-module m
+         (func f ((x val)) -> (val)
+           (block entry ((x val))
+             (= (m (v i32 4)) (v.broadcast (type (v i32 4)) (i 2147483648)))
+             (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1)))
+             (= (r (v i32 4)) (v.select m a a)) (ret x)))))
     (xav-amir-neg "air-mir-neg-r17-bt-je" "xfn_r17_bt1" 0 t
       (list 0 "xfn_r17_bt1") (list 263 7 6) (list 5 "e" ".Lb") (list 4 0 7) (list 21) (list 0 ".Lb") (list 4 0 15) (list 21))
     (xav-amir-neg "air-mir-neg-r17-bt-jne" "xfn_r17_bt2" 0 t
