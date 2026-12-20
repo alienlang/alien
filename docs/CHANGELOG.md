@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **AWFY `13/14 #1` Across All Four C Configs (`23bf8e7faf`, `aac25bfb97`):** General-purpose AIR-L, x86-64, and leaf-IV optimizations flipped `Json` to `#1` (`4.682 ms`, `1.192x` Clang / `1.076x` GCC), reaching **`13/14 #1`** vs both Clang (`1.665x` `-O3`, `11/11` classic `1.899x`) and GCC (`1.575x` `-O3`) in [`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json), leaving `Havlak` (`0.921x` GCC) as the sole remaining `Active WIP` row.
 - **734th Verified Perf Merge (`#1080`, `2f0d869d7c`):** Closed Active-WIP/near-tie gaps across `milp` (`3/3 #1`, `knapsack 1.33x` Rust / `4.53x` GCC), `ecc` (`3/3 #1`, `ldpc 1.33x` Rust / `2.99x` GCC), `physics3d` (`3/3 #1`, `pyramid 1.24x` Rust / `3.40x` GCC), `bayes_nuts` (`advi 1.63x`, `logit1 1.36x` Rust), and `wavelet`.
 - **ACR `lv-wdisp` Fix (`8d90c3bdd4`), Mobile Wave #15 (`5fec3d945e`) & Perf-Guard Non-`.aln` Rails (`ba673b542a`):** Restored `ACR x86-64` `835/835` and `ACR AArch64` `222/222` PASS, retired `-1,800` MJS LOC in `ext/db_mobile/web/` (Mobile cumulative `-36,727` LOC), and enforced `abs_limit_bytes=0` across all non-`.aln` Perf-Guard rails.
 - **[AlienDW](ALIEN-DW-GUIDE.md) Hardware 16-Byte SIMD SwissTable (`084198470b`):** Sped `75%_MISS` & `Q3_GRP50K` `1.90x`, `CB_Q5_DIST_SP` `1.87x`, and `Q4_JOIN` `1.66x` (`22/22` TPC-H bit-exact; clean-room design inspiration: [anthropics/rattle](https://github.com/anthropics/rattle), Anthropic PBC, Apache-2.0).
