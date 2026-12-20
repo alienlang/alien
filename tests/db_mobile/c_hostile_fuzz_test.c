@@ -14,15 +14,11 @@
 
 #include "adm_store.h"
 
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#define ADM_TEST_NO_CHECK_MACRO
+#include "adm_test_helpers.h"
+
+#define rm_rf_dir adm_test_rm_rf
+#define write_exact_file adm_test_write_file
 
 static uint64_t g_checks = 0;
 static uint64_t g_fails = 0;
@@ -54,47 +50,6 @@ static uint64_t sm64_next(uint64_t *st) {
     z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
     return z ^ (z >> 31);
-}
-
-static void rm_rf_dir(const char *path) {
-    if (path == NULL || path[0] == '\0') return;
-    struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (!S_ISDIR(st.st_mode)) {
-        (void)unlink(path);
-        return;
-    }
-    DIR *d = opendir(path);
-    if (d != NULL) {
-        struct dirent *ent = NULL;
-        while ((ent = readdir(d)) != NULL) {
-            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-            char child[2048];
-            int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-            if (n > 0 && (size_t)n < sizeof(child)) {
-                rm_rf_dir(child);
-            }
-        }
-        closedir(d);
-    }
-    (void)rmdir(path);
-}
-
-static bool write_exact_file(const char *path, const uint8_t *data, size_t len) {
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, data + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return false;
-        }
-        off += (size_t)n;
-    }
-    close(fd);
-    return true;
 }
 
 /* Fuzz a single arbitrary byte buffer across all pure C11 decoders, validators, and CRC32C parity. */

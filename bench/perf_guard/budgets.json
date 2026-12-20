@@ -611,8 +611,8 @@
     "size.richards_o2_x64.bytes": 136360,
     "size.rt_templates.bytes": 1420000,
     "size.src.loc": 530000,
-    "size.tests.loc": 1623001,
-    "size.tests_non_aln.loc": 135985,
+    "size.tests.loc": 1618374,
+    "size.tests_non_aln.loc": 125057,
     "size.tools.loc": 487454,
     "size.tools_non_aln.loc": 38002
   },
