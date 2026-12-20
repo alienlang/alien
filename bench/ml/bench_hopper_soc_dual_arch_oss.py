@@ -1367,13 +1367,13 @@ def merge_dual_arch(h100_path: str, a100_path: str, verification_path: str, scri
             raise ValueError(f"verification.ptx_spills must be integer 0, got {_short(verif.get('ptx_spills'))}")
         if type(verif.get("ptx_entries_sm90a")) is not int or verif.get("ptx_entries_sm90a") != 6:
             raise ValueError(f"verification.ptx_entries_sm90a must be integer 6, got {_short(verif.get('ptx_entries_sm90a'))}")
-        exp_hm = "13/13 (test_rt_sm90a_wgmma mock_libcuda.so)"
+        exp_hm = "18/18 (14/14 test_rt_sm90a_wgmma + 4/4 test_rt_hopper_soc mock_libcuda.so)"
         if verif.get("host_mock_tests_passed") != exp_hm:
             raise ValueError(f"verification.host_mock_tests_passed must be {_short(exp_hm)}, got {_short(verif.get('host_mock_tests_passed'))}")
         req_tools = ["memcheck", "racecheck", "initcheck", "synccheck"]
         cs_keys = {"workload", "tools", "memcheck_errors", "racecheck_hazards", "initcheck_errors", "synccheck_errors"}
         exp_workloads = {
-            "compute_sanitizer_h100": "residual_rmsnorm (D=8192/4096) + grouped_gemm BF16/FP8 (incl. [0,128,0,128] overlap) + FA3 BF16/FP8",
+            "compute_sanitizer_h100": "Pure-Alien .aln->PTX residual_rmsnorm (D=8192/4096) + grouped_gemm BF16/FP8 (incl. [0,128,0,128] overlap) + 4D-TMA FA3 BF16/FP8 (B=2 cross-batch isolation)",
             "compute_sanitizer_a100": "residual_rmsnorm sm_80 (D=8192/4096)",
         }
         for sk, exp_wl in exp_workloads.items():

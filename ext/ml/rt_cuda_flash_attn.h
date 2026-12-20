@@ -104946,6 +104946,12 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
             st->cuda_launches++;
             return true;
         }
+        if (st->cu.is_capturing && r90 != RT_SM90_CUDA_INELIGIBLE) {
+            rt_cgraph_mark_failed(st);
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "FlashAttention sm90a forward launch failed during capture: %d", (int)r90);
+            return false;
+        }
     }
 
     /* Wave 18: Single-pass GQA-8/16 BF16 FlashDecode on Blackwell (cc >= 10, zero scratch, 8x/16x less KV IO). */
@@ -105153,7 +105159,8 @@ static bool rt_cuda_flash_ieee_fwd(RtState *st, RtSlot *const *s, RtFlashShape s
 static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
                                     char *errcode, char *errbuf, size_t errsz) {
     /* Hopper sm_90a Warp-Specialized Ping-Pong FA3 fast path (BF16 BSHD D=128, Sq >= 128). */
-    if (shape.bshd && shape.d == 128 && shape.sq >= 128 && st->cu.sm90a_wgmma) {
+    if (shape.bshd && shape.d == 128 && shape.sq >= 128 &&
+        (!shape.causal || shape.sq == shape.sk) && st->cu.sm90a_wgmma) {
         const RtSm90WgmmaState *ws = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
         CUresult r90 = rt_cuda_sm90a_dense_bshd_attn_fwd(
             st, ws, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr, s[RT_FLASH_V]->dev_ptr,
@@ -105162,6 +105169,12 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
         if (r90 == CUDA_SUCCESS) {
             st->cuda_launches++;
             return true;
+        }
+        if (st->cu.is_capturing && r90 != RT_SM90_CUDA_INELIGIBLE) {
+            rt_cgraph_mark_failed(st);
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "FlashAttention sm90a training forward launch failed during capture: %d", (int)r90);
+            return false;
         }
     }
     if (shape.d == 128 && shape.sq >= 128) {

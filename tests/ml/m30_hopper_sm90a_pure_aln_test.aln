@@ -1,0 +1,154 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m30_hopper_sm90a_pure_aln_test.aln -- Pure-Alien Hopper sm_90a PTX emitter & ISA suite.
+;;;
+;;; Covers lib/ml/cuda_hopper_sm90a_isa.aln and ext/ml/hopper/{hopper_*,emit_hopper_soc_ptx}.aln:
+;;;   1. Direct unit tests of ml.cuda_hopper_sm90a_isa PTX 8.5 primitives (4D TMA, WGMMA, mbar, pack).
+;;;   2. Deterministic emission of all 6 sm_90a entries + C11 build overlay via emit_hopper_soc_ptx.aln.
+;;;   3. Structural PTX invariants: 14 cvta.param.u64, 4D TMA coords, NaN-safe min/max (0 plain min/max),
+;;;      unsigned u32 FA3 work cursor, s64 my_m0 widening in GGEMM, overflow-safe softmax alpha, 0 bra.uni.
+;;;   4. Optional ptxas -arch=sm_90a -v 0-spill/0-stack verification ([SKIP] cleanly when ptxas absent).
+;;;   5. Host C suite (make -C ext/ml test-hopper-soc) when cc is present.
+
+(import ml.cuda_hopper_sm90a_isa :as h90)
+(import sh :as sh)
+
+;; True when needle occurs in hay.
+(def- has? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m30_hopper_sm90a_pure_aln_test: " label))))
+
+;; Counts non-overlapping occurrences of needle in hay at or after i.
+(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; Verifies direct ml.cuda_hopper_sm90a_isa primitive emitters.
+(def- check-isa-primitives () -> bool
+  (let* ((hdr (h90/emit-lines (list (h90/ptx85-hdr t))))
+         (t4l (h90/tma-load-4d "%rdst" "%rtm" "0" "%rh" "%rq0" "%rb" "%rmb"))
+         (t4s (h90/tma-store-4d "%rtmo" "64" "%rh" "%rqwg" "%rb" "%rsrc"))
+         (wg (h90/wgmma-m64n128-ss nil "%fs" "%rddq" "%rddk" 0))
+         (mb (h90/mbar-wait "%rmb" "%rph" "%p1" "L_W")))
+    (and (check! "ptx85 header target sm_90a" (has? hdr ".target sm_90a"))
+         (check! "ptx85 header extern smem" (has? hdr ".extern .shared .align 1024 .b8 smem[];"))
+         (check! "tma-load-4d emits 4d bulk tensor load"
+                 (and (has? t4l "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes")
+                      (has? t4l "{0, %rh, %rq0, %rb}")))
+         (check! "tma-store-4d emits 4d bulk tensor store"
+                 (and (has? t4s "cp.async.bulk.tensor.4d.global.shared::cta.bulk_group")
+                      (has? t4s "{64, %rh, %rqwg, %rb}")))
+         (check! "wgmma m64n128 bf16 ss" (has? wg "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16"))
+         (check! "mbar-wait emits try_wait parity loop"
+                 (has? (h90/emit-lines (list mb)) "mbarrier.try_wait.parity.shared::cta.b64")))))
+
+;; Verifies emitted PTX modules and C11 overlay invariants.
+(def- check-emitted-ptx ((rms str) (s90 str) (ovl str)) -> bool
+  (and (check! "rms entry d8192" (has? rms ".visible .entry alien_hopper_res_rmsnorm_bf16_d8192("))
+       (check! "rms entry gen" (has? rms ".visible .entry alien_hopper_res_rmsnorm_bf16_gen("))
+       (check! "ggemm bf16 entry" (has? s90 ".visible .entry alien_hopper_ggemm_bf16_c1("))
+       (check! "ggemm fp8 entry" (has? s90 ".visible .entry alien_hopper_ggemm_fp8_c1("))
+       (check! "fa3 bf16 entry" (has? s90 ".visible .entry alien_hopper_fa3_bf16_s2q2("))
+       (check! "fa3 fp8 entry" (has? s90 ".visible .entry alien_hopper_fa3_fp8_bc128("))
+       (check! "all 14 TMA params use cvta.param.u64" (fx= (count-occ s90 "cvta.param.u64" 0 0) 14))
+       (check! "FA3 uses 4D TMA loads" (fx>= (count-occ s90 "cp.async.bulk.tensor.4d.shared::cluster.global" 0 0) 10))
+       (check! "FA3 uses 4D TMA stores" (fx>= (count-occ s90 "cp.async.bulk.tensor.4d.global.shared::cta.bulk_group" 0 0) 4))
+       (check! "FA3 uses min.NaN.f32" (fx>= (count-occ s90 "min.NaN.f32" 0 0) 500))
+       (check! "FA3 uses max.NaN.f32" (fx>= (count-occ s90 "max.NaN.f32" 0 0) 800))
+       (check! "zero non-NaN min.f32 in sm90a module" (fx= (count-occ s90 "min.f32" 0 0) 0))
+       (check! "zero non-NaN max.f32 in sm90a module" (fx= (count-occ s90 "max.f32" 0 0) 0))
+       (check! "zero bra.uni in rms module" (fx= (count-occ rms "bra.uni" 0 0) 0))
+       (check! "zero bra.uni in sm90a module" (fx= (count-occ s90 "bra.uni" 0 0) 0))
+       (check! "FA3 unsigned u32 work cursor (4 loops)" (fx= (count-occ s90 "setp.ge.u32 %p0, %rwidx, %rnwork" 0 0) 4))
+       (check! "GGEMM s64 my_m0 widening (2 entries)" (fx= (count-occ s90 "cvt.s64.s32 %rdmym0, %rm0" 0 0) 2))
+       (check! "FA3 rescale alpha overflow guard (4 sites)" (fx= (count-occ s90 "_A0:" 0 0) 4))
+       (check! "FA3 slow-path testp.infinite before mul.f32 (384/384 sites)"
+               (and (fx= (count-occ s90 "testp.infinite.f32" 0 0) 384)
+                    (fx= (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe0;\n  mul.f32 %fe0, %fe0, %fscl2e;" 0 0)
+                              (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe1;\n  mul.f32 %fe1, %fe1, %fscl2e;" 0 0)
+                                   (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe2;\n  mul.f32 %fe2, %fe2, %fscl2e;" 0 0)
+                                        (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe3;\n  mul.f32 %fe3, %fe3, %fscl2e;" 0 0)
+                                             (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe4;\n  mul.f32 %fe4, %fe4, %fscl2e;" 0 0)
+                                                  (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe5;\n  mul.f32 %fe5, %fe5, %fscl2e;" 0 0)
+                                                       (fx+ (count-occ s90 "testp.infinite.f32 %p1, %fe6;\n  mul.f32 %fe6, %fe6, %fscl2e;" 0 0)
+                                                            (count-occ s90 "testp.infinite.f32 %p1, %fe7;\n  mul.f32 %fe7, %fe7, %fscl2e;" 0 0))))))))
+                         384)))
+       (check! "FA3 wrapped barrier ring counters (8 wrap sites)" (fx= (count-occ s90 ", 12;\n  @%p0 mov.u32 %r" 0 0) 8))
+       (check! "C11 overlay exposes both PTX symbols"
+               (and (has? ovl "static const char RT_HOPPER_SOC_RMS_SM90A_PTX[]")
+                    (has? ovl "static const char RT_HOPPER_SOC_SM90A_PTX[]")))))
+
+;; Runs optional ptxas -arch=sm_90a -v 0-spill and 0-stack verification if PTXAS env or ptxas on PATH is present.
+(def- check-ptxas-optional ((dir str)) -> bool (!io !exec !fs !fs-ro !try)
+  (let ((ptxas (or (sh/getenv "PTXAS") (sh/which "ptxas"))))
+    (if (not (and (stringp ptxas) (fx> (len ptxas) 0)))
+      (progn (print "[SKIP] m30_hopper_sm90a_pure_aln_test: ptxas not found (set PTXAS or install CUDA)") t)
+      (let* ((r1 (sh/exec-cmd (list ptxas "-arch=sm_90a" "-v" "-O3"
+                                    (sh/path-join dir "rms_sm90a.ptx") "-o" (sh/path-join dir "rms.cubin")) nil))
+             (r2 (sh/exec-cmd (list ptxas "-arch=sm_90a" "-v" "-O3"
+                                    (sh/path-join dir "sm90a.ptx") "-o" (sh/path-join dir "sm90a.cubin")) nil))
+             (o1 (cat "\n" (at r1 1) (at r1 2)))
+             (o2 (cat "\n" (at r2 1) (at r2 2)))
+             (zero-line "\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+        (and (check! "ptxas rms_sm90a exit 0" (fx= (at r1 0) 0))
+             (check! "ptxas sm90a exit 0" (fx= (at r2 0) 0))
+             (check! "ptxas rms 2 entries 0 stack and 0 spills"
+                     (and (fx= (count-occ o1 zero-line 0 0) 2)
+                          (fx= (count-occ o1 "bytes stack frame" 0 0) 2)
+                          (fx= (count-occ o1 "bytes spill stores" 0 0) 2)
+                          (fx= (count-occ o1 "bytes spill loads" 0 0) 2)))
+             (check! "ptxas sm90a 4 entries 0 stack and 0 spills"
+                     (and (fx= (count-occ o2 zero-line 0 0) 4)
+                          (fx= (count-occ o2 "bytes stack frame" 0 0) 4)
+                          (fx= (count-occ o2 "bytes spill stores" 0 0) 4)
+                          (fx= (count-occ o2 "bytes spill loads" 0 0) 4)))
+             (progn (print "[PASS] ptxas -arch=sm_90a -v: 6/6 entries, 0 spills, 0 stack") t))))))
+
+;; Main entrypoint.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (check-isa-primitives)
+  (let* ((raw-ar (sh/getenv-or "ALIEN_RUN" "build/alien-run"))
+         (alien-run (if (and (fx> (len raw-ar) 0) (equal (sub raw-ar 0 1) "/"))
+                      raw-ar
+                      (sh/path-join (sh/cwd) raw-ar))))
+    (sh/with-temp-dir "m30_hsoc_"
+                      (lambda ((tmp str))
+                        (let* ((d1 (sh/path-join tmp "p1"))
+                               (d2 (sh/path-join tmp "p2"))
+                               (ov (sh/path-join tmp "overlay.c"))
+                               (r1 (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+                                                      "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-ptx" d1) nil))
+                               (r2 (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+                                                      "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-ptx" d2) nil))
+                               (rc (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+                                                      "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c" ov) nil)))
+                          (check! "emit-ptx run 1 exit 0" (fx= (at r1 0) 0))
+                          (check! "emit-ptx run 2 exit 0" (fx= (at r2 0) 0))
+                          (check! "emit-c exit 0" (fx= (at rc 0) 0))
+                          (let ((rms1 (sh/read-file-or (sh/path-join d1 "rms_sm90a.ptx") ""))
+                                (rms2 (sh/read-file-or (sh/path-join d2 "rms_sm90a.ptx") ""))
+                                (s901 (sh/read-file-or (sh/path-join d1 "sm90a.ptx") ""))
+                                (s902 (sh/read-file-or (sh/path-join d2 "sm90a.ptx") ""))
+                                (ovl (sh/read-file-or ov "")))
+                            (check! "rms_sm90a non-empty" (fx> (len rms1) 1000))
+                            (check! "sm90a non-empty" (fx> (len s901) 10000))
+                            (check! "rms_sm90a deterministic" (equal rms1 rms2))
+                            (check! "sm90a deterministic" (equal s901 s902))
+                            (check-emitted-ptx rms1 s901 ovl)
+                            (check-ptxas-optional d1)
+                            (let ((cc-bin (sh/which "cc"))
+                                  (make-bin (sh/which "make")))
+                              (if (not (and (stringp cc-bin) (stringp make-bin)))
+                                (print "[SKIP] m30_hopper_sm90a_pure_aln_test: cc or make not found")
+                                (let* ((rt (sh/exec-cmd (list make-bin "-C" "ext/ml"
+                                                              (cat "ALIEN_RUN=" alien-run)
+                                                              "test-hopper-soc") nil))
+                                       (out (cat (at rt 1) (at rt 2))))
+                                  (check! (cat "test-hopper-soc failed: " out)
+                                          (and (fx= (at rt 0) 0)
+                                               (not (has? out "[SKIP]"))
+                                               (has? out "[PASS] test_rt_hopper_soc ALL PASSED"))))))
+                            (print "M30_HOPPER_SM90A_PURE_ALN_OK")
+                            0))))))

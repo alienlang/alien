@@ -1,7 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
-.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-host
+.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host
 
-test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma
+test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.
 test-bmm-ex:
@@ -46,18 +46,35 @@ test-pinned-async-lt:
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_pinned_async_lt" -pthread -ldl -lm $(LDLIBS); \
 	"$$d/test_rt_pinned_async_lt" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cuda.log"
 
+ALIEN_RUN ?= ../../build/alien-run
+
 test-sm90a-wgmma:
 	@set -eu; \
 	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
 		printf '[SKIP] sm90a-wgmma: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] sm90a-wgmma mock CUDA requires Linux\n'; exit 0; fi; \
+	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
+	"$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_sm90a_wgmma.c \
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_sm90a_wgmma" -pthread -ldl -lm $(LDLIBS); \
 	"$$d/test_rt_sm90a_wgmma" "$$d/mock_libcuda.so"
+
+test-hopper-soc:
+	@set -eu; \
+	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
+		printf '[SKIP] hopper-soc: %s not found\n' '$(firstword $(CC))'; exit 0; \
+	fi; \
+	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] hopper-soc: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
+	"$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
+	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
+		test_rt_hopper_soc.c rt_cuda_hopper_soc.c -o "$$d/test_rt_hopper_soc" -pthread -ldl -lm $(LDLIBS); \
+	"$$d/test_rt_hopper_soc"

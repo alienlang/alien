@@ -877,6 +877,11 @@ static void ffi_fork_drop_abandoned_ctxs(void) {
             rt_session_scratch_free(st);
             rt_async_ckpt_fork_drop(st);
             rt_session_ext_states_free_host(st);
+            rt_hopper_soc_rms_clear_host(st);
+            free(st->cu.sm90a_wgmma);
+            st->cu.sm90a_wgmma = NULL;
+            st->cu.sm90a_wgmma_free = NULL;
+            st->cu.sm90a_tried = false;
             free(st->ext_defers);
             free(st->pool.core);
             if (st->dir_fd >= 0) close(st->dir_fd);
@@ -18942,7 +18947,175 @@ static void *st_ackpt_idle_release_worker(void *varg) {
     return NULL;
 }
 
+static CUresult st_hsoc_fake_tmap(void *m, int dt, uint32_t rank, void *addr,
+                                  const uint64_t *gd, const uint64_t *gs, const uint32_t *bx,
+                                  const uint32_t *es, int il, int sw, int l2, int oob) {
+    (void)dt; (void)rank; (void)addr; (void)gd; (void)gs; (void)bx; (void)es;
+    (void)il; (void)sw; (void)l2; (void)oob;
+    memset(m, 0, 128u);
+    return CUDA_SUCCESS;
+}
+static CUresult g_st_hsoc_launch_rc = CUDA_SUCCESS;
+static int g_st_hsoc_launch_n = 0;
+static CUresult st_hsoc_fake_launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz,
+                                    unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                                    CUstream s, void **args, void **ex) {
+    (void)fn; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)smem; (void)s; (void)args; (void)ex;
+    g_st_hsoc_launch_n++;
+    return g_st_hsoc_launch_rc;
+}
+static int g_st_ab_wgmma_freed = 0;
+static void st_hsoc_ab_wgmma_free_cb(void *vp_st, void *vp_ctx) {
+    (void)vp_st;
+    g_st_ab_wgmma_freed++;
+    free(vp_ctx);
+}
+static void st_hsoc_attach_wgmma(RtState *rf) {
+    rf->cu.sm90a_wgmma = calloc(1, 64);
+    rf->cu.hsoc_rms_state = 1;
+}
+
+static CUresult st_hsoc_fake_cap_fail(CUstream s, int *status) {
+    (void)s; (void)status;
+    return (CUresult)700;
+}
+
+static void st_hopper_soc_whitebox_guards(void) {
+    RtState *st = (RtState *)calloc(1, sizeof(*st));
+    st_check(st != NULL, "hsoc wb: alloc RtState");
+    if (!st) return;
+    st->is_cuda = true;
+    st->cu.loaded = true;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_90");
+    st->cu.stream = (CUstream)(uintptr_t)0x7777u;
+    st->cu.cuLaunchKernel = st_hsoc_fake_launch;
+    RtSm90WgmmaState ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.initialized = true;
+    ws.has_sm90a = true;
+    ws.num_sms = 132;
+    ws.fn_tmap_encode = st_hsoc_fake_tmap;
+    ws.fn_attn_90a[0][1] = (CUfunction)(uintptr_t)0x1111u;
+    ws.fn_attn_90a[1][1] = (CUfunction)(uintptr_t)0x2222u;
+    st->cu.sm90a_wgmma = &ws;
+
+    /* Prepare 6 fake CUDA slots for rt_cuda_flash_fwd / rt_cuda_flash_train_fwd / FLASH_ATTN_FP8_FWD(bshd). */
+    RtSlot slots[6];
+    memset(slots, 0, sizeof(slots));
+    for (int i = 0; i < 6; ++i) {
+        slots[i].in_use = true;
+        slots[i].is_cuda = true;
+        slots[i].dtype = (i < 3) ? DT_BF16 : ((i == 3) ? DT_BF16 : DT_F32);
+        slots[i].numel = 256 * 128;
+        slots[i].nbytes = (size_t)slots[i].numel * 2u;
+        slots[i].dev_ptr = (CUdeviceptr)(0x1000000ULL + (uint64_t)i * 0x100000ULL);
+    }
+    RtSlot *s_arr[RT_FLASH_NSLOTS] = {0};
+    s_arr[RT_FLASH_Q] = &slots[0]; s_arr[RT_FLASH_K] = &slots[1]; s_arr[RT_FLASH_V] = &slots[2];
+    s_arr[RT_FLASH_O] = &slots[3]; s_arr[RT_FLASH_LSE] = &slots[4]; s_arr[RT_FLASH_NORM] = &slots[5];
+    RtFlashShape sh = { .b = 1, .hq = 1, .hkv = 1, .sq = 128, .sk = 128, .d = 128, .causal = 0, .bshd = true, .scale = 0.088388f };
+    char ec[64] = {0}, eb[256] = {0};
+
+    /* 1. rt_cuda_flash_fwd & rt_cuda_flash_train_fwd: mid-capture launch failure (!= EINVAL) MUST mark capture failed and return false
+     *    without falling through to a second launch. */
+    st->cu.is_capturing = true;
+    st->cu.capturing_gid = 1;
+    st->cgraphs[1].failed_capture = false;
+    g_st_hsoc_launch_rc = (CUresult)700;
+    g_st_hsoc_launch_n = 0;
+    eb[0] = '\0';
+    bool ok_fwd = rt_cuda_flash_fwd(st, s_arr, sh, ec, eb, sizeof(eb));
+    st_check(!ok_fwd && st->cgraphs[1].failed_capture && strcmp(ec, "ERR_CUDA") == 0 &&
+             strstr(eb, "sm90a forward") != NULL && g_st_hsoc_launch_n == 1,
+             "hsoc wb: rt_cuda_flash_fwd fails closed and marks capture failed on sm90a launch error");
+
+    st->cgraphs[1].failed_capture = false;
+    ec[0] = '\0'; eb[0] = '\0';
+    g_st_hsoc_launch_n = 0;
+    bool ok_tr = rt_cuda_flash_train_fwd(st, s_arr, sh, ec, eb, sizeof(eb));
+    st_check(!ok_tr && st->cgraphs[1].failed_capture && strcmp(ec, "ERR_CUDA") == 0 &&
+             strstr(eb, "sm90a training forward") != NULL && g_st_hsoc_launch_n == 1,
+             "hsoc wb: rt_cuda_flash_train_fwd fails closed and marks capture failed on sm90a launch error");
+
+    /* 2. rt_cuda_flash_train_fwd: causal with sq != sk must NOT hit sm90a_wgmma (falls through to train fn lookup -> fails cleanly). */
+    st->cu.is_capturing = false;
+    st->cu.capturing_gid = 0;
+    st->cgraphs[1].failed_capture = false;
+    g_st_hsoc_launch_rc = CUDA_SUCCESS;
+    g_st_hsoc_launch_n = 0;
+    RtFlashShape sh_mis = sh;
+    sh_mis.causal = 1; sh_mis.sq = 256; sh_mis.sk = 128;
+    (void)rt_cuda_flash_train_fwd(st, s_arr, sh_mis, ec, eb, sizeof(eb));
+    st_check(g_st_hsoc_launch_n == 0, "hsoc wb: rt_cuda_flash_train_fwd skips sm90a_wgmma when causal && sq != sk");
+
+    /* 3. FLASH_ATTN_FP8_FWD(bshd): readonly output, NULL dev_ptr, capture-query fault poison, and flash_delta_ready clear. */
+    st->handle_seed = 0;
+    for (int i = 1; i <= 5; ++i) {
+        RtSlot *sl = &st->slots[i];
+        memset(sl, 0, sizeof(*sl));
+        sl->in_use = true;
+        sl->gen = 1;
+        sl->is_cuda = true;
+        sl->dtype = (i <= 3) ? DT_U8 : ((i == 4) ? DT_BF16 : DT_F32);
+        sl->numel = (i == 5) ? 128 : (128 * 128);
+        sl->nbytes = (size_t)sl->numel * rt_dtype_size(sl->dtype);
+        sl->dev_ptr = (CUdeviceptr)(0x2000000ULL + (uint64_t)i * 0x100000ULL);
+        sl->flash_delta_ready = 2u;
+    }
+    char h1[32], h2[32], h3[32], h4[32], h5[32];
+    snprintf(h1, sizeof(h1), "%" PRIu64, rt_make_handle(1, 1));
+    snprintf(h2, sizeof(h2), "%" PRIu64, rt_make_handle(2, 1));
+    snprintf(h3, sizeof(h3), "%" PRIu64, rt_make_handle(3, 1));
+    snprintf(h4, sizeof(h4), "%" PRIu64, rt_make_handle(4, 1));
+    snprintf(h5, sizeof(h5), "%" PRIu64, rt_make_handle(5, 1));
+    char *argv_bshd[15] = { h1, h2, h3, h4, h5, "1", "1", "1", "128", "128", "128", "0.088388", "1.0", "0", "bshd" };
+
+    /* 3a. Readonly O and readonly LSE rejected as ERR_INVALID_ARG. */
+    st->slots[4].is_readonly = true;
+    ec[0] = '\0';
+    st_check(rt_flash_b128_fp8_fwd_verb(st, argv_bshd, 15, ec, eb, sizeof(eb)) == -1 && strcmp(ec, "ERR_INVALID_ARG") == 0,
+             "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects readonly O");
+    st->slots[4].is_readonly = false;
+    st->slots[5].is_readonly = true;
+    ec[0] = '\0';
+    st_check(rt_flash_b128_fp8_fwd_verb(st, argv_bshd, 15, ec, eb, sizeof(eb)) == -1 && strcmp(ec, "ERR_INVALID_ARG") == 0,
+             "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects readonly LSE");
+    st->slots[5].is_readonly = false;
+
+    /* 3b. NULL dev_ptr on each operand rejected as ERR_INVALID_ARG. */
+    for (int i = 1; i <= 5; ++i) {
+        CUdeviceptr saved = st->slots[i].dev_ptr;
+        st->slots[i].dev_ptr = 0;
+        ec[0] = '\0';
+        st_check(rt_flash_b128_fp8_fwd_verb(st, argv_bshd, 15, ec, eb, sizeof(eb)) == -1 && strcmp(ec, "ERR_INVALID_ARG") == 0,
+                 "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects NULL dev_ptr");
+        st->slots[i].dev_ptr = saved;
+    }
+
+    /* 3c. Healthy bshd launch clears flash_delta_ready on both O and LSE. */
+    g_st_hsoc_launch_rc = CUDA_SUCCESS;
+    g_st_hsoc_launch_n = 0;
+    st_check(rt_flash_b128_fp8_fwd_verb(st, argv_bshd, 15, ec, eb, sizeof(eb)) == 1 &&
+             g_st_hsoc_launch_n == 1 && st->slots[4].flash_delta_ready == 0u && st->slots[5].flash_delta_ready == 0u,
+             "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) clears flash_delta_ready on O and LSE");
+
+    /* 3d. Capture-query fault when !sm90a_wgmma poisons session and returns ERR_SESSION_POISONED (never ERR_CAPTURE). */
+    st->cu.sm90a_wgmma = NULL;
+    st->cu.cuStreamIsCapturing = st_hsoc_fake_cap_fail;
+    st->poisoned = false;
+    ec[0] = '\0';
+    st_check(rt_flash_b128_fp8_fwd_verb(st, argv_bshd, 15, ec, eb, sizeof(eb)) == -1 &&
+             st->poisoned && strcmp(ec, "ERR_SESSION_POISONED") == 0,
+             "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) poisons session on capture-query fault");
+
+    if (st->flash_b128_teardown) st->flash_b128_teardown(st);
+    free(st);
+}
+
 static void st_multi_session_ext_ownership_cpu(void) {
+    st_hopper_soc_whitebox_guards();
     /* 0. Fork-safety pins BEFORE spawning threads: verify rt_async_ckpt_fork_check_busy
      *    (both writer_busy and locked-mutex trylock arms) and fork-child host cleanup
      *    (rt_async_ckpt_fork_drop + rt_session_ext_states_free_host, LSan-checked in child). */
@@ -18981,9 +19154,12 @@ static void st_multi_session_ext_ownership_cpu(void) {
         }
         st_check(busy_fork_ok, "ext-own cpu fork: writer_busy triggers FFI_FORK_UNUSABLE");
 
-        /* 0b. Idle fork child drops inherited ackpt_state & ext states without leaking (exit(0) runs LSan). */
+        /* 0b. Idle fork child drops inherited ackpt_state, ext states, and sm90a_wgmma without leaking (exit(0) runs LSan). */
         bool drop_fork_ok = false;
         if (prep_ok) {
+            ffi_lock();
+            st_hsoc_attach_wgmma(rf);
+            ffi_unlock();
             fflush(stdout); fflush(stderr);
             pid_t pid = fork();
             if (pid == 0) {
@@ -18992,12 +19168,46 @@ static void st_multi_session_ext_ownership_cpu(void) {
                 int rc = (c != NULL && alien_ml_ffi_destroy(c) == RT_FFI_OK) ? 0 : 1;
                 exit(rc);
             }
+            ffi_lock();
+            free(rf->cu.sm90a_wgmma);
+            rf->cu.sm90a_wgmma = NULL;
+            rf->cu.hsoc_rms_state = 0;
+            ffi_unlock();
             if (pid > 0) {
                 int w = st_wait_child(pid);
                 drop_fork_ok = WIFEXITED(w) && WEXITSTATUS(w) == 0;
             }
         }
-        st_check(drop_fork_ok, "ext-own cpu fork: idle child drops inherited ackpt & ext states with 0 leaks");
+        st_check(drop_fork_ok, "ext-own cpu fork: idle child drops inherited ackpt, ext & sm90a_wgmma states with 0 leaks");
+
+        /* 0b2. Abandoned CUDA shutdown (!loaded) must still free sm90a_wgmma & clear hsoc_rms_* with 0 leaks. */
+        {
+            RtState *ab_st = (RtState *)calloc(1, sizeof(*ab_st));
+            bool ab_ok = (ab_st != NULL);
+            if (ab_st) {
+                ab_st->is_cuda = true;
+                ab_st->cu.loaded = false;
+                ab_st->cu.hsoc_rms_mod = (CUmodule)(uintptr_t)0x9001u;
+                ab_st->cu.hsoc_rms_d8192 = (CUfunction)(uintptr_t)0x9002u;
+                ab_st->cu.hsoc_rms_gen = (CUfunction)(uintptr_t)0x9003u;
+                ab_st->cu.hsoc_rms_state = 1;
+                RtSm90WgmmaState *ab_ws = (RtSm90WgmmaState *)calloc(1, sizeof(*ab_ws));
+                if (!ab_ws) ab_ok = false;
+                ab_st->cu.sm90a_wgmma = ab_ws;
+                ab_st->cu.sm90a_wgmma_free = st_hsoc_ab_wgmma_free_cb;
+                ab_st->cu.sm90a_tried = true;
+                g_st_ab_wgmma_freed = 0;
+                ab_st->cu.dl_handle = dlopen(NULL, RTLD_LAZY);
+                rt_cuda_shutdown(ab_st);
+                ab_ok = ab_ok && g_st_ab_wgmma_freed == 1 &&
+                        ab_st->cu.sm90a_wgmma == NULL && ab_st->cu.sm90a_wgmma_free == NULL &&
+                        !ab_st->cu.sm90a_tried && ab_st->cu.hsoc_rms_mod == NULL &&
+                        ab_st->cu.hsoc_rms_d8192 == NULL && ab_st->cu.hsoc_rms_gen == NULL &&
+                        ab_st->cu.hsoc_rms_state == 0;
+                free(ab_st);
+            }
+            st_check(ab_ok, "ext-own cpu: abandoned rt_cuda_shutdown frees sm90a_wgmma and clears hsoc_rms state");
+        }
 
         /* 0c. Locked-mutex trylock arm: another thread holds A->mu across fork() (matching the writer thread);
          *     fork child must reset A->mu and mark FFI_FORK_UNUSABLE without inverting g_ffi_mu -> A->mu. */

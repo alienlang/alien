@@ -56,10 +56,6 @@ typedef struct {
 } RtState;
 #define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1
 static inline bool rt_cublas_defer_stuck_handle(void *h) { (void)h; return true; }
-static inline int rt_cuda_capture_state(const RtState *st) {
-    return (st && (st->cu.is_capturing || st->cu.capture_stuck)) ? 1 : 0;
-}
-static inline void rt_cgraph_mark_failed(RtState *st) { (void)st; }
 #include "rt_cuda_sm90a_wgmma.h"
 
 #define CHECK(cond)                                                                     \
@@ -1066,16 +1062,16 @@ static void test_dense_bshd_attn_host_guards(void) {
     /* 1. nwork = B * H * qt128 = 1024 * 256 * 16384 = 2^32 (wraps r_nwork to 0 on base!) */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1024, 2097152, 128, 256, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1024, 2097152, 128, 256, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
 
     /* 1b. Reachable r_nwork wrap: H = H_kv = 256, Sq = 2^31-1 -> nwork = 256 * 2^24 = 2^32 (HEAD^ accepted it; case 1 is
      * already rejected by the B*Sq bound on both sides), and the nwork = 2^31 - 128 boundary must still reach TMA. */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1, 2147483647LL, 128, 256, 256, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 2147483647LL, 128, 256, 256, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            2, 1073741823LL, 128, 128, 128, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            2, 1073741823LL, 128, 128, 128, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
     (void)rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
                                             1, 2147483520LL, 128, 128, 128, 0.08838835f, 0);
@@ -1084,33 +1080,33 @@ static void test_dense_bshd_attn_host_guards(void) {
     /* 1c. Each int32 product bound on its own: B*Sq = 2^31 and B*Sk = 2^31 with everything else valid. */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1, 2147483648LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 2147483648LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1, 128, 2147483648LL, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 2147483648LL, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
 
     /* 2. B * Sq signed int64 overflow UB on base */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            10000000000LL, 10000000000LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            10000000000LL, 10000000000LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
 
     /* 3. Non-finite eff_scale (NaN / +Inf) */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1, 128, 128, 8, 1, NAN, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 128, 8, 1, NAN, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
-                                            1, 128, 128, 8, 1, INFINITY, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 128, 8, 1, INFINITY, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
 
     /* 4. Misaligned out (odd), lse (2B), norm (4B, needs 8B for st.global.cs.v2.f32) */
     g_dense_tmap_calls = 0;
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out + 1, lse, norm,
-                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse + 2, norm,
-                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm + 4,
-                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_INELIGIBLE);
     CHECK(g_dense_tmap_calls == 0);
 
     /* 5. Valid control reaches TMA encoding */
@@ -1363,6 +1359,71 @@ static void test_mock_fp8_rpc_aliasing(const char *mock_cuda_path) {
     printf("[PASS] Mock CUDA FP8_LT_GEMM, FP8_QUANT_BF16, FP8_SWIGLU_BF16 & FP8_RESIDUAL_RMSNORM_BF16 byte-range & scale aliasing checks\n");
 }
 
+/* Regression: FLASH_ATTN_FP8_FWD(bshd) must report ERR_NO_CUDA on CPU sessions and poison on capture-query fault. */
+static void test_flash_fp8_bshd_guards(const char *mock_cuda_path) {
+    char cmd[256], resp[512];
+    uint64_t out_n = 0;
+
+    /* 1. CPU session: must report ERR_NO_CUDA (never ERR_INVALID_ARG). */
+    RtFfiState *sc = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    CHECK(sc != NULL);
+    uint64_t cq = up_zeros(sc, RT_FFI_U8, 128 * 128, 1);
+    uint64_t ck = up_zeros(sc, RT_FFI_U8, 128 * 128, 1);
+    uint64_t cv = up_zeros(sc, RT_FFI_U8, 128 * 128, 1);
+    uint64_t co = up_zeros(sc, RT_FFI_BF16, 128 * 128, 2);
+    snprintf(cmd, sizeof(cmd), "V1 1 FLASH_ATTN_FP8_FWD %llu %llu %llu %llu 0 1 1 1 128 128 128 0.088388 1.0 0 bshd",
+             (unsigned long long)cq, (unsigned long long)ck, (unsigned long long)cv, (unsigned long long)co);
+    CHECK(alien_ml_ffi_rpc(sc, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 1 0 ERR_NO_CUDA") != NULL);
+    CHECK(alien_ml_ffi_destroy(sc) == RT_FFI_OK);
+
+    /* 2. Mock CUDA sm_90: aliasing o/q rejected as ERR_INVALID_ARG; Sk<128 or causal Sq!=Sk rejected as ERR_UNSUPPORTED. */
+    setenv("ALIEN_ML_ALLOW_MOCK", "1", 1);
+    setenv("ALIEN_ML_CUDA_LIB", mock_cuda_path, 1);
+    setenv("ALIEN_ML_MOCK_CC_MAJOR", "9", 1);
+    setenv("ALIEN_ML_MOCK_CC_MINOR", "0", 1);
+    RtFfiState *sg = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    CHECK(sg != NULL);
+    uint64_t gq = up_zeros(sg, RT_FFI_U8, 256 * 128, 1);
+    uint64_t gk = up_zeros(sg, RT_FFI_U8, 256 * 128, 1);
+    uint64_t gv = up_zeros(sg, RT_FFI_U8, 256 * 128, 1);
+    uint64_t go = up_zeros(sg, RT_FFI_BF16, 256 * 128, 2);
+    RtFfiTensorView vq;
+    CHECK(alien_ml_ffi_tensor_view(sg, gq, &vq) == RT_FFI_OK);
+    uint64_t go_alias_q = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(sg, RT_FFI_BF16, vq.dev_ptr, 128 * 128, &go_alias_q) == RT_FFI_OK);
+    snprintf(cmd, sizeof(cmd), "V1 2 FLASH_ATTN_FP8_FWD %llu %llu %llu %llu 0 1 1 1 128 128 128 0.088388 1.0 0 bshd",
+             (unsigned long long)gq, (unsigned long long)gk, (unsigned long long)gv, (unsigned long long)go_alias_q);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(sg, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 2 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 3 FLASH_ATTN_FP8_FWD %llu %llu %llu %llu 0 1 1 1 128 64 128 0.088388 1.0 0 bshd",
+             (unsigned long long)gq, (unsigned long long)gk, (unsigned long long)gv, (unsigned long long)go);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(sg, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 3 0 ERR_UNSUPPORTED") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 4 FLASH_ATTN_FP8_FWD %llu %llu %llu %llu 0 1 1 1 256 128 128 0.088388 1.0 1 bshd",
+             (unsigned long long)gq, (unsigned long long)gk, (unsigned long long)gv, (unsigned long long)go);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(sg, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 4 0 ERR_UNSUPPORTED") != NULL);
+    CHECK(alien_ml_ffi_free(sg, go_alias_q) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(sg, gq) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(sg, gk) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(sg, gv) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(sg, go) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_destroy(sg) == RT_FFI_OK);
+    unsetenv("ALIEN_ML_MOCK_CC_MAJOR");
+    unsetenv("ALIEN_ML_MOCK_CC_MINOR");
+    unsetenv("ALIEN_ML_CUDA_LIB");
+    unsetenv("ALIEN_ML_ALLOW_MOCK");
+    printf("[PASS] FLASH_ATTN_FP8_FWD(bshd) CPU ERR_NO_CUDA & mock-CUDA guards\n");
+}
+
 int main(int argc, char **argv) {
     RtFfiState *st = alien_ml_ffi_create("cpu", 2);
     CHECK(st != NULL);
@@ -1383,6 +1444,7 @@ int main(int argc, char **argv) {
         run_mock_arch_scenario(argv[1], "9", "0", "1",  true,  "cc=9.0 Hopper + ENABLE_SM90A=1 -> sm_90a WGMMA+TMA");
         test_mock_live_graph_teardown_order(argv[1]);
         test_mock_fp8_rpc_aliasing(argv[1]);
+        test_flash_fp8_bshd_guards(argv[1]);
     } else {
         printf("[SKIP] Mock CUDA WGMMA checks: no mock_libcuda.so argument provided\n");
     }

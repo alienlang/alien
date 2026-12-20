@@ -30,6 +30,9 @@
 #ifndef RT_SM90_CUDA_EINVAL
 #define RT_SM90_CUDA_EINVAL ((CUresult)1)
 #endif
+#ifndef RT_SM90_CUDA_INELIGIBLE
+#define RT_SM90_CUDA_INELIGIBLE ((CUresult)-1)
+#endif
 
 /* Exact CUDA 12.x CUtensorMap ABI (128 bytes, 64B-aligned) verified against cuda.h. */
 typedef struct __attribute__((aligned(64))) {
@@ -90859,12 +90862,18 @@ static inline int rt_fb_attn_smem(bool native_fp8, int head_dim) {
 
 static inline void rt_cuda_sm90a_wgmma_free(RtState *st, RtSm90WgmmaState *ws) {
     if (!ws) return;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     {
         CUmodule defer_mod = NULL;
         rt_hopper_soc_90a_free_ex(st, &ws->hsoc, &defer_mod);
+#if defined(RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE)
         if (defer_mod) (void)rt_cublas_defer_stuck_handle((void *)defer_mod);
+#elif !defined(RT_STANDALONE_TEST_NO_CUBLAS_DEFER)
+#error "rt_cublas.h must be included before rt_cuda_sm90a_wgmma.h"
+#else
+        (void)defer_mod;
+#endif
     }
-    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     if (st && st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
         if (ws->mod_sm90a) (void)st->cu.cuModuleUnload(ws->mod_sm90a);
         if (ws->mod_fb) (void)st->cu.cuModuleUnload(ws->mod_fb);
@@ -90876,17 +90885,24 @@ static inline void rt_cuda_sm90a_wgmma_free(RtState *st, RtSm90WgmmaState *ws) {
 #error "rt_cublas.h must be included before rt_cuda_sm90a_wgmma.h"
 #endif
     }
-    if (ws->cu_lib) dlclose(ws->cu_lib);
+    if (ws->cu_lib) {
+#if defined(RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE)
+        if (cap_blocked) (void)rt_cublas_defer_stuck_handle(ws->cu_lib);
+        else dlclose(ws->cu_lib);
+#else
+        if (!cap_blocked) dlclose(ws->cu_lib);
+#endif
+    }
     memset(ws, 0, sizeof(*ws));
 }
 
 /* Initialize once BEFORE CGRAPH_BEGIN. */
 static inline bool rt_cuda_sm90a_wgmma_init(RtState *st, RtSm90WgmmaState *ws, char *errbuf, size_t errsz) {
-    if (!st || !ws || !st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) {
+    if (!st || !ws || !st->cu.loaded || st->poisoned || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) {
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "sm90a_wgmma: CUDA driver not initialized");
         return false;
     }
-    if (st->cu.is_capturing) {
+    if (st->cu.is_capturing || st->cu.capture_stuck) {
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "sm90a_wgmma: call init before CGRAPH_BEGIN");
         return false;
     }
@@ -91081,23 +91097,37 @@ static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fwd(
     int64_t B, int64_t Sq, int64_t Sk, int64_t H, int64_t H_kv,
     float eff_scale, int causal
 ) {
-    if (!st || !ws || !ws->initialized || !ws->has_sm90a || !q || !k || !v || !out ||
+    if (!st || !ws || !ws->initialized || !ws->has_sm90a || !ws->fn_tmap_encode || !q || !k || !v || !out ||
         B <= 0 || Sq <= 0 || Sk <= 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 ||
         !isfinite(eff_scale) || !isfinite(eff_scale * 1.44269504089f) ||
         (((uint64_t)q | (uint64_t)k | (uint64_t)v) & 15ULL) != 0ULL ||
         (((uint64_t)out) & 1ULL) != 0ULL ||
         (((uint64_t)lse_or_zero) & 3ULL) != 0ULL ||
         (((uint64_t)norm_or_zero) & 7ULL) != 0ULL)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     if (Sq > 0x7FFFFFFFLL / B || Sk > 0x7FFFFFFFLL / B ||
         B > 65535LL / H_kv || H > 0x7FFFFFFFLL / B)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     int64_t total_q = B * Sq, total_k = B * Sk;
     int64_t qt128 = (Sq + 127) / 128;
     int64_t g_gqa = H / H_kv;
     int64_t bh = B * H;
     if (qt128 > 0x7FFFFFFFLL / g_gqa || qt128 > 0x7FFFFFFFLL / bh)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
+    int32_t m_i32 = causal ? 1 : 0;
+    int64_t nwork = bh * qt128;
+    int64_t sms = (ws->num_sms > 0) ? (int64_t)ws->num_sms : 132LL;
+    unsigned int gx_pers = (unsigned int)((nwork < sms) ? nwork : sms);
+    bool tma4_ok = ((uint64_t)Sq <= (((1ULL << 40) - 1ULL) / 256ULL) / (uint64_t)H) &&
+                   ((uint64_t)Sk <= (((1ULL << 40) - 1ULL) / 256ULL) / (uint64_t)H_kv);
+    bool legacy3d_safe = (B == 1) || (((Sk & 127LL) == 0LL) && ((Sq & 63LL) == 0LL));
+    if (tma4_ok && ws->hsoc.ready && ws->hsoc.fn_fa3_bf16_s2q2 && rt_hopper_soc_fa3_enabled() && eff_scale > 0.0f &&
+        !(causal && Sq != Sk) && Sq >= 128 && Sk >= 128 && (Sk <= 4096 || !legacy3d_safe)) {
+        return rt_hopper_soc_fa3_4d_dispatch(st, &ws->hsoc, ws->fn_tmap_encode, false,
+                                             q, k, v, out, lse_or_zero, norm_or_zero,
+                                             B, Sq, Sk, H, H_kv, eff_scale, 1.0f, m_i32, gx_pers);
+    }
+    if (!legacy3d_safe) return RT_SM90_CUDA_INELIGIBLE;
     uint64_t gdim_q[3] = { 128ULL, (uint64_t)H, (uint64_t)total_q };
     uint64_t gstr_q[2] = { 256ULL, 256ULL * (uint64_t)H };
     uint64_t gdim_k[3] = { 128ULL, (uint64_t)H_kv, (uint64_t)total_k };
@@ -91112,34 +91142,14 @@ static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fwd(
                            RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS ||
         ws->fn_tmap_encode(&tmv, RT_TMAP_DT_BFLOAT16, 3u, (void *)(uintptr_t)v, gdim_k, gstr_k, box_kv, estr,
                            RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     CUdeviceptr zero_cuq = 0;
     float out_scale = 1.0f;
-    int32_t m_i32 = causal ? 1 : 0;
     unsigned int smem = (unsigned int)rt_sm90_attn_smem(false, 128);
-    int64_t nwork = bh * qt128;
-    int64_t sms = (ws->num_sms > 0) ? (int64_t)ws->num_sms : 132LL;
-    unsigned int gx_pers = (unsigned int)((nwork < sms) ? nwork : sms);
     void *args[] = {
         &tmq, &tmk, &tmv, &zero_cuq, &norm_or_zero, &out, &lse_or_zero,
         &B, &total_q, &total_k, &H, &H_kv, &eff_scale, &out_scale, &m_i32
     };
-    if (ws->hsoc.ready && ws->hsoc.fn_fa3_bf16_s2q2 && rt_hopper_soc_fa3_enabled() && eff_scale > 0.0f &&
-        !(causal && Sq != Sk) && Sq >= 128 && Sk >= 128 && Sk <= 4096) {
-        RtCuTensorMap tmo;
-        int32_t use_tma_o = 0;
-        if ((((uint64_t)out) & 15ULL) == 0ULL && (Sq & 63LL) == 0LL &&
-            ws->fn_tmap_encode(&tmo, RT_TMAP_DT_BFLOAT16, 3u, (void *)(uintptr_t)out, gdim_q, gstr_q, box_q, estr,
-                               RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) == CUDA_SUCCESS) {
-            use_tma_o = 1;
-        } else {
-            memset(&tmo, 0, sizeof(tmo));
-        }
-        return rt_hopper_soc_fa3_bf16_launch(
-            st, &ws->hsoc, &tmq, &tmk, &tmv, &tmo, out, lse_or_zero, norm_or_zero,
-            (int32_t)B, (int32_t)Sq, (int32_t)Sk, (int32_t)H, (int32_t)H_kv,
-            eff_scale, m_i32, use_tma_o, gx_pers);
-    }
     CUresult lcr = st->cu.cuLaunchKernel(ws->fn_attn_90a[0][1], gx_pers, 1u, 1u,
                                          384u, 1u, 1u, smem, st->cu.stream, args, NULL);
     if (lcr == CUDA_SUCCESS) st->cu.legacy_fa3_bf16_launches++;
@@ -91153,56 +91163,49 @@ static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fp8_fwd(
     int64_t B, int64_t Sq, int64_t Sk, int64_t H, int64_t H_kv,
     float eff_scale, float out_scale, bool causal
 ) {
-    if (!st || !ws || !ws->initialized || !ws->has_sm90a ||
+    if (!st || !ws || !ws->initialized || !ws->has_sm90a || !ws->fn_tmap_encode ||
         !q || !k || !v || !out || B <= 0 || Sq < 128 || Sk < 128 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 ||
         !isfinite(eff_scale) || !(eff_scale > 0.0f) || !isfinite(eff_scale * 1.44269504089f) ||
         !isfinite(out_scale) || (causal && Sq != Sk) ||
         (((uint64_t)q | (uint64_t)k | (uint64_t)v) & 15ULL) != 0ULL ||
         (((uint64_t)out) & 1ULL) != 0ULL || (((uint64_t)lse_or_zero) & 3ULL) != 0ULL)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     if (Sq > 0x7FFFFFFFLL / B || Sk > 0x7FFFFFFFLL / B ||
         B > 65535LL / H_kv || H > 0x7FFFFFFFLL / B)
-        return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     int64_t total_q = B * Sq, total_k = B * Sk;
     int64_t qt128 = (Sq + 127) / 128;
     int64_t bh = B * H;
     int64_t g_gqa = H / H_kv;
-    if (qt128 > 0x7FFFFFFFLL / bh || qt128 > 0x7FFFFFFFLL / g_gqa) return RT_SM90_CUDA_EINVAL;
+    if (qt128 > 0x7FFFFFFFLL / bh || qt128 > 0x7FFFFFFFLL / g_gqa) return RT_SM90_CUDA_INELIGIBLE;
+    int32_t c32 = causal ? 1 : 0;
+    int64_t nwork = bh * qt128;
+    int64_t sms = (ws->num_sms > 0) ? (int64_t)ws->num_sms : 132LL;
+    unsigned int gx_pers = (unsigned int)((nwork < sms) ? nwork : sms);
+    bool tma4_ok = ((uint64_t)Sq <= (((1ULL << 40) - 1ULL) / 256ULL) / (uint64_t)H) &&
+                   ((uint64_t)Sk <= (((1ULL << 40) - 1ULL) / 128ULL) / (uint64_t)H_kv);
+    bool legacy3d_safe = (B == 1) || (((Sk & 127LL) == 0LL) && ((Sq & 63LL) == 0LL));
+    if (tma4_ok && (Sk <= 4096 || !legacy3d_safe) && ws->hsoc.ready && ws->hsoc.fn_fa3_fp8_bc128 && rt_hopper_soc_fa3_enabled()) {
+        return rt_hopper_soc_fa3_4d_dispatch(st, &ws->hsoc, ws->fn_tmap_encode, true,
+                                             q, k, v, out, lse_or_zero, 0,
+                                             B, Sq, Sk, H, H_kv, eff_scale, out_scale, c32, gx_pers);
+    }
+    if (!legacy3d_safe || !ws->fn_attn_90a[1][1]) return RT_SM90_CUDA_INELIGIBLE;
     uint64_t gdim_q[3] = { 128ULL, (uint64_t)H, (uint64_t)total_q };
     uint64_t gstr_q[2] = { 128ULL, 128ULL * (uint64_t)H };
     uint64_t gdim_k[3] = { 128ULL, (uint64_t)H_kv, (uint64_t)total_k };
     uint64_t gstr_k[2] = { 128ULL, 128ULL * (uint64_t)H_kv };
-    uint64_t gstr_o[2] = { 256ULL, 256ULL * (uint64_t)H };
     uint32_t box_q[3]  = { 64u, 1u, 64u };
     uint32_t box_kv[3] = { 64u, 1u, 128u };
     uint32_t estr[3]   = { 1u, 1u, 1u };
-    RtCuTensorMap tmq, tmk, tmv, tmo;
+    RtCuTensorMap tmq, tmk, tmv;
     if (ws->fn_tmap_encode(&tmq, RT_TMAP_DT_UINT8, 3u, (void *)(uintptr_t)q, gdim_q, gstr_q, box_q, estr,
                            RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_64B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS ||
         ws->fn_tmap_encode(&tmk, RT_TMAP_DT_UINT8, 3u, (void *)(uintptr_t)k, gdim_k, gstr_k, box_kv, estr,
                            RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_64B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS ||
         ws->fn_tmap_encode(&tmv, RT_TMAP_DT_UINT8, 3u, (void *)(uintptr_t)v, gdim_k, gstr_k, box_kv, estr,
                            RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_NONE, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS)
-        return RT_SM90_CUDA_EINVAL;
-    int32_t use_tma_o = 0;
-    if ((((uint64_t)out) & 15ULL) == 0ULL && (Sq & 63LL) == 0LL &&
-        ws->fn_tmap_encode(&tmo, RT_TMAP_DT_BFLOAT16, 3u, (void *)(uintptr_t)out, gdim_q, gstr_o, box_q, estr,
-                           RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) == CUDA_SUCCESS) {
-        use_tma_o = 1;
-    } else {
-        memset(&tmo, 0, sizeof(tmo));
-    }
-    int32_t c32 = causal ? 1 : 0;
-    int64_t nwork = bh * qt128;
-    int64_t sms = (ws->num_sms > 0) ? (int64_t)ws->num_sms : 132LL;
-    unsigned int gx_pers = (unsigned int)((nwork < sms) ? nwork : sms);
-    if (Sk <= 4096 && ws->hsoc.ready && ws->hsoc.fn_fa3_fp8_bc128 && rt_hopper_soc_fa3_enabled()) {
-        return rt_hopper_soc_fa3_fp8_launch(
-            st, &ws->hsoc, &tmq, &tmk, &tmv, &tmo, out, lse_or_zero,
-            (int32_t)B, (int32_t)Sq, (int32_t)Sk, (int32_t)H, (int32_t)H_kv,
-            eff_scale, out_scale, c32, use_tma_o, gx_pers);
-    }
-    if (!ws->fn_attn_90a[1][1]) return RT_SM90_CUDA_EINVAL;
+        return RT_SM90_CUDA_INELIGIBLE;
     CUdeviceptr zero_cuq = 0, zero_cuk = 0;
     unsigned int sm_old = (unsigned int)rt_sm90_attn_smem(true, 128);
     unsigned int gx_old = (unsigned int)(g_gqa * qt128);
@@ -91274,7 +91277,8 @@ static inline CUresult rt_cuda_sm90a_grouped_gemm(
             ws->fn_tmap_encode(&tmw, tdt, 3u, (void *)(uintptr_t)w_gnk, gdim_w, gstr_w, box_w, est_w,
                                RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) == CUDA_SUCCESS) {
             const char *dis_gg = getenv("ALIEN_ML_DISABLE_HSOC_GG");
-            if (ws->hsoc.ready && (!dis_gg || dis_gg[0] != '1')) {
+            if (ws->hsoc.ready && (is_fp8 ? ws->hsoc.fn_gg_fp8_c1 : ws->hsoc.fn_gg_bf16_c1) &&
+                (!dis_gg || strcmp(dis_gg, "1") != 0)) {
                 RtCuTensorMap tmo;
                 int32_t out_dt_code = (out_dt == RT_SM90_DT_BF16) ? 0 : ((out_dt == RT_SM90_DT_F32) ? 1 : 2);
                 int32_t flags = ((N > 8192) ? 2 : 0) | (out_dt_code << 2);
@@ -91323,41 +91327,12 @@ static inline CUresult rt_cuda_sm90a_dense_fp8_gemm(
     RtState *st, CUdeviceptr a_ptr, CUdeviceptr b_ptr, CUdeviceptr d_ptr,
     CUdeviceptr sc_a_ptr, CUdeviceptr sc_b_ptr, int64_t M, int64_t N, int64_t K, float alpha
 ) {
-    if (!st || !st->cu.sm90a_wgmma) return RT_SM90_CUDA_EINVAL;
+    if (!st || !st->cu.sm90a_wgmma) return RT_SM90_CUDA_INELIGIBLE;
     const RtSm90WgmmaState *ws = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
-    if (!ws->initialized || !ws->has_sm90a || !ws->hsoc.ready || !ws->hsoc.fn_gg_fp8_c1 ||
-        !a_ptr || !b_ptr || !d_ptr)
-        return RT_SM90_CUDA_EINVAL;
-    if (M < 2048 || N < 2048 || K < 2048 || (K & 127LL) != 0LL || (N & 63LL) != 0LL ||
-        M > 0x7FFFFFFFLL || N > 0x7FFFFFFFLL || K > 0x7FFFFFFFLL || !isfinite(alpha) ||
-        (((uint64_t)a_ptr | (uint64_t)b_ptr | (uint64_t)d_ptr) & 15ULL) != 0ULL ||
-        (((uint64_t)sc_a_ptr | (uint64_t)sc_b_ptr) & 3ULL) != 0ULL)
-        return RT_SM90_CUDA_EINVAL;
-    uint64_t gdim_x[2] = { (uint64_t)K, (uint64_t)M };
-    uint64_t gstr_x[1] = { (uint64_t)K };
-    uint32_t box_x[2]  = { 128u, 128u };
-    uint32_t est2[2]   = { 1u, 1u };
-    uint64_t gdim_w[3] = { (uint64_t)K, (uint64_t)N, 1ULL };
-    uint64_t gstr_w[2] = { (uint64_t)K, (uint64_t)K * (uint64_t)N };
-    uint32_t box_w[3]  = { 128u, 128u, 1u };
-    uint32_t est3[3]   = { 1u, 1u, 1u };
-    uint64_t gdim_o[2] = { (uint64_t)N, (uint64_t)M };
-    uint64_t gstr_o[1] = { (uint64_t)N * 2ULL };
-    uint32_t box_o[2]  = { 64u, 64u };
-    RtCuTensorMap tmx, tmw, tmo;
-    if (ws->fn_tmap_encode(&tmx, RT_TMAP_DT_UINT8, 2u, (void *)(uintptr_t)a_ptr, gdim_x, gstr_x, box_x, est2,
-                           RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS ||
-        ws->fn_tmap_encode(&tmw, RT_TMAP_DT_UINT8, 3u, (void *)(uintptr_t)b_ptr, gdim_w, gstr_w, box_w, est3,
-                           RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS ||
-        ws->fn_tmap_encode(&tmo, RT_TMAP_DT_BFLOAT16, 2u, (void *)(uintptr_t)d_ptr, gdim_o, gstr_o, box_o, est2,
-                           RT_TMAP_INTERLEAVE_NONE, RT_TMAP_SWIZZLE_128B, RT_TMAP_L2_128B, RT_TMAP_OOB_NONE) != CUDA_SUCCESS)
-        return RT_SM90_CUDA_EINVAL;
+    if (!ws->initialized || !ws->has_sm90a) return RT_SM90_CUDA_INELIGIBLE;
     unsigned int sms = (unsigned int)((ws->num_sms > 0) ? ws->num_sms : 132);
-    return rt_hopper_soc_ggemm_launch(
-        st, &ws->hsoc, true, &tmx, &tmw, &tmo,
-        0, sc_a_ptr, sc_b_ptr, d_ptr,
-        1, (int32_t)M, (int32_t)K, (int32_t)N,
-        alpha, 1.0f, 0, 0, 1 | ((N > 8192) ? 2 : 0), sms);
+    return rt_hopper_soc_dense_fp8_dispatch(st, &ws->hsoc, ws->fn_tmap_encode, sms,
+                                            a_ptr, b_ptr, d_ptr, sc_a_ptr, sc_b_ptr, M, N, K, alpha);
 }
 
 #endif /* ALIEN_ML_RT_CUDA_SM90A_WGMMA_H */

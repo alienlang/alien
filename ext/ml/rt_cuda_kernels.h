@@ -1725,6 +1725,16 @@ static void rt_cuda_shutdown(RtState *st) {
         }
     } else {
         rt_cublas_shutdown(st);
+        st->cu.hsoc_rms_mod = NULL;
+        st->cu.hsoc_rms_d8192 = NULL;
+        st->cu.hsoc_rms_gen = NULL;
+        st->cu.hsoc_rms_state = 0;
+        if (st->cu.sm90a_wgmma && st->cu.sm90a_wgmma_free) {
+            st->cu.sm90a_wgmma_free(st, st->cu.sm90a_wgmma);
+        }
+        st->cu.sm90a_wgmma = NULL;
+        st->cu.sm90a_wgmma_free = NULL;
+        st->cu.sm90a_tried = false;
         RtDeferredWsChunk *dch = st->cu.deferred_private_ws_head;
         st->cu.deferred_private_ws_head = NULL;
         st->cu.deferred_private_ws_tail = NULL;
