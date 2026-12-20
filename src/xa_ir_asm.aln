@@ -1895,11 +1895,11 @@
   (let ((m (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 5 ins)) (nth 4 ins))))
     (xa-cat5 pfx (xa-xmm-name (nth 1 ins)) (cat ", " ptr) m "\n")))
 ;; Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
-;; movupd / movdqu (xmmword, kinds 0 / 1), vmovupd / vmovdqu (ymmword, kinds 2 / 3), or EVEX vmovupd / vmovups / vmovdqu32 / vmovdqu64 (zmmword, kinds 4..7).
+;; movupd / movdqu (xmmword, kinds 0 / 1), vmovupd / vmovdqu (ymmword, kinds 2 / 3), EVEX vmovupd / vmovups / vmovdqu32 / vmovdqu64 (zmmword, kinds 4..7), or VEX.128 vmovdqu (xmmword, kind 8).
 (def- xa-gas-vsib (ins)
   (let* ((st-p (fx= (car ins) 211)) (k (nth 6 ins)) (r (if st-p (nth 3 ins) (nth 1 ins)))
-         (rn (cond ((fx>= k 4) (xa-zmm-name r)) ((fx>= k 2) (xa-ymm-name r)) (t (xa-xmm-name r))))
-         (m (cat (cond ((fx>= k 4) "zmmword ptr ") ((fx>= k 2) "ymmword ptr ") (t "xmmword ptr "))
+         (rn (cond ((and (fx>= k 4) (fx<= k 7)) (xa-zmm-name r)) ((or (fx= k 2) (fx= k 3)) (xa-ymm-name r)) (t (xa-xmm-name r))))
+         (m (cat (cond ((and (fx>= k 4) (fx<= k 7)) "zmmword ptr ") ((or (fx= k 2) (fx= k 3)) "ymmword ptr ") (t "xmmword ptr "))
                  (xa-gas-idxmem-disp (if st-p (nth 1 ins) (nth 2 ins)) (if st-p (nth 2 ins) (nth 3 ins))
                    (fxshl 1 (nth 5 ins)) (nth 4 ins))))
          (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (5 "  vmovups ") (6 "  vmovdqu32 ") (7 "  vmovdqu64 ") (else "  vmovdqu "))))

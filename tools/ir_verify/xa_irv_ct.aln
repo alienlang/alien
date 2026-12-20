@@ -1103,20 +1103,20 @@
             (values (xct-viol c (cat (xcb-where c idx) ": malformed SSE SIB load arity (fail closed)")) st 3 nil))
            ((not (and (fixnump sc) (fx>= sc 0) (fx<= sc 3)))
             (values (xct-viol c (cat (xcb-where c idx) ": invalid SIB scale in SSE load (fail closed)")) st 3 nil))
-           (t (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (nth 3 ins) (fxshl 1 sc) (nth 4 ins) (if (fx= op 196) 8 4) nil nil)))))
+           (t (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (nth 3 ins) (fxshl 1 sc) (nth 4 ins) (if (fx= op 196) 8 4) nil 0)))))
       ((fx= op 210)
        (let ((sc (nth 5 ins))
              (kd (nth 6 ins)))
          (cond
            ((not (fx= al 7))
             (values (xct-viol c (cat (xcb-where c idx) ": malformed vector SIB load arity (fail closed)")) st 3 nil))
-           ((not (and (fixnump sc) (fx>= sc 0) (fx<= sc 3) (fixnump kd) (fx>= kd 0) (fx<= kd 7)))
+           ((not (and (fixnump sc) (fx>= sc 0) (fx<= sc 3) (fixnump kd) (fx>= kd 0) (fx<= kd 8)))
             (values (xct-viol c (cat (xcb-where c idx) ": invalid SIB scale or kind in vector load (fail closed)")) st 3 nil))
-           (t (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (nth 3 ins) (fxshl 1 sc) (nth 4 ins) (xav-vsib-width ins) nil (fx>= kd 2))))))
+           (t (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (nth 3 ins) (fxshl 1 sc) (nth 4 ins) (xav-vsib-width ins) nil (cond ((fx= kd 8) 2) ((and (fx>= kd 2) (fx<= kd 7)) 1) (t 0)))))))
       ((fx= op 211)
        (let ((sc (nth 5 ins))
              (kd (nth 6 ins)))
-         (if (not (and (fx= al 7) (fixnump sc) (fx>= sc 0) (fx<= sc 3) (fixnump kd) (fx>= kd 0) (fx<= kd 7)))
+         (if (not (and (fx= al 7) (fixnump sc) (fx>= sc 0) (fx<= sc 3) (fixnump kd) (fx>= kd 0) (fx<= kd 8)))
            (values (xct-viol c (cat (xcb-where c idx) ": invalid SIB scale or kind in vector store (fail closed)")) (xcb-drop-sv st) 3 nil)
            (xcb-st-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (fxshl 1 sc) (nth 4 ins) (xav-vsib-width ins) (nth 3 ins)))))
       ((xcb-xmm-load-w op) (xcb-ld-x c st ins idx))
@@ -1187,7 +1187,7 @@
   (let ((op (nth 0 ins)))
     (if (not (fx= (xav-list-len ins) 4))
       (values (xct-viol c (cat (xcb-where c idx) ": malformed XMM/YMM load arity (fail closed)")) st 3 nil)
-      (bind (c2 st2 ctl tgt) (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) -1 1 (nth 3 ins) (xcb-xmm-load-w op) nil (xcb-xmm-load-vex256-p op))
+      (bind (c2 st2 ctl tgt) (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) -1 1 (nth 3 ins) (xcb-xmm-load-w op) nil (if (xcb-xmm-load-vex256-p op) 1 0))
         (if (and (fx= op 134) (not (fx= ctl 3)) (xct-s (xcb-reg st2 (fx+ 16 (nth 1 ins)))))
           (values (xct-viol c2 (cat (xcb-where c idx) ": secret operand to floating-point MIR opcode 134")) st2 ctl tgt)
           (values c2 st2 ctl tgt))))))
@@ -1222,13 +1222,16 @@
         (let ((st1 (xcb-bind-stack-ld-vn c2 st dst b ix disp w av (xcb-fresh idx))))
           (values c2 (if (null jtlbl) st1 (xcb-mark-jtt st1 dst jtlbl)) 0 nil))))))
 
-;; Scaled XMM/YMM load helper: writes into regs[16+xdst] (xdst in 0..15); updates yh[xdst] on VEX.256 or preserves it on legacy SSE.
-(def xcb-ld-xmm-sc ((c xai-cfg-map) st (idx i64) xdst b ix (sc i64) disp (w i64) (signed-p bool) (vex256-p bool))
+;; Scaled XMM/YMM load helper: writes into regs[16+xdst] (xdst in 0..15); hi-mode 1 (VEX.256/EVEX.512) updates yh[xdst]
+;; with av, hi-mode 2 (VEX.128) zeros yh[xdst] to (xct-const 0) matching hardware, and hi-mode 0 (legacy SSE) preserves yh[xdst].
+(def xcb-ld-xmm-sc ((c xai-cfg-map) st (idx i64) xdst b ix (sc i64) disp (w i64) (signed-p bool) (hi-mode i64))
   (if (not (xav-reg-ok-p xdst))
     (values (xct-viol c (cat (xcb-where c idx) ": invalid destination XMM register in load (fail closed)")) st 3 nil)
     (bind (c2 av) (xcb-load-sc c st b ix sc disp w signed-p idx)
       (let ((st1 (xcb-set-vn st (fx+ 16 xdst) av (xcb-fresh idx))))
-        (values c2 (if vex256-p (xcb-set-yh st1 xdst av) st1) 0 nil)))))
+        (values c2 (cond ((fx= hi-mode 1) (xcb-set-yh st1 xdst av))
+                         ((fx= hi-mode 2) (xcb-set-yh st1 xdst (xct-const 0)))
+                         (t st1)) 0 nil)))))
 
 ;; Store helper (scale 1).
 (def xcb-st ((c xai-cfg-map) st (idx i64) b ix disp (w i64) v)
@@ -2390,8 +2393,23 @@
       (has (xct-rs rb-flr) "unk")
       (equal (xct-so rb-ok) -32)
       (xcb-coord-step-selftest-ok-p c0 st-min st-max7 fmin)
+      (xcb-vex128-sib-selftest-ok-p c0)
       (xcb-unop-selftest-ok-p)
       (xcb-avx2-268-276-selftest-ok-p c0 st-min))))
+
+;; Verify CT transfer semantics for SIB vector loads/stores (210/211): VEX.128 kind=8 load zeros yh[dst],
+;; VEX.128 kind=8 store reads only low 128 (does not leak secret yh[src]) and preserves yh[src],
+;; and legacy SSE kind=1 load preserves yh[dst].
+(def- xcb-vex128-sib-selftest-ok-p ((c0 xai-cfg-map)) -> bool
+  (let* ((ptr (xct-mk nil 0 0 nil nil (put (map) "r0" t) nil))
+         (c0r (put c0 "gs" (put (get-or c0 "gs" (map)) "r0" (xct-const 0))))
+         (st0 (xcb-set (xcb-set (xcb-set-ymm (xcb-set-ymm (xcb-entry-state nil nil) 0 (xct-const 0) (xct-sec)) 1 (xct-const 0) (xct-sec)) 7 ptr) 6 (xct-const 0))))
+    (bind (c1 s1 k1 t1) (xcb-step c0r st0 (list 211 7 6 1 0 0 8) 0)
+      (bind (c2 s2 k2 t2) (xcb-step c1 s1 (list 210 0 7 6 0 0 8) 1)
+        (bind (c3 s3 k3 t3) (xcb-step c2 s2 (list 210 1 7 6 0 0 1) 2)
+          (and (null (get c1 "viol")) (fx= k1 0) (null t1) (xct-s (xcb-yh s1 1)) (not (xct-s (get (get c1 "gs") "r0")))
+               (null (get c2 "viol")) (fx= k2 0) (null t2) (not (xct-s (xcb-reg s2 16))) (equal (xcb-yh s2 0) (xct-const 0))
+               (null (get c3 "viol")) (fx= k3 0) (null t3) (not (xct-s (xcb-reg s3 17))) (xct-s (xcb-yh s3 1))))))))
 
 ;; True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
 (def- xcb-avx2-all-sec-ymm-p ((c0 xai-cfg-map) st (xs list) (idx i64)) -> bool

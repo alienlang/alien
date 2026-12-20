@@ -217,10 +217,10 @@
                                     "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
                                     "bench/verify/zstd/ZstdFseHuffProof.lean" "literal_code_matches_rfc8878"
                                     "#(513 577 641" "#(514 577 641"))
-                              (f4 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M5_huff_tab2_shift"
+                              (f4 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M5_huff_tab2_meta"
                                     "zstd_huff.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
-                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_pack_tab2_entry_sound"
-                                    "(fxshl tot 16) 268435456)" "(fxshl tot 16) 134217728)"))
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_pack_tab2_meta_sound"
+                                    "(fxor tot 128) (fxor w1 64)" "(fxor tot 64) (fxor w1 64)"))
                               (f5 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M6_huff_rank1_min"
                                     "zstd_huff.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
                                     "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_huff_gap_valid_kraft_complete"

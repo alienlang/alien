@@ -477,7 +477,7 @@
            (cond
              ((not (and (fx= alen 7) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
                         (xav-i32-ok-p (xav-i4 ins)) (fixnump (xav-i5 ins)) (fx>= (xav-i5 ins) 0) (fx<= (xav-i5 ins) 3)
-                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 7)))
+                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 8)))
               (cat fn-name "@" (str idx) ": invalid SIB vector move operand in op " (str op)))
              ((fx= (if (fx= op 211) (xav-i2 ins) (xav-i3 ins)) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
@@ -697,10 +697,10 @@
            (and (fx>= op 268) (fx<= op 278)) (fx= op 289) (fx= op 290)
            (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360))
            (and (fx>= op 366) (fx<= op 370)) (fx= op 387) (and (fx>= op 393) (fx<= op 395))
-           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3)))) 1)
+           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3) (fx= (nth 6 ins) 8)))) 1)
       ((or (fx= op 225) (fx= op 226)) 2) ((or (fx= op 156) (fx= op 262)) 4)
       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383)) (and (fx>= op 398) (fx<= op 404))
-           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4))) 8)
+           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4) (fx<= (nth 6 ins) 7))) 8)
       ((or (fx= op 189) (fx= op 384) (fx= op 385) (fx= op 386) (fx= op 392)) 16) (t 0))))
 
 ;; True when `insts` contains any FMA3/AVX2, F16C, SSE4.1, AVX-512, or BMI1/BMI2 opcode.

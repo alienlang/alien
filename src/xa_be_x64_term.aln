@@ -2480,7 +2480,7 @@
        ((not (and (fx= (xa-list-len ins) 7) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
                   (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (xa-be-x64-i32-fits (nth 4 ins))
                   (numberp (nth 5 ins)) (not (f64p (nth 5 ins))) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
-                  (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 7)))
+                  (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 8)))
         (cons (cat "invalid SIB vector move operand at #" (str idx)) errs))
        ((fx= (nth (if (fx= op 211) 2 3) ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
        (t errs)))
