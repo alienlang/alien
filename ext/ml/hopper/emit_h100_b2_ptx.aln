@@ -1,0 +1,29 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/hopper/emit_h100_b2_ptx.aln -- CLI emitter for all 4 Pure-Alien Hopper Batch 2 PTX modules.
+;;;
+;;; Usage: alien-run --lib-dir lib ext/ml/hopper/emit_h100_b2_ptx.aln --emit-ptx <OUT_DIR>
+
+(import sh :as sh)
+(import h100_b2_moe :as b2moe)
+(import h100_b2_embed :as b2emb)
+(import h100_b2_w4a16 :as b2w4)
+(import h100_b2_w8a16_rms :as b2w8)
+
+;; Writes all 4 Pure-Alien Batch 2 sm_90a PTX 8.5 modules into directory dir.
+(def emit-all ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (sh/mkdir-p dir)
+  (sh/write-atomic (sh/path-join dir "h100_b2_moe.ptx") (b2moe/h100-b2-moe-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b2_embed.ptx") (b2emb/h100-b2-embed-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b2_w4a16.ptx") (b2w4/h100-b2-w4a16-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b2_w8a16_rms.ptx") (b2w8/h100-b2-w8a16-rms-ptx) 420)
+  0)
+
+;; CLI entrypoint parsing --emit-ptx <DIR> and writing all 4 Batch 2 PTX files.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx>= (length args) 2) (equal (car args) "--emit-ptx"))
+       (emit-all (car (cdr args))))
+      (t
+       (print-err "Usage: emit_h100_b2_ptx.aln --emit-ptx DIR")
+       2))))

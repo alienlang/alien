@@ -1839,15 +1839,23 @@ def main():
     ap.add_argument("--lib2", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--git-sha", required=True)
+    ap.add_argument("--base-commit", default="")
     ap.add_argument("--dirty-tree", type=int, required=True)
     ap.add_argument("--source-sha256", required=True)
-    ap.add_argument("--sanity-sha256", default="")
+    ap.add_argument("--sanity-sha256", required=True)
     ap.add_argument("--build-flags", required=True)
-    ap.add_argument("--nvcc-version", required=True)
+    ap.add_argument("--nvcc-version", default="pure-aln")
+    ap.add_argument("--lib1-compiler", default="nvcc 12.8 (Batch 1)")
+    ap.add_argument("--lib1-build-flags", default="-O3 -std=c++17 -arch=sm_90a")
+    ap.add_argument("--lib2-compiler", default="Pure-Alien .aln -> PTX 8.5 sm_90a")
+    ap.add_argument("--lib2-build-flags", default="")
     ap.add_argument("--suites", default="1,2,3,4")
     ap.add_argument("--allow-no-compile", action="store_true", help="Allow partial run without torch.compile comparators (never emits ALL_BATCH2_SUITES_PASS)")
     args = ap.parse_args()
 
+    import re
+    check(bool(re.fullmatch(r"[0-9a-f]{64}", args.sanity_sha256)), "--sanity-sha256 must be an exact 64-char lowercase hex sha256")
+    check(bool(re.fullmatch(r"[0-9a-f]{64}", args.source_sha256)), "--source-sha256 must be an exact 64-char lowercase hex sha256")
     raw_tokens = [s.strip() for s in args.suites.split(",")]
     check(all(t in {"1", "2", "3", "4"} for t in raw_tokens) and len(raw_tokens) == len(set(raw_tokens)) and len(raw_tokens) > 0,
           f"Invalid or duplicate --suites: {args.suites}")
@@ -1881,6 +1889,7 @@ def main():
     import platform
     cap = torch.cuda.get_device_capability(0)
     prov = {
+        "base_commit": args.base_commit or args.git_sha,
         "code_commit": args.git_sha,
         "dirty_tree": bool(args.dirty_tree),
         "source_tree_sha256": args.source_sha256,
@@ -1890,6 +1899,10 @@ def main():
         "sanity_bin_sha256": args.sanity_sha256,
         "build_flags": args.build_flags,
         "nvcc_version": args.nvcc_version,
+        "lib1_compiler": args.lib1_compiler,
+        "lib1_build_flags": args.lib1_build_flags,
+        "lib2_compiler": args.lib2_compiler,
+        "lib2_build_flags": args.lib2_build_flags or args.build_flags,
         "gpu": torch.cuda.get_device_name(0),
         "compute_capability": f"{cap[0]}.{cap[1]}",
         "python_version": platform.python_version().split("+")[0],
@@ -1900,7 +1913,7 @@ def main():
         "selected_suites": sorted(sel),
         "torch_compile_enabled": bool(compile_ok),
         "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
-        "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/*) encoded as path\\0bytes\\0",
+        "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/* + lib/common_util.aln + lib/ml/cuda_ptx_util.aln + lib/ml/cuda_hopper_sm90a_isa.aln) encoded as path\\0bytes\\0",
         "classification_statistic": "median_ms",
         "tie_band": [TIE_LO, TIE_HI],
         "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)",
