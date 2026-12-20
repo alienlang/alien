@@ -1,98 +1,100 @@
-/* Wave 6 vision (SigLIP + CLIP) differential, E2E, negative and AArch64 test harness
+/* Wave 6 vision (SigLIP + CLIP) single-op differential, white-box bridge, and AArch64 test harness
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1, 7.2, 9.4 and 10.2).
- * Built hosted (Clang/GCC/UBSan/ASan + optional alloc_interpose) and freestanding on AArch64
- * (-DAMPK_VISION_A64_FREESTANDING with nolibc_start.c under qemu-aarch64). */
-#ifndef AMPK_VISION_A64_FREESTANDING
-#define _DARWIN_C_SOURCE 1
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#endif
-
+ * Built in three modes:
+ *   - Default hosted: single-op white-box `diff-ops` tester (using mlm_mini_env.h).
+ *   - `-DAMPK_VISION_WB_BRIDGE`: minimal white-box getters + LP64 _Static_assert pins linked with
+ *     pure-Alien `tests/ml_mobile/rt_vision_e2e.aln` (which owns all hosted E2E, negative, zero-alloc,
+ *     and fault checks).
+ *   - `-DAMPK_VISION_A64_FREESTANDING`: zero-libc AArch64 `hx_main` under qemu-aarch64. */
+#if defined(AMPK_VISION_WB_BRIDGE)
 #include <stddef.h>
 #include <stdint.h>
 
 #include "ampk.h"
-#include "ampk_kernels.h"
-#include "ampk_math.h"
 #include "ampk_rt_internal.h"
 
-#ifdef AMPK_VISION_A64_FREESTANDING
-#include "harness_io.h"
-#endif
+/* Compile-time LP64 ABI & enum pins verified against tests/ml_mobile/rt_vision_e2e.aln & rt_ffi_common.aln. */
+_Static_assert(AMPK_OK == 0 && AMPK_ERR_ARG == 1 && AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_NONFINITE == 5,
+               "ampk status enum ABI pin");
+_Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_VIS_MAX_EDGE == 4096u && AMPK_VIS_MAX_STRIDE == 1048576u &&
+               sizeof(void *) == 8 && sizeof(size_t) == 8, "vision ABI and image limit pin");
+_Static_assert(sizeof(ampk_err) == 16 && offsetof(ampk_err, code) == 0 && offsetof(ampk_err, message) == 8,
+               "ampk_err ABI");
+_Static_assert(sizeof(ampk_open_opts) == 64 && offsetof(ampk_open_opts, weights) == 0 &&
+               offsetof(ampk_open_opts, threads) == 8 && offsetof(ampk_open_opts, memory_ceiling) == 16 &&
+               offsetof(ampk_open_opts, disable_avail_check) == 32, "ampk_open_opts ABI");
 
 #ifdef AMPK_HAVE_INTERPOSE
 extern void ampk_interpose_arm(int on);
 extern uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread);
 #endif
 
-/* Deterministic RGB8 image shared with test_vision.aln, rt_ffi_e2e.aln and the wasm driver: every pixel byte in
- * row-major order is the top byte of s = s * 1664525 + 1013904223 (s starts at seed); row padding bytes are 0xEE. */
-static void det_rgb(uint8_t *dst, uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
-    uint32_t s = seed;
-    for (uint32_t y = 0u; y < h; y++) {
-        for (uint32_t x = 0u; x < stride; x++) {
-            if (x < 3u * w) {
-                s = s * 1664525u + 1013904223u;
-                dst[(uint64_t)y * stride + x] = (uint8_t)(s >> 24);
-            } else {
-                dst[(uint64_t)y * stride + x] = 0xEEu;
-            }
-        }
+uint32_t ampk_wb_vis_image_size(const ampk_model *m) {
+    return m ? ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE) : 0u;
+}
+
+int ampk_wb_vis_emb_zero(const ampk_model *m) {
+    if (!m || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]) return 0;
+    const float *eo = (const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT];
+    uint32_t n = ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT);
+    if (n == 0u) return 0;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (ampk_f32_bits(eo[i]) != 0u) return 0;
     }
+    return 1;
 }
 
-/* The E2E image set: A 97 x 61 (5 padding bytes per row), B image_size x image_size (identity resize), C 5 x 3,
- * D 400 x 7 (2 padding bytes per row). Width 0 means image_size. */
-static const uint32_t k_imgs[4][4] = {{97u, 61u, 5u, 1u}, {0u, 0u, 0u, 2u}, {5u, 3u, 0u, 3u}, {400u, 7u, 2u, 4u}};
-static uint8_t g_img[65536];
-
-static uint64_t fnv_bits(const float *p, uint32_t n) {
-    uint64_t h = 14695981039346656037ull;
-    for (uint32_t i = 0u; i < n; i++) h = (h ^ (uint64_t)ampk_f32_bits(p[i])) * 1099511628211ull;
-    return h;
+int ampk_wb_vis_emb_poison(ampk_model *m) {
+    if (!m || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]) return 0;
+    float *eo = (float *)(void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT];
+    uint32_t n = ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT);
+    if (n == 0u) return 0;
+    for (uint32_t i = 0u; i < n; i++) eo[i] = 1.0f;
+    return 1;
 }
 
-/* Embed image k of the set; fills its geometry. */
-static int embed_img(ampk_model *m, uint32_t k, const float **emb, int32_t *dim, uint32_t *ow, uint32_t *oh,
-                     uint32_t *ostride) {
-    uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
-    uint32_t w = k_imgs[k][0] ? k_imgs[k][0] : s, h = k_imgs[k][1] ? k_imgs[k][1] : s;
-    uint32_t stride = 3u * w + k_imgs[k][2];
-    if ((uint64_t)stride * h > sizeof(g_img)) return AMPK_ERR_ARG;
-    det_rgb(g_img, w, h, stride, k_imgs[k][3]);
-    ampk_err e = {0, NULL};
-    *ow = w; *oh = h; *ostride = stride;
-    return ampk_image_embed(m, g_img, (size_t)stride * h, (int32_t)w, (int32_t)h, (int32_t)stride, emb, dim, &e);
+int ampk_wb_interpose_enabled(void) {
+#ifdef AMPK_HAVE_INTERPOSE
+    return 1;
+#else
+    return 0;
+#endif
 }
 
-/* Embed the whole set: xxh64 over every embedding's bytes (sig), plus xxh64 and FNV of image A's embedding. */
-static int embed_set(ampk_model *m, uint64_t *sig, uint64_t *xa, uint64_t *fa, int32_t *odim) {
-    ampk_xxh64_state st;
-    ampk_xxh64_init(&st);
-    for (uint32_t k = 0u; k < 4u; k++) {
-        const float *emb = NULL;
-        int32_t dim = 0;
-        uint32_t w, h, stride;
-        int rc = embed_img(m, k, &emb, &dim, &w, &h, &stride);
-        if (rc != AMPK_OK) return rc;
-        ampk_xxh64_update(&st, (const uint8_t *)emb, (size_t)dim * 4u);
-        if (k == 0u) {
-            ampk_xxh64_state sa;
-            ampk_xxh64_init(&sa);
-            ampk_xxh64_update(&sa, (const uint8_t *)emb, (size_t)dim * 4u);
-            *xa = ampk_xxh64_final(&sa);
-            *fa = fnv_bits(emb, (uint32_t)dim);
-        }
-        *odim = dim;
-    }
-    *sig = ampk_xxh64_final(&st);
-    return AMPK_OK;
+void ampk_wb_interpose_arm(int on) {
+#ifdef AMPK_HAVE_INTERPOSE
+    ampk_interpose_arm(on);
+#else
+    (void)on;
+#endif
 }
 
-#ifndef AMPK_VISION_A64_FREESTANDING
+uint64_t ampk_wb_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread) {
+#ifdef AMPK_HAVE_INTERPOSE
+    return ampk_interpose_total(out_alloc, out_map, out_thread);
+#else
+    if (out_alloc) *out_alloc = 0u;
+    if (out_map) *out_map = 0u;
+    if (out_thread) *out_thread = 0u;
+    return 0u;
+#endif
+}
+
+#elif !defined(AMPK_VISION_A64_FREESTANDING)
+
+#define _DARWIN_C_SOURCE 1
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ampk.h"
+#include "ampk_kernels.h"
+#include "ampk_math.h"
+#include "ampk_rt_internal.h"
 
 /* ---- Minimal in-memory ampk_model builder for single-op differential testing ---- */
 
@@ -322,7 +324,11 @@ static int cmd_diff_ops(const char *path) {
     for (int i = 0; i < count; i++) {
         char op[32];
         int ok = 0;
-        if (fscanf(fp, "%31s", op) != 1) break;
+        if (fscanf(fp, "%31s", op) != 1) {
+            fprintf(stderr, "[FAIL] vision diff-ops truncated at case %d/%d\n", i, count);
+            free(env); fclose(fp);
+            return 1;
+        }
         if (strcmp(op, "RESIZE") == 0) ok = diff_resize(fp);
         else if (strcmp(op, "IMAGE_NORM") == 0) ok = diff_image_norm(fp, env);
         else if (strcmp(op, "PATCH_EMBED") == 0) ok = diff_patch_embed(fp, env);
@@ -342,168 +348,60 @@ static int cmd_diff_ops(const char *path) {
     return 0;
 }
 
-/* ---- E2E, argument and state checks ---- */
-
-static int open_hosted(const char *path, uint32_t threads, ampk_model **out) {
-    ampk_open_opts o;
-    memset(&o, 0, sizeof(o));
-    o.threads = threads;
-    o.disable_avail_check = 1u;
-    o.memory_ceiling = 512ull * 1024ull * 1024ull;
-    ampk_err e = {0, NULL};
-    int rc = ampk_open_path(path, &o, out, &e);
-    if (rc != AMPK_OK) fprintf(stderr, "[FAIL] open %s rc=%d %s\n", path, rc, e.message ? e.message : "");
-    return rc;
-}
-
-/* Every violated precondition fails AMPK_ERR_ARG, leaves the outputs and the previous embedding untouched. */
-static int check_arg_errors(ampk_model *m) {
-    uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
-    const float *emb = NULL;
-    int32_t dim = 0;
-    uint32_t w, h, st;
-    if (embed_img(m, 0u, &emb, &dim, &w, &h, &st) != AMPK_OK) return 0;
-    static float snap[4096];
-    memcpy(snap, emb, (size_t)dim * 4u);
-    const float *sent = (const float *)(uintptr_t)0x10;
-    struct { const uint8_t *p; size_t len; int32_t w, h, st; int null_out, null_dim; } c[] = {
-        {NULL, (size_t)st * h, (int32_t)w, (int32_t)h, (int32_t)st, 0, 0},
-        {g_img, (size_t)st * h, 0, (int32_t)h, (int32_t)st, 0, 0},
-        {g_img, (size_t)st * h, (int32_t)w, 0, (int32_t)st, 0, 0},
-        {g_img, (size_t)st * h, -3, (int32_t)h, (int32_t)st, 0, 0},
-        {g_img, (size_t)st * h, 4097, 1, 3 * 4097, 0, 0},
-        {g_img, (size_t)st * h, 1, 4097, 3, 0, 0},
-        {g_img, (size_t)st * h, (int32_t)w, (int32_t)h, (int32_t)(3u * w - 1u), 0, 0},
-        {g_img, (size_t)st * h, 1, 1, (int32_t)(1u << 20) + 1, 0, 0},
-        {g_img, (size_t)(h - 1u) * st + 3u * w - 1u, (int32_t)w, (int32_t)h, (int32_t)st, 0, 0},
-        {g_img, (size_t)st * h, (int32_t)w, (int32_t)h, (int32_t)st, 1, 0},
-        {g_img, (size_t)st * h, (int32_t)w, (int32_t)h, (int32_t)st, 0, 1},
-    };
-    for (size_t i = 0u; i < sizeof(c) / sizeof(c[0]); i++) {
-        const float *o = sent;
-        int32_t d = -7;
-        ampk_err e = {0, NULL};
-        int rc = ampk_image_embed(m, c[i].p, c[i].len, c[i].w, c[i].h, c[i].st, c[i].null_out ? NULL : &o,
-                                  c[i].null_dim ? NULL : &d, &e);
-        if (rc != AMPK_ERR_ARG || o != sent || d != -7 || memcmp(snap, emb, (size_t)dim * 4u) != 0) {
-            fprintf(stderr, "[FAIL] vision arg case %zu: rc=%d (want ARG) or outputs/embedding changed\n", i, rc);
-            return 0;
-        }
-    }
-    (void)s;
-    if (ampk_image_embed(NULL, g_img, 1u, 1, 1, 3, &emb, &dim, NULL) != AMPK_ERR_ARG) return 0;
-    return 1;
-}
-
-/* FNV of the embedding of a w x h det_rgb image (stride bytes per row, seed) in a heap buffer, or 0 on failure:
- * the largest advertised WebAssembly inputs (2,048 by default, 4,096 opt-in) checked against the wasm builds. */
-static uint64_t big_fnv(ampk_model *m, uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
-    uint8_t *img = (uint8_t *)malloc((size_t)stride * h);
-    if (!img) return 0u;
-    det_rgb(img, w, h, stride, seed);
-    const float *emb = NULL;
-    int32_t dim = 0;
-    ampk_err e = {0, NULL};
-    int rc = ampk_image_embed(m, img, (size_t)stride * h, (int32_t)w, (int32_t)h, (int32_t)stride, &emb, &dim, &e);
-    uint64_t f = (rc == AMPK_OK) ? fnv_bits(emb, (uint32_t)dim) : 0u;
-    free(img);
-    return f;
-}
-
-/* vision-e2e PKG THREADS [OTHER_PKG]: embedding set signature, statelessness, argument errors, UNSUPPORTED on a
- * non-vision model, the hot-interval allocation count, and the FNVs of the largest WebAssembly inputs. */
-static int cmd_vision_e2e(int argc, char **argv) {
-    uint32_t threads = (uint32_t)atoi(argv[3]);
-    ampk_model *m = NULL;
-    if (open_hosted(argv[2], threads, &m) != AMPK_OK) return 1;
-#ifdef AMPK_HAVE_INTERPOSE
-    ampk_interpose_arm(1);
-#endif
-    uint64_t sig = 0u, xa = 0u, fa = 0u, sig2 = 0u, xa2 = 0u, fa2 = 0u;
-    int32_t dim = 0;
-    int rc = embed_set(m, &sig, &xa, &fa, &dim);
-    int rc2 = (rc == AMPK_OK) ? embed_set(m, &sig2, &xa2, &fa2, &dim) : rc;
-    int args_ok = (rc == AMPK_OK) && check_arg_errors(m);
-#ifdef AMPK_HAVE_INTERPOSE
-    ampk_interpose_arm(0);
-    uint64_t na = 0u, nm = 0u, nt = 0u;
-    uint64_t hot = ampk_interpose_total(&na, &nm, &nt);
-#else
-    uint64_t hot = 0u;
-#endif
-    if (rc != AMPK_OK || rc2 != AMPK_OK || sig != sig2 || !args_ok) {
-        fprintf(stderr, "[FAIL] vision-e2e %s: rc=%d/%d stateless=%d args=%d\n", argv[2], rc, rc2, sig == sig2, args_ok);
-        ampk_close(m);
-        return 1;
-    }
-    if (argc == 5) {
-        ampk_model *o = NULL;
-        const float *emb = NULL;
-        int32_t d = 0;
-        ampk_err e = {0, NULL};
-        if (open_hosted(argv[4], 1u, &o) != AMPK_OK) { ampk_close(m); return 1; }
-        det_rgb(g_img, 4u, 4u, 12u, 9u);
-        int urc = ampk_image_embed(o, g_img, 48u, 4, 4, 12, &emb, &d, &e);
-        ampk_close(o);
-        if (urc != AMPK_ERR_UNSUPPORTED) {
-            fprintf(stderr, "[FAIL] vision-e2e: ampk_image_embed on a non-vision model rc=%d (want UNSUPPORTED)\n", urc);
-            ampk_close(m);
-            return 1;
-        }
-    }
-    uint64_t fe = big_fnv(m, 2048u, 2048u, 3u * 2048u + 3u, 5u), ff = big_fnv(m, 4096u, 4096u, 3u * 4096u, 6u);
-    ampk_close(m);
-    if (fe == 0u || ff == 0u) { fprintf(stderr, "[FAIL] vision-e2e: largest-input embedding failed\n"); return 1; }
-    printf("[PASS] vision-e2e sig=%016llx xa=%016llx fa=%016llx fe=%016llx ff=%016llx dim=%d hot_allocs=%llu\n",
-           (unsigned long long)sig, (unsigned long long)xa, (unsigned long long)fa, (unsigned long long)fe,
-           (unsigned long long)ff, dim, (unsigned long long)hot);
-    return 0;
-}
-
-/* vision-fault FAULT_PKG GOOD_PKG: a NaN weight fails NONFINITE with outputs untouched and EMBEDDING_OUT zeroed, a
- * second call fails the same way, and an independent good model still embeds. */
-static int cmd_vision_fault(const char *fault, const char *good) {
-    ampk_model *fm = NULL, *gm = NULL;
-    if (open_hosted(fault, 2u, &fm) != AMPK_OK) return 1;
-    for (int pass = 0; pass < 2; pass++) {
-        const float *o = (const float *)(uintptr_t)0x10;
-        int32_t d = -7;
-        ampk_err e = {0, NULL};
-        det_rgb(g_img, 7u, 5u, 21u, 5u);
-        int rc = ampk_image_embed(fm, g_img, 105u, 7, 5, 21, &o, &d, &e);
-        const float *eo = (const float *)(const void *)fm->role_ptr[AMPK_ROLE_EMBEDDING_OUT];
-        uint32_t n = ampk_meta32(&fm->pi, AMPK_M_EMBEDDING_OUT);
-        int zero = 1;
-        for (uint32_t i = 0u; i < n; i++) zero = zero && ampk_f32_bits(eo[i]) == 0u;
-        if (rc != AMPK_ERR_NONFINITE || o != (const float *)(uintptr_t)0x10 || d != -7 || !zero) {
-            fprintf(stderr, "[FAIL] vision-fault pass %d: rc=%d zero=%d\n", pass, rc, zero);
-            ampk_close(fm);
-            return 1;
-        }
-    }
-    ampk_close(fm);
-    if (open_hosted(good, 1u, &gm) != AMPK_OK) return 1;
-    uint64_t sig = 0u, xa = 0u, fa = 0u;
-    int32_t dim = 0;
-    int rc = embed_set(gm, &sig, &xa, &fa, &dim);
-    ampk_close(gm);
-    if (rc != AMPK_OK) { fprintf(stderr, "[FAIL] vision-fault: good model rc=%d\n", rc); return 1; }
-    printf("[PASS] vision-fault: NaN weight -> NONFINITE twice, outputs untouched, EMBEDDING_OUT zeroed\n");
-    return 0;
-}
-
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: vision_harness <diff-ops|vision-e2e|vision-fault> ...\n"); return 2; }
-    if (strcmp(argv[1], "diff-ops") == 0 && argc == 3) return cmd_diff_ops(argv[2]);
-    if (strcmp(argv[1], "vision-e2e") == 0 && (argc == 4 || argc == 5)) return cmd_vision_e2e(argc, argv);
-    if (strcmp(argv[1], "vision-fault") == 0 && argc == 4) return cmd_vision_fault(argv[2], argv[3]);
-    fprintf(stderr, "unknown or malformed subcommand\n");
+    if (argc == 3 && strcmp(argv[1], "diff-ops") == 0) return cmd_diff_ops(argv[2]);
+    fprintf(stderr, "usage: vision_harness diff-ops <vectors.txt>\n");
     return 2;
 }
 
 #else /* AMPK_VISION_A64_FREESTANDING */
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ampk.h"
+#include "ampk_kernels.h"
+#include "ampk_math.h"
+#include "ampk_rt_internal.h"
+#include "harness_io.h"
 #include "mlm_a64_slab.h"
+
+static const uint32_t k_imgs[4][4] = {{97u, 61u, 5u, 1u}, {0u, 0u, 0u, 2u}, {5u, 3u, 0u, 3u}, {400u, 7u, 2u, 4u}};
+static uint8_t g_img[65536];
+
+static void det_rgb(uint8_t *dst, uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
+    uint32_t s = seed;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < stride; x++) {
+            if (x < 3u * w) {
+                s = s * 1664525u + 1013904223u;
+                dst[(uint64_t)y * stride + x] = (uint8_t)(s >> 24);
+            } else {
+                dst[(uint64_t)y * stride + x] = 0xEEu;
+            }
+        }
+    }
+}
+
+static int embed_set(ampk_model *m, uint64_t *sig) {
+    ampk_xxh64_state st;
+    ampk_xxh64_init(&st);
+    uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
+    for (uint32_t k = 0u; k < 4u; k++) {
+        uint32_t w = k_imgs[k][0] ? k_imgs[k][0] : s, h = k_imgs[k][1] ? k_imgs[k][1] : s;
+        uint32_t stride = 3u * w + k_imgs[k][2];
+        if ((uint64_t)stride * h > sizeof(g_img)) return AMPK_ERR_ARG;
+        det_rgb(g_img, w, h, stride, k_imgs[k][3]);
+        const float *emb = NULL;
+        int32_t dim = 0;
+        ampk_err e = {0, NULL};
+        int rc = ampk_image_embed(m, g_img, (size_t)stride * h, (int32_t)w, (int32_t)h, (int32_t)stride, &emb, &dim, &e);
+        if (rc != AMPK_OK) return rc;
+        ampk_xxh64_update(&st, (const uint8_t *)emb, (size_t)dim * 4u);
+    }
+    *sig = ampk_xxh64_final(&st);
+    return AMPK_OK;
+}
 
 int hx_main(int argc, char **argv) {
     if (argc != 3) { hx_puts(2, "usage: vision_a64 <pkg> <tier>\n"); return 2; }
@@ -511,9 +409,8 @@ int hx_main(int argc, char **argv) {
     if (!tier) { hx_puts(2, "[FAIL] unknown tier\n"); return 1; }
     ampk_model *m = a64_open_pkg(argv[1], tier);
     if (!m) { hx_puts(2, "[FAIL] a64 open\n"); return 1; }
-    uint64_t sig = 0u, xa = 0u, fa = 0u;
-    int32_t dim = 0;
-    if (embed_set(m, &sig, &xa, &fa, &dim) != AMPK_OK) { hx_puts(2, "[FAIL] a64 embed\n"); return 1; }
+    uint64_t sig = 0u;
+    if (embed_set(m, &sig) != AMPK_OK) { hx_puts(2, "[FAIL] a64 embed\n"); return 1; }
     hx_puts(1, "[PASS] a64-vision sig="); a64_hex64(sig); hx_puts(1, "\n");
     return 0;
 }
