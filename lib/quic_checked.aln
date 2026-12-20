@@ -1,0 +1,724 @@
+;;; Pure, zero-GC, checked RFC 9000 / RFC 9369 QUIC v1/v2 wire validator and canonical encoders
+;;; (`--caps none --strict-types`).
+;;; Uses exact `(hi30, lo32)` 62-bit limb arithmetic so all 62-bit varints and STREAM/CRYPTO
+;;; offset+length checks stay strictly inside Alien 61-bit signed fixnums with zero overflow.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module quic_checked
+  (import result :as res)
+  (export QuicVarintRes quicvarintres-p quicvarintres-hi quicvarintres-lo quicvarintres-next quicvarintres-err
+          QuicLongHdrRes quiclonghdrres-p quiclonghdrres-version quiclonghdrres-pkt-type
+          quiclonghdrres-dcid-pos quiclonghdrres-dcid-len quiclonghdrres-scid-pos quiclonghdrres-scid-len
+          quiclonghdrres-token-pos quiclonghdrres-token-len quiclonghdrres-payload-pos quiclonghdrres-payload-len
+          quiclonghdrres-next quiclonghdrres-err
+          quic-u62-valid? quic-u62-le? quic-u62-add-fits? quic-u62-le-2p60?
+          quic-varint-size-u62 quic-scan-varint quic-encode-varint-u62
+          quic-long-pkt-type quic-validate-long-hdr quic-validate-short-hdr
+          quic-utf8-valid? quic-scan-frame quic-validate-frames quic-valid-frames? quic-valid?
+          quic-encode-padding quic-encode-ping
+          quic-crypto-hdr-size quic-encode-crypto-hdr
+          quic-stream-hdr-size quic-encode-stream-hdr
+          quic-encode-varint-u62-checked quic-encode-crypto-hdr-checked quic-encode-stream-hdr-checked)
+
+  ;; Decoded RFC 9000 62-bit variable-length integer split into `(hi30, lo32)` limbs (`err = 0` ok; `-1` bad bounds, `-2` trunc, `-3` non-minimal).
+  (data QuicVarintRes
+    (QuicVarintRes (hi i64) (lo i64) (next i64) (err i64)))
+
+  ;; Decoded RFC 9000 / RFC 9369 Long Header (`pkt-type`: `0=Initial, 1=0-RTT, 2=Handshake, 3=Retry, 4=VN`; `err = 0` ok).
+  (data QuicLongHdrRes
+    (QuicLongHdrRes (version i64) (pkt-type i64) (dcid-pos i64) (dcid-len i64)
+                    (scid-pos i64) (scid-len i64) (token-pos i64) (token-len i64)
+                    (payload-pos i64) (payload-len i64) (next i64) (err i64)))
+
+  ;; ==========================================================================
+  ;; 1. Overflow-Free Span, Byte Access & Exact 62-Bit `(hi30, lo32)` Limbs
+  ;; ==========================================================================
+
+  ;; True when `[pos, pos + k)` lies strictly within `[0, n]` without integer overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe big-endian u32 load from `buf[pos..pos+4)`.
+  (def- get-u32be ((buf u8-vec) (pos i64)) -> i64
+    (if (check-span (u8-vec-len buf) pos 4)
+      (+ (+ (+ (* (get-u8 buf pos) 16777216) (* (get-u8 buf (+ pos 1)) 65536))
+            (* (get-u8 buf (+ pos 2)) 256))
+         (get-u8 buf (+ pos 3)))
+      0))
+
+  ;; Safe big-endian u32 store into affine `!u8-vec` at `wp..wp+4`.
+  (def- put-u32be ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= v 0) (<= v 4294967295) (check-span (u8-vec-len out) wp 4))
+      (let* (((o0 !u8-vec) (put-u8 out wp (/ v 16777216)))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 65536) 256)))
+             ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ v 256) 256))))
+        (put-u8 o2 (+ wp 3) (mod v 256)))
+      out))
+
+  ;; True when `(hi, lo)` is a canonical 62-bit unsigned value (`0 <= hi < 2^30`, `0 <= lo < 2^32`).
+  (def quic-u62-valid? ((hi i64) (lo i64)) -> bool
+    (and (>= hi 0) (<= hi 1073741823) (>= lo 0) (<= lo 4294967295)))
+
+  ;; True when valid 62-bit `(ahi, alo) <= (bhi, blo)`.
+  (def quic-u62-le? ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> bool
+    (and (quic-u62-valid? ahi alo) (quic-u62-valid? bhi blo)
+         (or (< ahi bhi) (and (= ahi bhi) (<= alo blo)))))
+
+  ;; True when valid 62-bit `(ahi, alo) + (bhi, blo) <= 2^62 - 1` without overflow.
+  (def quic-u62-add-fits? ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> bool
+    (if (or (not (quic-u62-valid? ahi alo)) (not (quic-u62-valid? bhi blo)))
+      nil
+      (let* ((lsum (+ alo blo))
+             (carry (if (>= lsum 4294967296) 1 0)))
+        (<= (+ (+ ahi bhi) carry) 1073741823))))
+
+  ;; High 30-bit limb of `(ahi, alo) + (bhi, blo)` (caller ensures `quic-u62-add-fits?`).
+  (def- u62-add-hi ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> i64
+    (+ (+ ahi bhi) (if (>= (+ alo blo) 4294967296) 1 0)))
+
+  ;; Low 32-bit limb of `(ahi, alo) + (bhi, blo)`.
+  (def- u62-add-lo ((alo i64) (blo i64)) -> i64
+    (let ((s (+ alo blo)))
+      (if (>= s 4294967296) (- s 4294967296) s)))
+
+  ;; High 30-bit limb of `(ahi, alo) - (bhi, blo)` (caller ensures `(bhi, blo) <= (ahi, alo)`).
+  (def- u62-sub-hi ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> i64
+    (- (- ahi bhi) (if (< alo blo) 1 0)))
+
+  ;; Low 32-bit limb of `(ahi, alo) - (bhi, blo)` (caller ensures `(bhi, blo) <= (ahi, alo)`).
+  (def- u62-sub-lo ((alo i64) (blo i64)) -> i64
+    (if (< alo blo) (- (+ alo 4294967296) blo) (- alo blo)))
+
+  ;; True when valid 62-bit `(hi, lo) <= 2^60` (RFC 9000 MAX_STREAMS / STREAMS_BLOCKED ceiling).
+  (def quic-u62-le-2p60? ((hi i64) (lo i64)) -> bool
+    (and (quic-u62-valid? hi lo)
+         (or (< hi 268435456) (and (= hi 268435456) (= lo 0)))))
+
+  ;; True when 62-bit `(hi, lo)` fits within remaining packet byte count `rem`.
+  (def- u62-fits-rem? ((hi i64) (lo i64) (rem i64)) -> bool
+    (and (= hi 0) (>= lo 0) (<= lo rem)))
+
+  ;; ==========================================================================
+  ;; 2. RFC 9000 Section 16 Variable-Length 62-Bit Integers
+  ;; ==========================================================================
+
+  ;; Exact canonical RFC 9000 varint byte size (`1, 2, 4, 8`) for `(hi30, lo32)`, or `0` if out of range.
+  (def quic-varint-size-u62 ((hi i64) (lo i64)) -> i64
+    (cond
+      ((not (quic-u62-valid? hi lo)) 0)
+      ((> hi 0) 8)
+      ((< lo 64) 1)
+      ((< lo 16384) 2)
+      ((< lo 1073741824) 4)
+      (t 8)))
+
+  ;; Decode high 30-bit limb of a validated RFC 9000 varint starting at `buf[pos]`.
+  (def- varint-hi ((buf u8-vec) (pos i64)) -> i64
+    (let ((b0 (get-u8 buf pos)))
+      (if (= (/ b0 64) 3)
+        (+ (+ (+ (* (mod b0 64) 16777216) (* (get-u8 buf (+ pos 1)) 65536))
+              (* (get-u8 buf (+ pos 2)) 256))
+           (get-u8 buf (+ pos 3)))
+        0)))
+
+  ;; Decode low 32-bit limb of a validated RFC 9000 varint starting at `buf[pos]`.
+  (def- varint-lo ((buf u8-vec) (pos i64)) -> i64
+    (let* ((b0 (get-u8 buf pos))
+           (tag (/ b0 64))
+           (v0 (mod b0 64)))
+      (cond
+        ((= tag 0) v0)
+        ((= tag 1) (+ (* v0 256) (get-u8 buf (+ pos 1))))
+        ((= tag 2)
+         (+ (+ (+ (* v0 16777216) (* (get-u8 buf (+ pos 1)) 65536))
+               (* (get-u8 buf (+ pos 2)) 256))
+            (get-u8 buf (+ pos 3))))
+        (t (get-u32be buf (+ pos 4))))))
+
+  ;; Zero-alloc RFC 9000 varint scanner returning next offset (`>= 0`) or error (`-1` bounds, `-2` trunc, `-3` non-minimal).
+  (def- scan-varint-next ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) -1)
+      ((= pos end) -2)
+      (t
+       (let* ((b0 (get-u8 buf pos))
+              (tag (/ b0 64))
+              (rem (- end pos)))
+         (cond
+           ((= tag 0) (+ pos 1))
+           ((= tag 1)
+            (cond
+              ((< rem 2) -2)
+              ((and strict-minimal (< (varint-lo buf pos) 64)) -3)
+              (t (+ pos 2))))
+           ((= tag 2)
+            (cond
+              ((< rem 4) -2)
+              ((and strict-minimal (< (varint-lo buf pos) 16384)) -3)
+              (t (+ pos 4))))
+           (t
+            (cond
+              ((< rem 8) -2)
+              ((and strict-minimal (= (varint-hi buf pos) 0) (< (varint-lo buf pos) 1073741824))
+               -3)
+              (t (+ pos 8)))))))))
+
+  ;; Decode an RFC 9000 62-bit varint at `buf[pos..end)` into `(hi30, lo32)` limbs.
+  (def quic-scan-varint ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> QuicVarintRes
+    (let ((nx (scan-varint-next buf pos end strict-minimal)))
+      (if (< nx 0)
+        (QuicVarintRes 0 0 -1 nx)
+        (QuicVarintRes (varint-hi buf pos) (varint-lo buf pos) nx 0))))
+
+  ;; Encode canonical minimal RFC 9000 62-bit varint `(hi30, lo32)` into affine `!u8-vec` at `wp`.
+  (def quic-encode-varint-u62 ((out !u8-vec) (wp i64) (hi i64) (lo i64)) -> !u8-vec
+    (let ((sz (quic-varint-size-u62 hi lo)))
+      (cond
+        ((or (= sz 0) (not (check-span (u8-vec-len out) wp sz))) out)
+        ((= sz 1) (put-u8 out wp lo))
+        ((= sz 2) (put-u8 (put-u8 out wp (+ 64 (/ lo 256))) (+ wp 1) (mod lo 256)))
+        ((= sz 4)
+         (let* (((o0 !u8-vec) (put-u8 out wp (+ 128 (/ lo 16777216))))
+                ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ lo 65536) 256)))
+                ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ lo 256) 256))))
+           (put-u8 o2 (+ wp 3) (mod lo 256))))
+        (t
+         (let* (((o0 !u8-vec) (put-u8 out wp (+ 192 (/ hi 16777216))))
+                ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ hi 65536) 256)))
+                ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ hi 256) 256)))
+                ((o3 !u8-vec) (put-u8 o2 (+ wp 3) (mod hi 256))))
+           (put-u32be o3 (+ wp 4) lo))))))
+
+  ;; ==========================================================================
+  ;; 3. RFC 9000 Section 17.2 / 17.3 & RFC 9369 Packet Header Validators
+  ;; ==========================================================================
+
+  ;; Normalize 2-bit long-header type (`0..3`) into `0=Initial, 1=0-RTT, 2=Handshake, 3=Retry`
+  ;; for supported versions QUIC v1 (`0x00000001`) and QUIC v2 (`0x6b3343cf`, RFC 9369).
+  (def quic-long-pkt-type ((version i64) (raw-type i64)) -> i64
+    (if (= version 1798521807)
+      (cond ((= raw-type 1) 0) ((= raw-type 2) 1) ((= raw-type 3) 2) (t 3))
+      raw-type))
+
+  ;; Construct an error `QuicLongHdrRes` carrying error code `err`.
+  (def- long-hdr-err ((err i64)) -> QuicLongHdrRes
+    (QuicLongHdrRes 0 -1 -1 0 -1 0 -1 0 -1 0 -1 err))
+
+  ;; Validate unprotected/framing structure of RFC 9000 §17.2 / RFC 8999 §5.1 / RFC 9369 QUIC Long Headers
+  ;; (VN, Initial, 0-RTT, Handshake, Retry) at `buf[pos..end)`. Rejects unsupported nonzero versions (`-14`),
+  ;; zero-length Retry tokens (`rem < 17`, `-2`), and zero `Length` on numbered packets (`Length >= 1` for
+  ;; mandatory 1..4B Packet Number + payload, `-2`).
+  (def quic-validate-long-hdr ((buf u8-vec) (pos i64) (end i64)) -> QuicLongHdrRes
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) (long-hdr-err -1))
+      ((< (- end pos) 6) (long-hdr-err -2))
+      (t
+       (let ((b0 (get-u8 buf pos))
+             (ver (get-u32be buf (+ pos 1)))
+             (dlen (get-u8 buf (+ pos 5)))
+             (dpos (+ pos 6)))
+         (cond
+           ((< b0 128) (long-hdr-err -4))
+           ((= ver 0)
+            (if (> (+ dlen 1) (- end dpos))
+              (long-hdr-err -2)
+              (let* ((slen (get-u8 buf (+ dpos dlen)))
+                     (spos (+ (+ dpos dlen) 1)))
+                (if (> slen (- end spos))
+                  (long-hdr-err -2)
+                  (let* ((after (+ spos slen))
+                         (rem (- end after)))
+                    (if (or (< rem 4) (not (= (mod rem 4) 0)))
+                      (long-hdr-err -2)
+                      (QuicLongHdrRes 0 4 dpos dlen spos slen -1 0 after rem end 0)))))))
+           ((and (not (= ver 1)) (not (= ver 1798521807))) (long-hdr-err -14))
+           ((not (= (mod (/ b0 64) 2) 1)) (long-hdr-err -5))
+           ((> dlen 20) (long-hdr-err -6))
+           ((> (+ dlen 1) (- end dpos)) (long-hdr-err -2))
+           (t
+            (let* ((slen (get-u8 buf (+ dpos dlen)))
+                   (spos (+ (+ dpos dlen) 1)))
+              (cond
+                ((> slen 20) (long-hdr-err -6))
+                ((> slen (- end spos)) (long-hdr-err -2))
+                (t
+                 (let ((after (+ spos slen))
+                       (ptype (quic-long-pkt-type ver (mod (/ b0 16) 4))))
+                   (cond
+                     ((= ptype 3)
+                      (let ((rem (- end after)))
+                        (if (< rem 17)
+                          (long-hdr-err -2)
+                          (let ((tlen (- rem 16)))
+                            (QuicLongHdrRes ver 3 dpos dlen spos slen after tlen (+ after tlen) 16 end 0)))))
+                     ((= ptype 0)
+                      (let ((tpos (scan-varint-next buf after end nil)))
+                        (if (< tpos 0)
+                          (long-hdr-err tpos)
+                          (let ((thi (varint-hi buf after))
+                                (tlo (varint-lo buf after)))
+                            (if (not (u62-fits-rem? thi tlo (- end tpos)))
+                              (long-hdr-err -2)
+                              (let* ((atok (+ tpos tlo))
+                                     (ppos (scan-varint-next buf atok end nil)))
+                                (if (< ppos 0)
+                                  (long-hdr-err ppos)
+                                  (let ((lhi (varint-hi buf atok))
+                                        (llo (varint-lo buf atok)))
+                                    (if (or (and (= lhi 0) (= llo 0))
+                                            (not (u62-fits-rem? lhi llo (- end ppos))))
+                                      (long-hdr-err -2)
+                                      (QuicLongHdrRes ver 0 dpos dlen spos slen tpos tlo ppos llo (+ ppos llo) 0))))))))))
+                     (t
+                      (let ((ppos (scan-varint-next buf after end nil)))
+                        (if (< ppos 0)
+                          (long-hdr-err ppos)
+                          (let ((lhi (varint-hi buf after))
+                                (llo (varint-lo buf after)))
+                            (if (or (and (= lhi 0) (= llo 0))
+                                    (not (u62-fits-rem? lhi llo (- end ppos))))
+                              (long-hdr-err -2)
+                              (QuicLongHdrRes ver ptype dpos dlen spos slen -1 0 ppos llo (+ ppos llo) 0)))))))))))))))))
+
+  ;; Validate RFC 9000 Section 17.3 Short Header (1-RTT), returning payload offset `pos + 1 + dcid-len` or error `< 0`.
+  (def quic-validate-short-hdr ((buf u8-vec) (pos i64) (n i64) (dcid-len i64)) -> i64
+    (cond
+      ((or (< pos 0) (<= n 0) (not (check-span (u8-vec-len buf) pos n))) -1)
+      ((or (< dcid-len 0) (> dcid-len 20)) -6)
+      ((< n (+ dcid-len 2)) -2)
+      (t
+       (let ((b0 (get-u8 buf pos)))
+         (cond
+           ((>= b0 128) -4)
+           ((not (= (mod (/ b0 64) 2) 1)) -5)
+           (t (+ pos (+ 1 dcid-len))))))))
+
+  ;; ==========================================================================
+  ;; 4. RFC 3629 UTF-8 & RFC 9000 Section 19 Decrypted Frame Stream Validator
+  ;; ==========================================================================
+
+  ;; True when byte `b` is a valid RFC 3629 UTF-8 continuation byte (`0x80..0xBF`).
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (>= b 128) (<= b 191)))
+
+  ;; Validate one RFC 3629 UTF-8 code point at `buf[pos..end)`, returning byte width `1..4` or `0` on error.
+  (def- utf8-step ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (let ((b0 (get-u8 buf pos)))
+      (cond
+        ((and (>= b0 0) (<= b0 127)) 1)
+        ((and (>= b0 194) (<= b0 223))
+         (if (and (<= (+ pos 2) end) (utf8-cont? (get-u8 buf (+ pos 1)))) 2 0))
+        ((= b0 224)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 160) (<= b1 191)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((or (and (>= b0 225) (<= b0 236)) (and (>= b0 238) (<= b0 239)))
+         (if (and (<= (+ pos 3) end)
+                  (utf8-cont? (get-u8 buf (+ pos 1)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((= b0 237)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 159)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((= b0 240)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 144) (<= b1 191)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        ((and (>= b0 241) (<= b0 243))
+         (if (and (<= (+ pos 4) end)
+                  (utf8-cont? (get-u8 buf (+ pos 1)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        ((= b0 244)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 143)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        (t 0))))
+
+  ;; Validate `buf[pos..end)` as strict RFC 3629 UTF-8.
+  (def- utf8-valid-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((or (< pos 0) (> pos end) (>= pos (u8-vec-len buf))) nil)
+      (t
+       (let ((step (utf8-step buf pos end)))
+         (if (<= step 0) nil (utf8-valid-loop buf (+ pos step) end (- rem 1)))))))
+
+  ;; True when `buf[pos..pos+n)` is valid RFC 3629 UTF-8 (used for CONNECTION_CLOSE reason phrases).
+  (def quic-utf8-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (not (check-span (u8-vec-len buf) pos n))
+      nil
+      (utf8-valid-loop buf pos (+ pos n) n)))
+
+  ;; Skip `k` consecutive RFC 9000 varints starting at `buf[pos..end)`.
+  (def- skip-varints ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool) (k i64)) -> i64
+    (requires (>= k 0))
+    (decreases k)
+    (if (<= k 0)
+      pos
+      (let ((nx (scan-varint-next buf pos end strict-minimal)))
+        (if (< nx 0) nx (skip-varints buf nx end strict-minimal (- k 1))))))
+
+  ;; True when one ACK Range `(gap, rlen)` fits strictly below current `smallest` (`gap + 2 <= smallest` and `rlen <= smallest - gap - 2`).
+  (def- ack-range-valid? ((ghi i64) (glo i64) (rhi i64) (rlo i64) (shi i64) (slo i64)) -> bool
+    (if (not (quic-u62-add-fits? ghi glo 0 2))
+      nil
+      (let ((g2hi (u62-add-hi ghi glo 0 2))
+            (g2lo (u62-add-lo glo 2)))
+        (if (not (quic-u62-le? g2hi g2lo shi slo))
+          nil
+          (quic-u62-le? rhi rlo (u62-sub-hi shi slo g2hi g2lo) (u62-sub-lo slo g2lo))))))
+
+  ;; High 30-bit limb of `smallest - (gap + 2) - rlen` for a validated ACK Range.
+  (def- ack-next-shi ((ghi i64) (glo i64) (rhi i64) (rlo i64) (shi i64) (slo i64)) -> i64
+    (let ((g2hi (u62-add-hi ghi glo 0 2))
+          (g2lo (u62-add-lo glo 2)))
+      (u62-sub-hi (u62-sub-hi shi slo g2hi g2lo) (u62-sub-lo slo g2lo) rhi rlo)))
+
+  ;; Low 32-bit limb of `smallest - (gap + 2) - rlen` for a validated ACK Range.
+  (def- ack-next-slo ((glo i64) (rlo i64) (slo i64)) -> i64
+    (u62-sub-lo (u62-sub-lo slo (u62-add-lo glo 2)) rlo))
+
+  ;; Validate `rem` additional ACK Range `(Gap, Ack Range Length)` pairs with exact 62-bit monotonic underflow check.
+  (def- ack-ranges-loop ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)
+                         (shi i64) (slo i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      pos
+      (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+        (if (< p1 0)
+          p1
+          (let ((p2 (scan-varint-next buf p1 end strict-minimal)))
+            (if (< p2 0)
+              p2
+              (let ((ghi (varint-hi buf pos))
+                    (glo (varint-lo buf pos))
+                    (rhi (varint-hi buf p1))
+                    (rlo (varint-lo buf p1)))
+                (if (not (ack-range-valid? ghi glo rhi rlo shi slo))
+                  -7
+                  (ack-ranges-loop buf p2 end strict-minimal
+                                   (ack-next-shi ghi glo rhi rlo shi slo)
+                                   (ack-next-slo glo rlo slo)
+                                   (- rem 1))))))))))
+
+  ;; Validate RFC 9000 Section 19.3 ACK (`0x02`) or ACK_ECN (`0x03`) frame body starting at `pos`.
+  (def- scan-ack-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool) (has-ecn bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let ((lhi (varint-hi buf pos))
+              (llo (varint-lo buf pos))
+              (p2 (scan-varint-next buf p1 end strict-minimal)))
+          (if (< p2 0)
+            p2
+            (let ((p3 (scan-varint-next buf p2 end strict-minimal)))
+              (if (< p3 0)
+                p3
+                (let ((chi (varint-hi buf p2))
+                      (clo (varint-lo buf p2))
+                      (p4 (scan-varint-next buf p3 end strict-minimal)))
+                  (if (< p4 0)
+                    p4
+                    (let ((fhi (varint-hi buf p3))
+                          (flo (varint-lo buf p3)))
+                      (cond
+                        ((not (quic-u62-le? fhi flo lhi llo)) -7)
+                        ((< clo 0) -2)
+                        ((or (> chi 0) (> clo (/ (- end p4) 2))) -2)
+                        (t
+                         (let ((p5 (ack-ranges-loop buf p4 end strict-minimal
+                                                    (u62-sub-hi lhi llo fhi flo)
+                                                    (u62-sub-lo llo flo)
+                                                    clo)))
+                           (cond
+                             ((< p5 0) p5)
+                             (has-ecn
+                              (skip-varints buf p5 end strict-minimal 3))
+                             (t p5)))))))))))))))
+
+  ;; Validate RFC 9000 Section 19.6 CRYPTO (`0x06`) frame body: `offset + len <= 2^62 - 1` and payload bounds.
+  (def- scan-crypto-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let ((ohi (varint-hi buf pos))
+              (olo (varint-lo buf pos))
+              (p2 (scan-varint-next buf p1 end strict-minimal)))
+          (if (< p2 0)
+            p2
+            (let ((lhi (varint-hi buf p1))
+                  (llo (varint-lo buf p1)))
+              (cond
+                ((not (quic-u62-add-fits? ohi olo lhi llo)) -8)
+                ((not (u62-fits-rem? lhi llo (- end p2))) -2)
+                (t (+ p2 llo)))))))))
+
+  ;; Validate RFC 9000 Section 19.8 STREAM (`0x08..0x0F`) frame body: flags, `offset + len <= 2^62 - 1`, and bounds.
+  (def- scan-stream-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool) (flags i64)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let* ((has-off (>= flags 4))
+               (has-len (= (mod (/ flags 2) 2) 1))
+               (p2 (if has-off (scan-varint-next buf p1 end strict-minimal) p1)))
+          (if (< p2 0)
+            p2
+            (let ((ohi (if has-off (varint-hi buf p1) 0))
+                  (olo (if has-off (varint-lo buf p1) 0)))
+              (if has-len
+                (let ((p3 (scan-varint-next buf p2 end strict-minimal)))
+                  (if (< p3 0)
+                    p3
+                    (let ((lhi (varint-hi buf p2))
+                          (llo (varint-lo buf p2)))
+                      (cond
+                        ((not (quic-u62-add-fits? ohi olo lhi llo)) -8)
+                        ((not (u62-fits-rem? lhi llo (- end p3))) -2)
+                        (t (+ p3 llo))))))
+                (let ((rem (- end p2)))
+                  (if (not (quic-u62-add-fits? ohi olo 0 rem)) -8 end)))))))))
+
+  ;; Validate RFC 9000 Section 19.15 NEW_CONNECTION_ID (`0x18`): `retire <= seq`, `1 <= cid_len <= 20`, 16B token.
+  (def- scan-new-cid-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let ((shi (varint-hi buf pos))
+              (slo (varint-lo buf pos))
+              (p2 (scan-varint-next buf p1 end strict-minimal)))
+          (if (< p2 0)
+            p2
+            (let ((rhi (varint-hi buf p1))
+                  (rlo (varint-lo buf p1)))
+              (cond
+                ((not (quic-u62-le? rhi rlo shi slo)) -11)
+                ((>= p2 end) -2)
+                (t
+                 (let ((clen (get-u8 buf p2)))
+                   (cond
+                     ((or (< clen 1) (> clen 20)) -6)
+                     ((< (- end (+ p2 1)) (+ clen 16)) -2)
+                     (t (+ (+ p2 1) (+ clen 16)))))))))))))
+
+  ;; Validate RFC 9000 Section 19.19 CONNECTION_CLOSE (`0x1C`/`0x1D`) frame body with optional UTF-8 reason check.
+  (def- scan-close-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)
+                          (is-transport bool) (check-utf8 bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let ((p2 (if is-transport (scan-varint-next buf p1 end strict-minimal) p1)))
+          (if (< p2 0)
+            p2
+            (let ((p3 (scan-varint-next buf p2 end strict-minimal)))
+              (if (< p3 0)
+                p3
+                (let ((lhi (varint-hi buf p2))
+                      (llo (varint-lo buf p2)))
+                  (cond
+                    ((not (u62-fits-rem? lhi llo (- end p3))) -2)
+                    ((and check-utf8 (not (quic-utf8-valid? buf p3 llo))) -12)
+                    (t (+ p3 llo)))))))))))
+
+  ;; Validate one MAX_STREAMS (`0x12`/`0x13`) or STREAMS_BLOCKED (`0x16`/`0x17`) frame body (`<= 2^60`).
+  (def- scan-max-streams-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (cond
+        ((< p1 0) p1)
+        ((quic-u62-le-2p60? (varint-hi buf pos) (varint-lo buf pos)) p1)
+        (t -10))))
+
+  ;; Validate one NEW_TOKEN (`0x07`) frame body (`token_len >= 1` and within packet bounds).
+  (def- scan-new-token-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool)) -> i64
+    (let ((p1 (scan-varint-next buf pos end strict-minimal)))
+      (if (< p1 0)
+        p1
+        (let ((lhi (varint-hi buf pos))
+              (llo (varint-lo buf pos)))
+          (cond
+            ((and (= lhi 0) (= llo 0)) -9)
+            ((not (u62-fits-rem? lhi llo (- end p1))) -2)
+            (t (+ p1 llo)))))))
+
+  ;; Validate one RFC 9000 frame at `buf[pos..end)`, returning exact next offset (`> pos`) or negative error code.
+  ;; Frame Type varints are unconditionally minimal per RFC 9000 §12.4 / §16; body varints honor `strict-minimal`.
+  (def quic-scan-frame ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool) (check-utf8 bool)) -> i64
+    (let ((p0 (scan-varint-next buf pos end t)))
+      (if (< p0 0)
+        p0
+        (let ((fhi (varint-hi buf pos))
+              (ft (varint-lo buf pos)))
+          (cond
+            ((not (= fhi 0)) -13)
+            ((or (= ft 0) (= ft 1) (= ft 30)) p0)
+            ((= ft 2) (scan-ack-frame buf p0 end strict-minimal nil))
+            ((= ft 3) (scan-ack-frame buf p0 end strict-minimal t))
+            ((= ft 4) (skip-varints buf p0 end strict-minimal 3))
+            ((= ft 5) (skip-varints buf p0 end strict-minimal 2))
+            ((= ft 6) (scan-crypto-frame buf p0 end strict-minimal))
+            ((= ft 7) (scan-new-token-frame buf p0 end strict-minimal))
+            ((and (>= ft 8) (<= ft 15)) (scan-stream-frame buf p0 end strict-minimal (- ft 8)))
+            ((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 1))
+            ((or (= ft 17) (= ft 21)) (skip-varints buf p0 end strict-minimal 2))
+            ((or (= ft 18) (= ft 19) (= ft 22) (= ft 23)) (scan-max-streams-frame buf p0 end strict-minimal))
+            ((= ft 24) (scan-new-cid-frame buf p0 end strict-minimal))
+            ((or (= ft 26) (= ft 27)) (if (< (- end p0) 8) -2 (+ p0 8)))
+            ((= ft 28) (scan-close-frame buf p0 end strict-minimal t check-utf8))
+            ((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))
+            (t -13))))))
+
+  ;; Single-pass zero-alloc loop validating decrypted QUIC frames in `buf[pos..end)` with frame budget `rem`.
+  (def- frames-loop ((buf u8-vec) (pos i64) (end i64) (strict-minimal bool) (check-utf8 bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) pos)
+      ((<= rem 0) -15)
+      (t
+       (let ((nx (quic-scan-frame buf pos end strict-minimal check-utf8)))
+         (cond
+           ((< nx 0) nx)
+           ((<= nx pos) -1)
+           (t (frames-loop buf nx end strict-minimal check-utf8 (- rem 1))))))))
+
+  ;; Validate a decrypted RFC 9000 frame stream at `buf[off..off+n)`, returning exact `off + n` or negative error code.
+  ;; `check-utf8 = t` enforces strict RFC 3629 UTF-8 on `CONNECTION_CLOSE` reason phrases; pass `nil` for
+  ;; RFC 9000 `SHOULD`-permissive close reasons.
+  (def quic-validate-frames ((buf u8-vec) (off i64) (n i64) (max-frames i64) (require-nonempty bool)
+                             (strict-minimal bool) (check-utf8 bool)) -> i64
+    (cond
+      ((or (< off 0) (< n 0) (not (check-span (u8-vec-len buf) off n))
+           (< max-frames 1) (> max-frames 1048576))
+       -1)
+      ((= n 0) (if require-nonempty -14 off))
+      (t (frames-loop buf off (+ off n) strict-minimal check-utf8 max-frames))))
+
+  ;; True when `buf[off..off+n)` is a complete valid decrypted RFC 9000 frame stream (fail-closed on negative bounds).
+  ;; Pass `check-utf8 = nil` for RFC 9000 `SHOULD`-permissive `CONNECTION_CLOSE` reason phrases.
+  (def quic-valid-frames? ((buf u8-vec) (off i64) (n i64) (max-frames i64) (require-nonempty bool)
+                           (strict-minimal bool) (check-utf8 bool)) -> bool
+    (if (or (< off 0) (if require-nonempty (<= n 0) (< n 0))
+            (not (check-span (u8-vec-len buf) off n)))
+      nil
+      (let ((res (quic-validate-frames buf off n max-frames require-nonempty strict-minimal check-utf8)))
+        (and (>= res 0) (= res (+ off n))))))
+
+  ;; True when non-empty `buf[off..off+n)` is a valid RFC 9000 decrypted frame stream.
+  ;; Enforces strict RFC 3629 UTF-8 (`check-utf8 = t`) on `CONNECTION_CLOSE` reason phrases
+  ;; (use `quic-valid-frames?` with `check-utf8 = nil` for RFC 9000 `SHOULD`-permissive reasons).
+  (def quic-valid? ((buf u8-vec) (off i64) (n i64) (max-frames i64)) -> bool
+    (if (or (< off 0) (<= n 0) (not (check-span (u8-vec-len buf) off n)))
+      nil
+      (let ((res (quic-validate-frames buf off n max-frames t nil t)))
+        (and (>= res 0) (= res (+ off n))))))
+
+  ;; ==========================================================================
+  ;; 5. Canonical Checked QUIC Frame Encoders
+  ;; ==========================================================================
+
+  ;; Loop writing `rem` zero PADDING bytes (`0x00`) into affine `!u8-vec` starting at `wp`.
+  (def- encode-padding-loop ((out !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (encode-padding-loop (put-u8 out wp 0) (+ wp 1) (- rem 1))))
+
+  ;; Encode `count` RFC 9000 PADDING (`0x00`) frame bytes into affine `!u8-vec` at `wp`.
+  (def quic-encode-padding ((out !u8-vec) (wp i64) (count i64)) -> !u8-vec
+    (if (or (< count 0) (not (check-span (u8-vec-len out) wp count)))
+      out
+      (encode-padding-loop out wp count)))
+
+  ;; Encode one 1-byte RFC 9000 PING (`0x01`) frame into affine `!u8-vec` at `wp`.
+  (def quic-encode-ping ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (not (check-span (u8-vec-len out) wp 1)) out (put-u8 out wp 1)))
+
+  ;; Exact canonical byte length of a CRYPTO (`0x06`) frame header, or `0` if `offset + len > 2^62 - 1`.
+  (def quic-crypto-hdr-size ((ohi i64) (olo i64) (lhi i64) (llo i64)) -> i64
+    (if (not (quic-u62-add-fits? ohi olo lhi llo))
+      0
+      (+ 1 (+ (quic-varint-size-u62 ohi olo) (quic-varint-size-u62 lhi llo)))))
+
+  ;; Encode canonical RFC 9000 CRYPTO (`0x06`) frame header (`0x06`, offset varint, length varint) at `wp`.
+  (def quic-encode-crypto-hdr ((out !u8-vec) (wp i64) (ohi i64) (olo i64) (lhi i64) (llo i64)) -> !u8-vec
+    (let ((sz (quic-crypto-hdr-size ohi olo lhi llo)))
+      (if (or (= sz 0) (not (check-span (u8-vec-len out) wp sz)))
+        out
+        (let* ((osz (quic-varint-size-u62 ohi olo))
+               ((o0 !u8-vec) (put-u8 out wp 6))
+               ((o1 !u8-vec) (quic-encode-varint-u62 o0 (+ wp 1) ohi olo)))
+          (quic-encode-varint-u62 o1 (+ (+ wp 1) osz) lhi llo)))))
+
+  ;; Exact canonical byte length of a STREAM (`0x08..0x0F`) frame header, or `0` if invalid/overflow.
+  (def quic-stream-hdr-size ((has-off bool) (has-len bool) (shi i64) (slo i64)
+                             (ohi i64) (olo i64) (lhi i64) (llo i64)) -> i64
+    (let ((o-ok (if has-off (quic-u62-valid? ohi olo) t))
+          (l-ok (if has-len (quic-u62-valid? lhi llo) t))
+          (sum-ok (if (and has-off has-len) (quic-u62-add-fits? ohi olo lhi llo) t)))
+      (if (or (not (quic-u62-valid? shi slo)) (not o-ok) (not l-ok) (not sum-ok))
+        0
+        (+ (+ 1 (quic-varint-size-u62 shi slo))
+           (+ (if has-off (quic-varint-size-u62 ohi olo) 0)
+              (if has-len (quic-varint-size-u62 lhi llo) 0))))))
+
+  ;; Encode canonical RFC 9000 STREAM (`0x08..0x0F`) frame header at `wp`.
+  (def quic-encode-stream-hdr ((out !u8-vec) (wp i64) (fin bool) (has-off bool) (has-len bool)
+                               (shi i64) (slo i64) (ohi i64) (olo i64) (lhi i64) (llo i64)) -> !u8-vec
+    (let ((sz (quic-stream-hdr-size has-off has-len shi slo ohi olo lhi llo)))
+      (if (or (= sz 0) (not (check-span (u8-vec-len out) wp sz)))
+        out
+        (let* ((ft (+ (+ (+ 8 (if has-off 4 0)) (if has-len 2 0)) (if fin 1 0)))
+               (ssz (quic-varint-size-u62 shi slo))
+               (osz (if has-off (quic-varint-size-u62 ohi olo) 0))
+               ((o0 !u8-vec) (put-u8 out wp ft))
+               ((o1 !u8-vec) (quic-encode-varint-u62 o0 (+ wp 1) shi slo))
+               ((o2 !u8-vec) (if has-off (quic-encode-varint-u62 o1 (+ (+ wp 1) ssz) ohi olo) o1)))
+          (if has-len
+            (quic-encode-varint-u62 o2 (+ (+ (+ wp 1) ssz) osz) lhi llo)
+            o2)))))
+
+  ;; Checked Result-returning RFC 9000 62-bit varint emitter failing closed outside `[0, 2^62 - 1]`.
+  (def quic-encode-varint-u62-checked ((hi i64) (lo i64)) -> (res/Result u8-vec str)
+    (let ((sz (quic-varint-size-u62 hi lo)))
+      (if (or (< sz 1) (> sz 8))
+        (res/Err "quic_checked: varint out of 62-bit range")
+        (res/Ok (quic-encode-varint-u62 (u8-vec-make sz 0) 0 hi lo)))))
+
+  ;; Checked Result-returning CRYPTO (`0x06`) frame header emitter failing closed on `offset + len > 2^62 - 1`.
+  (def quic-encode-crypto-hdr-checked ((ohi i64) (olo i64) (lhi i64) (llo i64)) -> (res/Result u8-vec str)
+    (let ((sz (quic-crypto-hdr-size ohi olo lhi llo)))
+      (if (or (< sz 3) (> sz 17))
+        (res/Err "quic_checked: CRYPTO offset+length exceeds 2^62-1")
+        (res/Ok (quic-encode-crypto-hdr (u8-vec-make sz 0) 0 ohi olo lhi llo)))))
+
+  ;; Checked Result-returning STREAM (`0x08..0x0F`) frame header emitter failing closed on invalid fields or overflow.
+  (def quic-encode-stream-hdr-checked ((fin bool) (has-off bool) (has-len bool)
+                                       (shi i64) (slo i64) (ohi i64) (olo i64)
+                                       (lhi i64) (llo i64)) -> (res/Result u8-vec str)
+    (let ((sz (quic-stream-hdr-size has-off has-len shi slo ohi olo lhi llo)))
+      (if (or (< sz 2) (> sz 25))
+        (res/Err "quic_checked: invalid STREAM frame header fields")
+        (res/Ok (quic-encode-stream-hdr (u8-vec-make sz 0) 0 fin has-off has-len shi slo ohi olo lhi llo))))))
