@@ -355,11 +355,57 @@
         (filter-in-big-loop (cdr rows) col vals
                             (if (and (not (null k)) (has vals k)) (cons r acc) acc)))))
 
+  ;; Fast single-column DbInt predicate filter (delegates non-DbInt cells to exact cmp3 for full 3VL/type parity).
+  (def- filter-int-cmp ((rows (list (vec dbt/DbVal))) (col i64) (op i64) (tv i64) (target dbt/DbVal)
+                        (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (cell (col-at r col))
+             (ok (match cell
+                   ((dbt/DbInt x)
+                    (case op
+                      (0 (fx= x tv))
+                      (1 (not (fx= x tv)))
+                      (2 (fx< x tv))
+                      (3 (fx<= x tv))
+                      (4 (fx> x tv))
+                      (else (fx>= x tv))))
+                   (dbt/DbNull nil)
+                   (_ (fx= (cmp3 cell target op) 1)))))
+        (filter-int-cmp (cdr rows) col op tv target (if ok (cons r acc) acc)))))
+
+  ;; Single-pass DbRow-list filter for aql-where when predicate is a simple DbInt comparison (avoids intermediate aql-scan list).
+  (def- where-int-cmp ((rows (list dbt/DbRow)) (col i64) (op i64) (tv i64) (target dbt/DbVal)
+                       (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows)
+      (reverse acc)
+      (let* ((vs (dbt/dbrow-vals (car rows)))
+             (cell (col-at vs col))
+             (ok (match cell
+                   ((dbt/DbInt x)
+                    (case op
+                      (0 (fx= x tv))
+                      (1 (not (fx= x tv)))
+                      (2 (fx< x tv))
+                      (3 (fx<= x tv))
+                      (4 (fx> x tv))
+                      (else (fx>= x tv))))
+                   (dbt/DbNull nil)
+                   (_ (fx= (cmp3 cell target op) 1)))))
+        (where-int-cmp (cdr rows) col op tv target (if ok (cons vs acc) acc)))))
+
   ;; Rows where p evaluates to true (unknown rows are dropped); compiles large AqlIn lists into O(1) hash sets.
   (def aql-filter ((rows (list (vec dbt/DbVal))) (p AqlPred)) -> (list (vec dbt/DbVal))
     (if (or (null rows) (null (cdr rows)))
       (filter-loop rows p nil nil)
       (match p
+        ((AqlEq c (dbt/DbInt tv)) (filter-int-cmp rows c 0 tv (dbt/DbInt tv) nil))
+        ((AqlNe c (dbt/DbInt tv)) (filter-int-cmp rows c 1 tv (dbt/DbInt tv) nil))
+        ((AqlLt c (dbt/DbInt tv)) (filter-int-cmp rows c 2 tv (dbt/DbInt tv) nil))
+        ((AqlLe c (dbt/DbInt tv)) (filter-int-cmp rows c 3 tv (dbt/DbInt tv) nil))
+        ((AqlGt c (dbt/DbInt tv)) (filter-int-cmp rows c 4 tv (dbt/DbInt tv) nil))
+        ((AqlGe c (dbt/DbInt tv)) (filter-int-cmp rows c 5 tv (dbt/DbInt tv) nil))
         ((AqlIn c vs)
          (if (list-gt-p vs 16)
            (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil)
@@ -375,9 +421,17 @@
       (filter-loop (cdr rows) p in-sets
                    (if (fx= (eval-pred-with p (car rows) in-sets) 1) (cons (car rows) acc) acc))))
 
-  ;; Scan table tid and keep rows satisfying p.
+  ;; Scan table tid and keep rows satisfying p (single-pass over DbRow list for common DbInt predicates).
   (def aql-where ((snap st/DbSnap) (tid i64) (p AqlPred)) -> (list (vec dbt/DbVal))
-    (aql-filter (aql-scan snap tid) p))
+    (let ((raw (st/db-snap-all-rows snap tid)))
+      (match p
+        ((AqlEq c (dbt/DbInt tv)) (where-int-cmp raw c 0 tv (dbt/DbInt tv) nil))
+        ((AqlNe c (dbt/DbInt tv)) (where-int-cmp raw c 1 tv (dbt/DbInt tv) nil))
+        ((AqlLt c (dbt/DbInt tv)) (where-int-cmp raw c 2 tv (dbt/DbInt tv) nil))
+        ((AqlLe c (dbt/DbInt tv)) (where-int-cmp raw c 3 tv (dbt/DbInt tv) nil))
+        ((AqlGt c (dbt/DbInt tv)) (where-int-cmp raw c 4 tv (dbt/DbInt tv) nil))
+        ((AqlGe c (dbt/DbInt tv)) (where-int-cmp raw c 5 tv (dbt/DbInt tv) nil))
+        (_ (aql-filter (vals-of raw nil) p)))))
 
   ;; Project every row onto columns cs (out-of-range columns read as NULL).
   (def aql-project ((rows (list (vec dbt/DbVal))) (cs (list i64))) -> (list (vec dbt/DbVal))
@@ -582,9 +636,33 @@
                               (aqlagg-fsum fa) (f64+ (aqlagg-fcomp fa) (aqlagg-fcomp b))
                               (fx+ (aqlagg-nreal a) (aqlagg-nreal b)) (fx+ (aqlagg-nonnum a) (aqlagg-nonnum b)) mn mx))))))
 
-  ;; Aggregate column col over rows.
+  ;; Zero-allocation register-accumulator loop for integer/NULL columns, handing off to agg-loop on any non-int value.
+  (def- agg-loop-int ((rows (list (vec dbt/DbVal))) (col i64) (rcnt i64) (cnt i64)
+                      (isum i64) (mn i64) (mx i64)) -> (res/Result AqlAgg dbt/DbErr)
+    (if (null rows)
+      (res/Ok (make-aqlagg rcnt cnt isum 0.0 0.0 0 0
+                (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mn))
+                (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mx))))
+      (let ((v (col-at (car rows) col)))
+        (match v
+          (dbt/DbNull (agg-loop-int (cdr rows) col (fx+ rcnt 1) cnt isum mn mx))
+          ((dbt/DbInt n)
+           (cond
+             ((and (fx> n 0) (fx> isum (fx- (dbt/DB-I61-MAX) n))) (dbt/db-err-range "i61 addition overflow"))
+             ((and (fx< n 0) (fx< isum (fx- (dbt/DB-I61-MIN) n))) (dbt/db-err-range "i61 addition underflow"))
+             (t
+              (let ((mn1 (if (or (fx= cnt 0) (fx< n mn)) n mn))
+                    (mx1 (if (or (fx= cnt 0) (fx> n mx)) n mx)))
+                (agg-loop-int (cdr rows) col (fx+ rcnt 1) (fx+ cnt 1) (fx+ isum n) mn1 mx1)))))
+          (_
+           (let ((a0 (make-aqlagg rcnt cnt isum 0.0 0.0 0 0
+                       (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mn))
+                       (if (fx= cnt 0) (dbt/DbNull) (dbt/DbInt mx)))))
+             (agg-loop rows col a0)))))))
+
+  ;; Aggregate column col over rows (uses zero-alloc integer loop before falling back on non-integer values).
   (def aql-agg ((rows (list (vec dbt/DbVal))) (col i64)) -> (res/Result AqlAgg dbt/DbErr)
-    (agg-loop rows col (aql-agg-empty)))
+    (agg-loop-int rows col 0 0 0 0 0))
 
   ;; Accumulator loop behind aql-agg.
   (def- agg-loop ((rows (list (vec dbt/DbVal))) (col i64) (a AqlAgg)) -> (res/Result AqlAgg dbt/DbErr)

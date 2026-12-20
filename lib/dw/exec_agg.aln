@@ -495,13 +495,13 @@
              ((sel1 !i32-vec) (i32-vec-set sel out-i (fxor (fxshl i 1) (fxand mw 1)))))
         (q9-sel-pass1-word uv thresh (fx+ i 1) wend (fxshr mw 1) (fx+ out-i keep) sel1))))
 
-  ;; Q9 Pass 1 self-tail word driver: fills sel[0..m) and leaves m in sel[2048] (O(1) Wasm32 stack).
-  (def- q9-sel-pass1-outer ((uv i64-vec) (mbm (? i64-vec)) (thresh i64) (i i64) (nr i64) (out-i i64) (sel !i32-vec)) -> !i32-vec
+  ;; Q9 Pass 1 self-tail word driver: fills sel[0..m) and leaves m in sel[2048] (O(1) Wasm32 stack; div-free word index).
+  (def- q9-sel-pass1-outer ((uv i64-vec) (mbm (? i64-vec)) (thresh i64) (i i64) (wi i64) (nr i64) (out-i i64) (sel !i32-vec)) -> !i32-vec
     (if (fx>= i nr)
       (i32-vec-set sel 2048 out-i)
-      (let* ((mw (if (null mbm) 72057594037927935 (i64-vec-ref mbm (fx/ i 56)))) (w56 (fx+ i 56))
+      (let* ((mw (if (null mbm) 72057594037927935 (i64-vec-ref mbm wi))) (w56 (fx+ i 56))
              (wend (if (fx< w56 nr) w56 nr)) ((sel1 !i32-vec) (q9-sel-pass1-word uv thresh i wend mw out-i sel)))
-        (q9-sel-pass1-outer uv mbm thresh wend nr (i32-vec-ref sel1 2048) sel1))))
+        (q9-sel-pass1-outer uv mbm thresh wend (fx+ wi 1) nr (i32-vec-ref sel1 2048) sel1))))
 
   ;; Q9 Pass 2 packed counts leaf over sel[0..m) (O(1) Wasm32 stack).
   (def- q9-pass2-cpack ((rv i32-vec) (cv i32-vec) (stride i64) (sel &i32-vec) (j i64) (m i64) (c-pack !i64-vec)) -> !i64-vec
@@ -576,7 +576,7 @@
                     ((c/ChunkF64 mv mbm)
                      (cond
                        ((and in-rng (null u-bm) (null r-bm) (null c-bm) (fx<= nr 2048))
-                        (let* (((sel1 !i32-vec) (q9-sel-pass1-outer uv mbm thresh 0 nr 0 sel))
+                        (let* (((sel1 !i32-vec) (q9-sel-pass1-outer uv mbm thresh 0 0 nr 0 sel))
                                (m (i32-vec-ref sel1 2048))
                                ((tcp1 !i64-vec) (q9-pass2-cpack rv cv stride sel1 0 m tcp))
                                ((tsn1 !f64-vec) (q9-pass2-snn rv cv mv stride sel1 0 m tsn)))
@@ -626,6 +626,13 @@
       ((fx= (char-code-at bs (fx+ base pi)) (char-code-at pfx pi)) (q10-tail-eq bs base pfx (fx+ pi 1) plen))
       (t nil)))
 
+  ;; Tight 4-register full-56-bit prefix7 skip scan (plen >= 7 -> no masking needed; BCE-friendly 1x loop).
+  (def- q10-skip-p7-eq ((pfx7v i64-vec) (p7-target i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (i64-vec-ref pfx7v i) p7-target) i)
+      (t (q10-skip-p7-eq pfx7v p7-target (fx+ i 1) n))))
+
   ;; Tight 5-register prefix7 skip scan: first row index >= i whose masked prefix7 equals p7-target, or n when none.
   (def- q10-skip-p7 ((pfx7v i64-vec) (p7-target i64) (p7-mask i64) (i i64) (n i64)) -> i64
     (cond
@@ -638,7 +645,9 @@
   (def- q10-chunk-loop-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (amtv f64-vec)
                            (pfx str) (plen i64) (p7-target i64) (p7-mask i64) (tail7 i64)
                            (i0 i64) (n i64) (cnt i64) (sum-a f64) (comp-a f64)) -> (tuple i64 f64 f64)
-    (let ((i (q10-skip-p7 pfx7v p7-target p7-mask i0 n)))
+    (let ((i (if (fx= p7-mask 72057594037927935)
+               (q10-skip-p7-eq pfx7v p7-target i0 n)
+               (q10-skip-p7 pfx7v p7-target p7-mask i0 n))))
       (if (fx>= i n)
         (vec cnt sum-a comp-a)
         (let ((s0 (i64-vec-ref offs i)) (s1 (i64-vec-ref offs (fx+ i 1))))
