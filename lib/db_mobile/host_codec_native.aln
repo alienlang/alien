@@ -71,36 +71,25 @@
 
 ;; Validate 16-byte lowercase hex edition identifier.
 (def hc-edition-id-valid ((ed-id int)) -> bool !ffi
-  (let ((s (read-cstr-max ed-id 16)))
-    (if (null s) nil (st/edition-id-valid-p s))))
+  (let ((s (read-cstr-max ed-id 16))) (if (null s) nil (st/edition-id-valid-p s))))
 
 ;; Validate 19-byte edition directory name "ed-<16 lowercase hex>".
 (def hc-edition-dir-valid ((dir-name int)) -> bool !ffi
-  (let ((s (read-cstr-max dir-name 19)))
-    (if (null s) nil (st/edition-dir-valid-p s))))
+  (let ((s (read-cstr-max dir-name 19))) (if (null s) nil (st/edition-dir-valid-p s))))
 
 ;; Check whether byte c is permitted in a raw database name [a-zA-Z0-9_-].
 (def- raw-name-char-p ((c i64)) -> bool
-  (or (and (fx>= c 97) (fx<= c 122))
-      (and (fx>= c 65) (fx<= c 90))
-      (and (fx>= c 48) (fx<= c 57))
-      (fx= c 95)
-      (fx= c 45)))
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45)))
 
 ;; Verify all bytes in s[i..n) are valid raw database name characters.
 (def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (raw-name-char-p (char-code-at s i))) nil)
-    (t (raw-name-loop s (fx+ i 1) n))))
+  (cond ((fx>= i n) t) ((not (raw-name-char-p (char-code-at s i))) nil) (t (raw-name-loop s (fx+ i 1) n))))
 
 ;; Validate raw database name (1..120 bytes of [a-zA-Z0-9_-]).
 (def hc-raw-name-valid ((name int)) -> bool !ffi
   (let ((s (read-cstr-max name 120)))
-    (if (null s)
-      nil
-      (let ((n (len s)))
-        (and (fx>= n 1) (fx<= n 120) (raw-name-loop s 0 n))))))
+    (if (null s) nil (let ((n (len s))) (and (fx>= n 1) (fx<= n 120) (raw-name-loop s 0 n))))))
 
 ;; Encode valid raw database name s[i..n) into sb, escaping uppercase A..Z as +a..+z.
 (def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -121,53 +110,37 @@
 
 ;; Validate canonical +-encoded database name (1..240 bytes, 1..120 decoded chars).
 (def hc-enc-name-valid ((enc-name int)) -> bool !ffi
-  (let ((s (read-cstr-max enc-name 240)))
-    (if (null s) nil (st/enc-name-valid-p s))))
+  (let ((s (read-cstr-max enc-name 240))) (if (null s) nil (st/enc-name-valid-p s))))
 
 ;; Validate boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding ".", "..", and "unknown").
 (def hc-boot-id-valid ((boot-id int)) -> bool !ffi
-  (let ((s (read-cstr-max boot-id 128)))
-    (if (null s) nil (st/boot-id-valid-p s))))
+  (let ((s (read-cstr-max boot-id 128))) (if (null s) nil (st/boot-id-valid-p s))))
 
 ;; Validate bridge queryTag characters [0-9A-Za-z._:-] and reject consecutive ".." traversal sequences.
 (def- query-tag-loop ((s str) (i i64) (n i64) (prev i64)) -> bool
-  (if (fx>= i n)
-    t
+  (if (fx>= i n) t
     (let ((c (char-code-at s i)))
-      (cond
-        ((and (fx= c 46) (fx= prev 46)) nil)
-        ((or (and (fx>= c 48) (fx<= c 57))
-             (and (fx>= c 65) (fx<= c 90))
-             (and (fx>= c 97) (fx<= c 122))
-             (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
-         (query-tag-loop s (fx+ i 1) n c))
-        (t nil)))))
+      (cond ((and (fx= c 46) (fx= prev 46)) nil)
+            ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                 (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
+             (query-tag-loop s (fx+ i 1) n c))
+            (t nil)))))
 
 ;; Validate bridge queryTag (1..64 bytes of [0-9A-Za-z._:-] with no "..").
 (def hc-bridge-query-tag-valid ((query-tag int)) -> bool !ffi
   (let ((s (read-cstr-max query-tag 64)))
-    (if (null s)
-      nil
-      (let ((n (len s)))
-        (and (fx>= n 1) (fx<= n 64) (query-tag-loop s 0 n 0))))))
+    (if (null s) nil (let ((n (len s))) (and (fx>= n 1) (fx<= n 64) (query-tag-loop s 0 n 0))))))
 
 ;; Validate engine filename (manifest.{0,1}, genesis.adms, log-<u60>.adml, seg-<u60>-<u60>.adms).
 (def hc-engine-file-name-valid ((fname int)) -> bool !ffi
-  (let ((s (read-cstr-max fname 32)))
-    (if (null s) nil (st/engine-file-name-p s))))
+  (let ((s (read-cstr-max fname 32))) (if (null s) nil (st/engine-file-name-p s))))
 
 ;; Return 1 iff fname is an engine file that initial creation never writes (fail-closed :on-error 1).
 (def hc-post-create-engine-file ((fname int)) -> i64 !ffi
   (let ((s (read-cstr-max fname 32)))
-    (cond
-      ((null s) 0)
-      ((and (st/engine-file-name-p s)
-            (not (equal s "manifest.0"))
-            (not (equal s "manifest.1"))
-            (not (equal s "genesis.adms"))
-            (not (equal s "log-1.adml")))
-       1)
-      (t 0))))
+    (if (and (not (null s)) (st/engine-file-name-p s) (not (equal s "manifest.0"))
+             (not (equal s "manifest.1")) (not (equal s "genesis.adms")) (not (equal s "log-1.adml")))
+      1 0)))
 
 ;; ---------------------------------------------------------------------------
 ;; Native .intent-failed-* Marker Helpers
@@ -327,37 +300,372 @@
              (write-cstr-fit (ffi-ptr-add out 147) 241 (st/writefailedrec-enc-name wf))
              (HC-OK))))))))
 
+;; Validate common 64 KiB ADMN v1 slot framing, CRC32C, gen in [1..DB_U60_MAX], and durability pair.
+(def- admn-slot-ok-p ((slot int) (len int)) -> bool !ffi
+  (let ((sbytes (sg/ADMN-SLOT-BYTES)))
+    (and (not (ffi-ptr-null? slot)) (fixnump len) (fx= len sbytes)
+         (fx= (ffi-read-u32 slot 0) 1313686593) (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION))
+         (fx= (ffi-crc32c slot (fx- sbytes 4)) (ffi-read-u32 slot (fx- sbytes 4)))
+         (let ((gen (ffi-read-u64 slot 8)))
+           (and (fixnump gen) (fx>= gen 1) (fx<= gen (dbt/DB-U60-MAX))
+                (sg/durability-valid-p (ffi-read-u8 slot 16) (ffi-read-u8 slot 17)))))))
+
 ;; Zero-copy validate a 64 KiB ADMN v1 manifest slot directly from raw pointer (0 B GC alloc)
 ;; and populate AdmSlotHeader (0:gen, 8:mode, 9:cls, 16:heap_budget).
 (def hc-admn-slot-header ((slot int) (len int) (out int)) -> i64 !ffi
-  (let ((sbytes (sg/ADMN-SLOT-BYTES)))
+  (if (or (ffi-ptr-null? out) (not (admn-slot-ok-p slot len)))
+    (HC-ERR-BAD-RECORD)
+    (let* ((raw-bud (ffi-read-u64 slot 20))
+           (bud (if (and (fixnump raw-bud) (fx>= raw-bud 0) (fx<= raw-bud (dbt/DB-U60-MAX))) raw-bud -1)))
+      (ffi-write-u64 out 0 (ffi-read-u64 slot 8))
+      (ffi-write-u8 out 8 (ffi-read-u8 slot 16))
+      (ffi-write-u8 out 9 (ffi-read-u8 slot 17))
+      (ffi-write-i64 out 16 bud)
+      (HC-OK))))
+
+;; ---------------------------------------------------------------------------
+;; Wave 2A: Pure Mountinfo, Edition Classifier, Name Parsers & Error Mappers
+;; ---------------------------------------------------------------------------
+
+;; Return true iff foreign ptr[off..off+n) equals Alien string s[i..n).
+(def- ptr-eq-str ((p int) (off i64) (s str) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((not (fx= (ffi-read-u8 p (fx+ off i)) (char-code-at s i))) nil)
+        (t (ptr-eq-str p off s (fx+ i 1) n))))
+
+;; Parse canonical unsigned decimal u60 in ptr[i..e) (no leading zero except "0"); returns -1 on invalid.
+(def- ptr-parse-u60 ((p int) (i i64) (e i64) (acc i64) (first bool)) -> i64 !ffi
+  (if (fx>= i e) (if first -1 acc)
+    (let ((c (ffi-read-u8 p i)))
+      (cond ((or (fx< c 48) (fx> c 57) (and first (fx= c 48) (fx< (fx+ i 1) e))) -1)
+            (t (let ((d (fx- c 48)))
+                 (if (fx> acc (fx/ (fx- (dbt/DB-U60-MAX) d) 10)) -1
+                   (ptr-parse-u60 p (fx+ i 1) e (fx+ (fx* acc 10) d) nil))))))))
+
+;; Return true iff foreign span ptr[s..e) equals canonical decimal "maj:min".
+(def- ptr-eq-dev ((p int) (s i64) (e i64) (maj i64) (min i64)) -> bool !ffi
+  (let ((col (ffi-find-byte p s e 58)))
+    (and (fx> col s) (fx< (fx+ col 1) e) (fx= (ptr-parse-u60 p s col 0 t) maj) (fx= (ptr-parse-u60 p (fx+ col 1) e 0 t) min))))
+
+;; Return true iff CSV option span ptr[pos..oe) contains tok (optionally allowing ":..." suffix).
+(def- csv-has-tok ((p int) (pos i64) (oe i64) (tok str) (tlen i64) (colon bool)) -> bool !ffi
+  (let* ((cm (ffi-find-byte p pos oe 44)) (se (if (fx< cm 0) oe cm)) (sl (fx- se pos)))
+    (cond ((and (or (fx= sl tlen) (and colon (fx> sl tlen) (fx= (ffi-read-u8 p (fx+ pos tlen)) 58)))
+                (ptr-eq-str p pos tok 0 tlen)) t)
+          ((fx< cm 0) nil)
+          (t (csv-has-tok p (fx+ cm 1) oe tok tlen colon)))))
+
+;; Return true iff either mount_opts [s6..e6) or super_opts [so..soe) contains CSV token tok.
+(def- csv-either ((p int) (s6 i64) (e6 i64) (so i64) (soe i64) (tok str) (colon bool)) -> bool !ffi
+  (or (csv-has-tok p s6 e6 tok (len tok) colon) (csv-has-tok p so soe tok (len tok) colon)))
+
+;; Advance past spaces at i in [i..e) and return (tok-start . tok-end), with tok-start == e if exhausted.
+(def- next-sp-tok ((p int) (i i64) (e i64)) -> (pair i64 i64) !ffi
+  (if (or (fx>= i e) (not (fx= (ffi-read-u8 p i) 32)))
+    (let ((sp (if (fx>= i e) -1 (ffi-find-byte p i e 32)))) (cons i (if (fx< sp 0) e sp)))
+    (next-sp-tok p (fx+ i 1) e)))
+
+;; Scan space-delimited tokens in [pos..nl): mode 0 checks overlong dev match, mode 1 finds "-" separator end.
+(def- scan-mi-toks ((p int) (pos i64) (nl i64) (mode i64) (maj i64) (min i64)) -> i64 !ffi
+  (let* ((t0 (next-sp-tok p pos nl)) (ts (car t0)) (te (cdr t0)))
+    (cond ((fx>= ts nl) (if (fx= mode 0) 0 -1))
+          ((fx= mode 0) (if (ptr-eq-dev p ts te maj min) 1 (scan-mi-toks p te nl 0 maj min)))
+          ((and (fx= (fx- te ts) 1) (fx= (ffi-read-u8 p ts) 45)) te)
+          (t (scan-mi-toks p te nl 1 maj min)))))
+
+;; Evaluate one mountinfo line [s..nl) with llen < 2048: returns 0 (unrelated), 1 (matched POWER), -1 (fail-closed).
+(def- parse-mi-line ((p int) (s i64) (nl i64) (maj i64) (min i64)) -> i64 !ffi
+  (let* ((t1 (next-sp-tok p s nl)) (t2 (next-sp-tok p (cdr t1) nl)) (t3 (next-sp-tok p (cdr t2) nl)))
+    (if (or (fx>= (car t3) nl) (not (ptr-eq-dev p (car t3) (cdr t3) maj min))) 0
+      (let* ((t4 (next-sp-tok p (cdr t3) nl)) (t5 (next-sp-tok p (cdr t4) nl)) (t6 (next-sp-tok p (cdr t5) nl))
+             (ad (if (fx>= (car t6) nl) -1 (scan-mi-toks p (cdr t6) nl 1 0 0))))
+        (if (fx< ad 0) -1
+          (let* ((tfs (next-sp-tok p ad nl)) (tsr (next-sp-tok p (cdr tfs) nl)) (tso (next-sp-tok p (cdr tsr) nl))
+                 (s6 (car t6)) (e6 (cdr t6)) (fs (car tfs)) (fl (fx- (cdr tfs) fs)) (so (car tso)) (soe (cdr tso)))
+            (if (or (fx>= fs nl) (fx>= so nl)) -1
+              (let ((nb (or (csv-either p s6 e6 so soe "nobarrier" nil) (csv-either p s6 e6 so soe "barrier=0" nil))))
+                (cond ((and (fx= fl 4) (ptr-eq-str p fs "ext4" 0 4)) (if nb -1 1))
+                      ((and (fx= fl 4) (ptr-eq-str p fs "f2fs" 0 4))
+                       (if (and (not nb) (not (csv-either p s6 e6 so soe "checkpoint=disable" t))
+                                (or (csv-either p s6 e6 so soe "fsync_mode=posix" nil)
+                                    (csv-either p s6 e6 so soe "fsync_mode=strict" nil))) 1 -1))
+                      (t -1))))))))))
+
+;; Scan mountinfo lines in ptr[off..n) using SIMD ffi-find-byte; returns 2 (POWER) iff >= 1 match and all pass, else 1.
+(def- parse-mi-loop ((p int) (off i64) (n i64) (maj i64) (min i64) (found bool)) -> i64 !ffi
+  (cond
+    ((fx>= off n) (if found 2 1))
+    (t (let ((nl (ffi-find-byte p off n 10)))
+         (if (fx< nl 0) 1
+           (let ((llen (fx- nl off)))
+             (cond ((fx= llen 0) (parse-mi-loop p (fx+ nl 1) n maj min found))
+                   ((fx>= llen 2048)
+                    (if (fx= (scan-mi-toks p off nl 0 maj min) 1) 1 (parse-mi-loop p (fx+ nl 1) n maj min found)))
+                   (t (let ((r (parse-mi-line p off nl maj min)))
+                        (if (fx< r 0) 1 (parse-mi-loop p (fx+ nl 1) n maj min (or found (fx= r 1)))))))))))))
+
+;; Parse /proc/self/mountinfo text[0..len) for (dev_major, dev_minor) per section 4 allowlist (fail-closed -> 1).
+(def hc-parse-mountinfo-class ((text int) (tlen int) (maj int) (min int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? text) (not (fixnump tlen)) (fx< tlen 0) (fx> tlen 4194304)
+          (not (fixnump maj)) (not (fixnump min)) (fx< maj 0) (fx< min 0)
+          (fx>= (ffi-find-byte text 0 tlen 0) 0) (fx>= (ffi-find-byte text 0 tlen 13) 0))
+    1 (parse-mi-loop text 0 tlen maj min nil)))
+
+;; Classify edition state in strict Storage Design section 3.2 priority order (fail-closed -> 2 UNREADABLE_META).
+(def hc-classify-edition-state ((unr bool) (has-c bool) (cm i64) (cc i64) (chb int)
+                                (has-s bool) (sm i64) (sc i64) (shb int) (ev bool)) -> i64
+  (cond (unr 2) ((and has-c has-s) (if (and (fx= cm sm) (fx= cc sc) (= chb shb)) 3 5))
+        ((and has-c (not has-s) (not ev)) 4) ((or has-c has-s ev) 5) (t 6)))
+
+;; Parse decimal u60 prefix at ptr[i..lim); stops at first non-digit and returns (val . next-i).
+(def- parse-dec-prefix ((p int) (i i64) (lim i64) (acc i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i lim) (cons acc i)
+    (let ((c (ffi-read-u8 p i)))
+      (if (or (fx< c 48) (fx> c 57)) (cons acc i)
+        (let ((d (fx- c 48)))
+          (if (fx> acc (fx/ (fx- (dbt/DB-U60-MAX) d) 10)) (cons -1 i)
+            (parse-dec-prefix p (fx+ i 1) lim (fx+ (fx* acc 10) d))))))))
+
+;; Parse sequence number from filename: mode 0="log-<u60>...", mode 1="seg-<u60>-0.adms"; returns 0 on mismatch.
+(def hc-parse-seq-name ((mode i64) (fname int)) -> int !ffi
+  (let ((n (if (ffi-ptr-null? fname) -1 (cstr-len-bounded fname 0 64))))
     (cond
-      ((or (ffi-ptr-null? slot) (ffi-ptr-null? out) (not (fixnump len)) (not (fx= len sbytes)))
-       (HC-ERR-BAD-RECORD))
-      ((or (not (fx= (ffi-read-u32 slot 0) 1313686593))
-           (not (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION))))
-       (HC-ERR-BAD-RECORD))
-      ((not (fx= (ffi-crc32c slot (fx- sbytes 4)) (ffi-read-u32 slot (fx- sbytes 4))))
-       (HC-ERR-BAD-RECORD))
-      (t
-       (let ((gen (ffi-read-u64 slot 8))
-             (mode (ffi-read-u8 slot 16))
-             (cls (ffi-read-u8 slot 17))
-             (raw-bud (ffi-read-u64 slot 20)))
-         (cond
-           ((or (not (fixnump gen)) (fx< gen 1) (fx> gen (dbt/DB-U60-MAX)))
-            (HC-ERR-BAD-RECORD))
-           ((not (sg/durability-valid-p mode cls))
-            (HC-ERR-BAD-RECORD))
-           (t
-            (let ((bud (if (and (fixnump raw-bud) (fx>= raw-bud 0) (fx<= raw-bud (dbt/DB-U60-MAX)))
-                         raw-bud
-                         -1)))
-              (ffi-write-u64 out 0 gen)
-              (ffi-write-u8 out 8 mode)
-              (ffi-write-u8 out 9 cls)
-              (ffi-write-i64 out 16 bud)
-              (HC-OK)))))))))
+      ((and (fx= mode 0) (fx>= n 5) (ptr-eq-str fname 0 "log-" 0 4))
+       (let ((v (car (parse-dec-prefix fname 4 n 0)))) (if (fx> v 0) v 0)))
+      ((and (fx= mode 1) (fx>= n 12) (ptr-eq-str fname 0 "seg-" 0 4)
+            (fx>= (ffi-read-u8 fname 4) 49) (fx<= (ffi-read-u8 fname 4) 57))
+       (let* ((pr (parse-dec-prefix fname 4 n 0)) (v (car pr)) (nx (cdr pr)))
+         (if (and (fx> v 0) (fx= (fx- n nx) 7) (ptr-eq-str fname nx "-0.adms" 0 7)) v 0)))
+      (t 0))))
+
+;; Unified AdmStatus error mapper: kind 0=ADMR, 1=vec ADMR, 3=seal lib (fail-closed -> -6).
+(def hc-map-err ((kind i64) (c int)) -> i64
+  (cond
+    ((not (fixnump c)) -6)
+    ((fx= kind 0)
+     (cond ((fx= c 0) 0) ((or (fx= c 1) (fx= c 109) (fx= c 111) (fx= c 113) (fx= c 203) (fx= c 204) (fx= c 205)) -11)
+           ((fx= c 110) -10) ((or (fx= c 901) (fx= c 101) (fx= c 102) (fx= c 104) (fx= c 201) (fx= c 202)) -1)
+           ((fx= c 904) -12) ((fx= c 905) -8) ((or (fx= c 909) (fx= c 105)) -13)
+           ((or (fx= c 912) (fx= c 103)) -3) ((or (fx= c 913) (fx= c 106) (fx= c 107) (fx= c 108)) -20) (t -6)))
+    ((fx= kind 1)
+     (cond ((fx= c 0) 0) ((or (fx= c 1) (fx= c 111) (fx= c 705)) -11) ((fx= c 110) -10)
+           ((or (fx= c 103) (fx= c 908) (fx= c 912)) -3)
+           ((or (fx= c 104) (fx= c 106) (fx= c 902) (and (fx>= c 701) (fx<= c 704))) -1)
+           ((fx= c 706) -6) (t (hc-map-err 0 c))))
+    ((fx= kind 3)
+     (cond ((or (fx= c -1) (fx= c -18)) -17) ((or (fx= c -2) (fx= c -3) (fx= c -6) (fx= c -19)) -19)
+           ((or (fx= c -7) (fx= c -8) (fx= c -20)) -18) ((or (fx= c -104) (fx= c -105)) -11)
+           ((or (fx= c -101) (fx= c -102) (fx= c -103)) -1) (t -6)))
+    (t -6)))
+
+;; Map engine ABI error code to AdmStatus (dedicated fail-closed :on-error -16 = ADM_ERR_IO).
+(def hc-map-abi-err ((c int)) -> i64
+  (cond
+    ((not (fixnump c)) -16)
+    ((or (fx= c -1) (fx= c -2) (fx= c -4)) -1)
+    ((fx= c -5) -2)
+    ((or (fx= c -6) (fx= c -8)) -5)
+    ((or (fx= c -7) (fx= c -11)) -13)
+    ((or (fx= c -9) (fx= c -12) (fx= c -13)) -11)
+    ((fx= c -10) -3)
+    ((fx= c -14) -6)
+    (t -16)))
+
+;; Validate AdmSealKeyConfig fields; returns ADM_OK (0) or ADM_ERR_BAD_ARG (-1).
+(def hc-seal-validate-key-cfg ((has-did bool) (did-len int) (has-ar bool) (ar-len int)
+                               (gid int) (has-sy bool) (sy-len int) (min-gen int)) -> i64
+  (cond ((or (not has-did) (not (= did-len 32)) (not has-ar) (not (= ar-len 32))
+             (not (fixnump gid)) (fx< gid 0) (fx> gid (dbt/DB-U60-MAX))
+             (not (fixnump min-gen)) (fx< min-gen 0) (fx> min-gen (dbt/DB-U60-MAX))) -1)
+        ((or (and has-sy (or (not (= sy-len 32)) (fx< gid 1))) (and (not has-sy) (not (= sy-len 0)))) -1)
+        (t 0)))
+
+;; Inspect sealed manifest slot (mode 0: 1=sealed, 0=unsealed/invalid) or ADMS kind (mode 1: 1..6 or 0).
+(def hc-seal-inspect ((mode i64) (buf int) (len int)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? buf) (not (fixnump len))) 0)
+    ((fx= mode 0)
+     (if (and (admn-slot-ok-p buf len)
+              (let ((fl (ffi-read-u16 buf 18))) (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 14) 0))))) 1 0))
+    ((and (fx= mode 1) (fx>= len 9) (fx= (ffi-read-u32 buf 0) 1397572673))
+     (let ((k (ffi-read-u8 buf 8))) (if (and (fx>= k 1) (fx<= k 6)) k 0)))
+    (t 0)))
+
+;; Skip cnt consecutive MV items in buf[pos..n) at recursion depth; returns updated pos or -1 on error.
+(def- mv-skip-list ((buf int) (n i64) (pos i64) (cnt i64) (depth i64)) -> i64 !ffi
+  (if (fx<= cnt 0) pos (let ((nx (mv-skip-one buf n pos depth))) (if (fx< nx 0) -1 (mv-skip-list buf n nx (fx- cnt 1) depth)))))
+
+;; Skip one MV value in buf[pos..n) with nesting depth <= 16; returns next offset or -1 on error.
+(def- mv-skip-one ((buf int) (n i64) (pos i64) (depth i64)) -> i64 !ffi
+  (if (or (fx> depth 16) (fx>= pos n)) -1
+    (let ((tag (ffi-read-u8 buf pos)) (p1 (fx+ pos 1)))
+      (cond ((or (fx= tag 0) (fx= tag 1) (fx= tag 2)) p1)
+            ((or (fx= tag 3) (fx= tag 4)) (if (fx< (fx- n p1) 8) -1 (fx+ p1 8)))
+            ((or (fx= tag 5) (fx= tag 6))
+             (if (fx< (fx- n p1) 4) -1 (let ((sl (ffi-read-u32 buf p1)) (p2 (fx+ p1 4))) (if (fx> sl (fx- n p2)) -1 (fx+ p2 sl)))))
+            ((fx= tag 7)
+             (if (fx< (fx- n p1) 4) -1 (let ((cnt (ffi-read-u32 buf p1)) (p2 (fx+ p1 4)))
+                                         (if (fx> cnt (fx- n p2)) -1 (mv-skip-list buf n p2 cnt (fx+ depth 1))))))
+            (t -1)))))
+
+;; Skip one MV value starting at buf[pos..len); returns updated offset >= 0 or -1 on malformed input.
+(def hc-mv-skip ((buf int) (len int) (pos int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? buf) (not (fixnump len)) (not (fixnump pos)) (fx< len 0) (fx> len 16777216) (fx< pos 0) (fx>= pos len))
+    -1 (mv-skip-one buf len pos 0)))
+
+;; Pure-leaf ADMR v1 framing & CRC check (caller supplies SIMD crc over buf[0..len-4)); writes *out-st, returns 1/0.
+(def hc-admr-header ((buf int) (len i64) (crc i64) (out-st int)) -> i64 !ffi
+  (if (and (not (ffi-ptr-null? buf)) (not (ffi-ptr-null? out-st)) (fx>= len 21) (fx<= len 4194304)
+           (fx= (ffi-read-u32 buf 0) 1380795457) (fx= (ffi-read-u32 buf 4) 1)
+           (fx= (ffi-read-u32 buf 8) len) (fx= (ffi-read-u32 buf (fx- len 4)) crc))
+    (progn (ffi-write-i32 out-st 0 (ffi-read-u32 buf 12)) 1) 0))
+
+;; Pure-leaf fused ADMQ framing & policy bitmask (caller supplies SIMD crc): bit0=disallowed, 1=vec_lc, 2=needs_mat, 3=valid.
+(def hc-admq-policy ((prof i64) (buf int) (len i64) (crc i64) (out-op int)) -> i64 !ffi
+  (cond
+    ((ffi-ptr-null? buf) -1)
+    ((or (fx< len 16) (fx> len 16777216) (not (fx= (ffi-read-u32 buf 0) 1364018241)))
+     (progn (if (not (ffi-ptr-null? out-op)) (ffi-write-i32 out-op 0 0) nil) 0))
+    (t
+     (let* ((op (ffi-read-u32 buf 12))
+            (act (if (and (fx= op 70) (fx>= len 34) (fx= (ffi-read-u8 buf 16) 7)
+                          (fx>= (ffi-read-u32 buf 17) 1) (fx= (ffi-read-u8 buf 21) 3))
+                   (let ((lo (ffi-read-u32 buf 22)) (hi (ffi-read-u32 buf 26)))
+                     (if (and (fx= hi 0) (fx<= lo 255)) lo -1))
+                   -1))
+            (b0 (if (or (and (fx>= op 1) (fx<= op 6)) (fx= op 9) (fx= op 10) (fx= op 16)
+                        (and (fx>= op 48) (fx<= op 51)) (and (fx>= op 64) (fx<= op 69))
+                        (and (fx= op 70) (or (fx= act 1) (fx= act 2) (fx= act 30)))) 1 0))
+            (b1 (if (and (fx>= len 21) (fx= op 70) (or (fx= act 20) (fx= act 24) (fx= act 26) (fx= act 27))) 2 0))
+            (ok (and (fx>= len 21) (fx= (ffi-read-u32 buf 4) 1) (fx= (ffi-read-u32 buf 8) len)
+                     (fx= (ffi-read-u32 buf (fx- len 4)) crc)))
+            (b2 (if (and ok (or (fx= op 32) (and (fx= op 52) (fx>= prof 1))
+                                (and (fx= op 70)
+                                     (or (and (fx>= prof 2) (fx>= act 10) (fx<= act 15) (not (fx= act 13)))
+                                         (and (fx>= prof 3) (fx>= act 20) (fx<= act 27) (not (fx= act 25))))))) 4 0))
+            (b3 (if ok 8 0)))
+       (if (not (ffi-ptr-null? out-op)) (ffi-write-i32 out-op 0 (if ok op 0)) nil)
+       (fxor (fxor b0 b1) (fxor b2 b3))))))
+
+;; Scan ng 72-byte SegEntries in ADMN slot for seg-name; writes *out-len/*out-crc and returns 1 on match.
+(def- find-seg-meta-loop ((slot int) (off i64) (i i64) (ng i64) (nm int) (nlen i64) (ol int) (oc int)) -> i64 !ffi
+  (cond ((or (fx>= i ng) (fx> (fx+ off 72) 65532)) 0)
+        ((let ((el (ffi-read-u16 slot (fx+ off 4)))) (and (fx= el nlen) (fx<= el 32) (ffi-memeq slot (fx+ off 6) nm 0 nlen)))
+         (progn (ffi-write-u64 ol 0 (ffi-read-u64 slot (fx+ off 40))) (ffi-write-i32 oc 0 (ffi-read-u32 slot (fx+ off 48))) 1))
+        (t (find-seg-meta-loop slot (fx+ off 72) (fx+ i 1) ng nm nlen ol oc))))
+
+;; Extract SegEntry length & CRC32C for seg-name from a 64 KiB ADMN slot; returns 1 on match, 0 otherwise.
+(def hc-find-manifest-seg-meta ((slot int) (slen int) (nm int) (ol int) (oc int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? slot) (ffi-ptr-null? nm) (ffi-ptr-null? ol) (ffi-ptr-null? oc)
+          (not (fixnump slen)) (not (fx= slen 65536)) (not (fx= (ffi-read-u32 slot 0) 1313686593))) 0
+    (let ((nlen (cstr-len-bounded nm 0 32)))
+      (if (fx< nlen 1) 0 (find-seg-meta-loop slot (fx+ 96 (fx* (ffi-read-u16 slot 88) 12)) 0 (ffi-read-u16 slot 90) nm nlen ol oc)))))
+
+;; Decode canonical signed 61-bit LE integer from p[off..off+8); returns (cons t val) or (cons nil 0).
+(def- decode-i61-ptr ((p int) (off i64)) -> (pair bool i64) !ffi
+  (let* ((lo (ffi-read-u32 p off)) (hi (ffi-read-u32 p (fx+ off 4))) (top4 (fxand hi 4026531840)))
+    (cond ((fx= top4 0) (cons t (fxor (fxshl hi 32) lo)))
+          ((fx= top4 4026531840) (cons t (fx+ (dbt/DB-I61-MIN) (fxor (fxshl (fxand hi 268435455) 32) lo))))
+          (t (cons nil 0)))))
+
+;; Validate count strictly ascending canonical i61 PKs at p[off..off+cnt*8); returns (cons ok last-pk).
+(def- verify-pks-loop ((p int) (off i64) (i i64) (cnt i64) (hp bool) (prev i64)) -> (pair bool i64) !ffi
+  (if (fx>= i cnt) (cons t prev)
+    (let ((pr (decode-i61-ptr p (fx+ off (fx* i 8)))))
+      (if (or (not (car pr)) (and hp (fx<= (cdr pr) prev))) (cons nil 0) (verify-pks-loop p off (fx+ i 1) cnt t (cdr pr))))))
+
+;; Validate count monotonic u32 row offsets at p[off..off+cnt*4); returns last offset or -1 on invalid.
+(def- verify-offs-loop ((p int) (off i64) (i i64) (cnt i64) (first bool) (ds i64) (eo i64) (prev i64)) -> i64 !ffi
+  (if (fx>= i cnt) prev
+    (let ((oi (ffi-read-u32 p (fx+ off (fx* i 4)))))
+      (cond (first (if (not (fx= oi ds)) -1 (verify-offs-loop p off (fx+ i 1) cnt nil ds eo oi)))
+            ((or (fx< oi prev) (fx> oi eo)) -1)
+            (t (verify-offs-loop p off (fx+ i 1) cnt nil ds eo oi))))))
+
+;; Validate 24 B ADRS v2 + 8 B ADSC header pair against pay-len pl; returns (nt . (dir_off . exp_rows)) or nil.
+(def- adrs-hdr-check ((h int) (sc int) (pl i64)) -> (? (pair i64 (pair i64 i64))) !ffi
+  (if (or (fx< pl 24) (fx> pl 67108864) (not (fx= (ffi-read-u32 h 0) 1397900353)) (not (fx= (ffi-read-u32 h 4) 2))
+          (not (fx= (ffi-read-u32 sc 0) 1129530433)) (not (fx= (ffi-read-u32 sc 4) 1))) nil
+    (let* ((nt (ffi-read-u32 h 8)) (doff (ffi-read-u32 h 12)) (roff (ffi-read-u32 h 16)) (slen (ffi-read-u32 h 20))
+           (ed (fx+ 24 slen)) (er (fx+ ed (fx* nt 24))))
+      (if (or (fx> nt 256) (fx< slen 14) (not (fx= doff ed)) (not (fx= roff er)) (fx> er pl)) nil (cons nt (cons doff er))))))
+
+;; Validate one 24-byte ADRS v2 directory entry at p[off..off+24) against pay-len, prev-tid, and prev-end; returns tid or -1.
+(def- adrs-dir-entry-check ((p int) (off i64) (pl i64) (ptid i64) (pend i64)) -> i64 !ffi
+  (let ((tp (decode-i61-ptr p off)))
+    (if (or (not (car tp)) (fx< (cdr tp) 1) (fx<= (cdr tp) ptid) (fx> (cdr tp) 2147483647)) -1
+      (let* ((nr (ffi-read-u32 p (fx+ off 8))) (po (ffi-read-u32 p (fx+ off 12)))
+             (oo (ffi-read-u32 p (fx+ off 16))) (eo (ffi-read-u32 p (fx+ off 20)))
+             (eoo (fx+ po (fx* nr 8))) (ds (fx+ eoo (fx* (fx+ nr 1) 4))))
+        (if (or (fx> nr 1000000) (not (fx= po pend)) (not (fx= oo eoo)) (fx> ds eo) (fx> eo pl)
+                (fx< (fx- eo ds) (fx* nr 2))) -1 (cdr tp))))))
+
+;; Validate ADRS v2 step over bounded foreign buffers: mode 0=hdr+sc, 1=dir_entry, 2=pk_chunk, 3=offs_chunk.
+(def hc-verify-adrs-step ((mode i64) (p0 int) (in-len int) (p1 int) (a0 int) (a1 i64) (a2 i64) (first i64) (io int)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? p0) (ffi-ptr-null? io) (not (fixnump in-len)) (fx< in-len 0) (not (fixnump a0))) 0)
+    ((fx= mode 0)
+     (let ((hr (if (or (ffi-ptr-null? p1) (fx< in-len 24) (fx< a1 8)) nil (adrs-hdr-check p0 p1 a0))))
+       (if (null hr) 0
+         (progn (ffi-write-u64 io 0 (car hr)) (ffi-write-u64 io 8 (car (cdr hr))) (ffi-write-u64 io 16 (cdr (cdr hr))) 1))))
+    ((fx= mode 1)
+     (let ((pt (ffi-read-i64 io 0)) (pe (ffi-read-u64 io 8)))
+       (if (or (fx< in-len 24) (fx< a0 24) (fx> a0 67108864) (not (fixnump pt)) (not (fixnump pe))) 0
+         (let ((tid (adrs-dir-entry-check p0 0 a0 pt pe)))
+           (if (fx< tid 1) 0
+             (let* ((nr (ffi-read-u32 p0 8)) (po (ffi-read-u32 p0 12)) (oo (ffi-read-u32 p0 16))
+                    (eo (ffi-read-u32 p0 20)) (ds (fx+ oo (fx* (fx+ nr 1) 4))))
+               (ffi-write-i64 io 0 tid) (ffi-write-u64 io 8 eo) (ffi-write-u64 io 16 nr)
+               (ffi-write-u64 io 24 po) (ffi-write-u64 io 32 oo) (ffi-write-u64 io 40 ds) 1))))))
+    ((fx= mode 2)
+     (let ((pv (ffi-read-i64 io 0)))
+       (if (or (fx< a1 0) (fx> a1 1000000) (fx> (fx* a1 8) in-len) (not (fixnump pv))) 0
+         (let ((r (verify-pks-loop p0 0 0 a1 (not (fx= a2 0)) pv))) (if (car r) (progn (ffi-write-i64 io 0 (cdr r)) 1) 0)))))
+    ((fx= mode 3)
+     (if (or (fx< a1 0) (fx> a1 1000001) (fx> (fx* a1 4) in-len) (fx< a0 0) (fx< a2 0) (fx> a0 a2)) 0
+       (let ((r (verify-offs-loop p0 0 0 a1 (not (fx= first 0)) a0 a2 (ffi-read-u32 io 0))))
+         (if (fx< r 0) 0 (progn (ffi-write-i32 io 0 r) 1)))))
+    (t 0)))
+
+;; Verify all nt tables of an in-memory ADRS v2 payload starting at prev-end; returns 1 iff exact end == pay-len.
+(def- verify-adrs-mem-tables ((pay int) (pl i64) (doff i64) (i i64) (nt i64) (ptid i64) (pend i64)) -> i64 !ffi
+  (if (fx>= i nt) (if (fx= pend pl) 1 0)
+    (let* ((de (fx+ doff (fx* i 24))) (tid (adrs-dir-entry-check pay de pl ptid pend)))
+      (if (fx< tid 1) 0
+        (let* ((nr (ffi-read-u32 pay (fx+ de 8))) (po (ffi-read-u32 pay (fx+ de 12)))
+               (oo (ffi-read-u32 pay (fx+ de 16))) (eo (ffi-read-u32 pay (fx+ de 20)))
+               (ds (fx+ oo (fx* (fx+ nr 1) 4))))
+          (if (or (not (car (verify-pks-loop pay po 0 nr nil 0)))
+                  (not (fx= (verify-offs-loop pay oo 0 (fx+ nr 1) t ds eo ds) eo)))
+            0 (verify-adrs-mem-tables pay pl doff (fx+ i 1) nt tid eo)))))))
+
+;; Verify inner ADMS v1 plaintext (envelope, 3-way CRC32C, and full ADRS v2 structure for ROWS); returns 1 on valid.
+(def hc-verify-sealed-inner-v1 ((pt int) (pt-len int) (exp-kind i64) (exp-len int) (exp-crc i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? pt) (not (fixnump pt-len)) (not (fixnump exp-len)) (fx< pt-len 84) (fx> pt-len 67108948)
+          (not (fx= pt-len exp-len)) (not (fx= (ffi-read-u32 pt 0) 1397572673)) (not (fx= (ffi-read-u32 pt 4) 1))
+          (not (fx= (ffi-read-u8 pt 8) exp-kind)) (not (fx= (ffi-read-u8 pt 9) 0))
+          (not (fx= (ffi-read-u8 pt 10) 0)) (not (fx= (ffi-read-u8 pt 11) 0))) 0
+    (let ((pl (ffi-read-u64 pt 64)))
+      (if (or (not (fixnump pl)) (not (fx= pl (fx- exp-len 84)))) 0
+        (let ((comp (ffi-crc32c pt (fx- pt-len 4))) (stored (ffi-read-u32 pt (fx- pt-len 4))))
+          (cond ((or (not (fx= comp stored)) (not (fx= comp exp-crc))) 0)
+                ((not (fx= exp-kind 2)) 1)
+                (t (let* ((pay (ffi-ptr-add pt 80)) (hr (if (fx< pl 32) nil (adrs-hdr-check pay (ffi-ptr-add pay 24) pl))))
+                     (if (null hr) 0 (verify-adrs-mem-tables pay pl (car (cdr hr)) 0 (car hr) 0 (cdr (cdr hr))))))))))))
+
+;; Validate AlienTouch bridge storeId (1..64 bytes of [a-zA-Z0-9_-]); returns ADM_OK (0) or ADM_ERR_BAD_ARG (-1).
+(def hc-bridge-validate-store-id ((sid int)) -> i64 !ffi
+  (let ((n (if (ffi-ptr-null? sid) -1 (cstr-len-bounded sid 0 64))))
+    (if (and (fx>= n 1) (raw-name-loop (ffi-read-str sid n) 0 n)) 0 -1)))
+
+;; Encode 36-byte fixed header + imp_id payload into out[0..cap); returns encoded bytes or 0 on overflow/bad arg.
+(def hc-encode-vec-meta ((out int) (cap int) (inc-id int) (sid int) (tid int) (mb int) (fl i64) (imp int)) -> int !ffi
+  (if (or (ffi-ptr-null? out) (ffi-ptr-null? imp) (not (fixnump cap)) (fx< cap 36) (fx> cap 65536)) 0
+    (let ((il (cstr-len-bounded imp 0 (fx- cap 36))))
+      (if (fx< il 0) 0
+        (progn (ffi-write-u64 out 0 inc-id) (ffi-write-i64 out 8 sid) (ffi-write-i64 out 16 tid)
+               (ffi-write-u64 out 24 mb) (ffi-write-i32 out 32 fl)
+               (if (fx> il 0) (ffi-memcpy (ffi-ptr-add out 36) imp il) nil) (fx+ 36 il))))))
 
 ;; ---------------------------------------------------------------------------
 ;; C-ABI Exports (Exact Prototypes Matching ext/db_mobile/core/adm_types.h)
@@ -373,20 +681,32 @@
 (export-c "adm_bridge_query_tag_valid" hc-bridge-query-tag-valid ((query-tag c-ptr)) -> bool)
 (export-c "adm_engine_file_name_valid" hc-engine-file-name-valid ((fname c-ptr)) -> bool)
 (export-c "adm_post_create_engine_file" hc-post-create-engine-file ((fname c-ptr)) -> i32 :on-error 1)
-(export-c "adm_intent_failed_filename" hc-intent-failed-filename
-          ((boot-known bool) (boot-id c-ptr) (out c-ptr) (out-cap u64)) -> i32 :on-error -1)
-(export-c "adm_intent_failed_active" hc-intent-failed-active
-          ((fname c-ptr) (cur-boot-known bool) (cur-boot-id c-ptr)) -> i32 :on-error 1)
+(export-c "adm_intent_failed_filename" hc-intent-failed-filename ((boot-known bool) (boot-id c-ptr) (out c-ptr) (out-cap u64)) -> i32 :on-error -1)
+(export-c "adm_intent_failed_active" hc-intent-failed-active ((fname c-ptr) (cur-boot-known bool) (cur-boot-id c-ptr)) -> i32 :on-error 1)
 (export-c "adm_admk_encode" hc-admk-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
-(export-c "adm_admk_decode" hc-admk-decode
-          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admk_decode" hc-admk-decode ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
 (export-c "adm_admt_encode" hc-admt-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
-(export-c "adm_admt_decode" hc-admt-decode
-          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admt_decode" hc-admt-decode ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
 (export-c "adm_admd_encode" hc-admd-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
-(export-c "adm_admd_decode" hc-admd-decode
-          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admd_decode" hc-admd-decode ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
 (export-c "adm_admf_encode" hc-admf-encode ((rec c-ptr) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32 :on-error -1)
-(export-c "adm_admf_decode" hc-admf-decode
-          ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_admf_decode" hc-admf-decode ((buf c-ptr) (len u64) (exp-ed c-ptr) (exp-nm c-ptr) (out c-ptr)) -> i32 :on-error -2)
 (export-c "adm_admn_slot_header" hc-admn-slot-header ((slot c-ptr) (len u64) (out c-ptr)) -> i32 :on-error -2)
+(export-c "adm_hc_parse_mountinfo_class" hc-parse-mountinfo-class ((text c-ptr) (tlen u64) (maj u64) (min u64)) -> u32 :on-error 1)
+(export-c "adm_hc_classify_edition_state" hc-classify-edition-state
+          ((unr bool) (has-c bool) (cm u32) (cc u32) (chb u64) (has-s bool) (sm u32) (sc u32) (shb u64) (ev bool)) -> i32 :on-error 2)
+(export-c "adm_hc_parse_seq_name" hc-parse-seq-name ((mode i32) (fname c-ptr)) -> u64 :on-error 0)
+(export-c "adm_hc_map_err" hc-map-err ((kind i32) (code i64)) -> i32 :on-error -6)
+(export-c "adm_hc_map_abi_err" hc-map-abi-err ((code i64)) -> i32 :on-error -16)
+(export-c "adm_hc_seal_validate_key_cfg" hc-seal-validate-key-cfg
+          ((has-did bool) (did-len u64) (has-ar bool) (ar-len u64) (gid u64) (has-sy bool) (sy-len u64) (min-gen u64)) -> i32 :on-error -1)
+(export-c "adm_hc_seal_inspect" hc-seal-inspect ((mode i32) (buf c-ptr) (len u64)) -> i64 :on-error -1)
+(export-c "adm_hc_mv_skip" hc-mv-skip ((buf c-ptr) (len u64) (pos u64)) -> i64 :on-error -1)
+(export-c "adm_hc_admr_header" hc-admr-header ((buf c-ptr) (len u32) (crc u32) (out-st c-ptr)) -> i32 :on-error 0)
+(export-c "adm_hc_admq_policy" hc-admq-policy ((prof i32) (buf c-ptr) (len u32) (crc u32) (out-op c-ptr)) -> i32 :on-error -1)
+(export-c "adm_hc_find_manifest_seg_meta" hc-find-manifest-seg-meta ((slot c-ptr) (slen u64) (nm c-ptr) (ol c-ptr) (oc c-ptr)) -> i32 :on-error 0)
+(export-c "adm_hc_verify_adrs_step" hc-verify-adrs-step
+          ((mode i32) (p0 c-ptr) (in-len u64) (p1 c-ptr) (a0 u64) (a1 u32) (a2 u32) (first u32) (io c-ptr)) -> i32 :on-error 0)
+(export-c "adm_hc_verify_sealed_inner_v1" hc-verify-sealed-inner-v1 ((pt c-ptr) (pt-len u64) (exp-kind i32) (exp-len u64) (exp-crc u32)) -> i32 :on-error 0)
+(export-c "adm_bridge_validate_store_id" hc-bridge-validate-store-id ((sid c-ptr)) -> i32 :on-error -1)
+(export-c "adm_hc_encode_vec_meta" hc-encode-vec-meta ((out c-ptr) (cap u64) (inc-id u64) (sid i64) (tid i64) (mb u64) (fl u32) (imp c-ptr)) -> u64 :on-error 0)
