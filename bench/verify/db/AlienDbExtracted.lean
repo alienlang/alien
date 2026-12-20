@@ -186,13 +186,13 @@ def db_i61_max_int : Int :=
 
 /-- Alien type: Int -/
 def db_i61_min : AVal :=
-  (aRet61 (aSub (AVal.int (-1152921504606846975)) (AVal.int 1)))
+  (aRet61 (aFxSub (AVal.int (-1152921504606846975)) (AVal.int 1)))
 
 def db_i61_min_int : Int :=
-  ((-1152921504606846975) - 1)
+  (aFxSubInt (-1152921504606846975) 1)
 
 @[simp] def db_i61_min_typed : Int :=
-  ((-1152921504606846975) - 1)
+  (aFxSubInt (-1152921504606846975) 1)
 
 /-- Alien type: Int -/
 def db_max_row_bytes : AVal :=
@@ -469,30 +469,30 @@ def inl_count_int (__xal_var_ln : Int) : Int :=
 
 /-- Alien type: (h : Int) -> Int -/
 def inl_head_count (__xal_var_h : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_h) (aRet61 (aFxAnd (aFxShr (aFxSub __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 48)) (AVal.int 15))))
+  (aGuard (aIn61 __xal_var_h) (aRet61 (aFxAnd (aFxShr (aFxXor __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 48)) (AVal.int 15))))
 
 def inl_head_count_int (__xal_var_h : Int) : Int :=
-  (aFxAndInt (aFxShrInt (aFxSubInt __xal_var_h (-1152921504606846976)) 48) 15)
+  (aFxAndInt (aFxShrInt (aFxXorInt __xal_var_h (-1152921504606846976)) 48) 15)
 
 @[simp] def inl_head_count_typed (__xal_var_h : Int) : Int :=
-  (aFxAndInt (aFxShrInt (aFxSubInt __xal_var_h (-1152921504606846976)) 48) 15)
+  (aFxAndInt (aFxShrInt (aFxXorInt __xal_var_h (-1152921504606846976)) 48) 15)
 
 /-- Alien type: (h : Int) -> Int -/
 def inl_head_base (__xal_var_h : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_h) (aRet61 (aFxAnd (aFxShr (aFxSub __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 52)) (AVal.int 31))))
+  (aGuard (aIn61 __xal_var_h) (aRet61 (aFxAnd (aFxShr (aFxXor __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 52)) (AVal.int 31))))
 
 def inl_head_base_int (__xal_var_h : Int) : Int :=
-  (aFxAndInt (aFxShrInt (aFxSubInt __xal_var_h (-1152921504606846976)) 52) 31)
+  (aFxAndInt (aFxShrInt (aFxXorInt __xal_var_h (-1152921504606846976)) 52) 31)
 
 @[simp] def inl_head_base_typed (__xal_var_h : Int) : Int :=
-  (aFxAndInt (aFxShrInt (aFxSubInt __xal_var_h (-1152921504606846976)) 52) 31)
+  (aFxAndInt (aFxShrInt (aFxXorInt __xal_var_h (-1152921504606846976)) 52) 31)
 
 /-- Alien type: (h : Int) -> Bool -/
 def inl_head_ok_p (__xal_var_h : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_h) ((fun __xal_var_k __xal_var_b => (if aTruth (aFxLt __xal_var_h (AVal.int 0)) then (if aTruth (aFxLt (aFxSub __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 144115188075855872)) then (if aTruth (aFxGe __xal_var_k (AVal.int 1)) then (if aTruth (aFxLe __xal_var_k (AVal.int 10)) then (aFxLe (aFxAdd __xal_var_b (aFxSub __xal_var_k (AVal.int 1))) (AVal.int 31)) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil)) (inl_head_count __xal_var_h) (inl_head_base __xal_var_h)))
+  (aGuard (aIn61 __xal_var_h) ((fun __xal_var_k __xal_var_b => (if aTruth (aFxLt __xal_var_h (AVal.int 0)) then (if aTruth (aFxLt (aFxXor __xal_var_h (AVal.int (-1152921504606846976))) (AVal.int 144115188075855872)) then (if aTruth (aFxGe __xal_var_k (AVal.int 1)) then (if aTruth (aFxLe __xal_var_k (AVal.int 10)) then (aFxLe (aFxAdd __xal_var_b (aFxSub __xal_var_k (AVal.int 1))) (AVal.int 31)) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil)) (inl_head_count __xal_var_h) (inl_head_base __xal_var_h)))
 
 def inl_head_ok_p_typed (__xal_var_h : Int) : Bool :=
-  (let __xal_pb_0 := (inl_head_count_typed __xal_var_h); (let __xal_pb_1 := (inl_head_base_typed __xal_var_h); (let __xal_var_k := __xal_pb_0; (let __xal_var_b := __xal_pb_1; (((((decide ((aFxWrap __xal_var_h) < (aFxWrap 0))) && (decide ((aFxWrap (aFxSubInt __xal_var_h (-1152921504606846976))) < (aFxWrap 144115188075855872)))) && (decide ((aFxWrap __xal_var_k) >= (aFxWrap 1)))) && (decide ((aFxWrap __xal_var_k) <= (aFxWrap 10)))) && (decide ((aFxWrap (aFxAddInt __xal_var_b (aFxSubInt __xal_var_k 1))) <= (aFxWrap 31))))))))
+  (let __xal_pb_0 := (inl_head_count_typed __xal_var_h); (let __xal_pb_1 := (inl_head_base_typed __xal_var_h); (let __xal_var_k := __xal_pb_0; (let __xal_var_b := __xal_pb_1; (((((decide ((aFxWrap __xal_var_h) < (aFxWrap 0))) && (decide ((aFxWrap (aFxXorInt __xal_var_h (-1152921504606846976))) < (aFxWrap 144115188075855872)))) && (decide ((aFxWrap __xal_var_k) >= (aFxWrap 1)))) && (decide ((aFxWrap __xal_var_k) <= (aFxWrap 10)))) && (decide ((aFxWrap (aFxAddInt __xal_var_b (aFxSubInt __xal_var_k 1))) <= (aFxWrap 31))))))))
 
 /-- Alien type: (w : Int) -> Bool -/
 def inl_word_ok_p (__xal_var_w : AVal) : AVal :=

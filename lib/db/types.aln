@@ -130,7 +130,7 @@
 
   ;; True when n lies inside [0, 2^60 - 1] without BigInt promotion.
   (def db-u60-valid-p ((n i64)) -> bool
-    (and (fx>= n 0) (fx<= n (DB-U60-MAX))))
+    (and (>= n 0) (<= n (DB-U60-MAX))))
 
   ;; True when exact integer n lies inside [-2^60, 2^60 - 1]; a wider BigInt (an sql 64-bit value) yields nil
   ;; instead of tripping an i64 parameter guard.

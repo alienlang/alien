@@ -171,8 +171,11 @@
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
+         (env-root (sh/getenv "ALIEN_ROOT"))
          (script (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+         (root (or (if (and (not (null env-root)) (fx> (len env-root) 0)) (find-root env-root) nil)
+                   (if (null script) nil (find-root (sh/dirname script)))
+                   (find-root (sh/cwd)))))
     (cond
       ((not (and (fx= (len args) 1)
                  (member (car args) (list "--check" "--write" "--print-contract" "--print-helpers-contract"))))
