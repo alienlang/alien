@@ -1302,6 +1302,7 @@ static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in,
                                  const RtSlot *weight, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
                                  CUstream stream, char *errcode, char *errbuf, size_t errsz);
 static bool rt_dma_rmsnorm_ensure_fn(RtState *st);
+static bool rt_dma_rmsnorm_group_ready(RtState *st, RtDistGroup *pg);
 static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, const char *ar_path,
                                          CUdeviceptr in_ptr, CUdeviceptr res_ptr,
                                          CUdeviceptr w_ptr, CUdeviceptr out_ptr, uint64_t rows, uint64_t cols,
@@ -1491,9 +1492,9 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
         snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual and out");
         return false;
     }
-    if (!rt_dma_rmsnorm_ensure_fn(st)) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable (pre-warm before capture)");
+    if (!rt_dma_rmsnorm_group_ready(st, pg)) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable on one or more ranks (pre-warm before capture)");
         return false;
     }
     char ar_path[32];

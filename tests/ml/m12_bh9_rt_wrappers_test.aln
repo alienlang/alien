@@ -11,6 +11,7 @@
 (import ml.nn :as nn)
 (import ml.optim :as opt)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.exec_rt :as ex)
 (import ml.dist :as dist)
 (import ml.ann :as ann)
@@ -448,7 +449,7 @@
       (assert-eq "rt_pa_emit_merge D=64 %A -> %rdtmp" (fx+ rdt0 (fx* (fx+ (fx* slot 64) d) 4)) (get m64 "ST:%A")))))
 
 ;; Tests cuda_paged_attn.aln wire injection rejection and block-table manager boundary guards.
-(def- test-cuda-paged-attn! ((sess-sock rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+(def- test-cuda-paged-attn! ((sess-sock rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((h-guard (assert-ok "pa guard" (rt/rt-fill sess-sock 'f32 4 1.0)))
         (nl (bytes-byte 10)))
     (assert-err "pa-plan! dt inject"
@@ -467,17 +468,28 @@
     (assert-err "pa-block-table-flat negative max-blocks" (cpa/pa-block-table-flat nil -1))
     (let ((rsm (xa-try (lambda () (cpa/pa-slot-mapping (list (list 0) (list 1)) (list 0) 16)))))
       (assert-true "pa-slot-mapping mismatched lengths errors" (not (eq (at rsm 0) 'ok))))
-    ;; ext/ml/rt_cuda_paged_attn.h: RT_PA_REDUCE_PTX and rt_pa_emit_merge must compute exact 64-bit tmp/mp/lp addresses.
-    (let ((pa-hdr (read-file "ext/ml/rt_cuda_paged_attn.h")))
-      (assert-true "RT_PA_REDUCE_PTX uses 64-bit %rdbase"
-                   (fx>= (string-find pa-hdr "mul.wide.u32 %rdbase, %row, %np;" 0) 0))
-      (assert-true "RT_PA_REDUCE_PTX has no 32-bit %base wrap"
-                   (fx< (string-find pa-hdr "mul.lo.u32 %base, %row, %np;" 0) 0))
-      (assert-true "rt_pa_emit_merge uses 64-bit mul.wide.u32 for tmp/mp/lp"
-                   (fx>= (string-find pa-hdr "mul.wide.u32 %%rdt, %%t0, %%np;" 0) 0))
-      (assert-true "rt_pa_emit_merge has no 32-bit mad.lo.u32 wrap"
-                   (fx< (string-find pa-hdr "mad.lo.u32 %%t0, %%t0, %%np, %%pidx;" 0) 0))
-      (verify-pa-ptx-64bit-addrs pa-hdr))
+    ;; ext/ml/rt_cuda_paged_attn.h + Pure-Alien overlay rt_cuda_paged_attn_ptx.h:
+    ;; RT_PA_REDUCE_PTX and rt_pa_emit_merge must compute exact 64-bit tmp/mp/lp addresses.
+    (let ((ov (rb/emit-ptx-overlays "." "paged-attn")))
+      (assert-true (cat "emit paged-attn PTX overlay: " (str (cdr ov))) (eq (car ov) 'ok))
+      (let* ((odir (car (cdr ov)))
+             (r (xa-try
+                  (lambda () -> bool
+                    (let ((pa-ptx (read-file (sh/path-join odir "rt_cuda_paged_attn_ptx.h")))
+                          (pa-hdr (read-file "ext/ml/rt_cuda_paged_attn.h")))
+                      (assert-true "RT_PA_REDUCE_PTX uses 64-bit %rdbase"
+                                   (fx>= (string-find pa-ptx "mul.wide.u32 %rdbase, %row, %np;" 0) 0))
+                      (assert-true "RT_PA_REDUCE_PTX has no 32-bit %base wrap"
+                                   (fx< (string-find pa-ptx "mul.lo.u32 %base, %row, %np;" 0) 0))
+                      (assert-true "rt_pa_emit_merge uses 64-bit mul.wide.u32 for tmp/mp/lp"
+                                   (fx>= (string-find pa-hdr "mul.wide.u32 %%rdt, %%t0, %%np;" 0) 0))
+                      (assert-true "rt_pa_emit_merge has no 32-bit mad.lo.u32 wrap"
+                                   (fx< (string-find pa-hdr "mad.lo.u32 %%t0, %%t0, %%np, %%pidx;" 0) 0))
+                      (verify-pa-ptx-64bit-addrs (cat pa-ptx "\n" pa-hdr))))))
+             (_rm (sh/rm-rf odir)))
+        (if (and (vecp r) (eq (at r 0) 'ok))
+          (at r 1)
+          (error (str (at r 1))))))
     (assert-handles! "after test-cuda-paged-attn!" sess-sock 0)
     (print "  [PASS] cuda_paged_attn.aln")))
 

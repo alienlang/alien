@@ -27,6 +27,7 @@
 ;;;   cuBLASLt buffers, failed graph launches / post-launch copies poison with no eager rerun); and a PTX
 ;;;   audit of the 64-bit HSTU dense-bias index.
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import san_probe :as sp)
@@ -75,13 +76,20 @@
 
 ;; Extracts RT_CUDA_PLAN_RECSYS_PTX with a libc-only C program (RT_CUDA_PLAN_OPS_PTX_ONLY).
 (def- extract-ptx! ((cc str) (dir str) (out str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "ptx_extract.c"))
-         (bin (sh/path-join dir "ptx_extract"))
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" pdir "--only" "plan-ops") ""))
+         (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
+         (src (sh/path-join pdir "ptx_extract.c"))
+         (bin (sh/path-join pdir "ptx_extract"))
          (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n"
                                        "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
                                        "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n")
                               384))
-         (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+         (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                               (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
          (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) ""))
          (_r (check "run PTX extractor" (fx= 0 (at r 0))))
@@ -1151,8 +1159,14 @@
 
 ;; R16-2 / R16-3: builds tests/ml/fixtures/m12_planrun_r16_unit.c with cc-argv and runs every scenario on mock CUDA.
 (def- r16-unit! ((dir str) (cc-argv (list str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((bin (sh/path-join dir (cat "m12_planrun_r16_unit_" tag)))
-         (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/fixtures/m12_planrun_r16_unit.c"
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+         (_ov (check (cat "emit PTX overlays (" tag "): " (at ov 2)) (fx= 0 (at ov 0))))
+         (bin (sh/path-join pdir (cat "m12_planrun_r16_unit_" tag)))
+         (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                               (cat "-I" pdir) "-Iext/ml" "tests/ml/fixtures/m12_planrun_r16_unit.c"
                                                "-o" bin "-pthread" "-ldl" "-lm"))
                          ""))
          (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
@@ -1272,9 +1286,13 @@
     (if (null clang)
       t
       (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-             (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                   "-fno-omit-frame-pointer" "-ffp-contract=off" "ext/ml/alien_ml_rt.c" "-o" bin
-                                   "-pthread" "-ldl" "-lm") "")))
+             (ov (rb/emit-ptx-overlays-into "." dir "all"))
+             (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+             (b (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                           "-fno-omit-frame-pointer" "-ffp-contract=off")
+                                     (cdr ov)
+                                     (list "ext/ml/alien_ml_rt.c" "-o" bin
+                                           "-pthread" "-ldl" "-lm")) "")))
         (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
         (mock-gate! bin dir "asan" (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
                                          "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))

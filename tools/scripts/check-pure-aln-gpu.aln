@@ -1,0 +1,1851 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check-pure-aln-gpu.aln -- Phase 1 Pure-Alien GPU enforcement lint gate.
+;;;
+;;; Implements Section 5.2 of docs/ALIEN-PURE-ALN-GPU-DESIGN.md:
+;;;   1. [PURE-GPU-NO-PTX-DUMP]       Freezes all remaining production PTX payloads in ext/ml/ against
+;;;      [PURE-GPU-SMUGGLE-BIN]       tools/scripts/ptx_retirement_manifest.sexp (0 new PTX files, +0 B
+;;;      [PURE-GPU-SMUGGLE-ENC]       decoded PTX growth, 0 raw .ptx/.cubin/.fatbin/ELF/fatbin/Mach-O/
+;;;                                   APTXZ1 blobs in raw bytes, decoded C strings, C char/int arrays,
+;;;                                   or Alien numeric vectors/lists, One-Reader try-parse-lisp .aln
+;;;                                   anti-smuggling, per-file <= 4096 B literal/encoded/array cap,
+;;;                                   <= 16384 B unlisted raw PTX cap, and <= 8192 B directory-wide
+;;;                                   hex/base64/numeric-array aggregate cap).
+;;;   2. [PURE-GPU-MANIFEST-SYNC]     Ensures manifest ptx-entry and aln-ptx-entry records match live
+;;;                                   PTX-bearing files 1:1 (no stale entries after retirement waves).
+;;;   3. [PURE-GPU-MANIFEST-INFLATE]  Freezes manifest ceilings, classes, and waves against
+;;;      [PURE-GPU-BASE-MISSING]      --base-manifest or --base-ref (default origin/main, fail-closed
+;;;                                   unless --allow-missing-base-manifest is passed for bootstrap).
+;;;   4. [PURE-GPU-NO-NEW-CU]         Caps .cu/.cuh file count and total LOC across ext/ml/.
+;;;   5. [PURE-GPU-NO-PY-GEN]         Caps .py files under ext/ml/ and tools/.
+;;;   6. [PURE-GPU-DRV-CAP]           Enforces public C-ABI header LOC caps (rt_ffi_api.h <= 850,
+;;;                                   rt_dlpack.h <= 160, rt_dw_stream.h <= 160).
+;;;
+;;; Static-lexer scope boundary:
+;;;   This gate is a linear O(N) static source scanner. Dynamic evasion techniques such as C
+;;;   preprocessor macro token-pasting/splitting and runtime .aln (cat ...) string assembly are
+;;;   outside static source scanning and are caught by CI PTX/binary-size budgets and runtime
+;;;   verification.
+;;;
+;;; Usage:
+;;;   tools/scripts/check-pure-aln-gpu.aln [--root DIR] [--manifest PATH]
+;;;     [--base-manifest PATH] [--base-ref REF] [--allow-missing-base-manifest]
+;;;     [--check] [--emit-manifest] [--help]
+
+(import sh :as sh)
+(import str :as s)
+
+;; ===========================================================================
+;; Path, stat, and fail-closed I/O helpers (O(N), zero silent fallbacks)
+;; ===========================================================================
+
+;; True when sys-lstat tuple denotes a regular file (S_IFREG).
+(def- reg-stat-p ((st any)) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; True when sys-lstat tuple denotes a real directory (S_IFDIR, never symlink).
+(def- dir-stat-p ((st any)) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+;; Runs sys-lstat under xa-try so EACCES/ELOOP/ENAMETOOLONG fail closed.
+(def- safe-lstat ((p str)) -> (pair sym any) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-lstat p)))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (cons 'ok (at r 1))
+      (cons 'err (str (at r 1))))))
+
+;; True when string contains a NUL byte.
+(def- has-nul-p ((p str)) -> bool
+  (fx>= (bytes-find-byte p 0 0) 0))
+
+;; Strips trailing '/' bytes while preserving root "/".
+(def- strip-trailing-slashes ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (strip-trailing-slashes (sub p 0 (fx- n 1)))
+      p)))
+
+;; Converts relative paths against current working directory so every ancestor can be lstat-checked.
+(def- to-abs-path ((p str)) -> str (!fs-ro !try)
+  (let ((clean (strip-trailing-slashes p)))
+    (if (s/starts-with clean "/")
+      clean
+      (let ((cur (sh/cwd)))
+        (cond
+          ((not (stringp cur)) "")
+          ((equal clean ".") (strip-trailing-slashes cur))
+          (t (strip-trailing-slashes (sh/path-join cur clean))))))))
+
+;; Verifies path and every ancestor up to "/" exist as real non-symlink directories.
+(def- check-dir-ancestors ((dir str)) -> (pair bool str) (!fs-ro !try)
+  (let* ((d (strip-trailing-slashes dir))
+         (lr (safe-lstat d)))
+    (cond
+      ((not (eq (car lr) 'ok))
+       (cons nil (cat "[PURE-GPU-IO] cannot lstat directory " d ": " (str (cdr lr)))))
+      ((null (cdr lr))
+       (cons nil (cat "[PURE-GPU-IO] missing directory: " d)))
+      ((not (dir-stat-p (cdr lr)))
+       (cons nil (cat "[PURE-GPU-IO] symlink or non-directory path component: " d)))
+      ((or (equal d "/") (equal d "") (equal d "."))
+       (cons t ""))
+      (t
+       (let ((par (sh/dirname d)))
+         (if (or (equal par d) (equal par ""))
+           (cons t "")
+           (check-dir-ancestors par)))))))
+
+;; Validates --root exists as a real directory with zero symlinked components.
+(def- validate-root-dir ((root str)) -> (pair bool str) (!fs-ro !try)
+  (cond
+    ((or (fx= (len root) 0) (has-nul-p root))
+     (cons nil "[PURE-GPU-IO] empty or NUL-containing --root path"))
+    (t (check-dir-ancestors (to-abs-path root)))))
+
+;; Reads a regular file fail-closed: requires real non-symlink regular file and captures read-file errors.
+(def- safe-read-reg-file ((ap str) (rp str)) -> (pair sym str) (!fs-ro !try)
+  (let ((lr (safe-lstat ap)))
+    (cond
+      ((not (eq (car lr) 'ok))
+       (cons 'err (cat "[PURE-GPU-IO] cannot lstat " rp ": " (str (cdr lr)))))
+      ((null (cdr lr))
+       (cons 'err (cat "[PURE-GPU-IO] missing file: " rp)))
+      ((not (reg-stat-p (cdr lr)))
+       (cons 'err (cat "[PURE-GPU-IO] refusing symlink or non-regular file: " rp)))
+      (t
+       (let ((rr (xa-try (lambda () -> str (read-file ap)))))
+         (if (and (vecp rr) (eq (at rr 0) 'ok) (stringp (at rr 1)))
+           (cons 'ok (at rr 1))
+           (cons 'err (cat "[PURE-GPU-IO] cannot read " rp ": " (str (at rr 1))))))))))
+
+;; Validates a manifest file path (no symlinked ancestors, no trailing slash, regular file) and reads it.
+(def- safe-read-manifest-file ((path str) (lbl str)) -> (pair sym str) (!fs-ro !try)
+  (cond
+    ((or (fx= (len path) 0) (has-nul-p path) (s/ends-with path "/"))
+     (cons 'err (cat "[PURE-GPU-IO] invalid " lbl " path: " path)))
+    (t
+     (let* ((ap (to-abs-path path))
+            (ac (check-dir-ancestors (sh/dirname ap))))
+       (if (not (car ac))
+         (cons 'err (cdr ac))
+         (safe-read-reg-file ap path))))))
+
+;; Reads directory entries fail-closed, detecting EACCES even when sys-readdir returns nil on locked dirs.
+(def- safe-readdir ((ap str) (rp str) (st any)) -> (pair sym any) (!fs-ro !exec !try)
+  (let ((mode (nth 2 st)))
+    (if (or (fx= (fxand mode 292) 0) (fx= (fxand mode 73) 0))
+      (cons 'err (cat "[PURE-GPU-IO] unreadable or unsearchable directory: " rp))
+      (let ((rr (xa-try (lambda () -> any (sys-readdir ap)))))
+        (cond
+          ((not (and (vecp rr) (eq (at rr 0) 'ok)))
+           (cons 'err (cat "[PURE-GPU-IO] cannot readdir " rp ": " (str (at rr 1)))))
+          ((not (or (null (at rr 1)) (pairp (at rr 1))))
+           (cons 'err (cat "[PURE-GPU-IO] invalid readdir result for " rp)))
+          ((null (at rr 1))
+           (let ((tr (sh/exec-cmd (list "test" "-r" ap "-a" "-x" ap) "")))
+             (if (fx= (at tr 0) 0)
+               (cons 'ok nil)
+               (cons 'err (cat "[PURE-GPU-IO] unreadable directory (EACCES): " rp)))))
+          (t (cons 'ok (at rr 1))))))))
+
+;; Counts LF-delimited lines in s (matching wc -l) in O(N).
+(def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (let ((nl (bytes-find-byte-in s i n 10)))
+    (if (fx< nl 0) acc (count-lines-loop s (fx+ nl 1) n (fx+ acc 1)))))
+
+;; Returns newline count of string s.
+(def- count-lines ((s str)) -> i64
+  (count-lines-loop s 0 (len s) 0))
+
+;; Locates repository root containing Makefile and ext/ml/.
+(def- find-root ((dir (? str))) -> (? str) (!fs-ro !try)
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    (t
+     (let ((ok (xa-try (lambda () -> bool
+                         (and (sh/file-p (sh/path-join dir "Makefile"))
+                              (sh/dir-p (sh/path-join dir "ext/ml")))))))
+       (if (and (eq (at ok 0) 'ok) (at ok 1))
+         dir
+         (let ((p (sh/dirname dir)))
+           (if (or (equal p dir) (equal p "")) nil (find-root p))))))))
+
+;; ===========================================================================
+;; Binary magic and encoded-smuggling detectors (O(N))
+;; ===========================================================================
+
+;; True when offset i (pointing at 0x7f) begins \x7fELF or \x7fAPTXZ1\n.
+(def- magic-7f-at-p ((s str) (i i64) (n i64)) -> bool
+  (or (and (fx<= (fx+ i 4) n)
+           (fx= (byte s (fx+ i 1)) 69)
+           (fx= (byte s (fx+ i 2)) 76)
+           (fx= (byte s (fx+ i 3)) 70))
+      (and (fx<= (fx+ i 8) n)
+           (fx= (byte s (fx+ i 1)) 65)
+           (fx= (byte s (fx+ i 2)) 80)
+           (fx= (byte s (fx+ i 3)) 84)
+           (fx= (byte s (fx+ i 4)) 88)
+           (fx= (byte s (fx+ i 5)) 90)
+           (fx= (byte s (fx+ i 6)) 49)
+           (fx= (byte s (fx+ i 7)) 10))))
+
+;; Scans for 0x7f-prefixed binary magic (\x7fELF or \x7fAPTXZ1\n) using fast byte search.
+(def- scan-magic-7f ((s str) (pos i64) (n i64)) -> bool
+  (let ((k (bytes-find-byte-in s pos n 127)))
+    (cond
+      ((fx< k 0) nil)
+      ((magic-7f-at-p s k n) t)
+      (t (scan-magic-7f s (fx+ k 1) n)))))
+
+;; Scans for 0xED-anchored binary magic: 0xBA55ED50 CUDA fatbin (LE/BE) and Mach-O 32/64 (LE/BE).
+(def- scan-magic-ed ((s str) (pos i64) (n i64)) -> bool
+  (let ((k (bytes-find-byte-in s pos n 237)))
+    (cond
+      ((fx< k 0) nil)
+      ((and (fx>= k 1) (fx<= (fx+ k 3) n)
+            (fx= (byte s (fx- k 1)) 80)
+            (fx= (byte s (fx+ k 1)) 85)
+            (fx= (byte s (fx+ k 2)) 186))
+       t)
+      ((and (fx>= k 2) (fx<= (fx+ k 2) n)
+            (fx= (byte s (fx- k 2)) 186)
+            (fx= (byte s (fx- k 1)) 85)
+            (fx= (byte s (fx+ k 1)) 80))
+       t)
+      ((and (fx>= k 2) (fx<= (fx+ k 2) n)
+            (or (fx= (byte s (fx- k 2)) 206) (fx= (byte s (fx- k 2)) 207))
+            (fx= (byte s (fx- k 1)) 250)
+            (fx= (byte s (fx+ k 1)) 254))
+       t)
+      ((and (fx>= k 1) (fx<= (fx+ k 3) n)
+            (fx= (byte s (fx- k 1)) 254)
+            (fx= (byte s (fx+ k 1)) 250)
+            (or (fx= (byte s (fx+ k 2)) 206) (fx= (byte s (fx+ k 2)) 207)))
+       t)
+      (t (scan-magic-ed s (fx+ k 1) n)))))
+
+;; True when raw bytes contain banned binary magic (\x7fELF, \x7fAPTXZ1\n, 0xBA55ED50, or Mach-O).
+(def- has-binary-magic-p ((s str)) -> bool
+  (let ((n (len s)))
+    (or (scan-magic-7f s 0 n) (scan-magic-ed s 0 n))))
+
+;; True when big-endian 4-byte word w matches ELF, CUDA fatbin (LE/BE), or Mach-O 32/64 (LE/BE).
+(def- magic-4b-p ((w i64)) -> bool
+  (or (fx= w 2135247942)
+      (fx= w 1357731258)
+      (fx= w 3126193488)
+      (fx= w 3472551422)
+      (fx= w 3489328638)
+      (fx= w 4277009102)
+      (fx= w 4277009103)))
+
+;; True when packed 32-bit integer element v matches ELF, CUDA fatbin, or Mach-O magic in LE or BE.
+(def- magic-u32-elem-p ((v i64)) -> bool
+  (or (magic-4b-p v) (fx= v 1179403647)))
+
+;; True when 32-bit or 64-bit integer element (lo32, hi32) matches ELF, CUDA fatbin, or Mach-O magic in either half.
+(def- magic-u64-elem-p ((lo i64) (hi i64) (w i64)) -> bool
+  (or (and (fx>= w 4) (magic-u32-elem-p lo))
+      (and (fx= w 8) (magic-u32-elem-p hi))))
+
+;; Advances rolling 8-byte window (w-hi, w-lo, blen) by one decoded byte (0..255) or resets on -1.
+(def- step-byte-magic ((bv i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 bool)
+  (if (and (fx>= bv 0) (fx<= bv 255))
+    (let* ((nhi (fxand (fx+ (fxshl w-hi 8) (fxshr w-lo 24)) 4294967295))
+           (nlo (fxand (fx+ (fxshl w-lo 8) bv) 4294967295))
+           (nbl (if (fx< blen 8) (fx+ blen 1) 8))
+           (hit (or mag
+                    (and (fx>= nbl 4) (magic-4b-p nlo))
+                    (and (fx>= nbl 8) (fx= nhi 2134986836) (fx= nlo 1482305802)))))
+      (values nhi nlo nbl hit))
+    (values 0 0 0 mag)))
+
+;; Feeds 1, 2, 4, or 8 little-endian bytes of (lo32, hi32) into the rolling 8-byte binary-magic window.
+(def- step-int-bytes ((lo i64) (hi i64) (w i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 bool)
+  (bind (h1 l1 b1 m1) (step-byte-magic (fxand lo 255) w-hi w-lo blen mag)
+    (if (fx<= w 1)
+      (values h1 l1 b1 m1)
+      (bind (h2 l2 b2 m2) (step-byte-magic (fxand (fxshr lo 8) 255) h1 l1 b1 m1)
+        (if (fx<= w 2)
+          (values h2 l2 b2 m2)
+          (bind (h3 l3 b3 m3) (step-byte-magic (fxand (fxshr lo 16) 255) h2 l2 b2 m2)
+            (bind (h4 l4 b4 m4) (step-byte-magic (fxand (fxshr lo 24) 255) h3 l3 b3 m3)
+              (if (fx<= w 4)
+                (values h4 l4 b4 m4)
+                (bind (h5 l5 b5 m5) (step-byte-magic (fxand hi 255) h4 l4 b4 m4)
+                  (bind (h6 l6 b6 m6) (step-byte-magic (fxand (fxshr hi 8) 255) h5 l5 b5 m5)
+                    (bind (h7 l7 b7 m7) (step-byte-magic (fxand (fxshr hi 16) 255) h6 l6 b6 m6)
+                      (step-byte-magic (fxand (fxshr hi 24) 255) h7 l7 b7 m7))))))))))))
+
+;; Converts ASCII hex digit byte to 0..15, or -1 if non-hex.
+(def- hex-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+;; True when ASCII byte belongs to base64/hex alphabet [A-Za-z0-9+/=].
+(def- b64-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 43) (fx= b 47) (fx= b 61)))
+
+;; True when ASCII byte is whitespace (space, tab, CR, LF).
+(def- ws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+;; Scans string to measure dense base64/hex payload bytes; returns 0 when non-encoded characters occur.
+(def- dense-enc-bytes-loop ((s str) (i i64) (n i64) (nb i64) (ws i64)) -> i64
+  (if (fx>= i n)
+    (if (and (fx>= nb 64) (fx<= (fx* ws 16) nb)) nb 0)
+    (let ((b (byte s i)))
+      (cond
+        ((b64-byte-p b) (dense-enc-bytes-loop s (fx+ i 1) n (fx+ nb 1) ws))
+        ((ws-p b) (dense-enc-bytes-loop s (fx+ i 1) n nb (fx+ ws 1)))
+        (t 0)))))
+
+;; Counts decoded byte payload when string is >= 32 space/comma-separated 2-hex-digit tokens.
+(def- spaced-hex-bytes-loop ((s str) (i i64) (n i64) (toks i64)) -> i64
+  (cond
+    ((fx>= i n) (if (fx>= toks 32) toks 0))
+    ((or (ws-p (byte s i)) (fx= (byte s i) 44))
+     (spaced-hex-bytes-loop s (fx+ i 1) n toks))
+    ((and (fx<= (fx+ i 2) n)
+          (fx>= (hex-val (byte s i)) 0)
+          (fx>= (hex-val (byte s (fx+ i 1))) 0)
+          (or (fx= (fx+ i 2) n) (ws-p (byte s (fx+ i 2))) (fx= (byte s (fx+ i 2)) 44)))
+     (spaced-hex-bytes-loop s (fx+ i 2) n (fx+ toks 1)))
+    (t 0)))
+
+;; Returns smuggled hex/base64 byte weight for string literal lit, or 0 for ordinary text.
+(def- smuggled-enc-bytes ((lit str)) -> i64
+  (let ((n (len lit)))
+    (if (fx< n 64)
+      0
+      (let ((d (dense-enc-bytes-loop lit 0 n 0 0)))
+        (if (fx> d 0) d (spaced-hex-bytes-loop lit 0 n 0))))))
+
+;; ===========================================================================
+;; C/C++ lexical literal, char/int array run, and PTX scanner (O(N))
+;; Handles C/C++ comments, line splices inside strings/literals/tokens,
+;; adjacent string concatenation, C++ raw strings, escape decoding, and
+;; char-literal / width-weighted 64-bit integer array runs.
+;; ===========================================================================
+
+;; True when ASCII byte is a PTX identifier character [A-Za-z0-9_$].
+(def- ptx-ident-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)
+      (fx= b 36)))
+
+;; True when ASCII byte is a C identifier character [A-Za-z0-9_].
+(def- c-ident-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)))
+
+;; True when a decoded literal contains PTX directives or instruction mnemonics.
+(def- ptx-opcode-p ((lit str)) -> bool
+  (or (s/contains lit ".version ")
+      (s/contains lit ".target ")
+      (s/contains lit ".reg ")
+      (s/contains lit ".param ")
+      (s/contains lit "ld.global")
+      (s/contains lit "st.global")
+      (s/contains lit "ld.shared")
+      (s/contains lit "st.shared")
+      (s/contains lit "fma.rn")
+      (s/contains lit "mma.sync")
+      (s/contains lit "wgmma.")
+      (s/contains lit "cp.async")
+      (s/contains lit "bar.sync")
+      (s/contains lit "shfl.sync")
+      (s/contains lit "mov.u")
+      (s/contains lit "add.s")
+      (s/contains lit "add.u")
+      (s/contains lit "mad.lo")
+      (s/contains lit "mul.wide")
+      (s/contains lit "setp.")
+      (s/contains lit "bra ")
+      (s/contains lit "ret;")))
+
+;; Skips C11 Phase 2 physical line splices (`\` + LF or `\` + CRLF) starting at i.
+(def- skip-splice ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte src i) 92))
+    (cond
+      ((and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10))
+       (skip-splice src (fx+ i 2) n))
+      ((and (fx< (fx+ i 2) n)
+            (fx= (byte src (fx+ i 1)) 13)
+            (fx= (byte src (fx+ i 2)) 10))
+       (skip-splice src (fx+ i 3) n))
+      (t i))
+    i))
+
+;; Advances past a C11 `//` line comment respecting line splices.
+(def- skip-line-comment ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (cond
+      ((fx>= j n) n)
+      ((fx= (byte src j) 10) (fx+ j 1))
+      (t (skip-line-comment src (fx+ j 1) n)))))
+
+;; Advances past a C11 `/* ... */` block comment respecting line splices.
+(def- skip-block-comment ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (cond
+      ((fx>= j n) n)
+      ((fx= (byte src j) 42)
+       (let ((k (skip-splice src (fx+ j 1) n)))
+         (if (and (fx< k n) (fx= (byte src k) 47))
+           (fx+ k 1)
+           (skip-block-comment src k n))))
+      (t (skip-block-comment src (fx+ j 1) n)))))
+
+;; Advances past a C11 character literal starting after its opening single quote.
+(def- skip-c-char ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (cond
+      ((fx>= j n) n)
+      ((fx= (byte src j) 92)
+       (let ((k (skip-splice src (fx+ j 1) n)))
+         (if (fx< k n) (skip-c-char src (fx+ k 1) n) n)))
+      ((or (fx= (byte src j) 39) (fx= (byte src j) 10)) (fx+ j 1))
+      (t (skip-c-char src (fx+ j 1) n)))))
+
+;; Skips whitespace, line splices, and comments between adjacent C string literals.
+(def- skip-c-ws-comments ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      n
+      (let ((b (byte src j)))
+        (cond
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12))
+           (skip-c-ws-comments src (fx+ j 1) n))
+          ((fx= b 47)
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (cond
+               ((and (fx< k n) (fx= (byte src k) 47))
+                (skip-c-ws-comments src (skip-line-comment src (fx+ k 1) n) n))
+               ((and (fx< k n) (fx= (byte src k) 42))
+                (skip-c-ws-comments src (skip-block-comment src (fx+ k 1) n) n))
+               (t j))))
+          (t j))))))
+
+;; Decodes a C11 `\xHH...` hexadecimal escape sequence, returning (values byte next-index).
+(def- read-hex-esc ((src str) (i i64) (n i64) (acc i64) (cnt i64)) -> (values i64 i64)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (values acc j)
+      (let ((hv (hex-val (byte src j))))
+        (if (fx>= hv 0)
+          (read-hex-esc src (fx+ j 1) n (fxand (fx+ (fxshl acc 4) hv) 255) (fx+ cnt 1))
+          (values (if (fx> cnt 0) acc 120) j))))))
+
+;; Decodes up to rem remaining octal digits of a C11 `\NNN` escape, returning (values byte next-index).
+(def- read-oct-esc ((src str) (i i64) (n i64) (acc i64) (rem i64)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values (fxand acc 255) i)
+    (let ((j (skip-splice src i n)))
+      (if (fx>= j n)
+        (values (fxand acc 255) j)
+        (let ((b (byte src j)))
+          (if (and (fx>= b 48) (fx<= b 55))
+            (read-oct-esc src (fx+ j 1) n (fx+ (fxshl acc 3) (fx- b 48)) (fx- rem 1))
+            (values (fxand acc 255) j)))))))
+
+;; Scans C++ raw-string delimiter after R" up to '(', returning index of '(' or -1 if invalid.
+(def- scan-raw-delim ((src str) (i i64) (n i64) (cnt i64)) -> i64
+  (cond
+    ((or (fx>= i n) (fx> cnt 16)) -1)
+    ((fx= (byte src i) 40) i)
+    ((or (ws-p (byte src i)) (fx= (byte src i) 41) (fx= (byte src i) 92)) -1)
+    (t (scan-raw-delim src (fx+ i 1) n (fx+ cnt 1)))))
+
+;; Detects C11/C++11 string literal prefix at j (after skip-c-ws-comments); returns (values mode body-start).
+;; mode: 0 = not a string, 1 = quoted string body after '"', 2 = C++ raw string after R".
+(def- next-c-str-start ((src str) (j i64) (n i64)) -> (values i64 i64)
+  (let ((j0 (skip-splice src j n)))
+    (if (fx>= j0 n)
+      (values 0 j0)
+      (let ((b (byte src j0)))
+        (cond
+          ((fx= b 34) (values 1 (fx+ j0 1)))
+          ((fx= b 82)
+           (let ((j1 (skip-splice src (fx+ j0 1) n)))
+             (if (and (fx< j1 n) (fx= (byte src j1) 34)) (values 2 (fx+ j1 1)) (values 0 j0))))
+          ((or (fx= b 76) (fx= b 85) (fx= b 117))
+           (let ((j1 (skip-splice src (fx+ j0 1) n)))
+             (if (fx>= j1 n)
+               (values 0 j0)
+               (let ((b1 (byte src j1)))
+                 (cond
+                   ((fx= b1 34) (values 1 (fx+ j1 1)))
+                   ((fx= b1 82)
+                    (let ((j2 (skip-splice src (fx+ j1 1) n)))
+                      (if (and (fx< j2 n) (fx= (byte src j2) 34)) (values 2 (fx+ j2 1)) (values 0 j0))))
+                   ((and (fx= b 117) (fx= b1 56))
+                    (let ((j2 (skip-splice src (fx+ j1 1) n)))
+                      (if (fx>= j2 n)
+                        (values 0 j0)
+                        (let ((b2 (byte src j2)))
+                          (cond
+                            ((fx= b2 34) (values 1 (fx+ j2 1)))
+                            ((fx= b2 82)
+                             (let ((j3 (skip-splice src (fx+ j2 1) n)))
+                               (if (and (fx< j3 n) (fx= (byte src j3) 34)) (values 2 (fx+ j3 1)) (values 0 j0))))
+                            (t (values 0 j0)))))))
+                   (t (values 0 j0)))))))
+          (t (values 0 j0)))))))
+
+;; Scans one C++ raw string literal R"delim(...)delim" starting after R", returning (values next-idx body-str).
+(def- read-raw-c-str ((src str) (i i64) (n i64)) -> (values i64 str)
+  (let ((lp (scan-raw-delim src i n 0)))
+    (if (fx< lp 0)
+      (values i "")
+      (let* ((term (cat ")" (sub src i lp) "\""))
+             (body (fx+ lp 1))
+             (end (string-find src term body)))
+        (if (fx< end 0)
+          (values n (sub src body n))
+          (values (fx+ end (len term)) (sub src body end)))))))
+
+;; Decodes a C11/C++11 string literal (mode 1 = quoted, mode 2 = raw) and concatenates adjacent literals (Phase 6).
+(def- decode-adj-c-str ((src str) (i i64) (n i64) (mode i64) (sb !strbuf)) -> (values i64 str)
+  (if (fx= mode 2)
+    (bind (end1 piece) (read-raw-c-str src i n)
+      (let ((after (skip-c-ws-comments src end1 n)))
+        (bind (m nxt) (next-c-str-start src after n)
+          (if (fx> m 0)
+            (decode-adj-c-str src nxt n m (strbuf-push-str! sb piece))
+            (values after (strbuf-to-str (strbuf-push-str! sb piece)))))))
+    (let ((j (skip-splice src i n)))
+      (cond
+        ((fx>= j n) (values n (strbuf-to-str sb)))
+        ((fx= (byte src j) 34)
+         (let ((after (skip-c-ws-comments src (fx+ j 1) n)))
+           (bind (m nxt) (next-c-str-start src after n)
+             (if (fx> m 0)
+               (decode-adj-c-str src nxt n m sb)
+               (values after (strbuf-to-str sb))))))
+        ((fx= (byte src j) 10) (values j (strbuf-to-str sb)))
+        ((fx= (byte src j) 92)
+         (let ((k (skip-splice src (fx+ j 1) n)))
+           (if (fx>= k n)
+             (values n (strbuf-to-str sb))
+             (let ((c (byte src k)))
+               (cond
+                 ((fx= c 110) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 10)))
+                 ((fx= c 116) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 9)))
+                 ((fx= c 114) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 13)))
+                 ((fx= c 97) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 7)))
+                 ((fx= c 98) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 8)))
+                 ((fx= c 102) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 12)))
+                 ((fx= c 118) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 11)))
+                 ((fx= c 120)
+                  (bind (hv nxt) (read-hex-esc src (fx+ k 1) n 0 0)
+                    (decode-adj-c-str src nxt n 1 (strbuf-push-byte! sb hv))))
+                 ((and (fx>= c 48) (fx<= c 55))
+                  (bind (ov nxt) (read-oct-esc src (fx+ k 1) n (fx- c 48) 2)
+                    (decode-adj-c-str src nxt n 1 (strbuf-push-byte! sb ov))))
+                 (t (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb c))))))))
+        (t (decode-adj-c-str src (fx+ j 1) n 1 (strbuf-push-byte! sb (byte src j))))))))
+
+;; Advances past horizontal whitespace (space or tab) inside a decoded PTX literal.
+(def- skip-hws ((lit str) (j i64) (n i64)) -> i64
+  (if (and (fx< j n) (or (fx= (byte lit j) 32) (fx= (byte lit j) 9)))
+    (skip-hws lit (fx+ j 1) n)
+    j))
+
+;; Advances past ASCII whitespace inside a decoded PTX literal.
+(def- skip-any-ws ((lit str) (j i64) (n i64)) -> i64
+  (if (and (fx< j n) (ws-p (byte lit j)))
+    (skip-any-ws lit (fx+ j 1) n)
+    j))
+
+;; True when decoded literal contains `.version` + horizontal whitespace + ASCII digit.
+(def- has-ptx-version-loop ((lit str) (pos i64) (n i64)) -> bool
+  (let ((k (string-find lit ".version" pos)))
+    (if (fx< k 0)
+      nil
+      (let* ((ok-prev (or (fx= k 0) (not (ptx-ident-p (byte lit (fx- k 1))))))
+             (p0 (fx+ k 8)))
+        (if (and ok-prev (fx< p0 n) (or (fx= (byte lit p0) 32) (fx= (byte lit p0) 9)))
+          (let ((d (skip-hws lit p0 n)))
+            (if (and (fx< d n) (fx>= (byte lit d) 48) (fx<= (byte lit d) 57))
+              t
+              (has-ptx-version-loop lit p0 n)))
+          (has-ptx-version-loop lit p0 n))))))
+
+;; Counts `.entry` declarations preceded by start/whitespace/punctuation and followed by whitespace
+;; (excluding printf format specs like `.entry %s`).
+(def- count-ptx-entries-loop ((lit str) (pos i64) (n i64) (acc i64)) -> i64
+  (let ((k (string-find lit ".entry" pos)))
+    (if (fx< k 0)
+      acc
+      (let* ((ok-prev (or (fx= k 0) (not (ptx-ident-p (byte lit (fx- k 1))))))
+             (p0 (fx+ k 6)))
+        (if (and ok-prev (fx< p0 n) (ws-p (byte lit p0)))
+          (let ((d (skip-any-ws lit p0 n)))
+            (if (and (fx< d n) (fx= (byte lit d) 37))
+              (count-ptx-entries-loop lit p0 n acc)
+              (count-ptx-entries-loop lit p0 n (fx+ acc 1))))
+          (count-ptx-entries-loop lit p0 n acc))))))
+
+;; True when ASCII byte is a decimal digit [0-9].
+(def- digit-p ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Advances past remaining characters of a non-integer numeric token (e.g., floats like 1.5e-3f).
+(def- skip-non-int-num ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      n
+      (let ((b (byte src j)))
+        (cond
+          ((or (fx= b 101) (fx= b 69) (fx= b 112) (fx= b 80))
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (or (fx= (byte src k) 43) (fx= (byte src k) 45)))
+               (skip-non-int-num src (fx+ k 1) n)
+               (skip-non-int-num src k n))))
+          ((or (c-ident-p b) (fx= b 46))
+           (skip-non-int-num src (fx+ j 1) n))
+          (t j))))))
+
+;; Decodes one C character literal starting at opening quote index i (respecting line splices and escapes).
+;; Returns (values ok byte-val next-index).
+(def- parse-c-char-lit ((src str) (i i64) (n i64)) -> (values bool i64 i64)
+  (let ((j (skip-splice src (fx+ i 1) n)))
+    (cond
+      ((or (fx>= j n) (fx= (byte src j) 39) (fx= (byte src j) 10))
+       (values nil 0 (skip-c-char src (fx+ i 1) n)))
+      ((fx= (byte src j) 92)
+       (let ((k (skip-splice src (fx+ j 1) n)))
+         (if (fx>= k n)
+           (values nil 0 n)
+           (let ((c (byte src k)))
+             (bind (bv nxt)
+               (cond
+                 ((fx= c 110) (values 10 (fx+ k 1)))
+                 ((fx= c 114) (values 13 (fx+ k 1)))
+                 ((fx= c 116) (values 9 (fx+ k 1)))
+                 ((fx= c 97) (values 7 (fx+ k 1)))
+                 ((fx= c 98) (values 8 (fx+ k 1)))
+                 ((fx= c 102) (values 12 (fx+ k 1)))
+                 ((fx= c 118) (values 11 (fx+ k 1)))
+                 ((fx= c 120) (read-hex-esc src (fx+ k 1) n 0 0))
+                 ((and (fx>= c 48) (fx<= c 55)) (read-oct-esc src (fx+ k 1) n (fx- c 48) 2))
+                 (t (values c (fx+ k 1))))
+               (let ((q (skip-splice src nxt n)))
+                 (if (and (fx< q n) (fx= (byte src q) 39))
+                   (values t bv (fx+ q 1))
+                   (values nil 0 (skip-c-char src nxt n)))))))))
+      (t
+       (let* ((bv (byte src j))
+              (q (skip-splice src (fx+ j 1) n)))
+         (if (and (fx< q n) (fx= (byte src q) 39))
+           (values t bv (fx+ q 1))
+           (values nil 0 (skip-c-char src (fx+ j 1) n))))))))
+
+;; Reads hexadecimal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
+(def- read-c-hex-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (values lo hi cnt j)
+      (let ((hv (hex-val (byte src j))))
+        (if (fx>= hv 0)
+          (let ((nhi (fxand (fx+ (fxshl hi 4) (fxshr lo 28)) 4294967295))
+                (nlo (fxand (fx+ (fxshl lo 4) hv) 4294967295)))
+            (read-c-hex-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
+          (values lo hi cnt j))))))
+
+;; Reads binary digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
+(def- read-c-bin-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (values lo hi cnt j)
+      (let ((b (byte src j)))
+        (if (or (fx= b 48) (fx= b 49))
+          (let ((nhi (fxand (fx+ (fxshl hi 1) (fxshr lo 31)) 4294967295))
+                (nlo (fxand (fx+ (fxshl lo 1) (fx- b 48)) 4294967295)))
+            (read-c-bin-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
+          (values lo hi cnt j))))))
+
+;; Reads octal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
+(def- read-c-oct-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (values lo hi cnt j)
+      (let ((b (byte src j)))
+        (if (and (fx>= b 48) (fx<= b 55))
+          (let ((nhi (fxand (fx+ (fxshl hi 3) (fxshr lo 29)) 4294967295))
+                (nlo (fxand (fx+ (fxshl lo 3) (fx- b 48)) 4294967295)))
+            (read-c-oct-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
+          (values lo hi cnt j))))))
+
+;; Reads decimal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
+(def- read-c-dec-int ((src str) (i i64) (n i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (values lo hi j)
+      (let ((b (byte src j)))
+        (if (digit-p b)
+          (let* ((tlo (fx+ (fx* lo 10) (fx- b 48)))
+                 (nlo (fxand tlo 4294967295))
+                 (nhi (fxand (fx+ (fx* hi 10) (fxshr tlo 32)) 4294967295)))
+            (read-c-dec-int src (fx+ j 1) n nlo nhi))
+          (values lo hi j))))))
+
+;; Returns minimum implied byte width (1, 2, 4, or 8) from hexadecimal digit count.
+(def- hex-min-width ((cnt i64)) -> i64
+  (cond ((fx> cnt 8) 8) ((fx> cnt 4) 4) ((fx> cnt 2) 2) (t 1)))
+
+;; Returns minimum implied byte width (1, 2, 4, or 8) from binary digit count.
+(def- bin-min-width ((cnt i64)) -> i64
+  (cond ((fx> cnt 32) 8) ((fx> cnt 16) 4) ((fx> cnt 8) 2) (t 1)))
+
+;; Returns minimum implied byte width (1, 2, 4, or 8) from octal digit count after leading '0'.
+(def- oct-min-width ((cnt i64)) -> i64
+  (cond ((fx> cnt 11) 8) ((fx> cnt 6) 4) ((fx> cnt 3) 2) (t 1)))
+
+;; Skips optional C integer suffix (u/U/l/L combinations up to ULL/LLU) respecting line splices.
+(def- skip-c-int-suffix ((src str) (i i64) (n i64) (u-cnt i64) (l-cnt i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      n
+      (let ((b (byte src j)))
+        (cond
+          ((and (fx= u-cnt 0) (or (fx= b 117) (fx= b 85)))
+           (skip-c-int-suffix src (fx+ j 1) n 1 l-cnt))
+          ((and (fx< l-cnt 2) (or (fx= b 108) (fx= b 76)))
+           (skip-c-int-suffix src (fx+ j 1) n u-cnt (fx+ l-cnt 1)))
+          (t j))))))
+
+;; Validates C integer suffix and computes 64-bit (lo32, hi32) and byte width in {1, 2, 4, 8}.
+(def- finish-c-int ((src str) (k i64) (n i64) (lo i64) (hi i64) (min-w i64) (neg bool)) -> (values bool i64 i64 i64 i64)
+  (let ((end (skip-c-int-suffix src k n 0 0)))
+    (cond
+      ((and (fx< end n) (or (fx= (byte src end) 46) (c-ident-p (byte src end))))
+       (values nil 0 0 1 (skip-non-int-num src end n)))
+      (neg
+       (if (and (fx= hi 0) (fx= lo 0))
+         (values t 0 0 min-w end)
+         (let* ((vw (cond
+                      ((and (fx= hi 0) (fx<= lo 128)) 1)
+                      ((and (fx= hi 0) (fx<= lo 32768)) 2)
+                      ((and (fx= hi 0) (fx<= lo 2147483648)) 4)
+                      (t 8)))
+                (inv-lo (fxand (fxxor lo 4294967295) 4294967295))
+                (inv-hi (fxand (fxxor hi 4294967295) 4294967295))
+                (tlo (fx+ inv-lo 1))
+                (flo (fxand tlo 4294967295))
+                (fhi (fxand (fx+ inv-hi (fxshr tlo 32)) 4294967295))
+                (w (if (fx> min-w vw) min-w vw)))
+           (values t flo fhi w end))))
+      (t
+       (let* ((vw (cond
+                    ((fx> hi 0) 8)
+                    ((fx> lo 65535) 4)
+                    ((fx> lo 255) 2)
+                    (t 1)))
+              (w (if (fx> min-w vw) min-w vw)))
+         (values t lo hi w end))))))
+
+;; Parses one C integer literal (hex/bin/oct/dec with optional suffix) into (values ok lo32 hi32 w next-i).
+(def- parse-c-int ((src str) (i i64) (n i64) (neg bool)) -> (values bool i64 i64 i64 i64)
+  (let ((b (byte src i)))
+    (if (fx= b 48)
+      (let ((j1 (skip-splice src (fx+ i 1) n)))
+        (cond
+          ((and (fx< j1 n) (or (fx= (byte src j1) 120) (fx= (byte src j1) 88)))
+           (bind (lo hi cnt nxt) (read-c-hex-int src (fx+ j1 1) n 0 0 0)
+             (if (fx> cnt 0)
+               (finish-c-int src nxt n lo hi (hex-min-width cnt) neg)
+               (values nil 0 0 1 (skip-non-int-num src nxt n)))))
+          ((and (fx< j1 n) (or (fx= (byte src j1) 98) (fx= (byte src j1) 66)))
+           (bind (lo hi cnt nxt) (read-c-bin-int src (fx+ j1 1) n 0 0 0)
+             (if (fx> cnt 0)
+               (finish-c-int src nxt n lo hi (bin-min-width cnt) neg)
+               (values nil 0 0 1 (skip-non-int-num src nxt n)))))
+          (t
+           (bind (lo hi cnt nxt) (read-c-oct-int src j1 n 0 0 0)
+             (finish-c-int src nxt n lo hi (oct-min-width cnt) neg)))))
+      (bind (lo hi nxt) (read-c-dec-int src (fx+ i 1) n (fx- b 48) 0)
+        (finish-c-int src nxt n lo hi 1 neg)))))
+
+;; Continues scanning a comma-separated C integer/char literal run; returns (values next-pos count max-w bad-mag).
+(def- scan-c-int-run-loop ((src str) (pos i64) (n i64) (cnt i64) (max-w i64)
+                           (w-hi i64) (w-lo i64) (blen i64) (mag bool) (u32-mag bool))
+  -> (values i64 i64 i64 bool)
+  (let ((p1 (skip-c-ws-comments src pos n)))
+    (if (and (fx< p1 n) (fx= (byte src p1) 44))
+      (let ((p2 (skip-c-ws-comments src (fx+ p1 1) n)))
+        (if (fx>= p2 n)
+          (values p2 cnt max-w (and (fx>= cnt 2) (or mag u32-mag)))
+          (let ((b2 (byte src p2)))
+            (cond
+              ((digit-p b2)
+               (bind (ok lo hi ew nxt) (parse-c-int src p2 n nil)
+                 (if ok
+                   (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew w-hi w-lo blen mag)
+                     (scan-c-int-run-loop src nxt n (fx+ cnt 1) (if (fx> ew max-w) ew max-w)
+                                          nhi nlo nbl nmag (or u32-mag (magic-u64-elem-p lo hi ew))))
+                   (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
+              ((fx= b2 45)
+               (let ((p3 (skip-c-ws-comments src (fx+ p2 1) n)))
+                 (if (and (fx< p3 n) (digit-p (byte src p3)))
+                   (bind (ok lo hi ew nxt) (parse-c-int src p3 n t)
+                     (if ok
+                       (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew w-hi w-lo blen mag)
+                         (scan-c-int-run-loop src nxt n (fx+ cnt 1) (if (fx> ew max-w) ew max-w)
+                                              nhi nlo nbl nmag (or u32-mag (magic-u64-elem-p lo hi ew))))
+                       (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag)))))
+                   (values p3 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
+              ((fx= b2 39)
+               (bind (ok bv nxt) (parse-c-char-lit src p2 n)
+                 (if ok
+                   (bind (nhi nlo nbl nmag) (step-byte-magic bv w-hi w-lo blen mag)
+                     (scan-c-int-run-loop src nxt n (fx+ cnt 1) max-w nhi nlo nbl nmag u32-mag))
+                   (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
+              (t (values p2 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))))
+      (values p1 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
+
+;; Updates encoded-byte and magic accumulators after completing one C numeric/char literal run.
+(def- finish-c-run ((end-p i64) (cnt i64) (max-w i64) (rmag bool)
+                    (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 i64 bool)
+  (let* ((bytes (fx* cnt max-w))
+         (big (or (fx>= cnt 32) (fx>= bytes 128)))
+         (nenc (if big (fx+ enc-b bytes) enc-b))
+         (nme (if (and big (fx> bytes max-enc)) bytes max-enc)))
+    (values end-p nenc nme (or bad-mag rmag))))
+
+;; Scans a comma-separated C integer run starting at digit index j; updates enc-b, max-enc, bad-mag.
+(def- scan-c-int-run ((src str) (j i64) (n i64) (neg bool)
+                      (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 i64 bool)
+  (bind (ok lo hi ew nxt) (parse-c-int src j n neg)
+    (if (not ok)
+      (values nxt enc-b max-enc bad-mag)
+      (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew 0 0 0 nil)
+        (bind (end-p cnt max-w rmag)
+          (scan-c-int-run-loop src nxt n 1 ew nhi nlo nbl nmag (magic-u64-elem-p lo hi ew))
+          (finish-c-run end-p cnt max-w rmag enc-b max-enc bad-mag))))))
+
+;; Scans a comma-separated C character-literal run starting at quote index j; updates enc-b, max-enc, bad-mag.
+(def- scan-c-char-run ((src str) (j i64) (n i64) (enc-b i64) (max-enc i64) (bad-mag bool))
+  -> (values i64 i64 i64 bool)
+  (bind (ok bv nxt) (parse-c-char-lit src j n)
+    (if (not ok)
+      (values nxt enc-b max-enc bad-mag)
+      (bind (nhi nlo nbl nmag) (step-byte-magic bv 0 0 0 nil)
+        (bind (end-p cnt max-w rmag)
+          (scan-c-int-run-loop src nxt n 1 1 nhi nlo nbl nmag nil)
+          (finish-c-run end-p cnt max-w rmag enc-b max-enc bad-mag))))))
+
+;; True when decoded literal is the exact 8-byte RT_PTXZ_MAGIC constant in ext/ml/rt_ptx_codec.h.
+(def- ptx-codec-magic-const-p ((allow-const bool) (lit str)) -> bool
+  (and allow-const
+       (fx= (len lit) 8)
+       (fx= (byte lit 0) 127)
+       (fx= (byte lit 1) 65)
+       (magic-7f-at-p lit 0 8)))
+
+;; Updates scanner accumulators for one decoded concatenated C literal.
+(def- accum-c-lit ((lit str) (allow-const bool) (acc-b i64) (has-ptx bool) (ents i64) (enc-b i64)
+                   (max-enc i64) (bad-mag bool))
+  -> (values i64 bool i64 i64 i64 bool)
+  (let* ((n (len lit))
+         (le (count-ptx-entries-loop lit 0 n 0))
+         (hdr-ptx (or (fx> le 0) (has-ptx-version-loop lit 0 n)))
+         (is-ptx (or hdr-ptx (ptx-opcode-p lit)))
+         (eb (if is-ptx 0 (smuggled-enc-bytes lit)))
+         (bmag (or bad-mag (and (not (ptx-codec-magic-const-p allow-const lit))
+                                (has-binary-magic-p lit)))))
+    (values (if is-ptx (fx+ acc-b n) acc-b)
+            (or has-ptx hdr-ptx)
+            (fx+ ents le)
+            (fx+ enc-b eb)
+            (if (fx> eb max-enc) eb max-enc)
+            bmag)))
+
+;; Scans C-family source for comments, literals, char/int array runs, and PTX; returns #(has-ptx ptx-bytes ents enc-b max-enc bad-mag).
+(def- scan-c-ptx-loop ((src str) (i i64) (n i64) (prev-id bool) (allow-const bool)
+                       (acc-b i64) (has-ptx bool) (ents i64) (enc-b i64)
+                       (max-enc i64) (bad-mag bool)) -> (vec any)
+  (let ((j (skip-splice src i n)))
+    (if (fx>= j n)
+      (vec has-ptx (if has-ptx acc-b 0) (if has-ptx ents 0) enc-b max-enc bad-mag)
+      (let ((b (byte src j)))
+        (cond
+          ((fx= b 47)
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (cond
+               ((and (fx< k n) (fx= (byte src k) 47))
+                (scan-c-ptx-loop src (skip-line-comment src (fx+ k 1) n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
+               ((and (fx< k n) (fx= (byte src k) 42))
+                (scan-c-ptx-loop src (skip-block-comment src (fx+ k 1) n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
+               (t (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))
+          ((fx= b 39)
+           (bind (nxt nenc nme nbm) (scan-c-char-run src j n enc-b max-enc bad-mag)
+             (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm)))
+          ((fx= b 34)
+           (bind (nxt lit) (decode-adj-c-str src (fx+ j 1) n 1 (strbuf-new 64))
+             (bind (nb nh ne nenc nme nbm) (accum-c-lit lit allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
+               (scan-c-ptx-loop src nxt n nil allow-const nb nh ne nenc nme nbm))))
+          ((and (not prev-id) (or (fx= b 82) (fx= b 76) (fx= b 85) (fx= b 117)))
+           (bind (m nxt) (next-c-str-start src j n)
+             (if (fx> m 0)
+               (bind (nxt2 lit) (decode-adj-c-str src nxt n m (strbuf-new 64))
+                 (bind (nb nh ne nenc nme nbm) (accum-c-lit lit allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
+                   (scan-c-ptx-loop src nxt2 n nil allow-const nb nh ne nenc nme nbm)))
+               (scan-c-ptx-loop src (fx+ j 1) n t allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
+          ((and (not prev-id) (digit-p b))
+           (bind (nxt nenc nme nbm) (scan-c-int-run src j n nil enc-b max-enc bad-mag)
+             (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm)))
+          ((and (not prev-id) (fx= b 45))
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (digit-p (byte src k)))
+               (bind (nxt nenc nme nbm) (scan-c-int-run src k n t enc-b max-enc bad-mag)
+                 (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm))
+               (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
+          ((fx= b 46)
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (digit-p (byte src k)))
+               (scan-c-ptx-loop src (skip-non-int-num src k n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
+               (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
+          (t
+           (scan-c-ptx-loop src (fx+ j 1) n (c-ident-p b) allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))))
+
+;; Scans C-family source for embedded PTX, encoded payloads, byte arrays, and binary magic.
+(def- scan-c-ptx ((src str) (allow-const bool)) -> (vec any)
+  (scan-c-ptx-loop src 0 (len src) nil allow-const 0 nil 0 0 0 nil))
+
+;; ===========================================================================
+;; Alien One-Reader (try-parse-lisp) AST anti-smuggling & PTX scanner (O(N))
+;; ===========================================================================
+
+;; Strips an optional leading `#!` shebang line before passing Alien source to try-parse-lisp.
+(def- strip-shebang ((raw str)) -> str
+  (if (s/starts-with raw "#!")
+    (let ((nl (bytes-find-byte-in raw 0 (len raw) 10)))
+      (if (fx< nl 0) "" (sub raw (fx+ nl 1) (len raw))))
+    raw))
+
+;; True when an Alien string literal contains PTX directives or opcodes.
+(def- aln-ptx-str-p ((lit str)) -> bool
+  (or (ptx-opcode-p lit) (s/contains lit ".entry")))
+
+;; True when rel is the generated Unicode 16.0.0 character table fixture (non-PTX, zero PTX allowed).
+(def- unicode-table-allowlist-p ((rel str)) -> bool
+  (equal rel "ext/ml/diffusion/diff_unicode_tables.aln"))
+
+;; Extracts unsigned (lo32, hi32) fixnums and element byte width in {1, 2, 4, 8} from an Alien integer (fixnum or BigInt).
+(def- aln-int-parts ((el any)) -> (values i64 i64 i64)
+  (if (fixnump el)
+    (if (fx>= el 0)
+      (cond
+        ((fx<= el 255) (values el 0 1))
+        ((fx<= el 65535) (values el 0 2))
+        ((fx<= el 4294967295) (values el 0 4))
+        (t (values (fxand el 4294967295) (fxand (fxshr el 32) 4294967295) 8)))
+      (let ((lo (fxand el 4294967295))
+            (hi (fxand (fxshr el 32) 4294967295))
+            (w (cond ((fx>= el -128) 1) ((fx>= el -32768) 2) ((fx>= el -2147483648) 4) (t 8))))
+        (values lo hi w)))
+    (let ((lo (mod el 4294967296))
+          (hi (mod (/ el 4294967296) 4294967296)))
+      (values lo hi 8))))
+
+;; True when list head symbol names an Alien collection constructor or quote form.
+(def- coll-head-sym-p ((x any)) -> bool
+  (and (symbolp x)
+       (or (eq x 'vec) (eq x 'list) (eq x 'u8-vec) (eq x 'i64-vec)
+           (eq x 'f32-vec) (eq x 'f64-vec) (eq x 'quote))))
+
+;; Flushes a consecutive run of Alien integers into width-weighted byte and binary-magic accumulators.
+(def- flush-aln-int-run ((run i64) (max-w i64) (rmag bool) (u32-mag bool) (coll-p bool)
+                         (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 bool)
+  (let* ((bytes (fx* run max-w))
+         (big (or (fx>= run 32) (fx>= bytes 128)))
+         (neb (if big (fx+ enc-b bytes) enc-b))
+         (nme (if (and big (fx> bytes max-enc)) bytes max-enc))
+         (nmag (or bad-mag (and (or coll-p (fx>= run 2)) (or rmag u32-mag)))))
+    (values neb nme nmag)))
+
+;; Walks a vector AST node in one linear pass, detecting width-weighted numeric runs and binary magic.
+(def- walk-vec-elems ((v any) (i i64) (n i64) (run i64) (max-w i64) (w-hi i64) (w-lo i64) (blen i64)
+                      (rmag bool) (u32-mag bool) (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
+  -> (values (list any) i64 i64 bool)
+  (if (fx>= i n)
+    (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag t enc-b max-enc bad-mag)
+      (values stk eb me bm))
+    (let ((el (at v i)))
+      (if (integerp el)
+        (bind (lo hi ew) (aln-int-parts el)
+          (bind (nhi nlo nbl nrmag) (step-int-bytes lo hi ew w-hi w-lo blen rmag)
+            (walk-vec-elems v (fx+ i 1) n (fx+ run 1) (if (fx> ew max-w) ew max-w)
+                            nhi nlo nbl nrmag (or u32-mag (magic-u64-elem-p lo hi ew))
+                            stk enc-b max-enc bad-mag)))
+        (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag t enc-b max-enc bad-mag)
+          (walk-vec-elems v (fx+ i 1) n 0 1 0 0 0 nil nil (cons el stk) eb me bm))))))
+
+;; Walks a list spine in one linear pass, detecting width-weighted numeric runs and binary magic.
+(def- walk-list-spine ((p any) (coll-p bool) (run i64) (max-w i64) (w-hi i64) (w-lo i64) (blen i64)
+                       (rmag bool) (u32-mag bool) (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
+  -> (values (list any) i64 i64 bool)
+  (if (pairp p)
+    (let ((hd (car p)))
+      (if (integerp hd)
+        (bind (lo hi ew) (aln-int-parts hd)
+          (bind (nhi nlo nbl nrmag) (step-int-bytes lo hi ew w-hi w-lo blen rmag)
+            (walk-list-spine (cdr p) coll-p (fx+ run 1) (if (fx> ew max-w) ew max-w)
+                             nhi nlo nbl nrmag (or u32-mag (magic-u64-elem-p lo hi ew))
+                             stk enc-b max-enc bad-mag)))
+        (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag coll-p enc-b max-enc bad-mag)
+          (walk-list-spine (cdr p) coll-p 0 1 0 0 0 nil nil (cons hd stk) eb me bm))))
+    (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag coll-p enc-b max-enc bad-mag)
+      (values (if (null p) stk (cons p stk)) eb me bm))))
+
+;; Iteratively walks parsed Alien AST with explicit stack; returns #(max-lit ptx-b enc-b max-enc bad-magic).
+(def- walk-aln-ast ((stk (list any)) (max-lit i64) (ptx-b i64)
+                    (enc-b i64) (max-enc i64) (bad-mag bool)) -> (vec any)
+  (if (null stk)
+    (vec max-lit ptx-b enc-b max-enc bad-mag)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((stringp x)
+         (let* ((l (len x))
+                (nmax (if (fx> l max-lit) l max-lit))
+                (nptx (if (aln-ptx-str-p x) (fx+ ptx-b l) ptx-b))
+                (eb (smuggled-enc-bytes x))
+                (nenc (fx+ enc-b eb))
+                (nme (if (fx> eb max-enc) eb max-enc))
+                (nmag (or bad-mag (has-binary-magic-p x))))
+           (walk-aln-ast rest nmax nptx nenc nme nmag)))
+        ((pairp x)
+         (bind (nstk neb nme nbm) (walk-list-spine x (coll-head-sym-p (car x)) 0 1 0 0 0 nil nil rest enc-b max-enc bad-mag)
+           (walk-aln-ast nstk max-lit ptx-b neb nme nbm)))
+        ((vecp x)
+         (bind (nstk neb nme nbm) (walk-vec-elems x 0 (len x) 0 1 0 0 0 nil nil rest enc-b max-enc bad-mag)
+           (walk-aln-ast nstk max-lit ptx-b neb nme nbm)))
+        (t (walk-aln-ast rest max-lit ptx-b enc-b max-enc bad-mag))))))
+
+;; Parses Alien source with try-parse-lisp and walks its AST; returns (cons 'ok vec) or (cons 'err msg).
+(def- audit-aln-source ((raw str) (rel str)) -> (pair sym any)
+  (let ((pr (try-parse-lisp (strip-shebang raw))))
+    (if (and (vecp pr) (eq (at pr 0) 'ok))
+      (cons 'ok (walk-aln-ast (at pr 1) 0 0 0 0 nil))
+      (cons 'err (cat "[PURE-GPU-PARSE] " rel ": " (str (at pr 1)))))))
+
+;; ===========================================================================
+;; Strict overflow-safe S-expression manifest parser & base-ledger comparator
+;; ===========================================================================
+
+;; Skips ASCII whitespace starting at i in s.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+;; Parses non-negative decimal integer with pre-multiply overflow guard (<= 10^15); returns -1 on error.
+(def- parse-nonneg-int-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (let ((d (fx- b 48)))
+          (if (or (fx> acc 100000000000000) (and (fx= acc 100000000000000) (fx> d 0)))
+            -1
+            (parse-nonneg-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
+        -1))))
+
+;; Parses a non-negative decimal integer string (1..15 digits, <= 999999999999999), returning -1 on error.
+(def- parse-nonneg-int ((tok str)) -> i64
+  (let ((n (len tok)))
+    (if (or (fx= n 0) (fx> n 15)) -1 (parse-nonneg-int-loop tok 0 n 0))))
+
+;; Advances past an unquoted atom token in a manifest line.
+(def- scan-atom-end ((ln str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (ws-p (byte ln i)) (fx= (byte ln i) 41) (fx= (byte ln i) 40))
+    i
+    (scan-atom-end ln (fx+ i 1) n)))
+
+;; Tokenizes one parenthesized manifest line into raw tokens (quoted strings unquoted), or nil on error.
+(def- tok-line-loop ((ln str) (i i64) (n i64) (acc (list str))) -> (? (list str))
+  (let ((j (skip-ws ln i n)))
+    (cond
+      ((fx>= j n) nil)
+      ((fx= (byte ln j) 41)
+       (if (fx= (skip-ws ln (fx+ j 1) n) n) (reverse acc) nil))
+      ((fx= (byte ln j) 34)
+       (let ((k (bytes-find-byte-in ln (fx+ j 1) n 34)))
+         (if (fx< k 0)
+           nil
+           (tok-line-loop ln (fx+ k 1) n (cons (sub ln (fx+ j 1) k) acc)))))
+      (t
+       (let ((k (scan-atom-end ln j n)))
+         (if (fx<= k j)
+           nil
+           (tok-line-loop ln k n (cons (sub ln j k) acc))))))))
+
+;; True when class name is one of the allowed Phase 1/2 PTX provenance classes.
+(def- valid-class-p ((cls str)) -> bool
+  (or (equal cls "class_c_handwritten")
+      (equal cls "class_d_nvcc_nvrtc")
+      (equal cls "class_e_blackwell_sm100f")))
+
+;; True when manifest relative path starts with ext/ml/ and contains no traversal or NUL bytes.
+(def- valid-manifest-rel-p ((p str)) -> bool
+  (and (s/starts-with p "ext/ml/")
+       (not (has-nul-p p))
+       (not (s/contains p ".."))))
+
+;; Builds an error manifest parse vector.
+(def- mf-err ((msg str)) -> (vec any)
+  (vec nil msg 0 0 0 0 0 0 (map) (map)))
+
+;; Validates and inserts one `ptx-entry` directive into manifest state.
+(def- parse-ptx-entry ((toks (list str)) (lno i64) (em any)) -> (pair (? str) any)
+  (if (not (fx= (length toks) 6))
+    (cons (cat "manifest line " (str lno) ": ptx-entry requires 5 fields") em)
+    (let ((path (nth 1 toks))
+          (cls (nth 2 toks))
+          (max-b (parse-nonneg-int (nth 3 toks)))
+          (max-e (parse-nonneg-int (nth 4 toks)))
+          (wave (nth 5 toks)))
+      (cond
+        ((not (valid-manifest-rel-p path))
+         (cons (cat "manifest line " (str lno) ": invalid ptx-entry path " path) em))
+        ((not (valid-class-p cls))
+         (cons (cat "manifest line " (str lno) ": invalid class " cls) em))
+        ((or (fx< max-b 0) (fx< max-e 0) (fx= (len wave) 0))
+         (cons (cat "manifest line " (str lno) ": invalid ceiling or wave") em))
+        ((not (null (get em path)))
+         (cons (cat "manifest line " (str lno) ": duplicate ptx-entry " path) em))
+        (t (cons nil (put em path (vec cls max-b max-e wave))))))))
+
+;; Validates and inserts one `aln-ptx-entry` directive into manifest state.
+(def- parse-aln-ptx-entry ((toks (list str)) (lno i64) (aem any)) -> (pair (? str) any)
+  (if (not (fx= (length toks) 3))
+    (cons (cat "manifest line " (str lno) ": aln-ptx-entry requires 2 fields") aem)
+    (let ((path (nth 1 toks))
+          (max-b (parse-nonneg-int (nth 2 toks))))
+      (cond
+        ((or (not (valid-manifest-rel-p path)) (not (s/ends-with path ".aln")))
+         (cons (cat "manifest line " (str lno) ": invalid aln-ptx-entry path " path) aem))
+        ((fx< max-b 0)
+         (cons (cat "manifest line " (str lno) ": invalid aln-ptx-entry bytes") aem))
+        ((not (null (get aem path)))
+         (cons (cat "manifest line " (str lno) ": duplicate aln-ptx-entry " path) aem))
+        (t (cons nil (put aem path max-b)))))))
+
+;; Parses all manifest lines into #(ok err cu-f cu-l ml-py tl-py aln-b aln-f ptx-em aln-em).
+(def- parse-manifest-lines ((lines (list str)) (lno i64) (has-cu bool) (cu-f i64) (cu-l i64)
+                            (has-py bool) (ml-py i64) (tl-py i64)
+                            (has-aln bool) (aln-b i64) (aln-f i64) (em any) (aem any)) -> (vec any)
+  (if (null lines)
+    (cond
+      ((not has-cu) (mf-err "manifest missing (cu-budget <files> <loc>)"))
+      ((not has-py) (mf-err "manifest missing (py-budget <ext-ml-py> <tools-py>)"))
+      ((not has-aln) (mf-err "manifest missing (aln-ptx-budget <total-bytes> <total-files>)"))
+      (t (vec t "" cu-f cu-l ml-py tl-py aln-b aln-f em aem)))
+    (let* ((raw (car lines))
+           (n (len raw))
+           (i0 (skip-ws raw 0 n)))
+      (cond
+        ((or (fx>= i0 n) (fx= (byte raw i0) 59))
+         (parse-manifest-lines (cdr lines) (fx+ lno 1) has-cu cu-f cu-l has-py ml-py tl-py has-aln aln-b aln-f em aem))
+        ((not (fx= (byte raw i0) 40))
+         (mf-err (cat "manifest line " (str lno) ": expected '('")))
+        (t
+         (let ((toks (tok-line-loop raw (fx+ i0 1) n nil)))
+           (if (or (null toks) (fx= (length toks) 0))
+             (mf-err (cat "manifest line " (str lno) ": malformed s-expression"))
+             (let ((head (car toks)))
+               (cond
+                 ((equal head "cu-budget")
+                  (let ((f (if (fx= (length toks) 3) (parse-nonneg-int (nth 1 toks)) -1))
+                        (l (if (fx= (length toks) 3) (parse-nonneg-int (nth 2 toks)) -1)))
+                    (if (or has-cu (fx< f 0) (fx< l 0))
+                      (mf-err (cat "manifest line " (str lno) ": invalid or duplicate cu-budget"))
+                      (parse-manifest-lines (cdr lines) (fx+ lno 1) t f l has-py ml-py tl-py has-aln aln-b aln-f em aem))))
+                 ((equal head "py-budget")
+                  (let ((mp (if (fx= (length toks) 3) (parse-nonneg-int (nth 1 toks)) -1))
+                        (tp (if (fx= (length toks) 3) (parse-nonneg-int (nth 2 toks)) -1)))
+                    (if (or has-py (fx< mp 0) (fx< tp 0))
+                      (mf-err (cat "manifest line " (str lno) ": invalid or duplicate py-budget"))
+                      (parse-manifest-lines (cdr lines) (fx+ lno 1) has-cu cu-f cu-l t mp tp has-aln aln-b aln-f em aem))))
+                 ((equal head "aln-ptx-budget")
+                  (let ((ab (if (fx= (length toks) 3) (parse-nonneg-int (nth 1 toks)) -1))
+                        (af (if (fx= (length toks) 3) (parse-nonneg-int (nth 2 toks)) -1)))
+                    (if (or has-aln (fx< ab 0) (fx< af 0))
+                      (mf-err (cat "manifest line " (str lno) ": invalid or duplicate aln-ptx-budget"))
+                      (parse-manifest-lines (cdr lines) (fx+ lno 1) has-cu cu-f cu-l has-py ml-py tl-py t ab af em aem))))
+                 ((equal head "ptx-entry")
+                  (let* ((r (parse-ptx-entry toks lno em))
+                         (err (car r)))
+                    (if (stringp err)
+                      (mf-err err)
+                      (parse-manifest-lines (cdr lines) (fx+ lno 1) has-cu cu-f cu-l has-py ml-py tl-py has-aln aln-b aln-f (cdr r) aem))))
+                 ((equal head "aln-ptx-entry")
+                  (let* ((r (parse-aln-ptx-entry toks lno aem))
+                         (err (car r)))
+                    (if (stringp err)
+                      (mf-err err)
+                      (parse-manifest-lines (cdr lines) (fx+ lno 1) has-cu cu-f cu-l has-py ml-py tl-py has-aln aln-b aln-f em (cdr r)))))
+                 (t (mf-err (cat "manifest line " (str lno) ": unknown manifest directive " head))))))))))))
+
+;; Parses manifest text into structured manifest vector.
+(def- parse-manifest-text ((raw str)) -> (vec any)
+  (parse-manifest-lines (s/split-lines raw) 1 nil 0 0 nil 0 0 nil 0 0 (map) (map)))
+
+;; Checks current ptx-entry map against base manifest ptx-entry map for additions, inflation, or class/wave mutation.
+(def- compare-ptx-entries ((ks (list str)) (cur-em any) (base-em any) (errs (list str))) -> (list str)
+  (if (null ks)
+    errs
+    (let* ((k (car ks))
+           (cv (get cur-em k))
+           (bv (get base-em k)))
+      (if (null bv)
+        (compare-ptx-entries (cdr ks) cur-em base-em
+                             (cons (cat "[PURE-GPU-MANIFEST-INFLATE] new ptx-entry added vs base manifest: " k) errs))
+        (let* ((e0 (if (not (equal (at cv 0) (at bv 0)))
+                     (cons (cat "[PURE-GPU-MANIFEST-INFLATE] ptx-entry class changed for " k ": "
+                                (str (at cv 0)) " != base " (str (at bv 0))) errs)
+                     errs))
+               (e1 (if (fx> (at cv 1) (at bv 1))
+                     (cons (cat "[PURE-GPU-MANIFEST-INFLATE] ptx-entry bytes inflated for " k ": "
+                                (str (at cv 1)) " > base " (str (at bv 1))) e0)
+                     e0))
+               (e2 (if (fx> (at cv 2) (at bv 2))
+                     (cons (cat "[PURE-GPU-MANIFEST-INFLATE] ptx-entry entries inflated for " k ": "
+                                (str (at cv 2)) " > base " (str (at bv 2))) e1)
+                     e1))
+               (e3 (if (not (equal (at cv 3) (at bv 3)))
+                     (cons (cat "[PURE-GPU-MANIFEST-INFLATE] ptx-entry wave changed for " k ": "
+                                (str (at cv 3)) " != base " (str (at bv 3))) e2)
+                     e2)))
+          (compare-ptx-entries (cdr ks) cur-em base-em e3))))))
+
+;; Checks current aln-ptx-entry map against base manifest aln-ptx-entry map for additions or inflation.
+(def- compare-aln-entries ((ks (list str)) (cur-aem any) (base-aem any) (errs (list str))) -> (list str)
+  (if (null ks)
+    errs
+    (let* ((k (car ks))
+           (cv (get cur-aem k))
+           (bv (get base-aem k)))
+      (cond
+        ((null bv)
+         (compare-aln-entries (cdr ks) cur-aem base-aem
+                              (cons (cat "[PURE-GPU-MANIFEST-INFLATE] new aln-ptx-entry added vs base manifest: " k) errs)))
+        ((fx> cv bv)
+         (compare-aln-entries (cdr ks) cur-aem base-aem
+                              (cons (cat "[PURE-GPU-MANIFEST-INFLATE] aln-ptx-entry bytes inflated for " k ": "
+                                         (str cv) " > base " (str bv)) errs)))
+        (t (compare-aln-entries (cdr ks) cur-aem base-aem errs))))))
+
+;; Compares current parsed manifest against base parsed manifest, failing closed on any inflation.
+(def- compare-base-manifest ((cur (vec any)) (base (vec any)) (errs (list str))) -> (list str)
+  (let* ((e1 (if (fx> (at cur 2) (at base 2))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] cu-budget files inflated: "
+                          (str (at cur 2)) " > base " (str (at base 2))) errs)
+               errs))
+         (e2 (if (fx> (at cur 3) (at base 3))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] cu-budget LOC inflated: "
+                          (str (at cur 3)) " > base " (str (at base 3))) e1)
+               e1))
+         (e3 (if (fx> (at cur 4) (at base 4))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] py-budget ext/ml inflated: "
+                          (str (at cur 4)) " > base " (str (at base 4))) e2)
+               e2))
+         (e4 (if (fx> (at cur 5) (at base 5))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] py-budget tools inflated: "
+                          (str (at cur 5)) " > base " (str (at base 5))) e3)
+               e3))
+         (e5 (if (fx> (at cur 6) (at base 6))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] aln-ptx-budget bytes inflated: "
+                          (str (at cur 6)) " > base " (str (at base 6))) e4)
+               e4))
+         (e6 (if (fx> (at cur 7) (at base 7))
+               (cons (cat "[PURE-GPU-MANIFEST-INFLATE] aln-ptx-budget files inflated: "
+                          (str (at cur 7)) " > base " (str (at base 7))) e5)
+               e5))
+         (e7 (compare-ptx-entries (map-keys (at cur 8)) (at cur 8) (at base 8) e6)))
+    (compare-aln-entries (map-keys (at cur 9)) (at cur 9) (at base 9) e7)))
+
+;; True when git ref argument is non-empty, NUL-free, and does not begin with '-'.
+(def- valid-git-ref-p ((ref str)) -> bool
+  (and (fx> (len ref) 0) (not (has-nul-p ref)) (not (s/starts-with ref "-"))))
+
+;; Loads base manifest from --base-manifest or git --base-ref (default origin/main in git checkouts).
+;; Fails closed with [PURE-GPU-BASE-MISSING] when active base ref lacks the manifest unless allow-missing is true.
+;; Returns (cons 'ok base-vec), (cons 'skip nil), or (cons 'err msg).
+(def- load-base-manifest ((root str) (base-mf str) (base-ref str) (allow-missing bool))
+  -> (pair sym any) (!fs-ro !exec !try)
+  (cond
+    ((fx> (len base-mf) 0)
+     (let ((rd (safe-read-manifest-file base-mf "base-manifest")))
+       (if (not (eq (car rd) 'ok))
+         (cons 'err (cdr rd))
+         (let ((bp (parse-manifest-text (cdr rd))))
+           (if (at bp 0)
+             (cons 'ok bp)
+             (cons 'err (cat "[PURE-GPU-MANIFEST-INFLATE] invalid base-manifest: " (at bp 1))))))))
+    (t
+     (let* ((explicit-ref (fx> (len base-ref) 0))
+            (ref (if explicit-ref base-ref "origin/main"))
+            (git-lr (safe-lstat (sh/path-join root ".git")))
+            (in-git (and (eq (car git-lr) 'ok) (not (null (cdr git-lr))))))
+       (cond
+         ((and (not explicit-ref) (not in-git)) (cons 'skip nil))
+         ((not (valid-git-ref-p ref))
+          (cons 'err (cat "[PURE-GPU-MANIFEST-INFLATE] invalid --base-ref: " ref)))
+         (t
+          (let ((git-bin (sh/which "git")))
+            (if (null git-bin)
+              (if (or explicit-ref (not allow-missing))
+                (cons 'err "[PURE-GPU-IO] git binary not found for --base-ref")
+                (cons 'skip nil))
+              (let* ((spec (cat ref ":tools/scripts/ptx_retirement_manifest.sexp"))
+                     (ex (sh/exec-cmd (list git-bin "-C" root "cat-file" "-e" spec) "")))
+                (if (fx= (at ex 0) 0)
+                  (let ((shw (sh/exec-cmd (list git-bin "-C" root "show" spec) "")))
+                    (if (not (fx= (at shw 0) 0))
+                      (cons 'err (cat "[PURE-GPU-IO] git show failed for " spec))
+                      (let ((bp (parse-manifest-text (at shw 1))))
+                        (if (at bp 0)
+                          (cons 'ok bp)
+                          (cons 'err (cat "[PURE-GPU-MANIFEST-INFLATE] invalid base manifest at " spec ": " (at bp 1)))))))
+                  (let ((rv (sh/exec-cmd (list git-bin "-C" root "rev-parse" "--verify" "--quiet" (cat ref "^{commit}")) "")))
+                    (cond
+                      ((fx= (at rv 0) 0)
+                       (if allow-missing
+                         (cons 'skip nil)
+                         (cons 'err (cat "[PURE-GPU-BASE-MISSING] base ref '" ref
+                                         "' does not contain tools/scripts/ptx_retirement_manifest.sexp "
+                                         "(pass --allow-missing-base-manifest only for initial bootstrap)"))))
+                      (explicit-ref
+                       (cons 'err (cat "[PURE-GPU-MANIFEST-INFLATE] unknown --base-ref commit: " ref)))
+                      (allow-missing (cons 'skip nil))
+                      (t
+                       (cons 'err (cat "[PURE-GPU-BASE-MISSING] base ref '" ref
+                                       "' does not exist or does not contain tools/scripts/ptx_retirement_manifest.sexp "
+                                       "(pass --allow-missing-base-manifest only for initial bootstrap)")))))))))))))))
+
+;; ===========================================================================
+;; O(N) recursive directory walker (no sorting during --check, fail-closed)
+;; ===========================================================================
+
+;; True when a directory basename should be skipped during source tree walks.
+(def- skip-dir-name-p ((nm str)) -> bool
+  (or (equal nm "build") (equal nm "__pycache__") (equal nm ".git")))
+
+;; Walks directory entries recursively in O(N), failing closed on symlinks, FIFOs, and EACCES.
+(def- walk-tree-entries ((abs-dir str) (rel-pfx str) (names (list str))
+                         (files (list str)) (errs (list str)))
+  -> (pair (list str) (list str)) (!fs-ro !exec !try)
+  (if (null names)
+    (cons files errs)
+    (let* ((nm (car names))
+           (ap (sh/path-join abs-dir nm))
+           (rp (if (fx= (len rel-pfx) 0) nm (cat rel-pfx "/" nm)))
+           (lr (safe-lstat ap)))
+      (cond
+        ((not (eq (car lr) 'ok))
+         (walk-tree-entries abs-dir rel-pfx (cdr names) files
+                            (cons (cat "[PURE-GPU-IO] cannot lstat " rp ": " (str (cdr lr))) errs)))
+        ((null (cdr lr))
+         (walk-tree-entries abs-dir rel-pfx (cdr names) files
+                            (cons (cat "[PURE-GPU-IO] missing or broken symlink " rp) errs)))
+        ((dir-stat-p (cdr lr))
+         (if (skip-dir-name-p nm)
+           (walk-tree-entries abs-dir rel-pfx (cdr names) files errs)
+           (let ((rd (safe-readdir ap rp (cdr lr))))
+             (if (not (eq (car rd) 'ok))
+               (walk-tree-entries abs-dir rel-pfx (cdr names) files (cons (cdr rd) errs))
+               (let ((sub-r (walk-tree-entries ap rp (cdr rd) files errs)))
+                 (walk-tree-entries abs-dir rel-pfx (cdr names) (car sub-r) (cdr sub-r)))))))
+        ((reg-stat-p (cdr lr))
+         (walk-tree-entries abs-dir rel-pfx (cdr names) (cons rp files) errs))
+        (t
+         (walk-tree-entries abs-dir rel-pfx (cdr names) files
+                            (cons (cat "[PURE-GPU-SYMLINK] refusing symlink or special file " rp) errs)))))))
+
+;; Validates every relative path component in parts from base-abs using safe-lstat + dir-stat-p.
+;; Returns (cons 'ok stat-of-leaf) or (cons 'err msg).
+(def- validate-rel-dir-chain ((base-abs str) (rel-acc str) (parts (list str))) -> (pair sym any) (!fs-ro !try)
+  (if (null parts)
+    (cons 'err "[PURE-GPU-IO] empty relative directory chain")
+    (let* ((seg (car parts))
+           (ap (sh/path-join base-abs seg))
+           (rp (if (fx= (len rel-acc) 0) seg (cat rel-acc "/" seg)))
+           (lr (safe-lstat ap)))
+      (cond
+        ((not (eq (car lr) 'ok))
+         (cons 'err (cat "[PURE-GPU-IO] cannot lstat " rp ": " (str (cdr lr)))))
+        ((null (cdr lr))
+         (cons 'err (cat "[PURE-GPU-IO] missing required directory: " rp)))
+        ((not (dir-stat-p (cdr lr)))
+         (cons 'err (cat "[PURE-GPU-IO] " rp " is a symlink or not a real directory")))
+        ((null (cdr parts))
+         (cons 'ok (cdr lr)))
+        (t
+         (validate-rel-dir-chain ap rp (cdr parts)))))))
+
+;; Walks required real subdirectory root/sub-rel in O(N), validating every path component against symlinks.
+(def- walk-subdir ((root str) (sub-rel str)) -> (pair (list str) (list str)) (!fs-ro !exec !try)
+  (let ((vc (validate-rel-dir-chain root "" (s/split-char sub-rel 47))))
+    (if (not (eq (car vc) 'ok))
+      (cons nil (list (cdr vc)))
+      (let* ((ap (sh/path-join root sub-rel))
+             (rd (safe-readdir ap sub-rel (cdr vc))))
+        (if (not (eq (car rd) 'ok))
+          (cons nil (list (cdr rd)))
+          (walk-tree-entries ap sub-rel (cdr rd) nil nil))))))
+
+;; ===========================================================================
+;; Rule checkers
+;; ===========================================================================
+
+;; True when ext/ml/ file is one of the excluded non-production test/selftest C files.
+(def- excluded-nonprod-c-p ((rel str)) -> bool
+  (or (equal rel "ext/ml/alien_ml_rt_lib.c")
+      (equal rel "ext/ml/alien_recsys_e2e.c")
+      (and (s/starts-with rel "ext/ml/test_rt_") (s/ends-with rel ".c"))))
+
+;; True when rel is any C-family source or header recursively under ext/ml/**.
+(def- ml-c-family-p ((rel str)) -> bool
+  (and (s/starts-with rel "ext/ml/")
+       (or (s/ends-with rel ".h")
+           (s/ends-with rel ".c")
+           (s/ends-with rel ".cc")
+           (s/ends-with rel ".cpp")
+           (s/ends-with rel ".inc")
+           (s/ends-with rel ".m")
+           (s/ends-with rel ".mm")
+           (s/ends-with rel ".cu")
+           (s/ends-with rel ".cuh"))))
+
+;; True when rel is a CUDA .cu or .cuh source file.
+(def- cu-file-p ((rel str)) -> bool
+  (or (s/ends-with rel ".cu") (s/ends-with rel ".cuh")))
+
+;; True when rel ends with a banned raw PTX or binary blob suffix under ext/ml/.
+(def- banned-blob-p ((rel str)) -> bool
+  (or (s/ends-with rel ".ptx")
+      (s/ends-with rel ".cubin")
+      (s/ends-with rel ".fatbin")
+      (s/ends-with rel ".o")
+      (s/ends-with rel ".so")
+      (s/ends-with rel ".a")))
+
+;; True when C-family file should count non-PTX encoded literals toward the aggregate smuggling cap.
+(def- count-c-enc-p ((rel str)) -> bool
+  (and (not (excluded-nonprod-c-p rel))
+       (not (s/contains rel "/tests/"))))
+
+;; Audits one C-family file for PTX dumps, manifest ceilings, encoded/byte-array smuggling, and binary magic.
+;; Returns (values ptx-n seen enc-b errs).
+(def- audit-one-c-file ((rel str) (src str) (em any) (ptx-n i64) (seen any)
+                        (enc-b i64) (errs (list str)))
+  -> (values i64 any i64 (list str))
+  (let* ((pr (scan-c-ptx src (equal rel "ext/ml/rt_ptx_codec.h")))
+         (has-ptx (at pr 0))
+         (lit-b (at pr 1))
+         (ents (at pr 2))
+         (c-enc (if (count-c-enc-p rel) (at pr 3) 0))
+         (c-max-enc (if (count-c-enc-p rel) (at pr 4) 0))
+         (bad-mag (at pr 5))
+         (em0 (if bad-mag
+                (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] " rel
+                           " contains banned binary magic in C literal or byte array") errs)
+                errs))
+         (e0 (if (fx> c-max-enc 4096)
+               (cons (cat "[PURE-GPU-SMUGGLE-ENC] [PURE-GPU-NO-PTX-DUMP] " rel
+                          " has encoded/byte-array payload > 4096 B (" (str c-max-enc) " B)") em0)
+               em0))
+         (nenc (fx+ enc-b c-enc)))
+    (if (or (not has-ptx) (excluded-nonprod-c-p rel))
+      (values ptx-n seen nenc e0)
+      (let ((me (get em rel)))
+        (if (null me)
+          (values (fx+ ptx-n 1) (put seen rel t) nenc
+                  (cons (cat "[PURE-GPU-NO-PTX-DUMP] unlisted PTX file " rel
+                             " (" (str lit-b) " B, " (str ents) " entries)") e0))
+          (let* ((max-b (at me 1))
+                 (max-e (at me 2))
+                 (e1 (if (fx> lit-b max-b)
+                       (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " PTX literal bytes grew: "
+                                  (str lit-b) " > ceiling " (str max-b)) e0)
+                       e0))
+                 (e2 (if (fx> ents max-e)
+                       (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " PTX entry count grew: "
+                                  (str ents) " > ceiling " (str max-e)) e1)
+                       e1)))
+            (values (fx+ ptx-n 1) (put seen rel t) nenc e2)))))))
+
+;; Audits one Alien file under ext/ml/ via try-parse-lisp AST inspection.
+;; Returns (values aln-ptx-b aln-ptx-f seen-aln enc-b errs).
+(def- audit-one-aln-file ((rel str) (src str) (aem any) (aln-b i64) (aln-f i64)
+                          (seen-aln any) (enc-b i64) (errs (list str)))
+  -> (values i64 i64 any i64 (list str))
+  (let* ((loc (count-lines src))
+         (e0 (if (and (s/starts-with rel "ext/ml/kernels/") (fx> loc 2000))
+               (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " exceeds 2000 LOC cap (" (str loc) ")") errs)
+               errs))
+         (ar (audit-aln-source src rel)))
+    (if (not (eq (car ar) 'ok))
+      (values aln-b aln-f seen-aln enc-b (cons (cdr ar) e0))
+      (let* ((v (cdr ar))
+             (max-lit (at v 0))
+             (ptx-b (at v 1))
+             (f-enc (at v 2))
+             (f-max-enc (at v 3))
+             (bad-mag (at v 4))
+             (utbl (unicode-table-allowlist-p rel))
+             (e1 (if bad-mag
+                   (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] " rel " contains banned binary magic in literal or numeric vector/list") e0)
+                   e0))
+             (e2 (if (and (not utbl) (fx> max-lit 4096))
+                   (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " has string literal > 4096 B (" (str max-lit) " B)") e1)
+                   e1))
+             (e3 (if (and (not utbl) (fx> f-max-enc 4096))
+                   (cons (cat "[PURE-GPU-SMUGGLE-ENC] [PURE-GPU-NO-PTX-DUMP] " rel " has encoded/byte-array payload > 4096 B (" (str f-max-enc) " B)") e2)
+                   e2))
+             (e4 (if (and utbl (fx> ptx-b 0))
+                   (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " allowlisted Unicode table cannot contain PTX literals") e3)
+                   e3))
+             (ae (get aem rel))
+             (e5 (cond
+                   ((not (null ae))
+                    (if (fx> ptx-b ae)
+                      (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " raw PTX literal bytes grew: "
+                                 (str ptx-b) " > ceiling " (str ae)) e4)
+                      e4))
+                   ((fx> ptx-b 16384)
+                    (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " raw PTX literal bytes "
+                               (str ptx-b) " > 16384 B cap") e4))
+                   (t e4)))
+             (nseen (if (fx> ptx-b 0) (put seen-aln rel t) seen-aln))
+             (nenc (if utbl enc-b (fx+ enc-b f-enc))))
+        (values (fx+ aln-b ptx-b) (if (fx> ptx-b 0) (fx+ aln-f 1) aln-f) nseen nenc e5)))))
+
+;; Audits all regular files under ext/ml/ fail-closed; returns
+;; #(cu-f cu-l ml-py ptx-n aln-b aln-f enc-b seen seen-aln errs).
+(def- audit-ml-files ((root str) (files (list str)) (em any) (aem any)
+                      (cu-f i64) (cu-l i64) (ml-py i64) (ptx-n i64)
+                      (aln-b i64) (aln-f i64) (enc-b i64)
+                      (seen any) (seen-aln any) (errs (list str)))
+  -> (vec any) (!fs-ro !try)
+  (if (null files)
+    (vec cu-f cu-l ml-py ptx-n aln-b aln-f enc-b seen seen-aln errs)
+    (let* ((rel (car files))
+           (ap (sh/path-join root rel))
+           (e0 (if (banned-blob-p rel)
+                 (cons (cat "[PURE-GPU-NO-PTX-DUMP] banned raw PTX/binary blob: " rel) errs)
+                 errs))
+           (ml-py1 (if (s/ends-with rel ".py") (fx+ ml-py 1) ml-py))
+           (rd (safe-read-reg-file ap rel)))
+      (if (not (eq (car rd) 'ok))
+        (audit-ml-files root (cdr files) em aem cu-f cu-l ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln
+                        (cons (cdr rd) e0))
+        (let* ((src (cdr rd))
+               (e1 (if (has-binary-magic-p src)
+                     (cons (cat "[PURE-GPU-SMUGGLE-BIN] [PURE-GPU-NO-PTX-DUMP] banned binary magic (ELF/APTXZ1/fatbin/Mach-O) in " rel) e0)
+                     e0))
+               (is-cu (cu-file-p rel))
+               (cu-f1 (if is-cu (fx+ cu-f 1) cu-f))
+               (cu-l1 (if is-cu (fx+ cu-l (count-lines src)) cu-l)))
+          (cond
+            ((s/ends-with rel ".aln")
+             (bind (nab naf nsa nenc e2)
+               (audit-one-aln-file rel src aem aln-b aln-f seen-aln enc-b e1)
+               (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 ptx-n nab naf nenc seen nsa e2)))
+            ((ml-c-family-p rel)
+             (bind (npn ns nenc e2)
+               (audit-one-c-file rel src em ptx-n seen enc-b e1)
+               (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 npn aln-b aln-f nenc ns seen-aln e2)))
+            (t
+             (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln e1))))))))
+
+;; Checks that every manifest ptx-entry matched a live PTX-bearing C-family file.
+(def- check-manifest-sync ((ks (list str)) (seen any) (errs (list str))) -> (list str)
+  (if (null ks)
+    errs
+    (let ((k (car ks)))
+      (if (null (get seen k))
+        (check-manifest-sync (cdr ks) seen
+                             (cons (cat "[PURE-GPU-MANIFEST-SYNC] stale ptx-entry (missing or PTX retired): " k) errs))
+        (check-manifest-sync (cdr ks) seen errs)))))
+
+;; Checks that every manifest aln-ptx-entry matched a live PTX-bearing .aln file.
+(def- check-aln-manifest-sync ((ks (list str)) (seen-aln any) (errs (list str))) -> (list str)
+  (if (null ks)
+    errs
+    (let ((k (car ks)))
+      (if (null (get seen-aln k))
+        (check-aln-manifest-sync (cdr ks) seen-aln
+                                 (cons (cat "[PURE-GPU-MANIFEST-SYNC] stale aln-ptx-entry (missing or PTX retired): " k) errs))
+        (check-aln-manifest-sync (cdr ks) seen-aln errs)))))
+
+;; Counts .py files in a list of relative paths.
+(def- count-py ((files (list str)) (acc i64)) -> i64
+  (cond
+    ((null files) acc)
+    ((s/ends-with (car files) ".py") (count-py (cdr files) (fx+ acc 1)))
+    (t (count-py (cdr files) acc))))
+
+;; Checks public C-ABI header LOC caps fail-closed via safe-lstat + reg-stat-p + safe-read-reg-file.
+(def- check-abi-caps ((root str) (caps (list (pair str i64))) (errs (list str))) -> (list str) (!fs-ro !try)
+  (if (null caps)
+    errs
+    (let* ((rel (car (car caps)))
+           (lim (cdr (car caps)))
+           (ap (sh/path-join root rel))
+           (lr (safe-lstat ap)))
+      (cond
+        ((not (eq (car lr) 'ok))
+         (check-abi-caps root (cdr caps)
+                         (cons (cat "[PURE-GPU-IO] cannot lstat " rel ": " (str (cdr lr))) errs)))
+        ((null (cdr lr))
+         (check-abi-caps root (cdr caps) errs))
+        ((not (reg-stat-p (cdr lr)))
+         (check-abi-caps root (cdr caps)
+                         (cons (cat "[PURE-GPU-IO] refusing symlink or non-regular ABI header: " rel) errs)))
+        (t
+         (let ((rd (safe-read-reg-file ap rel)))
+           (if (not (eq (car rd) 'ok))
+             (check-abi-caps root (cdr caps) (cons (cdr rd) errs))
+             (let ((loc (count-lines (cdr rd))))
+               (if (fx> loc lim)
+                 (check-abi-caps root (cdr caps)
+                                 (cons (cat "[PURE-GPU-DRV-CAP] " rel " LOC " (str loc) " > cap " (str lim)) errs))
+                 (check-abi-caps root (cdr caps) errs))))))))))
+
+;; Prints each error line to stderr.
+(def- print-errs ((errs (list str))) -> nil !io
+  (if (null errs)
+    nil
+    (progn (print-err (cat "[FAIL] " (car errs))) (print-errs (cdr errs)))))
+
+;; Prints each string in ls on its own line to stdout.
+(def- print-lines ((ls (list str))) -> nil !io
+  (if (null ls) nil (progn (print (car ls)) (print-lines (cdr ls)))))
+
+;; ===========================================================================
+;; Deterministic --emit-manifest generator
+;; ===========================================================================
+
+;; Classifies a production PTX file path + source into its Phase 1/2 provenance class and wave.
+(def- classify-ptx-file ((rel str) (src str)) -> (pair str str)
+  (cond
+    ((or (equal rel "ext/ml/rt_cuda_flash_fa4_sm100.h")
+         (equal rel "ext/ml/rt_cuda_flash_fa4_cg2_sm100.h"))
+     (cons "class_e_blackwell_sm100f" "P2-W14"))
+    ((or (fx>= (string-find src "$L__BB" 0) 0)
+         (fx>= (string-find src "_param_0" 0) 0)
+         (fx>= (string-find src "nvcc" 0) 0)
+         (fx>= (string-find src "NVRTC" 0) 0))
+     (cons "class_d_nvcc_nvrtc" "P2-W3"))
+    (t (cons "class_c_handwritten" "P2-W3"))))
+
+;; Collects manifest lines and budgets across sorted ext/ml/ files; fails closed on I/O or parse errors.
+;; Returns #(cu-f cu-l ml-py aln-b aln-f ptx-lines aln-lines errs).
+(def- collect-manifest-entries ((root str) (files (list str)) (cu-f i64) (cu-l i64) (ml-py i64)
+                                (aln-b i64) (aln-f i64) (ptx-acc (list str)) (aln-acc (list str))
+                                (errs (list str))) -> (vec any) (!fs-ro !try)
+  (if (null files)
+    (vec cu-f cu-l ml-py aln-b aln-f (reverse ptx-acc) (reverse aln-acc) (reverse errs))
+    (let* ((rel (car files))
+           (ap (sh/path-join root rel))
+           (ml-py1 (if (s/ends-with rel ".py") (fx+ ml-py 1) ml-py))
+           (rd (safe-read-reg-file ap rel)))
+      (if (not (eq (car rd) 'ok))
+        (collect-manifest-entries root (cdr files) cu-f cu-l ml-py1 aln-b aln-f ptx-acc aln-acc (cons (cdr rd) errs))
+        (let* ((src (cdr rd))
+               (is-cu (cu-file-p rel))
+               (cu-f1 (if is-cu (fx+ cu-f 1) cu-f))
+               (cu-l1 (if is-cu (fx+ cu-l (count-lines src)) cu-l)))
+          (cond
+            ((s/ends-with rel ".aln")
+             (let ((ar (audit-aln-source src rel)))
+               (if (not (eq (car ar) 'ok))
+                 (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc
+                                           (cons (cdr ar) errs))
+                 (let* ((pb (at (cdr ar) 1))
+                        (na (if (fx> pb 16384)
+                              (cons (cat "(aln-ptx-entry \"" rel "\" " (str pb) ")") aln-acc)
+                              aln-acc)))
+                   (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1
+                                             (fx+ aln-b pb) (if (fx> pb 0) (fx+ aln-f 1) aln-f)
+                                             ptx-acc na errs)))))
+            ((and (ml-c-family-p rel) (not (excluded-nonprod-c-p rel)))
+             (let ((pr (scan-c-ptx src (equal rel "ext/ml/rt_ptx_codec.h"))))
+               (if (at pr 0)
+                 (let* ((cw (classify-ptx-file rel src))
+                        (line (cat "(ptx-entry \"" rel "\" \"" (car cw) "\" "
+                                   (str (at pr 1)) " " (str (at pr 2)) " \"" (cdr cw) "\")")))
+                   (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f
+                                             (cons line ptx-acc) aln-acc errs))
+                 (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))
+            (t
+             (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))))))
+
+;; Prints a fresh deterministic ptx_retirement_manifest.sexp for root to stdout.
+(def- emit-manifest ((root str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((rv (validate-root-dir root)))
+    (if (not (car rv))
+      (progn (print-errs (list (cdr rv))) 1)
+      (let* ((ml-walk (walk-subdir root "ext/ml"))
+             (tl-walk (walk-subdir root "tools"))
+             (werrs (append (cdr ml-walk) (cdr tl-walk))))
+        (if (not (null werrs))
+          (progn (print-errs (s/sort-strings werrs)) 1)
+          (let* ((cr (collect-manifest-entries root (s/sort-strings (car ml-walk)) 0 0 0 0 0 nil nil nil))
+                 (cerrs (at cr 7)))
+            (if (not (null cerrs))
+              (progn (print-errs (s/sort-strings cerrs)) 1)
+              (let ((tl-py (count-py (car tl-walk) 0)))
+                (print ";;; tools/scripts/ptx_retirement_manifest.sexp -- Frozen PTX, CUDA, Python, and .aln PTX ceilings.")
+                (print ";;; Generated by: tools/scripts/check-pure-aln-gpu.aln --emit-manifest")
+                (print ";;; Ratchet strictly downward as Pure-Alien GPU waves retire checked-in PTX, .cu/.cuh, and .py.")
+                (print "")
+                (print (cat "(cu-budget " (str (at cr 0)) " " (str (at cr 1)) ")"))
+                (print (cat "(py-budget " (str (at cr 2)) " " (str tl-py) ")"))
+                (print (cat "(aln-ptx-budget " (str (at cr 3)) " " (str (at cr 4)) ")"))
+                (print "")
+                (print-lines (at cr 5))
+                (if (not (null (at cr 6))) (progn (print "") (print-lines (at cr 6))) nil)
+                0))))))))
+
+;; ===========================================================================
+;; CLI argument parser and audit runner
+;; ===========================================================================
+
+;; True when option name takes a value argument.
+(def- value-opt-p ((a str)) -> bool
+  (or (equal a "--root") (equal a "--manifest") (equal a "--base-manifest") (equal a "--base-ref")))
+
+;; Parses CLI flags into #(ok help-p emit-p root manifest base-manifest base-ref allow-missing-base err).
+(def- parse-args ((args (list str)) (emit-p bool) (root str) (mf str) (bmf str) (bref str) (allow-mb bool))
+  -> (vec any)
+  (if (null args)
+    (vec t nil emit-p root mf bmf bref allow-mb "")
+    (let ((a (car args)) (v (if (null (cdr args)) "" (car (cdr args)))))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (vec t t emit-p root mf bmf bref allow-mb ""))
+        ((equal a "--check") (parse-args (cdr args) emit-p root mf bmf bref allow-mb))
+        ((equal a "--emit-manifest") (parse-args (cdr args) t root mf bmf bref allow-mb))
+        ((equal a "--allow-missing-base-manifest") (parse-args (cdr args) emit-p root mf bmf bref t))
+        ((and (value-opt-p a) (or (fx= (len v) 0) (s/starts-with v "--")))
+         (vec nil nil emit-p root mf bmf bref allow-mb (cat "missing value after " a)))
+        ((equal a "--root") (parse-args (cdr (cdr args)) emit-p v mf bmf bref allow-mb))
+        ((equal a "--manifest") (parse-args (cdr (cdr args)) emit-p root v bmf bref allow-mb))
+        ((equal a "--base-manifest") (parse-args (cdr (cdr args)) emit-p root mf v bref allow-mb))
+        ((equal a "--base-ref") (parse-args (cdr (cdr args)) emit-p root mf bmf v allow-mb))
+        (t (vec nil nil emit-p root mf bmf bref allow-mb (cat "unknown argument: " a)))))))
+
+;; Evaluates all budget and aggregate checks after walking ext/ml/ and tools/.
+(def- check-all-budgets ((root str) (mp (vec any)) (ar (vec any)) (tl-py i64) (errs (list str)))
+  -> (list str) (!fs-ro !try)
+  (let* ((cu-f (at ar 0))
+         (cu-l (at ar 1))
+         (ml-py (at ar 2))
+         (aln-b (at ar 4))
+         (aln-f (at ar 5))
+         (enc-b (at ar 6))
+         (seen (at ar 7))
+         (seen-aln (at ar 8))
+         (e1 (check-manifest-sync (map-keys (at mp 8)) seen errs))
+         (e2 (check-aln-manifest-sync (map-keys (at mp 9)) seen-aln e1))
+         (e3 (if (fx> cu-f (at mp 2))
+               (cons (cat "[PURE-GPU-NO-NEW-CU] .cu/.cuh file count " (str cu-f) " > ceiling " (str (at mp 2))) e2)
+               e2))
+         (e4 (if (fx> cu-l (at mp 3))
+               (cons (cat "[PURE-GPU-NO-NEW-CU] .cu/.cuh LOC " (str cu-l) " > ceiling " (str (at mp 3))) e3)
+               e3))
+         (e5 (if (fx> ml-py (at mp 4))
+               (cons (cat "[PURE-GPU-NO-PY-GEN] ext/ml/ .py file count " (str ml-py) " > ceiling " (str (at mp 4))) e4)
+               e4))
+         (e6 (if (fx> tl-py (at mp 5))
+               (cons (cat "[PURE-GPU-NO-PY-GEN] tools/ .py file count " (str tl-py) " > ceiling " (str (at mp 5))) e5)
+               e5))
+         (e7 (if (fx> aln-b (at mp 6))
+               (cons (cat "[PURE-GPU-NO-PTX-DUMP] ext/ml/ .aln raw PTX bytes " (str aln-b) " > budget " (str (at mp 6))) e6)
+               e6))
+         (e8 (if (fx> aln-f (at mp 7))
+               (cons (cat "[PURE-GPU-NO-PTX-DUMP] ext/ml/ .aln PTX file count " (str aln-f) " > budget " (str (at mp 7))) e7)
+               e7))
+         (e9 (if (fx> enc-b 8192)
+               (cons (cat "[PURE-GPU-SMUGGLE-ENC] [PURE-GPU-NO-PTX-DUMP] ext/ml/ aggregate encoded/byte-array payload "
+                          (str enc-b) " B > 8192 B cap") e8)
+               e8)))
+    (check-abi-caps root
+      (list (cons "ext/ml/rt_ffi_api.h" 850)
+            (cons "ext/ml/rt_dlpack.h" 160)
+            (cons "ext/ml/rt_dw_stream.h" 160))
+      e9)))
+
+;; Runs all Pure-Alien GPU lint checks on root with manifest mf-path and optional base freeze.
+(def- run-audit ((root str) (mf-path str) (base-mf str) (base-ref str) (allow-mb bool))
+  -> i64 (!io !fs-ro !exec !try)
+  (let ((rv (validate-root-dir root)))
+    (if (not (car rv))
+      (progn (print-errs (list (cdr rv))) 1)
+      (let ((mrd (safe-read-manifest-file mf-path "manifest")))
+        (if (not (eq (car mrd) 'ok))
+          (progn (print-errs (list (cdr mrd))) 1)
+          (let ((mp (parse-manifest-text (cdr mrd))))
+            (if (not (at mp 0))
+              (progn (print-err (cat "[FAIL] [PURE-GPU-MANIFEST] " (at mp 1))) 1)
+              (let* ((br (load-base-manifest root base-mf base-ref allow-mb))
+                     (be (cond
+                           ((eq (car br) 'err) (list (cdr br)))
+                           ((eq (car br) 'ok) (compare-base-manifest mp (cdr br) nil))
+                           (t nil)))
+                     (ml-walk (walk-subdir root "ext/ml"))
+                     (tl-walk (walk-subdir root "tools"))
+                     (ar (audit-ml-files root (car ml-walk) (at mp 8) (at mp 9)
+                                         0 0 0 0 0 0 0 (map) (map) nil))
+                     (tl-py (count-py (car tl-walk) 0))
+                     (e0 (append be (append (cdr ml-walk) (append (cdr tl-walk) (at ar 9)))))
+                     (errs (check-all-budgets root mp ar tl-py e0)))
+                (if (null errs)
+                  (progn
+                    (print (cat "[PASS] check-pure-aln-gpu: " (str (at ar 3)) " PTX payloads frozen, "
+                                (str (at ar 0)) " .cu/.cuh (" (s/fmt-commas (at ar 1)) " LOC), "
+                                (str (at ar 2)) " ext/ml .py, " (str tl-py) " tools .py, "
+                                (str (at ar 5)) " .aln PTX emitters (" (s/fmt-commas (at ar 4)) " B), "
+                                (str (at ar 6)) " B enc (0 violations)"))
+                    0)
+                  (progn
+                    (print-errs (s/sort-strings errs))
+                    (print-err (cat "[FAIL] check-pure-aln-gpu: " (str (length errs)) " violation(s)"))
+                    1))))))))))
+
+;; CLI entrypoint for Pure-Alien GPU lint gate.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((p (parse-args (cdr (sys-argv)) nil "" "" "" "" nil))
+         (use "usage: tools/scripts/check-pure-aln-gpu.aln [--root DIR] [--manifest PATH] [--base-manifest PATH] [--base-ref REF] [--allow-missing-base-manifest] [--check] [--emit-manifest] [--help]"))
+    (cond
+      ((not (at p 0))
+       (progn (print-err (cat "[FAIL] check-pure-aln-gpu: " (at p 8))) (print-err use) 1))
+      ((at p 1) (progn (print use) 0))
+      (t
+       (let* ((emit-p (at p 2))
+              (r0 (at p 3))
+              (m0 (at p 4))
+              (bm0 (at p 5))
+              (br0 (at p 6))
+              (allow-mb (at p 7))
+              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+              (r1 (if (fx> (len r0) 0) r0 (find-root (sh/cwd))))
+              (root (if (and (null r1) (not (null script))) (find-root (sh/dirname script)) r1)))
+         (if (null root)
+           (progn (print-err "[FAIL] check-pure-aln-gpu: run from repo root or pass --root DIR") 1)
+           (let* ((rs (cat "" root))
+                  (mf (if (fx> (len m0) 0) m0 (sh/path-join rs "tools/scripts/ptx_retirement_manifest.sexp"))))
+             (if emit-p (emit-manifest rs) (run-audit rs mf bm0 br0 allow-mb)))))))))

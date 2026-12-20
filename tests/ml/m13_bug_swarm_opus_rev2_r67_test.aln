@@ -210,14 +210,21 @@
          (h-dl (sh/path-join tmp "r67_harness"))
          (h-san (sh/path-join tmp "r67_harness_asan"))
          (harness "tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c")
-         (jobs (append (list (job "libalien_ml_rt.so -O2" cc1 (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden")
+         (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath tmp))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+         (_ov (check (cat "emit PTX overlays: " (at ov 2)) (fx= 0 (at ov 0))))
+         (jobs (append (list (job "libalien_ml_rt.so -O2" cc1
+                                  (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
+                                        "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir))
                                   "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm"))
                              (job "harness (dlopen)" cc1 (list "-O2" "-Iext/ml") harness h-dl (list "-pthread" "-ldl")))
                        (if (equal san-cc "")
                          nil
                          (list (job "harness (runtime compiled in, ASan+UBSan)" san-cc
                                     (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                          "-DR67_INPROC" "-Iext/ml")
+                                          "-DR67_INPROC" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml")
                                     harness h-san (list "-pthread" "-ldl" "-lm"))))))
          (build-bad (check-builds (sh/run-parallel 3 jobs) 0))
          (_b (check (cat (str build-bad) " C build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))
