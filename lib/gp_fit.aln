@@ -82,16 +82,12 @@
         (let (((p !f64-vec) (chol-panel-inner row a ri rows diag j w)))
           (chol-panel-row (copy-slice (f64-vec-make (panel-end w n) 0.0) p 0 0 0 w) a n ri rows diag w i)))))
 
-  ;; Builds lower-triangular Cholesky rows using 64-element SIMD prefix panels for n >= 40.
-  ;; Uses per-row with-arena for n <= 2048 so intermediate 64/128/192 panels rewind in O(1) while staying young under GC64K.
+  ;; Builds lower-triangular Cholesky rows using 64-element SIMD prefix panels for n >= 40 (zero with-arena).
   (def- chol-avx-loop ((a f64-vec) (n i64) (shift f64) (w0 i64) (i i64) (rows (!vec f64-vec))
                        (diag !f64-vec)) -> f64-vec
     (if (fx>= i n) (unpack-lower (f64-vec-make (fx* n n) 0.0) rows 0 n)
       (let* ((ri (fx* i n))
-             ((row !f64-vec)
-              (if (and (fx>= i w0) (fx<= n 2048))
-                (with-arena (chol-panel-row (f64-vec-make w0 0.0) a n ri rows diag 0 i))
-                (chol-panel-row (f64-vec-make w0 0.0) a n ri rows diag 0 i)))
+             ((row !f64-vec) (chol-panel-row (f64-vec-make w0 0.0) a n ri rows diag 0 i))
              (p (f64+ (f64-vec-ref a (fx+ ri i)) shift))
              (s (f64- p (f64-vec-dot row row))))
         (if (and (f64> s (f64* 4.440892098500626e-16 p)) (k/gp-finite? s))
@@ -203,16 +199,13 @@
                (r/Ok (make-gpmodel kernel x y noise jitter l (inv-diag (f64-vec-make m 0.0) l m 0) alpha lml))
                (r/Err "gp: nonfinite exact fit"))))))))
 
-  ;; Computes the exact zero-mean model with specified observation variance and jitter.
+  ;; Computes the exact zero-mean model with specified observation variance and jitter (zero with-arena).
   (def gp-fit ((lim k/GpLimits) (kernel k/GpKernel) (n int) (x f64-vec) (y f64-vec)
                (noise f64) (jitter f64)) -> (r/Result GpModel str)
     (if (not (and (fixnump n) (fx= n (f64-vec-len y)) (nugget-ok? noise jitter)
                   (k/gp-data-ok? lim n (k/gpkernel-dim kernel) x) (k/gp-size-ok? lim n n) (k/gp-finite-vector? y)))
       (r/Err "gp: invalid training data, noise, jitter or workspace")
-      (let ((m (narrow n)))
-        (if (fx<= (fx* m m) 2048)
-          (with-arena (gp-fit-body lim kernel n m x y noise jitter))
-          (gp-fit-body lim kernel n m x y noise jitter)))))
+      (gp-fit-body lim kernel n (narrow n) x y noise jitter)))
 
   ;; Applies the forward operator to each independently packed cross-covariance row.
   (def- forward-rows ((out !f64-vec) (l f64-vec) (n i64) (b f64-vec) (i i64) (end i64)) -> f64-vec
@@ -405,8 +398,8 @@
   ;; Zero-alloc 2D paired posterior prediction reading (p0,p1,m0,m1) from buf[2n..2n+3] and writing mu0,var0,mu1,var1 there.
   (def gp-predict-pair-2d! ((lim k/GpLimits) (model GpModel) (buf !f64-vec)) -> !f64-vec
     (let* ((n (f64-vec-len (gpmodel-y model))) (nn2 (fxshl n 1)) (nan (f64/ 0.0 0.0)))
-      (if (not (and (fx> n 0) (fx<= n 5792) (fx>= (f64-vec-len buf) (fx+ nn2 4)) (k/gp-limits-valid? lim)
-                    (k/gp-size-ok? lim 2 n) (fx= (f64-vec-len (gpmodel-alpha model)) n)
+      (if (not (and (fx> n 0) (fx<= n 5792) (fx>= (f64-vec-len buf) (fx+ nn2 4)) (k/gp-size-ok? lim 2 n)
+                    (fx= (f64-vec-len (gpmodel-alpha model)) n)
                     (fx= (f64-vec-len (gpmodel-invd model)) n)
                     (fx= (f64-vec-len (gpmodel-l model)) (fx* n n))))
         (if (fx>= (f64-vec-len buf) (fx+ nn2 4)) (f64-vec-set buf (fx+ nn2 1) nan) buf)
@@ -425,18 +418,14 @@
                 (fwd-sq-2rows-inplace (f64-vec-set (f64-vec-set b1 0 v0) n v1)
                   0.0 0.0 s0 s1 diag l invd 1 0 n n))))))))
 
-  ;; Produces latent posterior mean, variance, and optional full covariance for new rows.
-  ;; Skips arena entry for m < 8 so inner BO sweep calls inside suggest's arena incur zero nested evacuations.
+  ;; Produces latent posterior mean, variance, and optional full covariance for new rows (zero with-arena).
   (def gp-predict ((lim k/GpLimits) (model GpModel) (m int) (x f64-vec) (full? bool)) -> (r/Result GpPrediction str)
     (let* ((kernel (gpmodel-kernel model))
            (n (f64-vec-len (gpmodel-y model)))
            (mm (narrow m)))
-      (cond
-        ((and full? (not (k/gp-size-ok? lim m m)))
-         (r/Err "gp: posterior covariance workspace exceeded"))
-        ((and (not full?) (fixnump m) (fx>= mm 8) (fx<= mm 2048) (fx<= (fx* mm n) 2048))
-         (with-arena (gp-predict-body lim model kernel m mm n x nil)))
-        (t (gp-predict-body lim model kernel m mm n x full?)))))
+      (if (and full? (not (k/gp-size-ok? lim m m)))
+        (r/Err "gp: posterior covariance workspace exceeded")
+        (gp-predict-body lim model kernel m mm n x full?))))
 
   ;; Precomputes reciprocal Cholesky diagonal 1 / L[i, i] for fast inverse-column solves.
   (def- inv-diag ((out !f64-vec) (l f64-vec) (n i64) (i i64)) -> f64-vec
@@ -478,17 +467,12 @@
   (def- copy-u-band ((src (vec f64-vec)) (lo i64) (k i64) (cnt i64) (out (!vec f64-vec))) -> (!vec f64-vec)
     (if (fx>= k cnt) out (copy-u-band src lo (fx+ k 1) cnt (put out (fx+ lo k) (at src k)))))
 
-  ;; Builds all n suffix-trimmed columns u_0..u_{n-1} of U = L^-1 in 64-column bands (O(n^3/6) AVX2 dots).
-  ;; Uses per-band with-arena for n <= 2048 so l-band and panel intermediates rewind in O(1) while staying young under GC64K.
+  ;; Builds all n suffix-trimmed columns u_0..u_{n-1} of U = L^-1 in 64-column bands (O(n^3/6) AVX2 dots, zero with-arena).
   (def- build-u-cols ((l f64-vec) (id f64-vec) (lo i64) (n i64) (out (!vec f64-vec))) -> (!vec f64-vec)
     (if (fx>= lo n) out
       (let* ((stop (panel-end lo n)) (cnt (fx- stop lo))
-             (band (if (fx<= n 2048)
-                     (with-arena
-                       (let ((l-band (pack-l-band l lo lo n (vec-make (fx- n lo) (f64-vec-make 0 0.0)))))
-                         (build-u-band-slice l-band id lo lo stop n (vec-make cnt (f64-vec-make 0 0.0)))))
-                     (let ((l-band (pack-l-band l lo lo n (vec-make (fx- n lo) (f64-vec-make 0 0.0)))))
-                       (build-u-band-slice l-band id lo lo stop n (vec-make cnt (f64-vec-make 0 0.0)))))))
+             (l-band (pack-l-band l lo lo n (vec-make (fx- n lo) (f64-vec-make 0 0.0))))
+             (band (build-u-band-slice l-band id lo lo stop n (vec-make cnt (f64-vec-make 0 0.0)))))
         (build-u-cols l id stop n (copy-u-band band lo 0 cnt out)))))
 
   ;; Trims earlier columns u_0..u_{lo-1} by 64 leading elements before entering band lo so all dots use length (n - lo).
@@ -558,18 +542,15 @@
                 (g (f64-vec-set (copy-slice (f64-vec-make (fx+ p 1) 0.0) kg 0 0 0 p) p gn)))
            (if (k/gp-finite-vector? g) (r/Ok g) (r/Err "gp: nonfinite LML gradient")))))))
 
-  ;; Computes the exact analytical log marginal likelihood gradient for a fit in one fused kernel pass.
+  ;; Computes the exact analytical log marginal likelihood gradient for a fit in one fused kernel pass (zero with-arena).
   (def gp-lml-grad ((lim k/GpLimits) (model GpModel)) -> (r/Result f64-vec str)
     (let* ((n (f64-vec-len (gpmodel-y model)))
            (ker (gpmodel-kernel model))
            (p (narrow (k/gpkernel-count ker))))
-      (cond
-        ((not (and (k/gp-size-ok? lim n n) (k/gp-size-ok? lim 1 (fx+ p 1)) (fx<= p (narrow (k/gplimits-max-params lim)))
-                   (k/gp-data-ok? lim n (k/gpkernel-dim ker) (gpmodel-x model))))
-         (r/Err "gp: LML gradient workspace exceeded"))
-        ((fx<= (fx* n n) 2048)
-         (with-arena (gp-lml-grad-body lim model ker n p)))
-        (t (gp-lml-grad-body lim model ker n p)))))
+      (if (not (and (k/gp-size-ok? lim n n) (k/gp-size-ok? lim 1 (fx+ p 1)) (fx<= p (narrow (k/gplimits-max-params lim)))
+                    (k/gp-data-ok? lim n (k/gpkernel-dim ker) (gpmodel-x model))))
+        (r/Err "gp: LML gradient workspace exceeded")
+        (gp-lml-grad-body lim model ker n p))))
 
   ;; Auto-vectorizable in-place vector scale v[k] *= sc (SIMD mulpd + #505 BCE + lv-wfh, zero allocation, bit-exact).
   (def- scale-ip-loop ((v !f64-vec) (sc f64) (k i64) (n i64)) -> f64-vec
@@ -662,23 +643,20 @@
              ((r/Err e) (r/Err e))
              ((r/Ok kzx) (vfe-factor kernel z lu kzx y nn mm s))))))))
 
-  ;; Fits using O(N*M^2) arithmetic and O(N*M + M^2) space, evaluating symmetric K(Z,X) directly without transposing.
+  ;; Fits using O(N*M^2) arithmetic and O(N*M + M^2) space, evaluating symmetric K(Z,X) directly without transposing (zero with-arena).
   (def gp-vfe-fit ((lim k/GpLimits) (kernel k/GpKernel) (n int) (x f64-vec) (y f64-vec)
                    (m int) (z f64-vec) (noise f64) (jitter f64)) -> (r/Result GpVfe str)
     (let ((nn (narrow n))
           (mm (narrow m))
           (s (f64+ noise jitter)))
-      (cond
-        ((not (and (fixnump n) (fixnump m) (fx= nn (f64-vec-len y)) (fx<= mm nn)
-                   (nugget-ok? noise jitter) (f64> s 0.0) (k/gp-size-ok? lim n m) (k/gp-size-ok? lim m m)
-                   (k/gp-data-ok? lim n (k/gpkernel-dim kernel) x) (k/gp-data-ok? lim m (k/gpkernel-dim kernel) z)
-                   (k/gp-finite-vector? y)))
-         (r/Err "gp: invalid inducing data, training data, variance or workspace"))
-        ((fx<= (fx* nn mm) 2048)
-         (with-arena (gp-vfe-fit-body lim kernel n nn x y m mm z s)))
-        (t (gp-vfe-fit-body lim kernel n nn x y m mm z s)))))
+      (if (not (and (fixnump n) (fixnump m) (fx= nn (f64-vec-len y)) (fx<= mm nn)
+                    (nugget-ok? noise jitter) (f64> s 0.0) (k/gp-size-ok? lim n m) (k/gp-size-ok? lim m m)
+                    (k/gp-data-ok? lim n (k/gpkernel-dim kernel) x) (k/gp-data-ok? lim m (k/gpkernel-dim kernel) z)
+                    (k/gp-finite-vector? y)))
+        (r/Err "gp: invalid inducing data, training data, variance or workspace")
+        (gp-vfe-fit-body lim kernel n nn x y m mm z s))))
 
-  ;; Inner sparse prediction body, eligible for arena scratch rewind when K(X*, Z) fits in nursery.
+  ;; Inner sparse prediction body, evaluating K(X*, Z) and two triangular solves.
   (def- gp-vfe-predict-body ((lim k/GpLimits) (model GpVfe) (kernel k/GpKernel) (w f64-vec) (m i64)
                              (n int) (nn i64) (x f64-vec)) -> (r/Result GpPrediction str)
     (match (k/gp-gram lim kernel n x m (gpvfe-z model))
@@ -691,12 +669,10 @@
          (if (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))
            (r/Ok (make-gpprediction mu v (f64-vec-make 0 0.0))) (r/Err "gp: nonfinite sparse prediction"))))))
 
-  ;; Computes sparse latent predictions in O(M^2) per query and returns no dense query covariance.
+  ;; Computes sparse latent predictions in O(M^2) per query and returns no dense query covariance (zero with-arena).
   (def gp-vfe-predict ((lim k/GpLimits) (model GpVfe) (n int) (x f64-vec)) -> (r/Result GpPrediction str)
     (let* ((kernel (gpvfe-kernel model)) (w (gpvfe-w model)) (m (f64-vec-len w)) (nn (narrow n)))
-      (if (and (fixnump n) (fx> nn 0) (fx<= nn 2048) (fx<= (fx* nn m) 2048))
-        (with-arena (gp-vfe-predict-body lim model kernel w m n nn x))
-        (gp-vfe-predict-body lim model kernel w m n nn x))))
+      (gp-vfe-predict-body lim model kernel w m n nn x)))
 
   ;; Trial point, coordinate vector, and exact LML gradient, kept in sync at every accepted step.
   (struct GpTrial (model GpModel) (x f64-vec) (g f64-vec))
