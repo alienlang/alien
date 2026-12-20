@@ -402,17 +402,29 @@
       m-ok (cat "len=" (str (len d))))))
 
 ;; Pillar 3: Verify SDK-free Vulkan ML adapter compiles cleanly in C99 with -D__ANDROID__ and probes libvulkan.so only.
-(def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !fs-ro !exec)
+(def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !fs !fs-ro !exec)
   (if (fx= (len cc) 0)
     (mt-record st "SKIP" "Vulkan ML Android C99 dry-run check: no C compiler found")
-    (let* ((d-obj (cat tmp "/rt_vk_disp_and.o"))
+    (let* ((spv-dir (cat tmp "/spv_gen"))
+           (_mk (sh/mkdir-p spv-dir))
+           (ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+           (cg (sys-exec (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" spv-dir "--only" "vulkan-spirv") ""))
+           (d-obj (cat tmp "/rt_vk_disp_and.o"))
            (o-obj (cat tmp "/rt_vk_ops_and.o"))
-           (c1 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                               "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj) ""))
-           (c2 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                               "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj) ""))
+           (c1 (if (fx= (nth 0 cg) 0)
+                 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" spv-dir)
+                                 "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj) "")
+                 cg))
+           (c2 (if (fx= (nth 0 cg) 0)
+                 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" spv-dir)
+                                 "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj) "")
+                 cg))
            (s0 (mt-check st "SDK-free Vulkan ML C99 compile with -D__ANDROID__ (zero <vulkan/...> headers)"
-                 (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)) (cat (nth 2 c1) " " (nth 2 c2))))
+                 (and (fx= (nth 0 cg) 0) (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0))
+                 (cat (nth 2 cg) " " (nth 2 c1) " " (nth 2 c2))))
            (st-ok (stringp (sh/which "strings"))))
       (if (not st-ok)
         (mt-record s0 "SKIP" "Vulkan Android libvulkan.so symbol probe: strings not found")

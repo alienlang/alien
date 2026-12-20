@@ -767,15 +767,39 @@
         (list "jagged_rpc" "ext/ml/test_rt_ffi_jagged.c" "")
         (list "cuda_rl" "ext/ml/test_rt_cuda_rl.c" "")))
 
+;; Build and --strict-unpriv verify the freestanding Typed Alien-S object for recsys_e2e.
+(def- build-recsys-leaves ((td str)) -> str (!fs !exec !try)
+  (let* ((obj (sh/path-join td "rt_recsys_e2e_leaves.o"))
+         (ar (cond ((sh/file-p "build/alien-run") "./build/alien-run")
+                   ((sh/which "alien-run") (sh/which "alien-run"))
+                   (t "alien-run")))
+         (alien (cond ((sh/file-p "build/alien") "./build/alien")
+                      ((sh/which "alien") (sh/which "alien"))
+                      (t "alien")))
+         (verifier (cond ((sh/file-p "build/alien-ir-verify") "./build/alien-ir-verify")
+                         ((sh/which "alien-ir-verify") (sh/which "alien-ir-verify"))
+                         (t "alien-ir-verify")))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
+                               "--quoted-def" "xa-rs-e2e-leaves-src"
+                               "--out" obj "--alien" alien "--verifier" verifier) "")))
+    (if (fx= (at r 0) 0)
+      obj
+      (error (cat "ALIEN-S LEAF BUILD FAIL (rt_recsys_e2e_leaves.aln): " (at r 1) "\n" (at r 2))))))
+
 ;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
 (def- run-c-harness ((cc str) (td str) (ptx-dir str) (h (list str))) -> bool (!fs !exec !try)
   (let* ((label (car h))
          (src (car (cdr h)))
          (arg (car (cdr (cdr h))))
          (bin (sh/path-join td (cat "harness_" label)))
-         (comp (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
-                                  "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                                  "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm") "")))
+         (extra-objs (if (equal label "recsys_e2e") (list (build-recsys-leaves td)) nil))
+         (cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
+                            "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                            "-Iext/ml" src)
+                      extra-objs
+                      (list "-o" bin "-pthread" "-ldl" "-lm")))
+         (comp (sh/exec-cmd cmd "")))
     (if (not (fx= (at comp 0) 0))
       (error (cat "C HARNESS BUILD FAIL (" src "): " (at comp 2)))
       (let ((run (sh/exec-cmd (if (fx= (len arg) 0) (list bin) (list bin arg)) "")))

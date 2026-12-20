@@ -123,7 +123,18 @@
         ((try-c-probe cc busr nil dir (cat "plb" tag)) (make-ctool cc busr nil))
         (t (probe-plain-c-loop (cdr ccs) dir (fx+ idx 1)))))))
 
-(def- run-cuda-host-suite ((tool CxxTool) (dir str)) -> i64 (!io !fs-ro !exec)
+;; Compiles freestanding Typed Alien-S ext/ml/vlm/vlm_arena_leaves.aln via atomic fail-closed builder.
+(def- build-vlm-leaves ((dir str) (out-o str)) -> i64 (!io !fs-ro !exec)
+  (let ((_d dir))
+    (run-step "build+verify vlm_arena_leaves.o" nil
+              (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" "ext/ml/vlm/vlm_arena_leaves.aln"
+                    "--quoted-def" "xa-vlm-arena-leaves-src"
+                    "--out" out-o
+                    "--alien" "./build/alien"
+                    "--verifier" "./build/alien-ir-verify"))))
+
+(def- run-cuda-host-suite ((tool CxxTool) (dir str) (leaves-o str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (cxxtool-cc tool))
          (ldx (cxxtool-ld-extra tool))
          (san (cxxtool-san-flags tool))
@@ -149,13 +160,13 @@
                          (append (list cc)
                                  (append san
                                          (append ldx (list "-Wl,--wrap=pread,--wrap=pread64"
-                                                           host-o mock-o "-lstdc++" "-lm" "-o" bin)))))
+                                                           host-o mock-o leaves-o "-lstdc++" "-lm" "-o" bin)))))
                1)))
     (if (fx= r3 0)
       (run-step "run check_cuda_host" (san-env (cxxtool-asan-p tool)) (list bin))
       1)))
 
-(def- run-ffi-suite ((tool CxxTool) (dir str)) -> i64 (!io !fs-ro !exec)
+(def- run-ffi-suite ((tool CxxTool) (dir str) (leaves-o str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (cxxtool-cc tool))
          (ldx (cxxtool-ld-extra tool))
          (san (cxxtool-san-flags tool))
@@ -197,7 +208,7 @@
                          (append (list cc)
                                  (append san
                                          (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc"
-                                                           ffi-o drv-o eng-o mock-o
+                                                           ffi-o drv-o eng-o mock-o leaves-o
                                                            "-lstdc++" "-lm" "-lpthread" "-o" bin)))))
                1))
          (r5 (if (fx= r4 0)
@@ -226,7 +237,7 @@
                (run-step "link check_vlm_ffi (oom)" nil
                          (append (list cc)
                                  (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc,--wrap=malloc"
-                                                   ffi-oom drv-o eng-oom mock-oom
+                                                   ffi-oom drv-o eng-oom mock-oom leaves-o
                                                    "-lstdc++" "-lm" "-lpthread" "-o" bin-oom))))
                1)))
     (if (fx= r9 0)
@@ -281,9 +292,13 @@
          (cxx (probe-cuda-cxx-loop cxx-cands dir 0))
          (tsan-c (probe-tsan-loop c-cands dir 0))
          (ctool (if (null tsan-c) (probe-plain-c-loop c-cands dir 0) tsan-c))
+         (leaves-o (sh/path-join dir "vlm_arena_leaves.o"))
          (r-host (if (null cxx)
                    (progn (print "[SKIP] verify-vlm CUDA-host/FFI whitebox: no clang CUDA host-only compiler found") 0)
-                   (fx+ (run-cuda-host-suite cxx dir) (run-ffi-suite cxx dir))))
+                   (let ((rl (build-vlm-leaves dir leaves-o)))
+                     (if (fx= rl 0)
+                       (fx+ (run-cuda-host-suite cxx dir leaves-o) (run-ffi-suite cxx dir leaves-o))
+                       1))))
          (r-gz (if (null ctool)
                  (progn (print "[SKIP] verify-vlm gate_z_preload whitebox: no C compiler found") 0)
                  (run-gate-z-suite ctool cxx dir))))
