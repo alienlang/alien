@@ -294,18 +294,18 @@
           (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
           (fx+ k 1) m half-m rw-re rw-im))))
 
-  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum (subnormal-exact fast path + DBL_MAX fallback).
-  (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> fp/ComplexVec
+  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum, certifying finiteness once (zero double scan).
+  (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> (res/Result fp/ComplexVec str)
     (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1))
            ((ore0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
            ((oim0 !f64-vec) (f64-vec-make m1 0.0))
            (out (rfft-unpack-fused fre fim ore0 oim0 1 m (fxshr m 1) rw-re rw-im)))
       (if (and (fp/f64-vec-all-finite-p (fp/complexvec-re out))
                (fp/f64-vec-all-finite-p (fp/complexvec-im out)))
-        out
+        (res/Ok out)
         (let* (((ore1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
                ((oim1 !f64-vec) (f64-vec-make m1 0.0)))
-          (rfft-unpack-fused-safe fre fim ore1 oim1 1 m (fxshr m 1) rw-re rw-im)))))
+          (check-cvec-finite (rfft-unpack-fused-safe fre fim ore1 oim1 1 m (fxshr m 1) rw-re rw-im))))))
 
   ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan (single plan validation).
   (def- rfft-even-exec-checked ((x f64-vec) (n i64) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
@@ -317,11 +317,11 @@
            (let* ((fre (fp/complexvec-re zok)) (fim (fp/complexvec-im zok)) (m1 (fx+ m 1))
                   (has-avx (and (fx= (f64-vec-len (fp/fftplan-chirp-re plan)) m)
                                 (fx= (f64-vec-len (fp/fftplan-chirp-im plan)) m))))
-             (check-cvec-finite
-               (if has-avx
-                 (rfft-unpack-avx fre fim (fp/fftplan-chirp-re plan) (fp/fftplan-chirp-im plan) m)
-                 (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0))
-                        ((ore0 !f64-vec) (f64-vec-make m1 0.0)) ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+             (if has-avx
+               (rfft-unpack-avx fre fim (fp/fftplan-chirp-re plan) (fp/fftplan-chirp-im plan) m)
+               (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0))
+                      ((ore0 !f64-vec) (f64-vec-make m1 0.0)) ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+                 (check-cvec-finite
                    (rfft-unpack-exact fre fim
                      (f64-vec-set (f64-vec-set ore0 0 (f64+ z0r z0i)) m (f64- z0r z0i))
                      oim0 1 m (fxshr m 1) (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan))))))))

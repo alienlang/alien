@@ -1693,10 +1693,9 @@
          (apply-tw-strided-im-all sre sim (apply-tw-strided-im sre sim di0 wre wim doff k j0 w ti0)
            wre wim (fx+ k 1) nr c0 w j0)))))
 
-  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (64 for nr=512 rfft_1m, 128 for nr=1024 fft_1m).
+  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (64 across all sizes keeps 4 tiles L2-resident on EPYC).
   (def- flat-tile-width ((nr i64) (other i64)) -> i64
-    (let ((lim (cond ((fx<= nr 256) 256) ((fx<= nr 512) 64) ((fx<= nr 1024) 128) (t 64))))
-      (if (fx< other lim) other lim)))
+    (if (fx< other 64) other 64))
 
   ;; Splits N into balanced nr x nc = 2^floor(log2(N)/2) x 2^ceil(log2(N)/2) so both passes fit in L2.
   (def- fourstep-log-rows ((n i64)) -> i64
@@ -1770,10 +1769,10 @@
           (f64-vec-set oim k (f64+ (f64* cr wi) (f64* ci wr)))
           (fx+ k 1) n))))
 
-  ;; Dispatches a power-of-two forward FFT to AVX2 Four-Step Stockham (n > 65536) or in-place Radix-4/2.
+  ;; Dispatches a power-of-two forward FFT to 8-wide %zmm Four-Step Stockham (n >= 16384) or in-place Radix-4/2.
   (def- fft-pow2-dispatch ((re f64-vec) (im f64-vec) (n i64)
                             (wre f64-vec) (wim f64-vec) (br i64-vec)) -> fp/ComplexVec
-    (if (fx> n 65536)
+    (if (fx>= n 16384)
       (fft-pow2-avx-fwd re im n wre wim wre (f64-vec-make 0 0.0) nil)
       (fft-pow2-scalar-fwd re im n wre wim br 0)))
 
@@ -1841,7 +1840,7 @@
 
   ;; Caps the additional plan storage at 16 MiB; fills pre completely before allocating pim so neither promotes under GC64K.
   (def- pack-fourstep ((tw (pair f64-vec f64-vec)) (n i64) (empty f64-vec)) -> (pair f64-vec f64-vec)
-    (if (and (fx> n 65536) (fx<= n 1048576))
+    (if (and (fx>= n 16384) (fx<= n 1048576))
       (let* ((pr (fourstep-log-rows n))
              (nr (fxshl 1 pr))
              (nc (fxshr n pr))
@@ -1900,7 +1899,7 @@
   (def- fft-exec-fwd-raw ((re f64-vec) (im f64-vec) (plan fp/FftPlan) (n i64)) -> fp/ComplexVec
     (cond
       ((not (eq (fp/fftplan-kind plan) 'pow2)) (fft-bluestein-fwd re im plan))
-      ((fx> n 65536)
+      ((fx>= n 16384)
        (fft-pow2-avx-fwd re im n (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan)
          (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) nil))
       (t (fft-pow2-scalar-fwd re im n
@@ -1940,7 +1939,7 @@
          ((eq (fp/fftplan-kind plan) 'pow2)
           (let ((wr (fp/fftplan-tw-re plan)) (wi (fp/fftplan-tw-im plan)))
             (check-cvec-finite-core
-              (if (fx> n 65536)
+              (if (fx>= n 16384)
                 (fft-pow2-avx-fwd x x n wr wi (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) t)
                 (fft-pow2-scalar-fwd x x n wr wi (fp/fftplan-bitrev plan) 1)))))
          (t (res/Err "fft: real-pairs requires pow2 plan"))))))
@@ -1952,7 +1951,7 @@
       ((res/Ok n)
        (if (and (eq (fp/fftplan-kind plan) 'pow2) (fx= (f64-vec-len x) (fxshl n 1)))
          (let ((wr (fp/fftplan-tw-re plan)) (wi (fp/fftplan-tw-im plan)))
-           (if (fx> n 65536)
+           (if (fx>= n 16384)
              (fft-pow2-avx-fwd x x n wr wi (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) t)
              (fft-pow2-scalar-fwd x x n wr wi (fp/fftplan-bitrev plan) 1)))
          (fp/make-complexvec (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))))

@@ -447,7 +447,7 @@
          (cond
            ((or (not (is-pow2-p n)) (not (fx= twr n)) (not (fx= twi n)))
             (res/Err "fft: malformed pow2 plan twiddle tables"))
-           ((and (fx<= n 65536) (or (not (fx= brl n)) (not (bitrev-in-range? br 0 n))))
+           ((and (fx<= n 65536) (or (not (fx= brl n)) (and (fx< n 16384) (not (bitrev-in-range? br 0 n)))))
             (res/Err "fft: malformed pow2 plan bitrev table"))
            ((and (eq mode 'rfft)
                  (not (and (fx= chr n) (fx= chi n)))
