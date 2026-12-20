@@ -91,8 +91,7 @@
   ;; Converts one 16-bit half in hsrc into f32 register dst using %r72.
   (def- half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
     (if (eq dt 'bf16)
-      (list (_cu/ins (cat "cvt.u32.u16 %r72, " hsrc)) (_cu/ins "shl.b32 %r72, %r72, 16")
-            (_cu/ins (cat "mov.b32 " dst ", %r72")))
+      (list (cat "  cvt.u32.u16 %r72, " hsrc ";\n  shl.b32 %r72, %r72, 16;\n  mov.b32 " dst ", %r72;"))
       (list (_cu/ins (cat "cvt.f32.f16 " dst ", " hsrc)))))
 
   ;; Unpacks two packed 16-bit values in src-b32 into f0/f1 using %r70/%r71 or %h0/%h1.
@@ -100,8 +99,7 @@
     (if (eq dt 'bf16)
       (list (_cu/ins (cat "shl.b32 %r70, " src-b32 ", 16")) (_cu/ins (cat "and.b32 %r71, " src-b32 ", 4294901760"))
             (_cu/ins (cat "mov.b32 " f0 ", %r70")) (_cu/ins (cat "mov.b32 " f1 ", %r71")))
-      (list (_cu/ins (cat "mov.b32 {%h0, %h1}, " src-b32))
-            (_cu/ins (cat "cvt.f32.f16 " f0 ", %h0")) (_cu/ins (cat "cvt.f32.f16 " f1 ", %h1")))))
+      (list (cat "  mov.b32 {%h0, %h1}, " src-b32 ";\n  cvt.f32.f16 " f0 ", %h0;\n  cvt.f32.f16 " f1 ", %h1;"))))
 
   ;; Emits immediate-trap dim range guard (1 <= reg <= 2^30-1).
   (def- guard-dim ((reg str)) -> (list str)
@@ -110,16 +108,11 @@
 
   ;; Emits immediate-trap 64-bit buffer length guard ([pname] < need-rd).
   (def- guard-len ((pname str) (need-rd str) (tmp-rd str)) -> (list str)
-    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
-          (_cu/ins (cat "setp.lt.u64 %p0, " tmp-rd ", " need-rd))
-          (_cu/ins "@ %p0 trap")))
+    (list (cat "  ld.param.u64 " tmp-rd ", [" pname "];\n  setp.lt.u64 %p0, " tmp-rd ", " need-rd ";\n  @ %p0 trap;")))
 
   ;; Emits immediate-trap pointer alignment guard (([pname] & mask) != 0).
   (def- guard-align ((pname str) (mask i64) (tmp-rd str)) -> (list str)
-    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
-          (_cu/ins (cat "and.b64 " tmp-rd ", " tmp-rd ", " (str mask)))
-          (_cu/ins (cat "setp.ne.u64 %p0, " tmp-rd ", 0"))
-          (_cu/ins "@ %p0 trap")))
+    (list (cat "  ld.param.u64 " tmp-rd ", [" pname "];\n  and.b64 " tmp-rd ", " tmp-rd ", " (str mask) ";\n  setp.ne.u64 %p0, " tmp-rd ", 0;\n  @ %p0 trap;")))
 
   ;; Returns all 16-bit pointer parameter names for alignment checking.
   (def- half-ptrs ((is-bwd bool) (extra bool) (bdt sym)) -> (list str)
@@ -307,8 +300,7 @@
               (au/emit-ldm4 nil 80 "%r22" 0) (au/emit-ldm4 nil 84 "%r22" 1024) (load-b1 tb 0 0 0 88)
               (_cu/ins "setp.eq.u32 %p10, %r77, 0") (_cu/ins "@%p10 bra L_ktail") "L_kfast:")
         (au/for-range 0 3 (lambda ((s i64)) (stage-step dt tb s t)))
-        (list (_cu/ins "add.u32 %r60, %r60, 3") (_cu/ins "setp.lt.u32 %p10, %r60, %r77")
-              (_cu/ins "@%p10 bra L_kfast") "L_ktail:")
+        (list "  add.u32 %r60, %r60, 3;\n  setp.lt.u32 %p10, %r60, %r77;\n  @%p10 bra L_kfast;\nL_ktail:")
         (au/for-range 0 3 (lambda ((s i64)) (stage-step dt tb s nil)))
         (list (_cu/ins "bra L_ktail") "L_kdone:" (_cu/ins "cp.async.wait_group 0") (_cu/ins "bar.sync 0")))))
 

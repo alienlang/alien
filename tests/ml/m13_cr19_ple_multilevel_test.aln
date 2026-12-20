@@ -5,7 +5,9 @@
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_ple_multilevel_test.aln
 
+(import ml.cuda_mmoe_ple_packed :as mp)
 (import ml.cuda_ple_multilevel :as pm)
+(import ml.cuda_ptx_util :as pu)
 (import ml.num :only (f64-abs))
 (import ml.runtime :as rt)
 (import sh :as sh)
@@ -633,12 +635,170 @@
     (rt/rt-stop sess)
     (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
 
+;; Tail-recursive builder for n repeated need entries sharing one factor list.
+(def- repeat-needs ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (repeat-needs (fx- n 1) (cons (cons "%rd10" '("%r0" "%r1")) acc))))
+
+;; Returns t when any line in xs contains needle.
+(def- any-line-contains ((xs (list str)) (needle str)) -> bool
+  (cond ((null xs) nil)
+        ((s/contains (car xs) needle) t)
+        (t (any-line-contains (cdr xs) needle))))
+
+;; Builds n repeated filler need entries for 16/17 cutover tests.
+(def- build-boundary-needs ((i i64) (acc (list any))) -> (list any)
+  (if (fx<= i 0) acc
+    (build-boundary-needs (fx- i 1) (cons (cons "%rd99" '("%r9" "1")) acc))))
+
+;; Builds n repeated done entries for testing both sides of the 16/17 cutover and large-done fast path.
+(def- build-boundary-done ((i i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx<= i 0) acc (build-boundary-done (fx- i 1) (cons '("%r9" "1") acc))))
+
+;; Builds n distinct non-matching need entries (%r101..%r(100+n)) for ordered grouping tests.
+(def- build-distinct-needs ((i i64) (acc (list any))) -> (list any)
+  (if (fx<= i 0) acc
+    (build-distinct-needs (fx- i 1) (cons (cons "%rd10" (list (cat "%r" (str (fx+ i 100))) "1")) acc))))
+
+;; Builds exact expected PTX lines for build-distinct-needs in strict first-seen order (%r101..%r(100+n)).
+(def- build-distinct-exp ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> i n)
+    (reverse acc)
+    (let ((r (cat "%r" (str (fx+ i 100)))))
+      (->> acc
+        (cons (cat "  cvt.u64.u32 %rd28, " r ";"))
+        (cons "  mul.lo.u64 %rd28, %rd28, 1;")
+        (cons "  setp.gt.u64 %p29, %rd28, 4294967295;")
+        (cons "  or.pred %p28, %p28, %p29;")
+        (cons "  setp.lt.u64 %p29, %rd10, %rd28;")
+        (cons "  or.pred %p28, %p28, %p29;")
+        (build-distinct-exp (fx+ i 1) n)))))
+
+;; Builds an n-entry alternating done list from factor lists a and b for early-mismatch regressions.
+(def- build-long-alt-done ((n i64) (a (list str)) (b (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (fx<= n 0) acc (build-long-alt-done (fx- n 1) a b (cons (if (fx= (fxand n 1) 0) a b) acc))))
+
+;; Builds a k-element list of "1" factor strings.
+(def- repeat-tail-1 ((k i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0) acc (repeat-tail-1 (fx- k 1) (cons "1" acc))))
+
+;; Builds n alternating 2-key need entries for O(N) non-adjacent grouping regressions.
+(def- build-alt2-needs ((i i64) (acc (list any))) -> (list any)
+  (if (fx<= i 0) acc
+    (build-alt2-needs (fx- i 1)
+                      (cons (cons "%rd11" (if (fx= (fxand i 1) 0) '("%r9" "1") '("%r8" "1"))) acc))))
+
+;; Regression gate: caller-supplied '|' never splits plan refs or PTX operands, and need-lines runs in O(1) stack.
+(def- gate-delimiter-and-stack! () -> bool (!io !try)
+  (let* ((c (pm/make-plemlcfg 'f32 2 4 4 1 2 1 2))
+         (kt (dummy-kids (pm/ple-ml-train-kernels c) 1 (map)))
+         (base-refs (p-refs (pm/ple-ml-train-input-keys c) 0 (map)))
+         (bad-refs (put base-refs "d_out_0" "p:10|s:u32:0"))
+         (pl (pm/ple-multilevel-train-plan-build c kt bad-refs))
+         (lines (pm/plemlplan-lines pl))
+         (addr-lines (mp/addr "%rd32" "%rd1" "(1 | 2)" 4))
+         (many-lines (mp/need-lines (repeat-needs 100000 nil) nil))
+         ;; Exact 16-vs-17 cutover, non-adjacent interleaved repeats, and large-done O(N + M_vis) regressions.
+         (core-needs (list (cons "%rd10" '("%r0:a" "%r1"))
+                           (cons "%rd11" '("%r9" "1"))
+                           (cons "%rd12" '("%r0" "a:%r1"))
+                           (cons "%rd13" '("%r0:a" "%r1"))))
+         (n16 (append core-needs (build-boundary-needs 12 nil)))
+         (n17 (append core-needs (build-boundary-needs 13 nil)))
+         (d16 (build-boundary-done 16 nil))
+         (d17 (build-boundary-done 17 nil))
+         (d-big (build-boundary-done 32768 nil))
+         (b-exp (list "  cvt.u64.u32 %rd28, %r0:a;" "  cvt.u64.u32 %rd29, %r1;" "  mul.lo.u64 %rd28, %rd28, %rd29;"
+                      "  setp.gt.u64 %p29, %rd28, 4294967295;" "  or.pred %p28, %p28, %p29;"
+                      "  setp.lt.u64 %p29, %rd10, %rd28;" "  or.pred %p28, %p28, %p29;"
+                      "  setp.lt.u64 %p29, %rd13, %rd28;" "  or.pred %p28, %p28, %p29;"
+                      "  cvt.u64.u32 %rd28, %r0;" "  mul.lo.u64 %rd28, %rd28, a:%r1;"
+                      "  setp.gt.u64 %p29, %rd28, 4294967295;" "  or.pred %p28, %p28, %p29;"
+                      "  setp.lt.u64 %p29, %rd12, %rd28;" "  or.pred %p28, %p28, %p29;"))
+         (miss-exp (list "  cvt.u64.u32 %rd28, %r0;" "  cvt.u64.u32 %rd29, %r1;" "  mul.lo.u64 %rd28, %rd28, %rd29;"
+                         "  setp.gt.u64 %p29, %rd28, 4294967295;" "  or.pred %p28, %p28, %p29;"
+                         "  setp.lt.u64 %p29, %rd10, %rd28;" "  or.pred %p28, %p28, %p29;")))
+    (check "pipe ref stays unsplit with 13 args"
+           (any-line-contains lines " 13 r:f32:p:10|s:u32:0 "))
+    (check "pipe ref does not inflate arg count to 14"
+           (not (any-line-contains lines " 14 r:f32:p:10 ")))
+    (check "addr keeps pipe operand unsplit (2 lines)"
+           (and (fx= (length addr-lines) 2)
+                (equal (car addr-lines) "  mul.wide.u32 %rd32, (1 | 2), 4;")))
+    (check "need-lines handles 100000 repeated needs in O(1) stack"
+           (fx= (length many-lines) 200005))
+    (check "need-lines (16 needs, 16 done) matches exact output"
+           (equal (mp/need-lines n16 d16) b-exp))
+    (check "need-lines (17 needs, 16 done) matches exact output"
+           (equal (mp/need-lines n17 d16) b-exp))
+    (check "need-lines (16 needs, 17 done) matches exact output"
+           (equal (mp/need-lines n16 d17) b-exp))
+    (check "need-lines (17 needs, 17 done) matches exact output"
+           (equal (mp/need-lines n17 d17) b-exp))
+    (check "need-lines (1 need, 32768 matching done) early-exits to nil"
+           (null (mp/need-lines (list (cons "%rd11" '("%r9" "1"))) d-big)))
+    (check "need-lines (17 identical needs, 32768 matching done) early-exits to nil"
+           (null (mp/need-lines (build-boundary-needs 17 nil) d-big)))
+    (check "need-lines (32768 identical needs, 32768 matching done) groups in O(N) to nil"
+           (null (mp/need-lines (build-boundary-needs 32768 nil) d-big)))
+    (check "need-lines (32768 alternating 2-key needs, matching done) groups in O(N) to nil"
+           (null (mp/need-lines (build-alt2-needs 32768 nil) (list '("%r9" "1") '("%r8" "1")))))
+    (check "need-lines (32768 alternating 2-key needs, nil done) preserves both groups"
+           (fx= (length (mp/need-lines (build-alt2-needs 32768 nil) nil)) 65544))
+    (check "need-lines (1 need, 32768 non-matching done) matches exact output"
+           (equal (mp/need-lines (list (cons "%rd10" '("%r0" "%r1"))) d-big) miss-exp))
+    (check "need-lines (1 need, 32768 alternating 256-factor misses) short-circuits at factor 0"
+           (let ((d-alt (build-long-alt-done 32768 (cons "%r7" (repeat-tail-1 255 nil))
+                                             (cons "%r8" (repeat-tail-1 255 nil)) nil)))
+             (equal (mp/need-lines (list (cons "%rd10" '("%r0" "%r1"))) d-alt) miss-exp)))
+    (check "need-lines (multi-need, depth-0/1/stale/nil-vs-empty/prefix-shared-head) exact ordered PTX"
+           (let* ((t254 (repeat-tail-1 254 nil))
+                  (d-sh (build-long-alt-done 4096 (cons "%r7" (append t254 '("2")))
+                                             (cons "%r7" (append t254 '("3"))) nil))
+                  (d-d1 (build-long-alt-done 4096 (cons "%r0" (cons "%r8" t254))
+                                             (cons "%r0" (cons "%r9" t254)) nil))
+                  (d-st (cons '("%r0" "%r1")
+                              (build-long-alt-done 4096 (cons "%r0" (append t254 '("2")))
+                                                   (cons "%r8" (append t254 '("3"))) nil)))
+                  (d-em (build-long-alt-done 4096 (cons "" (append t254 '("2")))
+                                             (cons "%r8" (append t254 '("3"))) (list nil)))
+                  (n-pair (list (cons "%rd10" '("%r0" "%r1")) (cons "%rd11" '("%r1" "%r2"))))
+                  (n-nil (list (cons "%rd19" nil) (cons "%rd10" '("%r0" "%r1"))))
+                  (n-shared (list (cons "%rd10" '("%r0" "%r1")) (cons "%rd11" '("%r0" "%r2"))
+                                  (cons "%rd12" '("%r0"))))
+                  (exp-r1r2 '("  cvt.u64.u32 %rd28, %r1;" "  cvt.u64.u32 %rd29, %r2;"
+                              "  mul.lo.u64 %rd28, %rd28, %rd29;" "  setp.gt.u64 %p29, %rd28, 4294967295;"
+                              "  or.pred %p28, %p28, %p29;" "  setp.lt.u64 %p29, %rd11, %rd28;"
+                              "  or.pred %p28, %p28, %p29;"))
+                  (exp-pair (append miss-exp exp-r1r2))
+                  (exp-r0 '("  cvt.u64.u32 %rd28, %r0;" "  setp.lt.u64 %p29, %rd12, %rd28;"
+                            "  or.pred %p28, %p28, %p29;"))
+                  (exp-r0r2 '("  cvt.u64.u32 %rd28, %r0;" "  cvt.u64.u32 %rd29, %r2;"
+                              "  mul.lo.u64 %rd28, %rd28, %rd29;" "  setp.gt.u64 %p29, %rd28, 4294967295;"
+                              "  or.pred %p28, %p28, %p29;" "  setp.lt.u64 %p29, %rd11, %rd28;"
+                              "  or.pred %p28, %p28, %p29;")))
+             (and (equal (mp/need-lines n-pair d-sh) exp-pair)
+                  (equal (mp/need-lines n-pair d-d1) exp-pair)
+                  (equal (mp/need-lines n-pair d-st) exp-r1r2)
+                  (equal (mp/need-lines n-nil d-em) miss-exp)
+                  (equal (mp/need-lines n-shared '(("%r0" "%r1"))) (append exp-r0r2 exp-r0))
+                  (equal (mp/need-lines n-shared '(("%r0" "%r1") ("%r0" "%r2"))) exp-r0)
+                  (null (mp/need-lines n-shared '(("%r0" "%r1") ("%r0") ("%r0" "%r2")))))))
+    (check "need-lines (16 distinct misses, 32768 done) emits all 16 in exact order"
+           (equal (mp/need-lines (build-distinct-needs 16 nil) d-big) (build-distinct-exp 1 16 nil)))
+    (check "need-lines handles 40 distinct keys in exact first-seen order"
+           (equal (mp/need-lines (build-distinct-needs 40 nil) nil) (build-distinct-exp 1 40 nil)))
+    (check "guard-core-small fails closed above 16 needs"
+           (raises-p (lambda () (pu/guard-core-small "%p28" "%p29" "%rd28" "%rd29" nil n17 nil))))
+    (print "[OK] cr19_w21_delimiter_and_stack (pipe-safe refs/operands + 100k O(1) stack + O(N+M_vis) HAMT)")
+    t))
+
 ;; Entry point: runs Gate 1 (CPU), Gate 2a/3 (GPU driver + sanitizers), Gate 2b (CUDA-Graph A/B/A).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "cr19_w21_ple_"
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-contracts-and-fd!)
+      (gate-delimiter-and-stack!)
       (gate-ptxas! dir)
       (if (not (cuda-enabled-p))
         (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")

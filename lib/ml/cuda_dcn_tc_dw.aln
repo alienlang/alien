@@ -33,8 +33,7 @@
   ;; Converts one 16-bit half in hsrc (bf16 or f16) into an f32 register dst using %r72.
   (def- half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
     (if (eq dt 'bf16)
-      (list (_cu/ins (cat "cvt.u32.u16 %r72, " hsrc)) (_cu/ins "shl.b32 %r72, %r72, 16")
-            (_cu/ins (cat "mov.b32 " dst ", %r72")))
+      (list (cat "  cvt.u32.u16 %r72, " hsrc ";\n  shl.b32 %r72, %r72, 16;\n  mov.b32 " dst ", %r72;"))
       (list (_cu/ins (cat "cvt.f32.f16 " dst ", " hsrc)))))
 
   ;; Emits immediate-trap dim range guard (1 <= reg <= 2^30-1).
@@ -44,16 +43,11 @@
 
   ;; Emits immediate-trap 64-bit buffer length guard ([pname] < need-rd).
   (def- guard-len ((pname str) (need-rd str) (tmp-rd str)) -> (list str)
-    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
-          (_cu/ins (cat "setp.lt.u64 %p0, " tmp-rd ", " need-rd))
-          (_cu/ins "@ %p0 trap")))
+    (list (cat "  ld.param.u64 " tmp-rd ", [" pname "];\n  setp.lt.u64 %p0, " tmp-rd ", " need-rd ";\n  @ %p0 trap;")))
 
   ;; Emits immediate-trap pointer alignment guard (([pname] & mask) != 0).
   (def- guard-align ((pname str) (mask i64) (tmp-rd str)) -> (list str)
-    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
-          (_cu/ins (cat "and.b64 " tmp-rd ", " tmp-rd ", " (str mask)))
-          (_cu/ins (cat "setp.ne.u64 %p0, " tmp-rd ", 0"))
-          (_cu/ins "@ %p0 trap")))
+    (list (cat "  ld.param.u64 " tmp-rd ", [" pname "];\n  and.b64 " tmp-rd ", " tmp-rd ", " (str mask) ";\n  setp.ne.u64 %p0, " tmp-rd ", 0;\n  @ %p0 trap;")))
 
   ;; Traps if p1 or p2 is NULL, or byte intervals [p1, p1+n1) and [p2, p2+n2) overlap or wrap.
   (def- dw-guard-disjoint ((p1 str) (n1 str) (p2 str) (n2 str)) -> (list str)
@@ -152,18 +146,10 @@
     (au/for-range 0 4
       (lambda ((j i64))
         (append
-          (list (_cu/ins (cat "ld.param.u64 %rd22, [" (at ps j) "]"))
-                (_cu/ins (cat "setp.eq.u64 %p0, " r1 ", 0")) (_cu/ins "setp.eq.u64 %p1, %rd22, 0")
-                (_cu/ins "or.pred %p0, %p0, %p1") (_cu/ins (cat "add.u64 %rd24, " r1 ", " n1))
-                (_cu/ins (cat "setp.lt.u64 %p1, %rd24, " r1)) (_cu/ins "or.pred %p0, %p0, %p1")
-                (_cu/ins (cat "add.u64 %rd25, %rd22, " n2)) (_cu/ins "setp.lt.u64 %p1, %rd25, %rd22")
-                (_cu/ins "or.pred %p0, %p0, %p1") (_cu/ins (cat "setp.lt.u64 %p1, " r1 ", %rd25"))
-                (_cu/ins "setp.lt.u64 %p2, %rd22, %rd24") (_cu/ins "and.pred %p1, %p1, %p2"))
+          (list (cat "  ld.param.u64 %rd22, [" (at ps j) "];\n  setp.eq.u64 %p0, " r1 ", 0;\n  setp.eq.u64 %p1, %rd22, 0;\n  or.pred %p0, %p0, %p1;\n  add.u64 %rd24, " r1 ", " n1 ";\n  setp.lt.u64 %p1, %rd24, " r1 ";\n  or.pred %p0, %p0, %p1;\n  add.u64 %rd25, %rd22, " n2 ";\n  setp.lt.u64 %p1, %rd25, %rd22;\n  or.pred %p0, %p0, %p1;\n  setp.lt.u64 %p1, " r1 ", %rd25;\n  setp.lt.u64 %p2, %rd22, %rd24;\n  and.pred %p1, %p1, %p2;"))
           (if (equal self-reg "")
             (list (_cu/ins "or.pred %p0, %p0, %p1") (_cu/ins (cat "or.pred " pacc ", " pacc ", %p0")))
-            (list (_cu/ins (cat "setp.ne.u32 %p2, " self-reg ", " (str j)))
-                  (_cu/ins "and.pred %p1, %p1, %p2") (_cu/ins "or.pred %p0, %p0, %p1")
-                  (_cu/ins (cat "or.pred " pacc ", " pacc ", %p0"))))))))
+            (list (cat "  setp.ne.u32 %p2, " self-reg ", " (str j) ";\n  and.pred %p1, %p1, %p2;\n  or.pred %p0, %p0, %p1;\n  or.pred " pacc ", " pacc ", %p0;")))))))
 
   ;; Emits 4-way layer pointer load block for idx in {0,1,2,3} in dw4-head-guards.
   (def- dw4-load-arm ((idx i64) (jump bool)) -> (list str)
