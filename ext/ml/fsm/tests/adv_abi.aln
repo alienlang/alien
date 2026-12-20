@@ -2,7 +2,7 @@
 
 (module adv_abi
   (export
-    fsm-init! fsm-make-byte-vocab fsm-free-aligned
+    fsm-init! fsm-make-byte-vocab fsm-vocab-size fsm-vocab-init fsm-free-aligned
     fsm-compile-json fsm-compile-regex fsm-compile-ebnf
     fsm-validate fsm-matcher-size fsm-matcher-init fsm-matcher-reset
     fsm-fill-mask64 fsm-fill-mask32 fsm-accept-tok fsm-rollback fsm-is-term
@@ -123,18 +123,29 @@
                   ((fx= kind 0) (c-comp-json vp sbuf slen flags 0 0))
                   ((fx= kind 1) (c-comp-regex vp sbuf slen flags 0 0))
                   (t (c-comp-ebnf vp sbuf slen flags 0 0)))))
-      (if (fx< req 0)
-        (progn (ffi-free-buf sbuf bsz) (cons req (cons 0 (cons 0 0))))
-        (let* ((gbuf (alloc-aligned64 req))
-               (gp (car (cdr gbuf)))
-               (rc (cond
-                     ((fx= kind 0) (c-comp-json vp sbuf slen flags gp req))
-                     ((fx= kind 1) (c-comp-regex vp sbuf slen flags gp req))
-                     (t (c-comp-ebnf vp sbuf slen flags gp req)))))
-          (ffi-free-buf sbuf bsz)
-          (if (fx< rc 0)
-            (progn (fsm-free-aligned gbuf) (cons rc (cons 0 (cons 0 0))))
-            (cons rc gbuf))))))
+      (cond
+        ((fx< req 0)
+         (progn (ffi-free-buf sbuf bsz) (cons req (cons 0 (cons 0 0)))))
+        ((fx= req 0)
+         (progn (ffi-free-buf sbuf bsz)
+                (assert-true nil "compile-kind nonzero query size")
+                (cons -1 (cons 0 (cons 0 0)))))
+        (t
+         (let* ((gbuf (alloc-aligned64 req))
+                (gp (car (cdr gbuf)))
+                (rc (cond
+                      ((fx= kind 0) (c-comp-json vp sbuf slen flags gp req))
+                      ((fx= kind 1) (c-comp-regex vp sbuf slen flags gp req))
+                      (t (c-comp-ebnf vp sbuf slen flags gp req)))))
+           (ffi-free-buf sbuf bsz)
+           (cond
+             ((fx< rc 0)
+              (progn (fsm-free-aligned gbuf) (cons rc (cons 0 (cons 0 0)))))
+             ((not (fx= rc req))
+              (progn (fsm-free-aligned gbuf)
+                     (assert-eq-i64 "compile-kind exact queried size" rc req)
+                     (cons -1 (cons 0 (cons 0 0)))))
+             (t (cons rc gbuf))))))))
 
   ;; Compile JSON Schema grammar; returns (rc . aligned-gbuf).
   (def fsm-compile-json ((vp int) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
@@ -148,19 +159,34 @@
   (def fsm-compile-ebnf ((vp int) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
     (compile-kind vp 2 src flags))
 
-  ;; Thin wrappers for matcher & validator C ABI.
+  ;; Returns required VocabMem arena size in bytes for `v` tokens totaling `tb` bytes.
+  (def fsm-vocab-size ((v i64) (tb i64)) -> i64 !ffi (c-vocab-sz v tb))
+  ;; Initializes a 64-byte aligned VocabMem arena from token, offset, EOS, and special buffers.
+  (def fsm-vocab-init ((vmem int) (vcap i64) (v i64) (tb int) (tbl i64) (toff int) (eos int) (neos i64) (sp int)) -> i64 !ffi
+    (c-vocab-init vmem vcap v tb tbl toff eos neos sp))
+  ;; Validates compiled grammar buffer `gp` of size `gsz` against VocabMem `vp`.
   (def fsm-validate ((vp int) (gp int) (gsz i64)) -> i64 !ffi (c-validate vp gp gsz))
+  ;; Returns required MatcherMem arena size in bytes for max DPDA stack depth `md`.
   (def fsm-matcher-size ((md i64)) -> i64 !ffi (c-matcher-sz md))
+  ;; Initializes a MatcherMem arena bound to vocab `vp` and compiled grammar `gp`.
   (def fsm-matcher-init ((m int) (mc i64) (vp int) (gp int) (gsz i64) (md i64)) -> i64 !ffi
     (c-m-init m mc vp gp gsz md))
+  ;; Resets matcher `m` back to its initial start state.
   (def fsm-matcher-reset ((m int)) -> i64 !ffi (c-m-reset m))
+  ;; Fills `w` 64-bit bitmask words in `out` with the legal token mask of matcher `m`.
   (def fsm-fill-mask64 ((m int) (out int) (w i64)) -> i64 !ffi (c-m-mask64 m out w))
+  ;; Fills `w` 32-bit bitmask words in `out` with the legal token mask of matcher `m`.
   (def fsm-fill-mask32 ((m int) (out int) (w i64)) -> i64 !ffi (c-m-mask32 m out w))
+  ;; Advances matcher `m` by token id `tid`, returning 0 on acceptance or negative error code.
   (def fsm-accept-tok ((m int) (tid i64)) -> i64 !ffi (c-m-acc m tid))
+  ;; Rolls matcher `m` back by `n` accepted tokens using its undo ring buffer.
   (def fsm-rollback ((m int) (n i64)) -> i64 !ffi (c-m-roll m n))
+  ;; Returns 1 if matcher `m` is in a terminated state, 0 otherwise.
   (def fsm-is-term ((m int)) -> i64 !ffi (c-m-term m))
+  ;; Verifies a speculative draft tree of `nn` nodes against matcher `m`.
   (def fsm-verify-tree ((m int) (nn i64) (par int) (dr int) (em i64) (ol int) (om int) (omw i64)) -> i64 !ffi
     (c-m-vtree m nn par dr em ol om omw))
+  ;; Atomically commits a token path of length `pl` at `pt` into matcher `m`.
   (def fsm-commit-path ((m int) (pt int) (pl i64)) -> i64 !ffi (c-m-commit m pt pl))
 
   ;; Feed bytes `bs[i..n)` into matcher `m`, verifying bitmask & accept parity at every step.

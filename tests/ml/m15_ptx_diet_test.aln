@@ -3,7 +3,8 @@
 ;;;
 ;;; CPU sections (need a C compiler; the suite prints [SKIP-SUITE] without one):
 ;;;   1. `make -j 2 ml-runtime` (when make is present), then both binaries must carry packed PTX blobs and fit
-;;;      10.5 MiB; prints the unpacked reference sizes, the packed sizes and the PTX compression ratio.
+;;;      12 MiB (matching tools/scripts/check-ml-rt-size.aln); prints the unpacked reference sizes, the packed sizes
+;;;      and the PTX compression ratio.
 ;;;   2. tools/scripts/check-ml-rt-size.aln --check passes on the fresh build.
 ;;;   3. pack-ptx.aln re-run into a temp overlay reproduces the build's MANIFEST.txt exactly (deterministic), and
 ;;;      ext/ml/test_rt_ptx_codec.c (strict C11, -Wall -Wextra -Werror, gcc and clang at -O2 and -O3 -march=native)
@@ -19,6 +20,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Asserts ok or fails the suite with label.
 (def- check! ((lbl str) (ok bool)) -> bool !io
@@ -28,12 +30,14 @@
 (def- ref-bin-bytes () -> i64 47967512)
 (def- ref-lib-bytes () -> i64 49184528)
 
-;; Ceiling for each packed binary (10.5 MiB).
-(def- max-packed-bytes () -> i64 11010048)
+;; Ceiling for each packed binary (12 MiB, matching tools/scripts/check-ml-rt-size.aln).
+(def- max-packed-bytes () -> i64 12582912)
 
-;; Runtime compile flags (the Makefile's ML_RT_FLAGS with the default ML_RT_CFLAGS).
+;; Runtime compile flags (the Makefile's ML_RT_FLAGS with default Hopper SoC + Pure-Alien PTX overlays).
 (def- rt-flags () -> (list str)
-  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_WITH_VULKAN"))
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+        "-DALIEN_ML_HAVE_GENERATED_PTX"))
 
 ;; Absolute path of a host tool resolved through /bin/sh `command -v`, or "".
 (def- tool ((name str)) -> str (!exec)
@@ -84,8 +88,8 @@
     (check! "libalien_ml_rt.so built" (fx> ls 0))
     (check! "alien-ml-rt carries packed PTX blobs" (fx>= (string-find (read-file bin) (magic) 0) 0))
     (check! "libalien_ml_rt.so carries packed PTX blobs" (fx>= (string-find (read-file lib) (magic) 0) 0))
-    (check! (cat "alien-ml-rt <= 10.5 MiB (" (str bs) " B)") (fx<= bs (max-packed-bytes)))
-    (check! (cat "libalien_ml_rt.so <= 10.5 MiB (" (str ls) " B)") (fx<= ls (max-packed-bytes)))
+    (check! (cat "alien-ml-rt <= 12 MiB (" (str bs) " B)") (fx<= bs (max-packed-bytes)))
+    (check! (cat "libalien_ml_rt.so <= 12 MiB (" (str ls) " B)") (fx<= ls (max-packed-bytes)))
     (check! "manifest packs at least 100 PTX images" (fx>= (nth 0 mf) 100))
     (check! "manifest PTX compression ratio >= 7x" (fx>= (nth 1 mf) (fx* 7 (nth 2 mf))))
     (print (cat "  [PASS] sizes: alien-ml-rt " (str (ref-bin-bytes)) " B (" (mib (ref-bin-bytes)) " MiB) -> " (str bs)
@@ -108,15 +112,35 @@
 ;; 3. Deterministic re-pack, C codec round trip and fail-closed checks
 ;; ---------------------------------------------------------------------------
 
-;; Preprocesses both runtime translation units into tmp and re-packs them into tmp/ov with a corpus in tmp/corpus.
-(def- repack! ((cc str) (tmp str)) -> bool (!io !fs-ro !exec)
-  (let* ((rt-i (sh/path-join tmp "rt.i")) (lib-i (sh/path-join tmp "lib.i"))
-         (r1 (sh/exec-cmd (append (cons cc (rt-flags)) (list "-E" "ext/ml/alien_ml_rt.c" "-o" rt-i)) ""))
-         (r2 (sh/exec-cmd (append (cons cc (rt-flags)) (list "-fPIC" "-fvisibility=hidden" "-E" "ext/ml/alien_ml_rt_lib.c" "-o" lib-i)) ""))
-         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/pack-ptx.aln" "--src" "ext/ml"
-                                "--out" (sh/path-join tmp "ov") "--pre" rt-i "--pre" lib-i
+;; Preprocesses all three runtime translation units with staged Hopper SoC + Pure-Alien PTX overlays into tmp
+;; (mirroring Makefile $(ML_PTXZ_STAMP)) and re-packs them into tmp/ov with a corpus in tmp/corpus.
+(def- repack! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((stage (sh/path-join tmp "stage"))
+         (_mk (sh/mkdir-p stage))
+         (cp-r (sh/exec-cmd (list "/bin/sh" "-c" "cp ext/ml/*.h ext/ml/*.c ext/ml/*.m \"$1\"/" "--" stage) ""))
+         (_cp (check! (cat "stage ext/ml sources: " (at cp-r 2)) (fx= (at cp-r 0) 0)))
+         (hsoc-c (sh/path-join stage "rt_cuda_hopper_soc_ptx.c"))
+         (hr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c" hsoc-c) ""))
+         (_hr (check! (cat "emit Hopper SoC PTX: " (at hr 2)) (fx= (at hr 0) 0)))
+         (ov (rb/emit-ptx-overlays-into "." stage "all"))
+         (_ov (check! (cat "emit Pure-Alien PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (rt-i (sh/path-join tmp "rt.i"))
+         (lib-i (sh/path-join tmp "lib.i"))
+         (hsoc-i (sh/path-join tmp "hsoc.i"))
+         (r1 (sh/exec-cmd (append (cons cc (rt-flags))
+                                  (list (cat "-I" stage) "-E" (sh/path-join stage "alien_ml_rt.c") "-o" rt-i)) ""))
+         (r2 (sh/exec-cmd (append (cons cc (rt-flags))
+                                  (list (cat "-I" stage) "-fPIC" "-fvisibility=hidden" "-E"
+                                        (sh/path-join stage "alien_ml_rt_lib.c") "-o" lib-i)) ""))
+         (r3h (sh/exec-cmd (append (cons cc (rt-flags))
+                                   (list (cat "-I" stage) "-fPIC" "-fvisibility=hidden" "-E"
+                                         (sh/path-join stage "rt_cuda_hopper_soc.c") "-o" hsoc-i)) ""))
+         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/pack-ptx.aln" "--src" stage
+                                "--out" (sh/path-join tmp "ov") "--pre" rt-i "--pre" lib-i "--pre" hsoc-i
                                 "--emit-corpus" (sh/path-join tmp "corpus") "--quiet") "")))
-    (check! (cat "preprocess runtime TUs: " (at r1 2) (at r2 2)) (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
+    (check! (cat "preprocess runtime TUs: " (at r1 2) (at r2 2) (at r3h 2))
+            (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3h 0) 0)))
     (check! (cat "pack-ptx re-run: " (at r3 1) (at r3 2)) (fx= (at r3 0) 0))
     (check! "re-pack reproduces the build's MANIFEST.txt exactly"
             (equal (read-file (sh/path-join tmp "ov/MANIFEST.txt")) (read-file "ext/ml/build/ptx_z/MANIFEST.txt")))

@@ -62,244 +62,11 @@
 /* ---------------------------------------------------------------------------
  * Static PTX: fused paged KV write + split-KV partition reduce (f32 / bf16 out)
  * ------------------------------------------------------------------------- */
-static const char RT_CUDA_PAGED_ATTN_PTX[] =
-    ".version 7.4\n"
-    ".target sm_80\n"
-    ".address_size 64\n"
-    "\n"
-    /* 1. Fused paged KV-cache write: one thread per 16-byte chunk, K and V together. */
-    ".visible .entry alien_paged_kv_write(\n"
-    "  .param .u64 p_kn, .param .u64 p_vn, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_slot,\n"
-    "  .param .u32 p_ntok, .param .u32 p_hkv, .param .u32 p_cpr, .param .u32 p_bs, .param .u32 p_nslots\n"
-    ") {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<20>; .reg .u64 %rd<12>; .reg .b32 %x<8>;\n"
-    "  ld.param.u64 %rd0, [p_kn]; ld.param.u64 %rd1, [p_vn]; ld.param.u64 %rd2, [p_kc];\n"
-    "  ld.param.u64 %rd3, [p_vc]; ld.param.u64 %rd4, [p_slot];\n"
-    "  ld.param.u32 %r0, [p_ntok]; ld.param.u32 %r1, [p_hkv]; ld.param.u32 %r2, [p_cpr];\n"
-    "  ld.param.u32 %r3, [p_bs]; ld.param.u32 %r4, [p_nslots];\n"
-    "  mul.lo.u32 %r5, %r0, %r1; mul.lo.u32 %r5, %r5, %r2;\n"          /* total chunks */
-    "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ntid.x; mov.u32 %r8, %tid.x;\n"
-    "  mad.lo.u32 %r9, %r6, %r7, %r8;\n"                                /* i */
-    "  mov.u32 %r10, %nctaid.x; mul.lo.u32 %r10, %r10, %r7;\n"          /* stride */
-    "L_KVW_LOOP:\n"
-    "  setp.ge.u32 %p0, %r9, %r5; @%p0 bra L_KVW_END;\n"
-    "  div.u32 %r11, %r9, %r2; mul.lo.u32 %r12, %r11, %r2; sub.u32 %r12, %r9, %r12;\n" /* row, chunk */
-    "  div.u32 %r13, %r11, %r1; mul.lo.u32 %r14, %r13, %r1; sub.u32 %r14, %r11, %r14;\n" /* tok, head */
-    "  mul.wide.u32 %rd5, %r13, 4; add.u64 %rd5, %rd4, %rd5; ld.global.nc.s32 %r15, [%rd5];\n"
-    "  setp.lt.s32 %p1, %r15, 0; setp.ge.s32 %p2, %r15, %r4; or.pred %p1, %p1, %p2; @%p1 bra L_KVW_NEXT;\n"
-    "  div.u32 %r16, %r15, %r3; mul.lo.u32 %r17, %r16, %r3; sub.u32 %r17, %r15, %r17;\n" /* blk, off */
-    "  mad.lo.u32 %r18, %r16, %r1, %r14;\n"                              /* blk*hkv + head (host-checked < 2^31) */
-    "  mul.wide.u32 %rd6, %r18, %r3; cvt.u64.u32 %rd7, %r17; add.u64 %rd6, %rd6, %rd7;\n" /* dst row */
-    "  cvt.u64.u32 %rd7, %r2; mul.lo.u64 %rd6, %rd6, %rd7; cvt.u64.u32 %rd7, %r12; add.u64 %rd6, %rd6, %rd7;\n"
-    "  shl.b64 %rd6, %rd6, 4;\n"                                         /* dst byte offset */
-    "  mul.wide.u32 %rd8, %r9, 16;\n"                                    /* src byte offset */
-    "  add.u64 %rd9, %rd0, %rd8; ld.global.nc.v4.b32 {%x0, %x1, %x2, %x3}, [%rd9];\n"
-    "  add.u64 %rd10, %rd1, %rd8; ld.global.nc.v4.b32 {%x4, %x5, %x6, %x7}, [%rd10];\n"
-    "  add.u64 %rd9, %rd2, %rd6; st.global.v4.b32 [%rd9], {%x0, %x1, %x2, %x3};\n"
-    "  add.u64 %rd10, %rd3, %rd6; st.global.v4.b32 [%rd10], {%x4, %x5, %x6, %x7};\n"
-    "L_KVW_NEXT:\n"
-    "  add.u32 %r9, %r9, %r10; bra L_KVW_LOOP;\n"
-    "L_KVW_END: ret;\n"
-    "}\n"
-    /* One CTA per (token, Q-or-KV head). One lane owns both elements of a
-     * rotation pair, including the corresponding raw V bytes for KV heads. */
-    ".visible .entry alien_rope_paged_kv_write(\n"
-    "  .param .u64 p_qkv, .param .u64 p_qo, .param .u64 p_kc, .param .u64 p_vc,\n"
-    "  .param .u64 p_cos, .param .u64 p_sin, .param .u64 p_pos, .param .u64 p_slot,\n"
-    "  .param .u32 p_hq, .param .u32 p_hkv, .param .u32 p_d, .param .u32 p_ld,\n"
-    "  .param .u32 p_bs, .param .u32 p_nslots, .param .u32 p_npos, .param .u32 p_flags\n"
-    ") {\n"
-    "  .reg .pred %p, %bf, %kv, %inter, %ok; .reg .b16 %h0, %h1; .reg .b32 %x0, %x1;\n"
-    "  .reg .u32 %hq, %hkv, %d, %ld, %s, %half, %nt, %i, %row, %head, %tmp, %flags, %shift;\n"
-    "  .reg .u32 %j0, %j1, %bs, %slot, %max, %blk; .reg .f32 %c, %sn, %tmpf;\n"
-    "  .reg .u64 %in, %out, %qkv, %v, %so, %co, %idx, %ptr0, %ptr1, %ip0, %ip1, %delta, %off;\n"
-    "  ld.param.u32 %d, [p_d]; shr.u32 %half, %d, 1; mov.u32 %i, %tid.x;\n"
-    "  setp.ge.u32 %p, %i, %half; @%p ret;\n"
-    "  ld.param.u32 %hq, [p_hq]; ld.param.u32 %hkv, [p_hkv]; ld.param.u32 %ld, [p_ld];\n"
-    "  ld.param.u32 %flags, [p_flags]; and.b32 %shift, %flags, 1; setp.ne.u32 %bf, %shift, 0;\n"
-    "  sub.u32 %shift, 2, %shift; and.b32 %tmp, %flags, 2; setp.ne.u32 %inter, %tmp, 0;\n"
-    "  add.u32 %nt, %hq, %hkv; mov.u32 %s, %ctaid.x; div.u32 %row, %s, %nt;\n"
-    "  mul.lo.u32 %tmp, %row, %nt; sub.u32 %head, %s, %tmp; setp.ge.u32 %kv, %head, %hq;\n"
-    "  mul.wide.u32 %off, %row, %ld; mul.wide.u32 %idx, %head, %d; add.u64 %idx, %idx, %off;\n"
-    "  shl.b64 %idx, %idx, %shift; ld.param.u64 %qkv, [p_qkv]; add.u64 %in, %qkv, %idx;\n"
-    "  shl.b32 %j0, %i, 1; add.u32 %j1, %j0, 1; @!%inter mov.u32 %j0, %i; @!%inter add.u32 %j1, %i, %half;\n"
-    "  mul.wide.u32 %ip0, %j0, 1; mul.wide.u32 %ip1, %j1, 1; shl.b64 %ip0, %ip0, %shift;\n"
-    "  shl.b64 %ip1, %ip1, %shift; add.u64 %ptr0, %in, %ip0; add.u64 %ptr1, %in, %ip1;\n"
-    "  @%kv bra.uni L_RPKV_CACHE;\n"
-    "  ld.param.u64 %out, [p_qo];\n"
-    "  mul.wide.u32 %off, %row, %hq; cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx;\n"
-    "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;\n"
-    "  add.u64 %out, %out, %off; bra.uni L_RPKV_ROT;\n"
-    "L_RPKV_CACHE:\n"
-    "  ld.param.u64 %so, [p_slot]; mul.wide.u32 %off, %row, 4; add.u64 %so, %so, %off;\n"
-    "  ld.global.u32 %slot, [%so]; ld.param.u32 %max, [p_nslots]; setp.ge.u32 %p, %slot, %max; @%p ret;\n"
-    "  ld.param.u32 %bs, [p_bs]; div.u32 %blk, %slot, %bs; mul.lo.u32 %tmp, %blk, %bs;\n"
-    "  sub.u32 %slot, %slot, %tmp; sub.u32 %head, %head, %hq; mul.wide.u32 %off, %blk, %hkv;\n"
-    "  cvt.u64.u32 %idx, %head; add.u64 %off, %off, %idx; cvt.u64.u32 %idx, %bs; mul.lo.u64 %off, %off, %idx;\n"
-    "  cvt.u64.u32 %idx, %slot; add.u64 %off, %off, %idx;\n"
-    "  cvt.u64.u32 %idx, %d; mul.lo.u64 %off, %off, %idx; shl.b64 %off, %off, %shift;\n"
-    "  ld.param.u64 %out, [p_kc]; ld.param.u64 %v, [p_vc]; add.u64 %out, %out, %off; add.u64 %v, %v, %off;\n"
-    "  mul.wide.u32 %delta, %hkv, %d; shl.b64 %delta, %delta, %shift;\n"
-    "  add.u64 %so, %ptr0, %delta; add.u64 %co, %ptr1, %delta;\n"
-    "  add.u64 %off, %v, %ip0; add.u64 %idx, %v, %ip1;\n"
-    "  @%bf ld.global.b16 %h0, [%so]; @%bf ld.global.b16 %h1, [%co];\n"
-    "  @!%bf ld.global.b32 %x0, [%so]; @!%bf ld.global.b32 %x1, [%co];\n"
-    "  @%bf st.global.b16 [%off], %h0; @%bf st.global.b16 [%idx], %h1;\n"
-    "  @!%bf st.global.b32 [%off], %x0; @!%bf st.global.b32 [%idx], %x1;\n"
-    "L_RPKV_ROT:\n"
-    "  ld.param.u32 %max, [p_npos]; ld.param.u64 %so, [p_pos]; and.b32 %tmp, %flags, 4;\n"
-    "  setp.eq.u32 %p, %tmp, 0; @%p mul.wide.u32 %off, %row, 4; @%p add.u64 %so, %so, %off;\n"
-    "  ld.global.u32 %tmp, [%so]; setp.lt.u32 %ok, %tmp, %max;\n"
-    "  mov.b32 %x0, 0x7fffffff; mov.b32 %x1, 0x7fffffff; @!%ok bra.uni L_RPKV_STORE;\n"
-    "  @%bf ld.global.b16 %h0, [%ptr0]; @%bf ld.global.b16 %h1, [%ptr1];\n"
-    "  @%bf mov.b32 %x0, {0,%h0}; @%bf mov.b32 %x1, {0,%h1};\n"
-    "  @!%bf ld.global.b32 %x0, [%ptr0]; @!%bf ld.global.b32 %x1, [%ptr1];\n"
-    "  mul.wide.u32 %off, %tmp, %half; cvt.u64.u32 %idx, %i; add.u64 %off, %off, %idx; shl.b64 %off, %off, 2;\n"
-    "  ld.param.u64 %co, [p_cos]; ld.param.u64 %so, [p_sin]; add.u64 %co, %co, %off; add.u64 %so, %so, %off;\n"
-    "  ld.global.f32 %c, [%co]; ld.global.f32 %sn, [%so];\n"
-    "  mul.f32 %tmpf, %x0, %sn; mul.f32 %x0, %x0, %c; mul.f32 %sn, %x1, %sn;\n"
-    "  sub.f32 %x0, %x0, %sn; fma.rn.f32 %x1, %x1, %c, %tmpf;\n"
-    "L_RPKV_STORE:\n"
-    "  add.u64 %ptr0, %out, %ip0; add.u64 %ptr1, %out, %ip1;\n"
-    "  @%bf cvt.rn.bf16.f32 %h0, %x0; @%bf cvt.rn.bf16.f32 %h1, %x1;\n"
-    "  @%bf st.global.b16 [%ptr0], %h0; @%bf st.global.b16 [%ptr1], %h1;\n"
-    "  @!%bf st.global.b32 [%ptr0], %x0; @!%bf st.global.b32 [%ptr1], %x1; ret;\n"
-    "}\n"
-    /* Split-KV partition merge: grid (H_q, B), 256 threads. Fast-path single-load (m, l) for
-     * vp <= 256 (with loop fallback up to NP <= 1024), weights staged in sm_w, then S = 256/(D/4)
-     * thread groups (8 warps for D=128, 16 half-warps for D=64) sum strided partitions via
-     * 128-bit ld.global.nc.L2::256B.v4.f32 before a 1-barrier shared-memory combine. */
-#define RT_PA_REDUCE_PTX(NAME, STORE4)                                                             \
-    ".visible .entry " NAME "(\n"                                                                  \
-    "  .param .u64 p_out, .param .u64 p_tmp, .param .u64 p_mp, .param .u64 p_lp, .param .u64 p_cl,\n" \
-    "  .param .u32 p_hq, .param .u32 p_d, .param .u32 p_np, .param .u32 p_pb, .param .u32 p_mbps\n" \
-    ")\n.maxntid 256, 1, 1\n{\n"                                                                   \
-    "  .shared .align 16 .b8 sm_w[4096]; .shared .align 16 .b8 sm_red[64]; .shared .align 16 .b8 sm_part[4096];\n" \
-    "  .reg .pred %p<4>; .reg .b16 %hs0, %hs1, %hs2, %hs3;\n"                                      \
-    "  .reg .u32 %hqi, %bi, %t, %lane, %wid, %D, %Dq, %np, %pb, %mbps, %hqn, %ctx, %vp, %row;\n"     \
-    "  .reg .u32 %p, %s, %S, %dq, %d, %sa, %t0, %t1, %ws;\n"                                       \
-    "  .reg .u64 %rdo, %rdt, %rdm, %rdl, %rdc, %ra, %rb, %rstep, %rdbase;\n"                       \
-    "  .reg .f32 %M, %x, %y, %xm, %xl, %w, %Ls, %L, %invL;\n"                                     \
-    "  .reg .f32 %a0, %a1, %a2, %a3, %v0, %v1, %v2, %v3, %u0, %u1, %u2, %u3, %w0, %w1;\n"          \
-    "  ld.param.u64 %rdo, [p_out]; ld.param.u64 %rdt, [p_tmp]; ld.param.u64 %rdm, [p_mp];\n"       \
-    "  ld.param.u64 %rdl, [p_lp]; ld.param.u64 %rdc, [p_cl];\n"                                    \
-    "  ld.param.u32 %hqn, [p_hq]; ld.param.u32 %D, [p_d]; ld.param.u32 %np, [p_np];\n"             \
-    "  ld.param.u32 %pb, [p_pb]; ld.param.u32 %mbps, [p_mbps];\n"                                  \
-    "  mov.u32 %hqi, %ctaid.x; mov.u32 %bi, %ctaid.y; mov.u32 %t, %tid.x;\n"                       \
-    "  and.b32 %lane, %t, 31; shr.u32 %wid, %t, 5;\n"                                              \
-    "  mul.wide.u32 %ra, %bi, 4; add.u64 %ra, %rdc, %ra; ld.global.nc.s32 %ctx, [%ra];\n"          \
-    "  max.s32 %ctx, %ctx, 0; shl.b32 %t0, %mbps, 4; min.s32 %ctx, %ctx, %t0;\n"                   \
-    "  add.s32 %ctx, %ctx, 15; shr.s32 %ctx, %ctx, 4;\n"                                           \
-    "  add.u32 %vp, %ctx, %pb; sub.u32 %vp, %vp, 1; div.u32 %vp, %vp, %pb;\n"                      \
-    "  setp.le.u32 %p0, %vp, 1; @%p0 bra L_END;\n"                                                 \
-    "  mad.lo.u32 %row, %bi, %hqn, %hqi; mul.wide.u32 %rdbase, %row, %np;\n"                       \
-    "  shl.b64 %ra, %rdbase, 2; add.u64 %rdm, %rdm, %ra; add.u64 %rdl, %rdl, %ra;\n"               \
-    "  setp.le.u32 %p3, %vp, 256; @!%p3 bra L_SLOW_M;\n"                                           \
-    "  mov.f32 %xm, 0fFF800000; mov.f32 %xl, 0f00000000; setp.lt.u32 %p2, %t, %vp;\n"              \
-    "  mul.wide.u32 %ra, %t, 4; add.u64 %rb, %rdm, %ra; @%p2 ld.global.nc.f32 %xm, [%rb];\n"       \
-    "  add.u64 %rb, %rdl, %ra; @%p2 ld.global.nc.f32 %xl, [%rb];\n"                                \
-    "  mov.f32 %M, %xm; bra L_P1E;\n"                                                              \
-    "L_SLOW_M:\n"                                                                                  \
-    "  mov.f32 %M, 0fFF800000; mov.u32 %p, %t;\n"                                                  \
-    "L_P1:\n"                                                                                      \
-    "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P1E;\n"                                                \
-    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb]; max.NaN.f32 %M, %M, %x;\n" \
-    "  add.u32 %p, %p, 256; bra L_P1;\n"                                                           \
-    "L_P1E:\n"                                                                                     \
-    "  shfl.sync.bfly.b32 %x, %M, 16, 31, -1; max.NaN.f32 %M, %M, %x;\n"                           \
-    "  shfl.sync.bfly.b32 %x, %M, 8, 31, -1; max.NaN.f32 %M, %M, %x;\n"                            \
-    "  shfl.sync.bfly.b32 %x, %M, 4, 31, -1; max.NaN.f32 %M, %M, %x;\n"                            \
-    "  shfl.sync.bfly.b32 %x, %M, 2, 31, -1; max.NaN.f32 %M, %M, %x;\n"                            \
-    "  shfl.sync.bfly.b32 %x, %M, 1, 31, -1; max.NaN.f32 %M, %M, %x;\n"                            \
-    "  mov.u32 %sa, sm_red; setp.eq.u32 %p1, %lane, 0; shl.b32 %t0, %wid, 2; add.u32 %t1, %sa, %t0;\n" \
-    "  @%p1 st.shared.f32 [%t1], %M;\n"                                                            \
-    "  bar.sync 0;\n"                                                                              \
-    "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa]; max.NaN.f32 %M, %v0, %v1; max.NaN.f32 %M, %M, %v2; max.NaN.f32 %M, %M, %v3;\n" \
-    "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+16]; max.NaN.f32 %M, %M, %v0; max.NaN.f32 %M, %M, %v1;\n" \
-    "  max.NaN.f32 %M, %M, %v2; max.NaN.f32 %M, %M, %v3;\n"                                        \
-    "  setp.eq.f32 %p0, %M, 0fFF800000; selp.f32 %M, 0f00000000, %M, %p0;\n"                       \
-    "  @!%p3 bra L_SLOW_L;\n"                                                                      \
-    "  mov.f32 %Ls, 0f00000000;\n"                                                                 \
-    "  @!%p2 bra L_P2E;\n"                                                                         \
-    "  sub.f32 %x, %xm, %M; ex2.approx.ftz.f32 %w, %x;\n"                                          \
-    "  mov.u32 %t0, sm_w; shl.b32 %ws, %t, 2; add.u32 %t0, %t0, %ws; st.shared.f32 [%t0], %w;\n"   \
-    "  mul.f32 %Ls, %xl, %w; bra L_P2E;\n"                                                         \
-    "L_SLOW_L:\n"                                                                                  \
-    "  mov.f32 %Ls, 0f00000000; mov.u32 %p, %t;\n"                                                 \
-    "L_P2:\n"                                                                                      \
-    "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P2E;\n"                                                \
-    "  mul.wide.u32 %ra, %p, 4; add.u64 %rb, %rdm, %ra; ld.global.nc.f32 %x, [%rb];\n"             \
-    "  add.u64 %rb, %rdl, %ra; ld.global.nc.f32 %y, [%rb];\n"                                      \
-    "  sub.f32 %x, %x, %M; ex2.approx.ftz.f32 %w, %x;\n"                                           \
-    "  mov.u32 %t0, sm_w; shl.b32 %ws, %p, 2; add.u32 %t0, %t0, %ws; st.shared.f32 [%t0], %w;\n"   \
-    "  fma.rn.f32 %Ls, %y, %w, %Ls;\n"                                                             \
-    "  add.u32 %p, %p, 256; bra L_P2;\n"                                                           \
-    "L_P2E:\n"                                                                                     \
-    "  shfl.sync.bfly.b32 %x, %Ls, 16, 31, -1; add.f32 %Ls, %Ls, %x;\n"                            \
-    "  shfl.sync.bfly.b32 %x, %Ls, 8, 31, -1; add.f32 %Ls, %Ls, %x;\n"                             \
-    "  shfl.sync.bfly.b32 %x, %Ls, 4, 31, -1; add.f32 %Ls, %Ls, %x;\n"                             \
-    "  shfl.sync.bfly.b32 %x, %Ls, 2, 31, -1; add.f32 %Ls, %Ls, %x;\n"                             \
-    "  shfl.sync.bfly.b32 %x, %Ls, 1, 31, -1; add.f32 %Ls, %Ls, %x;\n"                             \
-    "  @%p1 st.shared.f32 [%t1+32], %Ls;\n"                                                        \
-    "  bar.sync 0;\n"                                                                              \
-    "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+32]; add.f32 %L, %v0, %v1; add.f32 %L, %L, %v2; add.f32 %L, %L, %v3;\n" \
-    "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sa+48]; add.f32 %L, %L, %v0; add.f32 %L, %L, %v1;\n" \
-    "  add.f32 %L, %L, %v2; add.f32 %L, %L, %v3;\n"                                                \
-    "  shr.u32 %Dq, %D, 2; mov.u32 %t0, 256; div.u32 %S, %t0, %Dq;\n"                              \
-    "  div.u32 %s, %t, %Dq; mul.lo.u32 %t0, %s, %Dq; sub.u32 %dq, %t, %t0; shl.b32 %d, %dq, 2;\n"  \
-    "  cvt.u64.u32 %ra, %s; add.u64 %ra, %rdbase, %ra; cvt.u64.u32 %rb, %D; mul.lo.u64 %ra, %ra, %rb;\n" \
-    "  cvt.u64.u32 %rb, %d; add.u64 %ra, %ra, %rb; shl.b64 %ra, %ra, 2; add.u64 %rb, %rdt, %ra;\n" \
-    "  mul.lo.u32 %t0, %S, %D; mul.wide.u32 %rstep, %t0, 4;\n"                                     \
-    "  mov.u32 %sa, sm_w; shl.b32 %t0, %s, 2; add.u32 %t1, %sa, %t0; shl.b32 %ws, %S, 2;\n"        \
-    "  mov.f32 %a0, 0f00000000; mov.f32 %a1, 0f00000000; mov.f32 %a2, 0f00000000; mov.f32 %a3, 0f00000000;\n" \
-    "  mov.u32 %p, %s;\n"                                                                          \
-    "L_P3:\n"                                                                                      \
-    "  add.u32 %t0, %p, %S; setp.ge.u32 %p0, %t0, %vp; @%p0 bra L_P3T;\n"                          \
-    "  ld.global.nc.L2::256B.v4.f32 {%v0, %v1, %v2, %v3}, [%rb]; add.u64 %ra, %rb, %rstep;\n"      \
-    "  ld.global.nc.L2::256B.v4.f32 {%u0, %u1, %u2, %u3}, [%ra];\n"                                \
-    "  ld.shared.f32 %w0, [%t1]; add.u32 %t0, %t1, %ws; ld.shared.f32 %w1, [%t0];\n"               \
-    "  fma.rn.f32 %a0, %v0, %w0, %a0; fma.rn.f32 %a1, %v1, %w0, %a1;\n"                            \
-    "  fma.rn.f32 %a2, %v2, %w0, %a2; fma.rn.f32 %a3, %v3, %w0, %a3;\n"                            \
-    "  fma.rn.f32 %a0, %u0, %w1, %a0; fma.rn.f32 %a1, %u1, %w1, %a1;\n"                            \
-    "  fma.rn.f32 %a2, %u2, %w1, %a2; fma.rn.f32 %a3, %u3, %w1, %a3;\n"                            \
-    "  add.u64 %rb, %ra, %rstep; add.u32 %t1, %t0, %ws; shl.b32 %t0, %S, 1; add.u32 %p, %p, %t0; bra L_P3;\n" \
-    "L_P3T:\n"                                                                                     \
-    "  setp.ge.u32 %p0, %p, %vp; @%p0 bra L_P3E;\n"                                                \
-    "  ld.global.nc.L2::256B.v4.f32 {%v0, %v1, %v2, %v3}, [%rb]; ld.shared.f32 %w0, [%t1];\n"      \
-    "  fma.rn.f32 %a0, %v0, %w0, %a0; fma.rn.f32 %a1, %v1, %w0, %a1;\n"                            \
-    "  fma.rn.f32 %a2, %v2, %w0, %a2; fma.rn.f32 %a3, %v3, %w0, %a3;\n"                            \
-    "  add.u64 %rb, %rb, %rstep; add.u32 %t1, %t1, %ws; add.u32 %p, %p, %S; bra L_P3T;\n"          \
-    "L_P3E:\n"                                                                                     \
-    "  mov.u32 %sa, sm_part; shl.b32 %t0, %t, 4; add.u32 %t0, %sa, %t0; st.shared.v4.f32 [%t0], {%a0, %a1, %a2, %a3};\n" \
-    "  bar.sync 0;\n"                                                                              \
-    "  setp.ne.u32 %p0, %s, 0; @%p0 bra L_END;\n"                                                  \
-    "  shl.b32 %t0, %dq, 4; add.u32 %t1, %sa, %t0; shl.b32 %ws, %Dq, 4;\n"                         \
-    "  mov.u32 %p, 1; add.u32 %t1, %t1, %ws;\n"                                                    \
-    "L_P4:\n"                                                                                      \
-    "  setp.ge.u32 %p0, %p, %S; @%p0 bra L_P4E;\n"                                                 \
-    "  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%t1];\n"                                            \
-    "  add.f32 %a0, %a0, %v0; add.f32 %a1, %a1, %v1; add.f32 %a2, %a2, %v2; add.f32 %a3, %a3, %v3;\n" \
-    "  add.u32 %t1, %t1, %ws; add.u32 %p, %p, 1; bra L_P4;\n"                                      \
-    "L_P4E:\n"                                                                                     \
-    "  setp.eq.f32 %p0, %L, 0f00000000;\n"                                                         \
-    "  @!%p0 div.rn.f32 %invL, 0f3F800000, %L;\n"                                                  \
-    "  @%p0 mov.f32 %a0, 0f00000000; @!%p0 mul.f32 %a0, %a0, %invL;\n"                             \
-    "  @%p0 mov.f32 %a1, 0f00000000; @!%p0 mul.f32 %a1, %a1, %invL;\n"                             \
-    "  @%p0 mov.f32 %a2, 0f00000000; @!%p0 mul.f32 %a2, %a2, %invL;\n"                             \
-    "  @%p0 mov.f32 %a3, 0f00000000; @!%p0 mul.f32 %a3, %a3, %invL;\n"                             \
-    "  mad.lo.u32 %t0, %row, %D, %d;\n"                                                            \
-    STORE4                                                                                         \
-    "L_END: ret;\n"                                                                                \
-    "}\n"
-    RT_PA_REDUCE_PTX("alien_paged_attn_reduce_f32",
-        "  mul.wide.u32 %ra, %t0, 4; add.u64 %ra, %rdo, %ra;\n"
-        "  st.global.f32 [%ra], %a0; st.global.f32 [%ra+4], %a1; st.global.f32 [%ra+8], %a2; st.global.f32 [%ra+12], %a3;\n")
-    RT_PA_REDUCE_PTX("alien_paged_attn_reduce_bf16",
-        "  mul.wide.u32 %ra, %t0, 2; add.u64 %ra, %rdo, %ra;\n"
-        "  cvt.rn.bf16.f32 %hs0, %a0; cvt.rn.bf16.f32 %hs1, %a1; cvt.rn.bf16.f32 %hs2, %a2; cvt.rn.bf16.f32 %hs3, %a3;\n"
-        "  st.global.b16 [%ra], %hs0; st.global.b16 [%ra+2], %hs1; st.global.b16 [%ra+4], %hs2; st.global.b16 [%ra+6], %hs3;\n")
-    ;
-#undef RT_PA_REDUCE_PTX
+/* Pure-Alien PTX emitted into build-time overlay rt_cuda_paged_attn_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_paged_attn.aln). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_cuda_paged_attn_ptx.h"
+#endif
 
 /* ---------------------------------------------------------------------------
  * PTX text builder
@@ -1340,6 +1107,10 @@ static RtPagedAttnState *rt_pa_ensure(RtState *st, char *errcode, char *errbuf, 
         if (!pa) { rt_pa_set_err(errcode, "ERR_OOM", errbuf, errsz, "paged attention state alloc failed"); return NULL; }
         st->cu.paged_attn = pa;
     }
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    rt_pa_set_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "paged_attn: built without generated PTX overlay");
+    return NULL;
+#else
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PAGED_ATTN_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) {
@@ -1360,6 +1131,7 @@ static RtPagedAttnState *rt_pa_ensure(RtState *st, char *errcode, char *errbuf, 
     pa->base_mod = mod;
     pa->num_sms = rt_pa_query_sms(st);
     return pa;
+#endif
 }
 
 static CUfunction rt_pa_ensure_decode(RtState *st, RtPagedAttnState *pa, int bf16, int D, int GC,

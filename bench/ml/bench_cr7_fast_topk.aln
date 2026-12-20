@@ -5,6 +5,7 @@
 
 (import ml.plan_opt_rt :as popt)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import sh :as sh)
 
 ;; Unwraps a tagged (ok . v) result or raises an error.
@@ -119,20 +120,23 @@
                          " | speedup=" (str speedup) "x"))))
     t))
 
-;; Resolves ALIEN_ML_RT_BIN or builds a temporary alien-ml-rt binary.
-(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !exec !try)
+;; Resolves ALIEN_ML_RT_BIN or builds a temporary alien-ml-rt binary with Pure-Alien PTX overlays.
+(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !fs-ro !exec !try)
   (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (if (fx> (len env) 0)
       (cons env nil)
       (let* ((dir (sh/mktemp-dir "cr7_bench_rt"))
              (bin (cat dir "/alien-ml-rt"))
-             (r (sh/exec-cmd (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                   "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"
-                                   "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin)
+             (ov (rb/emit-ptx-overlays-into "." dir "all"))
+             (_ov (if (eq (car ov) 'ok) t (progn (sh/rm-rf dir) (error (cat "bench_cr7: " (str (cdr ov)))))))
+             (r (sh/exec-cmd (append (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                           "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread")
+                                     (cdr ov)
+                                     (list "-Iext/ml" "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin))
                              "")))
         (if (fx= (at r 0) 0)
           (cons bin dir)
-          (error (cat "bench_cr7: failed to build alien-ml-rt: " (at r 2))))))))
+          (progn (sh/rm-rf dir) (error (cat "bench_cr7: failed to build alien-ml-rt: " (at r 2)))))))))
 
 ;; Entry point for alien-run or compiled binary execution.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)

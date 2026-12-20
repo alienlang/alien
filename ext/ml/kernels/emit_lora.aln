@@ -1,0 +1,762 @@
+;;; ext/ml/kernels/emit_lora.aln -- Pure-Alien PTX emitter for LoRA/QLoRA linear
+;;; projection, W4 dequantization, FP16/BF16 residual split/combine, and multi-adapter
+;;; SGMV shrink/expand kernels.
+;;;
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Reproduces
+;;; RT_LORA_LINEAR_PTX and RT_LORA_SGMV_PTX from ext/ml/rt_cuda_lora.h byte-for-byte.
+
+(module emit_lora
+  (import emit_ptx_common :as c)
+  (import emit_lora_sgmv :as sg)
+  (export emit-lora-linear-ptx emit-lora-sgmv-ptx emit-lora-ptx-header)
+
+  ;; Appends the typed element load from [addr] into dst (shared by LOAD, LOAD_AT, LOAD64).
+  (def- push-lora-load-body! ((sb !strbuf) (dst str) (addr str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "    @p32 ld.global.f32 " dst ", [" addr "]; @p16 ld.global.b16 half, [" addr "];")
+            (cat "    @p16 cvt.f32.f16 " dst ", half;")
+            "    or.pred p16, p32, p16;"
+            (cat "    @!p16 ld.global.u16 bits, [" addr "]; @!p16 shl.b32 bits, bits, 16;")
+            (cat "    @!p16 mov.b32 " dst ", bits; }"))))
+
+  ;; Appends RT_LORA_LOAD(dst, row, index, ty): typed global load at row + index*elem_size.
+  (def- push-lora-load! ((sb !strbuf) (dst str) (row str) (idx str) (ty str)) -> !strbuf
+    (push-lora-load-body!
+      (sg/push-lines! sb
+        (list "  { .reg .pred p32, p16; .reg .b16 half; .reg .b32 bits; .reg .b64 pa;"
+              (cat "    setp.eq.u32 p32, " ty ", 0; setp.eq.u32 p16, " ty ", 7;")
+              (cat "    @p32 mad.wide.u32 pa, " idx ", 4, " row ";")
+              (cat "    @!p32 mad.wide.u32 pa, " idx ", 2, " row ";")))
+      dst "pa"))
+
+  ;; Appends RT_LORA_LOAD_AT(dst, addr, ty): typed global load directly from addr.
+  (def- push-lora-load-at! ((sb !strbuf) (dst str) (addr str) (ty str)) -> !strbuf
+    (push-lora-load-body!
+      (sg/push-lines! sb
+        (list "  { .reg .pred p32, p16; .reg .b16 half; .reg .b32 bits;"
+              (cat "    setp.eq.u32 p32, " ty ", 0; setp.eq.u32 p16, " ty ", 7;")))
+      dst addr))
+
+  ;; Appends RT_LORA_LOAD64(dst, row, index64, ty): typed global load with 64-bit element index.
+  (def- push-lora-load64! ((sb !strbuf) (dst str) (row str) (idx64 str) (ty str)) -> !strbuf
+    (push-lora-load-body!
+      (sg/push-lines! sb
+        (list "  { .reg .pred p32, p16; .reg .b16 half; .reg .b32 bits; .reg .u64 pa;"
+              (cat "    setp.eq.u32 p32, " ty ", 0; setp.eq.u32 p16, " ty ", 7;")
+              (cat "    @p32 shl.b64 pa, " idx64 ", 2; @!p32 shl.b64 pa, " idx64 ", 1;")
+              (cat "    add.u64 pa, " row ", pa;")))
+      dst "pa"))
+
+  ;; Appends RT_LORA_STORE(src, row, index, ty): typed global store at row + index*elem_size.
+  (def- push-lora-store! ((sb !strbuf) (src str) (row str) (idx str) (ty str)) -> !strbuf
+    (sg/push-lines! sb
+      (list "  { .reg .pred p32, p16; .reg .b16 half; .reg .b64 pa;"
+            (cat "    setp.eq.u32 p32, " ty ", 0; setp.eq.u32 p16, " ty ", 7;")
+            (cat "    @p32 mad.wide.u32 pa, " idx ", 4, " row ";")
+            (cat "    @!p32 mad.wide.u32 pa, " idx ", 2, " row ";")
+            (cat "    @p32 st.global.f32 [pa], " src ";")
+            (cat "    @p16 cvt.rn.f16.f32 half, " src "; or.pred p16, p32, p16;")
+            (cat "    @!p16 cvt.rn.bf16.f32 half, " src "; @!p32 st.global.b16 [pa], half; }"))))
+
+  ;; Appends RT_LORA_ROWS: computes 4 strided row pointers separated by 8 rows.
+  (def- push-lora-rows! ((sb !strbuf) (r0 str) (r1 str) (r2 str) (r3 str)
+                         (ptr str) (length str) (stride str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  mul.wide.u32 " r0 ", %row, " length "; shl.b64 " r0 ", " r0 ", " stride ";")
+            (cat "  add.u64 " r0 ", " r0 ", " ptr ";")
+            (cat "  mul.wide.u32 %skip_rows, " length ", 8; shl.b64 %skip_rows, %skip_rows, " stride ";")
+            (cat "  add.u64 " r1 ", " r0 ", %skip_rows; add.u64 " r2 ", " r1 ", %skip_rows;")
+            (cat "  add.u64 " r3 ", " r2 ", %skip_rows;"))))
+
+  ;; Appends RT_LORA_IF_NEEDED: early-exit retry-flag guard for FP16 range fallback kernels.
+  (def- push-lora-if-needed! ((sb !strbuf)) -> !strbuf
+    (sg/push-lines! sb
+      '("  { .reg .u64 flag; .reg .u32 value; .reg .pred absent, clear;"
+        "    ld.param.u64 flag, [p_retry]; setp.eq.u64 absent, flag, 0;"
+        "    @!absent ld.global.u32 value, [flag];"
+        "    @!absent setp.eq.u32 clear, value, 0; @absent mov.pred clear, 0;"
+        "    @clear ret; }")))
+
+  ;; Appends a warp butterfly sum reduction over deltas into acc.
+  (def- push-warp-sum! ((sb !strbuf) (acc str) (deltas (list str))) -> !strbuf
+    (if (null deltas)
+      sb
+      (push-warp-sum!
+        (sg/push-ln! sb
+          (cat "  shfl.sync.bfly.b32 %other, " acc ", " (car deltas) ", 31, -1; add.f32 "
+               acc ", " acc ", %other;"))
+        acc (cdr deltas))))
+
+  ;; Appends the prologue and dispatch of lora_project.
+  (def- push-lora-project-head! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry lora_project("
+                "  .param .u64 p_input, .param .u64 p_matrix, .param .u64 p_low,"
+                "  .param .u32 p_depth, .param .u32 p_rank, .param .u32 p_idt, .param .u32 p_mdt, .param .u32 p_transpose,"
+                "  .param .u64 p_retry)"
+                ".reqntid 128, 1, 1"
+                "{"
+                "  .reg .pred %f32, %reverse, %more, %p_fast;"
+                "  .reg .u32 %d, %r, %it, %mt, %tr, %bx, %row, %col, %j, %lane, %warps, %step, %ix, %mshift;"
+                "  .reg .u32 %p0, %p1, %p2, %p3, %q0, %q1, %q2, %q3, %t0, %t1;"
+                "  .reg .u64 %x, %a, %h, %xrow, %arow, %ptr, %moff, %mstep;"
+                "  .reg .f32 %xv, %av, %sum, %s1, %s2, %s3, %other, %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;")))
+           ((s2 !strbuf) (push-lora-if-needed! s1)))
+      (sg/push-lines! s2
+        '("  ld.param.u64 %x, [p_input]; ld.param.u64 %a, [p_matrix]; ld.param.u64 %h, [p_low];"
+          "  ld.param.u32 %d, [p_depth]; ld.param.u32 %r, [p_rank]; ld.param.u32 %it, [p_idt];"
+          "  ld.param.u32 %mt, [p_mdt]; ld.param.u32 %tr, [p_transpose];"
+          "  mov.u32 %bx, %ctaid.x; mov.u32 %lane, %tid.x;"
+          "  shr.u32 %warps, %r, 2; div.u32 %row, %bx, %warps; rem.u32 %col, %bx, %warps;"
+          "  shr.u32 %j, %lane, 5; mad.lo.u32 %col, %col, 4, %j; and.b32 %lane, %lane, 31;"
+          "  setp.eq.u32 %f32, %it, 0; selp.u32 %ix, 2, 1, %f32;"
+          "  mul.wide.u32 %xrow, %row, %d; shl.b64 %xrow, %xrow, %ix; add.u64 %xrow, %x, %xrow;"
+          "  setp.eq.u32 %f32, %mt, 0; selp.u32 %mshift, 2, 1, %f32;"
+          "  setp.ne.u32 %reverse, %tr, 0;"
+          "  mul.wide.u32 %arow, %col, %d; @%reverse cvt.u64.u32 %arow, %col;"
+          "  shl.b64 %arow, %arow, %mshift; add.u64 %arow, %a, %arow;"
+          "  mov.f32 %sum, 0f00000000;"
+          "  @%reverse bra project_generic;"
+          "  and.b32 %t0, %d, 7; setp.ne.u32 %more, %t0, 0; @%more bra project_generic;"
+          "  setp.eq.u32 %p_fast, %it, 8; setp.eq.and.u32 %p_fast, %mt, 0, %p_fast; @%p_fast bra project_bf16_f32;"
+          "  setp.eq.u32 %p_fast, %it, 8; setp.eq.and.u32 %p_fast, %mt, 8, %p_fast; @%p_fast bra project_bf16_bf16;"
+          "  setp.eq.u32 %p_fast, %it, 0; setp.eq.and.u32 %p_fast, %mt, 0, %p_fast; @%p_fast bra project_f32_f32;"
+          "  bra project_generic;"))))
+
+  ;; Appends the vectorized fast loops, generic fallback, and warp reduction of lora_project.
+  (def- push-lora-project! ((sb !strbuf)) -> !strbuf
+    (let* (((s0 !strbuf) (push-lora-project-head! sb))
+           ((s1 !strbuf)
+            (sg/push-lines! s0
+              '("project_bf16_f32:"
+                "  shl.b32 %j, %lane, 3; mad.wide.u32 %ptr, %j, 2, %xrow; mad.wide.u32 %arow, %j, 4, %arow;"
+                "  mov.f32 %s1, 0f00000000; mov.f32 %s2, 0f00000000; mov.f32 %s3, 0f00000000;"
+                "project_bf16_f32_loop:"
+                "  setp.ge.u32 %more, %j, %d; @%more bra project_v4_merge;"
+                "  ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%ptr];"
+                "  ld.global.v4.f32 {%a0,%a1,%a2,%a3}, [%arow];"
+                "  ld.global.v4.f32 {%b0,%b1,%b2,%b3}, [%arow + 16];")))
+           ((s2 !strbuf)
+            (sg/push-bf16-f32-fma2!
+              (sg/push-bf16-f32-fma2!
+                (sg/push-bf16-f32-fma2!
+                  (sg/push-bf16-f32-fma2! s1 "%p0" "%a0" "%a1" "%sum" "%s1" "%xv" t)
+                  "%p1" "%a2" "%a3" "%s2" "%s3" "%xv" t)
+                "%p2" "%b0" "%b1" "%sum" "%s1" "%xv" t)
+              "%p3" "%b2" "%b3" "%s2" "%s3" "%xv" t))
+           ((s3 !strbuf)
+            (sg/push-lines! s2
+              '("  add.u32 %j, %j, 256; add.u64 %ptr, %ptr, 512; add.u64 %arow, %arow, 1024; bra project_bf16_f32_loop;"
+                "project_bf16_bf16:"
+                "  shl.b32 %j, %lane, 3; mad.wide.u32 %ptr, %j, 2, %xrow; mad.wide.u32 %arow, %j, 2, %arow;"
+                "  mov.f32 %s1, 0f00000000; mov.f32 %s2, 0f00000000; mov.f32 %s3, 0f00000000;"
+                "project_bf16_bf16_loop:"
+                "  setp.ge.u32 %more, %j, %d; @%more bra project_v4_merge;"
+                "  ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%ptr];"
+                "  ld.global.v4.u32 {%q0,%q1,%q2,%q3}, [%arow];")))
+           ((s4 !strbuf)
+            (sg/push-bf16-bf16-fma2!
+              (sg/push-bf16-bf16-fma2!
+                (sg/push-bf16-bf16-fma2!
+                  (sg/push-bf16-bf16-fma2! s3 "%p0" "%q0" "%sum" "%s1" "%xv" "%av")
+                  "%p1" "%q1" "%s2" "%s3" "%xv" "%av")
+                "%p2" "%q2" "%sum" "%s1" "%xv" "%av")
+              "%p3" "%q3" "%s2" "%s3" "%xv" "%av"))
+           ((s5 !strbuf)
+            (sg/push-lines! s4
+              '("  add.u32 %j, %j, 256; add.u64 %ptr, %ptr, 512; add.u64 %arow, %arow, 512; bra project_bf16_bf16_loop;"
+                "project_f32_f32:"
+                "  shl.b32 %j, %lane, 2; mad.wide.u32 %ptr, %j, 4, %xrow; mad.wide.u32 %arow, %j, 4, %arow;"
+                "  mov.f32 %s1, 0f00000000; mov.f32 %s2, 0f00000000; mov.f32 %s3, 0f00000000;"
+                "project_f32_f32_loop:"
+                "  setp.ge.u32 %more, %j, %d; @%more bra project_v4_merge;"
+                "  ld.global.v4.f32 {%a0,%a1,%a2,%a3}, [%ptr];"
+                "  ld.global.v4.f32 {%b0,%b1,%b2,%b3}, [%arow];"
+                "  fma.rn.f32 %sum, %a0, %b0, %sum; fma.rn.f32 %s1, %a1, %b1, %s1;"
+                "  fma.rn.f32 %s2, %a2, %b2, %s2; fma.rn.f32 %s3, %a3, %b3, %s3;"
+                "  add.u32 %j, %j, 128; add.u64 %ptr, %ptr, 512; add.u64 %arow, %arow, 512; bra project_f32_f32_loop;"
+                "project_v4_merge:"
+                "  add.f32 %sum, %sum, %s1; add.f32 %s2, %s2, %s3; add.f32 %sum, %sum, %s2; bra project_reduce;"
+                "project_generic:"
+                "  mov.u32 %j, %lane; selp.u32 %step, %r, 1, %reverse;"
+                "  mul.wide.u32 %moff, %j, %step; shl.b64 %moff, %moff, %mshift; add.u64 %arow, %arow, %moff;"
+                "  mul.wide.u32 %mstep, %step, 32; shl.b64 %mstep, %mstep, %mshift;"
+                "project_loop:"
+                "  setp.lt.u32 %more, %j, %d; @!%more bra project_reduce;")))
+           ((s6 !strbuf) (push-lora-load-at! (push-lora-load! s5 "%xv" "%xrow" "%j" "%it") "%av" "%arow" "%mt"))
+           ((s7 !strbuf)
+            (sg/push-lines! s6
+              '("  fma.rn.f32 %sum, %xv, %av, %sum; add.u32 %j, %j, 32; add.u64 %arow, %arow, %mstep;"
+                "  bra project_loop;"
+                "project_reduce:")))
+           ((s8 !strbuf) (push-warp-sum! s7 "%sum" '("16" " 8" " 4" " 2" " 1"))))
+      (sg/push-lines! s8
+        '("  setp.eq.u32 %more, %lane, 0; @!%more ret;"
+          "  mul.wide.u32 %ptr, %row, %r; shl.b64 %ptr, %ptr, 2; add.u64 %ptr, %ptr, %h;"
+          "  mad.wide.u32 %ptr, %col, 4, %ptr; st.global.f32 [%ptr], %sum; ret;"
+          "}"))))
+
+  ;; Appends RT_LORA_STAGE_X for one row quarter of the 32x32 input tile.
+  (def- push-stage-x! ((sb !strbuf) (rowptr str) (partial str) (off str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              (list (cat "  mov.f32 %lv, 0f00000000; or.pred %invalid, " partial ", %short_d;")
+                    (cat "  @%invalid bra stage_x" off ";"))))
+           ((s2 !strbuf) (push-lora-load! s1 "%lv" rowptr "%jd" "%lt")))
+      (sg/push-lines! s2
+        (list (cat "stage_x" off ":")
+              (cat "  st.shared.f32 [%xs + " off "], %lv;")))))
+
+  ;; Appends RT_LORA_LINEAR_FMA for one unrolled K-step inside lora_linear.
+  (def- push-linear-fma! ((sb !strbuf) (xoff str) (woff str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  ld.shared.f32 %wv, [%wit + " woff "];")
+            (cat "  ld.shared.f32 %lv, [%xit + " xoff "]; fma.rn.f32 %a0, %lv, %wv, %a0;")
+            (cat "  ld.shared.f32 %lv, [%xit + 1024 + " xoff "]; fma.rn.f32 %a1, %lv, %wv, %a1;")
+            (cat "  ld.shared.f32 %lv, [%xit + 2048 + " xoff "]; fma.rn.f32 %a2, %lv, %wv, %a2;")
+            (cat "  ld.shared.f32 %lv, [%xit + 3072 + " xoff "]; fma.rn.f32 %a3, %lv, %wv, %a3;"))))
+
+  ;; Appends RT_LORA_LOW_FMA for one row quarter of the LoRA epilogue.
+  (def- push-low-fma! ((sb !strbuf) (acc str) (hr str) (partial str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  @!" partial " mad.wide.u32 %haddr, %j, 4, " hr ";")
+            (cat "  @!" partial " ld.global.f32 %lv, [%haddr];")
+            (cat "  @!" partial " fma.rn.f32 " acc ", %lv, %wv, " acc ";"))))
+
+  ;; Appends RT_LORA_WRITE for one row quarter output store of lora_linear.
+  (def- push-lora-write! ((sb !strbuf) (dst str) (acc str) (addend str) (partial str)) -> !strbuf
+    (push-lora-store!
+      (sg/push-lines! sb
+        (list (cat "  @" partial " ret;")
+              (cat "  cvt.rn.f32.f64 %lv, " acc "; fma.rn.f32 %lv, %alpha, " addend ", %lv;")))
+      "%lv" dst "%col" "%ot"))
+
+  ;; Appends the prologue and tile-staging setup of lora_linear.
+  (def- push-lora-linear-head! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry lora_linear("
+                "  .param .u64 p_input, .param .u64 p_packed, .param .u64 p_scales, .param .u64 p_zeros, .param .u64 p_low, .param .u64 p_adapter, .param .u64 p_output,"
+                "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_groups, .param .u32 p_group_shift, .param .u32 p_rank, .param .u32 p_ldt, .param .u32 p_adt, .param .u32 p_odt, .param .u32 p_transpose,"
+                "  .param .f32 p_alpha, .param .u64 p_retry)"
+                ".reqntid 256, 1, 1"
+                "{"
+                "  .shared .align 4 .b8 xtile[4096], wtile[4224];"
+                "  .reg .pred %reverse, %p32, %invalid, %short_d, %t0, %t1, %t2, %t3, %more;"
+                "  .reg .u32 %m, %n, %k, %groups, %shift, %r, %lt, %at, %ot, %tr, %depth, %cols;"
+                "  .reg .u32 %thread, %warp, %lane, %bx, %tiles, %row, %col, %row0, %col0, %j, %jd, %asize, %size;"
+                "  .reg .u32 %base_d, %wrow, %coord, %wn, %wk, %wi, %word_i, %word, %bit, %group_i;"
+                "  .reg .u32 %xbase, %wbase, %xs, %x0, %w0, %xit, %wit, %wend, %adapter_step;"
+                "  .reg .u64 %x, %w, %s, %z, %h, %a, %y, %skip_rows, %qwaddr, %saddr, %zaddr, %arow, %astep, %haddr;"
+                "  .reg .u64 %lx0, %rptr, %lh0, %lh1, %lh2, %lh3;"
+                "  .reg .f32 %alpha, %lv, %wv, %sv, %zv, %a0, %a1, %a2, %a3;"
+                "  .reg .f64 %tot0, %tot1, %tot2, %tot3, %part;")))
+           ((s2 !strbuf) (push-lora-if-needed! s1)))
+      (sg/push-lines! s2
+        '("  ld.param.u64 %x, [p_input]; ld.param.u64 %w, [p_packed];"
+          "  ld.param.u32 %m, [p_m]; ld.param.u32 %n, [p_n]; ld.param.u32 %k, [p_k];"
+          "  ld.param.u32 %lt, [p_ldt]; ld.param.u32 %tr, [p_transpose];"
+          "  setp.ne.u32 %reverse, %tr, 0;"
+          "  selp.u32 %depth, %n, %k, %reverse; selp.u32 %cols, %k, %n, %reverse;"
+          "  mov.u32 %bx, %ctaid.x; mov.u32 %thread, %tid.x;"
+          "  shr.u32 %warp, %thread, 5; and.b32 %lane, %thread, 31;"
+          "  add.u32 %tiles, %cols, 31; shr.u32 %tiles, %tiles, 5;"
+          "  div.u32 %row0, %bx, %tiles; rem.u32 %col0, %bx, %tiles;"
+          "  shl.b32 %row0, %row0, 5; shl.b32 %col0, %col0, 5;"
+          "  add.u32 %row, %row0, %warp; add.u32 %col, %col0, %lane;"
+          "  setp.eq.u32 %p32, %lt, 0; selp.u32 %size, 2, 1, %p32;"
+          "  mul.wide.u32 %lx0, %row, %depth; shl.b64 %lx0, %lx0, %size; add.u64 %lx0, %lx0, %x;"
+          "  mul.wide.u32 %skip_rows, %depth, 8; shl.b64 %skip_rows, %skip_rows, %size;"
+          "  setp.ge.u32 %t0, %row, %m;"
+          "  add.u32 %j, %row, 8; setp.ge.u32 %t1, %j, %m;"
+          "  add.u32 %j, %row, 16; setp.ge.u32 %t2, %j, %m;"
+          "  add.u32 %j, %row, 24; setp.ge.u32 %t3, %j, %m;"
+          "  mov.u32 %xbase, xtile; mov.u32 %wbase, wtile;"
+          "  mad.lo.u32 %xs, %thread, 4, %xbase; mad.lo.u32 %x0, %warp, 128, %xbase;"
+          "  mad.lo.u32 %w0, %lane, 4, %wbase;"
+          "  mov.u32 %base_d, 0;"
+          "  mov.f64 %tot0, 0d0000000000000000; mov.f64 %tot1, %tot0;"
+          "  mov.f64 %tot2, %tot0; mov.f64 %tot3, %tot0;"))))
+
+  ;; Appends the W4 tile staging and inner F64-accumulated tile MMA loop of lora_linear.
+  (def- push-lora-linear-tile! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '("linear_tile:"
+                "  add.u32 %jd, %base_d, %lane; setp.ge.u32 %short_d, %jd, %depth;"
+                "  ld.param.u32 %lt, [p_ldt];"
+                "  mov.u64 %rptr, %lx0;")))
+           ((s2 !strbuf) (push-stage-x! s1 "%rptr" "%t0" "0"))
+           ((s3 !strbuf) (push-stage-x! (sg/push-ln! s2 "  add.u64 %rptr, %rptr, %skip_rows;") "%rptr" "%t1" "1024"))
+           ((s4 !strbuf) (push-stage-x! (sg/push-ln! s3 "  add.u64 %rptr, %rptr, %skip_rows;") "%rptr" "%t2" "2048"))
+           ((s5 !strbuf) (push-stage-x! (sg/push-ln! s4 "  add.u64 %rptr, %rptr, %skip_rows;") "%rptr" "%t3" "3072"))
+           ((s6 !strbuf)
+            (sg/push-lines! s5
+              '("  ld.param.u64 %s, [p_scales]; ld.param.u64 %z, [p_zeros];"
+                "  ld.param.u32 %groups, [p_groups]; ld.param.u32 %shift, [p_group_shift];"
+                "  mov.u32 %wrow, %warp;"
+                "stage_w_loop:"
+                "  add.u32 %coord, %col0, %wrow;"
+                "  mov.u32 %wn, %coord; mov.u32 %wk, %jd;"
+                "  @%reverse add.u32 %wn, %base_d, %wrow; @%reverse mov.u32 %wk, %col;"
+                "  mad.lo.u32 %wi, %lane, 33, %wrow; @%reverse mad.lo.u32 %wi, %wrow, 33, %lane;"
+                "  mad.lo.u32 %wi, %wi, 4, %wbase;"
+                "  setp.ge.u32 %invalid, %wn, %n; setp.ge.or.u32 %invalid, %wk, %k, %invalid;"
+                "  mov.f32 %wv, 0f00000000; @%invalid bra store_w_elem;"
+                "  mul.wide.u32 %qwaddr, %wn, %k; shr.u64 %qwaddr, %qwaddr, 1; add.u64 %qwaddr, %qwaddr, %w;"
+                "  shr.u32 %word_i, %wk, 3; mad.wide.u32 %qwaddr, %word_i, 4, %qwaddr;"
+                "  ld.global.u32 %word, [%qwaddr]; and.b32 %bit, %wk, 7; shl.b32 %bit, %bit, 2;"
+                "  bfe.u32 %word, %word, %bit, 4; cvt.rn.f32.u32 %wv, %word;"
+                "  shr.u32 %group_i, %wk, %shift; cvt.u64.u32 %saddr, %group_i;"
+                "  mad.wide.u32 %saddr, %wn, %groups, %saddr; shl.b64 %saddr, %saddr, 2;"
+                "  add.u64 %zaddr, %z, %saddr; add.u64 %saddr, %s, %saddr;"
+                "  ld.global.f32 %sv, [%saddr]; ld.global.f32 %zv, [%zaddr];"
+                "  sub.rn.f32 %wv, %wv, %zv; mul.rn.f32 %wv, %wv, %sv;"
+                "store_w_elem:"
+                "  st.shared.f32 [%wi], %wv;"
+                "  add.u32 %wrow, %wrow, 8; setp.lt.u32 %more, %wrow, 32; @%more bra.uni stage_w_loop;"
+                "  bar.sync 0; mov.u32 %xit, %x0; mov.u32 %wit, %w0; add.u32 %wend, %w0, 4224;"
+                "  mov.f32 %a0, 0f00000000; mov.f32 %a1, %a0; mov.f32 %a2, %a0; mov.f32 %a3, %a0;"
+                "linear_inner:")))
+           ((s7 !strbuf)
+            (push-linear-fma!
+              (push-linear-fma!
+                (push-linear-fma!
+                  (push-linear-fma! s6 "0" "0") "4" "132") "8" "264") "12" "396")))
+      (sg/push-lines! s7
+        '("  add.u32 %xit, %xit, 16; add.u32 %wit, %wit, 528;"
+          "  setp.lt.u32 %more, %wit, %wend; @%more bra.uni linear_inner;"
+          "  cvt.f64.f32 %part, %a0; add.f64 %tot0, %tot0, %part;"
+          "  cvt.f64.f32 %part, %a1; add.f64 %tot1, %tot1, %part;"
+          "  cvt.f64.f32 %part, %a2; add.f64 %tot2, %tot2, %part;"
+          "  cvt.f64.f32 %part, %a3; add.f64 %tot3, %tot3, %part;"
+          "  bar.sync 0; add.u32 %base_d, %base_d, 32;"
+          "  setp.lt.u32 %more, %base_d, %depth; @%more bra.uni linear_tile;"))))
+
+  ;; Appends the full lora_linear kernel (head + tiled W4 contraction + LoRA epilogue).
+  (def- push-lora-linear! ((sb !strbuf)) -> !strbuf
+    (let* (((s0 !strbuf) (push-lora-linear-tile! (push-lora-linear-head! sb)))
+           ((s1 !strbuf)
+            (sg/push-lines! s0
+              '("  setp.ge.u32 %invalid, %col, %cols; @%invalid ret; @%t0 ret;"
+                "  ld.param.u64 %h, [p_low]; ld.param.u64 %a, [p_adapter]; ld.param.u64 %y, [p_output];"
+                "  ld.param.u32 %r, [p_rank]; ld.param.u32 %at, [p_adt]; ld.param.u32 %ot, [p_odt];"
+                "  ld.param.f32 %alpha, [p_alpha];")))
+           ((s2 !strbuf) (push-lora-rows! s1 "%lh0" "%lh1" "%lh2" "%lh3" "%h" "%r" "2"))
+           ((s3 !strbuf)
+            (sg/push-lines! s2
+              '("  setp.eq.u32 %p32, %at, 0; selp.u32 %asize, 2, 1, %p32;"
+                "  mul.wide.u32 %arow, %col, %r; @%reverse cvt.u64.u32 %arow, %col;"
+                "  shl.b64 %arow, %arow, %asize; add.u64 %arow, %arow, %a;"
+                "  selp.u32 %adapter_step, %k, 1, %reverse;"
+                "  cvt.u64.u32 %astep, %adapter_step; shl.b64 %astep, %astep, %asize;"
+                "  mov.u32 %j, 0;"
+                "  mov.f32 %a0, 0f00000000; mov.f32 %a1, %a0; mov.f32 %a2, %a0; mov.f32 %a3, %a0;"
+                "linear_low:")))
+           ((s4 !strbuf) (push-lora-load-at! s3 "%wv" "%arow" "%at"))
+           ((s5 !strbuf)
+            (push-low-fma!
+              (push-low-fma!
+                (push-low-fma!
+                  (push-low-fma! s4 "%a0" "%lh0" "%t0") "%a1" "%lh1" "%t1")
+                "%a2" "%lh2" "%t2")
+              "%a3" "%lh3" "%t3"))
+           ((s6 !strbuf)
+            (sg/push-lines! s5
+              '("  add.u64 %arow, %arow, %astep; add.u32 %j, %j, 1;"
+                "  setp.lt.u32 %more, %j, %r; @%more bra.uni linear_low;"
+                "  setp.eq.u32 %p32, %ot, 0; selp.u32 %size, 2, 1, %p32;")))
+           ((s7 !strbuf) (push-lora-rows! s6 "%lh0" "%lh1" "%lh2" "%lh3" "%y" "%cols" "%size"))
+           ((s8 !strbuf)
+            (push-lora-write!
+              (push-lora-write!
+                (push-lora-write!
+                  (push-lora-write! s7 "%lh0" "%tot0" "%a0" "%t0")
+                  "%lh1" "%tot1" "%a1" "%t1")
+                "%lh2" "%tot2" "%a2" "%t2")
+              "%lh3" "%tot3" "%a3" "%t3")))
+      (sg/push-lines! s8 '("  ret;" "}"))))
+
+  ;; Appends the lora_grad kernel (8-warp split-M gradient accumulation for dA and dB).
+  (def- push-lora-grad! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry lora_grad("
+                "  .param .u64 p_x, .param .u64 p_dy, .param .u64 p_h, .param .u64 p_g, .param .u64 p_da, .param .u64 p_db,"
+                "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_rank, .param .u32 p_xdtype, .param .u32 p_dydtype,"
+                "  .param .f32 p_alpha, .param .u64 p_retry)"
+                ".reqntid 256, 1, 1"
+                "{"
+                "  .shared .align 4 .b8 partials[1024];"
+                "  .reg .pred %b, %live, %p32, %more;"
+                "  .reg .u32 %m, %n, %k, %r, %xt, %yt, %dt, %cols, %thread, %lane, %warp, %bx, %col, %rr;"
+                "  .reg .u32 %ktiles, %bxt, %row, %a, %shared, %ss, %next;"
+                "  .reg .u64 %x, %dy, %h, %g, %da, %db, %left, %low, %out, %rowptr, %ptr;"
+                "  .reg .f32 %sum, %other, %lf, %rf, %alpha;")))
+           ((s2 !strbuf) (push-lora-if-needed! s1))
+           ((s3 !strbuf)
+            (sg/push-lines! s2
+              '("  ld.param.u64 %x, [p_x]; ld.param.u64 %dy, [p_dy]; ld.param.u64 %h, [p_h];"
+                "  ld.param.u64 %g, [p_g]; ld.param.u64 %da, [p_da]; ld.param.u64 %db, [p_db];"
+                "  ld.param.u32 %m, [p_m]; ld.param.u32 %n, [p_n]; ld.param.u32 %k, [p_k];"
+                "  ld.param.u32 %r, [p_rank]; ld.param.u32 %xt, [p_xdtype]; ld.param.u32 %yt, [p_dydtype];"
+                "  ld.param.f32 %alpha, [p_alpha]; mov.u32 %bx, %ctaid.x; mov.u32 %rr, %ctaid.y;"
+                "  add.u32 %ktiles, %k, 31; shr.u32 %ktiles, %ktiles, 5;"
+                "  setp.ge.u32 %b, %bx, %ktiles; sub.u32 %bxt, %bx, %ktiles; @%b mov.u32 %bx, %bxt;"
+                "  selp.u64 %left, %dy, %x, %b; selp.u64 %low, %h, %g, %b; selp.u64 %out, %db, %da, %b;"
+                "  selp.u32 %cols, %n, %k, %b; selp.u32 %dt, %yt, %xt, %b;"
+                "  mov.u32 %thread, %tid.x; and.b32 %lane, %thread, 31; shr.u32 %warp, %thread, 5;"
+                "  mad.lo.u32 %col, %bx, 32, %lane; setp.lt.u32 %live, %col, %cols;"
+                "  setp.eq.u32 %p32, %dt, 0; selp.u32 %a, 2, 1, %p32;"
+                "  mad.wide.u32 %low, %rr, 4, %low; mov.u32 %row, %warp; mov.f32 %sum, 0f00000000;"
+                "  @!%live bra grad_stage;"
+                "grad_loop:"
+                "  setp.lt.u32 %more, %row, %m; @!%more bra grad_stage;"
+                "  mul.wide.u32 %rowptr, %row, %cols; shl.b64 %rowptr, %rowptr, %a;"
+                "  add.u64 %rowptr, %rowptr, %left;")))
+           ((s4 !strbuf) (push-lora-load! s3 "%lf" "%rowptr" "%col" "%dt")))
+      (sg/push-lines! s4
+        '("  mul.wide.u32 %ptr, %row, %r; shl.b64 %ptr, %ptr, 2; add.u64 %ptr, %ptr, %low;"
+          "  ld.global.f32 %rf, [%ptr]; fma.rn.f32 %sum, %lf, %rf, %sum;"
+          "  add.u32 %row, %row, 8; bra grad_loop;"
+          "grad_stage:"
+          "  mov.u32 %shared, partials; mad.lo.u32 %ss, %thread, 4, %shared;"
+          "  st.shared.f32 [%ss], %sum; bar.sync 0;"
+          "  setp.eq.and.u32 %live, %warp, 0, %live; @!%live ret;"
+          "  add.u32 %next, %ss, 896;"
+          "grad_reduce:"
+          "  add.u32 %ss, %ss, 128; ld.shared.f32 %other, [%ss]; add.f32 %sum, %sum, %other;"
+          "  setp.lt.u32 %more, %ss, %next; @%more bra.uni grad_reduce;"
+          "  mul.rn.f32 %sum, %sum, %alpha;"
+          "  mul.wide.u32 %ptr, %rr, %cols; @%b mul.wide.u32 %ptr, %col, %r;"
+          "  shl.b64 %ptr, %ptr, 2; add.u64 %ptr, %ptr, %out;"
+          "  @!%b mad.wide.u32 %ptr, %col, 4, %ptr; @%b mad.wide.u32 %ptr, %rr, 4, %ptr;"
+          "  st.global.f32 [%ptr], %sum; ret;"
+          "}"))))
+
+  ;; Appends RT_LORA_UNPACK: unpacks two 4-bit weights from word into first/second f32 regs.
+  (def- push-lora-unpack! ((sb !strbuf) (word str) (first str) (second str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  lop3.b32 %pair, " word ", 0x000f000f, 0x64006400, 0xea;")
+            "  sub.rn.f16x2 %pair, %pair, %bias; mov.b32 {%lo,%hi}, %pair;"
+            (cat "  cvt.f32.f16 " first ", %lo; cvt.f32.f16 " second ", %hi;")
+            (cat "  sub.rn.f32 " first ", " first ", %zero; sub.rn.f32 " second ", " second ", %zero;")
+            (cat "  mul.rn.f32 " first ", " first ", %scale; mul.rn.f32 " second ", " second ", %scale;"))))
+
+  ;; Appends RT_LORA_F16_RANGE: flags nonzero values outside finite FP16 range in [%retry].
+  (def- push-f16-range! ((sb !strbuf) (val str)) -> !strbuf
+    (sg/push-lines! sb
+      (list "  { .reg .f32 mag; .reg .pred tiny, nonzero, invalid;"
+            (cat "    abs.f32 mag, " val ";")
+            "    setp.le.f32 tiny, mag, 0f33000000; setp.ne.f32 nonzero, mag, 0f00000000;"
+            "    setp.gtu.f32 invalid, mag, 0f477fe000;"
+            "    and.pred tiny, tiny, nonzero; or.pred invalid, invalid, tiny;"
+            "    @invalid red.global.or.b32 [%retry], 1; }")))
+
+  ;; Appends RT_LORA_F16_RANGE for registers %q0..%q7.
+  (def- push-f16-range-q8! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx>= k 8)
+      sb
+      (push-f16-range-q8! (push-f16-range! sb (cat "%q" (str k))) (fx+ k 1))))
+
+  ;; Appends RT_LORA_PACK for pairs (%q0,%q1)->%p0 .. (%q6,%q7)->%p3.
+  (def- push-lora-pack4! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx>= k 4)
+      sb
+      (let ((a (cat "%q" (str (fx* 2 k))))
+            (b (cat "%q" (str (fx+ 1 (fx* 2 k)))))
+            (p (cat "%p" (str k))))
+        (push-lora-pack4!
+          (sg/push-lines! sb
+            (list (cat "  @%bf cvt.rn.bf16x2.f32 " p ", " b ", " a ";")
+                  (cat "  @!%bf cvt.rn.f16x2.f32 " p ", " b ", " a ";")))
+          (fx+ k 1)))))
+
+  ;; Appends RT_LORA_NIB_F32: fast FP32 magic-bias nibble unpack from src into dst.
+  (def- push-nib-f32! ((sb !strbuf) (src str) (dst str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  lop3.b32 %pair, " src ", 0x0000000f, 0x4b000000, 0xea;")
+            (cat "  mov.b32 " dst ", %pair; sub.rn.f32 " dst ", " dst ", 0f4b000000;")
+            (cat "  sub.rn.f32 " dst ", " dst ", %zero; mul.rn.f32 " dst ", " dst ", %scale;"))))
+
+  ;; Appends the 4 packed bf16x2 pairs of the fast W4 dequant path.
+  (def- push-dequant-fast-nibs! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx>= k 4)
+      sb
+      (let* ((sh0 (fx* k 8))
+             (sh1 (fx+ sh0 4))
+             (even (fx= (fxand k 1) 0))
+             (qa (if even "%q0" "%q2"))
+             (qb (if even "%q1" "%q3"))
+             ((s1 !strbuf) (if (fx= sh0 0) sb (sg/push-ln! sb (cat "  shr.u32 %w1, %word, " (str sh0) ";"))))
+             ((s2 !strbuf) (push-nib-f32! s1 (if (fx= sh0 0) "%word" "%w1") qa))
+             ((s3 !strbuf) (sg/push-ln! s2 (cat "  shr.u32 %w1, %word, " (str sh1) ";")))
+             ((s4 !strbuf) (push-nib-f32! s3 "%w1" qb))
+             ((s5 !strbuf) (sg/push-ln! s4 (cat "  cvt.rn.bf16x2.f32 %p" (str k) ", " qb ", " qa ";"))))
+        (push-dequant-fast-nibs! s5 (fx+ k 1)))))
+
+  ;; Appends the alien_w4_dequant_to_bf16 kernel (generic f16/bf16 + fast flat bf16 path).
+  (def- push-lora-dequant! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry alien_w4_dequant_to_bf16("
+                "  .param .u64 p_w, .param .u64 p_s, .param .u64 p_z, .param .u64 p_dst,"
+                "  .param .u64 p_count, .param .u32 p_pitch, .param .u32 p_groups,"
+                "  .param .u32 p_shift, .param .u32 p_dtype, .param .u64 p_retry)"
+                ".reqntid 256, 1, 1"
+                "{"
+                "  .reg .pred %done,%flat,%bf,%fast; .reg .b16 %lo,%hi;"
+                "  .reg .b32 %pitch,%groups,%shift,%dtype,%block,%lane,%blocks;"
+                "  .reg .b32 %word,%w1,%w2,%w3,%bias,%pair,%p0,%p1,%p2,%p3;"
+                "  .reg .u64 %count,%i,%step,%gi,%row,%col,%p64,%g64;"
+                "  .reg .b64 %w,%s,%z,%dst,%pa,%ps,%pz,%retry;"
+                "  .reg .f32 %scale,%zero,%q0,%q1,%q2,%q3,%q4,%q5,%q6,%q7;"
+                "  ld.param.u64 %count, [p_count]; ld.param.u32 %pitch, [p_pitch];"
+                "  ld.param.u32 %groups, [p_groups]; ld.param.u32 %shift, [p_shift];"
+                "  ld.param.u32 %dtype, [p_dtype]; setp.eq.u32 %bf, %dtype, 8;"
+                "  mov.u32 %block, %ctaid.x; mov.u32 %lane, %tid.x; mov.u32 %blocks, %nctaid.x;"
+                "  cvt.u64.u32 %i, %lane; mad.wide.u32 %i, %block, 256, %i; mul.wide.u32 %step, %blocks, 256;"
+                "  ld.param.u64 %w, [p_w]; ld.param.u64 %s, [p_s];"
+                "  ld.param.u64 %z, [p_z]; ld.param.u64 %dst, [p_dst];"
+                "  setp.eq.u32 %flat, %pitch, 0; and.pred %fast, %bf, %flat; @%fast bra dequant_fast;"
+                "  @!%bf ld.param.u64 %retry, [p_retry];"
+                "  cvt.u64.u32 %p64, %pitch; cvt.u64.u32 %g64, %groups;"
+                "  mov.b32 %bias, 0x64006400;"
+                "dequant_loop:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;"
+                "  shl.b64 %pa, %i, 2; add.u64 %pa, %w, %pa; ld.global.cs.u32 %word, [%pa];"
+                "  shr.u64 %gi, %i, %shift; @%flat bra dequant_meta;"
+                "  div.u64 %row, %i, %p64; mul.lo.u64 %col, %row, %p64; sub.u64 %col, %i, %col; shr.u64 %col, %col, %shift;"
+                "  mad.lo.u64 %gi, %row, %g64, %col;"
+                "dequant_meta:"
+                "  shl.b64 %ps, %gi, 2; add.u64 %pz, %z, %ps; add.u64 %ps, %s, %ps;"
+                "  ld.global.nc.f32 %scale, [%ps]; ld.global.nc.f32 %zero, [%pz];"
+                "  shr.u32 %w1, %word, 4; shr.u32 %w2, %word, 8; shr.u32 %w3, %word, 12;")))
+           ((s2 !strbuf)
+            (push-lora-unpack!
+              (push-lora-unpack!
+                (push-lora-unpack!
+                  (push-lora-unpack! s1 "%word" "%q0" "%q4") "%w1" "%q1" "%q5")
+                "%w2" "%q2" "%q6")
+              "%w3" "%q3" "%q7"))
+           ((s3 !strbuf) (push-f16-range-q8! (sg/push-ln! s2 "  @%bf bra dequant_store;") 0))
+           ((s4 !strbuf) (push-lora-pack4! (sg/push-ln! s3 "dequant_store:") 0))
+           ((s5 !strbuf)
+            (sg/push-lines! s4
+              '("  shl.b64 %pa, %i, 4; add.u64 %pa, %dst, %pa; st.global.cs.v4.b32 [%pa], {%p0,%p1,%p2,%p3};"
+                "  add.u64 %i, %i, %step; bra dequant_loop;"
+                "dequant_fast:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;"
+                "  shl.b64 %pa, %i, 2; add.u64 %pa, %w, %pa; ld.global.cs.u32 %word, [%pa];"
+                "  shr.u64 %gi, %i, %shift; shl.b64 %ps, %gi, 2; add.u64 %pz, %z, %ps; add.u64 %ps, %s, %ps;"
+                "  ld.global.nc.f32 %scale, [%ps]; ld.global.nc.f32 %zero, [%pz];"
+                "  shl.b64 %pa, %i, 4; add.u64 %pa, %dst, %pa;")))
+           ((s6 !strbuf) (push-dequant-fast-nibs! s5 0)))
+      (sg/push-lines! s6
+        '("  st.global.cs.v4.b32 [%pa], {%p0,%p1,%p2,%p3};"
+          "  add.u64 %i, %i, %step; bra dequant_fast;"
+          "}"))))
+
+  ;; Appends RT_LORA_COMPONENT_INDEX: computes (%idx, %stride) for split/combine layouts.
+  (def- push-comp-idx! ((sb !strbuf)) -> !strbuf
+    (sg/push-lines! sb
+      '("  { .reg .pred flat; .reg .u32 shift; .reg .u64 row, skip, w64;"
+        "    mov.u64 %idx, %i; mov.u64 %stride, %count;"
+        "    setp.eq.u32 flat, %width, 0; @flat bra component_indexed;"
+        "    bfind.u32 shift, %width; shr.u64 row, %i, shift;"
+        "    cvt.u64.u32 w64, %width; shl.b64 skip, w64, 1;"
+        "    mad.lo.u64 %idx, row, skip, %i;"
+        "    mov.u64 %stride, w64;"
+        "component_indexed: }")))
+
+  ;; Appends one scalar residual subtraction + component store step of lora_split.
+  (def- push-split-res-scalar! ((sb !strbuf)) -> !strbuf
+    (sg/push-lines! sb
+      '("  @%bf cvt.u32.u16 %bits, %half; @%bf shl.b32 %bits, %bits, 16;"
+        "  @%bf mov.b32 %rounded, %bits; @!%bf cvt.f32.f16 %rounded, %half;"
+        "  testp.finite.f32 %finite, %rounded;"
+        "  @%finite sub.rn.f32 %value, %value, %rounded; @!%finite mov.f32 %value, 0f00000000;"
+        "  mul.rn.f32 %value, %value, %scale;"
+        "  @%bf cvt.rn.bf16.f32 %half, %value; @!%bf cvt.rn.f16.f32 %half, %value;")))
+
+  ;; Appends RT_LORA_SPLIT_RES_BF2 for one packed bf16x2 pair.
+  (def- push-split-res-bf2! ((sb !strbuf) (vlo str) (vhi str) (preg str)) -> !strbuf
+    (sg/push-lines! sb
+      (list (cat "  shl.b32 %bits, " preg ", 16; mov.b32 %rounded, %bits; testp.finite.f32 %finite, %rounded;")
+            (cat "  @%finite sub.rn.f32 " vlo ", " vlo ", %rounded; @!%finite mov.f32 " vlo ", 0f00000000;")
+            (cat "  and.b32 %bits, " preg ", 0xffff0000; mov.b32 %rounded, %bits; testp.finite.f32 %finite, %rounded;")
+            (cat "  @%finite sub.rn.f32 " vhi ", " vhi ", %rounded; @!%finite mov.f32 " vhi ", 0f00000000;"))))
+
+  ;; Appends the lora_split kernel (scalar f16/bf16 + vectorized bf16 v4 path).
+  (def- push-lora-split! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry lora_split("
+                "  .param .u64 p_src, .param .u64 p_dst, .param .u64 p_count, .param .u32 p_width,"
+                "  .param .u32 p_input, .param .u32 p_output, .param .u32 p_residual, .param .f32 p_scale,"
+                "  .param .u64 p_retry)"
+                ".reqntid 256, 1, 1"
+                "{"
+                "  .reg .pred %done,%bf,%hi_only,%finite,%v4ok; .reg .b16 %half;"
+                "  .reg .u32 %width,%input,%output,%residual,%block,%lane,%blocks,%bits,%rem;"
+                "  .reg .b32 %p0,%p1;"
+                "  .reg .u64 %count,%stride,%i,%i4,%idx,%gstep,%src,%dst,%ptr,%step,%retry;"
+                "  .reg .f32 %value,%rounded,%scale,%v0,%v1,%v2,%v3;"
+                "  ld.param.u64 %count, [p_count]; ld.param.u32 %width, [p_width];"
+                "  ld.param.u32 %input, [p_input]; ld.param.u32 %output, [p_output];"
+                "  ld.param.u32 %residual, [p_residual]; ld.param.f32 %scale, [p_scale];"
+                "  mov.u32 %block, %ctaid.x; mov.u32 %lane, %tid.x; mov.u32 %blocks, %nctaid.x;"
+                "  cvt.u64.u32 %i, %lane; mad.wide.u32 %i, %block, 256, %i; mul.wide.u32 %gstep, %blocks, 256;"
+                "  ld.param.u64 %src, [p_src]; ld.param.u64 %dst, [p_dst];"
+                "  setp.eq.u32 %bf, %output, 8; setp.eq.u32 %hi_only, %residual, 0;"
+                "  cvt.u32.u64 %rem, %count; and.b32 %rem, %rem, 3;"
+                "  setp.eq.u32 %v4ok, %input, 0; and.pred %v4ok, %v4ok, %bf; setp.eq.and.u32 %v4ok, %rem, 0, %v4ok;"
+                "  and.b32 %rem, %width, 3; setp.eq.and.u32 %v4ok, %rem, 0, %v4ok;"
+                "  @%v4ok bra split_v4_init;"
+                "  @!%bf ld.param.u64 %retry, [p_retry];"
+                "split_loop:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;")))
+           ((s2 !strbuf) (push-lora-load64! s1 "%value" "%src" "%i" "%input"))
+           ((s3 !strbuf) (push-f16-range! (sg/push-ln! s2 "  @%bf bra split_store;") "%value"))
+           ((s4 !strbuf) (push-comp-idx! (sg/push-ln! s3 "split_store:")))
+           ((s5 !strbuf)
+            (sg/push-lines! s4
+              '("  shl.b64 %ptr, %idx, 1; add.u64 %ptr, %dst, %ptr;"
+                "  @%bf cvt.rn.bf16.f32 %half, %value; @!%bf cvt.rn.f16.f32 %half, %value;"
+                "  st.global.b16 [%ptr], %half; @%hi_only bra split_next;"
+                "  shl.b64 %step, %stride, 1; add.u64 %ptr, %ptr, %step;")))
+           ((s6 !strbuf) (push-split-res-scalar! s5))
+           ((s7 !strbuf) (push-split-res-scalar! (sg/push-ln! s6 "  st.global.b16 [%ptr], %half; add.u64 %ptr, %ptr, %step;")))
+           ((s8 !strbuf)
+            (sg/push-lines! s7
+              '("  st.global.b16 [%ptr], %half;"
+                "split_next:"
+                "  add.u64 %i, %i, %gstep; bra split_loop;"
+                "split_v4_init:"
+                "  shl.b64 %i, %i, 2; shl.b64 %gstep, %gstep, 2;"
+                "split_v4_loop:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;"
+                "  shl.b64 %ptr, %i, 2; add.u64 %ptr, %src, %ptr; ld.global.v4.f32 {%v0,%v1,%v2,%v3}, [%ptr];")))
+           ((s9 !strbuf) (push-comp-idx! s8))
+           ((s10 !strbuf)
+            (sg/push-lines! s9
+              '("  shl.b64 %ptr, %idx, 1; add.u64 %ptr, %dst, %ptr;"
+                "  cvt.rn.bf16x2.f32 %p0, %v1, %v0; cvt.rn.bf16x2.f32 %p1, %v3, %v2;"
+                "  st.global.v2.u32 [%ptr], {%p0,%p1}; @%hi_only bra split_v4_next;"
+                "  shl.b64 %step, %stride, 1; add.u64 %ptr, %ptr, %step;")))
+           ((s11 !strbuf) (push-split-res-bf2! (push-split-res-bf2! s10 "%v0" "%v1" "%p0") "%v2" "%v3" "%p1"))
+           ((s12 !strbuf)
+            (sg/push-lines! s11
+              '("  cvt.rn.bf16x2.f32 %p0, %v1, %v0; cvt.rn.bf16x2.f32 %p1, %v3, %v2;"
+                "  st.global.v2.u32 [%ptr], {%p0,%p1}; add.u64 %ptr, %ptr, %step;")))
+           ((s13 !strbuf) (push-split-res-bf2! (push-split-res-bf2! s12 "%v0" "%v1" "%p0") "%v2" "%v3" "%p1")))
+      (sg/push-lines! s13
+        '("  cvt.rn.bf16x2.f32 %p0, %v1, %v0; cvt.rn.bf16x2.f32 %p1, %v3, %v2;"
+          "  st.global.v2.u32 [%ptr], {%p0,%p1};"
+          "split_v4_next:"
+          "  add.u64 %i, %i, %gstep; bra split_v4_loop;"
+          "}"))))
+
+  ;; Appends lora_combine and lora_check_f16 kernels.
+  (def- push-lora-combine-and-check! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (sg/push-lines! sb
+              '(".visible .entry lora_combine("
+                "  .param .u64 p_src, .param .u64 p_dst, .param .u64 p_count, .param .u32 p_width,"
+                "  .param .f32 p_scale, .param .f32 p_alpha)"
+                ".reqntid 256, 1, 1"
+                "{"
+                "  .reg .pred %done,%v4ok; .reg .u32 %width,%block,%lane,%blocks,%rem;"
+                "  .reg .u64 %count,%stride,%i,%idx,%gstep,%src,%dst,%ptr,%step;"
+                "  .reg .f32 %hi,%mid,%lo,%scale,%alpha,%h0,%h1,%h2,%h3,%m0,%m1,%m2,%m3,%l0,%l1,%l2,%l3;"
+                "  ld.param.u64 %count, [p_count]; ld.param.u32 %width, [p_width];"
+                "  ld.param.f32 %scale, [p_scale]; ld.param.f32 %alpha, [p_alpha];"
+                "  mov.u32 %block, %ctaid.x; mov.u32 %lane, %tid.x; mov.u32 %blocks, %nctaid.x;"
+                "  cvt.u64.u32 %i, %lane; mad.wide.u32 %i, %block, 256, %i; mul.wide.u32 %gstep, %blocks, 256;"
+                "  ld.param.u64 %src, [p_src]; ld.param.u64 %dst, [p_dst];"
+                "  cvt.u32.u64 %rem, %count; or.b32 %rem, %rem, %width; and.b32 %rem, %rem, 3;"
+                "  setp.eq.u32 %v4ok, %rem, 0; @%v4ok bra combine_v4_init;"
+                "combine_loop:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;")))
+           ((s2 !strbuf) (push-comp-idx! s1))
+           ((s3 !strbuf)
+            (sg/push-lines! s2
+              '("  shl.b64 %ptr, %idx, 2; add.u64 %ptr, %src, %ptr; shl.b64 %step, %stride, 2;"
+                "  ld.global.f32 %hi, [%ptr]; add.u64 %ptr, %ptr, %step;"
+                "  ld.global.f32 %mid, [%ptr]; add.u64 %ptr, %ptr, %step; ld.global.f32 %lo, [%ptr];"
+                "  fma.rn.f32 %mid, %lo, %scale, %mid; fma.rn.f32 %hi, %mid, %scale, %hi;"
+                "  mul.rn.f32 %hi, %hi, %alpha; shl.b64 %ptr, %i, 2; add.u64 %ptr, %dst, %ptr;"
+                "  st.global.f32 [%ptr], %hi;"
+                "  add.u64 %i, %i, %gstep; bra combine_loop;"
+                "combine_v4_init:"
+                "  shl.b64 %i, %i, 2; shl.b64 %gstep, %gstep, 2;"
+                "combine_v4_loop:"
+                "  setp.ge.u64 %done, %i, %count; @%done ret;")))
+           ((s4 !strbuf) (push-comp-idx! s3)))
+      (sg/push-lines! s4
+        '("  shl.b64 %ptr, %idx, 2; add.u64 %ptr, %src, %ptr; shl.b64 %step, %stride, 2;"
+          "  ld.global.v4.f32 {%h0,%h1,%h2,%h3}, [%ptr]; add.u64 %ptr, %ptr, %step;"
+          "  ld.global.v4.f32 {%m0,%m1,%m2,%m3}, [%ptr]; add.u64 %ptr, %ptr, %step;"
+          "  ld.global.v4.f32 {%l0,%l1,%l2,%l3}, [%ptr];"
+          "  fma.rn.f32 %m0, %l0, %scale, %m0; fma.rn.f32 %m1, %l1, %scale, %m1;"
+          "  fma.rn.f32 %m2, %l2, %scale, %m2; fma.rn.f32 %m3, %l3, %scale, %m3;"
+          "  fma.rn.f32 %h0, %m0, %scale, %h0; fma.rn.f32 %h1, %m1, %scale, %h1;"
+          "  fma.rn.f32 %h2, %m2, %scale, %h2; fma.rn.f32 %h3, %m3, %scale, %h3;"
+          "  mul.rn.f32 %h0, %h0, %alpha; mul.rn.f32 %h1, %h1, %alpha;"
+          "  mul.rn.f32 %h2, %h2, %alpha; mul.rn.f32 %h3, %h3, %alpha;"
+          "  shl.b64 %ptr, %i, 2; add.u64 %ptr, %dst, %ptr;"
+          "  st.global.v4.f32 [%ptr], {%h0,%h1,%h2,%h3};"
+          "  add.u64 %i, %i, %gstep; bra combine_v4_loop;"
+          "}"
+          ".visible .entry lora_check_f16(.param .u64 p_y, .param .u64 p_retry, .param .u64 p_count)"
+          ".reqntid 256, 1, 1"
+          "{"
+          "  .reg .pred %done,%nonfinite; .reg .b32 %block,%lane,%blocks,%bits;"
+          "  .reg .b64 %y,%retry,%count,%i,%step,%ptr;"
+          "  ld.param.u64 %y, [p_y]; ld.param.u64 %retry, [p_retry]; ld.param.u64 %count, [p_count];"
+          "  mov.u32 %block, %ctaid.x; mov.u32 %lane, %tid.x; mov.u32 %blocks, %nctaid.x;"
+          "  cvt.u64.u32 %i, %lane; mad.wide.u32 %i, %block, 256, %i; mul.wide.u32 %step, %blocks, 256;"
+          "check_loop:"
+          "  setp.ge.u64 %done, %i, %count; @%done ret;"
+          "  shl.b64 %ptr, %i, 1; add.u64 %ptr, %ptr, %y; ld.global.u16 %bits, [%ptr];"
+          "  and.b32 %bits, %bits, 0x7c00; setp.eq.u32 %nonfinite, %bits, 0x7c00;"
+          "  @%nonfinite red.global.or.b32 [%retry], 1; @%nonfinite ret;"
+          "  add.u64 %i, %i, %step; bra check_loop;"
+          "}"))))
+
+  ;; Emits the complete RT_LORA_LINEAR_PTX module (7 LoRA/QLoRA linear kernels).
+  (def emit-lora-linear-ptx () -> str
+    (let* (((s0 !strbuf) (strbuf-new 49152))
+           ((s1 !strbuf) (sg/push-lines! s0 '(".version 7.0" ".target sm_80" ".address_size 64")))
+           ((s2 !strbuf) (push-lora-project! s1))
+           ((s3 !strbuf) (push-lora-linear! s2))
+           ((s4 !strbuf) (push-lora-grad! s3))
+           ((s5 !strbuf) (push-lora-dequant! s4))
+           ((s6 !strbuf) (push-lora-split! s5))
+           ((s7 !strbuf) (push-lora-combine-and-check! s6)))
+      (strbuf-to-str s7)))
+
+  ;; Emits the complete RT_LORA_SGMV_PTX module (delegated to emit_lora_sgmv).
+  (def emit-lora-sgmv-ptx () -> str
+    (sg/emit-lora-sgmv-ptx))
+
+  ;; Emits the C11 overlay header defining RT_LORA_LINEAR_PTX and RT_LORA_SGMV_PTX.
+  (def emit-lora-ptx-header () -> str
+    (let* ((lin (emit-lora-linear-ptx))
+           (sgmv (emit-lora-sgmv-ptx))
+           ((s0 !strbuf) (strbuf-new 80000))
+           ((s1 !strbuf)
+            (sg/push-lines! s0
+              '("/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_lora.aln. */"
+                "#ifndef ALIEN_ML_RT_CUDA_LORA_PTX_H"
+                "#define ALIEN_ML_RT_CUDA_LORA_PTX_H"
+                "")))
+           ((s2 !strbuf) (c/push-c-ptx-array! s1 "RT_LORA_LINEAR_PTX" lin))
+           ((s3 !strbuf) (sg/push-ln! s2 ""))
+           ((s4 !strbuf) (c/push-c-ptx-array! s3 "RT_LORA_SGMV_PTX" sgmv))
+           ((s5 !strbuf)
+            (sg/push-lines! s4
+              '(""
+                "#endif /* ALIEN_ML_RT_CUDA_LORA_PTX_H */"))))
+      (strbuf-to-str s5))))

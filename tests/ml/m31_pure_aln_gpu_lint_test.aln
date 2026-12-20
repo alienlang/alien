@@ -1,0 +1,523 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m31_pure_aln_gpu_lint_test.aln -- Unit & adversarial negative tests for check-pure-aln-gpu.aln.
+;;;
+;;; Verifies all Phase 1 enforcement rules from docs/ALIEN-PURE-ALN-GPU-DESIGN.md Section 5.2
+;;; including C11 Phase 1-3/6 literal decoding, One-Reader (try-parse-lisp) .aln anti-smuggling,
+;;; raw PTX literal caps, directory-wide encoded payload caps, binary magic bans, fail-closed
+;;; filesystem/symlink/EACCES handling, manifest overflow checks, and --base-manifest freeze.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Reports a failed assertion and aborts.
+(def- check! ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "m31_pure_aln_gpu_lint_test: FAILED: " lbl))))
+
+;; Runs check-pure-aln-gpu.aln with given args; returns #(exit-code stdout stderr).
+(def- run-lint ((args (list str))) -> (vec any) (!fs-ro !exec !try)
+  (let* ((ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (argv (append (list ar "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln") args)))
+    (sh/exec-cmd argv "")))
+
+;; Repeats string s n times using O(N) !strbuf.
+(def- repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Returns s repeated n times.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-str-loop s n (strbuf-new (fx* n (len s)))))
+
+;; Creates a clean minimal synthetic repository under dir with one frozen PTX header and valid manifest.
+(def- make-clean-fixture ((dir str)) -> str (!fs !fs-ro !try)
+  (sh/mkdir-p (sh/path-join dir "ext/ml/kernels"))
+  (sh/mkdir-p (sh/path-join dir "tools/scripts"))
+  (let ((mf (sh/path-join dir "tools/scripts/ptx_retirement_manifest.sexp"))
+        (h1 (sh/path-join dir "ext/ml/rt_sample.h"))
+        (k1 (sh/path-join dir "ext/ml/kernels/emit_sample.aln"))
+        (abi (sh/path-join dir "ext/ml/rt_dlpack.h")))
+    (sh/write-atomic (sh/path-join dir "Makefile") "# fixture\n" 420)
+    (sh/write-atomic h1 "static const char P[] = \".version 7.0\\n.visible .entry k0() { ret; }\\n\";\n" 420)
+    (sh/write-atomic k1 ";; clean pure emitter with |quoted \"sym\"| and #\\\" char\n(def f () -> str \"ok\")\n" 420)
+    (sh/write-atomic abi "/* small abi header */\n" 420)
+    (sh/write-atomic mf
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n")
+      420)
+    mf))
+
+;; Verifies running check-pure-aln-gpu.aln with args exits non-zero and prints tag to stderr.
+(def- assert-args-fail! ((lbl str) (args (list str)) (tag str)) -> bool (!fs-ro !exec !try)
+  (let* ((r (run-lint args))
+         (code (at r 0))
+         (err (at r 2)))
+    (check! (cat lbl " (exit=" (str code) ", err=" err ")")
+            (and (not (fx= code 0)) (s/contains err tag)))))
+
+;; Verifies running check-pure-aln-gpu.aln on dir fails with non-zero exit and expected tag.
+(def- assert-fails-with! ((lbl str) (dir str) (mf str) (tag str)) -> bool (!fs-ro !exec !try)
+  (assert-args-fail! lbl (list "--root" dir "--manifest" mf "--check") tag))
+
+;; Verifies running check-pure-aln-gpu.aln on dir exits 0.
+(def- assert-passes! ((lbl str) (dir str) (mf str)) -> bool (!fs-ro !exec !try)
+  (let ((r (run-lint (list "--root" dir "--manifest" mf "--check"))))
+    (check! (cat lbl " (exit=" (str (at r 0)) ", err=" (at r 2) ")") (fx= (at r 0) 0))))
+
+;; Builds a synthetic ELF header payload containing raw bytes \x7fELF.
+(def- elf-magic-payload () -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 8) 127)
+          69)
+        76)
+      70)))
+
+;; Tests core clean fixture and original 8 negative regression cases.
+(def- test-core-fixtures! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((d1 (sh/path-join base "f1_clean"))
+         (mf1 (make-clean-fixture d1)))
+    (assert-passes! "clean fixture passes" d1 mf1))
+  (let* ((d2 (sh/path-join base "f2_unlisted"))
+         (mf2 (make-clean-fixture d2)))
+    (sh/write-atomic (sh/path-join d2 "ext/ml/rt_rogue.h")
+                     "static const char X[] = \".version 7.0\\n\";\n" 420)
+    (assert-fails-with! "unlisted PTX rejected" d2 mf2 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d3 (sh/path-join base "f3_growth"))
+         (mf3 (make-clean-fixture d3)))
+    (sh/write-atomic (sh/path-join d3 "ext/ml/rt_sample.h")
+                     "static const char P[] = \".version 7.0\\n.visible .entry k0() { nop; ret; }\\n\";\n" 420)
+    (assert-fails-with! "PTX growth rejected" d3 mf3 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d4 (sh/path-join base "f4_stale"))
+         (mf4 (make-clean-fixture d4)))
+    (sh/write-atomic (sh/path-join d4 "ext/ml/rt_sample.h") "/* retired */\n" 420)
+    (assert-fails-with! "stale manifest entry rejected" d4 mf4 "[PURE-GPU-MANIFEST-SYNC]"))
+  (let* ((d5 (sh/path-join base "f5_new_cu"))
+         (mf5 (make-clean-fixture d5)))
+    (sh/write-atomic (sh/path-join d5 "ext/ml/rogue.cu") "__global__ void k() {}\n" 420)
+    (assert-fails-with! "new .cu rejected" d5 mf5 "[PURE-GPU-NO-NEW-CU]"))
+  (let* ((d6 (sh/path-join base "f6_ext_py"))
+         (mf6 (make-clean-fixture d6)))
+    (sh/write-atomic (sh/path-join d6 "ext/ml/gen.py") "print('hi')\n" 420)
+    (assert-fails-with! "ext/ml .py rejected" d6 mf6 "[PURE-GPU-NO-PY-GEN]"))
+  (let* ((d7 (sh/path-join base "f7_blob"))
+         (mf7 (make-clean-fixture d7)))
+    (sh/write-atomic (sh/path-join d7 "ext/ml/kernel.ptx") ".version 7.0\n" 420)
+    (assert-fails-with! "raw .ptx blob rejected" d7 mf7 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d8 (sh/path-join base "f8_smuggle"))
+         (mf8 (make-clean-fixture d8)))
+    (sh/write-atomic (sh/path-join d8 "ext/ml/kernels/emit_bad.aln")
+                     (cat "(def blob () -> str \"" (repeat-str "A" 4200) "\")\n") 420)
+    (assert-fails-with! "oversized kernel literal rejected" d8 mf8 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d9 (sh/path-join base "f9_abi_cap"))
+         (mf9 (make-clean-fixture d9)))
+    (sh/write-atomic (sh/path-join d9 "ext/ml/rt_dlpack.h") (repeat-str "/* x */\n" 170) 420)
+    (assert-fails-with! "rt_dlpack.h cap rejected" d9 mf9 "[PURE-GPU-DRV-CAP]"))
+  t)
+
+;; Tests C11 Phase 1-3/6 decoding, unrelated non-PTX string immunity, nested dirs, and .aln anti-smuggling.
+(def- test-c11-and-aln-smuggling! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  ;; 10. Multi-line Alien string literal (> 4096 B across lines) fails closed
+  (let* ((d10 (sh/path-join base "f10_multiline_aln"))
+         (mf10 (make-clean-fixture d10)))
+    (sh/write-atomic (sh/path-join d10 "ext/ml/kernels/emit_ml.aln")
+                     (cat "(def blob () -> str \"" (repeat-str "hello world line\n" 260) "\")\n") 420)
+    (assert-fails-with! "multi-line .aln literal >4096 B rejected" d10 mf10 "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 11. Malformed .aln file fails closed with [PURE-GPU-PARSE]
+  (let* ((d11 (sh/path-join base "f11_parse_err"))
+         (mf11 (make-clean-fixture d11)))
+    (sh/write-atomic (sh/path-join d11 "ext/ml/kernels/broken.aln") "(def broken () -> i64 (+ 1 2\n" 420)
+    (assert-fails-with! "malformed .aln rejected" d11 mf11 "[PURE-GPU-PARSE]"))
+  ;; 12. C11 split adjacent literals fail closed
+  (let* ((d12 (sh/path-join base "f12_c11_split"))
+         (mf12 (make-clean-fixture d12)))
+    (sh/write-atomic (sh/path-join d12 "ext/ml/rt_split.h")
+                     "static const char S[] = \".\" /* splice */ \"version 8.0\\n\" \".visible \" \".entry k() { ret; }\\n\";\n"
+                     420)
+    (assert-fails-with! "C11 split adjacent literals rejected" d12 mf12 "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 13. C11 octal/hex escapes + line splice + plain .entry fail closed
+  (let* ((d13 (sh/path-join base "f13_c11_esc"))
+         (mf13 (make-clean-fixture d13)))
+    (sh/write-atomic (sh/path-join d13 "ext/ml/rt_esc.h")
+                     "static const char S[] = \"\\056ent\\\nry k_plain() { ret; }\\n\";\n" 420)
+    (assert-fails-with! "C11 octal escape + splice plain .entry rejected" d13 mf13 "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d13b (sh/path-join base "f13b_c11_hex"))
+         (mf13b (make-clean-fixture d13b)))
+    (sh/write-atomic (sh/path-join d13b "ext/ml/rt_hex.h")
+                     "static const char S[] = \"\\x2e\" \"version 8.0\\n\";\n" 420)
+    (assert-fails-with! "C11 hex escape + adjacent split .version rejected" d13b mf13b "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 14. Unrelated non-PTX C string literal added to frozen PTX header PASSES
+  (let* ((d14 (sh/path-join base "f14_nonptx_str_ok"))
+         (mf14 (make-clean-fixture d14)))
+    (sh/write-atomic (sh/path-join d14 "ext/ml/rt_sample.h")
+                     (cat "static const char P[] = \".version 7.0\\n.visible .entry k0() { ret; }\\n\";\n"
+                          "static const char ERR[] = \"CUDA launch failed: invalid configuration parameters\";\n")
+                     420)
+    (assert-passes! "unrelated non-PTX C string literal does not count" d14 mf14))
+  ;; 15. Nested subdirectory PTX header (ext/ml/serve/rogue_ptx.h) fails closed
+  (let* ((d15 (sh/path-join base "f15_nested_ptx"))
+         (mf15 (make-clean-fixture d15)))
+    (sh/mkdir-p (sh/path-join d15 "ext/ml/serve"))
+    (sh/write-atomic (sh/path-join d15 "ext/ml/serve/rogue_ptx.h")
+                     "static const char R[] = \".version 8.0\\n.entry sneak() { ret; }\\n\";\n" 420)
+    (assert-fails-with! "nested subdirectory PTX header rejected" d15 mf15 "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 16. New .aln file exceeding 16 KiB raw PTX literal bytes fails closed
+  (let* ((d16 (sh/path-join base "f16_aln_ptx_16k"))
+         (mf16 (make-clean-fixture d16)))
+    (sh/write-atomic (sh/path-join d16 "ext/ml/kernels/emit_big_ptx.aln")
+                     (cat "(def ptx-lines () -> (list str)\n  (list\n"
+                          (repeat-str "    \"  add.u32 %r1, %r2, %r3; ld.global.u32 %r4, [%rd0];\"\n" 340)
+                          "  ))\n")
+                     420)
+    (assert-fails-with! "unlisted .aln > 16 KiB raw PTX rejected" d16 mf16 "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 17. Multi-file aggregate > 8192 B hex smuggling across ext/ml/kernels/*.aln fails closed
+  (let* ((d17 (sh/path-join base "f17_agg_hex"))
+         (mf17 (make-clean-fixture d17))
+         (hex3k (repeat-str "deadbeef" 384)))
+    (sh/write-atomic (sh/path-join d17 "ext/ml/kernels/a.aln") (cat "(def h1 () -> str \"" hex3k "\")\n") 420)
+    (sh/write-atomic (sh/path-join d17 "ext/ml/kernels/b.aln") (cat "(def h2 () -> str \"" hex3k "\")\n") 420)
+    (sh/write-atomic (sh/path-join d17 "ext/ml/kernels/c.aln") (cat "(def h3 () -> str \"" hex3k "\")\n") 420)
+    (assert-fails-with! "aggregate > 8192 B hex smuggling rejected" d17 mf17 "[PURE-GPU-NO-PTX-DUMP]"))
+  ;; 18. Binary magic (\x7fELF) smuggling fails closed
+  (let* ((d18 (sh/path-join base "f18_elf_magic"))
+         (mf18 (make-clean-fixture d18)))
+    (sh/write-atomic (sh/path-join d18 "ext/ml/disguised.txt") (cat (elf-magic-payload) "payload\n") 420)
+    (assert-fails-with! "ELF binary magic smuggling rejected" d18 mf18 "[PURE-GPU-NO-PTX-DUMP]"))
+  t)
+
+;; Tests fail-closed EACCES unreadable file/dir, nonexistent --root, symlink --manifest, and int overflow.
+(def- test-io-and-symlinks! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  ;; 19. chmod 000 unreadable file fails closed with [PURE-GPU-IO]
+  (let* ((d19 (sh/path-join base "f19_eacces_file"))
+         (mf19 (make-clean-fixture d19))
+         (lf (sh/path-join d19 "ext/ml/locked.h")))
+    (sh/write-atomic lf "/* locked */\n" 420)
+    (sh/exec-cmd (list "chmod" "000" lf) "")
+    (let ((ok (xa-try (lambda () -> bool (assert-fails-with! "chmod 000 file rejected" d19 mf19 "[PURE-GPU-IO]")))))
+      (sh/exec-cmd (list "chmod" "644" lf) "")
+      (if (eq (at ok 0) 'ok) t (error (str (at ok 1))))))
+  ;; 20. chmod 000 unreadable directory fails closed with [PURE-GPU-IO]
+  (let* ((d20 (sh/path-join base "f20_eacces_dir"))
+         (mf20 (make-clean-fixture d20))
+         (ld (sh/path-join d20 "ext/ml/locked_dir")))
+    (sh/mkdir-p ld)
+    (sh/exec-cmd (list "chmod" "000" ld) "")
+    (let ((ok (xa-try (lambda () -> bool (assert-fails-with! "chmod 000 dir rejected" d20 mf20 "[PURE-GPU-IO]")))))
+      (sh/exec-cmd (list "chmod" "755" ld) "")
+      (if (eq (at ok 0) 'ok) t (error (str (at ok 1))))))
+  ;; 21. Nonexistent --root fails closed with [PURE-GPU-IO]
+  (let* ((d21 (sh/path-join base "f21_missing_root"))
+         (mf21 (make-clean-fixture d21)))
+    (assert-fails-with! "nonexistent --root rejected" (sh/path-join base "does_not_exist") mf21 "[PURE-GPU-IO]"))
+  ;; 22. Symlink --manifest fails closed with [PURE-GPU-IO]
+  (let* ((d22 (sh/path-join base "f22_sym_manifest"))
+         (mf22 (make-clean-fixture d22))
+         (sym-mf (sh/path-join base "sym_manifest.sexp")))
+    (sh/exec-cmd (list "ln" "-s" mf22 sym-mf) "")
+    (assert-fails-with! "symlink --manifest rejected" d22 sym-mf "[PURE-GPU-IO]"))
+  ;; 23. Integer overflow in manifest fails closed with [PURE-GPU-MANIFEST]
+  (let* ((d23 (sh/path-join base "f23_int_overflow"))
+         (mf23 (make-clean-fixture d23)))
+    (sh/write-atomic mf23
+      (cat "(cu-budget 99999999999999999999 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n")
+      420)
+    (assert-fails-with! "manifest integer overflow rejected" d23 mf23 "[PURE-GPU-MANIFEST]"))
+  t)
+
+;; Tests --base-manifest anti-tamper freeze against budget inflation and new ptx-entry additions.
+(def- test-base-manifest-freeze! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((d24 (sh/path-join base "f24_base_freeze"))
+         (mf24 (make-clean-fixture d24))
+         (bmf (sh/path-join base "base_manifest.sexp")))
+    (sh/write-atomic bmf
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n")
+      420)
+    ;; Equal manifest passes against --base-manifest
+    (let ((r0 (run-lint (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check"))))
+      (check! (cat "equal manifest passes --base-manifest: " (at r0 2)) (fx= (at r0 0) 0)))
+    ;; Raised cu-budget fails closed with [PURE-GPU-MANIFEST-INFLATE]
+    (sh/write-atomic mf24
+      (cat "(cu-budget 1 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n")
+      420)
+    (assert-args-fail! "inflated cu-budget rejected"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check")
+                       "[PURE-GPU-MANIFEST-INFLATE]")
+    ;; Raised ptx-entry bytes fails closed with [PURE-GPU-MANIFEST-INFLATE]
+    (sh/write-atomic mf24
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 44 1 \"P2-W3\")\n")
+      420)
+    (assert-args-fail! "inflated ptx-entry bytes rejected"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check")
+                       "[PURE-GPU-MANIFEST-INFLATE]")
+    ;; Added new ptx-entry path fails closed with [PURE-GPU-MANIFEST-INFLATE]
+    (sh/write-atomic (sh/path-join d24 "ext/ml/rt_extra.h")
+                     "static const char E[] = \".version 7.0\\n\";\n" 420)
+    (sh/write-atomic mf24
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n"
+           "(ptx-entry \"ext/ml/rt_extra.h\" \"class_c_handwritten\" 13 0 \"P2-W3\")\n")
+      420)
+    (assert-args-fail! "new ptx-entry path rejected vs base"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check")
+                       "[PURE-GPU-MANIFEST-INFLATE]")
+    ;; Mutated class vs base fails closed with [PURE-GPU-MANIFEST-INFLATE]
+    (sh/write-atomic mf24
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_d_nvcc_nvrtc\" 43 1 \"P2-W3\")\n")
+      420)
+    (assert-args-fail! "mutated ptx-entry class rejected vs base"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check")
+                       "[PURE-GPU-MANIFEST-INFLATE]")
+    ;; Mutated wave vs base fails closed with [PURE-GPU-MANIFEST-INFLATE]
+    (sh/write-atomic mf24
+      (cat "(cu-budget 0 0)\n"
+           "(py-budget 0 0)\n"
+           "(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W14\")\n")
+      420)
+    (assert-args-fail! "mutated ptx-entry wave rejected vs base"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" bmf "--check")
+                       "[PURE-GPU-MANIFEST-INFLATE]")
+    ;; Missing --base-manifest fails closed with [PURE-GPU-IO]
+    (assert-args-fail! "missing --base-manifest rejected"
+                       (list "--root" d24 "--manifest" mf24 "--base-manifest" (sh/path-join base "nope.sexp") "--check")
+                       "[PURE-GPU-IO]"))
+  t)
+
+;; Tests Opus H1 C decoded-string binary magic and C numeric byte-array smuggling fixtures.
+(def- test-c-binary-and-byte-array-smuggling! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  ;; 25. (a) 20 KB escaped C string with ELF magic fails with [PURE-GPU-SMUGGLE-BIN]
+  (let* ((d25 (sh/path-join base "f25_cubin_str"))
+         (mf25 (make-clean-fixture d25)))
+    (sh/write-atomic (sh/path-join d25 "ext/ml/rt_cubin_str.h")
+                     (cat "static const char CUBIN[] = \"\\x7f\\x45\\x4c\\x46"
+                          (repeat-str "\\x01\\x02\\x03\\x04" 5119)
+                          "\";\n")
+                     420)
+    (assert-fails-with! "20 KB escaped C string cubin rejected" d25 mf25 "[PURE-GPU-SMUGGLE-BIN]"))
+  ;; 26. (b) 20 KB xxd -i C byte array with ELF magic fails with BOTH [PURE-GPU-SMUGGLE-BIN] and [PURE-GPU-SMUGGLE-ENC]
+  (let* ((d26 (sh/path-join base "f26_cubin_arr"))
+         (mf26 (make-clean-fixture d26)))
+    (sh/write-atomic (sh/path-join d26 "ext/ml/rt_cubin_arr.h")
+                     (cat "static const unsigned char CUBIN[] = {0x7f,0x45,0x4c,0x46"
+                          (repeat-str ",0x01,0x02,0x03,0x04" 5119)
+                          "};\n")
+                     420)
+    (let* ((r (run-lint (list "--root" d26 "--manifest" mf26 "--check")))
+           (code (at r 0))
+           (err (at r 2)))
+      (check! (cat "20 KB xxd -i cubin array rejected with BIN+ENC (exit=" (str code) ", err=" err ")")
+              (and (not (fx= code 0))
+                   (s/contains err "[PURE-GPU-SMUGGLE-BIN]")
+                   (s/contains err "[PURE-GPU-SMUGGLE-ENC]")))))
+  ;; 27. (c) 5 KB non-magic C byte array (5,000 elements) fails with [PURE-GPU-SMUGGLE-ENC] only
+  (let* ((d27 (sh/path-join base "f27_arr_5k"))
+         (mf27 (make-clean-fixture d27)))
+    (sh/write-atomic (sh/path-join d27 "ext/ml/rt_payload_5k.h")
+                     (cat "static const unsigned char PAYLOAD[] = {0x01"
+                          (repeat-str ",0x02,0x03,0x04,0x05" 1249)
+                          ",0x06,0x07,0x08};\n")
+                     420)
+    (let* ((r (run-lint (list "--root" d27 "--manifest" mf27 "--check")))
+           (code (at r 0))
+           (err (at r 2)))
+      (check! (cat "5 KB non-magic C byte array rejected with ENC (exit=" (str code) ", err=" err ")")
+              (and (not (fx= code 0))
+                   (s/contains err "[PURE-GPU-SMUGGLE-ENC]")
+                   (not (s/contains err "[PURE-GPU-SMUGGLE-BIN]"))))))
+  ;; 28. (d) Small benign 16-entry LUT passes cleanly
+  (let* ((d28 (sh/path-join base "f28_benign_lut"))
+         (mf28 (make-clean-fixture d28)))
+    (sh/write-atomic (sh/path-join d28 "ext/ml/rt_benign_lut.h")
+                     "static const unsigned char LUT[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};\n"
+                     420)
+    (assert-passes! "small benign 16-entry LUT passes" d28 mf28))
+  ;; 29. Small < 32-byte binary header C arrays (fatbin LE, Mach-O 64 LE, octal+splice ELF) fail with [PURE-GPU-SMUGGLE-BIN]
+  (let* ((d29 (sh/path-join base "f29_small_fatbin"))
+         (mf29 (make-clean-fixture d29)))
+    (sh/write-atomic (sh/path-join d29 "ext/ml/rt_small_fatbin.h")
+                     "static const unsigned char FB[] = {0x50u, /* c */ 0xedU, 0x55L, 0xbaUL};\n"
+                     420)
+    (assert-fails-with! "4-byte fatbin LE C byte array rejected" d29 mf29 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d30 (sh/path-join base "f30_small_macho"))
+         (mf30 (make-clean-fixture d30)))
+    (sh/write-atomic (sh/path-join d30 "ext/ml/rt_small_macho.h")
+                     "static const unsigned char MO[] = {0xcf, 0xfa, 0xed, 0xfe};\n"
+                     420)
+    (assert-fails-with! "4-byte Mach-O LE C byte array rejected" d30 mf30 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d31 (sh/path-join base "f31_octal_splice_elf"))
+         (mf31 (make-clean-fixture d31)))
+    (sh/write-atomic (sh/path-join d31 "ext/ml/rt_octal_elf.h")
+                     "static const unsigned char OE[] = {0177u, 69UL, 0x4\\\nc, 70LL};\n"
+                     420)
+    (assert-fails-with! "octal+splice ELF C byte array rejected" d31 mf31 "[PURE-GPU-SMUGGLE-BIN]"))
+  t)
+
+;; Tests Round-3 width-weighted u64 arrays, char-literal arrays, Alien numeric magic, symlinked ext/, & base-ref missing.
+(def- test-round3-smuggling-and-hardening! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  ;; 32. nvcc-style fatbinData[] u64 array (3,002 elems = ~24 KB) fails with BIN + ENC
+  (let* ((d32 (sh/path-join base "f32_nvcc_fatbin_u64"))
+         (mf32 (make-clean-fixture d32)))
+    (sh/write-atomic (sh/path-join d32 "ext/ml/rt_fatbin_u64.h")
+                     (cat "static const unsigned long long fatbinData[] = {0x00100001ba55ed50ULL"
+                          (repeat-str ",0x0000000000000000ULL" 3001)
+                          "};\n")
+                     420)
+    (let* ((r (run-lint (list "--root" d32 "--manifest" mf32 "--check")))
+           (code (at r 0))
+           (err (at r 2)))
+      (check! (cat "nvcc fatbinData u64 array rejected with BIN+ENC (exit=" (str code) ", err=" err ")")
+              (and (not (fx= code 0))
+                   (s/contains err "[PURE-GPU-SMUGGLE-BIN]")
+                   (s/contains err "[PURE-GPU-SMUGGLE-ENC]")))))
+  ;; 33. 32 KB ELF as 64-bit words (lo32 and hi32 ELF magic) fails with BIN + ENC
+  (let* ((d33 (sh/path-join base "f33_elf_u64"))
+         (mf33 (make-clean-fixture d33)))
+    (sh/write-atomic (sh/path-join d33 "ext/ml/rt_elf_u64.h")
+                     (cat "static const unsigned long long ELF64[] = {0x00010102464c457fULL"
+                          (repeat-str ",0x0102030405060708ULL" 4095)
+                          "};\n")
+                     420)
+    (let* ((r (run-lint (list "--root" d33 "--manifest" mf33 "--check")))
+           (code (at r 0))
+           (err (at r 2)))
+      (check! (cat "32 KB ELF u64 array rejected with BIN+ENC (exit=" (str code) ", err=" err ")")
+              (and (not (fx= code 0))
+                   (s/contains err "[PURE-GPU-SMUGGLE-BIN]")
+                   (s/contains err "[PURE-GPU-SMUGGLE-ENC]")))))
+  (let* ((d33b (sh/path-join base "f33b_elf_u64_hi"))
+         (mf33b (make-clean-fixture d33b)))
+    (sh/write-atomic (sh/path-join d33b "ext/ml/rt_elf_hi64.h")
+                     "static const unsigned long long ELFHI[] = {0x464c457f00000000ULL, 0x0000000000000001ULL};\n"
+                     420)
+    (assert-fails-with! "hi32 ELF magic in u64 array rejected" d33b mf33b "[PURE-GPU-SMUGGLE-BIN]"))
+  ;; 34. 32 KB C char-literal array with ELF magic fails with BIN + ENC
+  (let* ((d34 (sh/path-join base "f34_char_lit_arr"))
+         (mf34 (make-clean-fixture d34)))
+    (sh/write-atomic (sh/path-join d34 "ext/ml/rt_cubin_chars.h")
+                     (cat "static const char CUBIN[] = {'\\x7f','\\x45','\\x4c','\\x46'"
+                          (repeat-str ",'\\x01','\\x02','\\x03','\\x04'" 8191)
+                          "};\n")
+                     420)
+    (let* ((r (run-lint (list "--root" d34 "--manifest" mf34 "--check")))
+           (code (at r 0))
+           (err (at r 2)))
+      (check! (cat "32 KB char-literal array rejected with BIN+ENC (exit=" (str code) ", err=" err ")")
+              (and (not (fx= code 0))
+                   (s/contains err "[PURE-GPU-SMUGGLE-BIN]")
+                   (s/contains err "[PURE-GPU-SMUGGLE-ENC]")))))
+  ;; 35. Alien numeric vector/list ELF and u64 fatbin/BigInt magic fail with [PURE-GPU-SMUGGLE-BIN]
+  (let* ((d35 (sh/path-join base "f35_aln_vec_elf"))
+         (mf35 (make-clean-fixture d35)))
+    (sh/write-atomic (sh/path-join d35 "ext/ml/kernels/bad_elf.aln")
+                     "(def- bad () -> (vec i64) (vec 127 69 76 70 1 2 3 4))\n"
+                     420)
+    (assert-fails-with! "Alien numeric vec ELF magic rejected" d35 mf35 "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d35b (sh/path-join base "f35b_aln_list_u64"))
+         (mf35b (make-clean-fixture d35b)))
+    (sh/write-atomic (sh/path-join d35b "ext/ml/kernels/bad_u64.aln")
+                     "(def- bad () -> (list i64) (list 4503607048531280 0))\n"
+                     420)
+    (assert-fails-with! "Alien numeric list u64 fatbin magic rejected" d35b mf35b "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d35c (sh/path-join base "f35c_aln_bigint_hi"))
+         (mf35c (make-clean-fixture d35c)))
+    (sh/write-atomic (sh/path-join d35c "ext/ml/kernels/bad_big.aln")
+                     "(def- bad () -> any #(5065500092648128512 0))\n"
+                     420)
+    (assert-fails-with! "Alien BigInt hi32 ELF magic rejected" d35c mf35c "[PURE-GPU-SMUGGLE-BIN]"))
+  (let* ((d35d (sh/path-join base "f35d_aln_u64_enc"))
+         (mf35d (make-clean-fixture d35d)))
+    (sh/write-atomic (sh/path-join d35d "ext/ml/kernels/big_u64.aln")
+                     (cat "(def- big () -> (vec i64) (vec 4294967297"
+                          (repeat-str " 1" 599)
+                          "))\n")
+                     420)
+    (assert-fails-with! "Alien width-weighted u64 vec >4096 B rejected" d35d mf35d "[PURE-GPU-SMUGGLE-ENC]"))
+  ;; 36. Symlinked ext/ ancestor (ext -> harmless_dir/ containing ml/) fails with [PURE-GPU-IO]
+  (let* ((d36 (sh/path-join base "f36_sym_ext"))
+         (harmless (sh/path-join base "f36_harmless"))
+         (mf36 (sh/path-join d36 "tools/scripts/ptx_retirement_manifest.sexp")))
+    (sh/mkdir-p (sh/path-join d36 "tools/scripts"))
+    (sh/mkdir-p (sh/path-join harmless "ml"))
+    (sh/write-atomic (sh/path-join d36 "Makefile") "# fixture\n" 420)
+    (sh/write-atomic mf36 "(cu-budget 0 0)\n(py-budget 0 0)\n(aln-ptx-budget 100000 10)\n" 420)
+    (sh/exec-cmd (list "ln" "-s" harmless (sh/path-join d36 "ext")) "")
+    (assert-fails-with! "symlinked ext ancestor rejected" d36 mf36 "[PURE-GPU-IO]"))
+  ;; 37. Explicit --base-ref missing manifest fails with [PURE-GPU-BASE-MISSING], passes with --allow-missing-base-manifest
+  (let* ((d37 (sh/path-join base "f37_missing_base_mf"))
+         (mf37 (make-clean-fixture d37)))
+    (sh/exec-cmd (list "git" "-C" d37 "init" "-q") "")
+    (sh/exec-cmd (list "git" "-C" d37 "config" "user.email" "test@example.com") "")
+    (sh/exec-cmd (list "git" "-C" d37 "config" "user.name" "Test") "")
+    (sh/exec-cmd (list "git" "-C" d37 "add" "Makefile" "ext/ml/rt_sample.h"
+                       "ext/ml/kernels/emit_sample.aln" "ext/ml/rt_dlpack.h") "")
+    (sh/exec-cmd (list "git" "-C" d37 "commit" "-q" "-m" "initial without manifest") "")
+    (assert-args-fail! "missing base manifest on --base-ref fails closed"
+                       (list "--root" d37 "--manifest" mf37 "--base-ref" "HEAD" "--check")
+                       "[PURE-GPU-BASE-MISSING]")
+    (let ((r-ok (run-lint (list "--root" d37 "--manifest" mf37 "--base-ref" "HEAD"
+                                "--allow-missing-base-manifest" "--check"))))
+      (check! (cat "bootstrap --allow-missing-base-manifest passes (exit="
+                   (str (at r-ok 0)) ", err=" (at r-ok 2) ")")
+              (fx= (at r-ok 0) 0))))
+  t)
+
+;; Runs all positive and negative fixture suites in an isolated temp directory.
+(def- test-synthetic-fixtures! () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((base (sh/mktemp-dir "m31_pure_gpu_lint"))
+         (ok
+          (xa-try
+            (lambda () -> bool
+              (test-core-fixtures! base)
+              (test-c11-and-aln-smuggling! base)
+              (test-io-and-symlinks! base)
+              (test-base-manifest-freeze! base)
+              (test-c-binary-and-byte-array-smuggling! base)
+              (test-round3-smuggling-and-hardening! base)
+              t))))
+    (sh/rm-rf base)
+    (if (eq (at ok 0) 'ok) (at ok 1) (error (str (at ok 1))))))
+
+;; Verifies emit-ptx-overlays-into rejects empty out-dir without emitting any header into cwd.
+(def- test-runtime-build-empty-out-dir! () -> bool (!fs !fs-ro !exec)
+  (let* ((r (rb/emit-ptx-overlays-into "." "" "sym"))
+         (ls (sys-lstat "rt_cuda_gemm_sym_ptx.h")))
+    (check! "41. emit-ptx-overlays-into rejects empty out-dir" (eq (car r) 'err))
+    (check! "41. empty out-dir writes no rt_cuda_gemm_sym_ptx.h in cwd" (null ls))
+    t))
+
+;; Entrypoint: tests real repo manifest and all 41 positive/negative fixtures.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((r (run-lint (list "--base-manifest" "tools/scripts/ptx_retirement_manifest.sexp" "--check"))))
+    (check! (cat "live repo passes check-pure-aln-gpu vs base-manifest: " (at r 2))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] check-pure-aln-gpu"))))
+  (let* ((has-orig (sh/exec-cmd (list "git" "cat-file" "-e" "origin/main:tools/scripts/ptx_retirement_manifest.sexp") ""))
+         (r2 (if (fx= (at has-orig 0) 0)
+               (run-lint (list "--check"))
+               (run-lint (list "--check" "--allow-missing-base-manifest")))))
+    (check! (cat "live repo passes check-pure-aln-gpu against origin/main: " (at r2 2))
+            (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] check-pure-aln-gpu"))))
+  (test-synthetic-fixtures!)
+  (test-runtime-build-empty-out-dir!)
+  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 41 positive/negative fixtures)")
+  (print "M31_PURE_ALN_GPU_LINT_OK")
+  0)

@@ -1,0 +1,44 @@
+;;; ext/ml/kernels/emit_plan_ops_util.aln -- Shared pure !strbuf PTX builder helpers for
+;;; emit_plan_ops*.aln modules.
+;;;
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn).
+
+(module emit_plan_ops_util
+  (export push-ln! push-lines! push-ptx-head! push-range-ln! push-range-lines! push-i32-or-i64-load!)
+
+  ;; Appends s followed by an LF byte to sb.
+  (def push-ln! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+
+  ;; Appends each string in lines followed by LF to sb in O(N).
+  (def push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
+    (if (null lines)
+      sb
+      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+
+  ;; Appends the standard PTX 7.0 sm_80 64-bit module header followed by a blank line.
+  (def push-ptx-head! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb '(".version 7.0" ".target sm_80" ".address_size 64" "")))
+
+  ;; Appends (f k) followed by LF for each integer k in [lo, hi) in order.
+  (def push-range-ln! ((sb !strbuf) (lo i64) (hi i64) (f (fn (i64) str))) -> !strbuf
+    (if (fx>= lo hi)
+      sb
+      (push-range-ln! (push-ln! sb (funcall f lo)) (fx+ lo 1) hi f)))
+
+  ;; Appends all lines returned by (f k) for each integer k in [lo, hi) in order.
+  (def push-range-lines! ((sb !strbuf) (lo i64) (hi i64) (f (fn (i64) (list str)))) -> !strbuf
+    (if (fx>= lo hi)
+      sb
+      (push-range-lines! (push-lines! sb (funcall f lo)) (fx+ lo 1) hi f)))
+
+  ;; Appends a predicated s64/s32 global element load base[idx] -> dst using pred p and scratch regs.
+  (def push-i32-or-i64-load! ((sb !strbuf) (pred str) (base str) (idx str) (dst str)
+                              (addr str) (r32 str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  @" pred " shl.b64 " addr ", " idx ", 3;")
+            (cat "  @!" pred " shl.b64 " addr ", " idx ", 2;")
+            (cat "  add.s64 " addr ", " base ", " addr ";")
+            (cat "  @" pred " ld.global.s64 " dst ", [" addr "];")
+            (cat "  @!" pred " ld.global.s32 " r32 ", [" addr "];")
+            (cat "  @!" pred " cvt.s64.s32 " dst ", " r32 ";")))))

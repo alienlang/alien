@@ -55,13 +55,20 @@
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
          (mock-nc (sh/path-join tmp "mock_libnccl.so"))
          (test-bin (sh/path-join tmp "test_rt_quant_dist"))
-         (ok1 (run-step! "build libalien_ml_rt.so"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                       "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
-                                                 (c-libs))))
-                         nil nil))
+         (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath tmp))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+         (ok0 (if (fx= (at ov 0) 0) t (progn (print (cat "[FAIL] emit PTX overlays: " (at ov 2))) nil)))
+         (ok1 (and ok0
+                   (run-step! "build libalien_ml_rt.so"
+                              (append (list cc "-O2")
+                                      (append (c-flags)
+                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)
+                                                            "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                            "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                      (c-libs))))
+                              nil nil)))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")

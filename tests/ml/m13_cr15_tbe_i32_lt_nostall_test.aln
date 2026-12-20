@@ -21,6 +21,7 @@
 ;;; Run from repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln --run main
 
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as bulk)
 (import sh :as sh)
 (import str :as s)
@@ -98,11 +99,18 @@
   (let ((cc (find-tool "CC" "/usr/bin/cc" "cc")) (ptxas (find-tool "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas" "ptxas")))
     (if (or (equal cc "") (equal ptxas ""))
       (print "[SKIP] plan_recsys ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
-      (let* ((src (sh/path-join dir "ptx_extract.c")) (bin (sh/path-join dir "ptx_extract")) (ptx (sh/path-join dir "recsys.ptx"))
+      (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+             (pdir (sh/realpath dir))
+             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                              (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                    "--out-dir" pdir "--only" "plan-ops") ""))
+             (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
+             (src (sh/path-join pdir "ptx_extract.c")) (bin (sh/path-join pdir "ptx_extract")) (ptx (sh/path-join pdir "recsys.ptx"))
              (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n#include <stdio.h>\n"
                                            "#include \"rt_cuda_plan_ops.h\"\n"
                                            "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n") 384))
-             (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+             (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                   (cat "-I" pdir) "-Iext/ml" src "-o" bin) ""))
              (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
              (r (sh/exec-cmd (list bin) ""))
              (text (at r 1))
@@ -122,12 +130,15 @@
 ;; Gates 2 and 3: in-process harness
 ;; ---------------------------------------------------------------------------
 
-;; Builds a private temp libalien_ml_rt.so into dir with strict C11 flags (never overwrites ext/ml/build/).
-(def- build-lib! ((cc str) (dir str)) -> str (!io !exec !try)
+;; Builds a private temp libalien_ml_rt.so with Pure-Alien PTX overlays into dir with strict C11 flags (never overwrites ext/ml/build/).
+(def- build-lib! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir "libalien_ml_rt.so"))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c" "-o" so
-                               "-pthread" "-ldl" "-lm") "")))
+         (ov (rb/emit-ptx-overlays-into "." dir "all"))
+         (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                                 (cdr ov)
+                                 (list "-fPIC" "-shared" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c" "-o" so
+                                       "-pthread" "-ldl" "-lm")) "")))
     (check (cat "build private libalien_ml_rt.so: " (at r 2)) (fx= 0 (at r 0)))
     so))
 

@@ -14,9 +14,13 @@
 
 #define RT_MAX_DIST_GROUPS 16
 #define RT_DIST_MAGIC "AMLDIST1"
+#define RT_DIST_NCCL_MAGIC "AMLDIST2"
 #ifndef RT_DIST_MAX_WORLD
 #define RT_DIST_MAX_WORLD 256
 #endif
+#define RT_DIST_CAP_BF16_CAST  (1u << 0)
+#define RT_DIST_CAP_FB_RMSNORM (1u << 1)
+#define RT_DIST_CAP_VALID      (1u << 7)
 
 /* -------------------------------------------------------------------------
  * Minimal Dynamic NCCL ABI (zero NCCL SDK header dependency)
@@ -182,9 +186,9 @@ typedef struct {
     size_t bf16_send_cap;
     CUdeviceptr bf16_recv_buf;
     size_t bf16_recv_cap;
-    CUmodule bf16_cast_mod;
     CUfunction fn_f32_to_bf16;
     CUfunction fn_bf16_to_f32;
+    uint8_t ptx_group_caps; /* group-wide intersection of RT_DIST_CAP_* negotiated during DIST_INIT */
 } RtDistGroup;
 
 static bool rt_streams_comm_idle(RtState *st);
@@ -304,6 +308,36 @@ static bool rt_nccl_reducescatter_uneven(RtState *st, RtDistGroup *pg, RtSlot *i
                                          ncclRedOp_t nop, char *errcode, char *errbuf, size_t errsz);
 static void rt_nccl_abort_comm(RtDistGroup *pg);
 static bool rt_nccl_preconnect(RtState *st, RtDistGroup *pg, char *errcode, char *errbuf, size_t errsz);
+static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, RtDistGroup *pg,
+                                         char *errcode, char *errbuf, size_t errsz);
+static bool rt_dma_rmsnorm_ensure_fn(RtState *st);
+
+/* Probes actual per-rank device readiness for optional PTX modules (BF16 cast & fallback RMSNorm)
+ * before the bounded DIST_INIT handshake so heterogeneous/failed-load ranks never diverge at collective entry. */
+static uint8_t rt_dist_probe_local_ptx_caps(RtState *st, RtDistGroup *pg) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return 0u;
+    if (st->cu.cuCtxSetCurrent && st->cu.ctx) {
+        if (st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) return 0u;
+    }
+    uint8_t caps = 0u;
+    char ec[32], eb[128];
+    if (pg && rt_nccl_comm_ensure_bf16_mod(st, pg, ec, eb, sizeof(eb))) {
+        caps |= RT_DIST_CAP_BF16_CAST;
+    }
+    if (rt_dma_rmsnorm_ensure_fn(st)) {
+        caps |= RT_DIST_CAP_FB_RMSNORM;
+    }
+    return caps;
+}
+
+static void rt_dist_init_cleanup_bf16(RtState *st, RtDistGroup *pg) {
+    (void)st;
+    if (!pg) return;
+    /* Context-owned st->cu.dist_bf16_cast_mod is unloaded once on rt_cuda_destroy. */
+    pg->fn_f32_to_bf16 = NULL;
+    pg->fn_bf16_to_f32 = NULL;
+    pg->ptx_group_caps = 0u;
+}
 static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg);
 static bool rt_p2p_ar_free_group(RtState *st, RtDistGroup *pg, bool do_barrier, int64_t barrier_cap_ms,
                                  char *errcode, char *errbuf, size_t errsz);
@@ -1449,12 +1483,15 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             strcpy(errcode, "ERR_DIST_NCCL");
             return false;
         }
+        uint8_t local_caps = rt_dist_probe_local_ptx_caps(st, pg);
+        uint8_t group_caps = local_caps;
         ncclUniqueId uid;
         memset(&uid, 0, sizeof(uid));
         /* ncclGetUniqueId spawns a bootstrap-root thread and listening socket that only exit
          * once all ranks join; for W > 1 create it only after every peer passed the handshake. */
         if (rank == 0 && world_size == 1) {
             if (g_nccl.ncclGetUniqueId(&uid) != ncclSuccess) {
+                rt_dist_init_cleanup_bf16(st, pg);
                 strcpy(errcode, "ERR_DIST_NCCL");
                 snprintf(errbuf, errsz, "ncclGetUniqueId failed");
                 return false;
@@ -1464,6 +1501,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             if (rank == 0) {
                 int boot_fd = dist_listen_tcp(master_host, master_port, NULL, errbuf, errsz);
                 if (boot_fd < 0) {
+                    rt_dist_init_cleanup_bf16(st, pg);
                     strcpy(errcode, "ERR_IO");
                     return false;
                 }
@@ -1489,20 +1527,23 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                         boot_ok = false;
                         break;
                     }
-                    if (memcmp(h.magic, RT_DIST_MAGIC, 8) != 0 ||
+                    uint32_t peer_raw = (uint32_t)h.ring_port;
+                    if (memcmp(h.magic, RT_DIST_NCCL_MAGIC, 8) != 0 ||
                         h.pg_id != pg_id ||
                         h.rank <= 0 || h.rank >= world_size ||
                         seen[h.rank] ||
+                        (peer_raw & RT_DIST_CAP_VALID) == 0u ||
                         !dist_ct_eq(h.auth_token, pg->auth_token, sizeof(h.auth_token))) {
                         uint8_t reject = 0;
                         int64_t rdl = dist_now_ms() + 500;
                         (void)dist_send_exact(cfd, &reject, 1, rdl, NULL);
                         close(cfd);
                         strcpy(errcode, "ERR_DIST_AUTH");
-                        snprintf(errbuf, errsz, "nccl bootstrap auth/rank/pg_id verification failed");
+                        snprintf(errbuf, errsz, "nccl bootstrap auth/rank/pg_id/protocol verification failed");
                         boot_ok = false;
                         break;
                     }
+                    group_caps &= (uint8_t)(peer_raw & 0x3fu);
                     seen[h.rank] = true;
                     peer_fds[h.rank] = cfd;
                 }
@@ -1513,7 +1554,9 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                     boot_ok = false;
                 }
                 if (boot_ok) {
-                    uint8_t ok_byte = 1;
+                    /* Bit 7 = RT_DIST_CAP_VALID (mutual protocol sentinel), bit 0 = 1 (accepted),
+                     * bits 1..6 = group-wide intersected PTX capabilities. Legacy status==1 lacks bit 7. */
+                    uint8_t ok_byte = (uint8_t)(RT_DIST_CAP_VALID | 1u | (uint8_t)((group_caps & 0x3fu) << 1));
                     for (int r = 1; r < world_size; ++r) {
                         bool timed_out = false;
                         if (!dist_send_exact(peer_fds[r], &ok_byte, 1, deadline, &timed_out) ||
@@ -1528,37 +1571,46 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                 for (int r = 1; r < world_size; ++r) {
                     if (peer_fds[r] >= 0) close(peer_fds[r]);
                 }
-                if (!boot_ok) return false;
+                if (!boot_ok) {
+                    rt_dist_init_cleanup_bf16(st, pg);
+                    return false;
+                }
             } else {
                 bool timed_out = false;
                 int cfd = dist_connect_retry(master_host, master_port, deadline, &timed_out);
                 if (cfd < 0) {
+                    rt_dist_init_cleanup_bf16(st, pg);
                     strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
                     snprintf(errbuf, errsz, "nccl bootstrap connect failed");
                     return false;
                 }
                 DistHello h;
                 memset(&h, 0, sizeof(h));
-                memcpy(h.magic, RT_DIST_MAGIC, 8);
+                memcpy(h.magic, RT_DIST_NCCL_MAGIC, 8);
                 h.pg_id = (int32_t)pg_id;
                 h.rank = (int32_t)rank;
+                h.ring_port = (int32_t)(RT_DIST_CAP_VALID | local_caps);
                 memcpy(h.auth_token, pg->auth_token, sizeof(h.auth_token));
                 uint8_t status = 0;
                 if (!dist_send_exact(cfd, &h, sizeof(h), deadline, &timed_out) ||
                     !dist_recv_exact(cfd, &status, 1, deadline, &timed_out)) {
                     close(cfd);
+                    rt_dist_init_cleanup_bf16(st, pg);
                     strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
                     snprintf(errbuf, errsz, "nccl bootstrap handshake failed");
                     return false;
                 }
-                if (status != 1) {
+                if ((status & (uint8_t)(RT_DIST_CAP_VALID | 1u)) != (uint8_t)(RT_DIST_CAP_VALID | 1u)) {
                     close(cfd);
+                    rt_dist_init_cleanup_bf16(st, pg);
                     strcpy(errcode, "ERR_DIST_AUTH");
-                    snprintf(errbuf, errsz, "nccl bootstrap rejected by master");
+                    snprintf(errbuf, errsz, "nccl bootstrap rejected or incompatible master protocol");
                     return false;
                 }
+                group_caps = (uint8_t)((status >> 1) & 0x3fu);
                 if (!dist_recv_exact(cfd, &uid, sizeof(uid), deadline, &timed_out)) {
                     close(cfd);
+                    rt_dist_init_cleanup_bf16(st, pg);
                     strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
                     snprintf(errbuf, errsz, "nccl bootstrap recv uid failed");
                     return false;
@@ -1566,19 +1618,23 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                 close(cfd);
             }
         }
+        pg->ptx_group_caps = group_caps;
         if (st && st->is_cuda && st->cu.loaded && st->cu.cuCtxSetCurrent && st->cu.ctx) {
             if (st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) {
+                rt_dist_init_cleanup_bf16(st, pg);
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "cuCtxSetCurrent failed before ncclCommInitRank");
                 return false;
             }
         }
         if (g_nccl.ncclCommInitRank(&pg->nccl_comm, world_size, uid, rank) != ncclSuccess) {
+            rt_dist_init_cleanup_bf16(st, pg);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclCommInitRank failed");
             return false;
         }
         if (!rt_nccl_preconnect(st, pg, errcode, errbuf, errsz)) {
+            rt_dist_init_cleanup_bf16(st, pg);
             rt_nccl_abort_comm(pg);
             return false;
         }

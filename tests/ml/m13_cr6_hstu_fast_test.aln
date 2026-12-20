@@ -28,6 +28,7 @@
 ;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
 
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
@@ -169,18 +170,31 @@
     (print (cat "[PASS] " label))
     t))
 
-;; SHA-256 over every ext/ml .c / .h file (name and contents, sorted): the sources a harness build compiles.
+;; SHA-256 over every ext/ml .c / .h and ext/ml/kernels/*.aln emitter (name and contents, sorted).
 (def- src-digest () -> str !fs-ro
-  (s/bytes-to-hex (sha256 (string-join (digest-parts (s/sort-strings (sys-readdir "ext/ml")) nil) "\n"))))
+  (let* ((ch (digest-parts "ext/ml" (s/sort-strings (sys-readdir "ext/ml")) nil))
+         (kn (digest-aln-parts "ext/ml/kernels" (s/sort-strings (sys-readdir "ext/ml/kernels")) nil)))
+    (s/bytes-to-hex (sha256 (string-join (append ch kn) "\n")))))
 
-;; Tail loop of src-digest: "name:sha256" of each .c / .h entry.
-(def- digest-parts ((names (list str)) (acc (list str))) -> (list str) !fs-ro
+;; Tail loop of src-digest: "name:sha256" of each .c / .h entry under dir.
+(def- digest-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
   (cond
     ((null names) (reverse acc))
     ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h"))
-     (digest-parts (cdr names) (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join "ext/ml" (car names))))))
-                                     acc)))
-    (t (digest-parts (cdr names) acc))))
+     (digest-parts dir (cdr names)
+                   (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
+                         acc)))
+    (t (digest-parts dir (cdr names) acc))))
+
+;; Tail loop of src-digest: "kernels/name:sha256" of each .aln emitter entry under dir.
+(def- digest-aln-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null names) (reverse acc))
+    ((s/ends-with (car names) ".aln")
+     (digest-aln-parts dir (cdr names)
+                       (cons (cat "kernels/" (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
+                             acc)))
+    (t (digest-aln-parts dir (cdr names) acc))))
 
 ;; Builds one harness variant (reusing a build in ALIEN_ML_HSTU_FAST_HARNESS_DIR whose recorded source and flags
 ;; and ext/ml digest match, so a sanitizer build can happen outside the GPU allocation), runs it on the mock driver and,
@@ -195,10 +209,16 @@
          (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
     (if fresh
       (print (cat "[INFO] " label " harness reused from " bdir))
-      (let ((b (sh/exec-cmd (append (cons cc flags)
-                                    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                          (sh/path-join dir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm"))
-                            "")))
+      (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+             (pdir (sh/realpath dir))
+             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                              (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+             (_ov (check (cat "emit PTX overlays (" label "): " (at ov 2)) (fx= 0 (at ov 0))))
+             (b (sh/exec-cmd (append (cons cc flags)
+                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
+                                           (sh/path-join pdir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm"))
+                             "")))
         (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
         (check "write harness stamp" (sh/write-atomic stamp key 384))))
     (run-case! (cat label ": mock CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
@@ -552,9 +572,13 @@
         (if (null cc)
           nil
           (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-                 (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                       "-fno-omit-frame-pointer" "-ffp-contract=off" "-fno-fast-math" "ext/ml/alien_ml_rt.c" "-o"
-                                       bin "-pthread" "-ldl" "-lm") "")))
+                 (ov (rb/emit-ptx-overlays-into "." dir "all"))
+                 (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+                 (b (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                               "-fno-omit-frame-pointer" "-ffp-contract=off" "-fno-fast-math")
+                                         (cdr ov)
+                                         (list "ext/ml/alien_ml_rt.c" "-o"
+                                               bin "-pthread" "-ldl" "-lm")) "")))
             (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
             bin))))))
 
