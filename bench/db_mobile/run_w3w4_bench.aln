@@ -37,6 +37,7 @@
 (def- run-w3-durable ((root str) (alien-bin str) (tmp str) (cc str)) -> str (!exec !fs !io)
   (let* ((lib-dir (sh/path-join root "lib"))
          (obj (sh/path-join tmp "profile_core_native_o2.o"))
+         (hc-obj (sh/path-join tmp "host_codec_native.o"))
          (exe (sh/path-join tmp "bench_w3_durable"))
          (al-dir (sh/path-join tmp "w3_alien"))
          (sq-dir (sh/path-join tmp "w3_sqlite"))
@@ -46,13 +47,17 @@
                                    "-O2" "--lib" "--lib-dir" lib-dir
                                    "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
                                    "--out-obj" obj)))
+         (_hc (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi"
+                                    "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
+                                    "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                    "--out-obj" hc-obj)))
          (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                    (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                    (sh/path-join root "bench/db_mobile/bench_w3_durable.c")
-                                   obj "-lsqlite3" "-pthread" "-lm" "-o" exe)))
+                                   obj hc-obj "-lsqlite3" "-pthread" "-lm" "-o" exe)))
          (al-json (must-exec-argv (list exe "alien" al-dir)))
          (sq-json (must-exec-argv (list exe "sqlite" sq-dir)))
          (ph-al (json-str-field al-json "point_hash"))
