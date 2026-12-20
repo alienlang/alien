@@ -535,22 +535,26 @@
 
 ;; True when two ascending closed range lists `((lo . hi) ...)` share a position.
 (def xa-air-ra-ranges-meet-p (a b)
-  (cond
-    ((or (null a) (null b)) nil)
-    ((fx< (cdr (car a)) (car (car b))) (xa-air-ra-ranges-meet-p (cdr a) b))
-    ((fx< (cdr (car b)) (car (car a))) (xa-air-ra-ranges-meet-p a (cdr b)))
-    (t t)))
+  (if (or (null a) (null b))
+    nil
+    (let ((r1 (car a)) (r2 (car b)))
+      (cond
+        ((fx< (cdr r1) (car r2)) (xa-air-ra-ranges-meet-p (cdr a) b))
+        ((fx< (cdr r2) (car r1)) (xa-air-ra-ranges-meet-p a (cdr b)))
+        (t t)))))
 
 ;; True when ascending range list `a` intersects single closed range `[lo, hi]`.
-(def- xa-air-ra-ranges-meet1-p (a lo hi)
-  (cond
-    ((null a) nil)
-    ((fx< (cdr (car a)) lo) (xa-air-ra-ranges-meet1-p (cdr a) lo hi))
-    ((fx<= (car (car a)) hi) t)
-    (t nil)))
+(def- xa-air-ra-ranges-meet1-p (a (lo i64) (hi i64))
+  (if (null a)
+    nil
+    (let ((r (car a)))
+      (cond
+        ((fx< (cdr r) lo) (xa-air-ra-ranges-meet1-p (cdr a) lo hi))
+        ((fx<= (car r) hi) t)
+        (t nil)))))
 
 ;; Fast-path occupancy fit check for a single closed range `[lo, hi]`.
-(def- xa-air-ra-lx-fits1-p (occ lo hi)
+(def- xa-air-ra-lx-fits1-p (occ (lo i64) (hi i64))
   (if (null occ)
     t
     (let* ((e0 (car occ)) (oend (car e0)))
@@ -562,13 +566,26 @@
             ((xa-air-ra-ranges-meet1-p ors lo hi) nil)
             (t (xa-air-ra-lx-fits1-p (cdr occ) lo hi))))))))
 
+;; Multi-range occupancy fit check: fast-paths single-range occupants via `ranges-meet1-p`.
+(def- xa-air-ra-lx-fits-multi-p (occ rs (s i64))
+  (if (null occ)
+    t
+    (let* ((e0 (car occ)) (oend (car e0)))
+      (if (fx< oend s)
+        (xa-air-ra-lx-fits-multi-p (cdr occ) rs s)
+        (let ((ors (car (cdr e0))))
+          (if (if (null (cdr ors))
+                (xa-air-ra-ranges-meet1-p rs (car (car ors)) (cdr (car ors)))
+                (xa-air-ra-ranges-meet-p ors rs))
+            nil
+            (xa-air-ra-lx-fits-multi-p (cdr occ) rs s)))))))
+
 ;; True when no unexpired occupant in `occ` has a live range meeting the ranges `rs` of an interval starting at `s`.
 (def xa-air-ra-lx-fits-p (occ rs s)
   (cond
     ((null occ) t)
     ((and (pairp rs) (null (cdr rs))) (xa-air-ra-lx-fits1-p occ (car (car rs)) (cdr (car rs))))
-    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs)) nil)
-    (t (xa-air-ra-lx-fits-p (cdr occ) rs s))))
+    (t (xa-air-ra-lx-fits-multi-p occ rs s))))
 
 ;; True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
 (def- xa-air-ra-lx-fits-class-p (occ rs s cls)
@@ -598,11 +615,27 @@
     ((and (null acc) (null (cdr occ))) occ)
     (t (xa-air-ra-occ-live (cdr occ) s (cons (car occ) acc)))))
 
+;; Fast-path single-range conflict search for `xa-air-ra-lx-conflict`.
+(def- xa-air-ra-lx-conflict1 (occ (lo i64) (hi i64) first)
+  (if (null occ)
+    first
+    (let* ((e0 (car occ)) (oend (car e0)))
+      (if (fx< oend lo)
+        (xa-air-ra-lx-conflict1 (cdr occ) lo hi first)
+        (let* ((ors (car (cdr e0)))
+               (hit (if (null (cdr ors))
+                      (fx<= (car (car ors)) hi)
+                      (xa-air-ra-ranges-meet1-p ors lo hi))))
+          (if hit
+            (if (null first) (xa-air-ra-lx-conflict1 (cdr occ) lo hi e0) 'many)
+            (xa-air-ra-lx-conflict1 (cdr occ) lo hi first)))))))
+
 ;; Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
 ;; take a second conflicting occupant, so stop there instead of materializing and traversing a list.
 (def xa-air-ra-lx-conflict (occ rs s first)
   (cond
     ((null occ) first)
+    ((and (pairp rs) (null (cdr rs))) (xa-air-ra-lx-conflict1 occ (car (car rs)) (cdr (car rs)) first))
     ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
      (if (null first) (xa-air-ra-lx-conflict (cdr occ) rs s (car occ)) 'many))
     (t (xa-air-ra-lx-conflict (cdr occ) rs s first))))
@@ -2415,7 +2448,7 @@
           (xa-air-ra-hoist-traps-loop ord0 (vec-ref hm 1) (vec-ref hm 2) (vec-ref hm 3) nil))))))
 
 ;; Maps each block id in `want` (`xa-air-ra-bset-new`) to its sole predecessor from successor lists, or -1 if multiple.
-(def- xa-air-ra-unique-preds-loop (blks i n want m)
+(def- xa-air-ra-unique-preds-loop (blks (i i64) (n i64) want (m !map)) -> !map
   (if (fx>= i n)
     m
     (xa-air-ra-unique-preds-loop blks (fx+ i 1) n want
@@ -2423,7 +2456,7 @@
 
 ;; Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 ;; distinct predecessor turns the entry into -1).
-(def- xa-air-ra-unique-preds-succs (succs p n want m)
+(def- xa-air-ra-unique-preds-succs (succs (p i64) (n i64) want (m !map)) -> !map
   (if (null succs)
     m
     (let ((s (car succs)))
@@ -2479,7 +2512,7 @@
 ;; Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 ;; predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 ;; block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
-(def- xa-air-ra-trap-hoist-map (ord blks want preds cold-v hs ps pm k)
+(def- xa-air-ra-trap-hoist-map (ord blks want preds cold-v hs ps (pm !map) (k i64))
   (if (null ord)
     (vec k hs ps pm)
     (let ((bid (car ord)))
@@ -2589,32 +2622,46 @@
 
 ;; True when adjacent x86-64 AIR-L instructions `ins` and `ins2` form a fusible `l.mul`+`l.umulh`/`l.mulh` pair.
 (def- xa-air-ra-remat-mul-pair-p (op args ins2)
-  (let ((op2 (str (xa-air-inst-op ins2))) (a2 (xa-air-inst-args ins2)))
-    (and (or (and (equal op "l.mul") (or (equal op2 "l.umulh") (equal op2 "l.mulh")))
-             (and (or (equal op "l.umulh") (equal op "l.mulh")) (equal op2 "l.mul")))
-         (pairp args) (pairp (cdr args)) (pairp a2) (pairp (cdr a2))
-         (or (and (equal (car args) (car a2)) (equal (nth 1 args) (nth 1 a2)))
-             (and (equal (car args) (nth 1 a2)) (equal (nth 1 args) (car a2)))))))
-;; Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
-;; unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
-(def- xa-air-ra-remat-scan-insts (insts (i i64) (n i64) tname defs bad)
-  (if (fx>= i n) (list defs bad)
-    (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
-           (dsts (vec-ref ins 1)) (args (vec-ref ins 3))
-           (pinned (or (equal op "h.refine")
-                       (and (equal tname "x86-64") (fx< (fx+ i 1) n)
-                            (xa-air-ra-remat-mul-pair-p op args (vec-ref insts (fx+ i 1))))))
-           (facts (vec-ref ins 4))
-           (bad1 (xa-air-ra-remat-mark-bad (if (null facts) nil (xa-air-ra-remat-fact-vars facts nil))
-                   (if pinned (xa-air-ra-remat-arg-vars args nil) nil) bad))
-           (cand (or (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
-                          (equal (str (nth 1 (car dsts))) "val")
-                          (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname))
-                     (xa-air-ra-remat-f64-p op dsts args tname) (xa-air-ra-remat-i64-p op dsts args tname)))
-           (dn (if cand (car (car dsts)) nil)))
-      (xa-air-ra-remat-scan-insts insts (fx+ i 1) n tname
-        (if (and cand (not (has defs dn))) (put defs dn ins) defs)
-        (if (and cand (has defs dn)) (put bad1 dn t) bad1)))))
+  (if (and (not (equal op "l.mul")) (not (equal op "l.umulh")) (not (equal op "l.mulh")))
+    nil
+    (let* ((op20 (xa-air-inst-op ins2)) (op2 (if (stringp op20) op20 (str op20))) (a2 (xa-air-inst-args ins2)))
+      (and (or (and (equal op "l.mul") (or (equal op2 "l.umulh") (equal op2 "l.mulh")))
+               (and (or (equal op "l.umulh") (equal op "l.mulh")) (equal op2 "l.mul")))
+           (pairp args) (pairp (cdr args)) (pairp a2) (pairp (cdr a2))
+           (or (and (equal (car args) (car a2)) (equal (nth 1 args) (nth 1 a2)))
+               (and (equal (car args) (nth 1 a2)) (equal (nth 1 args) (car a2))))))))
+;; Single-pass `!map` block+inst scanner for `xa-air-ra-remat-scan-blks` (zero persistent HAMT churn).
+(def- xa-air-ra-remat-scan-loop ((blocks vec) (b i64) (nb i64) (i i64) insts (ni i64) tname x64-p (defs !map) (bad !map))
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
+            (c0 (if (fx>= (len op) 2) (char-code-at op 0) 0))
+            (dsts (vec-ref ins 1)) (args (vec-ref ins 3)) (facts (vec-ref ins 4))
+            (pinned (cond
+                      ((fx= c0 104) (equal op "h.refine"))
+                      ((and x64-p (fx= c0 108) (fx< (fx+ i 1) ni))
+                       (xa-air-ra-remat-mul-pair-p op args (vec-ref insts (fx+ i 1))))
+                      (t nil)))
+            (fvars (if (null facts) nil (xa-air-ra-remat-fact-vars facts nil)))
+            (pvars (if pinned (xa-air-ra-remat-arg-vars args nil) nil))
+            ((bad1 !map) (if (and (null fvars) (null pvars)) bad (xa-air-ra-remat-mark-bad-u fvars pvars bad)))
+            (cand (cond
+                    ((fx= c0 104)
+                     (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
+                          (let ((dt (nth 1 (car dsts)))) (if (stringp dt) (equal dt "val") (equal (str dt) "val")))
+                          (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname)))
+                    ((fx= c0 108)
+                     (or (xa-air-ra-remat-f64-p op dsts args tname) (xa-air-ra-remat-i64-p op dsts args tname)))
+                    (t nil)))
+            (dn (if cand (car (car dsts)) nil))
+            (dup (and cand (has defs dn))))
+       (xa-air-ra-remat-scan-loop blocks b nb (fx+ i 1) insts ni tname x64-p
+         (if (and cand (not dup)) (put defs dn ins) defs)
+         (if dup (put bad1 dn t) bad1))))
+    ((fx< b nb)
+     (let ((is (vec-ref (vec-ref blocks b) 4)))
+       (xa-air-ra-remat-scan-loop blocks (fx+ b 1) nb 0 is (vec-len is) tname x64-p defs bad)))
+    (t (list defs bad))))
 ;; Variable names mentioned by `len-of` facts.
 (def- xa-air-ra-remat-fact-vars (facts acc)
   (cond
@@ -2628,21 +2675,13 @@
     ((null args) acc)
     ((and (pairp (car args)) (eq (car (car args)) 'var)) (xa-air-ra-remat-arg-vars (cdr args) (cons (nth 1 (car args)) acc)))
     (t (xa-air-ra-remat-arg-vars (cdr args) acc))))
-;; Adds two name lists to the must-not-split set.
-(def- xa-air-ra-remat-mark-bad (xs ys bad)
-  (cond
-    ((not (null xs)) (xa-air-ra-remat-mark-bad (cdr xs) ys (put bad (car xs) t)))
-    ((not (null ys)) (xa-air-ra-remat-mark-bad nil (cdr ys) (put bad (car ys) t)))
-    (t bad)))
-;; Scans every block, returning `(defs bad)` as in xa-air-ra-remat-scan-insts.
+;; Scans every block, returning `(defs bad)` of rematerializable constants and unsplit names.
 (def xa-air-ra-remat-scan-blks (blocks (b i64) (nb i64) tname defs bad)
-  (if (fx>= b nb)
-    (list defs bad)
-    (let* ((insts (vec-ref (vec-ref blocks b) 4))
-           (r (xa-air-ra-remat-scan-insts insts 0 (vec-len insts) tname defs bad)))
-      (xa-air-ra-remat-scan-blks blocks (fx+ b 1) nb tname (nth 0 r) (nth 1 r)))))
+  (let (((d0 !map) (if (fx= (map-len defs) 0) (map) (xa-air-copy-to-umap (map-keys defs) defs (map))))
+        ((b0 !map) (if (fx= (map-len bad) 0) (map) (xa-air-copy-to-umap (map-keys bad) bad (map)))))
+    (xa-air-ra-remat-scan-loop blocks b nb 0 nil 0 tname (equal tname "x86-64") d0 b0)))
 ;; Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.
-(def xa-air-ra-remat-spilled (vregs (i i64) (n i64) loc-map defs bad acc)
+(def xa-air-ra-remat-spilled (vregs (i i64) (n i64) loc-map defs bad (acc !map)) -> map
   (if (fx>= i n)
     acc
     (let* ((vr (vec-ref vregs i)) (nm (vec-ref vr 1)) (loc (get loc-map (vec-ref vr 0))))

@@ -1905,9 +1905,10 @@
            (oplen (len opstr))
            (c0 (if (fx> oplen 0) (char-code-at opstr 0) 0))
            (c2 (if (fx> oplen 2) (char-code-at opstr 2) 0))
-           (rmw (xa-be-x64-rmw-entry ctx ins))
+           (has-rmw (and (fx> (vec-len ctx) 15) (not (null (at ctx 15)))))
+           (rmw (if has-rmw (xa-be-x64-rmw-entry ctx ins) nil))
            ;; No lookahead fusion may swallow a later instruction of a fused read-modify-write triple.
-           (has-next (and (fx< (fx+ i 1) n) (not (xa-be-x64-rmw-near-p ctx insts (fx+ i 1) (fx+ i 4) n))))
+           (has-next (and (fx< (fx+ i 1) n) (or (not has-rmw) (not (xa-be-x64-rmw-near-p ctx insts (fx+ i 1) (fx+ i 4) n)))))
            (ins1 (if has-next (if (vecp insts) (vec-ref insts (fx+ i 1)) (nth (fx+ i 1) insts)) nil))
            (vfused (if (and has-next (fx= c0 118))
                      (or (xa-be-x64-try-vload-widen ins ins1 ctx st) (xa-be-x64-try-vcmp-mask512 ins ins1 ctx st)
@@ -2741,7 +2742,9 @@
 ;; Final single-pass microarch cleanup: dead `[rbp+off]` stores, dup const slots, slot->reg reload forward, copy-chain
 ;; break, branch-over-jmp inversion, fallthrough jmp deletion, and `cmp`/`test`+`jcc` macro-fusion adjacency.
 (def- xa-be-x64-up-walk-fall (ins op r1 smin ks sm acc)
-  (if (and (pairp r1) (pairp (cdr r1)) (or (fx= (car (cadr r1)) 5) (fx= (car (cadr r1)) 6))
+  (if (and (or (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 263))
+           (pairp r1) (pairp (cdr r1))
+           (let ((o2 (car (cadr r1)))) (or (fx= o2 5) (fx= o2 6)))
            (xa-be-x64-up-cmp-indep-p ins (car r1)))
     (let ((ks1 (if (fx= smin 0) nil (xa-be-x64-up-next-ks (car r1) (car (car r1)) smin ks acc)))
           (sm1 (if (fx= smin 0) nil (xa-be-x64-up-next-sm (car r1) (car (car r1)) smin sm))))

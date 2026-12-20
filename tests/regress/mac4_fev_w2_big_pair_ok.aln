@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2
+;; Wave 2 regression: pure in-range BigInt fast-path (+ - * / mod str format-sexp string-find),
+;; explicit improper nested pair descriptors (`pair-of`), and exact-byte `rt_w1s_read_stream` checks
+;; across 0, 4095, 4096, 4097, 8192, 8193, 65535, 65536, and 65537 byte zero-st_size FIFO streams.
+
+;; Exercise in-range 1024-bit BigInt arithmetic, string/sexp metering, and improper pair descriptors.
+(defmacro w2-fast-big-and-pair ()
+  (let* ((p512 13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096)
+         (p512m1 (- p512 1))
+         (prod (* p512m1 p512m1))
+         (q (/ prod p512m1))
+         (r (mod (+ prod 7) p512m1))
+         (ok-big (and (= q p512m1) (= r 7)))
+         (s (str q))
+         (ok-str (and (> (len s) 150) (= (string-find s "4095" 0) (- (len s) 4))))
+         (f (format-sexp (list 'k q "a|b")))
+         (ok-fmt (> (len f) 160))
+         (p1 (cons 1 "x"))
+         (p2 (cons 2 "y"))
+         (p3 (if (= (car p1) 1) p1 p2))
+         (q1 (cons p1 (cons "z" 3)))
+         (q2 (cons p2 (cons "w" 4)))
+         (q3 (if (= (car p3) 1) q1 q2))
+         (ok-pair (and (= (car p3) 1) (equal (cdr p3) "x")
+                       (= (car (car q3)) 1) (equal (car (cdr q3)) "z") (= (cdr (cdr q3)) 3))))
+    (if (and ok-big ok-str ok-fmt ok-pair) 42 0)))
+
+;; Verify every byte `s[i]` equals `97 + (i mod 26)` over `0..n-1`.
+(def- chk-pat ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (byte s i) (fx+ 97 (fxmod i 26))) (chk-pat s (fx+ i 1) n))
+    (t nil)))
+
+;; Spawn a deterministic `n`-byte FIFO writer and verify `read-file` (`rt_w1s_read_stream`) returns exact bytes.
+(def- chk-fifo ((n i64)) -> bool (!fs-ro !exec)
+  (let* ((ns (str n))
+         (r (sys-exec
+              (list "/bin/sh" "-c"
+                (cat "d=$(mktemp -d /tmp/aln_w2_fifo.XXXXXX); p=\"$d/f\"; mkfifo \"$p\"; "
+                     "(awk -v n=" ns " 'BEGIN{s=\"abcdefghijklmnopqrstuvwxyz\"; q=int(n/26); for(i=0;i<q;i++) printf \"%s\", s; r=n%26; if(r>0) printf \"%s\", substr(s,1,r)}' > \"$p\" </dev/null 2>/dev/null; rm -rf \"$d\") >/dev/null 2>&1 & "
+                     "printf '%s' \"$p\""))
+              "")))
+    (if (not (fx= (car r) 0))
+      nil
+      (let* ((path (nth 1 r))
+             (data (read-file path)))
+        (and (stringp data) (fx= (len data) n) (chk-pat data 0 n))))))
+
+;; Exercise `rt_w1s_read_stream` across 0/4K/8K/64K growth FIFO boundaries and the fast-path BigInt/pair macro.
+(def main () (!fs-ro !exec)
+  (if (and (chk-fifo 0) (chk-fifo 4095) (chk-fifo 4096)
+           (chk-fifo 4097) (chk-fifo 8192) (chk-fifo 8193)
+           (chk-fifo 65535) (chk-fifo 65536) (chk-fifo 65537))
+    (w2-fast-big-and-pair)
+    0))

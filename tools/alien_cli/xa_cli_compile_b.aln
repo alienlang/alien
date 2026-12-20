@@ -1271,3 +1271,23 @@
          (r7 (xac-push-opt-kv r6b "--wasm-min-pages" (get opts "wasm-min-pages")))
          (r8 (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))
     (xac-push-opt-kv r8 "--wasm-stack-size" (get opts "wasm-stack-size"))))
+
+;; Format 16 CSPRNG bytes into a canonical 36-byte lowercase RFC 4122 v4 UUID string `8-4-4-4-12` using `strbuf`.
+(def- xac-uuid-hex-loop ((raw str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 16)
+    (strbuf-to-str sb)
+    (let* (((sb0 !strbuf) (if (or (fx= i 4) (fx= i 6) (fx= i 8) (fx= i 10)) (strbuf-push-byte! sb 45) sb))
+           (b0 (at raw i))
+           (b (cond ((fx= i 6) (fxor (fxand b0 15) 64)) ((fx= i 8) (fxor (fxand b0 63) 128)) (t b0)))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           (ch-hi (if (fx< hi 10) (fx+ hi 48) (fx+ hi 87)))
+           (ch-lo (if (fx< lo 10) (fx+ lo 48) (fx+ lo 87))))
+      (xac-uuid-hex-loop raw (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb0 ch-hi) ch-lo)))))
+
+;; Generate a 36-byte lowercase RFC 4122 v4 CSPRNG UUID via `sys-random-bytes` (1 syscall, zero procfs open/read), falling back to procfs.
+(def xac-fast-uuid () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-random-bytes 16)))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx= (len (at r 1)) 16))
+      (xac-uuid-hex-loop (at r 1) 0 (strbuf-new 36))
+      nil)))
