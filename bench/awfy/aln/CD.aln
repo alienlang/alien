@@ -514,30 +514,29 @@
     (let* ((x0 (f64-vec-ref fmem 0))
            (y0 (f64-vec-ref fmem 1))
            (xv (f64-vec-ref fmem 2))
-           (yv (f64-vec-ref fmem 3))
-           (x-zero (f64= xv 0.0))
-           (x-ok
-            (if x-zero
-              (and (f64<= vx (f64+ x0 0.5)) (f64<= (f64- x0 0.5) (f64+ vx 2.0)))
-              (let* ((ax (f64/ (f64- (f64- vx 0.5) x0) xv))
-                     (bx (f64/ (f64- (f64+ vx 2.5) x0) xv))
-                     (lox (if (f64< xv 0.0) bx ax))
-                     (hix (if (f64< xv 0.0) ax bx)))
-                (and (f64<= lox 1.0) (f64<= 0.0 hix))))))
-      (cond
-        ((not x-ok) nil)
-        ((f64= yv 0.0) (and (f64<= vy (f64+ y0 0.5)) (f64<= (f64- y0 0.5) (f64+ vy 2.0))))
-        (t
-         (let* ((ay (f64/ (f64- (f64- vy 0.5) y0) yv))
-                (by (f64/ (f64- (f64+ vy 2.5) y0) yv))
-                (loy (if (f64< yv 0.0) by ay))
-                (hiy (if (f64< yv 0.0) ay by)))
-           (if x-zero
-             (and (f64<= loy 1.0) (f64<= 0.0 hiy))
-             (let* ((ax (f64/ (f64- (f64- vx 0.5) x0) xv))
-                    (bx (f64/ (f64- (f64+ vx 2.5) x0) xv))
-                    (lox (if (f64< xv 0.0) bx ax))
-                    (hix (if (f64< xv 0.0) ax bx)))
+           (yv (f64-vec-ref fmem 3)))
+      (if (f64= xv 0.0)
+        (and (f64<= vx (f64+ x0 0.5))
+             (f64<= (f64- x0 0.5) (f64+ vx 2.0))
+             (if (f64= yv 0.0)
+               (and (f64<= vy (f64+ y0 0.5)) (f64<= (f64- y0 0.5) (f64+ vy 2.0)))
+               (let* ((ay (f64/ (f64- (f64- vy 0.5) y0) yv))
+                      (by (f64/ (f64- (f64+ vy 2.5) y0) yv))
+                      (loy (if (f64< yv 0.0) by ay))
+                      (hiy (if (f64< yv 0.0) ay by)))
+                 (and (f64<= loy 1.0) (f64<= 0.0 hiy)))))
+        (let* ((ax (f64/ (f64- (f64- vx 0.5) x0) xv))
+               (bx (f64/ (f64- (f64+ vx 2.5) x0) xv))
+               (lox (if (f64< xv 0.0) bx ax))
+               (hix (if (f64< xv 0.0) ax bx)))
+          (cond
+            ((not (and (f64<= lox 1.0) (f64<= 0.0 hix))) nil)
+            ((f64= yv 0.0) (and (f64<= vy (f64+ y0 0.5)) (f64<= (f64- y0 0.5) (f64+ vy 2.0))))
+            (t
+             (let* ((ay (f64/ (f64- (f64- vy 0.5) y0) yv))
+                    (by (f64/ (f64- (f64+ vy 2.5) y0) yv))
+                    (loy (if (f64< yv 0.0) by ay))
+                    (hiy (if (f64< yv 0.0) ay by)))
                (and (f64<= loy 1.0) (f64<= 0.0 hiy) (f64<= loy hix) (f64<= lox hiy))))))))))
 
 ;; Call-free 8-arg leaf DFS pop loop for `0 < xv < 1e100, 0 < yv < 1e100` (4 GPR + 4 raw f64).
@@ -558,9 +557,12 @@
   (and (f64> vx (f64-vec-ref fmem 8)) (f64< vx (f64-vec-ref fmem 9))
        (f64> vy (f64-vec-ref fmem 10)) (f64< vy (f64-vec-ref fmem 11))))
 
-;; Classify motion velocity quadrant once per motion: `0` for fast finite `|xv|, |yv| < 1e100`, `2` for extreme/NaN.
-(def- motion-vel-mode ((xv f64) (yv f64)) -> i64
-  (if (and (f64> xv -1.0e100) (f64< xv 1.0e100) (f64> yv -1.0e100) (f64< yv 1.0e100)) 0 2))
+;; Classify motion once per motion: `0` when endpoints are finite within `(-1e6, 1e6)`, `2` for extreme/NaN fallback.
+(def- motion-vel-mode ((nx0 f64) (ny0 f64) (nx1 f64) (ny1 f64)) -> i64
+  (if (and (f64> nx0 -1.0e6) (f64< nx0 1.0e6) (f64> ny0 -1.0e6) (f64< ny0 1.0e6)
+           (f64> nx1 -1.0e6) (f64< nx1 1.0e6) (f64> ny1 -1.0e6) (f64< ny1 1.0e6))
+    0
+    2))
 
 ;; Push the 4 diagonal neighbors (`-h-v`, `-h+v`, `+h-v`, `+h+v`) at `fmem[o..o+7]` using precomputed `(xm, xp, ym, yp)`.
 (def- push-4-diag ((fmem !f64-vec) (o i64) (xm f64) (xp f64) (ym f64) (yp f64)) -> !f64-vec
@@ -644,6 +646,14 @@
          (xhi (if (f64< xhi0 1000.0) xhi0 1000.0))
          (ylo (if (f64> ylo0 0.0) ylo0 0.0))
          (yhi (if (f64< yhi0 1000.0) yhi0 1000.0))
+         (sxlo0 (f64- nx0 2.499999999))
+         (sxhi0 (f64+ nx0 0.499999999))
+         (sylo0 (f64- ny0 2.499999999))
+         (syhi0 (f64+ ny0 0.499999999))
+         (sxlo (if (f64> sxlo0 0.0) sxlo0 0.0))
+         (sxhi (if (f64< sxhi0 1000.0) sxhi0 1000.0))
+         (sylo (if (f64> sylo0 0.0) sylo0 0.0))
+         (syhi (if (f64< syhi0 1000.0) syhi0 1000.0))
          ((f1 !f64-vec) (f64-vec-set fmem 0 nx0))
          ((f2 !f64-vec) (f64-vec-set f1 1 ny0))
          ((f3 !f64-vec) (f64-vec-set f2 2 (f64- nx1 nx0)))
@@ -652,10 +662,10 @@
          ((f6 !f64-vec) (f64-vec-set f5 5 xhi))
          ((f7 !f64-vec) (f64-vec-set f6 6 ylo))
          ((f8 !f64-vec) (f64-vec-set f7 7 yhi))
-         ((f9 !f64-vec) (f64-vec-set f8 8 (f64- xmax 2.499999999)))
-         ((f10 !f64-vec) (f64-vec-set f9 9 (f64+ xmin 0.499999999)))
-         ((f11 !f64-vec) (f64-vec-set f10 10 (f64- ymin 2.499999999)))
-         ((f12 !f64-vec) (f64-vec-set f11 11 (f64+ ymax 0.499999999)))
+         ((f9 !f64-vec) (f64-vec-set f8 8 sxlo))
+         ((f10 !f64-vec) (f64-vec-set f9 9 sxhi))
+         ((f11 !f64-vec) (f64-vec-set f10 10 sylo))
+         ((f12 !f64-vec) (f64-vec-set f11 11 syhi))
          ((f13 !f64-vec) (f64-vec-set f12 b-stk (voxel-coord nx0))))
     (f64-vec-set f13 (fx+ b-stk 1) (voxel-coord ny0))))
 
@@ -668,7 +678,9 @@
           imem
           (let* ((b-sn (i32-vec-ref imem 9))
                  ((f1 !f64-vec) (init-motion-fmem fmem mpos nmid b-stk))
-                 (vm (motion-vel-mode (f64-vec-ref f1 2) (f64-vec-ref f1 3)))
+                 (mo (fx* nmid 6))
+                 (vm (motion-vel-mode (f64-vec-ref mpos mo) (f64-vec-ref mpos (fx+ mo 1))
+                                      (f64-vec-ref mpos (fx+ mo 3)) (f64-vec-ref mpos (fx+ mo 4))))
                  ((i1 !i32-vec) (i32-vec-set imem 3 0))
                  ((i2 !i32-vec) (i32-vec-set i1 4 b-sn))
                  ((i3 !i32-vec) (i32-vec-set i2 20 vm)))

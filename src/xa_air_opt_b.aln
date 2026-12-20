@@ -2282,7 +2282,7 @@
                     (null (xa-air-inst-facts ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.add")
                     (pairp as) (pairp (cdr as)) (null (cddr as)) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (equal (nth 1 as) '(imm-i 0))
                     (let ((c (xa-air-v-op-arg1 (nth 0 as))))
-                      (and (xa-air-opt-kb-word-p c) (= (mod c 8) 0) (let ((c2 (xa-air-dp-sar-exact c 3))) (and (>= c2 -2147483648) (<= c2 2147483647))))))))
+                      (and (xa-air-opt-kb-word-p c) (= (mod c 8) 0) (let ((c2 (xa-air-dp-sar-exact c 3))) (and (>= c2 -288230376151711743) (<= c2 288230376151711743))))))))
       (xa-air-opt-sf-c64-is iv (fx+ i 1) n (if ok (put acc (xa-air-v-dst-name (car ds)) (xa-air-v-op-arg1 (nth 0 as))) acc)))))
 ;; Accumulates hoisted `c64` 8-aligned imm32-shifted constants across all blocks.
 (def- xa-air-opt-sf-c64-blks ((blocks vec) (b i64) (nb i64) acc)
@@ -2568,6 +2568,19 @@
              (null (xa-air-inst-facts ins)) (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
              (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (let ((s (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-s3-fixnum-p s) (>= s 0) (<= s 60))))
       (cons (nth 0 as) (fx+ (xa-air-v-op-arg1 (nth 1 as)) 3)) nil)))
+;; Extend `xa-air-opt-sf-track-fit61` with `l.shr >= 7` (`'f57`), `l.xor` with `[0, 2^57-1]`, and `l.add`/`l.sub` of `fit60` with `|k| <= 2^58-1`.
+(def- xa-air-opt-sf-track-f61-ex (d0 op args valtbl f61 f60 lt-m ge0)
+  (let* ((fp (xa-air-opt-sf-track-fit61 d0 op args valtbl f61 f60 lt-m ge0)) (r61 (car fp)) (r60 (cdr fp)))
+    (if (not (and (pairp args) (pairp (cdr args)))) fp
+      (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (t0 (xa-air-v-op-tag a0)) (t1 (xa-air-v-op-tag a1))
+             (k1 (if (eq t1 'imm-i) (xa-air-v-op-arg1 a1) nil)) (k0 (if (eq t0 'imm-i) (xa-air-v-op-arg1 a0) nil)))
+        (cond
+          ((and (equal op "l.shr") (not (null k1)) (xa-air-l-fixnum-fits k1) (fx>= (fxand k1 63) 7)) (cons (put r61 d0 t) (put r60 d0 'f57)))
+          ((and (equal op "l.xor") (eq t0 'var) (not (null k1)) (eq (get r60 (xa-air-v-op-arg1 a0)) 'f57) (xa-air-opt-kb-word-p k1) (>= k1 0) (<= k1 144115188075855871)) (cons (put r61 d0 t) (put r60 d0 'f57)))
+          ((and (or (equal op "l.add") (equal op "l.sub")) (eq t0 'var) (eq t1 'var) (eq (get r60 (xa-air-v-op-arg1 a0)) 'f57) (eq (get r60 (xa-air-v-op-arg1 a1)) 'f57)) (cons (put r61 d0 t) (put r60 d0 t)))
+          ((and (or (equal op "l.add") (equal op "l.sub")) (not (has r61 d0)) (eq t0 'var) (not (null k1)) (has r60 (xa-air-v-op-arg1 a0)) (xa-air-opt-kb-word-p k1) (>= k1 -288230376151711743) (<= k1 288230376151711743)) (cons (put r61 d0 t) r60))
+          ((and (equal op "l.add") (not (has r61 d0)) (eq t1 'var) (not (null k0)) (has r60 (xa-air-v-op-arg1 a1)) (xa-air-opt-kb-word-p k0) (>= k0 -288230376151711743) (<= k0 288230376151711743)) (cons (put r61 d0 t) r60))
+          (t fp))))))
 ;; Factors `(l.shl _ k)` through `l.or`/`l.and`/`l.xor`/`l.add`/`l.sub`/`l.shl`, cancels `(l.sar (l.shl fit61 3) r)`, and untags `shl3` cmps.
 (def- xa-air-opt-sf-insts ((insts vec) (i i64) (n i64) (blocks vec) valtbl uses-m sar3-m c64-m fp0-u shl-m fit61-m fit60-m lt-m ge0-m cm-m len-m ak-m subst (tid i64) acc chg)
   (if (fx>= i n)
@@ -2585,7 +2598,7 @@
            (dty (if one (str (xa-air-v-param-type (car dsts))) ""))
            (shl0 shl-m)
            (i64p (and one (equal dty "i64")))
-           (fp (if i64p (xa-air-opt-sf-track-fit61 d0 op args valtbl fit61-m fit60-m lt-m ge0-m) (cons fit61-m fit60-m)))
+           (fp (if i64p (xa-air-opt-sf-track-f61-ex d0 op args valtbl fit61-m fit60-m lt-m ge0-m) (cons fit61-m fit60-m)))
            (fit1 (car fp))
            (fit01 (cdr fp))
            (ge01 (if (and i64p (xa-air-opt-sf-inst-ge0-p op args valtbl ge0-m fit01)) (put ge0-m d0 t) ge0-m))
@@ -2654,7 +2667,7 @@
              (let* ((fr (xa-air-opt-fresh-var "_sf_" tid valtbl)) (tv (car fr)) (mk (car m))
                     (x-op (if (eq mk 'imm-l) (list 'imm-i (nth 1 m)) (nth 1 m)))
                     (y-op (if (eq mk 'imm-r) (list 'imm-i (nth 2 m)) (nth 2 m))) (k (nth 3 m))
-                    (fp2 (xa-air-opt-sf-track-fit61 tv op (list x-op y-op) valtbl fit1 fit01 lt-m ge01))
+                    (fp2 (xa-air-opt-sf-track-f61-ex tv op (list x-op y-op) valtbl fit1 fit01 lt-m ge01))
                     (need-f61 (and (fx= k 3) (or (equal op "l.add") (equal op "l.sub") (nth 4 m)))))
                (if (and need-f61 (not (has (car fp2) tv)))
                  (xa-air-opt-sf-insts insts (fx+ i 1) n blocks valtbl uses-m sar3-m c64-m fp0-u shl0 fit1 fit01 lt-m ge01 cm-m len1 ak1 subst tid kacc schg)

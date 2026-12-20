@@ -2191,13 +2191,13 @@
                (xa-air-uiv2-edges-ops (cdr ops) b hname pos (if (fx< pos (xa-list-len ea)) (cons (cons b (nth pos ea)) acc) acc))))
             ((eq tg 'sw-arm) (xa-air-uiv2-edges-ops (cons (nth 2 op) (cdr ops)) b hname pos acc))
             (t (xa-air-uiv2-edges-ops (cdr ops) b hname pos acc))))))
-;; True when `vbits` (result of `l.val.bits p`) feeds `l.sar 3`, `l.add`/`l.sub`, or signed/eq comparison in `bks`.
-(def- xa-air-uiv2-vbits-pays-p (vbits bks (blocks vec))
+;; True when `vbits` (result of `l.val.bits p`) feeds `l.sar 3`, `l.add`/`l.sub`, or (unless `arith-only`) signed/eq comparison in `bks`.
+(def- xa-air-uiv2-vbits-pays-p (vbits bks (blocks vec) arith-only)
   (if (null bks) nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks (car bks)))))
-      (if (xa-air-uiv2-vbits-pays-is iv 0 (vec-len iv) vbits) t (xa-air-uiv2-vbits-pays-p vbits (cdr bks) blocks)))))
-;; Checks whether `vbits` feeds an untaggable shift, add/sub, or comparison inside instruction vector `iv`.
-(def- xa-air-uiv2-vbits-pays-is ((iv vec) (i i64) (n i64) vbits)
+      (if (xa-air-uiv2-vbits-pays-is iv 0 (vec-len iv) vbits arith-only) t (xa-air-uiv2-vbits-pays-p vbits (cdr bks) blocks arith-only)))))
+;; Checks whether `vbits` feeds an untaggable shift, add/sub, or (unless `arith-only`) comparison inside instruction vector `iv`.
+(def- xa-air-uiv2-vbits-pays-is ((iv vec) (i i64) (n i64) vbits arith-only)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (hit (and (pairp as) (pairp (cdr as))
@@ -2207,31 +2207,31 @@
                               (let ((m (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-opt-kb-word-p m) (= (mod m 8) 0))))
                          (and (or (equal op "l.add") (equal op "l.sub"))
                               (or (equal (nth 0 as) (xa-air-vop vbits)) (equal (nth 1 as) (xa-air-vop vbits))))
-                         (and (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
+                         (and (not arith-only) (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
                               (or (equal (nth 0 as) (xa-air-vop vbits)) (equal (nth 1 as) (xa-air-vop vbits))))))))
-      (if hit t (xa-air-uiv2-vbits-pays-is iv (fx+ i 1) n vbits)))))
+      (if hit t (xa-air-uiv2-vbits-pays-is iv (fx+ i 1) n vbits arith-only)))))
 ;; Check `p`'s uses across `blocks`: rejects hot-loop non-`l.val.bits` uses (except edges to `cand-pos-m` of `hname`).
 ;; Returns `(has-any-vbits . has-val-use-anywhere)` or nil.
 (def- xa-air-uiv2-chk-uses (p (hbid i64) hname (pos i64) body-set (blocks vec) (b i64) (nb i64) cand-pos-m has-vb any-val)
   (if (fx>= b nb) (cons has-vb any-val)
     (let* ((blk (vec-ref blocks b)) (in-lp (has body-set b))
            (cold-p (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "pwf-cold")))
-           (iv (xa-air-blk-insts blk)) (ir (xa-air-uiv2-chk-is iv 0 (vec-len iv) p in-lp cold-p has-vb any-val)))
+           (iv (xa-air-blk-insts blk)) (ir (xa-air-uiv2-chk-is iv 0 (vec-len iv) p in-lp cold-p (fx= b hbid) has-vb any-val)))
       (if (null ir) nil
         (let* ((tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm)))
                (tr (xa-air-uiv2-chk-tm tas p hname pos in-lp cold-p cand-pos-m (cdr ir))))
           (if (null tr) nil
             (xa-air-uiv2-chk-uses p hbid hname pos body-set blocks (fx+ b 1) nb cand-pos-m (car ir) (cdr tr))))))))
-;; Validates uses of `p` inside one block's instructions, rejecting hot-loop non-`l.val.bits` and pinned uses.
-(def- xa-air-uiv2-chk-is ((iv vec) (i i64) (n i64) p in-lp cold-p has-vb any-val)
+;; Validates uses of `p` inside one block's instructions, rejecting hot-loop non-`l.val.bits` (except non-header `call`/`call.u`) and pinned uses.
+(def- xa-air-uiv2-chk-is ((iv vec) (i i64) (n i64) p in-lp cold-p is-hdr-b has-vb any-val)
   (if (fx>= i n) (cons has-vb any-val)
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
-      (cond ((not (xa-air-uiv2-ops-has-p as p)) (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p has-vb any-val))
+      (cond ((not (xa-air-uiv2-ops-has-p as p)) (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p is-hdr-b has-vb any-val))
             ((xa-air-r1-pinned-inst-p ins) nil)
             ((and (equal op "l.val.bits") (pairp as) (null (cdr as)) (equal (car as) (xa-air-vop p)))
-             (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p t any-val))
-            ((and in-lp (not cold-p)) nil)
-            (t (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p has-vb t))))))
+             (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p is-hdr-b t any-val))
+            ((and in-lp (not cold-p) (not (and (not is-hdr-b) (or (equal op "call") (equal op "call.u"))))) nil)
+            (t (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p is-hdr-b has-vb t))))))
 ;; Validates uses of `p` inside one block's terminator, allowing self/partner header edges and exit uses.
 (def- xa-air-uiv2-chk-tm (ops p hname (pos i64) in-lp cold-p cand-pos-m any-val)
   (if (null ops) (cons t any-val)
@@ -2271,7 +2271,7 @@
     (let ((e (car es)))
       (xa-air-sroa-inc-pos (cdr es) pos (if (fx< pos (xa-list-len (cdr e))) (cons (cons (car e) (nth pos (cdr e))) acc) acc)))))
 ;; Select all profitable `val (fix)` params of header `hbid` (recording proven `fit60` range flag in element 3).
-(def- xa-air-uiv2-pick-params (ps (j i64) (hbid i64) hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m acc)
+(def- xa-air-uiv2-pick-params (ps (j i64) (hbid i64) hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m arith-only acc)
   (if (null ps) (reverse acc)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (pfs (xa-air-v-param-facts p))
            (ok0 (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-v-has-fact-p pfs "fix")
@@ -2280,14 +2280,14 @@
            (ok1 (and ok0 (pairp eds) (pairp (cdr eds)) (xa-air-uiv2-eds-vars-p eds)))
            (ur (if ok1 (xa-air-uiv2-chk-uses pn hbid hname j body-set blocks 0 nb cand-m nil nil) nil))
            (vb-nm (if (and (pairp ur) (car ur)) (xa-air-uiv2-find-vbits-body all-ks blocks pn) nil))
-           (pays (and (not (null vb-nm)) (xa-air-uiv2-vbits-pays-p vb-nm all-ks blocks)))
+           (pays (and (not (null vb-nm)) (xa-air-uiv2-vbits-pays-p vb-nm all-ks blocks arith-only)))
            (rg (if pays (xa-air-opt-kb-param-rng pfs) nil))
            (f60 (cond ((not pays) nil)
                       ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) 'f57)
                       ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) t)
                       ((xa-air-uiv2-infer-f60-p eds pn hbid body-set blocks idom valtbl fn) 'f57)
                       (t nil))))
-      (xa-air-uiv2-pick-params (cdr ps) (fx+ j 1) hbid hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m
+      (xa-air-uiv2-pick-params (cdr ps) (fx+ j 1) hbid hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m arith-only
         (if pays (cons (list j pn (cdr ur) f60) acc) acc)))))
 ;; Returns true when every incoming edge argument in `eds` is a `'var` operand.
 (def- xa-air-uiv2-eds-vars-p (eds)
@@ -2514,12 +2514,12 @@
                                         (equal rn "rt_x64_u8_copy_fast") (equal rn "rt_w1d_u8_move"))))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
-(def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) idom valtbl fn frefs cm (only-pos i64) inc-m)
+(def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) idom valtbl fn frefs cm (only-pos i64) inc-m arith-only)
   (if (fx= (map-len cm) 0) nil
-    (let* ((sel (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks nb idom valtbl fn frefs cm inc-m nil) only-pos))
+    (let* ((sel (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks nb idom valtbl fn frefs cm inc-m arith-only nil) only-pos))
            (cm1 (xa-air-uiv2-sel-pos-set sel (map))))
       (if (or (null sel) (fx= (map-len cm1) (map-len cm))) sel
-        (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb idom valtbl fn frefs cm1 only-pos inc-m)))))
+        (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb idom valtbl fn frefs cm1 only-pos inc-m arith-only)))))
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
 (def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom be-m valtbl frefs inst-tgts (only-pos i64) f60-m inc-m)
   (if (null rpo)
@@ -2537,9 +2537,10 @@
         (is-hdr
          (let* ((body-set (xa-air-cs-loop-bfs bes h preds-m (put (map) h t)))
                 (body-ks (map-keys body-set))
-                (hot-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
+                (raw-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
+                (hot-gc (and raw-gc (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))))
                 (cm0 (cond (hot-gc (map)) ((fx>= only-pos 0) (put (map) only-pos t)) (t (xa-air-uiv2-cand-pos bps 0 frefs valtbl (map)))))
-                (sel (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks (vec-len blocks) idom valtbl fn frefs cm0 only-pos inc-m)))
+                (sel (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks (vec-len blocks) idom valtbl fn frefs cm0 only-pos inc-m raw-gc)))
            (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom be-m valtbl frefs inst-tgts only-pos f60-m inc-m)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom f60-m))))
         (is-join

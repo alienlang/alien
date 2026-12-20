@@ -2923,3 +2923,78 @@
   (cond ((or (fx= (map-len len-m) 0) (fx>= b nb)) len-m)
         (t (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
              (xa-air-r3wg-ext-len-m blocks (fx+ b 1) nb (xa-air-r3wg-ext-len-iv iv 0 (vec-len iv) b len-m))))))
+
+;; Collect entry parameters whose facts prove an immutable length word (`+3` packed-vec, `+6` string).
+(def- xa-air-ho-ep-map (ps m)
+  (if (null ps) m
+    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
+           (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3) ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
+      (xa-air-ho-ep-map (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
+;; Return base param name when `ins` is a matching immutable `(l.load i64 v (i ep-m[v]))`, else nil.
+(def- xa-air-ho-match (ins ep-m)
+  (let ((o (xa-air-inst-op ins)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+    (if (and (or (eq o 'l.load) (and (stringp o) (equal o "l.load"))) (null (xa-air-inst-attrs ins))
+             (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+             (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
+             (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i))
+      (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (want (get ep-m v)))
+        (if (and (numberp want) (equal (xa-air-v-op-arg1 (nth 2 as)) want)) v nil)) nil)))
+;; Scan one block's instructions recording immutable entry-param length loads into `(cnt hot b0 hins)`.
+(def- xa-air-ho-scan-iv ((iv vec) (i i64) (n i64) (b i64) hot-p ep-m cnt hot b0 hins)
+  (if (fx>= i n) (list cnt hot b0 hins)
+    (let* ((ins (vec-ref iv i)) (v (xa-air-ho-match ins ep-m)))
+      (if (null v) (xa-air-ho-scan-iv iv (fx+ i 1) n b hot-p ep-m cnt hot b0 hins)
+        (let* ((c0 (let ((x (get cnt v))) (if (numberp x) x 0))) (dn (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
+          (xa-air-ho-scan-iv iv (fx+ i 1) n b hot-p ep-m (put cnt v (fx+ c0 1)) (if hot-p (put hot v t) hot)
+            (if (and (fx= b 0) (null (get b0 v))) (put b0 v dn) b0)
+            (if (and hot-p (null (get b0 v)) (null (get hins v))) (put hins v ins) hins)))))))
+;; Scan all blocks for immutable entry-param length loads.
+(def- xa-air-ho-scan-blks ((blks vec) (b i64) (nb i64) ep-m cnt hot b0 hins)
+  (if (fx>= b nb) (list cnt hot b0 hins)
+    (let* ((blk (vec-ref blks b)) (ba (xa-air-blk-attrs blk)) (iv (xa-air-blk-insts blk))
+           (hot-p (not (or (xa-air-v-has-attr-p ba "cold") (xa-air-v-has-attr-p ba "pwf-cold"))))
+           (r (xa-air-ho-scan-iv iv 0 (vec-len iv) b hot-p ep-m cnt hot b0 hins)))
+      (xa-air-ho-scan-blks blks (fx+ b 1) nb ep-m (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
+;; Select qualifying entry params to hoist/CSE into block 0, building `(canon-m . prep0)`.
+(def- xa-air-ho-select (ks cnt hot b0 hins has-lh b0-lh cm prep)
+  (if (null ks) (cons cm (reverse prep))
+    (let* ((v (car ks)) (c (get cnt v)) (d0 (get b0 v)) (hi (get hins v))
+           (ok (and (get hot v) (fx>= c 2) (or (not (null d0)) (not (null hi))))))
+      (cond ((not ok) (xa-air-ho-select (cdr ks) cnt hot b0 hins has-lh b0-lh cm prep))
+            ((not (null d0)) (xa-air-ho-select (cdr ks) cnt hot b0 hins has-lh b0-lh (put cm v d0) prep))
+            (t (xa-air-ho-select (cdr ks) cnt hot b0 hins has-lh b0-lh (put cm v (xa-air-v-dst-name (car (xa-air-inst-dsts hi)))) (cons hi prep)))))))
+;; Filter duplicate/hoisted length loads out of one block and record SSA substitutions.
+(def- xa-air-ho-rw-iv ((iv vec) (i i64) (n i64) (b i64) ep-m cm b0 sub acc chg)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) sub chg)
+    (let* ((ins (vec-ref iv i)) (v (xa-air-ho-match ins ep-m)) (cn (if (null v) nil (get cm v))))
+      (if (null cn) (xa-air-ho-rw-iv iv (fx+ i 1) n b ep-m cm b0 sub (cons ins acc) chg)
+        (let ((dn (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
+          (if (and (fx= b 0) (equal dn cn) (not (null (get b0 v))))
+            (xa-air-ho-rw-iv iv (fx+ i 1) n b ep-m cm b0 sub (cons ins acc) chg)
+            (xa-air-ho-rw-iv iv (fx+ i 1) n b ep-m cm b0 (if (equal dn cn) sub (put sub dn (xa-air-vop cn))) acc t)))))))
+;; Rewrite all blocks, prepending hoisted length loads into block 0.
+(def- xa-air-ho-rw-blks ((blks vec) (b i64) (nb i64) ep-m cm b0 prep0 sub acc)
+  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) sub)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+           (r (xa-air-ho-rw-iv iv 0 (vec-len iv) b ep-m cm b0 sub nil nil)) (rv (nth 0 r))
+           (iv1 (if (and (fx= b 0) (pairp prep0))
+                  (xa-air-list-to-vec (xa-air-r1-prepend-list prep0 (xa-air-opt-licm-vec-to-list rv (fx- (vec-len rv) 1) nil))) rv))
+           (nblk (if (or (nth 2 r) (and (fx= b 0) (pairp prep0)))
+                   (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
+      (xa-air-ho-rw-blks blks (fx+ b 1) nb ep-m cm b0 prep0 (nth 1 r) (cons nblk acc)))))
+;; Public AIR-L pass: hoist & CSE immutable entry-param packed-vec (`+3`) and string (`+6`) length loads into block 0.
+(def xa-air-opt-hoist-objlen-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (or (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 2)) fn
+      (let ((ep-m (xa-air-ho-ep-map (xa-air-blk-params (vec-ref blks 0)) (map))))
+        (if (fx= (map-len ep-m) 0) fn
+          (let* ((sc (xa-air-ho-scan-blks blks 0 nb ep-m (map) (map) (map) (map))) (cnt (nth 0 sc)))
+            (if (fx= (map-len cnt) 0) fn
+              (let* ((sel (xa-air-ho-select (map-keys cnt) cnt (nth 1 sc) (nth 2 sc) (nth 3 sc)
+                            (xa-air-r2-has-lh-p blks 0 nb) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks 0)) "loop-header") (map) nil))
+                     (cm (car sel)) (prep0 (cdr sel)))
+                (if (fx= (map-len cm) 0) fn
+                  (let* ((rw (xa-air-ho-rw-blks blks 0 nb ep-m cm (nth 2 sc) prep0 (map) nil))
+                         (bv (if (fx= (map-len (cdr rw)) 0) (car rw) (xa-air-opt-apply-subst-blks (car rw) 0 nb (cdr rw) nil)))
+                         (nfn (xa-air-opt-rebuild-fn fn bv)))
+                    (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))))
