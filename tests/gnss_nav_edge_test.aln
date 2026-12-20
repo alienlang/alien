@@ -304,6 +304,124 @@
          ((r/Err _) nil)
          ((r/Ok v) (and (fx= (f64-vec-len v) 3) (f64> (f64-vec-ref v 1) 0.0) (f64> (f64-vec-ref v 2) 0.0))))))
 
+;; Builds a block-diagonal 9x9 matrix with separate position, velocity, and attitude variances.
+(def- diag-blk9 ((ppos f64) (pvel f64) (patt f64) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx= i 9) v
+    (let ((val (cond ((fx< i 3) ppos) ((fx< i 6) pvel) (t patt))))
+      (diag-blk9 ppos pvel patt (fx+ i 1) (f64-vec-set v (fx* i 10) val)))))
+
+;; Computes exact reference DOP at (rx, ry, rz) via gnss-ecef-enu + gnss-dop (independent of wgs84-enu-basis).
+(def- ref-dop-at ((obs f64-vec) (rx f64) (ry f64) (rz f64) (j i64) (k i64) (u !f64-vec) (l ep/GnssLimits)) -> (r/Result f64-vec str)
+  (if (fx>= j k)
+    (p/gnss-dop u l)
+    (let* ((o (fx* j 5)) (sx (f64-vec-ref obs o)) (sy (f64-vec-ref obs (fx+ o 1))) (sz (f64-vec-ref obs (fx+ o 2))))
+      (match (p/gnss-code-range sx sy sz rx ry rz)
+        ((r/Err e) (r/Err e))
+        ((r/Ok rho)
+         (let* ((a (f64* 7.2921151467e-5 (f64/ rho 299792458.0)))
+                (sn (f64- a (f64/ (f64* a (f64* a a)) 6.0)))
+                (cs (f64- 1.0 (f64* 0.5 (f64* a a))))
+                (tx (f64+ (f64* cs sx) (f64* sn sy)))
+                (ty (f64- (f64* cs sy) (f64* sn sx))))
+           (match (p/gnss-ecef-enu rx ry rz tx ty sz)
+             ((r/Err e) (r/Err e))
+             ((r/Ok enu)
+              (let ((uo (fx* j 3)))
+                (ref-dop-at obs rx ry rz (fx+ j 1) k
+                  (f64-vec-set (f64-vec-set (f64-vec-set u uo (f64-vec-ref enu 0))
+                                 (fx+ uo 1) (f64-vec-ref enu 1)) (fx+ uo 2) (f64-vec-ref enu 2)) l))))))))))
+
+;; Checks two 5-lane DOP vectors match within abs or relative tolerance on every component.
+(def- dop-close? ((a f64-vec) (b f64-vec) (i i64) (tol f64) (rel bool)) -> bool
+  (if (fx>= i 5) t
+    (let* ((vb (f64-vec-ref b i)) (d (f64- (f64-vec-ref a i) vb))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+           (lim (if rel (f64* tol (if (f64< vb 0.0) (f64- 0.0 vb) vb)) tol)))
+      (and (f64< ad lim) (dop-close? a b (fx+ i 1) tol rel)))))
+
+;; Checks gnss-spp-dop against exact QR reference at one receiver position.
+(def- dop-matches-ref? ((obs f64-vec) (rx f64) (ry f64) (rz f64) (tol f64) (rel bool) (l ep/GnssLimits)) -> bool
+  (match (p/gnss-spp-dop obs rx ry rz -1 l)
+    ((r/Err _) nil)
+    ((r/Ok got)
+     (match (ref-dop-at obs rx ry rz 0 5 (f64-vec-make 15 0.0) l)
+       ((r/Err _) nil)
+       ((r/Ok want) (dop-close? got want 0 tol rel))))))
+
+;; Verifies gnss-spp-dop uses exact Vermeille across interior radii, rejects |z| > 1e8, and falls back to QR on ill-conditioned geometry.
+(def- dop-interior-radius-regression? ((l ep/GnssLimits)) -> bool
+  (let* ((obs (fv 20000000.0 10000000.0 15000000.0 22000000.0 4.0
+                  -18000000.0 14000000.0 12000000.0 23000000.0 4.0
+                  12000000.0 -18000000.0 15000000.0 21000000.0 4.0
+                  -10000000.0 -15000000.0 19000000.0 22500000.0 4.0
+                  5000000.0 5000000.0 25000000.0 21500000.0 4.0))
+         (mk-cluster (lambda ((sp f64)) -> f64-vec
+                       (fv (f64+ 18000000.0 sp) 16000000.0 15000000.0 22000000.0 4.0
+                           18000000.0 (f64+ 16000000.0 sp) 15000000.0 22000000.0 4.0
+                           18000000.0 16000000.0 (f64+ 15000000.0 sp) 22000000.0 4.0
+                           (f64- 18000000.0 sp) (f64- 16000000.0 sp) (f64+ 15000000.0 (f64* 0.5 sp)) 22000000.0 4.0
+                           (f64+ 18000000.0 (f64* 0.3 sp)) (f64- 16000000.0 (f64* 0.7 sp))
+                           (f64+ 15000000.0 (f64* 0.9 sp)) 22000000.0 4.0))))
+    (and (dop-matches-ref? obs 100001.0 0.0 30000.0 1.0e-11 nil l)
+         (dop-matches-ref? obs 121865.34 0.0 37697.37 1.0e-13 nil l)
+         (dop-matches-ref? obs 335840.51 0.0 183470.51 1.0e-13 nil l)
+         (dop-matches-ref? obs 710990.53 0.0 732063.27 1.0e-13 nil l)
+         (dop-matches-ref? obs 1000000.0 0.0 300000.0 1.0e-11 nil l)
+         (dop-matches-ref? obs 3000000.0 4000000.0 3900000.0 1.0e-11 nil l)
+         (r/err-p (p/gnss-spp-dop obs 4000000.0 3000000.0 2.0e8 -1 l))
+         (dop-matches-ref? (funcall mk-cluster 2000000.0) 3800000.0 3600000.0 3600000.0 1.0e-11 t l)
+         (dop-matches-ref? (funcall mk-cluster 5000000.0) 3800000.0 3600000.0 3600000.0 1.0e-13 t l)
+         (dop-matches-ref? (funcall mk-cluster 8000000.0) 3800000.0 3600000.0 3600000.0 2.0e-14 t l))))
+
+;; Verifies track-loop-9 routes high P/R ratio updates through exact Joseph form without catastrophic cancellation or SPD loss.
+(def- eskf-high-pr-ratio-regression? ((l ep/GnssLimits)) -> bool
+  (let* ((nom (f64-vec-set (f64-vec-make 16 0.0) 6 1.0))
+         (q (fv 0.01 1.0e-5 0.0 0.0))
+         (q0 (fv 0.0 0.0 0.0 0.0))
+         (imu1 (fv 0.01 0.0 0.0 -9.81 0.0 0.0 0.0))
+         (imu0 (fv 1.0e-6 0.0 0.0 -9.81 0.0 0.0 0.0))
+         (mk-fix (lambda ((rv f64)) -> f64-vec
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                     (f64-vec-make 42 0.0) 6 rv) 13 rv) 20 rv) 27 rv) 34 rv) 41 rv)))
+         (close? (lambda ((got f64) (want f64) (rv f64) (rtol f64)) -> bool
+                   (let ((d (f64- got want)))
+                     (and (f64> got 0.0) (not (f64> got rv))
+                          (f64< (if (f64< d 0.0) (f64- 0.0 d) d) (f64* rtol want))))))
+         (chk-post (lambda ((pv f64) (rv f64) (want f64) (rtol f64)) -> bool
+                     (let ((p0 (diag-blk9 pv pv pv 0 (f64-vec-make 81 0.0)))
+                           (fx (funcall mk-fix rv)))
+                       (match (ins/gnss-eskf-init 9 nom p0 l)
+                         ((r/Err _) nil)
+                         ((r/Ok st)
+                          (match (ins/gnss-eskf-track st imu1 0.65 100.0 q (list (cons 0 fx)) l)
+                            ((r/Err _) nil)
+                            ((r/Ok tr)
+                             (match (ins/gnss-eskf-read (car tr) l)
+                               ((r/Err _) nil)
+                               ((r/Ok rt) (funcall close? (f64-vec-ref (cdr rt) 0) want rv rtol))))))))))
+         (chk-blk (lambda ((ppos f64) (pvel f64) (patt f64) (rv f64) (w0 f64) (w3 f64) (rtol f64)) -> bool
+                    (let ((p0 (diag-blk9 ppos pvel patt 0 (f64-vec-make 81 0.0)))
+                          (fx (funcall mk-fix rv)))
+                      (match (ins/gnss-eskf-init 9 nom p0 l)
+                        ((r/Err _) nil)
+                        ((r/Ok st)
+                         (match (ins/gnss-eskf-track st imu0 0.65 100.0 q0 (list (cons 0 fx)) l)
+                           ((r/Err _) nil)
+                           ((r/Ok tr)
+                            (match (ins/gnss-eskf-read (car tr) l)
+                              ((r/Err _) nil)
+                              ((r/Ok rt)
+                               (and (funcall close? (f64-vec-ref (cdr rt) 0) w0 rv rtol)
+                                    (funcall close? (f64-vec-ref (cdr rt) 30) w3 rv rtol))))))))))))
+    (and (funcall chk-post 1.0e10 1.0e-6 1.0e-6 1.0e-12)
+         (funcall chk-post 1.0e12 1.0e-3 1.0e-3 1.0e-12)
+         (funcall chk-post 1.0e14 1.0e-2 1.0e-2 1.0e-12)
+         (funcall chk-post 1.0e8 1.0 0.9999999900000025 1.0e-12)
+         (funcall chk-post 1.0e8 1.0e-7 1.0e-7 1.0e-12)
+         (funcall chk-blk 1.0e5 1.0e5 1.0e5 1.0 0.999990000099999 0.9999900000999999 1.0e-12)
+         (funcall chk-blk 1.0e-2 1.0e5 1.0e-4 1.0e-6 9.99900009999e-7 9.999999999899999e-7 1.0e-12)
+         (funcall chk-blk 1.0e5 1.0e-2 1.0e-4 1.0e-6 9.9999999999e-7 9.99900009999e-7 1.0e-12))))
+
 ;; Builds a known-good 9-state filter and passes it into the boundary campaign.
 (def- ins-fixture ((o ep/GnssOrbit) (c ep/GnssClock)) -> str
   (let* ((l (ep/gnss-default-limits)) (s (f64-vec-set (f64-vec-make 16 0.0) 6 1.0))
@@ -315,7 +433,8 @@
       ((r/Ok f)
        (if (and (fast-path-regressions? c f fix l) (review-regressions? o c l)
                 (sc64-axis-regression?) (ephem-fast-path-regressions? o c)
-                (kalman-61bit-wrap-regression?) (trop-subnormal-kelvin-regression?))
+                (kalman-61bit-wrap-regression?) (trop-subnormal-kelvin-regression?)
+                (dop-interior-radius-regression? l) (eskf-high-pr-ratio-regression? l))
          (trials 0 991 (make-fixture o c l f s p0 (fv 0.0 0.0 -9.7803253359 7.292115e-5 0.0 0.0) fix))
          "GNSS_EDGE_FAIL fast-path regressions")))))
 
