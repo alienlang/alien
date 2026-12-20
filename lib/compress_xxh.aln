@@ -1,7 +1,7 @@
 ;;; Seed-zero XXH32 and XXH64 for LZ4 and Zstandard frame integrity (not cryptographic), over the native range
-;;; hashes `bytes-xxh32`, `bytes-xxh64` and `bytes-xxh64-low` (untagged 4-lane stripe loops, no allocation).
+;;; hashes bytes-xxh32, bytes-xxh64, and bytes-xxh64-low (untagged 4-lane stripe loops, zero allocation on str & u8-vec).
 (module compress_xxh
-  (export xxh32 xxh32-range xxh64 xxh64-low)
+  (export xxh32 xxh32-range xxh64 xxh64-low xxh64-low-u8)
 
   ;; Hashes a caller-checked slice for frame and block checksums without allocating a substring.
   (def xxh32-range ((s str) (p i64) (end i64)) -> i64 (bytes-xxh32 s p end 0))
@@ -13,4 +13,8 @@
   (def xxh64 ((s str)) -> int (bytes-xxh64 s 0 (len s) 0))
 
   ;; Returns only the low word, as required by the Zstandard frame checksum.
-  (def xxh64-low ((s str)) -> i64 (bytes-xxh64-low s 0 (len s) 0)))
+  (def xxh64-low ((s str)) -> i64 (bytes-xxh64-low s 0 (len s) 0))
+
+  ;; Zero-copy, zero-alloc low-32-bit seed-0 XXH64 over borrowed v[0..n) for DCtx frame checksum verification.
+  (def xxh64-low-u8 ((v &u8-vec) (n i64)) -> i64
+    (if (or (fx< n 0) (fx> n (u8-vec-len v))) 0 (bytes-xxh64-low v 0 n 0))))

@@ -2457,14 +2457,22 @@
 
 ;; Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
 ;; too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
-;; density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
+;; density `ow`; call-free/safepoint-free non-phi loop-invariant bases yield to >= 3x denser multi-use loop temporaries
+;; (`iv-w >= 400`); cheaper victims evict on lower density; heavier ones need >= 16x range & < 0.25x density.
 (def xa-air-ra-evict-one-w (ent (s i64) (hot-end i64) (iv-len i64) (iv-d i64) (iv-w i64) weight-m) -> i64
   (let* ((other (cdr (cdr ent))) (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
-         (olen (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end)) (ow (xa-air-ra-density-len w olen)))
+         (olen (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end)) (ow (xa-air-ra-density-len w olen))
+         (rk (xa-air-ra-rep-kind (vec-ref other 1)))
+         (no-sp-call (and (not (equal (vec-ref other 1) "ptr"))
+                          (not (and (fx> (vec-len other) 4) (vec-ref other 4)))
+                          (not (and (fx> (vec-len other) 5) (vec-ref other 5))))))
     (cond
-      ((and (fx< w 100) (fx>= iv-w 100) (eq (xa-air-ra-rep-kind (vec-ref other 1)) 'raw-int)
-            (not (equal (vec-ref other 1) "ptr")) (not (and (fx> (vec-len other) 4) (vec-ref other 4)))) ow)
+      ((and (fx< w 100) (fx>= iv-w 100) no-sp-call (eq rk 'raw-int)) ow)
       ((and (fx< w iv-w) (or (fx< ow iv-d) (and (fx>= olen iv-len) (fx<= ow iv-d)))) ow)
+      ((and no-sp-call (fx>= iv-w 200) (or (eq rk 'raw-int) (eq rk 'val))
+            (or (and (fx<= w iv-w) (fx>= olen (fx* iv-len 2)) (fx< (fx* ow 2) iv-d))
+                (and (fx<= (xa-list-len (xa-air-ra-iv-ein other)) 2) (fx<= (xa-list-len (xa-air-ra-iv-eout other)) 2)
+                     (fx<= w (fx* iv-w 6)) (fx>= olen (fx* iv-len 4)) (fx< (fx* ow 4) iv-d)))) ow)
       ((and (fx<= w (fx* iv-w 4)) (fx>= olen (fx* iv-len 16)) (fx< (fx* ow 4) iv-d)) ow)
       (t -1))))
 

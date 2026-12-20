@@ -55,10 +55,11 @@
      (let ((k (nth 1 (car facts)))) (if (or (equal k "i64-vec") (equal k "f64-vec") (equal k "i32-vec")
                (equal k "f32-vec") (equal k "u8-vec")) t (xa-air-opt-licm-pvec-kind-p (cdr facts)))))
     (t (xa-air-opt-licm-pvec-kind-p (cdr facts)))))
-;; True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+;; True when `l.tc.load` reads the immutable process-wide `sandbox` slot, or `l.cpu.has` reads a cached CPU feature flag.
 (def xa-air-opt-licm-sandbox-tc-p (op args)
-  (and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
-       (eq (car (nth 1 args)) 'imm-sym) (equal (str (nth 1 (nth 1 args))) "sandbox")))
+  (or (and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
+           (eq (car (nth 1 args)) 'imm-sym) (equal (str (nth 1 (nth 1 args))) "sandbox"))
+      (and (equal op "l.cpu.has") (xa-be-x64-cpu-has-flag-p args))))
 ;; True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
 ;; kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
 (def xa-air-opt-licm-vec-len-args-p (args valtbl)
@@ -77,7 +78,8 @@
 (def xa-air-opt-licm-op-class (op)
   (cond ((xa-air-opt-licm-pure-op-p op) 'pure)
     ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) 'div)
-    ((or (equal op "l.load") (equal op "l.load.imm")) 'load) ((equal op "l.tc.load") 'tc-load) (t nil)))
+    ((or (equal op "l.load") (equal op "l.load.imm")) 'load)
+    ((or (equal op "l.tc.load") (equal op "l.cpu.has")) 'tc-load) (t nil)))
 ;; Free re-tags that cost no machine work; like constants they move only to feed another hoisted instruction.
 (def xa-air-opt-licm-free-op-p (op)
   (or (equal op "h.const") (equal op "l.val.bits") (equal op "l.fix.word")))
@@ -432,7 +434,8 @@
          (args (xa-air-inst-args ins))
          (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
-         (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
+         (sb-p (and (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)
+                    (if (equal op "l.cpu.has") (not (vec-ref cx 11)) (not (vec-ref cx 5)))))
          (vl-p (and (vec-ref cx 13) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
                     (or (not (vec-ref cx 11))

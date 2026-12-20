@@ -5,6 +5,7 @@
 (import zstd_seq :as zs)
 (import compress_bytes :as b)
 (import compress_output :as co)
+(import compress_xxh :as xx)
 (import result :as res)
 
 ;; Converts a trusted lowercase hex fixture without importing another library package.
@@ -634,9 +635,126 @@
                   (match (z/decompress-dict f1025 d1025 131072 131072) ((res/Err _) t) (_ nil))))))
     (and ok-sol-plain ok-sol-dict ok-empty-msg ok-shrink ok-bhdr ok-dict-wlim ok-dict-16m ok-fmt-16m ok-multi-raw ok-cd28 ok-b1280 ok-w14-oow)))
 
+;; Verifies 3-way error parity across typed, stateless, and reusable DCtx decoders.
+(def- check-3way-err ((label str) (s str) (want str) (check-typed bool)) -> bool
+  (let* ((ok-ty (if (not check-typed) t
+                  (match (z/decompress-frame-budget s 67108864 8388608 4194304 1024)
+                    ((res/Err (z/ZstdCorrupt m)) (equal m want))
+                    (_ nil))))
+         (ok-st (match (z/decompress s) ((res/Err m) (equal m want)) (_ nil)))
+         ((d !u8-vec) (z/decompress-into-u8! (u8-vec-make 16 0) s))
+         (ok-dc (and (fx= (z/dctx-decoded-len d) -1) (equal (z/dctx-err d) want))))
+    (if (and ok-ty ok-st ok-dc) t (error (cat label ": error parity mismatch for " want)))))
+
+;; Sweeps xxh64-low-u8 parity against bytes-xxh64-low across 0..lim.
+(def- check-xxh-u8-sweep ((s str) (u u8-vec) (i i64) (lim i64)) -> bool
+  (cond
+    ((fx> i lim) t)
+    ((fx= (xx/xxh64-low-u8 u i) (xx/xxh64-low (sub s 0 i)))
+     (check-xxh-u8-sweep s u (fx+ i 1) lim))
+    (t (error (cat "xxh64-low-u8 mismatch at n=" (str i))))))
+
+;; Exercises reusable DCtx APIs, xxh64-low-u8, FSE-1280 builders, and literal/multi-frame error parity.
+(def- dctx-and-fse1280-regressions () -> bool
+  (let* ((h1a (hex "28b52ffd240505000000000000"))
+         (h1b (hex "28b52ffd240505000003000000"))
+         (h1c (hex "28b52ffd200a0c00000429000068656c6c6f"))
+         (h1d (hex "28b52ffd2005150000284129000068656c6c6f"))
+         (chk-hello (xx/xxh64-low "hello"))
+         (good1 (cat (hex "28b52ffd240529000068656c6c6f")
+                     (bytes-from-tvec (u8-vec-set-u32 (u8-vec-make 4 0) 0 chk-hello) 0 4)))
+         (skip8 (hex "502a4d1804000000deadbeef"))
+         (multi-zst (cat skip8 good1 skip8 good1))
+         (ok-errs (and (check-3way-err "lit-missing-0" h1a "zstd: missing literals header" t)
+                       (check-3way-err "lit-missing-03" h1b "zstd: missing literals header" t)
+                       (check-3way-err "lit-trunc-hdr" h1c "zstd: truncated literals header" t)
+                       (check-3way-err "lit-trunc-body" h1d "zstd: truncated literals" t)
+                       (check-3way-err "mf-trunc-magic" (cat good1 "X") "zstd: truncated frame magic" nil)
+                       (check-3way-err "mf-bad-magic" (cat good1 "JUNK") "zstd: invalid frame magic" nil)
+                       (check-3way-err "mf-res-desc" (cat good1 (hex "28b52ffd0800")) "zstd: reserved frame descriptor bit" nil)
+                       (check-3way-err "mf-res-blk" (cat good1 (hex "28b52ffd0000070000")) "zstd: reserved block type" nil)
+                       (check-3way-err "mf-f2-lit" (cat good1 h1c) "zstd: truncated literals header" nil)))
+         ((d0 !u8-vec) (z/decompress-into-u8! (u8-vec-make 8 0) multi-zst))
+         (n0 (z/dctx-decoded-len d0))
+         (err0 (z/dctx-err d0))
+         (got0 (if (fx<= n0 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n0 0) 0 d0 0 n0) 0 n0)))
+         ((dl !u8-vec) (z/decompress-range-into-u8! d0 multi-zst 0 (len multi-zst) 7 8388608))
+         (tiny (u8-vec-make 16 0))
+         (pat (mk-seq-bytes 0 260 73 19 (u8-vec-make 260 0)))
+         (upat (u8-vec-copy-str (u8-vec-make 260 0) 0 pat))
+         ((ft1 (!i64-vec 1280)) (zf/copy-default-into-1280 0 0 (i64-vec-make 1280 0))))
+    (and ok-errs
+         (fx= n0 10) (equal err0 "") (equal got0 "hellohello")
+         (fx= (z/dctx-decoded-len dl) -1) (equal (z/dctx-err dl) "compression: output exceeds limit")
+         (fx= (z/dctx-decoded-len tiny) -1) (equal (z/dctx-err tiny) "zstd: invalid dctx buffer")
+         (check-xxh-u8-sweep pat upat 0 260)
+         (fx= (xx/xxh64-low-u8 upat -1) 0) (fx= (xx/xxh64-low-u8 upat 261) 0)
+         (fx> (i64-vec-ref ft1 1) 0)
+         (equal (zs/direct-u8-err-msg 35 "lim") "zstd: truncated literals header")
+         (equal (zs/direct-u8-err-msg 36 "lim") "zstd: truncated literals"))))
+
+;; Concatenates chunk `n` times for compact synthetic Huffman and boundary test frames.
+(def- rep-bytes ((chunk str) (n i64) (acc !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str acc)
+    (rep-bytes chunk (fx- n 1) (strbuf-push-str! acc chunk))))
+
+;; Exercises Wave-3 >=10 KiB depth-11 4-stream X2 meta2 Huffman, u8-x2-one-loop, ap=64 boundary,
+;; multi-frame mode=3/252 repeat-FSE isolation, and reused DCtx error-to-empty-frame recovery.
+(def- wave3-huff-fse-dctx-regressions () -> bool
+  (let* ((c209 (hex "0109200020508000804001220041012200c180042018900002000212400040a000010081024400820244008201094030200104000424800080400102000205880004058800040312806040020800084800010081020400040a1001080a100108062400c1800410001090000200020508000814200210142002100c480082010920002020010400040a10001028400420284004201890000403124000404002080008142000205080084050800840302001080624800080800410001028400040a0001180a0001180604002100c48000100"))
+         (body10 (rep-bytes c209 10 (strbuf-new 2100)))
+         (st1 (cat body10 (hex "01")))
+         (h10240 (hex "28b52ffd600027f505010a80e6828a1123456789a02b082b082b08"))
+         (w-10240 (cat h10240 (rep-bytes st1 4 (strbuf-new 8400)) (hex "00")))
+         (w-10240-bad (cat h10240 (rep-bytes st1 3 (strbuf-new 6300)) body10 (hex "0000")))
+         (sx-p (hex "28b52ffd60e8022403004606188a1123456789a015001500140000080124601080085000002180040c0210010a00200100840012300840042800801040020601880005020500100248c0200011a000004200091804200214010a0020049080410022400100840012300840040800b5160043b8b4"))
+         (sx-c (hex "1180604002080008142002100c4800010081024400820109200020508008403020010400040a100108062480008040012200c1800410001028400420189000020002058800040312400040a000"))
+         (w-sx2 (cat sx-p (rep-bytes sx-c 9 (strbuf-new 700)) (hex "1180604002080008142002100c4800010081024400820109200020508000")))
+         (ff256 (rep-bytes (hex "ffffffffffffffff") 32 (strbuf-new 260)))
+         (w-ap64 (cat (hex "28b52ffd600820b420008a0046108a1123456789a0010101010101")
+                      (rep-bytes (cat ff256 (hex "07")) 4 (strbuf-new 1040))
+                      (hex "0075010007900a090009000900ffffffffffffffff01ffffffffffffffff01ffffffffffffffff01ffffffffffffffff0100")))
+         (w-mf252 (hex "28b52ffd0058a500006848656c6c6f20776f726c642120010004c13fbf28b52ffd00405d0000204141414101fc00000080"))
+         (w-mfof (hex "28b52ffd0058a500006848656c6c6f20776f726c642120010004c13fbf28b52ffd00405d00002041414141013000000080"))
+         (w-empty (hex "28b52ffd240001000099e9d851"))
+         ((d0 !u8-vec) (z/decompress-into-u8! (z/make-dctx 16384) w-10240))
+         (ok-10k (and (fx= (z/dctx-decoded-len d0) 10240) (equal (z/dctx-err d0) "")
+                      (fx= (u8-vec-ref d0 0) 0) (fx= (u8-vec-ref d0 2559) 4)
+                      (fx= (u8-vec-ref d0 2560) 0) (fx= (u8-vec-ref d0 5120) 0)
+                      (fx= (u8-vec-ref d0 7680) 0) (fx= (u8-vec-ref d0 10239) 4)))
+         ((d1 !u8-vec) (z/decompress-into-u8! d0 w-10240-bad))
+         (ok-bad (and (fx= (z/dctx-decoded-len d1) -1) (equal (z/dctx-err d1) "zstd: invalid Huffman literals")))
+         ((d2 !u8-vec) (z/decompress-into-u8! d1 w-sx2))
+         (ok-sx2 (and (fx= (z/dctx-decoded-len d2) 1000) (equal (z/dctx-err d2) "")))
+         ((d3 !u8-vec) (z/decompress-into-u8! d2 w-ap64))
+         (ok-ap64 (and (fx= (z/dctx-decoded-len d3) 8456) (equal (z/dctx-err d3) "") (fx= (u8-vec-ref d3 8455) 11)))
+         ((d4 !u8-vec) (z/decompress-into-u8! d3 w-mf252))
+         (ok-mf1 (and (fx= (z/dctx-decoded-len d4) -1) (equal (z/dctx-err d4) "zstd: invalid literal-length FSE table")))
+         ((d5 !u8-vec) (z/decompress-into-u8! d4 w-mfof))
+         (ok-mf2 (and (fx= (z/dctx-decoded-len d5) -1) (equal (z/dctx-err d5) "zstd: invalid offset FSE table")))
+         ((d6 !u8-vec) (z/decompress-into-u8! d5 w-empty))
+         (ok-emp (and (fx= (z/dctx-decoded-len d6) 0) (equal (z/dctx-err d6) "")))
+         (rle-ll (zf/make-fse 0 (i64-vec-make 1 (zf/decorate-entry 1 1 0))))
+         (rle-of (zf/make-fse 0 (i64-vec-make 1 (zf/decorate-entry 0 0 1))))
+         (rle-ml (zf/make-fse 0 (i64-vec-make 1 (zf/decorate-entry 8 8 2))))
+         (ent-unp (zs/make-entropy (zh/no-huff) rle-ll rle-of rle-ml 1 4 8 nil))
+         (rep-blk (hex "2d0000086201fc01"))
+         (ok-unp1 (match (zs/expand-frame-direct rep-blk (len rep-blk) "" 0 (u8-vec-make 0 0) 1024 131072 1024 "lim" 0 ent-unp 16 16)
+                    ((co/BDecoded out q) (and (equal out "bbbbbbbbbbbb") (fx= q 8)))
+                    (_ nil)))
+         ((ou2 !u8-vec) (zs/expand-frame-into-u8! (u8-vec-make 160 0) rep-blk (len rep-blk) "" 0 (u8-vec-make 0 0) 1024 131072 1024 "lim" 0 ent-unp 16 16))
+         (uu (u8-vec-len ou2))
+         (ok-unp2 (and (fx= (u8-vec-u56-at ou2 (fx- uu 20)) 8)
+                       (fx= (u8-vec-u32-at ou2 (fx- uu 12)) 12)
+                       (fx= (u8-vec-u32-at ou2 (fx- uu 8)) 0)
+                       (fx= (u8-vec-ref ou2 0) 98) (fx= (u8-vec-ref ou2 11) 98))))
+    (and ok-10k ok-bad ok-sx2 ok-ap64 ok-mf1 ok-mf2 ok-emp ok-unp1 ok-unp2
+         (check-3way-err "w3-mf-252" w-mf252 "zstd: invalid literal-length FSE table" nil)
+         (check-3way-err "w3-mf-of" w-mfof "zstd: invalid offset FSE table" nil))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
