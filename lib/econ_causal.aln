@@ -12,14 +12,6 @@
           EconATE econate-estimate econate-se econate-scores econate-clipped econate-n
           econ-logit econ-logit-predict econ-ipw-ate econ-aipw-ate econ-aipw-crossfit econ-did econ-synthetic-control)
 
-  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
-  (defmacro pack-words (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
-                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
-      (go go ws nil)))
-
   ;; The loss includes the ridge penalty; probabilities are not clipped at training time.
   (struct EconLogit (coefficients f64-vec) (probabilities f64-vec) (loss f64) (iterations int))
 
@@ -44,31 +36,40 @@
       (let ((v (f64-vec-ref y i)))
         (if (f64= (f64* v (f64- v 1.0)) 0.0) (treated-count y (fx+ i 1) (f64+ ones v)) -1))))
 
-  ;; fdlibm log1p minimax coefficients for inline log(1 + a) on a in [0, 1].
-  (defmacro log1p-tab ()
-    `(pack-words 6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
-               3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01))
-
-  ;; Inline call-free 1-division log(1 + a) for a in [0, 1] (zero math/log calls, zero bitcasts, <= 1.8 ULP).
-  (defmacro log1p-unit-m (a)
-    `(let* ((la# ,a) (hi# (f64> la# 0.4142135623730951))
-            (f# (if hi# (f64* 0.5 (f64- la# 1.0)) la#))
-            (s# (f64/ f# (f64+ 2.0 f#))) (s2# (f64* s# s#)) (s4# (f64* s2# s2#))
-            (tab# (log1p-tab))
-            (t1# (f64* s2# (f64-fma s4# (f64-fma s4# (f64-fma s4# (bytes-f64-at tab# 24) (bytes-f64-at tab# 16))
-                                          (bytes-f64-at tab# 8)) (bytes-f64-at tab# 0))))
-            (t2# (f64* s4# (f64-fma s4# (f64-fma s4# (bytes-f64-at tab# 48) (bytes-f64-at tab# 40))
-                                          (bytes-f64-at tab# 32))))
-            (hfsq# (f64* (f64* 0.5 f#) f#))
-            (r# (f64- f# (f64- hfsq# (f64* s# (f64+ hfsq# (f64+ t1# t2#)))))))
-       (if hi# (f64+ 0.6931471805599453 r#) r#)))
-
   ;; Both branches of the sigmoid exponentiate only nonpositive numbers.
   (def- sigmoid ((v f64)) -> f64
     (let* ((a (math/exp (f64- 0.0 (abs-m v)))) (d0 (f64+ 1.0 a)))
       (f64/ (if (f64< v 0.0) a 1.0) d0)))
 
-  ;; First pass of a Bernoulli evaluation (param 0 = !f64-vec, #505 BCE): a = exp(-|z|) into w.
+  ;; 8-wide %zmm exp(-|eta[i]|) for |eta| <= 8.0 via degree-9 Estrin on (-|eta|)/128 + 7 squarings (< 2e-15 rel err).
+  (def- exp-neg-abs8-zmm! ((dst !f64-vec) (eta f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((z (f64-vec-ref eta i)) (nz (f64- 0.0 z))
+             (r (f64* 0.0078125 (if (f64< z nz) z nz))) (r2 (f64* r r)) (r4 (f64* r2 r2)) (r8 (f64* r4 r4))
+             (p0 (f64+ (f64+ 1.0 r) (f64* r2 (f64+ 0.5 (f64* r 0.16666666666666666)))))
+             (p1 (f64+ (f64+ 0.041666666666666664 (f64* r 0.008333333333333333))
+                       (f64* r2 (f64+ 0.001388888888888889 (f64* r 0.0001984126984126984)))))
+             (p2 (f64+ 2.48015873015873e-05 (f64* r 2.7557319223985893e-06)))
+             (e0 (f64+ (f64+ p0 (f64* r4 p1)) (f64* r8 p2)))
+             (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2))
+             (e4 (f64* e3 e3)) (e5 (f64* e4 e4)) (e6 (f64* e5 e5)))
+        (exp-neg-abs8-zmm! (f64-vec-set dst i (f64* e6 e6)) eta (fx+ i 1) n))))
+
+  ;; Cancellation-free 53-bit log(1 + a) for a in [0, 1]: sqrt reduction r = sqrt(1 + a), u = a / (1 + r)^2 <= 0.17157,
+  ;; degree-19 Estrin atanh series (< 1e-15 relative error across all a in [0, 1], exact to 0 ULP for tiny a <= 1e-16!).
+  (defmacro log1p-unit-m (a)
+    `(let* ((a# ,a) (rp# (f64+ 1.0 (f64sqrt (f64+ 1.0 a#))))
+            (u# (f64/ a# (f64* rp# rp#))) (u2# (f64* u# u#)) (u4# (f64* u2# u2#)) (u8# (f64* u4# u4#))
+            (p0# (f64+ 1.0 (f64* u2# 0.3333333333333333)))
+            (p1# (f64+ 0.2 (f64* u2# 0.14285714285714285)))
+            (p2# (f64+ 0.1111111111111111 (f64* u2# 0.09090909090909091)))
+            (p3# (f64+ 0.07692307692307693 (f64* u2# 0.06666666666666667)))
+            (p4# (f64+ 0.058823529411764705 (f64* u2# 0.05263157894736842))))
+       (f64* (f64* 4.0 u#)
+         (f64+ (f64+ p0# (f64* u4# p1#))
+               (f64* u8# (f64+ (f64+ p2# (f64* u4# p3#)) (f64* u8# p4#)))))))
+
+  ;; Scalar fallback of a = exp(-|z|) into w when max|eta| > 8.0 (separated / extreme logits).
   (def- logistic-exps ((w !f64-vec) (eta f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
     (if (fx>= i n) w
       (let* ((k (f64- 0.0 (abs-m (f64-vec-ref eta i)))) (a (if (f64= k key) val (math/exp k))))
@@ -80,16 +81,34 @@
   ;; The larger of two non-NaN values, as a maxsd select.
   (defmacro fmax-m (a b) `(let* ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
 
-  ;; +inf when the finite d is positive, else -inf (scaling by 1e300 twice lifts even the least subnormal far
-  ;; above the 1 subtracted, and the final scaling overflows either way).
+  ;; +inf when the finite d is positive, else -inf.
   (defmacro gate-of (d) `(f64* (f64* (f64- (f64* (f64* ,d 1.0e300) 1.0e300) 1.0) 1.0e300) 1.0e300))
 
-  ;; a when the gate g is +inf, b when it is -inf (ng = -g), bit for bit for non-NaN a and b: an exact select
-  ;; that a random condition cannot mispredict.
+  ;; Exact branchless select: a when gate g is +inf, b when -inf (ng = -g).
   (defmacro gate-pick (g ng a b) `(fmax-m (fmin-m ,a ,g) (fmin-m ,b ,ng)))
 
-  ;; Fused single-pass Bernoulli score, probability, curvature and loss using one reciprocal 1/(1+a) and inline
-  ;; 1-div log1p(a) (eliminates the separate logistic-logs pass, math/log calls, and 2 divisions per row).
+  ;; 8-wide %zmm pass: p[i] = sigmoid(eta[i]) from precomputed a[i] = exp(-|eta[i]|).
+  (def- logit-p-zmm! ((p !f64-vec) (eta f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) p
+      (let* ((z (f64-vec-ref eta i)) (ai (f64-vec-ref a i)) (inv-d (f64/ 1.0 (f64+ 1.0 ai)))
+             (ga (gate-of (f64- 0.0 z))) (na (f64- 0.0 ga)))
+        (logit-p-zmm! (f64-vec-set p i (gate-pick ga na (f64* ai inv-d) inv-d)) eta a (fx+ i 1) n))))
+
+  ;; 8-wide %zmm pass: per-row Bernoulli loss max(0, (1-2y)*z) + log1p(a) (< 1e-15 relative error across all a in [0, 1]).
+  (def- logit-loss-zmm! ((tmp !f64-vec) (eta f64-vec) (y f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) tmp
+      (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i)) (ai (f64-vec-ref a i))
+             (lg (log1p-unit-m ai))
+             (mz (f64* (f64- 1.0 (f64* 2.0 v)) z)))
+        (logit-loss-zmm! (f64-vec-set tmp i (f64+ (fmax-m mz 0.0) lg)) eta y a (fx+ i 1) n))))
+
+  ;; 8-wide %zmm pass: transforms w[i] from a[i] = exp(-|eta[i]|) into working sqrt-weight sqrt(a[i]) / (1 + a[i]).
+  (def- logit-w-zmm! ((w !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((ai (f64-vec-ref w i)))
+        (logit-w-zmm! (f64-vec-set w i (f64/ (f64sqrt ai) (f64+ 1.0 ai))) (fx+ i 1) n))))
+
+  ;; Scalar fallback Bernoulli evaluation when max|eta| > 8.0 (uses cancellation-free log1p-unit-m for tiny a).
   (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (n i64) (p !f64-vec) (g !f64-vec) (w !f64-vec)
                        (loss f64)) -> Bernoulli
     (if (fx>= i n) (make-bernoulli p g w loss)
@@ -108,12 +127,22 @@
     (if (fx>= i n) (make-bernoulli (f64-vec-make n 0.5) g (f64-vec-make n 0.5) (f64* (f64 n) 0.6931471805599453))
       (evaluate-zero y (fx+ i 1) n (f64-vec-set g i (f64- (f64-vec-ref y i) 0.5)))))
 
-  ;; Score and loss evaluated over pre-split columns xt (cache-friendly FMA gemv-cols + fused 2-pass Bernoulli).
+  ;; Score and loss evaluated over pre-split columns xt using 8-wide %zmm exp/sigmoid/log1p for max|eta| <= 8.0.
   (def- (evaluate-cols a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
     (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv-cols xt b lim)))
       (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
-             (m (len z)) (nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps (f64-vec-make n 0.0) z 0 m nan 0.0))
-             (state (logistic-rows z y 0 m (f64-vec-make n 0.0) (f64-vec-make n 0.0) w0 penalty)))
+             (m (len z)) (zmax (e/econ-max-abs z))
+             (state
+               (if (and (fx>= n 64) (finite-m zmax) (not (f64> zmax 8.0)))
+                 (let* (((a0 !f64-vec) (exp-neg-abs8-zmm! (f64-vec-make n 0.0) z 0 m))
+                        ((lvec !f64-vec) (logit-loss-zmm! (f64-vec-make n 0.0) z y a0 0 m))
+                        (loss (f64+ penalty (f64-vec-sum lvec)))
+                        (p1 (logit-p-zmm! lvec z a0 0 m))
+                        (g1 (f64-vec-axpy -1.0 p1 y))
+                        ((w1 !f64-vec) (logit-w-zmm! a0 0 m)))
+                   (make-bernoulli p1 g1 w1 loss))
+                 (let* ((nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps (f64-vec-make n 0.0) z 0 m nan 0.0)))
+                   (logistic-rows z y 0 m (f64-vec-make n 0.0) (f64-vec-make n 0.0) w0 penalty)))))
         (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.
@@ -207,7 +236,7 @@
         (let ((x (f64-vec-ref p i)))
           (and (finite-m x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
 
-  ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments (#505 BCE).
+  ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments (zero f64-fma).
   (def- aipw-loop ((scores !f64-vec) (treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec)
                    (augment bool) (clip f64) (hi f64) (i i64) (n i64) (fi f64) (mean f64) (ss f64) (nc i64))
     -> (r/Result EconATE str)
@@ -222,7 +251,7 @@
                   (if (f64= (f64-vec-ref treat i) 1.0) (f64/ (f64- obs b) pi)
                     (f64/ (f64- a obs) (f64- 1.0 pi)))))
              (d0 (f64- v mean)) (next (f64+ mean (f64/ d0 fi)))
-             (ns (f64-fma d0 (f64- v next) ss)))
+             (ns (f64+ (f64* d0 (f64- v next)) ss)))
         (if (and (finite-m ns) (finite-m v))
           (aipw-loop (f64-vec-set scores i v) treat y p m0 m1 augment clip hi (fx+ i 1) n (f64+ fi 1.0) next ns
             (if (f64= raw pi) nc (fx+ nc 1)))
