@@ -2,35 +2,34 @@
 ;;; handlers and P6 PPM scanout writer (replacing desktop_hw_vmm_virtio.c and C TPM CRB).
 
 (module desktop_hw_vmm_mmio
+  (import desktop_hw_vmm_posix :as posix)
   (import desktop_hw_vmm_blk :as blk)
   (import desktop_hw_vmm_tpm_nv :as tnv)
   (import desktop_hw_vmm_tpm :as tpm)
   (export MmioSt mmio-new mmio-free mmio-add-event! mmio-set-wctr! mmio-set-quiet!
-          mmio-init-interactive! mmio-is-get mmio-is-set! mmio-fifo-enq! mmio-trigger-sak!
+          mmio-init-interactive! mmio-sock-init! mmio-sock-cleanup! mmio-close-client!
+          mmio-is-get mmio-is-set! mmio-fifo-enq! mmio-trigger-sak!
           mmio-check-watchdog! mmio-send-reply!
           mmio-gpu-get mmio-gpu-have-scanout mmio-gpu-sak-gen mmio-gpu-scanout-rgb
           mmio-dispatch! mmio-save-ppms!)
 
-  (extern-c c-now-ns "now_ns" () -> u64)
-  (extern-c c-sak-inc "dhw_sak_inc" ((is c-ptr)) -> u32)
-  (extern-c c-is-stat "dhw_is_stat" ((is c-ptr) (field i32)) -> u64)
-  (extern-c c-sock-send "dhw_sock_send" ((is c-ptr) (msg c-str)) -> i32)
-  (extern-c c-write-ppm "dhw_write_ppm_p6"
-    ((path c-str) (hdr c-str) (hlen u64) (rgb c-ptr) (rlen u64)) -> i32)
+  (extern-c c-sak-inc "dhw_sak_inc" ((ss c-ptr)) -> u32)
+  (extern-c c-snap-stat "dhw_snap_stat" ((ss c-ptr) (field i32)) -> u64)
 
-  ;; Pure-Alien MMIO device bank state + single-threaded interactive FIFO/claimed/watchdog state.
+  ;; Pure-Alien MMIO device bank state + single-threaded interactive FIFO/claimed/watchdog/socket state.
   ;; regs layout (224B, 28 i64 slots):
   ;;   0=fb_gpa 8=flushes 16=dropped_flushes 24=last_tag 32=last_ev_seq 40=staged_ev_seq
   ;;   48=flush_sak_gen 56=lock_gen 64=scanout_sak_gen 72=last_strip_fnv 80=last_full_fnv
   ;;   88=have_scanout 96=have_lock 104=have_unlock 112=quiet_stdout 120=vmm_clock_ms
   ;;   128=ev_idx 136=ev_count 144=ks_cur_wctr 152=ks_last_status 160=ks_lock_ack_gen
   ;;   168=ks_rollback_cnt 176=tpm_loc 184=tpm_ready 192=tpm_sts 200=tpm_idle 208=tpm_start
-  ;; is-regs layout (176B, 22 i64 slots):
+  ;; is-regs layout (208B, 26 i64 slots):
   ;;   0=fifo_head 8=fifo_len 16=next_ev_seq 24=claimed_valid 32=claimed_type 40=claimed_code
   ;;   48=claimed_val 56=claimed_time_ms 64=claimed_ev_seq 72=claimed_ev_sak_gen 80=ptr_auth
   ;;   88=lock_completed_gen 96=lock_pending 104=lock_deadline_ns(u64) 112=route_commit_ok
   ;;   120=route_commit_drop 128=sak_hook 136=timer_redraw_pending 144=quit_requested
   ;;   152=watchdog_tripped 160=is_enabled 168=script_mode
+  ;;   176=sock_dir_fd 184=listen_fd 192=client_fd 200=eintr_count
   (struct MmioSt (regs int) (is-regs int) (fifo-buf int) (scanout-rgb int) (lock-rgb int)
           (unlock-rgb int) (tpm-buf int) (ev-buf int))
 
@@ -48,7 +47,7 @@
   ;; Allocate Pure-Alien MMIO device buffers and initialize default register state.
   (def mmio-new ((want-lock bool) (want-unlock bool)) -> MmioSt !ffi
     (let ((regs (ffi-alloc-buf 224))
-          (iregs (ffi-alloc-buf 176))
+          (iregs (ffi-alloc-buf 208))
           (fbuf (ffi-alloc-buf 1536))
           (srgb (ffi-alloc-buf 3072000))
           (lrgb (if want-lock (ffi-alloc-buf 3072000) 0))
@@ -60,12 +59,15 @@
       (ffi-write-i64 regs 144 1)
       (ffi-write-i64 regs 200 1)
       (ffi-write-i64 iregs 80 1)
+      (ffi-write-i64 iregs 176 -1)
+      (ffi-write-i64 iregs 184 -1)
+      (ffi-write-i64 iregs 192 -1)
       (make-MmioSt regs iregs fbuf srgb lrgb urgb tbuf ebuf)))
 
   ;; Release all raw memory buffers owned by MmioSt.
   (def mmio-free ((m MmioSt)) -> bool !ffi
     (ffi-free-buf (MmioSt-regs m) 224)
-    (ffi-free-buf (MmioSt-is-regs m) 176)
+    (ffi-free-buf (MmioSt-is-regs m) 208)
     (ffi-free-buf (MmioSt-fifo-buf m) 1536)
     (ffi-free-buf (MmioSt-scanout-rgb m) 3072000)
     (if (not (= (MmioSt-lock-rgb m) 0)) (ffi-free-buf (MmioSt-lock-rgb m) 3072000) nil)
@@ -80,12 +82,48 @@
     (mmio-is-set! m 168 (if script-mode 1 0))
     (mmio-is-set! m 80 (if ptr-auth 1 0)))
 
+  ;; Bind anchored interactive Unix socket inside validated directory dir with basename base.
+  (def mmio-sock-init! ((m MmioSt) (dir str) (base str)) -> bool (!io !ffi)
+    (if (or (fx= (len dir) 0) (fx= (len base) 0))
+      (progn (print-err "desktop_hw_vmm: cannot bind safe --interactive-sock") nil)
+      (let ((dfd (posix/validate-safe-dir dir)))
+        (if (fx< dfd 0)
+          (progn (print-err "desktop_hw_vmm: cannot bind safe --interactive-sock") nil)
+          (let ((lfd (posix/sock-bind-in-dir! dfd base)))
+            (if (fx< lfd 0)
+              (progn (posix/close-fd dfd)
+                     (print-err "desktop_hw_vmm: cannot bind safe --interactive-sock")
+                     nil)
+              (progn (mmio-is-set! m 176 dfd) (mmio-is-set! m 184 lfd) t)))))))
+
+  ;; Close active interactive client socket descriptor if open.
+  (def mmio-close-client! ((m MmioSt)) -> bool !ffi
+    (let ((cfd (mmio-is-get m 192)))
+      (if (fx>= cfd 0)
+        (progn (posix/close-fd cfd) (mmio-is-set! m 192 -1))
+        t)))
+
+  ;; Close interactive sockets and unlink socket entry relative to pinned sock_dir_fd.
+  (def mmio-sock-cleanup! ((m MmioSt) (sock-base str)) -> bool !ffi
+    (mmio-close-client! m)
+    (let ((lfd (mmio-is-get m 184))
+          (dfd (mmio-is-get m 176)))
+      (if (fx>= lfd 0) (progn (posix/close-fd lfd) (mmio-is-set! m 184 -1)) nil)
+      (if (fx>= dfd 0)
+        (progn (posix/unlink-at dfd sock-base) (posix/close-fd dfd) (mmio-is-set! m 176 -1))
+        nil)
+      t))
+
   ;; Send an interactive reply to connected Unix socket or stdout in script mode; returns nil on socket error.
-  (def mmio-send-reply! ((m MmioSt) (is int) (msg str)) -> bool (!io !ffi)
-    (cond
-      ((not (= (c-is-stat is 3) 0)) (fx= (c-sock-send is msg) 0))
-      ((not (fx= (mmio-is-get m 168) 0)) (progn (write-stdout msg) t))
-      (t t)))
+  (def mmio-send-reply! ((m MmioSt) (ss int) (msg str)) -> bool (!io !ffi)
+    (let ((cfd (mmio-is-get m 192)))
+      (cond
+        ((fx>= cfd 0)
+         (if (posix/sock-send-all! cfd msg)
+           t
+           (progn (mmio-close-client! m) nil)))
+        ((not (fx= (mmio-is-get m 168) 0)) (progn (write-stdout msg) t))
+        (t t))))
 
   ;; Enqueue one event into the 64-entry Pure-Alien interactive FIFO; returns monotonic seq or -1 on full.
   (def mmio-fifo-enq! ((m MmioSt) (is int) (ty i64) (code i64) (val i64) (ms i64)) -> i64 !ffi
@@ -97,7 +135,7 @@
                (idx (mod (fx+ (mmio-is-get m 0) flen) 64))
                (off (fx* idx 24))
                (fb (MmioSt-fifo-buf m))
-               (sgen (as-fx (c-is-stat is 0))))
+               (sgen (as-fx (c-snap-stat is 0))))
           (ffi-write-i32 fb off ty)
           (ffi-write-i32 fb (fx+ off 4) (fxand code 4294967295))
           (ffi-write-i32 fb (fx+ off 8) (fxand val 4294967295))
@@ -144,7 +182,7 @@
       (if (fx= (mmio-is-get m 96) 0)
         (progn
           (mmio-is-set! m 96 1)
-          (ffi-write-u64 (MmioSt-is-regs m) 104 (+ (c-now-ns) 500000000)))
+          (ffi-write-u64 (MmioSt-is-regs m) 104 (+ (posix/now-ns) 500000000)))
         nil)
       gen))
 
@@ -152,7 +190,7 @@
   (def mmio-check-watchdog! ((m MmioSt) (is int)) -> i64 (!io !ffi)
     (cond
       ((or (fx= (mmio-is-get m 160) 0) (fx= (mmio-is-get m 96) 0)) 0)
-      ((>= (c-now-ns) (ffi-read-u64 (MmioSt-is-regs m) 104))
+      ((>= (posix/now-ns) (ffi-read-u64 (MmioSt-is-regs m) 104))
        (progn
          (mmio-is-set! m 96 0)
          (mmio-is-set! m 152 1)
@@ -239,7 +277,7 @@
       (if (and (not (fx= tag 4)) (not (fx= sseq 0))) (mset m 32 sseq) nil)
       (mset m 8 fl)
       (if is-en
-        (let ((cur-gen (as-fx (c-is-stat is 0))))
+        (let ((cur-gen (as-fx (c-snap-stat is 0))))
           (mset m 64 cur-gen)
           (if (and (fx= tag 4) (fx= lgen cur-gen))
             (progn (mmio-is-set! m 88 cur-gen) (mmio-is-set! m 96 0))
@@ -273,7 +311,7 @@
       (cond
         ((or (fx= fgpa 0) (fx> (fx+ fgpa 4096000) 33554432)) -1)
         (is-en
-         (let ((cur-gen (as-fx (c-is-stat is 0)))
+         (let ((cur-gen (as-fx (c-snap-stat is 0)))
                (lp (not (fx= (mmio-is-get m 96) 0))))
            (cond
              ((not (fx= tag 4))
@@ -283,7 +321,7 @@
                 (commit-gpu-flush! m is t ram tag lgen sseq)))
              ((not (fx= lgen cur-gen)) (mset m 16 (fxand (fx+ (mget m 16) 1) 4294967295)) 0)
              ;; Fail closed if lock watchdog already expired before committing lock capture (Sol M4).
-             ((and lp (>= (c-now-ns) (ffi-read-u64 (MmioSt-is-regs m) 104)))
+             ((and lp (>= (posix/now-ns) (ffi-read-u64 (MmioSt-is-regs m) 104)))
               (mmio-check-watchdog! m is) -1)
              (t (commit-gpu-flush! m is t ram tag lgen sseq)))))
         (t (commit-gpu-flush! m is nil ram tag lgen sseq)))))
@@ -315,7 +353,7 @@
       ((fx= off 24) (cons 0 (mget m 0)))
       ((fx= off 32) (cons 0 (mget m 8)))
       ((fx= off 36) (cons 0 (mget m 120)))
-      ((fx= off 40) (cons 0 (fxand (as-fx (/ (- (c-now-ns) t0-ns) 1000000)) 4294967295)))
+      ((fx= off 40) (cons 0 (fxand (as-fx (/ (- (posix/now-ns) t0-ns) 1000000)) 4294967295)))
       ((fx= off 44) (cons 0 (mget m 32)))
       ((fx= off 56)
        (if (and is-en (not (fx= (mmio-is-get m 136) 0)))
@@ -338,7 +376,7 @@
            (cons 0 0)))
         ((fx= off 56)
          (if (fx= (mmio-is-get m 128) 4) (progn (mmio-is-set! m 128 0) (mmio-trigger-sak! m is)) nil)
-         (let ((cur-gen (as-fx (c-is-stat is 0)))
+         (let ((cur-gen (as-fx (c-snap-stat is 0)))
                (lp (not (fx= (mmio-is-get m 96) 0))))
            ;; Unconditionally reject ROUTE_COMMIT while lock_pending != 0 (Sol H1).
            (if (and (not lp) (fx= val cur-gen))
@@ -354,7 +392,7 @@
           ((fx= off 8) (cons 0 18))
           ((fx= off 16)
            (cons 0 (fxor (if (fx> (mmio-is-get m 8) 0) 1 0) (if cv 4 0))))
-          ((fx= off 40) (cons 0 (as-fx (c-is-stat is 0))))
+          ((fx= off 40) (cons 0 (as-fx (c-snap-stat is 0))))
           ((fx= off 20) (cons 0 (if cv (mmio-is-get m 32) 0)))
           ((fx= off 24) (cons 0 (if cv (mmio-is-get m 40) 0)))
           ((fx= off 28) (cons 0 (if cv (mmio-is-get m 48) 0)))
@@ -507,9 +545,7 @@
     (cond
       ((fx= (len path) 0) t)
       ((or (not have) (= rgb 0)) nil)
-      (t
-       (let ((hdr "P6\n1280 800\n255\n"))
-         (fx= (c-write-ppm path hdr (len hdr) rgb 3072000) 0)))))
+      (t (posix/write-ppm-p6 path "P6\n1280 800\n255\n" rgb 3072000))))
 
   ;; Save all requested scanout, lock, and unlock P6 PPM artifacts after clean guest shutdown.
   (def mmio-save-ppms! ((m MmioSt) (sppm str) (lppm str) (uppm str)) -> bool !ffi

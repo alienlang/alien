@@ -221,7 +221,12 @@ int dhw_ring0_test_slice_custody(int emit_canon_flush) {
     /* Publish CANONICAL-STRIP-V2 frame via DHW_TAG_UNLOCKED_D when requested for 204,800B host parity. */
     if (emit_canon_flush) {
         draw_tcb_strip_preset(DHW_STRIP_CANON_V2);
-        gpu_commit(DHW_TAG_UNLOCKED_D);
+        if (!dhw_ring0_verify_live_strip()) {
+            serial_puts("DESKTOP_HW_ERR strip_verify_failed_pre_flush\n");
+            outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
+            for (;;) __asm__ volatile("hlt");
+        }
+        mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_TAG, DHW_TAG_UNLOCKED_D);
     }
 
     /* 4. 3-active-slot (active_mask = 7) strip parity against lib/os_display_paint.aln Native (2196700597418025). */
@@ -233,26 +238,13 @@ int dhw_ring0_test_slice_custody(int emit_canon_flush) {
     return 1;
 }
 
-uint64_t fnv52_strip(void) {
-    return (uint64_t)dhw_aln_fnv52((const uint8_t *)(uintptr_t)DHW_FB_GPA,
-                                   (uint64_t)DHW_SCREEN_W * (uint64_t)DHW_STRIP_H * 4ull);
-}
-
-uint64_t fnv52_full_fb(void) {
-    return (uint64_t)dhw_aln_fnv52((const uint8_t *)(uintptr_t)DHW_FB_GPA, (uint64_t)DHW_FB_BYTES);
-}
-
 uint32_t draw_unlocked_desktop_apps_kind(int ev_kind) {
     static uint8_t ops[2048] __attribute__((aligned(8)));
     exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, 0));
-    int r3_rc = run_ring3_domain(6u, ring3_app_alienpic, DHW_APP_SURF_VA);
+    int r3_rc = run_ring3_domain_ex(6u, ring3_app_alienpic, DHW_APP_SURF_VA, 0u, 625000u);
     uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
     exec_draw_ops(ops, dhw_aln_emit_desktop_ops(ops, sizeof ops, ev_kind ? 2 : 1));
     return commits;
-}
-
-uint32_t draw_unlocked_desktop_apps(void) {
-    return draw_unlocked_desktop_apps_kind(0);
 }
 
 void dim_app_area(void) {
@@ -269,9 +261,4 @@ uint64_t blank_app_region_100pct(void) {
     if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES)) return 0ull;
     int64_t n = dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 0);
     return (n > 0) ? (uint64_t)n : 0ull;
-}
-
-uint64_t count_app_nonblack(void) {
-    int64_t n = dhw_aln_count_app_nonblack((const uint8_t *)(uintptr_t)DHW_FB_GPA, (uint64_t)DHW_FB_BYTES);
-    return (n < 0) ? UINT64_MAX : (uint64_t)n;
 }
