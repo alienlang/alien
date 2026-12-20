@@ -19524,10 +19524,17 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
     }
     bool is_bshd = (narg == 15 && strcmp(a[14], "bshd") == 0);
     if (is_bshd) {
+        if (!st->is_cuda || !st->cu.loaded) {
+            strcpy(errcode, "ERR_NO_CUDA");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): requires CUDA session");
+            return -1;
+        }
         RtSlot *sq_s = rt_lookup_handle(st, hq_s), *sk_s = rt_lookup_handle(st, hk_s), *sv_s = rt_lookup_handle(st, hv_s);
         RtSlot *so_s = rt_lookup_handle(st, ho_s), *sl_s = hl_s ? rt_lookup_handle(st, hl_s) : NULL;
         if (!sq_s || !sk_s || !sv_s || !so_s || (hl_s && !sl_s) ||
             !sq_s->is_cuda || !sk_s->is_cuda || !sv_s->is_cuda || !so_s->is_cuda || (sl_s && !sl_s->is_cuda) ||
+            !sq_s->dev_ptr || !sk_s->dev_ptr || !sv_s->dev_ptr || !so_s->dev_ptr || (sl_s && !sl_s->dev_ptr) ||
+            rt_slot_is_readonly(so_s) || (sl_s && rt_slot_is_readonly(sl_s)) ||
             sq_s->dtype != DT_U8 || sk_s->dtype != DT_U8 || sv_s->dtype != DT_U8 ||
             so_s->dtype != DT_BF16 || (sl_s && sl_s->dtype != DT_F32) ||
             (uint64_t)sq_s->numel < qn || (uint64_t)sk_s->numel < kn || (uint64_t)sv_s->numel < kn ||
@@ -19543,14 +19550,20 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): bad slot dtype, size, alignment or alias");
             return -1;
         }
-        if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock ||
-            strcmp(st->sm_arch, "sm_90") != 0 || Sq < 128 || Sk < 128 || (causal && Sq != Sk)) {
+        if (st->cu.is_mock || strcmp(st->sm_arch, "sm_90") != 0 || Sq < 128 || Sk < 128 || (causal && Sq != Sk)) {
             strcpy(errcode, "ERR_UNSUPPORTED");
             snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128");
             return -1;
         }
         if (!st->cu.sm90a_wgmma) {
-            if (rt_cuda_capture_state(st) != 0) {
+            int cap_st = rt_cuda_capture_state(st);
+            if (cap_st < 0) {
+                st->poisoned = true;
+                strcpy(errcode, "ERR_SESSION_POISONED");
+                snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): CUDA capture query failed");
+                return -1;
+            }
+            if (cap_st > 0) {
                 if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
                 strcpy(errcode, "ERR_CAPTURE");
                 snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): call FLASH_ATTN_PREPARE before capture");
@@ -19568,8 +19581,15 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             st, ws8, sq_s->dev_ptr, sk_s->dev_ptr, sv_s->dev_ptr, so_s->dev_ptr, sl_s ? sl_s->dev_ptr : 0,
             B, Sq, Sk, Hq, Hkv, (float)qks, (float)vs, causal != 0);
         if (r8 == CUDA_SUCCESS) {
+            so_s->flash_delta_ready = 0;
+            if (sl_s) sl_s->flash_delta_ready = 0;
             st->cuda_launches++;
             return 1;
+        }
+        if (r8 == RT_SM90_CUDA_INELIGIBLE) {
+            strcpy(errcode, "ERR_UNSUPPORTED");
+            snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 shape unsupported");
+            return -1;
         }
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");

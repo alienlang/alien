@@ -3598,7 +3598,7 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
                     st->cuda_launches++;
                     return true;
                 }
-                if (capturing && gr != (CUresult)1) {
+                if (capturing && gr != (CUresult)-1) {
                     if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
                     if (ec) strcpy(ec, "ERR_CUDA");
                     if (eb && ez > 0) snprintf(eb, ez, "sm90a dense FP8 GEMM launch failed during capture (%d)", (int)gr);
