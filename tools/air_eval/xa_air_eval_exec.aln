@@ -1206,6 +1206,13 @@
               (t (xaire-mem-store mem (+ addr (* i eb)) ety (xaire-mk-i64 (car elems)))))))
       (xaire-simd-store-loop nm addr ety eb (cdr elems) (fx+ i 1)))))
 
+;; Byte-permutes 16 `"i8"` lanes `xs` by 16 `"i8"` mask lanes `ms`: out[k] = xs[ub] when ub < 16 else 0 (ub = ms[k] & 255).
+(def- xaire-simd-shufb16-loop ((xs xaae-any-list) (ms xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
+  (if (null ms)
+    (reverse acc)
+    (let ((ub (xaire-uwrap (car ms) 8)))
+      (xaire-simd-shufb16-loop xs (cdr ms) (cons (if (< ub 16) (nth ub xs) 0) acc)))))
+
 ;; Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
 (def xaire-simd-movemask-loop ((ety str) (elems xaae-any-list) (bit any) (acc any))
   (if (null elems)
@@ -1805,6 +1812,17 @@
                (xaire-trap "type" "v.fma expects matching xaire-vec operands")
                (let ((ety (nth 1 v0)))
                  (xaire-finish1 st dsts (xaire-mk-vec ety (xaire-simd-map3 ety (nth 2 v0) (nth 2 v1) (nth 2 v2) nil)) facts)))))))
+
+      ("v.shufb"
+       (if (not (= (xaire-list-len args) 2))
+         (xaire-trap "arity" "v.shufb expects 2 vectors")
+         (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
+           (let ((v0 (nth 0 vals)) (v1 (nth 1 vals)))
+             (if (not (and (xaire-tag-head-p v0 'xaire-vec) (xaire-tag-head-p v1 'xaire-vec)
+                           (equal (nth 1 v0) "i8") (equal (nth 1 v1) "i8")
+                           (= (xaire-list-len (nth 2 v0)) 16) (= (xaire-list-len (nth 2 v1)) 16)))
+               (xaire-trap "type" "v.shufb expects two (vec i8 16) operands")
+               (xaire-finish1 st dsts (xaire-mk-vec "i8" (xaire-simd-shufb16-loop (nth 2 v0) (nth 2 v1) nil)) facts))))))
 
       ("v.movemask"
        (let* ((has-ty (and (pairp args) (eq (car (car args)) 'imm-type)))

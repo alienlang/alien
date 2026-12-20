@@ -42,17 +42,125 @@
          (str mall) "," (str mzero) "," (str ezero) ","
          (str fc-m0) "," (str fc-e0) "," (str fc-e0n))))
 
+;; Opaque identity helper to test runtime type/bounds traps without compile-time rejection.
+(def- dyn (x) x)
+
+;; Convert `v[0..n)` to an immutable byte string via `strbuf` across all targets and evaluators.
+(def- u8-to-str-loop ((sb !strbuf) (v &u8-vec) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (u8-to-str-loop (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+;; True when `r` is `#(err msg)` whose message starts with `pfx` (ignoring optional trailing newline).
+(def- err-pfx-p (r (pfx str)) -> bool
+  (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1)) (string-eq-at (vec-ref r 1) 0 pfx)))
+
 ;; Verify negative, past-end, short-vector, and near-max-fixnum offsets trap safely.
 (def- run-traps () -> str (!try)
   (let* ((v32 (u8-vec-make 32 0))
          (v15 (u8-vec-make 15 0))
+         (s16 "0123456789abcdef")
+         (s15 "0123456789abcde")
          (t1 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 -1))) 0) 'err))
          (t2 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 17))) 0) 'err))
          (t3 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 1152921504606846970))) 0) 'err))
          (t4 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v15 0 0))) 0) 'err))
          (t5 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v32 17 0))) 0) 'err))
-         (t6 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v32 -5 0))) 0) 'err)))
-    (if (and t1 t2 t3 t4 t5 t6) "traps=ok" "traps=fail")))
+         (t6 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v32 -5 0))) 0) 'err))
+         (s1 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v15 0 v32 0 s16 0))) "Index out of bounds"))
+         (s2 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 17 v32 0 s16 0))) "Index out of bounds"))
+         (s3 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v15 0 s16 0))) "Index out of bounds"))
+         (s4 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 s15 0 s16 0))) "Index out of bounds"))
+         (s5 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 0 s15 0))) "Index out of bounds"))
+         (s6 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 0 v15 0))) "Index out of bounds"))
+         (s7 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 -1 v32 0 s16 0))) "Index out of bounds"))
+         (s8 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 -1 s16 0))) "Index out of bounds"))
+         (s9 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 0 s16 -1))) "Index out of bounds"))
+         (s10 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 1152921504606846970 v32 0 s16 0))) "Index out of bounds"))
+         (s11 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 1152921504606846970 s16 0))) "Index out of bounds"))
+         (s12 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 0 s16 1152921504606846970))) "Index out of bounds"))
+         (s13 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 (dyn "bad") s16 0))) "Index out of bounds"))
+         (s14 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 (dyn 99) 0 s16 0))) "Runtime type error"))
+         (s15 (err-pfx-p (xa-try (lambda () (u8-vec-swizzle16 v32 0 v32 0 (dyn 99) 0))) "Runtime type error"))
+         (x1 (err-pfx-p (xa-try (lambda () (bytes-xxh32 v32 -1 4 0))) "Index out of bounds"))
+         (x2 (err-pfx-p (xa-try (lambda () (bytes-xxh64 v32 8 4 0))) "Index out of bounds"))
+         (x3 (err-pfx-p (xa-try (lambda () (bytes-xxh64-low v32 0 33 0))) "Index out of bounds"))
+         (x4 (err-pfx-p (xa-try (lambda () (bytes-xxh32 (dyn 99) 0 0 0))) "Expected string"))
+         (x5 (err-pfx-p (xa-try (lambda () (bytes-xxh32 v32 0 4 (dyn "bad")))) "Expected integer")))
+    (if (and t1 t2 t3 t4 t5 t6 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 x1 x2 x3 x4 x5)
+      "traps=ok" "traps=fail")))
 
-;; Regression entry point returning mask outputs and trap checks.
-(def main () (!try) (list (run-masks) (run-traps)))
+;; Fill `v[0..n)` with `(base + i) & 255`.
+(def- fill-ramp ((v !u8-vec) (i i64) (n i64) (base i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-ramp (u8-vec-set v i (fxand (fx+ base i) 255)) (fx+ i 1) n base)))
+
+;; Multi-stripe certified-affine `u8-vec-swizzle16` loop exercising `dom-span-bce` and PWF writable-flag threading.
+(def- swz-stripes ((dst !u8-vec) (src &u8-vec) (msk &u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (or (< i 0) (> n (u8-vec-len dst)) (< (u8-vec-len src) 16) (> n (u8-vec-len msk)) (> (+ i 16) n))
+    dst
+    (swz-stripes (u8-vec-swizzle16 dst i src 0 msk i) src msk (+ i 16) n)))
+
+;; Verify every byte `k` in `0..255` of `out` matches `(if (< k 16) (u8-vec-ref src (+ soff k)) 0)`.
+(def- check-all256 ((out &u8-vec) (src &u8-vec) (soff i64) (k i64)) -> bool
+  (if (fx>= k 256) t
+    (let ((want (if (fx< k 16) (u8-vec-ref src (fx+ soff k)) 0)))
+      (if (fx= (u8-vec-ref out k) want) (check-all256 out src soff (fx+ k 1)) nil))))
+
+;; Exercise `u8-vec-swizzle16` across all 256 mask bytes, overlap modes, COW sharing, `str`/`u8-vec` mixes, and `bytes-xxh*` on `u8-vec`.
+(def- run-swizzle-and-xxh () -> str
+  (let* ((src (fill-ramp (u8-vec-make 64 0) 0 64 17))
+         (sstr (u8-to-str-loop (strbuf-new 64) src 0 64))
+         (msk256 (fill-ramp (u8-vec-make 256 0) 0 256 0))
+         (mstr256 (u8-to-str-loop (strbuf-new 256) msk256 0 256))
+         (out256 (swz-stripes (u8-vec-make 256 99) src msk256 0 256))
+         (ok256 (check-all256 out256 src 0 0))
+         ;; Unaligned `str` source + `str` mask across 16..31 boundary (`soff = 5`, `moff = 8` -> mask bytes 8..23):
+         (out-sm (u8-vec-swizzle16 (u8-vec-make 24 77) 3 sstr 5 mstr256 8))
+         ;; Clean constant string mask (`\t`=9, `\n`=10, `\r`=13) vs mid-ASCII constant string mask (`A`=65, `z`=122, `~`=126 -> 0):
+         (out-cc (u8-vec-swizzle16 (u8-vec-make 16 99) 0 src 2 "\t\n\r\t\n\r\t\n\r\t\n\r\t\n\r\t" 0))
+         (out-cm (u8-vec-swizzle16 (u8-vec-make 16 99) 0 src 2 "\tAz~\n123\r!@#\tXYZ" 0))
+         ;; Forward, exact, and backward `src == dst` self-overlap on `!u8-vec`:
+         (rev16 (u8-to-str-loop (strbuf-new 16) (u8-vec-from-list '(15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0)) 0 16))
+         (ov-fwd (u8-vec-swizzle16 (fill-ramp (u8-vec-make 32 0) 0 32 40) 6 (fill-ramp (u8-vec-make 32 0) 0 32 40) 0 rev16 0))
+         (self1 (fill-ramp (u8-vec-make 32 0) 0 32 40))
+         (self1 (u8-vec-swizzle16 self1 6 self1 0 rev16 0))
+         (self2 (fill-ramp (u8-vec-make 32 0) 0 32 40))
+         (self2 (u8-vec-swizzle16 self2 0 self2 6 rev16 0))
+         (self3 (fill-ramp (u8-vec-make 16 0) 0 16 40))
+         (self3 (u8-vec-swizzle16 self3 0 self3 0 rev16 0))
+         ;; Shared COW receiver (`shared0` stays untouched) + first-class function value:
+         (shared0 (u8-vec-make 16 55))
+         (f-swz u8-vec-swizzle16)
+         (shared1 (funcall f-swz shared0 0 src 0 rev16 0))
+         ;; Zero-copy `bytes-xxh32`, `bytes-xxh64`, and `bytes-xxh64-low` parity on `u8-vec` vs `str` (including `!u8-vec` borrow):
+         (ubuf (fill-ramp (u8-vec-make 220 0) 0 220 3))
+         (sbuf (u8-to-str-loop (strbuf-new 220) ubuf 0 220))
+         (xh-ok (and (fx= (bytes-xxh32 ubuf 0 0 0) (bytes-xxh32 sbuf 0 0 0))
+                     (fx= (bytes-xxh32 ubuf 5 198 42) (bytes-xxh32 sbuf 5 198 42))
+                     (= (bytes-xxh64 ubuf 0 220 0) (bytes-xxh64 sbuf 0 220 0))
+                     (= (bytes-xxh64 ubuf 7 211 18446744073709551621) (bytes-xxh64 sbuf 7 211 18446744073709551621))
+                     (fx= (bytes-xxh64-low ubuf 3 167 -1) (bytes-xxh64-low sbuf 3 167 -1))))
+         (ubuf (u8-vec-set ubuf 0 99)))
+    (if (and ok256 xh-ok
+             (fx= (u8-vec-ref ubuf 0) 99)
+             (fx= (u8-vec-ref shared0 0) 55)
+             (fx= (u8-vec-ref shared1 0) (u8-vec-ref src 15))
+             (u8-vec-eq-range self1 0 ov-fwd 0 32)
+             (fx= (u8-vec-ref self2 0) 61) (fx= (u8-vec-ref self2 15) 46)
+             (fx= (u8-vec-ref self3 0) 55) (fx= (u8-vec-ref self3 15) 40)
+             (fx= (u8-vec-ref out-sm 2) 77)
+             (fx= (u8-vec-ref out-sm 3) (u8-vec-ref src 13))
+             (fx= (u8-vec-ref out-sm 10) (u8-vec-ref src 20))
+             (fx= (u8-vec-ref out-sm 11) 0)
+             (fx= (u8-vec-ref out-sm 18) 0)
+             (fx= (u8-vec-ref out-sm 19) 77)
+             (fx= (u8-vec-ref out-cc 0) (u8-vec-ref src 11))
+             (fx= (u8-vec-ref out-cc 2) (u8-vec-ref src 15))
+             (fx= (u8-vec-ref out-cm 0) (u8-vec-ref src 11))
+             (fx= (u8-vec-ref out-cm 1) 0)
+             (fx= (u8-vec-ref out-cm 3) 0)
+             (fx= (u8-vec-ref out-cm 4) (u8-vec-ref src 12)))
+      (cat "swz=" (str (bytes-xxh32 out256 0 256 7)) "," (str (bytes-xxh64-low self1 0 32 9)))
+      "swz=fail")))
+
+;; Regression entry point returning mask outputs, swizzle/xxh parity, and trap checks.
+(def main () (!try) (list (run-masks) (run-swizzle-and-xxh) (run-traps)))
