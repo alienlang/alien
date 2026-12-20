@@ -10,7 +10,8 @@
 #   changes                   detects docs/SVG-only commits via `git diff --no-renames --name-only -z`
 #                             with strict allowlist (`workflow_dispatch` always runs full CI).
 #   docs-fast                 fast gate on docs/SVG-only commits (`sync-doc-links`, `update-bench-docs`,
-#                             GIF check) using exact-hash cold-bootstrapped tools; bootstraps on cache miss.
+#                             GIF check, and post-push `check_pre_push` audit on pushes to `main`) using
+#                             exact-hash cold-bootstrapped tools; bootstraps on cache miss.
 #   bootstrap-and-crossbuild  warm-seeded Stage-1 -> Stage-2 -> Stage-3 exact fixed point (falls back to cold
 #                             `stage0_vm` on miss/failure), parallel `make -j$(nproc) tools`, `templates-check`,
 #                             cross-builds AArch64 Linux & Apple artifacts (including `stage1_macos.o` and native
@@ -18,8 +19,11 @@
 #   cold-bootstrap-x64        runs in parallel from t=0: full README from-scratch C `stage0_vm --bootstrap`
 #                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
 #                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
-#   core-and-mt               downloads `linux-x64-build`: Core gates, every executable `tests/multi_target/*_test.aln`
-#                             in parallel via `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
+#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, examples, test-hygiene,
+#                             `check_pre_push --self-test`, plus post-push `check_pre_push` audit on pushes to
+#                             `main`), every executable `tests/multi_target/*_test.aln` in parallel via
+#                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
+#                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
 #   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
 #   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite.
 #   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
@@ -146,6 +150,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Restore exact-hash cold-bootstrapped Linux x86-64 docs toolchain (read-only)
@@ -174,6 +179,33 @@ jobs:
           build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln --check
           build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check
           build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln --check
+          build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+
+      - name: Pure-Alien pre-push policy audit (docs-only push to main)
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Post-push audit on main (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml).
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BEFORE_SHA"
+          fi
+          # Fail closed if any .aln file entered docs-fast (docs-fast cache omits build/alien-fmt).
+          aln_changed=$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA" -- '*.aln')
+          test -z "$aln_changed"
+          TRUSTED_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
+          git cat-file -e "${BEFORE_SHA}:tools/scripts/check_pre_push.aln"
+          git archive "$BEFORE_SHA" -- lib tools/scripts | tar -x -C "$TRUSTED_DIR"
+          export PATH="$PWD/build:$PATH"
+          # ALIEN_ALLOW_README=1: docs-owner README updates legitimately land on main and are checked
+          # by update-bench-docs.aln --check and check_pre_push's exact 2-column README-ICON-TABLE check.
+          ALIEN_ALLOW_README=1 build/alien-run --lib-dir "$TRUSTED_DIR/lib" \
+            "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
+            --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
   bootstrap-and-crossbuild:
     name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts
@@ -395,6 +427,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install host tools (clang/LLVM, qemu-aarch64, node, arm64 cross-gcc)
@@ -442,12 +475,13 @@ jobs:
           rm -f linux-x64-build.tar.zst
           for req in build/alien-compiler build/alien-compiler-selftest build/alien \
                      build/alien-run build/alien-test build/alien-air-eval \
-                     build/alien-ir-verify build/alien-eval build/alien-link build/alien-runner; do
+                     build/alien-ir-verify build/alien-eval build/alien-link \
+                     build/alien-runner build/alien-fmt; do
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
           test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c "${gen_srcs[@]}"
+          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
@@ -463,6 +497,33 @@ jobs:
           build/alien-test --only 0 --dir src
           make air-m2-selftest
           make examples
+          make check-test-hygiene
+          PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+
+      - name: Pure-Alien pre-push policy audit (push to main)
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Post-push audit on main using HEAD's verified build/{alien-run,alien-fmt} against BEFORE_SHA's
+          # archived policy scripts (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml,
+          # and pre-push local enforcement lives in .githooks/pre-push).
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BEFORE_SHA"
+          fi
+          TRUSTED_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
+          git cat-file -e "${BEFORE_SHA}:tools/scripts/check_pre_push.aln"
+          git archive "$BEFORE_SHA" -- lib tools/scripts | tar -x -C "$TRUSTED_DIR"
+          export PATH="$PWD/build:$PATH"
+          # ALIEN_ALLOW_README=1: docs-owner README updates legitimately land on main and are checked
+          # by update-bench-docs.aln --check and check_pre_push's exact 2-column README-ICON-TABLE check.
+          ALIEN_ALLOW_README=1 build/alien-run --lib-dir "$TRUSTED_DIR/lib" \
+            "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
+            --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
       - name: Multi-target suites (all executable tests/multi_target/*_test.aln in parallel)
         run: |
@@ -514,7 +575,7 @@ jobs:
           done
           gen_srcs=(build/xa_*_all.aln)
           test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c "${gen_srcs[@]}"
+          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
@@ -572,7 +633,7 @@ jobs:
           done
           gen_srcs=(build/xa_*_all.aln)
           test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c "${gen_srcs[@]}"
+          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
