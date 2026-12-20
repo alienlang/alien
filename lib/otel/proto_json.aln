@@ -16,14 +16,16 @@
   (import otel.context :as ctx)
   (import otel.proto_wire :as pw)
 
-  ;; Format an OtelU64 (hi32, lo32) as an exact unsigned 64-bit decimal string.
+  ;; Format an OtelU64 (hi32, lo32) as an exact unsigned 64-bit decimal string (masks limbs to 32 bits).
   (def otel-u64-to-udec ((u pw/OtelU64)) -> str
-    (str (+ (* (pw/otelu64-hi32 u) 4294967296) (pw/otelu64-lo32 u))))
+    (let ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
+          (lo (fxand (pw/otelu64-lo32 u) 4294967295)))
+      (str (+ (* hi 4294967296) lo))))
 
-  ;; Format an OtelU64 (hi32, lo32) as an exact signed two's-complement 64-bit decimal string.
+  ;; Format an OtelU64 (hi32, lo32) as an exact signed two's-complement 64-bit decimal string (masks limbs to 32 bits).
   (def otel-u64-to-sdec ((u pw/OtelU64)) -> str
-    (let* ((hi (pw/otelu64-hi32 u))
-           (lo (pw/otelu64-lo32 u))
+    (let* ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
+           (lo (fxand (pw/otelu64-lo32 u) 4294967295))
            (uv (+ (* hi 4294967296) lo)))
       (if (fx>= hi 2147483648)
         (str (- uv 18446744073709551616))
@@ -47,8 +49,8 @@
 
   ;; Push an IEEE-754 double from raw (hi32, lo32) bits as a Protobuf JSON number or "NaN"/"Infinity"/"-Infinity".
   (def- push-double-bits ((sb !strbuf) (u pw/OtelU64)) -> !strbuf
-    (let* ((hi (pw/otelu64-hi32 u))
-           (lo (pw/otelu64-lo32 u))
+    (let* ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
+           (lo (fxand (pw/otelu64-lo32 u) 4294967295))
            (exp (fxand (fxshr hi 20) 2047))
            (mant-hi (fxand hi 1048575))
            (sign (fxshr hi 31)))
