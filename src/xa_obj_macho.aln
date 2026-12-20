@@ -179,8 +179,8 @@
 (def xa-macho-adv-ints (xs pos)
   (if (and (pairp xs) (fx< (car xs) pos)) (xa-macho-adv-ints (cdr xs) pos) xs))
 
-;; Collect offsets in [0, text-sz) of top-level function roots (`xa-be-a64-fn-root-lbl-p`: no `.L*`/debug labels, no exact
-;; `xjta_`/`xjtb_`/`xjtd_` switch arms), so internal labels stay in their owning function's atom and DWARF/CFI records.
+;; Collect offsets in [0, text-sz) of top-level function roots (`xa-be-a64-fn-root-lbl-p` for locals; every non-dot/
+;; non-debug global text symbol via `xa-macho-collect-glob-text-cands`), so internal labels stay in their owning atom.
 (def xa-macho-collect-text-cands (defs text-sz acc)
   (if (null defs)
     acc
@@ -188,6 +188,14 @@
       (if (and (eq (xa-obj-sym-sec d) 'text) (xa-be-a64-fn-root-lbl-p (xa-obj-sym-name d)) (fx>= off 0) (fx< off text-sz))
         (xa-macho-collect-text-cands (cdr defs) text-sz (cons off acc))
         (xa-macho-collect-text-cands (cdr defs) text-sz acc)))))
+
+(def- xa-macho-collect-glob-text-cands (defs text-sz acc)
+  (if (null defs)
+    acc
+    (let* ((d (car defs)) (off (xa-obj-sym-off d)))
+      (if (and (eq (xa-obj-sym-sec d) 'text) (xa-dw-fn-label-p (xa-obj-sym-name d)) (fx>= off 0) (fx< off text-sz))
+        (xa-macho-collect-glob-text-cands (cdr defs) text-sz (cons off acc))
+        (xa-macho-collect-glob-text-cands (cdr defs) text-sz acc)))))
 
 ;; Record a non-relocatable branch span [min(pos,tgt), max(pos,tgt)] when it crosses [cur-start, cur-next).
 (def- xa-macho-add-span (pos tgt cur-start cur-next spans)
@@ -372,7 +380,7 @@
      (cons (i64-vec-from-list (list 0)) (i64-vec-from-list nil)))
     (t
      (let* ((c0 (xa-macho-collect-text-cands locals text-sz
-                  (xa-macho-collect-text-cands globals text-sz (list 0))))
+                  (xa-macho-collect-glob-text-cands globals text-sz (list 0))))
             (cands (xa-macho-sort-ints-asc c0))
             (cands-vec (i64-vec-from-list cands))
             (trel-offs (xa-macho-sort-ints-asc (xa-macho-collect-trel-offs trelocs nil)))
