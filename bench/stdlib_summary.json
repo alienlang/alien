@@ -1,11 +1,11 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.928,
+      "suite_geomean": 1.929,
       "suite_median": 1.862,
       "suites": 143,
       "suites_faster": 137,
-      "workload_geomean": 1.88,
+      "workload_geomean": 1.881,
       "workload_median": 1.619,
       "workload_p25": 1.185,
       "workload_p75": 2.629,
@@ -13,23 +13,23 @@
       "workloads_faster": 444
     },
     "c": {
-      "suite_geomean": 2.055,
+      "suite_geomean": 2.057,
       "suite_median": 1.985,
       "suites": 143,
       "suites_faster": 139,
-      "workload_geomean": 1.999,
-      "workload_median": 1.711,
+      "workload_geomean": 2.001,
+      "workload_median": 1.718,
       "workload_p25": 1.25,
       "workload_p75": 2.861,
       "workloads": 485,
       "workloads_faster": 446
     },
     "go": {
-      "suite_geomean": 3.382,
+      "suite_geomean": 3.384,
       "suite_median": 3.294,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.363,
+      "workload_geomean": 3.365,
       "workload_median": 3.118,
       "workload_p25": 2.008,
       "workload_p75": 5.296,
@@ -37,11 +37,11 @@
       "workloads_faster": 472
     },
     "node": {
-      "suite_geomean": 6.964,
+      "suite_geomean": 6.968,
       "suite_median": 6.747,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 7.122,
+      "workload_geomean": 7.126,
       "workload_median": 6.643,
       "workload_p25": 3.79,
       "workload_p75": 12.267,
@@ -49,14 +49,14 @@
       "workloads_faster": 459
     },
     "python": {
-      "suite_geomean": 32.578,
+      "suite_geomean": 32.677,
       "suite_median": 28.082,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 27.704,
+      "workload_geomean": 27.777,
       "workload_median": 31.341,
       "workload_p25": 7.971,
-      "workload_p75": 94.228,
+      "workload_p75": 94.297,
       "workloads": 494,
       "workloads_faster": 482
     },
@@ -576,11 +576,11 @@
       "workloads": 3
     },
     "html5": {
-      "best_native": 1.589,
-      "c": 1.589,
-      "go": 3.498,
-      "node": 9.674,
-      "python": 98.511,
+      "best_native": 1.78,
+      "c": 1.78,
+      "go": 3.813,
+      "node": 10.363,
+      "python": 152.407,
       "workloads": 3
     },
     "hull3d": {
