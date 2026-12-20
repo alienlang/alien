@@ -1037,12 +1037,19 @@
                                                  p2i "Box(modifier = Modifier.fillMaxWidth().height(" ih-kt "), propagateMinConstraints = true) {\n"
                                                  rkt p2i "}\n" p1i "}\n" p "}\n"))
                                         (sm (sw-mod ds pr stretch-w stretch-h ".topLeading"))
-                                        (s-cnt-ref (if (and need-sw-guard dyn-cnt) vcnt (dval-sw tv)))
+                                        (s-cnt-ref (cond
+                                                     ((and need-sw-guard dyn-cnt) (cat "Swift.Int(" vcnt ")"))
+                                                     (const-cnt (str (dval-ci tv)))
+                                                     (t (cat "Swift.Int(" (dval-sw tv) ")"))))
+                                        (row-is-vn (match (fe/mirfn-body rfn) ((fe/MEMkVNode _ _ _ _ _ _ _) t) (_ nil)))
+                                        (sw-row (if row-is-vn
+                                                  (cat rsw sp2 "  .frame(maxWidth: .infinity, minHeight: " ih-sw ", maxHeight: " ih-sw ", alignment: .topLeading)\n")
+                                                  (cat sp2 "  Group {\n" rsw sp2 "  }.frame(maxWidth: .infinity, minHeight: " ih-sw ", maxHeight: " ih-sw ", alignment: .topLeading)\n")))
                                         (sw-core (cat sp "ScrollView {\n"
                                                       sp1 "LazyVStack(spacing: 0) {\n"
-                                                      sp2 "ForEach(0..<Swift.Int(" s-cnt-ref "), id: \\.self) { _i in\n"
+                                                      sp2 "ForEach(0..<" s-cnt-ref ", id: \\.self) { _i in\n"
                                                       sp2 "  let " vidx " = Swift.Int64(_i)\n"
-                                                      sp2 "  Group {\n" rsw sp2 "  }.frame(maxWidth: .infinity, minHeight: " ih-sw ", maxHeight: " ih-sw ", alignment: .topLeading)\n"
+                                                      sw-row
                                                       sp2 "}\n" sp1 "}\n" sp "}"))
                                         (sw-cond (cat "_g.size.height.isFinite && (_g.size.height * 16.0 + 0.5).rounded(.down) <= Swift.Double(" (str max-out-q4) ")"))
                                         (sw (if need-sw-guard
@@ -1126,7 +1133,14 @@
                               ((fx= kind (p/AM-VIEW-TEXT))
                                (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
-                                 (lower-text-vnode st1 ds pr ind-n kt-sw kt-sh stretch-w stretch-h)))
+                                 (let ((drop-row-fr (and is-row-root (dstyle-is-def ds)
+                                                         (not (dprops-has-bg pr))
+                                                         (not (and (dprops-has-rad pr) (fx> (dprops-rad pr) 0)))
+                                                         (not (dprops-clip pr))
+                                                         (not (and (dprops-has-ta pr) (not (fx= (dprops-ta pr) 0)))))))
+                                   (lower-text-vnode st1 ds pr ind-n kt-sw kt-sh
+                                                     (and stretch-w (not drop-row-fr))
+                                                     (and stretch-h (not drop-row-fr))))))
                               ((fx= kind (p/AM-VIEW-SPACER))
                                (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
@@ -1248,7 +1262,7 @@
       (_ (lower-top-expr e ctx (map) st))))
   ;; Assemble Kotlin DirectView, SwiftUI embed DirectView, and standalone ejected SwiftUI source.
   (def- assemble-direct-plan ((app str) (st-tys (list DTy)) (flat-init bool) (root-box bool)
-                              (init-v DVal) (vkt str) (vsw str) (st-end DSt)) -> DirectPlan
+                              (sw-root-vn bool) (init-v DVal) (vkt str) (vsw str) (st-end DSt)) -> DirectPlan
     (let* ((emit-flat (and flat-init (not (dst-used-st-whole st-end))))
            (k-state (cond
                       (emit-flat "")
@@ -1267,13 +1281,19 @@
                         k-body0 "  }\n"))
            (kt-body (cat k-state "\n@Composable\npublic fun " app "DirectView() {\n"
                          k-init k-body "}\n"))
-           (s-state (emit-sw-state-struct app st-tys))
-           (sw-body (cat "\n" s-state "\n@MainActor\npublic struct " app "DirectView: View {\n"
-                         "  private let _st: " app "DirectState\n"
-                         "  public init() { self._st = " (dval-sw init-v) " }\n"
+           (sw-no-st (and emit-flat (fx= (len (dst-used-st-fields st-end)) 0)))
+           (s-state (if sw-no-st "" (cat "\n" (emit-sw-state-struct app st-tys))))
+           (s-init (if sw-no-st
+                     "  public init() {}\n"
+                     (cat "  private let _st: " app "DirectState\n"
+                          "  public init() { self._st = " (dval-sw init-v) " }\n")))
+           (s-view (if sw-root-vn
+                     (cat vsw "    .environment(\\.layoutDirection, .leftToRight)\n")
+                     (cat "    Group {\n" vsw "    }.environment(\\.layoutDirection, .leftToRight)\n")))
+           (sw-body (cat s-state "\n@MainActor\npublic struct " app "DirectView: View {\n"
+                         s-init
                          "  public var body: some View {\n"
-                         "    Group {\n" vsw
-                         "    }.environment(\\.layoutDirection, .leftToRight)\n"
+                         s-view
                          "  }\n}\n"))
            (sw-stand (cat "// alien-touch-direct-native: standalone\n"
                           "// Generated by AlienTouch Backend #5 (Swift 6 + SwiftUI Direct Native)\n"
@@ -1312,11 +1332,12 @@
                                      (e0 (put (map) "_root_state" (make-dbind "_root_state" "_st" stv)))
                                      (venv (if (equal vp "_") e0 (put e0 vp (make-dbind vp "_st" stv))))
                                      (rbox (kt-root-needs-box? (fe/mirfn-body vfn)))
+                                     (sw-rvn (match (fe/mirfn-body vfn) ((fe/MEMkVNode _ _ _ _ _ _ _) t) (_ nil)))
                                      (ind0 (if rbox 3 2)))
                                 (match (lower-vnode (fe/mirfn-body vfn) ctx venv st1 0 ind0 nil 1 t t t t nil -1 -1)
                                   ((DVFail) nil)
                                   ((DVOk st2 vkt vsw)
-                                   (assemble-direct-plan app-name st-tys flat-init rbox init-v vkt vsw st2))))))))))))))))
+                                   (assemble-direct-plan app-name st-tys flat-init rbox sw-rvn init-v vkt vsw st2))))))))))))))))
         (_ nil))))
   ;; Build dummy string-index map from MirMod strings for Swift standalone direct-native eject.
   (def- collect-mir-strs ((e fe/MirExpr) (acc (map str i64))) -> (map str i64)
