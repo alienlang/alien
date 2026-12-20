@@ -382,6 +382,7 @@
        (t (xa-be-leaf-iv-norm 0 64 0 64 nil)))) ((equal op "l.zext") (let ((w (xa-be-leaf-iv-width sty)))
        (cond ((null w) (xa-be-leaf-iv-top)) ((fx= w 64) a)
              (t (xa-be-leaf-iv-norm 0 (- (xa-be-leaf-iv-pow2 w) 1) 0 (- (xa-be-leaf-iv-pow2 w) 1) nil)))))
+    ((equal op "l.crc32c") (xa-be-leaf-iv-norm 0 4294967295 0 4294967295 nil))
     ((equal op "l.sext") (let ((w (xa-be-leaf-iv-width sty))) (cond ((or (null w) (fx= w 1)) (xa-be-leaf-iv-top))
              ((fx= w 64) a)
              (t (xa-be-leaf-iv-sv t (- 0 (xa-be-leaf-iv-pow2 (fx- w 1))) (- (xa-be-leaf-iv-pow2 (fx- w 1)) 1) nil)))))
@@ -1141,7 +1142,7 @@
          (list (list 'av d0 (cond
                    ((xa-set-has sym " rt_ffi_find_byte rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ")
                     (xa-be-leaf-iv-sv t -8 2147483648 t))
-                   ((or (equal sym "rt_ffi_crc32") (equal sym "rt_ffi_crc32c")) (xa-be-leaf-iv-sv t 0 34359738360 t))
+                   ((or (equal sym "rt_ffi_crc32") (equal sym "rt_ffi_crc32c") (equal sym "rt_ffi_crc32c_update")) (xa-be-leaf-iv-sv t 0 34359738360 t))
                    ((xa-set-has sym " rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_skip_json_ws rt_ffi_find_json_special ")
                     (xa-be-leaf-iv-sv t 0 2147483648 t)) (t (xa-be-leaf-iv-top)))))))
       ((and (equal op "l.select") (not (or (equal dty "i64") (equal dty "val")))) (list (list 'av d0 (xa-be-leaf-iv-top))))

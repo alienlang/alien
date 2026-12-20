@@ -808,7 +808,7 @@
   (let ((op (car ins)))
     (case op
       ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78
-        80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 271 272 396 397)
+        80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 271 272 396 397 405)
        (let ((d (nth 1 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
       ((76 140 145) (let ((d (nth 2 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
       ((9 59) 1)
@@ -1201,7 +1201,7 @@
           262 264 265 268 269 270 273 274 275 276 277 278)
          0)
         ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
-          77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383 396 397)
+          77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383 396 397 405)
          (let ((r (nth 1 ins)))
            (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
         ((76 140 145)
@@ -1367,7 +1367,7 @@
       ((0 5 6 7 8 9 20 21 50 51 52 75 150 186 191 267) (cons t ins))
       ((1 22 23 24 25 26 27 28 263 29 30 37 56 69 78 139 189 163)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))))
-      ((2 14 38 135 143 245 261 288)
+      ((2 14 38 135 143 245 261 288 405)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m) (nth 3 ins))))
       ((3 39 136 144 72 73 74)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins) (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m))))
@@ -2077,7 +2077,7 @@
         ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 132 137 138 141 183 207 266 271 272 396 397)
          (if (fx= (nth 1 ins) 5) nil (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)))
         ((17 71 79 92) (if (fx= (nth 2 ins) 5) nil (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)))
-        ((22 23 24 25 26 27 28 29 30 37 56 77 78 139 163 189 263)
+        ((22 23 24 25 26 27 28 29 30 37 56 77 78 139 163 189 263 405)
          (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) nil (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m)))
         ((3 96)
           (cond
@@ -2182,7 +2182,7 @@
 (def xa-be-x64-lv-emg-rw-mask (ins off)
   (let ((op (car ins)))
     (case op
-      ((1 22 23 24 25 26 27 28 263 37 56 77 163 189) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
+      ((1 22 23 24 25 26 27 28 263 37 56 77 163 189 405) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
       ((4 10 11 12 16 31 32 33 34 35 36 61 62 141) (fxshl 1 (nth 1 ins)))
       (140 (fxshl 1 (nth 2 ins)))
       (145 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
@@ -2225,7 +2225,7 @@
       ((1 22 23 24 25 26 27 28 263 37 56 163 189)
        (let ((a (nth 1 ins)) (b (nth 2 ins)))
          (if (or (fx= a r) (fx= b r)) (list op (if (fx= a r) f a) (if (fx= b r) f b)) ins)))
-      ((2 14 38 77 135 143 245 261 288 388)
+      ((2 14 38 77 135 143 245 261 288 388 405)
        (let ((a (nth 1 ins)) (b (nth 2 ins)))
          (if (or (fx= a r) (fx= b r)) (list op (if (fx= a r) f a) (if (fx= b r) f b) (nth 3 ins)) ins)))
       ((3 39 136 144)

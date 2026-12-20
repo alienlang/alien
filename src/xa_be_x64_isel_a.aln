@@ -1608,7 +1608,7 @@
       ((17 71 79 92 259 343) (if (fx= (nth 2 ins) 11) 'read 'none))
       ((19 80 84 93 132 260 271 272 396 397) (if (fx= (nth 1 ins) 11) 'kill 'none))
       ((10 11 12 13 18 31 32 33 34 35 36 61 62 137 138 183 207 266 285 286) (if (fx= (nth 1 ins) 11) 'read 'none))
-      ((22 23 24 25 26 28 29 30 37 263 279 280 281 282 283) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
+      ((22 23 24 25 26 28 29 30 37 263 279 280 281 282 283 405) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
       ((140) (if (fx= (nth 2 ins) 11) 'read 'none))
       ((141) (if (fx= (nth 1 ins) 11) 'read 'none))
       (145 (cond ((fx= (nth 3 ins) 11) 'read) ((fx= (nth 2 ins) 11) 'kill) (t 'none)))

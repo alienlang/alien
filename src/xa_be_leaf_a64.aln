@@ -105,7 +105,7 @@
          (xa-be-a64-leaf-xfer ins s 4 '(2) nil nil 'g nil 0 amask)))
       ((ubfm sbfm) (xa-be-a64-leaf-xfer ins s 5 '(2) nil nil 'g nil 0 amask))
       ((and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0) (xa-be-a64-leaf-xfer ins s 5 '(2) nil t 'g nil 0 amask))
-      ((add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32)
+      ((add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx)
        (xa-be-a64-leaf-xfer ins s 4 '(2 3) nil t 'g nil 0 amask))
       ((sdiv udiv) (xa-be-a64-leaf-xfer ins s (if (xa-be-leaf-div-tag-p (nth 4 ins)) 5 4) '(2 3) nil t 'g nil 0 amask))
       ((madd msub) (xa-be-a64-leaf-xfer ins s 5 '(2 3 4) nil t 'g nil 0 amask))
@@ -122,7 +122,7 @@
       ((ccmp-i) (xa-be-a64-leaf-xfer ins s 5 '(1) nil t nil 4 15 amask))
       ((csel csinc csinv csneg) (xa-be-a64-leaf-xfer ins s 5 '(2 3) nil t 'g 4 0 amask))
       ((cset) (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'g 2 0 amask))
-      ((adr-ldr-x) (if (equal (nth 2 ins) "rt_val_t") (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'g nil 0 amask) 'fail))
+      ((adr-ldr-x) (if (or (equal (nth 2 ins) "rt_val_t") (equal (nth 2 ins) "rt_has_sse42")) (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'g nil 0 amask) 'fail))
       ((adr-lbl-add)
        (let ((ro (xa-be-a64-leaf-mo-ro mo)))
          (if (and ro (has ro (nth 2 ins)) (xa-be-x64-leaf-in-p (nth 3 ins) '(2 5)))
@@ -347,7 +347,7 @@
       ((and (symbolp op)
             (case op
               ((movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm
-                eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32
+                eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
                 sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
                 orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r adds-i subs-i adds-i12 subs-i12 csel
                 csinc csinv csneg cset adr-ldr-x adr-lbl-add fmov-xd fcvtzs-xd ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x
@@ -745,7 +745,7 @@
            movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32
            add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
            and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0
-           add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32
+           add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
            sdiv udiv madd msub
            add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
            and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
@@ -1077,7 +1077,7 @@
                (xa-be-a64-leaf-written-masks (cdr xs) wg (fxor wf (fxshl 1 f))) 'fail)))
           ((mov-rr movz movn movk neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
             and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh
-            lslv lsrv asrv rorv rorv32 sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+            lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
             and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r
             adds-i subs-i adds-i12 subs-i12 csel csinc csinv csneg cset adr-ldr-x adr-lbl-add fmov-xd fcvtzs-xd
             ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
@@ -1605,15 +1605,68 @@
             (xa-append-fast pack (xa-append-fast call-seq (xa-append-fast post
               (xa-append-fast done-seq (xa-append-fast err-seq bail-seq)))))))))))))
 
-;; Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
+;; Emit 3-symbol TC-free AArch64 CRC32C leaf trampoline (`c-sym` -> `xa_lf_fast_<c-sym>` -> `xa_lf_slow_<c-sym>`)
+;; with inline HW `crc32cx/w/h/b` `<= 64 B` and direct TC-free `b rt_crc32c_raw` for `> 64 B` or SW fallback.
+(def- xa-be-a64-leaf-crc32c-tramp (c-sym slow general upd-p ptys fset crc-hw)
+  (let* ((p-idx (if upd-p 1 0)) (n-idx (if upd-p 2 1)) (p-reg (if upd-p 1 0)) (n-reg (if upd-p 2 1))
+         (s-ty (if upd-p (nth 0 ptys) "")) (n-ty (nth n-idx ptys))
+         (nr (if (or (equal n-ty "i64") (equal n-ty "int")) n-reg 16))
+         (l-tail (cat ".Llf_crct_" c-sym)) (l-8 (cat ".Llf_crc8_" c-sym))
+         (l-t4 (cat ".Llf_crct4_" c-sym)) (l-t2 (cat ".Llf_crct2_" c-sym))
+         (l-t1 (cat ".Llf_crct1_" c-sym)) (l-dn (cat ".Llf_crcdn_" c-sym))
+         (g0 (xa-be-a64-leaf-entry-guards c-sym slow))
+         (g1 (cond
+               ((not (and upd-p (get fset 0))) g0)
+               ((or (equal s-ty "i64") (equal s-ty "int"))
+                (xa-rev-prepend (list '(sbfm 16 0 0 60) '(cmp-r 16 0) (list 'bcond "ne" slow)) g0))
+               ((equal s-ty "u64") (xa-rev-prepend (list '(ubfm 16 0 60 63) (list 'cbnz 16 slow)) g0))
+               (t g0)))
+         (g2 (if (get fset p-idx)
+               (xa-rev-prepend (list (list 'ubfm 16 p-reg 60 63) (list 'cbnz 16 slow)) g1) g1))
+         (g3 (cons (list 'cbz p-reg slow) g2))
+         (g4 (cond
+               ((equal n-ty "i32") (cons (list 'sbfm 16 n-reg 0 31) g3))
+               ((equal n-ty "u32") (cons (list 'ubfm 16 n-reg 0 31) g3))
+               (t g3)))
+         (g5 (xa-rev-prepend (list '(movz 17 4096 1) (list 'cmp-r nr 17) (list 'bcond "hi" slow)
+                               (list 'adds-r 17 p-reg nr) (list 'bcond "cs" slow)) g4))
+         (f0 (cond
+               ((equal n-ty "i32") (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'sbfm n-reg n-reg 0 31)))
+               ((equal n-ty "u32") (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'ubfm n-reg n-reg 0 31)))
+               (t (list (list 'lbl (xa-be-leaf-fast-lbl c-sym))))))
+         (pr (if upd-p 1 4))
+         (f1 (xa-append-fast f0
+               (if crc-hw
+                 (list (list 'cmp-i n-reg 64) (list 'bcond "hi" l-tail))
+                 (list (list 'cmp-i n-reg 64) (list 'bcond "hi" l-tail)
+                   '(adr-ldr-x 16 "rt_has_sse42") (list 'tbz 16 0 l-tail)))))
+         (f2 (xa-append-fast f1 (if upd-p '((mvn-r 0 0)) '((mov-rr 4 0) (movn 0 0 0)))))
+         (f3 (xa-append-fast f2
+               (list (list 'cmp-i n-reg 8) (list 'bcond "lo" l-t4) (list 'lbl l-8)
+                 (list 'ldr-x 3 pr 0) '(crc32cx 0 0 3) (list 'add-i pr pr 8) (list 'sub-i n-reg n-reg 8)
+                 (list 'cbz n-reg l-dn) (list 'cmp-i n-reg 8) (list 'bcond "hs" l-8)
+                 (list 'lbl l-t4) (list 'tbz n-reg 2 l-t2) (list 'ldr-w 3 pr 0) '(crc32cw 0 0 3) (list 'add-i pr pr 4)
+                 (list 'lbl l-t2) (list 'tbz n-reg 1 l-t1) (list 'ldr-h 3 pr 0) '(crc32ch 0 0 3) (list 'add-i pr pr 2)
+                 (list 'lbl l-t1) (list 'tbz n-reg 0 l-dn) (list 'ldr-b 3 pr 0) '(crc32cb 0 0 3)
+                 (list 'lbl l-dn) '(mvn-r 0 0) '(ubfm 0 0 0 31) '(ret) (list 'lbl l-tail))))
+         (fast (xa-append-fast f3 (if upd-p '((b "rt_crc32c_raw")) '((mov-rr 2 1) (mov-rr 1 0) (movz 0 0 0) (b "rt_crc32c_raw"))))))
+    (xa-rev-prepend g5 (xa-append-fast fast (xa-cl2 'lbl slow (cdr general))))))
+
+;; Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto or CRC32C export `d`, or keep `general`.
 (def- xa-be-a64-leaf-zc-tramp-try (d flbl idx general)
   (let ((m (xa-be-leaf-zc-crypto-match d flbl idx)))
-    (if (null m) general
+    (if (not (null m))
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (slow (xa-be-leaf-slow-lbl c-sym))
              (fast (xa-be-a64-leaf-zc-fast-body c-sym slow (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m)
                      (xa-list-len (xa-ffi-exp-params d)))))
         (xa-rev-prepend (xa-be-a64-leaf-entry-guards c-sym slow)
-          (xa-append-fast fast (xa-cl2 'lbl slow (cdr general))))))))
+          (xa-append-fast fast (xa-cl2 'lbl slow (cdr general)))))
+      (let* ((cm (xa-be-leaf-crc32c-match d flbl idx))
+             (md (if (null idx) nil (get idx 'xa-leaf-mod-data)))
+             (crc-hw (and (vecp md) (fx>= (vec-len md) 8) (not (null (vec-ref md 7))))))
+        (if (null cm) general
+          (xa-be-a64-leaf-crc32c-tramp (xa-ffi-exp-c-sym d) (xa-be-leaf-slow-lbl (xa-ffi-exp-c-sym d)) general
+            (nth 0 cm) (nth 1 cm) (nth 2 cm) crc-hw))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 6b. AArch64 Leaf 4-Wide/8-Wide `i32` Elementwise Loop Vectorizer (ARMv8.0 NEON; shares engine in xa_be_leaf_mir)

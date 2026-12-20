@@ -450,10 +450,10 @@
         ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos") (equal s "aarch64-darwin"))
          (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
                (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
-        ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
+        ((or (equal s "aarch64-apple-ios") (equal s "arm64-apple-ios") (equal s "arm64-ios"))
          (list "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios" "ios" "apple" "aarch64" "portable")))
-        ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
+        ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-apple-ios-sim") (equal s "arm64-ios-sim"))
          (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-linux-android") (equal s "aarch64-android") (equal s "arm64-android") (equal s "android-arm64"))
@@ -788,6 +788,7 @@
     ((equal op "l.cvt.f32.f64") '("l" "op" 1 1 0   0))
     ((equal op "l.cvt.f64.f32") '("l" "op" 1 1 0   0))
     ((equal op "l.eq")          '("l" "op" 2 2 0   0))
+    ((equal op "l.crc32c")      '("l" "op" 3 3 0   0))
     (t nil)))
 ;; Operation metadata table for AIR-L l.f*..l.l* ops (floats, fences, heap/frame pointers, loads).
 (def- xa-air-op-info-l-fl (op)
@@ -2045,7 +2046,7 @@
        (case (char-code-at nm 4)
          (102
           (or (xa-set-has nm
-                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec ")
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec ")
               (xa-word-rt-zc-ffi-p nm)))
          (115
           (xa-set-has nm

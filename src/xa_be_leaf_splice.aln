@@ -23,9 +23,11 @@
 (def- xa-be-leaf-idx-fn-map-ks (idx ks acc)
   (if (null ks)
     acc
-    (let ((hit (get idx (car ks))))
+    (let* ((k (car ks)) (hit (if (stringp k) (get idx k) nil)))
       (xa-be-leaf-idx-fn-map-ks idx (cdr ks)
-        (if (and (pairp hit) (not (null (car hit)))) (put acc (str (xa-air-fn-name (car hit))) (car hit)) acc)))))
+        (if (and (pairp hit) (pairp (car hit)) (eq (car (car hit)) 'air-fn))
+          (put acc (str (xa-air-fn-name (car hit))) (car hit))
+          acc)))))
 
 ;; True when opcode string op is a direct module-local call (`call` / `call.u`) or tailcall (`tailcall` / `tailcall.u`).
 (def- xa-be-leaf-sp-call-op-p (op) (or (equal op "call") (equal op "call.u")))
@@ -1483,7 +1485,7 @@
 ;; Single-destination pure `l.*` opcodes eligible for intra-block CSE (strict subset of `xa-be-leaf-rw-pure-op-p`).
 (def- xa-be-leaf-rw-r18-op-p (op)
   (and (xa-be-leaf-rw-pure-op-p op) (xa-set-has op
-         " l.shr l.sar l.shl l.i64.to.ptr l.val.bits l.fix.word l.and l.or l.xor l.add l.sub l.mul l.not l.neg l.rotr32 l.bswap l.clz l.ctz l.popcnt l.sext l.zext l.trunc l.umulh l.mulh l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")))
+         " l.shr l.sar l.shl l.i64.to.ptr l.val.bits l.fix.word l.and l.or l.xor l.add l.sub l.mul l.not l.neg l.rotr32 l.crc32c l.bswap l.clz l.ctz l.popcnt l.sext l.zext l.trunc l.umulh l.mulh l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")))
 
 ;; Pointer-untag / pointer-cast ops safe to propagate down the dominator tree without widening branch-refined
 ;; `l.sar` array/LUT index bounds: only `(l.shr x (i 3))` and `(l.i64.to.ptr b)`.
