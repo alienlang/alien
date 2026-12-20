@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **729th Verified Perf Merge (`#1075`, `b69d70ecb9`):** Swept `23/23 #1` across `automata` (`fst 40.3x` GCC), `multigrid` (`gmg2 20.0x` Clang), `cfd` (`cavity 11.1x` GCC), `dsp` (`fir 6.63x` GCC), and `json_web` (`hot_json -53.4% median_us`, `browser_web_wasm32 -3.37%`).
+- **`ml_mobile` `v.sdot`/`f32-round` (`e3006f3c31`), OS/XR Browser Pure-`.aln` (`41e015f635`) & macOS `chmod --` (`1b7feeab3b`):** Adopted unboxed `f32-round` and `v.sdot` unrolling in `ml_mobile` Q8_0 kernels, retired `-1,262` MJS LOC from `browser_demo.mjs` (`0 B` Wasm32 delta, OS/XR cumulative `-14,307` non-`.aln` LOC), and fixed BSD `chmod --` portability on macOS.
 - **[Pure-Alien `.aln -> PTX` GPU Architecture Design](ALIEN-PURE-ALN-GPU-DESIGN.md) (`103c7a7592`):** Approved v16 architecture defining 100% Pure-Alien `.aln -> PTX` GPU kernels and the `-1.33M` LOC `ext/ml/` retirement roadmap.
 - **Target-Aware LICM Register-Pressure Model (`ebce7c2d5c`) & Stdlib Perf (`2883196e6e`, `94e1e34b59`):** Added target-aware LICM register-pressure modeling across x86-64, AArch64, and Wasm32 (Wasm32 `Json -7.6%`, `-353 B --wasm-compact`), plus struct LRA / single-arena EUF DAG `smt` speedups and `jsonpatch`/`heat_rad`/`color_spectral` fixes.
 - **Pure-`.aln` Burn-Down Waves (`4cc548e9f6`, `d8196eba0e`):** Retired `-1,615` C LOC (`touch_dev_posix.c` -> Pure `.aln`, Mobile cumulative `-18,384` LOC) and `-3,321` `.mjs` LOC (`-26.8%`, `0 B` Wasm32 delta, OS/XR cumulative `-13,045` LOC).
