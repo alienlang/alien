@@ -10,6 +10,7 @@
     ref-str ref-len ref-byte ref-eq-lit? ref-ci-eq-lit? refs-equal? attr-find attr-value-str
     tattr-value tattr-is-ci? tattr-dup? tattr-has-str? tattr-names-map write-tattrs
     stack-top stack-at push-open pop-open stack-index remove-from-stack stack-insert-at stack-replace
+    tag-open? open-tag-adj
     afl-push afl-push-marker afl-clear-to-marker afl-index afl-remove afl-at afl-set afl-insert
     in-scope node-in-scope heading-in-scope last-tag-index boundary? special-tag? gen-implied gen-implied-thorough pop-until-tag pop-until-node
     pop-until-heading close-p insert-loc append-child insert-before detach-node insert-chars insert-chars-fast insert-comment
@@ -432,13 +433,32 @@
           (list 'if (list 'and (list 'fx>= 'stk--i 0) (list 'fx< 'stk--i (list 'at m (list 'rg 'sp))))
                 (list 'at m (list 'fx+ (list 'at m (list 'rg 'stack)) 'stk--i)) 48)))
 
+  ;; Maps tag id t0 (>= 0) to its open-stack refcount slot in m[320..1087]:
+  ;; 320..575 exact for every known tag (0..255), 576..1087 hashed for custom tags (>= 4096) with zero known-tag collisions.
+  (defmacro open-tag-slot (t0)
+    `(let ((ots--t ,t0))
+       (fx+ 320 (if (fx< ots--t 256) ots--t (fx+ 256 (fxand ots--t 511))))))
+
+  ;; True when at least one element with tag t0 (or same custom bucket) is currently on the open-element stack (-1 = count 0).
+  (defmacro tag-open? (m t0)
+    `(let ((to--t ,t0))
+       (and (fx>= to--t 0) (fx>= (at ,m (open-tag-slot to--t)) 0))))
+
+  ;; Adjusts the open-element stack refcount slot for tag t0 by d (+1 on push, -1 on pop); -1 encodes count 0.
+  (def open-tag-adj ((m !i64-vec) (t0 i64) (d i64)) -> !i64-vec
+    (if (fx< t0 0) m
+      (let* ((s (open-tag-slot t0)) (v (at m s))
+             (nv (if (fx< d 0) (if (fx>= v 0) (fx- v 1) -1) (fx+ v d))))
+        (put m s nv))))
+
   ;; Pushes node onto the stack of open elements, recording error 2 instead past max-depth.
   (def push-open ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((sp (reg m sp)))
       (if (fx>= sp (reg m lim-depth)) (set-reg m err 2)
         (let* ((oc (nd-get m node z))
+               (tg (nd-tag m node))
                (base (reg m stack))
-               ((m1 !i64-vec) (np-adjust (i64-vec-set m (fx+ base sp) node) node 1)))
+               ((m1 !i64-vec) (open-tag-adj (np-adjust (i64-vec-set m (fx+ base sp) node) node 1) tg 1)))
           (set-reg (nd-set m1 node z (fx+ oc 1)) sp (fx+ sp 1))))))
 
   ;; Adjusts the count of open HTML p elements (register np) by d when node is one, so p-in-scope checks are O(1)
@@ -452,12 +472,14 @@
       (if (fx<= sp 0) m
         (let* ((node (i64-vec-ref m (fx+ (reg m stack) (fx- sp 1))))
                (oc (nd-get m node z))
-               ((m1 !i64-vec) (np-adjust m node -1)))
+               (tg (nd-tag m node))
+               ((m1 !i64-vec) (open-tag-adj (np-adjust m node -1) tg -1)))
           (set-reg (nd-set m1 node z (if (fx> oc 0) (fx- oc 1) 0)) sp (fx- sp 1))))))
 
-  ;; Stores in res the stack index of node searching from the top, or -1.
+  ;; Stores in res the stack index of node searching from the top, or -1 (O(1) early exit when node is not open).
   (def stack-index ((m !i64-vec) (node i64)) -> !i64-vec
-    (let ((i (fx- (reg m sp) 1))) (stack-index-from m node i)))
+    (if (or (fx< node 0) (fx<= (nd-get m node z) 0)) (set-reg m res -1)
+      (let ((i (fx- (reg m sp) 1))) (stack-index-from m node i))))
 
   ;; Searches stack entries i, i-1, ... for node.
   (def- stack-index-from ((m !i64-vec) (node i64) (i i64)) -> !i64-vec
@@ -475,8 +497,8 @@
   (def remove-from-stack ((m !i64-vec) (node i64)) -> !i64-vec
     (let* (((m0 !i64-vec) (stack-index m node)) (i (reg m0 res)))
       (if (fx< i 0) m0
-        (let* ((sp (reg m0 sp)) (oc (nd-get m0 node z)) (base (reg m0 stack))
-               ((m1 !i64-vec) (np-adjust (stack-shift-down m0 i sp base) node -1)))
+        (let* ((sp (reg m0 sp)) (oc (nd-get m0 node z)) (tg (nd-tag m0 node)) (base (reg m0 stack))
+               ((m1 !i64-vec) (open-tag-adj (np-adjust (stack-shift-down m0 i sp base) node -1) tg -1)))
           (set-reg (nd-set m1 node z (if (fx> oc 0) (fx- oc 1) 0)) sp (fx- sp 1))))))
 
   ;; Shifts stack entries [i, sp) up one slot, from the top down.
@@ -489,15 +511,16 @@
   (def stack-insert-at ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
     (let ((sp (reg m sp)))
       (if (fx>= sp (reg m lim-depth)) (set-reg m err 2)
-        (let* ((base (reg m stack)) (oc (nd-get m node z))
+        (let* ((base (reg m stack)) (oc (nd-get m node z)) (tg (nd-tag m node))
                ((m1 !i64-vec) (stack-shift-up m (fx- sp 1) i base))
-               ((m2 !i64-vec) (np-adjust (i64-vec-set m1 (fx+ base i) node) node 1)))
+               ((m2 !i64-vec) (open-tag-adj (np-adjust (i64-vec-set m1 (fx+ base i) node) node 1) tg 1)))
           (set-reg (nd-set m2 node z (fx+ oc 1)) sp (fx+ sp 1))))))
 
   ;; Replaces stack entry i with node.
   (def stack-replace ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
     (let* ((base (reg m stack)) (old (i64-vec-ref m (fx+ base i))) (oc (nd-get m old z))
-           ((m1 !i64-vec) (np-adjust (np-adjust (nd-set m old z (if (fx> oc 0) (fx- oc 1) 0)) old -1) node 1))
+           (otg (nd-tag m old)) (ntg (nd-tag m node))
+           ((m1 !i64-vec) (open-tag-adj (open-tag-adj (np-adjust (np-adjust (nd-set m old z (if (fx> oc 0) (fx- oc 1) 0)) old -1) node 1) otg -1) ntg 1))
            (nc (nd-get m1 node z)))
       (nd-set (i64-vec-set m1 (fx+ base i) node) node z (fx+ nc 1))))
 
@@ -751,9 +774,9 @@
                         (fx= t0 (tg/tag mtext)) (fx= t0 (tg/tag annotation-xml))))
         (t (or (fx= t0 (tg/tag foreignobject)) (fx= t0 (tg/tag desc)) (fx= t0 (tg/tag title)))))))
 
-  ;; Stores 1 in res when an HTML element with tag t0 is in the given scope (13.2.4.2), else 0.
+  ;; Stores 1 in res when an HTML element with tag t0 is in the given scope (13.2.4.2), else 0 (O(1) when not open).
   (def in-scope ((m !i64-vec) (t0 i64) (kind i64)) -> !i64-vec
-    (if (and (fx= t0 (tg/tag p)) (fx<= (reg m np) 0)) (set-reg m res 0)
+    (if (or (not (tag-open? m t0)) (and (fx= t0 (tg/tag p)) (fx<= (reg m np) 0))) (set-reg m res 0)
       (let ((i (fx- (reg m sp) 1))) (in-scope-from m t0 kind i))))
 
   ;; Walks the stack down from index i looking for tag t0 before a scope boundary.
@@ -764,9 +787,10 @@
               ((boundary? (nd-ns m node) (nd-tag m node) kind) (set-reg m res 0))
               (t (in-scope-from m t0 kind (fx- i 1)))))))
 
-  ;; Stores 1 in res when the specific node is in the given scope, else 0.
+  ;; Stores 1 in res when the specific node is in the given scope, else 0 (O(1) early exit when node is not open).
   (def node-in-scope ((m !i64-vec) (target i64) (kind i64)) -> !i64-vec
-    (let ((i (fx- (reg m sp) 1))) (node-scope-from m target kind i)))
+    (if (or (fx< target 0) (fx<= (nd-get m target z) 0)) (set-reg m res 0)
+      (let ((i (fx- (reg m sp) 1))) (node-scope-from m target kind i))))
 
   ;; Walks the stack down from index i looking for target before a scope boundary.
   (def- node-scope-from ((m !i64-vec) (target i64) (kind i64) (i i64)) -> !i64-vec
@@ -776,9 +800,12 @@
               ((boundary? (nd-ns m node) (nd-tag m node) kind) (set-reg m res 0))
               (t (node-scope-from m target kind (fx- i 1)))))))
 
-  ;; Stores 1 in res when an HTML h1-h6 element is in default scope, else 0.
+  ;; Stores 1 in res when an HTML h1-h6 element is in default scope, else 0 (O(1) when no heading is open).
   (def heading-in-scope ((m !i64-vec)) -> !i64-vec
-    (let ((i (fx- (reg m sp) 1))) (heading-from m i)))
+    (if (not (or (tag-open? m (tg/tag h1)) (tag-open? m (tg/tag h2)) (tag-open? m (tg/tag h3))
+                 (tag-open? m (tg/tag h4)) (tag-open? m (tg/tag h5)) (tag-open? m (tg/tag h6))))
+      (set-reg m res 0)
+      (let ((i (fx- (reg m sp) 1))) (heading-from m i))))
 
   ;; Walks the stack down from index i looking for a heading before a scope boundary.
   (def- heading-from ((m !i64-vec) (i i64)) -> !i64-vec
@@ -828,11 +855,15 @@
   (def close-p ((m !i64-vec)) -> !i64-vec
     (pop-until-tag (gen-implied m (tg/tag p)) (tg/tag p)))
 
-  ;; Stores in res the index of the topmost HTML element with tag t0 at or below stack index i, or -1.
-  (def last-tag-index ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
+  ;; Walks the stack down from index i looking for an HTML element with tag t0.
+  (def- last-tag-index-from ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
     (if (fx< i 0) (set-reg m res -1)
       (let ((node (i64-vec-ref m (fx+ (reg m stack) i))))
-        (if (is-tag? m node t0) (set-reg m res i) (last-tag-index m t0 (fx- i 1))))))
+        (if (is-tag? m node t0) (set-reg m res i) (last-tag-index-from m t0 (fx- i 1))))))
+
+  ;; Stores in res the index of the topmost HTML element with tag t0 at or below stack index i, or -1 (O(1) when not open).
+  (def last-tag-index ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
+    (if (not (tag-open? m t0)) (set-reg m res -1) (last-tag-index-from m t0 i)))
 
   ;; Computes the appropriate place for inserting a node (13.2.6.1) into tmp0 (parent) and tmp1 (reference child or
   ;; -1 to append), applying foster parenting when enabled. Checks foster==0 first on the common path.
@@ -1079,7 +1110,7 @@
                                 (set-reg (copy-attrs m1 tb blk cnt) attrs (fx+ at0 cnt)))))
              ((m4 !i64-vec) (if (fx< lst 0) (nd-set m3 par first h) (nd-set m3 lst next h)))
              ((m5 !i64-vec) (put (nd-set m4 par last h) (fx+ sbase sp) h))
-             ((m6 !i64-vec) (if (fx= t0 (tg/tag p)) (set-reg m5 np (fx+ (reg m5 np) 1)) m5)))
+             ((m6 !i64-vec) (open-tag-adj (if (fx= t0 (tg/tag p)) (set-reg m5 np (fx+ (reg m5 np) 1)) m5) t0 1)))
         (set-reg (set-reg (set-reg (set-reg m6 heap (fx+ h need)) nodes (fx+ ncnt 1)) sp (fx+ sp 1)) tmp0 h))))
 
   ;; Inserts a newly created element at the appropriate place and pushes it (13.2.6.1 "insert an HTML element" and

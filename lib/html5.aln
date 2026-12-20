@@ -1023,12 +1023,12 @@
              (nx (if (fx>= f 0) f (next-up m1 root cur))))
         (fp-reset-tree m1 root nx))))
 
-  ;; Reconstructs open-stack node ids (unmasking packed tag bits at const sbase=1088), z=1 counts, and AFL at abase=64.
+  ;; Reconstructs open-stack node ids (unmasking packed tag bits at const sbase=1088), z=1, open-tag counts, and AFL at abase=64.
   (def- fp-rebuild-afl ((m !i64-vec) (cats str) (i i64) (sp i64) (afn i64)) -> !i64-vec
     (if (fx>= i sp) (d/set-reg m afn afn)
       (let* ((nd (fxand (at m (fx+ 1088 i)) 33554431))
-             (c (byte cats (d/nd-tag m nd)))
-             ((m1 !i64-vec) (d/nd-set (put m (fx+ 1088 i) nd) nd z 1)))
+             (tg (d/nd-tag m nd)) (c (byte cats tg))
+             ((m1 !i64-vec) (d/open-tag-adj (d/nd-set (put m (fx+ 1088 i) nd) nd z 1) tg 1)))
         (cond
           ((or (fx= c 6) (fx= c 7)) (fp-rebuild-afl (put m1 (fx+ 64 afn) nd) cats (fx+ i 1) sp (fx+ afn 1)))
           ((fx= c 25) (fp-rebuild-afl (put m1 (fx+ 64 afn) -1) cats (fx+ i 1) sp (fx+ afn 1)))
@@ -1042,7 +1042,7 @@
            (end-cl (let ((e (fx+ heap 64))) (if (fx< e (len m)) e (len m))))
            (plen (u8-vec-u32-at pool 0))
            (strs (if (fx> plen 8) (pvec-push (strs0) (bytes-from-tvec pool 0 plen)) (strs0)))
-           ((m0 !i64-vec) (d/fp-fill-neg1 m heap end-cl))
+           ((m0 !i64-vec) (d/fp-fill-neg1 (d/fp-fill-neg1 m 320 1088) heap end-cl))
            ((m1 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m0 heap heap) nodes nodes) mode mode) sp sp))
            ((m2 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m1 fsok (fxand flags 1)) quirks 0) np (fxand (fxshr flags 1) 1)) tstate 0))
            ((m3 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg m2 last 0) redo 0) foster 0) skiplf 0) ra -1) ptt-head -1))

@@ -322,11 +322,11 @@
         (breakout (d/pop-open m)))))
 
   ;; Any other end tag in foreign content: pops through the nearest element with the same (lowercase) name, or hands
-  ;; the token to the insertion mode once an HTML element is reached (O(1) for unseen t0 < 0 when stack[0] is HTML).
+  ;; the token to the insertion mode once an HTML element is reached (O(1) for non-open tags when stack[0] is HTML).
   (def- foreign-end ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec
     (cond
       ((fx<= i 0) m)
-      ((and (fx< t0 0) (d/html-elem? m (d/stack-at m 0)))
+      ((and (not (d/tag-open? m t0)) (d/html-elem? m (d/stack-at m 0)))
        (let ((mode (d/reg m mode))) (d/set-use m mode)))
       (t
        (let ((node (d/stack-at m i)))

@@ -14,6 +14,7 @@
 (import result :as res)
 (import html5 :as h)
 (import html5_dom :as d)
+(import html5_tags :as tg)
 (import html5_tok :as tok)
 (import html5_sanitize :as sz)
 
@@ -644,8 +645,130 @@
                  "ms for=" (str (fx/ (car p-for) 1000000)) "ms)")
             fails))))
 
+;; Direct arena open-tag refcount invariants across all stack mutators, tag boundaries, and scope/index queries.
+(def- open-tag-dom-unit () -> bool
+  (let* (((m0 !i64-vec) (d/mem-new 128 64 100 16 1048576))
+         ((m1 !i64-vec) (d/node-new m0 1 0 (tg/tag html))) (e-html (d/reg m1 tmp0))
+         ((m2 !i64-vec) (d/node-new m1 1 0 (tg/tag div))) (e-div (d/reg m2 tmp0))
+         ((m3 !i64-vec) (d/node-new m2 1 0 (tg/tag h2))) (e-h2 (d/reg m3 tmp0))
+         ((m4 !i64-vec) (d/node-new m3 1 0 255)) (e-255 (d/reg m4 tmp0))
+         ((m4b !i64-vec) (d/node-new m4 1 0 4097)) (e-c1 (d/reg m4b tmp0))
+         ((m5 !i64-vec) (d/node-new m4b 1 0 2097151)) (e-hi (d/reg m5 tmp0))
+         ;; Before pushing: tag-open? must be nil for negative, known, and custom tags; underflow stays clamped at -1.
+         (ok0 (and (not (d/tag-open? m5 -1)) (not (d/tag-open? m5 (tg/tag div)))
+                   (not (d/tag-open? m5 255)) (not (d/tag-open? m5 4097)) (not (d/tag-open? m5 2097151))))
+         ((m6 !i64-vec) (d/open-tag-adj (d/open-tag-adj m5 (tg/tag div) -1) -1 -1))
+         (ok-uf (and (not (d/tag-open? m6 (tg/tag div))) (fx= (at m6 (fx+ 320 (tg/tag div))) -1)))
+         ;; Push html, div, h2, 255, custom 4097, custom 2097151 -> verify exact 255/256 & 512-bucket custom isolation.
+         ((m7 !i64-vec) (d/push-open (d/push-open (d/push-open (d/push-open (d/push-open (d/push-open m6 e-html) e-div) e-h2) e-255) e-c1) e-hi))
+         (ok1 (and (d/tag-open? m7 (tg/tag html)) (d/tag-open? m7 (tg/tag div))
+                   (d/tag-open? m7 (tg/tag h2)) (d/tag-open? m7 255) (fx= (at m7 575) 0)
+                   (d/tag-open? m7 4097) (d/tag-open? m7 2097151)
+                   (not (d/tag-open? m7 1)) (not (d/tag-open? m7 4353))
+                   (not (d/tag-open? m7 (tg/tag span))) (not (d/tag-open? m7 (tg/tag h1)))))
+         ((m8 !i64-vec) (d/heading-in-scope m7)) (his1 (d/reg m8 res))
+         ((m9 !i64-vec) (d/in-scope m8 (tg/tag div) 0)) (dis1 (d/reg m9 res))
+         ((m10 !i64-vec) (d/in-scope m9 (tg/tag span) 0)) (sis0 (d/reg m10 res))
+         (sp10 (fx- (d/reg m10 sp) 1))
+         ((m11 !i64-vec) (d/last-tag-index m10 (tg/tag h2) sp10)) (lti1 (d/reg m11 res))
+         (sp11 (fx- (d/reg m11 sp) 1))
+         ((m12 !i64-vec) (d/last-tag-index m11 (tg/tag template) sp11)) (lti0 (d/reg m12 res))
+         ((m13 !i64-vec) (d/node-in-scope m12 e-div 0)) (nis1 (d/reg m13 res))
+         ;; stack-replace e-h2 (index 2) with a fresh <span> node -> h2 becomes non-open, span becomes open!
+         ((m14 !i64-vec) (d/node-new m13 1 0 (tg/tag span))) (e-sp (d/reg m14 tmp0))
+         ((m15 !i64-vec) (d/stack-replace m14 2 e-sp))
+         (ok2 (and (not (d/tag-open? m15 (tg/tag h2))) (d/tag-open? m15 (tg/tag span))))
+         ((m16 !i64-vec) (d/heading-in-scope m15)) (his0 (d/reg m16 res))
+         ((m17 !i64-vec) (d/stack-index m16 e-h2)) (sih0 (d/reg m17 res))
+         ((m18 !i64-vec) (d/node-in-scope m17 e-h2 0)) (nih0 (d/reg m18 res))
+         ;; stack-insert-at e-h2 back at index 1, then remove-from-stack e-div & e-h2, then pop remaining 5 nodes.
+         ((m19 !i64-vec) (d/stack-insert-at m18 1 e-h2))
+         (ok3 (d/tag-open? m19 (tg/tag h2)))
+         ((m20 !i64-vec) (d/remove-from-stack (d/remove-from-stack m19 e-div) e-h2))
+         (ok4 (and (not (d/tag-open? m20 (tg/tag div))) (not (d/tag-open? m20 (tg/tag h2))) (d/tag-open? m20 4097)))
+         ((m21 !i64-vec) (d/pop-open (d/pop-open (d/pop-open (d/pop-open (d/pop-open m20))))))
+         (ok5 (and (fx= (d/reg m21 sp) 0) (not (d/tag-open? m21 (tg/tag html))) (not (d/tag-open? m21 (tg/tag span)))
+                   (not (d/tag-open? m21 255)) (not (d/tag-open? m21 4097)) (not (d/tag-open? m21 2097151)))))
+    (and ok0 ok-uf ok1 ok2 ok3 ok4 ok5
+         (fx= his1 1) (fx= dis1 1) (fx= sis0 0) (fx= lti1 2) (fx= lti0 -1)
+         (fx= nis1 1) (fx= his0 0) (fx= sih0 -1) (fx= nih0 0))))
+
+;; Builds k distinct `<div class="k<i>"></div>` elements to populate fast-path class-bloom cache slots in m[64..1087].
+(def- fill-cls-divs ((i i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i k) sb (fill-cls-divs (fx+ i 1) k (strbuf-push-str! sb (cat "<div class=\"k" (str i) "\"></div>")))))
+
+;; True when every open-tag slot in m[i..end) except slots for html and body is -1 (clean after bailout + EOF).
+(def- open-slots-clean? ((m i64-vec) (i i64) (end i64) (s-html i64) (s-body i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((or (fx= i s-html) (fx= i s-body)) (open-slots-clean? m (fx+ i 1) end s-html s-body))
+    ((fx= (at m i) -1) (open-slots-clean? m (fx+ i 1) end s-html s-body))
+    (t nil)))
+
+;; Verifies O(1) open-tag refcount early exits across known, seen custom, block/list/heading/formatting/form, and foreign
+;; non-open end tags, plus fast-path class-bloom cache bailout clearing and exact WHATWG DOM parity.
+(def- open-tag-index-regress ((fails (list str))) -> (list str) (!io !try)
+  (let* ((lim (h/html-limits 67108864 20000 2000000 256 67108864))
+         (n 16000)
+         (op (rep "<span>" n)) (cl (rep "</span>" n))
+         (fop (rep "<g>" n)) (fcl (rep "</g>" n))
+         (cls-pfx (strbuf-to-str (fill-cls-divs 0 96 (strbuf-new 2048))))
+         (s-ref (cat "<!DOCTYPE html><html><head></head><body>" cls-pfx op "OK" cl "</body></html>"))
+         (s-known (cat "<!DOCTYPE html><html><head></head><body>" cls-pfx op (rep "</abbr>" n) "OK" cl "</body></html>"))
+         (s-seen (cat "<!DOCTYPE html><html><head></head><body><q></q>" op (rep "</q>" n) "OK" cl "</body></html>"))
+         (s-seen-ref (cat "<!DOCTYPE html><html><head></head><body><q></q>" op "OK" cl "</body></html>"))
+         (s-mixed (cat "<!DOCTYPE html><html><head></head><body>" cls-pfx op
+                       (rep "</div></li></h1></a>" 4000) "OK" cl "</body></html>"))
+         (s-form (cat "<!DOCTYPE html><html><head></head><body>" cls-pfx op
+                      (rep "</form>" n) "OK" cl "</body></html>"))
+         (s-fref (cat "<!DOCTYPE html><html><head></head><body><svg><q/>" fop "OK" fcl "</svg></body></html>"))
+         (s-fseen (cat "<!DOCTYPE html><html><head></head><body><svg><q/>" fop (rep "</q>" n) "OK" fcl "</svg></body></html>"))
+         (s-fknown (cat "<!DOCTYPE html><html><head></head><body><svg><q/>" fop (rep "</abbr>" n) "OK" fcl "</svg></body></html>"))
+         (p-ref (parse-ser-timed s-ref lim))
+         (p-known (parse-ser-timed s-known lim))
+         (p-seen-ref (parse-ser-timed s-seen-ref lim))
+         (p-seen (parse-ser-timed s-seen lim))
+         (p-mixed (parse-ser-timed s-mixed lim))
+         (p-form (parse-ser-timed s-form lim))
+         (p-fref (parse-ser-timed s-fref lim))
+         (p-fseen (parse-ser-timed s-fseen lim))
+         (p-fknown (parse-ser-timed s-fknown lim))
+         (cap1 (fx* 25 (if (fx> (car p-ref) 5000000) (car p-ref) 5000000)))
+         (cap2 (fx* 25 (if (fx> (car p-seen-ref) 5000000) (car p-seen-ref) 5000000)))
+         (capf (fx* 25 (if (fx> (car p-fref) 5000000) (car p-fref) 5000000)))
+         (ok-scale (and (fx<= (car p-known) cap1) (fx<= (car p-mixed) cap1) (fx<= (car p-form) cap1)
+                        (fx<= (car p-seen) cap2) (fx<= (car p-fseen) capf) (fx<= (car p-fknown) capf)
+                        (match (cdr p-ref)
+                          ((res/Err _) nil)
+                          ((res/Ok sref)
+                           (and (match (cdr p-known) ((res/Ok s) (equal s sref)) ((res/Err _) nil))
+                                (match (cdr p-mixed) ((res/Ok s) (equal s sref)) ((res/Err _) nil))
+                                (match (cdr p-form) ((res/Ok s) (equal s sref)) ((res/Err _) nil)))))
+                        (match (cdr p-seen-ref)
+                          ((res/Err _) nil)
+                          ((res/Ok sref) (match (cdr p-seen) ((res/Ok s) (equal s sref)) ((res/Err _) nil))))
+                        (match (cdr p-fref)
+                          ((res/Err _) nil)
+                          ((res/Ok sfref)
+                           (and (match (cdr p-fseen) ((res/Ok s) (equal s sfref)) ((res/Err _) nil))
+                                (match (cdr p-fknown) ((res/Ok s) (equal s sfref)) ((res/Err _) nil)))))))
+         ;; Fast-path bailout with polluted class cache + still-open <div><h2> + mismatched </h1> + <p>/<div> inline pops + AAA
+         (bail-src (cat "<!DOCTYPE html><html><head></head><body>" cls-pfx
+                        "<div class=\"k1\"><h2 class=\"k2\"><custom-x>t</custom-x></h1><p>p1</p><p>p2</p><div>d</div><b><i>a</b>c</i><svg><h1>s</h1></svg></div></body></html>"))
+         (bail-ok (match (h/html-parse bail-src)
+                    ((res/Err _) nil)
+                    ((res/Ok db)
+                     (let ((mb (h/html-doc-mem db)))
+                       (and (equal (out-of (h/html-serialize db)) (docs (cat " " bail-src)))
+                            (open-slots-clean? mb 320 1088 (fx+ 320 (tg/tag html)) (fx+ 320 (tg/tag body)))))))))
+    (->> fails
+      (probe "open-tag-dom-unit refcount invariants" 10000 (lambda () -> bool (open-tag-dom-unit)))
+      (probe "open-tag-bail-parity fast-path bailout, slot cleanup & mismatched heading/AAA" 10000 (lambda () -> bool bail-ok))
+      (probe "open-tag-linear-scaling known/seen/block/list/heading/form/foreign non-open end tags" 20000
+        (lambda () -> bool ok-scale)))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str (!io !try)
-  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress) (fastpath-regress) (r2-audit-regress) (r3-unseen-end-regress)))))
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress) (fastpath-regress) (r2-audit-regress) (r3-unseen-end-regress) (open-tag-index-regress)))))
     (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
       (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
