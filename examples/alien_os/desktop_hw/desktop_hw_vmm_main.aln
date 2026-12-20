@@ -1,39 +1,100 @@
 ;;; Pure-Alien entry point for desktop_hw_vmm: parses CLI options, opens /dev/kvm,
-;;; validates and loads the freestanding guest ELF64, initializes vTPM 2.0 NV & floor
-;;; persistence, and orchestrates KVM execution.
+;;; validates and loads the freestanding guest ELF64, initializes Pure-Alien VirtIO-GPU,
+;;; VirtIO-Input, VirtIO-Blk, FloorPort, and vTPM 2.0 CRB MMIO devices, and orchestrates KVM.
 
 (import desktop_hw_vmm_cli :as cli)
+(import desktop_hw_vmm_blk :as blk)
+(import desktop_hw_vmm_mmio :as mmio)
 (import desktop_hw_vmm_interactive :as inter)
 (import desktop_hw_vmm_tpm_nv :as tnv)
-(import desktop_hw_vmm_tpm :as tpm)
 
-;; Run non-interactive KVM loop, servicing Pure-Alien vTPM CRB and FloorPort saves.
-(def- run-noninteractive-loop ((ctx int) (tst tnv/TpmSt)) -> i64 (!io !ffi)
+;; Load parsed non-interactive scripted events into MmioSt event buffer.
+(def- load-scripted-evs! ((m mmio/MmioSt) (evs (list (vec i64)))) -> bool !ffi
+  (if (null evs)
+    t
+    (let ((e (car evs)))
+      (if (mmio/mmio-add-event! m (at e 0) (at e 1) (at e 2) (at e 3))
+        (load-scripted-evs! m (cdr evs))
+        nil))))
+
+;; Service one pending 4-byte KVM MMIO exit via Pure-Alien device dispatch; returns t on success.
+(def- service-mmio! ((ctx int) (m mmio/MmioSt) (b blk/BlkSt) (tst tnv/TpmSt)
+                     (is int) (ram int) (t0-ns int)) -> bool (!io !ffi)
+  (let* ((addr (cli/vmm-mmio-addr ctx))
+         (is-wr (cli/vmm-mmio-write? ctx))
+         (val (cli/vmm-mmio-val ctx))
+         (res (mmio/mmio-dispatch! m b tst is ram addr is-wr val t0-ns)))
+    (if (not (fx= (car res) 0))
+      nil
+      (progn
+        (if (not is-wr) (cli/vmm-mmio-reply ctx (cdr res)) nil)
+        t))))
+
+;; Run non-interactive KVM loop, servicing Pure-Alien MMIO exits directly.
+(def- run-noninteractive-loop ((ctx int) (m mmio/MmioSt) (b blk/BlkSt) (tst tnv/TpmSt)
+                               (is int) (ram int) (t0-ns int)) -> i64 (!io !ffi)
   (let ((s (cli/vmm-step ctx)))
     (cond
-      ((fx= s 0) (run-noninteractive-loop ctx tst))
+      ((fx= s 0) (run-noninteractive-loop ctx m b tst is ram t0-ns))
       ((fx= s 1) 0)
-      ((fx= s 2) (tpm/tpm-handle-cmd! ctx tst) (run-noninteractive-loop ctx tst))
-      ((fx= s 3) (if (tpm/ks-handle-floor-save! ctx tst) (run-noninteractive-loop ctx tst) 1))
+      ((fx= s 4)
+       (if (service-mmio! ctx m b tst is ram t0-ns)
+         (run-noninteractive-loop ctx m b tst is ram t0-ns)
+         1))
       (t 1))))
 
-;; Run interactive KVM loop polling Pure-Alien socket/script FSM, vTPM CRB, and FloorPort.
-(def- run-interactive-loop ((ctx int) (is int) (gpu int) (st inter/Ist) (tst tnv/TpmSt)) -> i64 (!io !ffi)
-  (inter/interactive-poll! is gpu st)
+;; Run interactive KVM loop polling Pure-Alien socket/script FSM and MMIO exits.
+(def- run-interactive-loop ((ctx int) (m mmio/MmioSt) (b blk/BlkSt) (tst tnv/TpmSt)
+                            (is int) (ram int) (t0-ns int) (st inter/Ist)) -> i64 (!io !ffi)
+  (inter/interactive-poll! is m st)
   (cond
     ((not (fx= (inter/check-watchdog is) 0)) 1)
     ((inter/quit-requested? is) 0)
     (t
      (let ((s (cli/vmm-step ctx)))
        (cond
-         ((fx= s 0) (run-interactive-loop ctx is gpu st tst))
+         ((fx= s 0) (run-interactive-loop ctx m b tst is ram t0-ns st))
          ((fx= s 1) 0)
-         ((fx= s 2) (tpm/tpm-handle-cmd! ctx tst) (run-interactive-loop ctx is gpu st tst))
-         ((fx= s 3)
-          (if (tpm/ks-handle-floor-save! ctx tst) (run-interactive-loop ctx is gpu st tst) 1))
+         ((fx= s 4)
+          (if (service-mmio! ctx m b tst is ram t0-ns)
+            (run-interactive-loop ctx m b tst is ram t0-ns st)
+            1))
          (t 1))))))
 
-;; Initialize floor file and vTPM NV/anchor state, start KVM vCPU, and run the guest loop.
+;; Start KVM vCPU after Pure-Alien device initialization, run guest loop, and save requested PPMs.
+(def- run-started-vmm ((ctx int) (entry int) (parsed cli/ParseSt) (m mmio/MmioSt)
+                       (b blk/BlkSt) (tst tnv/TpmSt) (is-int bool) (has-scr bool)) -> i64 (!io !ffi)
+  (let* ((is (cli/vmm-is-ptr ctx))
+         (ram (cli/vmm-ram-ptr ctx))
+         (_ (cli/init-guest-ram! ram (cli/ParseSt-binfo parsed)))
+         (rc
+           (cond
+             (is-int
+              (let* ((script-path (cli/ParseSt-scr parsed))
+                     (st0 (inter/ist-new))
+                     (loaded (if has-scr
+                               (inter/ist-load-script st0 script-path)
+                               (cons t st0))))
+                (if (not (car loaded))
+                  (progn
+                    (inter/ist-free st0)
+                    (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
+                    1)
+                  (let ((st (cdr loaded)))
+                    (if (not (fx= (cli/vmm-start ctx entry) 0))
+                      (progn (inter/ist-free st) 1)
+                      (let ((r (run-interactive-loop ctx m b tst is ram (cli/vmm-t0-ns ctx) st)))
+                        (inter/ist-free st)
+                        r))))))
+             ((not (fx= (cli/vmm-start ctx entry) 0)) 1)
+             (t (run-noninteractive-loop ctx m b tst is ram (cli/vmm-t0-ns ctx))))))
+    (if (and (fx= rc 0)
+             (not (mmio/mmio-save-ppms! m (cli/ParseSt-sppm parsed)
+                                        (cli/ParseSt-lppm parsed) (cli/ParseSt-uppm parsed))))
+      1
+      rc)))
+
+;; Initialize floor file, vTPM NV/anchor, VirtIO-Blk, and MMIO devices, then run guest.
 (def- start-and-run-vmm ((ctx int) (entry int) (parsed cli/ParseSt)) -> i64 (!io !ffi)
   (let* ((fm (cli/ParseSt-flags parsed))
          (has-flr (not (fx= (fxand fm 1) 0)))
@@ -46,36 +107,25 @@
          (tini (not (fx= (fxand fm 32) 0)))
          (tst (tnv/tpm-st-new (cli/ParseSt-tnv parsed) (cli/ParseSt-tanc parsed) (cli/ParseSt-flr parsed)))
          (flr-res (tnv/init-floor-wctr! tst has-flr rflr)))
-    (if (not (car flr-res))
-      (progn (tnv/tpm-st-free tst) 1)
-      (progn
-        (tpm/ks-set-wctr! ctx (cdr flr-res))
-        (if (not (tnv/init-tpm-state! tst has-nv has-anc rtpm tini))
-          (progn (tnv/tpm-st-free tst) 1)
-          (let ((rc
-                  (cond
-                    (is-int
-                     (let* ((script-path (cli/ParseSt-scr parsed))
-                            (st0 (inter/ist-new))
-                            (loaded (if has-scr
-                                      (inter/ist-load-script st0 script-path)
-                                      (cons t st0))))
-                       (if (not (car loaded))
-                         (progn
-                           (inter/ist-free st0)
-                           (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
-                           1)
-                         (let ((st (cdr loaded)))
-                           (if (not (fx= (cli/vmm-start ctx entry) 0))
-                             (progn (inter/ist-free st) 1)
-                             (let ((r (run-interactive-loop ctx (cli/vmm-is-ptr ctx)
-                                                            (cli/vmm-gpu-ptr ctx) st tst)))
-                               (inter/ist-free st)
-                               r))))))
-                    ((not (fx= (cli/vmm-start ctx entry) 0)) 1)
-                    (t (run-noninteractive-loop ctx tst)))))
-            (tnv/tpm-st-free tst)
-            rc))))))
+    (cond
+      ((not (car flr-res)) (progn (tnv/tpm-st-free tst) 1))
+      ((not (tnv/init-tpm-state! tst has-nv has-anc rtpm tini))
+       (progn (tnv/tpm-st-free tst) 1))
+      (t
+       (let ((b (blk/blk-init! (cli/ParseSt-blk parsed))))
+         (if (not (blk/BlkSt-ok b))
+           (progn (tnv/tpm-st-free tst) 1)
+           (let ((m (mmio/mmio-new (fx> (len (cli/ParseSt-lppm parsed)) 0)
+                                   (fx> (len (cli/ParseSt-uppm parsed)) 0))))
+             (mmio/mmio-set-wctr! m (cdr flr-res))
+             (mmio/mmio-set-quiet! m is-int)
+             (let ((rc (if (load-scripted-evs! m (cli/ParseSt-evs parsed))
+                         (run-started-vmm ctx entry parsed m b tst is-int has-scr)
+                         1)))
+               (mmio/mmio-free m)
+               (blk/blk-cleanup! b)
+               (tnv/tpm-st-free tst)
+               rc))))))))
 
 ;; Main entry point for desktop_hw_vmm.
 (def main () -> i64 (!io !ffi)

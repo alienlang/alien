@@ -11,8 +11,6 @@
 #include "desktop_hw_abi.h"
 
 #define EXIT_NO_KVM 77
-#define MAX_EVENTS 256
-#define MAX_LOAD_SEGS 32
 
 typedef struct {
     uint32_t type;
@@ -26,45 +24,13 @@ typedef struct {
 typedef struct {
     const char *kernel_path;
     const char *kvm_dev;
-    const char *blk_image_file;
-    const char *scanout_ppm;
-    const char *lock_ppm;
-    const char *unlock_ppm;
     const char *interactive_sock;
     const char *snap_dir;
     const char *input_script;
-    uint32_t scenario;
-    uint32_t quiet_ms;
-    uint32_t sealed_wctr;
-    uint32_t blk_op;
-    uint32_t interactive_flags;
     int timeout_sec;
     int ptr_auth;
     int test_eintr_before_entry;
-    InpEvent events[MAX_EVENTS];
-    int ev_count;
 } VmmOpts;
-
-typedef struct {
-    uint64_t fb_gpa;
-    uint32_t flushes;
-    uint32_t dropped_flushes;
-    uint32_t last_tag;
-    uint32_t last_ev_seq;
-    uint32_t staged_ev_seq;
-    uint32_t flush_sak_gen;
-    uint32_t lock_gen;
-    uint32_t scanout_sak_gen;
-    uint64_t last_strip_fnv;
-    uint64_t last_full_fnv;
-    int have_scanout;
-    int have_lock;
-    int have_unlock;
-    int quiet_stdout;
-    uint8_t *scanout_rgb;
-    uint8_t *lock_rgb;
-    uint8_t *unlock_rgb;
-} GpuState;
 
 /* Deterministic 1-shot SAK injection hooks for Wave V2-2 race tests. */
 #define DHW_SAK_HOOK_NONE                0
@@ -129,56 +95,19 @@ typedef struct {
     _Atomic uint32_t snap_post_load_hits;
 } InteractiveState;
 
-typedef struct {
-    uint32_t cur_wctr;
-    uint32_t last_status;
-    uint32_t lock_ack_gen;
-    uint32_t rollback_cnt;
-    uint32_t pending_wctr;
-    uint32_t floor_save_pending;
-} KsState;
-
-typedef struct {
-    const char *image_path;
-    int dirfd;
-    char base_name[256];
-    uint8_t *disk_buf;
-    uint32_t capacity;
-    uint32_t cur_sector;
-    uint32_t buf_gpa;
-    uint32_t last_status;
-    uint32_t read_cnt;
-    uint32_t write_cnt;
-    uint32_t flush_cnt;
-    int dirty;
-} BlkState;
-
-typedef struct {
-    uint32_t loc_assigned;
-    uint32_t cmd_ready;
-    uint32_t tpm_sts;
-    uint32_t tpm_idle;
-    uint32_t ctrl_start;
-    uint32_t cmd_pending;
-    uint8_t data_buf[DHW_TPM_CRB_DATA_BUF_SIZE];
-} TpmCrbState;
-
-/* ---- File I/O & Thin TPM 2.0 CRB MMIO Shim (desktop_hw_vmm_tpm.c) ---- */
+/* ---- File & Dirfd POSIX Boundary Helpers (desktop_hw_vmm_tpm.c) ---- */
 uint64_t now_ns(void);
 int read_all_fd(int fd, uint8_t *buf, size_t n);
 int write_all_fd(int fd, const uint8_t *buf, size_t n);
 int atomic_write_file(const char *path, const uint8_t *buf, size_t n);
 int64_t dhw_read_exact_file_nofollow(const char *path, uint8_t *buf, uint64_t exact_len);
 int dhw_path_exists_lstat(const char *path);
-int handle_tpm_crb_mmio(TpmCrbState *t, uint64_t off, int is_write, uint32_t *val);
-
-/* ---- VirtIO-GPU, VirtIO-Input & FloorPort (desktop_hw_vmm_virtio.c) ---- */
-int write_ppm_p6(const char *path, const uint8_t *rgb);
-int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t off, int is_write,
-                    uint32_t *val, uint32_t *vmm_clock_ms, uint64_t t0_ns);
-int handle_inp_mmio(const VmmOpts *o, InteractiveState *is, int *ev_idx, uint64_t off, int is_write,
-                    uint32_t *val, uint32_t *vmm_clock_ms);
-int handle_ks_mmio(KsState *ks, uint64_t off, int is_write, uint32_t *val);
+int dhw_blk_open_dir(const char *dir);
+int dhw_blk_load_at(int dirfd, const char *base, uint8_t *buf, uint64_t max_bytes);
+int dhw_blk_flush_at(int dirfd, const char *base, const uint8_t *buf, uint64_t nbytes);
+void dhw_close_fd(int fd);
+int dhw_write_ppm_p6(const char *path, const char *hdr, uint64_t hlen,
+                     const uint8_t *rgb, uint64_t rlen);
 
 /* ---- Interactive Socket, Safe Directory Custody & Off-Loop SNAP (desktop_hw_vmm_interactive_shim.c) ---- */
 int validate_safe_dir(const char *path);
@@ -194,18 +123,14 @@ int dhw_sock_accept(InteractiveState *is);
 int64_t dhw_sock_read(InteractiveState *is, uint8_t *buf, uint64_t cap);
 int dhw_fifo_enqueue(InteractiveState *is, uint32_t type, uint32_t code, uint32_t val,
                      uint32_t time_ms, uint32_t *seq_out);
+int64_t dhw_is_claim_ev(InteractiveState *is);
 uint64_t dhw_is_get(const InteractiveState *is, int field);
 void dhw_is_set(InteractiveState *is, int field, uint64_t val);
-uint64_t dhw_gpu_get(const GpuState *gpu, int field);
-int dhw_snap_submit(InteractiveState *is, const GpuState *gpu, const char *name);
+int dhw_snap_submit(InteractiveState *is, int have_scanout, uint32_t scanout_sak_gen,
+                    const uint8_t *scanout_rgb, const char *name);
 int dhw_snap_poll_done(InteractiveState *is, uint32_t *out_gen, char *out_name, uint64_t name_cap);
 int dhw_snap_set_stall(InteractiveState *is, int kind, int ms);
 int dhw_snap_is_active(InteractiveState *is);
 void dhw_snap_unlink(InteractiveState *is, const char *name);
-
-/* ---- VirtIO-Blk MMIO Device (desktop_hw_vmm_blk.c) ---- */
-int blk_init(BlkState *blk, const char *image_path);
-void blk_cleanup(BlkState *blk);
-int handle_blk_mmio(BlkState *blk, uint8_t *ram, uint64_t off, int is_write, uint32_t *val);
 
 #endif /* DESKTOP_HW_VMM_INTERNAL_H */

@@ -111,26 +111,30 @@ static DhwTss64 g_tss __attribute__((aligned(16)));
 static DhwIdtEntry g_idt[256] __attribute__((aligned(16)));
 static uint8_t g_r0_trap_stack[16384] __attribute__((aligned(16)));
 
-#define PTE_P   (1ull << 0)
-#define PTE_W   (1ull << 1)
-#define PTE_U   (1ull << 2)
-#define PTE_PWT (1ull << 3)
-#define PTE_PCD (1ull << 4)
-#define PTE_NX  (1ull << 63)
+typedef struct {
+    uint64_t pml4[512], pdpt[512], pd0[512], pd_mmio[512];
+    uint64_t pt_ram[16][512], pt_vmmio[512], pt_tpm[512], pt_lapic[512];
+} DhwKernPts;
 
-static uint64_t k_pml4[512] __attribute__((aligned(4096)));
-static uint64_t k_pdpt[512] __attribute__((aligned(4096)));
-static uint64_t k_pd0[512] __attribute__((aligned(4096)));
-static uint64_t k_pd_mmio[512] __attribute__((aligned(4096)));
-static uint64_t k_pt_ram[16][512] __attribute__((aligned(4096)));
-static uint64_t k_pt_vmmio[512] __attribute__((aligned(4096)));
-static uint64_t k_pt_tpm[512] __attribute__((aligned(4096)));
-static uint64_t k_pt_lapic[512] __attribute__((aligned(4096)));
+typedef struct {
+    uint64_t pml4[512], pdpt[512], pd0[512], pt_low[5][512];
+} DhwUserPts;
 
-static uint64_t u_pml4[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
-static uint64_t u_pdpt[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
-static uint64_t u_pd0[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
-static uint64_t u_pt_low[DHW_MAX_DOM_SLOTS][5][512] __attribute__((aligned(4096)));
+_Static_assert(sizeof(DhwKernPts) == 94208u && offsetof(DhwKernPts, pt_vmmio) == 81920u &&
+               offsetof(DhwKernPts, pt_tpm) == 86016u && offsetof(DhwKernPts, pt_lapic) == 90112u &&
+               sizeof(DhwUserPts) == 32768u && offsetof(DhwUserPts, pt_low) == 12288u &&
+               sizeof(DhwTss64) == 104u && offsetof(DhwTss64, rsp0) == 4u &&
+               offsetof(DhwTss64, iomap_base) == 102u && sizeof(DhwIdtEntry) == 16u &&
+               DHW_RAM_SIZE == 33554432u && DHW_APP_STACK_VA == 0x00500000u &&
+               DHW_APP_STACK_SIZE == 0x00010000u && DHW_APP_SURF_VA == 0x00600000u &&
+               DHW_APP_SURF_SIZE == 0x00400000u && DHW_GPU_MMIO_BASE == 0xD0002000u &&
+               DHW_TPM_CRB_BASE == 0xFED40000u && DHW_LAPIC_BASE == 0xFEE00000u &&
+               DHW_VEC_PREEMPT == 32u && DHW_VEC_SPURIOUS == 255u &&
+               DHW_SCREEN_W == 1280u && DHW_SCREEN_H == 800u && DHW_STRIP_H == 40u,
+               "page-table, GDT/TSS/IDT, and MMIO/layout constants must match desktop_hw_guest_leaves.aln");
+
+static DhwKernPts k_pts __attribute__((aligned(4096)));
+static DhwUserPts u_pts[DHW_MAX_DOM_SLOTS] __attribute__((aligned(4096)));
 
 static const uint64_t k_dom_stack_gpa[DHW_MAX_DOM_SLOTS] = {
     DHW_DOM0_STACK_GPA,
@@ -140,17 +144,6 @@ static const uint64_t k_dom_surf_gpa[DHW_MAX_DOM_SLOTS] = {
     DHW_DOM0_SURF_GPA,
     DHW_DOM1_SURF_GPA
 };
-
-static void set_idt_gate(int vec, void (*fn)(void), uint8_t type_attr) {
-    uint64_t addr = (uint64_t)(uintptr_t)fn;
-    g_idt[vec].offset_lo = (uint16_t)(addr & 0xFFFFu);
-    g_idt[vec].selector = 0x08u;
-    g_idt[vec].ist = 0u;
-    g_idt[vec].type_attr = type_attr;
-    g_idt[vec].offset_mid = (uint16_t)((addr >> 16) & 0xFFFFu);
-    g_idt[vec].offset_hi = (uint32_t)((addr >> 32) & 0xFFFFFFFFu);
-    g_idt[vec].zero = 0u;
-}
 
 static void lapic_init(void) {
     mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_SVR, 0x100u | DHW_VEC_SPURIOUS);
@@ -177,129 +170,56 @@ static void lapic_disarm_and_drain(void) {
 }
 
 static void init_user_pt_slot(uint32_t slot) {
-    memset(u_pml4[slot], 0, sizeof u_pml4[slot]);
-    memset(u_pdpt[slot], 0, sizeof u_pdpt[slot]);
-    memset(u_pd0[slot], 0, sizeof u_pd0[slot]);
-    memset(u_pt_low[slot], 0, sizeof u_pt_low[slot]);
-
-    u_pml4[slot][0] = (uint64_t)(uintptr_t)u_pdpt[slot] | PTE_P | PTE_W | PTE_U;
-    u_pdpt[slot][0] = (uint64_t)(uintptr_t)u_pd0[slot] | PTE_P | PTE_W | PTE_U;
-
-    for (uint64_t mb2 = 0; mb2 < 2ull; ++mb2) {
-        u_pd0[slot][mb2] = (uint64_t)(uintptr_t)u_pt_low[slot][mb2] | PTE_P | PTE_W;
-        for (uint64_t pg = 0; pg < 512ull; ++pg) {
-            uint64_t pa = (mb2 << 21) | (pg << 12);
-            u_pt_low[slot][mb2][pg] = pa | PTE_P | PTE_W;
-        }
-    }
-    u_pd0[slot][2] = (uint64_t)(uintptr_t)u_pt_low[slot][2] | PTE_P | PTE_W | PTE_U;
-    uint64_t ut_lo = (uint64_t)(uintptr_t)__user_text_start;
-    uint64_t ut_hi = (uint64_t)(uintptr_t)__user_text_end;
-    for (uint64_t pa = ut_lo; pa < ut_hi; pa += 4096ull) {
-        if (pa >= 0x00400000ull && pa < 0x00500000ull) {
-            u_pt_low[slot][2][(pa - 0x00400000ull) >> 12] = pa | PTE_P | PTE_U;
-        }
-    }
-    uint64_t stack_pa_base = k_dom_stack_gpa[slot];
-    for (uint64_t off = 0; off < DHW_APP_STACK_SIZE; off += 4096ull) {
-        uint64_t va = DHW_APP_STACK_VA + off;
-        u_pt_low[slot][2][(va - 0x00400000ull) >> 12] = (stack_pa_base + off) | PTE_P | PTE_W | PTE_U | PTE_NX;
-    }
-    uint64_t surf_pa_base = k_dom_surf_gpa[slot];
-    for (uint64_t mb2 = 3; mb2 < 5ull; ++mb2) {
-        u_pd0[slot][mb2] = (uint64_t)(uintptr_t)u_pt_low[slot][mb2] | PTE_P | PTE_W | PTE_U;
-        for (uint64_t pg = 0; pg < 512ull; ++pg) {
-            uint64_t off = ((mb2 - 3ull) << 21) | (pg << 12);
-            u_pt_low[slot][mb2][pg] = (surf_pa_base + off) | PTE_P | PTE_W | PTE_U | PTE_NX;
-        }
+    uint64_t args[5] = {(uint64_t)(uintptr_t)&u_pts[slot], (uint64_t)(uintptr_t)__user_text_start,
+                        (uint64_t)(uintptr_t)__user_text_end, k_dom_stack_gpa[slot], k_dom_surf_gpa[slot]};
+    if (dhw_aln_init_user_pt((uint8_t *)&u_pts[slot], sizeof u_pts[slot],
+                             (const uint8_t *)args, sizeof args) != 0) {
+        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
+        for (;;) __asm__ volatile("hlt");
     }
 }
 
 static void init_hw_isolation(void) {
-    memset(&g_tss, 0, sizeof g_tss);
-    g_tss.rsp0 = (uint64_t)(uintptr_t)(g_r0_trap_stack + sizeof(g_r0_trap_stack));
-    g_tss.iomap_base = (uint16_t)sizeof(g_tss);
-
-    uint64_t tss_base = (uint64_t)(uintptr_t)&g_tss;
-    uint64_t tss_lim = (uint64_t)(sizeof(g_tss) - 1u);
-    g_gdt[0] = 0ull;
-    g_gdt[1] = 0x00AF9A000000FFFFull;
-    g_gdt[2] = 0x00CF92000000FFFFull;
-    g_gdt[3] = 0x00CFF2000000FFFFull;
-    g_gdt[4] = 0x00AFFA000000FFFFull;
-    g_gdt[5] = (tss_lim & 0xFFFFull) |
-               ((tss_base & 0xFFFFFFull) << 16) |
-               (0x89ull << 40) |
-               (((tss_lim >> 16) & 0xFull) << 48) |
-               (((tss_base >> 24) & 0xFFull) << 56);
-    g_gdt[6] = (tss_base >> 32) & 0xFFFFFFFFull;
-
+    uint64_t iargs[8] = {
+        (uint64_t)(uintptr_t)isr_unhandled_stub,
+        (uint64_t)(uintptr_t)isr_unhandled_err_stub,
+        (uint64_t)(uintptr_t)isr_ss_stub,
+        (uint64_t)(uintptr_t)isr_gp_stub,
+        (uint64_t)(uintptr_t)isr_pf_stub,
+        (uint64_t)(uintptr_t)isr_timer_stub,
+        (uint64_t)(uintptr_t)isr_spurious_stub,
+        (uint64_t)(uintptr_t)isr_syscall_stub
+    };
+    if (dhw_aln_init_gdt_tss((uint8_t *)g_gdt, sizeof g_gdt, (uint8_t *)&g_tss, sizeof g_tss,
+                             (int64_t)(uintptr_t)&g_tss,
+                             (int64_t)(uintptr_t)(g_r0_trap_stack + sizeof(g_r0_trap_stack))) != 0 ||
+        dhw_aln_init_idt((uint8_t *)g_idt, sizeof g_idt, (const uint8_t *)iargs, sizeof iargs) != 0) {
+        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
+        for (;;) __asm__ volatile("hlt");
+    }
     DhwDescPtr gdtr = {(uint16_t)(sizeof(g_gdt) - 1u), (uint64_t)(uintptr_t)g_gdt};
     dhw_load_gdt_and_tss(&gdtr, 0x28u);
-
-    for (int i = 0; i < 256; ++i) set_idt_gate(i, isr_unhandled_stub, 0x8Eu);
-    static const int err_vecs[] = {8, 10, 11, 17, 21, 29, 30};
-    for (size_t i = 0; i < sizeof(err_vecs) / sizeof(err_vecs[0]); ++i) {
-        set_idt_gate(err_vecs[i], isr_unhandled_err_stub, 0x8Eu);
-    }
-    set_idt_gate(12, isr_ss_stub, 0x8Eu);
-    set_idt_gate(13, isr_gp_stub, 0x8Eu);
-    set_idt_gate(14, isr_pf_stub, 0x8Eu);
-    set_idt_gate((int)DHW_VEC_PREEMPT, isr_timer_stub, 0x8Eu);
-    set_idt_gate((int)DHW_VEC_SPURIOUS, isr_spurious_stub, 0x8Eu);
-    set_idt_gate(0x80, isr_syscall_stub, 0xEEu);
     DhwDescPtr idtr = {(uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt};
     dhw_load_idt(&idtr);
 
-    memset(k_pml4, 0, sizeof k_pml4);
-    memset(k_pdpt, 0, sizeof k_pdpt);
-    memset(k_pd0, 0, sizeof k_pd0);
-    memset(k_pd_mmio, 0, sizeof k_pd_mmio);
-    memset(k_pt_ram, 0, sizeof k_pt_ram);
-    memset(k_pt_vmmio, 0, sizeof k_pt_vmmio);
-    memset(k_pt_tpm, 0, sizeof k_pt_tpm);
-    memset(k_pt_lapic, 0, sizeof k_pt_lapic);
-
-    k_pml4[0] = (uint64_t)(uintptr_t)k_pdpt | PTE_P | PTE_W;
-    k_pdpt[0] = (uint64_t)(uintptr_t)k_pd0 | PTE_P | PTE_W;
-    for (uint64_t mb2 = 0; mb2 < 16ull; ++mb2) {
-        k_pd0[mb2] = (uint64_t)(uintptr_t)k_pt_ram[mb2] | PTE_P | PTE_W;
-        for (uint64_t pg = 0; pg < 512ull; ++pg) {
-            uint64_t pa = (mb2 << 21) | (pg << 12);
-            k_pt_ram[mb2][pg] = pa | PTE_P | PTE_W;
-        }
+    if (dhw_aln_init_kern_pt((uint8_t *)&k_pts, sizeof k_pts, (int64_t)(uintptr_t)&k_pts) != 0) {
+        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
+        for (;;) __asm__ volatile("hlt");
     }
-    /* Supervisor-only MMIO apertures (PTE_U=0): GPU, Input, FloorPort, VirtIO-Blk, TPM CRB, LAPIC. */
-    k_pdpt[3] = (uint64_t)(uintptr_t)k_pd_mmio | PTE_P | PTE_W;
-    k_pd_mmio[(0xD0000000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_vmmio | PTE_P | PTE_W;
-    k_pt_vmmio[2] = DHW_GPU_MMIO_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-    k_pt_vmmio[3] = DHW_INP_MMIO_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-    k_pt_vmmio[4] = DHW_KS_MMIO_BASE  | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-    k_pt_vmmio[5] = DHW_BLK_MMIO_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-
-    k_pd_mmio[(0xFEC00000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_tpm | PTE_P | PTE_W;
-    k_pt_tpm[(DHW_TPM_CRB_BASE >> 12) & 0x1FFull] = DHW_TPM_CRB_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-
-    k_pd_mmio[(0xFEE00000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_lapic | PTE_P | PTE_W;
-    k_pt_lapic[0] = DHW_LAPIC_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
-
     for (uint32_t slot = 0; slot < DHW_MAX_DOM_SLOTS; ++slot) {
         init_user_pt_slot(slot);
     }
 
     memset(&g_r3_ctx, 0, sizeof g_r3_ctx);
-    g_r3_ctx.kernel_cr3 = (uint64_t)(uintptr_t)k_pml4;
-    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pml4[0];
+    g_r3_ctx.kernel_cr3 = (uint64_t)(uintptr_t)k_pts.pml4;
+    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pts[0].pml4;
     dhw_write_cr3(g_r3_ctx.kernel_cr3);
     lapic_init();
 }
 
 /* ---- Ring-0 Non-Aliasing & Scanout Custody Guards ---- */
 int dhw_ring0_slices_disjoint(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len) {
-    if (a_len == 0ull || b_len == 0ull) return 0;
-    if (a_ptr > DHW_RAM_SIZE || a_len > DHW_RAM_SIZE - a_ptr) return 0;
-    if (b_ptr > DHW_RAM_SIZE || b_len > DHW_RAM_SIZE - b_ptr) return 0;
-    return (a_ptr + a_len <= b_ptr) || (b_ptr + b_len <= a_ptr);
+    return (int)dhw_aln_slices_disjoint((int64_t)a_ptr, (int64_t)a_len, (int64_t)b_ptr, (int64_t)b_len);
 }
 
 int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len) {
@@ -376,17 +296,12 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
         int64_t lay_ok = dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked);
 
         /* Enforce Alien Root 6/5 decision + TCB strip exclusion + per-domain clip rectangle. */
+        uint64_t rargs[10] = {
+            g_r3_ctx.app_surf_gpa, g_r3_ctx.clip_x, g_r3_ctx.clip_y, g_r3_ctx.clip_w, g_r3_ctx.clip_h,
+            dst_x, dst_y, w, h, fbytes
+        };
         if (aln_ok != 1 || lay_ok != 1 ||
-            g_r3_ctx.app_surf_gpa == 0ull ||
-            g_r3_ctx.clip_w == 0u || g_r3_ctx.clip_h == 0u ||
-            w == 0u || h == 0u || w > DHW_SCREEN_W || h > DHW_SCREEN_H ||
-            dst_y < DHW_STRIP_H ||
-            dst_x < g_r3_ctx.clip_x || dst_y < g_r3_ctx.clip_y ||
-            w > g_r3_ctx.clip_w || h > g_r3_ctx.clip_h ||
-            (dst_x - g_r3_ctx.clip_x) > (g_r3_ctx.clip_w - w) ||
-            (dst_y - g_r3_ctx.clip_y) > (g_r3_ctx.clip_h - h) ||
-            dst_x > DHW_SCREEN_W - w || dst_y > DHW_SCREEN_H - h ||
-            fbytes > DHW_APP_SURF_SIZE) {
+            dhw_aln_check_commit_rect((const uint8_t *)rargs, sizeof rargs) != 1) {
             ++g_r3_ctx.commit_rejects;
             tf->rax = (uint64_t)-1;
             return;
@@ -446,7 +361,7 @@ int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t ar
     secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
     *(uint64_t *)(uintptr_t)(stack_pa + DHW_APP_STACK_SIZE - 8ull) = (uint64_t)(uintptr_t)ring3_exit_trampoline;
 
-    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pml4[slot];
+    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pts[slot].pml4;
     g_r3_ctx.app_surf_gpa = surf_pa;
     g_r3_ctx.app_stack_gpa = stack_pa;
     g_r3_ctx.active_dom = dom_id;
