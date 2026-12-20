@@ -1,0 +1,542 @@
+;;; ext/ml/fsm/bench_gpu_a100.aln -- Pure-Alien GPU parity verifier & A100 benchmark for AlienFSM.
+;;;
+;;; Retires ext/ml/fsm/cuda/bench_gpu_a100.cu cleanly (zero C++/CUDA/nvcc):
+;;;   1. Bit-exact CPU vs GPU verification across fp32, fp16 (0xFC00), bf16 (0xFF80),
+;;;      B in {1, 8}, V in {32000, 50257, 128256, 151936} (aligned & misaligned rows) + argmax.
+;;;   2. Kernel latency benchmark (V = 128,256 & 151,936; B = 1, 8, 32, 64; stream, CUDA Graph, host p50).
+;;;   3. End-to-end 8B-class FP16 decode loop (32 layers cuBLAS FFN + LM-head + overlapped Pure-Alien
+;;;      FSM bitmask on mask_stream + GPU mask + GPU argmax, 64/64 legal tokens).
+;;; Pass `--sanity-only` to run Stage 1 + 1 CUDA Graph check for fast 4-tool compute-sanitizer runs.
+
+(import fsm_gpu_ffi :as g)
+(import bench :as b)
+
+;; Formats a floating-point number with 2 decimal digits.
+(def- fmt2 ((x f64)) -> str
+  (let* ((sc (f64->int (+ (* x 100.0) (if (< x 0.0) -0.5 0.5))))
+         (neg (< sc 0))
+         (a (if neg (- 0 sc) sc))
+         (ip (/ a 100))
+         (fp (mod a 100)))
+    (cat (if neg "-" "") (str ip) "." (if (< fp 10) "0" "") (str fp))))
+
+;; Populates deterministic test bitmask h_mask[B, w64] where ((t * 131 + b * 17) & 7) == 0 is allowed.
+(def- fill-mask-row ((hm int) (b i64) (w64 i64) (v i64) (t i64)) -> i64 !ffi
+  (if (fx>= t v)
+    0
+    (progn
+      (if (fx= (fxand (fx+ (fx* t 131) (fx* b 17)) 7) 0)
+        (let* ((boff (fx+ (fx* (fx* b w64) 8) (fxshr t 3)))
+               (cur (ffi-read-u8 hm boff))
+               (bit (fxshl 1 (fxand t 7))))
+          (ffi-write-u8 hm boff (fxor cur bit))))
+      (fill-mask-row hm b w64 v (fx+ t 1)))))
+
+;; Populates all B rows of test bitmask h_mask.
+(def- fill-mask-all ((hm int) (bs i64) (w64 i64) (v i64) (b i64)) -> i64 !ffi
+  (if (fx>= b bs)
+    0
+    (progn
+      (fill-mask-row hm b w64 v 0)
+      (fill-mask-all hm bs w64 v (fx+ b 1)))))
+
+;; Returns true iff bit t is allowed in row b of h_mask[B, w64].
+(def- mask-bit-set? ((hm int) (b i64) (w64 i64) (t i64)) -> bool !ffi
+  (let* ((boff (fx+ (fx* (fx* b w64) 8) (fxshr t 3)))
+         (bv (ffi-read-u8 hm boff)))
+    (not (fx= (fxand bv (fxshl 1 (fxand t 7))) 0))))
+
+;; Fills n u32 words with deterministic finite FP32 values (0x3F800000 + (i % 97) * 0x10000).
+(def- fill-u32-pat ((buf int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 buf (fx* i 4) (fx+ 1065353216 (fx* (fxmod i 97) 65536)))
+      (fill-u32-pat buf n (fx+ i 1)))))
+
+;; Fills n u16 words with deterministic finite positive FP16/BF16 patterns.
+(def- fill-u16-pat ((buf int) (n i64) (base i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-u16 buf (fx* i 2) (fx+ base (fxmod i 64)))
+      (fill-u16-pat buf n base (fx+ i 1)))))
+
+;; Checks bit-exact FP32 GPU output against CPU oracle (0xFF800000 for masked tokens).
+(def- check-fp32-row ((hin int) (hout int) (hm int) (b i64) (w64 i64) (v i64) (t i64)) -> i64 (!io !ffi)
+  (if (fx>= t v)
+    0
+    (let* ((idx (fx+ (fx* b v) t))
+           (off (fx* idx 4))
+           (got (ffi-read-i32 hout off))
+           (exp (if (mask-bit-set? hm b w64 t) (ffi-read-i32 hin off) -8388608)))
+      (if (not (fx= got exp))
+        (error (cat "FP32 parity mismatch b=" (str b) " t=" (str t) " got=" (str got) " exp=" (str exp))))
+      (check-fp32-row hin hout hm b w64 v (fx+ t 1)))))
+
+;; Checks bit-exact FP16/BF16 GPU output against CPU oracle (ninf-u16 = 0xFC00 or 0xFF80).
+(def- check-16b-row ((tag str) (hin int) (hout int) (hm int) (b i64) (w64 i64) (v i64) (ninf i64) (t i64)) -> i64 (!io !ffi)
+  (if (fx>= t v)
+    0
+    (let* ((idx (fx+ (fx* b v) t))
+           (off (fx* idx 2))
+           (got (ffi-read-u16 hout off))
+           (exp (if (mask-bit-set? hm b w64 t) (ffi-read-u16 hin off) ninf)))
+      (if (not (fx= got exp))
+        (error (cat tag " parity mismatch b=" (str b) " t=" (str t) " got=" (str got) " exp=" (str exp))))
+      (check-16b-row tag hin hout hm b w64 v ninf (fx+ t 1)))))
+
+;; Checks all B rows of FP32 parity.
+(def- check-fp32-all ((hin int) (hout int) (hm int) (bs i64) (w64 i64) (v i64) (b i64)) -> i64 (!io !ffi)
+  (if (fx>= b bs) 0 (progn (check-fp32-row hin hout hm b w64 v 0) (check-fp32-all hin hout hm bs w64 v (fx+ b 1)))))
+
+;; Checks all B rows of 16-bit parity.
+(def- check-16b-all ((tag str) (hin int) (hout int) (hm int) (bs i64) (w64 i64) (v i64) (ninf i64) (b i64)) -> i64 (!io !ffi)
+  (if (fx>= b bs) 0 (progn (check-16b-row tag hin hout hm b w64 v ninf 0) (check-16b-all tag hin hout hm bs w64 v ninf (fx+ b 1)))))
+
+;; Order-preserving exact integer key for IEEE-754 FP16 u16 bits (NaN -> below -Inf so never wins).
+(def- fp16-ord ((bits i64)) -> i64
+  (let ((mag (fxand bits 32767)))
+    (cond
+      ((fx> mag 31744) -999999)
+      ((not (fx= (fxand bits 32768) 0)) (fx- 0 mag))
+      (t mag))))
+
+;; Exact CPU first-maximum oracle over FP16 logits[0..v-1] (strict > lowest-index tie-break, -Inf init -> 0).
+(def- cpu-argmax-fp16-loop ((buf int) (v i64) (i i64) (best-ord i64) (best-idx i64)) -> i64 !ffi
+  (if (fx>= i v)
+    best-idx
+    (let ((ko (fp16-ord (ffi-read-u16 buf (fx* i 2)))))
+      (if (fx> ko best-ord)
+        (cpu-argmax-fp16-loop buf v (fx+ i 1) ko i)
+        (cpu-argmax-fp16-loop buf v (fx+ i 1) best-ord best-idx)))))
+
+;; Computes exact CPU first-maximum index over FP16 logits[0..v-1].
+(def- cpu-argmax-fp16 ((buf int) (v i64)) -> i64 !ffi
+  (cpu-argmax-fp16-loop buf v 0 -31744 0))
+
+;; Verifies bit-exact CPU vs GPU parity for fp32, fp16, bf16 (and exact CPU-oracle argmax for B=1) on (bs, v).
+(def- verify-cpu-gpu-parity ((bs i64) (v i64)) -> i64 (!io !ffi)
+  (let* ((w64 (fx/ (fx+ v 63) 64))
+         (mbytes (fx* (fx* bs w64) 8))
+         (n (fx* bs v))
+         (hm (ffi-alloc-buf mbytes))
+         (dm (g/cu-alloc mbytes)))
+    (ffi-zeroize! hm mbytes)
+    (fill-mask-all hm bs w64 v 0)
+    (g/cu-htod dm hm mbytes)
+    ;; 1. FP32
+    (let* ((nb4 (fx* n 4))
+           (hin (ffi-alloc-buf nb4))
+           (hout (ffi-alloc-buf nb4))
+           (dl (g/cu-alloc nb4)))
+      (fill-u32-pat hin n 0)
+      (g/cu-htod dl hin nb4)
+      (g/fsm-mask-fp32 dl dm bs v 0)
+      (g/cu-dtoh hout dl nb4)
+      (check-fp32-all hin hout hm bs w64 v 0)
+      (g/cu-free dl)
+      (ffi-free-buf hin nb4)
+      (ffi-free-buf hout nb4))
+    ;; 2. FP16 (0xFC00 = 64512) + argmax check on B=1
+    (let* ((nb2 (fx* n 2))
+           (hin (ffi-alloc-buf nb2))
+           (hout (ffi-alloc-buf nb2))
+           (dl (g/cu-alloc nb2)))
+      (fill-u16-pat hin n 15360 0)
+      (g/cu-htod dl hin nb2)
+      (g/fsm-mask-fp16 dl dm bs v 0)
+      (g/cu-dtoh hout dl nb2)
+      (check-16b-all "FP16" hin hout hm bs w64 v 64512 0)
+      (if (fx= bs 1)
+        (let ((dout (g/cu-alloc 4))
+              (hout-id (ffi-alloc-buf 4)))
+          (g/fsm-argmax-fp16 dl v dout 0)
+          (g/cu-dtoh hout-id dout 4)
+          (let ((best (ffi-read-i32 hout-id 0))
+                (exp-best (cpu-argmax-fp16 hout v)))
+            (if (or (fx< best 0) (fx>= best v) (not (mask-bit-set? hm 0 w64 best)) (not (fx= best exp-best)))
+              (error (cat "FP16 argmax mismatch: got=" (str best) " exp=" (str exp-best)))))
+          (g/cu-free dout)
+          (ffi-free-buf hout-id 4)))
+      (g/cu-free dl)
+      (ffi-free-buf hin nb2)
+      (ffi-free-buf hout nb2))
+    ;; 3. BF16 (0xFF80 = 65408)
+    (let* ((nb2 (fx* n 2))
+           (hin (ffi-alloc-buf nb2))
+           (hout (ffi-alloc-buf nb2))
+           (dl (g/cu-alloc nb2)))
+      (fill-u16-pat hin n 16256 0)
+      (g/cu-htod dl hin nb2)
+      (g/fsm-mask-bf16 dl dm bs v 0)
+      (g/cu-dtoh hout dl nb2)
+      (check-16b-all "BF16" hin hout hm bs w64 v 65408 0)
+      (g/cu-free dl)
+      (ffi-free-buf hin nb2)
+      (ffi-free-buf hout nb2))
+    (g/cu-free dm)
+    (ffi-free-buf hm mbytes)
+    0))
+
+;; Runs n repeated mask launches of dtype kind (0=fp32, 1=fp16, 2=bf16) on stream st.
+(def- loop-mask ((kind i64) (dl int) (dm int) (bs i64) (v i64) (st int) (n i64)) -> i64 (!io !ffi)
+  (if (fx<= n 0)
+    0
+    (progn
+      (cond
+        ((fx= kind 0) (g/fsm-mask-fp32 dl dm bs v st))
+        ((fx= kind 1) (g/fsm-mask-fp16 dl dm bs v st))
+        (t (g/fsm-mask-bf16 dl dm bs v st)))
+      (loop-mask kind dl dm bs v st (fx- n 1)))))
+
+;; Fills n u16 slots in buf with constant val tail-recursively.
+(def- fill-u16-const ((buf int) (n i64) (val i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-u16 buf (fx* i 2) val)
+      (fill-u16-const buf n val (fx+ i 1)))))
+
+;; Runs one adversarial FP16 argmax test case on GPU and asserts exact CPU first-max index equality.
+(def- run-argmax-case ((tag str) (v i64) (fill-u16 i64) (p1 i64) (v1 i64) (p2 i64) (v2 i64) (exp-idx i64)) -> i64 (!io !ffi)
+  (let* ((nb (fx* v 2))
+         (hin (ffi-alloc-buf nb))
+         (dl (g/cu-alloc nb))
+         (dout (g/cu-alloc 4))
+         (hid (ffi-alloc-buf 4)))
+    (fill-u16-const hin v fill-u16 0)
+    (if (fx>= p1 0) (ffi-write-u16 hin (fx* p1 2) v1))
+    (if (fx>= p2 0) (ffi-write-u16 hin (fx* p2 2) v2))
+    (let ((cpu-exp (cpu-argmax-fp16 hin v)))
+      (if (not (fx= cpu-exp exp-idx))
+        (error (cat "CPU argmax oracle mismatch [" tag "]: got=" (str cpu-exp) " exp=" (str exp-idx))))
+      (g/cu-htod dl hin nb)
+      (g/fsm-argmax-fp16 dl v dout 0)
+      (g/cu-dtoh hid dout 4)
+      (let ((got (ffi-read-i32 hid 0)))
+        (g/cu-free dl) (g/cu-free dout) (ffi-free-buf hin nb) (ffi-free-buf hid 4)
+        (if (not (fx= got exp-idx))
+          (error (cat "GPU argmax tie mismatch [" tag "]: got=" (str got) " exp=" (str exp-idx))))
+        0))))
+
+;; Verifies adversarial FP16 argmax lowest-index tie-breaking (V<256, cross-stripe ties, all -Inf).
+(def- verify-argmax-tie-cases () -> i64 (!io !ffi)
+  (run-argmax-case "V=3 [0,1,1]" 3 0 1 15360 2 15360 1)
+  (run-argmax-case "V=257 tie(1,256)" 257 64512 1 15360 256 15360 1)
+  (run-argmax-case "V=512 tie(32,256)" 512 64512 32 15360 256 15360 32)
+  (run-argmax-case "V=17 all -Inf" 17 64512 -1 0 -1 0 0)
+  (print "  Adversarial FP16 argmax lowest-index ties (V=3, V=257, V=512, V=17 all -Inf): 100% BIT-EXACT PASS!")
+  0)
+
+;; Measures n single-call host-sync latency samples in microseconds into a list.
+(def- measure-host-sync ((dl int) (dm int) (bs i64) (v i64) (n i64) (acc (list f64))) -> (list f64) (!io !ffi)
+  (if (fx<= n 0)
+    acc
+    (let ((t0 (g/now-ns)))
+      (g/fsm-mask-fp16 dl dm bs v 0)
+      (g/cu-sync)
+      (let ((dt (/ (f64 (fx- (g/now-ns) t0)) 1000.0)))
+        (measure-host-sync dl dm bs v (fx- n 1) (cons dt acc))))))
+
+;; Selects exact upper-middle rank k = n / 2 via lib/bench.aln Hoare introselect (O(N) expected,
+;; O(N log N) worst-case heapsort fallback; measured 4.1 us at fixed n=200 on organ-pipe input,
+;; off the GPU timing path). Adding one +1e300 sentinel turns even n=200 into odd n+1=201
+;; whose median index (201/2=100) is s[100].
+(def- select-upper-median ((samples (list f64))) -> f64 !io
+  (let ((m (b/median-f64 (cons 1.0e300 samples))))
+    (if (null m) (error "select-upper-median: empty sample") m)))
+
+;; Benchmarks one (B, V) configuration: stream, CUDA Graph replay, and host-sync p50.
+(def- bench-one-bv ((v i64) (bs i64) (ev0 int) (ev1 int)) -> i64 (!io !ffi)
+  (let* ((w64 (fx/ (fx+ v 63) 64))
+         (mbytes (fx* (fx* bs w64) 8))
+         (n (fx* bs v))
+         (dm (g/cu-alloc mbytes))
+         (d16 (g/cu-alloc (fx* n 2)))
+         (dbf (g/cu-alloc (fx* n 2)))
+         (d32 (g/cu-alloc (fx* n 4)))
+         (iters 500))
+    (g/cu-memset dm 85 mbytes)
+    (g/cu-memset d16 0 (fx* n 2))
+    (g/cu-memset dbf 0 (fx* n 2))
+    (g/cu-memset d32 0 (fx* n 4))
+    (loop-mask 1 d16 dm bs v 0 50)
+    (loop-mask 2 dbf dm bs v 0 50)
+    (loop-mask 0 d32 dm bs v 0 50)
+    (g/cu-sync)
+    (g/cu-event-rec ev0 0) (loop-mask 1 d16 dm bs v 0 iters) (g/cu-event-rec ev1 0) (g/cu-event-sync ev1)
+    (let ((us16 (/ (* (g/cu-event-ms ev0 ev1) 1000.0) (f64 iters))))
+      (g/cu-event-rec ev0 0) (loop-mask 2 dbf dm bs v 0 iters) (g/cu-event-rec ev1 0) (g/cu-event-sync ev1)
+      (let ((usbf (/ (* (g/cu-event-ms ev0 ev1) 1000.0) (f64 iters))))
+        (g/cu-event-rec ev0 0) (loop-mask 0 d32 dm bs v 0 iters) (g/cu-event-rec ev1 0) (g/cu-event-sync ev1)
+        (let* ((us32 (/ (* (g/cu-event-ms ev0 ev1) 1000.0) (f64 iters)))
+               (p50 (select-upper-median (measure-host-sync d16 dm bs v 200 nil)))
+               (gs (g/cu-stream-new)))
+          (g/cu-graph-begin gs)
+          (loop-mask 1 d16 dm bs v gs iters)
+          (let* ((gr (g/cu-graph-end gs))
+                 (ge (g/cu-graph-inst gr)))
+            (g/cu-graph-launch ge gs)
+            (g/cu-stream-sync gs)
+            (g/cu-event-rec ev0 gs)
+            (g/cu-graph-launch ge gs)
+            (g/cu-event-rec ev1 gs)
+            (g/cu-event-sync ev1)
+            (let ((usg (/ (* (g/cu-event-ms ev0 ev1) 1000.0) (f64 iters))))
+              (print (cat "  B=" (str bs) ": fp16_graph=" (fmt2 usg) " us  fp16_stream=" (fmt2 us16)
+                          " us  bf16_stream=" (fmt2 usbf) " us  fp32_stream=" (fmt2 us32)
+                          " us  fp16_host_sync_p50=" (fmt2 p50) " us"))
+              (g/cu-graph-exec-del ge)
+              (g/cu-graph-del gr)
+              (g/cu-stream-del gs))))))
+    (g/cu-free dm) (g/cu-free d16) (g/cu-free dbf) (g/cu-free d32)
+    0))
+
+;; Benchmarks CUDA kernel latency grid for V across B in {1, 8, 32, 64}.
+(def- bench-kernel-grid ((v i64)) -> i64 (!io !ffi)
+  (print (cat "\n=== CUDA Kernel Latency Benchmark (V = " (str v) ") ==="))
+  (let ((ev0 (g/cu-event-new 0))
+        (ev1 (g/cu-event-new 0)))
+    (bench-one-bv v 1 ev0 ev1)
+    (bench-one-bv v 8 ev0 ev1)
+    (bench-one-bv v 32 ev0 ev1)
+    (bench-one-bv v 64 ev0 ev1)
+    (g/cu-event-del ev0)
+    (g/cu-event-del ev1)
+    0))
+
+;; Writes ASCII string s into raw buffer dst at offset pos, returning pos + len(s).
+(def- copy-str! ((dst int) (pos i64) (s str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    pos
+    (progn
+      (ffi-write-u8 dst (fx+ pos i) (byte s i))
+      (copy-str! dst pos s (fx+ i 1) n))))
+
+;; Populates Qwen-3 vocab token byte buffer and offsets tail-recursively.
+(def- fill-qwen3-toks ((tb int) (toffs int) (v i64) (i i64) (p i64) (cs (list str))) -> i64 !ffi
+  (if (fx>= i v)
+    (progn (ffi-write-i32 toffs (fx* v 4) p) p)
+    (progn
+      (ffi-write-i32 toffs (fx* i 4) p)
+      (cond
+        ((fx< i 256)
+         (ffi-write-u8 tb p i)
+         (fill-qwen3-toks tb toffs v (fx+ i 1) (fx+ p 1) cs))
+        ((not (null cs))
+         (let* ((s (car cs)) (sl (len s)))
+           (copy-str! tb p s 0 sl)
+           (fill-qwen3-toks tb toffs v (fx+ i 1) (fx+ p sl) (cdr cs))))
+        ((fx= i (fx- v 2))
+         (let ((s "<|eot|>"))
+           (copy-str! tb p s 0 (len s))
+           (fill-qwen3-toks tb toffs v (fx+ i 1) (fx+ p (len s)) cs)))
+        ((fx= i (fx- v 1))
+         (let ((s "<|pad|>"))
+           (copy-str! tb p s 0 (len s))
+           (fill-qwen3-toks tb toffs v (fx+ i 1) (fx+ p (len s)) cs)))
+        (t
+         (let ((s (cat "w" (str (fx- i 272)))))
+           (copy-str! tb p s 0 (len s))
+           (fill-qwen3-toks tb toffs v (fx+ i 1) (fx+ p (len s)) cs)))))))
+
+;; Builds Qwen-3 scale vocab (V=151,936) in raw buffers and returns (vmem-triple . eos-id).
+(def- build-qwen3-vocab ((v i64)) -> (pair (pair int (pair int i64)) i64) (!io !ffi)
+  (let* ((tb-cap (fx* v 10))
+         (tb (ffi-alloc-buf tb-cap))
+         (toffs (ffi-alloc-buf (fx* (fx+ v 1) 4)))
+         (spec (ffi-alloc-buf v))
+         (eos-buf (ffi-alloc-buf 4))
+         (comps (list "{\"" "\": " "\": \"" "\", \"" "\"}" "name" "age" "active" "role"
+                      "admin" "user" "true" "false" "alice" "42" ", "))
+         (pos (fill-qwen3-toks tb toffs v 0 0 comps)))
+    (ffi-zeroize! spec v)
+    (ffi-write-u8 spec (fx- v 1) 1)
+    (ffi-write-i32 eos-buf 0 (fx- v 2))
+    (let* ((vsz (g/fsm-vocab-size v pos))
+           (vm (g/alloc-aligned64 vsz))
+           (rc (g/fsm-vocab-init (car (cdr vm)) vsz v tb pos toffs eos-buf 1 spec)))
+      (ffi-free-buf tb tb-cap)
+      (ffi-free-buf toffs (fx* (fx+ v 1) 4))
+      (ffi-free-buf spec v)
+      (ffi-free-buf eos-buf 4)
+      (g/chk! "alien_fsm_vocab_init" rc)
+      (cons vm (fx- v 2)))))
+
+;; Runs 32-layer FFN GEMV + LM-head GEMV decode step on cuBLAS handle cb.
+(def- launch-decode-step ((cb int) (h i64) (v i64) (alpha int) (beta int)
+                          (dh int) (dfw int) (dfo int) (dlw int) (dlog int) (layer i64)) -> i64 (!io !ffi)
+  (if (fx>= layer 32)
+    (g/cublas-gemm-fp16 cb v 1 h alpha dlw dh beta dlog)
+    (progn
+      (g/cublas-gemm-fp16 cb (fx* 4 h) 1 h alpha dfw dh beta dfo)
+      (launch-decode-step cb h v alpha beta dh dfw dfo dlw dlog (fx+ layer 1)))))
+
+;; Runs n warmup decode steps (cuBLAS layers + argmax).
+(def- run-warmup ((cb int) (h i64) (v i64) (ab int) (dh int) (dfw int) (dfo int) (dlw int) (dlog int) (dtok int) (cst int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 10)
+    0
+    (progn
+      (launch-decode-step cb h v ab (+ ab 4) dh dfw dfo dlw dlog 0)
+      (g/fsm-argmax-fp16 dlog v dtok cst)
+      (run-warmup cb h v ab dh dfw dfo dlw dlog dtok cst (fx+ i 1)))))
+
+;; Runs steps unconstrained decode iterations.
+(def- run-unc-loop ((cb int) (h i64) (v i64) (ab int) (dh int) (dfw int) (dfo int) (dlw int) (dlog int) (dtok int) (htok int) (cst int) (s i64) (steps i64)) -> i64 (!io !ffi)
+  (if (fx>= s steps)
+    0
+    (progn
+      (launch-decode-step cb h v ab (+ ab 4) dh dfw dfo dlw dlog 0)
+      (g/fsm-argmax-fp16 dlog v dtok cst)
+      (g/cu-dtoh-async htok dtok 4 cst)
+      (g/cu-stream-sync cst)
+      (run-unc-loop cb h v ab dh dfw dfo dlw dlog dtok htok cst (fx+ s 1) steps))))
+
+;; Runs steps constrained decode iterations with overlapped Pure-Alien FSM, returning total CPU mask ns.
+(def- run-con-loop ((cb int) (h i64) (v i64) (w64 i64) (ab int) (dh int) (dfw int) (dfo int) (dlw int)
+                    (dlog int) (dm int) (dtok int) (hm0 int) (hm1 int) (htok int) (ev-rdy int)
+                    (cst int) (mst int) (mptr int) (s i64) (steps i64) (acc i64)) -> i64 (!io !ffi)
+  (if (fx>= s steps)
+    acc
+    (let ((hp (if (fx= (fxand s 1) 0) hm0 hm1)))
+      (launch-decode-step cb h v ab (+ ab 4) dh dfw dfo dlw dlog 0)
+      (let* ((m0 (g/now-ns))
+             (mrc (g/fsm-fill-mask64 mptr hp w64))
+             (m1 (g/now-ns)))
+        (cond
+          ((fx= mrc 0) 0)
+          ((fx= mrc 1)
+           (progn
+             (g/chk! "matcher_reset" (g/fsm-matcher-reset mptr))
+             (g/chk! "fill_bitmask_after_reset" (g/fsm-fill-mask64 mptr hp w64))))
+          (t (g/chk! "fill_bitmask" mrc)))
+        (g/cu-htod-async dm hp (fx* w64 8) mst)
+        (g/cu-event-rec ev-rdy mst)
+        (g/cu-stream-wait cst ev-rdy)
+        (g/fsm-mask-fp16 dlog dm 1 v cst)
+        (g/fsm-argmax-fp16 dlog v dtok cst)
+        (g/cu-dtoh-async htok dtok 4 cst)
+        (g/cu-stream-sync cst)
+        (let ((tok (ffi-read-i32 htok 0)))
+          (g/chk! "accept_token" (g/fsm-accept-tok mptr tok)))
+        (run-con-loop cb h v w64 ab dh dfw dfo dlw dlog dm dtok hm0 hm1 htok ev-rdy
+                      cst mst mptr (fx+ s 1) steps (fx+ acc (fx- m1 m0)))))))
+
+;; Live end-to-end 8B-class FP16 decode loop comparing unconstrained vs overlapped Pure-Alien FSM.
+(def- bench-live-decode-loop () -> i64 (!io !ffi)
+  (print "\n=== Live End-to-End 1x GPU Decode Loop (Qwen-3 Scale V=151,936, H=4096, fp16) ===")
+  (let* ((v 151936) (w64 (fx/ (fx+ v 63) 64)) (h 4096) (steps 64)
+         (vr (build-qwen3-vocab v))
+         (vm (car vr)) (vptr (car (cdr vm)))
+         (schema "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":120},\"active\":{\"type\":\"boolean\"},\"role\":{\"type\":\"string\",\"enum\":[\"admin\",\"user\"]}},\"required\":[\"name\",\"age\",\"active\",\"role\"],\"additionalProperties\":false}")
+         (sb (ffi-alloc-buf (len schema)))
+         (_ (copy-str! sb 0 schema 0 (len schema)))
+         (gsz (g/fsm-compile-json vptr sb (len schema) 0 0 0))
+         (gm (g/alloc-aligned64 gsz)) (gptr (car (cdr gm)))
+         (_ (g/chk! "compile_json" (if (fx= (g/fsm-compile-json vptr sb (len schema) 0 gptr gsz) gsz) 0 1)))
+         (msz (g/fsm-matcher-size 128))
+         (mm (g/alloc-aligned64 msz)) (mptr (car (cdr mm)))
+         (_ (g/chk! "matcher_init" (g/fsm-matcher-init mptr msz vptr gptr gsz 128)))
+         (cb (g/cublas-new))
+         (cst (g/cu-stream-new)) (mst (g/cu-stream-new))
+         (_ (g/cublas-set-stream cb cst))
+         (dh (g/cu-alloc (fx* h 2))) (dfw (g/cu-alloc (fx* (fx* h (fx* 4 h)) 2)))
+         (dfo (g/cu-alloc (fx* (fx* 4 h) 2))) (dlw (g/cu-alloc (fx* (fx* v h) 2)))
+         (dlog (g/cu-alloc (fx* v 2))) (dm (g/cu-alloc (fx* w64 8)))
+         (dtok (g/cu-alloc 4)) (hm0 (g/cu-alloc-host (fx* w64 8))) (hm1 (g/cu-alloc-host (fx* w64 8)))
+         (htok (g/cu-alloc-host 4)) (ev-rdy (g/cu-event-new 2))
+         (ab (ffi-alloc-buf 8)))
+    (ffi-free-buf sb (len schema))
+    (ffi-write-u16 ab 0 15360)
+    (ffi-write-u16 ab 4 0)
+    (g/cu-memset dh 60 (fx* h 2))
+    (g/cu-memset dfw 1 (fx* (fx* h (fx* 4 h)) 2))
+    (g/cu-memset dlw 1 (fx* (fx* v h) 2))
+    (g/cu-sync)
+    (run-warmup cb h v ab dh dfw dfo dlw dlog dtok cst 0)
+    (g/cu-stream-sync cst)
+    (let* ((u0 (g/now-ns))
+           (_ (run-unc-loop cb h v ab dh dfw dfo dlw dlog dtok htok cst 0 steps))
+           (unc-ms (/ (f64 (fx- (g/now-ns) u0)) (* 1000000.0 (f64 steps)))))
+      (g/chk! "matcher_reset" (g/fsm-matcher-reset mptr))
+      (let* ((c0 (g/now-ns))
+             (cpu-ns (run-con-loop cb h v w64 ab dh dfw dfo dlw dlog dm dtok hm0 hm1 htok ev-rdy cst mst mptr 0 steps 0))
+             (con-ms (/ (f64 (fx- (g/now-ns) c0)) (* 1000000.0 (f64 steps))))
+             (stall (* (/ (- con-ms unc-ms) unc-ms) 100.0)))
+        (print (cat "  Unconstrained Decode: " (fmt2 unc-ms) " ms/tok"))
+        (print (cat "  AlienFSM Constrained: " (fmt2 con-ms) " ms/tok  [100% legal: " (str steps) "/" (str steps) " tokens]"))
+        (print (cat "  AlienFSM CPU mask avg: " (fmt2 (/ (f64 cpu-ns) (* 1000.0 (f64 steps)))) " us/tok"))
+        (print (cat "  End-to-End Decode Stall: " (fmt2 stall) "%"))))
+    (ffi-free-buf ab 8)
+    (g/cu-event-del ev-rdy) (g/cu-free-host hm0) (g/cu-free-host hm1) (g/cu-free-host htok)
+    (g/cu-free dm) (g/cu-free dtok) (g/cu-free dh) (g/cu-free dfw) (g/cu-free dfo) (g/cu-free dlw) (g/cu-free dlog)
+    (g/cu-stream-del cst) (g/cu-stream-del mst) (g/cublas-del cb)
+    (g/free-aligned64 mm) (g/free-aligned64 gm) (g/free-aligned64 vm)
+    0))
+
+;; Verifies CUDA Graph capture + replay output against CPU oracle on fresh unmasked logits (V=151,936).
+;; Warm-up launch precedes capture because cuLibraryLoadData loads the PTX module once per process.
+(def- verify-graph-sanity () -> i64 (!io !ffi)
+  (let* ((v 151936) (w64 (fx/ (fx+ v 63) 64))
+         (mbytes (fx* w64 8)) (nb2 (fx* v 2))
+         (hm (ffi-alloc-buf mbytes)) (hin (ffi-alloc-buf nb2)) (hout (ffi-alloc-buf nb2))
+         (dm (g/cu-alloc mbytes)) (d16 (g/cu-alloc nb2)) (dw (g/cu-alloc nb2))
+         (gs (g/cu-stream-new)))
+    (ffi-zeroize! hm mbytes)
+    (fill-mask-all hm 1 w64 v 0)
+    (fill-u16-pat hin v 15360 0)
+    (g/cu-htod-async dm hm mbytes gs)
+    (g/cu-memset dw 0 nb2)
+    (g/cu-sync)
+    (g/fsm-mask-fp16 dw dm 1 v gs)
+    (g/cu-stream-sync gs)
+    (g/cu-graph-begin gs)
+    (g/fsm-mask-fp16 d16 dm 1 v gs)
+    (let* ((gr (g/cu-graph-end gs))
+           (ge (g/cu-graph-inst gr)))
+      (g/cu-htod-async d16 hin nb2 gs)
+      (g/cu-graph-launch ge gs)
+      (g/cu-dtoh-async hout d16 nb2 gs)
+      (g/cu-stream-sync gs)
+      (check-16b-all "FP16_GRAPH" hin hout hm 1 w64 v 64512 0)
+      (g/cu-graph-exec-del ge)
+      (g/cu-graph-del gr))
+    (g/cu-stream-del gs)
+    (g/cu-free dw) (g/cu-free d16) (g/cu-free dm)
+    (ffi-free-buf hin nb2) (ffi-free-buf hout nb2) (ffi-free-buf hm mbytes)
+    (print "  CUDA Graph capture + fresh-logit replay (V=151936, fp16): 100% BIT-EXACT PASS!")
+    0))
+
+;; Runs bit-exact parity across a list of vocabulary sizes.
+(def- run-parity-list ((vs (list i64))) -> i64 (!io !ffi)
+  (if (null vs)
+    0
+    (let ((v (car vs)))
+      (verify-cpu-gpu-parity 1 v)
+      (verify-cpu-gpu-parity 8 v)
+      (print (cat "  V=" (str v) " (B=1 & B=8, fp32/fp16/bf16 incl. misaligned rows + argmax): 100% BIT-EXACT PASS!"))
+      (run-parity-list (cdr vs)))))
+
+;; Entrypoint: runs Stage 1 parity, plus Stages 2-3 unless --sanity-only is passed.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv))
+         (san-only (and (fx>= (len args) 2) (equal (at args 1) "--sanity-only")))
+         (dev (g/cu-init-ctx))
+         (name (g/cu-dev-name dev))
+         (maj (g/cu-dev-attr dev 75))
+         (min-cc (g/cu-dev-attr dev 76))
+         (gib (g/cu-dev-mem-gib dev)))
+    (print (cat "Running Pure-Alien AlienFSM GPU Benchmark on: " name " (" (fmt2 gib) " GiB, SM " (str maj) "." (str min-cc) ")"))
+    (print "\n=== Verifying Bit-Exact CPU vs GPU Parity (fp32, fp16, bf16, argmax) ===")
+    (run-parity-list (list 32000 50257 128256 151936))
+    (verify-argmax-tie-cases)
+    (verify-graph-sanity)
+    (if san-only
+      (print "ALIEN_FSM_GPU_SANITY_PASS (4/4 kernels, bit-exact + argmax ties + CUDA Graph)")
+      (progn
+        (bench-kernel-grid 128256)
+        (bench-kernel-grid 151936)
+        (bench-live-decode-loop)
+        (print "\nALL LIVE GPU PURE-ALIEN ALIENFSM VERIFICATION & BENCHMARKS PASSED!")))
+    0))
