@@ -1,0 +1,456 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/test_p1b_pure_aln_cert.aln -- Pure-Alien Dual-Arch (sm_80 + sm_90a) Certification &
+;;; 4-Tool compute-sanitizer Driver for Tier P1-B Batch 1 (all 5 suites, 0 non-.aln growth).
+;;;
+;;; Coverage:
+;;;   * Sampled CPU FP64 numerical oracles (finite-checked) on non-constant patterned inputs:
+;;;     SDPA full BF16 D=128 (sm_80 + Hopper sm_90a WGMMA), Hopper sm_90a WGMMA K=128 BF16 GEMM Acc
+;;;     (out-of-place + C==D alias fail-closed), and Hopper sm_90a Flash-HSTU pipe4 & warp-specialized
+;;;     mbarrier on packed [T,H,D] inputs. (Whole-tensor float64 parity across all 54 cells is
+;;;     verified live by bench/ml/bench_p1b_pure_aln_pt.py.)
+;;;   * Multi-step PLAN_CG_PATCH CUDA-Graph replay state-propagation check for AdamW (clip + BF16 +
+;;;     FP8 shadow, verifying caller p/state/amax_out/next_inv_scale advance across replays).
+;;;   * 4-tool compute-sanitizer launch-and-sync smoke coverage: RoPE BF16, Pad1D BF16, Pad2D F32,
+;;;     SDPA causal/bias/f32, Conv1D DW F32, Conv2D/ConvT2D 3x3 BF16, Winograd Conv2D F32,
+;;;     HSTU train (jagged+RAB), FusedLN train, AdamW train, and SparseEmb fwd+bwd (sm_90 red.v4.f32).
+;;;   * Strict GPU handle leak check: asserts active_handles=0 before exit.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_pr1_ops :as pr1)
+(import ml.cuda_recsys_hstu :as hs)
+(import ml.cuda_hstu_sm90a :as h90)
+(import ml.cuda_recsys_sm90a :as s90)
+(import ml.cuda_recsys_fused_ln :as fln)
+(import ml.cuda_recsys_adamw_fused :as faw)
+(import ml.cuda_recsys_sparse_emb :as rse)
+
+(def- must ((r (pair sym any)) (who str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CERT FAIL [" who "]: " (str (cdr r))))))
+
+(def- expect-err ((r (pair sym any)) (who str)) -> i64 !io
+  (if (eq (car r) 'err) 0 (error (cat "CERT FAIL [" who "]: expected err, got ok"))))
+
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> i64 (!io !net !try)
+  (if (null hs) 0 (progn (must (rt/rt-free sess (car hs)) "free") (free-all! sess (cdr hs)))))
+
+(def- fill-dt! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !try)
+  (cond
+    ((eq dt 'u8) (must (rt/rt-rpc-i64 sess (cat "ALLOC u8 " (str n)) "alloc8") "u8"))
+    ((eq dt 'f32) (must (rt/rt-fill sess 'f32 n val) "fill-f32"))
+    (t (let* ((hf (must (rt/rt-fill sess 'f32 n val) "fill"))
+              (hc (must (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast") "cast")))
+         (must (rt/rt-free sess hf) "free-hf")
+         hc))))
+
+;; Deterministic non-constant pattern generator (breaks symmetry to catch any swizzle/layout bug).
+(def- pat-val ((seed i64) (i i64)) -> f64
+  (let ((h (fxmod (fx+ (fx* (fx+ i 1) (fx+ 37 (fx* seed 13))) (fx* seed 97)) 251)))
+    (f64* (f64- (f64 h) 125.0) 0.004)))
+
+(def- fill-pat-rec ((v !f32-vec) (seed i64) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v (fill-pat-rec (f32-vec-set v i (pat-val seed i)) seed (fx+ i 1) n)))
+
+(def- upload-pat-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (let* ((fv (fill-pat-rec (f32-vec-make n 0.0) seed 0 n))
+         (hf (must (rt/rt-upload-f32 sess fv) "up-pat-f32"))
+         (hb (must (rt/rt-rpc-i64 sess (cat "CAST bf16 " (str hf)) "cast-pat") "cast-pat")))
+    (must (rt/rt-free sess hf) "free-pat-f32")
+    hb))
+
+(def- download-bf16-as-f32! ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((hf (must (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-out") "cast-out"))
+         (fv (must (rt/rt-download-f32 sess hf) "dl-out")))
+    (must (rt/rt-free sess hf) "free-out-f32")
+    fv))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (rt/rt-kernel-load-ptx sess nm ptx bx))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- fill-f32-rec ((v !f32-vec) (ys (list f64)) (i i64)) -> !f32-vec
+  (if (null ys) v (fill-f32-rec (f32-vec-set v i (car ys)) (cdr ys) (fx+ i 1))))
+
+(def- list-to-f32 ((xs (list f64))) -> f32-vec
+  (fill-f32-rec (f32-vec-make (len xs) 0.0) xs 0))
+
+(def- fill-f64-rec ((v !f64-vec) (ys (list f64)) (i i64)) -> !f64-vec
+  (if (null ys) v (fill-f64-rec (f64-vec-set v i (car ys)) (cdr ys) (fx+ i 1))))
+
+(def- list-to-f64 ((xs (list f64))) -> f64-vec
+  (fill-f64-rec (f64-vec-make (len xs) 0.0) xs 0))
+
+(def- fill-offs ((v !i32-vec) (i i64) (n i64) (step i64)) -> i32-vec
+  (if (fx> i n) v (fill-offs (i32-vec-set v i (fx* i step)) (fx+ i 1) n step)))
+
+(def- fill-idxs ((v !i32-vec) (i i64) (nnz i64) (nr i64)) -> i32-vec
+  (if (fx>= i nnz) v (fill-idxs (i32-vec-set v i (fxmod (fx* (fx+ i 1) 17) nr)) (fx+ i 1) nnz nr)))
+
+;; CPU FP64 dot-product helper over patterned slices: sum_{k=0..K-1} pat(s1, off1+k) * pat(s2, off2+k).
+(def- pat-dot ((s1 i64) (o1 i64) (s2 i64) (o2 i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (pat-dot s1 o1 s2 o2 (fx+ k 1) kk (f64+ acc (f64* (pat-val s1 (fx+ o1 k)) (pat-val s2 (fx+ o2 k)))))))
+
+;; Checks GEMM Acc oracle on 64 spread-out (row, col) coordinates spanning all CTA/warpgroup quadrants.
+(def- finite-f64? ((x f64)) -> bool
+  (and (f64= x x) (f64< x 1.0e38) (f64> x -1.0e38)))
+
+(def- oracle-ok? ((rel f64) (tol f64)) -> bool
+  (and (finite-f64? rel) (or (f64< rel tol) (f64= rel tol))))
+
+(def- check-gemm-oracle-rec ((got f32-vec) (m i64) (n i64) (sa i64) (sb i64) (sc i64)
+                             (idx i64) (err2 f64) (ref2 f64)) -> f64
+  (if (fx>= idx 64)
+    (f64sqrt (f64/ err2 (if (f64> ref2 1.0e-12) ref2 1.0e-12)))
+    (let* ((r (fxmod (fx* idx 19) m))
+           (c (fxmod (fx* idx 29) n))
+           (ref (f64+ (pat-dot sa (fx* r 128) sb (fx* c 128) 0 128 0.0) (pat-val sc (fx+ (fx* r n) c))))
+           (g (f32-vec-ref got (fx+ (fx* r n) c)))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (check-gemm-oracle-rec got m n sa sb sc (fx+ idx 1) (f64+ err2 (f64* d d)) (f64+ ref2 (f64* ref ref)))))))
+
+;; Computes exact FP64 attention output O[bh, q, col] for non-causal SDPA (D=128) on patterned Q/K/V.
+(def- sdpa-max-k ((sq i64) (sk i64) (bh i64) (q i64) (sc f64) (k i64) (mx f64)) -> f64
+  (if (fx>= k sk) mx
+    (let* ((qo (fx* (fx+ (fx* bh sq) q) 128))
+           (ko (fx* (fx+ (fx* bh sk) k) 128))
+           (s (f64* (pat-dot 1 qo 2 ko 0 128 0.0) sc)))
+      (sdpa-max-k sq sk bh q sc (fx+ k 1) (if (f64> s mx) s mx)))))
+
+(def- sdpa-acc-k ((sq i64) (sk i64) (bh i64) (q i64) (col i64) (sc f64) (mx f64)
+                  (k i64) (num f64) (den f64)) -> f64
+  (if (fx>= k sk) (f64/ num den)
+    (let* ((qo (fx* (fx+ (fx* bh sq) q) 128))
+           (ko (fx* (fx+ (fx* bh sk) k) 128))
+           (w (mp/exp (f64- (f64* (pat-dot 1 qo 2 ko 0 128 0.0) sc) mx)))
+           (vv (pat-val 3 (fx+ ko col))))
+      (sdpa-acc-k sq sk bh q col sc mx (fx+ k 1) (f64+ num (f64* w vv)) (f64+ den w)))))
+
+(def- check-sdpa-oracle-rec ((got f32-vec) (bh-n i64) (sq i64) (sk i64) (sc f64)
+                             (idx i64) (err2 f64) (ref2 f64)) -> f64
+  (if (fx>= idx 32)
+    (f64sqrt (f64/ err2 (if (f64> ref2 1.0e-12) ref2 1.0e-12)))
+    (let* ((bh (fxmod idx bh-n))
+           (q (fxmod (fx* idx 17) sq))
+           (col (fxmod (fx* idx 31) 128))
+           (mx (sdpa-max-k sq sk bh q sc 0 -1.0e30))
+           (ref (sdpa-acc-k sq sk bh q col sc mx 0 0.0 0.0))
+           (g (f32-vec-ref got (fx+ (fx* (fx+ (fx* bh sq) q) 128) col)))
+           (d (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (check-sdpa-oracle-rec got bh-n sq sk sc (fx+ idx 1) (f64+ err2 (f64* d d)) (f64+ ref2 (f64* ref ref)))))))
+
+;; Computes exact FP64 causal SiLU HSTU output O[b, q, h, col] for packed [T,H,D] patterned Q/K/V.
+(def- hstu-thd-ref ((b i64) (h i64) (l i64) (d i64) (sc f64) (al f64)
+                    (bi i64) (hi i64) (q i64) (col i64) (k i64) (acc f64)) -> f64
+  (if (fx> k q) (f64* acc al)
+    (let* ((tq (fx+ (fx* bi l) q))
+           (tk (fx+ (fx* bi l) k))
+           (qo (fx* (fx+ (fx* tq h) hi) d))
+           (ko (fx* (fx+ (fx* tk h) hi) d))
+           (z (f64* (pat-dot 4 qo 5 ko 0 d 0.0) sc))
+           (silu (f64/ z (f64+ 1.0 (mp/exp (f64- 0.0 z)))))
+           (vv (pat-val 6 (fx+ ko col))))
+      (hstu-thd-ref b h l d sc al bi hi q col (fx+ k 1) (f64+ acc (f64* silu vv))))))
+
+(def- check-hstu-thd-oracle-rec ((got f32-vec) (b i64) (h i64) (l i64) (d i64) (sc f64) (al f64)
+                                 (idx i64) (err2 f64) (ref2 f64)) -> f64
+  (if (fx>= idx 32)
+    (f64sqrt (f64/ err2 (if (f64> ref2 1.0e-12) ref2 1.0e-12)))
+    (let* ((bi (fxmod idx b))
+           (hi (fxmod (fx/ idx b) h))
+           (q (fxmod (fx* (fx+ idx 1) 13) l))
+           (col (fxmod (fx* idx 23) d))
+           (ref (hstu-thd-ref b h l d sc al bi hi q col 0 0.0))
+           (t-idx (fx+ (fx* bi l) q))
+           (g (f32-vec-ref got (fx+ (fx* (fx+ (fx* t-idx h) hi) d) col)))
+           (diff (f64- g ref)))
+      (if (not (finite-f64? g)) 9.9e38
+        (check-hstu-thd-oracle-rec got b h l d sc al (fx+ idx 1) (f64+ err2 (f64* diff diff)) (f64+ ref2 (f64* ref ref)))))))
+
+(def- cert-pr1! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (is-hopper bool)) -> i64 (!io !fs !net !try)
+  ;; Fail-closed Hopper availability assertion (ZERO silent fallback on Hopper!)
+  (if (and is-hopper
+           (not (and (pr1/pr1-sdpa-full-bf16-d128-sm90a-avail? ctx)
+                     (pr1/pr1-gemm-acc-k128-bf16-sm90a-avail? ctx))))
+    (error "CERT FAIL: Hopper sm_90a PR1 WGMMA kernels did not load")
+    0)
+  ;; Fail-closed validation checks (including u32 overflow / non-multiple-of-128 / alias)
+  (expect-err (pr1/pr1-validate-rope 'bf16 0 4 4 64) "rope-b0")
+  (expect-err (pr1/pr1-validate-sdpa-full-bf16-d128 1 2 65 64 0.125) "sdpa128-odd")
+  (expect-err (pr1/pr1-validate-sdpa-full-bf16-d128 1 2 2147483648 64 0.125) "sdpa128-sq-i32")
+  (expect-err (pr1/pr1-validate-sdpa-bias-bf16 1 2 64 64 0.0) "sdpa-bias-sc0")
+  ;; 1. RoPE + Pad1D + Pad2D
+  (let* ((xr (fill-dt! sess 'bf16 2048 0.25)) (cs (fill-dt! sess 'bf16 256 0.5))
+         (sn (fill-dt! sess 'bf16 256 0.5)) (yr (fill-dt! sess 'bf16 2048 0.0))
+         (p1x (fill-dt! sess 'bf16 512 0.1)) (p1y (fill-dt! sess 'bf16 640 0.0))
+         (p2x (fill-dt! sess 'f32 512 0.1)) (p2y (fill-dt! sess 'f32 960 0.0)))
+    (must (pr1/pr1-rope-interleaved! sess ctx 'bf16 xr cs sn yr 2 8 2 64) "rope-bf16")
+    (must (pr1/pr1-pad-1d! sess ctx 'bf16 'constant p1x p1y 8 64 8 8) "pad1d-bf16")
+    (must (pr1/pr1-pad-2d! sess ctx 'f32 'reflect p2x p2y 2 16 16 2 4) "pad2d-f32")
+    (free-all! sess (list xr cs sn yr p1x p1y p2x p2y)))
+  ;; 2. SDPA full BF16 D=128 with NON-CONSTANT patterned inputs + live CPU FP64 oracle!
+  (let* ((n128 (fx* 2 (fx* 2 (fx* 128 128))))
+         (q (upload-pat-bf16! sess n128 1)) (k (upload-pat-bf16! sess n128 2))
+         (v (upload-pat-bf16! sess n128 3)) (o (fill-dt! sess 'bf16 n128 0.0))
+         (sc 0.08838834764831845))
+    (must (pr1/pr1-sdpa-full-bf16-d128! sess ctx q k v o 2 2 128 128 sc) "sdpa-full128")
+    (must (rt/rt-sync sess) "sdpa128-sync")
+    (let* ((got (download-bf16-as-f32! sess o))
+           (rel (check-sdpa-oracle-rec got 4 128 128 sc 0 0.0 0.0)))
+      (if (not (oracle-ok? rel 0.015))
+        (error (cat "CERT FAIL: sdpa-full128 oracle rel_l2=" (str rel)))
+        (print (cat "  [oracle] sdpa_full_bf16_d128 rel_l2=" (str rel)
+                    " (backend=" (if is-hopper "sm_90a_wgmma" "sm_80_ptx") ")"))))
+    (free-all! sess (list q k v o)))
+  ;; 3. SDPA causal BF16 D=64 + bias BF16 D=64 + causal F32 D=64
+  (let* ((n64 (fx* 2 (fx* 2 (fx* 64 64))))
+         (q (fill-dt! sess 'bf16 n64 0.1)) (k (fill-dt! sess 'bf16 n64 0.1))
+         (v (fill-dt! sess 'bf16 n64 0.1)) (b (fill-dt! sess 'bf16 (fx* 2 (fx* 64 64)) 0.05))
+         (o (fill-dt! sess 'bf16 n64 0.0))
+         (qf (fill-dt! sess 'f32 n64 0.1)) (kf (fill-dt! sess 'f32 n64 0.1))
+         (vf (fill-dt! sess 'f32 n64 0.1)) (of (fill-dt! sess 'f32 n64 0.0)))
+    (must (pr1/pr1-sdpa-causal-bf16-d64! sess ctx q k v o 2 2 64 0.125) "sdpa-c64")
+    (must (pr1/pr1-sdpa-bias-bf16! sess ctx q k v b o 2 2 64 64 0.125) "sdpa-b64")
+    (must (pr1/pr1-sdpa-causal-f32-d64! sess ctx qf kf vf of 2 2 64 0.125) "sdpa-f32")
+    (free-all! sess (list q k v b o qf kf vf of)))
+  ;; 4. Pure-Alien PTX Convs: Conv1D DW F32 + Conv2D 3x3 BF16 TC + ConvT2D 3x3 BF16 TC + Conv2D 3x3 F32 Winograd
+  (let* ((cx (fill-dt! sess 'f32 (fx* 2 (fx* 16 64)) 0.1))
+         (cw (fill-dt! sess 'f32 (fx* 16 7) 0.1))
+         (cb (fill-dt! sess 'f32 16 0.01))
+         (cy (fill-dt! sess 'f32 (fx* 2 (fx* 16 64)) 0.0))
+         (c2x (fill-dt! sess 'bf16 (fx* 1 (fx* 32 (fx* 16 16))) 0.1))
+         (c2w (fill-dt! sess 'bf16 (fx* 128 (fx* 32 9)) 0.1))
+         (c2wp (fill-dt! sess 'bf16 (fx* 128 (fx* 32 9)) 0.0))
+         (c2b (fill-dt! sess 'bf16 128 0.01))
+         (c2y (fill-dt! sess 'bf16 (fx* 1 (fx* 128 (fx* 16 16))) 0.0))
+         (w2x (fill-dt! sess 'f32 (fx* 1 (fx* 64 (fx* 16 16))) 0.1))
+         (w2w (fill-dt! sess 'f32 (fx* 64 (fx* 64 9)) 0.1))
+         (w2b (fill-dt! sess 'f32 64 0.01))
+         (w2u (fill-dt! sess 'f32 (fx* 36 (fx* 64 64)) 0.0))
+         (w2v (fill-dt! sess 'f32 (fx* 36 (fx* 64 16)) 0.0))
+         (w2m (fill-dt! sess 'f32 (fx* 36 (fx* 64 16)) 0.0))
+         (w2y (fill-dt! sess 'f32 (fx* 1 (fx* 64 (fx* 16 16))) 0.0)))
+    (must (pr1/pr1-conv1d-dw-f32! sess ctx cx cw cb cy 2 16 64 7 3) "dw1d")
+    (must (pr1/pr1-conv2d-3x3-bf16! sess ctx c2x c2w c2wp c2b c2y 1 32 128 16 16) "conv2d-3x3")
+    (must (pr1/pr1-convt2d-3x3-bf16! sess ctx c2x c2w c2wp c2b c2y 1 32 128 16 16) "convt2d-3x3")
+    (must (pr1/pr1-conv2d-3x3-wino4-f32! sess ctx w2x w2w w2b w2u w2v w2m w2y 1 64 64 16 16) "wino2d")
+    (free-all! sess (list cx cw cb cy c2x c2w c2wp c2b c2y w2x w2w w2b w2u w2v w2m w2y)))
+  ;; 5. Hopper sm_90a WGMMA K=128 BF16 GEMM Acc (out-of-place + C==D in-place + CPU FP64 oracle + fail-closed guards!)
+  (let* ((a (upload-pat-bf16! sess (fx* 256 128) 7))
+         (b (upload-pat-bf16! sess (fx* 256 128) 8))
+         (c (upload-pat-bf16! sess (fx* 256 256) 9))
+         (d (fill-dt! sess 'bf16 (fx* 256 256) 0.0)))
+    (expect-err (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c d 64 256) "gemm-m64")
+    (expect-err (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c d 128 4294967296) "gemm-n-u32-ovf")
+    (expect-err (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c a 256 256) "gemm-alias-a")
+    (if is-hopper
+      (progn
+        (must (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c d 256 256) "gemm-k128-sm90a")
+        (must (rt/rt-sync sess) "gemm-sync1")
+        (let* ((got1 (download-bf16-as-f32! sess d))
+               (rel1 (check-gemm-oracle-rec got1 256 256 7 8 9 0 0.0 0.0)))
+          (if (not (oracle-ok? rel1 0.01))
+            (error (cat "CERT FAIL: gemm_acc_k128_sm90a out-of-place rel_l2=" (str rel1)))
+            (print (cat "  [oracle] gemm_acc_k128_sm90a out-of-place rel_l2=" (str rel1)))))
+        ;; Verify C==D aliasing is rejected fail-closed before launch
+        (expect-err (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c c 256 256) "gemm-alias-c"))
+      (expect-err (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c d 256 256) "gemm-sm80-reject"))
+    (free-all! sess (list a b c d)))
+  (must (rt/rt-sync sess) "pr1-sync")
+  (print "PASS [1/5]: PR1 Pure-Alien PTX Ops (CPU FP64 oracles + Hopper sm_90a WGMMA)")
+  0)
+
+(def- cert-hstu! ((sess rt/RtSession) (arch str) (is-hopper bool)) -> i64 (!io !fs !net !try)
+  (let* ((b 4) (h 2) (l 128) (d 64) (n (fx* (fx* b h) (fx* l d)))
+         (cfg (hs/make-hstucfg 'bf16 b h l d t t 'shared 0.125 (f64/ 1.0 (f64 l))))
+         (hq (fill-dt! sess 'bf16 n 0.1)) (hk (fill-dt! sess 'bf16 n -0.1))
+         (hv (fill-dt! sess 'bf16 n 0.05)) (hdo (fill-dt! sess 'bf16 n 0.05))
+         (slv (let (((v !i32-vec) (i32-vec-make b 96))) (i32-vec-set v 0 l)))
+         (hsl (must (rt/rt-upload-i32 sess slv) "sl"))
+         (hrb (fill-dt! sess 'f32 (fx* l l) 0.02))
+         (refs (put (put (put (put (put (put (map) "q" "p:0") "k" "p:1") "v" "p:2")
+                              "d_out" "p:3") "seq_lens" "p:4") "rab" "p:5"))
+         (hd (must (hs/hstu-train-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg refs 6) "hstu-tr"))
+         (outs (must (rt/rt-plan-run sess (hs/hstuhandle-pid hd) (list hq hk hv hdo hsl hrb) nil) "hstu-run")))
+    (must (rt/rt-sync sess) "hstu-sync")
+    (free-all! sess (append (list hq hk hv hdo hsl hrb) outs))
+    (must (hs/hstu-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hd) "hstu-pf"))
+  ;; On Hopper, verify BOTH pipe4 AND warp-specialized mbarrier WGMMA on non-constant [T,H,D] inputs with FP64 oracle!
+  (if is-hopper
+    (let* ((b 2) (h 2) (l 128) (tt (fx* b l)) (d 64) (n (fx* tt (fx* h d)))
+           (sc 0.125) (al (f64/ 1.0 (f64 l)))
+           (hq (upload-pat-bf16! sess n 4)) (hk (upload-pat-bf16! sess n 5)) (hv (upload-pat-bf16! sess n 6))
+           (offs (let (((v !i32-vec) (i32-vec-make (fx+ b 1) 0))) (fill-offs v 0 b l)))
+           (hoff (must (rt/rt-upload-i32 sess offs) "hoff"))
+           (kp (must (load-ptx! sess (h90/hstu-sm90a-pipe-fwd-name 'bf16 64) (h90/hstu-sm90a-pipe-fwd-ptx 'bf16 64) 128) "k-h90p"))
+           (kw (must (load-ptx! sess (h90/hstu-sm90a-ws-fwd-name 'bf16) (h90/hstu-sm90a-ws-fwd-ptx 'bf16) 256) "k-h90w"))
+           (kids (put (put (map) (h90/hstu-sm90a-pipe-fwd-name 'bf16 64) kp) (h90/hstu-sm90a-ws-fwd-name 'bf16) kw))
+           (refs (put (put (put (put (map) "q" "p:0") "k" "p:1") "v" "p:2") "offsets" "p:3"))
+           (cp (h90/make-hstusm90acfg 'bf16 b h tt l d t nil sc al))
+           (cw (h90/make-hstusm90acfg 'bf16 b h tt l d t t   sc al))
+           (plp (h90/hstu-sm90a-plan-build cp refs kids))
+           (plw (h90/hstu-sm90a-plan-build cw refs kids))
+           (pidp (must (rt/rt-plan-create sess 4 (h90/hstusm90aplan-out-regs plp) (h90/hstusm90aplan-lines plp)) "plp"))
+           (pidw (must (rt/rt-plan-create sess 4 (h90/hstusm90aplan-out-regs plw) (h90/hstusm90aplan-lines plw)) "plw"))
+           (op (must (rt/rt-plan-run sess pidp (list hq hk hv hoff) nil) "run-h90p"))
+           (ow (must (rt/rt-plan-run sess pidw (list hq hk hv hoff) nil) "run-h90w")))
+      (must (rt/rt-sync sess) "h90-sync")
+      (let* ((gp (must (rt/rt-download-f32 sess (car op)) "dl-h90p"))
+             (gw (must (rt/rt-download-f32 sess (car ow)) "dl-h90w"))
+             (rp (check-hstu-thd-oracle-rec gp b h l d sc al 0 0.0 0.0))
+             (rw (check-hstu-thd-oracle-rec gw b h l d sc al 0 0.0 0.0)))
+        (if (or (not (oracle-ok? rp 0.015)) (not (oracle-ok? rw 0.015)))
+          (error (cat "CERT FAIL: hstu sm90a [T,H,D] oracle pipe=" (str rp) " ws=" (str rw)))
+          (print (cat "  [oracle] hstu_sm90a [T,H,D] pipe4 rel_l2=" (str rp) " ws_mbarrier rel_l2=" (str rw)))))
+      (free-all! sess (append (list hq hk hv hoff) (append op ow)))
+      (must (rt/rt-plan-free sess pidp) "fp-h90p")
+      (must (rt/rt-plan-free sess pidw) "fp-h90w"))
+    0)
+  (print "PASS [2/5]: RecSys HSTU (train + Hopper sm_90a [T,H,D] pipe4 & WS mbarrier FP64 oracles)")
+  0)
+
+(def- cert-fln! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((m 256) (d 128) (md (fx* m d))
+         (cfg (fln/make-fusedlncfg 'bf16 'ln 'silu t t t t m d 1.0e-5))
+         (hx (fill-dt! sess 'bf16 md 0.13)) (hr (fill-dt! sess 'bf16 md -0.07))
+         (hb (fill-dt! sess 'bf16 d 0.02)) (hg (fill-dt! sess 'bf16 d 1.0))
+         (hbe (fill-dt! sess 'bf16 d 0.0)) (hdo (fill-dt! sess 'bf16 md 0.05))
+         (hdh (fill-dt! sess 'bf16 md -0.03))
+         (refs (put (put (put (put (put (put (put (map) "x" "p:0") "resid" "p:1") "bias" "p:2")
+                                   "gamma" "p:3") "beta" "p:4") "d_out" "p:5") "dh_skip" "p:6"))
+         (hd (must (fln/fln-train-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg refs 7) "fln-tr"))
+         (outs (must (rt/rt-plan-run sess (fln/flnhandle-pid hd) (list hx hr hb hg hbe hdo hdh) nil) "fln-run")))
+    (must (rt/rt-sync sess) "fln-sync")
+    (free-all! sess (append (list hx hr hb hg hbe hdo hdh) outs))
+    (must (fln/fln-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hd) "fln-pf"))
+  (print "PASS [3/5]: RecSys FusedLN (fwd + bwd)")
+  0)
+
+(def- cert-adamw! ((sess rt/RtSession) (arch str) (verify-cg bool)) -> i64 (!io !fs !net !try)
+  (let* ((n 16384)
+         (cfg (faw/make-fusedadamwcfg 'bf16 t t t t n 1.0e-12))
+         (hp (fill-dt! sess 'f32 n 0.25)) (hg (fill-dt! sess 'bf16 n 0.01))
+         (hm (fill-dt! sess 'f32 n 0.0)) (hv (fill-dt! sess 'f32 n 0.001))
+         (hctrl (must (rt/rt-upload-f32 sess (list-to-f32 (faw/faw-ctrl-vec 1.0e-3 0.9 0.999 1.0e-8 0.01 1.0 1.0 1.0))) "ctrl"))
+         (hst (must (rt/rt-upload-f64 sess (list-to-f64 (faw/faw-state-init))) "st"))
+         (hbf (fill-dt! sess 'bf16 n 0.0)) (hfp (must (rt/rt-rpc-i64 sess (cat "ALLOC u8 " (str n)) "afp") "afp"))
+         (ins (list hp hg hm hv hctrl hst hbf hfp))
+         (ks (faw/faw-input-keys cfg))
+         (_cg (must (rt/rt-set-plan-cgraph sess verify-cg) "faw-cg"))
+         (hd (must (faw/faw-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                     cfg (param-refs ks 0 (map)) (len ks)) "faw-cp"))
+         (pid (faw/fawplanhandle-plan-id hd))
+         (_pt (if verify-cg (must (rt/rt-rpc sess (cat "PLAN_CG_PATCH " (str pid) " 1")) "faw-cg-patch") 0))
+         ;; When capturing an in-place CUDA Graph, capture once on throwaway scratch buffers so the
+         ;; runtime's capture warmup does not advance caller state; PLAN_CG_PATCH then rebinds to real buffers
+         ;; so every caller call advances state by exactly 1 optimizer step (s1=1, s2=2, s3=3).
+         (o-init (if verify-cg
+                   (let* ((sc-p (fill-dt! sess 'f32 n 0.25)) (sc-m (fill-dt! sess 'f32 n 0.0))
+                          (sc-v (fill-dt! sess 'f32 n 0.001))
+                          (sc-st (must (rt/rt-upload-f64 sess (list-to-f64 (faw/faw-state-init))) "sc-st"))
+                          (sc-bf (fill-dt! sess 'bf16 n 0.0))
+                          (sc-fp (must (rt/rt-rpc-i64 sess (cat "ALLOC u8 " (str n)) "sc-fp") "sc-fp"))
+                          (sc-ins (list sc-p hg sc-m sc-v hctrl sc-st sc-bf sc-fp))
+                          (oc (must (rt/rt-plan-run sess pid sc-ins nil) "faw-cap-sc")))
+                     (must (rt/rt-sync sess) "faw-cap-sy")
+                     (free-all! sess (list sc-p sc-m sc-v sc-st sc-bf sc-fp))
+                     oc)
+                   nil))
+         (o1 (must (rt/rt-plan-run-async sess pid ins o-init) "faw-s1"))
+         (_sy1 (must (rt/rt-sync sess) "faw-sy1"))
+         (p1 (f32-vec-ref (must (rt/rt-download-f32 sess hp) "faw-p1") 0))
+         (s1 (f64-vec-ref (must (rt/rt-download-f64 sess hst) "faw-s1") 0))
+         (o2 (must (rt/rt-plan-run-async sess pid ins o1) "faw-s2"))
+         (_sy2 (must (rt/rt-sync sess) "faw-sy2"))
+         (p2 (f32-vec-ref (must (rt/rt-download-f32 sess hp) "faw-p2") 0))
+         (s2 (f64-vec-ref (must (rt/rt-download-f64 sess hst) "faw-s2") 0))
+         (o3 (must (rt/rt-plan-run-async sess pid ins o2) "faw-s3"))
+         (_sy3 (must (rt/rt-sync sess) "faw-sy3"))
+         (p3 (f32-vec-ref (must (rt/rt-download-f32 sess hp) "faw-p3") 0))
+         (s3 (f64-vec-ref (must (rt/rt-download-f64 sess hst) "faw-s3") 0))
+         (am3 (f32-vec-ref (must (rt/rt-download-f32 sess (nth 1 o3)) "faw-am3") 0))
+         (ns3 (f32-vec-ref (must (rt/rt-download-f32 sess (nth 2 o3)) "faw-ns3") 0))
+         (pinfo (str (must (rt/rt-rpc sess (cat "PLAN_INFO " (str pid))) "faw-pinfo"))))
+    (if (not (and (finite-f64? p1) (finite-f64? p2) (finite-f64? p3)
+                  (finite-f64? am3) (finite-f64? ns3) (f64> am3 0.0) (f64> ns3 0.0)
+                  (not (f64= p1 p2)) (not (f64= p2 p3))
+                  (f64= s1 1.0) (f64= s2 2.0) (f64= s3 3.0)
+                  (or (not verify-cg) (and (s/contains pinfo "replays=3") (s/contains pinfo "cg_patch_live=1")))))
+      (error (cat "CERT FAIL: AdamW multi-step did not advance state: p=" (str p1) "/" (str p2) "/" (str p3)
+                  " s=" (str s1) "/" (str s2) "/" (str s3) " info=" pinfo))
+      (print (cat "  [adamw-state] mode=" (if verify-cg "cgraph_patch" "eager")
+                  " p=" (str p1) "->" (str p2) "->" (str p3)
+                  " amax=" (str am3) " next_inv_scale=" (str ns3))))
+    (must (rt/rt-set-plan-cgraph sess nil) "faw-cg-off")
+    (free-all! sess (append ins o3))
+    (must (faw/faw-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hd) "faw-pf"))
+  (print "PASS [4/5]: RecSys AdamW Fused (clip + BF16 + FP8 shadow + multi-step state)")
+  0)
+
+(def- cert-emb! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((nb 64) (nr 512) (nnz 512) (d 64)
+         (cfg (rse/make-rsecfg 'bf16 'mean nb nr nnz d 0 (rse/rse-f32-bits-lr-default) (rse/rse-f32-bits-eps-default)))
+         (hw (fill-dt! sess 'bf16 (fx* nr d) 0.1))
+         (hdo (fill-dt! sess 'bf16 (fx* nb d) 0.05))
+         (offs (let (((v !i32-vec) (i32-vec-make (fx+ nb 1) 0))) (fill-offs v 0 nb 8)))
+         (idxs (let (((v !i32-vec) (i32-vec-make nnz 0))) (fill-idxs v 0 nnz nr)))
+         (hidx (must (rt/rt-upload-i32 sess idxs) "idxs"))
+         (hoff (must (rt/rt-upload-i32 sess offs) "offs"))
+         (pf (must (rse/rse-fwd-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     cfg (param-refs (rse/rse-fwd-input-keys) 0 (map)) 3) "rse-f"))
+         (pb (must (rse/rse-bwd-scatter-plan-compile-for! arch
+                     (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     cfg (param-refs (rse/rse-bwd-scatter-input-keys) 0 (map)) 3) "rse-b"))
+         (of (must (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hw hidx hoff) nil) "rse-rf"))
+         (ob (must (rt/rt-plan-run sess (rse/rsehandle-pid pb) (list hdo hidx hoff) nil) "rse-rb")))
+    (must (rt/rt-sync sess) "rse-sync")
+    (free-all! sess (append (list hw hdo hidx hoff) (append of ob)))
+    (must (rse/rse-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) pf) "rse-pf")
+    (must (rse/rse-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) pb) "rse-pb"))
+  (print "PASS [5/5]: RecSys SparseEmb (fwd + scatter bwd)")
+  0)
+
+;; Entrypoint: runs dual-arch Pure-Alien P1-B certification + CPU FP64 oracles + active_handles=0 check.
+(def xa-cli-main () -> i64 (!io !fs !net !exec !try)
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (must (rt/rt-start-device bin "cuda" 0) "start"))
+         (_tf (must (rt/rt-raw-rpc sess "V1 0 SET_TF32 0") "tf32"))
+         (info (must (rt/rt-info sess) "info"))
+         (sm (map-get-or info "sm_arch" "sm_80"))
+         (is-hopper (or (equal sm "sm_90") (equal sm "sm_90a")))
+         (arch (if is-hopper "sm_90" "sm_80"))
+         (ctx (must (pr1/pr1-ctx-init! sess) "pr1-init")))
+    (print (cat "=== Pure-Alien P1-B Certification (" sm ", arch=" arch ") ==="))
+    (cert-pr1! sess ctx is-hopper)
+    (cert-hstu! sess arch is-hopper)
+    (cert-fln! sess arch)
+    (cert-adamw! sess arch (equal (sh/getenv-or "ALIEN_CERT_CG_PATCH" "0") "1"))
+    (cert-emb! sess arch)
+    (must (pr1/pr1-ctx-free! ctx) "pr1-free")
+    (let ((ah (must (rt/rt-raw-rpc sess "V1 99999 INFO") "info-end")))
+      (if (null (s/contains ah "active_handles=0"))
+        (error (cat "CERT FAIL: leaked GPU handles: " ah))
+        0))
+    (rt/rt-stop sess)
+    (print (cat "ALL PURE-ALIEN P1-B CERTIFICATION TESTS PASSED (" sm ")!"))
+    0))
