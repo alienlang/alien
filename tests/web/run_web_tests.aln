@@ -240,23 +240,32 @@
              nil root 180)
         counts))))
 
-;; Missing Node skips three entire suites; other skips are reported by the child tests.
-(def- run-node ((root str) (timeout str) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
+;; Missing Node skips three (fast) or four (full) entire suites; other skips are reported by child tests.
+(def- run-node ((root str) (timeout str) (full bool) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
   (let* ((override (sh/getenv "NODE_BIN"))
          (node (if (null override) (sh/which "node") override)))
     (cond
       ((null node)
        (print "[SKIP] slice_w_host_test.mjs: node not found")
-       (print "[SKIP] browser_e2e_test.mjs: node not found")
+       (print "[SKIP] browser_e2e_test.aln: node not found")
+       (if full (print "[SKIP] alienpic_e2e_test.aln: node not found") nil)
        (print "[SKIP] wasm_rpc_e2e.aln: node not found")
-       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) 3) (at counts 3)))
+       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) (if full 4 3)) (at counts 3)))
       ((not (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node)))
        (print "[FAIL] NODE_BIN must name an executable at an absolute path")
        (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) (at counts 3)))
       (t
-       (let* ((jobs (list
+       (let* ((nenv (list (cons "NODE_BIN" node)))
+              (base (list
                       (vec (vec "slice_w_host_test.mjs" " passed, 0 failed,") (list node "tests/web/slice_w_host_test.mjs") nil root 90)
-                      (vec (vec "browser_e2e_test.mjs" " passed, 0 failed,") (list node "tests/web/browser_e2e_test.mjs") nil root 180)))
+                      (vec (vec "browser_e2e_test.aln" " passed, 0 failed,")
+                           (list (sh/path-join root "build/alien") "--acr" "-O2" "--lib-dir" "lib"
+                                 "--file" "tests/web/browser_e2e_test.aln" "--run" "xa-cli-main")
+                           nenv root 180)))
+              (ap-job (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")
+                           (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/alienpic_e2e_test.aln")
+                           nenv root 240))
+              (jobs (if full (append base (list ap-job)) base))
               (next (run-serial timeout jobs counts))
               (sleep (sh/which "sleep")))
          (if (null sleep)
@@ -274,7 +283,7 @@
                  (report-results (sh/run-parallel workers (pure-jobs root)) initial)))
          (acr (run-serial timeout (acr-jobs root) pure))
          (native (if full (run-serial timeout (full-jobs root) acr) acr))
-         (counts (run-node root timeout native))
+         (counts (run-node root timeout full native))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
     (print (cat "AlienWeb: " (str (at counts 0)) " suites passed, " (str (at counts 1)) " failed, "
                 (str (at counts 2)) " skipped; " (str (at counts 3)) " checks skipped (" (str ms) " ms)"))
