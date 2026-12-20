@@ -1,5 +1,5 @@
 /* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin /dev/kvm ioctl/mmap/signal boundary
- * for desktop_hw_vmm_main.aln (CLI, ELF64, vTPM 2.0/NV/floor & interactive FSM live in Pure Alien). */
+ * for desktop_hw_vmm_main.aln (CLI, ELF64, GPU/Input/Blk/FloorPort/vTPM MMIO & interactive FSM live in Pure Alien). */
 #include "desktop_hw_vmm_internal.h"
 
 #include <errno.h>
@@ -23,19 +23,20 @@ typedef struct {
     int kvm_fd, vm_fd, vcpu_fd, run_sz;
     struct kvm_run *run;
     uint8_t *ram;
-    GpuState gpu;
-    KsState ks;
-    TpmCrbState tpm;
-    BlkState blk;
     InteractiveState is;
     sigset_t alrm_set;
-    int ev_idx;
     int eintr_test_armed;
-    int started;
-    uint32_t vmm_clock_ms;
     uint64_t t0_ns;
     uint64_t deadline_ns;
+    uint64_t mmio_addr;
+    int mmio_is_write;
+    uint32_t mmio_val;
 } DhwVmmCtx;
+
+_Static_assert(DHW_BOOTINFO_GPA == 0x8000u && DHW_BOOTINFO_MAGIC == 0x414F4857u &&
+               sizeof(DhwBootInfo) == 24u && DHW_PML4_GPA == 0x10000u &&
+               DHW_PDPT_GPA == 0x11000u && DHW_PD_GPA == 0x12000u,
+               "DhwBootInfo and bootstrap page-table GPAs must match desktop_hw_vmm_cli.aln");
 
 DhwVmmCtx *dhw_ctx_new(void) {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -44,12 +45,7 @@ DhwVmmCtx *dhw_ctx_new(void) {
     ctx->kvm_fd = ctx->vm_fd = ctx->vcpu_fd = -1;
     ctx->run = MAP_FAILED;
     ctx->ram = MAP_FAILED;
-    ctx->blk.dirfd = -1;
-    ctx->ks.cur_wctr = 1u;
-    ctx->tpm.tpm_idle = 1u;
     ctx->o.kvm_dev = "/dev/kvm";
-    ctx->o.scenario = DHW_SCEN_A;
-    ctx->o.quiet_ms = 400u;
     ctx->o.timeout_sec = 15;
     ctx->o.ptr_auth = 1;
     return ctx;
@@ -64,10 +60,6 @@ int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
     switch (field) {
     case 0:  ctx->o.kernel_path = cp; return 0;
     case 1:  ctx->o.kvm_dev = cp; return 0;
-    case 5:  ctx->o.blk_image_file = cp; return 0;
-    case 6:  ctx->o.scanout_ppm = cp; return 0;
-    case 7:  ctx->o.lock_ppm = cp; return 0;
-    case 8:  ctx->o.unlock_ppm = cp; return 0;
     case 9:  ctx->o.interactive_sock = cp; return 0;
     case 10: ctx->o.snap_dir = cp; return 0;
     case 11: ctx->o.input_script = cp; return 0;
@@ -78,23 +70,11 @@ int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
 void dhw_opts_set_u32(DhwVmmCtx *ctx, int field, uint32_t v) {
     if (!ctx) return;
     switch (field) {
-    case 0:  ctx->o.scenario = v; break;
-    case 1:  ctx->o.quiet_ms = v; break;
-    case 2:  ctx->o.sealed_wctr = v; break;
-    case 3:  ctx->o.blk_op = v; break;
-    case 4:  ctx->o.interactive_flags |= v; break;
     case 5:  ctx->o.timeout_sec = (int)v; break;
     case 9:  ctx->o.ptr_auth = (int)v; break;
     case 10: ctx->o.test_eintr_before_entry = (int)v; break;
     default: break;
     }
-}
-
-int dhw_opts_add_event(DhwVmmCtx *ctx, uint32_t type, uint32_t code, uint32_t val, uint32_t time_ms) {
-    if (!ctx || ctx->o.ev_count >= MAX_EVENTS) return -1;
-    if (ctx->o.ev_count > 0 && time_ms < ctx->o.events[ctx->o.ev_count - 1].time_ms) return -1;
-    ctx->o.events[ctx->o.ev_count++] = (InpEvent){type, code, val, time_ms, 0u, 0u};
-    return 0;
 }
 
 int dhw_vmm_open_kvm(DhwVmmCtx *ctx) {
@@ -112,32 +92,15 @@ int dhw_vmm_open_kvm(DhwVmmCtx *ctx) {
 
 uint8_t *dhw_vmm_ram_ptr(DhwVmmCtx *ctx) { return ctx ? ctx->ram : NULL; }
 InteractiveState *dhw_vmm_is_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->is : NULL; }
-GpuState *dhw_vmm_gpu_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->gpu : NULL; }
-uint8_t *dhw_tpm_data_buf(DhwVmmCtx *ctx) { return ctx ? ctx->tpm.data_buf : NULL; }
-uint32_t dhw_tpm_get_flags(const DhwVmmCtx *ctx) {
-    return ctx ? ((ctx->tpm.loc_assigned ? 1u : 0u) | (ctx->tpm.cmd_ready ? 2u : 0u)) : 0u;
-}
-void dhw_tpm_complete_cmd(DhwVmmCtx *ctx, uint32_t tpm_sts) {
-    if (!ctx) return;
-    ctx->tpm.ctrl_start = 0u;
-    ctx->tpm.cmd_pending = 0u;
-    ctx->tpm.tpm_sts = tpm_sts ? 1u : 0u;
-}
-uint32_t dhw_ks_take_pending_wctr(DhwVmmCtx *ctx) {
-    if (!ctx) return 0u;
-    ctx->ks.floor_save_pending = 0u;
-    return ctx->ks.pending_wctr;
-}
-void dhw_ks_set_wctr(DhwVmmCtx *ctx, uint32_t w) {
-    if (ctx) ctx->ks.cur_wctr = w;
-}
-void dhw_ks_commit_wctr(DhwVmmCtx *ctx, uint32_t w) {
-    if (!ctx) return;
-    ctx->ks.cur_wctr = w;
-    ctx->ks.last_status = DHW_KS_OK;
+uint64_t dhw_vmm_t0_ns(const DhwVmmCtx *ctx) { return ctx ? ctx->t0_ns : 0ull; }
+uint64_t dhw_mmio_addr(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_addr : 0ull; }
+int dhw_mmio_is_write(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_is_write : 0; }
+uint32_t dhw_mmio_val(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_val : 0u; }
+void dhw_mmio_reply(DhwVmmCtx *ctx, uint32_t val) {
+    if (ctx && ctx->run != MAP_FAILED) memcpy(ctx->run->mmio.data, &val, 4u);
 }
 
-static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
+static int setup_long_mode(int kvm_fd, int vcpu_fd, uint64_t entry_rip) {
     uint64_t cr4_hardening = 0ull;
     union {
         struct kvm_cpuid2 hdr;
@@ -156,18 +119,6 @@ static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry
             }
         }
     }
-    uint64_t *pml4 = (uint64_t *)(ram + DHW_PML4_GPA);
-    uint64_t *pdpt = (uint64_t *)(ram + DHW_PDPT_GPA);
-    uint64_t *pd = (uint64_t *)(ram + DHW_PD_GPA);
-    uint64_t *pd_mmio = (uint64_t *)(ram + DHW_PD_GPA + 4096ull);
-    memset(pml4, 0, 4096); memset(pdpt, 0, 4096); memset(pd, 0, 4096); memset(pd_mmio, 0, 4096);
-    pml4[0] = DHW_PDPT_GPA | 0x03ull;
-    pdpt[0] = DHW_PD_GPA | 0x03ull;
-    pdpt[3] = (DHW_PD_GPA + 4096ull) | 0x03ull;
-    for (uint64_t i = 0; i < 16ull; ++i) pd[i] = (i << 21) | 0x83ull;
-    pd_mmio[(0xD0000000ull - 0xC0000000ull) >> 21] = 0xD0000000ull | 0x9Bull;
-    pd_mmio[(0xFEC00000ull - 0xC0000000ull) >> 21] = 0xFEC00000ull | 0x9Bull;
-
     struct kvm_sregs sregs;
     if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) != 0) return -1;
     sregs.cr3 = DHW_PML4_GPA;
@@ -188,8 +139,6 @@ static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry
 
 int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
     VmmOpts *o = &ctx->o;
-    DhwBootInfo bi = {DHW_BOOTINFO_MAGIC, o->scenario, o->quiet_ms, o->sealed_wctr, o->blk_op, o->interactive_flags};
-    memcpy(ctx->ram + DHW_BOOTINFO_GPA, &bi, sizeof bi);
     struct kvm_userspace_memory_region mem = {
         .slot = 0, .flags = 0, .guest_phys_addr = 0,
         .memory_size = DHW_RAM_SIZE, .userspace_addr = (uint64_t)(uintptr_t)ctx->ram
@@ -198,17 +147,9 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
         (ctx->vcpu_fd = ioctl(ctx->vm_fd, KVM_CREATE_VCPU, 0)) < 0 ||
         (ctx->run_sz = ioctl(ctx->kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0)) < (int)sizeof(struct kvm_run) ||
         (ctx->run = (struct kvm_run *)mmap(NULL, (size_t)ctx->run_sz, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->vcpu_fd, 0)) == MAP_FAILED ||
-        setup_long_mode(ctx->kvm_fd, ctx->vcpu_fd, ctx->ram, entry_rip) != 0) return -1;
+        setup_long_mode(ctx->kvm_fd, ctx->vcpu_fd, entry_rip) != 0) return -1;
 
-    size_t rgb_bytes = (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u;
-    ctx->gpu.flush_sak_gen = 0xFFFFFFFFu;
-    ctx->gpu.lock_gen = 0xFFFFFFFFu;
-    ctx->gpu.scanout_rgb = (uint8_t *)malloc(rgb_bytes);
-    ctx->gpu.lock_rgb = o->lock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
-    ctx->gpu.unlock_rgb = o->unlock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
-    if (!ctx->gpu.scanout_rgb || (o->lock_ppm && !ctx->gpu.lock_rgb) || (o->unlock_ppm && !ctx->gpu.unlock_rgb)) return -1;
     if (sigemptyset(&ctx->alrm_set) != 0 || sigaddset(&ctx->alrm_set, SIGALRM) != 0) return -1;
-
     int is_interactive = (o->interactive_sock != NULL || o->input_script != NULL);
     if (is_interactive) {
         if (ioctl(ctx->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
@@ -234,9 +175,8 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
             fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
             return -1;
         }
-        ctx->gpu.quiet_stdout = 1;
     }
-    if (blk_init(&ctx->blk, o->blk_image_file) != 0 || interactive_init(&ctx->is, o) != 0) return -1;
+    if (interactive_init(&ctx->is, o) != 0) return -1;
     if (ctx->is.enabled) {
         struct itimerval it = {.it_interval = {0, 10000}, .it_value = {0, 10000}};
         if (setitimer(ITIMER_REAL, &it, NULL) != 0) return -1;
@@ -244,7 +184,6 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
     }
     ctx->t0_ns = now_ns();
     ctx->deadline_ns = ctx->t0_ns + (uint64_t)o->timeout_sec * 1000000000ull;
-    ctx->started = 1;
     return 0;
 }
 
@@ -301,30 +240,12 @@ int dhw_vmm_step(DhwVmmCtx *ctx) {
     }
     if (run->exit_reason == KVM_EXIT_MMIO) {
         if (run->mmio.len != 4u) return -1;
-        uint64_t addr = (uint64_t)run->mmio.phys_addr;
-        uint32_t val = 0;
-        if (run->mmio.is_write) memcpy(&val, run->mmio.data, 4);
-        int mrc = -1;
-        if (addr >= DHW_GPU_MMIO_BASE && addr < DHW_GPU_MMIO_BASE + DHW_GPU_MMIO_SIZE)
-            mrc = handle_gpu_mmio(&ctx->gpu, &ctx->is, ctx->ram, addr - DHW_GPU_MMIO_BASE, run->mmio.is_write, &val, &ctx->vmm_clock_ms, ctx->t0_ns);
-        else if (addr >= DHW_INP_MMIO_BASE && addr < DHW_INP_MMIO_BASE + DHW_INP_MMIO_SIZE)
-            mrc = handle_inp_mmio(&ctx->o, &ctx->is, &ctx->ev_idx, addr - DHW_INP_MMIO_BASE, run->mmio.is_write, &val, &ctx->vmm_clock_ms);
-        else if (addr >= DHW_KS_MMIO_BASE && addr < DHW_KS_MMIO_BASE + DHW_KS_MMIO_SIZE)
-            mrc = handle_ks_mmio(&ctx->ks, addr - DHW_KS_MMIO_BASE, run->mmio.is_write, &val);
-        else if (addr >= DHW_BLK_MMIO_BASE && addr < DHW_BLK_MMIO_BASE + DHW_BLK_MMIO_SIZE)
-            mrc = handle_blk_mmio(&ctx->blk, ctx->ram, addr - DHW_BLK_MMIO_BASE, run->mmio.is_write, &val);
-        else if (addr >= DHW_TPM_CRB_BASE && addr < DHW_TPM_CRB_BASE + DHW_TPM_CRB_SIZE)
-            mrc = handle_tpm_crb_mmio(&ctx->tpm, addr - DHW_TPM_CRB_BASE, run->mmio.is_write, &val);
-        if (mrc != 0) {
-            if (!ctx->is.watchdog_tripped) {
-                fprintf(stderr, "desktop_hw_vmm: MMIO fault addr=0x%" PRIx64 " write=%u\n", addr, run->mmio.is_write);
-            }
-            return -1;
-        }
-        if (!run->mmio.is_write) memcpy(run->mmio.data, &val, 4);
-        if (ctx->tpm.cmd_pending) return 2;
-        if (ctx->ks.floor_save_pending) return 3;
-        return 0;
+        ctx->mmio_addr = (uint64_t)run->mmio.phys_addr;
+        ctx->mmio_is_write = (int)run->mmio.is_write;
+        uint32_t val = 0u;
+        if (run->mmio.is_write) memcpy(&val, run->mmio.data, 4u);
+        ctx->mmio_val = val;
+        return 4;
     }
     fprintf(stderr, "desktop_hw_vmm: unexpected KVM exit_reason=%u\n", run->exit_reason);
     return -1;
@@ -338,15 +259,6 @@ int dhw_vmm_finish_and_free(DhwVmmCtx *ctx, int rc) {
         (void)setitimer(ITIMER_REAL, &off_it, NULL);
         interactive_cleanup(&ctx->is);
     }
-    if (ctx->started && rc == 0) {
-        if (ctx->o.scanout_ppm && (!ctx->gpu.have_scanout || write_ppm_p6(ctx->o.scanout_ppm, ctx->gpu.scanout_rgb) != 0)) rc = 1;
-        if (ctx->o.lock_ppm && (!ctx->gpu.have_lock || write_ppm_p6(ctx->o.lock_ppm, ctx->gpu.lock_rgb) != 0)) rc = 1;
-        if (ctx->o.unlock_ppm && (!ctx->gpu.have_unlock || write_ppm_p6(ctx->o.unlock_ppm, ctx->gpu.unlock_rgb) != 0)) rc = 1;
-    }
-    blk_cleanup(&ctx->blk);
-    free(ctx->gpu.scanout_rgb);
-    free(ctx->gpu.lock_rgb);
-    free(ctx->gpu.unlock_rgb);
     if (ctx->run != MAP_FAILED && ctx->run_sz > 0) munmap(ctx->run, (size_t)ctx->run_sz);
     if (ctx->vcpu_fd >= 0) close(ctx->vcpu_fd);
     if (ctx->ram != MAP_FAILED) munmap(ctx->ram, DHW_RAM_SIZE);

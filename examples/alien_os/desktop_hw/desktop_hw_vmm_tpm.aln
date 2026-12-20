@@ -3,26 +3,7 @@
 
 (module desktop_hw_vmm_tpm
   (import desktop_hw_vmm_tpm_nv :as nv)
-  (export tpm-handle-cmd! ks-handle-floor-save! ks-set-wctr!)
-
-  (extern-c c-tpm-data-buf "dhw_tpm_data_buf" ((ctx c-ptr)) -> c-ptr)
-  (extern-c c-tpm-get-flags "dhw_tpm_get_flags" ((ctx c-ptr)) -> u32)
-  (extern-c c-tpm-complete "dhw_tpm_complete_cmd" ((ctx c-ptr) (tpm-sts u32)) -> void)
-  (extern-c c-ks-take-wctr "dhw_ks_take_pending_wctr" ((ctx c-ptr)) -> u32)
-  (extern-c c-ks-set-wctr "dhw_ks_set_wctr" ((ctx c-ptr) (w u32)) -> void)
-  (extern-c c-ks-commit-wctr "dhw_ks_commit_wctr" ((ctx c-ptr) (w u32)) -> void)
-
-  ;; Set initial FloorPort wctr in C KsState before vmm-start.
-  (def ks-set-wctr! ((ctx int) (w i64)) -> bool !ffi
-    (c-ks-set-wctr ctx w)
-    t)
-
-  ;; Persist deferred FloorPort wctr bump to AOSF floor file before committing KsState; logs on fault.
-  (def ks-handle-floor-save! ((ctx int) (st nv/TpmSt)) -> bool (!io !ffi)
-    (let ((w (c-ks-take-wctr ctx)))
-      (if (nv/save-floor-file! st w)
-        (progn (c-ks-commit-wctr ctx w) t)
-        (progn (print-err "desktop_hw_vmm: MMIO fault addr=0xd0004008 write=1") nil))))
+  (export tpm-handle-cmd-buf!)
 
   ;; Build a 10-byte TPM 2.0 error response with RC code rc into rsp.
   (def- tpm-build-err ((rsp int) (rc i64)) -> i64 !ffi
@@ -304,11 +285,9 @@
                                                   (ffi-ptr-add cmd aend)
                                                   (fx- cmd-len aend)))))))))))))))))))
 
-  ;; Process one pending CRB_CTRL_START_0 command in-place, scrub DATA_BUF, and complete CRB state.
-  (def tpm-handle-cmd! ((ctx int) (st nv/TpmSt)) -> bool !ffi
-    (let* ((flags (c-tpm-get-flags ctx))
-           (buf (c-tpm-data-buf ctx))
-           (rsp (nv/TpmSt-rsp st))
+  ;; Process one CRB_CTRL_START_0 command in-place over buf, scrub buf, and return tpm_sts (0 or 1).
+  (def tpm-handle-cmd-buf! ((buf int) (flags i64) (st nv/TpmSt)) -> i64 !ffi
+    (let* ((rsp (nv/TpmSt-rsp st))
            (loc-ok (not (fx= (fxand flags 1) 0)))
            (rdy-ok (not (fx= (fxand flags 2) 0))))
       (ffi-memset rsp 0 3968)
@@ -324,5 +303,4 @@
              (rlen (if (fx> rlen0 3968) (tpm-build-err rsp 257) rlen0)))
         (ffi-memset buf 0 3968)
         (ffi-memcpy buf rsp rlen)
-        (c-tpm-complete ctx tpm-sts)
-        t))))
+        tpm-sts))))
