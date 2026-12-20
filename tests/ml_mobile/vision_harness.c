@@ -1,10 +1,8 @@
-/* Wave 6 vision (SigLIP + CLIP) white-box bridge and AArch64 freestanding test harness
+/* Wave 6 vision (SigLIP + CLIP) hosted white-box bridge for pure-Alien
+ * tests/ml_mobile/rt_vision_e2e.aln + rt_vision_diff.aln
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1, 7.2, 9.4 and 10.2).
- * Built in two modes:
- *   - `-DAMPK_VISION_WB_BRIDGE`: minimal white-box getters, mini_env op executors, and LP64 _Static_assert
- *     pins linked with pure-Alien `tests/ml_mobile/rt_vision_e2e.aln` + `rt_vision_diff.aln`.
- *   - `-DAMPK_VISION_A64_FREESTANDING`: zero-libc AArch64 `hx_main` under qemu-aarch64. */
-#if defined(AMPK_VISION_WB_BRIDGE)
+ * Provides minimal white-box getters, mini_env op executors, and LP64 _Static_assert pins.
+ * Freestanding AArch64 E2E runs via rt_vision_a64.aln + mlm_a64_bridge.c. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -127,65 +125,3 @@ int32_t ampk_wb_vis_resize(uint32_t arch, uint32_t s, const uint8_t *rgb,
     free(ws);
     return rc;
 }
-
-#else /* AMPK_VISION_A64_FREESTANDING */
-
-#include <stddef.h>
-#include <stdint.h>
-
-#include "ampk.h"
-#include "ampk_kernels.h"
-#include "ampk_math.h"
-#include "ampk_rt_internal.h"
-#include "harness_io.h"
-#include "mlm_a64_slab.h"
-
-static const uint32_t k_imgs[4][4] = {{97u, 61u, 5u, 1u}, {0u, 0u, 0u, 2u}, {5u, 3u, 0u, 3u}, {400u, 7u, 2u, 4u}};
-static uint8_t g_img[65536];
-
-static void det_rgb(uint8_t *dst, uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
-    uint32_t s = seed;
-    for (uint32_t y = 0u; y < h; y++) {
-        for (uint32_t x = 0u; x < stride; x++) {
-            if (x < 3u * w) {
-                s = s * 1664525u + 1013904223u;
-                dst[(uint64_t)y * stride + x] = (uint8_t)(s >> 24);
-            } else {
-                dst[(uint64_t)y * stride + x] = 0xEEu;
-            }
-        }
-    }
-}
-
-static int embed_set(ampk_model *m, uint64_t *sig) {
-    ampk_xxh64_state st;
-    ampk_xxh64_init(&st);
-    uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
-    for (uint32_t k = 0u; k < 4u; k++) {
-        uint32_t w = k_imgs[k][0] ? k_imgs[k][0] : s, h = k_imgs[k][1] ? k_imgs[k][1] : s;
-        uint32_t stride = 3u * w + k_imgs[k][2];
-        if ((uint64_t)stride * h > sizeof(g_img)) return AMPK_ERR_ARG;
-        det_rgb(g_img, w, h, stride, k_imgs[k][3]);
-        const float *emb = NULL;
-        int32_t dim = 0;
-        ampk_err e = {0, NULL};
-        int rc = ampk_image_embed(m, g_img, (size_t)stride * h, (int32_t)w, (int32_t)h, (int32_t)stride, &emb, &dim, &e);
-        if (rc != AMPK_OK) return rc;
-        ampk_xxh64_update(&st, (const uint8_t *)emb, (size_t)dim * 4u);
-    }
-    *sig = ampk_xxh64_final(&st);
-    return AMPK_OK;
-}
-
-int hx_main(int argc, char **argv) {
-    if (argc != 3) { hx_puts(2, "usage: vision_a64 <pkg> <tier>\n"); return 2; }
-    const ampk_tier *tier = ampk_find_tier(argv[2]);
-    if (!tier) { hx_puts(2, "[FAIL] unknown tier\n"); return 1; }
-    ampk_model *m = a64_open_pkg(argv[1], tier);
-    if (!m) { hx_puts(2, "[FAIL] a64 open\n"); return 1; }
-    uint64_t sig = 0u;
-    if (embed_set(m, &sig) != AMPK_OK) { hx_puts(2, "[FAIL] a64 embed\n"); return 1; }
-    hx_puts(1, "[PASS] a64-vision sig="); a64_hex64(sig); hx_puts(1, "\n");
-    return 0;
-}
-#endif
