@@ -254,16 +254,20 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car isr) (car brl) nil fail-blk nil src))
       (xa-air-h2l-open-blk (car brl) nil nil))))
 
-;; Emit the fixnum-tag check on `i-op`, branching to `fail-blk` otherwise; returns the state positioned in the block
-;; where it passed.
-(def xa-air-h2l-emit-fix-guard (i-op fail-blk src st)
+;; Emit the fixnum-tag check on `i-op` with optional terminator attrs `tattrs` and fast-block attrs `battrs`, branching to `fail-blk` otherwise.
+(def- xa-air-h2l-emit-fix-guard-attrs (i-op fail-blk src tattrs battrs st)
   (let* ((wir (xa-air-h2l-ef1 "i64" "l.val.bits" i-op st))
          (itr (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car wir)) (xa-air-iop 7) (cdr wir)))
          (ifr (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop (car itr)) (xa-air-iop 0) (cdr itr)))
          (bri (xa-air-h2l-fresh-blk (cdr ifr))))
     (->> (cdr bri)
-      (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) (car bri) nil fail-blk nil src))
-      (xa-air-h2l-open-blk (car bri) nil nil))))
+      (xa-air-h2l-close-blk (xa-air-mkt3 "br" (xa-air-vop (car ifr)) (xa-air-bref (car bri) nil) (xa-air-bref fail-blk nil) src tattrs))
+      (xa-air-h2l-open-blk (car bri) nil battrs))))
+
+;; Emit the fixnum-tag check on `i-op`, branching to `fail-blk` otherwise; returns the state positioned in the block
+;; where it passed.
+(def xa-air-h2l-emit-fix-guard (i-op fail-blk src st)
+  (xa-air-h2l-emit-fix-guard-attrs i-op fail-blk src nil nil st))
 
 ;; Continue in a fresh block after a successful runtime guard, or branch to the shared fallback.
 (def xa-air-h2l-guard (cmp args fail src st)
@@ -277,7 +281,7 @@
 ;; Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
 ;; branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
 (def- xa-air-h2l-emit-ffi-ptr-guard (p-op off-op kp koff fail src st)
-  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard p-op fail src st)))
+  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard-attrs p-op fail src (list (list "ffi-guard" t)) (list (cat "ffi-fast-" fail)) st)))
          (wpr (xa-air-h2l-ef1 "i64" "l.val.bits" p-op s0))
          (s1 (xa-air-h2l-gd2 "l.gt" (xa-air-vop (car wpr)) (xa-air-iop 0) fail src (cdr wpr))))
     (if (null off-op)
@@ -295,7 +299,7 @@
 ;; Guard inline FFI base pointer and byte offset as fixnums with `wp > 0` and `wp + wo > 0`, returning
 ;; `(list base-ptr off-i64 st)` in the open fast block so LICM hoists `base-ptr` and `l.loadx`/`l.storex` fold constants.
 (def- xa-air-h2l-emit-ffi-base-off (p-op off-op kp koff fail src st)
-  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard p-op fail src st)))
+  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard-attrs p-op fail src (list (list "ffi-guard" t)) (list (cat "ffi-fast-" fail)) st)))
          (wpr (xa-air-h2l-ef1 "i64" "l.val.bits" p-op s0))
          (s1 (xa-air-h2l-gd2 "l.gt" (xa-air-vop (car wpr)) (xa-air-iop 0) fail src (cdr wpr)))
          (s2 (if koff s1 (xa-air-h2l-emit-fix-guard off-op fail src s1)))
@@ -352,7 +356,7 @@
          (fr (if f32-p (xa-air-h2l-ef1 "f64" "l.cvt.f64.f32" (xa-air-vop (car lr)) (cdr lr)) lr))
          (s1 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car join) (car fr) src) (cdr fr)))
          (s2 (xa-air-h2l-open-blk fail nil (list "cold") s1))
-         (cattrs (if (null attrs) (list (list "cap" "ffi")) attrs))
+         (cattrs (cons (list "ffi-cold" (cat "ffi-fast-" fail)) (if (null attrs) (list (list "cap" "ffi")) attrs)))
          (uargs (cons (list 'imm-sym (if f32-p "rt_ffi_read_f32_u" "rt_ffi_read_f64_u")) (cdr args)))
          (uv (xa-air-h2l-emit-fresh-attrs "f64" "call.rt" uargs cattrs s2))
          (s3 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car join) (car uv) src) (cdr uv)))
@@ -390,7 +394,7 @@
          (nr (xa-air-h2l-ef1 "val" "h.const" (list 'imm-nil) s1))
          (s2 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car join) (car nr) src) (cdr nr)))
          (s3 (xa-air-h2l-open-blk fail nil (list "cold") s2))
-         (cattrs (if (null attrs) (list (list "cap" "ffi")) attrs))
+         (cattrs (cons (list "ffi-cold" (cat "ffi-fast-" fail)) (if (null attrs) (list (list "cap" "ffi")) attrs)))
          (ret (if (not (null fval))
                 (xa-air-h2l-emit-fresh-attrs "val" "call.rt"
                   (list (list 'imm-sym (if f32-p "rt_ffi_write_f32_u" "rt_ffi_write_f64_u"))
@@ -433,7 +437,7 @@
          (res (xa-air-h2l-ef1 "val" "h.const" (xa-air-iop klen) s1))
          (s2 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car join) (car res) src) (cdr res)))
          (s3 (xa-air-h2l-open-blk fail nil (list "cold") s2))
-         (ret (xa-air-h2l-emit-fresh-attrs "val" "call.rt" args (if (null attrs) (list (list "cap" "ffi")) attrs) s3))
+         (ret (xa-air-h2l-emit-fresh-attrs "val" "call.rt" args (cons (list "ffi-cold" (cat "ffi-fast-" fail)) (if (null attrs) (list (list "cap" "ffi")) attrs)) s3))
          (s4 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car join) (car ret) src) (cdr ret))))
     (xa-air-h2l-ob1 (car join) (list dst "val" nil) nil s4)))
 

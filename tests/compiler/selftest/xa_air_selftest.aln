@@ -1381,9 +1381,42 @@
              (fx>= (string-find s1-ns "_lrt_azn_" 0) 0))
       e10 (cons "lrt-aexit-nosync-pos-control" e10))))
 
+;; Direct AIR unit checks for `xa-fsc-cp-pure-ops-eq-wl`, `imm-type` alpha-equivalence, and void-export tailcall->call trap propagation.
+(def- xa-air-lrt-verify-fsc-st (acc)
+  (let* ((i-32 (xa-air-mk-inst '(("a" "i32")) "l.add" (list (xa-air-vop "x") (xa-air-iop 1)) nil nil nil))
+         (i-64 (xa-air-mk-inst '(("b" "i64")) "l.add" (list (xa-air-vop "x") (xa-air-iop 1)) nil nil nil))
+         (i-64b (xa-air-mk-inst '(("c" "i64")) "l.add" (list (xa-air-vop "x") (xa-air-iop 1)) nil nil nil))
+         (dm (put (put (put (map) "a" i-32) "b" i-64) "c" i-64b))
+         (e1 (if (and (null (xa-fsc-cp-pure-ops-eq-wl (list (cons (xa-air-vop "a") (xa-air-vop "b"))) dm 32))
+                      (xa-fsc-cp-pure-ops-eq-wl (list (cons (xa-air-vop "b") (xa-air-vop "c"))) dm 32))
+               acc (cons "fsc-pure-ops-dst-type" acc)))
+         (b0 (xa-air-mk-blk 0 "b0" nil (vec (xa-air-mk-inst '(("r0" "i64")) "l.bitcast" (list (xa-air-top "i64") (xa-air-iop 1)) nil nil nil)) (xa-air-mk-term "ret" (list (xa-air-vop "r0")) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "b1" nil (vec (xa-air-mk-inst '(("r1" "i64")) "l.bitcast" (list (xa-air-top "i64") (xa-air-iop 1)) nil nil nil)) (xa-air-mk-term "ret" (list (xa-air-vop "r1")) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "b2" nil (vec (xa-air-mk-inst '(("r2" "i32")) "l.bitcast" (list (xa-air-top "i32") (xa-air-iop 1)) nil nil nil)) (xa-air-mk-term "ret" (list (xa-air-vop "r2")) nil nil) nil))
+         (blks (vec b0 b1 b2))
+         (bidx (put (put (put (map) "b0" 0) "b1" 1) "b2" 2))
+         (r-eq (xa-fsc-cp-blks-alpha-eq-cached '(blk-ref "b0" nil) '(blk-ref "b1" nil) blks bidx nil))
+         (r-ne (xa-fsc-cp-blks-alpha-eq-cached '(blk-ref "b0" nil) '(blk-ref "b2" nil) blks bidx (cdr r-eq)))
+         (e2 (if (and (car r-eq) (null (car r-ne))) e1 (cons "fsc-imm-type-alpha-eq" e1)))
+         (m-tc0 (xa-air-lrt-parse-valid "(air-module fsc_tc (func h ((p val)) -> (val) (attrs (effects)) (block entry ((p val)) (ret p))) (func v_exp ((p val)) -> (val) (attrs (effects)) (block entry ((p val)) (tailcall (sym h) p))))"))
+         (m-tc (if (null m-tc0) nil
+                 (let* ((fs (xa-air-mod-funcs m-tc0)) (fh (nth 0 fs)) (fv (nth 1 fs))
+                        (fv2 (xa-air-mk-fn (xa-air-fn-name fv) (xa-air-fn-params fv) (xa-air-fn-rets fv) 0 (xa-air-fn-caps fv)
+                               (xa-air-fn-blocks fv) (xa-air-fn-valtbl fv) (xa-air-fn-valord fv) (xa-air-fn-blkidx fv) (list "crf-notrap"))))
+                   (xa-air-mk-mod "fsc_tc" nil (list fh fv2) nil))))
+         (m-rw (if (null m-tc) nil (xa-fsc-unbox-cptr-mod m-tc '((export-c "v_exp" v_exp ((p . c-ptr)) void 0)))))
+         (vfn (if (null m-rw) nil (get (xa-be-wasm-fn-map (xa-air-mod-funcs m-rw) (map)) "v_exp")))
+         (vtm (if (null vfn) nil (xa-air-blk-term (vec-ref (xa-air-fn-blocks vfn) 0)))))
+    (if (and (not (null m-tc)) (car (xa-air-verify-mod-opts m-tc nil)) (not (null vfn)) (not (eq m-rw m-tc))
+             (car (xa-air-verify-mod-opts m-rw nil))
+             (equal (str (xa-air-term-op vtm)) "ret")
+             (not (fx= (fxand (xa-air-fn-effects vfn) 32) 0))
+             (not (xa-air-v-has-attr-p (xa-air-fn-attrs vfn) "crf-notrap")))
+      e2 (cons "fsc-void-tailcall-trap-attr" e2))))
+
 ;; Closed-world arena & float AIR unit checks.
 (def xa-air-lrt-verify-st (acc)
-  (xa-air-lrt-verify-box-st (xa-air-lrt-verify-ubp-st (xa-air-lrt-verify-arena-st acc))))
+  (xa-air-lrt-verify-fsc-st (xa-air-lrt-verify-box-st (xa-air-lrt-verify-ubp-st (xa-air-lrt-verify-arena-st acc)))))
 
 ;; Wave S6 adversarial unit checks: r11 nil-pack tail-guard/local-call safety, post-RA trap-stub dedup call/reloc safety,
 ;; AIR-L trap dedup param-fact guard, `rt_b_cons`/`rt_b_vec2` unique-fact verification, and `l.sym.addr` data shaking.

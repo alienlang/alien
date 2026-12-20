@@ -2026,26 +2026,31 @@
   (let ((tr (xa-nte-stage mod1c mres0 o2 pre-done defer-gtyp)))
     (cons (xa-trace-cache-retcounts (car tr)) (cdr tr))))
 
-;; Fused single-fn AIR-H -> H2L -> KD -> AIR-L pre-opt core (returns `(fn . ev)` when `on-p`, bare `fn` otherwise).
-(def- xa-air-opt-hl-one-core (fn dk kd-ctx on-p)
+;; Fused single-fn AIR-H -> H2L -> (optional freestanding no-sb2) -> KD -> AIR-L pre-opt core.
+(def- xa-air-opt-hl-one-core (fn dk kd-ctx on-p no-sb2-p)
   (let* ((rh (xa-air-opt-h-fn-dk-on fn dk on-p))
-         (rl (xa-air-opt-l-fn-pre-ex-on (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-on-v rh on-p) dk) kd-ctx) t on-p)))
+         (l0 (xa-air-h2l-fn-with-data (xa-on-v rh on-p) dk))
+         (l1 (if no-sb2-p (xa-air-opt-no-sb2-fn l0) l0))
+         (rl (xa-air-opt-l-fn-pre-ex-on (xa-air-opt-kd-apply-one l1 kd-ctx) t on-p)))
     (xa-on-ret (xa-on-v rl on-p) (xa-on-cat (xa-on-e rh on-p) (xa-on-e rl on-p)) on-p)))
+;; Fused per-function AIR-H -> H2L -> (optional no-sb2) -> KD -> AIR-L pre-opt sequential loop.
+(def- xa-air-opt-hl-fns-loop-sb (fns dk kd-ctx acc ev on-p no-sb2-p)
+  (if (null fns) (xa-on-ret (reverse acc) ev on-p)
+    (let ((r (xa-air-opt-hl-one-core (car fns) dk kd-ctx on-p no-sb2-p)))
+      (xa-air-opt-hl-fns-loop-sb (cdr fns) dk kd-ctx (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p no-sb2-p))))
 ;; Fused per-function AIR-H -> H2L -> KD -> AIR-L pre-opt sequential loop (`on-p` returns `(fns . ev)`).
 (def xa-air-opt-hl-fns-loop-core (fns dk kd-ctx acc ev on-p)
-  (if (null fns) (xa-on-ret (reverse acc) ev on-p)
-    (let ((r (xa-air-opt-hl-one-core (car fns) dk kd-ctx on-p)))
-      (xa-air-opt-hl-fns-loop-core (cdr fns) dk kd-ctx (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p))))
+  (xa-air-opt-hl-fns-loop-sb fns dk kd-ctx acc ev on-p nil))
 ;; Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
-(def xa-air-opt-hl-fns-loop (fns data-kinds kd-ctx acc) (xa-air-opt-hl-fns-loop-core fns data-kinds kd-ctx acc nil nil))
+(def xa-air-opt-hl-fns-loop (fns data-kinds kd-ctx acc) (xa-air-opt-hl-fns-loop-sb fns data-kinds kd-ctx acc nil nil nil))
 ;; Worker inner loop running fused AIR-H -> H2L -> KD -> AIR-L pre-opt on one LPT bucket (`on-p`).
-(def- xa-air-opt-hl-par-loop-core (items dk kd-ctx acc on-p)
+(def- xa-air-opt-hl-par-loop-core (items dk kd-ctx acc on-p no-sb2-p)
   (if (null items) (cons t (reverse acc))
-    (let ((it (car items))) (xa-air-opt-hl-par-loop-core (cdr items) dk kd-ctx (cons (cons (car it) (xa-air-opt-hl-one-core (cdr it) dk kd-ctx on-p)) acc) on-p))))
+    (let ((it (car items))) (xa-air-opt-hl-par-loop-core (cdr items) dk kd-ctx (cons (cons (car it) (xa-air-opt-hl-one-core (cdr it) dk kd-ctx on-p no-sb2-p)) acc) on-p no-sb2-p))))
 ;; Parallel worker running fused AIR-H -> H2L -> KD -> AIR-L pre-opt over one LPT bucket (`on-p = nil`).
-(def xa-air-opt-hl-par-chunk (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (car sh) (cdr sh) nil nil)))
+(def xa-air-opt-hl-par-chunk (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (nth 0 sh) (nth 1 sh) nil nil (nth 2 sh))))
 ;; Parallel worker running fused AIR-H -> H2L -> KD -> AIR-L pre-opt over one LPT bucket (`on-p = t`).
-(def- xa-air-opt-hl-par-chunk-on (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (car sh) (cdr sh) nil t)))
+(def- xa-air-opt-hl-par-chunk-on (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (nth 0 sh) (nth 1 sh) nil t (nth 2 sh))))
 
 ;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
 ;; (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
@@ -2086,14 +2091,14 @@
       (xa-air-ptw-mod-pass fns mod-data)
       (xa-air-wproof-merge-final (xa-air-ptw-mod-pass (car mr) mod-data) origs nil))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
-(def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p` and freestanding pre-opt `no-sb2-p`.
+(def- xa-air-opt-hl-fns-opts-on-sb (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p)
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0)) (fns (car wcr)) (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data)) (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
          (rpre (if (or (fx< n min-n) (fx< (nth 2 tg) min-w))
-                 (xa-air-opt-hl-fns-loop-core fns data-kinds kd-ctx nil nil on-p)
+                 (xa-air-opt-hl-fns-loop-sb fns data-kinds kd-ctx nil nil on-p no-sb2-p)
                  (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
-                        (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
+                        (tasks (xa-air-opt-par-mk-tasks buckets (list data-kinds kd-ctx no-sb2-p) nil))
                         (m (xa-air-opt-par-merge-res (pmap-vec (if on-p xa-air-opt-hl-par-chunk-on xa-air-opt-hl-par-chunk) tasks)))
                         (xs (xa-air-opt-par-strip-idx (cdr m) nil)))
                    (if on-p (xa-on-unzip-list xs nil nil) xs))))
@@ -2101,6 +2106,9 @@
          (ev-ptw (if on-p (xa-on-record-ptw-twins pre ptw-pre ev1) nil))
          (rpost (xa-air-ptw-post-fns-data-on ptw-pre mod-data on-p)))
     (xa-on-ret (xa-on-v rpost on-p) (xa-on-cat ev-ptw (xa-on-e rpost on-p)) on-p)))
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
+(def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
+  (xa-air-opt-hl-fns-opts-on-sb fns0 data-kinds0 mod-data min-n min-w on-p nil))
 ;; Record `#('O-from twin orig)` events for newly synthesized PTW worker twins in `post` absent from `pre`.
 (def xa-on-record-ptw-twins (pre post ev) (xa-on-ptw-twins-loop post (xa-on-fn-name-set pre (map)) ev))
 ;; Build function-name membership set for `fns`.
@@ -2126,7 +2134,8 @@
     (t (let* ((hmod0 (if (and cw-p (not no-inline-p)) (xa-air-cwclo-mod hmod) hmod))
               (rh1 (if no-inline-p (xa-on-ret hmod0 nil on-p) (xa-air-opt-h-inline-mod-on hmod0 on-p)))
               (hmod1 (xa-on-v rh1 on-p)) (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
-              (rhl (xa-air-opt-hl-fns-opts-on (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p))
+              (rhl (xa-air-opt-hl-fns-opts-on-sb (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
+                     (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding")))
               (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))
@@ -2696,3 +2705,83 @@
           mod
           (let ((kept (xa-shake-filter-ord names vis nil)) (v (cdr (cdr (cdr mod)))))
             (xa-cmod-with-v mod (put v 1 kept))))))))
+
+;; True when symbol `s` is an FFI/FP16/bit-cast runtime helper requiring zero-lifecycle freestanding.
+(def xa-fsc-h-rt-trig-p (s)
+  (and (stringp s) (or (string-eq-at s 0 "rt_ffi_") (string-eq-at s 0 "rt_f16_") (string-eq-at s 0 "rt_f32_")
+                       (equal s "rt_b_f64_to_f32_bits") (equal s "rt_w1d_val_to_low_u64"))))
+
+;; True when any parameter or return type in `(ps, rs)` is `"f64"`.
+(def- xa-fsc-hfn-f64-sig-p (ps rs)
+  (cond ((pairp ps) (if (equal (str (xa-air-v-param-type (car ps))) "f64") t (xa-fsc-hfn-f64-sig-p (cdr ps) rs)))
+        ((pairp rs) (if (equal (str (car rs)) "f64") t (xa-fsc-hfn-f64-sig-p nil (cdr rs))))
+        (t nil)))
+
+;; Scan AIR-H blocks `blks[b..nb)` returning `(list calls f64-p trig-p)` for pre-opt freestanding routing.
+(def- xa-fsc-hfn-scan ((blks vec) (b i64) (i i64) (nb i64) calls f64-p trig-p)
+  (if (fx>= b nb) (list calls f64-p trig-p)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+      (if (fx>= i ni)
+        (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (cn (if (null tm) nil (xa-air-v-callee-name (xa-air-term-args tm))))
+               (c1 (if (and (stringp cn) (xa-fsc-tc-p top)) (cons cn calls) calls))
+               (f1 (or f64-p (and (equal top "tailcall.rt") (stringp cn) (string-eq-at cn 0 "rt_f64_"))))
+               (t1 (or trig-p (and (equal top "tailcall.rt") (xa-fsc-h-rt-trig-p cn)))))
+          (xa-fsc-hfn-scan blks (fx+ b 1) 0 nb c1 f1 t1))
+        (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+               (cn (if (xa-set-has op " call call.u h.call call.rt ") (xa-air-v-callee-name as) nil))
+               (c1 (if (and (stringp cn) (xa-set-has op " call call.u h.call ")) (cons cn calls) calls))
+               (f1 (or f64-p (xa-set-has op " h.f64.box h.f64.unbox l.fadd l.fsub l.fmul l.fdiv l.fneg l.fabs l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow ")
+                       (and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-f))
+                       (and (equal op "call.rt") (stringp cn) (string-eq-at cn 0 "rt_f64_"))))
+               (t1 (or trig-p (xa-set-has op " l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow ")
+                       (and (equal op "call.rt") (xa-fsc-h-rt-trig-p cn)))))
+          (xa-fsc-hfn-scan blks b (fx+ i 1) nb c1 f1 t1))))))
+
+;; BFS reachable pre-opt helpers `wl`; returns `'hard` for FFI/FP16/FP32 ops, `'f64` for pure `f64` helpers, else `nil`.
+(def- xa-fsc-hmod-bfs (wl fmap seen f64-p)
+  (if (null wl) (if f64-p 'f64 nil)
+    (let ((nm (car wl)) (rest (cdr wl)))
+      (if (has seen nm) (xa-fsc-hmod-bfs rest fmap seen f64-p)
+        (let ((fn (get fmap nm)))
+          (if (null fn) (xa-fsc-hmod-bfs rest fmap (put seen nm t) f64-p)
+            (let* ((blks (xa-air-fn-blocks fn))
+                   (r (xa-fsc-hfn-scan blks 0 0 (vec-len blks) nil (xa-fsc-hfn-f64-sig-p (xa-air-fn-params fn) (xa-air-fn-rets fn)) nil)))
+              (if (nth 2 r) 'hard
+                (xa-fsc-hmod-bfs (xa-append-fast (nth 0 r) rest) fmap (put seen nm t) (or f64-p (nth 1 r)))))))))))
+
+;; Classify pre-opt freestanding need for `exps`: `'hard` (FFI/FP16/FP32), `'f64` (pure `f64` helper), or `nil` (each export scanned once).
+(def- xa-fsc-hmod-need-p (exps fmap hwl seen)
+  (if (null exps) (xa-fsc-hmod-bfs hwl fmap (map) nil)
+    (let* ((d (car exps)) (nm (string-downcase (str (xa-ffi-exp-alien-fn d)))))
+      (if (has seen nm)
+        (xa-fsc-hmod-need-p (cdr exps) fmap hwl seen)
+        (let ((fn (get fmap nm)) (s1 (put seen nm t)))
+          (if (null fn) (xa-fsc-hmod-need-p (cdr exps) fmap hwl s1)
+            (let* ((blks (xa-air-fn-blocks fn)) (r (xa-fsc-hfn-scan blks 0 0 (vec-len blks) nil nil nil)))
+              (if (nth 2 r) 'hard
+                (xa-fsc-hmod-need-p (cdr exps) fmap (xa-append-fast (nth 0 r) hwl) s1)))))))))
+
+;; Stamp `"freestanding"` and pre-opt `"fsc-need"` (hard FFI/FP16/FP32) or `"fsc-f64-h"` (optional pure `f64` helper) onto `hmod`.
+(def xa-fsc-mark-hmod (exps hmod)
+  (let* ((at0 (cons "freestanding" (xa-air-mod-attrs hmod)))
+         (kd (xa-fsc-hmod-need-p exps (xa-be-wasm-fn-map (xa-air-mod-funcs hmod) (map)) nil (map)))
+         (at1 (cond ((eq kd 'hard) (cons "fsc-need" at0)) ((eq kd 'f64) (cons "fsc-f64-h" at0)) (t at0))))
+    (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-air-mod-funcs hmod) at1)))
+
+;; Build `(alien_wasm_alloc alien_wasm_free)` helper entries for `xa-be-wasm-gen-helpers`.
+(def xa-be-wasm-gen-alloc-helpers (mcu emb-ng init mc)
+  (if mcu
+    (list (list "alien_wasm_alloc" '(127) '(127) nil (xa-obj-wasm-i32-const 0 nil))
+          (list "alien_wasm_free" '(127 127) nil nil nil))
+    (let* ((a-call (xa-be-wasm-asm nil (call init) (lget 0) (op 173)
+                     (call-fn (if (and (not emb-ng) (xa-be-wasm-fn-info "rt_wasm_ffi_alloc_emb" mc)) "rt_wasm_ffi_alloc_emb" "rt_wasm_ffi_alloc") mc) (op 167)))
+           (f-call (xa-be-wasm-asm nil (call init) (lget 0) (op 173) (lget 1) (op 173) (call-fn "rt_wasm_ffi_free" mc)))
+           (rst (if emb-ng (xa-be-wasm-asm nil (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)) nil)))
+      (if emb-ng
+        (list (list "alien_wasm_alloc" '(127) '(127) nil (xa-append-fast a-call rst))
+              (list "alien_wasm_free" '(127 127) nil nil (xa-append-fast f-call rst)))
+        (list (list "alien_wasm_alloc" '(127) '(127) (xa-be-wasm-state-locals)
+                (xa-be-wasm-helper-guard 1 127 a-call (xa-obj-wasm-i32-const 0 nil) mc))
+              (list "alien_wasm_free" '(127 127) nil (xa-be-wasm-state-locals)
+                (xa-be-wasm-helper-guard 2 64 f-call nil mc)))))))

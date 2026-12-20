@@ -1148,80 +1148,77 @@
     (let ((key (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty))))
       (if (and (not (null cb-map)) (has cb-map key)) (get cb-map key) "void *"))
     (xa-ffi-type-to-c99 ty)))
-;; Build a lookup set of emitted callback typedef names from `cb-map` (empty map when `cb-map` is nil).
-(def- xa-ffi-cb-typedef-set (cb-map)
-  (if (null cb-map) (map) (xa-obj-wasm-pp-aliased-srcs (map-keys cb-map) cb-map (map))))
-;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`.
-(def- xa-ffi-c99-params-loop-cb (ps idx seen cb-map acc)
+;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`/`cb-set`.
+(def- xa-ffi-c99-params-loop-cb (ps idx seen cb-map cb-set acc)
   (if (null ps)
     (if (fx= idx 0) "void" acc)
     (let* ((p (car ps))
-           (cb-set (xa-ffi-cb-typedef-set cb-map))
            (pnm-raw (xa-ffi-c-param-name (car p) idx))
-           (pnm0 (if (has cb-set pnm-raw) (cat "p_" pnm-raw) pnm-raw))
+           (pnm0 (if (and (not (null cb-set)) (has cb-set pnm-raw)) (cat "p_" pnm-raw) pnm-raw))
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
            (nseen0 (put seen pnm t))
            (is-cb (or (equal (cdr p) "c-bytes") (equal (cdr p) "c-bytes-view") (equal (cdr p) "c-mut-bytes")))
            (lnm0 (if is-cb (cat pnm "_len") ""))
-           (lnm (if is-cb (xa-ffi-c99-dedup-param (if (has cb-set lnm0) (cat "p_" lnm0) lnm0) idx nseen0) ""))
+           (lnm (if is-cb (xa-ffi-c99-dedup-param (if (and (not (null cb-set)) (has cb-set lnm0)) (cat "p_" lnm0) lnm0) idx nseen0) ""))
            (nseen (if is-cb (put nseen0 lnm t) nseen0))
            (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
            (decl (if is-cb
                    (cat (xa-ffi-c99-decl cty pnm) (cat ", " (xa-ffi-c99-decl "size_t" lnm)))
                    (xa-ffi-c99-decl cty pnm)))
            (nacc (if (fx= idx 0) decl (cat acc (cat ", " decl)))))
-      (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map nacc))))
+      (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map cb-set nacc))))
 ;; Generate a numbered callback typedef identifier, leaving user-exported names available unchanged.
 (def- xa-ffi-next-cb-typedef (pfx idx exports)
   (let ((nm (cat pfx (cat "cb_" (cat (str idx) "_t")))))
     (if (has exports nm) (xa-ffi-next-cb-typedef pfx (fx+ idx 1) exports) (cons nm (fx+ idx 1)))))
-;; Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
-(def- xa-ffi-collect-cb-typedefs-params (ps pfx cb-map idx lines-rev exports)
+;; Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map cb-set idx lines-rev)`.
+(def- xa-ffi-collect-cb-typedefs-params (ps pfx cb-map cb-set idx lines-rev exports)
   (if (null ps)
-    (list cb-map idx lines-rev)
+    (list cb-map cb-set idx lines-rev)
     (let ((ty (cdr (car ps))))
       (if (xa-ffi-c-fn-ty-p ty)
         (let* ((cps (xa-ffi-c-fn-params ty))
                (crty (xa-ffi-c-fn-ret ty))
                (key (xa-ffi-sig-type-key cps crty)))
           (if (has cb-map key)
-            (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map idx lines-rev exports)
+            (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map cb-set idx lines-rev exports)
             (let* ((td (xa-ffi-next-cb-typedef pfx idx exports))
                    (td-name (car td))
                    (cb-map1 (put cb-map key td-name))
+                   (cb-set1 (put cb-set td-name t))
                    (ret-c (xa-ffi-type-to-c99 crty))
-                   (ps-c (xa-ffi-c99-params-loop-cb cps 0 (map) cb-map1 ""))
+                   (ps-c (xa-ffi-c99-params-loop-cb cps 0 (map) cb-map1 cb-set1 ""))
                    (sep (if (and (fx> (len ret-c) 0) (fx= (at ret-c (fx- (len ret-c) 1)) 42)) "" " "))
                    (line (cat "typedef " (cat ret-c (cat sep (cat "(*" (cat td-name (cat ")(" (cat ps-c ");\n")))))))))
-              (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map1 (cdr td) (cons line lines-rev) exports))))
-        (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map idx lines-rev exports)))))
+              (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map1 cb-set1 (cdr td) (cons line lines-rev) exports))))
+        (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map cb-set idx lines-rev exports)))))
 ;; Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
-(def- xa-ffi-collect-cb-typedefs-decls (decls pfx cb-map idx lines-rev exports)
+(def- xa-ffi-collect-cb-typedefs-decls (decls pfx cb-map cb-set idx lines-rev exports)
   (if (null decls)
-    (list cb-map idx lines-rev)
+    (list cb-map cb-set idx lines-rev)
     (let* ((d (car decls))
            (ps (nth 3 d))
-           (res (xa-ffi-collect-cb-typedefs-params ps pfx cb-map idx lines-rev exports)))
-      (xa-ffi-collect-cb-typedefs-decls (cdr decls) pfx (nth 0 res) (nth 1 res) (nth 2 res) exports))))
-;; Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
-;; annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
-(def- xa-ffi-emit-exports-loop-cb-pfx (exps cb-map pfx acc)
+           (res (xa-ffi-collect-cb-typedefs-params ps pfx cb-map cb-set idx lines-rev exports)))
+      (xa-ffi-collect-cb-typedefs-decls (cdr decls) pfx (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) exports))))
+;; Format all `(export-c ...)` entries into C99 function prototype lines in O(N), using `cb-map`/`cb-set` for callback typedefs
+;; and annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()` when lifecycle exports are present.
+(def- xa-ffi-emit-exports-loop-cb-pfx (exps cb-map cb-set pfx has-life acc)
   (if (null exps)
-    acc
+    (string-join (reverse acc) "")
     (let* ((d (car exps))
            (csym (xa-ffi-exp-c-sym d))
            (ps (xa-ffi-exp-params d))
            (rty (xa-ffi-exp-ret d))
            (on-err (xa-ffi-exp-on-error d))
            (ret-c (xa-ffi-type-to-c99 rty))
-           (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map ""))
-           (note (if (equal on-err 0)
+           (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map cb-set ""))
+           (note (if (or (equal on-err 0) (not has-life))
                    ""
                    (cat " /* returns " (cat (str on-err) (cat " on runtime/lifecycle error; inspect " (cat pfx "alien_last_error() */"))))))
            (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c (cat ");" (cat note "\n")))))))
-      (xa-ffi-emit-exports-loop-cb-pfx (cdr exps) cb-map pfx (cat acc line)))))
-;; Concatenate a list of strings in order into a single string.
-(def xa-ffi-join-strs (xs acc) (if (null xs) acc (xa-ffi-join-strs (cdr xs) (cat acc (car xs)))))
+      (xa-ffi-emit-exports-loop-cb-pfx (cdr exps) cb-map cb-set pfx has-life (cons line acc)))))
+;; Concatenate a list of strings in order into a single string in O(N).
+(def xa-ffi-join-strs (xs acc) (if (equal acc "") (string-join xs "") (cat acc (string-join xs ""))))
 ;; Record public C export names and reject names that cannot be spelled unchanged in a portable header.
 (def- xa-ffi-header-export-names (exports seen)
   (if (null exports)
@@ -1242,28 +1239,16 @@
       (xa-ffi-hex-encode-loop s (fx+ i 1) n (cons (cat hi lo) acc)))))
 ;; Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED.
 (def- xa-ffi-emit-eb-registry-block ()
-  (xa-ffi-join-strs
-    (list "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n" "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n"
-          "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n"
-          "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n" "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n"
-          "#define EXT_BYTES_UNMAP_NONE 0U\n" "#define EXT_BYTES_UNMAP_MUNMAP 1U\n"
-          "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n" "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n"
-          "#define EXT_BYTES_OK 0\n" "#define EXT_BYTES_ERR_INVAL (-1)\n" "#define EXT_BYTES_ERR_BUSY (-2)\n"
-          "#define EXT_BYTES_ERR_NOMEM (-3)\n" "#define EXT_BYTES_ERR_VA_CAP (-4)\n"
-          "#define EXT_BYTES_ERR_RANGE (-5)\n" "#define EXT_BYTES_ERR_ALIGN (-6)\n"
-          "#define EXT_BYTES_ERR_OVERLAP (-7)\n" "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n"
-          "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n" "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n"
-          "#define EXT_BYTES_ERR_PINNED (-11)\n" "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n"
-          "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n" "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n"
-          "typedef struct ExtBytesRegistry {\n" "    uint64_t magic;\n" "    uint32_t abi_version;\n"
-          "    uint32_t reg_size;\n" "    uint64_t va_lock;\n" "    uint64_t next_owner_id;\n"
-          "    uint64_t next_gen;\n" "    uint64_t va_cap;\n" "    uint64_t va_reserved;\n" "    uint64_t r_ptr;\n"
-          "    uint64_t r_len;\n" "    uint64_t r_cap;\n" "    uint64_t next_res_id;\n" "    uint64_t f_ptr;\n"
-          "    uint64_t f_len;\n" "    uint64_t f_cap;\n" "    uint64_t reserved0;\n" "    uint64_t reserved1;\n"
-          "} ExtBytesRegistry;\n" "#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n")
-    ""))
-;; Target-aware C99/C++-compatible header emitter with explicit ext-bytes lifecycle toggle `has-eb`.
-(def xa-ffi-emit-header-for-tgt-opts (exports externs lib-pfx tgt-desc has-eb)
+  "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n#define EXT_BYTES_REGISTRY_ABI_V1 1U\n#define EXT_BYTES_UNMAP_NONE 0U\n#define EXT_BYTES_UNMAP_MUNMAP 1U\n#define EXT_BYTES_REVOKE_RETRYABLE 0U\n#define EXT_BYTES_REVOKE_QUARANTINE 1U\n#define EXT_BYTES_OK 0\n#define EXT_BYTES_ERR_INVAL (-1)\n#define EXT_BYTES_ERR_BUSY (-2)\n#define EXT_BYTES_ERR_NOMEM (-3)\n#define EXT_BYTES_ERR_VA_CAP (-4)\n#define EXT_BYTES_ERR_RANGE (-5)\n#define EXT_BYTES_ERR_ALIGN (-6)\n#define EXT_BYTES_ERR_OVERLAP (-7)\n#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n#define EXT_BYTES_ERR_PINNED (-11)\n#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n#define EXT_BYTES_ERR_TABLE_FULL (-14)\ntypedef struct ExtBytesRegistry {\n    uint64_t magic;\n    uint32_t abi_version;\n    uint32_t reg_size;\n    uint64_t va_lock;\n    uint64_t next_owner_id;\n    uint64_t next_gen;\n    uint64_t va_cap;\n    uint64_t va_reserved;\n    uint64_t r_ptr;\n    uint64_t r_len;\n    uint64_t r_cap;\n    uint64_t next_res_id;\n    uint64_t f_ptr;\n    uint64_t f_len;\n    uint64_t f_cap;\n    uint64_t reserved0;\n    uint64_t reserved1;\n} ExtBytesRegistry;\n#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n")
+;; Format `(pre . post)` or raw-string C declaration lines with prefix `pfx`, joined into one string.
+(def- xa-ffi-pfx-decls (pfx xs acc)
+  (if (null xs) (xa-ffi-join-strs (reverse acc) "")
+    (let ((x (car xs)))
+      (xa-ffi-pfx-decls pfx (cdr xs)
+        (if (pairp x) (cons (cdr x) (cons pfx (cons (car x) acc))) (cons x acc))))))
+
+;; Target-aware C99/C++-compatible header emitter with explicit `has-eb` and `has-life` toggles.
+(def xa-ffi-emit-header-for-tgt-fs (exports externs lib-pfx tgt-desc has-eb has-life)
   (let ((pfx (if (null lib-pfx) "" lib-pfx)))
     (if (null (xa-ffi-lib-prefix-valid-p pfx))
       (error (cat "FFI error: invalid --lib-prefix identifier: " (str pfx)))
@@ -1271,60 +1256,55 @@
                       (cat "ALIEN_FFI_HDR_" (cat (xa-ffi-hex-encode-loop pfx 0 (len pfx) nil) "_H"))
                       "ALIEN_FFI_EXPORTS_H"))
              (export-names (xa-ffi-header-export-names exports (map)))
-             (cb-r1 (xa-ffi-collect-cb-typedefs-decls externs pfx (map) 0 nil export-names))
-             (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1) export-names))
-             (cb-map (nth 0 cb-r2))
-             (cb-lines (reverse (nth 2 cb-r2)))
-             (cb-sec (if (null cb-lines)
-                       ""
-                       (cat "/* Callback function-pointer typedefs */\n" (cat (xa-ffi-join-strs cb-lines "") "\n"))))
-             (hdr (xa-ffi-join-strs
-                    (list "/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n" " *\n"
-                          " * Safety and ABI Contract (v1):\n"
-                          " * - c-str is param-only in v1 (disallowed as return values).\n" " * - " pfx
-                          "alien_last_error() returns a thread-local NUL-terminated UTF-8\n"
-                          " *   error string (or NULL) valid until the next Alien call or thread\n"
-                          " *   detach on the same thread.\n"
-                          " * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n"
-                          " *   cancellation across active Alien frames is Undefined Behavior.\n"
-                          " * - The host must quiesce all concurrent calls into this library and\n"
-                          " *   detach or join all worker threads before calling\n" " *   " pfx
-                          "alien_lib_shutdown() or dlclose().\n" " */\n#ifndef " guard "\n#define " guard "\n\n")
-                    ""))
-             (incs (cat "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n"
-                     "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"))
+             (cb-r1 (xa-ffi-collect-cb-typedefs-decls externs pfx (map) (map) 0 nil export-names))
+             (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1) (nth 3 cb-r1) export-names))
+             (cb-map (nth 0 cb-r2)) (cb-set (nth 1 cb-r2)) (cb-lines (reverse (nth 3 cb-r2)))
+             (cb-sec (if (null cb-lines) "" (cat "/* Callback function-pointer typedefs */\n" (cat (xa-ffi-join-strs cb-lines "") "\n"))))
+             (hdr (cat (if has-life
+                         (xa-ffi-pfx-decls pfx
+                           '("/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n *\n * Safety and ABI Contract (v1):\n * - c-str is param-only in v1 (disallowed as return values).\n"
+                             (" * - " . "alien_last_error() returns a thread-local NUL-terminated UTF-8\n *   error string (or NULL) valid until the next Alien call or thread\n *   detach on the same thread.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n * - The host must quiesce all concurrent calls into this library and\n *   detach or join all worker threads before calling\n")
+                             (" *   " . "alien_lib_shutdown() or dlclose().\n */\n")) nil)
+                         "/* Auto-generated by Alien (--emit-header --freestanding). Do not edit by hand.\n *\n * Safety and ABI Contract (freestanding zero-lifecycle leaf):\n * - Exports are directly callable with zero runtime or lifecycle init.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n */\n")
+                    (cat "#ifndef " (cat guard (cat "\n#define " (cat guard "\n\n"))))))
+             (incs "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
              (eb-reg (if has-eb (xa-ffi-emit-eb-registry-block) ""))
              (eb-life (if has-eb
-                        (xa-ffi-join-strs
-                          (list "/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n"
-                                "int32_t " pfx "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n"
-                                "int32_t " pfx "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n"
-                                "int32_t " pfx "alien_ext_bytes_disable_host_reg(void);\n"
-                                "int32_t " pfx "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n"
-                                "int32_t " pfx "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n"
-                                "int32_t " pfx "alien_ext_bytes_va_release(uint64_t res_id);\n"
-                                "int32_t " pfx "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n"
-                                "int64_t " pfx "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n"
-                                "int32_t " pfx "alien_ext_bytes_pin(int64_t slot_tok);\n"
-                                "int32_t " pfx "alien_ext_bytes_unpin(int64_t slot_tok);\n"
-                                "int32_t " pfx "alien_ext_bytes_revoke(int64_t slot_tok);\n"
-                                "int32_t " pfx "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n"
-                                "int32_t " pfx "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n")
-                          "")
+                        (xa-ffi-pfx-decls pfx
+                          '("/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n"
+                            ("int32_t " . "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n")
+                            ("int32_t " . "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n")
+                            ("int32_t " . "alien_ext_bytes_disable_host_reg(void);\n")
+                            ("int32_t " . "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n")
+                            ("int32_t " . "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n")
+                            ("int32_t " . "alien_ext_bytes_va_release(uint64_t res_id);\n")
+                            ("int32_t " . "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n")
+                            ("int64_t " . "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n")
+                            ("int32_t " . "alien_ext_bytes_pin(int64_t slot_tok);\n")
+                            ("int32_t " . "alien_ext_bytes_unpin(int64_t slot_tok);\n")
+                            ("int32_t " . "alien_ext_bytes_revoke(int64_t slot_tok);\n")
+                            ("int32_t " . "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n")
+                            ("int32_t " . "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n")) nil)
                         "\n"))
-             (life (xa-ffi-join-strs
-                    (list "/* Alien library lifecycle and error-reporting exports */\n" "uint32_t " pfx
-                          "alien_abi_version(void);\n" "int32_t " pfx "alien_lib_init(void);\n" "int32_t " pfx
-                          "alien_lib_thread_detach(void);\n" "int64_t " pfx "alien_lib_thread_trim(void);\n"
-                          "int32_t " pfx "alien_lib_shutdown(void);\n" "const char *" pfx "alien_last_error(void);\n"
-                          eb-life)
-                    ""))
-             (body (if (null exports)
-                     ""
+             (life (if has-life
+                     (cat (xa-ffi-pfx-decls pfx
+                            '("/* Alien library lifecycle and error-reporting exports */\n"
+                              ("uint32_t " . "alien_abi_version(void);\n")
+                              ("int32_t " . "alien_lib_init(void);\n")
+                              ("int32_t " . "alien_lib_thread_detach(void);\n")
+                              ("int64_t " . "alien_lib_thread_trim(void);\n")
+                              ("int32_t " . "alien_lib_shutdown(void);\n")
+                              ("const char *" . "alien_last_error(void);\n")) nil)
+                       eb-life)
+                     ""))
+             (body (if (null exports) ""
                      (cat "/* User-exported Alien functions (export-c) */\n"
-                       (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map pfx "") "\n"))))
+                       (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map cb-set pfx has-life nil) "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
         (xa-ffi-join-strs (list hdr incs eb-reg cb-sec life body ftr) "")))))
+;; Target-aware C99/C++-compatible header emitter with explicit ext-bytes lifecycle toggle `has-eb`.
+(def xa-ffi-emit-header-for-tgt-opts (exports externs lib-pfx tgt-desc has-eb)
+  (xa-ffi-emit-header-for-tgt-fs exports externs lib-pfx tgt-desc has-eb t))
 ;; Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32.
 (def- xa-ffi-emit-header-for-tgt (exports externs lib-pfx tgt-desc)
   (xa-ffi-emit-header-for-tgt-opts exports externs lib-pfx tgt-desc (xa-ffi-tgt-has-eb-host-p tgt-desc)))
@@ -2607,3 +2587,288 @@
                              (cons (list 21) (xa-cl2 19 5 (xa-cl3 1 4 5 (xa-ffi-cstr-restore-csaves saved b0))))
                              (cons (list 21) b0))))))
             (if (xa-be-x64-leaf-ends-p racc) (reverse racc) nil)))))))
+
+;; True when runtime symbol `cn` allocates in the freestanding stack scratch (`rt_ffi_ptr_add` / `rt_fs_u64_to_val`).
+(def- xa-fsc-scratch-rt-p (cn) (or (equal cn "rt_ffi_ptr_add") (equal cn "rt_fs_u64_to_val")))
+
+;; True when any block in `blks[b..nb)` calls a boxed freestanding scratch helper (`rt_ffi_ptr_add` / `rt_fs_u64_to_val`).
+(def- xa-fsc-fn-has-scratch-p ((blks vec) (b i64) (i i64) (nb i64))
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+      (if (fx>= i ni)
+        (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
+          (if (and (equal top "tailcall.rt") (xa-fsc-scratch-rt-p (xa-air-v-callee-name (xa-air-term-args tm))))
+            t (xa-fsc-fn-has-scratch-p blks (fx+ b 1) 0 nb)))
+        (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+          (if (and (equal op "call.rt") (xa-fsc-scratch-rt-p (xa-air-v-callee-name (xa-air-inst-args ins))))
+            t (xa-fsc-fn-has-scratch-p blks b (fx+ i 1) nb)))))))
+
+;; Collect direct scratch-rt caller names across `fns` with zero map allocations (returns `nil` when unused).
+(def- xa-fsc-scratch-seeds (fns acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
+      (xa-fsc-scratch-seeds (cdr fns)
+        (if (xa-fsc-fn-has-scratch-p blks 0 0 (vec-len blks)) (cons (xa-air-fn-name fn) acc) acc)))))
+
+;; Scan direct user callees across `blks[b..nb)` of one function into list `cs` (preserving multiplicity).
+(def xa-fsc-scan-callees ((blks vec) (b i64) (i i64) (nb i64) fmap cs)
+  (if (fx>= b nb) cs
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+      (if (fx>= i ni)
+        (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (cn (if (xa-fsc-tc-p top) (xa-air-v-callee-name (xa-air-term-args tm)) nil)))
+          (xa-fsc-scan-callees blks (fx+ b 1) 0 nb fmap (if (and (stringp cn) (has fmap cn)) (cons cn cs) cs)))
+        (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
+               (cn (if (xa-fsc-call-p op) (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
+          (xa-fsc-scan-callees blks b (fx+ i 1) nb fmap (if (and (stringp cn) (has fmap cn)) (cons cn cs) cs)))))))
+
+;; Insert caller `nm` into reverse call-graph map `rcg` for every direct callee in `cs`.
+(def- xa-fsc-add-rcg (nm cs rcg)
+  (if (null cs) rcg (xa-fsc-add-rcg nm (cdr cs) (put rcg (car cs) (cons nm (get rcg (car cs)))))))
+
+;; Build reverse call graph `rcg` across module functions `fns` in O(V + E) (invoked only when scratch seeds exist).
+(def- xa-fsc-build-rcg (fns fmap rcg)
+  (if (null fns) rcg
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn)))
+      (xa-fsc-build-rcg (cdr fns) fmap (xa-fsc-add-rcg nm (xa-fsc-scan-callees blks 0 0 (vec-len blks) fmap nil) rcg)))))
+
+;; Compute map `c-sym -> t` of exports that transitively call boxed scratch rt helpers in O(V + E + |exps|).
+(def- xa-fsc-pa-exps-map (exps reaches acc)
+  (if (or (null exps) (fx= (map-len reaches) 0)) acc
+    (let* ((d (car exps)) (afn (string-downcase (str (xa-ffi-exp-alien-fn d)))))
+      (xa-fsc-pa-exps-map (cdr exps) reaches (if (has reaches afn) (put acc (xa-ffi-exp-c-sym d) t) acc)))))
+
+;; Compute `c-sym -> t` map of freestanding exports reaching boxed scratch rt helpers (building call graph only on demand).
+(def xa-fsc-pa-exps-for (fns fmap exps)
+  (let ((seeds (xa-fsc-scratch-seeds fns nil)))
+    (if (null seeds) (map)
+      (xa-fsc-pa-exps-map exps (xa-fsc-g-rev-bfs seeds (xa-fsc-build-rcg fns fmap (map)) (map) (map)) (map)))))
+
+;; Enqueue unseen forward neighbors `es` into `um` and `wl`.
+(def- xa-fsc-cp-grow-bfs-e (es wl fwd um)
+  (if (null es) (xa-fsc-cp-grow-bfs wl fwd um)
+    (let* ((it (car es)) (nm (car it)) (v (cdr it)) (vm (get um nm)))
+      (if (and (mapp vm) (has vm v))
+        (xa-fsc-cp-grow-bfs-e (cdr es) wl fwd um)
+        (xa-fsc-cp-grow-bfs-e (cdr es) (cons it wl) fwd (put um nm (put (if (mapp vm) vm (map)) v t)))))))
+
+;; Forward `O(V + E)` BFS growing `um` along directed edges `fwd`.
+(def- xa-fsc-cp-grow-bfs (wl fwd um)
+  (if (null wl) um
+    (let* ((it (car wl)) (k (cat (car it) (cat ":" (cdr it)))))
+      (xa-fsc-cp-grow-bfs-e (get fwd k) (cdr wl) fwd um))))
+
+;; Strictly `O(V + E + I)` forward growth for `xa-fsc-unbox-cptr-mod` via 1-pass graph build + BFS.
+(def xa-fsc-cp-grow-wl (fns fmap exp-m info-m um0)
+  (let* ((gr (xa-fsc-cp-fwd-graph fns fmap exp-m info-m (map) um0))
+         (fwd (car gr)) (um (cdr gr))
+         (wl (map-fold (lambda (acc nm vm)
+                         (map-fold (lambda (a v _t) (cons (cons nm v) a)) acc vm)) nil um)))
+    (xa-fsc-cp-grow-bfs wl fwd um)))
+
+;; Add per-callee call counts `cm` into global incoming call counts `incnt`.
+(def xa-fsc-cp-add-incnt (cm incnt)
+  (map-fold (lambda (im g c) (put im g (fx+ (if (has im g) (get im g) 0) c))) incnt cm))
+
+;; Apply non-zero call-count delta `d` for callee `g` onto `(cons incnt zeroed)`.
+(def- xa-fsc-cp-bump-ic (pr g (d i64))
+  (let* ((im (car pr)) (zm (cdr pr)) (n1 (fx+ (if (has im g) (get im g) 0) d))
+         (zm1 (cond ((and (fx< d 0) (fx<= n1 0)) (put zm g t)) ((and (fx> d 0) (fx> n1 0) (has zm g)) (del zm g)) (t zm))))
+    (cons (put im g n1) zm1)))
+
+;; Apply net call-count deltas `cm1 - cm0` onto `(cons incnt zeroed)`, skipping unchanged callees (`c1 == c0`).
+(def xa-fsc-cp-diff-incnt (cm0 cm1 incnt zeroed)
+  (let ((p1 (map-fold (lambda (pr g c0)
+                        (let ((d (fx- (if (has cm1 g) (get cm1 g) 0) c0))) (if (fx= d 0) pr (xa-fsc-cp-bump-ic pr g d))))
+              (cons incnt zeroed) cm0)))
+    (map-fold (lambda (pr g c1) (if (has cm0 g) pr (xa-fsc-cp-bump-ic pr g c1))) p1 cm1)))
+
+;; True when AIR-L op `op` is a pure, trap-free, side-effect-free scalar instruction.
+(def xa-fsc-cp-pure-scalar-op-p (op)
+  (xa-set-has op
+    " h.const l.copy h.refine l.bitcast l.fix.word l.val.bits l.add l.sub l.mul l.umulh l.smulh l.and l.or l.xor l.shl l.sar l.shr l.rotl l.rotr l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.bswap l.popcnt l.ctz l.clz l.fadd l.fsub l.fmul l.fdiv l.fneg l.fabs l.fsqrt l.fmin l.fmax l.fcmp l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.f16.widen l.f16.narrow "))
+
+;; Push pairwise operands from equal-length lists `as1` and `as2` onto `wl`; returns `(cons ok wl1)`.
+(def- xa-fsc-cp-push-op-pairs (as1 as2 wl)
+  (cond
+    ((and (null as1) (null as2)) (cons t wl))
+    ((or (null as1) (null as2)) (cons nil wl))
+    (t (xa-fsc-cp-push-op-pairs (cdr as1) (cdr as2) (cons (cons (car as1) (car as2)) wl)))))
+
+;; True when every `(o1 . o2)` pair in `wl` computes the exact same pure scalar expression in `dm` (bounded by `steps`).
+(def xa-fsc-cp-pure-ops-eq-wl (wl dm (steps i64))
+  (cond
+    ((null wl) t)
+    ((fx<= steps 0) nil)
+    (t (let* ((pr (car wl)) (o1 (car pr)) (o2 (cdr pr)) (rest (cdr wl)))
+         (cond
+           ((equal o1 o2) (xa-fsc-cp-pure-ops-eq-wl rest dm steps))
+           ((let ((v1 (xa-fsc-vnm o1)) (v2 (xa-fsc-vnm o2))) (and (stringp v1) (stringp v2)))
+            (let ((i1 (get dm (xa-fsc-vnm o1))) (i2 (get dm (xa-fsc-vnm o2))))
+              (if (or (null i1) (null i2)) nil
+                (let ((op1 (str (xa-air-inst-op i1))) (ds1 (xa-air-inst-dsts i1)) (ds2 (xa-air-inst-dsts i2)))
+                  (if (and (equal op1 (str (xa-air-inst-op i2))) (xa-fsc-cp-pure-scalar-op-p op1)
+                           (fx= (xa-list-len ds1) 1) (fx= (xa-list-len ds2) 1)
+                           (pairp (car ds1)) (pairp (cdr (car ds1))) (pairp (car ds2)) (pairp (cdr (car ds2)))
+                           (equal (str (nth 1 (car ds1))) (str (nth 1 (car ds2))))
+                           (equal (cdr (cdr (car ds1))) (cdr (cdr (car ds2))))
+                           (equal (xa-air-inst-facts i1) (xa-air-inst-facts i2))
+                           (equal (xa-air-inst-attrs i1) (xa-air-inst-attrs i2)))
+                    (let ((pr2 (xa-fsc-cp-push-op-pairs (xa-air-inst-args i1) (xa-air-inst-args i2) rest)))
+                      (if (car pr2) (xa-fsc-cp-pure-ops-eq-wl (cdr pr2) dm (fx- steps 1)) nil))
+                    nil)))))
+           (t nil))))))
+
+;; True when fast-path edge args `fas` match cold edge args `jas` at every non-`rv` position (allowing pure split-edge clones).
+(def xa-fsc-cp-edge-match-p (fas jas rv dm)
+  (cond
+    ((and (null fas) (null jas)) t)
+    ((or (null fas) (null jas)) nil)
+    ((and (stringp rv) (equal (xa-fsc-vnm (car jas)) rv))
+     (xa-fsc-cp-edge-match-p (cdr fas) (cdr jas) rv dm))
+    ((xa-fsc-cp-pure-ops-eq-wl (list (cons (car fas) (car jas))) dm 32)
+     (xa-fsc-cp-edge-match-p (cdr fas) (cdr jas) rv dm))
+    (t nil)))
+
+;; Return the first index of `(var v)` in operand list `ops`, or `-1` if absent.
+(def xa-fsc-cp-var-pos (ops v (i i64))
+  (cond
+    ((or (null ops) (not (stringp v))) -1)
+    ((equal (xa-fsc-vnm (car ops)) v) i)
+    (t (xa-fsc-cp-var-pos (cdr ops) v (fx+ i 1)))))
+
+;; True when every instruction in `iv[i..n)` is a pure side-effect-free scalar op.
+(def- xa-fsc-cp-pure-iv-p ((iv vec) (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((xa-fsc-cp-pure-scalar-op-p (str (xa-air-inst-op (vec-ref iv i)))) (xa-fsc-cp-pure-iv-p iv (fx+ i 1) n))
+    (t nil)))
+
+;; Unwrap up to `steps` 0-param pure scalar split-edge `jump` blocks starting from `(jnm, jas)`.
+(def xa-fsc-cp-unwrap-split-edge (jnm jas (blks vec) blkidx (steps i64))
+  (if (or (fx<= steps 0) (not (null jas)))
+    (list jnm jas)
+    (let ((jblk (xa-fsc-blk-at blks blkidx jnm)))
+      (if (or (null jblk) (not (null (xa-air-blk-params jblk)))
+              (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "handler")
+              (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "loop-header"))
+        (list jnm jas)
+        (let* ((iv (xa-air-blk-insts jblk)) (tm (xa-air-blk-term jblk))
+               (ta (if (null tm) nil (xa-air-term-args tm))))
+          (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "jump")
+                   (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'blk-ref)
+                   (not (equal (str (xa-air-v-op-arg1 (car ta))) jnm))
+                   (xa-fsc-cp-pure-iv-p iv 0 (vec-len iv)))
+            (xa-fsc-cp-unwrap-split-edge (str (xa-air-v-op-arg1 (car ta))) (nth 2 (car ta)) blks blkidx (fx- steps 1))
+            (list jnm jas)))))))
+
+;; Match a `(p int)` tag-0/tag-6 re-check terminator `tm` on `exp-v` (or any var if nil); returns `(cons (list rv jnm jas cnm tg w) aeq1)`.
+(def xa-fsc-cp-int-recheck-br (tm exp-v dm (blks vec) blkidx aeq)
+  (let ((ta (xa-fsc-br3-ta tm)))
+    (if (or (null ta) (not (null (nth 2 (nth 2 ta)))))
+      (cons nil aeq)
+      (let* ((cnm (xa-air-v-op-arg1 (nth 0 ta))) (t0 (xa-fsc-cp-tag0-var cnm dm)))
+        (if (or (null t0) (and (stringp exp-v) (not (equal (car t0) exp-v))))
+          (cons nil aeq)
+          (let* ((rv (car t0)) (tg (cdr t0))
+                 (w (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args (get dm tg)))))
+                 (oblk (xa-fsc-blk-at blks blkidx (str (xa-air-v-op-arg1 (nth 2 ta)))))
+                 (ota (if (and (not (null oblk)) (null (xa-air-blk-params oblk))) (xa-fsc-cp-tag6-br-ok-p oblk tg blks blkidx) nil)))
+            (if (null ota) (cons nil aeq)
+              (let ((ar (xa-fsc-cp-blks-alpha-eq-cached (nth 1 ta) (nth 1 ota) blks blkidx aeq)))
+                (if (car ar)
+                  (cons (list rv (str (xa-air-v-op-arg1 (nth 1 ta))) (nth 2 (nth 1 ta)) cnm tg w) (cdr ar))
+                  (cons nil (cdr ar)))))))))))
+
+;; Match a join block holding a jump-threaded `(p int)` re-check on `jp` (any indeg) or `cdst` (`indeg == 1`);
+;; returns `(cons (list rv jnm2 jas2) aeq1)`.
+(def xa-fsc-cp-shape-b-info (jnm jas cdst dm (blks vec) blkidx idg aeq)
+  (let* ((jblk (xa-fsc-blk-at blks blkidx jnm)) (jar (xa-list-len jas)))
+    (if (or (null jblk) (and (fx= jar 0) (not (equal (get idg jnm) 1)))
+            (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "handler")
+            (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "loop-header")
+            (not (fx= (xa-list-len (xa-air-blk-params jblk)) jar)))
+      (cons nil aeq)
+      (let ((rv (if (fx= jar 1) (xa-air-v-param-name (car (xa-air-blk-params jblk))) cdst)))
+        (if (not (stringp rv)) (cons nil aeq)
+          (let* ((rr (xa-fsc-cp-int-recheck-br (xa-air-blk-term jblk) rv dm blks blkidx aeq))
+                 (rc (car rr)) (aeq1 (cdr rr)) (jiv (xa-air-blk-insts jblk)))
+            (if (and (not (null rc)) (xa-fsc-cp-pure-iv-p jiv 0 (vec-len jiv)))
+              (cons (list rv (nth 1 rc) (nth 2 rc)) aeq1)
+              (cons nil aeq1))))))))
+
+;; Shorthand for `xa-fsc-cp-fast-subgraph-ok-p` starting from single entry block `tnm`.
+(def- xa-fsc-cp-fg-ok (tnm fnm jnm jas rv dm (blks vec) blkidx idg)
+  (xa-fsc-cp-fast-subgraph-ok-p (list tnm) fnm jnm jas rv dm blks blkidx idg (map) 16 nil))
+
+;; Match a compiler-emitted inline FFI diamond `(tnm, fnm)` on pointer `pv` (including jump-threaded `(p int)` re-checks
+;; and pure scalar split-edge blocks); returns `(cons (list rtn cdst jnm tok jas pidx is-jmp) aeq1)` or `(cons nil aeq1)`.
+(def xa-fsc-cp-match-diamond (tnm fnm pv (blks vec) blkidx idg dm aeq)
+  (let* ((tblk (xa-fsc-blk-at blks blkidx tnm)) (fblk (xa-fsc-blk-at blks blkidx fnm))
+         (cr (xa-fsc-cp-cold-ffi-info fblk pv dm blks blkidx aeq)) (cf (car cr)) (aeq1 (cdr cr)))
+    (cond
+      ((or (null tblk) (null cf) (not (xa-air-v-has-attr-p (xa-air-blk-attrs tblk) (nth 3 cf)))) (cons nil aeq1))
+      ((xa-fsc-cp-fg-ok tnm fnm (nth 2 cf) (nth 4 cf) (nth 1 cf) dm blks blkidx idg) (cons cf aeq1))
+      (t (let* ((uw (xa-fsc-cp-unwrap-split-edge (nth 2 cf) (nth 4 cf) blks blkidx 4))
+                (u-jnm (nth 0 uw)) (u-jas (nth 1 uw)))
+           (cond
+             ((and (not (equal u-jnm (nth 2 cf))) (xa-fsc-cp-fg-ok tnm fnm u-jnm u-jas (nth 1 cf) dm blks blkidx idg))
+              (cons (list (nth 0 cf) (nth 1 cf) u-jnm (nth 3 cf) u-jas (xa-fsc-cp-var-pos u-jas (nth 1 cf) 0) (nth 6 cf)) aeq1))
+             ((not (nth 6 cf)) (cons nil aeq1))
+             (t (let* ((sr (xa-fsc-cp-shape-b-info (nth 2 cf) (nth 4 cf) (nth 1 cf) dm blks blkidx idg aeq1))
+                       (sb (car sr)) (aeq2 (cdr sr)))
+                  (if (null sb) (cons nil aeq2)
+                    (let* ((s-ok (xa-fsc-cp-fg-ok tnm fnm (nth 1 sb) (nth 2 sb) (nth 0 sb) dm blks blkidx idg))
+                           (suw (if s-ok nil (xa-fsc-cp-unwrap-split-edge (nth 1 sb) (nth 2 sb) blks blkidx 4)))
+                           (sj (if s-ok (nth 1 sb) (nth 0 suw))) (sa (if s-ok (nth 2 sb) (nth 1 suw))))
+                      (if (or s-ok (and (not (equal sj (nth 1 sb))) (xa-fsc-cp-fg-ok tnm fnm sj sa (nth 0 sb) dm blks blkidx idg)))
+                        (let ((j0 (fx> (xa-list-len (nth 4 cf)) 0)))
+                          (cons (list (nth 0 cf) (nth 1 cf) (if j0 (nth 2 cf) sj) (nth 3 cf)
+                                      (if j0 (nth 4 cf) sa) (if j0 0 (xa-fsc-cp-var-pos sa (nth 0 sb) 0)) t) aeq2))
+                        (cons nil aeq2))))))))))))
+
+;; Record undirected call-graph edges between `fnm` and callees `cs` into `adj`.
+(def- xa-fsc-cp-cg-add (fnm cs adj)
+  (if (null cs) adj
+    (let ((g (car cs)))
+      (xa-fsc-cp-cg-add fnm (cdr cs)
+        (if (equal g fnm) adj (put (put adj fnm (cons g (get adj fnm))) g (cons fnm (get adj g))))))))
+
+;; Build lightweight undirected user call graph across `fns` for lazy `c-ptr` participation discovery.
+(def- xa-fsc-cp-cg-fns (fns fmap adj)
+  (if (null fns) adj
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
+      (xa-fsc-cp-cg-fns (cdr fns) fmap (xa-fsc-cp-cg-add (xa-air-fn-name fn) (xa-fsc-scan-callees blks 0 0 (vec-len blks) fmap nil) adj)))))
+
+;; Compute `fn-name -> t` set of functions in call-graph components touching `um-base`.
+(def xa-fsc-cp-part-fns (fns fmap um-base)
+  (let ((wl (map-fold (lambda (a k _v) (cons k a)) nil um-base)))
+    (if (null wl) (map)
+      (xa-fsc-g-rev-bfs wl (xa-fsc-cp-cg-fns fns fmap (map)) (map) (map)))))
+
+;; Convert one `l.select` value arm `a` to raw `i64` (materializing `l.bitcast` if `im`-only); returns `(list a' pre' id')`.
+(def xa-fsc-cp-conv-one (a vm im (id i64) pre)
+  (let ((vn (xa-fsc-vnm a)))
+    (if (and (stringp vn) (not (has vm vn)) (has im vn))
+      (let ((tn (cat "_fsc_c_" (str id))))
+        (list (xa-air-vop tn) (cons (xa-fsc-mkbc tn (xa-air-iop (get im vn)) nil) pre) (fx+ id 1)))
+      (list a pre id))))
+
+;; Audit an `l.select` instruction `(l.select cond a1 a2)` under `(vm, im, vbm)` for `xa-fsc-cp-audit-fn`.
+(def xa-fsc-cp-audit-select (d du as fnm vm im vbm bad)
+  (let* ((v0 (xa-fsc-vnm (nth 0 as))) (v1 (xa-fsc-vnm (nth 1 as))) (v2 (xa-fsc-vnm (nth 2 as)))
+         (b0 (xa-fsc-cp-banv (if (and (stringp v0) (has vm v0)) (xa-fsc-cp-ban1 bad fnm v0) bad) fnm v0 vbm))
+         (b2 (xa-fsc-cp-banv (xa-fsc-cp-banv b0 fnm v1 vbm) fnm v2 vbm))
+         (u1 (and (stringp v1) (has vm v1))) (u2 (and (stringp v2) (has vm v2)))
+         (ok1 (and (stringp v1) (or u1 (has im v1)))) (ok2 (and (stringp v2) (or u2 (has im v2)))))
+    (cond
+      ((and du (or (not ok1) (not ok2))) (xa-fsc-cp-ban1 b2 fnm d))
+      ((not du) (let ((ba (if u1 (xa-fsc-cp-ban1 b2 fnm v1) b2))) (if u2 (xa-fsc-cp-ban1 ba fnm v2) ba)))
+      (t b2))))
+
+;; Add reverse ban-propagation edges between `l.select` dst `d` and one value arm `a`.
+(def xa-fsc-cp-rev-sel-arm (a fnm d vm im rev)
+  (let ((vn (xa-fsc-vnm a)))
+    (if (not (and (stringp vn) (has vm vn))) rev
+      (let ((r0 (xa-fsc-cp-e1 rev fnm d fnm vn)))
+        (if (has im vn) r0 (xa-fsc-cp-e1 r0 fnm vn fnm d))))))
