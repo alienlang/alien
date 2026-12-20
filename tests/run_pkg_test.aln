@@ -26,7 +26,7 @@
 ;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   bvp_colloc Pure 4th-order Lobatto IIIA BVP collocation, O(M*n^3) pivoted ABD, eigenvalue/continuation oracles, SHA-256 parity across all targets, and 51,200 hostile/wide-int/forged-struct trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
-;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
+;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, 52,224 edge trials per heap mode, and Wasm32 compact no-tail-call check.
 ;;;   (default: all)
 ;;;   sdp   Pure SDP suite (sdp_{core,ipm,admm}): Householder+QR eig/PSD, HKM/NT IPM (< 1e-10), HSDE-ADMM, Max-Cut, Lyapunov LMI, SOS, private ctors, 4-target SHA-256 parity, and 51,200 hostile/wide-int/forged trials.
 ;;;   ecc   Pure channel and storage coding oracles, exact cross-target SHA-256 parity, and 60,000 bounded edge trials per native heap mode.
@@ -4101,7 +4101,9 @@
     (transcript-parity repo-dir alien tmp-dir "pgm" "tests/pgm_hmm_crf_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "pgm 52,224 malformed/wide-int inputs"
       "tests/pgm_hmm_crf_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
-      "PGM_EDGE_OK TRIALS=52224" (mem-limits 16777216 67108864 0) (list 'o2 'o2gc))))
+      "PGM_EDGE_OK TRIALS=52224" (mem-limits 16777216 67108864 0) (list 'o2 'o2gc))
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "pgm_edge"
+      "tests/pgm_hmm_crf_edge_test.aln" (list "--strict-types" "--caps" "none") nil)))
 
 ;; Bounds the hostile-input corpus in both native heap modes, including process RSS where GNU time is available.
 (def- run-mvg-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
