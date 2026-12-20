@@ -2979,19 +2979,31 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
 
 Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro !try`, live & verified; uses `xa-try` stat probes and enforces POSIX trailing-`/` `ENOTDIR` checks).
 
-- **[`symlink-p`](../lib/fs_safe.aln#L321):**
+- **[`symlink-p`](../lib/fs_safe.aln#L324):**
   - **Signature:** `(symlink-p p)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Query file metadata via `sys-lstat` and check `S_IFLNK` bitmask (`40960`) to test if path `p` is a symlink.
-- **[`realpath-m`](../lib/fs_safe.aln#L332):**
+- **[`has-descendant-after-p`](../lib/fs_safe.aln#L347):**
+  - **Signature:** `(has-descendant-after-p p i n)`
+  - **Cap:** `pure`
+  - **Description:** Return `t` when the first non-empty component in `p[i..n)` after skipping leading `'/'` and `.` segments exists and is not `..` (so `/tmp/.`, `/var//./.`, and `/tmp/../child` return `nil`, while `/tmp//a`, `/tmp/./sub`, and `/tmp/.hidden` return `t`).
+- **[`apple-sys-link-policy-p`](../lib/fs_safe.aln#L361):**
+  - **Signature:** `(apple-sys-link-policy-p darwin pfx has-child tgt priv-dir-p target-dir-p)`
+  - **Cap:** `pure`
+  - **Description:** Host-OS-gated pure policy permitting only macOS's `/tmp` -> `private/tmp` and `/var` -> `private/var` strict ancestors when `/private` and `/private<pfx>` are real directories.
+- **[`symlink-ancestor-p`](../lib/fs_safe.aln#L422):**
+  - **Signature:** `(symlink-ancestor-p p darwin)`
+  - **Cap:** `!fs-ro !try`
+  - **Description:** Probe each path component of `p` once via `sys-lstat` (skipping consecutive `'/'` runs; bounded by OS `PATH_MAX` because no `fstatat` primitive exists yet), returning `t` if any component is a symlink (other than a detected-Darwin `/tmp` or `/var` ancestor whose first non-`.` component exists and is not `..`) or fails `lstat`. Callers must pass detected host OS state for `darwin` and pre-reject `..` traversal.
+- **[`realpath-m`](../lib/fs_safe.aln#L433):**
   - **Signature:** `(realpath-m p)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles; rejects non-directory targets ending with `/`), returning `(cons t canonical-path)` or `(cons nil err-msg)`.
-- **[`resolve-canonical`](../lib/fs_safe.aln#L341):**
+- **[`resolve-canonical`](../lib/fs_safe.aln#L442):**
   - **Signature:** `(resolve-canonical workspace raw-path)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`.
-- **[`walk-files-safe`](../lib/fs_safe.aln#L446):**
+- **[`walk-files-safe`](../lib/fs_safe.aln#L547):**
   - **Signature:** `(walk-files-safe dir workspace)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops.
