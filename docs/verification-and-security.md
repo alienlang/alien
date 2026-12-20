@@ -196,10 +196,10 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
     - [`alien_security_invariants.lean`](../bench/verify/alien_security_invariants.lean) (**140** theorems)
     - [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) (**159** theorems, 53/53 laws)
     - [`alien_macro_proofs.lean`](../bench/verify/alien_macro_proofs.lean) (**86** theorems)
-    - [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (**57** theorems)
+    - [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (**63** theorems)
     - [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (**45** theorems)
     - [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (**25** theorems)
-  - **Auto-Proved / Checked Scope:** **512** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3221), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
+  - **Auto-Proved / Checked Scope:** **518** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3221), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
 
 ### Empirical Proof: Real Bugs Caught by Verification
 
@@ -445,7 +445,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 `make verify` ([`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln), using [`bench/verify/audit_verif.aln`](../bench/verify/audit_verif.aln) and [`bench/verify/opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln)) requires **only `lean`** (zero `python3`) and **fails closed (exit 1)** if `lean` is absent. It asserts minimum theorem counts and executes:
 
-- **512 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
+- **518 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
 - **Static proof-file audit** (before Lean runs; standalone via `run_verify.aln --audit-lean-file FILE`):
   - **Fail-closed Lean 4.36.0 lexer:** Follows `whitespace`, `tokenFnAux`, `identFnAux`, and `numberFnAux`, marking parser-dependent forms as forbidden: non-whitespace-gapped `--`/`/-` (`<--`, `//-`, `\/-`), `{` in any string, quotes/raw strings glued to symbols (`!'"'`, `[0]' '"'`, `!r"\"`, while `xs[i]'(by omega)` stays legal), identifiers glued to numerals (`1axiom`, `1_000axiom`, `0x1_amacro`, `1.5_0axiom`, `p.1theorem`), invalid numerals, guillemet identifiers, and unclosed literals or comments.
   - **Inert literals & exact Unicode/numeral rules:** Strings, raw strings, char literals (including raw newlines as in `charLitFnAux`), and name literals (`` `x ``, `` `private ``, `` `end ``) become single inert tokens (never whitespace), while forbidden words inside name literals are still reported. Identifiers use Lean's `isIdFirst`/`isIdRest` ranges, numerals accept `_` separators per `takeDigitsFn`, and whitespace is strictly space, tab, LF, and CR.
