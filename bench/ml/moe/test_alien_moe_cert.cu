@@ -209,20 +209,343 @@ static void test_m40_and_router_adversarial() {
     CHECK_CUDA(cudaMemcpy(dx, h_x.data(), 256, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(dl, h_log, 8, cudaMemcpyHostToDevice));
 
-    /* B = 0 exact contract: zeroed counts, offsets, aux_loss, NULL 0-byte spans allowed. */
-    CHECK_CUDA(cudaMemset(dc, 0x7f, 16));
-    CHECK_CUDA(cudaMemset(doff, 0x7f, 16));
-    CHECK_CUDA(cudaMemset(daux, 0x7f, 16));
+    /* B = 0 exact contract: malformed (NULL, >0), misaligned, wrapping, and overlapping spans
+     * must fail closed BEFORE any cudaMemsetAsync across both direct and args entry points.
+     * Enqueue sentinel fills on the same tested nonblocking stream st for strict stream ordering. */
+    void *wrap16 = (void *)(UINTPTR_MAX - 15u);
+    void *wrap4  = (void *)(UINTPTR_MAX - 3u);
+    CHECK_CUDA(cudaMemsetAsync(dc, 0x5a, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(doff, 0x5a, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(daux, 0x5a, 16, st));
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, -1, 1.0f,
+        nullptr, 0, nullptr, 0, (int32_t *)((char *)dc + 1), 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=-1 checked before span align");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, (const char *)dx + 1, 17 * 256, dl, 17 * 8, 0, 17, 1.0f,
+        di, 17 * 4, dw, 17 * 4, dc, 16, doff, 16, dsm, 17 * 4, dwp, 17 * 4, dxp, 17 * 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B>max checked before span align");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 2, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 logits_is_bf16=2");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, -1, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 logits_is_bf16=-1");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, -0.1f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 aux_alpha<0");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1e4f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 aux_alpha>=1e4");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, NAN,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 aux_alpha=NaN");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 1, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null x 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 1, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null logits 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 1, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_idx 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 1, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_w 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 1, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_slot_map 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 1, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_w_perm 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 1, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_x_perm 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 1, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_aux_loss 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 0, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 non-null out_aux_loss 0B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 3, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 short out_aux_loss 3B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 0, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 non-null out_counts 0B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 7, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 short out_counts 7B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 11, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 short out_offsets 11B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 1, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, nullptr, 1, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null logits 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        nullptr, 1, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_idx 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, nullptr, 1, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_topk_w 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, nullptr, 1, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_slot_map 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, nullptr, 1, dxp, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_w_perm 1B non-null siblings");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 0, dl, 0, 0, 0, 1.0f,
+        di, 0, dw, 0, dc, 16, doff, 16, dsm, 0, dwp, 0, nullptr, 1, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 null out_x_perm 1B non-null siblings");
+    /* B = 0 misalignment rejections across all 10 spans. */
+    CHECK_EQ(alien_moe_gate_dispatch(eng, (const char *)dx + 1, 1, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned x");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, (const char *)dl + 1, 1, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned logits");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        (int32_t *)((char *)di + 1), 1, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_topk_idx");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, (float *)((char *)dw + 1), 1, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_topk_w");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, (int32_t *)((char *)dc + 1), 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, (int32_t *)((char *)doff + 1), 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, (int32_t *)((char *)dsm + 1), 1, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_slot_map");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, (float *)((char *)dwp + 1), 1, nullptr, 0, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_w_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, (char *)dxp + 1, 1, daux, 16, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_x_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, (float *)((char *)daux + 2), 4, st),
+        AMOE_ERR_MISALIGNED, "m40 B=0 misaligned out_aux_loss");
+    /* B = 0 address-range wrap rejections across all 10 spans. */
+    CHECK_EQ(alien_moe_gate_dispatch(eng, wrap16, 16, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap x");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, wrap16, 16, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap logits");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        (int32_t *)wrap16, 16, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_topk_idx");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, (float *)wrap16, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_topk_w");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, (int32_t *)wrap16, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, (int32_t *)wrap16, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, (int32_t *)wrap16, 16, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_slot_map");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, (float *)wrap16, 16, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_w_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, wrap16, 16, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_x_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, (float *)wrap4, 4, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 wrap out_aux_loss");
+    /* B = 0 overlap rejections: inputs vs outputs and pairwise outputs. */
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dc, 1, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap x vs out_counts 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, doff, 16, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap x vs out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, daux, 16, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap x vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, di, 16, nullptr, 0, 0, 0, 1.0f,
+        di, 16, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap x vs out_topk_idx");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, dc, 1, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap logits vs out_counts 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, doff, 16, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap logits vs out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, daux, 16, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap logits vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, dw, 16, 0, 0, 1.0f,
+        nullptr, 0, dw, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap logits vs out_topk_w");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        dc, 1, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_topk_idx vs out_counts 1B");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, (float *)dc, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_topk_w vs out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, (float *)doff, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_topk_w vs out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, dc, 16, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_slot_map vs out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, (float *)dc, 16, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_w_perm vs out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, daux, 16, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_w_perm vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, dc, 16, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_x_perm vs out_counts");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, daux, 16, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_x_perm vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        di, 16, (float *)di, 16, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_topk_idx vs out_topk_w");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, dc, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_counts vs out_offsets");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, (float *)dc, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_counts vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, (float *)doff, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_offsets vs out_aux_loss");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, dsm, 16, (float *)dsm, 16, nullptr, 0, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_slot_map vs out_w_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, dwp, 16, dwp, 16, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=0 overlap out_w_perm vs out_x_perm");
+    /* B = 1 under-sized span rejections (fail closed before any kernel launch). */
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 255, dl, 16, 0, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short x");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 7, 0, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short logits f32");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 3, 1, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short logits bf16");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
+        di, 3, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short out_topk_idx");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
+        di, 16, dw, 3, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short out_topk_w");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 3, dwp, 16, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short out_slot_map");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 3, dxp, 256, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short out_w_perm");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 255, daux, 16, st),
+        AMOE_ERR_INVALID_ARG, "m40 B=1 short out_x_perm");
+    /* Struct-packed alien_moe_gate_dispatch_args B = 0 regressions (null, misaligned, wrap, overlap). */
+    CHECK_EQ(alien_moe_gate_dispatch_args(eng, nullptr, st), AMOE_ERR_INVALID_ARG, "m40 args null");
+    {
+        AlienMoeGateDispatchArgs base{};
+        base.aux_alpha = 1.0f;
+        base.out_counts = dc; base.out_counts_bytes = 16;
+        base.out_offsets = doff; base.out_offsets_bytes = 16;
+        base.out_aux_loss = daux; base.out_aux_loss_bytes = 16;
+        AlienMoeGateDispatchArgs a = base;
+        a.x_bf16 = nullptr; a.x_bytes = 1;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 null x 1B");
+        a = base; a.x_bf16 = (const char *)dx + 1; a.x_bytes = 1;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_MISALIGNED, "m40 args B=0 misaligned x");
+        a = base; a.out_topk_idx = (int32_t *)((char *)di + 1); a.out_topk_idx_bytes = 1;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_MISALIGNED, "m40 args B=0 misaligned out_topk_idx");
+        a = base; a.out_aux_loss = (float *)((char *)daux + 2); a.out_aux_loss_bytes = 4;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_MISALIGNED, "m40 args B=0 misaligned out_aux_loss");
+        a = base; a.x_bf16 = wrap16; a.x_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 wrap x");
+        a = base; a.out_topk_idx = (int32_t *)wrap16; a.out_topk_idx_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 wrap out_topk_idx");
+        a = base; a.x_bf16 = dc; a.x_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 overlap x vs out_counts");
+        a = base; a.router_logits = doff; a.logits_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 overlap logits vs out_offsets");
+        a = base; a.out_topk_idx = dc; a.out_topk_idx_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 overlap out_topk_idx vs out_counts");
+        a = base; a.out_x_perm = daux; a.out_x_perm_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_ERR_INVALID_ARG, "m40 args B=0 overlap out_x_perm vs out_aux_loss");
+    }
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    uint32_t hc_pre[4] = {}, hoff_pre[4] = {}, haux_pre[4] = {};
+    CHECK_CUDA(cudaMemcpy(hc_pre, dc, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(hoff_pre, doff, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(haux_pre, daux, 16, cudaMemcpyDeviceToHost));
+    for (int wi = 0; wi < 4; ++wi) {
+        CHECK_EQ(hc_pre[wi], 0x5a5a5a5au, "m40 B=0 rejected calls did not mutate out_counts");
+        CHECK_EQ(hoff_pre[wi], 0x5a5a5a5au, "m40 B=0 rejected calls did not mutate out_offsets");
+        CHECK_EQ(haux_pre[wi], 0x5a5a5a5au, "m40 B=0 rejected calls did not mutate out_aux_loss");
+    }
+
+    /* B = 0 exact contract: stream-ordered fills verify all affected words zeroed and trailing bytes untouched. */
+    CHECK_CUDA(cudaMemsetAsync(dc, 0x7f, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(doff, 0x7f, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(daux, 0x7f, 16, st));
     CHECK_EQ(alien_moe_gate_dispatch(eng, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
         nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
         AMOE_OK, "m40 B=0");
     CHECK_CUDA(cudaStreamSynchronize(st));
-    int32_t hc[2], hoff[3]; float haux = -1.0f;
-    CHECK_CUDA(cudaMemcpy(hc, dc, 8, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(hoff, doff, 12, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(&haux, daux, 4, cudaMemcpyDeviceToHost));
-    CHECK_EQ(hc[0], 0, "B=0 c0"); CHECK_EQ(hc[1], 0, "B=0 c1");
-    CHECK_EQ(hoff[2], 0, "B=0 off2"); CHECK_TRUE(haux == 0.0f, "B=0 aux_loss == 0");
+    uint32_t hc_u[4] = {}, hoff_u[4] = {}, haux_u[4] = {};
+    float haux = -1.0f;
+    CHECK_CUDA(cudaMemcpy(hc_u, dc, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(hoff_u, doff, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(haux_u, daux, 16, cudaMemcpyDeviceToHost));
+    CHECK_EQ(hc_u[0], 0u, "B=0 c0"); CHECK_EQ(hc_u[1], 0u, "B=0 c1");
+    CHECK_EQ(hc_u[2], 0x7f7f7f7fu, "B=0 c2 untouched"); CHECK_EQ(hc_u[3], 0x7f7f7f7fu, "B=0 c3 untouched");
+    CHECK_EQ(hoff_u[0], 0u, "B=0 off0"); CHECK_EQ(hoff_u[1], 0u, "B=0 off1"); CHECK_EQ(hoff_u[2], 0u, "B=0 off2");
+    CHECK_EQ(hoff_u[3], 0x7f7f7f7fu, "B=0 off3 untouched");
+    CHECK_EQ(haux_u[0], 0u, "B=0 aux_loss == +0.0f");
+    CHECK_EQ(haux_u[1], 0x7f7f7f7fu, "B=0 aux1 untouched");
+    CHECK_EQ(haux_u[2], 0x7f7f7f7fu, "B=0 aux2 untouched");
+    CHECK_EQ(haux_u[3], 0x7f7f7f7fu, "B=0 aux3 untouched");
+    /* Positive control via alien_moe_gate_dispatch_args (NULL aux_loss leaves daux untouched; valid disjoint spans ok). */
+    CHECK_CUDA(cudaMemsetAsync(dc, 0x7f, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(doff, 0x7f, 16, st));
+    CHECK_CUDA(cudaMemsetAsync(daux, 0x5a, 16, st));
+    {
+        AlienMoeGateDispatchArgs a{};
+        a.aux_alpha = 1.0f;
+        a.out_counts = dc; a.out_counts_bytes = 16;
+        a.out_offsets = doff; a.out_offsets_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(eng, &a, st), AMOE_OK, "m40 args B=0 null aux");
+    }
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    CHECK_CUDA(cudaMemcpy(hc_u, dc, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(hoff_u, doff, 16, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(haux_u, daux, 16, cudaMemcpyDeviceToHost));
+    CHECK_EQ(hc_u[0], 0u, "args B=0 c0"); CHECK_EQ(hc_u[1], 0u, "args B=0 c1");
+    CHECK_EQ(hc_u[2], 0x7f7f7f7fu, "args B=0 c2 untouched"); CHECK_EQ(hc_u[3], 0x7f7f7f7fu, "args B=0 c3 untouched");
+    CHECK_EQ(hoff_u[0], 0u, "args B=0 off0"); CHECK_EQ(hoff_u[1], 0u, "args B=0 off1"); CHECK_EQ(hoff_u[2], 0u, "args B=0 off2");
+    CHECK_EQ(hoff_u[3], 0x7f7f7f7fu, "args B=0 off3 untouched");
+    for (int wi = 0; wi < 4; ++wi) CHECK_EQ(haux_u[wi], 0x5a5a5a5au, "args B=0 null aux leaves daux untouched");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dc, 0, (const char *)dl + 1, 0, 0, 0, 1.0f,
+        dc, 0, (float *)((char *)dw + 1), 0, dc, 16, doff, 16, dsm, 0, dwp, 0, dxp, 0, daux, 16, st),
+        AMOE_OK, "m40 B=0 valid non-null 0B spans (alias/unaligned ignored when bytes==0)");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 1, dl, 1, 0, 0, 1.0f,
+        di, 1, dw, 1, dc, 16, doff, 16, dsm, 1, dwp, 1, dxp, 1, daux, 16, st),
+        AMOE_OK, "m40 B=0 valid non-null 1B spans");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 16, dx, 16, 0, 0, 1.0f,
+        di, 16, dw, 16, dc, 16, doff, 16, dsm, 16, dwp, 16, dxp, 16, daux, 16, st),
+        AMOE_OK, "m40 B=0 valid non-null 16B spans (read-only inputs may alias)");
+    CHECK_EQ(alien_moe_gate_dispatch(eng, wrap16, 15, nullptr, 0, 1, 0, 1.0f,
+        nullptr, 0, nullptr, 0, dc, 16, doff, 16, nullptr, 0, nullptr, 0, nullptr, 0, daux, 16, st),
+        AMOE_OK, "m40 B=0 exact non-wrapping UINTPTR_MAX boundary + bf16 logits flag ok");
 
     /* B = 1, logits = [0, ln(3)] -> p = [0.25, 0.75], f = [0, 1] -> aux = 1 * 2 * (1 * 0.75) = 1.5! */
     CHECK_EQ(alien_moe_gate_dispatch(eng, dx, 256, dl, 16, 0, 1, 1.0f,
@@ -666,9 +989,152 @@ static void test_fault_graph_and_api_guards() {
     CHECK_CUDA(cudaMemcpy(dw, h_w, 32, cudaMemcpyHostToDevice));
 
     cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    /* Out-of-range num_tokens guards. */
-    CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, -1, st), AMOE_ERR_INVALID_ARG, "B=-1");
-    CHECK_EQ(alien_moe_forward_routed(engA, dx, B*256, didx, 32, dw, 32, dy, B*256, 65, st), AMOE_ERR_INVALID_ARG, "B>max");
+    /* Out-of-range num_tokens and B == 0 malformed (NULL, >0), misaligned, wrapping, and
+     * overlapping span guards across forward, forward_routed, gate_dispatch, and gate_dispatch_args. */
+    void *wrap16 = (void *)(UINTPTR_MAX - 15u);
+    CHECK_EQ(alien_moe_forward_routed(engA, (const void *)1, SIZE_MAX, didx, 32, dw, 32, dy, B*256, -1, st), AMOE_ERR_INVALID_ARG, "B=-1 checked before span align");
+    CHECK_EQ(alien_moe_forward_routed(engA, (const char *)dx + 1, 65*256, didx, 65*8, dw, 65*8, dy, 65*256, 65, st), AMOE_ERR_INVALID_ARG, "B>max checked before span align");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 2, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd logits_is_bf16=2");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, -1, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd logits_is_bf16=-1");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 1, nullptr, 0, 0, st), AMOE_OK, "B=0 fwd logits_is_bf16=1 ok");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 1, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null x 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 1, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null logits 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null y 1B");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 1, dw, 0, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, dx, 0, nullptr, 1, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null logits 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, dx, 0, dw, 0, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd null y 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward(engA, (const char *)dx + 1, 1, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_ERR_MISALIGNED, "B=0 fwd misaligned x");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, (const char *)dw + 1, 1, 0, nullptr, 0, 0, st), AMOE_ERR_MISALIGNED, "B=0 fwd misaligned logits");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, (char *)dy + 1, 1, 0, st), AMOE_ERR_MISALIGNED, "B=0 fwd misaligned y");
+    CHECK_EQ(alien_moe_forward(engA, wrap16, 16, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd wrap x");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, wrap16, 16, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd wrap logits");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, wrap16, 16, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd wrap y");
+    CHECK_EQ(alien_moe_forward(engA, ext_ws, 1, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd x overlaps arena");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, ext_ws, 1, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd logits overlaps arena");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, ext_ws, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd y overlaps arena");
+    CHECK_EQ(alien_moe_forward(engA, dx, 1, nullptr, 0, 0, dx, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd y overlaps x");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, dw, 1, 0, dw, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd y overlaps logits");
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, dwgu, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 fwd y overlaps weights");
+    CHECK_EQ(alien_moe_forward(engA, dx, 255, dw, 32, 0, dy, 256, 1, st), AMOE_ERR_INVALID_ARG, "B=1 fwd short x");
+    CHECK_EQ(alien_moe_forward(engA, dx, 256, dw, 31, 0, dy, 256, 1, st), AMOE_ERR_INVALID_ARG, "B=1 fwd short logits f32");
+    CHECK_EQ(alien_moe_forward(engA, dx, 256, dw, 15, 1, dy, 256, 1, st), AMOE_ERR_INVALID_ARG, "B=1 fwd short logits bf16");
+    CHECK_EQ(alien_moe_forward(engA, dx, 256, dw, 32, 0, dy, 255, 1, st), AMOE_ERR_INVALID_ARG, "B=1 fwd short y");
+
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 1, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null x 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 1, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null idx 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 1, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null w 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null y 1B");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 1, didx, 0, dw, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null x 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, nullptr, 1, dw, 0, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null idx 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, didx, 0, nullptr, 1, dy, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null w 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 0, didx, 0, dw, 0, nullptr, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed null y 1B non-null siblings");
+    CHECK_EQ(alien_moe_forward_routed(engA, (const char *)dx + 1, 1, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_MISALIGNED, "B=0 routed misaligned x");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, (const int32_t *)((const char *)didx + 1), 1, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_MISALIGNED, "B=0 routed misaligned idx");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, (const float *)((const char *)dw + 1), 1, nullptr, 0, 0, st), AMOE_ERR_MISALIGNED, "B=0 routed misaligned w");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, (char *)dy + 1, 1, 0, st), AMOE_ERR_MISALIGNED, "B=0 routed misaligned y");
+    CHECK_EQ(alien_moe_forward_routed(engA, wrap16, 16, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed wrap x");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, (const int32_t *)wrap16, 16, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed wrap idx");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, (const float *)wrap16, 16, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed wrap w");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, wrap16, 16, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed wrap y");
+    CHECK_EQ(alien_moe_forward_routed(engA, ext_ws, 1, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed x overlaps arena");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, (const int32_t *)ext_ws, 1, nullptr, 0, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed idx overlaps arena");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, (const float *)ext_ws, 1, nullptr, 0, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed w overlaps arena");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, ext_ws, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed y overlaps arena");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 1, nullptr, 0, nullptr, 0, dx, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed y overlaps x");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, didx, 1, nullptr, 0, didx, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed y overlaps idx");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, dw, 1, dw, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed y overlaps w");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, dwd, 1, 0, st), AMOE_ERR_INVALID_ARG, "B=0 routed y overlaps weights");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 256, didx, 7, dw, 8, dy, 256, 1, st), AMOE_ERR_INVALID_ARG, "B=1 routed short idx");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 256, didx, 8, dw, 7, dy, 256, 1, st), AMOE_ERR_INVALID_ARG, "B=1 routed short w");
+
+    CHECK_EQ(alien_moe_forward(engA, nullptr, 0, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid fwd null 0B");
+    CHECK_EQ(alien_moe_forward(engA, ext_ws, 0, (const char *)dw + 1, 0, 0, dwgu, 0, 0, st), AMOE_OK, "B=0 valid fwd non-null 0B");
+    CHECK_EQ(alien_moe_forward(engA, dx, 16, dx, 16, 0, dy, 16, 0, st), AMOE_OK, "B=0 valid fwd non-null 16B");
+    CHECK_EQ(alien_moe_forward(engA, wrap16, 15, nullptr, 0, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid fwd non-wrapping boundary");
+    CHECK_EQ(alien_moe_forward_routed(engA, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, st), AMOE_OK, "B=0 valid routed null 0B");
+    CHECK_EQ(alien_moe_forward_routed(engA, ext_ws, 0, (const int32_t *)((const char *)didx + 1), 0, dw, 0, dwd, 0, 0, st), AMOE_OK, "B=0 valid routed non-null 0B");
+    CHECK_EQ(alien_moe_forward_routed(engA, dx, 16, (const int32_t *)dx, 16, (const float *)dx, 16, dy, 16, 0, st), AMOE_OK, "B=0 valid routed non-null 16B");
+
+    /* B = 0 gate_dispatch & gate_dispatch_args arena + bound-weight overlap rejections on engA (stream-ordered). */
+    {
+        int32_t *dc8 = nullptr, *doff8 = nullptr; float *daux8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&dc8, 32)); CHECK_CUDA(cudaMalloc(&doff8, 48)); CHECK_CUDA(cudaMalloc(&daux8, 16));
+        CHECK_CUDA(cudaMemsetAsync(dc8, 0x5a, 32, st));
+        CHECK_CUDA(cudaMemsetAsync(doff8, 0x5a, 48, st));
+        CHECK_CUDA(cudaMemsetAsync(daux8, 0x5a, 16, st));
+        CHECK_EQ(alien_moe_gate_dispatch(engA, ext_ws, 1, nullptr, 0, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd x overlaps arena");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, ext_ws, 1, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd logits overlaps arena");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            (int32_t *)ext_ws, 1, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_topk_idx overlaps arena");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, (int32_t *)ext_ws, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_counts overlaps arena");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, (float *)ext_ws, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_aux_loss overlaps arena");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            (int32_t *)dwgu, 1, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_topk_idx overlaps weights");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, (int32_t *)dwgu, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_counts overlaps weights");
+        CHECK_EQ(alien_moe_gate_dispatch(engA, nullptr, 0, nullptr, 0, 0, 0, 1.0f,
+            nullptr, 0, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, (float *)dwd, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_aux_loss overlaps weights");
+        AlienMoeGateDispatchArgs ga{};
+        ga.aux_alpha = 1.0f;
+        ga.out_counts = dc8; ga.out_counts_bytes = 32;
+        ga.out_offsets = doff8; ga.out_offsets_bytes = 48;
+        ga.out_aux_loss = daux8; ga.out_aux_loss_bytes = 16;
+        ga.x_bf16 = ext_ws; ga.x_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(engA, &ga, st), AMOE_ERR_INVALID_ARG, "B=0 gd_args x overlaps arena");
+        ga.x_bf16 = nullptr; ga.x_bytes = 0; ga.out_x_perm = dwgu; ga.out_x_perm_bytes = 16;
+        CHECK_EQ(alien_moe_gate_dispatch_args(engA, &ga, st), AMOE_ERR_INVALID_ARG, "B=0 gd_args out_x_perm overlaps weights");
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        uint32_t hc8[8] = {}, ho8[12] = {}, ha8[4] = {};
+        CHECK_CUDA(cudaMemcpy(hc8, dc8, 32, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ho8, doff8, 48, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ha8, daux8, 16, cudaMemcpyDeviceToHost));
+        for (int wi = 0; wi < 8; ++wi) CHECK_EQ(hc8[wi], 0x5a5a5a5au, "B=0 gd arena/weight reject kept counts");
+        for (int wi = 0; wi < 12; ++wi) CHECK_EQ(ho8[wi], 0x5a5a5a5au, "B=0 gd arena/weight reject kept offsets");
+        for (int wi = 0; wi < 4; ++wi) CHECK_EQ(ha8[wi], 0x5a5a5a5au, "B=0 gd arena/weight reject kept aux");
+        /* Dispatch-only SIGMOID_GROUP router_bias overlap at B=0 (no GEMM weights). */
+        auto cb = make_cfg(16, 8, 2, 128, 0, 0, AMOE_DTYPE_BF16, AMOE_ROUTER_SIGMOID_GROUP, 0, 1, 0, 0, 1);
+        AlienMoeEngine *eb = nullptr;
+        CHECK_EQ(alien_moe_create(&cb, nullptr, 0, &eb), AMOE_OK, "B=0 bias eng create");
+        float *dbias8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&dbias8, 32));
+        CHECK_CUDA(cudaMemsetAsync(dbias8, 0x5a, 32, st));
+        AlienMoeWeights wb{}; wb.struct_size = sizeof(wb); wb.abi_version = ALIEN_MOE_ABI_VERSION;
+        wb.router_bias = dbias8; wb.router_bias_bytes = 32;
+        CHECK_EQ(alien_moe_set_weights(eb, &wb), AMOE_OK, "B=0 bias set_weights");
+        CHECK_EQ(alien_moe_gate_dispatch(eb, nullptr, 0, nullptr, 0, 0, 0, 0.0f,
+            nullptr, 0, nullptr, 0, (int32_t *)dbias8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_counts overlaps router_bias");
+        CHECK_EQ(alien_moe_gate_dispatch(eb, nullptr, 0, nullptr, 0, 0, 0, 0.0f,
+            (int32_t *)dbias8, 1, nullptr, 0, dc8, 32, doff8, 48, nullptr, 0, nullptr, 0, nullptr, 0, daux8, 16, st),
+            AMOE_ERR_INVALID_ARG, "B=0 gd out_topk_idx overlaps router_bias");
+        CHECK_EQ(alien_moe_forward(eb, nullptr, 0, nullptr, 0, 0, nullptr, 0, 0, st),
+            AMOE_ERR_NOT_READY, "B=0 dispatch_only with bound router_bias rejects forward");
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        uint32_t hb8[8] = {};
+        CHECK_CUDA(cudaMemcpy(hc8, dc8, 32, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ho8, doff8, 48, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ha8, daux8, 16, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hb8, dbias8, 32, cudaMemcpyDeviceToHost));
+        for (int wi = 0; wi < 8; ++wi) CHECK_EQ(hc8[wi], 0x5a5a5a5au, "B=0 gd router_bias reject kept counts");
+        for (int wi = 0; wi < 12; ++wi) CHECK_EQ(ho8[wi], 0x5a5a5a5au, "B=0 gd router_bias reject kept offsets");
+        for (int wi = 0; wi < 4; ++wi) CHECK_EQ(ha8[wi], 0x5a5a5a5au, "B=0 gd router_bias reject kept aux");
+        for (int wi = 0; wi < 8; ++wi) CHECK_EQ(hb8[wi], 0x5a5a5a5au, "B=0 gd router_bias reject kept router_bias");
+        alien_moe_destroy(eb);
+        cudaFree(dbias8);
+        cudaFree(dc8); cudaFree(doff8); cudaFree(daux8);
+    }
     /* Malformed W4 dims. */
     size_t tw, ts;
     CHECK_EQ(alien_moe_w4t_bytes(8, 256, 130, &tw, &ts), AMOE_ERR_INVALID_ARG, "W4 K=130");
@@ -966,6 +1432,70 @@ static void test_shared_stream_recovery_and_poison() {
 }
 #endif
 
+static void test_tm_cutoff_and_dispatch_flags() {
+    /* (B) Exact 16*E prefill TM cutoff boundary & last_dispatch_flags preservation test: E=8, K=2 -> 16*E=128;
+     * B=63 (B>=33, M=126 < 128 -> TM=16, flags=0) vs B=64 (B>=33, M=128 >= 128 -> TM=64, sm90 flags=0x7). */
+    cudaDeviceProp dp{}; CHECK_CUDA(cudaGetDeviceProperties(&dp, 0));
+    const int32_t E = 8, K = 2, D = 256, I = 256;
+    auto c = make_cfg(64, E, K, D, I, 0, AMOE_DTYPE_BF16, AMOE_ROUTER_SOFTMAX, 0, 1, 0, 0, 0);
+    AlienMoeEngine *eng = nullptr;
+    CHECK_EQ(alien_moe_create(&c, nullptr, 0, &eng), AMOE_OK, "cutoff create");
+    size_t bwgu = (size_t)E * 2 * I * D * 2, bwd = (size_t)E * D * I * 2;
+    void *dwgu, *dwd, *dx, *dl, *dy;
+    CHECK_CUDA(cudaMalloc(&dwgu, bwgu)); CHECK_CUDA(cudaMalloc(&dwd, bwd));
+    CHECK_CUDA(cudaMalloc(&dx, 64ull * D * 2)); CHECK_CUDA(cudaMalloc(&dl, 64ull * E * 4)); CHECK_CUDA(cudaMalloc(&dy, 64ull * D * 2));
+    CHECK_CUDA(cudaMemset(dwgu, 0, bwgu)); CHECK_CUDA(cudaMemset(dwd, 0, bwd));
+    CHECK_CUDA(cudaMemset(dx, 0, 64ull * D * 2)); CHECK_CUDA(cudaMemset(dl, 0, 64ull * E * 4));
+    AlienMoeWeights w{}; w.struct_size = sizeof(w); w.abi_version = ALIEN_MOE_ABI_VERSION;
+    w.w_gate_up = dwgu; w.w_gate_up_bytes = bwgu; w.w_down = dwd; w.w_down_bytes = bwd;
+    CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_OK, "cutoff set_weights");
+    cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    uint32_t f_below = 99, f_at = 99;
+    CHECK_EQ(alien_moe_forward(eng, dx, 63ull * D * 2, dl, 63ull * E * 4, 0, dy, 63ull * D * 2, 63, st), AMOE_OK, "cutoff B=63");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_below), AMOE_OK, "cutoff flags below");
+    CHECK_EQ(f_below, 0u, "M < 16*E dispatches TM=16 (no sm90 TM=64 flag)");
+    CHECK_EQ(alien_moe_forward(eng, dx, 64ull * D * 2, dl, 64ull * E * 4, 0, dy, 64ull * D * 2, 64, st), AMOE_OK, "cutoff B=64");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_at), AMOE_OK, "cutoff flags at");
+    if (dp.major >= 9) {
+        CHECK_EQ(f_at, AMOE_DISPATCH_SM90_GU | AMOE_DISPATCH_SM90_DOWN | AMOE_DISPATCH_SM90_DOWN_2WG,
+                 "M == 16*E dispatches native sm_90a TM=64");
+    }
+    /* Rejected B=0 and B>0 forward / forward_routed calls must preserve last_dispatch_flags. */
+    uint32_t f_keep = 99u;
+    CHECK_EQ(alien_moe_forward(eng, (const char *)dx + 1, 1, nullptr, 0, 0, nullptr, 0, 0, st),
+             AMOE_ERR_MISALIGNED, "B=0 rejected fwd preserves flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B=0 rejected fwd");
+    CHECK_EQ(f_keep, f_at, "B=0 rejected fwd kept last_dispatch_flags");
+    CHECK_EQ(alien_moe_forward_routed(eng, (const char *)dx + 1, 1, nullptr, 0, nullptr, 0, nullptr, 0, 0, st),
+             AMOE_ERR_MISALIGNED, "B=0 rejected routed preserves flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B=0 rejected routed");
+    CHECK_EQ(f_keep, f_at, "B=0 rejected routed kept last_dispatch_flags");
+    CHECK_EQ(alien_moe_forward(eng, dx, 64ull * D * 2, dl, 64ull * E * 4, 2, dy, 64ull * D * 2, 64, st),
+             AMOE_ERR_INVALID_ARG, "B>0 rejected fwd preserves flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B>0 rejected fwd");
+    CHECK_EQ(f_keep, f_at, "B>0 rejected fwd kept last_dispatch_flags");
+    CHECK_EQ(alien_moe_forward_routed(eng, dx, 64ull * D * 2, nullptr, 1, nullptr, 0, dy, 64ull * D * 2, 1, st),
+             AMOE_ERR_INVALID_ARG, "B>0 rejected routed preserves flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B>0 rejected routed");
+    CHECK_EQ(f_keep, f_at, "B>0 rejected routed kept last_dispatch_flags");
+    /* Accepted B=0 forward and forward_routed clear last_dispatch_flags to 0. */
+    CHECK_EQ(alien_moe_forward(eng, nullptr, 0, nullptr, 0, 0, nullptr, 0, 0, st),
+             AMOE_OK, "B=0 accepted fwd clears flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B=0 accepted fwd");
+    CHECK_EQ(f_keep, 0u, "B=0 accepted fwd cleared last_dispatch_flags");
+    CHECK_EQ(alien_moe_forward(eng, dx, 64ull * D * 2, dl, 64ull * E * 4, 0, dy, 64ull * D * 2, 64, st),
+             AMOE_OK, "cutoff B=64 restore flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags restored after B=64");
+    CHECK_EQ(f_keep, f_at, "B=64 restored last_dispatch_flags");
+    CHECK_EQ(alien_moe_forward_routed(eng, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, st),
+             AMOE_OK, "B=0 accepted routed clears flags");
+    CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_keep), AMOE_OK, "flags after B=0 accepted routed");
+    CHECK_EQ(f_keep, 0u, "B=0 accepted routed cleared last_dispatch_flags");
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    cudaStreamDestroy(st); alien_moe_destroy(eng);
+    cudaFree(dwgu); cudaFree(dwd); cudaFree(dx); cudaFree(dl); cudaFree(dy);
+}
+
 static void test_fp8_nonfinite_and_tm_cutoff() {
     /* (A) Nonfinite/Inf/NaN row isolation & class parity in FP8 W8A8 B128. */
     {
@@ -1013,38 +1543,7 @@ static void test_fp8_nonfinite_and_tm_cutoff() {
         cudaStreamDestroy(st); alien_moe_destroy(eng);
         cudaFree(dwgu); cudaFree(dsgu); cudaFree(dwd); cudaFree(dsd); cudaFree(dx); cudaFree(dl); cudaFree(dy);
     }
-    /* (B) Exact 16*E prefill TM cutoff boundary test: E=8, K=2 -> 16*E=128;
-     * B=63 (B>=33, M=126 < 128 -> TM=16, flags=0) vs B=64 (B>=33, M=128 >= 128 -> TM=64, sm90 flags=0x7). */
-    {
-        cudaDeviceProp dp{}; CHECK_CUDA(cudaGetDeviceProperties(&dp, 0));
-        const int32_t E = 8, K = 2, D = 256, I = 256;
-        auto c = make_cfg(64, E, K, D, I, 0, AMOE_DTYPE_BF16, AMOE_ROUTER_SOFTMAX, 0, 1, 0, 0, 0);
-        AlienMoeEngine *eng = nullptr;
-        CHECK_EQ(alien_moe_create(&c, nullptr, 0, &eng), AMOE_OK, "cutoff create");
-        size_t bwgu = (size_t)E * 2 * I * D * 2, bwd = (size_t)E * D * I * 2;
-        void *dwgu, *dwd, *dx, *dl, *dy;
-        CHECK_CUDA(cudaMalloc(&dwgu, bwgu)); CHECK_CUDA(cudaMalloc(&dwd, bwd));
-        CHECK_CUDA(cudaMalloc(&dx, 64ull * D * 2)); CHECK_CUDA(cudaMalloc(&dl, 64ull * E * 4)); CHECK_CUDA(cudaMalloc(&dy, 64ull * D * 2));
-        CHECK_CUDA(cudaMemset(dwgu, 0, bwgu)); CHECK_CUDA(cudaMemset(dwd, 0, bwd));
-        CHECK_CUDA(cudaMemset(dx, 0, 64ull * D * 2)); CHECK_CUDA(cudaMemset(dl, 0, 64ull * E * 4));
-        AlienMoeWeights w{}; w.struct_size = sizeof(w); w.abi_version = ALIEN_MOE_ABI_VERSION;
-        w.w_gate_up = dwgu; w.w_gate_up_bytes = bwgu; w.w_down = dwd; w.w_down_bytes = bwd;
-        CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_OK, "cutoff set_weights");
-        cudaStream_t st; CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        uint32_t f_below = 99, f_at = 99;
-        CHECK_EQ(alien_moe_forward(eng, dx, 63ull * D * 2, dl, 63ull * E * 4, 0, dy, 63ull * D * 2, 63, st), AMOE_OK, "cutoff B=63");
-        CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_below), AMOE_OK, "cutoff flags below");
-        CHECK_EQ(f_below, 0u, "M < 16*E dispatches TM=16 (no sm90 TM=64 flag)");
-        CHECK_EQ(alien_moe_forward(eng, dx, 64ull * D * 2, dl, 64ull * E * 4, 0, dy, 64ull * D * 2, 64, st), AMOE_OK, "cutoff B=64");
-        CHECK_EQ(alien_moe_last_dispatch_flags(eng, &f_at), AMOE_OK, "cutoff flags at");
-        if (dp.major >= 9) {
-            CHECK_EQ(f_at, AMOE_DISPATCH_SM90_GU | AMOE_DISPATCH_SM90_DOWN | AMOE_DISPATCH_SM90_DOWN_2WG,
-                     "M == 16*E dispatches native sm_90a TM=64");
-        }
-        CHECK_CUDA(cudaStreamSynchronize(st));
-        cudaStreamDestroy(st); alien_moe_destroy(eng);
-        cudaFree(dwgu); cudaFree(dwd); cudaFree(dx); cudaFree(dl); cudaFree(dy);
-    }
+    test_tm_cutoff_and_dispatch_flags();
     /* (C) Uneven-slice Split-K floor-boundary cancellation regression (num_g=3, sk=2 on both 108 & 132 SMs):
      * B=4, E=8, K=2, D=384 (3 groups), I=768 (6 tiles of 128) -> denom=48 -> 108/48 = 132/48 = 2 -> sk_gu=2.
      * Production floor boundaries: slice 0 = [0,1) (-2^24), slice 1 = [1,3) (+2^24 + 1.0 -> +2^24) => sum = 0.0.
