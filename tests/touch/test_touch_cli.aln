@@ -118,6 +118,38 @@
                  "watcher reemits and authenticates an applied patch after atomic save")))
       (progn (proc-wait p) (check nil "watcher startup")))))
 
+;; Drive the actual CLI and managed Pure-Alien host across 3 consecutive edits WITHOUT --once
+;; (50-150 ms pauses between edits), proving managed peer challenge framing survives multi-round reloads.
+(def- reload-app-multi ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file app))
+         (watch (cat dir "/multi_watch.aln"))
+         (edit (cat dir "/multi_editor.tmp"))
+         (_ (write-file watch src))
+         (p (proc-spawn (list "/bin/sh" "-c"
+                              "\"$1\" dev \"$2\" --port 0 & pid=$!; read _done; kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; exit 0"
+                              "sh" cli watch)))
+         (ready (proc-read-line p)))
+    (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+      (progn (proc-write p "q\n") (proc-wait p) (check nil "multi-edit watcher startup"))
+      (let* ((_s1 (sh/exec-cmd (list "sleep" "0.1") ""))
+             (_w1 (write-file edit (s/replace-all src "Increment" "Edit one")))
+             (_r1 (sys-rename edit watch))
+             (a1 (proc-read-line p))
+             (_s2 (sh/exec-cmd (list "sleep" "0.1") ""))
+             (_w2 (write-file edit (s/replace-all src "Increment" "Edit two")))
+             (_r2 (sys-rename edit watch))
+             (a2 (proc-read-line p))
+             (_s3 (sh/exec-cmd (list "sleep" "0.1") ""))
+             (_w3 (write-file edit (s/replace-all src "Increment" "Edit three")))
+             (_r3 (sys-rename edit watch))
+             (a3 (proc-read-line p))
+             (_ (proc-write p "q\n"))
+             (_ (proc-wait p)))
+        (check (and (stringp a1) (s/starts-with a1 "patched seq=1 ")
+                    (stringp a2) (s/starts-with a2 "patched seq=2 ")
+                    (stringp a3) (s/starts-with a3 "patched seq=3 "))
+               "managed dev watch applies 3 consecutive edits without --once (seq=1, seq=2, seq=3)")))))
+
 ;; A failed managed host mount must not leave --once waiting for an impossible patch.
 (def- failed-host ((cli str) (app str) (timeout str)) -> i64 (!io !exec !fs-ro)
   (let ((fails (sh/sys-which "false")))
@@ -142,6 +174,8 @@
          (_m (sh/mkdir-p root))
          (_e (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "ext") (cat root "/ext")) ""))
          (_x (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "examples") (cat root "/examples")) ""))
+         (_b (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "build") (cat root "/build")) ""))
+         (_l (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "lib") (cat root "/lib")) ""))
          (_s (write-file (cat root "/chatty-host") (chatty-script)))
          (_c (sh/chmod "755" (cat root "/chatty-host")))
          (src (read-file app))
@@ -193,20 +227,39 @@
   (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
                        (core-sources) (list "tests/touch/test_touch_dev_push.c" "-o" out)) ""))
 
-;; Release guard, then the hub harness: watch wake, authenticated broadcast and eviction, refusal of
-;; peers without the key, reconnect catch-up from the ring or the newest image, and hub exit paths.
-(def- push-hub-tests ((dir str) (tool str) (harness str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((rel (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
-                                 "-Iext/touch/core" "-Iext/touch/ios" "-c" "examples/touch/touch_dev_posix.c"
-                                 "-o" (cat dir "/rel.o")) ""))
-         (f1 (check (and (not (= (at rel 0) 0)) (s/contains (at rel 2) "must not be linked into release"))
+;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,
+;; slow-client 100 ms concurrent broadcast, HTTP 400/403), and the hub harness.
+(def- push-hub-tests ((dir str) (tool str) (ambc str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rel (sh/exec-env (list (cons "ALIEN_TOUCH_RELEASE" "1"))
+                           (list timeout "-k" "2" "10" tool "push-hub" "0" "--key-out" (cat dir "/rel.key")) ""))
+         (f0 (check (and (= (at rel 0) 2) (s/contains (at rel 2) "ALIEN_TOUCH_RELEASE"))
                     "touch_dev_posix rejects ALIEN_TOUCH_RELEASE"))
+         (tool-o1 (cat dir "/reference-peer-o1"))
+         (b1 (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O1"
+                                "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool-o1) ""))
+         (f1 (result "touch_dev_posix.aln compiles cleanly with --acr --strict-types -O1" b1 (= (at b1 0) 0)))
          (wdir (cat dir "/push-watch"))
          (_m (sh/mkdir-p wdir))
-         (run (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool wdir) "")))
+         (run (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool wdir) ""))
+         (wdir1 (cat dir "/push-watch-o1"))
+         (_m1 (sh/mkdir-p wdir1))
+         (run1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool-o1 wdir1) "") b1))
+         (hdir (cat dir "/hardening"))
+         (_mh (sh/mkdir-p hdir))
+         (hrun (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool ambc hdir) ""))
+         (hdir1 (cat dir "/hardening-o1"))
+         (_mh1 (sh/mkdir-p hdir1))
+         (hrun1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool-o1 ambc hdir1) "") b1)))
     (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
-    (+ f1 (result "inotify watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards"
-                  run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub"))))))
+    (+ f0 f1
+       (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
+               run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
+       (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
+               run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
+       (result "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
+               hrun (and (= (at hrun 0) 0) (s/contains (at hrun 1) "PASS_DEV_PUSH hardening")))
+       (result "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O1 parity)"
+               hrun1 (and (= (at hrun1 0) 0) (s/contains (at hrun1 1) "PASS_DEV_PUSH hardening"))))))
 
 ;; A stand-in push hub for one daemon exit path: never starts, exits before acking the seed image,
 ;; exits with an edit pending (the daemon's next write hits a closed pipe), or exits while idle.
@@ -435,23 +488,19 @@
         (result "Web am_web_dev_client.mjs DIAG_ERR HUD (JSON + binary AMDV) + auto-dismiss"
                 r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_WEB_HUD")))))))
 
-;; Build the peer using the same warning settings, independent of the CLI's managed-host launch, then run the
+;; Build the Pure-Alien ACR reference peer independently of the CLI's managed-host launch, then run the
 ;; late external peer, verbose --host-bin host, push-hub and daemon checks against it.
 (def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tool (cat dir "/reference-peer"))
          (harness (cat dir "/dev-push"))
-         (r (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios")
-                                 (core-sources)
-                                 (list "ext/touch/core/am_ambp_stream.c"
-                                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                                       "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
-                                       "examples/touch/touch_dev_posix.c" "-o" tool)) ""))
+         (r (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2"
+                               "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) ""))
          (hb (build-push-harness cc harness)))
     (cond
       ((not (= (at r 0) 0)) (result "external reference peer compilation" r nil))
       ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
       (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
-            (push-hub-tests dir tool harness cc timeout) (daemon-tests app dir tool harness timeout)
+            (push-hub-tests dir tool ambc harness timeout) (daemon-tests app dir tool harness timeout)
             (android-push-client-check dir tool timeout) (web-push-check dir tool timeout))))))
 
 ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
@@ -895,6 +944,181 @@
                            (s/contains (at r-sym 1) (cat sym-src ":3"))))))
     (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (init-pack-sec-utf8-check cli (cat app-dir "/app.aln") out))))
 
+;; Wave 2A R2: Verify touch_dev_host O(N) verifier, metered OP_EQ (DAG fuel trap, 70-elem list, >64 stack),
+;; bounded STR_OP cat/UTF-8 sub, exact i59 MUL/SHL/DIV/LSHR edge cases, and stateful hot-reload frame_seq 1->2->3 + migrate + rollback.
+(def- dev-host-vm-checks ((out str) (ref-ambc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((drv (cat out "/r2_vm_host_check.aln"))
+         (src (cat "(import touch_dev_host :as th)\n"
+                   "(import touch.proto_ids :as p)\n"
+                   "(import result :as res)\n"
+                   "(def- w16 ((v i64)) -> str (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))\n"
+                   "(def- w32 ((v i64)) -> str (bytes-concat (list (w16 (fxand v 65535)) (w16 (fxand (fxshr v 16) 65535)))))\n"
+                   "(def- w64 ((v i64)) -> str (bytes-concat (list (w32 (fxand v 4294967295)) (w32 (fxand (fxshr v 32) 4294967295)))))\n"
+                   "(def- insn ((op i64) (a i64) (b i64) (c i64)) -> i64\n"
+                   "  (fxor op (fxor (fxshl a 8) (fxor (fxshl b 16) (fxshl c 24)))))\n"
+                   "(def- insn16 ((op i64) (a i64) (u16 i64)) -> i64\n"
+                   "  (fxor op (fxor (fxshl a 8) (fxshl (fxand u16 65535) 16))))\n"
+                   "(def- enc-words ((ws (list i64)) (acc (list str))) -> str\n"
+                   "  (if (null ws) (bytes-concat (reverse acc)) (enc-words (cdr ws) (cons (w32 (car ws)) acc))))\n"
+                   "(def- enc-consts ((cs (list (pair i64 i64))) (acc (list str))) -> str\n"
+                   "  (if (null cs) (bytes-concat (reverse acc))\n"
+                   "    (let ((t0 (car (car cs))) (v (cdr (car cs))))\n"
+                   "      (enc-consts (cdr cs) (cons (bytes-concat (list (w32 t0) (w64 v))) acc)))))\n"
+                   "(def- pad4 ((s str)) -> str\n"
+                   "  (let ((r (fxand (len s) 3)) (z (bytes-byte 0)))\n"
+                   "    (cond ((fx= r 0) s) ((fx= r 1) (bytes-concat (list s z z z))) ((fx= r 2) (bytes-concat (list s z z))) (t (cat s z)))))\n"
+                   "(def- desc-i59 () -> str (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 2))))\n"
+                   "(def- utf8-e-acute () -> str (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))\n"
+                   "(def- build-ambc ((consts (list (pair i64 i64))) (strs (list str)) (fns (list (tuple i64 i64 i64 i64)))\n"
+                   "                  (words (list i64)) (e-init i64) (e-upd i64) (e-view i64) (e-mig i64) (desc str)) -> str\n"
+                   "  (let* ((sh8 (sub (sha256 desc) 0 8))\n"
+                   "         (sp-body (bytes-concat strs))\n"
+                   "         (se (enc-str-ents strs 0 nil))\n"
+                   "         (fn-b (enc-fns fns nil))\n"
+                   "         (cw-b (enc-words words nil))\n"
+                   "         (c-b (enc-consts consts nil))\n"
+                   "         (sp-pad (pad4 sp-body))\n"
+                   "         (body-rest (bytes-concat (list c-b (w32 (len sp-body)) se sp-pad fn-b cw-b (w32 (len desc)) desc)))\n"
+                   "         (tot (fx+ (fx+ 48 (len body-rest)) 32))\n"
+                   "         (hdr (bytes-concat (list (w32 (p/AM-MAGIC-AMBC)) (w16 1) (w16 0) (w32 tot) (w32 0) sh8\n"
+                   "                                  (w32 (len consts)) (w32 (len strs)) (w16 (len fns))\n"
+                   "                                  (w16 e-init) (w16 e-upd) (w16 e-view) (w16 e-mig) (w16 65535) (w32 (len words)))))\n"
+                   "         (pre (cat hdr body-rest)))\n"
+                   "    (cat pre (sha256 pre))))\n"
+                   "(def- enc-str-ents ((ss (list str)) (off i64) (acc (list str))) -> str\n"
+                   "  (if (null ss) (bytes-concat (reverse acc))\n"
+                   "    (let ((n (len (car ss))))\n"
+                   "      (enc-str-ents (cdr ss) (fx+ off n) (cons (cat (w32 off) (w32 n)) acc)))))\n"
+                   "(def- enc-fns ((fs (list (tuple i64 i64 i64 i64))) (acc (list str))) -> str\n"
+                   "  (if (null fs) (bytes-concat (reverse acc))\n"
+                   "    (let ((f (car fs)))\n"
+                   "      (enc-fns (cdr fs) (cons (bytes-concat (list (w32 (at f 0)) (w32 (at f 1)) (w16 (at f 2)) (w16 (at f 3)))) acc)))))\n"
+                   "(def- run-fn0 ((consts (list (pair i64 i64))) (strs (list str)) (words (list i64)) (locs i64)) -> (res/Result th/VmVal i64)\n"
+                   "  (let* ((nw (len words))\n"
+                   "         (all-w (append words (list (insn16 3 0 0) (insn 25 0 0 0) (insn16 3 0 0) (insn 25 0 0 0))))\n"
+                   "         (fns (list (vec 0 nw 0 locs) (vec nw (fx+ nw 2) 2 2) (vec (fx+ nw 2) (fx+ nw 4) 1 1)))\n"
+                   "         (ab (build-ambc consts strs fns all-w 0 1 2 65535 (desc-i59))))\n"
+                   "    (match (th/ambc-verify ab (p/AM-PROFILE-UI-V1) 0)\n"
+                   "      ((res/Err e) (res/Err e))\n"
+                   "      ((res/Ok m) (th/vm-invoke m 0 nil)))))\n"
+                   "(def- is-err ((r (res/Result th/VmVal i64)) (want i64)) -> bool\n"
+                   "  (match r ((res/Err e) (fx= e want)) (_ nil)))\n"
+                   "(def- is-int ((r (res/Result th/VmVal i64)) (want i64)) -> bool\n"
+                   "  (match r ((res/Ok v) (match v ((th/VmInt x) (fx= x want)) (_ nil))) (_ nil)))\n"
+                   "(def- is-bool ((r (res/Result th/VmVal i64)) (want bool)) -> bool\n"
+                   "  (match r ((res/Ok v) (match v ((th/VmBool b) (equal b want)) (_ nil))) (_ nil)))\n"
+                   "(def- is-str ((r (res/Result th/VmVal i64)) (want str)) -> bool\n"
+                   "  (match r ((res/Ok v) (match v ((th/VmStr s) (equal s want)) (_ nil))) (_ nil)))\n"
+                   "(def- rep-w ((w i64) (n i64) (acc (list i64))) -> (list i64)\n"
+                   "  (if (fx<= n 0) acc (rep-w w (fx- n 1) (cons w acc))))\n"
+                   "(def- dag-eq-words ((k i64) (acc (list i64))) -> (list i64)\n"
+                   "  (if (fx<= k 0) (reverse (cons (insn 25 4 0 0) (cons (insn 17 4 0 2) acc)))\n"
+                   "    (dag-eq-words (fx- k 1)\n"
+                   "      (cons (insn 35 2 2 0) (cons (insn 1 3 2 0) (cons (insn 35 0 0 0) (cons (insn 1 1 0 0) acc)))))))\n"
+                   "(def- list-eq-words ((k i64) (acc (list i64))) -> (list i64)\n"
+                   "  (if (fx<= k 0) (reverse (cons (insn 25 5 0 0) (cons (insn 17 5 1 3) acc)))\n"
+                   "    (list-eq-words (fx- k 1)\n"
+                   "      (cons (insn 35 3 2 0) (cons (insn 35 1 0 0) acc)))))\n"
+                   "(def- deep-eq-words ((k i64) (acc (list i64))) -> (list i64)\n"
+                   "  (if (fx<= k 0) (reverse (cons (insn 25 5 0 0) (cons (insn 17 5 0 2) acc)))\n"
+                   "    (deep-eq-words (fx- k 1)\n"
+                   "      (cons (insn 35 2 2 0) (cons (insn 35 0 0 0) acc)))))\n"
+                   "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+                   "  (let* ((ref-path (nth 1 (sys-argv)))\n"
+                   "         (ref-ambc (read-file ref-path))\n"
+                   "         ;; 1. O(N) verifier: 12000-word AMBC verifies in < 500 ms\n"
+                   "         (t0 (sys-time-ns))\n"
+                   "         (big-w (append (rep-w 0 12000 nil) (list (insn16 3 0 7) (insn 25 0 0 0))))\n"
+                   "         (ok-big (is-int (run-fn0 nil nil big-w 2) 7))\n"
+                   "         (big-ms (fx/ (fx- (sys-time-ns) t0) 1000000))\n"
+                   "         ;; 2. OP_EQ DAG fuel trap (-5), 70-elem list eq (t), >64-depth stack trap (-6)\n"
+                   "         (dag-r (run-fn0 nil nil (append (list (insn16 3 0 1) (insn16 3 1 2) (insn 35 0 0 0)\n"
+                   "                                               (insn16 3 2 1) (insn16 3 3 2) (insn 35 2 2 0))\n"
+                   "                                         (dag-eq-words 20 nil)) 6))\n"
+                   "         (lst-r (run-fn0 nil nil (append (list (insn16 3 0 9) (insn 4 1 0 0) (insn16 3 2 9) (insn 4 3 0 0))\n"
+                   "                                         (list-eq-words 70 nil)) 6))\n"
+                   "         (dep-r (run-fn0 nil nil (append (list (insn16 3 0 1) (insn 4 1 0 0) (insn16 3 2 1) (insn 4 3 0 0))\n"
+                   "                                         (deep-eq-words 66 nil)) 6))\n"
+                   "         ;; 3. STR_OP cat >65535 OOM (-7, no crash) & STR_OP sub UTF-8 boundary (-24)\n"
+                   "         (s200 (bytes-concat (list \"01234567890123456789012345678901234567890123456789\"\n"
+                   "                                   \"01234567890123456789012345678901234567890123456789\"\n"
+                   "                                   \"01234567890123456789012345678901234567890123456789\"\n"
+                   "                                   \"01234567890123456789012345678901234567890123456789\")))\n"
+                   "         (cat-r (run-fn0 (list (cons 2 0)) (list s200)\n"
+                   "                  (list (insn16 2 0 0) (insn 1 1 0 0) (insn 27 0 0 3) (insn 1 1 0 0) (insn 27 0 0 3)\n"
+                   "                        (insn 1 1 0 0) (insn 27 0 0 3) (insn 1 1 0 0) (insn 27 0 0 3)\n"
+                   "                        (insn 1 1 0 0) (insn 27 0 0 3) (insn 1 1 0 0) (insn 27 0 0 3)\n"
+                   "                        (insn 1 1 0 0) (insn 27 0 0 3) (insn 1 1 0 0) (insn 27 0 0 3)\n"
+                   "                        (insn 1 1 0 0) (insn 27 0 0 3) (insn 25 0 0 0)) 3))\n"
+                   "         (sub-bad (run-fn0 (list (cons 2 0)) (list (utf8-e-acute))\n"
+                   "                    (list (insn16 2 0 0) (insn16 3 1 0) (insn16 3 2 1) (insn 27 3 0 4) (insn 25 3 0 0)) 4))\n"
+                   "         (sub-ok  (run-fn0 (list (cons 2 0)) (list (utf8-e-acute))\n"
+                   "                    (list (insn16 2 0 0) (insn16 3 1 0) (insn16 3 2 2) (insn 27 3 0 4) (insn 25 3 0 0)) 4))\n"
+                   "         ;; 4. Exact i59 MUL, SHL, DIV, LSHR edge cases\n"
+                   "         (mul1 (run-fn0 (list (cons 1 4294967296)) nil (list (insn16 2 0 0) (insn 8 1 0 0) (insn 25 1 0 0)) 2))\n"
+                   "         (mul2 (run-fn0 (list (cons 1 1099511627776)) nil (list (insn16 2 0 0) (insn 8 1 0 0) (insn 25 1 0 0)) 2))\n"
+                   "         (mul3 (run-fn0 (list (cons 1 -288230376151711744)) nil (list (insn16 2 0 0) (insn16 3 1 -1) (insn 8 2 0 1) (insn 25 2 0 0)) 3))\n"
+                   "         (shl1 (run-fn0 nil nil (list (insn16 3 0 64) (insn16 3 1 58) (insn 11 2 0 1) (insn 25 2 0 0)) 3))\n"
+                   "         (shl2 (run-fn0 (list (cons 1 1099511627776)) nil (list (insn16 2 0 0) (insn16 3 1 24) (insn 11 2 0 1) (insn 25 2 0 0)) 3))\n"
+                   "         (div1 (run-fn0 (list (cons 1 -288230376151711744)) nil (list (insn16 2 0 0) (insn16 3 1 -1) (insn 9 2 0 1) (insn 25 2 0 0)) 3))\n"
+                   "         (lsr0 (run-fn0 nil nil (list (insn16 3 0 -1) (insn16 3 1 0) (insn 13 2 0 1) (insn 25 2 0 0)) 3))\n"
+                   "         ;; 5. Real stateful diff hot-reload (frame_seq 1->2), rollback on malformed & trap view, migrate 2->3\n"
+                   "         (trap-ab (build-ambc nil nil (list (vec 0 2 0 1) (vec 2 4 2 2) (vec 4 5 1 1))\n"
+                   "                    (list (insn16 3 0 0) (insn 25 0 0 0) (insn16 3 0 0) (insn 25 0 0 0) (insn16 26 0 -9))\n"
+                   "                    0 1 2 65535 (desc-i59)))\n"
+                   "         (mig-ab (build-ambc nil nil (list (vec 0 2 0 1) (vec 2 4 2 2) (vec 4 8 1 4) (vec 8 10 2 2))\n"
+                   "                   (list (insn16 3 0 1) (insn 25 0 0 0)\n"
+                   "                         (insn16 3 0 1) (insn 25 0 0 0)\n"
+                   "                         (insn16 3 1 0) (insn16 3 2 1) (insn 34 3 1 2) (insn 25 3 0 0)\n"
+                   "                         (insn16 3 0 42) (insn 25 0 0 0))\n"
+                   "                   0 1 2 3 (desc-i59)))\n"
+                   "         (hr-ok (match (th/dev-host-mount ref-ambc)\n"
+                   "                  ((res/Err _) nil)\n"
+                   "                  ((res/Ok h1)\n"
+                   "                   (let* ((f1 (th/dev-host-frame-seq h1))\n"
+                   "                          (v1 (th/dev-host-view-epoch h1))\n"
+                   "                          (r2 (th/dev-host-hot-reload h1 ref-ambc))\n"
+                   "                          (h2 (cdr r2))\n"
+                   "                          (f2 (th/dev-host-frame-seq h2))\n"
+                   "                          (r3 (th/dev-host-hot-reload h2 ref-ambc))\n"
+                   "                          (h3 (cdr r3))\n"
+                   "                          (f3 (th/dev-host-frame-seq h3))\n"
+                   "                          (rbad (th/dev-host-hot-reload h3 (cat \"AMBC\" (sub ref-ambc 4 80))))\n"
+                   "                          (fbad (th/dev-host-frame-seq (cdr rbad)))\n"
+                   "                          (rtrap (th/dev-host-hot-reload h3 trap-ab))\n"
+                   "                          (ftrap (th/dev-host-frame-seq (cdr rtrap)))\n"
+                   "                          (rmig (th/dev-host-hot-reload h3 mig-ab))\n"
+                   "                          (hmig (cdr rmig))\n"
+                   "                          (vmig (th/dev-host-view-epoch hmig))\n"
+                   "                          (fmig (th/dev-host-frame-seq hmig))\n"
+                   "                          (smig (match (th/dev-host-state hmig) ((th/VmInt x) (fx= x 42)) (_ nil)))\n"
+                   "                          (rmig2 (th/dev-host-hot-reload hmig mig-ab))\n"
+                   "                          (fmig2 (th/dev-host-frame-seq (cdr rmig2))))\n"
+                   "                     (and (fx= v1 1) (fx= f1 1)\n"
+                   "                          (fx= (car r2) 0) (fx= f2 2) (fx= (th/dev-host-view-epoch h2) 1)\n"
+                   "                          (fx= (car r3) 0) (fx= f3 3)\n"
+                   "                          (fx= (car rbad) (p/AM-ERR-VERIFY)) (fx= fbad 3)\n"
+                   "                          (fx= (car rtrap) -9) (fx= ftrap 3)\n"
+                   "                          (fx= (car rmig) 0) (fx= vmig 2) (fx= fmig 1) smig\n"
+                   "                          (fx= (car rmig2) 0) (fx= fmig2 2)))))))\n"
+                   "    (if (and ok-big (fx< big-ms 500)\n"
+                   "             (is-err dag-r (p/AM-ERR-FUEL)) (is-bool lst-r t) (is-err dep-r (p/AM-ERR-STACK))\n"
+                   "             (is-err cat-r (p/AM-ERR-OOM)) (is-err sub-bad (p/AM-ERR-UTF8)) (is-str sub-ok (utf8-e-acute))\n"
+                   "             (is-err mul1 (p/AM-ERR-OVERFLOW)) (is-err mul2 (p/AM-ERR-OVERFLOW)) (is-err mul3 (p/AM-ERR-OVERFLOW))\n"
+                   "             (is-err shl1 (p/AM-ERR-OVERFLOW)) (is-err shl2 (p/AM-ERR-OVERFLOW)) (is-err div1 (p/AM-ERR-OVERFLOW))\n"
+                   "             (is-int lsr0 -1) hr-ok)\n"
+                   "      (progn (print (cat \"PASS_R2_VM_HOST big_ms=\" (str big-ms))) 0)\n"
+                   "      (progn (print-err (cat \"FAIL_R2_VM_HOST big=\" (str ok-big) \" ms=\" (str big-ms)\n"
+                   "                             \" hr=\" (str hr-ok))) 1))))\n"))
+         (drv-bin (cat out "/r2_vm_host_check"))
+         (_ (write-file (cat out "/touch_dev_host.aln") (read-file "examples/touch/touch_dev_host.aln")))
+         (_ (write-file drv src))
+         (br (sh/exec-cmd (list "./build/alien" "--strict-types" "--lib-dir" "lib"
+                                "-O1" "--file" drv "--bin" drv-bin) ""))
+         (r (if (= (at br 0) 0) (sh/exec-cmd (list drv-bin ref-ambc) "") br)))
+    (result "touch_dev_host VM & reload: O(N) verify, OP_EQ DAG/70-list/depth, STR_OP cap/UTF-8, i59 arith, frame_seq 1->2->3 & migrate"
+            r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_R2_VM_HOST")))))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -911,12 +1135,14 @@
              (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
+             (vh (if (= b 0) (dev-host-vm-checks out (cat product "/reference.ambc")) 1))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
-                  (+ (reload-app cli app out timeout) (failed-host cli app timeout)
+                  (+ (reload-app cli app out timeout) (reload-app-multi cli app out timeout)
+                     (failed-host cli app timeout)
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao ipd k a j w d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd k a j w vh d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
