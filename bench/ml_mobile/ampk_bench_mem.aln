@@ -1,0 +1,60 @@
+;;; bench/ml_mobile/ampk_bench_mem.aln -- Shared native memory snapshot and JSON helpers for the unified
+;;; AMPK timing adapter (bench/ml_mobile/ampk_bench_driver.aln and bench/ml_mobile/ampk_adapter_only.aln).
+
+(module ampk_bench_mem
+  (export xalloc xfree touch-zero snap-mem snap-mem-into mem-json-str)
+
+  ;; Libc heap allocator, memset, and platform memory snapshot FFI declarations.
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-snap-mem "ampk_bench_snap_mem" ((out10 c-ptr)) -> void)
+
+  ;; Allocate a zero-initialized n-byte native buffer via libc calloc.
+  (def xalloc ((n i64)) -> int (!ffi)
+    (c-calloc 1 (if (fx> n 0) n 1)))
+
+  ;; Release a native buffer when non-null.
+  (def xfree ((p int)) -> i64 (!ffi)
+    (if (= p 0) 0 (progn (c-free p) 0)))
+
+  ;; Explicitly touch and zero n bytes at native ptr so anonymous pages fault before timed intervals.
+  (def touch-zero ((p int) (n i64)) -> i64 (!ffi)
+    (if (or (= p 0) (fx<= n 0)) 0 (progn (c-memset p 0 n) 0)))
+
+  ;; Snapshot platform memory counters into caller-provided 80-byte buffer ms.
+  (def snap-mem-into ((ms int)) -> i64 (!ffi)
+    (progn (c-snap-mem ms) 0))
+
+  ;; Snapshot platform memory counters into a newly allocated 80-byte buffer (caller owns and frees buf).
+  (def snap-mem () -> int (!ffi)
+    (let ((buf (xalloc 80)))
+      (if (= buf 0)
+        0
+        (progn (c-snap-mem buf) buf))))
+
+  ;; Format an optional uint64 field as decimal digits when ok != 0, else "null".
+  (def- u64-opt ((ok int) (v int)) -> str
+    (if (= ok 0) "null" (str v)))
+
+  ;; Format a 10-slot snap-mem buffer as the Section 11.2/11.3 mem JSON object with explicit source labels.
+  (def mem-json-str ((ms int) (anon-src str)) -> str (!ffi)
+    (let* ((hwm-ok (ffi-read-u64 ms 0))
+           (anon-ok (ffi-read-u64 ms 8))
+           (file-ok (ffi-read-u64 ms 16))
+           (phys-ok (ffi-read-u64 ms 24))
+           (peak-ok (ffi-read-u64 ms 32))
+           (vm-hwm (ffi-read-u64 ms 40))
+           (anon-sw (ffi-read-u64 ms 48))
+           (rss-file (ffi-read-u64 ms 56))
+           (phys-cur (ffi-read-u64 ms 64))
+           (phys-pk (ffi-read-u64 ms 72)))
+      (bytes-concat
+        (list "{\"vm_hwm\":" (u64-opt hwm-ok vm-hwm)
+              ",\"vm_hwm_source\":" (if (= hwm-ok 0) "null" "\"kernel_hwm\"")
+              ",\"rss_anon_swap\":" (u64-opt anon-ok anon-sw)
+              ",\"rss_anon_swap_peak_source\":" (if (or (= anon-ok 0) (fx= (len anon-src) 0)) "null" anon-src)
+              ",\"rss_file\":" (u64-opt file-ok rss-file)
+              ",\"phys_cur\":" (u64-opt phys-ok phys-cur)
+              ",\"phys_peak\":" (u64-opt peak-ok phys-pk)
+              ",\"phys_peak_source\":" (if (= peak-ok 0) "null" "\"kernel_hwm\"") "}")))))
