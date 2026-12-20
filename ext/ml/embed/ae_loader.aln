@@ -1,0 +1,481 @@
+;;; ext/ml/embed/ae_loader.aln -- Pure-Alien Safetensors & synthetic weight loaders for AlienEmbed.
+;;;
+;;; Retires weight loading from ext/ml/embed/ae_engine_loader.cuh (Qwen3-Embed BF16/W8A8,
+;;; SigLIP2-SO400M-384 + MAP head, Qwen3-VL-8B ViT + DeepStack mergers + LM, and synthetic test loader).
+
+(module ae_loader
+  (import ae_cuda_ffi :as cu)
+  (import ae_gemm :as gm)
+  (import ae_safetensors :as st)
+  (import ae_state :as as)
+  (export ae-load-qwen3-lm-weights ae-load-siglip2-weights ae-load-qwen3-vl-weights ae-load-synth-qwen3)
+
+  ;; Helper: uploads one tensor to GPU and short-circuits on error.
+  (def- up1 ((ar (vec any)) (k str) (d int) (n i64)) -> (pair i64 str) !ffi
+    (st/ae-st-upload-bf16-with ar k d n t
+      cu/cu-htod))
+
+  (def- up-cat2 ((ar (vec any)) (k0 str) (n0 i64) (k1 str) (n1 i64) (d int)) -> (pair i64 str) !ffi
+    (let ((r0 (up1 ar k0 d n0)))
+      (if (not (fx= (car r0) (cu/AE_OK))) r0 (up1 ar k1 (+ d (fx* n0 2)) n1))))
+
+  (def- up-cat3 ((ar (vec any)) (k0 str) (n0 i64) (k1 str) (n1 i64) (k2 str) (n2 i64) (d int)) -> (pair i64 str) !ffi
+    (let ((r0 (up1 ar k0 d n0)))
+      (if (not (fx= (car r0) (cu/AE_OK))) r0
+        (let ((r1 (up1 ar k1 (+ d (fx* n0 2)) n1)))
+          (if (not (fx= (car r1) (cu/AE_OK))) r1 (up1 ar k2 (+ d (fx* (fx+ n0 n1) 2)) n2))))))
+
+  ;; Quantizes one LM layer's 4 BF16 weights to INT8+scales and frees BF16 copies immediately.
+  (def- quantize-lm-layer ((eng int) (lw int) (D i64) (HqD i64) (Dqkv i64) (FFN i64)) -> (pair i64 str) !ffi
+    (let ((r0 (gm/ae-quantize-bf16-weight-to-i8-gpu (ffi-read-u64 lw 16) Dqkv D)))
+      (if (not (fx= (at r0 0) (cu/AE_OK)))
+        (cons (at r0 0) "W8A8 quantize w_qkv failed")
+        (let ((r1 (gm/ae-quantize-bf16-weight-to-i8-gpu (ffi-read-u64 lw 48) D HqD)))
+          (if (not (fx= (at r1 0) (cu/AE_OK)))
+            (progn (cu/cu-free (at r0 1)) (cu/cu-free (at r0 2)) (cons (at r1 0) "W8A8 quantize w_o failed"))
+            (let ((r2 (gm/ae-quantize-bf16-weight-to-i8-gpu (ffi-read-u64 lw 80) (fx* 2 FFN) D)))
+              (if (not (fx= (at r2 0) (cu/AE_OK)))
+                (progn (cu/cu-free (at r0 1)) (cu/cu-free (at r0 2)) (cu/cu-free (at r1 1)) (cu/cu-free (at r1 2))
+                       (cons (at r2 0) "W8A8 quantize w_gate_up failed"))
+                (let ((r3 (gm/ae-quantize-bf16-weight-to-i8-gpu (ffi-read-u64 lw 96) D FFN)))
+                  (if (not (fx= (at r3 0) (cu/AE_OK)))
+                    (progn (cu/cu-free (at r0 1)) (cu/cu-free (at r0 2)) (cu/cu-free (at r1 1)) (cu/cu-free (at r1 2))
+                           (cu/cu-free (at r2 1)) (cu/cu-free (at r2 2)) (cons (at r3 0) "W8A8 quantize w_down failed"))
+                    (progn
+                      (ffi-write-u64 lw 112 (at r0 1)) (ffi-write-u64 lw 120 (at r0 2))
+                      (ffi-write-u64 lw 128 (at r1 1)) (ffi-write-u64 lw 136 (at r1 2))
+                      (ffi-write-u64 lw 144 (at r2 1)) (ffi-write-u64 lw 152 (at r2 2))
+                      (ffi-write-u64 lw 160 (at r3 1)) (ffi-write-u64 lw 168 (at r3 2))
+                      (cu/cu-free (ffi-read-u64 lw 16)) (ffi-write-u64 lw 16 0)
+                      (cu/cu-free (ffi-read-u64 lw 48)) (ffi-write-u64 lw 48 0)
+                      (cu/cu-free (ffi-read-u64 lw 80)) (ffi-write-u64 lw 80 0)
+                      (cu/cu-free (ffi-read-u64 lw 96)) (ffi-write-u64 lw 96 0)
+                      (let* ((bf-freed (fx* (fx+ (fx* Dqkv D) (fx+ (fx* D HqD) (fx+ (fx* (fx* 2 FFN) D) (fx* D FFN)))) 2))
+                             (i8-alloc (fx+ (fx/ bf-freed 2) (fx* (fx+ Dqkv (fx+ D (fx+ (fx* 2 FFN) D))) 4)))
+                             (wb (ffi-read-i64 eng (as/ENG_WBYTES))))
+                        (ffi-write-i64 eng (as/ENG_WBYTES) (fx+ (fx- wb bf-freed) i8-alloc)))
+                      (cons (cu/AE_OK) "")))))))))))
+
+  ;; Loads one Qwen3 LM layer l.
+  (def- load-qwen3-layer ((eng int) (ar (vec any)) (pfx str) (l i64)) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (D (ffi-read-i32 c 44))
+           (Dh (ffi-read-i32 c 56))
+           (HqD (fx* (ffi-read-i32 c 48) Dh))
+           (HkvD (fx* (ffi-read-i32 c 52) Dh))
+           (Dqkv (fx+ HqD (fx* 2 HkvD)))
+           (FFN (ffi-read-i32 c 60))
+           (qkn (ffi-read-i32 c 24))
+           (prec (ffi-read-i32 c 16))
+           (lw (as/ae-lm-layer-ptr eng l))
+           (lp (cat pfx "layers." (str l) "."))
+           (an (as/ae-alloc-bf16 eng D))
+           (wqkv (as/ae-alloc-bf16 eng (fx* Dqkv D)))
+           (wo (as/ae-alloc-bf16 eng (fx* D HqD)))
+           (mn (as/ae-alloc-bf16 eng D))
+           (wgu (as/ae-alloc-bf16 eng (fx* (fx* 2 FFN) D)))
+           (wd (as/ae-alloc-bf16 eng (fx* D FFN)))
+           (qn (if (not (fx= qkn 0)) (as/ae-alloc-bf16 eng Dh) 0))
+           (kn (if (not (fx= qkn 0)) (as/ae-alloc-bf16 eng Dh) 0)))
+      (ffi-write-u64 lw 0 an)
+      (ffi-write-u64 lw 16 wqkv)
+      (ffi-write-u64 lw 48 wo)
+      (ffi-write-u64 lw 64 mn)
+      (ffi-write-u64 lw 80 wgu)
+      (ffi-write-u64 lw 96 wd)
+      (ffi-write-u64 lw 32 qn)
+      (ffi-write-u64 lw 40 kn)
+      (if (or (= an 0) (= wqkv 0) (= wo 0) (= mn 0) (= wgu 0) (= wd 0)
+              (and (not (fx= qkn 0)) (or (= qn 0) (= kn 0))))
+        (cons (cu/AE_ERR_OOM) "OOM allocating LM layer")
+        (let ((r (up1 ar (cat lp "input_layernorm.weight") an D)))
+          (if (not (fx= (car r) (cu/AE_OK)))
+            r
+            (let ((r (up-cat3 ar (cat lp "self_attn.q_proj.weight") (fx* HqD D)
+                                                   (cat lp "self_attn.k_proj.weight") (fx* HkvD D)
+                                                   (cat lp "self_attn.v_proj.weight") (fx* HkvD D) wqkv)))
+              (if (not (fx= (car r) (cu/AE_OK)))
+                r
+                (let ((r (if (fx= qkn 0) (cons (cu/AE_OK) "")
+                           (let ((rq (up1 ar (cat lp "self_attn.q_norm.weight") qn Dh)))
+                             (if (not (fx= (car rq) (cu/AE_OK))) rq (up1 ar (cat lp "self_attn.k_norm.weight") kn Dh))))))
+                  (if (not (fx= (car r) (cu/AE_OK)))
+                    r
+                    (let ((r (up1 ar (cat lp "self_attn.o_proj.weight") wo (fx* D HqD))))
+                      (if (not (fx= (car r) (cu/AE_OK)))
+                        r
+                        (let ((r (up1 ar (cat lp "post_attention_layernorm.weight") mn D)))
+                          (if (not (fx= (car r) (cu/AE_OK)))
+                            r
+                            (let ((r (up-cat2 ar (cat lp "mlp.gate_proj.weight") (fx* FFN D)
+                                                                   (cat lp "mlp.up_proj.weight") (fx* FFN D) wgu)))
+                              (if (not (fx= (car r) (cu/AE_OK)))
+                                r
+                                (let ((r (up1 ar (cat lp "mlp.down_proj.weight") wd (fx* D FFN))))
+                                  (cond
+                                    ((not (fx= (car r) (cu/AE_OK))) r)
+                                    ((fx= prec (cu/AE_PREC_W8A8))
+                                     (quantize-lm-layer eng lw D HqD Dqkv FFN))
+                                    (t (cons (cu/AE_OK) "")))))))))))))))))))
+
+  (def- load-qwen3-layers-loop ((eng int) (ar (vec any)) (pfx str) (l i64) (nl i64)) -> (pair i64 str) !ffi
+    (if (fx>= l nl)
+      (cons (cu/AE_OK) "")
+      (let ((r (load-qwen3-layer eng ar pfx l)))
+        (if (not (fx= (car r) (cu/AE_OK))) r (load-qwen3-layers-loop eng ar pfx (fx+ l 1) nl)))))
+
+  ;; Loads all Qwen3 LM weights (embed_tokens, norm, num_layers blocks, optional W8A8 quantization).
+  (def ae-load-qwen3-lm-weights ((eng int) (ar (vec any)) (pfx str)) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (nl (ffi-read-i32 c 40)) (D (ffi-read-i32 c 44)) (V (ffi-read-i32 c 64))
+           (te (as/ae-alloc-bf16 eng (fx* V D)))
+           (fn (as/ae-alloc-bf16 eng D))
+           (arr (cu/c-calloc nl (as/LM_LAYER_BYTES))))
+      (ffi-write-u64 eng (as/ENG_TOK_EMB) te)
+      (ffi-write-u64 eng (as/ENG_FINAL_NORM) fn)
+      (ffi-write-u64 eng (as/ENG_LM_ARR) arr)
+      (if (or (= te 0) (= fn 0) (= arr 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating Qwen3 LM weights")
+        (let ((r0 (up1 ar (cat pfx "embed_tokens.weight") te (fx* V D))))
+          (if (not (fx= (car r0) (cu/AE_OK))) r0
+            (let ((r1 (up1 ar (cat pfx "norm.weight") fn D)))
+              (if (not (fx= (car r1) (cu/AE_OK))) r1
+                (load-qwen3-layers-loop eng ar pfx 0 nl))))))))
+
+  ;; Loads one SigLIP2 ViT layer l.
+  (def- load-siglip2-layer ((eng int) (ar (vec any)) (pfx str) (l i64)) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (D (ffi-read-i32 c 100)) (FFN (ffi-read-i32 c 104))
+           (vw (as/ae-vit-layer-ptr eng l)) (lp (cat pfx "encoder.layers." (str l) "."))
+           (l1w (as/ae-alloc-bf16 eng D)) (l1b (as/ae-alloc-bf16 eng D))
+           (qkv (as/ae-alloc-bf16 eng (fx* 3 (fx* D D)))) (qb (as/ae-alloc-bf16 eng (fx* 3 D)))
+           (wo (as/ae-alloc-bf16 eng (fx* D D))) (bo (as/ae-alloc-bf16 eng D))
+           (l2w (as/ae-alloc-bf16 eng D)) (l2b (as/ae-alloc-bf16 eng D))
+           (f1w (as/ae-alloc-bf16 eng (fx* FFN D))) (f1b (as/ae-alloc-bf16 eng FFN))
+           (f2w (as/ae-alloc-bf16 eng (fx* D FFN))) (f2b (as/ae-alloc-bf16 eng D)))
+      (ffi-write-u64 vw 0 l1w) (ffi-write-u64 vw 8 l1b) (ffi-write-u64 vw 16 qkv) (ffi-write-u64 vw 24 qb)
+      (ffi-write-u64 vw 32 wo) (ffi-write-u64 vw 40 bo) (ffi-write-u64 vw 48 l2w) (ffi-write-u64 vw 56 l2b)
+      (ffi-write-u64 vw 64 f1w) (ffi-write-u64 vw 72 f1b) (ffi-write-u64 vw 80 f2w) (ffi-write-u64 vw 88 f2b)
+      (if (or (= l1w 0) (= l1b 0) (= qkv 0) (= qb 0) (= wo 0) (= bo 0)
+              (= l2w 0) (= l2b 0) (= f1w 0) (= f1b 0) (= f2w 0) (= f2b 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating SigLIP2 layer")
+        (let ((r (up1 ar (cat lp "layer_norm1.weight") l1w D)))
+          (if (not (fx= (car r) (cu/AE_OK))) r
+            (let ((r (up1 ar (cat lp "layer_norm1.bias") l1b D)))
+              (if (not (fx= (car r) (cu/AE_OK))) r
+                (let ((r (up-cat3 ar (cat lp "self_attn.q_proj.weight") (fx* D D)
+                                                       (cat lp "self_attn.k_proj.weight") (fx* D D)
+                                                       (cat lp "self_attn.v_proj.weight") (fx* D D) qkv)))
+                  (if (not (fx= (car r) (cu/AE_OK))) r
+                    (let ((r (up-cat3 ar (cat lp "self_attn.q_proj.bias") D
+                                                           (cat lp "self_attn.k_proj.bias") D
+                                                           (cat lp "self_attn.v_proj.bias") D qb)))
+                      (if (not (fx= (car r) (cu/AE_OK))) r
+                        (let ((r (up1 ar (cat lp "self_attn.out_proj.weight") wo (fx* D D))))
+                          (if (not (fx= (car r) (cu/AE_OK))) r
+                            (let ((r (up1 ar (cat lp "self_attn.out_proj.bias") bo D)))
+                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                (let ((r (up1 ar (cat lp "layer_norm2.weight") l2w D)))
+                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                    (let ((r (up1 ar (cat lp "layer_norm2.bias") l2b D)))
+                                      (if (not (fx= (car r) (cu/AE_OK))) r
+                                        (let ((r (up1 ar (cat lp "mlp.fc1.weight") f1w (fx* FFN D))))
+                                          (if (not (fx= (car r) (cu/AE_OK))) r
+                                            (let ((r (up1 ar (cat lp "mlp.fc1.bias") f1b FFN)))
+                                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                                (let ((r (up1 ar (cat lp "mlp.fc2.weight") f2w (fx* D FFN))))
+                                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                                    (up1 ar (cat lp "mlp.fc2.bias") f2b D))))))))))))))))))))))))))
+
+  (def- load-siglip2-layers ((eng int) (ar (vec any)) (pfx str) (l i64) (vd i64)) -> (pair i64 str) !ffi
+    (if (fx>= l vd)
+      (cons (cu/AE_OK) "")
+      (let ((r (load-siglip2-layer eng ar pfx l)))
+        (if (not (fx= (car r) (cu/AE_OK))) r (load-siglip2-layers eng ar pfx (fx+ l 1) vd)))))
+
+  ;; Loads SigLIP2-SO400M-384 vision tower + MAP head.
+  (def ae-load-siglip2-weights ((eng int) (ar (vec any))) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (vd (ffi-read-i32 c 96)) (D (ffi-read-i32 c 100)) (FFN (ffi-read-i32 c 104))
+           (vp (ffi-read-i32 c 120)) (gs (ffi-read-i32 c 132))
+           (Np (fx* gs gs)) (pin (fx* 3 (fx* vp vp)))
+           (pfx (st/ae-st-find-prefix ar "embeddings.patch_embedding.weight" (list "vision_model." "")))
+           (pw (as/ae-alloc-bf16 eng (fx* D pin))) (pb (as/ae-alloc-bf16 eng D))
+           (pe (as/ae-alloc-bf16 eng (fx* Np D))) (plw (as/ae-alloc-bf16 eng D)) (plb (as/ae-alloc-bf16 eng D))
+           (varr (cu/c-calloc vd (as/VIT_LAYER_BYTES))))
+      (ffi-write-u64 eng (as/ENG_VP_W) pw) (ffi-write-u64 eng (as/ENG_VP_B) pb)
+      (ffi-write-u64 eng (as/ENG_VPOS) pe) (ffi-write-u64 eng (as/ENG_VPLN_W) plw)
+      (ffi-write-u64 eng (as/ENG_VPLN_B) plb) (ffi-write-u64 eng (as/ENG_VIT_ARR) varr)
+      (if (or (= pw 0) (= pb 0) (= pe 0) (= plw 0) (= plb 0) (= varr 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating SigLIP2 base weights")
+        (let ((r (up1 ar (cat pfx "embeddings.patch_embedding.weight") pw (fx* D pin))))
+          (if (not (fx= (car r) (cu/AE_OK))) r
+            (let ((r (up1 ar (cat pfx "embeddings.patch_embedding.bias") pb D)))
+              (if (not (fx= (car r) (cu/AE_OK))) r
+                (let ((r (up1 ar (cat pfx "embeddings.position_embedding.weight") pe (fx* Np D))))
+                  (if (not (fx= (car r) (cu/AE_OK))) r
+                    (let ((r (up1 ar (cat pfx "post_layernorm.weight") plw D)))
+                      (if (not (fx= (car r) (cu/AE_OK))) r
+                        (let ((r (up1 ar (cat pfx "post_layernorm.bias") plb D)))
+                          (if (not (fx= (car r) (cu/AE_OK))) r
+                            (let ((r (load-siglip2-layers eng ar pfx 0 vd)))
+                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                (let* ((mh (+ eng (as/ENG_VMAP_HEAD))) (hp (cat pfx "head."))
+                                       (pr (as/ae-alloc-bf16 eng D))
+                                       (iw (as/ae-alloc-bf16 eng (fx* 3 (fx* D D))))
+                                       (ib (as/ae-alloc-bf16 eng (fx* 3 D)))
+                                       (wo (as/ae-alloc-bf16 eng (fx* D D))) (bo (as/ae-alloc-bf16 eng D))
+                                       (lnw (as/ae-alloc-bf16 eng D)) (lnb (as/ae-alloc-bf16 eng D))
+                                       (f1w (as/ae-alloc-bf16 eng (fx* FFN D))) (f1b (as/ae-alloc-bf16 eng FFN))
+                                       (f2w (as/ae-alloc-bf16 eng (fx* D FFN))) (f2b (as/ae-alloc-bf16 eng D)))
+                                  (ffi-write-u64 mh 0 pr)
+                                  (ffi-write-u64 mh 8 iw) (ffi-write-u64 mh 16 ib)
+                                  (ffi-write-u64 mh 24 (+ iw (fx* (fx* D D) 2))) (ffi-write-u64 mh 32 (+ ib (fx* D 2)))
+                                  (ffi-write-u64 mh 40 (+ iw (fx* (fx* 2 (fx* D D)) 2))) (ffi-write-u64 mh 48 (+ ib (fx* (fx* 2 D) 2)))
+                                  (ffi-write-u64 mh 56 wo) (ffi-write-u64 mh 64 bo)
+                                  (ffi-write-u64 mh 72 lnw) (ffi-write-u64 mh 80 lnb)
+                                  (ffi-write-u64 mh 88 f1w) (ffi-write-u64 mh 96 f1b)
+                                  (ffi-write-u64 mh 104 f2w) (ffi-write-u64 mh 112 f2b)
+                                  (if (or (= pr 0) (= iw 0) (= ib 0) (= wo 0) (= bo 0) (= lnw 0) (= lnb 0) (= f1w 0) (= f1b 0) (= f2w 0) (= f2b 0))
+                                    (cons (cu/AE_ERR_OOM) "OOM allocating SigLIP2 MAP head")
+                                    (let ((r (up1 ar (cat hp "probe") pr D)))
+                                      (if (not (fx= (car r) (cu/AE_OK))) r
+                                        (let ((r (up1 ar (cat hp "attention.in_proj_weight") iw (fx* 3 (fx* D D)))))
+                                          (if (not (fx= (car r) (cu/AE_OK))) r
+                                            (let ((r (up1 ar (cat hp "attention.in_proj_bias") ib (fx* 3 D))))
+                                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                                (let ((r (up1 ar (cat hp "attention.out_proj.weight") wo (fx* D D))))
+                                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                                    (let ((r (up1 ar (cat hp "attention.out_proj.bias") bo D)))
+                                                      (if (not (fx= (car r) (cu/AE_OK))) r
+                                                        (let ((r (up1 ar (cat hp "layernorm.weight") lnw D)))
+                                                          (if (not (fx= (car r) (cu/AE_OK))) r
+                                                            (let ((r (up1 ar (cat hp "layernorm.bias") lnb D)))
+                                                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                                                (let ((r (up1 ar (cat hp "mlp.fc1.weight") f1w (fx* FFN D))))
+                                                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                                                    (let ((r (up1 ar (cat hp "mlp.fc1.bias") f1b FFN)))
+                                                                      (if (not (fx= (car r) (cu/AE_OK))) r
+                                                                        (let ((r (up1 ar (cat hp "mlp.fc2.weight") f2w (fx* D FFN))))
+                                                                          (if (not (fx= (car r) (cu/AE_OK))) r
+                                                                            (up1 ar (cat hp "mlp.fc2.bias") f2b D))))))))))))))))))))))))))))))))))))))
+
+  ;; Loads one Qwen3-VL ViT block l.
+  (def- load-vl-vit-layer ((eng int) (ar (vec any)) (vpfx str) (l i64)) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (Dv (ffi-read-i32 c 100)) (FFNv (ffi-read-i32 c 104))
+           (vw (as/ae-vit-layer-ptr eng l)) (lp (cat vpfx "blocks." (str l) "."))
+           (l1w (as/ae-alloc-bf16 eng Dv)) (l1b (as/ae-alloc-bf16 eng Dv))
+           (qkv (as/ae-alloc-bf16 eng (fx* 3 (fx* Dv Dv)))) (qb (as/ae-alloc-bf16 eng (fx* 3 Dv)))
+           (wo (as/ae-alloc-bf16 eng (fx* Dv Dv))) (bo (as/ae-alloc-bf16 eng Dv))
+           (l2w (as/ae-alloc-bf16 eng Dv)) (l2b (as/ae-alloc-bf16 eng Dv))
+           (f1w (as/ae-alloc-bf16 eng (fx* FFNv Dv))) (f1b (as/ae-alloc-bf16 eng FFNv))
+           (f2w (as/ae-alloc-bf16 eng (fx* Dv FFNv))) (f2b (as/ae-alloc-bf16 eng Dv)))
+      (ffi-write-u64 vw 0 l1w) (ffi-write-u64 vw 8 l1b) (ffi-write-u64 vw 16 qkv) (ffi-write-u64 vw 24 qb)
+      (ffi-write-u64 vw 32 wo) (ffi-write-u64 vw 40 bo) (ffi-write-u64 vw 48 l2w) (ffi-write-u64 vw 56 l2b)
+      (ffi-write-u64 vw 64 f1w) (ffi-write-u64 vw 72 f1b) (ffi-write-u64 vw 80 f2w) (ffi-write-u64 vw 88 f2b)
+      (if (or (= l1w 0) (= l1b 0) (= qkv 0) (= qb 0) (= wo 0) (= bo 0)
+              (= l2w 0) (= l2b 0) (= f1w 0) (= f1b 0) (= f2w 0) (= f2b 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating Qwen3-VL ViT layer")
+        (let ((r (up1 ar (cat lp "norm1.weight") l1w Dv)))
+          (if (not (fx= (car r) (cu/AE_OK))) r
+            (let ((r (up1 ar (cat lp "norm1.bias") l1b Dv)))
+              (if (not (fx= (car r) (cu/AE_OK))) r
+                (let ((r (up1 ar (cat lp "attn.qkv.weight") qkv (fx* 3 (fx* Dv Dv)))))
+                  (if (not (fx= (car r) (cu/AE_OK))) r
+                    (let ((r (up1 ar (cat lp "attn.qkv.bias") qb (fx* 3 Dv))))
+                      (if (not (fx= (car r) (cu/AE_OK))) r
+                        (let ((r (up1 ar (cat lp "attn.proj.weight") wo (fx* Dv Dv))))
+                          (if (not (fx= (car r) (cu/AE_OK))) r
+                            (let ((r (up1 ar (cat lp "attn.proj.bias") bo Dv)))
+                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                (let ((r (up1 ar (cat lp "norm2.weight") l2w Dv)))
+                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                    (let ((r (up1 ar (cat lp "norm2.bias") l2b Dv)))
+                                      (if (not (fx= (car r) (cu/AE_OK))) r
+                                        (let ((r (up1 ar (cat lp "mlp.linear_fc1.weight") f1w (fx* FFNv Dv))))
+                                          (if (not (fx= (car r) (cu/AE_OK))) r
+                                            (let ((r (up1 ar (cat lp "mlp.linear_fc1.bias") f1b FFNv)))
+                                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                                (let ((r (up1 ar (cat lp "mlp.linear_fc2.weight") f2w (fx* Dv FFNv))))
+                                                  (if (not (fx= (car r) (cu/AE_OK))) r
+                                                    (up1 ar (cat lp "mlp.linear_fc2.bias") f2b Dv))))))))))))))))))))))))))
+
+  (def- load-vl-vit-layers ((eng int) (ar (vec any)) (vpfx str) (l i64) (vd i64)) -> (pair i64 str) !ffi
+    (if (fx>= l vd) (cons (cu/AE_OK) "")
+      (let ((r (load-vl-vit-layer eng ar vpfx l)))
+        (if (not (fx= (car r) (cu/AE_OK))) r (load-vl-vit-layers eng ar vpfx (fx+ l 1) vd)))))
+
+  ;; Loads one merger (main or DeepStack) at mptr with norm dim ln-dim.
+  (def- load-merger ((eng int) (ar (vec any)) (mpfx str) (mptr int) (ln-dim i64) (m-dim i64) (Dt i64)) -> (pair i64 str) !ffi
+    (let ((lw (as/ae-alloc-bf16 eng ln-dim)) (lb (as/ae-alloc-bf16 eng ln-dim))
+          (f1w (as/ae-alloc-bf16 eng (fx* m-dim m-dim))) (f1b (as/ae-alloc-bf16 eng m-dim))
+          (f2w (as/ae-alloc-bf16 eng (fx* Dt m-dim))) (f2b (as/ae-alloc-bf16 eng Dt)))
+      (ffi-write-u64 mptr 0 lw) (ffi-write-u64 mptr 8 lb)
+      (ffi-write-u64 mptr 16 f1w) (ffi-write-u64 mptr 24 f1b)
+      (ffi-write-u64 mptr 32 f2w) (ffi-write-u64 mptr 40 f2b)
+      (if (or (= lw 0) (= lb 0) (= f1w 0) (= f1b 0) (= f2w 0) (= f2b 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating merger")
+        (let ((r (up1 ar (cat mpfx "norm.weight") lw ln-dim)))
+          (if (not (fx= (car r) (cu/AE_OK))) r
+            (let ((r (up1 ar (cat mpfx "norm.bias") lb ln-dim)))
+              (if (not (fx= (car r) (cu/AE_OK))) r
+                (let ((r (up1 ar (cat mpfx "linear_fc1.weight") f1w (fx* m-dim m-dim))))
+                  (if (not (fx= (car r) (cu/AE_OK))) r
+                    (let ((r (up1 ar (cat mpfx "linear_fc1.bias") f1b m-dim)))
+                      (if (not (fx= (car r) (cu/AE_OK))) r
+                        (let ((r (up1 ar (cat mpfx "linear_fc2.weight") f2w (fx* Dt m-dim))))
+                          (if (not (fx= (car r) (cu/AE_OK))) r
+                            (up1 ar (cat mpfx "linear_fc2.bias") f2b Dt))))))))))))))
+
+  (def- load-ds-mergers ((eng int) (ar (vec any)) (vpfx str) (k i64) (nds i64) (m-dim i64) (Dt i64)) -> (pair i64 str) !ffi
+    (if (fx>= k nds) (cons (cu/AE_OK) "")
+      (let ((r (load-merger eng ar (cat vpfx "deepstack_merger_list." (str k) ".")
+                            (as/ae-ds-merger-ptr eng k) m-dim m-dim Dt)))
+        (if (not (fx= (car r) (cu/AE_OK))) r (load-ds-mergers eng ar vpfx (fx+ k 1) nds m-dim Dt)))))
+
+  ;; Loads Qwen3-VL-8B vision tower, main merger, DeepStack mergers, and LM.
+  (def ae-load-qwen3-vl-weights ((eng int) (ar (vec any))) -> (pair i64 str) !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (vd (ffi-read-i32 c 96)) (Dv (ffi-read-i32 c 100)) (Dt (ffi-read-i32 c 44))
+           (vp (ffi-read-i32 c 120)) (vtp (ffi-read-i32 c 124)) (gs (ffi-read-i32 c 132))
+           (nds (ffi-read-i32 c 160)) (m-dim (fx* 4 Dv))
+           (pin (fx* 3 (fx* vtp (fx* vp vp)))) (npos (fx* gs gs))
+           (vpfx (st/ae-st-find-prefix ar "patch_embed.proj.weight" (list "model.visual." "visual.")))
+           (lpfx (st/ae-st-find-prefix ar "embed_tokens.weight" (list "model.language_model." "language_model.model." "model." "")))
+           (pw (as/ae-alloc-bf16 eng (fx* Dv pin))) (pb (as/ae-alloc-bf16 eng Dv))
+           (pe (as/ae-alloc-bf16 eng (fx* npos Dv)))
+           (varr (cu/c-calloc vd (as/VIT_LAYER_BYTES))))
+      (ffi-write-u64 eng (as/ENG_VP_W) pw) (ffi-write-u64 eng (as/ENG_VP_B) pb)
+      (ffi-write-u64 eng (as/ENG_VPOS) pe) (ffi-write-u64 eng (as/ENG_VIT_ARR) varr)
+      (if (or (= pw 0) (= pb 0) (= pe 0) (= varr 0))
+        (cons (cu/AE_ERR_OOM) "OOM allocating Qwen3-VL vision base")
+        (let ((r (up1 ar (cat vpfx "patch_embed.proj.weight") pw (fx* Dv pin))))
+          (if (not (fx= (car r) (cu/AE_OK))) r
+            (let ((r (up1 ar (cat vpfx "patch_embed.proj.bias") pb Dv)))
+              (if (not (fx= (car r) (cu/AE_OK))) r
+                (let ((r (up1 ar (cat vpfx "pos_embed.weight") pe (fx* npos Dv))))
+                  (if (not (fx= (car r) (cu/AE_OK))) r
+                    (let ((r (load-vl-vit-layers eng ar vpfx 0 vd)))
+                      (if (not (fx= (car r) (cu/AE_OK))) r
+                        (let ((r (load-merger eng ar (cat vpfx "merger.") (+ eng (as/ENG_VMAIN_MRG)) Dv m-dim Dt)))
+                          (if (not (fx= (car r) (cu/AE_OK))) r
+                            (let ((r (load-ds-mergers eng ar vpfx 0 nds m-dim Dt)))
+                              (if (not (fx= (car r) (cu/AE_OK))) r
+                                (ae-load-qwen3-lm-weights eng ar lpfx))))))))))))))))
+
+  ;; Deterministic 32-bit LCG synthetic BF16 filler (strictly inside 61-bit fixnum range, zero per-elem alloc).
+  (def- fill-synth-loop ((h int) (i i64) (n i64) (rng i64) (scale f64) (buf4 int)) -> i64 !ffi
+    (if (fx>= i n)
+      rng
+      (let* ((nr (fxand (fx+ (fx* rng 1664525) 1013904223) 4294967295))
+             (bits (fxand (fxshr nr 16) 65535))
+             (u (- (/ (f64 bits) 32768.0) 1.0))
+             (bf (cu/ae-f32-bits->bf16-u16 (cu/ae-f32-to-u32-buf (* u scale) buf4))))
+        (ffi-write-u16 h (fx* i 2) bf)
+        (fill-synth-loop h (fx+ i 1) n nr scale buf4))))
+
+  ;; Streams synthetic BF16 weights to GPU in bounded <=4 MiB chunks; returns (rc . next-rng).
+  (def- fill-synth-chunks ((dptr int) (h int) (buf4 int) (off i64) (n i64) (chunk i64) (rng i64) (scale f64)) -> (pair i64 i64) !ffi
+    (if (fx>= off n)
+      (cons 0 rng)
+      (let* ((rem (fx- n off))
+             (cnt (if (fx< rem chunk) rem chunk))
+             (nr (fill-synth-loop h 0 cnt rng scale buf4))
+             (rc (cu/cu-htod (+ dptr (* off 2)) h (fx* cnt 2))))
+        (if (not (fx= rc 0))
+          (cons (cu/AE_ERR_CUDA) nr)
+          (fill-synth-chunks dptr h buf4 (fx+ off cnt) n chunk nr scale)))))
+
+  (def- fill-synth-gpu ((dptr int) (n i64) (rng i64) (scale f64)) -> (pair i64 i64) !ffi
+    (let* ((chunk (if (fx< n 2097152) n 2097152))
+           (nb (fx* chunk 2))
+           (h (ffi-alloc-buf nb))
+           (buf4 (ffi-alloc-buf 4))
+           (res (fill-synth-chunks dptr h buf4 0 n chunk rng scale)))
+      (ffi-free-buf buf4 4)
+      (ffi-free-buf h nb)
+      res))
+
+  ;; Fills device BF16 buffer with 1.0 (0x3F80 = 16256) in bounded <=4 MiB chunks; returns 0 or AE_ERR_CUDA.
+  (def- fill-ones-loop ((h int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u16 h (fx* i 2) 16256) (fill-ones-loop h (fx+ i 1) n))))
+
+  (def- fill-ones-chunks ((dptr int) (h int) (off i64) (n i64) (chunk i64)) -> i64 !ffi
+    (if (fx>= off n)
+      0
+      (let* ((rem (fx- n off))
+             (cnt (if (fx< rem chunk) rem chunk))
+             (rc (cu/cu-htod (+ dptr (* off 2)) h (fx* cnt 2))))
+        (if (not (fx= rc 0)) (cu/AE_ERR_CUDA) (fill-ones-chunks dptr h (fx+ off cnt) n chunk)))))
+
+  (def- fill-ones-gpu ((dptr int) (n i64)) -> i64 !ffi
+    (let* ((chunk (if (fx< n 2097152) n 2097152))
+           (nb (fx* chunk 2))
+           (h (ffi-alloc-buf nb)))
+      (fill-ones-loop h 0 chunk)
+      (let ((rc (fill-ones-chunks dptr h 0 n chunk)))
+        (ffi-free-buf h nb)
+        rc)))
+
+  ;; Populates synthetic Qwen3-Embed BF16 layers, propagating any cuMemcpyHtoD failure.
+  (def- synth-layers-loop ((eng int) (l i64) (nl i64) (rng i64)) -> i64 !ffi
+    (if (fx>= l nl)
+      (cu/AE_OK)
+      (let* ((c (+ eng (as/ENG_CFG)))
+             (D (ffi-read-i32 c 44)) (Dh (ffi-read-i32 c 56))
+             (HqD (fx* (ffi-read-i32 c 48) Dh)) (HkvD (fx* (ffi-read-i32 c 52) Dh))
+             (Dqkv (fx+ HqD (fx* 2 HkvD))) (FFN (ffi-read-i32 c 60))
+             (qkn (ffi-read-i32 c 24))
+             (lw (as/ae-lm-layer-ptr eng l))
+             (an (as/ae-alloc-bf16 eng D)) (mn (as/ae-alloc-bf16 eng D))
+             (wqkv (as/ae-alloc-bf16 eng (fx* Dqkv D))) (wo (as/ae-alloc-bf16 eng (fx* D HqD)))
+             (wgu (as/ae-alloc-bf16 eng (fx* (fx* 2 FFN) D))) (wd (as/ae-alloc-bf16 eng (fx* D FFN)))
+             (qn (if (not (fx= qkn 0)) (as/ae-alloc-bf16 eng Dh) 0))
+             (kn (if (not (fx= qkn 0)) (as/ae-alloc-bf16 eng Dh) 0)))
+        (ffi-write-u64 lw 0 an) (ffi-write-u64 lw 64 mn)
+        (ffi-write-u64 lw 16 wqkv) (ffi-write-u64 lw 48 wo)
+        (ffi-write-u64 lw 80 wgu) (ffi-write-u64 lw 96 wd)
+        (ffi-write-u64 lw 32 qn) (ffi-write-u64 lw 40 kn)
+        (if (or (= an 0) (= mn 0) (= wqkv 0) (= wo 0) (= wgu 0) (= wd 0)
+                (and (not (fx= qkn 0)) (or (= qn 0) (= kn 0))))
+          (cu/AE_ERR_OOM)
+          (let ((e0 (fill-ones-gpu an D)))
+            (if (not (fx= e0 0)) e0
+              (let ((e1 (fill-ones-gpu mn D)))
+                (if (not (fx= e1 0)) e1
+                  (let ((p1 (fill-synth-gpu wqkv (fx* Dqkv D) rng 0.02)))
+                    (if (not (fx= (car p1) 0)) (car p1)
+                      (let ((p2 (fill-synth-gpu wo (fx* D HqD) (cdr p1) 0.02)))
+                        (if (not (fx= (car p2) 0)) (car p2)
+                          (let ((p3 (fill-synth-gpu wgu (fx* (fx* 2 FFN) D) (cdr p2) 0.02)))
+                            (if (not (fx= (car p3) 0)) (car p3)
+                              (let ((p4 (fill-synth-gpu wd (fx* D FFN) (cdr p3) 0.02)))
+                                (if (not (fx= (car p4) 0)) (car p4)
+                                  (let ((eq (if (not (fx= qkn 0))
+                                              (let ((eq0 (fill-ones-gpu qn Dh)))
+                                                (if (not (fx= eq0 0)) eq0 (fill-ones-gpu kn Dh)))
+                                              0)))
+                                    (if (not (fx= eq 0)) eq
+                                      (synth-layers-loop eng (fx+ l 1) nl (cdr p4))))))))))))))))))))
+
+  ;; Synthetic test-only Qwen3-Embed BF16 weight loader.
+  (def ae-load-synth-qwen3 ((eng int) (seed int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (nl (ffi-read-i32 c 40)) (D (ffi-read-i32 c 44)) (V (ffi-read-i32 c 64))
+           (sb (ffi-alloc-buf 8))
+           (_ (ffi-write-u64 sb 0 seed))
+           (s64 (fxand (ffi-read-i32 sb 0) 4294967295))
+           (_ (ffi-free-buf sb 8))
+           (rng (if (fx= s64 0) 2654435761 s64))
+           (te (as/ae-alloc-bf16 eng (fx* V D)))
+           (fn (as/ae-alloc-bf16 eng D))
+           (arr (cu/c-calloc nl (as/LM_LAYER_BYTES))))
+      (ffi-write-u64 eng (as/ENG_TOK_EMB) te)
+      (ffi-write-u64 eng (as/ENG_FINAL_NORM) fn)
+      (ffi-write-u64 eng (as/ENG_LM_ARR) arr)
+      (if (or (= te 0) (= fn 0) (= arr 0))
+        (cu/AE_ERR_OOM)
+        (let ((p1 (fill-synth-gpu te (fx* V D) rng 0.02)))
+          (if (not (fx= (car p1) 0))
+            (car p1)
+            (let ((ef (fill-ones-gpu fn D)))
+              (if (not (fx= ef 0)) ef (synth-layers-loop eng 0 nl (cdr p1))))))))))

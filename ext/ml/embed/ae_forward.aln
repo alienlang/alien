@@ -1,0 +1,522 @@
+;;; ext/ml/embed/ae_forward.aln -- Pure-Alien GPU forward pass dispatch for AlienEmbed.
+;;;
+;;; 100% stream-ordered and CUDA-Graph capturable. Launches all 32 Pure-Alien PTX 7.0 kernels
+;;; via shared CUlibrary shim + cuBLASLt autotuned GEMMs for:
+;;;   * Qwen3-Embed (BF16 & W8A8) and Qwen3-VL LM (with DeepStack injection)
+;;;   * SigLIP2-SO400M-384 Vision Encoder + Exact MAP Head
+;;;   * Qwen3-VL Vision Tower (with contiguous-resolution batched ViT coalescing)
+
+(module ae_forward
+  (import ae_cuda_ffi :as cu)
+  (import ae_gemm :as gm)
+  (import ae_state :as as)
+  (export ae-launch-lm-forward ae-launch-siglip2-forward ae-launch-qwen3-vl-vision)
+
+  ;; Helper: packs parameter pointer table kb[0..n-1] pointing into values at kb[160 + i*8].
+  (def- init-kbuf ((kb int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u64 kb (fx* i 8) (+ kb (fx+ 160 (fx* i 8)))) (init-kbuf kb (fx+ i 1) n))))
+
+  (def- set-u64 ((kb int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 kb (fx+ 160 (fx* i 8)) v) 0))
+  (def- set-u32 ((kb int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 kb (fx+ 160 (fx* i 8)) v) 0))
+  (def- set-f32 ((kb int) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 kb (fx+ 160 (fx* i 8)) v) 0))
+
+  ;; FlashAttention dynamic shared memory bytes: 3 * 64 * (dh_pad + 8) * 2.
+  (def- fa-smem-bytes ((dh-pad i64)) -> i64 (fx* (fx* 3 (fx* 64 (fx+ dh-pad 8))) 2))
+
+  ;; Launches ae_flash_tile_sched.
+  (def- k-flash-sched ((kb int) (cu-p int) (ns-p int) (wk int) (nt int) (maxt i64) (causal i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 cu-p) (set-u64 kb 1 ns-p) (set-u64 kb 2 wk) (set-u64 kb 3 nt) (set-u32 kb 4 maxt) (set-u32 kb 5 causal)
+    (cu/ae-launch-k "ae_flash_tile_sched" 1 1 256 0 st kb))
+
+  ;; Launches one of the 5 FlashAttention-2 varlen BF16 kernels.
+  (def- k-flash-attn ((kb int) (kname str) (Q int) (K int) (V int) (wk int) (nt int) (O int)
+                      (Hq i64) (Hkv i64) (qs i64) (kvs i64) (scl f64) (gx i64) (dh-pad i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 Q) (set-u64 kb 1 K) (set-u64 kb 2 V) (set-u64 kb 3 wk) (set-u64 kb 4 nt) (set-u64 kb 5 O)
+    (set-u32 kb 6 Hq) (set-u32 kb 7 Hkv) (set-u32 kb 8 qs) (set-u32 kb 9 kvs) (set-f32 kb 10 scl)
+    (cu/ae-launch-k kname gx Hq 128 (fa-smem-bytes dh-pad) st kb))
+
+  (def- k-embed-gather ((kb int) (tids int) (te int) (pe int) (ty int) (pids int) (vs int) (ve int) (out int)
+                        (T i64) (D i64) (poff i64) (nvis i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 tids) (set-u64 kb 1 te) (set-u64 kb 2 pe) (set-u64 kb 3 ty) (set-u64 kb 4 pids)
+    (set-u64 kb 5 vs) (set-u64 kb 6 ve) (set-u64 kb 7 out)
+    (set-u32 kb 8 T) (set-u32 kb 9 D) (set-u32 kb 10 poff) (set-u32 kb 11 nvis)
+    (cu/ae-launch-k "ae_embed_gather_scatter_bf16" T 1 256 0 st kb))
+
+  (def- k-rmsnorm ((kb int) (x int) (g int) (y int) (T i64) (D i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 g) (set-u64 kb 2 y) (set-u32 kb 3 T) (set-u32 kb 4 D) (set-f32 kb 5 eps)
+    (cu/ae-launch-k "ae_rmsnorm_bf16" T 1 256 0 st kb))
+
+  (def- k-res-rmsnorm ((kb int) (x int) (dp int) (g int) (y int) (T i64) (D i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 dp) (set-u64 kb 2 g) (set-u64 kb 3 y) (set-u32 kb 4 T) (set-u32 kb 5 D) (set-f32 kb 6 eps)
+    (cu/ae-launch-k "ae_fused_residual_rmsnorm_bf16" T 1 256 0 st kb))
+
+  (def- k-ds-rmsnorm ((kb int) (x int) (dp int) (ds int) (vs int) (g int) (y int) (T i64) (D i64) (nv i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 dp) (set-u64 kb 2 ds) (set-u64 kb 3 vs) (set-u64 kb 4 g) (set-u64 kb 5 y)
+    (set-u32 kb 6 T) (set-u32 kb 7 D) (set-u32 kb 8 nv) (set-f32 kb 9 eps)
+    (cu/ae-launch-k "ae_fused_residual_deepstack_rmsnorm_bf16" T 1 256 0 st kb))
+
+  (def- k-layernorm ((kb int) (x int) (dp int) (xo int) (g int) (b int) (y int) (T i64) (D i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 dp) (set-u64 kb 2 xo) (set-u64 kb 3 g) (set-u64 kb 4 b) (set-u64 kb 5 y)
+    (set-u32 kb 6 T) (set-u32 kb 7 D) (set-f32 kb 8 eps)
+    (cu/ae-launch-k "ae_layernorm_bf16" T 1 256 0 st kb))
+
+  (def- k-qknorm-rope-ip ((kb int) (qkv int) (qn int) (kn int) (pids int) (p3d int) (cs int) (sn int)
+                          (T i64) (Hq i64) (Hkv i64) (Dh i64) (umr i64) (mrh i64) (mrw i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 qkv) (set-u64 kb 1 qn) (set-u64 kb 2 kn) (set-u64 kb 3 pids) (set-u64 kb 4 p3d)
+    (set-u64 kb 5 cs) (set-u64 kb 6 sn) (set-u32 kb 7 T) (set-u32 kb 8 Hq) (set-u32 kb 9 Hkv)
+    (set-u32 kb 10 Dh) (set-u32 kb 11 umr) (set-u32 kb 12 mrh) (set-u32 kb 13 mrw) (set-f32 kb 14 eps)
+    (cu/ae-launch-k "ae_qknorm_rope_inplace_bf16" T (fx/ (fx+ (fx+ Hq Hkv) 7) 8) 256 0 st kb))
+
+  (def- k-swiglu ((kb int) (gu int) (out int) (T i64) (FFN i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 gu) (set-u64 kb 1 out) (set-u32 kb 2 T) (set-u32 kb 3 FFN)
+    (cu/ae-launch-k "ae_fused_swiglu_bf16" T 1 256 0 st kb))
+
+  (def- k-gelu ((kb int) (in-p int) (b int) (out int) (T i64) (N i64) (ta i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 in-p) (set-u64 kb 1 b) (set-u64 kb 2 out) (set-u32 kb 3 T) (set-u32 kb 4 N) (set-u32 kb 5 ta)
+    (cu/ae-launch-k "ae_fused_gelu_bf16" T 1 256 0 st kb))
+
+  (def- k-res-add ((kb int) (x int) (dp int) (b int) (T i64) (D i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 dp) (set-u64 kb 2 b) (set-u32 kb 3 T) (set-u32 kb 4 D)
+    (cu/ae-launch-k "ae_residual_add_bf16" T 1 256 0 st kb))
+
+  (def- k-rmsnorm-q8 ((kb int) (x int) (dp int) (g int) (xq int) (xs int) (T i64) (D i64) (eps f64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 dp) (set-u64 kb 2 g) (set-u64 kb 3 xq) (set-u64 kb 4 xs)
+    (set-u32 kb 5 T) (set-u32 kb 6 D) (set-f32 kb 7 eps)
+    (cu/ae-launch-k "ae_rmsnorm_quant_i8" T 1 256 0 st kb))
+
+  (def- k-quant-tok ((kb int) (x int) (is-p int) (xq int) (xs int) (T i64) (K i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 x) (set-u64 kb 1 is-p) (set-u64 kb 2 xq) (set-u64 kb 3 xs) (set-u32 kb 4 T) (set-u32 kb 5 K)
+    (cu/ae-launch-k "ae_quant_token_i8" T 1 256 0 st kb))
+
+  (def- k-swiglu-q8 ((kb int) (gu int) (is-p int) (xq int) (xs int) (T i64) (FFN i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 gu) (set-u64 kb 1 is-p) (set-u64 kb 2 xq) (set-u64 kb 3 xs) (set-u32 kb 4 T) (set-u32 kb 5 FFN)
+    (cu/ae-launch-k "ae_fused_swiglu_quant_i8" T 1 256 0 st kb))
+
+  (def- k-dequant ((kb int) (acc int) (xs int) (ws int) (b int) (res int) (out int) (T i64) (N i64) (st int)) -> i64 !ffi
+    (set-u64 kb 0 acc) (set-u64 kb 1 xs) (set-u64 kb 2 ws) (set-u64 kb 3 b) (set-u64 kb 4 res) (set-u64 kb 5 out)
+    (set-u32 kb 6 T) (set-u32 kb 7 N)
+    (cu/ae-launch-k "ae_w8a8_dequant_i32_bf16" T 1 256 0 st kb))
+
+  ;; Runs one LM transformer layer l inside ae-launch-lm-forward.
+  (def- lm-layer-step ((eng int) (kb int) (sl int) (tb i64) (nvis i64) (maxt i64) (scl f64) (l i64) (st int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (blas (+ eng (as/ENG_BLAS)))
+           (prof (ffi-read-i32 c 8))
+           (prec (ffi-read-i32 c 16))
+           (causal (ffi-read-i32 c 20))
+           (nl (ffi-read-i32 c 40))
+           (D (ffi-read-i32 c 44))
+           (Hq (ffi-read-i32 c 48))
+           (Hkv (ffi-read-i32 c 52))
+           (Dh (ffi-read-i32 c 56))
+           (FFN (ffi-read-i32 c 60))
+           (eps (ffi-read-f32 c 88))
+           (nds (ffi-read-i32 c 160))
+           (HqD (fx* Hq Dh))
+           (HkvD (fx* Hkv Dh))
+           (qkv-dim (fx+ HqD (fx* 2 HkvD)))
+           (umr (if (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) 1 0))
+           (lw (as/ae-lm-layer-ptr eng l))
+           (dx (ffi-read-u64 eng (as/ENG_DX)))
+           (dn (ffi-read-u64 eng (as/ENG_DNORM)))
+           (dqkv (ffi-read-u64 eng (as/ENG_DQKV)))
+           (dao (ffi-read-u64 eng (as/ENG_DAO)))
+           (dproj (ffi-read-u64 eng (as/ENG_DPROJ)))
+           (dgu (ffi-read-u64 eng (as/ENG_DGU)))
+           (dffn (ffi-read-u64 eng (as/ENG_DFFN)))
+           (di8 (ffi-read-u64 eng (as/ENG_DI8)))
+           (dsc (ffi-read-u64 eng (as/ENG_DSC)))
+           (di32 (ffi-read-u64 eng (as/ENG_DI32)))
+           (is-w8 (fx= prec (cu/AE_PREC_W8A8)))
+           ;; 1. QKV GEMM
+           (r0 (if is-w8
+                 (let ((g (gm/ae-blas-gemm-i8-i32 blas di8 (ffi-read-u64 lw 112) di32 tb qkv-dim D st)))
+                   (if (not (fx= g 0)) g
+                     (k-dequant kb di32 dsc (ffi-read-u64 lw 120) (ffi-read-u64 lw 24) 0 dqkv tb qkv-dim st)))
+                 (gm/ae-blas-gemm-bf16 blas dn (ffi-read-u64 lw 16) (ffi-read-u64 lw 24) dqkv tb qkv-dim D st))))
+      (if (not (fx= r0 0))
+        r0
+        ;; 2. In-place QK-RMSNorm + RoPE / MRoPE
+        (let ((r1 (k-qknorm-rope-ip kb dqkv (ffi-read-u64 lw 32) (ffi-read-u64 lw 40)
+                                    (ffi-read-u64 sl (as/SL_DPOS)) (ffi-read-u64 sl (as/SL_DP3D))
+                                    (ffi-read-u64 eng (as/ENG_COS)) (ffi-read-u64 eng (as/ENG_SIN))
+                                    tb Hq Hkv Dh umr (ffi-read-i32 c 168) (ffi-read-i32 c 172) eps st)))
+          (if (not (fx= r1 0))
+            r1
+            ;; 3. FlashAttention-2 varlen reading packed d_qkv directly
+            (let* ((fa-name
+                     (cond
+                       ((fx= Dh 128)
+                        (if (not (fx= causal 0)) "ae_flash_attn_d128_causal" "ae_flash_attn_d128_bidir"))
+                       ((not (fx= causal 0)) "ae_flash_attn_d64_causal")
+                       (t "ae_flash_attn_d64_bidir")))
+                   (r2 (k-flash-attn kb fa-name dqkv (+ dqkv (fx* HqD 2)) (+ dqkv (fx* (fx+ HqD HkvD) 2))
+                                     (ffi-read-u64 eng (as/ENG_AWORK_IT)) (ffi-read-u64 eng (as/ENG_ANT)) dao
+                                     Hq Hkv qkv-dim qkv-dim scl maxt Dh st)))
+              (if (not (fx= r2 0))
+                r2
+                ;; 4. O-proj + residual + mlp_norm
+                (let ((r3 (if is-w8
+                            (let ((e0 (k-quant-tok kb dao 0 di8 dsc tb HqD st)))
+                              (if (not (fx= e0 0)) e0
+                                (let ((e1 (gm/ae-blas-gemm-i8-i32 blas di8 (ffi-read-u64 lw 128) di32 tb D HqD st)))
+                                  (if (not (fx= e1 0)) e1
+                                    (let ((e2 (k-dequant kb di32 dsc (ffi-read-u64 lw 136) (ffi-read-u64 lw 56) 0 dproj tb D st)))
+                                      (if (not (fx= e2 0)) e2
+                                        (k-rmsnorm-q8 kb dx dproj (ffi-read-u64 lw 64) di8 dsc tb D eps st)))))))
+                            (let ((e0 (gm/ae-blas-gemm-bf16 blas dao (ffi-read-u64 lw 48) (ffi-read-u64 lw 56) dproj tb D HqD st)))
+                              (if (not (fx= e0 0)) e0
+                                (k-res-rmsnorm kb dx dproj (ffi-read-u64 lw 64) dn tb D eps st))))))
+                  (if (not (fx= r3 0))
+                    r3
+                    ;; 5. Gate+Up GEMM + SwiGLU + Down GEMM
+                    (let ((r4 (if is-w8
+                                (let ((e0 (gm/ae-blas-gemm-i8-i32 blas di8 (ffi-read-u64 lw 144) di32 tb (fx* 2 FFN) D st)))
+                                  (if (not (fx= e0 0)) e0
+                                    (let ((e1 (k-dequant kb di32 dsc (ffi-read-u64 lw 152) 0 0 dgu tb (fx* 2 FFN) st)))
+                                      (if (not (fx= e1 0)) e1
+                                        (let ((e2 (k-swiglu-q8 kb dgu 0 di8 dsc tb FFN st)))
+                                          (if (not (fx= e2 0)) e2
+                                            (let ((e3 (gm/ae-blas-gemm-i8-i32 blas di8 (ffi-read-u64 lw 160) di32 tb D FFN st)))
+                                              (if (not (fx= e3 0)) e3
+                                                (k-dequant kb di32 dsc (ffi-read-u64 lw 168) 0 0 dproj tb D st)))))))))
+                                (let ((e0 (gm/ae-blas-gemm-bf16 blas dn (ffi-read-u64 lw 80) 0 dgu tb (fx* 2 FFN) D st)))
+                                  (if (not (fx= e0 0)) e0
+                                    (let ((e1 (k-swiglu kb dgu dffn tb FFN st)))
+                                      (if (not (fx= e1 0)) e1
+                                        (gm/ae-blas-gemm-bf16 blas dffn (ffi-read-u64 lw 96) 0 dproj tb D FFN st))))))))
+                      (if (not (fx= r4 0))
+                        r4
+                        ;; 6. Down residual (+ optional DeepStack for blocks 0..2) + next/final RMSNorm
+                        (let* ((next-g (if (fx< (fx+ l 1) nl)
+                                         (ffi-read-u64 (as/ae-lm-layer-ptr eng (fx+ l 1)) 0)
+                                         (ffi-read-u64 eng (as/ENG_FINAL_NORM))))
+                               (has-ds (and (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (fx< l nds) (fx> nvis 0))))
+                          (cond
+                            (has-ds
+                             (let* ((ds-off
+                                      (cond
+                                        ((fx= l 0) (as/ENG_DDS0))
+                                        ((fx= l 1) (as/ENG_DDS1))
+                                        (t (as/ENG_DDS2))))
+                                    (e0 (k-ds-rmsnorm kb dx dproj (ffi-read-u64 eng ds-off) (ffi-read-u64 sl (as/SL_DVIS))
+                                                      next-g dn tb D nvis eps st)))
+                               (if (or (not (fx= e0 0)) (not is-w8) (fx>= (fx+ l 1) nl))
+                                 e0
+                                 (k-quant-tok kb dn 0 di8 dsc tb D st))))
+                            ((and is-w8 (fx< (fx+ l 1) nl))
+                             (k-rmsnorm-q8 kb dx dproj next-g di8 dsc tb D eps st))
+                            (t (k-res-rmsnorm kb dx dproj next-g dn tb D eps st)))))))))))))))
+
+  (def- lm-layers-loop ((eng int) (kb int) (sl int) (tb i64) (nvis i64) (maxt i64) (scl f64) (l i64) (nl i64) (st int)) -> i64 !ffi
+    (if (fx>= l nl) 0
+      (let ((r (lm-layer-step eng kb sl tb nvis maxt scl l st)))
+        (if (not (fx= r 0)) r (lm-layers-loop eng kb sl tb nvis maxt scl (fx+ l 1) nl st)))))
+
+  ;; Full stream-ordered LM forward pass (Qwen3-Embed BF16/W8A8 & Qwen3-VL LM with DeepStack).
+  (def ae-launch-lm-forward ((eng int) (sid i64) (tb i64) (nvis i64) (st int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (o (+ eng (as/ENG_OPTS))) (sl (as/ae-slot-ptr eng sid))
+           (prof (ffi-read-i32 c 8)) (pm (ffi-read-i32 c 12)) (prec (ffi-read-i32 c 16))
+           (causal (ffi-read-i32 c 20)) (l2 (ffi-read-i32 c 36))
+           (nl (ffi-read-i32 c 40)) (D (ffi-read-i32 c 44)) (Hq (ffi-read-i32 c 48))
+           (Dh (ffi-read-i32 c 56)) (HqD (fx* Hq Dh)) (eps (ffi-read-f32 c 88))
+           (out-max (ffi-read-i32 c 176)) (bmax (ffi-read-i32 o 20))
+           (maxt0 (fx+ (fx/ (fx+ tb 63) 64) bmax))
+           (mat (ffi-read-i64 eng (as/ENG_MAX_AT)))
+           (maxt (if (fx> maxt0 mat) mat maxt0))
+           (scl (* (/ 1.0 (cu/c-sqrt (f64 Dh))) 1.4426950408889634))
+           (kb (ffi-alloc-buf 320)))
+      (init-kbuf kb 0 20)
+      (let ((rc (let ((e0 (cu/cu-memset-async (ffi-read-u64 sl (as/SL_DST)) 0 bmax st)))
+                  (if (not (fx= e0 0)) e0
+                    (let ((e1 (cu/cu-memset-async (ffi-read-u64 eng (as/ENG_DAO)) 0 (fx* (fx* tb HqD) 2) st)))
+                      (if (not (fx= e1 0)) e1
+                        (let ((e2 (k-flash-sched kb (ffi-read-u64 sl (as/SL_DCU)) (ffi-read-u64 sl (as/SL_DNS))
+                                                 (ffi-read-u64 eng (as/ENG_AWORK_IT)) (ffi-read-u64 eng (as/ENG_ANT)) maxt causal st)))
+                          (if (not (fx= e2 0)) e2
+                            (let ((e3 (k-embed-gather kb (ffi-read-u64 sl (as/SL_DTOK)) (ffi-read-u64 eng (as/ENG_TOK_EMB)) 0 0 0
+                                                      (if (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (ffi-read-u64 sl (as/SL_DVIS)) 0)
+                                                      (if (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (ffi-read-u64 eng (as/ENG_DVIS)) 0)
+                                                      (ffi-read-u64 eng (as/ENG_DX)) tb D 0 nvis st)))
+                              (if (not (fx= e3 0)) e3
+                                (let* ((l0-g (ffi-read-u64 (as/ae-lm-layer-ptr eng 0) 0))
+                                       (e4 (if (fx= prec (cu/AE_PREC_W8A8))
+                                             (k-rmsnorm-q8 kb (ffi-read-u64 eng (as/ENG_DX)) 0 l0-g
+                                                           (ffi-read-u64 eng (as/ENG_DI8)) (ffi-read-u64 eng (as/ENG_DSC)) tb D eps st)
+                                             (k-rmsnorm kb (ffi-read-u64 eng (as/ENG_DX)) l0-g (ffi-read-u64 eng (as/ENG_DNORM)) tb D eps st))))
+                                  (if (not (fx= e4 0)) e4
+                                    (let ((e5 (lm-layers-loop eng kb sl tb nvis maxt scl 0 nl st)))
+                                      (if (not (fx= e5 0)) e5
+                                        ;; Split-T ragged pooling + Matryoshka slice + L2 norm
+                                        (let ((e6 (if (not (fx= pm (cu/AE_POOL_MEAN))) 0
+                                                    (let* ((mc0 (fx+ (fx/ (fx+ tb 511) 512) bmax))
+                                                           (mpc (ffi-read-i64 eng (as/ENG_MAX_PC)))
+                                                           (mc (if (fx> mc0 mpc) mpc mc0)))
+                                                      (set-u64 kb 0 (ffi-read-u64 sl (as/SL_DCU))) (set-u64 kb 1 (ffi-read-u64 sl (as/SL_DNS)))
+                                                      (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_PCHK))) (set-u64 kb 3 (ffi-read-u64 eng (as/ENG_PSCO)))
+                                                      (set-u64 kb 4 (ffi-read-u64 eng (as/ENG_PNC))) (set-u32 kb 5 mc)
+                                                      (let ((ep0 (cu/ae-launch-k "ae_pool_sched" 1 1 256 0 st kb)))
+                                                        (if (not (fx= ep0 0)) ep0
+                                                          (progn
+                                                            (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DNORM))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_PCHK)))
+                                                            (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_PNC))) (set-u64 kb 3 (ffi-read-u64 eng (as/ENG_PPART)))
+                                                            (set-u32 kb 4 D)
+                                                            (cu/ae-launch-k "ae_pool_part_mean_f32" mc 1 256 0 st kb))))))))
+                                          (if (not (fx= e6 0)) e6
+                                            (progn
+                                              (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DNORM))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_PPART)))
+                                              (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_PSCO))) (set-u64 kb 3 (ffi-read-u64 sl (as/SL_DCU)))
+                                              (set-u64 kb 4 (ffi-read-u64 sl (as/SL_DOD))) (set-u64 kb 5 (ffi-read-u64 sl (as/SL_DNS)))
+                                              (set-u64 kb 6 (ffi-read-u64 sl (as/SL_DOUT))) (set-u64 kb 7 (ffi-read-u64 sl (as/SL_DST)))
+                                              (set-u32 kb 8 D) (set-u32 kb 9 out-max) (set-u32 kb 10 pm) (set-u32 kb 11 l2)
+                                              (cu/ae-launch-k "ae_pool_finalize_l2" bmax 1 256 0 st kb))))))))))))))))))
+        (ffi-free-buf kb 320)
+        rc)))
+
+  ;; Runs one Pre-LN ViT block l (shared by SigLIP2 and Qwen3-VL ViT).
+  (def- vit-block-step ((eng int) (kb int) (n-raw i64) (rmod i64) (cos2d int) (sin2d int)
+                        (maxt i64) (scl f64) (l i64) (st int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (blas (+ eng (as/ENG_BLAS)))
+           (D (ffi-read-i32 c 100)) (FFN (ffi-read-i32 c 104)) (H (ffi-read-i32 c 108))
+           (Dh (ffi-read-i32 c 112)) (Dhp (ffi-read-i32 c 116)) (eps (ffi-read-f32 c 88))
+           (vw (as/ae-vit-layer-ptr eng l))
+           (vx (ffi-read-u64 eng (as/ENG_DVX))) (vn (ffi-read-u64 eng (as/ENG_DVN)))
+           (vqkv (ffi-read-u64 eng (as/ENG_DVQKV))) (vq (ffi-read-u64 eng (as/ENG_DVQ)))
+           (vk (ffi-read-u64 eng (as/ENG_DVK))) (vv (ffi-read-u64 eng (as/ENG_DVV)))
+           (vop (ffi-read-u64 eng (as/ENG_DVOP))) (vo (ffi-read-u64 eng (as/ENG_DVO)))
+           (vfc1 (ffi-read-u64 eng (as/ENG_DVFC1)))
+           (e0 (k-layernorm kb vx 0 0 (ffi-read-u64 vw 0) (ffi-read-u64 vw 8) vn n-raw D eps st)))
+      (if (not (fx= e0 0)) e0
+        (let ((e1 (gm/ae-blas-gemm-bf16 blas vn (ffi-read-u64 vw 16) 0 vqkv n-raw (fx* 3 D) D st)))
+          (if (not (fx= e1 0)) e1
+            (progn
+              (set-u64 kb 0 vqkv) (set-u64 kb 1 (ffi-read-u64 vw 24)) (set-u64 kb 2 cos2d) (set-u64 kb 3 sin2d)
+              (set-u64 kb 4 vq) (set-u64 kb 5 vk) (set-u64 kb 6 vv)
+              (set-u32 kb 7 n-raw) (set-u32 kb 8 rmod) (set-u32 kb 9 H) (set-u32 kb 10 Dh) (set-u32 kb 11 Dhp)
+              (let ((e2 (cu/ae-launch-k "ae_vit_qkv_rope_pad_bf16" n-raw (fx/ (fx+ H 7) 8) 256 0 st kb)))
+                (if (not (fx= e2 0)) e2
+                  (let ((e3 (k-flash-attn kb "ae_flash_attn_d80_bidir" vq vk vv
+                                          (ffi-read-u64 eng (as/ENG_AWORK_IT)) (ffi-read-u64 eng (as/ENG_ANT)) vop
+                                          H H (fx* H Dhp) (fx* H Dhp) scl maxt Dhp st)))
+                    (if (not (fx= e3 0)) e3
+                      (progn
+                        (set-u64 kb 0 vop) (set-u64 kb 1 vo) (set-u32 kb 2 n-raw) (set-u32 kb 3 H) (set-u32 kb 4 Dh) (set-u32 kb 5 Dhp)
+                        (let ((e4 (cu/ae-launch-k "ae_vit_attn_unpad_bf16" n-raw 1 256 0 st kb)))
+                          (if (not (fx= e4 0)) e4
+                            (let ((e5 (gm/ae-blas-gemm-bf16 blas vo (ffi-read-u64 vw 32) (ffi-read-u64 vw 40) vn n-raw D D st)))
+                              (if (not (fx= e5 0)) e5
+                                (let ((e6 (k-layernorm kb vx vn vx (ffi-read-u64 vw 48) (ffi-read-u64 vw 56) vn n-raw D eps st)))
+                                  (if (not (fx= e6 0)) e6
+                                    (let ((e7 (gm/ae-blas-gemm-bf16 blas vn (ffi-read-u64 vw 64) 0 vfc1 n-raw FFN D st)))
+                                      (if (not (fx= e7 0)) e7
+                                        (let ((e8 (k-gelu kb vfc1 (ffi-read-u64 vw 72) vfc1 n-raw FFN 1 st)))
+                                          (if (not (fx= e8 0)) e8
+                                            (let ((e9 (gm/ae-blas-gemm-bf16 blas vfc1 (ffi-read-u64 vw 80) 0 vn n-raw D FFN st)))
+                                              (if (not (fx= e9 0)) e9
+                                                (k-res-add kb vx vn (ffi-read-u64 vw 88) n-raw D st))))))))))))))))))))))))
+
+  (def- siglip2-blocks-loop ((eng int) (kb int) (tot-p i64) (maxt i64) (scl f64) (l i64) (vd i64) (st int)) -> i64 !ffi
+    (if (fx>= l vd) 0
+      (let ((r (vit-block-step eng kb tot-p 0 0 0 maxt scl l st)))
+        (if (not (fx= r 0)) r (siglip2-blocks-loop eng kb tot-p maxt scl (fx+ l 1) vd st)))))
+
+  ;; Full stream-ordered SigLIP2-SO400M-384 Vision Encoder + Exact MAP Head.
+  (def ae-launch-siglip2-forward ((eng int) (sid i64) (bb i64) (st int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (o (+ eng (as/ENG_OPTS))) (sl (as/ae-slot-ptr eng sid))
+           (blas (+ eng (as/ENG_BLAS))) (mh (+ eng (as/ENG_VMAP_HEAD)))
+           (vd (ffi-read-i32 c 96)) (D (ffi-read-i32 c 100)) (FFN (ffi-read-i32 c 104))
+           (H (ffi-read-i32 c 108)) (Dh (ffi-read-i32 c 112)) (Dhp (ffi-read-i32 c 116))
+           (eps (ffi-read-f32 c 88)) (out-max (ffi-read-i32 c 176)) (l2 (ffi-read-i32 c 36))
+           (Np 729) (tot-p (fx* bb Np)) (maxt (fx* bb 12))
+           (inv-sq (/ 1.0 (cu/c-sqrt (f64 Dh))))
+           (scl (* inv-sq 1.4426950408889634))
+           (kb (ffi-alloc-buf 320)))
+      (init-kbuf kb 0 20)
+      (let ((rc (let ((e0 (cu/cu-memset-async (ffi-read-u64 sl (as/SL_DST)) 0 (ffi-read-i32 o 20) st)))
+                  (if (not (fx= e0 0)) e0
+                    (let ((e1 (cu/cu-memset-async (ffi-read-u64 eng (as/ENG_DVOP)) 0 (fx* (fx* tot-p (fx* H Dhp)) 2) st)))
+                      (if (not (fx= e1 0)) e1
+                        (progn
+                          (set-u64 kb 0 (ffi-read-u64 sl (as/SL_DRGB))) (set-u64 kb 1 (ffi-read-u64 sl (as/SL_DNS)))
+                          (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_DVP))) (set-u32 kb 3 bb) (set-u32 kb 4 384) (set-u32 kb 5 384)
+                          (let ((e2 (cu/ae-launch-k "ae_vit_patchify_siglip2_bf16" tot-p 1 256 0 st kb)))
+                            (if (not (fx= e2 0)) e2
+                              (let ((e3 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVP)) (ffi-read-u64 eng (as/ENG_VP_W)) 0
+                                                              (ffi-read-u64 eng (as/ENG_DVX)) tot-p D 588 st)))
+                                (if (not (fx= e3 0)) e3
+                                  (progn
+                                    (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DVX))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_VP_B)))
+                                    (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_VPOS))) (set-u32 kb 3 bb) (set-u32 kb 4 Np) (set-u32 kb 5 D)
+                                    (let ((e4 (cu/ae-launch-k "ae_vit_add_pos_fixed_bf16" tot-p 1 256 0 st kb)))
+                                      (if (not (fx= e4 0)) e4
+                                        (let ((e5 (k-flash-sched kb (ffi-read-u64 sl (as/SL_DCU)) (ffi-read-u64 sl (as/SL_DNS))
+                                                                 (ffi-read-u64 eng (as/ENG_AWORK_IT)) (ffi-read-u64 eng (as/ENG_ANT)) maxt 0 st)))
+                                          (if (not (fx= e5 0)) e5
+                                            (let ((e6 (siglip2-blocks-loop eng kb tot-p maxt scl 0 vd st)))
+                                              (if (not (fx= e6 0)) e6
+                                                ;; Post-LN + MAP head
+                                                (let ((e7 (k-layernorm kb (ffi-read-u64 eng (as/ENG_DVX)) 0 0
+                                                                       (ffi-read-u64 eng (as/ENG_VPLN_W)) (ffi-read-u64 eng (as/ENG_VPLN_B))
+                                                                       (ffi-read-u64 eng (as/ENG_DVN)) tot-p D eps st)))
+                                                  (if (not (fx= e7 0)) e7
+                                                    (let ((e8 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 mh 0) (ffi-read-u64 mh 8) (ffi-read-u64 mh 16)
+                                                                                    (ffi-read-u64 eng (as/ENG_DVMQ)) 1 D D st)))
+                                                      (if (not (fx= e8 0)) e8
+                                                        (let ((e9 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVN)) (ffi-read-u64 mh 24) (ffi-read-u64 mh 32)
+                                                                                        (ffi-read-u64 eng (as/ENG_DVMK)) tot-p D D st)))
+                                                          (if (not (fx= e9 0)) e9
+                                                            (let ((e10 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVN)) (ffi-read-u64 mh 40) (ffi-read-u64 mh 48)
+                                                                                             (ffi-read-u64 eng (as/ENG_DVMV)) tot-p D D st)))
+                                                              (if (not (fx= e10 0)) e10
+                                                                (progn
+                                                                  (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DVMQ))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_DVMK)))
+                                                                  (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_DVMV))) (set-u64 kb 3 (ffi-read-u64 eng (as/ENG_DVMLN)))
+                                                                  (set-u32 kb 4 bb) (set-u32 kb 5 Np) (set-u32 kb 6 H) (set-u32 kb 7 Dh) (set-f32 kb 8 inv-sq)
+                                                                  (let ((e11 (cu/ae-launch-k "ae_vit_map_cross_attn_bf16" bb H 256 0 st kb)))
+                                                                    (if (not (fx= e11 0)) e11
+                                                                      (let ((e12 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVMLN)) (ffi-read-u64 mh 56) (ffi-read-u64 mh 64)
+                                                                                                       (ffi-read-u64 eng (as/ENG_DVMO)) bb D D st)))
+                                                                        (if (not (fx= e12 0)) e12
+                                                                          (let ((e13 (k-layernorm kb (ffi-read-u64 eng (as/ENG_DVMO)) 0 0
+                                                                                                  (ffi-read-u64 mh 72) (ffi-read-u64 mh 80)
+                                                                                                  (ffi-read-u64 eng (as/ENG_DVMLN)) bb D eps st)))
+                                                                            (if (not (fx= e13 0)) e13
+                                                                              (let ((e14 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVMLN)) (ffi-read-u64 mh 88) 0
+                                                                                                               (ffi-read-u64 eng (as/ENG_DVMFC1)) bb FFN D st)))
+                                                                                (if (not (fx= e14 0)) e14
+                                                                                  (let ((e15 (k-gelu kb (ffi-read-u64 eng (as/ENG_DVMFC1)) (ffi-read-u64 mh 96)
+                                                                                                     (ffi-read-u64 eng (as/ENG_DVMFC1)) bb FFN 1 st)))
+                                                                                    (if (not (fx= e15 0)) e15
+                                                                                      (let ((e16 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVMFC1)) (ffi-read-u64 mh 104) 0
+                                                                                                                       (ffi-read-u64 eng (as/ENG_DVMLN)) bb D FFN st)))
+                                                                                        (if (not (fx= e16 0)) e16
+                                                                                          (let ((e17 (k-res-add kb (ffi-read-u64 eng (as/ENG_DVMO)) (ffi-read-u64 eng (as/ENG_DVMLN))
+                                                                                                                (ffi-read-u64 mh 112) bb D st)))
+                                                                                            (if (not (fx= e17 0)) e17
+                                                                                              (progn
+                                                                                                (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DVMO))) (set-u64 kb 1 (ffi-read-u64 sl (as/SL_DNS)))
+                                                                                                (set-u64 kb 2 (ffi-read-u64 sl (as/SL_DOUT))) (set-u64 kb 3 (ffi-read-u64 sl (as/SL_DST)))
+                                                                                                (set-u32 kb 4 D) (set-u32 kb 5 out-max) (set-u32 kb 6 l2)
+                                                                                                (cu/ae-launch-k "ae_l2norm_bf16_to_f32" bb 1 256 0 st kb)))))))))))))))))))))))))))))))))))))))))))
+        (ffi-free-buf kb 320)
+        rc)))
+
+  ;; Runs one DeepStack merger projection if layer l matches v_ds_layers[k].
+  (def- vl-ds-check ((eng int) (kb int) (l i64) (k i64) (nds i64) (nvis i64) (voff i64) (st int)) -> i64 !ffi
+    (if (fx>= k nds)
+      0
+      (let* ((c (+ eng (as/ENG_CFG)))
+             (hit (fx= l (ffi-read-i32 c (fx+ 148 (fx* k 4))))))
+        (if (not hit)
+          (vl-ds-check eng kb l (fx+ k 1) nds nvis voff st)
+          (let* ((blas (+ eng (as/ENG_BLAS)))
+                 (Dv (ffi-read-i32 c 100))
+                 (Dt (ffi-read-i32 c 44))
+                 (eps (ffi-read-f32 c 88))
+                 (md (fx* 4 Dv))
+                 (dm (as/ae-ds-merger-ptr eng k))
+                 (mb (ffi-read-u64 eng (as/ENG_DVMRG)))
+                 (fc1 (+ mb (fx* (fx* nvis md) 2)))
+                 (ds-off
+                   (cond
+                     ((fx= k 0) (as/ENG_DDS0))
+                     ((fx= k 1) (as/ENG_DDS1))
+                     (t (as/ENG_DDS2))))
+                 (dst (+ (ffi-read-u64 eng ds-off) (fx* (fx* voff Dt) 2)))
+                 (e0 (k-layernorm kb (ffi-read-u64 eng (as/ENG_DVX)) 0 0 (ffi-read-u64 dm 0) (ffi-read-u64 dm 8) mb nvis md eps st)))
+            (if (not (fx= e0 0)) e0
+              (let ((e1 (gm/ae-blas-gemm-bf16 blas mb (ffi-read-u64 dm 16) 0 fc1 nvis md md st)))
+                (if (not (fx= e1 0)) e1
+                  (let ((e2 (k-gelu kb fc1 (ffi-read-u64 dm 24) fc1 nvis md 0 st)))
+                    (if (not (fx= e2 0)) e2
+                      (let ((e3 (gm/ae-blas-gemm-bf16 blas fc1 (ffi-read-u64 dm 32) (ffi-read-u64 dm 40) dst nvis Dt md st)))
+                        (if (not (fx= e3 0)) e3 (vl-ds-check eng kb l (fx+ k 1) nds nvis voff st)))))))))))))
+
+  (def- vl-blocks-loop ((eng int) (kb int) (nraw i64) (nper i64) (nvis i64) (voff i64)
+                        (maxt i64) (scl f64) (l i64) (vd i64) (nds i64) (st int)) -> i64 !ffi
+    (if (fx>= l vd) 0
+      (let ((e0 (vit-block-step eng kb nraw nper (ffi-read-u64 eng (as/ENG_VCOS2D)) (ffi-read-u64 eng (as/ENG_VSIN2D)) maxt scl l st)))
+        (if (not (fx= e0 0)) e0
+          (let ((e1 (vl-ds-check eng kb l 0 nds nvis voff st)))
+            (if (not (fx= e1 0)) e1
+              (vl-blocks-loop eng kb nraw nper nvis voff maxt scl (fx+ l 1) vd nds st)))))))
+
+  ;; Batched Qwen3-VL vision pass for one contiguous group of B_img identical-resolution images.
+  (def- launch-vl-vision-group ((eng int) (sid i64) (bimg i64) (hi i64) (wi i64) (rgb-off int) (voff i64) (st int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG))) (sl (as/ae-slot-ptr eng sid)) (blas (+ eng (as/ENG_BLAS)))
+           (vd (ffi-read-i32 c 96)) (Dv (ffi-read-i32 c 100)) (Dt (ffi-read-i32 c 44))
+           (Dh (ffi-read-i32 c 112)) (gs (ffi-read-i32 c 132)) (nds (ffi-read-i32 c 160))
+           (eps (ffi-read-f32 c 88)) (md (fx* 4 Dv))
+           (gh (fx/ hi 16)) (gw (fx/ wi 16)) (nper (fx* gh gw)) (nraw (fx* bimg nper)) (nvis (fx/ nraw 4))
+           (ntiles (fx* bimg (fx/ (fx+ nper 63) 64)))
+           (scl (* (/ 1.0 (cu/c-sqrt (f64 Dh))) 1.4426950408889634))
+           (rc-r (as/ae-ensure-vit-rope-2d eng gh gw)))
+      (if (not (fx= rc-r (cu/AE_OK))) 2
+        (let ((kb (ffi-alloc-buf 320)))
+          (init-kbuf kb 0 20)
+          (let ((rc (progn
+                      (set-u64 kb 0 (+ (ffi-read-u64 sl (as/SL_DRGB)) rgb-off)) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_DVP)))
+                      (set-u32 kb 2 bimg) (set-u32 kb 3 hi) (set-u32 kb 4 wi)
+                      (set-f32 kb 5 (ffi-read-f32 c 184)) (set-f32 kb 6 (ffi-read-f32 c 188)) (set-f32 kb 7 (ffi-read-f32 c 192))
+                      (set-f32 kb 8 (/ 1.0 (ffi-read-f32 c 196))) (set-f32 kb 9 (/ 1.0 (ffi-read-f32 c 200))) (set-f32 kb 10 (/ 1.0 (ffi-read-f32 c 204)))
+                      (let ((e0 (cu/ae-launch-k "ae_vit_patchify_qwen3vl_bf16" nraw 1 256 0 st kb)))
+                        (if (not (fx= e0 0)) e0
+                          (let ((e1 (gm/ae-blas-gemm-bf16 blas (ffi-read-u64 eng (as/ENG_DVP)) (ffi-read-u64 eng (as/ENG_VP_W)) 0
+                                                          (ffi-read-u64 eng (as/ENG_DVX)) nraw Dv 1536 st)))
+                            (if (not (fx= e1 0)) e1
+                              (progn
+                                (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DVX))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_VP_B)))
+                                (set-u64 kb 2 (ffi-read-u64 eng (as/ENG_VPOS))) (set-u32 kb 3 bimg)
+                                (set-u32 kb 4 gh) (set-u32 kb 5 gw) (set-u32 kb 6 gs) (set-u32 kb 7 Dv)
+                                (let ((e2 (cu/ae-launch-k "ae_vit_add_pos_qwen3vl_bf16" nraw 1 256 0 st kb)))
+                                  (if (not (fx= e2 0)) e2
+                                    (progn
+                                      (set-u64 kb 0 (ffi-read-u64 eng (as/ENG_DVCU))) (set-u64 kb 1 (ffi-read-u64 eng (as/ENG_DVNI)))
+                                      (set-u32 kb 2 bimg) (set-u32 kb 3 nper)
+                                      (let ((e3 (cu/ae-launch-k "ae_vit_fill_uniform_cu" 1 1 256 0 st kb)))
+                                        (if (not (fx= e3 0)) e3
+                                          (let ((e4 (k-flash-sched kb (ffi-read-u64 eng (as/ENG_DVCU)) (ffi-read-u64 eng (as/ENG_DVNI))
+                                                                   (ffi-read-u64 eng (as/ENG_AWORK_IT)) (ffi-read-u64 eng (as/ENG_ANT)) ntiles 0 st)))
+                                            (if (not (fx= e4 0)) e4
+                                              (let ((e5 (vl-blocks-loop eng kb nraw nper nvis voff ntiles scl 0 vd nds st)))
+                                                (if (not (fx= e5 0)) e5
+                                                  (let* ((mm (+ eng (as/ENG_VMAIN_MRG)))
+                                                         (mb (ffi-read-u64 eng (as/ENG_DVMRG))) (fc1 (+ mb (fx* (fx* nvis md) 2)))
+                                                         (dst (+ (ffi-read-u64 eng (as/ENG_DVIS)) (fx* (fx* voff Dt) 2)))
+                                                         (e6 (k-layernorm kb (ffi-read-u64 eng (as/ENG_DVX)) 0 0
+                                                                          (ffi-read-u64 mm 0) (ffi-read-u64 mm 8) mb nraw Dv eps st)))
+                                                    (if (not (fx= e6 0)) e6
+                                                      (let ((e7 (gm/ae-blas-gemm-bf16 blas mb (ffi-read-u64 mm 16) 0 fc1 nvis md md st)))
+                                                        (if (not (fx= e7 0)) e7
+                                                          (let ((e8 (k-gelu kb fc1 (ffi-read-u64 mm 24) fc1 nvis md 0 st)))
+                                                            (if (not (fx= e8 0)) e8
+                                                              (gm/ae-blas-gemm-bf16 blas fc1 (ffi-read-u64 mm 32) (ffi-read-u64 mm 40)
+                                                                                    dst nvis Dt md st))))))))))))))))))))))))
+            (ffi-free-buf kb 320)
+            rc)))))
+
+  ;; Counts contiguous identical-resolution contiguous-RGB images starting at imgs[i].
+  (def- count-img-run ((imgs int) (i i64) (run i64) (nimgs i64) (hi i64) (wi i64) (base-off int) (img-b i64)) -> i64 !ffi
+    (let ((j (fx+ i run)))
+      (if (fx>= j nimgs)
+        run
+        (let ((im (+ imgs (fx* j 24))))
+          (if (and (fx= (ffi-read-i32 im 4) hi) (fx= (ffi-read-i32 im 8) wi)
+                   (= (ffi-read-u64 im 16) (+ base-off (fx* run img-b))))
+            (count-img-run imgs i (fx+ run 1) nimgs hi wi base-off img-b)
+            run)))))
+
+  (def- launch-vl-groups ((eng int) (sid i64) (imgs int) (i i64) (nimgs i64) (voff i64) (st int)) -> i64 !ffi
+    (if (fx>= i nimgs) 0
+      (let* ((im (+ imgs (fx* i 24)))
+             (hi (ffi-read-i32 im 4)) (wi (ffi-read-i32 im 8)) (roff (ffi-read-u64 im 16))
+             (ib (fx* (fx* hi wi) 3))
+             (run (count-img-run imgs i 1 nimgs hi wi roff ib))
+             (rc (launch-vl-vision-group eng sid run hi wi roff voff st)))
+        (if (not (fx= rc 0)) rc
+          (launch-vl-groups eng sid imgs (fx+ i run) nimgs (fx+ voff (fx* run (fx* (fx/ hi 32) (fx/ wi 32)))) st)))))
+
+  ;; Launches Qwen3-VL Vision Tower across all num-images with contiguous-resolution coalescing.
+  (def ae-launch-qwen3-vl-vision ((eng int) (sid i64) (nimgs i64) (imgs int) (st int)) -> i64 !ffi
+    (if (fx<= nimgs 0) 0 (launch-vl-groups eng sid imgs 0 nimgs 0 st))))

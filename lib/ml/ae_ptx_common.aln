@@ -1,0 +1,94 @@
+;;; lib/ml/ae_ptx_common.aln -- Pure-Alien PTX 7.0 sm_80 building blocks for AlienEmbed (--caps none).
+
+(module ml.ae_ptx_common
+  (import ml.cuda_ptx_util :as pu)
+  (export ptx70-hdr emit-bf16-to-f32 emit-pack-bf162 emit-warp-sum emit-warp-max
+          emit-block-sum-256 emit-block-max-256 emit-expf-f32 emit-tanhf-f32
+          emit-erff-f32 emit-is-finite-f32 emit-range)
+
+  ;; Emits PTX 7.0 / sm_80 module header.
+  (def ptx70-hdr () -> (list str)
+    (list ".version 7.0\n.target sm_80\n.address_size 64\n"))
+
+  ;; Collects (f i) for i = lo .. hi-1 in order (O(N) tail-recursive).
+  (def- range-go ((i i64) (hi i64) (f (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i hi) (pu/cat-lines (reverse acc)) (range-go (fx+ i 1) hi f (cons (funcall f i) acc))))
+
+  ;; Emits concatenated PTX lines for i in [lo, hi).
+  (def emit-range ((lo i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (range-go lo hi f nil))
+
+  ;; Converts BF16 u16 register src-h to FP32 register dst-f using u32 scratch tmp-u.
+  (def emit-bf16-to-f32 ((dst-f str) (src-h str) (tmp-u str)) -> (list str)
+    (list (cat "  cvt.u32.u16 " tmp-u ", " src-h "; shl.b32 " tmp-u ", " tmp-u ", 16; mov.b32 " dst-f ", " tmp-u ";")))
+
+  ;; Packs two FP32 values (fa, fb) into one u32 containing two BF16 lanes (lo=fa, hi=fb).
+  (def emit-pack-bf162 ((dst-u str) (fa str) (fb str) (ha str) (hb str)) -> (list str)
+    (list (cat "  cvt.rn.bf16.f32 " ha ", " fa "; cvt.rn.bf16.f32 " hb ", " fb "; mov.b32 " dst-u ", {" ha ", " hb "};")))
+
+  ;; Full-warp (32-lane) butterfly reduction (op = "add.f32" or "max.f32").
+  (def- emit-warp-red ((op str) (reg-f str) (tmp-f str)) -> (list str)
+    (list (cat "  shfl.sync.bfly.b32 " tmp-f ", " reg-f ", 16, 0x1f, 0xffffffff; " op " " reg-f ", " reg-f ", " tmp-f ";\n"
+               "  shfl.sync.bfly.b32 " tmp-f ", " reg-f ", 8, 0x1f, 0xffffffff; " op " " reg-f ", " reg-f ", " tmp-f ";\n"
+               "  shfl.sync.bfly.b32 " tmp-f ", " reg-f ", 4, 0x1f, 0xffffffff; " op " " reg-f ", " reg-f ", " tmp-f ";\n"
+               "  shfl.sync.bfly.b32 " tmp-f ", " reg-f ", 2, 0x1f, 0xffffffff; " op " " reg-f ", " reg-f ", " tmp-f ";\n"
+               "  shfl.sync.bfly.b32 " tmp-f ", " reg-f ", 1, 0x1f, 0xffffffff; " op " " reg-f ", " reg-f ", " tmp-f ";")))
+
+  ;; Full-warp butterfly sum reduction.
+  (def emit-warp-sum ((reg-f str) (tmp-f str)) -> (list str)
+    (emit-warp-red "add.f32" reg-f tmp-f))
+
+  ;; Full-warp butterfly max reduction.
+  (def emit-warp-max ((reg-f str) (tmp-f str)) -> (list str)
+    (emit-warp-red "max.f32" reg-f tmp-f))
+
+  ;; 256-thread block reduction via shared float smem-sym[8], broadcasting result into out-f.
+  (def- emit-block-red-256 ((op str) (val-f str) (out-f str) (smem-sym str) (init-hex str)
+                            (u-tid str) (u-tmp str) (u-adr str) (p-tmp str) (f-tmp str) (lbl str)) -> (list str)
+    (pu/cat-lines
+      (list (emit-warp-red op val-f f-tmp)
+            (list (cat "  and.b32 " u-tmp ", " u-tid ", 31; setp.ne.u32 " p-tmp ", " u-tmp ", 0; @" p-tmp " bra " lbl "_1;\n"
+                       "  shr.u32 " u-tmp ", " u-tid ", 5; shl.b32 " u-tmp ", " u-tmp ", 2; mov.u32 " u-adr ", " smem-sym ";\n"
+                       "  add.u32 " u-adr ", " u-adr ", " u-tmp "; st.shared.f32 [" u-adr "], " val-f ";\n"
+                       lbl "_1:\n  bar.sync 0;\n"
+                       "  setp.ge.u32 " p-tmp ", " u-tid ", 32; @" p-tmp " bra " lbl "_2;\n"
+                       "  mov.f32 " out-f ", " init-hex "; setp.ge.u32 " p-tmp ", " u-tid ", 8; @" p-tmp " bra " lbl "_1B;\n"
+                       "  shl.b32 " u-tmp ", " u-tid ", 2; mov.u32 " u-adr ", " smem-sym "; add.u32 " u-adr ", " u-adr ", " u-tmp ";\n"
+                       "  ld.shared.f32 " out-f ", [" u-adr "];\n" lbl "_1B:"))
+            (emit-warp-red op out-f f-tmp)
+            (list (cat "  setp.ne.u32 " p-tmp ", " u-tid ", 0; @" p-tmp " bra " lbl "_2;\n"
+                       "  mov.u32 " u-adr ", " smem-sym "; st.shared.f32 [" u-adr "], " out-f ";\n"
+                       lbl "_2:\n  bar.sync 0;\n  mov.u32 " u-adr ", " smem-sym "; ld.shared.f32 " out-f ", [" u-adr "];\n  bar.sync 0;")))))
+
+  ;; 256-thread block sum reduction.
+  (def emit-block-sum-256 ((val-f str) (out-f str) (smem-sym str) (u-tid str)
+                           (u-tmp str) (u-adr str) (p-tmp str) (f-tmp str) (lbl str)) -> (list str)
+    (emit-block-red-256 "add.f32" val-f out-f smem-sym "0f00000000" u-tid u-tmp u-adr p-tmp f-tmp lbl))
+
+  ;; 256-thread block max reduction.
+  (def emit-block-max-256 ((val-f str) (out-f str) (smem-sym str) (init-hex str) (u-tid str)
+                           (u-tmp str) (u-adr str) (p-tmp str) (f-tmp str) (lbl str)) -> (list str)
+    (emit-block-red-256 "max.f32" val-f out-f smem-sym init-hex u-tid u-tmp u-adr p-tmp f-tmp lbl))
+
+  ;; Computes fast FP32 exp(x) via ex2.approx.f32 (log2(e) = 0f3FB8AA3B).
+  (def emit-expf-f32 ((dst-f str) (src-f str)) -> (list str)
+    (list (cat "  mul.f32 " dst-f ", " src-f ", 0f3FB8AA3B; ex2.approx.f32 " dst-f ", " dst-f ";")))
+
+  ;; Computes accurate FP32 tanh(x) without libdevice: sign(x)*(1-e)/(1+e), e=exp(-2|x|).
+  (def emit-tanhf-f32 ((dst-f str) (src-f str) (t0 str) (t1 str) (t2 str) (p0 str)) -> (list str)
+    (list (cat "  abs.f32 " t0 ", " src-f "; mul.f32 " t1 ", " t0 ", 0fC038AA3B; ex2.approx.f32 " t1 ", " t1 ";\n"
+               "  sub.f32 " t2 ", 0f3F800000, " t1 "; add.f32 " t1 ", 0f3F800000, " t1 "; div.rn.f32 " dst-f ", " t2 ", " t1 ";\n"
+               "  setp.lt.f32 " p0 ", " src-f ", 0f00000000; neg.f32 " t2 ", " dst-f "; selp.f32 " dst-f ", " t2 ", " dst-f ", " p0 ";")))
+
+  ;; Computes accurate FP32 erf(x) (Abramowitz & Stegun 7.1.26, max error 1.5e-7).
+  (def emit-erff-f32 ((dst-f str) (src-f str) (t0 str) (t1 str) (t2 str) (t3 str) (p0 str)) -> (list str)
+    (list (cat "  abs.f32 " t0 ", " src-f "; fma.rn.f32 " t1 ", " t0 ", 0f3EA7BA05, 0f3F800000; rcp.rn.f32 " t1 ", " t1 ";\n"
+               "  fma.rn.f32 " t2 ", " t1 ", 0f3F87DC22, 0fBFBA00E3; fma.rn.f32 " t2 ", " t2 ", " t1 ", 0f3FB5F0E3;\n"
+               "  fma.rn.f32 " t2 ", " t2 ", " t1 ", 0fBE91A98E; fma.rn.f32 " t2 ", " t2 ", " t1 ", 0f3E827906;\n"
+               "  mul.f32 " t2 ", " t2 ", " t1 "; mul.f32 " t3 ", " t0 ", " t0 "; mul.f32 " t3 ", " t3 ", 0fBFB8AA3B;\n"
+               "  ex2.approx.f32 " t3 ", " t3 "; mul.f32 " t2 ", " t2 ", " t3 "; sub.f32 " dst-f ", 0f3F800000, " t2 ";\n"
+               "  setp.lt.f32 " p0 ", " src-f ", 0f00000000; neg.f32 " t2 ", " dst-f "; selp.f32 " dst-f ", " t2 ", " dst-f ", " p0 ";")))
+
+  ;; Sets pred dst-p = true iff FP32 src-f is finite ((bits & 0x7F800000) != 0x7F800000).
+  (def emit-is-finite-f32 ((dst-p str) (src-f str) (u-tmp str)) -> (list str)
+    (list (cat "  mov.b32 " u-tmp ", " src-f "; and.b32 " u-tmp ", " u-tmp ", 0x7F800000; setp.ne.u32 " dst-p ", " u-tmp ", 0x7F800000;"))))

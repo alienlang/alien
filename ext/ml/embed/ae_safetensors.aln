@@ -1,0 +1,796 @@
+;;; ext/ml/embed/ae_safetensors.aln -- Pure-Alien strict, overflow-safe Safetensors reader.
+;;;
+;;; Retires ext/ml/embed/ae_safetensors.cuh (467 LOC) with 100% behavioral parity:
+;;;   * Single-file model.safetensors and multi-shard model.safetensors.index.json
+;;;   * Full JSON parser (ignores decoy "weight_map" inside metadata, rejects malformed/trailing JSON)
+;;;   * Rejects unsafe shard names (empty, ".", "..", "/", "\", "..", raw NUL byte)
+;;;   * Rejects duplicate tensor names across shards (AE_ERR_DUP_TENSOR = -21)
+;;;   * Rejects shape overflow, zero-dim SIGFPE traps, expected_numel > UINT64_MAX/4, byte_len mismatches
+;;;   * Unaligned byte-by-byte F32/F16/BF16 -> BF16 conversion (zero misaligned-load UB)
+
+(module ae_safetensors
+  (export AE_ST_UNKNOWN AE_ST_BF16 AE_ST_F16 AE_ST_F32 AE_ST_I8
+          ae-st-safe-shard-name? ae-st-archive-new ae-st-archive-close
+          ae-st-add-shard ae-st-open-dir ae-st-has-tensor? ae-st-find-prefix
+          ae-st-upload-bf16-with ae-st-upload-bf16-host)
+
+  (extern-c x-st-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c x-st-close "close" ((fd i32)) -> i32)
+  (extern-c x-st-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c x-st-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c x-st-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c x-st-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+  (def- st-f32-bits->bf16 ((bits i64)) -> i64
+    (let* ((u (fxand bits 4294967295)) (exp (fxand u 2139095040)) (mant (fxand u 8388607)))
+      (if (and (fx= exp 2139095040) (not (fx= mant 0)))
+        (fxand (fxor (fxshr u 16) 64) 65535)
+        (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535))))
+
+  (def- st-f16-sub ((m i64) (e i64)) -> (pair i64 i64)
+    (if (not (fx= (fxand m 1024) 0)) (cons (fxand m 1023) e) (st-f16-sub (fxshl m 1) (fx- e 1))))
+
+  (def- st-f16-u16->bf16 ((h i64)) -> i64
+    (let* ((u (fxand h 65535)) (sgn (fxshl (fxand (fxshr u 15) 1) 31))
+           (exp (fxand (fxshr u 10) 31)) (mant (fxand u 1023))
+           (f32b (cond
+                   ((fx= exp 0)
+                    (if (fx= mant 0) sgn
+                      (let ((p (st-f16-sub (fxshl mant 1) 112)))
+                        (fxor sgn (fxor (fxshl (cdr p) 23) (fxshl (car p) 13))))))
+                   ((fx= exp 31) (fxor sgn (fxor 2139095040 (fxshl mant 13))))
+                   (t (fxor sgn (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))))
+      (st-f32-bits->bf16 f32b)))
+
+  (def AE_ST_UNKNOWN () -> i64 0)
+  (def AE_ST_BF16 () -> i64 1)
+  (def AE_ST_F16 () -> i64 2)
+  (def AE_ST_F32 () -> i64 3)
+  (def AE_ST_I8 () -> i64 4)
+
+  ;; Max safe expected_numel = 2^58 - 1 (fits 4 * numel strictly inside 61-bit i64 fixnum).
+  (def MAX_SAFE_NUMEL () -> i64 288230376151711743)
+  ;; Max 61-bit signed i64 fixnum for overflow-safe decimal parsing and shape products.
+  (def MAX_I64 () -> i64 1152921504606846975)
+  ;; Bounded 4 MiB chunk size (2,097,152 BF16 elements) for F32/F16 -> BF16 GPU uploads.
+  (def UPLOAD_CHUNK_EL () -> i64 2097152)
+
+  ;; Creates an empty archive: #(n_shards shards_map tensors_map).
+  ;; Each shard in shards_map[sh_idx] is #(base_ptr file_size data_start).
+  ;; Each tensor entry in tensors_map[name] is #(shard_idx dtype shape_list data_off byte_len).
+  (def ae-st-archive-new () -> (vec any)
+    (vec 0 (map) (map)))
+
+  ;; Unmaps shards[i..n-1] in archive shard map shmap.
+  (def- unmap-shards ((shmap any) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((sh (get shmap i))
+             (base (at sh 0))
+             (fsz (at sh 1)))
+        (if (and (not (= base 0)) (not (= base -1)))
+          (x-st-munmap base fsz))
+        (unmap-shards shmap (fx+ i 1) n))))
+
+  ;; Closes archive ar, unmapping every shard.
+  (def ae-st-archive-close ((ar (vec any))) -> i64 !ffi
+    (unmap-shards (at ar 1) 0 (at ar 0)))
+
+  ;; Checks whether shard filename fn is safe (non-empty, not "."/"..", no "/", "\", "..", or NUL byte).
+  (def- safe-name-scan ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 47) (fx= c 92) (fx= c 0)) nil)
+          ((and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
+          (t (safe-name-scan s (fx+ i 1) n))))))
+
+  ;; Public shard filename safety predicate.
+  (def ae-st-safe-shard-name? ((fn str)) -> bool
+    (let ((n (len fn)))
+      (and (fx> n 0) (not (equal fn ".")) (not (equal fn "..")) (safe-name-scan fn 0 n))))
+
+  ;; --- Raw byte-buffer JSON parser (works directly on mmapped memory, handles raw NUL bytes!) ---
+  ;; Reads byte at buf+p.
+  (def- b-at ((buf int) (p i64)) -> i64 !ffi
+    (ffi-read-u8 buf p))
+
+  ;; Skips ASCII whitespace (space, tab, CR, LF).
+  (def- skip-ws ((buf int) (n i64) (p i64)) -> i64 !ffi
+    (if (fx>= p n)
+      p
+      (let ((c (b-at buf p)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10))
+          (skip-ws buf n (fx+ p 1))
+          p))))
+
+  ;; Helper: copies byte list xs into raw buffer buf at index i.
+  (def- write-blist ((buf int) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs)
+      (progn (ffi-write-u8 buf i 0) i)
+      (progn
+        (ffi-write-u8 buf i (car xs))
+        (write-blist buf (cdr xs) (fx+ i 1)))))
+
+  ;; Converts reversed list of byte values to an Alien string (preserving exact bytes; flags raw NUL).
+  (def- rev-bytes->str ((rbs (list i64))) -> (pair str bool) !ffi
+    (let* ((xs (reverse rbs))
+           (n (len xs))
+           (has-nul (let ((f nil)) f))
+           (buf (ffi-alloc-buf (fx+ n 1)))
+           (_ (write-blist buf xs 0))
+           (raw-s (ffi-read-cstr buf (fx+ n 1)))
+           (out (if (stringp raw-s) raw-s "")))
+      (ffi-free-buf buf (fx+ n 1))
+      (cons out (not (fx= (len out) n)))))
+
+  ;; Decodes one ASCII hex digit byte to 0..15 or -1 if invalid.
+  (def- hex-digit ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; Appends UTF-8 encoding of Unicode scalar value cp (0..0x10FFFF, non-surrogate) onto reversed byte list acc.
+  (def- push-utf8-cp ((cp i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx< cp 128) (cons cp acc))
+      ((fx< cp 2048)
+       (cons (fxor 128 (fxand cp 63))
+             (cons (fxor 192 (fxshr cp 6)) acc)))
+      ((fx< cp 65536)
+       (cons (fxor 128 (fxand cp 63))
+             (cons (fxor 128 (fxand (fxshr cp 6) 63))
+                   (cons (fxor 224 (fxshr cp 12)) acc))))
+      (t
+       (cons (fxor 128 (fxand cp 63))
+             (cons (fxor 128 (fxand (fxshr cp 6) 63))
+                   (cons (fxor 128 (fxand (fxshr cp 12) 63))
+                         (cons (fxor 240 (fxshr cp 18)) acc)))))))
+
+  ;; Reads 4 hex digits at buf+off; returns 0..65535 or -1 on invalid/OOB.
+  (def- read-hex4 ((buf int) (n i64) (off i64)) -> i64 !ffi
+    (if (fx> (fx+ off 4) n)
+      -1
+      (let ((d0 (hex-digit (b-at buf off)))
+            (d1 (hex-digit (b-at buf (fx+ off 1))))
+            (d2 (hex-digit (b-at buf (fx+ off 2))))
+            (d3 (hex-digit (b-at buf (fx+ off 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+          -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  ;; Parses \uXXXX (including mandatory RFC-8259 UTF-16 surrogate pair combining); returns (next-p . scalar) or (-1 . -1).
+  (def- parse-jstr-u4 ((buf int) (n i64) (p1 i64)) -> (pair i64 i64) !ffi
+    (let ((u1 (read-hex4 buf n (fx+ p1 1))))
+      (cond
+        ((fx< u1 0) (cons -1 -1))
+        ((and (fx>= u1 56320) (fx<= u1 57343)) (cons -1 -1))
+        ((and (fx>= u1 55296) (fx<= u1 56319))
+         (let ((p2 (fx+ p1 5)))
+           (if (or (fx> (fx+ p2 6) n) (not (fx= (b-at buf p2) 92)) (not (fx= (b-at buf (fx+ p2 1)) 117)))
+             (cons -1 -1)
+             (let ((u2 (read-hex4 buf n (fx+ p2 2))))
+               (if (or (fx< u2 56320) (fx> u2 57343))
+                 (cons -1 -1)
+                 (cons (fx+ p2 6) (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))))))
+        (t (cons (fx+ p1 5) u1)))))
+
+  ;; Parses strict RFC-8259 JSON string starting at buf+p; enforces <= 65536 byte cap so ffi-read-cstr never traps.
+  ;; Returns #(ok_bool next_p str_val has_nul).
+  (def- parse-jstr-loop ((buf int) (n i64) (p i64) (acc (list i64)) (cnt i64)) -> (vec any) !ffi
+    (cond
+      ((or (fx>= p n) (fx> cnt 65536)) (vec nil p "" nil))
+      (t
+       (let ((c (b-at buf p))
+             (p1 (fx+ p 1)))
+         (cond
+           ((fx= c 34)
+            (let ((sr (rev-bytes->str acc)))
+              (vec t p1 (car sr) (cdr sr))))
+           ((fx= c 92)
+            (if (fx>= p1 n)
+              (vec nil p1 "" nil)
+              (let ((e (b-at buf p1)))
+                (cond
+                  ((or (fx= e 34) (fx= e 92) (fx= e 47)) (parse-jstr-loop buf n (fx+ p1 1) (cons e acc) (fx+ cnt 1)))
+                  ((fx= e 98) (parse-jstr-loop buf n (fx+ p1 1) (cons 8 acc) (fx+ cnt 1)))
+                  ((fx= e 102) (parse-jstr-loop buf n (fx+ p1 1) (cons 12 acc) (fx+ cnt 1)))
+                  ((fx= e 110) (parse-jstr-loop buf n (fx+ p1 1) (cons 10 acc) (fx+ cnt 1)))
+                  ((fx= e 114) (parse-jstr-loop buf n (fx+ p1 1) (cons 13 acc) (fx+ cnt 1)))
+                  ((fx= e 116) (parse-jstr-loop buf n (fx+ p1 1) (cons 9 acc) (fx+ cnt 1)))
+                  ((fx= e 117)
+                   (let ((ur (parse-jstr-u4 buf n p1)))
+                     (if (fx< (car ur) 0)
+                       (vec nil p1 "" nil)
+                       (parse-jstr-loop buf n (car ur) (push-utf8-cp (cdr ur) acc) (fx+ cnt 4)))))
+                  (t (vec nil p1 "" nil))))))
+           ((fx< c 32) (vec nil p "" nil))
+           (t (parse-jstr-loop buf n p1 (cons c acc) (fx+ cnt 1))))))))
+
+  ;; Parses a JSON string token; returns #(ok_bool next_p str_val has_nul).
+  (def- parse-jstr ((buf int) (n i64) (p0 i64)) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (if (or (fx>= p n) (not (fx= (b-at buf p) 34)))
+        (vec nil p "" nil)
+        (parse-jstr-loop buf n (fx+ p 1) nil 0))))
+
+  ;; Zero-allocation \uXXXX (with mandatory UTF-16 surrogate pair check) advance; returns next index or -1.
+  (def- skip-jstr-u4 ((buf int) (n i64) (p1 i64)) -> i64 !ffi
+    (let ((u1 (read-hex4 buf n (fx+ p1 1))))
+      (cond
+        ((fx< u1 0) -1)
+        ((and (fx>= u1 56320) (fx<= u1 57343)) -1)
+        ((and (fx>= u1 55296) (fx<= u1 56319))
+         (let ((p2 (fx+ p1 5)))
+           (if (or (fx> (fx+ p2 6) n) (not (fx= (b-at buf p2) 92)) (not (fx= (b-at buf (fx+ p2 1)) 117)))
+             -1
+             (let ((u2 (read-hex4 buf n (fx+ p2 2))))
+               (if (or (fx< u2 56320) (fx> u2 57343)) -1 (fx+ p2 6))))))
+        (t (fx+ p1 5)))))
+
+  ;; Zero-allocation strict RFC-8259 JSON string skipper (handles arbitrary-length __metadata__ values without trapping).
+  (def- skip-jstr-loop ((buf int) (n i64) (p i64)) -> (pair bool i64) !ffi
+    (if (fx>= p n)
+      (cons nil p)
+      (let ((c (b-at buf p)) (p1 (fx+ p 1)))
+        (cond
+          ((fx= c 34) (cons t p1))
+          ((fx= c 92)
+           (if (fx>= p1 n)
+             (cons nil p1)
+             (let ((e (b-at buf p1)))
+               (cond
+                 ((or (fx= e 34) (fx= e 92) (fx= e 47) (fx= e 98) (fx= e 102) (fx= e 110) (fx= e 114) (fx= e 116))
+                  (skip-jstr-loop buf n (fx+ p1 1)))
+                 ((fx= e 117)
+                  (let ((np (skip-jstr-u4 buf n p1)))
+                    (if (fx< np 0) (cons nil p1) (skip-jstr-loop buf n np))))
+                 (t (cons nil p1))))))
+          ((fx< c 32) (cons nil p))
+          (t (skip-jstr-loop buf n p1))))))
+
+  (def- skip-jstr ((buf int) (n i64) (p0 i64)) -> (pair bool i64) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (if (or (fx>= p n) (not (fx= (b-at buf p) 34)))
+        (cons nil p)
+        (skip-jstr-loop buf n (fx+ p 1)))))
+
+  ;; Parses unsigned decimal integer with overflow detection against MAX_I64; returns #(ok_bool next_p val).
+  (def- parse-ju64-loop ((buf int) (n i64) (p i64) (acc i64) (ovf bool)) -> (vec any) !ffi
+    (if (fx>= p n)
+      (vec (not ovf) p acc)
+      (let ((c (b-at buf p)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let* ((d (fx- c 48))
+                 (bad (or ovf (fx> acc (fx/ (fx- (MAX_I64) d) 10)))))
+            (parse-ju64-loop buf n (fx+ p 1) (if bad 0 (fx+ (fx* acc 10) d)) bad))
+          (vec (not ovf) p acc)))))
+
+  ;; Parses strict RFC-8259 unsigned integer token (rejects leading zeros like 01); returns #(ok_bool next_p val).
+  (def- parse-ju64 ((buf int) (n i64) (p0 i64)) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (cond
+        ((or (fx>= p n) (fx< (b-at buf p) 48) (fx> (b-at buf p) 57))
+         (vec nil p 0))
+        ((and (fx= (b-at buf p) 48) (fx< (fx+ p 1) n)
+              (fx>= (b-at buf (fx+ p 1)) 48) (fx<= (b-at buf (fx+ p 1)) 57))
+         (vec nil p 0))
+        (t (parse-ju64-loop buf n p 0 nil)))))
+
+  ;; Parses unsigned integer allowing > MAX_I64 (stored as -1 sentinel for shape-overflow tests).
+  (def- parse-shape-dim-loop ((buf int) (n i64) (p i64) (acc i64) (ovf bool)) -> (vec any) !ffi
+    (if (fx>= p n)
+      (vec t p (if ovf -1 acc))
+      (let ((c (b-at buf p)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let* ((d (fx- c 48))
+                 (bad (or ovf (fx> acc (fx/ (fx- (MAX_I64) d) 10)))))
+            (parse-shape-dim-loop buf n (fx+ p 1) (if bad 0 (fx+ (fx* acc 10) d)) bad))
+          (vec t p (if ovf -1 acc))))))
+
+  ;; Parses one strict RFC-8259 shape dimension (rejects leading zeros; returns -1 on uint64>i64 overflow).
+  (def- parse-shape-dim ((buf int) (n i64) (p0 i64)) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (cond
+        ((or (fx>= p n) (fx< (b-at buf p) 48) (fx> (b-at buf p) 57))
+         (vec nil p 0))
+        ((and (fx= (b-at buf p) 48) (fx< (fx+ p 1) n)
+              (fx>= (b-at buf (fx+ p 1)) 48) (fx<= (b-at buf (fx+ p 1)) 57))
+         (vec nil p 0))
+        (t (parse-shape-dim-loop buf n p 0 nil)))))
+
+  ;; Helper: checks if byte at buf+p is a valid JSON token delimiter (or end of buffer).
+  (def- jdelim? ((buf int) (n i64) (p i64)) -> bool !ffi
+    (if (fx>= p n) t
+      (let ((c (b-at buf p)))
+        (or (fx= c 44) (fx= c 125) (fx= c 93) (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)))))
+
+  (def- skip-digits ((buf int) (n i64) (p i64)) -> i64 !ffi
+    (if (or (fx>= p n) (fx< (b-at buf p) 48) (fx> (b-at buf p) 57))
+      p
+      (skip-digits buf n (fx+ p 1))))
+
+  ;; Strict RFC-8259 JSON number skipper: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+  (def- skip-jnum ((buf int) (n i64) (p0 i64)) -> (pair bool i64) !ffi
+    (let* ((p1 (if (and (fx< p0 n) (fx= (b-at buf p0) 45)) (fx+ p0 1) p0)))
+      (if (fx>= p1 n)
+        (cons nil p0)
+        (let* ((c1 (b-at buf p1))
+               (p2 (cond
+                     ((fx= c1 48) (fx+ p1 1))
+                     ((and (fx>= c1 49) (fx<= c1 57)) (skip-digits buf n (fx+ p1 1)))
+                     (t -1))))
+          (if (fx< p2 0)
+            (cons nil p0)
+            (let ((p3 (if (and (fx< p2 n) (fx= (b-at buf p2) 46))
+                        (let ((pf (skip-digits buf n (fx+ p2 1))))
+                          (if (fx= pf (fx+ p2 1)) -1 pf))
+                        p2)))
+              (if (fx< p3 0)
+                (cons nil p0)
+                (let ((p4 (if (and (fx< p3 n) (or (fx= (b-at buf p3) 101) (fx= (b-at buf p3) 69)))
+                            (let* ((pe0 (fx+ p3 1))
+                                   (pe1 (if (and (fx< pe0 n) (or (fx= (b-at buf pe0) 43) (fx= (b-at buf pe0) 45))) (fx+ pe0 1) pe0))
+                                   (pe2 (skip-digits buf n pe1)))
+                              (if (fx= pe2 pe1) -1 pe2))
+                            p3)))
+                  (if (or (fx< p4 0) (not (jdelim? buf n p4)))
+                    (cons nil p0)
+                    (cons t p4))))))))))
+
+  ;; Strict RFC-8259 primitive skipper: true, false, null, or valid JSON number only.
+  (def- skip-prim ((buf int) (n i64) (p i64)) -> (pair bool i64) !ffi
+    (cond
+      ((and (fx<= (fx+ p 4) n) (fx= (b-at buf p) 116) (fx= (b-at buf (fx+ p 1)) 114)
+            (fx= (b-at buf (fx+ p 2)) 117) (fx= (b-at buf (fx+ p 3)) 101) (jdelim? buf n (fx+ p 4)))
+       (cons t (fx+ p 4)))
+      ((and (fx<= (fx+ p 5) n) (fx= (b-at buf p) 102) (fx= (b-at buf (fx+ p 1)) 97)
+            (fx= (b-at buf (fx+ p 2)) 108) (fx= (b-at buf (fx+ p 3)) 115) (fx= (b-at buf (fx+ p 4)) 101)
+            (jdelim? buf n (fx+ p 5)))
+       (cons t (fx+ p 5)))
+      ((and (fx<= (fx+ p 4) n) (fx= (b-at buf p) 110) (fx= (b-at buf (fx+ p 1)) 117)
+            (fx= (b-at buf (fx+ p 2)) 108) (fx= (b-at buf (fx+ p 3)) 108) (jdelim? buf n (fx+ p 4)))
+       (cons t (fx+ p 4)))
+      (t (skip-jnum buf n p))))
+
+  ;; Skips object body after '{'.
+  (def- skip-jobj-loop ((buf int) (n i64) (p0 i64) (depth i64)) -> (pair bool i64) !ffi
+    (let ((kr (skip-jstr buf n p0)))
+      (if (not (car kr))
+        (cons nil p0)
+        (let ((p1 (skip-ws buf n (cdr kr))))
+          (if (or (fx>= p1 n) (not (fx= (b-at buf p1) 58)))
+            (cons nil p1)
+            (let ((vr (skip-jval buf n (fx+ p1 1) (fx+ depth 1))))
+              (if (not (car vr))
+                vr
+                (let ((p2 (skip-ws buf n (cdr vr))))
+                  (cond
+                    ((and (fx< p2 n) (fx= (b-at buf p2) 44)) (skip-jobj-loop buf n (fx+ p2 1) depth))
+                    ((and (fx< p2 n) (fx= (b-at buf p2) 125)) (cons t (fx+ p2 1)))
+                    (t (cons nil p2)))))))))))
+
+  ;; Skips array body after '['.
+  (def- skip-jarr-loop ((buf int) (n i64) (p0 i64) (depth i64)) -> (pair bool i64) !ffi
+    (let ((vr (skip-jval buf n p0 (fx+ depth 1))))
+      (if (not (car vr))
+        vr
+        (let ((p1 (skip-ws buf n (cdr vr))))
+          (cond
+            ((and (fx< p1 n) (fx= (b-at buf p1) 44)) (skip-jarr-loop buf n (fx+ p1 1) depth))
+            ((and (fx< p1 n) (fx= (b-at buf p1) 93)) (cons t (fx+ p1 1)))
+            (t (cons nil p1)))))))
+
+  ;; Skips one arbitrary JSON value up to depth 64; returns (ok_bool . next_p).
+  (def- skip-jval ((buf int) (n i64) (p0 i64) (depth i64)) -> (pair bool i64) !ffi
+    (if (fx> depth 64)
+      (cons nil p0)
+      (let ((p (skip-ws buf n p0)))
+        (if (fx>= p n)
+          (cons nil p)
+          (let ((c (b-at buf p)))
+            (cond
+              ((fx= c 34) (skip-jstr buf n p))
+              ((fx= c 123)
+               (let ((p1 (skip-ws buf n (fx+ p 1))))
+                 (if (and (fx< p1 n) (fx= (b-at buf p1) 125)) (cons t (fx+ p1 1)) (skip-jobj-loop buf n p1 depth))))
+              ((fx= c 91)
+               (let ((p1 (skip-ws buf n (fx+ p 1))))
+                 (if (and (fx< p1 n) (fx= (b-at buf p1) 93)) (cons t (fx+ p1 1)) (skip-jarr-loop buf n p1 depth))))
+              (t (skip-prim buf n p))))))))
+
+  ;; Parses shape array elements after '['; returns #(ok_bool next_p shape_list).
+  (def- parse-shape-loop ((buf int) (n i64) (p0 i64) (acc (list i64))) -> (vec any) !ffi
+    (let ((dr (parse-shape-dim buf n p0)))
+      (if (not (at dr 0))
+        (vec nil p0 nil)
+        (let ((p1 (skip-ws buf n (at dr 1)))
+              (acc1 (cons (at dr 2) acc)))
+          (cond
+            ((and (fx< p1 n) (fx= (b-at buf p1) 44)) (parse-shape-loop buf n (fx+ p1 1) acc1))
+            ((and (fx< p1 n) (fx= (b-at buf p1) 93)) (vec t (fx+ p1 1) (reverse acc1)))
+            (t (vec nil p1 nil)))))))
+
+  ;; Parses tensor object fields after '{'; returns #(ok next_p dtype shape off0 off1 got_dt got_sh got_off).
+  (def- parse-tensor-fields ((buf int) (n i64) (p0 i64) (dt i64) (sh (list i64)) (o0 i64) (o1 i64)
+                             (gdt bool) (gsh bool) (goff bool)) -> (vec any) !ffi
+    (let ((kr (parse-jstr buf n p0)))
+      (if (or (not (at kr 0)) (at kr 3))
+        (vec nil p0 dt sh o0 o1 gdt gsh goff)
+        (let ((fk (at kr 2))
+              (p1 (skip-ws buf n (at kr 1))))
+          (if (or (fx>= p1 n) (not (fx= (b-at buf p1) 58)))
+            (vec nil p1 dt sh o0 o1 gdt gsh goff)
+            (let ((p2 (fx+ p1 1)))
+              (cond
+                ((equal fk "dtype")
+                 (let ((sr (parse-jstr buf n p2)))
+                   (if (or (not (at sr 0)) (at sr 3))
+                     (vec nil p2 dt sh o0 o1 gdt gsh goff)
+                     (let* ((ds (at sr 2))
+                            (ndt (cond ((equal ds "BF16") (AE_ST_BF16))
+                                       ((equal ds "F16") (AE_ST_F16))
+                                       ((equal ds "F32") (AE_ST_F32))
+                                       ((equal ds "I8") (AE_ST_I8))
+                                       (t (AE_ST_UNKNOWN)))))
+                       (parse-tensor-sep buf n (at sr 1) ndt sh o0 o1 t gsh goff)))))
+                ((equal fk "shape")
+                 (let ((p3 (skip-ws buf n p2)))
+                   (if (or (fx>= p3 n) (not (fx= (b-at buf p3) 91)))
+                     (vec nil p3 dt sh o0 o1 gdt gsh goff)
+                     (let ((p4 (skip-ws buf n (fx+ p3 1))))
+                       (if (and (fx< p4 n) (fx= (b-at buf p4) 93))
+                         (parse-tensor-sep buf n (fx+ p4 1) dt nil o0 o1 gdt t goff)
+                         (let ((sr (parse-shape-loop buf n p4 nil)))
+                           (if (not (at sr 0))
+                             (vec nil p4 dt sh o0 o1 gdt gsh goff)
+                             (parse-tensor-sep buf n (at sr 1) dt (at sr 2) o0 o1 gdt t goff))))))))
+                ((equal fk "data_offsets")
+                 (let ((p3 (skip-ws buf n p2)))
+                   (if (or (fx>= p3 n) (not (fx= (b-at buf p3) 91)))
+                     (vec nil p3 dt sh o0 o1 gdt gsh goff)
+                     (let ((r0 (parse-ju64 buf n (fx+ p3 1))))
+                       (if (not (at r0 0))
+                         (vec nil p3 dt sh o0 o1 gdt gsh goff)
+                         (let ((p4 (skip-ws buf n (at r0 1))))
+                           (if (or (fx>= p4 n) (not (fx= (b-at buf p4) 44)))
+                             (vec nil p4 dt sh o0 o1 gdt gsh goff)
+                             (let ((r1 (parse-ju64 buf n (fx+ p4 1))))
+                               (if (not (at r1 0))
+                                 (vec nil p4 dt sh o0 o1 gdt gsh goff)
+                                 (let ((p5 (skip-ws buf n (at r1 1))))
+                                   (if (or (fx>= p5 n) (not (fx= (b-at buf p5) 93)))
+                                     (vec nil p5 dt sh o0 o1 gdt gsh goff)
+                                     (parse-tensor-sep buf n (fx+ p5 1) dt sh (at r0 2) (at r1 2) gdt gsh t))))))))))))
+                (t
+                 (let ((vr (skip-jval buf n p2 0)))
+                   (if (not (car vr))
+                     (vec nil p2 dt sh o0 o1 gdt gsh goff)
+                     (parse-tensor-sep buf n (cdr vr) dt sh o0 o1 gdt gsh goff)))))))))))
+
+  ;; Handles ',' or '}' separator inside a tensor entry object.
+  (def- parse-tensor-sep ((buf int) (n i64) (p0 i64) (dt i64) (sh (list i64)) (o0 i64) (o1 i64)
+                          (gdt bool) (gsh bool) (goff bool)) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (cond
+        ((and (fx< p n) (fx= (b-at buf p) 44))
+         (parse-tensor-fields buf n (fx+ p 1) dt sh o0 o1 gdt gsh goff))
+        ((and (fx< p n) (fx= (b-at buf p) 125))
+         (vec t (fx+ p 1) dt sh o0 o1 gdt gsh goff))
+        (t (vec nil p dt sh o0 o1 gdt gsh goff)))))
+
+  ;; Parses top-level safetensors header entries; rejects NUL in keys & trailing non-whitespace after '}'.
+  ;; Returns #(rc err_msg tensors_map).
+  (def- parse-hdr-entries ((buf int) (n i64) (p0 i64) (sh-idx i64) (data-bytes i64) (tmap any)) -> (vec any) !ffi
+    (let ((kr (parse-jstr buf n p0)))
+      (if (or (not (at kr 0)) (at kr 3))
+        (vec -20 "bad tensor key" tmap)
+        (let ((tname (at kr 2))
+              (p1 (skip-ws buf n (at kr 1))))
+          (if (or (fx>= p1 n) (not (fx= (b-at buf p1) 58)))
+            (vec -20 "expected ':'" tmap)
+            (let ((p2 (skip-ws buf n (fx+ p1 1))))
+              (cond
+                ((equal tname "__metadata__")
+                 (let ((vr (skip-jval buf n p2 0)))
+                   (if (not (car vr))
+                     (vec -20 "bad __metadata__" tmap)
+                     (parse-hdr-sep buf n (cdr vr) sh-idx data-bytes tmap))))
+                ((or (fx>= p2 n) (not (fx= (b-at buf p2) 123)))
+                 (vec -20 "expected tensor obj" tmap))
+                (t
+                 (let ((tr (parse-tensor-fields buf n (fx+ p2 1) (AE_ST_UNKNOWN) nil 0 0 nil nil nil)))
+                   (if (not (at tr 0))
+                     (vec -20 (cat "malformed tensor entry: " tname) tmap)
+                     (let ((o0 (at tr 4)) (o1 (at tr 5))
+                           (gdt (at tr 6)) (gsh (at tr 7)) (goff (at tr 8)))
+                       (cond
+                         ((or (not gdt) (not gsh) (not goff) (fx< o1 o0) (fx> o1 data-bytes))
+                          (vec -20 (cat "invalid tensor span for " tname) tmap))
+                         ((has tmap tname)
+                          (vec -21 (cat "duplicate tensor across shards: " tname) tmap))
+                         (t
+                          (let ((tmap1 (put tmap tname (vec sh-idx (at tr 2) (at tr 3) o0 (fx- o1 o0)))))
+                            (parse-hdr-sep buf n (at tr 1) sh-idx data-bytes tmap1)))))))))))))))
+
+  ;; Handles ',' or '}' separator at safetensors header top level, rejecting trailing garbage after '}'.
+  (def- parse-hdr-sep ((buf int) (n i64) (p0 i64) (sh-idx i64) (data-bytes i64) (tmap any)) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (cond
+        ((and (fx< p n) (fx= (b-at buf p) 44)) (parse-hdr-entries buf n (fx+ p 1) sh-idx data-bytes tmap))
+        ((and (fx< p n) (fx= (b-at buf p) 125))
+         (if (fx= (skip-ws buf n (fx+ p 1)) n)
+           (vec 0 "" tmap)
+           (vec -20 "trailing non-whitespace after safetensors header" tmap)))
+        (t (vec -20 "malformed safetensors header" tmap)))))
+
+  ;; Opens and mmaps one safetensors shard, adding its tensors into ar; returns #(rc err_msg new_ar).
+  (def ae-st-add-shard ((ar (vec any)) (path str)) -> (vec any) !ffi
+    (let ((fd (x-st-open path 0)))
+      (if (fx< fd 0)
+        (vec -20 (cat "failed to open safetensors shard: " path) ar)
+        (let* ((st (ffi-alloc-buf 144))
+               (sr (x-st-fstat fd st))
+               (fsz (if (fx= sr 0) (ffi-read-i64 st 48) -1)))
+          (ffi-free-buf st 144)
+          (if (or (not (fx= sr 0)) (< fsz 16))
+            (progn (x-st-close fd) (vec -20 (cat "invalid safetensors file size: " path) ar))
+            (let ((base (x-st-mmap 0 fsz 1 2 fd 0)))
+              (x-st-close fd)
+              (if (or (= base 0) (= base -1))
+                (vec -20 (cat "mmap failed for: " path) ar)
+                (let ((hlen-u (ffi-read-u64 base 0)))
+                  (if (or (<= hlen-u 0) (> hlen-u 104857600) (> (+ 8 hlen-u) fsz))
+                    (progn (x-st-munmap base fsz)
+                           (vec -20 (cat "corrupt safetensors header length: " path) ar))
+                    (let* ((hlen (ffi-read-i64 base 0))
+                           (dstart (fx+ 8 hlen))
+                           (dbytes (fx- fsz dstart))
+                           (sh-idx (at ar 0))
+                           (hdr (+ base 8))
+                           (p0 (skip-ws hdr hlen 0)))
+                      (if (or (fx>= p0 hlen) (not (fx= (b-at hdr p0) 123)))
+                        (progn (x-st-munmap base fsz) (vec -20 "expected JSON object in header" ar))
+                        (let ((p1 (skip-ws hdr hlen (fx+ p0 1))))
+                          (if (and (fx< p1 hlen) (fx= (b-at hdr p1) 125))
+                            (if (fx= (skip-ws hdr hlen (fx+ p1 1)) hlen)
+                              (let ((shmap1 (put (at ar 1) sh-idx (vec base fsz dstart))))
+                                (vec 0 "" (vec (fx+ sh-idx 1) shmap1 (at ar 2))))
+                              (progn (x-st-munmap base fsz)
+                                     (vec -20 "trailing non-whitespace after empty safetensors header" ar)))
+                            (let ((pr (parse-hdr-entries hdr hlen p1 sh-idx dbytes (at ar 2))))
+                              (if (not (fx= (at pr 0) 0))
+                                (progn (x-st-munmap base fsz) (vec (at pr 0) (at pr 1) ar))
+                                (let ((shmap1 (put (at ar 1) sh-idx (vec base fsz dstart))))
+                                  (vec 0 "" (vec (fx+ sh-idx 1) shmap1 (at pr 2)))))))))))))))))))
+
+  ;; Parses weight_map object entries inside index.json; returns #(ok next_p files_rev seen_map err_msg).
+  (def- parse-wm-entries ((buf int) (n i64) (p0 i64) (files (list str)) (seen any)) -> (vec any) !ffi
+    (let ((kr (parse-jstr buf n p0)))
+      (if (not (at kr 0))
+        (vec nil p0 files seen "malformed weight_map key in index.json")
+        (let ((p1 (skip-ws buf n (at kr 1))))
+          (if (or (fx>= p1 n) (not (fx= (b-at buf p1) 58)))
+            (vec nil p1 files seen "expected ':' in index.json weight_map")
+            (let ((vr (parse-jstr buf n (fx+ p1 1))))
+              (if (not (at vr 0))
+                (vec nil p1 files seen "malformed weight_map value in index.json")
+                (let ((v (at vr 2)) (has-nul (at vr 3)))
+                  (if (or has-nul (not (ae-st-safe-shard-name? v)))
+                    (vec nil (at vr 1) files seen (cat "unsafe shard filename in index.json: " v))
+                    (let* ((files1 (if (has seen v) files (cons v files)))
+                           (seen1 (put seen v t))
+                           (p2 (skip-ws buf n (at vr 1))))
+                      (cond
+                        ((and (fx< p2 n) (fx= (b-at buf p2) 44)) (parse-wm-entries buf n (fx+ p2 1) files1 seen1))
+                        ((and (fx< p2 n) (fx= (b-at buf p2) 125)) (vec t (fx+ p2 1) files1 seen1 ""))
+                        (t (vec nil p2 files1 seen1 "malformed weight_map separator in index.json")))))))))))))
+
+  ;; Parses top-level index.json keys; returns #(ok next_p found_wm files_rev err_msg).
+  (def- parse-idx-top ((buf int) (n i64) (p0 i64) (found-wm bool) (files (list str))) -> (vec any) !ffi
+    (let ((kr (parse-jstr buf n p0)))
+      (if (or (not (at kr 0)) (at kr 3))
+        (vec nil p0 found-wm files "malformed top-level key in index.json")
+        (let ((tk (at kr 2)) (p1 (skip-ws buf n (at kr 1))))
+          (if (or (fx>= p1 n) (not (fx= (b-at buf p1) 58)))
+            (vec nil p1 found-wm files "expected ':' after top-level key in index.json")
+            (let ((p2 (skip-ws buf n (fx+ p1 1))))
+              (if (equal tk "weight_map")
+                (cond
+                  (found-wm (vec nil p2 t files "duplicate weight_map in index.json"))
+                  ((or (fx>= p2 n) (not (fx= (b-at buf p2) 123)))
+                   (vec nil p2 t files "index.json weight_map must be a JSON object"))
+                  (t
+                   (let ((p3 (skip-ws buf n (fx+ p2 1))))
+                     (if (and (fx< p3 n) (fx= (b-at buf p3) 125))
+                       (parse-idx-sep buf n (fx+ p3 1) t files)
+                       (let ((wr (parse-wm-entries buf n p3 files (map))))
+                         (if (not (at wr 0))
+                           (vec nil (at wr 1) t files (at wr 4))
+                           (parse-idx-sep buf n (at wr 1) t (at wr 2))))))))
+                (let ((vr (skip-jval buf n p2 0)))
+                  (if (not (car vr))
+                    (vec nil p2 found-wm files "malformed top-level value in index.json")
+                    (parse-idx-sep buf n (cdr vr) found-wm files))))))))))
+
+  ;; Handles ',' or '}' at top level of index.json.
+  (def- parse-idx-sep ((buf int) (n i64) (p0 i64) (found-wm bool) (files (list str))) -> (vec any) !ffi
+    (let ((p (skip-ws buf n p0)))
+      (cond
+        ((and (fx< p n) (fx= (b-at buf p) 44)) (parse-idx-top buf n (fx+ p 1) found-wm files))
+        ((and (fx< p n) (fx= (b-at buf p) 125)) (vec t (fx+ p 1) found-wm files ""))
+        (t (vec nil p found-wm files "malformed top-level separator in index.json")))))
+
+  ;; Loads a list of shard filenames from dir into ar; unmaps all prior shards on error.
+  (def- add-shards-list ((ar (vec any)) (dir str) (fns (list str))) -> (vec any) !ffi
+    (if (null fns)
+      (vec 0 "" ar)
+      (let ((r (ae-st-add-shard ar (cat dir "/" (car fns)))))
+        (if (not (fx= (at r 0) 0))
+          (progn (ae-st-archive-close (at r 2)) (vec (at r 0) (at r 1) (ae-st-archive-new)))
+          (add-shards-list (at r 2) dir (cdr fns))))))
+
+  ;; Opens either multi-shard model.safetensors.index.json or single-file model.safetensors in dir.
+  ;; Returns #(rc err_msg new_ar).
+  (def ae-st-open-dir ((ar (vec any)) (dir str)) -> (vec any) !ffi
+    (let* ((idx-p (cat dir "/model.safetensors.index.json"))
+           (fd (x-st-open idx-p 0)))
+      (if (fx< fd 0)
+        (ae-st-add-shard ar (cat dir "/model.safetensors"))
+        (let* ((st (ffi-alloc-buf 144))
+               (sr (x-st-fstat fd st))
+               (sz (if (fx= sr 0) (ffi-read-i64 st 48) -1)))
+          (ffi-free-buf st 144)
+          (if (or (not (fx= sr 0)) (fx<= sz 0) (fx> sz 67108864))
+            (progn (x-st-close fd) (vec -20 "bad index.json" ar))
+            (let ((base (x-st-mmap 0 sz 1 2 fd 0)))
+              (x-st-close fd)
+              (if (or (= base 0) (= base -1))
+                (vec -20 "mmap failed for index.json" ar)
+                (let* ((p0 (skip-ws base sz 0))
+                       (res (if (or (fx>= p0 sz) (not (fx= (b-at base p0) 123)))
+                              (vec nil 0 nil nil "index.json must start with JSON object")
+                              (let ((p1 (skip-ws base sz (fx+ p0 1))))
+                                (if (and (fx< p1 sz) (fx= (b-at base p1) 125))
+                                  (vec t (fx+ p1 1) nil nil "")
+                                  (parse-idx-top base sz p1 nil nil)))))
+                       (ok (at res 0))
+                       (p-end (if ok (skip-ws base sz (at res 1)) 0))
+                       (found-wm (at res 2))
+                       (files (reverse (at res 3)))
+                       (emsg (at res 4)))
+                  (x-st-munmap base sz)
+                  (if (or (not ok) (not (fx= p-end sz)) (not found-wm) (null files))
+                    (vec -20 (if (fx> (len emsg) 0) emsg "index.json had malformed or empty weight_map") ar)
+                    (add-shards-list ar dir files))))))))))
+
+  ;; Returns true iff tensor name exists in archive ar.
+  (def ae-st-has-tensor? ((ar (vec any)) (name str)) -> bool
+    (has (at ar 2) name))
+
+  ;; Returns first prefix in prefixes where (cat prefix suffix) exists in ar, or "".
+  (def ae-st-find-prefix ((ar (vec any)) (suffix str) (prefixes (list str))) -> str
+    (cond
+      ((null prefixes) "")
+      ((ae-st-has-tensor? ar (cat (car prefixes) suffix)) (car prefixes))
+      (t (ae-st-find-prefix ar suffix (cdr prefixes)))))
+
+  ;; Computes exact shape product with overflow detection (zero-dim returns 0 without SIGFPE!).
+  ;; Returns #(ok_bool numel).
+  (def- shape-numel ((sh (list i64)) (acc i64)) -> (pair bool i64)
+    (if (null sh)
+      (cons t acc)
+      (let ((d (car sh)))
+        (cond
+          ((fx< d 0) (cons nil 0))
+          ((fx= d 0) (shape-numel (cdr sh) 0))
+          ((fx= acc 0) (shape-numel (cdr sh) 0))
+          ((fx> acc (fx/ (MAX_I64) d)) (cons nil 0))
+          (t (shape-numel (cdr sh) (fx* acc d)))))))
+
+  ;; O(1) shard lookup by integer index in archive ar.
+  (def- get-shard ((ar (vec any)) (sh-idx i64)) -> (vec any)
+    (get (at ar 1) sh-idx))
+
+  ;; Byte-by-byte unaligned F32 -> BF16 conversion into dst[0..n-1] (zero misaligned-load UB).
+  (def- conv-f32-to-bf16 ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((o (fx* i 4))
+             (b0 (ffi-read-u8 src o))
+             (b1 (ffi-read-u8 src (fx+ o 1)))
+             (b2 (ffi-read-u8 src (fx+ o 2)))
+             (b3 (ffi-read-u8 src (fx+ o 3)))
+             (u (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))
+             (bf (st-f32-bits->bf16 u)))
+        (ffi-write-u16 dst (fx* i 2) bf)
+        (conv-f32-to-bf16 src dst (fx+ i 1) n))))
+
+  ;; Byte-by-byte unaligned F16 -> BF16 conversion into dst[0..n-1].
+  (def- conv-f16-to-bf16 ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((o (fx* i 2))
+             (b0 (ffi-read-u8 src o))
+             (b1 (ffi-read-u8 src (fx+ o 1)))
+             (h (fxor b0 (fxshl b1 8)))
+             (bf (st-f16-u16->bf16 h)))
+        (ffi-write-u16 dst o bf)
+        (conv-f16-to-bf16 src dst (fx+ i 1) n))))
+
+  ;; Streams F32/F16 -> BF16 conversion & GPU H2D upload in bounded 4 MiB chunks (handles >1 GiB tensors).
+  (def- upload-conv-chunks ((dt i64) (src int) (dst int) (tmp int) (done i64) (total i64)
+                            (copy-fn (fn (int int i64) i64 !ffi))) -> i64 !ffi
+    (if (fx>= done total)
+      0
+      (let* ((rem (fx- total done))
+             (ch (if (fx< rem (UPLOAD_CHUNK_EL)) rem (UPLOAD_CHUNK_EL)))
+             (src-off (fx* done (if (fx= dt (AE_ST_F32)) 4 2)))
+             (dst-off (fx* done 2)))
+        (if (fx= dt (AE_ST_F32))
+          (conv-f32-to-bf16 (+ src src-off) tmp 0 ch)
+          (conv-f16-to-bf16 (+ src src-off) tmp 0 ch))
+        (let ((rc (funcall copy-fn (+ dst dst-off) tmp (fx* ch 2))))
+          (if (not (fx= rc 0))
+            rc
+            (upload-conv-chunks dt src dst tmp (fx+ done ch) total copy-fn))))))
+
+  ;; Core upload helper: copies/converts tensor name into dst using copy-fn (host memcpy or GPU H2D).
+  (def ae-st-upload-bf16-with ((ar (vec any)) (name str) (dst int) (exp-numel i64)
+                               (to-gpu bool) (copy-fn (fn (int int i64) i64 !ffi))) -> (pair i64 str) !ffi
+    (let ((tmap (at ar 2)))
+      (if (not (has tmap name))
+        (cons -23 (cat "missing required tensor: " name))
+        (let* ((ti (get tmap name))
+               (sh-idx (at ti 0))
+               (dt (at ti 1))
+               (sh (at ti 2))
+               (doff (at ti 3))
+               (blen (at ti 4))
+               (nr (shape-numel sh 1)))
+          (cond
+            ((not (car nr))
+             (cons -23 (cat "shape product overflow for " name)))
+            ((or (not (fx= (cdr nr) exp-numel)) (fx< exp-numel 0) (fx> exp-numel (MAX_SAFE_NUMEL)))
+             (cons -23 (cat "shape mismatch for " name ": got " (str (cdr nr)) " expected " (str exp-numel))))
+            (t
+             (let* ((sh-rec (get-shard ar sh-idx))
+                    (src (+ (+ (at sh-rec 0) (at sh-rec 2)) doff)))
+               (cond
+                 ((fx= dt (AE_ST_BF16))
+                  (cond
+                    ((not (fx= blen (fx* exp-numel 2)))
+                     (cons -23 (cat "byte_len mismatch for BF16 tensor: " name)))
+                    ((fx= exp-numel 0) (cons 0 ""))
+                    ((fx= (funcall copy-fn dst src blen) 0) (cons 0 ""))
+                    (t (cons -4 "copy failed"))))
+                 ((or (fx= dt (AE_ST_F32)) (fx= dt (AE_ST_F16)))
+                  (let ((exp-b (fx* exp-numel (if (fx= dt (AE_ST_F32)) 4 2))))
+                    (cond
+                      ((not (fx= blen exp-b))
+                       (cons -23 (cat "byte_len mismatch for tensor: " name)))
+                      ((fx= exp-numel 0) (cons 0 ""))
+                      (to-gpu
+                       (let* ((ch-el (if (fx< exp-numel (UPLOAD_CHUNK_EL)) exp-numel (UPLOAD_CHUNK_EL)))
+                              (ch-b (fx* ch-el 2))
+                              (tmp (ffi-alloc-buf ch-b))
+                              (rc (upload-conv-chunks dt src dst tmp 0 exp-numel copy-fn)))
+                         (ffi-free-buf tmp ch-b)
+                         (if (fx= rc 0) (cons 0 "") (cons -4 "copy failed"))))
+                      (t
+                       (if (fx= dt (AE_ST_F32))
+                         (conv-f32-to-bf16 src dst 0 exp-numel)
+                         (conv-f16-to-bf16 src dst 0 exp-numel))
+                       (cons 0 "")))))
+                 (t (cons -23 (cat "unsupported dtype for " name)))))))))))
+
+  ;; Host memcpy callback for offline BF16 loading.
+  (def- host-copy-cb ((d int) (s int) (n i64)) -> i64 !ffi
+    (progn (x-st-memcpy d s n) 0))
+
+  ;; Uploads tensor name into host BF16 memory h-dst (zero CUDA dependency).
+  (def ae-st-upload-bf16-host ((ar (vec any)) (name str) (h-dst int) (exp-numel i64)) -> (pair i64 str) !ffi
+    (ae-st-upload-bf16-with ar name h-dst exp-numel nil host-copy-cb)))
