@@ -1,0 +1,239 @@
+;;; tests/cbor_checked_test.aln -- Compact conformance, RFC 8949 Appendix A, deterministic
+;;; negative, and differential parity suite for lib/cbor_checked.aln vs lib/cbor.aln
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import cbor_checked :as cc)
+(import cbor :as cb)
+
+(def- hex-nib ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1)))
+
+(def- hex-fill ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let ((b (fx+ (fx* (hex-nib (byte s (fx* i 2))) 16) (hex-nib (byte s (fx+ (fx* i 2) 1))))))
+      (hex-fill s (u8-vec-set out i b) (fx+ i 1) n))))
+
+(def- u8-hex ((s str)) -> u8-vec
+  (let ((n (fx/ (len s) 2))) (hex-fill s (u8-vec-make n 0) 0 n)))
+
+(def- check-det-ok-list ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((hx (car xs)) (v (u8-hex hx)) (n (u8-vec-len v))
+           (s (bytes-from-tvec v 0 n))
+           (ok-c (and (cc/cbor-valid? v 0 n 64 1000 t)
+                      (cc/cbor-valid? v 0 n 64 1000 nil)
+                      (res/ok-p (cc/cbor-validate-checked v 0 n 64 1000 t t))))
+           (ok-d (res/ok-p (cb/cbor-decode-deterministic s))))
+      (if (and ok-c ok-d) (check-det-ok-list (cdr xs)) nil))))
+
+(def- check-nondet-only-list ((xs (list (pair str i64)))) -> bool
+  (if (null xs) t
+    (let* ((hx (car (car xs))) (want-err (cdr (car xs)))
+           (v (u8-hex hx)) (n (u8-vec-len v)) (s (bytes-from-tvec v 0 n))
+           (r-det (cc/cbor-validate v 0 n 64 1000 t t))
+           (r-std (cc/cbor-validate v 0 n 64 1000 nil t))
+           (d-det (cb/cbor-decode-deterministic s))
+           (d-std (cb/cbor-decode s)))
+      (if (and (fx= r-det want-err) (fx= r-std n) (res/err-p d-det) (res/ok-p d-std))
+        (check-nondet-only-list (cdr xs))
+        nil))))
+
+(def- check-err-list ((det bool) (xs (list (pair str i64)))) -> bool
+  (if (null xs) t
+    (let* ((hx (car (car xs))) (want (cdr (car xs)))
+           (v (u8-hex hx)) (n (u8-vec-len v)) (s (bytes-from-tvec v 0 n))
+           (r (cc/cbor-validate v 0 n 64 1000 det t))
+           (d (if det (cb/cbor-decode-deterministic s) (cb/cbor-decode s))))
+      (if (and (fx= r want) (res/err-p d))
+        (check-err-list det (cdr xs))
+        nil))))
+
+(def- test-rfc8949-appendix-a () -> bool
+  (check-det-ok-list
+    (list "00" "01" "0a" "17" "1818" "1819" "1864" "1903e8" "1a000f4240"
+          "1b000000e8d4a51000" "1bffffffffffffffff"
+          "20" "29" "3863" "3903e7" "3bffffffffffffffff"
+          "40" "4401020304" "60" "6100" "6161" "6449455446" "62c3bc" "63e6b0b4" "64f0908591"
+          "80" "83010203" "8301820203820405" "a0" "a201020304"
+          "a26161016162820203" "a56161614161626142616361436164614461656145"
+          "a2617a0262616101" "a20a01186402"
+          "c074323031332d30332d32315432303a30343a30305a" "c11a514b67b0"
+          "f4" "f5" "f6" "f7" "f0" "f820" "f8ff"
+          "f90000" "f98000" "f93c00" "f93e00" "f97bff" "f90001" "f97c00" "f9fc00" "f97e00"
+          "fa47c35000" "fa7f7fffff" "fa00000001"
+          "fb3ff199999999999a" "fb7e37e43c8800759c" "fb0000000000000001")))
+
+(def- test-nondet-and-negatives () -> bool
+  (and
+    (check-nondet-only-list
+      (list (cons "1800" -5) (cons "1817" -5) (cons "1900ff" -5)
+            (cons "1a0000ffff" -5) (cons "1b00000000ffffffff" -5)
+            (cons "f97e01" -5) (cons "f9fe00" -5) (cons "fa7fc00000" -5)
+            (cons "fa3f800000" -5) (cons "fa00000000" -5) (cons "fa7f800000" -5)
+            (cons "fb3ff0000000000000" -5) (cons "fb7ff8000000000000" -5)
+            (cons "a202010102" -8) (cons "a262616101617a02" -8)
+            (cons "5f42010243030405ff" -4)
+            (cons "7f657374726561646d696e67ff" -4)
+            (cons "9f018202039f0405ffff" -4)
+            (cons "bf61610161629f0203ffff" -4)))
+    ;; Distinct deterministic keys mixing +0.0 and -0.0 (including early-mismatch container pairs) MUST ACCEPT.
+    (check-det-ok-list
+      (list "a281f9000000f9800000" "a28200f90000008201f9800000" "a2a100f9000000a101f9800000"
+            "a282f90000010182f980000202" "a2a101f9000001a102f9800002" "a281f9000001a1f980000102"
+            "a2c1f9000001c2f9800002" "a281f93c000281f9800001" "a243f900000043f9800000"
+            "a4830100f9000000830200f9800000830300f9000000830400f9800000"))
+    ;; Duplicate & signed-zero equivalent map keys MUST REJECT in det mode (-8) matching lib/cbor.
+    (check-err-list t
+      (list (cons "a201020103" -8) (cons "a2f9000000f9800000" -8) (cons "a281f900000181f9800002" -8)
+            (cons "a2c1f9000001c1f9800002" -8)
+            (cons "a2a2f9000000f93c000100a2f93c0001f980000000" -8)
+            (cons "a2a2f9000001f938000201a2f9380002f980000102" -8)
+            (cons "a2a100f9000000a100f9800000" -8) (cons "a3f9000000f93c0001f9800002" -8)))
+    ;; Malformed wire rejected in BOTH deterministic and non-deterministic modes.
+    (check-err-list nil
+      (list (cons "1c" -3) (cons "1d" -3) (cons "1e" -3) (cons "fc" -3) (cons "fd" -3) (cons "fe" -3)
+            (cons "1f" -4) (cons "3f" -4) (cons "df" -4) (cons "ff" -4)
+            (cons "81ff" -4) (cons "bf01ff" -4) (cons "bf6161ff" -4) (cons "9fc0ff" -4)
+            (cons "f800" -6) (cons "f818" -6) (cons "f81f" -6)
+            (cons "62c080" -7) (cons "62c1bf" -7) (cons "63e08080" -7) (cons "63eda080" -7)
+            (cons "64f0808080" -7) (cons "64f4908080" -7) (cons "6180" -7) (cons "61ff" -7)
+            (cons "5f6161ff" -9) (cons "7f40ff" -9) (cons "5f5fffff" -4) (cons "7f62c080ff" -7)
+            (cons "18" -1) (cons "1901" -1) (cons "4201" -1) (cons "8201" -1)
+            (cons "9a7fffffff" -1) (cons "a101" -1) (cons "0102" -1)
+            (cons "a2a2f9000000f93c000100a2f93c0001f9800000" -1)))))
+
+(def- fill-rep ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-rep (u8-vec-set out i b) (fx+ i 1) n b)))
+
+(def- test-budgets-and-prefix () -> bool
+  (let* ((deep-arr (u8-vec-set (fill-rep (u8-vec-make 66 0) 0 65 129) 65 0))
+         (deep-tag (u8-vec-set (fill-rep (u8-vec-make 66 0) 0 65 192) 65 0))
+         (seq (u8-hex "010203"))
+         (arr3 (u8-hex "83010203")))
+    (and (fx= (cc/cbor-validate (u8-vec-make 0 0) 0 0 64 1000 t t) -1)
+         (fx= (cc/cbor-validate deep-arr 0 66 64 1000 t t) -2)
+         (fx= (cc/cbor-validate deep-arr 0 66 65 1000 t t) 66)
+         (fx= (cc/cbor-validate deep-tag 0 66 64 1000 t t) -2)
+         (fx= (cc/cbor-validate deep-tag 0 66 65 1000 t t) 66)
+         (fx= (cc/cbor-validate arr3 0 4 64 3 t t) -2)
+         (fx= (cc/cbor-validate arr3 0 4 64 4 t t) 4)
+         (fx= (cc/cbor-validate seq 0 3 64 100 t t) -1)
+         (fx= (cc/cbor-validate seq 0 3 64 100 t nil) 1)
+         (fx= (cc/cbor-validate seq 1 2 64 100 t nil) 2)
+         (fx= (cc/cbor-validate seq 2 1 64 100 t t) 3)
+         ;; Negative/OOB bounds, huge max-depth, empty stack, and det MT 7 head regressions.
+         (let ((b1 (u8-hex "ff")))
+           (and (not (cc/cbor-valid? b1 0 -1 1 1 t)) (not (cc/cbor-valid? b1 -1 0 1 1 t))
+                (not (cc/cbor-valid? b1 5 -6 1 1 t))
+                (fx= (cc/cbor-stack-len 0) -1) (fx= (cc/cbor-stack-len 129) -1)
+                (fx= (cc/cbor-stack-len 576460752303423488) -1)
+                (fx= (cc/cbor-validate seq 0 1 576460752303423488 10 t t) -1)
+                (fx= (cc/cbor-validate-with-stack seq 0 1 1 10 t t (i64-vec-make 0 0)) -1)
+                (fx= (cc/cborheadres-next (cc/cbor-decode-head (u8-hex "f800") 0 2 t)) -6)
+                (fx= (cc/cborheadres-next (cc/cbor-decode-head (u8-hex "f97e01") 0 3 t)) -5)
+                (fx= (cc/cborheadres-next (cc/cbor-decode-head (u8-hex "fa3f800000") 0 5 t)) -5)
+                (fx= (cc/cborheadres-next (cc/cbor-decode-head (u8-hex "fb3ff0000000000000") 0 9 t)) -5))))))
+
+(def- test-encoders-and-reuse-stack () -> bool
+  (let* ((src-ok (u8-hex "68656c6c6f"))
+         (src-bad (u8-hex "eda080"))
+         ((o0 !u8-vec) (u8-vec-make 32 0))
+         ((o1 !u8-vec) (cc/cbor-encode-map-hdr o0 0 2))
+         ((o2 !u8-vec) (cc/cbor-encode-uint o1 1 1))
+         ((o3 !u8-vec) (cc/cbor-encode-nint o2 2 -100))
+         ((o4 !u8-vec) (cc/cbor-encode-text o3 4 src-ok 0 5))
+         ((o5 !u8-vec) (cc/cbor-encode-array-hdr o4 10 2))
+         ((o6 !u8-vec) (cc/cbor-encode-bytes o5 11 src-ok 0 3))
+         ((o7 !u8-vec) (cc/cbor-encode-tag-hdr o6 15 1))
+         (o8 (cc/cbor-encode-simple o7 16 21))
+         ;; Fail-closed invalid UTF-8 text and reserved simple 24..31 leave buffer untouched.
+         (bad-t (cc/cbor-encode-text (u8-vec-make 8 204) 0 src-bad 0 3))
+         (bad-s (cc/cbor-encode-simple (u8-vec-make 4 204) 0 24))
+         ;; Head encode/decode round-trip across 1/2/3/5/9-byte boundaries.
+         (hb (cc/cbor-encode-head (u8-vec-make 16 0) 0 0 1 42))
+         (hr (cc/cbor-decode-head hb 0 16 t))
+         ;; Zero-alloc stack reuse across two validations.
+         ((stk0 !i64-vec) (i64-vec-make (cc/cbor-stack-len 32) 0))
+         ((stk1 !i64-vec) (cc/cbor-validate-into o8 0 17 32 100 t t stk0))
+         (r1 (i64-vec-ref stk1 0))
+         ((stk2 !i64-vec) (cc/cbor-validate-into hb 0 9 32 100 t t stk1))
+         (r2 (i64-vec-ref stk2 0)))
+    (and (fx= r1 17) (fx= r2 9)
+         (fx= (cc/cborheadres-mt hr) 0) (fx= (cc/cborheadres-ai hr) 27)
+         (fx= (cc/cborheadres-hi hr) 1) (fx= (cc/cborheadres-lo hr) 42)
+         (fx= (cc/cborheadres-next hr) 9)
+         (fx= (u8-vec-ref bad-t 0) 204) (fx= (u8-vec-ref bad-s 0) 204)
+         (match (cc/cbor-encode-head-checked (u8-vec-make 16 0) 0 0 1 42) ((res/Ok pr) (fx= (cdr pr) 9)) (_ nil))
+         (match (cc/cbor-encode-head-checked (u8-vec-make 4 0) 0 0 1 42) ((res/Err e) (fx= e -1)) (_ nil))
+         (match (cc/cbor-encode-text-checked (u8-vec-make 8 0) 0 src-ok 0 5) ((res/Ok pr) (fx= (cdr pr) 6)) (_ nil))
+         (match (cc/cbor-encode-text-checked (u8-vec-make 8 0) 0 src-bad 0 3) ((res/Err e) (fx= e -7)) (_ nil))
+         (match (cc/cbor-encode-simple-checked (u8-vec-make 4 0) 0 32) ((res/Ok pr) (fx= (cdr pr) 2)) (_ nil))
+         (match (cc/cbor-encode-simple-checked (u8-vec-make 4 0) 0 24) ((res/Err e) (fx= e -6)) (_ nil))
+         (res/ok-p (cb/cbor-decode-deterministic (bytes-from-tvec o8 0 17))))))
+
+(def- put4 ((out !u8-vec) (p i64) (a i64) (b i64) (c i64) (d i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out p a) (fx+ p 1) b) (fx+ p 2) c) (fx+ p 3) d))
+
+(def- fill-u8-kv ((out !u8-vec) (wp i64) (i i64) (n i64)) -> !u8-vec
+  (cond ((fx>= i n) out)
+        ((fx< i 24) (fill-u8-kv (u8-vec-set (u8-vec-set out wp i) (fx+ wp 1) 0) (fx+ wp 2) (fx+ i 1) n))
+        (t (fill-u8-kv (u8-vec-set (u8-vec-set (u8-vec-set out wp 24) (fx+ wp 1) i) (fx+ wp 2) 0) (fx+ wp 3) (fx+ i 1) n))))
+
+(def- fill-alt-sz ((out !u8-vec) (wp i64) (i i64) (k i64)) -> !u8-vec
+  (if (fx>= i k) out
+    (let* ((v (fx+ 256 i)) ((o1 !u8-vec) (put4 out wp 130 25 (fx/ v 256) (fxmod v 256))))
+      (fill-alt-sz (put4 o1 (fx+ wp 4) 249 (if (fx= (fxmod i 2) 0) 0 128) 0 0) (fx+ wp 8) (fx+ i 1) k))))
+
+(def- fill-nest ((out !u8-vec) (wp i64) (d i64) (is-key bool)) -> !u8-vec
+  (if (fx<= d 0) out
+    (let* (((o1 !u8-vec) (put4 out wp 162 129 249 128))
+           ((o2 !u8-vec) (put4 o1 (fx+ wp 4) 0 0 (if is-key 130 249) (if is-key 249 0))))
+      (fill-nest (if is-key (u8-vec-set (u8-vec-set o2 (fx+ wp 8) 0) (fx+ wp 9) 0) (u8-vec-set o2 (fx+ wp 8) 0))
+                 (fx+ wp (if is-key 10 9)) (fx- d 1) is-key))))
+
+(def- fill-vf ((out !u8-vec) (i i64) (d i64)) -> !u8-vec
+  (if (fx>= i d) out
+    (fill-vf (put4 (u8-vec-set (put4 out (fx* i 5) 162 129 249 128) (fx+ (fx* i 5) 4) 0)
+                   (fx+ (fx+ (fx* d 5) 1) (fx* i 4)) 249 0 0 0) (fx+ i 1) d)))
+
+(def- test-sz-stack-and-scaling () -> bool
+  (let* ((el 550) (tot 1115)
+         ;; 192-entry depth-2 inner maps (valid 1115B & duplicate -8) -- Wasm32 --wasm-no-tail-call safe.
+         ((w0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make tot 0) 0 162) 1 184) 2 192))
+         ((w1 !u8-vec) (fill-u8-kv (put4 w0 3 0 249 0 0) 7 1 192))
+         ((w2 !u8-vec) (fill-u8-kv (u8-vec-set (u8-vec-set w1 558 184) 559 192) 560 1 192))
+         (m192-ok (put4 w2 (fx+ 560 el) 249 128 0 0))
+         ((d0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make tot 0) 0 162) 1 184) 2 192))
+         ((d1 !u8-vec) (put4 (fill-u8-kv d0 3 1 192) (fx+ 3 el) 249 0 0 0))
+         ((d2 !u8-vec) (fill-u8-kv (u8-vec-set (u8-vec-set d1 558 184) 559 192) 560 1 192))
+         (m192-dup (put4 d2 (fx+ 560 el) 249 128 0 0))
+         ;; 96-deep nested singleton arrays with signed-zero keys (valid 200B & duplicate -8).
+         ((a0 !u8-vec) (put4 (fill-rep (u8-vec-set (u8-vec-make 200 0) 0 162) 1 97 129) 97 249 0 0 0))
+         (a96-ok (put4 (fill-rep a0 101 196 129) 196 249 128 0 0))
+         ((b0 !u8-vec) (put4 (fill-rep (u8-vec-set (u8-vec-make 201 0) 0 162) 1 97 129) 97 249 0 0 0))
+         (a96-dup (put4 (fill-rep b0 101 197 129) 197 249 128 0 0))
+         ;; 1,024-key map + 9-item large-bstr map (524KB, Wasm32 safe) + 127-deep val map + 63-deep key budget guard.
+         (m1024 (fill-alt-sz (cc/cbor-encode-map-hdr (u8-vec-make 8195 0) 0 1024) 3 0 1024))
+         ((h0 !u8-vec) (put4 (u8-vec-set (u8-vec-make 524309 65) 0 162) 1 130 249 0 0))
+         ((h1 !u8-vec) (put4 (u8-vec-set (put4 h0 5 90 0 4 0) 9 0) 262154 0 130 249 128))
+         (h1-dup (u8-vec-set (put4 (put4 h1 262158 0 90 0 4) 262162 0 0 65 65) 524308 1))
+         (m127 (cc/cbor-encode-array-hdr (fill-nest (u8-vec-make 5242 0) 0 127 nil) 1143 4096))
+         (m63k (cc/cbor-encode-array-hdr (fill-nest (u8-vec-make 4792 0) 0 63 t) 630 4096)))
+    (and (fx= (cc/cbor-validate m192-ok 0 tot 128 10000 t t) tot) (fx= (cc/cbor-validate m192-dup 0 tot 128 10000 t t) -8)
+         (fx= (cc/cbor-validate a96-ok 0 200 128 10000 t t) 200) (fx= (cc/cbor-validate a96-dup 0 201 128 10000 t t) -8)
+         (fx= (cc/cbor-validate m1024 0 8195 64 10000 t t) 8195) (fx= (cc/cbor-validate h1-dup 0 524309 64 1000 t t) -8)
+         (fx= (cc/cbor-validate m127 0 5242 128 10000 t t) 5242) (fx= (cc/cbor-validate m63k 0 4792 128 10000 t t) -2)
+         (fx= (cc/cbor-validate (fill-vf (u8-vec-make 55 0) 0 6) 0 55 128 10000 t t) 55)
+         (fx= (cc/cbor-validate (fill-vf (u8-vec-make 568 0) 0 63) 0 568 128 10000 t t) -2))))
+
+(def main () -> str
+  (if (and (test-rfc8949-appendix-a) (test-nondet-and-negatives) (test-budgets-and-prefix)
+           (test-encoders-and-reuse-stack) (test-sz-stack-and-scaling))
+    "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED"
+    "CBOR_CHECKED_FAIL"))

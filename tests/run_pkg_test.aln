@@ -2709,7 +2709,15 @@
     (run-modes repo-dir alien "cbor 100k round trips, bridge budgets and resource caps" "tests/cbor_scale_test.aln"
       (list "--strict-types" "--caps" "io,exec,fs-ro") "CBOR_SCALE_OK" (list 'o1 'o2))
     (run-modes repo-dir alien "cbor legacy wide, nested, diagnostic and hex guards" "tests/cbor_bomb_time.aln"
-      (list "--strict-types" "--caps" "io") "CBOR_BOMB_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "CBOR_BOMB_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "cbor_checked --strict-types --caps none" "tests/cbor_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "cbor_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/cbor_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "cbor_checked" "tests/cbor_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "cbor_checked" "tests/cbor_checked_test.aln")))
 
 ;; Section msgpack: strict zero-capability conformance on x64/AArch64/Wasm32 and native throughput and rejection gates.
 (def run-msgpack ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -2846,7 +2854,7 @@
 ;; Section protobuf: zero-caps compile check of protobuf, its pure and conformance suites in every mode and on
 ;; AArch64, the depth, length-prefix, packed-element and exact 64 MiB cap bomb timings, the length-delimited encode DoS
 ;; timings and the per-case peak live heap bound.
-(def run-protobuf (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-protobuf (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "protobuf compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/protobuf.aln"
@@ -2864,7 +2872,15 @@
       "tests/protobuf_dos_time.aln" (list "--strict-types" "--caps" "io") "PB_DOS_OK" (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "protobuf_mem" "tests/protobuf_mem_test.aln"
       (list "--strict-types" "--caps" "none") (protobuf-mem-cases) "PB_MEM_OK" (mem-limits 100663296 3221225472 0)
-      (list 'o1 'o2))))
+      (list 'o1 'o2))
+    (run-modes repo-dir alien "proto_checked --strict-types --caps none" "tests/proto_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "PROTO_CHECKED_OK proto2+proto3+diff ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "proto_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/proto_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "proto_checked" "tests/proto_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "proto_checked" "tests/proto_checked_test.aln")))
 
 ;; Section dns: zero-caps compile check of dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.

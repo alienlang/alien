@@ -1,0 +1,185 @@
+;;; tests/proto_checked_test.aln -- Compact conformance, Protobuf v2/v3 wire, malformed
+;;; rejection, and differential parity suite for lib/proto_checked.aln vs lib/protobuf_wire.aln
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import proto_checked :as pc)
+(import protobuf_wire :as pw)
+
+(def- hex-nib ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1)))
+
+(def- hex-fill ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let ((b (fx+ (fx* (hex-nib (byte s (fx* i 2))) 16) (hex-nib (byte s (fx+ (fx* i 2) 1))))))
+      (hex-fill s (u8-vec-set out i b) (fx+ i 1) n))))
+
+(def- u8-hex ((s str)) -> u8-vec
+  (let ((n (fx/ (len s) 2))) (hex-fill s (u8-vec-make n 0) 0 n)))
+
+(def- check-varint-one ((hi i64) (lo i64)) -> bool
+  (let* ((sz (pc/proto-varint-size hi lo))
+         (buf (pc/proto-encode-varint64 (u8-vec-make 12 204) 1 hi lo))
+         (r (pc/proto-scan-varint buf 1 12 t))
+         (sk (pc/proto-scan-varint-skip buf 1 12 t))
+         (s (bytes-from-tvec buf 0 12)))
+    (and (fx>= sz 1) (fx<= sz 10)
+         (fx= (u8-vec-ref buf 0) 204) (fx= (u8-vec-ref buf (fx+ 1 sz)) 204)
+         (fx= (pc/protovarintres-hi r) hi) (fx= (pc/protovarintres-lo r) lo)
+         (fx= (pc/protovarintres-next r) (fx+ 1 sz)) (fx= sk (fx+ 1 sz))
+         (bind ((wh i64) (wl i64) (wn i64)) (pw/rd-varint s 1 12)
+           (and (fx= wh hi) (fx= wl lo) (fx= wn (fx+ 1 sz)))))))
+
+(def- check-varint-list ((xs (list (pair i64 i64)))) -> bool
+  (cond
+    ((null xs) t)
+    ((check-varint-one (car (car xs)) (cdr (car xs)))
+     (check-varint-list (cdr xs)))
+    (t nil)))
+
+(def- test-varints-and-zigzag () -> bool
+  (let* ((b-eof (u8-hex "80"))
+         (b-11 (u8-hex "8080808080808080808000"))
+         (b-b9 (u8-hex "80808080808080808002"))
+         (b-ov (u8-hex "8000"))
+         (b-max (u8-hex "ffffffffffffffffff01"))
+         (rmax (pc/proto-scan-varint b-max 0 10 t)))
+    (and
+      (check-varint-list
+        (list (cons 0 0) (cons 0 1) (cons 0 127) (cons 0 128) (cons 0 16383) (cons 0 16384)
+              (cons 0 2097151) (cons 0 2097152) (cons 0 268435455) (cons 0 268435456)
+              (cons 0 4294967295) (cons 1 0) (cons 7 4294967295) (cons 8 0)
+              (cons 2147483647 4294967295) (cons 2147483648 0) (cons 4294967295 4294967295)))
+      (fx= (pc/protovarintres-hi rmax) 4294967295)
+      (fx= (pc/protovarintres-lo rmax) 4294967295)
+      (fx= (pc/protovarintres-next rmax) 10)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint (u8-vec-make 0 0) 0 0 t)) -2)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint b-eof 0 1 t)) -2)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint b-11 0 11 nil)) -3)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint b-b9 0 10 nil)) -4)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint b-ov 0 2 t)) -10)
+      (fx= (pc/protovarintres-next (pc/proto-scan-varint b-ov 0 2 nil)) 2)
+      ;; ZigZag64 61-bit boundary, fail-closed overflow, checked decode & full 64-bit limb round-trips.
+      (fx= (pc/proto-encode-zigzag64 0) 0) (fx= (pc/proto-encode-zigzag64 -1) 1)
+      (fx= (pc/proto-encode-zigzag64 1) 2) (fx= (pc/proto-encode-zigzag64 -2) 3)
+      (match (pc/proto-decode-zigzag64-checked (pc/proto-encode-zigzag64 -576460752303423488))
+        ((res/Ok v) (fx= v -576460752303423488)) (_ nil))
+      (match (pc/proto-decode-zigzag64-checked (pc/proto-encode-zigzag64 576460752303423487))
+        ((res/Ok v) (fx= v 576460752303423487)) (_ nil))
+      (fx= (pc/proto-encode-zigzag64 -576460752303423489) -1)
+      (fx= (pc/proto-encode-zigzag64 576460752303423488) -1)
+      (fx= (pc/proto-encode-zigzag64 1152921504606846975) -1)
+      (fx= (pc/proto-encode-zigzag64 -1152921504606846976) -1)
+      (match (pc/proto-decode-zigzag64-checked -1) ((res/Err e) (fx= e -1)) (_ nil))
+      (match (pc/proto-decode-zigzag64-checked -1152921504606846976) ((res/Err e) (fx= e -1)) (_ nil))
+      (match (pc/proto-decode-zigzag64-checked 0) ((res/Ok v) (fx= v 0)) (_ nil))
+      (match (pc/proto-decode-zigzag64-checked 1152921504606846975)
+        ((res/Ok v) (fx= v -576460752303423488)) (_ nil))
+      ;; Full 64-bit (hi, lo) limb ZigZag64 across INT64_MIN (0x80000000,0) & INT64_MAX (0x7fffffff,0xffffffff).
+      (let* ((eh1 (pc/proto-encode-zigzag64-hi 2147483648 0)) (el1 (pc/proto-encode-zigzag64-lo 2147483648 0))
+             (eh2 (pc/proto-encode-zigzag64-hi 2147483647 4294967295)) (el2 (pc/proto-encode-zigzag64-lo 2147483647 4294967295)))
+        (and (fx= eh1 4294967295) (fx= el1 4294967295)
+             (fx= (pc/proto-decode-zigzag64-hi eh1 el1) 2147483648) (fx= (pc/proto-decode-zigzag64-lo eh1 el1) 0)
+             (fx= eh2 4294967295) (fx= el2 4294967294)
+             (fx= (pc/proto-decode-zigzag64-hi eh2 el2) 2147483647) (fx= (pc/proto-decode-zigzag64-lo eh2 el2) 4294967295)
+             (fx= (pc/proto-encode-zigzag64-hi -1 0) -1) (fx= (pc/proto-decode-zigzag64-lo 0 4294967296) -1))))))
+
+(def- check-tag-one ((fld i64) (wt i64)) -> bool
+  (let* ((sz (pc/proto-tag-size fld wt t))
+         (buf (pc/proto-encode-tag (u8-vec-make 8 0) 0 fld wt t))
+         (r (pc/proto-scan-tag buf 0 8 t t))
+         (s (bytes-from-tvec buf 0 8)))
+    (and (fx>= sz 1) (fx<= sz 5)
+         (fx= (pc/prototagres-field r) fld) (fx= (pc/prototagres-wire r) wt)
+         (fx= (pc/prototagres-next r) sz)
+         (bind ((wf i64) (ww i64) (wq i64)) (pw/rd-tag s 0 8)
+           (and (fx= wf fld) (fx= ww wt) (fx= wq sz))))))
+
+(def- test-tags-and-packed () -> bool
+  (let* ((t-f0 (u8-hex "00")) (t-res (u8-hex "c0a309")) (t-w6 (u8-hex "0e")) (t-w7 (u8-hex "0f"))
+         (t-big (u8-hex "f8ffffff10")) (t-6b (u8-hex "888080808000"))
+         (pv-ok (u8-hex "00017f8001ffffffffffffffffff01"))
+         (pv-bad (u8-hex "0180"))
+         (u8-ok (u8-hex "68656c6c6fc3bcf090859100"))
+         (u8-bad (u8-hex "eda080")))
+    (and (check-tag-one 1 0) (check-tag-one 15 2) (check-tag-one 16 1)
+         (check-tag-one 18999 5) (check-tag-one 20000 0) (check-tag-one 536870911 2)
+         (fx= (pc/proto-tag-size 0 0 t) 0) (fx= (pc/proto-tag-size 19000 0 t) 0)
+         (fx= (pc/proto-tag-size 536870912 0 t) 0) (fx= (pc/proto-tag-size 1 6 t) 0)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-f0 0 1 t t)) -5)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-res 0 3 t t)) -6)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-res 0 3 t nil)) 3)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-w6 0 1 t t)) -8)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-w7 0 1 t t)) -8)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-big 0 5 nil t)) -5)
+         (fx= (pc/prototagres-next (pc/proto-scan-tag t-6b 0 6 nil t)) -5)
+         (fx= (pc/proto-validate-packed-varint pv-ok 0 (u8-vec-len pv-ok) 10 t) 5)
+         (fx= (pc/proto-validate-packed-varint pv-ok 0 (u8-vec-len pv-ok) 5 t) 5)
+         (fx= (pc/proto-validate-packed-varint pv-ok 0 (u8-vec-len pv-ok) 4 t) -9)
+         (fx= (pc/proto-validate-packed-varint pv-bad 0 2 10 t) -2)
+         (fx= (pc/proto-validate-packed-fixed32 (u8-vec-make 12 0) 0 12) 3)
+         (fx= (pc/proto-validate-packed-fixed32 (u8-vec-make 10 0) 0 10) -2)
+         (fx= (pc/proto-validate-packed-fixed64 (u8-vec-make 16 0) 0 16) 2)
+         (fx= (pc/proto-validate-packed-fixed64 (u8-vec-make 12 0) 0 12) -2)
+         (pc/proto-validate-utf8 u8-ok 0 (u8-vec-len u8-ok))
+         (not (pc/proto-validate-utf8 u8-bad 0 3)))))
+
+(def- check-msg-errs ((allow-grp bool) (xs (list (pair str i64)))) -> bool
+  (if (null xs) t
+    (let* ((v (u8-hex (car (car xs)))) (want (cdr (car xs))) (n (u8-vec-len v))
+           (r (pc/proto-validate-message v 0 n 100 1024 16 t t allow-grp)))
+      (if (fx= r want) (check-msg-errs allow-grp (cdr xs)) nil))))
+
+(def- test-messages-groups-and-encoders () -> bool
+  (let* (;; Multi-field message: f1:varint=150, f2:len="abc", f3:i64, f4:i32
+         (msg (u8-hex "08960112036162631901020304050607082501020304"))
+         (mlen (u8-vec-len msg))
+         ;; Balanced nested v2 group: f1 SGROUP, f2 SGROUP, f3 varint=1, f2 EGROUP, f1 EGROUP
+         (grp-ok (u8-hex "0b131801140c"))
+         ;; Encode LEN field containing nested submessage and validate both outer + inner!
+         (pay (u8-hex "0801"))
+         (eb (pc/proto-encode-len-field (u8-vec-make 8 0) 0 2 pay 0 2 t))
+         ((stk !i64-vec) (i64-vec-make 19 0)))
+    (and (pc/proto-valid? (u8-vec-make 0 0) 0 0 100 1024 t)
+         (pc/proto-valid? msg 0 mlen 100 1024 t)
+         (res/ok-p (pc/proto-validate-checked msg 0 mlen 100 1024 16 t t nil))
+         (fx= (pc/proto-validate-message msg 0 mlen 3 1024 16 t t nil) -9)
+         (fx= (pc/proto-validate-message msg 0 mlen 100 10 16 t t nil) -9)
+         ;; Group acceptance in v2 mode vs rejection in strict proto3 mode.
+         (fx= (pc/proto-validate-message grp-ok 0 6 100 1024 16 t t nil) -7)
+         (fx= (pc/proto-validate-message grp-ok 0 6 100 1024 16 t t t) 6)
+         (fx= (pc/proto-validate-message-with-stack grp-ok 0 6 100 1024 16 t t t stk) 6)
+         (fx= (pc/proto-validate-message grp-ok 0 6 100 1024 1 t t t) -7)
+         ;; Encoded LEN field valid outer (4B) and inner submessage at [2..4), plus checked encoders & neg bounds.
+         (pc/proto-valid? eb 0 4 10 64 t)
+         (pc/proto-valid? eb 2 2 10 64 t)
+         (not (pc/proto-valid? msg 0 -1 10 64 t))
+         (not (pc/proto-valid? msg -1 0 10 64 t))
+         (not (pc/proto-valid? msg 5 -6 10 64 t))
+         (match (pc/proto-encode-varint64-checked (u8-vec-make 12 0) 0 4294967295 4294967295) ((res/Ok pr) (fx= (cdr pr) 10)) (_ nil))
+         (match (pc/proto-encode-varint64-checked (u8-vec-make 4 0) 0 4294967295 4294967295) ((res/Err e) (fx= e -1)) (_ nil))
+         (match (pc/proto-encode-tag-checked (u8-vec-make 8 0) 0 15 2 t) ((res/Ok pr) (fx= (cdr pr) 1)) (_ nil))
+         (match (pc/proto-encode-tag-checked (u8-vec-make 8 0) 0 19000 0 t) ((res/Err e) (fx= e -5)) (_ nil))
+         (match (pc/proto-encode-len-field-checked (u8-vec-make 8 0) 0 2 pay 0 2 t) ((res/Ok pr) (fx= (cdr pr) 4)) (_ nil))
+         (match (pc/proto-encode-len-field-checked (u8-vec-make 2 0) 0 2 pay 0 2 t) ((res/Err e) (fx= e -1)) (_ nil))
+         ;; Strict proto3 malformed negatives.
+         (check-msg-errs nil
+           (list (cons "0001" -5) (cons "c0a30901" -6) (cons "0e" -8) (cons "0f" -8)
+                 (cons "0b0c" -7) (cons "0c" -7) (cons "08" -2) (cons "088000" -10)
+                 (cons "09010203" -2) (cons "0d0102" -2) (cons "12056162" -2)
+                 (cons "088080808080808080808000" -3) (cons "0880808080808080808002" -4)))
+         ;; Legacy group malformed negatives (unmatched/mismatched/unclosed).
+         (check-msg-errs t
+           (list (cons "0c" -7) (cons "0b14" -7) (cons "0b0801" -7))))))
+
+(def main () -> str
+  (if (and (test-varints-and-zigzag)
+           (test-tags-and-packed)
+           (test-messages-groups-and-encoders))
+    "PROTO_CHECKED_OK proto2+proto3+diff ALL_TESTS_PASSED"
+    "PROTO_CHECKED_FAIL"))
