@@ -10,6 +10,7 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_test_helpers :as h)
 
 ;; Protocol/ABI integer constants: turn states & error codes.
 (def- UNINIT () -> i64 0)
@@ -119,17 +120,8 @@
 ;; 2. Pure-Alien Wasm binary mutators for audit-rejection & memory-limit tests
 ;; ---------------------------------------------------------------------------
 
-;; Read ULEB128 u32 at buf[p], returning (val . next-p).
-(def- read-uleb-loop ((buf str) (p i64) (val i64) (shift i64)) -> (pair i64 i64)
-  (let* ((b (byte buf p))
-         (nv (fxor val (fxshl (fxand b 127) shift))))
-    (if (fx= (fxand b 128) 0)
-      (cons nv (fx+ p 1))
-      (read-uleb-loop buf (fx+ p 1) nv (fx+ shift 7)))))
-
 ;; Read ULEB128 integer at buf[p].
-(def- read-uleb ((buf str) (p i64)) -> (pair i64 i64)
-  (read-uleb-loop buf p 0 0))
+(def- read-uleb ((buf str) (p i64)) -> (pair i64 i64) (h/read-uleb buf p))
 
 ;; Encode non-negative integer v as ULEB128 bytes.
 (def- enc-uleb-loop ((v i64) (sb !strbuf)) -> str
@@ -230,10 +222,7 @@
   (cat (bytes-byte 0) (self-call-args 0 arity "") (bytes-byte 16) (enc-uleb id) (bytes-byte 11)))
 ;; Invoke tests/web/slice_w_wasm_shim.mjs with JSON command array.
 (def- run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
-  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/slice_w_wasm_shim.mjs") (cat "[" (string-join cmds ",") "]")))
-         (_ (chk (fx= (at rr 0) 0) (cat "slice_w_wasm_shim failed: " (at rr 2)))) (dec (j/decode (at rr 1))))
-    (chk (eq (car dec) 'ok) "slice_w_wasm_shim invalid JSON")
-    (cdr dec)))
+  (h/run-json-shim (list node-bin "tests/web/slice_w_wasm_shim.mjs") (cat "[" (string-join cmds ",") "]") "slice_w_wasm_shim"))
 ;; Build JSON call command with optional snapshot immutability check.
 (def- c-call ((fn str) (args (vec any)) (chk-snap bool)) -> str
   (cat "{\"op\":\"call\",\"fn\":" (j/encode fn) ",\"args\":" (j/encode args) ",\"chk\":" (if chk-snap "true" "false") "}"))
@@ -869,27 +858,27 @@
     (chk-eq-i (j/jget-int ch "nestSettle" -1) (at links 0) "R2 nestSettle matches")
     (chk (and (not (j/jget-bool ch "sched1" t)) (not (j/jget-bool ch "sched2" t))) "R2 _scheduled cleared")))
 
+;; Verify AMBS v2 result entries matching (vec idx want-rc want-applied label) specs (-99 skips applied check).
+(def- chk-ambs-seq ((r (vec any)) (specs (list (vec any)))) -> bool
+  (if (null specs) t
+    (let* ((sp (car specs)) (e (at r (at sp 0))) (wa (at sp 2)) (lb (str (at sp 3))))
+      (chk-eq-i (j/jget-int e "rc" (fx+ (at sp 1) 1)) (at sp 1) lb)
+      (if (fx>= wa 0) (chk-eq-i (j/jget-int e "applied" -1) wa (cat lb " applied")) t)
+      (chk-ambs-seq r (cdr specs)))))
+
 ;; Assert AMBS v2 and VarList/gesture results returned by exercise-anim-ambs-varlist.
 (def- verify-phys-ambs-vl ((r (vec any))) -> bool
   (verify-phys-res r)
-  ;; AMBS v2 assertions + applied watermark checks (indices 32..53)
-  (chk (and (fx= (j/jget-int (at r 32) "rc" -1) 0) (fx= (j/jget-int (at r 32) "applied" -1) 1)) "AMBS 1 direct (7,10)")
-  (chk (and (fx= (j/jget-int (at r 33) "rc" 0) -29) (fx= (j/jget-int (at r 33) "applied" -1) 1)) "AMBS 2 lower-seq FULL_RESET")
-  (chk (and (fx= (j/jget-int (at r 34) "rc" 0) 2) (fx= (j/jget-int (at r 34) "applied" -1) 1)) "AMBS 3 chunk 0 of (7,12)")
-  (chk (and (fx= (j/jget-int (at r 35) "rc" 0) -29) (fx= (j/jget-int (at r 35) "applied" -1) 1)) "AMBS 4 direct (7,11) blocked")
-  (chk (and (fx= (j/jget-int (at r 36) "rc" -1) 0) (fx= (j/jget-int (at r 36) "applied" -1) 2)) "AMBS 5 complete (7,12)")
-  (chk (and (fx= (j/jget-int (at r 37) "rc" 0) 2) (fx= (j/jget-int (at r 37) "applied" -1) 2)) "AMBS 6a chunk 0 of (7,14)")
-  (chk (and (fx= (j/jget-int (at r 38) "rc" -1) 0) (fx= (j/jget-int (at r 38) "applied" -1) 3)) "AMBS 6 direct (7,15) wins")
-  (chk (and (fx= (j/jget-int (at r 39) "rc" 0) -29) (fx= (j/jget-int (at r 39) "applied" -1) 3)) "AMBS 6b (7,14) invalidated")
-  (chk (and (fx= (j/jget-int (at r 40) "rc" 0) -1) (fx= (j/jget-int (at r 40) "applied" -1) 3)) "AMBS 7 header mismatch")
-  (chk (and (fx= (j/jget-int (at r 41) "rc" 0) -1) (fx= (j/jget-int (at r 41) "applied" -1) 3)) "AMBS 8 reconciler fail keeps watermark")
-  (chk (and (fx= (j/jget-int (at r 42) "rc" -1) 0) (fx= (j/jget-int (at r 42) "applied" -1) 4)) "AMBS 9 epoch 8 FULL_RESET")
-  (chk (and (fx= (j/jget-int (at r 43) "rc" 0) -29) (fx= (j/jget-int (at r 43) "applied" -1) 4)) "AMBS 9b delayed (7,18) blocked")
-  (chk (and (fx= (j/jget-int (at r 44) "rc" 0) -29) (fx= (j/jget-int (at r 45) "rc" 0) -29)
-            (fx= (j/jget-int (at r 46) "rc" 0) -29)) "AMBS 10 direct/uncompleted commit fail closed")
-  (chk (and (fx= (j/jget-int (at r 47) "rc" 0) 2) (fx= (j/jget-int (at r 48) "rc" 0) -29)
-            (fx= (j/jget-int (at r 48) "applied" -1) 4)) "AMBS 11 stale continuation blocked")
-  (chk (and (fx= (j/jget-int (at r 49) "rc" -1) 0) (fx= (j/jget-int (at r 49) "applied" -1) 5)) "AMBS 11b active (8,2) completes")
+  (chk-ambs-seq r (list
+    (vec 32 0 1 "AMBS 1 direct (7,10)") (vec 33 -29 1 "AMBS 2 lower-seq FULL_RESET")
+    (vec 34 2 1 "AMBS 3 chunk 0 of (7,12)") (vec 35 -29 1 "AMBS 4 direct (7,11) blocked")
+    (vec 36 0 2 "AMBS 5 complete (7,12)") (vec 37 2 2 "AMBS 6a chunk 0 of (7,14)")
+    (vec 38 0 3 "AMBS 6 direct (7,15) wins") (vec 39 -29 3 "AMBS 6b (7,14) invalidated")
+    (vec 40 -1 3 "AMBS 7 header mismatch") (vec 41 -1 3 "AMBS 8 reconciler fail keeps watermark")
+    (vec 42 0 4 "AMBS 9 epoch 8 FULL_RESET") (vec 43 -29 4 "AMBS 9b delayed (7,18) blocked")
+    (vec 44 -29 -99 "AMBS 10a") (vec 45 -29 -99 "AMBS 10b") (vec 46 -29 -99 "AMBS 10c")
+    (vec 47 2 -99 "AMBS 11a") (vec 48 -29 4 "AMBS 11 stale continuation blocked")
+    (vec 49 0 5 "AMBS 11b active (8,2) completes")))
   (chk-eq-i (j/jget-int (at r 51) "reenterRc" 0) -21 "AMBS 12 self re-entrancy -> -21")
   (chk-eq-i (j/jget-int (at r 53) "reenterRc" 0) -21 "AMBS 13 cross-object re-entrancy -> -21")
   ;; VarList + sticky + gestures (indices 54..75)
@@ -1168,8 +1157,7 @@
 
 ;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 C11 parity checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((override (sh/getenv "NODE_BIN"))
-         (node-bin (if (null override) (sh/which "node") override)))
+  (let ((node-bin (h/resolve-node-bin nil)))
     (if (null node-bin)
       (progn (print "[SKIP] slice_w_wasm_test: node not found") 0)
       (sh/with-temp-dir "alien-slice-w"

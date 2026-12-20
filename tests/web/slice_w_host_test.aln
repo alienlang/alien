@@ -12,6 +12,7 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_test_helpers :as h)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Section 1: All 87 golden_ui_v1_vectors.json checks (9 tests)
@@ -137,25 +138,6 @@
   (if (fx>= i (len xs)) n
     (progn (w/chk (eq (eq (at ures i) (j/json-true)) (j/jget-bool (at xs i) "accept" nil)) (cat "https_url " (j/jget-str (at xs i) "url" "")))
            (check-url-loop xs ures (fx+ i 1) (fx+ n 1)))))
-;; Convert string list to JSON vec.
-(def- slist-to-vec ((xs (list str)) (acc (vec any))) -> (vec any)
-  (if (null xs) acc (slist-to-vec (cdr xs) (vec-push acc (car xs)))))
-;; Assert every element in JSON vector xs is JSON null.
-(def- chk-all-null ((xs (vec any)) (i i64) (label str)) -> bool
-  (if (fx>= i (len xs)) t (progn (w/chk (j/json-null-p (at xs i)) (cat label "[" (str i) "]")) (chk-all-null xs (fx+ i 1) label))))
-;; Assert every boolean element in JSON vector xs equals want.
-(def- chk-all-bool ((xs (vec any)) (want bool) (i i64) (label str)) -> bool
-  (if (fx>= i (len xs)) t (progn (w/chk (eq (eq (at xs i) (j/json-true)) want) (cat label "[" (str i) "]")) (chk-all-bool xs want (fx+ i 1) label))))
-;; Assert every integer element in JSON vector xs matches list wants.
-(def- chk-ivec ((xs (vec any)) (wants (list i64)) (i i64) (label str)) -> bool
-  (cond ((null wants) (w/chk-eq-i i (len xs) (cat label " len")))
-        ((fx>= i (len xs)) (w/chk nil (cat label " short")))
-        (t (w/chk-eq-i (at xs i) (car wants) (cat label "[" (str i) "]")) (chk-ivec xs (cdr wants) (fx+ i 1) label))))
-;; Assert every string element in JSON vector xs matches list wants.
-(def- chk-svec ((xs (vec any)) (wants (list str)) (i i64) (label str)) -> bool
-  (cond ((null wants) (w/chk-eq-i i (len xs) (cat label " len")))
-        ((fx>= i (len xs)) (w/chk nil (cat label " short")))
-        (t (w/chk-eq-s (str (at xs i)) (car wants) (cat label "[" (str i) "]")) (chk-svec xs (cdr wants) (fx+ i 1) label))))
 ;; Find first record with matching kind in flat record vector rs, or empty map.
 (def- find-rec-kind ((rs (vec any)) (k i64) (i i64)) -> any
   (cond ((fx>= i (len rs)) (map)) ((fx= (j/jget-int (at rs i) "kind" -1) k) (at rs i)) (t (find-rec-kind rs k (fx+ i 1)))))
@@ -184,7 +166,7 @@
          (dx (f64* (f64- lx (f64/ fw 2.0)) s-f)) (dy (f64* (f64- ly (f64/ fh 2.0)) s-f))
          (gx (f64+ (f64+ (f64/ fw 2.0) (f64/ tx 16.0)) (f64- (f64* dx (mp/cos rad)) (f64* dy (mp/sin rad)))))
          (gy (f64+ (f64+ (f64/ fh 2.0) (f64/ ty 16.0)) (f64+ (f64* dx (mp/sin rad)) (f64* dy (mp/cos rad)))))
-         (cmds (append (list (cat "{\"op\":\"am_ids\",\"ks\":" (j/encode (slist-to-vec all-id-ks (vec))) "}")
+         (cmds (append (list (cat "{\"op\":\"am_ids\",\"ks\":" (j/encode (h/slist-to-vec all-id-ks (vec))) "}")
                              (cat "{\"op\":\"trs\",\"invArgs\":" (j/encode (vec fw fh tx ty rot sc gx gy)) ",\"cssArgs\":" (j/encode (vec tx ty rot sc)) "}"))
                        (append (rgba-cmds rgbas 0 nil) (append (amev-vec-cmds amevs 0 nil) (extra-golden-cmds nats svcs urls)))))
          (res (w/run-shim node-bin cmds)) (id-map (at res 0))
@@ -278,10 +260,6 @@
 ;; 3. Section 3: Host 4-phase transaction, breaker, Phase 2 ACK, poisoning (21 tests)
 ;; ---------------------------------------------------------------------------
 
-;; Count calls matching name in calls JSON string vector.
-(def- count-calls ((cs (vec any)) (nm str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len cs)) acc (count-calls cs nm (fx+ i 1) (if (equal (str (at cs i)) nm) (fx+ acc 1) acc))))
-
 ;; Flatten all batch record lists into one vector for easy event-kind assertions.
 (def- flat-recs ((bs (vec any)) (i i64) (acc (vec any))) -> (vec any)
   (if (fx>= i (len bs))
@@ -309,10 +287,6 @@
     ((fx>= i (len rs)) (map))
     ((and (fx= (j/jget-int (at rs i) "kind" -1) k) (fx= (j/jget-int (at rs i) "arg1" -999999) a1)) (at rs i))
     (t (find-rec-kind-arg1 rs k a1 (fx+ i 1)))))
-
-;; Return true if JSON string vector xs contains exact string needle.
-(def- jvec-has ((xs (vec any)) (needle str) (i i64)) -> bool
-  (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has xs needle (fx+ i 1)))))
 
 ;; Unpack signed 16-bit panVx from packed uint32 arg1 (high 16 bits).
 (def- pan-vx-s16 ((a1 i64)) -> i64
@@ -365,23 +339,14 @@
 
 ;; Assert full boot snapshot (prof, VIEWPORT record, element 2 layout/text styles, applied, hasTree).
 (def- verify-boot-snap ((s2 any)) -> bool
-  (let* ((el2 (j/jget-map (j/jget-map s2 "els" (map)) "2" (map)))
-         (st2 (j/jget-map el2 "style" (map)))
+  (let* ((el2 (el-of s2 "2")) (st2 (el-st s2 "2"))
          (vp (at (j/jget-vec (at (j/jget-vec s2 "batches" (vec)) 0) "recs" (vec)) 0)))
-    (chk-ivec (j/jget-vec s2 "prof" (vec)) (list 2 63 1) 0 "boot prof")
-    (w/chk-eq-i (j/jget-int vp "kind" -1) 1 "boot VIEWPORT kind")
-    (w/chk-eq-i (j/jget-int vp "arg0" -1) 32 "boot VIEWPORT dpr scale 32")
-    (w/chk-eq-i (j/jget-int vp "arg1" -1) 6400 "boot VIEWPORT w 6400")
-    (w/chk-eq-i (j/jget-int vp "arg2" -1) 12800 "boot VIEWPORT h 12800")
-    (w/chk-eq-i (j/jget-int vp "aux" -1) 1 "boot VIEWPORT aux")
-    (w/chk-eq-s (j/jget-str st2 "left" "") "10px" "boot left")
-    (w/chk-eq-s (j/jget-str st2 "top" "") "20px" "boot top")
-    (w/chk-eq-s (j/jget-str st2 "width" "") "200px" "boot width")
+    (h/chk-ivec (j/jget-vec s2 "prof" (vec)) (list 2 63 1) 0 "boot prof")
+    (h/chk-ints vp (list (cons "kind" 1) (cons "arg0" 32) (cons "arg1" 6400) (cons "arg2" 12800) (cons "aux" 1)) "boot vp")
+    (h/chk-strs st2 (list (cons "left" "10px") (cons "top" "20px") (cons "width" "200px")
+                          (cons "whiteSpace" "pre") (cons "overflow" "hidden") (cons "lineHeight" "17.5px")) "boot st2")
     (w/chk-eq-s (j/jget-str st2 "transform" "x") "" "boot transform empty")
-    (w/chk-eq-s (j/jget-str st2 "whiteSpace" "") "pre" "boot whiteSpace")
-    (w/chk-eq-s (j/jget-str st2 "overflow" "") "hidden" "boot overflow")
-    (w/chk-eq-s (j/jget-str st2 "lineHeight" "") "17.5px" "boot lineHeight 17.5px")
-    (w/chk-eq-s (j/jget-str el2 "text" "") (cat "hello\n" (cat (w/bytes-of (list 226 128 139)) "\nworld")) "boot ZWSP")
+    (w/chk-eq-s (j/jget-str el2 "text" "") (cat "hello\n" (w/bytes-of (list 226 128 139)) "\nworld") "boot ZWSP")
     (w/chk-eq-i (at (j/jget-vec s2 "applied" (vec)) 0) 1 "boot applied[0]")
     (w/chk (j/jget-bool s2 "hasTree" nil) "boot hasTree")
     (w/chk-eq-i (j/jget-int s2 "main0Id" 0) 1 "boot main0Id")))
@@ -462,19 +427,19 @@
         (progn (w/chk (and (equal (j/jget-str s4 "state" "") "READY") (fx= (len (j/jget-vec s4 "batches" (vec))) 2)) "stale AMMQ re-queues") 1)
         (progn (w/chk (and (equal (j/jget-str s5 "state" "") "FAULTED") (fx= (j/jget-int s5 "recoveries" -1) 0)
                            (fx= (j/jget-int s5 "destroyed" 0) 1) (equal (j/jget-str s5 "alertRole" "") "alert")) "first-tree fault")
-               (chk-ivec (j/jget-vec s5 "aborts" (vec)) (list 1) 0 "s5 abort reasons") 1)
+               (h/chk-ivec (j/jget-vec s5 "aborts" (vec)) (list 1) 0 "s5 abort reasons") 1)
         (progn (w/chk (and (equal (j/jget-str s6 "state" "") "READY") (fx= (j/jget-int s6 "recoveries" 0) 1)
                            (fx= (at (j/jget-vec s6 "applied" (vec)) 0) 2)) "Phase 1 recovery")
-               (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map s6 "els" (map)) "2" (map)) "text" "")
+               (w/chk-eq-s (j/jget-str (el-of s6 "2") "text" "")
                            (cat "hello\n" (cat (w/bytes-of (list 226 128 139)) "\nworld")) "s6 recovered text ZWSP")
-               (chk-ivec (j/jget-vec s6 "aborts" (vec)) (list 1) 0 "s6 abort reasons") 1)
+               (h/chk-ivec (j/jget-vec s6 "aborts" (vec)) (list 1) 0 "s6 abort reasons") 1)
         (progn (w/chk (and (equal (j/jget-str s7 "state" "") "FAULTED") (fx= (j/jget-int s7 "recoveries" 0) 2)
                            (fx= (j/jget-int s7 "destroyed" 0) 1)) "2-attempt recovery bound")
-               (chk-ivec (j/jget-vec s7 "aborts" (vec)) (list 1 1 1) 0 "s7 abort reasons") 1)
+               (h/chk-ivec (j/jget-vec s7 "aborts" (vec)) (list 1 1 1) 0 "s7 abort reasons") 1)
         (progn (w/chk (and (equal (j/jget-str s8a "state" "") "READY") (equal (j/jget-str s8b "state" "") "READY")
                            (equal (j/jget-str s8c "state" "") "FAULTED") (fx= (j/jget-int s8c "recoveries" 0) 2)
                            (fx= (j/jget-int s8c "destroyed" 0) 1)) "3-in-10s breaker")
-               (chk-ivec (j/jget-vec s8c "aborts" (vec)) (list 1 1 1) 0 "s8c abort reasons") 1)
+               (h/chk-ivec (j/jget-vec s8c "aborts" (vec)) (list 1 1 1) 0 "s8c abort reasons") 1)
         (progn (w/chk (and (equal (j/jget-str s9 "state" "") "READY") (fx= (j/jget-int s9 "recoveries" 0) 4)) "spaced aborts safe") 1)
         (progn (w/chk (and (equal (j/jget-str s10 "state" "") "READY") (fx= (at (j/jget-vec s10 "aborts" (vec)) 0) 2)) "Phase 2 uncommitted recovery") 1)
         (progn (w/chk (and (equal (j/jget-str s11 "state" "") "FAULTED") (fx= (j/jget-int s11 "recoveries" -1) 0)
@@ -549,39 +514,37 @@
          (s21b (at r 46)))
     (w/t-sum
       (list
-        (progn (w/chk (and (fx= (count-calls (j/jget-vec s12 "calls" (vec)) "am_wasm_ack_effects" 0 0) 0)
-                           (fx= (count-calls (j/jget-vec s12 "calls" (vec)) "am_wasm_read_effects" 0 0) 1)) "empty read skips ACK") 1)
+        (progn (w/chk (and (fx= (h/jvec-count (j/jget-vec s12 "calls" (vec)) "am_wasm_ack_effects" 0 0) 0)
+                           (fx= (h/jvec-count (j/jget-vec s12 "calls" (vec)) "am_wasm_read_effects" 0 0) 1)) "empty read skips ACK") 1)
         (let* ((rs13 (flat-recs (j/jget-vec s13 "batches" (vec)) 0 (vec)))
                (ef13 (find-rec-kind rs13 9 0))
                (c13 (j/jget-vec s13 "calls" (vec))))
-          (w/chk (and (fx= (count-calls c13 "am_wasm_ack_effects" 0 0) 1)
-                      (fx= (count-calls c13 "am_wasm_read_effects" 0 0) 1)
+          (w/chk (and (fx= (h/jvec-count c13 "am_wasm_ack_effects" 0 0) 1)
+                      (fx= (h/jvec-count c13 "am_wasm_read_effects" 0 0) 1)
                       (fx= (j/jget-int s13 "shared" -1) 0) (fx= (count-rec-kind rs13 9 0 0) 1)) "clean ACK + EFFECT_RESULT")
-          (w/chk-eq-i (j/jget-int ef13 "arg1" 0) 5 "EFFECT_RESULT arg1 == 5")
-          (w/chk-eq-i (j/jget-int ef13 "arg2" 0) -31 "EFFECT_RESULT arg2 == -31 activation permit")
-          (w/chk-eq-i (j/jget-int ef13 "arg3" 0) 1 "EFFECT_RESULT arg3 == 1")
+          (h/chk-ints ef13 (list (cons "arg1" 5) (cons "arg2" -31) (cons "arg3" 1)) "EFFECT_RESULT")
           (w/chk-eq-s (j/jget-str ef13 "str" "x") "" "EFFECT_RESULT str empty") 1)
         (let ((c14 (j/jget-vec s14 "calls" (vec))))
           (w/chk (and (equal (j/jget-str s14 "state" "") "FAULTED")
-                      (fx= (count-calls c14 "am_wasm_emit_recovery_reset" 0 0) 0)
-                      (fx= (count-calls c14 "am_wasm_ack_effects" 0 0) 0)
+                      (fx= (h/jvec-count c14 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (h/jvec-count c14 "am_wasm_ack_effects" 0 0) 0)
                       (fx= (len (map-keys (j/jget-map s14 "els" (map)))) 0)) "read error fault") 1)
         (progn (w/chk (and (equal (j/jget-str s15a "state" "") "FAULTED") (equal (j/jget-str s15b "state" "") "FAULTED")) "outStatus mismatch") 1)
         (progn (w/chk-eq-s (j/jget-str s16 "state" "") "FAULTED" "invalid out bounds") 1)
         (let ((c17 (j/jget-vec s17 "calls" (vec))))
           (w/chk (and (equal (j/jget-str s17 "state" "") "READY")
-                      (fx= (count-calls c17 "am_wasm_ack_effects" 0 0) 1)
-                      (fx= (count-calls c17 "am_wasm_read_effects" 0 0) 2)
+                      (fx= (h/jvec-count c17 "am_wasm_ack_effects" 0 0) 1)
+                      (fx= (h/jvec-count c17 "am_wasm_read_effects" 0 0) 2)
                       (fx= (count-rec-kind (flat-recs (j/jget-vec s17 "batches" (vec)) 0 (vec)) 9 0 0) 1)) "ACK fail + proving probe") 1)
         (let ((c18 (j/jget-vec s18 "calls" (vec))))
           (w/chk (and (equal (j/jget-str s18 "state" "") "FAULTED")
-                      (fx= (count-calls c18 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (h/jvec-count c18 "am_wasm_emit_recovery_reset" 0 0) 0)
                       (fx= (j/jget-int s18 "fifoLen" -1) 0)) "probe error discards FIFO") 1)
         (let ((c19 (j/jget-vec s19 "calls" (vec))))
           (w/chk (and (equal (j/jget-str s19 "state" "") "FAULTED")
-                      (fx= (count-calls c19 "am_wasm_ack_effects" 0 0) 3)
-                      (fx= (count-calls c19 "am_wasm_read_effects" 0 0) 4)
-                      (fx= (count-calls c19 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (h/jvec-count c19 "am_wasm_ack_effects" 0 0) 3)
+                      (fx= (h/jvec-count c19 "am_wasm_read_effects" 0 0) 4)
+                      (fx= (h/jvec-count c19 "am_wasm_emit_recovery_reset" 0 0) 0)
                       (fx= (j/jget-int s19 "shared" -1) 0)) "unproven final ACK") 1)
         (let ((c20a (j/jget-vec s20a "calls" (vec))) (c20b (j/jget-vec s20b "calls" (vec))) (f20a (j/jget-vec s20a "faults" (vec))))
           (w/chk (and (equal (j/jget-str s20a "state" "") "FAULTED")
@@ -698,8 +661,8 @@
     (w/t-sum
       (list
         (progn
-          (chk-svec (j/jget-vec g0 "ta" (vec)) (list "pan-y" "pan-y" "none" "none") 0 "touchActionFor table")
-          (chk-all-bool (j/jget-vec g0 "frz" (vec)) t 0 "ledger frozen")
+          (h/chk-svec (j/jget-vec g0 "ta" (vec)) (list "pan-y" "pan-y" "none" "none") 0 "touchActionFor table")
+          (h/chk-all-bool (j/jget-vec g0 "frz" (vec)) t 0 "ledger frozen")
           (w/chk (and (fx= (len a) 1) (fx= (at (at a 0) 0) 1) (fx= (at (at a 0) 1) 15)) "ledger a")
           (w/chk (and (fx= (len b) 2) (fx= (at (at b 1) 0) 2) (fx= (at (at b 1) 1) 16)) "ledger b")
           (w/chk (and (fx= (len cc) 1) (fx= (at (at cc 0) 0) 2) (fx= (at (at cc 0) 1) 16)) "ledger cc")
@@ -709,7 +672,7 @@
                       (fx= (j/jget-int cb0 "arg4" 0) 3)) "buildCancelBatch exact record") 1)
         (progn
           (w/chk (j/jget-bool g0 "pOk" nil) "permit trusted click")
-          (chk-all-bool (j/jget-vec g0 "pBadRes" (vec)) nil 0 "permit untrusted/bad events rejected")
+          (h/chk-all-bool (j/jget-vec g0 "pBadRes" (vec)) nil 0 "permit untrusted/bad events rejected")
           (w/chk (not (j/jget-bool g0 "pInactRes" t)) "permit inactive userActivation rejected")
           (w/chk (and (eq (at po 0) (j/json-true)) (eq (at po 1) (j/json-false)) (eq (at po 2) (j/json-false))) "permit single-use + revoke") 1)
         (progn
@@ -882,7 +845,7 @@
                       (fx= (j/jget-int (find-rec-kind-arg1 rs2 9 13 0) "arg2" -99) -31))
                  "trusted click [[11,0],[12,-31]] + scripted [13,-31]") 1)
         (let ((rsf (flat-recs (j/jget-vec s-rf "batches" (vec)) 0 (vec))))
-          (chk-svec (j/jget-vec s-rf "logs" (vec)) (list "a" "b") 0 "rAF effects FIFO order")
+          (h/chk-svec (j/jget-vec s-rf "logs" (vec)) (list "a" "b") 0 "rAF effects FIFO order")
           (w/chk (and (fx= (j/jget-int s-rf "shared" -1) 0)
                       (fx= (j/jget-int (find-rec-kind-arg1 rsf 9 2 0) "arg2" -99) -31)) "rAF effect arg1=2 -> -31") 1)
         (let ((ub0e2 (j/jget-map (j/jget-map s-ub0 "els" (map)) "2" (map)))
@@ -944,25 +907,25 @@
           (list
             (progn
               (w/chk (and (j/jget-bool nr "hasA" nil) (not (j/jget-bool nr "hasB" t)) (not (j/jget-bool nr "hasUnreg" t))) "registry isolation")
-              (chk-all-bool (j/jget-vec nr "badThrows" (vec)) t 0 "bad registry view names throw")
+              (h/chk-all-bool (j/jget-vec nr "badThrows" (vec)) t 0 "bad registry view names throw")
               (w/chk (and (j/jget-bool nr "effFrozen" nil) (not (j/jget-bool nr "effActSens" t))) "effect frozen + activationSensitive=false") 1)
             (progn
-              (chk-ivec (j/jget-vec nr "errMap" (vec)) (list -30 -31 -26 -26 -31 -25 -26 0 -26 -25 -31 -31) 0 "standard services error map")
+              (h/chk-ivec (j/jget-vec nr "errMap" (vec)) (list -30 -31 -26 -26 -31 -25 -26 0 -26 -25 -31 -31) 0 "standard services error map")
               (w/chk (and (equal (j/jget-str anc "href" "") "https://example.com/@zorp") (equal (j/jget-str anc "tgt" "") "_blank")
                           (equal (j/jget-str anc "rel" "") "noopener noreferrer") (j/jget-bool anc "det" nil)) "open_url anchor attrs") 1)
             (progn
-              (chk-all-null (j/jget-vec nr "protoVals" (vec)) 0 "prototype pollution keys rejected")
+              (h/chk-all-null (j/jget-vec nr "protoVals" (vec)) 0 "prototype pollution keys rejected")
               (w/chk-eq-i (j/jget-int nr "protoDisp" 0) -26 "dispatchNative rejects constructor proto key")
               (w/chk-eq-i (j/jget-int nr "protoShared" -1) 0 "dispatchNative proto reject has no share side effect")
               (w/chk-eq-s (j/jget-str (j/jget-map nr "okVal" (map)) "text" "") "ok" "valid native.share body admitted")
-              (chk-all-null nul 0 "NUL bytes rejected in flat JSON") 1)
+              (h/chk-all-null nul 0 "NUL bytes rejected in flat JSON") 1)
             (let* ((nl1 (j/jget-vec s-n1 "natLog" (vec)))
                    (evs18 (filter-rec-kind (flat-recs (j/jget-vec s-n1 "batches" (vec)) 0 (vec)) 18 0 (vec)))
                    (ev0 (at evs18 0)))
               (w/chk (and (equal (str (at nl1 0)) "create:alienpic.world_card")
                           (equal (str (at nl1 1)) "cfg:{\"id\":1}")
                           (equal (str (at nl1 2)) "frame:200x100")
-                          (jvec-has nl1 "cfg:" 0)) "native lifecycle log order + cfg: update")
+                          (h/jvec-has nl1 "cfg:" 0)) "native lifecycle log order + cfg: update")
               (w/chk (and (eq (at (j/jget-vec r-n1 "rets" (vec)) 0) (j/json-true))
                           (eq (at (j/jget-vec r-n1 "rets" (vec)) 1) (j/json-false))
                           (eq (at (j/jget-vec r-n1 "rets" (vec)) 2) (j/json-false))
@@ -975,8 +938,8 @@
                           (fx= (j/jget-int fc2 "kids" -1) 0) (fx= (j/jget-int fc2 "natMount" 0) -1)
                           (j/jget-bool fc2 "natAborted" nil) (equal (j/jget-str s-fc "state" "") "READY"))
                      "create throw inert placeholder + aborted scope") 1)
-            (let ((uc2 (j/jget-map (j/jget-map s-uc "els" (map)) "2" (map))))
-              (w/chk (and (jvec-has (j/jget-vec s-uc "natLog" (vec)) "destroy" 0)
+            (let ((uc2 (el-of s-uc "2")))
+              (w/chk (and (h/jvec-has (j/jget-vec s-uc "natLog" (vec)) "destroy" 0)
                           (eq (at (j/jget-vec r-uc "rets" (vec)) 0) (j/json-false))
                           (fx= (j/jget-int uc2 "natMount" 0) -1) (fx= (j/jget-int uc2 "kids" -1) 0)
                           (equal (j/jget-str s-uc "state" "") "READY")
@@ -1010,14 +973,14 @@
           (w/chk (and (fx= (j/jget-int pa "n" 0) 1) (fx<= (j/jget-int pa "utf8" 99999) 65535)
                       (fx= (j/jget-int pa "len" 0) 65534)) "UTF-8 paste cap at 65534") 1)
         (progn
-          (chk-ivec lp (list 1 1 0) 0 "single long-press timer")
+          (h/chk-ivec lp (list 1 1 0) 0 "single long-press timer")
           (w/chk (and (fx= (j/jget-int we "amGClr" -1) 0) (fx= (j/jget-int we "panKind" 0) 16)
                       (fx= (j/jget-int we "dupFired" -1) 0) (fx= (j/jget-int we "dupSize" 0) 1)
                       (fx= (j/jget-int we "p3Kind" 0) 15) (fx= (j/jget-int we "p3Size" 0) 2)) "touch reset/dup/3-finger")
           (w/chk (and (not (j/jget-bool we "has13" t)) (fx= (at wm 0) 4096) (fx< (j/jget-int we "recMaxArg0" 9999) 4096)
                       (fx= (j/jget-int we "wMin" 0) 16) (fx> (j/jget-int we "recMinArg0" 0) 16)) "wheel NaN/clamp bounds") 1)
         (progn
-          (chk-all-bool (j/jget-vec we "badTypesHits" (vec)) nil 0 "w24b bad-types all rejected")
+          (h/chk-all-bool (j/jget-vec we "badTypesHits" (vec)) nil 0 "w24b bad-types all rejected")
           (w/chk (and (j/jget-bool we "writeRet" nil) (fx= (j/jget-int we "writeByte3" 0) 4)) "host.write survives mem.grow")
           (w/chk (and (fx= (j/jget-int dr "tSent" -1) 0) (fx= (j/jget-int dr "clr" 0) 2) (fx= (j/jget-int dr "lOff" 0) 1)
                       (not (j/jget-bool dr "hasTap9" t)) (not (j/jget-bool dr "hasSess9" t))
@@ -1156,7 +1119,7 @@
                 (equal (j/jget-str e40 "dec" "") "async")
                 (equal (j/jget-str (j/jget-map e20 "style" (map)) "touchAction" "") "pan-y")
                 (fx= (j/jget-int e31 "rmN" -1) 0)) "polish 1: iOS momentum + async decode + inList pan-y + syncKids")
-    (chk-ivec (j/jget-vec e11 "winKids" (vec)) (list 3 5) 0 "polish 1: winKids [3,5]")
+    (h/chk-ivec (j/jget-vec e11 "winKids" (vec)) (list 3 5) 0 "polish 1: winKids [3,5]")
     (w/chk (and (fx= (j/jget-int sev "kind" 0) 6) (fx= (j/jget-int sev "arg2" -1) 0)
                 (fx= (j/jget-int e11 "st" 0) 400)
                 (fx= (j/jget-int (j/jget-map (j/jget-map p2 "els" (map)) "1" (map)) "st" 0) 400)
@@ -1248,13 +1211,13 @@
                 (not (j/jget-bool (at (j/jget-vec r5a "rets" (vec)) 2) "stp" t))
                 (fx= (j/jget-int p5e2 "amGSize" -1) 0) (fx= (len (j/jget-vec s5a "ledger" (vec))) 0))
            "polish 5b: role=list PAN none + child pointerup cleanup")
-    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s60 "els" (map)) "1" (map)) "boxKids" (vec)) (list 2 3 4) 0 "syncKids init")
-    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s61 "els" (map)) "1" (map)) "boxKids" (vec)) (list 4 3 2) 0 "syncKids reverse")
-    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s62 "els" (map)) "1" (map)) "boxKids" (vec)) (list 3 2 4) 0 "syncKids rotate")
-    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s63 "els" (map)) "1" (map)) "boxKids" (vec)) nil 0 "syncKids empty")
-    (w/chk (and (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s70 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "none")
-                (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s71 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "pan-y")
-                (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s72 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "none"))
+    (h/chk-ivec (j/jget-vec (el-of s60 "1") "boxKids" (vec)) (list 2 3 4) 0 "syncKids init")
+    (h/chk-ivec (j/jget-vec (el-of s61 "1") "boxKids" (vec)) (list 4 3 2) 0 "syncKids reverse")
+    (h/chk-ivec (j/jget-vec (el-of s62 "1") "boxKids" (vec)) (list 3 2 4) 0 "syncKids rotate")
+    (h/chk-ivec (j/jget-vec (el-of s63 "1") "boxKids" (vec)) nil 0 "syncKids empty")
+    (w/chk (and (equal (j/jget-str (el-st s70 "4") "touchAction" "") "none")
+                (equal (j/jget-str (el-st s71 "4") "touchAction" "") "pan-y")
+                (equal (j/jget-str (el-st s72 "4") "touchAction" "") "none"))
            "polish 6c: PAN reparent into/out of ScrollView")
     (w/chk (and (equal (j/jget-str s5a "mountTapHL" "") "transparent")
                 (fx= (len (j/jget-vec s5b "layers" (vec))) 1)
