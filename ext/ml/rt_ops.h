@@ -1,6 +1,7 @@
 #ifndef ALIEN_ML_RT_OPS_H
 #define ALIEN_ML_RT_OPS_H
 
+#include <fenv.h>
 #include <float.h>
 
 #if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
@@ -10898,11 +10899,89 @@ static inline bool rt_f32_all_finite(const float *x, int64_t n) {
     return true;
 }
 
+/* Enforces IEEE-754 round-to-nearest-even (FE_TONEAREST) for Shewchuk TwoSum/TwoProd expansions
+ * and interval certification, preserving and restoring the caller's MXCSR / FENV rounding-mode
+ * control bits (without altering trap masks or FTZ/DAZ; arithmetic inside the callee may still
+ * raise IEEE-754 sticky status flags such as FE_INEXACT). Always pair around a noinline callee so
+ * GCC/Clang cannot hoist or sink FP instructions across the rounding-mode switch. */
+static inline bool rt_fenv_is_directed(void) {
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    return (_mm_getcsr() & 0x6000u) != 0u;
+#else
+    return fegetround() != FE_TONEAREST;
+#endif
+}
+
+static inline uint32_t rt_fenv_enter_rne(void) {
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    uint32_t csr = _mm_getcsr();
+    if (__builtin_expect((csr & 0x6000u) != 0u, 0)) _mm_setcsr(csr & ~0x6000u);
+    __asm__ volatile("" ::: "memory");
+    return csr;
+#else
+    int rm = fegetround();
+    if (__builtin_expect(rm != FE_TONEAREST, 0)) fesetround(FE_TONEAREST);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" ::: "memory");
+#endif
+    return (uint32_t)rm;
+#endif
+}
+
+static inline void rt_fenv_leave_rne(uint32_t saved) {
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    __asm__ volatile("" ::: "memory");
+    if (__builtin_expect((saved & 0x6000u) != 0u, 0))
+        _mm_setcsr((_mm_getcsr() & ~0x6000u) | (saved & 0x6000u));
+#else
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" ::: "memory");
+#endif
+    if (__builtin_expect((int)saved != FE_TONEAREST, 0)) fesetround((int)saved);
+#endif
+}
+
+/* Pure-integer IEEE-754 binary64->binary32 RNE conversion from raw binary64 bits: immune to x86
+ * MXCSR FTZ/DAZ (where hardware cvtsd2ss flushes |x| < 2^-126 before rounding, turning
+ * 2^-126 - 2^-150 into 0 instead of normal 0x00800000) and independent of hardware rounding mode. */
+static inline uint32_t rt_f64_bits_to_f32_rne_u32(uint64_t u) {
+    uint32_t sign = (uint32_t)(u >> 63) << 31;
+    uint64_t au = u & 0x7FFFFFFFFFFFFFFFULL;
+    if (au == 0ULL) return sign;
+    int exp = (int)(au >> 52) - 1023;
+    if (exp >= 128) {
+        if ((au >> 52) == 0x7FFULL && (au & 0xFFFFFFFFFFFFFULL) != 0ULL)
+            return sign | 0x7FC00000u;
+        return sign | 0x7F800000u;
+    }
+    if (exp < -150) return sign;
+    uint64_t sig = (1ULL << 52) | (au & 0xFFFFFFFFFFFFFULL);
+    if (exp >= -126) {
+        uint32_t mant = (uint32_t)(sig >> 29);
+        uint64_t rem = sig & ((1ULL << 29) - 1ULL);
+        uint64_t half = 1ULL << 28;
+        if (rem > half || (rem == half && (mant & 1u))) ++mant;
+        int e32 = exp + 127;
+        if (mant == 0x01000000u) {
+            mant = 0x00800000u;
+            ++e32;
+        }
+        if (e32 >= 255) return sign | 0x7F800000u;
+        return sign | ((uint32_t)e32 << 23) | (mant & 0x007FFFFFu);
+    }
+    /* Subnormal / normal-boundary range: -150 <= exp <= -127 (shift in [30, 53]).
+     * Carrying mant to 0x00800000u naturally encodes normal +-2^-126 (e32=1, frac=0). */
+    int shift = -97 - exp;
+    uint32_t mant = (uint32_t)(sig >> shift);
+    uint64_t rem = sig & ((1ULL << shift) - 1ULL);
+    uint64_t half = 1ULL << (shift - 1);
+    if (rem > half || (rem == half && (mant & 1u))) ++mant;
+    return sign | mant;
+}
+
 /* Exact single-rounded conversion from a Shewchuk FP64 expansion to binary32 (Boldo-Melquiond
- * round-to-odd + pure-integer IEEE-754 RNE): eliminates double-rounding at all binary32 midpoints
- * (normal, subnormal, and overflow boundary) and is completely immune to x86 MXCSR FTZ/DAZ
- * (where hardware cvtsd2ss flushes |x| < 2^-126 before rounding, turning 2^-126 - 2^-150 into 0
- * instead of normal 0x00800000) and MXCSR rounding mode. */
+ * round-to-odd + pure-integer IEEE-754 RNE): requires RNE during Shewchuk compression (enforced by
+ * rt_fenv_enter_rne in cold exact entry points) and finishes via integer bits immune to FTZ/DAZ. */
 static inline float rt_f64_exp_to_f32(double *e, int elen) {
     elen = rt_f64_exp_compress(e, elen);
     elen = rt_f64_exp_compress(e, elen);
@@ -10918,46 +10997,11 @@ static inline float rt_f64_exp_to_f32(double *e, int elen) {
             else u -= 1ULL;
         }
     }
-    uint32_t sign = (uint32_t)(u >> 63) << 31;
-    uint64_t au = u & 0x7FFFFFFFFFFFFFFFULL;
-    if (au == 0ULL) return rt_f32_from_u32(sign);
-    int exp = (int)(au >> 52) - 1023;
-    if (exp >= 128) {
-        if ((au >> 52) == 0x7FFULL && (au & 0xFFFFFFFFFFFFFULL) != 0ULL)
-            return rt_f32_from_u32(sign | 0x7FC00000u);
-        return rt_f32_from_u32(sign | 0x7F800000u);
-    }
-    if (exp < -150) return rt_f32_from_u32(sign);
-    uint64_t sig = (1ULL << 52) | (au & 0xFFFFFFFFFFFFFULL);
-    if (exp >= -126) {
-        uint32_t mant = (uint32_t)(sig >> 29);
-        uint64_t rem = sig & ((1ULL << 29) - 1ULL);
-        uint64_t half = 1ULL << 28;
-        if (rem > half || (rem == half && (mant & 1u))) ++mant;
-        int e32 = exp + 127;
-        if (mant == 0x01000000u) {
-            mant = 0x00800000u;
-            ++e32;
-        }
-        if (e32 >= 255) return rt_f32_from_u32(sign | 0x7F800000u);
-        return rt_f32_from_u32(sign | ((uint32_t)e32 << 23) | (mant & 0x007FFFFFu));
-    }
-    /* Subnormal / normal-boundary range: -150 <= exp <= -127 (shift in [30, 53]).
-     * Carrying mant to 0x00800000u naturally encodes normal +-2^-126 (e32=1, frac=0). */
-    int shift = -97 - exp;
-    uint32_t mant = (uint32_t)(sig >> shift);
-    uint64_t rem = sig & ((1ULL << shift) - 1ULL);
-    uint64_t half = 1ULL << (shift - 1);
-    if (rem > half || (rem == half && (mant & 1u))) ++mant;
-    return rt_f32_from_u32(sign | mant);
+    return rt_f32_from_u32(rt_f64_bits_to_f32_rne_u32(u));
 }
 
-/* Cold cancellation-exact unpacked Q4 dot product using Shewchuk adaptive FP64 expansion.
- * Loads raw uint32 bit patterns (immune to MXCSR DAZ/FTZ and Clang InstCombine vucomiss rewrites)
- * and finishes with Boldo-Melquiond single rounding to binary32. Normal 32-element groups with
- * exponent span <= 18 sum losslessly into <= 50 bits of binary64 and split via exact TwoProd (FMA)
- * for ~6x faster fallback throughput while remaining 100% mathematically exact over the reals. */
-static __attribute__((noinline, cold)) float rt_q4_dot_exact_f32(
+/* Inner RNE-only Shewchuk exact Q4 dot product (called only with FE_TONEAREST active). */
+static __attribute__((noinline, cold)) float rt_q4_dot_exact_f32_rne(
     const float *a, const uint8_t *w, const float *s, int64_t ng, int64_t gsz) {
     const int64_t half_g = gsz / 2;
     const int64_t k = ng * gsz;
@@ -11043,6 +11087,18 @@ static __attribute__((noinline, cold)) float rt_q4_dot_exact_f32(
     return rt_f64_exp_to_f32(exp, elen);
 }
 
+/* Cold cancellation-exact unpacked Q4 dot product using Shewchuk adaptive FP64 expansion.
+ * Temporarily enforces FE_TONEAREST around the noinline Shewchuk core (restoring the caller's
+ * rounding-mode control bits afterward), loads raw uint32 bit patterns (immune to DAZ/FTZ), and
+ * finishes with pure-integer Boldo-Melquiond RNE rounding (immune to FTZ and rounding mode). */
+static __attribute__((noinline, cold)) float rt_q4_dot_exact_f32(
+    const float *a, const uint8_t *w, const float *s, int64_t ng, int64_t gsz) {
+    uint32_t saved_rm = rt_fenv_enter_rne();
+    float r = rt_q4_dot_exact_f32_rne(a, w, s, ng, gsz);
+    rt_fenv_leave_rne(saved_rm);
+    return r;
+}
+
 /* Retry an exceptional result from scratch, including cross-group cancellation. */
 static inline float rt_q4_finish_f32(float y, const float *a, const uint8_t *w, const float *s,
                                      int64_t ng, int64_t gsz) {
@@ -11050,24 +11106,26 @@ static inline float rt_q4_finish_f32(float y, const float *a, const uint8_t *w, 
     return rt_q4_dot_exact_f32(a, w, s, ng, gsz);
 }
 
-/* Sound Higham accumulation-depth error factor gamma_{ng+gsz+6} for IEEE-754 binary32 RNE
- * (covers AVX-512 g32/g64/g128, scalar, and packed/unpacked VNNI accumulation chains). */
+/* Sound Higham accumulation-depth error factor gamma_{ng+gsz+6} for IEEE-754 binary32 under the
+ * caller's active rounding mode (u = 2^-24 under FE_TONEAREST, u = 2^-23 under directed rounding
+ * FE_UPWARD / FE_DOWNWARD / FE_TOWARDZERO). Covers AVX-512 g32/g64/g128, AVX2, and scalar chains. */
 static inline double rt_q4_cancel_gamma(int64_t ng, int64_t gsz) {
     double depth = (double)ng + (double)gsz + 6.0;
-    double du = depth * 0x1p-24;
+    double u = __builtin_expect(rt_fenv_is_directed(), 0) ? 0x1p-23 : 0x1p-24;
+    double du = depth * u;
     if (du >= 0.5) return HUGE_VAL;
     return (du / (1.0 - du)) * 1.02;
 }
 
 /* Additive binary32 underflow / FTZ-flush error upper bound for Higham cancellation guard:
- * bounds cumulative subnormal rounding (eta <= 2^-150) and FTZ flush (eta <= 2^-126) across
- * up to ng groups of gsz elements plus 32*ng+16 SIMD/horizontal folds. Monotonic in s_l1. */
+ * bounds cumulative subnormal rounding, directed-mode underflow, and FTZ flush (eta <= 2^-125)
+ * across up to ng groups of gsz elements plus 32*ng+16 SIMD/horizontal folds. Monotonic in s_l1. */
 static inline double rt_q4_underflow_err_bound(double s_l1, int64_t ng, int64_t gsz, double gamma) {
-    return (1.05 + gamma) * 0x1p-126 * ((double)gsz * s_l1 + 32.0 * (double)ng + 16.0);
+    return (1.05 + gamma) * 0x1p-125 * ((double)gsz * s_l1 + 32.0 * (double)ng + 16.0);
 }
 
 /* Strictly upward-rounded Stage-1 tile threshold bits: guarantees float(ret) > 8*gamma*S1(col)
- * + E_uf(col) for every column in the tile (zero sibling coupling, immune to FTZ/underflow). */
+ * + E_uf(col) for every column in the tile (zero sibling coupling, immune to FTZ and rounding mode). */
 static inline uint32_t rt_q4_cancel_thresh_bits_up(double a_l1, float s_max,
                                                    int64_t ng, int64_t gsz, double gamma) {
     if (a_l1 == 0.0 || rt_f32_is_zero_bits(s_max)) return 0u;
@@ -11076,9 +11134,9 @@ static inline uint32_t rt_q4_cancel_thresh_bits_up(double a_l1, float s_max,
     double d = (8.0 * gamma) * a_l1 * sm + rt_q4_underflow_err_bound((double)ng * sm, ng, gsz, gamma);
     if (!isfinite(d) || d >= 3.4028234663852886e+38) return 0x7F7FFFFFu;
     if (d <= 0x1p-126) return 0x00800000u;
-    float tf = (float)d;
-    uint32_t u;
-    memcpy(&u, &tf, sizeof(u));
+    uint64_t db;
+    memcpy(&db, &d, sizeof(db));
+    uint32_t u = rt_f64_bits_to_f32_rne_u32(db);
     return u < 0x7F7FFFFDu ? (u + 2u) : 0x7F7FFFFFu;
 }
 
@@ -11186,12 +11244,13 @@ static inline bool rt_q4_dot_f64_certified(const float *a, const uint8_t *w, con
         double e2 = err_d + fabs(y_d) * 0x1p-50;
         double lo = y_d - e2, hi = y_d + e2;
         if ((lo > 0.0 && hi > 0.0) || (lo < 0.0 && hi < 0.0)) {
-            float flo = (float)lo, fhi = (float)hi;
-            uint32_t ulo, uhi;
-            memcpy(&ulo, &flo, sizeof(ulo));
-            memcpy(&uhi, &fhi, sizeof(uhi));
+            uint64_t lo_u, hi_u;
+            memcpy(&lo_u, &lo, sizeof(lo_u));
+            memcpy(&hi_u, &hi, sizeof(hi_u));
+            uint32_t ulo = rt_f64_bits_to_f32_rne_u32(lo_u);
+            uint32_t uhi = rt_f64_bits_to_f32_rne_u32(hi_u);
             if (ulo == uhi) {
-                *out_f32 = flo;
+                *out_f32 = rt_f32_from_u32(ulo);
                 return true;
             }
         }
@@ -11199,15 +11258,13 @@ static inline bool rt_q4_dot_f64_certified(const float *a, const uint8_t *w, con
     return false;
 }
 
-/* Cold sibling-column-invariant Stage-2 verifier: checks |y| against this column's exact Higham
- * L1 + underflow/FTZ error bound (8*gamma*S1 + E_uf), uses interval-certified AVX-512 FP64 (~180ns)
- * for ordinary nonzero outputs, and invokes Shewchuk exact expansion on cancellation or midpoints. */
-static __attribute__((noinline, cold)) float rt_q4_finish_cancel_cold(
+/* Inner RNE-only Stage-2 verifier (called only with FE_TONEAREST active). */
+static __attribute__((noinline, cold)) float rt_q4_finish_cancel_cold_rne(
     float y, double a_l1, const float *a, const uint8_t *w, const float *s,
     int64_t ng, int64_t gsz, double gamma) {
     uint32_t yu;
     memcpy(&yu, &y, sizeof(yu));
-    if ((yu & 0x7FFFFFFFu) >= 0x7F800000u) return rt_q4_dot_exact_f32(a, w, s, ng, gsz);
+    if ((yu & 0x7FFFFFFFu) >= 0x7F800000u) return rt_q4_dot_exact_f32_rne(a, w, s, ng, gsz);
     double ay = fabs(rt_f32_to_f64_exact(y));
     if (isfinite(gamma) && a_l1 > 0.0) {
         float col_smax = rt_f32_abs_max_bits(s, ng);
@@ -11219,14 +11276,25 @@ static __attribute__((noinline, cold)) float rt_q4_finish_cancel_cold(
     double s_l1 = 0.0;
     double S1 = rt_q4_col_s1_exact(a, s, ng, gsz, &s_l1);
     if (S1 == 0.0) return y;
-    if (!isfinite(gamma)) return rt_q4_dot_exact_f32(a, w, s, ng, gsz);
+    if (!isfinite(gamma)) return rt_q4_dot_exact_f32_rne(a, w, s, ng, gsz);
     double col_thresh = (8.0 * gamma) * S1 + rt_q4_underflow_err_bound(s_l1, ng, gsz, gamma);
     if (ay <= col_thresh) {
         float cert = 0.0f;
         if (rt_q4_dot_f64_certified(a, w, s, ng, gsz, S1, &cert)) return cert;
-        return rt_q4_dot_exact_f32(a, w, s, ng, gsz);
+        return rt_q4_dot_exact_f32_rne(a, w, s, ng, gsz);
     }
     return y;
+}
+
+/* Cold sibling-column-invariant Stage-2 verifier: enforces FE_TONEAREST around exact Stage-2
+ * verification / interval certification / Shewchuk expansion and restores caller rounding mode. */
+static __attribute__((noinline, cold)) float rt_q4_finish_cancel_cold(
+    float y, double a_l1, const float *a, const uint8_t *w, const float *s,
+    int64_t ng, int64_t gsz, double gamma) {
+    uint32_t saved_rm = rt_fenv_enter_rne();
+    float r = rt_q4_finish_cancel_cold_rne(y, a_l1, a, w, s, ng, gsz, gamma);
+    rt_fenv_leave_rne(saved_rm);
+    return r;
 }
 
 /* Fast-path output epilogue guard: pure-integer Stage-1 check (rounded up strictly) -> Stage-2 L1. */
