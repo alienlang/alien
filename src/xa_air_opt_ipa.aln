@@ -2827,3 +2827,151 @@
             (if (null tm) ub-m (xa-air-opt-ops-walk-wl (xa-air-term-args tm) nil b nil ub-m))))
         (xa-air-r3sb-use-blks blocks b nb (fx+ i 1)
           (xa-air-opt-ops-walk-wl (xa-air-inst-args (vec-ref iv i)) nil b nil ub-m))))))
+
+;; True iff single instruction `ins` is header-pure (`xa-air-r8hl-pure-op-p` or `call.rt rt_w1d_vec_writable`).
+(def- xa-air-r8ml-ins-pure-p (ins) -> bool
+  (let* ((raw (xa-air-inst-op ins)) (op (if (stringp raw) raw (str raw))))
+    (or (xa-air-r8hl-pure-op-p op)
+        (and (equal op "call.rt") (let ((as (xa-air-inst-args ins)))
+          (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable")))))))
+;; Reverse O(I) scan computing `next-imp[i]` in-place in affine `!i64-vec` `nv`, plus `def-bi[dst] = (b . i)` for calls.
+(def- xa-air-r8ml-nimp-rev ((iv vec) (i i64) (b i64) (nxt i64) (nv !i64-vec) dbi)
+  (if (fx< i 0) (cons nv dbi)
+    (let* ((ins (vec-ref iv i)) (ni1 (if (xa-air-r8ml-ins-pure-p ins) nxt i)) (op (xa-r23-op ins))
+           (d (if (or (equal op "call") (equal op "call.u")) (xa-air-sroa-dst1 ins) nil)))
+      (xa-air-r8ml-nimp-rev iv (fx- i 1) b ni1 (i64-vec-set nv i ni1) (if (null d) dbi (put dbi d (cons b i)))))))
+;; Collect per-block `(next-imp-vec)`, `imp-first`, `full-pure`, and `call-def-bi` in ONE O(B + I) in-place `!i64-vec` pass.
+(def- xa-air-r8ml-pre-blks ((blks vec) (b i64) (nb i64) nvs (ifv !i64-vec) (fpv !i64-vec) dbi)
+  (if (fx>= b nb) (list (xa-air-list-to-vec (reverse nvs)) ifv fpv dbi)
+    (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv))
+           (r (xa-air-r8ml-nimp-rev iv (fx- ni 1) b ni (i64-vec-make (fx+ ni 1) ni) dbi)) (nv1 (car r)) (fi (i64-vec-ref nv1 0)))
+      (xa-air-r8ml-pre-blks blks (fx+ b 1) nb (cons nv1 nvs) (i64-vec-set ifv b fi) (i64-vec-set fpv b (if (fx= fi ni) 1 0)) (cdr r)))))
+;; Walk unique-pred (`pc == 1`, non-`it`) chain `b -> ... -> 0` using O(1) `fpv[p]` lookup (max 8 hops).
+(def- xa-air-r8ml-pa-ok-p ((b i64) (blks vec) p1-m it (fpv i64-vec) (fl i64)) -> bool
+  (cond ((fx= b 0) t) ((fx<= fl 0) nil)
+        (t (let ((p (get p1-m b)))
+             (if (or (null p) (has it (str (xa-air-blk-name (vec-ref blks b)))) (fx= (i64-vec-ref fpv p) 0)) nil
+               (xa-air-r8ml-pa-ok-p p blks p1-m it fpv (fx- fl 1)))))))
+;; Build O(1) map `bid -> t` for every block whose unique-pred entry chain to `b0` is fully header-pure.
+(def- xa-air-r8ml-pa-map ((b i64) (nb i64) (blks vec) p1-m it (fpv i64-vec) m)
+  (if (fx>= b nb) m
+    (xa-air-r8ml-pa-map (fx+ b 1) nb blks p1-m it fpv (if (xa-air-r8ml-pa-ok-p b blks p1-m it fpv 8) (put m b t) m))))
+;; Walk terminator operands of block `p` recording `tid -> unique_pred` (`-1` on multi-pred).
+(def- xa-air-r8ml-p1-ops (ops (p i64) bi m)
+  (if (null ops) m
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond ((eq tg 'blk-ref)
+             (let ((tid (get bi (str (xa-air-v-op-arg1 o)))))
+               (xa-air-r8ml-p1-ops (cdr ops) p bi (if (and (numberp tid) (fx> tid 0)) (put m tid (if (has m tid) -1 p)) m))))
+            ((eq tg 'sw-arm) (xa-air-r8ml-p1-ops (cons (nth 2 o) (cdr ops)) p bi m))
+            (t (xa-air-r8ml-p1-ops (cdr ops) p bi m))))))
+;; Scan all blocks in `blks[b..nb)` to populate raw predecessor map for `xa-air-r8ml-p1-map`.
+(def- xa-air-r8ml-p1-blks ((blks vec) (b i64) (nb i64) bi m)
+  (if (fx>= b nb) m
+    (let ((tm (xa-air-blk-term (vec-ref blks b))))
+      (xa-air-r8ml-p1-blks blks (fx+ b 1) nb bi (if (null tm) m (xa-air-r8ml-p1-ops (xa-air-term-args tm) b bi m))))))
+;; Filter raw predecessor map keeping only unique-predecessor entries (`>= 0`).
+(def- xa-air-r8ml-p1-clean (ks m acc)
+  (if (null ks) acc (let* ((k (car ks)) (v (get m k))) (xa-air-r8ml-p1-clean (cdr ks) m (if (fx>= v 0) (put acc k v) acc)))))
+;; Build map `bid -> unique_pred_id` for blocks with `pc == 1` (nil if `pc != 1` or `bid == 0`).
+(def xa-air-r8ml-p1-map ((blks vec) (nb i64) bi)
+  (let ((p0 (xa-air-r8ml-p1-blks blks 0 nb bi (map)))) (xa-air-r8ml-p1-clean (map-keys p0) p0 (map))))
+;; Precompute O(1) caller-purity tables `(list nvs ifv dbi pa-m)` ONCE per non-`c-ok` function before `al-fix`.
+(def xa-air-r8ml-pre-purity ((blks vec) (nb i64) bi)
+  (let* ((pb (xa-air-r8ml-pre-blks blks 0 nb nil (i64-vec-make nb 0) (i64-vec-make nb 0) (map)))
+         (p1-m (xa-air-r8ml-p1-map blks nb bi)) (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
+         (pa-m (xa-air-r8ml-pa-map 0 nb blks p1-m it (nth 2 pb) (map))))
+    (list (nth 0 pb) (nth 1 pb) (nth 3 pb) pa-m)))
+;; Fast zero-alloc check: true iff `iv[i..n)` contains a direct `call`/`call.u` targeting any function in map `tgts`.
+(def- xa-air-r8ml-calls-iv-p ((iv vec) (i i64) (n i64) tgts) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins))
+           (hit (and (or (eq o 'call) (eq o 'call.u) (and (stringp o) (or (equal o "call") (equal o "call.u"))))
+                     (let ((as (xa-air-inst-args ins))) (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym) (has tgts (str (xa-air-v-op-arg1 (car as)))))))))
+      (if hit t (xa-air-r8ml-calls-iv-p iv (fx+ i 1) n tgts)))))
+;; Fast zero-alloc check: true iff any block in `blks[b..nb)` calls or tailcalls any function in map `tgts`.
+(def xa-air-r8ml-calls-any-p ((blks vec) (b i64) (nb i64) tgts) -> bool
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
+      (cond ((xa-air-r8ml-calls-iv-p iv 0 (vec-len iv) tgts) t)
+            ((and (not (null tm))
+                  (let ((o (xa-air-term-op tm))) (or (eq o 'tailcall) (eq o 'tailcall.u) (and (stringp o) (or (equal o "tailcall") (equal o "tailcall.u")))))
+                  (let ((as (xa-air-term-args tm))) (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym) (has tgts (str (xa-air-v-op-arg1 (car as))))))) t)
+            (t (xa-air-r8ml-calls-any-p blks (fx+ b 1) nb tgts))))))
+;; Collect all direct call/tailcall target names of `fn` into list `acc`.
+(def- xa-air-r8ml-cg-iv ((iv vec) (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)))
+      (xa-air-r8ml-cg-iv iv (fx+ i 1) n
+        (if (and (or (eq o 'call) (eq o 'call.u) (and (stringp o) (or (equal o "call") (equal o "call.u"))))
+                 (let ((as (xa-air-inst-args ins))) (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))))
+          (cons (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) acc) acc)))))
+;; Collect all direct call/tailcall target names across `blks[b..nb)` into list `acc`.
+(def- xa-air-r8ml-cg-blks ((blks vec) (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (a1 (xa-air-r8ml-cg-iv iv 0 (vec-len iv) acc))
+           (a2 (if (and (not (null tm))
+                        (let ((o (xa-air-term-op tm))) (or (eq o 'tailcall) (eq o 'tailcall.u) (and (stringp o) (or (equal o "tailcall") (equal o "tailcall.u")))))
+                        (let ((as (xa-air-term-args tm))) (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))))
+                 (cons (str (xa-air-v-op-arg1 (car (xa-air-term-args tm)))) a1) a1)))
+      (xa-air-r8ml-cg-blks blks (fx+ b 1) nb a2))))
+;; Seed BFS worklist with all direct callees of functions calling `ret-lb` (only these can ever receive a `ret-lb` value).
+(def- xa-air-r8ml-reach-init (fns ret-lb wl)
+  (if (null fns) wl
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+      (xa-air-r8ml-reach-init (cdr fns) ret-lb
+        (if (and (fx>= nb 1) (xa-air-r8ml-calls-any-p blks 0 nb ret-lb)) (xa-air-r8ml-cg-blks blks 0 nb wl) wl)))))
+;; BFS forward over `fn-m` from `ret-lb` caller callees, returning map of functions that can transitively receive a `ret-lb` value.
+(def- xa-air-r8ml-reach-bfs (wl fn-m vis)
+  (if (null wl) vis
+    (let ((nm (car wl)))
+      (if (has vis nm) (xa-air-r8ml-reach-bfs (cdr wl) fn-m vis)
+        (let ((fn (get fn-m nm)) (v1 (put vis nm t)))
+          (if (null fn) (xa-air-r8ml-reach-bfs (cdr wl) fn-m v1)
+            (let ((blks (xa-air-fn-blocks fn)))
+              (xa-air-r8ml-reach-bfs (xa-air-r8ml-cg-blks blks 0 (vec-len blks) (cdr wl)) fn-m v1))))))))
+;; Compute exact map of functions forward-reachable from direct callers of `ret-lb` (eliminates dead seeding on large modules).
+(def xa-air-r8ml-reach-fns (fns fn-m ret-lb)
+  (xa-air-r8ml-reach-bfs (xa-air-r8ml-reach-init fns ret-lb nil) fn-m (map)))
+;; Fast O(nb) check: true iff any block in `blks[b..nb)` ends in a direct `tailcall`/`tailcall.u`.
+(def- xa-air-r8ml-has-tc-p ((blks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let* ((tm (xa-air-blk-term (vec-ref blks b))) (o (if (null tm) nil (xa-air-term-op tm))))
+      (if (or (eq o 'tailcall) (eq o 'tailcall.u) (and (stringp o) (or (equal o "tailcall") (equal o "tailcall.u")))) t
+        (xa-air-r8ml-has-tc-p blks (fx+ b 1) nb)))))
+;; Pre-filter `r8ml` return-length candidates ONCE (requiring `val` return type; caching `blks-ok` + `sx-ok-p` + `pri` + `dm`).
+(def xa-air-r8ml-ret-pre (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (rs (xa-air-fn-rets fn))
+           (has-tc (and (fx>= nb 1) (pairp rs) (null (cdr rs)) (equal (str (car rs)) "val") (not (xa-air-opt-has-handler-p blks 0 nb))
+                        (or (xa-air-r8ml-ret-cand-p blks 0 nb (xa-air-fn-valtbl fn) (map)) (xa-air-r8ml-has-tc-p blks 0 nb)))))
+      (if (not has-tc) (xa-air-r8ml-ret-pre (cdr fns) acc)
+        (let* ((vt (xa-air-fn-valtbl fn)) (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
+               (hr (if (fx> (map-len it) 0) nil (xa-air-r8hl-blks-ok blks 0 nb vt t nil nil)))
+               (ok (and (not (null hr)) (nth 0 hr) (or (not (nth 1 hr)) (xa-air-r8hl-sx-ok-p fn blks nb)))))
+          (if (not ok) (xa-air-r8ml-ret-pre (cdr fns) acc)
+            (let ((bi (xa-air-fn-blkidx fn)))
+              (xa-air-r8ml-ret-pre (cdr fns)
+                (cons (list (str (xa-air-fn-name fn)) blks nb (nth 2 hr)
+                            (cdr (xa-air-opt-pri-loop blks (fx- nb 1) bi nil nil (map)))
+                            (xa-air-opt-l-dp-pred-counts-v blks nb bi nil) it (xa-air-r4d3-all-defs blks 0 nb (map))) acc)))))))))
+;; Fast O(|cold|) pre-check: true iff any block in `cm` has a terminator edge targeting a non-cold block.
+(def- xa-air-r7pc-ops-nc-p (ops bi cm) -> bool
+  (cond ((null ops) nil)
+        ((eq (xa-air-v-op-tag (car ops)) 'blk-ref)
+         (let ((id (get bi (str (xa-air-v-op-arg1 (car ops))))))
+           (if (and (numberp id) (fx> id 0) (not (has cm id))) t (xa-air-r7pc-ops-nc-p (cdr ops) bi cm))))
+        ((eq (xa-air-v-op-tag (car ops)) 'sw-arm) (xa-air-r7pc-ops-nc-p (cons (nth 2 (car ops)) (cdr ops)) bi cm))
+        (t (xa-air-r7pc-ops-nc-p (cdr ops) bi cm))))
+;; True iff any cold block id in `ks` has a terminator edge targeting a block outside `cm`.
+(def xa-air-r7pc-any-nc-p (ks (blks vec) bi cm) -> bool
+  (cond ((null ks) nil)
+        ((let ((tm (xa-air-blk-term (vec-ref blks (car ks)))))
+           (and (not (null tm)) (xa-air-r7pc-ops-nc-p (xa-air-term-args tm) bi cm))) t)
+        (t (xa-air-r7pc-any-nc-p (cdr ks) blks bi cm))))
+
+;; True iff any key in `ks` maps to count >= 2 in `cnt`.
+(def xa-air-r8hl-any-ge2 (ks cnt) -> bool (cond ((null ks) nil) ((fx>= (get cnt (car ks)) 2) t) (t (xa-air-r8hl-any-ge2 (cdr ks) cnt))))
+;; True iff parameter list `ps` includes any `(kind u8-vec)` parameter.
+(def xa-air-r8ml-ps-u8v (ps) -> bool (and (pairp ps) (or (xa-air-opt-loop-kind-p (xa-air-v-param-facts (car ps)) "u8-vec") (xa-air-r8ml-ps-u8v (cdr ps)))))

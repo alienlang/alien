@@ -2847,3 +2847,151 @@
             (if (fx= (map-len cand-m) 0) fn
               (let ((rw (xa-air-r8sk-rw-blks blks 0 nb cand-m (xa-air-fn-valtbl fn) 0 nil nil)))
                 (if (not (cdr rw)) fn (xa-air-opt-rebuild-fn fn (car rw)))))))))))
+;;; ============================================================================
+;;; R5 Worklist (`up-mon`) `r2hb` Dispatch Helpers
+;;; ============================================================================
+
+;; Return step `s` (`0..8`) for `opnd` relative to `idx`, handling both `(l.add idx s)` and `(l.sar (l.add (l.shl idx 3) 8*s) 3)`.
+(def xa-air-r5d-step (opnd idx def-m) -> i64
+  (let ((s0 (xa-air-r2hb-step opnd idx def-m)))
+    (cond
+      ((not (fx= s0 999)) s0)
+      ((not (eq (xa-air-v-op-tag opnd) 'var)) 999)
+      (t
+       (let* ((di (get def-m (xa-air-v-op-arg1 opnd)))
+              (as (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "l.sar")) (xa-air-inst-args di) nil))
+              (ai (if (and (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3)) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
+                    (get def-m (xa-air-v-op-arg1 (nth 0 as))) nil))
+              (aas (if (and (not (null ai)) (equal (str (xa-air-inst-op ai)) "l.add")) (xa-air-inst-args ai) nil))
+              (pr (cond ((and (fx= (xa-list-len aas) 2) (eq (xa-air-v-op-tag (nth 0 aas)) 'var) (eq (xa-air-v-op-tag (nth 1 aas)) 'imm-i))
+                         (cons (xa-air-v-op-arg1 (nth 0 aas)) (xa-air-v-op-arg1 (nth 1 aas))))
+                        ((and (fx= (xa-list-len aas) 2) (eq (xa-air-v-op-tag (nth 1 aas)) 'var) (eq (xa-air-v-op-tag (nth 0 aas)) 'imm-i))
+                         (cons (xa-air-v-op-arg1 (nth 1 aas)) (xa-air-v-op-arg1 (nth 0 aas)))) (t nil)))
+              (si (if (and (not (null pr)) (xa-air-s3-fixnum-p (cdr pr)) (fx= (fxand (cdr pr) 7) 0) (fx>= (cdr pr) 8) (fx<= (cdr pr) 64))
+                    (get def-m (car pr)) nil))
+              (sas (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.shl")) (xa-air-inst-args si) nil)))
+         (if (and (fx= (xa-list-len sas) 2) (equal (nth 0 sas) (xa-air-vop idx)) (equal (nth 1 sas) '(imm-i 3)))
+           (fxshr (cdr pr) 3) 999))))))
+
+;; Match `a0` against a monotone-upper-bound worklist IV (`up-mon`), returning `(cons spec seen1)`.
+(def xa-air-r5d-match-extra (a0 lim-op (b i64) iv sec-m hp-m inv-ps (h i64) body (blocks vec) bi it idom (nb i64) def-m lm vt seen)
+  (if (and (not (null iv)) (eq (nth 0 iv) 'up-mon) (xa-air-r1-dom-p (nth 4 iv) b idom nb)
+           (eq (xa-air-v-op-tag lim-op) 'var) (has lm (xa-air-v-op-arg1 lim-op))
+           (fx= (xa-air-r2hb-step a0 (nth 1 iv) def-m) 0))
+    (let ((ldp (xa-air-r2hb-to-dp lim-op hp-m inv-ps h idom nb vt)))
+      (if (null ldp) (cons nil seen)
+        (let ((mr (xa-air-r5d-mon-le-p (nth 5 iv) (nth 6 iv) (xa-air-v-op-arg1 lim-op) h body (nth 7 iv) blocks bi it idom nb def-m seen)))
+          (cons (if (car mr) (list 'up-mon (get hp-m (nth 1 iv)) 0 ldp (nth 2 iv) (nth 3 iv)) nil) (cdr mr)))))
+    (cons nil seen)))
+
+;; Extract `x` when `a = (var v)` is `x + 1` or `((x << 3) + 8) >> 3`, else nil.
+(def xa-air-r5d-add1-base (a def-m)
+  (let ((bo (xa-air-r2h-add-off a def-m)))
+    (cond
+      ((and (not (null bo)) (fx= (cdr bo) 1)) (car bo))
+      ((not (eq (xa-air-v-op-tag a) 'var)) nil)
+      (t
+       (let* ((di (get def-m (xa-air-v-op-arg1 a)))
+              (as (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "l.sar")) (xa-air-inst-args di) nil))
+              (ai (if (and (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3)) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
+                    (get def-m (xa-air-v-op-arg1 (nth 0 as))) nil))
+              (aas (if (and (not (null ai)) (equal (str (xa-air-inst-op ai)) "l.add")) (xa-air-inst-args ai) nil))
+              (shv (cond ((and (fx= (xa-list-len aas) 2) (eq (xa-air-v-op-tag (nth 0 aas)) 'var) (equal (nth 1 aas) '(imm-i 8))) (xa-air-v-op-arg1 (nth 0 aas)))
+                         ((and (fx= (xa-list-len aas) 2) (eq (xa-air-v-op-tag (nth 1 aas)) 'var) (equal (nth 0 aas) '(imm-i 8))) (xa-air-v-op-arg1 (nth 1 aas))) (t nil)))
+              (si (if (null shv) nil (get def-m shv)))
+              (sas (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.shl")) (xa-air-inst-args si) nil)))
+         (if (and (fx= (xa-list-len sas) 2) (eq (xa-air-v-op-tag (nth 0 sas)) 'var) (equal (nth 1 sas) '(imm-i 3)))
+           (xa-air-v-op-arg1 (nth 0 sas)) nil))))))
+
+;; Expand loop `body` with small 1-pred exit blocks (`<= 8` insts, dominated by `h`) so `r2hb` can version top-tested loops without cloning huge post-loop tails.
+(def- xa-air-r5d-add-ex-ops (ops (h i64) (blocks vec) bi pc it idom (nb i64) ds)
+  (if (null ops) ds
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond ((eq tg 'blk-ref)
+             (let* ((nm (str (xa-air-v-op-arg1 a))) (tid (get bi nm))
+                    (ok (and (not (null tid)) (fx> tid 0) (not (has ds tid)) (equal (xa-air-opt-dp-pc-at pc tid) 1) (not (has it nm))
+                             (xa-air-r1-dom-p h tid idom nb)
+                             (let ((tb (vec-ref blocks tid)))
+                               (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "handler"))
+                                    (fx<= (vec-len (xa-air-blk-insts tb)) 8))))))
+               (xa-air-r5d-add-ex-ops (cdr ops) h blocks bi pc it idom nb (if ok (put ds tid t) ds))))
+            (t (xa-air-r5d-add-ex-ops (cdr ops) h blocks bi pc it idom nb ds))))))
+;; Walk block id list `bids`, collecting small 1-pred dominated exit blocks into `ds`.
+(def- xa-air-r5d-add-ex-blks (bids (h i64) (blocks vec) bi pc it idom (nb i64) ds)
+  (if (null bids) ds
+    (let ((tm (xa-air-blk-term (vec-ref blocks (car bids)))))
+      (xa-air-r5d-add-ex-blks (cdr bids) h blocks bi pc it idom nb
+        (if (null tm) ds (xa-air-r5d-add-ex-ops (xa-air-term-args tm) h blocks bi pc it idom nb ds))))))
+;; Return loop `body` expanded with eligible small 1-pred exit blocks, or nil if size exceeds 260.
+(def xa-air-r5d-body-dset (body (h i64) (blocks vec) (nb i64) bi it idom)
+  (let* ((pc (xa-air-opt-l-dp-pred-counts-v blocks nb bi (xa-air-opt-has-handler-p blocks 0 nb)))
+         (d1 (xa-air-r5d-add-ex-blks (map-keys body) h blocks bi pc it idom nb body)))
+    (if (fx<= (map-len d1) 260) d1 nil)))
+
+;; Build dispatch clauses for `'up-mon`: top-tested single 3-insn guard `((lim - bd) | a0) >= 0`, bottom-tested `0 <= a0 < bd <= lim`.
+(def xa-air-r5d-mk-cls (sp vt (seq i64))
+  (let* ((a0 (nth 1 sp)) (lim (nth 3 sp)) (bd (nth 4 sp)) (top-p (nth 5 sp))
+         (f0 (xa-air-opt-fresh-var "_r2h_" seq vt)) (f1 (xa-air-opt-fresh-var "_r2h_" (cdr f0) vt))
+         (f2 (xa-air-opt-fresh-var "_r2h_" (cdr f1) vt)))
+    (if top-p
+      (let ((co (cons (list (xa-air-mk-i2 (car f0) "i64" "l.sub" lim bd)
+                            (xa-air-mk-i2 (car f1) "i64" "l.or" a0 (xa-air-vop (car f0)))
+                            (xa-air-mk-i2 (car f2) "b1" "l.ge" (xa-air-vop (car f1)) '(imm-i 0))) (car f2))))
+        (cons (list co) (cdr f2)))
+      (let ((c0 (cons (list (xa-air-mk-i2 (car f0) "b1" "l.ule" bd lim)) (car f0)))
+            (c1 (cons (list (xa-air-mk-i2 (car f1) "b1" "l.ult" a0 bd)) (car f1))))
+        (cons (list c1 c0) (cdr f1))))))
+
+;; Enrich `ldom` across 2-pred non-handler joins in RPO (proves `len >= min(k1, k2)` across fast+neg-idx merges).
+(def xa-air-r5ss-ldom-max (ds (b i64) euler (best i64)) -> i64
+  (if (null ds) best
+    (let ((e (car ds)))
+      (xa-air-r5ss-ldom-max (cdr ds) b euler
+        (if (and (fx> (cdr e) best) (xa-air-v-dom-p (car e) b euler)) (cdr e) best)))))
+;; Intersect dominating `ldom` lower bounds across 2 predecessors `(p1, p2)` for every length var in `ks`.
+(def- xa-air-r5ss-ldom-join-ks (ks (b i64) (p1 i64) (p2 i64) euler ldom)
+  (if (null ks) ldom
+    (let* ((lv (car ks)) (ds (get ldom lv))
+           (k1 (xa-air-r5ss-ldom-max ds p1 euler 0))
+           (k2 (if (fx> k1 0) (xa-air-r5ss-ldom-max ds p2 euler 0) 0))
+           (km (if (fx< k1 k2) k1 k2)))
+      (xa-air-r5ss-ldom-join-ks (cdr ks) b p1 p2 euler
+        (if (and (fx> km 0) (fx< (xa-air-r5ss-ldom-max ds b euler 0) km)) (xa-air-r5ss-ldom-add ldom lv b km) ldom)))))
+;; Propagate `ldom` lower bounds across up to `rem` 2-pred non-handler join blocks in RPO order.
+(def xa-air-r5ss-ldom-enrich (rpo (blks vec) preds-m it euler vis ks ldom (rem i64))
+  (if (or (null rpo) (fx<= rem 0)) ldom
+    (let* ((b (car rpo)) (ps (get preds-m b))
+           (ok (and (fx> b 0) (pairp ps) (pairp (cdr ps)) (null (cdr (cdr ps)))
+                    (has vis (car ps)) (has vis (car (cdr ps)))
+                    (let ((blk (vec-ref blks b)))
+                      (and (not (has it (str (xa-air-blk-name blk)))) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))))))
+           (ld1 (if ok (xa-air-r5ss-ldom-join-ks ks b (car ps) (car (cdr ps)) euler ldom) ldom)))
+      (xa-air-r5ss-ldom-enrich (cdr rpo) blks preds-m it euler (put vis b t) ks ld1 (if ok (fx- rem 1) rem)))))
+
+;; Zero-alloc O(I) check: true iff any block in `blks` contains `l.add`, `l.trunc`, and `l.sext` (for post-`r3wg` `'vlen` re-elision).
+(def- xa-air-r2h-blk-at-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 7)) m
+    (let* ((o (xa-air-inst-op (vec-ref iv i)))
+           (m1 (cond ((or (eq o 'l.add) (and (stringp o) (equal o "l.add"))) (fxor m 1))
+                     ((or (eq o 'l.trunc) (and (stringp o) (equal o "l.trunc"))) (fxor m 2))
+                     ((or (eq o 'l.sext) (and (stringp o) (equal o "l.sext"))) (fxor m 4)) (t m))))
+      (xa-air-r2h-blk-at-iv iv (fx+ i 1) n m1))))
+(def xa-air-r2h-has-blk-add-tr-p ((blks vec) (b i64) (nb i64)) -> bool
+  (cond ((fx>= b nb) nil)
+        ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (fx= (xa-air-r2h-blk-at-iv iv 0 (vec-len iv) 0) 7)) t)
+        (t (xa-air-r2h-has-blk-add-tr-p blks (fx+ b 1) nb))))
+;; Fast O(I) check: true iff `blks` has an `i32` trunc on an `l.add` var (only then does `'vlen` GFP pay off).
+(def- xa-air-r2h-has-add-i32-iv ((iv vec) (i i64) (n i64) def-m) -> bool
+  (cond ((fx>= i n) nil)
+        ((let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)))
+           (and (or (eq o 'l.trunc) (and (stringp o) (equal o "l.trunc")))
+                (let ((as (xa-air-inst-args ins)))
+                  (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                       (let ((di (get def-m (xa-air-v-op-arg1 (nth 1 as)))))
+                         (and (not (null di)) (let ((do (xa-air-inst-op di))) (or (eq do 'l.add) (and (stringp do) (equal do "l.add")))))))))) t)
+        (t (xa-air-r2h-has-add-i32-iv iv (fx+ i 1) n def-m))))
+;; Fast O(I) check across `blks[b..nb)`: true iff any block contains an `l.trunc` on an `l.add` result.
+(def xa-air-r2h-has-add-i32-p ((blks vec) (b i64) (nb i64) def-m) -> bool
+  (cond ((fx>= b nb) nil)
+        ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2h-has-add-i32-iv iv 0 (vec-len iv) def-m)) t)
+        (t (xa-air-r2h-has-add-i32-p blks (fx+ b 1) nb def-m))))

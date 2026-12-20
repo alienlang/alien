@@ -1700,6 +1700,24 @@
   (if (null fns) (reverse acc)
     (xa-air-r16ds-map-fns (cdr fns) (cons (xa-air-opt-r16-f64-divsqrt-slp-fn (car fns)) acc))))
 
+;; Tag ONLY functions carrying explicit `private` attr with `mod-local` (leaves public functions genuinely public!).
+(def- xa-air-r7m-tag-priv-ml (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((f (car fns)) (at (xa-air-fn-attrs f))
+           (f1 (if (and (xa-air-v-has-attr-p at "private") (not (xa-air-v-has-attr-p at "mod-local")))
+                 (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f)
+                   (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f)
+                   (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons "mod-local" at)) f)))
+      (xa-air-r7m-tag-priv-ml (cdr fns) (cons f1 acc)))))
+
+;; Direct AIR-L text wrapper for `xa-air-opt-r18-post-r10-len-data` preserving original function visibility (`private` -> `mod-local`, public untouched).
+(def xa-air-opt-r18-prop-len-raw-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr)) (fns (xa-air-r7m-tag-priv-ml (xa-air-mod-funcs m) nil))
+             (out (xa-air-opt-r18-post-r10-len-data fns (xa-air-mod-data m))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) out (xa-air-mod-attrs m)))))))
+
 ;; Direct AIR-L text wrapper for `xa-air-opt-r18-post-r10-len-data` (tags functions `mod-local` like `xa-air-r7m-dead-ptw-text`).
 (def xa-air-opt-r18-prop-len-text ((txt str)) -> str
   (let ((pr (xa-air-parse-str txt)))
