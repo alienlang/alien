@@ -1,0 +1,233 @@
+;;; ext/ml/hopper/h100_b2_common.aln -- Shared Pure-Alien Hopper sm_90a PTX 8.5 helpers for Batch 2.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Composable PTX 8.5 helpers shared by
+;;; h100_b2_moe.aln, h100_b2_embed.aln, h100_b2_w4a16.aln, and h100_b2_w8a16_rms.aln:
+;;;   * Warp butterfly FP64 sum reduction (emit-f64-warp-sum)
+;;;   * Parallel 256-thread CTA exclusive prefix scan (emit-cta-excl-scan-256)
+;;;   * BF16 scalar/pair conversions & alignment-safe 2-element BF16 stores
+;;;   * mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 & cp.async 16B zero-fill
+;;;   * IEEE-754 FP64 exp(x) for x <= 0.0 (Cody-Waite + degree-13 Horner, <= 1 ULP)
+
+(module h100_b2_common
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (export ptx-hdr
+          lbl
+          bf16-u16-to-f32
+          bf16x2-has-nonfin
+          mma-m16n8k16-bf16
+          cp-async-16b-zero
+          shfl-bfly-b32
+          shfl-up-b32
+          shfl-idx-b32
+          shfl-bfly-f64-sum
+          emit-f64-warp-sum
+          emit-cta-excl-scan-256
+          emit-st2-bf16-safe
+          emit-f64-exp-neg)
+
+  ;; Formats one PTX label line.
+  (def lbl ((name str)) -> str (cat name ":"))
+
+  ;; Standard PTX 8.5 / sm_90a module header (no extern dynamic smem).
+  (def ptx-hdr () -> (list str)
+    (h90/ptx85-hdr nil))
+
+  ;; Converts uint16 BF16 bits (in 32-bit reg src-u32, low 16 bits) to FP32 dst-f32 via shift.
+  (def bf16-u16-to-f32 ((dst-f32 str) (src-u32 str) (tmp-u32 str)) -> (list str)
+    (list (pu/ins (cat "shl.b32 " tmp-u32 ", " src-u32 ", 16"))
+          (pu/ins (cat "mov.b32 " dst-f32 ", " tmp-u32))))
+
+  ;; Sets pred dst-p to true iff either BF16 lane of packed u32 src-u32 is NaN or +/-Inf.
+  (def bf16x2-has-nonfin ((dst-p str) (p-tmp str) (src-u32 str) (t0 str) (t1 str)) -> (list str)
+    (list (pu/ins (cat "and.b32 " t0 ", " src-u32 ", 0x7F80"))
+          (pu/ins (cat "setp.eq.u32 " dst-p ", " t0 ", 0x7F80"))
+          (pu/ins (cat "shr.u32 " t1 ", " src-u32 ", 16"))
+          (pu/ins (cat "and.b32 " t1 ", " t1 ", 0x7F80"))
+          (pu/ins (cat "setp.eq.u32 " p-tmp ", " t1 ", 0x7F80"))
+          (pu/ins (cat "or.pred " dst-p ", " dst-p ", " p-tmp))))
+
+  ;; Warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 in-place accumulation.
+  (def mma-m16n8k16-bf16 ((c0 str) (c1 str) (c2 str) (c3 str)
+                          (a0 str) (a1 str) (a2 str) (a3 str)
+                          (b0 str) (b1 str)) -> str
+    (pu/ins (cat "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {"
+                 c0 "," c1 "," c2 "," c3 "}, {"
+                 a0 "," a1 "," a2 "," a3 "}, {"
+                 b0 "," b1 "}, {"
+                 c0 "," c1 "," c2 "," c3 "}")))
+
+  ;; Predicated 16B cp.async.cg.shared.global.L2::128B with zero-fill when pred is false.
+  (def cp-async-16b-zero ((pred str) (smem-u32 str) (gmem-u64 str)) -> (list str)
+    (list (pu/ins (cat "@" pred " cp.async.cg.shared.global.L2::128B [" smem-u32 "], [" gmem-u64 "], 16"))
+          (pu/ins (cat "@!" pred " st.shared.v4.u32 [" smem-u32 "], {0, 0, 0, 0}"))))
+
+  ;; Full-mask warp butterfly shuffle on 32-bit registers.
+  (def shfl-bfly-b32 ((dst str) (src str) (delta i64) (clamp i64)) -> str
+    (pu/ins (cat "shfl.sync.bfly.b32 " dst ", " src ", " (str delta) ", " (str clamp) ", 0xffffffff")))
+
+  ;; Full-mask warp shuffle-up on 32-bit registers.
+  (def shfl-up-b32 ((dst str) (src str) (delta i64) (clamp i64)) -> str
+    (pu/ins (cat "shfl.sync.up.b32 " dst ", " src ", " (str delta) ", " (str clamp) ", 0xffffffff")))
+
+  ;; Full-mask warp indexed shuffle on 32-bit registers.
+  (def shfl-idx-b32 ((dst str) (src str) (lane str) (clamp i64)) -> str
+    (pu/ins (cat "shfl.sync.idx.b32 " dst ", " src ", " lane ", " (str clamp) ", 0xffffffff")))
+
+  ;; One butterfly step adding shuffled FP64 value into acc-f64 using scratch regs lo/hi/slo/shi/tmp-f64.
+  (def shfl-bfly-f64-sum ((acc str) (delta i64) (lo str) (hi str) (slo str) (shi str) (tmp str)) -> (list str)
+    (list (pu/ins (cat "mov.b64 {" lo ", " hi "}, " acc))
+          (shfl-bfly-b32 slo lo delta 31)
+          (shfl-bfly-b32 shi hi delta 31)
+          (pu/ins (cat "mov.b64 " tmp ", {" slo ", " shi "}"))
+          (pu/ins (cat "add.f64 " acc ", " acc ", " tmp))))
+
+  ;; Reduces FP64 register acc across deltas (e.g. (list 16 8 4 2 1) or (list 4 2 1)) in O(N).
+  (def- f64-warp-sum-loop ((acc str) (ds (list i64)) (lo str) (hi str) (slo str) (shi str) (tmp str)
+                           (res (list (list str)))) -> (list str)
+    (if (null ds)
+      (pu/cat-lines (reverse res))
+      (f64-warp-sum-loop acc (cdr ds) lo hi slo shi tmp
+                         (cons (shfl-bfly-f64-sum acc (car ds) lo hi slo shi tmp) res))))
+
+  ;; Emits warp butterfly sum reduction of FP64 register acc across deltas ds.
+  (def emit-f64-warp-sum ((acc str) (ds (list i64)) (lo str) (hi str) (slo str) (shi str) (tmp str)) -> (list str)
+    (f64-warp-sum-loop acc ds lo hi slo shi tmp nil))
+
+  ;; Emits warp-up inclusive scan for one list of deltas (e.g. (list 1 2 4 8 16)).
+  (def- scan-up-loop ((reg str) (lane str) (ds (list i64)) (tmp str) (p str)
+                      (acc (list (list str)))) -> (list str)
+    (if (null ds)
+      (pu/cat-lines (reverse acc))
+      (let ((d (car ds)))
+        (scan-up-loop reg lane (cdr ds) tmp p
+                      (cons (list (shfl-up-b32 tmp reg d 0)
+                                  (pu/ins (cat "setp.ge.u32 " p ", " lane ", " (str d)))
+                                  (pu/ins (cat "@" p " add.s32 " reg ", " reg ", " tmp)))
+                            acc)))))
+
+  ;; Parallel 256-thread CTA exclusive prefix scan of s32 `val` into `excl` + `cta-tot`.
+  ;; Requires smem symbol `sm-warp` (>= 36 bytes, 9 x s32) and scratch regs %r_sc_inc, %r_sc_tmp,
+  ;; %r_sc_wv, %r_sc_wi, %r_sc_addr, %r_sc_sm, %p_sc0, %p_sc1; uses `lane` (tid & 31) and `warp` (tid >> 5).
+  (def emit-cta-excl-scan-256 ((val str) (excl str) (cta-tot str) (lane str) (warp str)
+                               (sm-warp str) (lbl-pfx str)) -> (list str)
+    (let ((l-skip (cat lbl-pfx "_skw0")))
+      (pu/cat-lines
+        (list (list (pu/ins (cat "mov.s32 %r_sc_inc, " val)))
+              (scan-up-loop "%r_sc_inc" lane (list 1 2 4 8 16) "%r_sc_tmp" "%p_sc0" nil)
+              (list (pu/ins (cat "sub.s32 " excl ", %r_sc_inc, " val))
+                    (pu/ins (cat "setp.eq.u32 %p_sc0, " lane ", 31"))
+                    (pu/ins (cat "mov.u32 %r_sc_sm, " sm-warp))
+                    (pu/ins (cat "shl.b32 %r_sc_addr, " warp ", 2"))
+                    (pu/ins "add.u32 %r_sc_addr, %r_sc_sm, %r_sc_addr")
+                    (pu/ins "@%p_sc0 st.shared.s32 [%r_sc_addr], %r_sc_inc")
+                    (h90/bar-sync 0 256)
+                    (pu/ins (cat "setp.ne.u32 %p_sc0, " warp ", 0"))
+                    (pu/ins (cat "@%p_sc0 bra " l-skip))
+                    (pu/ins (cat "setp.lt.u32 %p_sc1, " lane ", 8"))
+                    (pu/ins (cat "shl.b32 %r_sc_addr, " lane ", 2"))
+                    (pu/ins "add.u32 %r_sc_addr, %r_sc_sm, %r_sc_addr")
+                    (pu/ins "mov.s32 %r_sc_wv, 0")
+                    (pu/ins "@%p_sc1 ld.shared.s32 %r_sc_wv, [%r_sc_addr]")
+                    (pu/ins "mov.s32 %r_sc_wi, %r_sc_wv"))
+              (scan-up-loop "%r_sc_wi" lane (list 1 2 4) "%r_sc_tmp" "%p_sc0" nil)
+              (list (pu/ins "sub.s32 %r_sc_tmp, %r_sc_wi, %r_sc_wv")
+                    (pu/ins "@%p_sc1 st.shared.s32 [%r_sc_addr], %r_sc_tmp")
+                    (pu/ins (cat "setp.eq.u32 %p_sc0, " lane ", 7"))
+                    (pu/ins "@%p_sc0 st.shared.s32 [%r_sc_sm+32], %r_sc_wi")
+                    (lbl l-skip)
+                    (h90/bar-sync 0 256)
+                    (pu/ins (cat "ld.shared.s32 " cta-tot ", [%r_sc_sm+32]"))
+                    (pu/ins (cat "shl.b32 %r_sc_addr, " warp ", 2"))
+                    (pu/ins "add.u32 %r_sc_addr, %r_sc_sm, %r_sc_addr")
+                    (pu/ins "ld.shared.s32 %r_sc_tmp, [%r_sc_addr]")
+                    (pu/ins (cat "add.s32 " excl ", " excl ", %r_sc_tmp")))))))
+
+  ;; Alignment-safe & odd-N-safe store of 2 BF16 outputs (v0, v1) at y-ptr + (row-off-s64 + nc-s32) * 2.
+  ;; Uses scratch regs %rd_st_p, %r_st_al, %r_st_pk, %r_st_n1, %rs_st_0, %rs_st_1, %h_st_0, %p_st0, %p_st1.
+  (def emit-st2-bf16-safe ((y-ptr str) (row-off-s64 str) (nc-s32 str) (n-s32 str)
+                           (v0-f32 str) (v1-f32 str) (lbl-pfx str)) -> (list str)
+    (let ((l-slow (cat lbl-pfx "_sl"))
+          (l-done (cat lbl-pfx "_dn")))
+      (list (pu/ins (cat "setp.ge.s32 %p_st0, " nc-s32 ", " n-s32))
+            (pu/ins (cat "@%p_st0 bra " l-done))
+            (pu/ins (cat "cvt.s64.s32 %rd_st_p, " nc-s32))
+            (pu/ins (cat "add.s64 %rd_st_p, %rd_st_p, " row-off-s64))
+            (pu/ins "shl.b64 %rd_st_p, %rd_st_p, 1")
+            (pu/ins (cat "add.u64 %rd_st_p, " y-ptr ", %rd_st_p"))
+            (pu/ins (cat "add.s32 %r_st_n1, " nc-s32 ", 1"))
+            (pu/ins (cat "setp.lt.s32 %p_st0, %r_st_n1, " n-s32))
+            (pu/ins "cvt.u32.u64 %r_st_al, %rd_st_p")
+            (pu/ins "and.b32 %r_st_al, %r_st_al, 3")
+            (pu/ins "setp.eq.u32 %p_st1, %r_st_al, 0")
+            (pu/ins "and.pred %p_st1, %p_st0, %p_st1")
+            (pu/ins (cat "@!%p_st1 bra " l-slow))
+            (h90/bf16x2-pack "%r_st_pk" v0-f32 v1-f32)
+            (pu/ins "st.global.u32 [%rd_st_p], %r_st_pk")
+            (pu/ins (cat "bra " l-done))
+            (lbl l-slow)
+            (pu/ins (cat "cvt.rn.bf16.f32 %h_st_0, " v0-f32))
+            (pu/ins "mov.b16 %rs_st_0, %h_st_0")
+            (pu/ins "st.global.u16 [%rd_st_p], %rs_st_0")
+            (pu/ins (cat "@!%p_st0 bra " l-done))
+            (pu/ins (cat "cvt.rn.bf16.f32 %h_st_0, " v1-f32))
+            (pu/ins "mov.b16 %rs_st_1, %h_st_0")
+            (pu/ins "st.global.u16 [%rd_st_p+2], %rs_st_1")
+            (lbl l-done))))
+
+  ;; IEEE-754 FP64 exp(x) for x <= 0.0 (Cody-Waite reduction + degree-13 Horner, <= 1 ULP).
+  ;; Handles NaN -> NaN, x <= -745.1332191019412 (incl. -Inf) -> 0.0, x == 0.0 -> 1.0, and subnormals.
+  ;; Uses scratch regs %fd_e_r, %fd_e_p, %fd_e_k, %fd_e_sc, %r_e_k, %r_e_e, %rd_e_b, %p_e0, %p_e1.
+  (def emit-f64-exp-neg ((dst-f64 str) (src-f64 str) (lbl-pfx str)) -> (list str)
+    (let ((l-nan (cat lbl-pfx "_nan"))
+          (l-zero (cat lbl-pfx "_z"))
+          (l-sub (cat lbl-pfx "_sub"))
+          (l-done (cat lbl-pfx "_dn")))
+      (list (pu/ins (cat "setp.nan.f64 %p_e0, " src-f64 ", " src-f64))
+            (pu/ins (cat "@%p_e0 bra " l-nan))
+            (pu/ins (cat "setp.le.f64 %p_e0, " src-f64 ", 0dC0874910D52D3052"))
+            (pu/ins (cat "@%p_e0 bra " l-zero))
+            ;; k = rint(x * log2(e)), r = (x - k * ln2_hi) - k * ln2_lo
+            (pu/ins (cat "mul.f64 %fd_e_k, " src-f64 ", 0d3FF71547652B82FE"))
+            (pu/ins "cvt.rni.f64.f64 %fd_e_k, %fd_e_k")
+            (pu/ins "cvt.rni.s32.f64 %r_e_k, %fd_e_k")
+            (pu/ins (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBFE62E42FEFA39EF, " src-f64))
+            (pu/ins "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBC7ABC9E3B39803F, %fd_e_r")
+            ;; Degree-13 Horner polynomial for exp(r) on |r| <= ln(2)/2 (<= 1 ULP vs libm)
+            (pu/ins "mov.f64 %fd_e_p, 0d3DE6124613A86D09")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E21EED8EFF8D898")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E5AE64567F544E4")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E927E4FB7789F5C")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EC71DE3A556C734")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EFA01A01A01A01A")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F2A01A01A01A01A")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F56C16C16C16C17")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F81111111111111")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FA5555555555555")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FC5555555555555")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FE0000000000000")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
+            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
+            ;; Scale by 2^k (split into 2^-512 * 2^(k+512) when k < -1022 for exact subnormals)
+            (pu/ins "setp.lt.s32 %p_e1, %r_e_k, -1022")
+            (pu/ins (cat "@%p_e1 bra " l-sub))
+            (pu/ins "add.s32 %r_e_e, %r_e_k, 1023")
+            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
+            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
+            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
+            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, %fd_e_sc"))
+            (pu/ins (cat "bra " l-done))
+            (lbl l-sub)
+            (pu/ins "add.s32 %r_e_e, %r_e_k, 1535")
+            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
+            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
+            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
+            (pu/ins "mul.f64 %fd_e_p, %fd_e_p, %fd_e_sc")
+            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, 0d1FF0000000000000"))
+            (pu/ins (cat "bra " l-done))
+            (lbl l-zero)
+            (pu/ins (cat "mov.f64 " dst-f64 ", 0d0000000000000000"))
+            (pu/ins (cat "bra " l-done))
+            (lbl l-nan)
+            (pu/ins (cat "mov.f64 " dst-f64 ", 0d7FF8000000000000"))
+            (lbl l-done)))))
