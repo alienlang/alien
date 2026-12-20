@@ -424,15 +424,16 @@
           (pack-ac-ehuf64! hu8 2048 14336 0
             (pack-ac-nbv! 1 (u8-vec-set-u32 (u8-vec-set-u32 tab 6144 0) 10240 0)))))))
 
-  ;; Builds 18432-byte R5 flt=15 encoder table [qms_y/c | zz/nzz | htab(4096B) | nb_val(8192B) | ehuf_ac64(4096B)].
+  ;; Builds R5 flt=15 encoder table: 18432B when hu8 is 4096B (1-pass fast), or 6144B when hu8 is empty (2-pass opt).
   (def build-r5-enc-tab-u8 ((q0 i64-vec) (q1 i64-vec) (ncomp i64) (zz i64-vec) (hu8 u8-vec)) -> u8-vec
     (let* ((qp0-p (fx>= (i64-vec-len q0) 128))
            (qc (if (fx= ncomp 3) q1 q0))
            (qpc-p (fx>= (i64-vec-len qc) 128))
-           ((t0 !u8-vec) (pack-qms-q! q0 zz 0 0 qp0-p (u8-vec-make 18432 0)))
+           (has-h (fx= (u8-vec-len hu8) 4096))
+           ((t0 !u8-vec) (pack-qms-q! q0 zz 0 0 qp0-p (u8-vec-make (if has-h 18432 6144) 0)))
            ((t1 !u8-vec) (pack-qms-q! qc zz 0 384 qpc-p t0))
            ((t2 !u8-vec) (pack-zz-u8! zz 0 t1)))
-      (if (fx= (u8-vec-len hu8) 4096)
+      (if has-h
         (pack-r5-enc-extra! hu8 (u8-vec-copy t2 2048 hu8 0 4096))
         t2)))
 
