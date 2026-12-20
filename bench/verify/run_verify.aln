@@ -3649,6 +3649,12 @@
     (vec "QuicCheckedExtracted" 'extracted "bench/verify/quic_checked/QuicCheckedExtracted.lean"
          "lib/quic_checked.aln"
          "@manifest:bench/verify/quic_checked/quic_roots.txt")
+    (vec "Tls13CheckedExtracted" 'extracted "bench/verify/tls13_checked/Tls13CheckedExtracted.lean"
+         "lib/tls13_checked.aln"
+         "@manifest:bench/verify/tls13_checked/tls13_roots.txt")
+    (vec "Http2CheckedExtracted" 'extracted "bench/verify/http2_checked/Http2CheckedExtracted.lean"
+         "lib/http2_checked.aln"
+         "@manifest:bench/verify/http2_checked/http2_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10497,6 +10503,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict quic_checked Init-only allowlist")))
          ((null (member "QuicCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import QuicCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "Tls13CheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Tls13CheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict tls13_checked Init-only allowlist")))
+         ((null (member "Tls13CheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import Tls13CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "Http2CheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Http2CheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict http2_checked Init-only allowlist")))
+         ((null (member "Http2CheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import Http2CheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
