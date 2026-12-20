@@ -1470,18 +1470,17 @@
                     ((fx= op 257)
                      (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3)
                           (fixnump (nth 4 ins)) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
-                    ((fx= op 270)
-                     (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3)
-                          (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 31)))
-                    ((fx= op 276) (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3) (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 255)))
-                    ((fx= op 278) (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3) (xav-reg-ok-p (nth 4 ins))))
+                    ((or (fx= op 270) (fx= op 393)) (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3) (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 31)))
+                    ((or (fx= op 276) (fx= op 398)) (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3) (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 255)))
+                    ((or (fx= op 278) (fx= op 394) (fx= op 395)) (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3) (xav-reg-ok-p (nth 4 ins))))
+                    ((or (fx= op 399) (fx= op 400)) (and (fx= al 4) (xav-reg-ok-p r2) (fixnump r3) (fx>= r3 0) (fx<= r3 31)))
                     ((or (fx= op 112) (fx= op 155) (fx= op 157) (fx= op 221) (fx= op 223) (fx= op 239)
                          (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 262) (fx= op 265) (fx= op 274) (fx= op 275) (fx= op 305)
                          (fx= op 337) (fx= op 338) (fx= op 345) (fx= op 354) (fx= op 355) (fx= op 356) (fx= op 357) (fx= op 360))
                      (and (fx= al 4) (xav-reg-ok-p r2) (fixnump r3) (fx>= r3 0) (fx<= r3 255)))
                     ((or (fx= op 110) (fx= op 125))
                      (and (or (fx= al 4) (and (fx= al 5) (equal (nth 4 ins) 0))) (xav-reg-ok-p r2) (xav-reg-ok-p r3)))
-                    ((or (fx= op 381) (fx= op 382) (fx= op 383)) (fx= al 2))
+                    ((or (fx= op 381) (fx= op 382) (fx= op 383) (fx= op 401) (fx= op 402) (fx= op 403) (fx= op 404)) (fx= al 2))
                     ((or (xcb-fma-p op) (xcb-simd-three-p op))
                      (and (fx= al 4) (xav-reg-ok-p r2) (xav-reg-ok-p r3)))
                     (t (and (fx= al 3) (xav-reg-ok-p r2)))))))
@@ -1497,7 +1496,7 @@
   (and (not (xcb-simd-vex128-p op ins))
        (or (xcb-simd-three-p op)
            (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                           (list 133 164 165 166 167 173 214 253 254 255 256 265 274 275 293 295 300 305 308 314 323 328 337 338 341 343 345 354 355 356 357 360 361 371 372 382)))))
+                           (list 133 164 165 166 167 173 214 253 254 255 256 265 274 275 293 295 300 305 308 314 323 328 337 338 341 343 345 354 355 356 357 360 361 371 372 382 401 402)))))
 
 ;; Read source abstract values of one validated x86-64 SIMD register op (reading full ymm for 256-bit VEX sources).
 (def xcb-simd-read (st (op i64) (ins list)) -> list
@@ -1507,11 +1506,11 @@
         (v256 (xcb-simd-vex256-p op ins)))
     (cond
       ((or (fx= op 79) (fx= op 259) (fx= op 343) (fx= op 372)) (list (xcb-reg st x2)))
-      ((or (fx= op 379) (fx= op 380)) (list (xcb-ymm st x1) (xcb-ymm st x2)))
-      ((fx= op 381) (list (xcb-ymm st x1)))
-      ((or (fx= op 382) (fx= op 383)) (let ((kv (get (at st 0) "k1"))) (list (if (null kv) (xct-top) kv))))
+      ((or (fx= op 379) (fx= op 380) (fx= op 399) (fx= op 400)) (list (xcb-ymm st x1) (xcb-ymm st x2)))
+      ((or (fx= op 381) (fx= op 403) (fx= op 404)) (list (xcb-ymm st x1)))
+      ((or (fx= op 382) (fx= op 383) (fx= op 401) (fx= op 402)) (let ((kv (get (at st 0) "k1"))) (list (if (null kv) (xct-top) kv))))
       ((or (fx= op 132) (fx= op 271) (fx= op 272)) (list (xcb-ymm st x2)))
-      ((or (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 260)) (list (xcb-reg st (fx+ 16 x2))))
+      ((or (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 260) (fx= op 396) (fx= op 397)) (list (xcb-reg st (fx+ 16 x2))))
       ((or (fx= op 112) (fx= op 258))
        (list (if (fx= (fxand (nth 3 ins) 1) 0) (xcb-reg st (fx+ 16 x2)) (xcb-yh st x2))))
       ((fx= op 92) (list (xcb-reg st d) (xcb-reg st x2)))
@@ -1525,7 +1524,7 @@
        (if v256
          (list (xcb-ymm st x1) (xcb-ymm st x2) (xcb-ymm st (nth 3 ins)))
          (list (xcb-reg st d) (xcb-reg st (fx+ 16 x2)) (xcb-reg st (fx+ 16 (nth 3 ins))))))
-      ((fx= op 278) (list (xcb-ymm st x2) (xcb-ymm st (nth 3 ins)) (xcb-ymm st (nth 4 ins))))
+      ((or (fx= op 278) (fx= op 394) (fx= op 395)) (list (xcb-ymm st x2) (xcb-ymm st (nth 3 ins)) (xcb-ymm st (nth 4 ins))))
       ((xcb-simd-three-p op) (if v256 (list (xcb-ymm st x2) (xcb-ymm st (nth 3 ins))) (list (xcb-reg st (fx+ 16 x2)) (xcb-reg st (fx+ 16 (nth 3 ins))))))
       ((fx= op 158) (list (xcb-reg st d) (xcb-reg st (fx+ 16 x2)) (xcb-reg st 16)))
       (t (list (xcb-reg st d) (xcb-reg st (fx+ 16 x2)))))))
@@ -1537,9 +1536,9 @@
         (d (fx+ 16 (nth 1 ins))))
     (cond
       ((fx= op 91) (xcb-set-flags st (xct-s r) nil))
-      ((or (fx= op 379) (fx= op 380) (fx= op 381)) (vec (put (at st 0) "k1" r) (at st 1) (at st 2) (at st 3)))
+      ((or (fx= op 379) (fx= op 380) (fx= op 381) (fx= op 399) (fx= op 400) (fx= op 403) (fx= op 404)) (vec (put (at st 0) "k1" r) (at st 1) (at st 2) (at st 3)))
       ((or (fx= op 80) (fx= op 260)) (xcb-set st x1 (car avs)))
-      ((or (fx= op 84) (fx= op 93) (fx= op 132) (fx= op 271) (fx= op 272) (fx= op 383)) (xcb-set st x1 r))
+      ((or (fx= op 84) (fx= op 93) (fx= op 132) (fx= op 271) (fx= op 272) (fx= op 383) (fx= op 396) (fx= op 397)) (xcb-set st x1 r))
       ((fx= op 94) (xcb-set st d (xct-join (car avs) (nth 1 avs))))
       ((or (fx= op 79) (fx= op 152)) (xcb-set st d (car avs)))
       ((fx= op 259) (xcb-set-ymm st x1 (car avs) (xct-const 0)))
@@ -1570,21 +1569,21 @@
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
                         194 198 200 201 202 203 208 209 212 213 214 215 216 223 225 226
-                        184 185 262 270 289 290 296 297 298 299 300 301 302 303 304 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325)))
+                        184 185 262 270 289 290 296 297 298 299 300 301 302 303 304 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 393 399 400)))
 
 ;; Fused multiply-add forms, which also read their destination.
 (def xcb-fma-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 110 125 161 162 175 176 215 216 303 304 317 318)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 110 125 161 162 175 176 215 216 303 304 317 318 398)))
 
 ;; Three-register AVX/AVX2/AVX-512 forms (dst, src1, src2[, imm]).
 (def xcb-simd-three-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 249 250 251 252 257 264 268 269 270 273 276 277 278 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 387)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 249 250 251 252 257 264 268 269 270 273 276 277 278 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 387 393 394 395 398)))
 
 ;; Modeled SIMD register opcodes.
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260 265 271 272 274 275 293 295 305 308 328 337 338 341 343 345 354 355 356 357 360 361 362 363 364 365 371 372 379 380 381 382 383))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260 265 271 272 274 275 293 295 305 308 328 337 338 341 343 345 354 355 356 357 360 361 362 363 364 365 371 372 379 380 381 382 383 396 397 401 402 403 404))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher

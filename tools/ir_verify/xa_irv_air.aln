@@ -962,7 +962,7 @@
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.sub" 2 2 nil) ("v.mul" 2 2 nil) ("v.min" 2 2 nil) ("v.max" 2 2 nil) ("v.umin" 2 2 nil) ("v.umax" 2 2 nil) ("v.sad" 2 2 nil)
     ("v.div" 2 2 nil) ("v.sqrt" 1 1 nil) ("v.sdot" 3 3 nil)
     ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
-    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
+    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.select" 3 3 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
@@ -1703,6 +1703,16 @@
 (def- xav-air-ivec32-p (ty) -> bool
   (and (stringp ty) (or (equal ty "vec:i8:32") (equal ty "vec:i16:16") (equal ty "vec:i32:8") (equal ty "vec:i64:4"))))
 
+;; True when vector type strings `a` and `b` (`"vec:ety:lanes"`) have identical lane count and lane byte width.
+(def- xav-air-vec-same-shape-p (a b) -> bool
+  (if (not (and (xav-air-vec-ty-p a) (xav-air-vec-ty-p b)))
+    nil
+    (let* ((ca (string-find a ":" 4))
+           (cb (string-find b ":" 4)))
+      (and (fx> ca 4) (fx> cb 4)
+           (equal (sub a (fx+ ca 1) (len a)) (sub b (fx+ cb 1) (len b)))
+           (fx= (xav-air-bitcast-bytes (sub a 4 ca)) (xav-air-bitcast-bytes (sub b 4 cb)))))))
+
 ;; Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 (def xav-air-v-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((mty (xav-air-lead-ty args))
@@ -1728,6 +1738,14 @@
              (t1 (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty)))
          (if (and (pairp dsts) (null (cdr dsts)) (xav-air-ivec32-p d0) (equal t0 d0) (equal t1 d0))
            nil "v.unpcklq expects 32-byte integer vectors")))
+      ((equal op "v.select")
+       (let ((tm (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
+             (tt (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty))
+             (tf (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty)))
+         (if (and (pairp dsts) (null (cdr dsts)) (xav-air-vec-ty-p d0)
+                  (xav-air-vec-same-shape-p tm d0) (equal tt d0) (equal tf d0))
+           nil
+           "v.select expects (mask, v_true, v_false) with matching vec dst and same-width/same-lanes mask")))
       ((or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
            (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.or") (equal op "v.and")
            (equal op "v.xor") (equal op "v.div") (equal op "v.sqrt"))
@@ -2215,6 +2233,87 @@
           (xav-air-check-term-types (nth 4 blk) env pfx)
           (xav-air-check-blks-types (cdr blks) env fn-name)))))
 
+;; True when any block in `blks` contains a `v.select` instruction.
+(def- xav-air-blks-has-vselect-p ((blks list)) -> bool
+  (and (pairp blks) (or (xav-list-any-p (lambda (ins) -> bool (equal (nth 1 ins) "v.select")) (nth 3 (car blks)))
+                        (xav-air-blks-has-vselect-p (cdr blks)))))
+
+;; Build SSA `var-name -> parsed-inst` map across all blocks (only run when `v.select` is present).
+(def- xav-air-build-def-m ((blks list) (m (map str any))) -> (map str any)
+  (if (null blks) m
+    (xav-air-build-def-m (cdr blks)
+      (xav-list-fold (lambda ((acc (map str any)) ins) -> (map str any)
+                       (let ((ds (nth 0 ins))) (if (and (pairp ds) (null (cdr ds))) (put acc (car (car ds)) ins) acc)))
+        m (nth 3 (car blks))))))
+
+;; True when integer `k` is canonical all-0s or all-1s at SIMD element type `ety`.
+(def- xav-air-canon-int-p (k (ety str)) -> bool
+  (and (numberp k) (not (f64p k))
+       (cond ((or (equal k 0) (equal k -1)) t) ((not (fixnump k)) nil)
+             ((equal ety "i8") (let ((u (fxand k 255))) (or (fx= u 0) (fx= u 255))))
+             ((equal ety "i16") (let ((u (fxand k 65535))) (or (fx= u 0) (fx= u 65535))))
+             ((or (equal ety "i32") (equal ety "f32")) (let ((u (fxand k 4294967295))) (or (fx= u 0) (fx= u 4294967295))))
+             (t nil))))
+
+;; True when scalar operand `src` is a constant all-0s or all-1s bit pattern for lane element type `ety`.
+(def- xav-air-canon-scalar-p (src (ety str) (def-m (map str any))) -> bool
+  (cond
+    ((xav-air-int-imm-p src) (xav-air-canon-int-p (nth 1 src) ety))
+    ((and (pairp src) (equal (xav-air-id (car src)) "f") (pairp (cdr src))) (equal (str (nth 1 src)) "0.0"))
+    ((xav-air-var-opnd-p src)
+     (let ((ins (get-or def-m (str src) nil)))
+       (if (and (not (null ins)) (equal (nth 1 ins) "l.bitcast"))
+         (let* ((rem (xav-air-after-ty (nth 2 ins))) (a0 (if (pairp rem) (car rem) nil)))
+           (and (xav-air-int-imm-p a0) (xav-air-canon-int-p (nth 1 a0) ety)))
+         nil)))
+    (t nil)))
+
+;; Tail-recursive worklist proving every SSA variable in `wl` produces a canonical all-0s/all-1s SIMD lane mask.
+(def- xav-air-canon-mask-wl ((wl xai-str-list) (seen xai-str-set) (def-m (map str any)) (steps i64)) -> bool
+  (cond
+    ((null wl) t) ((fx<= steps 0) nil)
+    ((has seen (car wl)) (xav-air-canon-mask-wl (cdr wl) seen def-m steps))
+    (t
+     (let* ((vn (car wl)) (rest (cdr wl)) (s1 (put seen vn t)) (ins (get-or def-m vn nil)))
+       (if (null ins) nil
+         (let ((op (nth 1 ins)) (as (nth 2 ins)))
+           (cond
+             ((or (equal op "v.cmpeq") (equal op "v.cmpgt")) (xav-air-canon-mask-wl rest s1 def-m (fx- steps 1)))
+             ((and (or (equal op "v.and") (equal op "v.or") (equal op "v.xor")) (fx= (xav-list-len as) 2)
+                   (xav-air-var-opnd-p (nth 0 as)) (xav-air-var-opnd-p (nth 1 as)))
+              (xav-air-canon-mask-wl (cons (str (nth 0 as)) (cons (str (nth 1 as)) rest)) s1 def-m (fx- steps 1)))
+             ((and (equal op "v.select") (fx= (xav-list-len as) 3)
+                   (xav-air-var-opnd-p (nth 0 as)) (xav-air-var-opnd-p (nth 1 as)) (xav-air-var-opnd-p (nth 2 as)))
+              (xav-air-canon-mask-wl (cons (str (nth 0 as)) (cons (str (nth 1 as)) (cons (str (nth 2 as)) rest))) s1 def-m (fx- steps 1)))
+             ((and (or (equal op "l.copy") (equal op "h.refine")) (pairp as) (xav-air-var-opnd-p (car as)))
+              (xav-air-canon-mask-wl (cons (str (car as)) rest) s1 def-m (fx- steps 1)))
+             ((equal op "v.broadcast")
+              (let* ((d0 (if (pairp (nth 0 ins)) (cdr (car (nth 0 ins))) nil))
+                     (c (if (xav-air-vec-ty-p d0) (string-find d0 ":" 4) -1))
+                     (ety (if (fx> c 4) (sub d0 4 c) ""))
+                     (rem (xav-air-after-ty as)) (src (if (pairp rem) (car rem) nil)))
+                (if (and (not (null src)) (xav-air-canon-scalar-p src ety def-m))
+                  (xav-air-canon-mask-wl rest s1 def-m (fx- steps 1)) nil)))
+             (t nil))))))))
+
+;; Verify every `v.select` mask operand across `blks` has canonical all-0s/all-1s provenance (zero cost when absent).
+(def- xav-air-check-vselect-masks ((blks list) (fn-name str)) -> (? str)
+  (if (not (xav-air-blks-has-vselect-p blks)) nil
+    (let ((def-m (xav-air-build-def-m blks (map))))
+      (xav-air-check-vselect-blks blks def-m fn-name))))
+
+;; Walk blocks verifying `v.select` mask provenance.
+(def- xav-air-check-vselect-blks ((blks list) (def-m (map str any)) (fn-name str)) -> (? str)
+  (if (null blks) nil
+    (let* ((blk (car blks)) (pfx (cat fn-name "/" (nth 1 blk) ": "))
+           (bad (xav-list-any-p (lambda (ins) -> bool
+                                  (and (equal (nth 1 ins) "v.select")
+                                       (not (and (pairp (nth 2 ins)) (xav-air-var-opnd-p (car (nth 2 ins)))
+                                                 (xav-air-canon-mask-wl (list (str (car (nth 2 ins)))) (map) def-m 256)))))
+                  (nth 3 blk))))
+      (if bad (cat pfx "v.select mask must be a canonical all-0s/all-1s lane mask")
+        (xav-air-check-vselect-blks (cdr blks) def-m fn-name)))))
+
 ;; Check each instruction of a block in order, returning the first type-discipline violation or nil.
 (def xav-air-check-insts-types ((insts list) (env vec) (pfx str)) -> (? str)
   (if (null insts)
@@ -2363,7 +2462,8 @@
                                                        (or (if priv-p nil (xav-air-fn-priv-attr-err fn-name fn-attrs))
                                                            (xav-air-fn-sig-err-opts fn-name (xav-air-pair-tys fparams nil) frets vr-p priv-p)
                                                            (xav-air-blk-params-valid-err blks fn-name)
-                                                           (xav-air-check-blks-types blks tenv fn-name))
+                                                           (xav-air-check-blks-types blks tenv fn-name)
+                                                           (xav-air-check-vselect-masks blks fn-name))
                                                        nil)))
                                         (cond
                                           ((not (null dom-err)) (values nil dom-err))

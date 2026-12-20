@@ -507,7 +507,7 @@
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def- xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
-    (or (xa-set-has op " l.bzhi l.select l.bswap l.rotr32 l.fence l.sys l.xchg l.xadd l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.sar v.shufb v.unpcklq v.cmpeq v.cmpgt v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+    (or (xa-set-has op " l.bzhi l.select l.bswap l.rotr32 l.fence l.sys l.xchg l.xadd l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.sar v.shufb v.unpcklq v.cmpeq v.cmpgt v.select v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
         (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
              (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2"))
         (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins)))))))
@@ -1704,6 +1704,10 @@
 ;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 (def- xa-be-x64-mir-v-tie-idx (opstr raw-args dsts vmap vrep-m)
   (cond
+    ((equal opstr "v.select")
+     (if (and (fx= (xa-list-len raw-args) 3) (eq (xa-air-v-op-tag (nth 0 raw-args)) 'var)
+              (pairp dsts) (let ((tb (xa-air-type-bytes (xa-air-v-param-type (car dsts))))) (or (fx<= tb 16) (fx= tb 64))))
+       0 nil))
     ((equal opstr "v.fma")
      (if (and (fx= (xa-list-len raw-args) 3) (eq (xa-air-v-op-tag (nth 0 raw-args)) 'var)
               (eq (xa-air-v-op-tag (nth 1 raw-args)) 'var) (eq (xa-air-v-op-tag (nth 2 raw-args)) 'var))
