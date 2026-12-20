@@ -16,11 +16,11 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/rope_crdt/results.json`, CPU 74, 7 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan CLEAN, All 10 Arms `med/min <= 1.039`, `1.19x` Suite Geomean)
+## Latest Verified Results (`bench/rope_crdt/results.json`, CPU 60, 7 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan CLEAN, All 10 Arms `med/min <= 1.028`, `1.29x` Suite Geomean, `2/2 #1` Clean Sweep)
 
-- **`rope` (`#1` overall):** Alien **89.24 ms** kernel (`99.80 ms` wall; **1.62x** faster than C -O3 `144.84 ms`, **2.52x** faster than Go `225.28 ms`, **5.16x** faster than Node.js `460.67 ms`, **19.83x** faster than Python `1,769.88 ms`).
-- **`rga` (Active WIP vs C -O3):** Alien **79.33 ms** kernel (`85.50 ms` wall; beats Go `386.95 ms` by **4.88x**, Node.js `773.73 ms` by **9.75x**, Python `2,499.80 ms` by **31.51x**; trails GCC 15.2.1 -O3 `69.71 ms` by `+13.8%` [`0.88x`], Active WIP).
+- **`rope` (`#1` overall):** Alien **89.07 ms** kernel (`101.16 ms` wall; **1.63x** faster than C -O3 `145.24 ms`, **2.51x** faster than Go `223.76 ms`, **5.18x** faster than Node.js `461.72 ms`, **20.00x** faster than Python `1,781.12 ms`).
+- **`rga` (`#1` overall):** Alien **68.86 ms** kernel (`74.21 ms` wall; **1.02x** faster than C -O3 `70.11 ms`, **5.45x** faster than Go `375.33 ms`, **11.04x** faster than Node.js `759.86 ms`, **36.83x** faster than Python `2,535.92 ms`).
 
-## Open Compiler Optimization Opportunities (Active WIP)
+## Open Compiler Optimization Opportunities
 
-- **Persistent RGA path-copying allocation (`rga` `79.33 ms` vs C `69.71 ms`, `+13.8%`):** Alien's persistent `RgaText` API preserves value immutability across 150,000 replica apply operations vs C's in-place mutable arrays. Further linear/affine `!RgaText` in-place FBIP mutation and compact unboxed B-tree node layouts are Active WIP.
+- **Compact unboxed B-tree node layouts (`rga`):** `-O2` flat-vector `vlin` FBIP (`rt_fbip_vec_set`) flipped persistent `RgaText` to `#1` overall (`68.86 ms` vs C `70.11 ms`), while compact unboxed B-tree node layouts can widen the margin further.
