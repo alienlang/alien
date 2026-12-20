@@ -180,7 +180,7 @@ bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len);
 bool am_bytes_have_nul(const uint8_t *s, uint32_t len);
 int  am_eff_native_validate_payload(const uint8_t *s, uint32_t len);
 /* Wave 3 DEEP_LINK canonical route grammar (`/` or `/` + `[A-Za-z0-9_-]+`
- * segments, no dots, escapes, query, fragment, ports; §A.5.4). */
+ * segments, no dots, escapes, query, fragment, ports; sec. A.5.4). */
 bool am_deep_link_route_valid(const uint8_t *s, uint32_t len);
 
 typedef struct {
@@ -762,6 +762,10 @@ void am_app_leave(AmApp *app);
 int  am_viewport_admit(AmApp *app, const AmEvRec *r);
 int  am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec);
 int  am_ev_to_val(AmExecCtx *ctx, const AmEvRec *r, AmVal *out);
+uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap);
+uint32_t *am_staged_ht_slot(AmApp *app, uint32_t **htp, uint32_t cap, int kind, uint32_t key);
+int       am_staged_ht_build(AmApp *app, int kind, uint32_t **out_ht, uint32_t *out_cap);
+uint32_t  am_staged_ht_find(const AmApp *app, const uint32_t *ht, uint32_t cap, int kind, uint32_t key);
 
 #ifndef ALIEN_TOUCH_RELEASE
 /* Mutual HMAC-SHA256 reload handshake (TOUCH 5.3). */
