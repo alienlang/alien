@@ -868,15 +868,22 @@
 
   ;; Enumerates non-directory entries matching glob (plus any `-type l` symlink, even suffixless directory symlinks)
   ;; under dir via `find -P ... -print0`, returning #(ok_bool paths err_msg) so symlinks and FIFOs fail closed.
-  (def- find-regular-paths ((dir str) (maxdepth i64) (glob str)) -> (vec any) (!io !fs-ro !exec !try)
+  ;; When prune-build is true, prunes build/.git/__pycache__ directories identically to bloat.aln.
+  (def- find-regular-paths ((dir str) (maxdepth i64) (glob str) (prune-build bool)) -> (vec any) (!io !fs-ro !exec !try)
     (if (not (lstat-dir-p (try-lstat dir)))
       (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
       (let* ((darg (find-dir-arg dir))
-             (argv (if (fx> maxdepth 0)
-                     (list "find" "-P" darg "-maxdepth" (str maxdepth)
-                           "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")
-                     (list "find" "-P" darg
-                           "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")))
+             (argv (cond
+                     ((fx> maxdepth 0)
+                      (list "find" "-P" darg "-maxdepth" (str maxdepth)
+                            "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0"))
+                     (prune-build
+                      (list "find" "-P" darg
+                            "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" ")" "-prune" ")"
+                            "-o" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0"))
+                     (t
+                      (list "find" "-P" darg
+                            "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0"))))
              (r (sh/exec-cmd argv "")))
         (if (fx= (at r 0) 0)
           (vec t (split-nul (at r 1) 0 nil) "")
@@ -914,8 +921,8 @@
                    (vec nil nil (cat "file changed during scan: " p)))))))))))
 
   ;; Recursively collects #(name lines rel) for regular .aln files under dir; returns #(ok_bool recs err_msg).
-  (def- scan-aln-locs ((dir str) (skip-gen bool)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((fr (find-regular-paths dir 0 "*.aln")))
+  (def- scan-aln-locs ((dir str) (skip-gen bool) (prune-build bool)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((fr (find-regular-paths dir 0 "*.aln" prune-build)))
       (if (at fr 0)
         (scan-aln-paths (at fr 1) (find-dir-arg dir) skip-gen nil)
         fr)))
@@ -1014,12 +1021,12 @@
   (def check-file-caps ((root str)) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((gen-all (cat root "/src/xa_compiler_all.aln"))
            (gen-st (try-lstat gen-all))
-           (sr0 (scan-aln-locs (cat root "/src") t))
+           (sr0 (scan-aln-locs (cat root "/src") t nil))
            (sr (if (and (pairp gen-st) (not (lstat-reg-p gen-st)))
                  (vec nil nil (cat "not a regular file: " gen-all))
                  sr0))
-           (lr (scan-aln-locs (cat root "/lib") nil))
-           (tr (scan-aln-locs (cat root "/tools") nil))
+           (lr (scan-aln-locs (cat root "/lib") nil nil))
+           (tr (scan-aln-locs (cat root "/tools") nil t))
            (ss (if (at sr 0) (summarize-locs (at sr 1) 3000 0 0 0) (vec -1 -1 -1)))
            (ls (if (at lr 0) (summarize-locs (at lr 1) 2000 0 0 0) (vec -1 -1 -1)))
            (ts (if (at tr 0) (summarize-locs (at tr 1) 3000 0 0 0) (vec -1 -1 -1)))
