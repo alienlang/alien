@@ -569,7 +569,8 @@ Compile the [i61 Wasm codec](../lib/web/wasm_rpc.aln) and the [local math server
 Set `PORT` and `SCHEMA_HASH` from that line. With Node.js and `fetch` available, run this round trip from a second terminal:
 
 ```bash
-node tests/web/wasm_rpc_e2e.mjs client.wasm "http://127.0.0.1:$PORT" "$SCHEMA_HASH"
+./build/alien --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --out-elf rpc-e2e
+./rpc-e2e client.wasm "http://127.0.0.1:$PORT" "$SCHEMA_HASH"
 ```
 
 In a browser, serve the `.wasm` and [`wasm_bridge.mjs`](../lib/web/wasm_bridge.mjs) as assets. Import `createAlienRpcWasmClient` from the bridge, pass it the Wasm bytes, and call `callHttpUnaryI61` with the endpoint URL, a BigInt, the schema hash as a string, and an optional timeout in milliseconds.
