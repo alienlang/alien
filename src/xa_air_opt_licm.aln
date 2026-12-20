@@ -635,9 +635,12 @@
             (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "summary_unsafe" (xa-air-blk-name (vec-ref blocks h)) "" nil))
             gs)
           (let* ((dd (xa-air-opt-licm-dedupe kept (map) (map) (map) nil))
-                 (nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
-                 (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
-            (xa-air-opt-licm-commit pre (nth 1 li) dd (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1) bm cx
+                 (opt (if (eq tcfg 'wasm)
+                        (map)
+                        (let* ((nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
+                               (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
+                          (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1)))))
+            (xa-air-opt-licm-commit pre (nth 1 li) dd opt bm cx
               gs (xa-air-blk-name (vec-ref blocks h)))))))))
 ;; Removes immutable vector/string length loads and disjoint-subtag packed-vec loads from `late` in call-free `sv-nomv` loops.
 (def- xa-air-opt-licm-drop-vl-late (insts late valtbl cx)
