@@ -72,10 +72,10 @@ theorem source_to_mir_sound
     (h1 : checkStage1Mod srcMod optMod w1 = true)
     (h2 : checkStage2Mod optMod mirMod abi w2 = true) :
     RefinesModH2Mir srcMod mirMod abi := by
-  intro ast fnName args tgtObs _ hNotUb hTgt
+  intro ast fnName args tgtObs hsrc hNotUb hTgt
   have heq : ∀ o, (∃ f1, evalAirFn srcMod fnName args ast f1 = .done o) ↔
                   (∃ f2, evalMirFnSt abi mirMod fnName args ast f2 = .done o) := fun o =>
-    (checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o).trans
+    (checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o hsrc).trans
     (checkStage2Mod_eval_eq optMod mirMod abi w2 h2 fnName args ast o)
   refine ⟨tgtObs, ?_, ?_⟩
   · cases tgtObs with
@@ -114,9 +114,13 @@ theorem source_to_wasm_sound
       WasmBehavAt ast bt len fidx args tgtObs m.stubRoles g.gShSp →
       ∃ srcObs, AirBehavAt ast srcMod fnName args srcObs ∧ ObsRefines tgtObs srcObs := by
     intro fnName fidx ast args tgtObs hL hNotUbH hTgt
+    have hsrc : ∃ f, findFn? srcMod fnName = some f := by
+      cases hf : findFn? srcMod fnName with
+      | some f => exact ⟨f, rfl⟩
+      | none => exact absurd ⟨0, by simp [evalAirFn, hf]⟩ hNotUbH
     have heq1 : ∀ o, (∃ f1, evalAirFn srcMod fnName args ast f1 = .done o) ↔
-                     (∃ f2, evalAirFn optMod fnName args ast f2 = .done o) :=
-      checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast
+                     (∃ f2, evalAirFn optMod fnName args ast f2 = .done o) := fun o =>
+      checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o hsrc
     have hNotUbL : ¬ AirBehavAt ast optMod fnName args (.fin .ub) := fun hub => hNotUbH ((heq1 .ub).mpr hub)
     obtain ⟨midObs, hMid, hObs⟩ := hL hNotUbL hTgt
     refine ⟨midObs, ?_, hObs⟩
@@ -138,9 +142,13 @@ theorem source_to_wasm_sound
         liftRef ce.2.2 userIdx ast args tgtObs (hRef ast args tgtObs) hNotUbH hTgt⟩
     · refine Or.inr ⟨body, kl?, innerInsts, ar, hbod, hStr, hPure, ?_⟩
       intro ast args initKl tgtObs hAr hLow3 hNotUbH hTgt
+      have hsrc : ∃ f, findFn? srcMod ce.2.2 = some f := by
+        cases hf : findFn? srcMod ce.2.2 with
+        | some f => exact ⟨f, rfl⟩
+        | none => exact absurd ⟨0, by simp [evalAirFn, hf]⟩ hNotUbH
       have heq1 : ∀ o, (∃ f1, evalAirFn srcMod ce.2.2 args ast f1 = .done o) ↔
-                       (∃ f2, evalAirFn optMod ce.2.2 args ast f2 = .done o) :=
-        checkStage1Mod_eval_eq srcMod optMod w1 h1 ce.2.2 args ast
+                       (∃ f2, evalAirFn optMod ce.2.2 args ast f2 = .done o) := fun o =>
+        checkStage1Mod_eval_eq srcMod optMod w1 h1 ce.2.2 args ast o hsrc
       have hNotUbL : ¬ AirBehavAt ast optMod ce.2.2 args (.fin .ub) := fun hub => hNotUbH ((heq1 .ub).mpr hub)
       obtain ⟨midObs, hMid, hObs⟩ := hInlRef ast args initKl tgtObs hAr hLow3 hNotUbL hTgt
       refine ⟨midObs, ?_, hObs⟩
