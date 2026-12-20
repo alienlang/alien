@@ -2471,27 +2471,36 @@
         ((and (xa-air-lo32-i64-var-p a1 valtbl) (xa-air-lo32-imm-ff-p a0 kff-m)) (xa-air-v-op-arg1 a1))
         (t nil)))))
 
-;; Fast pre-scan: returns `2` if `h.case` is present (bail), else `1` if `l.or`/`l.rotr32`/`4294967295` is found.
+;; Fast pre-scan: 6-bit mask (1=l.or, 2=l.shl, 4=l.shr, 8=rotr32/0xffffffff, 16=l.sext/sar3, 32=h.case).
 (def- xa-air-lo32-has-cand-insts ((insts vec) (i i64) (n i64) (st i64))
-  (if (or (fx>= i n) (fx= st 2))
+  (if (or (fx>= i n) (not (fx= (fxand st 32) 0)))
     st
     (let* ((ins (vec-ref insts i))
            (op (str (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
-           (st1 (cond
-                  ((equal op "h.case") 2)
-                  ((fx= st 1) 1)
-                  ((or (equal op "l.or") (equal op "l.rotr32")
+           (bit (cond
+                  ((equal op "h.case") 32)
+                  ((equal op "l.or") 1)
+                  ((equal op "l.shl") 2)
+                  ((equal op "l.shr") 4)
+                  ((or (equal op "l.rotr32")
                        (and (or (equal op "l.and") (equal op "l.add")) (pairp args) (pairp (cdr args))
                             (or (xa-air-lo32-imm-ff-p (car args) nil) (xa-air-lo32-imm-ff-p (cadr args) nil))))
-                   1)
+                   8)
+                  ((or (equal op "l.sext")
+                       (and (equal op "l.sar") (pairp args) (pairp (cdr args)) (equal (cadr args) '(imm-i 3))))
+                   16)
                   (t 0))))
-      (xa-air-lo32-has-cand-insts insts (fx+ i 1) n st1))))
+      (xa-air-lo32-has-cand-insts insts (fx+ i 1) n (fxor st bit)))))
 
-;; Fast pre-scan over blocks `b..nb-1`: returns `1` iff eligible (candidate present and zero `h.case`).
+;; Fast pre-scan over blocks `b..nb-1`: eligible iff zero `h.case` and bit 8 (rotr32/mask), bits 1+2+4, or bits 1+16
+;; (`l.sext`/`l.sar 3` paired with `l.or` strictly to preserve exact bit-identity with the prior `l.or` pre-scan).
 (def- xa-air-lo32-has-cand-blks ((blocks vec) (b i64) (nb i64) (st i64))
-  (if (or (fx>= b nb) (fx= st 2))
-    (fx= st 1)
+  (if (or (fx>= b nb) (not (fx= (fxand st 32) 0)))
+    (and (fx= (fxand st 32) 0)
+         (or (not (fx= (fxand st 8) 0))
+             (fx= (fxand st 7) 7)
+             (and (not (fx= (fxand st 1) 0)) (not (fx= (fxand st 16) 0)))))
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-lo32-has-cand-blks blocks (fx+ b 1) nb (xa-air-lo32-has-cand-insts iv 0 (vec-len iv) st)))))
 
