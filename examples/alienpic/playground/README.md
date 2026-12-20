@@ -46,8 +46,8 @@ python3 -m http.server --directory dist/alienpic-playground 8080
 
 ```sh
 # 17-group E2E suite (incl. 500-case deterministic PRNG fuzz, Native==Wasm32 differential oracle & #pg1 permalinks)
-node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground
-bun tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground
+./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground
+NODE_BIN=$(which bun) ./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground
 
 # 34 Init-only Lean 4.36.0 safety proofs (zero sorry, zero custom axioms)
 lean bench/verify/playground/PlaygroundGuardProofs.lean

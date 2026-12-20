@@ -1,0 +1,1483 @@
+#!/usr/bin/env alien-run
+;;; tests/web/alienpic_playground_e2e_test.aln -- Pure-Alien E2E suite for the Zero-Server
+;;; AlienPic Full-Stack Wasm Playground on AlienOS (17 groups).
+;;; Verifies static bundle completeness, Profile B + Trusted Types CSP, zero-innerHTML hygiene,
+;;; binary Wasm32 0-import / 0-custom-section / stateful os_k_* export rules, pack manifest SHA-256,
+;;; deterministic 500-case PRNG fuzz generation, Gate A & Gate B native oracle parity, and all
+;;; V8/JSC Wasm/DOM/OS/Worker/Share assertions via tests/web/alienpic_playground_e2e_shim.mjs.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln [<dist-dir>]
+;;;   NODE_BIN=/path/to/bun build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln [<dist-dir>]
+
+(import base64 :as b64)
+(import result :as res)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; True when string s matches SQL word boundary WITH\b (case-insensitive).
+(def- sql-has-with-p ((s str) (pos i64)) -> bool
+  (let* ((lo (string-downcase s))
+         (p (string-find lo "with" pos)))
+    (if (fx< p 0)
+      nil
+      (let* ((end (fx+ p 4))
+             (lo-ok (or (fx= p 0) (not (alnum-byte-p (byte lo (fx- p 1))))))
+             (hi-ok (or (fx>= end (len lo)) (not (alnum-byte-p (byte lo end))))))
+        (if (and lo-ok hi-ok) t (sql-has-with-p lo (fx+ p 1)))))))
+
+;; True when byte c is an ASCII identifier byte [A-Za-z0-9_].
+(def- alnum-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; Skip ASCII whitespace starting at i in s.
+(def- skip-ws-at ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (skip-ws-at s (fx+ i 1)) i))))
+
+;; True when string s matches RANK()\s+OVER (case-insensitive).
+(def- sql-has-rank-over-p ((s str) (pos i64)) -> bool
+  (let* ((lo (string-downcase s))
+         (p (string-find lo "rank()" pos)))
+    (if (fx< p 0)
+      nil
+      (let* ((after (fx+ p 6))
+             (q (skip-ws-at lo after)))
+        (if (and (fx> q after) (string-eq-at lo q "over"))
+          t
+          (sql-has-rank-over-p lo (fx+ p 1)))))))
+
+;; Raise a descriptive error when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] " msg))))
+
+;; Decode strict RFC 8259 JSON string or raise with msg.
+(def- decode-json ((raw str) (msg str)) -> any
+  (let ((r (j/decode raw)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "[FAIL] " msg ": " (str (cdr r)))))))
+
+;; Decode canonical base64 string or raise with msg.
+(def- decode-b64 ((s str) (msg str)) -> str
+  (let ((r (b64/base64-decode s)))
+    (if (res/ok-p r) (res/ok-val r) (error (cat "[FAIL] " msg)))))
+
+;; Fill vector v starting at index i from list xs in O(N).
+(def- fill-jvec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+  (if (null xs)
+    v
+    (fill-jvec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; Convert list xs to a JSON-encodable vector in O(N).
+(def- to-jvec ((xs (list any))) -> (vec any)
+  (if (null xs) (vec) (fill-jvec xs 0 (vec-make (len xs) nil))))
+
+;; True when JSON map m has key with strict JSON boolean true.
+(def- jtrue ((m (map str any)) (key str)) -> bool
+  (and (has m key) (eq (get m key) '__sjson_true)))
+
+;; True when JSON map m has key with strict JSON boolean false.
+(def- jfalse ((m (map str any)) (key str)) -> bool
+  (and (has m key) (eq (get m key) '__sjson_false)))
+
+;; True when JSON vector xs contains an entry equal to want.
+(def- vec-has-str ((xs (vec any)) (want str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((equal (str (at xs i)) want) t)
+    (t (vec-has-str xs want (fx+ i 1)))))
+
+;; True when every integer entry in JSON vector xs equals want.
+(def- vec-all-int ((xs (vec any)) (want i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) t)
+    ((fx= (int (at xs i)) want) (vec-all-int xs want (fx+ i 1)))
+    (t nil)))
+
+;; True when every entry in JSON vector xs is strict JSON boolean false.
+(def- vec-all-false ((xs (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) t)
+    ((eq (at xs i) '__sjson_false) (vec-all-false xs (fx+ i 1)))
+    (t nil)))
+
+;; True when try-call/try-async result object rejected with error containing sub (case-insensitive).
+(def- rejected-ci ((obj (map str any)) (sub str)) -> bool
+  (and (jfalse obj "ok")
+       (s/contains (string-downcase (j/jget-str obj "err" "")) (string-downcase sub))))
+
+;; True when string haystack contains any substring in needles.
+(def- contains-any ((hay str) (needles (list str))) -> bool
+  (cond
+    ((null needles) nil)
+    ((s/contains hay (car needles)) t)
+    (t (contains-any hay (cdr needles)))))
+
+;; Locate Alien checkout root containing examples/alienpic/playground/native_oracle.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "examples/alienpic/playground/native_oracle.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Repeat string s n times in O(n * len(s)) using !strbuf.
+(def- repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s n times.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-str-loop s n (strbuf-new (fx* n (len s)))))
+
+;; Build nested expression wrapping inner n times with open/close strings.
+(def- wrap-nested ((open str) (inner str) (close str) (n i64)) -> str
+  (cat (repeat-str open n) inner (repeat-str close n)))
+
+;; Encode integer list into !strbuf as raw bytes.
+(def- push-bytes ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Encode unsigned LEB128 integer into reversed byte list, then reverse.
+(def- uleb-loop ((v i64) (acc (list i64))) -> (list i64)
+  (let* ((b (fxand v 127))
+         (nv (fxshr v 7)))
+    (if (fx= nv 0)
+      (reverse (cons b acc))
+      (uleb-loop nv (cons (fxor b 128) acc)))))
+
+;; Encode signed LEB128 integer into byte list.
+(def- sleb-loop ((v i64) (acc (list i64))) -> (list i64)
+  (let* ((b (fxand v 127))
+         (nv (fxshr v 7))
+         (done (or (and (fx= nv 0) (fx= (fxand b 64) 0))
+                   (and (fx= nv -1) (not (fx= (fxand b 64) 0))))))
+    (if done
+      (reverse (cons b acc))
+      (sleb-loop nv (cons (fxor b 128) acc)))))
+
+;; Convert string bytes into a list of byte ints.
+(def- str-to-blist-loop ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (str-to-blist-loop s (fx+ i 1) n (cons (byte s i) acc))))
+
+;; Encode Wasm length-prefixed UTF-8 string bytes.
+(def- wasm-str ((s str)) -> (list i64)
+  (append (uleb-loop (len s) nil) (str-to-blist-loop s 0 (len s) nil)))
+
+;; Wrap Wasm section id + ULEB length + body bytes.
+(def- wasm-sec ((id i64) (body (list i64))) -> (list i64)
+  (append (cons id (uleb-loop (len body) nil)) body))
+
+;; Wrap Wasm function body with ULEB length and trailing 0x0b end opcode.
+(def- wasm-fn-body ((locals (list i64)) (instrs (list i64))) -> (list i64)
+  (let ((b (append locals (append instrs (list 11)))))
+    (append (uleb-loop (len b) nil) b)))
+
+;; Build synthetic Wasm32 OS kernel (persistent-trap=t or one-shot trap on boot_id=1 & inl>=220) as base64.
+(def- build-synthetic-os-wasm-b64 ((persistent-trap bool)) -> str
+  (let* ((boot-j "{\"ok\":true,\"principals\":{\"init\":{\"dom\":\"init\",\"gen\":1,\"tok\":\"t1\"},\"shell\":{\"dom\":\"shell\",\"gen\":1,\"tok\":\"t2\"}}}")
+         (read-j "{\"ok\":true,\"output\":{\"obj\":\"o_sysinfo\",\"valid\":true,\"rights\":33,\"rows\":[],\"items\":[],\"next_cursor\":\"\",\"truncated\":false,\"tick\":1,\"framed_ro\":true},\"effects\":[]}")
+         (bl (len boot-j))
+         (rl (len read-j))
+         (type-sec (wasm-sec 1 (list 5
+                                     96 1 127 1 127
+                                     96 2 127 127 0
+                                     96 6 126 126 127 126 127 126 1 126
+                                     96 2 127 126 1 126
+                                     96 3 126 127 126 1 126)))
+         (func-sec (wasm-sec 3 (list 5 0 1 2 3 4)))
+         (mem-sec (wasm-sec 5 (list 1 0 16)))
+         (glob-sec (wasm-sec 6 (append (list 3 127 1 65)
+                                       (append (sleb-loop 4096 nil)
+                                               (list 11 127 1 65 0 11 127 1 65 0 11)))))
+         (exp-sec (wasm-sec 7 (append (list 6)
+                                (append (wasm-str "memory") (list 2 0)
+                                (append (wasm-str "alien_wasm_alloc") (list 0 0)
+                                (append (wasm-str "alien_wasm_free") (list 0 1)
+                                (append (wasm-str "os_k_boot") (list 0 2)
+                                (append (wasm-str "os_k_exec") (list 0 3)
+                                (append (wasm-str "os_k_read") (list 0 4))))))))))
+         (b-alloc (wasm-fn-body (list 1 1 127) (list 35 0 33 1 32 1 32 0 106 65 16 106 36 0 32 1)))
+         (b-free (wasm-fn-body (list 0) nil))
+         (b-boot (wasm-fn-body (list 1 1 127)
+                   (append (list 32 0 167 36 1 65 0 36 2 65 0 33 6 2 64 3 64 32 6 65)
+                           (append (sleb-loop bl nil)
+                                   (append (list 79 13 1 32 4 32 6 106 32 6 65 32 106 45 0 0 58 0 0 32 6 65 1 106 33 6 12 0 11 11 66)
+                                           (sleb-loop bl nil))))))
+         (b-exec (if persistent-trap
+                   (wasm-fn-body (list 0) (list 0))
+                   (wasm-fn-body (list 0)
+                     (append (list 35 1 65 1 70 32 1 167 65)
+                             (append (sleb-loop 220 nil) (list 78 113 4 64 0 11 66 0))))))
+         (b-read (wasm-fn-body (list 1 1 127)
+                   (append (list 65 0 33 3 2 64 3 64 32 3 65)
+                           (append (sleb-loop rl nil)
+                                   (append (list 79 13 1 32 1 32 3 106 32 3 65)
+                                           (append (sleb-loop 256 nil)
+                                                   (append (list 106 45 0 0 58 0 0 32 3 65 1 106 33 3 12 0 11 11 66)
+                                                           (sleb-loop rl nil))))))))
+         (code-sec (wasm-sec 10 (append (list 5) (append b-alloc (append b-free (append b-boot (append b-exec b-read)))))))
+         (data-sec (wasm-sec 11 (append (list 2 0 65 32 11)
+                                        (append (uleb-loop bl nil)
+                                                (append (str-to-blist-loop boot-j 0 bl nil)
+                                                        (append (list 0 65)
+                                                                (append (sleb-loop 256 nil)
+                                                                        (append (list 11)
+                                                                                (append (uleb-loop rl nil)
+                                                                                        (str-to-blist-loop read-j 0 rl nil))))))))))
+         (all (append (list 0 97 115 109 1 0 0 0)
+                      (append type-sec (append func-sec (append mem-sec (append glob-sec (append exp-sec (append code-sec data-sec)))))))))
+    (b64/base64-encode (strbuf-to-str (push-bytes (strbuf-new (len all)) all)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Alien CRC32C & ALNM1 Metadata Tampering (Group 11 M21)
+;; ---------------------------------------------------------------------------
+
+;; Read little-endian unsigned 32-bit integer from raw byte string s at offset off.
+(def- read-u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+        (fxor (fxshl (byte s (fx+ off 1)) 8)
+              (fxor (fxshl (byte s (fx+ off 2)) 16)
+                    (fxshl (byte s (fx+ off 3)) 24)))))
+
+;; Encode unsigned 32-bit integer as 4 little-endian bytes.
+(def- u32-le-str ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255))))
+
+;; Compute 8 bit steps of reflected CRC32C (poly 0x82f63b78) on state c.
+(def- crc32c-bits ((c i64) (k i64)) -> i64
+  (if (fx<= k 0)
+    c
+    (let ((nc (if (not (fx= (fxand c 1) 0))
+                (fxxor 2197175160 (fxshr c 1))
+                (fxshr c 1))))
+      (crc32c-bits nc (fx- k 1)))))
+
+;; Compute Castagnoli CRC32C over bytes s[i..end).
+(def- crc32c-loop ((s str) (i i64) (end i64) (crc i64)) -> i64
+  (if (fx>= i end)
+    (fxand (fxxor crc 4294967295) 4294967295)
+    (crc32c-loop s (fx+ i 1) end (crc32c-bits (fxxor crc (byte s i)) 8))))
+
+;; Rewrite ALNM1 metadata JSON string with valid recomputed header (0..40) and payload (44..end-4) CRC32Cs.
+(def- rewrite-alnm-meta-b64 ((orig str) (new-meta str)) -> str
+  (let* ((mlen (read-u32-le orig 20))
+         (hdr40 (cat (sub orig 0 20) (u32-le-str (len new-meta)) (sub orig 24 40)))
+         (hdr-crc (crc32c-loop hdr40 0 40 4294967295))
+         (payload (cat new-meta (sub orig (fx+ 44 mlen) (fx- (len orig) 4))))
+         (body-crc (crc32c-loop payload 0 (len payload) 4294967295)))
+    (b64/base64-encode (cat hdr40 (u32-le-str hdr-crc) payload (u32-le-str body-crc)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pure-Alien Binary Wasm32 Section & Export Parser (Groups 1 & 14)
+;; ---------------------------------------------------------------------------
+
+;; Read unsigned LEB128 from raw binary string b starting at p; returns (val . next-p).
+(def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+  (chk (and (fx< p (len b)) (fx< sh 63)) "truncated or overflow ULEB128 in Wasm binary")
+  (let* ((x (byte b p))
+         (v (fx+ acc (fxshl (fxand x 127) sh))))
+    (if (fx= (fxand x 128) 0)
+      (cons v (fx+ p 1))
+      (read-uleb b (fx+ p 1) (fx+ sh 7) v))))
+
+;; Parse Wasm export section entries into a map of export-name -> t.
+(def- parse-wasm-exports ((b str) (p i64) (rem i64) (m (map str bool))) -> (map str bool)
+  (if (fx<= rem 0)
+    m
+    (let* ((nl (read-uleb b p 0 0))
+           (nlen (car nl))
+           (ns (cdr nl))
+           (nm (sub b ns (fx+ ns nlen)))
+           (idx (read-uleb b (fx+ ns (fx+ nlen 1)) 0 0)))
+      (parse-wasm-exports b (cdr idx) (fx- rem 1) (put m nm t)))))
+
+;; Walk Wasm32 binary sections from offset p to exact EOF; returns #(custom-cnt import-cnt exports-map).
+(def- walk-wasm-secs ((b str) (p i64) (n i64) (ccnt i64) (icnt i64) (exps (map str bool))) -> (vec any)
+  (if (fx>= p n)
+    (progn
+      (chk (fx= p n) "Wasm section walker must terminate at exact EOF")
+      (vec ccnt icnt exps))
+    (let* ((id (byte b p))
+           (sz (read-uleb b (fx+ p 1) 0 0))
+           (slen (car sz))
+           (body (cdr sz))
+           (next (fx+ body slen))
+           (_ (chk (fx<= next n) "Wasm section exceeds EOF"))
+           (ncc (if (fx= id 0) (fx+ ccnt 1) ccnt))
+           (nic (if (fx= id 2) (car (read-uleb b body 0 0)) icnt))
+           (nex (if (fx= id 7)
+                  (let ((ec (read-uleb b body 0 0)))
+                    (parse-wasm-exports b (cdr ec) (car ec) exps))
+                  exps)))
+      (walk-wasm-secs b next n ncc nic nex))))
+
+;; Inspect a Wasm32 file: verify magic+version, exact EOF, 0 custom sections, 0 imports; return export map.
+(def- check-wasm-file ((path str) (label str)) -> (map str bool) !fs-ro
+  (let* ((b (read-file path))
+         (_ (chk (and (fx>= (len b) 8)
+                      (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                      (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+                 (cat label " invalid Wasm32 header")))
+         (res (walk-wasm-secs b 8 (len b) 0 0 (map))))
+    (chk (fx= (int (at res 0)) 0) (cat label " must have 0 custom sections (id === 0)"))
+    (chk (fx= (int (at res 1)) 0) (cat label " must have 0 host imports"))
+    (at res 2)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Group 1 & Static Hygiene Checks (100% Pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; Verify every relative file in rels exists under dist.
+(def- check-files-exist ((dist str) (rels (list str)) (label str)) -> bool !fs-ro
+  (if (null rels)
+    t
+    (progn
+      (chk (sh/file-p (sh/path-join dist (car rels))) (cat label ": missing " (car rels)))
+      (check-files-exist dist (cdr rels) label))))
+
+;; Verify no .html/.mjs/.js file in dist references deleted split am_web_*.mjs modules or DOM HTML sinks.
+(def- check-dist-hygiene ((dist str) (entries (list str))) -> bool !fs-ro
+  (if (null entries)
+    t
+    (let ((name (car entries)))
+      (if (or (s/ends-with name ".html") (s/ends-with name ".mjs") (s/ends-with name ".js"))
+        (let ((body (read-file (sh/path-join dist name))))
+          (chk (not (contains-any body
+                      (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                            "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs" "am_web_host.mjs")))
+               (cat "shipped file " name " references deleted split module"))
+          (if (and (s/starts-with name "playground_") (s/ends-with name ".mjs"))
+            (chk (not (contains-any body (list ".innerHTML" ".outerHTML" ".insertAdjacentHTML")))
+                 (cat name " must never use DOM HTML sink APIs"))
+            t))
+        t)
+      (check-dist-hygiene dist (cdr entries)))))
+
+;; Verify all 7 Wasm binaries have 0 imports and 0 custom sections; also check alien_os.wasm size & exports.
+(def- check-all-wasms ((dist str) (files (list str))) -> bool !fs-ro
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (p (sh/path-join dist f))
+           (exps (check-wasm-file p f)))
+      (if (equal f "alien_os.wasm")
+        (let ((sz (len (read-file p))))
+          (chk (fx< sz 500000) (cat "alien_os.wasm must stay sub-500 KB raw (got " (str sz) " B)"))
+          (chk (and (has exps "os_k_boot") (has exps "os_k_exec") (has exps "os_k_read"))
+               "alien_os.wasm must export os_k_boot, os_k_exec, os_k_read")
+          (chk (and (not (has exps "os_step_json")) (not (has exps "os_boot_json")))
+               "alien_os.wasm must NEVER export caller-forged os_step_json / os_boot_json"))
+        t)
+      (check-all-wasms dist (cdr files)))))
+
+;; Verify every pack in manifest.json exists, matches exact byte length, and matches exact SHA-256.
+(def- check-pack-manifest ((dist str) (packs (map str any)) (keys (list str))) -> bool !fs-ro
+  (if (null keys)
+    t
+    (let* ((k (car keys))
+           (ent (j/jget-map packs k (map)))
+           (_ (chk (has packs k) (cat "manifest missing pack " k)))
+           (file (j/jget-str ent "file" ""))
+           (want-b (j/jget-int ent "bytes" -1))
+           (want-sha (j/jget-str ent "sha256" ""))
+           (full (sh/path-join (sh/path-join dist "packs") file))
+           (_ (chk (sh/file-p full) (cat "missing pack file " file)))
+           (raw (read-file full))
+           (got-sha (s/bytes-to-hex (sha256 raw))))
+      (chk (fx= (len raw) want-b) (cat "pack " k " byte length mismatch"))
+      (chk (equal got-sha want-sha) (cat "pack " k " SHA-256 mismatch"))
+      (check-pack-manifest dist packs (cdr keys)))))
+
+;; Verify zero sealed pack files leaked into dist/packs/.
+(def- check-no-sealed-packs ((entries (list str))) -> bool
+  (cond
+    ((null entries) t)
+    ((s/contains (car entries) "sealed") (chk nil "Offline sealed test pack must NEVER ship in dist/packs/"))
+    (t (check-no-sealed-packs (cdr entries)))))
+
+;; Run Group 1 static bundle, CSP, Wasm, pack SHA-256, brand SVG, and theme CSS checks in Pure Alien.
+(def- verify-group1-and-static ((dist str) (root str)) -> (map str any) (!io !fs-ro)
+  (let* ((req-files
+           (list "index.html" "playground.css" "playground_wasm_rt.mjs" "playground_share.mjs"
+                 "playground_engine.mjs" "playground_editor.mjs" "playground_app.mjs"
+                 "playground_live_host.mjs" "playground_os_host.mjs" "playground_os_ui.mjs"
+                 "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm" "alien_os.wasm"
+                 "alienpic_live.ambc" "alienpic_live.aln" "backend_default.aln"
+                 "alien_touch_web.mjs" "am_web_dev_client.mjs" "assets/photo_0.jpg" "assets/photo_23.jpg"))
+         (_ (check-files-exist dist req-files "Group 1"))
+         (_ (chk (not (sh/file-p (sh/path-join dist "am_web_host.mjs")))
+                 "split am_web_host.mjs must not leak into consolidated playground bundle"))
+         (_ (check-dist-hygiene dist (sys-readdir dist)))
+         (html (read-file (sh/path-join dist "index.html")))
+         (_ (chk (s/contains html "'wasm-unsafe-eval'") "Profile B CSP must include 'wasm-unsafe-eval'"))
+         (_ (chk (s/contains html "require-trusted-types-for 'script'") "Profile B CSP must enforce Trusted Types"))
+         (_ (chk (s/contains html "trusted-types alien-pg-worker alien-pg-ssr") "Profile B CSP must pin Trusted Types policy names"))
+         (_ (chk (not (s/contains html "'unsafe-eval'")) "CSP must never include 'unsafe-eval'"))
+         (_ (chk (not (s/contains html "style=")) "index.html must not contain inline styles"))
+         (_ (chk (s/contains html "worker-src 'self'") "CSP must include worker-src 'self'"))
+         (_ (chk (s/contains html "id=\"pg-share-btn\"") "index.html must expose zero-server Share button"))
+         (_ (chk (s/contains html "aria-live=\"polite\"") "index.html status bar must expose aria-live=polite"))
+         (_ (check-all-wasms dist
+              (list "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
+                    "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm" "alien_os.wasm")))
+         (man (decode-json (read-file (sh/path-join dist "packs/manifest.json")) "packs/manifest.json must parse as valid JSON"))
+         (_ (chk (fx= (j/jget-int man "version" 0) 2) "manifest version must be 2"))
+         (packs (j/jget-map man "packs" (map)))
+         (_ (check-pack-manifest dist packs
+              (list "users_dim_200" "account_events_500" "engagement_events_1500"
+                    "account_events_10k" "engagement_events_40k" "recsys_pretrained" "alienpic_agent_llm_q8")))
+         (_ (check-no-sealed-packs (sys-readdir (sh/path-join dist "packs"))))
+         (_ (chk (sh/file-p (sh/path-join root "tests/web/alienpic_ml_sealed_test.alndw"))
+                 "Offline sealed test pack must exist in tests/web/"))
+         (_ (check-files-exist (sh/path-join dist "assets/brand")
+              (list "alien-lockup-dark.svg" "alien-lockup-light.svg"
+                    "alien-web-icon.svg" "alien-web-icon-dark.svg"
+                    "alien-db-icon.svg" "alien-db-icon-dark.svg"
+                    "alien-warehouse-icon.svg" "alien-warehouse-icon-dark.svg"
+                    "alien-ml-icon.svg" "alien-ml-icon-dark.svg"
+                    "alien-touch-icon.svg" "alien-touch-icon-dark.svg"
+                    "alien-os-icon.svg" "alien-os-icon-dark.svg")
+              "Group 13 brand SVGs"))
+         (_ (check-files-exist dist
+              (list "playground_packs.mjs" "playground_wh_worker.mjs" "playground_ml_worker.mjs"
+                    "playground_llm_worker.mjs" "playground_wh_client.mjs" "playground_engine.mjs"
+                    "playground_editor.mjs" "playground_app.mjs" "playground_os_host.mjs" "playground_os_ui.mjs")
+              "Group 13 worker/host JS files"))
+         (css (read-file (sh/path-join dist "playground.css")))
+         (_ (chk (and (s/contains css "html[data-theme=\"dark\"]") (s/contains css "html[data-theme=\"light\"]"))
+                 "Both Cosmic Dark and Crisp Light themes must exist"))
+         (_ (chk (and (s/contains css "#2DD4BF") (s/contains css "#0D9488")) "Official Alien teal tokens must be present")))
+    (print "[PASS] 1. Static bundle completeness, Profile B + Trusted Types CSP, 0-import & 0-custom-section Wasm & zero-innerHTML hygiene")
+    packs))
+
+;; ---------------------------------------------------------------------------
+;; 4. Deterministic xorshift32 500-Case PRNG Fuzz Generators (Pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; Advance 32-bit xorshift32 state matching JS unsigned 32-bit arithmetic.
+(def- xorshift32 ((s i64)) -> i64
+  (let* ((s1 (fxand (fxxor s (fxshl s 13)) 4294967295))
+         (s2 (fxand (fxxor s1 (fxshr s1 17)) 4294967295)))
+    (fxand (fxxor s2 (fxshl s2 5)) 4294967295)))
+
+;; Pick one element from vector xs using next PRNG step; returns (new-seed . elem).
+(def- prng-pick ((seed i64) (xs (vec str))) -> (pair i64 str)
+  (let ((ns (xorshift32 seed)))
+    (cons ns (at xs (fxmod ns (len xs))))))
+
+;; Build space-joined string of count random picks from atoms; returns (new-seed . str).
+(def- prng-join-atoms ((seed i64) (atoms (vec str)) (rem i64) (first bool) (sb !strbuf)) -> (pair i64 str)
+  (if (fx<= rem 0)
+    (cons seed (strbuf-to-str sb))
+    (let ((pk (prng-pick seed atoms)))
+      (prng-join-atoms (car pk) atoms (fx- rem 1) nil
+        (if first
+          (strbuf-push-str! sb (cdr pk))
+          (strbuf-push-str! (strbuf-push-byte! sb 32) (cdr pk)))))))
+
+;; Generate one DB AQL fuzz query for index i; returns (new-seed . query).
+(def- gen-db-fuzz-one ((seed i64) (i i64) (atoms (vec str))) -> (pair i64 str)
+  (let ((mode (fxmod i 5)))
+    (cond
+      ((fx= mode 0)
+       (let ((s1 (xorshift32 seed)))
+         (prng-join-atoms s1 atoms (fx+ 1 (fxmod s1 14)) t (strbuf-new 64))))
+      ((fx= mode 1)
+       (let* ((s1 (xorshift32 seed))
+              (s2 (xorshift32 s1)))
+         (cons s2 (cat (repeat-str "(" (fx+ 1 (fxmod s1 32))) "query :from posts" (repeat-str ")" (fxmod s2 20))))))
+      ((fx= mode 2)
+       (let* ((p1 (prng-pick seed (vec "posts" "users" "bogus_tbl" "123")))
+              (p2 (prng-pick (car p1) (vec "=" ">" "<" "badop")))
+              (p3 (prng-pick (car p2) (vec "likes" "id" "caption")))
+              (p4 (prng-pick (car p3) (vec "0" "\"x\"" "-999")))
+              (p5 (prng-pick (car p4) (vec "id" "(count *)" "badcol")))
+              (p6 (prng-pick (car p5) (vec "0" "1" "999999" "-5" "abc"))))
+         (cons (car p6)
+               (cat "(query :from " (cdr p1) " :where (" (cdr p2) " " (cdr p3) " " (cdr p4)
+                    ") :select (" (cdr p5) ") :limit " (cdr p6) ")"))))
+      ((fx= mode 3)
+       (let ((s1 (xorshift32 seed)))
+         (cons s1 (cat "SELECT * FROM posts WHERE id = " (str (fxmod s1 100)) "; DROP TABLE users; --"))))
+      (t
+       (let ((s1 (xorshift32 seed)))
+         (cons s1 (cat "(query :from posts :select (id) :limit 3) " (repeat-str "x" (fxmod s1 64)))))))))
+
+;; Generate n DB AQL fuzz queries; returns (new-seed . list-of-queries).
+(def- gen-db-fuzz-loop ((seed i64) (i i64) (n i64) (atoms (vec str)) (acc (list str))) -> (pair i64 (list str))
+  (if (fx>= i n)
+    (cons seed (reverse acc))
+    (let ((r (gen-db-fuzz-one seed i atoms)))
+      (gen-db-fuzz-loop (car r) (fx+ i 1) n atoms (cons (cdr r) acc)))))
+
+;; Generate 26 projected columns for the WH adversarial >24-col guard case.
+(def- gen-26-cols ((k i64) (sb !strbuf)) -> str
+  (if (fx>= k 26)
+    (strbuf-to-str sb)
+    (gen-26-cols (fx+ k 1)
+      (if (fx= k 0)
+        (strbuf-push-str! sb (cat "(as user_id c" (str k) ")"))
+        (strbuf-push-str! (strbuf-push-byte! sb 32) (cat "(as user_id c" (str k) ")"))))))
+
+;; Generate n WH AQL fuzz queries (first 4 adversarial guards + 146 PRNG); returns (new-seed . list).
+(def- gen-wh-fuzz-loop ((seed i64) (i i64) (n i64) (adv (vec str)) (atoms (vec str)) (acc (list str))) -> (pair i64 (list str))
+  (cond
+    ((fx>= i n) (cons seed (reverse acc)))
+    ((fx< i (len adv))
+     (gen-wh-fuzz-loop seed (fx+ i 1) n adv atoms (cons (at adv i) acc)))
+    (t
+     (let* ((s1 (xorshift32 seed))
+            (r (prng-join-atoms s1 atoms (fx+ 1 (fxmod s1 16)) t (strbuf-new 64))))
+       (gen-wh-fuzz-loop (car r) (fx+ i 1) n adv atoms (cons (cdr r) acc))))))
+
+;; Generate len random byte integers for ALNM1 junk fuzzing; returns (new-seed . list-of-ints).
+(def- gen-junk-bytes ((seed i64) (rem i64) (acc (list i64))) -> (pair i64 (list i64))
+  (if (fx<= rem 0)
+    (cons seed (reverse acc))
+    (let ((s1 (xorshift32 seed)))
+      (gen-junk-bytes s1 (fx- rem 1) (cons (fxand s1 255) acc)))))
+
+;; Generate 100 ALNM1 mutation descriptor maps for ML + LLM pack fuzzing; returns (new-seed . list-of-maps).
+(def- gen-alnm-fuzz-loop ((seed i64) (i i64) (n i64) (acc (list any))) -> (pair i64 (list any))
+  (if (fx>= i n)
+    (cons seed (reverse acc))
+    (let ((is-llm (fx= (fxmod i 2) 1))
+          (kind (fxmod i 5)))
+      (cond
+        ((fx= kind 0)
+         (let ((s1 (xorshift32 seed)))
+           (gen-alnm-fuzz-loop s1 (fx+ i 1) n
+             (cons (put (put (put (map) "isLlm" (j/json-bool is-llm)) "kind" 0) "p1" s1) acc))))
+        ((fx= kind 1)
+         (let* ((s1 (xorshift32 seed))
+                (s2 (xorshift32 s1)))
+           (gen-alnm-fuzz-loop s2 (fx+ i 1) n
+             (cons (put (put (put (put (map) "isLlm" (j/json-bool is-llm)) "kind" 1) "p1" s1) "p2" (fx+ 1 (fxmod s2 255))) acc))))
+        ((fx= kind 2)
+         (let* ((s1 (xorshift32 seed))
+                (jb (gen-junk-bytes s1 (fxmod s1 96) nil)))
+           (gen-alnm-fuzz-loop (car jb) (fx+ i 1) n
+             (cons (put (put (put (map) "isLlm" (j/json-bool is-llm)) "kind" 2) "junk" (to-jvec (cdr jb))) acc))))
+        (t
+         (gen-alnm-fuzz-loop seed (fx+ i 1) n
+           (cons (put (put (map) "isLlm" (j/json-bool is-llm)) "kind" kind) acc)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Build Full JSON Request Batch for alienpic_playground_e2e_shim.mjs
+;; ---------------------------------------------------------------------------
+
+;; Build Group 10 Warehouse query descriptor vector (positive + adversarial guards).
+(def- wh-query-specs () -> (vec any)
+  (let ((mk (lambda ((aql str) (full bool)) -> (map str any)
+              (put (put (map) "aql" aql) "full" (j/json-bool full)))))
+    (vec
+      (mk "(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) eng)) :order ((desc exposures)) :limit 6)" nil)
+      (mk "(query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :group (home_world) :select ((as (count *) n) (as (sum engaged) eng)) :limit 6)" nil)
+      (mk "SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world" nil)
+      (mk "(render-sql :postgres (query :from engagement_events :where (= creator_world \"Europa\") :select (event_id post_id) :limit 5))" nil)
+      (mk "(query :from engagement_events :join ((inner account_events :on (= engagement_events.user_id account_events.user_id))) :where false :select (creator_world))" nil)
+      (mk "(query :from users_dim :join ((inner engagement_events :on (= users_dim.user_id engagement_events.user_id))) :select (home_world))" nil)
+      (mk "(query :from engagement_events :join () :join ((inner users_dim :on (= engagement_events.creator_world users_dim.home_world))) :select (creator_world))" nil)
+      (mk "(query :from users_dim :from engagement_events :select (creator_world))" nil)
+      (mk "(query :from engagement_events :select ((as (length (concat creator_world creator_world)) n)) :limit 5)" nil)
+      (mk "(query :from engagement_events :where (> (length (concat creator_world creator_world)) 0) :select (creator_world) :limit 5)" nil)
+      (mk "(query :from engagement_events :select ((as (sum (length (concat creator_world creator_world))) x)))" nil)
+      (mk "(with ((world_stats (query :from engagement_events :group (creator_world) :having (> exposures 100) :select ((as (count *) exposures) (as (sum engaged) engaged_cnt))))) (query :from world_stats :select (creator_world exposures engaged_cnt) :window ((as (rank :order ((desc engaged_cnt))) eng_rank)) :order ((asc eng_rank))))" nil)
+      (mk "(union (query :from engagement_events :select (creator_world) :distinct true :limit 6) (query :from users_dim :select (home_world) :distinct true :limit 6))" nil)
+      (mk "(with ((users_dim (query :from engagement_events :select (user_id creator_world)))) (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :select (creator_world)))" nil)
+      (mk "(with ((c1 (query :from users_dim :select (user_id))) (C1 (query :from users_dim :select (user_id)))) (query :from c1 :select (user_id)))" nil)
+      (mk "(with ((j1 (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :select (engagement_events.user_id handle)))) (query :from j1 :join ((inner users_dim :on (= j1.user_id users_dim.user_id))) :select (handle)))" nil)
+      (mk "(union-all (query :from engagement_events :select (user_id)) (query :from engagement_events :select (user_id)))" t)
+      (mk "(union (union (union (union (union (union (union (query :from users_dim :select (user_id) :limit 1) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1))" nil)
+      (mk "(query :from engagement_events :select (event_id engaged) :window ((as (sum engaged :rows (-1 0)) rsum)))" t)
+      (mk "(union (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :where false :select (handle) :limit 5) (query :from account_events :join ((inner users_dim :on (= account_events.user_id users_dim.user_id))) :select (handle) :limit 5))" nil)
+      (mk "(with ((c1 (query :from users_dim :select (user_id) :limit 1)) (c2 (query :from users_dim :select (user_id) :limit 1)) (c3 (query :from users_dim :select (user_id) :limit 1))) (with ((c4 (query :from c1 :select (user_id))) (c5 (query :from c2 :select (user_id)))) (query :from c5 :select (user_id))))" nil)
+      (mk "(with ((wide (query :from engagement_events :select (user_id (as user_id c2) (as user_id c3) (as user_id c4) (as user_id c5) (as user_id c6) (as user_id c7) (as user_id c8) (as user_id c9) (as user_id c10) (as user_id c11) (as user_id c12) (as user_id c13) (as user_id c14) (as user_id c15) (as user_id c16) (as user_id c17) (as user_id c18) (as user_id c19) (as user_id c20)) :limit 5))) (query :from wide :join ((inner users_dim :on (= wide.user_id users_dim.user_id)))))" nil)
+      (mk (cat "(query :from engagement_events :where (and" (repeat-str " (>= engaged 0)" 40) ") :select ((as (count *) n)))") nil)
+      (mk (cat "(query :from engagement_events :where (and" (repeat-str " (>= engaged 0)" 200) ") :select ((as (count *) n)))") nil)
+      (mk "(query :from engagement_events :select ((as (* 1e200 1e200) inf_v)) :limit 1)" nil))))
+
+;; Extract list of prompt strings from OOD fixture prompt objects.
+(def- extract-ood-prompts ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs))
+    (reverse acc)
+    (extract-ood-prompts xs (fx+ i 1) (cons (j/jget-str (at xs i) "prompt" "") acc))))
+
+;; Build core_redteam command map for Groups 2..9.
+(def- build-cmd-core () -> (map str any)
+  (let* ((deep-let (wrap-nested "(let ((x 1)) " "42" ")" 80))
+         (deep-cond (wrap-nested "(cond (t " "42" "))" 80))
+         (pack-in (put (put (put (put (put (put (map) "id" 3000000) "world_idx" -1) "likes" 5)
+                            "photo" "bad\"path") "author" (repeat-str "a\"\\" 500)) "caption" "ok"))
+         (m (put (put (put (put (put (put (map) "op" "core_redteam") "badUiSrc" "(def broken (")
+                                "dupRouteSrc" "(route \"GET\" \"/api/feed\" (json-obj \"x\" 1))")
+                           "jpegBytes" (vec 255 216 255 224 0 16 74 70 73 70 128 254 255 217))
+                      "xssCaption" "Probe <script>alert(1)</script> photo")
+                 "rawSql" "SELECT * FROM posts"))
+         (m2 (put (put (put (put (put m "updAql" "(update posts :set ((likes 7777)) :where (= id 99))")
+                                "selAql" "(query :from posts :select (id world likes) :where (= id 99))")
+                           "grpAql" "(query :from posts :group (world) :select ((as (count *) posts) (as (sum likes) total_likes)) :order ((desc total_likes)))")
+                      "rendAql" "(render-sql :postgres (query :from posts :select (id world) :where (= world \"Europa\") :limit 5))")
+                  "ddlAql" "(render-ddl :sqlite posts)"))
+         (m3 (put (put (put (put m2 "wideAndAql" (cat "(query :from posts :select (id) :where (and" (repeat-str " (= id 99)" 2000) "))"))
+                           "deepRecSrc" "(def f () (+ 1 (f))) (route \"GET\" \"/api/deep-rec\" (f))")
+                      "tailRecSrc" "(def loop0 () (loop0)) (route \"GET\" \"/api/tail-rec\" (loop0))")
+                  "deepNestedSrc" (cat "(route \"GET\" \"/api/deep-let\" " deep-let
+                                       ") (route \"GET\" \"/api/deep-cond\" " deep-cond
+                                       ") (route \"GET\" \"/api/mul-ovf\" (* 1000000000000 1000000000000))"
+                                       " (route \"GET\" \"/api/neg-ovf\" (- -1152921504606846976))")))
+         (m4 (put (put (put m3 "delAql" "(delete posts :where (= id 99))")
+                       "negAqls" (vec "(delete posts :wher (= id 1))"
+                                      "(delete posts :where (or))"
+                                      "(query :from posts :group (world) :select (nope (count *)))"
+                                      "(query :from posts :where (= id 1152921504606846976))"
+                                      "(update posts :set ((id 999)) :where (= id 1))"
+                                      "(update posts :set ((likes \"oops\")) :where (= id 1))"
+                                      "(query :from posts :select (id) :where (= nope 1))"))
+                  "likePrefixAql" "(query :from posts :select (world) :where (like world \"Euro%\") :limit 3)"))
+         (adv-be (cat "(config :rate-limit-cap 500)\n"
+                      "(def blow (s n) (if (<= n 0) s (blow (cat s s) (- n 1))))\n"
+                      "(route \"GET\" \"/api/boom\" (blow \"AAAAAAAA\" 20))\n"
+                      "(route \"GET\" \"/api/eq\" (json-obj \"same\" (= 1 1) \"diff_type\" (= 1 \"1\") \"diff_list\" (= (list 1) (list 2))))\n")))
+    (put (put (put (put (put m4 "likeNoMatchAql" "(query :from posts :select (world) :where (like world \"ropa%\") :limit 3)")
+                        "advBeSrc" adv-be) "packInput" pack-in)
+              "hlAln" "(config :like-step 10) ;; live\n(def hi () \"ok\")")
+         "hlAql" "(query :from posts :where (= world \"Europa\") :limit 10) ;; aql")))
+
+;; Build the complete 5-op JSON batch command array for alienpic_playground_e2e_shim.mjs.
+(def- build-shim-batch ((dist str) (packs (map str any)) (parity (map str any)) (ood-prompts (list str))) -> str !fs-ro
+  (let* ((db-atoms (vec "(" ")" ":from" ":where" ":select" ":order-by" ":limit" ":join" "posts" "users" "follows"
+                        "id" "likes" "caption" "planet" "author" "999999999999" "-1" "\"'; DROP TABLE posts; --\""
+                        "(count *)" "(sum likes)" "true" "false" "nil" "unknown_col" "(concat caption caption)"
+                        "(drop-table posts)" "(exec \"rm -rf /\")" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)) "(((())))"))
+         (db-f (gen-db-fuzz-loop 1370079454 0 250 db-atoms nil))
+         (wh-adv (vec
+                   "(with ((c1 (query :from users_dim :select (user_id) :limit 5)) (c2 (query :from users_dim :select (user_id) :limit 5)) (c3 (query :from users_dim :select (user_id) :limit 5)) (c4 (query :from users_dim :select (user_id) :limit 5)) (c5 (query :from users_dim :select (user_id) :limit 5))) (query :from c1 :select (user_id)))"
+                   (cat "(query :from users_dim :select (" (gen-26-cols 0 (strbuf-new 256)) ") :limit 2)")
+                   "(with ((a (with ((b (with ((c (with ((d (with ((e (with ((f (with ((g (query :from users_dim :select (user_id) :limit 1))) (query :from g :select (user_id))))) (query :from f :select (user_id))))) (query :from e :select (user_id))))) (query :from d :select (user_id))))) (query :from c :select (user_id))))) (query :from b :select (user_id))))) (query :from a :select (user_id)))"
+                   "SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world"))
+         (wh-atoms (vec "(" ")" "query" "with" "union-all" "intersect" "except" "render-sql" "explain" "tables"
+                        ":from" ":join" ":where" ":group-by" ":select" ":order-by" ":limit" ":distinct"
+                        "engagement_events" "account_events" "users_dim" "creator_world" "user_id" "engaged"
+                        "(count *)" "(row-number :over (:partition-by (creator_world) :order-by ((user_id desc))))"
+                        "(concat creator_world creator_world)"
+                        "((inner account_events :on (= engagement_events.user_id account_events.user_id)))"
+                        "((inner users_dim :on (= engagement_events.creator_world users_dim.home_world)))"
+                        "999999" "-7" "\"bad\"" "true" "false"))
+         (wh-f (gen-wh-fuzz-loop (car db-f) 0 150 wh-adv wh-atoms nil))
+         (alnm-f (gen-alnm-fuzz-loop (car wh-f) 0 100 nil))
+         (rec-path (sh/path-join (sh/path-join dist "packs") (j/jget-str (j/jget-map packs "recsys_pretrained" (map)) "file" "")))
+         (rec-raw (read-file rec-path))
+         (mlen (read-u32-le rec-raw 20))
+         (meta-str (sub rec-raw 44 (fx+ 44 mlen)))
+         (meta-m (decode-json meta-str "recsys_pretrained metadata must parse"))
+         (eng-cfg (j/jget-map meta-m "eng_cfg" (map)))
+         (bad-in-dim-b64 (rewrite-alnm-meta-b64 rec-raw (j/encode (put meta-m "eng_cfg" (put eng-cfg "in_dim" 9)))))
+         (bad-mask-b64 (rewrite-alnm-meta-b64 rec-raw (j/encode (put meta-m "feat_mask" (vec 2 1 1 1 1 1 1 1)))))
+         (good-meta-rewrite-b64 (rewrite-alnm-meta-b64 rec-raw (j/encode meta-m)))
+         (delta-row (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                      "event_id" 999001) "user_id" 1) "post_id" 24) "creator_world" "Europa") "user_world" "Europa")
+                      "event_type" "like") "hour_of_day" 20) "post_age_hr" 1) "author_pop" 90) "caption_len" 50)
+                      "prior_likes" 65) "prior_comments" 2) "engaged" 1) "saved" 0) "future_viral" 0) "ts_sec" 1796550100))
+         (sib-row (put (put (put (put (put (map) "user_id" 1) "event_type" "login") "device" "mobile")
+                       "session_sec" 45) "ts_sec" 1796550200))
+         (cmd-wh (put (put (put (put (put (map) "op" "warehouse") "queries" (wh-query-specs))
+                                "deltaRow" delta-row) "siblingRow" sib-row) "fuzzAqls" (to-jvec (cdr wh-f))))
+         (cmd-ml (put (put (put (put (put (put (put (put (put (put (map) "op" "ml_llm")
+                   "mlCfgs" (vec "(model :arch \"bogus\")"
+                                 "(ml-model (:arch \"mlp\") (:hidden-dims (8)) (:lr 1e-3))"
+                                 "(ml-model (:arch \"mlp\") (:hidden-dims (8)) (:lr +0.035))"
+                                 "(ml-model (:arch \"linear\") (:hidden-dims ())) (unknown)"
+                                 "(ml-model (:lr 0.01) (:lr 0.05))"
+                                 "(ml-model (:lr 1e-39))"))
+                   "gateBCases" (vec (vec "dcnv2_sgd" "(ml-model (:arch \"dcnv2\") (:cross-layers 2) (:hidden-dims (12 6)))" "sgd" 1e-6)
+                                     (vec "dcnv2_adamw" "(ml-model (:arch \"dcnv2\") (:cross-layers 2) (:hidden-dims (12 6)))" "adamw" 5e-4)
+                                     (vec "mlp_adamw" "(ml-model (:arch \"mlp\") (:hidden-dims (10 6)))" "adamw" 5e-4)
+                                     (vec "linear_sgd" "(ml-model (:arch \"linear\") (:hidden-dims ()))" "sgd" 1e-6)))
+                   "badInDimB64" bad-in-dim-b64) "badMaskB64" bad-mask-b64) "goodMetaRewriteB64" good-meta-rewrite-b64) "parity" parity)
+                   "gateATids" (vec 85 58 32 115 104 111 119 32 101 117 114 111 112 97 32 112))
+                   "oodPrompts" (to-jvec ood-prompts)) "alnmFuzz" (to-jvec (cdr alnm-f))))
+         (cmd-os (put (put (map) "op" "dom_framed_os")
+                      "roAqls" (vec "(query :from posts :where (= caption \"a)b;c\"))"
+                                    "(tables) (delete posts)"
+                                    "(query1 :from posts)"
+                                    "SELECT * FROM posts")))
+         (cmd-hd (put (put (put (put (map) "op" "hardening_fuzz")
+                   "persistTrapWasmB64" (build-synthetic-os-wasm-b64 t))
+                   "transientTrapWasmB64" (build-synthetic-os-wasm-b64 nil))
+                   "dbFuzzAqls" (to-jvec (cdr db-f)))))
+    (j/encode (vec (build-cmd-core) cmd-wh cmd-ml cmd-os cmd-hd))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Pure-Alien Assertions for Groups 2..9
+;; ---------------------------------------------------------------------------
+
+;; Verify every row in likePrefixRows has col0 equal to "Europa".
+(def- check-europa-rows ((rows (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len rows)) t)
+    ((equal (str (at (at rows i) 0)) "Europa") (check-europa-rows rows (fx+ i 1)))
+    (t nil)))
+
+;; Verify Groups 2, 3, 4, 5, and 6 results from core_redteam.
+(def- verify-groups-2-to-6 ((r (map str any))) -> bool !io
+  (let* ((_ (print "[PASS] 2. Instantiated compiler.wasm + backend.wasm + seeded AlienDB (ADBM/ADBC/ADBW)"))
+         (lc (j/jget-int r "likeCount" 0))
+         (b0 (j/jget-int r "firstLikeBefore" 0))
+         (b1 (j/jget-int r "firstLikeAfter" 0))
+         (_ (chk (fx= (j/jget-int r "startRc" -1) 0) "host.start must return 0"))
+         (_ (chk (fx>= (j/jget-int r "initLiveCnt" 0) 1) "AlienPic Live header must render"))
+         (_ (chk (and (fx>= lc 1) (fx> b0 0)) "Expected positive integer likes on hydrated cards"))
+         (_ (chk (fx= b1 (fx+ b0 1)) "Clicking Like button must persist +1 in AlienDB and refresh DOM"))
+         (_ (chk (fx> (j/jget-int r "walAfterClick" 0) (j/jget-int r "walBeforeClick" 0)) "Clicking Like must append ADBW v1 WAL"))
+         (_ (print (cat "[PASS] 3. Live AlienPic Wasm VM hydrated " (str lc) " visible cards & UI click persisted Like (" (str b0) " -> " (str b1) ")")))
+         (cui (j/jget-str r "cyberUi" ""))
+         (_ (chk (and (s/contains cui "100991487") (s/contains cui "NEON::ALIENPIC")) "Cyberpunk preset must transform palette & title"))
+         (_ (chk (and (jtrue r "c0Ok") (jtrue r "c1Ok")) "UI compile must succeed"))
+         (_ (chk (equal (j/jget-str r "c1Hash" "a") (j/jget-str r "c0Hash" "b")) "Theme/title edit must preserve AMSD v1 State schema hash"))
+         (_ (chk (and (fx>= (j/jget-int r "hrRc" -1) 0) (fx>= (j/jget-int r "neonCnt" 0) 1)
+                      (fx= (j/jget-int r "likeBtnsAfterHr" -1) lc)) "hotReload must apply title and preserve feed state"))
+         (_ (chk (and (jfalse r "cBadOk") (fx> (len (j/jget-str r "cBadErr" "")) 0)
+                      (equal (j/jget-str r "vmStateAfterBad" "") "READY")) "Bad UI compile must fail cleanly keeping VM READY"))
+         (_ (chk (and (jtrue r "cNewOk") (not (equal (j/jget-str r "cNewHash" "") (j/jget-str r "c0Hash" ""))))
+                 "Changed State struct must change AMSD schema hash"))
+         (_ (print (cat "[PASS] 4. Web Code Editor live UI compile (" (str (j/jget-f64 r "c1Ms" 0.0)) " ms) + hotReload preserved state + error/schema checks")))
+         (sup (j/jget-map r "chkSuper" (map)))
+         (_ (chk (and (jtrue sup "ok") (fx= (j/jget-int sup "like_step" 0) 10)) "Superlikes preset must set like_step=10"))
+         (_ (chk (s/starts-with (j/jget-str r "topCap0" "") "[TOP] ") "Edited :caption-prefix must apply immediately"))
+         (_ (chk (fx>= (j/jget-int r "topLikes0" -1) (j/jget-int r "topLikes1" 0)) "Edited :default-sort top-likes must sort descending"))
+         (_ (chk (and (fx= (j/jget-int r "likeStatus" 0) 200)
+                      (fx= (j/jget-int r "likeBodyLikes" 0) (fx+ (j/jget-int r "likesBefore" 0) 10)))
+                 "Edited :like-step 10 must increment by +10"))
+         (_ (chk (and (jtrue r "chkAuthOk") (fx= (j/jget-int r "rejStatus" 0) 401)
+                      (fx= (j/jget-int r "okAuthStatus" 0) 200) (fx= (j/jget-int r "lbStatus" 0) 200)
+                      (equal (j/jget-str r "lbMode" "") "auth-enforced") (jfalse r "chkBadOk"))
+                 "Auth enforcement, leaderboard route, and duplicate route conflict check failed"))
+         (_ (print "[PASS] 5. Live backend.aln hot-editing (:like-step, sort, prefix, JWT+CSRF, custom routes, conflict check)"))
+         (pid (j/jget-int r "newPostId" -1))
+         (ssr (j/jget-str r "ssrBody" ""))
+         (_ (chk (fx= (j/jget-int r "upStatus" 0) 201) "Multipart upload must return 201"))
+         (_ (chk (equal (j/jget-str r "storedUrlPfx" "") "data:image/jpeg;base64,") "Uploaded JPEG must be stored in media store"))
+         (_ (chk (equal (j/jget-str r "decodedHex" "") "ffd8ffe000104a46494680feffd9") "Binary JPEG bytes must round-trip bit-for-bit"))
+         (_ (chk (and (fx= (j/jget-int r "ssrStatus" 0) 200)
+                      (s/contains ssr "&lt;script&gt;alert(1)&lt;/script&gt;")
+                      (not (s/contains ssr "<script>"))) "SafeHtml SSR must escape <script>"))
+         (_ (print (cat "[PASS] 6. Bit-exact binary RFC 7578 multipart upload (post #" (str pid) ") + XSS-safe SafeHtml SSR"))))
+    t))
+
+;; Verify Groups 7, 8, and 9 results from core_redteam.
+(def- verify-groups-7-to-9 ((r (map str any))) -> bool !io
+  (let* ((show-b (j/jget-map (j/jget-map r "showT" (map)) "body" (map)))
+         (raw-r (j/jget-map r "rawSql" (map)))
+         (ins-b (j/jget-map (j/jget-map r "ins" (map)) "body" (map)))
+         (upd-b (j/jget-map (j/jget-map r "upd" (map)) "body" (map)))
+         (sel-b (j/jget-map (j/jget-map r "selReload" (map)) "body" (map)))
+         (sel-rows (j/jget-vec sel-b "rows" (vec)))
+         (grp-b (j/jget-map (j/jget-map r "grpRes" (map)) "body" (map)))
+         (rend-b (j/jget-map (j/jget-map r "rendRes" (map)) "body" (map)))
+         (ddl-b (j/jget-map (j/jget-map r "ddlRes" (map)) "body" (map)))
+         (wide-b (j/jget-map (j/jget-map r "wideRes" (map)) "body" (map)))
+         (del-b (j/jget-map (j/jget-map r "delRes" (map)) "body" (map)))
+         (_ (chk (and (jtrue show-b "ok") (fx>= (len (j/jget-vec show-b "rows" (vec))) 4)) "(tables) must return >= 4 tables"))
+         (_ (chk (and (fx= (j/jget-int raw-r "status" 0) 400)
+                      (s/contains (string-downcase (j/jget-str (j/jget-map raw-r "body" (map)) "error" "")) "alienql"))
+                 "Raw SQL must be rejected with AlienQL policy error"))
+         (_ (chk (and (jtrue ins-b "ok") (fx= (j/jget-int ins-b "affected" 0) 1)
+                      (jtrue upd-b "ok") (fx= (j/jget-int upd-b "affected" 0) 1)) "AQL insert + update affected=1"))
+         (_ (chk (and (jtrue sel-b "ok") (fx= (len sel-rows) 1)
+                      (equal (str (at (at sel-rows 0) 1)) "Europa")
+                      (equal (str (at (at sel-rows 0) 2)) "7777")
+                      (s/contains (j/jget-str sel-b "rendered_sql" "") "SELECT"))
+                 "ADBM+ADBC+ADBW WAL replay must survive simulated browser reload with rendered_sql"))
+         (_ (chk (and (jtrue grp-b "ok") (fx= (len (j/jget-vec grp-b "rows" (vec))) 6)
+                      (jtrue rend-b "ok") (s/contains (j/jget-str rend-b "rendered_sql" "") "$1")
+                      (jtrue ddl-b "ok") (s/contains (j/jget-str ddl-b "rendered_sql" "") "CREATE TABLE")
+                      (jtrue wide-b "ok") (fx= (len (j/jget-vec wide-b "rows" (vec))) 1))
+                 "Grouped AQL, render-sql, render-ddl, and 2000-clause wide (and ...) failed"))
+         (_ (chk (and (jtrue r "recChkOk") (fx>= (j/jget-int r "recStatus" 0) 400) (s/contains (j/jget-str r "recBody" "") "depth limit")
+                      (jtrue r "tailChkOk") (fx>= (j/jget-int r "tailStatus" 0) 400) (s/contains (j/jget-str r "tailBody" "") "depth limit")
+                      (jtrue r "deepChkOk") (fx>= (j/jget-int r "deepLetStatus" 0) 400) (s/contains (j/jget-str r "deepLetBody" "") "depth limit")
+                      (fx>= (j/jget-int r "deepCondStatus" 0) 400) (s/contains (j/jget-str r "deepCondBody" "") "depth limit")
+                      (fx>= (j/jget-int r "mulOvfStatus" 0) 400) (s/contains (j/jget-str r "mulOvfBody" "") "integer overflow")
+                      (fx>= (j/jget-int r "negOvfStatus" 0) 400) (s/contains (j/jget-str r "negOvfBody" "") "integer overflow"))
+                 "Stack-safety depth limits and 61-bit integer overflow guards failed"))
+         (_ (chk (and (jtrue del-b "ok") (fx= (j/jget-int del-b "affected" 0) 1)
+                      (jtrue r "hasBundle") (fx> (j/jget-int r "crc" 0) 0) (jtrue r "compactedOk")
+                      (fx= (j/jget-int r "compactedWalLen" 0) 36)
+                      (fx= (j/jget-int r "postCheckId" -1) (j/jget-int r "newPostId" -2)))
+                 "AQL delete + backend_compact WAL compaction + checkpoint reload failed"))
+         (_ (print "[PASS] 7. Interactive AlienDB AlienQL (AQL) + render-only SQL export + ADBM/ADBC/ADBW WAL replay & compaction verified"))
+         (eqr (j/jget-map r "eqRes" (map)))
+         (pk (j/jget-map r "packed" (map)))
+         (lp-rows (j/jget-vec r "likePrefixRows" (vec)))
+         (_ (chk (and (fx= (j/jget-int r "bigUpStatus" 0) 201)
+                      (fx= (j/jget-int r "bigStoredLen" 0) (j/jget-int r "bigExpectedLen" -1))
+                      (fx= (len (j/jget-vec r "concStatuses" (vec))) 4)
+                      (vec-all-int (j/jget-vec r "concStatuses" (vec)) 200 0)
+                      (fx= (j/jget-int r "pAfter" 0) (fx+ (j/jget-int r "pBefore" 0) 4)))
+                 "Group 8a/8b large upload resize + 4 concurrent mutex likes failed"))
+         (_ (chk (and (jtrue r "strictChkOk") (fx= (j/jget-int r "dmlUnauth" 0) 401)
+                      (fx= (j/jget-int r "customUnauth" 0) 401) (fx= (j/jget-int r "authedCustomStatus" 0) 200)
+                      (equal (j/jget-str r "authedCustomUser" "") "@nova")
+                      (fx= (len (j/jget-vec r "negAqlStatuses" (vec))) 7)
+                      (vec-all-int (j/jget-vec r "negAqlStatuses" (vec)) 400 0)
+                      (fx> (len lp-rows) 0) (check-europa-rows lp-rows 0)
+                      (fx= (j/jget-int r "likeNoMatchLen" -1) 0))
+                 "Group 8c/8d strict auth on AQL/custom POST + fail-closed negative AQL + LIKE anchoring failed"))
+         (_ (chk (and (jtrue r "advChkOk") (fx= (j/jget-int r "boomStatus" 0) 500)
+                      (jtrue eqr "same") (jfalse eqr "diff_type") (jfalse eqr "diff_list")
+                      (fx= (j/jget-int r "orphanBm" 0) 404) (fx= (j/jget-int r "orphanCm" 0) 404)
+                      (jtrue r "rlChkOk") (fx= (j/jget-int r "rlStatus" 0) 429)
+                      (fx>= (j/jget-int pk "a0" 0) 2000000) (fx< (j/jget-int pk "a0" 0) 3000000)
+                      (fx>= (j/jget-int pk "a1" -1) 0) (fx< (j/jget-int pk "a1" 0) 2147483648)
+                      (not (s/contains (j/jget-str pk "str" "") "\"")))
+                 "Group 8e string cap, structural eq, 404/429, and safe event packing failed"))
+         (_ (print "[PASS] 8. Adversarial red-team regressions (1MB upload, mutex, AQL/auth/OOM/rate-limit/packing) passed"))
+         (ac (j/jget-vec r "alnClasses" (vec)))
+         (qc (j/jget-vec r "aqlClasses" (vec)))
+         (_ (chk (and (vec-has-str ac "tok-kw" 0) (vec-has-str ac "tok-key" 0) (vec-has-str ac "tok-num" 0)
+                      (vec-has-str ac "tok-cmt" 0) (vec-has-str ac "tok-str" 0)
+                      (vec-has-str qc "tok-kw" 0) (vec-has-str qc "tok-key" 0)
+                      (vec-has-str qc "tok-str" 0) (vec-has-str qc "tok-cmt" 0))
+                 "Group 9 syntax highlighter classes missing"))
+         (_ (print "[PASS] 9. Zero-innerHTML Alien & AlienQL syntax highlighter verified")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 7. Pure-Alien Assertions for Group 10 (AlienDW + Watchdog + Epoch Fencing)
+;; ---------------------------------------------------------------------------
+
+;; Verify every Warehouse preset passed on both starter-2.2K and full-50.2K packs.
+(def- check-wh-presets ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((p (at xs i)))
+      (chk (and (jtrue p "ok2k") (fx> (len (j/jget-vec p "rows2k" (vec))) 0)
+                (fx> (len (j/jget-str p "rsql2k" "")) 0)
+                (jtrue p "ok50k") (fx> (j/jget-int p "rows50kLen" 0) 0)
+                (fx> (j/jget-int p "rsql50kLen" 0) 0))
+           (cat "Warehouse preset failed: " (j/jget-str p "key" "")))
+      (check-wh-presets xs (fx+ i 1)))))
+
+;; Verify all expected-false query indices in qs returned ok=false.
+(def- check-wh-neg-indices ((qs (vec any)) (idxs (list i64))) -> bool
+  (if (null idxs)
+    t
+    (let ((idx (car idxs)))
+      (chk (jfalse (at qs idx) "ok") (cat "WH adversarial query #" (str idx) " must fail closed"))
+      (check-wh-neg-indices qs (cdr idxs)))))
+
+;; Verify Group 10 Warehouse 50K scan, Wave 9 AlienQL & DwPlan guards, watchdog respawn, & resetEpoch fencing.
+(def- verify-group-10 ((r (map str any))) -> bool !io
+  (let* ((s50 (j/jget-map r "sum50k" (map)))
+         (_ (chk (and (jtrue s50 "ok") (fx= (j/jget-int s50 "users_rows" 0) 200)
+                      (fx= (j/jget-int s50 "account_rows" 0) 10000)
+                      (fx= (j/jget-int s50 "engagement_rows" 0) 40000)
+                      (fx= (len (j/jget-vec s50 "funnel" (vec))) 6)) "50,200-row scan verification failed"))
+         (_ (check-wh-presets (j/jget-vec r "presetResults" (vec)) 0))
+         (qs (j/jget-vec r "qResults" (vec)))
+         (q0 (at qs 0))
+         (q1 (at qs 1))
+         (q3 (at qs 3))
+         (q11 (at qs 11))
+         (q12 (at qs 12))
+         (q22 (at qs 22))
+         (q23 (at qs 23))
+         (q24 (at qs 24))
+         (_ (chk (and (jtrue q0 "ok") (fx= (j/jget-int q0 "rowsLen" 0) 6) (s/contains (j/jget-str q0 "rsql" "") "SELECT")
+                      (jtrue q1 "ok") (fx= (j/jget-int q1 "rowsLen" 0) 6)
+                      (jtrue q3 "ok") (s/contains (j/jget-str q3 "rsql" "") "$1"))
+                 "WH funnel, join, and render-sql queries failed"))
+         (_ (check-wh-neg-indices qs (list 2 4 5 6 7 8 9 10 13 14 15 16 17 18 19 20 21 23)))
+         (_ (chk (and (jtrue q11 "ok") (fx>= (j/jget-int q11 "rowsLen" 0) 2)
+                      (vec-has-str (j/jget-vec q11 "cols" (vec)) "eng_rank" 0)
+                      (fx= (int (at (j/jget-vec q11 "row0" (vec)) 3)) 1)
+                      (sql-has-with-p (j/jget-str q11 "rsql" "") 0)
+                      (sql-has-rank-over-p (j/jget-str q11 "rsql" "") 0)
+                      (jtrue q12 "ok") (fx>= (j/jget-int q12 "rowsLen" 0) 2)
+                      (jtrue q22 "ok")
+                      (or (s/contains (string-downcase (j/jget-str q23 "err" "")) "complexity")
+                          (s/contains (j/jget-str q23 "err" "") "512"))
+                      (jtrue q24 "ok")
+                      (j/json-null-p (at (j/jget-vec q24 "row0" (vec)) 0))
+                      (jfalse r "badDwOk"))
+                 "Wave 8/9 CTE+Window, distinct+union, M9/M14 AST cap/Inf->null, or badDw CRC check failed"))
+         (qr (j/jget-map r "qRespawn" (map)))
+         (qc (j/jget-map r "qClean" (map)))
+         (rs (j/jget-map r "resetState" (map)))
+         (qar (j/jget-map r "qAfterReset" (map)))
+         (qsib (j/jget-map r "qSibling" (map)))
+         (fr (j/jget-map r "failRes" (map)))
+         (_ (chk (and (fx= (j/jget-int r "deltaCount1" 0) 1)
+                      (jtrue qr "ok") (fx= (int (at (at (j/jget-vec qr "rows" (vec)) 0) 0)) 1501)
+                      (fx= (j/jget-int r "whSpawnCount" 0) 2)
+                      (jtrue qc "ok") (equal (str (at (j/jget-vec qc "cols" (vec)) 0)) "n")
+                      (fx= (j/jget-int rs "resetEpoch" 0) 2) (fx= (j/jget-int rs "deltaCount" -1) 0)
+                      (fx= (int (at (at (j/jget-vec qar "rows" (vec)) 0) 0)) 1500)
+                      (fx= (int (at (at (j/jget-vec qsib "rows" (vec)) 0) 0)) 501)
+                      (rejected-ci (j/jget-map r "lateReset" (map)) "aborted")
+                      (fx= (j/jget-int r "epochAfterLate" 0) 2)
+                      (or (rejected-ci fr "timed out") (rejected-ci fr "deadline"))
+                      (fx<= (j/jget-int r "alwaysHangSpawns" 99) 3))
+                 "WH client watchdog, stale workerGen, resetEpoch fencing, or sibling stateRev failed"))
+         (_ (print "[PASS] 10. AlienDW 50K scan, Wave 9 AlienQL (CTE/Window/Distinct/SetOp) & DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 8. Pure-Alien Assertions & Native Oracles for Groups 11 & 12 (ML & LLM)
+;; ---------------------------------------------------------------------------
+
+;; Run native_oracle.aln --ml-parity on all 4 Gate B single-step cases + 3-step stateful AdamW.
+(def- run-gate-b-native ((root str) (gate-b (vec any)) (multi (map str any))) -> (pair f64 f64) (!io !fs !fs-ro !exec !try)
+  (let ((ar (sh/path-join root "build/alien-run"))
+        (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln"))
+        (ldir (sh/path-join root "lib")))
+    (if (not (and (sh/file-p ar) (sh/file-p orac)))
+      (progn (print "[SKIP] Gate B native ML parity: build/alien-run not found") (cons 0.0 0.0))
+      (sh/with-temp-dir "alienpic-gateb"
+        (lambda ((td str)) -> (pair f64 f64)
+          (let* ((acc (run-gate-b-loop ar ldir orac td gate-b 0 0.0 0.0))
+                 (pk-p (sh/path-join td "pk_multi.alnm"))
+                 (rq-p (sh/path-join td "req_multi.json"))
+                 (st-p (sh/path-join td "steps_multi.json"))
+                 (pk-raw (decode-b64 (j/jget-str multi "pack_b64" "") "Gate B multi pack base64 decode failed"))
+                 (_ (write-file pk-p pk-raw))
+                 (_ (write-file rq-p (j/encode (j/jget-map multi "req" (map)))))
+                 (_ (write-file st-p (j/encode (j/jget-vec multi "steps" (vec)))))
+                 (mr (sh/exec-cmd (list ar "--lib-dir" ldir orac "--ml-parity" pk-p rq-p st-p) ""))
+                 (_ (chk (fx= (at mr 0) 0) (cat "Gate B 3-step native oracle failed: " (at mr 2))))
+                 (mo (decode-json (s/trim (at mr 1)) "Gate B 3-step JSON parse failed"))
+                 (ml (j/jget-f64 mo "max_loss_diff" 1.0))
+                 (mw (j/jget-f64 mo "max_weight_diff" 1.0)))
+            (chk (and (jtrue mo "ok") (fx= (j/jget-int mo "steps" 0) 3) (f64< ml 1e-6) (f64< mw 5e-4))
+                 (cat "Stateful 3-step AdamW parity failed: loss=" (str ml) " w=" (str mw)))
+            (cons (car acc) (if (f64> mw (cdr acc)) mw (cdr acc)))))))))
+
+;; Loop over 4 single-step Gate B cases invoking native_oracle.aln --ml-parity.
+(def- run-gate-b-loop ((ar str) (ldir str) (orac str) (td str) (cases (vec any)) (i i64) (ms f64) (ma f64)) -> (pair f64 f64) (!io !fs !exec !try)
+  (if (fx>= i (len cases))
+    (cons ms ma)
+    (let* ((c (at cases i))
+           (tag (j/jget-str c "tag" ""))
+           (opt (j/jget-str c "opt" ""))
+           (wtol (j/jget-f64 c "wTol" 1e-6))
+           (_ (chk (and (jtrue c "initOk") (jtrue c "stepOk")) (cat "Gate B Wasm step failed: " tag)))
+           (pk-p (sh/path-join td (cat "pk_" tag ".alnm")))
+           (rq-p (sh/path-join td (cat "req_" tag ".json")))
+           (st-p (sh/path-join td (cat "step_" tag ".json")))
+           (pk-raw (decode-b64 (j/jget-str c "pack_b64" "") (cat "Gate B base64 decode failed: " tag)))
+           (_ (write-file pk-p pk-raw))
+           (_ (write-file rq-p (j/encode (j/jget-map c "req" (map)))))
+           (_ (write-file st-p (j/encode (j/jget-map c "step" (map)))))
+           (r (sh/exec-cmd (list ar "--lib-dir" ldir orac "--ml-parity" pk-p rq-p st-p) ""))
+           (_ (chk (fx= (at r 0) 0) (cat "Gate B native oracle failed (" tag "): " (at r 2))))
+           (o (decode-json (s/trim (at r 1)) (cat "Gate B JSON parse failed: " tag)))
+           (ld (j/jget-f64 o "max_loss_diff" 1.0))
+           (wd (j/jget-f64 o "max_weight_diff" 1.0)))
+      (chk (and (jtrue o "ok") (f64< ld 1e-6) (f64< wd wtol))
+           (cat "Gate B " tag " parity drift: loss=" (str ld) " w=" (str wd)))
+      (run-gate-b-loop ar ldir orac td cases (fx+ i 1)
+        (if (and (equal opt "sgd") (f64> wd ms)) wd ms)
+        (if (and (not (equal opt "sgd")) (f64> wd ma)) wd ma)))))
+
+;; Verify pinned 10-candidate feature parity scores within 1e-5.
+(def- check-parity-scores ((got (vec any)) (exp (vec any)) (i i64)) -> bool
+  (if (fx>= i (len exp))
+    t
+    (let* ((g (j/jget-f64 (at got i) "score" -999.0))
+           (e (j/jget-f64 (at exp i) "score" 999.0))
+           (d (f64- g e))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (chk (f64< ad 1e-5) (cat "Feature parity drift at post #" (str i)))
+      (check-parity-scores got exp (fx+ i 1)))))
+
+;; Verify candidate sample rows have positive author_pop and raw caption_len < prefixed caption.length.
+(def- check-cands-sample ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((p (at xs i)))
+      (chk (and (f64> (j/jget-f64 p "pop" 0.0) 0.0)
+                (fx< (j/jget-int p "clen" 99999) (j/jget-int p "capLen" 0)))
+           "candidates=1 author_pop / canonical caption_len invariant failed")
+      (check-cands-sample xs (fx+ i 1)))))
+
+;; Verify Group 11 Alien-ML RecSys checks including Gate B native parity.
+(def- verify-group-11 ((root str) (r (map str any)) (parity (map str any))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((se (j/jget-map r "sealedEval" (map)))
+         (e-auc (j/jget-f64 se "eng_auc" 0.0))
+         (be-auc (j/jget-f64 se "base_eng_auc" 1.0))
+         (v-auc (j/jget-f64 se "vir_auc" 0.0))
+         (bv-auc (j/jget-f64 se "base_vir_auc" 1.0))
+         (cfgs (j/jget-vec r "cfgChecks" (vec)))
+         (lr-diff (f64- (j/jget-f64 (at cfgs 2) "lr" 0.0) 0.001))
+         (abs-lr (if (f64< lr-diff 0.0) (f64- 0.0 lr-diff) lr-diff))
+         (mean-a (j/jget-f64 r "meanAll" 1.0))
+         (abs-mean (if (f64< mean-a 0.0) (f64- 0.0 mean-a) mean-a))
+         (neg (j/jget-map r "negMl" (map)))
+         (multi (j/jget-map r "multi" (map)))
+         (msteps (j/jget-vec multi "steps" (vec)))
+         (_ (chk (and (jtrue r "validRec") (jfalse r "badAlnmOk") (jfalse r "sealedValOk")
+                      (jtrue r "sealedSplitOk") (jtrue se "ok")
+                      (f64> e-auc (f64+ be-auc 0.05)) (f64> v-auc (f64+ bv-auc 0.05)))
+                 "Sealed ALNM1 / AUC baseline check failed"))
+         (_ (chk (and (jtrue r "mlSplitOk")
+                      (fx< (fx+ (j/jget-int r "mlTrainLen" 0) (j/jget-int r "mlValLen" 0)) (j/jget-int r "mlTotal" 0))
+                      (jtrue r "mlSplit480Ok") (fx= (j/jget-int r "mlSplit480TrainLen" 0) 480))
+                 "Embargo split or exact 480-row starter split failed"))
+         (_ (chk (and (jtrue (at cfgs 0) "ok") (jfalse (at cfgs 1) "ok")
+                      (jtrue (at cfgs 2) "ok") (f64< abs-lr 1e-9) (jtrue (at cfgs 3) "ok")
+                      (jfalse (at cfgs 4) "ok") (jfalse (at cfgs 5) "ok") (jtrue (at cfgs 6) "ok")
+                      (jfalse r "badEvalOk") (jfalse r "badTrainOk") (jfalse r "badScore1") (jfalse r "badScore2"))
+                 "ML config parsing or non-finite/bad-post fail-closed checks failed"))
+         (_ (chk (and (jtrue r "initBoxOk") (fx> (j/jget-int r "negOdd" 0) 200) (fx> (j/jget-int r "posOdd" 0) 200)
+                      (f64< abs-mean (f64* 0.25 (j/jget-f64 r "stdAll" 0.0)))
+                      (jtrue r "initLinOk") (jtrue r "trStepOk") (f64> (j/jget-f64 r "trEngLoss" 0.0) 0.0))
+                 "Box-Muller sanity or linear browser AdamW step failed"))
+         (_ (chk (and (jtrue multi "initOk") (jtrue (at msteps 0) "ok") (fx= (j/jget-int (at msteps 0) "step" 0) 1)
+                      (fx> (len (j/jget-str (at msteps 0) "opt_state_b64" "")) 20)
+                      (jtrue (at msteps 1) "ok") (fx= (j/jget-int (at msteps 1) "step" 0) 2)
+                      (jtrue (at msteps 2) "ok") (fx= (j/jget-int (at msteps 2) "step" 0) 3))
+                 "Stateful 3-step AdamW Wasm step sequence failed"))
+         (gb (run-gate-b-native root (j/jget-vec r "gateB" (vec)) multi))
+         (_ (chk (and (jfalse neg "badPriors1") (jfalse neg "badPriors2") (jfalse neg "nonBin")
+                      (jfalse neg "badOptSt") (jfalse neg "logitOvf") (jtrue neg "bigPriorsOk")
+                      (jfalse neg "negSgd") (jfalse neg "bigSgd") (jfalse neg "oobFeat")
+                      (jfalse neg "badInDimOk") (jfalse neg "badMaskOk") (jtrue neg "goodMetaRewriteOk"))
+                 "ML M20/M21/M22/L2 negative & boundary regressions failed"))
+         (sc (j/jget-map r "scLive" (map)))
+         (_ (chk (and (jtrue sc "ok")
+                      (check-parity-scores (j/jget-vec sc "scores" (vec)) (j/jget-vec parity "expected_scores" (vec)) 0)
+                      (jtrue r "prefChk") (jtrue r "candsOk")
+                      (fx>= (j/jget-int r "candsLen" 0) 20) (fx> (j/jget-int r "candsNow" 0) 0)
+                      (check-cands-sample (j/jget-vec r "candsSample" (vec)) 0))
+                 "10-candidate feature parity or candidates=1 canonical caption_len failed"))
+         (_ (print (cat "[PASS] 11. Alien-ML RecSys (sealed eng_auc=" (str e-auc) " vs " (str be-auc)
+                        ", vir_auc=" (str v-auc) " vs " (str bv-auc)
+                        ", Gate B sgd=" (str (car gb)) " adamw=" (str (cdr gb)) " + parity)"))))
+    t))
+
+;; Check that every expected key/value in exp-args matches parsed JSON map p.
+(def- ood-args-match ((p (map str any)) (exp-args (map str any)) (ks (list str))) -> bool
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (if (and (has p k) (equal (j/encode (get p k)) (j/encode (get exp-args k))))
+        (ood-args-match p exp-args (cdr ks))
+        nil))))
+
+;; Score 30-prompt OOD benchmark (paraphrases vs abstentions); returns (p-hit . a-hit).
+(def- score-ood-loop ((tcs (vec any)) (res (vec any)) (i i64) (ph i64) (ah i64)) -> (pair i64 i64)
+  (if (fx>= i (len tcs))
+    (cons ph ah)
+    (let* ((tc (at tcs i))
+           (gr (at res i))
+           (exp-tool (j/jget-str tc "expected_tool" ""))
+           (exp-args (j/jget-map tc "expected_args" (map)))
+           (dec (j/decode (s/trim (j/jget-str gr "text" ""))))
+           (ok (and (equal (j/jget-str gr "status" "") "complete")
+                    (eq (car dec) 'ok)
+                    (mapp (cdr dec))
+                    (equal (j/jget-str (cdr dec) "tool" "") exp-tool)
+                    (ood-args-match (cdr dec) exp-args (map-keys exp-args)))))
+      (if (equal exp-tool "unknown")
+        (score-ood-loop tcs res (fx+ i 1) ph (if ok (fx+ ah 1) ah))
+        (score-ood-loop tcs res (fx+ i 1) (if ok (fx+ ph 1) ph) ah)))))
+
+;; Verify Group 12 Mini-GPT Gate A native parity, 30-prompt OOD gate, & Confirm token security.
+(def- verify-group-12 ((root str) (dist str) (packs (map str any)) (r (map str any)) (ood-tcs (vec any))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ga (j/jget-map r "gateAEval" (map)))
+         (logits (j/jget-vec ga "logits" (vec)))
+         (_ (chk (and (jtrue r "validLlm") (jfalse r "badLlmOk") (jtrue ga "ok")
+                      (fx= (j/jget-int ga "positions" 0) 16)
+                      (fx= (len logits) (fx* 16 (j/jget-int ga "vocab_size" 0))))
+                 "LLM pack validation or Gate A eval shape failed"))
+         (ar (sh/path-join root "build/alien-run"))
+         (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln"))
+         (_ (chk (and (sh/file-p ar) (sh/file-p orac)) "Gate A native oracle requires build/alien-run and native_oracle.aln"))
+         (llm-pk (sh/path-join (sh/path-join dist "packs") (j/jget-str (j/jget-map packs "alienpic_agent_llm_q8" (map)) "file" "")))
+         (tids (vec 85 58 32 115 104 111 119 32 101 117 114 111 112 97 32 112))
+         (mad (sh/with-temp-dir "alienpic-gatea"
+                (lambda ((td str)) -> f64
+                  (let* ((jp (sh/path-join td "wasm_logits.json"))
+                         (_ (write-file jp (j/encode (put (put (map) "token_ids" tids) "logits" logits))))
+                         (gr (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib") orac "--llm-parity" llm-pk jp) ""))
+                         (_ (chk (fx= (at gr 0) 0) (cat "Gate A native oracle failed: " (at gr 2))))
+                         (go (decode-json (s/trim (at gr 1)) "Gate A JSON parse failed"))
+                         (diff (j/jget-f64 go "max_abs_diff" 1.0)))
+                    (chk (and (jtrue go "ok") (f64< diff 1e-4))
+                         (cat "Gate A cross-target KV-cache parity failed: " (str diff)))
+                    diff))))
+         (ood (score-ood-loop ood-tcs (j/jget-vec r "oodRes" (vec)) 0 0 0))
+         (_ (chk (fx>= (car ood) 17) (cat "OOD paraphrase gate failed: " (str (car ood)) "/20")))
+         (_ (chk (fx>= (cdr ood) 9) (cat "OOD abstention gate failed: " (str (cdr ood)) "/10")))
+         (_ (chk (and (jfalse r "vTruncOk") (jfalse r "vDropOk") (jtrue r "vLikeOk")
+                      (equal (j/jget-str r "vLikeKind" "") "mutating")
+                      (jfalse r "tokTamp") (jfalse r "tokGen") (jtrue r "tokOk") (jfalse r "tokRep")
+                      (jtrue r "execOk") (fx= (j/jget-int r "execStatus" 0) 200) (jfalse r "execStaleOk"))
+                 "Agentic Confirm token security checks failed"))
+         (_ (print (cat "[PASS] 12. Mini-GPT Agentic LLM (Gate A=" (str mad) ", OOD=" (str (car ood)) "/20 paraphrases + "
+                        (str (cdr ood)) "/10 abstentions, Confirm token security)"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 9. Pure-Alien Assertions for Groups 13, 14, 15, 16, and 17
+;; ---------------------------------------------------------------------------
+
+;; Verify every protected domain crash returned ok=false with ERR_NOT_CRASHABLE prefix.
+(def- check-prot-crashes ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((r (at xs i)))
+      (chk (and (jfalse r "ok") (s/starts-with (j/jget-str r "error" "") "ERR_NOT_CRASHABLE"))
+           (cat "Protected domain crash #" (str i) " must fail ERR_NOT_CRASHABLE"))
+      (check-prot-crashes xs (fx+ i 1)))))
+
+;; Verify Groups 13, 14, and 15 results from dom_framed_os.
+(def- verify-groups-13-to-15 ((r (map str any))) -> bool !io
+  (let* ((_ (chk (and (equal (j/jget-str r "funnelTag" "") "SVG") (equal (j/jget-str r "mlCurveTag" "") "SVG")
+                      (fx= (j/jget-int r "framedWrites" -1) 0) (fx= (j/jget-int r "fGet" 0) 200)
+                      (fx= (j/jget-int r "fAqlRo" 0) 200) (fx= (j/jget-int r "fLike" 0) 403)
+                      (fx= (j/jget-int r "fIns" 0) 403) (fx= (j/jget-int r "fInsCmt" 0) 403)
+                      (fx= (j/jget-int r "fInsBytes" 0) 403) (fx= (j/jget-int r "fSess" 0) 403)
+                      (jfalse r "fSetBe") (rejected-ci (j/jget-map r "fReset" (map)) "read-only")
+                      (jfalse r "fAgent") (rejected-ci (j/jget-map r "fPackLoad" (map)) "read-only"))
+                 "Group 13 SVG charts or framed read-only lockout failed"))
+         (_ (print "[PASS] 13. Alien brand SVGs, dual themes, SVG charts, Worker CSP & framed read-only lockout verified"))
+         (s0 (j/jget-map r "snap0" (map)))
+         (cc (j/jget-map r "casConflict" (map)))
+         (ro-chk (j/jget-vec r "roAqlChecks" (vec)))
+         (fos (j/jget-map r "fOs" (map)))
+         (h1 (j/jget-map r "h1" (map)))
+         (h2 (j/jget-map r "h2" (map)))
+         (_ (chk (and (fx= (j/jget-int s0 "boot_id" 0) 1) (fx= (j/jget-int s0 "domCount" 0) 10)
+                      (equal (j/jget-str s0 "dbState" "") "RUNNING") (equal (j/jget-str s0 "aiState" "") "RUNNING")
+                      (fx= (j/jget-int s0 "dbEpoch" 0) 1) (jtrue s0 "hasUi")
+                      (equal (j/jget-str r "rightsFmt" "") "RW---G-- (35)")
+                      (jfalse r "vfsTrav") (jfalse r "vfsEtcRo") (jfalse r "vfsPacksRo")
+                      (jtrue r "uiStatOk") (jfalse cc "ok") (s/starts-with (j/jget-str cc "error" "") "ERR_CAS")
+                      (jtrue r "casOk") (jtrue r "casReadHas")
+                      (jtrue (j/jget-map r "aiSec" (map)) "ok")
+                      (jtrue r "likeExecOk") (fx= (j/jget-int r "likeExecStatus" 0) 200)
+                      (jfalse r "likeReplayOk") (jtrue r "draftExecOk"))
+                 "Group 14 OS boot, CAS VFS, or AI one-shot security failed"))
+         (_ (chk (and (jtrue r "revDbOk") (fx= (j/jget-int r "revLikeStatus" 0) 403)
+                      (or (rejected-ci (j/jget-map r "revReset" (map)) "err_")
+                          (rejected-ci (j/jget-map r "revReset" (map)) "cap_denied"))
+                      (jfalse r "revSetBe") (jtrue r "revVfsOk") (jtrue r "revDwOk")
+                      (jtrue r "crashRevOk") (fx= (j/jget-int r "revAfterCrash" 0) 403)
+                      (jtrue r "restoredOk") (fx= (j/jget-int r "bootAfterRestore" 0) 2)
+                      (fx= (j/jget-int r "likeAfterRestore" 0) 200)
+                      (fx> (j/jget-int r "wbVfsSlotLen" 0) 0) (jtrue r "revSlotOk")
+                      (equal (j/jget-str r "slotAfterRev" "x") "") (jfalse r "vfsAfterSlotRev")
+                      (jtrue r "slotRestoredOk") (fx= (j/jget-int r "bootAfterSlotRestore" 0) 2)
+                      (fx> (j/jget-int r "slotAfterRestoreLen" 0) 0)
+                      (jtrue r "cancelOk") (jfalse r "cancelExecOk")
+                      (eq (at ro-chk 0) '__sjson_true) (eq (at ro-chk 1) '__sjson_false)
+                      (eq (at ro-chk 2) '__sjson_false) (eq (at ro-chk 3) '__sjson_false))
+                 "Group 14 revocation, restoreDefaults, slot revoke, or isReadOnlyAql failed"))
+         (_ (chk (and (jtrue fos "ro1") (jfalse fos "vfs1") (jfalse fos "yield1")
+                      (jfalse fos "crash1") (jfalse fos "reboot1") (jfalse fos "restore1")
+                      (jtrue fos "rbOk") (jtrue fos "ro2") (jfalse fos "vfs2")
+                      (s/contains (j/jget-str r "uiBadge" "") "AlienOS b2")
+                      (fx= (j/jget-int r "uiHealthLen" 0) 5))
+                 "Group 14 framed_ro sticky reboot or AlienOS UI smoke failed"))
+         (_ (chk (and (jtrue h1 "aiSlot") (fx= (j/jget-int h1 "h1AiGet1" 0) 200) (fx= (j/jget-int h1 "h1AiAql1" 0) 200)
+                      (jtrue h1 "h1AiRevOk") (fx= (j/jget-int h1 "h1AiGet2" 0) 403) (fx= (j/jget-int h1 "h1AiAql2" 0) 403)
+                      (fx= (j/jget-int h1 "h1WbGet" 0) 200) (fx= (j/jget-int h1 "h1Typo" 0) 403)
+                      (jtrue h1 "aiDwSlot") (jtrue h1 "h1WhAi1") (jtrue h1 "h1WhRevOk")
+                      (rejected-ci (j/jget-map h1 "h1WhAi2" (map)) "err_revoked")
+                      (rejected-ci (j/jget-map h1 "h1WhEmpty" (map)) "err_unknown_domain")
+                      (rejected-ci (j/jget-map h1 "h1WhNull" (map)) "err_unknown_domain")
+                      (rejected-ci (j/jget-map h1 "h1WhBogus" (map)) "err_unknown_domain")
+                      (rejected-ci (j/jget-map h1 "h1WhProto" (map)) "err_unknown_domain")
+                      (jtrue h1 "h1WhWb") (jtrue h1 "uiSlot") (jtrue h1 "uiRevOk")
+                      (fx= (j/jget-int h1 "uiLikeDenied" 0) 403) (jtrue h1 "h1RestoreOk")
+                      (jtrue h2 "h2RbOk") (jfalse h2 "h2PostLike") (jfalse h2 "h2PostDraft"))
+                 "Group 14 H1 per-domain capability gating or H2 boot-bound approval failed"))
+         (_ (print "[PASS] 14. AlienOS stateful kernel governance, CAS VFS, AI one-shot caps, per-domain gating, boot-bound approvals, op_revoked, framed_ro sticky reboot & UI verified"))
+         (uam (j/jget-map r "uam" (map)))
+         (pmr (j/jget-map r "postMoveRead" (map)))
+         (qr (j/jget-map r "quarRes" (map)))
+         (wd (j/jget-map r "wbDwDenied" (map)))
+         (_ (chk (and (jtrue uam "ok") (s/contains (j/jget-str uam "output" "") "ERR_MOVED")
+                      (jtrue r "abortTriggered") (rejected-ci (j/jget-map r "abortRes" (map)) "simulated pre-detach throw")
+                      (jtrue r "xferOk") (fx= (j/jget-int r "detachedLen" -1) 0)
+                      (fx= (j/jget-int r "stagedBytes" 0) 8) (jtrue r "releasedOk")
+                      (jfalse pmr "ok") (s/starts-with (j/jget-str pmr "error" "") "ERR_MOVED")
+                      (jtrue r "discardCalled") (or (rejected-ci qr "err_stale") (rejected-ci qr "err_quarantined"))
+                      (jtrue r "wbDwRevOk") (or (rejected-ci wd "err_revoked") (rejected-ci wd "cap_denied"))
+                      (jtrue r "osWhRestoreOk") (jtrue r "mlCrashOk")
+                      (fx= (j/jget-int r "observedMlNewGen" 0) (fx+ (j/jget-int r "mlCrashBefore" 0) 1))
+                      (fx= (len (j/jget-vec r "protCrashes" (vec))) 5)
+                      (check-prot-crashes (j/jget-vec r "protCrashes" (vec)) 0)
+                      (jtrue r "dbCrashOk")
+                      (fx= (j/jget-int r "dbGenAfter" 0) (fx+ (j/jget-int r "dbGenBefore" 0) 1))
+                      (fx= (j/jget-int r "txAfter" -1) (j/jget-int r "txBefore" -2))
+                      (fx>= (j/jget-int r "uploadsAfter" 0) 1)
+                      (fx= (j/jget-int r "feedAfterCrashStatus" 0) 200) (jtrue r "hasPost25")
+                      (jtrue r "aiCrashOk") (fx= (j/jget-int r "aiGenAfter" 0) 2) (jfalse r "staleAiExecOk"))
+                 "Group 15 2-phase linear IPC or live multi-domain crash/respawn failed"))
+         (_ (print "[PASS] 15. AlienOS 2-phase linear IPC (ERR_MOVED + detached ArrayBuffer) & live multi-domain crash/respawn verified")))
+    t))
+
+;; Verify Group 16 Wasm32 host hardening, trap recovery, and Trusted Types policies.
+(def- verify-group-16 ((r (map str any))) -> bool !io
+  (let* ((cs (j/jget-vec r "cstr" (vec)))
+         (pc (j/jget-map r "pCall" (map)))
+         (tr (j/jget-map r "tRec" (map)))
+         (ts (j/jget-map r "tStats" (map)))
+         (rt (j/jget-map r "realTrap" (map)))
+         (tt (j/jget-map r "tt" (map)))
+         (_ (chk (and (jtrue (j/jget-map r "rOk" (map)) "ok")
+                      (rejected-ci (j/jget-map r "rNull" (map)) "out of bounds")
+                      (rejected-ci (j/jget-map r "rNeg" (map)) "out of bounds")
+                      (rejected-ci (j/jget-map r "rOob" (map)) "out of bounds")
+                      (rejected-ci (j/jget-map r "rHi" (map)) "out of bounds")
+                      (jtrue (j/jget-map r "dAdj" (map)) "ok")
+                      (rejected-ci (j/jget-map r "dOvl" (map)) "overlapping")
+                      (equal (str (at cs 0)) "ALIEN") (equal (str (at cs 1)) "") (equal (str (at cs 2)) ""))
+                 "Group 16 assertWasmRegion / assertDisjointRegions / readWasmCString failed"))
+         (_ (chk (and (fx= (j/jget-int r "ok1" 0) 42) (fx= (j/jget-int r "ok2" 0) 42)
+                      (jfalse (j/jget-map r "trapR" (map)) "ok")
+                      (equal (j/jget-str (j/jget-map r "trapR" (map)) "name" "") "RuntimeError")
+                      (fx= (j/jget-int r "trapFree" -1) 0) (fx= (j/jget-int r "trapInst" 0) 1)
+                      (rejected-ci (j/jget-map r "oobR" (map)) "out of bounds") (fx= (j/jget-int r "oobInst" 0) 2)
+                      (rejected-ci (j/jget-map r "ovlR" (map)) "overlapping") (fx= (j/jget-int r "ovlInst" 0) 3)
+                      (rejected-ci (j/jget-map r "rszR" (map)) "invalid resize cap") (fx= (j/jget-int r "rszInst" 0) 4)
+                      (rejected-ci (j/jget-map r "rcR" (map)) "output length out of bounds") (fx= (j/jget-int r "rcInst" 0) 5)
+                      (rejected-ci (j/jget-map r "cap0R" (map)) "invalid initcap")
+                      (rejected-ci (j/jget-map r "capBigR" (map)) "invalid initcap")
+                      (rejected-ci (j/jget-map r "oomR" (map)) "transient oom")
+                      (fx= (j/jget-int r "oomMem" -1) 0))
+                 "Group 16 createStatelessWasmCaller adversarial scenarios failed"))
+         (_ (chk (and (jtrue r "pValid") (jtrue r "tValid") (jtrue r "pFaulted")
+                      (jfalse pc "ok") (jfalse pc "recovered")
+                      (jfalse r "tBootFault") (fx= (j/jget-int r "tBoot1" 0) 1)
+                      (jfalse tr "ok") (jtrue tr "recovered") (jfalse tr "faulted")
+                      (fx= (j/jget-int r "tBoot2" 0) 2) (fx= (j/jget-int ts "trapRecoveryCount" 0) 1)
+                      (jfalse ts "kernelFaulted") (jtrue r "tRo")
+                      (jtrue (j/jget-map r "tAfter" (map)) "ok"))
+                 "Group 16 synthetic OS Wasm persistent/transient trap recovery failed"))
+         (_ (chk (and (jtrue rt "f3Rev") (jfalse (j/jget-map rt "f3" (map)) "ok")
+                      (jtrue (j/jget-map rt "f3" (map)) "recovered") (jfalse (j/jget-map rt "f3" (map)) "faulted")
+                      (jfalse rt "f3Fault") (jfalse rt "f3Db") (jtrue rt "f3Vfs")
+                      (jtrue rt "f5Slot") (jtrue rt "f5Rev") (jfalse rt "f5Pre")
+                      (jfalse (j/jget-map rt "f5" (map)) "ok") (jtrue (j/jget-map rt "f5" (map)) "recovered")
+                      (jfalse rt "f5Post") (jtrue rt "f5Rb") (jtrue rt "f5AfterRb")
+                      (jtrue rt "f6Der") (jtrue rt "f6Rev") (jtrue (j/jget-map rt "f6" (map)) "recovered") (jtrue rt "f6Db")
+                      (jtrue rt "f6bCrash") (jtrue rt "f6bSlot") (jtrue rt "f6bRev")
+                      (jtrue (j/jget-map rt "f6b" (map)) "recovered") (jfalse rt "f6bRead")
+                      (jtrue (j/jget-map rt "f7" (map)) "ok") (fx= (j/jget-int rt "f7Boot" 0) 2) (jfalse rt "f7Db")
+                      (jtrue rt "f4Latch") (jfalse (j/jget-map rt "f4" (map)) "ok")
+                      (jtrue (j/jget-map rt "f4" (map)) "recovered") (jfalse (j/jget-map rt "f4" (map)) "faulted")
+                      (jtrue rt "f4Ro") (jfalse rt "f4Db") (jfalse rt "f4VfsW") (jtrue rt "f4VfsR"))
+                 "Group 16 real alien_os.wasm f3/f4/f5/f6/f6b/f7 trap recovery failed"))
+         (okw (j/jget-map tt "okW" (map)))
+         (sdoc (j/jget-map tt "safeDoc" (map)))
+         (pols (j/jget-vec tt "policies" (vec)))
+         (_ (chk (and (equal (j/jget-str okw "__tt" "") "alien-pg-worker")
+                      (equal (j/jget-str okw "url" "") "https://alienlang.github.io/alien/playground/playground_wh_worker.mjs")
+                      (rejected-ci (j/jget-map tt "badOrigin" (map)) "origin mismatch")
+                      (rejected-ci (j/jget-map tt "badCred" (map)) "credentials rejected")
+                      (rejected-ci (j/jget-map tt "badProto" (map)) "protocol rejected")
+                      (rejected-ci (j/jget-map tt "badDir" (map)) "unauthorized worker")
+                      (rejected-ci (j/jget-map tt "badQuery" (map)) "query/hash rejected")
+                      (rejected-ci (j/jget-map tt "badName" (map)) "unauthorized worker")
+                      (equal (j/jget-str sdoc "__tt" "") "alien-pg-ssr")
+                      (equal (j/jget-str sdoc "html" "") "<!doctype html><html><body>Safe</body></html>")
+                      (rejected-ci (j/jget-map tt "badHtml" (map)) "<!doctype html>")
+                      (rejected-ci (j/jget-map tt "badSand" (map)) "non-sandboxed")
+                      (rejected-ci (j/jget-map tt "badTag" (map)) "non-sandboxed")
+                      (vec-has-str pols "alien-pg-worker" 0) (vec-has-str pols "alien-pg-ssr" 0))
+                 "Group 16 Trusted Types policy enforcement failed"))
+         (_ (print "[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/resize-cap/trap recovery) & Trusted Types verified")))
+    t))
+
+;; Verify WH fuzz bools: all 150 valid JSON booleans (>= 0), first 4 adversarial guards strictly 0 (false).
+(def- check-wh-fuzz-bools ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((v (int (at xs i))))
+      (chk (fx>= v 0) (cat "WH fuzz #" (str i) " must return JSON object with boolean ok"))
+      (if (fx< i 4) (chk (fx= v 0) (cat "WH adversarial guard case #" (str i) " must fail closed")) t)
+      (check-wh-fuzz-bools xs (fx+ i 1)))))
+
+;; Collect preset query strings from warehouse presetResults.
+(def- collect-preset-aqls ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs))
+    (reverse acc)
+    (collect-preset-aqls xs (fx+ i 1) (cons (j/jget-str (at xs i) "aql" "") acc))))
+
+;; Recursively compare two decoded JSON vectors element-by-element.
+(def- json-vec-eq ((a (vec any)) (b (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len a)) t)
+    ((json-eq (at a i) (at b i)) (json-vec-eq a b (fx+ i 1)))
+    (t nil)))
+
+;; Structural JSON value equality (matching JS assert.deepEqual for ints, floats, strings, bools, nulls, arrays).
+(def- json-eq ((a any) (b any)) -> bool
+  (cond
+    ((and (vecp a) (vecp b)) (and (fx= (len a) (len b)) (json-vec-eq a b 0)))
+    ((and (or (numberp a) (f64p a)) (or (numberp b) (f64p b)))
+     (f64= (if (f64p a) a (f64 a)) (if (f64p b) b (f64 b))))
+    (t (equal a b))))
+
+;; Compare each native_oracle.aln output line against Wasm32 rows2k via structural JSON equality.
+(def- check-diff-oracle-lines ((lines (list str)) (presets (vec any)) (i i64)) -> bool
+  (if (null lines)
+    t
+    (let* ((nv (decode-json (car lines) (cat "Native oracle JSON parse failed at #" (str i))))
+           (wasm-rows (j/jget-vec (at presets i) "rows2k" (vec))))
+      (chk (json-eq wasm-rows nv)
+           (cat "Native vs Wasm32 differential mismatch on WAREHOUSE_PRESETS[" (str i) "]"))
+      (check-diff-oracle-lines (cdr lines) presets (fx+ i 1)))))
+
+;; Run Group 17(d) Native vs Wasm32 differential oracle across all WAREHOUSE_PRESETS.
+(def- verify-native-diff-oracle ((root str) (dist str) (packs (map str any)) (presets (vec any))) -> bool (!io !fs-ro !exec !try)
+  (let ((ar (sh/path-join root "build/alien-run"))
+        (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln")))
+    (if (not (and (sh/file-p ar) (sh/file-p orac)))
+      t
+      (let* ((_ (chk (fx>= (len presets) 5) "Expected >= 5 canonical WAREHOUSE_PRESETS for differential oracle"))
+             (pk-dir (sh/path-join dist "packs"))
+             (up (sh/path-join pk-dir (j/jget-str (j/jget-map packs "users_dim_200" (map)) "file" "")))
+             (ap (sh/path-join pk-dir (j/jget-str (j/jget-map packs "account_events_500" (map)) "file" "")))
+             (ep (sh/path-join pk-dir (j/jget-str (j/jget-map packs "engagement_events_1500" (map)) "file" "")))
+             (qs (collect-preset-aqls presets 0 nil))
+             (r (sh/exec-cmd (append (list ar "--lib-dir" (sh/path-join root "lib") orac up ap ep) qs) ""))
+             (_ (chk (fx= (at r 0) 0) (cat "Native differential oracle failed: " (at r 2))))
+             (lines (s/split-lines (s/trim (at r 1)))))
+        (chk (fx= (len lines) (len presets)) "Native oracle must output one row-array per preset")
+        (check-diff-oracle-lines lines presets 0)))))
+
+;; Verify Group 17 (500-case fuzz, native differential oracle, #pg1 shareable permalinks, R2 cache non-poisoning).
+(def- verify-group-17 ((root str) (dist str) (packs (map str any)) (r-wh (map str any)) (r-ml (map str any)) (r-hd (map str any))) -> bool (!io !fs-ro !exec !try)
+  (let* ((pre-c (str (get r-hd "dbPreCount")))
+         (post-c (str (get r-hd "dbPostCount")))
+         (_ (chk (and (fx= (j/jget-int r-hd "dbFuzzOkCount" 0) 250)
+                      (fx> (len pre-c) 0)
+                      (equal post-c pre-c))
+                 "250-case DB AQL fuzz must leave DB healthy & preserve row count"))
+         (wpf (j/jget-map r-wh "whPostFuzz" (map)))
+         (fbools (j/jget-vec r-wh "fuzzBools" (vec)))
+         (_ (chk (fx= (len fbools) 150) "expected 150 WH fuzz results"))
+         (_ (check-wh-fuzz-bools fbools 0))
+         (_ (chk (and (jtrue wpf "ok") (fx= (int (at (at (j/jget-vec wpf "rows" (vec)) 0) 0)) 200))
+                 "Warehouse must remain healthy after 150-case AQL fuzz"))
+         (_ (chk (and (vec-all-false (j/jget-vec r-ml "alnmFuzzOk" (vec)) 0)
+                      (fx= (len (j/jget-vec r-ml "alnmFuzzOk" (vec))) 100)
+                      (jtrue r-ml "mlPostFuzz") (jtrue r-ml "llmPostFuzz"))
+                 "100-case ALNM1 fuzz must reject fail-closed and leave ml/llm healthy"))
+         (_ (verify-native-diff-oracle root dist packs (j/jget-vec r-wh "presetResults" (vec))))
+         (sh (j/jget-map r-hd "share" (map)))
+         (se (j/jget-map sh "shErrs" (map)))
+         (eh (j/jget-str sh "encH" ""))
+         (dh (j/jget-map sh "decH" (map)))
+         (ud (j/jget-map sh "uiDec" (map)))
+         (_ (chk (and (or (s/starts-with eh "#pg1=") (s/starts-with eh "#pg1z="))
+                      (fx= (len (map-keys dh)) 4)
+                      (fx= (j/jget-int dh "v" 0) 1) (equal (j/jget-str dh "tab" "") "wh")
+                      (equal (j/jget-str dh "ws" "") "split")
+                      (equal (j/jget-str dh "wh" "") "(query :from engagement_events :group-by (creator_world) :select (creator_world (as (count *) n)) :order-by ((n desc)))")
+                      (j/json-null-p (get sh "unlH"))
+                      (rejected-ci (j/jget-map se "tab" (map)) "invalid share tab")
+                      (rejected-ci (j/jget-map se "key" (map)) "unknown share key")
+                      (rejected-ci (j/jget-map se "size" (map)) "exceeds")
+                      (rejected-ci (j/jget-map se "b64a" (map)) "invalid base64url")
+                      (rejected-ci (j/jget-map se "b64b" (map)) "invalid base64url")
+                      (fx= (len (map-keys ud)) 4)
+                      (fx= (j/jget-int ud "v" 0) 1) (equal (j/jget-str ud "tab" "") "ui")
+                      (equal (j/jget-str ud "ws" "") "playground")
+                      (equal (j/jget-str ud "ui" "") ";; custom ui share test\n")
+                      (equal (j/jget-str sh "shipHashPfx" "") "#pg1z=")
+                      (fx<= (j/jget-int sh "shipHashLen" 999999) 24576)
+                      (jtrue sh "shipDecEq"))
+                 "Group 17(e) #pg1/#pg1z shareable permalink checks failed"))
+         (bl (j/jget-int sh "bombLen" -1))
+         (_ (if (fx>= bl 0)
+              (chk (and (fx< bl 256) (rejected-ci (j/jget-map sh "bombRes" (map)) "exceeds 32768 b cap"))
+                   "Zip-bomb DoS test must reject >32768 B decompressed payload")
+              t))
+         (_ (chk (and (jtrue r-wh "whHit1Ok") (fx> (len (j/jget-vec r-wh "whHit1Rows" (vec))) 0)
+                      (equal (j/encode (j/jget-vec r-wh "whHit2Rows" (vec)))
+                             (j/encode (j/jget-vec r-wh "whHit1Rows" (vec))))
+                      (jfalse r-wh "whBadOk") (jtrue r-wh "whStillOk")
+                      (jtrue r-ml "lg1Ok") (jtrue r-ml "lgBOk")
+                      (not (equal (j/jget-str r-ml "lgBText" "") (j/jget-str r-ml "lg1Text" "")))
+                      (equal (j/jget-str r-ml "lg2Text" "") (j/jget-str r-ml "lg1Text" ""))
+                      (jfalse r-ml "lgBadOk")
+                      (equal (j/jget-str r-ml "lgStillText" "") (j/jget-str r-ml "lg1Text" "")))
+                 "Group 17(f) R2 exact-key cache invalidation & non-poisoning failed"))
+         (_ (print "[PASS] 17. 500-case deterministic PRNG fuzz, Native-vs-Wasm32 differential oracle & #pg1 shareable permalinks verified")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 10. Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Locate and validate JS/Wasm runtime from NODE_BIN or system PATH (absolute executable path required).
+(def- resolve-js-bin () -> str (!fs-ro !exec)
+  (let* ((env-bin (sh/getenv "NODE_BIN"))
+         (bin (if (and (not (null env-bin)) (fx> (len env-bin) 0)) env-bin (sh/which "node"))))
+    (cond
+      ((null bin) (error "alienpic_playground_e2e_test: node not found (set NODE_BIN)"))
+      ((not (and (s/starts-with bin "/") (sh/file-p bin) (sh/exec-p bin)))
+       (error (cat "alienpic_playground_e2e_test: NODE_BIN must name an executable at an absolute path: " bin)))
+      (t bin))))
+
+;; Verify an existing built Playground dist directory across all 17 E2E groups.
+(def- run-on-dist ((root str) (dist str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((packs (verify-group1-and-static dist root))
+         (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
+         (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
+         (ood-tcs (j/jget-vec ood-v "prompts" (vec)))
+         (batch (build-shim-batch dist packs par-v (extract-ood-prompts ood-tcs 0 nil)))
+         (js-bin (resolve-js-bin))
+         (shim (sh/path-join root "tests/web/alienpic_playground_e2e_shim.mjs"))
+         (res (sh/exec-cmd (list js-bin shim dist root) batch))
+         (_ (if (not (fx= (at res 0) 0))
+              (error (cat "alienpic_playground_e2e_shim.mjs failed (rc=" (str (at res 0)) "): " (at res 2)))
+              t))
+         (out (decode-json (at res 1) "shim output must be valid JSON"))
+         (_ (chk (fx= (len out) 5) "expected 5 shim batch results"))
+         (r-core (at out 0))
+         (r-wh (at out 1))
+         (r-ml (at out 2))
+         (r-os (at out 3))
+         (r-hd (at out 4)))
+    (verify-groups-2-to-6 r-core)
+    (verify-groups-7-to-9 r-core)
+    (verify-group-10 r-wh)
+    (verify-group-11 root r-ml par-v)
+    (verify-group-12 root dist packs r-ml ood-tcs)
+    (verify-groups-13-to-15 r-os)
+    (verify-group-16 r-hd)
+    (verify-group-17 root dist packs r-wh r-ml r-hd)
+    (print "\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (17/17 groups)!")
+    0))
+
+;; CLI entrypoint: verify given dist dir, or build Playground into a private temp dir when invoked with 0 args.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root-opt (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt)))
+    (if (not (null args))
+      (run-on-dist root (car args))
+      (sh/with-temp-dir "alienpic-pg-e2e"
+        (lambda ((tmp str)) -> i64
+          (let ((rb (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                       (sh/path-join root "examples/alienpic/playground/build_playground.aln")
+                                       "--out-dir" tmp) "")))
+            (chk (fx= (at rb 0) 0) (cat "build_playground.aln failed: " (at rb 2)))
+            (run-on-dist root tmp)))))))

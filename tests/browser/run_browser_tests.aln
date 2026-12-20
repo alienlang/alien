@@ -8,7 +8,7 @@
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
 ;;;   5. 10,000,000-trial (10.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
 ;;;   6. Live `--target wasm32-web` compilation & ALL 6 stripped zero-import Wasm32 profiles (Full + V15 3-tier split: Sub-750 KiB gz9 Lean Web <=1.90 MiB raw + Lazy JS <=1.70 MiB + Lazy Media <=4.20 MiB + Slim <=1.05 MiB + Core <=490 KiB) E2E in Node.js,
-;;;      plus the web shell's proxy-race, lazy JS, AlienFS A/B & Reader AI regressions (`tests/browser/test_browser_demo_race.mjs`)
+;;;      plus the web shell's proxy-race, lazy JS, AlienFS A/B & Reader AI regressions (`tests/browser/test_browser_demo_race.aln`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
@@ -689,7 +689,7 @@
                (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
                  (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
                       " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj " tmp "/ab_imgdec.wasm"
-                      " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm node tests/browser/test_browser_demo_race.mjs"))
+                      " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
          (r6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "

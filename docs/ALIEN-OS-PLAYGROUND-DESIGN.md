@@ -478,7 +478,7 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 - **`bench/verify/playground/PlaygroundGuardProofs.lean`:**
   - **Action:** NEW
   - **Purpose & Size Cap:** 34 Init-only, zero-`sorry` Lean 4.36.0 safety proofs covering `wh_guard` abstract model bounds (incl. `<= 512` AST nodes, `<= 4,096` dim rows & `sr.rows * rightRowBytes <= 16 MiB`), AlienOS fail-closed trap recovery (`opRevokedObjs` & `opRevokedSlots`) vs explicit operator reboot (incl. post-reboot snapshot failure fault), Wasm32 linear-memory bounds/disjointness, exact-byte cache soundness & non-poisoning, `HashStr2` 2-string NULL isolation, `PlanFilter` cardinality preservation, `fe_sexpr` nesting depth caps, fused Star-Join slot disjointness, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD indexing, and custom-section stripping preservation
-- **`tests/web/alienpic_playground_e2e_test.mjs`:**
+- **`tests/web/alienpic_playground_e2e_test.aln`:**
   - **Action:** EDIT
   - **Purpose & Size Cap:** Keep Groups 1-16 passing + **Group 17** (500-case deterministic PRNG fuzz across AlienDB/AlienDW/ALNM1, Native-vs-Wasm32 differential oracle, exact-key cache invalidation & non-poisoning tests, and `#pg1=`/`#pg1z=` share permalink roundtrip/zip-bomb tests, verified on both Node v24 and Bun 1.3.11)
 - **`bench/playground/{run_bench.mjs,results.json}`:**
@@ -495,7 +495,7 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 ### 6.3 Mandatory Verification Gates
 1. **Legacy AlienOS golden compatibility**: `./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln` and `./build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln` -> **PASS** (legacy stateless `os_boot_json`/`os_step_json` golden output + resize-retry untouched, PLUS new `os_kernel_wasm` stateful tests).
 2. **Bundle build & fail-closed post-build Wasm32 gate**: `ALIEN_NO_MACRO_CACHE=1 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground` -> **PASS** (enforces `--verify-ir --warn=non-exhaustive`, local `build/alien`, canonical sections, 0 imports across all 7 binaries, stripped metadata, 0 host/compiler provenance substrings, and `alien_os.wasm` exporting ONLY `os_k_*` and NOT `os_step_json`/`os_boot_json`).
-3. **17-Group E2E Suite & Lean 4.36.0 Proofs** (`/usr/bin/node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground`, `bun tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground`, and `lean bench/verify/playground/PlaygroundGuardProofs.lean`):
+3. **17-Group E2E Suite & Lean 4.36.0 Proofs** (`./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground`, `NODE_BIN=$(which bun) ./build/alien-run --lib-dir lib tests/web/alienpic_playground_e2e_test.aln dist/alienpic-playground`, and `lean bench/verify/playground/PlaygroundGuardProofs.lean`):
    - **Groups 1–13**: All existing Playground v2 assertions PASS unchanged.
    - **Group 14 (AlienOS Kernel Governance, VFS & AI One-Shot Security)**:
      - Verifies `os_k_exec` rejects unbooted calls (`ERR_NOT_BOOTED`), duplicate-key JSON smuggling, non-monotonic `req_id`, and `framed_ro` downgrade (`*k-framed-ro-locked*` + `HOST_FRAMED_RO`); verifies pre-commit negative return leaves state untouched and `os_k_read(req_id)` is pure read-only retryable.

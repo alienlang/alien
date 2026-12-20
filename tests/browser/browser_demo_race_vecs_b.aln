@@ -1,0 +1,516 @@
+;;; tests/browser/browser_demo_race_vecs_b.aln -- Compact data-driven Pure-Alien V18 Cold Web + Full Wasm
+;;; R54..R102 layout, stacking, transform, grid, MQ4, gradient, progress, StyleMemo, and shadow vectors & verifiers.
+
+(module browser_demo_race_vecs_b
+  (export build-v18-ops verify-v18-ops)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Raise a descriptive error when ok is false.
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] " msg))))
+
+  ;; Repeat string s n times in O(n * len(s)) using !strbuf.
+  (def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Repeat string s n times.
+  (def- rep ((s str) (n i64)) -> str
+    (rep-loop s n (strbuf-new (fx* n (len s)))))
+
+  ;; Fill vector v starting at index i from list xs in O(N).
+  (def- fill-v ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (fill-v (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Convert list xs to JSON-encodable vector in O(N).
+  (def- l2v ((xs (list any))) -> (vec any)
+    (if (null xs) (vec) (fill-v xs 0 (vec-make (len xs) nil))))
+
+  ;; Helper RGB triples.
+  (def- c-r () -> (vec any) (vec 255 0 0))
+  ;; Dark green (#008000).
+  (def- c-g () -> (vec any) (vec 0 128 0))
+  ;; Pure lime (#00ff00).
+  (def- c-l () -> (vec any) (vec 0 255 0))
+  ;; Pure blue (#0000ff).
+  (def- c-b () -> (vec any) (vec 0 0 255))
+  ;; Magenta (#ff00ff).
+  (def- c-m () -> (vec any) (vec 255 0 255))
+  ;; Yellow (#ffff00).
+  (def- c-y () -> (vec any) (vec 255 255 0))
+
+  ;; Build a standard box render op on inst with url, html, w, h, sy, rgbs.
+  (def- mk-box ((inst str) (html str) (w i64) (h i64) (sy i64) (rgbs (vec any))) -> (map str any)
+    (put (put (put (put (put (put (put (put (map) "k" "box") "inst" inst) "url" "https://v18.example/v")
+                             "html" html) "w" w) "h" h) "sy" sy) "rgbs" rgbs))
+
+  ;; Build an eq render op comparing htmlA (at syA) vs htmlB (at syB).
+  (def- mk-eq ((inst str) (a str) (b str) (w i64) (h i64) (sy-a i64) (sy-b i64)) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (map) "k" "eq") "inst" inst) "url" "https://v18.example/eq")
+                                  "a" a) "b" b) "w" w) "h" h) "sy" sy-a) "syB" sy-b))
+
+  ;; Build a pixel-probe render op at one point (px, py).
+  (def- mk-px ((inst str) (html str) (w i64) (h i64) (sy i64) (px i64) (py i64)) -> (map str any)
+    (put (mk-box inst html w h sy (vec)) "pts" (vec (vec px py))))
+
+  ;; Build a first-green transform test op for R57/R58/R59.
+  (def- mk-tr ((inst str) (tv str) (fs str) (bw i64)) -> (map str any)
+    (let ((h (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:188px;height:176px'><div style='font-size:"
+                  fs ";margin:16px 0 0 20px;width:" (str bw) "px;height:24px;transform:" tv
+                  "'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>")))
+      (put (mk-box inst h 200 200 0 (vec)) "firstGreen" (j/json-bool t))))
+
+  ;; Build a Grid repeat + auto-fill height test op for R59.
+  (def- mk-gtr ((inst str) (gtr2 str)) -> (map str any)
+    (mk-box inst (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:60px;background:#008000;grid-template-rows:17px;grid-template-rows:"
+                      gtr2 "'><div style='height:5px'></div></div></body></html>") 100 80 0 (vec (c-g))))
+
+  ;; Build a 25px or 900px or 64px transform X-coord test op for R60/R61.
+  (def- mk-trx ((inst str) (ml i64) (bw i64) (vw i64) (tv str)) -> (map str any)
+    (mk-box inst (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:"
+                      (str ml) "px;width:" (str bw) "px;height:10px;background:#008000;transform:" tv "'></div></body></html>")
+            vw 40 0 (vec (c-g))))
+
+  ;; Shared R58..R85 parity cases run identically on BOTH Cold Web ("web_r69") and Full Wasm ("full"):
+  ;; Each entry is #(op expect-kind expected-data label).
+  (def- shared-r58-r85 ((inst str)) -> (list (tuple any str any str))
+    (let* ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+           (d0 "<!doctype html><body style='margin:0;background:#fff'>")
+           (f3p (rep "<div style='display:flex'><div style='height:1px'></div><div style='flex:1'>" 3))
+           (f3s (rep "</div></div>" 3))
+           (g4p (rep "<div style='display:grid;grid-template-columns:10px 1fr'><div style='grid-row:1 / span 2;height:1px'></div><div>" 4))
+           (g4s (rep "</div></div>" 4))
+           (m150 (cat "<main>" (rep "<div style='height:1px;background:#ccc'></div>" 130) "</main>"))
+           (s512 (rep "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>" 512))
+           (fmix (rep "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div><div style='width:1px;height:1px;margin-top:-1px;background:#222'></div>" 4095))
+           (fz2 (rep "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;z-index:2;background:#111'></div>" 4095))
+           (fesc (rep "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;background:#111'></div>" 4096))
+           (o77 "<a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a>")
+           (i77 "<div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div>")
+           (span-h (cat d "<div style='display:grid;width:100px;grid-template-rows:17px 23px;row-gap:4px'><div style='grid-row:span 2;background:#008000'></div><div style='height:10px;background:#0000ff'></div></div></body></html>"))
+           (keep-h (cat d "<div style='display:grid;width:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:1 / span 2;background:#0000ff'></div></div><div style='width:100px;height:10px;background:#008000'></div></body></html>"))
+           (m1a (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>"))
+           (m1b (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div></body></html>"))
+           (t10 (cat "translate(10%)" (rep " translate(10%)" 9)))
+           (t16 (cat "translate(1%)" (rep " translate(1%)" 15)))
+           (t10m (cat "translate(calc(min(10%, 40px)))" (rep " translate(calc(min(10%, 40px)))" 9))))
+      (list
+        ;; R57/R58/R59 transforms + Grid auto-repeat
+        (vec (mk-tr inst "translate(calc(min(50%, 20px) + 5px))" "16px" 60) "fg" "85,30" "min(50%,20px)+5px")
+        (vec (mk-tr inst "translate(calc(max(50%, 40px) - 5px))" "16px" 60) "fg" "95,30" "max(50%,40px)-5px")
+        (vec (mk-tr inst "translate(max(10px, 50%))" "16px" 60) "fg" "90,30" "max(10px,50%)")
+        (vec (mk-tr inst "translate(50%) translate(50%)" "16px" 61) "fg" "122,30" "61px 2x translate(50%)")
+        (vec (mk-tr inst t16 "16px" 61) "fg" "70,30" "61px 16x translate(1%)")
+        (vec (mk-tr inst t10 "16px" 61) "fg" "122,30" "61px 10x translate(10%)")
+        (vec (mk-tr inst t10m "16px" 61) "fg" "122,30" "61px 10x min(10%,40px)")
+        (vec (mk-gtr inst "repeat(2, 18px) repeat(auto-fill, 16px)") "bh" 52 "fixed-repeat+auto-fill")
+        (vec (mk-gtr inst "repeat(2, 18px) repeat(auto-fill, minmax(16px, 1fr))") "bh" 52 "fixed-repeat+auto-fill minmax")
+        (vec (mk-gtr inst "repeat(2, 1fr) repeat(auto-fill, 16px)") "bh" 17 "flexible-repeat+auto-fill rejected")
+        ;; R60/R61 precision transforms + Grid tracks/spans/named lines/areas
+        (vec (mk-trx inst 25 25 100 "translate(-6.1035%) translate(-6.1035%)") "bx" 22 "r60 -6.1035%")
+        (vec (mk-trx inst 25 25 100 "translate(-6.1036%) translate(-6.1036%)") "bx" 22 "r60 -6.1036%")
+        (vec (mk-trx inst 350 900 1280 "translateX(-33.3333%)") "bx" 51 "r60 single -33.3333%")
+        (vec (mk-trx inst 350 900 1280 "translateX(-33.3333%) translateX(0px)") "bx" 51 "r60 multi -33.3333%")
+        (vec (mk-trx inst 350 900 1280 "translateX(calc(-100% / 3))") "bx" 50 "r60 calc(-100%/3)")
+        (vec (mk-trx inst 10 64 120 "translate(0.501%) translate(0.501%) translate(0.5605%)") "bx" 11 "r61 +p8")
+        (vec (mk-trx inst 10 64 120 "translate(-0.501%) translate(-0.501%) translate(-0.5605%)") "bx" 9 "r61 -p8")
+        (vec (mk-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:17px;grid-auto-rows:9px'><div style='background:#008000'></div><div style='background:#0000ff'></div></div></body></html>") 120 40 0 (vec (c-b))) "box" (vec 0 17 100 9) "gtr 17px vs gar 9px")
+        (vec (mk-box inst span-h 120 80 0 (vec (c-g) (c-b))) "b0h_b1y" (vec 44 48) "grid-row span 2")
+        (vec (mk-box inst keep-h 120 140 0 (vec (c-b) (c-g))) "b0h_b1y" (vec 50 90) "20/30/40 1/span 2")
+        (vec (mk-box inst (cat d "<div style='display:grid;width:200px;grid-template-columns:repeat(auto-fill, 10px) " (rep "repeat(1, " 150) "10px" (rep ")" 150) "'><div style='height:10px;background:#008000'></div></div></body></html>") 200 30 0 (vec (c-g))) "nonnull" 0 "depth-150 nested repeat")
+        (vec (mk-box inst "<!doctype html><html><head><style>@media (min-width=a|max-width: 9999px) { div { background: #008000 } } @media (device-hover: hover) { div { background: #008000 } }</style></head><body style='margin:0;background:#fff'><div style='width:20px;height:20px'></div></body></html>" 60 40 0 (vec (c-g))) "null" 0 "kw-code & device-hover rejected")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:auto;grid-auto-rows:50px'><div style='height:9px;background:#008000'></div><div style='background:#0000ff'></div></div><div style='height:10px;background:#ff0000'></div></body></html>") 120 120 0 (vec (c-r))) "by" 59 "explicit auto row vs gar")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px 100px'><div style='height:20px;background:#008000'></div><div style='grid-column:1;grid-row:1 / 3;height:50px;background:#0000ff'></div></div></body></html>") 200 80 0 (vec (c-g))) "box" (vec 100 0 100 20) "s8.5 definite span reserve")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;background:#0000ff'></div><div style='grid-column:2;grid-row:2;height:30px;background:#008000'></div></div></body></html>") 200 80 0 (vec (c-b))) "bh" 54 "span fixed+auto 54px")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:-2;background:#008000'></div></div></body></html>") 120 100 0 (vec (c-g))) "box" (vec 0 50 100 40) "grid-row:-2")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px;grid-template-areas:\"top\" \"bottom\"'><div style='grid-area:bottom;background:#008000'></div></div></body></html>") 120 80 0 (vec (c-g))) "box" (vec 0 20 100 30) "named grid-area")
+        (vec (mk-box inst (cat d "<div style='width:200px;height:20px;background:#008000;transform:translateX(2500%) translateX(-2490%)'></div></body></html>") 200 40 0 (vec (c-g))) "bx" 20 "clamp after final sum")
+        (vec (mk-box inst m1a 220 140 0 (vec (c-g))) "by" 90 "s12.5 spanning rows AB")
+        (vec (mk-box inst m1b 220 140 0 (vec (c-g))) "by" 90 "s12.5 spanning rows BA")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2;background:#0000ff'></div></div></body></html>") 220 80 0 (vec (c-b))) "box" (vec 100 24 100 36) "span-grown auto row")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>") 220 40 0 (vec (c-b))) "box" (vec 100 0 80 20) "implicit col via gac")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px;grid-auto-rows:10px;row-gap:4px'><div style='grid-row:-5;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>") 120 140 0 (vec (c-g))) "by" 112 "grid-row:-5 leading implicit")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:[first] 20px [middle] 30px [last]'><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>") 120 80 0 (vec (c-b))) "box" (vec 0 20 100 30) "named row lines")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;grid-column:span 2;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>") 280 40 0 (vec (c-r))) "box" (vec 0 0 180 20) "row-locked span 2")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-column:span 2;background:#ff0000'></div></div></body></html>") 220 40 0 (vec (c-r))) "box" (vec 0 0 180 20) "auto-placed span 2")
+        (vec (mk-box inst (cat d "<div style='display:grid;width:200px;grid-template-columns:1fr;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>") 220 40 0 (vec (c-b))) "box" (vec 120 0 80 20) "implicit col 1fr")
+        (vec (mk-box inst (cat d "<div style=\"display:grid;grid-template:[first] 'top' 20px [middle] 'bottom' 30px [last] / 100px\"><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>") 120 80 0 (vec (c-b))) "box" (vec 0 20 100 30) "quoted grid-template")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto'><div style='height:20px;background:#ff0000'></div><div style='background:#0000ff'></div></div></body></html>") 220 40 0 (vec (c-b))) "box" (vec 100 0 100 20) "empty sibling auto row")
+        (vec (mk-box inst (cat d f3p "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>" f3s "</body></html>") 280 140 0 (vec (c-g))) "by" 90 "3 nested flex rows")
+        (vec (mk-box inst (cat d g4p "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>" g4s "</body></html>") 280 140 0 (vec (c-b))) "by" 30 "G4 4-level measuring grid")
+        (vec (mk-box inst (cat d "<div style='display:grid;width:100px;grid-template-columns:100px;grid-template-rows:20px;column-gap:10px;grid-auto-columns:1fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>") 160 40 0 (vec (c-r))) "box" (vec 0 0 100 20) "implicit 1fr + gap")
+        (vec (mk-box inst (cat d "<div style='display:grid;width:200px;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:0.5fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>") 220 40 0 (vec (c-b))) "box" (vec 100 0 50 20) "implicit 0.5fr")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><aside style='background:#ff0000'><div style='height:20px;background:#00ff00'></div><div style='height:20px;background:#ffff00'></div></aside>" m150 "</div></body></html>") 160 150 0 (vec (c-y) (c-r))) "box2" (vec 0 20 80 20 0 40 80 90) "giant-sibling aside stretch")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><aside style='max-height:60px;background:#ff0000'></aside>" m150 "</div></body></html>") 160 150 0 (vec (c-r))) "bh" 60 "max-height:60px aside")
+        ;; R73 flex-row <hr> translateY(50%) (+11px vs control: control y=41, shifted y=52)
+        (vec (mk-box inst (cat d "<div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0'></div></body></html>") 200 100 0 (vec (c-l))) "by" 41 "R73 hr control y=41")
+        (vec (mk-box inst (cat d "<div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0;transform:translateY(50%)'></div></body></html>") 200 100 0 (vec (c-l))) "by" 52 "R73 hr translateY(50%) +11px -> y=52")
+        ;; R73..R85 stacking, clip escape, sticky, gradient, MQ4, col-flex, select
+        (vec (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='display:flex;width:200px'><div style='position:relative;overflow:hidden;width:100px;background:#0000ff'><div style='height:20px;width:20px'></div><div style='position:fixed;top:10px;left:0;width:40px;height:40px;background:#ff0000'><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff00ff'></div></div></div><div style='width:100px;height:200px'></div></div></div></body></html>") 300 300 0 (vec (c-m))) "box" (vec 10 40 10 10) "R73 fixed->abs bottom:0")
+        (vec (mk-box inst (cat d "<div style='transform:translateX(9px);width:60px;background:#ff0000'><div style='height:53px'></div><div style='position:absolute;bottom:7px;left:11px;width:15px;height:19px;background:#0000ff'><div style='position:fixed;bottom:0;left:250px;width:5px;height:5px;background:#111111'></div></div></div></body></html>") 300 100 0 (vec (vec 17 17 17))) "box" (vec 259 48 5 5) "R73 fixed in deferred abs")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 320 0 (vec (c-m))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://ok/") "R74 norm-fixed-tr escape")
+        (vec (mk-box inst (cat d "<div style='transform:translateX(10px);overflow:hidden;width:100px;height:20px'><div style='position:relative;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 320 0 (vec (c-m))) "null" 0 "R74 T overflow:hidden clips fixed")
+        (vec (mk-box inst (cat d "<div style='display:grid;grid-template-columns:20px;align-items:start'>" (rep "<div style='grid-area:1/1;width:10px;height:10px;background:#ff00ff'></div>" 8192) "</div></body></html>") 100 100 0 (vec (c-m))) "box_fast" (vec 0 0 10 10 2500) "R74 8192 Grid O(N)")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s512 "<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://ok/") "R75 512-abs escape")
+        (vec (mk-box inst (cat d "<div style='transform:translateX(10px);overflow:hidden;width:300px;height:50px'>" s512 "<div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:100px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 300 0 (vec (c-m))) "null" 0 "R75 512-abs T clip")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px'><div style='position:relative;overflow:hidden;width:120px;height:40px;background:#0000ff'><div style='position:absolute;top:4px;left:4px;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 55 0)) "box_hv" (vec 10 50 20 20 "https://ok/") "R75 zero-deco A->F")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;z-index:1;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>") 300 300 0 (vec (c-l))) "hover" (vec 25 15 0)) "box_hv" (vec 20 10 20 20 "https://b/") "R75 A(z:1)->F(z:10) below B")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 25 15 0)) "box_hv" (vec 20 10 20 20 "https://f/") "R75 A(z:auto)->F(z:10) above B")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s512 o77 i77 "</div></body></html>") 300 300 0 (vec (c-l))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://inner/") "R75 512 outer->inner")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s512 i77 o77 "</div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://outer/") "R75 512 inner->outer")
+        (vec (mk-box inst (cat d "<div style='transform:translateX(10px);overflow:auto;width:200px;height:50px'><div style='position:absolute;overflow:hidden;width:100px;height:20px'><div style='position:fixed;top:200px;left:10px;width:20px;height:20px;background:#ff00ff'></div></div></div></body></html>") 300 300 0 (vec (c-m))) "null" 0 "R75 T overflow:auto clip")
+        (vec (put (mk-box inst (cat d "<div style='position:relative;z-index:1;width:100px;height:40px'><div style='position:absolute;z-index:-1;top:0;left:0;width:100px;height:40px;background:#ff00ff'></div><a href='https://buy/' style='display:block;width:100px;height:40px;background:#00ff00'>Buy</a></div></body></html>") 300 300 0 (vec (c-l))) "hover" (vec 20 20 0)) "box_hv" (vec 0 0 100 40 "https://buy/") "R77 pos:rel z:1 + z:-1 bg")
+        (vec (put (mk-box inst (cat d "<div style='transform:translateX(10px);width:100px;height:60px;background:#ff0000'><a href='https://f/' style='display:block;position:absolute;z-index:-1;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>F</a></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 22 16 0)) "box_hv" (vec 20 10 40 40 "https://f/") "R77 transform SC z:-1 link")
+        (vec (put (mk-box inst (cat d "<div style='position:relative;z-index:-1;width:100px;height:60px;background:#0000ff'><a href='https://sale/' style='display:block;position:absolute;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>S</a></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 12 16 0)) "box_hv" (vec 10 10 40 40 "https://sale/") "R77 pos:rel z:-1 abs child")
+        (vec (put (put (put (mk-box inst (cat d "<div style='transform:translateX(10px);height:300px'>" fmix o77 i77 "</div></body></html>") 300 300 0 (vec (c-l))) "hover" (vec 15 15 0)) "hoverDev" (vec 15 15)) "clickDev" (vec 15 15)) "r77_inter" (vec 10 10 20 20 "https://inner/") "R77 4095 outer->inner")
+        (vec (put (put (mk-box inst (cat d "<div style='transform:translateX(10px);height:300px'>" fmix i77 o77 "</div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 15 0)) "hoverDev" (vec 15 15)) "r77_inter" (vec 10 10 20 20 "https://outer/") "R77 4095 inner->outer")
+        (vec (put (mk-box inst (cat d fmix "<div style='height:80px;width:20px;overflow:hidden'>" (rep "<div style='width:10px;height:5px;margin-left:25px;margin-bottom:-5px;background:#eee'></div>" 4096) "</div></body></html>") 300 300 0 (vec)) "hoverInfo" (vec 28 2)) "hv_fast" 150 "R77 4096 clipped hover O(N)")
+        (vec (put (put (mk-box inst (cat d0 fz2 "<a href='https://high/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:10;background:#00ff00'>H</a><a href='https://low/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:1;background:#ff00ff'>L</a></body>") 300 60 0 (vec (c-l))) "hover" (vec 5 15 0)) "clickDev" (vec 5 15)) "box_hv" (vec 0 10 20 20 "https://high/") "R78 4095 z:2 fillers")
+        (vec (put (put (mk-box inst (cat d0 "<div style='position:relative;width:300px;height:60px'><div style='width:10px;height:30px;overflow:hidden'>" fesc "<a href='https://escape/' style='display:block;position:absolute;left:30px;top:10px;width:20px;height:20px;background:#ff00ff'>E</a></div></div></body>") 300 60 0 (vec (c-m))) "hover" (vec 35 15 0)) "clickDev" (vec 35 15)) "box_hv" (vec 30 10 20 20 "https://escape/") "R78 4096 escaping link")
+        (vec (put (mk-box inst (cat d0 "<div style='position:relative'><div style='overflow:hidden;width:10px;height:30px'>" fesc "</div><div style='position:absolute;left:30px;top:10px;z-index:2;width:100px;height:40px;background:#ff00ff;color:#1f2937'>HELLO</div></div></body>") 300 100 0 (vec (c-m))) "hoverInfo" (vec 35 22)) "hv_kind" "text" "R79 text hover past 4096")
+        (vec (put (mk-px inst "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;z-index:100;width:200px;height:50px;background:#00ff00'><a href='https://nav/' style='display:block;height:50px'>NAV</a></div><div style='position:relative;z-index:1;width:200px;height:300px;background:#ff0000'><a href='https://card/' style='display:block;height:300px'>CARD</a></div></body>" 200 200 100 20 20) "hover" (vec 20 20 100)) "px_hv" (vec 0 255 0 "https://nav/") "R79 sticky z:100")
+        (vec (mk-px inst "<!doctype html><body style='margin:0;height:800px;background:#fff'><div style='position:fixed;left:0;top:100px;width:120px;height:60px;z-index:1;background:#ff0000'><div style='position:fixed;left:15px;top:40px;width:80px;height:45px;z-index:3;overflow:auto;background:#0000ff'><div style='height:180px'>X</div></div></div></body>" 200 200 200 91 49) "px" (vec 51 51 177) "R79 nested fixed scrollport")
+        (vec (mk-px inst (cat d0 "<div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>") 200 200 0 76 7) "px" (vec 0 255 0) "R79 flow scrollbar under fixed")
+        (vec (mk-px inst "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:200px;height:60px'><a href='https://nav/' style='display:block;position:absolute;top:0;left:0;width:200px;height:60px;z-index:100;background:#ff0000'>nav</a></div><div style='position:fixed;top:0;left:0;width:200px;height:60px;z-index:1;background:#00ff00'><a href='https://card/' style='display:block;height:60px'>card</a></div></body>" 220 120 0 190 20) "px" (vec 0 255 0) "R80 sticky z:auto SC")
+        (vec (mk-px inst (cat d0 "<div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='position:relative;z-index:5;width:20px;height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>") 100 80 0 76 7) "px" (vec 0 255 0) "R80 scrollport z:5 under fixed z:3")
+        (vec (put (mk-px inst (cat d0 "<div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:2;background:#00ff00'></div><div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:1;background:#ff00ff'>HELLO</div></body>") 200 100 0 5 12) "hoverInfo" (vec 5 12)) "hv_not_text" 0 "R80 occluded text hover")
+        (vec (mk-px inst "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='height:100px'></div><div style='position:sticky;top:60px;height:100px;background:#ff0000'><div style='position:sticky;top:0px;height:40px;background:#00ff00'></div></div></body>" 120 200 300 20 75) "px" (vec 0 255 0) "R80 nested sticky")
+        (vec (mk-px inst "<!doctype html><html style='background:green;overflow:hidden'><body style='margin:0'><div style='position:absolute;top:0;left:0;width:100%;height:100%;background:red;background-color:initial'></div></body></html>" 100 100 0 50 50) "px" (vec 0 128 0) "R80 bg-color:initial")
+        (vec (mk-px inst (cat d0 "<div style='width:80px;height:40px;background-image:linear-gradient(red,blue);background-image:initial'></div></body>") 100 60 0 10 10) "px" (vec 255 255 255) "R81 bg-image:initial")
+        (vec (mk-px inst (cat d0 "<div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red,blue);background-image:unset'></div></body>") 100 60 0 10 10) "px" (vec 0 255 0) "R81 bg-image:unset")
+        (vec (mk-px inst (cat d0 "<div style='position:relative;top:40px;width:80px;height:40px'><div style='position:absolute;top:0;bottom:0;margin-top:auto;margin-bottom:auto;width:80px;height:100px;background:red'></div></div></body>") 100 160 0 10 20) "px" (vec 255 0 0) "R81 vertical abs auto-margin")
+        (vec (mk-px inst (cat d0 "<table style='margin:0;border-spacing:0;max-height:0;border:1px solid black;background:#008000;padding:5px'><tr><td style='padding:0'><div style='width:5px;height:5px'></div></td></tr></table></body>") 100 60 0 8 8) "px" (vec 0 128 0) "R81 max-height:0 table")
+        (vec (mk-px inst (cat d0 "<div style='position:absolute;background:#008000;width:100px;height:100px;z-index:1'></div><div style='display:flex;flex-direction:column;height:100px;width:100px;background:#008000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div><div style='display:flex;flex-direction:column;justify-content:flex-end;height:100%;background:#ff0000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div></div></div></body>") 120 160 0 50 115) "px" (vec 255 255 255) "R81 nested col-flex")
+        (vec (mk-px inst (cat d0 "<div style='position:absolute;background:#ff0000;width:100px;height:100px;z-index:-1'></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px'><div style='height:50px;aspect-ratio:1/2;justify-self:stretch;background:#008000'></div></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px;justify-items:stretch'><div style='height:50px;aspect-ratio:1/2;justify-self:auto;background:#008000'></div></div></body>") 120 120 0 75 75) "px" (vec 0 128 0) "R81 grid justify-stretch AR")
+        (vec (put (mk-px inst (cat d0 "<div style='overflow:hidden;height:40px;width:120px'><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#ff0000'><a href='https://menu/' style='display:block;position:relative;z-index:1;width:100px;height:40px;padding-top:60px;background:#00ff00'>ITEM</a></div></div></body>") 140 120 0 20 70) "hover" (vec 20 70 0)) "px_hv" (vec 0 255 0 "https://menu/") "R82 escaped abspos SC child")
+        (vec (mk-px inst (cat d0 "<button style='background:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>") 160 60 0 10 10) "px" (vec 79 70 229) "R82 gradient btn shorthand")
+        (vec (mk-px inst (cat d0 "<button style='background-image:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>") 160 60 0 10 10) "px" (vec 79 70 229) "R82 gradient btn bg-image")
+        (vec (mk-px inst (cat d0 "<span style='background:linear-gradient(#ff0000,#0000ff);color:#fff;font-size:20px'>XXXX</span></body>") 160 60 0 10 10) "px" (vec 255 0 0) "R82 inline span gradient")
+        (vec (mk-px inst (cat d0 "<div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:70px;background:#ff0000'></div><div style='height:80px;min-height:0;background:#00ff00'></div></div></body>") 120 140 0 50 105) "px" (vec 255 255 255) "R82 col-flex s9.7 freeze")
+        (vec (mk-px inst (cat d0 "<div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:0;flex-shrink:0.25;background:#ff0000'></div><div style='height:80px;min-height:0;flex-shrink:0.25;background:#00ff00'></div></div></body>") 120 150 0 50 125) "px" (vec 0 255 0) "R82 col-flex partial shrink")
+        (vec (mk-px inst (cat d0 "<div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:60px;min-height:0;background:#ff0000'></div><div style='height:60px;min-height:0;margin-top:-20px;background:#00ff00'></div></div></body>") 120 130 0 50 95) "px" (vec 0 255 0) "R82 col-flex neg margin")
+        (vec (mk-px inst (cat d0 "<a style='display:inline-block;width:80px;height:40px;color:#fff;background-image:linear-gradient(to bottom,#337ab7 0,#265a88 100%)'>X</a></body>") 120 60 0 5 0) "px" (vec 51 122 183) "R83 Bootstrap bg-image grad")
+        (vec (mk-px inst (cat d0 "<button style='display:block;width:80px;height:40px;padding:0;border:0;border-radius:0;background-color:rgba(0,0,255,.25);background-image:linear-gradient(rgba(255,0,0,.25),rgba(255,0,0,.25))'></button></body>") 120 60 0 10 10) "px" (vec 207 143 191) "R83 Porter-Duff 2-alpha")
+        (vec (mk-px inst "<!doctype html><style>#s{background:red}@media (max-width: 37.5000000000em){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 600 400 0 10 10) "px" (vec 0 255 0) "R83 MQ4 long decimal")
+        (vec (mk-px inst (cat d0 "<div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='flex-basis:0px;height:200px;overflow:hidden;background:red'></div><div style='height:150px;min-height:0;background:lime'></div></div></body>") 120 140 0 10 105) "px" (vec 255 255 255) "R83 col-flex basis:0px")
+        (vec (mk-px inst "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:fake-gradient(red,blue)'></div></body>" 100 60 0 20 20) "px" (vec 0 255 0) "R84 fake-gradient")
+        (vec (mk-px inst "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red 30deg,blue)'></div></body>" 100 60 0 20 20) "px" (vec 0 255 0) "R84 angle stop")
+        (vec (mk-px inst "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;color:#ffa500;background-color:lime;background-image:linear-gradient(currentColor,blue)'></div></body>" 100 60 0 20 0) "px" (vec 255 165 0) "R84 currentColor")
+        (vec (mk-px inst (cat d0 "<select style='display:block;margin:8px;background-color:#ff0;border:3px solid #00f;width:200px;height:40px;box-shadow:4px 4px 0 #f0f'><option>Italy</option></select></body>") 300 100 0 50 9) "px" (vec 0 0 255) "R85 block select border")
+        (vec (put (put (mk-box inst (cat d0 "<div style='position:relative;z-index:1'><a href='https://fixed/' style='display:block;position:fixed;left:0;top:10px;width:20px;height:20px;z-index:10;background:#ff00ff'>F</a></div><a href='https://abs/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:5;background:#00ff00'>A</a></body>") 100 100 0 (vec (c-l))) "hover" (vec 5 15 0)) "clickDev" (vec 5 15)) "box_hv" (vec 0 10 20 20 "https://abs/") "R85 viewport-fixed SC")
+        (vec (mk-box inst (cat d0 "<div style='position:relative;width:200px;min-height:100px'><div style='position:absolute;bottom:0;left:0;width:100px;height:100px;background:#0000ff'><a href='https://b/' style='display:block;width:100px;height:100px'>B</a></div><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#00ff00'><a href='https://a2/' style='display:block;width:100px;height:100px'>A2</a></div></div></body>") 200 120 0 (vec (c-l))) "box" (vec 0 0 100 100) "R85 DefAbs DOM order")
+        (vec (mk-box inst (cat d0 "<a href='https://menu/' style='display:block;position:absolute;left:0;top:0;width:40px;height:40px;background:#00ff00'>M</a><div style='width:100px;height:100px;background:#ff0000'><div style='position:absolute;left:60px;top:0;width:20px;height:20px;background:#0000ff'></div></div></body>") 120 120 0 (vec (c-l))) "box" (vec 0 0 40 40) "R85 cousin abs")
+        (vec (mk-box inst "<!doctype html><body style='margin:0;background:#ff0000'><div style='background:#ff0000;width:100px;height:100px'><a href='https://ok/' style='display:block;width:50px;height:50px;transform:translateX(0);z-index:-1;background:#00ff00'>OK</a></div></body>" 100 100 0 (vec (c-l))) "box" (vec 0 0 50 50) "R85 static transform z:-1")
+        (vec (mk-box inst (cat d0 fmix "<div style='position:relative;z-index:0;width:60px;height:60px;background:#ff0000'><a href='https://kid/' style='display:block;position:absolute;left:0;top:0;width:60px;height:60px;background:#00ff00'>K</a></div></body>") 300 80 0 (vec (c-l))) "box" (vec 0 0 60 60) "R85 4095 fillers + SC"))))
+
+  ;; Cold-Web-only V18 cases (deferred bottom abs, narrow flex OOF, R54/R56/R68/R69/R70/R71/R72/R75/R80..R102).
+  (def- cold-only-cases-a () -> (list (tuple any str any str))
+    (let* ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+           (d0 "<!doctype html><body style='margin:0;background:#fff'>")
+           (s511 (rep "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>" 511))
+           (s512 (cat s511 "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>"))
+           (sc-row (lambda ((n i64)) -> str
+                     (cat d (rep "<div></div>" (fx* 2 n)) "<div style='display:flex;width:160px'>"
+                          (rep "<div style='width:1px;flex-shrink:0;background:#ff0000;transform:scale(1,0.5)'></div>" n)
+                          "<div style='width:1px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>")))
+           (ztr "<div style='width:0;flex-shrink:0;transform:translateX(5px)'></div>")
+           (br7 (build-nested-br7 0 "<div style='height:50%'></div>"))
+           (tgt83 "<div style='display:flex'><div style='width:40px;position:relative;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;transform:scale(1,0.5);background:#0000ff'><div style='width:20px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='width:40px;height:83px'></div></div>")
+           (tgt-sc2 "<div style='display:flex'><div style='width:40px;position:relative;display:flex;flex-direction:column;justify-content:flex-end;transform:scale(1,0.5);background:#0000ff'><div style='width:20px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='width:40px;height:80px'></div></div>")
+           (h-m6 (build-nested-m6 0 "<div style='height:50%;background:#00ff00'></div>"))
+           (h-tr13 (build-nested-tr13 0 "<div style='height:30%;background:#ff0000'></div>")))
+      (list
+        (vec (put (mk-box "web_fresh" (cat d "<div style='position:relative;width:100px'><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div><div style='height:80px'></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "deferred bottom abs")
+        (vec (put (mk-box "web_fresh" (cat d "<div style='position:relative;width:100px'><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div><div style='height:80px'></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "eq-range blue grandchild")
+        (vec (put (mk-box "web_fresh" (cat d "<div style='position:relative;width:100px'><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div><div style='height:80px'></div></div></body></html>") 200 100 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "eq-range trans grandchild")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;justify-content:center;width:100px'><div style='position:absolute;width:10px;height:10px;background:#008000'></div></div></body></html>") 200 100 0 (vec (c-g))) "box" (vec 45 0 10 10) "narrow flex OOF center")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;justify-content:flex-end;width:100px'><div style='position:absolute;width:8px;height:10px;background:#008000'></div></div></body></html>") 200 100 0 (vec (c-g))) "box" (vec 92 0 8 10) "narrow flex OOF end")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;justify-content:center;width:100px'><div style='position:fixed;margin:auto;width:10px;height:10px;background:#008000'></div></div></body></html>") 200 100 0 (vec (c-g))) "box" (vec 45 0 10 10) "narrow fixed margin:auto center")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;justify-content:flex-end;width:100px'><div style='position:fixed;margin:auto;width:8px;height:10px;background:#008000'></div></div></body></html>") 200 100 0 (vec (c-g))) "box" (vec 92 0 8 10) "narrow fixed margin:auto end")
+        (vec (put (mk-box "web_r69" (cat d "<div style='position:relative;width:100px'><div style='height:80px'></div><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "zero-dy bottom:-100px")
+        (vec (put (mk-box "web_r69" (cat d "<div style='position:relative;width:100px'><div style='height:80px'></div><div style='position:absolute;top:150px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "explicit top:150px")
+        (vec (put (mk-box "web_r69" (cat d "<div style='width:120px;height:60px;overflow:auto'><div style='position:absolute;top:150px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "static ov:auto escaping abs")
+        (vec (put (mk-box "web_r69" (cat d "<div style='width:120px;height:60px;overflow:hidden'><div style='position:absolute;top:150px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "active clip hidden")
+        (vec (put (mk-box "web_r69" (cat d "<div style='position:relative'><div style='width:120px;height:60px;overflow:auto'><div style='height:100px'></div><div style='position:absolute;top:150px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 433 25) "active clip rel+auto")
+        (vec (put (mk-box "web_r69" (cat d "<div style='width:120px;height:60px;overflow:hidden'><div style='position:absolute;top:150px;left:0;width:40px;height:30px;overflow:hidden;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "scrollMax" (j/json-bool t)) "ch_bh" (vec 200 0) "inner ov:hidden clips")
+        ;; R54/R56/R57 Cold Web pins
+        (vec (put (put (mk-box "web_r69" (cat d "<div style='position:relative;display:flex;width:120px;height:100px'><div style='position:relative;order:2;width:0;height:100px'><a href='https://example.test/green' style='display:block;position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000;color:#008000'>G</a></div><div style='position:relative;order:1;width:0;height:100px'><a href='https://example.test/red' style='display:block;position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#ff0000;color:#ff0000'>R</a></div><div style='position:absolute;top:80px;left:80px;width:1px;height:1px'></div></div></body></html>") 200 120 0 (vec (c-g))) "hoverDev" (vec 4 4)) "clickDev" (vec 4 4)) "r54_ord" "https://example.test/green" "R54 order flex + OOF")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:100px'><div style='display:flex;height:100px;align-items:center'><div style='width:50px;height:20px'><div style='position:absolute;left:0;width:50px;height:20px;min-height:20%;background:#008000'></div></div></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 0 40 50 20) "R54 static-y-def")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;display:flex;width:100px;justify-content:safe center'><div style='position:absolute;top:0;width:50px;height:20px;background:#008000'></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 25 0 50 20) "R54 safe-center-abs")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:scale(1px)'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 168 166 20 10) "R54 bad-transform")
+        (vec (mk-box "web_r69" (cat d "<div style='margin:16px 0 0 20px;width:60px;height:24px;overflow:hidden;transform:translate(40px,20px)'><div style='position:absolute;left:40px;top:0;width:50px;height:24px;background:#008000'></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 100 36 20 24) "R54 tr-clip-trans")
+        (vec (mk-box "web_r69" (cat d "<div style='margin:16px 0 0 20px;width:60px;height:24px;overflow:hidden;transform:scale(0.5)'><div style='position:absolute;left:40px;top:0;width:50px;height:24px;background:#008000'></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 55 22 10 12) "R54 tr-clip-scale")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:translate(1em)'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 76 30 20 10) "R56 tr-em-valid")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:scale(calc(1 + 0))'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 60 30 20 10) "R56 tr-calc-scale")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:rotate(calc(0deg + 0deg))'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 200 0 (vec (c-g))) "box" (vec 60 30 20 10) "R56 tr-calc-rot")
+        (vec (put (mk-box "web_r69" (cat d "<div style='display:flex;position:relative;width:200px;height:100px'><div style='order:200002;width:50px;height:50px'><a href='https://example.test/green' style='position:absolute;left:10px;top:10px;width:60px;height:60px;background:#008000;color:#008000'>GGGG</a></div><div style='order:200001;width:50px;height:50px'><a href='https://example.test/red' style='position:absolute;left:10px;top:10px;width:60px;height:60px;background:#ff0000;color:#ff0000'>RRRR</a></div><div style='position:absolute;left:190px;top:90px;width:1px;height:1px'></div></div></body></html>") 200 100 0 (vec)) "hoverInfo" (vec 15 15)) "hvi_href" "https://example.test/green" "R56 flex extreme order")
+        (vec (put (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:60px 60px;position:relative;width:200px;height:100px'><a href='https://example.test/green' style='order:2;position:relative;left:-60px;display:block;width:60px;height:60px;background:#008000;color:#008000'>GGGG</a><a href='https://example.test/red' style='order:1;display:block;width:60px;height:60px;background:#ff0000;color:#ff0000'>RRRR</a></div></body></html>") 200 100 0 (vec)) "hoverInfo" (vec 10 10)) "hvi_href" "https://example.test/green" "R56 grid order")
+        (vec (mk-tr "web_r69" "translate(calc(50% + 5px))" "16px" 60) "fg" "95,30" "R57 calc(50%+5px)")
+        (vec (mk-tr "web_r69" "translate(1em)" "32px" 60) "fg" "92,30" "R57 translate(1em)@32px")
+        (vec (mk-tr "web_r69" "translate(clamp(10px, 50%, 20px))" "16px" 60) "fg" "80,30" "R57 clamp")
+        ;; R68..R75 Cold Web unique pins
+        (vec (mk-box "web_r68" (sc-row 1000) 160 100 0 (vec (c-r))) "box" (vec 0 20 160 40) "R68 1k scale")
+        (vec (mk-box "web_r68" (sc-row 2000) 160 100 0 (vec (c-r))) "box_fast" (vec 0 20 160 40 2000) "R68 2k scale")
+        (vec (mk-box "web_r68" (cat d "<div style='display:flex;width:100px'><div style='width:20px;flex-shrink:0;background:#ff0000;transform:translateX(5px)'></div>" (rep ztr 767) "<div style='width:40px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>") 100 100 0 (vec (c-r))) "box" (vec 5 0 20 80) "R68 767 trX")
+        (vec (mk-box "web_r68" (cat d "<div style='display:flex;width:100px'><div style='width:20px;flex-shrink:0;position:relative'><div style='position:absolute;bottom:0;left:0;width:20px;height:10px;background:#ff0000'></div></div>" (rep ztr 768) "<div style='width:40px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>") 100 100 0 (vec (c-r))) "box" (vec 0 70 20 10) "R68 768 bottom:0")
+        (vec (mk-box "web_r68" (cat d "<div style='height:100px'></div><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:100px;background:#0000ff'><div style='margin-top:-50px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div></body></html>") 200 220 0 (vec (c-l))) "by" 180 "R68 KFinish neg-h0")
+        (vec (mk-box "web_r68" (cat d "<div style='display:flex;align-items:stretch'>" (rep "<div style='width:1px;flex-shrink:0;display:flex;background:#ff0000'><div></div></div>" 4000) "<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>") 160 100 0 (vec (c-r))) "bh_fast" (vec 80 2500) "R68 4k flex relayout")
+        (vec (mk-box "web_r69" (cat d "<svg width='10' height='10'><rect width='10' height='10' fill='#00ff00'/></svg><div style='display:grid;grid-template-columns:100px 100px'>" (rep "<div style='display:flex'>a</div><div style='height:30px'></div>" 2000) "</div></body></html>") 120 100 0 (vec (c-b))) "null_fast" 1500 "R69 SVG+2k rows")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;height:200px;width:300px;background:#ccc'><div style='display:flex;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>") 300 280 0 (vec (c-b))) "box" (vec 0 180 40 20) "R69 outer-CB bpin")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex'><div style='width:50px;position:relative;background:#0000ff'>x<div style='position:absolute;top:0;left:0;width:10px;height:50%;background:#00ff00'></div></div><div style='width:50px;height:100px'></div></div></body></html>") 120 120 0 (vec (c-l))) "box" (vec 0 0 10 50) "R69 auto-height Flex 50%")
+        (vec (mk-box "web_r69" (cat d h-m6 "</body></html>") 800 100 0 (vec (c-l))) "box" (vec 0 0 752 20) "R69 12-deep Grid icbh")
+        (vec (mk-box "web_r69" (cat d (rep "<div style='position:absolute;top:0;left:700px;width:1px;height:1px;background:#eee'></div>" 511) "<div style='display:grid;grid-template-columns:100px 100px'><div style='display:flex;flex-direction:column;justify-content:flex-end;position:relative;background:#ccc'><div style='height:20px'></div><div style='position:absolute;top:10px;left:0;width:20px;height:10px;background:#ff0000'></div><div style='position:absolute;top:10px;left:30px;width:20px;height:10px;background:#0000ff'></div></div><div style='height:300px'></div></div></body></html>") 800 320 0 (vec (c-b))) "box" (vec 30 10 20 10) "R69 513th abspos")
+        (vec (mk-box "web_r69" (cat d h-tr13 "</body></html>") 300 200 0 (vec (c-b))) "nonnull" 0 "R71 depth-13 trY Grid")
+        (vec (mk-box "web_r69" (cat d (rep br7 16) tgt-sc2 "</body></html>") 300 200 1440 (vec (c-b) (c-l) (c-r))) "r71_sc2" (vec 20 40 50 10 55 5) "R71 budget-exhausted scale")
+        (vec (mk-eq "web_r69" (cat d (rep br7 16) tgt83 "</body></html>") (cat d tgt83 (rep br7 16) "</body></html>") 300 200 1440 0) "eq" 0 "R72 odd-83px PRE==POST")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;align-items:flex-end'><div style='width:100px'>" (rep "<div style='height:65536px'></div>" 10) "</div><div style='width:100px;position:relative;background:#0000ff'><input value='x'><div style='overflow:hidden;height:20px'><div style='height:10px;background:#ff0000'></div></div><div style='position:sticky;top:0;height:5px;background:#cccccc'></div></div></div></body></html>") 300 200 655250 (vec (c-r) (vec 204 204 204))) "cnt2" (vec 1000 500) "R72 655368px RowMop")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;width:200px'><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end;width:100px'>" s512 "<div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div><div style='height:20px;width:20px;background:#00ff00'></div></div><div style='width:100px;height:300px'></div></div></body></html>") 220 320 0 (vec (c-r))) "box" (vec 0 290 10 10) "R72 513th bottom:0")
+        (vec (put (put (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:280px;height:280px'><div style='position:relative;overflow:scroll;width:120px;height:80px;background:#0000ff'><div style='height:300px'><div style='height:20px;background:#00ff00'></div></div><div style='position:absolute;top:0;left:0'><div style='position:fixed;top:150px;left:20px;width:30px;height:30px;background:#ff0000'></div></div></div></div></body></html>") 300 300 0 (vec (c-r))) "scrollAt" (vec 40 40 0 15)) "scrollRgbs" (vec (c-r) (c-l))) "r75_scroll_r" (vec 30 150 4) "R75 scroll-R fixed pin")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;row-gap:2px'>" (rep "<div style='height:1px;background:#f00'></div>" 20000) "</div></body></html>") 200 100 0 (vec)) "ok_fast" 2500 "20k auto-flow grid")
+        (vec (put (mk-box "web_r69" "<!doctype html><html><body style='margin:0;height:1200px'><div style='position:fixed;left:0;top:0;width:200px;height:40px;background:#008000'><a href='https://v18.example/fixed' style='display:block;width:200px;height:40px'>Fixed</a></div><div style='height:300px'></div><a href='https://v18.example/under' style='display:block;width:200px;height:40px'>Under</a></body></html>" 200 200 300 (vec)) "hoverInfo" (vec 10 310)) "hvi_href" "https://v18.example/fixed" "scrolled fixed-link hover")
+        (vec (mk-box "web_r69" "<!doctype html><html><head><style>@media only/**/screen { .m { background:#00ff00 } }</style></head><body style='margin:0;background:#fff'><div class='m' style='width:20px;height:20px'></div></body></html>" 300 300 0 (vec (c-l))) "box" (vec 0 0 20 20) "R77 @media only/**/screen")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0;height:1200px;background:#fff'><div style='position:sticky;top:0;z-index:1000045;width:200px;height:50px;background:#00ff00'><a href='https://espn/' style='display:block;height:50px'>ESPN</a></div><div style='position:relative;z-index:1000000;width:200px;height:400px;background:#ff0000'>M</div></body>" 200 200 200 10 10) "px" (vec 0 255 0) "R79 32-bit z-index 1000045")
+        (vec (mk-px "web_r69" (cat d0 "<div style='width:80px;height:40px;background:#0f0 linear-gradient(transparent 0,#00f 100%)'></div></body>") 100 60 0 20 0) "px" (vec 0 255 0) "R84 transparent 0 start")
+        (vec (mk-px "web_r69" "<!doctype html><style>#s{background:red}@media (width: 2e2px) and (aspect-ratio >= 1 / 1){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 200 200 0 10 10) "px" (vec 0 255 0) "R84 MQ4 2e2px")
+        (vec (mk-px "web_r69" "<!doctype html><style>#s{background:red}@media only (width), not only print, not(monochrome), not (width > 900px) and (height > 1000px){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 800 200 0 10 10) "px" (vec 255 0 0) "R84 MQ4 invalid fail closed"))))
+
+  ;; Build nested 7-level br7 HTML for R71/R72.
+  (def- build-nested-br7 ((i i64) (inner str)) -> str
+    (if (fx>= i 7)
+      inner
+      (build-nested-br7 (fx+ i 1)
+        (cat "<div style='display:grid;grid-template-columns:1fr 10px'><div><div style='height:1%'></div>"
+             inner "</div><div style='height:" (str (fx+ 30 (fx* i 10))) "px'></div></div>"))))
+
+  ;; Build nested 12-level Grid wrapper HTML for R69.
+  (def- build-nested-m6 ((i i64) (inner str)) -> str
+    (if (fx>= i 12)
+      inner
+      (build-nested-m6 (fx+ i 1)
+        (cat "<div style='display:grid;grid-template-columns:1fr 4px'><div style='overflow:hidden'><div style='height:0px'></div>"
+             inner "</div><div style='height:" (str (fx+ 40 (fx* i 10))) "px'></div></div>"))))
+
+  ;; Build nested 13-level translateY Grid HTML for R71.
+  (def- build-nested-tr13 ((i i64) (inner str)) -> str
+    (if (fx>= i 13)
+      inner
+      (build-nested-tr13 (fx+ i 1)
+        (cat "<div style='display:grid;grid-template-columns:1fr 1fr'><div style='transform:translateY(-2%);background:#0000ff'>"
+             inner "</div><div style='height:" (str (fx+ 40 (fx* i 10))) "px'></div></div>"))))
+
+  ;; Cold-Web-only R95..R102 cases (progress, var()/StyleMemo, Bootstrap 2000/2500 cards, OOM bomb, box-shadow).
+  (def- cold-only-cases-b () -> (list (tuple any str any str))
+    (let* ((p0 "<!doctype html><body style='margin:0;background:#fff'><progress value='0' max='100'></progress></body>")
+           (p50 "<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='1'></progress></body>")
+           (p100 "<!doctype html><body style='margin:0;background:#fff'><progress value='1' max='1'></progress></body>")
+           (sp300 (rep " " 300))
+           (bs-card "--c1:var(--bg);--c2:var(--bd);--c3:var(--fg);--c4:var(--bg);--c5:var(--bd);--c6:var(--fg);background:var(--c1);color:var(--c3);height:4px")
+           (bs53-c "<div class='col-auto'><div class='card'><div class='h'>H</div><div class='b'><a class='btn'>G</a></div></div></div>")
+           (oom-h (cat "<!doctype html><style>:root{--big:" (rep "a" 16000) "}.c{" (build-oom-vars 0 "") "}</style>" (rep "<div class=c></div>" 300))))
+      (list
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress></progress></body>" p0 200 40 0 0) "diff" 568 "R95 indeterminate progress 568px")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value=''></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress value=''")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value=' '></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress value=' '")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='invalid'></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress invalid")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='0' max='1000000000000000000000000'></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress v=0 huge max")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='1' max='1000000000000000000000000'></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress v=1 huge max")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='5' max='1000000000000000000000000'></progress></body>" p0 200 40 0 0) "eq" 0 "R96 progress v=5 huge max")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0;background:#fff}div{width:40px;height:40px;color:#0000ff;color:rgb(0," sp300 "128,0);background:currentcolor}</style><div></div>") 60 60 0 20 20) "px" (vec 0 128 0) "R96 padded rgb dir")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0;background:#fff}:root{--sp:" sp300 "}div{width:40px;height:40px;color:#0000ff;color:rgb(0,var(--sp) 128,0);background:currentcolor}</style><div></div>") 60 60 0 20 20) "px" (vec 0 128 0) "R96 padded rgb var")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#222;--fg:#111}.row{display:flex;flex-wrap:wrap}.col-3{flex:0 0 auto;width:25%}.card{" bs-card "}</style><div class='row'>" (rep "<div class='col-3'><div class='card'></div></div>" 2000) "</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>") 60 60 0 10 10) "px" (vec 0 170 68) "R97 2k Bootstrap cards")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0}i{--tw-ring-color:rgb(59 130 246 / 0.5)}.p{--b:6;--a:var(--b)}.c{--b:2;position:absolute;top:0;left:0;width:40px;height:40px;background:#0f0;z-index:var(--a)}.r{position:absolute;top:0;left:0;width:40px;height:40px;background:#f00;z-index:3}</style>" (rep "<i></i>" 8000) "<div class='p'><div class='c'></div><div class='r'></div></div>") 60 60 0 10 10) "px" (vec 0 255 0) "R97 8k Tailwind rgb()")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0}.f{--x:" (rep "a" 2500) ";--y:var(--x)}.p{--b:5;--a:var(--b)}.c{--b:2;position:absolute;top:0;left:0;width:40px;height:40px;background:#0f0;z-index:var(--a)}.r{position:absolute;top:0;left:0;width:40px;height:40px;background:#f00;z-index:3}</style>" (rep "<div class='f'></div>" 1000) "<div class='p'><div class='c'></div><div class='r'></div></div>") 60 60 0 10 10) "px" (vec 0 255 0) "R97 1k 2.5KB var() scope")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='1e-324'></progress></body>" p50 200 40 0 0) "eq" 0 "R98 progress max=1e-324")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='1.797693139e308'></progress></body>" p50 200 40 0 0) "eq" 0 "R98 progress max=1.797e308")
+        (vec (mk-px "web_r69" "<!doctype html><style>body{margin:0;background:#6c757d}.s{width:40px;height:40px;background:url(\"data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 5'%3E%3Cpath/%3E%3C/svg%3E\") no-repeat right .75rem center/8px 10px, url(\"data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath/%3E%3C/svg%3E\") #12ab34 no-repeat center right 1.75rem/calc(.75em + .375rem) calc(.75em + .375rem)}</style><div class='s'></div>" 60 60 0 10 10) "px" (vec 18 171 52) "R98 BS4.6 multi-layer bg")
+        (vec (mk-px "web_r69" (cat "<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#d2d2d2;--pr:#0d6efd;--wh:#fff;--sp:1rem;--rd:6px;--cb:#f8f9fa;--cl:#212529;--bp:8px;--bb:#0d6efd;--bg2:#6c757d}.row{display:flex;flex-wrap:wrap}.row>*{max-width:100%}.col-auto{flex:0 0 auto}.card{--c1:var(--bg);--c2:var(--bd);--c3:var(--cb);--c4:var(--cl);--c5:var(--rd);--c6:var(--sp);--c7:var(--wh);--c8:var(--pr);--c9:var(--bp);--c10:var(--bb);--c11:var(--bg2);background:var(--c1);border:1px solid var(--c2);height:4px}.btn{--b1:var(--pr);--b2:var(--wh);background:var(--b1);color:var(--b2)}</style><div class='row'>" (rep bs53-c 2500) "</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>") 60 60 0 10 10) "px" (vec 0 170 68) "R98 2500 BS5.3 cards")
+        (vec (mk-box "web_r69" oom-h 60 60 0 (vec)) "ok_fast" 5000 "R99 StyleMemo 60x16KB OOM")
+        (vec (mk-px "web_r69" (cat "<!doctype html><body style='margin:0;background:#fff'><div style=\"width:40px;height:40px;background-image:linear-gradient(#ff0000,#ff0000);background-image:url('data:image/svg+xml," (rep "a" 600) "')\"></div></body>") 60 60 0 10 10) "px" (vec 255 255 255) "R99 >512B url clears grad")
+        (vec (mk-eq "web_r69" "<!doctype html><style>body{margin:0;background:#fff}:root{--sh:0 6px 0 #ff0000}.b{margin:10px;width:40px;height:40px;background:#fff;box-shadow:var(--sh)}</style><div class=b>x</div>"
+                    (cat "<!doctype html><style>body{margin:0;background:#fff}:root{--sh:0" (rep " " 3990) "6px 0 #ff0000}.b{margin:10px;width:40px;height:40px;background:#fff;box-shadow:var(--sh)}</style><div class=b>x</div>") 80 80 0 0) "eq" 0 "R99 4009B box-shadow")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='2.47032822920623272088284396435e-324'></progress></body>" p100 200 40 0 0) "eq" 0 "R99 progress subnormal mid")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee'></div></body>"
+                    "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;box-shadow:inset 0 0 0 0 #ff0000'></div></body>" 60 60 0 0) "eq" 0 "R101 square inset 0")
+        (vec (mk-eq "web_r69" "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;border-radius:10px'></div></body>"
+                    "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;border-radius:10px;box-shadow:inset 0 0 0 0 #ff0000'></div></body>" 60 60 0 0) "eq" 0 "R101 rounded inset 0")
+        (vec (put (mk-box "web_r69" "<!doctype html><style>body{margin:0}.c{width:40px;height:20px;color:var(--x);background:linear-gradient(var(--a),var(--b))}</style><div class=c style='--x:#111;--a:#ff0000;--b:#ff0000'></div><div class=c style='--x:#222;--a:#00ff00;--b:#00ff00'></div>" 60 60 0 (vec)) "pts" (vec (vec 10 10) (vec 10 30))) "px2" (vec 255 0 0 0 255 0) "R101 StyleMemo var iso")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0;background:#fff'><div style='margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 0 3px currentcolor'></div></body>" 80 80 0 14 25) "b_eq_255" 0 "R101 currentcolor shadow")
+        (vec (mk-px "web_r69" (cat "<!doctype html><body style='margin:0;background:#fff'><div style=\"width:40px;height:40px;background-image:linear-gradient(#ff0000,#ff0000);background-image:url(data:image/svg+xml," (rep "a" 600) " trailing)\"></div></body>") 60 60 0 10 10) "px" (vec 255 0 0) "R101 bad unquoted url")
+        (vec (mk-box "web_r69" (cat "<!doctype html><style>:root{--g:url(" (rep "''" 1500) (rep "a" 8000) ")}div{background:var(--g) #00ff00;height:1px}</style>" (rep "<div></div>" 100)) 60 60 0 (vec)) "ok_fast" 500 "R101 O(L) bg scanner")
+        (vec (mk-eq "web_r69" "<!doctype html><style>body{margin:0;background:#fff}div{margin:8px;width:24px;height:24px;background:#eee}</style><div style='font-size:16px;box-shadow:20:0 0 0 4px #ff0000'></div><div style='font-size:20px;box-shadow:0 0 0 4px #ff0000'></div>"
+                    "<!doctype html><style>body{margin:0;background:#fff}div{margin:8px;width:24px;height:24px;background:#eee}</style><div style='font-size:16px'></div><div style='font-size:20px;box-shadow:0 0 0 4px #ff0000'></div>" 80 100 0 0) "eq" 0 "R102 injective shadow key")
+        (vec (mk-eq "web_r69" "<!doctype html><style>html{font-size:24px}body{margin:0;background:#fff}div{margin:16px;width:24px;height:24px;background:#eee;box-shadow:0 0 0 .25rem #0000ff}</style><div></div>"
+                    "<!doctype html><style>html{font-size:24px}body{margin:0;background:#fff}div{margin:16px;width:24px;height:24px;background:#eee;box-shadow:0 0 0 6px #0000ff}</style><div></div>" 80 80 0 0) "eq" 0 "R102 rem box-shadow")
+        (vec (mk-eq "web_r69" "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee}</style><div></div>"
+                    "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:transparent;box-shadow:10px 5px 16px currentcolor}</style><div></div>" 80 80 0 0) "eq" 0 "R102 transparent outset shadow")
+        ;; R56 Full Wasm clipped hover inside & outside
+        (vec (put (mk-box "full" "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:20px;margin-top:10px;width:60px;height:40px;overflow:hidden;position:relative;transform:translate(40px,20px)'><a href='https://v18.example/green' style='position:absolute;left:40px;top:0;width:40px;height:40px;background:#008000;color:#008000'>GGGGGGGG</a></div></body></html>" 200 100 0 (vec)) "hoverInfo" (vec 103 39)) "hvi_href" "https://v18.example/green" "R56 Full clipped hover in")
+        (vec (put (mk-box "full" "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:20px;margin-top:10px;width:60px;height:40px;overflow:hidden;position:relative;transform:translate(40px,20px)'><a href='https://v18.example/green' style='position:absolute;left:40px;top:0;width:40px;height:40px;background:#008000;color:#008000'>GGGGGGGG</a></div></body></html>" 200 100 0 (vec)) "hoverInfo" (vec 124 39)) "hv_none" 0 "R56 Full clipped hover out"))))
+
+  ;; Helper to build 40 --a0..--a39 custom properties for R99 OOM test.
+  (def- build-oom-vars ((i i64) (acc str)) -> str
+    (if (fx>= i 40) acc (build-oom-vars (fx+ i 1) (cat acc (if (fx= i 0) "" ";") "--a" (str i) ":var(--big)"))))
+
+  ;; Cold-Web-only R61/R63/R66/R68/R70/R71/R72/R74/R75/R77/R79/R80/R82/R83/R84 parity cases (100% coverage).
+  (def- cold-only-cases-c () -> (list (tuple any str any str))
+    (let* ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+           (d0 "<!doctype html><body style='margin:0;background:#fff'>")
+           (f3p (rep "<div style='display:flex'><div style='height:1px'></div><div style='flex:1'>" 3))
+           (f3s (rep "</div></div>" 3))
+           (g4p (rep "<div style='display:grid;grid-template-columns:10px 1fr'><div style='grid-row:1 / span 2;height:1px'></div><div>" 4))
+           (g4s (rep "</div></div>" 4))
+           (m20 (cat "<main>" (rep "<div style='height:3px;background:#ccc'></div>" 20) "</main>"))
+           (m150 (cat "<main>" (rep "<div style='height:1px;background:#ccc'></div>" 130) "</main>"))
+           (d4o (rep "<div style='display:grid;grid-template-columns:4px 1fr'><div style='height:40px;background:#0000ff'></div><div style='overflow:hidden'>" 4))
+           (d4c (rep "</div></div>" 4))
+           (rp4o (rep "<div style='display:flex'><div style='position:relative;flex:1'>" 4))
+           (rp4c (rep "</div><div style='width:10px;flex:none;height:150px'></div></div>" 4))
+           (br7 (build-nested-br7 0 "<div style='height:50%'></div>"))
+           (tgt-sc2 "<div style='display:flex'><div style='width:40px;position:relative;display:flex;flex-direction:column;justify-content:flex-end;transform:scale(1,0.5);background:#0000ff'><div style='width:20px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='width:40px;height:80px'></div></div>")
+           (s511 (rep "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>" 511))
+           (s512 (cat s511 "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>")))
+      (list
+        ;; R61/R63/R66 grid/aside/flex parity
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px;grid-auto-rows:10px;row-gap:4px'><div style='grid-row:span 2 / 1;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>") 120 140 0 (vec (c-g))) "by" 126 "R63 grid-row:span 2 / 1")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto'><div style='background:#0000ff'></div><div style='height:20px;background:#ff0000'></div></div></body></html>") 220 40 0 (vec (c-b))) "box" (vec 0 0 100 20) "R63 swapped empty sibling")
+        (vec (mk-box "web_r69" (cat d f3p "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div>" f3s "</body></html>") 280 140 0 (vec (c-g))) "by" 90 "R63 3 nested flex AB")
+        (vec (mk-box "web_r69" (cat d g4p "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div>" g4s "</body></html>") 240 140 0 (vec (c-b))) "by" 30 "R63 G4 AB")
+        (vec (mk-box "web_r69" (cat d g4p "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto 20px 30px'><div style='height:100px;background:#008000'></div><div style='background:#ff0000'></div><div style='grid-row:2 / span 2;background:#0000ff'></div></div>" g4s "</body></html>") 240 160 0 (vec (c-b))) "bh" 50 "R63 G4 fixed span h=50")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><aside style='background:#ff0000'><div style='height:15px;background:#00ff00'></div><div style='height:15px;background:#ffff00'></div></aside>" m20 "</div></body></html>") 160 80 0 (vec (c-y) (c-r))) "box2" (vec 0 15 80 15 0 30 80 30) "R66 short-sibling aside")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><aside style='min-height:140px;background:#ff0000'></aside>" m150 "</div><div style='height:10px;background:#00ff00'></div></body></html>") 160 160 0 (vec (c-r) (c-l))) "b0h_b1y" (vec 140 140) "R66 min-height:140px aside")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><aside style='margin-top:10px;border-top:4px solid #00ff00;background:#ff0000'></aside>" m150 "</div></body></html>") 160 150 0 (vec (c-l))) "by" 10 "R66 margin-top border-top")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:60px 60px;grid-template-rows:20px auto'><div style='grid-row:2;grid-column:1;background:#ff0000'></div><div style='grid-row:1;grid-column:1;height:20px;background:#00ff00'></div><div style='grid-row:2;grid-column:2;height:60px;background:#0000ff'></div></div></body></html>") 160 100 0 (vec (c-r))) "bh" 60 "R66 non-consecutive auto-row")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:100px;grid-auto-columns:80px;grid-auto-columns:0fr'><div style='grid-row:1;height:20px;background:#ff0000'></div><div style='grid-row:1;height:20px;background:#0000ff'></div></div></body></html>") 160 40 0 (vec (c-b))) "null" 0 "R66 grid-auto-columns:0fr")
+        (vec (mk-box "web_r69" (cat d d4o "<div style='height:50%;background:#00ff00'></div>" d4c "</body></html>") 160 60 0 (vec (c-l))) "bh" 20 "R66 d4o overflow:hidden grid")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:80px 1fr'><div style='display:flex;flex-direction:column;justify-content:flex-end;background:#ff0000'><div style='height:30px;background:#00ff00'></div></div><div style='height:150px'></div></div></body></html>") 160 160 0 (vec (c-l))) "by" 120 "R66 stretched col-flex flex-end")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;align-items:stretch'><div style='width:80px;display:flex;flex-direction:column;justify-content:center;background:#ff0000'><div style='height:30px;background:#00ff00'></div></div><div style='width:80px;height:150px'></div></div></body></html>") 160 160 0 (vec (c-l))) "by" 60 "R66 stretched col-flex center")
+        (vec (mk-box "web_r69" (cat d rp4o "<div style='display:flex'><div style='width:30px;height:80px'></div><div style='width:40px;background:#0000ff;transform:translateX(60px)'></div></div>" rp4c "</body></html>") 160 100 0 (vec (c-b))) "bx" 90 "R66 rp4o translateX(60px)")
+        (vec (mk-box "web_r69" (cat d rp4o "<div style='display:flex'><div style='width:30px;height:80px'></div><div style='width:40px;background:#0000ff;position:relative'><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div></div>" rp4c "</body></html>") 160 100 0 (vec (c-r))) "by" 70 "R66 rp4o bottom:0 abspos")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;align-items:stretch'>" (rep "<div style='width:1px;flex-shrink:0;background:#ff0000'></div>" 4000) "<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>") 160 100 0 (vec (c-r))) "bh_fast" (vec 80 2000) "R66 wf4k 4k flex O(N)")
+        ;; R68 equal-z + 2k transformed row; R70 viewport-ICB/float/fixed; R71 control + 4k pins; R72 laminar fixed; R74/R75/R77/R80
+        (vec (mk-box "web_r68" (cat d "<div style='display:flex'><div style='width:50px;position:relative'><div style='position:absolute;left:0;top:0;width:40px;height:40px;z-index:1;background:#ff0000'></div></div><div style='width:50px;height:80px;position:relative'><div style='position:absolute;left:-50px;top:0;width:40px;height:40px;z-index:1;background:#0000ff'></div></div></div></body></html>") 100 100 0 (vec (c-r) (c-b))) "null_and_box" (vec 0 0 40 40) "R68 equal-z flex")
+        (vec (mk-box "web_r68" (cat d "<div style='display:grid;grid-template-columns:50px 50px'><div style='width:50px;position:relative'><div style='position:absolute;left:0;top:0;width:40px;height:50%;z-index:1;background:#ff0000'></div></div><div style='width:50px;height:80px;position:relative'><div style='position:absolute;left:-50px;top:0;width:40px;height:40px;z-index:1;background:#0000ff'></div></div></div></body></html>") 100 100 0 (vec (c-r) (c-b))) "null_and_box" (vec 0 0 40 40) "R68 equal-z grid")
+        (vec (mk-box "web_r68" (cat d "<div style='display:flex;align-items:stretch'><div style='width:40px;flex-shrink:0;transform:translateX(10px);background:#0000ff'></div>" (rep "<div style='width:1px;flex-shrink:0;transform:translateX(1px);background:#ff0000'></div>" 2000) "<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>") 160 100 0 (vec (c-b))) "box" (vec 10 0 31 80) "R68 2k transformed row")
+        (vec (mk-box "web_r69" (cat d "<div style='height:200px;width:300px;background:#ccc'><div style='display:flex;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>") 300 200 0 (vec (c-b))) "box" (vec 0 180 40 20) "R70 ICB bottom:0 Flex")
+        (vec (mk-box "web_r69" (cat d "<div style='height:200px;width:300px;background:#ccc'><div style='display:grid;grid-template-columns:100px 100px;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>") 300 200 0 (vec (c-b))) "box" (vec 0 180 40 20) "R70 ICB bottom:0 Grid")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:150px 150px;width:300px'><div style='background:#eee'><div style='float:left;width:40px;height:50%;background:#0000ff'></div><div style='float:left;width:40px;height:50%;background:#00ff00'></div></div><div style='height:200px;background:#ccc'></div></div></body></html>") 300 220 0 (vec (c-b))) "box" (vec 0 0 40 100) "R70 float %-h Grid")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:100px 100px'><div style='background:#eee'><span style='display:inline-block;width:10px;height:50%;background:#0000ff'></span></div><div style='height:100px'></div></div></body></html>") 200 120 0 (vec (c-b))) "box" (vec 0 0 10 50) "R70 inline-block %-h Grid")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:150px 150px;width:300px'><div style='transform:translateX(10px);background:#eee'><div style='position:relative;height:20px;background:#ddd'><div style='position:fixed;top:0;left:0;width:20px;height:50%;background:#0000ff'></div></div></div><div style='height:200px;background:#ccc'></div></div></body></html>") 300 220 0 (vec (c-b))) "box" (vec 10 0 20 100) "R70 fixed under transformed Grid")
+        (vec (mk-box "web_r69" (cat d "<div style='display:flex;width:300px'><div style='transform:translateX(10px);width:150px;background:#eee'><div style='height:20px;background:#ddd'></div><div style='position:fixed;top:50%;left:0;width:20px;height:20px;background:#0000ff'></div></div><div style='width:150px;height:200px;background:#ccc'></div></div></body></html>") 300 220 0 (vec (c-b))) "box" (vec 10 100 20 20) "R70 direct fixed top:50% Flex")
+        (vec (mk-box "web_r69" (cat d tgt-sc2 (rep br7 16) "</body></html>") 300 200 0 (vec (c-b) (c-l) (c-r))) "r71_sc2" (vec 20 40 50 10 55 5) "R71 non-exhausted control")
+        (vec (mk-box "web_r69" (cat d "<div style='display:grid;grid-template-columns:100px 100px'><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end'><div style='height:20px;background:#00ff00'></div>" (rep "<div style='position:absolute;bottom:0;left:0;width:1px;height:1px;background:#111'></div>" 4000) "<div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='height:300px'></div></div></body></html>") 220 320 0 (vec (c-r))) "box" (vec 0 290 10 10) "R71 4k bottom:0 pins")
+        (vec (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='display:flex;width:200px'><div style='position:relative;width:100px;background:#0000ff'><div style='height:20px;width:20px;background:#ffff00'></div><div style='position:absolute;bottom:0;left:0;width:60px;height:40px;background:#00ff00'><div style='position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff0000'></div></div></div><div style='width:100px;height:200px'></div></div></div></body></html>") 300 320 0 (vec (c-r))) "box" (vec 10 10 20 20) "R72 laminar fixed-in-abs")
+        (vec (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;overflow:auto;width:100px;height:20px;background:#0000ff'><div style='height:10px'></div><a href='https://ok/' style='display:block;position:fixed;top:200px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 320 0 (vec (c-m))) "box" (vec 10 200 20 20) "R74 fixed no-poison ov:auto")
+        (vec (put (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s511 "<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://ok/") "R75 511-abs escape")
+        (vec (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s512 "<div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><div style='position:fixed;top:10px;left:0;width:20px;height:20px;overflow:hidden;background:#00ff00'><div style='margin-top:40px;width:20px;height:20px;background:#ff00ff'></div></div></div></div></body></html>") 300 300 0 (vec (c-m))) "null" 0 "R75 512-abs F own clip")
+        (vec (put (mk-box "web_r69" (cat d "<div style='transform:translateX(10px);width:300px;height:300px'>" s511 "<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'><div style='position:absolute;top:0;left:0;width:1px;height:1px'></div>X</a></div></div></body></html>") 300 300 0 (vec (c-m))) "hover" (vec 15 15 0)) "box_hv" (vec 10 10 20 20 "https://ok/") "R75 511-abs fixed+abs child")
+        (vec (mk-box "web_r69" (cat d "<div style='position:relative;width:100px;height:60px;background:#ff0000'><a href='https://f/' style='display:block;position:absolute;z-index:-1;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>F</a></div></body></html>") 300 300 0 (vec (c-m))) "null" 0 "R77 untransformed pos:rel z:-1")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:200px;height:50px'><div style='position:relative;z-index:-1;width:200px;height:50px;background:#0000ff'>N</div></div><div style='width:200px;height:400px;background:#00ff00'>F</div></body>" 220 120 100 20 20) "px" (vec 0 0 255) "R80 sticky z:auto z:-1")
+        (vec (mk-px "web_r69" (cat d0 "<div style='height:10px'>B</div><div style='position:relative;z-index:-1;overflow:auto;width:80px;height:50px'><div style='height:200px;background:#0000ff'>C</div></div><div style='margin-top:-50px;width:80px;height:50px;background:#00ff00'>F</div></body>") 100 80 0 76 20) "px" (vec 0 255 0) "R80 z:-1 no-bg scrollport")
+        (vec (put (mk-px "web_r69" "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:fixed;top:0;left:0;width:100px;height:40px'>HELLO</div></body>" 200 100 100 5 12) "hoverInfo" (vec 5 112)) "hv_kind" "text" "R80 scrolled fixed text hover")
+        (vec (put (mk-px "full" "<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:100px;height:40px'>HELLO</div></body>" 200 100 100 5 12) "hoverInfo" (vec 5 112)) "hv_kind" "text" "R80 Full scrolled sticky text hover")
+        (vec (put (mk-px "web_r69" "<!doctype html><style>#x::before{content:potato!important;content:'A'}</style><body style='margin:0;background:#fff'><div id='x'></div></body>" 80 40 0 4 8) "hoverInfo" (vec 4 8)) "hv_kind" "text" "R80 invalid pseudo content")
+        ;; R82/R83/R84 gradients, MQ4, col-flex, block select bg
+        (vec (mk-px "web_r69" (cat d0 "<div style='overflow:hidden;height:40px;width:120px'><div style='position:absolute;top:0;left:0;width:100px;height:70px;overflow:hidden;background:#ff0000'><div style='position:relative;z-index:1;width:100px;height:100px;background:#00ff00'></div></div></div></body>") 140 120 0 20 85) "px" (vec 255 255 255) "R82 inner ov:hidden clips pos:rel z:1")
+        (vec (mk-px "web_r69" (cat d0 "<input type='submit' value='Go' style='background-image:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:100px;height:40px'></body>") 160 60 0 10 10) "px" (vec 79 70 229) "R82 submit gradient")
+        (vec (mk-px "web_r69" (cat d0 "<a href='https://x/' style='background-image:linear-gradient(#112233,#445566);color:#fff;font-size:20px'>XXXX</a></body>") 160 60 0 10 10) "px" (vec 17 34 51) "R82 inline anchor gradient")
+        (vec (mk-px "web_r69" (cat d0 "<div style='width:80px;height:40px;background-color:#eeeeee;background-image:linear-gradient(90deg,rgba(255,255,255,0) 0,rgba(255,255,255,.2) 20%)'></div></body>") 120 60 0 0 10) "px" (vec 238 238 238) "R83 transparent-start grad")
+        (vec (mk-px "web_r69" (cat d0 "<div style='width:80px;height:40px;background-color:#ff0000;background-color:none'></div></body>") 120 60 0 10 10) "px" (vec 255 0 0) "R83 invalid bg-color:none")
+        (vec (mk-px "web_r69" "<!doctype html><style>#s{background:red}@media (aspect-ratio: 20000000 / 10000000){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 200 200 0 10 10) "px" (vec 255 0 0) "R83 MQ4 large aspect-ratio")
+        (vec (mk-px "web_r69" (cat d0 "<div style='display:flex;flex-direction:column;height:60px;width:100px'><div style='height:0;min-height:0;flex-shrink:1;background:lime'></div><div style='height:80px;min-height:0;flex-shrink:.25;background:red'></div></div></body>") 120 100 0 10 65) "px" (vec 255 255 255) "R83 col-flex zero-basis shrink")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red,blue),garbage'></div></body>" 100 60 0 20 20) "px" (vec 0 255 0) "R84 trailing garbage layer")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:url(\"linear-gradient(red,blue)\")'></div></body>" 100 60 0 20 20) "px" (vec 0 255 0) "R84 url() gradient string")
+        (vec (mk-px "web_r69" "<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background:#0f0 linear-gradient(transparent 0,#00f 100%)'></div></body>" 100 60 0 20 39) "b_gt_240" 0 "R84 unitless 0 blue end")
+        (vec (mk-px "web_r69" "<!doctype html><style>#s{background:red}@media (min-width: 800.5px){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 800 200 0 10 10) "px" (vec 255 0 0) "R84 MQ4 min-width:800.5px")
+        (vec (mk-px "web_r69" "<!doctype html><style>#s{background:red}@media (width: calc(800px + .000001px)){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 800 200 0 10 10) "px" (vec 255 0 0) "R84 MQ4 exact calc")
+        (vec (mk-px "web_r69" (cat d0 "<select style='display:block;margin:8px;background-color:#ff0;border:3px solid #00f;width:200px;height:40px;box-shadow:4px 4px 0 #f0f'><option>Italy</option></select></body>") 300 100 0 180 28) "px" (vec 255 255 0) "R85 block select bg")
+        (vec (mk-px "full" "<!doctype html><style>#s{background:red}@media (min-width: 800.5px), (width: calc(800px + .000001px)), only (width), not only print{#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>" 800 200 0 10 10) "px" (vec 255 0 0) "R84 Full MQ4 strict fail closed"))))
+
+  ;; Build complete V18 case list: shared on Cold Web + shared on Full Wasm + Cold-Web-only A, B, & C.
+  (def- all-v18-cases () -> (list (tuple any str any str))
+    (append (shared-r58-r85 "web_r69")
+      (append (shared-r58-r85 "full")
+        (append (cold-only-cases-a) (append (cold-only-cases-b) (cold-only-cases-c))))))
+
+  ;; Extract only the shim op maps from the V18 case list.
+  (def- extract-ops ((cs (list (tuple any str any str))) (acc (list any))) -> (list any)
+    (if (null cs) (reverse acc) (extract-ops (cdr cs) (cons (at (car cs) 0) acc))))
+
+  ;; Build the V18 render_batch op vector for browser_demo_race_shim.mjs.
+  (def build-v18-ops () -> (vec any)
+    (l2v (extract-ops (all-v18-cases) nil)))
+
+  ;; Verify box map matches exact (x, y, w, h).
+  (def- box-eq ((b (map str any)) (x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (fx= (j/jget-int b "x" -99) x) (fx= (j/jget-int b "y" -99) y)
+         (fx= (j/jget-int b "w" -99) w) (fx= (j/jget-int b "h" -99) h)))
+
+  ;; Verify one V18 case result r against expectation (kind, exp, label).
+  (def- check-one-v18 ((r (map str any)) (k str) (e any) (lbl str)) -> bool
+    (let ((bs (j/jget-vec r "boxes" (vec)))
+          (pts (j/jget-vec r "pts" (vec))))
+      (cond
+        ((equal k "fg") (chk (equal (j/jget-str r "fg" "") (str e)) (cat "V18 " lbl " firstGreen mismatch")))
+        ((equal k "bh") (chk (fx= (j/jget-int (at bs 0) "h" -1) (int e)) (cat "V18 " lbl " height mismatch")))
+        ((equal k "bx") (chk (fx= (j/jget-int (at bs 0) "x" -1) (int e)) (cat "V18 " lbl " x mismatch")))
+        ((equal k "by") (chk (fx= (j/jget-int (at bs 0) "y" -1) (int e)) (cat "V18 " lbl " y mismatch")))
+        ((equal k "box") (chk (box-eq (at bs 0) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3))) (cat "V18 " lbl " box mismatch")))
+        ((equal k "box2") (chk (and (box-eq (at bs 0) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3)))
+                                    (box-eq (at bs 1) (int (at e 4)) (int (at e 5)) (int (at e 6)) (int (at e 7)))) (cat "V18 " lbl " box2 mismatch")))
+        ((equal k "b0h_b1y") (chk (and (fx= (j/jget-int (at bs 0) "h" -1) (int (at e 0))) (fx= (j/jget-int (at bs 1) "y" -1) (int (at e 1)))) (cat "V18 " lbl " b0h/b1y mismatch")))
+        ((equal k "nonnull") (chk (fx> (j/jget-int (at bs 0) "c" 0) 0) (cat "V18 " lbl " expected non-null box")))
+        ((equal k "null") (chk (fx= (j/jget-int (at bs 0) "c" -1) 0) (cat "V18 " lbl " expected null box")))
+        ((equal k "null_fast") (chk (and (fx= (j/jget-int (at bs 0) "c" -1) 0) (f64< (j/jget-f64 r "dt" 9999.0) (f64 (int e)))) (cat "V18 " lbl " null_fast failed")))
+        ((equal k "ok_fast") (chk (and (j/jget-bool r "ok" nil) (f64< (j/jget-f64 r "dt" 9999.0) (f64 (int e)))) (cat "V18 " lbl " ok_fast failed")))
+        ((equal k "box_fast") (chk (and (box-eq (at bs 0) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3)))
+                                        (f64< (j/jget-f64 r "dt" 9999.0) (f64 (int (at e 4))))) (cat "V18 " lbl " box_fast failed")))
+        ((equal k "bh_fast") (chk (and (fx= (j/jget-int (at bs 0) "h" -1) (int (at e 0))) (f64< (j/jget-f64 r "dt" 9999.0) (f64 (int (at e 1))))) (cat "V18 " lbl " bh_fast failed")))
+        ((equal k "box_hv") (chk (and (box-eq (at bs 0) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3)))
+                                      (equal (j/jget-str (j/jget-map r "hover" (map)) "href" "") (str (at e 4)))) (cat "V18 " lbl " box+hover failed")))
+        ((equal k "r77_inter") (chk (and (box-eq (at bs 0) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3)))
+                                         (equal (j/jget-str (j/jget-map r "hover" (map)) "href" "") (str (at e 4)))) (cat "V18 " lbl " R77 interleaved failed")))
+        ((equal k "hv_fast") (chk (f64< (j/jget-f64 r "hoverMs" 9999.0) (f64 (int e))) (cat "V18 " lbl " hover O(N) failed")))
+        ((equal k "hv_kind") (chk (equal (j/jget-str (j/jget-map r "hoverInfo" (map)) "kind" "") (str e)) (cat "V18 " lbl " hoverInfo kind failed")))
+        ((equal k "hv_not_text") (chk (not (equal (j/jget-str (j/jget-map r "hoverInfo" (map)) "kind" "") "text")) (cat "V18 " lbl " occluded text hover")))
+        ((equal k "hvi_href") (chk (equal (j/jget-str (j/jget-map r "hoverInfo" (map)) "href" "") (str e)) (cat "V18 " lbl " hoverInfo href failed")))
+        ((equal k "hv_none") (chk (and (equal (j/jget-str (j/jget-map r "hoverInfo" (map)) "href" "x") "")
+                                       (equal (j/jget-str (j/jget-map r "hoverInfo" (map)) "kind" "") "none")) (cat "V18 " lbl " clipped hover out")))
+        ((equal k "px") (let ((p (at pts 0)))
+                          (chk (and (fx= (int (at p 0)) (int (at e 0))) (fx= (int (at p 1)) (int (at e 1))) (fx= (int (at p 2)) (int (at e 2)))) (cat "V18 " lbl " px mismatch"))))
+        ((equal k "px2") (let ((p0 (at pts 0)) (p1 (at pts 1)))
+                           (chk (and (fx= (int (at p0 0)) (int (at e 0))) (fx= (int (at p0 1)) (int (at e 1))) (fx= (int (at p0 2)) (int (at e 2)))
+                                     (fx= (int (at p1 0)) (int (at e 3))) (fx= (int (at p1 1)) (int (at e 4))) (fx= (int (at p1 2)) (int (at e 5)))) (cat "V18 " lbl " px2 mismatch"))))
+        ((equal k "px_hv") (let ((p (at pts 0)))
+                             (chk (and (fx= (int (at p 0)) (int (at e 0))) (fx= (int (at p 1)) (int (at e 1))) (fx= (int (at p 2)) (int (at e 2)))
+                                       (equal (j/jget-str (j/jget-map r "hover" (map)) "href" "") (str (at e 3)))) (cat "V18 " lbl " px+hover mismatch"))))
+        ((equal k "b_eq_255") (let ((p (at pts 0))) (chk (and (fx= (int (at p 2)) 255) (fx< (int (at p 0)) 200)) (cat "V18 " lbl " blue shadow failed"))))
+        ((equal k "b_gt_240") (let ((p (at pts 0))) (chk (fx> (int (at p 2)) 240) (cat "V18 " lbl " blue channel > 240 failed"))))
+        ((equal k "null_and_box") (chk (and (fx= (j/jget-int (at bs 0) "c" -1) 0)
+                                            (box-eq (at bs 1) (int (at e 0)) (int (at e 1)) (int (at e 2)) (int (at e 3)))) (cat "V18 " lbl " null+box mismatch")))
+        ((equal k "eq") (chk (j/jget-bool r "eq" nil) (cat "V18 " lbl " framebuffer eq failed")))
+        ((equal k "diff") (chk (fx= (j/jget-int r "diff" -1) (int e)) (cat "V18 " lbl " pixel diff mismatch")))
+        ((equal k "ch_bh") (chk (and (fx= (j/jget-int r "ch" -1) (int (at e 0))) (fx= (j/jget-int (at bs 0) "h" -1) (int (at e 1)))) (cat "V18 " lbl " ch/bh mismatch")))
+        ((equal k "cnt2") (chk (and (fx= (j/jget-int (at bs 0) "c" -1) (int (at e 0))) (fx= (j/jget-int (at bs 1) "c" -1) (int (at e 1)))) (cat "V18 " lbl " cnt2 mismatch")))
+        ((equal k "r54_ord") (chk (and (fx> (j/jget-int (at bs 0) "c" 0) 0)
+                                       (equal (j/jget-str (j/jget-map r "hoverDev" (map)) "href" "") (str e))
+                                       (equal (j/jget-str (j/jget-map r "clickDev" (map)) "nav_url" "") (str e))) (cat "V18 " lbl " R54 order failed")))
+        ((equal k "r71_sc2") (chk (and (fx= (j/jget-int (at bs 0) "y" -1) (int (at e 0))) (fx= (j/jget-int (at bs 0) "h" -1) (int (at e 1)))
+                                       (fx= (j/jget-int (at bs 1) "y" -1) (int (at e 2))) (fx= (j/jget-int (at bs 1) "h" -1) (int (at e 3)))
+                                       (fx= (j/jget-int (at bs 2) "y" -1) (int (at e 4))) (fx= (j/jget-int (at bs 2) "h" -1) (int (at e 5)))) (cat "V18 " lbl " R71 sc2 failed")))
+        ((equal k "r75_scroll_r") (let ((sb (j/jget-vec r "scrollBoxes" (vec))))
+                                    (chk (and (fx= (j/jget-int (at sb 0) "x" -1) (int (at e 0)))
+                                              (fx= (j/jget-int (at sb 0) "y" -1) (int (at e 1)))
+                                              (fx= (j/jget-int (at sb 1) "maxY" -1) (int (at e 2)))) (cat "V18 " lbl " R75 scroll-R failed"))))
+        (t (chk nil (cat "unknown V18 check kind: " k))))))
+
+  ;; Verify all V18 cases in order against shim results vector.
+  (def- verify-v18-loop ((cs (list (tuple any str any str))) (res (vec any)) (i i64)) -> bool
+    (if (null cs)
+      t
+      (let ((c (car cs)))
+        (check-one-v18 (at res i) (at c 1) (at c 2) (at c 3))
+        (verify-v18-loop (cdr cs) res (fx+ i 1)))))
+
+  ;; Verify all V18 Cold Web + Full Wasm render_batch results.
+  (def verify-v18-ops ((res (vec any))) -> bool
+    (verify-v18-loop (all-v18-cases) res 0)))
