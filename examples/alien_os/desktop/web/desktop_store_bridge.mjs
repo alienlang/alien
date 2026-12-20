@@ -1,51 +1,33 @@
 // examples/alien_os/desktop/web/desktop_store_bridge.mjs -- Lazy-loaded SHA-256-pinned
 // AlienStore AOSPKG2 verifier bridge (`alien_pkg_verify.wasm`).
 
-const TE = new TextEncoder();
-const TD = new TextDecoder('utf-8', { fatal: true });
-const HEX64_RE = /^[0-9a-f]{64}$/;
+import { HEX64_RE, bytesToHex } from './desktop_core.mjs';
 
+const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true });
 export const MAX_AOSPKG2_BYTES = 2097152;
-const MAX_VERIFIER_WASM_BYTES = 4194304;
-const MAX_ANCHOR_JSON_BYTES = 65536;
-const MAX_REPORT_BYTES = 65536;
-
-const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
-const taBuf = Object.getOwnPropertyDescriptor(TypedArrayProto, 'buffer').get;
-const taOff = Object.getOwnPropertyDescriptor(TypedArrayProto, 'byteOffset').get;
-const taLen = Object.getOwnPropertyDescriptor(TypedArrayProto, 'byteLength').get;
-const dvBuf = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
-const dvOff = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
-const dvLen = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
-const abLen = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
-const abDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get ?? null;
+const MAX_VERIFIER_WASM_BYTES = 4194304, MAX_ANCHOR_JSON_BYTES = 65536, MAX_REPORT_BYTES = 65536;
+const getDesc = (p, k) => Object.getOwnPropertyDescriptor(p, k)?.get ?? null;
+const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+const taBuf = getDesc(taProto, 'buffer'), taOff = getDesc(taProto, 'byteOffset'), taLen = getDesc(taProto, 'byteLength');
+const dvBuf = getDesc(DataView.prototype, 'buffer'), dvOff = getDesc(DataView.prototype, 'byteOffset'), dvLen = getDesc(DataView.prototype, 'byteLength');
+const abLen = getDesc(ArrayBuffer.prototype, 'byteLength'), abDetached = getDesc(ArrayBuffer.prototype, 'detached');
 const uint8Set = Uint8Array.prototype.set;
-
-const REQUIRED_VERIFIER_FUNC_EXPORTS = [
-  'alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2',
-];
-
-function makeCodedError(code, message) {
-  const err = new Error(`${code}: ${message}`);
-  err.code = code;
-  return err;
-}
+const REQUIRED_VERIFIER_FUNC_EXPORTS = ['alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2'];
+const makeCodedError = (code, msg) => Object.assign(new Error(`${code}: ${msg}`), { code });
+const isHex64 = (v) => typeof v === 'string' && HEX64_RE.test(v);
 
 function getArrayBufferLengthStrict(buf) {
   let len;
-  try { len = abLen.call(buf); }
-  catch (_) { throw makeCodedError('ERR_ARG', 'SharedArrayBuffer or non-ArrayBuffer backing store is forbidden'); }
-  if (abDetached && abDetached.call(buf)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden');
+  try { len = abLen.call(buf); } catch (_) { throw makeCodedError('ERR_ARG', 'SharedArrayBuffer or non-ArrayBuffer backing store is forbidden'); }
+  if (abDetached?.call(buf)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden');
   return len;
 }
 
 function extractViewSpec(input) {
-  if (input === null || typeof input !== 'object') {
-    throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
-  }
+  if (input === null || typeof input !== 'object') throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
   try {
     const len = abLen.call(input);
-    if (abDetached && abDetached.call(input)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden');
+    if (abDetached?.call(input)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden');
     return { buf: input, off: 0, len };
   } catch (e) { if (e?.code === 'ERR_ARG') throw e; }
   for (const [gBuf, gOff, gLen, name] of [[dvBuf, dvOff, dvLen, 'DataView'], [taBuf, taOff, taLen, 'TypedArray']]) {
@@ -74,13 +56,8 @@ export function copyPrivateBytes(input, maxBytes = undefined) {
 
 export async function sha256Hex(rawBytes) {
   const bytes = copyPrivateBytes(rawBytes);
-  if (!globalThis.crypto?.subtle || typeof globalThis.crypto.subtle.digest !== 'function') {
-    throw makeCodedError('ERR_CRYPTO', 'Web Crypto subtle.digest unavailable');
-  }
-  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
-  let out = '';
-  for (let i = 0; i < digest.length; i++) out += digest[i].toString(16).padStart(2, '0');
-  return out;
+  if (typeof globalThis.crypto?.subtle?.digest !== 'function') throw makeCodedError('ERR_CRYPTO', 'Web Crypto subtle.digest unavailable');
+  return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes)));
 }
 
 function readLebU32(bytes, offset, end) {
@@ -96,38 +73,26 @@ function readLebU32(bytes, offset, end) {
 }
 
 function parseVerifierMemSection(bytes, start, end) {
-  const [count, p0] = readLebU32(bytes, start, end);
-  let pos = p0;
+  let [count, pos] = readLebU32(bytes, start, end);
   for (let i = 0; i < count; i++) {
     if (pos >= end) throw makeCodedError('ERR_CORRUPT', 'truncated memory limits');
-    const flags = bytes[pos++];
-    if (flags !== 0 && flags !== 1) throw makeCodedError('ERR_CORRUPT', `invalid memory limits flags ${flags}`);
-    const [mmin, p1] = readLebU32(bytes, pos, end);
+    const flags = bytes[pos++]; if (flags !== 0 && flags !== 1) throw makeCodedError('ERR_CORRUPT', `invalid memory limits flags ${flags}`);
+    let mmin; [mmin, pos] = readLebU32(bytes, pos, end);
     if (mmin > 1024) throw makeCodedError('ERR_LIMIT', `verifier memory min pages ${mmin} exceeds 1024 cap`);
-    pos = p1;
-    if (flags === 1) {
-      const [mmax, p2] = readLebU32(bytes, pos, end);
-      if (mmax < mmin || mmax > 1024) throw makeCodedError('ERR_LIMIT', `verifier memory limits [${mmin}, ${mmax}] invalid or exceed 1024 cap`);
-      pos = p2;
-    }
+    if (flags === 1) { let mmax; [mmax, pos] = readLebU32(bytes, pos, end); if (mmax < mmin || mmax > 1024) throw makeCodedError('ERR_LIMIT', `verifier memory limits [${mmin}, ${mmax}] invalid or exceed 1024 cap`); }
   }
   if (pos !== end) throw makeCodedError('ERR_CORRUPT', 'trailing bytes in memory section');
   return count;
 }
 
 function parseVerifierExportSection(bytes, start, end) {
-  const [count, p0] = readLebU32(bytes, start, end);
-  let pos = p0;
-  const exps = new Map();
+  let [count, pos] = readLebU32(bytes, start, end); const exps = new Map();
   for (let i = 0; i < count; i++) {
-    const [nlen, np] = readLebU32(bytes, pos, end);
-    if (nlen > end - np) throw makeCodedError('ERR_CORRUPT', 'truncated export name');
-    const name = TD.decode(bytes.subarray(np, np + nlen)), kp = np + nlen;
-    if (kp >= end) throw makeCodedError('ERR_CORRUPT', 'truncated export kind');
+    const [nlen, np] = readLebU32(bytes, pos, end); if (nlen > end - np) throw makeCodedError('ERR_CORRUPT', 'truncated export name');
+    const name = TD.decode(bytes.subarray(np, np + nlen)), kp = np + nlen; if (kp >= end) throw makeCodedError('ERR_CORRUPT', 'truncated export kind');
     const kind = bytes[kp], [, nxt] = readLebU32(bytes, kp + 1, end);
     if (exps.has(name)) throw makeCodedError('ERR_CORRUPT', `duplicate export ${name}`);
-    exps.set(name, kind);
-    pos = nxt;
+    exps.set(name, kind); pos = nxt;
   }
   if (pos !== end) throw makeCodedError('ERR_CORRUPT', 'trailing bytes in export section');
   return exps;
@@ -135,25 +100,20 @@ function parseVerifierExportSection(bytes, start, end) {
 
 export function validateVerifierWasmZeroImports(rawBytes) {
   let bytes;
-  try { bytes = copyPrivateBytes(rawBytes, MAX_VERIFIER_WASM_BYTES); }
-  catch (e) { return { ok: false, code: e?.code || 'ERR_ARG', err: String(e?.message || e) }; }
-  if (bytes.length < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
-      bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) {
+  try { bytes = copyPrivateBytes(rawBytes, MAX_VERIFIER_WASM_BYTES); } catch (e) { return { ok: false, code: e?.code || 'ERR_ARG', err: String(e?.message || e) }; }
+  if (bytes.length < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d || bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) {
     return { ok: false, code: 'ERR_CORRUPT', err: 'invalid wasm 1.0 magic/version header' };
   }
-  let pos = 8, lastSec = 0, impSecs = 0, memSecs = 0, memDefCount = 0, exportsMap = null;
-  const seen = new Set();
+  let pos = 8, lastSec = 0, impSecs = 0, memSecs = 0, memDefCount = 0, exportsMap = null; const seen = new Set();
   try {
     while (pos < bytes.length) {
-      const id = bytes[pos++];
-      if (id > 11) return { ok: false, code: 'ERR_CORRUPT', err: `invalid wasm section id ${id}` };
+      const id = bytes[pos++]; if (id > 11) return { ok: false, code: 'ERR_CORRUPT', err: `invalid wasm section id ${id}` };
       if (id !== 0) {
         if (seen.has(id)) return { ok: false, code: 'ERR_CORRUPT', err: `duplicate wasm section id ${id}` };
         if (id <= lastSec) return { ok: false, code: 'ERR_CORRUPT', err: `out-of-order wasm section id ${id}` };
         seen.add(id); lastSec = id;
       }
-      const [sz, bodyStart] = readLebU32(bytes, pos, bytes.length);
-      if (sz > bytes.length - bodyStart) return { ok: false, code: 'ERR_CORRUPT', err: 'truncated wasm section' };
+      const [sz, bodyStart] = readLebU32(bytes, pos, bytes.length); if (sz > bytes.length - bodyStart) return { ok: false, code: 'ERR_CORRUPT', err: 'truncated wasm section' };
       const bodyEnd = bodyStart + sz;
       if (id === 2) impSecs++;
       else if (id === 5) { memSecs++; memDefCount = parseVerifierMemSection(bytes, bodyStart, bodyEnd); }
@@ -165,18 +125,12 @@ export function validateVerifierWasmZeroImports(rawBytes) {
   if (impSecs !== 0) return { ok: false, code: 'ERR_RIGHTS', err: `verifier wasm must have 0 import sections, got ${impSecs}` };
   if (memSecs !== 1 || memDefCount !== 1) return { ok: false, code: 'ERR_RIGHTS', err: `verifier wasm must define exactly 1 memory (sections=${memSecs}, defs=${memDefCount})` };
   if (!exportsMap || exportsMap.get('memory') !== 2) return { ok: false, code: 'ERR_CORRUPT', err: 'verifier wasm must export memory as kind=2' };
-  for (const name of REQUIRED_VERIFIER_FUNC_EXPORTS) {
-    if (exportsMap.get(name) !== 0) return { ok: false, code: 'ERR_CORRUPT', err: `verifier wasm must export ${name} as FUNC (kind=0)` };
-  }
+  for (const name of REQUIRED_VERIFIER_FUNC_EXPORTS) if (exportsMap.get(name) !== 0) return { ok: false, code: 'ERR_CORRUPT', err: `verifier wasm must export ${name} as FUNC (kind=0)` };
   return { ok: true, impSecs, memSecs, memDefCount };
 }
 
 class BoundedByteAccumulator {
-  constructor(maxBytes) {
-    this.maxBytes = maxBytes;
-    this.buf = new Uint8Array(new ArrayBuffer(Math.min(65536, maxBytes)));
-    this.used = 0;
-  }
+  constructor(maxBytes) { this.maxBytes = maxBytes; this.buf = new Uint8Array(new ArrayBuffer(Math.min(65536, maxBytes))); this.used = 0; }
   append(chunk) {
     const { buf, off, len } = extractViewSpec(chunk);
     if (len === 0) return;
@@ -189,8 +143,7 @@ class BoundedByteAccumulator {
       if (this.used > 0) uint8Set.call(next, this.buf.subarray(0, this.used), 0);
       this.buf = next;
     }
-    uint8Set.call(this.buf, new Uint8Array(buf, off, len), this.used);
-    this.used = needed;
+    uint8Set.call(this.buf, new Uint8Array(buf, off, len), this.used); this.used = needed;
   }
   finish() {
     if (this.used === this.buf.byteLength) return this.buf;
@@ -203,25 +156,23 @@ class BoundedByteAccumulator {
 export async function readBoundedStream(source, maxBytes = MAX_AOSPKG2_BYTES) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) throw makeCodedError('ERR_ARG', 'maxBytes must be a positive integer');
   if (isBinaryInput(source)) return copyPrivateBytes(source, maxBytes);
-  if (source?.body && typeof source.body.getReader === 'function') return readBoundedStream(source.body, maxBytes);
-  if (source && typeof source.getReader === 'function') {
+  if (typeof source?.body?.getReader === 'function') return readBoundedStream(source.body, maxBytes);
+  if (typeof source?.getReader === 'function') {
     const reader = source.getReader(), acc = new BoundedByteAccumulator(maxBytes);
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        try { acc.append(value); }
-        catch (err) { if (err?.code === 'ERR_LIMIT') { try { await reader.cancel('ERR_LIMIT'); } catch (_) {} } throw err; }
+      for (;;) {
+        const { done, value } = await reader.read(); if (done) break;
+        try { acc.append(value); } catch (err) { if (err?.code === 'ERR_LIMIT') try { await reader.cancel('ERR_LIMIT'); } catch (_) {} throw err; }
       }
     } finally { try { reader.releaseLock(); } catch (_) {} }
     return acc.finish();
   }
-  if (source && typeof source[Symbol.asyncIterator] === 'function') {
+  if (typeof source?.[Symbol.asyncIterator] === 'function') {
     const acc = new BoundedByteAccumulator(maxBytes);
     for await (const item of source) acc.append(item);
     return acc.finish();
   }
-  if (source && typeof source[Symbol.iterator] === 'function') {
+  if (typeof source?.[Symbol.iterator] === 'function') {
     const acc = new BoundedByteAccumulator(maxBytes);
     for (const item of source) acc.append(item);
     return acc.finish();
@@ -238,39 +189,29 @@ function encodeAnchorBounded(anchorObjOrStr) {
   }
   if (s.length > MAX_ANCHOR_JSON_BYTES) return { ok: false, code: 'ERR_LIMIT', err: `anchor JSON exceeds ${MAX_ANCHOR_JSON_BYTES} B cap` };
   const bytes = TE.encode(s);
-  return bytes.byteLength > MAX_ANCHOR_JSON_BYTES
-    ? { ok: false, code: 'ERR_LIMIT', err: `anchor JSON exceeds ${MAX_ANCHOR_JSON_BYTES} B cap` }
-    : { ok: true, bytes };
+  return bytes.byteLength > MAX_ANCHOR_JSON_BYTES ? { ok: false, code: 'ERR_LIMIT', err: `anchor JSON exceeds ${MAX_ANCHOR_JSON_BYTES} B cap` } : { ok: true, bytes };
 }
 
 function extractAospkg2Parts(pkgBytes) {
   if (pkgBytes.byteLength < 17) return null;
-  const dv = new DataView(pkgBytes.buffer, pkgBytes.byteOffset, pkgBytes.byteLength);
-  const sbLen = dv.getUint32(9, true);
+  const dv = new DataView(pkgBytes.buffer, pkgBytes.byteOffset, pkgBytes.byteLength), sbLen = dv.getUint32(9, true);
   if (sbLen < 4 || sbLen > pkgBytes.byteLength - 17) return null;
-  const aosaLen = dv.getUint32(13, true);
-  if (aosaLen <= 0 || aosaLen > sbLen - 4) return null;
-  const wasmOff = 17 + aosaLen, wasmLen = sbLen - 4 - aosaLen;
-  if (wasmLen <= 0 || wasmOff + wasmLen > pkgBytes.byteLength) return null;
+  const aosaLen = dv.getUint32(13, true), wasmOff = 17 + aosaLen, wasmLen = sbLen - 4 - aosaLen;
+  if (aosaLen <= 0 || aosaLen > sbLen - 4 || wasmLen <= 0 || wasmOff + wasmLen > pkgBytes.byteLength) return null;
   return { aosaBytes: pkgBytes.subarray(17, wasmOff), wasmPayload: pkgBytes.subarray(wasmOff, wasmOff + wasmLen) };
 }
 
-function extractExpectedAnchorKeyId(anchorObjOrStr) {
-  if (anchorObjOrStr && typeof anchorObjOrStr === 'object' && typeof anchorObjOrStr.key_id === 'string') return anchorObjOrStr.key_id;
-  if (typeof anchorObjOrStr === 'string') {
-    try { const p = JSON.parse(anchorObjOrStr); if (typeof p?.key_id === 'string') return p.key_id; } catch (_) {}
-  }
+function extractExpectedAnchorKeyId(a) {
+  if (typeof a?.key_id === 'string') return a.key_id;
+  if (typeof a === 'string') try { const p = JSON.parse(a); if (typeof p?.key_id === 'string') return p.key_id; } catch (_) {}
   return '';
 }
 
-const isHex64 = (v) => typeof v === 'string' && HEX64_RE.test(v);
-
 async function validateOkReportAndPayload(report, pkgBytes, expectedAnchorKeyId) {
-  if (report.code !== 'OK' || !isHex64(report.manifest_sha256) || !isHex64(report.wasm_sha256) ||
-      !isHex64(report.anchor_key_id) || (expectedAnchorKeyId && report.anchor_key_id !== expectedAnchorKeyId) ||
-      report.tc1_ok !== 1 || !Number.isInteger(report.thr_store) || report.thr_store < 1 ||
-      !Number.isInteger(report.n_store) || report.n_store < report.thr_store || report.trust_class !== 2 ||
-      report.sig_policy !== 1 || report.anchor_id_ok !== 1 || !Number.isInteger(report.wasm_len) || report.wasm_len <= 0) {
+  if (report.code !== 'OK' || !isHex64(report.manifest_sha256) || !isHex64(report.wasm_sha256) || !isHex64(report.anchor_key_id) ||
+      (expectedAnchorKeyId && report.anchor_key_id !== expectedAnchorKeyId) || report.tc1_ok !== 1 ||
+      !Number.isInteger(report.thr_store) || report.thr_store < 1 || !Number.isInteger(report.n_store) || report.n_store < report.thr_store ||
+      report.trust_class !== 2 || report.sig_policy !== 1 || report.anchor_id_ok !== 1 || !Number.isInteger(report.wasm_len) || report.wasm_len <= 0) {
     return { ok: false, code: 'ERR_CORRUPT', err: 'verifier ok report failed required field invariants' };
   }
   const parts = extractAospkg2Parts(pkgBytes);
@@ -290,9 +231,9 @@ export class DesktopStoreBridge {
     this.maxPkgBytes = Number.isInteger(opts.maxPkgBytes) && opts.maxPkgBytes > 0 ? Math.min(opts.maxPkgBytes, MAX_AOSPKG2_BYTES) : MAX_AOSPKG2_BYTES;
     this._inst = null; this._loadPromise = null; this._fetchCount = 0; this._gen = 0;
   }
-
   isLoaded() { return this._inst !== null; }
   fetchCount() { return this._fetchCount; }
+  destroy() { this._gen++; this._inst = null; this._loadPromise = null; }
 
   async _fetchVerifierBytes() {
     this._fetchCount++;
@@ -306,60 +247,41 @@ export class DesktopStoreBridge {
   async ensureLoaded() {
     if (this._inst) return this._inst;
     if (this._loadPromise) return this._loadPromise;
-    const gen = this._gen;
-    const checkLive = () => { if (gen !== this._gen) throw makeCodedError('ERR_STATE', 'DesktopStoreBridge was destroyed during load'); };
+    const gen = this._gen, checkLive = () => { if (gen !== this._gen) throw makeCodedError('ERR_STATE', 'DesktopStoreBridge was destroyed during load'); };
     const loadP = (async () => {
       if (!HEX64_RE.test(this.expectedWasmSha256)) throw makeCodedError('ERR_INTEGRITY', 'missing or malformed pinned expectedWasmSha256');
-      const rawWasmBytes = await this._fetchVerifierBytes();
-      checkLive();
-      const wasmBytes = copyPrivateBytes(rawWasmBytes, MAX_VERIFIER_WASM_BYTES);
-      const actualSha = await sha256Hex(wasmBytes);
-      checkLive();
+      const wasmBytes = copyPrivateBytes(await this._fetchVerifierBytes(), MAX_VERIFIER_WASM_BYTES); checkLive();
+      const actualSha = await sha256Hex(wasmBytes); checkLive();
       if (actualSha !== this.expectedWasmSha256) throw makeCodedError('ERR_INTEGRITY', `alien_pkg_verify.wasm SHA-256 mismatch (expected ${this.expectedWasmSha256}, got ${actualSha})`);
-      const schema = validateVerifierWasmZeroImports(wasmBytes);
-      if (!schema.ok) throw makeCodedError(schema.code, schema.err);
-      const mod = await WebAssembly.compile(wasmBytes);
-      checkLive();
-      const inst = await WebAssembly.instantiate(mod, {});
-      checkLive();
+      const schema = validateVerifierWasmZeroImports(wasmBytes); if (!schema.ok) throw makeCodedError(schema.code, schema.err);
+      const inst = await WebAssembly.instantiate(await WebAssembly.compile(wasmBytes), {}); checkLive();
       const e = inst.exports;
       if (!(e.memory instanceof WebAssembly.Memory)) throw makeCodedError('ERR_CORRUPT', 'alien_pkg_verify.wasm missing WebAssembly.Memory export');
-      for (const name of REQUIRED_VERIFIER_FUNC_EXPORTS) {
-        if (typeof e[name] !== 'function') throw makeCodedError('ERR_CORRUPT', `alien_pkg_verify.wasm missing function export ${name}`);
-      }
-      const initRc = Number(e.alien_lib_init());
-      if (initRc !== 0) throw makeCodedError('ERR_STATE', `alien_lib_init failed (${initRc})`);
-      const pvRc = Number(e.pv_init());
-      if (pvRc !== 0) throw makeCodedError('ERR_STATE', `pv_init failed (${pvRc})`);
-      checkLive();
-      this._inst = inst;
-      return inst;
+      for (const name of REQUIRED_VERIFIER_FUNC_EXPORTS) if (typeof e[name] !== 'function') throw makeCodedError('ERR_CORRUPT', `alien_pkg_verify.wasm missing function export ${name}`);
+      const initRc = Number(e.alien_lib_init()); if (initRc !== 0) throw makeCodedError('ERR_STATE', `alien_lib_init failed (${initRc})`);
+      const pvRc = Number(e.pv_init()); if (pvRc !== 0) throw makeCodedError('ERR_STATE', `pv_init failed (${pvRc})`);
+      checkLive(); this._inst = inst; return inst;
     })();
     this._loadPromise = loadP;
-    try { return await loadP; }
-    catch (err) { if (gen === this._gen && this._loadPromise === loadP) this._loadPromise = null; throw err; }
+    try { return await loadP; } catch (err) { if (gen === this._gen && this._loadPromise === loadP) this._loadPromise = null; throw err; }
   }
 
   async verifyPackageBytes(rawPkgBytes, anchorObjOrStr) {
     let pkgBytes;
     try { pkgBytes = copyPrivateBytes(rawPkgBytes, this.maxPkgBytes); }
     catch (e) { if (e?.code === 'ERR_LIMIT') return { ok: false, code: 'ERR_LIMIT', err: e.message }; throw e; }
-    const ancEnc = encodeAnchorBounded(anchorObjOrStr);
-    if (!ancEnc.ok) return { ok: false, code: ancEnc.code, err: ancEnc.err };
+    const ancEnc = encodeAnchorBounded(anchorObjOrStr); if (!ancEnc.ok) return { ok: false, code: ancEnc.code, err: ancEnc.err };
     const anchorBytes = ancEnc.bytes, e = (await this.ensureLoaded()).exports;
     const bufPtr = Number(e.pv_buf_ptr()), bufCap = Number(e.pv_buf_cap()), memLenIn = e.memory.buffer.byteLength;
-    if (!Number.isInteger(bufPtr) || !Number.isInteger(bufCap) || bufPtr <= 0 || bufCap <= 0 ||
-        bufPtr > memLenIn || bufCap > memLenIn - bufPtr || pkgBytes.byteLength > bufCap || anchorBytes.byteLength > bufCap - pkgBytes.byteLength) {
+    if (!Number.isInteger(bufPtr) || !Number.isInteger(bufCap) || bufPtr <= 0 || bufCap <= 0 || bufPtr > memLenIn || bufCap > memLenIn - bufPtr || pkgBytes.byteLength > bufCap || anchorBytes.byteLength > bufCap - pkgBytes.byteLength) {
       return { ok: false, code: 'ERR_LIMIT', err: 'package + anchor exceeds verifier scratch buffer capacity' };
     }
     const memIn = new Uint8Array(e.memory.buffer);
-    uint8Set.call(memIn, pkgBytes, bufPtr);
-    uint8Set.call(memIn, anchorBytes, bufPtr + pkgBytes.byteLength);
+    uint8Set.call(memIn, pkgBytes, bufPtr); uint8Set.call(memIn, anchorBytes, bufPtr + pkgBytes.byteLength);
     const rc = Number(e.pv_verify_aospkg2(0n, BigInt(pkgBytes.byteLength), BigInt(pkgBytes.byteLength), BigInt(anchorBytes.byteLength)));
     if (rc !== 0 && rc !== 1) return { ok: false, code: 'ERR_CORRUPT', err: `verifier returned invalid status code ${rc}` };
     const memLenOut = e.memory.buffer.byteLength, outPtr = Number(e.pv_out_ptr()), outLen = Number(e.pv_out_len());
-    if (!Number.isInteger(outPtr) || !Number.isInteger(outLen) || outPtr < 0 || outLen <= 0 ||
-        outLen > MAX_REPORT_BYTES || outPtr > memLenOut || outLen > memLenOut - outPtr) {
+    if (!Number.isInteger(outPtr) || !Number.isInteger(outLen) || outPtr < 0 || outLen <= 0 || outLen > MAX_REPORT_BYTES || outPtr > memLenOut || outLen > memLenOut - outPtr) {
       return { ok: false, code: 'ERR_CORRUPT', err: 'verifier output buffer slice out of bounds' };
     }
     let report;
@@ -380,6 +302,4 @@ export class DesktopStoreBridge {
     catch (e) { if (e?.code === 'ERR_LIMIT') return { ok: false, code: 'ERR_LIMIT', err: e.message }; throw e; }
     return this.verifyPackageBytes(pkgBytes, anchorObjOrStr);
   }
-
-  destroy() { this._gen++; this._inst = null; this._loadPromise = null; }
 }
