@@ -57,15 +57,15 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
   - Optional comparators `c_lwip_ring` (`lwIP`) and `rust_smoltcp_ring` (`smoltcp`): `[SKIP]` (`unavailable`)
 - **1b. Provenance Loopback Ring (`in-broker-loopback`, `ranked-loopback`, identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, `ok_iters = 20000/20000` = 2,000 batches x 10 ops):**
   - **Alien `os_net_loopback` (`loopback-ring-step-req!` + payload copy):**
-    - 64 B payload: `79.61M msg/s` (p50 `0.009 us`, p95 `0.009 us`, p99 `0.009 us`, `4,858.9 MiB/s`)
-    - 1,220 B payload: `43.14M msg/s` (p50 `0.020 us`, p95 `0.020 us`, p99 `0.021 us`, `50,192.2 MiB/s`)
+    - 64 B payload: `82.81M msg/s` (p50 `0.009 us`, p95 `0.009 us`, p99 `0.009 us`, `5,054.2 MiB/s`)
+    - 1,220 B payload: **`48.72M msg/s`** (p50 `0.016 us`, p95 `0.017 us`, p99 `0.018 us`, **`56,681.0 MiB/s`**)
   - **C11 `-O3 -march=native` (`c_loopback_ring.c`, matched general fast path, stripped `14.7 KiB`):**
-    - 64 B payload: `96.48M msg/s` (p50 `0.007 us`, p99 `0.007 us`, `5,888.5 MiB/s`)
-    - 1,220 B payload: `46.80M msg/s` (p50 `0.018 us`, p99 `0.019 us`, `54,449.0 MiB/s`)
-  - **Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`, matched general fast path, stripped `368.8 KiB`):**
-    - 64 B payload: `66.40M msg/s` (p50 `0.011 us`, p99 `0.012 us`, `4,052.9 MiB/s`)
-    - 1,220 B payload: `45.75M msg/s` (p50 `0.018 us`, p99 `0.018 us`, `53,226.6 MiB/s`)
-  - **Comparison (Active WIP vs C11):** Alien beats Rust `-O3` on 64 B (**1.20x**) and trails C11 `-O3` (`0.83x / 0.92x`, `Active WIP (optimization in progress)`) and Rust `-O3` on 1,220 B (`0.94x`, `Active WIP (optimization in progress)`).
+    - 64 B payload: `92.08M msg/s` (p50 `0.007 us`, p99 `0.007 us`, `5,620.3 MiB/s`)
+    - 1,220 B payload: `45.92M msg/s` (p50 `0.018 us`, p99 `0.024 us`, `53,425.4 MiB/s`)
+  - **Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`, matched general fast path, stripped `373.4 KiB`):**
+    - 64 B payload: `66.71M msg/s` (p50 `0.011 us`, p99 `0.012 us`, `4,071.7 MiB/s`)
+    - 1,220 B payload: `45.40M msg/s` (p50 `0.018 us`, p99 `0.018 us`, `52,827.8 MiB/s`)
+  - **Comparison:** Alien takes **#1** on 1,220 B vs both C11 `-O3` (**1.06x** median, **1.12x** p50) and Rust `-O3` (**1.07x** median, **1.12x** p50), and beats Rust `-O3` on 64 B by **1.24x**. On 64 B vs C11 `-O3`, Alien trails at `0.90x` (`Active WIP (optimization in progress)`).
 - **1c. OS-Kernel IPv6 `::1` Socket Reference (`os-kernel-socket`, `standalone-process-only`, C `-O3 -march=native`):**
   - 64 B round-trip: `212.5k ops/s` (p50 `4.376 us`, p99 `7.181 us`, `25.9 MiB/s`)
   - 1,220 B round-trip: `202.4k ops/s` (p50 `4.627 us`, p99 `7.762 us`, `471.0 MiB/s`)
