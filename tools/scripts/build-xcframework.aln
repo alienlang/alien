@@ -11,6 +11,7 @@
 (import str :as s)
 (import sh :as sh)
 (import sjson :as j)
+(import fs_safe :as fs)
 
 ;; The three Apple slices packaged into the XCFramework, with their minos option key.
 (def xcf-slices () -> (list (list str))
@@ -200,16 +201,16 @@
   (if (null xs) (reverse acc) (js-arr-loop (cdr xs) (cons (js (car xs)) acc))))
 
 ;; Build, archive and hash one slice; returns (ok-p json-entry xcodebuild-args error-or-nil).
-(def build-slice (alien arch opts out slice) (!io !fs !exec !try)
+(def build-slice (alien arch opts out slice darwin) (!io !fs !exec !try)
   (let* ((tgt (nth 0 slice))
          (sid (nth 1 slice))
          (name (get opts "name"))
          (dir (sh/path-join out (cat "slices/" sid)))
          (hdir (sh/path-join dir "Headers"))
          (plan-only (get opts "plan-only"))
-         (hdir-bad (and (not plan-only) (symlink-ancestor-p hdir)))
+         (hdir-bad (and (not plan-only) (fs/symlink-ancestor-p hdir darwin)))
          (_m (if (or plan-only hdir-bad) nil (sh/mkdir-p hdir)))
-         (hdir-bad2 (and (not plan-only) (or hdir-bad (not _m) (symlink-ancestor-p hdir))))
+         (hdir-bad2 (and (not plan-only) (or hdir-bad (not _m) (fs/symlink-ancestor-p hdir darwin))))
          (obj (sh/path-join dir (cat name ".o")))
          (hdr (sh/path-join hdir (cat name ".h")))
          (mm (sh/path-join hdir "module.modulemap"))
@@ -245,13 +246,13 @@
   (if (null xs) (reverse acc) (map-rel out (cdr xs) (cons (rel-to out (car xs)) acc))))
 
 ;; Build every slice in order, collecting JSON entries, xcodebuild args and the first error.
-(def build-slices (alien arch opts out slices entries xargs err) (!io !fs !exec !try)
+(def build-slices (alien arch opts out slices entries xargs err darwin) (!io !fs !exec !try)
   (if (null slices)
     (list (reverse entries) xargs err)
-    (let ((r (build-slice alien arch opts out (car slices))))
+    (let ((r (build-slice alien arch opts out (car slices) darwin)))
       (build-slices alien arch opts out (cdr slices) (cons (nth 1 r) entries)
                     (if (nth 0 r) (append xargs (nth 2 r)) xargs)
-                    (if (or err (nth 0 r)) err (nth 3 r))))))
+                    (if (or err (nth 0 r)) err (nth 3 r)) darwin))))
 
 ;; Return t when p is a non-empty, NUL-free path without '..' traversal segments.
 (def- path-safe-p ((p any)) -> bool
@@ -260,20 +261,20 @@
        (not (s/ends-with p "/..")) (not (s/contains p "/../"))))
 
 ;; Atomically write body to p after refusing symlinks at p or any ancestor; raises on symlink or write failure.
-(def- safe-write-file ((p str) (body str)) -> bool (!fs !fs-ro !try)
+(def- safe-write-file ((p str) (body str) (darwin bool)) -> bool (!fs !fs-ro !try)
   (cond
-    ((symlink-ancestor-p p) (error (cat "refusing to write through symlink: " p)))
+    ((fs/symlink-ancestor-p p darwin) (error (cat "refusing to write through symlink: " p)))
     ((not (sh/write-atomic p body 420)) (error (cat "failed to write output file: " p)))
     (t t)))
 
 ;; Write the deterministic plan/manifest JSON (relative paths, artifact hashes, exact xcodebuild argv).
-(def write-plan (out name xcf entries xc-argv) (!fs !fs-ro !try)
+(def write-plan (out name xcf entries xc-argv darwin) (!fs !fs-ro !try)
   (let* ((p (sh/path-join out "xcframework-plan.json"))
          (body (cat "{\"schema\":\"alien-xcframework-plan/1\",\"name\":" (js name)
                     ",\"output\":" (js (rel-to out xcf))
                     ",\"slices\":[" (string-join entries ",") "]"
                     ",\"xcodebuild\":" (js-arr (map-rel out xc-argv nil)) "}\n")))
-    (safe-write-file p body)
+    (safe-write-file p body darwin)
     p))
 
 ;; Find whether any selected slice uses the platform's deployment option (shared by iOS and Simulator).
@@ -343,7 +344,7 @@
        "    }\n}\n"))
 
 ;; Write a complete package source tree; the real build installs its binary directly beside Package.swift.
-(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str)))) -> str (!io !fs !fs-ro !try)
+(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str))) (darwin bool)) -> str (!io !fs !fs-ro !try)
   (let* ((module-name (get-or opts "swift-module" name))
          (wrapper (cat module-name "Swift"))
          (tests (cat wrapper "Tests"))
@@ -353,14 +354,14 @@
          (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "16.0")))
          (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
          (test-file (sh/path-join test-dir (cat tests ".swift"))))
-    (if (and (not (symlink-ancestor-p pkg))
-             (not (symlink-ancestor-p src-dir)) (not (symlink-ancestor-p test-dir))
+    (if (and (not (fs/symlink-ancestor-p pkg darwin))
+             (not (fs/symlink-ancestor-p src-dir darwin)) (not (fs/symlink-ancestor-p test-dir darwin))
              (sh/mkdir-p src-dir) (sh/mkdir-p test-dir)
-             (not (symlink-ancestor-p src-dir)) (not (symlink-ancestor-p test-dir)))
+             (not (fs/symlink-ancestor-p src-dir darwin)) (not (fs/symlink-ancestor-p test-dir darwin)))
       (progn
-        (safe-write-file (sh/path-join pkg "Package.swift") manifest)
-        (safe-write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")))
-        (safe-write-file test-file (swift-tests wrapper tests runtime))
+        (safe-write-file (sh/path-join pkg "Package.swift") manifest darwin)
+        (safe-write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")) darwin)
+        (safe-write-file test-file (swift-tests wrapper tests runtime) darwin)
         (print (cat "[OK] SwiftPM: " pkg "/Package.swift, " runtime-file ", " test-file))
         manifest)
       (error (cat "refusing symlinked or unwritable SwiftPM source directories in " pkg)))))
@@ -385,10 +386,10 @@
            (preview-slices name (cdr slices))))))
 
 ;; Preview the planned slice metadata without creating a placeholder binary target.
-(def- write-preview ((out str) (name str) (slices (list (list str)))) -> str (!fs !fs-ro !try)
+(def- write-preview ((out str) (name str) (slices (list (list str))) (darwin bool)) -> str (!fs !fs-ro !try)
   (let* ((dir (sh/path-join out "xcframework-preview"))
          (path (sh/path-join dir "Info.plist")))
-    (if (and (not (symlink-ancestor-p dir)) (sh/mkdir-p dir) (not (symlink-ancestor-p dir)))
+    (if (and (not (fs/symlink-ancestor-p dir darwin)) (sh/mkdir-p dir) (not (fs/symlink-ancestor-p dir darwin)))
       (progn
         (safe-write-file path
           (cat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -398,15 +399,16 @@
                "  <key>XCFrameworkFormatVersion</key><string>1.0</string>\n"
                "  <key>AvailableLibraries</key>\n  <array>\n"
                (preview-slices name slices)
-               "  </array>\n</dict>\n</plist>\n"))
+               "  </array>\n</dict>\n</plist>\n")
+          darwin)
         path)
       (error (cat "refusing symlinked or unwritable plist preview directory " dir)))))
 
 ;; Validate inputs, build all slices, then run xcodebuild or emit the plan with an honest [SKIP].
-(def run-build ((opts (map str any)) (slices (list (list str)))) -> i64 (!io !fs !exec !try)
+(def run-build ((opts (map str any)) (slices (list (list str))) (darwin bool)) -> i64 (!io !fs !exec !try)
   (let* ((name (get opts "name"))
          (out0 (map-get-or opts "out" (cat "build/xcframework/" name)))
-         (out-bad (symlink-ancestor-p out0))
+         (out-bad (fs/symlink-ancestor-p out0 darwin))
          (_mk (if out-bad nil (sh/mkdir-p out0)))
          (out (let ((r (sh/realpath out0))) (if (null r) out0 r)))
          (plan-only (get opts "plan-only"))
@@ -416,7 +418,7 @@
          (pkg (get opts "emit-swift-package")))
     (cond
       ((null alien) (progn (print-err "error: alien CLI not found (pass --alien <path> or set ALIEN)") 1))
-      ((or out-bad (not _mk) (symlink-ancestor-p out0))
+      ((or out-bad (not _mk) (fs/symlink-ancestor-p out0 darwin))
        (progn (print-err (cat "error: refusing symlinked or unwritable output directory " out0)) 1))
       ((and (null arch) (not dry) (not plan-only)) (progn (print-err "error: no deterministic static archiver found (need Darwin libtool or llvm-ar)") 1))
       (t
@@ -424,16 +426,16 @@
               (_a (cond (arch (print (cat "[INFO] archiver: " (cdr arch))))
                     (dry (if plan-only nil (print "[SKIP] dry-run static archives: llvm-ar not found")))
                     (t nil)))
-              (res (build-slices alien arch opts out slices nil nil nil))
+              (res (build-slices alien arch opts out slices nil nil nil darwin))
               (mr (if (and pkg (null (nth 2 res)))
-                    (xa-try (lambda () (write-swift-package pkg name opts slices)))
+                    (xa-try (lambda () (write-swift-package pkg name opts slices darwin)))
                     (vec 'ok ""))))
          (if (not (eq (at mr 0) 'ok))
            (progn (print-err (cat "error: " (str (at mr 1)))) 1)
            (let* ((manifest (at mr 1))
                   (xcf (sh/path-join (if (and pkg (null (nth 2 res))) (sh/realpath pkg) out) (cat name ".xcframework")))
                   (xc-argv (append (list "xcodebuild" "-create-xcframework") (nth 1 res) (list "-output" xcf)))
-                  (pr (xa-try (lambda () (write-plan out name xcf (nth 0 res) xc-argv)))))
+                  (pr (xa-try (lambda () (write-plan out name xcf (nth 0 res) xc-argv darwin)))))
              (if (not (eq (at pr 0) 'ok))
                (progn (print-err (cat "error: " (str (at pr 1)))) 1)
                (let ((_p (print (cat "[OK] plan: " (at pr 1)))))
@@ -441,7 +443,7 @@
                    ((not (null (nth 2 res))) (progn (print-err (cat "error: slice build failed: " (nth 2 res))) 1))
                    (plan-only (progn (print "[SKIP] compile, archive and xcodebuild: --plan-only requested") 0))
                    (dry
-                    (let ((pvr (xa-try (lambda () (write-preview out name slices)))))
+                    (let ((pvr (xa-try (lambda () (write-preview out name slices darwin)))))
                       (if (not (eq (at pvr 0) 'ok))
                         (progn (print-err (cat "error: " (str (at pvr 1)))) 1)
                         (progn
@@ -454,7 +456,7 @@
                       (cond
                         ((null xb)
                          (progn (print "[SKIP] xcodebuild not found (wrote deterministic build plan; run its xcodebuild argv on macOS)") 0))
-                        ((symlink-ancestor-p xcf)
+                        ((fs/symlink-ancestor-p xcf darwin)
                          (progn (print-err (cat "error: refusing symlinked XCFramework output path: " xcf)) 1))
                         (t
                          (let* ((_rm (if (sh/exists-p xcf) (sh/rm-rf xcf) nil))
@@ -481,34 +483,14 @@
   (let ((r (xa-try (lambda () -> bool (sh/symlink-p p)))))
     (and (eq (at r 0) 'ok) (eq (at r 1) t))))
 
-;; Walk every prefix component of `p` via `sys-lstat`, returning true if any prefix is a symlink or fails lstat.
-(def- symlink-prefix-loop ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
-  (cond
-    ((fx> i n) nil)
-    ((and (fx< i n) (not (fx= (byte p i) 47)))
-     (symlink-prefix-loop p (fx+ i 1) n))
-    (t
-     (let ((pfx (sub p 0 i)))
-       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
-         (symlink-prefix-loop p (fx+ i 1) n)
-         (let ((lr (xa-try (lambda () (sys-lstat pfx)))))
-           (if (not (and (vecp lr) (eq (at lr 0) 'ok)))
-             t
-             (let ((st (at lr 1)))
-               (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
-                 t
-                 (symlink-prefix-loop p (fx+ i 1) n))))))))))
-
-;; True when `p` or any existing ancestor directory of `p` is a symbolic link (fails closed on lstat errors).
-(def- symlink-ancestor-p ((p str)) -> bool (!fs-ro !try)
-  (let ((n (len p)))
-    (if (fx= n 0)
-      nil
-      (symlink-prefix-loop p (if (fx= (byte p 0) 47) 1 0) n))))
+;; True when running on a Darwin host (`uname -s` is "Darwin").
+(def- darwin-host-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
 ;; case-insensitively with the generated wrapper and test targets.
-(def- swift-option-error ((opts (map str any))) -> (? str) (!fs-ro !try)
+(def- swift-option-error ((opts (map str any)) (darwin bool)) -> (? str) (!fs-ro !try)
   (let* ((pkg (get opts "emit-swift-package"))
          (name (get opts "name"))
          (module-name (get-or opts "swift-module" name))
@@ -516,7 +498,7 @@
     (cond
       ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
       ((not (path-safe-p pkg)) "--emit-swift-package must be a safe non-empty path without '..' traversal")
-      ((symlink-ancestor-p pkg) "--emit-swift-package must not be a symlink or traverse a symlinked directory")
+      ((fs/symlink-ancestor-p pkg darwin) "--emit-swift-package must not be a symlink or traverse a symlinked directory")
       ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
       ((or (swift-reserved-p low)
            (equal low (string-downcase (cat module-name "Swift"))) (equal low (string-downcase (cat module-name "SwiftTests"))))
@@ -524,7 +506,7 @@
       (t nil))))
 
 ;; Validate source, target selection and compile flags before touching build output.
-(def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str))) -> (? str) (!fs-ro !try)
+(def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str)) (darwin bool)) -> (? str) (!fs-ro !try)
   (let* ((pfx (get-or opts "lib-prefix" ""))
          (out (get opts "out"))
          (name (get opts "name"))
@@ -534,25 +516,26 @@
        "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (ident-p name)) "--name must be a C/Swift module identifier")
       ((and (not (null out)) (not (path-safe-p out))) "--out must be a safe non-empty path without '..' traversal")
-      ((and (fx> (len eff-out) 0) (symlink-ancestor-p eff-out))
+      ((and (fx> (len eff-out) 0) (fs/symlink-ancestor-p eff-out darwin))
        "--out must not be a symlink or traverse a symlinked directory")
       ((and (fx> (len pfx) 0) (not (ident-p pfx))) "--lib-prefix must be a valid ASCII C identifier")
       ((and (has opts "gc-size") (null gc)) "--gc-size must be a positive byte count or K/M/G size (at most 4 GiB)")
       ((not slices-ok) "--slices must list unique slice IDs: macos-arm64,ios-arm64,ios-arm64-simulator")
       ((and (get opts "acr") (or (has opts "minos-macos") (has opts "minos-ios")))
        "--acr uses the default deployment versions; omit --minos-macos and --minos-ios")
-      (t (swift-option-error opts)))))
+      (t (swift-option-error opts darwin)))))
 
 ;; Select slices and normalize the GC size using the live alien-cli argument grammar.
 (def- xcf-dispatch ((opts (map str any))) -> i64 (!io !fs !exec !try)
-  (let* ((csv (get opts "slices"))
+  (let* ((darwin (darwin-host-p))
+         (csv (get opts "slices"))
          (ids (if csv (s/split-char csv ",") nil))
          (slices (if csv (select-slices ids (xcf-slices)) (xcf-slices)))
          (gc (if (has opts "gc-size") (gc-bytes (get opts "gc-size")) nil))
-         (err (xcf-option-error opts (and slices (or (null csv) (equal (len ids) (len slices)))) gc)))
+         (err (xcf-option-error opts (and slices (or (null csv) (equal (len ids) (len slices)))) gc darwin)))
     (if err
       (progn (print-err (cat "error: " err)) (usage))
-      (run-build (if gc (put opts "gc-size" gc) opts) slices))))
+      (run-build (if gc (put opts "gc-size" gc) opts) slices darwin))))
 
 ;; Entry point: validate the CLI before compiling any slices or writing the package.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

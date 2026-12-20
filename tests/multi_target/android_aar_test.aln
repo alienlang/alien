@@ -7,6 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import fs_safe :as fs)
 
 ;; Record one check into (pass fail skip) counters and print PASS or FAIL.
 (def aar-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -375,8 +376,61 @@
                  (and (fx= (at racr 0) 0) (sh/file-p acr-aar)))))
       s6)))
 
+;; Test symlink-ancestor policy boundaries (nested user symlinks, repeated separators, Darwin bare aliases) on build-android-aar.aln.
+(def- run-symlink-policy-tests ((st (list i64)) (tmp str) (sample-aln str)) -> (list i64) (!io !fs !exec !try)
+  (let* ((esc (cat tmp "/aar-sym-esc"))
+         (sym (cat tmp "/aar-sym-nested"))
+         (slashes "////////////////////////////////////////////////////////////////")
+         (_m (sh/mkdir-p esc))
+         (ln (sh/exec-cmd (list "/bin/ln" "-s" esc sym) ""))
+         (r1 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                 "--package" "com.example.alien" "--out" (cat sym slashes "sub/Demo.aar"))))
+         (s1 (aar-check st "AAR symlink policy: rejects nested user symlink with 64 repeated separators and 0 writes"
+               (and (fx= (at ln 0) 0) (sh/symlink-p sym) (fx= (at r1 0) 2)
+                    (s/contains (at r1 2) "symlink") (not (sh/exists-p (cat esc "/sub"))))))
+         (r2 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                 "--package" "com.example.alien" "--out" (cat tmp slashes "aar-sep-ok.aar"))))
+         (s2 (aar-check s1 "AAR symlink policy: accepts 64 repeated separators on clean temp path"
+               (fx= (at r2 0) 0)))
+         (pol-ok (and (fs/apple-sys-link-policy-p t "/tmp" t "private/tmp" t t)
+                      (not (fs/apple-sys-link-policy-p nil "/tmp" t "private/tmp" t t))
+                      (not (fs/apple-sys-link-policy-p t "/tmp" nil "private/tmp" t t))
+                      (not (fs/apple-sys-link-policy-p t "//tmp" t "private/tmp" t t))
+                      (not (fs/has-descendant-after-p "/tmp/." 4 6))
+                      (not (fs/has-descendant-after-p "/var//./." 4 9))
+                      (not (fs/has-descendant-after-p "/tmp/../child" 4 13))
+                      (fs/has-descendant-after-p "/tmp/./sub" 4 10)))
+         (s3 (aar-check s2 "AAR symlink policy: Darwin-only substantive-descendant gate enforced" pol-ok))
+         (darwin (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+         (s3b (aar-check s3 "AAR symlink policy: rejects regular-file/. and regular-file/ while accepting dir/."
+                (and (fs/symlink-ancestor-p (cat sample-aln "/.") darwin)
+                     (fs/symlink-ancestor-p (cat sample-aln "/") darwin)
+                     (not (fs/symlink-ancestor-p sample-aln darwin))
+                     (not (fs/symlink-ancestor-p (cat tmp "/.") darwin))))))
+    (if (not darwin)
+      (progn (print "  [SKIP] AAR symlink policy: Darwin bare /tmp, /tmp/., /var, /var//./. --out rejection: Darwin host required") s3b)
+      (let ((rt1 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/tmp")))
+            (rt2 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/tmp/")))
+            (rt3 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/tmp/.")))
+            (rv1 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/var")))
+            (rv2 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/var/")))
+            (rv3 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
+                                     "--package" "com.example.alien" "--out" "/var//./."))))
+        (aar-check s3b "AAR symlink policy: Darwin rejects bare /tmp, /tmp/, /tmp/., /var, /var/, /var//./. as --out"
+          (and (fx= (at rt1 0) 2) (s/contains (at rt1 2) "symlink")
+               (fx= (at rt2 0) 2) (s/contains (at rt2 2) "symlink")
+               (fx= (at rt3 0) 2) (s/contains (at rt3 2) "symlink")
+               (fx= (at rv1 0) 2) (s/contains (at rv1 2) "symlink")
+               (fx= (at rv2 0) 2) (s/contains (at rv2 2) "symlink")
+               (fx= (at rv3 0) 2) (s/contains (at rv3 2) "symlink")))))))
+
 ;; Entry point: run CLI validation, dry-run codegen, host JVM -Xcheck:jni, and NDK end-to-end tests.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((tmp (sh/mktemp-dir "alien-aar-test-"))
          (sample-aln (cat tmp "/sample_lib.aln"))
          (coll-aln (cat tmp "/collision_lib.aln"))
@@ -387,7 +441,8 @@
          (ndk-bin (find-ndk-bin))
          (_h (print "=== Android .aar Packager Test Suite (build-android-aar.aln) ==="))
          (s1 (run-cli-validation-tests (list 0 0 0) tmp sample-aln coll-aln obj-aln))
-         (s2 (run-dry-run-tests s1 tmp sample-aln))
+         (s1b (run-symlink-policy-tests s1 tmp sample-aln))
+         (s2 (run-dry-run-tests s1b tmp sample-aln))
          (s3 (run-host-jvm-test s2 tmp sample-aln))
          (s4 (run-ndk-tests s3 tmp sample-aln ndk-bin))
          (_rm (sh/rm-rf tmp))
