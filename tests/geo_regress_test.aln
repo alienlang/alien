@@ -1310,6 +1310,21 @@
             (want (err? (gx/wkt-parse-opts w-ml lim1)) "WKT MULTILINESTRING bypassed max-rings")
             (want (err? (gx/wkt-parse-opts w-mpe lim1)) "WKT MULTIPOLYGON (EMPTY) bypassed max-rings")))))
 
+;; 4096-point subnormal-span (spanx = 1e-315 <= 1e-300, wide = 0) Delaunay regression for unpack-th-morton fallback.
+(def- fill-subnorm-x ((out !f64-vec) (i i64) (sx f64)) -> f64-vec
+  (if (fx>= i 4096) out
+    (let ((o (fxshl i 1)))
+      (fill-subnorm-x (f64-vec-set (f64-vec-set out o (f64* (f64 (fxand i 63)) sx)) (fx+ o 1) (f64* (f64 (fxshr i 6)) 0.015625)) (fx+ i 1) sx))))
+
+;; Verifies n=4096 Delaunay with spanx = 1e-315 (<= 1e-300) succeeds without trapping in unpack-th-morton.
+(def- check-subnormal-morton () -> str
+  (match (gt/delaunay-triangulate (fill-subnorm-x (f64-vec-make 8192 0.0) 0 (f64/ 1.0e-315 63.0)))
+    ((r/Err e) (cat "subnormal-span delaunay failed: " e))
+    ((r/Ok d) (let ((tr (gt/delaunay-triangles d)))
+                (all-of (list (want (fx= (gt/delaunay-triangle-count d) 7938) "4096-pt subnormal-span triangle count")
+                              (want (fx= (len (gt/delaunay-hull d)) 252) "4096-pt subnormal-span hull count")
+                              (want (fx= (used tr (u8-vec-make 4097 0) 0 0) 4096) "4096-pt subnormal-span all vertices used")))))))
+
 ;; Runs one named check under xa-try ("" on success).
 (def- run-check ((name str)) -> str (!io !fs-ro !try)
   (let ((res (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
@@ -1332,6 +1347,7 @@
                                       ((equal name "rtree-outlier-cluster") (check-rtree-outlier-cluster))
                                       ((equal name "geojson-budget-wrap") (check-geojson-budget-wrap))
                                       ((equal name "centroid-and-wkt-rings") (check-centroid-and-wkt-rings))
+                                      ((equal name "subnormal-morton") (check-subnormal-morton))
                                       (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
@@ -1340,7 +1356,7 @@
   (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "rtree-relay-forgeries"
         "rtree-dag-budgets" "rtree-knn-oracle-ties" "rtree-id-caps-shapes" "rtree-str-stack" "wasm-stack"
         "extreme-scale" "codec-depth-stack" "cross-and-centroid" "rtree-delaunay-opt" "rtree-degenerate-ysort"
-        "rtree-outlier-cluster" "geojson-budget-wrap" "centroid-and-wkt-rings"))
+        "rtree-outlier-cluster" "geojson-budget-wrap" "centroid-and-wkt-rings" "subnormal-morton"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)

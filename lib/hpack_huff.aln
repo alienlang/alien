@@ -805,14 +805,22 @@
                 ((fx< i n) (dec32-lim lut s (fxor (fxshl (fx+ i 1) 8) (fx+ nb 8)) (fxor (fxshl a0 8) (byte s i)) n-lim sb))
                 (t (dec-tail32 lut a0 nb lim sb)))))))
 
+  ;; Zero-cost narrowing of a statically fit61 u64 result to fixnum i64.
+  (defmacro u64->fx (x) `(let ((uf--x (u64->i64 ,x))) (if (fixnump uf--x) uf--x 0)))
+
   ;; Single-return fast Huffman decode for caller-prechecked non-empty slices (0 <= i < n <= len(s), n < 2^28, len(lut) >= 8545):
-  ;; pre-loads the first 32 bits when m >= 4 so unified-l1 dec32-fast-core starts straight on nb == 32 >= 26!
+  ;; pre-loads the first 56 bits (m >= 8) or 32 bits (m >= 4) so dec32-fast-core runs 2x dec32-step24! before refilling!
   (def huff-decode-fast32-s-trusted ((lut i32-vec) (s str) (i i64) (n i64)) -> str
     (let ((m (fx- n i)))
-      (if (fx>= m 4)
-        (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s
-                                        (fxor (fx+ i 4) (fxshl n 28)) (fxshl (bytes-u32be-at s i) 28) 32))
-        (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor i (fxshl n 28)) 0 0)))))
+      (cond
+        ((fx>= m 8)
+         (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s
+                                         (fxor (fx+ i 7) (fxshl n 28))
+                                         (fxshl (u64->fx (u64-shr (u64-bswap (bytes-u64-at s i)) 8)) 4) 56)))
+        ((fx>= m 4)
+         (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s
+                                         (fxor (fx+ i 4) (fxshl n 28)) (fxshl (bytes-u32be-at s i) 28) 32)))
+        (t (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor i (fxshl n 28)) 0 0))))))
 
   ;; Single-return public fast Huffman decode for non-empty slices (0 <= i < n <= len(s), n <= 268435440, len(lut) >= 8545):
   ;; returns the decoded string directly, or "" on invalid bounds/LUT or any RFC 7541 Huffman error (zero multi-value wrapper overhead!).
