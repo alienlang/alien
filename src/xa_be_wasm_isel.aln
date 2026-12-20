@@ -1147,7 +1147,7 @@
       ((and (not has-idx) (equal sn "sandbox"))
        (cons (if b1p (xa-be-wasm-set dn 127 fx (xa-obj-wasm-i32-const 0 acc))
                (xa-be-wasm-set dn 126 fx (xa-obj-wasm-i64-const 0 acc))) mc))
-      ((and (not has-idx) (or (equal sn "arena-base") (equal sn "arena-depth"))
+      ((and (not has-idx) (or (equal sn "arena-base") (equal sn "arena-depth") (equal sn "arena-epoch"))
             (let ((caps (get mc "caps"))) (and (not (null caps)) (null (get caps "uses-arena")))))
        (cons (if b1p (xa-be-wasm-set dn 127 fx (xa-obj-wasm-i32-const 0 acc))
                (xa-be-wasm-set dn 126 fx (xa-obj-wasm-i64-const 0 acc))) mc))

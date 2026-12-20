@@ -1245,7 +1245,7 @@
          (a1 (xa-air-m4b-data-eb-reg (xa-air-m4b-rt-data-flat s1 0 (len s1) acc)))
          (s2 "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile ")
          (a2 (xa-air-m4b-rt-data-fpx-flags (xa-air-m4b-rt-data-flat s2 0 (len s2) a1)))
-         (s3 "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end rt_arena_epoch_gen "))
+         (s3 "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end "))
     (xa-air-m4b-rt-data-flat s3 0 (len s3) a2)))
 
 ;; Emit packed C strings (`tstr-p` nil) or tagged diagnostic strings (`tstr-p` t) from a quoted `(lbl . str)` list.
@@ -2191,8 +2191,8 @@
                 (if (numberp va) (xa-cl2 nm va acc) acc)))))
         (xa-m4b-collect-stub-vas (cdr ir) tbl1 seen acc)))))
 
-;; Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
-(def- xa-m4b-pin-tramp-mask (cli-main-p tbl)
+;; Reconstruct the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime map `rt-kept`, and stub labels in `tbl`.
+(def- xa-m4b-pin-tramp-mask (cli-main-p rt-kept tbl)
   (let* ((m0 (if cli-main-p 1 0))
          (m1 (if (numberp (xa-lbl-get-val "rt_gc_entry" tbl)) (fxor m0 2) m0))
          (has-try (numberp (xa-lbl-get-val "rt_b_xa_try" tbl)))
@@ -2212,14 +2212,17 @@
          (m12 (if (numberp (xa-lbl-get-val "m4b_detect_avx512vl_dq" tbl)) (fxor m11 8192) m11))
          (m13 (if (numberp (xa-lbl-get-val "rt_x64_sys_time_ns" tbl)) (fxor m12 16384) m12))
          (m14 (if (numberp (xa-lbl-get-val "rt_x64_u8_copy_fast" tbl)) (fxor m13 32768) m13))
-         (m15 (if (numberp (xa-lbl-get-val "rt_otel_unwind_to_depth" tbl)) (fxor m14 65536) m14)))
-    (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15)))
+         (m15 (if (numberp (xa-lbl-get-val "rt_otel_unwind_to_depth" tbl)) (fxor m14 65536) m14))
+         (m16 (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15)))
+    (if (and (not (fx= (fxand m16 2048) 0)) (not (has rt-kept "rt_arena_enter")))
+      (fxor m16 524288)
+      m16)))
 
 ;; Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 ;; and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 (def- xa-m4b-pin-stubs (cli-main-p rt-items tbl vbase ref-m)
   (let* ((rt-kept (xa-air-sroa-defs-dsts rt-items (map)))
-         (tramp-ir (xa-air-m4b-trampoline-ir-mask (xa-m4b-pin-tramp-mask cli-main-p tbl)))
+         (tramp-ir (xa-air-m4b-trampoline-ir-mask (xa-m4b-pin-tramp-mask cli-main-p rt-kept tbl)))
          (stub-ir (xa-air-m4b-nonjit-stubs-ir rt-kept))
          (code0 (xa-elf-code-off))
          (sst0 (list code0 (map) nil))

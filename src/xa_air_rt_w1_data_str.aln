@@ -724,10 +724,9 @@
                   (routine "rt_w1d_vec_make_slow" ((n i64) (init val)) -> (val)
                     (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
                     (let*
-                      ((totb i64 (+ 16 (shl n 3))) (p i64 (call "rt_alloc" totb)) (pp ptr (i64->ptr p))
+                      ((p i64 (call "rt_w1d_vec_alloc" (+ 16 (shl n 3)) 104 n))
                         (wi i64 (val->i64 init)) (ns i64 (tc-load nursery-start))
-                        (ne i64 (tc-load nursery-end)) (dp ptr (i64->ptr (+ p 16))) (k i64 n))
-                      (store i64 pp 0 (or (shl totb 8) 104)) (store i64 pp 8 n)
+                        (ne i64 (tc-load nursery-end)) (dp ptr (i64->ptr (+ p 16))))
                       (let ((res val (call "rt_w1x_fill64" dp n wi (i64->val (or p 5)))))
           (if (and (> n 0) (u< (- (and wi 7) 1) 6)
                    (or (!= (tc-load arena-depth) 0) (u>= (- p ns) (- ne ns))))
@@ -1075,10 +1074,9 @@
   (let* ((cp-tmpl
            '(let ((total i64 (and (+ __LEN__ 23) -8)))
               (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ total (call "rt_w1d_mul_sat62" r __WID__)) 6))))
-              (set! obj (call "rt_alloc" total))
+              (set! obj (call "rt_w1d_vec_alloc" total 248 __LEN__))
               (let ((src i64 (- (val->i64 __VEC__) 5)))
-                (memcpy (i64->ptr (+ obj 8)) (i64->ptr (+ src 8)) (- total 8))
-                (store i64 (i64->ptr obj) 0 (or (shl total 8) 248)))))
+                (memcpy (i64->ptr (+ obj 16)) (i64->ptr (+ src 16)) (- total 16)))))
          (copy-wrap
            (xa-air-rt-sub-rows
              '(routine __NM__ ((v val) (off val) (st val) (rows val) (s val)) -> (val)
@@ -1255,11 +1253,11 @@
     (routine "rt_b_f32_vec_rng_select" ((g val) (ob_v val) (mt_v val) (s val) (b_v val) (qadd val) (fl val) (dim_v val)
                                         (rs_v val) (mc_v val)) -> (val)
       (if (== (call "rt_w1d_rng_chk" g ob_v mt_v s b_v qadd fl dim_v rs_v mc_v) 0) (ret (nil)))
-      (let* ((totb i64 (shr (load i64 (i64->ptr (- (val->i64 g) 5)) 0) 8))
-             (p i64 (call "rt_alloc" totb))
+      (let* ((n i64 (load i64 (i64->ptr (- (val->i64 g) 5)) 8))
+             (base i64 (and (+ 23 (shl n 2)) -8))
+             (p i64 (call "rt_w1d_vec_alloc" base 184 n))
              (c i64 (or p 5)))
-        (memcpy (i64->ptr p) (i64->ptr (- (val->i64 g) 5)) totb)
-        (store i64 (i64->ptr p) 0 (and (load i64 (i64->ptr p) 0) -5))
+        (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 g) 5) 16)) (- base 16))
         (if (== (call "rt_w1d_rng_run" c (sar (val->i64 ob_v) 3) (sar (val->i64 mt_v) 3) (val->i64 s) (sar (val->i64 b_v) 3)
                   (load f64 (i64->ptr (val->i64 qadd)) 3) (val->i64 fl) (sar (val->i64 dim_v) 3) (sar (val->i64 rs_v) 3)
                   (sar (val->i64 mc_v) 3)) 0)
@@ -1383,21 +1381,15 @@
               (ret (i64->val (or cur 5)))))
           (tailcall "rt_w1d_strbuf_alloc_arena_slow" cap n size))))
 
-    ;; Cold arena strbuf allocation: seeds TC+70120 from rt_arena_epoch_gen on first use/wrap, allocates via rt_alloc,
+    ;; Cold arena strbuf allocation: mints the active epoch via rt_w1d_arena_epoch_get, allocates via rt_alloc,
     ;; and stamps the active arena epoch (TC+70112) at +size-8.
     (routine "rt_w1d_strbuf_alloc_arena_slow" ((cap i64) (n i64) (size i64)) -> (val)
       (attrs noguard)
-      (let ((ep i64 (tc-load arena-epoch)))
-        (if (== ep 0)
-          (let ((gen i64 (tc-load arena-epoch-gen)))
-            (if (<= (sext i64 (trunc i32 gen)) 0)
-              (set! gen (+ (xadd i64 (i64->ptr (sym-addr "rt_arena_epoch_gen")) 0 4294967296) 4294967296)))
-            (set! ep (+ gen 1)) (tc-store arena-epoch-gen ep)
-            (tc-store arena-epoch ep))))
-      (let* ((p i64 (call "rt_alloc" size))
+      (let* ((ep i64 (call "rt_w1d_arena_epoch_get"))
+             (p i64 (call "rt_alloc" size))
              (pp ptr (i64->ptr p)))
         (store i64 pp 0 (or (shl size 8) 208)) (store i64 pp 8 n) (store i64 pp 16 cap)
-        (store i64 (i64->ptr (+ p (- size 8))) 0 (tc-load arena-epoch))
+        (store i64 (i64->ptr (+ p (- size 8))) 0 ep)
         (ret (i64->val (or p 5)))))
    ))
 
@@ -1406,13 +1398,12 @@
 (def- xa-air-rt-w1d-list-to-vec-routines ()
   '(
     (parse-s "rt_w1d_list_to_vec_slow_n" ((xs val) (n i64)) (val) nil
-      "(routine\"rt_w1d_list_to_vec_slow_n\"((xs val)(n i64))->(val)(let*(($x2 totb(+ 16(shl n 3))p(call
-  \"rt_alloc\"totb))(pp ptr(i64->ptr p))(vec val(i64->val(or p 5)))($x2 ns(tc-load nursery-start)ne(tc-load
-  nursery-end)))($x3 pp 0(or(shl totb 8)104)8 n)(if(and(==(tc-load arena-depth)0)(u<(- p ns)(- ne ns)))(let(
-  (dp ptr(i64->ptr(+ p 16)))($x2 c(val->i64 xs)k n))(while(> k 0)(store i64 dp 0($x6 c 7))($x10 c($x6 c 15)
-  dp(ptr+ dp 8))($x24 k 1)))(let((cur val xs)(i i64 0))(while(< i n)(call-void\"rt_rem_slot\"(+(+ p 16)(shl
-  i 3))(val->i64(load val(i64->ptr(-(val->i64 cur)1))8)))(set! cur(load val(i64->ptr(-(val->i64 cur)1))16))(
-  $x23 i 1))))(ret vec)))")
+      "(routine\"rt_w1d_list_to_vec_slow_n\"((xs val)(n i64))->(val)(let*(($x2 base(+ 16(shl n 3))p(call
+  \"rt_w1d_vec_alloc\"base 104 n))(vec val(i64->val(or p 5)))($x2 ns(tc-load nursery-start)ne(tc-load
+  nursery-end)))(if(and(==(tc-load arena-depth)0)(u<(- p ns)(- ne ns)))(let((dp ptr(i64->ptr(+ p 16)))($x2 c(
+  val->i64 xs)k n))(while(> k 0)(store i64 dp 0($x6 c 7))($x10 c($x6 c 15)dp(ptr+ dp 8))($x24 k 1)))(let((
+  cur val xs)(i i64 0))(while(< i n)(call-void\"rt_rem_slot\"(+(+ p 16)(shl i 3))(val->i64(load val(
+  i64->ptr(-(val->i64 cur)1))8)))(set! cur(load val(i64->ptr(-(val->i64 cur)1))16))($x23 i 1))))(ret vec)))")
     (parse-s "rt_w1d_list_to_vec_slow" ((xs val)) (val) nil
       "(routine\"rt_w1d_list_to_vec_slow\"((xs val))->(val)(let((cur val xs)(n i64 0)(sb2 b1(==(tc-load
   sandbox)2)))(while(==(and(val->i64 cur)7)1)(if sb2(call-void\"rt_w1d_sb_charge\"1))($x23 n 1)(set! cur(
@@ -1540,11 +1531,10 @@
               (if (u> n mx) (progn (call-void "rt_prim_oob") (ret (nil))))
               (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
               (let*
-                ((totb i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_alloc" totb))
+                ((base i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_w1d_vec_alloc" base sub n))
                   (pp ptr (i64->ptr p)) (oa i64 (- (val->i64 a) 5)) (ob i64 (- (val->i64 b) 5))
                   (ba i64 (shl na sh)) (bb i64 (shl nb sh)))
-                (store i64 pp 0 (or (shl totb 8) sub)) (store i64 pp 8 n)
-                (if (and (!= sub 104) (> n 0)) (store i64 pp (- totb 8) 0))
+                (if (and (!= sub 104) (> n 0)) (store i64 pp (- base 8) 0))
                 (if (or (u< (- ba 256) 192) (u< (- bb 256) 192))
                 (tailcall "rt_w1d_vecx_fin" (i64->val (or p 5)) (+ oa 16) ba (+ ob 16) bb)
                 (progn
@@ -1595,10 +1585,9 @@
               (if (u> n mx) (progn (call-void "rt_prim_oob") (ret (nil))))
               (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
               (let*
-                ((totb i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_alloc" totb))
+                ((base i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_w1d_vec_alloc" base sub n))
                   (pp ptr (i64->ptr p)) (ov i64 (- (val->i64 v) 5)) (bv i64 (shl nv sh)))
-                (store i64 pp 0 (or (shl totb 8) sub)) (store i64 pp 8 n)
-                (if (!= sub 104) (store i64 pp (- totb 8) 0))
+                (if (!= sub 104) (store i64 pp (- base 8) 0))
                 (if (== sub 104) (storex val pp nv 8 16 x)
                   (if (== sh 3) (storex i64 pp nv 8 16 lane)
                     (if (== sh 2)
@@ -1662,10 +1651,9 @@
                 (let ((n i64 (- hi lo))) (if (u> n mx) (progn (call-void "rt_prim_oob") (ret (nil))))
                   (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
                   (let*
-                    ((totb i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_alloc" totb))
+                    ((base i64 (and (+ (+ 16 (shl n sh)) 7) -8)) (p i64 (call "rt_w1d_vec_alloc" base sub n))
                       (pp ptr (i64->ptr p)) (ov i64 (- (val->i64 v) 5)) (nb i64 (shl n sh)))
-                    (store i64 pp 0 (or (shl totb 8) sub)) (store i64 pp 8 n)
-                    (if (and (!= sub 104) (> n 0)) (store i64 pp (- totb 8) 0)) __CP1__ __WB_RET__))))))
+                    (if (and (!= sub 104) (> n 0)) (store i64 pp (- base 8) 0)) __CP1__ __WB_RET__))))))
         ;; Frameless nursery bump-alloc fast path for unboxed typed vectors (< 256 KiB, non-sandbox);
         ;; falls back to framed rt_w1d_vecx_sub_slow for boxed vecs, sandbox mode 2, OOB/type errors, or full nursery.
         (routine "rt_b_vecx_sub" ((v val) (lo_v val) (hi_v val)) -> (val) (attrs noguard)
