@@ -22,245 +22,25 @@
  *     ext/touch/core/am_{codec,vm,layout,reconcile,reload,runtime}.c -lpthread
  */
 #define _POSIX_C_SOURCE 200809L
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#define AM_TEST_EV_BUF_CAP 65536
 #include <stdatomic.h>
 #include <pthread.h>
-#include "am_runtime.h"
-
-/* ========================================================================= */
-/* Minimal check framework                                                   */
-/* ========================================================================= */
-
-static int g_fail = 0;
-static int g_checks = 0;
-
-#define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; \
-    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
-#define CHECK_EQ(a, b) do { long long _a = (long long)(a), _b = (long long)(b); g_checks++; \
-    if (_a != _b) { g_fail++; fprintf(stderr, "FAIL %s:%d: %s == %s (%lld vs %lld)\n", \
-    __FILE__, __LINE__, #a, #b, _a, _b); } } while (0)
-#define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FATAL %s:%d: %s\n", __FILE__, __LINE__, #c); \
-    exit(2); } } while (0)
-
-/* ========================================================================= */
-/* AMBC v1 assembler                                                         */
-/* ========================================================================= */
-
-#define BC_MAX_FN    64
-#define BC_MAX_CONST 256
-#define BC_MAX_STR   128
-
-typedef struct {
-    uint32_t code[1024];
-    uint32_t n;
-    uint16_t arity, locals;
-} BFn;
-
-typedef struct {
-    uint8_t  consts[BC_MAX_CONST * 12];
-    uint32_t nconst;
-    uint8_t *pool;
-    uint32_t pool_len, pool_cap;
-    uint32_t str_off[BC_MAX_STR], str_len[BC_MAX_STR];
-    uint32_t nstr;
-    BFn      fn[BC_MAX_FN];
-    uint32_t nfn;
-    uint8_t  desc[512];
-    uint32_t desc_len;
-    uint32_t cap_mask;
-    uint16_t e_init, e_update, e_view, e_migrate, e_row;
-} Bc;
-
-static Bc *bc_new(void) {
-    Bc *b = (Bc *)calloc(1, sizeof(Bc));
-    REQUIRE(b != NULL);
-    b->e_migrate = AM_BC_ENTRY_ABSENT;
-    b->e_row = AM_BC_ENTRY_ABSENT;
-    return b;
-}
-
-static void bc_free(Bc *b) {
-    free(b->pool);
-    free(b);
-}
-
-static void bc_desc(Bc *b, const uint8_t *d, uint32_t n) {
-    memcpy(b->desc, d, n);
-    b->desc_len = n;
-}
-
-static BFn *bc_fn(Bc *b, uint16_t arity, uint16_t locals, uint16_t *idx) {
-    REQUIRE(b->nfn < BC_MAX_FN);
-    BFn *f = &b->fn[b->nfn];
-    f->arity = arity;
-    f->locals = locals;
-    if (idx != NULL) *idx = (uint16_t)b->nfn;
-    b->nfn += 1U;
-    return f;
-}
-
-static uint16_t bc_const(Bc *b, uint8_t kind, int64_t payload) {
-    REQUIRE(b->nconst < BC_MAX_CONST);
-    uint8_t *c = b->consts + 12U * b->nconst;
-    memset(c, 0, 12);
-    c[0] = kind;
-    am_wr_i64(c + 4, payload);
-    return (uint16_t)b->nconst++;
-}
-
-static uint16_t bc_str(Bc *b, const void *s, uint32_t len) {
-    REQUIRE(b->nstr < BC_MAX_STR);
-    if (b->pool_len + len > b->pool_cap) {
-        uint32_t nc = (b->pool_cap + len) * 2U + 64U;
-        b->pool = (uint8_t *)realloc(b->pool, nc);
-        REQUIRE(b->pool != NULL);
-        b->pool_cap = nc;
-    }
-    if (len) memcpy(b->pool + b->pool_len, s, len);
-    b->str_off[b->nstr] = b->pool_len;
-    b->str_len[b->nstr] = len;
-    b->pool_len += len;
-    uint32_t si = b->nstr++;
-    return bc_const(b, AM_CONST_STR, (int64_t)si);
-}
-
-static void E(BFn *f, uint32_t w) {
-    REQUIRE(f->n < 1024);
-    f->code[f->n++] = w;
-}
-
-#define ABC(op, a, bb, c) am_bc_enc_abc((uint8_t)(op), (uint8_t)(a), (uint8_t)(bb), (uint8_t)(c))
-
-static void ld(Bc *b, BFn *f, uint8_t r, int64_t v) {
-    if (v >= -32768 && v <= 32767) E(f, am_bc_enc_ad_s16(AM_OP_LOAD_IMM, r, (int16_t)v));
-    else E(f, am_bc_enc_ad_u16(AM_OP_LOAD_CONST, r, bc_const(b, AM_CONST_I59, v)));
-}
-static void lds(Bc *b, BFn *f, uint8_t r, const char *s) {
-    E(f, am_bc_enc_ad_u16(AM_OP_LOAD_CONST, r, bc_str(b, s, (uint32_t)strlen(s))));
-}
-static void ldc(BFn *f, uint8_t r, uint16_t c) { E(f, am_bc_enc_ad_u16(AM_OP_LOAD_CONST, r, c)); }
-static void mov(BFn *f, uint8_t a, uint8_t s) { E(f, ABC(AM_OP_MOV, a, s, 0)); }
-static void nil(BFn *f, uint8_t a) { E(f, ABC(AM_OP_LOAD_NIL, a, 0, 0)); }
-static void ret(BFn *f, uint8_t a) { E(f, ABC(AM_OP_RET, a, 0, 0)); }
-static void op3(BFn *f, uint8_t op, uint8_t a, uint8_t x, uint8_t y) { E(f, ABC(op, a, x, y)); }
-static void prim(BFn *f, uint8_t a, uint8_t base, uint8_t id) { E(f, ABC(AM_OP_PRIM, a, base, id)); }
-static void cons(BFn *f, uint8_t a, uint8_t base) { prim(f, a, base, AM_PRIM_CONS); }
-static void mkvec(BFn *f, uint8_t a, uint8_t base, uint8_t n) { E(f, ABC(AM_OP_MAKE_VEC, a, base, n)); }
-static void vnode(BFn *f, uint8_t a, uint8_t base, uint8_t n) { E(f, ABC(AM_OP_MAKE_VNODE, a, base, n)); }
-static void sget(BFn *f, uint8_t a, uint8_t s, uint8_t idx) { E(f, ABC(AM_OP_STRUCT_GET, a, s, idx)); }
-static void call(BFn *f, uint8_t dst, uint8_t base, uint16_t fn) { E(f, am_bc_enc_call(AM_OP_CALL, dst, base, fn)); }
-static void tcall(BFn *f, uint8_t base, uint16_t fn) { E(f, am_bc_enc_call(AM_OP_TAIL_CALL, 0, base, fn)); }
-static uint32_t jif(BFn *f, uint8_t r) { E(f, am_bc_enc_ad_s16(AM_OP_JMP_IF_FALSE, r, 0)); return f->n - 1U; }
-static void here(BFn *f, uint32_t at) {
-    uint32_t w = f->code[at];
-    int32_t off = (int32_t)f->n - (int32_t)(at + 1U);
-    f->code[at] = am_bc_enc_ad_s16(am_bc_op(w), am_bc_a(w), (int16_t)off);
-}
-/* dst = (ka . vb) with immediate ints, using scratch s, s+1 */
-static void pair_ii(Bc *b, BFn *f, uint8_t dst, uint8_t s, int64_t ka, int64_t vb) {
-    ld(b, f, s, ka);
-    ld(b, f, (uint8_t)(s + 1), vb);
-    cons(f, dst, s);
-}
-/* 17-field style vector into dst via scratch s..s+16; vals[1] may be a reg (h_reg >= 0) */
-static void style(Bc *b, BFn *f, uint8_t dst, uint8_t s, const int64_t v[17], int h_reg) {
-    for (uint32_t i = 0; i < 17U; ++i) {
-        if (i == 1U && h_reg >= 0) mov(f, (uint8_t)(s + 1), (uint8_t)h_reg);
-        else ld(b, f, (uint8_t)(s + i), v[i]);
-    }
-    mkvec(f, dst, s, 17);
-}
+#include "test_touch_bc_helper.h"
 
 static const int64_t STYLE_DEFAULT[17] = {
     -1, -1, 0, AM_Q4_COORD_MAX, 0, AM_Q4_COORD_MAX, 0, 0, 0, 0, 0, 0, 1, -1, AM_ALIGN_STRETCH, 0, 255
 };
-
-static void bc_rehash(uint8_t *buf, size_t len) {
-    am_sha256(buf, len - 32U, buf + len - 32U);
-}
-
-static uint8_t *bc_build(Bc *b, size_t *out_len) {
-    uint32_t padded = (b->pool_len + 3U) & ~3U;
-    uint32_t words = 0;
-    for (uint32_t i = 0; i < b->nfn; ++i) words += b->fn[i].n;
-    size_t len = 48U + 12U * b->nconst + 4U + 8U * b->nstr + padded + 12U * b->nfn + 4U * words +
-                 4U + b->desc_len + 32U;
-    uint8_t *o = (uint8_t *)calloc(1, len);
-    REQUIRE(o != NULL);
-    am_wr_u32(o, AM_MAGIC_AMBC);
-    am_wr_u16(o + 4, 1);
-    am_wr_u16(o + 6, 0);
-    am_wr_u32(o + 8, (uint32_t)len);
-    am_wr_u32(o + 12, b->cap_mask);
-    am_wr_u64(o + 16, am_schema_hash(b->desc, b->desc_len));
-    am_wr_u32(o + 24, b->nconst);
-    am_wr_u32(o + 28, b->nstr);
-    am_wr_u16(o + 32, (uint16_t)b->nfn);
-    am_wr_u16(o + 34, b->e_init);
-    am_wr_u16(o + 36, b->e_update);
-    am_wr_u16(o + 38, b->e_view);
-    am_wr_u16(o + 40, b->e_migrate);
-    am_wr_u16(o + 42, b->e_row);
-    am_wr_u32(o + 44, words);
-    size_t p = 48;
-    memcpy(o + p, b->consts, 12U * b->nconst);
-    p += 12U * b->nconst;
-    am_wr_u32(o + p, b->pool_len);
-    p += 4;
-    for (uint32_t i = 0; i < b->nstr; ++i) {
-        am_wr_u32(o + p, b->str_off[i]);
-        am_wr_u32(o + p + 4, b->str_len[i]);
-        p += 8;
-    }
-    if (b->pool_len) memcpy(o + p, b->pool, b->pool_len);
-    p += padded;
-    uint32_t pc = 0;
-    for (uint32_t i = 0; i < b->nfn; ++i) {
-        am_wr_u32(o + p, pc);
-        am_wr_u32(o + p + 4, pc + b->fn[i].n);
-        am_wr_u16(o + p + 8, b->fn[i].arity);
-        am_wr_u16(o + p + 10, b->fn[i].locals);
-        pc += b->fn[i].n;
-        p += 12;
-    }
-    for (uint32_t i = 0; i < b->nfn; ++i) {
-        for (uint32_t k = 0; k < b->fn[i].n; ++k) {
-            am_wr_u32(o + p, b->fn[i].code[k]);
-            p += 4;
-        }
-    }
-    am_wr_u32(o + p, b->desc_len);
-    p += 4;
-    memcpy(o + p, b->desc, b->desc_len);
-    p += b->desc_len;
-    REQUIRE(p + 32U == len);
-    bc_rehash(o, len);
-    *out_len = len;
-    return o;
-}
 
 /* Schema descriptors */
 static const uint8_t DESC_I59[] = { 0, 0, 2 };
 static const uint8_t DESC_UTF8[] = { 0, 0, 3 };
 static const uint8_t DESC_VEC_I59[] = { 0, 0, 5, 2 };
 static const uint8_t DESC_VEC_UTF8[] = { 0, 0, 5, 3 };
-/* struct S { n: I59, h: UTF8 } root REF 0 */
 static const uint8_t DESC_S[] = { 1, 0, 6, 1, 0, 'S', 2, 0, 1, 0, 'n', 2, 1, 0, 'h', 3, 8, 0, 0 };
-/* adt L = Nil | Cons(I59, L), root REF 0 */
 static const uint8_t DESC_LIST_ADT[] = {
     1, 0, 7, 1, 0, 'L', 2, 0, 3, 0, 'N', 'i', 'l', 0, 0, 4, 0, 'C', 'o', 'n', 's', 2, 0, 2, 8, 0, 0,
     8, 0, 0
 };
-
-/* Common trivial update: returns (state . nil). */
-static void emit_update_identity(BFn *f) {
-    mov(f, 5, 0);
-    nil(f, 6);
-    cons(f, 7, 5);
-    ret(f, 7);
-}
 
 /* ========================================================================= */
 /* Apps                                                                      */
@@ -937,80 +717,7 @@ static uint8_t *app_counter(size_t *len, int variant) {
 /* Host-side helpers: AMEV builder, measurement driver, AMBP parser          */
 /* ========================================================================= */
 
-typedef struct {
-    uint8_t  buf[65536];
-    size_t   len;
-    uint32_t n;
-    uint16_t flags;
-    uint32_t epoch, seq;
-} Ev;
-
-static void ev_begin(Ev *e, uint16_t flags, uint32_t epoch, uint32_t seq) {
-    e->len = AM_AMEV_HDR_SIZE;
-    e->n = 0;
-    e->flags = flags;
-    e->epoch = epoch;
-    e->seq = seq;
-    am_amev_write_header(e->buf, sizeof(e->buf), flags, epoch, seq, 0);
-}
-
-static void ev_sync(Ev *e, const AmApp *app, uint16_t flags) {
-    ev_begin(e, flags, am_app_committed_view_epoch(app), am_app_committed_frame_seq(app));
-}
-
-static void ev_add(Ev *e, const AmEvRec *r) {
-    int n = am_amev_write_record(e->buf + e->len, sizeof(e->buf) - e->len, r);
-    REQUIRE(n > 0);
-    e->len += (size_t)n;
-    e->n += 1U;
-    am_amev_write_header(e->buf, sizeof(e->buf), e->flags, e->epoch, e->seq, e->n);
-}
-
-static void ev_viewport(Ev *e, int32_t scale, int32_t w, int32_t h, uint32_t gen) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = AM_EV_VIEWPORT;
-    r.arg0 = scale;
-    r.arg1 = w;
-    r.arg2 = h;
-    r.aux_seq = gen;
-    ev_add(e, &r);
-}
-
-static void ev_ui(Ev *e, uint8_t kind, uint32_t node, uint32_t handler, int64_t arg0, int32_t arg1,
-                  uint32_t epoch) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = kind;
-    r.target_node_id = node;
-    r.handler_id = handler;
-    r.arg0 = arg0;
-    r.arg1 = arg1;
-    r.arg3 = am_u32_to_i32(epoch);
-    ev_add(e, &r);
-}
-
-static void ev_text(Ev *e, uint32_t node, uint32_t handler, uint32_t rev, const char *s, uint32_t epoch) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = AM_EV_TEXT_CHANGE;
-    r.target_node_id = node;
-    r.handler_id = handler;
-    r.arg1 = am_u32_to_i32(rev);
-    r.arg3 = am_u32_to_i32(epoch);
-    r.str = (const uint8_t *)s;
-    r.str_len = (uint16_t)strlen(s);
-    ev_add(e, &r);
-}
-
-static void ev_async(Ev *e, uint8_t kind, uint32_t id, uint32_t code_epoch) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = kind;
-    r.arg1 = am_u32_to_i32(id);
-    r.arg3 = am_u32_to_i32(code_epoch);
-    ev_add(e, &r);
-}
+/* Fake host measure helper */
 
 /* Deterministic fake text measurement: 10 pt / byte, 20 pt line height. */
 static void fake_measure(uint32_t text_len, int32_t max_w, int32_t *w, int32_t *h) {
@@ -1119,16 +826,6 @@ static const AmBpOp *patch_find_prop(const Patch *p, uint8_t op, uint32_t node, 
 static const AmBpOp *patch_find(const Patch *p, uint8_t op, uint32_t node) {
     for (uint32_t i = 0; i < p->n; ++i) {
         if (p->ops[i].op == op && p->ops[i].node_id == node) return &p->ops[i];
-    }
-    return NULL;
-}
-
-static const AmTNode *find_node(AmApp *app, uint8_t kind, int64_t key) {
-    uint8_t *tb = app->tree_buf[app->tree_active];
-    AmTreeHdr *h = am_tree_hdr(tb);
-    AmTNode *n = am_tree_nodes(tb);
-    for (uint32_t i = 0; i < h->node_count; ++i) {
-        if (n[i].kind == kind && n[i].key == key && (n[i].flags & AM_TN_ROW) == 0U) return &n[i];
     }
     return NULL;
 }
@@ -1381,26 +1078,73 @@ static void sim_children(AmApp *app, const Patch *p, const uint32_t *exp_keys, u
     }
 }
 
+static void test_lis_canonical(AmApp *app) {
+    uint32_t abc[3] = { 1, 2, 3 }, cba[3] = { 3, 2, 1 };
+    REQUIRE(keys_set(app, abc, 3, true) == AM_STATUS_PATCH_PENDING);
+    uint32_t idB = find_node(app, AM_VIEW_BOX, 2)->node_id, idC = find_node(app, AM_VIEW_BOX, 3)->node_id;
+    REQUIRE(keys_set(app, cba, 3, false) == AM_STATUS_PATCH_PENDING);
+    uint32_t mv = 0;
+    for (uint32_t i = 0; i < g_patch.n; ++i) {
+        const AmBpOp *o = &g_patch.ops[i];
+        if (o->op != AM_BP_MOVE_CHILD) continue;
+        if (mv == 0) { CHECK_EQ(o->b, idB); CHECK_EQ(o->c, 0); }
+        if (mv == 1) { CHECK_EQ(o->b, idC); CHECK_EQ(o->c, 0); }
+        mv++;
+    }
+    CHECK_EQ(mv, 2); sim_children(app, &g_patch, cba, 3);
+    REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
+
+    uint32_t cdab[4] = { 3, 4, 1, 2 }, abdc[4] = { 1, 2, 4, 3 };
+    REQUIRE(keys_set(app, cdab, 4, true) == AM_STATUS_PATCH_PENDING);
+    idC = find_node(app, AM_VIEW_BOX, 3)->node_id;
+    uint32_t idD = find_node(app, AM_VIEW_BOX, 4)->node_id;
+    REQUIRE(keys_set(app, abdc, 4, false) == AM_STATUS_PATCH_PENDING);
+    mv = 0;
+    for (uint32_t i = 0; i < g_patch.n; ++i) {
+        const AmBpOp *o = &g_patch.ops[i];
+        if (o->op != AM_BP_MOVE_CHILD) continue;
+        if (mv == 0) { CHECK_EQ(o->b, idC); CHECK_EQ(o->c, 3); }
+        if (mv == 1) { CHECK_EQ(o->b, idD); CHECK_EQ(o->c, 2); }
+        mv++;
+    }
+    CHECK_EQ(mv, 2); sim_children(app, &g_patch, abdc, 4);
+    REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
+
+    uint32_t ab[2] = { 1, 2 }, nbna[4] = { 5, 2, 6, 1 };
+    REQUIRE(keys_set(app, ab, 2, true) == AM_STATUS_PATCH_PENDING);
+    idB = find_node(app, AM_VIEW_BOX, 2)->node_id;
+    REQUIRE(keys_set(app, nbna, 4, false) == AM_STATUS_PATCH_PENDING);
+    uint32_t seq_i = 0, n0 = 0, n1 = 0;
+    for (uint32_t i = 0; i < g_patch.n; ++i) {
+        const AmBpOp *o = &g_patch.ops[i];
+        if (o->op == AM_BP_CREATE) {
+            if (seq_i == 0) n0 = o->node_id; else if (seq_i == 1) n1 = o->node_id;
+            CHECK(seq_i < 2); seq_i++;
+        } else if (o->op == AM_BP_MOVE_CHILD) { CHECK_EQ(seq_i, 2); CHECK_EQ(o->b, idB); CHECK_EQ(o->c, 0); seq_i++; }
+        else if (o->op == AM_BP_INSERT_CHILD) {
+            if (seq_i == 3) { CHECK_EQ(o->b, n0); CHECK_EQ(o->c, 0); }
+            if (seq_i == 4) { CHECK_EQ(o->b, n1); CHECK_EQ(o->c, 2); }
+            seq_i++;
+        }
+    }
+    CHECK_EQ(seq_i, 5); CHECK(n0 != 0 && n1 != 0 && n0 < n1);
+    sim_children(app, &g_patch, nbna, 4); REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
+}
+
 static void test_lis_pipeline(void) {
-    size_t len;
-    uint8_t *bc = app_keys(&len, AM_CAP_LOG | AM_CAP_TIMER);
+    size_t len; uint8_t *bc = app_keys(&len, AM_CAP_LOG | AM_CAP_TIMER);
     AmApp *app = mk_app(AM_CAP_LOG | AM_CAP_TIMER, bc, len);
     bootstrap(app, 16, 1600, 1600, 1);
     uint32_t perms = 0;
     for (uint32_t m = 0; m <= 5; ++m) {
         uint32_t id[8], p[8];
-        for (uint32_t i = 0; i < m; ++i) {
-            id[i] = i + 1;
-            p[i] = i + 1;
-        }
+        for (uint32_t i = 0; i < m; ++i) id[i] = p[i] = i + 1;
         do {
             REQUIRE(keys_set(app, id, m, true) == AM_STATUS_PATCH_PENDING);
-            int rc = keys_set(app, p, m, false);
-            CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+            CHECK_EQ(keys_set(app, p, m, false), AM_STATUS_PATCH_PENDING);
             uint32_t pos[8], k[8], ti[8], lis_len;
             for (uint32_t i = 0; i < m; ++i) pos[i] = p[i] - 1;
-            uint32_t rmv = lis_ref(pos, m, k, ti, &lis_len);
-            CHECK_EQ(patch_count(&g_patch, AM_BP_MOVE_CHILD), rmv);
+            CHECK_EQ(patch_count(&g_patch, AM_BP_MOVE_CHILD), lis_ref(pos, m, k, ti, &lis_len));
             CHECK_EQ(patch_count(&g_patch, AM_BP_CREATE), 0);
             CHECK_EQ(patch_count(&g_patch, AM_BP_DESTROY), 0);
             sim_children(app, &g_patch, p, m);
@@ -1409,130 +1153,37 @@ static void test_lis_pipeline(void) {
         } while (next_perm(p, m));
     }
     CHECK_EQ(perms, 154);
+    test_lis_canonical(app);
 
-    /* canonical [A,B,C] -> [C,B,A] */
-    uint32_t abc[3] = { 1, 2, 3 }, cba[3] = { 3, 2, 1 };
-    REQUIRE(keys_set(app, abc, 3, true) == AM_STATUS_PATCH_PENDING);
-    uint32_t idA = find_node(app, AM_VIEW_BOX, 1)->node_id, idB = find_node(app, AM_VIEW_BOX, 2)->node_id;
-    uint32_t idC = find_node(app, AM_VIEW_BOX, 3)->node_id;
-    REQUIRE(keys_set(app, cba, 3, false) == AM_STATUS_PATCH_PENDING);
-    {
-        uint32_t mv = 0;
-        for (uint32_t i = 0; i < g_patch.n; ++i) {
-            const AmBpOp *o = &g_patch.ops[i];
-            if (o->op != AM_BP_MOVE_CHILD) continue;
-            if (mv == 0) { CHECK_EQ(o->b, idB); CHECK_EQ(o->c, 0); }
-            if (mv == 1) { CHECK_EQ(o->b, idC); CHECK_EQ(o->c, 0); }
-            mv++;
-        }
-        CHECK_EQ(mv, 2);
-        (void)idA;
-        sim_children(app, &g_patch, cba, 3);
-        REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
-    }
-    /* canonical [C,D,A,B] -> [A,B,D,C] */
-    uint32_t cdab[4] = { 3, 4, 1, 2 }, abdc[4] = { 1, 2, 4, 3 };
-    REQUIRE(keys_set(app, cdab, 4, true) == AM_STATUS_PATCH_PENDING);
-    idC = find_node(app, AM_VIEW_BOX, 3)->node_id;
-    uint32_t idD = find_node(app, AM_VIEW_BOX, 4)->node_id;
-    REQUIRE(keys_set(app, abdc, 4, false) == AM_STATUS_PATCH_PENDING);
-    {
-        uint32_t mv = 0;
-        for (uint32_t i = 0; i < g_patch.n; ++i) {
-            const AmBpOp *o = &g_patch.ops[i];
-            if (o->op != AM_BP_MOVE_CHILD) continue;
-            if (mv == 0) { CHECK_EQ(o->b, idC); CHECK_EQ(o->c, 3); }
-            if (mv == 1) { CHECK_EQ(o->b, idD); CHECK_EQ(o->c, 2); }
-            mv++;
-        }
-        CHECK_EQ(mv, 2);
-        sim_children(app, &g_patch, abdc, 4);
-        REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
-    }
-    /* canonical [A,B] -> [N0,B,N1,A] */
-    uint32_t ab[2] = { 1, 2 }, nbna[4] = { 5, 2, 6, 1 };
-    REQUIRE(keys_set(app, ab, 2, true) == AM_STATUS_PATCH_PENDING);
-    idB = find_node(app, AM_VIEW_BOX, 2)->node_id;
-    REQUIRE(keys_set(app, nbna, 4, false) == AM_STATUS_PATCH_PENDING);
-    {
-        /* order: CREATE N0, CREATE N1, MOVE(B,0), INSERT(N0,0), INSERT(N1,2) */
-        uint32_t seq_i = 0, n0 = 0, n1 = 0;
-        for (uint32_t i = 0; i < g_patch.n; ++i) {
-            const AmBpOp *o = &g_patch.ops[i];
-            if (o->op == AM_BP_CREATE) {
-                if (seq_i == 0) n0 = o->node_id;
-                if (seq_i == 1) n1 = o->node_id;
-                CHECK(seq_i < 2);
-                seq_i++;
-            } else if (o->op == AM_BP_MOVE_CHILD) {
-                CHECK_EQ(seq_i, 2);
-                CHECK_EQ(o->b, idB);
-                CHECK_EQ(o->c, 0);
-                seq_i++;
-            } else if (o->op == AM_BP_INSERT_CHILD) {
-                if (seq_i == 3) { CHECK_EQ(o->b, n0); CHECK_EQ(o->c, 0); }
-                if (seq_i == 4) { CHECK_EQ(o->b, n1); CHECK_EQ(o->c, 2); }
-                seq_i++;
-            }
-        }
-        CHECK_EQ(seq_i, 5);
-        CHECK(n0 != 0 && n1 != 0 && n0 < n1);
-        sim_children(app, &g_patch, nbna, 4);
-        REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
-    }
-    /* deletions + insertions + reorders: every subset of [1..5], reversed, with
-     * fresh keys 6 (front) and 7 (middle) */
     for (uint32_t mask = 0; mask < 32U; ++mask) {
         uint32_t full5[5] = { 1, 2, 3, 4, 5 }, kept[5], kn = 0, tgt[8], tn = 0;
         for (uint32_t i = 0; i < 5; ++i) if (mask & (1U << i)) kept[kn++] = i + 1;
         tgt[tn++] = 6;
-        for (uint32_t i = kn; i > 0; --i) {
-            tgt[tn++] = kept[i - 1];
-            if (i - 1 == kn / 2) tgt[tn++] = 7;
-        }
+        for (uint32_t i = kn; i > 0; --i) { tgt[tn++] = kept[i - 1]; if (i - 1 == kn / 2) tgt[tn++] = 7; }
         if (kn == 0) tgt[tn++] = 7;
         REQUIRE(keys_set(app, full5, 5, true) == AM_STATUS_PATCH_PENDING);
         REQUIRE(keys_set(app, tgt, tn, false) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(patch_count(&g_patch, AM_BP_CREATE), 2);
-        CHECK_EQ(patch_count(&g_patch, AM_BP_DESTROY), 5 - kn);
-        CHECK_EQ(patch_count(&g_patch, AM_BP_REMOVE_CHILD), 5 - kn);
-        CHECK_EQ(patch_count(&g_patch, AM_BP_INSERT_CHILD), 2);
+        CHECK_EQ(patch_count(&g_patch, AM_BP_CREATE), 2); CHECK_EQ(patch_count(&g_patch, AM_BP_DESTROY), 5 - kn);
+        CHECK_EQ(patch_count(&g_patch, AM_BP_REMOVE_CHILD), 5 - kn); CHECK_EQ(patch_count(&g_patch, AM_BP_INSERT_CHILD), 2);
         CHECK_EQ(patch_count(&g_patch, AM_BP_MOVE_CHILD), kn > 0 ? kn - 1 : 0);
-        sim_children(app, &g_patch, tgt, tn);
-        REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
+        sim_children(app, &g_patch, tgt, tn); REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
     }
-    /* duplicate sibling keys fail closed */
-    {
-        uint32_t dup[3] = { 1, 2, 1 };
-        uint32_t seq = am_app_committed_frame_seq(app);
-        CHECK_EQ(keys_set(app, dup, 3, false), AM_ERR_DUP_KEY);
-        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-        CHECK_EQ(am_app_committed_frame_seq(app), seq);
-    }
-    /* frame_seq rollover promotes to FULL_RESET with ids restarting at 1 */
-    {
-        uint32_t k2[2] = { 1, 2 };
-        REQUIRE(keys_set(app, k2, 2, true) == AM_STATUS_PATCH_PENDING);
-        app->committed_frame_seq = AM_ROLLOVER_LIMIT - 1U;
-        uint32_t nve = app->next_view_epoch;
-        REQUIRE(keys_set(app, k2, 2, false) == AM_STATUS_PATCH_PENDING);
-        CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET);
-        CHECK_EQ(g_patch.epoch, nve);
-        CHECK_EQ(g_patch.seq, 1);
-        CHECK_EQ(g_patch.ops[0].op, AM_BP_CREATE);
-        CHECK_EQ(g_patch.ops[0].node_id, 1);
-        REQUIRE(am_app_commit(app, app->turn.token) == AM_OK);
-        CHECK_EQ(am_app_committed_frame_seq(app), 1);
-        /* epoch exhaustion fails closed on every FULL_RESET path */
-        app->next_view_epoch = AM_ROLLOVER_LIMIT;
-        AmPatchEnvelope pe;
-        CHECK_EQ(am_app_emit_recovery_reset(app, &pe), AM_ERR_EPOCH_EXHAUSTED);
-        app->committed_frame_seq = AM_ROLLOVER_LIMIT - 1U;
-        CHECK_EQ(keys_set(app, k2, 2, false), AM_ERR_EPOCH_EXHAUSTED);
-        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-    }
-    am_app_destroy(app);
-    free(bc);
+    uint32_t dup[3] = { 1, 2, 1 }, seq = am_app_committed_frame_seq(app), k2[2] = { 1, 2 };
+    CHECK_EQ(keys_set(app, dup, 3, false), AM_ERR_DUP_KEY);
+    CHECK_EQ(app->turn_state, AM_TURN_IDLE); CHECK_EQ(am_app_committed_frame_seq(app), seq);
+
+    REQUIRE(keys_set(app, k2, 2, true) == AM_STATUS_PATCH_PENDING);
+    app->committed_frame_seq = AM_ROLLOVER_LIMIT - 1U;
+    uint32_t nve = app->next_view_epoch;
+    REQUIRE(keys_set(app, k2, 2, false) == AM_STATUS_PATCH_PENDING);
+    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET); CHECK_EQ(g_patch.epoch, nve); CHECK_EQ(g_patch.seq, 1);
+    CHECK_EQ(g_patch.ops[0].op, AM_BP_CREATE); CHECK_EQ(g_patch.ops[0].node_id, 1);
+    REQUIRE(am_app_commit(app, app->turn.token) == AM_OK); CHECK_EQ(am_app_committed_frame_seq(app), 1);
+    app->next_view_epoch = AM_ROLLOVER_LIMIT; AmPatchEnvelope pe;
+    CHECK_EQ(am_app_emit_recovery_reset(app, &pe), AM_ERR_EPOCH_EXHAUSTED);
+    app->committed_frame_seq = AM_ROLLOVER_LIMIT - 1U;
+    CHECK_EQ(keys_set(app, k2, 2, false), AM_ERR_EPOCH_EXHAUSTED); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+    am_app_destroy(app); free(bc);
 }
 
 /* ========================================================================= */
@@ -1923,380 +1574,206 @@ static int gc_tap(AmApp *app, int64_t keep, int32_t mode, AmPatchEnvelope *pe) {
     return step(app, &e, pe);
 }
 
-static void test_gc(void) {
-    size_t len;
-    uint8_t *bc = app_gc(&len);
-    AmPatchEnvelope pe;
+static void gc_check_rollback(AmApp *app, uint32_t oa, uint32_t sa, AmVal cs, size_t before) {
+    CHECK_EQ(app->old_active, oa); CHECK_EQ(app->state_active, sa); CHECK_EQ(app->committed_state, cs);
+    CHECK_EQ(app->old_gen[oa].used, before); CHECK_EQ(app->old_gen[1U - oa].used, 0);
+    CHECK_EQ(app->nursery[1U - sa].used, 0);
+}
 
-    /* (a) compaction commit with K = 3 live strings */
-    AmApp *app = mk_app(0, bc, len);
-    bootstrap(app, 16, 1600, 1600, 1);
-    uint32_t old0 = app->old_active, comps0 = app->gc_compactions;
-    bool compacted = false;
+static void test_gc(void) {
+    size_t len; uint8_t *bc = app_gc(&len); AmPatchEnvelope pe;
+    AmApp *app = mk_app(0, bc, len); bootstrap(app, 16, 1600, 1600, 1);
+    uint32_t old0 = app->old_active, comps0 = app->gc_compactions; bool compacted = false, aborted = false;
     for (uint32_t i = 0; i < 24 && !compacted; ++i) {
         size_t before = app->old_gen[app->old_active].used;
         REQUIRE(gc_tap(app, 3, 0, &pe) == AM_STATUS_PATCH_PENDING);
-        compacted = app->turn.compacted;
-        CHECK(app->turn.state_changed);
+        compacted = app->turn.compacted; CHECK(app->turn.state_changed);
         REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        Walk w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, i + 1 < 3 ? i + 1 : 3);
+        Walk w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, i + 1 < 3 ? i + 1 : 3);
         if (!compacted) CHECK(app->old_gen[app->old_active].used >= before);
     }
-    CHECK(compacted);
-    CHECK(app->old_active != old0);
-    CHECK(app->gc_compactions > comps0);
+    CHECK(compacted); CHECK(app->old_active != old0); CHECK(app->gc_compactions > comps0);
     CHECK(app->old_gen[app->old_active].used < 5U * 1024U * 1024U);
-    {
-        Walk w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, 3);
-        CHECK_EQ(w.old_objs, 3);
-        CHECK_EQ(gc_state_len(app), 3);
-    }
-    /* keep working after compaction */
-    REQUIRE(gc_tap(app, 3, 2, &pe) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    {
-        Walk w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, 3);
-        CHECK_EQ(w.objs, w.old_objs); /* fully frozen: vec + strings old */
-    }
+    Walk w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 3); CHECK_EQ(w.old_objs, 3); CHECK_EQ(gc_state_len(app), 3);
+    REQUIRE(gc_tap(app, 3, 2, &pe) == AM_STATUS_PATCH_PENDING); REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 3); CHECK_EQ(w.objs, w.old_objs);
 
-    /* (b) abort after a staged compaction */
-    bool aborted = false;
     for (uint32_t i = 0; i < 24 && !aborted; ++i) {
         size_t before = app->old_gen[app->old_active].used;
-        uint32_t oa = app->old_active, sa = app->state_active;
-        AmVal cs = app->committed_state;
+        uint32_t oa = app->old_active, sa = app->state_active; AmVal cs = app->committed_state;
         REQUIRE(gc_tap(app, 3, 0, &pe) == AM_STATUS_PATCH_PENDING);
         if (app->turn.compacted) {
             CHECK(app->old_gen[1U - oa].used > 0);
-            CHECK_EQ(am_app_abort(app, pe.pending_token, AM_ABORT_VALIDATION), AM_OK);
-            aborted = true;
-            CHECK_EQ(app->old_active, oa);
-            CHECK_EQ(app->state_active, sa);
-            CHECK_EQ(app->committed_state, cs);
-            CHECK_EQ(app->old_gen[oa].used, before);
-            CHECK_EQ(app->old_gen[1U - oa].used, 0);
-            CHECK_EQ(app->nursery[1U - sa].used, 0);
-            Walk w = walk_committed(app);
-            CHECK(!w.bad);
-            CHECK_EQ(w.strs, 3);
-            /* retried turn compacts again and commits */
-            REQUIRE(gc_tap(app, 3, 0, &pe) == AM_STATUS_PATCH_PENDING);
-            CHECK(app->turn.compacted);
-            REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-            CHECK(app->old_active != oa);
-            w = walk_committed(app);
-            CHECK(!w.bad);
-            CHECK_EQ(w.strs, 3);
-        } else {
-            REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        }
+            CHECK_EQ(am_app_abort(app, pe.pending_token, AM_ABORT_VALIDATION), AM_OK); aborted = true;
+            gc_check_rollback(app, oa, sa, cs, before);
+            w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 3);
+            REQUIRE(gc_tap(app, 3, 0, &pe) == AM_STATUS_PATCH_PENDING); CHECK(app->turn.compacted);
+            REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); CHECK(app->old_active != oa);
+            w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 3);
+        } else REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
     }
-    CHECK(aborted);
-    am_app_destroy(app);
+    CHECK(aborted); am_app_destroy(app);
 
-    /* (c) keep-all: post-compaction occupancy still > 80% -> AM_ERR_OOM */
-    app = mk_app(0, bc, len);
-    bootstrap(app, 16, 1600, 1600, 1);
-    int rc = AM_OK;
-    uint32_t committed = 0;
+    /* (c) keep-all OOM */
+    app = mk_app(0, bc, len); bootstrap(app, 16, 1600, 1600, 1);
+    int rc = AM_OK; uint32_t committed = 0;
     for (uint32_t i = 0; i < 24; ++i) {
-        uint32_t oa = app->old_active;
-        size_t before = app->old_gen[oa].used;
-        AmVal cs = app->committed_state;
+        uint32_t oa = app->old_active; size_t before = app->old_gen[oa].used; AmVal cs = app->committed_state;
         rc = gc_tap(app, 0, 0, &pe);
         if (rc != AM_STATUS_PATCH_PENDING) {
-            CHECK_EQ(rc, AM_ERR_OOM);
-            CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-            CHECK_EQ(app->old_active, oa);
-            CHECK_EQ(app->old_gen[oa].used, before);
-            CHECK_EQ(app->old_gen[1U - oa].used, 0);
-            CHECK_EQ(app->committed_state, cs);
-            break;
+            CHECK_EQ(rc, AM_ERR_OOM); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+            CHECK_EQ(app->old_active, oa); CHECK_EQ(app->old_gen[oa].used, before);
+            CHECK_EQ(app->old_gen[1U - oa].used, 0); CHECK_EQ(app->committed_state, cs); break;
         }
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        committed++;
+        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); committed++;
     }
-    CHECK_EQ(rc, AM_ERR_OOM);
-    CHECK(committed >= 11 && committed <= 13);
-    {
-        Walk w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, committed);
-        CHECK_EQ(gc_state_len(app), committed);
-    }
-    /* a non-allocating turn still commits */
-    {
-        Ev e;
-        ev_sync(&e, app, 0);
-        CHECK_EQ(step_commit(app, &e), AM_OK);
-    }
-    am_app_destroy(app);
+    CHECK_EQ(rc, AM_ERR_OOM); CHECK(committed >= 11 && committed <= 13);
+    w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, committed); CHECK_EQ(gc_state_len(app), committed);
+    Ev e; ev_sync(&e, app, 0); CHECK_EQ(step_commit(app, &e), AM_OK); am_app_destroy(app);
 
-    /* (d) OOM mid-copy in BOTH the minor attempt and the compaction copy */
-    app = mk_app(0, bc, len);
-    bootstrap(app, 16, 1600, 1600, 1);
-    for (uint32_t i = 0; i < 12; ++i) {
-        REQUIRE(gc_tap(app, 0, 0, &pe) == AM_STATUS_PATCH_PENDING);
-        CHECK(!app->turn.compacted);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    /* (d) OOM mid-copy in minor & compaction */
+    app = mk_app(0, bc, len); bootstrap(app, 16, 1600, 1600, 1);
+    for (uint32_t i = 0; i < 15; ++i) {
+        REQUIRE(gc_tap(app, 0, i < 12 ? 0 : 1, &pe) == AM_STATUS_PATCH_PENDING);
+        CHECK(!app->turn.compacted); REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
     }
-    for (uint32_t i = 0; i < 3; ++i) {
-        REQUIRE(gc_tap(app, 0, 1, &pe) == AM_STATUS_PATCH_PENDING);
-        CHECK(!app->turn.compacted);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    }
-    {
-        Walk w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, 15);
-        CHECK_EQ(w.old_objs, 12);
-        uint32_t oa = app->old_active, sa = app->state_active;
-        size_t before = app->old_gen[oa].used;
-        uint32_t comps = app->gc_compactions;
-        AmVal cs = app->committed_state;
-        /* freeze-all promotes 3 nursery strings + 1 new: 12 + 4 MiB > 16 MiB */
-        CHECK_EQ(gc_tap(app, 0, 2, &pe), AM_ERR_OOM);
-        CHECK_EQ(app->gc_compactions, comps + 1U);
-        CHECK_EQ(app->old_active, oa);
-        CHECK_EQ(app->state_active, sa);
-        CHECK_EQ(app->committed_state, cs);
-        CHECK_EQ(app->old_gen[oa].used, before);
-        CHECK_EQ(app->old_gen[1U - oa].used, 0);
-        CHECK_EQ(app->nursery[1U - sa].used, 0);
-        w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, 15);
-        CHECK_EQ(w.old_objs, 12);
-        /* still alive: dropping state to 1 string commits via compaction */
-        REQUIRE(gc_tap(app, 1, 0, &pe) == AM_STATUS_PATCH_PENDING);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        w = walk_committed(app);
-        CHECK(!w.bad);
-        CHECK_EQ(w.strs, 1);
-    }
-    am_app_destroy(app);
-    free(bc);
+    w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 15); CHECK_EQ(w.old_objs, 12);
+    uint32_t oa = app->old_active, sa = app->state_active, comps = app->gc_compactions;
+    size_t before = app->old_gen[oa].used; AmVal cs = app->committed_state;
+    CHECK_EQ(gc_tap(app, 0, 2, &pe), AM_ERR_OOM); CHECK_EQ(app->gc_compactions, comps + 1U);
+    gc_check_rollback(app, oa, sa, cs, before);
+    w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 15); CHECK_EQ(w.old_objs, 12);
+    REQUIRE(gc_tap(app, 1, 0, &pe) == AM_STATUS_PATCH_PENDING); REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    w = walk_committed(app); CHECK(!w.bad); CHECK_EQ(w.strs, 1);
+    am_app_destroy(app); free(bc);
 }
 
 /* ========================================================================= */
 /* 5. Direct snapshot recovery                                               */
 /* ========================================================================= */
 
-static void test_recovery(void) {
-    size_t len;
-    uint8_t *bc = app_rich(&len);
-    AmApp *app = mk_app(0, bc, len);
-    bootstrap(app, 16, 3200, 16000, 1);
-    const AmTNode *root = find_node(app, AM_VIEW_VSTACK, 0);
-    REQUIRE(root != NULL);
-    Ev e;
-    ev_sync(&e, app, 0);
-    ev_ui(&e, AM_EV_TAP, root->node_id, 7, 0, 0, am_app_committed_view_epoch(app));
-    AmPatchEnvelope pe;
+static void test_recovery_triggers(AmApp *app) {
+    Ev e; AmPatchEnvelope pe; AmMeasureEnvelope me;
+    ev_sync(&e, app, 0); ev_ui(&e, AM_EV_TAP, 1, 7, 0, 0, am_app_committed_view_epoch(app));
     REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
-    CHECK(!(g_patch.flags & AMBP_FLAG_FULL_RESET));
-    const AmTNode *lst = NULL;
-    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    lst = find_node(app, AM_VIEW_LAZY_LIST, 3);
-    REQUIRE(lst != NULL);
-    CHECK_EQ(lst->scroll_gen, 1);
-    CHECK_EQ(lst->jump_seq, 1);
-    CHECK_EQ(lst->eff_scroll, 1000);
-    const AmTNode *tf = find_node(app, AM_VIEW_TEXT_FIELD, 1);
-    REQUIRE(tf != NULL);
-    CHECK_EQ(tf->text_rev, 3);
-    const AmTNode *bx = find_node(app, AM_VIEW_BOX, 101);
-    REQUIRE(bx != NULL);
-    uint8_t *ctb = app->tree_buf[app->tree_active];
-    AmTreeHdr *ch = am_tree_hdr(ctb);
-    uint32_t N = ch->node_count;
-    {
-        uint32_t max_id = 0;
-        for (uint32_t i = 0; i < N; ++i) {
-            if (am_tree_nodes(ctb)[i].node_id > max_id) max_id = am_tree_nodes(ctb)[i].node_id;
-        }
-        CHECK(max_id > N); /* incremental remounts left ids sparse: renumbering is observable */
-        CHECK_EQ(bx->node_id, 18); /* fresh monotonic id after the 17-node bootstrap */
-    }
-
-    /* committed pre-order (old ids, binds) */
-    uint32_t pre_old[64], pre_n = 0;
-    {
-        AmTNode *nodes = am_tree_nodes(ctb);
-        uint32_t stack[64], sp = 0;
-        AmTPresent *pr = (AmTPresent *)(void *)(ctb + ch->present_off);
-        for (int32_t i = (int32_t)ch->present_count - 1; i >= 0; --i) stack[sp++] = pr[i].root - 1;
-        stack[sp++] = ch->main_root - 1;
-        while (sp > 0) {
-            uint32_t ix = stack[--sp];
-            pre_old[pre_n++] = ix;
-            for (int32_t c = (int32_t)nodes[ix].child_count - 1; c >= 0; --c) stack[sp++] = nodes[ix].first_child + (uint32_t)c;
-        }
-    }
-    CHECK_EQ(pre_n, N);
-
-    /* snapshot of untouched State spaces */
-    uint32_t sa = app->state_active, oa = app->old_active, ta = app->tree_active;
-    AmVal cs = app->committed_state;
-    size_t nu0 = app->nursery[0].used, nu1 = app->nursery[1].used;
-    size_t og0 = app->old_gen[0].used, og1 = app->old_gen[1].used;
-    uint64_t hn = fnv(app->nursery[sa].base, app->nursery[sa].used);
-    uint64_t ho = fnv(app->old_gen[oa].base, app->old_gen[oa].used);
-    uint64_t ht = fnv(ctb, am_tree_bytes(ch));
-    uint32_t next_epoch = app->next_view_epoch;
-    uint32_t gc_runs = app->gc_runs;
-
-    REQUIRE(am_app_emit_recovery_reset(app, &pe) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app->ctx.fuel, AM_MAX_FUEL_INSTR); /* zero update()/view()/render_row */
-    CHECK_EQ(app->gc_runs, gc_runs);
-    CHECK_EQ(pe.consumed_count, 0);
-    CHECK_EQ(pe.committed_text_rev_count, 0);
-    CHECK_EQ(pe.measure_env_gen, ch->measure_env_gen);
-    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
-    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET);
-    CHECK_EQ(g_patch.epoch, next_epoch);
-    CHECK_EQ(g_patch.seq, 1);
-    /* CREATE ids 1..N in pre-order with the committed kinds */
-    uint32_t ci = 0;
-    AmTNode *on = am_tree_nodes(ctb);
-    for (uint32_t i = 0; i < g_patch.n; ++i) {
-        const AmBpOp *o = &g_patch.ops[i];
-        if (o->op != AM_BP_CREATE) continue;
-        CHECK_EQ(o->node_id, ci + 1);
-        if (ci < pre_n) CHECK_EQ(o->a, on[pre_old[ci]].kind);
-        ci++;
-    }
-    CHECK_EQ(ci, N);
-    const AmBpOp *sr = NULL;
-    for (uint32_t i = 0; i < g_patch.n; ++i) if (g_patch.ops[i].op == AM_BP_SET_ROOT) sr = &g_patch.ops[i];
-    CHECK(sr != NULL && sr->node_id == 1);
-    /* presentation stack root remapped */
-    const AmBpOp *ps = NULL;
-    for (uint32_t i = 0; i < g_patch.n; ++i) if (g_patch.ops[i].op == AM_BP_PRESENT_STACK) ps = &g_patch.ops[i];
-    CHECK(ps != NULL);
-    if (ps != NULL) {
-        CHECK_EQ(ps->payload[0], 1);
-        CHECK_EQ(am_rd_u32(ps->payload + 1), 1);
-        CHECK_EQ(am_rd_u32(ps->payload + 5), N);
-        CHECK_EQ(ps->payload[9], AM_PRES_NAV);
-        CHECK_EQ(am_rd_u16(ps->payload + 10), 5);
-        CHECK(memcmp(ps->payload + 12, "Title", 5) == 0);
-    }
-    /* bindings remapped old id -> new pre-order id */
-    uint32_t binds = 0;
-    for (uint32_t k = 0; k < pre_n; ++k) {
-        const AmTNode *o = &on[pre_old[k]];
-        const AmTBind *b = am_tree_binds(ctb, o);
-        for (uint32_t j = 0; j < o->bind_count; ++j) {
-            bool found = false;
-            for (uint32_t i = 0; i < g_patch.n; ++i) {
-                const AmBpOp *op = &g_patch.ops[i];
-                if (op->op == AM_BP_BIND_EVENT && op->node_id == k + 1 && op->a == b[j].ev_kind &&
-                    op->b == b[j].handler_id) found = true;
-            }
-            CHECK(found);
-            binds++;
-        }
-    }
-    CHECK_EQ(binds, 5);
-    CHECK_EQ(patch_count(&g_patch, AM_BP_BIND_EVENT), 5);
-    /* TEXT_FIELD rebased: (TEXT "1", TEXT_REV 1) */
-    uint32_t tf_new = 2;
-    const AmBpOp *rev = patch_find_prop(&g_patch, AM_BP_SET_PROP_I32, tf_new, AM_PROP_TEXT_REV);
-    CHECK(rev != NULL && rev->i32 == 1);
-    const AmBpOp *txt = patch_find_prop(&g_patch, AM_BP_SET_PROP_STR, tf_new, AM_PROP_TEXT);
-    CHECK(txt != NULL && txt->str_len == 1 && txt->str[0] == '1');
-    /* LAZY_LIST rebased scroll_gen 0, committed offset + jump watermark */
-    const AmBpOp *lw = NULL;
-    for (uint32_t i = 0; i < g_patch.n; ++i) if (g_patch.ops[i].op == AM_BP_LIST_WINDOW) lw = &g_patch.ops[i];
-    CHECK(lw != NULL);
-    if (lw != NULL) {
-        CHECK_EQ(lw->node_id, 4);
-        CHECK_EQ(lw->scroll_gen, 0);
-        CHECK_EQ(lw->restore, 1000);
-        CHECK_EQ(lw->jump_seq, 1);
-        CHECK_EQ(lw->list_id, 42);
-        CHECK_EQ(lw->first, lst->first_idx);
-        CHECK_EQ(lw->end, lst->end_idx);
-    }
-    CHECK_EQ(patch_count(&g_patch, AM_BP_SCROLL_TO), 0);
-    /* State spaces and committed tree untouched */
-    CHECK_EQ(app->state_active, sa);
-    CHECK_EQ(app->old_active, oa);
-    CHECK_EQ(app->committed_state, cs);
-    CHECK_EQ(app->nursery[0].used, nu0);
-    CHECK_EQ(app->nursery[1].used, nu1);
-    CHECK_EQ(app->old_gen[0].used, og0);
-    CHECK_EQ(app->old_gen[1].used, og1);
-    CHECK_EQ(fnv(app->nursery[sa].base, app->nursery[sa].used), hn);
-    CHECK_EQ(fnv(app->old_gen[oa].base, app->old_gen[oa].used), ho);
-    CHECK_EQ(fnv(ctb, am_tree_bytes(ch)), ht);
-    /* staged snapshot equals the committed one in size (0-byte delta) */
-    AmTreeHdr *sh = am_tree_hdr(app->tree_buf[1U - ta]);
-    CHECK_EQ(am_tree_bytes(sh), am_tree_bytes(ch));
-    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    CHECK_EQ(app->tree_active, 1U - ta);
-    CHECK_EQ(app->state_active, sa);
-    CHECK_EQ(app->old_active, oa);
-    CHECK_EQ(app->committed_state, cs);
-    CHECK_EQ(am_app_committed_view_epoch(app), next_epoch);
-    CHECK_EQ(am_app_committed_frame_seq(app), 1);
-    lst = find_node(app, AM_VIEW_LAZY_LIST, 3);
-    CHECK(lst != NULL && lst->scroll_gen == 0 && lst->node_id == 4 && lst->eff_scroll == 1000);
-    tf = find_node(app, AM_VIEW_TEXT_FIELD, 1);
-    CHECK(tf != NULL && tf->text_rev == 1 && tf->node_id == 2);
-    /* renumbered bindings are authoritative: TAP on new root id 1 handler 7 */
-    ev_sync(&e, app, 0);
-    ev_ui(&e, AM_EV_TAP, 1, 7, 0, 0, am_app_committed_view_epoch(app));
-    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
-    CHECK(!(g_patch.flags & AMBP_FLAG_FULL_RESET));
-    txt = patch_find_prop(&g_patch, AM_BP_SET_PROP_STR, 2, AM_PROP_TEXT);
+    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK); CHECK(!(g_patch.flags & AMBP_FLAG_FULL_RESET));
+    const AmBpOp *txt = patch_find_prop(&g_patch, AM_BP_SET_PROP_STR, 2, AM_PROP_TEXT);
     CHECK(txt != NULL && txt->str_len == 1 && txt->str[0] == '2');
-    rev = patch_find_prop(&g_patch, AM_BP_SET_PROP_I32, 2, AM_PROP_TEXT_REV);
+    const AmBpOp *rev = patch_find_prop(&g_patch, AM_BP_SET_PROP_I32, 2, AM_PROP_TEXT_REV);
     CHECK(rev != NULL && rev->i32 == 3);
     REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
 
-    /* Wave 19D: recovery FULL_RESET fails closed on AM_ROLLOVER_LIMIT with zero epoch advance. */
-    {
-        uint32_t saved_ep = app->next_view_epoch;
-        app->next_view_epoch = AM_ROLLOVER_LIMIT;
-        CHECK_EQ(am_app_emit_recovery_reset(app, &pe), AM_ERR_EPOCH_EXHAUSTED);
-        CHECK_EQ(app->next_view_epoch, AM_ROLLOVER_LIMIT);
-        app->next_view_epoch = saved_ep;
-    }
+    uint32_t saved_ep = app->next_view_epoch;
+    app->next_view_epoch = AM_ROLLOVER_LIMIT;
+    CHECK_EQ(am_app_emit_recovery_reset(app, &pe), AM_ERR_EPOCH_EXHAUSTED);
+    CHECK_EQ(app->next_view_epoch, AM_ROLLOVER_LIMIT);
+    app->next_view_epoch = saved_ep;
 
-    /* host-sync divergence -> recovery, damped on the recorded mismatch */
     uint32_t ep = am_app_committed_view_epoch(app);
     ev_begin(&e, 0, ep + 77, 5);
     REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
-    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET);
+    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK); CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET);
     REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
     ev_begin(&e, 0, ep + 77, 5);
-    AmMeasureEnvelope me;
-    CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_OK);
-    CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-    /* in-sync REQUEST_RESET with zero events -> recovery path */
+    CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_OK); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+
     ev_sync(&e, app, AM_EV_FLAG_REQUEST_RESET);
-    uint32_t fuel_before_runs = app->gc_runs;
+    uint32_t gc0 = app->gc_runs;
     REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app->ctx.fuel, AM_MAX_FUEL_INSTR);
-    CHECK_EQ(app->gc_runs, fuel_before_runs);
-    REQUIRE(am_app_abort(app, pe.pending_token, AM_ABORT_HOST_RESET) == AM_OK);
-    CHECK(app->force_full_reset);
+    CHECK_EQ(app->ctx.fuel, AM_MAX_FUEL_INSTR); CHECK_EQ(app->gc_runs, gc0);
+    REQUIRE(am_app_abort(app, pe.pending_token, AM_ABORT_HOST_RESET) == AM_OK); CHECK(app->force_full_reset);
     REQUIRE(am_app_emit_recovery_reset(app, &pe) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); CHECK(!app->force_full_reset);
+}
+
+static void test_recovery(void) {
+    size_t len; uint8_t *bc = app_rich(&len);
+    AmApp *app = mk_app(0, bc, len); bootstrap(app, 16, 3200, 16000, 1);
+    const AmTNode *root = find_node(app, AM_VIEW_VSTACK, 0); REQUIRE(root != NULL);
+    Ev e; ev_sync(&e, app, 0); ev_ui(&e, AM_EV_TAP, root->node_id, 7, 0, 0, am_app_committed_view_epoch(app));
+    AmPatchEnvelope pe;
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK); CHECK(!(g_patch.flags & AMBP_FLAG_FULL_RESET));
     REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    CHECK(!app->force_full_reset);
-    am_app_destroy(app);
-    free(bc);
+    const AmTNode *lst = find_node(app, AM_VIEW_LAZY_LIST, 3), *tf = find_node(app, AM_VIEW_TEXT_FIELD, 1), *bx = find_node(app, AM_VIEW_BOX, 101);
+    REQUIRE(lst != NULL && tf != NULL && bx != NULL);
+    CHECK_EQ(lst->scroll_gen, 1); CHECK_EQ(lst->jump_seq, 1); CHECK_EQ(lst->eff_scroll, 1000);
+    CHECK_EQ(tf->text_rev, 3); CHECK_EQ(bx->node_id, 18);
+
+    uint8_t *ctb = app->tree_buf[app->tree_active];
+    AmTreeHdr *ch = am_tree_hdr(ctb); uint32_t N = ch->node_count, max_id = 0, pre_old[64], pre_n = 0;
+    AmTNode *on = am_tree_nodes(ctb);
+    for (uint32_t i = 0; i < N; ++i) if (on[i].node_id > max_id) max_id = on[i].node_id;
+    CHECK(max_id > N);
+    uint32_t stack[64], sp = 0; AmTPresent *pr = (AmTPresent *)(void *)(ctb + ch->present_off);
+    for (int32_t i = (int32_t)ch->present_count - 1; i >= 0; --i) stack[sp++] = pr[i].root - 1;
+    stack[sp++] = ch->main_root - 1;
+    while (sp > 0) {
+        uint32_t ix = stack[--sp]; pre_old[pre_n++] = ix;
+        for (int32_t c = (int32_t)on[ix].child_count - 1; c >= 0; --c) stack[sp++] = on[ix].first_child + (uint32_t)c;
+    }
+    CHECK_EQ(pre_n, N);
+
+    uint32_t sa = app->state_active, oa = app->old_active, ta = app->tree_active, next_ep = app->next_view_epoch, gc0 = app->gc_runs;
+    AmVal cs = app->committed_state;
+    size_t nu0 = app->nursery[0].used, nu1 = app->nursery[1].used, og0 = app->old_gen[0].used, og1 = app->old_gen[1].used;
+    uint64_t hn = fnv(app->nursery[sa].base, app->nursery[sa].used), ho = fnv(app->old_gen[oa].base, app->old_gen[oa].used);
+    uint64_t ht = fnv(ctb, am_tree_bytes(ch));
+
+    REQUIRE(am_app_emit_recovery_reset(app, &pe) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app->ctx.fuel, AM_MAX_FUEL_INSTR); CHECK_EQ(app->gc_runs, gc0);
+    CHECK_EQ(pe.consumed_count, 0); CHECK_EQ(pe.committed_text_rev_count, 0); CHECK_EQ(pe.measure_env_gen, ch->measure_env_gen);
+    REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
+    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET); CHECK_EQ(g_patch.epoch, next_ep); CHECK_EQ(g_patch.seq, 1);
+
+    uint32_t ci = 0, binds = 0; const AmBpOp *sr = NULL, *ps = NULL, *lw = NULL;
+    for (uint32_t i = 0; i < g_patch.n; ++i) {
+        const AmBpOp *o = &g_patch.ops[i];
+        if (o->op == AM_BP_CREATE) { CHECK_EQ(o->node_id, ci + 1); if (ci < pre_n) CHECK_EQ(o->a, on[pre_old[ci]].kind); ci++; }
+        else if (o->op == AM_BP_SET_ROOT) sr = o;
+        else if (o->op == AM_BP_PRESENT_STACK) ps = o;
+        else if (o->op == AM_BP_LIST_WINDOW) lw = o;
+    }
+    CHECK_EQ(ci, N); CHECK(sr != NULL && sr->node_id == 1); CHECK(ps != NULL);
+    if (ps != NULL) {
+        CHECK_EQ(ps->payload[0], 1); CHECK_EQ(am_rd_u32(ps->payload + 1), 1); CHECK_EQ(am_rd_u32(ps->payload + 5), N);
+        CHECK_EQ(ps->payload[9], AM_PRES_NAV); CHECK_EQ(am_rd_u16(ps->payload + 10), 5); CHECK(memcmp(ps->payload + 12, "Title", 5) == 0);
+    }
+    for (uint32_t k = 0; k < pre_n; ++k) {
+        const AmTNode *o = &on[pre_old[k]]; const AmTBind *b = am_tree_binds(ctb, o);
+        for (uint32_t j = 0; j < o->bind_count; ++j, ++binds) {
+            bool found = false;
+            for (uint32_t i = 0; i < g_patch.n; ++i)
+                if (g_patch.ops[i].op == AM_BP_BIND_EVENT && g_patch.ops[i].node_id == k + 1 &&
+                    g_patch.ops[i].a == b[j].ev_kind && g_patch.ops[i].b == b[j].handler_id) found = true;
+            CHECK(found);
+        }
+    }
+    CHECK_EQ(binds, 5); CHECK_EQ(patch_count(&g_patch, AM_BP_BIND_EVENT), 5); CHECK_EQ(patch_count(&g_patch, AM_BP_SCROLL_TO), 0);
+    const AmBpOp *rev = patch_find_prop(&g_patch, AM_BP_SET_PROP_I32, 2, AM_PROP_TEXT_REV);
+    const AmBpOp *txt = patch_find_prop(&g_patch, AM_BP_SET_PROP_STR, 2, AM_PROP_TEXT);
+    CHECK(rev != NULL && rev->i32 == 1); CHECK(txt != NULL && txt->str_len == 1 && txt->str[0] == '1');
+    CHECK(lw != NULL);
+    if (lw != NULL) {
+        CHECK_EQ(lw->node_id, 4); CHECK_EQ(lw->scroll_gen, 0); CHECK_EQ(lw->restore, 1000);
+        CHECK_EQ(lw->jump_seq, 1); CHECK_EQ(lw->list_id, 42); CHECK_EQ(lw->first, lst->first_idx); CHECK_EQ(lw->end, lst->end_idx);
+    }
+    CHECK_EQ(app->state_active, sa); CHECK_EQ(app->old_active, oa); CHECK_EQ(app->committed_state, cs);
+    CHECK_EQ(app->nursery[0].used, nu0); CHECK_EQ(app->nursery[1].used, nu1);
+    CHECK_EQ(app->old_gen[0].used, og0); CHECK_EQ(app->old_gen[1].used, og1);
+    CHECK_EQ(fnv(app->nursery[sa].base, app->nursery[sa].used), hn);
+    CHECK_EQ(fnv(app->old_gen[oa].base, app->old_gen[oa].used), ho);
+    CHECK_EQ(fnv(ctb, am_tree_bytes(ch)), ht);
+    CHECK_EQ(am_tree_bytes(am_tree_hdr(app->tree_buf[1U - ta])), am_tree_bytes(ch));
+
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    CHECK_EQ(app->tree_active, 1U - ta); CHECK_EQ(app->state_active, sa); CHECK_EQ(app->old_active, oa);
+    CHECK_EQ(app->committed_state, cs); CHECK_EQ(am_app_committed_view_epoch(app), next_ep); CHECK_EQ(am_app_committed_frame_seq(app), 1);
+    lst = find_node(app, AM_VIEW_LAZY_LIST, 3); tf = find_node(app, AM_VIEW_TEXT_FIELD, 1);
+    CHECK(lst != NULL && lst->scroll_gen == 0 && lst->node_id == 4 && lst->eff_scroll == 1000);
+    CHECK(tf != NULL && tf->text_rev == 1 && tf->node_id == 2);
+    test_recovery_triggers(app);
+    am_app_destroy(app); free(bc);
 }
 
 /* ========================================================================= */
@@ -2673,301 +2150,211 @@ static bool str_is(AmVal v, const char *s, uint32_t n) {
     return am_val_get_str(&g_ops_app->ctx, v, &b, &l) && l == n && memcmp(b, s, n) == 0;
 }
 
+static void test_vm_state_codec(AmApp *app) {
+    AmExecCtx *ctx = &app->ctx;
+    ctx->work = AM_MAX_WORK_UNITS; ctx->trap = 0; int err = 0;
+    const int64_t MN = AM_I_MOB_MIN;
+    AmVal el[2] = { I(1), I(2) };
+    AmVal vec = am_rt_mk_vec(ctx, el, 2, &err);
+    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_OK);
+    el[1] = S("a", 1); vec = am_rt_mk_vec(ctx, el, 2, &err);
+    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_SCHEMA_MISMATCH);
+    CHECK_EQ(am_state_conforms(ctx, I(1), DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_SCHEMA_MISMATCH);
+    CHECK_EQ(am_state_conforms(ctx, I(MN), DESC_I59, sizeof(DESC_I59)), AM_OK);
+
+    uint32_t big = AM_AMST_MAX_NODES;
+    AmVal *e2 = (AmVal *)malloc(8U * big); REQUIRE(e2 != NULL);
+    for (uint32_t i = 0; i < big; ++i) e2[i] = I(i);
+    vec = am_rt_mk_vec(ctx, e2, big - 1, &err); CHECK_EQ(err, 0);
+    ctx->work = AM_MAX_WORK_UNITS;
+    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_OK);
+    vec = am_rt_mk_vec(ctx, e2, big, &err); ctx->work = AM_MAX_WORK_UNITS;
+    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_STATE_TOO_LARGE);
+    free(e2);
+
+    uint32_t tag_nil = am_struct_tag(1, 0), tag_cons = am_struct_tag(1, 1);
+    AmVal lst = am_rt_mk_struct(ctx, tag_nil, NULL, 0, &err), at63 = AM_NIL;
+    for (uint32_t d = 1; d <= 70; ++d) {
+        AmVal fl[2] = { I(d), lst };
+        lst = am_rt_mk_struct(ctx, tag_cons, fl, 2, &err);
+        if (d == 62) at63 = lst;
+    }
+    ctx->work = AM_MAX_WORK_UNITS;
+    CHECK_EQ(am_state_conforms(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_OK);
+    CHECK_EQ(am_state_conforms(ctx, lst, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_STATE_TOO_LARGE);
+    AmVal bad1[1] = { I(1) };
+    CHECK_EQ(am_state_conforms(ctx, am_rt_mk_struct(ctx, tag_cons, bad1, 1, &err), DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
+    CHECK_EQ(am_state_conforms(ctx, am_rt_mk_struct(ctx, am_struct_tag(1, 5), NULL, 0, &err), DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
+    CHECK_EQ(am_state_conforms(ctx, am_rt_mk_struct(ctx, am_struct_tag(2, 0), NULL, 0, &err), DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
+
+    static uint8_t amst[1 << 16]; uint32_t al = 0; AmVal back = AM_NIL;
+    CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_OK);
+    CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_OK);
+    CHECK(am_rt_val_eq(ctx, back, at63, &err) && err == 0);
+    CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_STATE_TOO_LARGE);
+    CHECK_EQ(am_amst_decode_direct(ctx, amst, 20, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+
+    AmExecCtx no_arena; am_memset(&no_arena, 0, sizeof(no_arena));
+    CHECK_EQ(am_state_conforms(NULL, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
+    CHECK_EQ(am_state_conforms(&no_arena, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_encode(NULL, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_encode(&no_arena, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL, sizeof(amst), &al), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), NULL), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_direct(NULL, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_direct(&no_arena, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_direct(ctx, amst, al, NULL, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_amstval(NULL, amst, al, &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_amstval(&no_arena, amst, al, &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, NULL), AM_ERR_INVALID);
+    CHECK_EQ(am_ammq_write_header(NULL, 0, 1, 1, 0), AM_ERR_INVALID);
+    AmPw pw; uint8_t pw_buf[64];
+    am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false); am_pw_set_str(&pw, 1, AM_PROP_TEXT, NULL, 4); CHECK(pw.overflow);
+    am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false); am_pw_present_entry(&pw, 1, 1, AM_PRES_NAV, NULL, 4); CHECK(pw.overflow);
+}
+
+static void test_vm_collections_and_traps(AmApp *app, const OpsIdx *ix) {
+    AmVal out, v3, vs, pr, so, args[3]; int rc;
+    const int64_t MN = AM_I_MOB_MIN;
+    args[0] = I(10); args[1] = I(20); args[2] = I(30);
+    CHECK_EQ(vm(ix->mkvec3, args, 3, &v3), AM_OK);
+    args[0] = v3; CHECK_EQ(vm(ix->vlen, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 3);
+    args[1] = I(2); CHECK_EQ(vm(ix->vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 30);
+    args[1] = I(3); CHECK_EQ(vm(ix->vget, args, 2, &out), AM_ERR_INVALID);
+    args[1] = I(-1); CHECK_EQ(vm(ix->vget, args, 2, &out), AM_ERR_INVALID);
+    args[1] = I(1); args[2] = I(99); CHECK_EQ(vm(ix->vset, args, 3, &vs), AM_OK);
+    args[0] = vs; args[1] = I(1); CHECK_EQ(vm(ix->vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 99);
+    args[0] = v3; CHECK_EQ(vm(ix->vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 20);
+    args[0] = v3; args[1] = I(40); CHECK_EQ(vm(ix->prim[AM_PRIM_VEC_PUSH], args, 2, &out), AM_OK);
+    args[0] = out; CHECK_EQ(vm(ix->vlen, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 4);
+    args[0] = v3; args[1] = I(1); args[2] = I(3); CHECK_EQ(vm(ix->prim[AM_PRIM_VEC_SLICE], args, 3, &out), AM_OK);
+    args[0] = out; args[1] = I(0); CHECK_EQ(vm(ix->vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 20);
+    args[0] = v3; args[1] = I(2); args[2] = I(1); CHECK_EQ(vm(ix->prim[AM_PRIM_VEC_SLICE], args, 3, &out), AM_ERR_INVALID);
+    args[0] = v3; args[1] = v3; CHECK_EQ(vm(ix->bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+
+    args[0] = I(1); args[1] = I(2); CHECK_EQ(vm(ix->prim[AM_PRIM_CONS], args, 2, &pr), AM_OK);
+    args[0] = pr;
+    CHECK_EQ(vm(ix->prim[AM_PRIM_CAR], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 1);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_CDR], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 2);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_IS_PAIR], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_IS_VEC], args, 1, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+    args[0] = I(5); CHECK_EQ(vm(ix->prim[AM_PRIM_CAR], args, 1, &out), AM_ERR_INVALID);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_IS_INT], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[0] = AM_NIL; CHECK_EQ(vm(ix->prim[AM_PRIM_IS_NIL], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[0] = I(5); args[1] = I(0); args[2] = I(3);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_CLAMP], args, 3, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 3);
+    args[1] = I(4); args[2] = I(3); CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_CLAMP], args, 3, &out), AM_ERR_INVALID);
+    args[0] = I(-5); args[1] = I(7);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_MIN], args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), -5);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_MAX], args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 7);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_ABS], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 5);
+    args[0] = I(MN); CHECK_EQ(vm(ix->prim[AM_PRIM_MOB_ABS], args, 1, &out), AM_ERR_OVERFLOW);
+    args[0] = I(AM_EFF_LOG); args[1] = S("x", 1);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_MAKE_EFFECT], args, 2, &out), AM_ERR_CAP_DENIED);
+    args[0] = S("fz", 2); CHECK_EQ(vm(ix->prim[AM_PRIM_FREEZE], args, 1, &out), AM_OK);
+    CHECK(((AmObjHdr *)am_val_raw_ptr(out))->flags & AM_OBJ_FLAG_FROZEN);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_IS_STR], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+
+    args[0] = I(0x00010002); args[1] = I(11); args[2] = S("f", 1);
+    CHECK_EQ(vm(ix->mkstruct, args, 3, &so), AM_OK);
+    args[0] = so;
+    CHECK_EQ(vm(ix->sget0, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 11);
+    CHECK_EQ(vm(ix->stag, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 0x00010002);
+    CHECK_EQ(vm(ix->prim[AM_PRIM_IS_STRUCT], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[0] = I((int64_t)am_struct_tag(AM_EVENT_TYPE_ID, 2)); args[1] = I(0); args[2] = I(0);
+    CHECK_EQ(vm(ix->mkstruct, args, 3, &out), AM_ERR_INVALID);
+    args[0] = I((int64_t)am_struct_tag(AM_EFFECT_TYPE_ID, 2)); CHECK_EQ(vm(ix->mkstruct, args, 3, &out), AM_ERR_INVALID);
+
+    args[0] = I(AM_VIEW_TEXT); args[1] = I(77); CHECK_EQ(vm(ix->mkvn, args, 2, &out), AM_OK);
+    AmVNodeObj *vn = (AmVNodeObj *)am_val_obj(&app->ctx, out, AM_TAG_VNODE);
+    CHECK(vn != NULL && vn->kind == AM_VIEW_TEXT && vn->key == 77 && vn->child_count == 0);
+    CHECK(vn != NULL && vn->style.w_q4 == -1 && vn->style.flex_shrink == 1);
+    args[0] = I(AM_VIEW_KIND_COUNT); CHECK_EQ(vm(ix->mkvn, args, 2, &out), AM_ERR_INVALID);
+    args[0] = I(AM_VIEW_TEXT_FIELD); CHECK_EQ(vm(ix->mkvn, args, 2, &out), AM_ERR_INVALID);
+
+    CHECK_EQ(vm_i(ix->sum, I(10000), I(0), &rc), 50005000); CHECK_EQ(rc, AM_OK);
+    args[0] = I(1);
+    CHECK_EQ(vm(ix->tc_a, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
+    CHECK_EQ(vm(ix->call_b, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
+    CHECK_EQ(vm(ix->uninit, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
+    CHECK_EQ(vm(ix->loop, NULL, 0, &out), AM_ERR_FUEL); CHECK_EQ(app->ctx.fuel, 0);
+    CHECK_EQ(vm(ix->tloop, args, 1, &out), AM_ERR_FUEL);
+    vm_i(ix->sum, I(1000000), I(0), &rc); CHECK_EQ(rc, AM_ERR_FUEL);
+    args[0] = I(90); CHECK_EQ(vm(ix->fib, args, 1, &out), AM_ERR_FUEL);
+    args[0] = I(20); CHECK_EQ(vm(ix->fib, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 6765);
+    args[0] = I(255); CHECK_EQ(vm(ix->rec, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 255);
+    args[0] = I(256); CHECK_EQ(vm(ix->rec, args, 1, &out), AM_ERR_STACK);
+    args[0] = I(100000); CHECK_EQ(vm(ix->rec, args, 1, &out), AM_ERR_STACK);
+    CHECK_EQ(vm(ix->trap, NULL, 0, &out), AM_ERR_DIV_ZERO);
+    CHECK_EQ(vm(ix->sum, args, 1, &out), AM_ERR_INVALID);
+    args[0] = S("abcdefghabcdefgh", 16); args[1] = args[0];
+    app->ctx.work = 1; app->ctx.fuel = AM_MAX_FUEL_INSTR; app->ctx.trap = 0;
+    CHECK_EQ(am_vm_invoke(app, &app->code[app->code_active], &app->ctx, ix->str[AM_STR_CAT], args, 2, &out), AM_ERR_FUEL);
+}
+
 static void test_vm(void) {
-    size_t len;
-    OpsIdx ix;
-    memset(&ix, 0, sizeof(ix));
+    size_t len; OpsIdx ix; memset(&ix, 0, sizeof(ix));
     uint8_t *bc = app_ops(&len, &ix, 1);
     AmApp *app = am_app_create(0);
-    CHECK_EQ(am_app_load_bytecode(app, bc, len), AM_ERR_SCHEMA_MISMATCH); /* init conformance */
-    CHECK(!app->code[0].loaded);
-    am_app_destroy(app);
-    free(bc);
-    bc = app_ops(&len, &ix, 0);
-    app = mk_app(0, bc, len);
-    g_ops_app = app;
+    CHECK_EQ(am_app_load_bytecode(app, bc, len), AM_ERR_SCHEMA_MISMATCH);
+    CHECK(!app->code[0].loaded); am_app_destroy(app); free(bc);
+    bc = app_ops(&len, &ix, 0); app = mk_app(0, bc, len); g_ops_app = app;
     am_turn_begin(app, AM_TK_STEP);
-    int rc;
     const int64_t MX = AM_I_MOB_MAX, MN = AM_I_MOB_MIN;
-    /* arithmetic */
-    CHECK_EQ(vm_i(ix.bin[0], I(40), I(2), &rc), 42); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[0], I(MX), I(1), &rc); CHECK_EQ(rc, AM_ERR_OVERFLOW);
-    CHECK_EQ(vm_i(ix.bin[1], I(MN + 1), I(1), &rc), MN); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[1], I(MN), I(1), &rc); CHECK_EQ(rc, AM_ERR_OVERFLOW);
-    CHECK_EQ(vm_i(ix.bin[2], I(-(INT64_C(1) << 57)), I(2), &rc), MN); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[2], I(MN), I(-1), &rc); CHECK_EQ(rc, AM_ERR_OVERFLOW);
-    CHECK_EQ(vm_i(ix.bin[3], I(-7), I(2), &rc), -3); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[3], I(7), I(0), &rc); CHECK_EQ(rc, AM_ERR_DIV_ZERO);
-    vm_i(ix.bin[3], I(MN), I(-1), &rc); CHECK_EQ(rc, AM_ERR_OVERFLOW);
-    CHECK_EQ(vm_i(ix.bin[4], I(-7), I(2), &rc), -1); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[4], I(MN), I(-1), &rc), 0); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[4], I(1), I(0), &rc); CHECK_EQ(rc, AM_ERR_DIV_ZERO);
-    CHECK_EQ(vm_i(ix.bin[5], I(3), I(4), &rc), 48); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[5], I(1), I(58), &rc); CHECK_EQ(rc, AM_ERR_OVERFLOW);
-    CHECK_EQ(vm_i(ix.bin[5], I(-1), I(58), &rc), MN); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[5], I(1), I(59), &rc); CHECK_EQ(rc, AM_ERR_SHIFT);
-    vm_i(ix.bin[5], I(1), I(-1), &rc); CHECK_EQ(rc, AM_ERR_SHIFT);
-    CHECK_EQ(vm_i(ix.bin[6], I(-3), I(1), &rc), -2); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[6], I(MN), I(58), &rc), -1); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[7], I(-1), I(1), &rc), MX); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[7], I(-1), I(0), &rc), -1); CHECK_EQ(rc, AM_OK);
-    vm_i(ix.bin[7], I(1), I(60), &rc); CHECK_EQ(rc, AM_ERR_SHIFT);
-    /* bitwise */
-    CHECK_EQ(vm_i(ix.bin[8], I(-1), I(255), &rc), 255); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[9], I(-256), I(15), &rc), -241); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[10], I(5), I(3), &rc), 6); CHECK_EQ(rc, AM_OK);
-    CHECK_EQ(vm_i(ix.bin[10], I(MX), I(-1), &rc), MN); CHECK_EQ(rc, AM_OK);
-    /* comparisons */
+    static const struct { uint8_t bi; int64_t a, b, want; int rc; } bin_cases[] = {
+        {0, 40, 2, 42, AM_OK}, {0, AM_I_MOB_MAX, 1, 0, AM_ERR_OVERFLOW},
+        {1, AM_I_MOB_MIN + 1, 1, AM_I_MOB_MIN, AM_OK}, {1, AM_I_MOB_MIN, 1, 0, AM_ERR_OVERFLOW},
+        {2, -(INT64_C(1) << 57), 2, AM_I_MOB_MIN, AM_OK}, {2, AM_I_MOB_MIN, -1, 0, AM_ERR_OVERFLOW},
+        {3, -7, 2, -3, AM_OK}, {3, 7, 0, 0, AM_ERR_DIV_ZERO}, {3, AM_I_MOB_MIN, -1, 0, AM_ERR_OVERFLOW},
+        {4, -7, 2, -1, AM_OK}, {4, AM_I_MOB_MIN, -1, 0, AM_OK}, {4, 1, 0, 0, AM_ERR_DIV_ZERO},
+        {5, 3, 4, 48, AM_OK}, {5, 1, 58, 0, AM_ERR_OVERFLOW}, {5, -1, 58, AM_I_MOB_MIN, AM_OK},
+        {5, 1, 59, 0, AM_ERR_SHIFT}, {5, 1, -1, 0, AM_ERR_SHIFT},
+        {6, -3, 1, -2, AM_OK}, {6, AM_I_MOB_MIN, 58, -1, AM_OK},
+        {7, -1, 1, AM_I_MOB_MAX, AM_OK}, {7, -1, 0, -1, AM_OK}, {7, 1, 60, 0, AM_ERR_SHIFT},
+        {8, -1, 255, 255, AM_OK}, {9, -256, 15, -241, AM_OK},
+        {10, 5, 3, 6, AM_OK}, {10, AM_I_MOB_MAX, -1, AM_I_MOB_MIN, AM_OK}
+    };
+    for (size_t i = 0; i < sizeof(bin_cases) / sizeof(bin_cases[0]); ++i) {
+        int rc = 0; int64_t r = vm_i(ix.bin[bin_cases[i].bi], I(bin_cases[i].a), I(bin_cases[i].b), &rc);
+        CHECK_EQ(rc, bin_cases[i].rc);
+        if (bin_cases[i].rc == AM_OK) CHECK_EQ(r, bin_cases[i].want);
+    }
+    (void)MX;
     AmVal out, args[3];
-    args[0] = I(1); args[1] = I(2);
-    CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = I(2);
-    CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+    args[0] = I(1); args[1] = I(2); CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[0] = I(2); CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
     CHECK_EQ(vm(ix.bin[13], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = S("ab", 2); args[1] = S("ab", 2);
-    CHECK(args[0] != args[1]);
+    args[0] = S("ab", 2); args[1] = S("ab", 2); CHECK(args[0] != args[1]);
     CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[1] = S("ac", 2);
-    CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    args[1] = I(1);
-    CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    CHECK_EQ(vm(ix.bin[0], args, 2, &out), AM_ERR_INVALID); /* ADD on a string */
-    CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_ERR_INVALID);
-    args[0] = AM_NIL;
-    CHECK_EQ(vm(ix.not_, args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = I(0);
-    CHECK_EQ(vm(ix.not_, args, 1, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    /* strings (multibyte, emoji, embedded NUL) */
+    args[1] = S("ac", 2); CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+    args[1] = I(1); CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+    CHECK_EQ(vm(ix.bin[0], args, 2, &out), AM_ERR_INVALID); CHECK_EQ(vm(ix.bin[12], args, 2, &out), AM_ERR_INVALID);
+    args[0] = AM_NIL; CHECK_EQ(vm(ix.not_, args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[0] = I(0); CHECK_EQ(vm(ix.not_, args, 1, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+
     const char *he = "h\xC3\xA9llo\xF0\x9F\x8E\x89";
     args[0] = S(he, 10);
     CHECK_EQ(vm(ix.str[AM_STR_BYTE_LEN], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 10);
     CHECK_EQ(vm(ix.str[AM_STR_CODEPOINTS], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 6);
-    args[1] = I(0); args[2] = I(3);
-    CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_OK); CHECK(str_is(out, "h\xC3\xA9", 3));
-    args[1] = I(1); args[2] = I(2);
-    CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_UTF8);
-    args[1] = I(2); args[2] = I(4);
-    CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_UTF8);
-    args[1] = I(3); args[2] = I(11);
-    CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_INVALID);
+    args[1] = I(0); args[2] = I(3); CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_OK); CHECK(str_is(out, "h\xC3\xA9", 3));
+    args[1] = I(1); args[2] = I(2); CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_UTF8);
+    args[1] = I(2); args[2] = I(4); CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_UTF8);
+    args[1] = I(3); args[2] = I(11); CHECK_EQ(vm(ix.str[AM_STR_SLICE], args, 3, &out), AM_ERR_INVALID);
     args[0] = S("a\0b", 3); args[1] = S("\0", 1);
     CHECK_EQ(vm(ix.str[AM_STR_CAT], args, 2, &out), AM_OK); CHECK(str_is(out, "a\0b\0", 4));
     CHECK_EQ(vm(ix.str[AM_STR_EQ], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    args[1] = S("a\0b", 3);
-    CHECK_EQ(vm(ix.str[AM_STR_EQ], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[1] = S("a", 1);
-    CHECK_EQ(vm(ix.str[AM_STR_EQ], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    args[0] = I(-1234);
-    CHECK_EQ(vm(ix.str[AM_STR_FROM_INT], args, 1, &out), AM_OK); CHECK(str_is(out, "-1234", 5));
-    args[0] = I(MN);
-    CHECK_EQ(vm(ix.str[AM_STR_FROM_INT], args, 1, &out), AM_OK); CHECK(str_is(out, "-288230376151711744", 19));
+    args[1] = S("a\0b", 3); CHECK_EQ(vm(ix.str[AM_STR_EQ], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
+    args[1] = S("a", 1); CHECK_EQ(vm(ix.str[AM_STR_EQ], args, 2, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
+    args[0] = I(-1234); CHECK_EQ(vm(ix.str[AM_STR_FROM_INT], args, 1, &out), AM_OK); CHECK(str_is(out, "-1234", 5));
+    args[0] = I(MN); CHECK_EQ(vm(ix.str[AM_STR_FROM_INT], args, 1, &out), AM_OK); CHECK(str_is(out, "-288230376151711744", 19));
     CHECK_EQ(vm(ix.cnul, NULL, 0, &out), AM_OK); CHECK(str_is(out, "a\0b", 3));
     CHECK(am_arena_contains(&app->code[app->code_active].str_arena, am_val_raw_ptr(out), 8));
     CHECK_EQ(vm(ix.cbig, NULL, 0, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), MN);
-    /* vectors */
-    args[0] = I(10); args[1] = I(20); args[2] = I(30);
-    AmVal v3;
-    CHECK_EQ(vm(ix.mkvec3, args, 3, &v3), AM_OK);
-    args[0] = v3;
-    CHECK_EQ(vm(ix.vlen, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 3);
-    args[1] = I(2);
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 30);
-    args[1] = I(3);
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_ERR_INVALID);
-    args[1] = I(-1);
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_ERR_INVALID);
-    args[1] = I(1); args[2] = I(99);
-    AmVal vs;
-    CHECK_EQ(vm(ix.vset, args, 3, &vs), AM_OK);
-    args[0] = vs; args[1] = I(1);
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 99);
-    args[0] = v3;
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 20); /* persistent */
-    args[0] = v3; args[1] = I(40);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_VEC_PUSH], args, 2, &out), AM_OK);
-    args[0] = out;
-    CHECK_EQ(vm(ix.vlen, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 4);
-    args[0] = v3; args[1] = I(1); args[2] = I(3);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_VEC_SLICE], args, 3, &out), AM_OK);
-    args[0] = out; args[1] = I(0);
-    CHECK_EQ(vm(ix.vget, args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 20);
-    args[0] = v3; args[1] = I(2); args[2] = I(1);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_VEC_SLICE], args, 3, &out), AM_ERR_INVALID);
-    args[0] = v3; args[1] = v3;
-    CHECK_EQ(vm(ix.bin[11], args, 2, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    /* pairs + predicates + clamp/min/max/abs */
-    args[0] = I(1); args[1] = I(2);
-    AmVal pr;
-    CHECK_EQ(vm(ix.prim[AM_PRIM_CONS], args, 2, &pr), AM_OK);
-    args[0] = pr;
-    CHECK_EQ(vm(ix.prim[AM_PRIM_CAR], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 1);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_CDR], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 2);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_PAIR], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_VEC], args, 1, &out), AM_OK); CHECK_EQ(out, AM_FALSE);
-    args[0] = I(5);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_CAR], args, 1, &out), AM_ERR_INVALID);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_INT], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = AM_NIL;
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_NIL], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = I(5); args[1] = I(0); args[2] = I(3);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_CLAMP], args, 3, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 3);
-    args[1] = I(4); args[2] = I(3);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_CLAMP], args, 3, &out), AM_ERR_INVALID);
-    args[0] = I(-5); args[1] = I(7);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_MIN], args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), -5);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_MAX], args, 2, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 7);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_ABS], args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 5);
-    args[0] = I(MN);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MOB_ABS], args, 1, &out), AM_ERR_OVERFLOW);
-    args[0] = I(AM_EFF_LOG); args[1] = S("x", 1);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_MAKE_EFFECT], args, 2, &out), AM_ERR_CAP_DENIED); /* cap_mask 0 */
-    args[0] = S("fz", 2);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_FREEZE], args, 1, &out), AM_OK);
-    CHECK(((AmObjHdr *)am_val_raw_ptr(out))->flags & AM_OBJ_FLAG_FROZEN);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_STR], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    /* structs */
-    args[0] = I(0x00010002); args[1] = I(11); args[2] = S("f", 1);
-    AmVal so;
-    CHECK_EQ(vm(ix.mkstruct, args, 3, &so), AM_OK);
-    args[0] = so;
-    CHECK_EQ(vm(ix.sget0, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 11);
-    CHECK_EQ(vm(ix.stag, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 0x00010002);
-    CHECK_EQ(vm(ix.prim[AM_PRIM_IS_STRUCT], args, 1, &out), AM_OK); CHECK_EQ(out, AM_TRUE);
-    args[0] = I((int64_t)am_struct_tag(AM_EVENT_TYPE_ID, 2)); args[1] = I(0); args[2] = I(0);
-    CHECK_EQ(vm(ix.mkstruct, args, 3, &out), AM_ERR_INVALID); /* reserved event type */
-    args[0] = I((int64_t)am_struct_tag(AM_EFFECT_TYPE_ID, 2));
-    CHECK_EQ(vm(ix.mkstruct, args, 3, &out), AM_ERR_INVALID);
-    /* vnodes */
-    args[0] = I(AM_VIEW_TEXT); args[1] = I(77);
-    CHECK_EQ(vm(ix.mkvn, args, 2, &out), AM_OK);
-    {
-        AmVNodeObj *vn = (AmVNodeObj *)am_val_obj(&app->ctx, out, AM_TAG_VNODE);
-        CHECK(vn != NULL && vn->kind == AM_VIEW_TEXT && vn->key == 77 && vn->child_count == 0);
-        CHECK(vn != NULL && vn->style.w_q4 == -1 && vn->style.flex_shrink == 1);
-    }
-    args[0] = I(AM_VIEW_KIND_COUNT);
-    CHECK_EQ(vm(ix.mkvn, args, 2, &out), AM_ERR_INVALID);
-    args[0] = I(AM_VIEW_TEXT_FIELD); /* TEXT_FIELD without field_id */
-    CHECK_EQ(vm(ix.mkvn, args, 2, &out), AM_ERR_INVALID);
-    /* tail calls run in O(1) frames; frame reinit */
-    CHECK_EQ(vm_i(ix.sum, I(10000), I(0), &rc), 50005000); CHECK_EQ(rc, AM_OK);
-    args[0] = I(1);
-    CHECK_EQ(vm(ix.tc_a, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
-    CHECK_EQ(vm(ix.call_b, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
-    CHECK_EQ(vm(ix.uninit, args, 1, &out), AM_OK); CHECK_EQ(out, AM_NIL);
-    /* traps: fuel (infinite loop, infinite tail loop, long tail loop, fib(90)), stack, TRAP */
-    CHECK_EQ(vm(ix.loop, NULL, 0, &out), AM_ERR_FUEL);
-    CHECK_EQ(app->ctx.fuel, 0);
-    CHECK_EQ(vm(ix.tloop, args, 1, &out), AM_ERR_FUEL);
-    vm_i(ix.sum, I(1000000), I(0), &rc); CHECK_EQ(rc, AM_ERR_FUEL);
-    args[0] = I(90);
-    CHECK_EQ(vm(ix.fib, args, 1, &out), AM_ERR_FUEL);
-    args[0] = I(20);
-    CHECK_EQ(vm(ix.fib, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 6765);
-    args[0] = I(255);
-    CHECK_EQ(vm(ix.rec, args, 1, &out), AM_OK); CHECK_EQ(am_val_to_i59(out), 255);
-    args[0] = I(256);
-    CHECK_EQ(vm(ix.rec, args, 1, &out), AM_ERR_STACK);
-    args[0] = I(100000);
-    CHECK_EQ(vm(ix.rec, args, 1, &out), AM_ERR_STACK);
-    CHECK_EQ(vm(ix.trap, NULL, 0, &out), AM_ERR_DIV_ZERO);
-    /* arity mismatch rejected */
-    CHECK_EQ(vm(ix.sum, args, 1, &out), AM_ERR_INVALID);
-    /* work budget: str_cat pre-charges proportional work */
-    {
-        args[0] = S("abcdefghabcdefgh", 16); args[1] = args[0];
-        app->ctx.work = 1;
-        app->ctx.fuel = AM_MAX_FUEL_INSTR;
-        app->ctx.trap = 0;
-        CHECK_EQ(am_vm_invoke(app, &app->code[app->code_active], &app->ctx, ix.str[AM_STR_CAT], args, 2, &out),
-                 AM_ERR_FUEL);
-    }
 
-    /* State conformance: mismatch vs AM_ERR_STATE_TOO_LARGE */
-    AmExecCtx *ctx = &app->ctx;
-    ctx->work = AM_MAX_WORK_UNITS;
-    ctx->trap = 0;
-    int err = 0;
-    AmVal el[2] = { I(1), I(2) };
-    AmVal vec = am_rt_mk_vec(ctx, el, 2, &err);
-    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_OK);
-    el[1] = S("a", 1);
-    vec = am_rt_mk_vec(ctx, el, 2, &err);
-    CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_SCHEMA_MISMATCH);
-    CHECK_EQ(am_state_conforms(ctx, I(1), DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_SCHEMA_MISMATCH);
-    CHECK_EQ(am_state_conforms(ctx, I(MN), DESC_I59, sizeof(DESC_I59)), AM_OK);
-    {
-        uint32_t big = AM_AMST_MAX_NODES;
-        AmVal *e2 = (AmVal *)malloc(8U * big);
-        for (uint32_t i = 0; i < big; ++i) e2[i] = I(i);
-        vec = am_rt_mk_vec(ctx, e2, big - 1, &err); /* 1 + 99999 nodes */
-        CHECK_EQ(err, 0);
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_OK);
-        vec = am_rt_mk_vec(ctx, e2, big, &err); /* 1 + 100000 nodes */
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_state_conforms(ctx, vec, DESC_VEC_I59, sizeof(DESC_VEC_I59)), AM_ERR_STATE_TOO_LARGE);
-        free(e2);
-    }
-    {
-        /* recursive ADT list: depth 63 conforms, depth > 64 is STATE_TOO_LARGE */
-        uint32_t tag_nil = am_struct_tag(1, 0), tag_cons = am_struct_tag(1, 1);
-        AmVal lst = am_rt_mk_struct(ctx, tag_nil, NULL, 0, &err);
-        AmVal at63 = AM_NIL;
-        for (uint32_t d = 1; d <= 70; ++d) {
-            AmVal fl[2] = { I(d), lst };
-            lst = am_rt_mk_struct(ctx, tag_cons, fl, 2, &err);
-            if (d == 62) at63 = lst;
-        }
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_state_conforms(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_OK);
-        CHECK_EQ(am_state_conforms(ctx, lst, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_STATE_TOO_LARGE);
-        AmVal bad1[1] = { I(1) };
-        AmVal bad = am_rt_mk_struct(ctx, tag_cons, bad1, 1, &err);
-        CHECK_EQ(am_state_conforms(ctx, bad, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
-        bad = am_rt_mk_struct(ctx, am_struct_tag(1, 5), NULL, 0, &err);
-        CHECK_EQ(am_state_conforms(ctx, bad, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
-        bad = am_rt_mk_struct(ctx, am_struct_tag(2, 0), NULL, 0, &err);
-        CHECK_EQ(am_state_conforms(ctx, bad, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_SCHEMA_MISMATCH);
-        /* AMST round trip of the depth-62 list */
-        static uint8_t amst[1 << 16];
-        uint32_t al = 0;
-        CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_OK);
-        AmVal back = AM_NIL;
-        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_OK);
-        CHECK(am_rt_val_eq(ctx, back, at63, &err) && err == 0);
-        CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al),
-                 AM_ERR_STATE_TOO_LARGE);
-        CHECK_EQ(am_amst_decode_direct(ctx, amst, 20, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
-        /* Public codec NULL-argument guards fail closed without dereferencing NULL. */
-        AmExecCtx no_arena;
-        am_memset(&no_arena, 0, sizeof(no_arena));
-        CHECK_EQ(am_state_conforms(NULL, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
-        CHECK_EQ(am_state_conforms(&no_arena, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_encode(NULL, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_encode(&no_arena, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL, sizeof(amst), &al), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), NULL), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_direct(NULL, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_direct(&no_arena, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, NULL, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_amstval(NULL, amst, al, &back), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_amstval(&no_arena, amst, al, &back), AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, NULL), AM_ERR_INVALID);
-        CHECK_EQ(am_ammq_write_header(NULL, 0, 1, 1, 0), AM_ERR_INVALID);
-        AmPw pw;
-        uint8_t pw_buf[64];
-        am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false);
-        am_pw_set_str(&pw, 1, AM_PROP_TEXT, NULL, 4);
-        CHECK(pw.overflow);
-        am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false);
-        am_pw_present_entry(&pw, 1, 1, AM_PRES_NAV, NULL, 4);
-        CHECK(pw.overflow);
-    }
-    am_turn_rollback(app);
-    am_app_destroy(app);
-    free(bc);
+    test_vm_collections_and_traps(app, &ix);
+    test_vm_state_codec(app);
+    am_turn_rollback(app); am_app_destroy(app); free(bc);
 }
 
 /* ========================================================================= */
@@ -3342,161 +2729,92 @@ static bool test_verify_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
 }
 
 static void test_hot_reload(void) {
-    size_t l1, l2, l3, l4;
-    uint8_t *v1 = app_counter(&l1, 0), *v2 = app_counter(&l2, 1), *v3 = app_counter(&l3, 2);
-    uint8_t *v4 = app_counter(&l4, 3);
-    AmApp *app = mk_app(0, v1, l1);
-    bootstrap(app, 16, 1600, 1600, 1);
+    size_t l1, l2, l3, l4, rl;
+    uint8_t *v1 = app_counter(&l1, 0), *v2 = app_counter(&l2, 1), *v3 = app_counter(&l3, 2), *v4 = app_counter(&l4, 3);
+    AmApp *app = mk_app(0, v1, l1); bootstrap(app, 16, 1600, 1600, 1);
     for (int i = 0; i < 5; ++i) REQUIRE(counter_tap(app) == AM_OK);
     CHECK_EQ(am_val_to_i59(app->committed_state), 5);
-    uint8_t key[32], nh[16], nc[16];
+    uint8_t key[32], nh[16], nc[16], nh2[16], hmac[32];
     for (int i = 0; i < 32; ++i) key[i] = (uint8_t)(i * 7 + 1);
-    for (int i = 0; i < 16; ++i) { nh[i] = (uint8_t)(0xA0 + i); nc[i] = (uint8_t)(0x10 + i); }
-    AmReloadAuth auth;
-    am_reload_auth_init(&auth, key);
-    AmPatchEnvelope pe;
-    AmMeasureEnvelope me;
-    uint8_t hmac[32];
-    size_t rl;
+    for (int i = 0; i < 16; ++i) { nh[i] = (uint8_t)(0xA0 + i); nc[i] = (uint8_t)(0x10 + i); nh2[i] = (uint8_t)(0x55 ^ i); }
+    AmReloadAuth auth; am_reload_auth_init(&auth, key);
+    AmPatchEnvelope pe; AmMeasureEnvelope me;
     uint8_t *req = mk_reload_req(key, nh, nc, 1, v2, (uint32_t)l2, &rl);
-    /* no open challenge */
     CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
-    /* prebody cap */
     uint32_t bl = 0;
-    CHECK_EQ(am_reload_check_prebody(req, AM_RELOAD_REQ_HDR, &bl), AM_OK);
-    CHECK_EQ(bl, l2);
-    {
-        uint8_t h2[AM_RELOAD_REQ_HDR];
-        memcpy(h2, req, sizeof(h2));
-        am_wr_u32(h2 + 24, AM_BC_MAX_BYTES + 1U);
-        CHECK_EQ(am_reload_check_prebody(h2, sizeof(h2), &bl), AM_ERR_INVALID);
-        CHECK_EQ(am_reload_check_prebody(h2, 20, &bl), AM_ERR_INVALID);
-    }
-    /* authenticated reload with identical schema: direct decode, state kept */
-    uint32_t ce = am_app_committed_code_epoch(app), ve = am_app_committed_view_epoch(app);
-    uint32_t next_ve = app->next_view_epoch;
+    CHECK_EQ(am_reload_check_prebody(req, AM_RELOAD_REQ_HDR, &bl), AM_OK); CHECK_EQ(bl, l2);
+    uint8_t h2[AM_RELOAD_REQ_HDR]; memcpy(h2, req, sizeof(h2)); am_wr_u32(h2 + 24, AM_BC_MAX_BYTES + 1U);
+    CHECK_EQ(am_reload_check_prebody(h2, sizeof(h2), &bl), AM_ERR_INVALID);
+    CHECK_EQ(am_reload_check_prebody(h2, 20, &bl), AM_ERR_INVALID);
+
+    uint32_t ce = am_app_committed_code_epoch(app), ve = am_app_committed_view_epoch(app), next_ve = app->next_view_epoch;
     am_reload_challenge(&auth, nh);
-    Ev vp;
-    ev_begin(&vp, 0, 0, 0);
-    ev_viewport(&vp, 16, 1600, 1600, 2);
+    Ev vp; ev_begin(&vp, 0, 0, 0); ev_viewport(&vp, 16, 1600, 1600, 2);
     int rc = am_app_hot_reload_authenticated(app, &auth, req, rl, vp.buf, vp.len, &pe, &me, hmac);
     CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
     CHECK(test_verify_host_mac(key, nh, nc, 1, rc, hmac));
-    CHECK(!test_verify_host_mac(key, nh, nc, 1, AM_OK, hmac));
-    CHECK(!test_verify_host_mac(key, nh, nc, 2, rc, hmac));
-    CHECK_EQ(pe.code_epoch, ce + 1);
-    CHECK_EQ(pe.measure_env_gen, 2);
+    CHECK(!test_verify_host_mac(key, nh, nc, 1, AM_OK, hmac)); CHECK(!test_verify_host_mac(key, nh, nc, 2, rc, hmac));
+    CHECK_EQ(pe.code_epoch, ce + 1); CHECK_EQ(pe.measure_env_gen, 2);
     REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
-    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET);
-    CHECK_EQ(g_patch.epoch, next_ve);
-    CHECK_EQ(g_patch.seq, 1);
-    CHECK_EQ(am_app_committed_code_epoch(app), ce); /* not before commit */
+    CHECK(g_patch.flags & AMBP_FLAG_FULL_RESET); CHECK_EQ(g_patch.epoch, next_ve); CHECK_EQ(g_patch.seq, 1);
+    CHECK_EQ(am_app_committed_code_epoch(app), ce);
     REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    CHECK_EQ(am_app_committed_code_epoch(app), ce + 1);
-    CHECK(am_app_committed_view_epoch(app) > ve);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 5);
-    CHECK(find_node(app, AM_VIEW_BOX, 1005) != NULL);
+    CHECK_EQ(am_app_committed_code_epoch(app), ce + 1); CHECK(am_app_committed_view_epoch(app) > ve);
+    CHECK_EQ(am_val_to_i59(app->committed_state), 5); CHECK(find_node(app, AM_VIEW_BOX, 1005) != NULL);
     CHECK_EQ(app->committed_measure_env_gen, 2);
-    REQUIRE(counter_tap(app) == AM_OK);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 6);
-    /* replay of the same request (same nonce, same seq) -> AM_ERR_RELOAD_SEQ */
+    REQUIRE(counter_tap(app) == AM_OK); CHECK_EQ(am_val_to_i59(app->committed_state), 6);
+
+    /* Replay, stale nonce, bad MAC, wrong key, truncated request */
     am_reload_challenge(&auth, nh);
     CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_RELOAD_SEQ);
-    CHECK(!auth.challenge_open);
-    free(req);
-    /* replay of an old seq with a correct MAC under a new nonce -> AM_ERR_RELOAD_SEQ */
-    uint8_t nh2[16];
-    for (int i = 0; i < 16; ++i) nh2[i] = (uint8_t)(0x55 ^ i);
-    am_reload_challenge(&auth, nh2);
-    req = mk_reload_req(key, nh2, nc, 1, v1, (uint32_t)l1, &rl);
-    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_RELOAD_SEQ);
-    free(req);
-    /* stale nonce: MAC computed for nh but challenge is nh2 -> AM_ERR_AUTH */
-    am_reload_challenge(&auth, nh2);
-    req = mk_reload_req(key, nh, nc, 9, v1, (uint32_t)l1, &rl);
-    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
-    free(req);
-    /* bad MAC / wrong key / tampered body */
-    am_reload_challenge(&auth, nh2);
+    CHECK(!auth.challenge_open); free(req);
+    am_reload_challenge(&auth, nh2); req = mk_reload_req(key, nh2, nc, 1, v1, (uint32_t)l1, &rl);
+    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_RELOAD_SEQ); free(req);
+    am_reload_challenge(&auth, nh2); req = mk_reload_req(key, nh, nc, 9, v1, (uint32_t)l1, &rl);
+    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH); free(req);
+
     req = mk_reload_req(key, nh2, nc, 2, v3, (uint32_t)l3, &rl);
-    req[30] ^= 1;
-    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
-    req[30] ^= 1;
-    req[rl - 40] ^= 1;
-    am_reload_challenge(&auth, nh2);
-    CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
-    req[rl - 40] ^= 1;
-    {
-        uint8_t k2[32];
-        memcpy(k2, key, 32);
-        k2[0] ^= 0x80;
-        size_t rl2;
-        uint8_t *bad = mk_reload_req(k2, nh2, nc, 2, v3, (uint32_t)l3, &rl2);
-        am_reload_challenge(&auth, nh2);
-        CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, bad, rl2, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
-        free(bad);
-        am_reload_challenge(&auth, nh2);
-        CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl - 1, NULL, 0, &pe, &me, hmac), AM_ERR_INVALID);
+    const size_t flip_pos[2] = { 30U, rl - 40U };
+    for (int i = 0; i < 2; ++i) {
+        req[flip_pos[i]] ^= 1; am_reload_challenge(&auth, nh2);
+        CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH);
+        req[flip_pos[i]] ^= 1;
     }
-    CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 6);
-    /* schema change without migrate -> SCHEMA_MISMATCH, committed untouched */
+    uint8_t k2[32]; memcpy(k2, key, 32); k2[0] ^= 0x80; size_t rl2;
+    uint8_t *bad = mk_reload_req(k2, nh2, nc, 2, v3, (uint32_t)l3, &rl2);
+    am_reload_challenge(&auth, nh2); CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, bad, rl2, NULL, 0, &pe, &me, hmac), AM_ERR_AUTH); free(bad);
+    am_reload_challenge(&auth, nh2); CHECK_EQ(am_app_hot_reload_authenticated(app, &auth, req, rl - 1, NULL, 0, &pe, &me, hmac), AM_ERR_INVALID);
+    CHECK_EQ(app->turn_state, AM_TURN_IDLE); CHECK_EQ(am_val_to_i59(app->committed_state), 6);
+
     uint32_t ce2 = am_app_committed_code_epoch(app);
     CHECK_EQ(am_app_hot_reload(app, v4, l4, NULL, 0, &pe, &me), AM_ERR_SCHEMA_MISMATCH);
-    CHECK_EQ(am_app_committed_code_epoch(app), ce2);
-    CHECK(!app->code[1U - app->code_active].loaded);
-    CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-    REQUIRE(counter_tap(app) == AM_OK);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 7);
-    /* invalid AMBC rejected before any staging */
-    {
-        uint8_t *t = (uint8_t *)malloc(l3);
-        memcpy(t, v3, l3);
-        t[l3 - 1] ^= 1;
-        CHECK_EQ(am_app_hot_reload(app, t, l3, NULL, 0, &pe, &me), AM_ERR_VERIFY);
-        free(t);
-    }
-    /* migration with schema change: S{n = 10 * old, h = old schema hex} */
+    CHECK_EQ(am_app_committed_code_epoch(app), ce2); CHECK(!app->code[1U - app->code_active].loaded); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+    REQUIRE(counter_tap(app) == AM_OK); CHECK_EQ(am_val_to_i59(app->committed_state), 7);
+    uint8_t *t = (uint8_t *)malloc(l3); memcpy(t, v3, l3); t[l3 - 1] ^= 1;
+    CHECK_EQ(am_app_hot_reload(app, t, l3, NULL, 0, &pe, &me), AM_ERR_VERIFY); free(t);
+
     uint64_t old_hash = app->code[app->code_active].schema_hash;
     am_reload_challenge(&auth, nh2);
     rc = am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac);
-    CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
-    CHECK(test_verify_host_mac(key, nh2, nc, 2, rc, hmac));
-    /* abort first: nothing published, old code keeps running */
+    CHECK_EQ(rc, AM_STATUS_PATCH_PENDING); CHECK(test_verify_host_mac(key, nh2, nc, 2, rc, hmac));
     REQUIRE(am_app_abort(app, pe.pending_token, AM_ABORT_VALIDATION) == AM_OK);
-    CHECK_EQ(am_app_committed_code_epoch(app), ce2);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 7);
-    REQUIRE(counter_tap(app) == AM_OK);
-    CHECK_EQ(am_val_to_i59(app->committed_state), 8);
+    CHECK_EQ(am_app_committed_code_epoch(app), ce2); CHECK_EQ(am_val_to_i59(app->committed_state), 7);
+    REQUIRE(counter_tap(app) == AM_OK); CHECK_EQ(am_val_to_i59(app->committed_state), 8);
     CHECK_EQ(am_app_hot_reload(app, v3, l3, NULL, 0, &pe, &me), AM_STATUS_PATCH_PENDING);
-    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-    CHECK_EQ(am_app_committed_code_epoch(app), ce2 + 1);
-    {
-        AmStructObj *so = (AmStructObj *)am_val_obj(&app->ctx, app->committed_state, AM_TAG_STRUCT);
-        CHECK(so != NULL);
-        if (so != NULL) {
-            CHECK_EQ(so->type_tag, am_struct_tag(1, 0));
-            CHECK_EQ(am_val_to_i59(am_struct_fields(so)[0]), 80);
-            char hex[17];
-            snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)old_hash);
-            const uint8_t *hb = NULL;
-            uint32_t hl = 0;
-            CHECK(am_val_get_str(&app->ctx, am_struct_fields(so)[1], &hb, &hl) && hl == 16 &&
-                  memcmp(hb, hex, 16) == 0);
-            /* migrated strings live in the committed nursery, not the retired code arena */
-            CHECK(am_arena_contains(&app->nursery[app->state_active], hb, 1) ||
-                  am_arena_contains(&app->old_gen[app->old_active], hb, 1));
-        }
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); CHECK_EQ(am_app_committed_code_epoch(app), ce2 + 1);
+
+    AmStructObj *so = (AmStructObj *)am_val_obj(&app->ctx, app->committed_state, AM_TAG_STRUCT); CHECK(so != NULL);
+    if (so != NULL) {
+        CHECK_EQ(so->type_tag, am_struct_tag(1, 0)); CHECK_EQ(am_val_to_i59(am_struct_fields(so)[0]), 80);
+        char hex[17]; snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)old_hash);
+        const uint8_t *hb = NULL; uint32_t hl = 0;
+        CHECK(am_val_get_str(&app->ctx, am_struct_fields(so)[1], &hb, &hl) && hl == 16 && memcmp(hb, hex, 16) == 0);
+        CHECK(am_arena_contains(&app->nursery[app->state_active], hb, 1) || am_arena_contains(&app->old_gen[app->old_active], hb, 1));
     }
-    CHECK(find_node(app, AM_VIEW_BOX, 80) != NULL);
-    REQUIRE(counter_tap(app) == AM_OK);
-    {
-        AmStructObj *so = (AmStructObj *)am_val_obj(&app->ctx, app->committed_state, AM_TAG_STRUCT);
-        CHECK(so != NULL && am_val_to_i59(am_struct_fields(so)[0]) == 81);
-    }
-    free(req);
-    am_app_destroy(app);
-    free(v1); free(v2); free(v3); free(v4);
+    CHECK(find_node(app, AM_VIEW_BOX, 80) != NULL); REQUIRE(counter_tap(app) == AM_OK);
+    so = (AmStructObj *)am_val_obj(&app->ctx, app->committed_state, AM_TAG_STRUCT);
+    CHECK(so != NULL && am_val_to_i59(am_struct_fields(so)[0]) == 81);
+    free(req); am_app_destroy(app); free(v1); free(v2); free(v3); free(v4);
 }
 
 /* ========================================================================= */
@@ -3786,172 +3104,90 @@ static const uint8_t DESC_LIST_OPT[] = {
     4, 0, 'S', 'o', 'm', 'e', 1, 0, 2, 4, 8, 0, 0
 };
 
+static void test_r15_amst_and_async(void) {
+    size_t len; uint8_t *bc = app_echo(&len);
+    AmApp *app = mk_app(0, bc, len); am_turn_begin(app, AM_TK_STEP);
+    AmExecCtx *ctx = &app->ctx; int err = 0; AmVal lst = AM_NIL;
+    for (uint32_t i = 0; i < 2100U; ++i) {
+        AmVal fv[1] = { am_val_from_i59((int64_t)i) };
+        AmVal o = (i % 3U == 0U) ? am_rt_mk_struct(ctx, am_struct_tag(1, 0), NULL, 0, &err)
+                                 : am_rt_mk_struct(ctx, am_struct_tag(1, 1), fv, 1, &err);
+        REQUIRE(err == 0); lst = am_rt_mk_pair(ctx, o, lst, &err); REQUIRE(err == 0);
+    }
+    static uint8_t amst[1 << 17], shortbuf[256]; uint32_t al = 0;
+    ctx->work = AM_MAX_WORK_UNITS;
+    CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), amst, sizeof(amst), &al), AM_OK);
+    size_t mark = app->frame.used; AmVal back = AM_NIL, gen = AM_NIL;
+    ctx->work = AM_MAX_WORK_UNITS;
+    CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back), AM_OK);
+    CHECK(am_rt_val_eq(ctx, back, lst, &err) && err == 0); CHECK(app->frame.used - mark < (size_t)(512U * 1024U));
+    ctx->work = AM_MAX_WORK_UNITS; CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, &gen), AM_OK);
+    uint32_t vo = 20U + (uint32_t)sizeof(DESC_LIST_OPT); memcpy(shortbuf, amst, vo);
+    shortbuf[vo] = 4; am_wr_u32(shortbuf + vo + 1, 50);
+    CHECK_EQ(am_amst_decode_direct(ctx, shortbuf, vo + 5U, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back), AM_ERR_INVALID);
+    CHECK_EQ(am_amst_decode_amstval(ctx, shortbuf, vo + 5U, &gen), AM_ERR_INVALID);
+    am_turn_rollback(app); am_app_destroy(app); free(bc);
+
+    bc = app_keys(&len, AM_CAP_LOG | AM_CAP_TIMER); app = mk_app(AM_CAP_LOG | AM_CAP_TIMER, bc, len);
+    bootstrap(app, 16, 1600, 1600, 1);
+    uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
+    Ev e; AmPatchEnvelope pe; AmMeasureEnvelope me;
+    ev_sync(&e, app, 0); ev_ui(&e, AM_EV_TOGGLE, root, 3, 0, 1, am_app_committed_view_epoch(app));
+    REQUIRE(step_commit(app, &e) == AM_OK); REQUIRE(app->pending_async_count == 1U);
+    uint32_t tid = app->pending_async[0].id, ce = am_app_committed_code_epoch(app);
+    CHECK_EQ(am_app_ack_effects(app), AM_OK);
+
+    ev_sync(&e, app, 0); ev_async(&e, AM_EV_TIMER, tid + 77U, ce); ev_async(&e, AM_EV_EFFECT_RESULT, tid, ce);
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING); CHECK_EQ(pe.consumed_count, 0);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); CHECK_EQ(app->pending_async_count, 1);
+
+    ev_sync(&e, app, 0); ev_async(&e, AM_EV_TIMER, tid, ce); ev_async(&e, AM_EV_TIMER, tid, ce);
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING); CHECK_EQ(pe.consumed_count, 1);
+    CHECK(pe.consumed_async[0].kind == AM_EV_TIMER && pe.consumed_async[0].id == tid);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK); CHECK_EQ(app->pending_async_count, 0);
+
+    ev_sync(&e, app, 0); ev_async(&e, AM_EV_TIMER, tid, ce);
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING); CHECK_EQ(pe.consumed_count, 0);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0); ev_async(&e, AM_EV_TIMER, tid, ce);
+    CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID);
+    ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0); ev_async(&e, AM_EV_EFFECT_RESULT, 999U, ce);
+    CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+    am_app_destroy(app); free(bc);
+}
+
 static void test_r15_core(void) {
-    /* H-1: VIEWPORT insets share the q4 size envelope at decode... */
-    {
-        uint8_t buf[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE];
-        AmEvHdr hdr;
-        AmEvRec recs[1];
-        AmEvRec r;
-        const int32_t tops[4] = { AM_Q4_COORD_MAX + 1, 0, INT32_MAX, AM_Q4_COORD_MAX };
-        const int32_t bots[4] = { 0, AM_Q4_COORD_MAX + 1, INT32_MAX, AM_Q4_COORD_MAX };
-        const int want[4] = { AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_OK };
-        for (int i = 0; i < 4; ++i) {
-            memset(&r, 0, sizeof(r));
-            r.kind = AM_EV_VIEWPORT;
-            r.arg0 = 16;
-            r.arg1 = 320 * 16;
-            r.arg2 = 640 * 16;
-            r.arg3 = tops[i];
-            r.arg4 = bots[i];
-            r.aux_seq = 1;
-            int n = am_amev_write_header(buf, sizeof(buf), 0, 0, 0, 1);
-            REQUIRE(am_amev_write_record(buf + n, sizeof(buf) - (size_t)n, &r) > 0);
-            CHECK_EQ(am_amev_decode(buf, sizeof(buf), &hdr, recs, 1), want[i]);
-        }
-        /* ...and at direct admission. */
-        size_t len;
-        uint8_t *bc = app_echo(&len);
-        AmApp *app = mk_app(0, bc, len);
-        am_turn_begin(app, AM_TK_STEP);
-        memset(&r, 0, sizeof(r));
-        r.kind = AM_EV_VIEWPORT;
-        r.arg0 = 16;
-        r.arg3 = INT32_MAX;
-        r.aux_seq = 2;
-        CHECK_EQ(am_viewport_admit(app, &r), AM_ERR_INVALID);
-        am_turn_rollback(app);
-        /* Layout fails closed (no int32 overflow, no out-of-range root frame)
-         * when a viewport outside the envelope was planted behind admission. */
-        bootstrap(app, 16, 320 * 16, 640 * 16, 1);
-        AmViewport saved = app->committed_vp;
-        app->committed_vp.h = 0;
-        app->committed_vp.safe_top = INT32_MAX;
-        app->committed_vp.safe_bot = INT32_MAX;
-        Ev e;
-        AmPatchEnvelope pe;
-        ev_sync(&e, app, 0);
-        CHECK_EQ(step(app, &e, &pe), AM_ERR_INVALID);
-        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-        app->committed_vp = saved;
-        ev_sync(&e, app, 0);
-        CHECK_EQ(step_commit(app, &e), AM_OK);
-        /* M-6: update() sees arg1/arg4 as raw u32 bits (0xFFFFFFFE + 0xFFFFFFFD). */
-        uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
-        memset(&r, 0, sizeof(r));
-        r.kind = AM_EV_TAP;
-        r.target_node_id = root;
-        r.handler_id = 1;
-        r.arg1 = -2;
-        r.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app));
-        r.arg4 = -3;
-        ev_sync(&e, app, 0);
-        ev_add(&e, &r);
-        CHECK_EQ(step_commit(app, &e), AM_OK);
-        int64_t got = 0;
-        CHECK(am_val_get_i64(app->committed_state, &got));
-        CHECK_EQ(got, INT64_C(4294967294) + INT64_C(4294967293));
-        am_app_destroy(app);
-        free(bc);
+    uint8_t buf[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE]; AmEvHdr hdr; AmEvRec recs[1], r;
+    const int32_t tops[4] = { AM_Q4_COORD_MAX + 1, 0, INT32_MAX, AM_Q4_COORD_MAX };
+    const int32_t bots[4] = { 0, AM_Q4_COORD_MAX + 1, INT32_MAX, AM_Q4_COORD_MAX };
+    const int want[4] = { AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_OK };
+    for (int i = 0; i < 4; ++i) {
+        memset(&r, 0, sizeof(r)); r.kind = AM_EV_VIEWPORT; r.arg0 = 16; r.arg1 = 320 * 16;
+        r.arg2 = 640 * 16; r.arg3 = tops[i]; r.arg4 = bots[i]; r.aux_seq = 1;
+        int n = am_amev_write_header(buf, sizeof(buf), 0, 0, 0, 1);
+        REQUIRE(am_amev_write_record(buf + n, sizeof(buf) - (size_t)n, &r) > 0);
+        CHECK_EQ(am_amev_decode(buf, sizeof(buf), &hdr, recs, 1), want[i]);
     }
-    /* H-6: 2,100 small ADTs decode within the 4 MiB frame arena (the old
-     * fixed 255-slot field scratch needed ~4.3 MB), both directly and as
-     * generic AmstVal; an element count beyond the remaining input is
-     * rejected before any scratch is sized from it. */
-    {
-        size_t len;
-        uint8_t *bc = app_echo(&len);
-        AmApp *app = mk_app(0, bc, len);
-        am_turn_begin(app, AM_TK_STEP);
-        AmExecCtx *ctx = &app->ctx;
-        int err = 0;
-        AmVal lst = AM_NIL;
-        for (uint32_t i = 0; i < 2100U; ++i) {
-            AmVal fv[1] = { am_val_from_i59((int64_t)i) };
-            AmVal o = (i % 3U == 0U) ? am_rt_mk_struct(ctx, am_struct_tag(1, 0), NULL, 0, &err)
-                                     : am_rt_mk_struct(ctx, am_struct_tag(1, 1), fv, 1, &err);
-            REQUIRE(err == 0);
-            lst = am_rt_mk_pair(ctx, o, lst, &err);
-            REQUIRE(err == 0);
-        }
-        static uint8_t amst[1 << 17];
-        uint32_t al = 0;
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), amst, sizeof(amst), &al),
-                 AM_OK);
-        size_t mark = app->frame.used;
-        AmVal back = AM_NIL;
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back), AM_OK);
-        CHECK(am_rt_val_eq(ctx, back, lst, &err) && err == 0);
-        CHECK(app->frame.used - mark < (size_t)(512U * 1024U));
-        AmVal gen = AM_NIL;
-        ctx->work = AM_MAX_WORK_UNITS;
-        CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, &gen), AM_OK);
-        /* LIST header claiming 50 elements with no element bytes left. */
-        uint32_t vo = 20U + (uint32_t)sizeof(DESC_LIST_OPT);
-        static uint8_t shortbuf[256];
-        memcpy(shortbuf, amst, vo);
-        shortbuf[vo] = 4; /* AMST_TAG_LIST */
-        am_wr_u32(shortbuf + vo + 1, 50);
-        CHECK_EQ(am_amst_decode_direct(ctx, shortbuf, vo + 5U, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back),
-                 AM_ERR_INVALID);
-        CHECK_EQ(am_amst_decode_amstval(ctx, shortbuf, vo + 5U, &gen), AM_ERR_INVALID);
-        am_turn_rollback(app);
-        am_app_destroy(app);
-        free(bc);
-    }
-    /* H-8: only issued, still-pending completions run update(). */
-    {
-        size_t len;
-        uint8_t *bc = app_keys(&len, AM_CAP_LOG | AM_CAP_TIMER);
-        AmApp *app = mk_app(AM_CAP_LOG | AM_CAP_TIMER, bc, len);
-        bootstrap(app, 16, 1600, 1600, 1);
-        uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
-        Ev e;
-        AmPatchEnvelope pe;
-        AmMeasureEnvelope me;
-        ev_sync(&e, app, 0);
-        ev_ui(&e, AM_EV_TOGGLE, root, 3, 0, 1, am_app_committed_view_epoch(app));
-        REQUIRE(step_commit(app, &e) == AM_OK);
-        REQUIRE(app->pending_async_count == 1U);
-        uint32_t tid = app->pending_async[0].id;
-        CHECK_EQ(am_app_ack_effects(app), AM_OK);
-        uint32_t ce = am_app_committed_code_epoch(app);
-        /* never-issued timer id and a wrong-kind completion: no receipt */
-        ev_sync(&e, app, 0);
-        ev_async(&e, AM_EV_TIMER, tid + 77U, ce);
-        ev_async(&e, AM_EV_EFFECT_RESULT, tid, ce);
-        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(pe.consumed_count, 0);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        CHECK_EQ(app->pending_async_count, 1);
-        /* the issued completion is consumed once; its replay in the same batch is dropped */
-        ev_sync(&e, app, 0);
-        ev_async(&e, AM_EV_TIMER, tid, ce);
-        ev_async(&e, AM_EV_TIMER, tid, ce);
-        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(pe.consumed_count, 1);
-        CHECK(pe.consumed_async[0].kind == AM_EV_TIMER && pe.consumed_async[0].id == tid);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        CHECK_EQ(app->pending_async_count, 0);
-        /* a later replay is dropped too */
-        ev_sync(&e, app, 0);
-        ev_async(&e, AM_EV_TIMER, tid, ce);
-        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(pe.consumed_count, 0);
-        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
-        /* quarantine has nothing to retire for consumed or unissued ids */
-        ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0);
-        ev_async(&e, AM_EV_TIMER, tid, ce);
-        CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID);
-        ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0);
-        ev_async(&e, AM_EV_EFFECT_RESULT, 999U, ce);
-        CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID);
-        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
-        am_app_destroy(app);
-        free(bc);
-    }
+    size_t len; uint8_t *bc = app_echo(&len); AmApp *app = mk_app(0, bc, len);
+    am_turn_begin(app, AM_TK_STEP); memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT; r.arg0 = 16; r.arg3 = INT32_MAX; r.aux_seq = 2;
+    CHECK_EQ(am_viewport_admit(app, &r), AM_ERR_INVALID); am_turn_rollback(app);
+
+    bootstrap(app, 16, 320 * 16, 640 * 16, 1);
+    AmViewport saved = app->committed_vp;
+    app->committed_vp.h = 0; app->committed_vp.safe_top = INT32_MAX; app->committed_vp.safe_bot = INT32_MAX;
+    Ev e; AmPatchEnvelope pe; ev_sync(&e, app, 0);
+    CHECK_EQ(step(app, &e, &pe), AM_ERR_INVALID); CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+    app->committed_vp = saved; ev_sync(&e, app, 0); CHECK_EQ(step_commit(app, &e), AM_OK);
+
+    uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
+    memset(&r, 0, sizeof(r)); r.kind = AM_EV_TAP; r.target_node_id = root; r.handler_id = 1;
+    r.arg1 = -2; r.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app)); r.arg4 = -3;
+    ev_sync(&e, app, 0); ev_add(&e, &r); CHECK_EQ(step_commit(app, &e), AM_OK);
+    int64_t got = 0; CHECK(am_val_get_i64(app->committed_state, &got));
+    CHECK_EQ(got, INT64_C(4294967294) + INT64_C(4294967293));
+    am_app_destroy(app); free(bc);
+    test_r15_amst_and_async();
 }
 
 /* TICK: State = I59. TAP(handler 1): state + 1 and a TIMER effect; any other
@@ -4380,599 +3616,274 @@ static void test_w21c_scroll_and_vp_commit(void) {
 }
 
 static void ev_scroll_lazy(Ev *e, uint32_t nid, int64_t y, uint32_t ep, uint32_t gen, uint32_t sseq) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = AM_EV_SCROLL;
-    r.target_node_id = nid;
-    r.arg0 = y;
-    r.arg1 = 1600;
-    r.arg3 = am_u32_to_i32(ep);
-    r.arg4 = am_u32_to_i32(gen);
-    r.aux_seq = sseq;
-    ev_add(e, &r);
+    ev_scroll_lazy_h(e, nid, 0, y, ep, gen, sseq);
+}
+
+static void scroll_parity_step(AmApp *af, AmApp *ar, uint32_t nid, uint32_t hid, int64_t y,
+                               int32_t vel, uint32_t sseq, int64_t ref_tap_arg0, int want_fast,
+                               bool commit_both, AmPatchEnvelope *out_pf) {
+    Ev e; AmPatchEnvelope pf, pr;
+    AmEvRec r; memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_SCROLL; r.target_node_id = nid; r.handler_id = hid;
+    r.arg0 = y; r.arg1 = 1600; r.arg2 = vel; r.aux_seq = sseq;
+    r.arg3 = am_u32_to_i32(am_app_committed_view_epoch(af));
+    ev_sync(&e, af, 0); ev_add(&e, &r);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    if (want_fast >= 0) CHECK_EQ(af->turn.fast_scroll_state, (uint8_t)want_fast);
+    r.arg3 = am_u32_to_i32(am_app_committed_view_epoch(ar));
+    ev_sync(&e, ar, 0); ev_add(&e, &r);
+    ev_ui(&e, AM_EV_TAP, 1, 1, ref_tap_arg0, 0, am_app_committed_view_epoch(ar));
+    REQUIRE(step(ar, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(ar->turn.fast_scroll_state, 1U);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    if (out_pf != NULL) *out_pf = pf;
+    if (commit_both) {
+        REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK);
+        REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
+    }
 }
 
 static void test_intra_window_scroll_fast_path(void) {
-    size_t len;
-    uint8_t *bc = app_lazy(&len, true);
-    /* app_fast uses the intra-window scroll fast path; app_ref pairs each
-     * scroll with a no-op bound TAP (arg0=1600 keeps identical frame height)
-     * so run_update() forces the full view+layout+reconcile slow path. */
-    AmApp *app_fast = mk_app(0, bc, len);
-    AmApp *app_ref  = mk_app(0, bc, len);
-    Ev e;
-    AmPatchEnvelope pf, pr;
+    size_t len; uint8_t *bc = app_lazy(&len, true);
+    AmApp *af = mk_app(0, bc, len), *ar = mk_app(0, bc, len);
+    Ev e; AmPatchEnvelope pf, pr;
+    ev_begin(&e, 0, 0, 0); ev_viewport(&e, 16, 1600, 16000, 1);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(step(ar, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
 
-    /* Boot both apps identically on a 1600x16000 viewport (list node_id=2,
-     * list_id=42, total=1000, item_h=160, h=1600, base_ov=2 -> [0, 12)). */
-    ev_begin(&e, 0, 0, 0);
-    ev_viewport(&e, 16, 1600, 16000, 1);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(step(app_ref,  &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-
-    /* 1. Zero-change scroll at y=0 (already committed at 0) -> 0-op patch, fast path hit. */
     uint32_t sseq = 1;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 2, 0, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    CHECK_EQ(pf.committed_scroll_ack_count, 1U);
-    CHECK_EQ(pf.committed_scroll_acks[0].sample_seq, sseq);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 2, 0, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(parse_patch(&pf, &g_patch) == AM_OK);
-    CHECK_EQ(g_patch.n, 0U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    scroll_parity_step(af, ar, 2, 0, 0, 0, sseq, 1600, 2, true, &pf);
+    CHECK_EQ(pf.committed_scroll_ack_count, 1U); CHECK_EQ(pf.committed_scroll_acks[0].sample_seq, sseq);
+    REQUIRE(parse_patch(&pf, &g_patch) == AM_OK); CHECK_EQ(g_patch.n, 0U);
 
-    /* 2a. Transition y=0 -> 16 q4 widens partial bottom visibility [0, 12) -> [0, 13):
-     * fast path MUST bail to slow path and match ref byte-for-byte. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 2, 16, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 0U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 2, 16, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    scroll_parity_step(af, ar, 2, 0, 16, 0, ++sseq, 1600, 0, true, &pf);
 
-    /* 2b. Sub-row intra-window scroll sequence (48..159 q4 inside row 0 -> window
-     * [0, 13) stays unchanged): every frame hits fast path & matches slow path
-     * byte-for-byte on AMBP wire bytes + scroll_acks. */
     static const int64_t intra_ys[] = { 48, 96, 144, 159 };
-    for (size_t i = 0; i < sizeof(intra_ys) / sizeof(intra_ys[0]); ++i) {
-        sseq += 1U;
-        ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-        ev_scroll_lazy(&e, 2, intra_ys[i], am_app_committed_view_epoch(app_fast), 0, sseq);
-        REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-        ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-        ev_scroll_lazy(&e, 2, intra_ys[i], am_app_committed_view_epoch(app_ref), 0, sseq);
-        ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-        REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
-        CHECK_EQ(pf.patch_len, pr.patch_len);
-        CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-        REQUIRE(parse_patch(&pf, &g_patch) == AM_OK);
-        CHECK_EQ(g_patch.n, 1U);
+    for (size_t i = 0; i < 4U; ++i) {
+        scroll_parity_step(af, ar, 2, 0, intra_ys[i], 0, ++sseq, 1600, 2, true, &pf);
+        REQUIRE(parse_patch(&pf, &g_patch) == AM_OK); CHECK_EQ(g_patch.n, 1U);
         const AmBpOp *lw = patch_find(&g_patch, AM_BP_LIST_WINDOW, 2);
         CHECK(lw != NULL && lw->restore == intra_ys[i] && lw->first == 0 && lw->end == 13 && lw->scroll_gen == 0);
-        REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-        REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
     }
 
-    /* 3. Abort rollback after staging a fast-scroll frame leaves committed tree
-     * untouched so re-submitting the exact same sample_seq succeeds cleanly. */
-    uint32_t pre_seq = am_app_committed_frame_seq(app_fast);
-    uint32_t try_sseq = sseq + 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), pre_seq);
-    ev_scroll_lazy(&e, 2, 120, am_app_committed_view_epoch(app_fast), 0, try_sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    REQUIRE(am_app_abort(app_fast, pf.pending_token, AM_ABORT_VALIDATION) == AM_OK);
-    CHECK_EQ(am_app_committed_frame_seq(app_fast), pre_seq);
-    /* Committed tree still holds eff_scroll == 159 and last_sample_seq == sseq. */
-    const AmTNode *lnode = &am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[1];
-    CHECK_EQ(lnode->kind, AM_VIEW_LAZY_LIST);
-    CHECK_EQ(lnode->eff_scroll, 159);
-    CHECK_EQ(lnode->last_sample_seq, sseq);
-    /* Re-submitting try_sseq now commits cleanly. */
+    uint32_t pre_seq = am_app_committed_frame_seq(af), try_sseq = sseq + 1U;
+    ev_begin(&e, 0, am_app_committed_view_epoch(af), pre_seq);
+    ev_scroll_lazy(&e, 2, 120, am_app_committed_view_epoch(af), 0, try_sseq);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 2U);
+    REQUIRE(am_app_abort(af, pf.pending_token, AM_ABORT_VALIDATION) == AM_OK);
+    CHECK_EQ(am_app_committed_frame_seq(af), pre_seq);
+    const AmTNode *lnode = &am_tree_nodes(af->tree_buf[af->tree_active])[1];
+    CHECK_EQ(lnode->kind, AM_VIEW_LAZY_LIST); CHECK_EQ(lnode->eff_scroll, 159); CHECK_EQ(lnode->last_sample_seq, sseq);
     sseq = try_sseq;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 2, 120, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 2, 120, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-
-    /* 4. Window boundary crossing (scroll to bottom max_scroll = 158400 -> [988, 1000)):
-     * fast path bails cleanly to slow path and matches ref byte-for-byte. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 2, 158400, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 0U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 2, 158400, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-
-    /* 5. Positive overscroll past max_scroll (200000 > 158400): stays in window
-     * [988, 1000), bumps scroll_gen 0 -> 1, resets last_sample_seq = 0. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 2, 200000, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 2, 200000, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    scroll_parity_step(af, ar, 2, 0, 120, 0, sseq, 1600, 2, true, &pf);
+    scroll_parity_step(af, ar, 2, 0, 158400, 0, ++sseq, 1600, 0, true, &pf);
+    scroll_parity_step(af, ar, 2, 0, 200000, 0, ++sseq, 1600, 2, true, &pf);
     REQUIRE(parse_patch(&pf, &g_patch) == AM_OK);
     const AmBpOp *lw_ov = patch_find(&g_patch, AM_BP_LIST_WINDOW, 2);
     CHECK(lw_ov != NULL && lw_ov->restore == 158400 && lw_ov->scroll_gen == 1U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[1].scroll_gen, 1U);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[1].last_sample_seq, 0U);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[1].scroll_gen, 1U);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[1].last_sample_seq, 0U);
 
-    /* 6. Recovery reset after fast-scroll commits preserves updated scroll offset. */
-    REQUIRE(am_app_emit_recovery_reset(app_fast, &pf) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(am_app_emit_recovery_reset(app_ref,  &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-
-    am_app_destroy(app_fast);
-    am_app_destroy(app_ref);
-    free(bc);
+    REQUIRE(am_app_emit_recovery_reset(af, &pf) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(am_app_emit_recovery_reset(ar, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
+    am_app_destroy(af); am_app_destroy(ar); free(bc);
 }
 
-static void ev_scroll_lazy_h(Ev *e, uint32_t nid, uint32_t hid, int64_t y,
-                             uint32_t ep, uint32_t gen, uint32_t sseq) {
-    AmEvRec r;
-    memset(&r, 0, sizeof(r));
-    r.kind = AM_EV_SCROLL;
-    r.target_node_id = nid;
-    r.handler_id = hid;
-    r.arg0 = y;
-    r.arg1 = 1600;
-    r.arg3 = am_u32_to_i32(ep);
-    r.arg4 = am_u32_to_i32(gen);
-    r.aux_seq = sseq;
-    ev_add(e, &r);
+static void test_bound_scroll_sv_noop(void) {
+    Bc *b = bc_new(); bc_desc(b, DESC_I59, sizeof(DESC_I59));
+    BFn *f = bc_fn(b, 0, 1, &b->e_init); ld(b, f, 0, 8000); ret(f, 0);
+    BFn *u = bc_fn(b, 2, 8, &b->e_update);
+    sget(u, 2, 1, 1); ld(b, u, 3, 1); op3(u, AM_OP_CMP_EQ, 4, 2, 3); uint32_t j = jif(u, 4);
+    sget(u, 5, 1, 2); nil(u, 6); cons(u, 7, 5); ret(u, 7); here(u, j); emit_update_identity(u);
+    BFn *v = bc_fn(b, 1, 64, &b->e_view);
+    ld(b, v, 30, AM_VIEW_BOX); ld(b, v, 31, 1); nil(v, 32); nil(v, 33); nil(v, 34);
+    style(b, v, 35, 40, STYLE_DEFAULT, 0); vnode(v, 37, 30, 6); mkvec(v, 24, 37, 1);
+    style(b, v, 25, 40, STYLE_DEFAULT, -1); ld(b, v, 20, AM_VIEW_SCROLL_VIEW); ld(b, v, 21, 0); nil(v, 22);
+    pair_ii(b, v, 26, 10, AM_EV_TAP, 1); pair_ii(b, v, 27, 12, AM_EV_SCROLL, 7);
+    mkvec(v, 23, 26, 2); vnode(v, 29, 20, 6); ret(v, 29);
+    size_t slen = 0; uint8_t *sbc = bc_build(b, &slen); bc_free(b);
+    AmApp *sf = mk_app(0, sbc, slen), *sr = mk_app(0, sbc, slen);
+    bootstrap(sf, 16, 1600, 1600, 1); bootstrap(sr, 16, 1600, 1600, 1);
+    scroll_parity_step(sf, sr, 1, 7, 320, 0, 1, 8000, 3, true, NULL);
+    am_app_destroy(sf); am_app_destroy(sr); free(sbc);
 }
 
-/* Verify run_update() preserves fast_scroll_state when a bound AM_EV_SCROLL
- * handler leaves state unchanged and emits zero effects, while still falling
- * back to the full pipeline on state mutations, emitted effects, or mixed
- * batches containing another non-scroll event. */
 static void test_bound_scroll_noop_fast_path(void) {
-    size_t len;
-    uint8_t *bc = app_lazy_bound_scroll(&len);
-    AmApp *app_fast = mk_app(AM_CAP_LOG, bc, len);
-    AmApp *app_ref  = mk_app(AM_CAP_LOG, bc, len);
-    Ev e;
-    AmPatchEnvelope pf, pr;
+    size_t len; uint8_t *bc = app_lazy_bound_scroll(&len);
+    AmApp *af = mk_app(AM_CAP_LOG, bc, len), *ar = mk_app(AM_CAP_LOG, bc, len);
+    Ev e; AmPatchEnvelope pf, pr;
+    bootstrap(af, 16, 1600, 16000, 1); bootstrap(ar, 16, 1600, 16000, 1);
 
-    ev_begin(&e, 0, 0, 0);
-    ev_viewport(&e, 16, 1600, 16000, 1);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(step(app_ref,  &e, &pr) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-
-    /* Prime to y=16 so window widens [0, 12) -> [0, 13) before sub-row checks. */
     uint32_t sseq = 1;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 16, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy_h(&e, 2, 7, 16, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    scroll_parity_step(af, ar, 2, 7, 16, 0, sseq, 1600, -1, true, NULL);
+    scroll_parity_step(af, ar, 2, 7, 64, 0, ++sseq, 1600, 2, true, NULL);
 
-    /* 1. Bound AM_EV_SCROLL returning unchanged state + 0 effects hits fast path (2U) byte-exact. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 64, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy_h(&e, 2, 7, 64, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    /* Mixed batch [TAP, SCROLL] -> 1U */
+    ev_sync(&e, af, 0); ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(af));
+    ev_scroll_lazy_h(&e, 2, 7, 80, am_app_committed_view_epoch(af), 0, ++sseq);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 1U);
+    ev_sync(&e, ar, 0); ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(ar));
+    ev_scroll_lazy_h(&e, 2, 7, 80, am_app_committed_view_epoch(ar), 0, sseq);
+    REQUIRE(step(ar, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
 
-    /* 2. Mixed batch [TAP (no-op), bound SCROLL (no-op)]: prev_fast=1U stays blocked (1U). */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 80, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 1U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    ev_scroll_lazy_h(&e, 2, 7, 80, am_app_committed_view_epoch(app_ref), 0, sseq);
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    /* Multi no-op bound SCROLL coalesces at 2U */
+    ev_sync(&e, af, 0); ev_scroll_lazy_h(&e, 2, 7, 70, am_app_committed_view_epoch(af), 0, ++sseq);
+    ev_scroll_lazy_h(&e, 2, 7, 84, am_app_committed_view_epoch(af), 0, sseq + 1U);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(af->turn.fast_scroll_state, 2U); CHECK_EQ(pf.committed_scroll_ack_count, 2U);
+    ev_sync(&e, ar, 0); ev_scroll_lazy_h(&e, 2, 7, 70, am_app_committed_view_epoch(ar), 0, sseq);
+    ev_scroll_lazy_h(&e, 2, 7, 84, am_app_committed_view_epoch(ar), 0, sseq + 1U);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(ar));
+    REQUIRE(step(ar, &e, &pr) == AM_STATUS_PATCH_PENDING); CHECK_EQ(ar->turn.fast_scroll_state, 1U);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
+    sseq++;
 
-    /* 2b. Multiple no-op bound AM_EV_SCROLL events in one batch hit fast path (2U)
-     *     with coalesced offset and 2 scroll acks; reverse mixed order [SCROLL, TAP] bails (1U). */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 70, am_app_committed_view_epoch(app_fast), 0, sseq);
-    ev_scroll_lazy_h(&e, 2, 7, 84, am_app_committed_view_epoch(app_fast), 0, sseq + 1U);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 2U);
-    CHECK_EQ(pf.committed_scroll_ack_count, 2U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy_h(&e, 2, 7, 70, am_app_committed_view_epoch(app_ref), 0, sseq);
-    ev_scroll_lazy_h(&e, 2, 7, 84, am_app_committed_view_epoch(app_ref), 0, sseq + 1U);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    sseq += 1U;
-
-    /* 2c. Velocity bucket transitions (arg2): 0 -> 256 bails (0U); 256 -> 256 & 256 -> -256
-     *     hit fast path (2U); -256 -> 512 & AM_Q4_COORD_MIN bail (0U) byte-exact;
-     *     out-of-range INT32_MIN fails closed with AM_ERR_INVALID. */
-    {
-        const int32_t vels[5] = { 256, 256, -256, 512, AM_Q4_COORD_MIN };
-        const uint8_t want_fast[5] = { 0U, 2U, 2U, 0U, 0U };
-        for (int vi = 0; vi < 5; ++vi) {
-            sseq += 1U;
-            AmEvRec rv;
-            memset(&rv, 0, sizeof(rv));
-            rv.kind = AM_EV_SCROLL;
-            rv.target_node_id = 2;
-            rv.handler_id = 7;
-            rv.arg0 = 88 + vi;
-            rv.arg1 = 1600;
-            rv.arg2 = vels[vi];
-            rv.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app_fast));
-            rv.arg4 = 0;
-            rv.aux_seq = sseq;
-            ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-            ev_add(&e, &rv);
-            REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-            CHECK_EQ(app_fast->turn.fast_scroll_state, want_fast[vi]);
-
-            rv.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app_ref));
-            ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-            ev_add(&e, &rv);
-            ev_ui(&e, AM_EV_TAP, 1, 1, 1600, 0, am_app_committed_view_epoch(app_ref));
-            REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-            CHECK_EQ(pf.patch_len, pr.patch_len);
-            CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-            REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-            REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-            CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[1].velocity, vels[vi]);
-        }
-        AmEvRec badv;
-        memset(&badv, 0, sizeof(badv));
-        badv.kind = AM_EV_SCROLL;
-        badv.target_node_id = 2;
-        badv.handler_id = 7;
-        badv.arg0 = 96;
-        badv.arg1 = 1600;
-        badv.arg2 = INT32_MIN;
-        badv.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app_fast));
-        badv.arg4 = 0;
-        badv.aux_seq = sseq + 1U;
-        ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-        ev_add(&e, &badv);
-        CHECK_EQ(step(app_fast, &e, &pf), AM_ERR_INVALID);
+    static const int32_t vels[5] = { 256, 256, -256, 512, AM_Q4_COORD_MIN };
+    static const int wf[5] = { 0, 2, 2, 0, 0 };
+    for (int vi = 0; vi < 5; ++vi) {
+        scroll_parity_step(af, ar, 2, 7, 88 + vi, vels[vi], ++sseq, 1600, wf[vi], true, NULL);
+        CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[1].velocity, vels[vi]);
     }
+    AmEvRec badv; memset(&badv, 0, sizeof(badv));
+    badv.kind = AM_EV_SCROLL; badv.target_node_id = 2; badv.handler_id = 7; badv.arg0 = 96;
+    badv.arg1 = 1600; badv.arg2 = INT32_MIN; badv.arg3 = am_u32_to_i32(am_app_committed_view_epoch(af));
+    badv.aux_seq = sseq + 1U; ev_sync(&e, af, 0); ev_add(&e, &badv);
+    CHECK_EQ(step(af, &e, &pf), AM_ERR_INVALID);
 
-    /* 3. Bound AM_EV_SCROLL emitting AM_EFF_LOG (y=122) keeps state unchanged but MUST bail (1U). */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 122, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 1U);
-    CHECK_EQ(app_fast->turn.effect_count, 1U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    const uint8_t *eb = NULL;
-    uint32_t el = 0;
-    REQUIRE(am_app_read_effects(app_fast, &eb, &el) == AM_OK);
-    CHECK(el > 0U);
-    REQUIRE(am_app_ack_effects(app_fast) == AM_OK);
+    /* Effect emit (y=122) -> bail 1U */
+    ev_sync(&e, af, 0); ev_scroll_lazy_h(&e, 2, 7, 122, am_app_committed_view_epoch(af), 0, ++sseq);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(af->turn.fast_scroll_state, 1U); CHECK_EQ(af->turn.effect_count, 1U);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK);
+    const uint8_t *eb = NULL; uint32_t el = 0;
+    REQUIRE(am_app_read_effects(af, &eb, &el) == AM_OK); CHECK(el > 0U);
+    REQUIRE(am_app_ack_effects(af) == AM_OK);
 
-    /* 4. Same-batch mutate-then-revert ([SCROLL(111 -> 1760), SCROLL(133 -> 1600)]):
-     *    even though final state equals initial 1600, intermediate mutation sets fast_scroll_state=1U
-     *    so prev_fast=1U stays blocked. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 111, am_app_committed_view_epoch(app_fast), 0, sseq);
-    ev_scroll_lazy_h(&e, 2, 7, 133, am_app_committed_view_epoch(app_fast), 0, sseq + 1U);
-    sseq += 1U;
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 1U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    CHECK_EQ(am_val_to_i59(app_fast->committed_state), 1600);
+    /* Mutate-then-revert + direct state mutation -> bail 1U */
+    ev_sync(&e, af, 0); ev_scroll_lazy_h(&e, 2, 7, 111, am_app_committed_view_epoch(af), 0, ++sseq);
+    ev_scroll_lazy_h(&e, 2, 7, 133, am_app_committed_view_epoch(af), 0, ++sseq);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 1U);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); CHECK_EQ(am_val_to_i59(af->committed_state), 1600);
 
-    /* 5. Bound AM_EV_SCROLL mutating state (y=111 -> state=1760) MUST bail (1U) and commit new height. */
-    sseq += 1U;
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy_h(&e, 2, 7, 111, am_app_committed_view_epoch(app_fast), 0, sseq);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 1U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    CHECK_EQ(am_val_to_i59(app_fast->committed_state), 1760);
+    ev_sync(&e, af, 0); ev_scroll_lazy_h(&e, 2, 7, 111, am_app_committed_view_epoch(af), 0, ++sseq);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 1U);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); CHECK_EQ(am_val_to_i59(af->committed_state), 1760);
 
-    am_app_destroy(app_fast);
-    am_app_destroy(app_ref);
-    free(bc);
-
-    /* 6. Bound AM_EV_SCROLL no-op on AM_VIEW_SCROLL_VIEW hits fast_scroll_state == 3U byte-exact. */
-    {
-        Bc *b = bc_new();
-        bc_desc(b, DESC_I59, sizeof(DESC_I59));
-        uint16_t fi, fu, fv;
-        BFn *f = bc_fn(b, 0, 1, &fi);
-        ld(b, f, 0, 8000);
-        ret(f, 0);
-        BFn *u = bc_fn(b, 2, 8, &fu);
-        sget(u, 2, 1, 1);
-        ld(b, u, 3, 1);
-        op3(u, AM_OP_CMP_EQ, 4, 2, 3);
-        uint32_t j = jif(u, 4);
-        sget(u, 5, 1, 2);
-        nil(u, 6);
-        cons(u, 7, 5);
-        ret(u, 7);
-        here(u, j);
-        emit_update_identity(u);
-        BFn *v = bc_fn(b, 1, 64, &fv);
-        ld(b, v, 30, AM_VIEW_BOX);
-        ld(b, v, 31, 1);
-        nil(v, 32);
-        nil(v, 33);
-        nil(v, 34);
-        style(b, v, 35, 40, STYLE_DEFAULT, 0);
-        vnode(v, 37, 30, 6);
-        mkvec(v, 24, 37, 1);
-        style(b, v, 25, 40, STYLE_DEFAULT, -1);
-        ld(b, v, 20, AM_VIEW_SCROLL_VIEW);
-        ld(b, v, 21, 0);
-        nil(v, 22);
-        pair_ii(b, v, 26, 10, AM_EV_TAP, 1);
-        pair_ii(b, v, 27, 12, AM_EV_SCROLL, 7);
-        mkvec(v, 23, 26, 2);
-        vnode(v, 29, 20, 6);
-        ret(v, 29);
-        b->e_init = fi;
-        b->e_update = fu;
-        b->e_view = fv;
-        size_t slen = 0;
-        uint8_t *sbc = bc_build(b, &slen);
-        bc_free(b);
-        AmApp *sf = mk_app(0, sbc, slen);
-        AmApp *sr = mk_app(0, sbc, slen);
-        ev_begin(&e, 0, 0, 0);
-        ev_viewport(&e, 16, 1600, 1600, 1);
-        REQUIRE(step_commit(sf, &e) == AM_OK);
-        REQUIRE(step_commit(sr, &e) == AM_OK);
-        ev_sync(&e, sf, 0);
-        ev_scroll_lazy_h(&e, 1, 7, 320, am_app_committed_view_epoch(sf), 0, 1);
-        REQUIRE(step(sf, &e, &pf) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(sf->turn.fast_scroll_state, 3U);
-        ev_sync(&e, sr, 0);
-        ev_scroll_lazy_h(&e, 1, 7, 320, am_app_committed_view_epoch(sr), 0, 1);
-        ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(sr));
-        REQUIRE(step(sr, &e, &pr) == AM_STATUS_PATCH_PENDING);
-        CHECK_EQ(sr->turn.fast_scroll_state, 1U);
-        CHECK_EQ(pf.patch_len, pr.patch_len);
-        CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-        REQUIRE(am_app_commit(sf, pf.pending_token) == AM_OK);
-        REQUIRE(am_app_commit(sr, pr.pending_token) == AM_OK);
-        am_app_destroy(sf);
-        am_app_destroy(sr);
-        free(sbc);
-    }
+    am_app_destroy(af); am_app_destroy(ar); free(bc);
+    test_bound_scroll_sv_noop();
 }
 
-/* Round R1: verify AM_VIEW_SCROLL_VIEW 120 Hz intra-frame scroll fast path
- * (fast_scroll_state == 3) matches the full pipeline byte-for-byte on normal
- * scrolls, abort rollback, coalesced multi-event batches, <0 & >max_scroll
- * clamping, bound-handler bailout, and recovery reset OP_SCROLL_RESTORE. */
 static void test_scroll_view_fast_path(void) {
-    size_t len;
-    uint8_t *bc = app_scroll(&len);
-    AmApp *app_fast = mk_app(0, bc, len);
-    AmApp *app_ref  = mk_app(0, bc, len);
-    Ev e;
-    AmPatchEnvelope pf, pr;
+    size_t len; uint8_t *bc = app_scroll(&len);
+    AmApp *af = mk_app(0, bc, len), *ar = mk_app(0, bc, len);
+    Ev e; AmPatchEnvelope pf, pr;
+    bootstrap(af, 16, 1600, 1600, 1); bootstrap(ar, 16, 1600, 1600, 1);
+    ev_sync(&e, af, 0); ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(af)); REQUIRE(step_commit(af, &e) == AM_OK);
+    ev_sync(&e, ar, 0); ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(ar)); REQUIRE(step_commit(ar, &e) == AM_OK);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].max_scroll, 6480);
 
-    /* Boot both to content_h = 8080 (pad_t=32 + child_h=8000 + pad_b=48), vp_h=1600 -> max_scroll=6480. */
-    ev_begin(&e, 0, 0, 0);
-    ev_viewport(&e, 16, 1600, 1600, 1);
-    REQUIRE(step_commit(app_fast, &e) == AM_OK);
-    REQUIRE(step_commit(app_ref,  &e) == AM_OK);
-    ev_sync(&e, app_fast, 0);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_fast));
-    REQUIRE(step_commit(app_fast, &e) == AM_OK);
-    ev_sync(&e, app_ref, 0);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step_commit(app_ref, &e) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].max_scroll, 6480);
-
-    /* 1. Normal smooth scroll y=1200 -> fast_scroll_state == 3U, 0-op 20B AMBP byte-exact vs ref. */
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_fast), 0, 1);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    scroll_parity_step(af, ar, 1, 0, 1200, 0, 1, 8000, 3, false, &pf);
     CHECK_EQ(pf.patch_len, AM_AMBP_HDR_SIZE);
+    REQUIRE(am_app_abort(af, pf.pending_token, AM_ABORT_VALIDATION) == AM_OK);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 0);
+    ev_sync(&e, af, 0); ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(af), 0, 1);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 3U);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(ar, ar->turn.token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 1200);
 
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_ref), 0, 1);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref)); /* same state, forces slow path */
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    ev_sync(&e, af, 0); ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(af), 0, 2);
+    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(af), 0, 3);
+    REQUIRE(step(af, &e, &pf) == AM_STATUS_PATCH_PENDING); CHECK_EQ(af->turn.fast_scroll_state, 3U);
+    ev_sync(&e, ar, 0); ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(ar), 0, 2);
+    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(ar), 0, 3);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(ar));
+    REQUIRE(step(ar, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 2450);
 
-    /* 2. Abort rollback: aborting staged fast_scroll_state == 3U leaves committed eff_scroll untouched (0). */
-    REQUIRE(am_app_abort(app_fast, pf.pending_token, AM_ABORT_VALIDATION) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 0);
+    ev_sync(&e, af, 0); ev_scroll_lazy(&e, 1, -500, am_app_committed_view_epoch(af), 0, 4);
+    CHECK_EQ(step(af, &e, &pf), AM_ERR_INVALID);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 2450);
 
-    /* Re-run y=1200 and commit both. */
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_fast), 0, 1);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 1200);
+    scroll_parity_step(af, ar, 1, 0, 0, 0, 4, 8000, 3, true, NULL);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 0);
+    scroll_parity_step(af, ar, 1, 0, 99999, 0, 5, 8000, 3, true, NULL);
+    CHECK_EQ(am_tree_nodes(af->tree_buf[af->tree_active])[0].eff_scroll, 6480);
 
-    /* 3. Coalesced multi-scroll batch on same ScrollView (y=2000 then y=2450 -> last offset wins, state 3U). */
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(app_fast), 0, 2);
-    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(app_fast), 0, 3);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(app_ref), 0, 2);
-    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(app_ref), 0, 3);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 2450);
-
-    /* 4. Negative scroll_y fails closed with AM_ERR_INVALID; y=0 clamps to 0 and y=99999 clamps to 6480. */
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, -500, am_app_committed_view_epoch(app_fast), 0, 4);
-    CHECK_EQ(step(app_fast, &e, &pf), AM_ERR_INVALID);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 2450);
-
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, 0, am_app_committed_view_epoch(app_fast), 0, 4);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 1, 0, am_app_committed_view_epoch(app_ref), 0, 4);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 0);
-
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
-    ev_scroll_lazy(&e, 1, 99999, am_app_committed_view_epoch(app_fast), 0, 5);
-    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
-    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
-    ev_scroll_lazy(&e, 1, 99999, am_app_committed_view_epoch(app_ref), 0, 5);
-    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
-    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
-    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 6480);
-
-    /* 5. Recovery reset after fast-scroll commits restores exact committed eff_scroll=6480 via OP_SCROLL_RESTORE. */
-    REQUIRE(am_app_emit_recovery_reset(app_fast, &pf) == AM_STATUS_PATCH_PENDING);
-    REQUIRE(am_app_emit_recovery_reset(app_ref,  &pr) == AM_STATUS_PATCH_PENDING);
-    CHECK_EQ(pf.patch_len, pr.patch_len);
-    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_emit_recovery_reset(af, &pf) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(am_app_emit_recovery_reset(ar, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len); CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
     REQUIRE(parse_patch(&pf, &g_patch) == AM_OK);
     const AmBpOp *sr = patch_find(&g_patch, AM_BP_SCROLL_RESTORE, 1);
     CHECK(sr != NULL && sr->restore == 6480);
-    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
-    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(af, pf.pending_token) == AM_OK); REQUIRE(am_app_commit(ar, pr.pending_token) == AM_OK);
+    am_app_destroy(af); am_app_destroy(ar); free(bc);
+}
 
-    am_app_destroy(app_fast);
-    am_app_destroy(app_ref);
-    free(bc);
+static void test_w23c_regressions(void) {
+    uint8_t mem[4096]; AmArena ar = { mem, sizeof(mem), 0, 1 };
+    AmExecCtx ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.arena = &ar; ctx.spaces[0] = &ar; ctx.nspaces = 1; ctx.fuel = 1000; ctx.work = 1000;
+    AmVal args[2] = { am_val_from_i59(((int64_t)1 << 32) + AM_VIEW_TEXT), am_val_from_i59(1) };
+    int err = 0; AmVal vn = am_rt_mk_vnode(&ctx, args, 2, &err);
+    CHECK_EQ(err, AM_ERR_INVALID); CHECK_EQ(vn, AM_NIL);
+
+    AmApp *app = am_app_create(0); REQUIRE(app != NULL);
+    AmCodeSlot *slot = &app->code[0]; slot->loaded = true;
+    uint8_t bad_bc[AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES]; memset(bad_bc, 0xAB, sizeof(bad_bc));
+    CHECK(am_vm_load_slot(app, slot, bad_bc, sizeof(bad_bc)) != AM_OK); CHECK(!slot->loaded);
+
+    AmExecCtx lctx; memset(&lctx, 0, sizeof(lctx)); am_arena_reset(&app->frame);
+    lctx.arena = &app->frame; lctx.spaces[0] = &app->frame; lctx.nspaces = 1; lctx.fuel = 10000; lctx.work = 10000;
+    int e1 = 0; AmVal cf[17], sf[17];
+    for (int k = 0; k < 17; k++) { cf[k] = am_val_from_i59(STYLE_DEFAULT[k]); sf[k] = am_val_from_i59(STYLE_DEFAULT[k]); }
+    cf[0] = am_val_from_i59(160); cf[1] = am_val_from_i59(AM_PHYS_SCROLL_MAX_PX * 16);
+    sf[0] = am_val_from_i59(160); sf[1] = am_val_from_i59(1600); sf[10] = am_val_from_i59(AM_Q4_COORD_MAX);
+    AmVal cs = am_rt_mk_vec(&lctx, cf, 17, &e1), svs = am_rt_mk_vec(&lctx, sf, 17, &e1);
+    REQUIRE(e1 == 0 && cs != AM_NIL && svs != AM_NIL);
+    AmVal c_args[6] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(2), AM_NIL, AM_NIL, AM_NIL, cs };
+    AmVal child = am_rt_mk_vnode(&lctx, c_args, 6, &e1); REQUIRE(e1 == 0 && child != AM_NIL);
+    AmVal kids = am_rt_mk_vec(&lctx, &child, 1, &e1); REQUIRE(e1 == 0 && kids != AM_NIL);
+    AmVal sv_args[6] = { am_val_from_i59(AM_VIEW_SCROLL_VIEW), am_val_from_i59(1), AM_NIL, AM_NIL, kids, svs };
+    AmVal sv = am_rt_mk_vnode(&lctx, sv_args, 6, &e1); REQUIRE(e1 == 0 && sv != AM_NIL);
+    app->turn.vp.scale = AM_SCALE_Q4_MIN; app->turn.vp.w = 1600; app->turn.vp.h = 1600;
+    app->turn.view_root = sv; app->turn.frame_mark = app->frame.used;
+    app->turn.fuel_mark = 10000; app->turn.work_mark = 10000; app->ctx = lctx;
+    CHECK_EQ(am_layout_run(app), AM_OK);
+    am_app_destroy(app);
 }
 
 int main(void) {
     printf("am_app_required_bytes = %zu\n", am_app_required_bytes());
-    test_lis_kernel();
-    printf("[ok] lis kernel\n");
-    test_lis_pipeline();
-    printf("[ok] lis pipeline\n");
-    test_flex();
-    printf("[ok] flex\n");
-    test_scroll_view();
-    test_scroll_view_fast_path();
+    test_lis_kernel(); printf("[ok] lis kernel\n");
+    test_lis_pipeline(); printf("[ok] lis pipeline\n");
+    test_flex(); printf("[ok] flex\n");
+    test_scroll_view(); test_scroll_view_fast_path();
     printf("[ok] scroll view (+ 120 Hz intra-frame scroll fast path)\n");
-    test_lazy_kernel();
-    test_lazy_pipeline();
-    test_intra_window_scroll_fast_path();
-    test_bound_scroll_noop_fast_path();
+    test_lazy_kernel(); test_lazy_pipeline();
+    test_intra_window_scroll_fast_path(); test_bound_scroll_noop_fast_path();
     printf("[ok] lazy list (+ intra-window scroll fast path)\n");
-    test_gc();
-    printf("[ok] gc compaction\n");
-    test_recovery();
-    printf("[ok] recovery\n");
-    test_verifier();
-    printf("[ok] verifier\n");
-    test_vm();
-    printf("[ok] vm\n");
-    test_measure();
-    printf("[ok] measure\n");
-    test_text_field();
-    printf("[ok] text field\n");
-    test_effects_quarantine();
-    printf("[ok] effects + quarantine\n");
-    test_hot_reload();
-    printf("[ok] hot reload\n");
-    test_threads();
-    printf("[ok] threads\n");
-    test_amev();
-    printf("[ok] amev/amef/ammr codecs\n");
-    test_in_buffer();
-    printf("[ok] caller-owned slab determinism\n");
+    test_gc(); printf("[ok] gc compaction\n");
+    test_recovery(); printf("[ok] recovery\n");
+    test_verifier(); printf("[ok] verifier\n");
+    test_vm(); printf("[ok] vm\n");
+    test_measure(); printf("[ok] measure\n");
+    test_text_field(); printf("[ok] text field\n");
+    test_effects_quarantine(); printf("[ok] effects + quarantine\n");
+    test_hot_reload(); printf("[ok] hot reload\n");
+    test_threads(); printf("[ok] threads\n");
+    test_amev(); printf("[ok] amev/amef/ammr codecs\n");
+    test_in_buffer(); printf("[ok] caller-owned slab determinism\n");
     test_r15_core();
     printf("[ok] R15 regressions: viewport envelope, AMST scratch, async admission, u32 event slots\n");
     test_r15_same_batch_async();
@@ -4987,88 +3898,8 @@ int main(void) {
     printf("[ok] VNode peek-path capacity, header and NULL-arena commit guards\n");
     test_w21c_scroll_and_vp_commit();
     printf("[ok] Wave 21C AM_EV_SCROLL range validation & unconditional viewport env commit\n");
-    /* Wave 23C Neon audit regressions:
-     * 1. am_rt_mk_vnode rejects kind >= 2^32 (prevents uint32_t truncation to AM_VIEW_TEXT).
-     * 2. am_vm_load_slot invalidates slot->loaded on verification failure over a previously loaded slot. */
-    {
-        uint8_t mem[4096];
-        AmArena ar = { mem, sizeof(mem), 0, 1 };
-        AmExecCtx ctx;
-        memset(&ctx, 0, sizeof(ctx));
-        ctx.arena = &ar;
-        ctx.spaces[0] = &ar;
-        ctx.nspaces = 1;
-        ctx.fuel = 1000;
-        ctx.work = 1000;
-        AmVal args[2] = { am_val_from_i59(((int64_t)1 << 32) + AM_VIEW_TEXT), am_val_from_i59(1) };
-        int err = 0;
-        AmVal vn = am_rt_mk_vnode(&ctx, args, 2, &err);
-        CHECK_EQ(err, AM_ERR_INVALID);
-        CHECK_EQ(vn, AM_NIL);
-
-        AmApp *app = am_app_create(0);
-        REQUIRE(app != NULL);
-        AmCodeSlot *slot = &app->code[0];
-        slot->loaded = true;
-        uint8_t bad_bc[AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES];
-        memset(bad_bc, 0xAB, sizeof(bad_bc));
-        int lrc = am_vm_load_slot(app, slot, bad_bc, sizeof(bad_bc));
-        CHECK(lrc != AM_OK);
-        CHECK(!slot->loaded);
-
-        /* Neon #4: SCROLL_VIEW with single child ending at exact AM_Q4_COORD_MAX and gap_q4 > 0
-         * must succeed without spurious trailing-gap AM_ERR_OVERFLOW. */
-        {
-            AmExecCtx lctx;
-            memset(&lctx, 0, sizeof(lctx));
-            am_arena_reset(&app->frame);
-            lctx.arena = &app->frame; lctx.spaces[0] = &app->frame; lctx.nspaces = 1;
-            lctx.fuel = 10000; lctx.work = 10000;
-            int e1 = 0;
-            AmVal cf[17];
-            for (int k = 0; k < 17; k++) cf[k] = am_val_from_i59(0);
-            cf[0] = am_val_from_i59(160);             /* w_q4 */
-            cf[1] = am_val_from_i59(AM_PHYS_SCROLL_MAX_PX * 16); /* exact max valid scroll content height at 1x */
-            cf[3] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_w_q4 */
-            cf[5] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_h_q4 */
-            cf[12] = am_val_from_i59(1);              /* flex_shrink */
-            cf[13] = am_val_from_i59(-1);             /* flex_basis */
-            cf[16] = am_val_from_i59(255);            /* align_self = auto */
-            AmVal child_style = am_rt_mk_vec(&lctx, cf, 17, &e1);
-            REQUIRE(e1 == 0 && child_style != AM_NIL);
-            AmVal c_args[6] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(2), AM_NIL, AM_NIL, AM_NIL, child_style };
-            AmVal child = am_rt_mk_vnode(&lctx, c_args, 6, &e1);
-            REQUIRE(e1 == 0 && child != AM_NIL);
-            AmVal kids = am_rt_mk_vec(&lctx, &child, 1, &e1);
-            REQUIRE(e1 == 0 && kids != AM_NIL);
-            AmVal sf[17];
-            for (int k = 0; k < 17; k++) sf[k] = am_val_from_i59(0);
-            sf[0] = am_val_from_i59(160);
-            sf[1] = am_val_from_i59(1600);
-            sf[3] = am_val_from_i59(AM_Q4_COORD_MAX);
-            sf[5] = am_val_from_i59(AM_Q4_COORD_MAX);
-            sf[10] = am_val_from_i59(AM_Q4_COORD_MAX); /* large gap_q4 that would overflow if added after last child */
-            sf[12] = am_val_from_i59(1);
-            sf[13] = am_val_from_i59(-1);
-            sf[16] = am_val_from_i59(255);
-            AmVal sv_style = am_rt_mk_vec(&lctx, sf, 17, &e1);
-            REQUIRE(e1 == 0 && sv_style != AM_NIL);
-            AmVal sv_args[6] = { am_val_from_i59(AM_VIEW_SCROLL_VIEW), am_val_from_i59(1), AM_NIL, AM_NIL, kids, sv_style };
-            AmVal sv = am_rt_mk_vnode(&lctx, sv_args, 6, &e1);
-            REQUIRE(e1 == 0 && sv != AM_NIL);
-            app->turn.vp.scale = AM_SCALE_Q4_MIN; /* 1x scale => content == AM_PHYS_SCROLL_MAX_PX * 16 */
-            app->turn.vp.w = 1600; app->turn.vp.h = 1600;
-            app->turn.view_root = sv;
-            app->turn.frame_mark = app->frame.used;
-            app->turn.fuel_mark = 10000;
-            app->turn.work_mark = 10000;
-            app->ctx = lctx;
-            int lay_rc = am_layout_run(app);
-            CHECK_EQ(lay_rc, AM_OK);
-        }
-        am_app_destroy(app);
-    }
+    test_w23c_regressions();
     printf("[ok] Wave 23C am_rt_mk_vnode kind upper-bound, am_vm_load_slot invalidation & SCROLL_VIEW trailing-gap fix\n");
-    printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+    printf("%s: %llu checks, %d failures\n", g_fail ? "FAIL" : "PASS", (unsigned long long)g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
