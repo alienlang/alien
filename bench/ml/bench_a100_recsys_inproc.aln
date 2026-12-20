@@ -118,7 +118,11 @@
 ;; Detects PTX target arch ('sm_90 for sm_90+ else 'sm_80) from INFO.
 (def- detect-arch! ((ctx g/FfiGpuCtx)) -> sym (!ffi)
   (let ((info (ok "INFO" (g/ffi-gpu-cmd ctx "INFO"))))
-    (if (or (fx>= (string-find info "cc=9." 0) 0) (fx>= (string-find info "cc=10." 0) 0))
+    (if (or (fx>= (string-find info "sm_arch=sm_90" 0) 0)
+            (fx>= (string-find info "sm_arch=sm_100" 0) 0)
+            (fx>= (string-find info "sm_arch=sm_120" 0) 0)
+            (fx>= (string-find info "cc=9." 0) 0)
+            (fx>= (string-find info "cc=10." 0) 0))
       'sm_90
       'sm_80)))
 
@@ -982,6 +986,7 @@
 (def- run-families! ((ctx g/FfiGpuCtx) (fams (list str)) (warm i64) (wins i64)
                      (km i64) (ks i64) (pdir str)) -> (list str) (!io !fs !ffi)
   (let* ((arch (detect-arch! ctx))
+         (_pa (print (cat "  [bench_a100_recsys_inproc] detected arch=" (str arch))))
          (_tf (ok "no-tf32" (g/ffi-gpu-cmd ctx "SET_TF32 0")))
          (r1 (if (run-fam-p fams "dlrm")
                (list (bench-dlrm-infer! ctx 'f32 warm wins km pdir)
