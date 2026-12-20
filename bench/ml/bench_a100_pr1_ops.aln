@@ -113,15 +113,16 @@
 (def- f64s->strs ((xs (list f64))) -> (list str)
   (if (null xs) nil (cons (f64->str (car xs)) (f64s->strs (cdr xs)))))
 
-;; Formats one cell result as a JSON object string.
-(def- cell-json ((id str) (op str) (dt str) (res (pair f64 (list f64)))) -> str !io
+;; Formats one cell result as a JSON object string (including explicit kernel_backend).
+(def- cell-json ((id str) (op str) (dt str) (backend str) (res (pair f64 (list f64)))) -> str !io
   (let* ((med (car res))
          (ts (cdr res))
          (ts-str (cat "[" (string-join (f64s->strs ts) ", ") "]")))
-    (print (cat "[aln] " id "  " (f64->str med) " ms"))
+    (print (cat "[aln] " id "  " (f64->str med) " ms (backend=" backend ")"))
     (cat "{\"id\": " (sj/encode id)
          ", \"op\": " (sj/encode op)
          ", \"dtype\": " (sj/encode dt)
+         ", \"kernel_backend\": " (sj/encode backend)
          ", \"ms_median\": " (f64->str med)
          ", \"trials_ms\": " ts-str "}")))
 
@@ -129,25 +130,32 @@
 (def- cap-k! ((i i64) (k i64) (f (fn () any (!io !net !try !dyn)))) -> i64 (!io !net !try !dyn)
   (if (fx>= i k) 0 (progn (f) (cap-k! (fx+ i 1) k f))))
 
-;; Cell runner: LT_GEMM_ACC.
-(def- run-lt-acc! ((sess rt/RtSession) (dd str) (id str) (dt str) (eb i64)
+;; Cell runner: LT_GEMM_ACC (dispatches Hopper sm_90a WGMMA K=128 BF16 streaming kernel when eligible).
+(def- run-lt-acc! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (dt str) (eb i64)
                    (m i64) (n i64) (k i64) (ta bool) (tb bool)
                    (wu i64) (rp i64) (tr i64) (cgk i64)) -> str (!io !fs !fs-ro !net !try !dyn)
   (let* ((dir (cat dd "/" id))
          (a (upload-bin! sess (cat dir "/a.bin") dt eb))
          (b (upload-bin! sess (cat dir "/b.bin") dt eb))
          (c (upload-bin! sess (cat dir "/c.bin") dt eb))
-         (d (must (cg/cg-alloc! sess dt (fx* m n)) "d")))
-    (must (lt/lt-gemm-acc-prepare! sess "none" a b c d m n k ta tb 0) "prep")
+         (d (must (cg/cg-alloc! sess dt (fx* m n)) "d"))
+         (use-h90 (and (pr1/pr1-gemm-acc-k128-bf16-sm90a-avail? ctx)
+                       (equal dt "bf16") (fx= k 128) (not ta) tb
+                       (fx= (fxand m 127) 0) (fx= (fxand n 127) 0))))
+    (if (not use-h90)
+      (must (lt/lt-gemm-acc-prepare! sess "none" a b c d m n k ta tb 0) "prep")
+      0)
     (must (rt/rt-sync sess) "ps")
     (must (cg/cg-begin! sess) "cb")
-    (cap-k! 0 cgk (lambda () (must (lt/lt-gemm-acc! sess a b c d m n k ta tb) "acc")))
+    (if use-h90
+      (cap-k! 0 cgk (lambda () (must (pr1/pr1-gemm-acc-k128-bf16-sm90a! sess ctx a b c d m n) "acc90")))
+      (cap-k! 0 cgk (lambda () (must (lt/lt-gemm-acc! sess a b c d m n k ta tb) "acc"))))
     (let* ((gid (must (cg/cg-end! sess) "ce"))
            (res (time-cg! sess gid wu rp tr cgk)))
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess d) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list a b c d))
-      (cell-json id "lt_gemm_acc" dt res))))
+      (cell-json id "lt_gemm_acc" dt (if use-h90 "sm_90a_wgmma" "cublaslt") res))))
 
 ;; Cell runner: dense im2col Conv1D.
 (def- run-conv1d-gemm! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (dt sym) (dts str) (eb i64)
@@ -171,7 +179,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w wp b col ym y))
-      (cell-json id "conv1d" dts res))))
+      (cell-json id "conv1d" dts "sm_80_ptx+cublaslt" res))))
 
 ;; Cell runner: depthwise Conv1D FP32.
 (def- run-conv1d-dw! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -190,7 +198,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b y))
-      (cell-json id "conv1d" "f32" res))))
+      (cell-json id "conv1d" "f32" "sm_80_ptx" res))))
 
 ;; Cell runner: 1D Winograd F(4, 3) strict-IEEE FP32 Conv1D (K=3, s=1, p=1).
 (def- run-conv1d-wino4! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -214,7 +222,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b u v m y))
-      (cell-json id "conv1d" "f32" res))))
+      (cell-json id "conv1d" "f32" "sm_80_ptx+cublaslt" res))))
 
 ;; Cell runner: Conv2D 1x1 BF16.
 (def- run-conv2d-1x1! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -234,7 +242,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b y))
-      (cell-json id "conv2d" "bf16" res))))
+      (cell-json id "conv2d" "bf16" "sm_80_ptx+cublaslt" res))))
 
 ;; Cell runner: direct NCHW 3x3 BF16 Conv2D or ConvTranspose2D.
 (def- run-conv2d-3x3-bf16! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (op str) (transp bool)
@@ -257,7 +265,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b wp y))
-      (cell-json id op "bf16" res))))
+      (cell-json id op "bf16" "sm_80_ptx" res))))
 
 ;; Cell runner: ViT patch Conv2D BF16.
 (def- run-conv2d-patch! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -280,7 +288,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b col ym y))
-      (cell-json id "conv2d" "bf16" res))))
+      (cell-json id "conv2d" "bf16" "sm_80_ptx+cublaslt" res))))
 
 ;; Cell runner: Winograd F(4x4, 3x3) strict-IEEE FP32 Conv2D.
 (def- run-conv2d-wino4! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -302,7 +310,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b u v m y))
-      (cell-json id "conv2d" "f32" res))))
+      (cell-json id "conv2d" "f32" "sm_80_ptx" res))))
 
 ;; Cell runner: FP32 ConvTranspose2D (stride=1) via flipped weights + 2D im2col + cuBLASLt.
 (def- run-convt2d-f32! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -328,7 +336,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b wp col ym y))
-      (cell-json id "conv_transpose2d" "f32" res))))
+      (cell-json id "conv_transpose2d" "f32" "sm_80_ptx+cublaslt" res))))
 
 ;; Cell runner: SDPA (zero-LSE causal BF16 D=64, full D=128, additive-bias BF16 D=64, strict-IEEE FP32 causal D=64).
 (def- run-sdpa! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (dt str) (eb i64)
@@ -350,16 +358,17 @@
            (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
            (must (cg/cg-free! sess gid) "gf")
            (free-all! sess (list q k v bi o))
-           (cell-json id "sdpa" dt res))))
+           (cell-json id "sdpa" dt "sm_80_ptx" res))))
       ((equal mode "full128")
        (must (cg/cg-begin! sess) "cb")
        (cap-k! 0 cgk (lambda () (must (pr1/pr1-sdpa-full-bf16-d128! sess ctx q k v o bs h sq sk sc) "sf128")))
        (let* ((gid (must (cg/cg-end! sess) "ce"))
-              (res (time-cg! sess gid wu rp tr cgk)))
+              (res (time-cg! sess gid wu rp tr cgk))
+              (bk (if (pr1/pr1-sdpa-full-bf16-d128-sm90a-avail? ctx) "sm_90a_wgmma" "sm_80_ptx")))
          (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
          (must (cg/cg-free! sess gid) "gf")
          (free-all! sess (list q k v o))
-         (cell-json id "sdpa" dt res)))
+         (cell-json id "sdpa" dt bk res)))
       ((equal mode "causal64")
        (must (cg/cg-begin! sess) "cb")
        (cap-k! 0 cgk (lambda () (must (pr1/pr1-sdpa-causal-bf16-d64! sess ctx q k v o bs h sq sc) "sc64")))
@@ -368,7 +377,7 @@
          (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
          (must (cg/cg-free! sess gid) "gf")
          (free-all! sess (list q k v o))
-         (cell-json id "sdpa" dt res)))
+         (cell-json id "sdpa" dt "sm_80_ptx" res)))
       (t
        (must (cg/cg-begin! sess) "cb")
        (cap-k! 0 cgk (lambda () (must (pr1/pr1-sdpa-causal-f32-d64! sess ctx q k v o bs h sq sc) "scf32")))
@@ -377,7 +386,7 @@
          (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
          (must (cg/cg-free! sess gid) "gf")
          (free-all! sess (list q k v o))
-         (cell-json id "sdpa" dt res))))))
+         (cell-json id "sdpa" dt "sm_80_ptx" res))))))
 
 ;; Cell runner: Interleaved RoPE.
 (def- run-rope! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (dt sym) (dts str) (eb i64)
@@ -395,7 +404,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x c sn y))
-      (cell-json id "rope_interleaved" dts res))))
+      (cell-json id "rope_interleaved" dts "sm_80_ptx" res))))
 
 ;; Cell runner: Pad-1D or Pad-2D.
 (def- run-pad! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (op str) (dt sym) (dts str) (eb i64)
@@ -416,16 +425,16 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x y))
-      (cell-json id op dts res))))
+      (cell-json id op dts "sm_80_ptx" res))))
 
 ;; Runs all 24 cells and returns the list of per-cell JSON strings.
 (def- run-all-24! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (wu i64) (rp i64) (tr i64) (cgk i64)) -> (list str)
   (!io !fs !fs-ro !net !try !dyn)
   (list
-    (run-lt-acc! sess dd "lt_acc_mlp_bf16"  "bf16" 2 4096 4096 1024 nil t   wu rp tr cgk)
-    (run-lt-acc! sess dd "lt_acc_mlp_f16"   "f16"  2 2048 8192 2048 nil t   wu rp tr cgk)
-    (run-lt-acc! sess dd "lt_acc_lora_bf16" "bf16" 2 4096 4096 128  nil t   wu rp tr cgk)
-    (run-lt-acc! sess dd "lt_acc_grad_f32"  "f32"  4 1024 4096 4096 t   nil wu rp tr cgk)
+    (run-lt-acc! sess ctx dd "lt_acc_mlp_bf16"  "bf16" 2 4096 4096 1024 nil t   wu rp tr cgk)
+    (run-lt-acc! sess ctx dd "lt_acc_mlp_f16"   "f16"  2 2048 8192 2048 nil t   wu rp tr cgk)
+    (run-lt-acc! sess ctx dd "lt_acc_lora_bf16" "bf16" 2 4096 4096 128  nil t   wu rp tr cgk)
+    (run-lt-acc! sess ctx dd "lt_acc_grad_f32"  "f32"  4 1024 4096 4096 t   nil wu rp tr cgk)
     (run-conv1d-gemm! sess ctx dd "conv1d_whisper1_bf16" 'bf16 "bf16" 2 8 80  512 3000 3 1 1 wu rp tr cgk)
     (run-conv1d-gemm! sess ctx dd "conv1d_whisper2_bf16" 'bf16 "bf16" 2 8 512 512 3000 3 2 1 wu rp tr cgk)
     (run-conv1d-dw!   sess ctx dd "conv1d_dw_f32"                       16 512 1500 7 3      wu rp tr cgk)
@@ -505,7 +514,15 @@
                  (t 0)))
          (sess (must (rt/rt-start-device rt-bin "cuda" 0) "start"))
          (_tf32 (must (rt/rt-raw-rpc sess "V1 0 SET_TF32 0") "set-tf32-0"))
+         (info (must (rt/rt-info sess) "info-start"))
+         (sm (map-get-or info "sm_arch" "sm_80"))
+         (is-hopper (or (equal sm "sm_90") (equal sm "sm_90a")))
          (ctx (must (pr1/pr1-ctx-init! sess) "init"))
+         (_hc (if (and is-hopper
+                       (not (and (pr1/pr1-sdpa-full-bf16-d128-sm90a-avail? ctx)
+                                 (pr1/pr1-gemm-acc-k128-bf16-sm90a-avail? ctx))))
+                (error "FATAL: Hopper sm_90a WGMMA PR1 kernels failed to load")
+                0))
          (cells (run-all-24! sess ctx dd wu rp tr cgk))
          (ah-raw (must (rt/rt-raw-rpc sess "V1 999999 INFO") "info")))
     (must (pr1/pr1-ctx-free! ctx) "free-ctx")
