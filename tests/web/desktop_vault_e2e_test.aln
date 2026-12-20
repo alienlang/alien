@@ -1,0 +1,534 @@
+#!/usr/bin/env alien-run
+;;; tests/web/desktop_vault_e2e_test.aln -- Pure-Alien T3-Wasm AlienKey Credential Vault & Blind Agent Auth E2E suite.
+;;; Performs static manifest, budget, gzip9, SHA-256, 0-import Wasm binary ABI, zero-HTML-sink, and FMT-COMPACT UI
+;;; checks directly in Pure Alien, and asserts all 10 live vault/crypto/race/DOM/worker checks via desktop_vault_e2e_shim.mjs (12 total).
+;;; Usage:
+;;;   ALIEN_DESKTOP_DIST=<dir> build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln
+
+(import deflate :as defl)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Raise a descriptive error when cond-ok is false.
+(def- chk ((cond-ok bool) (msg str)) -> bool
+  (if cond-ok t (error (cat "[FAIL] " msg))))
+
+;; True when s is exactly n lowercase hex characters [0-9a-f].
+(def- hex-n-p ((s str) (n i64) (i i64)) -> bool
+  (cond
+    ((not (fx= (len s) n)) nil)
+    ((fx>= i n) t)
+    (t (let ((c (byte s i)))
+         (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+           (hex-n-p s n (fx+ i 1))
+           nil)))))
+
+;; True when s is exactly 6 ASCII decimal digits.
+(def- digits6-p ((s str)) -> bool
+  (and (fx= (len s) 6) (s/digits-p s)))
+
+;; True when JSON string vector contains exact target string.
+(def- vec-has-str ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((equal (str (at xs i)) needle) t)
+    (t (vec-has-str xs needle (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Alien Wasm binary 0-import parser & static JS sink scanner
+;; ---------------------------------------------------------------------------
+
+;; Read an unsigned LEB128 integer at offset p in bytes b with bounds check; returns (val . next-p).
+(def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+  (chk (and (fx< p (len b)) (fx< sh 63)) "truncated or overflow ULEB128 in Wasm binary")
+  (let* ((x (byte b p))
+         (v (fx+ acc (fxshl (fxand x 127) sh))))
+    (if (fx= (fxand x 128) 0)
+      (cons v (fx+ p 1))
+      (read-uleb b (fx+ p 1) (fx+ sh 7) v))))
+
+;; Walk Wasm binary sections from offset p and return the import count from Section 2 (0 if absent).
+(def- wasm-imports-loop ((b str) (p i64) (n i64)) -> i64
+  (if (fx>= p n)
+    0
+    (let* ((sec-id (byte b p))
+           (szp (read-uleb b (fx+ p 1) 0 0))
+           (sz (car szp))
+           (body (cdr szp))
+           (end (fx+ body sz)))
+      (if (fx= sec-id 2)
+        (car (read-uleb b body 0 0))
+        (wasm-imports-loop b end n)))))
+
+;; Validate Wasm magic/version header and return total import count.
+(def- wasm-import-count ((b str)) -> i64
+  (chk (and (fx>= (len b) 8)
+            (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+            (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+       "invalid Wasm magic/version")
+  (wasm-imports-loop b 8 (len b)))
+
+;; Strip `//` line comments from JS lines for static sink scanning.
+(def- strip-js-comments ((lines (list str)) (sb !strbuf)) -> str
+  (if (null lines)
+    (strbuf-to-str sb)
+    (let* ((ln (car lines))
+           (p (string-find ln "//" 0))
+           (clean (if (fx< p 0) ln (sub ln 0 p))))
+      (strip-js-comments (cdr lines) (strbuf-push-str! (strbuf-push-str! sb clean) "\n")))))
+
+;; True when c is a JS identifier byte [A-Za-z0-9_$].
+(def- js-id-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)
+      (fx= c 36)))
+
+;; True when key exists in JSON map m with an exact string value equal to want.
+(def- jstr-eq ((m (map str any)) (key str) (want str)) -> bool
+  (and (has m key) (stringp (get m key)) (equal (get m key) want)))
+
+;; Skip zero or more ECMAScript \s whitespace code points (ASCII + UTF-8 NBSP/Unicode spaces/BOM) at pos.
+(def- skip-js-ws ((src str) (pos i64)) -> i64
+  (let ((n (len src)))
+    (if (fx>= pos n)
+      pos
+      (let ((b0 (byte src pos)))
+        (cond
+          ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13)))
+           (skip-js-ws src (fx+ pos 1)))
+          ((and (fx= b0 194) (fx< (fx+ pos 1) n) (fx= (byte src (fx+ pos 1)) 160))
+           (skip-js-ws src (fx+ pos 2)))
+          ((and (fx< (fx+ pos 2) n)
+                (let ((b1 (byte src (fx+ pos 1))) (b2 (byte src (fx+ pos 2))))
+                  (or (and (fx= b0 225) (fx= b1 154) (fx= b2 128))
+                      (and (fx= b0 226) (fx= b1 128)
+                           (or (and (fx>= b2 128) (fx<= b2 138))
+                               (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+                      (and (fx= b0 226) (fx= b1 129) (fx= b2 159))
+                      (and (fx= b0 227) (fx= b1 128) (fx= b2 128))
+                      (and (fx= b0 239) (fx= b1 187) (fx= b2 191)))))
+           (skip-js-ws src (fx+ pos 3)))
+          (t pos))))))
+
+;; True when src matches /\beval\s*\(/ starting at or after pos.
+(def- has-eval-call ((src str) (pos i64)) -> bool
+  (let ((hit (string-find src "eval" pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((lo-ok (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+             (q (skip-js-ws src (fx+ hit 4))))
+        (if (and lo-ok (fx< q (len src)) (fx= (byte src q) 40))
+          t
+          (has-eval-call src (fx+ hit 1)))))))
+
+;; True when src matches /\bnew\s+Function\s*\(/ starting at or after pos.
+(def- has-new-function ((src str) (pos i64)) -> bool
+  (let ((hit (string-find src "new" pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((lo-ok (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+             (after-new (fx+ hit 3))
+             (q1 (skip-js-ws src after-new))
+             (has-ws (fx> q1 after-new))
+             (fn-ok (and has-ws (string-eq-at src q1 "Function")))
+             (q2 (if fn-ok (skip-js-ws src (fx+ q1 8)) -1)))
+        (if (and lo-ok fn-ok (fx< q2 (len src)) (fx= (byte src q2) 40))
+          t
+          (has-new-function src (fx+ hit 1)))))))
+
+;; Verify no forbidden HTML/eval sinks appear in a list of JS assets under dist.
+(def- check-no-sinks ((dist str) (files (list str))) -> bool !fs-ro
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (raw (read-file (sh/path-join dist f)))
+           (src (strip-js-comments (s/split-lines raw) (strbuf-new (len raw)))))
+      (chk (not (or (s/contains src ".innerHTML") (s/contains src ".outerHTML") (s/contains src ".insertAdjacentHTML")))
+           (cat "forbidden HTML sink in " f))
+      (chk (not (or (has-eval-call src 0) (has-new-function src 0)))
+           (cat "forbidden eval/Function in " f))
+      (check-no-sinks dist (cdr files)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pure-Alien Tests 1 & 6 (manifest/budgets/ABI/zero-sink & FMT-COMPACT UI)
+;; ---------------------------------------------------------------------------
+
+;; Test 1: Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm, preserved AOSD1, zero DOM sinks.
+(def- check-test-1 ((dist str) (man (map str any))) -> bool (!io !fs-ro)
+  (let* ((v-raw (read-file (sh/path-join dist "vaultd.wasm")))
+         (ak-raw (read-file (sh/path-join dist "alien_key.wasm")))
+         (kern (j/jget-map man "kernel" (map)))
+         (vspec (j/jget-map man "vaultd" (map)))
+         (akspec (j/jget-map man "alien_key_worker" (map)))
+         (v-gz (len (defl/gzip-compress-level v-raw 9)))
+         (ak-gz (len (defl/gzip-compress-level ak-raw 9))))
+    (chk (equal (j/jget-str man "aosd1_digest" "") "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977")
+         "preserved AOSD1 digest")
+    (chk (fx= (len (j/jget-vec kern "exports" (vec))) 20) "kernel exports == 20")
+    (chk (fx<= (j/jget-int kern "gzip_bytes" 999999) 600000) "kernel gzip <= 600000")
+    (chk (fx= (len (j/jget-map man "workers" (map))) 6) "6 worker modules")
+    (chk (equal (j/jget-str vspec "file" "") "vaultd.wasm") "vaultd file")
+    (chk (fx= (j/jget-int vspec "max_pages" 0) 2048) "vaultd max_pages == 2048")
+    (chk (j/jget-bool vspec "lazy" nil) "vaultd lazy == true")
+    (chk (equal (j/jget-str vspec "cid" "") (s/bytes-to-hex (sha256 v-raw))) "vaultd SHA-256 matches cid")
+    (chk (fx<= v-gz 174080) (cat "vaultd.wasm gz9 " (str v-gz) " > 174080"))
+    (chk (fx= (wasm-import-count v-raw) 0) "vaultd.wasm must have 0 Wasm imports")
+    (chk (equal (j/jget-str akspec "file" "") "alien_key.wasm") "alien_key.wasm file")
+    (chk (fx<= ak-gz 32768) (cat "alien_key.wasm gz9 " (str ak-gz) " > 32768"))
+    (check-no-sinks dist (list "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"))
+    (print "  [PASS] 1. Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm & preserved AOSD1")
+    t))
+
+;; Test 6: Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing in isolated temp dir.
+(def- check-test-6 ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-key-ui"
+    (lambda ((tmp str)) -> bool
+      (let* ((apps-dir (sh/path-join root "examples/alien_os/desktop/apps"))
+             (app-src (sh/path-join apps-dir "alien_key_app.aln"))
+             (ui-src (sh/path-join apps-dir "app_ui.aln"))
+             (probe-path (sh/path-join tmp "probe.aln"))
+             (probe (cat "(import os_vault_ui_abi :as vui)\n"
+                         "(import alien_key_app :as ak)\n"
+                         "(def main () -> i64\n"
+                         "  (let* ((e1 (vui/make-vaultentrysummary 1 1 0 1 3 \"Studio-5G\" \"\" \"os://wifi/studio-5g\" \"\" nil 0 1000 0))\n"
+                         "         (e2 (vui/make-vaultentrysummary 2 1 0 3 8 \"GitHub\" \"octocat\" \"https://github.com\" \"/session\" t 0 1001 1))\n"
+                         "         (l1 (vui/make-vaultleasesummary 1 13 \"alien-ai\" 2 \"GitHub\" \"https://github.com/session\" 1 0 3 900000 t))\n"
+                         "         (d0 (ak/alien-key-app-new 1280 800))\n"
+                         "         (d1 (ak/alien-key-app-set-data d0 (list e1 e2) (list l1) nil 2))\n"
+                         "         (d2 (ak/alien-key-app-set-screen d1 (ak/SCREEN-LEASES)))\n"
+                         "         (d3 (ak/alien-key-app-set-consent d1 t \"alien-ai (dom=13)\" \"https://github.com/session\"))\n"
+                         "         (m0 (ak/alien-key-app-new 390 844))\n"
+                         "         (m1 (ak/alien-key-app-set-data m0 (list e1 e2) (list l1) nil 2))\n"
+                         "         (m3 (ak/alien-key-app-set-consent m1 nil \"alien-ai (dom=13)\" \"https://github.com/session\"))\n"
+                         "         (tap-site (ak/alien-key-app-handle-tap d1 850 760))\n"
+                         "         (tap-kill (ak/alien-key-app-handle-tap d2 100 710))\n"
+                         "         (tap-d3 (ak/alien-key-app-handle-tap d3 100 760))\n"
+                         "         (ok (and (fx= (ak/alienkeyapp-filter tap-site) (ak/FILTER-SITE))\n"
+                         "                  (null (ak/alienkeyapp-leases tap-kill))\n"
+                         "                  (fx= (ak/alienkeyapp-screen tap-d3) (ak/SCREEN-CONSENT))\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count d0) 48) (fx<= (len (ak/alien-key-app-build-frame d0)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count d1) 48) (fx<= (len (ak/alien-key-app-build-frame d1)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count d2) 48) (fx<= (len (ak/alien-key-app-build-frame d2)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count d3) 48) (fx<= (len (ak/alien-key-app-build-frame d3)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count m0) 48) (fx<= (len (ak/alien-key-app-build-frame m0)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count m1) 48) (fx<= (len (ak/alien-key-app-build-frame m1)) 3900)\n"
+                         "                  (fx<= (ak/alien-key-app-cmd-count m3) 48) (fx<= (len (ak/alien-key-app-build-frame m3)) 3900))))\n"
+                         "    (if ok 42 1)))\n")))
+        (write-file (sh/path-join tmp "alien_key_app.aln") (read-file app-src))
+        (write-file (sh/path-join tmp "app_ui.aln") (read-file ui-src))
+        (write-file probe-path probe)
+        (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                    "--file" probe-path "--run" "main") "")))
+          (chk (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "42"))
+               (cat "FMT-COMPACT budget check failed: " (at r 1) (at r 2)))
+          (print "  [PASS] 6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing (1280x800 & 390x844)")
+          t)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Assertions for V8 Shim Tests 2..5 & 7..11
+;; ---------------------------------------------------------------------------
+
+;; Assert Tests 2, 3, 4, and 5 from shim output map.
+(def- check-tests-2-to-5 ((res (map str any))) -> bool !io
+  (let* ((t2 (j/jget-map res "t2" (map)))
+         (tm (j/jget-map t2 "tamper" (map)))
+         (_ (chk (and (fx= (j/jget-int t2 "coldFetches" -1) 0)
+                      (j/jget-bool t2 "v1Valid" nil)
+                      (fx<= (j/jget-int t2 "kGz9" 9999999) (* 360 1024))
+                      (fx<= (j/jget-int t2 "v1Gz9" 9999999) (* 160 1024))
+                      (fx<= (j/jget-int t2 "v2Gz9" 9999999) (* 220 1024))
+                      (fx<= (j/jget-int t2 "pqGz9" 9999999) (* 160 1024))
+                      (fx<= (j/jget-int t2 "akGz9" 9999999) (* 32 1024)))
+                 "cold boot must not fetch vaultd.wasm, vaultd.wasm valid in V8 & zlib gz9 budgets"))
+         (_ (chk (and (not (j/jget-bool tm "ok" t))
+                      (s/contains (j/jget-str tm "err" "") "ERR_CORRUPT: vaultd.wasm SHA-256 mismatch"))
+                 "tampered vaultd.wasm SHA-256 fail-closed"))
+         (_ (print "  [PASS] 2. Cold desktop boot performs ZERO vaultd.wasm fetches; tampered SHA-256 fails closed"))
+         (t3 (j/jget-map res "t3" (map)))
+         (_ (chk (and (j/jget-bool t3 "r0Ok" nil) (fx= (j/jget-int t3 "r0Len" 0) 6)
+                      (fx= (j/jget-int t3 "f1" 0) 1) (j/jget-bool t3 "locked" nil)
+                      (not (j/jget-bool t3 "badOk" t)) (j/jget-bool t3 "ok2Ok" nil)
+                      (fx= (j/jget-int t3 "ok2Len" 0) 6))
+                 "Test 3 prod Argon2id genesis/unlock/wrong-pass"))
+         (_ (print "  [PASS] 3. Real vaultd.wasm Argon2id(19456,2,1) production KDF genesis + unlock + wrong-pass reject"))
+         (t4 (j/jget-map res "t4" (map)))
+         (s4 (j/jget-map t4 "site" (map)))
+         (tp4 (j/jget-map t4 "totp" (map)))
+         (_ (chk (and (j/jget-bool t4 "uOk" nil)
+                      (j/jget-bool s4 "ok" nil) (equal (j/jget-str s4 "value" "") "Synth!Demo#2026")
+                      (j/jget-bool tp4 "ok" nil) (digits6-p (j/jget-str tp4 "value" ""))
+                      (not (j/jget-bool t4 "agOk" t)) (not (j/jget-bool t4 "osOk" t)) (not (j/jget-bool t4 "pkOk" t)))
+                 "Test 4 Root 8 reveal rules"))
+         (_ (print "  [PASS] 4. Root 8 reveal rules (dom=19 OK + TOTP; dom=13 agent, OS Wi-Fi & Passkey BLOCKED)"))
+         (t5 (j/jget-map res "t5" (map)))
+         (pr (j/jget-map t5 "probes" (map)))
+         (of5 (j/jget-map t5 "okForm" (map)))
+         (ofe (j/jget-map of5 "exec" (map)))
+         (rhmac (j/jget-str ofe "receipt_hmac" ""))
+         (opk (j/jget-map t5 "okPk" (map)))
+         (opke (j/jget-map opk "exec" (map)))
+         (sak (j/jget-map t5 "sak" (map)))
+         (_ (chk (and (equal (j/jget-str t5 "spType" "") "undefined")
+                      (j/jget-bool pr "agent-reveal" nil) (j/jget-bool pr "os-delegate" nil)
+                      (j/jget-bool pr "forged-receipt" nil) (j/jget-bool pr "unleased-blind" nil)
+                      (j/jget-bool pr "path2-wasm" nil)
+                      (not (j/jget-bool t5 "osDel" t)) (j/jget-bool t5 "m1" nil)
+                      (not (j/jget-bool t5 "early" t)) (not (j/jget-bool t5 "deny" t))
+                      (j/jget-bool of5 "ok" nil) (equal (j/jget-str ofe "status" "") "INJECTED_BLIND")
+                      (equal (j/jget-str ofe "mode" "") "BROWSER_FORM")
+                      (not (s/contains (j/jget-str t5 "okFormJson" "") "Synth!Demo#2026"))
+                      (not (equal rhmac (s/bytes-to-hex (sha256 "Synth!Demo#2026"))))
+                      (not (equal rhmac (s/bytes-to-hex (sha256 "BLIND:Synth!Demo#2026"))))
+                      (not (j/jget-bool t5 "hij" t))
+                      (j/jget-bool t5 "mPkOk" nil) (j/jget-bool t5 "pkOnlyOnce" nil)
+                      (j/jget-bool opk "ok" nil) (equal (j/jget-str opke "mode" "") "PASSKEY_ED25519")
+                      (fx= (j/jget-int opke "sign_count" 0) 1)
+                      (not (equal (j/jget-str t5 "newAnc" "") (j/jget-str t5 "prevAnc" "")))
+                      (not (j/jget-bool t5 "pkReplay" t))
+                      (j/jget-bool t5 "mApi" nil) (not (j/jget-bool t5 "resApiOk" t))
+                      (s/contains (j/jget-str t5 "resApiErr" "") "ERR_NOSYS")
+                      (j/jget-bool sak "locked" nil) (j/jget-bool sak "wipeAcked" nil)
+                      (fx= (j/jget-int sak "entries" -1) 0) (fx= (j/jget-int sak "activeLeases" -1) 0)
+                      (not (j/jget-bool t5 "postLock" t)) (not (j/jget-bool t5 "badAnc" t)))
+                 "Test 5 Blind Agent Auth & Lock/SAK fence"))
+         (_ (print "  [PASS] 5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext/hash leak, Passkey sign_count+1, Attack Lab & Lock/SAK fence)")))
+    t))
+
+;; Assert Tests 7 & 8 (split lazy vaultd_v2 & vaultd_pq, tamper reject, and adversarial races).
+(def- check-tests-7-and-8 ((dist str) (man (map str any)) (res (map str any))) -> bool (!io !fs-ro)
+  (let* ((v2-spec (j/jget-map man "vaultd_v2" (map)))
+         (pq-spec (j/jget-map man "vaultd_pq" (map)))
+         (v2-raw (read-file (sh/path-join dist "vaultd_v2.wasm")))
+         (pq-raw (read-file (sh/path-join dist "vaultd_pq.wasm")))
+         (_ (chk (and (equal (j/jget-str v2-spec "file" "") "vaultd_v2.wasm") (j/jget-bool v2-spec "lazy" nil)
+                      (fx> (j/jget-int v2-spec "gzip_bytes" 0) 0) (fx<= (j/jget-int v2-spec "gzip_bytes" 999999) 225280)
+                      (equal (s/bytes-to-hex (sha256 v2-raw)) (j/jget-str v2-spec "cid" ""))
+                      (fx= (wasm-import-count v2-raw) 0))
+                 "vaultd_v2 manifest, budget, SHA-256, 0 imports"))
+         (_ (chk (and (equal (j/jget-str pq-spec "file" "") "vaultd_pq.wasm") (j/jget-bool pq-spec "lazy" nil)
+                      (fx> (j/jget-int pq-spec "gzip_bytes" 0) 0) (fx<= (j/jget-int pq-spec "gzip_bytes" 999999) 163840)
+                      (equal (s/bytes-to-hex (sha256 pq-raw)) (j/jget-str pq-spec "cid" ""))
+                      (fx= (wasm-import-count pq-raw) 0))
+                 "vaultd_pq manifest, budget, SHA-256, 0 imports"))
+         (t7 (j/jget-map res "t7" (map)))
+         (f0 (j/jget-vec t7 "f0" (vec)))
+         (r1 (j/jget-map t7 "r1" (map))) (r2 (j/jget-map t7 "r2" (map)))
+         (r3 (j/jget-map t7 "r3" (map))) (r4 (j/jget-map t7 "r4" (map)))
+         (rimp (j/jget-map t7 "rImp" (map))) (rexp (j/jget-map t7 "rExp" (map))) (rexpr (j/jget-map t7 "rExpRk" (map)))
+         (bv2 (j/jget-map t7 "badV2" (map))) (bpq (j/jget-map t7 "badPq" (map)))
+         (_ (chk (and (j/jget-bool t7 "v2Valid" nil) (j/jget-bool t7 "pqValid" nil)
+                      (j/jget-bool t7 "u7" nil) (fx= (int (at f0 0)) 0) (fx= (int (at f0 1)) 0)
+                      (j/jget-bool r1 "ok" nil) (j/jget-bool r1 "typo_blocked" nil)
+                      (j/jget-bool r1 "cat_os_blocked" nil) (j/jget-bool r1 "delegable_zero" nil)
+                      (j/jget-bool r2 "ok" nil) (j/jget-bool r2 "header_tag_verified" nil)
+                      (fx= (j/jget-int r2 "passkey_flags" 0) 5) (j/jget-bool r2 "uv_copy_replay_blocked" nil)
+                      (j/jget-bool r3 "ok" nil) (j/jget-bool r3 "relay_zero_plaintext" nil)
+                      (j/jget-bool r3 "converged" nil) (j/jget-bool r3 "x25519_revoke_blocked" nil)
+                      (fx= (j/jget-int t7 "pqBefore" -1) 0)
+                      (j/jget-bool r4 "ok" nil) (fx= (j/jget-int r4 "mlkem768_ek_bytes" 0) 1184)
+                      (fx= (j/jget-int r4 "mldsa65_pk_bytes" 0) 1952) (j/jget-bool r4 "downgrade_blocked" nil)
+                      (j/jget-bool r4 "split_key_blocked" nil) (j/jget-bool r4 "data_frame_verified" nil)
+                      (j/jget-bool r4 "pq_ssh_mldsa65_ok" nil) (fx= (j/jget-int r4 "pq_ssh_sig_bytes" 0) 3309)
+                      (fx= (j/jget-int t7 "pqAfter" -1) 1)
+                      (j/jget-bool rimp "ok" nil) (fx= (j/jget-int rimp "count" 0) 2)
+                      (not (j/jget-bool (at (j/jget-vec rimp "entries" (vec)) 0) "delegable" t))
+                      (equal (j/jget-str t7 "rImpSecType" "") "undefined")
+                      (equal (j/jget-str t7 "rImpSecHexType" "") "undefined")
+                      (not (j/jget-bool t7 "rExpEmpty" t)) (not (j/jget-bool t7 "rExpShort" t))
+                      (j/jget-bool rexp "ok" nil) (equal (j/jget-str rexp "seal_mode" "") "passphrase_argon2id")
+                      (s/contains (j/jget-str rexp "kdf" "") "19456") (jstr-eq rexp "rk1_kit" "")
+                      (not (j/jget-bool rexp "verified" t)) (fx= (j/jget-int rexp "exported_count" 0) 2)
+                      (j/jget-bool rexpr "ok" nil) (equal (j/jget-str rexpr "seal_mode" "") "rk1_emergency_kit")
+                      (j/jget-bool rexpr "verified" nil) (s/starts-with (j/jget-str rexpr "rk1_kit" "") "AOSVLT-RK1-")
+                      (fx= (j/jget-int rexpr "restored_count" -1) (j/jget-int rexpr "exported_count" -2))
+                      (fx= (j/jget-int t7 "v2End" -1) 1)
+                      (not (j/jget-bool bv2 "ok" t)) (s/contains (j/jget-str bv2 "err" "") "SHA-256 mismatch")
+                      (not (j/jget-bool bpq "ok" t)) (s/contains (j/jget-str bpq "err" "") "SHA-256 mismatch"))
+                 "Test 7 split lazy vaultd_v2 & vaultd_pq + tamper reject"))
+         (_ (print "  [PASS] 7. Split lazy 0-import vaultd_v2.wasm (<= 220 KiB) & vaultd_pq.wasm (<= 160 KiB) + tamper reject"))
+         (t8 (j/jget-map res "t8" (map)))
+         (bk8 (j/jget-map t8 "badKind" (map)))
+         (rc8 (j/jget-map t8 "rCan" (map)))
+         (_ (chk (and (fx= (j/jget-int t8 "concF" 0) 1)
+                      (fx> (len (j/jget-str t8 "cidA" "")) 0)
+                      (equal (j/jget-str t8 "cidA" "") (j/jget-str t8 "cidB" ""))
+                      (j/jget-bool t8 "u10" nil)
+                      (not (j/jget-bool bk8 "ok" t)) (s/contains (j/jget-str bk8 "error" "") "ERR_NOSYS")
+                      (fx= (j/jget-int t8 "rfAfterBad" -1) 0) (fx= (j/jget-int t8 "rfDuring" 0) 1)
+                      (not (j/jget-bool rc8 "ok" t)) (s/contains (j/jget-str rc8 "error" "") "ERR_REVOKED")
+                      (j/jget-bool t8 "locked" nil) (equal (j/jget-str t8 "rk1Type" "") "null"))
+                 "Test 8 adversarial v2 Lab races"))
+         (_ (print "  [PASS] 8. Adversarial v2 Lab hardening (single-flight fetch, unknown demoKind pre-fetch reject, lock-fence race)")))
+    t))
+
+;; Assert Tests 9 & 10 (Track M4 CRUD/reload/rotation & Track R2-3 Edit/Import/WebAuthn+SSH).
+(def- check-tests-9-and-10 ((res (map str any))) -> bool !io
+  (let* ((t9 (j/jget-map res "t9" (map)))
+         (slot0 (j/jget-str t9 "slot0" ""))
+         (ep0 (j/jget-int t9 "ep0" -10))
+         (_ (chk (and (j/jget-bool t9 "u1Ok" nil) (j/jget-bool t9 "gpwOk" nil) (fx= (j/jget-int t9 "gpwLen" 0) 24)
+                      (j/jget-bool t9 "addOk" nil) (fx> (j/jget-int t9 "addGen" 0) (j/jget-int t9 "u1Gen" 999))
+                      (j/jget-bool t9 "hlthOk" nil) (fx= (j/jget-int t9 "hlthTot" 0) 7)
+                      (not (j/jget-bool t9 "delOs" t)) (not (j/jget-bool t9 "rotBad" t))
+                      (j/jget-bool t9 "rotOk" nil) (j/jget-bool t9 "rotProd" nil)
+                      (hex-n-p (j/jget-str t9 "rotAh" "") 64 0)
+                      (fx> (len slot0) 0) (equal slot0 (j/jget-str t9 "slot1" ""))
+                      (not (j/jget-bool t9 "oldFail" t)) (j/jget-bool t9 "u2Ok" nil)
+                      (vec-has-str (j/jget-vec t9 "u2Labels" (vec)) "Stripe Prod" 0)
+                      (j/jget-bool t9 "spAddOk" nil) (j/jget-bool t9 "spRevOk" nil)
+                      (equal (j/jget-str t9 "spRevVal" "") "Pass\\Slash\"Quote#2026")
+                      (fx= (j/jget-int t9 "cmId" -1) (j/jget-int t9 "spAddId" -2))
+                      (j/jget-bool t9 "spDel" nil) (equal (j/jget-str t9 "cmAfterType" "") "null")
+                      (j/jget-bool t9 "delOk" nil)
+                      (not (vec-has-str (j/jget-vec t9 "delLabels" (vec)) "Stripe Prod" 0))
+                      (not (j/jget-bool t9 "failAdd" t)) (j/jget-bool t9 "unc" nil)
+                      (j/jget-bool t9 "locked" nil) (not (j/jget-bool t9 "postUnc" t))
+                      (j/jget-bool t9 "uProd" nil) (not (j/jget-bool t9 "dgOk" t))
+                      (s/contains (j/jget-str t9 "dgErr" "") "ERR_POLICY")
+                      (fx= (j/jget-int t9 "ep1" -1) (fx+ ep0 1)) (j/jget-bool t9 "epLock" nil)
+                      (fx= (j/jget-int t9 "ep2" -1) (fx+ ep0 1)))
+                 "Test 9 Track M4 CRUD, rotation & red-team fences"))
+         (_ (print "  [PASS] 9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen, health, pass rotation & red-team fences"))
+         (t10 (j/jget-map res "t10" (map)))
+         (rev (j/jget-map t10 "revEd" (map)))
+         (wa (j/jget-map t10 "waSsh" (map)))
+         (fp (j/jget-str wa "ssh_fp" ""))
+         (lbs (j/jget-vec t10 "labels" (vec)))
+         (_ (chk (and (j/jget-bool t10 "u0Ok" nil) (hex-n-p (j/jget-str t10 "u0Ah" "") 64 0)
+                      (j/jget-bool t10 "addOk" nil) (j/jget-bool t10 "edOk" nil)
+                      (not (equal (j/jget-str t10 "edAh" "") (j/jget-str t10 "addAh" "")))
+                      (j/jget-bool rev "ok" nil) (equal (j/jget-str rev "value" "") "NewSecret#999!")
+                      (not (j/jget-bool t10 "edOs" t)) (not (j/jget-bool t10 "edPk" t))
+                      (j/jget-bool t10 "impCsvOk" nil) (fx= (j/jget-int t10 "impCsvCnt" 0) 1)
+                      (vec-has-str (j/jget-vec t10 "impCsvLabels" (vec)) "Figma" 0) (j/jget-bool t10 "expOk" nil)
+                      (not (j/jget-bool t10 "badBk" t)) (j/jget-bool t10 "impBkOk" nil)
+                      (fx= (j/jget-int t10 "impBkCnt" 0) 1)
+                      (equal (j/jget-str t10 "vEntLabel" "") "Vercel") (not (j/jget-bool t10 "vDel" t))
+                      (j/jget-bool wa "ok" nil) (fx= (j/jget-int wa "webauthn_create_a_flags" 0) 65)
+                      (fx= (j/jget-int wa "webauthn_create_b_flags" 0) 69)
+                      (j/jget-bool wa "webauthn_uv_replay_blocked" nil) (fx= (j/jget-int wa "webauthn_get_sc" 0) 1)
+                      (equal (j/jget-str wa "ssh_alg" "") "ssh-ed25519")
+                      (s/starts-with fp "SHA256:") (not (s/contains fp "-")) (not (s/contains fp "_"))
+                      (j/jget-bool wa "ssh_verified" nil) (j/jget-bool wa "ssh_replay_blocked" nil)
+                      (j/jget-bool wa "ssh_agent_blocked" nil)
+                      (j/jget-bool t10 "uROk" nil)
+                      (vec-has-str lbs "Linear Workspace" 0) (vec-has-str lbs "Figma" 0) (vec-has-str lbs "Vercel" 0))
+                 "Test 10 Track R2-3 Edit, Import, WebAuthn + Blind SSH"))
+         (_ (print "  [PASS] 10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHead & WebAuthn+Blind SSH Lab")))
+    t))
+
+;; Assert Test 11 (Track R3+R438 hardening: prod KDF, Wasm consent, binary TOTP, live RK1/Pass export, UI DoS).
+(def- check-test-11 ((res (map str any))) -> bool !io
+  (let* ((t11 (j/jget-map res "t11" (map)))
+         (rt (j/jget-map t11 "revTotp" (map)))
+         (ep (j/jget-map t11 "liveExpPass" (map)))
+         (er (j/jget-map t11 "liveExpRk" (map)))
+         (prv (j/jget-map t11 "prRev" (map)))
+         (dr (j/jget-map t11 "domRes" (map)))
+         (ah0 (j/jget-str t11 "ah0" ""))
+         (ah-after (j/jget-str t11 "ahAfter" "")))
+    (chk (and (j/jget-bool t11 "u0Ok" nil) (j/jget-bool t11 "u0Prod" nil)
+              (not (j/jget-bool t11 "noCons" t)) (j/jget-bool t11 "begOk" nil)
+              (not (j/jget-bool t11 "earlyOk" t)) (s/contains (j/jget-str t11 "earlyErr" "") "ERR_ARMING")
+              (not (j/jget-bool t11 "escTier" t)) (not (j/jget-bool t11 "noRev" t))
+              (not (j/jget-bool t11 "addOs" t)) (j/jget-bool t11 "edUrlOk" nil)
+              (equal (j/jget-str t11 "e3Tgt" "") "https://gitlab.example")
+              (equal (j/jget-str t11 "e3Path" "") "/login")
+              (not (j/jget-bool t11 "edBadUrl" t)) (not (j/jget-bool t11 "edLongUsr" t))
+              (not (j/jget-bool t11 "edTotp" t))
+              (j/jget-bool t11 "pkRes" nil) (not (equal ah-after ah0))
+              (equal (j/jget-str t11 "snapAh" "") ah-after)
+              (j/jget-bool t11 "impChOk" nil) (fx= (j/jget-int t11 "impChCnt" 0) 2)
+              (equal (j/jget-str t11 "chPath" "") "/login") (not (j/jget-bool t11 "totpDel" t))
+              (not (j/jget-bool t11 "chDelOk" t))
+              (j/jget-bool rt "ok" nil) (fx= (j/jget-int rt "kind" 0) 10) (digits6-p (j/jget-str rt "value" ""))
+              (not (j/jget-bool t11 "directRest" t))
+              (j/jget-bool ep "ok" nil) (jstr-eq ep "rk1_kit" "") (fx>= (j/jget-int ep "exported_count" 0) 3)
+              (j/jget-bool er "ok" nil) (s/starts-with (j/jget-str er "rk1_kit" "") "AOSVLT-RK1-")
+              (j/jget-bool t11 "formLOk" nil) (j/jget-bool t11 "revRaceOk" nil) (not (j/jget-bool t11 "uncAfterRace" t))
+              (j/jget-bool t11 "uF" nil) (j/jget-bool t11 "rFPOk" nil)
+              (vec-has-str (j/jget-vec t11 "rFPLabels" (vec)) "ChromeSite" 0)
+              (j/jget-bool t11 "rFROk" nil) (fx>= (j/jget-int t11 "rFRCnt" 0) 3)
+              (j/jget-bool t11 "lBefOk" nil) (j/jget-bool t11 "rotRev" nil) (not (j/jget-bool t11 "afterRot" t))
+              (j/jget-bool t11 "prAdd" nil) (j/jget-bool t11 "rkPEOk" nil) (j/jget-bool t11 "rkPI" nil)
+              (j/jget-bool t11 "uPROk" nil) (equal (j/jget-str t11 "prLabel" "") "PostRotEntry")
+              (j/jget-bool prv "ok" nil) (equal (j/jget-str prv "value" "") "PostRotSec#42!")
+              (j/jget-bool t11 "p2pOk" nil) (j/jget-bool t11 "p2pProd" nil)
+              (j/jget-bool dr "xAddOk" nil)
+              (s/contains (j/jget-str dr "rootText" "") "=CMD|<img src=x onerror=alert(1)>")
+              (fx> (len (j/jget-str dr "editOpenTag" "")) 0) (equal (j/jget-str dr "editAfterTag" "") "")
+              (not (j/jget-bool dr "readCalled" t)) (s/contains (j/jget-str dr "dosStat" "") "ERR_LIMIT")
+              (j/jget-bool dr "lockAfter" nil) (not (s/contains (j/jget-str dr "lateStat" "") "secrets.csv")))
+         "Test 11 Track R3+R438 hardening")
+    (print "  [PASS] 11. Track R3+R438 hardening (prod KDF, Wasm consent, binary TOTP, live RK1/Pass export, URL canon, UI DoS)")
+    t))
+
+;; Assert Test 12 (desktop_vault_worker.mjs MessageChannel allowlist, clock-freeze & v2-lab isolation).
+(def- check-test-12 ((res (map str any))) -> bool !io
+  (let* ((t12 (j/jget-map res "t12" (map)))
+         (c1ms (j/jget-int t12 "c1Ms" 0))
+         (c2ms (j/jget-int t12 "c2Ms" 0))
+         (now-wall (j/jget-int t12 "nowWall" 0))
+         (drift (if (fx>= c1ms now-wall) (fx- c1ms now-wall) (fx- now-wall c1ms))))
+    (chk (and (equal (j/jget-str t12 "onMsgType" "") "function")
+              (equal (j/jget-str t12 "initType" "") "INIT_OK")
+              (j/jget-bool t12 "initDemoOk" nil)
+              (not (j/jget-bool t12 "csvOk" t))
+              (s/contains (j/jget-str t12 "csvErr" "") "ERR_NOSYS")
+              (equal (j/jget-str t12 "csvType" "") "undefined")
+              (not (j/jget-bool t12 "impOk" t))
+              (s/contains (j/jget-str t12 "impErr" "") "ERR_NOSYS")
+              (j/jget-bool t12 "c1Ok" nil) (j/jget-bool t12 "c2Ok" nil)
+              (fx> c2ms c1ms) (fx< drift 60000)
+              (not (j/jget-bool t12 "bigOk" t))
+              (s/starts-with (j/jget-str t12 "bigErr" "") "ERR_SIZE:")
+              (j/jget-bool t12 "audOk" nil) (j/jget-bool t12 "wipeOk" nil))
+         "Test 12 desktop_vault_worker MessageChannel allowlist, clock-freeze & v2-lab isolation")
+    (print "  [PASS] 12. desktop_vault_worker.mjs MessageChannel allowlist, clock-freeze & v2-lab isolation")
+    t))
+
+;; Locate repository root containing examples/alien_os/desktop/build_desktop.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir ".")) nil)
+    ((sh/file-p (sh/path-join dir "examples/alien_os/desktop/build_desktop.aln")) dir)
+    ((equal dir (sh/dirname dir)) nil)
+    (t (find-root (sh/dirname dir)))))
+
+;; Entry point: reads ALIEN_DESKTOP_DIST (default dist/alien-os-desktop), runs Pure-Alien + V8 shim checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script)))))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (cond
+      ((null root) (print-err "[FAIL] desktop_vault_e2e_test: run from Alien repo root") 1)
+      ((null node-bin) (print "[SKIP] desktop_vault_e2e_test: node not found") 0)
+      ((not (and (s/starts-with node-bin "/") (sh/file-p node-bin) (sh/exec-p node-bin)))
+       (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+      (t
+       (let* ((dist-env (sh/getenv "ALIEN_DESKTOP_DIST"))
+              (dist (if (or (null dist-env) (equal dist-env "")) (sh/path-join root "dist/alien-os-desktop") dist-env))
+              (mpath (sh/path-join dist "desktop_manifest.json"))
+              (_ (chk (sh/file-p mpath) (cat "missing " mpath "; run build_desktop.aln first")))
+              (mdec (j/decode (read-file mpath)))
+              (_ (chk (eq (car mdec) 'ok) "invalid desktop_manifest.json"))
+              (man (cdr mdec))
+              (_ (check-test-1 dist man))
+              (shim (sh/path-join root "tests/web/desktop_vault_e2e_shim.mjs"))
+              (rr (sh/exec-cmd (list node-bin shim dist) "[\"t2\",\"t3\",\"t4\",\"t5\",\"t7\",\"t8\",\"t9\",\"t10\",\"t11\",\"t12\"]"))
+              (_ (chk (fx= (at rr 0) 0) (cat "desktop_vault_e2e_shim exited " (str (at rr 0)) ": " (at rr 2))))
+              (rdec (j/decode (at rr 1)))
+              (_ (chk (eq (car rdec) 'ok) "desktop_vault_e2e_shim bad JSON"))
+              (res (cdr rdec)))
+         (check-tests-2-to-5 res)
+         (check-test-6 root)
+         (check-tests-7-and-8 dist man res)
+         (check-tests-9-and-10 res)
+         (check-test-11 res)
+         (check-test-12 res)
+         (print "[PASS] desktop_vault_e2e_test: 12/12 checks passed")
+         0)))))

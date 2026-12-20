@@ -170,10 +170,10 @@ The browser layer is split into two compact ES modules:
 - **Builder and Pages verifier (`examples/alien_os/desktop/build_desktop.aln`, `examples/alien_os/desktop/publish_pages.aln`):**
   - Verifies `alien_fs_sync.wasm` (`0` import sections, `1` defined memory, exact 6 exports, `<= 250 KiB` gz9) and cross-pins `manifest.fs_sync` against `pages_sha256.json`.
   - Exact inventory accounting: `required-files`: `27 -> 30` (+`alien_fs_sync.wasm`, +`desktop_fs_sync_bridge.mjs`, +`desktop_fs_lab_ui.mjs`); `required-web-assets`: `16 -> 18` (+`desktop_fs_sync_bridge.mjs`, +`desktop_fs_lab_ui.mjs`).
-- **Docs and Test Pins (`docs/README.md`, `tests/web/desktop_e2e_test.mjs`, `tests/web/desktop_fs_sync_e2e.mjs`, `tests/run_alienfs_desktop_sync_test.aln`):**
+- **Docs and Test Pins (`docs/README.md`, `tests/web/desktop_e2e_test.mjs`, `tests/web/desktop_fs_sync_e2e.aln`, `tests/run_alienfs_desktop_sync_test.aln`):**
   - Index `docs/ALIEN-OS-DESKTOP-FS-SYNC-V2-DESIGN.md` in `docs/README.md` (`[ORPHAN-DOC]`).
   - Update only the intentional `pagesJson.files` count pin (`27 -> 30`) in `tests/web/desktop_e2e_test.mjs`; all existing behavioral assertions stay intact.
-  - All new tests live inside existing wired suites (`tests/run_alienfs_desktop_sync_test.aln` in `tools/xa_run_tests.aln`; `tests/web/desktop_fs_sync_e2e.mjs` in `tests/web/run_web_tests.aln`).
+  - All new tests live inside existing wired suites (`tests/run_alienfs_desktop_sync_test.aln` in `tools/xa_run_tests.aln`; `tests/web/desktop_fs_sync_e2e.aln` invoked from `tests/run_alienfs_desktop_sync_test.aln` and `Makefile`).
 
 ---
 
@@ -199,7 +199,7 @@ The browser layer is split into two compact ES modules:
 - **Build, Modularity, and Hygiene Gates:**
   - `./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir /tmp/afs-pages-v2` (30 pinned files, CSP, offline URL, 6-export + gzip9 verification).
   - `tests/run_os_fs_modularity_test.aln` (`0 B` delta on `T0`/`T1`/`T1-Enc`/Stage-1), `make check-test-hygiene`, `tools/scripts/sync-doc-links.aln --check`.
-- **Node v24 E2E Suites (`tests/web/desktop_e2e_test.mjs`, `tests/web/desktop_fs_sync_e2e.mjs`, `tests/web/desktop_vault_e2e_test.mjs`):**
+- **Node v24 E2E Suites (`tests/web/desktop_e2e_test.mjs`, `tests/web/desktop_fs_sync_e2e.aln`, `tests/web/desktop_vault_e2e_test.aln`):**
   - **CoW Snapshot and Time-Travel Rollback:** Put file -> `afs_snapshot` -> mutate + `afs_delete` -> `afs_rollback` -> assert deleted file resurrected and persists across cold reload.
   - **Paused-Queue Execution Fence Tests (3 cases):** Pause `beginWriteIntent`, then trigger (a) lock -> unlock (`authEpoch` advance), (b) drawer close / UI-only fence (`uiGen` advance with `authEpoch` unchanged), and (c) confirmation `expiresAtMs` expiry -> resume `beginWriteIntent` -> assert queued callback returns `ERR_LOCKED` / `ERR_STALE`, zero kernel mutation occurs, write intent clears cleanly, and mount remains `writable` (not poisoned!).
   - **Boot-Local Slot Revocation Cache-Retirement (Space 1) & Ephemerality (Space 2) Tests:**
