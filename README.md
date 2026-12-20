@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 12 canonical targets.<br>
-      • <strong>65.0 ms</strong> <code>-O1</code> / <strong>196.9 ms</strong> <code>-O2</code> compiles (<strong>16.5x</strong> C <code>-O2</code>, <strong>39.4x</strong> Rust; warm-cache Go <code>53.3 ms</code>, WIP), <strong>1.71x</strong> Clang / <strong>1.61x</strong> GCC on 14/14 AWFY, <strong>2.14x-3.76x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • <strong>65.0 ms</strong> <code>-O1</code> / <strong>196.9 ms</strong> <code>-O2</code> compiles (<strong>16.5x</strong> C <code>-O2</code>, <strong>39.4x</strong> Rust; warm-cache Go <code>53.3 ms</code>, WIP), <strong>1.67x</strong> Clang / <strong>1.57x</strong> GCC on 14/14 AWFY, <strong>2.14x-3.76x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -140,7 +140,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - Managed/dynamic runtimes: **1.85x-9.05x** Node.js, **6.87x-16.6x** Erlang, and **21.0x-64.2x** CPython 3.9
     - `live-codegen` JIT: **44.4 ms** (**1.18x** Node V8)
   - **[Are We Fast Yet](bench/awfy/README.md) ([14/14 fairness harness](bench/awfy/run_fairness.aln) · [`fairness_results.json`](bench/awfy/fairness_results.json)):**
-    - Genoa 14/14 C-compiler matrix: **1.71x** `clang 23.1 -O3` (**13/14 `#1`**, **11/11** classic at **1.98x**) and **1.61x** `gcc 15.2 -O3` (**12/14 `#1`**); trailing kernels (`Havlak`, `Json`) marked `Active WIP (optimization in progress)` until `soc`
+    - Genoa 14/14 C-compiler matrix: **1.67x** `clang 23.1 -O3` (**13/14 `#1`**, **11/11** classic at **1.90x**) and **1.57x** `gcc 15.2 -O3` (**13/14 `#1`** across all 4 C configs); sole trailing kernel (`Havlak`) marked `Active WIP (optimization in progress)` until `soc`
     - Checked-in 8-runtime 11/14 matrix: **1.46x** C, **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5, **3.11x** V8, and **3.39x** Bun; allocator & micro audits (`Storage` `11.89 ms` `with-arena` beats both C `malloc` `86.2 ms` and C bump-arena `14.7 ms`; `arr_xform` `3.59 ms` beats native-vectorized Clang `5.77 ms`)
   - **Head-to-head vs. [Rattle](https://github.com/anthropics/rattle) ([Scoreboard](bench/rattle/README.md) · [Raw JSON](bench/rattle/results.json)):** **1.603x** faster AWFY 14/14 geomean (**11/14 `#1`**, **1.812x** Clang / **2.056x** Rust), **3/3** mesh raytrace, **5.5x-6.9x** smaller stripped binaries, and **2.98x** faster self-compile (**33 `#1`**, **2 Tie**, and **28** trailing rows in [`docs/benchmarks.md`](docs/benchmarks.md#31-alien-vs-rattle-anthropicsrattle-head-to-head-scorecard) marked `Active WIP (optimization in progress)`)
 - **Zero Syntax Overhead & Compact Token Cost:**
