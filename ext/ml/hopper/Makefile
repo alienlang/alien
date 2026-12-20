@@ -120,32 +120,22 @@ clean:
 	rm -rf $(HOST_BUILD_DIR)
 
 PTXAS ?= ptxas
+ALIEN_RUN ?= ../../../build/alien-run
 
-ptx-gen: hopper_soc_kernels.cu hopper_rmsnorm.cuh hopper_tma_wgmma.cuh hopper_grouped_epilogue.cuh hopper_grouped_gemm.cuh hopper_fa3_ops.cuh hopper_fa3_bf16.cuh hopper_fa3_fp8.cuh
+ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/sh.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln hopper_rmsnorm.aln hopper_ggemm.aln hopper_fa3_ops.aln hopper_fa3.aln hopper_soc.aln emit_hopper_soc_ptx.aln
 	@set -eu; d=$$(mktemp -d); trap "rm -rf -- \"$$d\"" EXIT; \
-	$(NVCC) -O3 -arch=sm_90a -DHSOC_RMS_ONLY -ptx hopper_soc_kernels.cu -o "$$d/rms_sm90a.ptx"; \
+	$(ALIEN_RUN) --lib-dir ../../../lib emit_hopper_soc_ptx.aln --emit-ptx "$$d"; \
 	$(PTXAS) -arch=sm_90a -v "$$d/rms_sm90a.ptx" -o "$$d/rms_sm90a.cubin" 2>"$$d/rms_sm90a.log"; \
 	cat "$$d/rms_sm90a.log"; \
 	test "$$(grep -c "Compiling entry function" "$$d/rms_sm90a.log")" -eq 2; \
-	$(NVCC) -O3 -arch=sm_90a -ptx hopper_soc_kernels.cu -o "$$d/sm90a_raw.ptx"; \
-	awk '/\.maxntid 384, 1, 1/{print ".reqntid 384, 1, 1"; next} /\.minnctapersm 1/{next} {print}' "$$d/sm90a_raw.ptx" > "$$d/sm90a.ptx"; \
 	$(PTXAS) -arch=sm_90a -v "$$d/sm90a.ptx" -o "$$d/sm90a.cubin" 2>"$$d/sm90a.log"; \
 	cat "$$d/sm90a.log"; \
 	test "$$(grep -c "Compiling entry function" "$$d/sm90a.log")" -eq 4; \
-	if grep -E "spill stores|spill loads" "$$d/rms_sm90a.log" "$$d/sm90a.log" | grep -v "0 bytes spill stores, 0 bytes spill loads"; then \
-		echo "FATAL: PTX register spill detected!" >&2; exit 1; \
+	if grep -hE "bytes stack frame|spill stores|spill loads" "$$d/rms_sm90a.log" "$$d/sm90a.log" | grep -Ev "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$"; then \
+		echo "FATAL: PTX register spill or stack frame detected!" >&2; exit 1; \
 	fi; \
-	test "$$(grep -c "0 bytes spill stores, 0 bytes spill loads" "$$d/rms_sm90a.log")" -eq 2; \
-	test "$$(grep -c "0 bytes spill stores, 0 bytes spill loads" "$$d/sm90a.log")" -eq 4; \
-	{ \
-		echo "/* AUTO-GENERATED from ext/ml/hopper CUH headers via make -C ext/ml/hopper ptx-gen */"; \
-		echo "static const char RT_HOPPER_SOC_RMS_SM90A_PTX[] ="; \
-		awk 'BEGIN{q="\""} /^\/\//{next} /^[[:space:]]*\.file[[:space:]]/{next} {gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s%s\\n%s\n", q, $$0, q}' "$$d/rms_sm90a.ptx"; \
-		echo ";"; \
-		echo "static const char RT_HOPPER_SOC_SM90A_PTX[] ="; \
-		awk 'BEGIN{q="\""} /^\/\//{next} /^[[:space:]]*\.file[[:space:]]/{next} {gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s%s\\n%s\n", q, $$0, q}' "$$d/sm90a.ptx"; \
-		echo ";"; \
-	} > ../rt_cuda_hopper_soc_ptx.c; \
-	ls -lh ../rt_cuda_hopper_soc_ptx.c
+	test "$$(grep -Ec "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$" "$$d/rms_sm90a.log")" -eq 2; \
+	test "$$(grep -Ec "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$" "$$d/sm90a.log")" -eq 4; \
+	echo "[PASS] Pure-Alien Hopper sm_90a PTX audit: 6/6 entries, 0 spills, 0 stack"
 
 .PHONY: all test-host check-lines ptx-gen clean

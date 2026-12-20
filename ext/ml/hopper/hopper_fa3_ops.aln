@@ -1,0 +1,386 @@
+;;; ext/ml/hopper/hopper_fa3_ops.aln -- Shared Pure-Alien Hopper sm_90a FA3 Scheduler, Softmax & TMA Store.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Programmatically emits shared PTX 8.5 blocks
+;;; for both Hopper Persistent FA3 kernels (BF16 s2q2 and FP8 bc128):
+;;;   * fa3-decode-work: reverse-causal snake / KV-grouped persistent tile scheduler
+;;;   * fa3-softmax-pack: unscaled finite-checked online softmax with bounded FMA fast path + exact fallback
+;;;   * fa3-rescale-o: 64-accumulator O rescale
+;;;   * fa3-store-o: 4D TMA Store (SWIZZLE_128B) + LSE/norm + unaligned global fallback
+
+(module hopper_fa3_ops
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (export fa3-decode-work
+          fa3-softmax-pack
+          fa3-rescale-o
+          fa3-store-o)
+
+  ;; Emits persistent work-item decoder: unsigned %rwidx -> (%rb, %rh, %rhkv, %rqt).
+  (def fa3-decode-work ((pfx str)) -> (list str)
+    (let ((lc (cat pfx "_C")) (ls (cat pfx "_S")) (ld (cat pfx "_D")))
+      (pu/il (cat "mov.b32 %rew, %rwidx"
+                  "|@%pcaus bra " lc
+                  "|mul.lo.s32 %rt0, %rg_gqa, %rnqt"
+                  "|div.s32 %rt1, %rew, %rt0"
+                  "|mul.lo.s32 %rt2, %rt1, %rt0"
+                  "|sub.s32 %rt2, %rew, %rt2"
+                  "|div.s32 %rb, %rt1, %rhkv_n"
+                  "|mul.lo.s32 %rt3, %rb, %rhkv_n"
+                  "|sub.s32 %rhkv, %rt1, %rt3"
+                  "|div.s32 %rqt, %rt2, %rg_gqa"
+                  "|mul.lo.s32 %rt3, %rqt, %rg_gqa"
+                  "|sub.s32 %rt3, %rt2, %rt3"
+                  "|mul.lo.s32 %rh, %rhkv, %rg_gqa"
+                  "|add.s32 %rh, %rh, %rt3"
+                  "|bra " ld
+                  "|" lc ":"
+                  "|div.u32 %rt0, %rwidx, %rgrid"
+                  "|and.b32 %rt1, %rt0, 1"
+                  "|setp.eq.u32 %p0, %rt1, 0"
+                  "|@%p0 bra " ls
+                  "|mul.lo.u32 %rt1, %rt0, %rgrid"
+                  "|sub.u32 %rt2, %rnwork, %rt1"
+                  "|min.u32 %rt2, %rt2, %rgrid"
+                  "|sub.u32 %rt3, %rwidx, %rt1"
+                  "|sub.u32 %rt2, %rt2, 1"
+                  "|sub.u32 %rt2, %rt2, %rt3"
+                  "|add.u32 %rt2, %rt1, %rt2"
+                  "|mov.b32 %rew, %rt2"
+                  "|" ls ":"
+                  "|mul.lo.s32 %rt0, %rb_n, %rh_n"
+                  "|div.s32 %rt1, %rew, %rt0"
+                  "|mul.lo.s32 %rt2, %rt1, %rt0"
+                  "|sub.s32 %rt2, %rew, %rt2"
+                  "|sub.s32 %rqt, %rnqt, 1"
+                  "|sub.s32 %rqt, %rqt, %rt1"
+                  "|div.s32 %rb, %rt2, %rh_n"
+                  "|mul.lo.s32 %rt3, %rb, %rh_n"
+                  "|sub.s32 %rh, %rt2, %rt3"
+                  "|div.s32 %rhkv, %rh, %rg_gqa"
+                  "|" ld ":"))))
+
+  ;; Emits unrolled row-max (unmasked or causal/Sk masked) over %fs0..%fs63 into %frm0, %frm1 in O(N).
+  (def- emit-rmax-loop ((masked bool)) -> (list str)
+    (pu/for-n 16
+              (lambda ((nt i64))
+                (let* ((b4 (fx* nt 4))
+                       (s0 (cat "%fs" (str b4))) (s1 (cat "%fs" (str (fx+ b4 1))))
+                       (s2 (cat "%fs" (str (fx+ b4 2)))) (s3 (cat "%fs" (str (fx+ b4 3))))
+                       (mk (if masked
+                             (pu/il (cat "add.s32 %rt0, %rk0, " (str (fx* nt 8))
+                                         "|add.s32 %rt0, %rt0, %rcsub"
+                                         "|add.s32 %rt1, %rt0, 1"
+                                         "|setp.ge.s32 %p1, %rt0, %relim0|selp.f32 " s0 ", 0fFF800000, " s0 ", %p1"
+                                         "|setp.ge.s32 %p1, %rt1, %relim0|selp.f32 " s1 ", 0fFF800000, " s1 ", %p1"
+                                         "|setp.ge.s32 %p1, %rt0, %relim1|selp.f32 " s2 ", 0fFF800000, " s2 ", %p1"
+                                         "|setp.ge.s32 %p1, %rt1, %relim1|selp.f32 " s3 ", 0fFF800000, " s3 ", %p1"))
+                             nil))
+                       (mx (pu/il (cat "max.NaN.f32 %ft0, " s0 ", " s1
+                                       "|max.NaN.f32 %frm0, %frm0, %ft0"
+                                       "|max.NaN.f32 %ft1, " s2 ", " s3
+                                       "|max.NaN.f32 %frm1, %frm1, %ft1"))))
+                  (pu/cat-lines (list mk mx))))))
+
+  ;; Emits exp2 of one logit sreg into dst using FMA fast path or overflow-safe (s - cm) * scl2e fallback.
+  (def- emit-exp-one ((use-fma bool) (clamp0 bool) (sreg str) (cm str) (nms str) (dst str)) -> (list str)
+    (let ((arg (if use-fma
+                 (list (pu/ins (cat "fma.rn.f32 " dst ", " sreg ", %fscl2e, " nms)))
+                 (pu/il (cat "sub.f32 " dst ", " sreg ", " cm
+                             "|testp.infinite.f32 %p1, " dst
+                             "|mul.f32 " dst ", " dst ", %fscl2e"
+                             "|testp.finite.f32 %p0, " sreg
+                             "|and.pred %p0, %p0, %p1"
+                             "|testp.finite.f32 %p1, " cm
+                             "|and.pred %p0, %p0, %p1"
+                             "|mul.f32 %ft0, " sreg ", %fscl2e"
+                             "|mul.f32 %ft1, " cm ", %fscl2e"
+                             "|sub.f32 %ft0, %ft0, %ft1"
+                             "|selp.f32 " dst ", %ft0, " dst ", %p0")))))
+      (if (or clamp0 (not use-fma))
+        (append arg (list (pu/ins (cat "min.NaN.f32 " dst ", " dst ", 0f00000000")) (h90/ex2-ftz dst dst)))
+        (append arg (list (h90/ex2-ftz dst dst))))))
+
+  ;; Emits BF16 softmax exp+pack loop (ks = 0..7) into p-pfx[0..31], accumulating %frs0, %frs1 in O(N).
+  (def- emit-pack-bf16 ((use-fma bool) (p-pfx str)) -> (list str)
+    (pu/for-n 8
+              (lambda ((ks i64))
+                (let* ((ta (fx* ks 8)) (tb (fx+ ta 4)) (pb (fx* ks 4))
+                       (e0 (emit-exp-one use-fma nil (cat "%fs" (str ta)) "%fcm0" "%fnms0" "%fe0"))
+                       (e1 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ ta 1))) "%fcm0" "%fnms0" "%fe1"))
+                       (e2 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ ta 2))) "%fcm1" "%fnms1" "%fe2"))
+                       (e3 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ ta 3))) "%fcm1" "%fnms1" "%fe3"))
+                       (e4 (emit-exp-one use-fma nil (cat "%fs" (str tb)) "%fcm0" "%fnms0" "%fe4"))
+                       (e5 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ tb 1))) "%fcm0" "%fnms0" "%fe5"))
+                       (e6 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ tb 2))) "%fcm1" "%fnms1" "%fe6"))
+                       (e7 (emit-exp-one use-fma nil (cat "%fs" (str (fx+ tb 3))) "%fcm1" "%fnms1" "%fe7"))
+                       (pk (list (h90/bf16x2-pack (cat p-pfx (str pb)) "%fe0" "%fe1")
+                                 (h90/bf16x2-pack (cat p-pfx (str (fx+ pb 1))) "%fe2" "%fe3")
+                                 (h90/bf16x2-pack (cat p-pfx (str (fx+ pb 2))) "%fe4" "%fe5")
+                                 (h90/bf16x2-pack (cat p-pfx (str (fx+ pb 3))) "%fe6" "%fe7")
+                                 (pu/ins "add.f32 %fe0, %fe0, %fe1")
+                                 (pu/ins "add.f32 %fe4, %fe4, %fe5")
+                                 (pu/ins "add.f32 %fe0, %fe0, %fe4")
+                                 (pu/ins "add.f32 %frs0, %frs0, %fe0")
+                                 (pu/ins "add.f32 %fe2, %fe2, %fe3")
+                                 (pu/ins "add.f32 %fe6, %fe6, %fe7")
+                                 (pu/ins "add.f32 %fe2, %fe2, %fe6")
+                                 (pu/ins "add.f32 %frs1, %frs1, %fe2"))))
+                  (pu/cat-lines (list e0 e1 e2 e3 e4 e5 e6 e7 pk))))))
+
+  ;; Emits FP8 256x-scaled softmax exp+pack for one (ks, pair) into p-pfx[4*ks + 2*pair + {0,1}].
+  (def- emit-pack-fp8-pair ((use-fma bool) (p-pfx str) (ks i64) (pr i64)) -> (list str)
+    (let* ((ta (fx* (fx+ (fx* ks 4) (fx* pr 2)) 4))
+           (tb (fx+ ta 4))
+           (dst0 (cat p-pfx (str (fx+ (fx* ks 4) (fx* pr 2)))))
+           (dst1 (cat p-pfx (str (fx+ (fx* ks 4) (fx+ (fx* pr 2) 1)))))
+           (a0 (emit-exp-one use-fma t (cat "%fs" (str ta)) "%fcm0" "%fnms0" "%fe0"))
+           (a1 (emit-exp-one use-fma t (cat "%fs" (str (fx+ ta 1))) "%fcm0" "%fnms0" "%fe1"))
+           (b0 (emit-exp-one use-fma t (cat "%fs" (str tb)) "%fcm0" "%fnms0" "%fe4"))
+           (b1 (emit-exp-one use-fma t (cat "%fs" (str (fx+ tb 1))) "%fcm0" "%fnms0" "%fe5"))
+           (a2 (emit-exp-one use-fma t (cat "%fs" (str (fx+ ta 2))) "%fcm1" "%fnms1" "%fe2"))
+           (a3 (emit-exp-one use-fma t (cat "%fs" (str (fx+ ta 3))) "%fcm1" "%fnms1" "%fe3"))
+           (b2 (emit-exp-one use-fma t (cat "%fs" (str (fx+ tb 2))) "%fcm1" "%fnms1" "%fe6"))
+           (b3 (emit-exp-one use-fma t (cat "%fs" (str (fx+ tb 3))) "%fcm1" "%fnms1" "%fe7"))
+           (pk0 (pu/cat-lines
+                  (list (pu/il "mul.f32 %fe0, %fe0, 0f43800000|mul.f32 %fe1, %fe1, 0f43800000|mul.f32 %fe4, %fe4, 0f43800000|mul.f32 %fe5, %fe5, 0f43800000")
+                        (list (h90/e4m3x2-pack "%h0" "%fe0" "%fe1")
+                              (h90/e4m3x2-pack "%h1" "%fe4" "%fe5")
+                              (pu/ins (cat "mov.b32 " dst0 ", {%h0, %h1}")))
+                        (pu/il "add.f32 %fe0, %fe0, %fe1|add.f32 %fe4, %fe4, %fe5|add.f32 %fe0, %fe0, %fe4|add.f32 %frs0, %frs0, %fe0"))))
+           (pk1 (pu/cat-lines
+                  (list (pu/il "mul.f32 %fe2, %fe2, 0f43800000|mul.f32 %fe3, %fe3, 0f43800000|mul.f32 %fe6, %fe6, 0f43800000|mul.f32 %fe7, %fe7, 0f43800000")
+                        (list (h90/e4m3x2-pack "%h0" "%fe2" "%fe3")
+                              (h90/e4m3x2-pack "%h1" "%fe6" "%fe7")
+                              (pu/ins (cat "mov.b32 " dst1 ", {%h0, %h1}")))
+                        (pu/il "add.f32 %fe2, %fe2, %fe3|add.f32 %fe6, %fe6, %fe7|add.f32 %fe2, %fe2, %fe6|add.f32 %frs1, %frs1, %fe2")))))
+      (pu/cat-lines (list a0 a1 b0 b1 pk0 a2 a3 b2 b3 pk1))))
+
+  ;; Unrolls FP8 pack over ks=0..3, pair=0..1 in O(N).
+  (def- emit-pack-fp8 ((use-fma bool) (p-pfx str)) -> (list str)
+    (pu/for-n 4
+              (lambda ((ks i64))
+                (pu/cat-lines (list (emit-pack-fp8-pair use-fma p-pfx ks 0)
+                                    (emit-pack-fp8-pair use-fma p-pfx ks 1))))))
+
+  ;; Emits overflow-safe softmax rescale factor exp2((mold - mnew) * scl2e) into dst (%fal0/%fal1).
+  (def- emit-rescale-alpha ((mold str) (mnew str) (dst str) (lok str)) -> (list str)
+    (pu/il (cat "testp.finite.f32 %p1, " mnew
+                "|setp.nan.f32 %p3, " mnew ", " mnew
+                "|setp.eq.f32 %p2, " mold ", " mnew
+                "|sub.f32 %ft0, " mold ", " mnew
+                "|setp.eq.f32 %p0, %ft0, 0fFF800000"
+                "|mul.f32 %ft0, %ft0, %fscl2e"
+                "|@!%p0 bra " lok
+                "|testp.finite.f32 %p0, " mold
+                "|and.pred %p0, %p0, %p1"
+                "|@!%p0 bra " lok
+                "|mul.f32 %ft0, " mold ", %fscl2e"
+                "|mul.f32 %ft1, " mnew ", %fscl2e"
+                "|sub.f32 %ft0, %ft0, %ft1"
+                "|" lok ":"
+                "|min.NaN.f32 %ft0, %ft0, 0f00000000"
+                "|ex2.approx.ftz.f32 %ft0, %ft0"
+                "|selp.f32 %ft0, %ft0, 0f00000000, %p1"
+                "|selp.f32 %ft0, " mnew ", %ft0, %p3"
+                "|selp.f32 " dst ", 0f3F800000, %ft0, %p2")))
+
+  ;; Emits complete online softmax + pack (BF16 or FP8) for one 128-col KV tile at %rk0.
+  (def fa3-softmax-pack ((is-fp8 bool) (is-first bool) (p-pfx str) (lbl str)) -> (list str)
+    (let ((lmk (cat lbl "_MK")) (lmd (cat lbl "_MD")) (lex (cat lbl "_EX")) (lpd (cat lbl "_PD"))
+          (pk-fma (if is-fp8 (emit-pack-fp8 t p-pfx) (emit-pack-bf16 t p-pfx)))
+          (pk-ex  (if is-fp8 (emit-pack-fp8 nil p-pfx) (emit-pack-bf16 nil p-pfx)))
+          (upd-m (if is-first
+                   (pu/il "mov.f32 %fal0, 0f3F800000|mov.f32 %fal1, 0f3F800000|mov.f32 %fm0, %fnm0|mov.f32 %fm1, %fnm1")
+                   (pu/cat-lines
+                     (list (emit-rescale-alpha "%fm0" "%fnm0" "%fal0" (cat lbl "_A0"))
+                           (emit-rescale-alpha "%fm1" "%fnm1" "%fal1" (cat lbl "_A1"))
+                           (pu/il "mul.f32 %fl0, %fl0, %fal0|mul.f32 %fl1, %fl1, %fal1|mov.f32 %fm0, %fnm0|mov.f32 %fm1, %fnm1"))))))
+      (pu/cat-lines
+        (list (pu/il (cat "mov.f32 %frm0, 0fFF800000|mov.f32 %frm1, 0fFF800000"
+                          "|add.u32 %rt0, %rk0, 128"
+                          "|setp.le.u32 %p0, %rt0, %relim0|not.pred %p1, %pcaus|or.pred %p0, %p0, %p1"
+                          "|setp.le.u32 %p1, %rt0, %rsk|and.pred %p0, %p0, %p1"
+                          "|@!%p0 bra " lmk))
+              (emit-rmax-loop nil)
+              (list (pu/ins (cat "bra " lmd)) (cat lmk ":"))
+              (emit-rmax-loop t)
+              (list (cat lmd ":")
+                    (h90/shfl-bfly-f32 "%ft0" "%frm0" 1) (pu/ins "max.NaN.f32 %frm0, %frm0, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frm0" 2) (pu/ins "max.NaN.f32 %frm0, %frm0, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frm1" 1) (pu/ins "max.NaN.f32 %frm1, %frm1, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frm1" 2) (pu/ins "max.NaN.f32 %frm1, %frm1, %ft0")
+                    (pu/ins "max.NaN.f32 %fnm0, %fm0, %frm0") (pu/ins "max.NaN.f32 %fnm1, %fm1, %frm1"))
+              upd-m
+              (pu/il (cat "mov.f32 %frs0, 0f00000000|mov.f32 %frs1, 0f00000000"
+                          "|setp.eq.f32 %p1, %fm0, 0fFF800000|setp.eq.f32 %p2, %fm1, 0fFF800000"
+                          "|selp.f32 %fcm0, 0f00000000, %fm0, %p1|selp.f32 %fcm1, 0f00000000, %fm1, %p2"
+                          "|testp.finite.f32 %p1, %fm0|testp.finite.f32 %p2, %fm1"
+                          "|mul.f32 %ft0, %fm0, %fscl2e|neg.f32 %ft0, %ft0|selp.f32 %fnms0, %ft0, 0f7F800000, %p1"
+                          "|mul.f32 %ft1, %fm1, %fscl2e|neg.f32 %ft1, %ft1|selp.f32 %fnms1, %ft1, 0f7F800000, %p2"
+                          "|abs.f32 %ft0, %fnms0|abs.f32 %ft1, %fnms1"
+                          "|setp.le.f32 %p1, %ft0, 0f44800000|setp.le.f32 %p2, %ft1, 0f44800000"
+                          "|and.pred %p0, %p1, %p2|@!%p0 bra " lex))
+              pk-fma
+              (list (pu/ins (cat "bra " lpd)) (cat lex ":"))
+              pk-ex
+              (list (cat lpd ":")
+                    (h90/shfl-bfly-f32 "%ft0" "%frs0" 1) (pu/ins "add.f32 %frs0, %frs0, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frs0" 2) (pu/ins "add.f32 %frs0, %frs0, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frs1" 1) (pu/ins "add.f32 %frs1, %frs1, %ft0")
+                    (h90/shfl-bfly-f32 "%ft0" "%frs1" 2) (pu/ins "add.f32 %frs1, %frs1, %ft0")
+                    (pu/ins "add.f32 %fl0, %fl0, %frs0") (pu/ins "add.f32 %fl1, %fl1, %frs1"))))))
+
+  ;; Public wrapper emitting 64-accumulator O rescale in O(N).
+  (def fa3-rescale-o () -> (list str)
+    (pu/for-n 16
+              (lambda ((nt i64))
+                (let ((b4 (fx* nt 4)))
+                  (list (pu/ins (cat "mul.f32 %fo" (str b4) ", %fo" (str b4) ", %fal0"))
+                        (pu/ins (cat "mul.f32 %fo" (str (fx+ b4 1)) ", %fo" (str (fx+ b4 1)) ", %fal0"))
+                        (pu/ins (cat "mul.f32 %fo" (str (fx+ b4 2)) ", %fo" (str (fx+ b4 2)) ", %fal1"))
+                        (pu/ins (cat "mul.f32 %fo" (str (fx+ b4 3)) ", %fo" (str (fx+ b4 3)) ", %fal1")))))))
+
+  ;; Emits one 8-tile SWIZZLE_128B BF16x2 SMEM slab (sl in {0, 1}) for 4D TMA Store in O(N).
+  (def- emit-o-tma-slab ((sl i64)) -> (list str)
+    (pu/for-n 8
+              (lambda ((nt-loc i64))
+                (let* ((nt (fx+ (fx* sl 8) nt-loc))
+                       (b4 (fx* nt 4))
+                       (sl-off (fx* sl 8192))
+                       (cb-c (fx* nt-loc 16)))
+                  (pu/cat-lines
+                    (list (pu/il (cat "add.u32 %rt0, %rcsub2, " (str cb-c)
+                                      "|shr.u32 %rt1, %rt0, 4|and.b32 %rt2, %rt0, 15"
+                                      "|xor.b32 %rt3, %rt1, %rsw0|shl.b32 %rt3, %rt3, 4"
+                                      "|add.u32 %rt3, %rt3, %rt2|add.u32 %rt3, %rt3, %rr0_128"
+                                      "|add.u32 %rt3, %rt3, %rmyepi|add.u32 %rt3, %rt3, " (str sl-off)
+                                      "|xor.b32 %rt4, %rt1, %rsw1|shl.b32 %rt4, %rt4, 4"
+                                      "|add.u32 %rt4, %rt4, %rt2|add.u32 %rt4, %rt4, %rr1_128"
+                                      "|add.u32 %rt4, %rt4, %rmyepi|add.u32 %rt4, %rt4, " (str sl-off)
+                                      "|mul.f32 %ft0, %fo" (str b4) ", %fsc0"
+                                      "|mul.f32 %ft1, %fo" (str (fx+ b4 1)) ", %fsc0"
+                                      "|mul.f32 %ft2, %fo" (str (fx+ b4 2)) ", %fsc1"
+                                      "|mul.f32 %ft3, %fo" (str (fx+ b4 3)) ", %fsc1"))
+                          (list (h90/bf16x2-pack "%rpk0" "%ft0" "%ft1")
+                                (h90/bf16x2-pack "%rpk1" "%ft2" "%ft3")
+                                (pu/ins "st.shared.u32 [%rt3], %rpk0")
+                                (pu/ins "st.shared.u32 [%rt4], %rpk1"))))))))
+
+  ;; Emits fallback global BF16 store loop (nt = 0..15) supporting both 4B-aligned and 2B-aligned O in O(N).
+  (def- emit-o-glob-loop () -> (list str)
+    (pu/for-n 16
+              (lambda ((nt i64))
+                (let* ((b4 (fx* nt 4))
+                       (l0a (cat "L_OG0A_" (str nt))) (l0d (cat "L_OG0D_" (str nt)))
+                       (l1a (cat "L_OG1A_" (str nt))) (l1d (cat "L_OG1D_" (str nt))))
+                  (pu/cat-lines
+                    (list (pu/il (cat "add.u64 %rdcol, %rdcsub, " (str (fx* nt 8))
+                                      "|@!%pql0 bra " l0d
+                                      "|add.u64 %rdt0, %rdo0_b, %rdcol|shl.b64 %rdt0, %rdt0, 1|add.u64 %rdt0, %rdoptr, %rdt0"
+                                      "|mul.f32 %ft0, %fo" (str b4) ", %fsc0|mul.f32 %ft1, %fo" (str (fx+ b4 1)) ", %fsc0"
+                                      "|@%poal4 bra " l0a
+                                      "|cvt.rn.bf16.f32 %h0, %ft0|cvt.rn.bf16.f32 %h1, %ft1"
+                                      "|st.global.b16 [%rdt0], %h0|st.global.b16 [%rdt0+2], %h1|bra " l0d
+                                      "|" l0a ":"))
+                          (list (h90/bf16x2-pack "%rpk0" "%ft0" "%ft1")
+                                (pu/ins "st.global.u32 [%rdt0], %rpk0")
+                                (cat l0d ":"))
+                          (pu/il (cat "@!%pql1 bra " l1d
+                                      "|add.u64 %rdt0, %rdo1_b, %rdcol|shl.b64 %rdt0, %rdt0, 1|add.u64 %rdt0, %rdoptr, %rdt0"
+                                      "|mul.f32 %ft2, %fo" (str (fx+ b4 2)) ", %fsc1|mul.f32 %ft3, %fo" (str (fx+ b4 3)) ", %fsc1"
+                                      "|@%poal4 bra " l1a
+                                      "|cvt.rn.bf16.f32 %h0, %ft2|cvt.rn.bf16.f32 %h1, %ft3"
+                                      "|st.global.b16 [%rdt0], %h0|st.global.b16 [%rdt0+2], %h1|bra " l1d
+                                      "|" l1a ":"))
+                          (list (h90/bf16x2-pack "%rpk1" "%ft2" "%ft3")
+                                (pu/ins "st.global.u32 [%rdt0], %rpk1")
+                                (cat l1d ":"))))))))
+
+  ;; Emits LSE + optional norm_ptr writes + 4D TMA Store / global fallback epilogue.
+  (def fa3-store-o ((has-norm bool) (fp8-scaled bool)) -> (list str)
+    (let ((bias-hex (if fp8-scaled "0f40B17218" "0f00000000"))
+          (norm-blk (if has-norm
+                      (pu/il (cat "setp.eq.u64 %p0, %rdnorm, 0|@%p0 bra L_SN_DN"
+                                  "|mul.lo.s32 %rt0, %rb, %rh_n|add.s32 %rt0, %rt0, %rh"
+                                  "|cvt.u64.s32 %rdt0, %rt0|cvt.u64.s32 %rdt1, %rsq|mul.lo.u64 %rdt0, %rdt0, %rdt1"
+                                  "|@!%pql0 bra L_SN1"
+                                  "|cvt.u64.s32 %rdt1, %rql0|add.u64 %rdt1, %rdt0, %rdt1|shl.b64 %rdt1, %rdt1, 3|add.u64 %rdt1, %rdnorm, %rdt1"
+                                  "|mul.f32 %ft0, %fm0, %feffs|selp.f32 %ft0, %ft0, 0fFF800000, %pl0pos"
+                                  "|add.f32 %ft1, %fl0, %fm0|selp.f32 %ft0, %ft1, %ft0, %pbad0"
+                                  "|st.global.f32 [%rdt1], %ft0|st.global.f32 [%rdt1+4], %finv0"
+                                  "|L_SN1:|@!%pql1 bra L_SN_DN"
+                                  "|cvt.u64.s32 %rdt1, %rql1|add.u64 %rdt1, %rdt0, %rdt1|shl.b64 %rdt1, %rdt1, 3|add.u64 %rdt1, %rdnorm, %rdt1"
+                                  "|mul.f32 %ft0, %fm1, %feffs|selp.f32 %ft0, %ft0, 0fFF800000, %pl1pos"
+                                  "|add.f32 %ft1, %fl1, %fm1|selp.f32 %ft0, %ft1, %ft0, %pbad1"
+                                  "|st.global.f32 [%rdt1], %ft0|st.global.f32 [%rdt1+4], %finv1"
+                                  "|L_SN_DN:"))
+                      nil)))
+      (append (pu/il (cat "setp.nan.f32 %pbad0, %fl0, %fm0|setp.nan.f32 %pbad1, %fl1, %fm1"
+                          "|setp.gt.f32 %pl0pos, %fl0, 0f00000000|setp.gt.f32 %pl1pos, %fl1, 0f00000000"
+                          "|mov.f32 %finv0, 0f00000000|@%pl0pos div.rn.f32 %finv0, 0f3F800000, %fl0"
+                          "|add.f32 %ft0, %fl0, %fm0|selp.f32 %finv0, %ft0, %finv0, %pbad0"
+                          "|mov.f32 %finv1, 0f00000000|@%pl1pos div.rn.f32 %finv1, 0f3F800000, %fl1"
+                          "|add.f32 %ft1, %fl1, %fm1|selp.f32 %finv1, %ft1, %finv1, %pbad1"
+                          "|mul.f32 %fsc0, %finv0, %fouts|mul.f32 %fsc1, %finv1, %fouts"
+                          "|add.s32 %rql0, %rqwg, %rr0|add.s32 %rql1, %rqwg, %rr1"
+                          "|setp.lt.s32 %pql0, %rql0, %rsq|setp.lt.s32 %pql1, %rql1, %rsq"
+                          "|and.b32 %rt0, %rlane, 3|setp.ne.u32 %p0, %rt0, 0|@%p0 bra L_SM_DN"
+                          "|setp.eq.u64 %p0, %rdlse, 0|@%p0 bra L_SL_DN"
+                          "|and.b32 %rt0, %rutma, 2|setp.ne.u32 %p0, %rt0, 0|@%p0 bra L_SL_HB"
+                          "|mul.lo.s32 %rt0, %rb, %rh_n|add.s32 %rt0, %rt0, %rh"
+                          "|cvt.u64.s32 %rdt0, %rt0|cvt.u64.s32 %rdt1, %rsq|mul.lo.u64 %rdlb, %rdt0, %rdt1|bra L_SL_WR"
+                          "|L_SL_HB:"
+                          "|cvt.u64.s32 %rdt0, %rb_n|cvt.u64.s32 %rdt1, %rsq|mul.lo.u64 %rdt0, %rdt0, %rdt1"
+                          "|cvt.u64.s32 %rdt1, %rh|mul.lo.u64 %rdlb, %rdt1, %rdt0"
+                          "|cvt.u64.s32 %rdt0, %rb|cvt.u64.s32 %rdt1, %rsq|mul.lo.u64 %rdt0, %rdt0, %rdt1|add.u64 %rdlb, %rdlb, %rdt0"
+                          "|L_SL_WR:|@!%pql0 bra L_SL1"
+                          "|cvt.u64.s32 %rdt0, %rql0|add.u64 %rdt0, %rdlb, %rdt0|shl.b64 %rdt0, %rdt0, 2|add.u64 %rdt0, %rdlse, %rdt0"
+                          "|lg2.approx.f32 %ft0, %fl0|mul.f32 %ft0, %ft0, 0f3F317218|sub.f32 %ft0, %ft0, " bias-hex
+                          "|fma.rn.f32 %ft0, %fm0, %feffs, %ft0|selp.f32 %ft0, %ft0, 0fFF800000, %pl0pos"
+                          "|add.f32 %ft1, %fl0, %fm0|selp.f32 %ft0, %ft1, %ft0, %pbad0"
+                          "|st.global.f32 [%rdt0], %ft0"
+                          "|L_SL1:|@!%pql1 bra L_SL_DN"
+                          "|cvt.u64.s32 %rdt0, %rql1|add.u64 %rdt0, %rdlb, %rdt0|shl.b64 %rdt0, %rdt0, 2|add.u64 %rdt0, %rdlse, %rdt0"
+                          "|lg2.approx.f32 %ft0, %fl1|mul.f32 %ft0, %ft0, 0f3F317218|sub.f32 %ft0, %ft0, " bias-hex
+                          "|fma.rn.f32 %ft0, %fm1, %feffs, %ft0|selp.f32 %ft0, %ft0, 0fFF800000, %pl1pos"
+                          "|add.f32 %ft1, %fl1, %fm1|selp.f32 %ft0, %ft1, %ft0, %pbad1"
+                          "|st.global.f32 [%rdt0], %ft0|L_SL_DN:"))
+              norm-blk
+              (pu/il (cat "L_SM_DN:|and.b32 %rt0, %rutma, 1|setp.eq.u32 %p0, %rt0, 0|@%p0 bra L_OGLOB"
+                          "|sub.s32 %rt0, %rsq, 64|setp.gt.s32 %p0, %rqwg, %rt0|@%p0 bra L_OGLOB"
+                          "|setp.le.s32 %p0, %repicnt, 0|@%p0 bra L_OT_W"
+                          "|@!%pwgt0 bra L_OT_B|cp.async.bulk.wait_group.read 0"
+                          "|L_OT_B:|bar.sync %rwgbar, 128|L_OT_W:"))
+              (emit-o-tma-slab 0)
+              (emit-o-tma-slab 1)
+              (list (h90/fence-proxy-async)
+                    (pu/ins "bar.sync %rwgbar, 128")
+                    (pu/ins "@!%pwgt0 bra L_OT_NX")
+                    (h90/tma-store-4d "%rdtmo" "0" "%rh" "%rqwg" "%rb" "%rmyepi")
+                    (pu/ins "add.u32 %rt1, %rmyepi, 8192")
+                    (h90/tma-store-4d "%rdtmo" "64" "%rh" "%rqwg" "%rb" "%rt1")
+                    (h90/tma-commit)
+                    "L_OT_NX:"
+                    (pu/ins "mov.s32 %repicnt, 1")
+                    (pu/ins "bra L_OE_DN")
+                    "L_OGLOB:"
+                    (pu/ins "and.b64 %rdt0, %rdoptr, 3")
+                    (pu/ins "setp.eq.u64 %poal4, %rdt0, 0")
+                    (pu/ins "cvt.u64.s32 %rdt0, %rb")
+                    (pu/ins "cvt.u64.s32 %rdt1, %rsq")
+                    (pu/ins "mul.lo.u64 %rdlb, %rdt0, %rdt1")
+                    (pu/ins "cvt.u64.s32 %rdt0, %rql0")
+                    (pu/ins "add.u64 %rdt0, %rdlb, %rdt0")
+                    (pu/ins "cvt.u64.s32 %rdt1, %rh_n")
+                    (pu/ins "mul.lo.u64 %rdo0_b, %rdt0, %rdt1")
+                    (pu/ins "cvt.u64.s32 %rdt0, %rh")
+                    (pu/ins "add.u64 %rdo0_b, %rdo0_b, %rdt0")
+                    (pu/ins "shl.b64 %rdo0_b, %rdo0_b, 7")
+                    (pu/ins "cvt.u64.s32 %rdt0, %rql1")
+                    (pu/ins "add.u64 %rdt0, %rdlb, %rdt0")
+                    (pu/ins "mul.lo.u64 %rdo1_b, %rdt0, %rdt1")
+                    (pu/ins "cvt.u64.s32 %rdt0, %rh")
+                    (pu/ins "add.u64 %rdo1_b, %rdo1_b, %rdt0")
+                    (pu/ins "shl.b64 %rdo1_b, %rdo1_b, 7"))
+              (emit-o-glob-loop)
+              (list "L_OE_DN:")))))

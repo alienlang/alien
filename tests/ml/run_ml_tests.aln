@@ -1818,6 +1818,9 @@
       (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
         "M17_SM90A_WGMMA_FFI_OK")
+      (run-marker-check repo-dir "Hopper sm_90a Pure-Alien PTX emitters, ISA primitives & host suite (test-hopper-soc)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m30_hopper_sm90a_pure_aln_test.aln") nil
+        "M30_HOPPER_SM90A_PURE_ALN_OK")
       (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
         "M18_FP8_LT_FFI_OK")
