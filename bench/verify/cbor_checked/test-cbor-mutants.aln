@@ -1,0 +1,355 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked RFC 8949 CBOR Lean 4.36.0 proof suite.
+;;; Reads the shared root manifest bench/verify/cbor_checked/cbor_roots.txt, positive-control
+;;; checks unmutated CborCheckedProof.lean first, then injects 31 strictly non-equivalent
+;;; planted faults directly into temp copies of lib/cbor_checked.aln, re-extracts
+;;; CborCheckedExtracted via build/alien + build/alien-lean, verifies every mutated
+;;; extraction compiles cleanly, and asserts Lean rejects the SPECIFIC pinned target theorem in
+;;; bench/verify/cbor_checked/CborCheckedProof.lean with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (values nil haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/cbor_checked/cbor_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end ")
+              (s/starts-with t0 "#print "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Parse optional `--jobs <N>` CLI argument (default 8, clamped to 1..12).
+(def- parse-jobs-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 8)
+    ((and (equal (car args) "--jobs") (pairp (cdr args)))
+     (let ((j (int (cadr args)))) (cond ((fx< j 1) 1) ((fx> j 12) 12) (t j))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated CborCheckedExtracted.olean and verify CborCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "CborCheckedExtracted.olean")
+                                  "bench/verify/cbor_checked/CborCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated CborCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog: 31 strictly non-equivalent planted faults across lib/cbor_checked.aln.
+(def- cbor-mutants () -> (list (list str))
+  (list
+    (list "M01_cbor_canon_ai24_thresh" "cbor_checked.aln" "cbor_canon_ai_iff"
+          "((= ai 24) (and (= hi 0) (>= lo 24) (<= lo 255)))"
+          "((= ai 24) (and (= hi 0) (>= lo 23) (<= lo 255)))")
+    (list "M02_cbor_canon_ai25_thresh" "cbor_checked.aln" "cbor_canon_ai_iff"
+          "((= ai 25) (and (= hi 0) (>= lo 256) (<= lo 65535)))"
+          "((= ai 25) (and (= hi 0) (>= lo 255) (<= lo 65535)))")
+    (list "M03_cbor_canon_ai26_thresh" "cbor_checked.aln" "cbor_canon_ai_iff"
+          "((= ai 26) (and (= hi 0) (>= lo 65536)))"
+          "((= ai 26) (and (= hi 0) (>= lo 65535)))")
+    (list "M04_cbor_canon_ai27_hi0" "cbor_checked.aln" "cbor_canon_ai_iff"
+          "((= ai 27) (> hi 0))"
+          "((= ai 27) (>= hi 0))")
+    (list "M05_cbor_simple_below32" "cbor_checked.aln" "cbor_simple_valid_iff"
+          "((= ai 24) (and (>= b1 32) (<= b1 255)))"
+          "((= ai 24) (and (>= b1 24) (<= b1 255)))")
+    (list "M06_cbor_f16_noncanon_nan" "cbor_checked.aln" "cbor_float_canon_iff"
+          "(or (<= (mod lo 32768) 31744) (= lo 32256))"
+          "(or (<= (mod lo 32768) 31744) (= lo 32257))")
+    (list "M07_cbor_f32_allow_inf" "cbor_checked.aln" "cbor_float_canon_iff"
+          "((= e 255) nil)"
+          "((= e 255) t)")
+    (list "M08_cbor_f32_allow_zero" "cbor_checked.aln" "cbor_float_canon_iff"
+          "((= e 0) (> m 0))"
+          "((= e 0) (>= m 0))")
+    (list "M09_cbor_f32_narrow_f16" "cbor_checked.aln" "cbor_float_canon_iff"
+          "((and (>= e 113) (<= e 142)) (not (= (mod m 8192) 0)))"
+          "((and (>= e 113) (<= e 142)) t)")
+    (list "M10_cbor_f64_allow_inf" "cbor_checked.aln" "cbor_float_canon_iff"
+          "((= e 2047) nil)"
+          "((= e 2047) t)")
+    (list "M11_cbor_f64_narrow_f32" "cbor_checked.aln" "cbor_float_canon_iff"
+          "((and (>= e 897) (<= e 1150)) (not (= (mod lo 536870912) 0)))"
+          "((and (>= e 897) (<= e 1150)) t)")
+    (list "M12_cbor_utf8_overlong_c0" "cbor_checked.aln" "cbor_utf8_step_iff"
+          "((< b 194) 0)"
+          "((< b 192) 0)")
+    (list "M13_cbor_utf8_e0_overlong" "cbor_checked.aln" "cbor_utf8_step_iff"
+          "(if (= b 224) 160 128)"
+          "(if (= b 224) 128 128)")
+    (list "M14_cbor_utf8_surrogate" "cbor_checked.aln" "cbor_utf8_step_iff"
+          "(if (= b 237) 159 191)"
+          "(if (= b 237) 191 191)")
+    (list "M15_cbor_utf8_f4_ovf" "cbor_checked.aln" "cbor_utf8_step_iff"
+          "(if (= b 244) 143 191)"
+          "(if (= b 244) 191 191)")
+    (list "M16_cbor_bytes_lt_dup_key" "cbor_checked.aln" "cbor_bytes_lt_loop_iff"
+          "((>= s1 e1) (< s2 e2))"
+          "((>= s1 e1) (<= s2 e2))")
+    (list "M17_cbor_head_size_24" "cbor_checked.aln" "cbor_head_size_exact"
+          "((< lo 24) 1)"
+          "((<= lo 24) 1)")
+    (list "M18_cbor_encode_head_be16" "cbor_checked.aln" "cbor_encode_decode_head_roundtrip"
+          "(write-be16 (put-u8 out wp (+ base 25)) (+ wp 1) lo)"
+          "(write-be16 (put-u8 out wp (+ base 25)) (+ wp 1) (+ lo 1))")
+    (list "M19_cbor_decode_reserved_ai" "cbor_checked.aln" "cbor_decode_head_sound"
+          "((<= ai 30) (CborHeadRes mt ai 0 0 -3))"
+          "((<= ai 30) (CborHeadRes mt ai 0 0 -2))")
+    (list "M20_cbor_decode_ai31_mt0" "cbor_checked.aln" "cbor_decode_head_sound"
+          "(if (or det-mode (= mt 0) (= mt 1) (= mt 6))\n             (CborHeadRes mt ai 0 0 -4)"
+          "(if (or det-mode (= mt 1) (= mt 6))\n             (CborHeadRes mt ai 0 0 -4)")
+    (list "M21_cbor_encode_simple_24_31" "cbor_checked.aln" "cbor_encode_simple_sound"
+          "((or (< wp 0) (>= wp (u8-vec-len out)) (< sv 0) (> sv 255) (and (>= sv 24) (<= sv 31))) out)"
+          "((or (< wp 0) (>= wp (u8-vec-len out)) (< sv 0) (> sv 255) (and (>= sv 25) (<= sv 31))) out)")
+    (list "M22_cbor_encode_text_no_utf8" "cbor_checked.aln" "cbor_encode_text_utf8_guarded"
+          "(not (cbor-utf8-valid? src sp (+ sp slen))))\n      out"
+          "nil)\n      out")
+    (list "M23_cbor_map_key_order_skip" "cbor_checked.aln" "cbor_complete_item_rejects_unsorted_or_dup_key"
+          "(not (cbor-bytes-lt? buf ps pe cs pos))"
+          "nil")
+    (list "M24_cbor_val_exact_trailing" "cbor_checked.aln" "cbor_validate_into_exact"
+          "(if (and (>= r 0) exact (not (= r end)))\n            (put-i64 stk1 0 -1)"
+          "(if (and (>= r 0) exact nil)\n            (put-i64 stk1 0 -1)")
+    (list "C25_cbor_allow_nested_indef_chunk" "cbor_checked.aln" "cbor_scan_indef_rejects_bad_chunks"
+          "((= cai 31) (put-res2 sh -4 items))"
+          "((and nil (= cai 31)) (put-res2 sh -4 items))")
+    (list "C26_cbor_chunk_mt_mismatch" "cbor_checked.aln" "cbor_scan_indef_rejects_bad_chunks"
+          "((not (= cmt mt)) (put-res2 sh -9 items))"
+          "((and nil (not (= cmt mt))) (put-res2 sh -9 items))")
+    (list "C27_cbor_skip_chunk_utf8" "cbor_checked.aln" "cbor_scan_indef_rejects_bad_chunks"
+          "((and (= mt 3) (not (cbor-utf8-valid? buf cnext (+ cnext clo)))) (put-res2 sh -7 items))"
+          "((and nil (= mt 3)) (put-res2 sh -7 items))")
+    (list "C28_cbor_map_items_not_pairs" "cbor_checked.aln" "cbor_container_invariants"
+          "((or (> hi 0) (< lo 0) (> lo (/ (- end npos) 2))) (put-step4 stk0 -1 pos sp items1))"
+          "((or (> hi 0) (< lo 0) (> lo (- end npos))) (put-step4 stk0 -1 pos sp items1))")
+    (list "C29_cbor_odd_indef_map_break" "cbor_checked.aln" "cbor_container_invariants"
+          "(if (or (= kind 4) (= kind 5))"
+          "(if (or (= kind 4) (= kind 5) (= kind 7))")
+    (list "C30_cbor_neg_zero_flag_32769" "cbor_checked.aln" "cbor_validate_signed_zero_e2e"
+          "((= lo 32768) 2)"
+          "((= lo 32769) 2)")
+    (list "C31_cbor_sz_hash_no_norm" "cbor_checked.aln" "cbor_sz_hash_signed_zero_invariant"
+          "(nlo (if (and (= mt 7) (= ai 25) (= lo 32768)) 0 lo))"
+          "(nlo lo)")))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault, write extraction entry).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean"))
+         (entry (sh/path-join mdir "CborCheckedExtracted.entry.aln")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "result.aln" "cbor_checked.aln") mlib)
+                  (sh/write-atomic entry "(import cbor_checked)\n" 420)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mdir "CborCheckedExtracted.entry.aln"))
+           (expanded (sh/path-join mdir "CborCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "CborCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "CborCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "CborCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (cbor-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "cbor-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated CborCheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/cbor_checked/cbor_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "CborCheckedExtracted") ""))
+         (proof-file "bench/verify/cbor_checked/CborCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] cbor mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] cbor mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] cbor mutants: missing CborCheckedExtracted in cbor_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] cbor mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (cbor-mutants))) "/" (str (length (cbor-mutants)))
+                              " target-pinned real-production CBOR mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))
