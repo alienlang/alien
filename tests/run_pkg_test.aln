@@ -3717,10 +3717,34 @@
       "tests/cas_groebner_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "CAS_EDGE_OK TRIALS=51200" (mem-limits 16777216 536870912 0) (list (quote o2) (quote o2gc)))))
 
+;; Verifies autodiff_vec runs 500 passes with GC_COLLECTIONS=0 and exact 0-byte ALLOC_BYTES delta under GC64K.
+(def- run-autodiff-zero-alloc ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "autodiff_vec_alloc"))
+         (t1 (run-marker-check repo-dir "autodiff_vec zero-alloc build -O2"
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                 "--file" "tests/autodiff_vec_test.aln" "--bin" bin)
+               nil nil tally)))
+    (if (not (sh/file-p bin)) t1
+      (let* ((r0 (sh/exec-in-dir repo-dir nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "alloc-0") ""))
+             (o0 (cat (at r0 1) (at r0 2)))
+             (r5 (sh/exec-in-dir repo-dir nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "alloc-500") ""))
+             (o5 (cat (at r5 1) (at r5 2)))
+             (gc0 (stat-figure o0 "GC_COLLECTIONS="))
+             (gc5 (stat-figure o5 "GC_COLLECTIONS="))
+             (a0 (stat-figure o0 "ALLOC_BYTES="))
+             (a5 (stat-figure o5 "ALLOC_BYTES="))
+             (ok (and (fx= (at r0 0) 0) (fx= (at r5 0) 0)
+                      (s/contains o0 "AUTODIFF_VEC_ALLOC_OK") (s/contains o5 "AUTODIFF_VEC_ALLOC_OK")
+                      (fx= gc0 0) (fx= gc5 0) (fx> a0 0) (fx= a5 a0))))
+        (print (cat (if ok "[PASS] " "[FAIL] ")
+                    "autodiff_vec 0 vs 500 passes GC64K zero-alloc: gc0=" (str gc0)
+                    ", gc500=" (str gc5) ", alloc0=" (str a0) ", alloc500=" (str a5)))
+        (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
+
 ;; Strict module builds, exact transcript parity, and a bounded edge corpus in both -O2 modes.
-(def- run-autodiff ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- run-autodiff ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "autodiff_rules" "autodiff" "autodiff_rev" "nlsq_linear" "nlsq"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "autodiff_rules" "autodiff" "autodiff_rev" "autodiff_vec" "nlsq_linear" "nlsq"))
     (run-modes repo-dir alien "autodiff analytic and solver oracles" "tests/autodiff_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "autodiff" "tests/autodiff_test.aln")
@@ -3728,10 +3752,49 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
     (run-modes repo-dir alien "autodiff review regressions" "tests/autodiff_review_test.aln"
       (list "--strict-types" "--caps" "none") "AUTODIFF_REVIEW_OK" (all-modes))
+    (run-modes repo-dir alien "autodiff review regressions --acr" "tests/autodiff_review_test.aln"
+      (list "--acr" "--strict-types" "--caps" "none") "AUTODIFF_REVIEW_OK" (list 'o2gc))
     (run-pure-a64-marker repo-dir alien tmp-dir "autodiff_review" "tests/autodiff_review_test.aln" "AUTODIFF_REVIEW_OK")
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "autodiff_review" "tests/autodiff_review_test.aln"
+      (list "--strict-types" "--caps" "none") nil)
+    (run-modes repo-dir alien "autodiff_vec 256-bit graph/val digests, O(K) nested slices, sparse CoW" "tests/autodiff_vec_test.aln"
+      (list "--strict-types" "--caps" "none") "AUTODIFF_VEC_OK" (all-modes))
+    (run-modes repo-dir alien "autodiff_vec --acr" "tests/autodiff_vec_test.aln"
+      (list "--acr" "--strict-types" "--caps" "none") "AUTODIFF_VEC_OK" (list 'o2gc))
+    (run-pure-a64-marker repo-dir alien tmp-dir "autodiff_vec" "tests/autodiff_vec_test.aln" "AUTODIFF_VEC_OK")
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "autodiff_vec" "tests/autodiff_vec_test.aln"
+      (list "--strict-types" "--caps" "none") nil)
+    (run-autodiff-zero-alloc repo-dir alien tmp-dir)
     (run-modes repo-dir alien "autodiff subnormal hypot, tiny pow and huge pow-const partials" "tests/autodiff_subnormal_test.aln"
       (list "--strict-types" "--caps" "none") "AUTODIFF_SUBNORMAL_OK checks=26" (all-modes))
-    (run-pure-a64-marker repo-dir alien tmp-dir "autodiff_subnormal" "tests/autodiff_subnormal_test.aln" "AUTODIFF_SUBNORMAL_OK")))
+    (run-pure-a64-marker repo-dir alien tmp-dir "autodiff_subnormal" "tests/autodiff_subnormal_test.aln" "AUTODIFF_SUBNORMAL_OK")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_ctor.aln" "autodiff_vec rejects make-vtapemeta ctor"
+      "(import autodiff_vec :as v)\n(def main () -> i64 (let ((_m (v/make-vtapemeta (i64-vec-make 16 0)))) 0))\n"
+      "not exported")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_unwrap.aln" "autodiff_vec rejects vtapemeta-val unwrap"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* (((m v/VtapeMeta) (v/ad-vtape-new-meta 8 64 (ad/ad-limits))) (_r (v/vtapemeta-val m))) 0))\n"
+      "not exported")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_raw_meta.aln" "autodiff_vec rejects raw i64-vec as VtapeMeta"
+      "(import autodiff_vec :as v)\n(def main () -> i64 (let (((_m v/VtapeMeta) (v/ad-vtape-rec-input (i64-vec-make 72 0) 4))) 0))\n"
+      "expected autodiff_vec/vtapemeta")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_raw_val.aln" "autodiff_vec rejects raw f64-vec as VtapeVal"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* (((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 (ad/ad-limits)) 4)) ((_v v/VtapeVal) (v/ad-vtape-val-input (f64-vec-make 72 0.0) m 0 (f64-vec-make 4 1.0)))) 0))\n"
+      "expected autodiff_vec/vtapeval")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_raw_adj.aln" "autodiff_vec rejects raw f64-vec as VtapeAdj"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* ((lim (ad/ad-limits)) ((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 lim) 1)) ((val v/VtapeVal) (v/ad-vtape-val-input (v/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 1 1.0))) ((_a v/VtapeAdj) (v/ad-vtape-sweep (f64-vec-make 90 0.0) m val 0))) 0))\n"
+      "expected autodiff_vec/vtapeadj")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_mutate.aln" "autodiff_vec rejects i64-vec-set on VtapeMeta"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* (((m v/VtapeMeta) (v/ad-vtape-new-meta 8 64 (ad/ad-limits))) (_x (i64-vec-set m 0 0))) 0))\n"
+      "expected i64-vec")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_double_meta.aln" "autodiff_vec rejects double use of affine VtapeMeta"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* (((m0 v/VtapeMeta) (v/ad-vtape-new-meta 8 64 (ad/ad-limits))) ((m1 v/VtapeMeta) (v/ad-vtape-rec-input m0 1)) ((m2 v/VtapeMeta) (v/ad-vtape-rec-input m0 1))) (fx+ (v/ad-vtape-count m1) (v/ad-vtape-count m2))))\n"
+      "aliased/double use")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_double_val.aln" "autodiff_vec rejects double use of affine VtapeVal"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* ((lim (ad/ad-limits)) ((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 lim) 1)) ((v0 v/VtapeVal) (v/ad-vtape-new-val 64 lim)) ((v1 v/VtapeVal) (v/ad-vtape-val-input v0 m 0 (f64-vec-make 1 1.0))) ((v2 v/VtapeVal) (v/ad-vtape-val-input v0 m 0 (f64-vec-make 1 2.0)))) (if (and (v/ad-vtape-val-ok? v1) (v/ad-vtape-val-ok? v2)) 1 0)))\n"
+      "aliased/double use")
+    (run-reject-check repo-dir alien tmp-dir "vtape_rej_double_adj.aln" "autodiff_vec rejects double use of affine VtapeAdj"
+      "(import autodiff :as ad)\n(import autodiff_vec :as v)\n(def main () -> i64 (let* ((lim (ad/ad-limits)) ((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 lim) 1)) ((val v/VtapeVal) (v/ad-vtape-val-input (v/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 1 1.0))) ((a0 v/VtapeAdj) (v/ad-vtape-new-adj 64 8 lim)) ((a1 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0)) ((a2 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0))) (if (and (v/ad-vtape-ok? m val a1) (v/ad-vtape-ok? m val a2)) 1 0)))\n"
+      "aliased/double use")))
 
 ;; Compile each module through the AIR-L verifier, independently of the package smoke build.
 (def- hull3d-air ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64)))
