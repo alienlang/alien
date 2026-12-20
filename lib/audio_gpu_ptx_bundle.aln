@@ -1,0 +1,24 @@
+;;; lib/audio_gpu_ptx_bundle.aln -- Pure-Alien Dual-Architecture (sm_80 / sm_90a) PTX Module Composer
+;;; 100% pure (--caps none): composes all 60 sm_80 or 61 sm_90a Whisper-large-v3 PTX 8.5 kernels.
+
+(module audio_gpu_ptx_bundle
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import audio_gpu_ptx_mel_conv :as pmc)
+  (import audio_gpu_ptx_decode_gemv :as pdg)
+  (import audio_gpu_ptx_flash_decode :as pfd)
+  (import audio_gpu_ptx_logits_beam :as plb)
+  (import audio_gpu_ptx_fa2_sm80 :as fa2)
+  (import audio_gpu_ptx_fa3_sm90a :as fa3)
+  (export emit-full-ptx-for-arch)
+
+  ;; Pure programmatic emission of complete sm_80 (60 kernels) or sm_90a (61 kernels) PTX module.
+  (def emit-full-ptx-for-arch ((sm-arch i64)) -> str
+    (let* ((tgt (if (fx>= sm-arch 90) ".target sm_90a" ".target sm_80"))
+           (hdr (list ".version 8.5" tgt ".address_size 64"))
+           (base (list hdr
+                       (pmc/emit-mel-conv-kernels)
+                       (pdg/emit-decode-gemv-kernels)
+                       (pfd/emit-flash-decode-kernels)
+                       (plb/emit-logits-beam-kernels)
+                       (fa2/emit-fa2-sm80-kernels))))
+      (h90/emit-lines (if (fx>= sm-arch 90) (append base (list (fa3/emit-fa3-sm90a-kernels))) base)))))

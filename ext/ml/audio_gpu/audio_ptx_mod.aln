@@ -1,0 +1,198 @@
+;;; audio_ptx_mod.aln -- Pure-Alien Dual-Architecture (sm_80 / sm_90a) PTX Module
+;;; Composer, Driver Loader, Zero-Local-Mem Verifier, and Hopper TMA TensorMap Encoder.
+
+(module audio_ptx_mod
+  (import audio_drv :as drv)
+  (import audio_gpu_ptx_bundle :as pbdl)
+  (export
+    ;; Kernel slot indices inside eng->fns[64] (8 bytes each)
+    FN-INIT-F32 FN-STFT-MEL FN-MEL-NORM FN-IM2COL-C1 FN-IM2COL-C2
+    FN-GELU-POS FN-LN-0 FN-LN-1 FN-RES-0 FN-RES-1
+    FN-QKV-SPLIT FN-Q-TRANS FN-CROSS-KV-SCAT FN-EMBED-POS FN-PFX-KV-SCAT
+    FN-FA2-0 FN-FA2-1 FN-FA3-ENC
+    FN-SELF-KV-APP FN-SELF-SPLITK FN-CROSS-SPLITK FN-SPLITK-MERGE
+    FN-LM-HEAD-GEN FN-F16-TO-F32
+    FN-LOGIT-PROC FN-GREEDY-STEP FN-ADV-CTR FN-FLIP-BUF
+    FN-BEAM-S1 FN-BEAM-STEP FN-BEAM-FIN
+    FN-MR-BASE
+    fn-mr-ln-idx fn-mr-res-idx fn-mr-fc2-idx fn-mr-lm-idx
+    emit-full-ptx-for-arch
+    ptx-mod-load-all!
+    ptx-encode-fa3-tmap!)
+
+  ;; Fixed kernel function table indices (0..63)
+  (def FN-INIT-F32 () -> i64 0)
+  (def FN-STFT-MEL () -> i64 1)
+  (def FN-MEL-NORM () -> i64 2)
+  (def FN-IM2COL-C1 () -> i64 3)
+  (def FN-IM2COL-C2 () -> i64 4)
+  (def FN-GELU-POS () -> i64 5)
+  (def FN-LN-0 () -> i64 6)
+  (def FN-LN-1 () -> i64 7)
+  (def FN-RES-0 () -> i64 8)
+  (def FN-RES-1 () -> i64 9)
+  (def FN-QKV-SPLIT () -> i64 10)
+  (def FN-Q-TRANS () -> i64 11)
+  (def FN-CROSS-KV-SCAT () -> i64 12)
+  (def FN-EMBED-POS () -> i64 13)
+  (def FN-PFX-KV-SCAT () -> i64 14)
+  (def FN-FA2-0 () -> i64 15)
+  (def FN-FA2-1 () -> i64 16)
+  (def FN-FA3-ENC () -> i64 17)
+  (def FN-SELF-KV-APP () -> i64 18)
+  (def FN-SELF-SPLITK () -> i64 19)
+  (def FN-CROSS-SPLITK () -> i64 20)
+  (def FN-SPLITK-MERGE () -> i64 21)
+  (def FN-LM-HEAD-GEN () -> i64 22)
+  (def FN-F16-TO-F32 () -> i64 23)
+  (def FN-LOGIT-PROC () -> i64 24)
+  (def FN-GREEDY-STEP () -> i64 25)
+  (def FN-ADV-CTR () -> i64 26)
+  (def FN-FLIP-BUF () -> i64 27)
+  (def FN-BEAM-S1 () -> i64 28)
+  (def FN-BEAM-STEP () -> i64 29)
+  (def FN-BEAM-FIN () -> i64 30)
+  ;; MR kernels occupy indices 31..60 (5 R values {1,2,4,5,8} x 6 kinds = 30 slots)
+  (def FN-MR-BASE () -> i64 31)
+
+  (def- mr-slot ((r i64)) -> i64
+    (cond ((fx= r 1) 0) ((fx= r 2) 1) ((fx= r 4) 2) ((fx= r 5) 3) ((fx= r 8) 4) (t -1)))
+
+  (def fn-mr-ln-idx ((r i64) (mode i64)) -> i64
+    (let ((ms (mr-slot r))
+          (mi (cond ((fx= mode 0) 0) ((fx= mode 1) 1) ((fx= mode 3) 2) (t -1))))
+      (if (or (fx< ms 0) (fx< mi 0)) -1 (fx+ (FN-MR-BASE) (fx+ (fx* ms 6) mi)))))
+
+  (def fn-mr-res-idx ((r i64)) -> i64
+    (let ((ms (mr-slot r))) (if (fx< ms 0) -1 (fx+ (FN-MR-BASE) (fx+ (fx* ms 6) 3)))))
+
+  (def fn-mr-fc2-idx ((r i64)) -> i64
+    (let ((ms (mr-slot r))) (if (fx< ms 0) -1 (fx+ (FN-MR-BASE) (fx+ (fx* ms 6) 4)))))
+
+  (def fn-mr-lm-idx ((r i64)) -> i64
+    (let ((ms (mr-slot r))) (if (fx< ms 0) -1 (fx+ (FN-MR-BASE) (fx+ (fx* ms 6) 5)))))
+
+  ;; Pure programmatic emission of complete sm_80 (60 kernels) or sm_90a (61 kernels) PTX module.
+  (def emit-full-ptx-for-arch ((sm-arch i64)) -> str
+    (pbdl/emit-full-ptx-for-arch sm-arch))
+
+  ;; Resolve one kernel symbol, verify LOCAL_SIZE_BYTES == 0, and store CUfunction at fns_tbl[idx].
+  (def- resolve-one-fn! ((mod i64) (fns-tbl i64) (idx i64) (nm str) (sc i64)) -> i64 (!ffi)
+    (progn
+      (drv/mem-write-cstr sc 0 nm)
+      (let ((rc (drv/cu-module-get-fn (fx+ sc 128) mod sc)))
+        (if (not (fx= rc 0))
+          rc
+          (let* ((fn (drv/mem-u64 sc 128))
+                 (rc2 (drv/cu-func-get-attr (fx+ sc 136) 3 fn))) ;; CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
+            (cond
+              ((not (fx= rc2 0)) rc2)
+              ((not (fx= (drv/mem-i32 sc 136) 0)) -4)
+              (t (progn (drv/mem-w64 fns-tbl (fx* idx 8) fn) 0))))))))
+
+  (def- resolve-list! ((mod i64) (fns-tbl i64) (pairs (list (pair i64 str))) (sc i64)) -> i64 (!ffi)
+    (if (null pairs) 0
+      (let* ((p (car pairs))
+             (rc (resolve-one-fn! mod fns-tbl (car p) (cdr p) sc)))
+        (if (not (fx= rc 0)) rc (resolve-list! mod fns-tbl (cdr pairs) sc)))))
+
+  (def- mr-fn-pairs ((rs (list i64)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (mr-fn-pairs (cdr rs)
+          (cons (cons (fn-mr-lm-idx r) (cat "ag_lm_head_mr_" (str r)))
+            (cons (cons (fn-mr-fc2-idx r) (cat "ag_dec_fc2_mr_" (str r)))
+              (cons (cons (fn-mr-res-idx r) (cat "ag_dec_res_gemv_mr_" (str r)))
+                (cons (cons (fn-mr-ln-idx r 3) (cat "ag_dec_ln_gemv_mr_" (str r) "_3"))
+                  (cons (cons (fn-mr-ln-idx r 1) (cat "ag_dec_ln_gemv_mr_" (str r) "_1"))
+                    (cons (cons (fn-mr-ln-idx r 0) (cat "ag_dec_ln_gemv_mr_" (str r) "_0")) acc))))))))))
+
+  ;; Load PTX module for sm_arch, resolve all 60/61 kernels into fns-tbl (64 x u64),
+  ;; verify 0 local bytes, and configure Hopper FA3 dynamic SMEM + R_pool <= 168.
+  ;; Writes CUmodule into [out-mod-ptr]; returns 0 on success or CUresult / -4 on failure.
+  (def ptx-mod-load-all! ((sm-arch i64) (out-mod-ptr i64) (fns-tbl i64)) -> i64 (!ffi)
+    (let* ((ptx (emit-full-ptx-for-arch sm-arch))
+           (n (len ptx))
+           (pbuf (drv/mem-alloc-zero (fx+ n 1)))
+           (sc (drv/mem-alloc-zero 256)))
+      (if (or (fx= pbuf 0) (fx= sc 0))
+        (progn (drv/mem-free pbuf) (drv/mem-free sc) 2)
+        (progn
+          (drv/mem-write-cstr pbuf 0 ptx)
+          (let ((rc (drv/cu-module-load-ptx out-mod-ptr pbuf)))
+            (drv/mem-free pbuf)
+            (if (not (fx= rc 0))
+              (progn (drv/mem-free sc) rc)
+              (let* ((mod (drv/mem-u64 out-mod-ptr 0))
+                     (core
+                       (list
+                         (cons (FN-INIT-F32) "ag_init_f32_array_kernel")
+                         (cons (FN-STFT-MEL) "ag_stft_mel_log10_kernel")
+                         (cons (FN-MEL-NORM) "ag_mel_norm_f16_kernel")
+                         (cons (FN-IM2COL-C1) "ag_im2col_conv1_kernel")
+                         (cons (FN-IM2COL-C2) "ag_im2col_conv2_kernel")
+                         (cons (FN-GELU-POS) "ag_gelu_pos_kernel")
+                         (cons (FN-LN-0) "ag_layernorm_kernel_0")
+                         (cons (FN-LN-1) "ag_layernorm_kernel_1")
+                         (cons (FN-RES-0) "ag_residual_add_kernel_0")
+                         (cons (FN-RES-1) "ag_residual_add_kernel_1")
+                         (cons (FN-QKV-SPLIT) "ag_qkv_split_kernel")
+                         (cons (FN-Q-TRANS) "ag_q_transpose_kernel")
+                         (cons (FN-CROSS-KV-SCAT) "ag_cross_kv_scatter_kernel")
+                         (cons (FN-EMBED-POS) "ag_embed_tokens_pos_kernel")
+                         (cons (FN-PFX-KV-SCAT) "ag_prefill_kv_scatter_kernel")
+                         (cons (FN-FA2-0) "ag_fa2_sm80_0")
+                         (cons (FN-FA2-1) "ag_fa2_sm80_1")
+                         (cons (FN-SELF-KV-APP) "ag_dec_self_kv_append_kernel")
+                         (cons (FN-SELF-SPLITK) "ag_dec_self_attn_splitk_kernel")
+                         (cons (FN-CROSS-SPLITK) "ag_dec_cross_attn_splitk_kernel")
+                         (cons (FN-SPLITK-MERGE) "ag_dec_splitk_merge_kernel")
+                         (cons (FN-LM-HEAD-GEN) "ag_lm_head_gemv_kernel")
+                         (cons (FN-F16-TO-F32) "ag_f16_to_f32_logits_kernel")
+                         (cons (FN-LOGIT-PROC) "ag_whisper_logit_proc_logsoftmax_kernel")
+                         (cons (FN-GREEDY-STEP) "ag_greedy_step_kernel")
+                         (cons (FN-ADV-CTR) "ag_advance_step_counters_kernel")
+                         (cons (FN-FLIP-BUF) "ag_flip_beam_buf_kernel")
+                         (cons (FN-BEAM-S1) "ag_beam_topk_stage1_kernel")
+                         (cons (FN-BEAM-STEP) "ag_beam_step_kernel")
+                         (cons (FN-BEAM-FIN) "ag_beam_finalize_kernel")))
+                     (rc1 (resolve-list! mod fns-tbl (append core (mr-fn-pairs (list 1 2 4 5 8) nil)) sc)))
+                (cond
+                  ((not (fx= rc1 0)) (progn (drv/mem-free sc) rc1))
+                  ((fx< sm-arch 90) (progn (drv/mem-free sc) 0))
+                  (t
+                   (let ((rc2 (resolve-one-fn! mod fns-tbl (FN-FA3-ENC) "ag_fa3_sm90a_encoder_kernel" sc)))
+                     (if (not (fx= rc2 0))
+                       (progn (drv/mem-free sc) rc2)
+                       (let* ((fn3 (drv/mem-u64 fns-tbl (fx* (FN-FA3-ENC) 8)))
+                              (rc3 (drv/cu-func-get-attr (fx+ sc 140) 4 fn3))) ;; CU_FUNC_ATTRIBUTE_NUM_REGS = 4
+                         (if (not (fx= rc3 0))
+                           (progn (drv/mem-free sc) rc3)
+                           (let ((rpool (fxand (fx+ (drv/mem-i32 sc 140) 7) (fx- 0 8))))
+                             ;; Check Hopper CTA reg pool inequalities: 40 <= R_pool <= 232, 3*R_pool >= 504, 384*R_pool <= 65536
+                             (if (not (and (fx>= rpool 168) (fx<= rpool 170)))
+                               (progn (drv/mem-free sc) -4)
+                               (let ((rc4 (drv/cu-func-set-attr fn3 8 114752))) ;; MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+                                 (drv/mem-free sc)
+                                 rc4))))))))))))))))
+
+  ;; Encode Hopper 3D TMA TensorMap for [B*20, 1500, 64] FP16 with SWIZZLE_128B (box=[64, 128, 1]).
+  ;; CUDA enums: FLOAT16=6, INTERLEAVE_NONE=0, SWIZZLE_128B=3, L2_PROMOTION_NONE=0, OOB_FILL_ZERO=0.
+  (def ptx-encode-fa3-tmap! ((tmap-out i64) (gaddr i64) (bh-count i64) (sc i64)) -> i64 (!ffi)
+    (progn
+      ;; gdim[3] u64 at sc+0: [64, 1500, bh_count]
+      (drv/mem-w64 sc 0 64)
+      (drv/mem-w64 sc 8 1500)
+      (drv/mem-w64 sc 16 bh-count)
+      ;; gstride[2] u64 at sc+32: [128, 192000] (64*2, 1500*128)
+      (drv/mem-w64 sc 32 128)
+      (drv/mem-w64 sc 40 192000)
+      ;; bdim[3] u32 at sc+64: [64, 128, 1]
+      (drv/mem-w32 sc 64 64)
+      (drv/mem-w32 sc 68 128)
+      (drv/mem-w32 sc 72 1)
+      ;; estride[3] u32 at sc+80: [1, 1, 1]
+      (drv/mem-w32 sc 80 1)
+      (drv/mem-w32 sc 84 1)
+      (drv/mem-w32 sc 88 1)
+      (drv/cu-tmap-encode-tiled tmap-out 6 3 gaddr sc (fx+ sc 32) (fx+ sc 64) (fx+ sc 80) 0 3 0 0))))

@@ -1,0 +1,50 @@
+;;; audio_ffi.aln -- Pure-Alien In-Process Bridge to audio_engine.aln.
+;;;
+;;; Provides the exact scalar c-ptr API consumed by alien_audio_gpu.aln while calling
+;;; Pure-Alien audio_engine.aln directly in-process (zero C/C++/CUDA library required).
+
+(module audio_ffi
+  (import audio_drv :as drv)
+  (import audio_engine :as eng)
+  (export ffi-alloc-zero
+          ffi-free
+          ffi-write-u32
+          ffi-write-u64
+          ffi-write-f32-bits
+          ffi-write-bytes
+          ffi-read-u32
+          ffi-read-i32
+          ffi-read-u64
+          ffi-read-cstr
+          ffi-plan-compute
+          ffi-engine-create
+          ffi-engine-destroy
+          ffi-engine-load-model
+          ffi-engine-mel-global-max
+          ffi-engine-transcribe)
+
+  (def ffi-alloc-zero ((n i64)) -> i64 (!ffi) (drv/mem-alloc-zero n))
+  (def ffi-free ((p i64)) -> i64 (!ffi) (drv/mem-free p))
+  (def ffi-write-u32 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (drv/mem-w32 p off v))
+  (def ffi-write-u64 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (drv/mem-w64 p off v))
+  (def ffi-write-f32-bits ((p i64) (off i64) (bits i64)) -> i64 (!ffi) (drv/mem-w32 p off bits))
+  (def ffi-write-bytes ((p i64) (off i64) (s str)) -> i64 (!ffi) (drv/mem-write-str p off s))
+  (def ffi-read-u32 ((p i64) (off i64)) -> i64 (!ffi) (drv/mem-u32 p off))
+  (def ffi-read-i32 ((p i64) (off i64)) -> i64 (!ffi) (drv/mem-i32 p off))
+  (def ffi-read-u64 ((p i64) (off i64)) -> i64 (!ffi) (drv/mem-u64 p off))
+  (def ffi-read-cstr ((p i64) (off i64) (max-len i64)) -> str (!ffi) (drv/mem-read-cstr p off max-len))
+
+  ;; Pure-Alien bridge forwarding directly to audio_engine.aln; callers externally synchronize
+  ;; ffi-engine-destroy against concurrent operational calls (identical to the C ABI contract).
+  (def ffi-plan-compute ((cfg i64) (out-plan i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-plan-compute cfg out-plan out-err))
+  (def ffi-engine-create ((cfg i64) (expected-plan i64) (out-eng i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-engine-create cfg expected-plan out-eng out-err))
+  (def ffi-engine-destroy ((e i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-engine-destroy e out-err))
+  (def ffi-engine-load-model ((e i64) (req i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-engine-load-model e req out-err))
+  (def ffi-engine-mel-global-max ((e i64) (req i64) (out-m i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-engine-mel-global-max e req out-m out-err))
+  (def ffi-engine-transcribe ((e i64) (req i64) (out i64) (out-err i64)) -> i64 (!ffi)
+    (eng/ag-engine-transcribe e req out out-err)))
