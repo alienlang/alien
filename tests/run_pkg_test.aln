@@ -7504,12 +7504,13 @@
 
 ;; Checks numerical oracles, strict pure builds, bitwise transcripts, and bounded failure behavior.
 (def- run-nfilt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((mods (list "nfilt_ukf" "nfilt_pf" "nfilt_imm"))
+  (let* ((mods (list "nfilt_mix" "nfilt_batch" "nfilt_ukf" "nfilt_pf" "nfilt_imm"))
          (ver (sh/path-join repo-dir "build/alien-ir-verify"))
          (x (->> tally
               (run-catalog-count repo-dir)
               (scicomp-compiles repo-dir alien tmp-dir mods)
               (transcript-parity repo-dir alien tmp-dir "nfilt" "tests/nfilt_ukf_pf_test.aln")
+              (transcript-parity repo-dir alien tmp-dir "nfilt_mix_exact" "tests/nfilt_mix_exact_test.aln")
               (nfilt-edge repo-dir alien tmp-dir))))
     (if (sh/exec-p ver) (verify-lib-air repo-dir alien tmp-dir ver mods x)
       (progn (print "[SKIP] nfilt AIR-L: alien-ir-verify not found") x))))
