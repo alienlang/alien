@@ -279,7 +279,9 @@
                   (f64-vec-ref kt (fx- h 1)) (f64-vec-ref kt (fx- h 2)) (f64-vec-ref kt (fx- h 3))))
                ((o1 !f64-vec) (sym-fir-rest! o0 x kt step h 4 lo hi))
                ((o2 !f64-vec) (sym-fir-fin! o1 x lo hi s)))
-          (loess-borders x rw ut kt um span r0 step span h 0 o2))
+          (if (num/finite? (f64-vec-sum o2))
+            (loess-borders x rw ut kt um span r0 step span h 0 o2)
+            (loess x rw ut kt um span r0 step span 0 (f64-vec-make n 0.0))))
         (loess x rw ut kt um (if ok span -1) (if small r0 -1) step span 0 (f64-vec-make n 0.0)))))
 
   ;; Evaluates absolute residuals or their Tukey bisquare weights.
