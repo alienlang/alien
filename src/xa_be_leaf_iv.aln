@@ -1468,11 +1468,16 @@
                 (akm (get cfg "addk"))
                 (ak (if (and (not (eq m3 'bot)) akm (fx> (map-len akm) 0) (has akm vn)) (get akm vn) nil)))
            (if (not (and ak (not (= (cdr ak) 0)))) m3
-             (let* ((xop (car ak)) (d (cdr ak)) (xv (xa-be-leaf-iv-opv-env st env xop)))
-               (if (not (and (vecp xv) (>= (+ (xa-be-leaf-iv-lo xv) d) (xa-be-leaf-iv-smin))
-                             (<= (+ (xa-be-leaf-iv-hi xv) d) (xa-be-leaf-iv-smax)))) m3
-                 (let* ((clo (xa-be-leaf-iv-max (- (xa-be-leaf-iv-lo av) d) (xa-be-leaf-iv-smin)))
-                        (chi (xa-be-leaf-iv-min (- (xa-be-leaf-iv-hi av) d) (xa-be-leaf-iv-smax)))
+             (let* ((xop (car ak)) (d (cdr ak)) (xv (xa-be-leaf-iv-opv-env st env xop))
+                    (smin (xa-be-leaf-iv-smin)) (smax (xa-be-leaf-iv-smax))
+                    (u0 (- (xa-be-leaf-iv-ulo av) d)) (u1 (- (xa-be-leaf-iv-uhi av) d))
+                    (s-ok (and (vecp xv) (>= (+ (xa-be-leaf-iv-lo xv) d) smin) (<= (+ (xa-be-leaf-iv-hi xv) d) smax)))
+                    (u-ok (and (>= u0 smin) (<= u1 smax) (not (and (= u0 smin) (= u1 smax))))))
+               (if (not (or s-ok u-ok)) m3
+                 (let* ((slo (if s-ok (xa-be-leaf-iv-max (- (xa-be-leaf-iv-lo av) d) smin) smin))
+                        (shi (if s-ok (xa-be-leaf-iv-min (- (xa-be-leaf-iv-hi av) d) smax) smax))
+                        (clo (if u-ok (xa-be-leaf-iv-max slo u0) slo))
+                        (chi (if u-ok (xa-be-leaf-iv-min shi u1) shi))
                         (xav (if (> clo chi) 'bot (xa-be-leaf-iv-norm clo chi 0 (xa-be-leaf-iv-umax) nil)))
                         (xk (xa-be-leaf-iv-ckey cfg (nth 1 xop)))
                         (ma (if (eq xav 'bot) 'bot (xa-be-leaf-iv-env-add m3 xk xav))))
