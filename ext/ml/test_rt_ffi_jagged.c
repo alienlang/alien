@@ -1,5 +1,6 @@
 /* Host-only driver stub for the V1 Tensor Core jagged bindings. The PTX is
  * not executed here; inspect the actual typed kernel arguments at enqueue. */
+#define RT_STANDALONE_TEST_NO_CUBLAS_DEFER 1
 #include "rt_common.h"
 #include "rt_ffi_jagged.h"
 
@@ -65,16 +66,20 @@ static CUresult mock_function(CUfunction *out, CUmodule mod, const char *name) {
     return CUDA_SUCCESS;
 }
 
+static CUdeviceptr last_alloc;
+
 static CUresult mock_alloc(CUdeviceptr *out, size_t n) {
     CHECK(n && !pending && current == state.cu.ctx);
     *out = (CUdeviceptr)(uintptr_t)malloc(n);
     CHECK(*out);
+    last_alloc = *out;
     ++allocs;
     return CUDA_SUCCESS;
 }
 
 static CUresult mock_free(CUdeviceptr p) {
     CHECK(p && !pending && current == state.cu.ctx);
+    if (p == last_alloc) last_alloc = 0;
     free((void *)(uintptr_t)p);
     ++frees;
     return CUDA_SUCCESS;
@@ -325,11 +330,18 @@ int main(void) {
     CHECK(call("JBA_ATTN_FWD", "32769 32770 32770 32772 32773 32774 0 e4m3 e4m3 2 1 32 0 0.25 0.5") == 1);
     CHECK(loads == 3 && !pending); /* reuse the module; grow scratch for distinct Q/K offsets */
     fail_sync = true;
+    int frees_before_poison = frees;
+    int unloads_before_poison = unloads;
     reject("JBA_DENSE_BMM", fp8_bmm, "ERR_SESSION_POISONED");
     CHECK(state.poisoned);
     rt_jba_shutdown(&state);
     rt_jba_shutdown(&state);
-    CHECK(!state.jba_state && frees == allocs && loads == unloads);
+    CHECK(!state.jba_state && frees == frees_before_poison && unloads == unloads_before_poison);
+    /* Release the mock-allocated device backing intentionally left unfreed on poisoned teardown. */
+    if (last_alloc) {
+        free((void *)(uintptr_t)last_alloc);
+        last_alloc = 0;
+    }
     puts("PASS: handle-based Tensor Core jagged RPC dispatch, bounds and lifecycle (mock CUDA)");
     return 0;
 }

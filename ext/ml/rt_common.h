@@ -894,6 +894,7 @@ typedef struct {
     /* Built-in PTX 7.0 fused Transformer kernel pack (rt_cuda_xform_ops.h) */
     CUmodule xform_mod;
     CUfunction xform_fn[RT_XFORM_MAX_FNS];
+    CUfunction xform_hot_fn[9];
     int xform_sm_count;
     /* Modular Hopper sm_90a residual RMSNorm module (rt_cuda_hopper_soc.h), lazy-loaded on sm_90 only. */
     CUmodule hsoc_rms_mod;
@@ -1035,6 +1036,9 @@ typedef struct {
     /* Native AWQ & GPTQ W4A16 kernels (rt_cuda_awq_gptq.h) */
     CUmodule awq_mod;
     CUfunction awq_fn[16];
+    CUdeviceptr awq_qw_buf, awq_qz_buf, awq_sc_buf, awq_xperm_buf;
+    size_t awq_qw_alloc, awq_qz_alloc, awq_sc_alloc, awq_xperm_alloc;
+    int awq_pbuf;
     /* Native NVFP4 (E2M1 + FP8-E4M3) kernels (rt_cuda_nvfp4.h) */
     CUmodule nvfp4_mod;
     CUfunction nvfp4_fn[64];
@@ -1098,8 +1102,9 @@ typedef struct {
     void (*rl_teardown)(void *st);
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
-    CUfunction l3_fn[16], sv_fn[13];
+    CUfunction l3_fn[16], sv_fn[19];
     bool sv_force_l3;
+    bool sv_gemv_off, sv_tc_off, sv_tc_all, sv_tc_ok;
     void (*serve_prior_teardown)(void *st);
     /* Fused ViT-B/16 kernel pack (rt_cuda_vit_fused.h), unloaded by a chained late teardown. */
     CUmodule vit_mod;
@@ -1608,6 +1613,22 @@ typedef struct {
     void *disp_scratch;
     void *bulk_scratch;
     void *batch_scratch;
+    /* Per-session lazily allocated CUDA extension module/engine states (freed in
+     * their respective shutdown/cleanup hooks and rt_session_ext_states_free_host). */
+    void *ackpt_state;
+    void *scale8_state;
+    void *q3ep_state;
+    void *q3vl_state;
+    void *ds_state;
+    void *km_state;
+    void *l4_state;
+    void *mx_state;
+    void *mw_state;
+    void *wh_state;
+    void *tts_state;
+    void *omni_state;
+    void *ot_state;
+    void *mig_state;
     /* Monotonic generation counters for O(1) per-slot deduplication (wraparound resets all slots). */
     uint32_t dlp_ref_gen;
     uint32_t reuse_gen;
@@ -1755,6 +1776,24 @@ static inline void rt_session_scratch_free(RtState *st) {
     st->disp_scratch = NULL;
     free(st->bulk_scratch);
     st->bulk_scratch = NULL;
+}
+
+/* Releases pure-host per-session lazy extension state structs (post-fork abandoned teardown). */
+static inline void rt_session_ext_states_free_host(RtState *st) {
+    if (!st) return;
+    free(st->scale8_state); st->scale8_state = NULL;
+    free(st->q3ep_state);   st->q3ep_state = NULL;
+    free(st->q3vl_state);   st->q3vl_state = NULL;
+    free(st->ds_state);     st->ds_state = NULL;
+    free(st->km_state);     st->km_state = NULL;
+    free(st->l4_state);     st->l4_state = NULL;
+    free(st->mx_state);     st->mx_state = NULL;
+    free(st->mw_state);     st->mw_state = NULL;
+    free(st->wh_state);     st->wh_state = NULL;
+    free(st->tts_state);    st->tts_state = NULL;
+    free(st->omni_state);   st->omni_state = NULL;
+    free(st->ot_state);     st->ot_state = NULL;
+    free(st->mig_state);    st->mig_state = NULL;
 }
 
 /* Finds (or allocates when create=true) the lazy embedding history tracker for hist_h. */

@@ -250,6 +250,7 @@ static void rt_cublas_pin_self_dso_once(void) {
 }
 #endif
 
+#define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1
 static bool rt_cublas_defer_stuck_handle(void *h) {
     if (!h) return true;
 #if !defined(_WIN32)

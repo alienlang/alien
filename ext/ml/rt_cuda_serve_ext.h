@@ -33166,10 +33166,6 @@ enum {
     RT_SV_FN_W4_TC, RT_SV_FN_W4_TCF, RT_SV_FN_LORA_FIN, RT_SV_FN_LORA_PLAN, RT_SV_FN_LORA_SHRINK, RT_SV_FN_LORA_EXPAND, RT_SV_NFN
 };
 
-/* sv_w4_gemv routing for M <= 2, N <= 4096 and K <= 8192, where it beats the W3 split-K kernels (SV_W4_MODE gemv|l3 switches it
- * at runtime; the two paths are bit-identical, see tests/ml/m11_serve_runtime_test.aln). */
-static bool g_rt_sv_gemv_on = true;
-
 /* sv_w4_gemm_tc / _tcf routing (SV_W4_MODE tc|slice): prefill-sized M runs the tiled kernels (bit-identical to the
  * 64-row slices of the W3 kernels they replace, see rt_sv_w4_use_tc). They need the dynamic shared memory opt-in
  * (tc: 6 x 23,040 B half-group stages + 12 mbarriers; tcf: 4 stages + 64 KB of split running sums + 8 mbarriers), so
@@ -33177,17 +33173,10 @@ static bool g_rt_sv_gemv_on = true;
 #define RT_SV_TC_STAGE 23040u
 #define RT_SV_TC_SMEM (6u * RT_SV_TC_STAGE + 96u)
 #define RT_SV_TC_SMEM_FOLD (4u * RT_SV_TC_STAGE + 65536u + 64u)
-static bool g_rt_sv_tc_on = true;
-static bool g_rt_sv_tc_all = false; /* SV_W4_MODE tcall: tiled kernels for every M (bit-identity checks) */
-static bool g_rt_sv_tc_ok = false;
-
-/* Module state (one CUDA context per daemon process). */
-static CUmodule g_rt_sv_mod = NULL;
-static CUcontext g_rt_sv_ctx = NULL;
-static CUfunction g_rt_sv_fn[RT_SV_NFN];
+typedef char rt_sv_fn_table_fits[(RT_SV_NFN <= 19) ? 1 : -1];
 
 static bool rt_sv_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_rt_sv_mod && g_rt_sv_ctx == st->cu.ctx) return true;
+    if (st->cu.sv_mod) return true;
     if (st->cu.is_capturing) {
         RT_SV_ERR("ERR_CAPTURE", "run SV_PREPARE before CUDA Graph capture");
         return false;
@@ -33216,11 +33205,10 @@ static bool rt_sv_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
     void *sym = st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
     memcpy(&set_attr, &sym, sizeof(set_attr));
     /* 8 = CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES. */
-    g_rt_sv_tc_ok = set_attr && set_attr(fn[RT_SV_FN_W4_TC], 8, (int)RT_SV_TC_SMEM) == CUDA_SUCCESS &&
-                    set_attr(fn[RT_SV_FN_W4_TCF], 8, (int)RT_SV_TC_SMEM_FOLD) == CUDA_SUCCESS;
-    memcpy(g_rt_sv_fn, fn, sizeof(fn));
-    g_rt_sv_mod = mod;
-    g_rt_sv_ctx = st->cu.ctx;
+    st->cu.sv_tc_ok = set_attr && set_attr(fn[RT_SV_FN_W4_TC], 8, (int)RT_SV_TC_SMEM) == CUDA_SUCCESS &&
+                      set_attr(fn[RT_SV_FN_W4_TCF], 8, (int)RT_SV_TC_SMEM_FOLD) == CUDA_SUCCESS;
+    memcpy(st->cu.sv_fn, fn, sizeof(fn));
+    st->cu.sv_mod = mod;
     return true;
 }
 
@@ -33260,7 +33248,7 @@ static bool rt_sv_arg(RtState *st, const char *tok, bool optional, int dt, uint6
 
 static int rt_sv_launch_smem(RtState *st, int fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned smem,
                              void **params, char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(g_rt_sv_fn[fn], gx, gy, gz, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
+    CUresult r = st->cu.cuLaunchKernel(st->cu.sv_fn[fn], gx, gy, gz, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_SV_ERR("ERR_CUDA", "serve kernel %d launch failed: %d", fn, r);
         return -1;
@@ -33508,8 +33496,8 @@ static int rt_sv_w4_tc(RtState *st, CUdeviceptr px, CUdeviceptr pp, CUdeviceptr 
 
 /* Measured A100 crossover against the 64-row slices (both bit-identical, Llama-3 8B/1B shapes): the tiled kernel wins
  * from M >= 256 (deep many-split projections, S > 8, from M >= 384); the 128K-row LM head stays on the slices. */
-static bool rt_sv_w4_use_tc(uint32_t M, uint32_t N, uint32_t splits) {
-    return g_rt_sv_tc_all || (g_rt_sv_tc_on && N <= 32768u && M >= (splits > 8u ? 384u : 256u));
+static bool rt_sv_w4_use_tc(const RtState *st, uint32_t M, uint32_t N, uint32_t splits) {
+    return st->cu.sv_tc_all || (!st->cu.sv_tc_off && N <= 32768u && M >= (splits > 8u ? 384u : 256u));
 }
 
 /* SV_W4_GEMM x packed scales residual out ws sem M N K splits */
@@ -33546,7 +33534,7 @@ static int rt_sv_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, siz
         RT_SV_BAD("SV_W4_GEMM: 16-byte aligned x/packed and 4-byte aligned out/residual required");
     uint32_t of = of32 ? 1u : 0u;
     size_t osz = of32 ? 4u : 2u;
-    if (M <= 2u && N <= 4096u && K <= 8192u && splits <= 16u && g_rt_sv_gemv_on && !g_rt_sv_tc_all) {
+    if (M <= 2u && N <= 4096u && K <= 8192u && splits <= 16u && !st->cu.sv_gemv_off && !st->cu.sv_tc_all) {
         /* Decode / verification rows: latency-optimized kernel with bit-identical arithmetic. */
         if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
         CUdeviceptr pr = res.s ? res.p : 0, px = x.p, pp = pk.p, ps = sc.p, po = out.p;
@@ -33554,16 +33542,16 @@ static int rt_sv_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, siz
         return rt_sv_launch(st, RT_SV_FN_W4_GEMV, N / 8u, 1u, 1u, 32u * splits, params, errcode, errbuf, errsz);
     }
     uint32_t mt = 0; /* rows [0, mt) run on the tiled kernels, rows [mt, M) on the W3 slices (same bits per row) */
-    if (rt_sv_w4_use_tc(M, N, splits)) {
+    if (rt_sv_w4_use_tc(st, M, N, splits)) {
         /* Prefill rows: whole 128-row tiles on the tiled tensor-core kernel (a remainder of >= 96 rows rides along as a
          * padded tile, smaller ones go to the slices); without the dynamic shared memory opt-in everything stays on the
          * slices. */
         if (!rt_sv_ensure_module(st, errcode, errbuf, errsz)) return -1;
-        mt = g_rt_sv_tc_all || M % 128u >= 96u ? M : M / 128u * 128u;
-        if (g_rt_sv_tc_ok &&
+        mt = st->cu.sv_tc_all || M % 128u >= 96u ? M : M / 128u * 128u;
+        if (st->cu.sv_tc_ok &&
             rt_sv_w4_tc(st, x.p, pk.p, sc.p, res.s ? res.p : 0, out.p, mt, N, K, of, splits, errcode, errbuf, errsz) < 0)
             return -1;
-        if (!g_rt_sv_tc_ok) mt = 0;
+        if (!st->cu.sv_tc_ok) mt = 0;
         if (mt == M) return 1;
     }
     if (!rt_l3_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -33915,11 +33903,11 @@ static int rt_cuda_serve_try_dispatch(RtState *st, const char *verb, char **toks
         case 18: return rt_sv_lora_plan(st, a, errcode, errbuf, errsz);
         case 19: return rt_sv_lora_sgmv(st, a, errcode, errbuf, errsz);
         default:
-            if (strcmp(a[0], "gemv") == 0) g_rt_sv_gemv_on = true;
-            else if (strcmp(a[0], "l3") == 0) g_rt_sv_gemv_on = false;
-            else if (strcmp(a[0], "tc") == 0) g_rt_sv_tc_on = true, g_rt_sv_tc_all = false;
-            else if (strcmp(a[0], "tcall") == 0) g_rt_sv_tc_all = true;
-            else if (strcmp(a[0], "slice") == 0) g_rt_sv_tc_on = false, g_rt_sv_tc_all = false;
+            if (strcmp(a[0], "gemv") == 0) st->cu.sv_gemv_off = false;
+            else if (strcmp(a[0], "l3") == 0) st->cu.sv_gemv_off = true;
+            else if (strcmp(a[0], "tc") == 0) st->cu.sv_tc_off = false, st->cu.sv_tc_all = false;
+            else if (strcmp(a[0], "tcall") == 0) st->cu.sv_tc_all = true;
+            else if (strcmp(a[0], "slice") == 0) st->cu.sv_tc_off = true, st->cu.sv_tc_all = false;
             else RT_SV_BAD("SV_W4_MODE expects gemv|l3|tc|tcall|slice");
             return 1;
     }

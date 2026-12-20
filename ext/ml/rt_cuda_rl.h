@@ -16239,7 +16239,11 @@ static void rt_cuda_rl_teardown(void *vp) {
         if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
             (void)st->cu.cuModuleUnload(cx->mod);
         } else if (cap_blocked) {
+#if defined(RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE)
             (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+#elif !defined(RT_STANDALONE_TEST_NO_CUBLAS_DEFER)
+#error "rt_cublas.h must be included before rt_cuda_rl.h"
+#endif
         }
     }
     free(cx);
