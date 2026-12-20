@@ -493,6 +493,101 @@
                  (and (= (at c5 0) 0) (fx= dfsz 28) (equal db-dir db-gas)))))))
     (and ok-st ok-par)))
 
+;; Verify -O2 flat-vec FBIP (vlin): chained vec-set swap + terminal exit lowers to rt_fbip_vec_set while
+;; sibling-after-k read, outer-chained read, and non-fresh caller keep persistent semantics across x64/a64/wasm32.
+(def- aos-check-vlin-fbip ((tmp str) (objd (? str)) (q (? str)) (nd (? str))) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/vlin_fbip.aln"))
+         (code (cat "(def- vswap ((v (vec i64)) (i i64) (acc i64)) -> (pair i64 i64)\n"
+                    "  (if (fx<= i 0) (cons (fx+ (vec-ref v 0) (vec-ref v 3)) acc)\n"
+                    "    (let* ((j (fxmod (fx+ i 2) 4)) (a (vec-ref v i)) (b (vec-ref v j)))\n"
+                    "      (vswap (vec-set (vec-set v i b) j a) (fx- i 1) (fx+ acc a)))))\n"
+                    "(def- vsib-after ((v (vec i64)) (i i64) (acc i64)) -> i64\n"
+                    "  (if (fx<= i 0) acc\n"
+                    "    (vsib-after (vec-set v 0 (fx+ i 100)) (fx- i 1) (fx+ acc (vec-ref v 0)))))\n"
+                    "(def- vouter-read ((v (vec i64)) (i i64)) -> i64\n"
+                    "  (if (fx<= i 0) (vec-ref v 1)\n"
+                    "    (vouter-read (vec-set (vec-set v 0 99) 1 (vec-ref v 0)) (fx- i 1))))\n"
+                    "(def- vshared ((v (vec i64)) (i i64)) -> (vec i64)\n"
+                    "  (if (fx<= i 0) v (vshared (vec-set v 0 77) (fx- i 1))))\n"
+                    "(def- vbor-sum ((v (&vec i64)) (i i64) (acc i64)) -> i64\n"
+                    "  (if (fx< i 0) acc (vbor-sum v (fx- i 1) (fx+ acc (vec-ref v i)))))\n"
+                    "(def- vu8-chain ((b u8-vec) (i i64)) -> (pair u8-vec i64)\n"
+                    "  (if (fx<= i 0) (cons b (u8-vec-u32-at b 2))\n"
+                    "    (vu8-chain (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 b 0 258) 2 16909060) 6 1234567) (fx- i 1))))\n"
+                    "(def- vaxpy-chain ((a f64) (x f64-vec) (y f64-vec) (i i64)) -> (fn () i64)\n"
+                    "  (if (fx<= i 0) (lambda () -> i64 (int (f64-vec-ref y 0)))\n"
+                    "    (vaxpy-chain a x (f64-vec-axpy a x (f64-vec-axpy a x y)) (fx- i 1))))\n"
+                    "(def- vcase-mut ((v (vec i64)) (i i64) (s sym)) -> (pair (vec i64) (vec i64))\n"
+                    "  (if (fx<= i 0)\n"
+                    "    (case s (quote (cons v (vec-set v 0 99))) (else (cons v v)))\n"
+                    "    (vcase-mut (vec-set v 1 i) (fx- i 1) s)))\n"
+                    "(def- vcase-rec ((v (vec i64)) (i i64) (s sym)) -> (pair (vec i64) (vec i64))\n"
+                    "  (if (fx<= i 0)\n"
+                    "    (case s (quote (cons v (car (vcase-rec v 1 'other)))) (else (cons v v)))\n"
+                    "    (vcase-rec (vec-set v 0 (fx+ i 50)) (fx- i 1) s)))\n"
+                    "(def main () -> i64 !io\n"
+                    "  (let* ((p (vswap (vec 10 20 30 40) 3 0))\n"
+                    "         (s1 (vsib-after (vec 5 6) 2 0))\n"
+                    "         (s2 (vouter-read (vec 7 8) 1))\n"
+                    "         (orig (vec 1 2 3))\n"
+                    "         (sh (vshared orig 1))\n"
+                    "         (sh2 (vec-set (vec-set orig 0 55) 1 66))\n"
+                    "         (b0 (vec 9 10))\n"
+                    "         (bs (vbor-sum b0 1 0))\n"
+                    "         (u8p (vu8-chain (u8-vec-make 16 0) 2))\n"
+                    "         (clo (vaxpy-chain 2.0 (f64-vec-make 2 3.0) (f64-vec-make 2 1.0) 1))\n"
+                    "         (axr (funcall clo))\n"
+                    "         (cm (vcase-mut (vec 1 2) 1 'quote))\n"
+                    "         (cr (vcase-rec (vec 3 4) 0 'quote))\n"
+                    "         (cm-v (fx+ (fx* (vec-ref (car cm) 0) 1000) (vec-ref (cdr cm) 0)))\n"
+                    "         (cr-v (fx+ (fx* (vec-ref (car cr) 0) 1000) (vec-ref (cdr cr) 0)))\n"
+                    "         (res (fx+ (fx* (car p) 1000000)\n"
+                    "                   (fx+ (fx* (cdr p) 10000)\n"
+                    "                        (fx+ (fx* s1 100)\n"
+                    "                             (fx+ (fx* s2 10)\n"
+                    "                                  (fx+ (vec-ref orig 0)\n"
+                    "                                       (fx+ (vec-ref sh 0)\n"
+                    "                                            (fx+ (vec-ref sh2 1)\n"
+                    "                                                 (fx+ (vec-ref b0 0)\n"
+                    "                                                      (fx+ bs\n"
+                    "                                                           (fx+ (cdr u8p)\n"
+                    "                                                                (fx+ axr (fx+ cm-v cr-v))))))))))))))\n"
+                    "    (print (str res)) 0))\n"))
+         (_w (write-file src code))
+         (b1 (cat tmp "/vlin_o1"))
+         (b2 (cat tmp "/vlin_o2"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
+         (r1 (if (= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "")))
+         (want (if (= (at r1 0) 0) (aos-line1 (at r1 1)) ""))
+         (ok-par (aos-check "vlin chained vec-set FBIP x86-64 -O1/-O2/GC64K soundness parity"
+                   (and (= (at c1 0) 0) (= (at c2 0) 0) (not (equal want ""))
+                        (aos-run-eq (list b2 "--call" "main") want)
+                        (aos-run-eq (list b2 "--gc-size" "65536" "--call" "main") want))))
+         (ok-cg (if (null objd)
+                  (aos-skip "vlin rt_fbip_vec_set codegen check" "objdump")
+                  (let* ((od (sh/exec-cmd (list objd "-d" b2) ""))
+                         (dis (if (= (at od 0) 0) (at od 1) ""))
+                         (sw-pos (string-find dis "<vswap" 0))
+                         (sw-end (if (fx>= sw-pos 0) (string-find dis "\n\n" sw-pos) -1))
+                         (sw-body (if (and (fx>= sw-pos 0) (fx> sw-end sw-pos)) (sub dis sw-pos sw-end) "")))
+                    (aos-check "vlin vswap emits rt_fbip_vec_set without rt_b_vec_set"
+                      (and (fx>= (string-find sw-body "<rt_fbip_vec_set>" 0) 0)
+                           (fx< (string-find sw-body "<rt_b_vec_set>" 0) 0))))))
+         (ok-a64 (if (null q)
+                   (aos-skip "vlin AArch64 parity" "qemu-aarch64")
+                   (let* ((a2 (cat tmp "/vlin_a64"))
+                          (ca (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" src "--bin" a2) "")))
+                     (aos-check "vlin AArch64 -O2 matches x86-64 -O1"
+                       (and (= (at ca 0) 0) (aos-run-eq (list q a2 "--call" "main") want))))))
+         (ok-w (if (null nd)
+                 (aos-skip "vlin Wasm32 parity" "node")
+                 (let* ((w2 (cat tmp "/vlin.wasm"))
+                        (cw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32" "--file" src "--out-obj" w2) "")))
+                   (aos-check "vlin Wasm32 -O2 matches x86-64 -O1"
+                     (and (= (at cw 0) 0) (aos-run-wasm nd w2 want)))))))
+    (and ok-par ok-cg ok-a64 ok-w)))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -557,8 +652,9 @@
          (ok-qv2b (aos-check-qsv2b-abs tmp q))
          (ok-ss (aos-check-satsub-spilled-mir))
          (ok-rgp (aos-check-rgp-raw-f64-v2 tmp))
-         (ok-cd4 (aos-check-compact-data4 tmp)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4)))
+         (ok-cd4 (aos-check-compact-data4 tmp))
+         (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

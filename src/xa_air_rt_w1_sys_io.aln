@@ -246,11 +246,22 @@
   i 8)slen)($x9(q($x6(+ base i)0))($x12(and(and(- q 72340172838076673)(xor q -1))-9187201950435737472)(progn
   (call-void\"rt_w1s_io_err\")(ret))))($x23 i 8))(while(< i slen)($x13($x5(i64->ptr base)i)(progn(call-void
   \"rt_w1s_io_err\")(ret)))($x23 i 1)))))")
-    (routine "rt_w1s_file_str_storage" ((sz i64)) i64 (tailcall "rt_w1s_pfree_large_alloc" sz))
+    (routine "rt_w1s_file_str_storage" ((sz i64)) i64
+      (let ((p i64 (call "rt_w1s_pfree_large_alloc" sz)))
+        (impl
+          (linux-kernel
+            (impl
+              (x86-64
+                (if (and (u>= sz 1048576) (u>= p (tc-load old-start)) (u<= (+ p sz) (tc-load old-end)))
+                  (let ((lo i64 (and (+ p 4095) -4096)))
+                    (call-void "rt_w1s_thp_hint" lo (- (and (+ (+ p sz) 4095) -4096) lo) -1))))
+              (portable (progn))))
+          (portable (progn)))
+        (ret p)))
     (parse-s "rt_w1s_str_alloc_large" (($x7 nbytes file_snapshot)) (val) nil
       "(routine\"rt_w1s_str_alloc_large\"(($x7 nbytes file_snapshot))->(val)(if(or(< nbytes 0)(u> nbytes
   536870888))(progn(call-void\"rt_prim_oob\")(ret(nil))))($x14(== nbytes 0)(data\"rt_d_empty\"))(let((totb
-  i64(and(+ nbytes 24)-8)))(impl(wasm32(progn))(portable(if(and(!= file_snapshot 0)(u>= totb 12582912))(let((
+  i64(and(+ nbytes 24)-8)))(impl(wasm32(progn))(portable(if(and(!= file_snapshot 0)(u>= totb 16793600))(let((
   sr i64(call\"rt_w1s_worker_slab_alloc\"totb 16 nbytes)))(if(!= sr 0)(let((sp i64(and sr -2)))(if(==(and sr
   1)0)($x4(i64->ptr sp)(+ 16 nbytes)0))(ret(i64->val(or sp 2)))))))))(let*((p i64($x12 file_snapshot(call
   \"rt_w1s_file_str_storage\"totb)(call\"rt_alloc\"totb)))(pp ptr(i64->ptr p)))($x3 pp 0(or(shl totb 8)16)8

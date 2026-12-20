@@ -315,7 +315,7 @@
     `(let ((fi-x ,x) (fi-y ,y))
        (and (f64= fi-x fi-y)
             (or (not (f64= fi-x 0.0))
-                (eq (f64< (f64/ 1.0 fi-x) 0.0) (f64< (f64/ 1.0 fi-y) 0.0))))))
+                (f64= (f64/ 1.0 fi-x) (f64/ 1.0 fi-y))))))
 
   ;; Typed string equality helper so -O2 inlines eq short-circuit + direct rt_b_str_eq instead of generic rt_b_equal.
   (def- str-same? ((a str) (b str)) -> bool
@@ -328,6 +328,17 @@
   ;; Typed map length so -O2 avoids generic rt_b_len.
   (def- (str-map-len v) ((m (map str v))) -> i64
     (map-len m))
+
+  ;; Zero-alloc byte-loop prefix equality for arbitrary prefix lengths (< 7 or > 14 bytes).
+  (def- str-pfx-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (byte a i) (byte b i))) nil) (t (str-pfx-eq-loop a b (fx+ i 1) n))))
+
+  ;; Zero-alloc n-byte prefix equality using two overlapping u56 loads for common 7..14-byte JSON pointer prefixes.
+  (def- str-pfx-eq? ((a str) (b str) (n i64)) -> bool
+    (if (and (fx>= n 7) (fx<= n 14))
+      (and (fx= (bytes-u56-at a 0) (bytes-u56-at b 0))
+           (fx= (bytes-u56-at a (fx- n 7)) (bytes-u56-at b (fx- n 7))))
+      (str-pfx-eq-loop a b 0 n)))
 
   ;; Applies typed operations atomically under explicit caps.
   (def json-patch-apply-ops ((doc jp/JVal) (ops (list jp/JPatchOp)) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
@@ -343,7 +354,12 @@
             (match doc
               ((jp/JObj m)
                (if (fx>= cd 24)
-                 (apply-root-obj m ops (make-patchctx doc ops opts cd) cn cs 0 nil)
+                 (bind ((out jp/JVal) (st i64)) (apply-root-obj m ops cd cn cs 0)
+                   (cond
+                     ((fx>= st 0) (res/Ok out))
+                     ((fx= st -1) (rb (jp/jpatch-apply-opts doc ops opts)))
+                     (t (let ((code (fx- -2 st)))
+                          (fast-steps-err opts (fxshr code 2) (case (fxand code 3) ((0) "add") ((1) "remove") (else "replace")))))))
                  (apply-fast-ops doc ops doc ops opts cn cd cs 0 nil)))
               (_ (apply-fast-ops doc ops doc ops opts cn cd cs 0 nil))))
           (rb (jp/jpatch-apply-opts doc ops opts))))))
@@ -535,13 +551,6 @@
     (res/Err (cat "jsonpatch: patch op " (str op-idx) " (" op-name "): patch exceeds max-steps ("
                   (str (jlex/clamp-opt (jp/jpatchopts-max-steps opts) 1000000000)) ")")))
 
-  ;; Bundles invariant fallback context for apply-root-obj so hot recursive loops stay within 7 parameters (zero 8-value bind frames).
-  (struct PatchCtx (doc jp/JVal) (ops (list jp/JPatchOp)) (opts jp/JPatchOpts) (max-d i64))
-
-  ;; Invokes the full atomic jsonpath fallback from PatchCtx.
-  (def- ctx-fallback ((ctx PatchCtx)) -> (res/Result jp/JVal str)
-    (rb (jp/jpatch-apply-opts (patchctx-doc ctx) (patchctx-ops ctx) (patchctx-opts ctx))))
-
   ;; True when op is an add/remove/replace whose pointer begins with "/<k>/" (where sl = 1 + len(k)).
   (def- op-same-child? ((op jp/JPatchOp) (k str) (sl i64)) -> bool
     (let ((p (match op ((jp/PReplace s _) s) ((jp/PAdd s _) s) ((jp/PRemove s) s) (_ ""))))
@@ -556,87 +565,78 @@
             (,sz-sym (cond ((fx= ,kind 1) 0) (vc# (fast-val-size ,v (if (fx> dr# 8) 8 dr#) ,nodes)) ((fx>= ,nodes 1) 1) (t -1))))
        ,body))
 
-  ;; Result of a self-tail-recursive child batch returned to apply-root-obj so all root/child transitions use O(1) Wasm32 stack.
-  (data BatchOut
-    (BDone (child jp/JVal))
-    (BCont (child jp/JVal) (ops (list jp/JPatchOp)) (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool))
-    (BFail)
-    (BErr (msg str)))
-
-  ;; Formats the canonical max-steps error string matching lib/jsonpath.aln byte-for-byte (including op index/name).
-  (def- fast-steps-msg ((opts jp/JPatchOpts) (op-idx i64) (op-name str)) -> str
-    (cat "jsonpatch: patch op " (str op-idx) " (" op-name "): patch exceeds max-steps ("
-         (str (jlex/clamp-opt (jp/jpatchopts-max-steps opts) 1000000000)) ")"))
-
-  ;; Self-tail-recursive 3-segment "/<k>/<idx>/<field>" batch applying consecutive field edits to element map em (O(1) stack).
+  ;; Self-tail-recursive 3-segment "/<k>/<idx>/<field>" batch applying consecutive field edits to element map em (zero BatchOut/sub allocs).
+  ;; st encodes (op-idx << 1) | seen-ctr (>= 0 on ok), -1 on atomic fallback, or -2 - ((op-idx << 2) | kind) on max-steps error.
   (def- apply-arr-el-obj ((xs (vec jp/JVal)) (idx i64) (em (map str jp/JVal))
-                          (pfx str) (pfxlen i64) (ops (list jp/JPatchOp)) (ctx PatchCtx)
-                          (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool)) -> BatchOut
+                          (p0 str) (pfxlen i64) (ops (list jp/JPatchOp)) (max-d i64)
+                          (nodes i64) (steps i64) (st i64)) -> (values jp/JVal (list jp/JPatchOp) i64 i64 i64)
     (if (null ops)
-      (BDone (jp/JArr (put xs idx (jp/JObj em))))
+      (values (jp/JArr (put xs idx (jp/JObj em))) nil nodes steps st)
       (let* ((op (car ops))
              (kind (match op ((jp/PAdd _ _) 0) ((jp/PRemove _) 1) ((jp/PReplace _ _) 2) (_ -1)))
              (p (match op ((jp/PReplace s _) s) ((jp/PAdd s _) s) ((jp/PRemove s) s) (_ "")))
              (plen (string-length p)))
-        (if (or (fx< kind 0) (fx<= plen pfxlen) (not (string-eq-at p 0 pfx))
+        (if (or (fx< kind 0) (fx<= plen pfxlen) (not (str-pfx-eq? p p0 pfxlen))
                 (fx>= (bytes-find-byte p pfxlen 47) 0) (fx>= (bytes-find-byte p 0 126) 0))
-          (BCont (jp/JArr (put xs idx (jp/JObj em))) ops nodes steps op-idx seen-ctr)
-          (let ((v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull)))))
-            (op-val-budget kind v (patchctx-max-d ctx) nodes seen-ctr sz ctr
-              (let ((cost (fx+ (vec-len xs) 4)))
+          (values (jp/JArr (put xs idx (jp/JObj em))) ops nodes steps st)
+          (let ((v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull))))
+                (seen-ctr (not (fx= (fxand st 1) 0))))
+            (op-val-budget kind v max-d nodes seen-ctr sz ctr
+              (let ((cost (fx+ (vec-len xs) 4)) (st1 (fxor (fx+ (fxand st -2) 2) (if ctr 1 0))))
                 (cond
-                  ((or (fx< sz 0) (fx> sz nodes)) (BFail))
+                  ((or (fx< sz 0) (fx> sz nodes)) (values (jp/JNull) nil 0 0 -1))
                   ((fx< steps (fx+ cost sz))
                    (if (and (not ctr) (or (fx= kind 0) (not (null (str-map-get em (sub p pfxlen plen))))))
-                     (BErr (fast-steps-msg (patchctx-opts ctx) op-idx (case kind ((0) "add") ((1) "remove") (else "replace"))))
-                     (BFail)))
+                     (values (jp/JNull) nil 0 0 (fx- -2 (fxor (fxshl (fxshr st 1) 2) kind)))
+                     (values (jp/JNull) nil 0 0 -1)))
                   (t
                    (let ((fk (sub p pfxlen plen)))
                      (cond
                        ((fx= kind 0)
-                        (apply-arr-el-obj xs idx (put em fk v) pfx pfxlen (cdr ops) ctx
-                                          (fx- nodes sz) (fx- steps (fx+ cost sz)) (fx+ op-idx 1) ctr))
+                        (apply-arr-el-obj xs idx (put em fk v) p0 pfxlen (cdr ops) max-d
+                                          (fx- nodes sz) (fx- steps (fx+ cost sz)) st1))
                        ((fx= kind 1)
                         (let ((em2 (del em fk)))
                           (if (fx< (str-map-len em2) (str-map-len em))
-                            (apply-arr-el-obj xs idx em2 pfx pfxlen (cdr ops) ctx
-                                              nodes (fx- steps cost) (fx+ op-idx 1) ctr)
-                            (BFail))))
+                            (apply-arr-el-obj xs idx em2 p0 pfxlen (cdr ops) max-d
+                                              nodes (fx- steps cost) st1)
+                            (values (jp/JNull) nil 0 0 -1))))
                        (t
                         (let ((em2 (put em fk v)))
                           (if (fx= (str-map-len em2) (str-map-len em))
-                            (apply-arr-el-obj xs idx em2 pfx pfxlen (cdr ops) ctx
-                                              (fx- nodes sz) (fx- steps (fx+ cost sz)) (fx+ op-idx 1) ctr)
-                            (BFail)))))))))))))))
+                            (apply-arr-el-obj xs idx em2 p0 pfxlen (cdr ops) max-d
+                                              (fx- nodes sz) (fx- steps (fx+ cost sz)) st1)
+                            (values (jp/JNull) nil 0 0 -1)))))))))))))))
 
-  ;; Self-tail-recursive batch over root JArr child xs under "/<k>/", returning BatchOut to apply-root-obj (O(1) Wasm32 stack).
+  ;; Self-tail-recursive batch over root JArr child xs under "/<k>/", returning 5 unboxed values (zero BatchOut alloc!).
   (def- apply-arr-child ((k str) (sl i64) (xs (vec jp/JVal)) (ops (list jp/JPatchOp))
-                         (ctx PatchCtx) (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool)) -> BatchOut
+                         (max-d i64) (nodes i64) (steps i64) (st i64)) -> (values jp/JVal (list jp/JPatchOp) i64 i64 i64)
     (if (null ops)
-      (BDone (jp/JArr xs))
+      (values (jp/JArr xs) nil nodes steps st)
       (let* ((op (car ops))
              (kind (match op ((jp/PAdd _ _) 0) ((jp/PRemove _) 1) ((jp/PReplace _ _) 2) (_ -1)))
              (p (match op ((jp/PReplace s _) s) ((jp/PAdd s _) s) ((jp/PRemove s) s) (_ "")))
              (plen (string-length p)))
         (if (or (fx< kind 0) (fx<= plen (fx+ sl 1)) (not (fx= (byte p 0) 47)) (not (fx= (byte p sl) 47))
                 (not (string-eq-at p 1 k)) (fx>= (bytes-find-byte p 0 126) 0))
-          (BCont (jp/JArr xs) ops nodes steps op-idx seen-ctr)
+          (values (jp/JArr xs) ops nodes steps st)
           (let* ((pos (fx+ sl 1))
                  (sl2 (bytes-find-byte p pos 47))
                  (n (vec-len xs)))
             (if (fx< sl2 0)
-              (let ((v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull)))))
-                (op-val-budget kind v (patchctx-max-d ctx) nodes seen-ctr sz ctr
+              (let ((v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull))))
+                    (seen-ctr (not (fx= (fxand st 1) 0))))
+                (op-val-budget kind v max-d nodes seen-ctr sz ctr
                   (let* ((cost (fx+ n 3))
                          (dash (and (fx= kind 0) (fx= (fx+ pos 1) plen) (fx= (byte p pos) 45)))
                          (idx (if dash n (parse-arr-idx p pos plen)))
                          (valid (and (fx>= idx 0) (if (fx= kind 0) (fx<= idx n) (fx< idx n)))))
                     (cond
-                      ((or (not valid) (fx< sz 0) (fx> sz nodes)) (BFail))
+                      ((or (not valid) (fx< sz 0) (fx> sz nodes)) (values (jp/JNull) nil 0 0 -1))
                       ((fx< steps (fx+ cost sz))
                        (if (not ctr)
-                         (BErr (fast-steps-msg (patchctx-opts ctx) op-idx (case kind ((0) "add") ((1) "remove") (else "replace"))))
-                         (BFail)))
+                         (values (jp/JNull) nil 0 0 (fx- -2 (fxor (fxshl (fxshr st 1) 2) kind)))
+                         (values (jp/JNull) nil 0 0 -1)))
                       (t
                        (let ((xs2 (case kind
                                     ((0) (vec-insert xs idx v))
@@ -644,105 +644,110 @@
                                     (else (put xs idx v))))
                              (n1 (fx- nodes sz))
                              (s1 (fx- steps (fx+ cost sz)))
-                             (oi1 (fx+ op-idx 1))
+                             (st1 (fxor (fx+ (fxand st -2) 2) (if ctr 1 0)))
                              (rest (cdr ops)))
                          (if (and (pairp rest) (op-same-child? (car rest) k sl))
-                           (apply-arr-child k sl xs2 rest ctx n1 s1 oi1 ctr)
-                           (if (null rest) (BDone (jp/JArr xs2)) (BCont (jp/JArr xs2) rest n1 s1 oi1 ctr)))))))))
+                           (apply-arr-child k sl xs2 rest max-d n1 s1 st1)
+                           (values (jp/JArr xs2) rest n1 s1 st1))))))))
               (let ((idx (parse-arr-idx p pos sl2)) (pfxlen (fx+ sl2 1)))
                 (if (and (fx>= idx 0) (fx< idx n) (fx> plen pfxlen))
                   (let ((el (at xs idx)))
                     (match el
                       ((jp/JObj em)
                        (if (fx< (bytes-find-byte p pfxlen 47) 0)
-                         (match (apply-arr-el-obj xs idx em (sub p 0 pfxlen) pfxlen ops ctx nodes steps op-idx seen-ctr)
-                           ((BCont ch2 rest2 n2 s2 oi2 ctr2)
-                            (if (and (pairp rest2) (op-same-child? (car rest2) k sl))
-                              (match ch2
-                                ((jp/JArr xs2) (apply-arr-child k sl xs2 rest2 ctx n2 s2 oi2 ctr2))
-                                (_ (BCont ch2 rest2 n2 s2 oi2 ctr2)))
-                              (BCont ch2 rest2 n2 s2 oi2 ctr2)))
-                           (other other))
-                         (apply-child-tail k sl (jp/JArr xs) ops ctx nodes steps op-idx seen-ctr)))
-                      (_ (apply-child-tail k sl (jp/JArr xs) ops ctx nodes steps op-idx seen-ctr))))
-                  (BFail)))))))))
+                         (bind ((ch2 jp/JVal) (rest2 (list jp/JPatchOp)) (n2 i64) (s2 i64) (st2 i64))
+                           (apply-arr-el-obj xs idx em p pfxlen ops max-d nodes steps st)
+                           (if (and (fx>= st2 0) (pairp rest2) (op-same-child? (car rest2) k sl))
+                             (match ch2
+                               ((jp/JArr xs2) (apply-arr-child k sl xs2 rest2 max-d n2 s2 st2))
+                               (_ (values ch2 rest2 n2 s2 st2)))
+                             (values ch2 rest2 n2 s2 st2)))
+                         (apply-child-tail k sl (jp/JArr xs) ops max-d nodes steps st)))
+                      (_ (apply-child-tail k sl (jp/JArr xs) ops max-d nodes steps st))))
+                  (values (jp/JNull) nil 0 0 -1)))))))))
 
-  ;; Self-tail-recursive fallback batch for deep or non-JArr root children under "/<k>/", returning BatchOut (O(1) stack).
+  ;; Self-tail-recursive fallback batch for deep or non-JArr root children under "/<k>/", returning 5 unboxed values (O(1) stack).
   (def- apply-child-tail ((k str) (sl i64) (ch jp/JVal) (ops (list jp/JPatchOp))
-                          (ctx PatchCtx) (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool)) -> BatchOut
+                          (max-d i64) (nodes i64) (steps i64) (st i64)) -> (values jp/JVal (list jp/JPatchOp) i64 i64 i64)
     (cond
-      ((null ops) (BDone ch))
+      ((null ops) (values ch nil nodes steps st))
       ((not (op-same-child? (car ops) k sl))
-       (BCont ch ops nodes steps op-idx seen-ctr))
+       (values ch ops nodes steps st))
       (t
        (let* ((op (car ops))
               (kind (match op ((jp/PAdd _ _) 0) ((jp/PRemove _) 1) ((jp/PReplace _ _) 2) (_ -1)))
               (p (match op ((jp/PReplace s _) s) ((jp/PAdd s _) s) ((jp/PRemove s) s) (_ "")))
               (plen (string-length p))
-              (v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull)))))
-         (op-val-budget kind v (patchctx-max-d ctx) nodes seen-ctr sz ctr
+              (v (match op ((jp/PReplace _ x) x) ((jp/PAdd _ x) x) (_ (jp/JNull))))
+              (seen-ctr (not (fx= (fxand st 1) 0))))
+         (op-val-budget kind v max-d nodes seen-ctr sz ctr
            (if (or (fx< sz 0) (fx> sz nodes) (fx<= steps (fx+ 1 sz)))
-             (BFail)
+             (values (jp/JNull) nil 0 0 -1)
              (let ((rem (fx- steps (fx+ 1 sz))))
-               (bind ((ch2 jp/JVal) (used i64) (rc i64)) (fast-edit ch p (fx+ sl 1) plen kind v 2 (patchctx-max-d ctx) (fx- rem 1))
+               (bind ((ch2 jp/JVal) (used i64) (rc i64)) (fast-edit ch p (fx+ sl 1) plen kind v 2 max-d (fx- rem 1))
                  (cond
                    ((and (fx= rc 1) (fx<= (fx+ used 1) rem))
-                    (apply-child-tail k sl ch2 (cdr ops) ctx (fx- nodes sz) (fx- rem (fx+ used 1)) (fx+ op-idx 1) ctr))
+                    (apply-child-tail k sl ch2 (cdr ops) max-d (fx- nodes sz) (fx- rem (fx+ used 1))
+                                      (fxor (fx+ (fxand st -2) 2) (if ctr 1 0))))
                    ((and (fx= rc -1) (not ctr))
-                    (BErr (fast-steps-msg (patchctx-opts ctx) op-idx (case kind ((0) "add") ((1) "remove") (else "replace")))))
-                   (t (BFail)))))))))))
+                    (values (jp/JNull) nil 0 0 (fx- -2 (fxor (fxshl (fxshr st 1) 2) kind))))
+                   (t (values (jp/JNull) nil 0 0 -1)))))))))))
 
-  ;; Dispatches one multi-segment root child batch under "/<k>/..." and returns BatchOut so apply-root-obj stays strictly self-tail.
+  ;; Dispatches one multi-segment root child batch under "/<k>/..." returning 5 unboxed values so apply-root-obj stays strictly self-tail.
   (def- apply-root-nested ((m (map str jp/JVal)) (k str) (plen i64) (sl i64) (ops (list jp/JPatchOp))
-                           (ctx PatchCtx) (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool)) -> BatchOut
+                           (max-d i64) (nodes i64) (steps i64) (st i64)) -> (values jp/JVal (list jp/JPatchOp) i64 i64 i64)
     (let ((ch (str-map-get m k)))
       (if (or (null ch) (fx<= plen (fx+ sl 1)))
-        (BFail)
+        (values (jp/JNull) nil 0 0 -1)
         (match ch
-          ((jp/JArr xs) (apply-arr-child k sl xs ops ctx nodes steps op-idx seen-ctr))
-          (_ (apply-child-tail k sl ch ops ctx nodes steps op-idx seen-ctr))))))
+          ((jp/JArr xs) (apply-arr-child k sl xs ops max-d nodes steps st))
+          (_ (apply-child-tail k sl ch ops max-d nodes steps st))))))
 
-  ;; Inline macro consuming BatchOut inside apply-root-obj so apply-root-obj only ever self-tail-calls (O(1) Wasm32 stack!).
-  (defmacro root-step-nested (m p plen sl ops ctx nodes steps op-idx seen-ctr)
+  ;; Inline macro consuming unboxed child batch results inside apply-root-obj (zero BatchOut/PatchCtx alloc, O(1) Wasm32 stack!).
+  (defmacro root-step-nested (m p plen sl ops max-d nodes steps st)
     `(let* ((k# (sub ,p 1 ,sl)))
-       (match (apply-root-nested ,m k# ,plen ,sl ,ops ,ctx ,nodes ,steps ,op-idx ,seen-ctr)
-         ((BDone ch#) (res/Ok (jp/JObj (put ,m k# ch#))))
-         ((BCont ch# rest# n# s# oi# ctr#) (apply-root-obj (put ,m k# ch#) rest# ,ctx n# s# oi# ctr#))
-         ((BErr msg#) (res/Err msg#))
-         ((BFail) (ctx-fallback ,ctx)))))
+       (bind ((ch# jp/JVal) (rest# (list jp/JPatchOp)) (n# i64) (s# i64) (st# i64))
+         (apply-root-nested ,m k# ,plen ,sl ,ops ,max-d ,nodes ,steps ,st)
+         (cond
+           ((fx< st# 0) (values (jp/JNull) st#))
+           ((null rest#) (values (jp/JObj (put ,m k# ch#)) st#))
+           (t (apply-root-obj (put ,m k# ch#) rest# ,max-d n# s# st#))))))
 
-  ;; Unwrapped root-object fast op loop (strictly self-tail-recursive for O(1) Wasm32 --wasm-no-tail-call stack!).
-  (def- apply-root-obj ((m (map str jp/JVal)) (ops (list jp/JPatchOp)) (ctx PatchCtx)
-                        (nodes i64) (steps i64) (op-idx i64) (seen-ctr bool)) -> (res/Result jp/JVal str)
+  ;; Unwrapped root-object fast op loop (zero PatchCtx/BatchOut allocs, strictly self-tail-recursive for O(1) Wasm32 stack!).
+  (def- apply-root-obj ((m (map str jp/JVal)) (ops (list jp/JPatchOp)) (max-d i64)
+                        (nodes i64) (steps i64) (st i64)) -> (values jp/JVal i64)
     (if (null ops)
-      (res/Ok (jp/JObj m))
+      (values (jp/JObj m) st)
       (match (car ops)
         ((jp/PReplace p v)
           (let ((plen (string-length p)))
             (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
               (let ((sl (bytes-find-byte p 1 47)))
                 (if (fx< sl 0)
-                  (op-val-budget 2 v (patchctx-max-d ctx) nodes seen-ctr sz ctr
-                    (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
-                      (let* ((k (sub p 1 plen)) (m2 (put m k v)))
-                        (if (fx= (map-len m2) (map-len m))
-                          (apply-root-obj m2 (cdr ops) ctx (fx- nodes sz) (fx- steps (fx+ 2 sz)) (fx+ op-idx 1) ctr)
-                          (ctx-fallback ctx)))
-                      (ctx-fallback ctx)))
-                  (root-step-nested m p plen sl ops ctx nodes steps op-idx seen-ctr)))
-              (ctx-fallback ctx))))
+                  (let ((seen-ctr (not (fx= (fxand st 1) 0))))
+                    (op-val-budget 2 v max-d nodes seen-ctr sz ctr
+                      (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
+                        (let* ((k (sub p 1 plen)) (m2 (put m k v)))
+                          (if (fx= (map-len m2) (map-len m))
+                            (apply-root-obj m2 (cdr ops) max-d (fx- nodes sz) (fx- steps (fx+ 2 sz))
+                                            (fxor (fx+ (fxand st -2) 2) (if ctr 1 0)))
+                            (values (jp/JNull) -1)))
+                        (values (jp/JNull) -1))))
+                  (root-step-nested m p plen sl ops max-d nodes steps st)))
+              (values (jp/JNull) -1))))
         ((jp/PAdd p v)
           (let ((plen (string-length p)))
             (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
               (let ((sl (bytes-find-byte p 1 47)))
                 (if (fx< sl 0)
-                  (op-val-budget 0 v (patchctx-max-d ctx) nodes seen-ctr sz ctr
-                    (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
-                      (apply-root-obj (put m (sub p 1 plen) v) (cdr ops) ctx (fx- nodes sz)
-                                      (fx- steps (fx+ 2 sz)) (fx+ op-idx 1) ctr)
-                      (ctx-fallback ctx)))
-                  (root-step-nested m p plen sl ops ctx nodes steps op-idx seen-ctr)))
-              (ctx-fallback ctx))))
+                  (let ((seen-ctr (not (fx= (fxand st 1) 0))))
+                    (op-val-budget 0 v max-d nodes seen-ctr sz ctr
+                      (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
+                        (apply-root-obj (put m (sub p 1 plen) v) (cdr ops) max-d (fx- nodes sz)
+                                        (fx- steps (fx+ 2 sz)) (fxor (fx+ (fxand st -2) 2) (if ctr 1 0)))
+                        (values (jp/JNull) -1))))
+                  (root-step-nested m p plen sl ops max-d nodes steps st)))
+              (values (jp/JNull) -1))))
         ((jp/PRemove p)
          (let ((plen (string-length p)))
            (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0) (fx> steps 1))
@@ -750,11 +755,11 @@
                (if (fx< sl 0)
                  (let* ((k (sub p 1 plen)) (m2 (del m k)))
                    (if (fx< (map-len m2) (map-len m))
-                     (apply-root-obj m2 (cdr ops) ctx nodes (fx- steps 2) (fx+ op-idx 1) seen-ctr)
-                     (ctx-fallback ctx)))
-                 (root-step-nested m p plen sl ops ctx nodes steps op-idx seen-ctr)))
-             (ctx-fallback ctx))))
-        (_ (ctx-fallback ctx)))))
+                     (apply-root-obj m2 (cdr ops) max-d nodes (fx- steps 2) (fx+ st 2))
+                     (values (jp/JNull) -1)))
+                 (root-step-nested m p plen sl ops max-d nodes steps st)))
+             (values (jp/JNull) -1))))
+        (_ (values (jp/JNull) -1)))))
 
   ;; Fast-path op loop enforcing exact node/depth/step budgets (including ptr-update's +1 base cost);
   ;; returns max-steps errors directly without array-copy fallback whenever no prior/current container could hit
@@ -945,26 +950,22 @@
   (def- count-added-keys ((ks (list str)) (ma (map str jp/JVal)) (n i64)) -> i64
     (if (null ks) n (count-added-keys (cdr ks) ma (if (null (str-map-get ma (car ks))) (fx+ n 1) n))))
 
-  ;; Applies one changed key k onto forward-order tail acc (returning whole-object PReplace on base-acc if pointer overflows).
-  (def- apply-one-key ((k str) (ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
-                       (pfx str) (pfx-sl str) (plen i64) (depth i64)
-                       (base-acc (list jp/JPatchOp)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (let ((kp (join-ptr pfx-sl plen k)))
-      (if (null kp)
-        (cons (jp/PReplace pfx b) base-acc)
-        (let ((av (str-map-get ma k)) (bv (str-map-get mb k)))
-          (cond
-            ((null bv) acc)
-            ((null av) (cons (jp/PAdd kp bv) acc))
-            (t
-             (let ((same-ctr (match av
-                               ((jp/JObj _) (match bv ((jp/JObj _) t) (_ nil)))
-                               ((jp/JArr _) (match bv ((jp/JArr _) t) (_ nil)))
-                               (_ nil))))
-               (cond
-                 (same-ctr (sdiff-direct av bv kp (string-length kp) (fx+ depth 1) acc))
-                 ((scalar-ident? av bv) acc)
-                 (t (cons (jp/PReplace kp bv) acc))))))))))
+  ;; Applies one changed key k with precomputed pointer kp and ma lookup av onto forward-order tail acc.
+  (def- apply-one-key-kv ((k str) (kp str) (av (? jp/JVal)) (mb (map str jp/JVal))
+                          (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (let ((bv (str-map-get mb k)))
+      (cond
+        ((null bv) acc)
+        ((null av) (cons (jp/PAdd kp bv) acc))
+        (t
+         (let ((same-ctr (match av
+                           ((jp/JObj _) (match bv ((jp/JObj _) t) (_ nil)))
+                           ((jp/JArr _) (match bv ((jp/JArr _) t) (_ nil)))
+                           (_ nil))))
+           (cond
+             (same-ctr (sdiff-direct av bv kp (string-length kp) (fx+ depth 1) acc))
+             ((scalar-ident? av bv) acc)
+             (t (cons (jp/PReplace kp bv) acc))))))))
 
   ;; Applies descending-sorted changed keys ks onto forward-order tail acc (producing canonical ascending forward order).
   (def- apply-keys-desc ((ks (list str)) (ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
@@ -1064,37 +1065,48 @@
     (let ((mb (car st)))
       (if (null (str-map-get mb k)) (cons mb (cons k (cdr st))) st)))
 
-  ;; Emits removed keys first (in forward order onto acc), then applies changed-key list ks (1/2/3+ fast paths).
+  ;; Emits removed keys first (in forward order onto acc), then applies changed-key list ks (1/2/3+ fast paths, single ma/join-ptr lookup!).
   (def- finish-chkeys ((ks (list str)) (ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
                        (pfx str) (pfx-sl str) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (let* ((k0 (car ks)) (rest (cdr ks))
-           (nadd (cond
-                   ((null rest) (if (null (str-map-get ma k0)) 1 0))
-                   ((null (cdr rest)) (fx+ (if (null (str-map-get ma k0)) 1 0) (if (null (str-map-get ma (car rest))) 1 0)))
-                   (t (count-added-keys ks ma 0))))
-           (has-rem (not (fx= (fx+ (str-map-len ma) nadd) (str-map-len mb)))))
-      (if has-rem
-        (bind ((acc-rem (list jp/JPatchOp)) (ok bool)) (sdiff-removed-tail ma mb pfx-sl plen acc)
-          (if (not ok)
-            (cons (jp/PReplace pfx b) acc)
-            (finish-chkeys-apply k0 rest ma mb b pfx pfx-sl plen depth acc acc-rem)))
-        (finish-chkeys-apply k0 rest ma mb b pfx pfx-sl plen depth acc acc))))
-
-  ;; Applies 1, 2, or 3+ changed keys onto forward-order tail acc-tail (checking pointer overflow cleanly up front on 2-key fast path).
-  (def- finish-chkeys-apply ((k0 str) (rest (list str)) (ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
-                             (pfx str) (pfx-sl str) (plen i64) (depth i64)
-                             (base-acc (list jp/JPatchOp)) (acc-tail (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (cond
-      ((null rest) (apply-one-key k0 ma mb b pfx pfx-sl plen depth base-acc acc-tail))
-      ((null (cdr rest))
-       (let* ((k1 (car rest))
-              (k0-hi (fx>= (jtxt/str-cmp k0 k1) 0))
-              (hi (if k0-hi k0 k1)) (lo (if k0-hi k1 k0)))
-         (if (or (null (join-ptr pfx-sl plen hi)) (null (join-ptr pfx-sl plen lo)))
-           (cons (jp/PReplace pfx b) base-acc)
-           (apply-one-key lo ma mb b pfx pfx-sl plen depth base-acc
-             (apply-one-key hi ma mb b pfx pfx-sl plen depth base-acc acc-tail)))))
-      (t (apply-keys-desc (sort-strs-desc (cons k0 rest) nil) ma mb b pfx pfx-sl plen depth base-acc acc-tail))))
+    (let ((k0 (car ks)) (rest (cdr ks)))
+      (cond
+        ((null rest)
+         (let* ((av0 (str-map-get ma k0))
+                (nadd (if (null av0) 1 0))
+                (has-rem (not (fx= (fx+ (str-map-len ma) nadd) (str-map-len mb))))
+                (kp0 (join-ptr pfx-sl plen k0)))
+           (cond
+             ((null kp0) (cons (jp/PReplace pfx b) acc))
+             (has-rem
+              (bind ((acc-rem (list jp/JPatchOp)) (ok bool)) (sdiff-removed-tail ma mb pfx-sl plen acc)
+                (if ok (apply-one-key-kv k0 kp0 av0 mb depth acc-rem) (cons (jp/PReplace pfx b) acc))))
+             (t (apply-one-key-kv k0 kp0 av0 mb depth acc)))))
+        ((null (cdr rest))
+         (let* ((k1 (car rest))
+                (av0 (str-map-get ma k0)) (av1 (str-map-get ma k1))
+                (nadd (fx+ (if (null av0) 1 0) (if (null av1) 1 0)))
+                (has-rem (not (fx= (fx+ (str-map-len ma) nadd) (str-map-len mb))))
+                (k0-hi (fx>= (jtxt/str-cmp k0 k1) 0))
+                (hi (if k0-hi k0 k1)) (av-hi (if k0-hi av0 av1))
+                (lo (if k0-hi k1 k0)) (av-lo (if k0-hi av1 av0))
+                (kp-hi (join-ptr pfx-sl plen hi)) (kp-lo (join-ptr pfx-sl plen lo)))
+           (cond
+             ((or (null kp-hi) (null kp-lo)) (cons (jp/PReplace pfx b) acc))
+             (has-rem
+              (bind ((acc-rem (list jp/JPatchOp)) (ok bool)) (sdiff-removed-tail ma mb pfx-sl plen acc)
+                (if ok
+                  (apply-one-key-kv lo kp-lo av-lo mb depth (apply-one-key-kv hi kp-hi av-hi mb depth acc-rem))
+                  (cons (jp/PReplace pfx b) acc))))
+             (t (apply-one-key-kv lo kp-lo av-lo mb depth (apply-one-key-kv hi kp-hi av-hi mb depth acc))))))
+        (t
+         (let* ((nadd (count-added-keys ks ma 0))
+                (has-rem (not (fx= (fx+ (str-map-len ma) nadd) (str-map-len mb)))))
+           (if has-rem
+             (bind ((acc-rem (list jp/JPatchOp)) (ok bool)) (sdiff-removed-tail ma mb pfx-sl plen acc)
+               (if (not ok)
+                 (cons (jp/PReplace pfx b) acc)
+                 (apply-keys-desc (sort-strs-desc ks nil) ma mb b pfx pfx-sl plen depth acc acc-rem)))
+             (apply-keys-desc (sort-strs-desc ks nil) ma mb b pfx pfx-sl plen depth acc acc)))))))
 
   ;; Zero-sort map-fold object diff for objects with <= 64 keys producing canonical forward order (zero reverse!).
   (def- sdiff-obj-fold ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
@@ -1125,7 +1137,7 @@
               (if ok acc-rem (cons (jp/PReplace pfx b) acc))))
           (finish-chkeys ks0 ma mb b pfx (if (fx= plen 0) "/" (cat pfx "/")) plen depth acc)))))
 
-  ;; Single-pass object diff for JObj array elements producing canonical forward order with lazy element prefix.
+  ;; Single-pass object diff for JObj array elements producing canonical forward order with single-alloc 1-key fast path.
   (def- sdiff-obj-fold-arr ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
                             (arr-pfx str) (arr-pfx-sl str) (arr-plen i64) (idx i64) (depth i64)
                             (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -1138,10 +1150,31 @@
                  (eplen (fx+ (fx+ arr-plen 1) (string-length tok))))
             (bind ((acc-rem (list jp/JPatchOp)) (ok bool)) (sdiff-removed-tail ma mb (cat epfx "/") eplen acc)
               (if ok acc-rem (cons (jp/PReplace epfx b) acc)))))
-        (let* ((psl (if (fx= (string-length arr-pfx-sl) 0) (if (fx= arr-plen 0) "/" (cat arr-pfx "/")) arr-pfx-sl))
-               (tok (idx-str idx)) (epfx (cat psl tok))
-               (eplen (fx+ (fx+ arr-plen 1) (string-length tok))))
-          (finish-chkeys ks ma mb b epfx (cat epfx "/") eplen depth acc)))))
+        (let* ((k0 (car ks))
+               (tok (idx-str idx)))
+          (if (and (null (cdr ks)) (fx= (str-map-len ma) (str-map-len mb))
+                   (fx< (bytes-find-byte k0 0 47) 0) (fx< (bytes-find-byte k0 0 126) 0)
+                   (fx<= (fx+ arr-plen (fx+ (string-length tok) (fx+ 2 (string-length k0)))) (ptr-cap)))
+            (let ((av (str-map-get ma k0))
+                  (bv (str-map-get mb k0)))
+              (if (and (not (null av)) (not (null bv))
+                       (not (match av
+                              ((jp/JObj _) (match bv ((jp/JObj _) t) (_ nil)))
+                              ((jp/JArr _) (match bv ((jp/JArr _) t) (_ nil)))
+                              (_ nil))))
+                (let ((kp
+                        (cond
+                          ((fx> (string-length arr-pfx-sl) 0)
+                           (cat arr-pfx-sl tok "/" k0))
+                          ((fx= arr-plen 0) (cat "/" tok "/" k0))
+                          (t (cat arr-pfx "/" tok "/" k0)))))
+                  (if (scalar-ident? av bv) acc (cons (jp/PReplace kp bv) acc)))
+                (let* ((psl (if (fx= (string-length arr-pfx-sl) 0) (if (fx= arr-plen 0) "/" (cat arr-pfx "/")) arr-pfx-sl))
+                       (epfx (cat psl tok)) (eplen (fx+ (fx+ arr-plen 1) (string-length tok))))
+                  (finish-chkeys ks ma mb b epfx (cat epfx "/") eplen depth acc))))
+            (let* ((psl (if (fx= (string-length arr-pfx-sl) 0) (if (fx= arr-plen 0) "/" (cat arr-pfx "/")) arr-pfx-sl))
+                   (epfx (cat psl tok)) (eplen (fx+ (fx+ arr-plen 1) (string-length tok))))
+              (finish-chkeys ks ma mb b epfx (cat epfx "/") eplen depth acc)))))))
 
   ;; Prepends PRemove ops (in ascending forward order) for keys in ma absent from mb onto acc.
   (def- sdiff-removed-tail ((ma (map str jp/JVal)) (mb (map str jp/JVal))
@@ -1313,9 +1346,9 @@
   ;; Shared empty map sentinel returned on mismatch so ident-step-1..4 take non-nullable (map str jp/JVal) (zero union guard!).
   (def- empty-jmap () -> (map str jp/JVal) (map))
 
-  ;; Inline body macro for polymorphic zero-closure object-identity callbacks (zero ADT entry guard, zero union guard!).
+  ;; Inline body macro for zero-closure object-identity callbacks (uses str-map-get; preserves NaN != NaN!).
   (defmacro ident-step-m (mb k v next-d)
-    `(let ((y# (get ,mb ,k)))
+    `(let ((y# (str-map-get ,mb ,k)))
        (cond
          ((null y#) (empty-jmap))
          ((match ,v

@@ -537,24 +537,63 @@
              (t nil))))
         (t nil)))))
 
-;; Recognizes pass-through (`0`) or in-place updatable (`1`: `*-vec-set`, `put`, `f64-vec-axpy`) self-TCO
-;; arguments for flat-vector FBIP.
-(def- xa-o2-vlin-self-arg-k (ak active shad funs)
+;; Tail-recursively peels single or chained `*-vec-set` / `f64-vec-axpy` updates on `active`, returning
+;; `(list kind safe-read-args no-active-args)` where outer chained index/value args must not reference `active`.
+(def- xa-o2-vlin-self-arg-go (ak active shad funs no-act)
   (cond
-    ((xa-o2-is-var-p ak active) (cons 0 nil))
+    ((xa-o2-is-var-p ak active) (if (null no-act) (list 0 nil nil) nil))
     ((or (null (pairp ak)) (null (symbolp (car ak)))) nil)
     (t
      (let* ((op (str (car ak))) (args (cdr ak)))
        (cond
          ((or (not (null (xa-sb-has-p op shad))) (not (null (xa-sb-get op funs)))) nil)
          ((not (equal (xa-list-len args) 3)) nil)
-         ((or (equal op "i64-vec-set") (equal op "vec-set") (equal op "f64-vec-set") (equal op "put")
+         ((or (equal op "i64-vec-set") (equal op "vec-set") (equal op "f64-vec-set")
             (equal op "f32-vec-set") (equal op "i32-vec-set") (equal op "u8-vec-set") (equal op "u8-vec-set-u16")
             (equal op "u8-vec-set-u32") (equal op "u8-vec-set-u56"))
-          (if (xa-o2-is-var-p (car args) active) (cons 1 (list (nth 1 args) (nth 2 args))) nil))
-         ((and (equal op "f64-vec-axpy") (xa-o2-is-var-p (nth 2 args) active))
-          (cons 1 (list (car args) (nth 1 args))))
+          (let ((tgt (car args)) (a1 (nth 1 args)) (a2 (nth 2 args)))
+            (if (xa-o2-is-var-p tgt active)
+              (list 1 (list a1 a2) no-act)
+              (xa-o2-vlin-self-arg-go tgt active shad funs (cons a1 (cons a2 no-act))))))
+         ((equal op "f64-vec-axpy")
+          (let ((tgt (nth 2 args)) (a0 (car args)) (a1 (nth 1 args)))
+            (if (xa-o2-is-var-p tgt active)
+              (list 1 (list a0 a1) no-act)
+              (xa-o2-vlin-self-arg-go tgt active shad funs (cons a0 (cons a1 no-act))))))
          (t nil))))))
+
+;; Recognizes pass-through (`0`) or single/chained in-place updatable (`1`: `*-vec-set`, `f64-vec-axpy`) self-TCO
+;; arguments for flat-vector FBIP.
+(def- xa-o2-vlin-self-arg-k (ak active shad funs)
+  (xa-o2-vlin-self-arg-go ak active shad funs nil))
+
+;; Splits non-k self-TCO arguments into `(before . after)` around parameter index `k` (left-to-right eval order).
+(def- xa-o2-vlin-split-other (args idx k before after)
+  (cond
+    ((null args) (cons before after))
+    ((< idx k) (xa-o2-vlin-split-other (cdr args) (+ idx 1) k (cons (car args) before) after))
+    ((equal idx k) (xa-o2-vlin-split-other (cdr args) (+ idx 1) k before after))
+    (t (xa-o2-vlin-split-other (cdr args) (+ idx 1) k before (cons (car args) after)))))
+
+;; Single-pass zero-alloc terminal-exit check: true iff `stk` never mentions `fname` and contains no flat-vector update
+;; op (normalizing internal `__xa_b_*` names via `xa-bi-name`; walks every pair without skipping `quote`, so `case`
+;; clauses keyed by symbol `quote` cannot hide mutations or recursive calls).
+(def- xa-o2-vlin-term-exit-ok-p (stk fname)
+  (if (null stk)
+    t
+    (let ((e (car stk)) (rem (cdr stk)))
+      (cond
+        ((symbolp e) (if (equal (str e) fname) nil (xa-o2-vlin-term-exit-ok-p rem fname)))
+        ((null (pairp e)) (xa-o2-vlin-term-exit-ok-p rem fname))
+        (t
+         (let ((hd (car e)))
+           (if (and (symbolp hd)
+                    (or (equal (str hd) fname)
+                        (xa-str-in (xa-bi-name (str hd)) "vec-set" "i64-vec-set" "f64-vec-set" "f32-vec-set"
+                          "i32-vec-set" "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+                          "f64-vec-axpy" "put")))
+             nil
+             (xa-o2-vlin-term-exit-ok-p (xa-append-fast (cdr e) (if (pairp hd) (cons hd rem) rem)) fname))))))))
 
 ;; Explicit-stack FBIP flat-vector linearity checker proving a vector parameter never escapes and has an
 ;; in-place self-TCO update.
@@ -576,7 +615,9 @@
         (t
          (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
-             (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k funs has-reuse)
+             (if (and tail active (xa-o2-vlin-term-exit-ok-p (list expr) fname))
+               (xa-o2-vlin-loop rem fname arity k funs has-reuse)
+               (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k funs has-reuse))
              (let ((hn (str hd)))
                (cond
                  ((and active (equal hn active)) nil)
@@ -631,12 +672,16 @@
                            (s1 (xa-o2-lin-push-seq (cdr (cdr args)) tail nact nshad rem)))
                       (xa-o2-vlin-loop (cons (list (nth 1 args) nil active shad) s1) fname arity k funs has-reuse))))
                  ((equal hn "lambda")
-                  (if (or (null (pairp args))
-                        (and active (not (xa-euv-sym-in-list-p (car args) active))
-                          (xa-exprs-use-var-p (cdr args) active)))
-                    nil
-                    (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                      (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail (cdr args) nil nshad rem) fname arity k funs has-reuse))))
+                  (cond
+                    ((null (pairp args)) nil)
+                    ((and active (not (xa-euv-sym-in-list-p (car args) active))
+                          (xa-exprs-use-var-p (cdr args) active))
+                     (if (and tail (xa-o2-vlin-term-exit-ok-p (cdr args) fname))
+                       (xa-o2-vlin-loop rem fname arity k funs has-reuse)
+                       nil))
+                    (t
+                     (let ((nshad (xa-sym-set-add-list (car args) shad)))
+                       (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail (cdr args) nil nshad rem) fname arity k funs has-reuse)))))
                  ((equal hn "__xa_setq")
                   (cond
                     ((or (null (pairp args)) (null (symbolp (car args))) (null (pairp (cdr args)))) nil)
@@ -653,11 +698,21 @@
                          (let ((akres (xa-o2-vlin-self-arg-k (nth k args) active shad funs)))
                            (if (null akres)
                              nil
-                             (let* ((kind (car akres))
-                                    (nreuse (if (equal kind 1) t has-reuse))
-                                    (s1 (xa-o2-lin-push-other-args args 0 k active shad rem))
-                                    (s2 (if (equal kind 0) s1 (xa-o2-lin-push-all-nontail (cdr akres) active shad s1))))
-                               (xa-o2-vlin-loop s2 fname arity k funs nreuse))))))
+                             (let* ((kind (nth 0 akres))
+                                    (sp (xa-o2-vlin-split-other args 0 k nil nil))
+                                    (bef (car sp))
+                                    (aft (cdr sp))
+                                    (noa (nth 2 akres)))
+                               (if (and (equal kind 1)
+                                        (or (xa-exprs-use-var-p noa active) (xa-exprs-use-var-p aft active)))
+                                 nil
+                                 (let* ((nreuse (if (equal kind 1) t has-reuse))
+                                        (s1 (xa-o2-lin-push-all-nontail bef active shad rem))
+                                        (s2 (if (equal kind 0) (xa-o2-lin-push-all-nontail aft active shad s1) s1))
+                                        (s3 (xa-o2-lin-push-all-nontail (nth 1 akres) active shad s2)))
+                                   (xa-o2-vlin-loop s3 fname arity k funs nreuse))))))))
+                      ((and tail active (xa-o2-vlin-term-exit-ok-p (list expr) fname))
+                       (xa-o2-vlin-loop rem fname arity k funs has-reuse))
                       (t
                        (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail args active shad rem) fname arity k funs has-reuse))))))))))))))
 

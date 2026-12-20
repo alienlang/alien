@@ -388,16 +388,6 @@
                   (vn (xa-sb-get-val (symbol-to-string (car args)) env))
                   (r (xa-air-l-e3 "tv" "val" "l.load" (list 'imm-type "val") (list 'var vn) (list 'imm-i (fx+ 11 (fx* 8 slot))) st)))
              (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
-          ;; `!T` uniqueness: an update of a uniquely owned container writes in place (an `ffi-*` updater keeps its cap)
-          ((and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
-                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-")
-                    (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0)
-                    (and (fx= argc 4) (equal (xa-bi-name hn) "u8-vec-fill"))
-                    (and (fx= argc 5) (equal (xa-bi-name hn) "u8-vec-copy-str-2d")))
-                (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
-           (xa-air-l-eval-args args env 'prim-call-rt
-             (list (xa-air-l-fbip-upd-lbl hn args env st) (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
-             kstk st))
           ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
           ((and (eq tag 'prim-call-rt)
                 (equal (nth 0 data) "rt_b_send")
@@ -407,7 +397,20 @@
              (list "rt_b_send" (nth 1 data) in-tail want-mv
                (list (list "send-move" (xa-air-l-send-move-kind (nth 1 args) env st))))
              kstk st))
-          (t (xa-air-l-eval-args args env tag data kstk st)))))))))
+          ;; `!T` uniqueness: compute `xa-air-l-fbip-upd-lbl` once; an update of a uniquely owned container writes in place
+          (t
+           (let ((flbl (if (and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
+                                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-")
+                                    (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0)
+                                    (and (fx= argc 4) (equal (xa-bi-name hn) "u8-vec-fill"))
+                                    (and (fx= argc 5) (equal (xa-bi-name hn) "u8-vec-copy-str-2d"))))
+                         (xa-air-l-fbip-upd-lbl hn args env st)
+                         nil)))
+             (if (not (null flbl))
+               (xa-air-l-eval-args args env 'prim-call-rt
+                 (list flbl (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
+                 kstk st)
+               (xa-air-l-eval-args args env tag data kstk st)))))))))))
 
 ;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
 ;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
@@ -416,12 +419,12 @@
     (if (or (equal ub "i64-vec") (equal ub "f64-vec")) ub nil)))
 
 ;; Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
-;; in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
+;; in slot `kind-idx` (0=rlin, 1=mlin, 6=vlin) of the current function's FBIP table.
 (def- xa-air-l-fbip-var-p (kind-idx arg-expr env st)
   (let ((fb (xa-air-l-st-fbip st)))
     (if (or (null fb) (not (symbolp arg-expr)))
       nil
-      (let ((fm (nth kind-idx fb)))
+      (let ((fm (xa-air-l-nth-or-nil fb kind-idx)))
         (if (null fm)
           nil
           (let ((vh (xa-sb-get-val (symbol-to-string arg-expr) env)))
@@ -431,14 +434,15 @@
 (def xa-air-l-nth-or-nil (xs i)
   (cond ((not (pairp xs)) nil) ((fx<= i 0) (car xs)) (t (xa-air-l-nth-or-nil (cdr xs) (fx- i 1)))))
 
-;; The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
-;; replaced.
+;; The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl [vlin-map])` with
+;; element `i` replaced (keeps the 6-element list when `vlin-map` is absent).
 (def xa-air-l-st-set-fbip-at (st i v)
-  (let ((fb (xa-air-l-st-fbip st)))
-    (xa-air-l-st-set-fbip st
-      (list (if (fx= i 0) v (xa-air-l-nth-or-nil fb 0)) (if (fx= i 1) v (xa-air-l-nth-or-nil fb 1))
-            (if (fx= i 2) v (xa-air-l-nth-or-nil fb 2)) (if (fx= i 3) v (xa-air-l-nth-or-nil fb 3))
-            (if (fx= i 4) v (xa-air-l-nth-or-nil fb 4)) (if (fx= i 5) v (xa-air-l-nth-or-nil fb 5))))))
+  (let* ((fb (xa-air-l-st-fbip st))
+         (v6 (if (fx= i 6) v (xa-air-l-nth-or-nil fb 6)))
+         (base (list (if (fx= i 0) v (xa-air-l-nth-or-nil fb 0)) (if (fx= i 1) v (xa-air-l-nth-or-nil fb 1))
+                     (if (fx= i 2) v (xa-air-l-nth-or-nil fb 2)) (if (fx= i 3) v (xa-air-l-nth-or-nil fb 3))
+                     (if (fx= i 4) v (xa-air-l-nth-or-nil fb 4)) (if (fx= i 5) v (xa-air-l-nth-or-nil fb 5)))))
+    (xa-air-l-st-set-fbip st (if (null v6) base (append base (list v6))))))
 
 ;; Key of a uniquely owned binding: the variable name and the SSA value it is bound to (so an alias under another
 ;; name, or a rebinding, never inherits the ownership).
@@ -464,19 +468,21 @@
       (t st))))
 
 ;; Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
-;; branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
-;; so a guarded record parameter refined to kind `map` still updates in place.
+;; branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0, 1, 6) and a `!T` owner entry (slot 3),
+;; so a guarded record/vector parameter refined to its kind still updates in place.
 (def xa-air-l-refine-own-copy (sym v nv st)
   (let* ((fb (xa-air-l-st-fbip st))
          (rm (xa-air-l-nth-or-nil fb 0))
          (mm (xa-air-l-nth-or-nil fb 1))
          (um (xa-air-l-nth-or-nil fb 3))
+         (vm (xa-air-l-nth-or-nil fb 6))
          (uk (xa-air-l-uniq-key sym v))
          (st1 (if (and (not (null rm)) (xa-sb-has-p v rm)) (xa-air-l-st-set-fbip-at st 0 (xa-sb-put nv t rm)) st))
-         (st2 (if (and (not (null mm)) (xa-sb-has-p v mm)) (xa-air-l-st-set-fbip-at st1 1 (xa-sb-put nv t mm)) st1)))
+         (st2 (if (and (not (null mm)) (xa-sb-has-p v mm)) (xa-air-l-st-set-fbip-at st1 1 (xa-sb-put nv t mm)) st1))
+         (st3 (if (and (not (null vm)) (xa-sb-has-p v vm)) (xa-air-l-st-set-fbip-at st2 6 (xa-sb-put nv t vm)) st2)))
     (if (and (not (null um)) (xa-sb-has-p uk um))
-      (xa-air-l-st-set-fbip-at st2 3 (xa-sb-put (xa-air-l-uniq-key sym nv) (xa-sb-get-val uk um) um))
-      st2)))
+      (xa-air-l-st-set-fbip-at st3 3 (xa-sb-put (xa-air-l-uniq-key sym nv) (xa-sb-get-val uk um) um))
+      st3)))
 
 ;; Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
 (def xa-air-l-uniq-sym-base (e env st)
@@ -600,7 +606,8 @@
            ((equal ub "vec") "rt_fbip_vec_set")
            (t nil))))
       ((equal bn "f64-vec-axpy")
-       (if (null (xa-air-l-uniq-expr-base (nth 2 args) env st)) nil "rt_fbip_f64_vec_axpy"))
+       (if (not (null (xa-air-l-uniq-expr-base (nth 2 args) env st)))
+         "rt_fbip_f64_vec_axpy" nil))
       ;; The f32 gather-dot and f64 beam builtins update their f64-vec in place only when it is uniquely owned.
       ((>= (xa-air-l-ro-upd-idx bn (xa-list-len args)) 0)
        (if (equal (xa-air-l-uniq-expr-base (nth (xa-air-l-ro-upd-idx bn (xa-list-len args)) args) env st)
@@ -642,14 +649,29 @@
     (let ((vh (xa-sb-get-val (car pnames) env)))
       (xa-air-l-fbip-bind-map (cdr pnames) env (if (stringp vh) (xa-sb-put vh t acc) acc)))))
 
-;; Collect certified FBIP linear-ownership parameter names `(rlin-names mlin-names)` for `fname` from `-O2` `lintbl`.
-(def xa-air-l-cmod-fbip-pnames-loop (fname pnames cmod r-acc m-acc)
+;; Tail-recursive collector building `(rlin-names mlin-or-mv)` for `fname`'s parameters (`(mv . (m . v))` when any
+;; flat-vector `vlin` parameter exists, else `m`).
+(def- xa-air-l-cmod-fbip-pnames-go (fname pnames cmod r-acc m-acc v-acc)
   (if (null pnames)
-    (if (and (null r-acc) (null m-acc)) nil (list r-acc m-acc))
+    (if (and (null r-acc) (null m-acc) (null v-acc))
+      nil
+      (list r-acc (if (null v-acc) m-acc (cons 'mv (cons m-acc v-acc)))))
     (let ((pn (car pnames)))
-      (xa-air-l-cmod-fbip-pnames-loop fname (cdr pnames) cmod
+      (xa-air-l-cmod-fbip-pnames-go fname (cdr pnames) cmod
         (if (xa-o2-param-rlin-p fname pn cmod) (cons pn r-acc) r-acc)
-        (if (xa-o2-param-mlin-p fname pn cmod) (cons pn m-acc) m-acc)))))
+        (if (xa-o2-param-mlin-p fname pn cmod) (cons pn m-acc) m-acc)
+        (if (xa-o2-param-vlin-p fname pn cmod) (cons pn v-acc) v-acc)))))
+
+;; Collect certified FBIP linear-ownership parameter names (`rlin`, `mlin`, `vlin`) for `fname` from `-O2` `lintbl`,
+;; short-circuiting in O(1) when `fname` has no FBIP entries.
+(def xa-air-l-cmod-fbip-pnames-loop (fname pnames cmod r-acc m-acc)
+  (let ((lt (xa-cmod-lintbl cmod)))
+    (if (or (null lt)
+            (and (not (and (xa-lintbl-rev lt) (xa-sb-has-p fname (xa-lintbl-rev lt))))
+                 (not (and (xa-lintbl-map lt) (xa-sb-has-p fname (xa-lintbl-map lt))))
+                 (not (and (xa-lintbl-vec lt) (xa-sb-has-p fname (xa-lintbl-vec lt))))))
+      nil
+      (xa-air-l-cmod-fbip-pnames-go fname pnames cmod r-acc m-acc nil))))
 
 ;; Desugar of a tail (apply f p1..pk L) with runtime list L. f/p/L are evaluated once, in order.
 ;; Synthesize a numbered temporary symbol (`pfx + i`) used in tail `apply` desugaring.
@@ -1988,11 +2010,18 @@
                          (cdr prep)
                          (let* ((env0 (car prep))
                                 (rm (if (null (nth 0 fbip-pnames)) nil (xa-air-l-fbip-bind-map (nth 0 fbip-pnames) env0 (map))))
-                                (mm (if (null (nth 1 fbip-pnames)) nil (xa-air-l-fbip-bind-map (nth 1 fbip-pnames) env0 (map))))
+                                (mraw (nth 1 fbip-pnames))
+                                (has-mv (and (pairp mraw) (eq (car mraw) 'mv)))
+                                (mns (if has-mv (car (cdr mraw)) mraw))
+                                (vns (if has-mv (cdr (cdr mraw)) nil))
+                                (mm (if (null mns) nil (xa-air-l-fbip-bind-map mns env0 (map))))
+                                (vm (if (null vns) nil (xa-air-l-fbip-bind-map vns env0 (map))))
                                 (km (if (null kst) nil (xa-air-l-known-struct-map kst env0 (map))))
                                 (um (if (null kst) nil (xa-air-l-uniq-param-map kst env0 (map)))))
                            (xa-air-l-st-set-fbip (cdr prep)
-                             (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2))))))
+                             (if (null vm)
+                               (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2))
+                               (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2) vm))))))
               (res (xa-air-l-eval-seq (if (null s1) body (car s1)) (car prep) t (xa-air-l-retcnt-capacity retcnt) nil
                      (if (null s1) st-body (xa-air-l-st-set-self1 st-body (cdr s1)))))
               (vres (car res))
