@@ -4554,9 +4554,7 @@ async function testSeededHostileHostIpcFuzz() {
         );
       } catch (_) { threw = true; }
       assert.equal(threw, true, 'loadTermWasmBytes must fail closed when cid pin is set and crypto.subtle is absent');
-    } finally {
-      Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
-    }
+    } finally { Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true }); }
     let resolveTermFetch;
     const fakeTermOut = { firstChild: null, children: [], appendChild(n) { this.children.push(n); }, removeChild() {} };
     const raceShell = {
@@ -4564,17 +4562,18 @@ async function testSeededHostileHostIpcFuzz() {
       _termLines: [], _termRestarts: [], _termWorker: null, _termEpoch: 0,
       _dom: { doc: { createElement: (t) => ({ tag: t, textContent: '' }) }, termOut: fakeTermOut },
     };
-    const raceP = termMod.runTermCommandAsync(raceShell, 'eval (+ 1 2)', {
-      fetchFn: () => new Promise((r) => { resolveTermFetch = r; }),
-    });
-    raceShell.shim.locked = true;
-    raceShell._termEpoch++;
-    raceShell._termLines = [];
-    resolveTermFetch({ ok: false });
+    const raceP = termMod.runTermCommandAsync(raceShell, 'eval (+ 1 2)', { fetchFn: () => new Promise((r) => { resolveTermFetch = r; }) });
+    raceShell.shim.locked = true; raceShell._termEpoch++; raceShell._termLines = []; resolveTermFetch({ ok: false });
     const raceRes = await raceP;
     assert.equal(raceRes.ok, false, 'runTermCommandAsync must fail closed if lock fence fires mid-eval');
-    assert.equal(raceShell._termLines.length, 0, 'post-lock eval must not append to _termLines');
-    assert.equal(fakeTermOut.children.length, 0, 'post-lock eval must not render into term DOM');
+    assert.equal(raceShell._termLines.length, 0); assert.equal(fakeTermOut.children.length, 0);
+    // Regression (Opus W2B M1/L1): missing submission_id fails closed & domEl rejects HTML sinks.
+    const coreMod = await import('../../examples/alien_os/desktop/web/desktop_core.mjs');
+    const noSub = shim._installAndRender({ ok: true, fb_w: 512, fb_h: 300, authority_gen: shim.gate.authorityGen, strip_verified: true }, 'ordinary');
+    assert.equal(noSub.written, false, 'missing submission_id must fail closed in PresentationGate');
+    const fakeDoc = { createElement: (t) => ({ tag: t, setAttribute() {}, appendChild() {} }) };
+    assert.throws(() => coreMod.domEl(fakeDoc, 'div', { innerHTML: '<b>x</b>' }), TypeError);
+    assert.throws(() => coreMod.domEl(fakeDoc, 'div', { attrs: { onclick: 'alert(1)' } }), TypeError);
 
     console.log(`[PASS] Group 15: Seeded hostile host-IPC fuzz (${fuzzSteps} steps: all 6 families + 4 JSON fixtures + trunc/tamper + replay dedup/mismatch + auth __proto__ + V2 term hardening verified) OK`);
   } finally {
