@@ -1037,23 +1037,47 @@
         (xa-lrt-x64-exts-data (cdr insts) def-m (put seen lbl t) (cons lbl acc-rev))
         (xa-lrt-x64-exts-data (cdr insts) def-m seen acc-rev)))))
 
-;; Rewrite x86-64 conditional branches (ops `5`/`6`) targeting undefined external labels through cold thunks
-;; `(label .Lext_jcc_<lbl>) (jmp <lbl>)` and widen short `jmp` (op `8`) to near `jmp` (op `7`) so `x64-plt32`
-;; resolves them cleanly across `.o` files; returns `(acc seen thunks)`.
-(def- xa-lrt-x64-fix-ext-jcc-split (insts def-m seen acc thunks)
+;; Rewrite x86-64 conditional branches (ops `5`/`6`) targeting undefined external labels in one function IR list `insts`
+;; preserving the original branch direction (fall-through hot path) and appending deduplicated out-of-line
+;; `(0 .Lext_jcc_<n>) (7 lbl)` tail stubs after the function body (inside its owning section and FDE). Also widens short
+;; `jmp` (op `8`) to near `jmp` (op `7`). Returns `(cons rewritten-ir next-n)`.
+(def- xa-lrt-x64-fix-ext-jcc-fn-loop (insts def-m n seen acc thunks)
   (if (null insts)
-    (list (reverse acc) seen thunks)
+    (cons (if (null thunks) (reverse acc) (xa-append-fast (reverse acc) (reverse thunks))) n)
     (let* ((ins (car insts))
            (op (if (pairp ins) (car ins) -1))
            (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
       (if (and (stringp lbl) (null (get def-m lbl)))
-        (let* ((tlbl (cat ".Lext_jcc_" lbl))
-               (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl)))
-               (add-p (and (not (fx= op 8)) (null (get seen lbl))))
-               (seen1 (if add-p (put seen lbl t) seen))
-               (th1 (if add-p (xa-cl2 7 lbl (xa-cl2 0 tlbl thunks)) thunks)))
-          (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen1 (cons nins acc) th1))
-        (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen (cons ins acc) thunks)))))
+        (if (fx= op 8)
+          (xa-lrt-x64-fix-ext-jcc-fn-loop (cdr insts) def-m n seen (cons (list 7 lbl) acc) thunks)
+          (let ((hit (get seen lbl)))
+            (if (stringp hit)
+              (xa-lrt-x64-fix-ext-jcc-fn-loop (cdr insts) def-m n seen (cons (list 5 (nth 1 ins) hit) acc) thunks)
+              (let ((tlbl (cat ".Lext_jcc_" (str n))))
+                (xa-lrt-x64-fix-ext-jcc-fn-loop (cdr insts) def-m (fx+ n 1) (put seen lbl tlbl)
+                  (cons (list 5 (nth 1 ins) tlbl) acc)
+                  (cons (list 7 lbl) (cons (list 0 tlbl) thunks)))))))
+        (xa-lrt-x64-fix-ext-jcc-fn-loop (cdr insts) def-m n seen (cons ins acc) thunks)))))
+
+(def- xa-lrt-x64-fix-ext-jcc-fn (insts def-m n)
+  (xa-lrt-x64-fix-ext-jcc-fn-loop insts def-m n (map) nil nil))
+
+;; Rewrite x86-64 conditional branches (ops `5`/`6`) targeting undefined external labels in place inside flat
+;; non-user streams (`entry-ir`/`exp-nc`/`cb-ir`) as `(5 inv-cc .Lext_jcc_<n>) (7 lbl) (0 .Lext_jcc_<n>)` and widen
+;; short `jmp` (op `8`) to near `jmp` (op `7`) so every relocated `jmp` stays inside its owning trampoline.
+(def- xa-lrt-x64-fix-ext-jcc-split (insts def-m n acc)
+  (if (null insts)
+    (cons (reverse acc) n)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1))
+           (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
+      (if (and (stringp lbl) (null (get def-m lbl)))
+        (if (fx= op 8)
+          (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m n (cons (list 7 lbl) acc))
+          (let ((sk (cat ".Lext_jcc_" (str n))))
+            (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m (fx+ n 1)
+              (cons (list 0 sk) (cons (list 7 lbl) (cons (list 5 (xa-be-x64-invert-cc (nth 1 ins)) sk) acc))))))
+        (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m n (cons ins acc))))))
 
 ;; Reject user `extern-c` C symbols in the reserved `rt_*` namespace under `--lib-shared-rt`
 ;; so a host call cannot bind to an incompatible hidden runtime routine in `alien_rt.o`.
@@ -1122,12 +1146,13 @@
     m
     (xa-lrt-x64-irs-defs (cdr irs) (xa-obj-x64-collect-defs (xa-norm-insts (car irs)) m))))
 
-;; Normalize and rewrite external conditional branches across a list of user IR lists, threading shared thunk state.
-(def- xa-lrt-x64-fix-ext-jcc-irs (irs def-m seen thunks acc)
+;; Normalize and rewrite external conditional branches across per-function user IR lists, keeping original branch
+;; polarity (fall-through hot path) and appending out-of-line `jmp` stubs at the end of each function.
+(def- xa-lrt-x64-fix-ext-jcc-irs (irs def-m n acc)
   (if (null irs)
-    (list (reverse acc) seen thunks)
-    (let ((r (xa-lrt-x64-fix-ext-jcc-split (xa-norm-insts (car irs)) def-m seen nil thunks)))
-      (xa-lrt-x64-fix-ext-jcc-irs (cdr irs) def-m (nth 1 r) (nth 2 r) (cons (nth 0 r) acc)))))
+    (reverse acc)
+    (let ((r (xa-lrt-x64-fix-ext-jcc-fn (xa-norm-insts (car irs)) def-m n)))
+      (xa-lrt-x64-fix-ext-jcc-irs (cdr irs) def-m (cdr r) (cons (car r) acc)))))
 
 ;; Append forward-ordered user streamed chunks `cacc` at `base`, emitting exact `x64-pc32` for RIP-relative
 ;; loads/LEAs (`prev-len >= 3`), `x64-plt32` for cross-section intra-`.text` calls/jumps/branches when `roots-v`
@@ -1302,18 +1327,20 @@
            (exp-sp (if stream-u (xa-obj-x64-split-cz-exp (car exp-mk)) (cons (car exp-mk) nil)))
            (exp-nc (car exp-sp))
            (cz-irs (cdr exp-sp))
-           (u-raw (if stream-u (xa-append-fast u-irs cz-irs) nil))
-           (code-all (xa-obj-flatten-irs-rev
-                       (list entry-ir exp-nc cb-ir (if stream-u nil (xa-obj-flatten-irs-rev u-irs nil)) init-ir)
-                       nil))
-           (ncode0 (xa-norm-insts code-all))
-           (code-def0 (xa-lrt-x64-irs-defs u-raw (xa-obj-x64-collect-defs ncode0 (map))))
-           (fx0 (xa-lrt-x64-fix-ext-jcc-split ncode0 code-def0 (map) nil nil))
-           (fxu (if stream-u
-                  (xa-lrt-x64-fix-ext-jcc-irs u-raw code-def0 (nth 1 fx0) (nth 2 fx0) nil)
-                  (list nil (nth 1 fx0) (nth 2 fx0))))
-           (ncode (if (null (nth 2 fxu)) (nth 0 fx0) (xa-append-fast (nth 0 fx0) (reverse (nth 2 fxu)))))
-           (u-fixed (nth 0 fxu))
+           (u-raw (if stream-u (xa-append-fast u-irs cz-irs) u-irs))
+           (pre-nc0 (xa-norm-insts (xa-obj-flatten-irs-rev (list entry-ir exp-nc cb-ir) nil)))
+           (init-nc0 (xa-norm-insts init-ir))
+           (code-def0 (xa-lrt-x64-irs-defs u-raw
+                        (xa-obj-x64-collect-defs init-nc0 (xa-obj-x64-collect-defs pre-nc0 (map)))))
+           (fx-pre (xa-lrt-x64-fix-ext-jcc-split pre-nc0 code-def0 0 nil))
+           (fx-init (xa-lrt-x64-fix-ext-jcc-fn init-nc0 code-def0 (cdr fx-pre)))
+           (fx-u (xa-lrt-x64-fix-ext-jcc-irs u-raw code-def0 (cdr fx-init) nil))
+           (ncode (if stream-u
+                    (xa-append-fast (car fx-pre) (car fx-init))
+                    (xa-obj-flatten-irs-rev
+                      (list (car fx-pre) (xa-obj-flatten-irs-rev fx-u nil) (car fx-init))
+                      nil)))
+           (u-fixed (if stream-u fx-u nil))
            (u-res (if (null u-fixed) (list 0 nil nil nil) (xa-obj-x64-stream-user-irs u-fixed nil 0 nil nil)))
            (u-pos (nth 0 u-res))
            (u-sdefs (nth 1 u-res))

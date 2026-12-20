@@ -172,10 +172,11 @@
 ;; `#(checked bad)` for every `.eh_frame` / `.debug_frame` FDE, `.debug_ranges` pair and `.debug_aranges` tuple of an
 ;; ELF64 object: each must lie inside the section its relocation targets (no record straddles a `.text.*` section).
 (def- elf-ext-audit ((b str)) -> (vec i64)
-  (let* ((ss (elf-secs b)) (symoff (at (at ss 2) (elf-sec-named ss ".symtab" 0)))
-         (r1 (elf-fde-audit b ss symoff ".eh_frame" (vec 0 0)))
-         (r2 (elf-fde-audit b ss symoff ".debug_frame" r1)))
-    (elf-rng-audit b ss symoff r2)))
+  (let* ((ss (elf-secs b))
+         (symoff (at (at ss 2) (elf-sec-named ss ".symtab" 0))))
+    (->> (elf-fde-audit b ss symoff ".eh_frame" (vec 0 0))
+      (elf-fde-audit b ss symoff ".debug_frame")
+      (elf-rng-audit b ss symoff))))
 
 (def- elf-fits ((ss (vec any)) (sh i64) (lo i64) (hi i64)) -> bool
   (and (fx> sh 0) (fx< sh (vec-len (at ss 3))) (fx>= lo 0) (fx<= lo hi) (fx<= hi (at (at ss 3) sh))))
@@ -3303,6 +3304,227 @@
             "x86-64 --lib-shared-rt + --emit-lib-rt with --function-sections links, runs bit-exact, strips dead exports"
             (cat "ls=" (str (at ls 0)) " rs=" (str (at run-s 0)) " out=" (at run-s 1) " err=" (at rsm 2) (at rsr 2) (at ls 2) (at run-s 2))))))))
 
+;; True when the `"zPR"` personality FDE (`cie=00000018`) in `txt` contains `DW_CFA_offset: W30` and no `DW_CFA_undefined: W30`.
+(def- s8c-pers-fde-ok-p ((txt str)) -> bool
+  (let ((p (string-find txt "cie=00000018" 0)))
+    (if (fx< p 0) nil
+      (let* ((nx (string-find txt "\n\n" p))
+             (sl (if (fx< nx 0) (sub txt p (len txt)) (sub txt p nx))))
+        (and (s/contains sl "DW_CFA_offset: W30") (not (s/contains sl "DW_CFA_undefined: W30")))))))
+
+;; Count FDEs containing `DW_CFA_undefined: W30` in `llvm-dwarfdump` output `txt`.
+(def- s8c-count-w30-undef ((txt str)) -> i64
+  (s8c-count txt "DW_CFA_undefined: W30" 0 0))
+
+;; Check AArch64 ELF64 & Mach-O64 FFI wrapper CFI (trailing NOPs + rt_lib_run_*), AArch64 tagged-closure `xclo_* + 4`
+;; `.data` splitting, `off == 0` `xclo_*` + empty `xa_*_globals` splitting, x86-64 shared-rt in-place external `jcc`,
+;; `Lru_*`/`L_*` C-ABI roots + reserved `xdbg_`/`xjta_` export rejection, and iOS implied `--lib` `--function-sections`.
+(def- s8c-post-regress-chk ((alien str) (wd str) (lsrc str) (dd (? str)) (od (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cc (sh/which "gcc"))
+         (lld (find-tool "ld.lld" (cat (or (sh/getenv "HOME") "/") "/.elan/toolchains/stable/bin/ld.lld")))
+         (clang (find-tool "clang" "/opt/llvm/bin/clang"))
+         (nmb (find-tool "llvm-nm" "/opt/llvm/bin/llvm-nm"))
+         (qemu (find-tool "qemu-aarch64" (cat (or (sh/getenv "HOME") "/") "/bin/qemu-aarch64")))
+         ;; 1. Closure + switch + leaf library exercising AArch64 tagged-closure addend +4 & trailing-NOP export-c CFI
+         (csrc (cat wd "/clo_sw.aln"))
+         (_wc (write-file csrc (cat
+                "(def- lf-add ((a i64) (b i64)) -> i64 (fx+ (fx* a 7) b))\n"
+                "(def- dead-fn ((x i64)) -> i64 (fx* x 13))\n"
+                "(def- live-sw ((n i64)) -> i64 (case n (0 11) (1 22) (2 33) (3 44) (4 55) (5 66) (6 77) (7 88) (else 99)))\n"
+                "(def- dead-clo ((x i64)) -> i64 (let ((f (lambda ((a i64)) (dead-fn a)))) (funcall f x)))\n"
+                "(def- mk-list ((n i64)) -> i64 (len (list n (fx+ n 1) (fx+ n 2))))\n"
+                "(export-c \"cs_leaf\" lf-add ((a i64) (b i64)) -> i64 :on-error -1)\n"
+                "(export-c \"cs_sw\" live-sw ((n i64)) -> i64 :on-error -1)\n"
+                "(export-c \"cs_dead_clo\" dead-clo ((x i64)) -> i64 :on-error -1)\n"
+                "(export-c \"cs_alloc\" mk-list ((n i64)) -> i64 :on-error -1)\n")))
+         (a64-o (cat wd "/cs_a64.o")) (a64-srt (cat wd "/cs_a64_srt.o")) (a64-rt (cat wd "/cs_a64_rt.o"))
+         (ios-srt (cat wd "/cs_ios_srt.o")) (ios-rt (cat wd "/cs_ios_rt.o")) (ios-nl (cat wd "/cs_ios_nolib.o"))
+         (x64-srt (cat wd "/cs_x64_srt.o")) (x64-rt (cat wd "/cs_x64_rt.o"))
+         (r-a64 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--function-sections" "-O2" "-g" "--file" csrc "--out-obj" a64-o) ""))
+         (r-as (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "--file" csrc "--out-obj" a64-srt) ""))
+         (r-ar (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--emit-lib-rt" "--function-sections" "--rt-from" a64-srt "--out-obj" a64-rt) ""))
+         (r-is (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "--file" csrc "--out-obj" ios-srt) ""))
+         (r-ir (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "--emit-lib-rt" "--function-sections" "--rt-from" ios-srt "--out-obj" ios-rt) ""))
+         (r-inl (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--function-sections" "-O2" "--file" lsrc "--out-obj" ios-nl) ""))
+         (r-xs (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "-g" "--file" csrc "--out-obj" x64-srt) ""))
+         (r-xr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--function-sections" "--rt-from" x64-srt "--out-obj" x64-rt) ""))
+         (sa (if (fx= (at r-a64 0) 0) (elf-scan-gc-secs (read-file a64-o)) (vec 0 0 9)))
+         (mi-nl (if (fx= (at r-inl 0) 0) (inspect-macho-atoms (read-file ios-nl)) (vec 0 0 0 0 9)))
+         (f1 (->> fail
+               (chk (and (fx= (at r-a64 0) 0) (fx>= (at sa 1) 2) (fx= (at sa 2) 0))
+                 "AArch64 ELF64 tagged-closure xclo_*+4 splits .data.{xclo,xjtbl}_* sections" (cat (str sa) " " (at r-a64 2)))
+               (chk (and (fx= (at r-inl 0) 0) (fx= (at mi-nl 0) 8192) (fx>= (at mi-nl 1) 5))
+                 "iOS target accepts --function-sections without redundant --lib (implied --lib)" (cat (str mi-nl) " " (at r-inl 2)))))
+         ;; 2. Verify AArch64 ELF64 & Mach-O64 FFI wrapper CFI has 0 W30=undefined on shared-rt exports + rt_lib_run_*
+         (f2 (if (stringp dd)
+               (let* ((ea (sh/exec-cmd (list dd "--eh-frame" a64-srt) ""))
+                      (ei (sh/exec-cmd (list dd "--eh-frame" ios-srt) ""))
+                      (va (sh/exec-cmd (list dd "--verify" a64-o) ""))
+                      (vx (sh/exec-cmd (list dd "--verify" x64-srt) ""))
+                      (er-a (sh/exec-cmd (list dd "--eh-frame" a64-rt) ""))
+                      (er-i (sh/exec-cmd (list dd "--eh-frame" ios-rt) ""))
+                      (n-as (s8c-count-w30-undef (at ea 1)))
+                      (n-is (s8c-count-w30-undef (at ei 1)))
+                      (n-ar (s8c-count-w30-undef (at er-a 1)))
+                      (n-ir (s8c-count-w30-undef (at er-i 1))))
+                 (chk (and (fx= (at r-as 0) 0) (fx= (at r-ar 0) 0) (fx= (at r-is 0) 0) (fx= (at r-ir 0) 0)
+                           (fx= (at va 0) 0) (fx= (at vx 0) 0) (fx= n-as 0) (fx= n-is 0)
+                           (s8c-pers-fde-ok-p (at er-a 1)) (s8c-pers-fde-ok-p (at er-i 1))
+                           (fx<= n-ar 6) (fx<= n-ir 5))
+                   "AArch64 ELF64 & Mach-O64 export-c (trailing NOP) & rt_lib_run_* FDEs have exact W30 CFI"
+                   (cat "as=" (str n-as) " is=" (str n-is) " ar=" (str n-ar) " ir=" (str n-ir)) f1))
+               f1))
+         ;; 3. Verify x86-64 --lib-shared-rt emits zero user-fn relocs into .text.xa_init_program & strips off=0 dead xclo_ (no xjtbl)
+         (f3 (let* ((x64-srt-ng (cat wd "/cs_x64_srt_ng.o"))
+                    (r-xsng (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "--file" csrc "--out-obj" x64-srt-ng) ""))
+                    (init-refs (if (stringp od)
+                                 (let ((r (sh/exec-cmd (list od "-r" x64-srt-ng) "")))
+                                   (s8c-count (at r 1) ".text.xa_init_program+" 0 0))
+                                 0))
+                    (esrc (cat wd "/off0_xclo.aln")) (eo (cat wd "/off0_xclo.o")) (ert (cat wd "/off0_rt.o"))
+                    (_we0 (write-file esrc "(def- lf ((x i64)) -> i64 (fx+ x 1))\n(def- df ((x i64)) -> i64 (fx* x 13))\n(def- dc ((x i64)) -> i64 (let ((f (lambda ((a i64)) (df a)))) (funcall f x)))\n(export-c \"cs_leaf\" lf ((x i64)) -> i64 :on-error -1)\n(export-c \"cs_dc\" dc ((x i64)) -> i64 :on-error -1)\n"))
+                    (r-eo (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "--file" esrc "--out-obj" eo) ""))
+                    (r-ert (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--function-sections" "--rt-from" eo "--out-obj" ert) ""))
+                    (c-h (cat wd "/cs_host.c")) (exe (cat wd "/cs_srt_bin"))
+                    (_wh (write-file c-h "#include <stdint.h>\nextern int64_t alien_lib_init(void), alien_lib_thread_detach(void), alien_lib_shutdown(void), cs_leaf(int64_t);\nint main(void){alien_lib_init();int64_t v=cs_leaf(41);alien_lib_thread_detach();alien_lib_shutdown();return v==42?0:1;}\n"))
+                    (lk (if (stringp cc) (sh/exec-cmd (list cc "-O2" "-Wl,--gc-sections" c-h eo ert "-lpthread" "-lm" "-o" exe) "") (vec 0 "" "")))
+                    (rn (if (and (stringp cc) (fx= (at lk 0) 0)) (sh/exec-cmd (list exe) "") (vec 0 "" "")))
+                    (nmo (if (and (stringp cc) (fx= (at lk 0) 0)) (at (sh/exec-cmd (list "nm" exe) "") 1) "")))
+               (chk (and (fx= (at r-xs 0) 0) (fx= (at r-xsng 0) 0) (fx= (at r-xr 0) 0) (fx= (at r-eo 0) 0) (fx= (at r-ert 0) 0)
+                         (fx= init-refs 0) (fx= (at lk 0) 0) (fx= (at rn 0) 0) (not (s/contains nmo "xclo_lam_")))
+                 "x86-64 --lib-shared-rt keeps external jcc fall-through with tail stub (0 refs into .text.xa_init_program) & strips off=0 dead xclo_"
+                 (cat "init-refs=" (str init-refs) " eo=" (str (at r-eo 0)) " lk=" (str (at lk 0)) " rn=" (str (at rn 0)) " nm=" (s/trunc nmo 120 "...")) f2)))
+         ;; 4. Live AArch64 ld.lld --gc-sections --shuffle-sections + qemu-aarch64 strips dead xclo_lam_ & xjtbl_
+         (f4 (if (and (stringp lld) (stringp clang) (stringp nmb) (stringp qemu))
+               (let* ((asrc (cat wd "/cs_a64_host.c")) (ao (cat wd "/cs_a64_host.o")) (ab (cat wd "/cs_a64_bin"))
+                      (_wa (write-file asrc "#include <stdint.h>\nextern int64_t cs_leaf(int64_t,int64_t);\nint pthread_self(void){return 1;}int pthread_key_create(void*a,void*b){(void)a;(void)b;return 0;}int pthread_key_delete(int k){(void)k;return 0;}void*pthread_getspecific(int k){(void)k;return 0;}int pthread_setspecific(int k,const void*v){(void)k;(void)v;return 0;}int pthread_getattr_np(int t,void*a){(void)t;(void)a;return -1;}int pthread_attr_destroy(void*a){(void)a;return 0;}int pthread_attr_getstack(void*a,void**s,unsigned long*z){(void)a;(void)s;(void)z;return -1;}\nvoid _start(void){int64_t v=cs_leaf(6,5);register long x0 __asm__(\"x0\")=(v==47?0:2);register long x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"))
+                      (rc1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-c" asrc "-o" ao) ""))
+                      (rc2 (sh/exec-cmd (list lld "-m" "aarch64linux" "--gc-sections" "--shuffle-sections=*=42" "-e" "_start" ao a64-o "-o" ab) ""))
+                      (rc3 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list qemu ab) "") (vec 1 "" "")))
+                      (nma (if (fx= (at rc2 0) 0) (at (sh/exec-cmd (list nmb ab) "") 1) "")))
+                 (chk (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0)
+                           (s/contains nma "cs_leaf") (not (s/contains nma "xclo_lam_")) (not (s/contains nma "xjtbl_")))
+                   "AArch64 ld.lld --gc-sections + qemu-aarch64 strips dead xclo_lam_ and xjtbl_ cleanly"
+                   (cat (at rc1 2) (at rc2 2) (at rc3 2)) f3))
+               f3))
+         ;; 5. Legal C-ABI exports `Lru_*`/`L_*` + `--lib-prefix Lru_` get own sections/atoms; `xdbg_`/`xjta_` exports rejected
+         (lrusrc (cat wd "/lru_names.aln")) (xdbgsrc (cat wd "/bad_xdbg.aln")) (xjtasrc (cat wd "/bad_xjta.aln"))
+         (extsrc (cat wd "/ok_ext_xdbg.aln"))
+         (_wl (write-file lrusrc "(def- f ((n i64)) -> i64 (len (list n (fx+ n 1))))\n(export-c \"Lru_alloc\" f ((n i64)) -> i64 :on-error -1)\n(export-c \"L_init\" f ((n i64)) -> i64 :on-error -1)\n"))
+         (_wx (write-file xdbgsrc "(def- f ((x i64)) -> i64 x)\n(export-c \"xdbg_api\" f ((x i64)) -> i64 :on-error -1)\n"))
+         (_wj (write-file xjtasrc "(def- f ((x i64)) -> i64 x)\n(export-c \"xjta_api\" f ((x i64)) -> i64 :on-error -1)\n"))
+         (_we (write-file extsrc "(extern-c ext-xdbg \"xdbg_ext_c\" ((x i64)) -> i64)\n(def- f ((x i64)) -> i64 !ffi (ext-xdbg x))\n(export-c \"ok_ext\" f ((x i64)) -> i64 :on-error -1)\n"))
+         (lx-o (cat wd "/lru_x64.o")) (la-o (cat wd "/lru_a64.o")) (li-o (cat wd "/lru_ios.o"))
+         (rlx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "Lru_" "--function-sections" "-O2" "-g" "--file" lrusrc "--out-obj" lx-o) ""))
+         (rla (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "Lru_" "--function-sections" "-O2" "-g" "--file" lrusrc "--out-obj" la-o) ""))
+         (rli (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "--lib-prefix" "Lru_" "--function-sections" "-O2" "-g" "--file" lrusrc "--out-obj" li-o) ""))
+         (rbx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--function-sections" "-O2" "--file" xdbgsrc "--out-obj" (cat wd "/bx.o")) ""))
+         (rbj (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--function-sections" "-O2" "--file" xjtasrc "--out-obj" (cat wd "/bj.o")) ""))
+         (rbp (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "xdbg_" "--function-sections" "-O2" "--file" lrusrc "--out-obj" (cat wd "/bp.o")) ""))
+         (reo (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--function-sections" "-O2" "-g" "--file" extsrc "--out-obj" (cat wd "/ok_ext.o")) ""))
+         (ssx (if (fx= (at rlx 0) 0) (elf-secs (read-file lx-o)) nil))
+         (ssa (if (fx= (at rla 0) 0) (elf-secs (read-file la-o)) nil))
+         (lib (if (fx= (at rli 0) 0) (read-file li-o) ""))
+         (f5 (chk (and (fx= (at rlx 0) 0) (fx= (at rla 0) 0) (fx= (at rli 0) 0)
+                       (fx>= (elf-sec-named ssx ".text.Lru_alloc" 0) 0) (fx>= (elf-sec-named ssx ".text.L_init" 0) 0)
+                       (fx>= (elf-sec-named ssa ".text.Lru_alloc" 0) 0) (fx>= (elf-sec-named ssa ".text.L_init" 0) 0)
+                       (macho-prim-named lib "_Lru_alloc") (macho-prim-named lib "_L_init") (macho-prim-named lib "_Lru_alien_lib_init")
+                       (not (fx= (at rbx 0) 0)) (s/contains (cat (at rbx 1) (at rbx 2)) "internal compiler namespace")
+                       (not (fx= (at rbj 0) 0)) (s/contains (cat (at rbj 1) (at rbj 2)) "internal compiler namespace")
+                       (not (fx= (at rbp 0) 0)) (s/contains (cat (at rbp 1) (at rbp 2)) "internal compiler namespace")
+                       (fx= (at reo 0) 0))
+               "Lru_*/L_* C-ABI exports & --lib-prefix Lru_ get independent sections/atoms; xdbg_*/xjta_* exports fail closed while extern-c xdbg_ stays allowed"
+               (cat (at rlx 2) (at rla 2) (at rli 2) (at rbx 2) (at rbj 2) (at rbp 2) (at reo 2)) f4))
+         ;; 6. Synthetic .data addend control: intra-object `xclo_foo + 4` keeps cut 48, cross-object `xclo_foo + 40` merges cut 48
+         (z56 (cat "(" (s8c-rep "0 " 56 nil) ")"))
+         (mk-da (lambda (ad)
+                  (cat "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 (72 141 5 0 0 0 0 195 195) " z56
+                       " 0 ((3 x64-pc32 data \"xclo_foo\" " (str ad) " 7)) nil "
+                       "((\"fn_a\" text 0 8 func) (\"fn_b\" text 8 1 func) (\"pad0\" data 0 8 obj) (\"xclo_foo\" data 8 40 obj) (\"tail0\" data 48 8 obj)) "
+                       "((\"fn_a\" text 0 8 func) (\"fn_b\" text 8 1 func)) nil nil nil nil ro-split-ok nil (x64-enc 0 8))")))
+         (b-ad4 (s8c-emit-synth wd "da4" (funcall mk-da 4)))
+         (b-ad40 (s8c-emit-synth wd "da40" (funcall mk-da 40)))
+         (ss4 (if (fx> (len b-ad4) 0) (elf-secs b-ad4) nil))
+         (ss40 (if (fx> (len b-ad40) 0) (elf-secs b-ad40) nil)))
+    (chk (and (not (null ss4)) (not (null ss40))
+              (fx>= (elf-sec-named ss4 ".data.xclo_foo" 0) 0) (fx>= (elf-sec-named ss4 ".data.s2" 0) 0)
+              (fx>= (elf-sec-named ss40 ".data.xclo_foo" 0) 0) (fx< (elf-sec-named ss40 ".data.s2" 0) 0))
+      "synthetic .data addend: intra-object xclo_foo+4 splits .data.s2 while cross-object xclo_foo+40 merges cut 48"
+      (cat "len4=" (str (len b-ad4)) " len40=" (str (len b-ad40))) f5)))
+
+;; Helper building `n` recursive helper functions (`af0`..`af<n-1>`) for `--acr -g` parallel chunk compilation (>= 16 fns).
+(def- s8c-acr-par-fns-src ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (s8c-acr-par-fns-src (fx+ i 1) n
+      (cat acc "(def- af" (str i) " ((x i64)) -> i64 (if (fx<= x 0) " (str i) " (fx+ 1 (af" (str i) " (fx- x 1)))))\n"))))
+
+;; Helper summing `(af0 3) .. (af<n-1> 3)` for the `--acr -g` parallel chunk end-to-end fixture.
+(def- s8c-acr-par-sum-src ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (s8c-acr-par-sum-src (fx+ i 1) n (cat "(fx+ " acc " (af" (str i) " 3))"))))
+
+;; Helper checking that exporting `sym` fails closed with `"internal compiler namespace"`.
+(def- s8c-reject-export-ns-p ((alien str) (wd str) (sym str)) -> bool (!io !fs !exec)
+  (let* ((src (cat wd "/ns_" sym ".aln"))
+         (_w (write-file src (cat "(def- f ((x i64)) -> i64 x)\n(export-c \"" sym "\" f ((x i64)) -> i64 :on-error -1)\n")))
+         (r (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--function-sections" "-O2" "--file" src "--out-obj" (cat wd "/ns_" sym ".o")) "")))
+    (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "internal compiler namespace"))))
+
+;; Verify x86-64 `--acr --no-actor-fastpath -g -O2` >=16-function parallel chunk compilation, x86-64 `--lib-shared-rt`
+;; fall-through external `jcc` polarity with per-function tail `jmp` stubs, and `Lr<digit>*` / `xjtb_`/`xjtd_`/`xjtbl_` naming.
+(def- s8c-acr-par-and-abi-chk ((alien str) (wd str) (dd (? str)) (od (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cc (sh/which "gcc"))
+         ;; 1. End-to-end x86-64 `--acr --no-actor-fastpath -g -O2` with 16 recursive user fns + main (parallel chunk path)
+         (asrc (cat wd "/acr_par_dbg.aln")) (abin (cat wd "/acr_par_dbg"))
+         (_wa (write-file asrc (cat (s8c-acr-par-fns-src 0 16 "")
+                "(def main () -> i64 !io (progn (print (str " (s8c-acr-par-sum-src 0 16 "0") ")) 0))\n(main)\n")))
+         (ra (sh/exec-cmd (list alien "--acr" "--no-actor-fastpath" "-g" "-O2" "--lib-dir" "lib" "--file" asrc "--out-elf" abin) ""))
+         (rr (if (fx= (at ra 0) 0) (sh/exec-cmd (list abin) "") (vec 1 "" "")))
+         (rd (if (and (fx= (at ra 0) 0) (stringp dd)) (sh/exec-cmd (list dd "--verify" abin) "") (vec 0 "No errors." "")))
+         (f1 (chk (and (fx= (at ra 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "168") (fx= (at rd 0) 0))
+               "x86-64 --acr --no-actor-fastpath -g -O2 compiles & runs >=16-fn parallel chunks cleanly with valid DWARF"
+               (cat "rc=" (str (at ra 0)) " run=" (str (at rr 0)) " out=" (at rr 1) " err=" (at ra 2) (at rd 2)) fail))
+         ;; 2. x86-64 `--lib-shared-rt` recursive user fn preserves fall-through `jbe` polarity + tail `jmp rt_sb_stack_err`
+         (fsrc (cat wd "/srt_fib.aln")) (fo (cat wd "/srt_fib.o")) (frt (cat wd "/srt_fib_rt.o"))
+         (_wf (write-file fsrc "(def- fib ((n i64)) -> i64 (if (fx<= n 1) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))\n(export-c \"c_fib\" fib ((n i64)) -> i64 :on-error -1)\n"))
+         (rfo (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "--function-sections" "-O2" "--file" fsrc "--out-obj" fo) ""))
+         (rfr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--function-sections" "--rt-from" fo "--out-obj" frt) ""))
+         (fdis (if (and (fx= (at rfo 0) 0) (stringp od)) (at (sh/exec-cmd (list od "-d" "-r" "-j" ".text.xfn_1" fo) "") 1) ""))
+         (finit (if (and (fx= (at rfo 0) 0) (stringp od)) (s8c-count (at (sh/exec-cmd (list od "-r" fo) "") 1) ".text.xa_init_program+" 0 0) 0))
+         (p-ret (string-find fdis "\tret" 0)) (p-stk (string-find fdis "rt_sb_stack_err" 0))
+         (pol-ok (if (stringp od)
+                   (and (s/contains fdis "\tjbe") (not (s/contains fdis "\tja\t")) (not (s/contains fdis "\tja "))
+                        (fx>= p-ret 0) (fx> p-stk p-ret) (fx= finit 0))
+                   t))
+         (fh (cat wd "/srt_fib_host.c")) (fexe (cat wd "/srt_fib_bin"))
+         (_wfh (write-file fh "#include <stdint.h>\nextern int64_t alien_lib_init(void), alien_lib_thread_detach(void), alien_lib_shutdown(void), c_fib(int64_t);\nint main(void){alien_lib_init();int64_t v=c_fib(15);alien_lib_thread_detach();alien_lib_shutdown();return v==610?0:1;}\n"))
+         (flk (if (and (stringp cc) (fx= (at rfo 0) 0) (fx= (at rfr 0) 0))
+                (sh/exec-cmd (list cc "-O2" "-Wl,--gc-sections" fh fo frt "-lpthread" "-lm" "-o" fexe) "") (vec 0 "" "")))
+         (frn (if (and (stringp cc) (fx= (at flk 0) 0)) (sh/exec-cmd (list fexe) "") (vec 0 "" "")))
+         (f2 (chk (and (fx= (at rfo 0) 0) (fx= (at rfr 0) 0) pol-ok (fx= (at flk 0) 0) (fx= (at frn 0) 0))
+               "x86-64 --lib-shared-rt preserves fall-through jbe polarity with tail jmp stub inside owning section"
+               (cat "pol=" (str pol-ok) " init=" (str finit) " ret=" (str p-ret) " stk=" (str p-stk) " lk=" (str (at flk 0)) " rn=" (str (at frn 0))) f1))
+         ;; 3. Global export `Lr0x` (`Lr<digit>*`) + `--lib-prefix Lr0_` get own ELF64 sections & Mach-O64 primary atoms; all 5 reserved prefixes fail closed
+         (lsrc2 (cat wd "/lr0x_names.aln")) (lx2 (cat wd "/lr0x_x64.o")) (la2 (cat wd "/lr0x_a64.o")) (li2 (cat wd "/lr0x_ios.o"))
+         (_wl2 (write-file lsrc2 "(def- f ((n i64)) -> i64 (fx+ n 1))\n(export-c \"Lr0x\" f ((n i64)) -> i64 :on-error -1)\n(export-c \"Lr1y\" f ((n i64)) -> i64 :on-error -1)\n"))
+         (rlx2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "Lr0_" "--function-sections" "-O2" "-g" "--file" lsrc2 "--out-obj" lx2) ""))
+         (rla2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "Lr0_" "--function-sections" "-O2" "-g" "--file" lsrc2 "--out-obj" la2) ""))
+         (rli2 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "--lib-prefix" "Lr0_" "--function-sections" "-O2" "-g" "--file" lsrc2 "--out-obj" li2) ""))
+         (rbp2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "xjtbl_" "--function-sections" "-O2" "--file" lsrc2 "--out-obj" (cat wd "/bp_xjtbl.o")) ""))
+         (ssx2 (if (fx= (at rlx2 0) 0) (elf-secs (read-file lx2)) nil))
+         (ssa2 (if (fx= (at rla2 0) 0) (elf-secs (read-file la2)) nil))
+         (lib2 (if (fx= (at rli2 0) 0) (read-file li2) ""))
+         (ns-ok (and (s8c-reject-export-ns-p alien wd "xdbg_api") (s8c-reject-export-ns-p alien wd "xjta_api")
+                     (s8c-reject-export-ns-p alien wd "xjtb_api") (s8c-reject-export-ns-p alien wd "xjtd_api")
+                     (s8c-reject-export-ns-p alien wd "xjtbl_api")
+                     (not (fx= (at rbp2 0) 0)) (s/contains (cat (at rbp2 1) (at rbp2 2)) "internal compiler namespace"))))
+    (chk (and (fx= (at rlx2 0) 0) (fx= (at rla2 0) 0) (fx= (at rli2 0) 0)
+              (fx>= (elf-sec-named ssx2 ".text.Lr0x" 0) 0) (fx>= (elf-sec-named ssx2 ".text.Lr1y" 0) 0)
+              (fx>= (elf-sec-named ssa2 ".text.Lr0x" 0) 0) (fx>= (elf-sec-named ssa2 ".text.Lr1y" 0) 0)
+              (macho-prim-named lib2 "_Lr0x") (macho-prim-named lib2 "_Lr1y") ns-ok)
+      "Lr0x/Lr1y exports & --lib-prefix Lr0_ keep own ELF64 sections & Mach-O64 primary atoms; xdbg_/xjta_/xjtb_/xjtd_/xjtbl_ fail closed"
+      (cat "ns=" (str ns-ok) " x64=" (at rlx2 2) " a64=" (at rla2 2) " ios=" (at rli2 2)) f2)))
+
 ;; Run full Wave S8c verification suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -3388,7 +3610,7 @@
                (chk (not (fx= (at n2 0) 0)) "CLI rejects --function-sections on COFF64 target" (cat (at n2 1) (at n2 2)))
                (chk (not (fx= (at n3 0) 0)) "CLI rejects --function-sections on wasm32 target" (cat (at n3 1) (at n3 2)))))
          (f8 (s8c-guard-chk alien wd lsrc msrc dd (s8c-link-chk alien wd lsrc msrc (s8c-ext-chk alien wd msrc dd f5))))
-         (f9 (s8c-r2-chk alien wd msrc x64-g ios-base ios-gc ios-g dd od f8))
+         (f9 (s8c-acr-par-and-abi-chk alien wd dd od (s8c-post-regress-chk alien wd lsrc dd od (s8c-r2-chk alien wd msrc x64-g ios-base ios-gc ios-g dd od f8))))
          (_rm (sh/rm-rf wd)))
     (if (fx= f9 0)
       (progn (print "=== lib_gc_sections_test: ALL PASSED ===") 0)

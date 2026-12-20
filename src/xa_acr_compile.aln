@@ -56,12 +56,157 @@
     (xa-peephole-for-mod ir-list cmod)))
 
 ;; Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
-(def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p r15-p)
-  (if (null preempt-p)
+;; True iff `x` is a `-g` zero-size DWARF debug marker label string (`xdbg_*`).
+(def- xa-acr-c-dbg-lbl-p (x)
+  (and (stringp x) (fx>= (len x) 5) (string-eq-at x 0 "xdbg_")))
+
+;; Push elements `v[i..n)` onto worklist `wl` (tail-recursive helper for `xa-acr-c-wl-dbg-refs`).
+(def- xa-acr-c-wl-push-vec (v i n wl)
+  (if (fx>= i n) wl (xa-acr-c-wl-push-vec v (fx+ i 1) n (cons (at v i) wl))))
+
+;; Tail-recursive O(N) worklist scanner collecting every `"xdbg_*"` string anywhere in `wl` (flat or nested
+;; pairs/lists/vectors) into `acc`.
+(def- xa-acr-c-wl-dbg-refs (wl acc)
+  (if (null wl)
+    acc
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((xa-acr-c-dbg-lbl-p x) (xa-acr-c-wl-dbg-refs rest (cons x acc)))
+        ((pairp x) (xa-acr-c-wl-dbg-refs (cons (car x) (cons (cdr x) rest)) acc))
+        ((vecp x) (xa-acr-c-wl-dbg-refs (xa-acr-c-wl-push-vec x 0 (vec-len x) rest) acc))
+        (t (xa-acr-c-wl-dbg-refs rest acc))))))
+
+;; Insert every string in `xs` into set map `m`, failing closed on duplicate debug marker definitions.
+(def- xa-acr-c-put-list-set-uniq (xs m msg)
+  (cond
+    ((null xs) m)
+    ((xa-sb-has-p (car xs) m) (error (cat msg (car xs))))
+    (t (xa-acr-c-put-list-set-uniq (cdr xs) (xa-sb-put (car xs) t m) msg))))
+
+;; Fail closed if any string in `refs` is present in `dropped-m`.
+(def- xa-acr-c-check-refs-vs-dropped (refs dropped-m msg)
+  (cond
+    ((null refs) t)
+    ((xa-sb-has-p (car refs) dropped-m) (error (cat msg (car refs))))
+    (t (xa-acr-c-check-refs-vs-dropped (cdr refs) dropped-m msg))))
+
+;; Collect any `"xdbg_*"` string references from all jump-table target lists in `jtbl-map`.
+(def- xa-acr-c-collect-jtbl-dbg-refs (ks jtbl-map acc)
+  (if (null ks)
+    acc
+    (let ((ts (xa-sb-get-val (car ks) jtbl-map)))
+      (xa-acr-c-collect-jtbl-dbg-refs (cdr ks) jtbl-map
+        (if (null ts) acc (xa-acr-c-wl-dbg-refs (list ts) acc))))))
+
+;; Single-pass O(N) stripper for zero-size `-g` `(0 "xdbg_*")` markers after the function's entry label.
+;; Preserves the first `(0 ...)` unconditionally (even if named `xdbg_*`) and any duplicate of `entry-lbl`,
+;; fails closed on duplicate stripped `xdbg_*` definitions, and collects all `"xdbg_*"` non-label refs (flat/nested)
+;; plus kept `xdbg_*` entry labels in `refs` so cross-function duplicates with stripped markers also fail closed.
+(def- xa-acr-c-drop-dbg-lbls-loop (xs seen-entry entry-lbl fn-name drops dropped-m refs acc)
+  (if (null xs)
+    (list (reverse acc) drops dropped-m refs)
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((not seen-entry)
+             (let ((refs1 (if (xa-acr-c-dbg-lbl-p lbl) (cons lbl refs) refs)))
+               (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t lbl fn-name drops dropped-m refs1 (cons ins acc))))
+            ((and (xa-acr-c-dbg-lbl-p lbl) (not (equal lbl entry-lbl)))
+             (if (xa-sb-has-p lbl dropped-m)
+               (error (cat "acr-cfg-x64: duplicate debug marker label in " fn-name ": " lbl))
+               (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name (cons lbl drops)
+                 (xa-sb-put lbl t dropped-m) refs acc)))
+            (t
+             (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name drops dropped-m refs (cons ins acc)))))
+        (let ((refs1 (if (pairp ins) (xa-acr-c-wl-dbg-refs (list (cdr ins)) refs) refs)))
+          (xa-acr-c-drop-dbg-lbls-loop (cdr xs) seen-entry entry-lbl fn-name drops dropped-m refs1 (cons ins acc)))))))
+
+;; `-g` x86-64 IR without its zero-size `xdbg_*` statement/marker labels. Fails closed on duplicate stripped markers
+;; or any flat/nested non-label operand or jump-table target referencing a stripped marker, returning `(list clean drops refs)`.
+(def- xa-acr-c-drop-dbg-lbls (ir-list jtbl-map fn-name)
+  (if (null ir-list)
+    (list ir-list nil nil)
+    (let* ((res (xa-acr-c-drop-dbg-lbls-loop ir-list nil nil fn-name nil (map) nil nil))
+           (clean (nth 0 res)) (drops (nth 1 res)) (dropped-m (nth 2 res)) (refs0 (nth 3 res))
+           (refs (if (mapp jtbl-map) (xa-acr-c-collect-jtbl-dbg-refs (map-keys jtbl-map) jtbl-map refs0) refs0)))
+      (if (not (null drops))
+        (xa-acr-c-check-refs-vs-dropped refs dropped-m
+          (cat "acr-cfg-x64: debug marker label referenced in " fn-name ": "))
+        t)
+      (list (if (null drops) ir-list clean) drops refs))))
+
+;; Fail closed if any form in x86-64 IR/data list `xs` references a stripped `xdbg_*` label in `dropped-m`.
+(def- xa-acr-c-check-ir-no-dbg-ref (xs dropped-m check-lbl-p msg)
+  (if (null xs)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg-norm fname ir-list jtbl-map r15-p)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (or check-lbl-p (not (equal (car ins) 0))))
+        (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list (cdr ins)) nil) dropped-m msg)
+        t)
+      (xa-acr-c-check-ir-no-dbg-ref (cdr xs) dropped-m check-lbl-p msg))))
+
+;; Fail closed if any `(lbl . next-vaddr)` relocation entry in `cacc` targets a stripped `xdbg_*` label in `dropped-m`.
+(def- xa-acr-c-check-cacc-no-dbg-ref (cacc dropped-m msg)
+  (if (null cacc)
+    t
+    (let ((el (car cacc)))
+      (if (and (pairp el) (stringp (car el)) (xa-sb-has-p (car el) dropped-m))
+        (error (cat msg (car el)))
+        (xa-acr-c-check-cacc-no-dbg-ref (cdr cacc) dropped-m msg)))))
+
+;; Fail closed if any stripped `xdbg_*` label in `dropped-m` is defined more than once in `ncode`.
+(def- xa-acr-c-check-code-lbl-uniq (xs dropped-m seen msg)
+  (if (null xs)
+    t
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (stringp (nth 1 ins)) (xa-sb-has-p (nth 1 ins) dropped-m))
+        (let ((nm (nth 1 ins)))
+          (if (xa-sb-has-p nm seen)
+            (error (cat msg nm))
+            (xa-acr-c-check-code-lbl-uniq (cdr xs) dropped-m (xa-sb-put nm t seen) msg)))
+        (xa-acr-c-check-code-lbl-uniq (cdr xs) dropped-m seen msg)))))
+
+;; Module-scope fail-closed check for x86-64 ELF output: rejects duplicate stripped `xdbg_*` definitions (across
+;; functions, pre-user runtime/asm `pre-tbl`, or data) and any cross-function, `cacc` relocation, or data reference.
+(def xa-acr-c-check-elf-scope-dbg (all-drops all-refs pre-tbl sstf rtdata udata)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-c-put-list-set-uniq all-drops (map) "acr-cfg-x64: duplicate debug marker label: ")))
+      (xa-acr-c-check-refs-vs-dropped all-refs dropped-m "acr-cfg-x64: debug marker label referenced: ")
+      (if (mapp pre-tbl)
+        (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list (map-keys pre-tbl)) nil) dropped-m
+          "acr-cfg-x64: duplicate debug marker label: ")
+        t)
+      (if (pairp sstf) (xa-acr-c-check-cacc-no-dbg-ref (nth 2 sstf) dropped-m "acr-cfg-x64: debug marker label referenced: ") t)
+      (xa-acr-c-check-ir-no-dbg-ref rtdata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      (xa-acr-c-check-ir-no-dbg-ref udata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      t)))
+
+;; Module-scope fail-closed check for x86-64 relocatable `.o` ObjBundle output.
+(def xa-acr-c-check-obj-scope-dbg (all-drops all-refs ncode ndata bss-lbls gdefs)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-c-put-list-set-uniq all-drops (map) "acr-cfg-x64: duplicate debug marker label: ")))
+      (xa-acr-c-check-refs-vs-dropped all-refs dropped-m "acr-cfg-x64: debug marker label referenced: ")
+      (xa-acr-c-check-code-lbl-uniq ncode dropped-m (map) "acr-cfg-x64: duplicate debug marker label: ")
+      (xa-acr-c-check-ir-no-dbg-ref ncode dropped-m nil "acr-cfg-x64: debug marker label referenced: ")
+      (xa-acr-c-check-ir-no-dbg-ref ndata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      (xa-acr-c-check-refs-vs-dropped
+        (xa-acr-c-wl-dbg-refs (list (if (mapp bss-lbls) (map-keys bss-lbls) bss-lbls)) nil) dropped-m
+        "acr-cfg-x64: duplicate debug marker label: ")
+      (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list gdefs) nil) dropped-m
+        "acr-cfg-x64: debug marker label referenced: ")
+      t)))
+
+;; Verify post-RA x86-64 preemption CFG when `preempt-p` is truthy, returning `(cons drops refs)` for module-scope checks.
+(def xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p r15-p dbg-p)
+  (if (null preempt-p)
+    (cons nil nil)
+    (let* ((dr (if dbg-p (xa-acr-c-drop-dbg-lbls ir-list jtbl-map fname) (list ir-list nil nil)))
+           (vr (xa-acr-verify-post-ra-cfg-norm fname (nth 0 dr) jtbl-map r15-p)))
       (if (and (pairp vr) (car vr))
-        t
+        (cons (nth 1 dr) (nth 2 dr))
         (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
 
 ;; Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
@@ -103,41 +248,34 @@
              (opt (if preempt-p (xa-acr-inline-poll-x64 opt0 (xa-air-fn-name afn) nil) opt0))
              (jtbl-map (if preempt-p
                          (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                         nil)))
-        (xa-acr-c-verify-user-ir (xa-air-fn-name afn)
-          (if (null (xa-cmod-xcmdbg new-cmod)) opt (xa-acr-c-drop-dbg-lbls opt nil)) jtbl-map preempt-p nil)
-        (cons opt (xa-par-reset-code new-cmod))))))
+                         nil))
+             (vdr (xa-acr-c-verify-user-ir (xa-air-fn-name afn) opt jtbl-map preempt-p nil
+                    (not (null (xa-cmod-xcmdbg new-cmod))))))
+        (list opt (xa-par-reset-code new-cmod) (car vdr) (cdr vdr))))))
 
-;; `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
-;; post-RA CFG verifier checks exactly the machine code of the ordinary build instead of treating each one as an entry.
-(def- xa-acr-c-drop-dbg-lbls (xs acc)
-  (if (null xs)
-    (reverse acc)
-    (let ((ins (car xs)))
-      (xa-acr-c-drop-dbg-lbls (cdr xs)
-        (if (and (pairp ins) (equal (car ins) 0) (stringp (nth 1 ins)) (fx= (string-find (nth 1 ins) "xdbg_" 0) 0))
-          acc
-          (cons ins acc))))))
-
-;; Stream checked non-top user definitions sequentially, retaining their maximum frame claim.
-(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst mf)
+;; Stream checked non-top user definitions sequentially, retaining max frame claim + `-g` debug marker metadata.
+(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list cmod sst mf)
+    (list cmod sst mf dbg-drops dbg-refs)
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
-           (ir (car r)))
-      (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
-        (xa-stream-add-fn-ir-user ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
+           (ir (nth 0 r)))
+      (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (nth 1 r) o2-p preempt-p target
+        (xa-stream-add-fn-ir-user ir 4194304 sst) (xa-acr-c-max-frame mf ir)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
 
 ;; Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
-(def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf)
+(def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list mod sst sdefs mf)
+    (list mod sst sdefs mf dbg-drops dbg-refs)
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map mod o2-p preempt-p target))
-           (opt (car r))
-           (nmod (cdr r))
+           (opt (nth 0 r))
+           (nmod (nth 1 r))
            (streamed (xa-par-stream-fn opt sst sdefs)))
       (xa-acr-c-par-compile-user-loop (cdr funcs) fn-lbl-map data-map nmod o2-p preempt-p target
-        (car streamed) (cdr streamed) (xa-acr-c-max-frame mf opt)))))
+        (car streamed) (cdr streamed) (xa-acr-c-max-frame mf opt)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
 
 ;; Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
 (def- xa-acr-c-push-str-pk-rev (s i acc)
@@ -168,7 +306,7 @@
                :symord nil :strord nil :bigord nil :quos nil :data nil))
          (target (xa-air-ra-target-x64))
          (res (xa-acr-c-par-compile-user-loop chunk-funcs fn-lbl-map data-map m0 o2-p preempt-p
-                target (xa-stream-new 0 nil) nil 0))
+                target (xa-stream-new 0 nil) nil 0 nil nil))
          (mf-mod (nth 0 res))
          (csst (nth 1 res))
          (sdefs (nth 2 res))
@@ -189,14 +327,20 @@
           (xa-cmod-xcmbigord mf-mod)
           (xa-cmod-xcmquos mf-mod)
           (xa-cmod-xcmdata mf-mod)
-          chunk-mf)))
+          chunk-mf
+          nil
+          (nth 4 res)
+          (nth 5 res))))
 
-;; Fold the maximum frame byte claim across all parallel x86-64 worker chunk results.
-(def- xa-acr-c-fold-chunk-mf (res-vec i n mf)
+;; Fold max frame byte claim plus stripped `-g` debug markers and `xdbg_*` refs across all parallel worker chunks.
+;; Slot 12 is reserved for `xa-par-merge-chunks-range` opt-notes payloads, so ACR `-g` drops/refs live at slots 13/14.
+(def- xa-acr-c-fold-chunk-meta (res-vec i n mf drops refs)
   (if (fx>= i n)
-    mf
-    (let ((cmf (nth 11 (at res-vec i))))
-      (xa-acr-c-fold-chunk-mf res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)))))
+    (list mf drops refs)
+    (let* ((cr (at res-vec i)) (cmf (nth 11 cr)) (cd (nth 13 cr)) (crfs (nth 14 cr)))
+      (xa-acr-c-fold-chunk-meta res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)
+        (if (null cd) drops (xa-rev-prepend cd drops))
+        (if (null crfs) refs (xa-rev-prepend crfs refs))))))
 
 ;; Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
 (def- xa-acr-c-compile-user-fns (funcs mod-data fn-lbl-map data-map cmod o2-p preempt-p sst mf)
@@ -208,7 +352,7 @@
              (id0 (xa-cmod-xcmid cmodp))
              (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p))
              (res-vec (pmap-vec xa-acr-c-par-compile-user-chunk tasks))
-             (mf1 (xa-acr-c-fold-chunk-mf res-vec 0 (vec-len res-vec) mf))
+             (meta (xa-acr-c-fold-chunk-meta res-vec 0 (vec-len res-vec) mf nil nil))
              (pos0 (car sst))
              (pad0 (if o2-p (xa-align64-pad pos0) (xa-align32-pad pos0)))
              (pos0a (fx+ pos0 pad0))
@@ -218,9 +362,9 @@
                        (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
                        (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
                        (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
-        (list (car merged) (cdr merged) mf1))
+        (list (car merged) (cdr merged) (nth 0 meta) (nth 1 meta) (nth 2 meta)))
       (xa-acr-c-compile-user-fns-seq funcs fn-lbl-map data-map cmod o2-p preempt-p
-        (xa-air-ra-target-x64) sst mf))))
+        (xa-air-ra-target-x64) sst mf nil nil))))
 
 ;; Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
 (def- xa-acr-c-compile-opt-fns (opt-fns opt-data merged-lbls opt-dm cmod0d sst2)
@@ -243,14 +387,16 @@
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
       (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))))
 
-;; Collect sequential top-init IR while retaining its contribution to the frame guard.
-(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p target acc mf)
+;; Collect sequential top-init IR while retaining its contribution to the frame guard and `-g` debug markers.
+(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p target acc mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list cmod (reverse acc) mf)
+    (list cmod (reverse acc) mf dbg-drops dbg-refs)
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
-           (ir (car r)))
-      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
-        (cons ir acc) (xa-acr-c-max-frame mf ir)))))
+           (ir (nth 0 r)))
+      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (nth 1 r) o2-p preempt-p target
+        (cons ir acc) (xa-acr-c-max-frame mf ir)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
 
 ;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
 ;; label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
@@ -714,7 +860,7 @@
                   (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
                   (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
                   (sst3 (nth 1 fpr))
-                  (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr)))
+                  (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr) nil nil))
                   (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
                   (modf (car ipr))
                   (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))
@@ -725,7 +871,11 @@
                   (data-split (xa-acr-uring-split-data data-norm))
                   (rtdata (xa-append-fast rtdata0
                             (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame (car data-split) mf nil))))
-                  (udata (xa-append-fast (xa-build-user-data modf) (cdr data-split))))
+                  (udata (xa-append-fast (xa-build-user-data modf) (cdr data-split)))
+                  (_dbg-ok (xa-acr-c-check-elf-scope-dbg
+                             (xa-append-fast (nth 3 fpr) (nth 3 tpr))
+                             (xa-append-fast (nth 4 fpr) (nth 4 tpr))
+                             (nth 1 sst-opt) sstf rtdata udata)))
              (xa-dwarf-finish-elf modf sstf rtdata udata nil))))))))
 
 ;;; ============================================================================
@@ -960,10 +1110,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 ;;; ============================================================================
 
 ;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
-;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
-(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf)
+;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes dbg-drops dbg-refs).
+(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list cmod irs mf)
+    (list cmod irs mf dbg-drops dbg-refs)
     (let* ((afn (car funcs))
            (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-x64-compile-fn-td afn fn-lbl-map data-map cmod nil nil ra-tgt td)))
@@ -977,10 +1127,13 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                (ir (if preempt-p (xa-acr-inline-poll-x64 ir0 (xa-air-fn-name afn) t) ir0))
                (jtbl-map (if preempt-p
                            (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p t)
+                           nil))
+               (vdr (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p t
+                      (not (null (xa-cmod-xcmdbg new-cmod))))))
           (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
-            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)))))))
+            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)
+            (if (null (car vdr)) dbg-drops (xa-rev-prepend (car vdr) dbg-drops))
+            (if (null (cdr vdr)) dbg-refs (xa-rev-prepend (cdr vdr) dbg-refs))))))))
 
 ;; Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which
 ;; stops and joins every ACR thread before the stock teardown (or fails closed with -1).
@@ -1029,6 +1182,29 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                 (xa-tgt-lookup "x86-64-linux-android")
                 td0)))
     (xa-acr-lib-td base lib-p)))
+
+;; Check symbol/extern/debug-marker invariants and emit an x86-64 tc-r15 ACR ELF64 `.o` byte string.
+(def- xa-acr-x64-obj-emit-elf (ncode ndata rt-split opt-rforms0 exts exps lib-p pfx otel-p td1 u-dbg-drops u-dbg-refs)
+  (let* ((rt-bss-labels (cddr rt-split))
+         (exp-csyms (xa-obj-export-c-syms exps nil))
+         (watch (xa-obj-x64-str-set (if lib-p (xa-ffi-lifecycle-names-for-tgt pfx td1) (list "main"))
+                  (xa-obj-x64-str-set exp-csyms (map))))
+         (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
+         (def-m (->> (put (map) "xa_bss_base" t) (xa-rt-bss-bind-labels rt-bss-labels 0)
+                  (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata)))
+         (_xcol (xa-obj-check-extern-collisions exts def-m))
+         (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+         (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
+         (_xchk (xa-obj-check-exts ext-syms (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
+         (gdefs (if lib-p
+                  (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
+                    (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
+                  (cons "main" exp-csyms)))
+         (_dbg-ok (xa-acr-c-check-obj-scope-dbg u-dbg-drops u-dbg-refs ncode ndata rt-bss-labels gdefs)))
+    (xa-obj-elf-emit (xa-obj-mark-ro-ok
+      (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
+        (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
+              (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))))
 
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -1099,7 +1275,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                           t))
                   (ra-tgt (xa-air-ra-target-for-x64-td td1))
                   (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
-                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0))
+                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0 nil nil))
                   (cmod0c (nth 0 ur))
                   (u-irs (reverse (nth 1 ur)))
                   (mf (nth 2 ur))
@@ -1169,25 +1345,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                            (cdr data-split)))
                   (ncode (xa-norm-insts code-all))
                   (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
-                  (watch (xa-obj-x64-str-set (if lib-p (xa-ffi-lifecycle-names-for-tgt pfx td1) (list "main"))
-                           (xa-obj-x64-str-set (xa-obj-export-c-syms exps nil) (map))))
-                  (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
-                  (def-m (->> (put (map) "xa_bss_base" t)
-                           (xa-rt-bss-bind-labels rt-bss-labels 0)
-                           (xa-obj-x64-collect-defs ncode)
-                           (xa-obj-x64-collect-defs ndata)))
-                  (_xcol (xa-obj-check-extern-collisions exts def-m))
-                  (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
-                  ;; Fail closed on any unresolved internal symbol: legitimate imports are the PAL / user extern-c set and
-                  ;; every call-ext of the ACR runtime routines.
-                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
-                  (_xchk (xa-obj-check-exts ext-syms (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
-                  (exp-csyms (xa-obj-export-c-syms exps nil))
-                  (gdefs (if lib-p
-                           (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
-                             (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
-                           (cons "main" exp-csyms)))
-                  (obj-res (cons (xa-obj-elf-emit (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels) (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1))))) ffi)))
+                  (obj-res (cons (xa-acr-x64-obj-emit-elf ncode ndata rt-split opt-rforms0 exts exps lib-p pfx otel-p td1
+                                   (nth 3 ur) (nth 4 ur)) ffi)))
              (if on-p (list obj-res user-lfuncs (xa-on-cmod-get-ev modf)) obj-res))))))))
 
 ;; Wrapper over `xa-acr-compile-x64-obj-td-fpc-on` with opt-notes disabled.
