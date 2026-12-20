@@ -1,76 +1,76 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.885,
-      "suite_median": 1.784,
+      "suite_geomean": 1.905,
+      "suite_median": 1.81,
       "suites": 143,
       "suites_faster": 137,
-      "workload_geomean": 1.842,
-      "workload_median": 1.593,
+      "workload_geomean": 1.857,
+      "workload_median": 1.597,
       "workload_p25": 1.17,
-      "workload_p75": 2.554,
+      "workload_p75": 2.571,
       "workloads": 498,
-      "workloads_faster": 445
+      "workloads_faster": 444
     },
     "c": {
-      "suite_geomean": 2.011,
-      "suite_median": 1.945,
+      "suite_geomean": 2.031,
+      "suite_median": 1.972,
       "suites": 143,
       "suites_faster": 139,
-      "workload_geomean": 1.959,
-      "workload_median": 1.688,
+      "workload_geomean": 1.975,
+      "workload_median": 1.7,
       "workload_p25": 1.247,
-      "workload_p75": 2.706,
+      "workload_p75": 2.789,
       "workloads": 485,
       "workloads_faster": 446
     },
     "go": {
-      "suite_geomean": 3.309,
-      "suite_median": 3.055,
+      "suite_geomean": 3.343,
+      "suite_median": 3.287,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.294,
-      "workload_median": 3.026,
-      "workload_p25": 1.976,
-      "workload_p75": 5.116,
+      "workload_geomean": 3.322,
+      "workload_median": 3.046,
+      "workload_p25": 1.996,
+      "workload_p75": 5.166,
       "workloads": 477,
       "workloads_faster": 472
     },
     "node": {
-      "suite_geomean": 6.816,
-      "suite_median": 6.571,
+      "suite_geomean": 6.883,
+      "suite_median": 6.747,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 6.976,
-      "workload_median": 6.346,
-      "workload_p25": 3.712,
-      "workload_p75": 11.944,
+      "workload_geomean": 7.035,
+      "workload_median": 6.439,
+      "workload_p25": 3.732,
+      "workload_p75": 12.038,
       "workloads": 460,
       "workloads_faster": 459
     },
     "python": {
-      "suite_geomean": 31.849,
+      "suite_geomean": 32.158,
       "suite_median": 28.082,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 27.127,
-      "workload_median": 30.934,
+      "workload_geomean": 27.345,
+      "workload_median": 31.341,
       "workload_p25": 7.635,
       "workload_p75": 92.529,
       "workloads": 494,
       "workloads_faster": 482
     },
     "rust": {
-      "suite_geomean": 2.122,
-      "suite_median": 2.075,
+      "suite_geomean": 2.146,
+      "suite_median": 2.12,
       "suites": 125,
       "suites_faster": 121,
-      "workload_geomean": 2.085,
-      "workload_median": 1.867,
+      "workload_geomean": 2.105,
+      "workload_median": 1.892,
       "workload_p25": 1.309,
-      "workload_p75": 2.863,
+      "workload_p75": 2.962,
       "workloads": 411,
-      "workloads_faster": 379
+      "workloads_faster": 378
     }
   },
   "library_baselines": {
@@ -102,12 +102,12 @@
   "methodology": "Equal-suite geometric mean of (rival_time / alien_time) across all checked-in non-pillar bench/*/results.json stdlib suites (1.00x = parity; >1.00x = Alien faster), plus exact geometric means of dedicated production C/C++ library suites (OpenSSL 3.5.9, libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). No outliers removed; no suites cherry-picked.",
   "per_suite": {
     "acoust_room": {
-      "best_native": 1.556,
-      "c": 1.702,
-      "go": 2.01,
-      "node": 2.137,
-      "python": 3.615,
-      "rust": 1.608,
+      "best_native": 1.783,
+      "c": 1.965,
+      "go": 2.322,
+      "node": 2.458,
+      "python": 3.903,
+      "rust": 1.836,
       "workloads": 3
     },
     "aero_vlm": {
@@ -177,12 +177,12 @@
       "workloads": 6
     },
     "bio": {
-      "best_native": 1.62,
-      "c": 1.936,
-      "go": 2.182,
-      "node": 5.049,
-      "python": 150.99,
-      "rust": 1.98,
+      "best_native": 2.898,
+      "c": 3.467,
+      "go": 3.908,
+      "node": 8.882,
+      "python": 267.998,
+      "rust": 3.48,
       "workloads": 3
     },
     "bpe": {
@@ -477,12 +477,12 @@
       "workloads": 5
     },
     "geodesy": {
-      "best_native": 1.607,
-      "c": 1.61,
-      "go": 1.776,
-      "node": 3.471,
-      "python": 36.155,
-      "rust": 1.661,
+      "best_native": 1.684,
+      "c": 1.688,
+      "go": 1.862,
+      "node": 3.607,
+      "python": 37.744,
+      "rust": 1.739,
       "workloads": 3
     },
     "geom3d": {
@@ -846,12 +846,12 @@
       "workloads": 3
     },
     "physics2d": {
-      "best_native": 1.597,
-      "c": 2.297,
-      "go": 2.918,
-      "node": 13.81,
-      "python": 55.78,
-      "rust": 1.597,
+      "best_native": 1.907,
+      "c": 2.578,
+      "go": 3.325,
+      "node": 14.777,
+      "python": 61.578,
+      "rust": 1.907,
       "workloads": 1
     },
     "physics3d": {
@@ -864,12 +864,12 @@
       "workloads": 3
     },
     "physio_pk": {
-      "best_native": 1.564,
-      "c": 1.77,
-      "go": 2.214,
-      "node": 2.318,
-      "python": 5.184,
-      "rust": 1.623,
+      "best_native": 2.613,
+      "c": 3.005,
+      "go": 3.763,
+      "node": 3.914,
+      "python": 9.374,
+      "rust": 2.705,
       "workloads": 3
     },
     "plasma_mhd": {
@@ -1041,11 +1041,11 @@
       "workloads": 3
     },
     "rope_crdt": {
-      "best_native": 1.18,
-      "c": 1.18,
-      "go": 3.474,
-      "node": 7.001,
-      "python": 24.866,
+      "best_native": 1.194,
+      "c": 1.194,
+      "go": 3.509,
+      "node": 7.096,
+      "python": 24.999,
       "workloads": 2
     },
     "scicomp": {
