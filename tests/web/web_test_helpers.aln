@@ -1,0 +1,250 @@
+;;; tests/web/web_test_helpers.aln -- Shared assertions, JSON checkers, Wasm ULEB128/magic helpers,
+;;; ECMAScript sink scanner, and CLI/shim utilities shared across Wave 2B tests/web/*.aln suites.
+
+(module web_test_helpers
+  (export chk chk-eq-i chk-eq-s chk-has-all chk-svec chk-ivec chk-all-bool chk-all-null
+          chk-bools chk-ints chk-strs chk-rejs jbool-true jbool-false jstr-eq rejected-with
+          jvec-has jvec-has-int jvec-any-sub jvec-count jvec-count-prefix slist-to-vec
+          lower-hex-p extract-between wasm-magic-ok-p read-uleb
+          js-id-p skip-js-ws has-eval-call has-new-function strip-js-comments
+          has-flag find-root-by resolve-root resolve-node-bin valid-exec-path-p run-json-shim)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Raise a descriptive failure when cond-ok is false.
+  (def chk ((cond-ok bool) (msg str)) -> bool
+    (if cond-ok t (error (cat "FAIL: " msg))))
+
+  ;; Assert exact integer equality with diagnostic context.
+  (def chk-eq-i ((got i64) (want i64) (msg str)) -> bool
+    (if (fx= got want) t (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+  ;; Assert exact string equality with diagnostic context.
+  (def chk-eq-s ((got str) (want str) (msg str)) -> bool
+    (if (equal got want) t (error (cat "FAIL: " msg " got=" got " want=" want))))
+
+  ;; Assert haystack contains every substring in needles.
+  (def chk-has-all ((hay str) (needles (list str)) (label str)) -> bool
+    (if (null needles) t
+      (progn (chk (s/contains hay (car needles)) (cat label ": missing '" (car needles) "' in: " hay))
+             (chk-has-all hay (cdr needles) label))))
+
+  ;; Assert JSON string vector xs matches exact list wants element-by-element.
+  (def chk-svec ((xs (vec any)) (wants (list str)) (i i64) (label str)) -> bool
+    (cond
+      ((null wants) (chk-eq-i i (len xs) (cat label " len")))
+      ((fx>= i (len xs)) (chk nil (cat label " short at " (str i))))
+      (t (chk-eq-s (str (at xs i)) (car wants) (cat label "[" (str i) "]"))
+         (chk-svec xs (cdr wants) (fx+ i 1) label))))
+
+  ;; Assert JSON integer vector xs matches exact list wants element-by-element.
+  (def chk-ivec ((xs (vec any)) (wants (list i64)) (i i64) (label str)) -> bool
+    (cond
+      ((null wants) (chk-eq-i i (len xs) (cat label " len")))
+      ((fx>= i (len xs)) (chk nil (cat label " short at " (str i))))
+      (t (chk-eq-i (at xs i) (car wants) (cat label "[" (str i) "]"))
+         (chk-ivec xs (cdr wants) (fx+ i 1) label))))
+
+  ;; Assert every boolean element in JSON vector xs equals want.
+  (def chk-all-bool ((xs (vec any)) (want bool) (i i64) (label str)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (chk (eq (eq (at xs i) (j/json-true)) want) (cat label "[" (str i) "]"))
+             (chk-all-bool xs want (fx+ i 1) label))))
+
+  ;; Assert every element in JSON vector xs is JSON null.
+  (def chk-all-null ((xs (vec any)) (i i64) (label str)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (chk (j/json-null-p (at xs i)) (cat label "[" (str i) "]"))
+             (chk-all-null xs (fx+ i 1) label))))
+
+  ;; True when key exists in JSON map m with strict JSON boolean true.
+  (def jbool-true ((m (map str any)) (key str)) -> bool
+    (and (has m key) (eq (get m key) '__sjson_true)))
+
+  ;; True when key exists in JSON map m with strict JSON boolean false.
+  (def jbool-false ((m (map str any)) (key str)) -> bool
+    (and (has m key) (eq (get m key) '__sjson_false)))
+
+  ;; True when key exists in JSON map m with exact string value equal to want.
+  (def jstr-eq ((m (map str any)) (key str) (want str)) -> bool
+    (and (has m key) (stringp (get m key)) (equal (get m key) want)))
+
+  ;; True when result map obj rejected (ok=false) with error text containing needle.
+  (def rejected-with ((obj (map str any)) (needle str)) -> bool
+    (and (not (j/jget-bool obj "ok" t)) (s/contains (j/jget-str obj "err" "") needle)))
+
+  ;; Assert all keys in ts are JSON true and all keys in fs are JSON false in map m.
+  (def chk-bools ((m any) (ts (list str)) (fs (list str)) (label str)) -> bool
+    (cond
+      ((pairp ts) (chk (j/jget-bool m (car ts) nil) (cat label "." (car ts))) (chk-bools m (cdr ts) fs label))
+      ((pairp fs) (chk (not (j/jget-bool m (car fs) t)) (cat label ".!" (car fs))) (chk-bools m nil (cdr fs) label))
+      (t t)))
+
+  ;; Assert every (key . want) integer pair in map m matches exactly.
+  (def chk-ints ((m any) (ps (list (pair str i64))) (label str)) -> bool
+    (if (null ps) t
+      (let ((k (car (car ps))) (w (cdr (car ps))))
+        (chk-eq-i (j/jget-int m k (fx+ w 1)) w (cat label "." k))
+        (chk-ints m (cdr ps) label))))
+
+  ;; Assert every (key . want) string pair in map m is present and matches exactly.
+  (def chk-strs ((m any) (ps (list (pair str str))) (label str)) -> bool
+    (if (null ps) t
+      (let* ((k (car (car ps))) (w (cdr (car ps))) (fb (if (equal w "") "__absent__" "")))
+        (chk-eq-s (j/jget-str m k fb) w (cat label "." k))
+        (chk-strs m (cdr ps) label))))
+
+  ;; Assert every (key . needle) sub-map in m rejected with error text containing needle.
+  (def chk-rejs ((m any) (ps (list (pair str str))) (label str)) -> bool
+    (if (null ps) t
+      (let ((k (car (car ps))) (nd (cdr (car ps))))
+        (chk (rejected-with (j/jget-map m k (map)) nd) (cat label "." k " reject '" nd "'"))
+        (chk-rejs m (cdr ps) label))))
+
+  ;; True when JSON string vector xs contains exact string needle.
+  (def jvec-has ((xs (vec any)) (needle str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has xs needle (fx+ i 1)))))
+
+  ;; True when JSON integer vector xs contains exact integer v.
+  (def jvec-has-int ((xs (vec any)) (v i64) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((fx= (int (at xs i)) v) t) (t (jvec-has-int xs v (fx+ i 1)))))
+
+  ;; True when any string in JSON string vector xs contains substring sub-s.
+  (def jvec-any-sub ((xs (vec any)) (sub-s str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((s/contains (str (at xs i)) sub-s) t) (t (jvec-any-sub xs sub-s (fx+ i 1)))))
+
+  ;; Count occurrences of exact string needle in JSON string vector xs.
+  (def jvec-count ((xs (vec any)) (needle str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len xs)) acc
+      (jvec-count xs needle (fx+ i 1) (if (equal (str (at xs i)) needle) (fx+ acc 1) acc))))
+
+  ;; Count entries in JSON string vector xs starting with prefix.
+  (def jvec-count-prefix ((xs (vec any)) (prefix str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len xs)) acc
+      (jvec-count-prefix xs prefix (fx+ i 1) (if (s/starts-with (str (at xs i)) prefix) (fx+ acc 1) acc))))
+
+  ;; Convert a list of strings to a JSON-encodable vector.
+  (def slist-to-vec ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (slist-to-vec (cdr xs) (vec-push acc (car xs)))))
+
+  ;; True when every byte in s[i..end) is lowercase hex [0-9a-f].
+  (def lower-hex-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx> end (len s)) nil)
+      ((fx>= i end) t)
+      (t (let ((b (byte s i)))
+           (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+             (lower-hex-p s (fx+ i 1) end)
+             nil)))))
+
+  ;; Extract substring between exact prefix and suffix, or "" if absent.
+  (def extract-between ((src str) (prefix str) (suffix str)) -> str
+    (let ((p (string-find src prefix 0)))
+      (if (fx< p 0) ""
+        (let* ((start (fx+ p (len prefix))) (end (string-find src suffix start)))
+          (if (fx< end 0) "" (sub src start end))))))
+
+  ;; True when b starts with the 8-byte WebAssembly v1 magic and version header.
+  (def wasm-magic-ok-p ((b str)) -> bool
+    (and (fx>= (len b) 8)
+         (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+         (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)))
+
+  ;; Internal bounds-checked ULEB128 accumulator loop.
+  (def- read-uleb-loop ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (chk (and (fx< p (len b)) (fx< sh 63)) "truncated or overflow ULEB128 in Wasm binary")
+    (let* ((x (byte b p)) (v (fx+ acc (fxshl (fxand x 127) sh))))
+      (if (fx= (fxand x 128) 0) (cons v (fx+ p 1)) (read-uleb-loop b (fx+ p 1) (fx+ sh 7) v))))
+
+  ;; Read unsigned LEB128 integer at offset p in Wasm bytes b; returns (val . next-p).
+  (def read-uleb ((b str) (p i64)) -> (pair i64 i64)
+    (read-uleb-loop b p 0 0))
+
+  ;; True when byte c is a JS identifier character [A-Za-z0-9_$].
+  (def js-id-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36)))
+
+  ;; Skip ECMAScript \s whitespace code points (ASCII + UTF-8 NBSP/Unicode spaces/BOM) at pos.
+  (def skip-js-ws ((src str) (pos i64)) -> i64
+    (let ((n (len src)))
+      (if (fx>= pos n) pos
+        (let ((b0 (byte src pos)))
+          (cond
+            ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13))) (skip-js-ws src (fx+ pos 1)))
+            ((and (fx= b0 194) (fx< (fx+ pos 1) n) (fx= (byte src (fx+ pos 1)) 160)) (skip-js-ws src (fx+ pos 2)))
+            ((and (fx< (fx+ pos 2) n)
+                  (let ((b1 (byte src (fx+ pos 1))) (b2 (byte src (fx+ pos 2))))
+                    (or (and (fx= b0 225) (fx= b1 154) (fx= b2 128))
+                        (and (fx= b0 226) (fx= b1 128)
+                             (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+                        (and (fx= b0 226) (fx= b1 129) (fx= b2 159))
+                        (and (fx= b0 227) (fx= b1 128) (fx= b2 128))
+                        (and (fx= b0 239) (fx= b1 187) (fx= b2 191)))))
+             (skip-js-ws src (fx+ pos 3)))
+            (t pos))))))
+
+  ;; True when src matches /\beval\s*\(/ starting at or after pos.
+  (def has-eval-call ((src str) (pos i64)) -> bool
+    (let ((hit (string-find src "eval" pos)))
+      (if (fx< hit 0) nil
+        (let* ((lo (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+               (q (skip-js-ws src (fx+ hit 4))))
+          (if (and lo (fx< q (len src)) (fx= (byte src q) 40)) t (has-eval-call src (fx+ hit 1)))))))
+
+  ;; True when src matches /\bnew\s+Function(\s*\(|)\b/ (paren required when req-paren is true).
+  (def has-new-function ((src str) (pos i64) (req-paren bool)) -> bool
+    (let ((hit (string-find src "new" pos)))
+      (if (fx< hit 0) nil
+        (let* ((lo (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+               (after (fx+ hit 3)) (q1 (skip-js-ws src after))
+               (fn-ok (and (fx> q1 after) (string-eq-at src q1 "Function")))
+               (end-fn (fx+ q1 8))
+               (hit-ok (if req-paren
+                         (let ((q2 (if fn-ok (skip-js-ws src end-fn) -1)))
+                           (and fn-ok (fx< q2 (len src)) (fx= (byte src q2) 40)))
+                         (and fn-ok (or (fx= end-fn (len src)) (not (js-id-p (byte src end-fn))))))))
+          (if (and lo hit-ok) t (has-new-function src (fx+ hit 1) req-paren))))))
+
+  ;; Strip `//` line comments from JS lines for static sink scanning.
+  (def strip-js-comments ((lines (list str)) (sb !strbuf)) -> str
+    (if (null lines) (strbuf-to-str sb)
+      (let* ((ln (car lines)) (p (string-find ln "//" 0))
+             (clean (if (fx< p 0) ln (sub ln 0 p))))
+        (strip-js-comments (cdr lines) (strbuf-push-str! (strbuf-push-str! sb clean) "\n")))))
+
+  ;; True when flag appears in CLI argument list args.
+  (def has-flag ((args (list str)) (flag str)) -> bool
+    (not (null (member flag args))))
+
+  ;; Walk parent directories from dir until relative marker file exists.
+  (def find-root-by ((dir (? str)) (marker str)) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir ".")) nil)
+      ((sh/file-p (sh/path-join dir marker)) dir)
+      ((equal dir (sh/dirname dir)) nil)
+      (t (find-root-by (sh/dirname dir) marker))))
+
+  ;; Locate repository root from cwd or ALIEN_SCRIPT_PATH using relative marker file.
+  (def resolve-root ((marker str)) -> (? str) (!fs-ro !exec)
+    (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+      (or (find-root-by (sh/cwd) marker) (if (null script) nil (find-root-by (sh/dirname script) marker)))))
+
+  ;; True when p is an absolute path to an executable regular file.
+  (def valid-exec-path-p ((p str)) -> bool !fs-ro
+    (and (s/starts-with p "/") (sh/file-p p) (sh/exec-p p)))
+
+  ;; Resolve Node.js executable from explicit override, NODE_BIN, or PATH.
+  (def resolve-node-bin ((override (? str))) -> (? str) (!fs-ro !exec)
+    (let ((ov (or override (sh/getenv "NODE_BIN"))))
+      (if (null ov) (sh/which "node") ov)))
+
+  ;; Execute a JSON-returning Node shim command and decode stdout, failing closed on error.
+  (def run-json-shim ((argv (list str)) (stdin str) (name str)) -> any !exec
+    (let* ((rr (sh/exec-cmd argv stdin))
+           (_ (chk (fx= (at rr 0) 0) (cat name " exited " (str (at rr 0)) ": " (at rr 2))))
+           (dec (j/decode (at rr 1))))
+      (chk (eq (car dec) 'ok) (cat name " invalid JSON: " (str (cdr dec))))
+      (cdr dec))))
