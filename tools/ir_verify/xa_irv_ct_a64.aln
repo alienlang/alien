@@ -236,9 +236,14 @@
            (let* ((va0 (if (or (fx= n 31) (fx= d n)) nil (xcb-vn st n)))
                   (need-vn (and (not (fx= n 31)) (not (fx= d n)) (null va0)))
                   (va (if need-vn (cat "n" (str idx)) va0))
-                  (st2 (if need-vn (xcb-set-vn st1 n a va) st1)))
-             (values c (xcb-set-flags-xk st2 (or (xct-s a) (xct-s b)) (xcb-cmp-src a b same)
-                                         (if (null va) nil (cons va (xcb-bnd b))) (xcb-small-k b))
+                  (st2 (if need-vn (xcb-bind-vn st1 n va) st1))
+                  (m-ok (and (null kind) (not ext) (not (fx= m 31)) (not (fx= d m))))
+                  (vm0 (if m-ok (xcb-vn st2 m) nil))
+                  (vm (if (and m-ok (null vm0)) (cat "vr" (str idx)) vm0))
+                  (st3 (if (and m-ok (null vm0)) (xcb-bind-vn st2 m vm) st2)))
+             (values c (xcb-set-flags-xkr st3 (or (xct-s a) (xct-s b)) (xcb-cmp-src a b same)
+                                          (if (null va) nil (cons va (xcb-bnd b))) (xcb-small-k b)
+                                          (if (null vm) nil (cons vm (xcb-bnd a))) (xcb-small-k a))
                      0 nil)))
           ((eq op 'adds-r)
            (values c (xcb-set-flags st1 (or (xct-s a) (xct-s b)) (xcb-arith-src r)) 0 nil))
@@ -510,8 +515,15 @@
           (t
            (let* ((need-vn (and (null va) (not (fx= n 31))))
                   (va1 (if need-vn (xcb-fresh idx) va))
-                  (st1 (if need-vn (xcb-set-vn st n a va1) st)))
-             (values c (xcb-set-flags-xk st1 fs (xcb-cmp-src a b same) (if (null va1) nil (cons va1 (xcb-bnd b))) (xcb-small-k b)) 0 nil))))))))
+                  (st1 (if need-vn (xcb-bind-vn st n va1) st))
+                  (m-reg (if (or imm-p bm-p (not (null kind))) 31 (nth 2 ins)))
+                  (m-ok (not (fx= m-reg 31)))
+                  (vm0 (if m-ok (xcb-vn st1 m-reg) nil))
+                  (vm1 (if (and m-ok (null vm0)) (cat "vr" (str idx)) vm0))
+                  (st2 (if (and m-ok (null vm0)) (xcb-bind-vn st1 m-reg vm1) st1)))
+             (values c (xcb-set-flags-xkr st2 fs (xcb-cmp-src a b same)
+                                          (if (null va1) nil (cons va1 (xcb-bnd b))) (xcb-small-k b)
+                                          (if (null vm1) nil (cons vm1 (xcb-bnd a))) (xcb-small-k a)) 0 nil))))))))
 
 ;; ccmp-i rn #imm #nzcv cond: when cond is decided on the current flags the result is either the compare of rn with
 ;; imm or the constant NZCV nibble (both carry only their own taint); an undecided cond joins both and the flags taint.
@@ -2327,6 +2339,175 @@
 ;; Run every spec against one unprivileged dump file; returns (pair passed failed) report counts.
 (def xcb-run-dump ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list)) (!io !fs-ro !try)
   (xcb-run-dump-opts path specs tag level declass rt-tbls nil))
+
+;; Bind block-local value number `vn` to unmodified register `r` without rewriting `regs[r]` (preserves `diz`/`lr-reg`).
+(def xcb-bind-vn (st (r i64) vn)
+  (if (null vn) st (vec (at st 0) (at st 1) (at st 2) (put (at st 3) r vn))))
+
+;; Replace the flags, recording compare operand facts and small bounds for both left (x, k) and right (rx, rk) operands.
+(def xcb-set-flags-xkr (st s src x k rx rk)
+  (vec (at st 0) (vec s src x k rx rk) (at st 2) (at st 3)))
+
+;; Flip a canonical x86-64/AArch64 condition code when swapping compare operands (`a op b` <-> `b (flip op) a`).
+(def xcb-flip-cc ((cc str)) -> (? str)
+  (cond
+    ((equal cc "l") "g") ((equal cc "g") "l")
+    ((equal cc "le") "ge") ((equal cc "ge") "le")
+    ((equal cc "b") "a") ((equal cc "a") "b")
+    ((equal cc "be") "ae") ((equal cc "ae") "be")
+    ((or (equal cc "e") (equal cc "ne")) cc)
+    (t nil)))
+
+;; Tighten exclusive unsigned upper bound (slot 12) on registers/slots holding the compared VN when an unsigned
+;; compare edge proves `0 <=u x < u`, or a signed compare edge proves `x <s u` on an already non-negative `x`.
+;; Canonicalizes proven `0 <= x < 1` (unless `v` is already a non-zero known constant) to `(xct-const 0)`.
+(def xcb-uub-refine (st sp fl (cc str) (taken-p bool))
+  (let* ((x (at fl 2))
+         (k (xcb-flags-k fl))
+         (uns-u (cond
+                  ((or (at fl 0) (not (pairp x)) (null k)) nil)
+                  ((and (not taken-p) (equal cc "ae")) k)
+                  ((and (not taken-p) (equal cc "a")) (fx+ k 1))
+                  ((and taken-p (equal cc "b")) k)
+                  ((and taken-p (equal cc "be")) (fx+ k 1))
+                  (t nil)))
+         (sgn-u (cond
+                  ((or (not (null uns-u)) (at fl 0) (not (pairp x)) (null k)) nil)
+                  ((and (not taken-p) (equal cc "ge")) k)
+                  ((and (not taken-p) (equal cc "g")) (fx+ k 1))
+                  ((and taken-p (equal cc "l")) k)
+                  ((and taken-p (equal cc "le")) (fx+ k 1))
+                  (t nil)))
+         (u (if (not (null uns-u)) uns-u sgn-u))
+         (need-nn (null uns-u)))
+    (if (or (null u) (fx<= u 0))
+      st
+      (xcb-record-au-di st
+        (xcb-vn-map st sp (car x)
+                    (lambda (v)
+                      (if (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v)))
+                        (let* ((old (xct-uub v))
+                               (nu (if (and (numberp old) (fx< old u)) old u)))
+                          (if (and (fx= nu 1) (or (not (xct-known-p v)) (fx= (xct-ko v) 0)))
+                            (xct-const 0)
+                            (put (xct-with-nn v) 12 nu)))
+                        v)))
+        (car x) u need-nn))))
+
+;; Apply symmetric right-operand unsigned/signed upper-bound and zero-equality (`diz`/`auz`) refinements on a compare edge.
+(def xcb-rev-edge-refine (st sp (cc str) fl (taken-p bool))
+  (if (or (fx<= (len fl) 5) (at fl 0) (not (pairp (at fl 4))))
+    st
+    (let ((fcc (xcb-flip-cc cc)))
+      (if (null fcc)
+        st
+        (let* ((rfl (vec (at fl 0) nil (at fl 4) (at fl 5)))
+               (st1 (xcb-uub-refine
+                      (xcb-ub-refine
+                        (xcb-fall-facts st sp
+                          (if taken-p (or (equal fcc "b") (equal fcc "be")) (or (equal fcc "ae") (equal fcc "a")))
+                          rfl)
+                        sp rfl
+                        (if taken-p (or (equal fcc "l") (equal fcc "le")) (or (equal fcc "ge") (equal fcc "g"))))
+                      sp rfl fcc taken-p)))
+          (if (and (equal (at fl 5) 0)
+                   (or (and taken-p (equal cc "e")) (and (not taken-p) (equal cc "ne"))))
+            (xcb-apply-diz st1 sp (car (at fl 4)))
+            st1))))))
+
+;; Look up or mint a block-local VN for an aligned 8-byte active private stack-slot pure public scalar operand of `cmp-rm`.
+(def xcb-slot-cmp-vn ((c xai-cfg-map) st b disp av (idx i64))
+  (if (or (not (xav-reg-ok-p b)) (not (xav-i32-ok-p disp)))
+    (values st nil)
+    (let* ((bv (xcb-reg st b))
+           (so (if (xct-s bv) nil (xct-so bv)))
+           (off (if (null so) nil (xcb-fx-add so disp)))
+           (sp (if (null off) nil (xcb-cur-sp c st))))
+      (if (and (not (null off)) (fx= (fxand off 7) 0) (xcb-active-slot-p sp off)
+               (null (xcb-alloca-spill-err c off 8)) (not (xct-s av)) (null (xct-rs av)) (null (xct-so av)))
+        (let ((ex (get (at st 3) (cat "sv" (str off)))))
+          (if (and (pairp ex) (not (null (cdr ex))))
+            (values st (cdr ex))
+            (let ((vn (cat "vs" (str idx))))
+              (values (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "sv" (str off)) (cons off vn))) vn))))
+        (values st nil)))))
+
+;; Record symmetric compare flags for x86-64 `cmp r1, imm|r2`, minting block-local VNs on both register operands.
+(def xcb-cmp-flags (st s (r1 i64) (s2 i64) (ri bool) a b va0 same (idx i64))
+  (let* ((va (if (null va0) (xcb-fresh idx) va0))
+         (st1 (if (null va0) (xcb-bind-vn st r1 va) st))
+         (vb0 (if ri nil (xcb-vn st1 s2)))
+         (vb (if (and (not ri) (null vb0)) (cat "vr" (str idx)) vb0))
+         (st2 (if (and (not ri) (null vb0)) (xcb-bind-vn st1 s2 vb) st1)))
+    (xcb-set-flags-xkr st2 s (xcb-cmp-src a b same) (cons va (xcb-bnd b)) (xcb-small-k b)
+                       (if (null vb) nil (cons vb (xcb-bnd a))) (if (null vb) nil (xcb-small-k a)))))
+
+;; Step x86-64 `cmp-rm` (op 388: `cmp r1, [b + disp]`), recording symmetric bounds for both `r1` and any private stack slot.
+(def xcb-step-cmp-rm ((c xai-cfg-map) st ins (idx i64))
+  (if (or (not (fx= (xav-list-len ins) 4)) (not (xav-reg-ok-p (nth 1 ins))))
+    (values (xct-viol c (cat (xcb-where c idx) ": malformed cmp-rm operand (fail closed)")) st 3 nil)
+    (bind (c2 b) (xcb-load-sc c st (nth 2 ins) -1 1 (nth 3 ins) 8 nil idx)
+      (let* ((r1 (nth 1 ins))
+             (a (xcb-reg st r1))
+             (va0 (xcb-vn st r1))
+             (va (if (null va0) (xcb-fresh idx) va0))
+             (st1 (if (null va0) (xcb-bind-vn st r1 va) st)))
+        (bind (st2 vb) (xcb-slot-cmp-vn c2 st1 (nth 2 ins) (nth 3 ins) b idx)
+          (values c2 (xcb-set-flags-xkr st2 (or (xct-s a) (xct-s b)) (xcb-cmp-src a b nil)
+                                        (cons va (xcb-bnd b)) (xcb-small-k b)
+                                        (if (null vb) nil (cons vb (xcb-bnd a))) (if (null vb) nil (xcb-small-k a)))
+                  0 nil))))))
+
+;; O(log A) binary search over pre-sorted `alvec` for any `l.alloca` `(base . sz)` containing `eff` (ignoring lifetime).
+(def- xcb-find-alloca-any-bs (alvec (lo i64) (hi i64) (eff i64))
+  (if (fx> lo hi)
+    nil
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (e (at alvec mid))
+           (base (car e))
+           (sz (cdr e)))
+      (cond
+        ((fx< eff base) (xcb-find-alloca-any-bs alvec lo (fx- mid 1) eff))
+        ((fx>= eff (fx+ base sz)) (xcb-find-alloca-any-bs alvec (fx+ mid 1) hi eff))
+        (t e)))))
+
+;; Lazily materialize an active `l.alloca` stack-offset operand `av` into its `al:fn@base` region (preserving exact `po`),
+;; or into a `dead:al:fn@base` tombstone when `av` points into a retired/inactive `l.alloca` so accesses fail closed.
+(def xcb-mat-alloca-op ((c xai-cfg-map) st av)
+  (let ((so (xct-so av))
+        (alvec (get c "alvec")))
+    (if (or (null so) (null (get c "almap")))
+      (values c av)
+      (bind (c1 alv) (xcb-try-alloca-mat-ex c av 0 (xcb-cur-sp c st) (xcb-al-rel st) nil)
+        (if (not (null alv))
+          (values c1 alv)
+          (let ((hit (if (vecp alvec) (xcb-find-alloca-any-bs alvec 0 (fx- (vec-len alvec) 1) so) nil)))
+            (if (null hit)
+              (values c1 av)
+              (let ((did (cat "dead:al:" (get c1 "fn") "@" (str (car hit)))))
+                (values c1 (xct-with-po (xct-mk (xct-s av) 0 0 nil nil (put (map) did t) nil) (fx- so (car hit))))))))))))
+
+;; Resolve `add d, s2` operands (op 23), lazily materializing an active `l.alloca` stack pointer only when the added
+;; offset is not a pure public known scalar (preserving exact `so` for constant adjustments and temporary stack restores).
+(def xcb-alu-alloca-ops ((c xai-cfg-map) st (op i64) (d i64) a b (same bool))
+  (cond
+    ((or (not (fx= op 23)) (fx= d 4) (fx= d 5) same) (values c a b))
+    ((and (not (null (xct-so a))) (null (xct-so b)) (not (and (not (xct-s b)) (xct-scalar-p b) (xct-known-p b))))
+     (bind (c1 a1) (xcb-mat-alloca-op c st a) (values c1 a1 b)))
+    ((and (not (null (xct-so b))) (null (xct-so a)) (not (and (not (xct-s a)) (xct-scalar-p a) (xct-known-p a))))
+     (bind (c1 b1) (xcb-mat-alloca-op c st b) (values c1 a b1)))
+    (t (values c a b))))
+
+;; Resolve indexed 64-bit `lea d, [b + ix*sc + disp]` operands (op 148), lazily materializing an active `l.alloca`
+;; pointer only when the other operand is not a pure public known scalar (preserving exact `so` for constant adjustments).
+(def xcb-lea-alloca-ops ((c xai-cfg-map) st (op i64) (d i64) (sc i64) bv ixr)
+  (cond
+    ((or (not (fx= op 148)) (fx= d 4) (fx= d 5)) (values c bv ixr))
+    ((and (not (null (xct-so bv))) (null (xct-so ixr)) (not (and (not (xct-s ixr)) (xct-scalar-p ixr) (xct-known-p ixr))))
+     (bind (c1 bv1) (xcb-mat-alloca-op c st bv) (values c1 bv1 ixr)))
+    ((and (fx= sc 0) (null (xct-so bv)) (not (null (xct-so ixr))) (not (and (not (xct-s bv)) (xct-scalar-p bv) (xct-known-p bv))))
+     (bind (c1 ix1) (xcb-mat-alloca-op c st ixr) (values c1 bv ix1)))
+    (t (values c bv ixr))))
 
 ;; Additional AArch64 CT-verifier SIMD cases pinning non-zero `v-movi-b16` branch preservation (never modeled
 ;; as constant 0) and secret-taint propagation across `v-umin`, `v-umax`, `v-uabd`, `v-uaddlp-h8`, `v-shl`,
