@@ -1,0 +1,520 @@
+;;; tests/ml_mobile/test_speech_host.aln -- Hosted build, constant-pinning, and E2E runner helpers
+;;; imported by tests/ml_mobile/test_speech.aln for Wave 5 speech (Whisper + Silero VAD v5).
+
+(module test_speech_host
+  (export check-speech-header-constants build-rt-speech-obj build-speech-hosted-pair
+          build-speech-e2e-only build-speech-diff-only run-pass run-pass-ext extract-field
+          check-field check-field-ext run-core-checks run-whisper-matrix run-native-no-alien-obj
+          skip-all-native-speech sig-dec-part)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+
+  ;; Hosted runtime C sources including Wave 5 speech + Whisper units.
+  (def- hosted-c-srcs () -> (list str)
+    (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+          "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+          "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
+          "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
+          "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
+
+  ;; Wrap flags for Linux zero-allocation hot-interval interposition.
+  (def- wrap-ld-flags () -> (list str)
+    (list "-DAMPK_HAVE_INTERPOSE"
+          "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
+          "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
+          "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
+
+  ;; Skip horizontal spaces/tabs in s starting at i.
+  (def- skip-hws ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt)) (or (fx= (byte txt i) 32) (fx= (byte txt i) 9)))
+      (skip-hws txt (fx+ i 1))
+      i))
+
+  ;; Strip C /* ... */ block comments (replaced with one space per C Phase 3, never injecting newlines) and // comments in O(n).
+  (def- strip-c-comments ((txt str)) -> str
+    (strip-c-loop txt 0 0 (len txt) 0 nil))
+
+  ;; State-machine loop for strip-c-comments (st: 0=code, 1=line-comment, 2=block-comment; cs=chunk start).
+  (def- strip-c-loop ((txt str) (i i64) (cs i64) (n i64) (st i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i n)
+       (bytes-concat (reverse (if (and (fx= st 0) (fx< cs n)) (cons (sub txt cs n) acc) acc))))
+      ((fx= st 1)
+       (if (fx= (byte txt i) 10)
+         (strip-c-loop txt (fx+ i 1) i n 0 acc)
+         (strip-c-loop txt (fx+ i 1) cs n 1 acc)))
+      ((fx= st 2)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte txt i) 42) (fx= (byte txt (fx+ i 1)) 47))
+         (strip-c-loop txt (fx+ i 2) (fx+ i 2) n 0 (cons " " acc))
+         (strip-c-loop txt (fx+ i 1) cs n 2 acc)))
+      ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 47))
+       (strip-c-loop txt (fx+ i 2) (fx+ i 2) n 1 (if (fx< cs i) (cons (sub txt cs i) acc) acc)))
+      ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 42))
+       (strip-c-loop txt (fx+ i 2) (fx+ i 2) n 2 (if (fx< cs i) (cons (sub txt cs i) acc) acc)))
+      (t (strip-c-loop txt (fx+ i 1) cs n 0 acc))))
+
+  ;; Skip spaces, tabs, CR, and LF in txt starting at i.
+  (def- skip-any-ws ((txt str) (i i64)) -> i64
+    (if (fx>= i (len txt))
+      i
+      (let ((b (byte txt i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (skip-any-ws txt (fx+ i 1))
+          i))))
+
+  ;; Verify that after an unsigned integer literal in a #define only horizontal whitespace, ')', or end-of-line follows.
+  (def- clean-def-tail-p ((h str) (i i64)) -> bool
+    (let ((j (skip-hws h i)))
+      (or (fx>= j (len h))
+          (let ((b (byte h j))) (or (fx= b 10) (fx= b 13) (fx= b 41))))))
+
+  ;; Verify that after an unsigned integer literal in an enum initializer only whitespace (incl. newlines) then ',' or '}' follows.
+  (def- clean-enum-tail-p ((h str) (i i64)) -> bool
+    (let ((j (skip-any-ws h i)))
+      (and (fx< j (len h))
+           (let ((b (byte h j))) (or (fx= b 44) (fx= b 125))))))
+
+  ;; Parse a standalone unsigned decimal integer at i in a #define (is-enum=nil) or enum (is-enum=t); rejects trailing operators.
+  (def- parse-c-uint ((h str) (i i64) (acc i64) (nd i64) (is-enum bool)) -> i64
+    (if (fx>= i (len h))
+      (if (and (fx> nd 0) (not is-enum)) acc -1)
+      (let ((b (byte h i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (parse-c-uint h (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1) is-enum))
+          ((fx= nd 0) -1)
+          ((or (fx= b 117) (fx= b 85))
+           (if (if is-enum (clean-enum-tail-p h (fx+ i 1)) (clean-def-tail-p h (fx+ i 1))) acc -1))
+          (t (if (if is-enum (clean-enum-tail-p h i) (clean-def-tail-p h i)) acc -1))))))
+
+  ;; Check if byte b is a C identifier character ([A-Za-z0-9_]).
+  (def- ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; Find comment-stripped `#define NAME <val>` on its own line; returns parsed uint or -1.
+  (def- find-c-define ((lines (list str)) (nm str)) -> i64
+    (if (null lines)
+      -1
+      (let* ((ln (s/trim (car lines)))
+             (def-p (cat "#define " (cat nm " "))))
+        (if (s/starts-with ln def-p)
+          (parse-c-uint ln (skip-hws ln (len def-p)) 0 0 nil)
+          (find-c-define (cdr lines) nm)))))
+
+  ;; Find comment-stripped enum enumerator `NAME = <val>` across full text (checking through ',' or '}' across newlines), or -1.
+  (def- find-c-enum ((txt str) (nm str) (pos i64)) -> i64
+    (let ((i (string-find txt nm pos)))
+      (if (fx< i 0)
+        -1
+        (let* ((prev-ok (or (fx= i 0) (not (ident-byte-p (byte txt (fx- i 1))))))
+               (j (skip-any-ws txt (fx+ i (len nm))))
+               (eq-ok (and prev-ok (fx< j (len txt)) (fx= (byte txt j) 61)
+                           (or (fx>= (fx+ j 1) (len txt)) (not (fx= (byte txt (fx+ j 1)) 61))))))
+          (if eq-ok
+            (parse-c-uint txt (skip-any-ws txt (fx+ j 1)) 0 0 t)
+            (find-c-enum txt nm (fx+ i 1)))))))
+
+  ;; Find a comment-stripped C `#define` or enum constant value; returns -1 if missing or expression-valued.
+  (def- find-c-hdr-const ((txt str) (lines (list str)) (nm str)) -> i64
+    (let ((v (find-c-define lines nm)))
+      (if (fx>= v 0) v (find-c-enum txt nm 0))))
+
+  ;; Compare each (name . val) against comment-stripped C header text; returns failures.
+  (def- check-c-hdr-consts ((txt str) (lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
+    (if (null xs)
+      0
+      (let* ((nm (car (car xs)))
+             (want (cdr (car xs)))
+             (got (find-c-hdr-const txt lines nm)))
+        (fx+ (if (fx= got want)
+               0
+               (progn (print-err (cat "[FAIL] speech C-headers constants: " (cat nm (cat " is " (cat (str got) (cat ", want " (str want))))))) 1))
+             (check-c-hdr-consts txt lines (cdr xs))))))
+
+  ;; Check if needle appears verbatim as a trimmed line in lines.
+  (def- has-trimmed-line ((lines (list str)) (needle str)) -> bool
+    (cond ((null lines) nil)
+          ((equal (s/trim (car lines)) needle) t)
+          (t (has-trimmed-line (cdr lines) needle))))
+
+  ;; Verify every (aln-fn . expected-int) exists as a standalone "(def- <name> () -> i64 <val>)" line.
+  (def- check-sp-aln-consts ((lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
+    (if (null xs)
+      0
+      (let* ((nm (car (car xs)))
+             (v (cdr (car xs)))
+             (needle (cat "(def- " (cat nm (cat " () -> i64 " (cat (str v) ")"))))))
+        (fx+ (if (has-trimmed-line lines needle)
+               0
+               (progn (print-err (cat "[FAIL] speech constants: rt_speech_e2e.aln missing " needle)) 1))
+             (check-sp-aln-consts lines (cdr xs))))))
+
+  ;; Self-check the C constant parser against multiline-comment and multiline-expression drift inputs.
+  (def- parser-self-test () -> bool
+    (let* ((s1 (strip-c-comments "enum { AMPK_ENC_NONE = 0u /*\n*/ + 1u, };"))
+           (s2 (strip-c-comments "enum { AMPK_OK = 0\n + 1, };"))
+           (s3 (strip-c-comments "enum { /* AMPK_OK = 0, */ AMPK_OK = 77 };")))
+      (and (fx= (find-c-hdr-const s1 (s/split-lines s1) "AMPK_ENC_NONE") -1)
+           (fx= (find-c-hdr-const s2 (s/split-lines s2) "AMPK_OK") -1)
+           (fx= (find-c-hdr-const s3 (s/split-lines s3) "AMPK_OK") 77))))
+
+  ;; Pin ext/ml_mobile/ampk.h & ampk_speech_abi.h constants against tests/ml_mobile/rt_speech_e2e.aln.
+  (def check-speech-header-constants ((rt-sp str)) -> i64 (!io !fs-ro)
+    (let* ((htxt (strip-c-comments (read-file "ext/ml_mobile/ampk.h")))
+           (stxt (strip-c-comments (read-file "ext/ml_mobile/ampk_speech_abi.h")))
+           (hdr (s/split-lines htxt))
+           (shdr (s/split-lines stxt))
+           (lines (s/split-lines (read-file rt-sp)))
+           (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_FORMAT" 2)
+                       (cons "AMPK_ERR_MEMORY" 3) (cons "AMPK_ERR_UNSUPPORTED" 4)
+                       (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
+           (s-cs (list (cons "AMPK_ENC_NONE" 0)))
+           (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-format" 2) (cons "k-err-memory" 3)
+                       (cons "k-err-unsup" 4) (cons "k-err-nonfinite" 5) (cons "k-weights-copy" 0) (cons "k-enc-none" 0)))
+           (rp (if (parser-self-test) 0 (progn (print-err "[FAIL] speech C-headers parser self-test failed") 1)))
+           (rc (fx+ (check-c-hdr-consts htxt hdr c-cs) (check-c-hdr-consts stxt shdr s-cs)))
+           (ra (check-sp-aln-consts lines a-cs)))
+      (if (and (fx= rp 0) (fx= rc 0) (fx= ra 0))
+        (progn (print "[PASS] speech runtime constants: rt_speech_e2e.aln matches ampk.h and ampk_speech_abi.h") 0)
+        1)))
+
+  ;; Build pure-Alien rt_speech_e2e.aln once to a host relocatable object; returns (status . obj-path).
+  (def build-rt-speech-obj ((rt-sp str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+    (let ((tgt (tc/host-alien-target)))
+      (if (equal tgt "")
+        (cons (tc/skip "speech Whisper E2E parity: unsupported host target for Alien native object link") "")
+        (let* ((obj (cat dir "/rt_speech_e2e.o"))
+               (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                     "--caps" "ffi,io" "--target" tgt
+                                     "--file" rt-sp "--out-obj" obj) "")))
+          (if (fx= (at r 0) 0)
+            (cons 0 obj)
+            (progn (print-err (cat "[FAIL] rt_speech_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
+
+  ;; Build the three auxiliary ISA objects (ampk_fenv, ampk_tier_dotprod, ampk_tier_i8mm); returns list or nil.
+  (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
+    (let* ((fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
+           (dp (cat dir (cat "/dp_" (cat tag ".o"))))
+           (i8 (cat dir (cat "/i8_" (cat tag ".o"))))
+           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+           (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv))) ""))
+           (c1 (if (fx= (at c0 0) 0)
+                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp)))))) "")
+                 c0))
+           (c2 (if (fx= (at c1 0) 0)
+                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
+                 c1)))
+      (if (fx= (at c2 0) 0)
+        (list dp i8 fenv)
+        (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
+
+  ;; Compile hosted runtime C sources once into .o files; returns object list or nil.
+  (def- compile-c-objs ((cc str) (flags (list str)) (defs (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
+    -> (? (list str)) (!io !fs-ro !exec)
+    (if (null srcs)
+      (reverse acc)
+      (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
+             (c (sh/exec-cmd (cons cc (append flags (append defs (list "-c" (car srcs) "-o" o)))) "")))
+        (if (fx= (at c 0) 0)
+          (compile-c-objs cc flags defs (cdr srcs) dir tag (cons o acc))
+          (progn (print-err (cat "[FAIL] speech compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
+
+  ;; Build both pure-C speech_diff and pure-Alien rt_speech_e2e sharing compiled runtime objects: (ok . (diff-bin . e2e-bin)).
+  (def build-speech-hosted-pair ((cc str) (opt str) (extra (list str)) (with-wrap bool)
+                                 (harness str) (interpose str) (rt-obj str) (dir str) (tag str))
+    -> (pair bool (pair str str)) (!io !fs-ro !exec)
+    (let* ((dbin (cat dir (cat "/speech_diff_" tag)))
+           (ebin (cat dir (cat "/speech_e2e_" tag)))
+           (wb-o (cat dir (cat "/speech_wb_" (cat tag ".o"))))
+           (aux (aux-objs cc opt extra dir tag))
+           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+           (defs (list "-DAMPK_SPEECH_STRONG=1"))
+           (objs (if (null aux) nil (compile-c-objs cc base defs (hosted-c-srcs) dir (cat "h_" tag) nil)))
+           (c-d (if (null objs) (vec 1 "" "runtime objects")
+                  (sh/exec-cmd (cons cc (append base (append defs (cons harness (append objs (append aux (list "-pthread" "-o" dbin))))))) "")))
+           (wb-defs (append defs (cons "-DAMPK_SPEECH_WB_BRIDGE" (if with-wrap (list "-DAMPK_HAVE_INTERPOSE") nil))))
+           (c-w (if (fx= (at c-d 0) 0)
+                  (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" harness "-o" wb-o)))) "")
+                  c-d))
+           (wsrc (if with-wrap (list interpose) nil))
+           (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
+           (c-e (if (fx= (at c-w 0) 0)
+                  (sh/exec-cmd (cons cc (append base (cons rt-obj (cons wb-o (append wsrc (append objs (append aux (append lflags (list "-o" ebin))))))))) "")
+                  c-w)))
+      (if (fx= (at c-e 0) 0)
+        (cons t (cons dbin ebin))
+        (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c-e 2))))) (cons nil (cons "" ""))))))
+
+  ;; Build pure-Alien rt_speech_e2e binary alone (for --full opt-level parity): (ok . path).
+  (def build-speech-e2e-only ((cc str) (opt str) (harness str) (rt-obj str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((ebin (cat dir (cat "/speech_e2e_" tag)))
+           (wb-o (cat dir (cat "/speech_wb_" (cat tag ".o"))))
+           (aux (aux-objs cc opt nil dir tag))
+           (base (append (tc/base-flags) (cons opt (tc/host-isa nil))))
+           (defs (list "-DAMPK_SPEECH_STRONG=1"))
+           (c-w (if (null aux) (vec 1 "" "auxiliary objects")
+                  (sh/exec-cmd (cons cc (append base (append defs (list "-DAMPK_SPEECH_WB_BRIDGE" "-c" harness "-o" wb-o)))) "")))
+           (lflags (append (tc/host-link-libs) (list "-lm")))
+           (c-e (if (fx= (at c-w 0) 0)
+                  (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin))))))))) "")
+                  c-w)))
+      (if (fx= (at c-e 0) 0) (cons t ebin) (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
+
+  ;; Build pure-C speech_diff binary alone (independent of host Alien target): (ok . path).
+  (def build-speech-diff-only ((cc str) (opt str) (extra (list str)) (harness str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((dbin (cat dir (cat "/speech_diff_" tag)))
+           (aux (aux-objs cc opt extra dir (cat "d_" tag)))
+           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+           (defs (list "-DAMPK_SPEECH_STRONG=1"))
+           (c (if (null aux) (vec 1 "" "auxiliary objects")
+                (sh/exec-cmd (cons cc (append base (append defs (cons harness (append (hosted-c-srcs) (append aux (list "-pthread" "-o" dbin))))))) ""))))
+      (if (fx= (at c 0) 0) (cons t dbin) (progn (print-err (cat "[FAIL] speech diff build " (cat tag (cat ": " (at c 2))))) (cons nil "")))))
+
+  ;; Extract token after prefix key= from stdout line.
+  (def extract-field ((txt str) (key str)) -> str
+    (let ((i (string-find txt key 0)))
+      (if (fx< i 0)
+        ""
+        (let* ((st (fx+ i (len key)))
+               (sp (string-find txt " " st))
+               (nl (string-find txt "\n" st))
+               (end (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                          ((fx>= sp 0) sp) ((fx>= nl 0) nl) (t (len txt)))))
+          (sub txt st end)))))
+
+  ;; Run command expecting rc=0, [PASS] in stdout, no [FAIL] in stdout/stderr, and clean stderr: (ok . trimmed-stdout).
+  (def run-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]")
+               (not (s/contains (at r 1) "[FAIL]"))
+               (not (s/contains (at r 2) "[FAIL]"))
+               (fx= (len (s/trim (at r 2))) 0))
+        (cons t (s/trim (at r 1)))
+        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
+               (cons nil "")))))
+
+  ;; Run external tool (qemu/node/bun) expecting rc=0, [PASS] in stdout, and no [FAIL]; tolerates harmless stderr warnings.
+  (def run-pass-ext ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]")
+               (not (s/contains (at r 1) "[FAIL]"))
+               (not (s/contains (at r 2) "[FAIL]")))
+        (cons t (s/trim (at r 1)))
+        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
+               (cons nil "")))))
+
+  ;; Run command and assert extracted key= field equals want; returns failures (0 or 1).
+  (def check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
+    (let ((r (run-pass label argv)))
+      (if (not (car r))
+        1
+        (let ((got (extract-field (cdr r) key)))
+          (if (and (fx> (len want) 0) (equal got want))
+            0
+            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
+
+  ;; Run external tool and assert extracted key= field equals want; returns failures (0 or 1).
+  (def check-field-ext ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
+    (let ((r (run-pass-ext label argv)))
+      (if (not (car r))
+        1
+        (let ((got (extract-field (cdr r) key)))
+          (if (and (fx> (len want) 0) (equal got want))
+            0
+            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
+
+  ;; Run Whisper command asserting sig=want and (when check-hot is true) hot_allocs=0: failures (0 or 1).
+  (def- check-whisper-run ((label str) (argv (list str)) (want str) (check-hot bool)) -> i64 (!io !exec)
+    (let ((r (run-pass label argv)))
+      (cond
+        ((not (car r)) 1)
+        ((not (and (fx> (len want) 0) (equal (extract-field (cdr r) "sig=") want)))
+         (progn (print-err (cat "[FAIL] " (cat label (cat ": sig=" (cat (extract-field (cdr r) "sig=") (cat " != " want)))))) 1))
+        ((and check-hot (not (equal (extract-field (cdr r) "hot_allocs=") "0")))
+         (progn (print-err (cat "[FAIL] " (cat label (cat ": hot_allocs=" (extract-field (cdr r) "hot_allocs="))))) 1))
+        (t 0))))
+
+  ;; Extract the comma-separated decoded token list (4th colon field) from a Whisper sig string.
+  (def sig-dec-part ((sig str)) -> str
+    (let ((ps (s/split-char sig ":")))
+      (if (fx>= (len ps) 4) (at ps 3) "")))
+
+  ;; Run --full opt-level parity (-O0, -O3, -Os) on Whisper E2E.
+  (def- run-whisper-opts ((cl str) (harness str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str))
+    -> i64 (!io !fs-ro !exec)
+    (let* ((b0 (build-speech-e2e-only cl "-O0" harness rt-obj dir "o0"))
+           (b3 (build-speech-e2e-only cl "-O3" harness rt-obj dir "o3"))
+           (bs (build-speech-e2e-only cl "-Os" harness rt-obj dir "os")))
+      (if (and (car b0) (car b3) (car bs))
+        (let ((f (fx+ (check-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") "sig=" s-en)
+                      (fx+ (check-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") "sig=" s-mu)
+                           (check-field "whisper-en -Os" (list (cdr bs) "whisper-e2e" wen "2") "sig=" s-en)))))
+          (if (fx= f 0) (print "[PASS] speech opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
+          f)
+        1)))
+
+  ;; Run Whisper E2E across threads 1/2/4, GCC, UBSan, CLI usage checks, and (in --full) opt levels; returns (fails . sigs).
+  (def run-whisper-matrix ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (full bool) (cl str)
+                           (harness str) (rt-obj str) (is-linux bool)) -> (pair i64 (list str)) (!io !fs !fs-ro !exec)
+    (let* ((wen (cat dir "/whisper_en_f16kv.ampk"))
+           (wmu (cat dir "/whisper_multi_q8kv.ampk"))
+           (r-en (run-pass "whisper-en ref" (list bin "whisper-e2e" wen "1")))
+           (r-mu (run-pass "whisper-multi ref" (list bin "whisper-e2e" wmu "1")))
+           (s-en (if (car r-en) (extract-field (cdr r-en) "sig=") ""))
+           (f-en (if (car r-en) (extract-field (cdr r-en) "fnv=") ""))
+           (s-mu (if (car r-mu) (extract-field (cdr r-mu) "sig=") ""))
+           (f-mu (if (car r-mu) (extract-field (cdr r-mu) "fnv=") ""))
+           (hot-ok (or (not is-linux) (and (equal (extract-field (cdr r-en) "hot_allocs=") "0")
+                                           (equal (extract-field (cdr r-mu) "hot_allocs=") "0"))))
+           (_h (if hot-ok nil (print-err "[FAIL] speech Whisper hot interval: encode/prefill/decode allocated or unchecked")))
+           (f0 (fx+ (fx+ (if (car r-en) 0 1) (if (car r-mu) 0 1)) (if hot-ok 0 1)))
+           (f1 (fx+ (check-whisper-run "whisper-en t=2" (list bin "whisper-e2e" wen "2") s-en is-linux)
+                    (fx+ (check-whisper-run "whisper-en t=4" (list bin "whisper-e2e" wen "4") s-en is-linux)
+                         (fx+ (check-whisper-run "whisper-mu t=2" (list bin "whisper-e2e" wmu "2") s-mu is-linux)
+                              (fx+ (check-whisper-run "whisper-mu t=4" (list bin "whisper-e2e" wmu "4") s-mu is-linux)
+                                   (fx+ (check-whisper-run "whisper-en ubsan" (list ubin "whisper-e2e" wen "2") s-en nil)
+                                        (check-whisper-run "whisper-mu ubsan" (list ubin "whisper-e2e" wmu "2") s-mu nil)))))))
+           (f2 (if has-gcc
+                 (fx+ (check-whisper-run "whisper-en gcc" (list gbin "whisper-e2e" wen "2") s-en nil)
+                      (check-whisper-run "whisper-mu gcc" (list gbin "whisper-e2e" wmu "2") s-mu nil))
+                 (tc/skip "speech GCC-O2 parity: gcc not found")))
+           (r-u (sh/exec-cmd (list bin) ""))
+           (r-t0 (sh/exec-cmd (list bin "whisper-e2e" wen "0") ""))
+           (r-va (sh/exec-cmd (list bin "vad-e2e" (cat dir "/vad_biased.ampk") (cat dir "/vad_unbiased.ampk") (cat dir "/vad_ovf.ampk") "100" "2") ""))
+           (ws-pfx (list bin "whisper-state" wen wmu (cat dir "/whisper_30s.ampk") (cat dir "/whisper_enc_fault.ampk")
+                         (cat dir "/bad_wmeta_1.ampk") (cat dir "/bad_wmeta_2.ampk") (cat dir "/bad_wmeta_3.ampk")
+                         (cat dir "/bad_wmeta_4.ampk") (cat dir "/bad_wmeta_5.ampk") (cat dir "/bad_wmeta_6.ampk")))
+           (r-ws6 (sh/exec-cmd ws-pfx ""))
+           (r-wsm (sh/exec-cmd (append ws-pfx (list (cat dir "/nonexistent_bad_wmeta_7.ampk"))) ""))
+           (r-wsd (sh/exec-cmd (append ws-pfx (list dir)) ""))
+           (ampk4-p (cat dir "/bad_wmeta_ampk4.ampk"))
+           (_a4 (write-file ampk4-p "AMPK"))
+           (r-wsa4 (sh/exec-cmd (append ws-pfx (list ampk4-p)) ""))
+           (r-wsnt (sh/exec-cmd (append ws-pfx (list (cat dir "/bad_wmeta_notok.ampk"))) ""))
+           (fifo-p (cat dir "/bad_wmeta_fifo.ampk"))
+           (mkf (sh/sys-which "mkfifo"))
+           (to-bin (sh/sys-which "timeout"))
+           (f-fifo (cond
+                     ((null mkf) (tc/skip "speech whisper-state FIFO check: mkfifo not found"))
+                     ((null to-bin) (tc/skip "speech whisper-state FIFO check: timeout not found"))
+                     (t (progn
+                          (sh/rm-rf fifo-p)
+                          (let* ((cm (sh/exec-cmd (list mkf fifo-p) ""))
+                                 (rf (if (fx= (at cm 0) 0)
+                                       (sh/exec-cmd (append (list to-bin "5") (append ws-pfx (list fifo-p))) "")
+                                       cm)))
+                            (sh/rm-rf fifo-p)
+                            (if (and (fx= (at cm 0) 0) (fx= (at rf 0) 1) (s/contains (at rf 2) "not a regular"))
+                              0
+                              (progn
+                                (print-err (bytes-concat (list "[FAIL] rt_speech_e2e FIFO regression rc="
+                                                               (str (at rf 0)) ": " (at rf 2))))
+                                1)))))))
+           (fu (fx+ f-fifo
+                    (if (and (fx= (at r-u 0) 2) (fx= (at r-t0 0) 2) (fx= (at r-va 0) 2)
+                             (fx= (at r-ws6 0) 2) (fx= (at r-wsm 0) 1) (s/contains (at r-wsm 2) "missing")
+                             (fx= (at r-wsd 0) 1) (s/contains (at r-wsd 2) "not a regular")
+                             (fx= (at r-wsa4 0) 1) (s/contains (at r-wsa4 2) "(expected: Whisper non-speech suppression")
+                             (fx= (at r-wsnt 0) 1) (s/contains (at r-wsnt 2) "Whisper model requires family-4 TOKENIZER")
+                             (s/contains (at r-wsnt 2) "(expected: Whisper non-speech suppression"))
+                      0
+                      (progn
+                        (print-err (bytes-concat (list "[FAIL] rt_speech_e2e usage/bad-args rc="
+                                                       (str (at r-u 0)) "/" (str (at r-t0 0)) "/" (str (at r-va 0))
+                                                       "/" (str (at r-ws6 0)) "/" (str (at r-wsm 0)) "/" (str (at r-wsd 0))
+                                                       "/" (str (at r-wsa4 0)) "/" (str (at r-wsnt 0)))))
+                        1))))
+           (f3 (if full (run-whisper-opts cl harness rt-obj dir wen wmu s-en s-mu) 0))
+           (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ fu f3))))))
+      (if (fx= (tc/fails-of tot) 0)
+        (print (cat "[PASS] speech Whisper E2E parity: English-only (" (cat s-en (cat ") and multilingual (" (cat s-mu (cat ") bit-exact across threads 1/2/4, P>1 prefill==append (incl. forced timestamps), startofprev, mid-header reset, vad_step UNSUPPORTED, Clang/GCC and UBSan" (if is-linux ", 0 hot allocs on encode+decode" "")))))))
+        nil)
+      (cons tot (list s-en f-en s-mu f-mu))))
+
+  ;; Run diff-ops (plus COUNT 67 truncation regression), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
+  (def run-core-checks ((dir str) (dbin str) (dubin str) (dgbin str) (ebin str) (eubin str) (egbin str)
+                        (has-gcc bool) (is-linux bool)) -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
+    (let* ((dv (cat dir "/diff_vectors.txt"))
+           (trunc (cat dir "/diff_vectors_trunc.txt"))
+           (_ (write-file trunc "COUNT 67\n"))
+           (rt (sh/exec-cmd (list dbin "diff-ops" trunc) ""))
+           (tok (if (and (fx= (at rt 0) 1) (s/contains (at rt 2) "truncated"))
+                  t
+                  (progn (print-err (cat "[FAIL] speech diff-ops truncated COUNT 67 expected rc=1 + diagnostic, got rc="
+                                         (cat (str (at rt 0)) (cat ": " (at rt 2)))))
+                         nil)))
+           (rd1 (run-pass "speech diff-ops clang" (list dbin "diff-ops" dv)))
+           (rd2 (run-pass "speech diff-ops ubsan" (list dubin "diff-ops" dv)))
+           (rd3 (if has-gcc (run-pass "speech diff-ops gcc" (list dgbin "diff-ops" dv)) (cons t "")))
+           (_p1 (if (and tok (car rd1) (car rd2) (car rd3)) (print (cdr rd1)) nil))
+           (st-args (list "whisper-state" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/whisper_multi_q8kv.ampk")
+                          (cat dir "/whisper_30s.ampk") (cat dir "/whisper_enc_fault.ampk")
+                          (cat dir "/bad_wmeta_1.ampk") (cat dir "/bad_wmeta_2.ampk") (cat dir "/bad_wmeta_3.ampk")
+                          (cat dir "/bad_wmeta_4.ampk") (cat dir "/bad_wmeta_5.ampk") (cat dir "/bad_wmeta_6.ampk")
+                          (cat dir "/bad_wmeta_7.ampk")))
+           (rs1 (run-pass "whisper-state clang" (cons ebin st-args)))
+           (rs2 (run-pass "whisper-state ubsan" (cons eubin st-args)))
+           (_p2 (if (and (car rs1) (car rs2)) (print (cdr rs1)) nil))
+           (vb (cat dir "/vad_biased.ampk")) (vu (cat dir "/vad_unbiased.ampk")) (vo (cat dir "/vad_ovf.ampk"))
+           (rv1 (run-pass "vad-e2e clang" (list ebin "vad-e2e" vb vu vo "1000" (if is-linux "1" "0"))))
+           (vsig (if (car rv1) (extract-field (cdr rv1) "sig=") ""))
+           (v100 (if (car rv1) (extract-field (cdr rv1) "v100=") ""))
+           (vfnv (if (car rv1) (extract-field (cdr rv1) "fnv100=") ""))
+           (vhot-ok (or (not is-linux) (equal (extract-field (cdr rv1) "hot_allocs=") "0")))
+           (_vh (if vhot-ok nil (print-err "[FAIL] speech VAD hot interval: hot_allocs != 0")))
+           (fv2 (check-field "vad-e2e ubsan" (list eubin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig))
+           (fv3 (if has-gcc (check-field "vad-e2e gcc" (list egbin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig) 0))
+           (sk-alloc (if is-linux 0 (tc/skip "speech VAD zero-alloc: GNU ld --wrap unavailable on this OS")))
+           (fails (fx+ (fx+ (if tok 0 1) (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1))))
+                       (fx+ (fx+ (if (car rs1) 0 1) (if (car rs2) 0 1))
+                            (fx+ (fx+ (if (car rv1) 0 1) (if vhot-ok 0 1)) (fx+ fv2 fv3))))))
+      (if (and (car rv1) vhot-ok (fx= fv2 0) (fx= fv3 0))
+        (print (cat "[PASS] speech Silero VAD E2E: 1000 steps + reset repeatability, biased/unbiased LSTM, failed-step state preservation"
+                    (cat (if is-linux ", 0 hot allocs" "") (cat " (sig=" (cat vsig ")")))))
+        nil)
+      (cons (fx+ fails sk-alloc) (cons v100 vfnv))))
+
+  ;; Emit explicit [SKIP] lines for every native/cross-target speech family when no host C compiler is installed.
+  (def skip-all-native-speech () -> i64 !io
+    (fx+ (tc/skip "speech diff-ops: no C compiler")
+         (fx+ (tc/skip "whisper-state: no C compiler")
+              (fx+ (tc/skip "speech Silero VAD E2E: no C compiler")
+                   (fx+ (tc/skip "speech Whisper E2E parity: no C compiler")
+                        (fx+ (tc/skip "speech AArch64 E2E parity: no C compiler")
+                             (fx+ (tc/skip "speech wasm single memory.grow audit: no C compiler")
+                                  (fx+ (tc/skip "speech wasm32 E2E: no C compiler")
+                                       (tc/skip "speech alien ffi e2e: no C compiler")))))))))
+
+  ;; Fallback when host Alien native object link is unsupported: keep pure-C diff-ops (incl. COUNT 67 truncation)
+  ;; running and emit explicit [SKIP] lines only for hosted-Alien-dependent families (AArch64 and Wasm still run).
+  (def run-native-no-alien-obj ((cl str) (gcc-opt (? str)) (harness str) (dir str) (r-ao i64)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d-cl (build-speech-diff-only cl "-O2" nil harness dir "clang"))
+           (d-ub (build-speech-diff-only cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") harness dir "ubsan"))
+           (d-gc (if (null gcc-opt) (cons nil "") (build-speech-diff-only gcc-opt "-O2" nil harness dir "gcc")))
+           (dv (cat dir "/diff_vectors.txt"))
+           (trunc (cat dir "/diff_vectors_trunc.txt"))
+           (_ (write-file trunc "COUNT 67\n"))
+           (fd (if (or (not (car d-cl)) (not (car d-ub)) (and (not (null gcc-opt)) (not (car d-gc))))
+                 1
+                 (let* ((rt (sh/exec-cmd (list (cdr d-cl) "diff-ops" trunc) ""))
+                        (tok (if (and (fx= (at rt 0) 1) (s/contains (at rt 2) "truncated"))
+                               t
+                               (progn (print-err (cat "[FAIL] speech diff-ops truncated COUNT 67 expected rc=1 + diagnostic, got rc="
+                                                      (cat (str (at rt 0)) (cat ": " (at rt 2)))))
+                                      nil)))
+                        (rd1 (run-pass "speech diff-ops clang" (list (cdr d-cl) "diff-ops" dv)))
+                        (rd2 (run-pass "speech diff-ops ubsan" (list (cdr d-ub) "diff-ops" dv)))
+                        (rd3 (if (null gcc-opt) (cons t "") (run-pass "speech diff-ops gcc" (list (cdr d-gc) "diff-ops" dv)))))
+                   (if (and tok (car rd1) (car rd2) (car rd3)) (progn (print (cdr rd1)) 0) 1))))
+           (sk-gcc (if (null gcc-opt) (tc/skip "speech GCC-O2 parity: gcc not found") 0))
+           (sk (fx+ (tc/skip "whisper-state: unsupported host target for Alien native object link")
+                    (fx+ (tc/skip "speech Silero VAD E2E: unsupported host target for Alien native object link")
+                         (tc/skip "speech alien ffi e2e: unsupported host target for Alien native object link")))))
+      (fx+ r-ao (fx+ fd (fx+ sk-gcc sk))))))

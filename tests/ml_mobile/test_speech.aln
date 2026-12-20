@@ -27,7 +27,7 @@
 ;;;      WebAssembly SIMD128 E2E parity under Node & Bun (0 memory.grow after open, plus the static
 ;;;      single-memory.grow audit when llvm-objdump can disassemble wasm32).
 ;;;   6. Alien FFI (lib/ml_mobile/rt.aln via tests/ml_mobile/rt_ffi_e2e.aln --speech): rt-audio-encode,
-;;;      rt-vad-step and rt-vad-reset errors plus bit-exact parity with the C harness.
+;;;      rt-vad-step and rt-vad-reset errors plus bit-exact parity with rt_speech_e2e.aln.
 ;;;
 ;;; Usage: test_speech.aln [--fast|--full|--emit] SCRATCH_DIR
 
@@ -45,10 +45,12 @@
 (import ml_mobile.whisper_pack_io :as wio)
 (import ml_mobile.packer_speech :as ps)
 (import mlm_test_common :as tc)
+(import test_speech_host :as shost)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/speech_harness.c"))
+        (cons "rt-speech" (list "tests/ml_mobile/rt_speech_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
@@ -590,7 +592,10 @@
          (b4 (patch-u32-rehash w-en (cdr k-nots) fts-id))      ;; control id >= first_ts
          (b5 (patch-u32-rehash w-en (cdr k-blank) 0))          ;; blank != " "
          (b6 (patch-u32-rehash w-en (car k-solm) 12))          ;; partial multilingual (TRANSCRIBE only)
-         (b7 (patch-u32-rehash w-en (fx+ (cdr k-par) 4) 1)))   ;; PARAMS suppress_nst = 1 (unsupported in v1)
+         (b7 (patch-u32-rehash w-en (fx+ (cdr k-par) 4) 1))    ;; PARAMS suppress_nst = 1 (unsupported in v1)
+         (tok-slot (pkg-section-slot-off w-en 6 0 (ad/u32 w-en 12)))
+         ;; Negative control: valid META tail + container but missing TOKENIZER section (hits family-4 TOKENIZER check).
+         (b-notok (patch-u32-rehash (patch-u32-rehash (patch-u32-rehash w-en tok-slot 99) (fx+ tok-slot 4) 1) (fx+ 640 168) 0)))
     (write-file (cat dir "/whisper_en_f16kv.ampk") w-en)
     (write-file (cat dir "/whisper_multi_q8kv.ampk") w-mu)
     (write-file (cat dir "/whisper_30s.ampk") w-30)
@@ -602,12 +607,20 @@
     (write-file (cat dir "/bad_wmeta_5.ampk") b5)
     (write-file (cat dir "/bad_wmeta_6.ampk") b6)
     (write-file (cat dir "/bad_wmeta_7.ampk") b7)
+    (write-file (cat dir "/bad_wmeta_notok.ampk") b-notok)
     (write-file (cat dir "/vad_biased.ampk") vb)
     (write-file (cat dir "/vad_unbiased.ampk") vu)
     (write-file (cat dir "/vad_ovf.ampk") vovf)
     nv))
 
 ;; ---- Package readers shared by the real-format checks ----
+
+;; Byte offset of the section directory entry's kind u32 for the first section matching kind, or -1.
+(def- pkg-section-slot-off ((pkg str) (kind i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (ad/u32 pkg (fx+ 128 (fx* 32 i))) kind) (fx+ 128 (fx* 32 i)))
+    (t (pkg-section-slot-off pkg kind (fx+ i 1) n))))
 
 ;; The (offset . size) of the first section of a kind in an AMPK package, or (-1 . 0).
 (def- pkg-section ((pkg str) (kind i64)) -> (pair i64 i64)
@@ -1527,7 +1540,7 @@
     (progn (print-err "[FAIL] speech META tail mirror: af/meta-tail-error disagrees with the C tail validator") 1)))
 
 ;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-audio-encode / rt-vad-step / rt-vad-reset on the
-;; English Whisper and biased VAD packages, requiring the C harness's logits hash, greedy tokens and VAD hash.
+;; English Whisper and biased VAD packages, requiring rt_speech_e2e.aln's logits hash, greedy tokens and VAD hash.
 (def- run-ffi-speech ((dir str) (sig-en str) (v100 str)) -> i64 (!io !fs-ro !exec)
   (let ((mk (sh/sys-which "make")))
     (cond
@@ -1544,9 +1557,9 @@
                       (sh/exec-cmd (list bin "--speech" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/vad_biased.ampk") "1600" "191") "")
                       al))
                 (out (at rr 1)))
-           (if (and (fx= (at rr 0) 0) (equal (extract-field out "whisper_hash=") (car (s/split-char sig-en ":")))
-                    (equal (extract-field out "whisper_dec=") (sig-dec-part sig-en)) (equal (extract-field out "vad_h100=") v100))
-             (progn (print (cat "[PASS] speech alien ffi e2e: rt-audio-encode/rt-vad-step/rt-vad-reset match C (" (cat (s/trim out) ")"))) 0)
+           (if (and (fx= (at rr 0) 0) (equal (shost/extract-field out "whisper_hash=") (car (s/split-char sig-en ":")))
+                    (equal (shost/extract-field out "whisper_dec=") (shost/sig-dec-part sig-en)) (equal (shost/extract-field out "vad_h100=") v100))
+             (progn (print (cat "[PASS] speech alien ffi e2e: rt-audio-encode/rt-vad-step/rt-vad-reset match rt_speech_e2e.aln (" (cat (s/trim out) ")"))) 0)
              (progn (print-err (cat "[FAIL] speech alien ffi e2e: " (cat out (at rr 2)))) 1)))))))
 
 ;; Count `memory.grow` instruction lines in llvm-objdump output.
@@ -1577,78 +1590,7 @@
           (progn (print (cat "[PASS] speech wasm single memory.grow audit: " (cat bn " = 1"))) 0)
           (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit " (cat bn (cat ": " (str c))))) 1))))))
 
-;; ---- Native, AArch64, and WebAssembly builders & runners ----
-
-;; Hosted runtime C sources including Wave 5 speech + Whisper units.
-(def- hosted-c-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
-        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
-        "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
-        "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
-        "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
-
-;; Wrap flags for Linux zero-allocation hot-interval interposition.
-(def- wrap-ld-flags () -> (list str)
-  (list "-DAMPK_HAVE_INTERPOSE"
-        "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
-        "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
-        "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
-
-;; Build hosted speech_harness binary with cc, opt, extra flags, and optional interposer; returns (ok . path).
-(def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (dir str) (tag str))
-  -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((bin (cat dir (cat "/speech_" tag)))
-         (fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
-         (dp (cat dir (cat "/dp_" (cat tag ".o"))))
-         (i8 (cat dir (cat "/i8_" (cat tag ".o"))))
-         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv))) ""))
-         (c1 (if (fx= (at c0 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp)))))) "")
-               c0))
-         (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
-               c1))
-         (srcs (append (hosted-c-srcs) (cons (input-of "harness") (if with-wrap (list (input-of "interpose")) nil))))
-         (lflags (append (list "-DAMPK_SPEECH_STRONG=1") (if with-wrap (wrap-ld-flags) nil)))
-         (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (cons cc (append base (append lflags (append srcs (list dp i8 fenv "-pthread" "-o" bin))))) "")
-               c2)))
-    (if (fx= (at c3 0) 0)
-      (cons t bin)
-      (progn (print-err (cat "[FAIL] speech build " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
-
-;; Extract token after prefix key= from stdout line.
-(def- extract-field ((txt str) (key str)) -> str
-  (let ((i (string-find txt key 0)))
-    (if (fx< i 0)
-      ""
-      (let* ((st (fx+ i (len key)))
-             (sp (string-find txt " " st))
-             (nl (string-find txt "\n" st))
-             (end (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
-                        ((fx>= sp 0) sp) ((fx>= nl 0) nl) (t (len txt)))))
-        (sub txt st end)))))
-
-;; Run command expecting rc=0 and [PASS] in stdout; returns (ok . trimmed-stdout).
-(def- run-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]") (not (s/contains (at r 1) "[FAIL]")))
-      (cons t (s/trim (at r 1)))
-      (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
-             (cons nil "")))))
-
-;; Run command and assert extracted key= field equals want; returns failures (0 or 1).
-(def- check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
-  (let ((r (run-pass label argv)))
-    (if (not (car r))
-      1
-      (let ((got (extract-field (cdr r) key)))
-        (if (and (fx> (len want) 0) (equal got want))
-          0
-          (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
+;; ---- AArch64 and WebAssembly builders & runners ----
 
 ;; Build & run freestanding AArch64 speech E2E across scalar, neon, dotprod, i8mm under qemu-aarch64.
 (def- run-a64-speech ((dir str) (sig-en str) (sig-mu str) (v100 str)) -> i64 (!io !fs-ro !exec)
@@ -1680,16 +1622,27 @@
                             (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm") sig-mu)
                                  (check-a64-tiers qemu bin "vad" vb (list "scalar" "neon" "dotprod" "i8mm") v100)))))
                (if (fx= f 0)
-                 (print "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm bit-exact with x86-64 on Whisper (en+multi) and Silero VAD")
-                 nil)
-               f)))))))
+                 (if (equal sig-en "")
+                   (progn
+                     (print "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm 4-tier self-consistent on Whisper (en+multi) and Silero VAD")
+                     (tc/skip "speech AArch64 host parity: unsupported host target for Alien native object link"))
+                   (progn
+                     (print "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm bit-exact with x86-64 on Whisper (en+multi) and Silero VAD")
+                     0))
+                 f))))))))
 
-;; Run AArch64 freestanding speech binary across a list of CPU tiers.
+;; Run AArch64 freestanding speech binary across CPU tiers; when want is empty, capture scalar as self-reference.
 (def- check-a64-tiers ((qemu str) (bin str) (mode str) (pkg str) (tiers (list str)) (want str)) -> i64 (!io !exec)
-  (if (null tiers)
-    0
-    (fx+ (check-field (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg (car tiers)) "sig=" want)
-         (check-a64-tiers qemu bin mode pkg (cdr tiers) want))))
+  (cond
+    ((null tiers) 0)
+    ((equal want "")
+     (let ((r (shost/run-pass-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg (car tiers)))))
+       (if (not (car r))
+         1
+         (let ((w0 (shost/extract-field (cdr r) "sig=")))
+           (if (fx= (len w0) 0) 1 (check-a64-tiers qemu bin mode pkg (cdr tiers) w0))))))
+    (t (fx+ (shost/check-field-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg (car tiers)) "sig=" want)
+            (check-a64-tiers qemu bin mode pkg (cdr tiers) want)))))
 
 ;; Compile one list of wasm32 C units with -msimd128; returns (objs . err-res-or-nil).
 (def- wasm-speech-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
@@ -1799,15 +1752,16 @@
 (def- run-wasm-js ((name str) (eng (? str)) (args (list str))) -> i64 (!io !exec)
   (if (null eng)
     (tc/skip (cat "speech wasm32 E2E under " (cat name (cat ": " (cat name " not found")))))
-    (let ((r (run-pass (cat "speech wasm32 " name) (cons eng args))))
+    (let ((r (shost/run-pass-ext (cat "speech wasm32 " name) (cons eng args))))
       (if (car r) (report-sp-js-lines name (s/split-lines (cdr r)) 0) 1))))
 
 ;; Emit minimal zero-dependency Node/Bun driver for Whisper + Silero VAD WebAssembly SIMD128, Relaxed-SIMD & WASI E2E.
+;; When host-ref args are "-", simd128 establishes the reference that relaxed and wasi must match bit-exact.
 (def- wasm-speech-driver-js () -> str
   (bytes-concat
     (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
           "const req = createRequire(import.meta.url);\n"
-          "const [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
+          "let [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
           "const AmpkWasm = req(path.resolve(ld));\n"
           "function pcm(n, seed) { const f = new Float32Array(n); let s = seed >>> 0;\n"
           "  for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; f[i] = (((s >>> 16) & 1023) - 512) * 0.00125; } return f; }\n"
@@ -1817,7 +1771,7 @@
           "async function runSpeech(wPath, tier) {\n"
           "  const wBytes = new Uint8Array(fs.readFileSync(wPath));\n"
           "  const rt = await AmpkWasm.instantiate({ [tier]: wBytes, simd128: wBytes }, { forceModule: tier, memoryCeiling: 128 * 1024 * 1024 });\n"
-          "  for (const [p, hdr, wFnv, wDec] of [[wen, [191], enFnv, enDec], [wmu, [187, 188, 191], muFnv, muDec]]) {\n"
+          "  for (const [tag, p, hdr, wFnv, wDec] of [['en', wen, [191], enFnv, enDec], ['mu', wmu, [187, 188, 191], muFnv, muDec]]) {\n"
           "    await rt.open(new Uint8Array(fs.readFileSync(p)), { memoryCeiling: 128 * 1024 * 1024 });\n"
           "    const m0 = rt.memoryBytes();\n"
           "    rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
@@ -1827,7 +1781,8 @@
           "    let tokOk = false; try { rt.tokenize('hi', false); } catch (e) { tokOk = (e && e.code === 4); }\n"
           "    if (!tokOk) fail(tier + ' tokenize on Whisper must fail UNSUPPORTED (4)');\n"
           "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow occurred during Whisper inference');\n"
-          "    if (gotFnv !== wFnv || dec.join(',') !== wDec) fail(tier + ' Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n"
+          "    if (wFnv === '-') { if (tag === 'en') { enFnv = gotFnv; enDec = dec.join(','); } else { muFnv = gotFnv; muDec = dec.join(','); } }\n"
+          "    else if (gotFnv !== wFnv || dec.join(',') !== wDec) fail(tier + ' Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n"
           "    rt.close();\n"
           "  }\n"
           "  await rt.open(new Uint8Array(fs.readFileSync(vbp)), { memoryCeiling: 128 * 1024 * 1024 });\n"
@@ -1836,7 +1791,8 @@
           "    f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; } return fnvU32s(out); }\n"
           "  const vh1 = run100(); rt.vadReset(); const vh2 = run100();\n"
           "  if (rt.memoryBytes() !== mv0) fail(tier + ' memory.grow occurred during VAD inference');\n"
-          "  if (vh1 !== vh2 || vh1 !== vadFnv) fail(tier + ' VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n"
+          "  if (vh1 !== vh2) fail(tier + ' VAD reset repeatability mismatch');\n"
+          "  if (vadFnv === '-') vadFnv = vh1; else if (vh1 !== vadFnv) fail(tier + ' VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n"
           "  rt.close();\n"
           "}\n"
           "await runSpeech(wm, 'simd128');\n"
@@ -1866,89 +1822,6 @@
           "  if (rt.memoryBytes() !== mv0 || fnvU32s(out) !== vadFnv) fail('WASI speech VAD parity/grow failed'); rt.close(); }\n"
           "console.log('[PASS] wasm_speech simd128 + ' + relTag + ' + wasi Whisper (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n")))
 
-;; Run Whisper E2E across threads 1/2/4, GCC, UBSan, and (in --full) opt levels; returns failures + skip marks.
-(def- run-whisper-matrix ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (full bool) (cl str) (is-linux bool))
-  -> (pair i64 (list str)) (!io !fs-ro !exec)
-  (let* ((wen (cat dir "/whisper_en_f16kv.ampk"))
-         (wmu (cat dir "/whisper_multi_q8kv.ampk"))
-         (r-en (run-pass "whisper-en ref" (list bin "whisper-e2e" wen "1")))
-         (r-mu (run-pass "whisper-multi ref" (list bin "whisper-e2e" wmu "1")))
-         (s-en (if (car r-en) (extract-field (cdr r-en) "sig=") ""))
-         (f-en (if (car r-en) (extract-field (cdr r-en) "fnv=") ""))
-         (s-mu (if (car r-mu) (extract-field (cdr r-mu) "sig=") ""))
-         (f-mu (if (car r-mu) (extract-field (cdr r-mu) "fnv=") ""))
-         (hot-ok (or (not is-linux) (and (equal (extract-field (cdr r-en) "hot_allocs=") "0")
-                                         (equal (extract-field (cdr r-mu) "hot_allocs=") "0"))))
-         (_h (if hot-ok nil (print-err "[FAIL] speech Whisper hot interval: encode/prefill/decode allocated")))
-         (f0 (fx+ (fx+ (if (car r-en) 0 1) (if (car r-mu) 0 1)) (if hot-ok 0 1)))
-         (f1 (fx+ (check-field "whisper-en t=2" (list bin "whisper-e2e" wen "2") "sig=" s-en)
-                  (fx+ (check-field "whisper-en t=4" (list bin "whisper-e2e" wen "4") "sig=" s-en)
-                       (fx+ (check-field "whisper-mu t=2" (list bin "whisper-e2e" wmu "2") "sig=" s-mu)
-                            (fx+ (check-field "whisper-mu t=4" (list bin "whisper-e2e" wmu "4") "sig=" s-mu)
-                                 (fx+ (check-field "whisper-en ubsan" (list ubin "whisper-e2e" wen "2") "sig=" s-en)
-                                      (check-field "whisper-mu ubsan" (list ubin "whisper-e2e" wmu "2") "sig=" s-mu)))))))
-         (f2 (if has-gcc
-               (fx+ (check-field "whisper-en gcc" (list gbin "whisper-e2e" wen "2") "sig=" s-en)
-                    (check-field "whisper-mu gcc" (list gbin "whisper-e2e" wmu "2") "sig=" s-mu))
-               (tc/skip "speech GCC-O2 parity: gcc not found")))
-         (f3 (if full (run-whisper-opts cl dir wen wmu s-en s-mu) 0))
-         (tot (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
-    (if (fx= (tc/fails-of tot) 0)
-      (print (cat "[PASS] speech Whisper E2E parity: English-only (" (cat s-en (cat ") and multilingual (" (cat s-mu (cat ") bit-exact across threads 1/2/4, P>1 prefill==append (incl. forced timestamps), startofprev, mid-header reset, vad_step UNSUPPORTED, Clang/GCC and UBSan" (if is-linux ", 0 hot allocs on encode+decode" "")))))))
-      nil)
-    (cons tot (list s-en f-en s-mu f-mu))))
-
-;; Run --full opt-level parity (-O0, -O3, -Os) on Whisper E2E.
-(def- run-whisper-opts ((cl str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str)) -> i64 (!io !fs-ro !exec)
-  (let* ((b0 (build-hosted cl "-O0" nil nil dir "o0"))
-         (b3 (build-hosted cl "-O3" nil nil dir "o3"))
-         (bs (build-hosted cl "-Os" nil nil dir "os")))
-    (if (and (car b0) (car b3) (car bs))
-      (let ((f (fx+ (check-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") "sig=" s-en)
-                    (fx+ (check-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") "sig=" s-mu)
-                         (check-field "whisper-en -Os" (list (cdr bs) "whisper-e2e" wen "2") "sig=" s-en)))))
-        (if (fx= f 0) (print "[PASS] speech opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
-        f)
-      1)))
-
-;; Extract the comma-separated decoded token list (4th colon field) from a Whisper sig string.
-(def- sig-dec-part ((sig str)) -> str
-  (let ((ps (s/split-char sig ":")))
-    (if (fx>= (len ps) 4) (at ps 3) "")))
-
-;; Run diff-ops, whisper-state, and vad-e2e across Clang -O2, GCC -O2, and trapping UBSan.
-(def- run-core-checks ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (is-linux bool))
-  -> (pair i64 (pair str str)) (!io !fs-ro !exec)
-  (let* ((dv (cat dir "/diff_vectors.txt"))
-         (rd1 (run-pass "speech diff-ops clang" (list bin "diff-ops" dv)))
-         (rd2 (run-pass "speech diff-ops ubsan" (list ubin "diff-ops" dv)))
-         (rd3 (if has-gcc (run-pass "speech diff-ops gcc" (list gbin "diff-ops" dv)) (cons t "")))
-         (_p1 (if (and (car rd1) (car rd2) (car rd3)) (print (cdr rd1)) nil))
-         (st-args (list "whisper-state" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/whisper_multi_q8kv.ampk")
-                        (cat dir "/whisper_30s.ampk") (cat dir "/whisper_enc_fault.ampk")
-                        (cat dir "/bad_wmeta_1.ampk") (cat dir "/bad_wmeta_2.ampk") (cat dir "/bad_wmeta_3.ampk")
-                        (cat dir "/bad_wmeta_4.ampk") (cat dir "/bad_wmeta_5.ampk") (cat dir "/bad_wmeta_6.ampk")
-                        (cat dir "/bad_wmeta_7.ampk")))
-         (rs1 (run-pass "whisper-state clang" (cons bin st-args)))
-         (rs2 (run-pass "whisper-state ubsan" (cons ubin st-args)))
-         (_p2 (if (and (car rs1) (car rs2)) (print (cdr rs1)) nil))
-         (vb (cat dir "/vad_biased.ampk")) (vu (cat dir "/vad_unbiased.ampk")) (vo (cat dir "/vad_ovf.ampk"))
-         (rv1 (run-pass "vad-e2e clang" (list bin "vad-e2e" vb vu vo "1000" (if is-linux "1" "0"))))
-         (vsig (if (car rv1) (extract-field (cdr rv1) "sig=") ""))
-         (v100 (if (car rv1) (extract-field (cdr rv1) "v100=") ""))
-         (vfnv (if (car rv1) (extract-field (cdr rv1) "fnv100=") ""))
-         (fv2 (check-field "vad-e2e ubsan" (list ubin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig))
-         (fv3 (if has-gcc (check-field "vad-e2e gcc" (list gbin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig) 0))
-         (sk-alloc (if is-linux 0 (tc/skip "speech VAD zero-alloc: GNU ld --wrap unavailable on this OS")))
-         (fails (fx+ (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1)))
-                     (fx+ (fx+ (if (car rs1) 0 1) (if (car rs2) 0 1))
-                          (fx+ (if (car rv1) 0 1) (fx+ fv2 fv3))))))
-    (if (and (car rv1) (fx= fv2 0) (fx= fv3 0))
-      (print (cat "[PASS] speech Silero VAD E2E: 1000 steps + reset repeatability, biased/unbiased LSTM, failed-step state preservation"
-                  (cat (if is-linux ", 0 hot allocs" "") (cat " (sig=" (cat vsig ")")))))
-      nil)
-    (cons (fx+ fails sk-alloc) (cons v100 vfnv))))
-
 ;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -1968,30 +1841,57 @@
                                     (fx+ (check-meta-tail-mirror dir)
                                          (fx+ (check-speech-hostile)
                                               (fx+ (check-whisper-stream-file dir) (check-pack-io-common-guards dir))))))))
+             (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
              (is-linux (equal (car (tc/host-os-arch)) "Linux"))
              (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
              (gcc-raw (sh/sys-which "gcc"))
              (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1) "clang"))) gcc-raw nil))
-             (cl (if (null cl-opt) "" cl-opt))
-             (b-cl (if (equal cl "") (cons nil "") (build-hosted cl "-O2" nil is-linux dir "clang")))
-             (b-ub (if (equal cl "") (cons nil "") (build-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil dir "ubsan")))
-             (b-gc (if (null gcc-opt) (cons nil "") (build-hosted gcc-opt "-O2" nil nil dir "gcc"))))
-        (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
-          1
-          (let* ((rc (run-core-checks dir (cdr b-cl) (cdr b-ub) (cdr b-gc) (car b-gc) is-linux))
-                 (rw (run-whisper-matrix dir (cdr b-cl) (cdr b-ub) (cdr b-gc) (car b-gc) full cl is-linux))
-                 (ws (cdr rw))
-                 (s-en (at ws 0)) (f-en (at ws 1)) (s-mu (at ws 2)) (f-mu (at ws 3))
-                 (v100 (car (cdr rc))) (vfnv (cdr (cdr rc)))
-                 (fa64 (run-a64-speech dir s-en s-mu v100))
-                 (fwasm (run-wasm-speech dir f-en (sig-dec-part s-en) f-mu (sig-dec-part s-mu) vfnv))
-                 (fffi (run-ffi-speech dir s-en v100))
-                 (tot (fx+ (fx+ f-ggml f-real) (fx+ (car rc) (fx+ (car rw) (fx+ fa64 (fx+ fwasm fffi))))))
-                 (fails (tc/fails-of tot))
-                 (skips (tc/skips-of tot)))
-            (cond
-              ((fx> fails 0) (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
-              ((fx> skips 0)
-               (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
-                           (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-              (t (print "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks passed, 0 skipped") 0))))))))
+             (cl (if (null cl-opt) "" cl-opt)))
+        (cond
+          ((not (fx= rc-h 0)) 1)
+          ((equal cl "")
+           (let* ((tot (fx+ (fx+ f-ggml f-real) (shost/skip-all-native-speech)))
+                  (fails (tc/fails-of tot))
+                  (skips (tc/skips-of tot)))
+             (if (fx> fails 0)
+               (progn (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
+               (progn (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
+                                  (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
+          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") dir))
+                    (r-ao (car ao)) (rt-obj (cdr ao)))
+               (cond
+                 ((fx> (tc/fails-of r-ao) 0) 1)
+                 ((fx= (len rt-obj) 0)
+                  (let* ((fn (shost/run-native-no-alien-obj cl gcc-opt (input-of "harness") dir r-ao))
+                         (fa64 (run-a64-speech dir "" "" ""))
+                         (fwasm (run-wasm-speech dir "-" "-" "-" "-" "-"))
+                         (tot (fx+ (fx+ f-ggml f-real) (fx+ fn (fx+ fa64 fwasm)))))
+                    (if (fx> (tc/fails-of tot) 0)
+                      (progn (print-err (cat "[FAIL] speech: " (cat (str (tc/fails-of tot)) " check(s) failed"))) 1)
+                      (progn (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
+                                         (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) 0))))
+                 (t (let* ((b-cl (shost/build-speech-hosted-pair cl "-O2" nil is-linux (input-of "harness") (input-of "interpose") rt-obj dir "clang"))
+                           (b-ub (shost/build-speech-hosted-pair cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil (input-of "harness") (input-of "interpose") rt-obj dir "ubsan"))
+                           (b-gc (if (null gcc-opt) (cons nil (cons "" "")) (shost/build-speech-hosted-pair gcc-opt "-O2" nil nil (input-of "harness") (input-of "interpose") rt-obj dir "gcc"))))
+                      (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
+                        1
+                        (let* ((d-cl (car (cdr b-cl))) (e-cl (cdr (cdr b-cl)))
+                               (d-ub (car (cdr b-ub))) (e-ub (cdr (cdr b-ub)))
+                               (d-gc (car (cdr b-gc))) (e-gc (cdr (cdr b-gc)))
+                               (rc (shost/run-core-checks dir d-cl d-ub d-gc e-cl e-ub e-gc (car b-gc) is-linux))
+                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl (input-of "harness") rt-obj is-linux))
+                               (ws (cdr rw))
+                               (s-en (at ws 0)) (f-en (at ws 1)) (s-mu (at ws 2)) (f-mu (at ws 3))
+                               (v100 (car (cdr rc))) (vfnv (cdr (cdr rc)))
+                               (fa64 (run-a64-speech dir s-en s-mu v100))
+                               (fwasm (run-wasm-speech dir f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu) vfnv))
+                               (fffi (run-ffi-speech dir s-en v100))
+                               (tot (fx+ (fx+ f-ggml f-real) (fx+ (car rc) (fx+ (car rw) (fx+ fa64 (fx+ fwasm fffi))))))
+                               (fails (tc/fails-of tot))
+                               (skips (tc/skips-of tot)))
+                          (cond
+                            ((fx> fails 0) (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
+                            ((fx> skips 0)
+                             (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
+                                         (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+                            (t (print "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks passed, 0 skipped") 0))))))))))))))
