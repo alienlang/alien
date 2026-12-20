@@ -17,10 +17,12 @@
 ;;;   s1_scrub_allowlist_ok(tbl, tbl_len)                   [2 words, SPINE-9 (m) 4-region allowlist >= 80 B]
 ;;;   s1_m5_recovery_bcb_reset_ok(buf, buf_len, mode, tgt)  [4 words, M5c MODE-RECOVERY=3 BCB-RESET(4) PENDING tries=1]
 ;;;   s1_m5_aospv2_rollover_step(ver, cg, pg, mask, idx)    [5 words, M5c AOSPV2 idempotent 19-index rollover step]
-;;;   Guest TPM/boot/handoff leaves (xa-bpk-s1-guest-{tpm,boot}-src, linked via xa-bpk-s1-all-src):
-;;;   s1_be32_at, s1_tpm_build_cmd, s1_tpm_check_nv_pub, s1_tpm_parse_nv_read, s1_guest_tpm_step,
-;;;   s1_stage_buffers, s1_guest_prep_choice, s1_guest_admit_release, s1_guest_m5_k8_check,
-;;;   s1_guest_m5_k9_check, s1_guest_build_secret_page, s1_guest_build_handoff, s1_kernel_audit_handoff.
+;;;   Guest TPM/boot/handoff leaves (xa-bpk-s1-guest-*-src, linked via xa-bpk-s1-all-src):
+;;;   s1_be32_at, s1_tpm_build_cmd, s1_tpm_check_nv_pub, s1_tpm_parse_nv_read, s1_crb_retire,
+;;;   s1_crb_exec, s1_guest_tpm_step, s1_run_tpm_phase, s1_guest_m5_dispatch, s1_guest_m5_k9_check,
+;;;   s1_fmt_u64, s1_fmt_w, s1_kernel_format_status, s1_guest_init_workspace,
+;;;   s1_guest_choice_and_phase0, s1_guest_phase1_retire, s1_guest_build_all_ho,
+;;;   s1_sample_peak_mem, s1_is_zero_u64, s1_poison_salt, s1_copy_u8, s1_zero_u64.
 
 (def xa-bpk-s1-mod-src ()
   '(;; Castagnoli CRC32C (polynomial 0x82F63B78) matching lib/os_boot_codec.aln.
@@ -333,128 +335,158 @@
           (return 65)))
       (return -1))
 
-    ;; Validates TPM2_NV_ReadPublic(0x01400001) response framing for written 8-byte TPM_NT_COUNTER.
-    (def s1_tpm_check_nv_pub ((rsp (slice u8)) (rlen i64)) -> i64
-      (if (or (< rlen 26) (> rlen (len rsp))) (return 0))
-      (let* ((ptag i64 (bit-or (shl (at rsp 0) 8) (at rsp 1)))
-             (psize i64 (call-leaf s1_be32_at rsp 2))
-             (pcode i64 (call-leaf s1_be32_at rsp 6))
-             (pub_sz i64 (bit-or (shl (at rsp 10) 8) (at rsp 11))))
+    ;; Validates TPM2_NV_ReadPublic(0x01400001) response at wb[512..512+rlen) for written 8-byte counter.
+    (def s1_tpm_check_nv_pub ((wb (slice u8)) (rlen i64)) -> i64
+      (if (or (< rlen 26) (> (+ 512 rlen) (len wb))) (return 0))
+      (let* ((ptag i64 (bit-or (shl (at wb 512) 8) (at wb 513)))
+             (psize i64 (call-leaf s1_be32_at wb 514))
+             (pcode i64 (call-leaf s1_be32_at wb 518))
+             (pub_sz i64 (bit-or (shl (at wb 522) 8) (at wb 523))))
         (if (or (!= ptag 32769) (!= psize rlen) (!= pcode 0) (< pub_sz 14) (> (+ pub_sz 12) rlen))
           (return 0))
-        (let* ((idx i64 (call-leaf s1_be32_at rsp 12))
-               (attrs i64 (call-leaf s1_be32_at rsp 18))
-               (pol_sz i64 (bit-or (shl (at rsp 22) 8) (at rsp 23))))
+        (let* ((idx i64 (call-leaf s1_be32_at wb 524))
+               (attrs i64 (call-leaf s1_be32_at wb 530))
+               (pol_sz i64 (bit-or (shl (at wb 534) 8) (at wb 535))))
           (if (or (!= idx 20971521) (!= (bit-and attrs 240) 16) (= (bit-and attrs 536870912) 0))
             (return 0))
           (if (!= (+ pol_sz 14) pub_sz) (return 0))
-          (let* ((doff i64 (+ 24 pol_sz))
-                 (data_sz i64 (bit-or (shl (at rsp doff) 8) (at rsp (+ doff 1))))
-                 (noff i64 (+ 12 pub_sz)))
-            (if (or (!= data_sz 8) (> (+ noff 2) rlen)) (return 0))
-            (let ((nsz i64 (bit-or (shl (at rsp noff) 8) (at rsp (+ noff 1)))))
-              (if (or (< nsz 2) (!= (+ (+ noff 2) nsz) rlen)) (return 0))
+          (let* ((doff i64 (+ 536 pol_sz))
+                 (data_sz i64 (bit-or (shl (at wb doff) 8) (at wb (+ doff 1))))
+                 (noff i64 (+ 524 pub_sz)))
+            (if (or (!= data_sz 8) (> (+ (+ 12 pub_sz) 2) rlen)) (return 0))
+            (let ((nsz i64 (bit-or (shl (at wb noff) 8) (at wb (+ noff 1)))))
+              (if (or (< nsz 2) (!= (+ (+ (+ 12 pub_sz) 2) nsz) rlen)) (return 0))
               (return 1))))))
 
-    ;; Validates exact 29-byte TPM2_NV_Read response frame and returns non-negative 64-bit floor or -1.
-    (def s1_tpm_parse_nv_read ((rsp (slice u8)) (rlen i64)) -> i64
-      (if (or (!= rlen 29) (< (len rsp) 29)) (return -1))
-      (let* ((rtag i64 (bit-or (shl (at rsp 0) 8) (at rsp 1)))
-             (rsize i64 (call-leaf s1_be32_at rsp 2))
-             (rcode i64 (call-leaf s1_be32_at rsp 6))
-             (psz i64 (call-leaf s1_be32_at rsp 10))
-             (bsz i64 (bit-or (shl (at rsp 14) 8) (at rsp 15)))
-             (tn i64 (bit-or (shl (at rsp 24) 8) (at rsp 25)))
-             (th i64 (bit-or (shl (at rsp 27) 8) (at rsp 28))))
+    ;; Validates exact 29-byte TPM2_NV_Read response at wb[512..541) and returns 64-bit floor or -1.
+    (def s1_tpm_parse_nv_read ((wb (slice u8)) (rlen i64)) -> i64
+      (if (or (!= rlen 29) (< (len wb) 541)) (return -1))
+      (let* ((rtag i64 (bit-or (shl (at wb 512) 8) (at wb 513)))
+             (rsize i64 (call-leaf s1_be32_at wb 514))
+             (rcode i64 (call-leaf s1_be32_at wb 518))
+             (psz i64 (call-leaf s1_be32_at wb 522))
+             (bsz i64 (bit-or (shl (at wb 526) 8) (at wb 527)))
+             (tn i64 (bit-or (shl (at wb 536) 8) (at wb 537)))
+             (th i64 (bit-or (shl (at wb 539) 8) (at wb 540))))
         (if (or (!= rtag 32770) (!= rsize 29) (!= rcode 0) (!= psz 10) (!= bsz 8)
-                (!= tn 0) (!= (bit-and (at rsp 26) 254) 0) (!= th 0)
-                (!= (bit-and (at rsp 16) 128) 0))
+                (!= tn 0) (!= (bit-and (at wb 538) 254) 0) (!= th 0)
+                (!= (bit-and (at wb 528) 128) 0))
           (return -1))
-        (let ((hi i64 (call-leaf s1_be32_at rsp 16))
-              (lo i64 (call-leaf s1_be32_at rsp 20)))
+        (let ((hi i64 (call-leaf s1_be32_at wb 528))
+              (lo i64 (call-leaf s1_be32_at wb 532)))
           (return (bit-or (shl hi 32) lo)))))
 
-    ;; Drives Stage-1 TPM CRB phase 0 (NV_ReadPublic+NV_Read) and phase 1 (RNG + SPINE-9(n) retire + PCR12).
+    ;; SPINE-9 (n): Zeroes CRB MMIO data buffer crb[128..4096) via volatile 64-bit MMIO stores,
+    ;; issues fence-seq, and verifies every qword reads back as 0. Returns 1 iff retired, else 0.
+    (def s1_crb_retire ((crb (slice u8 mut))) -> i64
+      (if (< (len crb) 4096) (return 0))
+      (let ((off i64 128))
+        (while (< off 4096)
+          (mmio-put-u64! crb off 0)
+          (set! off (+ off 8))))
+      (fence-seq)
+      (let ((off i64 128))
+        (while (< off 4096)
+          (if (!= (mmio-load-u64 crb off) 0) (return 0))
+          (set! off (+ off 8))))
+      (return 1))
+
+    ;; Executes one TPM 2.0 CRB MMIO command kind (1..5) against crb[0..4096) using wb[0..1032)
+    ;; (cmd@0..512, rsp@512..1024, out_rlen@1024..1032). Returns 0 on TPM_RC_SUCCESS, else error.
+    (def s1_crb_exec ((crb (slice u8 mut)) (wb (slice u8 mut)) (kind i64)) -> i64
+      (if (or (< (len crb) 4096) (< (len wb) 1032)) (return -1))
+      (let ((clen i64 (call-leaf s1_tpm_build_cmd wb kind)))
+        (if (or (< clen 10) (> clen 3968)) (return -1))
+        (let ((i i64 0))
+          (while (< i clen)
+            (mmio-put-u8! crb (+ 128 i) (at wb i))
+            (set! i (+ i 1))))
+        (fence-seq)
+        (mmio-put-u32! crb 76 1)
+        (if (or (!= (mmio-load-u32 crb 76) 0) (!= (bit-and (mmio-load-u32 crb 68) 1) 0))
+          (return -2))
+        (let ((i i64 0))
+          (while (< i 10)
+            (put! wb (+ 512 i) (mmio-load-u8 crb (+ 128 i)))
+            (set! i (+ i 1))))
+        (let ((rlen i64 (call-leaf s1_be32_at wb 514))
+              (rc i64 (call-leaf s1_be32_at wb 518)))
+          (if (or (< rlen 10) (> rlen 512)) (return -3))
+          (let ((j i64 10))
+            (while (< j rlen)
+              (put! wb (+ 512 j) (mmio-load-u8 crb (+ 128 j)))
+              (set! j (+ j 1))))
+          (put-u64! wb 1024 rlen)
+          (return rc))))))
+
+;; Guest TPM phase orchestration leaves (split from xa-bpk-s1-guest-tpm-src to keep defs <= 150 LOC).
+(def xa-bpk-s1-guest-tpm-fsm-src ()
+  '(;; Drives Stage-1 TPM CRB phase 0 (NV_ReadPublic+NV_Read) and phase 1 (RNG + SPINE-9(n) retire + PCR12)
+    ;; over arena[0..1136) (cmd@0..512, rsp@512..1032, tst@1032..1064, tout@1064..1136).
     ;; Returns >0=(kind | (retire<<8)), 0=phase_done, or negative err (-1..-7).
-    (def s1_guest_tpm_step ((rsp (slice u8)) (st (slice u8 mut)) (out (slice u8 mut))) -> i64
-      (if (or (< (len st) 32) (< (len out) 72)) (return -1))
-      (let ((step i64 (load-u64 st 0))
-            (rlen i64 (load-u64 st 8))
-            (rc i64 (load-u64 st 16))
-            (rok i64 (load-u64 st 24)))
-        (put-u64! st 0 (+ step 1))
+    (def s1_guest_tpm_step ((arena (slice u8 mut))) -> i64
+      (if (< (len arena) 1136) (return -1))
+      (let ((step i64 (load-u64 arena 1032))
+            (rlen i64 (load-u64 arena 1040))
+            (rc i64 (load-u64 arena 1048))
+            (rok i64 (load-u64 arena 1056)))
+        (put-u64! arena 1032 (+ step 1))
         (if (= step 0) (return 257))
         (if (= step 1)
-          (return (if (and (= rc 0) (= rok 1) (= (call-leaf s1_tpm_check_nv_pub rsp rlen) 1)) 258 -1)))
+          (return (if (and (= rc 0) (= rok 1) (= (call-leaf s1_tpm_check_nv_pub arena rlen) 1)) 258 -1)))
         (if (= step 2)
           (if (or (!= rc 0) (!= rok 1))
             (return -1)
-            (let ((flr i64 (call-leaf s1_tpm_parse_nv_read rsp rlen)))
+            (let ((flr i64 (call-leaf s1_tpm_parse_nv_read arena rlen)))
               (if (< flr 0) (return -1))
-              (put-u64! out 64 flr)
+              (put-u64! arena 1128 flr)
               (return 0))))
         (if (= step 3) (return 259))
         (if (= step 6) (return (if (= rc 0) 4 -5)))
         (let ((minl i64 (if (= step 4) 44 62)))
-          (if (or (!= rc 0) (< rlen minl) (> rlen (len rsp)))
+          (if (or (!= rc 0) (< rlen minl) (> (+ 512 rlen) (len arena)))
             (return (if (= step 4) -2 (if (= step 5) -4 -6))))
-          (let ((src i64 (if (= step 4) 12 (- rlen 32)))
-                (dst i64 (if (= step 4) 0 32))
+          (let ((src i64 (+ 512 (if (= step 4) 12 (- rlen 32))))
+                (dst i64 (+ 1064 (if (= step 4) 0 32)))
                 (i i64 0)
                 (flag i64 0))
             (while (< i 32)
-              (let ((b i64 (at rsp (+ src i))))
+              (let ((b i64 (at arena (+ src i))))
                 (if (= step 7)
-                  (if (!= b (at out (+ 32 i))) (set! flag 1))
+                  (if (!= b (at arena (+ 1096 i))) (set! flag 1))
                   (progn
-                    (put! out (+ dst i) b)
+                    (put! arena (+ dst i) b)
                     (set! flag (bit-or flag b)))))
               (set! i (+ i 1)))
             (if (= step 4) (return (if (and (= rok 1) (!= flag 0)) 4 -3)))
             (if (= step 5) (return 5))
-            (return (if (and (= step 7) (!= flag 0)) 0 -7))))))))
+            (return (if (and (= step 7) (!= flag 0)) 0 -7))))))
 
-;; Guest staging, policy orchestration, M5c K8/K9 self-tests, and B.13 handoff leaves.
+    ;; Executes a complete TPM phase (0 or 1) over live CRB MMIO using arena[0..1136).
+    ;; Returns 0 on phase completion, or negative error code (-1..-7) after retiring CRB.
+    (def s1_run_tpm_phase ((crb (slice u8 mut)) (arena (slice u8 mut))) -> i64
+      (if (or (< (len crb) 4096) (< (len arena) 1136)) (return -1))
+      (let ((done i64 0) (res i64 0))
+        (while (= done 0)
+          (let ((act i64 (call-leaf s1_guest_tpm_step arena)))
+            (if (<= act 0)
+              (progn
+                (if (< act 0)
+                  (let ((_r i64 (call-leaf s1_crb_retire crb)))
+                    (set! res act)))
+                (set! res act)
+                (set! done 1))
+              (let* ((rc i64 (call-leaf s1_crb_exec crb arena (bit-and act 255)))
+                     (rlen i64 (if (= rc 0) (load-u64 arena 1024) 0))
+                     (rok i64 (if (!= (shr act 8) 0) (call-leaf s1_crb_retire crb) 1)))
+                (put-u64! arena 1040 rlen)
+                (put-u64! arena 1048 rc)
+                (put-u64! arena 1056 rok)))))
+        (return res)))))
+
+;; Guest staging, policy orchestration, and M5c K8/K9 self-test leaves.
 (def xa-bpk-s1-guest-boot-src ()
-  '(;; Populates manifest (16 KiB) and chunk (64 KiB) staging patterns and verifies CRC32C on both.
-    (def s1_stage_buffers ((manifest (slice u8 mut)) (chunk (slice u8 mut))) -> i64
-      (if (or (< (len manifest) 16384) (< (len chunk) 65536)) (return 0))
-      (let ((i i64 0))
-        (while (< i 16384) (put! manifest i (bit-and i 255)) (set! i (+ i 1))))
-      (let ((j i64 0))
-        (while (< j 65536) (put! chunk j (bit-and (* j 131) 255)) (set! j (+ j 1))))
-      (if (or (< (call-leaf s1_crc32c manifest 16384) 0)
-              (< (call-leaf s1_crc32c chunk 65536) 0))
-        (return 0))
-      (return 1))
-
-    ;; Packs Root-6 choice_args from winning AOSC record win[0..128) and calls s1_ba_slot_choice.
-    (def s1_guest_prep_choice ((win (slice u8)) (cargs (slice u8 mut)) (force_rec i64)) -> i64
-      (if (or (< (len win) 128) (< (len cargs) 88)) (return -1))
-      (put-u64! cargs 0 force_rec)
-      (put-u64! cargs 8 (at win 24))
-      (put-u64! cargs 16 (at win 25))
-      (put-u64! cargs 24 (at win 26))
-      (put-u64! cargs 32 1)
-      (put-u64! cargs 40 (at win 27))
-      (put-u64! cargs 48 (at win 28))
-      (put-u64! cargs 56 1)
-      (put-u64! cargs 64 0)
-      (put-u64! cargs 72 1)
-      (put-u64! cargs 80 1)
-      (return (call-leaf s1_ba_slot_choice cargs)))
-
-    ;; Copies BootMedia admission vector, enforces TPM nv_floor at slot 10, and calls s1_ba_release_admit.
-    (def s1_guest_admit_release ((src (slice u8)) (dst (slice u8 mut)) (nv_floor i64)) -> i64
-      (if (or (< (len src) 144) (< (len dst) 144) (< nv_floor 0)) (return 0))
-      (let ((i i64 0))
-        (while (< i 144)
-          (put-u64! dst i (load-u64 src i))
-          (set! i (+ i 8))))
-      (put-u64! dst 80 nv_floor)
-      (return (call-leaf s1_ba_release_admit dst)))
-
-    ;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
+  '(;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
     (def s1_m5_k8_mut_neg ((win (slice u8)) (mut (slice u8 mut)) (kind i64)) -> i64
       (let ((i i64 0))
         (while (< i 128) (put! mut i (at win i)) (set! i (+ i 1))))
@@ -518,34 +550,197 @@
 
 ;; Guest B.13 Secret Page, BootHandoff, SPINE-9 allowlist, and kernel-entry audit leaves.
 (def xa-bpk-s1-guest-ho-src ()
-  '(;; Zeroes 4 KiB secret page and encodes canonical B.13 Secret Page (returns 40 or 76 on dup tamper).
-    (def s1_guest_build_secret_page ((sp (slice u8 mut)) (rng32 (slice u8)) (tamper_dup i64)) -> i64
-      (if (or (< (len sp) 4096) (< (len rng32) 32)) (return -1))
-      (let ((i i64 0))
-        (while (< i 4096) (put-u64! sp i 0) (set! i (+ i 8))))
-      (put-u32! sp 0 (if (!= tamper_dup 0) 2 1))
-      (put-u32! sp 4 1)
-      (if (!= tamper_dup 0) (put-u32! sp 40 1))
-      (let ((k i64 0))
-        (while (< k 32)
-          (let ((b i64 (at rng32 k)))
-            (put! sp (+ 8 k) b)
-            (if (!= tamper_dup 0) (put! sp (+ 44 k) b)))
-          (set! k (+ k 1))))
-      (return (if (!= tamper_dup 0) 76 40)))
+  '(;; Appends unsigned decimal representation of non-negative v at out[pos..] (using high scratch
+    ;; at out[224..248)) and returns the updated cursor pos.
+    (def s1_fmt_u64 ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (if (or (< pos 0) (> (+ pos 24) 224) (< (len out) 256)) (return pos))
+      (if (= v 0)
+        (progn (put! out pos 48) (return (+ pos 1))))
+      (let ((n i64 0) (cur i64 v))
+        (while (and (!= cur 0) (< n 20))
+          ;; Unsigned divide by 10 via magic multiplier: q = umulh(cur, 0xCCCCCCCCCCCCCCCD) >> 3.
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (rem i64 (- cur (* q 10))))
+            (put! out (+ 224 n) (+ 48 rem))
+            (set! cur q)
+            (set! n (+ n 1))))
+        (let ((p i64 pos))
+          (while (> n 0)
+            (set! n (- n 1))
+            (put! out p (at out (+ 224 n)))
+            (set! p (+ p 1)))
+          (return p))))
 
-    ;; Builds B.13 BootHandoff (80 B) + SPINE-9 allowlist (80 B) from meta[0..64) and validates both.
-    ;; Returns 0 ok, -1 M5 bad mode/choice accepted, -2 allowlist overlap, -3 handoff invalid.
-    (def s1_guest_build_handoff ((h (slice u8 mut)) (atbl (slice u8 mut)) (meta (slice u8))) -> i64
-      (if (or (!= (len h) 80) (< (len atbl) 80) (< (len meta) 64)) (return -3))
-      (let* ((choice i64 (load-u64 meta 0))
-             (mode i64 (load-u64 meta 8))
-             (bcnt i64 (load-u64 meta 16))
-             (kentry i64 (load-u64 meta 24))
-             (mirror i64 (load-u64 meta 32))
-             (m5_tag i64 (load-u64 meta 40))
-             (t_ho i64 (load-u64 meta 48))
-             (m5_mode i64 (load-u64 meta 56)))
+    ;; Appends n bytes (1..8) from little-endian ASCII word w into out[pos..]; returns pos + n.
+    (def s1_fmt_w ((out (slice u8 mut)) (pos i64) (w i64) (n i64)) -> i64
+      (if (or (< pos 0) (< n 0) (> n 8) (> (+ pos n) 224) (< (len out) 256)) (return pos))
+      (let ((i i64 0) (cur i64 w))
+        (while (< i n)
+          (put! out (+ pos i) (bit-and cur 255))
+          (set! cur (shr cur 8))
+          (set! i (+ i 1))))
+      (return (+ pos n)))
+
+    ;; Audits BootHandoff + B.13 Secret Page (out[0] carries scrub_ok | crb_ret<<1 on input) and
+    ;; formats the exact COM1 status line into out[0..len), returning byte count (<= 224).
+    (def s1_kernel_format_status ((h (slice u8)) (sp (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len h) 80) (< (len sp) 40) (< (len out) 256)) (return 0))
+      (let* ((fl_in i64 (load-u64 out 0))
+             (scrub_ok i64 (bit-and fl_in 1))
+             (crb_ret i64 (bit-and (shr fl_in 1) 1))
+             (hlen i64 (load-u32 h 4))
+             (hchk i64 (if (= hlen 80) (call-leaf s1_handoff_b13_check h) 0))
+             (schk i64 (call-leaf s1_secret_page_b13_check sp))
+             (ho_ok i64 (if (and (= hchk 1) (= schk 1)) 1 0))
+             (choice i64 (load-u64 h 8))
+             (peak i64 (load-u64 h 48))
+             (pcr12 i64 (bit-and (load-u64 h 56) 1))
+             (mirror i64 (load-u64 h 64))
+             (m5_tag i64 (load-u64 h 72))
+             (ok i64 (if (and (!= scrub_ok 0) (!= crb_ret 0) (!= ho_ok 0) (!= pcr12 0)
+                              (u>= peak 131072) (u<= peak 458752)) 1 0))
+             (p i64 0))
+        ;; "BPK_KVM_STAGE1 status="
+        (set! p (call-leaf s1_fmt_w out p 6867239888531181634 8))
+        (set! p (call-leaf s1_fmt_w out p 8295684687234421843 8))
+        (set! p (call-leaf s1_fmt_w out p 67566101094772 6))
+        ;; "OK" or "FAIL"
+        (if (!= ok 0)
+          (set! p (call-leaf s1_fmt_w out p 19279 2))
+          (set! p (call-leaf s1_fmt_w out p 1279869254 4)))
+        ;; " mirror=" + mirror
+        (set! p (call-leaf s1_fmt_w out p 4427723920995085600 8))
+        (set! p (call-leaf s1_fmt_u64 out p mirror))
+        ;; " choice=" + choice
+        (set! p (call-leaf s1_fmt_w out p 4424051513453208352 8))
+        (set! p (call-leaf s1_fmt_u64 out p choice))
+        ;; " peak_mem=" + peak
+        (set! p (call-leaf s1_fmt_w out p 7308602685092360224 8))
+        (set! p (call-leaf s1_fmt_w out p 15725 2))
+        (set! p (call-leaf s1_fmt_u64 out p peak))
+        ;; " pcr12_closed=" + pcr12
+        (set! p (call-leaf s1_fmt_w out p 7160497120496283680 8))
+        (set! p (call-leaf s1_fmt_w out p 67501408087916 6))
+        (set! p (call-leaf s1_fmt_u64 out p pcr12))
+        ;; " crb_retired=" + crb_ret
+        (set! p (call-leaf s1_fmt_w out p 8387235635046540064 8))
+        (set! p (call-leaf s1_fmt_w out p 263677375081 5))
+        (set! p (call-leaf s1_fmt_u64 out p crb_ret))
+        ;; " scrub_ok=" + scrub_ok
+        (set! p (call-leaf s1_fmt_w out p 8025241317567329056 8))
+        (set! p (call-leaf s1_fmt_w out p 15723 2))
+        (set! p (call-leaf s1_fmt_u64 out p scrub_ok))
+        ;; " handoff_ok=" + ho_ok
+        (set! p (call-leaf s1_fmt_w out p 7378707516632426528 8))
+        (set! p (call-leaf s1_fmt_w out p 1030451039 4))
+        (set! p (call-leaf s1_fmt_u64 out p ho_ok))
+        ;; Optional " m5_k8_ok=1" or " m5_k9_ok=1"
+        (if (or (= m5_tag 1) (= m5_tag 2))
+          (progn
+            (set! p (call-leaf s1_fmt_w out p (if (= m5_tag 1) 8025195094807506208 8025196194319133984) 8))
+            (set! p (call-leaf s1_fmt_w out p 3226987 3))))
+        (put! out p 10)
+        (return (+ p 1))))))
+
+;; Guest workspace, phase orchestration, handoff build, and peak/zero/salt leaves (<= 150 LOC def).
+(def xa-bpk-s1-guest-ho-ops-src ()
+  '(;; Paints untouched Stage-1 stack bytes stk[0..limit) with 0xA5, allocates & zeroes 83328 B
+    ;; workspace inside arena[0..131072), stages 16 KiB manifest + 64 KiB chunk, and checks CRC32C.
+    ;; Layout in arena: [0..512) scratch/cmd, [512..1032) rsp+rlen, [1032..1136) tpm_st,
+    ;; [1136..1200) meta, [1200..1328) m5_mut, [1328..17712) manifest, [17712..83248) chunk.
+    ;; Returns 83328 (arena peak bytes) on success, -1 on short slice, -2 on CRC failure.
+    (def s1_guest_init_workspace ((arena (slice u8 mut)) (stk (slice u8 mut)) (limit i64)) -> i64
+      (if (< (len arena) 131072) (return -1))
+      (let ((n i64 (len stk)) (lim i64 limit) (i i64 0))
+        (if (> lim n) (set! lim n))
+        (while (< i lim) (put! stk i 165) (set! i (+ i 1))))
+      (let ((z i64 0))
+        (while (< z 83328) (put-u64! arena z 0) (set! z (+ z 8))))
+      (let ((i i64 0))
+        (while (< i 16384) (put! arena (+ 1328 i) (bit-and i 255)) (set! i (+ i 1))))
+      (let ((j i64 0))
+        (while (< j 65536) (put! arena (+ 17712 j) (bit-and (* j 131) 255)) (set! j (+ j 1))))
+      (if (< (call-leaf s1_crc32c arena 83248) 0) (return -2))
+      (return 83328))
+
+    ;; Packs Root-6 choice_args from winning AOSC record at bm[0..256) (mirror 1=0, 2=128) and runs
+    ;; s1_ba_slot_choice + Phase 0 TPM CRB MMIO + Root 3 release admit.
+    ;; Writes choice into arena[1144]; returns 0 ok, -10 HALT, -8 DENY_ROLLBACK, or -1..-7 TPM error.
+    (def s1_guest_choice_and_phase0 ((crb (slice u8 mut)) (arena (slice u8 mut)) (bm (slice u8))) -> i64
+      (if (or (< (len crb) 4096) (< (len arena) 1200) (< (len bm) 428)) (return -1))
+      (let* ((mirror i64 (load-u64 arena 1136))
+             (woff i64 (if (= mirror 1) 0 128)))
+        (put-u64! arena 0 (load-u32 bm 412))
+        (put-u64! arena 8 (at bm (+ woff 24)))
+        (put-u64! arena 16 (at bm (+ woff 25)))
+        (put-u64! arena 24 (at bm (+ woff 26)))
+        (put-u64! arena 32 1)
+        (put-u64! arena 40 (at bm (+ woff 27)))
+        (put-u64! arena 48 (at bm (+ woff 28)))
+        (put-u64! arena 56 1)
+        (put-u64! arena 64 0)
+        (put-u64! arena 72 1)
+        (put-u64! arena 80 1)
+        (let ((choice i64 (call-leaf s1_ba_slot_choice arena)))
+          (if (or (< choice 0) (> choice 3))
+            (let ((_r i64 (call-leaf s1_crb_retire crb)))
+              (return -10)))
+          (put-u64! arena 1144 choice)
+          (let ((trc i64 (call-leaf s1_run_tpm_phase crb arena)))
+            (if (!= trc 0) (return trc))
+            (let ((nv_floor i64 (load-u64 arena 1128)) (i i64 0))
+              (if (< nv_floor 0) (return -1))
+              (while (< i 144)
+                (put-u64! arena i (load-u64 bm (+ 256 i)))
+                (set! i (+ i 8)))
+              (put-u64! arena 80 nv_floor)
+              (if (!= (call-leaf s1_ba_release_admit arena) 1)
+                (let ((_r i64 (call-leaf s1_crb_retire crb)))
+                  (return -8)))
+              (return 0))))))
+
+    ;; Runs TPM Phase 1 (GetRandom + SPINE-9(n) retire + PCR12 close/verify), poisons 64 KiB
+    ;; secret-salt scratch with 0xDEADBEEFCAFEBABE, and retires CRB MMIO with readback check.
+    ;; Returns 0 ok, -9 CRB_RETIRE_FAIL, or -1..-7 on TPM error.
+    (def s1_guest_phase1_retire ((crb (slice u8 mut)) (arena (slice u8 mut)) (salt (slice u8 mut))) -> i64
+      (if (or (< (len crb) 4096) (< (len arena) 1200)) (return -1))
+      (let ((trc i64 (call-leaf s1_run_tpm_phase crb arena)))
+        (if (!= trc 0) (return trc))
+        (let ((_p i64 (call-leaf s1_poison_salt salt)))
+          (if (!= (call-leaf s1_crb_retire crb) 1) (return -9))
+          (return 0))))
+
+    ;; Builds B.13 Secret Page at sp[0..4096), BootHandoff at h[0..80), and SPINE-9 allowlist in arena[0..80),
+    ;; validates handoff + allowlist, and writes sp_len into arena[1160].
+    ;; arena[1136..1200) holds meta[0..8]: mirror, choice, m5_tag, sp_len_out, kernel_entry,
+    ;; boot_count, (mode_u32 | tamper_ho<<32 | tamper_dup<<33), m5_test_mode_u32.
+    ;; Returns 0 ok, -1 M5 bad mode/choice, -2 allowlist overlap, -3 handoff invalid.
+    (def s1_guest_build_all_ho ((h (slice u8 mut)) (sp (slice u8 mut)) (arena (slice u8 mut))) -> i64
+      (if (or (!= (len h) 80) (< (len sp) 4096) (< (len arena) 1200)) (return -3))
+      (let* ((mirror i64 (load-u64 arena 1136))
+             (choice i64 (load-u64 arena 1144))
+             (m5_tag i64 (load-u64 arena 1152))
+             (kentry i64 (load-u64 arena 1168))
+             (bcnt i64 (load-u64 arena 1176))
+             (mword i64 (load-u64 arena 1184))
+             (mode i64 (bit-and mword 4294967295))
+             (t_ho i64 (bit-and (shr mword 32) 1))
+             (t_dup i64 (bit-and (shr mword 33) 1))
+             (m5_mode i64 (bit-and (load-u64 arena 1192) 4294967295)))
+        (let ((i i64 0))
+          (while (< i 4096) (put-u64! sp i 0) (set! i (+ i 8))))
+        (put-u32! sp 0 (if (!= t_dup 0) 2 1))
+        (put-u32! sp 4 1)
+        (if (!= t_dup 0) (put-u32! sp 40 1))
+        (let ((k i64 0))
+          (while (< k 32)
+            (let ((b i64 (at arena (+ 1064 k))))
+              (put! sp (+ 8 k) b)
+              (if (!= t_dup 0) (put! sp (+ 44 k) b)))
+            (set! k (+ k 1))))
+        (put-u64! arena 1160 (if (!= t_dup 0) 76 40))
+        (let ((z i64 0))
+          (while (< z 80) (put-u64! h z 0) (set! z (+ z 8))))
         (put-u32! h 0 (if (!= t_ho 0) 99 1))
         (put-u32! h 4 80)
         (put-u64! h 8 choice)
@@ -562,43 +757,18 @@
             (put-u64! h 8 0)
             (if (!= (call-leaf s1_handoff_b13_check h) 0) (return -1))
             (put-u64! h 8 choice)))
-        (put-u64! atbl 0 327680)  (put-u64! atbl 8 262144)
-        (put-u64! atbl 16 1048576) (put-u64! atbl 24 524288)
-        (put-u64! atbl 32 1581056) (put-u64! atbl 40 57344)
-        (put-u64! atbl 48 1572864) (put-u64! atbl 56 4096)
-        (put-u64! atbl 64 1576960) (put-u64! atbl 72 4096)
-        (if (!= (call-leaf s1_scrub_allowlist_ok atbl) 1) (return -2))
+        (put-u64! arena 0 327680)   (put-u64! arena 8 262144)
+        (put-u64! arena 16 1048576) (put-u64! arena 24 524288)
+        (put-u64! arena 32 1581056) (put-u64! arena 40 57344)
+        (put-u64! arena 48 1572864) (put-u64! arena 56 4096)
+        (put-u64! arena 64 1576960) (put-u64! arena 72 4096)
+        (if (!= (call-leaf s1_scrub_allowlist_ok arena) 1) (return -2))
         (if (!= (call-leaf s1_handoff_b13_check h) 1) (return -3))
-        (return 0)))
+        (return 0)))))
 
-    ;; Kernel-entry audit: verifies B.13 handoff + secret page (out[0] carries scrub_ok | crb_retired<<1)
-    ;; and unpacks [all_ok, mirror, choice, peak_mem, pcr12_closed, handoff_ok, m5_tag] into out[0..56).
-    (def s1_kernel_audit_handoff ((h (slice u8)) (sp (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len h) 80) (< (len sp) 40) (< (len out) 56)) (return 0))
-      (let* ((fl_in i64 (load-u64 out 0))
-             (scrub_ok i64 (bit-and fl_in 1))
-             (crb_ret i64 (bit-and (shr fl_in 1) 1))
-             (hlen i64 (load-u32 h 4))
-             (hchk i64 (if (= hlen 80) (call-leaf s1_handoff_b13_check h) 0))
-             (schk i64 (call-leaf s1_secret_page_b13_check sp))
-             (ho_ok i64 (if (and (= hchk 1) (= schk 1)) 1 0))
-             (choice i64 (load-u64 h 8))
-             (peak i64 (load-u64 h 48))
-             (pcr12 i64 (bit-and (load-u64 h 56) 1))
-             (mirror i64 (load-u64 h 64))
-             (m5_tag i64 (load-u64 h 72))
-             (all_ok i64 (if (and (!= scrub_ok 0) (!= crb_ret 0) (!= ho_ok 0) (!= pcr12 0)
-                                  (u>= peak 131072) (u<= peak 458752)) 1 0)))
-        (put-u64! out 0 all_ok)
-        (put-u64! out 8 mirror)
-        (put-u64! out 16 choice)
-        (put-u64! out 24 peak)
-        (put-u64! out 32 pcr12)
-        (put-u64! out 40 ho_ok)
-        (put-u64! out 48 m5_tag)
-        (return all_ok)))
-
-    ;; Scans Stage-1 0xA5-painted stack [0..limit) for first touched byte, computes total peak_working_mem,
+;; Guest peak-memory, volatile zero-audit, and salt-poisoning leaves (<= 150 LOC def).
+(def xa-bpk-s1-guest-mem-src ()
+  '(;; Scans Stage-1 0xA5-painted stack [0..limit) for first touched byte, computes total peak_working_mem,
     ;; writes it to h[48..56), and returns 1 iff <= 458752 B (else 0).
     (def s1_sample_peak_mem ((stk (slice u8)) (h (slice u8 mut)) (base_used i64)) -> i64
       (if (< (len h) 80) (return 0))
@@ -612,23 +782,6 @@
         (let ((tot i64 (+ base_used sp)))
           (put-u64! h 48 tot)
           (return (if (u<= tot 458752) 1 0)))))
-
-    ;; Aligns allocation request n to 16 B inside S1_ARENA [0x61000..0x81000), updates state[cur,peak],
-    ;; zeroes allocated slice in arena, and returns byte offset (>= 0) or -1 on OOM.
-    (def s1_arena_bump ((arena (slice u8 mut)) (st (slice u8 mut)) (n i64)) -> i64
-      (if (or (< (len arena) 131072) (< (len st) 16) (<= n 0)) (return -1))
-      (let* ((al i64 (bit-and (+ n 15) -16))
-             (cur i64 (load-u64 st 0))
-             (pk i64 (load-u64 st 8))
-             (nxt i64 (+ cur al)))
-        (if (> nxt 131072) (return -1))
-        (put-u64! st 0 nxt)
-        (if (> nxt pk) (put-u64! st 8 nxt))
-        (let ((i i64 cur))
-          (while (< i nxt)
-            (put-u64! arena i 0)
-            (set! i (+ i 8))))
-        (return cur)))
 
     ;; Returns 1 iff every 64-bit word in buf[0..len) is 0 (using volatile mmio-load-u64 reads), else 0.
     (def s1_is_zero_u64 ((buf (slice u8))) -> i64
@@ -644,12 +797,29 @@
         (while (<= (+ i 8) n)
           (put-u64! salt i -2401053089206453570)
           (set! i (+ i 8)))
+        (return 0)))
+
+    ;; Copies min(len(dst), len(src)) bytes from src into private Stage-1 RAM dst (BootMedia snapshot).
+    (def s1_copy_u8 ((dst (slice u8 mut)) (src (slice u8))) -> i64
+      (let ((n i64 (if (< (len dst) (len src)) (len dst) (len src))) (i i64 0))
+        (while (< i n)
+          (put! dst i (at src i))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Zeroes len(buf) bytes in 8-byte words (used to zero the full 256 B handoff prefix before build).
+    (def s1_zero_u64 ((buf (slice u8 mut))) -> i64
+      (let ((n i64 (len buf)) (i i64 0))
+        (while (<= (+ i 8) n)
+          (put-u64! buf i 0)
+          (set! i (+ i 8)))
         (return 0)))))
 
 ;; Combines the 13 core K10 leaves with guest TPM/boot/handoff leaves for live KVM builds.
 (def xa-bpk-s1-all-src ()
-  (append (xa-bpk-s1-mod-src) (xa-bpk-s1-guest-tpm-src)
-          (xa-bpk-s1-guest-boot-src) (xa-bpk-s1-guest-ho-src)))
+  (append (xa-bpk-s1-mod-src) (xa-bpk-s1-guest-tpm-src) (xa-bpk-s1-guest-tpm-fsm-src)
+          (xa-bpk-s1-guest-boot-src) (xa-bpk-s1-guest-ho-src)
+          (xa-bpk-s1-guest-ho-ops-src) (xa-bpk-s1-guest-mem-src)))
 
 (def xa-bpk-s1-names (routines acc)
   (if (null routines) (reverse acc)
@@ -665,9 +835,11 @@
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
 ;; Lowers, AIR-verifies, optimizes, and emits x86-64 machine code + assembler wrapper + MIR dump.
+;; Note: xa-os-il-mod inlining is intentionally omitted on the combined 26-leaf guest blob so shared
+;; helpers (s1_be32_at, s1_crb_exec, s1_fmt_w) stay compact well inside the 16 KiB K10 leaf budget.
 (def xa-bpk-s1-emit (raw wrapper dump) !fs-rw
   (let* ((routines (xa-air-rt-s-expand-mod (xa-bpk-s1-all-src)))
-         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-s-lower-and-verify routines "x86-64"))))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
          (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))

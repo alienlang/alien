@@ -29,15 +29,6 @@
 
 #define A64_AOSKBLK1_SECTOR_BYTES  4096U
 
-static inline void *u_memset(void *dst, int c, size_t n) {
-  uint8_t *d = (uint8_t *)dst;
-  uint8_t v = (uint8_t)c;
-  for (size_t i = 0U; i < n; i++) {
-    d[i] = v;
-  }
-  return dst;
-}
-
 #ifdef A64_USER_UNIT_TEST
 extern int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                  uint64_t a3, uint64_t a4, uint64_t a5,
@@ -59,12 +50,10 @@ static inline int64_t a64_svc6_x2(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
   register uint64_t x4 __asm__("x4") = a4;
   register uint64_t x5 __asm__("x5") = a5;
   register uint64_t x8 __asm__("x8") = nr;
-  __asm__ volatile(
-    "svc #0"
-    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x8)
-    :
-    : "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "memory"
-  );
+  __asm__ volatile("svc #0"
+                   : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x8)
+                   :
+                   : "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "memory");
   if (out_x1 != NULL) {
     *out_x1 = x1;
   }
