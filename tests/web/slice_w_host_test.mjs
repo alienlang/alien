@@ -261,19 +261,13 @@ test("golden: contract 1.0 + profiles", () => {
 test("golden: every frozen id", () => {
   for (const grp of Object.values(J.frozen_ids)) for (const [k, v] of Object.entries(grp)) { eq(amId(k), v, k); golden++; }
 });
-test("golden: 91-entry Q16 cos table + symmetry", () => {
-  eq(J.cos_q16_quarter_wave_91.length, 91);
-  J.cos_q16_quarter_wave_91.forEach((v, k) => { eq(P.COS_Q16[k], v, "cos " + k); eq(Math.round(Math.cos((k * Math.PI) / 180) * 65536), v); golden++; });
-  for (let k = 0; k < 360; k++) {
-    ok(Math.abs(P.cosDeg(k) - Math.cos((k * Math.PI) / 180) * 65536) <= 0.5 + 1e-9, "cosDeg " + k);
-    ok(Math.abs(P.sinDeg(k) - Math.sin((k * Math.PI) / 180) * 65536) <= 0.5 + 1e-9, "sinDeg " + k);
-  }
-});
-test("golden: T*R*S point (140.000, 12.679) + inverse + CSS order", () => {
+test("golden: T*R*S inverse + CSS order (forward TRS & Q16/pinch verified in am_web_ref_test.aln)", () => {
   const t = J.trs_golden_point;
-  const [x, y] = P.trsMap(t.frame_w_pt, t.frame_h_pt, t.tx_q4, t.ty_q4, t.rot_q4, t.scale_q8, t.local_x_pt, t.local_y_pt);
-  ok(Math.abs(x - t.expected_x_pt) <= t.epsilon_pt && Math.abs(y - t.expected_y_pt) <= t.epsilon_pt, `got ${x},${y}`);
-  const [u, v] = P.trsInvert(t.frame_w_pt, t.frame_h_pt, t.tx_q4, t.ty_q4, t.rot_q4, t.scale_q8, x, y);
+  const rad = (t.rot_q4 / 16) * Math.PI / 180, s = t.scale_q8 / 256;
+  const dx = (t.local_x_pt - t.frame_w_pt / 2) * s, dy = (t.local_y_pt - t.frame_h_pt / 2) * s;
+  const gx = t.frame_w_pt / 2 + t.tx_q4 / 16 + dx * Math.cos(rad) - dy * Math.sin(rad);
+  const gy = t.frame_h_pt / 2 + t.ty_q4 / 16 + dx * Math.sin(rad) + dy * Math.cos(rad);
+  const [u, v] = P.trsInvert(t.frame_w_pt, t.frame_h_pt, t.tx_q4, t.ty_q4, t.rot_q4, t.scale_q8, gx, gy);
   ok(Math.abs(u - t.local_x_pt) < 1e-9 && Math.abs(v - t.local_y_pt) < 1e-9, "inverse");
   eq(P.cssTransform(t.tx_q4, t.ty_q4, t.rot_q4, t.scale_q8), "translate3d(30px, -20px, 0) rotate(30deg) scale(2)");
   golden++;
@@ -283,14 +277,6 @@ test("golden: rgba signed i32 renders as the same CSS color", async () => {
     const tree = ambp(1, 1, 1, [OP.create(1, 0), OP.root(1), OP.i32(1, 1, c.expected_i32), OP.frame(1, 0, 0, 16, 16)]);
     const r = await booted({ tree });
     eq(r.host.rec.els.get(1).el.style.backgroundColor, `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a / 255})`, "rgba " + c.expected_i32);
-    golden++;
-  }
-});
-test("golden: 13 pinch-translate-delta vectors bit-exact", () => {
-  eq(J.pinch_translate_delta_vectors.length, 13);
-  for (const v of J.pinch_translate_delta_vectors) {
-    const i = v.input, r = P.pinchTranslateDelta(i.t0x, i.t0y, i.s0, i.rot0, i.scale_q8, i.min_s_q8, i.max_s_q8, i.f0x, i.f0y, i.dfx, i.dfy, i.w_q4, i.h_q4);
-    for (const k of Object.keys(v.expected)) eq(r[k], v.expected[k], `${v.name}.${k}`);
     golden++;
   }
 });

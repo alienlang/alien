@@ -1,0 +1,380 @@
+#!/usr/bin/env alien-run
+;;; tests/game/test_games_wasm_e2e.aln -- Pure-Alien E2E orchestrator & assertion suite for all 9 AlienGames
+;;; Wasm32 titles, cross-ISA x86-64 == Wasm32 lockstep, Section 5.1 hot-reload/probation/rollback, rollback netcode
+;;; convergence + 100k fuzzer, audio DSP/Worklet, AlienGameStore, Canvas2D/Z-order, Ed25519 AGMP1 stream,
+;;; and HTML <script type="module"> VM scenarios.
+;;; Drives thin Node V8 shims: tests/web/games_wasm_shim.mjs and tests/web/games_html_vm_shim.mjs.
+
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Fail loudly when an E2E assertion fails.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Check that string needle appears in JSON string vector xs.
+(def- vec-has-str ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((equal (str (at xs i)) needle) t)
+    (t (vec-has-str xs needle (fx+ i 1)))))
+
+;; Verify all 13 required canonical Wasm32 exports exist on the compiled game module.
+(def- check-canonical-exports ((exps (vec any)) (reqs (list str))) -> bool
+  (if (null reqs)
+    t
+    (progn
+      (chk (vec-has-str exps (car reqs) 0) (cat "missing canonical Wasm32 export: " (car reqs)))
+      (check-canonical-exports exps (cdr reqs)))))
+
+;; Verify every boolean in a JSON vector is true.
+(def- check-all-true ((xs (vec any)) (i i64) (label str)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk (eq (at xs i) (j/json-true)) (cat label " idx=" (str i) " failed"))
+      (check-all-true xs (fx+ i 1) label))))
+
+;; Run games_wasm_shim.mjs on JSON command payload and return decoded JSON result vector.
+(def- run-shim ((node-bin str) (payload str)) -> (vec any) !exec
+  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/games_wasm_shim.mjs") payload))
+         (_ (chk (fx= (at rr 0) 0) (cat "games_wasm_shim exited " (str (at rr 0)) ": " (at rr 2))))
+         (dec (j/decode (at rr 1))))
+    (chk (eq (car dec) 'ok) "games_wasm_shim returned invalid JSON")
+    (cdr dec)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Hot-reload, 120-tick probation, rollback, R14-3/R15-1/R15-2 verification
+;; ---------------------------------------------------------------------------
+
+;; Run and assert all Section 5.1 hot-reload, probation, coalescing, rollback, and livec boundary invariants.
+(def- run-hotreload-suite ((node-bin str)) -> bool (!io !exec)
+  (let* ((payload "[{\"op\":\"hotreload\",\"game\":\"build/games/saucer_breaker.wasm\",\"livec\":\"build/games-site/assets/alien_games_livec.wasm\"}]")
+         (r (at (run-shim node-bin payload) 0)))
+    (chk (fx= (j/jget-int r "livecInit" 0) 1) "livec.init() must return version 1")
+    (chk (j/jget-bool r "mutOk" nil) "hotreload AGMP mutator compiled")
+    (chk (and (fx> (j/jget-int r "mutLen" 0) 100) (fx< (j/jget-int r "mutLen" 99999) 8192)) "mutator Wasm size")
+    (chk (fx= (j/jget-int r "mutAudit" -1) 0) "mutator passed independent audit")
+    (chk (fx= (j/jget-int r "agovLen" 0) 608) "AGOV 528 + 48 spawn + 32 fx = 608 B")
+    (chk (fx= (j/jget-int r "mutGen" 0) 42) "game adopted live AGMP gen 42")
+    (chk (and (fx= (j/jget-int r "hugeCode" 0) -4) (equal (j/jget-str r "hugeState" "") "running")) "R14-3 >2 MiB reject")
+    (chk (and (fx= (j/jget-int r "capCode" 0) -4) (equal (j/jget-str r "capState" "") "running")) "R14-3 >16 MiB cache cap")
+    (chk (and (not (j/jget-bool r "snapFailOk" t)) (equal (j/jget-str r "snapFailState" "") "running")
+              (equal (j/jget-str r "snapFailCid" "") "sb-v1") (j/jget-bool r "snapFailTickSame" nil))
+         "R15-1 pre-swap snapshot failure keeps old running")
+    (chk (and (j/jget-bool r "swapOk" nil) (equal (j/jget-str r "postSwapState" "") "probation")
+              (equal (j/jget-str r "postSwapCid" "") "sb-v2")
+              (j/jget-bool r "qCoalesced" nil)
+              (j/jget-bool r "probAllFrames" nil)
+              (equal (j/jget-str r "afterProbCid" "") "sb-v4")
+              (equal (j/jget-str r "afterProbState" "") "probation"))
+         "120-tick probation commit + single pendingCandidate coalescing")
+    (chk (and (j/jget-bool r "rbOk" nil) (equal (j/jget-str r "rbState" "") "running")
+              (equal (j/jget-str r "rbCid" "") "sb-v2") (fx= (j/jget-int r "rbCount" 0) 1)
+              (j/jget-bool r "rbLogRewound" nil) (j/jget-bool r "rbV4Evicted" nil))
+         "probation fault automatic rollback + replay rewind + cache eviction")
+    (chk (and (j/jget-bool r "cpCursorPos" nil) (fx= (j/jget-int r "cpTrimCursor" -1) 0)
+              (fx>= (j/jget-int r "cpV2Ref" 0) 2))
+         "R15-2 replay ring trim re-anchors checkpoint cursor and preserves refCount")
+    (chk (and (fx= (j/jget-int r "oversizeCode" 0) -4) (fx= (j/jget-int r "tinyMemCode" 0) -7)
+              (fx= (j/jget-int r "shortAgovCode" 0) -7) (fx= (j/jget-int r "badMagicCode" 0) -7))
+         "AgmpLiveEngine oversize/tiny-mem/short-AGOV/bad-magic fail-closed")
+    (chk (and (j/jget-bool r "probTelOk" nil) (j/jget-bool r "probSnapOk" nil)
+              (fx= (j/jget-int r "colCode" 0) -2) (j/jget-bool r "regReverted" nil))
+         "probation telemetry/snapshot/execCid-collision/tick-regression rollback")
+    (chk (and (j/jget-bool r "jumpStillProb" nil) (j/jget-bool r "wrapStillProb" nil)
+              (j/jget-bool r "wrapReverted" nil))
+         "probation tick-jump and wraparound defenses")
+    (chk (and (j/jget-bool r "backTickKeptCp" nil) (j/jget-bool r "runFaultRestoredParams" nil)
+              (j/jget-bool r "badQuadRej" nil) (j/jget-bool r "badRingRej" nil)
+              (j/jget-bool r "revertCatchHalted" nil) (j/jget-bool r "hostCacheZero" nil)
+              (j/jget-bool r "bootCpOk" nil))
+         "steady backward tick, negative AGDL, fatal revert catch, boot checkpoint params")
+    (print "[PASS] hotreload: AGMP livec + 120-tick probation + coalescing + rollback + R14-3/R15-1/R15-2 + boundary pins")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. All 9 Wasm32 games determinism, restore, presets, ghost racing, cross-ISA
+;; ---------------------------------------------------------------------------
+
+;; Run native x86-64 tests/game/test_cross_isa_lockstep.aln and extract (pr-hash . h3-hash).
+(def- run-native-xisa-hashes () -> (pair str str) (!fs !fs-ro !exec !try)
+  (sh/with-temp-dir "ag-xisa"
+    (lambda ((tmp str)) -> (pair str str)
+      (write-file (cat tmp "/test_cross_isa_lockstep.aln") (read-file "tests/game/test_cross_isa_lockstep.aln"))
+      (write-file (cat tmp "/plasma_rift.aln") (read-file "examples/games/plasma_rift/plasma_rift.aln"))
+      (write-file (cat tmp "/hyperion_3d.aln") (read-file "examples/games/hyperion_3d/hyperion_3d.aln"))
+      (let* ((rr (sh/exec-cmd (list "./build/alien" "-O2" "--strict-types" "--lib-dir" "lib"
+                                    "--file" (cat tmp "/test_cross_isa_lockstep.aln") "--run" "xa-cli-main") ""))
+             (_ (chk (fx= (at rr 0) 0) (cat "native cross-ISA run failed: " (at rr 2))))
+             (out (at rr 1))
+             (p1 (string-find out "LOCKSTEP_PR=" 0))
+             (p2 (string-find out "LOCKSTEP_H3=" 0)))
+        (chk (and (fx>= p1 0) (fx>= p2 0)) (cat "missing LOCKSTEP_PR/H3 in native output: " out))
+        (cons (sub out (fx+ p1 12) (fx+ p1 20))
+              (sub out (fx+ p2 12) (fx+ p2 20)))))))
+
+;; Build JSON command batch verifying Games #1-#9, flagship ghost racing, Void Sentinel hotReload, Aether 600-tick, and cross-ISA.
+(def- build-games-batch () -> str
+  (let* ((lv "\"livec\":\"build/games-site/assets/alien_games_livec.wasm\"")
+         (nd-pre "[\"(progn (set-param 0 240.0) (set-param 1 0.65) (set-param 3 240.0) (set-param 7 2.0))\",\"(progn (set-param 0 920.0) (set-param 1 0.88) (set-param 9 0.90) (set-param 3 340.0))\",\"(let ((t (tel 0))) (progn (set-param 4 (* 240.0 (sin (* t 0.05)))) (set-param 12 220.0) (set-param 14 2.4)))\",\"(let ((t (tel 0))) (progn (set-param 5 0.14) (set-param 7 3.0) (if (> (sin (* t 0.14)) 0.96) (spawn 1 0 (+ 90.0 (* 180.0 (+ 0.5 (* 0.5 (sin t))))) 110.0 0.0 40.0 0.0) 0.0)))\",\"(progn (set-param 0 250.0) (set-param 1 0.85) (spawn 2 0 180.0 240.0 0.0 20.0 0.0))\"]")
+         (sg-pre "[\"(progn (set-param 3 16.0) (set-param 8 0.20) (set-param 9 250.0) (set-param 11 2.0))\",\"(progn (set-param 5 6.0) (set-param 6 76.0) (set-param 12 9.5) (set-param 3 12.0))\",\"(progn (set-param 7 280.0) (set-param 2 290.0) (set-param 4 640.0) (set-param 11 2.5))\",\"(let ((t (tel 0))) (progn (set-param 0 128.0) (set-param 10 10.0) (set-param 3 18.0) (set-param 5 4.0) (if (> (sin (* t 0.25)) 0.92) (spawn 2 0 (+ 20.0 (* 320.0 (+ 0.5 (* 0.5 (sin t))))) 34.0 0.0 0.0 0.0) 0.0)))\"]")
+         (kd-pre "[\"(progn (set-param 0 0.06) (set-param 7 2.0) (set-param 6 2.0))\",\"(progn (set-param 1 1.10) (set-param 4 24.0) (set-param 3 1.0))\",\"(progn (set-param 2 3.5) (set-param 3 0.9) (set-param 4 20.0) (set-param 8 2.5))\",\"(progn (set-param 10 2.0) (set-param 6 3.0) (spawn 2 0 5.0 8.0 0.0 0.0 0.0))\"]")
+         (td-pre "[\"(progn (set-param 0 6.5) (set-param 1 210.0) (set-param 4 5.0) (set-param 8 2.2))\",\"(progn (set-param 0 3.2) (set-param 1 330.0) (set-param 2 65.0) (set-param 15 2.4))\",\"(progn (set-param 0 4.5) (set-param 3 4.5) (set-param 5 24.0) (set-param 12 100.0))\",\"(progn (set-param 5 88.0) (set-param 7 40.0) (set-param 8 (+ 1.5 (* 0.8 (sin (* (tel 0) 0.1))))) (set-param 11 4.0))\"]")
+         (td-tap "{\"keysDown\":0,\"keysPressed\":0,\"ptrX\":144,\"ptrY\":258,\"ptrFlags\":1,\"vw\":360,\"vh\":640,\"touches\":[{\"id\":1,\"phase\":1,\"coalesced\":0,\"x\":144,\"y\":258}]}")
+         (lock-games (list "plasma_rift" "hyperion_3d" "aether_drift_3d" "void_sentinel_3d"
+                           "saucer_breaker" "nebula_drop" "swarm_gliese" "kepler_dash" "titan_defense"))
+         (lock-cmds (build-lock45-cmds lock-games (strbuf-new 1024))))
+    (cat "["
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games/saucer_breaker.wasm\",\"id\":\"saucer_breaker\",\"seed\":20261209,\"ticks\":300,\"pat\":\"sb300\",\"replay\":true,\"sbCoreChecks\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games/nebula_drop.wasm\",\"id\":\"nebula_drop\",\"ticks\":240,\"pat\":\"nd240\",\"restoreTicks\":60,\"restorePat\":\"nd60\"," lv ",\"presets\":" nd-pre ",\"mutGen\":11},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games/swarm_gliese.wasm\",\"id\":\"swarm_gliese\",\"ticks\":180,\"pat\":\"sg180\",\"restoreTicks\":45,\"restorePat\":\"sg45\"," lv ",\"presets\":" sg-pre ",\"mutGen\":21},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games/kepler_dash.wasm\",\"id\":\"kepler_dash\",\"ticks\":150,\"pat\":\"kd150\",\"restoreTicks\":30,\"restorePat\":\"kd30\"," lv ",\"presets\":" kd-pre ",\"mutGen\":31,\"bigTouch\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games/titan_defense.wasm\",\"id\":\"titan_defense\",\"ticks\":180,\"pat\":\"td180\",\"tap\":" td-tap ",\"restoreTicks\":60,\"rawSnapRestore\":true," lv ",\"presets\":" td-pre ",\"runEachPreset\":true,\"mutGen\":10},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\",\"id\":\"plasma_rift\",\"seed\":20261210,\"ticks\":120,\"pat\":\"flag120\",\"restoreTicks\":1,\"ghost\":true,\"countOps\":true,\"setParamMax\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\",\"id\":\"hyperion_3d\",\"seed\":20263000,\"ticks\":120,\"pat\":\"flag120\",\"restoreTicks\":1,\"ghost\":true,\"countOps\":true,\"setParamMax\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/void_sentinel_3d/void_sentinel_3d.wasm\",\"id\":\"void_sentinel_3d\",\"seed\":90210,\"ticks\":15,\"pat\":\"vs15\",\"vsHotReload\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/aether_drift_3d/aether_drift_3d.wasm\",\"id\":\"aether_drift_3d\",\"seed\":2049,\"ticks\":0,\"pat\":\"td180\"," lv ",\"presets\":[\"(progn (set-param 0 1.75) (set-param 2 1.4))\"],\"mutGen\":1,\"aether600\":true},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\",\"id\":\"plasma_rift\",\"seed\":20261211,\"ticks\":60,\"pat\":\"xisa60\"},"
+         "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\",\"id\":\"hyperion_3d\",\"seed\":20261211,\"ticks\":60,\"pat\":\"xisa60\"}"
+         lock-cmds "]")))
+
+;; Append 45-tick lockstep verify_game commands for all 9 site games.
+(def- build-lock45-cmds ((gs (list str)) (sb !strbuf)) -> str
+  (if (null gs)
+    (strbuf-to-str sb)
+    (let* ((id (car gs))
+           (c-ops (if (equal id "void_sentinel_3d") ",\"countOps\":true" ""))
+           (cmd (cat ",{\"op\":\"verify_game\",\"wasm\":\"build/games-site/" id "/" id ".wasm\",\"id\":\"" id
+                     "\",\"seed\":133742,\"vw\":360,\"vh\":560,\"ticks\":45,\"pat\":\"lock45\"" c-ops "}")))
+      (build-lock45-cmds (cdr gs) (strbuf-push-str! sb cmd)))))
+
+;; Assert Saucer Breaker, Nebula Drop, Swarm of Gliese, Kepler Dash, Titan Defense, Flagship 2D/3D, Void Sentinel, Aether Drift, cross-ISA, and 9-game lockstep.
+(def- verify-all-games ((res (vec any)) (xisa (pair str str))) -> bool !io
+  (let* ((sb (at res 0)) (nd (at res 1)) (sg (at res 2)) (kd (at res 3)) (td (at res 4))
+         (pr (at res 5)) (h3 (at res 6)) (vs (at res 7)) (ad (at res 8))
+         (xpr (at res 9)) (xh3 (at res 10)))
+    ;; 1. Saucer Breaker 300-tick + 13 exports + -6 resize + AGOV/AGST + recovery cap
+    (chk (and (fx= (j/jget-int sb "imports" -1) 0) (equal (j/jget-str sb "id" "") "saucer_breaker")
+              (fx= (j/jget-int sb "abi" 0) 1) (fx= (j/jget-int sb "schemaLen" 0) 32)
+              (fx= (j/jget-int sb "fixedDt" 0) 16667) (equal (j/jget-str sb "state" "") "running")
+              (fx= (j/jget-int sb "bootCkptLen" 0) 1200) (j/jget-bool sb "bootEq" nil)
+              (j/jget-bool sb "validAgdl" nil) (j/jget-bool sb "frameEq" nil)
+              (fx= (j/jget-int sb "lastTick" 0) 300) (fx>= (j/jget-int sb "ckptTick" 0) 240)
+              (fx= (j/jget-int sb "replayLen" 0) 300))
+         "saucer_breaker 300-tick determinism + checkpoint")
+    (check-canonical-exports (j/jget-vec sb "exports" (vec))
+      (list "memory" "ag_abi_version" "ag_game_id" "ag_schema_hash" "ag_param_contract"
+            "ag_fixed_dt_us" "ag_last_needed" "ag_init" "ag_telemetry"
+            "ag_step" "ag_render" "ag_snapshot" "ag_restore"))
+    (chk (and (fx= (j/jget-int sb "rcSmall" 0) -6) (fx> (j/jget-int sb "need1" 0) 16)
+              (fx= (j/jget-int sb "need1" 0) (j/jget-int sb "need2" -1))
+              (j/jget-bool sb "setParam0" nil) (fx= (j/jget-int sb "tunedGen" 0) 1)
+              (fx= (j/jget-int sb "tunedSnapLen" 0) 1728) (fx= (j/jget-int sb "corruptRc" 0) -7)
+              (fx= (j/jget-int sb "goodRc" -1) 0) (j/jget-bool sb "recOk" nil)
+              (equal (j/jget-str sb "recState" "") "running") (fx= (j/jget-int sb "recCnt" 0) 1)
+              (equal (j/jget-str sb "haltedState" "") "halted") (j/jget-bool sb "fatalHit" nil)
+              (fx= (j/jget-int sb "cacheAfterDestroy" -1) 0))
+         "saucer_breaker -6 resize, AGOV/AGST, recovery cap, destroy")
+    ;; 2. Nebula Drop, Swarm of Gliese, Kepler Dash, Titan Defense
+    (chk (and (fx= (j/jget-int nd "imports" -1) 0) (equal (j/jget-str nd "id" "") "nebula_drop")
+              (fx> (j/jget-int nd "cmdCount" 0) 10) (j/jget-bool nd "snapEq" nil)
+              (fx= (j/jget-int nd "restoreRc" -1) 0) (j/jget-bool nd "restoreSnapEq" nil)
+              (f64> (f64 (at (j/jget-vec nd "tel" (vec)) 4)) 0.5)
+              (check-all-true (j/jget-vec nd "presetOk" (vec)) 0 "nd presets")
+              (fx= (j/jget-int nd "mutGen" 0) 11))
+         "nebula_drop determinism + restore + 5 presets")
+    (chk (and (fx= (j/jget-int sg "imports" -1) 0) (equal (j/jget-str sg "id" "") "swarm_gliese")
+              (fx> (j/jget-int sg "cmdCount" 0) 15) (j/jget-bool sg "snapEq" nil)
+              (fx= (j/jget-int sg "restoreRc" -1) 0) (j/jget-bool sg "restoreSnapEq" nil)
+              (f64> (f64 (at (j/jget-vec sg "tel" (vec)) 4)) 0.5)
+              (check-all-true (j/jget-vec sg "presetOk" (vec)) 0 "sg presets")
+              (fx= (j/jget-int sg "mutGen" 0) 21))
+         "swarm_gliese determinism + restore + 4 presets")
+    (chk (and (fx= (j/jget-int kd "imports" -1) 0) (equal (j/jget-str kd "id" "") "kepler_dash")
+              (fx> (j/jget-int kd "cmdCount" 0) 20) (j/jget-bool kd "snapEq" nil)
+              (fx= (j/jget-int kd "restoreRc" -1) 0) (j/jget-bool kd "restoreSnapEq" nil)
+              (check-all-true (j/jget-vec kd "presetOk" (vec)) 0 "kd presets")
+              (fx= (j/jget-int kd "mutGen" 0) 31)
+              (fx> (j/jget-int kd "bigTouchCmds" 0) 20) (fx= (j/jget-int kd "bigTouchRec" -1) 0)
+              (fx= (j/jget-int kd "bigTouchTick" -1) (fx+ (j/jget-int kd "mutTick" -99) 1)))
+         "kepler_dash determinism + restore + 4 presets + huge touch")
+    (chk (and (fx= (j/jget-int td "imports" -1) 0) (j/jget-bool td "frameEq" nil)
+              (fx> (j/jget-int td "rawSnapRc" 0) 0)
+              (fx= (j/jget-int td "restoreRc" -1) 0) (j/jget-bool td "restoreFrameEq" nil)
+              (check-all-true (j/jget-vec td "presetOk" (vec)) 0 "td presets"))
+         "titan_defense determinism + raw ag_snapshot/ag_restore + 4 presets")
+    ;; 3. Flagship 2D (Plasma Rift) + Flagship 3D (Hyperion 3D) + Void Sentinel + Aether Drift 600-tick
+    (chk (and (fx= (j/jget-int pr "imports" -1) 0) (equal (j/jget-str pr "id" "") "plasma_rift")
+              (j/jget-bool pr "frameEq" nil) (fx> (j/jget-int pr "snapLen" 0) 100)
+              (fx= (j/jget-int pr "restoreRc" -1) 0)
+              (j/jget-bool pr "restoreFrameEq" nil) (fx= (j/jget-int pr "ghostLen" 0) 120)
+              (fx= (j/jget-int pr "ghostSeed" 0) 20261210)
+              (j/jget-bool pr "ghostEq" nil) (j/jget-bool pr "setParamOk" nil)
+              (fx>= (j/jget-int pr "paramMutGen" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or pr "ops" nil) "counts" nil) "12" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or pr "ops" nil) "counts" nil) "5" 0) 12))
+         "plasma_rift flagship 2D + ghost racing + op5/op12")
+    (chk (and (fx= (j/jget-int h3 "imports" -1) 0) (equal (j/jget-str h3 "id" "") "hyperion_3d")
+              (j/jget-bool h3 "frameEq" nil) (fx> (j/jget-int h3 "snapLen" 0) 100)
+              (fx= (j/jget-int h3 "restoreRc" -1) 0)
+              (j/jget-bool h3 "restoreFrameEq" nil) (fx= (j/jget-int h3 "ghostLen" 0) 120)
+              (fx= (j/jget-int h3 "ghostSeed" 0) 20263000)
+              (j/jget-bool h3 "ghostEq" nil) (j/jget-bool h3 "setParamOk" nil)
+              (fx>= (j/jget-int h3 "paramMutGen" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or h3 "ops" nil) "counts" nil) "12" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or h3 "ops" nil) "counts" nil) "5" 0) 40))
+         "hyperion_3d flagship 3D + ghost racing + op5/op12")
+    (chk (and (f64> (f64 (at (j/jget-vec vs "tel" (vec)) 4)) 0.1)
+              (j/jget-bool vs "vsHrOk" nil) (fx= (j/jget-int vs "vsHrTick" 0) 16)
+              (j/jget-bool vs "vsRecOk" nil))
+         "void_sentinel_3d steer + fresh hotReload + fault recovery")
+    (let ((t600 (j/jget-vec ad "tel600" (vec))))
+      (chk (and (fx= (j/jget-int ad "tel0Len" 0) 64) (fx= (j/jget-int ad "mutGen" 0) 1)
+                (f64> (f64 (at t600 2)) 0.5) (f64> (f64 (at t600 3)) 3.5)
+                (f64= (f64 (at t600 6)) 1.0)
+                (fx> (j/jget-int ad "snap600Len" 0) 68)
+                (fx= (j/jget-int ad "restore600Rc" -1) 0))
+           "aether_drift_3d 64-slot AGMP v2 telemetry + 600-tick >=4 rings restore"))
+    ;; 4. Cross-ISA x86-64 == Wasm32 lockstep parity
+    (chk (equal (j/jget-str xpr "snapFnv" "") (car xisa))
+         (cat "cross-ISA plasma_rift mismatch: wasm=" (j/jget-str xpr "snapFnv" "") " x64=" (car xisa)))
+    (chk (equal (j/jget-str xh3 "snapFnv" "") (cdr xisa))
+         (cat "cross-ISA hyperion_3d mismatch: wasm=" (j/jget-str xh3 "snapFnv" "") " x64=" (cdr xisa)))
+    ;; 5. All 9 games 45-tick dual-instance lockstep + Void Sentinel Z-buffered 3D triangles
+    (verify-lock45-results res 11 0)
+    (print (cat "[PASS] 9-games-wasm: all 9 games 0-import determinism/restore/presets/ghost + cross-ISA x86-64==Wasm32 (pr="
+                (car xisa) ", h3=" (cdr xisa) ")"))
+    t))
+
+;; Verify 45-tick lockstep results at indices 11..19 (including Void Sentinel z16 >= 32 at index 14).
+(def- verify-lock45-results ((res (vec any)) (base i64) (k i64)) -> bool
+  (if (fx>= k 9)
+    t
+    (let ((r (at res (fx+ base k))))
+      (chk (and (fx> (j/jget-int r "snapLen" 0) 64) (j/jget-bool r "snapEq" nil))
+           (cat "9-game lockstep failed idx=" (str k)))
+      (if (fx= k 3)
+        (chk (fx>= (j/jget-int (get-or r "ops" nil) "z16" 0) 32) "void_sentinel_3d must emit >= 32 z16>0 tris")
+        t)
+      (verify-lock45-results res base (fx+ k 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Subsystems (Slab, Share, Canvas2D, Z-order, Audio, Store, Ed25519) & Rollback
+;; ---------------------------------------------------------------------------
+
+;; Verify host subsystems and rollback convergence + 100k packet fuzzer.
+(def- run-subsystems-and-rollback ((node-bin str)) -> bool (!io !exec)
+  (let* ((payload (cat "[{\"op\":\"subsystems\",\"sfx\":\"build/games-site/assets/adsp_game_sfx.unshared.wasm\","
+                       "\"livec\":\"build/games-site/assets/alien_games_livec.wasm\",\"sbWasm\":\"build/games/saucer_breaker.wasm\"},"
+                       "{\"op\":\"rollback\",\"games\":["
+                       "{\"id\":\"plasma_rift\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\"},"
+                       "{\"id\":\"hyperion_3d\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\"},"
+                       "{\"id\":\"void_sentinel_3d\",\"wasm\":\"build/games-site/void_sentinel_3d/void_sentinel_3d.wasm\"}]}]"))
+         (res (run-shim node-bin payload))
+         (sub (at res 0))
+         (rb (at res 1))
+         (au (get-or sub "audio" nil))
+         (dc (j/jget-vec au "dedupCounts" (vec)))
+         (wk (get-or sub "worklet" nil))
+         (st (get-or sub "store" nil))
+         (ed (get-or sub "ed25519" nil))
+         (fp (get-or sub "fpStats" nil))
+         (fm (j/jget-vec sub "fpMono" (vec)))
+         (zc (j/jget-vec sub "zColors" (vec))))
+    (chk (and (j/jget-bool sub "slabThrows" nil) (fx= (j/jget-int sub "overRc" 0) -7)
+              (j/jget-bool sub "overNull" nil) (fx= (j/jget-int sub "nanDt" 0) 16670)
+              (j/jget-bool sub "repRoundTrip" nil) (j/jget-bool sub "agmpRoundTrip" nil)
+              (j/jget-bool sub "titanAgmpRoundTrip" nil) (j/jget-bool sub "hyperionAgmpRoundTrip" nil)
+              (fx= (j/jget-int sub "badDraws" -1) 0) (fx<= (j/jget-int sub "starCap" 999) 256)
+              (equal (str (at zc 0)) "rgba(0,0,255,1.000)") (equal (str (at zc 1)) "rgba(255,0,0,1.000)")
+              (j/jget-bool sub "glSync" nil)
+              (fx= (j/jget-int fp "samples" 0) 64) (fx= (j/jget-int fp "dropped" 0) 4)
+              (not (f64< (j/jget-f64 fp "fps" 0.0) 55.0)) (not (f64< (j/jget-f64 fp "p99" 0.0) 24.0))
+              (fx= (int (at fm 0)) 0) (f64= (f64 (at fm 1)) 16.5)
+              (fx= (int (at fm 2)) 0) (fx= (int (at fm 3)) 1))
+         "SlabRegistry, share URLs, Canvas2D hardening/Z-order, CompositeRenderer, FramePacer")
+    (chk (and (fx= (j/jget-int au "maxFrames" 0) 128) (fx= (j/jget-int au "chOut" 0) 2)
+              (not (j/jget-bool au "unlockNull" t)) (fx>= (j/jget-int au "frames" 0) 128)
+              (j/jget-bool au "fin" nil) (f64> (j/jget-f64 au "peak" 0.0) 0.01)
+              (fx= (len dc) 6) (fx= (int (at dc 0)) 1) (fx= (int (at dc 1)) 1) (fx= (int (at dc 2)) 1)
+              (fx= (int (at dc 3)) 2) (fx= (int (at dc 4)) 3) (fx= (int (at dc 5)) 4)
+              (fx= (j/jget-int au "truncRc" -1) 0) (fx= (j/jget-int au "mutGen" 0) 3)
+              (j/jget-bool au "rbMusicEnabled" nil) (fx= (j/jget-int au "rbLastMutGen" 0) 1)
+              (j/jget-bool au "bad0" nil) (j/jget-bool au "badOob" nil))
+         "audio_rt synth64 DSP + step-by-step commit_seq dedup + WORLD_THEME align + rollback music/mutGen + bounds")
+    (chk (and (j/jget-bool wk "ready" nil) (j/jget-bool wk "gain0" nil) (j/jget-bool wk "silent" nil)
+              (j/jget-bool wk "shimmer" nil) (j/jget-bool wk "max0Ok" nil)
+              (fx= (j/jget-int wk "created" 0) 1) (j/jget-bool wk "muteOk" nil) (j/jget-bool wk "unmuteOk" nil))
+         "AudioWorklet processor + single-flight _initWorklet + mute/unmute sync")
+    (chk (and (equal (j/jget-str st "noLocksSel" "") "memory")
+              (j/jget-bool st "noLocksOpfs" nil) (not (j/jget-bool st "noLocksWebLocks" t))
+              (equal (j/jget-str st "open1" "") "localStorage")
+              (fx= (j/jget-int st "r0" 0) 100) (fx= (j/jget-int st "r1" 0) 1234) (fx= (j/jget-int st "runs1" 0) 2)
+              (equal (j/jget-str st "demoted" "") "memory") (fx= (j/jget-int st "rb1" 0) 1234)
+              (fx= (j/jget-int st "oth" 0) 777) (fx= (j/jget-int st "recORuns" 0) 4)
+              (j/jget-bool st "lsUnchanged" nil) (equal (j/jget-str st "opfsOpen" "") "opfs")
+              (not (j/jget-bool st "undefOk" t)) (equal (j/jget-str st "resOBack" "") "memory")
+              (j/jget-bool st "opfsAborted" nil) (equal (j/jget-str st "safeKey" "") "_")
+              (fx= (j/jget-int st "sanScore" 0) 42) (fx= (j/jget-int st "sanRuns" 0) 1))
+         "AlienGameStore OPFS probe + quota demotion + abort + corrupt sanitize")
+    (chk (and (j/jget-bool ed "ok1" nil) (fx= (j/jget-int ed "seq" 0) 2)
+              (equal (j/jget-str ed "repR" "") "replay-or-stale-seq")
+              (equal (j/jget-str ed "wsR" "") "session-id-mismatch")
+              (equal (j/jget-str ed "wgR" "") "game-id-mismatch")
+              (equal (j/jget-str ed "badR" "") "invalid-ed25519-signature")
+              (j/jget-bool ed "ok2" nil) (j/jget-bool ed "crOk" nil) (fx= (j/jget-int ed "mutGen" 0) 42))
+         "Ed25519 Agmp1StreamGate accept/reject + live Saucer Breaker apply")
+    (verify-rollback-conv (j/jget-vec rb "conv" (vec)) 0)
+    (let ((eg (get-or rb "edge" nil))
+          (fz (get-or rb "fuzz" nil)))
+      (chk (and (j/jget-bool eg "sanOk" nil) (fx= (j/jget-int eg "curTick" 0) 2)
+                (fx= (j/jget-int eg "lastRem" 0) 8) (fx= (j/jget-int eg "hiRem" 0) 8)
+                (fx>= (j/jget-int eg "fb" 0) 4))
+           "rollback edge cases (NaN sanitize, concurrent stepLocal, OOO remote, fast-resim fallback)")
+      (chk (and (j/jget-bool fz "ok" nil)
+                (fx> (j/jget-int fz "deliv" 0) 70000) (fx< (j/jget-int fz "deliv" 999999) 95000))
+           "100k rollback/net fuzzer"))
+    (print "[PASS] subsystems+rollback: Audio DSP/Worklet + Store + Canvas2D/Z-order + Ed25519 + 3-game rollback convergence + 100k net fuzzer")
+    t))
+
+;; Verify rollback convergence results across Plasma Rift, Hyperion 3D, and Void Sentinel 3D.
+(def- verify-rollback-conv ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((c (at xs i)))
+      (chk (and (j/jget-bool c "mono" nil) (j/jget-bool c "badIgn" nil)
+                (fx> (j/jget-int c "snapLen" 0) 64)
+                (j/jget-bool c "hashEq" nil) (j/jget-bool c "bytesEq" nil)
+                (fx>= (j/jget-int c "totalRb" 0) 10) (fx<= (j/jget-int c "maxResim" 99) 16))
+           (cat "rollback convergence failed for " (j/jget-str c "id" "")))
+      (verify-rollback-conv xs (fx+ i 1)))))
+
+;; Run HTML <script type="module"> FakeDOM/FakeWorker VM scenarios via tests/web/games_html_vm_shim.mjs.
+(def- run-html-vm-suite ((node-bin str)) -> bool (!io !exec)
+  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/games_html_vm_shim.mjs") ""))
+         (_ (chk (fx= (at rr 0) 0) (cat "games_html_vm_shim failed: " (at rr 2))))
+         (dec (j/decode (at rr 1))))
+    (chk (and (eq (car dec) 'ok) (j/jget-bool (cdr dec) "ok" nil) (fx= (j/jget-int (cdr dec) "pages" 0) 9))
+         "HTML VM suite must verify all 9 pages")
+    (print "[PASS] html-vm: 9 game/remote/rollback-lab HTML <script type=module> handshake/watchdog/reset scenarios")
+    t))
+
+;; CLI entry point: runs full Wasm32 Games E2E suite, or `--only hotreload` for alien-games check-reload.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (only-hr (and (fx= (len args) 2) (equal (car args) "--only") (equal (car (cdr args)) "hotreload")))
+         (node-bin (sh/which "node")))
+    (cond
+      ((null node-bin) (progn (print "[SKIP] test_games_wasm_e2e: node not found in PATH") 0))
+      (only-hr (progn (run-hotreload-suite node-bin) 0))
+      (t
+       (let* ((xisa (run-native-xisa-hashes))
+              (g-res (run-shim node-bin (build-games-batch))))
+         (verify-all-games g-res xisa)
+         (run-hotreload-suite node-bin)
+         (run-subsystems-and-rollback node-bin)
+         (run-html-vm-suite node-bin)
+         (print "[PASS] test_games_wasm_e2e: all 9 Wasm32 games + hot-reload + rollback + audio/store/Ed25519 + HTML VM verified")
+         0)))))

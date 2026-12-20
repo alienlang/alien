@@ -169,14 +169,14 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Covers:** Source hygiene gates: `web.compress` never imports `brotli`, `zstd`, or `compress_req`; browser asset byte caps and forbidden sinks; every `lib/web` and `lib/mvc` file within 2,000 lines with no `static` forms or retired-directory imports; zero `monitor` calls in bounded client/live/auth/admin modules; zero `U+2014`
   - **Command:** `./build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/w8_static_gates_test.aln --run main`
 
-The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.mjs`](../tests/web/fuzz_http_diff_test.mjs) sends the same 551 adversarial wire requests to an AlienWeb echo server and a Go `net/http` echo server.
+The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.aln`](../tests/web/fuzz_http_diff_test.aln) sends the same 551 adversarial wire requests to an in-process AlienWeb echo server and a Go `net/http` echo server.
 
 Those 551 inputs (151 structured and 400 seeded random) cover malformed request lines, obs-fold, bare LF, control bytes, conflicting `Content-Length` and `Transfer-Encoding`, pipelined smuggling, and bad percent-encoding.
 
-It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `/usr/bin/node tests/web/fuzz_http_diff_test.mjs [--seed N] [--random N]`; it prints `[SKIP]` without `build/alien` or `/usr/bin/go`.
+It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `build/alien --acr -O2 --lib-dir lib --file tests/web/fuzz_http_diff_test.aln --run xa-cli-main`; it prints `[SKIP]` without `go`.
 
 Other Node.js end-to-end checks (need `node`; report as skipped when missing):
-- [`browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs), [`wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs), [`slice_w_wasm_test.mjs`](../tests/web/slice_w_wasm_test.mjs)
+- [`browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs), [`wasm_rpc_e2e.aln`](../tests/web/wasm_rpc_e2e.aln) (+ [`wasm_rpc_shim.mjs`](../tests/web/wasm_rpc_shim.mjs)), [`slice_w_wasm_test.mjs`](../tests/web/slice_w_wasm_test.mjs)
 - [`slice_w_host_test.mjs`](../tests/web/slice_w_host_test.mjs), [`alienpic_e2e_test.mjs`](../tests/web/alienpic_e2e_test.mjs)
 
 ## Benchmarks and Tuning

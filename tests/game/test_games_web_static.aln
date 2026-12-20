@@ -1,0 +1,241 @@
+#!/usr/bin/env alien-run
+;;; tests/game/test_games_web_static.aln -- Pure-Alien static CSP/HTML/PWA/SW/JNI, gzip-9 budget,
+;;; cross-target iOS Mach-O / Android ELF object emission, and signed AGMP1 mutator CLI verification.
+;;; Covers all non-Wasm static/CLI/cross-compile gates previously split across tests/web/games_*.mjs.
+
+(import deflate :as z)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Fail loudly on any broken static, CLI, or cross-compile invariant.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Return gzip level-9 compressed byte length of file at path.
+(def- file-gz9-len ((path str)) -> i64 !fs-ro
+  (len (z/gzip-compress-level (read-file path) 9)))
+
+;; Check gzip-9 budgets for alien_game_host.mjs (<= 12 KiB) and adsp_game_sfx.unshared.wasm (<= 16 KiB raw / <= 6 KiB gz9).
+(def- check-size-budgets () -> bool !fs-ro
+  (let* ((host-gz (file-gz9-len "ext/game/web/alien_game_host.mjs"))
+         (sfx-raw (len (read-file "build/games/adsp_game_sfx.unshared.wasm")))
+         (sfx-gz (file-gz9-len "build/games/adsp_game_sfx.unshared.wasm")))
+    (chk (fx<= host-gz 12288) (cat "alien_game_host.mjs gz9 exceeded 12 KiB: " (str host-gz)))
+    (chk (and (fx<= sfx-raw 16384) (fx<= sfx-gz 6144))
+         (cat "adsp_game_sfx size budget: raw=" (str sfx-raw) " gz9=" (str sfx-gz)))))
+
+;; Return t iff byte c is an ASCII identifier character [A-Za-z0-9_$].
+(def- ident-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36)))
+
+;; Advance i past any ASCII whitespace (space, tab, LF, CR, FF, VT).
+(def- skip-ws ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte src i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12) (fx= c 11))
+        (skip-ws src (fx+ i 1) n)
+        i))))
+
+;; Return t iff word-bounded call pattern `\b<name>\s*\(` occurs in src at or after pos.
+(def- has-call-pattern ((src str) (name str) (pos i64)) -> bool
+  (let ((idx (string-find src name pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len src))
+             (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+             (after (skip-ws src (fx+ idx (len name)) n)))
+        (if (and ok-before (fx< after n) (fx= (byte src after) 40))
+          t
+          (has-call-pattern src name (fx+ idx 1)))))))
+
+;; Return t iff word-bounded `new\s+<ctor>\b` occurs in src at or after pos.
+(def- has-new-pattern ((src str) (ctor str) (pos i64)) -> bool
+  (let ((idx (string-find src "new" pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len src))
+             (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+             (sp (fx+ idx 3))
+             (after (skip-ws src sp n))
+             (end (fx+ after (len ctor))))
+        (if (and ok-before (fx> after sp) (fx<= end n) (string-eq-at src after ctor)
+                 (or (fx= end n) (not (ident-byte-p (byte src end)))))
+          t
+          (has-new-pattern src ctor (fx+ idx 1)))))))
+
+;; Return t iff `\bnavigator\s*\.\s*sendBeacon\b` occurs in src at or after pos.
+(def- has-send-beacon ((src str) (pos i64)) -> bool
+  (let ((idx (string-find src "navigator" pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len src))
+             (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+             (p1 (skip-ws src (fx+ idx 9) n))
+             (p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)) (skip-ws src (fx+ p1 1) n) -1))
+             (end (if (fx>= p2 0) (fx+ p2 10) -1)))
+        (if (and ok-before (fx>= p2 0) (fx<= end n) (string-eq-at src p2 "sendBeacon")
+                 (or (fx= end n) (not (ident-byte-p (byte src end)))))
+          t
+          (has-send-beacon src (fx+ idx 1)))))))
+
+;; Check game_mutator_worker.mjs has zero outbound network API calls (whitespace/newline-aware).
+(def- check-worker-zero-net () -> bool !fs-ro
+  (let ((src (read-file "ext/game/web/game_mutator_worker.mjs")))
+    (chk (not (has-call-pattern src "fetch" 0)) "game_mutator_worker.mjs must not call fetch()")
+    (chk (not (has-new-pattern src "XMLHttpRequest" 0)) "game_mutator_worker.mjs must not invoke new XMLHttpRequest")
+    (chk (not (has-new-pattern src "WebSocket" 0)) "game_mutator_worker.mjs must not invoke new WebSocket")
+    (chk (not (has-new-pattern src "EventSource" 0)) "game_mutator_worker.mjs must not invoke new EventSource")
+    (chk (not (has-call-pattern src "importScripts" 0)) "game_mutator_worker.mjs must not invoke importScripts()")
+    (chk (not (has-send-beacon src 0)) "game_mutator_worker.mjs must not invoke navigator.sendBeacon")))
+
+;; Audit CSP and livecBytes/init_ok worker handshake across the 6 sibling game HTML pages.
+(def- check-sibling-pages ((pages (list str))) -> bool !fs-ro
+  (if (null pages)
+    t
+    (let* ((page (car pages))
+           (html (read-file page)))
+      (chk (s/contains html "connect-src 'self';") (cat page " must keep strict CSP connect-src 'self'"))
+      (chk (and (s/contains html "m.type === 'init_ok'") (s/contains html "livecBytes: livecBytes.buffer"))
+           (cat page " must speak livecBytes/init_ok handshake"))
+      (chk (not (s/contains html "m.type === 'ready'")) (cat page " must not wait on legacy ready reply"))
+      (check-sibling-pages (cdr pages)))))
+
+;; Audit saucer_breaker.html, live_remote.html, rollback-lab, studio, PWA manifest, sw.js, and worklet.
+(def- check-site-and-html-guards () -> bool !fs-ro
+  (let* ((saucer (read-file "ext/game/web/saucer_breaker.html"))
+         (remote (read-file "ext/game/web/live_remote.html"))
+         (sb-site (read-file "build/games-site/saucer_breaker/index.html"))
+         (rb-site (read-file "build/games-site/rollback-lab/index.html"))
+         (studio-site (read-file "build/games-site/studio/index.html"))
+         (studio-src (read-file "ext/game/web/games_studio.html"))
+         (worklet (read-file "build/games-site/assets/game_audio_worklet.mjs"))
+         (sw (read-file "build/games-site/sw.js"))
+         (man-dec (j/decode (read-file "build/games-site/manifest.webmanifest"))))
+    (chk (and (s/contains saucer "m.type === 'init_ok'") (s/contains saucer "livecBytes"))
+         "saucer_breaker.html handshake")
+    (chk (and (not (s/contains saucer "m.type === 'ready'")) (s/contains saucer "curWorker.onerror"))
+         "saucer_breaker.html no legacy ready + onerror")
+    (chk (and (s/contains remote "connect-src 'self' https: wss:;")
+              (s/contains remote "mutWatchdog") (s/contains remote "mutRunTimer")
+              (s/contains remote "killWorker") (s/contains remote "curWorker.onerror")
+              (s/contains remote "m.type === 'init_ok'") (s/contains remote "livecBytes: bytes.buffer"))
+         "live_remote.html isolated CSP + watchdogs + handshake")
+    (chk (and (s/contains sb-site "Content-Security-Policy")
+              (s/contains sb-site "tag === 'TEXTAREA'")
+              (not (s/contains sb-site "hdr.innerHTML")))
+         "build/games-site/saucer_breaker/index.html guards")
+    (chk (and (s/contains rb-site "ALLOWED_GAMES")
+              (s/contains rb-site "Offer error:") (s/contains rb-site "Answer error:"))
+         "build/games-site/rollback-lab/index.html guards")
+    (chk (s/contains worklet "registerProcessor('alien-audio-rt'") "AudioWorklet processor missing")
+    (chk (and (s/contains studio-site "Content-Security-Policy")
+              (s/contains studio-site "connect-src 'self'")
+              (s/contains studio-site "ALLOWED_GAMES")
+              (not (s/contains studio-site "innerHTML"))
+              (s/contains studio-site "Chaos Director")
+              (s/contains studio-site "auto-sliders") (s/contains studio-site "setSynthPatch")
+              (s/contains studio-site "aether_drift_3d") (s/contains studio-site "void_sentinel_3d")
+              (s/contains studio-site "Reactive Combo") (s/contains studio-site "(tel combo)")
+              (s/contains studio-site "(pulse ")
+              (s/contains studio-site "res.mutatorGen") (not (s/contains studio-site "res.activeMutatorGen"))
+              (s/contains studio-site "params: host.params") (s/contains studio-site "gen: host.mutatorGen")
+              (not (s/contains studio-site "telemetry: copy.buffer"))
+              (not (s/contains studio-site "logLine("))
+              (s/contains studio-site "encodeReplayShareUrl(base, host.seed,")
+              (not (s/contains studio-site "replayLog.shift()"))
+              (s/contains studio-site "tickNum = 0;") (s/contains studio-site "syncTelemetryStrip(ent.tick)"))
+         "build/games-site/studio/index.html guards")
+    (chk (and (s/contains studio-src "id=\"t-step\"") (s/contains studio-src "id=\"t-mem\"")
+              (s/contains studio-src "stepUsHistory"))
+         "games_studio.html 60Hz sparkline HUD")
+    (chk (and (eq (car man-dec) 'ok) (equal (j/jget-str (cdr man-dec) "display" "") "standalone"))
+         "PWA manifest display=standalone")
+    (chk (and (s/contains sw "void_sentinel_3d.wasm") (s/contains sw "aether_drift_3d.wasm")
+              (s/contains sw "self.location.origin"))
+         "sw.js caches all 9 games with same-origin guard")))
+
+;; Extract identifier immediately preceding '(' on lines containing "static native ".
+(def- extract-java-natives ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (p (string-find ln "static native " 0)))
+      (if (fx< p 0)
+        (extract-java-natives (cdr lines) acc)
+        (let* ((lp (string-find ln "(" p))
+               (before (if (fx> lp 0) (s/trim (sub ln 0 lp)) ""))
+               (toks (s/split-ws before))
+               (nm (if (null toks) "" (car (reverse toks)))))
+          (extract-java-natives (cdr lines) (if (fx> (len nm) 0) (cons nm acc) acc)))))))
+
+;; Verify every declared Java native method has a matching JNI C symbol export.
+(def- check-jni-symbols ((fns (list str)) (jni-src str)) -> bool
+  (if (null fns)
+    t
+    (let ((fn (car fns)))
+      (chk (s/contains jni-src (cat "Java_org_alienlang_games_AlienGameBridge_" fn "("))
+           (cat "missing JNI C export for " fn))
+      (check-jni-symbols (cdr fns) jni-src))))
+
+;; Check Android Java <-> JNI 7/7 native symbol parity.
+(def- check-android-jni () -> bool !fs-ro
+  (let* ((java-src (read-file "ext/game/android/java/org/alienlang/games/AlienGamesActivity.java"))
+         (jni-src (read-file "ext/game/android/jni/alien_game_jni.c"))
+         (fns (extract-java-natives (s/split-lines java-src) nil)))
+    (chk (fx= (len fns) 7) (cat "expected 7 Android native JNI methods, got " (str (len fns))))
+    (check-jni-symbols fns jni-src)))
+
+;; Verify native cross-target object emission for iOS arm64 Mach-O (0xfeedfacf LE) and Android arm64 ELF (\x7fELF).
+(def- check-mobile-cross-objs () -> bool (!fs !fs-ro !exec)
+  (let* ((_ (sh/mkdir-p "build/games/native"))
+         (ios-o "build/games/native/saucer_breaker_ios_arm64.o")
+         (and-o "build/games/native/saucer_breaker_android_arm64.o")
+         (r1 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-apple-ios" "-O2" "--lib" "--strict-types"
+                                "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
+                                "--out-obj" ios-o) ""))
+         (r2 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-linux-android" "-O2" "--lib" "--strict-types"
+                                "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
+                                "--out-obj" and-o) "")))
+    (chk (fx= (at r1 0) 0) (cat "iOS arm64 cross-compile failed: " (at r1 2)))
+    (chk (fx= (at r2 0) 0) (cat "Android arm64 cross-compile failed: " (at r2 2)))
+    (let ((ib (read-file ios-o))
+          (ab (read-file and-o)))
+      (chk (and (fx>= (len ib) 4)
+                (fx= (byte ib 0) 207) (fx= (byte ib 1) 250) (fx= (byte ib 2) 237) (fx= (byte ib 3) 254))
+           "iOS object must carry 64-bit Mach-O LE magic 0xfeedfacf")
+      (chk (and (fx>= (len ab) 4)
+                (fx= (byte ab 0) 127) (fx= (byte ab 1) 69) (fx= (byte ab 2) 76) (fx= (byte ab 3) 70))
+           "Android object must carry 64-bit ELF magic \\x7fELF"))))
+
+;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
+(def- check-signed-mutator-cli () -> bool !exec
+  (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
+                          (list "./build/alien-run" "tools/scripts/alien-games-mutator-srv.aln"
+                                "--" "titan_defense" "987654321" "7") ""))
+         (_ (chk (fx= (at rr 0) 0) (cat "mutator-srv failed: " (at rr 2))))
+         (dec (j/decode (s/trim (at rr 1)))))
+    (chk (eq (car dec) 'ok) "mutator-srv output must be valid JSON")
+    (let ((env (cdr dec)))
+      (chk (equal (j/jget-str env "protocol" "") "AGMP1") "AGMP1 protocol")
+      (chk (equal (j/jget-str env "game_id" "") "titan_defense") "AGMP1 game_id")
+      (chk (equal (j/jget-str env "session_id" "") "987654321") "AGMP1 session_id")
+      (chk (fx= (j/jget-int env "seq" -1) 7) "AGMP1 seq=7")
+      (chk (fx= (len (j/jget-str env "sig_hex" "")) 128) "AGMP1 sig_hex 128 hex chars"))))
+
+;; Entry point running all pure-Alien static, budget, JNI, mobile cross-compile, and signed CLI checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (check-size-budgets)
+  (check-worker-zero-net)
+  (check-sibling-pages
+    (list "ext/game/web/nebula_drop.html" "ext/game/web/swarm_gliese.html"
+          "ext/game/web/kepler_dash.html" "ext/game/web/titan_defense.html"
+          "ext/game/web/plasma_rift.html" "ext/game/web/hyperion_3d.html"))
+  (check-site-and-html-guards)
+  (check-android-jni)
+  (check-mobile-cross-objs)
+  (check-signed-mutator-cli)
+  (print "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Android JNI + iOS Mach-O / Android ELF + signed AGMP1 CLI")
+  0)

@@ -7,7 +7,7 @@
 ;;; 4. Checks the Unicode tables against rustc (gen_unicode_tables.rs), compiles exact/markdown with rustc -O (no
 ;;;    cargo), extracts the 20 bench/markdown/docs.mjs documents, and runs rust_diff_harness.rs (corpus + docs parity,
 ;;;    benchmark) and diff_fuzz.rs (deterministic differential fuzzer, 100,000 cases by default).
-;;; 5. Runs wasm_parity.mjs on the corpus + all documents under Node and Bun against the dumped Rust output.
+;;; 5. Runs wasm_parity.aln (+ thin wasm_parity_shim.mjs) on the corpus + all documents under Node and Bun against the dumped Rust output.
 ;;; Env: EXACT_DIR, EXACT_POC_SCRATCH (default: fresh mktemp dir, removed unless a check fails), EXACT_POC_ITERS (5),
 ;;; EXACT_POC_FUZZ_CASES (100000), EXACT_POC_FUZZ_SEED (42).
 
@@ -161,11 +161,13 @@
            (fail-step (cat "rustc char::is_whitespace set changed: " (nth 1 lines))))
           (t (pass-step "Unicode tables match rustc char::is_alphanumeric / char::is_whitespace")))))))
 
-;; Run wasm_parity.mjs under one JS runtime (node or bun); missing runtime is a skip.
-(def run-wasm-parity ((label str) (bin (? str)) (poc-dir str) (wasm-path str) (exp-dir str) (docs-dir str)) -> i64 (!io !exec)
+;; Run wasm_parity.aln under one JS runtime (node or bun); missing runtime is a skip.
+(def run-wasm-parity ((label str) (bin (? str)) (repo str) (poc-dir str) (wasm-path str) (exp-dir str) (docs-dir str)) -> i64 (!io !fs-ro !exec)
   (if (null bin)
     (skip-step (cat "wasm32 parity (" label "): " label " not found"))
-    (let ((r (sh/exec-cmd (list bin (cat poc-dir "/wasm_parity.mjs") wasm-path exp-dir docs-dir (str (expected-doc-count))) "")))
+    (let* ((alien-run (let ((b (sh/path-join repo "build/alien-run"))) (if (sh/file-p b) b "alien-run")))
+           (r (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join repo "lib")
+                                 (cat poc-dir "/wasm_parity.aln") bin wasm-path exp-dir docs-dir (str (expected-doc-count))) "")))
       (show-output r)
       (if (fx= (at r 0) 0)
         (pass-step (cat "wasm32 parity (" label "): corpus + every document within the 4 MiB arena"))
@@ -227,8 +229,8 @@
                               (fail-step (cat "diff_fuzz rc=" (str (at fr 0)))))))
                   (w-steps (if (or (null node-bin) (not (fx= ndocs (expected-doc-count))))
                              (list (skip-step "wasm32 parity: needs the extracted docs.mjs documents"))
-                             (list (run-wasm-parity "node" node-bin poc-dir wasm-path exp-dir docs-dir)
-                                   (run-wasm-parity "bun" bun-bin poc-dir wasm-path exp-dir docs-dir)))))
+                             (list (run-wasm-parity "node" node-bin repo poc-dir wasm-path exp-dir docs-dir)
+                                   (run-wasm-parity "bun" bun-bin repo poc-dir wasm-path exp-dir docs-dir)))))
              (print "")
              (print "=== Comparison Table (Alien vs rustc -O) ===")
              (print (cat "  Alien  : " alien-info))
